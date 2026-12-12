@@ -4,12 +4,13 @@ package main
 // resizing of running leases' scopes.
 //
 // A MIN:MAX request is admitted (and projected) at MIN and starts with as
-// many cores up to its target (MAX within its project's fair share) as no one
-// holds and no request waiting behind it needs. While it runs in a systemd
-// scope the service names, the service may shrink it toward MIN (for a
-// request waiting only for CPU, or when it is idle) and grow it back toward
-// MAX. Fixed, IO and timing leases are never shrunk. Without any MIN:MAX
-// lease or request, nothing here changes a decision.
+// many cores up to its target (MAX within its project's fair share) as a
+// fixed request would be admitted with now, less what requests waiting
+// behind it need. While it runs in a systemd scope the service names, the
+// service may shrink it toward MIN (for a request waiting only for CPU, or
+// when it is idle) and grow it back toward MAX. Fixed, IO and timing leases
+// are never shrunk. Without any MIN:MAX lease or request, nothing here
+// changes a decision.
 
 import (
 	"fmt"
@@ -287,24 +288,34 @@ func (c *Coordinator) target(req *Lease) float64 {
 	return math.Max(low, math.Min(high, math.Floor(room+StepSlack)))
 }
 
-// grantSize is the cores a MIN:MAX request starts with: as many up to its
-// target as are neither granted nor needed by requests waiting for CPU
-// behind it; at least MIN. Without a scope it could never be shrunk: MIN.
+// grantSize is the cores a MIN:MAX request starts with, up to its target and
+// at least MIN: the largest size a fixed request would be admitted at now
+// (measured use, CPU overcommit under low pressure), leaving what requests
+// waiting for CPU behind it need. Where fixed admission cannot overcommit
+// (no pressure reading, high pressure, or a lease that needs its cores
+// guaranteed), only cores granted to no one. Without a scope it could never
+// be shrunk: MIN.
 func (c *Coordinator) grantSize(req *Lease) float64 {
 	low, high := req.Cores, req.MaxCores
 	if high <= low || !req.Elastic {
 		return low
 	}
-	waiting := 0.0
+	waiting, waitingNeed := 0.0, 0.0
 	for _, x := range c.State.Queue {
 		if x == req {
 			continue
 		}
 		if kind, _ := c.why(x); kind == "" || isCPUWait(kind) {
 			waiting += c.cpuClaim(x)
+			waitingNeed += c.cpuNeed(x)
 		}
 	}
-	limit := math.Min(c.target(req), c.grantedRoom()-waiting)
+	room := c.grantedRoom() - waiting
+	if cores, _ := c.capacity(); c.cpuLimit(req) > cores {
+		used, _ := c.usage(nil)
+		room = math.Max(room, c.cpuLimit(req)+c.eps()-used-waitingNeed)
+	}
+	limit := math.Min(c.target(req), room)
 	for size := math.Floor(limit + StepSlack); size > math.Floor(low); size-- {
 		if size > low && c.fitsAtSize(req, size) {
 			return size

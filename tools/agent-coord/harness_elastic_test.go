@@ -21,7 +21,8 @@ type efix struct {
 	dir         string
 	cores       float64
 	busy        float64
-	outside     float64 // load not leased through agent-coord
+	outside     float64  // load not leased through agent-coord
+	psi         *float64 // CPU pressure reading (nil: none, so no overcommit)
 	now, mono   float64
 	cpu         map[int]float64
 	checkGrants bool
@@ -36,7 +37,7 @@ func newEfix(t *testing.T) *efix {
 		checkGrants: true, failing: map[string]bool{}}
 	f.c = newCoordinator(filepath.Join(f.dir, "state.json"), Options{
 		HistoryFile: filepath.Join(f.dir, "history.jsonl"),
-		Measure:     func() Sample { return Sample{VMs: []VM{}, Busy: f.busy, Available: 64 * GiB} },
+		Measure:     func() Sample { return Sample{VMs: []VM{}, Busy: f.busy, Available: 64 * GiB, CPUPSI: f.psi} },
 		Capacity:    func() (float64, int64) { return f.cores, 64 * GiB },
 		CPUSeconds: func(pid int) (float64, bool) {
 			v, ok := f.cpu[pid]

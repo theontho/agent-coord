@@ -44,12 +44,13 @@ QUOTA
       capacity, which goes back to the reservation when it ends.
   --cores MIN:MAX  Elastic lease (prefer it for builds and test suites; Linux
                 with a systemd user session): starts as soon as MIN cores are
-                free, with as many up to MAX as are free then (within its
-                project's fair share). While it runs the service may shrink
-                its cap toward MIN (when others wait, or when it uses under
-                half for 2 min) and grow it back toward MAX; never below MIN,
-                never killed for this. COMPUTE_LEASE_FILE names a file
-                rewritten atomically on each change: line 1 the cores to use
+                free, with as many up to MAX as a fixed --cores N would
+                start with then (within its project's fair share). While it
+                runs the service may shrink its cap toward MIN (when others
+                wait, or when it uses under half for 2 min) and grow it back
+                toward MAX; never below MIN, never killed for this.
+                COMPUTE_LEASE_FILE names a file rewritten atomically on each
+                change: line 1 the cores to use
                 now, line 2 JSON (lease, min, max, granted, reason, time); poll
                 it. Also COMPUTE_LEASE_MIN/_MAX. Without a systemd scope (macOS,
                 Windows, --detach) it is granted MIN and fixed. A single N is a

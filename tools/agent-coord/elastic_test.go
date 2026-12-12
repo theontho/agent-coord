@@ -374,3 +374,72 @@ func TestToleranceOnlyWithElasticLeases(t *testing.T) {
 	f.ask(2, 4, "e")
 	assertEq(t, f.c.eps(), CPUEps)
 }
+
+// -- start size under CPU overcommit (fixed-admission size)
+
+// busyBeside sets up a fixed 6 of project o using 2 cores, past its warmup,
+// with pressure psi (nil: no reading).
+func busyBeside(t *testing.T, psi *float64) *efix {
+	f := newEfix(t)
+	f.checkGrants = false // fixed sizes and elastic starts admitted on measured use
+	f.psi = psi
+	f.c.cpuPSI = psi
+	f.ask(6, 0, "o")
+	f.now += Warmup + 1
+	f.c.busy = 2
+	return f
+}
+
+func TestStartsAtTheSizeAFixedRequestWouldGet(t *testing.T) {
+	f := busyBeside(t, ptr(1.0))
+	fixed := f.c.Handle(m("op", "check", "agent", "p", "cores", 4.0, "mem", gib(1), "project", "p",
+		"repo", "p", "client", float64(ClientVersion)))
+	assertEq(t, fixed["ok"], any(true)) // a fixed 4 would start: 2 + 4 <= 10
+	e := f.ask(2, 8, "p")
+	assertEq(t, f.stateOf(e), "granted")
+	assertEq(t, f.lease(e).Cores, 4.0) // p's fair share, not the 2 granted to no one
+	assertEq(t, len(f.resizedEvents()), 0)
+}
+
+func TestStartsAtMinWhereFixedAdmissionCannotOvercommit(t *testing.T) {
+	for name, psi := range map[string]*float64{"no reading": nil, "high pressure": ptr(CPUPSILimit + 1)} {
+		f := busyBeside(t, psi)
+		e := f.ask(2, 8, "p")
+		if got := f.lease(e).Cores; got != 2 {
+			t.Fatalf("%s: started at %v, want 2 (cores granted to no one)", name, got)
+		}
+	}
+	f := busyBeside(t, ptr(1.0))
+	f.ask(1, 0, "o", m("exclusive_locks", []any{"gpu"})) // a lease that needs its cores guaranteed
+	f.now += Warmup + 1
+	assertEq(t, f.lease(f.ask(1, 8, "p")).Cores, 1.0)
+}
+
+func TestOvercommittedStartLeavesWhatARequestBehindNeeds(t *testing.T) {
+	f := busyBeside(t, ptr(1.0))
+	f.c.busy = 4
+	q := &Lease{ID: "Lq", Agent: "o", Label: "o job", Project: "o", Repo: "o", Client: ClientVersion,
+		Cores: 4, Mem: GiB}
+	f.c.State.Queue = append(f.c.State.Queue, q) // fits now, waits its turn behind the probe
+	probe := &Lease{ID: "Lp", Agent: "p", Label: "p job", Project: "p", Repo: "p", Client: ClientVersion,
+		Cores: 2, MinCores: 2, MaxCores: 8, Elastic: true, Mem: GiB}
+	assertEq(t, f.c.grantSize(probe), 2.0) // 10 - 4 measured - 4 for q
+	f.c.State.Queue = nil
+	assertEq(t, f.c.grantSize(probe), 4.0) // nothing behind: its fair share
+}
+
+func TestOvercommittedStartIsStillPreempted(t *testing.T) {
+	f := newEfix(t)
+	f.checkGrants = false
+	f.psi = ptr(1.0)
+	f.outside = 3
+	f.advance(120, nil)
+	e := f.ask(2, 8, "p")
+	assertEq(t, f.lease(e).Cores, 7.0) // 10 - 3 measured; granted to no one: 5
+	f.advance(120, map[string]float64{str(e["id"]): 5})
+	fixed := f.ask(4, 0, "o")
+	assertState(t, fixed, "granted")
+	assertEq(t, f.lease(e).Cores, 5.0) // shrunk only as far as o needs: 1 measured + 5 + 4 <= 10
+	events := f.resizedEvents()
+	assertEq(t, events[len(events)-1]["kind"], any("preempted"))
+}

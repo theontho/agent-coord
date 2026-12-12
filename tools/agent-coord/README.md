@@ -444,12 +444,16 @@ admitted exactly as before.
 
 `run --cores MIN:MAX` asks for at least MIN cores and at most MAX (clamped to
 the machine). It is admitted as soon as MIN fits; the line's backfill and
-`--expect` projections count it at MIN. It starts with as many cores up to its
-target as are granted to no one (grants, fixed sizes, load outside leases,
-headroom) and not needed by requests waiting for CPU behind it; its target is
-MAX within its project's fair share, and at least MIN. A request that starts
-by backfill starts at MIN. `check --cores MIN:MAX` prints the size it would
-start with.
+`--expect` projections count it at MIN. It starts at the largest size up to its
+target that a fixed `--cores N` would be admitted at now (measured use, with
+the CPU overcommit under low pressure), less what requests waiting for CPU
+behind it need; its target is MAX within its project's fair share, and at
+least MIN. So asking for a range never starts smaller than asking for a fixed
+size within the fair share. Where fixed admission cannot overcommit (no
+pressure reading, pressure above the limit, or a lease that needs its cores
+guaranteed), it starts only with cores granted to no one (grants, fixed sizes,
+load outside leases, headroom). A request that starts by backfill starts at
+MIN. `check --cores MIN:MAX` prints the size it would start with.
 
 Resizing needs a systemd user session, so it happens on **Linux only**. The
 command runs in a scope the service names (`agent-coord-LEASE-CLIENTPID.scope`,
@@ -556,9 +560,10 @@ elastic ones with what they could still give), `status` marks fixed ones
 leases (not timing runs) get one inbox note suggesting MIN:MAX.
 
 The sizes in force (fixed sizes, elastic grants after their scope is capped,
-headroom) add up to at most the machine, except where fixed sizes and MINs
-were admitted on measured use of leases using less than they hold, as before;
-elastic sizes above MIN come only from cores granted to no one. While an
+headroom) add up to at most the machine, except where fixed sizes, MINs
+and elastic start sizes were admitted on measured use of leases using less
+than they hold; growth above the start size comes only from cores granted to
+no one. While an
 elastic lease exists, CPU checks allow 0.01 core of rounding.
 
 `agent-coord status` lists the active projects with weight, share, cores held
