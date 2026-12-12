@@ -6,7 +6,8 @@ package main
 // A MIN:MAX request is admitted (and projected) at MIN and starts with as
 // many cores up to its target (MAX within its project's fair share) as a
 // fixed request would be admitted with now, less what requests waiting
-// behind it need. While it runs in a systemd scope the service names, the
+// behind it need; past its share, while no other project waits, with cores
+// free now less grow_margin. While it runs in a systemd scope the service names, the
 // service may shrink it toward MIN (for a request waiting only for CPU, or
 // when it is idle) and grow it back toward MAX. Fixed, IO and timing leases
 // are never shrunk. Without any MIN:MAX lease or request, nothing here
@@ -288,13 +289,14 @@ func (c *Coordinator) target(req *Lease) float64 {
 	return math.Max(low, math.Min(high, math.Floor(room+StepSlack)))
 }
 
-// grantSize is the cores a MIN:MAX request starts with, up to its target and
-// at least MIN: the largest size a fixed request would be admitted at now
+// grantSize is the cores a MIN:MAX request starts with, at least MIN: up to
+// its target, the largest size a fixed request would be admitted at now
 // (measured use, CPU overcommit under low pressure), leaving what requests
-// waiting for CPU behind it need. Where fixed admission cannot overcommit
-// (no pressure reading, high pressure, or a lease that needs its cores
-// guaranteed), only cores granted to no one. Without a scope it could never
-// be shrunk: MIN.
+// waiting for CPU behind it need. Past its target (its fair share), toward
+// MAX, while no other project's request waits: only cores free now, less
+// grow_margin. Where fixed admission cannot overcommit (no pressure reading,
+// high pressure, or a lease that needs its cores guaranteed), only cores
+// granted to no one. Without a scope it could never be shrunk: MIN.
 func (c *Coordinator) grantSize(req *Lease) float64 {
 	low, high := req.Cores, req.MaxCores
 	if high <= low || !req.Elastic {
@@ -311,17 +313,38 @@ func (c *Coordinator) grantSize(req *Lease) float64 {
 		}
 	}
 	room := c.grantedRoom() - waiting
+	spare := room // beyond the fair share: cores really free, no overcommit
 	if cores, _ := c.capacity(); c.cpuLimit(req) > cores {
 		used, _ := c.usage(nil)
-		room = math.Max(room, c.cpuLimit(req)+c.eps()-used-waitingNeed)
+		free := cores + c.eps() - used - waitingNeed
+		room = math.Max(room, free+c.cpuLimit(req)-cores)
+		spare = math.Max(spare, free)
 	}
-	limit := math.Min(c.target(req), room)
+	target := c.target(req)
+	if !req.atMin && !c.otherProjectWaits(req) {
+		// As growth does: past its share only into free cores, keeping
+		// grow_margin free; preemption gives them back to other projects.
+		target = math.Max(target, math.Min(high, math.Floor(spare-c.config.GrowMargin+StepSlack)))
+	}
+	limit := math.Min(target, room)
 	for size := math.Floor(limit + StepSlack); size > math.Floor(low); size-- {
 		if size > low && c.fitsAtSize(req, size) {
 			return size
 		}
 	}
 	return low
+}
+
+// otherProjectWaits says whether a request of another project than req's is
+// in line: then req starts no larger than its fair share.
+func (c *Coordinator) otherProjectWaits(req *Lease) bool {
+	mine := c.project(req)
+	for _, x := range c.State.Queue {
+		if x != req && c.project(x) != mine {
+			return true
+		}
+	}
+	return false
 }
 
 // fitsAtSize says whether req could start now at size cores (ignoring the line).

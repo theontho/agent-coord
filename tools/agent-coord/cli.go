@@ -45,7 +45,8 @@ QUOTA
   --cores MIN:MAX  Elastic lease (prefer it for builds and test suites; Linux
                 with a systemd user session): starts as soon as MIN cores are
                 free, with as many up to MAX as a fixed --cores N would
-                start with then (within its project's fair share). While it
+                start with then (past its project's fair share only into
+                free cores while no other project waits). While it
                 runs the service may shrink its cap toward MIN (when others
                 wait, or when it uses under half for 2 min) and grow it back
                 toward MAX; never below MIN, never killed for this.

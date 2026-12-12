@@ -449,7 +449,10 @@ target that a fixed `--cores N` would be admitted at now (measured use, with
 the CPU overcommit under low pressure), less what requests waiting for CPU
 behind it need; its target is MAX within its project's fair share, and at
 least MIN. So asking for a range never starts smaller than asking for a fixed
-size within the fair share. Where fixed admission cannot overcommit (no
+size within the fair share. While no request of another project is in line,
+it may start past its share toward MAX, as growth does: only into cores free
+now (no overcommit), keeping `grow_margin` free; preemption gives them back
+when another project asks. Where fixed admission cannot overcommit (no
 pressure reading, pressure above the limit, or a lease that needs its cores
 guaranteed), it starts only with cores granted to no one (grants, fixed sizes,
 load outside leases, headroom). A request that starts by backfill starts at

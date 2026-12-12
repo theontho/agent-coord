@@ -397,8 +397,22 @@ func TestStartsAtTheSizeAFixedRequestWouldGet(t *testing.T) {
 	assertEq(t, fixed["ok"], any(true)) // a fixed 4 would start: 2 + 4 <= 10
 	e := f.ask(2, 8, "p")
 	assertEq(t, f.stateOf(e), "granted")
-	assertEq(t, f.lease(e).Cores, 4.0) // p's fair share, not the 2 granted to no one
+	// Not the 2 granted to no one: its share of 4, and past it the cores
+	// free now (8 - 2 measured) less grow_margin, as nothing else waits.
+	assertEq(t, f.lease(e).Cores, 5.0)
 	assertEq(t, len(f.resizedEvents()), 0)
+}
+
+func TestStartsNoLargerThanItsShareWhileAnotherProjectWaits(t *testing.T) {
+	f := busyBeside(t, ptr(1.0))
+	f.c.Handle(m("op", "lock", "agent", "owner", "name", "gpu", "reason", "x"))
+	g := f.ask(1, 0, "q", m("locks", []any{"gpu"})) // waits for the lock, not for cores
+	assertEq(t, f.stateOf(g), "waiting")
+	probe := &Lease{ID: "Lp", Agent: "p", Label: "p job", Project: "p", Repo: "p", Client: ClientVersion,
+		Cores: 2, MinCores: 2, MaxCores: 8, Elastic: true, Mem: GiB}
+	assertEq(t, f.c.grantSize(probe), 2.0) // share of 8 / 3 projects
+	f.release(g)
+	assertEq(t, f.c.grantSize(probe), 5.0)
 }
 
 func TestStartsAtMinWhereFixedAdmissionCannotOvercommit(t *testing.T) {
@@ -425,7 +439,7 @@ func TestOvercommittedStartLeavesWhatARequestBehindNeeds(t *testing.T) {
 		Cores: 2, MinCores: 2, MaxCores: 8, Elastic: true, Mem: GiB}
 	assertEq(t, f.c.grantSize(probe), 2.0) // 10 - 4 measured - 4 for q
 	f.c.State.Queue = nil
-	assertEq(t, f.c.grantSize(probe), 4.0) // nothing behind: its fair share
+	assertEq(t, f.c.grantSize(probe), 4.0) // nothing behind: its fair share (8 - 4 - margin past it)
 }
 
 func TestOvercommittedStartIsStillPreempted(t *testing.T) {
@@ -440,6 +454,24 @@ func TestOvercommittedStartIsStillPreempted(t *testing.T) {
 	fixed := f.ask(4, 0, "o")
 	assertState(t, fixed, "granted")
 	assertEq(t, f.lease(e).Cores, 5.0) // shrunk only as far as o needs: 1 measured + 5 + 4 <= 10
+	events := f.resizedEvents()
+	assertEq(t, events[len(events)-1]["kind"], any("preempted"))
+}
+
+func TestStartPastTheShareIsGivenBackToAnotherProject(t *testing.T) {
+	f := newEfix(t)
+	f.checkGrants = false
+	f.psi = ptr(1.0)
+	o := f.ask(2, 0, "o")
+	f.advance(Warmup+60, nil)
+	e := f.ask(2, 8, "p")
+	assertEq(t, f.lease(e).Cores, 5.0) // share 4; past it 8 - 2 busy - 1 margin
+	f.advance(120, nil)
+	f.psi = ptr(CPUPSILimit + 1) // no overcommit: o's next job needs real cores
+	f.advance(Tick, nil)
+	next := f.ask(2, 0, "o")
+	assertState(t, next, "granted")
+	assertFloats(t, f.sizes(o, e, next), 2, 4, 2) // p back to its share for o
 	events := f.resizedEvents()
 	assertEq(t, events[len(events)-1]["kind"], any("preempted"))
 }
