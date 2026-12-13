@@ -650,6 +650,25 @@ func (c *Coordinator) opNotice(req map[string]any, _ string) reply {
 	if text == "" {
 		return errorReply("notice needs text")
 	}
+	if getStr(req, "event", "") == "penalty" {
+		action := getStr(req, "action", "entered")
+		tier := int(getFloat(req, "tier", 0))
+		level := int(getFloat(req, "level", 0))
+		resource := getStr(req, "resource", "")
+		e := map[string]any{"time": round(c.now(), 1), "event": "penalty", "agent": lease.Agent,
+			"id": lease.ID, "action": action, "tier": tier, "level": level}
+		if resource != "" {
+			e["resource"] = resource
+		}
+		c.record(e)
+		if action != "decayed" {
+			c.post("agent-coord", lease.Agent, text)
+		}
+		if action == "entered" && tier >= len(PenaltyTiers) {
+			c.post("agent-coord", "all", text)
+		}
+		return reply{"sent": c.State.Next - 1}
+	}
 	c.post("agent-coord", lease.Agent, text)
 	return reply{"sent": c.State.Next - 1}
 }

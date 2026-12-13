@@ -71,6 +71,15 @@ var PenaltyMaxStep = 60.0
 // says what changed: "entered" (a tier began), "lifted" (it ended),
 // "decayed" (a level of history was forgiven) or "".
 func (p *Penalty) Step(now float64, ratios map[string]float64, pol PenaltyPolicy) string {
+	return p.StepTiers(now, ratios, pol, PenaltyTiers)
+}
+
+// StepTiers is Step with explicit penalty tiers (used by macOS LeaseCaps for
+// per-lease throttle-before-kill tiers with shorter durations).
+func (p *Penalty) StepTiers(now float64, ratios map[string]float64, pol PenaltyPolicy, tiers []PenaltyTier) string {
+	if len(tiers) == 0 {
+		tiers = PenaltyTiers
+	}
 	dt := 0.0
 	if p.At > 0 {
 		dt = math.Min(math.Max(0, now-p.At), PenaltyMaxStep)
@@ -93,9 +102,9 @@ func (p *Penalty) Step(now float64, ratios map[string]float64, pol PenaltyPolicy
 		p.Badness += excess * dt
 		p.Resource, p.GoodSince = resource, 0
 		if p.Badness >= pol.After {
-			p.Level = min(p.Level+1, len(PenaltyTiers))
+			p.Level = min(p.Level+1, len(tiers))
 			p.Tier, p.Badness = p.Level, 0
-			p.Until = now + PenaltyTiers[p.Tier-1].Duration
+			p.Until = now + tiers[p.Tier-1].Duration
 			return "entered"
 		}
 		return ""
@@ -365,7 +374,10 @@ func durationText(seconds float64) string {
 	if seconds >= 3600 {
 		return fmt.Sprintf("%s h", g(round(seconds/3600, 1)))
 	}
-	return fmt.Sprintf("%.0f min", seconds/60)
+	if seconds >= 60 {
+		return fmt.Sprintf("%.0f min", seconds/60)
+	}
+	return fmt.Sprintf("%.0f s", seconds)
 }
 
 // penaltyStatus is status's "penalties": agents with a record.

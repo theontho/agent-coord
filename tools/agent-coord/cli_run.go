@@ -475,8 +475,11 @@ func notifyFailure(a *Args, leaseID, why string) {
 
 // capsNotice reports a cap acting on stderr and in the running agent's inbox.
 func capsNotice(a *Args, leaseID string) func(kind, text string) {
-	verbs := map[string]string{"warn": "warning", "term": "stopping", "kill": "killing",
-		"throttle": "throttling", "unthrottle": "no longer throttling"}
+	verbs := map[string]string{
+		"warn": "warning", "term": "stopping", "kill": "killing",
+		"throttle": "throttling", "unthrottle": "no longer throttling",
+		"penalty": "penalty", "penalty-lifted": "penalty lifted for", "penalty-decayed": "penalty decayed for",
+	}
 	return func(kind, text string) {
 		verb, ok := verbs[kind]
 		if !ok {
@@ -484,11 +487,43 @@ func capsNotice(a *Args, leaseID string) func(kind, text string) {
 		}
 		line := fmt.Sprintf("agent-coord: %s %s (%s): %s", verb, leaseID, a.Label, text)
 		errln("%s", line)
-		if kind == "warn" || kind == "term" || kind == "throttle" {
+		switch kind {
+		case "warn", "term", "throttle":
 			_, _ = request(map[string]any{"op": "notice", "id": leaseID,
 				"text": strings.TrimPrefix(line, "agent-coord: ")})
+		case "penalty", "penalty-lifted", "penalty-decayed":
+			action := "entered"
+			if kind == "penalty-lifted" {
+				action = "lifted"
+			} else if kind == "penalty-decayed" {
+				action = "decayed"
+			}
+			tier, level := parsePenaltyNotice(text)
+			_, _ = request(map[string]any{
+				"op": "notice", "id": leaseID,
+				"text":     strings.TrimPrefix(line, "agent-coord: "),
+				"event":    "penalty",
+				"action":   action,
+				"tier":     tier,
+				"level":    level,
+				"resource": "mem",
+			})
 		}
 	}
+}
+
+func parsePenaltyNotice(text string) (tier, level int) {
+	if _, after, ok := strings.Cut(text, "P"); ok && len(after) > 0 && after[0] >= '1' && after[0] <= '9' {
+		tier = int(after[0] - '0')
+	}
+	if _, after, ok := strings.Cut(text, "level "); ok {
+		end := 0
+		for end < len(after) && after[end] >= '0' && after[end] <= '9' {
+			end++
+		}
+		level, _ = strconv.Atoi(after[:end])
+	}
+	return tier, level
 }
 
 func floatArg(v float64) string { return strconv.FormatFloat(v, 'f', -1, 64) }

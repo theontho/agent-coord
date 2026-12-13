@@ -33,9 +33,12 @@ PID and start time:
 
 - **Memory**: the kernel's footprint (Activity Monitor's Memory, which includes
   compressed and swapped memory), summed over the tree. Past `--mem` it warns
-  once; past `--mem` times `AGENT_COORD_DARWIN_MEM_KILL` (default 1.2) it sends
-  TERM, then KILL to survivors after 5 seconds, and the lease ends with
-  `why: memory-cap`.
+  once; sustained excess between `--mem` and the kill threshold accrues
+  time-integrated badness and enters decaying penalty tiers (P1/P2/P3: 80%,
+  50%, 30% duty cycle for 30 s, 60 s, 120 s via `SIGSTOP`/`SIGCONT`, decaying
+  after 5 minutes calm) so the tree is throttled before it is killed. Past
+  `--mem` times `AGENT_COORD_DARWIN_MEM_KILL` (default 1.2) it sends TERM, then
+  KILL to survivors after 5 seconds, and the lease ends with `why: memory-cap`.
 - **CPU**: once the tree averages more than `--cores` times
   `AGENT_COORD_DARWIN_CPU_SLACK` (default 1.25) over 10 seconds, it stops
   and continues the tree on a one-second duty cycle sized to bring it back to
@@ -370,8 +373,11 @@ told at each tier change (everyone at P3), `penalty` history events record
 active tiers (`penalties` in `--json`, kept in the state across restarts). A
 single command over the RAM ceiling is still stopped at once, as above, and
 leases need no tiers: their scopes are capped at their grant. Setting
-`penalty = false` again lifts every tier and forgets the records. Not yet done: tiers for
-`run` leases on macOS (no kernel caps there) and for whole projects.
+`penalty = false` again lifts every tier and forgets the records. On macOS,
+`run` leases use the same `Penalty` policy inside `LeaseCaps` to throttle
+sustained memory excess between `--mem` and the hard kill threshold via the
+`SIGSTOP`/`SIGCONT` duty cycle (80/50/30% for 30/60/120 s), posting inbox
+notices (and broadcasting at P3) and recording `penalty` history events.
 
 ## Use
 

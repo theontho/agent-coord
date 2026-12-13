@@ -215,3 +215,29 @@ func TestPenaltiesOffLiftsAndForgets(t *testing.T) {
 	g.c.Tick()
 	assertEq(t, len(g.c.State.Penalties), 0)
 }
+
+func TestNoticeRecordsLeasePenaltyEventsAndBroadcastsP3(t *testing.T) {
+	f := newFixture(t)
+	r := f.ask(2, map[string]any{"agent": "mac-wt", "label": "build"})
+	id := str(r["id"])
+	f.c.Handle(map[string]any{
+		"op": "notice", "id": id, "event": "penalty", "action": "entered",
+		"tier": 3, "level": 3, "resource": "mem",
+		"text": "penalty L1 (build): P3 (level 3): memory over --mem",
+	})
+	f.c.Handle(map[string]any{
+		"op": "notice", "id": id, "event": "penalty", "action": "lifted",
+		"tier": 0, "level": 3, "resource": "mem",
+		"text": "penalty lifted for L1 (build): level 3",
+	})
+	assertEq(t, messagesTo(f, "mac-wt", "P3 (level 3)"), 1)
+	assertEq(t, messagesTo(f, "all", "P3 (level 3)"), 1)
+	assertEq(t, messagesTo(f, "mac-wt", "penalty lifted"), 1)
+	actions := []string{}
+	for _, e := range f.history() {
+		if e["event"] == "penalty" && str(e["id"]) == id {
+			actions = append(actions, str(e["action"]))
+		}
+	}
+	assertStrings(t, actions, []string{"entered", "lifted"})
+}
