@@ -212,7 +212,7 @@ func agentsStartDashboard(c *Fixture, extra ...string) *agentsServer {
 	Patch(t, &P, p)
 	Patch(t, &app, &App{Stdin: strings.NewReader(""), Stdout: io.Discard, Stderr: io.Discard,
 		Environ: c.Env, Runner: c.Runner, Clock: c.Clock, Executable: "pr-coord"})
-	readOnly := !Truthy(p.Get("dashboard", "allow_answers", false))
+	readOnly := !p.Cfg.Dashboard.AllowAnswers
 	for _, arg := range extra {
 		if arg == "--read-only" {
 			readOnly = true

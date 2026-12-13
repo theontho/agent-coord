@@ -213,8 +213,12 @@ func efficiencyLocalLeases(project *Project, lo, hi float64) (*Map, []string) {
 		escaped = append(escaped, regexp.QuoteMeta(n))
 	}
 	sort.Strings(escaped)
-	identity := evidenceRegex(Str(project.Get("efficiency", "lease_agent_pattern", strings.Join(escaped, "|"))))
-	extra := evidenceIter(project.Get("efficiency", "lease_history_files", []any{}))
+	pattern := project.Cfg.Efficiency.LeaseAgentPattern
+	if pattern == "" {
+		pattern = strings.Join(escaped, "|")
+	}
+	identity := evidenceRegex(pattern)
+	extra := project.Cfg.Efficiency.LeaseHistoryFiles
 	var sources [][]any
 	var notes []string
 	exc := Try(func() {
@@ -231,7 +235,7 @@ func efficiencyLocalLeases(project *Project, lo, hi float64) (*Map, []string) {
 	}
 	for i, path := range extra {
 		if Try(func() {
-			sources = append(sources, efficiencyLocalJSONLines(evidenceFileLines(expandUser(Str(path)), false)))
+			sources = append(sources, efficiencyLocalJSONLines(evidenceFileLines(expandUser(path), false)))
 		}, "OSError", "ValueError") != nil {
 			notes = append(notes, "Configured lease history export "+strconv.Itoa(i+1)+" unavailable.")
 		}
@@ -408,17 +412,18 @@ var efficiencyLocalSQLite = func(db, query string) []any {
 
 // efficiencyLocalSessions measures local Copilot sessions for the project.
 func efficiencyLocalSessions(project *Project, lo, hi float64, supervisors []string) (*Map, []string) {
-	home := expandUser(Str(project.Get("efficiency", "copilot_dir", "~/.copilot")))
+	eff := &project.Cfg.Efficiency
+	home := expandUser(eff.CopilotDir)
 	supervisorIDs := map[string]bool{}
-	for _, s := range evidenceIter(project.Get("efficiency", "supervisor_sessions", []any{})) {
-		supervisorIDs[Str(s)] = true
+	for _, s := range eff.SupervisorSessions {
+		supervisorIDs[s] = true
 	}
 	for _, s := range supervisors {
 		supervisorIDs[s] = true
 	}
 	aliases := map[string]bool{strings.ToLower(project.Repo): true}
-	for _, a := range evidenceIter(project.Get("efficiency", "repository_aliases", []any{})) {
-		aliases[strings.ToLower(evidenceStr(a))] = true
+	for _, a := range eff.RepositoryAliases {
+		aliases[strings.ToLower(a)] = true
 	}
 	var notes []string
 	metrics := NewMap()
@@ -455,7 +460,7 @@ func efficiencyLocalSessions(project *Project, lo, hi float64, supervisors []str
 			}
 		}
 		if len(paths) > 0 {
-			idle := evidenceFloat(project.Get("efficiency", "idle_gap_minutes", 30)) * 60
+			idle := eff.IdleGapMinutes * 60
 			metrics = efficiencyLocalSessionMetrics(paths, available, lo, hi, idle)
 		}
 		notes = append(notes, "Local Copilot event files: "+strconv.Itoa(len(paths))+"; supervisor files: "+strconv.Itoa(len(available))+".")

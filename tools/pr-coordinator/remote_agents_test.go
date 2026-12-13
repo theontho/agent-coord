@@ -15,6 +15,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/config"
 )
 
 const agentsConfig = `
@@ -276,8 +278,8 @@ func TestRootsAndCheckoutsAreConservativeAsciiPaths(t *testing.T) {
 	if got := remoteAgentsWindowsAgentRoot("winenv"); got != `~\agents` {
 		t.Fatal(got)
 	}
-	win := e.project.Hosts.Map("win")
-	win.Set("agent_root", `D:\dev\scratch\a b-1_x.y`)
+	win := e.project.mustHost("win")
+	win.AgentRoot = `D:\dev\scratch\a b-1_x.y`
 	if got := remoteAgentsWindowsAgentRoot("win"); got != `D:\dev\scratch\a b-1_x.y` {
 		t.Fatal(got)
 	}
@@ -286,13 +288,13 @@ func TestRootsAndCheckoutsAreConservativeAsciiPaths(t *testing.T) {
 		"D:\\a\u2018b", `D:\a'b`, `D:\a;b`, `D:\a#b`, `D:\a$b`, "D:\\caf\u00e9", "agents", `D:\a\..\b`,
 		`D:\a&b`, `D:\a"b`, `D:\%x%`, `\\server\share`, "D:\\a\nb",
 	} {
-		win.Set("agent_root", bad)
+		win.AgentRoot = bad
 		if exc := Raises(func() { remoteAgentsWindowsAgentRoot("win") }); exc == nil || exc.Type != "WindowsAgentError" {
 			t.Errorf("%q: %v", bad, exc)
 		}
 	}
-	win.Delete("agent_root")
-	win.Set("checkout", "D:\\src\u2019; Stop-Computer; #")
+	win.AgentRoot = ""
+	win.Checkout = "D:\\src\u2019; Stop-Computer; #"
 	if exc := Raises(func() { remoteAgentsWindowsAgentRoot("win") }); exc == nil || exc.Type != "WindowsAgentError" {
 		t.Fatal(exc)
 	}
@@ -301,7 +303,7 @@ func TestRootsAndCheckoutsAreConservativeAsciiPaths(t *testing.T) {
 func TestValuesTravelAsDataNotScriptText(t *testing.T) {
 	e := newAgentsEnv(t)
 	transport := newAgentsFakeTransport(t, map[string]any{remoteAgentsWindowsStart: agentsOk(NewMap("pid", 1))})
-	e.project.Hosts.Map("win").Set("agent_root", `D:\dev\agents`)
+	e.project.mustHost("win").AgentRoot = `D:\dev\agents`
 	e.run("remote-agent", agentsRunOpts{transport: transport}, "win", "a1", e.prompt)
 	if len(transport.calls) != 1 {
 		t.Fatal(transport.calls)
@@ -339,13 +341,13 @@ func TestAgentAndReporterArgvRejectCmdMetacharacters(t *testing.T) {
 	AssertEqualJSON(t, ToAny(remoteAgentsWindowsAgentArgv("win", "a1")), Must(`["claude", "--model", "m", "-p"]`))
 	AssertEqualJSON(t, ToAny(remoteAgentsWindowsAgentArgv("winenv", "a1")),
 		[]any{`C:\Tools\copilot.cmd`, "--prompt-file", "{prompt_file}"})
-	settings := e.project.Settings.Map("remote_agents")
+	settings := &e.project.Cfg.RemoteAgents
 	for _, bad := range []string{"a&b", "50%", "x|y", `q"`, "a>b", "!x", "^x"} {
-		settings.Set("command", []any{"claude", bad})
+		settings.Command = config.Command{"claude", bad}
 		if exc := Raises(func() { remoteAgentsWindowsAgentArgv("win", "a1") }); exc == nil || exc.Type != "WindowsAgentError" {
 			t.Errorf("%q: %v", bad, exc)
 		}
-		settings.Set("report", []any{"report.cmd", bad})
+		settings.Report = config.Command{"report.cmd", bad}
 		if exc := Raises(func() { remoteAgentsWindowsReporterArgv("win", "a1") }); exc == nil || exc.Type != "WindowsAgentError" {
 			t.Errorf("%q: %v", bad, exc)
 		}
@@ -394,7 +396,7 @@ func TestRunbookNameMayNotReplaceLaunchOrStateFiles(t *testing.T) {
 	for _, name := range []string{"run.ps1", "launch.json", "exit.code", "pid.json", "run.lock", "output.1.log"} {
 		runbook := filepath.Join(e.root, name)
 		os.WriteFile(runbook, []byte("x"), 0o644)
-		e.project.Settings.Map("remote_agents").Set("runbook", runbook)
+		e.project.Cfg.RemoteAgents.Runbook = runbook
 		transport := newAgentsFakeTransport(t, nil)
 		_, _, _, _, exc := e.run("remote-agent", agentsRunOpts{transport: transport}, "win", "a1", e.prompt)
 		agentsAssertExit(t, exc, name)

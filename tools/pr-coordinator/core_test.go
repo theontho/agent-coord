@@ -63,8 +63,22 @@ func TestConfigSelectionAndDataOverride(t *testing.T) {
 	if got := Idx(Must(status.Stdout), "data"); got != c.Data {
 		t.Fatal(got)
 	}
-	if _, err := NewProject("../gadgets", ProjectOpts{}); err == nil || !strings.Contains(err.Msg, "invalid project name") {
+	if _, err := NewProject("../gadgets", ProjectOpts{}); err == nil || !strings.Contains(err.Error(), "invalid project name") {
 		t.Fatal(err)
+	}
+}
+
+func TestInvalidConfigurationStopsEveryCommandNamingTheKey(t *testing.T) {
+	c := NewFixture(t)
+	c.AppendConfig("\n[hosts.worker]\nshh = \"worker-alias\"\n")
+	r := c.Try("status")
+	if r.Code != 1 || !strings.Contains(r.Stderr, "pr-coord: ") || !strings.Contains(r.Stderr, "unknown configuration keys: hosts.worker.shh") {
+		t.Fatalf("%d %q", r.Code, r.Stderr)
+	}
+	c.WriteConfig(strings.Replace(c.ReadFile(c.Config), "shh = ", "ssh = ", 1))
+	c.AppendConfig("\n[certification]\nlocal_command = \"just certify\"\n")
+	if r := c.Try("status"); r.Code != 1 || !strings.Contains(r.Stderr, "certification.local_command") {
+		t.Fatalf("%d %q", r.Code, r.Stderr)
 	}
 }
 

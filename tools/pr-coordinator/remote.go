@@ -23,11 +23,7 @@ import (
 // remoteRtNotAdmitted is RT_NOT_ADMITTED: rt --admit-now declined the run.
 const remoteRtNotAdmitted = 75
 
-const (
-	remoteCertHostWaitSeconds = 2700
-	remoteCertHostPollSeconds = 30
-	remoteCertWaitLogInterval = 180
-)
+const remoteCertWaitLogInterval = 180
 
 func init() {
 	registerCommand("rt", remoteRtMain)
@@ -98,8 +94,8 @@ func remoteRemoteImpl(host string, argv []string, cwd string, o RunOpts) *Proc {
 		}
 		return remoteRun(argv, o)
 	}
-	spec := remoteSpec(host)
-	if Truthy(spec.Get("windows")) {
+	spec := P.mustHost(host)
+	if spec.Windows {
 		script := "$ErrorActionPreference='Stop'; "
 		if cwd != "" {
 			path := strings.TrimPrefix(cwd, "~/")
@@ -131,7 +127,7 @@ func remoteRemoteImpl(host string, argv []string, cwd string, o RunOpts) *Proc {
 		encoded := base64.StdEncoding.EncodeToString(raw)
 		return remoteRun(append(append([]string{}, ssh...), "powershell", "-NoProfile", "-EncodedCommand", encoded), o)
 	}
-	prefix := Str(spec.GetOr("shell_prefix", ""))
+	prefix := spec.ShellPrefix
 	directory := ""
 	if strings.HasPrefix(cwd, "~/") {
 		directory = `"$HOME"/` + ShlexQuote(cwd[2:])
@@ -144,35 +140,6 @@ func remoteRemoteImpl(host string, argv []string, cwd string, o RunOpts) *Proc {
 	}
 	command += ShlexJoin(argv)
 	return remoteRun(append(append([]string{}, ssh...), prefix+command), o)
-}
-
-// remoteSpec is P.hosts[host] (KeyError when unknown).
-func remoteSpec(host string) *Map {
-	spec, ok := P.Hosts.Get(host).(*Map)
-	if !ok {
-		panic(KeyError(host))
-	}
-	return spec
-}
-
-// remoteStrings converts a config list to strings.
-func remoteStrings(v any) []string {
-	var out []string
-	for _, x := range asList(v) {
-		out = append(out, Str(x))
-	}
-	return out
-}
-
-// remoteFloat is float(value) for a configured number.
-func remoteFloat(v any) float64 {
-	if f, ok := AsFloat(v); ok {
-		return f
-	}
-	if s, ok := v.(string); ok {
-		return parseFloat(s)
-	}
-	panic(TypeError("float() argument must be a string or a real number, not '" + typeName(v) + "'"))
 }
 
 // remoteEnvs is ",".join(envs.replace(",", " ").split()).
@@ -201,24 +168,25 @@ func remoteRtMain(raw []string) int {
 		}
 	}
 	if err == nil {
-		err = checkChoice("host", rest[0], P.Hosts.Keys())
+		err = checkChoice("host", rest[0], P.HostKeys())
 	}
 	if err != nil {
 		return cl.Fail(err)
 	}
 	host, wt := rest[0], resolvePath(rest[1])
-	spec := remoteSpec(host)
-	if !Truthy(spec.Get("ssh")) || Truthy(spec.Get("windows")) || !Truthy(spec.GetOr("rt", false)) {
+	spec := P.mustHost(host)
+	if spec.SSH == "" || spec.Windows || !spec.RT {
 		return cl.Fail(usagef("this host is not configured for POSIX remote testing"))
 	}
 	sha := remoteGit(wt, "rev-parse", "HEAD")
-	root := strings.TrimRight(IdxStr(spec, "checkout"), "/")
+	root := strings.TrimRight(spec.Checkout, "/")
 	name := filepath.Base(wt)
-	dest := fmt.Sprintf("%s/%s/rt-%s", root, Str(spec.GetOr("rt_root", "scratch")), name)
+	dest := fmt.Sprintf("%s/%s/rt-%s", root, spec.RTRoot, name)
 	if strings.ContainsAny(name, "\r\n/") || strings.Contains(name, ":") {
 		return cl.Fail(usagef("worktree name contains unsupported characters"))
 	}
-	envs := Str(P.Get("remote_tests", "envs", ""))
+	rt := &P.Cfg.RemoteTests
+	envs := rt.Envs
 	cl.Visit(func(f *flag.Flag) {
 		if f.Name == "envs" {
 			envs = *envsFlag
@@ -232,8 +200,12 @@ func remoteRtMain(raw []string) int {
 		"host_checkout":   root,
 		"envs":            remoteEnvs(envs),
 	}
-	admission := P.Expand(spec.GetOr("rt_admission", []any{}), "hosts."+host+".rt_admission", context)
-	prefix := P.Command("remote_tests", "prefix", spec.GetOr("rt_prefix", []any{}), context)
+	admission := P.Expand(spec.RTAdmission, context)
+	prefixCmd := rt.Prefix
+	if prefixCmd == nil {
+		prefixCmd = spec.RTPrefix
+	}
+	prefix := P.Expand(prefixCmd, context)
 	commandLine := append(append([]string{}, prefix...), gate...)
 	retry := NewRetry(P.Data, "rt", NewMap(
 		"head", sha,
@@ -241,7 +213,7 @@ func remoteRtMain(raw []string) int {
 		"worktree", wt,
 		"envs", context["envs"],
 		"command_line", ToAny(commandLine),
-		"settings", P.Settings.Get("remote_tests"),
+		"settings", *rt,
 		"spec", spec,
 	))
 	admitNow := *admitNowFlag
@@ -266,14 +238,14 @@ func remoteRtMain(raw []string) int {
 	if admitNow && !admitted() {
 		return declined()
 	}
-	prep := P.Command("remote_tests", "prepare", nil, context)
+	prep := P.Expand(rt.Prepare, context)
 	if len(prep) == 0 {
 		panic(ValueError("remote_tests.prepare must provision the configured remote worktree"))
 	}
-	excludes := remoteStrings(P.Get("remote_tests", "excludes", []any{".git", "out", ".venv", "node_modules", "target"}))
+	excludes := rt.Excludes
 	argv := []string{"rsync", "-as", "--delete"}
-	if Truthy(spec.Get("rsync_path")) {
-		argv = append(argv, "--rsync-path", Str(spec.Get("rsync_path")))
+	if spec.RsyncPath != "" {
+		argv = append(argv, "--rsync-path", spec.RsyncPath)
 	}
 	hasGit := false
 	for _, path := range excludes {
@@ -285,14 +257,14 @@ func remoteRtMain(raw []string) int {
 	if !hasGit {
 		panic(ValueError("remote_tests.excludes must keep .git"))
 	}
-	provision := P.Command("remote_tests", "provision", nil, context)
+	provision := P.Expand(rt.Provision, context)
 	retry.Check()
 	step := "prepare"
 	if e := Try(func() {
 		fmt.Fprintf(app.Stderr, "Remote tests: preparing %s:%s at %s\n", host, dest, sha[:min(9, len(sha))])
 		remoteRemote(host, prep, "", RunOpts{Timeout: 1800, Check: true})
 		step = "synchronize"
-		sync := append(append([]string{}, argv...), wt+"/", Str(spec.Get("ssh"))+":"+strings.TrimPrefix(dest, "~/")+"/")
+		sync := append(append([]string{}, argv...), wt+"/", spec.SSH+":"+strings.TrimPrefix(dest, "~/")+"/")
 		remoteRun(sync, RunOpts{Timeout: 1800, Check: true})
 		step = "provision"
 		if len(provision) > 0 {
@@ -329,16 +301,15 @@ func remoteRtMain(raw []string) int {
 
 // remoteCertArgsImpl is cert_args: placeholder values for certification hooks.
 func remoteCertArgsImpl(wt string, pr int, target, sha, base, host string) map[string]any {
-	spec := remoteSpec(host)
-	platform := Str(spec.GetOr("platform", ""))
-	root := Str(spec.GetOr("checkout", ""))
-	dest := fmt.Sprintf("%s/%s/certify-%s", strings.TrimRight(root, "/"), Str(spec.GetOr("cert_root", "scratch")), sha)
-	layers, _ := P.Get("certification", "layers", NewMap()).(*Map)
-	layer := layers.GetOr(target, target)
+	spec := P.mustHost(host)
+	platform := spec.Platform
+	root := spec.Checkout
+	dest := fmt.Sprintf("%s/%s/certify-%s", strings.TrimRight(root, "/"), spec.CertRoot, sha)
+	layer := P.Cfg.Certification.Layer(target)
 	if layer == "platform" {
 		layer = platform
 	}
-	config := Str(P.Get("certification", "remote_config", ""))
+	config := P.Cfg.Certification.RemoteConfig
 	remoteConfig := ""
 	if config != "" {
 		path := expandUser(config)
@@ -365,16 +336,10 @@ func remoteCertArgsImpl(wt string, pr int, target, sha, base, host string) map[s
 // remoteCertHostCommand is cert_host_command: a host override or the
 // project's local/remote hook.
 func remoteCertHostCommand(host, hook string, ctx map[string]any) []string {
-	spec := remoteSpec(host)
-	key := "cert_" + hook
-	if v, ok := spec.Lookup(key); ok {
-		return P.Expand(v, "", ctx)
+	if cmd := P.mustHost(host).CertHook(hook); cmd != nil {
+		return P.Expand(cmd, ctx)
 	}
-	kind := "local"
-	if len(P.SSH(host)) > 0 {
-		kind = "remote"
-	}
-	return P.Command("certification", kind+"_"+hook, nil, ctx)
+	return P.Expand(P.Cfg.Certification.Hook(len(P.SSH(host)) > 0, hook), ctx)
 }
 
 // remoteCertCapacity runs the host's admission hook; output carries the
@@ -448,16 +413,13 @@ func remoteCertReservation(snapshot *Map, names map[string]bool, wholeHost bool,
 func remoteCertHostStates(slots []string) iter.Seq2[string, string] {
 	return func(yield func(string, string) bool) {
 		controller := remoteAgentCoordStatus(nil)
-		threshold := remoteFloat(P.Get("certification", "long_hold_seconds", 3600))
+		threshold := P.Cfg.Certification.LongHoldSeconds
 		for _, key := range slots {
-			if !P.Hosts.Has(key) {
+			spec, ok := P.Host(key)
+			if !ok {
 				panic(ValueError("unknown certification host " + strconv.Quote(key)))
 			}
-			spec := remoteSpec(key)
-			alias := Str(spec.Get("ssh"))
-			if !Truthy(spec.Get("ssh")) {
-				alias = ""
-			}
+			alias := spec.SSH
 			names := map[string]bool{key: true}
 			if alias != "" {
 				names[alias] = true
@@ -475,14 +437,14 @@ func remoteCertHostStates(slots []string) iter.Seq2[string, string] {
 				}
 				continue
 			}
-			if alias != "" && Truthy(spec.Get("agent_coord")) {
+			if alias != "" && spec.AgentCoord {
 				host := key
 				worker := remoteAgentCoordStatus(func(argv []string, o RunOpts) *Proc {
 					return remoteRemote(host, argv, "", o)
 				})
 				workerNames := names
-				if lock := spec.Get("cert_worker_lock"); Truthy(lock) {
-					workerNames = map[string]bool{Str(lock): true}
+				if lock := spec.CertWorkerLock; lock != "" {
+					workerNames = map[string]bool{lock: true}
 					for n := range names {
 						workerNames[n] = true
 					}
@@ -558,8 +520,8 @@ func remoteCertRetry(pr int, target, sha, base, host string) *Retry {
 		"target", target,
 		"base", base,
 		"host", host,
-		"settings", P.Settings.Get("certification"),
-		"spec", remoteSpec(host),
+		"settings", P.Cfg.Certification,
+		"spec", P.mustHost(host),
 	))
 }
 
@@ -584,8 +546,7 @@ type RemoteCertifyOpts struct {
 
 // remoteCertify certifies wt at sha for one target and returns the exit code.
 func remoteCertify(wt string, pr int, target, sha, base string, o RemoteCertifyOpts) int {
-	slotsCfg, _ := P.Get("certification", "slots", NewMap()).(*Map)
-	slots := remoteStrings(slotsCfg.GetOr(target, []any{}))
+	slots := P.Cfg.Certification.Slots[target]
 	if len(slots) == 0 {
 		panic(ValueError("no hosts configured in certification.slots." + target))
 	}
@@ -618,7 +579,7 @@ func remoteCertify(wt string, pr int, target, sha, base string, o RemoteCertifyO
 		}
 		status("queued")
 		required := false
-		for _, t := range asList(P.Get("certification", "must_run", []any{})) {
+		for _, t := range P.Cfg.Certification.MustRun {
 			if t == target {
 				required = true
 			}
@@ -632,7 +593,7 @@ func remoteCertify(wt string, pr int, target, sha, base string, o RemoteCertifyO
 		for _, r := range retries {
 			retryOf[r.host] = r.retry
 		}
-		deadline := remoteMonotonic() + remoteFloat(P.Get("certification", "slot_timeout", 2700))
+		deadline := remoteMonotonic() + P.Cfg.Certification.SlotTimeout
 		for host == "pending" {
 			blocked := remoteBlockedHosts(retries)
 			if len(blocked) == len(retries) {
@@ -667,11 +628,11 @@ func remoteCertify(wt string, pr int, target, sha, base string, o RemoteCertifyO
 				if state == "busy" {
 					continue
 				}
-				preferred := remoteSpec(key).Get("cert_priority")
-				if preferred != target && remoteContains(waiting, preferred) {
+				preferred := P.mustHost(key).CertPriority
+				if preferred != "" && preferred != target && remoteContains(waiting, preferred) {
 					continue
 				}
-				n, _ := AsInt(remoteSpec(key).GetOr("slots", 1))
+				n := P.mustHost(key).Slots
 				for slot := 0; slot < n; slot++ {
 					if remoteTryLock(stack, fmt.Sprintf("cert-host-%s-%d.lock", key, slot)) {
 						host = key
@@ -723,19 +684,19 @@ func remoteCertify(wt string, pr int, target, sha, base string, o RemoteCertifyO
 			hostRetry.Observe("configuration", func() {
 				ctx = remoteCertArgs(wt, pr, target, sha, base, host)
 				isRemote = len(P.SSH(host)) > 0
-				kind := "local"
-				var def any = []any{"just", "certify"}
+				cert := &P.Cfg.Certification
+				kind, base, routed := "local", cert.LocalCommand, cert.RoutedLocalArgs
 				if isRemote {
-					kind, def = "remote", []any{}
+					kind, base, routed = "remote", cert.RemoteCommand, cert.RoutedRemoteArgs
 				}
-				command = P.Command("certification", kind+"_command", def, ctx)
+				command = P.Expand(base, ctx)
 				if len(command) == 0 {
 					panic(ValueError("certification." + kind + "_command is required"))
 				}
-				command = append(command, P.Command("certification", target+"_args", nil, ctx)...)
-				command = append(command, P.Expand(remoteSpec(host).GetOr("cert_args", []any{}), "", ctx)...)
+				command = append(command, P.Expand(cert.TargetArgs[target], ctx)...)
+				command = append(command, P.Expand(P.mustHost(host).CertArgs, ctx)...)
 				if o.Admitted != "" {
-					command = append(command, P.Command("certification", "routed_"+kind+"_args", nil, ctx)...)
+					command = append(command, P.Expand(routed, ctx)...)
 				}
 			})
 		}, retryActionErrors...); e != nil {
@@ -799,7 +760,7 @@ func remoteCertify(wt string, pr int, target, sha, base string, o RemoteCertifyO
 				}
 				prepare := remoteCertHostCommand(host, hook, ctx)
 				if o.Admitted == "" || len(prepare) > 0 {
-					if envs := P.Command("certification", "environments", nil, ctx); len(envs) > 0 {
+					if envs := P.Expand(P.Cfg.Certification.Environments, ctx); len(envs) > 0 {
 						ctx["envs"] = strings.TrimSpace(remoteRun(envs, RunOpts{Cwd: wt, CaptureStdout: true, Timeout: 180, Check: true}).Stdout)
 						prepare = remoteCertHostCommand(host, hook, ctx)
 					}
@@ -844,14 +805,14 @@ func remoteCertify(wt string, pr int, target, sha, base string, o RemoteCertifyO
 		// an error.
 		busy := false
 		if code != 0 {
-			for _, m := range remoteStrings(P.Get("certification", "busy_markers", []any{})) {
+			for _, m := range P.Cfg.Certification.BusyMarkers {
 				if strings.Contains(text, m) {
 					busy = true
 				}
 			}
 		}
 		failure := false
-		for _, m := range remoteStrings(P.Get("certification", "test_failure_markers", []any{})) {
+		for _, m := range P.Cfg.Certification.TestFailureMarkers {
 			if strings.Contains(text, m) {
 				failure = true
 			}
@@ -867,7 +828,7 @@ func remoteCertify(wt string, pr int, target, sha, base string, o RemoteCertifyO
 			}
 			hostRetry.Failed(kind, fmt.Sprintf("%s exited %d; output: %s (byte offset %d)", host, code, logPath, start))
 		}
-		busyRetries := remoteFloat(P.Get("certification", "busy_retries", 1))
+		busyRetries := P.Cfg.Certification.BusyRetries
 		retry = o.Admitted == "" && busy && float64(o.Attempt) < min(1, busyRetries)
 		if retry {
 			if e := Try(hostRetry.Check, "RetryLimit"); e != nil {
@@ -891,7 +852,7 @@ func remoteCertify(wt string, pr int, target, sha, base string, o RemoteCertifyO
 		return code
 	}
 	if retry {
-		remoteSleep(remoteFloat(P.Get("certification", "busy_retry_seconds", 120)))
+		remoteSleep(P.Cfg.Certification.BusyRetrySeconds)
 		return remoteCertify(wt, pr, target, sha, base, RemoteCertifyOpts{Attempt: o.Attempt + 1})
 	}
 	message := fmt.Sprintf("PR #%d: %s cert exit %d on %s (%s); log %s", pr, target, code, short, host, logPath)
@@ -900,7 +861,7 @@ func remoteCertify(wt string, pr int, target, sha, base string, o RemoteCertifyO
 	for k, v := range ctx {
 		values[k] = v
 	}
-	if notify := P.Command("certification", "notify", nil, values); len(notify) > 0 {
+	if notify := P.Expand(P.Cfg.Certification.Notify, values); len(notify) > 0 {
 		remoteRun(notify, RunOpts{Timeout: 30})
 	}
 	return code
@@ -923,9 +884,8 @@ func remoteCertMain(args []string) int {
 	if err == nil {
 		err = wantArgs(rest, 2, 2, "WORKTREE TARGET")
 	}
-	slots, _ := P.Get("certification", "slots", NewMap()).(*Map)
 	if err == nil {
-		err = checkChoice("target", rest[1], slots.Keys())
+		err = checkChoice("target", rest[1], P.Cfg.SlotKeys())
 	}
 	if err != nil {
 		return cl.Fail(err)
@@ -966,7 +926,7 @@ func remoteCertPrMain(args []string) int {
 	requested := rest[1:]
 	source := requested
 	if len(source) == 0 {
-		source = remoteStrings(P.Get("certification", "default_targets", []any{}))
+		source = P.Cfg.Certification.DefaultTargets
 	}
 	var targets []string
 	seen := map[string]bool{}
@@ -976,10 +936,9 @@ func remoteCertPrMain(args []string) int {
 			targets = append(targets, t)
 		}
 	}
-	slots, _ := P.Get("certification", "slots", NewMap()).(*Map)
 	unknown := func(names []string) bool {
 		for _, n := range names {
-			if !slots.Has(n) {
+			if _, ok := P.Cfg.Certification.Slots[n]; !ok {
 				return true
 			}
 		}
@@ -1013,12 +972,12 @@ func remoteCertPrMain(args []string) int {
 		stack.Push(remoteLocked(fmt.Sprintf("cert-worktree-pr-%d.lock", number), true, ""))
 	}
 	if certPolicyRouted() {
-		return remoteCertifyRoute(number, row, requested, slots, force)
+		return remoteCertifyRoute(number, row, requested, force)
 	}
 	base := Str(Idx(row, "baseRefOid"))
 	var runnable []string
 	for _, target := range targets {
-		hosts := remoteStrings(Idx(slots, target))
+		hosts := P.Cfg.Certification.Slots[target]
 		var retries []remoteHostRetry
 		for _, h := range hosts {
 			retries = append(retries, remoteHostRetry{h, remoteCertRetry(number, target, sha, base, h)})
@@ -1045,7 +1004,7 @@ func remoteCertPrMain(args []string) int {
 		"pr", number,
 		"head", sha,
 		"targets", ToAny(sortedRunnable),
-		"settings", P.Settings.Get("certification"),
+		"settings", P.Cfg.Certification,
 	))
 	var wt string
 	retry.Observe("prepare", func() {
@@ -1053,7 +1012,7 @@ func remoteCertPrMain(args []string) int {
 		WithLock(fmt.Sprintf("worktree-pr-%d.lock", number), true, "", func() {
 			wt = remotePrepareWorktree(number, row, "cert")
 		})
-		prep := P.Command("certification", "controller_prepare", nil, map[string]any{"pr": number, "sha": sha, "worktree": wt})
+		prep := P.Expand(P.Cfg.Certification.ControllerPrepare, map[string]any{"pr": number, "sha": sha, "worktree": wt})
 		if len(prep) > 0 {
 			remoteRun(prep, RunOpts{Cwd: wt, Timeout: 1800, Check: true})
 		}
@@ -1144,7 +1103,7 @@ func remoteTryAdmitCertHostImpl(pr int, target, sha, base string, hosts []string
 			slotStack := &remoteExitStack{}
 			defer slotStack.Close()
 			acquired := false
-			n, _ := AsInt(remoteSpec(host).GetOr("slots", 1))
+			n := P.mustHost(host).Slots
 			for slot := 0; slot < n; slot++ {
 				if remoteTryLock(slotStack, fmt.Sprintf("cert-host-%s-%d.lock", host, slot)) {
 					acquired = true
@@ -1222,12 +1181,12 @@ func remoteAdmitCertHost(pr int, layer string, targets []remoteLayerTarget, sha,
 	if o.WaitSeconds != nil {
 		waitSeconds = *o.WaitSeconds
 	} else {
-		waitSeconds = remoteFloat(P.Get("certification", "cert_host_wait", remoteCertHostWaitSeconds))
+		waitSeconds = P.Cfg.Certification.CertHostWait
 	}
 	if o.PollSeconds != nil {
 		pollSeconds = *o.PollSeconds
 	} else {
-		pollSeconds = remoteFloat(P.Get("certification", "cert_host_poll", remoteCertHostPollSeconds))
+		pollSeconds = P.Cfg.Certification.CertHostPoll
 	}
 	logInterval := float64(remoteCertWaitLogInterval)
 	if o.LogInterval != nil {
@@ -1311,7 +1270,7 @@ func remoteHas(list []string, s string) bool {
 
 // remoteCertifyRoute certifies the layers the ready router requires on
 // mapped local hosts, leaving the rest to hosted CI.
-func remoteCertifyRoute(pr int, row *Map, requested []string, slots *Map, force bool) int {
+func remoteCertifyRoute(pr int, row *Map, requested []string, force bool) int {
 	sha, base := IdxStr(row, "headRefOid"), Str(Idx(row, "baseRefOid"))
 	path := certPolicyPlannedPath(pr, sha, base)
 	MkdirMode(filepath.Dir(path), 0o700, false, true)
@@ -1328,7 +1287,7 @@ func remoteCertifyRoute(pr int, row *Map, requested []string, slots *Map, force 
 		panic(&PyErr{Type: "ValueError", Msg: "ready router unavailable: " + detail, Cause: e})
 	}
 
-	mapping := certPolicyRoutedTargets(layers, slots)
+	mapping := certPolicyRoutedTargets(layers)
 	for _, t := range requested {
 		if mapping.Map(t).Len() == 0 {
 			panic(ValueError("explicit certification targets must match the ready router plan"))
@@ -1370,7 +1329,7 @@ func remoteCertifyRoute(pr int, row *Map, requested []string, slots *Map, force 
 	}
 	var pendingLayers []string
 	for layer := range layers {
-		if latest.Get(P.CertPrefix+layer) != "success" {
+		if latest.Get(P.Cfg.Certification.StatusPrefix+layer) != "success" {
 			pendingLayers = append(pendingLayers, layer)
 		}
 	}
@@ -1382,7 +1341,7 @@ func remoteCertifyRoute(pr int, row *Map, requested []string, slots *Map, force 
 		return a < b
 	})
 	for _, layer := range pendingLayers {
-		st := latest.Get(P.CertPrefix + layer)
+		st := latest.Get(P.Cfg.Certification.StatusPrefix + layer)
 		if st == "pending" || st == "error" || attempted.Has(layer) {
 			hosted[layer] = true
 			continue
@@ -1418,7 +1377,7 @@ func remoteCertifyRoute(pr int, row *Map, requested []string, slots *Map, force 
 	}
 	var initial []initialItem
 	var waiting []waitingItem
-	waitSeconds := max(0.0, remoteFloat(P.Get("certification", "cert_host_wait", remoteCertHostWaitSeconds)))
+	waitSeconds := max(0.0, P.Cfg.Certification.CertHostWait)
 	func() {
 		ok := false
 		defer func() {

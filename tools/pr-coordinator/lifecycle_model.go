@@ -3,6 +3,7 @@ package main
 // Turn timing evidence into visible intervals and non-overlapping PR-hours.
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"regexp"
@@ -396,7 +397,7 @@ func lifecycleModelCertifications(number int, history *Map, statuses *Map, head 
 	for _, sha := range statuses.Keys() {
 		for _, e := range asList(statuses.Get(sha)) {
 			entry := e.(*Map)
-			k := key{sha, strings.TrimPrefix(IdxStr(entry, "context"), P.CertPrefix)}
+			k := key{sha, strings.TrimPrefix(IdxStr(entry, "context"), P.Cfg.Certification.StatusPrefix)}
 			groups[k] = append(group(k), lmMilestone{at: lmStamp(Idx(entry, "created_at")), state: Str(Idx(entry, "state")),
 				url: Idx(entry, "target_url"), source: "GitHub commit status"})
 		}
@@ -415,11 +416,13 @@ func lifecycleModelCertifications(number int, history *Map, statuses *Map, head 
 		}
 		short, target := Str(Idx(cert, "sha")), Str(Idx(cert, "target"))
 		sha := lmShaFor(statuses, short)
-		layers, _ := P.Get("certification", "layers", NewMap()).(*Map)
-		layer := Str(layers.GetOr(target, nameOf(target)))
+		layer := nameOf(target)
+		if l, ok := P.Cfg.Certification.Layers[target]; ok {
+			layer = l
+		}
 		if layer == "platform" {
 			host, _ := cert.Get("host").(string)
-			layer = Str(P.Hosts.Map(host).GetOr("platform", nameOf(target)))
+			layer = cmp.Or(P.HostSpec(host).Platform, nameOf(target))
 		}
 		k := key{sha, layer}
 		groups[k] = append(group(k), lmMilestone{at: lmStamp(Idx(cert, "at")), state: Str(Idx(cert, "status")),

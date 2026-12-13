@@ -347,7 +347,7 @@ func TestSupervisorIdleRespectsConfiguredCreatorOnlyLabel(t *testing.T) {
 	bad := filepath.Join(c.Root, "bad-creator-only.toml")
 	c.WriteFile(bad, "[github]\nrepo = \"example/gadgets\"\nowner = \"owner\"\n[labels]\ncreator_only = 42\n")
 	_, err := NewProject("gadgets", ProjectOpts{ConfigFile: bad, DataDir: c.Data, ReadConfig: true})
-	if err == nil || err.Type != "ValueError" || !strings.Contains(err.Msg, "invalid labels.creator_only") {
+	if err == nil || !strings.Contains(err.Error(), "labels.creator_only") {
 		t.Fatal(err)
 	}
 }
@@ -448,7 +448,7 @@ func TestIdleEventRearmsOnlyAfterWorkAndSharesDashboardMarker(t *testing.T) {
 		hostActivityUpdateIdle(state, project, &since)
 		later := since + 60
 		busy := hostActivityUpdateIdle(state, project, &later)
-		coordDeriveMachines(state, project.Hosts, busy)
+		coordDeriveMachines(state, project.Cfg.Hosts, busy)
 		c.WriteJSON(path, state)
 	}
 	qualify(start)

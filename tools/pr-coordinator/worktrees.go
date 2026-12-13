@@ -22,7 +22,7 @@ func worktreesIsCertTree(path string) bool {
 		return false
 	}
 	rel = filepath.ToSlash(rel)
-	pattern := filepath.ToSlash(filepath.Clean(Str(P.Get("paths", "cert_pattern", "wt-cert{pr}"))))
+	pattern := filepath.ToSlash(filepath.Clean(P.Cfg.Paths.CertPattern))
 	regex := strings.ReplaceAll(regexp.QuoteMeta(pattern), regexp.QuoteMeta("{pr}"), `\d+`)
 	return regexp.MustCompile(`\A(?:` + regex + `)\z`).MatchString(rel)
 }

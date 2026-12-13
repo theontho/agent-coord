@@ -28,8 +28,7 @@ func yieldRunnersCancelled() string { return filepath.Join(P.Data, "yield_cancel
 
 // yieldRunnersGrace is the minutes a priority job may wait before agents yield.
 func yieldRunnersGrace() float64 {
-	f, _ := AsFloat(P.Get("landing", "yield_grace_minutes", 3))
-	return f
+	return P.Cfg.Landing.YieldGraceMinutes
 }
 
 func yieldRunnersAPI(path string) *Map {
@@ -149,12 +148,12 @@ func yieldRunnersMain() {
 	for _, p := range prs {
 		pm := p.(*Map)
 		names := yieldRunnersLabelNames(pm)
-		if (names[P.Priority] || names[P.LandAsap]) && !names[P.HandsOff] {
+		if (names[P.Cfg.Labels.Priority] || names[P.Cfg.Labels.LandAsap]) && !names[P.Cfg.Labels.HandsOff] {
 			priorityBranches[Str(Idx(pm, "headRefName"))] = true
 		}
 		author, _ := pm.Get("author").(*Map)
 		if JSONEqual(author.Get("login"), P.Owner) && !Truthy(pm.Get("isCrossRepository")) &&
-			!(names[P.HandsOff] || names[P.Priority] || names[P.LandAsap]) {
+			!(names[P.Cfg.Labels.HandsOff] || names[P.Cfg.Labels.Priority] || names[P.Cfg.Labels.LandAsap]) {
 			ours[[2]string{Str(Idx(pm, "headRefName")), Str(Idx(pm, "headRefOid"))}] = true
 		}
 	}

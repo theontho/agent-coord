@@ -12,6 +12,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/config"
 )
 
 func testsMetricsAnnotations() string { return filepath.Join(P.Data, "tests_inventory_annotations") }
@@ -23,11 +25,14 @@ const testsMetricsInfra = `(?i)lost (?:communication|connection)|runner (?:has |
 	`github actions service (?:is |was )?(?:unavailable|degraded)`
 
 func testsMetricsGates() []any {
-	return evidenceIter(P.Get("landing", "aggregate_checks", []any{"required"}))
+	return ToAny(P.Cfg.Landing.AggregateChecks)
 }
 
-func testsMetricsSuiteFiles() []any { return evidenceIter(P.Get("tests", "suite_workflows", []any{})) }
-func testsMetricsBuckets() *Map     { return evidenceAsMap(P.Get("tests", "areas", NewMap())) }
+func testsMetricsSuiteFiles() []any { return ToAny(P.Cfg.Tests.SuiteWorkflows) }
+func testsMetricsBuckets() *Map {
+	areas := P.Cfg.Tests.Areas
+	return tableMap(areas, config.Ordered(P.Cfg, areas, "tests", "areas"))
+}
 
 // testsMetricsRepoGit runs git in the checkout (patchable).
 var testsMetricsRepoGit = func(args ...string) string {
@@ -52,13 +57,10 @@ func testsMetricsSourceChange(files []string) map[string]string {
 	root := testsInventoryRoot()
 	modules := map[string]string{}
 	var importRoots []string
-	for _, r := range evidenceIter(P.Get("tests", "python_import_roots", []any{"src", "."})) {
-		importRoots = append(importRoots, evidenceJoin(root, Str(r)))
+	for _, r := range P.Cfg.Tests.PythonImportRoots {
+		importRoots = append(importRoots, evidenceJoin(root, r))
 	}
-	var sourceRoots []string
-	for _, r := range evidenceIter(P.Get("tests", "source_roots", []any{"src", "scripts"})) {
-		sourceRoots = append(sourceRoots, Str(r))
-	}
+	sourceRoots := P.Cfg.Tests.SourceRoots
 	for _, r := range sourceRoots {
 		for _, source := range evidenceGlob(evidenceJoin(root, r), "**/*.py") {
 			for _, parent := range importRoots {
@@ -911,7 +913,7 @@ func evidenceStr(v any) string {
 
 // testsMetricsTestTiers runs tests.tiers_command with the sorted file list.
 func testsMetricsTestTiers(files []string) *Map {
-	command := P.Command("tests", "tiers_command", nil, nil)
+	command := P.Expand(P.Cfg.Tests.TiersCommand, nil)
 	if len(command) == 0 {
 		return NewMap()
 	}
@@ -975,11 +977,8 @@ func testsMetricsEvidenceSummary(reportData *Map, runs []any) *Map {
 		}
 	}
 
-	pattern := Str(P.Get("tests", "test_file_pattern", `tests/(?:[^/]+/)*test_[^/]+\.py`))
-	var roots []string
-	for _, r := range evidenceIter(P.Get("tests", "test_roots", []any{"tests"})) {
-		roots = append(roots, Str(r))
-	}
+	pattern := P.Cfg.Tests.TestFilePattern
+	roots := P.Cfg.Tests.TestRoots
 	trackedSet := map[string]bool{}
 	for _, file := range splitLines(testsMetricsRepoGit(append([]string{"ls-files"}, roots...)...)) {
 		if evidenceFull(pattern, file) != nil {

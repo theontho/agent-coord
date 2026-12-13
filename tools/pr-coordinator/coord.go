@@ -11,23 +11,26 @@ package main
 //	sync               # refresh PR titles/list from gh
 
 import (
+	"cmp"
 	"flag"
 	"fmt"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/config"
 )
 
 func coordStatePath() string { return filepath.Join(P.Data, "state.json") }
 
 // coordDeriveMachines builds machine cards from dashboard work and host probes.
-func coordDeriveMachines(s *Map, hosts *Map, busy map[string]bool) {
+func coordDeriveMachines(s *Map, hosts []*config.Host, busy map[string]bool) {
 	certs := s.List("certs")
 	machines := []any{}
-	for _, host := range hosts.Keys() {
-		spec := hosts.Map(host)
-		if !Truthy(spec.GetOr("dashboard", true)) {
+	for _, spec := range hosts {
+		host := spec.Key
+		if !spec.Dashboard {
 			continue
 		}
 		var running, queued []*Map
@@ -71,7 +74,7 @@ func coordDeriveMachines(s *Map, hosts *Map, busy map[string]bool) {
 			}
 			task += strings.Join(tests, "; ")
 		}
-		if !Truthy(spec.Get("ssh")) {
+		if spec.SSH == "" {
 			prefix := "coordinator, dashboard, implementer agents"
 			if task != "" {
 				task = prefix + "; " + task
@@ -101,8 +104,8 @@ func coordDeriveMachines(s *Map, hosts *Map, busy map[string]bool) {
 			task += "idle since " + stamp
 		}
 		machines = append(machines, NewMap(
-			"name", spec.GetOr("display", host),
-			"os", spec.GetOr("description", spec.GetOr("platform", "")),
+			"name", spec.DisplayName(),
+			"os", cmp.Or(spec.Description, spec.Platform),
 			"status", status,
 			"task", task,
 		))
@@ -380,7 +383,7 @@ func coordMain(argv []string) int {
 			tracked := P.Authors[pr.Map("author").Str("login")] && pr.Map("author").Get("login") != nil
 			for _, l := range pr.List("labels") {
 				name := l.(*Map).Str("name")
-				if name == P.Priority || name == P.LandAsap {
+				if name == P.Cfg.Labels.Priority || name == P.Cfg.Labels.LandAsap {
 					tracked = true
 				}
 			}
@@ -424,7 +427,7 @@ func coordMain(argv []string) int {
 		sortByNumber(prs)
 		s.Set("prs", prs)
 	}
-	coordDeriveMachines(s, P.Hosts, hostActivityUpdateIdle(s, P, nil))
+	coordDeriveMachines(s, P.Cfg.Hosts, hostActivityUpdateIdle(s, P, nil))
 	s.Set("updated", Now())
 	Save(coordStatePath(), s)
 	return 0

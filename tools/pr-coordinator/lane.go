@@ -58,28 +58,11 @@ func laneOpenPr(number string) bool {
 	return Idx(landingJSONGh("pr", "view", number, "--json", "state"), "state") == "OPEN"
 }
 
-// lanePyInt is int(value) for config and file values.
-func lanePyInt(v any) int {
-	if s, ok := v.(string); ok {
-		return parseInt(s)
-	}
-	if n, ok := v.(float64); ok {
-		return int(n)
-	}
-	n, ok := AsInt(v)
-	if !ok {
-		panic(TypeError(fmt.Sprintf("int() argument must be a string, a bytes-like object or a real number, not '%s'", typeName(v))))
-	}
-	return n
-}
-
-func lanePriority(name string) []int {
-	values := asList(P.Get("lane", name, []any{}))
+// lanePriority is the configured lane.NAME list (top or priority) plus the
+// PR numbers in the lane.NAME lock file.
+func lanePriority(name string, configured []int) []int {
 	path := filepath.Join(P.Data, "locks", "lane."+name)
-	var all []int
-	for _, v := range values {
-		all = append(all, lanePyInt(v))
-	}
+	all := append([]int{}, configured...)
 	if Exists(path) {
 		for _, f := range strings.Fields(ReadText(path)) {
 			all = append(all, parseInt(f))
@@ -120,7 +103,7 @@ func laneAcquire(number int) bool {
 	if Exists(laneHolders()) {
 		rows = splitLines(ReadText(laneHolders()))
 	}
-	hold, _ := AsFloat(P.Get("lane", "hold_seconds", 7200))
+	hold := P.Cfg.Lane.HoldSeconds
 	holders := map[int]int{}
 	var order []int
 	for _, row := range rows {
@@ -150,7 +133,7 @@ func laneAcquire(number int) bool {
 		allTrain[IdxInt(row, "pr")] = Str(Idx(row, "worktree"))
 	}
 	mine := laneRef(number, allTrain)
-	top, favored := lanePriority("top"), lanePriority("priority")
+	top, favored := lanePriority("top", P.Cfg.Lane.Top), lanePriority("priority", P.Cfg.Lane.Priority)
 	var waitFor []int
 	if !laneContains(top, number) {
 		waitFor = append(waitFor, top...)

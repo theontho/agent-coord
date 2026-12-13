@@ -35,11 +35,10 @@ func eventsKnownFile() string { return filepath.Join(P.Data, "events_known.json"
 
 // eventsIgnoredChecks is IGNORED_CHECKS.
 func eventsIgnoredChecks() []string {
-	var out []string
-	for _, p := range asList(P.Get("events", "ignored_check_prefixes", []any{P.CertPrefix})) {
-		out = append(out, Str(p))
+	if prefixes := P.Cfg.Events.IgnoredCheckPrefixes; prefixes != nil {
+		return prefixes
 	}
-	return out
+	return []string{P.Cfg.Certification.StatusPrefix}
 }
 
 func eventsEmptyJournal() *Map {
@@ -99,7 +98,7 @@ func eventsMainFailures() []eventItem {
 			` | "\(.name)\t\(.html_url)"`)
 	var events []eventItem
 	known := map[string]bool{}
-	for _, k := range asList(P.Get("events", "known_checks", []any{})) {
+	for _, k := range P.Cfg.Events.KnownChecks {
 		known[Repr(k)] = true
 	}
 	for _, k := range asList(Load(eventsKnownFile(), []any{})) {
@@ -259,13 +258,13 @@ func eventsReachableIdleHosts(state *Map, project *Project, now float64) []strin
 	if d := now - o; !(0 <= d && d <= hostActivityProbeWindow(project)) {
 		return nil
 	}
-	busy := hostActivityBusyHosts(state, project.Hosts)
+	busy := hostActivityBusyHosts(state, project.Cfg.Hosts)
 	hosts := state.Map("hosts")
 	var out []string
-	for _, key := range project.Hosts.Keys() {
-		spec := project.Hosts.Map(key)
+	for _, spec := range project.Cfg.Hosts {
+		key := spec.Key
 		obs := hosts.Map(key)
-		if Truthy(spec.GetOr("idle_alert", true)) && !busy[key] && obs.Truthy("reachable") && Truthy(obs.GetOr("activity_known", true)) {
+		if spec.IdleAlert && !busy[key] && obs.Truthy("reachable") && Truthy(obs.GetOr("activity_known", true)) {
 			out = append(out, key)
 		}
 	}
@@ -273,7 +272,7 @@ func eventsReachableIdleHosts(state *Map, project *Project, now float64) []strin
 }
 
 func eventsIdleHosts(state *Map, project *Project, now float64) []eventItem {
-	threshold, _ := AsFloat(project.Get("events", "idle_minutes", 45))
+	threshold := float64(project.Cfg.Events.IdleMinutes)
 	var events []eventItem
 	for _, key := range eventsReachableIdleHosts(state, project, now) {
 		observedAt, _ := AsFloat(Idx(state, "hosts_observed_at"))
@@ -285,7 +284,7 @@ func eventsIdleHosts(state *Map, project *Project, now float64) []eventItem {
 		s, _ := AsFloat(since)
 		if observedAt-s >= threshold*60 {
 			minutes := int(math.Floor((observedAt - s) / 60))
-			host := Str(project.Hosts.Map(key).GetOr("display", key))
+			host := project.HostSpec(key).DisplayName()
 			events = append(events, eventItem{
 				fmt.Sprintf("idle:%s:%s", key, Str(Idx(episode, "id"))),
 				fmt.Sprintf("IDLE: %s has had no agent, lease or long run for %d min", host, minutes),
@@ -325,15 +324,15 @@ func eventsSignedInLogin() string {
 // eventsEligibleIssue returns the first eligible open issue number (nil if none).
 func eventsEligibleIssue() any {
 	args := []string{"issue", "list", "--repo", P.Repo, "--state", "open", "--limit", "1000", "--json", "number,state,labels,author"}
-	if search := P.Get("events", "queue_search", ""); Truthy(search) {
-		args = append(args, "--search", Str(search))
+	if search := P.Cfg.Events.QueueSearch; search != "" {
+		args = append(args, "--search", search)
 	}
 	out := eventsGh(args...)
 	if out == "" {
 		return nil
 	}
-	machinePrefix := casefold(Str(P.Get("labels", "machine_prefix", "machine-")))
-	creatorOnly := casefold(Str(P.Get("labels", "creator_only", "creator-only")))
+	machinePrefix := casefold(P.Cfg.Labels.MachinePrefix)
+	creatorOnly := casefold(P.Cfg.Labels.CreatorOnly)
 	parsed, err := JSONLoadsString(out)
 	if err != nil {
 		panic(err)
@@ -430,7 +429,7 @@ func eventsHeartbeat(ownerResume bool) {
 		since := eventsActivitySince(supervisor)
 		if ownerResume && Truthy(since) {
 			minutes := eventsInactiveMinutes(since, at)
-			limit, _ := AsInt(P.Get("events", "supervisor_idle_minutes", 30))
+			limit := P.Cfg.Events.SupervisorIdleMinutes
 			if minutes >= limit {
 				eventsAppend(journal, NewMap(
 					"id", "owner-resume:"+Str(since),
@@ -538,7 +537,7 @@ func eventsCollect(legacyBaseline bool) {
 		}
 	})
 	key := "supervisor-idle:" + Str(since)
-	limit, _ := AsInt(P.Get("events", "supervisor_idle_minutes", 30))
+	limit := P.Cfg.Events.SupervisorIdleMinutes
 	if !seen[key] && eventsInactiveMinutes(since, at) >= limit {
 		eventsCollectSupervisorIdle(key, since)
 	}
@@ -581,7 +580,7 @@ func eventsCollectSupervisorIdle(key string, since any) {
 		}
 		names := make([]string, len(hosts))
 		for i, host := range hosts {
-			names[i] = Str(P.Hosts.Map(host).GetOr("display", host))
+			names[i] = P.HostSpec(host).DisplayName()
 		}
 		at := eventsTimestamp()
 		minutes := eventsInactiveMinutes(since, at)
@@ -604,7 +603,7 @@ func eventsCollectMain(args []string) int {
 	if _, err := cl.Parse(args); err != nil {
 		return cl.Fail(err)
 	}
-	interval, _ := AsFloat(P.Get("events", "interval", 90))
+	interval := float64(P.Cfg.Events.Interval)
 	release := Locked(eventsProducerLock, true, "")
 	defer release()
 	for {
@@ -733,7 +732,7 @@ func eventsMain(args []string) int {
 			err = usagef("interval is for legacy polling, not --wait")
 		}
 	} else if err == nil {
-		interval, _ = AsFloat(P.Get("events", "interval", 90))
+		interval = float64(P.Cfg.Events.Interval)
 	}
 	if err == nil && (len([]rune(*consumer)) > 64 || !slugRe.MatchString(*consumer)) {
 		err = usagef("consumer must be a slug of at most 64 characters")

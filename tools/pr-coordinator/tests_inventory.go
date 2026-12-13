@@ -38,16 +38,7 @@ func testsInventoryActivity() string { return filepath.Join(P.Data, "tests_inven
 func testsInventoryRunList() string  { return filepath.Join(P.Data, "tests_inventory_run_list.json") }
 func testsInventoryBase() string     { return "repos/" + P.Repo }
 
-// testsInventoryDays is tests.activity_days (int or float).
-func testsInventoryDays() any { return P.Get("tests", "activity_days", 7) }
-
-func testsInventoryDaysFloat() float64 {
-	f, ok := AsFloat(testsInventoryDays())
-	if !ok {
-		panic(TypeError("unsupported operand type(s) for /: 'int' and '" + typeName(testsInventoryDays()) + "'"))
-	}
-	return f
-}
+func testsInventoryDaysFloat() float64 { return P.Cfg.Tests.ActivityDays }
 
 // testsInventoryNearestMain prints the project's test selection.
 func testsInventoryNearestMain(args []string) int {
@@ -56,7 +47,7 @@ func testsInventoryNearestMain(args []string) int {
 	if err == nil && len(files) == 0 {
 		err = usagef("provide the changed files")
 	}
-	argv := P.Command("tests", "nearest_command", nil, nil)
+	argv := P.Expand(P.Cfg.Tests.NearestCommand, nil)
 	if err == nil && len(argv) == 0 {
 		err = usagef("no tests.nearest_command configured; select targeted tests manually")
 	}
@@ -65,7 +56,7 @@ func testsInventoryNearestMain(args []string) int {
 	}
 	root := strings.TrimRight(Run([]string{"git", "rev-parse", "--show-toplevel"},
 		RunOpts{Capture: true, Check: true, Timeout: 10}).Stdout, "\n")
-	timeout, _ := AsFloat(P.Get("tests", "nearest_timeout", 120))
+	timeout := P.Cfg.Tests.NearestTimeout
 	return Run(append(append([]string{}, argv...), files...), RunOpts{Cwd: root, Timeout: timeout}).Code
 }
 
@@ -205,11 +196,11 @@ func testsInventoryWorkflowsRuns(workflows []string, start, end time.Time) []any
 	groups := make([][]any, len(workflows))
 	evidenceParallel(len(workflows), 4, func(i int) {
 		workflow := workflows[i]
-		events := evidenceAsMap(P.Get("tests", "workflow_events", NewMap())).Get(workflow)
-		if Truthy(events) {
+		events := P.Cfg.Tests.WorkflowEvents[workflow]
+		if len(events) > 0 {
 			var runs []any
-			for _, event := range evidenceIter(events) {
-				runs = append(runs, testsInventoryListRuns(start, end, workflow, [2]string{"event", Str(event)})...)
+			for _, event := range events {
+				runs = append(runs, testsInventoryListRuns(start, end, workflow, [2]string{"event", event})...)
 			}
 			groups[i] = runs
 			return
@@ -384,7 +375,7 @@ var testsInventoryRunFields = []string{"id", "name", "path", "event", "status", 
 func testsInventoryFetchActivity(now time.Time) ([]any, []string) {
 	MkdirMode(testsInventoryRunCache(), 0o777, false, true)
 	var workflows []string
-	for _, file := range evidenceGlob(testsInventoryRoot(), Str(P.Get("tests", "workflow_glob", ".github/workflows/*.y*ml"))) {
+	for _, file := range evidenceGlob(testsInventoryRoot(), P.Cfg.Tests.WorkflowGlob) {
 		workflows = append(workflows, filepath.Base(file))
 	}
 	days := testsInventoryDaysFloat()
@@ -423,7 +414,7 @@ func testsInventoryCollectAttempts(runs []any) ([]any, []string) {
 	flushStdout()
 	failures := []string{}
 	source := testsInventoryNewJobsSource()
-	priority := evidenceIter(P.Get("tests", "priority_workflows", []any{}))
+	priority := ToAny(P.Cfg.Tests.PriorityWorkflows)
 	ordered := append([]any(nil), runs...)
 	key := func(r any) []any {
 		name := evidencePathName(strings.SplitN(IdxStr(r, "path"), "@", 2)[0])

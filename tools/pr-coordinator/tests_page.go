@@ -103,7 +103,7 @@ func testsPageTable(title string, headers []string, rows [][]string) string {
 // testsPageStageOverview lists stages with the workflows that run in each.
 func testsPageStageOverview(spec *Map) string {
 	var lines strings.Builder
-	highlights := evidenceAsMap(P.Get("tests", "stage_highlights", NewMap()))
+	highlights := testsPolicyTable(P.Cfg.Tests.StageHighlights, "stage_highlights")
 	stages := testsPolicyStages()
 	details := testsPolicyDetails()
 	for _, key := range stages.Keys() {
@@ -409,7 +409,7 @@ func testsPageRenderUncached() string {
 	}
 	tokens := map[string]string{
 		"FRESH":              freshness,
-		"POLICY":             "Current rules from checkout <code>" + testsPageEsc(data.GetOr("head", "HEAD")) + "</code>. " + testsPageEsc(P.Get("tests", "policy_note", "")),
+		"POLICY":             "Current rules from checkout <code>" + testsPageEsc(data.GetOr("head", "HEAD")) + "</code>. " + testsPageEsc(P.Cfg.Tests.PolicyNote),
 		"STAGES":             testsPageStageOverview(spec),
 		"JOB_STATS":          jobStats,
 		"HISTORICAL_OS_COST": historical,

@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/config"
 )
 
 func TestHostSnapshotReportsIoLeaseAsWork(t *testing.T) {
@@ -37,10 +39,10 @@ func TestIssue36ControllerLockKeepsMacbookWithoutAgentCoordBusy(t *testing.T) {
 	c := NewFixture(t)
 	project := readIdleProject(c, readIntPtr(1))
 	project.Prepare()
-	project.Hosts = NewMap(
-		"macbook", NewMap("ssh", "macbook", "aliases", []any{"mahyar-pro-14"}, "process_probe", "ps"),
-		"worker", NewMap("ssh", "worker", "process_probe", "ps"),
-	)
+	macbook, worker := config.DefaultHost("macbook"), config.DefaultHost("worker")
+	macbook.SSH, macbook.Aliases, macbook.ProcessProbe = "macbook", []string{"mahyar-pro-14"}, "ps"
+	worker.SSH, worker.ProcessProbe = "worker", "ps"
+	project.Cfg.Hosts = []*config.Host{macbook, worker}
 	snapshot := c.ReadJSON(filepath.Join(toolDir(), "fixtures/controller-reserved-host.json")).(*Map)
 	Patch(t, &P, project)
 	Patch(t, &collectHostsRun, func(argv []string, timeout float64) string {

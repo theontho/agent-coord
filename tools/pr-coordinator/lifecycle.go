@@ -425,8 +425,7 @@ func lifecycleCollect() {
 	sort.Ints(numbers)
 	prs := cache.Timelines(numbers)
 	lifecycleResolveAgentQuestions(prs)
-	reviewer := lifecycleFullmatch(Str(P.Get("drafts", "reviewer_pattern",
-		`(?i)^(?:app/)?copilot(?:-pull-request-reviewer)?(?:\[bot\])?$`)))
+	reviewer := lifecycleFullmatch(P.Cfg.Drafts.ReviewerPattern)
 	reviews := []any{}
 	for _, item := range prs {
 		pr := item.PR
@@ -545,7 +544,7 @@ func lifecycleCollect() {
 			statuses.Set(sha, cache.Get("statuses:"+sha, ttl, func() any {
 				var kept []any
 				for _, s := range lifecycleRest(fmt.Sprintf("commits/%s/statuses", sha), "") {
-					if strings.HasPrefix(IdxStr(s, "context"), P.CertPrefix) {
+					if strings.HasPrefix(IdxStr(s, "context"), P.Cfg.Certification.StatusPrefix) {
 						kept = append(kept, s)
 					}
 				}

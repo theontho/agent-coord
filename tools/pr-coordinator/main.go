@@ -234,7 +234,7 @@ func runStack(ctx context.Context, args []string) int {
 		dashboard = append(dashboard, "--read-only")
 	}
 	commands := [][]string{dashboard, {"collect"}, {"event-collect"}}
-	if Truthy(P.Get("efficiency", "weekly", false)) {
+	if P.Cfg.Efficiency.Weekly {
 		commands = append(commands, []string{"report", "--weekly"})
 	}
 	if *landing {
@@ -309,7 +309,7 @@ func extraCommand(command string, args []string) int {
 		for landingPaused() {
 			app.Clock.Sleep(120 * time.Second)
 		}
-		capacity := P.Command("landing", "ci_capacity", nil, nil)
+		capacity := P.Expand(P.Cfg.Landing.CICapacity, nil)
 		if len(capacity) == 0 {
 			return 0
 		}
@@ -338,7 +338,7 @@ func extraCommand(command string, args []string) int {
 			err = wantArgs(rest, 1, 1, "HOST")
 		}
 		if err == nil {
-			err = checkChoice("host", rest[0], P.Hosts.Keys())
+			err = checkChoice("host", rest[0], P.HostKeys())
 		}
 		if err != nil {
 			return cl.Fail(err)
@@ -501,11 +501,12 @@ func runMain(ctx context.Context, argv []string) (code int) {
 			helpOnly = true
 		}
 	}
-	p, perr := NewProject(project, ProjectOpts{
+	p, err := NewProject(project, ProjectOpts{
 		ConfigFile: *configFile, DataDir: *dataDir, Required: !helpOnly, ReadConfig: true,
 	})
-	if perr != nil {
-		panic(perr)
+	if err != nil {
+		fmt.Fprintf(app.Stderr, "pr-coord: %v\n", err)
+		return 1
 	}
 	P = p
 	if !helpOnly {

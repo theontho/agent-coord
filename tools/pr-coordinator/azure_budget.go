@@ -11,58 +11,24 @@ import (
 	"time"
 )
 
-// azureBudgetSettings is the validated [azure_budget] table. Amounts keep
-// their TOML type (int or float) so cached JSON is written as Python wrote it.
+// azureBudgetSettings is the validated [azure_budget] table.
 type azureBudgetSettings struct {
 	Subscription string
-	Grant, Burn  any
+	Grant, Burn  float64
 }
 
-// azureBudgetUUID is str(UUID(value)).
-func azureBudgetUUID(value any) (string, bool) {
-	s, ok := value.(string)
-	if !ok {
-		return "", false
-	}
-	s = strings.ReplaceAll(strings.ReplaceAll(s, "urn:", ""), "uuid:", "")
-	s = strings.ReplaceAll(strings.Trim(s, "{}"), "-", "")
-	if len(s) != 32 {
-		return "", false
-	}
-	for _, c := range s {
-		if !strings.ContainsRune("0123456789abcdefABCDEF", c) {
-			return "", false
-		}
-	}
-	h := strings.ToLower(s)
-	return h[:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:], true
-}
-
-// azureBudgetSettingsOf returns nil when the table has no subscription.
+// azureBudgetSettingsOf returns nil when the table has no subscription
+// (config.Validate has checked the values).
 func azureBudgetSettingsOf(project *Project) *azureBudgetSettings {
-	if v, ok := project.Settings.Lookup("azure_budget"); ok {
-		if _, isMap := v.(*Map); !isMap {
-			panic(ValueError("azure_budget must be a TOML table"))
-		}
-	}
-	subscription := project.Get("azure_budget", "subscription", nil)
-	if subscription == nil {
+	a := project.Cfg.AzureBudget
+	if a.Subscription == "" {
 		return nil
 	}
-	sub, ok := azureBudgetUUID(subscription)
-	if !ok {
-		panic(ValueError("azure_budget.subscription must be an Azure subscription UUID"))
+	sub, err := a.SubscriptionID()
+	if err != nil {
+		panic(ValueError(err.Error()))
 	}
-	var amounts []any
-	for _, key := range []string{"monthly_credit_usd", "expected_burn_usd_per_day"} {
-		value := project.Get("azure_budget", key, nil)
-		f, isNum := AsFloat(value)
-		if _, isBool := value.(bool); isBool || !isNum || math.IsInf(f, 0) || math.IsNaN(f) || f < 0.01 {
-			panic(ValueError(fmt.Sprintf("azure_budget.%s must be at least $0.01", key)))
-		}
-		amounts = append(amounts, value)
-	}
-	return &azureBudgetSettings{sub, amounts[0], amounts[1]}
+	return &azureBudgetSettings{sub, a.MonthlyCreditUSD, a.ExpectedBurnUSDPerDay}
 }
 
 // azureBudgetRequest is azure_request (patched by tests).

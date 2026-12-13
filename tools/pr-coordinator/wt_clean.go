@@ -63,7 +63,7 @@ func wtCleanSuffix(name string) string {
 // wtCleanArchive copies small evidence files from the worktree's output
 // directory into DATA/archive/NAME.
 func wtCleanArchive(worktree string) {
-	output := filepath.Join(worktree, Str(P.Get("cleanup", "output_directory", "out")))
+	output := filepath.Join(worktree, P.Cfg.Cleanup.OutputDirectory)
 	destination := filepath.Join(P.Data, "archive", filepath.Base(worktree))
 	var files []string
 	filepath.WalkDir(output, func(path string, d fs.DirEntry, err error) error {
@@ -129,7 +129,7 @@ func wtCleanGlob(dir string) []string {
 func wtCleanInboundLink(worktree string, others []string) string {
 	ignore := map[string]bool{".git": true, ".venv": true, "node_modules": true, ".pixi": true, "out": true, "target": true}
 	for _, other := range others {
-		for _, relative := range remoteStrings(P.Get("cleanup", "link_scan_roots", []any{"."})) {
+		for _, relative := range P.Cfg.Cleanup.LinkScanRoots {
 			start := filepath.Join(other, relative)
 			for _, entry := range wtCleanGlob(start) {
 				if ignore[filepath.Base(entry)] {

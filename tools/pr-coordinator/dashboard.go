@@ -440,7 +440,7 @@ func dashboardGraphSvg(g any) string {
 			fill = "#2e3b2e"
 		}
 		stroke := "#888"
-		if dashboardContains(dashboardGet(v, "labels", []any{}), P.Priority) {
+		if dashboardContains(dashboardGet(v, "labels", []any{}), P.Cfg.Labels.Priority) {
 			stroke = "#ff9800"
 		}
 		deg := 0
@@ -602,7 +602,7 @@ func dashboardRunnersPanel(s any) string {
 	spark := ""
 	if len(hist) > 0 {
 		const W, H = 480, 60
-		limit := P.Get("dashboard", "runner_limit", 0)
+		limit := P.Cfg.Dashboard.RunnerLimit
 		mx := 1.0
 		first := true
 		var peak float64
@@ -615,7 +615,7 @@ func dashboardRunnersPanel(s any) string {
 				peak, first = v, false
 			}
 		}
-		mx = math.Max(math.Max(peak, dashboardFloat(limit)), mx)
+		mx = math.Max(math.Max(peak, limit), mx)
 		denom := float64(len(hist) - 1)
 		if denom < 1 {
 			denom = 1
@@ -628,8 +628,8 @@ func dashboardRunnersPanel(s any) string {
 			return strings.Join(parts, " ")
 		}
 		limitLine := ""
-		if Truthy(limit) {
-			lf := dashboardFloat(limit)
+		if limit != 0 {
+			lf := limit
 			y := FormatFloat(H-lf*H/mx, 1)
 			limitLine = fmt.Sprintf("<line x1=0 x2=%d y1=%s y2=%s stroke='#555' stroke-dasharray='4,3'/>", W, y, y) +
 				fmt.Sprintf("<text x=4 y=%s fill='#888' font-size=10>%s runner limit</text>",
@@ -827,7 +827,7 @@ func dashboardPage() string {
 		rounds.Set(Idx(row, "pr"), Idx(row, "rounds"))
 	}
 	agentQ := ""
-	if Truthy(P.Get("dashboard", "show_agent_questions", false)) {
+	if P.Cfg.Dashboard.ShowAgentQuestions {
 		var awaiting []any
 		for _, q := range dashboardIter(dashboardLoad(dashboardAgentQuestions(), []any{})) {
 			if !Truthy(dashboardGet(q, "answer", nil)) {
@@ -999,8 +999,8 @@ func dashboardPage() string {
 	prTables := fmt.Sprintf("<table>%s%s</table>", head, rows.String()) +
 		fmt.Sprintf("<details><summary><b>Merged / closed (%d)</b></summary><table>%s%s</table></details>", len(done), head, doneRows.String())
 	hostNames := newDashboardDict()
-	for _, key := range P.Hosts.Keys() {
-		hostNames.Set(dashboardGet(P.Hosts.Get(key), "display", key), key)
+	for _, h := range P.Cfg.Hosts {
+		hostNames.Set(h.DisplayName(), h.Key)
 	}
 	live := dashboardGet(s, "hosts", NewMap())
 	liveRows := func(m any) string {
@@ -1295,7 +1295,7 @@ func dashboardDoGet(w http.ResponseWriter, path string) {
 	switch path {
 	case "/state.json":
 		payload := NewMap("state", dashboardLoad(dashboardState(), NewMap()), "questions", dashboardLoad(dashboardQuestions(), []any{}))
-		if Truthy(P.Get("dashboard", "show_agent_questions", false)) {
+		if P.Cfg.Dashboard.ShowAgentQuestions {
 			payload.Set("agent_questions", dashboardLoad(dashboardAgentQuestions(), []any{}))
 		}
 		dashboardSend(w, 200, JSONCompact(payload), "application/json")
@@ -1429,10 +1429,11 @@ func dashboardListenError(err error) *PyErr {
 
 func dashboardMain(argv []string) int {
 	cl := newCommandLine("dashboard", "", "Serve all coordinator dashboard pages.")
-	defaultPort, _ := AsInt(P.Get("dashboard", "port", 8787))
-	bind := cl.String("bind", Str(P.Get("dashboard", "host", "127.0.0.1")), "listen `address`")
+	d := P.Cfg.Dashboard
+	defaultPort := d.Port
+	bind := cl.String("bind", d.Host, "listen `address`")
 	port := cl.Int("port", defaultPort, "listen `port` (0 picks a free one)")
-	readOnly := cl.Bool("read-only", !Truthy(P.Get("dashboard", "allow_answers", false)), "refuse answers to questions")
+	readOnly := cl.Bool("read-only", !d.AllowAnswers, "refuse answers to questions")
 	if _, err := cl.Parse(argv); err != nil {
 		return cl.Fail(err)
 	}

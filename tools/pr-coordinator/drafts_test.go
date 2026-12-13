@@ -9,6 +9,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/config"
 )
 
 func TestOptionalPlatformErrorsDoNotBlockReadiness(t *testing.T) {
@@ -74,7 +76,7 @@ func TestCertificationOfAnOlderHeadDoesNotCountForTheNewHead(t *testing.T) {
 		t.Fatal(err)
 	}
 	old := P
-	P = &Project{Name: "gadgets", Data: root, Settings: NewMap(), Hosts: NewMap()}
+	P = &Project{Name: "gadgets", Data: root, Cfg: config.Default()}
 	t.Cleanup(func() { P = old })
 	oldHead, newHead := strings.Repeat("a", 40), strings.Repeat("b", 40)
 	release := LockPath(filepath.Join(locks, "cert-pr-7-"+oldHead+".lock"), true)

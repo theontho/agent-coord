@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/config"
 )
 
 const trainWaitingCapacity = "waiting-capacity"
@@ -52,7 +54,7 @@ func init() {
 
 func trainPath() string { return filepath.Join(P.Data, "train.json") }
 
-func trainQuickTests() []any { return asList(P.Get("landing", "quick_tests", []any{})) }
+func trainQuickTests() []any { return ToAny(P.Cfg.Landing.QuickTests) }
 
 // pyPrefix is s[:n] on code points.
 func pyPrefix(s string, n int) string {
@@ -259,7 +261,7 @@ func trainRegister(pr int, wt, head string, o TrainRegisterOpts) {
 // trainRetry is train_retry(n, head, step, **inputs); extra is key/value
 // pairs in call order.
 func trainRetry(n int, head any, step string, extra ...any) *Retry {
-	inputs := NewMap("pr", n, "head", head, "settings", P.Settings.Get("landing"))
+	inputs := NewMap("pr", n, "head", head, "settings", P.Cfg.Landing)
 	inputs.UpdateKV(extra...)
 	return NewRetry(P.Data, "train-"+step, inputs)
 }
@@ -319,8 +321,7 @@ func trainEnqueueChecked(n int, head string, active func() bool) bool {
 				return false
 			}
 			trainSh(trainCLI("log", fmt.Sprintf("train #%d: re-checking enqueue gate once; log %s", n, log)), "", 0)
-			delay, _ := AsFloat(P.Get("landing", "enqueue_retry_seconds", 15))
-			trainSleep(delay)
+			trainSleep(P.Cfg.Landing.EnqueueRetrySeconds)
 		}
 	}
 	action.Check()
@@ -380,10 +381,8 @@ func trainOnlyCancelledRun(runID any) bool {
 		jobs = IdxList(v, "jobs")
 	}
 	aggregates := map[string]bool{}
-	for _, a := range asList(P.Get("landing", "aggregate_checks", []any{"required"})) {
-		if s, ok := a.(string); ok {
-			aggregates[s] = true
-		}
+	for _, a := range P.Cfg.Landing.AggregateChecks {
+		aggregates[a] = true
 	}
 	return trainOnlyCancelledJobs(jobs, aggregates)
 }
@@ -601,12 +600,15 @@ func trainRefresh(n int, wt, branch string, active func() bool, draftHead *strin
 		trainGitStep(wt, append([]string{"rm", "-q", "--"}, stale...)...)
 		trainGitStep(wt, "commit", "-q", "-m", "Drop generated files that main no longer tracks")
 	}
-	for _, step := range []string{"provision", "regenerate"} {
-		command := P.Command("landing", step, nil, map[string]any{"worktree": wt, "pr": n})
+	for _, step := range []struct {
+		name string
+		cmd  config.Command
+	}{{"provision", P.Cfg.Landing.Provision}, {"regenerate", P.Cfg.Landing.Regenerate}} {
+		command := P.Expand(step.cmd, map[string]any{"worktree": wt, "pr": n})
 		if len(command) > 0 {
-			code, out, log := trainRunStep(n, wt, step, command, 1800, trainNoDecline)
+			code, out, log := trainRunStep(n, wt, step.name, command, 1800, trainNoDecline)
 			if code != 0 {
-				trainNeedAgent(n, fmt.Sprintf("#%d: %s failed after merging the base; log %s\n%s", n, step, log, pySuffix(out, 1500)))
+				trainNeedAgent(n, fmt.Sprintf("#%d: %s failed after merging the base; log %s\n%s", n, step.name, log, pySuffix(out, 1500)))
 				return nil
 			}
 		}
@@ -624,17 +626,17 @@ func trainRefresh(n int, wt, branch string, active func() bool, draftHead *strin
 		trainGitStep(wt, append([]string{"add", "-A", "--"}, paths...)...)
 		trainGitStep(wt, "commit", "-q", "-m", "Regenerate references after merging the base")
 	}
-	gate := P.Command("landing", "quick_gate", nil, map[string]any{"worktree": wt, "pr": n})
+	gate := P.Expand(P.Cfg.Landing.QuickGate, map[string]any{"worktree": wt, "pr": n})
 	quick := trainExistingTests(wt)
 	code, out, log := 0, "", ""
 	if len(gate) > 0 && (len(quick) > 0 || len(trainQuickTests()) == 0) {
-		host := P.Get("landing", "quick_host", nil)
-		if Truthy(host) {
-			args := append([]string{"rt", "--admit-now", Str(host), wt, "--"}, gate...)
+		host := P.Cfg.Landing.QuickHost
+		if host != "" {
+			args := append([]string{"rt", "--admit-now", host, wt, "--"}, gate...)
 			code, out, log = trainRunStep(n, wt, "quick-gate", trainCLI(append(args, quick...)...), 5400, remoteRtNotAdmitted)
 		}
-		if !Truthy(host) || code == remoteRtNotAdmitted {
-			command := P.Command("landing", "quick_local_prefix", nil, map[string]any{"pr": n})
+		if host == "" || code == remoteRtNotAdmitted {
+			command := P.Expand(P.Cfg.Landing.QuickLocalPrefix, map[string]any{"pr": n})
 			argv := append(append(append([]string{}, command...), gate...), quick...)
 			code, out, log = trainRunStep(n, wt, "quick-gate", argv, 5400, trainNoDecline)
 		}
@@ -800,10 +802,7 @@ func trainFailed(conclusion any) bool { return conclusion == "failure" || conclu
 // trainMainConclusions returns the latest completed conclusion of each named
 // check on main's first-parent history from tip (stopping at stop).
 func trainMainConclusions(tip string, names []string, stop string) map[string]any {
-	limit, ok := AsInt(P.Get("landing", "main_history_commits", 10))
-	if !ok {
-		limit = parseInt(Str(P.Get("landing", "main_history_commits", 10)))
-	}
+	limit := P.Cfg.Landing.MainHistoryCommits
 	span := []string{tip}
 	if stop != "" {
 		span = append(span, "^"+stop)

@@ -324,7 +324,7 @@ func TestIssue35RecordsServerFailureWithoutResubmitting(t *testing.T) {
 func TestIssue35DirectMergeUsesOnlyAnAllowedMethod(t *testing.T) {
 	s := newStackFixture(t)
 	s.queueConfigured = false
-	s.project.Settings.Set("landing", NewMap("stack_merge_action", "direct_merge", "stack_merge_method", "squash"))
+	s.project.Cfg.Landing.StackMergeAction, s.project.Cfg.Landing.StackMergeMethod = "direct_merge", "squash"
 	IdxMap(s.fx, "pending", "details").UpdateKV("merge_action", "direct_merge", "merge_method", "squash")
 	s.final = "merged"
 	if !trainEnqueueChecked(101, s.head, nil) {

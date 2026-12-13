@@ -176,8 +176,8 @@ func draftsBaseHead(pr int, head string) string {
 
 func draftsRequired() map[string]bool {
 	out := map[string]bool{}
-	for _, c := range asList(P.Get("drafts", "required_statuses", []any{})) {
-		out[Str(c)] = true
+	for _, c := range P.Cfg.Drafts.RequiredStatuses {
+		out[c] = true
 	}
 	return out
 }
@@ -282,7 +282,7 @@ func draftsAwaitReview(pr int, head string) {
 			"record a clean independent review for this head and clear any other review blockers", pyPrefix(head, 9))))
 	}
 	if state == ReviewStateMissing && !Truthy(marker.Get("review")) {
-		reviewer := Str(P.Get("drafts", "reviewer", "@copilot"))
+		reviewer := P.Cfg.Drafts.Reviewer
 		draftsGh(RunOpts{Check: true, Timeout: 90}, "pr", "edit", strconv.Itoa(pr), "--add-reviewer", reviewer)
 		marker.Set("review", true)
 		Save(path, marker)
@@ -309,28 +309,28 @@ func draftsRecordIndependentReview(pr int, head string) {
 // means None (no ready router).
 func draftsRequestMissing(pr int, head string, result DraftsEvidence, base *string) bool {
 	accepted, statuses, running := result.Accepted, result.Statuses, result.Running
-	mapping, _ := P.Get("drafts", "status_targets", NewMap()).(*Map)
+	mapping := P.Cfg.Drafts.StatusTargets
 	missing := map[string]bool{}
 	for c := range draftsRequired() {
 		if !statuses.Has(c) {
 			missing[c] = true
 		}
 	}
-	slots, _ := P.Get("certification", "slots", NewMap()).(*Map)
-	layers, _ := P.Get("certification", "layers", NewMap()).(*Map)
+	cert := &P.Cfg.Certification
 	missingTargets := map[string]bool{}
-	for _, target := range slots.Keys() {
-		layer := Str(layers.GetOr(target, target))
+	for _, target := range P.Cfg.SlotKeys() {
+		layer := cert.Layer(target)
 		contexts := map[string]bool{}
 		if layer == "platform" {
-			for _, host := range asList(slots.Get(target)) {
-				contexts[P.CertPrefix+Str(IdxMap(P.Hosts, Str(host)).GetOr("platform", ""))] = true
+			for _, host := range cert.Slots[target] {
+				contexts[cert.StatusPrefix+P.mustHost(host).Platform] = true
 			}
 		} else {
-			contexts[P.CertPrefix+layer] = true
+			contexts[P.Cfg.Certification.StatusPrefix+layer] = true
 		}
 		for key := range missing {
-			if (mapping.Has(key) && JSONEqual(mapping.Get(key), target)) || (!mapping.Has(key) && contexts[key]) {
+			mapped, isMapped := mapping[key]
+			if (isMapped && mapped == target) || (!isMapped && contexts[key]) {
 				missingTargets[target] = true
 				break
 			}
@@ -409,19 +409,14 @@ func draftsRequestMissing(pr int, head string, result DraftsEvidence, base *stri
 	return true
 }
 
-func draftsFloatSetting(section, key string, def any) float64 {
-	f, _ := AsFloat(P.Get(section, key, def))
-	return f
-}
-
 // draftsWatch waits for settled exact-head review and certification and
 // returns the head.
 func draftsWatch(pr int) string {
-	interval := draftsFloatSetting("drafts", "poll_seconds", 120)
-	grace := draftsFloatSetting("drafts", "idle_seconds", 480)
+	interval := P.Cfg.Drafts.PollSeconds
+	grace := P.Cfg.Drafts.IdleSeconds
 	var idleSince *float64
 	previousHead := ""
-	deadline := draftsMonotonic() + draftsFloatSetting("drafts", "watch_timeout", 21600)
+	deadline := draftsMonotonic() + P.Cfg.Drafts.WatchTimeout
 	for {
 		if draftsMonotonic() >= deadline {
 			panic(ValueError("timed out waiting for settled review and certification"))
@@ -542,11 +537,11 @@ func draftsTryAdmit(pr int, head, branch string, active func() bool) string {
 		active = trainAlways
 	}
 	values := map[string]any{"pr": pr}
-	capacity := P.Command("landing", "ci_capacity", nil, values)
+	capacity := P.Expand(P.Cfg.Landing.CICapacity, values)
 	if len(capacity) == 0 {
 		panic(ValueError("landing.ci_capacity must be configured"))
 	}
-	capacity = append(capacity, P.Command("drafts", "capacity_args", nil, values)...)
+	capacity = append(capacity, P.Expand(P.Cfg.Drafts.CapacityArgs, values)...)
 	// Older project configs let the capacity command poll. Only the train may wait now.
 	filtered := []string{}
 	for _, arg := range capacity {
@@ -626,14 +621,14 @@ func draftsAdmitLocked(pr int, head, branch string, active func() bool, capacity
 	}
 	since := trainUTCStamp()
 	draftsGh(RunOpts{Check: true, Timeout: 90}, "pr", "ready", strconv.Itoa(pr))
-	if workflow := P.Get("drafts", "ready_workflow", nil); Truthy(workflow) {
+	if workflow := P.Cfg.Drafts.ReadyWorkflow; workflow != "" {
 		Save(filepath.Join(P.Data, "ready-admission.json"), NewMap(
 			"pr", pr,
 			"head", head,
 			"branch", branch,
 			"workflow", workflow,
 			"since", since,
-			"suffix", P.Get("drafts", "ready_run_suffix", "/ ready"),
+			"suffix", P.Cfg.Drafts.ReadyRunSuffix,
 		))
 	}
 	if admission != "" {

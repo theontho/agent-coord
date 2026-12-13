@@ -57,12 +57,7 @@ func certPolicyReviewMarker(pr int) string {
 
 // certPolicyReviewStartSeconds is drafts.review_start_seconds (a number).
 func certPolicyReviewStartSeconds() float64 {
-	v := P.Get("drafts", "review_start_seconds", 1800)
-	f, ok := AsFloat(v)
-	if !ok {
-		panic(TypeError("unsupported operand type(s) for >=: 'float' and '" + typeName(v) + "'"))
-	}
-	return f
+	return P.Cfg.Drafts.ReviewStartSeconds
 }
 
 // certPolicyFullmatch is re.fullmatch(pattern, text) is not None.
@@ -80,8 +75,7 @@ func certPolicyReviewState(pr int, head string, row *Map) ReviewState {
 	if Idx(row, "headRefOid") != head {
 		return ReviewStateBlocked
 	}
-	pattern := Str(P.Get("drafts", "reviewer_pattern",
-		`(?i)^(?:app/)?copilot(?:-pull-request-reviewer)?(?:\[bot\])?$`))
+	pattern := P.Cfg.Drafts.ReviewerPattern
 	reviews := landingJSONGh("api", fmt.Sprintf("repos/%s/pulls/%d/reviews", P.Repo, pr), "--paginate", "--slurp")
 	var exact []*Map
 	for _, page := range asList(reviews) {
@@ -159,7 +153,7 @@ func certPolicyStatuses(head string) *Map {
 	for _, page := range asList(pages) {
 		for _, row := range asList(page) {
 			context := IdxStr(row, "context")
-			if strings.HasPrefix(context, P.CertPrefix) {
+			if strings.HasPrefix(context, P.Cfg.Certification.StatusPrefix) {
 				latest.SetDefault(context, Idx(row, "state"))
 			}
 		}
@@ -168,7 +162,7 @@ func certPolicyStatuses(head string) *Map {
 }
 
 func certPolicyRouted() bool {
-	return Truthy(P.Get("certification", "ready_router", nil))
+	return len(P.Cfg.Certification.ReadyRouter) > 0
 }
 
 func certPolicyPlannedPath(pr int, head, base string) string {
@@ -213,7 +207,7 @@ func certPolicyRouterLayers(pr int, head, base string) map[string]bool {
 		panic(ValueError("certification router needs full base and head commit IDs"))
 	}
 	certPolicyFetchRouterRefs(pr, certPolicyFetchRetryDelays)
-	command := P.Command("certification", "ready_router", nil, map[string]any{"pr": pr, "head": head, "base": base})
+	command := P.Expand(P.Cfg.Certification.ReadyRouter, map[string]any{"pr": pr, "head": head, "base": base})
 	output := certPolicyRun(command, RunOpts{Cwd: P.Checkout, Capture: true, Check: true, Timeout: 90}).Stdout
 	loads := func(s string) any {
 		v, err := JSONLoadsString(s)
@@ -223,7 +217,8 @@ func certPolicyRouterLayers(pr int, head, base string) map[string]bool {
 		return v
 	}
 	var layers any
-	if P.Get("certification", "ready_router_format", "json") == "actions" {
+	if P.Cfg.Certification.ReadyRouterFormat == "actions" {
+
 		fields := map[string]string{}
 		for _, line := range splitLines(output) {
 			if k, v, ok := strings.Cut(line, "="); ok {
@@ -283,27 +278,21 @@ func certPolicyRouterLayers(pr int, head, base string) map[string]bool {
 
 // certPolicyRoutedTargets maps attestations to aliases and slots without
 // substituting native platforms: target -> {host: layer}, in slot order.
-func certPolicyRoutedTargets(layers map[string]bool, slots *Map) *Map {
-	mapping, _ := P.Get("certification", "layers", NewMap()).(*Map)
+func certPolicyRoutedTargets(layers map[string]bool) *Map {
+	cert := &P.Cfg.Certification
 	out := NewMap()
-	for _, target := range slots.Keys() {
+	for _, target := range P.Cfg.SlotKeys() {
 		hosts := NewMap()
-		for _, h := range asList(slots.Get(target)) {
-			host := Str(h)
-			var layer any
-			if mapping.Get(target) == "platform" {
-				spec, ok := P.Hosts.Get(host).(*Map)
-				if !ok {
-					panic(KeyError(host))
-				}
-				layer = spec.Get("platform")
-			} else {
-				layer = mapping.GetOr(target, target)
+		for _, host := range cert.Slots[target] {
+			layer := cert.Layer(target)
+			if layer == "platform" {
+				layer = P.mustHost(host).Platform
 			}
-			if s, isStr := layer.(string); isStr && layers[s] {
-				hosts.Set(host, s)
+			if layers[layer] {
+				hosts.Set(host, layer)
 			}
 		}
+
 		out.Set(target, hosts)
 	}
 	return out

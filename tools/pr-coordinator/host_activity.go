@@ -2,16 +2,19 @@ package main
 
 // Track idle episodes from the host collector and dashboard work records.
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/config"
+)
 
 func hostActivityProbeWindow(project *Project) float64 {
 	// Allow for serial probes (up to 40 seconds each) and collector scheduling.
-	collect, _ := AsFloat(project.Get("loops", "collect_seconds", 60))
-	return float64(40*project.Hosts.Len()) + 3*collect
+	return float64(40*len(project.Cfg.Hosts)) + 3*project.Cfg.Loops.CollectSeconds
 }
 
 // hostActivityBusyHosts returns the set of busy host keys.
-func hostActivityBusyHosts(state *Map, hosts *Map) map[string]bool {
+func hostActivityBusyHosts(state *Map, hosts []*config.Host) map[string]bool {
 	active := map[string]bool{}
 	for _, name := range state.List("controller_locks") {
 		active[casefold(Str(name))] = true
@@ -37,17 +40,16 @@ func hostActivityBusyHosts(state *Map, hosts *Map) map[string]bool {
 	}
 	live := state.Map("hosts")
 	busy := map[string]bool{}
-	for _, key := range hosts.Keys() {
-		spec := hosts.Map(key)
+	for _, spec := range hosts {
+		key := spec.Key
 		if running[key] {
 			busy[key] = true
 			continue
 		}
-		aliases := []any{key, spec.Get("display"), spec.Get("ssh"), spec.Get("process_probe_ssh")}
-		aliases = append(aliases, spec.List("aliases")...)
+		aliases := append([]string{key, spec.Display, spec.SSH, spec.ProcessProbeSSH}, spec.Aliases...)
 		hit := false
 		for _, alias := range aliases {
-			if s, ok := alias.(string); ok && s != "" && active[casefold(strings.TrimSpace(s))] {
+			if alias != "" && active[casefold(strings.TrimSpace(alias))] {
 				hit = true
 			}
 		}
@@ -70,7 +72,7 @@ func hostActivityBusyHosts(state *Map, hosts *Map) map[string]bool {
 // hostActivityUpdateIdle is called under the state lock. Only a fresh host
 // probe (observedAt != nil) can start the clock.
 func hostActivityUpdateIdle(state *Map, project *Project, observedAt *float64) map[string]bool {
-	hosts := project.Hosts
+	hosts := project.Cfg.Hosts
 	busy := hostActivityBusyHosts(state, hosts)
 	idle, ok := state.Get("host_idle").(*Map)
 	if !ok {
@@ -78,7 +80,7 @@ func hostActivityUpdateIdle(state *Map, project *Project, observedAt *float64) m
 		state.Set("host_idle", idle)
 	}
 	for _, key := range idle.Keys() {
-		if !hosts.Has(key) || busy[key] {
+		if _, configured := project.Host(key); !configured || busy[key] {
 			idle.Delete(key)
 		}
 	}
@@ -91,7 +93,7 @@ func hostActivityUpdateIdle(state *Map, project *Project, observedAt *float64) m
 			}
 		}
 		state.Set("hosts_observed_at", at)
-		for _, key := range hosts.Keys() {
+		for _, key := range project.HostKeys() {
 			if busy[key] {
 				continue
 			}

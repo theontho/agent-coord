@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/config"
 )
 
 const efficiencyReportDoc = "Publish weekly system-efficiency evidence for a configured PR project."
@@ -133,9 +135,7 @@ func efficiencyReportInputs(project *Project, github *GitHub, lo, hi int, overri
 	notes := []string{}
 	logdir := filepath.Join(project.Data, "logs")
 	markers := []string{}
-	for _, m := range evidenceIter(project.Get("certification", "busy_markers", []any{})) {
-		markers = append(markers, evidenceStr(m))
-	}
+	markers = append(markers, project.Cfg.Certification.BusyMarkers...)
 	markers = append(markers, "No available certification host", " is held by ")
 	certs, local, legacy := efficiencyReportCertification(logdir, float64(lo), float64(hi), markers)
 	if !Exists(logdir) {
@@ -320,7 +320,8 @@ func efficiencyReportPublish(project *Project, week string, o efficiencyReportPu
 	if hi <= lo {
 		panic(ValueError("cannot report a future week"))
 	}
-	targets := evidenceAsMap(project.Get("efficiency", "targets", NewMap()))
+	eff := &project.Cfg.Efficiency
+	targets := tableMap(eff.Targets, config.Ordered(project.Cfg, eff.Targets, "efficiency", "targets"))
 	for _, key := range targets.Keys() {
 		if (!efficiencyReportLabels.Has(key) && evidenceFull(efficiencyReportSessionField, key) == nil) || !efficiencyReportNumeric(targets.Get(key)) {
 			panic(ValueError("efficiency.targets must use report metric names and nonnegative numbers"))
@@ -329,8 +330,8 @@ func efficiencyReportPublish(project *Project, week string, o efficiencyReportPu
 	sessionFile := ""
 	if o.SessionSet {
 		sessionFile = expandUser(evidencePathStr(o.SessionFile))
-	} else if configured := project.Get("efficiency", "session_metrics_file", nil); Truthy(configured) {
-		sessionFile = expandUser(evidencePathStr(Str(configured)))
+	} else if configured := eff.SessionMetricsFile; configured != "" {
+		sessionFile = expandUser(configured)
 	}
 	directory := filepath.Join(project.Data, "efficiency")
 	github := NewGitHub(project)
@@ -359,9 +360,9 @@ func efficiencyReportPublish(project *Project, week string, o efficiencyReportPu
 	}
 	info := efficiencyReportReportData(project, week, lo, hi, metrics, notes, previous, priorNotes, targets)
 	destinations := map[string]bool{filepath.Clean(directory): true}
-	if configured := project.Get("efficiency", "repo_report_dir", nil); Truthy(configured) {
+	if configured := eff.RepoReportDir; configured != "" {
 		checkout := Resolve(project.Checkout) // e.g. /var -> /private/var on macOS
-		dest := Resolve(evidenceJoin(checkout, Str(configured)))
+		dest := Resolve(evidenceJoin(checkout, configured))
 		if _, ok := evidenceRelative(dest, checkout); !ok || dest == checkout {
 			panic(ValueError("efficiency.repo_report_dir must be inside the project checkout"))
 		}

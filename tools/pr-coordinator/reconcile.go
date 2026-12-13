@@ -75,18 +75,22 @@ func reconcileMain(args []string) int {
 			continue
 		}
 		target := Idx(row, "target")
-		layers, _ := P.Get("certification", "layers", NewMap()).(*Map)
-		layer := layers.GetOr(Str(target), target)
+		var layer any = target
+		if l, ok := P.Cfg.Certification.Layers[Str(target)]; ok {
+			layer = l
+		}
 		if layer == "platform" {
 			layer = nil
 			if host, ok := row.Get("host").(string); ok {
-				layer = P.Hosts.Map(host).Get("platform")
+				if platform := P.HostSpec(host).Platform; platform != "" {
+					layer = platform
+				}
 			}
 		}
 		statuses := landingJSONGh("api", fmt.Sprintf("repos/%s/commits/%s/statuses", P.Repo, Str(sha)))
 		verdict := any("")
 		for _, r := range asList(statuses) {
-			if Idx(r, "context") == P.CertPrefix+Str(layer) {
+			if Idx(r, "context") == P.Cfg.Certification.StatusPrefix+Str(layer) {
 				verdict = Idx(r, "state")
 				break
 			}

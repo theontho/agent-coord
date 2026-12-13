@@ -79,13 +79,13 @@ func triageInfo(n int) *Map {
 		cm := c.(*Map)
 		context := cm.GetOr("context", "")
 		contextStr, _ := context.(string)
-		if strings.HasPrefix(contextStr, P.CertPrefix) {
+		if strings.HasPrefix(contextStr, P.Cfg.Certification.StatusPrefix) {
 			local.Set(contextStr, Idx(cm, "state"))
 		}
 		conclusion, state := cm.Get("conclusion"), cm.Get("state")
 		ctxName, _ := cm.Get("context").(string)
 		if conclusion == "FAILURE" || conclusion == "TIMED_OUT" ||
-			((state == "FAILURE" || state == "ERROR") && !strings.HasPrefix(ctxName, P.CertPrefix)) {
+			((state == "FAILURE" || state == "ERROR") && !strings.HasPrefix(ctxName, P.Cfg.Certification.StatusPrefix)) {
 			name := cm.Get("name")
 			if !Truthy(name) {
 				name = cm.Get("context")
@@ -93,7 +93,7 @@ func triageInfo(n int) *Map {
 			failing = append(failing, Str(name))
 		}
 	}
-	machinePrefix := Str(P.Get("labels", "machine_prefix", "machine-"))
+	machinePrefix := P.Cfg.Labels.MachinePrefix
 	var machines []string
 	var issues []any
 	for _, i := range IdxList(d, "closingIssuesReferences", "nodes") {
@@ -169,7 +169,7 @@ func triageMain(args []string) int {
 			tracked := isStr && P.Authors[login]
 			for _, lab := range asList(p.GetOr("labels", []any{})) {
 				name := Idx(lab, "name")
-				if name == P.Priority || name == P.LandAsap {
+				if name == P.Cfg.Labels.Priority || name == P.Cfg.Labels.LandAsap {
 					tracked = true
 				}
 			}

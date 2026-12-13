@@ -49,12 +49,12 @@ func loopsSum(d *Map) any {
 }
 
 func loopsHeadline() {
-	hours, _ := AsFloat(P.Get("dashboard", "headline_hours", 24))
-	start := P.Get("dashboard", "headline_since", nil)
-	if !Truthy(start) {
+	hours := P.Cfg.Dashboard.HeadlineHours
+	start := P.Cfg.Dashboard.HeadlineSince
+	if start == "" {
 		start = Strftime("%Y-%m-%dT%H:%M:%SZ", app.Clock.Now().UTC().Add(-time.Duration(hours*float64(time.Hour))))
 	}
-	merged := landingJSONGh("pr", "list", "--state", "merged", "--search", "merged:>="+Str(start),
+	merged := landingJSONGh("pr", "list", "--state", "merged", "--search", "merged:>="+start,
 		"--limit", "500", "--json", "number")
 	var queue []string
 	for _, n := range landingQueueNumbers() {
@@ -124,13 +124,13 @@ func loopsPriorityPr(n int, current *Map) {
 	}
 	tags := landingLabels(current)
 	entry := Idx(current, "mergeQueueEntry")
-	authorized := tags[P.LandAsap] || Truthy(Idx(current, "autoMergeRequest")) || Truthy(entry)
+	authorized := tags[P.Cfg.Labels.LandAsap] || Truthy(Idx(current, "autoMergeRequest")) || Truthy(entry)
 	if !authorized {
 		loopsRecord("pr", "--machine", "priority (author)", "--note", "Waiting for author to request merge", n, "waiting")
 		return
 	}
 	head := IdxStr(current, "headRefOid")
-	if tags[P.LandAsap] && !Truthy(entry) {
+	if tags[P.Cfg.Labels.LandAsap] && !Truthy(entry) {
 		runs := landingJSONGh("run", "list", "--commit", head, "--limit", "10", "--json", "databaseId,conclusion,event")
 		for _, run := range IdxList(runs) {
 			rid := Idx(run, "databaseId")
@@ -162,7 +162,7 @@ func loopsPriorityPr(n int, current *Map) {
 		o := DefaultEligible()
 		o.Owned = false
 		nowTags := landingLabels(now)
-		if !landingEligible(now, o) || !(nowTags[P.Priority] || nowTags[P.LandAsap]) ||
+		if !landingEligible(now, o) || !(nowTags[P.Cfg.Labels.Priority] || nowTags[P.Cfg.Labels.LandAsap]) ||
 			!JSONEqual(Idx(now, "headRefOid"), head) || !Truthy(Idx(now, "mergeQueueEntry")) {
 			return
 		}
@@ -187,7 +187,7 @@ func loopsPriorityPr(n int, current *Map) {
 		}
 		loopsTouch(marker)
 		loopsRecord("log", fmt.Sprintf("priority #%d: moved to front of merge queue", n))
-	} else if tags[P.LandAsap] && landingEnqueue(n, head, true) {
+	} else if tags[P.Cfg.Labels.LandAsap] && landingEnqueue(n, head, true) {
 		loopsRecord("log", fmt.Sprintf("priority #%d: enqueued at front", n))
 	}
 }
@@ -241,7 +241,7 @@ func loopsSuperviseOne(nv any, train map[int]bool) {
 	if Truthy(Idx(current, "mergeQueueEntry")) {
 		loopsRecord("pr", "--note", "merge queue: position "+Str(Idx(current, "mergeQueueEntry", "position")), n, "queued")
 	}
-	if tags[P.Priority] || tags[P.LandAsap] {
+	if tags[P.Cfg.Labels.Priority] || tags[P.Cfg.Labels.LandAsap] {
 		loopsPriorityPr(n, current)
 		return
 	}
@@ -319,9 +319,9 @@ func loopsLoop(kind string, args []string) int {
 	}
 	release := Locked(kind+".lock", false, "")
 	defer release()
-	def := 60
+	delay := P.Cfg.Loops.CollectSeconds
 	if kind == "supervise" {
-		def = 300
+		delay = P.Cfg.Loops.SuperviseSeconds
 	}
 	for tick := 0; ; tick++ {
 		e := Try(func() {
@@ -340,7 +340,6 @@ func loopsLoop(kind string, args []string) int {
 		if *once {
 			return 0
 		}
-		delay, _ := AsFloat(P.Get("loops", kind+"_seconds", def))
 		loopsSleep(delay)
 	}
 }

@@ -153,11 +153,9 @@ func TestPublicationMirrorsFormatsAndImportsCloudAggregates(t *testing.T) {
 		t.Fatal(err)
 	}
 	project.Checkout = root
-	project.Settings = NewMap("efficiency", NewMap(
-		"repo_report_dir", "out/efficiency",
-		"copilot_dir", filepath.Join(root, "absent"),
-		"targets", NewMap("polling_hours", 1),
-	))
+	project.Cfg.Efficiency.RepoReportDir = "out/efficiency"
+	project.Cfg.Efficiency.CopilotDir = filepath.Join(root, "absent")
+	project.Cfg.Efficiency.Targets = map[string]float64{"polling_hours": 1}
 	sessionFile := filepath.Join(root, "session-metrics.json")
 	if err := os.WriteFile(sessionFile, []byte(`{"weeks":{"2026-W48":{"polling_hours":2.5},"2026-W47":{"polling_hours":4}}}`), 0o644); err != nil {
 		t.Fatal(err)

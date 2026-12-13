@@ -102,30 +102,26 @@ var (
 	remoteAgentsWindowsRunner    = Run
 )
 
-func remoteAgentsWindowsSafePath(value any) bool {
-	s, ok := value.(string)
-	return ok && remoteAgentsWindowsPath.MatchString(s) && !remoteAgentsWindowsDotdot.MatchString(s)
+func remoteAgentsWindowsSafePath(s string) bool {
+	return remoteAgentsWindowsPath.MatchString(s) && !remoteAgentsWindowsDotdot.MatchString(s)
 }
 
 func remoteAgentsWindowsAgentRoot(host string) string {
-	spec := IdxMap(P.Hosts, host)
-	checkout := spec.GetOr("checkout", "")
-	if Truthy(checkout) && !remoteAgentsWindowsSafePath(checkout) {
+	spec := P.mustHost(host)
+	checkout := spec.Checkout
+	if checkout != "" && !remoteAgentsWindowsSafePath(checkout) {
 		panic(WindowsAgentError(fmt.Sprintf("hosts.%s.checkout must be a drive or ~\\ path of ASCII letters,"+
 			" digits, space, _ . - and separators", host)))
 	}
-	root := spec.Get("agent_root")
-	if !Truthy(root) {
-		root = ""
-		if Truthy(checkout) {
-			root = strings.TrimRight(Str(checkout), "\\/") + "\\out\\agents"
-		}
+	root := spec.AgentRoot
+	if root == "" && checkout != "" {
+		root = strings.TrimRight(checkout, "\\/") + "\\out\\agents"
 	}
 	if !remoteAgentsWindowsSafePath(root) {
 		panic(WindowsAgentError(fmt.Sprintf("set hosts.%s.agent_root (or checkout) to a drive or ~\\ path of"+
 			" ASCII letters, digits, space, _ . - and separators", host)))
 	}
-	return root.(string)
+	return root
 }
 
 func remoteAgentsWindowsValidName(name string) bool {
@@ -145,14 +141,11 @@ func remoteAgentsWindowsCheckCommand(argv []string, label string) []string {
 }
 
 func remoteAgentsWindowsAgentArgv(host, name string) []string {
-	spec := IdxMap(P.Hosts, host)
-	values := map[string]any{"host": host, "name": name}
-	var argv []string
-	if spec.Has("agent_command") {
-		argv = P.Expand(spec.Get("agent_command"), "hosts."+host+".agent_command", values)
-	} else {
-		argv = P.Command("remote_agents", "command", nil, values)
+	cmd := P.mustHost(host).AgentCommand
+	if cmd == nil {
+		cmd = P.Cfg.RemoteAgents.Command
 	}
+	argv := P.Expand(cmd, map[string]any{"host": host, "name": name})
 	argv = remoteAgentsWindowsCheckCommand(argv, "agent command")
 	// The prompt always arrives on stdin; a runtime that wants a path gets {prompt_file}.
 	for _, a := range argv {
@@ -164,14 +157,11 @@ func remoteAgentsWindowsAgentArgv(host, name string) []string {
 }
 
 func remoteAgentsWindowsReporterArgv(host, name string) []string {
-	spec := IdxMap(P.Hosts, host)
-	values := map[string]any{"host": host, "name": name}
-	var argv []string
-	if spec.Has("agent_report") {
-		argv = P.Expand(spec.Get("agent_report"), "hosts."+host+".agent_report", values)
-	} else {
-		argv = P.Command("remote_agents", "report", nil, values)
+	cmd := P.mustHost(host).AgentReport
+	if cmd == nil {
+		cmd = P.Cfg.RemoteAgents.Report
 	}
+	argv := P.Expand(cmd, map[string]any{"host": host, "name": name})
 	if len(argv) > 0 {
 		return remoteAgentsWindowsCheckCommand(argv, "reporter")
 	}
@@ -437,23 +427,23 @@ func remoteAgentsWindowsListAgents(host, root, session string) any {
 }
 
 func remoteAgentsWindowsStartAgent(host, name, prompt, session string) int {
-	spec := IdxMap(P.Hosts, host)
+	spec := P.mustHost(host)
 	root := remoteAgentsWindowsAgentRoot(host)
 	argv := remoteAgentsWindowsAgentArgv(host, name)
 	reporter := remoteAgentsWindowsReporterArgv(host, name)
-	if len(reporter) == 0 || !spec.Truthy("checkout") {
+	if len(reporter) == 0 || spec.Checkout == "" {
 		panic(WindowsAgentError("configure host checkout, remote_agents.command and remote_agents.report"))
 	}
 	files := NewMap("prompt.md", remoteAgentsReadText(prompt, "utf-8-sig"))
-	if runbook := P.Get("remote_agents", "runbook", nil); Truthy(runbook) {
-		base := remoteAgentsPathName(Str(runbook))
+	if runbook := P.Cfg.RemoteAgents.Runbook; runbook != "" {
+		base := remoteAgentsPathName(runbook)
 		if remoteAgentsWindowsLaunchFiles[base] || remoteAgentsWindowsStateFiles[base] || !remoteAgentsWindowsFileName.MatchString(base) {
 			panic(WindowsAgentError("runbook filename conflicts with launch files"))
 		}
-		files.Set(base, remoteAgentsReadText(expandUser(Str(runbook)), "utf-8-sig"))
+		files.Set(base, remoteAgentsReadText(expandUser(runbook), "utf-8-sig"))
 	}
 	files.Set("launch.json", JSONCompact(NewMap(
-		"cwd", Idx(spec, "checkout"),
+		"cwd", spec.Checkout,
 		"command", ToAny(argv),
 		"working", ToAny(append(append([]string{}, reporter...), "agent", "--machine", host, "--task", "started", name, "working")),
 		// run.ps1 appends the exit summary, then done_args.
@@ -510,8 +500,7 @@ func remoteAgentsWindowsStop(host, name, session string) int {
 
 func remoteAgentsWindowsMain(command string, args remoteAgentArgs, cl *CommandLine) (code int) {
 	hostKey := args.host
-	host := IdxMap(P.Hosts, hostKey)
-	session, _ := host.GetOr("agent_env_session", "").(string)
+	session := P.mustHost(hostKey).AgentEnvSession
 	if session != "" && !remoteAgentsWindowsValidName(session) {
 		cl.Usagef("%s", "invalid environment session name")
 	}

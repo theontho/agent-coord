@@ -171,10 +171,10 @@ func pySplitN(s string, maxsplit int) []string {
 }
 
 func collectHostsProcessProbe(host, probe string, timeout float64) *Map {
-	alias := P.Hosts.Map(host).Get("process_probe_ssh")
+	alias := P.HostSpec(host).ProcessProbeSSH
 	ssh := P.SSH(host)
-	if Truthy(alias) && len(ssh) > 0 {
-		ssh = append(append([]string{}, ssh[:len(ssh)-1]...), Str(alias))
+	if alias != "" && len(ssh) > 0 {
+		ssh = append(append([]string{}, ssh[:len(ssh)-1]...), alias)
 	}
 	cmd := []string{"sh", "-c", probe}
 	if len(ssh) > 0 {
@@ -224,10 +224,10 @@ func collectHostsProcessProbe(host, probe string, timeout float64) *Map {
 func collectHostsMain(args []string) int {
 	hosts := NewMap()
 	var controller *Map
-	for _, key := range P.Hosts.Keys() {
-		host := P.Hosts.Map(key)
+	for _, host := range P.Cfg.Hosts {
+		key := host.Key
 		switch {
-		case host.Truthy("agent_coord"):
+		case host.AgentCoord:
 			if ssh := P.SSH(key); len(ssh) > 0 {
 				hosts.Set(key, collectHostsLeases(ssh))
 			} else {
@@ -236,13 +236,13 @@ func collectHostsMain(args []string) int {
 				}
 				hosts.Set(key, controller)
 			}
-			if !Truthy(Idx(hosts, key, "reachable")) && host.Truthy("process_probe") {
-				probe := collectHostsProcessProbe(key, Str(host.Get("process_probe")), 5)
+			if !Truthy(Idx(hosts, key, "reachable")) && host.ProcessProbe != "" {
+				probe := collectHostsProcessProbe(key, host.ProcessProbe, 5)
 				probe.Set("activity_known", false)
 				hosts.Set(key, probe)
 			}
-		case host.Truthy("process_probe"):
-			hosts.Set(key, collectHostsProcessProbe(key, Str(host.Get("process_probe")), 40))
+		case host.ProcessProbe != "":
+			hosts.Set(key, collectHostsProcessProbe(key, host.ProcessProbe, 40))
 		default:
 			hosts.Set(key, NewMap("reachable", P.Reachable(key)))
 		}
@@ -261,7 +261,7 @@ func collectHostsMain(args []string) int {
 	state.Set("controller_locks", controller.GetOr("locks", []any{}))
 	now := collectHostsTime()
 	state.Set("hosts_at", Strftime("%Y-%m-%d %H:%M:%S", FromUnix(now)))
-	coordDeriveMachines(state, P.Hosts, hostActivityUpdateIdle(state, P, &now))
+	coordDeriveMachines(state, P.Cfg.Hosts, hostActivityUpdateIdle(state, P, &now))
 	Save(path, state)
 	return 0
 }

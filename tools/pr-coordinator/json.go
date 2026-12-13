@@ -638,3 +638,39 @@ func Repr(v any) string {
 	}
 	return Str(v)
 }
+
+func isStr(v any) bool { _, ok := v.(string); return ok }
+
+// pyTypeName is type(v).__name__.
+func typeName(v any) string {
+	switch v.(type) {
+	case nil:
+		return "null"
+	case bool:
+		return "boolean"
+	case int, int64, float64:
+		return "number"
+	case string:
+		return "string"
+	case []any:
+		return "list"
+	case *Map:
+		return "object"
+	}
+	return fmt.Sprintf("%T", v)
+}
+
+// asList returns v as a list ([]any), converting []string; nil otherwise.
+func asList(v any) []any {
+	switch x := v.(type) {
+	case []any:
+		return x
+	case []string:
+		out := make([]any, len(x))
+		for i, s := range x {
+			out[i] = s
+		}
+		return out
+	}
+	return nil
+}

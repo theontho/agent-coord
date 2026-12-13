@@ -7,6 +7,7 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -14,9 +15,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -29,37 +31,19 @@ func init() { registerCommand("reports", testsReportsMain) }
 
 func testsReportsReports() string     { return filepath.Join(P.Data, "tests_inventory_reports.json") }
 func testsReportsReportCache() string { return filepath.Join(P.Data, "tests_inventory_reports") }
-func testsReportsWindow() float64     { return evidenceFloat(P.Get("tests", "report_days", 14)) }
+func testsReportsWindow() float64     { return P.Cfg.Tests.ReportDays }
 
 const testsReportsMaxXML = 16 * 1024 * 1024
 
 func testsReportsMaxHostedRunsPerStage() int {
-	n, _ := AsInt(P.Get("tests", "max_hosted_runs_per_stage", 54))
-	if n < 2 {
-		return 2
-	}
-	return n
+	return max(2, P.Cfg.Tests.MaxHostedRunsPerStage)
 }
 
-func testsReportsMaxLocalPerHost() any { return P.Get("tests", "max_local_reports_per_host", 240) }
-func testsReportsHosted() *Map         { return evidenceAsMap(P.Get("tests", "hosted_workflows", NewMap())) }
-func testsReportsTestArtifact() string {
-	return Str(P.Get("tests", "artifact_pattern", `tests(?:-(.*))?`))
-}
-
-func testsReportsXMLFiles() []any {
-	return evidenceIter(P.Get("tests", "artifact_xml_names", []any{"pytest.xml"}))
-}
-
-func testsReportsClassPattern() string {
-	return Str(P.Get("tests", "junit_class_pattern", `((?:tests\.)?(?:[\w-]+\.)*test_[\w-]+)(?:\.(.+))?`))
-}
-
-func testsReportsFilePattern() string {
-	return Str(P.Get("tests", "junit_file_pattern", `tests/[\w./-]+\.py`))
-}
-
-func testsReportsPathPrefix() string { return Str(P.Get("tests", "junit_path_prefix", "tests/")) }
+func testsReportsTestArtifact() string { return P.Cfg.Tests.ArtifactPattern }
+func testsReportsXMLFiles() []any      { return ToAny(P.Cfg.Tests.ArtifactXMLNames) }
+func testsReportsClassPattern() string { return P.Cfg.Tests.JUnitClassPattern }
+func testsReportsFilePattern() string  { return P.Cfg.Tests.JUnitFilePattern }
+func testsReportsPathPrefix() string   { return P.Cfg.Tests.JUnitPathPrefix }
 
 // testsReportsEnv matches environment (not product) failure text.
 const testsReportsEnv = `(?i)no space left on device|disk quota exceeded|connection (?:reset|refused|timed out)|` +
@@ -323,8 +307,7 @@ func evidencePyInt(v any) int {
 // testsReportsHostedStage is the configured stage for a hosted run.
 func testsReportsHostedStage(run *Map) string {
 	path := evidencePathName(strings.SplitN(IdxStr(run, "path"), "@", 2)[0])
-	stage := evidenceAsMap(testsReportsHosted().GetOr(path, NewMap())).GetOr(Str(Idx(run, "event")), "")
-	return Str(stage)
+	return P.Cfg.Tests.HostedWorkflows[path][Str(Idx(run, "event"))]
 }
 
 // testsReportsRunner is patchable (subprocess.run for artifacts and hosts).
@@ -441,14 +424,15 @@ func testsReportsZipRead(info *zip.File) []byte {
 
 // testsReportsMachine scans one configured host for retained JUnit reports.
 func testsReportsMachine(host string, after time.Time) ([]any, *Map) {
-	limit := [3]string{strconv.FormatInt(after.Unix(), 10), Str(testsReportsMaxLocalPerHost()), strconv.Itoa(testsReportsMaxXML)}
+	limit := [3]string{strconv.FormatInt(after.Unix(), 10), strconv.Itoa(P.Cfg.Tests.MaxLocalReportsPerHost), strconv.Itoa(testsReportsMaxXML)}
 	ssh := P.SSH(host)
-	spec := IdxMap(P.Hosts, host)
-	opts := IdxMap(spec, "junit")
+	spec := P.mustHost(host)
+	opts := *spec.JUnit
 	var argv []string
 	var script string
-	if Truthy(spec.Get("windows")) {
-		opts = NewMap("cert_xml", "out/certify/*/*/*.xml", "cert_log", "out/certify/*/*/run.log").Update(opts)
+	if spec.Windows {
+		opts.CertXML = cmp.Or(opts.CertXML, "out/certify/*/*/*.xml")
+		opts.CertLog = cmp.Or(opts.CertLog, "out/certify/*/*/run.log")
 		text := strings.ReplaceAll(testsReportsWindowsScan, "AFTER", limit[0])
 		text = strings.ReplaceAll(text, "LIMIT", limit[1])
 		text = strings.ReplaceAll(text, "MAXXML", limit[2])
@@ -463,7 +447,7 @@ func testsReportsMachine(host string, after time.Time) ([]any, *Map) {
 	} else {
 		argv = []string{"python3", "-", limit[0], limit[1], limit[2], JSONCompact(opts)}
 		if len(ssh) > 0 {
-			argv = append(append([]string{}, ssh...), Str(spec.GetOr("shell_prefix", ""))+ShlexJoin(argv))
+			argv = append(append([]string{}, ssh...), spec.ShellPrefix+ShlexJoin(argv))
 		}
 		script = testsReportsPosixScan
 	}
@@ -641,9 +625,9 @@ func testsReportsRefresh(localOnly bool) {
 	after := now.Add(-evidenceDays(testsReportsWindow()))
 	MkdirMode(testsReportsReportCache(), 0o777, false, true)
 	var hosts []string
-	for _, name := range P.Hosts.Keys() {
-		if Truthy(evidenceAsMap(P.Hosts.Get(name)).Get("junit")) {
-			hosts = append(hosts, name)
+	for _, h := range P.Cfg.Hosts {
+		if h.JUnit.Configured() {
+			hosts = append(hosts, h.Key)
 		}
 	}
 	prior := NewMap()
@@ -670,8 +654,7 @@ func testsReportsRefresh(localOnly bool) {
 	}
 	targets := []any{}
 	if !localOnly {
-		hostedKeys := testsReportsHosted().Keys()
-		sort.Strings(hostedKeys)
+		hostedKeys := slices.Sorted(maps.Keys(P.Cfg.Tests.HostedWorkflows))
 		targets = testsReportsPickRuns(testsInventoryWorkflowsRuns(hostedKeys, after, now))
 	}
 	selected := newEvidenceCounter()

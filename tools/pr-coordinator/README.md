@@ -28,6 +28,8 @@ Copy [`config.example.toml`](config.example.toml) to
 `~/.config/pr-coordinator/<project>.toml` and set the repository, owner, local
 checkout, landing policy and hosts. Config and data are private, outside all
 checkouts by default. `XDG_CONFIG_HOME` and `XDG_STATE_HOME` are honored.
+Every command validates the whole file first and refuses unknown keys or
+values of the wrong type, naming the key (`internal/config` lists them all).
 `--project PROJECT` selects the project (`PR_COORD_PROJECT` is an optional
 default). `--config FILE` and `--data-dir DIR` override the selection. Place
 these switches **before** the command. Each command's own flags likewise

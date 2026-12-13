@@ -1,8 +1,10 @@
 package main
 
-// Project configuration (runtime.Project in the Python implementation).
+// The selected project: its typed configuration (internal/config) and the
+// values derived from it at startup.
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,59 +12,43 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 
-	"github.com/BurntSushi/toml"
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/config"
 )
 
-var (
-	slugRe        = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`)
-	repoSlugRe    = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
-	botLoginRe    = regexp.MustCompile(`^app/[A-Za-z0-9-]+$`)
-	sshAliasRe    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.@:-]*$`)
-	placeholderRe = regexp.MustCompile(`\{([a-z_]+)\}`)
-)
+var slugRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`)
 
 // Project is one configured coordination project.
 type Project struct {
-	Name        string
-	ConfigFile  string
-	Settings    *Map
-	Repo        string
-	RepoOwner   string
-	RepoName    string
-	Owner       string
-	Authors     map[string]bool
-	Base        string
-	BotBranches *Map
-	Remote      string
-	Web         string
-	Checkout    string
-	Worktrees   string
-	Data        string
-	Hosts       *Map // host key -> *Map, in config order
-	// GeneratedPatterns are lane.generated regexes; GeneratedFull reports a
-	// full match of any of them (Python: P.generated.fullmatch).
-	GeneratedPatterns []string
-	generatedFull     *regexp.Regexp
-	Priority          string
-	HandsOff          string
-	LandAsap          string
-	CreatorOnly       string
-	CertPrefix        string
+	Name       string
+	ConfigFile string
+	Cfg        *config.Config
+	Repo       string
+	RepoOwner  string
+	RepoName   string
+	Owner      string
+	Authors    map[string]bool
+	Base       string
+	Remote     string
+	Web        string
+	Checkout   string
+	Worktrees  string
+	Data       string
+	// generatedFull fully matches any lane.generated pattern.
+	generatedFull *regexp.Regexp
 }
 
-// P is the selected project (runtime.P).
-var P = mustProject(NewProject("default", ProjectOpts{ReadConfig: false}))
+// P is the selected project.
+var P = mustProject(NewProject("default", ProjectOpts{}))
 
-func mustProject(p *Project, err *PyErr) *Project {
+func mustProject(p *Project, err error) *Project {
 	if err != nil {
 		panic(err)
 	}
 	return p
 }
 
-// ProjectOpts are Project's keyword arguments.
+// ProjectOpts select the configuration and data directory.
 type ProjectOpts struct {
 	ConfigFile string
 	DataDir    string
@@ -70,7 +56,7 @@ type ProjectOpts struct {
 	ReadConfig bool
 }
 
-// homePath is runtime.home_path: $VARIABLE or ~/fallback.
+// homePath is $VARIABLE or ~/fallback.
 func homePath(variable, fallback string) string {
 	if v := app.Getenv(variable); v != "" {
 		return expandUser(v)
@@ -79,7 +65,7 @@ func homePath(variable, fallback string) string {
 	return filepath.Join(home, fallback)
 }
 
-// expandUser is Path.expanduser for a leading ~ or ~/.
+// expandUser expands a leading ~ or ~/.
 func expandUser(p string) string {
 	if p == "~" || strings.HasPrefix(p, "~/") {
 		home := app.HomeDir()
@@ -88,11 +74,11 @@ func expandUser(p string) string {
 	return p
 }
 
-// resolvePath is Path(value).expanduser().resolve() (non-strict).
+// resolvePath expands ~ and resolves the path.
 func resolvePath(p string) string { return Resolve(expandUser(p)) }
 
-// Resolve is Path.resolve(strict=False): absolute, symlinks of the existing
-// prefix resolved, "." and ".." collapsed.
+// Resolve makes p absolute, resolving symlinks of its existing prefix and
+// collapsing "." and "..".
 func Resolve(p string) string {
 	abs, err := filepath.Abs(p)
 	if err != nil {
@@ -116,287 +102,153 @@ func Resolve(p string) string {
 	}
 }
 
-// NewProject loads a project like runtime.Project(...).
-func NewProject(name string, o ProjectOpts) (p *Project, perr *PyErr) {
-	perr = Try(func() { p = newProject(name, o) })
-	return p, perr
+// NewProject loads the named project's configuration. Without ReadConfig,
+// or when the default configuration file is absent and not Required, the
+// defaults apply.
+func NewProject(name string, o ProjectOpts) (*Project, error) {
+	if !slugRe.MatchString(name) {
+		return nil, fmt.Errorf("invalid project name: %q", name)
+	}
+	p := &Project{Name: name, Cfg: config.Default()}
+	file := o.ConfigFile
+	if file == "" {
+		file = filepath.Join(homePath("XDG_CONFIG_HOME", ".config"), "pr-coordinator", name+".toml")
+	}
+	p.ConfigFile = resolvePath(file)
+	if o.ReadConfig {
+		cfg, err := config.Load(p.ConfigFile)
+		switch {
+		case err == nil:
+			p.Cfg = cfg
+		case !errors.Is(err, os.ErrNotExist) || o.Required || o.ConfigFile != "":
+			return nil, err
+		}
+	}
+	if err := p.derive(o); err != nil {
+		return nil, err
+	}
+	return p, nil
 }
 
-func newProject(name string, o ProjectOpts) *Project {
-	if !slugRe.MatchString(name) {
-		panic(ValueError("invalid project name: " + strconv.Quote(name)))
+// derive sets the runtime fields from the configuration.
+func (p *Project) derive(o ProjectOpts) error {
+	c := p.Cfg
+	gh := c.GitHub
+	if o.Required && (gh.Owner == "" || !c.Defined("github", "repo")) {
+		return errors.New("github.repo and github.owner are required")
 	}
-	p := &Project{Name: name, Settings: NewMap()}
-	cfg := o.ConfigFile
-	if cfg == "" {
-		cfg = filepath.Join(homePath("XDG_CONFIG_HOME", ".config"), "pr-coordinator", name+".toml")
+	if o.Required && (gh.BaseBranch == "" || strings.HasPrefix(gh.BaseBranch, "-") || strings.HasPrefix(gh.Remote, "-")) {
+		return errors.New("invalid github.base_branch or github.remote")
 	}
-	p.ConfigFile = resolvePath(cfg)
-	if o.ReadConfig {
-		data, err := os.ReadFile(p.ConfigFile)
-		if err != nil {
-			if !os.IsNotExist(err) || o.Required || o.ConfigFile != "" {
-				panic(FromOSError(err, p.ConfigFile))
-			}
-		} else {
-			p.Settings = parseTOML(string(data))
-		}
-	}
-	repo := p.Get("github", "repo", "example/project")
-	rs, ok := repo.(string)
-	if !ok || !repoSlugRe.MatchString(rs) {
-		panic(ValueError("github.repo must be owner/name"))
-	}
-	p.Repo = rs
-	p.RepoOwner, p.RepoName, _ = strings.Cut(rs, "/")
-	owner, ownerOK := p.Get("github", "owner", "").(string)
-	if o.Required && (!ownerOK || owner == "" || !p.Settings.Map("github").Has("repo")) {
-		panic(ValueError("github.repo and github.owner are required"))
-	}
-	p.Owner = owner
+	p.Repo = gh.Repo
+	p.RepoOwner, p.RepoName, _ = strings.Cut(gh.Repo, "/")
+	p.Owner = gh.Owner
 	p.Authors = map[string]bool{p.Owner: true}
-	for _, a := range asList(p.Get("github", "tracked_authors", []any{})) {
-		p.Authors[Str(a)] = true
+	for _, a := range gh.TrackedAuthors {
+		p.Authors[a] = true
 	}
-	p.Base = Str(p.Get("github", "base_branch", "main"))
-	bb, isMap := p.Get("landing", "bot_branches", NewMap()).(*Map)
-	validBots := isMap
-	for _, login := range bb.Keys() {
-		branches, isList := bb.Get(login).([]any)
-		if !botLoginRe.MatchString(login) || !isList {
-			validBots = false
-			break
-		}
-		for _, b := range branches {
-			s, isStr := b.(string)
-			if !isStr || len(strings.Fields(s)) != 1 || strings.Fields(s)[0] != s {
-				validBots = false
-			}
-		}
-	}
-	if !validBots {
-		panic(ValueError("landing.bot_branches must map app/<login> keys to arrays of branch names"))
-	}
-	p.BotBranches = bb
-	p.Remote = Str(p.Get("github", "remote", "origin"))
+	p.Base, p.Remote = gh.BaseBranch, gh.Remote
 	p.Web = "https://github.com/" + p.Repo
-	cwd, _ := os.Getwd()
-	p.Checkout = resolvePath(Str(p.Get("paths", "checkout", cwd)))
-	p.Worktrees = resolvePath(Str(p.Get("paths", "worktree_root", filepath.Dir(p.Checkout))))
+	checkout := c.Paths.Checkout
+	if checkout == "" {
+		checkout, _ = os.Getwd()
+	}
+	p.Checkout = resolvePath(checkout)
+	worktrees := c.Paths.WorktreeRoot
+	if worktrees == "" {
+		worktrees = filepath.Dir(p.Checkout)
+	}
+	p.Worktrees = resolvePath(worktrees)
 	data := o.DataDir
 	if data == "" {
-		data = Str(p.Get("paths", "data_dir",
-			filepath.Join(homePath("XDG_STATE_HOME", ".local/state"), "pr-coordinator", name)))
+		data = c.Paths.DataDir
+	}
+	if data == "" {
+		data = filepath.Join(homePath("XDG_STATE_HOME", ".local/state"), "pr-coordinator", p.Name)
 	}
 	p.Data = resolvePath(data)
-	hosts, _ := p.Settings.Get("hosts").(*Map)
-	if hosts == nil {
-		hosts = NewMap()
-	}
-	p.Hosts = hosts
-	for _, kd := range [][2]any{{"idle_minutes", 45}, {"supervisor_idle_minutes", 30}, {"interval", 90}} {
-		key := kd[0].(string)
-		v := p.Get("events", key, kd[1])
-		n, isInt := v.(int)
-		if !isInt || n < 1 {
-			panic(ValueError("events." + key + " must be a positive integer"))
-		}
-	}
-	if search := p.Get("events", "queue_search", ""); !isStr(search) {
-		panic(ValueError("invalid events.queue_search: expected a string, got " + typeName(search)))
-	}
-	for _, key := range hosts.Keys() {
-		host, isMap := hosts.Get(key).(*Map)
-		if !slugRe.MatchString(key) || !isMap {
-			panic(ValueError("invalid host entry: " + strconv.Quote(key)))
-		}
-		aliases, isList := host.GetOr("aliases", []any{}).([]any)
-		valid := isList
-		for _, a := range aliases {
-			s, ok := a.(string)
-			if !ok || strings.TrimSpace(s) == "" {
-				valid = false
-			}
-		}
-		if !valid {
-			panic(ValueError("invalid aliases for " + key + ": expected an array of names"))
-		}
-		for _, field := range []string{"ssh", "process_probe_ssh"} {
-			if v, ok := host.Lookup(field); ok {
-				s, isStr := v.(string)
-				if !isStr || !sshAliasRe.MatchString(s) {
-					panic(ValueError("invalid " + field + " alias for " + key))
-				}
-			}
-		}
-	}
-	if o.Required && (p.Base == "" || strings.HasPrefix(p.Base, "-") || strings.HasPrefix(p.Remote, "-")) {
-		panic(ValueError("invalid github.base_branch or github.remote"))
-	}
-	for _, r := range asList(p.Get("lane", "generated", []any{})) {
-		p.GeneratedPatterns = append(p.GeneratedPatterns, Str(r))
-	}
-	if len(p.GeneratedPatterns) > 0 {
-		parts := make([]string, len(p.GeneratedPatterns))
-		for i, r := range p.GeneratedPatterns {
-			parts[i] = "(?:" + r + ")"
-		}
-		re, err := regexp.Compile(`\A(?:` + strings.Join(parts, "|") + `)\z`)
-		if err != nil {
-			panic(ValueError("invalid lane.generated pattern: " + err.Error()))
-		}
-		p.generatedFull = re
-	}
-	p.Priority = Str(p.Get("labels", "priority", "priority"))
-	p.HandsOff = Str(p.Get("labels", "hands_off", "hands-off"))
-	p.LandAsap = Str(p.Get("labels", "land_asap", "land-asap"))
-	co := p.Get("labels", "creator_only", "creator-only")
-	if !isStr(co) {
-		panic(ValueError("invalid labels.creator_only: expected a string, got " + typeName(co)))
-	}
-	p.CreatorOnly = co.(string)
-	p.CertPrefix = Str(p.Get("certification", "status_prefix", "local-ci/"))
-	return p
+	re, err := c.GeneratedPattern()
+	p.generatedFull = re
+	return err
 }
 
-func isStr(v any) bool { _, ok := v.(string); return ok }
-
-// pyTypeName is type(v).__name__.
-func typeName(v any) string {
-	switch v.(type) {
-	case nil:
-		return "null"
-	case bool:
-		return "boolean"
-	case int, int64, float64:
-		return "number"
-	case string:
-		return "string"
-	case []any:
-		return "list"
-	case *Map:
-		return "object"
-	case time.Time:
-		return "time"
-	}
-	return fmt.Sprintf("%T", v)
-}
-
-// asList returns v as a list ([]any), converting []string; nil otherwise.
-func asList(v any) []any {
-	switch x := v.(type) {
-	case []any:
-		return x
-	case []string:
-		out := make([]any, len(x))
-		for i, s := range x {
-			out[i] = s
-		}
-		return out
-	}
-	return nil
-}
-
-// GeneratedFull is P.generated.fullmatch(path) is not None.
+// GeneratedFull reports whether path fully matches a lane.generated pattern.
 func (p *Project) GeneratedFull(path string) bool {
 	return p.generatedFull != nil && p.generatedFull.MatchString(path)
 }
 
-// Get is settings.get(section, {}).get(key, default).
-func (p *Project) Get(section, key string, def any) any {
-	return p.Settings.Map(section).GetOr(key, def)
+// Host returns the configured host.
+func (p *Project) Host(key string) (*config.Host, bool) { return p.Cfg.Host(key) }
+
+// HostSpec returns the configured host, or an empty host table when key is
+// not configured.
+func (p *Project) HostSpec(key string) *config.Host {
+	if h, ok := p.Cfg.Host(key); ok {
+		return h
+	}
+	return config.DefaultHost(key)
 }
 
-// Host returns the host entry (empty Map if unknown).
-func (p *Project) Host(key string) *Map { return p.Hosts.Map(key) }
+// mustHost returns the configured host and panics with a KeyError for an
+// unknown one (for callers that still report failures by panicking).
+func (p *Project) mustHost(key string) *config.Host {
+	h, ok := p.Cfg.Host(key)
+	if !ok {
+		panic(KeyError(key))
+	}
+	return h
+}
+
+// HostKeys lists the configured hosts in file order.
+func (p *Project) HostKeys() []string { return p.Cfg.HostKeys() }
 
 // BaseRef is REMOTE/BASE.
 func (p *Project) BaseRef() string { return p.Remote + "/" + p.Base }
 
-// Command is P.command(section, key, default=..., **values).
-func (p *Project) Command(section, key string, def any, values map[string]any) []string {
-	if def == nil {
-		def = []any{}
-	}
-	return p.Expand(p.Get(section, key, def), section+"."+key, values)
-}
-
-// Expand substitutes {name} placeholders with project attributes and values.
-func (p *Project) Expand(argv any, label string, values map[string]any) []string {
-	if label == "" {
-		label = "command"
-	}
-	list, ok := argv.([]any)
-	if sl, isSL := argv.([]string); isSL {
-		list, ok = asList(sl), true
-	}
-	if argv == nil {
-		// Python iterates None and raises TypeError; callers pass defaults.
-		panic(TypeError("expected a list, got null"))
-	}
-	if !ok {
-		panic(ValueError(label + " must be an array of strings"))
-	}
-	for _, a := range list {
-		if !isStr(a) {
-			panic(ValueError(label + " must be an array of strings"))
-		}
-	}
+// Expand substitutes {name} placeholders in a configured command with
+// project values and values.
+func (p *Project) Expand(cmd config.Command, values map[string]any) []string {
 	vars := p.vars()
 	for k, v := range values {
-		vars[k] = v
+		vars[k] = Str(v)
 	}
-	out := make([]string, len(list))
-	for i, a := range list {
-		out[i] = placeholderRe.ReplaceAllStringFunc(a.(string), func(m string) string {
-			if v, ok := vars[m[1:len(m)-1]]; ok {
-				return Str(v)
-			}
-			return m
-		})
-	}
-	return out
+	return cmd.Expand(vars)
 }
 
-// vars is vars(Project) for placeholder expansion.
-func (p *Project) vars() map[string]any {
+// vars are the project values available to command placeholders.
+func (p *Project) vars() map[string]string {
 	authors := make([]string, 0, len(p.Authors))
 	for a := range p.Authors {
 		authors = append(authors, a)
 	}
 	sort.Strings(authors)
-	return map[string]any{
-		"name": p.Name, "config_file": p.ConfigFile, "settings": p.Settings,
+	l := p.Cfg.Labels
+	return map[string]string{
+		"name": p.Name, "config_file": p.ConfigFile,
 		"repo": p.Repo, "repo_owner": p.RepoOwner, "repo_name": p.RepoName,
-		"owner": p.Owner, "base": p.Base, "bot_branches": p.BotBranches,
-		"remote": p.Remote, "web": p.Web, "checkout": p.Checkout,
-		"worktrees": p.Worktrees, "data": p.Data, "hosts": p.Hosts,
-		"priority": p.Priority, "hands_off": p.HandsOff, "land_asap": p.LandAsap,
-		"creator_only": p.CreatorOnly, "cert_prefix": p.CertPrefix,
+		"owner": p.Owner, "base": p.Base, "remote": p.Remote, "web": p.Web,
+		"checkout": p.Checkout, "worktrees": p.Worktrees, "data": p.Data,
+		"priority": l.Priority, "hands_off": l.HandsOff, "land_asap": l.LandAsap,
+		"creator_only": l.CreatorOnly, "cert_prefix": p.Cfg.Certification.StatusPrefix,
 	}
 }
 
-// Worktree is P.worktree(pr, kind): the train ("train") or cert worktree path.
+// Worktree is the train ("train") or certification ("cert") worktree path.
 func (p *Project) Worktree(pr int, kind string) string {
-	key, fallback := "worktree_pattern", "wt-pr{pr}"
+	pattern := p.Cfg.Paths.WorktreePattern
 	if kind == "cert" {
-		key, fallback = "cert_pattern", "wt-cert{pr}"
+		pattern = p.Cfg.Paths.CertPattern
 	}
-	pattern := Str(p.Get("paths", key, fallback))
 	return filepath.Join(p.Worktrees, strings.ReplaceAll(pattern, "{pr}", strconv.Itoa(pr)))
 }
 
 // SSH returns the ssh argv prefix for a host, or nil for a local host.
 func (p *Project) SSH(key string) []string {
-	host, ok := p.Hosts.Get(key).(*Map)
-	if !ok {
-		panic(KeyError(key))
-	}
-	alias := host.Str("ssh")
-	if alias == "" {
+	host := p.mustHost(key)
+	if host.SSH == "" {
 		return nil
 	}
-	return []string{"ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", alias}
+	return []string{"ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", host.SSH}
 }
 
 // Reachable is true for local hosts and SSH hosts that answer in time.
@@ -425,74 +277,13 @@ func (p *Project) GraphQL(selection string) string {
 	return "{repository(owner:" + JSONCompact(p.RepoOwner) + ",name:" + JSONCompact(p.RepoName) + "){" + selection + "}}"
 }
 
-// ---- TOML ----
+// ---- adapters for code that still uses *Map ----
 
-// parseTOML decodes TOML into ordered Maps (tables keep file order).
-func parseTOML(text string) *Map {
-	raw := map[string]any{}
-	md, err := toml.Decode(text, &raw)
-	if err != nil {
-		panic(&PyErr{Type: "TOMLDecodeError", Msg: err.Error()})
+// tableMap is a configured table as a *Map, keys in the given order.
+func tableMap[V any](m map[string]V, keys []string) *Map {
+	out := NewMap()
+	for _, k := range keys {
+		out.Set(k, m[k])
 	}
-	order := map[string]int{}
-	for i, k := range md.Keys() {
-		// Implicit parent tables ([a.b.c] without [a.b]) take the position
-		// of their first descendant, as tomllib orders them.
-		for j := 1; j <= len(k); j++ {
-			if p := strings.Join(k[:j], "\x00"); !hasKey(order, p) {
-				order[p] = i
-			}
-		}
-	}
-	return tomlValue(raw, nil, order).(*Map)
-}
-
-func hasKey(m map[string]int, k string) bool { _, ok := m[k]; return ok }
-
-func tomlValue(v any, path []string, order map[string]int) any {
-	switch x := v.(type) {
-	case map[string]any:
-		keys := make([]string, 0, len(x))
-		for k := range x {
-			keys = append(keys, k)
-		}
-		prefix := strings.Join(path, "\x00")
-		pos := func(k string) int {
-			full := k
-			if prefix != "" {
-				full = prefix + "\x00" + k
-			}
-			if n, ok := order[full]; ok {
-				return n
-			}
-			return len(order)
-		}
-		sort.SliceStable(keys, func(i, j int) bool {
-			pi, pj := pos(keys[i]), pos(keys[j])
-			if pi != pj {
-				return pi < pj
-			}
-			return keys[i] < keys[j]
-		})
-		m := NewMap()
-		for _, k := range keys {
-			m.Set(k, tomlValue(x[k], append(append([]string(nil), path...), k), order))
-		}
-		return m
-	case []map[string]any:
-		out := make([]any, len(x))
-		for i, item := range x {
-			out[i] = tomlValue(item, path, order)
-		}
-		return out
-	case []any:
-		out := make([]any, len(x))
-		for i, item := range x {
-			out[i] = tomlValue(item, path, order)
-		}
-		return out
-	case int64:
-		return int(x)
-	}
-	return v
+	return out
 }

@@ -79,7 +79,7 @@ func cancelStaleMain(args []string) int {
 		skip := false
 		for _, l := range IdxList(p, "labels") {
 			name := Idx(l, "name")
-			if name == P.Priority || name == P.LandAsap || name == P.HandsOff {
+			if name == P.Cfg.Labels.Priority || name == P.Cfg.Labels.LandAsap || name == P.Cfg.Labels.HandsOff {
 				skip = true
 			}
 		}
@@ -168,7 +168,7 @@ func cancelStaleMain(args []string) int {
 			}
 			frontier = next
 		}
-		matches := remoteStrings(P.Get("certification", "cancel_process_matches", []any{}))
+		matches := P.Cfg.Certification.CancelProcessMatches
 		for _, t := range table {
 			if stopped[t.pid] || !family[t.pid] {
 				continue

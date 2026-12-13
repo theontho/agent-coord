@@ -3,21 +3,25 @@ package main
 // Current CI routing, with short descriptions for dashboard readers.
 
 import (
+	"maps"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/config"
 )
 
 func evidenceUTF8Valid(s string) bool   { return utf8.ValidString(s) }
 func evidenceQuoteMeta(s string) string { return regexp.QuoteMeta(s) }
 
 // testsPolicyNightly is tests.nightly_workflows (a set).
-func testsPolicyNightly() []any { return evidenceIter(P.Get("tests", "nightly_workflows", []any{})) }
+func testsPolicyNightly() []any { return ToAny(P.Cfg.Tests.NightlyWorkflows) }
 
 // testsPolicyRelease is tests.release_workflows (a set).
-func testsPolicyRelease() []any { return evidenceIter(P.Get("tests", "release_workflows", []any{})) }
+func testsPolicyRelease() []any { return ToAny(P.Cfg.Tests.ReleaseWorkflows) }
 
 // testsPolicyStages maps stage key -> [title, description], defaults
 // updated by tests.stage_descriptions.
@@ -32,22 +36,32 @@ func testsPolicyStages() *Map {
 		"local", []any{"Local certification", "Record evidence from configured hosts."},
 		"other", []any{"Other", "Checks outside the recurring pipeline."},
 	)
-	stages.Update(evidenceAsMap(P.Get("tests", "stage_descriptions", NewMap())))
+	descriptions := P.Cfg.Tests.StageDescriptions
+	for _, key := range config.Ordered(P.Cfg, descriptions, "tests", "stage_descriptions") {
+		stages.Set(key, ToAny(descriptions[key]))
+	}
 	return stages
 }
 
-func testsPolicyDetails() *Map { return evidenceAsMap(P.Get("tests", "stage_details", NewMap())) }
-
-func testsPolicyWorkflowPurposeMap() *Map {
-	return evidenceAsMap(P.Get("tests", "workflow_purpose", NewMap()))
+// testsPolicyTable is a configured [tests.NAME] table of strings as a *Map.
+func testsPolicyTable(m map[string]string, name string) *Map {
+	return tableMap(m, config.Ordered(P.Cfg, m, "tests", name))
 }
 
-func testsPolicyJobPurposeMap() *Map { return evidenceAsMap(P.Get("tests", "job_purpose", NewMap())) }
+func testsPolicyDetails() *Map { return testsPolicyTable(P.Cfg.Tests.StageDetails, "stage_details") }
+
+func testsPolicyWorkflowPurposeMap() *Map {
+	return testsPolicyTable(P.Cfg.Tests.WorkflowPurpose, "workflow_purpose")
+}
+
+func testsPolicyJobPurposeMap() *Map {
+	return testsPolicyTable(P.Cfg.Tests.JobPurpose, "job_purpose")
+}
 
 // testsPolicyWorkflowMap reads the checkout's workflow files.
 func testsPolicyWorkflowMap() *Map {
 	result := NewMap()
-	for _, file := range evidenceGlob(testsInventoryRoot(), Str(P.Get("tests", "workflow_glob", ".github/workflows/*.y*ml"))) {
+	for _, file := range evidenceGlob(testsInventoryRoot(), P.Cfg.Tests.WorkflowGlob) {
 		text := evidenceReadText(file)
 		base := filepath.Base(file)
 		name := base
@@ -103,9 +117,8 @@ func testsPolicySection(text, name string) string {
 
 // testsPolicyStage classifies a run into a pipeline stage.
 func testsPolicyStage(workflow, event, branch string) string {
-	stages := evidenceAsMap(P.Get("tests", "event_stages", NewMap()))
-	if v, ok := stages.Lookup(event); ok {
-		return Str(v)
+	if stage, ok := P.Cfg.Tests.EventStages[event]; ok {
+		return stage
 	}
 	if event == "merge_group" {
 		return "queue"
@@ -113,9 +126,9 @@ func testsPolicyStage(workflow, event, branch string) string {
 	if event == "pull_request" || event == "pull_request_target" {
 		return "ready"
 	}
-	if evidenceContains(evidenceIter(P.Get("tests", "release_always", []any{})), workflow) ||
+	if slices.Contains(P.Cfg.Tests.ReleaseAlways, workflow) ||
 		(evidenceContains(testsPolicyRelease(), workflow) && event == "workflow_dispatch" &&
-			evidenceFull(Str(P.Get("tests", "release_branch_pattern", `v\d+\.\d+\.\d+(?:[-+][\w.-]+)?`)), branch) != nil) {
+			evidenceFull(P.Cfg.Tests.ReleaseBranchPattern, branch) != nil) {
 		return "release"
 	}
 	if event == "schedule" {
@@ -134,20 +147,22 @@ func testsPolicyStage(workflow, event, branch string) string {
 func testsPolicyStageWorkflows(policy *Map, key string) []string {
 	release, nightly := testsPolicyRelease(), testsPolicyNightly()
 	matches := func(file string, triggers []any) bool {
-		explicit := evidenceAsMap(P.Get("tests", "stage_workflows", NewMap())).Get(key)
-		if explicit != nil {
-			if s, ok := explicit.(string); ok {
-				return strings.Contains(s, file)
-			}
-			if m, ok := explicit.(*Map); ok {
-				return m.Has(file)
-			}
-			return evidenceContains(evidenceIter(explicit), file)
+		switch explicit := P.Cfg.Tests.StageWorkflows[key].(type) {
+		case string:
+			return strings.Contains(explicit, file)
+		case map[string]any:
+			_, ok := explicit[file]
+			return ok
+		case []any:
+			return evidenceContains(explicit, file)
+		case nil:
+		default:
+			return false
 		}
-		eventStages := evidenceAsMap(P.Get("tests", "event_stages", NewMap()))
-		if evidenceContains(eventStages.Values(), key) {
+		eventStages := P.Cfg.Tests.EventStages
+		if slices.Contains(slices.Collect(maps.Values(eventStages)), key) {
 			for _, trigger := range triggers {
-				if t, ok := trigger.(string); ok && JSONEqual(eventStages.Get(t), key) {
+				if t, ok := trigger.(string); ok && eventStages[t] == key {
 					return true
 				}
 			}

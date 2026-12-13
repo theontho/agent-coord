@@ -96,15 +96,15 @@ func landingChecks(number int) (bool, bool, []any) {
 			pending = true
 		}
 	}
-	command := P.Command("landing", "pr_checks_ready", nil, map[string]any{"pr": number})
+	command := P.Expand(P.Cfg.Landing.PRChecksReady, map[string]any{"pr": number})
 	if len(command) > 0 {
 		input := result.Stdout
 		gate := Run(command, RunOpts{Cwd: P.Checkout, Input: &input, Capture: true, Timeout: 180})
 		return gate.Code == 0, pending, rows
 	}
 	required := map[string]bool{}
-	for _, r := range asList(P.Get("landing", "required_checks", []any{"required"})) {
-		required[Str(r)] = true
+	for _, r := range P.Cfg.Landing.RequiredChecks {
+		required[r] = true
 	}
 	passed := map[string]bool{}
 	allOK := true
@@ -149,7 +149,7 @@ func landingLabels(info *Map) map[string]bool {
 func landingAllowedBot(info *Map) bool {
 	author := info.Map("author")
 	// GraphQL returns an unprefixed login for a Bot; the config uses app/<login>.
-	branches := asList(P.BotBranches.Get("app/" + Str(author.Get("login"))))
+	branches := P.Cfg.Landing.BotBranches["app/"+Str(author.Get("login"))]
 	if author.Get("__typename") != "Bot" || Idx(info, "isCrossRepository") != false || Idx(info, "baseRefName") != P.Base {
 		return false
 	}
@@ -201,7 +201,7 @@ func landingEligible(info *Map, o EligibleOpts) bool {
 	if base != P.Base {
 		return false
 	}
-	if Truthy(Idx(info, "labels", "pageInfo", "hasNextPage")) || landingLabels(info)[P.HandsOff] {
+	if Truthy(Idx(info, "labels", "pageInfo", "hasNextPage")) || landingLabels(info)[P.Cfg.Labels.HandsOff] {
 		return false
 	}
 	if o.Owned && !(landingOwnerAuthored(info) || (o.AllowBots && landingAllowedBot(info))) {
@@ -224,13 +224,13 @@ func landingReviewed(info *Map) bool {
 	if decision == "CHANGES_REQUESTED" || decision == "REVIEW_REQUIRED" {
 		return false
 	}
-	return !Truthy(P.Get("landing", "require_approval", false)) || decision == "APPROVED"
+	return !P.Cfg.Landing.RequireApproval || decision == "APPROVED"
 }
 
 // landingOnlyFailedCertifications checks all contexts on the pinned commit,
 // not a branch or merge ref.
 func landingOnlyFailedCertifications(head string) bool {
-	prefix := P.CertPrefix
+	prefix := P.Cfg.Certification.StatusPrefix
 	if prefix == "" {
 		return false
 	}
@@ -295,7 +295,7 @@ func landingMergeable(info *Map, readinessPassed bool) bool {
 	// A configured readiness gate may accept hosted coverage instead of local
 	// attestations. Never turn that verdict into a successful local attestation.
 	return state == "UNSTABLE" && readinessPassed &&
-		Truthy(P.Get("landing", "pr_checks_ready", nil)) &&
+		len(P.Cfg.Landing.PRChecksReady) > 0 &&
 		landingOnlyFailedCertifications(IdxStr(info, "headRefOid"))
 }
 
@@ -328,7 +328,7 @@ func landingEnqueue(number int, head string, priority bool) bool {
 }
 
 func landingStackAction(stack *Stack) (string, *string) {
-	action := Str(P.Get("landing", "stack_merge_action", "merge_queue"))
+	action := P.Cfg.Landing.StackMergeAction
 	if action != "merge_queue" && action != "direct_merge" {
 		panic(StackError("landing.stack_merge_action must be merge_queue or direct_merge"))
 	}
@@ -349,7 +349,7 @@ func landingStackAction(stack *Stack) (string, *string) {
 	}
 	allowed, _ := stackRead("").(*Map)
 	var methods []any
-	if method := P.Get("landing", "stack_merge_method", nil); method == nil {
+	if method := P.Cfg.Landing.StackMergeMethod; method == "" {
 		var preference any
 		Try(func() {
 			preference = strings.ToLower(IdxStr(landingQuery("viewerDefaultMergeMethod"), "viewerDefaultMergeMethod"))
@@ -506,7 +506,7 @@ func landingEnqueueResult(number int, head string, priority bool, active func() 
 		return EnqueueStopped, "", "PR membership or train assignment changed"
 	}
 	if priority {
-		if !landingLabels(info)[P.LandAsap] {
+		if !landingLabels(info)[P.Cfg.Labels.LandAsap] {
 			return EnqueueStopped, "", "priority label removed"
 		}
 		result := landingGh(RunOpts{Capture: true, Timeout: 90}, "api", "graphql", "-f",
@@ -532,7 +532,7 @@ func landingEnqueueResult(number int, head string, priority bool, active func() 
 	if landingPaused() {
 		return EnqueueStopped, "", "landing paused"
 	}
-	flags := P.Command("landing", "merge_flags", []any{"--squash", "--auto"}, nil)
+	flags := P.Expand(P.Cfg.Landing.MergeFlags, nil)
 	has := func(f string) bool {
 		for _, x := range flags {
 			if x == f {
