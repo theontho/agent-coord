@@ -228,8 +228,11 @@ agent-coord run --lock gpu --cores 2 --mem 8G --label "parabricks" -- ...
 agent-coord lock windows-vm --extend --ttl 2h --gen 12
 agent-coord unlock windows-vm --gen 12
 
-# Which machine could start an 8-core, 24G job now? (ssh; "local" is this one)
+# Which machine could start an 8-core, 24G job now, or soonest? (ssh; "local" is this one)
 agent-coord check --cores 8 --mem 24G --hosts lin-gpu,lin-big,local
+
+# Why hasn't L42 started? Every rule, the leases in the way, its expected start.
+agent-coord why L42
 
 # Announce a failure (to an agent, or all) instead of leaving it in a log.
 agent-coord run --cores 4 --mem 12G --notify-on-fail all --label "overnight call" -- ...
@@ -675,6 +678,22 @@ Whole-machine `--exclusive` stops every other job, so it is kept short:
   every lease ended (a lock held without expiry, memory or disk held
   outside leases, a stuck request) or that would start more than 24 hours
   ahead.
+
+  **Why is it waiting?** `agent-coord why ID` (a waiting request) and
+  `agent-coord check ... --explain` (a probe) evaluate every rule on its
+  own, where `poll` and `check` report only the first that blocks: one line
+  per rule (`exclusive`, each `lock:NAME`, each `disk:MOUNT`, `size`,
+  `cores`, `memory`, `headroom`, `line`, `fair-share`) with `ok` or `FAIL`,
+  its numbers (for example `memory: need 12.0G: 7.5G free by reservation,
+  9.1G actually available, 8.0G by measured use`) and, when it fails, the
+  leases responsible with their predicted ends; the line rule gives the
+  requests ahead, the head's projected start and the backfill verdict. Then
+  the expected start, and what would let it start now: a smaller `--mem`
+  when its label's measured peak (plus 15%) would pass the memory rule,
+  `--cores MIN:MAX` when fewer cores are free now, or another machine
+  (`check --hosts`). `--json` gives `rules` (`rule`, `ok`, `detail`,
+  `holders`), `blocking`, `starts_now`, `suggestions` and the expected-start
+  fields. A service older than the client says so instead of answering.
 
   A request that has waited a minute tells the holders (once) through their inbox.
   IO holders only get these messages when using at least half their CPU cap.

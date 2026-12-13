@@ -26,6 +26,14 @@ QUOTA
       --hosts H1,H2,local asks each machine (over ssh; local is this one)
       and ranks them: those that could start it first, then the soonest
       expected start, then by free cores.
+      --explain lists every rule as "agent-coord why" does, for this probe.
+  agent-coord why ID [--json]
+      Why waiting request ID has not started: every rule on its own (not
+      just the first that blocks), pass or FAIL with the numbers and the
+      leases responsible (with their predicted ends), its place in line and
+      the backfill verdict, fair share, the expected start, and what would
+      let it start now (a smaller --mem from its label's peaks, --cores
+      MIN:MAX, another host).
   agent-coord run [--io] [--cores N|MIN:MAX] [--mem SIZE] [--peak SIZE] --label TEXT [--exclusive | --exclusive-lock NAME]
                   [--headroom N] [--expect D] [--max-wait D] [--priority ship]
                   [--detach --unit NAME] [--shared-tmp] [--core-dumps] [--jobserver] [--ports N] [--idle]
@@ -396,6 +404,8 @@ type Args struct {
 	Gen                    *int
 	Extend, End            bool
 	ServiceAction          string
+
+	Explain bool // check --explain
 }
 
 func (a *Args) cores() float64 { return *a.Cores }
@@ -499,7 +509,7 @@ func flagOpt(name string, dest func(a *Args) *bool) option {
 }
 
 var subcommands = []string{"run", "hold", "check", "status", "poll", "phase", "history", "alerts", "report",
-	"send", "inbox", "agents", "lock", "unlock", "release", "demote", "session", "serve", "service", "ports"}
+	"send", "inbox", "agents", "lock", "unlock", "release", "demote", "session", "serve", "service", "ports", "why"}
 
 // optionsFor lists a subcommand's options and its required ones.
 func optionsFor(action string) ([]option, []string) {
@@ -532,7 +542,8 @@ func optionsFor(action string) ([]option, []string) {
 		opts = append(opts, strOpt("--label", func(a *Args) *string { return &a.Label }))
 		if action == "check" {
 			opts = append(opts, strOpt("--hosts", func(a *Args) *string { return &a.Hosts }),
-				flagOpt("--json", func(a *Args) *bool { return &a.JSON }))
+				flagOpt("--json", func(a *Args) *bool { return &a.JSON }),
+				flagOpt("--explain", func(a *Args) *bool { return &a.Explain }))
 			break
 		}
 		required = append(required, "--label")
@@ -573,7 +584,7 @@ func optionsFor(action string) ([]option, []string) {
 				valueOpt("--ports", parsePortCount, func(a *Args) *int { return &a.Ports }),
 			)
 		}
-	case "status", "poll":
+	case "status", "poll", "why":
 		opts = append(opts, flagOpt("--json", func(a *Args) *bool { return &a.JSON }))
 	case "ports":
 		opts = append(opts,
@@ -741,7 +752,7 @@ func parseArgs(argv []string) (*Args, error) {
 		}
 	}
 	switch a.Action {
-	case "poll", "release", "demote":
+	case "poll", "release", "demote", "why":
 		take(&a.ID, "id", true)
 	case "phase":
 		take(&a.ID, "id", false)
@@ -926,6 +937,8 @@ func dispatch(a *Args) error {
 		err = cmdReport(a)
 	case "poll":
 		code, err = cmdPoll(a)
+	case "why":
+		code, err = cmdWhy(a)
 	case "phase":
 		err = cmdPhase(a)
 	case "send":
@@ -1122,14 +1135,26 @@ func checkRequest(a *Args) map[string]any {
 
 func cmdCheck(a *Args) (int, error) {
 	if a.Hosts != "" {
+		if a.Explain {
+			return 0, &usageError{"agent-coord check", "--explain is for this machine; drop --hosts"}
+		}
 		return checkHosts(a)
 	}
-	reply, err := request(checkRequest(a))
+	req := checkRequest(a)
+	if a.Explain {
+		req["explain"] = true
+	}
+	reply, err := request(req)
 	if err != nil {
 		return 0, err
 	}
 	warnSize(reply)
-	if a.JSON {
+	if a.Explain && !a.JSON {
+		if _, ok := reply["rules"]; !ok {
+			return 0, fail("agent-coord: the service is older than this client and cannot --explain; restart it")
+		}
+		printExplain("this request", reply)
+	} else if a.JSON {
 		data, _ := marshal(reply)
 		out("%s", data)
 	} else if cores, ok := num(reply["cores"]); truthy(reply["ok"]) && ok && a.MaxCores != nil {

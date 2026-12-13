@@ -42,7 +42,7 @@ func (c *Coordinator) Handle(req map[string]any) (out reply) {
 		"acquire": c.opAcquire, "watch": c.opWatch, "poll": c.opPoll, "phase": c.opPhase,
 		"release": c.opRelease, "demote": c.opDemote, "notice": c.opNotice, "check": c.opCheck, "lock": c.opLock,
 		"unlock": c.opUnlock, "send": c.opSend, "inbox": c.opInbox, "ping": c.opPing,
-		"agents": c.opAgents, "status": c.opStatus, "ports": c.opPorts, "session": c.opSession,
+		"agents": c.opAgents, "status": c.opStatus, "ports": c.opPorts, "session": c.opSession, "why": c.opWhy,
 	}
 	handler, ok := handlers[op]
 	if !ok {
@@ -712,6 +712,12 @@ func (c *Coordinator) opCheck(req map[string]any, agent string) reply {
 	}
 	for k, v := range expectedFields(planned, c.now()) {
 		out[k] = v
+	}
+	if truthy(req["explain"]) { // check --explain: every rule (see explain)
+		explained := c.explain(probe, false)
+		for _, k := range []string{"rules", "blocking", "suggestions", "starts_now"} {
+			out[k] = explained[k]
+		}
 	}
 	cores, mem := c.capacity()
 	usedCores, usedMem := c.usage(nil)
