@@ -172,17 +172,19 @@ func agentPlacement(unit string) ([]string, string) {
 	// Some managers reach the bus but cannot move a process out of a login
 	// session: try a throwaway scope first, so CMD never fails to start. The
 	// first try also tells whether systemd-run knows --expand-environment
-	// (newer versions expand $VARs in a scope's command line).
+	// (systemd 254; it expands $VARs in a scope's command line) and takes
+	// ManagedOOMPreference=avoid (systemd-oomd kills other cgroups first;
+	// needs xattrs on cgroupfs); older ones go without both.
 	probe := []string{"--slice=agents.slice", "--unit=probe-" + unit, "--", "true"}
-	literal := []string{"--expand-environment=no"}
-	err := agentProbe(concat(base, literal, probe))
+	extra := []string{"--expand-environment=no", "-p", "ManagedOOMPreference=avoid"}
+	err := agentProbe(concat(base, extra, probe))
 	if err != nil {
-		literal = nil
+		extra = nil
 		if err = agentProbe(concat(base, probe)); err != nil {
 			return nil, "systemd could not place it in agents.slice (" + err.Error() + ")"
 		}
 	}
-	return concat(base, literal, []string{"--slice=agents.slice", "--unit=" + unit, "--"}), ""
+	return concat(base, extra, []string{"--slice=agents.slice", "--unit=" + unit, "--"}), ""
 }
 
 func concat(parts ...[]string) []string {
