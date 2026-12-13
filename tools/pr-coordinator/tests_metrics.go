@@ -108,9 +108,6 @@ type testRow struct {
 	// passes nightly; Overlap lists the nightly lanes it passed on.
 	Premerge float64  `json:"premerge"`
 	Overlap  []string `json:"overlap"`
-
-	times     []float64 // per observation
-	reportIDs []string  // per observation
 }
 
 // rollup totals the tests of a group.
@@ -314,23 +311,6 @@ func sourceChanges(ctx context.Context, files []string) (map[string]string, erro
 
 // ---- jobs ----
 
-// jobObservation is a job of a run attempt with its run's context.
-type jobObservation struct {
-	actionsJob
-	runAt    string // the run's created_at
-	attempt  int
-	sha      string
-	pr       int
-	stage    string
-	workflow string
-}
-
-// compareObservations orders jobs by start (or run creation), attempt and ID.
-func compareObservations(a, b *jobObservation) int {
-	return cmp.Or(cmp.Compare(cmp.Or(a.StartedAt, a.runAt), cmp.Or(b.StartedAt, b.runAt)),
-		cmp.Compare(a.attempt, b.attempt), cmp.Compare(a.ID, b.ID))
-}
-
 // runnerSpan is a job's runner start and end, if known.
 func (j *actionsJob) runnerSpan() (start, end time.Time, ok bool, err error) {
 	if j.RunnerName == "" || j.StartedAt == "" || j.CompletedAt == "" {
@@ -372,17 +352,6 @@ func annotations(ctx context.Context, job *actionsJob, fetch bool) ([]string, er
 	return notes, saveCompactJSON(path, notes)
 }
 
-// outcomeBucket folds a conclusion into an outcome bucket.
-func outcomeBucket(conclusion string) string {
-	switch conclusion {
-	case "success", "cancelled", "skipped":
-		return conclusion
-	case "failure", "timed_out", "startup_failure", "action_required", "stale":
-		return "failure"
-	}
-	return "other"
-}
-
 type familyKey struct{ stage, workflow, name string }
 
 type sameSHAKey struct{ workflow, stage, name, sha string }
@@ -392,83 +361,282 @@ type samePRKey struct {
 	pr                    int
 }
 
-// jobsSummary rolls the activity's job attempts up into check families.
-func (tp *testsPolicy) jobsSummary(ctx context.Context, activity activitySnapshot, fetchAnnotations bool) ([]checkFamily, jobStats, error) {
-	var stats jobStats
-	var observations []*jobObservation
-	families := map[familyKey][][]*jobObservation{} // jobs per run attempt
-	var order []familyKey
-	add := func(k familyKey, jobs []*jobObservation) {
-		if _, ok := families[k]; !ok {
-			order = append(order, k)
-		}
-		families[k] = append(families[k], jobs)
-	}
-	for i := range activity.Runs {
-		run := &activity.Runs[i]
-		workflow := run.workflow()
-		stage := tp.stage(workflow, run.Event, run.HeadBranch)
-		stats.Records++
-		if run.Status != "completed" {
-			stats.Pending++
-		}
-		if run.Conclusion == "skipped" {
-			add(familyKey{stage, workflow, "Whole workflow skipped"}, nil)
-			stats.WorkflowSkips++
-		} else if run.Status == "completed" && len(run.Attempts) == 0 {
-			stats.Missing++
-		}
-		for _, attempt := range slices.Sorted(maps.Keys(run.Attempts)) {
-			grouped := map[string][]*jobObservation{}
-			var names []string
-			for _, job := range run.Attempts[attempt] {
-				o := &jobObservation{actionsJob: job, runAt: run.CreatedAt, attempt: attempt, sha: run.HeadSHA,
-					pr: run.prNumber(), stage: stage, workflow: workflow}
-				observations = append(observations, o)
-				family := jobFamily(job.Name)
-				if _, ok := grouped[family]; !ok {
-					names = append(names, family)
-				}
-				grouped[family] = append(grouped[family], o)
-			}
-			for _, name := range names {
-				add(familyKey{stage, workflow, name}, grouped[name])
-			}
-		}
-	}
+const (
+	bucketFailure = iota
+	bucketCancelled
+	bucketSuccess
+	bucketOther
+	bucketSkipped
+)
 
-	var failed []*jobObservation
-	for _, o := range observations {
-		if outcomeBucket(o.Conclusion) == "failure" {
-			failed = append(failed, o)
+var bucketNames = [5]string{"failure", "cancelled", "success", "other", "skipped"}
+
+func outcomeBucketIndex(conclusion string) int {
+	switch conclusion {
+	case "success":
+		return bucketSuccess
+	case "cancelled":
+		return bucketCancelled
+	case "skipped":
+		return bucketSkipped
+	case "failure", "timed_out", "startup_failure", "action_required", "stale":
+		return bucketFailure
+	}
+	return bucketOther
+}
+
+type obsOrder struct {
+	at      string
+	attempt int
+	id      int64
+}
+
+func compareObsOrder(a, b obsOrder) int {
+	return cmp.Or(cmp.Compare(a.at, b.at), cmp.Compare(a.attempt, b.attempt), cmp.Compare(a.id, b.id))
+}
+
+type prSuccess struct {
+	order obsOrder
+	sha   string
+}
+
+// top2PRSuccess keeps the two latest passing observations with distinct SHAs
+// for a (workflow, stage, jobName, pr) key, which is sufficient to answer
+// whether any later success on the same PR had a different SHA.
+type top2PRSuccess struct {
+	has1, has2 bool
+	s1, s2     prSuccess
+}
+
+func (t *top2PRSuccess) add(order obsOrder, sha string) {
+	if !t.has1 {
+		t.has1, t.s1 = true, prSuccess{order, sha}
+		return
+	}
+	if t.s1.sha == sha {
+		if compareObsOrder(order, t.s1.order) > 0 {
+			t.s1.order = order
+		}
+		return
+	}
+	if compareObsOrder(order, t.s1.order) > 0 {
+		t.has2, t.s2 = true, t.s1
+		t.s1 = prSuccess{order, sha}
+		return
+	}
+	if !t.has2 || compareObsOrder(order, t.s2.order) > 0 {
+		t.has2, t.s2 = true, prSuccess{order, sha}
+	}
+}
+
+func (t *top2PRSuccess) hasLaterOtherSHA(order obsOrder, sha string) bool {
+	if t.has1 && t.s1.sha != sha && compareObsOrder(t.s1.order, order) > 0 {
+		return true
+	}
+	if t.has2 && t.s2.sha != sha && compareObsOrder(t.s2.order, order) > 0 {
+		return true
+	}
+	return false
+}
+
+type familyAccum struct {
+	outcomes [5]int
+	signals  map[string]int
+	attempts int
+	wall     []float64
+	runner   []float64
+}
+
+type failedJobObs struct {
+	id          int64
+	name        string
+	conclusion  string
+	checkRunURL string
+	order       obsOrder
+	sha         string
+	pr          int
+	stage       string
+	workflow    string
+	family      familyKey
+}
+
+type attemptFamilyScratch struct {
+	mask    uint8
+	lo, hi  time.Time
+	minutes float64
+	spans   int
+}
+
+// jobsAccumulator summarizes streamed workflow runs without retaining all job
+// observations in memory.
+type jobsAccumulator struct {
+	tp              *testsPolicy
+	stats           jobStats
+	families        map[familyKey]*familyAccum
+	order           []familyKey
+	maxSuccessBySHA map[sameSHAKey]obsOrder
+	top2SuccessByPR map[samePRKey]top2PRSuccess
+	failedBySHA     map[sameSHAKey][]*failedJobObs
+	failed          []*failedJobObs
+	prWindow        map[string]*orderedSet[int]
+}
+
+func newJobsAccumulator(tp *testsPolicy) *jobsAccumulator {
+	return &jobsAccumulator{
+		tp:              tp,
+		families:        map[familyKey]*familyAccum{},
+		maxSuccessBySHA: map[sameSHAKey]obsOrder{},
+		top2SuccessByPR: map[samePRKey]top2PRSuccess{},
+		failedBySHA:     map[sameSHAKey][]*failedJobObs{},
+		prWindow:        map[string]*orderedSet[int]{},
+	}
+}
+
+func (ja *jobsAccumulator) family(k familyKey) *familyAccum {
+	f := ja.families[k]
+	if f == nil {
+		f = &familyAccum{}
+		ja.families[k] = f
+		ja.order = append(ja.order, k)
+	}
+	return f
+}
+
+func (ja *jobsAccumulator) addRun(run *actionsRun) error {
+	workflow := run.workflow()
+	stage := ja.tp.stage(workflow, run.Event, run.HeadBranch)
+	pr := run.prNumber()
+	if run.Event == "pull_request" && pr != 0 {
+		s := ja.prWindow[run.HeadSHA]
+		if s == nil {
+			s = &orderedSet[int]{}
+			ja.prWindow[run.HeadSHA] = s
+		}
+		s.add(pr)
+	}
+	ja.stats.Records++
+	if run.Status != "completed" {
+		ja.stats.Pending++
+	}
+	if run.Conclusion == "skipped" {
+		f := ja.family(familyKey{stage, workflow, "Whole workflow skipped"})
+		f.attempts++
+		f.outcomes[bucketSkipped]++
+		ja.stats.WorkflowSkips++
+	} else if run.Status == "completed" && len(run.Attempts) == 0 {
+		ja.stats.Missing++
+	}
+	if len(run.Attempts) == 0 {
+		return nil
+	}
+	attemptKeys := make([]int, 0, len(run.Attempts))
+	for a := range run.Attempts {
+		attemptKeys = append(attemptKeys, a)
+	}
+	slices.Sort(attemptKeys)
+	for _, attempt := range attemptKeys {
+		jobs := run.Attempts[attempt]
+		grouped := map[string]*attemptFamilyScratch{}
+		var names []string
+		for i := range jobs {
+			job := &jobs[i]
+			famName := jobFamily(job.Name)
+			sc := grouped[famName]
+			if sc == nil {
+				sc = &attemptFamilyScratch{}
+				grouped[famName] = sc
+				names = append(names, famName)
+			}
+			bIdx := outcomeBucketIndex(job.Conclusion)
+			sc.mask |= 1 << bIdx
+			start, end, ok, err := job.runnerSpan()
+			if err != nil {
+				return fmt.Errorf("job %d: %w", job.ID, err)
+			}
+			if ok {
+				if sc.spans == 0 || start.Before(sc.lo) {
+					sc.lo = start
+				}
+				if sc.spans == 0 || end.After(sc.hi) {
+					sc.hi = end
+				}
+				sc.minutes += end.Sub(start).Minutes()
+				sc.spans++
+			}
+			ord := obsOrder{at: cmp.Or(job.StartedAt, run.CreatedAt), attempt: attempt, id: job.ID}
+			if job.Conclusion == "success" {
+				sk := sameSHAKey{workflow, stage, job.Name, run.HeadSHA}
+				if prev, exists := ja.maxSuccessBySHA[sk]; !exists || compareObsOrder(ord, prev) > 0 {
+					ja.maxSuccessBySHA[sk] = ord
+				}
+				if pr != 0 && stage == "ready" {
+					pk := samePRKey{workflow, stage, job.Name, pr}
+					t2 := ja.top2SuccessByPR[pk]
+					t2.add(ord, run.HeadSHA)
+					ja.top2SuccessByPR[pk] = t2
+				}
+			} else if bIdx == bucketFailure {
+				fo := &failedJobObs{
+					id:          job.ID,
+					name:        job.Name,
+					conclusion:  job.Conclusion,
+					checkRunURL: job.CheckRunURL,
+					order:       ord,
+					sha:         run.HeadSHA,
+					pr:          pr,
+					stage:       stage,
+					workflow:    workflow,
+					family:      familyKey{stage, workflow, famName},
+				}
+				ja.failed = append(ja.failed, fo)
+				sk := sameSHAKey{workflow, stage, job.Name, run.HeadSHA}
+				ja.failedBySHA[sk] = append(ja.failedBySHA[sk], fo)
+			}
+		}
+		for _, name := range names {
+			sc := grouped[name]
+			f := ja.family(familyKey{stage, workflow, name})
+			f.attempts++
+			if sc.mask == 0 {
+				f.outcomes[bucketSkipped]++
+			} else {
+				for b := range 5 {
+					if sc.mask&(1<<b) != 0 {
+						f.outcomes[b]++
+						break
+					}
+				}
+			}
+			if sc.spans > 0 {
+				f.wall = append(f.wall, sc.hi.Sub(sc.lo).Minutes())
+				f.runner = append(f.runner, sc.minutes)
+			}
 		}
 	}
+	return nil
+}
+
+func (ja *jobsAccumulator) finish(ctx context.Context, fetchAnnotations bool) ([]checkFamily, jobStats, error) {
 	notes := map[int64][]string{}
 	var mu sync.Mutex
-	if err := parallel(len(failed), 3, func(i int) error {
-		n, err := annotations(ctx, &failed[i].actionsJob, fetchAnnotations)
-		mu.Lock()
-		notes[failed[i].ID] = n
-		mu.Unlock()
+	if err := parallel(len(ja.failed), 3, func(i int) error {
+		fo := ja.failed[i]
+		job := actionsJob{CheckRunURL: fo.checkRunURL}
+		n, err := annotations(ctx, &job, fetchAnnotations)
+		if len(n) > 0 {
+			mu.Lock()
+			notes[fo.id] = n
+			mu.Unlock()
+		}
 		return err
 	}); err != nil {
-		return nil, stats, err
+		return nil, ja.stats, err
 	}
 
-	bySHA := map[sameSHAKey][]*jobObservation{}
-	byPR := map[samePRKey][]*jobObservation{}
-	for _, o := range observations {
-		k := sameSHAKey{o.workflow, o.stage, o.Name, o.sha}
-		bySHA[k] = append(bySHA[k], o)
-		if o.pr != 0 && o.stage == "ready" {
-			k := samePRKey{o.workflow, o.stage, o.Name, o.pr}
-			byPR[k] = append(byPR[k], o)
-		}
-	}
 	gates := P.Cfg.Landing.AggregateChecks
-	classify := func(job *jobObservation) string {
-		jobNotes := notes[job.ID]
-		switch job.Conclusion {
+	classify := func(fo *failedJobObs) string {
+		jobNotes := notes[fo.id]
+		switch fo.conclusion {
 		case "timed_out", "startup_failure", "stale":
 			return "infra"
 		}
@@ -477,114 +645,96 @@ func (tp *testsPolicy) jobsSummary(ctx context.Context, activity activitySnapsho
 				return "infra"
 			}
 		}
-		if slices.Contains(gates, job.Name) {
+		if slices.Contains(gates, fo.name) {
 			return "summary"
 		}
-		var later []*jobObservation
-		for _, o := range bySHA[sameSHAKey{job.workflow, job.stage, job.Name, job.sha}] {
-			if compareObservations(o, job) > 0 {
-				later = append(later, o)
-			}
-		}
-		if slices.ContainsFunc(later, func(o *jobObservation) bool { return o.Conclusion == "success" }) {
+		sk := sameSHAKey{fo.workflow, fo.stage, fo.name, fo.sha}
+		if maxSucc, ok := ja.maxSuccessBySHA[sk]; ok && compareObsOrder(maxSucc, fo.order) > 0 {
 			return "flaky"
 		}
-		signature := map[string]bool{}
-		for _, n := range jobNotes {
-			if !exitCodeNoteRe.MatchString(n) {
-				signature[n] = true
-			}
-		}
-		for _, o := range later {
-			if slices.ContainsFunc(notes[o.ID], func(n string) bool { return signature[n] }) {
-				return "real"
-			}
-		}
-		if job.stage == "ready" && job.pr != 0 {
-			for _, o := range byPR[samePRKey{job.workflow, job.stage, job.Name, job.pr}] {
-				if compareObservations(o, job) > 0 && o.Conclusion == "success" && o.sha != job.sha {
-					return "real"
+		if len(jobNotes) > 0 {
+			var signature map[string]bool
+			for _, n := range jobNotes {
+				if !exitCodeNoteRe.MatchString(n) {
+					if signature == nil {
+						signature = map[string]bool{}
+					}
+					signature[n] = true
 				}
+			}
+			if len(signature) > 0 {
+				for _, o := range ja.failedBySHA[sk] {
+					if compareObsOrder(o.order, fo.order) > 0 && slices.ContainsFunc(notes[o.id], func(n string) bool { return signature[n] }) {
+						return "real"
+					}
+				}
+			}
+		}
+		if fo.stage == "ready" && fo.pr != 0 {
+			if t2, ok := ja.top2SuccessByPR[samePRKey{fo.workflow, fo.stage, fo.name, fo.pr}]; ok && t2.hasLaterOtherSHA(fo.order, fo.sha) {
+				return "real"
 			}
 		}
 		return "unknown"
 	}
-	classifications := map[int64]string{}
-	for _, o := range failed {
-		classifications[o.ID] = classify(o)
+	for _, fo := range ja.failed {
+		c := classify(fo)
+		f := ja.families[fo.family]
+		if f.signals == nil {
+			f.signals = map[string]int{}
+		}
+		f.signals[c]++
 	}
 
-	slices.SortStableFunc(order, func(a, b familyKey) int {
+	slices.SortStableFunc(ja.order, func(a, b familyKey) int {
 		return cmp.Or(cmp.Compare(a.stage, b.stage), cmp.Compare(a.workflow, b.workflow), cmp.Compare(a.name, b.name))
 	})
 	activityDays := P.Cfg.Tests.ActivityDays
-	rows := []checkFamily{}
-	for _, k := range order {
-		runs := families[k]
-		row := checkFamily{Stage: k.stage, Workflow: k.workflow, Name: k.name, Outcomes: map[string]int{},
-			Signals: map[string]int{}, Attempts: len(runs)}
-		var wall, runner []float64
-		for _, jobs := range runs {
-			states := map[string]bool{}
-			for _, j := range jobs {
-				states[outcomeBucket(j.Conclusion)] = true
+	rows := make([]checkFamily, 0, len(ja.order))
+	for _, k := range ja.order {
+		f := ja.families[k]
+		outcomes := map[string]int{}
+		for b, count := range f.outcomes {
+			if count > 0 {
+				outcomes[bucketNames[b]] = count
 			}
-			if len(states) == 0 {
-				states["skipped"] = true
-			}
-			for _, s := range []string{"failure", "cancelled", "success", "other", "skipped"} {
-				if states[s] {
-					row.Outcomes[s]++
-					break
-				}
-			}
-			var lo, hi time.Time
-			var minutes float64
-			spans := 0
-			for _, j := range jobs {
-				start, end, ok, err := j.runnerSpan()
-				if err != nil {
-					return nil, stats, fmt.Errorf("job %d: %w", j.ID, err)
-				}
-				if !ok {
-					continue
-				}
-				if spans == 0 || start.Before(lo) {
-					lo = start
-				}
-				if spans == 0 || end.After(hi) {
-					hi = end
-				}
-				minutes += end.Sub(start).Minutes()
-				spans++
-			}
-			if spans > 0 {
-				wall = append(wall, hi.Sub(lo).Minutes())
-				runner = append(runner, minutes)
-			}
-			for _, j := range jobs {
-				if c, ok := classifications[j.ID]; ok {
-					row.Signals[c]++
-				}
-			}
+		}
+		signals := f.signals
+		if signals == nil {
+			signals = map[string]int{}
+		}
+		row := checkFamily{
+			Stage: k.stage, Workflow: k.workflow, Name: k.name,
+			Outcomes: outcomes, Signals: signals, Attempts: f.attempts,
 		}
 		if k.name == "Whole workflow skipped" {
 			row.Why = "The run was skipped without allocating a runner; individual job outcomes were not requested."
 		} else {
-			row.Why = tp.jobPurpose(k.workflow, k.name)
+			row.Why = ja.tp.jobPurpose(k.workflow, k.name)
 		}
-		if len(wall) > 0 {
-			row.Wall = roundedPtr(round2(Median(wall)))
+		if len(f.wall) > 0 {
+			row.Wall = roundedPtr(round2(medianInPlace(f.wall)))
 		}
-		if len(runner) > 0 {
-			row.Minutes = roundedPtr(round2(Median(runner)))
+		if len(f.runner) > 0 {
+			row.Hours = round2(sumFloats(f.runner) / 60)
+			row.Minutes = roundedPtr(round2(medianInPlace(f.runner)))
 		}
-		row.Allocated = len(runner)
-		row.Hours = round2(sumFloats(runner) / 60)
-		row.PerDay = round2(float64(len(runner)) / activityDays)
+		row.Allocated = len(f.runner)
+		row.PerDay = round2(float64(len(f.runner)) / activityDays)
 		rows = append(rows, row)
 	}
-	return rows, stats, nil
+	return rows, ja.stats, nil
+}
+
+// jobsSummary rolls the activity's job attempts up into check families.
+func (tp *testsPolicy) jobsSummary(ctx context.Context, activity activitySnapshot, fetchAnnotations bool) ([]checkFamily, jobStats, error) {
+	ja := newJobsAccumulator(tp)
+	for i := range activity.Runs {
+		if err := ja.addRun(&activity.Runs[i]); err != nil {
+			return nil, ja.stats, err
+		}
+	}
+	return ja.finish(ctx, fetchAnnotations)
 }
 
 // tierInfo is a test file's entry in the tiers command's output.
@@ -619,14 +769,6 @@ func testTiers(ctx context.Context, files []string) (map[string]tierInfo, error)
 
 // ---- tests ----
 
-// caseObservation is a test case outcome in a report.
-type caseObservation struct {
-	report *junitReport
-	junitCase
-}
-
-type testKey struct{ file, name string }
-
 type laneKey struct{ source, lane, stage string }
 
 // orderedSet is an insertion-ordered set.
@@ -645,93 +787,349 @@ func (s *orderedSet[T]) add(v T) {
 	}
 }
 
-// classifyFailure is the signal of a failed observation given the ones
-// after it on the same source, lane and stage.
-func classifyFailure(o caseObservation, later []caseObservation) (signal string, fixedPR int) {
-	if o.Infra {
-		return "infra", 0
+type evReportMeta struct {
+	id      string
+	source  string
+	stage   string
+	lane    string
+	sha     string
+	pr      int
+	at      string
+	laneKey laneKey
+	repID   int
+}
+
+func evReportAfter(a, b *evReportMeta) bool {
+	if a.id == b.id {
+		return false
 	}
-	r := o.report
-	var sameSHA []caseObservation
-	for _, l := range later {
-		if r.SHA != "" && l.report.SHA == r.SHA {
-			sameSHA = append(sameSHA, l)
+	return a.at > b.at || (a.at == b.at && a.id > b.id)
+}
+
+type failCaseObs struct {
+	repIdx      uint32
+	infra       bool
+	fingerprint string
+}
+
+type repDur struct {
+	repID int
+	sec   float64
+}
+
+type testAccum struct {
+	file          string
+	name          string
+	runs          int
+	pass          int
+	fail          int
+	skip          int
+	otherOutcomes map[string]int
+	laneCounts    []int
+	nightlyMask   uint64
+	nightlyExtra  map[int]bool
+	premerge      []float64
+	times         []float64
+	passReps      []uint32
+	fails         []failCaseObs
+}
+
+func (t *testAccum) addLane(idx int) {
+	if idx >= len(t.laneCounts) {
+		n := make([]int, idx+1)
+		copy(n, t.laneCounts)
+		t.laneCounts = n
+	}
+	t.laneCounts[idx]++
+}
+
+func (t *testAccum) markNightly(idx int) {
+	if idx < 64 {
+		t.nightlyMask |= 1 << idx
+		return
+	}
+	if t.nightlyExtra == nil {
+		t.nightlyExtra = map[int]bool{}
+	}
+	t.nightlyExtra[idx] = true
+}
+
+func (t *testAccum) hasNightly(idx int) bool {
+	if idx < 64 {
+		return t.nightlyMask&(1<<idx) != 0
+	}
+	return t.nightlyExtra[idx]
+}
+
+func (t *testAccum) addPremerge(idx int, sec float64) {
+	if idx >= len(t.premerge) {
+		n := make([]float64, idx+1)
+		copy(n, t.premerge)
+		t.premerge = n
+	}
+	t.premerge[idx] += sec
+}
+
+type fileAccum struct {
+	name      string
+	tests     map[string]*testAccum
+	testOrder []*testAccum
+	rows      []*testRow
+	repDurs   []repDur
+	curRepIdx int
+	curRepDur float64
+}
+
+// evidenceAccumulator ingests JUnit reports one at a time and keeps only the
+// compact per-test and per-file statistics needed for testEvidence.
+type evidenceAccumulator struct {
+	window      map[string]*orderedSet[int]
+	reports     []evReportMeta
+	reportIDIdx map[string]int
+	lanes       []string
+	laneToIdx   map[string]int
+	files       map[string]*fileAccum
+	fileOrder   []*fileAccum
+	tests       []*testAccum
+}
+
+func newEvidenceAccumulator(prWindow map[string]*orderedSet[int]) *evidenceAccumulator {
+	w := prWindow
+	if w == nil {
+		w = map[string]*orderedSet[int]{}
+	}
+	return &evidenceAccumulator{
+		window:      w,
+		reportIDIdx: map[string]int{},
+		laneToIdx:   map[string]int{},
+		files:       map[string]*fileAccum{},
+	}
+}
+
+func (ea *evidenceAccumulator) addPR(sha string, pr int) {
+	s := ea.window[sha]
+	if s == nil {
+		s = &orderedSet[int]{}
+		ea.window[sha] = s
+	}
+	s.add(pr)
+}
+
+func (ea *evidenceAccumulator) laneIndex(name string) int {
+	if idx, ok := ea.laneToIdx[name]; ok {
+		return idx
+	}
+	idx := len(ea.lanes)
+	ea.lanes = append(ea.lanes, name)
+	ea.laneToIdx[name] = idx
+	return idx
+}
+
+func (ea *evidenceAccumulator) getFile(name string) *fileAccum {
+	fa := ea.files[name]
+	if fa == nil {
+		fa = &fileAccum{
+			name:      name,
+			tests:     map[string]*testAccum{},
+			curRepIdx: -1,
+		}
+		ea.files[name] = fa
+		ea.fileOrder = append(ea.fileOrder, fa)
+	}
+	return fa
+}
+
+func (ea *evidenceAccumulator) addReport(meta junitReportMeta, cases []junitCase) {
+	if meta.Stage == "ready" && meta.PR != 0 {
+		ea.addPR(meta.SHA, meta.PR)
+	}
+	repID, ok := ea.reportIDIdx[meta.ID]
+	if !ok {
+		repID = len(ea.reportIDIdx)
+		ea.reportIDIdx[meta.ID] = repID
+	}
+	repIdx := uint32(len(ea.reports))
+	ea.reports = append(ea.reports, evReportMeta{
+		id:      meta.ID,
+		source:  meta.Source,
+		stage:   meta.Stage,
+		lane:    meta.Lane,
+		sha:     meta.SHA,
+		pr:      meta.PR,
+		at:      meta.At,
+		laneKey: laneKey{meta.Source, meta.Lane, meta.Stage},
+		repID:   repID,
+	})
+	lane := meta.Lane
+	if meta.Stage == "local" {
+		lane = meta.Source + " · " + meta.Lane
+	}
+	laneIdx := ea.laneIndex(lane)
+	isNightly := meta.Stage == "nightly"
+	isPremerge := meta.Stage == "ready" || meta.Stage == "queue"
+
+	var touched []*fileAccum
+	var lastFile string
+	var lastFA *fileAccum
+	for i := range cases {
+		c := &cases[i]
+		var fa *fileAccum
+		if c.File == lastFile && lastFA != nil {
+			fa = lastFA
+		} else {
+			fa = ea.getFile(c.File)
+			lastFile, lastFA = c.File, fa
+		}
+		if fa.curRepIdx != int(repIdx) {
+			fa.curRepIdx = int(repIdx)
+			fa.curRepDur = 0
+			touched = append(touched, fa)
+		}
+		fa.curRepDur += c.Seconds
+
+		ta := fa.tests[c.Name]
+		if ta == nil {
+			ta = &testAccum{file: c.File, name: c.Name}
+			fa.tests[c.Name] = ta
+			fa.testOrder = append(fa.testOrder, ta)
+			ea.tests = append(ea.tests, ta)
+		}
+		ta.runs++
+		ta.times = append(ta.times, c.Seconds)
+		switch c.Outcome {
+		case "pass":
+			ta.pass++
+			ta.passReps = append(ta.passReps, repIdx)
+			ta.addLane(laneIdx)
+			if isNightly {
+				ta.markNightly(laneIdx)
+			}
+			if isPremerge {
+				ta.addPremerge(laneIdx, c.Seconds)
+			}
+		case "fail":
+			ta.fail++
+			ta.addLane(laneIdx)
+			ta.fails = append(ta.fails, failCaseObs{repIdx: repIdx, infra: c.Infra, fingerprint: c.Fingerprint})
+		case "skip":
+			ta.skip++
+		default:
+			if ta.otherOutcomes == nil {
+				ta.otherOutcomes = map[string]int{}
+			}
+			ta.otherOutcomes[c.Outcome]++
+			ta.addLane(laneIdx)
 		}
 	}
-	if slices.ContainsFunc(sameSHA, func(l caseObservation) bool { return l.Outcome == "pass" }) {
-		return "flaky", 0
+	for _, fa := range touched {
+		fa.repDurs = append(fa.repDurs, repDur{repID: repID, sec: fa.curRepDur})
 	}
-	if r.PR != 0 && (r.Stage == "ready" || r.Stage == "local") && r.SHA != "" &&
-		slices.ContainsFunc(later, func(l caseObservation) bool {
-			return l.report.PR == r.PR && l.report.SHA != "" && l.report.SHA != r.SHA && l.Outcome == "pass"
-		}) {
-		return "real", r.PR
+}
+
+func (ea *evidenceAccumulator) classifyFail(ta *testAccum, f failCaseObs) (signal string, fixedPR int) {
+	if f.infra {
+		return "infra", 0
 	}
-	if o.Fingerprint != "" && slices.ContainsFunc(sameSHA, func(l caseObservation) bool {
-		return l.Outcome == "fail" && l.Fingerprint == o.Fingerprint && !l.Infra
-	}) {
-		return "persistent", 0
+	r := &ea.reports[f.repIdx]
+	canRealPR := r.pr != 0 && (r.stage == "ready" || r.stage == "local") && r.sha != ""
+	hasRealPR := false
+	for _, pIdx := range ta.passReps {
+		l := &ea.reports[pIdx]
+		if l.laneKey != r.laneKey || !evReportAfter(l, r) {
+			continue
+		}
+		if r.sha != "" && l.sha == r.sha {
+			return "flaky", 0
+		}
+		if canRealPR && l.pr == r.pr && l.sha != "" && l.sha != r.sha {
+			hasRealPR = true
+		}
+	}
+	if hasRealPR {
+		return "real", r.pr
+	}
+	if f.fingerprint != "" && r.sha != "" {
+		for _, lf := range ta.fails {
+			if lf.infra || lf.fingerprint != f.fingerprint {
+				continue
+			}
+			l := &ea.reports[lf.repIdx]
+			if l.laneKey == r.laneKey && l.sha == r.sha && evReportAfter(l, r) {
+				return "persistent", 0
+			}
+		}
 	}
 	return "unknown", 0
 }
 
-// summarizeTest builds a test's row from its observations (in time order).
-func summarizeTest(key testKey, observations []caseObservation) *testRow {
-	row := &testRow{File: key.file, Name: key.name, Outcomes: map[string]int{}, Signals: map[string]int{},
-		Lanes: map[string]int{}, Runs: len(observations), PRIDs: []int{}, Overlap: []string{}}
+func (ea *evidenceAccumulator) summarizeTest(ta *testAccum) *testRow {
+	outcomes := map[string]int{}
+	if ta.pass > 0 {
+		outcomes["pass"] = ta.pass
+	}
+	if ta.fail > 0 {
+		outcomes["fail"] = ta.fail
+	}
+	if ta.skip > 0 {
+		outcomes["skip"] = ta.skip
+	}
+	for k, n := range ta.otherOutcomes {
+		outcomes[k] += n
+	}
+	lanes := map[string]int{}
+	for idx, n := range ta.laneCounts {
+		if n > 0 {
+			lanes[ea.lanes[idx]] = n
+		}
+	}
+	signals := map[string]int{}
 	var prs orderedSet[int]
-	var nightly orderedSet[string]
-	premergeLanes := map[string]float64{}
-	for i, o := range observations {
-		r := o.report
-		row.Outcomes[o.Outcome]++
-		row.times = append(row.times, o.Seconds)
-		row.reportIDs = append(row.reportIDs, r.ID)
-		lane := r.Lane
-		if r.Stage == "local" {
-			lane = r.Source + " · " + r.Lane
-		}
-		if o.Outcome != "skip" {
-			row.Lanes[lane]++
-		}
-		if o.Outcome == "pass" && r.Stage == "nightly" {
-			nightly.add(lane)
-		}
-		if o.Outcome == "pass" && (r.Stage == "ready" || r.Stage == "queue") {
-			premergeLanes[lane] += o.Seconds
-		}
-		if o.Outcome != "fail" {
-			continue
-		}
-		var later []caseObservation
-		for _, l := range observations[i+1:] {
-			if (laneKey{l.report.Source, l.report.Lane, l.report.Stage} == laneKey{r.Source, r.Lane, r.Stage}) && l.report.ID != r.ID {
-				later = append(later, l)
-			}
-		}
-		signal, pr := classifyFailure(o, later)
-		row.Signals[signal]++
+	for _, f := range ta.fails {
+		sig, pr := ea.classifyFail(ta, f)
+		signals[sig]++
 		if pr != 0 {
 			prs.add(pr)
 		}
 	}
+	overlap := []string{}
 	premerge := 0.0
-	for _, lane := range nightly.items {
-		premerge += premergeLanes[lane]
+	for idx, name := range ea.lanes {
+		if ta.hasNightly(idx) {
+			overlap = append(overlap, name)
+			if idx < len(ta.premerge) {
+				premerge += ta.premerge[idx]
+			}
+		}
 	}
-	row.Seconds = round2(sumFloats(row.times))
-	row.Median = roundTo(Median(row.times), 3)
-	row.PRs = len(prs.items)
-	row.PRIDs = append(row.PRIDs, slices.Sorted(slices.Values(prs.items))...)
-	row.Premerge = round2(premerge)
-	row.Overlap = append(row.Overlap, slices.Sorted(slices.Values(nightly.items))...)
-	return row
+	slices.Sort(overlap)
+	prIDs := []int{}
+	if len(prs.items) > 0 {
+		prIDs = append(prIDs, slices.Sorted(slices.Values(prs.items))...)
+	}
+	secs := round2(sumFloats(ta.times))
+	med := roundTo(medianInPlace(ta.times), 3)
+	// Release per-observation slices once summarized.
+	ta.times = nil
+	ta.passReps = nil
+	ta.fails = nil
+	return &testRow{
+		File:     ta.file,
+		Name:     ta.name,
+		Outcomes: outcomes,
+		Signals:  signals,
+		Runs:     ta.runs,
+		Seconds:  secs,
+		Median:   med,
+		PRs:      len(prIDs),
+		PRIDs:    prIDs,
+		Lanes:    lanes,
+		Premerge: round2(premerge),
+		Overlap:  overlap,
+	}
 }
 
-// rollupTests totals a group of tests.
-func rollupTests(items []*testRow) rollup {
+func rollupGroup(items []*testRow, files []*fileAccum) rollup {
 	r := rollup{Tests: len(items), Outcomes: map[string]int{}, Signals: map[string]int{}, Lanes: map[string]int{}}
-	durations := map[string]float64{} // per report
 	prs := map[int]bool{}
 	premerge := 0.0
 	for _, item := range items {
@@ -744,57 +1142,35 @@ func rollupTests(items []*testRow) rollup {
 		for k, n := range item.Lanes {
 			r.Lanes[k] += n
 		}
-		for i, id := range item.reportIDs {
-			durations[id] += item.times[i]
-		}
 		for _, pr := range item.PRIDs {
 			prs[pr] = true
 		}
 		premerge += item.Premerge
 	}
+	durations := map[int]float64{}
+	for _, fa := range files {
+		for _, d := range fa.repDurs {
+			durations[d.repID] += d.sec
+		}
+	}
 	values := slices.Collect(maps.Values(durations))
 	r.Runs, r.Reports, r.PRs = total(r.Outcomes), len(durations), len(prs)
 	r.Seconds = round2(sumFloats(values))
 	if len(values) > 0 {
-		r.Median = roundTo(Median(values), 3)
+		r.Median = roundTo(medianInPlace(values), 3)
 	}
 	r.Premerge = round2(premerge)
 	return r
 }
 
-// evidenceSummary classifies the per-test JUnit observations.
-func (tp *testsPolicy) evidenceSummary(ctx context.Context, reports reportsSnapshot, runs []actionsRun) (testEvidence, error) {
-	// The PRs whose head each SHA was, to attribute local reports.
-	window := map[string]*orderedSet[int]{}
-	addPR := func(sha string, pr int) {
-		if window[sha] == nil {
-			window[sha] = &orderedSet[int]{}
-		}
-		window[sha].add(pr)
-	}
-	for i := range runs {
-		if pr := runs[i].prNumber(); runs[i].Event == "pull_request" && pr != 0 {
-			addPR(runs[i].HeadSHA, pr)
-		}
-	}
-	for _, r := range reports.Reports {
-		if r.Stage == "ready" && r.PR != 0 {
-			addPR(r.SHA, r.PR)
-		}
-	}
-	indexed := map[testKey][]caseObservation{}
-	var keys []testKey
-	for i := range reports.Reports {
-		report := &reports.Reports[i]
-		if candidates := window[report.SHA]; report.Stage == "local" && candidates != nil && len(candidates.items) == 1 {
-			report.PR = candidates.items[0]
-		}
-		for _, c := range report.Tests {
-			k := testKey{c.File, c.Name}
-			if _, ok := indexed[k]; !ok {
-				keys = append(keys, k)
+func (ea *evidenceAccumulator) finish(ctx context.Context, tp *testsPolicy, from, to string, sources []reportSource) (testEvidence, error) {
+	// Resolve PR attribution for local reports now that all ready reports are seen.
+	for i := range ea.reports {
+		r := &ea.reports[i]
+		if r.stage == "local" {
+			if cands := ea.window[r.sha]; cands != nil && len(cands.items) == 1 {
+				r.pr = cands.items[0]
 			}
-			indexed[k] = append(indexed[k], caseObservation{report, c})
 		}
 	}
 
@@ -810,8 +1186,8 @@ func (tp *testsPolicy) evidenceSummary(ctx context.Context, reports reportsSnaps
 	}
 	tracked := slices.Sorted(maps.Keys(trackedSet))
 	tierInput := maps.Clone(trackedSet)
-	for _, k := range keys {
-		tierInput[k.file] = true
+	for _, fa := range ea.fileOrder {
+		tierInput[fa.name] = true
 	}
 	tiers, err := testTiers(ctx, slices.Collect(maps.Keys(tierInput)))
 	if err != nil {
@@ -826,33 +1202,38 @@ func (tp *testsPolicy) evidenceSummary(ctx context.Context, reports reportsSnaps
 	type group struct {
 		names []string
 		items map[string][]*testRow
+		files map[string][]*fileAccum
 	}
-	newGroup := func() *group { return &group{items: map[string][]*testRow{}} }
-	addTo := func(g *group, name string, row *testRow) {
+	newGroup := func() *group { return &group{items: map[string][]*testRow{}, files: map[string][]*fileAccum{}} }
+	addFileTo := func(g *group, name string, fa *fileAccum) {
 		if _, ok := g.items[name]; !ok {
 			g.names = append(g.names, name)
 		}
-		g.items[name] = append(g.items[name], row)
-	}
-	byFile, byArea, byTier := newGroup(), newGroup(), newGroup()
-	for _, k := range keys {
-		observations := indexed[k]
-		slices.SortStableFunc(observations, func(a, b caseObservation) int {
-			return cmp.Or(cmp.Compare(a.report.At, b.report.At), cmp.Compare(a.report.ID, b.report.ID))
-		})
-		row := summarizeTest(k, observations)
-		row.Area, row.Changed = tp.area(k.file), changes[k.file]
-		addTo(byFile, k.file, row)
-		addTo(byArea, row.Area, row)
-		addTo(byTier, tier(k.file), row)
+		g.items[name] = append(g.items[name], fa.rows...)
+		g.files[name] = append(g.files[name], fa)
 	}
 
-	files := []fileRow{}
-	var all []*testRow
-	for _, name := range byFile.names {
-		files = append(files, fileRow{Name: name, Area: tp.area(name), Tier: tier(name), Changed: changes[name],
-			Portable: tiers[name].Portable, rollup: rollupTests(byFile.items[name])})
-		all = append(all, byFile.items[name]...)
+	byArea, byTier := newGroup(), newGroup()
+	files := make([]fileRow, 0, len(ea.fileOrder))
+	all := make([]*testRow, 0, len(ea.tests))
+	for _, fa := range ea.fileOrder {
+		area := tp.area(fa.name)
+		changed := changes[fa.name]
+		tName := tier(fa.name)
+		fa.rows = make([]*testRow, 0, len(fa.testOrder))
+		for _, ta := range fa.testOrder {
+			row := ea.summarizeTest(ta)
+			row.Area, row.Changed = area, changed
+			fa.rows = append(fa.rows, row)
+		}
+		files = append(files, fileRow{
+			Name: fa.name, Area: area, Tier: tName, Changed: changed,
+			Portable: tiers[fa.name].Portable,
+			rollup:   rollupGroup(fa.rows, []*fileAccum{fa}),
+		})
+		all = append(all, fa.rows...)
+		addFileTo(byArea, area, fa)
+		addFileTo(byTier, tName, fa)
 	}
 	tests := slices.Clone(all)
 	if tests == nil {
@@ -871,19 +1252,36 @@ func (tp *testsPolicy) evidenceSummary(ctx context.Context, reports reportsSnaps
 					n++
 				}
 			}
-			out = append(out, groupRow{Name: name, Files: n, rollup: rollupTests(g.items[name])})
+			out = append(out, groupRow{Name: name, Files: n, rollup: rollupGroup(g.items[name], g.files[name])})
 		}
 		return out
 	}
-	sources := reports.Sources
 	if sources == nil {
 		sources = []reportSource{}
 	}
 	return testEvidence{
-		Sources: sources, From: reports.From, To: reports.To,
-		Tests: tests, Files: files, TrackedFiles: len(tracked), Totals: rollupTests(all),
+		Sources: sources, From: from, To: to,
+		Tests: tests, Files: files, TrackedFiles: len(tracked), Totals: rollupGroup(all, ea.fileOrder),
 		Areas: groups(byArea, tp.area), Tiers: groups(byTier, tier),
 	}, nil
+}
+
+// evidenceSummary classifies the per-test JUnit observations.
+func (tp *testsPolicy) evidenceSummary(ctx context.Context, reports reportsSnapshot, runs []actionsRun) (testEvidence, error) {
+	ea := newEvidenceAccumulator(nil)
+	for i := range runs {
+		if pr := runs[i].prNumber(); runs[i].Event == "pull_request" && pr != 0 {
+			ea.addPR(runs[i].HeadSHA, pr)
+		}
+	}
+	for i := range reports.Reports {
+		r := &reports.Reports[i]
+		ea.addReport(junitReportMeta{
+			ID: r.ID, Run: r.Run, Source: r.Source, Stage: r.Stage,
+			Lane: r.Lane, SHA: r.SHA, ObservedSHA: r.ObservedSHA, PR: r.PR, At: r.At,
+		}, r.Tests)
+	}
+	return ea.finish(ctx, tp, reports.From, reports.To, reports.Sources)
 }
 
 // expensiveNoFailures reports a family with at least two runner hours over
@@ -930,12 +1328,12 @@ func (tp *testsPolicy) recommendations(rows []checkFamily, evidence testEvidence
 }
 
 // localJobs summarizes certification layers from local hosts.
-func localJobs(reports reportsSnapshot) []checkFamily {
+func localJobs(sources []reportSource) []checkFamily {
 	activityDays := P.Cfg.Tests.ActivityDays
 	start := float64(app.Clock.Now().Add(-days(activityDays)).UnixMicro()) / 1e6
 	outcomes := map[string]map[string]int{}
 	durations := map[string][]float64{}
-	for _, s := range reports.Sources {
+	for _, s := range sources {
 		for _, layer := range s.Layers {
 			if layer.At < start {
 				continue
@@ -962,7 +1360,7 @@ func localJobs(reports reportsSnapshot) []checkFamily {
 			row.Signals["unknown"] = failures
 		}
 		if len(times) > 0 {
-			row.Wall = roundedPtr(round2(Median(times)))
+			row.Wall = roundedPtr(round2(medianInPlace(times)))
 			row.Minutes = row.Wall
 			row.Hours = round2(sumFloats(times) / 60)
 		}
@@ -971,28 +1369,39 @@ func localJobs(reports reportsSnapshot) []checkFamily {
 	return rows
 }
 
-// buildTestsSnapshot writes the dashboard snapshot.
+// buildTestsSnapshot writes the dashboard snapshot, streaming activity runs
+// and JUnit reports sequentially so large datasets do not pile up in memory.
 func buildTestsSnapshot(ctx context.Context, fetchAnnotations bool) (testsSnapshot, error) {
 	tp, err := newTestsPolicy(P)
 	if err != nil {
 		return testsSnapshot{}, err
 	}
-	activity, err := readActivity()
+	ja := newJobsAccumulator(tp)
+	actMeta, err := streamActivity(ja.addRun)
 	if err != nil {
 		return testsSnapshot{}, err
 	}
-	reports, err := readReports()
+	rows, stats, err := ja.finish(ctx, fetchAnnotations)
 	if err != nil {
 		return testsSnapshot{}, err
 	}
-	rows, stats, err := tp.jobsSummary(ctx, activity, fetchAnnotations)
+	prWindow := ja.prWindow
+	ja = nil // release job accumulator before streaming reports
+
+	ea := newEvidenceAccumulator(prWindow)
+	from, to, sources, err := streamReportsFile(testsReportsPath(), func(meta junitReportMeta, cases []junitCase) error {
+		ea.addReport(meta, cases)
+		return nil
+	})
 	if err != nil {
 		return testsSnapshot{}, err
 	}
-	evidence, err := tp.evidenceSummary(ctx, reports, activity.Runs)
+	evidence, err := ea.finish(ctx, tp, from, to, sources)
 	if err != nil {
 		return testsSnapshot{}, err
 	}
+	ea = nil
+
 	policy, err := tp.workflowPolicies()
 	if err != nil {
 		return testsSnapshot{}, err
@@ -1010,11 +1419,11 @@ func buildTestsSnapshot(ctx context.Context, fetchAnnotations bool) (testsSnapsh
 	snapshot := testsSnapshot{
 		Policy:                policy,
 		Head:                  strings.TrimSpace(head),
-		ActivityAt:            activity.CollectedAt,
-		Partial:               activity.Partial || len(activity.Errors) > 0,
+		ActivityAt:            actMeta.CollectedAt,
+		Partial:               actMeta.Partial || actMeta.ErrorCount > 0,
 		Stats:                 stats,
-		Jobs:                  append(slices.Clone(rows), localJobs(reports)...),
-		JobErrors:             len(activity.Errors),
+		Jobs:                  append(slices.Clone(rows), localJobs(sources)...),
+		JobErrors:             actMeta.ErrorCount,
 		HistoricalMainOSHours: round2(mainHours),
 		Evidence:              evidence,
 		Suggestions:           tp.recommendations(rows, evidence),

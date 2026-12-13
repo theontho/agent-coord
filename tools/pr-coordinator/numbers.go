@@ -5,7 +5,7 @@ package main
 import (
 	"math"
 	"net/url"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -33,12 +33,20 @@ func Median(values []float64) float64 {
 		return 0
 	}
 	v := append([]float64(nil), values...)
-	sort.Float64s(v)
-	n := len(v)
-	if n%2 == 1 {
-		return v[n/2]
+	return medianInPlace(v)
+}
+
+// medianInPlace sorts values in place and returns its median.
+func medianInPlace(values []float64) float64 {
+	if len(values) == 0 {
+		return 0
 	}
-	return (v[n/2-1] + v[n/2]) / 2
+	slices.Sort(values)
+	n := len(values)
+	if n%2 == 1 {
+		return values[n/2]
+	}
+	return (values[n/2-1] + values[n/2]) / 2
 }
 
 // Thousands formats n with comma thousands separators.

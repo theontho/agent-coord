@@ -43,13 +43,7 @@ type Project struct {
 
 // P is the selected project: runMain replaces the default project's
 // built-in configuration with the selected one.
-var P = func() *Project {
-	p, err := NewProject("default", ProjectOpts{})
-	if err != nil {
-		return &Project{Name: "default", Cfg: config.Default()}
-	}
-	return p
-}()
+var P = &Project{Name: "default", Cfg: config.Default()}
 
 // ProjectOpts select the configuration and data directory.
 type ProjectOpts struct {
@@ -159,9 +153,10 @@ func (p *Project) derive(o ProjectOpts) error {
 	p.Checkout = resolvePath(checkout)
 	worktrees := c.Paths.WorktreeRoot
 	if worktrees == "" {
-		worktrees = filepath.Dir(p.Checkout)
+		p.Worktrees = filepath.Dir(p.Checkout)
+	} else {
+		p.Worktrees = resolvePath(worktrees)
 	}
-	p.Worktrees = resolvePath(worktrees)
 	data := o.DataDir
 	if data == "" {
 		data = c.Paths.DataDir

@@ -69,6 +69,10 @@ type Config struct {
 
 	// order lists each table's keys in file order, by dotted path.
 	order map[string][]string
+
+	// generatedRe caches the compiled lane.generated regexp for generatedSrc.
+	generatedSrc []string
+	generatedRe  *regexp.Regexp
 }
 
 // GitHub is [github].
@@ -556,11 +560,13 @@ func DefaultHost(key string) *Host {
 	return &Host{Key: key, Slots: 1, IdleAlert: true, Dashboard: true, RTRoot: "scratch", CertRoot: "scratch"}
 }
 
-// file is the decoded document: the typed sections plus the host tables,
-// each decoded over DefaultHost.
+// file is the decoded document: the typed sections plus the host tables
+// (each decoded over DefaultHost) and certification (decoded separately so
+// dynamic *_args keys do not require re-parsing the whole TOML file).
 type file struct {
 	*Config
-	HostTables map[string]toml.Primitive `toml:"hosts"`
+	HostTables    map[string]toml.Primitive `toml:"hosts"`
+	Certification toml.Primitive            `toml:"certification"`
 }
 
 // Parse decodes TOML text over the defaults and validates it.
@@ -570,6 +576,11 @@ func Parse(text string) (*Config, error) {
 	md, err := toml.Decode(text, &doc)
 	if err != nil {
 		return nil, fmt.Errorf("invalid configuration: %w", err)
+	}
+	if md.IsDefined("certification") {
+		if err := md.PrimitiveDecode(doc.Certification, &c.Certification); err != nil {
+			return nil, fmt.Errorf("invalid configuration: %w", err)
+		}
 	}
 	c.order = tableOrder(md.Keys())
 	for _, key := range c.Keys("hosts") {
@@ -586,29 +597,31 @@ func Parse(text string) (*Config, error) {
 		}
 		c.Hosts = append(c.Hosts, h)
 	}
-	var raw struct {
-		Certification map[string]any `toml:"certification"`
-	}
-	if _, err := toml.Decode(text, &raw); err != nil {
-		return nil, fmt.Errorf("invalid configuration: %w", err)
-	}
+	var targetArgKeys []string
 	var unknown []string
 	for _, key := range md.Undecoded() {
 		if len(key) >= 2 && key[0] == "certification" && strings.HasSuffix(key[1], "_args") {
 			if len(key) == 2 {
-				target := strings.TrimSuffix(key[1], "_args")
-				args, ok := stringList(raw.Certification[key[1]])
-				if !ok {
-					return nil, fmt.Errorf("certification.%s must be an array of strings", key[1])
-				}
-				if c.Certification.TargetArgs == nil {
-					c.Certification.TargetArgs = map[string]Command{}
-				}
-				c.Certification.TargetArgs[target] = args
+				targetArgKeys = append(targetArgKeys, key[1])
 			}
 			continue
 		}
 		unknown = append(unknown, key.String())
+	}
+	if len(targetArgKeys) > 0 {
+		var rawCert map[string]any
+		if err := md.PrimitiveDecode(doc.Certification, &rawCert); err != nil {
+			return nil, fmt.Errorf("invalid configuration: %w", err)
+		}
+		c.Certification.TargetArgs = make(map[string]Command, len(targetArgKeys))
+		for _, k := range targetArgKeys {
+			target := strings.TrimSuffix(k, "_args")
+			args, ok := stringList(rawCert[k])
+			if !ok {
+				return nil, fmt.Errorf("certification.%s must be an array of strings", k)
+			}
+			c.Certification.TargetArgs[target] = args
+		}
 	}
 	if len(unknown) > 0 {
 		return nil, fmt.Errorf("unknown configuration keys: %s", strings.Join(unknown, ", "))
@@ -772,18 +785,27 @@ func (c *Config) Validate() error {
 	if _, err := c.GeneratedPattern(); err != nil {
 		errs = append(errs, err)
 	}
-	patterns := []struct{ key, re string }{
-		{"tests.artifact_pattern", c.Tests.ArtifactPattern},
-		{"tests.test_file_pattern", c.Tests.TestFilePattern},
-		{"tests.release_branch_pattern", c.Tests.ReleaseBranchPattern},
-		{"tests.junit_class_pattern", c.Tests.JUnitClassPattern},
-		{"tests.junit_file_pattern", c.Tests.JUnitFilePattern},
-		{"efficiency.lease_agent_pattern", c.Efficiency.LeaseAgentPattern},
+	patterns := []struct {
+		key, re string
+		defined bool
+	}{
+		{"tests.artifact_pattern", c.Tests.ArtifactPattern, c.Defined("tests", "artifact_pattern")},
+		{"tests.test_file_pattern", c.Tests.TestFilePattern, c.Defined("tests", "test_file_pattern")},
+		{"tests.release_branch_pattern", c.Tests.ReleaseBranchPattern, c.Defined("tests", "release_branch_pattern")},
+		{"tests.junit_class_pattern", c.Tests.JUnitClassPattern, c.Defined("tests", "junit_class_pattern")},
+		{"tests.junit_file_pattern", c.Tests.JUnitFilePattern, c.Defined("tests", "junit_file_pattern")},
+		{"efficiency.lease_agent_pattern", c.Efficiency.LeaseAgentPattern, c.Defined("efficiency", "lease_agent_pattern")},
 	}
 	for _, a := range c.TestAreas() {
-		patterns = append(patterns, struct{ key, re string }{"tests.areas." + a.Name, a.Pattern})
+		patterns = append(patterns, struct {
+			key, re string
+			defined bool
+		}{"tests.areas." + a.Name, a.Pattern, true})
 	}
 	for _, p := range patterns {
+		if !p.defined || p.re == "" {
+			continue
+		}
 		if _, err := regexp.Compile(p.re); err != nil {
 			errs = append(errs, fmt.Errorf("invalid %s pattern: %w", p.key, err))
 		}
@@ -810,6 +832,9 @@ func (c *Config) GeneratedPattern() (*regexp.Regexp, error) {
 	if len(c.Lane.Generated) == 0 {
 		return nil, nil
 	}
+	if c.generatedRe != nil && slices.Equal(c.generatedSrc, c.Lane.Generated) {
+		return c.generatedRe, nil
+	}
 	parts := make([]string, len(c.Lane.Generated))
 	for i, r := range c.Lane.Generated {
 		parts[i] = "(?:" + r + ")"
@@ -818,6 +843,8 @@ func (c *Config) GeneratedPattern() (*regexp.Regexp, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid lane.generated pattern: %w", err)
 	}
+	c.generatedSrc = slices.Clone(c.Lane.Generated)
+	c.generatedRe = re
 	return re, nil
 }
 

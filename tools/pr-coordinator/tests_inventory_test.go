@@ -207,3 +207,165 @@ func TestNearestTestsUsesTheWorktreeAndRelaysSelectorErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestParseJUnitCasesFastAndEscaped(t *testing.T) {
+	raw := []byte(`[
+		["tests/test_a.py","test_ok","pass",0.125,false,""],
+		["tests/test_a.py","test_esc[\"a\nb\"\u0021]","fail",1.5e-2,true,"abc123"],
+		["tests/test_b.py","test_skip","skip",0,false,""]
+	]`)
+	var got []junitCase
+	intern := map[string]string{}
+	if err := parseJUnitCasesArray(raw, &got, func(b []byte) string {
+		if s, ok := intern[string(b)]; ok {
+			return s
+		}
+		s := string(b)
+		intern[s] = s
+		return s
+	}); err != nil {
+		t.Fatal(err)
+	}
+	want := []junitCase{
+		{File: "tests/test_a.py", Name: "test_ok", Outcome: "pass", Seconds: 0.125},
+		{File: "tests/test_a.py", Name: "test_esc[\"a\nb\"!]", Outcome: "fail", Seconds: 0.015, Infra: true, Fingerprint: "abc123"},
+		{File: "tests/test_b.py", Name: "test_skip", Outcome: "skip", Seconds: 0},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+	var direct []junitCase
+	if err := json.Unmarshal(raw, &direct); err != nil || !reflect.DeepEqual(direct, want) {
+		t.Fatalf("direct unmarshal: %v %+v", err, direct)
+	}
+	var bad []junitCase
+	if err := parseJUnitCasesArray([]byte(`[["only",3]]`), &bad, nil); err == nil {
+		t.Fatal("accepted invalid tuple length")
+	}
+}
+
+func TestStreamingTestsSnapshotMatchesDirectAccumulators(t *testing.T) {
+	p := evidenceProject(t, "")
+	if err := os.WriteFile(filepath.Join(p.Checkout, "tests_dummy.txt"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, gitArgs := range [][]string{
+		{"config", "user.email", "test@example.com"},
+		{"config", "user.name", "Test"},
+		{"add", "tests_dummy.txt"},
+		{"commit", "-q", "-m", "init"},
+	} {
+		if out, err := exec.Command("git", append([]string{"-C", p.Checkout}, gitArgs...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", gitArgs, err, out)
+		}
+	}
+	// Out-of-order reports, duplicate report ID, 0-second skip, local PR attribution
+	// from a later ready report, and all failure signals.
+	rep := reportsSnapshot{
+		From: "2026-12-01T00:00:00Z",
+		To:   "2026-12-13T00:00:00Z",
+		Sources: []reportSource{
+			{Source: "GitHub Actions", Reports: 5},
+		},
+		Reports: []junitReport{
+			{
+				ID: "r-local-fail", Source: "worker", Stage: "local", Lane: "linux", SHA: "sha-local-1", At: "2026-12-01T01:00:00Z",
+				Tests: []junitCase{{File: "tests/test_x.py", Name: "test_local_fix", Outcome: "fail", Seconds: 1.0, Fingerprint: "fp1"}},
+			},
+			{
+				ID: "r-local-pass", Source: "worker", Stage: "local", Lane: "linux", SHA: "sha-local-2", At: "2026-12-01T02:00:00Z",
+				Tests: []junitCase{{File: "tests/test_x.py", Name: "test_local_fix", Outcome: "pass", Seconds: 1.5}},
+			},
+			{
+				ID: "r-ready-1", Source: "GitHub Actions", Stage: "ready", Lane: "ubuntu", SHA: "sha-local-1", PR: 42, At: "2026-12-01T03:00:00Z",
+				Tests: []junitCase{
+					{File: "tests/test_x.py", Name: "test_persist", Outcome: "fail", Seconds: 0.5, Fingerprint: "fp-same"},
+					{File: "tests/test_y.py", Name: "test_zero_skip", Outcome: "skip", Seconds: 0},
+				},
+			},
+			{
+				ID: "r-ready-2", Source: "GitHub Actions", Stage: "ready", Lane: "ubuntu", SHA: "sha-local-1", PR: 42, At: "2026-12-01T04:00:00Z",
+				Tests: []junitCase{{File: "tests/test_x.py", Name: "test_persist", Outcome: "fail", Seconds: 0.5, Fingerprint: "fp-same"}},
+			},
+			{
+				ID: "r-ready-3", Source: "GitHub Actions", Stage: "ready", Lane: "ubuntu", SHA: "sha-local-2", PR: 42, At: "2026-12-01T05:00:00Z",
+				Tests: []junitCase{{File: "tests/test_x.py", Name: "test_zero_skip", Outcome: "pass", Seconds: 2.0}},
+			},
+		},
+	}
+	runs := []actionsRun{
+		{
+			ID: 100, Path: ".github/workflows/checks.yml", Event: "pull_request", Status: "completed",
+			Conclusion: "failure", RunAttempt: 1, HeadBranch: "fix", HeadSHA: "sha-a", CreatedAt: "2026-12-01T00:00:00Z",
+			PullRequests: []prRef{{Number: 42}},
+			Attempts: map[int][]actionsJob{1: {
+				{ID: 1001, Name: "linux / unit", Conclusion: "failure", RunnerName: "r1",
+					StartedAt: "2026-12-01T00:01:00Z", CompletedAt: "2026-12-01T00:03:00Z"},
+			}},
+		},
+		{
+			ID: 101, Path: ".github/workflows/checks.yml", Event: "pull_request", Status: "completed",
+			Conclusion: "success", RunAttempt: 1, HeadBranch: "fix", HeadSHA: "sha-b", CreatedAt: "2026-12-01T00:10:00Z",
+			PullRequests: []prRef{{Number: 42}},
+			Attempts: map[int][]actionsJob{1: {
+				{ID: 1002, Name: "linux / unit", Conclusion: "success", RunnerName: "r1",
+					StartedAt: "2026-12-01T00:11:00Z", CompletedAt: "2026-12-01T00:13:00Z"},
+			}},
+		},
+	}
+	if err := saveCompactJSON(testsReportsPath(), rep); err != nil {
+		t.Fatal(err)
+	}
+	// First test partial mode (run_list + tests_inventory_runs/*.json).
+	runList := make([]actionsRun, len(runs))
+	for i, r := range runs {
+		if err := saveCompactJSON(attemptPath(r.ID, 1), r.Attempts[1]); err != nil {
+			t.Fatal(err)
+		}
+		r.Attempts = nil
+		runList[i] = r
+	}
+	if err := saveCompactJSON(testsInventoryRunList(), activitySnapshot{CollectedAt: "2026-12-13T00:00:00Z", Runs: runList}); err != nil {
+		t.Fatal(err)
+	}
+	snapPartial, err := buildTestsSnapshot(context.Background(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Now test complete activity mode (tests_inventory_activity.json).
+	if err := saveCompactJSON(testsInventoryActivity(), activitySnapshot{CollectedAt: "2026-12-13T00:00:00Z", Runs: runs}); err != nil {
+		t.Fatal(err)
+	}
+	snapFull, err := buildTestsSnapshot(context.Background(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !snapPartial.Partial || snapFull.Partial {
+		t.Fatalf("partial flags: %v %v", snapPartial.Partial, snapFull.Partial)
+	}
+	snapPartial.Partial = false
+	if !reflect.DeepEqual(snapPartial, snapFull) {
+		t.Fatalf("partial and full snapshots differ:\npartial=%+v\nfull=%+v", snapPartial, snapFull)
+	}
+	// Check job failure was classified as real (same PR, later different SHA succeeded).
+	if len(snapFull.Jobs) != 1 || snapFull.Jobs[0].Signals["real"] != 1 {
+		t.Fatalf("unexpected jobs: %+v", snapFull.Jobs)
+	}
+	// Check local report PR attribution and persistent failure classification.
+	byName := map[string]*testRow{}
+	for _, row := range snapFull.Evidence.Tests {
+		byName[row.File+"::"+row.Name] = row
+	}
+	if got := byName["tests/test_x.py::test_local_fix"]; got == nil || got.Signals["real"] != 1 || !slices.Equal(got.PRIDs, []int{42}) {
+		t.Fatalf("local_fix: %+v", got)
+	}
+	if got := byName["tests/test_x.py::test_persist"]; got == nil || got.Signals["persistent"] != 1 || got.Signals["unknown"] != 1 {
+		t.Fatalf("persist: %+v", got)
+	}
+	// Check 0-second skipped file still reports 1 report.
+	for _, f := range snapFull.Evidence.Files {
+		if f.Name == "tests/test_y.py" && f.Reports != 1 {
+			t.Fatalf("test_y.py reports = %d, want 1", f.Reports)
+		}
+	}
+}

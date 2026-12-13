@@ -93,6 +93,7 @@ func TestInvalidConfigurations(t *testing.T) {
 		"[landing]\nquick_gate = \"make test\"\n":             "landing.quick_gate",
 		"[lane]\ngenerated = ['(']\n":                         "invalid lane.generated pattern",
 		"[certification]\nlinux_args = \"--x\"\n":             "certification.linux_args must be an array of strings",
+		"[certification]\nlinux_args = [\"--x\"]\ntypo = 1\n": "unknown configuration keys: certification.typo",
 		"[azure_budget]\nsubscription = \"nope\"\n":           "azure_budget.subscription must be an Azure subscription UUID",
 		"[azure_budget]\nsubscription = \"00000000-0000-0000-0000-000000000001\"\nmonthly_credit_usd = 0\nexpected_burn_usd_per_day = 1\n": "azure_budget.monthly_credit_usd must be at least $0.01",
 		"[githbu]\nrepo = \"a/b\"\n": "unknown configuration keys: githbu",

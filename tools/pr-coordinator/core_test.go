@@ -270,3 +270,27 @@ func TestFormattingHelpers(t *testing.T) {
 		t.Fatal(Thousands(1234567))
 	}
 }
+
+func TestStatusHandlesMissingExistingAndCorruptState(t *testing.T) {
+	c := NewFixture(t)
+	out := decodeJSON[struct {
+		State map[string]any `json:"state"`
+		Train []any          `json:"train"`
+	}](t, c.Command("status").Stdout)
+	if len(out.Train) != 0 || out.State["prs"] == nil {
+		t.Fatalf("%+v", out)
+	}
+	c.WriteFile(c.DataPath("state.json"), `{"prs":[{"number":7}],"custom":"keep"}`)
+	c.WriteFile(c.DataPath("train.json"), `[{"pr":7,"worktree":"/tmp/wt"}]`)
+	out = decodeJSON[struct {
+		State map[string]any `json:"state"`
+		Train []any          `json:"train"`
+	}](t, c.Command("status").Stdout)
+	if out.State["custom"] != "keep" || len(out.Train) != 1 {
+		t.Fatalf("%+v", out)
+	}
+	c.WriteFile(c.DataPath("state.json"), `{"prs": [`)
+	if r := c.Invoke("status"); r.Code != 1 || !strings.Contains(r.Stderr, "state.json") {
+		t.Fatalf("%d %q", r.Code, r.Stderr)
+	}
+}
