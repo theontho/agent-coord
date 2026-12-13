@@ -308,9 +308,6 @@ func GhArgv(args ...string) []string {
 	return append([]string{"gh"}, args...)
 }
 
-// Gh runs gh with the given options.
-func Gh(o RunOpts, args ...string) *Proc { return Run(GhArgv(args...), o) }
-
 // CLI is the argv to re-invoke this program for the selected project. The
 // free-text argument of log and headline follows "--", so text starting
 // with "-" is not taken for a flag.
@@ -343,14 +340,6 @@ func LoadMap(path string) *Map {
 		return m
 	}
 	return NewMap()
-}
-
-// LoadList loads a JSON array (or an empty list).
-func LoadList(path string) []any {
-	if l, ok := Load(path, nil).([]any); ok {
-		return l
-	}
-	return []any{}
 }
 
 // AtomicText writes data through a private temporary file and rename.

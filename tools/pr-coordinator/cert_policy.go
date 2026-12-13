@@ -35,11 +35,6 @@ var reviewStateNames = map[ReviewState]string{
 	ReviewStateStartTimeout: "START_TIMEOUT",
 }
 
-// Name is the state's name.
-func (s ReviewState) Name() string { return reviewStateNames[s] }
-
-func (s ReviewState) String() string { return "ReviewState." + s.Name() }
-
 // Settled reports a review that no longer holds readiness back.
 func (s ReviewState) Settled() bool {
 	return s == ReviewStateSettled || s == ReviewStateStartTimeout
