@@ -57,7 +57,7 @@ func TestAzureBudgetAdvisesFromCurrentCreditWithoutNetwork(t *testing.T) {
 	Patch(t, &azureBudgetRequest, func(subscription, endpoint string, body *Map) *Map {
 		panic(&PyErr{Type: "AssertionError", Msg: "not offline"})
 	})
-	message := eventsIdleHosts(state, project, observedAt)[0].Message
+	message := eventsIdleHosts(mapState(t, state), project, observedAt)[0].Message
 	if !strings.Contains(message, "$95.88") || !strings.Contains(message, "prefer Spot") {
 		t.Fatal(message)
 	}

@@ -411,10 +411,8 @@ func JSONIndent(v any, n int) string {
 	return b.String()
 }
 
-// JSONSorted is the compact JSON encoding of v with object keys sorted,
-// a stable form for hashing.
-func JSONSorted(v any) string { return string(mustMarshal(marshal(sortedValue(v)))) }
-
+// sortedValue converts *Map values (inside lists and other *Map values) to
+// maps, which encode with sorted keys: a stable form for hashing.
 func sortedValue(v any) any {
 	switch x := v.(type) {
 	case *Map:

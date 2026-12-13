@@ -259,8 +259,10 @@ func trainRegister(pr int, wt, head string, o TrainRegisterOpts) {
 // trainRetry is train_retry(n, head, step, **inputs); extra is key/value
 // pairs in call order.
 func trainRetry(n int, head any, step string, extra ...any) *Retry {
-	inputs := NewMap("pr", n, "head", head, "settings", P.Cfg.Landing)
-	inputs.UpdateKV(extra...)
+	inputs := map[string]any{"pr": n, "head": head, "settings": P.Cfg.Landing}
+	for i := 0; i+1 < len(extra); i += 2 {
+		inputs[extra[i].(string)] = extra[i+1]
+	}
 	return NewRetry(P.Data, "train-"+step, inputs)
 }
 
@@ -275,7 +277,7 @@ func trainEnqueueChecked(n int, head string, active func() bool) bool {
 		active = trainAlways
 	}
 	action := trainRetry(n, head, "enqueue")
-	dropped := trainRetry(n, head, "merge-group").Previous("queue-failed_checks")
+	dropped := trainRetry(n, head, "merge-group").MustPrevious("queue-failed_checks")
 	if len(dropped) > 0 {
 		panic(trainRetryLimit(fmt.Sprintf("Merge group failed at %s; diagnose before re-enqueueing. Log: %s",
 			pyPrefix(head, 9), Str(dropped[len(dropped)-1])), nil))
@@ -284,16 +286,16 @@ func trainEnqueueChecked(n int, head string, active func() bool) bool {
 		if !active() || landingPaused() {
 			return false
 		}
-		action.Check()
+		action.MustCheck()
 		var outcome EnqueueResult
 		var kind, detail string
 		classes := append([]string{"StackError"}, retryActionErrors...)
 		if e := Try(func() { outcome, kind, detail = landingEnqueueResult(n, head, false, active) }, classes...); e != nil {
 			if e.IsA("StackError") {
-				log := action.Failed("native-stack", e.Msg)
+				log := action.MustRecord("native-stack", e.Msg)
 				panic(trainRetryLimit(fmt.Sprintf("Native stack landing stopped: %s; log %s", e.Msg, log), e))
 			}
-			action.Failed(retryErrorClass(e), e.Msg)
+			action.MustRecord(retryErrorClass(e), e.Msg)
 			panic(e)
 		}
 		if outcome == EnqueueQueued {
@@ -308,9 +310,9 @@ func trainEnqueueChecked(n int, head string, active func() bool) bool {
 			}
 			return false
 		}
-		log := action.Failed(kind, detail)
+		log := action.MustRecord(kind, detail)
 		if attempt == 0 {
-			action.Check()
+			action.MustCheck()
 			if !active() || landingPaused() {
 				return false
 			}
@@ -322,7 +324,7 @@ func trainEnqueueChecked(n int, head string, active func() bool) bool {
 			trainSleep(P.Cfg.Landing.EnqueueRetrySeconds)
 		}
 	}
-	action.Check()
+	action.MustCheck()
 	return false
 }
 
@@ -448,12 +450,12 @@ func trainWaitMergedOrRemoved(n int, head, since string, active func() bool) boo
 					trainNeedAgent(n, fmt.Sprintf("#%d: cancellation-only retry could not safely enqueue; head changed.", n))
 					return false
 				}
-				if cancelled && len(action.Previous("queue-cancelled")) == 0 {
+				if cancelled && len(action.MustPrevious("queue-cancelled")) == 0 {
 					// The merge-group run was cancelled (queue rebuilt), not failed: re-enqueue once.
 					if !active() {
 						return false
 					}
-					action.Failed("queue-cancelled", fmt.Sprintf("Merge-group cancellation at %s.", Str(at)))
+					action.MustRecord("queue-cancelled", fmt.Sprintf("Merge-group cancellation at %s.", Str(at)))
 					if !trainEnqueueChecked(n, head, active) {
 						trainNeedAgent(n, fmt.Sprintf("#%d: cancellation-only retry could not safely enqueue.", n))
 						return false
@@ -464,7 +466,7 @@ func trainWaitMergedOrRemoved(n int, head, since string, active func() bool) boo
 					continue
 				}
 				why := fmt.Sprintf("#%d was removed from the merge queue (%s at %s); look at the merge-group run.", n, Str(reason), Str(at))
-				log := action.Failed("queue-"+Str(reason), why)
+				log := action.MustRecord("queue-"+Str(reason), why)
 				trainNeedAgent(n, why+" Log: "+log)
 				return false
 			}
@@ -925,7 +927,7 @@ func trainRunStep(n int, wt, step string, command []string, timeout float64, dec
 	action.Observe("", func() { code, out = trainSh(command, wt, timeout) })
 	log := ""
 	if code != 0 && code != declined {
-		log = action.Failed(fmt.Sprintf("exit-%d", code), pySuffix(out, 16000))
+		log = action.MustRecord(fmt.Sprintf("exit-%d", code), pySuffix(out, 16000))
 	}
 	return code, out, log
 }
@@ -988,7 +990,7 @@ func trainLandSafely(entry *Map, attempts int, pause float64) {
 			classes := append([]string{"RetryLimit"}, retryActionErrors...)
 			e := Try(func() {
 				if waiting() {
-					trainRetry(n, Idx(entry, "head"), "admit", "base", nil).Check()
+					trainRetry(n, Idx(entry, "head"), "admit", "base", nil).MustCheck()
 					trainAdmitWaiting(entry)
 					return
 				}
@@ -998,7 +1000,7 @@ func trainLandSafely(entry *Map, attempts int, pause float64) {
 				}
 				entry.Set("head", Idx(info, "headRefOid"))
 				entry.Set("base", info.Get("baseRefOid"))
-				trainRetry(n, entry.Get("head"), "land", "base", entry.Get("base")).Check()
+				trainRetry(n, entry.Get("head"), "land", "base", entry.Get("base")).MustCheck()
 				trainLand(entry)
 			}, classes...)
 			if e == nil {
@@ -1018,8 +1020,8 @@ func trainLandSafely(entry *Map, attempts int, pause float64) {
 				step = "admit"
 			}
 			action := trainRetry(n, entry.Get("head"), step, "base", entry.Get("base"))
-			log := action.Failed(retryErrorClass(e), e.Msg)
-			if limit := Try(action.Check, "RetryLimit"); limit != nil {
+			log := action.MustRecord(retryErrorClass(e), e.Msg)
+			if limit := Try(action.MustCheck, "RetryLimit"); limit != nil {
 				trainNeedAgent(n, limit.Msg)
 				return
 			}
@@ -1071,7 +1073,7 @@ func trainLandImpl(entry *Map) {
 		}
 		entry.Set("head", Idx(info, "headRefOid"))
 		entry.Set("base", info.Get("baseRefOid"))
-		trainRetry(n, entry.Get("head"), "land", "base", entry.Get("base")).Check()
+		trainRetry(n, entry.Get("head"), "land", "base", entry.Get("base")).MustCheck()
 		var stack *Stack
 		if e := Try(func() { stack = stackLookup(n) }, "StackError"); e != nil {
 			trainNeedAgent(n, "Could not determine stack membership: "+e.Msg)
@@ -1132,7 +1134,7 @@ func trainLandImpl(entry *Map) {
 		checkedHead := head
 		entry.Set("head", checkedHead)
 		checksAction := trainRetry(n, checkedHead, "checks")
-		checksAction.Check()
+		checksAction.MustCheck()
 		rerunAction := trainRetry(n, checkedHead, "cancelled-checks")
 		deadline := trainTime() + 3*3600
 		for active() {
@@ -1156,7 +1158,7 @@ func trainLandImpl(entry *Map) {
 					failedRuns = append(failedRuns, r)
 				}
 				sort.Strings(failedRuns)
-				if len(failedRuns) > 0 && len(rerunAction.Previous("cancelled")) == 0 && func() bool {
+				if len(failedRuns) > 0 && len(rerunAction.MustPrevious("cancelled")) == 0 && func() bool {
 					for _, r := range failedRuns {
 						if !trainOnlyCancelledRun(r) {
 							return false
@@ -1164,7 +1166,7 @@ func trainLandImpl(entry *Map) {
 					}
 					return true
 				}() {
-					rerunAction.Failed("cancelled", "Cancelled workflows: "+Repr(ToAny(failedRuns)))
+					rerunAction.MustRecord("cancelled", "Cancelled workflows: "+Repr(ToAny(failedRuns)))
 					for _, r := range failedRuns {
 						trainSh(GhArgv("run", "rerun", r, "--failed"), "", 0)
 					}
@@ -1176,13 +1178,13 @@ func trainLandImpl(entry *Map) {
 					return
 				}
 				why := fmt.Sprintf("#%d: PR checks failed on the current head; see `gh pr checks %d`.", n, n)
-				log := checksAction.Failed("failed-checks", why)
+				log := checksAction.MustRecord("failed-checks", why)
 				trainNeedAgent(n, why+" Log: "+log)
 				return
 			}
 			if trainTime() > deadline {
 				why := fmt.Sprintf("#%d: PR checks still pending after 3 h.", n)
-				log := checksAction.Failed("checks-timeout", why)
+				log := checksAction.MustRecord("checks-timeout", why)
 				trainNeedAgent(n, why+" Log: "+log)
 				return
 			}

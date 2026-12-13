@@ -1,11 +1,13 @@
 package main
 
 import (
+	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // copyFixture copies fixtures/NAME into dir.
@@ -85,8 +87,10 @@ func TestMigrateDataRewritesPythonEraFilesOnce(t *testing.T) {
 		strings.Contains(state, `\u00e9`) {
 		t.Fatal(state)
 	}
-	wantTriage := "{\"pr\":7,\"state\":\"ready\",\"blockers\":[],\"score\":1}\n" +
-		"{\"pr\":9,\"state\":\"review\",\"blockers\":[\"changes requested\"],\"score\":0.5}\n"
+	var wantTriage string
+	for _, line := range strings.Split(strings.TrimSpace(triage), "\n") {
+		wantTriage += JSONCompact(Must(line)) + "\n"
+	}
 	if got := c.ReadFile(c.DataPath("triage.jsonl")); got != wantTriage {
 		t.Fatalf("triage.jsonl was %q, now %q", triage, got)
 	}
@@ -107,6 +111,17 @@ func TestMigrateDataRewritesPythonEraFilesOnce(t *testing.T) {
 	if IdxStr(migrated, "prs", 0, "stage") != "landing" || IdxStr(migrated, "prs", 0, "title") != "Fix <parser> édge case" ||
 		IdxStr(migrated, "agents", 0, "name") != "impl-1" {
 		t.Fatal(JSONCompact(migrated))
+	}
+
+	// The migrated journal and retry record load as their types.
+	c.Handle("gh", Reply("", 0))
+	if out := c.Run(Opts{Check: true, Timeout: 5 * time.Second}, "events", "--wait").Stdout; out != "IDLE: Worker has had no agent, lease or long run for 45 min\n" {
+		t.Fatal(out)
+	}
+	retry := &Retry{Command: "cert", Path: c.DataPath("retries", "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0.json")}
+	var limit *RetryLimitError
+	if err := retry.Check(); !errors.As(err, &limit) || limit.Kind != "configuration-OSError" {
+		t.Fatal(err)
 	}
 }
 

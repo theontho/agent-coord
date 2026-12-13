@@ -68,7 +68,7 @@ func TestIssue36ControllerLockKeepsMacbookWithoutAgentCoordBusy(t *testing.T) {
 		statuses.Set(row.(*Map).Str("name"), row.(*Map).Get("status"))
 	}
 	AssertEqualJSON(t, statuses, Must(`{"macbook": "busy", "worker": "idle"}`))
-	if got := readIdleKeys(eventsIdleHosts(state, project, 120)); len(got) != 1 || got[0] != "worker" {
+	if got := readIdleKeys(eventsIdleHosts(mapState(t, state), project, 120)); len(got) != 1 || got[0] != "worker" {
 		t.Fatal(got)
 	}
 	snapshot.Set("locks", NewMap())
@@ -81,7 +81,7 @@ func TestIssue36ControllerLockKeepsMacbookWithoutAgentCoordBusy(t *testing.T) {
 		t.Fatal(JSONCompact(state.Get("host_idle")))
 	}
 	found := false
-	for _, k := range readIdleKeys(eventsIdleHosts(state, project, 240)) {
+	for _, k := range readIdleKeys(eventsIdleHosts(mapState(t, state), project, 240)) {
 		if k == "macbook" {
 			found = true
 		}
@@ -110,7 +110,7 @@ func TestRegisteredDetachedDriverPreventsIdleEvenWithoutCpuUse(t *testing.T) {
 			s := &state.State{Hosts: map[string]*state.Host{"worker": observation}}
 			for _, now := range []float64{0, 60, 120} {
 				hostActivityUpdateIdle(s, project, &now)
-				if got := eventsIdleHosts(stateMap(t, s), project, now); len(got) != 0 {
+				if got := eventsIdleHosts(s, project, now); len(got) != 0 {
 					t.Fatal(got)
 				}
 			}
@@ -118,7 +118,7 @@ func TestRegisteredDetachedDriverPreventsIdleEvenWithoutCpuUse(t *testing.T) {
 			for _, now := range []float64{180, 240} {
 				hostActivityUpdateIdle(s, project, &now)
 			}
-			if got := eventsIdleHosts(stateMap(t, s), project, 240); len(got) == 0 {
+			if got := eventsIdleHosts(s, project, 240); len(got) == 0 {
 				t.Fatal("worker did not become idle")
 			}
 		})

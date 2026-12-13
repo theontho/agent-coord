@@ -1,2 +1,2 @@
-{"pr": 7, "state": "ready", "blockers": [], "score": 1.0}
-{"pr": 9, "state": "review", "blockers": ["changes requested"], "score": 0.5}
+{"n": 7, "author": "owner", "title": "Fix the gadget", "draft": false, "stack": null, "merge": "CLEAN", "mergeable": "MERGEABLE", "head": "aaaaaaaaa", "branch": "fix-gadget", "unresolved": 0, "copilot_on_head": true, "copilot_reviews": 1, "local": {"local/cert-generic": "SUCCESS"}, "failing": [], "rollup": "SUCCESS", "auto": false, "queue": null, "machine": [], "labels": [], "issues": [3]}
+{"n": 9, "author": null, "title": "Stacked change", "draft": true, "stack": {"unknown": true}, "merge": "BLOCKED", "mergeable": "UNKNOWN", "head": "bbbbbbbbb", "branch": "stacked", "unresolved": 2, "copilot_on_head": false, "copilot_reviews": 0, "local": {}, "failing": ["lint"], "rollup": "FAILURE", "auto": false, "queue": null, "machine": ["machine-worker"], "labels": ["priority"], "issues": []}

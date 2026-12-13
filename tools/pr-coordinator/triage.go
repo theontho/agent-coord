@@ -1,11 +1,18 @@
 package main
 
-// Per-PR landing state for the open owner backlog (JSON lines or table).
+// Per-PR landing state for the open owner backlog, one JSON object per
+// line (the rows of DATA/triage.jsonl).
 
 import (
+	"cmp"
+	"context"
+	"encoding/json"
 	"fmt"
-	"sort"
+	"slices"
+	"strconv"
 	"strings"
+
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
 
 func triageQ() string {
@@ -24,163 +31,291 @@ query($n:Int!){repository(owner:"__OWNER__",name:"__REPO__"){pullRequest(number:
 	return strings.ReplaceAll(strings.ReplaceAll(q, "__OWNER__", P.RepoOwner), "__REPO__", P.RepoName)
 }
 
-// triageGh is patchable for tests.
-var triageGh = func(args ...string) string {
-	return Run(GhArgv(args...), RunOpts{Capture: true, Check: true}).Stdout
-}
-
-func triageSortedSet(items []string) []any {
-	seen := map[string]bool{}
-	var out []string
-	for _, s := range items {
-		if !seen[s] {
-			seen[s] = true
-			out = append(out, s)
-		}
-	}
-	sort.Strings(out)
-	return ToAny(out)
-}
-
-func triageInfo(n int) *Map {
-	parsed, err := JSONLoadsString(triageGh("api", "graphql", "-f", "query="+triageQ(), "-F", fmt.Sprintf("n=%d", n)))
+// triageGh runs gh and returns its standard output; a failed call is an
+// error. Tests replace it.
+var triageGh = func(args ...string) (string, error) {
+	r, err := runCapture(context.Background(), GhArgv(args...), 0)
 	if err != nil {
-		panic(err)
+		return "", err
 	}
-	d := IdxMap(parsed, "data", "repository", "pullRequest")
-	head := IdxStr(d, "headRefOid")
-	unresolved := 0
-	for _, t := range IdxList(d, "reviewThreads", "nodes") {
-		if !Truthy(Idx(t, "isResolved")) {
-			unresolved++
-		}
+	if r.Code != 0 {
+		return "", fmt.Errorf("gh %s: exit status %d: %s", args[0], r.Code, strings.TrimSpace(r.Stderr))
 	}
-	var cop []*Map
-	for _, r := range IdxList(d, "reviews", "nodes") {
-		if Truthy(Idx(r, "author")) && strings.Contains(strings.ToLower(IdxStr(r, "author", "login")), "copilot") {
-			cop = append(cop, r.(*Map))
-		}
+	return r.Stdout, nil
+}
+
+type triageLogin struct {
+	Login string `json:"login"`
+}
+
+type triageName struct {
+	Name string `json:"name"`
+}
+
+// triageContext is a status context or check run of the head commit.
+type triageContext struct {
+	Context    string `json:"context"`
+	State      string `json:"state"`
+	Name       string `json:"name"`
+	Conclusion string `json:"conclusion"`
+}
+
+// triagePR is the part of the triage query's pull request read.
+type triagePR struct {
+	Title            string       `json:"title"`
+	IsDraft          bool         `json:"isDraft"`
+	Author           *triageLogin `json:"author"`
+	Mergeable        string       `json:"mergeable"`
+	MergeStateStatus string       `json:"mergeStateStatus"`
+	HeadRefName      string       `json:"headRefName"`
+	HeadRefOid       string       `json:"headRefOid"`
+	AutoMergeRequest *struct{}    `json:"autoMergeRequest"`
+	MergeQueueEntry  *struct {
+		State string `json:"state"`
+	} `json:"mergeQueueEntry"`
+	ReviewThreads struct {
+		Nodes []struct {
+			IsResolved bool `json:"isResolved"`
+		} `json:"nodes"`
+	} `json:"reviewThreads"`
+	Reviews struct {
+		Nodes []struct {
+			Author *triageLogin `json:"author"`
+			Commit *struct {
+				Oid string `json:"oid"`
+			} `json:"commit"`
+		} `json:"nodes"`
+	} `json:"reviews"`
+	Labels struct {
+		Nodes []triageName `json:"nodes"`
+	} `json:"labels"`
+	ClosingIssuesReferences struct {
+		Nodes []struct {
+			Number int `json:"number"`
+			Labels struct {
+				Nodes []triageName `json:"nodes"`
+			} `json:"labels"`
+		} `json:"nodes"`
+	} `json:"closingIssuesReferences"`
+	Commits struct {
+		Nodes []struct {
+			Commit struct {
+				StatusCheckRollup *struct {
+					State    string `json:"state"`
+					Contexts struct {
+						Nodes []triageContext `json:"nodes"`
+					} `json:"contexts"`
+				} `json:"statusCheckRollup"`
+			} `json:"commit"`
+		} `json:"nodes"`
+	} `json:"commits"`
+}
+
+// TriageRow is a PR's landing state, a row of triage.jsonl.
+type TriageRow struct {
+	N              int               `json:"n"`
+	Author         *string           `json:"author"`
+	Title          string            `json:"title"`
+	Draft          bool              `json:"draft"`
+	Stack          *TriageStack      `json:"stack"`
+	Merge          string            `json:"merge"`
+	Mergeable      string            `json:"mergeable"`
+	Head           string            `json:"head"`
+	Branch         string            `json:"branch"`
+	Unresolved     int               `json:"unresolved"`
+	CopilotOnHead  bool              `json:"copilot_on_head"`
+	CopilotReviews int               `json:"copilot_reviews"`
+	Local          map[string]string `json:"local"` // certification status contexts
+	Failing        []string          `json:"failing"`
+	Rollup         *string           `json:"rollup"`
+	Auto           bool              `json:"auto"`
+	Queue          *string           `json:"queue"`
+	Machine        []string          `json:"machine"`
+	Labels         []string          `json:"labels"`
+	Issues         []int             `json:"issues"`
+}
+
+// TriageStack is the PR's native stack membership; Unknown when the stack
+// API failed.
+type TriageStack struct {
+	Number, Position, Size int
+	Unknown                bool
+}
+
+func (s TriageStack) MarshalJSON() ([]byte, error) {
+	if s.Unknown {
+		return []byte(`{"unknown":true}`), nil
 	}
-	copHead := false
-	for _, r := range cop {
-		if Truthy(Idx(r, "commit")) && Idx(r, "commit", "oid") == head {
-			copHead = true
-			break
-		}
-	}
-	roll := IdxMap(d, "commits", "nodes", 0, "commit", "statusCheckRollup")
-	var ctx []any
-	if Truthy(roll) {
-		ctx = IdxList(roll, "contexts", "nodes")
-	}
-	local := NewMap()
-	var failing []string
-	for _, c := range ctx {
-		cm := c.(*Map)
-		context := cm.GetOr("context", "")
-		contextStr, _ := context.(string)
-		if strings.HasPrefix(contextStr, P.Cfg.Certification.StatusPrefix) {
-			local.Set(contextStr, Idx(cm, "state"))
-		}
-		conclusion, state := cm.Get("conclusion"), cm.Get("state")
-		ctxName, _ := cm.Get("context").(string)
-		if conclusion == "FAILURE" || conclusion == "TIMED_OUT" ||
-			((state == "FAILURE" || state == "ERROR") && !strings.HasPrefix(ctxName, P.Cfg.Certification.StatusPrefix)) {
-			name := cm.Get("name")
-			if !Truthy(name) {
-				name = cm.Get("context")
-			}
-			failing = append(failing, Str(name))
-		}
-	}
-	machinePrefix := P.Cfg.Labels.MachinePrefix
-	var machines []string
-	var issues []any
-	for _, i := range IdxList(d, "closingIssuesReferences", "nodes") {
-		for _, lab := range IdxList(i, "labels", "nodes") {
-			if name := IdxStr(lab, "name"); strings.HasPrefix(name, machinePrefix) {
-				machines = append(machines, name)
-			}
-		}
-		issues = append(issues, Idx(i, "number"))
-	}
-	var stack any
+	return state.Marshal(struct {
+		Number   int `json:"number"`
+		Position int `json:"position"`
+		Size     int `json:"size"`
+	}{s.Number, s.Position, s.Size})
+}
+
+// triageSortedSet is the sorted distinct items, never nil.
+func triageSortedSet(items []string) []string {
+	out := slices.Clone(items)
+	slices.Sort(out)
+	return append([]string{}, slices.Compact(out)...)
+}
+
+// triageStack looks up the PR's native stack (a boundary to the stack code,
+// which still reports errors by panicking).
+func triageStack(n int) (stack *TriageStack) {
 	if err := Try(func() {
 		if row := stackMembershipRow(n); row != nil {
 			found := stackParse(row, row.Int("number"), n)
-			stack = NewMap("number", found.Number, "position", found.Position, "size", len(found.Members))
+			stack = &TriageStack{Number: found.Number, Position: found.Position, Size: len(found.Members)}
 		}
 	}, "StackError"); err != nil {
-		stack = NewMap("unknown", true)
+		stack = &TriageStack{Unknown: true}
 	}
-	labels := []any{}
-	for _, lab := range IdxList(d, "labels", "nodes") {
-		labels = append(labels, Idx(lab, "name"))
+	return stack
+}
+
+func triageInfo(n int) (*TriageRow, error) {
+	out, err := triageGh("api", "graphql", "-f", "query="+triageQ(), "-F", fmt.Sprintf("n=%d", n))
+	if err != nil {
+		return nil, err
 	}
-	var rollup, queue any
-	if Truthy(roll) {
-		rollup = Idx(roll, "state")
+	var resp struct {
+		Data struct {
+			Repository struct {
+				PullRequest *triagePR `json:"pullRequest"`
+			} `json:"repository"`
+		} `json:"data"`
 	}
-	if Truthy(Idx(d, "mergeQueueEntry")) {
-		queue = Idx(d, "mergeQueueEntry", "state")
+	if err := json.Unmarshal([]byte(out), &resp); err != nil {
+		return nil, fmt.Errorf("PR #%d: %w", n, err)
 	}
-	author, _ := d.Get("author").(*Map)
-	if issues == nil {
-		issues = []any{}
+	d := resp.Data.Repository.PullRequest
+	if d == nil {
+		return nil, fmt.Errorf("PR #%d not found", n)
 	}
-	return NewMap(
-		"n", n,
-		"author", author.Get("login"),
-		"title", eventsSlice(Idx(d, "title"), 60),
-		"draft", Idx(d, "isDraft"),
-		"stack", stack,
-		"merge", Idx(d, "mergeStateStatus"),
-		"mergeable", Idx(d, "mergeable"),
-		"head", lmPrefix(head, 9),
-		"branch", Idx(d, "headRefName"),
-		"unresolved", unresolved,
-		"copilot_on_head", copHead,
-		"copilot_reviews", len(cop),
-		"local", local,
-		"failing", triageSortedSet(failing),
-		"rollup", rollup,
-		"auto", Truthy(Idx(d, "autoMergeRequest")),
-		"queue", queue,
-		"machine", triageSortedSet(machines),
-		"labels", labels,
-		"issues", issues,
-	)
+	row := &TriageRow{
+		N:         n,
+		Title:     lmPrefix(d.Title, 60),
+		Draft:     d.IsDraft,
+		Stack:     triageStack(n),
+		Merge:     d.MergeStateStatus,
+		Mergeable: d.Mergeable,
+		Head:      lmPrefix(d.HeadRefOid, 9),
+		Branch:    d.HeadRefName,
+		Local:     map[string]string{},
+		Auto:      d.AutoMergeRequest != nil,
+		Labels:    []string{},
+		Issues:    []int{},
+	}
+	if d.Author != nil {
+		row.Author = &d.Author.Login
+	}
+	for _, t := range d.ReviewThreads.Nodes {
+		if !t.IsResolved {
+			row.Unresolved++
+		}
+	}
+	for _, r := range d.Reviews.Nodes {
+		if r.Author != nil && strings.Contains(strings.ToLower(r.Author.Login), "copilot") {
+			row.CopilotReviews++
+			row.CopilotOnHead = row.CopilotOnHead || (r.Commit != nil && r.Commit.Oid == d.HeadRefOid)
+		}
+	}
+	prefix := P.Cfg.Certification.StatusPrefix
+	var failing []string
+	if len(d.Commits.Nodes) > 0 {
+		if roll := d.Commits.Nodes[0].Commit.StatusCheckRollup; roll != nil {
+			row.Rollup = &roll.State
+			for _, c := range roll.Contexts.Nodes {
+				certification := strings.HasPrefix(c.Context, prefix)
+				if certification {
+					row.Local[c.Context] = c.State
+				}
+				if c.Conclusion == "FAILURE" || c.Conclusion == "TIMED_OUT" ||
+					((c.State == "FAILURE" || c.State == "ERROR") && !certification) {
+					failing = append(failing, cmp.Or(c.Name, c.Context))
+				}
+			}
+		}
+	}
+	row.Failing = triageSortedSet(failing)
+	var machines []string
+	for _, i := range d.ClosingIssuesReferences.Nodes {
+		for _, lab := range i.Labels.Nodes {
+			if strings.HasPrefix(lab.Name, P.Cfg.Labels.MachinePrefix) {
+				machines = append(machines, lab.Name)
+			}
+		}
+		row.Issues = append(row.Issues, i.Number)
+	}
+	row.Machine = triageSortedSet(machines)
+	for _, lab := range d.Labels.Nodes {
+		row.Labels = append(row.Labels, lab.Name)
+	}
+	if d.MergeQueueEntry != nil {
+		row.Queue = &d.MergeQueueEntry.State
+	}
+	return row, nil
+}
+
+// triageTracked lists the open PRs by tracked authors or with a priority
+// label.
+func triageTracked() ([]int, error) {
+	out, err := triageGh("pr", "list", "--state", "open", "--limit", "100", "--json", "number,author,labels")
+	if err != nil {
+		return nil, err
+	}
+	var prs []struct {
+		Number int          `json:"number"`
+		Author *triageLogin `json:"author"`
+		Labels []triageName `json:"labels"`
+	}
+	if err := json.Unmarshal([]byte(out), &prs); err != nil {
+		return nil, fmt.Errorf("pr list: %w", err)
+	}
+	var nums []int
+	for _, p := range prs {
+		tracked := p.Author != nil && P.Authors[p.Author.Login]
+		for _, lab := range p.Labels {
+			tracked = tracked || lab.Name == P.Cfg.Labels.Priority || lab.Name == P.Cfg.Labels.LandAsap
+		}
+		if tracked {
+			nums = append(nums, p.Number)
+		}
+	}
+	return nums, nil
 }
 
 func triageMain(args []string) int {
+	fail := func(err error) int {
+		fmt.Fprintf(app.Stderr, "pr-coord: %v\n", err)
+		return 1
+	}
 	var nums []int
 	for _, x := range args {
-		nums = append(nums, parseInt(x))
+		n, err := strconv.Atoi(strings.TrimSpace(x))
+		if err != nil {
+			return fail(fmt.Errorf("invalid integer %q", x))
+		}
+		nums = append(nums, n)
 	}
 	if len(nums) == 0 {
-		parsed, err := JSONLoadsString(triageGh("pr", "list", "--state", "open", "--limit", "100", "--json", "number,author,labels"))
-		if err != nil {
-			panic(err)
-		}
-		for _, item := range eventsIter(parsed) {
-			p := item.(*Map)
-			author, _ := p.Get("author").(*Map)
-			login, isStr := author.Get("login").(string)
-			tracked := isStr && P.Authors[login]
-			for _, lab := range asList(p.GetOr("labels", []any{})) {
-				name := Idx(lab, "name")
-				if name == P.Cfg.Labels.Priority || name == P.Cfg.Labels.LandAsap {
-					tracked = true
-				}
-			}
-			if tracked {
-				nums = append(nums, IdxInt(p, "number"))
-			}
+		var err error
+		if nums, err = triageTracked(); err != nil {
+			return fail(err)
 		}
 	}
-	sort.Ints(nums)
+	slices.Sort(nums)
 	for _, n := range nums {
-		fmt.Fprintln(app.Stdout, JSONCompact(triageInfo(n)))
+		row, err := triageInfo(n)
+		if err != nil {
+			return fail(err)
+		}
+		raw, err := state.Marshal(row)
+		if err != nil {
+			return fail(err)
+		}
+		fmt.Fprintln(app.Stdout, string(raw))
 	}
 	return 0
 }

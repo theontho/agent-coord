@@ -351,8 +351,18 @@ func TestIssue35DashboardShowsDraftStackPosition(t *testing.T) {
 		"closingIssuesReferences", NewMap("nodes", []any{}),
 		"commits", NewMap("nodes", []any{NewMap("commit", NewMap("statusCheckRollup", nil))}))
 	body := JSONCompact(NewMap("data", NewMap("repository", NewMap("pullRequest", d))))
-	Patch(t, &triageGh, func(args ...string) string { return body })
-	row := triageInfo(102)
+	Patch(t, &triageGh, func(args ...string) (string, error) { return body, nil })
+	row, err := triageInfo(102)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row.Stack == nil || row.Stack.Number != 42 || row.Stack.Size != 2 {
+		t.Fatalf("%+v", row.Stack)
+	}
+	keys := strings.Join(Must(JSONCompact(row)).(*Map).Keys(), ",")
+	if keys != "n,author,title,draft,stack,merge,mergeable,head,branch,unresolved,copilot_on_head,copilot_reviews,local,failing,rollup,auto,queue,machine,labels,issues" {
+		t.Fatal(keys)
+	}
 	os.WriteFile(filepath.Join(s.project.Data, "triage.jsonl"), []byte(JSONCompact(row)+"\n"), 0o644)
 	os.WriteFile(filepath.Join(s.project.Data, "state.json"),
 		[]byte(JSONCompact(NewMap("prs", []any{NewMap("number", 102, "stage", "todo", "title", "Add user API")}))), 0o644)

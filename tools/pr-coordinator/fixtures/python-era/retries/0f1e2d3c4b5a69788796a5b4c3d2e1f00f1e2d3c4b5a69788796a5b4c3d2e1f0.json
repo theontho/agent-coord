@@ -1,15 +1,9 @@
 {
- "command": "cert",
- "inputs": {
-  "pr": 7,
-  "head": "aaaa",
-  "target": "generic"
- },
- "attempts": [
-  {
-   "at": 1764490000.0,
-   "rc": 1,
-   "log": "/x/logs/retry-cert-0f1e.log"
-  }
+ "test-exit-1": [
+  "/x/logs/retry-cert-0f1e2d3c4b5a.log"
+ ],
+ "configuration-OSError": [
+  "/x/logs/retry-cert-1a2b3c4d5e6f.log",
+  "/x/logs/retry-cert-6f5e4d3c2b1a.log"
  ]
 }

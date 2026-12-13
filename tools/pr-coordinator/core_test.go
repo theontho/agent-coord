@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,9 +16,6 @@ func TestJSONEncodingKeepsKeyOrder(t *testing.T) {
 	if got, want := JSONIndent(NewMap("a", []any{}, "b", NewMap(), "c", []any{1}), 1), "{\n \"a\": [],\n \"b\": {},\n \"c\": [\n  1\n ]\n}"; got != want {
 		t.Fatalf("indent:\n%s\n%s", got, want)
 	}
-	if got := JSONSorted(NewMap("z", 1, "a", NewMap("y", 2, "b", 3))); got != `{"a":{"b":3,"y":2},"z":1}` {
-		t.Fatal(got)
-	}
 	v, err := JSONLoadsString(`{"z": 1, "a": 1.5, "n": null}`)
 	if err != nil {
 		t.Fatal(err)
@@ -31,13 +29,59 @@ func TestJSONEncodingKeepsKeyOrder(t *testing.T) {
 }
 
 func TestRetryFingerprintIsStable(t *testing.T) {
-	a := NewRetry(t.TempDir(), "cert", NewMap("pr", 7, "head", "a", "target", "generic"))
-	b := NewRetry(t.TempDir(), "cert", NewMap("target", "generic", "head", "a", "pr", 7))
-	if a.Key != b.Key || len(a.Key) != 64 {
-		t.Fatal(a.Key, b.Key)
+	a := NewRetry(t.TempDir(), "cert", map[string]any{"pr": 7, "head": "a", "target": "generic"})
+	// sha256 of ["cert",{"head":"a","pr":7,"target":"generic"}]: existing
+	// retry records keep matching.
+	if a.Key != "18374c9333684f5997330966ed18fe4f6ad45f9cef0096f431dacfe19548d5c6" {
+		t.Fatal(a.Key)
 	}
-	if c := NewRetry(t.TempDir(), "cert", NewMap("pr", 8, "head", "a", "target", "generic")); c.Key == a.Key {
+	b := NewRetry(t.TempDir(), "cert", map[string]any{"target": "generic", "head": "a", "pr": 7, "nested": NewMap("z", 1, "a", 2)})
+	c := NewRetry(t.TempDir(), "cert", map[string]any{"target": "generic", "head": "a", "pr": 7, "nested": NewMap("a", 2, "z", 1)})
+	if b.Key != c.Key || b.Key == a.Key {
+		t.Fatal(b.Key, c.Key)
+	}
+	if d := NewRetry(t.TempDir(), "cert", map[string]any{"pr": 8, "head": "a", "target": "generic"}); d.Key == a.Key {
 		t.Fatal("different inputs share a key")
+	}
+}
+
+func TestRetryRefusesTheThirdIdenticalAttempt(t *testing.T) {
+	data := t.TempDir()
+	if err := os.Mkdir(filepath.Join(data, "locks"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r := NewRetry(data, "cert", map[string]any{"pr": 7, "head": "a", "worktree": "/w"})
+	for i := range 2 {
+		if err := r.Check(); err != nil {
+			t.Fatal(err)
+		}
+		log, err := r.Record("exit-1", "failed")
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := os.ReadFile(log)
+		if text := string(raw); !strings.Contains(text, `cert {"head":"a","pr":7}`) || !strings.Contains(text, "exit-1: failed") {
+			t.Fatalf("attempt %d: %s", i, text)
+		}
+	}
+	err := r.Check()
+	var limit *RetryLimitError
+	if !errors.As(err, &limit) || limit.Kind != "exit-1" || len(limit.Logs) != 2 ||
+		!strings.Contains(err.Error(), "cert: third identical attempt refused (exit-1)") {
+		t.Fatal(err)
+	}
+	if logs, err := r.Previous("exit-1"); err != nil || len(logs) != 2 {
+		t.Fatal(logs, err)
+	}
+	if third, _ := r.Record("exit-1", "again"); third != limit.Logs[1] {
+		t.Fatal("a third log was kept", third)
+	}
+	if e := Try(r.MustCheck, "RetryLimit"); e == nil {
+		t.Fatal("MustCheck did not raise RetryLimit")
+	}
+	var record RetryRecord
+	if err := readJSON(r.Path, &record); err != nil || len(record["exit-1"]) != 2 {
+		t.Fatal(record, err)
 	}
 }
 

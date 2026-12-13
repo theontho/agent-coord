@@ -1,23 +1,27 @@
 {
- "next": 3,
  "events": [
   {
-   "id": 1,
-   "at": 1764490000.0,
-   "kind": "check",
-   "text": "main: build failed"
+   "id": "main:5f0c1d2e3a4b5c6d7e8f90a1b2c3d4e5f6a7b8c9:build",
+   "at": "2025-11-30T08:06:40+00:00",
+   "message": "MAIN RED: 'build' failed on main 5f0c1d2e3 — https://github.com/example/gadgets/actions/runs/1"
   },
   {
-   "id": 2,
-   "at": 1764490060.25,
-   "kind": "idle",
-   "text": "MacBook idle 45 min"
+   "id": "idle:worker:3",
+   "at": "2025-11-30T08:07:40+00:00",
+   "message": "IDLE: Worker has had no agent, lease or long run for 45 min"
   }
  ],
  "consumers": {
   "supervisor": {
-   "cursor": 2,
-   "seen": 1764490100.0
+   "cursor": 1,
+   "last_consumed": "2025-11-30T08:07:00+00:00"
   }
+ },
+ "legacy_seen": [
+  "main:sha:already seen"
+ ],
+ "supervisor": {
+  "monitoring_since": "2025-11-30T08:00:00+00:00",
+  "last_heartbeat": "2025-11-30T08:05:00+00:00"
  }
 }

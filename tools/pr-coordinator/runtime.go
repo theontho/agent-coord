@@ -171,6 +171,26 @@ func exitCode(ps *os.ProcessState) int {
 	return ps.ExitCode()
 }
 
+// runCapture runs argv with no input and returns its exit status and
+// output. It fails only when the program cannot start, times out (after
+// timeout, if positive) or ctx ends; a nonzero exit is not an error.
+func runCapture(ctx context.Context, argv []string, timeout time.Duration) (*Proc, error) {
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	var stdout, stderr bytes.Buffer
+	code, err := RunCmd(ctx, app.Runner, &Cmd{Args: argv, Stdout: &stdout, Stderr: &stderr})
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, fmt.Errorf("%s: timed out after %s", commandLine(argv), timeout)
+		}
+		return nil, fmt.Errorf("%s: %w", argv[0], err)
+	}
+	return &Proc{Args: argv, Code: code, Stdout: stdout.String(), Stderr: stderr.String()}, nil
+}
+
 // ---- gh ----
 
 // GhArgv adds --repo to repository-scoped gh commands.
@@ -245,6 +265,33 @@ func AtomicText(path, data string) {
 
 // Save writes json.dumps(data, indent=1) atomically.
 func Save(path string, data any) { AtomicText(path, JSONIndent(data, 1)) }
+
+// saveJSON writes v to path as JSON indented by one space, through a
+// temporary file and rename.
+func saveJSON(path string, v any) error {
+	raw, err := state.Marshal(v)
+	if err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	var b bytes.Buffer
+	if err := json.Indent(&b, raw, "", " "); err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	return writeFileAtomic(path, b.Bytes())
+}
+
+// readJSON decodes the JSON file at path into v; a missing file is
+// reported with fs.ErrNotExist.
+func readJSON(path string, v any) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(data, v); err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	return nil
+}
 
 // Exists is Path.exists() (following symlinks).
 func Exists(path string) bool {
@@ -407,16 +454,6 @@ func statePath() string { return filepath.Join(P.Data, "state.json") }
 
 // loadState reads state.json without its lock (for readers).
 func loadState() (*state.State, error) { return state.Load(statePath()) }
-
-// stateFromMap converts state.json read as a *Map (by code that still
-// uses the dynamic model) into a State.
-func stateFromMap(m *Map) *state.State {
-	s := &state.State{}
-	if m != nil {
-		_ = json.Unmarshal([]byte(JSONCompact(m)), s)
-	}
-	return s
-}
 
 // updateState runs update on state.json under its lock and saves the
 // result unless update fails.

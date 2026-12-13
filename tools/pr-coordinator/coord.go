@@ -168,7 +168,10 @@ func coordMain(argv []string) int {
 	cl.Visit(func(fl *flag.Flag) { f.set[fl.Name] = true })
 	f.set["title"] = f.set["title"] || f.set["pr"]
 	if cmd == "agent" && len(args) == 2 && args[0] == "supervisor" && args[1] == "heartbeat" {
-		eventsHeartbeat(*ownerResume)
+		if err := eventsHeartbeat(*ownerResume); err != nil {
+			fmt.Fprintf(app.Stderr, "pr-coord: %v\n", err)
+			return 1
+		}
 		return 0
 	}
 	if *ownerResume {

@@ -207,15 +207,15 @@ func remoteRtMain(raw []string) int {
 	}
 	prefix := P.Expand(prefixCmd, context)
 	commandLine := append(append([]string{}, prefix...), gate...)
-	retry := NewRetry(P.Data, "rt", NewMap(
-		"head", sha,
-		"host", host,
-		"worktree", wt,
-		"envs", context["envs"],
-		"command_line", ToAny(commandLine),
-		"settings", *rt,
-		"spec", spec,
-	))
+	retry := NewRetry(P.Data, "rt", map[string]any{
+		"head":         sha,
+		"host":         host,
+		"worktree":     wt,
+		"envs":         context["envs"],
+		"command_line": ToAny(commandLine),
+		"settings":     *rt,
+		"spec":         spec,
+	})
 	admitNow := *admitNowFlag
 
 	admitted := func() bool {
@@ -258,7 +258,7 @@ func remoteRtMain(raw []string) int {
 		panic(ValueError("remote_tests.excludes must keep .git"))
 	}
 	provision := P.Expand(rt.Provision, context)
-	retry.Check()
+	retry.MustCheck()
 	step := "prepare"
 	if e := Try(func() {
 		fmt.Fprintf(app.Stderr, "Remote tests: preparing %s:%s at %s\n", host, dest, sha[:min(9, len(sha))])
@@ -271,7 +271,7 @@ func remoteRtMain(raw []string) int {
 			remoteRemote(host, provision, dest, RunOpts{Timeout: 1800, Check: true})
 		}
 	}, retryActionErrors...); e != nil {
-		retry.Failed(step+"-"+retryErrorClass(e), e.Msg)
+		retry.MustRecord(step+"-"+retryErrorClass(e), e.Msg)
 		panic(e)
 	}
 	rid := "rt-" + UUID4Hex()[:12]
@@ -284,11 +284,11 @@ func remoteRtMain(raw []string) int {
 	if e := Try(func() {
 		result = remoteRemote(host, commandLine, dest, RunOpts{Timeout: 5400}).Code
 	}, retryActionErrors...); e != nil {
-		retry.Failed("test-"+retryErrorClass(e), e.Msg)
+		retry.MustRecord("test-"+retryErrorClass(e), e.Msg)
 		panic(e)
 	}
 	if result != 0 {
-		retry.Failed(fmt.Sprintf("test-exit-%d", result), fmt.Sprintf("%s on %s exited %d", rid, host, result))
+		retry.MustRecord(fmt.Sprintf("test-exit-%d", result), fmt.Sprintf("%s on %s exited %d", rid, host, result))
 	}
 	// Keep capacity denial distinguishable from a failed remote command.
 	if admitNow && result == remoteRtNotAdmitted {
@@ -514,15 +514,15 @@ type remoteBlocked struct {
 }
 
 func remoteCertRetry(pr int, target, sha, base, host string) *Retry {
-	return NewRetry(P.Data, "cert", NewMap(
-		"pr", pr,
-		"head", sha,
-		"target", target,
-		"base", base,
-		"host", host,
-		"settings", P.Cfg.Certification,
-		"spec", P.mustHost(host),
-	))
+	return NewRetry(P.Data, "cert", map[string]any{
+		"pr":       pr,
+		"head":     sha,
+		"target":   target,
+		"base":     base,
+		"host":     host,
+		"settings": P.Cfg.Certification,
+		"spec":     P.mustHost(host),
+	})
 }
 
 // remoteBlockedHosts returns the hosts whose retry limit refuses another
@@ -530,7 +530,7 @@ func remoteCertRetry(pr int, target, sha, base, host string) *Retry {
 func remoteBlockedHosts(retries []remoteHostRetry) []remoteBlocked {
 	var blocked []remoteBlocked
 	for _, r := range retries {
-		if e := Try(r.retry.Check, "RetryLimit"); e != nil {
+		if e := Try(r.retry.MustCheck, "RetryLimit"); e != nil {
 			blocked = append(blocked, remoteBlocked{r.host, e})
 		}
 	}
@@ -826,12 +826,12 @@ func remoteCertify(wt string, pr int, target, sha, base string, o RemoteCertifyO
 			} else if kind == "" {
 				kind = fmt.Sprintf("exit-%d", code)
 			}
-			hostRetry.Failed(kind, fmt.Sprintf("%s exited %d; output: %s (byte offset %d)", host, code, logPath, start))
+			hostRetry.MustRecord(kind, fmt.Sprintf("%s exited %d; output: %s (byte offset %d)", host, code, logPath, start))
 		}
 		busyRetries := P.Cfg.Certification.BusyRetries
 		retry = o.Admitted == "" && busy && float64(o.Attempt) < min(1, busyRetries)
 		if retry {
-			if e := Try(hostRetry.Check, "RetryLimit"); e != nil {
+			if e := Try(hostRetry.MustCheck, "RetryLimit"); e != nil {
 				remoteRecord("log", e.Msg)
 				fmt.Fprintln(app.Stderr, e.Msg)
 				retry = false
@@ -1000,12 +1000,12 @@ func remoteCertPrMain(args []string) int {
 	}
 	sortedRunnable := append([]string{}, runnable...)
 	sort.Strings(sortedRunnable)
-	retry := NewRetry(P.Data, "cert-pr", NewMap(
-		"pr", number,
-		"head", sha,
-		"targets", ToAny(sortedRunnable),
-		"settings", P.Cfg.Certification,
-	))
+	retry := NewRetry(P.Data, "cert-pr", map[string]any{
+		"pr":       number,
+		"head":     sha,
+		"targets":  ToAny(sortedRunnable),
+		"settings": P.Cfg.Certification,
+	})
 	var wt string
 	retry.Observe("prepare", func() {
 		remoteCheckCertReview(number, sha, force, false)

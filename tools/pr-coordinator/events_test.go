@@ -126,7 +126,7 @@ func TestEventCutoverKeepsLegacySeenAndKnownChecksAndRetriesFailedOutput(t *test
 	var stderr strings.Builder
 	code := runApp(context.Background(), &App{Stdin: strings.NewReader(""), Stdout: writer, Stderr: &stderr,
 		Environ: c.Env, Runner: c.Runner, Clock: c.Clock, Executable: "pr-coord"}, c.Argv("events", "--wait"))
-	if code == 0 || !strings.Contains(stderr.String(), "broken pipe") {
+	if code != 1 || !strings.Contains(stderr.String(), "broken pipe") {
 		t.Fatalf("exit %d: %s", code, stderr.String())
 	}
 
@@ -422,7 +422,7 @@ func TestIdleEventUsesContinuousReachableObservations(t *testing.T) {
 			for minute := 0; minute < 46; minute++ {
 				now = float64(minute * 60)
 				hostActivityUpdateIdle(s, project, &now)
-				matches = eventsIdleHosts(stateMap(t, s), project, now)
+				matches = eventsIdleHosts(s, project, now)
 				if (len(matches) > 0) != (tc.expected && minute == 45) {
 					t.Fatalf("minute %d: %v", minute, matches)
 				}
@@ -431,7 +431,7 @@ func TestIdleEventUsesContinuousReachableObservations(t *testing.T) {
 				if matches[0].Message != "IDLE: Worker display has had no agent, lease or long run for 45 min" {
 					t.Fatal(matches[0].Message)
 				}
-				if got := eventsIdleHosts(stateMap(t, s), project, now+3600); len(got) != 0 {
+				if got := eventsIdleHosts(s, project, now+3600); len(got) != 0 {
 					t.Fatal(got)
 				}
 			}
@@ -509,12 +509,8 @@ func parseHost(t *testing.T, text string) *state.Host {
 	return h
 }
 
-// stateMap is s as the *Map that code still on the dynamic model reads.
-func stateMap(t *testing.T, s *state.State) *Map {
+// mapState decodes state.json written as a *Map.
+func mapState(t *testing.T, m *Map) *state.State {
 	t.Helper()
-	raw, err := state.Marshal(s)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return Must(string(raw)).(*Map)
+	return parseState(t, JSONCompact(m))
 }

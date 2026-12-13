@@ -1,21 +1,147 @@
 package main
 
-// Persistent, per-project limit on repeating a failed action unchanged
-//. Keys hash json.dumps([command, inputs], sort_keys=True,
-// default=str), so records written by the Python version keep matching.
+// Persistent, per-project limit on repeating a failed action unchanged.
+// An action's key hashes the command and all its inputs; DATA/retries/KEY.json
+// records the logs of its failures by class, and a third attempt is refused
+// once any class has failed twice.
 
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
+// RetryRecord is a retries/KEY.json file: the logs of each failure class
+// (at most two each).
+type RetryRecord map[string][]string
+
+// RetryLimitError refuses a third identical attempt.
+type RetryLimitError struct {
+	Command, Kind string
+	Logs          []string // the two failures' logs
+}
+
+func (e *RetryLimitError) Error() string {
+	return fmt.Sprintf("%s: third identical attempt refused (%s); change the inputs or approach. Previous logs: %s",
+		e.Command, e.Kind, strings.Join(e.Logs, ", "))
+}
+
+// Retry limits unchanged repeats of one action.
+type Retry struct {
+	Data    string
+	Command string
+	Inputs  map[string]any // the inputs named in logs: pr, head, target and host
+	Key     string
+	Path    string
+}
+
+// NewRetry identifies command with inputs; any change to an input is a new
+// action.
+func NewRetry(data, command string, inputs map[string]any) *Retry {
+	sorted := make(map[string]any, len(inputs))
+	kept := map[string]any{}
+	for k, v := range inputs {
+		sorted[k] = sortedValue(v) // values still on the dynamic model hash with sorted keys
+		if k == "pr" || k == "head" || k == "target" || k == "host" {
+			kept[k] = v
+		}
+	}
+	fingerprint, err := marshal([]any{command, sorted})
+	if err != nil {
+		panic(TypeError("cannot encode retry inputs: " + err.Error()))
+	}
+	sum := sha256.Sum256(fingerprint)
+	key := hex.EncodeToString(sum[:])
+	return &Retry{Data: data, Command: command, Inputs: kept, Key: key,
+		Path: filepath.Join(data, "retries", key+".json")}
+}
+
+func (r *Retry) read() (RetryRecord, error) {
+	var record RetryRecord
+	if err := readJSON(r.Path, &record); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	if record == nil {
+		record = RetryRecord{}
+	}
+	return record, nil
+}
+
+// Check refuses (with a *RetryLimitError) a third attempt once any failure
+// class has failed twice.
+func (r *Retry) Check() error {
+	record, err := r.read()
+	if err != nil {
+		return err
+	}
+	for _, kind := range slices.Sorted(maps.Keys(record)) {
+		if logs := record[kind]; len(logs) >= 2 {
+			return &RetryLimitError{Command: r.Command, Kind: kind, Logs: logs[:2]}
+		}
+	}
+	return nil
+}
+
+// Previous returns the logs recorded for a failure class.
+func (r *Retry) Previous(kind string) ([]string, error) {
+	record, err := r.read()
+	if err != nil {
+		return nil, err
+	}
+	return record[kind], nil
+}
+
+// Record records a failure (keeping at most two logs per class) and returns
+// the class's latest log.
+func (r *Retry) Record(kind, detail string) (string, error) {
+	logDir := filepath.Join(r.Data, "logs")
+	for _, dir := range []string{filepath.Dir(r.Path), logDir} {
+		if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+			return "", err
+		}
+	}
+	release, err := lockFile(filepath.Join(r.Data, "locks", "retry-"+r.Key+".lock"), true)
+	if err != nil {
+		return "", err
+	}
+	defer release()
+	record, err := r.read()
+	if err != nil {
+		return "", err
+	}
+	logs := record[kind]
+	if len(logs) < 2 {
+		log := filepath.Join(logDir, fmt.Sprintf("retry-%s-%s.log", r.Command, UUID4Hex()[:12]))
+		inputs, err := marshal(r.Inputs)
+		if err != nil {
+			return "", err
+		}
+		text := fmt.Sprintf("%s %s %s\nInput fingerprint: %s\n%s: %s\n",
+			IsoFormat(app.Clock.Now().UTC()), r.Command, inputs, r.Key, kind, detail)
+		if err := writeFileAtomic(log, []byte(text)); err != nil {
+			return "", err
+		}
+		logs = append(logs, log)
+		record[kind] = logs
+		if err := saveJSON(r.Path, record); err != nil {
+			return "", err
+		}
+	}
+	return logs[len(logs)-1], nil
+}
+
+// ---- adapters for callers still on the panicking error model ----
+
 var retryActionErrors = []string{"OSError", "RuntimeError", "ValueError", "KeyError", "SubprocessError"}
 
-// retryErrorClass is retries.error_class.
+// retryErrorClass names a raised error's failure class.
 func retryErrorClass(e *PyErr) string {
 	if e.Type == "CalledProcessError" {
 		return fmt.Sprintf("exit-%d", e.Code)
@@ -23,106 +149,56 @@ func retryErrorClass(e *PyErr) string {
 	return e.Type
 }
 
-// Retry limits unchanged repeats of one action.
-type Retry struct {
-	Data    string
-	Command string
-	Inputs  *Map
-	Key     string
-	Path    string
-}
-
-// NewRetry is Retry(data, command, **inputs); inputs keep call order.
-func NewRetry(data, command string, inputs *Map) *Retry {
-	fingerprint := JSONSorted([]any{command, inputs})
-	sum := sha256.Sum256([]byte(fingerprint))
-	kept := NewMap()
-	for _, k := range []string{"pr", "head", "target", "host"} {
-		if v, ok := inputs.Lookup(k); ok {
-			kept.Set(k, v)
-		}
+// retryRaise converts err for callers that catch "RetryLimit" and OSError.
+func retryRaise(err error) *PyErr {
+	if lim := (*RetryLimitError)(nil); errors.As(err, &lim) {
+		return &PyErr{Type: "RetryLimit", Msg: err.Error(), Cause: err}
 	}
-	key := hex.EncodeToString(sum[:])
-	return &Retry{Data: data, Command: command, Inputs: kept, Key: key,
-		Path: filepath.Join(data, "retries", key+".json")}
+	return FromOSError(err, "")
 }
 
-func (r *Retry) read() *Map {
-	data, err := os.ReadFile(r.Path)
+// MustCheck is Check raising a RetryLimit.
+func (r *Retry) MustCheck() {
+	if err := r.Check(); err != nil {
+		panic(retryRaise(err))
+	}
+}
+
+// MustPrevious is Previous raising its error.
+func (r *Retry) MustPrevious(kind string) []string {
+	logs, err := r.Previous(kind)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return NewMap()
-		}
-		panic(FromOSError(err, r.Path))
+		panic(retryRaise(err))
 	}
-	v, perr := JSONLoads(data)
-	if perr != nil {
-		panic(perr)
-	}
-	m, _ := v.(*Map)
-	if m == nil {
-		m = NewMap()
-	}
-	return m
+	return logs
 }
 
-// Check refuses a third attempt once any failure class has failed twice.
-func (r *Retry) Check() {
-	failures := r.read()
-	for _, kind := range failures.Keys() {
-		logs := failures.List(kind)
-		if len(logs) >= 2 {
-			names := []string{Str(logs[0]), Str(logs[1])}
-			panic(&PyErr{Type: "RetryLimit", Msg: fmt.Sprintf(
-				"%s: third identical attempt refused (%s); change the inputs or approach. Previous logs: %s",
-				r.Command, kind, strings.Join(names, ", "))})
-		}
+// MustRecord is Record raising its error.
+func (r *Retry) MustRecord(kind, detail string) string {
+	log, err := r.Record(kind, detail)
+	if err != nil {
+		panic(retryRaise(err))
 	}
+	return log
 }
 
-// Previous returns the logs recorded for a failure class.
-func (r *Retry) Previous(kind string) []any { return r.read().List(kind) }
-
-// Failed records a failure (at most two logs per class) and returns the
-// latest log path.
-func (r *Retry) Failed(kind, detail string) string {
-	MkdirMode(filepath.Dir(r.Path), 0o700, false, true)
-	logDir := filepath.Join(r.Data, "logs")
-	MkdirMode(logDir, 0o700, false, true)
-	release := Locked("retry-"+r.Key+".lock", true, r.Data)
-	defer release()
-	failures := r.read()
-	logs, _ := failures.Get(kind).([]any)
-	if len(logs) < 2 {
-		log := filepath.Join(logDir, fmt.Sprintf("retry-%s-%s.log", r.Command, UUID4Hex()[:12]))
-		inputs := JSONSorted(r.Inputs)
-		AtomicText(log, fmt.Sprintf("%s %s %s\nInput fingerprint: %s\n%s: %s\n",
-			IsoFormat(app.Clock.Now().UTC()), r.Command, inputs, r.Key, kind, detail))
-		logs = append(logs, log)
-		failures.Set(kind, logs)
-		Save(r.Path, failures)
-	}
-	return Str(logs[len(logs)-1])
-}
-
-// Observe is the observe(step) context manager: check, run fn, and record
-// action errors (re-raising them).
+// Observe checks, runs fn and records the action errors fn raises (raising
+// them again).
 func (r *Retry) Observe(step string, fn func()) {
-	r.Check()
+	r.MustCheck()
 	defer func() {
 		rec := recover()
 		if rec == nil {
 			return
 		}
-		e := asPyErr(rec)
-		if e.Type != "RetryLimit" {
+		if e := asPyErr(rec); e.Type != "RetryLimit" {
 			for _, c := range retryActionErrors {
 				if e.IsA(c) {
 					kind := retryErrorClass(e)
 					if step != "" {
 						kind = step + "-" + kind
 					}
-					r.Failed(kind, e.Msg)
+					r.MustRecord(kind, e.Msg)
 					break
 				}
 			}

@@ -669,7 +669,8 @@ setInterval(() => {
 // ---- panels ----
 
 func dashboardEventsPanel() string {
-	journal := dashboardLoad(filepath.Join(P.Data, eventsJournal), eventsEmptyJournal())
+	journal := dashboardLoad(filepath.Join(P.Data, eventsJournal),
+		NewMap("events", []any{}, "consumers", NewMap(), "legacy_seen", []any{}))
 	events := dashboardIter(Idx(journal, "events"))
 	consumers := NewMap(eventsDefaultConsumer, NewMap())
 	journalConsumers := IdxMap(journal, "consumers")

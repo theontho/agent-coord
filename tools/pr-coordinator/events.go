@@ -1,39 +1,168 @@
 package main
 
 // Wait for a batch of main failures, queue drops, questions, or idle hosts.
+//
+// event-collect (the producer) appends events to DATA/events_journal.json;
+// `events --wait` (a consumer) prints the events after its cursor and
+// advances the cursor once the output was written.
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"math"
 	"os"
 	"os/signal"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 	"unicode"
+
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
 
 const (
 	eventsJournal         = "events_journal.json"
 	eventsDefaultConsumer = "supervisor"
 	eventsProducerLock    = "event-collect.lock"
+	eventsJournalLock     = "events-journal.lock"
 )
 
 var eventsParkedLabels = map[string]bool{"check-later": true, "research-done": true, "hands-off": true}
 
-// eventItem is an (id, message) pair.
+// Journal is events_journal.json.
+type Journal struct {
+	Events    []Event             `json:"events"`
+	Consumers map[string]Consumer `json:"consumers"`
+	// LegacySeen holds the event IDs seen before the journal existed
+	// (events_seen.json), which are never appended again.
+	LegacySeen []string    `json:"legacy_seen"`
+	Supervisor *Supervisor `json:"supervisor,omitempty"`
+	// CollectionPending asks the next collector to import the legacy seen
+	// IDs (a heartbeat created the journal).
+	CollectionPending bool `json:"collection_pending,omitempty"`
+}
+
+// Event is a journal entry; ID is stable across collections.
+type Event struct {
+	ID      string `json:"id"`
+	At      string `json:"at"`
+	Message string `json:"message"`
+}
+
+// Consumer is a reader's position in the journal.
+type Consumer struct {
+	Cursor       int    `json:"cursor"`
+	LastConsumed string `json:"last_consumed"`
+}
+
+// Supervisor records the supervisor's activity.
+type Supervisor struct {
+	LastHeartbeat   string `json:"last_heartbeat,omitempty"`
+	MonitoringSince string `json:"monitoring_since,omitempty"`
+}
+
+// ActivitySince is the last heartbeat, or when monitoring started.
+func (s *Supervisor) ActivitySince() string {
+	if s == nil {
+		return ""
+	}
+	if s.LastHeartbeat != "" {
+		return s.LastHeartbeat
+	}
+	return s.MonitoringSince
+}
+
+// Seen returns the IDs of the journal's events and legacy seen IDs.
+func (j *Journal) Seen() map[string]bool {
+	seen := make(map[string]bool, len(j.LegacySeen)+len(j.Events))
+	for _, id := range j.LegacySeen {
+		seen[id] = true
+	}
+	for _, e := range j.Events {
+		seen[e.ID] = true
+	}
+	return seen
+}
+
+func (j *Journal) supervisor() *Supervisor {
+	if j.Supervisor == nil {
+		j.Supervisor = &Supervisor{}
+	}
+	return j.Supervisor
+}
+
+// MarshalJSON writes empty lists and objects rather than null.
+func (j Journal) MarshalJSON() ([]byte, error) {
+	type plain Journal
+	p := plain(j)
+	if p.Events == nil {
+		p.Events = []Event{}
+	}
+	if p.Consumers == nil {
+		p.Consumers = map[string]Consumer{}
+	}
+	if p.LegacySeen == nil {
+		p.LegacySeen = []string{}
+	}
+	return state.Marshal(p)
+}
+
+// eventItem is a candidate event: its stable ID and message.
 type eventItem struct{ Key, Message string }
 
-func eventsHere() string { return P.Data }
+func eventsJournalPath() string { return filepath.Join(P.Data, eventsJournal) }
 
-func eventsKnownFile() string { return filepath.Join(P.Data, "events_known.json") }
+// eventsLock takes DATA/locks/NAME; without wait it fails with errLockHeld
+// when another process holds it.
+func eventsLock(name string, wait bool) (func(), error) {
+	return lockFile(filepath.Join(P.Data, "locks", name), wait)
+}
 
-// eventsIgnoredChecks is IGNORED_CHECKS.
+// readJournal reads the journal; a missing file is an empty journal (and
+// exists is false).
+func readJournal() (j *Journal, exists bool, err error) {
+	j = &Journal{}
+	if err := readJSON(eventsJournalPath(), j); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return j, false, nil
+		}
+		return nil, false, err
+	}
+	return j, true, nil
+}
+
+// updateJournal runs update on the journal under its lock and saves it
+// when update reports a change.
+func updateJournal(update func(j *Journal, exists bool) (bool, error)) error {
+	release, err := eventsLock(eventsJournalLock, true)
+	if err != nil {
+		return err
+	}
+	defer release()
+	j, exists, err := readJournal()
+	if err != nil {
+		return err
+	}
+	changed, err := update(j, exists)
+	if err != nil || !changed {
+		return err
+	}
+	return saveJSON(eventsJournalPath(), j)
+}
+
+func eventsTimestamp() string {
+	return IsoFormat(app.Clock.Now().UTC().Truncate(time.Second))
+}
+
+// eventsIgnoredChecks are the check-name prefixes never reported as main
+// failures.
 func eventsIgnoredChecks() []string {
 	if prefixes := P.Cfg.Events.IgnoredCheckPrefixes; prefixes != nil {
 		return prefixes
@@ -41,253 +170,221 @@ func eventsIgnoredChecks() []string {
 	return []string{P.Cfg.Certification.StatusPrefix}
 }
 
-func eventsEmptyJournal() *Map {
-	return NewMap("events", []any{}, "consumers", NewMap(), "legacy_seen", []any{})
-}
-
-// eventsReadJournal reads the journal; only a missing file yields an empty one.
-func eventsReadJournal() *Map {
-	path := filepath.Join(eventsHere(), eventsJournal)
-	data, err := os.ReadFile(path)
+// eventsGh runs gh and returns its output. A failed gh call is reported on
+// standard error and yields ""; only a gh that cannot run is an error.
+func eventsGh(ctx context.Context, args ...string) (string, error) {
+	r, err := runCapture(ctx, GhArgv(args...), 90*time.Second)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return eventsEmptyJournal()
-		}
-		panic(FromOSError(err, path))
+		return "", err
 	}
-	v, perr := JSONLoads(data)
-	if perr != nil {
-		panic(perr)
-	}
-	m, ok := v.(*Map)
-	if !ok {
-		panic(TypeError("journal is not a JSON object"))
-	}
-	return m
-}
-
-func eventsTimestamp() string {
-	return IsoFormat(app.Clock.Now().UTC().Truncate(time.Second))
-}
-
-// eventsGhRun is subprocess.run for events' gh calls (patched by tests).
-var eventsGhRun = Run
-
-func eventsGh(args ...string) string {
-	r := eventsGhRun(GhArgv(args...), RunOpts{Capture: true, Timeout: 90})
 	if r.Code != 0 {
 		fmt.Fprintf(app.Stderr, "events: %s\n", strings.TrimSpace(r.Stderr))
-		return ""
+		return "", nil
 	}
-	return r.Stdout
+	return r.Stdout, nil
 }
 
-// eventsPartition is str.partition.
-func eventsPartition(s, sep string) (string, string) {
-	before, after, _ := strings.Cut(s, sep)
-	return before, after
-}
-
-func eventsMainFailures() []eventItem {
-	sha := strings.TrimSpace(eventsGh("api", fmt.Sprintf("repos/%s/commits/%s", P.Repo, P.Base), "--jq", ".sha"))
-	if sha == "" {
-		return nil
-	}
-	runs := eventsGh("api", fmt.Sprintf("repos/%s/commits/%s/check-runs?per_page=100", P.Repo, sha), "--paginate", "--jq",
-		`.check_runs[] | select(.status=="completed" and (.conclusion=="failure" or .conclusion=="timed_out"))`+
-			` | "\(.name)\t\(.html_url)"`)
-	var events []eventItem
+// eventsKnownChecks are the failing checks already assigned: the
+// configured ones and DATA/events_known.json.
+func eventsKnownChecks() map[string]bool {
 	known := map[string]bool{}
 	for _, k := range P.Cfg.Events.KnownChecks {
-		known[Repr(k)] = true
+		known[k] = true
 	}
-	for _, k := range asList(Load(eventsKnownFile(), []any{})) {
-		known[Repr(k)] = true
+	var listed []string
+	if err := readJSON(filepath.Join(P.Data, "events_known.json"), &listed); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		fmt.Fprintf(app.Stderr, "events: %v\n", err)
 	}
-	ignored := eventsIgnoredChecks()
-	for _, line := range splitLines(runs) {
-		name, url := eventsPartition(line, "\t")
-		skip := known[Repr(name)]
-		for _, prefix := range ignored {
-			if strings.HasPrefix(name, prefix) {
-				skip = true
-			}
-		}
-		if !skip {
-			events = append(events, eventItem{
-				fmt.Sprintf("main:%s:%s", sha, name),
-				fmt.Sprintf("MAIN RED: '%s' failed on main %s — %s", name, lmPrefix(sha, 9), url),
-			})
-		}
+	for _, k := range listed {
+		known[k] = true
 	}
-	return events
+	return known
 }
 
-func eventsQueueRemovals() []eventItem {
+func eventsMainFailures(ctx context.Context) ([]eventItem, error) {
+	out, err := eventsGh(ctx, "api", fmt.Sprintf("repos/%s/commits/%s", P.Repo, P.Base), "--jq", ".sha")
+	sha := strings.TrimSpace(out)
+	if err != nil || sha == "" {
+		return nil, err
+	}
+	runs, err := eventsGh(ctx, "api", fmt.Sprintf("repos/%s/commits/%s/check-runs?per_page=100", P.Repo, sha), "--paginate", "--jq",
+		`.check_runs[] | select(.status=="completed" and (.conclusion=="failure" or .conclusion=="timed_out"))`+
+			` | "\(.name)\t\(.html_url)"`)
+	if err != nil {
+		return nil, err
+	}
+	known := eventsKnownChecks()
+	ignored := eventsIgnoredChecks()
+	var events []eventItem
+	for _, line := range splitLines(runs) {
+		name, url, _ := strings.Cut(line, "\t")
+		if known[name] || slices.ContainsFunc(ignored, func(prefix string) bool { return strings.HasPrefix(name, prefix) }) {
+			continue
+		}
+		events = append(events, eventItem{
+			fmt.Sprintf("main:%s:%s", sha, name),
+			fmt.Sprintf("MAIN RED: '%s' failed on main %s — %s", name, lmPrefix(sha, 9), url),
+		})
+	}
+	return events, nil
+}
+
+// eventsQueueResponse is the part of the merge-queue removals query read.
+type eventsQueueResponse struct {
+	Data struct {
+		Repository struct {
+			PullRequests struct {
+				Nodes []struct {
+					Number        int    `json:"number"`
+					Title         string `json:"title"`
+					TimelineItems struct {
+						Nodes []struct {
+							Reason    string `json:"reason"`
+							CreatedAt string `json:"createdAt"`
+						} `json:"nodes"`
+					} `json:"timelineItems"`
+				} `json:"nodes"`
+			} `json:"pullRequests"`
+		} `json:"repository"`
+	} `json:"data"`
+}
+
+func eventsQueueRemovals(ctx context.Context) ([]eventItem, error) {
 	q := `{repository(owner:"__OWNER__",name:"__REPO__"){pullRequests(states:OPEN,first:60,` +
 		"orderBy:{field:UPDATED_AT,direction:DESC}){nodes{number title timelineItems(last:1," +
 		"itemTypes:[REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{... on RemovedFromMergeQueueEvent{reason createdAt}}}}}}}"
 	q = strings.ReplaceAll(q, "__OWNER__", P.RepoOwner)
 	q = strings.ReplaceAll(q, "__REPO__", P.RepoName)
-	q = strings.ReplaceAll(q, `branch:"main"`, fmt.Sprintf(`branch:"%s"`, P.Base))
-	out := eventsGh("api", "graphql", "-f", "query="+q)
+	out, err := eventsGh(ctx, "api", "graphql", "-f", "query="+q)
+	if err != nil || out == "" {
+		return nil, err
+	}
+	var resp eventsQueueResponse
+	if err := json.Unmarshal([]byte(out), &resp); err != nil {
+		return nil, fmt.Errorf("merge queue removals: %w", err)
+	}
 	var events []eventItem
-	if out == "" {
-		return events
-	}
-	parsed, err := JSONLoadsString(out)
-	if err != nil {
-		panic(err)
-	}
-	for _, pr := range IdxList(parsed, "data", "repository", "pullRequests", "nodes") {
-		for _, ev := range IdxList(pr, "timelineItems", "nodes") {
-			if !Truthy(ev) {
+	for _, pr := range resp.Data.Repository.PullRequests.Nodes {
+		for _, ev := range pr.TimelineItems.Nodes {
+			if ev.Reason == "" || ev.Reason == "manual" || ev.Reason == "merged" {
 				continue
 			}
-			reason := ev.(*Map).Get("reason")
-			if reason == nil || reason == "manual" || reason == "merged" {
-				continue
-			}
-			number := Str(Idx(pr, "number"))
-			created := Str(Idx(ev, "createdAt"))
 			events = append(events, eventItem{
-				fmt.Sprintf("dropped:%s:%s", number, created),
-				fmt.Sprintf("DROPPED: #%s (%s) removed from merge queue: %s at %s",
-					number, eventsSlice(Idx(pr, "title"), 60), Str(Idx(ev, "reason")), created),
+				fmt.Sprintf("dropped:%d:%s", pr.Number, ev.CreatedAt),
+				fmt.Sprintf("DROPPED: #%d (%s) removed from merge queue: %s at %s",
+					pr.Number, lmPrefix(pr.Title, 60), ev.Reason, ev.CreatedAt),
 			})
 		}
 	}
-	return events
+	return events, nil
 }
 
-// eventsSlice is value[:n] for a str (TypeError otherwise).
-func eventsSlice(value any, n int) string {
-	s, ok := value.(string)
-	if !ok {
-		panic(TypeError(fmt.Sprintf("cannot index a %s", typeName(value))))
-	}
-	return lmPrefix(s, n)
-}
-
-// eventsReadQueue is json.loads(path.read_text()) or nil on OSError/ValueError.
-func eventsReadQueue(name string) (any, bool) {
-	data, err := os.ReadFile(filepath.Join(eventsHere(), name))
+func eventsAnswers() ([]eventItem, error) {
+	qs, err := state.LoadQuestions(questionsPath(false))
 	if err != nil {
-		return nil, false
-	}
-	v, perr := JSONLoads(data)
-	if perr != nil {
-		return nil, false
-	}
-	return v, true
-}
-
-// eventsIter iterates a JSON value like a Python for loop.
-func eventsIter(v any) []any {
-	switch x := v.(type) {
-	case []any:
-		return x
-	case *Map:
-		return ToAny(x.Keys())
-	case string:
-		out := []any{}
-		for _, r := range x {
-			out = append(out, string(r))
-		}
-		return out
-	}
-	panic(TypeError(fmt.Sprintf("expected a list, got %s", typeName(v))))
-}
-
-// eventsGet is q.get(key) on a row that must be a dict.
-func eventsGet(q any, key string) any {
-	m, ok := q.(*Map)
-	if !ok {
-		panic(&PyErr{Type: "AttributeError", Msg: "'" + typeName(q) + "' object has no attribute 'get'"})
-	}
-	return m.Get(key)
-}
-
-func eventsAnswers() []eventItem {
-	qs, ok := eventsReadQueue("questions.json")
-	if !ok {
-		return nil
+		return nil, err
 	}
 	var out []eventItem
-	for _, q := range eventsIter(qs) {
-		if !Truthy(eventsGet(q, "answer")) || strings.HasPrefix(Str(Idx(q, "answer")), "(coordinator)") {
+	for _, q := range qs {
+		if q.Answer == "" || strings.HasPrefix(q.Answer, "(coordinator)") {
 			continue
 		}
-		id := Str(Idx(q, "id"))
 		out = append(out, eventItem{
-			fmt.Sprintf("answer:%s:%s", id, Str(eventsGet(q, "answered_at"))),
-			fmt.Sprintf("ANSWER Q%s: %s  (question: %s)", id, Str(Idx(q, "answer")), eventsSlice(Idx(q, "question"), 160)),
+			fmt.Sprintf("answer:%s:%s", q.ID, q.AnsweredAt),
+			fmt.Sprintf("ANSWER Q%s: %s  (question: %s)", q.ID, q.Answer, lmPrefix(q.Question, 160)),
+		})
+	}
+	return out, nil
+}
+
+func eventsAgentQuestions() ([]eventItem, error) {
+	qs, err := state.LoadQuestions(questionsPath(true))
+	if err != nil {
+		return nil, err
+	}
+	var out []eventItem
+	for _, q := range qs {
+		if q.Answer != "" {
+			continue
+		}
+		msg := fmt.Sprintf("AGENT QUESTION from %s about %s: %s", q.Agent, q.PR, q.Question)
+		if q.Default != "" {
+			msg += fmt.Sprintf(" [default: %s]", q.Default)
+		}
+		if q.Blocks != "" {
+			msg += fmt.Sprintf(" [blocks: %s]", q.Blocks)
+		}
+		out = append(out, eventItem{"agentq:" + q.ID.String(), msg})
+	}
+	return out, nil
+}
+
+// eventsReviewEscalations reports open PRs with too many Copilot review
+// rounds (lifecycle.json).
+func eventsReviewEscalations() []eventItem {
+	var snapshot struct {
+		ReviewRounds []lcReviewRound `json:"review_rounds"`
+	}
+	lifecycleLoad("lifecycle.json", &snapshot)
+	var out []eventItem
+	for _, row := range snapshot.ReviewRounds {
+		if row.Merged != nil || row.Rounds < lifecycleModelReviewEscalation {
+			continue
+		}
+		out = append(out, eventItem{
+			fmt.Sprintf("review-rounds:%d", row.PR),
+			fmt.Sprintf("REVIEW ESCALATION: PR #%d has %d Copilot review rounds; check the recurring findings before another push — %s/pull/%d",
+				row.PR, row.Rounds, P.Web, row.PR),
 		})
 	}
 	return out
 }
 
-func eventsAgentQuestions() []eventItem {
-	qs, ok := eventsReadQueue("agent_questions.json")
-	if !ok {
-		return nil
+// eventsLoadState reads state.json for the idle checks; an unreadable file
+// is reported and read as an empty state.
+func eventsLoadState() *state.State {
+	s, err := loadState()
+	if err != nil {
+		fmt.Fprintf(app.Stderr, "events: %v\n", err)
+		return &state.State{}
 	}
-	var out []eventItem
-	for _, q := range eventsIter(qs) {
-		if Truthy(eventsGet(q, "answer")) {
-			continue
-		}
-		msg := fmt.Sprintf("AGENT QUESTION from %s about %s: %s", Str(Idx(q, "agent")), Str(eventsGet(q, "pr")), Str(Idx(q, "question")))
-		if Truthy(eventsGet(q, "default")) {
-			msg += fmt.Sprintf(" [default: %s]", Str(Idx(q, "default")))
-		}
-		if Truthy(eventsGet(q, "blocks")) {
-			msg += fmt.Sprintf(" [blocks: %s]", Str(Idx(q, "blocks")))
-		}
-		out = append(out, eventItem{"agentq:" + Str(Idx(q, "id")), msg})
-	}
-	return out
+	return s
 }
 
-func eventsReachableIdleHosts(state *Map, project *Project, now float64) []string {
-	observed := state.Get("hosts_observed_at")
-	if observed == nil {
+// eventsReachableIdleHosts are the idle-alerting hosts that the latest
+// probe (taken within the probe window) saw reachable and without work.
+func eventsReachableIdleHosts(s *state.State, project *Project, now float64) []string {
+	if s.HostsObservedAt == nil {
 		return nil
 	}
-	o, _ := AsFloat(observed)
-	if d := now - o; !(0 <= d && d <= hostActivityProbeWindow(project)) {
+	if d := now - *s.HostsObservedAt; !(0 <= d && d <= hostActivityProbeWindow(project)) {
 		return nil
 	}
-	busy := hostActivityBusyHosts(stateFromMap(state), project.Cfg.Hosts)
-	hosts := state.Map("hosts")
+	busy := hostActivityBusyHosts(s, project.Cfg.Hosts)
 	var out []string
 	for _, spec := range project.Cfg.Hosts {
-		key := spec.Key
-		obs := hosts.Map(key)
-		if spec.IdleAlert && !busy[key] && obs.Truthy("reachable") && Truthy(obs.GetOr("activity_known", true)) {
-			out = append(out, key)
+		obs := s.Hosts[spec.Key]
+		if spec.IdleAlert && !busy[spec.Key] && obs != nil && obs.Reachable && obs.Activity() {
+			out = append(out, spec.Key)
 		}
 	}
 	return out
 }
 
-func eventsIdleHosts(state *Map, project *Project, now float64) []eventItem {
+func eventsIdleHosts(s *state.State, project *Project, now float64) []eventItem {
 	threshold := float64(project.Cfg.Events.IdleMinutes)
 	var events []eventItem
-	for _, key := range eventsReachableIdleHosts(state, project, now) {
-		observedAt, _ := AsFloat(Idx(state, "hosts_observed_at"))
-		episode := state.Map("host_idle").Map(key)
-		since := episode.Get("since")
-		if since == nil {
+	for _, key := range eventsReachableIdleHosts(s, project, now) {
+		observedAt := *s.HostsObservedAt
+		episode := s.HostIdle[key]
+		if episode == nil || episode.Since == nil {
 			continue
 		}
-		s, _ := AsFloat(since)
-		if observedAt-s >= threshold*60 {
-			minutes := int(math.Floor((observedAt - s) / 60))
-			host := project.HostSpec(key).DisplayName()
+		if idle := observedAt - *episode.Since; idle >= threshold*60 {
 			events = append(events, eventItem{
-				fmt.Sprintf("idle:%s:%s", key, Str(Idx(episode, "id"))),
-				fmt.Sprintf("IDLE: %s has had no agent, lease or long run for %d min", host, minutes),
+				fmt.Sprintf("idle:%s:%s", key, episode.ID),
+				fmt.Sprintf("IDLE: %s has had no agent, lease or long run for %d min",
+					project.HostSpec(key).DisplayName(), int(math.Floor(idle/60))),
 			})
 		}
 	}
@@ -305,15 +402,16 @@ var eventsSignedInLoginCache string
 
 // eventsSignedInLogin caches only a successful lookup so a transient gh
 // failure is retried. It returns "" when unknown.
-func eventsSignedInLogin() string {
+func eventsSignedInLogin(ctx context.Context) string {
 	if eventsSignedInLoginCache != "" {
 		return eventsSignedInLoginCache
 	}
-	var login string
-	if err := Try(func() { login = strings.TrimSpace(eventsGh("api", "user", "--jq", ".login")) }, "OSError", "SubprocessError"); err != nil {
-		fmt.Fprintf(app.Stderr, "events: viewer login: %s\n", err.Msg)
+	out, err := eventsGh(ctx, "api", "user", "--jq", ".login")
+	if err != nil {
+		fmt.Fprintf(app.Stderr, "events: viewer login: %v\n", err)
 		return ""
 	}
+	login := strings.TrimSpace(out)
 	if login == "" || login == "null" || strings.IndexFunc(login, unicode.IsSpace) >= 0 {
 		return ""
 	}
@@ -321,281 +419,257 @@ func eventsSignedInLogin() string {
 	return eventsSignedInLoginCache
 }
 
-// eventsEligibleIssue returns the first eligible open issue number (nil if none).
-func eventsEligibleIssue() any {
+// eventsIssue is a row of `gh issue list --json number,state,labels,author`.
+type eventsIssue struct {
+	Number int    `json:"number"`
+	State  string `json:"state"`
+	Labels []struct {
+		Name string `json:"name"`
+	} `json:"labels"`
+	Author *struct {
+		Login string `json:"login"`
+	} `json:"author"`
+}
+
+// eventsEligibleIssue returns the first open issue an idle host could take
+// (0 if none).
+func eventsEligibleIssue(ctx context.Context) (int, error) {
 	args := []string{"issue", "list", "--repo", P.Repo, "--state", "open", "--limit", "1000", "--json", "number,state,labels,author"}
 	if search := P.Cfg.Events.QueueSearch; search != "" {
 		args = append(args, "--search", search)
 	}
-	out := eventsGh(args...)
-	if out == "" {
-		return nil
+	out, err := eventsGh(ctx, args...)
+	if err != nil || out == "" {
+		return 0, err
+	}
+	var issues []eventsIssue
+	if err := json.Unmarshal([]byte(out), &issues); err != nil {
+		return 0, fmt.Errorf("issue list: %w", err)
 	}
 	machinePrefix := casefold(P.Cfg.Labels.MachinePrefix)
 	creatorOnly := casefold(P.Cfg.Labels.CreatorOnly)
-	parsed, err := JSONLoadsString(out)
-	if err != nil {
-		panic(err)
-	}
-	for _, issue := range eventsIter(parsed) {
-		if Idx(issue, "state") != "OPEN" {
+	for _, issue := range issues {
+		if issue.State != "OPEN" {
 			continue
 		}
 		labels := map[string]bool{}
-		for _, label := range eventsIter(Idx(issue, "labels")) {
-			name, ok := Idx(label, "name").(string)
-			if !ok {
-				panic(&PyErr{Type: "AttributeError", Msg: "object has no attribute 'casefold'"})
-			}
-			labels[casefold(name)] = true
-		}
 		parked := false
-		for l := range labels {
-			if eventsParkedLabels[l] || strings.HasPrefix(l, machinePrefix) {
-				parked = true
-			}
+		for _, label := range issue.Labels {
+			l := casefold(label.Name)
+			labels[l] = true
+			parked = parked || eventsParkedLabels[l] || strings.HasPrefix(l, machinePrefix)
 		}
 		if parked {
 			continue
 		}
 		if creatorOnly != "" && labels[creatorOnly] {
-			viewer := eventsSignedInLogin()
-			author, _ := eventsGet(issue, "author").(*Map)
-			authorLogin, isStr := author.Get("login").(string)
-			if viewer == "" || !isStr || casefold(authorLogin) != viewer {
+			viewer := eventsSignedInLogin(ctx)
+			if viewer == "" || issue.Author == nil || casefold(issue.Author.Login) != viewer {
 				continue
 			}
 		}
-		return Idx(issue, "number")
+		return issue.Number, nil
 	}
-	return nil
+	return 0, nil
 }
 
-func eventsInactiveMinutes(since, at any) int {
-	parse := func(v any) time.Time {
-		s, ok := v.(string)
-		if !ok {
-			panic(TypeError("fromisoformat: argument must be str"))
-		}
-		t, _, ok := ParseISO(s)
-		if !ok {
-			panic(ValueError("Invalid isoformat string: " + strconv.Quote(s)))
-		}
-		return t
-	}
-	return int(math.Floor(parse(at).Sub(parse(since)).Seconds() / 60))
-}
-
-// eventsActivitySince is supervisor.get("last_heartbeat") or
-// supervisor.get("monitoring_since").
-func eventsActivitySince(supervisor *Map) any {
-	if v := supervisor.Get("last_heartbeat"); Truthy(v) {
-		return v
-	}
-	return supervisor.Get("monitoring_since")
-}
-
-func eventsSetDefaultMap(m *Map, key string) *Map {
-	if v, ok := m.Lookup(key); ok {
-		sm, isMap := v.(*Map)
-		if !isMap {
-			panic(TypeError("'" + typeName(v) + "' object does not support item assignment"))
-		}
-		return sm
-	}
-	sm := NewMap()
-	m.Set(key, sm)
-	return sm
-}
-
-func eventsAppend(journal *Map, row *Map) {
-	events, ok := Idx(journal, "events").([]any)
+// eventsInactiveMinutes is the whole minutes from since to at (both ISO
+// timestamps).
+func eventsInactiveMinutes(since, at string) (int, error) {
+	from, _, ok := ParseISO(since)
 	if !ok {
-		panic(&PyErr{Type: "AttributeError", Msg: "object has no attribute 'append'"})
+		return 0, fmt.Errorf("invalid supervisor activity time %s", strconv.Quote(since))
 	}
-	journal.Set("events", append(events, row))
+	to, _, ok := ParseISO(at)
+	if !ok {
+		return 0, fmt.Errorf("invalid time %s", strconv.Quote(at))
+	}
+	return int(math.Floor(to.Sub(from).Seconds() / 60)), nil
 }
 
-func eventsHeartbeat(ownerResume bool) {
-	WithLock("events-journal.lock", true, "", func() {
-		journal := eventsReadJournal()
-		path := filepath.Join(eventsHere(), eventsJournal)
-		if !Exists(path) {
+// eventsHeartbeat records a supervisor heartbeat; with ownerResume a long
+// gap since the previous one becomes an OWNER-RESUME event.
+func eventsHeartbeat(ownerResume bool) error {
+	return updateJournal(func(j *Journal, exists bool) (bool, error) {
+		if !exists {
 			// Let the first collector still import legacy seen IDs.
-			journal.Set("collection_pending", true)
+			j.CollectionPending = true
 		}
-		supervisor := eventsSetDefaultMap(journal, "supervisor")
+		supervisor := j.supervisor()
 		at := eventsTimestamp()
-		since := eventsActivitySince(supervisor)
-		if ownerResume && Truthy(since) {
-			minutes := eventsInactiveMinutes(since, at)
-			limit := P.Cfg.Events.SupervisorIdleMinutes
-			if minutes >= limit {
-				eventsAppend(journal, NewMap(
-					"id", "owner-resume:"+Str(since),
-					"at", at,
-					"message", fmt.Sprintf("OWNER-RESUME: owner prompted the supervisor after %d min without a heartbeat", minutes),
-				))
+		if since := supervisor.ActivitySince(); ownerResume && since != "" {
+			minutes, err := eventsInactiveMinutes(since, at)
+			if err != nil {
+				return false, err
+			}
+			if minutes >= P.Cfg.Events.SupervisorIdleMinutes {
+				j.Events = append(j.Events, Event{
+					ID:      "owner-resume:" + since,
+					At:      at,
+					Message: fmt.Sprintf("OWNER-RESUME: owner prompted the supervisor after %d min without a heartbeat", minutes),
+				})
 			}
 		}
-		supervisor.Set("last_heartbeat", at)
-		Save(path, journal)
+		supervisor.LastHeartbeat = at
+		return true, nil
 	})
 }
 
-func eventsCollect(legacyBaseline bool) {
-	events := append(eventsAnswers(), eventsAgentQuestions()...)
-	lifecycle := Load(filepath.Join(eventsHere(), "lifecycle.json"), NewMap())
-	for _, r := range eventsIter(eventsGetOr(lifecycle, "review_rounds", []any{})) {
-		row := r
-		if Idx(row, "merged") != nil {
-			continue
-		}
-		if rounds, _ := AsFloat(Idx(row, "rounds")); rounds >= lifecycleModelReviewEscalation {
-			pr := Str(Idx(row, "pr"))
-			events = append(events, eventItem{
-				"review-rounds:" + pr,
-				fmt.Sprintf("REVIEW ESCALATION: PR #%s has %s Copilot review rounds; check the recurring findings before another push — %s/pull/%s",
-					pr, Str(Idx(row, "rounds")), P.Web, pr),
-			})
-		}
+// eventsLegacySeen reads events_seen.json, the seen IDs of the journal's
+// predecessor. Without it a legacy baseline treats the current events
+// (other than idle and review alerts) as seen.
+func eventsLegacySeen(events []eventItem, legacyBaseline bool) ([]string, error) {
+	var seen []string
+	err := readJSON(filepath.Join(P.Data, "events_seen.json"), &seen)
+	switch {
+	case err == nil:
+		return seen, nil
+	case !errors.Is(err, fs.ErrNotExist):
+		return nil, err
 	}
-	for _, source := range []func() []eventItem{eventsMainFailures, eventsQueueRemovals} {
-		var found []eventItem
-		if err := Try(func() { found = source() }, "OSError", "ValueError", "KeyError", "TypeError", "SubprocessError"); err != nil {
-			fmt.Fprintf(app.Stderr, "events: %s\n", err.Msg)
+	keys := []string{}
+	if legacyBaseline {
+		for _, e := range events {
+			if !strings.HasPrefix(e.Key, "idle:") && !strings.HasPrefix(e.Key, "review-rounds:") {
+				keys = append(keys, e.Key)
+			}
+		}
+		slices.Sort(keys)
+		keys = slices.Compact(keys)
+	}
+	return keys, nil
+}
+
+// eventsCollect gathers the current events and appends the unseen ones to
+// the journal. A source that fails is reported and skipped.
+func eventsCollect(ctx context.Context, legacyBaseline bool) error {
+	var events []eventItem
+	for _, source := range []func() ([]eventItem, error){eventsAnswers, eventsAgentQuestions} {
+		found, err := source()
+		if err != nil {
+			fmt.Fprintf(app.Stderr, "events: %v\n", err)
 		}
 		events = append(events, found...)
 	}
-	state, _ := Load(filepath.Join(eventsHere(), "state.json"), NewMap()).(*Map)
-	events = append(events, eventsIdleHosts(state, P, UnixNow())...)
-	var since any
-	var at string
-	seen := map[string]bool{}
-	WithLock("events-journal.lock", true, "", func() {
-		path := filepath.Join(eventsHere(), eventsJournal)
-		journal := eventsReadJournal()
-		first := !Exists(path)
-		if !first {
-			first = Truthy(journal.Pop("collection_pending", false))
-		}
-		if first {
-			seenPath := filepath.Join(eventsHere(), "events_seen.json")
-			data, err := os.ReadFile(seenPath)
-			switch {
-			case err == nil:
-				v, perr := JSONLoads(data)
-				if perr != nil {
-					panic(perr)
-				}
-				journal.Set("legacy_seen", v)
-			case errors.Is(err, os.ErrNotExist):
-				legacy := []any{}
-				if legacyBaseline {
-					keys := map[string]bool{}
-					for _, e := range events {
-						if !strings.HasPrefix(e.Key, "idle:") && !strings.HasPrefix(e.Key, "review-rounds:") {
-							keys[e.Key] = true
-						}
-					}
-					sorted := make([]string, 0, len(keys))
-					for k := range keys {
-						sorted = append(sorted, k)
-					}
-					sort.Strings(sorted)
-					legacy = ToAny(sorted)
-				}
-				journal.Set("legacy_seen", legacy)
-			default:
-				panic(FromOSError(err, seenPath))
+	events = append(events, eventsReviewEscalations()...)
+	for _, source := range []func(context.Context) ([]eventItem, error){eventsMainFailures, eventsQueueRemovals} {
+		found, err := source(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
 			}
+			fmt.Fprintf(app.Stderr, "events: %v\n", err)
 		}
-		for _, k := range eventsIter(Idx(journal, "legacy_seen")) {
-			seen[Str(k)] = true
+		events = append(events, found...)
+	}
+	events = append(events, eventsIdleHosts(eventsLoadState(), P, UnixNow())...)
+
+	var since, at string
+	var seen map[string]bool
+	err := updateJournal(func(j *Journal, exists bool) (bool, error) {
+		first := !exists || j.CollectionPending
+		j.CollectionPending = false
+		if first {
+			legacy, err := eventsLegacySeen(events, legacyBaseline)
+			if err != nil {
+				return false, err
+			}
+			j.LegacySeen = legacy
 		}
-		for _, row := range eventsIter(Idx(journal, "events")) {
-			seen[Str(Idx(row, "id"))] = true
-		}
+		seen = j.Seen()
 		at = eventsTimestamp()
 		changed := first
-		supervisor := eventsSetDefaultMap(journal, "supervisor")
-		since = eventsActivitySince(supervisor)
-		if since == nil {
+		supervisor := j.supervisor()
+		since = supervisor.ActivitySince()
+		if since == "" {
 			since = at
-			supervisor.Set("monitoring_since", at)
+			supervisor.MonitoringSince = at
 			changed = true
 		}
 		for _, e := range events {
 			if !seen[e.Key] {
-				eventsAppend(journal, NewMap("id", e.Key, "at", at, "message", e.Message))
+				j.Events = append(j.Events, Event{ID: e.Key, At: at, Message: e.Message})
 				seen[e.Key] = true
 				changed = true
 			}
 		}
-		if changed {
-			Save(path, journal)
-		}
+		return changed, nil
 	})
-	key := "supervisor-idle:" + Str(since)
-	limit := P.Cfg.Events.SupervisorIdleMinutes
-	if !seen[key] && eventsInactiveMinutes(since, at) >= limit {
-		eventsCollectSupervisorIdle(key, since)
+	if err != nil {
+		return err
 	}
+	key := "supervisor-idle:" + since
+	if seen[key] {
+		return nil
+	}
+	minutes, err := eventsInactiveMinutes(since, at)
+	if err != nil || minutes < P.Cfg.Events.SupervisorIdleMinutes {
+		return err
+	}
+	return eventsCollectSupervisorIdle(ctx, key, since)
 }
 
-// eventsGetOr is d.get(key, def) on a value that must be a dict.
-func eventsGetOr(d any, key string, def any) any {
-	m, ok := d.(*Map)
-	if !ok {
-		panic(&PyErr{Type: "AttributeError", Msg: "'" + typeName(d) + "' object has no attribute 'get'"})
-	}
-	return m.GetOr(key, def)
-}
-
-func eventsCollectSupervisorIdle(key string, since any) {
-	idleNow := func() []string {
-		state, _ := Load(filepath.Join(eventsHere(), "state.json"), NewMap()).(*Map)
-		return eventsReachableIdleHosts(state, P, UnixNow())
-	}
+// eventsCollectSupervisorIdle records a SUPERVISOR-IDLE event when hosts
+// are idle and the issue queue has work for them.
+func eventsCollectSupervisorIdle(ctx context.Context, key, since string) error {
+	idleNow := func() []string { return eventsReachableIdleHosts(eventsLoadState(), P, UnixNow()) }
 	if len(idleNow()) == 0 {
-		return
+		return nil
 	}
-	var issue any
-	if err := Try(func() { issue = eventsEligibleIssue() }, "OSError", "ValueError", "KeyError", "TypeError", "SubprocessError"); err != nil {
-		fmt.Fprintf(app.Stderr, "events: issue queue: %s\n", err.Msg)
-		return
+	issue, err := eventsEligibleIssue(ctx)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		fmt.Fprintf(app.Stderr, "events: issue queue: %v\n", err)
+		return nil
 	}
-	if issue == nil {
-		return
+	if issue == 0 {
+		return nil
 	}
-	WithLock("events-journal.lock", true, "", func() {
-		journal := eventsReadJournal()
+	return updateJournal(func(j *Journal, _ bool) (bool, error) {
 		// A heartbeat or host update may have arrived during the GitHub query.
-		if !JSONEqual(eventsActivitySince(IdxMap(journal, "supervisor")), since) {
-			return
+		if j.Supervisor.ActivitySince() != since {
+			return false, nil
 		}
 		hosts := idleNow()
 		if len(hosts) == 0 {
-			return
+			return false, nil
 		}
 		names := make([]string, len(hosts))
 		for i, host := range hosts {
 			names[i] = P.HostSpec(host).DisplayName()
 		}
 		at := eventsTimestamp()
-		minutes := eventsInactiveMinutes(since, at)
-		eventsAppend(journal, NewMap(
-			"id", key,
-			"at", at,
-			"message", fmt.Sprintf("SUPERVISOR-IDLE: no heartbeat for %d min; idle hosts: %s; eligible queue item: #%s",
-				minutes, strings.Join(names, ", "), Str(issue)),
-		))
-		Save(filepath.Join(eventsHere(), eventsJournal), journal)
+		minutes, err := eventsInactiveMinutes(since, at)
+		if err != nil {
+			return false, err
+		}
+		j.Events = append(j.Events, Event{
+			ID: key,
+			At: at,
+			Message: fmt.Sprintf("SUPERVISOR-IDLE: no heartbeat for %d min; idle hosts: %s; eligible queue item: #%d",
+				minutes, strings.Join(names, ", "), issue),
+		})
+		return true, nil
 	})
 }
 
-// eventsSleep is time.sleep (patched by tests).
-var eventsSleep = sleepSeconds
+// eventsSleep waits d unless ctx ends first.
+func eventsSleep(ctx context.Context, d time.Duration) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-app.Clock.After(d):
+		return nil
+	}
+}
+
+// eventsInterruptible returns a context that an interrupt cancels; the
+// commands then exit with status 130.
+func eventsInterruptible() (context.Context, context.CancelFunc) {
+	return signal.NotifyContext(context.Background(), os.Interrupt)
+}
 
 func eventsCollectMain(args []string) int {
 	cl := newCommandLine("event-collect", "", "Collect events independently of waiters.")
@@ -603,12 +677,21 @@ func eventsCollectMain(args []string) int {
 	if _, err := cl.Parse(args); err != nil {
 		return cl.Fail(err)
 	}
-	interval := float64(P.Cfg.Events.Interval)
-	release := Locked(eventsProducerLock, true, "")
+	ctx, stop := eventsInterruptible()
+	defer stop()
+	interval := time.Duration(P.Cfg.Events.Interval) * time.Second
+	release, err := eventsLock(eventsProducerLock, true)
+	if err != nil {
+		fmt.Fprintf(app.Stderr, "event-collect: %v\n", err)
+		return 1
+	}
 	defer release()
 	for {
-		if err := Try(func() { eventsCollect(false) }, "OSError", "ValueError", "KeyError", "TypeError"); err != nil {
-			fmt.Fprintf(app.Stderr, "event-collect: %s\n", err.Msg)
+		if err := eventsCollect(ctx, false); err != nil {
+			if ctx.Err() != nil {
+				return 130
+			}
+			fmt.Fprintf(app.Stderr, "event-collect: %v\n", err)
 			if *once {
 				return 1
 			}
@@ -616,101 +699,109 @@ func eventsCollectMain(args []string) int {
 		if *once {
 			return 0
 		}
-		eventsSleep(interval)
-	}
-}
-
-// eventsPySlice is list[start:] with Python's index clamping.
-func eventsPySlice(list []any, start int) []any {
-	if start < 0 {
-		start += len(list)
-		if start < 0 {
-			start = 0
+		if eventsSleep(ctx, interval) != nil {
+			return 130
 		}
 	}
-	if start > len(list) {
-		return []any{}
-	}
-	return list[start:]
 }
 
-// eventsWrite prints text and flushes; a closed reader raises
-// BrokenPipeError like Python's print.
-func eventsWrite(text string) {
+// eventsWrite writes text to standard output; a reader that has gone is
+// reported as a broken pipe.
+func eventsWrite(text string) error {
 	if _, err := io.WriteString(app.Stdout, text); err != nil {
 		if isBrokenPipe(err) {
-			panic(&PyErr{Type: "BrokenPipeError", Msg: "broken pipe: " + err.Error(), Cause: err})
+			return fmt.Errorf("broken pipe: %w", err)
 		}
-		panic(FromOSError(err, ""))
+		return err
 	}
+	return nil
 }
 
-func eventsDeliver(consumer string, asJSON bool) bool {
-	journal := eventsReadJournal()
-	cursor, _ := AsInt(eventsGetOr(eventsGetOr(Idx(journal, "consumers"), consumer, NewMap()), "cursor", 0))
-	batch := eventsPySlice(IdxList(journal, "events"), cursor)
+// eventsDeliver prints the events after consumer's cursor and advances the
+// cursor; it reports whether there were any.
+func eventsDeliver(consumer string, asJSON bool) (bool, error) {
+	j, _, err := readJournal()
+	if err != nil {
+		return false, err
+	}
+	cursor := min(max(j.Consumers[consumer].Cursor, 0), len(j.Events))
+	batch := j.Events[cursor:]
 	if len(batch) == 0 {
-		return false
+		return false, nil
 	}
 	var body string
 	if asJSON {
-		body = JSONCompact(batch)
+		raw, err := state.Marshal(batch)
+		if err != nil {
+			return false, err
+		}
+		body = string(raw)
 	} else {
 		lines := make([]string, len(batch))
-		for i, row := range batch {
-			lines[i] = Str(Idx(row, "message"))
+		for i, e := range batch {
+			lines[i] = e.Message
 		}
 		body = strings.Join(lines, "\n")
 	}
-	eventsWrite(body + "\n")
-	// A failed output never advances the cursor. The waiter lock keeps reads for
-	// this consumer exclusive even while the producer appends to the journal.
-	WithLock("events-journal.lock", true, "", func() {
-		journal := eventsReadJournal()
-		IdxMap(journal, "consumers").Set(consumer, NewMap(
-			"cursor", cursor+len(batch),
-			"last_consumed", eventsTimestamp(),
-		))
-		Save(filepath.Join(eventsHere(), eventsJournal), journal)
+	if err := eventsWrite(body + "\n"); err != nil {
+		// A failed output never advances the cursor.
+		return false, err
+	}
+	// The waiter lock keeps reads for this consumer exclusive even while the
+	// producer appends to the journal.
+	err = updateJournal(func(j *Journal, _ bool) (bool, error) {
+		if j.Consumers == nil {
+			j.Consumers = map[string]Consumer{}
+		}
+		j.Consumers[consumer] = Consumer{Cursor: cursor + len(batch), LastConsumed: eventsTimestamp()}
+		return true, nil
 	})
-	return true
+	return true, err
 }
 
-func eventsWaitForEvents(consumer string, asJSON bool, interval float64, legacyBaseline bool) {
+// eventsWaitForEvents blocks until the journal has events for consumer and
+// prints them. While no collector service runs it collects every interval
+// itself.
+func eventsWaitForEvents(ctx context.Context, consumer string, asJSON bool, interval time.Duration, legacyBaseline bool) error {
 	var pollAt time.Time
 	var previous os.FileInfo
 	announced := false
-	path := filepath.Join(eventsHere(), eventsJournal)
+	path := eventsJournalPath()
 	for {
 		if fi, err := os.Stat(path); err == nil {
 			if previous == nil || !os.SameFile(previous, fi) || !previous.ModTime().Equal(fi.ModTime()) {
-				if eventsDeliver(consumer, asJSON) {
-					return
+				delivered, err := eventsDeliver(consumer, asJSON)
+				if err != nil || delivered {
+					return err
 				}
 				previous = fi
 			}
-		} else if !errors.Is(err, os.ErrNotExist) {
-			panic(FromOSError(err, path))
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return err
 		}
 		if !app.Clock.Now().Before(pollAt) {
-			collected := false
-			err := Try(func() {
-				release := Locked(eventsProducerLock, false, "")
-				defer release()
+			release, err := eventsLock(eventsProducerLock, false)
+			switch {
+			case err == nil:
 				if !announced && !legacyBaseline {
 					fmt.Fprintln(app.Stderr, "events: no collector is running; collecting while waiting")
 					announced = true
 				}
-				eventsCollect(legacyBaseline)
-				collected = true
-			}, "BlockingIOError")
-			// BlockingIOError: the run service (or another legacy waiter) owns detection.
-			if err == nil && collected {
-				pollAt = app.Clock.Now().Add(time.Duration(interval * float64(time.Second)))
+				err = eventsCollect(ctx, legacyBaseline)
+				release()
+				if err != nil {
+					return err
+				}
+				pollAt = app.Clock.Now().Add(interval)
 				continue
+			case !errors.Is(err, errLockHeld):
+				return err
 			}
+			// The collector service (or another legacy waiter) owns detection.
 		}
-		eventsSleep(1)
+		if err := eventsSleep(ctx, time.Second); err != nil {
+			return err
+		}
 	}
 }
 
@@ -723,16 +814,12 @@ func eventsMain(args []string) int {
 	if err == nil {
 		err = wantArgs(rest, 0, 1, "[INTERVAL]")
 	}
-	var interval float64
+	interval := P.Cfg.Events.Interval
 	if err == nil && len(rest) == 1 {
-		var n int
-		n, err = positionalInt("interval", rest[0])
-		interval = float64(n)
+		interval, err = positionalInt("interval", rest[0])
 		if err == nil && *wait {
 			err = usagef("interval is for legacy polling, not --wait")
 		}
-	} else if err == nil {
-		interval = float64(P.Cfg.Events.Interval)
 	}
 	if err == nil && (len([]rune(*consumer)) > 64 || !slugRe.MatchString(*consumer)) {
 		err = usagef("consumer must be a slug of at most 64 characters")
@@ -743,15 +830,28 @@ func eventsMain(args []string) int {
 	if err != nil {
 		return cl.Fail(err)
 	}
-	var release func()
-	if err := Try(func() { release = Locked(fmt.Sprintf("events-wait-%s.lock", *consumer), false, "") }, "BlockingIOError"); err != nil {
+	release, err := eventsLock(fmt.Sprintf("events-wait-%s.lock", *consumer), false)
+	if errors.Is(err, errLockHeld) {
 		fmt.Fprintf(app.Stderr, "events: consumer %s already has a waiter\n", strconv.Quote(*consumer))
 		return 1
 	}
+	if err != nil {
+		fmt.Fprintf(app.Stderr, "pr-coord: %v\n", err)
+		return 1
+	}
 	defer release()
-	// Let a closed reader surface as EPIPE (BrokenPipeError) instead of SIGPIPE.
+	// Let a closed reader surface as EPIPE instead of killing the process.
 	signal.Ignore(syscall.SIGPIPE)
-	eventsWaitForEvents(*consumer, *asJSON, interval, !*wait)
+	ctx, stop := eventsInterruptible()
+	defer stop()
+	err = eventsWaitForEvents(ctx, *consumer, *asJSON, time.Duration(interval)*time.Second, !*wait)
+	switch {
+	case ctx.Err() != nil:
+		return 130
+	case err != nil:
+		fmt.Fprintf(app.Stderr, "pr-coord: %v\n", err)
+		return 1
+	}
 	return 0
 }
 
