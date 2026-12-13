@@ -56,8 +56,8 @@ also counts CPU time from reaped children.
 ## Automatic RAM ceilings (Linux)
 
 Ordinary tests, lint, builds, browser runs and dev servers need no lease.
-Start agents through the [skill-dump launchers](../cli-launchers/README.md).
-Their scopes share `agents.slice`: reclaim starts at 75% of physical RAM,
+Agents started inside `agents.slice` (for example with
+`systemd-run --user --scope --slice=agents.slice`) share it: reclaim starts at 75% of physical RAM,
 with a hard cap at 80%, up to 2 GiB of swap, and 4,096 tasks (including
 threads). Lease scopes remain separate and keep their own caps.
 
