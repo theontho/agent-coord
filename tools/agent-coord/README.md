@@ -97,6 +97,88 @@ Check with `agent-coord agent -- sh -c 'cat /proc/self/cgroup'` (it shows
 `.../agents.slice/agent-sh-PID.scope`), and with `systemd-cgtop --user`. A
 CLI started any other way runs outside the ceiling and the command guard.
 
+### Adopting an agent that is already running
+
+Agents started any other way (by hand, by an account wrapper that doesn't
+call `agent-coord agent`, or before the wrapper was set up) can move
+themselves in:
+
+```sh
+agent-coord agent --adopt [--pid PID] [--name NAME] [--as AGENT] [--quiet] [--strict]
+agent-coord agent --status [--pid PID] [--json]
+```
+
+`--adopt` picks the agent among the caller's ancestors: the nearest one that
+is not a shell or a wrapper (`sh`, `bash`, `zsh`, `fish`, `env`, `timeout`,
+`nice`, `ionice`, `nohup`, `stdbuf`, `setsid`, `mise`, `agent-coord`, ...).
+It stops at `tmux`, `screen`, `zellij`, `sshd`, `sudo`, `su`, `systemd` and a
+shell that leads its session (an interactive shell, not an agent), and then
+moves nothing. `--pid` names the process instead. It prints its choice.
+
+It asks the user manager for a transient scope `agent-NAME-PID.scope` in
+`agents.slice` holding that process and every descendant in the same cgroup
+(`StartTransientUnit` with `PIDs`, as `systemd-run --scope` does, through
+`busctl --user`, or `gdbus` when busctl is missing), with the properties
+`agent-coord agent` gives its scopes (`ManagedOOMPreference=avoid` where
+systemd takes it, collected when empty). Descendants in a lease scope or a
+unit of their own stay where they are; children forked later start in the
+new scope. It then reads `/proc/PID/cgroup` to confirm the move. NAME
+defaults to the process's name; PID is the CLI's, which the command memory
+guard never kills. It takes about 30 ms.
+
+Adopting never disturbs the agent. Nothing is moved when the agent already
+runs in `agents.slice` or a lease scope, so repeating it is harmless. When it
+can't move it (macOS, Windows, no user manager or cgroup v2, systemd refuses,
+no agent among the ancestors) it prints one line on stderr and exits 0;
+`--strict` exits 1 instead. `--quiet` prints nothing on success and each
+failure reason once. It also records the agent (named by `--as`, default
+`$AGENT_COORD_AS` or the worktree's folder) and its CLI's PID with the
+service, so `agent-coord agents` lists it; older services record the agent
+without the PID.
+
+`--status` checks the same process: exit 0 in `agents.slice` or a lease
+scope, 1 outside, 2 where there is no `agents.slice` (not Linux, or no cgroup
+v2). `--json` prints `{"supported", "in_slice", "pid", "name", "cgroup"}`.
+
+Run it once at session start. For Claude Code, a `SessionStart` hook in
+`~/.claude/settings.json` (hooks run as children of the CLI, so the default
+choice finds it; the hook's stdout becomes context, hence `--quiet`):
+
+```json
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          { "type": "command", "command": "agent-coord agent --adopt --quiet || true", "timeout": 5 }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Codex (0.171 and later) reads the same shape from `~/.codex/hooks.json` and
+asks once to trust a new hook:
+
+```json
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          { "type": "command", "command": "agent-coord agent --adopt --quiet || true", "timeout": 5 }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Merge either into the existing `hooks` object rather than replacing it. Other
+CLIs can run `agent-coord agent --status || agent-coord agent --adopt` as
+their first command (`agents.md` asks agents to).
+
 The service also samples each CLI child's process tree and each orphaned
 process group in the scope about every five seconds. If their summed RSS
 exceeds 20% of host RAM, it sends TERM, then KILL to survivors on the next
@@ -160,7 +242,7 @@ user@UID.service
   keep more. Keep the host's total protection well under RAM: the kernel warns
   that overcommitted protection "may lead to constant OOMs". Change the
   agents' value with `systemctl --user edit agents.slice`.
-- **systemd-oomd.** Agent scopes started by `agent-coord agent` have
+- **systemd-oomd.** Agent scopes started (or adopted) by `agent-coord agent` have
   `ManagedOOMPreference=avoid` (the `user.oomd_avoid` xattr; systemd 248 and
   later, with xattr support), so where systemd-oomd watches the user manager
   (Fedora sets `ManagedOOMMemoryPressure=kill` on `user@.service`; Arch and

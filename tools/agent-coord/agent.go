@@ -19,6 +19,7 @@ import (
 )
 
 const agentHelp = `usage: agent-coord agent [--name NAME] -- CMD [ARG ...]
+       agent-coord agent --adopt|--status [--pid PID] [--name NAME]
 
 Run an agent CLI (claude, codex, copilot, gemini, pi, ...) in its own scope in
 agents.slice, the Linux slice with the shared RAM ceiling for agent sessions,
@@ -29,6 +30,9 @@ Nothing is placed when the process already runs in agents.slice (or in a lease
 scope). Without a systemd user manager and cgroup v2 (macOS, Windows,
 containers), or when systemd refuses to place it, CMD runs directly after one
 warning (once per reason until the runtime directory is cleared).
+
+An agent that is already running can move itself there with --adopt
+("agent-coord agent --adopt --help").
 `
 
 // Hooks replaced in tests.
@@ -41,6 +45,9 @@ var (
 
 // cmdAgent is "agent-coord agent": it returns only when it cannot start CMD.
 func cmdAgent(argv []string) int {
+	if isAdoptCall(argv) {
+		return cmdAgentAdopt(argv)
+	}
 	name, command, err := parseAgentArgs(argv)
 	if errors.Is(err, errHelp) {
 		fmt.Fprint(stdout, agentHelp)
@@ -142,31 +149,18 @@ func agentPlacement(unit string) ([]string, string) {
 	if _, err := os.Stat(filepath.Join(CgroupRoot, "cgroup.controllers")); err != nil {
 		return nil, "no cgroup v2 hierarchy at " + CgroupRoot
 	}
-	group := ""
-	if data, err := os.ReadFile(agentCgroupFile); err == nil {
-		for _, line := range strings.Split(string(data), "\n") {
-			if strings.HasPrefix(line, "0::") {
-				group = line[3:]
-			}
-		}
-	}
+	group := cgroupV2Path(agentCgroupFile)
 	if group == "" {
 		return nil, "this process has no cgroup v2 path"
 	}
-	for _, part := range strings.Split(group, "/") {
-		if part == "agents.slice" || strings.HasPrefix(part, ScopePrefix) && strings.HasSuffix(part, ".scope") {
-			return nil, "" // already in agents.slice, or capped by a lease scope
-		}
+	if agentPlaced(group) {
+		return nil, "" // already in agents.slice, or capped by a lease scope
 	}
 	if _, err := agentLookPath("systemd-run"); err != nil {
 		return nil, "systemd-run not found"
 	}
-	runtimeDir := os.Getenv("XDG_RUNTIME_DIR")
-	if runtimeDir == "" {
-		runtimeDir = "/run/user/" + strconv.Itoa(os.Getuid())
-	}
-	if _, err := os.Stat(filepath.Join(runtimeDir, "bus")); err != nil {
-		return nil, "no systemd user manager (no " + filepath.Join(runtimeDir, "bus") + ")"
+	if _, err := agentUserBus(); err != nil {
+		return nil, err.Error()
 	}
 	base := []string{"systemd-run", "--user", "--scope", "--quiet", "--collect"}
 	// Some managers reach the bus but cannot move a process out of a login
@@ -185,6 +179,45 @@ func agentPlacement(unit string) ([]string, string) {
 		}
 	}
 	return concat(base, extra, []string{"--slice=agents.slice", "--unit=" + unit, "--"}), ""
+}
+
+// cgroupV2Path is the cgroup v2 path ("0::" line) in a /proc/PID/cgroup
+// file, or "" when it has none or cannot be read.
+func cgroupV2Path(file string) string {
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.HasPrefix(line, "0::") {
+			return line[3:]
+		}
+	}
+	return ""
+}
+
+// agentPlaced tells whether a cgroup path is in agents.slice or in a lease
+// scope (which has its own caps).
+func agentPlaced(group string) bool {
+	for _, part := range strings.Split(group, "/") {
+		if part == "agents.slice" || strings.HasPrefix(part, ScopePrefix) && strings.HasSuffix(part, ".scope") {
+			return true
+		}
+	}
+	return false
+}
+
+// agentUserBus is the systemd user manager's bus socket, or why there is none.
+func agentUserBus() (string, error) {
+	runtimeDir := os.Getenv("XDG_RUNTIME_DIR")
+	if runtimeDir == "" {
+		runtimeDir = "/run/user/" + strconv.Itoa(os.Getuid())
+	}
+	bus := filepath.Join(runtimeDir, "bus")
+	if _, err := os.Stat(bus); err != nil {
+		return "", errors.New("no systemd user manager (no " + bus + ")")
+	}
+	return bus, nil
 }
 
 func concat(parts ...[]string) []string {

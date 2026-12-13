@@ -193,6 +193,14 @@ AGENT SESSIONS (Linux RAM ceiling)
       copilot, gemini, pi and the like. Nothing is placed when already in
       agents.slice; without systemd and cgroup v2 (macOS, Windows,
       containers) CMD just runs, after one warning.
+  agent-coord agent --adopt [--pid PID] [--name NAME] [--quiet] [--strict]
+      Move an agent CLI that is already running (by default the nearest
+      ancestor that is not a shell or wrapper) and its process tree into
+      agents.slice. Never fails the caller: it says why in one line and exits
+      0 (--strict: 1). For session-start hooks.
+  agent-coord agent --status [--pid PID] [--json]
+      Exit 0 if the agent runs in agents.slice (or a lease scope), 1 if not,
+      2 where there is none.
 
 MESSAGES
   agent-coord send --to AGENT|all TEXT
@@ -1329,7 +1337,11 @@ func cmdAgents(_ *Args) error {
 	for _, item := range agents {
 		x, _ := item.(map[string]any)
 		ago := (nowFn() - numOr(x, "last_seen", 0)) / 60
-		out("  %-32s seen %5.0f min ago  %s", str(x["name"]), ago, str(x["cwd"]))
+		cli := ""
+		if pid := numOr(x, "pid", 0); pid > 0 {
+			cli = fmt.Sprintf("  (%s, pid %.0f)", str(x["cli"]), pid)
+		}
+		out("  %-32s seen %5.0f min ago  %s%s", str(x["name"]), ago, str(x["cwd"]), cli)
 	}
 	return nil
 }

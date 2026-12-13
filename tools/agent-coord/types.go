@@ -166,6 +166,8 @@ type Watcher struct {
 type AgentSeen struct {
 	LastSeen float64 `json:"last_seen"`
 	Cwd      string  `json:"cwd,omitempty"`
+	PID      int     `json:"pid,omitempty"` // its CLI's process, from "agent --adopt"
+	CLI      string  `json:"cli,omitempty"` // that CLI's name
 }
 
 // State is everything the service keeps: state.json, plus messages.jsonl
