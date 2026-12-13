@@ -338,11 +338,6 @@ func archiveWrites(cmd []string, cwd string, mounts []string) []string {
 	return found
 }
 
-func systemdLimits(cores float64, mem int64) []string {
-	return []string{"-p", cpuQuota(cores), "-p", fmt.Sprintf("MemoryMax=%d", mem),
-		"-p", "MemorySwapMax=0"}
-}
-
 func stdio(f *os.File, def *os.File) *os.File {
 	if f == nil {
 		return def

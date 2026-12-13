@@ -8,4 +8,5 @@ package main
 func hasScopes() bool                              { return false }
 func resizeScope(scope string, cores float64) bool { return false }
 func scopeExists(pid int, scope string) bool       { return false }
+func setUnitProperty(unit, assignment string) bool { return false }
 func processCwd(pid int) string                    { return "" }

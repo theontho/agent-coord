@@ -89,9 +89,10 @@ func parseUnitPID(out string, pattern *regexp.Regexp) int {
 	return pid
 }
 
-// limited runs cmd at low priority; on Linux in a systemd scope named unit
-// (so the service can measure it) capped at cores and mem.
-func limited(cmd []string, cores float64, mem int64, unit string) []string {
+// limited runs cmd at low priority; on Linux in a systemd scope named
+// opts.Unit in slice opts.Slice (so the service can measure it) capped at
+// cores and mem.
+func limited(cmd []string, cores float64, mem int64, opts SpawnOptions) []string {
 	low := lowPriority(cmd)
 	if darwin {
 		return low
@@ -101,10 +102,13 @@ func limited(cmd []string, cores float64, mem int64, unit string) []string {
 		return low
 	}
 	out := []string{"systemd-run", "--user", "--scope", "--quiet", "--collect"}
-	if unit != "" {
-		out = append(out, "--unit="+unit)
+	if opts.Unit != "" {
+		out = append(out, "--unit="+opts.Unit)
 	}
-	out = append(out, systemdLimits(cores, mem)...)
+	if opts.Slice != "" {
+		out = append(out, "--slice="+opts.Slice)
+	}
+	out = append(out, systemdLimits(cores, mem, limitOptions{scope: true, idle: opts.Idle})...)
 	return append(append(out, "--"), low...)
 }
 
@@ -112,7 +116,7 @@ func limited(cmd []string, cores float64, mem int64, unit string) []string {
 func spawnLimited(cmd []string, cores float64, mem int64, env []string, opts SpawnOptions) (*os.Process, func(), error) {
 	argv := lowPriority(cmd)
 	if !opts.NoScope {
-		argv = limited(cmd, cores, mem, opts.Unit)
+		argv = limited(cmd, cores, mem, opts)
 	}
 	c := exec.Command(argv[0], argv[1:]...)
 	c.Env = env

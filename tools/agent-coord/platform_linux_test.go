@@ -269,7 +269,7 @@ func TestSystemdPIDParsing(t *testing.T) {
 
 func TestLimitedFallsBackWithoutAUserBus(t *testing.T) {
 	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
-	got := limited([]string{"true"}, 2, GiB, "u")
+	got := limited([]string{"true"}, 2, GiB, SpawnOptions{Unit: "u"})
 	if strings.Join(got, " ") != "nice -n 19 ionice -c 3 true" {
 		t.Fatal(got)
 	}

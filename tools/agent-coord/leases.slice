@@ -1,0 +1,8 @@
+[Unit]
+Description=agent-coord leases (one slice per project below)
+
+[Slice]
+# Under contention, agent CLIs in agents.slice (weight 100) come first; idle
+# cores still go to leases. The service sets lease_cpu_weight from its
+# config at runtime.
+CPUWeight=20

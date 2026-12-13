@@ -169,6 +169,10 @@ type Coordinator struct {
 	resizes      map[string]*resizeEntry
 	resizeJobs   []resizeJob
 	resizeWake   chan struct{}
+	setProperty  func(unit, assignment string) bool
+	sliceSet     map[string]string  // slice -> the assignment last set
+	sliceFailed  map[string]float64 // slice -> when setting it last failed
+	sliceBusy    bool
 
 	// Test hooks: when set and they answer ok, they replace the method.
 	hooks struct {
@@ -212,6 +216,7 @@ func newCoordinator(stateFile string, o Options) *Coordinator {
 		resize: o.Resize, resizeAsync: o.ResizeAsync, resizes: map[string]*resizeEntry{},
 		resizeWake: make(chan struct{}, 1),
 	}
+	c.setProperty, c.sliceSet, c.sliceFailed = o.SetProperty, map[string]string{}, map[string]float64{}
 	if c.resize == nil {
 		c.resize = func(string, float64) bool { return false } // no scope can be resized
 	}

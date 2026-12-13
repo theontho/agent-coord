@@ -465,6 +465,7 @@ func (c *Coordinator) Tick() {
 	// Smoothed over ~10 s: a moment's burst shouldn't hold the line.
 	c.busy += BusySmoothing * (sample.Busy - c.busy)
 	c.reloadConfig()
+	c.syncSlices()
 	changed := c.prune()
 	if sampleExclusive {
 		c.exclusiveSampleAt = stamp

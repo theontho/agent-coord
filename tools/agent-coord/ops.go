@@ -171,6 +171,13 @@ func (c *Coordinator) opAcquire(req map[string]any, agent string) reply {
 		lease.Client = int(v)
 	}
 	running := truthy(req["running"])
+	if truthy(req["scoped"]) && !running {
+		// The client runs the command in a scope in this slice (Linux).
+		lease.Slice, lease.CPUWeight = projectSlice(c.project(lease)), "100"
+		if truthy(req["idle"]) {
+			lease.CPUWeight = "idle"
+		}
+	}
 	if truthy(req["resizable"]) && !running {
 		// The client runs the command in a scope of this name; the service
 		// resizes only scopes it named, by that exact name.
@@ -397,6 +404,9 @@ func (c *Coordinator) ticket(id string) reply {
 		}
 		if b := c.leasePorts(x.ID); b != nil {
 			out["port_base"], out["ports"] = b.Base, b.Count
+		}
+		if x.Slice != "" {
+			out["slice"] = x.Slice
 		}
 		return out
 	}
@@ -758,6 +768,9 @@ func (c *Coordinator) opStatus(_ map[string]any, _ string) reply {
 	for _, x := range c.State.Leases {
 		m := toMap(x)
 		m["project"] = c.project(x)
+		if x.Slice != "" {
+			m["slice_weight"] = sliceWeight(c.weight(c.project(x)))
+		}
 		if names := holdingBack[x.ID]; len(names) > 0 {
 			m["holding_back"] = names
 		}

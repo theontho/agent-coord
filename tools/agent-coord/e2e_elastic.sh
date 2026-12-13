@@ -9,7 +9,9 @@
 #   - the job's scope has the CPUQuota of its grant (2 cores),
 #   - the service shrinks the idle lease to its MIN: the scope's CPUQuota and
 #     the job's COMPUTE_LEASE_FILE both change to 1 core,
-#   - history records a `resized` event.
+#   - history records a `resized` event,
+#   - the scope sits in leases.slice/leases-PROJECT.slice with memory.oom.group
+#     1 and memory.high at 90% of --mem.
 #
 # Needs a systemd user session (systemctl --user works, XDG_RUNTIME_DIR/bus
 # exists), go, jq and at least 3 CPUs (so the lease starts above its MIN).
@@ -123,6 +125,14 @@ wait_for 30 "scope $scope" scope_active
 [[ $(quota) == 2s ]] || die "scope $scope CPUQuota is $(quota), want 2s (2 cores)"
 [[ $(lease_cores) == 2 ]] || die "lease file says $(lease_cores) cores, want 2"
 log "scope $scope has CPUQuota 2 cores; lease file $lease_file says 2"
+
+cgroup=$(systemctl --user show -p ControlGroup --value "$scope")
+[[ $cgroup == */leases.slice/leases-*.slice/"$scope" ]] || die "scope is in $cgroup, not leases.slice/leases-PROJECT.slice"
+dir=/sys/fs/cgroup$cgroup
+[[ $(cat "$dir/memory.oom.group") == 1 ]] || die "memory.oom.group is $(cat "$dir/memory.oom.group"), want 1"
+high=$(systemctl --user show -p MemoryHigh --value "$scope")
+[[ $high == 483183819 ]] || die "MemoryHigh is $high, want 483183819 (90% of 512M)"
+log "scope cgroup $cgroup: memory.oom.group 1, memory.high 90% of --mem"
 
 log "waiting for the idle shrink to 1 core (warmup 60 s + idle 5 s)"
 shrunk() { [[ $(quota) == 1s && $(lease_cores) == 1 ]]; }
