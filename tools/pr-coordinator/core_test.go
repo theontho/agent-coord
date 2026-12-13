@@ -1,53 +1,43 @@
 package main
 
 import (
-	"math"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
 
-func TestPythonJSONEncoding(t *testing.T) {
-	m := NewMap("b", 1, "a", []any{1.0, 0.1, 1e16, 1e-5, 123456789.125, nil, true}, "s", "é\n\"x\"\U0001F600")
-	if got, want := JSONCompact(m), `{"b": 1, "a": [1.0, 0.1, 1e+16, 1e-05, 123456789.125, null, true], "s": "`+"\\u00e9\\n\\\"x\\\"\\ud83d\\ude00\"}"; got != want {
+func TestJSONEncodingKeepsKeyOrder(t *testing.T) {
+	m := NewMap("b", 1, "a", []any{1.5, nil, true}, "s", "\u00e9\n<x>")
+	if got, want := JSONCompact(m), `{"b":1,"a":[1.5,null,true],"s":"é\n<x>"}`; got != want {
 		t.Fatalf("compact:\n%s\n%s", got, want)
 	}
 	if got, want := JSONIndent(NewMap("a", []any{}, "b", NewMap(), "c", []any{1}), 1), "{\n \"a\": [],\n \"b\": {},\n \"c\": [\n  1\n ]\n}"; got != want {
 		t.Fatalf("indent:\n%s\n%s", got, want)
 	}
-	if got := JSONDumps(NewMap("z", 1, "a", 2), DumpOpts{Indent: -1, SortKeys: true}); got != `{"a": 2, "z": 1}` {
+	if got := JSONSorted(NewMap("z", 1, "a", NewMap("y", 2, "b", 3))); got != `{"a":{"b":3,"y":2},"z":1}` {
 		t.Fatal(got)
 	}
-	if got := JSONDumps([]any{1, NewMap("k", "v")}, DumpOpts{Indent: -1, Separators: [2]string{",", ":"}}); got != `[1,{"k":"v"}]` {
-		t.Fatal(got)
-	}
-	for f, want := range map[float64]string{1: "1.0", 1e15: "1000000000000000.0", 1.5e-4: "0.00015", 2.5e300: "2.5e+300", -0.5: "-0.5", math.Inf(1): "inf"} {
-		if got := PyFloatRepr(f); got != want {
-			t.Errorf("repr(%v) = %s, want %s", f, got, want)
-		}
-	}
-	v, err := JSONLoadsString(`{"z": 1, "a": 1.0, "n": null}`)
+	v, err := JSONLoadsString(`{"z": 1, "a": 1.5, "n": null}`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := JSONCompact(v); got != `{"z": 1, "a": 1.0, "n": null}` {
+	if got := JSONCompact(v); got != `{"z":1,"a":1.5,"n":null}` {
 		t.Fatal(got)
 	}
-	if PyRepr(NewMap("a", []any{"x'y", nil})) != `{'a': ["x'y", None]}` {
-		t.Fatal(PyRepr(NewMap("a", []any{"x'y", nil})))
+	if got := Repr(NewMap("a", []any{"x'y", nil})); got != `{"a":["x'y",null]}` {
+		t.Fatal(got)
 	}
 }
 
-func TestRetryFingerprintMatchesPython(t *testing.T) {
-	// json.dumps(["cert", {"pr": 7, "head": "a", "target": "generic"}], sort_keys=True, default=str)
-	r := NewRetry(t.TempDir(), "cert", NewMap("pr", 7, "head", "a", "target", "generic", "wt", "/x/\u00e9"))
-	if r.Key != "bfd3e737ca0ac0627acfed700d22966d994f3dc90bb4b0415a2a9e58fcae4caa" {
-		t.Fatal(r.Key)
+func TestRetryFingerprintIsStable(t *testing.T) {
+	a := NewRetry(t.TempDir(), "cert", NewMap("pr", 7, "head", "a", "target", "generic"))
+	b := NewRetry(t.TempDir(), "cert", NewMap("target", "generic", "head", "a", "pr", 7))
+	if a.Key != b.Key || len(a.Key) != 64 {
+		t.Fatal(a.Key, b.Key)
 	}
-	got := JSONDumps([]any{"cert", NewMap("pr", 7, "head", "a", "target", "generic")}, DumpOpts{Indent: -1, SortKeys: true, DefaultStr: true})
-	if got != `["cert", {"head": "a", "pr": 7, "target": "generic"}]` {
-		t.Fatal(got)
+	if c := NewRetry(t.TempDir(), "cert", NewMap("pr", 8, "head", "a", "target", "generic")); c.Key == a.Key {
+		t.Fatal("different inputs share a key")
 	}
 }
 
@@ -114,8 +104,7 @@ func TestMigrationPreservesExistingStateAndDoesNotImportScriptsOrLocks(t *testin
 
 func TestAgentAndOwnerQuestionsAreIndependent(t *testing.T) {
 	c := NewFixture(t)
-	c.Command("ask", "agent question", "--pr", "#5", "--machine", "worker", "--default", "continue elsewhere",
-		"--blocks", "publishing the release")
+	c.Command("ask", "--pr", "#5", "--machine", "worker", "--default", "continue elsewhere", "--blocks", "publishing the release", "agent question")
 	question := IdxMap(Must(c.Command("agent-questions").Stdout), 0)
 	if question.Get("default") != "continue elsewhere" || question.Get("blocks") != "publishing the release" ||
 		Truthy(question.Get("answer")) || !Truthy(question.Get("asked")) {
@@ -144,10 +133,10 @@ func TestAgentAndOwnerQuestionsAreIndependent(t *testing.T) {
 func TestStateCommandsAndUsageErrors(t *testing.T) {
 	c := NewFixture(t)
 	c.AppendConfig("[hosts.b]\ndisplay = \"B\"\n[hosts.a]\nssh = \"a-host\"\n")
-	c.Command("pr", "5", "review", "--machine", "B")
+	c.Command("pr", "--machine", "B", "5", "review")
 	c.Command("log", "hello", "world")
 	c.Command("headline", "landing")
-	c.Command("agent", "impl-1", "working", "--pr", "#5", "--machine", "a-host")
+	c.Command("agent", "--pr", "#5", "--machine", "a-host", "impl-1", "working")
 	state := c.ReadJSON(c.DataPath("state.json")).(*Map)
 	if Idx(state, "headline") != "landing" || IdxInt(state, "prs", 0, "number") != 5 {
 		t.Fatal(JSONCompact(state))
@@ -157,33 +146,30 @@ func TestStateCommandsAndUsageErrors(t *testing.T) {
 		t.Fatal(JSONCompact(machines))
 	}
 	bad := c.Try("bogus")
-	if bad.Code != 2 || !strings.Contains(bad.Stderr, "pr-coord: error: argument command: invalid choice: 'bogus'") {
+	if bad.Code != 2 || !strings.Contains(bad.Stderr, `pr-coord: unknown command "bogus"`) {
 		t.Fatal(bad)
 	}
 	missing := c.Try("answer")
-	if missing.Code != 2 || missing.Stderr != "usage: pr-coord answer [-h] id [answer ...]\npr-coord answer: error: the following arguments are required: id\n" {
+	if missing.Code != 2 || !strings.HasPrefix(missing.Stderr, "pr-coord answer: missing question ID\nusage: pr-coord answer ID ANSWER...\n") {
 		t.Fatalf("%q", missing.Stderr)
 	}
-	resume := c.Try("agent", "x", "working", "--owner-resume")
+	resume := c.Try("agent", "--owner-resume", "x", "working")
 	if resume.Code != 2 || !strings.Contains(resume.Stderr, "--owner-resume requires agent supervisor heartbeat") {
 		t.Fatal(resume)
 	}
 }
 
-func TestPythonStdlibHelpers(t *testing.T) {
-	if HTMLEscape(`<a href="x">'&'</a>`) != "&lt;a href=&quot;x&quot;&gt;&#x27;&amp;&#x27;&lt;/a&gt;" {
-		t.Fatal(HTMLEscape(`<a href="x">'&'</a>`))
-	}
-	if URLEncode([2]any{"q", "a b/c"}, [2]any{"n", 2}) != "q=a+b%2Fc&n=2" {
-		t.Fatal(URLEncode([2]any{"q", "a b/c"}, [2]any{"n", 2}))
+func TestFormattingHelpers(t *testing.T) {
+	if queryString([2]any{"q", "a b/c"}, [2]any{"n", 2}) != "q=a+b%2Fc&n=2" {
+		t.Fatal(queryString([2]any{"q", "a b/c"}, [2]any{"n", 2}))
 	}
 	if ShlexJoin([]string{"a", "b c", "it's", ""}) != `a 'b c' 'it'"'"'s' ''` {
 		t.Fatal(ShlexJoin([]string{"a", "b c", "it's", ""}))
 	}
-	if PyRound(0.125, 2) != 0.12 || PyRound(2.675, 2) != 2.67 || PyRoundInt(2.5) != 2 {
+	if roundTo(0.125, 2) != 0.12 || roundTo(2.675, 2) != 2.67 || roundInt(2.5) != 2 {
 		t.Fatal("round")
 	}
-	if got := Quantiles([]float64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, 10); PyRepr(ToAny(got)) != "[1.1, 2.2, 3.3, 4.4, 5.5, 6.6, 7.7, 8.8, 9.9]" {
+	if got := Quantiles([]float64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, 10); Repr(ToAny(got)) != "[1.1,2.2,3.3,4.4,5.5,6.6,7.7,8.8,9.9]" {
 		t.Fatal(got)
 	}
 	if Thousands(1234567) != "1,234,567" {

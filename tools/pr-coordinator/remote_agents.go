@@ -1,7 +1,7 @@
 package main
 
 // Launch configured implementers: tmux on POSIX hosts, WMI-detached wrappers
-// on Windows (remote_agents.py).
+// on Windows.
 
 import (
 	"fmt"
@@ -121,69 +121,98 @@ func remoteAgentsPathName(value string) string {
 	return value
 }
 
+// remoteAgentArgs are the remote-agent and agent-env arguments.
+type remoteAgentArgs struct {
+	host, name, prompt string
+	hasPrompt          bool
+	list, log, stop    bool
+	lines              optionalInt
+}
+
 func remoteAgentsMain(command string, argv []string) int {
-	parser := NewParser("")
-	parser.Add("host").SetChoices(P.Hosts.Keys())
+	synopsis := "HOST"
 	if command == "remote-agent" {
-		parser.Add("name").SetNargs("?")
-		parser.Add("prompt").SetNargs("?")
-		windows := parser.AddGroup("Windows hosts only")
-		windows.Add("--list").SetAction("store_true").SetHelp("list agents and their state")
-		windows.Add("--log").SetAction("store_true").SetHelp("print the end of NAME's log")
-		windows.Add("--lines").SetType("int").SetHelp("lines for --log (40)")
-		windows.Add("--stop").SetAction("store_true").SetHelp("stop NAME's process tree")
-	} else {
-		parser.Add("--stop").SetAction("store_true").SetHelp("Windows: stop the environment holder")
+		synopsis = "HOST [NAME [PROMPT_FILE]]"
 	}
-	args := parser.Parse(argv)
-	hostKey := args.Str("host")
+	cl := newCommandLine(command, synopsis, localDesc(command))
+	var args remoteAgentArgs
+	if command == "remote-agent" {
+		cl.BoolVar(&args.list, "list", false, "Windows: list agents and their state")
+		cl.BoolVar(&args.log, "log", false, "Windows: print the end of NAME's log")
+		cl.Var(&args.lines, "lines", "Windows: `lines` for --log (default 40)")
+		cl.BoolVar(&args.stop, "stop", false, "Windows: stop NAME's process tree")
+	} else {
+		cl.BoolVar(&args.stop, "stop", false, "Windows: stop the environment holder")
+	}
+	rest, err := cl.Parse(argv)
+	if err == nil {
+		max := 1
+		if command == "remote-agent" {
+			max = 3
+		}
+		err = wantArgs(rest, 1, max, synopsis)
+	}
+	if err == nil {
+		err = checkChoice("host", rest[0], P.Hosts.Keys())
+	}
+	if err != nil {
+		return cl.Fail(err)
+	}
+	args.host = rest[0]
+	if len(rest) > 1 {
+		args.name = rest[1]
+	}
+	if len(rest) > 2 {
+		args.prompt, args.hasPrompt = rest[2], true
+	}
+	hostKey := args.host
 	host := IdxMap(P.Hosts, hostKey)
 	ssh := P.SSH(hostKey)
 	if len(ssh) > 0 && host.Truthy("windows") && host.Truthy("remote_agents") {
-		return remoteAgentsWindowsMain(command, args, parser)
+		return remoteAgentsWindowsMain(command, args, cl)
 	}
 	if len(ssh) == 0 || host.Truthy("windows") || !host.Truthy("remote_agents") {
-		parser.Error("this host is not configured for remote agents")
+		cl.Usagef("%s", "this host is not configured for remote agents")
 	}
-	if args.Bool("stop") || args.Bool("list") || args.Bool("log") || args["lines"] != nil {
-		parser.Error("--list, --log, --lines and --stop are for Windows hosts; use tmux on POSIX")
+	if args.stop || args.list || args.log || args.lines.set {
+		cl.Usagef("%s", "--list, --log, --lines and --stop are for Windows hosts; use tmux on POSIX")
 	}
-	name := args.Str("name")
-	if command == "remote-agent" && (name == "" || args["prompt"] == nil) {
-		parser.Error("provide NAME and PROMPT_FILE")
+	name := args.name
+	if command == "remote-agent" && (name == "" || !args.hasPrompt) {
+		cl.Usagef("%s", "provide NAME and PROMPT_FILE")
 	}
-	session := PyStr(host.GetOr("agent_env_session", ""))
+	session := Str(host.GetOr("agent_env_session", ""))
 	if session != "" && !remoteAgentsSessionRe.MatchString(session) {
-		parser.Error("invalid tmux environment session name")
+		cl.Usagef("%s", "invalid tmux environment session name")
 	}
 	if command == "agent-env" {
 		if session == "" || remoteAgentsStdinIsTTY() {
-			parser.Error("configure agent_env_session and provide credential input on stdin")
+			cl.Usagef("%s", "configure agent_env_session and provide credential input on stdin")
 		}
 		return remoteAgentsRemote(hostKey, []string{"bash", "-c", remoteAgentsEnvSession, "agent-env", session},
 			RunOpts{Timeout: 30}).Code
 	}
 	if !slugRe.MatchString(name) {
-		parser.Error("invalid agent name")
+		cl.Usagef("%s", "invalid agent name")
 	}
 	values := map[string]any{"host": hostKey, "name": name}
 	agent := P.Command("remote_agents", "command", nil, values)
 	reporter := P.Command("remote_agents", "report", nil, values)
 	if len(agent) == 0 || len(reporter) == 0 || !host.Truthy("checkout") {
-		parser.Error("configure host checkout, remote_agents.command and remote_agents.report")
+		cl.Usagef("%s", "configure host checkout, remote_agents.command and remote_agents.report")
 	}
-	files := NewMap("prompt.md", remoteAgentsReadText(args.Str("prompt"), "utf-8"))
+	files := NewMap("prompt.md", remoteAgentsReadText(args.prompt, "utf-8"))
 	if runbook := P.Get("remote_agents", "runbook", nil); Truthy(runbook) {
-		base := remoteAgentsPathName(PyStr(runbook))
+		base := remoteAgentsPathName(Str(runbook))
 		if base == "prompt.md" || base == "run.sh" {
-			parser.Error("runbook filename conflicts with launch files")
+			cl.Usagef("%s", "runbook filename conflicts with launch files")
 		}
-		files.Set(base, remoteAgentsReadText(expandUser(PyStr(runbook)), "utf-8"))
+		files.Set(base, remoteAgentsReadText(expandUser(Str(runbook)), "utf-8"))
 	}
-	report := ShlexJoin(append(append([]string{}, reporter...), "agent", name, "done", "--task"))
+	report := ShlexJoin(append(append([]string{}, reporter...), "agent", "--task"))
 	working := ShlexJoin(append(append([]string{}, reporter...),
-		"agent", name, "working", "--machine", hostKey, "--task", "started"))
-	files.Set("run.sh", "#!/bin/bash\n"+PyStr(host.GetOr("shell_prefix", ""))+`
+		"agent", "--machine", hostKey, "--task", "started", name, "working"))
+	files.Set("run.sh", "#!/bin/bash\n"+Str(host.GetOr("shell_prefix", ""))+`
 dir="$(cd -- "$(dirname -- "$0")" && pwd)" || exit 1
 cd "$dir/../../.." || exit 1
 umask 077
@@ -191,19 +220,19 @@ umask 077
 `+ShlexJoin(agent)+` -p "$(cat "$dir/prompt.md")" > "$dir/output.log" 2>&1
 rc=$?
 printf 'EXIT %s\\n' "$rc" >> "$dir/output.log"
-`+report+` "remote agent exited $rc; log $dir/output.log on $(hostname)" || true
+`+report+` "remote agent exited $rc; log $dir/output.log on $(hostname)" `+ShlexJoin([]string{name, "done"})+` || true
 exit "$rc"
 `)
-	remoteAgentsRecord("agent", name, "starting", "--machine", hostKey, "--task", "launching")
+	remoteAgentsRecord("agent", "--machine", hostKey, "--task", "launching", name, "starting")
 	input := JSONCompact(files)
-	err := Try(func() {
+	launchErr := Try(func() {
 		remoteAgentsRemote(hostKey,
-			[]string{"bash", "-c", remoteAgentsStart, "remote-agent", PyStr(host.Get("checkout")), name, session},
+			[]string{"bash", "-c", remoteAgentsStart, "remote-agent", Str(host.Get("checkout")), name, session},
 			RunOpts{Input: &input, Timeout: 60})
 	}, "OSError", "RuntimeError", "ValueError", "SubprocessError")
-	if err != nil {
-		remoteAgentsRecord("agent", name, "error", "--task", "remote launch failed")
-		panic(err)
+	if launchErr != nil {
+		remoteAgentsRecord("agent", "--task", "remote launch failed", name, "error")
+		panic(launchErr)
 	}
 	fmt.Fprintf(app.Stdout, "started agent-%s on %s\n", name, hostKey)
 	return 0

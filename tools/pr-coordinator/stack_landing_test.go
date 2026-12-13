@@ -1,7 +1,7 @@
 package main
 
 // Replay GitHub's published native stack and merge-async response examples
-// offline (test_stack_landing.py).
+// offline.
 
 import (
 	"fmt"

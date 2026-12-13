@@ -95,7 +95,7 @@ func TestAzureBudgetFailedRefreshKeepsCacheAndDefaultIsOffline(t *testing.T) {
 	c.Handle("az", Reply("", 1))
 	azCalled := func() bool { return len(c.Runner.CallsTo("az")) > 0 }
 	value := Must(c.Command("azure-budget", "--json").Stdout).(*Map)
-	if !PyEqual(value.Get("remaining_usd"), 100) {
+	if !JSONEqual(value.Get("remaining_usd"), 100) {
 		t.Fatal(JSONCompact(value))
 	}
 	if azCalled() {

@@ -51,14 +51,14 @@ func TestIntegrationCertPrPreparesOnlyTheRequestedPublishedHead(t *testing.T) {
 		return 0
 	})
 	c.AppendConfig(certDefaultConfig)
-	stale := c.Try("cert-pr", "7", "--head", strings.Repeat("c", 40))
+	stale := c.Try("cert-pr", "--head", strings.Repeat("c", 40), "7")
 	if !strings.Contains(stale.Stderr, "head changed") {
 		t.Fatal(stale.Stderr)
 	}
 	if Exists(filepath.Join(c.Root, "wt-cert7")) {
 		t.Fatal("prepared a stale head")
 	}
-	result := c.Run(Opts{Timeout: 30 * time.Second}, "cert-pr", "7", "--head", head)
+	result := c.Run(Opts{Timeout: 30 * time.Second}, "cert-pr", "--head", head, "7")
 	if result.Code != 0 {
 		t.Fatal(result.Stderr)
 	}
@@ -182,7 +182,7 @@ func TestIntegrationCertPrWaitsForAnOlderRunToReleaseTheCertWorktree(t *testing.
 	c.Handle("certify", Reply("", 0))
 	c.AppendConfig(certDefaultConfig)
 	release := certHoldLock(t, c, "cert-worktree-pr-7.lock")
-	newer := c.Background("cert-pr", "7", "--head", head)
+	newer := c.Background("cert-pr", "--head", head, "7")
 	time.Sleep(1500 * time.Millisecond)
 	if newer.Exited() {
 		_, out, errOut, _ := newer.Wait(0)

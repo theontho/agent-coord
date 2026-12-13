@@ -1,7 +1,6 @@
 package main
 
-// Read native stack membership and track exact-head asynchronous landing
-// (stack_landing.py).
+// Read native stack membership and track exact-head asynchronous landing.
 
 import (
 	"fmt"
@@ -63,7 +62,7 @@ func stackAPI(path string, timeout float64, args ...string) (int, map[string]str
 		}
 		n, convErr := strconv.Atoi(fields[1])
 		if convErr != nil {
-			panic(ValueError(fmt.Sprintf("invalid literal for int() with base 10: %s", pyStrRepr(fields[1]))))
+			panic(ValueError(fmt.Sprintf("invalid integer %s", strconv.Quote(fields[1]))))
 		}
 		status = n
 		for _, line := range lines[1:] {
@@ -108,11 +107,11 @@ func stackMessage(body any) string {
 	}
 	if details, ok := m.Get("details").(*Map); ok {
 		if msg := details.Get("message"); Truthy(msg) {
-			return PyStr(msg)
+			return Str(msg)
 		}
 	}
 	if msg := m.Get("message"); Truthy(msg) {
-		return PyStr(msg)
+		return Str(msg)
 	}
 	return "unexpected response"
 }
@@ -209,7 +208,7 @@ func stackParse(data any, stack, pr int) *Stack {
 			members = append(members, row)
 		}
 		base, isStr := baseV.(string)
-		if !PyEqual(d.Get("number"), stack) || !isStr || len(seen) != len(ids) {
+		if !JSONEqual(d.Get("number"), stack) || !isStr || len(seen) != len(ids) {
 			panic(ValueError(""))
 		}
 		pos := -1
@@ -347,7 +346,7 @@ func stackMerge(pr int, head string, stack *Stack, action string, method *string
 			}
 			previous, _ := v.(*Map)
 			for _, k := range expected.Keys() {
-				if !PyEqual(previous.Get(k), expected.Get(k)) {
+				if !JSONEqual(previous.Get(k), expected.Get(k)) {
 					panic(StackError("existing operation record does not match this landing"))
 				}
 			}
@@ -358,7 +357,7 @@ func stackMerge(pr int, head string, stack *Stack, action string, method *string
 				return
 			}
 			if state != "pending" || uuid == "" || !stackUUIDRe.MatchString(uuid) {
-				panic(StackError(fmt.Sprintf("previous operation %s: %s", PyStr(previous.Get("status")), PyStr(previous.Get("message")))))
+				panic(StackError(fmt.Sprintf("previous operation %s: %s", Str(previous.Get("status")), Str(previous.Get("message")))))
 			}
 			// Poll the recorded operation; never repeat an indeterminate PUT.
 			notBefore, _ = AsFloat(previous.GetOr("not_before", 0))

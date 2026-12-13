@@ -26,11 +26,11 @@ func TestPostmortemReviewPushAndRerunDefinitions(t *testing.T) {
 		[]string{"No available certification host"})
 	prs := map[int]*Map{}
 	for _, k := range IdxMap(data, "prs").Keys() {
-		prs[PyInt(k)] = IdxMap(data, "prs", k)
+		prs[parseInt(k)] = IdxMap(data, "prs", k)
 	}
 	attempts := func(run *Map) iter.Seq[any] {
 		return func(yield func(any) bool) {
-			for _, a := range IdxList(data, "attempts", PyStr(Idx(run, "id"))) {
+			for _, a := range IdxList(data, "attempts", Str(Idx(run, "id"))) {
 				if !yield(a) {
 					return
 				}
@@ -38,7 +38,7 @@ func TestPostmortemReviewPushAndRerunDefinitions(t *testing.T) {
 		}
 	}
 	metrics := efficiencyGithubEvaluate(prs, IdxList(data, "runs"), attempts, start, start+efficiencyReportWeek, certs)
-	if !PyEqual(metrics.Get("review_rounds_p50"), 2) {
+	if !JSONEqual(metrics.Get("review_rounds_p50"), 2) {
 		t.Fatal(metrics.Get("review_rounds_p50"))
 	}
 	if math.Abs(metrics.Float("review_rounds_p90")-3.6) > 1e-7 {
@@ -46,7 +46,7 @@ func TestPostmortemReviewPushAndRerunDefinitions(t *testing.T) {
 	}
 	for k, want := range map[string]int{"review_prs_at_least_4": 1, "pushes_after_ready": 1, "rerun_only_passes": 1,
 		"superseded_hosted_runs": 1, "superseded_certifications": 1} {
-		if !PyEqual(metrics.Get(k), want) {
+		if !JSONEqual(metrics.Get(k), want) {
 			t.Fatalf("%s = %v", k, metrics.Get(k))
 		}
 	}
@@ -68,7 +68,7 @@ func TestLeaseAndSessionEvidenceDoNotCountBackgroundWaitTwice(t *testing.T) {
 		map[string]bool{"supervisor": true}, start, end, 1800)
 	for k, want := range map[string]float64{"supervisor_idle_hours_owner": 2, "supervisor_idle_hours_notification": 1,
 		"blocking_question_hours": 0.5, "polling_hours.bash.gh_watch": 0} {
-		if !PyEqual(metrics.Get(k), want) {
+		if !JSONEqual(metrics.Get(k), want) {
 			t.Fatalf("%s = %v", k, metrics.Get(k))
 		}
 	}
@@ -88,7 +88,7 @@ func TestReportMarksMissingDataAndPartialWeek(t *testing.T) {
 	if info.Get("partial_week") != true || info.Get("previous_week") != "2026-W47" {
 		t.Fatal(JSONCompact(info))
 	}
-	if !PyEqual(Idx(info, "metrics", "cert_busy_refusals", "delta"), -3) || Idx(info, "metrics", "blocking_question_hours", "value") != nil {
+	if !JSONEqual(Idx(info, "metrics", "cert_busy_refusals", "delta"), -3) || Idx(info, "metrics", "blocking_question_hours", "value") != nil {
 		t.Fatal(JSONCompact(info))
 	}
 	text := efficiencyReportMarkdown(info)

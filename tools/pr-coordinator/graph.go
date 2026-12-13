@@ -1,7 +1,7 @@
 package main
 
 // Compute the open-PR dependency graph for the dashboard (stored under
-// state["graph"]) (graph.py).
+// state["graph"]).
 //
 // Nodes: open tracked PRs (ours, bot, priority) with stage info.
 // Edges:
@@ -49,7 +49,7 @@ func graphMain(args []string) int {
 		if v, perr := JSONLoads(data); perr == nil {
 			for _, e := range eventsIter(v) {
 				pr, _ := AsInt(Idx(e, "pr"))
-				train[pr] = PyStr(Idx(e, "worktree"))
+				train[pr] = Str(Idx(e, "worktree"))
 			}
 		}
 	}
@@ -111,7 +111,7 @@ func graphMain(args []string) int {
 	if data, err := os.ReadFile(filepath.Join(here, "locks/lane.holders")); err == nil {
 		for _, line := range splitLines(string(data)) {
 			if strings.TrimSpace(line) != "" {
-				holders[PyInt(strings.Fields(line)[0])] = true
+				holders[parseInt(strings.Fields(line)[0])] = true
 			}
 		}
 	}

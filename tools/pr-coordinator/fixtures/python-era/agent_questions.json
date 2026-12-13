@@ -1,0 +1,13 @@
+[
+ {
+  "id": "dd2fc8bac1404e38a23a975347859145",
+  "agent": "impl-1",
+  "pr": "#9",
+  "question": "Split the docs PR?",
+  "default": "keep one PR",
+  "asked": "2026-11-30T08:00:00Z",
+  "blocks": null,
+  "answer": "yes",
+  "answered": "2026-11-30T08:30:00Z"
+ }
+]

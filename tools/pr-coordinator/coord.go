@@ -1,6 +1,6 @@
 package main
 
-// Update the coordinator dashboard state (coord.py).
+// Update the coordinator dashboard state.
 //
 //	pr NUM STAGE [--machine M] [--note TEXT] [--title T]
 //	machine NAME STATUS [--os OS] [--task TEXT]
@@ -11,6 +11,7 @@ package main
 //	sync               # refresh PR titles/list from gh
 
 import (
+	"flag"
 	"fmt"
 	"path/filepath"
 	"sort"
@@ -44,13 +45,13 @@ func coordDeriveMachines(s *Map, hosts *Map, busy map[string]bool) {
 		}
 		var parts []string
 		for _, c := range running {
-			parts = append(parts, fmt.Sprintf("certifying #%s %s (%s)", PyStr(c.Get("pr")), PyStr(c.Get("target")), PyStr(c.Get("sha"))))
+			parts = append(parts, fmt.Sprintf("certifying #%s %s (%s)", Str(c.Get("pr")), Str(c.Get("target")), Str(c.Get("sha"))))
 		}
 		task := strings.Join(parts, "; ")
 		if len(queued) > 0 {
 			q := make([]string, len(queued))
 			for i, c := range queued {
-				q[i] = fmt.Sprintf("#%s %s", PyStr(c.Get("pr")), PyStr(c.Get("target")))
+				q[i] = fmt.Sprintf("#%s %s", Str(c.Get("pr")), Str(c.Get("target")))
 			}
 			if task != "" {
 				task += "; "
@@ -61,7 +62,7 @@ func coordDeriveMachines(s *Map, hosts *Map, busy map[string]bool) {
 		for _, r := range s.List("runs") {
 			rm, _ := r.(*Map)
 			if rm.Get("host") == host && rm.Get("status") == "running" {
-				tests = append(tests, "tests for "+PyStr(rm.Get("label")))
+				tests = append(tests, "tests for "+Str(rm.Get("label")))
 			}
 		}
 		if len(tests) > 0 {
@@ -127,31 +128,46 @@ func lastN(list []any, n int) []any {
 }
 
 func coordMain(argv []string) int {
-	p := NewParser("")
-	p.Add("cmd")
-	p.Add("args").SetNargs("*")
-	p.Add("--machine")
-	p.Add("--note")
-	p.Add("--title", "--pr").SetDest("title")
-	p.Add("--os")
-	p.Add("--task")
-	p.Add("--default")
-	p.Add("--blocks").SetHelp("action or work item parked until the question is answered")
-	p.Add("--owner").SetAction("store_true").SetHelp("coordinator only: queue for the repository owner")
-	p.Add("--target")
-	p.Add("--sha")
-	p.Add("--owner-resume").SetAction("store_true").SetHelp("record a long gap ended by an owner nudge (agent supervisor heartbeat)")
-	a := p.Parse(argv)
-	cmd := a.Str("cmd")
-	args := a.List("args")
+	cl := newCommandLine(argv[0], "[ARGS...]", "read or update coordinator state")
+	values := map[string]*string{}
+	for _, f := range []struct{ name, usage string }{
+		{"machine", "machine or agent name"},
+		{"note", "note text"},
+		{"title", "PR title (or the PR of a question)"},
+		{"os", "operating system"},
+		{"task", "task or process ID"},
+		{"default", "default answer of a question"},
+		{"blocks", "action or work item parked until the question is answered"},
+		{"target", "certification target"},
+		{"sha", "commit SHA"},
+	} {
+		values[f.name] = cl.String(f.name, "", f.usage)
+	}
+	cl.StringVar(values["title"], "pr", "", "same as --title")
+	owner := cl.Bool("owner", false, "coordinator only: queue for the repository owner")
+	ownerResume := cl.Bool("owner-resume", false, "record a long gap ended by an owner nudge (agent supervisor heartbeat)")
+	args, err := cl.Parse(argv[1:])
+	if err != nil {
+		return cl.Fail(err)
+	}
+	set := map[string]bool{}
+	cl.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	set["title"] = set["title"] || set["pr"]
+	cmd := argv[0]
 	if cmd == "agent" && len(args) == 2 && args[0] == "supervisor" && args[1] == "heartbeat" {
-		eventsHeartbeat(a.Bool("owner_resume"))
+		eventsHeartbeat(*ownerResume)
 		return 0
 	}
-	if a.Bool("owner_resume") {
-		p.Error("--owner-resume requires agent supervisor heartbeat")
+	if *ownerResume {
+		return cl.Fail(usagef("--owner-resume requires agent supervisor heartbeat"))
 	}
-	optional := func(k string) any { return a[k] }
+	// optional is a flag's value, or nil when it was not given.
+	optional := func(k string) any {
+		if !set[k] {
+			return nil
+		}
+		return *values[k]
+	}
 	arg := func(i int) string {
 		if i >= len(args) {
 			panic(&PyErr{Type: "IndexError", Msg: "list index out of range"})
@@ -161,7 +177,7 @@ func coordMain(argv []string) int {
 	atoi := func(s string) int {
 		n, err := strconv.Atoi(strings.TrimSpace(s))
 		if err != nil {
-			panic(ValueError(fmt.Sprintf("invalid literal for int() with base 10: %s", pyStrRepr(s))))
+			panic(ValueError(fmt.Sprintf("invalid integer %s", strconv.Quote(s))))
 		}
 		return n
 	}
@@ -295,7 +311,7 @@ func coordMain(argv []string) int {
 		s.Set("log", lastN(log, 200))
 	case cmd == "headline":
 		s.Set("headline", strings.Join(args, " "))
-	case cmd == "ask" && !a.Bool("owner"):
+	case cmd == "ask" && !*owner:
 		// Agents' questions go to the coordinator, who answers or rewrites them for the owner.
 		Questions(true, func(rows []any) []any {
 			agent := optional("machine")
@@ -339,7 +355,7 @@ func coordMain(argv []string) int {
 				"blocks", optional("blocks"),
 			))
 		})
-		fmt.Fprintln(app.Stdout, PyStr(rows[len(rows)-1].(*Map).Get("id")))
+		fmt.Fprintln(app.Stdout, Str(rows[len(rows)-1].(*Map).Get("id")))
 		return 0
 	case cmd == "answers":
 		for _, q := range LoadList(filepath.Join(P.Data, "questions.json")) {
@@ -348,7 +364,7 @@ func coordMain(argv []string) int {
 			if !Truthy(at) {
 				at = "open"
 			}
-			fmt.Fprintf(app.Stdout, "Q%s [%s] %s\n   -> %s\n", PyStr(qm.Get("id")), PyStr(at), PyStr(qm.Get("question")), PyStr(qm.Get("answer")))
+			fmt.Fprintf(app.Stdout, "Q%s [%s] %s\n   -> %s\n", Str(qm.Get("id")), Str(at), Str(qm.Get("question")), Str(qm.Get("answer")))
 		}
 		return 0
 	case cmd == "sync":

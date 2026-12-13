@@ -4,7 +4,6 @@ package main
 
 import (
 	"errors"
-	"fmt"
 	"os"
 	"os/exec"
 	"syscall"
@@ -24,7 +23,7 @@ func flock(f *os.File, wait bool) *PyErr {
 			return nil
 		}
 		if err == syscall.EWOULDBLOCK || err == syscall.EAGAIN {
-			return &PyErr{Type: "BlockingIOError", Msg: fmt.Sprintf("[Errno %d] Resource temporarily unavailable", int(syscall.EAGAIN)), Cause: err}
+			return &PyErr{Type: "BlockingIOError", Msg: "lock " + f.Name() + " is held by another process", Cause: err}
 		}
 		return FromOSError(err, f.Name())
 	}

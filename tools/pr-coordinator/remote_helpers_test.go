@@ -673,7 +673,7 @@ func certRoutedConfig(c *Fixture, head, base string, remote, prepareFails bool, 
 func certRoutedVerify(t *testing.T, c *Fixture, head, checkout string, prepareFails bool, busy string) {
 	t.Helper()
 	evidence := filepath.Join(c.Root, "evidence")
-	result := c.Run(Opts{Check: true}, "cert-pr", "7", "--head", head)
+	result := c.Run(Opts{Check: true}, "cert-pr", "--head", head, "7")
 	if busy != "" {
 		if !strings.Contains(result.Stdout, "hosted fallback for generic") {
 			t.Fatalf("no hosted fallback: %s", result.Stdout)

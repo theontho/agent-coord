@@ -301,8 +301,8 @@ func TestDashboardServesPagesFromSnapshots(t *testing.T) {
 		t.Error("placeholder left in page")
 	}
 	state := get("/state.json")
-	if state.status != 200 || state.ctype != "application/json" || !strings.HasPrefix(state.body, `{"state": {"updated": `) ||
-		!strings.Contains(state.body, `"agent_questions": [`) {
+	if state.status != 200 || state.ctype != "application/json" || !strings.HasPrefix(state.body, `{"state":{"updated":`) ||
+		!strings.Contains(state.body, `"agent_questions":[`) {
 		t.Fatalf("%+v", state)
 	}
 	for _, path := range []string{"/missing", "/?x=1", "/state.json?"} {
@@ -315,7 +315,7 @@ func TestDashboardServesPagesFromSnapshots(t *testing.T) {
 			t.Errorf("%s: %d", path, r.status)
 		}
 	}
-	if r := server.do(t, "PUT", "/", "", -1); r.status != 501 || !strings.Contains(r.body, "Unsupported method ('PUT')") {
+	if r := server.do(t, "PUT", "/", "", -1); r.status != http.StatusMethodNotAllowed {
 		t.Fatalf("%+v", r)
 	}
 
@@ -390,7 +390,7 @@ func TestDashboardServesAnEmptyDataDirectory(t *testing.T) {
 		}
 	}
 	state := server.do(t, "GET", "/state.json", "", -1)
-	if state.body != `{"state": {}, "questions": []}` {
+	if state.body != `{"state":{},"questions":[]}` {
 		t.Fatal(state.body)
 	}
 	// Read-only by default: answers are refused.

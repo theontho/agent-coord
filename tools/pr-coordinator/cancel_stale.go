@@ -1,7 +1,7 @@
 package main
 
 // Cancel stale work when a PR's head moves: hosted pull_request runs and
-// local certification jobs (cancel_stale.py).
+// local certification jobs.
 //
 // Runs every minute from collect_loop.sh. Skips `priority` (human
 // collaborator) PRs entirely; a collaborator's runs are never cancelled.
@@ -30,9 +30,9 @@ func cancelStaleLog(msg string) { Run(CLI("log", msg), RunOpts{}) }
 // cancelStaleKey makes a Python-equality dict key for PR numbers.
 func cancelStaleKey(v any) string {
 	if f, ok := AsFloat(v); ok && IsNumber(v) {
-		return "n:" + PyFloatRepr(f)
+		return "n:" + Str(f)
 	}
-	return "r:" + PyRepr(v)
+	return "r:" + Repr(v)
 }
 
 func cancelStaleLoads(text, fallback string) any {
@@ -99,20 +99,20 @@ func cancelStaleMain(args []string) int {
 		m, _ := data.(*Map)
 		for _, x := range asList(m.GetOr("workflow_runs", []any{})) {
 			r, _ := x.(*Map)
-			p := heads[PyStr(Idx(r, "head_branch"))]
+			p := heads[Str(Idx(r, "head_branch"))]
 			if p == nil {
 				continue
 			}
 			headRepo, _ := r.Get("head_repository").(*Map)
-			if strings.ToLower(PyStr(headRepo.GetOr("full_name", ""))) != strings.ToLower(repo) ||
-				PyEqual(Idx(r, "head_sha"), Idx(p, "headRefOid")) {
+			if strings.ToLower(Str(headRepo.GetOr("full_name", ""))) != strings.ToLower(repo) ||
+				JSONEqual(Idx(r, "head_sha"), Idx(p, "headRefOid")) {
 				continue
 			}
-			id := PyStr(Idx(r, "id"))
+			id := Str(Idx(r, "id"))
 			if Run(GhArgv("run", "cancel", id), RunOpts{Capture: true}).Code == 0 {
 				headSHA := IdxStr(r, "head_sha")
 				cancelStaleLog(fmt.Sprintf("stale: cancelled run %s (%s) for #%s old head %s",
-					id, PyStr(Idx(r, "name")), PyStr(Idx(p, "number")), headSHA[:min(9, len(headSHA))]))
+					id, Str(Idx(r, "name")), Str(Idx(p, "number")), headSHA[:min(9, len(headSHA))]))
 			}
 		}
 	}
@@ -131,7 +131,7 @@ func cancelStaleMain(args []string) int {
 	for _, x := range splitLines(cancelStaleRun([]string{"ps", "-eo", "pid=,ppid=,args="})) {
 		parts := cancelStaleSplit(x)
 		if len(parts) == 3 {
-			table = append(table, proc{PyInt(parts[0]), PyInt(parts[1]), parts[2]})
+			table = append(table, proc{parseInt(parts[0]), parseInt(parts[1]), parts[2]})
 		}
 	}
 	stopped := map[int]bool{}
@@ -140,15 +140,15 @@ func cancelStaleMain(args []string) int {
 		p := byNumber[cancelStaleKey(Idx(c, "pr"))]
 		prefix := "~"
 		if s := c.Get("sha"); Truthy(s) {
-			prefix = PyStr(s)
+			prefix = Str(s)
 		}
 		if c.Get("status") != "running" || p == nil || strings.HasPrefix(IdxStr(p, "headRefOid"), prefix) {
 			continue
 		}
 		// only cancel when the certified commit is an ancestor of the new head (the head moved on)
 		main := P.Checkout
-		Run([]string{"git", "-C", main, "fetch", "-q", P.Remote, fmt.Sprintf("pull/%s/head", PyStr(Idx(c, "pr")))}, RunOpts{Capture: true})
-		if Run([]string{"git", "-C", main, "merge-base", "--is-ancestor", PyStr(Idx(c, "sha")), IdxStr(p, "headRefOid")}, RunOpts{Capture: true}).Code != 0 {
+		Run([]string{"git", "-C", main, "fetch", "-q", P.Remote, fmt.Sprintf("pull/%s/head", Str(Idx(c, "pr")))}, RunOpts{Capture: true})
+		if Run([]string{"git", "-C", main, "merge-base", "--is-ancestor", Str(Idx(c, "sha")), IdxStr(p, "headRefOid")}, RunOpts{Capture: true}).Code != 0 {
 			continue
 		}
 		root := reconcileCertPid(c, false)
@@ -187,7 +187,7 @@ func cancelStaleMain(args []string) int {
 				stopped[t.pid] = true
 				headOid := IdxStr(p, "headRefOid")
 				cancelStaleLog(fmt.Sprintf("stale: stopped %s certification of #%s at %s (head is now %s)",
-					PyStr(Idx(c, "target")), PyStr(Idx(c, "pr")), PyStr(Idx(c, "sha")), headOid[:min(9, len(headOid))]))
+					Str(Idx(c, "target")), Str(Idx(c, "pr")), Str(Idx(c, "sha")), headOid[:min(9, len(headOid))]))
 			}
 		}
 	}

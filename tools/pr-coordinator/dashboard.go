@@ -1,14 +1,14 @@
 package main
 
 // PR-backlog coordinator dashboard: serves state.json and an answerable
-// question queue (dashboard.py).
+// question queue.
 
 import (
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/base64"
-	"errors"
 	"fmt"
+	"html"
 	"io"
 	"log"
 	"math"
@@ -19,9 +19,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
-	"unicode"
 	"unicode/utf8"
 )
 
@@ -76,7 +74,7 @@ func dashboardEsc(value any) string {
 	if value == nil {
 		return ""
 	}
-	return HTMLEscape(PyStr(value))
+	return html.EscapeString(Str(value))
 }
 
 var dashboardStageColors = map[string]string{
@@ -100,7 +98,7 @@ var dashboardStageColors = map[string]string{
 func dashboardGet(value any, key string, def any) any {
 	m, ok := value.(*Map)
 	if !ok || m == nil {
-		panic(&PyErr{Type: "AttributeError", Msg: fmt.Sprintf("'%s' object has no attribute 'get'", pyTypeName(value))})
+		panic(&PyErr{Type: "AttributeError", Msg: fmt.Sprintf("'%s' object has no attribute 'get'", typeName(value))})
 	}
 	return m.GetOr(key, def)
 }
@@ -124,7 +122,7 @@ func dashboardIter(value any) []any {
 		}
 		return out
 	}
-	panic(TypeError(fmt.Sprintf("'%s' object is not iterable", pyTypeName(value))))
+	panic(TypeError(fmt.Sprintf("expected a list, got %s", typeName(value))))
 }
 
 // dashboardKey normalizes a hashable value for use as a Go map key (Python
@@ -143,7 +141,7 @@ func dashboardKey(v any) any {
 	case int64:
 		return int(x)
 	case []any, *Map:
-		panic(TypeError(fmt.Sprintf("unhashable type: '%s'", pyTypeName(v))))
+		panic(TypeError(fmt.Sprintf("unhashable type: '%s'", typeName(v))))
 	}
 	return v
 }
@@ -165,7 +163,7 @@ func dashboardCompare(a, b any) int {
 	if okA && okB {
 		return strings.Compare(sa, sb)
 	}
-	panic(TypeError(fmt.Sprintf("'<' not supported between instances of '%s' and '%s'", pyTypeName(b), pyTypeName(a))))
+	panic(TypeError(fmt.Sprintf("'<' not supported between instances of '%s' and '%s'", typeName(b), typeName(a))))
 }
 
 func isBool(v any) bool { _, ok := v.(bool); return ok }
@@ -179,7 +177,7 @@ func dashboardFloat(v any) float64 {
 	}
 	f, ok := AsFloat(v)
 	if !ok {
-		panic(TypeError(fmt.Sprintf("unsupported operand type(s): '%s'", pyTypeName(v))))
+		panic(TypeError(fmt.Sprintf("unsupported operand type(s): '%s'", typeName(v))))
 	}
 	return f
 }
@@ -242,7 +240,7 @@ func dashboardContains(container, item any) bool {
 	switch x := container.(type) {
 	case []any:
 		for _, v := range x {
-			if PyEqual(v, item) {
+			if JSONEqual(v, item) {
 				return true
 			}
 		}
@@ -250,14 +248,14 @@ func dashboardContains(container, item any) bool {
 	case string:
 		s, ok := item.(string)
 		if !ok {
-			panic(TypeError("'in <string>' requires string as left operand, not " + pyTypeName(item)))
+			panic(TypeError("'in <string>' requires string as left operand, not " + typeName(item)))
 		}
 		return strings.Contains(x, s)
 	case *Map:
 		s, ok := item.(string)
 		return ok && x.Has(s)
 	}
-	panic(TypeError(fmt.Sprintf("argument of type '%s' is not iterable", pyTypeName(container))))
+	panic(TypeError(fmt.Sprintf("argument of type '%s' is not iterable", typeName(container))))
 }
 
 // dashboardSlice is value[:n] for a string or list.
@@ -275,7 +273,7 @@ func dashboardSlice(value any, n int) any {
 		}
 		return x
 	}
-	panic(TypeError(fmt.Sprintf("'%s' object is not subscriptable", pyTypeName(value))))
+	panic(TypeError(fmt.Sprintf("cannot index a %s", typeName(value))))
 }
 
 // dashboardDict is a Python dict keyed by any hashable value, in insertion
@@ -339,9 +337,9 @@ func dashboardJSONKey(k any) string {
 		}
 		return "false"
 	case float64:
-		return pyJSONFloat(x)
+		return strconv.FormatFloat(x, 'g', -1, 64)
 	}
-	return PyStr(k)
+	return Str(k)
 }
 
 // ---- graph ----
@@ -411,7 +409,7 @@ func dashboardGraphSvg(g any) string {
 	for i, title := range []string{"① In queue / holding lane", "② Waiting on ①", "③ Conflicts with others", "④ Free to land"} {
 		fmt.Fprintf(&out, "<text x='%d' y='24' fill='#bbb' font-size='14'>%s</text>", 20+i*CW, title)
 	}
-	half := func(y int) string { return PyFloatRepr(float64(y) + float64(H)/2) }
+	half := func(y int) string { return Str(float64(y) + float64(H)/2) }
 	lookupPos := func(n any) point {
 		p, ok := pos.Lookup(n)
 		if !ok {
@@ -424,7 +422,7 @@ func dashboardGraphSvg(g any) string {
 		fmt.Fprintf(&out, "<path class='wait' data-a='%s' data-b='%s' d='M%d,%s C%d,%s "+
 			"%d,%s %d,%s' fill='none' stroke='#ef5350' stroke-opacity='.55' "+
 			"stroke-width='1.6' marker-end='url(#arr)'/>",
-			PyStr(Idx(w, "from")), PyStr(Idx(w, "to")), p1.x, half(p1.y), p1.x-40, half(p1.y),
+			Str(Idx(w, "from")), Str(Idx(w, "to")), p1.x, half(p1.y), p1.x-40, half(p1.y),
 			p2.x+W+40, half(p2.y), p2.x+W, half(p2.y))
 	}
 	for _, n := range pos.keys {
@@ -447,7 +445,7 @@ func dashboardGraphSvg(g any) string {
 		}
 		deg := 0
 		for _, c := range dashboardIter(conflicts) {
-			if PyEqual(n, Idx(c, "a")) || PyEqual(n, Idx(c, "b")) {
+			if JSONEqual(n, Idx(c, "a")) || JSONEqual(n, Idx(c, "b")) {
 				deg++
 			}
 		}
@@ -459,7 +457,7 @@ func dashboardGraphSvg(g any) string {
 			tag = "holds lane"
 		case Truthy(dashboardGet(v, "draft", nil)):
 			tag = "draft"
-		case PyEqual(dashboardGet(v, "merge", nil), "DIRTY"):
+		case JSONEqual(dashboardGet(v, "merge", nil), "DIRTY"):
 			tag = "conflicts w/ main"
 		default:
 			tag = "ready"
@@ -473,7 +471,7 @@ func dashboardGraphSvg(g any) string {
 			"<text x='%d' y='%d' fill='#fff' font-size='13' font-weight='bold'>#%s · %s"+
 			"%s</text>"+
 			"<text x='%d' y='%d' fill='#ddd' font-size='12'>%s</text></g>",
-			PyStr(n), p.x, p.y, W, H, fill, stroke, p.x+8, p.y+16, PyStr(n), dashboardEsc(tag), degText,
+			Str(n), p.x, p.y, W, H, fill, stroke, p.x+8, p.y+16, Str(n), dashboardEsc(tag), degText,
 			p.x+8, p.y+31, dashboardEsc(dashboardSlice(Idx(v, "title"), 40)))
 	}
 	out.WriteString("</svg><div id=pgd class=card style='min-width:320px;max-width:420px;position:sticky;top:8px'>" +
@@ -507,17 +505,17 @@ func dashboardGraphSvg(g any) string {
 	m.WriteString("<details style='margin-top:8px'><summary><b>Conflict matrix</b> (hover a cell for files)</summary>" +
 		"<table style='width:auto;font-size:12px'><tr><th></th>")
 	for _, n := range ns {
-		m.WriteString("<th>#" + PyStr(n) + "</th>")
+		m.WriteString("<th>#" + Str(n) + "</th>")
 	}
 	m.WriteString("</tr>")
 	for _, r := range ns {
 		v, _ := nodes.Lookup(r)
-		fmt.Fprintf(&m, "<tr><th title='%s'>#%s</th>", dashboardEsc(Idx(v, "title")), PyStr(r))
+		fmt.Fprintf(&m, "<tr><th title='%s'>#%s</th>", dashboardEsc(Idx(v, "title")), Str(r))
 		for _, c := range ns {
 			mm := minMax(r, c)
 			f := cmap[[2]any{dashboardKey(mm[0]), dashboardKey(mm[1])}]
 			switch {
-			case PyEqual(r, c):
+			case JSONEqual(r, c):
 				m.WriteString("<td style='background:#2a2a2a'></td>")
 			case Truthy(f):
 				files := dashboardIter(f)
@@ -525,7 +523,7 @@ func dashboardGraphSvg(g any) string {
 				for i, file := range files {
 					s, ok := file.(string)
 					if !ok {
-						panic(TypeError(fmt.Sprintf("sequence item %d: expected str instance, %s found", i, pyTypeName(file))))
+						panic(TypeError(fmt.Sprintf("sequence item %d: expected str instance, %s found", i, typeName(file))))
 					}
 					parts[i] = s
 				}
@@ -574,9 +572,9 @@ func dashboardRunnersPanel(s any) string {
 	}
 	var rows strings.Builder
 	for _, o := range osSet.SortedKeys() {
-		key := PyStr(o)
+		key := Str(o)
 		fmt.Fprintf(&rows, "<tr><td>%s</td><td>%s</td><td>%s</td></tr>", dashboardEsc(o),
-			PyStr(dashboardGet(running, key, 0)), PyStr(dashboardGet(waitingRunners, key, 0)))
+			Str(dashboardGet(running, key, 0)), Str(dashboardGet(waitingRunners, key, 0)))
 	}
 	byKind := IdxMap(u, "by_kind")
 	kindKeys := byKind.Keys()
@@ -585,7 +583,7 @@ func dashboardRunnersPanel(s any) string {
 	})
 	var kindParts []string
 	for _, k := range kindKeys {
-		kindParts = append(kindParts, dashboardEsc(k)+": "+PyStr(byKind.Get(k)))
+		kindParts = append(kindParts, dashboardEsc(k)+": "+Str(byKind.Get(k)))
 	}
 	kinds := strings.Join(kindParts, ", ")
 	if kinds == "" {
@@ -594,7 +592,7 @@ func dashboardRunnersPanel(s any) string {
 	oldest := IdxMap(u, "oldest_wait_min")
 	var waitParts []string
 	for _, k := range oldest.Keys() {
-		waitParts = append(waitParts, dashboardEsc(k)+" "+PyStr(oldest.Get(k))+" min")
+		waitParts = append(waitParts, dashboardEsc(k)+" "+Str(oldest.Get(k))+" min")
 	}
 	waits := strings.Join(waitParts, ", ")
 	if waits == "" {
@@ -635,7 +633,7 @@ func dashboardRunnersPanel(s any) string {
 			y := FormatFloat(H-lf*H/mx, 1)
 			limitLine = fmt.Sprintf("<line x1=0 x2=%d y1=%s y2=%s stroke='#555' stroke-dasharray='4,3'/>", W, y, y) +
 				fmt.Sprintf("<text x=4 y=%s fill='#888' font-size=10>%s runner limit</text>",
-					FormatFloat(math.Max(10, H-lf*H/mx-3), 1), PyStr(limit))
+					FormatFloat(math.Max(10, H-lf*H/mx-3), 1), Str(limit))
 		}
 		spark = fmt.Sprintf("<svg width=%d height=%d style='background:#151515'>", W, H+14) + limitLine +
 			fmt.Sprintf("<polyline fill=none stroke='#66bb6a' stroke-width=2 points='%s'/><polyline fill=none stroke='#ef5350' stroke-width=2 points='%s'/>", pts(1), pts(2)) +
@@ -645,7 +643,7 @@ func dashboardRunnersPanel(s any) string {
 	return fmt.Sprintf("<div class=grid><div class=card><b>Hosted runner jobs</b> <small>as of %s</small>", dashboardEsc(dashboardGet(u, "at", nil))) +
 		fmt.Sprintf("<table style='width:auto'><tr><th>OS</th><th>Running</th><th>Waiting</th></tr>%s", rows.String()) +
 		fmt.Sprintf("<tr><th>Total</th><th>%s</th><th>%s</th></tr></table>",
-			PyStr(dashboardSum(IdxMap(u, "running").Values())), PyStr(dashboardSum(IdxMap(u, "waiting").Values()))) +
+			Str(dashboardSum(IdxMap(u, "running").Values())), Str(dashboardSum(IdxMap(u, "waiting").Values()))) +
 		fmt.Sprintf("<div><small>Running by kind: %s</small></div><div><small>Longest wait: %s</small></div></div>", kinds, waits) +
 		fmt.Sprintf("<div class=card>%s</div></div>", spark)
 }
@@ -674,7 +672,7 @@ func dashboardEventsPanel() string {
 	consumers := NewMap(eventsDefaultConsumer, NewMap())
 	journalConsumers := IdxMap(journal, "consumers")
 	if journalConsumers == nil {
-		panic(TypeError("'NoneType' object is not a mapping"))
+		panic(TypeError("expected an object, got null"))
 	}
 	consumers.Update(journalConsumers)
 	names := consumers.Keys()
@@ -684,7 +682,7 @@ func dashboardEventsPanel() string {
 		row := consumers.Get(name)
 		fmt.Fprintf(&statuses, "<li><b>%s</b>: last consumed %s · %s pending</li>",
 			dashboardEsc(name), dashboardEsc(dashboardGet(row, "last_consumed", "never")),
-			PyStr(dashboardArith(len(events), dashboardGet(row, "cursor", 0), '-')))
+			Str(dashboardArith(len(events), dashboardGet(row, "cursor", 0), '-')))
 	}
 	var recent strings.Builder
 	for _, row := range dashboardReversed(dashboardTail(events, 20)) {
@@ -713,7 +711,7 @@ func dashboardReviewPanel(data any) string {
 	m, ok := data.(*Map)
 	if !ok || !m.Has("weekly_reviews") {
 		if !ok {
-			panic(TypeError(fmt.Sprintf("argument of type '%s' is not iterable", pyTypeName(data))))
+			panic(TypeError(fmt.Sprintf("argument of type '%s' is not iterable", typeName(data))))
 		}
 		return ""
 	}
@@ -723,13 +721,13 @@ func dashboardReviewPanel(data any) string {
 	if Truthy(n) {
 		four := Idx(weekly, "four_or_more")
 		report = fmt.Sprintf("Tracked merges, last 7 days: p90 %s rounds; %s/%s (%s) with 4+ rounds.",
-			PyStr(Idx(weekly, "p90")), PyStr(four), PyStr(n), dashboardPercent(dashboardFloat(four)/dashboardFloat(n)))
+			Str(Idx(weekly, "p90")), Str(four), Str(n), dashboardPercent(dashboardFloat(four)/dashboardFloat(n)))
 	}
 	var escalated strings.Builder
 	for _, row := range dashboardIter(m.GetOr("review_rounds", []any{})) {
 		if Idx(row, "merged") == nil && dashboardCompare(Idx(row, "rounds"), lifecycleModelReviewEscalation) >= 0 {
 			fmt.Fprintf(&escalated, "<li><a href='%s/pull/%s'>PR #%s</a>: %s Copilot review rounds</li>",
-				dashboardEsc(P.Web), PyStr(Idx(row, "pr")), PyStr(Idx(row, "pr")), PyStr(Idx(row, "rounds")))
+				dashboardEsc(P.Web), Str(Idx(row, "pr")), Str(Idx(row, "pr")), Str(Idx(row, "rounds")))
 		}
 	}
 	return fmt.Sprintf("<h2>Copilot review rounds</h2><p>%s</p><ul>%s</ul>", report, escalated.String())
@@ -780,7 +778,7 @@ func dashboardQuestionDetails(q any) string {
 func dashboardLower(v any) string {
 	s, ok := v.(string)
 	if !ok {
-		panic(&PyErr{Type: "AttributeError", Msg: fmt.Sprintf("'%s' object has no attribute 'lower'", pyTypeName(v))})
+		panic(&PyErr{Type: "AttributeError", Msg: fmt.Sprintf("'%s' object has no attribute 'lower'", typeName(v))})
 	}
 	return strings.ToLower(s)
 }
@@ -868,7 +866,7 @@ func dashboardPage() string {
 		prs.Set(Idx(pr, "number"), pr)
 	}
 	for _, row := range dashboardIter(dashboardLoad(filepath.Join(dashboardHere(), "train.json"), []any{})) {
-		if !PyEqual(dashboardGet(row, "stage", nil), "waiting-capacity") {
+		if !JSONEqual(dashboardGet(row, "stage", nil), "waiting-capacity") {
 			continue
 		}
 		n := Idx(row, "pr")
@@ -910,8 +908,8 @@ func dashboardPage() string {
 				if Truthy(dashboardGet(stack, "unknown", nil)) {
 					gh = append(gh, "stack membership unknown")
 				} else {
-					gh = append(gh, fmt.Sprintf("stack #%s (%s/%s)", PyStr(Idx(stack, "number")),
-						PyStr(Idx(stack, "position")), PyStr(Idx(stack, "size"))))
+					gh = append(gh, fmt.Sprintf("stack #%s (%s/%s)", Str(Idx(stack, "number")),
+						Str(Idx(stack, "position")), Str(Idx(stack, "size"))))
 				}
 			}
 			gh = append(gh, dashboardLower(dashboardOr(dashboardGet(t, "merge", nil), "")))
@@ -919,15 +917,15 @@ func dashboardPage() string {
 				gh = append(gh, "queue: "+dashboardLower(Idx(t, "queue")))
 			}
 			if Truthy(dashboardGet(t, "unresolved", nil)) {
-				gh = append(gh, PyStr(Idx(t, "unresolved"))+" open threads")
+				gh = append(gh, Str(Idx(t, "unresolved"))+" open threads")
 			}
 		}
 		if count := rounds.Get(dashboardGet(pr, "number", nil), nil); count != nil {
-			gh = append(gh, PyStr(count)+" Copilot rounds")
+			gh = append(gh, Str(count)+" Copilot rounds")
 		}
 		var issues []string
 		for _, n := range dashboardIter(dashboardGet(t, "issues", []any{})) {
-			issues = append(issues, fmt.Sprintf("<a href='%s/issues/%s'>#%s</a>", repo, PyStr(n), PyStr(n)))
+			issues = append(issues, fmt.Sprintf("<a href='%s/issues/%s'>#%s</a>", repo, Str(n), Str(n)))
 		}
 		var ghText []string
 		for _, x := range gh {
@@ -949,13 +947,13 @@ func dashboardPage() string {
 			return "done"
 		case Truthy(dashboardGet(t, "queue", nil)):
 			return "queue"
-		case PyEqual(dashboardGet(pr, "stage", nil), "waiting-capacity"):
+		case JSONEqual(dashboardGet(pr, "stage", nil), "waiting-capacity"):
 			return "waiting-capacity"
 		case !Truthy(t):
 			return "unknown"
 		case Truthy(dashboardGet(t, "draft", nil)):
 			return "draft"
-		case PyEqual(dashboardGet(t, "merge", nil), "DIRTY"):
+		case JSONEqual(dashboardGet(t, "merge", nil), "DIRTY"):
 			return "conflict"
 		}
 		return "ready"
@@ -1009,7 +1007,7 @@ func dashboardPage() string {
 		name := dashboardGet(m, "name", nil)
 		liveMap, ok := live.(*Map)
 		if !ok {
-			panic(&PyErr{Type: "AttributeError", Msg: fmt.Sprintf("'%s' object has no attribute 'get'", pyTypeName(live))})
+			panic(&PyErr{Type: "AttributeError", Msg: fmt.Sprintf("'%s' object has no attribute 'get'", typeName(live))})
 		}
 		var found any = NewMap()
 		if key, ok := hostNames.Get(name, name).(string); ok {
@@ -1022,7 +1020,7 @@ func dashboardPage() string {
 		}
 		h, ok := found.(*Map)
 		if !ok {
-			panic(&PyErr{Type: "AttributeError", Msg: fmt.Sprintf("'%s' object has no attribute 'get'", pyTypeName(found))})
+			panic(&PyErr{Type: "AttributeError", Msg: fmt.Sprintf("'%s' object has no attribute 'get'", typeName(found))})
 		}
 		if !Truthy(h.Get("reachable")) {
 			return "<div><small>unreachable</small></div>"
@@ -1031,7 +1029,7 @@ func dashboardPage() string {
 		for _, r := range dashboardIter(h.GetOr("leases", []any{})) {
 			state := Idx(r, "state")
 			color := "#455a64"
-			if PyEqual(state, "held") || PyEqual(state, "running") {
+			if JSONEqual(state, "held") || JSONEqual(state, "running") {
 				color = "#2e7d32"
 			}
 			mem, minUnit, unit, restarting := "", "", "", ""
@@ -1064,7 +1062,7 @@ func dashboardPage() string {
 	var machines strings.Builder
 	for _, m := range dashboardIter(dashboardGet(s, "machines", []any{})) {
 		color := "#757575"
-		if PyEqual(dashboardGet(m, "status", nil), "busy") {
+		if JSONEqual(dashboardGet(m, "status", nil), "busy") {
 			color = "#2e7d32"
 		}
 		fmt.Fprintf(&machines, "<div class=card><b>%s</b> <small>%s</small><br>", dashboardEsc(dashboardGet(m, "name", nil)), dashboardEsc(dashboardGet(m, "os", nil)))
@@ -1086,7 +1084,7 @@ func dashboardPage() string {
 	certs := dashboardIter(dashboardGet(s, "certs", []any{}))
 	hosts := newDashboardDict()
 	for _, c := range certs {
-		if status := dashboardGet(c, "status", nil); PyEqual(status, "queued") || PyEqual(status, "running") {
+		if status := dashboardGet(c, "status", nil); JSONEqual(status, "queued") || JSONEqual(status, "running") {
 			h := dashboardOr(dashboardGet(c, "host", nil), "?")
 			list, _ := hosts.Get(h, nil).([]any)
 			hosts.Set(h, append(list, c))
@@ -1096,7 +1094,7 @@ func dashboardPage() string {
 	for _, h := range hosts.SortedKeys() {
 		cs, _ := hosts.Get(h, nil).([]any)
 		certHosts.WriteString("<div class=card><b>" + dashboardEsc(h) + "</b><br>")
-		for _, c := range dashboardSortedBy(cs, func(c any) any { return !PyEqual(Idx(c, "status"), "running") }, false) {
+		for _, c := range dashboardSortedBy(cs, func(c any) any { return !JSONEqual(Idx(c, "status"), "running") }, false) {
 			fmt.Fprintf(&certHosts, "<div><span class=tag style='background:%s'>%s</span> ", certColor(Idx(c, "status")), dashboardEsc(Idx(c, "status")))
 			fmt.Fprintf(&certHosts, "#%s %s <small>%s since %s</small></div>", dashboardEsc(Idx(c, "pr")), dashboardEsc(Idx(c, "target")),
 				dashboardEsc(dashboardGet(c, "sha", nil)), dashboardEsc(dashboardGet(c, "at", nil)))
@@ -1137,7 +1135,7 @@ func dashboardPage() string {
 	for _, group := range agentGroups {
 		var gs []any
 		for _, g := range allAgents {
-			if PyEqual(dashboardGet(g, "status", nil), group[0]) {
+			if JSONEqual(dashboardGet(g, "status", nil), group[0]) {
 				gs = append(gs, g)
 			}
 		}
@@ -1150,7 +1148,7 @@ func dashboardPage() string {
 	}
 	var doneAgentList []any
 	for _, g := range allAgents {
-		if PyEqual(dashboardGet(g, "status", nil), "done") {
+		if JSONEqual(dashboardGet(g, "status", nil), "done") {
 			doneAgentList = append(doneAgentList, g)
 		}
 	}
@@ -1216,12 +1214,12 @@ func dashboardPage() string {
 	}
 	var summaryParts []string
 	for _, k := range counts.SortedKeys() {
-		summaryParts = append(summaryParts, fmt.Sprintf("%s: %s", PyStr(k), PyStr(counts.Get(k, 0))))
+		summaryParts = append(summaryParts, fmt.Sprintf("%s: %s", Str(k), Str(counts.Get(k, 0))))
 	}
 	summary := strings.Join(summaryParts, " · ")
 	azure := azureBudgetStatus(P, time.Time{})
 	azureLine := ""
-	if !PyEqual(Idx(azure, "status"), "disabled") {
+	if !JSONEqual(Idx(azure, "status"), "disabled") {
 		azureLine = "<p>" + dashboardEsc(azureBudgetSummary(azure)) + "</p>"
 	}
 	return `<!doctype html><html><head><meta charset=utf-8>
@@ -1277,33 +1275,6 @@ func dashboardSend(w http.ResponseWriter, code int, body, ctype string) {
 	io.WriteString(w, body)
 }
 
-// dashboardSendError is BaseHTTPRequestHandler.send_error for methods
-// without a do_METHOD handler.
-func dashboardSendError(w http.ResponseWriter, method string) {
-	body := fmt.Sprintf(`<!DOCTYPE HTML>
-<html lang="en">
-    <head>
-        <meta charset="utf-8">
-        <title>Error response</title>
-    </head>
-    <body>
-        <h1>Error response</h1>
-        <p>Error code: 501</p>
-        <p>Message: Unsupported method (%s).</p>
-        <p>Error code explanation: 501 - Server does not support this operation.</p>
-    </body>
-</html>
-`, HTMLEscapeNoQuote(pyStrRepr(method)))
-	h := w.Header()
-	h.Set("Connection", "close")
-	h.Set("Content-Type", "text/html;charset=utf-8")
-	h.Set("Content-Length", strconv.Itoa(len(body)))
-	w.WriteHeader(http.StatusNotImplemented)
-	if method != "HEAD" {
-		io.WriteString(w, body)
-	}
-}
-
 // dashboardHandler is Handler (do_GET / do_POST).
 type dashboardHandler struct{}
 
@@ -1315,7 +1286,8 @@ func (dashboardHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "POST":
 		dashboardDoPost(w, r, path)
 	default:
-		dashboardSendError(w, r.Method)
+		w.Header().Set("Allow", "GET, POST")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
 }
 
@@ -1438,7 +1410,7 @@ func dashboardDoPost(w http.ResponseWriter, r *http.Request, path string) {
 	}
 	Questions(false, func(qs []any) []any {
 		for _, q := range qs {
-			if PyStr(Idx(q, "id")) == qid && !Truthy(dashboardGet(q, "answer", nil)) {
+			if Str(Idx(q, "id")) == qid && !Truthy(dashboardGet(q, "answer", nil)) {
 				m := q.(*Map)
 				m.Set("answer", answer)
 				m.Set("answered_at", Strftime("%Y-%m-%d %H:%M", app.Clock.Now()))
@@ -1450,39 +1422,27 @@ func dashboardDoPost(w http.ResponseWriter, r *http.Request, path string) {
 	w.WriteHeader(http.StatusSeeOther)
 }
 
-// dashboardListenError converts a listen failure to Python's OSError text.
+// dashboardListenError wraps a listen failure.
 func dashboardListenError(err error) *PyErr {
-	var errno syscall.Errno
-	if errors.As(err, &errno) {
-		text := errno.Error()
-		if text != "" {
-			r, size := utf8.DecodeRuneInString(text)
-			text = string(unicode.ToUpper(r)) + text[size:]
-		}
-		return &PyErr{Type: "OSError", Msg: fmt.Sprintf("[Errno %d] %s", int(errno), text), Cause: err}
-	}
-	var dnsErr *net.DNSError
-	if errors.As(err, &dnsErr) {
-		return &PyErr{Type: "OSError", Msg: "[Errno 8] nodename nor servname provided, or not known", Cause: err}
-	}
 	return &PyErr{Type: "OSError", Msg: err.Error(), Cause: err}
 }
 
 func dashboardMain(argv []string) int {
-	parser := NewParser("Serve all coordinator dashboard pages.")
-	parser.Add("--bind").SetDefault(P.Get("dashboard", "host", "127.0.0.1"))
-	parser.Add("--port").SetType("int").SetDefault(P.Get("dashboard", "port", 8787))
-	parser.Add("--read-only").SetAction("store_true").SetDefault(!Truthy(P.Get("dashboard", "allow_answers", false)))
-	args := parser.Parse(argv)
-	dashboardReadOnly = args.Bool("read_only")
-	bind := PyStr(args["bind"])
-	port, _ := AsInt(args["port"])
-	listener, err := net.Listen("tcp4", net.JoinHostPort(bind, strconv.Itoa(port)))
+	cl := newCommandLine("dashboard", "", "Serve all coordinator dashboard pages.")
+	defaultPort, _ := AsInt(P.Get("dashboard", "port", 8787))
+	bind := cl.String("bind", Str(P.Get("dashboard", "host", "127.0.0.1")), "listen `address`")
+	port := cl.Int("port", defaultPort, "listen `port` (0 picks a free one)")
+	readOnly := cl.Bool("read-only", !Truthy(P.Get("dashboard", "allow_answers", false)), "refuse answers to questions")
+	if _, err := cl.Parse(argv); err != nil {
+		return cl.Fail(err)
+	}
+	dashboardReadOnly = *readOnly
+	listener, err := net.Listen("tcp4", net.JoinHostPort(*bind, strconv.Itoa(*port)))
 	if err != nil {
 		panic(dashboardListenError(err))
 	}
 	defer listener.Close()
-	fmt.Fprintf(app.Stdout, "Dashboard: http://%s:%d\n", bind, listener.Addr().(*net.TCPAddr).Port)
+	fmt.Fprintf(app.Stdout, "Dashboard: http://%s:%d\n", *bind, listener.Addr().(*net.TCPAddr).Port)
 	flushStdout()
 	server := &http.Server{Handler: dashboardHandler{}, ErrorLog: log.New(io.Discard, "", 0)}
 	if err := server.Serve(listener); err != nil {

@@ -1,7 +1,7 @@
 package main
 
 // Archive small evidence files and remove explicitly named finished
-// worktrees (wt_clean.py).
+// worktrees.
 
 import (
 	"fmt"
@@ -63,7 +63,7 @@ func wtCleanSuffix(name string) string {
 // wtCleanArchive copies small evidence files from the worktree's output
 // directory into DATA/archive/NAME.
 func wtCleanArchive(worktree string) {
-	output := filepath.Join(worktree, PyStr(P.Get("cleanup", "output_directory", "out")))
+	output := filepath.Join(worktree, Str(P.Get("cleanup", "output_directory", "out")))
 	destination := filepath.Join(P.Data, "archive", filepath.Base(worktree))
 	var files []string
 	filepath.WalkDir(output, func(path string, d fs.DirEntry, err error) error {
@@ -157,13 +157,14 @@ func wtCleanInboundLink(worktree string, others []string) string {
 }
 
 func wtCleanMain(args []string) int {
-	parser := NewParser(wtCleanDoc)
-	parser.Add("paths").SetNargs("*")
-	parser.Add("--from").SetDest("file").SetHelp("read one worktree path per line")
-	parser.Add("--apply").SetAction("store_true").SetHelp("remove eligible worktrees; default is a dry run")
-	opts := parser.Parse(args)
-	paths := opts.List("paths")
-	if file := opts.Str("file"); file != "" {
+	cl := newCommandLine("worktree-clean", "[PATH...]", wtCleanDoc)
+	from := cl.String("from", "", "read one worktree path per line from `file`")
+	apply := cl.Bool("apply", false, "remove eligible worktrees; default is a dry run")
+	paths, err := cl.Parse(args)
+	if err != nil {
+		return cl.Fail(err)
+	}
+	if file := *from; file != "" {
 		for _, line := range splitLines(ReadText(file)) {
 			if strings.TrimSpace(line) != "" {
 				paths = append(paths, line)
@@ -179,7 +180,7 @@ func wtCleanMain(args []string) int {
 	for _, r := range LoadList(filepath.Join(P.Data, "train.json")) {
 		row, _ := r.(*Map)
 		if st := row.Get("stage"); st != "closed" && st != "merged" {
-			active[Resolve(PyStr(Idx(row, "worktree")))] = true
+			active[Resolve(Str(Idx(row, "worktree")))] = true
 		}
 	}
 	for _, path := range paths {
@@ -208,7 +209,7 @@ func wtCleanMain(args []string) int {
 			fmt.Fprintf(app.Stdout, "SKIP %s: %s depends on it; relocate the shared input first\n", worktree, link)
 			continue
 		}
-		if opts.Bool("apply") {
+		if *apply {
 			wtCleanArchive(worktree)
 			wtCleanGit(P.Checkout, "worktree", "remove", worktree)
 			fmt.Fprintf(app.Stdout, "Removed %s\n", worktree)

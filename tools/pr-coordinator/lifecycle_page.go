@@ -1,7 +1,6 @@
 package main
 
-// Self-contained dark dashboard extension for the lifecycle snapshot
-// (lifecycle_page.py).
+// Self-contained dark dashboard extension for the lifecycle snapshot.
 
 import (
 	"os"
@@ -65,13 +64,13 @@ func lifecyclePageRenderPage(snapshot, cache, history lifecyclePageVersion) stri
 	if Truthy(data) {
 		d, ok := data.(*Map)
 		if !ok {
-			panic(TypeError("'" + pyTypeName(data) + "' object does not support item assignment"))
+			panic(TypeError("'" + typeName(data) + "' object does not support item assignment"))
 		}
 		c, _ := lifecyclePageRead(cache.Path).(*Map)
 		h, _ := lifecyclePageRead(history.Path).(*Map)
 		d.Set("flow", lifecycleFlowOverview(d, c, h))
 	}
-	snap := strings.ReplaceAll(JSONDumps(data, DumpOpts{Indent: -1, Separators: [2]string{",", ":"}}), "<", "\\u003c")
+	snap := strings.ReplaceAll(JSONCompact(data), "<", "\\u003c")
 	page := strings.Replace(strings.ReplaceAll(lifecyclePageTemplate(), "__REPO_PATH__", strings.ToLower(P.Repo)), "__SNAPSHOT__", snap, 1)
 	lifecyclePageCacheKey, lifecyclePageCacheVal, lifecyclePageCacheRep = &key, page, P.Repo
 	return page

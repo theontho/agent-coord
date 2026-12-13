@@ -1,7 +1,6 @@
 package main
 
-// Review evidence and ready-router plans for exact-head certification
-// (cert_policy.py).
+// Review evidence and ready-router plans for exact-head certification.
 
 import (
 	"fmt"
@@ -61,7 +60,7 @@ func certPolicyReviewStartSeconds() float64 {
 	v := P.Get("drafts", "review_start_seconds", 1800)
 	f, ok := AsFloat(v)
 	if !ok {
-		panic(TypeError("unsupported operand type(s) for >=: 'float' and '" + pyTypeName(v) + "'"))
+		panic(TypeError("unsupported operand type(s) for >=: 'float' and '" + typeName(v) + "'"))
 	}
 	return f
 }
@@ -81,7 +80,7 @@ func certPolicyReviewState(pr int, head string, row *Map) ReviewState {
 	if Idx(row, "headRefOid") != head {
 		return ReviewStateBlocked
 	}
-	pattern := PyStr(P.Get("drafts", "reviewer_pattern",
+	pattern := Str(P.Get("drafts", "reviewer_pattern",
 		`(?i)^(?:app/)?copilot(?:-pull-request-reviewer)?(?:\[bot\])?$`))
 	reviews := landingJSONGh("api", fmt.Sprintf("repos/%s/pulls/%d/reviews", P.Repo, pr), "--paginate", "--slurp")
 	var exact []*Map
@@ -136,7 +135,7 @@ func certPolicyReviewState(pr int, head string, row *Map) ReviewState {
 			for _, n := range nodes {
 				node, _ := n.(*Map)
 				reviewer, _ := node.Get("requestedReviewer").(*Map)
-				login := PyStr(reviewer.GetOr("login", ""))
+				login := Str(reviewer.GetOr("login", ""))
 				if !certPolicyFullmatch(pattern, login) {
 					all = false
 					break
@@ -290,7 +289,7 @@ func certPolicyRoutedTargets(layers map[string]bool, slots *Map) *Map {
 	for _, target := range slots.Keys() {
 		hosts := NewMap()
 		for _, h := range asList(slots.Get(target)) {
-			host := PyStr(h)
+			host := Str(h)
 			var layer any
 			if mapping.Get(target) == "platform" {
 				spec, ok := P.Hosts.Get(host).(*Map)

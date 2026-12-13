@@ -1,7 +1,7 @@
 package main
 
 // Build the offline /tests snapshot from Actions metadata and pytest reports
-// (tests_inventory.py). The bottom of the file holds helpers shared by the
+//. The bottom of the file holds helpers shared by the
 // evidence modules (tests_*, efficiency_*): Python numeric semantics for
 // mixed int/float values, ordering, regex translation and pathlib globbing.
 
@@ -44,24 +44,29 @@ func testsInventoryDays() any { return P.Get("tests", "activity_days", 7) }
 func testsInventoryDaysFloat() float64 {
 	f, ok := AsFloat(testsInventoryDays())
 	if !ok {
-		panic(TypeError("unsupported operand type(s) for /: 'int' and '" + pyTypeName(testsInventoryDays()) + "'"))
+		panic(TypeError("unsupported operand type(s) for /: 'int' and '" + typeName(testsInventoryDays()) + "'"))
 	}
 	return f
 }
 
 // testsInventoryNearestMain prints the project's test selection.
 func testsInventoryNearestMain(args []string) int {
-	parser := NewParser("Print the project's test selection.")
-	parser.Add("files").SetNargs("+").SetHelp("worktree-root-relative changed paths")
-	ns := parser.Parse(args)
+	cl := newCommandLine("nearest-tests", "FILE...", "Print the project's test selection for worktree-root-relative changed paths.")
+	files, err := cl.Parse(args)
+	if err == nil && len(files) == 0 {
+		err = usagef("provide the changed files")
+	}
 	argv := P.Command("tests", "nearest_command", nil, nil)
-	if len(argv) == 0 {
-		parser.Error("no tests.nearest_command configured; select targeted tests manually")
+	if err == nil && len(argv) == 0 {
+		err = usagef("no tests.nearest_command configured; select targeted tests manually")
+	}
+	if err != nil {
+		return cl.Fail(err)
 	}
 	root := strings.TrimRight(Run([]string{"git", "rev-parse", "--show-toplevel"},
 		RunOpts{Capture: true, Check: true, Timeout: 10}).Stdout, "\n")
 	timeout, _ := AsFloat(P.Get("tests", "nearest_timeout", 120))
-	return Run(append(append([]string{}, argv...), ns.List("files")...), RunOpts{Cwd: root, Timeout: timeout}).Code
+	return Run(append(append([]string{}, argv...), files...), RunOpts{Cwd: root, Timeout: timeout}).Code
 }
 
 // testsInventoryLoad is load(path, default).
@@ -70,7 +75,7 @@ func testsInventoryLoad(path string, def any) any { return Load(path, def) }
 // testsInventorySave writes compact JSON, creating the parent directory.
 func testsInventorySave(path string, data any) {
 	MkdirMode(filepath.Dir(path), 0o700, true, true)
-	AtomicText(path, JSONDumps(data, DumpOpts{Indent: -1, Separators: [2]string{",", ":"}}))
+	AtomicText(path, JSONCompact(data))
 }
 
 // testsInventoryRunner is patchable (subprocess.run in api()).
@@ -103,7 +108,7 @@ func testsInventoryAPI(path, key string, params ...[2]string) []any {
 	if key != "__array__" {
 		total := evidenceAsMap(Idx(pages, 0)).GetOr("total_count", 0)
 		if evidenceCompare(len(records), total) < 0 {
-			panic(RuntimeError(fmt.Sprintf("Incomplete result for %s: %d of %s", path, len(records), PyStr(Idx(pages, 0, "total_count")))))
+			panic(RuntimeError(fmt.Sprintf("Incomplete result for %s: %d of %s", path, len(records), Str(Idx(pages, 0, "total_count")))))
 		}
 	}
 	return records
@@ -128,7 +133,7 @@ func evidenceOffset(t time.Time) string {
 func testsInventoryParse(s string) time.Time {
 	t, naive, ok := ParseISO(s)
 	if !ok || strings.TrimSpace(s) != s {
-		panic(ValueError("Invalid isoformat string: " + pyStrRepr(s)))
+		panic(ValueError("Invalid isoformat string: " + strconv.Quote(s)))
 	}
 	if naive {
 		t = time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), time.Local)
@@ -204,7 +209,7 @@ func testsInventoryWorkflowsRuns(workflows []string, start, end time.Time) []any
 		if Truthy(events) {
 			var runs []any
 			for _, event := range evidenceIter(events) {
-				runs = append(runs, testsInventoryListRuns(start, end, workflow, [2]string{"event", PyStr(event)})...)
+				runs = append(runs, testsInventoryListRuns(start, end, workflow, [2]string{"event", Str(event)})...)
 			}
 			groups[i] = runs
 			return
@@ -321,7 +326,7 @@ func (a *JobsAPI) Jobs(rid any, attempt int) []any {
 	more, page := true, 1
 	for more {
 		var data *Map
-		data, more = a.Page(fmt.Sprintf("/%s/actions/runs/%s/attempts/%d/jobs?per_page=100&page=%d", testsInventoryBase(), PyStr(rid), attempt, page))
+		data, more = a.Page(fmt.Sprintf("/%s/actions/runs/%s/attempts/%d/jobs?per_page=100&page=%d", testsInventoryBase(), Str(rid), attempt, page))
 		for _, j := range evidenceIter(Idx(data, "jobs")) {
 			row := NewMap()
 			for _, k := range testsInventoryJobFields {
@@ -350,13 +355,13 @@ func testsInventoryGetRun(run *Map, source testsInventoryJobsSource) (*Map, []st
 		last = IdxInt(run, "run_attempt")
 	}
 	for attempt := 1; attempt <= last; attempt++ {
-		if PyEqual(attempt, runAttempt) && !PyEqual(Idx(run, "status"), "completed") {
+		if JSONEqual(attempt, runAttempt) && !JSONEqual(Idx(run, "status"), "completed") {
 			continue
 		}
-		if PyEqual(attempt, runAttempt) && PyEqual(Idx(run, "conclusion"), "skipped") {
+		if JSONEqual(attempt, runAttempt) && JSONEqual(Idx(run, "conclusion"), "skipped") {
 			continue
 		}
-		path := filepath.Join(testsInventoryRunCache(), fmt.Sprintf("%s-%d.json", PyStr(rid), attempt))
+		path := filepath.Join(testsInventoryRunCache(), fmt.Sprintf("%s-%d.json", Str(rid), attempt))
 		jobs := testsInventoryLoad(path, nil)
 		if jobs == nil {
 			exc := Try(func() {
@@ -364,7 +369,7 @@ func testsInventoryGetRun(run *Map, source testsInventoryJobsSource) (*Map, []st
 				testsInventorySave(path, jobs)
 			}, "RuntimeError", "TimeoutExpired")
 			if exc != nil {
-				failures = append(failures, fmt.Sprintf("%s/%d: %s", PyStr(rid), attempt, exc.Msg))
+				failures = append(failures, fmt.Sprintf("%s/%d: %s", Str(rid), attempt, exc.Msg))
 				continue
 			}
 		}
@@ -379,7 +384,7 @@ var testsInventoryRunFields = []string{"id", "name", "path", "event", "status", 
 func testsInventoryFetchActivity(now time.Time) ([]any, []string) {
 	MkdirMode(testsInventoryRunCache(), 0o777, false, true)
 	var workflows []string
-	for _, file := range evidenceGlob(testsInventoryRoot(), PyStr(P.Get("tests", "workflow_glob", ".github/workflows/*.y*ml"))) {
+	for _, file := range evidenceGlob(testsInventoryRoot(), Str(P.Get("tests", "workflow_glob", ".github/workflows/*.y*ml"))) {
 		workflows = append(workflows, filepath.Base(file))
 	}
 	days := testsInventoryDaysFloat()
@@ -410,7 +415,7 @@ func testsInventoryCollectAttempts(runs []any) ([]any, []string) {
 	MkdirMode(testsInventoryRunCache(), 0o777, false, true)
 	skipped := 0
 	for _, run := range runs {
-		if PyEqual(Idx(run, "conclusion"), "skipped") {
+		if JSONEqual(Idx(run, "conclusion"), "skipped") {
 			skipped++
 		}
 	}
@@ -503,10 +508,10 @@ func testsInventoryReadActivity() *Map {
 			last = IdxInt(run, "run_attempt")
 		}
 		for attempt := 1; attempt <= last; attempt++ {
-			if PyEqual(attempt, run.Get("run_attempt")) && PyEqual(Idx(run, "conclusion"), "skipped") {
+			if JSONEqual(attempt, run.Get("run_attempt")) && JSONEqual(Idx(run, "conclusion"), "skipped") {
 				continue
 			}
-			jobs := testsInventoryLoad(filepath.Join(testsInventoryRunCache(), fmt.Sprintf("%s-%d.json", PyStr(Idx(run, "id")), attempt)), nil)
+			jobs := testsInventoryLoad(filepath.Join(testsInventoryRunCache(), fmt.Sprintf("%s-%d.json", Str(Idx(run, "id")), attempt)), nil)
 			if jobs != nil {
 				attempts.Set(strconv.Itoa(attempt), jobs)
 			}
@@ -518,21 +523,25 @@ func testsInventoryReadActivity() *Map {
 
 // testsInventoryMain is the `tests` command.
 func testsInventoryMain(args []string) int {
-	parser := NewParser(testsInventoryDoc)
-	mode := parser.AddMutex(false)
-	mode.Add("--jobs-only").SetAction("store_true").SetHelp("Collect GitHub job attempts without building the dashboard snapshot.")
-	mode.Add("--refresh").SetAction("store_true").SetHelp("Contact GitHub and SSH certification hosts to refresh all sources.")
-	mode.Add("--annotations").SetAction("store_true").SetHelp("Build from cached inputs and fetch missing failure annotations from GitHub.")
-	mode.Add("--resume-jobs").SetAction("store_true").SetHelp("Finish job collection using the existing run list.")
-	ns := parser.Parse(args)
-	if ns.Bool("jobs_only") || ns.Bool("refresh") || ns.Bool("resume_jobs") {
+	cl := newCommandLine("tests", "", testsInventoryDoc)
+	jobsOnly := cl.Bool("jobs-only", false, "collect GitHub job attempts without building the dashboard snapshot")
+	refresh := cl.Bool("refresh", false, "contact GitHub and SSH certification hosts to refresh all sources")
+	annotations := cl.Bool("annotations", false, "build from cached inputs and fetch missing failure annotations from GitHub")
+	resumeJobs := cl.Bool("resume-jobs", false, "finish job collection using the existing run list")
+	if _, err := cl.Parse(args); err != nil {
+		return cl.Fail(err)
+	}
+	if cl.NFlag() > 1 {
+		return cl.Fail(usagef("--jobs-only, --refresh, --annotations and --resume-jobs are mutually exclusive"))
+	}
+	if *jobsOnly || *refresh || *resumeJobs {
 		var collectedAt any
 		var runs []any
 		var errors []string
-		if ns.Bool("resume_jobs") {
+		if *resumeJobs {
 			saved := testsInventoryLoad(testsInventoryRunList(), NewMap())
 			if !Truthy(saved) {
-				parser.Error("No saved run list. Use --jobs-only first.")
+				return cl.Fail(usagef("no saved run list; use --jobs-only first"))
 			}
 			collectedAt = Idx(saved, "collected_at")
 			runs, errors = testsInventoryCollectAttempts(evidenceIter(Idx(saved, "runs")))
@@ -545,11 +554,11 @@ func testsInventoryMain(args []string) int {
 		fmt.Fprintf(app.Stdout, "Collected %d runs; %d unavailable job attempts.\n", len(runs), len(errors))
 		flushStdout()
 	}
-	if ns.Bool("refresh") {
+	if *refresh {
 		testsReportsRefresh(false)
 	}
-	if !ns.Bool("jobs_only") && !ns.Bool("resume_jobs") {
-		snapshot := testsMetricsBuild(ns.Bool("annotations") || ns.Bool("refresh"))
+	if !*jobsOnly && !*resumeJobs {
+		snapshot := testsMetricsBuild(*annotations || *refresh)
 		fmt.Fprintf(app.Stdout, "Wrote %s: %d job families, %d test IDs\n", filepath.Base(testsInventoryCache()),
 			evidenceLen(Idx(snapshot, "jobs")), evidenceLen(Idx(snapshot, "evidence", "tests")))
 	}
@@ -611,7 +620,7 @@ func evidenceIter(v any) []any {
 	case []string:
 		return ToAny(x)
 	}
-	panic(TypeError("'" + pyTypeName(v) + "' object is not iterable"))
+	panic(TypeError(fmt.Sprintf("expected a list, got %s", typeName(v))))
 }
 
 // evidenceAsMap asserts a dict (AttributeError like calling .get on others).
@@ -619,7 +628,7 @@ func evidenceAsMap(v any) *Map {
 	if m, ok := v.(*Map); ok {
 		return m
 	}
-	panic(&PyErr{Type: "AttributeError", Msg: "'" + pyTypeName(v) + "' object has no attribute 'get'"})
+	panic(&PyErr{Type: "AttributeError", Msg: "'" + typeName(v) + "' object has no attribute 'get'"})
 }
 
 // evidenceLen is len(v).
@@ -632,12 +641,12 @@ func evidenceLen(v any) int {
 	case string:
 		return utf8.RuneCountInString(x)
 	}
-	panic(TypeError("object of type '" + pyTypeName(v) + "' has no len()"))
+	panic(TypeError("object of type '" + typeName(v) + "' has no len()"))
 }
 
 func evidenceContains(list []any, v any) bool {
 	for _, x := range list {
-		if PyEqual(x, v) {
+		if JSONEqual(x, v) {
 			return true
 		}
 	}
@@ -676,7 +685,7 @@ func evidenceHashKey(v any) string {
 			}
 			return "n" + strconv.Itoa(n)
 		}
-		return "n" + PyFloatRepr(f)
+		return "n" + Str(f)
 	case string:
 		return "s" + x
 	case []any:
@@ -686,7 +695,7 @@ func evidenceHashKey(v any) string {
 		}
 		return "t(" + strings.Join(parts, "\x00") + ")"
 	}
-	return "r" + PyRepr(v)
+	return "r" + Repr(v)
 }
 
 // evidenceTuple builds a composite hash key.
@@ -720,14 +729,14 @@ func evidenceCompare(a, b any) int {
 	lb, bok := b.([]any)
 	if aok && bok {
 		for i := 0; i < len(la) && i < len(lb); i++ {
-			if PyEqual(la[i], lb[i]) {
+			if JSONEqual(la[i], lb[i]) {
 				continue
 			}
 			return evidenceCompare(la[i], lb[i])
 		}
 		return cmpInt(len(la), len(lb))
 	}
-	panic(TypeError(fmt.Sprintf("'<' not supported between instances of '%s' and '%s'", pyTypeName(a), pyTypeName(b))))
+	panic(TypeError(fmt.Sprintf("'<' not supported between instances of '%s' and '%s'", typeName(a), typeName(b))))
 }
 
 func cmpInt(a, b int) int {
@@ -771,7 +780,7 @@ func evidenceAdd(a, b any) any {
 	x, ok1 := AsFloat(a)
 	y, ok2 := AsFloat(b)
 	if !ok1 || !ok2 {
-		panic(TypeError(fmt.Sprintf("unsupported operand type(s) for +: '%s' and '%s'", pyTypeName(a), pyTypeName(b))))
+		panic(TypeError(fmt.Sprintf("unsupported operand type(s) for +: '%s' and '%s'", typeName(a), typeName(b))))
 	}
 	return x + y
 }
@@ -786,7 +795,7 @@ func evidenceSub(a, b any) any {
 	x, ok1 := AsFloat(a)
 	y, ok2 := AsFloat(b)
 	if !ok1 || !ok2 {
-		panic(TypeError(fmt.Sprintf("unsupported operand type(s) for -: '%s' and '%s'", pyTypeName(a), pyTypeName(b))))
+		panic(TypeError(fmt.Sprintf("unsupported operand type(s) for -: '%s' and '%s'", typeName(a), typeName(b))))
 	}
 	return x - y
 }
@@ -795,7 +804,7 @@ func evidenceSub(a, b any) any {
 func evidenceFloat(v any) float64 {
 	f, ok := AsFloat(v)
 	if !ok {
-		panic(TypeError(fmt.Sprintf("unsupported operand type(s): '%s'", pyTypeName(v))))
+		panic(TypeError(fmt.Sprintf("unsupported operand type(s): '%s'", typeName(v))))
 	}
 	return f
 }
@@ -861,7 +870,7 @@ func evidenceRound(x any, n int) any {
 		v, _ := AsInt(x)
 		return v
 	}
-	return PyRound(evidenceFloat(x), n)
+	return roundTo(evidenceFloat(x), n)
 }
 
 // evidenceMedian is statistics.median over numbers (odd counts return the
@@ -1190,7 +1199,7 @@ func (c *evidenceCounter) Repr() string {
 	sort.SliceStable(keys, func(i, j int) bool { return c.vals[keys[i]] > c.vals[keys[j]] })
 	parts := make([]string, len(keys))
 	for i, k := range keys {
-		parts[i] = PyRepr(c.orig[k]) + ": " + strconv.Itoa(c.vals[k])
+		parts[i] = Repr(c.orig[k]) + ": " + strconv.Itoa(c.vals[k])
 	}
 	return "Counter({" + strings.Join(parts, ", ") + "})"
 }
@@ -1208,7 +1217,7 @@ func evidenceJSONKey(k any) string {
 		}
 		return "false"
 	case float64:
-		return pyJSONFloat(x)
+		return strconv.FormatFloat(x, 'g', -1, 64)
 	}
-	return PyStr(k)
+	return Str(k)
 }

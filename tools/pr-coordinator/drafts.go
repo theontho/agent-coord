@@ -1,11 +1,12 @@
 package main
 
-// Verify and adopt a draft without bypassing the landing train (drafts.py).
+// Verify and adopt a draft without bypassing the landing train.
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -49,7 +50,7 @@ func init() {
 func draftsLandingPrImpl(pr int, draft bool) *Map {
 	row := landingReview(pr)
 	var stack *Stack
-	if !draft && !PyEqual(Idx(row, "baseRefName"), P.Base) && landingOwnerAuthored(row) {
+	if !draft && !JSONEqual(Idx(row, "baseRefName"), P.Base) && landingOwnerAuthored(row) {
 		stack = stackLookup(pr)
 	}
 	o := DefaultEligible()
@@ -74,7 +75,7 @@ func draftsHandoff(pr int, head string) int {
 	if head == "" {
 		head = IdxStr(row, "headRefOid")
 	}
-	if !PyEqual(Idx(row, "headRefOid"), head) {
+	if !JSONEqual(Idx(row, "headRefOid"), head) {
 		panic(ValueError("head changed before handoff"))
 	}
 	if trainRegistered(pr, head) {
@@ -96,7 +97,7 @@ func draftsHandoffWorktree(pr int, head string) (string, string) {
 	release := Locked(fmt.Sprintf("worktree-pr-%d.lock", pr), true, "")
 	defer release()
 	row := IdxMap(landingJSONGh("pr", "view", strconv.Itoa(pr), "--json", "headRefName,headRefOid"))
-	if head != "" && !PyEqual(Idx(row, "headRefOid"), head) {
+	if head != "" && !JSONEqual(Idx(row, "headRefOid"), head) {
 		panic(ValueError("head changed before handoff"))
 	}
 	return worktreesPrepare(pr, row, "train"), IdxStr(row, "headRefName")
@@ -108,7 +109,7 @@ func draftsPyInt(v any) (int, bool) {
 	switch x := v.(type) {
 	case string:
 		var n int
-		if e := Try(func() { n = PyInt(x) }, "ValueError"); e != nil {
+		if e := Try(func() { n = parseInt(x) }, "ValueError"); e != nil {
 			return 0, false
 		}
 		return n, true
@@ -126,7 +127,7 @@ func draftsRunningCerts(pr int, head string) bool {
 		return true
 	}
 	marker, _ := Load(certPolicyReviewMarker(pr), NewMap()).(*Map)
-	if PyEqual(marker.Get("head"), head) {
+	if JSONEqual(marker.Get("head"), head) {
 		attempt, _ := marker.GetOr("route_attempt", NewMap()).(*Map)
 		if reconcileCertPid(attempt, false) != 0 {
 			return true
@@ -138,7 +139,7 @@ func draftsRunningCerts(pr int, head string) bool {
 		row, _ := r.(*Map)
 		sha := row.Get("sha")
 		st := row.Get("status")
-		if !PyEqual(row.Get("pr"), pr) || !(sha == head || sha == pyPrefix(head, 9)) || (st != "queued" && st != "running") {
+		if !JSONEqual(row.Get("pr"), pr) || !(sha == head || sha == pyPrefix(head, 9)) || (st != "queued" && st != "running") {
 			continue
 		}
 		raw, ok := row.Lookup("pid")
@@ -167,7 +168,7 @@ func draftsEvidenceImpl(pr int, head string, state ReviewState) DraftsEvidence {
 
 func draftsBaseHead(pr int, head string) string {
 	row := landingJSONGh("pr", "view", strconv.Itoa(pr), "--json", "baseRefOid,headRefOid")
-	if !PyEqual(Idx(row, "headRefOid"), head) {
+	if !JSONEqual(Idx(row, "headRefOid"), head) {
 		panic(ValueError("head changed while checking the certification plan"))
 	}
 	return IdxStr(row, "baseRefOid")
@@ -176,7 +177,7 @@ func draftsBaseHead(pr int, head string) string {
 func draftsRequired() map[string]bool {
 	out := map[string]bool{}
 	for _, c := range asList(P.Get("drafts", "required_statuses", []any{})) {
-		out[PyStr(c)] = true
+		out[Str(c)] = true
 	}
 	return out
 }
@@ -234,7 +235,7 @@ func draftsRequestCertificationImpl(pr int, head string, targets []string) int {
 		panic(FromOSError(err, log))
 	}
 	defer out.Close()
-	argv := CLI(append(append([]string{"cert-pr", strconv.Itoa(pr)}, targets...), "--head", head)...)
+	argv := CLI(append([]string{"cert-pr", "--head", head, strconv.Itoa(pr)}, targets...)...)
 	proc, err := app.Runner.Start(context.Background(), &Cmd{Args: argv, Stdout: out, Stderr: out, NewSession: true})
 	if err != nil {
 		panic(FromOSError(err, argv[0]))
@@ -246,7 +247,7 @@ func draftsRequestCertificationImpl(pr int, head string, targets []string) int {
 func draftsMarker(pr int, head string) (string, *Map) {
 	path := certPolicyReviewMarker(pr)
 	marker, _ := Load(path, NewMap()).(*Map)
-	if marker == nil || !PyEqual(marker.Get("head"), head) {
+	if marker == nil || !JSONEqual(marker.Get("head"), head) {
 		marker = NewMap("head", head)
 	}
 	return path, marker
@@ -256,7 +257,7 @@ func draftsAwaitReview(pr int, head string) {
 	release := Locked(fmt.Sprintf("draft-prerequisites-%d.lock", pr), true, "")
 	defer release()
 	row := draftsLandingPr(pr, true)
-	if !PyEqual(Idx(row, "headRefOid"), head) {
+	if !JSONEqual(Idx(row, "headRefOid"), head) {
 		return
 	}
 	state := draftsReviewState(pr, head, row)
@@ -281,7 +282,7 @@ func draftsAwaitReview(pr int, head string) {
 			"record a clean independent review for this head and clear any other review blockers", pyPrefix(head, 9))))
 	}
 	if state == ReviewStateMissing && !Truthy(marker.Get("review")) {
-		reviewer := PyStr(P.Get("drafts", "reviewer", "@copilot"))
+		reviewer := Str(P.Get("drafts", "reviewer", "@copilot"))
 		draftsGh(RunOpts{Check: true, Timeout: 90}, "pr", "edit", strconv.Itoa(pr), "--add-reviewer", reviewer)
 		marker.Set("review", true)
 		Save(path, marker)
@@ -294,7 +295,7 @@ func draftsRecordIndependentReview(pr int, head string) {
 		release := Locked(fmt.Sprintf("draft-prerequisites-%d.lock", pr), true, "")
 		defer release()
 		row := draftsLandingPr(pr, true)
-		if !PyEqual(Idx(row, "headRefOid"), head) {
+		if !JSONEqual(Idx(row, "headRefOid"), head) {
 			panic(ValueError("--independent-review must match the full published draft head SHA"))
 		}
 		path, marker := draftsMarker(pr, head)
@@ -319,17 +320,17 @@ func draftsRequestMissing(pr int, head string, result DraftsEvidence, base *stri
 	layers, _ := P.Get("certification", "layers", NewMap()).(*Map)
 	missingTargets := map[string]bool{}
 	for _, target := range slots.Keys() {
-		layer := PyStr(layers.GetOr(target, target))
+		layer := Str(layers.GetOr(target, target))
 		contexts := map[string]bool{}
 		if layer == "platform" {
 			for _, host := range asList(slots.Get(target)) {
-				contexts[P.CertPrefix+PyStr(IdxMap(P.Hosts, PyStr(host)).GetOr("platform", ""))] = true
+				contexts[P.CertPrefix+Str(IdxMap(P.Hosts, Str(host)).GetOr("platform", ""))] = true
 			}
 		} else {
 			contexts[P.CertPrefix+layer] = true
 		}
 		for key := range missing {
-			if (mapping.Has(key) && PyEqual(mapping.Get(key), target)) || (!mapping.Has(key) && contexts[key]) {
+			if (mapping.Has(key) && JSONEqual(mapping.Get(key), target)) || (!mapping.Has(key) && contexts[key]) {
 				missingTargets[target] = true
 				break
 			}
@@ -342,13 +343,13 @@ func draftsRequestMissing(pr int, head string, result DraftsEvidence, base *stri
 	defer release()
 	path, marker := draftsMarker(pr, head)
 	row := draftsLandingPr(pr, true)
-	if !PyEqual(Idx(row, "headRefOid"), head) {
+	if !JSONEqual(Idx(row, "headRefOid"), head) {
 		return false
 	}
 	requested := asList(marker.GetOr("cert", []any{}))
 	requestedSet := map[string]bool{}
 	for _, r := range requested {
-		requestedSet[PyStr(r)] = true
+		requestedSet[Str(r)] = true
 	}
 	targets := []string{}
 	for t := range missingTargets {
@@ -363,7 +364,7 @@ func draftsRequestMissing(pr int, head string, result DraftsEvidence, base *stri
 	if base != nil {
 		wantBase = *base
 	}
-	if !PyEqual(routeAttempt.Get("base"), wantBase) {
+	if !JSONEqual(routeAttempt.Get("base"), wantBase) {
 		routeAttempt = NewMap()
 	}
 	requestCert := accepted && draftsReviewState(pr, head, row).Settled() && !running
@@ -456,13 +457,13 @@ func draftsWatch(pr int) string {
 			idleSince = nil
 		}
 		previousHead = head
-		if draftsComplete(result, planned) && PyEqual(Idx(draftsLandingPr(pr, true), "headRefOid"), head) {
+		if draftsComplete(result, planned) && JSONEqual(Idx(draftsLandingPr(pr, true), "headRefOid"), head) {
 			fmt.Fprintf(app.Stdout, "PR %d head %s: review and certification plan settled\n", pr, pyPrefix(head, 9))
 			return head
 		}
 		statuses, running := result.Statuses, result.Running
 		if !running && draftsBlocking(statuses).Len() > 0 {
-			panic(ValueError(fmt.Sprintf("certification failed on %s: %s", pyPrefix(head, 9), PyRepr(statuses))))
+			panic(ValueError(fmt.Sprintf("certification failed on %s: %s", pyPrefix(head, 9), Repr(statuses))))
 		}
 		if draftsRequestMissing(pr, head, result, base) {
 			idleSince = nil
@@ -476,7 +477,7 @@ func draftsWatch(pr int) string {
 			}
 			if draftsMonotonic()-*idleSince >= grace {
 				panic(ValueError(fmt.Sprintf("no running certification on %s; exact-head review settled, statuses=%s",
-					pyPrefix(head, 9), PyRepr(statuses))))
+					pyPrefix(head, 9), Repr(statuses))))
 			}
 		}
 		draftsSleep(interval)
@@ -495,35 +496,35 @@ func draftsWaitRegistered() bool {
 	if row.Len() == 0 ||
 		Idx(row, "state") != "OPEN" ||
 		Truthy(Idx(row, "isDraft")) ||
-		!PyEqual(Idx(row, "headRefOid"), Idx(previous, "head")) ||
+		!JSONEqual(Idx(row, "headRefOid"), Idx(previous, "head")) ||
 		// GitHub runs no pull_request workflow without a merge ref, so a
 		// conflicted admission would hold every later admission forever.
 		row.Get("mergeable") == "CONFLICTING" {
 		Check(os.Remove(marker))
 		return true
 	}
-	query := URLEncode(
+	query := queryString(
 		[2]any{"head_sha", Idx(previous, "head")},
 		[2]any{"event", "pull_request"},
 		[2]any{"created", ">=" + IdxStr(previous, "since")},
 	)
-	workflow := URLQuote(IdxStr(previous, "workflow"), "")
+	workflow := url.PathEscape(IdxStr(previous, "workflow"))
 	runs := landingJSONGh("api", fmt.Sprintf("repos/%s/actions/workflows/%s/runs?%s", P.Repo, workflow, query))
 	matches := func(r any) bool {
 		row := r.(*Map)
 		pulls, _ := row.Get("pull_requests").([]any)
 		repoMap, _ := row.Get("head_repository").(*Map)
-		repo := PyStr(repoMap.GetOr("full_name", ""))
+		repo := Str(repoMap.GetOr("full_name", ""))
 		title, _ := row.GetOr("display_title", "").(string)
-		if !PyEqual(row.Get("head_sha"), Idx(previous, "head")) || !strings.HasSuffix(title, IdxStr(previous, "suffix")) {
+		if !JSONEqual(row.Get("head_sha"), Idx(previous, "head")) || !strings.HasSuffix(title, IdxStr(previous, "suffix")) {
 			return false
 		}
 		for _, p := range pulls {
-			if PyEqual(Idx(p, "number"), Idx(previous, "pr")) {
+			if JSONEqual(Idx(p, "number"), Idx(previous, "pr")) {
 				return true
 			}
 		}
-		return len(pulls) == 0 && PyEqual(row.Get("head_branch"), Idx(previous, "branch")) && casefold(repo) == casefold(P.Repo)
+		return len(pulls) == 0 && JSONEqual(row.Get("head_branch"), Idx(previous, "branch")) && casefold(repo) == casefold(P.Repo)
 	}
 	for _, r := range IdxList(runs, "workflow_runs") {
 		if matches(r) {
@@ -565,7 +566,7 @@ func draftsTryAdmit(pr int, head, branch string, active func() bool) string {
 	if returned {
 		return reason
 	}
-	if !PyEqual(Idx(draftsReadyPr(pr), "headRefOid"), head) {
+	if !JSONEqual(Idx(draftsReadyPr(pr), "headRefOid"), head) {
 		panic(ValueError("head changed at readiness; not submitted to train"))
 	}
 	return ""
@@ -595,7 +596,7 @@ func draftsAdmitLocked(pr int, head, branch string, active func() bool, capacity
 	}
 	row := draftsLandingPr(pr, true)
 	state := draftsReviewState(pr, head, row)
-	if !PyEqual(Idx(row, "headRefOid"), head) || !draftsComplete(draftsEvidence(pr, head, state), planned) {
+	if !JSONEqual(Idx(row, "headRefOid"), head) || !draftsComplete(draftsEvidence(pr, head, state), planned) {
 		panic(ValueError("exact-head review or certification changed"))
 	}
 	if state == ReviewStateStartTimeout {
@@ -604,7 +605,7 @@ func draftsAdmitLocked(pr int, head, branch string, active func() bool, capacity
 				"Clean independent review was recorded for this head.", head))
 	}
 	row = draftsLandingPr(pr, true)
-	if !PyEqual(Idx(row, "headRefOid"), head) || !draftsReviewState(pr, head, row).Settled() ||
+	if !JSONEqual(Idx(row, "headRefOid"), head) || !draftsReviewState(pr, head, row).Settled() ||
 		(base != nil && draftsBaseHead(pr, head) != *base) {
 		panic(ValueError("draft head, review or certification base changed"))
 	}
@@ -616,7 +617,7 @@ func draftsAdmitLocked(pr int, head, branch string, active func() bool, capacity
 		admission = landingBotAdmission(pr)
 	}
 	if admission != "" {
-		if !PyEqual(Idx(row, "headRefName"), branch) {
+		if !JSONEqual(Idx(row, "headRefName"), branch) {
 			panic(ValueError("bot PR branch changed before readiness"))
 		}
 		// Never reuse an earlier admission when re-admitting the same head.
@@ -637,7 +638,7 @@ func draftsAdmitLocked(pr int, head, branch string, active func() bool, capacity
 	}
 	if admission != "" {
 		ready := draftsLandingPr(pr, false)
-		if !landingAllowedBot(ready) || !PyEqual(Idx(ready, "headRefOid"), head) || !PyEqual(Idx(ready, "headRefName"), branch) {
+		if !landingAllowedBot(ready) || !JSONEqual(Idx(ready, "headRefOid"), head) || !JSONEqual(Idx(ready, "headRefName"), branch) {
 			panic(ValueError("bot PR head or eligibility changed at readiness"))
 		}
 		Save(admission, NewMap("head", head, "branch", branch))
@@ -658,11 +659,11 @@ func draftsFinish(pr int, independentReview string) int {
 		if landingPaused() || Truthy(Idx(row, "mergeQueueEntry")) || Truthy(Idx(row, "autoMergeRequest")) {
 			panic(ValueError("cannot draft a bot PR while paused, queued or set to auto-merge"))
 		}
-		if independentReview != "" && !PyEqual(Idx(row, "headRefOid"), independentReview) {
+		if independentReview != "" && !JSONEqual(Idx(row, "headRefOid"), independentReview) {
 			panic(ValueError("--independent-review must match the full published head SHA"))
 		}
 		draftsGh(RunOpts{Check: true, Timeout: 90}, "pr", "ready", strconv.Itoa(pr), "--undo")
-		if !PyEqual(Idx(draftsLandingPr(pr, true), "headRefOid"), Idx(row, "headRefOid")) {
+		if !JSONEqual(Idx(draftsLandingPr(pr, true), "headRefOid"), Idx(row, "headRefOid")) {
 			panic(ValueError("bot PR head changed during conversion to draft"))
 		}
 		row = row.Copy().Set("isDraft", true)
@@ -673,7 +674,7 @@ func draftsFinish(pr int, independentReview string) int {
 	if !Truthy(Idx(row, "isDraft")) {
 		marker, _ := Load(filepath.Join(P.Data, "ready-admission.json"), NewMap()).(*Map)
 		head := ""
-		if PyEqual(marker.Get("pr"), pr) {
+		if JSONEqual(marker.Get("pr"), pr) {
 			head = IdxStr(marker, "head")
 		}
 		return draftsHandoff(pr, head)
@@ -685,20 +686,28 @@ func draftsFinish(pr int, independentReview string) int {
 }
 
 func draftsMain(command string, args []string) (code int) {
-	parser := NewParser("")
-	parser.Add("pr").SetType("int")
+	cl := newCommandLine(command, "PR", localDesc(command))
+	var independentReview string
 	if command != "handoff" {
-		parser.Add("--independent-review").SetMetavar("SHA").
-			SetHelp("record a completed, clean independent review of the full exact head SHA")
+		cl.StringVar(&independentReview, "independent-review", "",
+			"record a completed, clean independent review of the full exact head `SHA`")
 	}
-	ns := parser.Parse(args)
-	pr := ns.Int("pr")
-	if pr < 1 {
-		parser.Error("provide a positive PR number")
+	rest, err := cl.Parse(args)
+	if err == nil {
+		err = wantArgs(rest, 1, 1, "PR")
+	}
+	var pr int
+	if err == nil {
+		pr, err = positionalInt("PR", rest[0])
+	}
+	if err == nil && pr < 1 {
+		err = usagef("provide a positive PR number")
+	}
+	if err != nil {
+		return cl.Fail(err)
 	}
 	if e := Try(func() {
 		landingAssertOwner()
-		independentReview := ns.Str("independent_review")
 		switch command {
 		case "finish-draft":
 			code = draftsFinish(pr, independentReview)
@@ -726,6 +735,6 @@ func draftsPlanOutcome(pr int, head, base string) string {
 	case string:
 		return v
 	default:
-		return PyStr(v)
+		return Str(v)
 	}
 }

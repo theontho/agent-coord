@@ -1,6 +1,6 @@
 package main
 
-// Refresh, validate and land ready PRs handed off by implementers (train.py).
+// Refresh, validate and land ready PRs handed off by implementers.
 
 import (
 	"fmt"
@@ -114,11 +114,11 @@ func trainLockedJSON(path string, update func(any) any, def any) any {
 // trainRows iterates a train.json value like `for row in rows`.
 func trainRows(v any) []any {
 	if v == nil {
-		panic(TypeError("'NoneType' object is not iterable"))
+		panic(TypeError("expected a list, got null"))
 	}
 	l, ok := v.([]any)
 	if !ok {
-		panic(TypeError("'" + pyTypeName(v) + "' object is not iterable"))
+		panic(TypeError(fmt.Sprintf("expected a list, got %s", typeName(v))))
 	}
 	return l
 }
@@ -126,11 +126,11 @@ func trainRows(v any) []any {
 func trainNow() string { return Strftime("%Y-%m-%d %H:%M", app.Clock.Now()) }
 
 func trainStatusImpl(n int, stage, note string) {
-	trainSh(trainCLI("pr", strconv.Itoa(n), stage, "--machine", "landing train", "--note", note), "", 0)
+	trainSh(trainCLI("pr", "--machine", "landing train", "--note", note, strconv.Itoa(n), stage), "", 0)
 	trainSh(trainCLI("log", fmt.Sprintf("train #%d: %s: %s", n, stage, note)), "", 0)
 	trainLockedJSON(trainPath(), func(t any) any {
 		for _, e := range trainRows(t) {
-			if PyEqual(Idx(e, "pr"), n) {
+			if JSONEqual(Idx(e, "pr"), n) {
 				e.(*Map).UpdateKV("stage", stage, "note", note, "at", trainNow())
 			}
 		}
@@ -166,7 +166,7 @@ func trainStageIn(row any, stages ...string) bool {
 // trainRegistered: an active (not waiting or parked) entry at this head.
 func trainRegistered(pr int, head string) bool {
 	for _, row := range trainRows(Load(trainPath(), []any{})) {
-		if PyEqual(Idx(row, "pr"), pr) && PyEqual(row.(*Map).GetOr("head", head), head) &&
+		if JSONEqual(Idx(row, "pr"), pr) && JSONEqual(row.(*Map).GetOr("head", head), head) &&
 			!trainStageIn(row, trainWaitingCapacity, "blocked", "closed", "merged") {
 			return true
 		}
@@ -194,7 +194,7 @@ func trainRegister(pr int, wt, head string, o TrainRegisterOpts) {
 		if o.Expected != "" {
 			found := false
 			for _, row := range rows {
-				if PyEqual(Idx(row, "pr"), pr) && PyEqual(row.(*Map).Get("token"), o.Expected) {
+				if JSONEqual(Idx(row, "pr"), pr) && JSONEqual(row.(*Map).Get("token"), o.Expected) {
 					found = true
 					break
 				}
@@ -206,7 +206,7 @@ func trainRegister(pr int, wt, head string, o TrainRegisterOpts) {
 		if o.BlockedOnly {
 			found := false
 			for _, row := range rows {
-				if PyEqual(Idx(row, "pr"), pr) && row.(*Map).Get("stage") == "blocked" {
+				if JSONEqual(Idx(row, "pr"), pr) && row.(*Map).Get("stage") == "blocked" {
 					found = true
 					break
 				}
@@ -217,11 +217,11 @@ func trainRegister(pr int, wt, head string, o TrainRegisterOpts) {
 		}
 		for _, r := range rows {
 			row := r.(*Map)
-			if PyEqual(Idx(row, "pr"), pr) && PyEqual(row.GetOr("head", head), head) {
+			if JSONEqual(Idx(row, "pr"), pr) && JSONEqual(row.GetOr("head", head), head) {
 				current := row.Get("stage")
 				if current != "blocked" && current != "closed" && current != "merged" &&
 					!((current == trainWaitingCapacity) != (o.WaitReason != "") ||
-						(o.Readd && !PyEqual(Idx(row, "worktree"), wt))) {
+						(o.Readd && !JSONEqual(Idx(row, "worktree"), wt))) {
 					row.SetDefault("head", head)
 					return rows
 				}
@@ -230,7 +230,7 @@ func trainRegister(pr int, wt, head string, o TrainRegisterOpts) {
 		added = true
 		out := []any{}
 		for _, row := range rows {
-			if !PyEqual(Idx(row, "pr"), pr) {
+			if !JSONEqual(Idx(row, "pr"), pr) {
 				out = append(out, row)
 			}
 		}
@@ -278,7 +278,7 @@ func trainEnqueueChecked(n int, head string, active func() bool) bool {
 	dropped := trainRetry(n, head, "merge-group").Previous("queue-failed_checks")
 	if len(dropped) > 0 {
 		panic(trainRetryLimit(fmt.Sprintf("Merge group failed at %s; diagnose before re-enqueueing. Log: %s",
-			pyPrefix(head, 9), PyStr(dropped[len(dropped)-1])), nil))
+			pyPrefix(head, 9), Str(dropped[len(dropped)-1])), nil))
 	}
 	for attempt := 0; attempt < 2; attempt++ {
 		if !active() || landingPaused() {
@@ -315,7 +315,7 @@ func trainEnqueueChecked(n int, head string, active func() bool) bool {
 				return false
 			}
 			current := trainReview(n)
-			if current.Len() == 0 || !PyEqual(Idx(current, "headRefOid"), head) {
+			if current.Len() == 0 || !JSONEqual(Idx(current, "headRefOid"), head) {
 				return false
 			}
 			trainSh(trainCLI("log", fmt.Sprintf("train #%d: re-checking enqueue gate once; log %s", n, log)), "", 0)
@@ -370,7 +370,7 @@ func trainChecksReady(n int) (bool, bool, []any) { return landingChecks(n) }
 // trainOnlyCancelledRun: a workflow run's only non-success jobs are
 // cancelled ones (plus aggregate gates).
 func trainOnlyCancelledRun(runID any) bool {
-	code, out := trainSh(GhArgv("run", "view", PyStr(runID), "--json", "jobs"), "", 0)
+	code, out := trainSh(GhArgv("run", "view", Str(runID), "--json", "jobs"), "", 0)
 	jobs := []any{}
 	if code == 0 {
 		v, err := JSONLoadsString(out)
@@ -441,13 +441,13 @@ func trainWaitMergedOrRemoved(n int, head, since string, active func() bool) boo
 		}
 		if !trainInQueue(n) {
 			reason, at := trainLastRemoval(n)
-			if Truthy(at) && PyStr(at) >= since {
+			if Truthy(at) && Str(at) >= since {
 				if landingPaused() {
 					trainSleep(120)
 					continue
 				}
 				cancelled := reason == "failed_checks" && trainOnlyCancelled(n)
-				if cancelled && (info == nil || !PyEqual(Idx(info, "headRefOid"), head)) {
+				if cancelled && (info == nil || !JSONEqual(Idx(info, "headRefOid"), head)) {
 					trainNeedAgent(n, fmt.Sprintf("#%d: cancellation-only retry could not safely enqueue; head changed.", n))
 					return false
 				}
@@ -456,7 +456,7 @@ func trainWaitMergedOrRemoved(n int, head, since string, active func() bool) boo
 					if !active() {
 						return false
 					}
-					action.Failed("queue-cancelled", fmt.Sprintf("Merge-group cancellation at %s.", PyStr(at)))
+					action.Failed("queue-cancelled", fmt.Sprintf("Merge-group cancellation at %s.", Str(at)))
 					if !trainEnqueueChecked(n, head, active) {
 						trainNeedAgent(n, fmt.Sprintf("#%d: cancellation-only retry could not safely enqueue.", n))
 						return false
@@ -466,8 +466,8 @@ func trainWaitMergedOrRemoved(n int, head, since string, active func() bool) boo
 					trainSleep(120)
 					continue
 				}
-				why := fmt.Sprintf("#%d was removed from the merge queue (%s at %s); look at the merge-group run.", n, PyStr(reason), PyStr(at))
-				log := action.Failed("queue-"+PyStr(reason), why)
+				why := fmt.Sprintf("#%d was removed from the merge queue (%s at %s); look at the merge-group run.", n, Str(reason), Str(at))
+				log := action.Failed("queue-"+Str(reason), why)
 				trainNeedAgent(n, why+" Log: "+log)
 				return false
 			}
@@ -489,7 +489,7 @@ func trainSettledHead(n int, expected string, attempts int, pause float64) strin
 	}
 	head := read()
 	for i := 0; i < attempts; i++ {
-		if PyEqual(head, expected) {
+		if JSONEqual(head, expected) {
 			break
 		}
 		trainSleep(pause)
@@ -498,7 +498,7 @@ func trainSettledHead(n int, expected string, attempts int, pause float64) strin
 	if head == nil {
 		panic(RuntimeError("could not read PR state"))
 	}
-	return PyStr(head)
+	return Str(head)
 }
 
 func trainAllGenerated(paths []string) bool {
@@ -572,7 +572,7 @@ func trainRefresh(n int, wt, branch string, active func() bool, draftHead *strin
 		}
 		if !trainAllGenerated(files) {
 			trainSh([]string{"git", "merge", "--abort"}, wt, 0)
-			trainNeedAgent(n, fmt.Sprintf("#%d: merging main conflicts in source files %s; needs an agent to resolve.", n, PyRepr(ToAny(files))))
+			trainNeedAgent(n, fmt.Sprintf("#%d: merging main conflicts in source files %s; needs an agent to resolve.", n, Repr(ToAny(files))))
 			return nil
 		}
 		for _, f := range files {
@@ -630,7 +630,7 @@ func trainRefresh(n int, wt, branch string, active func() bool, draftHead *strin
 	if len(gate) > 0 && (len(quick) > 0 || len(trainQuickTests()) == 0) {
 		host := P.Get("landing", "quick_host", nil)
 		if Truthy(host) {
-			args := append([]string{"rt", PyStr(host), wt, "--admit-now", "--"}, gate...)
+			args := append([]string{"rt", "--admit-now", Str(host), wt, "--"}, gate...)
 			code, out, log = trainRunStep(n, wt, "quick-gate", trainCLI(append(args, quick...)...), 5400, remoteRtNotAdmitted)
 		}
 		if !Truthy(host) || code == remoteRtNotAdmitted {
@@ -665,7 +665,7 @@ func trainRefresh(n int, wt, branch string, active func() bool, draftHead *strin
 		allowed = current.Len() > 0 && Truthy(Idx(current, "isDraft")) && remoteHead == *draftHead &&
 			landingEligible(current.Copy().Set("isDraft", false), DefaultEligible())
 	}
-	if !allowed || !PyEqual(Idx(current, "headRefOid"), remoteHead) {
+	if !allowed || !JSONEqual(Idx(current, "headRefOid"), remoteHead) {
 		trainNeedAgent(n, fmt.Sprintf("#%d: head or eligibility changed during refresh; no push made.", n))
 		return nil
 	}
@@ -765,17 +765,17 @@ func trainUnresolvedSourceConflicts(n int, wt, head, base string, conflicts []st
 			}
 		}
 	}
-	trainNeedAgent(n, fmt.Sprintf("#%d: conflicts with main in source files %s; needs an agent to resolve.", n, PyRepr(ToAny(source))))
+	trainNeedAgent(n, fmt.Sprintf("#%d: conflicts with main in source files %s; needs an agent to resolve.", n, Repr(ToAny(source))))
 	return true
 }
 
 func trainRefreshToDraftImpl(n int, wt, branch, head string, active func() bool) {
 	current := trainReview(n)
-	if !active() || !landingEligible(current, DefaultEligible()) || !PyEqual(Idx(current, "headRefOid"), head) {
+	if !active() || !landingEligible(current, DefaultEligible()) || !JSONEqual(Idx(current, "headRefOid"), head) {
 		return
 	}
 	bot := landingAllowedBot(current)
-	if bot && (!landingBotAdmitted(n, current) || !PyEqual(Idx(current, "headRefName"), branch)) {
+	if bot && (!landingBotAdmitted(n, current) || !JSONEqual(Idx(current, "headRefName"), branch)) {
 		trainNeedAgent(n, fmt.Sprintf("#%d: bot PR branch or admission changed; no refresh made.", n))
 		return
 	}
@@ -802,7 +802,7 @@ func trainFailed(conclusion any) bool { return conclusion == "failure" || conclu
 func trainMainConclusions(tip string, names []string, stop string) map[string]any {
 	limit, ok := AsInt(P.Get("landing", "main_history_commits", 10))
 	if !ok {
-		limit = PyInt(PyStr(P.Get("landing", "main_history_commits", 10)))
+		limit = parseInt(Str(P.Get("landing", "main_history_commits", 10)))
 	}
 	span := []string{tip}
 	if stop != "" {
@@ -905,7 +905,7 @@ func trainRefreshIfMainFixed(n int, wt, branch, head string, rows []any, stacked
 	if len(fixed) == 0 {
 		return false
 	}
-	trainStatus(n, "fixing", fmt.Sprintf("checks %s failed on main at this PR's base and pass on main now; refreshing with main", PyRepr(ToAny(fixed))))
+	trainStatus(n, "fixing", fmt.Sprintf("checks %s failed on main at this PR's base and pass on main now; refreshing with main", Repr(ToAny(fixed))))
 	trainRefreshToDraft(n, wt, branch, head, active)
 	return true
 }
@@ -913,8 +913,8 @@ func trainRefreshIfMainFixed(n int, wt, branch, head string, rows []any, stacked
 func trainExistingTests(wt string) []string {
 	var out []string
 	for _, t := range trainQuickTests() {
-		if IsFile(filepath.Join(wt, PyStr(t))) {
-			out = append(out, PyStr(t))
+		if IsFile(filepath.Join(wt, Str(t))) {
+			out = append(out, Str(t))
 		}
 	}
 	return out
@@ -940,7 +940,7 @@ func trainToken(row *Map) any {
 func trainAssigned(entry *Map) bool {
 	token := trainToken(entry)
 	for _, row := range trainRows(Load(trainPath(), []any{})) {
-		if PyEqual(Idx(row, "pr"), Idx(entry, "pr")) && PyEqual(trainToken(row.(*Map)), token) {
+		if JSONEqual(Idx(row, "pr"), Idx(entry, "pr")) && JSONEqual(trainToken(row.(*Map)), token) {
 			return true
 		}
 	}
@@ -959,7 +959,7 @@ func trainAdmitWaiting(entry *Map) {
 		trainStatus(n, strings.ToLower(IdxStr(row, "state")), "no longer open")
 		return
 	}
-	if !PyEqual(Idx(row, "headRefOid"), head) {
+	if !JSONEqual(Idx(row, "headRefOid"), head) {
 		trainNeedAgent(n, fmt.Sprintf("#%d: draft head changed while waiting for capacity; rerun finish-draft.", n))
 		return
 	}
@@ -967,11 +967,11 @@ func trainAdmitWaiting(entry *Map) {
 		if draftsTryAdmit(n, head, IdxStr(row, "headRefName"), func() bool { return trainAssigned(entry) }) != "" {
 			return
 		}
-	} else if !PyEqual(Idx(draftsReadyPr(n), "headRefOid"), head) {
+	} else if !JSONEqual(Idx(draftsReadyPr(n), "headRefOid"), head) {
 		// Recover if interrupted after marking ready but before updating train.json.
 		panic(ValueError("head changed before train registration"))
 	}
-	trainRegister(n, IdxStr(entry, "worktree"), head, TrainRegisterOpts{Expected: PyStr(Idx(entry, "token"))})
+	trainRegister(n, IdxStr(entry, "worktree"), head, TrainRegisterOpts{Expected: Str(Idx(entry, "token"))})
 }
 
 // trainLandSafely lands a PR, retrying transient failures (GitHub API,
@@ -1049,7 +1049,7 @@ func trainLandImpl(entry *Map) {
 			out := []any{}
 			for _, r := range trainRows(data) {
 				row := r.(*Map)
-				if PyEqual(trainToken(row), trainToken(entry)) && PyEqual(Idx(row, "pr"), n) {
+				if JSONEqual(trainToken(row), trainToken(entry)) && JSONEqual(Idx(row, "pr"), n) {
 					out = append(out, row.Copy().Set("worktree", wt))
 				} else {
 					out = append(out, row)
@@ -1167,7 +1167,7 @@ func trainLandImpl(entry *Map) {
 					}
 					return true
 				}() {
-					rerunAction.Failed("cancelled", "Cancelled workflows: "+PyRepr(ToAny(failedRuns)))
+					rerunAction.Failed("cancelled", "Cancelled workflows: "+Repr(ToAny(failedRuns)))
 					for _, r := range failedRuns {
 						trainSh(GhArgv("run", "rerun", r, "--failed"), "", 0)
 					}
@@ -1229,25 +1229,38 @@ func trainLandImpl(entry *Map) {
 }
 
 func trainMain(args []string) int {
-	p := NewParser("")
-	p.Add("cmd").SetChoices([]string{"add", "retry", "remove", "list", "run"})
-	p.Add("pr").SetNargs("?").SetType("int")
-	p.Add("--worktree")
-	a := p.Parse(args)
-	cmd := a.Str("cmd")
-	if (cmd == "add" || cmd == "retry" || cmd == "remove") && (a["pr"] == nil || a.Int("pr") < 1) {
-		p.Error(cmd + " requires a positive PR number")
+	cl := newCommandLine("train", "add|retry|remove|list|run [PR]", "hand ready PRs to the landing train")
+	worktree := cl.String("worktree", "", "the PR's worktree `path`")
+	rest, err := cl.Parse(args)
+	if err == nil {
+		err = wantArgs(rest, 1, 2, "add|retry|remove|list|run [PR]")
 	}
-	pr := a.Int("pr")
+	if err == nil {
+		err = checkChoice("command", rest[0], []string{"add", "retry", "remove", "list", "run"})
+	}
+	var pr int
+	if err == nil && len(rest) == 2 {
+		pr, err = positionalInt("PR", rest[1])
+	}
+	cmd := ""
+	if err == nil {
+		cmd = rest[0]
+		if (cmd == "add" || cmd == "retry" || cmd == "remove") && pr < 1 {
+			err = usagef("%s requires a positive PR number", cmd)
+		}
+	}
+	if err != nil {
+		return cl.Fail(err)
+	}
 	switch cmd {
 	case "add", "retry":
 		landingAssertOwner()
 		retry := cmd == "retry"
-		path := a.Str("worktree")
+		path := *worktree
 		if retry {
 			var parked *Map
 			for _, row := range trainRows(Load(trainPath(), []any{})) {
-				if PyEqual(Idx(row, "pr"), pr) && row.(*Map).Get("stage") == "blocked" {
+				if JSONEqual(Idx(row, "pr"), pr) && row.(*Map).Get("stage") == "blocked" {
 					parked = row.(*Map)
 					break
 				}
@@ -1275,7 +1288,7 @@ func trainMain(args []string) int {
 				return out
 			}
 			for _, e := range trainRows(t) {
-				if !PyEqual(Idx(e, "pr"), pr) {
+				if !JSONEqual(Idx(e, "pr"), pr) {
 					out = append(out, e)
 				}
 			}
@@ -1285,7 +1298,7 @@ func trainMain(args []string) int {
 	case "list":
 		if rows := trainLockedJSON(trainPath(), nil, []any{}); Truthy(rows) {
 			for _, e := range trainRows(rows) {
-				fmt.Fprintln(app.Stdout, PyRepr(e))
+				fmt.Fprintln(app.Stdout, Repr(e))
 			}
 		}
 	default:
@@ -1322,7 +1335,7 @@ func trainRun() {
 					defer func() {
 						if rec := recover(); rec != nil {
 							err := asPyErr(rec)
-							fmt.Fprintf(app.Stderr, "Exception in thread (land_safely):\nTraceback (most recent call last):\n%s\n%s: %s\n", debug.Stack(), err.Type, err.Msg)
+							fmt.Fprintf(app.Stderr, "train: landing #%d failed: %s\n%s", n, err.Msg, debug.Stack())
 						}
 					}()
 					trainLandSafely(e, 3, 120)

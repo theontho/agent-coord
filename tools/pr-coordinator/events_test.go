@@ -53,7 +53,7 @@ ssh = "worker-alias"
 idle_alert = false
 `
 	if threshold != nil {
-		text += "\n[events]\nidle_minutes = " + PyStr(*threshold) + "\n"
+		text += "\n[events]\nidle_minutes = " + Str(*threshold) + "\n"
 	}
 	c.AppendConfig(text)
 	p, err := NewProject("gadgets", ProjectOpts{ConfigFile: c.Config, DataDir: c.Data, ReadConfig: true})
@@ -123,7 +123,7 @@ func TestEventCutoverKeepsLegacySeenAndKnownChecksAndRetriesFailedOutput(t *test
 	var stderr strings.Builder
 	code := runApp(context.Background(), &App{Stdin: strings.NewReader(""), Stdout: writer, Stderr: &stderr,
 		Environ: c.Env, Runner: c.Runner, Clock: c.Clock, Executable: "pr-coord"}, c.Argv("events", "--wait"))
-	if code == 0 || !strings.Contains(stderr.String(), "Broken pipe") {
+	if code == 0 || !strings.Contains(stderr.String(), "broken pipe") {
 		t.Fatalf("exit %d: %s", code, stderr.String())
 	}
 
@@ -187,7 +187,7 @@ process_probe = "printf 'load\\n'"
 		t.Log("needs dashboard: events_panel assertion skipped")
 	}
 	// Reading the alert isn't a heartbeat; intervening batches have no repeat.
-	c.Command("ask", "another event", "--machine", "worker")
+	c.Command("ask", "--machine", "worker", "another event")
 	c.Command("event-collect", "--once")
 	other := Must(c.Run(Opts{Check: true, Timeout: 10 * time.Second}, "events", "--wait", "--json").Stdout).([]any)
 	if len(other) != 1 || !strings.Contains(other[0].(*Map).Str("message"), "another event") {
@@ -356,10 +356,10 @@ func TestOwnerResumeRecordsLongGapWithoutReadingChat(t *testing.T) {
 	c := NewFixture(t)
 	// The Python test reaches the real gh here; keep the collection offline.
 	c.Handle("gh", Reply("", 0))
-	c.Command("agent", "supervisor", "heartbeat", "--owner-resume")
+	c.Command("agent", "--owner-resume", "supervisor", "heartbeat")
 	readAgeSupervisorHeartbeat(c, 31)
-	c.Command("agent", "supervisor", "heartbeat", "--owner-resume")
-	c.Command("agent", "supervisor", "heartbeat", "--owner-resume")
+	c.Command("agent", "--owner-resume", "supervisor", "heartbeat")
+	c.Command("agent", "--owner-resume", "supervisor", "heartbeat")
 	incidents := Must(c.Run(Opts{Check: true, Timeout: 5 * time.Second}, "events", "--wait", "--json").Stdout).([]any)
 	if len(incidents) != 1 {
 		t.Fatal(JSONCompact(incidents))
@@ -380,7 +380,7 @@ func TestOwnerResumeRecordsLongGapWithoutReadingChat(t *testing.T) {
 func TestEventWaitCollectsIfTheServiceWatcherIsMissing(t *testing.T) {
 	c := NewFixture(t)
 	c.Handle("gh", Reply("", 0))
-	c.Command("ask", "handoff without a watcher", "--machine", "worker")
+	c.Command("ask", "--machine", "worker", "handoff without a watcher")
 	result := c.Run(Opts{Check: true, Timeout: 5 * time.Second}, "events", "--wait", "--json")
 	if !strings.Contains(result.Stderr, "no collector is running") {
 		t.Fatal(result.Stderr)
@@ -467,13 +467,13 @@ func TestIdleEventRearmsOnlyAfterWorkAndSharesDashboardMarker(t *testing.T) {
 	hostActivityUpdateIdle(state, project, &at)
 	state.Map("hosts").Map("worker").Set("reachable", true)
 	qualify(start + 63)
-	c.Command("ask", "next question", "--machine", "worker")
+	c.Command("ask", "--machine", "worker", "next question")
 	result := c.Run(Opts{Check: true, Timeout: 5 * time.Second}, "events").Stdout
 	if !strings.Contains(result, "AGENT QUESTION") || strings.Contains(result, "IDLE:") {
 		t.Fatal(result)
 	}
 
-	c.Command("agent", "brief-worker", "working", "--machine", "worker-alias")
+	c.Command("agent", "--machine", "worker-alias", "brief-worker", "working")
 	c.Command("agent", "brief-worker", "done")
 	state = c.ReadJSON(path).(*Map)
 	qualify(start + 126)

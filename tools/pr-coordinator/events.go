@@ -1,7 +1,6 @@
 package main
 
-// Wait for a batch of main failures, queue drops, questions, or idle hosts
-// (events.py).
+// Wait for a batch of main failures, queue drops, questions, or idle hosts.
 
 import (
 	"errors"
@@ -12,6 +11,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -37,7 +37,7 @@ func eventsKnownFile() string { return filepath.Join(P.Data, "events_known.json"
 func eventsIgnoredChecks() []string {
 	var out []string
 	for _, p := range asList(P.Get("events", "ignored_check_prefixes", []any{P.CertPrefix})) {
-		out = append(out, PyStr(p))
+		out = append(out, Str(p))
 	}
 	return out
 }
@@ -100,15 +100,15 @@ func eventsMainFailures() []eventItem {
 	var events []eventItem
 	known := map[string]bool{}
 	for _, k := range asList(P.Get("events", "known_checks", []any{})) {
-		known[PyRepr(k)] = true
+		known[Repr(k)] = true
 	}
 	for _, k := range asList(Load(eventsKnownFile(), []any{})) {
-		known[PyRepr(k)] = true
+		known[Repr(k)] = true
 	}
 	ignored := eventsIgnoredChecks()
 	for _, line := range splitLines(runs) {
 		name, url := eventsPartition(line, "\t")
-		skip := known[PyRepr(name)]
+		skip := known[Repr(name)]
 		for _, prefix := range ignored {
 			if strings.HasPrefix(name, prefix) {
 				skip = true
@@ -149,12 +149,12 @@ func eventsQueueRemovals() []eventItem {
 			if reason == nil || reason == "manual" || reason == "merged" {
 				continue
 			}
-			number := PyStr(Idx(pr, "number"))
-			created := PyStr(Idx(ev, "createdAt"))
+			number := Str(Idx(pr, "number"))
+			created := Str(Idx(ev, "createdAt"))
 			events = append(events, eventItem{
 				fmt.Sprintf("dropped:%s:%s", number, created),
 				fmt.Sprintf("DROPPED: #%s (%s) removed from merge queue: %s at %s",
-					number, eventsSlice(Idx(pr, "title"), 60), PyStr(Idx(ev, "reason")), created),
+					number, eventsSlice(Idx(pr, "title"), 60), Str(Idx(ev, "reason")), created),
 			})
 		}
 	}
@@ -165,7 +165,7 @@ func eventsQueueRemovals() []eventItem {
 func eventsSlice(value any, n int) string {
 	s, ok := value.(string)
 	if !ok {
-		panic(TypeError("'" + pyTypeName(value) + "' object is not subscriptable"))
+		panic(TypeError(fmt.Sprintf("cannot index a %s", typeName(value))))
 	}
 	return lmPrefix(s, n)
 }
@@ -197,14 +197,14 @@ func eventsIter(v any) []any {
 		}
 		return out
 	}
-	panic(TypeError("'" + pyTypeName(v) + "' object is not iterable"))
+	panic(TypeError(fmt.Sprintf("expected a list, got %s", typeName(v))))
 }
 
 // eventsGet is q.get(key) on a row that must be a dict.
 func eventsGet(q any, key string) any {
 	m, ok := q.(*Map)
 	if !ok {
-		panic(&PyErr{Type: "AttributeError", Msg: "'" + pyTypeName(q) + "' object has no attribute 'get'"})
+		panic(&PyErr{Type: "AttributeError", Msg: "'" + typeName(q) + "' object has no attribute 'get'"})
 	}
 	return m.Get(key)
 }
@@ -216,13 +216,13 @@ func eventsAnswers() []eventItem {
 	}
 	var out []eventItem
 	for _, q := range eventsIter(qs) {
-		if !Truthy(eventsGet(q, "answer")) || strings.HasPrefix(PyStr(Idx(q, "answer")), "(coordinator)") {
+		if !Truthy(eventsGet(q, "answer")) || strings.HasPrefix(Str(Idx(q, "answer")), "(coordinator)") {
 			continue
 		}
-		id := PyStr(Idx(q, "id"))
+		id := Str(Idx(q, "id"))
 		out = append(out, eventItem{
-			fmt.Sprintf("answer:%s:%s", id, PyStr(eventsGet(q, "answered_at"))),
-			fmt.Sprintf("ANSWER Q%s: %s  (question: %s)", id, PyStr(Idx(q, "answer")), eventsSlice(Idx(q, "question"), 160)),
+			fmt.Sprintf("answer:%s:%s", id, Str(eventsGet(q, "answered_at"))),
+			fmt.Sprintf("ANSWER Q%s: %s  (question: %s)", id, Str(Idx(q, "answer")), eventsSlice(Idx(q, "question"), 160)),
 		})
 	}
 	return out
@@ -238,14 +238,14 @@ func eventsAgentQuestions() []eventItem {
 		if Truthy(eventsGet(q, "answer")) {
 			continue
 		}
-		msg := fmt.Sprintf("AGENT QUESTION from %s about %s: %s", PyStr(Idx(q, "agent")), PyStr(eventsGet(q, "pr")), PyStr(Idx(q, "question")))
+		msg := fmt.Sprintf("AGENT QUESTION from %s about %s: %s", Str(Idx(q, "agent")), Str(eventsGet(q, "pr")), Str(Idx(q, "question")))
 		if Truthy(eventsGet(q, "default")) {
-			msg += fmt.Sprintf(" [default: %s]", PyStr(Idx(q, "default")))
+			msg += fmt.Sprintf(" [default: %s]", Str(Idx(q, "default")))
 		}
 		if Truthy(eventsGet(q, "blocks")) {
-			msg += fmt.Sprintf(" [blocks: %s]", PyStr(Idx(q, "blocks")))
+			msg += fmt.Sprintf(" [blocks: %s]", Str(Idx(q, "blocks")))
 		}
-		out = append(out, eventItem{"agentq:" + PyStr(Idx(q, "id")), msg})
+		out = append(out, eventItem{"agentq:" + Str(Idx(q, "id")), msg})
 	}
 	return out
 }
@@ -285,9 +285,9 @@ func eventsIdleHosts(state *Map, project *Project, now float64) []eventItem {
 		s, _ := AsFloat(since)
 		if observedAt-s >= threshold*60 {
 			minutes := int(math.Floor((observedAt - s) / 60))
-			host := PyStr(project.Hosts.Map(key).GetOr("display", key))
+			host := Str(project.Hosts.Map(key).GetOr("display", key))
 			events = append(events, eventItem{
-				fmt.Sprintf("idle:%s:%s", key, PyStr(Idx(episode, "id"))),
+				fmt.Sprintf("idle:%s:%s", key, Str(Idx(episode, "id"))),
 				fmt.Sprintf("IDLE: %s has had no agent, lease or long run for %d min", host, minutes),
 			})
 		}
@@ -326,14 +326,14 @@ func eventsSignedInLogin() string {
 func eventsEligibleIssue() any {
 	args := []string{"issue", "list", "--repo", P.Repo, "--state", "open", "--limit", "1000", "--json", "number,state,labels,author"}
 	if search := P.Get("events", "queue_search", ""); Truthy(search) {
-		args = append(args, "--search", PyStr(search))
+		args = append(args, "--search", Str(search))
 	}
 	out := eventsGh(args...)
 	if out == "" {
 		return nil
 	}
-	machinePrefix := casefold(PyStr(P.Get("labels", "machine_prefix", "machine-")))
-	creatorOnly := casefold(PyStr(P.Get("labels", "creator_only", "creator-only")))
+	machinePrefix := casefold(Str(P.Get("labels", "machine_prefix", "machine-")))
+	creatorOnly := casefold(Str(P.Get("labels", "creator_only", "creator-only")))
 	parsed, err := JSONLoadsString(out)
 	if err != nil {
 		panic(err)
@@ -380,7 +380,7 @@ func eventsInactiveMinutes(since, at any) int {
 		}
 		t, _, ok := ParseISO(s)
 		if !ok {
-			panic(ValueError("Invalid isoformat string: " + pyStrRepr(s)))
+			panic(ValueError("Invalid isoformat string: " + strconv.Quote(s)))
 		}
 		return t
 	}
@@ -400,7 +400,7 @@ func eventsSetDefaultMap(m *Map, key string) *Map {
 	if v, ok := m.Lookup(key); ok {
 		sm, isMap := v.(*Map)
 		if !isMap {
-			panic(TypeError("'" + pyTypeName(v) + "' object does not support item assignment"))
+			panic(TypeError("'" + typeName(v) + "' object does not support item assignment"))
 		}
 		return sm
 	}
@@ -433,7 +433,7 @@ func eventsHeartbeat(ownerResume bool) {
 			limit, _ := AsInt(P.Get("events", "supervisor_idle_minutes", 30))
 			if minutes >= limit {
 				eventsAppend(journal, NewMap(
-					"id", "owner-resume:"+PyStr(since),
+					"id", "owner-resume:"+Str(since),
 					"at", at,
 					"message", fmt.Sprintf("OWNER-RESUME: owner prompted the supervisor after %d min without a heartbeat", minutes),
 				))
@@ -453,11 +453,11 @@ func eventsCollect(legacyBaseline bool) {
 			continue
 		}
 		if rounds, _ := AsFloat(Idx(row, "rounds")); rounds >= lifecycleModelReviewEscalation {
-			pr := PyStr(Idx(row, "pr"))
+			pr := Str(Idx(row, "pr"))
 			events = append(events, eventItem{
 				"review-rounds:" + pr,
 				fmt.Sprintf("REVIEW ESCALATION: PR #%s has %s Copilot review rounds; check the recurring findings before another push — %s/pull/%s",
-					pr, PyStr(Idx(row, "rounds")), P.Web, pr),
+					pr, Str(Idx(row, "rounds")), P.Web, pr),
 			})
 		}
 	}
@@ -512,10 +512,10 @@ func eventsCollect(legacyBaseline bool) {
 			}
 		}
 		for _, k := range eventsIter(Idx(journal, "legacy_seen")) {
-			seen[PyStr(k)] = true
+			seen[Str(k)] = true
 		}
 		for _, row := range eventsIter(Idx(journal, "events")) {
-			seen[PyStr(Idx(row, "id"))] = true
+			seen[Str(Idx(row, "id"))] = true
 		}
 		at = eventsTimestamp()
 		changed := first
@@ -537,7 +537,7 @@ func eventsCollect(legacyBaseline bool) {
 			Save(path, journal)
 		}
 	})
-	key := "supervisor-idle:" + PyStr(since)
+	key := "supervisor-idle:" + Str(since)
 	limit, _ := AsInt(P.Get("events", "supervisor_idle_minutes", 30))
 	if !seen[key] && eventsInactiveMinutes(since, at) >= limit {
 		eventsCollectSupervisorIdle(key, since)
@@ -548,7 +548,7 @@ func eventsCollect(legacyBaseline bool) {
 func eventsGetOr(d any, key string, def any) any {
 	m, ok := d.(*Map)
 	if !ok {
-		panic(&PyErr{Type: "AttributeError", Msg: "'" + pyTypeName(d) + "' object has no attribute 'get'"})
+		panic(&PyErr{Type: "AttributeError", Msg: "'" + typeName(d) + "' object has no attribute 'get'"})
 	}
 	return m.GetOr(key, def)
 }
@@ -572,7 +572,7 @@ func eventsCollectSupervisorIdle(key string, since any) {
 	WithLock("events-journal.lock", true, "", func() {
 		journal := eventsReadJournal()
 		// A heartbeat or host update may have arrived during the GitHub query.
-		if !PyEqual(eventsActivitySince(IdxMap(journal, "supervisor")), since) {
+		if !JSONEqual(eventsActivitySince(IdxMap(journal, "supervisor")), since) {
 			return
 		}
 		hosts := idleNow()
@@ -581,7 +581,7 @@ func eventsCollectSupervisorIdle(key string, since any) {
 		}
 		names := make([]string, len(hosts))
 		for i, host := range hosts {
-			names[i] = PyStr(P.Hosts.Map(host).GetOr("display", host))
+			names[i] = Str(P.Hosts.Map(host).GetOr("display", host))
 		}
 		at := eventsTimestamp()
 		minutes := eventsInactiveMinutes(since, at)
@@ -589,7 +589,7 @@ func eventsCollectSupervisorIdle(key string, since any) {
 			"id", key,
 			"at", at,
 			"message", fmt.Sprintf("SUPERVISOR-IDLE: no heartbeat for %d min; idle hosts: %s; eligible queue item: #%s",
-				minutes, strings.Join(names, ", "), PyStr(issue)),
+				minutes, strings.Join(names, ", "), Str(issue)),
 		))
 		Save(filepath.Join(eventsHere(), eventsJournal), journal)
 	})
@@ -599,20 +599,22 @@ func eventsCollectSupervisorIdle(key string, since any) {
 var eventsSleep = sleepSeconds
 
 func eventsCollectMain(args []string) int {
-	parser := NewParser("Collect events independently of waiters.")
-	parser.Add("--once").SetAction("store_true")
-	ns := parser.Parse(args)
+	cl := newCommandLine("event-collect", "", "Collect events independently of waiters.")
+	once := cl.Bool("once", false, "collect once and exit")
+	if _, err := cl.Parse(args); err != nil {
+		return cl.Fail(err)
+	}
 	interval, _ := AsFloat(P.Get("events", "interval", 90))
 	release := Locked(eventsProducerLock, true, "")
 	defer release()
 	for {
 		if err := Try(func() { eventsCollect(false) }, "OSError", "ValueError", "KeyError", "TypeError"); err != nil {
 			fmt.Fprintf(app.Stderr, "event-collect: %s\n", err.Msg)
-			if ns.Bool("once") {
+			if *once {
 				return 1
 			}
 		}
-		if ns.Bool("once") {
+		if *once {
 			return 0
 		}
 		eventsSleep(interval)
@@ -638,7 +640,7 @@ func eventsPySlice(list []any, start int) []any {
 func eventsWrite(text string) {
 	if _, err := io.WriteString(app.Stdout, text); err != nil {
 		if isBrokenPipe(err) {
-			panic(&PyErr{Type: "BrokenPipeError", Msg: "[Errno 32] Broken pipe", Cause: err})
+			panic(&PyErr{Type: "BrokenPipeError", Msg: "broken pipe: " + err.Error(), Cause: err})
 		}
 		panic(FromOSError(err, ""))
 	}
@@ -657,7 +659,7 @@ func eventsDeliver(consumer string, asJSON bool) bool {
 	} else {
 		lines := make([]string, len(batch))
 		for i, row := range batch {
-			lines[i] = PyStr(Idx(row, "message"))
+			lines[i] = Str(Idx(row, "message"))
 		}
 		body = strings.Join(lines, "\n")
 	}
@@ -714,37 +716,43 @@ func eventsWaitForEvents(consumer string, asJSON bool, interval float64, legacyB
 }
 
 func eventsMain(args []string) int {
-	parser := NewParser("Wait for a batch of main failures, queue drops, questions, or idle hosts.")
-	parser.Add("interval").SetNargs("?").SetType("int").SetHelp("legacy poll interval")
-	parser.Add("--wait").SetAction("store_true").SetHelp("read the journal, collecting if no service is running")
-	parser.Add("--consumer").SetDefault(eventsDefaultConsumer).SetHelp("cursor name (default: supervisor)")
-	parser.Add("--json").SetAction("store_true").SetHelp("include stable event IDs")
-	ns := parser.Parse(args)
-	if ns.Bool("wait") && ns["interval"] != nil {
-		parser.Error("interval is for legacy polling, not --wait")
-	}
-	consumer := ns.Str("consumer")
-	if len([]rune(consumer)) > 64 || !slugRe.MatchString(consumer) {
-		parser.Error("consumer must be a slug of at most 64 characters")
+	cl := newCommandLine("events", "[INTERVAL]", "Wait for a batch of main failures, queue drops, questions, or idle hosts.")
+	wait := cl.Bool("wait", false, "read the journal, collecting if no service is running")
+	consumer := cl.String("consumer", eventsDefaultConsumer, "cursor `name`")
+	asJSON := cl.Bool("json", false, "include stable event IDs")
+	rest, err := cl.Parse(args)
+	if err == nil {
+		err = wantArgs(rest, 0, 1, "[INTERVAL]")
 	}
 	var interval float64
-	if ns["interval"] != nil {
-		interval = float64(ns.Int("interval"))
-	} else {
+	if err == nil && len(rest) == 1 {
+		var n int
+		n, err = positionalInt("interval", rest[0])
+		interval = float64(n)
+		if err == nil && *wait {
+			err = usagef("interval is for legacy polling, not --wait")
+		}
+	} else if err == nil {
 		interval, _ = AsFloat(P.Get("events", "interval", 90))
 	}
-	if interval < 1 {
-		parser.Error("interval must be positive")
+	if err == nil && (len([]rune(*consumer)) > 64 || !slugRe.MatchString(*consumer)) {
+		err = usagef("consumer must be a slug of at most 64 characters")
+	}
+	if err == nil && interval < 1 {
+		err = usagef("interval must be positive")
+	}
+	if err != nil {
+		return cl.Fail(err)
 	}
 	var release func()
-	if err := Try(func() { release = Locked(fmt.Sprintf("events-wait-%s.lock", consumer), false, "") }, "BlockingIOError"); err != nil {
-		fmt.Fprintf(app.Stderr, "events: consumer %s already has a waiter\n", pyStrRepr(consumer))
+	if err := Try(func() { release = Locked(fmt.Sprintf("events-wait-%s.lock", *consumer), false, "") }, "BlockingIOError"); err != nil {
+		fmt.Fprintf(app.Stderr, "events: consumer %s already has a waiter\n", strconv.Quote(*consumer))
 		return 1
 	}
 	defer release()
 	// Let a closed reader surface as EPIPE (BrokenPipeError) instead of SIGPIPE.
 	signal.Ignore(syscall.SIGPIPE)
-	eventsWaitForEvents(consumer, ns.Bool("json"), interval, !ns.Bool("wait"))
+	eventsWaitForEvents(*consumer, *asJSON, interval, !*wait)
 	return 0
 }
 

@@ -3,8 +3,11 @@
 - `tools/agent-coord/` is a Go program. Run `go vet ./... && go test ./...` there
   (`gofmt -l .` must be empty). Its full test suite needs Linux for the cgroup paths.
 - `tools/pr-coordinator/` is a Go program (`pr-coord`). Run `go vet ./... &&
-  go test ./...` there (`gofmt -l .` must be empty). Keep its CLI output, data
-  files and JSON formats unchanged (see `pyjson.go`): deployments rely on them.
+  go test ./...` there (`gofmt -l .` must be empty; also vet with
+  `GOOS=windows`). Keep command and flag names and the JSON field names in data
+  files stable: deployments rely on them. A change to a data file's shape needs
+  a step in `dataformat.go` (`pr-coord migrate-data`); loaders read only the
+  current format. Flags go before positional arguments (Go `flag`).
   Unit tests run the CLI in-process (`Fixture.Run`) with Go fakes for every
   external program (`c.Handle("gh", ...)`) and a fake clock; tests that need
   real Git or several processes go in `integration_*_test.go`

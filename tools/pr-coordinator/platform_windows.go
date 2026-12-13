@@ -22,7 +22,7 @@ func flock(f *os.File, wait bool) *PyErr {
 	ol := new(windows.Overlapped)
 	if err := windows.LockFileEx(windows.Handle(f.Fd()), flags, 0, 1, 0, ol); err != nil {
 		if err == windows.ERROR_LOCK_VIOLATION {
-			return &PyErr{Type: "BlockingIOError", Msg: "[Errno 11] Resource temporarily unavailable", Cause: err}
+			return &PyErr{Type: "BlockingIOError", Msg: "lock " + f.Name() + " is held by another process", Cause: err}
 		}
 		return FromOSError(err, f.Name())
 	}

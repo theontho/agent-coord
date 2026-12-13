@@ -1,7 +1,6 @@
 package main
 
-// Prepare a local branch checkout without replacing local commits
-// (worktrees.py).
+// Prepare a local branch checkout without replacing local commits.
 //
 // Certification always uses pr-coord's own worktree, so preparing
 // environments and inputs never touches an implementer's checkout. When the PR
@@ -23,7 +22,7 @@ func worktreesIsCertTree(path string) bool {
 		return false
 	}
 	rel = filepath.ToSlash(rel)
-	pattern := filepath.ToSlash(filepath.Clean(PyStr(P.Get("paths", "cert_pattern", "wt-cert{pr}"))))
+	pattern := filepath.ToSlash(filepath.Clean(Str(P.Get("paths", "cert_pattern", "wt-cert{pr}"))))
 	regex := strings.ReplaceAll(regexp.QuoteMeta(pattern), regexp.QuoteMeta("{pr}"), `\d+`)
 	return regexp.MustCompile(`\A(?:` + regex + `)\z`).MatchString(rel)
 }

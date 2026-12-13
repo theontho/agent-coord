@@ -1,10 +1,10 @@
 package main
 
-// Offline, self-contained CI inventory for the coordinator dashboard
-// (tests_page.py).
+// Offline, self-contained CI inventory for the coordinator dashboard.
 
 import (
 	"fmt"
+	"html"
 	"math"
 	"os"
 	"strconv"
@@ -13,7 +13,7 @@ import (
 )
 
 // testsPageEsc is html.escape(str(value)).
-func testsPageEsc(v any) string { return HTMLEscape(PyStr(v)) }
+func testsPageEsc(v any) string { return html.EscapeString(Str(v)) }
 
 // testsPageShow is f"{value:,.2f}" without trailing zeros, or "—".
 func testsPageShow(v any) string {
@@ -65,7 +65,7 @@ func evidenceComma(v any) string {
 		}
 		return "0"
 	case float64:
-		r := PyFloatRepr(x)
+		r := Str(x)
 		if strings.ContainsAny(r, "en") {
 			return r
 		}
@@ -144,11 +144,11 @@ func testsPageCheckRows(items []any, spec *Map) [][]string {
 	for _, r := range sorted {
 		row := evidenceAsMap(r)
 		out, signals := evidenceAsMap(Idx(row, "outcomes")), evidenceAsMap(Idx(row, "signals"))
-		label := evidenceAsMap(spec.GetOr(PyStr(Idx(row, "workflow")), NewMap())).GetOr("name", Idx(row, "workflow"))
+		label := evidenceAsMap(spec.GetOr(Str(Idx(row, "workflow")), NewMap())).GetOr("name", Idx(row, "workflow"))
 		var parts []string
 		for _, s := range testsPageJobSignals {
 			if Truthy(signals.Get(s[0])) {
-				parts = append(parts, PyStr(Idx(signals, s[0]))+" "+s[1])
+				parts = append(parts, Str(Idx(signals, s[0]))+" "+s[1])
 			}
 		}
 		signal := strings.Join(parts, " · ")
@@ -188,7 +188,7 @@ func testsPageChecks(data, spec *Map) string {
 		label := Idx(stages, stage, 0)
 		var rows []any
 		for _, row := range evidenceIter(data.GetOr("jobs", []any{})) {
-			if PyEqual(Idx(row, "stage"), stage) {
+			if JSONEqual(Idx(row, "stage"), stage) {
 				rows = append(rows, row)
 			}
 		}
@@ -203,7 +203,7 @@ func testsPageChecks(data, spec *Map) string {
 			status = fmt.Sprintf("%s families · %s runner allocations · %s h", Thousands(len(rows)), evidenceComma(evidenceSum(active)), testsPageShow(evidenceSum(hours)))
 		}
 		result.WriteString(`<details class="group"><summary><strong>` + testsPageEsc(label) + `</strong><span class="muted">` + testsPageEsc(status) + `</span></summary>` +
-			testsPageTable(PyStr(label), testsPageCheckColumns, testsPageCheckRows(rows, spec)) + "</details>")
+			testsPageTable(Str(label), testsPageCheckColumns, testsPageCheckRows(rows, spec)) + "</details>")
 	}
 	return result.String()
 }
@@ -262,11 +262,11 @@ func testsPageSignalsText(signals *Map, prs any) string {
 	var parts []string
 	for _, s := range [][2]string{{"real", "likely real"}, {"persistent", "repeat failure"}, {"flaky", "flaky"}, {"infra", "environment"}, {"unknown", "unclassified"}} {
 		if Truthy(signals.Get(s[0])) {
-			parts = append(parts, PyStr(Idx(signals, s[0]))+" "+s[1])
+			parts = append(parts, Str(Idx(signals, s[0]))+" "+s[1])
 		}
 	}
 	if Truthy(prs) {
-		parts = append(parts, PyStr(prs)+" PRs")
+		parts = append(parts, Str(prs)+" PRs")
 	}
 	if len(parts) == 0 {
 		return "—"
@@ -284,7 +284,7 @@ func testsPageCandidateList(suggestions *Map) string {
 	}
 	for _, it := range expensive {
 		item := evidenceAsMap(it)
-		result = append(result, `<li><strong>Review `+testsPageEsc(Idx(item, "name"))+` (`+testsPageEsc(Idx(stages, PyStr(Idx(item, "stage")), 0))+`).</strong> `+
+		result = append(result, `<li><strong>Review `+testsPageEsc(Idx(item, "name"))+` (`+testsPageEsc(Idx(stages, Str(Idx(item, "stage")), 0))+`).</strong> `+
 			testsPageShow(Idx(item, "hours"))+` runner hours in `+evidenceComma(Idx(item, "allocated"))+` measured allocations, no observed failures. Check unique coverage before moving it.</li>`)
 	}
 	flaky := evidenceIter(suggestions.GetOr("flaky", []any{}))
@@ -324,7 +324,7 @@ func testsPageSourceCards(evidence *Map) string {
 		source := evidenceAsMap(s)
 		status := ""
 		if Truthy(source.Get("error")) {
-			status = "Unavailable: " + PyStr(Idx(source, "error"))
+			status = "Unavailable: " + Str(Idx(source, "error"))
 		}
 		if source.Has("found") {
 			status += evidenceComma(Idx(source, "found")) + " XML files found; " + evidenceComma(Idx(source, "logs")) + " logs (not individual test outcomes)."
@@ -333,10 +333,10 @@ func testsPageSourceCards(evidence *Map) string {
 			selected := evidenceAsMap(Idx(source, "selected"))
 			var parts []string
 			for _, k := range selected.Keys() {
-				parts = append(parts, PyStr(selected.Get(k))+" "+PyStr(Idx(stages, k, 0)))
+				parts = append(parts, Str(selected.Get(k))+" "+Str(Idx(stages, k, 0)))
 			}
 			status += strings.Join(parts, ", ")
-			status += "; " + PyStr(Idx(source, "errors")) + " artifact collection errors."
+			status += "; " + Str(Idx(source, "errors")) + " artifact collection errors."
 		}
 		rows = append(rows, []string{testsPageEsc(Idx(source, "source")), evidenceComma(Idx(source, "reports")), testsPageEsc(status)})
 	}
@@ -420,7 +420,7 @@ func testsPageRenderUncached() string {
 		"AREAS":              testsPageBreakdown(evidence, "Pytest areas", "areas"),
 		"SLOW":               testsPageBreakdown(evidence, "Slowest test files", "files"),
 		"CANDIDATES":         testsPageCandidateList(suggestions),
-		"DATA":               strings.ReplaceAll(JSONDumps(selections, DumpOpts{Indent: -1, Separators: [2]string{",", ":"}}), "<", `<`),
+		"DATA":               strings.ReplaceAll(JSONCompact(selections), "<", `<`),
 	}
 	return testsPageSubstitute(strings.ReplaceAll(testsPageTemplate, "__PR_WEB__", P.Web), tokens)
 }

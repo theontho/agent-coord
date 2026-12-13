@@ -3,6 +3,7 @@ package main
 // Project configuration (runtime.Project in the Python implementation).
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -123,7 +124,7 @@ func NewProject(name string, o ProjectOpts) (p *Project, perr *PyErr) {
 
 func newProject(name string, o ProjectOpts) *Project {
 	if !slugRe.MatchString(name) {
-		panic(ValueError("invalid project name: " + pyStrRepr(name)))
+		panic(ValueError("invalid project name: " + strconv.Quote(name)))
 	}
 	p := &Project{Name: name, Settings: NewMap()}
 	cfg := o.ConfigFile
@@ -155,9 +156,9 @@ func newProject(name string, o ProjectOpts) *Project {
 	p.Owner = owner
 	p.Authors = map[string]bool{p.Owner: true}
 	for _, a := range asList(p.Get("github", "tracked_authors", []any{})) {
-		p.Authors[PyStr(a)] = true
+		p.Authors[Str(a)] = true
 	}
-	p.Base = PyStr(p.Get("github", "base_branch", "main"))
+	p.Base = Str(p.Get("github", "base_branch", "main"))
 	bb, isMap := p.Get("landing", "bot_branches", NewMap()).(*Map)
 	validBots := isMap
 	for _, login := range bb.Keys() {
@@ -177,14 +178,14 @@ func newProject(name string, o ProjectOpts) *Project {
 		panic(ValueError("landing.bot_branches must map app/<login> keys to arrays of branch names"))
 	}
 	p.BotBranches = bb
-	p.Remote = PyStr(p.Get("github", "remote", "origin"))
+	p.Remote = Str(p.Get("github", "remote", "origin"))
 	p.Web = "https://github.com/" + p.Repo
 	cwd, _ := os.Getwd()
-	p.Checkout = resolvePath(PyStr(p.Get("paths", "checkout", cwd)))
-	p.Worktrees = resolvePath(PyStr(p.Get("paths", "worktree_root", filepath.Dir(p.Checkout))))
+	p.Checkout = resolvePath(Str(p.Get("paths", "checkout", cwd)))
+	p.Worktrees = resolvePath(Str(p.Get("paths", "worktree_root", filepath.Dir(p.Checkout))))
 	data := o.DataDir
 	if data == "" {
-		data = PyStr(p.Get("paths", "data_dir",
+		data = Str(p.Get("paths", "data_dir",
 			filepath.Join(homePath("XDG_STATE_HOME", ".local/state"), "pr-coordinator", name)))
 	}
 	p.Data = resolvePath(data)
@@ -202,12 +203,12 @@ func newProject(name string, o ProjectOpts) *Project {
 		}
 	}
 	if search := p.Get("events", "queue_search", ""); !isStr(search) {
-		panic(ValueError("invalid events.queue_search: expected a string, got " + pyTypeName(search)))
+		panic(ValueError("invalid events.queue_search: expected a string, got " + typeName(search)))
 	}
 	for _, key := range hosts.Keys() {
 		host, isMap := hosts.Get(key).(*Map)
 		if !slugRe.MatchString(key) || !isMap {
-			panic(ValueError("invalid host entry: " + pyStrRepr(key)))
+			panic(ValueError("invalid host entry: " + strconv.Quote(key)))
 		}
 		aliases, isList := host.GetOr("aliases", []any{}).([]any)
 		valid := isList
@@ -233,7 +234,7 @@ func newProject(name string, o ProjectOpts) *Project {
 		panic(ValueError("invalid github.base_branch or github.remote"))
 	}
 	for _, r := range asList(p.Get("lane", "generated", []any{})) {
-		p.GeneratedPatterns = append(p.GeneratedPatterns, PyStr(r))
+		p.GeneratedPatterns = append(p.GeneratedPatterns, Str(r))
 	}
 	if len(p.GeneratedPatterns) > 0 {
 		parts := make([]string, len(p.GeneratedPatterns))
@@ -246,41 +247,39 @@ func newProject(name string, o ProjectOpts) *Project {
 		}
 		p.generatedFull = re
 	}
-	p.Priority = PyStr(p.Get("labels", "priority", "priority"))
-	p.HandsOff = PyStr(p.Get("labels", "hands_off", "hands-off"))
-	p.LandAsap = PyStr(p.Get("labels", "land_asap", "land-asap"))
+	p.Priority = Str(p.Get("labels", "priority", "priority"))
+	p.HandsOff = Str(p.Get("labels", "hands_off", "hands-off"))
+	p.LandAsap = Str(p.Get("labels", "land_asap", "land-asap"))
 	co := p.Get("labels", "creator_only", "creator-only")
 	if !isStr(co) {
-		panic(ValueError("invalid labels.creator_only: expected a string, got " + pyTypeName(co)))
+		panic(ValueError("invalid labels.creator_only: expected a string, got " + typeName(co)))
 	}
 	p.CreatorOnly = co.(string)
-	p.CertPrefix = PyStr(p.Get("certification", "status_prefix", "local-ci/"))
+	p.CertPrefix = Str(p.Get("certification", "status_prefix", "local-ci/"))
 	return p
 }
 
 func isStr(v any) bool { _, ok := v.(string); return ok }
 
 // pyTypeName is type(v).__name__.
-func pyTypeName(v any) string {
+func typeName(v any) string {
 	switch v.(type) {
 	case nil:
-		return "NoneType"
+		return "null"
 	case bool:
-		return "bool"
-	case int, int64:
-		return "int"
-	case float64:
-		return "float"
+		return "boolean"
+	case int, int64, float64:
+		return "number"
 	case string:
-		return "str"
+		return "string"
 	case []any:
 		return "list"
 	case *Map:
-		return "dict"
+		return "object"
 	case time.Time:
-		return "datetime"
+		return "time"
 	}
-	return "object"
+	return fmt.Sprintf("%T", v)
 }
 
 // asList returns v as a list ([]any), converting []string; nil otherwise.
@@ -333,7 +332,7 @@ func (p *Project) Expand(argv any, label string, values map[string]any) []string
 	}
 	if argv == nil {
 		// Python iterates None and raises TypeError; callers pass defaults.
-		panic(TypeError("'NoneType' object is not iterable"))
+		panic(TypeError("expected a list, got null"))
 	}
 	if !ok {
 		panic(ValueError(label + " must be an array of strings"))
@@ -351,7 +350,7 @@ func (p *Project) Expand(argv any, label string, values map[string]any) []string
 	for i, a := range list {
 		out[i] = placeholderRe.ReplaceAllStringFunc(a.(string), func(m string) string {
 			if v, ok := vars[m[1:len(m)-1]]; ok {
-				return PyStr(v)
+				return Str(v)
 			}
 			return m
 		})
@@ -383,7 +382,7 @@ func (p *Project) Worktree(pr int, kind string) string {
 	if kind == "cert" {
 		key, fallback = "cert_pattern", "wt-cert{pr}"
 	}
-	pattern := PyStr(p.Get("paths", key, fallback))
+	pattern := Str(p.Get("paths", key, fallback))
 	return filepath.Join(p.Worktrees, strings.ReplaceAll(pattern, "{pr}", strconv.Itoa(pr)))
 }
 

@@ -1,15 +1,13 @@
 package main
 
-// Python exception semantics.
+// Failures raised as panics and recovered by kind.
 //
-// The coordinator's control flow was written around exceptions: helpers deep
-// in a call raise, and a caller several frames up decides which classes it can
-// handle (the CLI prints "pr-coord: MESSAGE" for OSError, ValueError,
-// RuntimeError, KeyError and SubprocessError). Keeping that shape makes the
-// port reviewable against the Python line by line. Raise panics with a
-// *PyErr; Try recovers the listed classes (including subclasses) and lets
-// everything else continue unwinding. Retry records persist the class name,
-// so it must match what Python wrote.
+// Much of the coordinator still reports failures by panicking with a *PyErr
+// whose Type names a kind (with a small hierarchy, e.g. a
+// CalledProcessError is a SubprocessError); Try recovers the listed kinds
+// and lets everything else continue unwinding, and runMain prints
+// "pr-coord: MESSAGE". Messages are plain Go error text. Code being
+// rewritten area by area returns errors instead (issue #47).
 
 import (
 	"errors"
@@ -98,21 +96,13 @@ func (e *PyErr) IsA(class string) bool {
 	return false
 }
 
-// Raise panics with a Python-style exception.
-func Raise(typ, msg string) { panic(&PyErr{Type: typ, Msg: msg}) }
-
-// Raisef formats the message.
-func Raisef(typ, format string, args ...any) {
-	panic(&PyErr{Type: typ, Msg: fmt.Sprintf(format, args...)})
-}
-
 func RuntimeError(msg string) *PyErr { return &PyErr{Type: "RuntimeError", Msg: msg} }
 func ValueError(msg string) *PyErr   { return &PyErr{Type: "ValueError", Msg: msg} }
 func TypeError(msg string) *PyErr    { return &PyErr{Type: "TypeError", Msg: msg} }
 func OSError(msg string) *PyErr      { return &PyErr{Type: "OSError", Msg: msg} }
 
-// KeyError mirrors str(KeyError(key)), which is the key's repr.
-func KeyError(key any) *PyErr { return &PyErr{Type: "KeyError", Msg: PyRepr(key)} }
+// KeyError reports a missing key.
+func KeyError(key any) *PyErr { return &PyErr{Type: "KeyError", Msg: "missing key " + Repr(key)} }
 
 // SystemExit ends the command with a status (sys.exit / parser.error).
 func SystemExit(code int) *PyErr { return &PyErr{Type: "SystemExit", Code: code} }
@@ -120,28 +110,25 @@ func SystemExit(code int) *PyErr { return &PyErr{Type: "SystemExit", Code: code}
 // Exit raises SystemExit(code).
 func Exit(code int) { panic(SystemExit(code)) }
 
-// FromOSError converts a Go filesystem error to the matching Python class with
-// Python's message ("[Errno 2] No such file or directory: 'path'").
+// FromOSError wraps a Go error as an OSError of the matching kind; its
+// message is the Go error's (which names the path).
 func FromOSError(err error, path string) *PyErr {
 	var pe *PyErr
 	if errors.As(err, &pe) {
 		return pe
 	}
-	typ, errno, text := "OSError", 0, err.Error()
+	typ := "OSError"
 	switch {
 	case errors.Is(err, errNotExist):
-		typ, errno, text = "FileNotFoundError", 2, "No such file or directory"
+		typ = "FileNotFoundError"
 	case errors.Is(err, errExist):
-		typ, errno, text = "FileExistsError", 17, "File exists"
+		typ = "FileExistsError"
 	case errors.Is(err, errPermission):
-		typ, errno, text = "PermissionError", 13, "Permission denied"
+		typ = "PermissionError"
 	}
-	msg := text
-	if errno != 0 {
-		msg = fmt.Sprintf("[Errno %d] %s", errno, text)
-		if path != "" {
-			msg += ": " + pyStrRepr(path)
-		}
+	msg := err.Error()
+	if path != "" && !strings.Contains(msg, path) {
+		msg = path + ": " + msg
 	}
 	return &PyErr{Type: typ, Msg: msg, Cause: err}
 }
@@ -153,8 +140,8 @@ func Check(err error) {
 	}
 }
 
-// asPyErr converts any recovered value to a *PyErr, mapping Go runtime
-// errors to the Python class that the same mistake raises in Python.
+// asPyErr converts any recovered value to a *PyErr, classifying Go runtime
+// errors by kind.
 func asPyErr(r any) *PyErr {
 	switch x := r.(type) {
 	case *PyErr:
@@ -169,7 +156,7 @@ func asPyErr(r any) *PyErr {
 		case strings.Contains(msg, "nil pointer"), strings.Contains(msg, "nil map"):
 			return &PyErr{Type: "AttributeError", Msg: msg, Cause: x}
 		case strings.Contains(msg, "divide by zero"):
-			return &PyErr{Type: "ZeroDivisionError", Msg: "division by zero", Cause: x}
+			return &PyErr{Type: "ZeroDivisionError", Msg: msg, Cause: x}
 		}
 		return &PyErr{Type: "RuntimeError", Msg: msg, Cause: x}
 	case error:
@@ -211,10 +198,4 @@ func Try(fn func(), classes ...string) (caught *PyErr) {
 func TryValue[T any](fn func() T, classes ...string) (v T, caught *PyErr) {
 	caught = Try(func() { v = fn() }, classes...)
 	return v, caught
-}
-
-// Finally runs cleanup after fn whether or not it raised (try/finally).
-func Finally(fn, cleanup func()) {
-	defer cleanup()
-	fn()
 }

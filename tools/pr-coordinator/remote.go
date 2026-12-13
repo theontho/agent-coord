@@ -1,11 +1,12 @@
 package main
 
-// Remote test runs and multi-host local certification (remote.py).
+// Remote test runs and multi-host local certification.
 
 import (
 	"bufio"
 	"encoding/base64"
 	"encoding/binary"
+	"flag"
 	"fmt"
 	"iter"
 	"os"
@@ -73,7 +74,7 @@ func remoteGit(wt string, args ...string) string {
 func remoteRecordImpl(args ...any) {
 	strs := make([]string, len(args))
 	for i, a := range args {
-		strs[i] = PyStr(a)
+		strs[i] = Str(a)
 	}
 	remoteRun(CLI(strs...), RunOpts{Timeout: 90})
 }
@@ -130,7 +131,7 @@ func remoteRemoteImpl(host string, argv []string, cwd string, o RunOpts) *Proc {
 		encoded := base64.StdEncoding.EncodeToString(raw)
 		return remoteRun(append(append([]string{}, ssh...), "powershell", "-NoProfile", "-EncodedCommand", encoded), o)
 	}
-	prefix := PyStr(spec.GetOr("shell_prefix", ""))
+	prefix := Str(spec.GetOr("shell_prefix", ""))
 	directory := ""
 	if strings.HasPrefix(cwd, "~/") {
 		directory = `"$HOME"/` + ShlexQuote(cwd[2:])
@@ -158,7 +159,7 @@ func remoteSpec(host string) *Map {
 func remoteStrings(v any) []string {
 	var out []string
 	for _, x := range asList(v) {
-		out = append(out, PyStr(x))
+		out = append(out, Str(x))
 	}
 	return out
 }
@@ -169,9 +170,9 @@ func remoteFloat(v any) float64 {
 		return f
 	}
 	if s, ok := v.(string); ok {
-		return PyFloat(s)
+		return parseFloat(s)
 	}
-	panic(TypeError("float() argument must be a string or a real number, not '" + pyTypeName(v) + "'"))
+	panic(TypeError("float() argument must be a string or a real number, not '" + typeName(v) + "'"))
 }
 
 // remoteEnvs is ",".join(envs.replace(",", " ").split()).
@@ -182,46 +183,47 @@ func remoteEnvs(envs string) string {
 // ---- rt ----
 
 func remoteRtMain(raw []string) int {
-	parser := NewParser("Run a test command against a POSIX host's synchronized worktree.")
-	parser.Add("host").SetChoices(append([]string{}, P.Hosts.Keys()...))
-	parser.Add("worktree")
-	parser.Add("--envs").SetHelp("override environments sent to the preparation hook")
-	parser.Add("--admit-now").SetAction("store_true").SetHelp("decline with exit 75 instead of waiting for remote capacity")
-	split := 2
-	for i, a := range raw {
-		if a == "--" {
-			split = i
-			break
-		}
-	}
-	gateStart := split
-	if split < len(raw) && raw[split] == "--" {
-		gateStart++
+	cl := newCommandLine("rt", "HOST WORKTREE [--] COMMAND...", "Run a test command against a POSIX host's synchronized worktree.")
+	envsFlag := cl.String("envs", "", "override `environments` sent to the preparation hook")
+	admitNowFlag := cl.Bool("admit-now", false, "decline with exit 75 instead of waiting for remote capacity")
+	rest, err := cl.Parse(raw)
+	if err == nil && len(rest) < 2 {
+		err = usagef("provide HOST and WORKTREE")
 	}
 	var gate []string
-	if gateStart < len(raw) {
-		gate = raw[gateStart:]
+	if err == nil {
+		gate = rest[2:]
+		if len(gate) > 0 && gate[0] == "--" {
+			gate = gate[1:]
+		}
+		if len(gate) == 0 {
+			err = usagef("provide a test command after --")
+		}
 	}
-	args := parser.Parse(raw[:min(split, len(raw))])
-	if len(gate) == 0 {
-		parser.Error("provide a test command after --")
+	if err == nil {
+		err = checkChoice("host", rest[0], P.Hosts.Keys())
 	}
-	host, wt := args.Str("host"), resolvePath(args.Str("worktree"))
+	if err != nil {
+		return cl.Fail(err)
+	}
+	host, wt := rest[0], resolvePath(rest[1])
 	spec := remoteSpec(host)
 	if !Truthy(spec.Get("ssh")) || Truthy(spec.Get("windows")) || !Truthy(spec.GetOr("rt", false)) {
-		parser.Error("this host is not configured for POSIX remote testing")
+		return cl.Fail(usagef("this host is not configured for POSIX remote testing"))
 	}
 	sha := remoteGit(wt, "rev-parse", "HEAD")
 	root := strings.TrimRight(IdxStr(spec, "checkout"), "/")
 	name := filepath.Base(wt)
-	dest := fmt.Sprintf("%s/%s/rt-%s", root, PyStr(spec.GetOr("rt_root", "scratch")), name)
+	dest := fmt.Sprintf("%s/%s/rt-%s", root, Str(spec.GetOr("rt_root", "scratch")), name)
 	if strings.ContainsAny(name, "\r\n/") || strings.Contains(name, ":") {
-		parser.Error("worktree name contains unsupported characters")
+		return cl.Fail(usagef("worktree name contains unsupported characters"))
 	}
-	envs := PyStr(P.Get("remote_tests", "envs", ""))
-	if !args.IsNone("envs") {
-		envs = args.Str("envs")
-	}
+	envs := Str(P.Get("remote_tests", "envs", ""))
+	cl.Visit(func(f *flag.Flag) {
+		if f.Name == "envs" {
+			envs = *envsFlag
+		}
+	})
 	context := map[string]any{
 		"host":            host,
 		"sha":             sha,
@@ -242,7 +244,7 @@ func remoteRtMain(raw []string) int {
 		"settings", P.Settings.Get("remote_tests"),
 		"spec", spec,
 	))
-	admitNow := args.Bool("admit_now")
+	admitNow := *admitNowFlag
 
 	admitted := func() bool {
 		ok := false
@@ -271,7 +273,7 @@ func remoteRtMain(raw []string) int {
 	excludes := remoteStrings(P.Get("remote_tests", "excludes", []any{".git", "out", ".venv", "node_modules", "target"}))
 	argv := []string{"rsync", "-as", "--delete"}
 	if Truthy(spec.Get("rsync_path")) {
-		argv = append(argv, "--rsync-path", PyStr(spec.Get("rsync_path")))
+		argv = append(argv, "--rsync-path", Str(spec.Get("rsync_path")))
 	}
 	hasGit := false
 	for _, path := range excludes {
@@ -290,7 +292,7 @@ func remoteRtMain(raw []string) int {
 		fmt.Fprintf(app.Stderr, "Remote tests: preparing %s:%s at %s\n", host, dest, sha[:min(9, len(sha))])
 		remoteRemote(host, prep, "", RunOpts{Timeout: 1800, Check: true})
 		step = "synchronize"
-		sync := append(append([]string{}, argv...), wt+"/", PyStr(spec.Get("ssh"))+":"+strings.TrimPrefix(dest, "~/")+"/")
+		sync := append(append([]string{}, argv...), wt+"/", Str(spec.Get("ssh"))+":"+strings.TrimPrefix(dest, "~/")+"/")
 		remoteRun(sync, RunOpts{Timeout: 1800, Check: true})
 		step = "provision"
 		if len(provision) > 0 {
@@ -304,7 +306,7 @@ func remoteRtMain(raw []string) int {
 	if admitNow && !admitted() {
 		return declined()
 	}
-	remoteRecord("run-state", rid, "running", "--machine", host, "--task", ShlexJoin(gate), "--title", name)
+	remoteRecord("run-state", "--machine", host, "--task", ShlexJoin(gate), "--title", name, rid, "running")
 	defer remoteRecord("run-state", rid, "done")
 	var result int
 	if e := Try(func() {
@@ -328,15 +330,15 @@ func remoteRtMain(raw []string) int {
 // remoteCertArgsImpl is cert_args: placeholder values for certification hooks.
 func remoteCertArgsImpl(wt string, pr int, target, sha, base, host string) map[string]any {
 	spec := remoteSpec(host)
-	platform := PyStr(spec.GetOr("platform", ""))
-	root := PyStr(spec.GetOr("checkout", ""))
-	dest := fmt.Sprintf("%s/%s/certify-%s", strings.TrimRight(root, "/"), PyStr(spec.GetOr("cert_root", "scratch")), sha)
+	platform := Str(spec.GetOr("platform", ""))
+	root := Str(spec.GetOr("checkout", ""))
+	dest := fmt.Sprintf("%s/%s/certify-%s", strings.TrimRight(root, "/"), Str(spec.GetOr("cert_root", "scratch")), sha)
 	layers, _ := P.Get("certification", "layers", NewMap()).(*Map)
 	layer := layers.GetOr(target, target)
 	if layer == "platform" {
 		layer = platform
 	}
-	config := PyStr(P.Get("certification", "remote_config", ""))
+	config := Str(P.Get("certification", "remote_config", ""))
 	remoteConfig := ""
 	if config != "" {
 		path := expandUser(config)
@@ -449,10 +451,10 @@ func remoteCertHostStates(slots []string) iter.Seq2[string, string] {
 		threshold := remoteFloat(P.Get("certification", "long_hold_seconds", 3600))
 		for _, key := range slots {
 			if !P.Hosts.Has(key) {
-				panic(ValueError("unknown certification host " + pyStrRepr(key)))
+				panic(ValueError("unknown certification host " + strconv.Quote(key)))
 			}
 			spec := remoteSpec(key)
-			alias := PyStr(spec.Get("ssh"))
+			alias := Str(spec.Get("ssh"))
 			if !Truthy(spec.Get("ssh")) {
 				alias = ""
 			}
@@ -480,7 +482,7 @@ func remoteCertHostStates(slots []string) iter.Seq2[string, string] {
 				})
 				workerNames := names
 				if lock := spec.Get("cert_worker_lock"); Truthy(lock) {
-					workerNames = map[string]bool{PyStr(lock): true}
+					workerNames = map[string]bool{Str(lock): true}
 					for n := range names {
 						workerNames[n] = true
 					}
@@ -598,7 +600,7 @@ func remoteCertify(wt string, pr int, target, sha, base string, o RemoteCertifyO
 		if o.OnStatus != nil {
 			o.OnStatus(phase)
 		}
-		remoteRecord("cert-state", pr, phase, "--target", target, "--sha", short, "--machine", host, "--task", os.Getpid())
+		remoteRecord("cert-state", "--target", target, "--sha", short, "--machine", host, "--task", os.Getpid(), pr, phase)
 	}
 	var (
 		code    int
@@ -759,7 +761,7 @@ func remoteCertify(wt string, pr int, target, sha, base string, o RemoteCertifyO
 			log := bufio.NewWriterSize(file, 8192)
 			defer file.Close()
 			defer log.Flush()
-			fmt.Fprintf(log, "CERT START %s %s\n", IsoFormat(app.Clock.Now().UTC()), PyStr(previousMtime))
+			fmt.Fprintf(log, "CERT START %s %s\n", IsoFormat(app.Clock.Now().UTC()), Str(previousMtime))
 			log.Flush()
 			output := RunOpts{Stdout: file, StderrToStdout: true}
 			preparationStarted := o.Admitted == ""
@@ -907,7 +909,7 @@ func remoteCertify(wt string, pr int, target, sha, base string, o RemoteCertifyO
 // remoteContains is `value in values` with Python equality.
 func remoteContains(values []any, value any) bool {
 	for _, v := range values {
-		if PyEqual(v, value) {
+		if JSONEqual(v, value) {
 			return true
 		}
 	}
@@ -915,16 +917,23 @@ func remoteContains(values []any, value any) bool {
 }
 
 func remoteCertMain(args []string) int {
-	parser := NewParser("Certify the exact published head locally or on a configured host.")
-	parser.Add("worktree")
+	cl := newCommandLine("cert", "WORKTREE TARGET", "Certify the exact published head locally or on a configured host.")
+	prFlag := cl.Int("pr", 0, "PR `number` (default: the worktree branch's PR)")
+	rest, err := cl.Parse(args)
+	if err == nil {
+		err = wantArgs(rest, 2, 2, "WORKTREE TARGET")
+	}
 	slots, _ := P.Get("certification", "slots", NewMap()).(*Map)
-	parser.Add("target").SetChoices(append([]string{}, slots.Keys()...))
-	parser.Add("--pr").SetType("int")
-	ns := parser.Parse(args)
+	if err == nil {
+		err = checkChoice("target", rest[1], slots.Keys())
+	}
+	if err != nil {
+		return cl.Fail(err)
+	}
 	landingAssertOwner()
-	wt := resolvePath(ns.Str("worktree"))
+	wt := resolvePath(rest[0])
 	prRef := ""
-	if n := ns.Int("pr"); n != 0 {
+	if n := *prFlag; n != 0 {
 		prRef = strconv.Itoa(n)
 	} else {
 		prRef = remoteGit(wt, "symbolic-ref", "--short", "HEAD")
@@ -934,20 +943,27 @@ func remoteCertMain(args []string) int {
 	if sha != Idx(pr, "headRefOid") {
 		panic(ValueError("certification worktree must be at the current published PR head"))
 	}
-	return remoteCertify(wt, IdxInt(pr, "number"), ns.Str("target"), sha, PyStr(Idx(pr, "baseRefOid")), RemoteCertifyOpts{})
+	return remoteCertify(wt, IdxInt(pr, "number"), rest[1], sha, Str(Idx(pr, "baseRefOid")), RemoteCertifyOpts{})
 }
 
 func remoteCertPrMain(args []string) int {
-	parser := NewParser("Prepare a certification worktree for a PR and run configured targets.")
-	parser.Add("pr").SetType("int")
-	parser.Add("targets").SetNargs("*")
-	parser.Add("--head").SetHelp("require an exact published PR head")
-	parser.Add("--force").SetAction("store_true").SetHelp("allow an unsettled head")
-	ns := parser.Parse(args)
+	cl := newCommandLine("cert-pr", "PR [TARGET...]", "Prepare a certification worktree for a PR and run configured targets.")
+	headFlag := cl.String("head", "", "require an exact published PR head `SHA`")
+	forceFlag := cl.Bool("force", false, "allow an unsettled head")
+	rest, err := cl.Parse(args)
+	if err == nil && len(rest) == 0 {
+		err = usagef("provide the PR number")
+	}
+	var number int
+	if err == nil {
+		number, err = positionalInt("PR", rest[0])
+	}
+	if err != nil {
+		return cl.Fail(err)
+	}
 	landingAssertOwner()
-	number := ns.Int("pr")
-	force := ns.Bool("force")
-	requested := ns.List("targets")
+	force := *forceFlag
+	requested := rest[1:]
 	source := requested
 	if len(source) == 0 {
 		source = remoteStrings(P.Get("certification", "default_targets", []any{}))
@@ -970,14 +986,14 @@ func remoteCertPrMain(args []string) int {
 		return false
 	}
 	if unknown(requested) || (!certPolicyRouted() && (len(targets) == 0 || unknown(targets))) {
-		parser.Error("provide configured certification targets")
+		return cl.Fail(usagef("provide configured certification targets"))
 	}
 	row := IdxMap(remoteJSONGh("pr", "view", strconv.Itoa(number), "--json", "headRefName,headRefOid,baseRefOid,isCrossRepository"))
 	if Truthy(Idx(row, "isCrossRepository")) {
 		panic(ValueError("cert-pr needs a branch in the configured repository"))
 	}
 	sha := IdxStr(row, "headRefOid")
-	if head := ns.Str("head"); head != "" && sha != head {
+	if head := *headFlag; head != "" && sha != head {
 		panic(ValueError("head changed before certification was requested"))
 	}
 	remoteCheckCertReview(number, sha, force, true)
@@ -999,7 +1015,7 @@ func remoteCertPrMain(args []string) int {
 	if certPolicyRouted() {
 		return remoteCertifyRoute(number, row, requested, slots, force)
 	}
-	base := PyStr(Idx(row, "baseRefOid"))
+	base := Str(Idx(row, "baseRefOid"))
 	var runnable []string
 	for _, target := range targets {
 		hosts := remoteStrings(Idx(slots, target))
@@ -1051,7 +1067,7 @@ func remoteCertPrMain(args []string) int {
 		go func() {
 			defer wg.Done()
 			defer func() { panics[i] = recover() }()
-			codes[i] = remoteRun(CLI("cert", wt, target, "--pr", strconv.Itoa(number)), RunOpts{}).Code
+			codes[i] = remoteRun(CLI("cert", "--pr", strconv.Itoa(number), wt, target), RunOpts{}).Code
 		}()
 	}
 	wg.Wait()
@@ -1296,7 +1312,7 @@ func remoteHas(list []string, s string) bool {
 // remoteCertifyRoute certifies the layers the ready router requires on
 // mapped local hosts, leaving the rest to hosted CI.
 func remoteCertifyRoute(pr int, row *Map, requested []string, slots *Map, force bool) int {
-	sha, base := IdxStr(row, "headRefOid"), PyStr(Idx(row, "baseRefOid"))
+	sha, base := IdxStr(row, "headRefOid"), Str(Idx(row, "baseRefOid"))
 	path := certPolicyPlannedPath(pr, sha, base)
 	MkdirMode(filepath.Dir(path), 0o700, false, true)
 	remoteCheckCertPlan(pr, sha, base, force)

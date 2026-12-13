@@ -1,7 +1,7 @@
 package main
 
 // Read local efficiency evidence without uploading session or log contents
-// (efficiency_local.py). The Copilot session index is read with the sqlite3
+//. The Copilot session index is read with the sqlite3
 // command-line tool (read-only, JSON output); a missing tool or any sqlite3
 // failure is treated like Python's sqlite3.Error.
 
@@ -44,7 +44,7 @@ func evidenceFileLines(path string, replace bool) []string {
 	text := string(data)
 	if !utf8.ValidString(text) {
 		if !replace {
-			panic(&PyErr{Type: "UnicodeDecodeError", Msg: "'utf-8' codec can't decode bytes in " + pyStrRepr(path)})
+			panic(&PyErr{Type: "UnicodeDecodeError", Msg: "'utf-8' codec can't decode bytes in " + strconv.Quote(path)})
 		}
 		text = strings.ToValidUTF8(text, "�")
 	}
@@ -98,7 +98,7 @@ func efficiencyLocalCertification(logdir string, lo, hi float64, markers []strin
 		if mtime < lo {
 			continue
 		}
-		pr := PyInt(m[1])
+		pr := parseInt(m[1])
 		refused := false
 		var undated []bool
 		var legacyAt *float64
@@ -112,14 +112,14 @@ func efficiencyLocalCertification(logdir string, lo, hi float64, markers []strin
 				}
 				start = efficiencyGithubStamp(started[0])
 				if legacyAt == nil && len(started) == 2 {
-					v := PyFloat(started[1])
+					v := parseFloat(started[1])
 					legacyAt = &v
 				}
 			case strings.HasPrefix(line, "CERT END "):
 				ended = efficiencyGithubStamp(strings.TrimSpace(strings.TrimPrefix(line, "CERT END ")))
 			default:
 				if code := evidenceFull(`EXIT (\d+)\s*`, line); code != nil {
-					refusal := PyInt(code[1]) != 0 && refused
+					refusal := parseInt(code[1]) != 0 && refused
 					if ended == 0 {
 						undated = append(undated, refusal)
 					} else if lo <= ended && ended < hi {
@@ -213,7 +213,7 @@ func efficiencyLocalLeases(project *Project, lo, hi float64) (*Map, []string) {
 		escaped = append(escaped, regexp.QuoteMeta(n))
 	}
 	sort.Strings(escaped)
-	identity := evidenceRegex(PyStr(project.Get("efficiency", "lease_agent_pattern", strings.Join(escaped, "|"))))
+	identity := evidenceRegex(Str(project.Get("efficiency", "lease_agent_pattern", strings.Join(escaped, "|"))))
 	extra := evidenceIter(project.Get("efficiency", "lease_history_files", []any{}))
 	var sources [][]any
 	var notes []string
@@ -231,7 +231,7 @@ func efficiencyLocalLeases(project *Project, lo, hi float64) (*Map, []string) {
 	}
 	for i, path := range extra {
 		if Try(func() {
-			sources = append(sources, efficiencyLocalJSONLines(evidenceFileLines(expandUser(PyStr(path)), false)))
+			sources = append(sources, efficiencyLocalJSONLines(evidenceFileLines(expandUser(Str(path)), false)))
 		}, "OSError", "ValueError") != nil {
 			notes = append(notes, "Configured lease history export "+strconv.Itoa(i+1)+" unavailable.")
 		}
@@ -248,7 +248,7 @@ func efficiencyLocalPollKind(tool string, args *Map) any {
 	if tool == "read_bash" || (tool == "read_agent" && Truthy(args.Get("wait"))) {
 		return tool
 	}
-	if tool != "bash" || PyEqual(args.Get("mode"), "async") {
+	if tool != "bash" || JSONEqual(args.Get("mode"), "async") {
 		return nil
 	}
 	command := evidenceStr(args.GetOr("command", ""))
@@ -357,13 +357,13 @@ func efficiencyLocalSessionMetrics(paths []efficiencyLocalSession, supervisors m
 				if m, ok := notification.(*Map); ok {
 					notification = m.Get("type")
 				}
-				if kind == "system.notification" && (PyEqual(notification, "instruction_discovered") || PyEqual(notification, "instruction_updated")) {
+				if kind == "system.notification" && (JSONEqual(notification, "instruction_discovered") || JSONEqual(notification, "instruction_updated")) {
 					continue
 				}
 				// Agent and scheduled follow-ups are not owner messages.
 				source := data.Get("source")
 				who := "notification"
-				if kind == "user.message" && (source == nil || PyEqual(source, "user")) && !Truthy(data.Get("agentTaskId")) {
+				if kind == "user.message" && (source == nil || JSONEqual(source, "user")) && !Truthy(data.Get("agentTaskId")) {
 					who = "owner"
 				}
 				if final != 0 {
@@ -408,10 +408,10 @@ var efficiencyLocalSQLite = func(db, query string) []any {
 
 // efficiencyLocalSessions measures local Copilot sessions for the project.
 func efficiencyLocalSessions(project *Project, lo, hi float64, supervisors []string) (*Map, []string) {
-	home := expandUser(PyStr(project.Get("efficiency", "copilot_dir", "~/.copilot")))
+	home := expandUser(Str(project.Get("efficiency", "copilot_dir", "~/.copilot")))
 	supervisorIDs := map[string]bool{}
 	for _, s := range evidenceIter(project.Get("efficiency", "supervisor_sessions", []any{})) {
-		supervisorIDs[PyStr(s)] = true
+		supervisorIDs[Str(s)] = true
 	}
 	for _, s := range supervisors {
 		supervisorIDs[s] = true
@@ -432,7 +432,7 @@ func efficiencyLocalSessions(project *Project, lo, hi float64, supervisors []str
 			id, repo, cwd := row.Get("id"), row.Get("repository"), row.Get("cwd")
 			sid, ok := id.(string)
 			if !ok {
-				panic(TypeError("expected string or bytes-like object, got '" + pyTypeName(id) + "'"))
+				panic(TypeError("expected string or bytes-like object, got '" + typeName(id) + "'"))
 			}
 			if evidenceFull(`[0-9a-fA-F-]{36}`, sid) == nil {
 				continue
@@ -441,7 +441,7 @@ func efficiencyLocalSessions(project *Project, lo, hi float64, supervisors []str
 			if Truthy(repo) {
 				repoText = strings.ToLower(evidenceStr(repo))
 			}
-			if supervisorIDs[sid] || aliases[repoText] || PyEqual(cwd, project.Checkout) {
+			if supervisorIDs[sid] || aliases[repoText] || JSONEqual(cwd, project.Checkout) {
 				path := filepath.Join(home, "session-state", sid, "events.jsonl")
 				if fi, err := os.Stat(path); err == nil && fi.Mode().IsRegular() && evidenceMtime(fi) >= lo {
 					paths = append(paths, efficiencyLocalSession{sid, path})

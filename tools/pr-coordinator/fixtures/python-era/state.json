@@ -1,0 +1,92 @@
+{
+ "updated": "2026-11-30 09:12",
+ "headline": "Landing #7 \u2014 train",
+ "prs": [
+  {
+   "number": 7,
+   "title": "Fix <parser> \u00e9dge case",
+   "stage": "ready",
+   "machine": "worker",
+   "note": "cert pass & quick gate"
+  },
+  {
+   "number": 9,
+   "title": "Docs",
+   "stage": "review",
+   "machine": "",
+   "note": ""
+  }
+ ],
+ "machines": [
+  {
+   "name": "worker",
+   "os": "linux",
+   "status": "busy",
+   "task": "cert #7"
+  },
+  {
+   "name": "MacBook",
+   "os": "macos",
+   "status": "idle",
+   "task": "coordinator, dashboard, implementer agents"
+  }
+ ],
+ "log": [
+  [
+   "09:10",
+   "train: #7 queued"
+  ],
+  [
+   "09:12",
+   "cert #7 pass"
+  ]
+ ],
+ "agents": [
+  {
+   "name": "impl-1",
+   "status": "working",
+   "pr": "#9",
+   "machine": "worker",
+   "task": "address review",
+   "updated": "2026-11-30T09:11:00Z"
+  }
+ ],
+ "hosts": {
+  "worker": {
+   "reachable": true,
+   "load": [
+    0.5,
+    1.0,
+    1.25
+   ],
+   "cores": 16,
+   "mem_free_gb": 12.0
+  }
+ },
+ "hosts_at": "2026-11-30 09:12:01",
+ "controller_locks": [],
+ "host_idle": {
+  "MacBook": {
+   "since": 1764493920.0,
+   "notified": false
+  }
+ },
+ "cert_runs": {
+  "7:generic": {
+   "state": "pass",
+   "sha": "aaaaaaaaa",
+   "machine": "worker",
+   "task": 4242,
+   "at": 1764493900.5
+  }
+ },
+ "graph": {
+  "nodes": [
+   {
+    "number": 7,
+    "stage": "ready"
+   }
+  ],
+  "edges": []
+ }
+}

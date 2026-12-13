@@ -1,7 +1,6 @@
 package main
 
-// Fail-closed GitHub checks shared by landing and refresh operations
-// (landing.py).
+// Fail-closed GitHub checks shared by landing and refresh operations.
 
 import (
 	"fmt"
@@ -29,7 +28,7 @@ func landingJSONGh(args ...string) any {
 		panic(err)
 	}
 	if m, ok := data.(*Map); ok && Truthy(m.Get("errors")) {
-		panic(RuntimeError(PyStr(m.Get("errors"))))
+		panic(RuntimeError(Str(m.Get("errors"))))
 	}
 	return data
 }
@@ -71,7 +70,7 @@ func landingQueueNumbers() []int {
 		if !Truthy(Idx(entries, "pageInfo", "hasNextPage")) {
 			return out
 		}
-		cursor = PyStr(Idx(entries, "pageInfo", "endCursor"))
+		cursor = Str(Idx(entries, "pageInfo", "endCursor"))
 	}
 }
 
@@ -105,7 +104,7 @@ func landingChecks(number int) (bool, bool, []any) {
 	}
 	required := map[string]bool{}
 	for _, r := range asList(P.Get("landing", "required_checks", []any{"required"})) {
-		required[PyStr(r)] = true
+		required[Str(r)] = true
 	}
 	passed := map[string]bool{}
 	allOK := true
@@ -113,7 +112,7 @@ func landingChecks(number int) (bool, bool, []any) {
 		row := r.(*Map)
 		bucket := row.Get("bucket")
 		if bucket == "pass" {
-			passed[PyStr(row.Get("name"))] = true
+			passed[Str(row.Get("name"))] = true
 		}
 		if bucket != "pass" && bucket != "skipping" {
 			allOK = false
@@ -150,7 +149,7 @@ func landingLabels(info *Map) map[string]bool {
 func landingAllowedBot(info *Map) bool {
 	author := info.Map("author")
 	// GraphQL returns an unprefixed login for a Bot; the config uses app/<login>.
-	branches := asList(P.BotBranches.Get("app/" + PyStr(author.Get("login"))))
+	branches := asList(P.BotBranches.Get("app/" + Str(author.Get("login"))))
 	if author.Get("__typename") != "Bot" || Idx(info, "isCrossRepository") != false || Idx(info, "baseRefName") != P.Base {
 		return false
 	}
@@ -177,7 +176,7 @@ func landingBotAdmitted(pr int, info *Map) bool {
 	if !landingAllowedBot(info) {
 		return true
 	}
-	return PyEqual(Load(landingBotAdmission(pr), NewMap()), NewMap("head", Idx(info, "headRefOid"), "branch", Idx(info, "headRefName")))
+	return JSONEqual(Load(landingBotAdmission(pr), NewMap()), NewMap("head", Idx(info, "headRefOid"), "branch", Idx(info, "headRefName")))
 }
 
 // EligibleOpts are landing.eligible keyword arguments.
@@ -278,10 +277,10 @@ func landingOnlyFailedCertifications(head string) bool {
 			return failed
 		}
 		end := Idx(page, "endCursor")
-		if !Truthy(end) || PyStr(end) == cursor {
+		if !Truthy(end) || Str(end) == cursor {
 			return false
 		}
-		cursor = PyStr(end)
+		cursor = Str(end)
 	}
 }
 
@@ -329,12 +328,12 @@ func landingEnqueue(number int, head string, priority bool) bool {
 }
 
 func landingStackAction(stack *Stack) (string, *string) {
-	action := PyStr(P.Get("landing", "stack_merge_action", "merge_queue"))
+	action := Str(P.Get("landing", "stack_merge_action", "merge_queue"))
 	if action != "merge_queue" && action != "direct_merge" {
 		panic(StackError("landing.stack_merge_action must be merge_queue or direct_merge"))
 	}
 	if stack.Base != P.Base {
-		panic(StackError(fmt.Sprintf("stack #%d targets unexpected base %s", stack.Number, pyStrRepr(stack.Base))))
+		panic(StackError(fmt.Sprintf("stack #%d targets unexpected base %s", stack.Number, strconv.Quote(stack.Base))))
 	}
 	var queue any
 	if err := Try(func() {
@@ -380,7 +379,7 @@ func landingStackEnqueue(pr int, head string, stack *Stack, info *Map, active fu
 	preflight := func() {
 		fresh := stackLookup(pr)
 		if fresh == nil || fresh.Number != stack.Number || fresh.Base != stack.Base ||
-			!PyEqual(ToAny(fresh.Prefix()), ToAny(stack.Prefix())) {
+			!JSONEqual(ToAny(fresh.Prefix()), ToAny(stack.Prefix())) {
 			panic(StackError("stack prefix changed before submission"))
 		}
 		prefix := fresh.Prefix()
@@ -417,7 +416,7 @@ func landingStackEnqueue(pr int, head string, stack *Stack, info *Map, active fu
 		panic(StackError("unexpected queue result for direct stack merge; record: " + record))
 	}
 	fresh := stackDetail(stack.Number, pr)
-	if !PyEqual(numbers(fresh.Prefix()), numbers(stack.Prefix())) {
+	if !JSONEqual(numbers(fresh.Prefix()), numbers(stack.Prefix())) {
 		panic(StackError("stack prefix changed after merge-async; record: " + record))
 	}
 	for _, member := range fresh.Prefix() {
@@ -474,7 +473,7 @@ func landingEnqueueResult(number int, head string, priority bool, active func() 
 		var parts []string
 		for _, r := range rows {
 			row := r.(*Map)
-			parts = append(parts, PyStr(row.Get("name"))+": "+PyStr(row.Get("bucket")))
+			parts = append(parts, Str(row.Get("name"))+": "+Str(row.Get("bucket")))
 		}
 		summary := strings.Join(parts, ", ")
 		if summary == "" {
@@ -495,7 +494,7 @@ func landingEnqueueResult(number int, head string, priority bool, active func() 
 		if Idx(info, "mergeable") == "UNKNOWN" {
 			outcome = EnqueueRecheck
 		}
-		return outcome, "mergeability", fmt.Sprintf("PR mergeability: %s (%s)", PyStr(Idx(info, "mergeable")), PyStr(Idx(info, "mergeStateStatus")))
+		return outcome, "mergeability", fmt.Sprintf("PR mergeability: %s (%s)", Str(Idx(info, "mergeable")), Str(Idx(info, "mergeStateStatus")))
 	}
 	if stack != nil {
 		if Truthy(Idx(info, "autoMergeRequest")) {
@@ -513,7 +512,7 @@ func landingEnqueueResult(number int, head string, priority bool, active func() 
 		result := landingGh(RunOpts{Capture: true, Timeout: 90}, "api", "graphql", "-f",
 			"query=mutation($id:ID!,$sha:GitObjectID!){enqueuePullRequest("+
 				"input:{pullRequestId:$id,jump:true,expectedHeadOid:$sha}){mergeQueueEntry{position}}}",
-			"-f", "id="+PyStr(Idx(info, "id")), "-f", "sha="+head)
+			"-f", "id="+Str(Idx(info, "id")), "-f", "sha="+head)
 		if result.Code == 0 {
 			parsed, err := JSONLoadsString(result.Stdout)
 			if err != nil {
@@ -562,6 +561,6 @@ func landingEnqueueResult(number int, head string, priority bool, active func() 
 func landingAssertOwner() {
 	login := IdxStr(landingJSONGh("api", "user"), "login")
 	if casefold(login) != casefold(P.Owner) {
-		panic(RuntimeError(fmt.Sprintf("authenticated GitHub login %s is not configured owner %s", pyStrRepr(login), pyStrRepr(P.Owner))))
+		panic(RuntimeError(fmt.Sprintf("authenticated GitHub login %s is not configured owner %s", strconv.Quote(login), strconv.Quote(P.Owner))))
 	}
 }

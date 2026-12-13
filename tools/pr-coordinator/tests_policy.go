@@ -1,11 +1,11 @@
 package main
 
-// Current CI routing, with short descriptions for dashboard readers
-// (tests_policy.py).
+// Current CI routing, with short descriptions for dashboard readers.
 
 import (
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -47,7 +47,7 @@ func testsPolicyJobPurposeMap() *Map { return evidenceAsMap(P.Get("tests", "job_
 // testsPolicyWorkflowMap reads the checkout's workflow files.
 func testsPolicyWorkflowMap() *Map {
 	result := NewMap()
-	for _, file := range evidenceGlob(testsInventoryRoot(), PyStr(P.Get("tests", "workflow_glob", ".github/workflows/*.y*ml"))) {
+	for _, file := range evidenceGlob(testsInventoryRoot(), Str(P.Get("tests", "workflow_glob", ".github/workflows/*.y*ml"))) {
 		text := evidenceReadText(file)
 		base := filepath.Base(file)
 		name := base
@@ -74,7 +74,7 @@ func testsPolicyWorkflowMap() *Map {
 func evidenceReadText(path string) string {
 	text := ReadText(path)
 	if !evidenceUTF8Valid(text) {
-		panic(&PyErr{Type: "UnicodeDecodeError", Msg: "'utf-8' codec can't decode bytes in " + pyStrRepr(path)})
+		panic(&PyErr{Type: "UnicodeDecodeError", Msg: "'utf-8' codec can't decode bytes in " + strconv.Quote(path)})
 	}
 	return evidenceUniversalNewlines(text)
 }
@@ -105,7 +105,7 @@ func testsPolicySection(text, name string) string {
 func testsPolicyStage(workflow, event, branch string) string {
 	stages := evidenceAsMap(P.Get("tests", "event_stages", NewMap()))
 	if v, ok := stages.Lookup(event); ok {
-		return PyStr(v)
+		return Str(v)
 	}
 	if event == "merge_group" {
 		return "queue"
@@ -115,7 +115,7 @@ func testsPolicyStage(workflow, event, branch string) string {
 	}
 	if evidenceContains(evidenceIter(P.Get("tests", "release_always", []any{})), workflow) ||
 		(evidenceContains(testsPolicyRelease(), workflow) && event == "workflow_dispatch" &&
-			evidenceFull(PyStr(P.Get("tests", "release_branch_pattern", `v\d+\.\d+\.\d+(?:[-+][\w.-]+)?`)), branch) != nil) {
+			evidenceFull(Str(P.Get("tests", "release_branch_pattern", `v\d+\.\d+\.\d+(?:[-+][\w.-]+)?`)), branch) != nil) {
 		return "release"
 	}
 	if event == "schedule" {
@@ -147,7 +147,7 @@ func testsPolicyStageWorkflows(policy *Map, key string) []string {
 		eventStages := evidenceAsMap(P.Get("tests", "event_stages", NewMap()))
 		if evidenceContains(eventStages.Values(), key) {
 			for _, trigger := range triggers {
-				if t, ok := trigger.(string); ok && PyEqual(eventStages.Get(t), key) {
+				if t, ok := trigger.(string); ok && JSONEqual(eventStages.Get(t), key) {
 					return true
 				}
 			}

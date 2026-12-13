@@ -1,7 +1,6 @@
 package main
 
-// Per-PR landing state for the open owner backlog (JSON lines or table)
-// (triage.py).
+// Per-PR landing state for the open owner backlog (JSON lines or table).
 
 import (
 	"fmt"
@@ -91,10 +90,10 @@ func triageInfo(n int) *Map {
 			if !Truthy(name) {
 				name = cm.Get("context")
 			}
-			failing = append(failing, PyStr(name))
+			failing = append(failing, Str(name))
 		}
 	}
-	machinePrefix := PyStr(P.Get("labels", "machine_prefix", "machine-"))
+	machinePrefix := Str(P.Get("labels", "machine_prefix", "machine-"))
 	var machines []string
 	var issues []any
 	for _, i := range IdxList(d, "closingIssuesReferences", "nodes") {
@@ -156,7 +155,7 @@ func triageInfo(n int) *Map {
 func triageMain(args []string) int {
 	var nums []int
 	for _, x := range args {
-		nums = append(nums, PyInt(x))
+		nums = append(nums, parseInt(x))
 	}
 	if len(nums) == 0 {
 		parsed, err := JSONLoadsString(triageGh("pr", "list", "--state", "open", "--limit", "100", "--json", "number,author,labels"))

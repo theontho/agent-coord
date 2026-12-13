@@ -84,6 +84,9 @@ func NewFixture(t *testing.T) *Fixture {
 		Data: filepath.Join(root, "state"), Checkout: filepath.Join(root, "checkout"),
 		Config: filepath.Join(root, "project.toml")}
 	c.WriteConfig(DefaultConfig(c.Checkout, root))
+	// The data directory starts in the current format, as on a host that
+	// ran migrate-data (TestMigrateData* cover older layouts).
+	c.WriteFile(filepath.Join(c.Data, formatFile), fmt.Sprintf(`{"version": %d}`, dataFormatVersion))
 	c.Runner = NewFakeRunner()
 	c.Clock = NewFakeClock(time.Now())
 	c.Clock.Limit = 7 * 24 * time.Hour
@@ -284,7 +287,7 @@ func Must(text string) any {
 // AssertEqualJSON compares dynamic values with Python ==.
 func AssertEqualJSON(t testing.TB, got, want any) {
 	t.Helper()
-	if !PyEqual(got, want) {
+	if !JSONEqual(got, want) {
 		t.Fatalf("got  %s\nwant %s", JSONCompact(got), JSONCompact(want))
 	}
 }

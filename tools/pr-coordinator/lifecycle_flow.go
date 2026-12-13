@@ -1,7 +1,6 @@
 package main
 
-// Project overlapping evidence onto one ordered clock per pull request
-// (lifecycle_flow.py).
+// Project overlapping evidence onto one ordered clock per pull request.
 
 import (
 	"fmt"
@@ -159,7 +158,7 @@ func lifecycleFlowStrip(pr *Map, end int, ready []int) []any {
 		if previous < at {
 			phase, best := "", 0
 			for i := range active {
-				p := PyStr(Idx(segs[i], "phase"))
+				p := Str(Idx(segs[i], "phase"))
 				idx := lmIndex(lifecycleModelPriority, p)
 				if phase == "" || idx < best {
 					phase, best = p, idx
@@ -215,7 +214,7 @@ func lifecycleFlowRework(pr, raw *Map, runs []any, end int) *lmCounter {
 			commit, _ := e.Get("commit").(*Map)
 			if oid := commit.Get("oid"); Truthy(oid) {
 				if submitted := lmStamp(e.Get("submittedAt")); submitted != lmNone {
-					reviews = append(reviews, lfRevision{submitted, PyStr(oid)})
+					reviews = append(reviews, lfRevision{submitted, Str(oid)})
 				}
 			}
 		}
@@ -231,7 +230,7 @@ func lifecycleFlowRework(pr, raw *Map, runs []any, end int) *lmCounter {
 			at = lmStamp(commit.Get("pushedDate"))
 		}
 		if Truthy(sha) && at != lmNone {
-			revisions = append(revisions, lfRevision{at, PyStr(sha)})
+			revisions = append(revisions, lfRevision{at, Str(sha)})
 		}
 	}
 	runShas := map[string]string{}
@@ -239,9 +238,9 @@ func lifecycleFlowRework(pr, raw *Map, runs []any, end int) *lmCounter {
 		run := r.(*Map)
 		at := lmStamp(Idx(run, "created_at"))
 		if at != lmNone {
-			revisions = append(revisions, lfRevision{at, PyStr(Idx(run, "head_sha"))})
+			revisions = append(revisions, lfRevision{at, Str(Idx(run, "head_sha"))})
 		}
-		runShas[PyRepr(Idx(run, "id"))] = PyStr(Idx(run, "head_sha"))
+		runShas[Repr(Idx(run, "id"))] = Str(Idx(run, "head_sha"))
 	}
 	lfSortRevisions(revisions)
 	first := lmOpt(Idx(pr, "first"))
@@ -270,8 +269,8 @@ func lifecycleFlowRework(pr, raw *Map, runs []any, end int) *lmCounter {
 		segEnd := lmOr(lmOpt(Idx(seg, "end")), end)
 		phase := Idx(seg, "phase")
 		if phase == "hosted" && seg.Has("run") && start < segEnd {
-			if _, ok := runShas[PyRepr(seg.Get("run"))]; ok {
-				key := PyRepr(seg.Get("run"))
+			if _, ok := runShas[Repr(seg.Get("run"))]; ok {
+				key := Repr(seg.Get("run"))
 				if _, seen := readyRunning[key]; !seen {
 					runOrder = append(runOrder, key)
 				}
@@ -339,15 +338,15 @@ func lifecycleFlowOverview(snapshot, cache, history *Map) *Map {
 		n := Idx(pr, "number")
 		merged := lmOpt(Idx(pr, "merged"))
 		end := lmOr(merged, generated)
-		raw, _ := cache.Map(fmt.Sprintf("pr:%s", PyStr(n))).GetOr("value", NewMap()).(*Map)
-		runs := asList(cache.Map(fmt.Sprintf("branch:%s:%s", PyStr(n), PyStr(raw.Get("headRefName")))).GetOr("value", []any{}))
+		raw, _ := cache.Map(fmt.Sprintf("pr:%s", Str(n))).GetOr("value", NewMap()).(*Map)
+		runs := asList(cache.Map(fmt.Sprintf("branch:%s:%s", Str(n), Str(raw.Get("headRefName")))).GetOr("value", []any{}))
 		markers, ready := lifecycleFlowReadySignals(pr, raw, end)
 		intervals := lifecycleFlowStrip(pr, end, markers)
 		current := "dev"
 		if lmTruthy(merged) {
 			current = "merged"
 		} else if len(intervals) > 0 {
-			current = PyStr(intervals[len(intervals)-1].(*Map).Get("stage"))
+			current = Str(intervals[len(intervals)-1].(*Map).Get("stage"))
 		}
 		activePhase, best := "", 0
 		for _, s := range IdxList(pr, "segments") {
@@ -408,7 +407,7 @@ func lifecycleFlowOverview(snapshot, cache, history *Map) *Map {
 		}
 		for _, s := range IdxList(pr, "segments") {
 			seg := s.(*Map)
-			phase := PyStr(Idx(seg, "phase"))
+			phase := Str(Idx(seg, "phase"))
 			if phase == "dev" || phase == "merged" {
 				continue
 			}
@@ -442,12 +441,12 @@ func lifecycleFlowOverview(snapshot, cache, history *Map) *Map {
 		for _, item := range asList(history.GetOr("log", []any{})) {
 			date, note := lmPair(item)
 			at := lmStamp(date)
-			key := PyRepr([]any{date, note})
+			key := Repr([]any{date, note})
 			if seen[key] || at == lmNone || !(first <= at && at <= end) {
 				continue
 			}
 			seen[key] = true
-			if strings.HasPrefix(note, fmt.Sprintf("train #%s:", PyStr(n))) {
+			if strings.HasPrefix(note, fmt.Sprintf("train #%s:", Str(n))) {
 				if strings.Contains(note, "needs an agent to resolve") && strings.Contains(note, "conflict") {
 					if !conflict {
 						loops.Add("conflicts", 1)

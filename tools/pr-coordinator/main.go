@@ -3,6 +3,8 @@ package main
 
 import (
 	"context"
+	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -48,6 +50,7 @@ var moduleCommands = []commandSpec{
 
 var localCommands = []commandSpec{
 	{"migrate", "copy old coordinator datasets without overwriting existing files"},
+	{"migrate-data", "rewrite this project's data files into the current format (once per host)"},
 	{"status", "show local data locations and status"},
 	{"run", "run dashboard and read-only collectors (or opt into landing)"},
 	{"collect", "refresh host, PR lifecycle and dependency datasets"},
@@ -65,7 +68,7 @@ var localCommands = []commandSpec{
 }
 
 // commandImpls maps a command name to its implementation. Modules register
-// in init(); args exclude the command name, and progName is "pr-coord CMD".
+// in init(); args exclude the command name.
 var commandImpls = map[string]func(args []string) int{}
 
 func registerCommand(name string, fn func(args []string) int) { commandImpls[name] = fn }
@@ -95,10 +98,15 @@ func isRelativeTo(path, base string) bool {
 }
 
 func migrate(args []string) int {
-	parser := NewParser(localDesc("migrate"))
-	parser.Add("--from").SetDest("source").SetRequired(true)
-	ns := parser.Parse(args)
-	source := expandUser(ns.Str("source"))
+	cl := newCommandLine("migrate", "", localDesc("migrate"))
+	from := cl.String("from", "", "old data `directory` to copy from (required)")
+	if _, err := cl.Parse(args); err != nil {
+		return cl.Fail(err)
+	}
+	if *from == "" {
+		return cl.Fail(usagef("--from is required"))
+	}
+	source := expandUser(*from)
 	abs, _ := filepath.Abs(source)
 	real, err := filepath.EvalSymlinks(abs)
 	if err != nil {
@@ -107,7 +115,7 @@ func migrate(args []string) int {
 	source = real
 	data := P.Data
 	if source == data || isRelativeTo(data, source) || isRelativeTo(source, data) {
-		parser.Error("source and destination must be separate directories")
+		return cl.Fail(usagef("source and destination must be separate directories"))
 	}
 	sorted := append([]string(nil), datasets...)
 	sort.Strings(sorted)
@@ -206,27 +214,30 @@ func splitLines(s string) []string {
 }
 
 func runStack(ctx context.Context, args []string) int {
-	parser := NewParser(localDesc("run"))
-	parser.Add("--landing").SetAction("store_true").SetHelp("also supervise, run train and yield/cancel GitHub jobs")
-	parser.Add("--bind")
-	parser.Add("--port").SetType("int")
-	parser.Add("--read-only").SetAction("store_true")
-	flags := parser.Parse(args)
+	cl := newCommandLine("run", "", localDesc("run"))
+	landing := cl.Bool("landing", false, "also supervise, run train and yield/cancel GitHub jobs")
+	bind := cl.String("bind", "", "dashboard bind `address`")
+	var port optionalInt
+	cl.Var(&port, "port", "dashboard `port`")
+	readOnly := cl.Bool("read-only", false, "serve the dashboard read-only")
+	if _, err := cl.Parse(args); err != nil {
+		return cl.Fail(err)
+	}
 	dashboard := []string{"dashboard"}
-	if v := flags["bind"]; v != nil {
-		dashboard = append(dashboard, "--bind", PyStr(v))
+	if *bind != "" {
+		dashboard = append(dashboard, "--bind", *bind)
 	}
-	if v := flags["port"]; v != nil {
-		dashboard = append(dashboard, "--port", PyStr(v))
+	if port.set {
+		dashboard = append(dashboard, "--port", strconv.Itoa(port.n))
 	}
-	if flags.Bool("read_only") {
+	if *readOnly {
 		dashboard = append(dashboard, "--read-only")
 	}
 	commands := [][]string{dashboard, {"collect"}, {"event-collect"}}
 	if Truthy(P.Get("efficiency", "weekly", false)) {
 		commands = append(commands, []string{"report", "--weekly"})
 	}
-	if flags.Bool("landing") {
+	if *landing {
 		landingAssertOwner()
 		commands[1] = append(commands[1], "--mutate")
 		commands = append(commands, []string{"supervise"}, []string{"train", "run"})
@@ -287,12 +298,11 @@ func runStack(ctx context.Context, args []string) int {
 }
 
 func extraCommand(command string, args []string) int {
-	parser := NewParser(localDesc(command))
 	switch command {
 	case "capacity":
 		for _, a := range args {
 			if a == "--help" || a == "-h" {
-				parser.PrintHelp()
+				fmt.Fprintf(app.Stdout, "usage: pr-coord capacity [GATE-ARGS...]\n\n%s\n", localDesc(command))
 				return 0
 			}
 		}
@@ -305,7 +315,13 @@ func extraCommand(command string, args []string) int {
 		}
 		return Run(append(capacity, args...), RunOpts{Cwd: P.Checkout}).Code
 	case "status":
-		parser.Parse(args)
+		cl := newCommandLine(command, "", localDesc(command))
+		if rest, err := cl.Parse(args); err != nil || len(rest) > 0 {
+			if err == nil {
+				err = usagef("unexpected arguments: %s", strings.Join(rest, " "))
+			}
+			return cl.Fail(err)
+		}
 		fmt.Fprintln(app.Stdout, JSONIndent(NewMap(
 			"project", P.Name,
 			"repo", P.Repo,
@@ -316,16 +332,36 @@ func extraCommand(command string, args []string) int {
 			"train", Load(filepath.Join(P.Data, "train.json"), []any{}),
 		), 1))
 	case "host-back":
-		parser.Add("host").SetChoices(P.Hosts.Keys())
-		host := parser.Parse(args).Str("host")
+		cl := newCommandLine(command, "HOST", localDesc(command))
+		rest, err := cl.Parse(args)
+		if err == nil {
+			err = wantArgs(rest, 1, 1, "HOST")
+		}
+		if err == nil {
+			err = checkChoice("host", rest[0], P.Hosts.Keys())
+		}
+		if err != nil {
+			return cl.Fail(err)
+		}
+		host := rest[0]
 		ssh := P.SSH(host)
 		for len(ssh) > 0 && Run(append(append([]string{}, ssh...), "true"), RunOpts{Capture: true, Timeout: 30}).Code != 0 {
 			app.Clock.Sleep(120 * time.Second)
 		}
 		fmt.Fprintf(app.Stdout, "%s is reachable\n", host)
 	case "release-hold":
-		parser.Add("pr").SetType("int")
-		pr := parser.Parse(args).Int("pr")
+		cl := newCommandLine(command, "PR", localDesc(command))
+		rest, err := cl.Parse(args)
+		if err == nil {
+			err = wantArgs(rest, 1, 1, "PR")
+		}
+		var pr int
+		if err == nil {
+			pr, err = positionalInt("PR", rest[0])
+		}
+		if err != nil {
+			return cl.Fail(err)
+		}
 		for {
 			if v, _ := landingJSONGh("pr", "view", strconv.Itoa(pr), "--json", "state").(*Map); v.Str("state") == "MERGED" {
 				break
@@ -336,25 +372,30 @@ func extraCommand(command string, args []string) int {
 		return Run(CLI("log", fmt.Sprintf("#%d merged; released fast-track hold", pr)), RunOpts{}).Code
 	case "answer", "agent-questions":
 		agent := command == "agent-questions"
-		id := parser.Add("id")
+		synopsis := "ID ANSWER..."
 		if agent {
-			id.SetNargs("?")
+			synopsis = "[ID ANSWER...]"
 		}
-		parser.Add("answer").SetNargs("*")
-		options := parser.Parse(args)
-		if options["id"] == nil {
+		cl := newCommandLine(command, synopsis, localDesc(command))
+		rest, err := cl.Parse(args)
+		if err == nil && !agent && len(rest) == 0 {
+			err = usagef("missing question ID")
+		}
+		if err != nil {
+			return cl.Fail(err)
+		}
+		if len(rest) == 0 {
 			fmt.Fprintln(app.Stdout, JSONIndent(Load(filepath.Join(P.Data, "agent_questions.json"), []any{}), 1))
 			return 0
 		}
-		answer := options.List("answer")
+		qid, answer := rest[0], rest[1:]
 		if len(answer) == 0 {
-			parser.Error("provide the answer")
+			return cl.Fail(usagef("provide the answer"))
 		}
-		qid := options.Str("id")
 		update := func(rows []any) []any {
 			for _, r := range rows {
 				row, _ := r.(*Map)
-				if row != nil && PyStr(row.Get("id")) == qid {
+				if row != nil && Str(row.Get("id")) == qid {
 					row.UpdateKV("answer", strings.Join(answer, " "), "answered_at", Strftime("%Y-%m-%d %H:%M", app.Clock.Now()))
 					return rows
 				}
@@ -391,17 +432,13 @@ func runMain(ctx context.Context, argv []string) (code int) {
 		order = append(order, c)
 		help[c] = "read or update coordinator state"
 	}
-	var epilog strings.Builder
-	epilog.WriteString("Commands:\n")
-	for i, n := range order {
-		if i > 0 {
-			epilog.WriteString("\n")
-		}
-		fmt.Fprintf(&epilog, "  %-17s %s", n, help[n])
-	}
 	defer func() {
 		r := recover()
 		if r == nil {
+			return
+		}
+		if u, ok := r.(*commandUsagePanic); ok {
+			code = u.cl.Fail(u.err)
 			return
 		}
 		e := asPyErr(r)
@@ -414,28 +451,42 @@ func runMain(ctx context.Context, argv []string) (code int) {
 			fmt.Fprintf(app.Stderr, "pr-coord: %s\n", e.Msg)
 			code = 1
 		default:
-			fmt.Fprintf(app.Stderr, "Traceback (most recent call last):\n%s\n%s: %s\n", debug.Stack(), e.Type, e.Msg)
+			fmt.Fprintf(app.Stderr, "pr-coord: internal error: %s\n%s", e.Msg, debug.Stack())
 			code = 1
 		}
 	}()
-	progName = "pr-coord"
-	parser := NewParser("Operate one configured pull request coordination project.")
-	parser.RawText = true
-	parser.Epilog = epilog.String()
+	top := newCommandLine("", "COMMAND [ARGS...]", "Operate one configured pull request coordination project.")
 	project := app.Getenv("PR_COORD_PROJECT")
 	if project == "" {
 		project = "default"
 	}
-	parser.Add("--project").SetDefault(project)
-	parser.Add("--config").SetHelp("override project TOML path")
-	parser.Add("--data-dir").SetHelp("override project data directory")
-	parser.Add("command").SetChoices(order)
-	parser.Add("args").SetNargs(nargsRemainder)
-	opts := parser.Parse(argv)
-	cmd := opts.Str("command")
-	args := opts.List("args")
-	if args == nil {
-		args = []string{}
+	top.StringVar(&project, "project", project, "project `name` (default $PR_COORD_PROJECT or \"default\")")
+	configFile := top.String("config", "", "override project TOML `path`")
+	dataDir := top.String("data-dir", "", "override project data `directory`")
+	top.Usage = func() {
+		top.printUsage()
+		fmt.Fprintln(top.Output(), "\ncommands:")
+		for _, n := range order {
+			fmt.Fprintf(top.Output(), "  %-17s %s\n", n, help[n])
+		}
+	}
+	top.SetOutput(app.Stderr)
+	if err := top.FlagSet.Parse(argv); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if top.NArg() == 0 {
+		fmt.Fprintln(app.Stderr, "pr-coord: missing command")
+		top.Usage()
+		return 2
+	}
+	cmd, args := top.Arg(0), top.Args()[1:]
+	if _, ok := help[cmd]; !ok {
+		fmt.Fprintf(app.Stderr, "pr-coord: unknown command %q\n", cmd)
+		top.Usage()
+		return 2
 	}
 	helpArgs := args
 	for i, a := range args {
@@ -450,8 +501,8 @@ func runMain(ctx context.Context, argv []string) (code int) {
 			helpOnly = true
 		}
 	}
-	p, perr := NewProject(opts.Str("project"), ProjectOpts{
-		ConfigFile: opts.Str("config"), DataDir: opts.Str("data_dir"), Required: !helpOnly, ReadConfig: true,
+	p, perr := NewProject(project, ProjectOpts{
+		ConfigFile: *configFile, DataDir: *dataDir, Required: !helpOnly, ReadConfig: true,
 	})
 	if perr != nil {
 		panic(perr)
@@ -459,8 +510,13 @@ func runMain(ctx context.Context, argv []string) (code int) {
 	P = p
 	if !helpOnly {
 		P.Prepare()
+		if cmd != "migrate" && cmd != "migrate-data" {
+			if err := checkDataFormat(P.Name, P.Data); err != nil {
+				fmt.Fprintf(app.Stderr, "pr-coord: %v\n", err)
+				return 1
+			}
+		}
 	}
-	progName = "pr-coord " + cmd
 	if _, ok := help[cmd]; ok && isModuleCommand(cmd) {
 		if cmd == "cancel-stale" || cmd == "yield-runners" {
 			if helpOnly {
@@ -485,6 +541,8 @@ func runMain(ctx context.Context, argv []string) (code int) {
 	switch cmd {
 	case "migrate":
 		return migrate(args)
+	case "migrate-data":
+		return migrateDataMain(args)
 	case "run":
 		return runStack(ctx, args)
 	case "supervise", "collect", "handoff", "watch-draft", "finish-draft", "remote-agent", "agent-env":

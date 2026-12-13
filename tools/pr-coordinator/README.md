@@ -5,9 +5,18 @@
 Linux/macOS with Git and `gh`; remote features use SSH, `rt` also uses rsync,
 and resource probes and leases can use `agent-coord`. Windows can be a remote
 certification/JUnit worker and run remote implementers. Installing the command
-does not start anything. It replaced an earlier Python implementation with
-the same commands, configuration and data files (see this directory's history
-before the Go port).
+does not start anything. It replaced an earlier Python implementation (see this
+directory's history before the Go port); data written by that version is
+converted once with `pr-coord migrate-data` (see [Data format](#data-format)).
+
+**Windows.** The `pr-coord` binary builds for Windows and its unit tests run on
+`windows-latest` in CI, including the Windows-specific code (file locks, the
+remote implementer launcher and its PowerShell scripts, path handling). As a
+*worker* Windows is fully supported: remote certification and JUnit collection
+over SSH, and remote implementers (`windows = true`). Running the *controller*
+(`run`, the landing train, routed certification, `rt`) on Windows is not
+supported: it relies on POSIX process groups, `rsync` and shell hooks, and the
+integration suite runs only on Linux and macOS.
 
 Regular expressions in the configuration (`lane.generated`,
 `drafts.reviewer_pattern`, test and agent patterns) use Go's RE2 syntax, which
@@ -21,7 +30,10 @@ checkout, landing policy and hosts. Config and data are private, outside all
 checkouts by default. `XDG_CONFIG_HOME` and `XDG_STATE_HOME` are honored.
 `--project PROJECT` selects the project (`PR_COORD_PROJECT` is an optional
 default). `--config FILE` and `--data-dir DIR` override the selection. Place
-these switches **before** the command.
+these switches **before** the command. Each command's own flags likewise
+come before its positional arguments (Go `flag` parsing): `pr-coord cert-pr
+--head SHA 7`, not `pr-coord cert-pr 7 --head SHA`. `pr-coord COMMAND -h`
+lists a command's flags.
 
 ```sh
 pr-coord --project project status
@@ -81,7 +93,8 @@ empty or permission to take an issue; the supervisor still checks policy.
 A failed GitHub query does not count as evidence of eligible work.
 
 If an owner prompt such as “continue” or “status” ends a long gap, use the
-same heartbeat with `--owner-resume`. The coordinator cannot read chat; the
+same heartbeat with `--owner-resume` (`agent --owner-resume supervisor
+heartbeat`). The coordinator cannot read chat; the
 flag records an `OWNER-RESUME` incident after the configured threshold, with
 no chat content saved. Alerts and incident counts appear on the dashboard.
 
@@ -165,7 +178,7 @@ Spot, honor the approved spending cap, and verify resource deletion afterwards.
   controller's named lock or held lease lock counts as activity for a host when
   its name matches the host key, display, SSH/process probe alias, or an entry in
   `[hosts.HOST] aliases`. The worker does not need its own `agent-coord`.
-  Report agents with `pr-coord agent NAME STATUS --machine HOST` using the host key, display name,
+  Report agents with `pr-coord agent --machine HOST NAME STATUS` using the host key, display name,
   or SSH alias. The host collector supplies the observations; `event-collect` does
   not probe the hosts itself. Enable `agent_coord = true` on hosts whose leases
   should be collected; hosts without a workload probe get a reachability check.
@@ -267,7 +280,7 @@ Spot, honor the approved spending cap, and verify resource deletion afterwards.
   certification worktree, from preparation through cleanup; a newer head waits
   for the older run. Training never uses the certification worktree. It then
   waits for the configured targets;
-  run it in a managed background shell if needed. `cert-pr PR --head SHA`
+  run it in a managed background shell if needed. `cert-pr --head SHA PR`
   declines if the published head has changed. `cert-pr` requires a settled
   review, including for explicit targets; a manual `--force` warns and only
   overrides that review gate. Configure `certification.ready_router` to return
@@ -302,7 +315,7 @@ Spot, honor the approved spending cap, and verify resource deletion afterwards.
   outstanding. Review wait is separate from certification idle time.
   `drafts.review_start_seconds` (default 1800) bounds the wait for review.
   If Copilot doesn't start, the owner can record a completed clean independent
-  review with `finish-draft PR --independent-review FULL_SHA`. This record
+  review with `finish-draft --independent-review FULL_SHA PR`. This record
   applies only to that head and only after the timeout. A review in progress,
   another outstanding review request, or an actionable thread still blocks.
   Readiness posts the timeout exception in a PR note. For projects without a
@@ -415,11 +428,11 @@ Spot, honor the approved spending cap, and verify resource deletion afterwards.
     the wrapper holds `run.lock` for its lifetime; a second start of a
     running or starting agent is refused. A start that fails is listed as
     `failed`.
-  - `remote-agent HOST --list` prints each agent with `running`,
+  - `remote-agent --list HOST` prints each agent with `running`,
     `exited RC`, `stopped`, `lost` (its process is gone without an exit
     code, e.g. after a reboot), `failed`, `starting` or `untrusted (...)`.
-  - `remote-agent HOST NAME --log [--lines N]` prints the end of its log.
-  - `remote-agent HOST NAME --stop` opens a handle to the recorded wrapper
+  - `remote-agent --log [--lines N] HOST NAME` prints the end of its log.
+  - `remote-agent --stop HOST NAME` opens a handle to the recorded wrapper
     pid, checks through that handle that it still has the recorded start
     time, runs that agent's `run.ps1` and belongs to the user, and
     terminates it through the same handle (Windows does not reuse a pid
@@ -447,7 +460,7 @@ Spot, honor the approved spending cap, and verify resource deletion afterwards.
     It is never written to a file, the registry, a log or a command line. A
     second `agent-env` reports that the holder is already running (it takes
     a credential only once);
-    `agent-env HOST --stop` stops the holder (verified like an agent) and is
+    `agent-env --stop HOST` stops the holder (verified like an agent) and is
     how to replace the credential. Running agents keep their environment.
     With `agent_env_session` set, new agents need the holder.
   - **Limits.** Remote logons (SSH, WMI) of an administrator get the full
@@ -475,11 +488,11 @@ Spot, honor the approved spending cap, and verify resource deletion afterwards.
   point this at trusted machines. `remote_tests.prepare` must provision the
   destination before `rsync --delete` and excludes must preserve `.git`.
   `remote_tests.provision` can prepare environments after synchronization.
-  `rt HOST WORKTREE --envs "base dev" -- COMMAND` overrides the environment
+  `rt --envs "base dev" HOST WORKTREE -- COMMAND` overrides the environment
   list passed to hooks that use `{envs}`.
   Use the host's `rt_prefix` to hold resource leases and `rt_root` to keep
   disposable worker checkouts apart from primary checkouts.
-  `rt HOST WORKTREE --admit-now -- COMMAND` declines with exit 75 if the
+  `rt --admit-now HOST WORKTREE -- COMMAND` declines with exit 75 if the
   host's per-controller slot is busy, the host is unreachable, or its
   configured `rt_admission` command is missing or returns nonzero. Set that
   command to match the resources in `rt_prefix` (e.g. `agent-coord check`).
@@ -565,6 +578,24 @@ Provide `--session-metrics PATH` or set `session_metrics_file`:
 Use metric keys from the JSON report, and include both weeks for a trend.
 Supplied metrics override matching local values; omitted metrics use local
 evidence when available.
+
+## Data format
+
+The data directory records its format in `format.json`. A new data directory
+starts at the current format. When an upgrade changes the shape of the data
+files, every command except `migrate` and `migrate-data` refuses to run on the
+old data until it is converted. On each host that keeps a data directory, stop
+that project's `pr-coord` services, then run once:
+
+```sh
+pr-coord --project PROJECT migrate-data
+```
+
+It rewrites the files in place (each through a temporary file and rename) and
+prints the steps it applied; running it again does nothing. Data written by
+the Python implementation is format 0; format 1 re-encodes every JSON and JSON
+lines file with Go's encoder. Retry fingerprints for `cert`, `rt` and train
+attempts changed with format 1, so each retry counter starts again once.
 
 ## Migrate and cut over
 

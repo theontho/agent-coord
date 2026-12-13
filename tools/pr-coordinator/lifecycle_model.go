@@ -1,13 +1,13 @@
 package main
 
-// Turn timing evidence into visible intervals and non-overlapping PR-hours
-// (lifecycle_model.py).
+// Turn timing evidence into visible intervals and non-overlapping PR-hours.
 
 import (
 	"fmt"
 	"math"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -31,11 +31,11 @@ func lifecycleModelWeb() string { return P.Web }
 func lifecycleModelInstant(value any) int {
 	s, ok := value.(string)
 	if !ok {
-		panic(&PyErr{Type: "AttributeError", Msg: "'" + pyTypeName(value) + "' object has no attribute 'replace'"})
+		panic(&PyErr{Type: "AttributeError", Msg: "'" + typeName(value) + "' object has no attribute 'replace'"})
 	}
 	t, naive, ok := ParseISO(strings.ReplaceAll(s, "Z", "+00:00"))
 	if !ok {
-		panic(ValueError("Invalid isoformat string: " + pyStrRepr(s)))
+		panic(ValueError("Invalid isoformat string: " + strconv.Quote(s)))
 	}
 	if naive {
 		t = time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), time.Local)
@@ -87,7 +87,7 @@ func lmOpt(v any) int {
 	}
 	n, ok := AsInt(v)
 	if !ok {
-		panic(TypeError("expected int, got " + pyTypeName(v)))
+		panic(TypeError("expected int, got " + typeName(v)))
 	}
 	return n
 }
@@ -123,7 +123,7 @@ func lifecycleModelReviewRounds(events []any, reviewer *regexp.Regexp) int {
 		}
 		commit, _ := row.Get("commit").(*Map)
 		if head := commit.Get("oid"); Truthy(head) {
-			heads[PyRepr(head)] = true
+			heads[Repr(head)] = true
 		}
 	}
 	return len(heads)
@@ -240,7 +240,7 @@ func lifecycleModelLane(job *Map) string {
 func IdxStrAny(v any) string {
 	s, ok := v.(string)
 	if !ok {
-		panic(TypeError("sequence item 0: expected str instance, " + pyTypeName(v) + " found"))
+		panic(TypeError("sequence item 0: expected str instance, " + typeName(v) + " found"))
 	}
 	return s
 }
@@ -286,7 +286,7 @@ func lifecycleModelCoordinator(number int, history *Map, train *Map, holder, mer
 		}
 	}
 	if train != nil && train.Truthy("at") {
-		transitions = append(transitions, lmTransition{lmStamp(Idx(train, "at")), PyStr(Idx(train, "stage")), PyStr(train.GetOr("note", ""))})
+		transitions = append(transitions, lmTransition{lmStamp(Idx(train, "at")), Str(Idx(train, "stage")), Str(train.GetOr("note", ""))})
 	}
 	if lmTruthy(holder) && !lmTruthy(merged) {
 		transitions = append(transitions, lmTransition{holder, "granted", "Lane slot held"})
@@ -361,7 +361,7 @@ func lmPair(item any) (any, string) {
 	if len(pair) != 2 {
 		panic(ValueError(fmt.Sprintf("not enough values to unpack (expected 2, got %d)", len(pair))))
 	}
-	return pair[0], PyStr(pair[1])
+	return pair[0], Str(pair[1])
 }
 
 // lmShaFor is next((s for s in statuses if s.startswith(short)), short).
@@ -397,7 +397,7 @@ func lifecycleModelCertifications(number int, history *Map, statuses *Map, head 
 		for _, e := range asList(statuses.Get(sha)) {
 			entry := e.(*Map)
 			k := key{sha, strings.TrimPrefix(IdxStr(entry, "context"), P.CertPrefix)}
-			groups[k] = append(group(k), lmMilestone{at: lmStamp(Idx(entry, "created_at")), state: PyStr(Idx(entry, "state")),
+			groups[k] = append(group(k), lmMilestone{at: lmStamp(Idx(entry, "created_at")), state: Str(Idx(entry, "state")),
 				url: Idx(entry, "target_url"), source: "GitHub commit status"})
 		}
 	}
@@ -410,19 +410,19 @@ func lifecycleModelCertifications(number int, history *Map, statuses *Map, head 
 	}
 	for _, c := range IdxList(history, "certs") {
 		cert := c.(*Map)
-		if !PyEqual(Idx(cert, "pr"), number) || !cert.Truthy("sha") {
+		if !JSONEqual(Idx(cert, "pr"), number) || !cert.Truthy("sha") {
 			continue
 		}
-		short, target := PyStr(Idx(cert, "sha")), PyStr(Idx(cert, "target"))
+		short, target := Str(Idx(cert, "sha")), Str(Idx(cert, "target"))
 		sha := lmShaFor(statuses, short)
 		layers, _ := P.Get("certification", "layers", NewMap()).(*Map)
-		layer := PyStr(layers.GetOr(target, nameOf(target)))
+		layer := Str(layers.GetOr(target, nameOf(target)))
 		if layer == "platform" {
 			host, _ := cert.Get("host").(string)
-			layer = PyStr(P.Hosts.Map(host).GetOr("platform", nameOf(target)))
+			layer = Str(P.Hosts.Map(host).GetOr("platform", nameOf(target)))
 		}
 		k := key{sha, layer}
-		groups[k] = append(group(k), lmMilestone{at: lmStamp(Idx(cert, "at")), state: PyStr(Idx(cert, "status")),
+		groups[k] = append(group(k), lmMilestone{at: lmStamp(Idx(cert, "at")), state: Str(Idx(cert, "status")),
 			url: nil, source: "Coordinator certification record"})
 	}
 	exitRe := regexp.MustCompile(fmt.Sprintf(`^PR #%d: ([\w-]+) cert exit (\d+) on ([a-f0-9]+)`, number))
@@ -669,7 +669,7 @@ func lifecycleModelBuild(number int, pr *Map, runs []any, jobLists map[int][]any
 	var movements []lmMovement
 	for _, r := range runs {
 		run := r.(*Map)
-		movements = append(movements, lmMovement{lifecycleModelInstant(Idx(run, "created_at")), PyStr(Idx(run, "head_sha"))})
+		movements = append(movements, lmMovement{lifecycleModelInstant(Idx(run, "created_at")), Str(Idx(run, "head_sha"))})
 	}
 	for _, t := range byTime {
 		at, e := t.at, t.e
@@ -707,12 +707,12 @@ func lifecycleModelBuild(number int, pr *Map, runs []any, jobLists map[int][]any
 				entered = lmNone
 			}
 			if reason != "merged" {
-				label := "Removed from queue: " + PyStr(reason)
+				label := "Removed from queue: " + Str(reason)
 				waste("queue_removals", label, at, link, 1, nil)
 				add("queue", at, at, label, lmAddOpts{Status: "failed"})
 			}
 		case kind == "HeadRefForcePushedEvent" && e.Truthy("afterCommit"):
-			movements = append(movements, lmMovement{at, PyStr(Idx(e, "afterCommit", "oid"))})
+			movements = append(movements, lmMovement{at, Str(Idx(e, "afterCommit", "oid"))})
 		}
 	}
 	if readyStart != lmNone {
@@ -753,7 +753,7 @@ func lifecycleModelBuild(number int, pr *Map, runs []any, jobLists map[int][]any
 			}
 		}
 		if inReady {
-			sha := PyStr(Idx(run, "head_sha"))
+			sha := Str(Idx(run, "head_sha"))
 			if _, ok := readyBySha[sha]; !ok {
 				readyOrder = append(readyOrder, sha)
 			}
@@ -768,7 +768,7 @@ func lifecycleModelBuild(number int, pr *Map, runs []any, jobLists map[int][]any
 		for _, g := range groups {
 			run := g.(*Map)
 			at := lifecycleModelInstant(Idx(run, "created_at"))
-			id := PyRepr(Idx(run, "id"))
+			id := Repr(Idx(run, "id"))
 			if !(begin <= at && at <= stop) || queueIDs[id] {
 				continue
 			}
@@ -816,7 +816,7 @@ func lifecycleModelBuild(number int, pr *Map, runs []any, jobLists map[int][]any
 			}
 			note := "Awaiting merge-group checks."
 			if Truthy(reason) {
-				note = "Queue exit: " + PyStr(reason)
+				note = "Queue exit: " + Str(reason)
 			}
 			add("queue", start, e, "In merge queue", lmAddOpts{Activity: "waiting", Extra: NewMap("note", note)})
 		}
@@ -841,7 +841,7 @@ func lifecycleModelBuild(number int, pr *Map, runs []any, jobLists map[int][]any
 				for _, c := range asList(checks.Get(sha)) {
 					check := c.(*Map)
 					details, _ := check.Get("details_url").(string)
-					if strings.Contains(details, fmt.Sprintf("/actions/runs/%s/", PyStr(ridV))) {
+					if strings.Contains(details, fmt.Sprintf("/actions/runs/%s/", Str(ridV))) {
 						selected = append(selected, check.Copy().Set("html_url", Idx(check, "details_url")))
 					}
 				}
@@ -857,7 +857,7 @@ func lifecycleModelBuild(number int, pr *Map, runs []any, jobLists map[int][]any
 					cancelled = true
 				}
 			}
-			runName := PyStr(Idx(run, "name"))
+			runName := Str(Idx(run, "name"))
 			if cancelled {
 				waste("cancelled_runs", runName, at, url, 1, NewMap("note", note))
 			}
@@ -939,7 +939,7 @@ func lifecycleModelBuild(number int, pr *Map, runs []any, jobLists map[int][]any
 		}
 	}
 	lifecycleModelCoordinator(number, history, train, holder, merged, finish, add)
-	lifecycleModelCertifications(number, history, statuses, PyStr(headRefOid), merged, latest, add, waste)
+	lifecycleModelCertifications(number, history, statuses, Str(headRefOid), merged, latest, add, waste)
 	var covered []lmRange
 	for _, s := range segments {
 		seg := s.(*Map)
@@ -1005,14 +1005,14 @@ func lifecycleModelJobParts(phase string, job, run *Map, osLane string, supersed
 	if !Truthy(attempt) {
 		attempt = Idx(run, "run_attempt")
 	}
-	note := fmt.Sprintf("%s · attempt %s", lmPrefix(IdxStr(run, "head_sha"), 9), PyStr(attempt))
+	note := fmt.Sprintf("%s · attempt %s", lmPrefix(IdxStr(run, "head_sha"), 9), Str(attempt))
 	if superseded {
 		note += " · superseded head"
 	}
 	info := func() *Map {
-		return NewMap("lane", osLane, "job", PyStr(Idx(job, "id")), "run", Idx(run, "id"), "note", note)
+		return NewMap("lane", osLane, "job", Str(Idx(job, "id")), "run", Idx(run, "id"), "note", note)
 	}
-	name := PyStr(Idx(job, "name"))
+	name := Str(Idx(job, "name"))
 	var pieces []lmPiece
 	if lmTruthy(queued) && (started == lmNone || started > queued) {
 		status := "waiting"
@@ -1108,13 +1108,13 @@ func lifecycleModelSummarize(prs []any) *Map {
 				bestP, bestW := 0, false
 				for _, i := range indices {
 					seg := segs[i].(*Map)
-					p := lmIndex(lifecycleModelPriority, PyStr(Idx(seg, "phase")))
+					p := lmIndex(lifecycleModelPriority, Str(Idx(seg, "phase")))
 					w := Idx(seg, "activity") != "running"
 					if selected == nil || p < bestP || (p == bestP && !w && bestW) {
 						selected, bestP, bestW = seg, p, w
 					}
 				}
-				key := [2]string{PyStr(Idx(selected, "phase")), PyStr(Idx(selected, "activity"))}
+				key := [2]string{Str(Idx(selected, "phase")), Str(Idx(selected, "activity"))}
 				aggregate[key] += at - previous
 				totals.Add(key[0], at-previous)
 			}
@@ -1131,7 +1131,7 @@ func lifecycleModelSummarize(prs []any) *Map {
 			samples[phase] = append(samples[phase], totals.m[phase])
 		}
 		for _, e := range IdxList(pr, "waste") {
-			counts.Add(PyStr(Idx(e, "kind")), IdxInt(e, "count"))
+			counts.Add(Str(Idx(e, "kind")), IdxInt(e, "count"))
 		}
 	}
 	rows := []any{}

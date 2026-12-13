@@ -1,7 +1,6 @@
 package main
 
-// Bounded, metadata-only GitHub collection and PR efficiency calculations
-// (efficiency_github.py).
+// Bounded, metadata-only GitHub collection and PR efficiency calculations.
 
 import (
 	"iter"
@@ -70,7 +69,7 @@ func (g *GitHub) Search(qualifier string, lo, hi int) []any {
 // 1,000-result cap.
 func (g *GitHub) Window(path, key, parameter string, lo, hi int, prefix string) []any {
 	query := [][2]any{{parameter, prefix + efficiencyGithubIso(float64(lo)) + ".." + efficiencyGithubIso(float64(hi-1))}, {"per_page", 100}}
-	page := evidenceAsMap(g.Api(path + "?" + URLEncode(query...)))
+	page := evidenceAsMap(g.Api(path + "?" + queryString(query...)))
 	count := Idx(page, "total_count")
 	if evidenceCompare(count, 1000) >= 0 || Truthy(page.Get("incomplete_results")) {
 		middle := evidenceFloorDiv(lo+hi, 2)
@@ -83,7 +82,7 @@ func (g *GitHub) Window(path, key, parameter string, lo, hi int, prefix string) 
 	n := evidencePyInt(count)
 	for number := 2; number <= evidenceFloorDiv(n+99, 100); number++ {
 		q := append(append([][2]any{}, query...), [2]any{"page", number})
-		rows = append(rows, evidenceIter(Idx(g.Api(path+"?"+URLEncode(q...)), key))...)
+		rows = append(rows, evidenceIter(Idx(g.Api(path+"?"+queryString(q...)), key))...)
 	}
 	idKey := "id"
 	if key == "items" {
@@ -93,7 +92,7 @@ func (g *GitHub) Window(path, key, parameter string, lo, hi int, prefix string) 
 	for _, row := range rows {
 		ids.Add(Idx(row, idKey))
 	}
-	if !PyEqual(ids.Len(), count) {
+	if !JSONEqual(ids.Len(), count) {
 		panic(ValueError("GitHub page counts changed for " + path + "; retry the report"))
 	}
 	return rows
@@ -136,7 +135,7 @@ func (g *GitHub) Timelines(numbers []int) map[int]*Map {
 			}
 			result := evidenceAsMap(g.Api("graphql", "-f", "query="+g.Project.GraphQL(strings.Join(fields, " "))))
 			if Truthy(result.Get("errors")) {
-				panic(ValueError("GitHub PR timeline failed: " + PyStr(Idx(result, "errors"))))
+				panic(ValueError("GitHub PR timeline failed: " + Str(Idx(result, "errors"))))
 			}
 			var pending []cursor
 			for _, c := range cursors {
@@ -157,7 +156,7 @@ func (g *GitHub) Timelines(numbers []int) map[int]*Map {
 				target.Set("events", events)
 				if Truthy(Idx(page, "pageInfo", "hasNextPage")) {
 					next := Idx(page, "pageInfo", "endCursor")
-					if !Truthy(next) || PyEqual(next, c.value) {
+					if !Truthy(next) || JSONEqual(next, c.value) {
 						panic(ValueError("PR " + strconv.Itoa(c.number) + " returned an invalid timeline cursor"))
 					}
 					pending = append(pending, cursor{c.number, next})
@@ -196,7 +195,7 @@ func (g *GitHub) Collect(lo, hi int, certPRs map[int][]efficiencyCert) *Map {
 	}
 	for _, run := range runs {
 		for _, pr := range evidenceIter(Idx(run, "pull_requests")) {
-			if PyEqual(efficiencyGithubOr(efficiencyGithubOr(evidenceAsMap(pr).Get("base")).Get("repo")).Get("id"), Idx(run, "repository", "id")) {
+			if JSONEqual(efficiencyGithubOr(efficiencyGithubOr(evidenceAsMap(pr).Get("base")).Get("repo")).Get("id"), Idx(run, "repository", "id")) {
 				numbers[evidencePyInt(Idx(pr, "number"))] = true
 			}
 		}
@@ -209,7 +208,7 @@ func (g *GitHub) Collect(lo, hi int, certPRs map[int][]efficiencyCert) *Map {
 	attempts := func(run *Map) iter.Seq[any] {
 		return func(yield func(any) bool) {
 			for number := IdxInt(run, "run_attempt") - 1; number > 0; number-- {
-				if !yield(g.Api(path + "/" + PyStr(Idx(run, "id")) + "/attempts/" + strconv.Itoa(number))) {
+				if !yield(g.Api(path + "/" + Str(Idx(run, "id")) + "/attempts/" + strconv.Itoa(number))) {
 					return
 				}
 			}
@@ -324,7 +323,7 @@ func efficiencyGithubEvaluate(prs map[int]*Map, runs []any, attempts func(*Map) 
 		})
 		readiness[n] = readinessInfo{firstReady, transitions}
 		for _, e := range events {
-			if PyEqual(Idx(e, "__typename"), "HeadRefForcePushedEvent") && Truthy(Idx(e, "afterCommit")) {
+			if JSONEqual(Idx(e, "__typename"), "HeadRefForcePushedEvent") && Truthy(Idx(e, "afterCommit")) {
 				pushes[n] = append(pushes[n], efficiencyPush{0, efficiencyGithubStamp(Idx(e, "createdAt")), Idx(e, "afterCommit", "oid")})
 			}
 		}
@@ -333,7 +332,7 @@ func efficiencyGithubEvaluate(prs map[int]*Map, runs []any, attempts func(*Map) 
 			count := 0
 			for _, ev := range events {
 				e := evidenceAsMap(ev)
-				if !PyEqual(Idx(e, "__typename"), "PullRequestReview") {
+				if !JSONEqual(Idx(e, "__typename"), "PullRequestReview") {
 					continue
 				}
 				submitted := efficiencyGithubStamp(e.Get("submittedAt"))
@@ -392,7 +391,7 @@ func efficiencyGithubEvaluate(prs map[int]*Map, runs []any, attempts func(*Map) 
 				continue
 			}
 			baseRepo := efficiencyGithubOr(efficiencyGithubOr(pr.Get("base")).Get("repo")).Get("id")
-			if baseRepo == nil || PyEqual(baseRepo, repoID) {
+			if baseRepo == nil || JSONEqual(baseRepo, repoID) {
 				direct = append(direct, num)
 			}
 		}
@@ -412,7 +411,7 @@ func efficiencyGithubEvaluate(prs map[int]*Map, runs []any, attempts func(*Map) 
 		}
 		n := found
 		name, _ := run.Get("name").(string)
-		if (event == "push" && !PyEqual(Idx(run, "head_branch"), "main") && !PyEqual(Idx(run, "head_branch"), "master")) ||
+		if (event == "push" && !JSONEqual(Idx(run, "head_branch"), "main") && !JSONEqual(Idx(run, "head_branch"), "master")) ||
 			(event == "pull_request" && evidenceSearch(`/\s*synchronize\s*/`, name) != nil) {
 			kind := 1
 			if event == "push" {
@@ -442,7 +441,7 @@ func efficiencyGithubEvaluate(prs map[int]*Map, runs []any, attempts func(*Map) 
 		for _, row := range rows {
 			dup := false
 			for _, k := range list {
-				if PyEqual(k.sha, row.sha) && math.Abs(k.at-row.at) < 300 {
+				if JSONEqual(k.sha, row.sha) && math.Abs(k.at-row.at) < 300 {
 					dup = true
 					break
 				}
@@ -490,16 +489,16 @@ func efficiencyGithubEvaluate(prs map[int]*Map, runs []any, attempts func(*Map) 
 		name, _ := run.Get("name").(string)
 		suffix := strings.ToLower(name)
 		conclusion := Idx(run, "conclusion")
-		concluded := conclusion != nil && !PyEqual(conclusion, "skipped") && !PyEqual(conclusion, "neutral") && !PyEqual(conclusion, "action_required")
-		if PyEqual(Idx(run, "event"), "pull_request") && info.first != 0 && info.first <= started &&
+		concluded := conclusion != nil && !JSONEqual(conclusion, "skipped") && !JSONEqual(conclusion, "neutral") && !JSONEqual(conclusion, "action_required")
+		if JSONEqual(Idx(run, "event"), "pull_request") && info.first != 0 && info.first <= started &&
 			!strings.HasSuffix(suffix, "/ draft") && (readyAtStart || strings.HasSuffix(suffix, "/ ready")) && concluded {
 			if superseded(n, sha, started, updated) {
 				inc("superseded_hosted_runs", 1)
 			}
 		}
 		merge := efficiencyGithubStamp(Idx(prs[n], "mergedAt"))
-		if merge != 0 && flo <= started && started < fhi && PyEqual(conclusion, "success") &&
-			evidenceCompare(Idx(run, "run_attempt"), 1) > 0 && PyEqual(Idx(run, "head_sha"), Idx(prs[n], "headRefOid")) && updated <= merge {
+		if merge != 0 && flo <= started && started < fhi && JSONEqual(conclusion, "success") &&
+			evidenceCompare(Idx(run, "run_attempt"), 1) > 0 && JSONEqual(Idx(run, "head_sha"), Idx(prs[n], "headRefOid")) && updated <= merge {
 			for p := range attempts(run) {
 				past := evidenceAsMap(p)
 				switch past.Get("conclusion") {
@@ -507,7 +506,7 @@ func efficiencyGithubEvaluate(prs map[int]*Map, runs []any, attempts func(*Map) 
 				default:
 					continue
 				}
-				if PyEqual(Idx(past, "head_sha"), sha) && efficiencyGithubStamp(Idx(past, "updated_at")) <= merge {
+				if JSONEqual(Idx(past, "head_sha"), sha) && efficiencyGithubStamp(Idx(past, "updated_at")) <= merge {
 					inc("rerun_only_passes", 1)
 					break
 				}

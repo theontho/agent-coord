@@ -1,6 +1,6 @@
 package main
 
-// Conflict-aware reservations for PRs that touch generated files (lane.py).
+// Conflict-aware reservations for PRs that touch generated files.
 
 import (
 	"fmt"
@@ -61,14 +61,14 @@ func laneOpenPr(number string) bool {
 // lanePyInt is int(value) for config and file values.
 func lanePyInt(v any) int {
 	if s, ok := v.(string); ok {
-		return PyInt(s)
+		return parseInt(s)
 	}
 	if n, ok := v.(float64); ok {
 		return int(n)
 	}
 	n, ok := AsInt(v)
 	if !ok {
-		panic(TypeError(fmt.Sprintf("int() argument must be a string, a bytes-like object or a real number, not '%s'", pyTypeName(v))))
+		panic(TypeError(fmt.Sprintf("int() argument must be a string, a bytes-like object or a real number, not '%s'", typeName(v))))
 	}
 	return n
 }
@@ -82,7 +82,7 @@ func lanePriority(name string) []int {
 	}
 	if Exists(path) {
 		for _, f := range strings.Fields(ReadText(path)) {
-			all = append(all, PyInt(f))
+			all = append(all, parseInt(f))
 		}
 	}
 	seen := map[int]bool{}
@@ -134,7 +134,7 @@ func laneAcquire(number int) bool {
 		if len(fields) < 2 {
 			panic(ValueError(fmt.Sprintf("not enough values to unpack (expected 2, got %d)", len(fields))))
 		}
-		n, since := PyInt(fields[0]), PyInt(fields[1])
+		n, since := parseInt(fields[0]), parseInt(fields[1])
 		if (queued[n] || float64(now-since) <= hold) && laneOpenPr(fields[0]) {
 			if _, ok := holders[n]; !ok {
 				order = append(order, n)
@@ -147,7 +147,7 @@ func laneAcquire(number int) bool {
 	}
 	allTrain := map[int]string{}
 	for _, row := range trainRows(Load(filepath.Join(P.Data, "train.json"), []any{})) {
-		allTrain[IdxInt(row, "pr")] = PyStr(Idx(row, "worktree"))
+		allTrain[IdxInt(row, "pr")] = Str(Idx(row, "worktree"))
 	}
 	mine := laneRef(number, allTrain)
 	top, favored := lanePriority("top"), lanePriority("priority")
@@ -203,24 +203,34 @@ func laneAcquire(number int) bool {
 }
 
 func laneMain(args []string) int {
-	parser := NewParser("Conflict-aware reservations for PRs that touch generated files.")
-	mode := parser.AddMutex(false)
-	mode.Add("--try").SetDest("once").SetAction("store_true")
-	mode.Add("--touches").SetAction("store_true")
-	parser.Add("pr").SetType("int")
-	a := parser.Parse(args)
-	pr := a.Int("pr")
+	cl := newCommandLine("lane", "PR", "Conflict-aware reservations for PRs that touch generated files.")
+	once := cl.Bool("try", false, "try once instead of waiting (exit 3 when busy)")
+	touches := cl.Bool("touches", false, "only report whether the PR touches generated files (exit 0 if so)")
+	rest, err := cl.Parse(args)
+	if err == nil && *once && *touches {
+		err = usagef("--try and --touches are mutually exclusive")
+	}
+	if err == nil {
+		err = wantArgs(rest, 1, 1, "PR")
+	}
+	var pr int
+	if err == nil {
+		pr, err = positionalInt("PR", rest[0])
+	}
+	if err != nil {
+		return cl.Fail(err)
+	}
 	if !laneTouches(pr) {
-		if a.Bool("touches") {
+		if *touches {
 			return 1
 		}
 		return 0
 	}
-	if a.Bool("touches") {
+	if *touches {
 		return 0
 	}
 	for !laneAcquire(pr) {
-		if a.Bool("once") {
+		if *once {
 			return 3
 		}
 		laneSleep(120)

@@ -1,0 +1,23 @@
+{
+ "next": 3,
+ "events": [
+  {
+   "id": 1,
+   "at": 1764490000.0,
+   "kind": "check",
+   "text": "main: build failed"
+  },
+  {
+   "id": 2,
+   "at": 1764490060.25,
+   "kind": "idle",
+   "text": "MacBook idle 45 min"
+  }
+ ],
+ "consumers": {
+  "supervisor": {
+   "cursor": 2,
+   "seen": 1764490100.0
+  }
+ }
+}

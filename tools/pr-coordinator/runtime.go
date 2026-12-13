@@ -1,6 +1,6 @@
 package main
 
-// Shared primitives (runtime.py): subprocesses, gh, JSON files, locks,
+// Shared primitives: subprocesses, gh, JSON files, locks,
 // question queues and time formatting.
 
 import (
@@ -15,7 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -111,7 +111,7 @@ func runProcess(argv []string, o RunOpts) *Proc {
 	proc, err := app.Runner.Start(ctx, c)
 	if err != nil {
 		if errors.Is(err, exec.ErrNotFound) {
-			panic(&PyErr{Type: "FileNotFoundError", Msg: fmt.Sprintf("[Errno 2] No such file or directory: %s", pyStrRepr(argv[0])), Cause: err})
+			panic(&PyErr{Type: "FileNotFoundError", Msg: err.Error(), Cause: err})
 		}
 		panic(FromOSError(err, argv[0]))
 	}
@@ -122,7 +122,7 @@ func runProcess(argv []string, o RunOpts) *Proc {
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		panic(&PyErr{Type: "TimeoutExpired", Cmd: argv, Output: p.Stdout, Stderr: p.Stderr,
-			Msg: fmt.Sprintf("Command '%s' timed out after %s seconds", PyRepr(argv), pyNum(o.Timeout))})
+			Msg: fmt.Sprintf("%s: timed out after %s", commandLine(argv), time.Duration(o.Timeout*float64(time.Second)))})
 	}
 	if err != nil {
 		panic(FromOSError(err, argv[0]))
@@ -137,22 +137,27 @@ func runProcess(argv []string, o RunOpts) *Proc {
 func CalledProcessError(p *Proc) *PyErr {
 	var msg string
 	if p.Code < 0 {
-		msg = fmt.Sprintf("Command '%s' died with %s.", PyRepr(p.Args), signalName(-p.Code))
+		msg = fmt.Sprintf("%s: killed by signal %d", commandLine(p.Args), -p.Code)
 	} else {
-		msg = fmt.Sprintf("Command '%s' returned non-zero exit status %d.", PyRepr(p.Args), p.Code)
+		msg = fmt.Sprintf("%s: exit status %d", commandLine(p.Args), p.Code)
 	}
 	return &PyErr{Type: "CalledProcessError", Msg: msg, Code: p.Code, Cmd: p.Args, Output: p.Stdout, Stderr: p.Stderr}
 }
 
-func signalName(n int) string {
-	names := map[int]string{1: "SIGHUP", 2: "SIGINT", 9: "SIGKILL", 15: "SIGTERM", 6: "SIGABRT", 11: "SIGSEGV", 13: "SIGPIPE"}
-	if s, ok := names[n]; ok {
-		return "<Signals." + s + ": " + strconv.Itoa(n) + ">"
+// commandLine is argv as a shell-quoted line for messages (long
+// arguments, such as scripts, are elided).
+func commandLine(argv []string) string {
+	short := make([]string, len(argv))
+	for i, a := range argv {
+		if len(a) > 80 {
+			a = a[:77] + "..."
+		}
+		short[i] = a
 	}
-	return "unknown signal " + strconv.Itoa(n)
+	return ShlexJoin(short)
 }
 
-// exitCode is Popen.returncode: negative signal number when killed.
+// exitCode is the exit status, or the negated signal number when killed.
 func exitCode(ps *os.ProcessState) int {
 	if ps == nil {
 		return -1
@@ -161,15 +166,6 @@ func exitCode(ps *os.ProcessState) int {
 		return -int(ws.Signal())
 	}
 	return ps.ExitCode()
-}
-
-// pyNum formats a float like Python prints the number a caller passed
-// (integral values without ".0", as callers pass ints).
-func pyNum(f float64) string {
-	if f == float64(int64(f)) {
-		return strconv.FormatInt(int64(f), 10)
-	}
-	return PyFloatRepr(f)
 }
 
 // ---- gh ----
@@ -185,9 +181,15 @@ func GhArgv(args ...string) []string {
 // Gh runs gh with the given options.
 func Gh(o RunOpts, args ...string) *Proc { return Run(GhArgv(args...), o) }
 
-// CLI is the argv to re-invoke this program for the selected project.
+// CLI is the argv to re-invoke this program for the selected project. The
+// free-text argument of log and headline follows "--", so text starting
+// with "-" is not taken for a flag.
 func CLI(args ...string) []string {
-	return append([]string{app.Executable, "--project", P.Name, "--config", P.ConfigFile, "--data-dir", P.Data}, args...)
+	argv := []string{app.Executable, "--project", P.Name, "--config", P.ConfigFile, "--data-dir", P.Data}
+	if len(args) > 0 && (args[0] == "log" || args[0] == "headline") && !slices.Contains(args, "--") {
+		return append(append(append(argv, args[0]), "--"), args[1:]...)
+	}
+	return append(argv, args...)
 }
 
 // ---- files ----

@@ -244,7 +244,7 @@ func Test1632TimeoutAcceptsRecordedIndependentReviewAndLeavesReadyNote(t *testin
 	landingDraftConfig(c, "", "", true)
 	other := strings.Repeat("b", 40)
 	state := landingFakeDraft(c, head, landingDraftOpts{ReviewHead: other, Pending: true, Statuses: landingBothCerts()})
-	stale := landingTry(c, "finish-draft", "7", "--independent-review", other)
+	stale := landingTry(c, "finish-draft", "--independent-review", other, "7")
 	if !strings.Contains(stale.Stdout, "full published draft head SHA") {
 		t.Fatalf("stdout: %s %s", stale.Stdout, stale.Stderr)
 	}
@@ -256,7 +256,7 @@ func Test1632TimeoutAcceptsRecordedIndependentReviewAndLeavesReadyNote(t *testin
 		t.Fatal("admitted or requested a review")
 	}
 	landingFakeDraft(c, head, landingDraftOpts{ReviewHead: other, Pending: true, Unresolved: true})
-	blocked = landingTry(c, "finish-draft", "7", "--independent-review", head)
+	blocked = landingTry(c, "finish-draft", "--independent-review", head, "7")
 	if !strings.Contains(blocked.Stdout, "clear any other review blockers") {
 		t.Fatalf("stdout: %s %s", blocked.Stdout, blocked.Stderr)
 	}
@@ -264,7 +264,7 @@ func Test1632TimeoutAcceptsRecordedIndependentReviewAndLeavesReadyNote(t *testin
 		t.Fatal("admitted with blockers")
 	}
 	landingFakeDraft(c, head, landingDraftOpts{ReviewHead: other, Pending: true, Statuses: landingBothCerts()})
-	landingRun(c, Opts{Check: true}, "finish-draft", "7", "--independent-review", head)
+	landingRun(c, Opts{Check: true}, "finish-draft", "--independent-review", head, "7")
 	if !Exists(state) {
 		t.Fatal("not admitted")
 	}

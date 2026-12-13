@@ -1,7 +1,7 @@
 package main
 
 // Collect live work on every host (agent-coord leases; heavy processes on the
-// MacBook) into state.json (collect_hosts.py).
+// MacBook) into state.json.
 
 import (
 	"fmt"
@@ -68,7 +68,7 @@ func collectHostsLeases(prefix []string) *Map {
 					mem, _ := AsFloat(memV)
 					granted := x.GetOr("granted", x.GetOr("asked", now))
 					g, _ := AsFloat(granted)
-					minutes := max(0, PyRoundInt((now-g)/60))
+					minutes := max(0, roundInt((now-g)/60))
 					unit := x.Get("unit")
 					if !Truthy(unit) {
 						unit = x.Get("run_unit")
@@ -83,7 +83,7 @@ func collectHostsLeases(prefix []string) *Map {
 						"cores", cores,
 						"mem", FormatFloat(mem/(1024*1024*1024), 1)+"G",
 						"minutes", minutes,
-						"label", fmt.Sprintf("%s: %s", PyStr(Idx(x, "agent")), PyStr(Idx(x, "label"))),
+						"label", fmt.Sprintf("%s: %s", Str(Idx(x, "agent")), Str(Idx(x, "label"))),
 						"unit", unit,
 						"detached", x.Truthy("run_unit"),
 						"restarting", x.Has("missing_since"),
@@ -94,11 +94,11 @@ func collectHostsLeases(prefix []string) *Map {
 			busy := sm.Get("busy_cores")
 			names := map[string]bool{}
 			for _, n := range eventsIter(sm.GetOr("locks", NewMap())) {
-				names[PyStr(n)] = true
+				names[Str(n)] = true
 			}
 			for _, l := range sm.List("leases") {
 				for _, n := range eventsIter(eventsGetOr(l, "locks", []any{})) {
-					names[PyStr(n)] = true
+					names[Str(n)] = true
 				}
 			}
 			locks := make([]string, 0, len(names))
@@ -134,9 +134,9 @@ func collectHostsLeases(prefix []string) *Map {
 			rows = append(rows, NewMap(
 				"id", m[1],
 				"state", m[2],
-				"cores", PyFloat(m[3]),
+				"cores", parseFloat(m[3]),
 				"mem", m[4],
-				"minutes", PyInt(m[5]),
+				"minutes", parseInt(m[5]),
 				"label", label,
 			))
 		}
@@ -174,7 +174,7 @@ func collectHostsProcessProbe(host, probe string, timeout float64) *Map {
 	alias := P.Hosts.Map(host).Get("process_probe_ssh")
 	ssh := P.SSH(host)
 	if Truthy(alias) && len(ssh) > 0 {
-		ssh = append(append([]string{}, ssh[:len(ssh)-1]...), PyStr(alias))
+		ssh = append(append([]string{}, ssh[:len(ssh)-1]...), Str(alias))
 	}
 	cmd := []string{"sh", "-c", probe}
 	if len(ssh) > 0 {
@@ -188,7 +188,7 @@ func collectHostsProcessProbe(host, probe string, timeout float64) *Map {
 		if len(parts) != 3 {
 			continue
 		}
-		cpu, err := TryValue(func() float64 { return PyFloat(parts[0]) }, "ValueError")
+		cpu, err := TryValue(func() float64 { return parseFloat(parts[0]) }, "ValueError")
 		if err != nil {
 			continue
 		}
@@ -201,7 +201,7 @@ func collectHostsProcessProbe(host, probe string, timeout float64) *Map {
 			label += filepath.Base(strings.Fields(command)[0])
 			rows = append(rows, NewMap(
 				"state", "running",
-				"cores", PyRound(cpu/100, 1),
+				"cores", roundTo(cpu/100, 1),
 				"minutes", parts[1],
 				"label", label,
 			))
@@ -237,12 +237,12 @@ func collectHostsMain(args []string) int {
 				hosts.Set(key, controller)
 			}
 			if !Truthy(Idx(hosts, key, "reachable")) && host.Truthy("process_probe") {
-				probe := collectHostsProcessProbe(key, PyStr(host.Get("process_probe")), 5)
+				probe := collectHostsProcessProbe(key, Str(host.Get("process_probe")), 5)
 				probe.Set("activity_known", false)
 				hosts.Set(key, probe)
 			}
 		case host.Truthy("process_probe"):
-			hosts.Set(key, collectHostsProcessProbe(key, PyStr(host.Get("process_probe")), 40))
+			hosts.Set(key, collectHostsProcessProbe(key, Str(host.Get("process_probe")), 40))
 		default:
 			hosts.Set(key, NewMap("reachable", P.Reachable(key)))
 		}

@@ -1,7 +1,6 @@
 package main
 
-// Track idle episodes from the host collector and dashboard work records
-// (host_activity.py).
+// Track idle episodes from the host collector and dashboard work records.
 
 import "strings"
 
@@ -15,7 +14,7 @@ func hostActivityProbeWindow(project *Project) float64 {
 func hostActivityBusyHosts(state *Map, hosts *Map) map[string]bool {
 	active := map[string]bool{}
 	for _, name := range state.List("controller_locks") {
-		active[casefold(PyStr(name))] = true
+		active[casefold(Str(name))] = true
 	}
 	for _, r := range state.List("agents") {
 		row, _ := r.(*Map)
@@ -32,7 +31,7 @@ func hostActivityBusyHosts(state *Map, hosts *Map) map[string]bool {
 		for _, r := range state.List(kind) {
 			row, _ := r.(*Map)
 			if row.Str("status") == "running" {
-				running[PyStr(row.Get("host"))] = true
+				running[Str(row.Get("host"))] = true
 			}
 		}
 	}

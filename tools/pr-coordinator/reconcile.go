@@ -1,7 +1,6 @@
 package main
 
-// Reconcile stopped certification jobs with GitHub's published status
-// (reconcile.py).
+// Reconcile stopped certification jobs with GitHub's published status.
 
 import (
 	"fmt"
@@ -33,12 +32,12 @@ func reconcilePidValue(v any) (int, bool) {
 		return int(x), true
 	case string:
 		var n int
-		if e := Try(func() { n = PyInt(x) }, "ValueError"); e != nil {
+		if e := Try(func() { n = parseInt(x) }, "ValueError"); e != nil {
 			return 0, false
 		}
 		return n, true
 	}
-	panic(TypeError("int() argument must be a string, a bytes-like object or a real number, not '" + pyTypeName(v) + "'"))
+	panic(TypeError("int() argument must be a string, a bytes-like object or a real number, not '" + typeName(v) + "'"))
 }
 
 // reconcileCertPid returns the pid of a live pr-coord cert/cert-pr process
@@ -77,17 +76,17 @@ func reconcileMain(args []string) int {
 		}
 		target := Idx(row, "target")
 		layers, _ := P.Get("certification", "layers", NewMap()).(*Map)
-		layer := layers.GetOr(PyStr(target), target)
+		layer := layers.GetOr(Str(target), target)
 		if layer == "platform" {
 			layer = nil
 			if host, ok := row.Get("host").(string); ok {
 				layer = P.Hosts.Map(host).Get("platform")
 			}
 		}
-		statuses := landingJSONGh("api", fmt.Sprintf("repos/%s/commits/%s/statuses", P.Repo, PyStr(sha)))
+		statuses := landingJSONGh("api", fmt.Sprintf("repos/%s/commits/%s/statuses", P.Repo, Str(sha)))
 		verdict := any("")
 		for _, r := range asList(statuses) {
-			if Idx(r, "context") == P.CertPrefix+PyStr(layer) {
+			if Idx(r, "context") == P.CertPrefix+Str(layer) {
 				verdict = Idx(r, "state")
 				break
 			}
@@ -103,7 +102,7 @@ func reconcileMain(args []string) int {
 		if !Truthy(machine) {
 			machine = ""
 		}
-		Run(CLI("cert-state", PyStr(Idx(row, "pr")), status, "--target", PyStr(target), "--sha", PyStr(sha), "--machine", PyStr(machine)),
+		Run(CLI("cert-state", "--target", Str(target), "--sha", Str(sha), "--machine", Str(machine), Str(Idx(row, "pr")), status),
 			RunOpts{Check: true, Timeout: 90})
 	}
 	return 0

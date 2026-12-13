@@ -1,7 +1,6 @@
 package main
 
-// Yield hosted runners to priority (human collaborator) PRs
-// (yield_runners.py).
+// Yield hosted runners to priority (human collaborator) PRs.
 //
 // Each call: if a `priority` PR has a job waiting for a runner for more than
 // GRACE minutes, write locks/yield (agents and coordinator tools hold new CI
@@ -15,6 +14,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -42,7 +42,7 @@ func yieldRunnersLog(msg string) { Run(append(CLI(), "log", msg), RunOpts{}) }
 func yieldRunnersOsOf(job *Map) string {
 	var labels []string
 	for _, l := range asList(job.Get("labels")) {
-		labels = append(labels, PyStr(l))
+		labels = append(labels, Str(l))
 	}
 	text := strings.ToLower(strings.Join(labels, " "))
 	for _, kv := range [][2]string{{"macos", "macOS"}, {"windows", "Windows"}, {"arm", "Linux ARM"}, {"ubuntu", "Linux"}, {"linux", "Linux"}} {
@@ -58,7 +58,7 @@ func yieldRunnersAge(now time.Time, job *Map) float64 {
 	raw := strings.ReplaceAll(IdxStr(job, "created_at"), "Z", "+00:00")
 	created, naive, ok := ParseISO(raw)
 	if !ok {
-		panic(ValueError("Invalid isoformat string: " + pyStrRepr(raw)))
+		panic(ValueError("Invalid isoformat string: " + strconv.Quote(raw)))
 	}
 	if naive {
 		panic(TypeError("can't subtract offset-naive and offset-aware datetimes"))
@@ -83,12 +83,12 @@ func yieldRunnersRecordRunnerUsage(runsJobs []yieldRunJobs, priorityBranches map
 	now := app.Clock.Now().UTC()
 	kinds := map[string]string{"merge_group": "merge queue", "pull_request": "agent PR", "push": "main push"}
 	for _, rj := range runsJobs {
-		event := PyStr(Idx(rj.run, "event"))
+		event := Str(Idx(rj.run, "event"))
 		kind, ok := kinds[event]
 		if !ok {
 			kind = event
 		}
-		if priorityBranches[PyStr(Idx(rj.run, "head_branch"))] {
+		if priorityBranches[Str(Idx(rj.run, "head_branch"))] {
 			kind = "priority PR"
 		}
 		for _, j := range rj.jobs {
@@ -103,7 +103,7 @@ func yieldRunnersRecordRunnerUsage(runsJobs []yieldRunJobs, priorityBranches map
 				yieldRunnersIncr(usage.Map("waiting"), o)
 				age := yieldRunnersAge(now, job)
 				old, _ := AsFloat(usage.Map("oldest_wait_min").GetOr(kind, 0))
-				usage.Map("oldest_wait_min").Set(kind, PyRoundInt(math.Max(age, old)))
+				usage.Map("oldest_wait_min").Set(kind, roundInt(math.Max(age, old)))
 			}
 		}
 	}
@@ -131,14 +131,14 @@ func yieldRunnersRecordRunnerUsage(runsJobs []yieldRunJobs, priorityBranches map
 func yieldRunnersLabelNames(p *Map) map[string]bool {
 	out := map[string]bool{}
 	for _, l := range IdxList(p, "labels") {
-		out[PyStr(Idx(l, "name"))] = true
+		out[Str(Idx(l, "name"))] = true
 	}
 	return out
 }
 
 func yieldRunnersSameRepo(run *Map) bool {
 	repo, _ := run.Get("head_repository").(*Map)
-	return casefold(PyStr(repo.GetOr("full_name", ""))) == casefold(P.Repo)
+	return casefold(Str(repo.GetOr("full_name", ""))) == casefold(P.Repo)
 }
 
 func yieldRunnersMain() {
@@ -150,12 +150,12 @@ func yieldRunnersMain() {
 		pm := p.(*Map)
 		names := yieldRunnersLabelNames(pm)
 		if (names[P.Priority] || names[P.LandAsap]) && !names[P.HandsOff] {
-			priorityBranches[PyStr(Idx(pm, "headRefName"))] = true
+			priorityBranches[Str(Idx(pm, "headRefName"))] = true
 		}
 		author, _ := pm.Get("author").(*Map)
-		if PyEqual(author.Get("login"), P.Owner) && !Truthy(pm.Get("isCrossRepository")) &&
+		if JSONEqual(author.Get("login"), P.Owner) && !Truthy(pm.Get("isCrossRepository")) &&
 			!(names[P.HandsOff] || names[P.Priority] || names[P.LandAsap]) {
-			ours[[2]string{PyStr(Idx(pm, "headRefName")), PyStr(Idx(pm, "headRefOid"))}] = true
+			ours[[2]string{Str(Idx(pm, "headRefName")), Str(Idx(pm, "headRefOid"))}] = true
 		}
 	}
 	var runs []any
@@ -170,10 +170,10 @@ func yieldRunnersMain() {
 	grace := yieldRunnersGrace()
 	for _, r := range runs {
 		run := r.(*Map)
-		page := yieldRunnersAPI(fmt.Sprintf("repos/%s/actions/runs/%s/jobs?per_page=100", P.Repo, PyStr(Idx(run, "id"))))
+		page := yieldRunnersAPI(fmt.Sprintf("repos/%s/actions/runs/%s/jobs?per_page=100", P.Repo, Str(Idx(run, "id"))))
 		jobs := asList(page.GetOr("jobs", []any{}))
 		runsJobs = append(runsJobs, yieldRunJobs{run, jobs})
-		branch := PyStr(Idx(run, "head_branch"))
+		branch := Str(Idx(run, "head_branch"))
 		if priorityBranches[branch] {
 			for _, j := range jobs {
 				job := j.(*Map)
@@ -182,13 +182,13 @@ func yieldRunnersMain() {
 				}
 				age := yieldRunnersAge(now, job)
 				if age >= grace {
-					starving = append(starving, fmt.Sprintf("%s: %s waiting %s min", branch, PyStr(Idx(job, "name")), FormatFloat(age, 0)))
+					starving = append(starving, fmt.Sprintf("%s: %s waiting %s min", branch, Str(Idx(job, "name")), FormatFloat(age, 0)))
 				}
 			}
 			continue
 		}
 		if Idx(run, "event") != "pull_request" || !yieldRunnersSameRepo(run) ||
-			!ours[[2]string{branch, PyStr(Idx(run, "head_sha"))}] || len(jobs) == 0 {
+			!ours[[2]string{branch, Str(Idx(run, "head_sha"))}] || len(jobs) == 0 {
 			continue
 		}
 		unstarted := true
@@ -209,13 +209,13 @@ func yieldRunnersMain() {
 			if len(first) > 3 {
 				first = first[:3]
 			}
-			yieldRunnersLog("YIELD to priority PRs: " + PyRepr(ToAny(first)))
+			yieldRunnersLog("YIELD to priority PRs: " + Repr(ToAny(first)))
 		}
 		AtomicText(yieldRunnersYield(), strings.Join(starving, "\n")+"\n")
 		for _, run := range agentUnstarted {
 			known := false
 			for _, row := range cancelled {
-				if PyEqual(Idx(row, "id"), Idx(run, "id")) {
+				if JSONEqual(Idx(row, "id"), Idx(run, "id")) {
 					known = true
 					break
 				}
@@ -223,7 +223,7 @@ func yieldRunnersMain() {
 			if known {
 				continue
 			}
-			r := Run(GhArgv("run", "cancel", PyStr(Idx(run, "id"))), RunOpts{Capture: true, Timeout: 90})
+			r := Run(GhArgv("run", "cancel", Str(Idx(run, "id"))), RunOpts{Capture: true, Timeout: 90})
 			if r.Code == 0 {
 				cancelled = append(cancelled, NewMap(
 					"id", Idx(run, "id"),
@@ -232,7 +232,7 @@ func yieldRunnersMain() {
 					"at", Strftime("%H:%M", app.Clock.Now()),
 				))
 				Save(yieldRunnersCancelled(), cancelled)
-				yieldRunnersLog(fmt.Sprintf("yield: cancelled unstarted agent run %s (%s)", PyStr(Idx(run, "id")), PyStr(Idx(run, "head_branch"))))
+				yieldRunnersLog(fmt.Sprintf("yield: cancelled unstarted agent run %s (%s)", Str(Idx(run, "id")), Str(Idx(run, "head_branch"))))
 			}
 		}
 		Save(yieldRunnersCancelled(), cancelled)
@@ -241,9 +241,9 @@ func yieldRunnersMain() {
 		remaining, retried := []any{}, 0
 		for _, c := range cancelled {
 			id := Idx(c, "id")
-			run := yieldRunnersAPI(fmt.Sprintf("repos/%s/actions/runs/%s", P.Repo, PyStr(id)))
+			run := yieldRunnersAPI(fmt.Sprintf("repos/%s/actions/runs/%s", P.Repo, Str(id)))
 			if Idx(run, "event") != "pull_request" ||
-				!ours[[2]string{PyStr(Idx(run, "head_branch")), PyStr(Idx(run, "head_sha"))}] ||
+				!ours[[2]string{Str(Idx(run, "head_branch")), Str(Idx(run, "head_sha"))}] ||
 				!yieldRunnersSameRepo(run) {
 				continue
 			}
@@ -252,7 +252,7 @@ func yieldRunnersMain() {
 				continue
 			}
 			if Idx(run, "conclusion") == "cancelled" && trainOnlyCancelledRun(id) {
-				result := Run(GhArgv("run", "rerun", PyStr(id), "--failed"), RunOpts{Capture: true, Timeout: 90})
+				result := Run(GhArgv("run", "rerun", Str(id), "--failed"), RunOpts{Capture: true, Timeout: 90})
 				if result.Code != 0 {
 					remaining = append(remaining, c)
 				} else {

@@ -33,7 +33,7 @@ func landingRefresh(c *Fixture) string {
 	landingInProcess(c)
 	app.Executable = prCoordBinary(c.T)
 	defer landingStubGuard(c.T)
-	return PyStr(trainRefresh(7, c.Checkout, "feature", nil, nil))
+	return Str(trainRefresh(7, c.Checkout, "feature", nil, nil))
 }
 
 func Test47FinishDraftHandsCapacityWaitToTrainAndLaterAdmits(t *testing.T) {
@@ -133,7 +133,7 @@ func TestTrainNeverPushesEnqueuedHeadOrDiscardsUnpushedMerge(t *testing.T) {
 		t.Fatal("queued head was pushed or not merged locally")
 	}
 	landingFakeReview(c, head, false)
-	if got := landingRefresh(c); got != "True" {
+	if got := landingRefresh(c); got != "true" {
 		t.Fatalf("refresh %s", got)
 	}
 	if c.Git(c.Root, "--git-dir", remote, "rev-parse", "feature") != merged {
@@ -176,14 +176,14 @@ prepare = ["must-not-run"]
 		os.WriteFile(reached, nil, 0o644)
 		return 1
 	})
-	result := landingTry(c, "rt", "worker", c.Checkout, "--admit-now", "--", "false")
+	result := landingTry(c, "rt", "--admit-now", "worker", c.Checkout, "--", "false")
 	if result.Code != 75 || !Exists(reached) || Exists(ran) {
 		t.Fatalf("rt: %d %s", result.Code, result.Stderr)
 	}
 	Unlink(reached)
-	if got := landingRefresh(c); got != "True" {
+	if got := landingRefresh(c); got != "true" {
 		for _, q := range landingQuestions(c) {
-			landingSkipIfStub(t, PyStr(Idx(q, "question")))
+			landingSkipIfStub(t, Str(Idx(q, "question")))
 		}
 		t.Fatalf("refresh %s", got)
 	}
@@ -198,7 +198,7 @@ prepare = ["must-not-run"]
 func TestSourceConflictAbortsAndRoutesToCoordinator(t *testing.T) {
 	c := NewIntegrationFixture(t)
 	remote, head := landingCreateGit(c, "source.txt", "")
-	if got := landingRefresh(c); got != "None" {
+	if got := landingRefresh(c); got != "" {
 		t.Fatalf("refresh %s", got)
 	}
 	if Exists(filepath.Join(c.Checkout, ".git/MERGE_HEAD")) {

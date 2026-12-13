@@ -1,7 +1,7 @@
 package main
 
 // Persistent, per-project limit on repeating a failed action unchanged
-// (retries.py). Keys hash json.dumps([command, inputs], sort_keys=True,
+//. Keys hash json.dumps([command, inputs], sort_keys=True,
 // default=str), so records written by the Python version keep matching.
 
 import (
@@ -34,7 +34,7 @@ type Retry struct {
 
 // NewRetry is Retry(data, command, **inputs); inputs keep call order.
 func NewRetry(data, command string, inputs *Map) *Retry {
-	fingerprint := JSONDumps([]any{command, inputs}, DumpOpts{Indent: -1, SortKeys: true, DefaultStr: true})
+	fingerprint := JSONSorted([]any{command, inputs})
 	sum := sha256.Sum256([]byte(fingerprint))
 	kept := NewMap()
 	for _, k := range []string{"pr", "head", "target", "host"} {
@@ -72,7 +72,7 @@ func (r *Retry) Check() {
 	for _, kind := range failures.Keys() {
 		logs := failures.List(kind)
 		if len(logs) >= 2 {
-			names := []string{PyStr(logs[0]), PyStr(logs[1])}
+			names := []string{Str(logs[0]), Str(logs[1])}
 			panic(&PyErr{Type: "RetryLimit", Msg: fmt.Sprintf(
 				"%s: third identical attempt refused (%s); change the inputs or approach. Previous logs: %s",
 				r.Command, kind, strings.Join(names, ", "))})
@@ -95,14 +95,14 @@ func (r *Retry) Failed(kind, detail string) string {
 	logs, _ := failures.Get(kind).([]any)
 	if len(logs) < 2 {
 		log := filepath.Join(logDir, fmt.Sprintf("retry-%s-%s.log", r.Command, UUID4Hex()[:12]))
-		inputs := JSONDumps(r.Inputs, DumpOpts{Indent: -1, SortKeys: true, DefaultStr: true})
+		inputs := JSONSorted(r.Inputs)
 		AtomicText(log, fmt.Sprintf("%s %s %s\nInput fingerprint: %s\n%s: %s\n",
 			IsoFormat(app.Clock.Now().UTC()), r.Command, inputs, r.Key, kind, detail))
 		logs = append(logs, log)
 		failures.Set(kind, logs)
 		Save(r.Path, failures)
 	}
-	return PyStr(logs[len(logs)-1])
+	return Str(logs[len(logs)-1])
 }
 
 // Observe is the observe(step) context manager: check, run fn, and record

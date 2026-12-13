@@ -51,7 +51,7 @@ slots = 1
 	})
 	Patch(t, &remoteRecord, func(args ...any) {
 		if args[0] == "cert-state" {
-			states = append(states, PyStr(args[2]))
+			states = append(states, Str(args[len(args)-1])) // cert-state [flags] PR STATE
 		}
 	})
 	Patch(t, &remoteJSONGh, func(...string) any { return NewMap("headRefOid", strings.Repeat("a", 40)) })
@@ -119,7 +119,7 @@ ssh = "laptop"
 	Patch(t, &remoteLocked, certNoLock)
 	Patch(t, &remoteRecord, func(args ...any) {
 		if args[0] == "cert-state" {
-			states = append(states, PyStr(args[2]))
+			states = append(states, Str(args[len(args)-1])) // cert-state [flags] PR STATE
 		}
 	})
 	Patch(t, &remoteRun, func(argv []string, o RunOpts) *Proc { ran = append(ran, argv); return &Proc{} })
@@ -210,7 +210,7 @@ ssh = "spare"
 			Patch(t, &remoteJSONGh, func(...string) any { return NewMap("headRefOid", sha) })
 			Patch(t, &remoteRecord, func(args ...any) {
 				if args[0] == "cert-state" {
-					states = append(states, PyStr(args[2]))
+					states = append(states, Str(args[len(args)-1])) // cert-state [flags] PR STATE
 				}
 			})
 			Patch(t, &remoteSleep, func(float64) { events = append(events, [2]string{"sleep", ""}) })
@@ -257,14 +257,14 @@ func TestCertPrPreparesOnlyTheRequestedPublishedHead(t *testing.T) {
 	certifiedIn := ""
 	c.Handle("certify", func(inv *Invocation) int { certifiedIn = inv.Dir; return 0 })
 	c.AppendConfig(certDefaultConfig)
-	stale := c.Try("cert-pr", "7", "--head", strings.Repeat("c", 40))
+	stale := c.Try("cert-pr", "--head", strings.Repeat("c", 40), "7")
 	if !strings.Contains(stale.Stderr, "head changed") {
 		t.Fatal(stale.Stderr)
 	}
 	if Exists(filepath.Join(c.Root, "wt-cert7")) || g.Ran("worktree add") {
 		t.Fatal("prepared a stale head")
 	}
-	result := c.Try("cert-pr", "7", "--head", head)
+	result := c.Try("cert-pr", "--head", head, "7")
 	if result.Code != 0 {
 		t.Fatal(result.Stderr)
 	}
@@ -445,7 +445,7 @@ generic = ["local"]
 			t.Fatal("prepared an unsettled head")
 		}
 	}
-	result := c.Run(Opts{Check: true}, "cert-pr", "7", "generic", "--force")
+	result := c.Run(Opts{Check: true}, "cert-pr", "--force", "7", "generic")
 	if !strings.Contains(result.Stderr, "WARNING") || !IsDir(filepath.Join(c.Root, "wt-cert7")) {
 		t.Fatal(result.Stderr)
 	}
@@ -549,7 +549,7 @@ func TestRoutedCertWaitsForBusyHostLockBeforeFallingBack(t *testing.T) {
 			release()
 		}
 	})
-	result := c.Command("cert-pr", "7", "--head", head)
+	result := c.Command("cert-pr", "--head", head, "7")
 	if strings.Count(result.Stdout, "waiting for local") != 1 || strings.Contains(result.Stdout, "hosted fallback") {
 		t.Fatal(result.Stdout)
 	}
@@ -571,7 +571,7 @@ func TestRoutedCertWaitsForBusyCertCapacityThenRunsLocally(t *testing.T) {
 	})
 	head, base, ran, _ := certSetupRoutedCert(c, nil, "cert_host_wait = 5\ncert_host_poll = 0.05\n",
 		"cert_admission = [\"admission\"]\n", nil)
-	result := c.Command("cert-pr", "7", "--head", head)
+	result := c.Command("cert-pr", "--head", head, "7")
 	if strings.Count(result.Stdout, "waiting for local") != 1 || strings.Contains(result.Stdout, "hosted fallback") {
 		t.Fatal(result.Stdout)
 	}
@@ -585,7 +585,7 @@ func TestRoutedCertFallsBackAfterBoundedHostWaitExpires(t *testing.T) {
 	c := NewFixture(t)
 	head, base, ran, _ := certSetupRoutedCert(c, nil, "cert_host_wait = 0.25\ncert_host_poll = 0.05\n", "", nil)
 	release := certHoldLock(t, c, "cert-host-local-0.lock")
-	result := c.Command("cert-pr", "7", "--head", head)
+	result := c.Command("cert-pr", "--head", head, "7")
 	release()
 	if strings.Count(result.Stdout, "waiting for local") != 1 || !strings.Contains(result.Stdout, "hosted fallback for generic") {
 		t.Fatal(result.Stdout)
@@ -610,7 +610,7 @@ func TestRoutedCertStopsWaitingWhenHeadMoves(t *testing.T) {
 		}
 	})
 	started := c.Clock.Now()
-	result := c.Try("cert-pr", "7", "--head", head)
+	result := c.Try("cert-pr", "--head", head, "7")
 	if result.Code != 1 || !strings.Contains(result.Stdout, "waiting for local") || !strings.Contains(result.Stderr, "head changed") {
 		t.Fatalf("exit %d: %s%s", result.Code, result.Stdout, result.Stderr)
 	}
@@ -626,7 +626,7 @@ func TestRoutedCertDoesNotWaitWhenNoLocalHostMapsToLayer(t *testing.T) {
 	c := NewFixture(t)
 	head, base, ran, _ := certSetupRoutedCert(c, []string{"generic", "macos-arm64"}, "cert_host_wait = 600\ncert_host_poll = 30\n", "", nil)
 	started := c.Clock.Now()
-	result := c.Command("cert-pr", "7", "--head", head)
+	result := c.Command("cert-pr", "--head", head, "7")
 	if c.Clock.Now().Sub(started) >= 5*time.Second {
 		t.Fatal("waited for an unmapped layer")
 	}
@@ -659,7 +659,7 @@ func TestRoutedCertRunsTwoLayersSequentiallyOnSingleSlotHost(t *testing.T) {
 			time.Sleep(10 * time.Millisecond)
 		}
 	})
-	result := c.Command("cert-pr", "7", "--head", head)
+	result := c.Command("cert-pr", "--head", head, "7")
 	if strings.Contains(result.Stdout, "hosted fallback") {
 		t.Fatal(result.Stdout)
 	}
@@ -739,7 +739,7 @@ func TestRoutedCertCancelsBusyHostWaitersWhenWorktreeLockIsBlocked(t *testing.T)
 		"[hosts.busy-linux]\nplatform = \"linux-x64\"\nslots = 1\n", &slots)
 	releaseHost := certHoldLock(t, c, "cert-host-busy-linux-0.lock")
 	releaseWt := certHoldLock(t, c, "worktree-pr-7.lock")
-	result := c.Command("cert-pr", "7", "--head", head)
+	result := c.Command("cert-pr", "--head", head, "7")
 	releaseWt()
 	releaseHost()
 	if !strings.Contains(result.Stdout, "hosted fallback for generic, linux-x64") {
@@ -755,7 +755,7 @@ func TestRouterLayersRetriesTransientGitFetchLockFailure(t *testing.T) {
 	c := NewFixture(t)
 	head, base, ran, g := certSetupRoutedCert(c, nil, "", "", nil)
 	g.fetchFailures = 2
-	result := c.Command("cert-pr", "7", "--head", head)
+	result := c.Command("cert-pr", "--head", head, "7")
 	if g.routerFetches != 3 {
 		t.Fatal(g.routerFetches)
 	}
@@ -770,7 +770,7 @@ func TestRouterUnavailableExitsNonzeroWithoutSavingCompletePlan(t *testing.T) {
 	head, base, ran, g := certSetupRoutedCert(c, nil, "", "", nil)
 	planPath := c.DataPath("cert-plans", "7-"+head+"-"+base+".json")
 	g.fetchFailures = 10
-	failed := c.Try("cert-pr", "7", "--head", head)
+	failed := c.Try("cert-pr", "--head", head, "7")
 	if failed.Code != 1 || g.routerFetches != 4 {
 		t.Fatalf("exit %d attempts %d", failed.Code, g.routerFetches)
 	}
@@ -782,7 +782,7 @@ func TestRouterUnavailableExitsNonzeroWithoutSavingCompletePlan(t *testing.T) {
 	}
 	// Once the fetch/router recovers, a later run certifies locally instead of seeing a settled fallback plan.
 	g.fetchFailures = 0
-	recovered := c.Command("cert-pr", "7", "--head", head)
+	recovered := c.Command("cert-pr", "--head", head, "7")
 	if strings.Contains(recovered.Stdout, "hosted fallback") || c.ReadFile(ran) != "generic" {
 		t.Fatal(recovered.Stdout)
 	}
@@ -806,7 +806,7 @@ ready_router = ["router"]
 generic = ["local"]
 [hosts.local]
 `)
-	failed := c.Try("cert-pr", "7", "--head", head)
+	failed := c.Try("cert-pr", "--head", head, "7")
 	if failed.Code != 1 || !strings.Contains(failed.Stderr, "ready router unavailable") || !strings.Contains(failed.Stderr, "router boom") {
 		t.Fatalf("exit %d: %s", failed.Code, failed.Stderr)
 	}
@@ -895,7 +895,7 @@ func TestRemoteTestStatusUsesACommandTheCliAccepts(t *testing.T) {
 		t.Fatal(calls[0])
 	}
 	c := NewFixture(t)
-	result := c.Try("run-state", "rt-1", "running", "--machine", "worker")
+	result := c.Try("run-state", "--machine", "worker", "rt-1", "running")
 	if result.Code != 0 {
 		t.Fatal(result.Stderr)
 	}

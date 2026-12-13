@@ -1,9 +1,10 @@
 package main
 
 // Summarize immutable run attempts and JUnit observations without inventing
-// outcomes (tests_metrics.py).
+// outcomes.
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"sort"
@@ -38,7 +39,7 @@ func testsMetricsArea(file string) string {
 	name := evidencePathName(file)
 	buckets := testsMetricsBuckets()
 	for _, key := range buckets.Keys() {
-		if evidenceSearch(PyStr(buckets.Get(key)), name) != nil {
+		if evidenceSearch(Str(buckets.Get(key)), name) != nil {
 			return key
 		}
 	}
@@ -52,11 +53,11 @@ func testsMetricsSourceChange(files []string) map[string]string {
 	modules := map[string]string{}
 	var importRoots []string
 	for _, r := range evidenceIter(P.Get("tests", "python_import_roots", []any{"src", "."})) {
-		importRoots = append(importRoots, evidenceJoin(root, PyStr(r)))
+		importRoots = append(importRoots, evidenceJoin(root, Str(r)))
 	}
 	var sourceRoots []string
 	for _, r := range evidenceIter(P.Get("tests", "source_roots", []any{"src", "scripts"})) {
-		sourceRoots = append(sourceRoots, PyStr(r))
+		sourceRoots = append(sourceRoots, Str(r))
 	}
 	for _, r := range sourceRoots {
 		for _, source := range evidenceGlob(evidenceJoin(root, r), "**/*.py") {
@@ -117,7 +118,7 @@ func testsMetricsSourceChange(files []string) map[string]string {
 		}
 		if covered {
 			for _, k := range changes.Keys() {
-				recent[k] = PyStr(changes.Get(k))
+				recent[k] = Str(changes.Get(k))
 			}
 		} else {
 			date := ""
@@ -636,7 +637,7 @@ func testsMetricsAnnotation(job *Map, refresh bool) []any {
 			fetched = []any{}
 			for _, a := range testsInventoryAPI("check-runs/"+ident+"/annotations", "__array__") {
 				m := evidenceAsMap(a)
-				if PyEqual(m.Get("annotation_level"), "failure") {
+				if JSONEqual(m.Get("annotation_level"), "failure") {
 					msg := m.Get("message")
 					if !Truthy(msg) {
 						msg = ""
@@ -694,15 +695,15 @@ func testsMetricsJobsSummary(activity *Map, fetchAnnotations bool) ([]any, *Map)
 		run := evidenceAsMap(r)
 		workflow := evidencePathName(strings.SplitN(IdxStr(run, "path"), "@", 2)[0])
 		branch, _ := run.Get("head_branch").(string)
-		key := testsPolicyStage(workflow, PyStr(Idx(run, "event")), branch)
+		key := testsPolicyStage(workflow, Str(Idx(run, "event")), branch)
 		statuses.Add("records", 1)
-		if !PyEqual(Idx(run, "status"), "completed") {
+		if !JSONEqual(Idx(run, "status"), "completed") {
 			statuses.Add("pending", 1)
 		}
-		if PyEqual(Idx(run, "conclusion"), "skipped") {
+		if JSONEqual(Idx(run, "conclusion"), "skipped") {
 			add(key, workflow, "Whole workflow skipped", nil)
 			statuses.Add("workflow_skips", 1)
-		} else if PyEqual(Idx(run, "status"), "completed") && !Truthy(run.Get("attempts")) {
+		} else if JSONEqual(Idx(run, "status"), "completed") && !Truthy(run.Get("attempts")) {
 			statuses.Add("missing", 1)
 		}
 		attempts := evidenceAsMap(run.GetOr("attempts", NewMap()))
@@ -713,7 +714,7 @@ func testsMetricsJobsSummary(activity *Map, fetchAnnotations bool) ([]any, *Map)
 				row := job.Copy().UpdateKV(
 					"run", Idx(run, "id"),
 					"at", Idx(run, "created_at"),
-					"attempt", PyInt(attempt),
+					"attempt", parseInt(attempt),
 					"sha", Idx(run, "head_sha"),
 					"pr", testsReportsPrNumber(run),
 					"stage", key,
@@ -748,7 +749,7 @@ func testsMetricsJobsSummary(activity *Map, fetchAnnotations bool) ([]any, *Map)
 	for _, job := range observations {
 		byName[evidenceTuple(Idx(job, "workflow"), Idx(job, "stage"), Idx(job, "name"), Idx(job, "sha"))] = append(
 			byName[evidenceTuple(Idx(job, "workflow"), Idx(job, "stage"), Idx(job, "name"), Idx(job, "sha"))], job)
-		if Idx(job, "pr") != nil && PyEqual(Idx(job, "stage"), "ready") {
+		if Idx(job, "pr") != nil && JSONEqual(Idx(job, "stage"), "ready") {
 			k := evidenceTuple(Idx(job, "workflow"), Idx(job, "stage"), Idx(job, "name"), Idx(job, "pr"))
 			byPR[k] = append(byPR[k], job)
 		}
@@ -784,7 +785,7 @@ func testsMetricsJobsSummary(activity *Map, fetchAnnotations bool) ([]any, *Map)
 			}
 		}
 		for _, j := range later {
-			if PyEqual(Idx(j, "conclusion"), "success") {
+			if JSONEqual(Idx(j, "conclusion"), "success") {
 				return "flaky"
 			}
 		}
@@ -804,9 +805,9 @@ func testsMetricsJobsSummary(activity *Map, fetchAnnotations bool) ([]any, *Map)
 				}
 			}
 		}
-		if PyEqual(Idx(job, "stage"), "ready") && Idx(job, "pr") != nil {
+		if JSONEqual(Idx(job, "stage"), "ready") && Idx(job, "pr") != nil {
 			for _, j := range byPR[evidenceTuple(Idx(job, "workflow"), Idx(job, "stage"), Idx(job, "name"), Idx(job, "pr"))] {
-				if evidenceCompare(order(j), order(job)) > 0 && PyEqual(Idx(j, "conclusion"), "success") && !PyEqual(Idx(j, "sha"), Idx(job, "sha")) {
+				if evidenceCompare(order(j), order(job)) > 0 && JSONEqual(Idx(j, "conclusion"), "success") && !JSONEqual(Idx(j, "sha"), Idx(job, "sha")) {
 					return "real"
 				}
 			}
@@ -893,7 +894,7 @@ func testsMetricsJobsSummary(activity *Map, fetchAnnotations bool) ([]any, *Map)
 			"wall", wallV,
 			"minutes", minutesV,
 			"hours", evidenceRound(evidenceDiv(evidenceSumFloats(runner), 60), 2),
-			"per_day", PyRound(float64(len(runner))/days, 2),
+			"per_day", roundTo(float64(len(runner))/days, 2),
 		))
 	}
 	return rows, statuses.Map()
@@ -903,7 +904,7 @@ func testsMetricsJobsSummary(activity *Map, fetchAnnotations bool) ([]any, *Map)
 func evidenceStr(v any) string {
 	s, ok := v.(string)
 	if !ok {
-		panic(TypeError("expected string or bytes-like object, got '" + pyTypeName(v) + "'"))
+		panic(TypeError("expected string or bytes-like object, got '" + typeName(v) + "'"))
 	}
 	return s
 }
@@ -942,7 +943,7 @@ func testsMetricsEvidenceSummary(reportData *Map, runs []any) *Map {
 	}
 	for _, r := range runs {
 		run := evidenceAsMap(r)
-		if PyEqual(Idx(run, "event"), "pull_request") {
+		if JSONEqual(Idx(run, "event"), "pull_request") {
 			if pr := testsReportsPrNumber(run); pr != nil {
 				window(Idx(run, "head_sha")).Add(pr)
 			}
@@ -951,7 +952,7 @@ func testsMetricsEvidenceSummary(reportData *Map, runs []any) *Map {
 	reports := evidenceIter(reportData.GetOr("reports", []any{}))
 	for _, r := range reports {
 		report := evidenceAsMap(r)
-		if PyEqual(Idx(report, "stage"), "ready") && Idx(report, "pr") != nil {
+		if JSONEqual(Idx(report, "stage"), "ready") && Idx(report, "pr") != nil {
 			window(Idx(report, "sha")).Add(Idx(report, "pr"))
 		}
 	}
@@ -961,7 +962,7 @@ func testsMetricsEvidenceSummary(reportData *Map, runs []any) *Map {
 	for _, r := range reports {
 		report := evidenceAsMap(r)
 		candidates := window(Idx(report, "sha"))
-		if PyEqual(Idx(report, "stage"), "local") && candidates.Len() == 1 {
+		if JSONEqual(Idx(report, "stage"), "local") && candidates.Len() == 1 {
 			report.Set("pr", candidates.items[0])
 		}
 		for _, c := range evidenceIter(Idx(report, "tests")) {
@@ -974,10 +975,10 @@ func testsMetricsEvidenceSummary(reportData *Map, runs []any) *Map {
 		}
 	}
 
-	pattern := PyStr(P.Get("tests", "test_file_pattern", `tests/(?:[^/]+/)*test_[^/]+\.py`))
+	pattern := Str(P.Get("tests", "test_file_pattern", `tests/(?:[^/]+/)*test_[^/]+\.py`))
 	var roots []string
 	for _, r := range evidenceIter(P.Get("tests", "test_roots", []any{"tests"})) {
-		roots = append(roots, PyStr(r))
+		roots = append(roots, Str(r))
 	}
 	trackedSet := map[string]bool{}
 	for _, file := range splitLines(testsMetricsRepoGit(append([]string{"ls-files"}, roots...)...)) {
@@ -995,7 +996,7 @@ func testsMetricsEvidenceSummary(reportData *Map, runs []any) *Map {
 		tierInput[f] = true
 	}
 	for _, k := range indexOrder {
-		tierInput[PyStr(indexKeys[k][0])] = true
+		tierInput[Str(indexKeys[k][0])] = true
 	}
 	tierFiles := make([]string, 0, len(tierInput))
 	for f := range tierInput {
@@ -1003,10 +1004,10 @@ func testsMetricsEvidenceSummary(reportData *Map, runs []any) *Map {
 	}
 	tiers := testsMetricsTestTiers(tierFiles)
 	testTier := func(file any) any {
-		return evidenceAsMap(tiers.GetOr(PyStr(file), NewMap())).GetOr("tier", "unclassified")
+		return evidenceAsMap(tiers.GetOr(Str(file), NewMap())).GetOr("tier", "unclassified")
 	}
 	changes := testsMetricsSourceChange(tracked)
-	changed := func(file any) string { return changes[PyStr(file)] }
+	changed := func(file any) string { return changes[Str(file)] }
 
 	type entries struct {
 		keys  []string
@@ -1041,7 +1042,7 @@ func testsMetricsEvidenceSummary(reportData *Map, runs []any) *Map {
 			}
 			ids, times := item.Get("_report_ids").([]any), item.Get("_times").([]any)
 			for i, id := range ids {
-				k := PyStr(id)
+				k := Str(id)
 				durations.Set(k, evidenceAdd(durations.GetOr(k, 0.0), times[i]))
 			}
 			for _, pr := range item.Get("_prs").(*evidenceSet).items {
@@ -1091,23 +1092,23 @@ func testsMetricsEvidenceSummary(reportData *Map, runs []any) *Map {
 			outcomes.Add(result, 1)
 			times = append(times, elapsed)
 			var laneKey any = Idx(report, "lane")
-			if !PyEqual(Idx(report, "stage"), "local") {
+			if !JSONEqual(Idx(report, "stage"), "local") {
 				laneKey = Idx(report, "lane")
 			} else {
-				laneKey = PyStr(Idx(report, "source")) + " · " + PyStr(Idx(report, "lane"))
+				laneKey = Str(Idx(report, "source")) + " · " + Str(Idx(report, "lane"))
 			}
 			laneStr := evidenceJSONKey(laneKey)
 			stage := Idx(report, "stage")
-			if !PyEqual(result, "skip") {
+			if !JSONEqual(result, "skip") {
 				lanes.Add(laneKey, 1)
 			}
-			if PyEqual(result, "pass") && PyEqual(stage, "nightly") {
+			if JSONEqual(result, "pass") && JSONEqual(stage, "nightly") {
 				nightly.Add(laneStr)
 			}
-			if PyEqual(result, "pass") && (PyEqual(stage, "ready") || PyEqual(stage, "queue")) {
+			if JSONEqual(result, "pass") && (JSONEqual(stage, "ready") || JSONEqual(stage, "queue")) {
 				premergeLanes.Set(laneStr, evidenceAdd(premergeLanes.GetOr(laneStr, 0.0), elapsed))
 			}
-			if !PyEqual(result, "fail") {
+			if !JSONEqual(result, "fail") {
 				continue
 			}
 			if Truthy(infra) {
@@ -1118,26 +1119,26 @@ func testsMetricsEvidenceSummary(reportData *Map, runs []any) *Map {
 			var later, sameSHA []testsMetricsObs
 			for _, o := range observations[i+1:] {
 				r := o.report
-				if PyEqual([]any{Idx(r, "source"), Idx(r, "lane"), Idx(r, "stage")}, match) && !PyEqual(Idx(r, "id"), Idx(report, "id")) {
+				if JSONEqual([]any{Idx(r, "source"), Idx(r, "lane"), Idx(r, "stage")}, match) && !JSONEqual(Idx(r, "id"), Idx(report, "id")) {
 					later = append(later, o)
 				}
 			}
 			for _, o := range later {
-				if Truthy(Idx(report, "sha")) && PyEqual(Idx(o.report, "sha"), Idx(report, "sha")) {
+				if Truthy(Idx(report, "sha")) && JSONEqual(Idx(o.report, "sha"), Idx(report, "sha")) {
 					sameSHA = append(sameSHA, o)
 				}
 			}
 			flaky := false
 			for _, o := range sameSHA {
-				if PyEqual(o.c[2], "pass") {
+				if JSONEqual(o.c[2], "pass") {
 					flaky = true
 				}
 			}
 			fixed := false
-			if !flaky && Idx(report, "pr") != nil && (PyEqual(stage, "ready") || PyEqual(stage, "local")) && Truthy(Idx(report, "sha")) {
+			if !flaky && Idx(report, "pr") != nil && (JSONEqual(stage, "ready") || JSONEqual(stage, "local")) && Truthy(Idx(report, "sha")) {
 				for _, o := range later {
 					r := o.report
-					if PyEqual(Idx(r, "pr"), Idx(report, "pr")) && Truthy(Idx(r, "sha")) && !PyEqual(Idx(r, "sha"), Idx(report, "sha")) && PyEqual(o.c[2], "pass") {
+					if JSONEqual(Idx(r, "pr"), Idx(report, "pr")) && Truthy(Idx(r, "sha")) && !JSONEqual(Idx(r, "sha"), Idx(report, "sha")) && JSONEqual(o.c[2], "pass") {
 						fixed = true
 						break
 					}
@@ -1146,7 +1147,7 @@ func testsMetricsEvidenceSummary(reportData *Map, runs []any) *Map {
 			persistent := false
 			if !flaky && !fixed && Truthy(fingerprint) {
 				for _, o := range sameSHA {
-					if PyEqual(o.c[2], "fail") && PyEqual(o.c[5], fingerprint) && !Truthy(o.c[4]) {
+					if JSONEqual(o.c[2], "fail") && JSONEqual(o.c[5], fingerprint) && !Truthy(o.c[4]) {
 						persistent = true
 						break
 					}
@@ -1182,7 +1183,7 @@ func testsMetricsEvidenceSummary(reportData *Map, runs []any) *Map {
 		for i, o := range observations {
 			reportIDs[i] = Idx(o.report, "id")
 		}
-		area := testsMetricsArea(PyStr(file))
+		area := testsMetricsArea(Str(file))
 		row := NewMap(
 			"file", file,
 			"name", name,
@@ -1216,7 +1217,7 @@ func testsMetricsEvidenceSummary(reportData *Map, runs []any) *Map {
 			} else {
 				label = testTier(file)
 			}
-			if PyEqual(label, name) {
+			if JSONEqual(label, name) {
 				count++
 			}
 		}
@@ -1227,10 +1228,10 @@ func testsMetricsEvidenceSummary(reportData *Map, runs []any) *Map {
 		file := fileEntries.names[k]
 		files = append(files, NewMap(
 			"name", file,
-			"area", testsMetricsArea(PyStr(file)),
+			"area", testsMetricsArea(Str(file)),
 			"tier", testTier(file),
 			"changed", changed(file),
-			"portable", evidenceAsMap(tiers.GetOr(PyStr(file), NewMap())).GetOr("portable", false),
+			"portable", evidenceAsMap(tiers.GetOr(Str(file), NewMap())).GetOr("portable", false),
 		).Update(rollup(fileEntries.items[k])))
 	}
 	var allItems []*Map
@@ -1292,7 +1293,7 @@ func (s *evidenceSet) Add(v any) {
 func (s *evidenceSet) Len() int { return len(s.items) }
 
 // PyJSON keeps the set out of JSON (it never reaches output).
-func (s *evidenceSet) PyJSON() any { return s.items }
+func (s *evidenceSet) MarshalJSON() ([]byte, error) { return json.Marshal(s.items) }
 
 // testsMetricsRecommendations suggests expensive, flaky and movable checks.
 func testsMetricsRecommendations(rows []any, evidence *Map) *Map {
@@ -1304,9 +1305,9 @@ func testsMetricsRecommendations(rows []any, evidence *Map) *Map {
 		name := IdxStr(row, "name")
 		if evidenceCompare(Idx(row, "hours"), 2) >= 0 && evidenceCompare(Idx(row, "allocated"), 5) >= 0 &&
 			!Truthy(evidenceAsMap(Idx(row, "outcomes")).Get("failure")) &&
-			!PyEqual(Idx(row, "stage"), "release") && !PyEqual(Idx(row, "stage"), "nightly") &&
+			!JSONEqual(Idx(row, "stage"), "release") && !JSONEqual(Idx(row, "stage"), "nightly") &&
 			!evidenceContains(release, Idx(row, "workflow")) &&
-			!(evidenceContains(nightly, Idx(row, "workflow")) && PyEqual(Idx(row, "stage"), "main")) &&
+			!(evidenceContains(nightly, Idx(row, "workflow")) && JSONEqual(Idx(row, "stage"), "main")) &&
 			!strings.HasPrefix(name, "install /") && !strings.HasPrefix(name, "install-lab /") {
 			expensive = append(expensive, row)
 		}
@@ -1346,7 +1347,7 @@ func testsMetricsRecommendations(rows []any, evidence *Map) *Map {
 		"expensive", head(expensive, 5),
 		"flaky", head(flaky, 5),
 		"move", head(move, 20),
-		"move_hours", PyRound(evidenceDiv(evidenceSum(premerge), 3600), 3),
+		"move_hours", roundTo(evidenceDiv(evidenceSum(premerge), 3600), 3),
 	)
 }
 
@@ -1408,7 +1409,7 @@ func testsMetricsLocalJobs(reportData *Map) []any {
 			"wall", wall,
 			"minutes", wall,
 			"hours", hours,
-			"per_day", PyRound(float64(counts.Total())/days, 2),
+			"per_day", roundTo(float64(counts.Total())/days, 2),
 		))
 	}
 	return rows
@@ -1427,7 +1428,7 @@ func testsMetricsBuild(fetchAnnotations bool) *Map {
 	nightly := testsPolicyNightly()
 	var mainHours []any
 	for _, r := range rows {
-		if PyEqual(Idx(r, "stage"), "main") && evidenceContains(nightly, Idx(r, "workflow")) {
+		if JSONEqual(Idx(r, "stage"), "main") && evidenceContains(nightly, Idx(r, "workflow")) {
 			mainHours = append(mainHours, Idx(r, "hours"))
 		}
 	}

@@ -1,7 +1,7 @@
 package main
 
 // Markup, styles, and interaction for the lifecycle overview
-// (lifecycle_flow_view.py). The served bytes must stay identical.
+//. The served bytes must stay identical.
 
 const lifecycleFlowViewCSS = `
 .flow-head{display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap}

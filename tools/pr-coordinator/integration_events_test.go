@@ -29,7 +29,7 @@ func TestRunRecordsEventsWithoutWaitersAndCursorsSurviveRestarts(t *testing.T) {
 	c.AppendConfig("\n[events]\ninterval = 1\n")
 	service := readStartService(c)
 
-	c.Command("ask", "first <alert>", "--machine", "worker")
+	c.Command("ask", "--machine", "worker", "first <alert>")
 	if _, ok := readDashboard(c, "page"); ok {
 		c.WaitUntil(func() bool { p, _ := readDashboard(c, "page"); return strings.Contains(p, "first &lt;alert&gt;") })
 		if p, _ := readDashboard(c, "page"); !strings.Contains(p, "last consumed never · 1 pending") {
@@ -65,7 +65,7 @@ func TestRunRecordsEventsWithoutWaitersAndCursorsSurviveRestarts(t *testing.T) {
 		t.Fatal("service did not stop")
 	}
 
-	c.Command("ask", "second alert", "--machine", "worker")
+	c.Command("ask", "--machine", "worker", "second alert")
 	readStartService(c)
 	second := readTake(c)
 	if len(second) != 1 || !strings.Contains(second[0].(*Map).Str("message"), "second alert") {

@@ -25,8 +25,8 @@ every machine staffed with implementer or long-run work suited to its hardware.
   state. When `events` reports an idle host, dispatch the next suitable item.
 - At the start of every supervisor turn, run `pr-coord --project PROJECT
   agent supervisor heartbeat`. If the owner had to prompt you to continue
-  or ask for status after a long gap, use `heartbeat --owner-resume` instead
-  on that turn. Treat the gap as an incident: record it, check what stalled,
+  or ask for status after a long gap, use `agent --owner-resume supervisor
+  heartbeat` instead on that turn. Treat the gap as an incident: record it, check what stalled,
   and reactivate the watcher and dispatch.
 - End a turn only when every managed host has an agent, a lease, or a
   registered unattended run with a failure alert, or when the queue is
@@ -68,9 +68,9 @@ every machine staffed with implementer or long-run work suited to its hardware.
 5. Start implementers on another machine with `pr-coord --project <project>
    remote-agent <host> <name> <prompt-file>` (tmux on POSIX hosts). On a
    Windows host (`windows = true`) the agent runs detached under the host's
-   `agent_root`; check it with `remote-agent <host> --list`, read its log with
-   `remote-agent <host> <name> --log`, and stop it with `remote-agent <host>
-   <name> --stop` (only that agent's verified process tree). Never kill agent
+   `agent_root`; check it with `remote-agent --list <host>`, read its log with
+   `remote-agent --log <host> <name>`, and stop it with `remote-agent --stop
+   <host> <name>` (only that agent's verified process tree). Never kill agent
    processes by name. See the README for the credential holder (`agent-env`)
    and its limits.
 
@@ -81,9 +81,10 @@ every machine staffed with implementer or long-run work suited to its hardware.
   handoffs and check local commits before touching the branch. Keep the primary
   checkout on its configured base branch. Don't push to a collaborator branch,
   act on `hands-off`, bypass protection, or push while a PR is enqueued.
-- Record progress with `pr-coord --project <project> agent <name> working
-  --pr '#N' --machine <host> --task '<work>'` and `pr-coord --project <project>
-  pr N <stage> --note '<short status>'`. Use `waiting`, `blocked`, or `done` as
+- Record progress with `pr-coord --project <project> agent --pr '#N'
+  --machine <host> --task '<work>' <name> working` and `pr-coord --project
+  <project> pr --note '<short status>' N <stage>`. Flags go before the
+  positional arguments. Use `waiting`, `blocked`, or `done` as
   appropriate so the coordinator sees capacity and outstanding work.
 - Check mergeability, reviews, open threads and head-specific CI. Handle
   all open threads and real failures in one batch. For each finding, sweep
@@ -108,13 +109,13 @@ every machine staffed with implementer or long-run work suited to its hardware.
   reviewer, push once per round, then request re-review and certify that head.
   At three Copilot rounds, bring the recurring findings and next plan to the
   coordinator before another push; don't automatically repeat the loop.
-- `pr-coord --project <project> cert <worktree> <target> --pr N` certifies the
+- `pr-coord --project <project> cert --pr N <worktree> <target>` certifies the
   published head; `cert-pr N` uses a managed worktree. Wait through a foreground
   runner notification, not repeated polling. Confirm review and certification
   gates, then run `pr-coord --project <project> capacity` before marking an
   authorized draft ready. Readiness is distinct from a passing draft run.
-- When checks pass, hand off with `pr-coord --project <project> train add N
-  --worktree <worktree>`. Close the worktree and leave it clean; the train owns
+- When checks pass, hand off with `pr-coord --project <project> train
+  --worktree <worktree> add N`. Close the worktree and leave it clean; the train owns
   refresh, regeneration, quick checks, push, fresh CI and queue monitoring.
   Don't make further edits unless you remove it from the train and confirm
   its worker stopped. If manually landing under project policy, use `lane N`

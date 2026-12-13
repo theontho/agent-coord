@@ -1,0 +1,15 @@
+{
+ "command": "cert",
+ "inputs": {
+  "pr": 7,
+  "head": "aaaa",
+  "target": "generic"
+ },
+ "attempts": [
+  {
+   "at": 1764490000.0,
+   "rc": 1,
+   "log": "/x/logs/retry-cert-0f1e.log"
+  }
+ ]
+}

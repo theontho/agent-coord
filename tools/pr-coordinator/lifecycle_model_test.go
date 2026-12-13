@@ -1,7 +1,6 @@
 package main
 
-// Exercise dashboard timing from representative API/coordinator records
-// (test_lifecycle_model.py).
+// Exercise dashboard timing from representative API/coordinator records.
 
 import (
 	"strings"

@@ -1,7 +1,6 @@
 package main
 
-// Refresh the coordinator's PR lifecycle snapshot (GitHub + local evidence)
-// (lifecycle.py).
+// Refresh the coordinator's PR lifecycle snapshot (GitHub + local evidence).
 
 import (
 	"fmt"
@@ -49,7 +48,7 @@ func lifecycleRead(name string, def any) any { return Load(filepath.Join(P.Data,
 func lifecycleWrite(name string, value any) {
 	target := filepath.Join(P.Data, name)
 	temp := strings.TrimSuffix(target, filepath.Ext(target)) + ".new"
-	WriteText(temp, JSONDumps(value, DumpOpts{Indent: -1, Separators: [2]string{",", ":"}})+"\n")
+	WriteText(temp, JSONCompact(value)+"\n")
 	if err := os.Rename(temp, target); err != nil {
 		panic(FromOSError(err, temp))
 	}
@@ -70,7 +69,7 @@ func lifecycleGh(args ...string) any {
 // lifecycleRest fetches every page of a REST list; query pairs follow
 // per_page=100 in order.
 func lifecycleRest(path, resultKey string, query ...[2]any) []any {
-	suffix := URLEncode(append([][2]any{{"per_page", 100}}, query...)...)
+	suffix := queryString(append([][2]any{{"per_page", 100}}, query...)...)
 	pages := lifecycleGh("api", "--paginate", "--slurp", fmt.Sprintf("repos/%s/%s?%s", P.Repo, path, suffix))
 	out := []any{}
 	for _, page := range eventsIter(pages) {
@@ -102,7 +101,7 @@ func lifecycleGraphql(cursors []lifecycleCursor) *Map {
 	query = strings.ReplaceAll(strings.ReplaceAll(query, "__OWNER__", P.RepoOwner), "__REPO__", P.RepoName)
 	result := lifecycleGh("api", "graphql", "-f", "query="+query)
 	if errs := eventsGetOr(result, "errors", nil); Truthy(errs) {
-		panic(ValueError(PyStr(Idx(result, "errors"))))
+		panic(ValueError(Str(Idx(result, "errors"))))
 	}
 	return IdxMap(result, "data", "repository")
 }
@@ -212,7 +211,7 @@ func (c *lifecycleCache) Timelines(numbers []int) []lifecyclePR {
 		prV := Idx(first, key)
 		pr, ok := prV.(*Map)
 		if !ok || pr == nil {
-			panic(&PyErr{Type: "AttributeError", Msg: "'" + pyTypeName(prV) + "' object has no attribute 'pop'"})
+			panic(&PyErr{Type: "AttributeError", Msg: "'" + typeName(prV) + "' object has no attribute 'pop'"})
 		}
 		if !pr.Has("timelineItems") {
 			panic(KeyError("timelineItems"))
@@ -266,14 +265,14 @@ func lifecycleLocalHistory(state *Map, now int) *Map {
 		if at := lmStamp(date); at == lmNone || at < cutoff {
 			continue
 		}
-		key := PyRepr([]any{date, message})
+		key := Repr([]any{date, message})
 		if !seen[key] {
 			seen[key] = true
 			log = append(log, []any{date, message})
 		}
 	}
 	sort.SliceStable(log, func(i, j int) bool {
-		return PyStr(log[i].([]any)[0]) < PyStr(log[j].([]any)[0])
+		return Str(log[i].([]any)[0]) < Str(log[j].([]any)[0])
 	})
 	certs := NewMap()
 	for _, item := range append(append([]any{}, asList(saved.GetOr("certs", []any{}))...), asList(state.GetOr("certs", []any{}))...) {
@@ -285,7 +284,7 @@ func lifecycleLocalHistory(state *Map, now int) *Map {
 		if at < cutoff {
 			continue
 		}
-		key := PyRepr([]any{c.Get("pr"), c.Get("target"), c.Get("sha"), c.Get("status"), c.Get("at")})
+		key := Repr([]any{c.Get("pr"), c.Get("target"), c.Get("sha"), c.Get("status"), c.Get("at")})
 		certs.Set(key, c)
 	}
 	if log == nil {
@@ -340,16 +339,16 @@ func lifecycleResolveAgentQuestions(prs []lifecyclePR) {
 		// Train questions are appended under the queue lock, even within one second.
 		for i := len(rows) - 1; i >= 0; i-- {
 			row := rows[i].(*Map)
-			number := strings.TrimPrefix(strings.TrimSpace(PyStr(row.GetOr("pr", ""))), "#")
+			number := strings.TrimPrefix(strings.TrimSpace(Str(row.GetOr("pr", ""))), "#")
 			if !lifecycleIsDecimal(number) {
 				continue
 			}
-			n := PyInt(number)
+			n := parseInt(number)
 			reason := ""
 			if t, ok := terminal[n]; ok {
 				reason = fmt.Sprintf("PR #%d %s", n, t)
 			}
-			if strings.HasPrefix(PyStr(Idx(row, "id")), "train-") {
+			if strings.HasPrefix(Str(Idx(row, "id")), "train-") {
 				if reason == "" && newerTrain[n] {
 					reason = fmt.Sprintf("superseded by a newer train question for PR #%d", n)
 				}
@@ -405,7 +404,7 @@ func lifecycleCollect() {
 		for _, line := range splitLines(ReadText(laneFile)) {
 			parts := strings.Fields(line)
 			if len(parts) == 2 && lifecycleIsDecimal(parts[0]) && lifecycleIsDecimal(parts[1]) {
-				holders[PyInt(parts[0])] = PyInt(parts[1])
+				holders[parseInt(parts[0])] = parseInt(parts[1])
 			}
 		}
 	}
@@ -426,7 +425,7 @@ func lifecycleCollect() {
 	sort.Ints(numbers)
 	prs := cache.Timelines(numbers)
 	lifecycleResolveAgentQuestions(prs)
-	reviewer := lifecycleFullmatch(PyStr(P.Get("drafts", "reviewer_pattern",
+	reviewer := lifecycleFullmatch(Str(P.Get("drafts", "reviewer_pattern",
 		`(?i)^(?:app/)?copilot(?:-pull-request-reviewer)?(?:\[bot\])?$`)))
 	reviews := []any{}
 	for _, item := range prs {
@@ -456,8 +455,8 @@ func lifecycleCollect() {
 	}, []any{}, 0))
 	collectPR := func(item lifecyclePR) *Map {
 		n, pr := item.N, item.PR
-		branch := PyStr(Idx(pr, "headRefName"))
-		opened := PyStr(Idx(pr, "createdAt"))
+		branch := Str(Idx(pr, "headRefName"))
+		opened := Str(Idx(pr, "createdAt"))
 		merged := lmStamp(Idx(pr, "mergedAt"))
 		settled := lmTruthy(merged) && now > merged+600
 		stable := 240
@@ -490,7 +489,7 @@ func lifecycleCollect() {
 		heads := map[string]bool{}
 		addHead := func(v any) {
 			if v != nil {
-				heads[PyStr(v)] = true
+				heads[Str(v)] = true
 			}
 		}
 		for _, r := range recent {
@@ -512,8 +511,8 @@ func lifecycleCollect() {
 		var certShas []string
 		for _, c := range IdxList(history, "certs") {
 			cm := c.(*Map)
-			if PyEqual(Idx(cm, "pr"), n) && cm.Truthy("sha") {
-				certShas = append(certShas, PyStr(Idx(cm, "sha")))
+			if JSONEqual(Idx(cm, "pr"), n) && cm.Truthy("sha") {
+				certShas = append(certShas, Str(Idx(cm, "sha")))
 			}
 		}
 		for _, ev := range events {
@@ -564,8 +563,8 @@ func lifecycleCollect() {
 			if Idx(r, "status") == "completed" {
 				ttl = 7 * lifecycleModelDay
 			}
-			jobs[rid] = asList(cache.Get(fmt.Sprintf("jobs:%s:%s:%s", PyStr(ridV), PyStr(Idx(r, "run_attempt")), PyStr(Idx(r, "status"))), ttl, func() any {
-				return lifecycleProject(lifecycleRest(fmt.Sprintf("actions/runs/%s/jobs", PyStr(ridV)), "jobs", [2]any{"filter", "all"}), lifecycleJob)
+			jobs[rid] = asList(cache.Get(fmt.Sprintf("jobs:%s:%s:%s", Str(ridV), Str(Idx(r, "run_attempt")), Str(Idx(r, "status"))), ttl, func() any {
+				return lifecycleProject(lifecycleRest(fmt.Sprintf("actions/runs/%s/jobs", Str(ridV)), "jobs", [2]any{"filter", "all"}), lifecycleJob)
 			}, []any{}, 0))
 			if jobs[rid] == nil {
 				jobs[rid] = []any{}

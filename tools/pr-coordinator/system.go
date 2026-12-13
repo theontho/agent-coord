@@ -247,22 +247,20 @@ func runApp(ctx context.Context, a *App, args []string) int {
 type globals struct {
 	app       *App
 	project   *Project
-	prog      string
 	readOnly  bool
 	loginSeen string
 }
 
 func saveGlobals() globals {
-	return globals{app, P, progName, dashboardReadOnly, eventsSignedInLoginCache}
+	return globals{app, P, dashboardReadOnly, eventsSignedInLoginCache}
 }
 
 func (g globals) restore() {
-	app, P, progName, dashboardReadOnly, eventsSignedInLoginCache = g.app, g.project, g.prog, g.readOnly, g.loginSeen
+	app, P, dashboardReadOnly, eventsSignedInLoginCache = g.app, g.project, g.readOnly, g.loginSeen
 }
 
 // resetInvocationState clears per-process caches for a new invocation.
 func resetInvocationState() {
-	progName = "pr-coord"
 	dashboardReadOnly = true
 	eventsSignedInLoginCache = ""
 }

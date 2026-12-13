@@ -111,7 +111,7 @@ func TestEvidenceNumberFormatting(t *testing.T) {
 	if got := evidenceComma(1234567); got != "1,234,567" {
 		t.Error(got)
 	}
-	if got := PyRepr(evidenceSum([]any{0.1, 0.2, 0.3})); got != "0.6" {
+	if got := Repr(evidenceSum([]any{0.1, 0.2, 0.3})); got != "0.6" {
 		t.Errorf("sum = %s (Python 3.12+ compensated sum is 0.6)", got)
 	}
 	if got := evidenceMedian([]any{1, 3}); got != 2.0 {

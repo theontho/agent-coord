@@ -1,12 +1,12 @@
 package main
 
-// Advisory estimate for subscriptions with a fixed monthly Azure credit
-// (azure_budget.py).
+// Advisory estimate for subscriptions with a fixed monthly Azure credit.
 
 import (
 	"fmt"
 	"math"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -102,7 +102,7 @@ func azureBudgetDate(value any) time.Time {
 			return t
 		}
 	}
-	panic(ValueError("Invalid isoformat string: " + pyStrRepr(s)))
+	panic(ValueError("Invalid isoformat string: " + strconv.Quote(s)))
 }
 
 func azureBudgetDay(t time.Time) time.Time {
@@ -165,7 +165,7 @@ func azureBudgetRefresh(project *Project, config *azureBudgetSettings, now time.
 				return i
 			}
 		}
-		panic(ValueError(pyStrRepr(name) + " is not in list"))
+		panic(ValueError(strconv.Quote(name) + " is not in list"))
 	}
 	rows := IdxList(result, "rows")
 	if len(rows) != 1 || Idx(rows[0], index("Currency")) != "USD" {
@@ -184,7 +184,7 @@ func azureBudgetRefresh(project *Project, config *azureBudgetSettings, now time.
 		remaining = grant
 	}
 	if f, isFloat := remaining.(float64); isFloat {
-		remaining = PyRound(f, 2)
+		remaining = roundTo(f, 2)
 	}
 	snapshot := NewMap(
 		"subscription", subscription,
@@ -220,10 +220,10 @@ func azureBudgetStatus(project *Project, now time.Time) *Map {
 		loaded := Load(filepath.Join(project.Data, "azure-budget.json"), NewMap())
 		s, ok := loaded.(*Map)
 		if !ok {
-			panic(&PyErr{Type: "AttributeError", Msg: "'" + pyTypeName(loaded) + "' object has no attribute 'get'"})
+			panic(&PyErr{Type: "AttributeError", Msg: "'" + typeName(loaded) + "' object has no attribute 'get'"})
 		}
 		snapshot = s
-		if !PyEqual(s.Get("subscription"), config.Subscription) || !PyEqual(s.Get("monthly_credit_usd"), config.Grant) {
+		if !JSONEqual(s.Get("subscription"), config.Subscription) || !JSONEqual(s.Get("monthly_credit_usd"), config.Grant) {
 			out = NewMap("status", "missing")
 			return
 		}
@@ -233,7 +233,7 @@ func azureBudgetStatus(project *Project, now time.Time) *Map {
 		}
 		t, naive, ok := ParseISO(fetched)
 		if !ok {
-			panic(ValueError("Invalid isoformat string: " + pyStrRepr(fetched)))
+			panic(ValueError("Invalid isoformat string: " + strconv.Quote(fetched)))
 		}
 		if naive {
 			panic(TypeError("can't subtract offset-naive and offset-aware datetimes"))
@@ -290,16 +290,16 @@ func azureBudgetMoney(v any) string {
 
 func azureBudgetSummary(value *Map) string {
 	if Idx(value, "status") != "estimated" {
-		return "Azure credit estimate: " + PyStr(Idx(value, "status"))
+		return "Azure credit estimate: " + Str(Idx(value, "status"))
 	}
 	days := Idx(value, "days_to_reset")
 	unit := "days"
-	if PyEqual(days, 1) {
+	if JSONEqual(days, 1) {
 		unit = "day"
 	}
 	score, _ := AsFloat(Idx(value, "use_it_score"))
 	return fmt.Sprintf("Azure: estimated $%s credit left, resets in %s %s (use-it score %s×)",
-		azureBudgetMoney(Idx(value, "remaining_usd")), PyStr(days), unit, FormatFloat(score, 2))
+		azureBudgetMoney(Idx(value, "remaining_usd")), Str(days), unit, FormatFloat(score, 2))
 }
 
 func azureBudgetSuggestion(project *Project, now time.Time) string {
@@ -313,12 +313,14 @@ func azureBudgetSuggestion(project *Project, now time.Time) string {
 }
 
 func azureBudgetMain(args []string) int {
-	parser := NewParser("Advisory estimate for subscriptions with a fixed monthly Azure credit.")
-	parser.Add("--refresh").SetAction("store_true").SetHelp("query Azure Billing and Cost Management for the configured subscription")
-	parser.Add("--json").SetAction("store_true").SetHelp("output the cached advisory as JSON")
-	ns := parser.Parse(args)
+	cl := newCommandLine("azure-budget", "", "Advisory estimate for subscriptions with a fixed monthly Azure credit.")
+	refresh := cl.Bool("refresh", false, "query Azure Billing and Cost Management for the configured subscription")
+	asJSON := cl.Bool("json", false, "output the cached advisory as JSON")
+	if _, err := cl.Parse(args); err != nil {
+		return cl.Fail(err)
+	}
 	now := azureBudgetNow()
-	if ns.Bool("refresh") {
+	if *refresh {
 		var code int
 		err := Try(func() {
 			config := azureBudgetSettingsOf(P)
@@ -340,7 +342,7 @@ func azureBudgetMain(args []string) int {
 		}
 	}
 	value := azureBudgetStatus(P, now)
-	if ns.Bool("json") {
+	if *asJSON {
 		fmt.Fprintln(app.Stdout, JSONCompact(value))
 	} else {
 		fmt.Fprintln(app.Stdout, azureBudgetSummary(value))

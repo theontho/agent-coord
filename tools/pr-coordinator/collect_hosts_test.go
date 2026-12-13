@@ -74,7 +74,7 @@ func TestIssue36ControllerLockKeepsMacbookWithoutAgentCoordBusy(t *testing.T) {
 		collectHostsMain(nil)
 	}
 	state = c.ReadJSON(path).(*Map)
-	if !PyEqual(Idx(state, "host_idle", "macbook", "since"), 180) {
+	if !JSONEqual(Idx(state, "host_idle", "macbook", "since"), 180) {
 		t.Fatal(JSONCompact(state.Get("host_idle")))
 	}
 	found := false

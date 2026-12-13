@@ -1,7 +1,7 @@
 package main
 
 // Bounded, read-only collection of hosted and local pytest evidence
-// (tests_reports.py). The scanners sent to hosts stay the original Python and
+//. The scanners sent to hosts stay the original Python and
 // PowerShell text; only the controller side is Go.
 
 import (
@@ -44,7 +44,7 @@ func testsReportsMaxHostedRunsPerStage() int {
 func testsReportsMaxLocalPerHost() any { return P.Get("tests", "max_local_reports_per_host", 240) }
 func testsReportsHosted() *Map         { return evidenceAsMap(P.Get("tests", "hosted_workflows", NewMap())) }
 func testsReportsTestArtifact() string {
-	return PyStr(P.Get("tests", "artifact_pattern", `tests(?:-(.*))?`))
+	return Str(P.Get("tests", "artifact_pattern", `tests(?:-(.*))?`))
 }
 
 func testsReportsXMLFiles() []any {
@@ -52,14 +52,14 @@ func testsReportsXMLFiles() []any {
 }
 
 func testsReportsClassPattern() string {
-	return PyStr(P.Get("tests", "junit_class_pattern", `((?:tests\.)?(?:[\w-]+\.)*test_[\w-]+)(?:\.(.+))?`))
+	return Str(P.Get("tests", "junit_class_pattern", `((?:tests\.)?(?:[\w-]+\.)*test_[\w-]+)(?:\.(.+))?`))
 }
 
 func testsReportsFilePattern() string {
-	return PyStr(P.Get("tests", "junit_file_pattern", `tests/[\w./-]+\.py`))
+	return Str(P.Get("tests", "junit_file_pattern", `tests/[\w./-]+\.py`))
 }
 
-func testsReportsPathPrefix() string { return PyStr(P.Get("tests", "junit_path_prefix", "tests/")) }
+func testsReportsPathPrefix() string { return Str(P.Get("tests", "junit_path_prefix", "tests/")) }
 
 // testsReportsEnv matches environment (not product) failure text.
 const testsReportsEnv = `(?i)no space left on device|disk quota exceeded|connection (?:reset|refused|timed out)|` +
@@ -202,7 +202,7 @@ func testsReportsCases(data []byte) []any {
 			}
 			module := evidenceGroup(m, 1)
 			testClass = evidenceGroup(m, 2)
-			file = strings.ReplaceAll(PyStr(module), ".", "/") + ".py"
+			file = strings.ReplaceAll(Str(module), ".", "/") + ".py"
 			if !strings.HasPrefix(file, prefix) {
 				file = prefix + file
 			}
@@ -270,11 +270,11 @@ func testsReportsSeconds(c *evidenceElement) float64 {
 		raw = "0"
 	}
 	var value float64
-	if Try(func() { value = PyFloat(raw) }, "ValueError") != nil {
+	if Try(func() { value = parseFloat(raw) }, "ValueError") != nil {
 		return 0.0
 	}
 	if !math.IsInf(value, 0) && !math.IsNaN(value) && value > 0 {
-		return PyRound(value, 4)
+		return roundTo(value, 4)
 	}
 	return 0.0
 }
@@ -296,8 +296,8 @@ func testsReportsPrNumber(run *Map) any {
 	}
 	branch, _ := run.Get("head_branch").(string)
 	m := evidenceSearch(`(?:^|/)pr-(\d+)(?:-|$)`, branch)
-	if m != nil && PyEqual(Idx(run, "event"), "merge_group") {
-		return PyInt(m[1])
+	if m != nil && JSONEqual(Idx(run, "event"), "merge_group") {
+		return parseInt(m[1])
 	}
 	return nil
 }
@@ -315,16 +315,16 @@ func evidencePyInt(v any) int {
 		}
 		return 0
 	case string:
-		return PyInt(x)
+		return parseInt(x)
 	}
-	panic(TypeError("int() argument must be a string, a bytes-like object or a real number, not '" + pyTypeName(v) + "'"))
+	panic(TypeError("int() argument must be a string, a bytes-like object or a real number, not '" + typeName(v) + "'"))
 }
 
 // testsReportsHostedStage is the configured stage for a hosted run.
 func testsReportsHostedStage(run *Map) string {
 	path := evidencePathName(strings.SplitN(IdxStr(run, "path"), "@", 2)[0])
-	stage := evidenceAsMap(testsReportsHosted().GetOr(path, NewMap())).GetOr(PyStr(Idx(run, "event")), "")
-	return PyStr(stage)
+	stage := evidenceAsMap(testsReportsHosted().GetOr(path, NewMap())).GetOr(Str(Idx(run, "event")), "")
+	return Str(stage)
 }
 
 // testsReportsRunner is patchable (subprocess.run for artifacts and hosts).
@@ -337,12 +337,12 @@ func testsReportsHostedReport(run *Map) (reports []any, errText string) {
 	exc := Try(func() {
 		attempt := IdxInt(run, "run_attempt")
 		cache := testsReportsReportCache()
-		indexPath := filepath.Join(cache, fmt.Sprintf("index-%s-%d.json", PyStr(rid), attempt))
+		indexPath := filepath.Join(cache, fmt.Sprintf("index-%s-%d.json", Str(rid), attempt))
 		artifactPattern := testsReportsTestArtifact()
 		index := testsInventoryLoad(indexPath, nil)
 		if index == nil {
 			list := []any{}
-			for _, a := range testsInventoryAPI(fmt.Sprintf("actions/runs/%s/artifacts", PyStr(rid)), "artifacts") {
+			for _, a := range testsInventoryAPI(fmt.Sprintf("actions/runs/%s/artifacts", Str(rid)), "artifacts") {
 				if evidenceFull(artifactPattern, IdxStr(a, "name")) == nil {
 					continue
 				}
@@ -361,8 +361,8 @@ func testsReportsHostedReport(run *Map) (reports []any, errText string) {
 			artifacts.Set(k, item)
 		}
 		for prior := 1; prior < attempt; prior++ {
-			for _, item := range evidenceIter(testsInventoryLoad(filepath.Join(cache, fmt.Sprintf("index-%s-%d.json", PyStr(rid), prior)), []any{})) {
-				if IsFile(filepath.Join(cache, PyStr(Idx(item, "id"))+".json")) {
+			for _, item := range evidenceIter(testsInventoryLoad(filepath.Join(cache, fmt.Sprintf("index-%s-%d.json", Str(rid), prior)), []any{})) {
+				if IsFile(filepath.Join(cache, Str(Idx(item, "id"))+".json")) {
 					artifacts.SetDefault(evidenceHashKey(Idx(item, "id")), item)
 				}
 			}
@@ -370,13 +370,13 @@ func testsReportsHostedReport(run *Map) (reports []any, errText string) {
 		for _, a := range artifacts.Values() {
 			artifact := evidenceAsMap(a)
 			aid := Idx(artifact, "id")
-			path := filepath.Join(cache, PyStr(aid)+".json")
+			path := filepath.Join(cache, Str(aid)+".json")
 			tests := testsInventoryLoad(path, nil)
 			if tests == nil {
 				if Truthy(Idx(artifact, "expired")) || evidenceCompare(Idx(artifact, "size_in_bytes"), testsReportsMaxXML) > 0 {
 					continue
 				}
-				zipBytes := testsReportsRunner(GhArgv("api", fmt.Sprintf("%s/actions/artifacts/%s/zip", testsInventoryBase(), PyStr(aid))),
+				zipBytes := testsReportsRunner(GhArgv("api", fmt.Sprintf("%s/actions/artifacts/%s/zip", testsInventoryBase(), Str(aid))),
 					RunOpts{Capture: true, Check: true, Timeout: 60, Cwd: testsInventoryRoot()}).Stdout
 				archive, err := zip.NewReader(bytes.NewReader([]byte(zipBytes)), int64(len(zipBytes)))
 				if err != nil {
@@ -404,8 +404,8 @@ func testsReportsHostedReport(run *Map) (reports []any, errText string) {
 				laneName = g
 			}
 			reports = append(reports, NewMap(
-				"id", "artifact:"+PyStr(aid),
-				"run", PyStr(rid),
+				"id", "artifact:"+Str(aid),
+				"run", Str(rid),
 				"source", "GitHub Actions",
 				"stage", testsReportsHostedStage(run),
 				"lane", laneName,
@@ -418,7 +418,7 @@ func testsReportsHostedReport(run *Map) (reports []any, errText string) {
 		}
 	}, "OSError", "RuntimeError", "SubprocessError", "ValueError", "ParseError", "BadZipFile")
 	if exc != nil {
-		return []any{}, fmt.Sprintf("GitHub run %s: %s", PyStr(rid), exc.Type)
+		return []any{}, fmt.Sprintf("GitHub run %s: %s", Str(rid), exc.Type)
 	}
 	return reports, ""
 }
@@ -441,7 +441,7 @@ func testsReportsZipRead(info *zip.File) []byte {
 
 // testsReportsMachine scans one configured host for retained JUnit reports.
 func testsReportsMachine(host string, after time.Time) ([]any, *Map) {
-	limit := [3]string{strconv.FormatInt(after.Unix(), 10), PyStr(testsReportsMaxLocalPerHost()), strconv.Itoa(testsReportsMaxXML)}
+	limit := [3]string{strconv.FormatInt(after.Unix(), 10), Str(testsReportsMaxLocalPerHost()), strconv.Itoa(testsReportsMaxXML)}
 	ssh := P.SSH(host)
 	spec := IdxMap(P.Hosts, host)
 	opts := IdxMap(spec, "junit")
@@ -463,7 +463,7 @@ func testsReportsMachine(host string, after time.Time) ([]any, *Map) {
 	} else {
 		argv = []string{"python3", "-", limit[0], limit[1], limit[2], JSONCompact(opts)}
 		if len(ssh) > 0 {
-			argv = append(append([]string{}, ssh...), PyStr(spec.GetOr("shell_prefix", ""))+ShlexJoin(argv))
+			argv = append(append([]string{}, ssh...), Str(spec.GetOr("shell_prefix", ""))+ShlexJoin(argv))
 		}
 		script = testsReportsPosixScan
 	}
@@ -488,7 +488,7 @@ func testsReportsMachine(host string, after time.Time) ([]any, *Map) {
 			}
 			fields, ok := decoded.([]any)
 			if !ok {
-				panic(TypeError("cannot unpack non-iterable " + pyTypeName(decoded) + " object"))
+				panic(TypeError("cannot unpack non-iterable " + typeName(decoded) + " object"))
 			}
 			if len(fields) != 6 {
 				if len(fields) > 6 {
@@ -497,7 +497,7 @@ func testsReportsMachine(host string, after time.Time) ([]any, *Map) {
 				panic(ValueError(fmt.Sprintf("not enough values to unpack (expected 6, got %d)", len(fields))))
 			}
 			at, file, sha, lane, pr, data := fields[0], fields[1], fields[2], fields[3], fields[4], fields[5]
-			reportID := fmt.Sprintf("%s:%s:%s", host, PyStr(file), PyStr(at))
+			reportID := fmt.Sprintf("%s:%s:%s", host, Str(file), Str(at))
 			var tests []any
 			if Try(func() { tests = testsReportsCases(evidenceB64Decode(data)) }, "ValueError", "ParseError") != nil {
 				continue
@@ -508,7 +508,7 @@ func testsReportsMachine(host string, after time.Time) ([]any, *Map) {
 			atf := evidenceFloat(at)
 			reports = append(reports, NewMap(
 				"id", reportID,
-				"run", fmt.Sprintf("%s:%s:%d", host, evidencePathParent(PyStr(file)), int(math.Floor(atf/60))),
+				"run", fmt.Sprintf("%s:%s:%d", host, evidencePathParent(Str(file)), int(math.Floor(atf/60))),
 				"source", host,
 				"stage", "local",
 				"lane", lane,
@@ -531,7 +531,7 @@ func evidenceAsMapStar(v any) *Map {
 	if m, ok := v.(*Map); ok {
 		return m
 	}
-	panic(TypeError("'" + pyTypeName(v) + "' object is not a mapping"))
+	panic(TypeError(fmt.Sprintf("expected an object, got %s", typeName(v))))
 }
 
 // evidenceBytesSplitLines is bytes.splitlines() (\n, \r\n and \r).
@@ -558,7 +558,7 @@ func evidenceBytesSplitLines(s string) []string {
 func evidenceB64Decode(v any) []byte {
 	s, ok := v.(string)
 	if !ok {
-		panic(TypeError("argument should be a bytes-like object or ASCII string, not '" + pyTypeName(v) + "'"))
+		panic(TypeError("argument should be a bytes-like object or ASCII string, not '" + typeName(v) + "'"))
 	}
 	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 	var out []byte
@@ -613,7 +613,7 @@ func testsReportsPickRuns(runs []any) []any {
 		var items []any
 		for _, r := range runs {
 			run := evidenceAsMap(r)
-			if testsReportsHostedStage(run) != stage || !PyEqual(Idx(run, "status"), "completed") ||
+			if testsReportsHostedStage(run) != stage || !JSONEqual(Idx(run, "status"), "completed") ||
 				strings.HasSuffix(strings.ToLower(IdxStr(run, "name")), "/ draft") {
 				continue
 			}
@@ -703,7 +703,7 @@ func testsReportsRefresh(localOnly bool) {
 		evidence = append(evidence, h.reports...)
 	}
 	for _, report := range evidenceIter(prior.GetOr("reports", []any{})) {
-		if PyEqual(Idx(report, "source"), "GitHub Actions") {
+		if JSONEqual(Idx(report, "source"), "GitHub Actions") {
 			evidence = append(evidence, report)
 		}
 	}
@@ -715,14 +715,14 @@ func testsReportsRefresh(localOnly bool) {
 	}
 	if localOnly {
 		for _, source := range evidenceIter(prior.GetOr("sources", []any{})) {
-			if PyEqual(Idx(source, "source"), "GitHub Actions") {
+			if JSONEqual(Idx(source, "source"), "GitHub Actions") {
 				sources = append(sources, source)
 			}
 		}
 	} else {
 		count := 0
 		for _, r := range evidence {
-			if PyEqual(Idx(r, "source"), "GitHub Actions") {
+			if JSONEqual(Idx(r, "source"), "GitHub Actions") {
 				count++
 			}
 		}
@@ -742,20 +742,23 @@ func testsReportsRefresh(localOnly bool) {
 				shown.Set(k, source.Get(k))
 			}
 		}
-		fmt.Fprintln(app.Stdout, PyRepr(shown))
+		fmt.Fprintln(app.Stdout, Repr(shown))
 		flushStdout()
 	}
 }
 
 // testsReportsMain is the `reports` command.
 func testsReportsMain(args []string) int {
-	parser := NewParser(testsReportsDoc)
-	parser.Add("--local-only").SetAction("store_true")
-	testsReportsRefresh(parser.Parse(args).Bool("local_only"))
+	cl := newCommandLine("reports", "", testsReportsDoc)
+	localOnly := cl.Bool("local-only", false, "scan only the local host")
+	if _, err := cl.Parse(args); err != nil {
+		return cl.Fail(err)
+	}
+	testsReportsRefresh(*localOnly)
 	return 0
 }
 
-// Sent to hosts verbatim (tests_reports.py).
+// Sent to hosts verbatim.
 const testsReportsPosixScan = `
 import base64, json, os, re, sys
 from pathlib import Path
@@ -818,7 +821,7 @@ for at, file, sha, lane, wt in sorted(reports, reverse=True)[:limit]:
                       base64.b64encode(file.read_bytes()).decode()]), flush=True)
 `
 
-// Sent to hosts verbatim (tests_reports.py).
+// Sent to hosts verbatim.
 const testsReportsWindowsScan = `
 $after = [DateTimeOffset]::FromUnixTimeSeconds(AFTER).UtcDateTime
 $homeDir = $env:USERPROFILE

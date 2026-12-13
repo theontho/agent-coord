@@ -1,13 +1,15 @@
 package main
 
-// Publish weekly system-efficiency evidence for a configured PR project
-// (efficiency_report.py).
+// Publish weekly system-efficiency evidence for a configured PR project.
 
 import (
+	"flag"
 	"fmt"
+	"html"
 	"math"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -54,7 +56,7 @@ func efficiencyReportBounds(value string) int {
 		panic(ValueError("week must use YYYY-Www (ISO week)"))
 	}
 	parts := strings.SplitN(value, "-W", 2)
-	year, week := PyInt(parts[0]), PyInt(parts[1])
+	year, week := parseInt(parts[0]), parseInt(parts[1])
 	if year < 1 || year > 9999 {
 		panic(ValueError(fmt.Sprintf("Year is out of range: %d", year)))
 	}
@@ -95,7 +97,7 @@ func efficiencyReportImportedSessions(path, week string) *Map {
 	}
 	text := ReadText(path)
 	if !evidenceUTF8Valid(text) {
-		panic(&PyErr{Type: "UnicodeDecodeError", Msg: "'utf-8' codec can't decode bytes in " + pyStrRepr(path)})
+		panic(&PyErr{Type: "UnicodeDecodeError", Msg: "'utf-8' codec can't decode bytes in " + strconv.Quote(path)})
 	}
 	payload, err := JSONLoadsString(text)
 	if err != nil {
@@ -223,7 +225,7 @@ func efficiencyReportTableRows(report *Map) [][]string {
 	var out [][]string
 	for _, key := range metrics.Keys() {
 		row := metrics.Get(key)
-		label := PyStr(efficiencyReportLabels.GetOr(key, "Polling hours: "+strings.TrimPrefix(key, "polling_hours.")))
+		label := Str(efficiencyReportLabels.GetOr(key, "Polling hours: "+strings.TrimPrefix(key, "polling_hours.")))
 		cells := []string{label}
 		for _, col := range []string{"value", "previous", "delta", "target_max"} {
 			cells = append(cells, efficiencyReportFormatValue(Idx(row, col)))
@@ -241,14 +243,14 @@ func efficiencyReportDashboardPage(data string) string {
 	files := evidenceGlob(filepath.Join(data, "efficiency"), "????-W??.json")
 	for i := len(files) - 1; i >= 0; i-- {
 		report := evidenceAsMap(Load(files[i], NewMap()))
-		if !PyEqual(report.Get("schema"), efficiencyReportSchema) {
+		if !JSONEqual(report.Get("schema"), efficiencyReportSchema) {
 			continue
 		}
 		var rows strings.Builder
 		for _, cells := range efficiencyReportTableRows(report) {
-			rows.WriteString("<tr>" + `<th scope="row">` + HTMLEscape(cells[0]) + "</th>")
+			rows.WriteString("<tr>" + `<th scope="row">` + html.EscapeString(cells[0]) + "</th>")
 			for _, cell := range cells[1:] {
-				rows.WriteString("<td>" + HTMLEscape(cell) + "</td>")
+				rows.WriteString("<td>" + html.EscapeString(cell) + "</td>")
 			}
 			rows.WriteString("</tr>")
 		}
@@ -258,9 +260,9 @@ func efficiencyReportDashboardPage(data string) string {
 		}
 		var notes strings.Builder
 		for _, note := range evidenceIter(Idx(report, "coverage_notes")) {
-			notes.WriteString("<li>" + HTMLEscape(evidenceStr(note)) + "</li>")
+			notes.WriteString("<li>" + html.EscapeString(evidenceStr(note)) + "</li>")
 		}
-		return prefix + "<p>" + HTMLEscape(evidenceStr(Idx(report, "week"))) + " vs. " + HTMLEscape(evidenceStr(Idx(report, "previous_week"))) +
+		return prefix + "<p>" + html.EscapeString(evidenceStr(Idx(report, "week"))) + " vs. " + html.EscapeString(evidenceStr(Idx(report, "previous_week"))) +
 			partial + "</p><table><thead><tr><th scope='col'>Metric</th>" +
 			"<th scope='col'>This week</th><th scope='col'>Previous</th>" +
 			"<th scope='col'>Change</th><th scope='col'>Max target</th></tr></thead>" +
@@ -273,10 +275,10 @@ func efficiencyReportDashboardPage(data string) string {
 // efficiencyReportMarkdown renders the report as Markdown.
 func efficiencyReportMarkdown(report *Map) string {
 	result := []string{
-		"# " + PyStr(Idx(report, "project")) + " system efficiency · " + PyStr(Idx(report, "week")),
+		"# " + Str(Idx(report, "project")) + " system efficiency · " + Str(Idx(report, "week")),
 		"",
-		"UTC window: " + PyStr(Idx(report, "start_utc")) + " to " + PyStr(Idx(report, "end_utc_exclusive")) + " (exclusive).",
-		"Comparison: " + PyStr(Idx(report, "previous_week")) + " (full week).",
+		"UTC window: " + Str(Idx(report, "start_utc")) + " to " + Str(Idx(report, "end_utc_exclusive")) + " (exclusive).",
+		"Comparison: " + Str(Idx(report, "previous_week")) + " (full week).",
 	}
 	if Truthy(Idx(report, "partial_week")) {
 		result = append(result, "This week is in progress; totals are not directly comparable.")
@@ -287,10 +289,10 @@ func efficiencyReportMarkdown(report *Map) string {
 	}
 	result = append(result, "", "## Coverage", "", "— means unavailable or no eligible sample.")
 	for _, note := range evidenceIter(Idx(report, "coverage_notes")) {
-		result = append(result, "- "+PyStr(note))
+		result = append(result, "- "+Str(note))
 	}
 	for _, note := range evidenceIter(Idx(report, "previous_coverage_notes")) {
-		result = append(result, "- Previous week: "+PyStr(note))
+		result = append(result, "- Previous week: "+Str(note))
 	}
 	return strings.Join(result, "\n") + "\n"
 }
@@ -328,7 +330,7 @@ func efficiencyReportPublish(project *Project, week string, o efficiencyReportPu
 	if o.SessionSet {
 		sessionFile = expandUser(evidencePathStr(o.SessionFile))
 	} else if configured := project.Get("efficiency", "session_metrics_file", nil); Truthy(configured) {
-		sessionFile = expandUser(evidencePathStr(PyStr(configured)))
+		sessionFile = expandUser(evidencePathStr(Str(configured)))
 	}
 	directory := filepath.Join(project.Data, "efficiency")
 	github := NewGitHub(project)
@@ -340,8 +342,8 @@ func efficiencyReportPublish(project *Project, week string, o efficiencyReportPu
 	cached := evidenceAsMap(Load(filepath.Join(directory, priorWeek+".json"), NewMap()))
 	var previous *Map
 	var priorNotes []string
-	if PyEqual(cached.Get("schema"), efficiencyReportSchema) && PyEqual(cached.Get("repository"), project.Repo) &&
-		PyEqual(cached.Get("project"), project.Name) && PyEqual(cached.Get("week"), priorWeek) &&
+	if JSONEqual(cached.Get("schema"), efficiencyReportSchema) && JSONEqual(cached.Get("repository"), project.Repo) &&
+		JSONEqual(cached.Get("project"), project.Name) && JSONEqual(cached.Get("week"), priorWeek) &&
 		!Truthy(Idx(cached, "partial_week")) && sessionFile == "" && len(o.Supervisors) == 0 {
 		previous = NewMap()
 		cachedMetrics := IdxMap(cached, "metrics")
@@ -359,7 +361,7 @@ func efficiencyReportPublish(project *Project, week string, o efficiencyReportPu
 	destinations := map[string]bool{filepath.Clean(directory): true}
 	if configured := project.Get("efficiency", "repo_report_dir", nil); Truthy(configured) {
 		checkout := Resolve(project.Checkout) // e.g. /var -> /private/var on macOS
-		dest := Resolve(evidenceJoin(checkout, PyStr(configured)))
+		dest := Resolve(evidenceJoin(checkout, Str(configured)))
 		if _, ok := evidenceRelative(dest, checkout); !ok || dest == checkout {
 			panic(ValueError("efficiency.repo_report_dir must be inside the project checkout"))
 		}
@@ -399,7 +401,7 @@ func evidenceCheckFinite(v any) {
 	switch x := v.(type) {
 	case float64:
 		if math.IsNaN(x) || math.IsInf(x, 0) {
-			panic(ValueError("Out of range float values are not JSON compliant: " + PyFloatRepr(x)))
+			panic(ValueError("Out of range float values are not JSON compliant: " + Str(x)))
 		}
 	case []any:
 		for _, item := range x {
@@ -414,26 +416,32 @@ func evidenceCheckFinite(v any) {
 
 // efficiencyReportMain is the `report` command.
 func efficiencyReportMain(args []string) int {
-	parser := NewParser(efficiencyReportDoc)
-	when := parser.AddMutex(false)
-	when.Add("--week").SetHelp("ISO week YYYY-Www (default: current UTC week)")
-	when.Add("--weekly").SetAction("store_true").SetHelp("publish last complete week when due; retry hourly")
-	parser.Add("--output-dir").SetHelp("also write a copy here")
-	parser.Add("--session-metrics").SetHelp("override local session aggregates from JSON")
-	parser.Add("--supervisor-session").SetAction("append").SetDefault([]any{}).
-		SetHelp("also classify idle gaps for this local Copilot session ID (repeatable)")
-	ns := parser.Parse(args)
-	weekly := ns.Bool("weekly")
-	supervisors := ns.List("supervisor_session")
+	cl := newCommandLine("report", "", efficiencyReportDoc)
+	weekFlag := cl.String("week", "", "ISO week `YYYY-Www` (default: current UTC week)")
+	weekly := cl.Bool("weekly", false, "publish last complete week when due; retry hourly")
+	outputDir := cl.String("output-dir", "", "also write a copy here")
+	sessionMetrics := cl.String("session-metrics", "", "override local session aggregates from JSON `file`")
+	var supervisorSessions stringList
+	cl.Var(&supervisorSessions, "supervisor-session", "also classify idle gaps for this local Copilot session `ID` (repeatable)")
+	_, err := cl.Parse(args)
+	if err == nil && *weekFlag != "" && *weekly {
+		err = usagef("--week and --weekly are mutually exclusive")
+	}
+	if err != nil {
+		return cl.Fail(err)
+	}
+	set := map[string]bool{}
+	cl.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	supervisors := []string(supervisorSessions)
 	if supervisors == nil {
 		supervisors = []string{}
 	}
 	for {
 		now := efficiencyReportNow()
-		week := ns.Str("week")
+		week := *weekFlag
 		if week == "" {
 			offset := 0
-			if weekly {
+			if *weekly {
 				offset = efficiencyReportWeek
 			}
 			week = efficiencyReportWeekOf(now - offset)
@@ -441,22 +449,22 @@ func efficiencyReportMain(args []string) int {
 		exc := Try(func() {
 			WithLock("efficiency-report.lock", false, "", func() {
 				existing := evidenceAsMap(Load(filepath.Join(P.Data, "efficiency", week+".json"), NewMap()))
-				if !weekly || Truthy(existing.GetOr("partial_week", true)) {
+				if !*weekly || Truthy(existing.GetOr("partial_week", true)) {
 					efficiencyReportPublish(P, week, efficiencyReportPublishOpts{
-						OutputDir: ns.Str("output_dir"), OutputSet: !ns.IsNone("output_dir"),
-						SessionFile: ns.Str("session_metrics"), SessionSet: !ns.IsNone("session_metrics"),
+						OutputDir: *outputDir, OutputSet: set["output-dir"],
+						SessionFile: *sessionMetrics, SessionSet: set["session-metrics"],
 						Supervisors: supervisors, Now: &now,
 					})
 				}
 			})
 		}, "OSError", "ValueError", "KeyError", "SubprocessError")
 		if exc != nil {
-			if !weekly {
+			if !*weekly {
 				panic(exc)
 			}
 			fmt.Fprintf(app.Stderr, "weekly efficiency report: %s\n", exc.Msg)
 		}
-		if !weekly {
+		if !*weekly {
 			return 0
 		}
 		efficiencyReportSleep(3600 * time.Second)
