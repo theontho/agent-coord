@@ -255,10 +255,16 @@ user@UID.service
   `nice 19` still orders the processes inside a lease. `run --idle` gives the
   scope `CPUWeight=idle` (`cpu.idle`): it gets CPU only when the project's
   other leases leave some, for background batch work. `systemd-cgtop --user`
-  shows use per project.
+  shows use per project. Measured on an 8-core Arch/systemd 262 host (`lin-omarchy`)
+  against 16 background CPU threads, 8 concurrent probes in `agents.slice` took
+  1,645 ms idle, 2,161 ms (+31%) at equal weight (100 vs 100), and 1,690 ms
+  (+2.7%) with `leases.slice` at `CPUWeight=20`.
 - **Memory.** A lease has `MemoryHigh` at 90% of `--mem`, so the kernel
   reclaims and throttles it before `MemoryMax` (`--mem`) is reached, and no
-  swap. At `MemoryMax` the kernel kills the whole scope at once
+  swap (verified on `lin-omarchy`: a ballooning lease with `MemoryHigh=36M`
+  and `MemoryMax=48M` logged `memory.events high=596` at 39 MiB and `high=1004`
+  at 43 MiB before OOM kill at exit 137, while a sibling agent scope kept its
+  35 MiB working set resident with `pgscan=0`, `pgsteal=0`). At `MemoryMax` the kernel kills the whole scope at once
   (`memory.oom.group`, set through `OOMPolicy=kill`, or by `run` itself on
   scopes before systemd 253), rather than one compiler or linker of a
   `make -j` that the rest then waits for. `run` watches the scope's
@@ -269,20 +275,22 @@ user@UID.service
   memory for every lease and each scope has its own cap, so leases stay out
   of the agents' 80% ceiling. Inside it, a burst from the CLIs would throttle
   or kill leases that admission had made room for.
-- **Protection.** `agents.slice` has `MemoryLow=20%`. It only takes effect up
-  to what its ancestors (`user.slice`, `user-UID.slice`, `user@UID.service`)
-  protect, which is often little (768M on one Arch host). Raise them as
-  root (`systemctl edit user@.service` with `MemoryLow=`) if the agents should
-  keep more. Keep the host's total protection well under RAM: the kernel warns
-  that overcommitted protection "may lead to constant OOMs". Change the
-  agents' value with `systemctl --user edit agents.slice`.
+- **Protection.** `agents.slice` gets `MemoryLow` from `agents_memory_low`
+  (config fraction of RAM, default 0.20, capped at 0.50 so protection stays
+  well under RAM; 0 disables, and `agents.slice` ships with `MemoryLow=20%`).
+  It only takes effect up to what its ancestors (`user.slice`, `user-UID.slice`,
+  `user@UID.service`) protect, which is often little (768 MiB on `lin-omarchy`,
+  with `memory_recursiveprot` enabled). Raise them as root
+  (`systemctl edit user@.service` with `MemoryLow=`) if the agents should keep
+  more. Keep the host's total protection well under RAM: the kernel warns that
+  overcommitted protection "may lead to constant OOMs".
 - **systemd-oomd.** Agent scopes started (or adopted) by `agent-coord agent` have
   `ManagedOOMPreference=avoid` (the `user.oomd_avoid` xattr; systemd 248 and
   later, with xattr support), so where systemd-oomd watches the user manager
   (Fedora sets `ManagedOOMMemoryPressure=kill` on `user@.service`; Arch and
-  Ubuntu do not by default) it kills other cgroups, such as a lease, first.
-  oomd honours it only because the agent's cgroup and the watched
-  `user@UID.service` have the same owner.
+  Ubuntu default to `ManagedOOMMemoryPressure=auto` / `ManagedOOMSwap=auto`)
+  it kills other cgroups, such as a lease, first. oomd honours it only because
+  the agent's cgroup and the watched `user@UID.service` have the same owner.
 
 Older services name no slice: the client then runs the scope in the
 manager's default slice, as before.

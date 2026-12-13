@@ -61,30 +61,36 @@ func TestLeasesGoInProjectSlicesWeightedByProject(t *testing.T) {
 		t.Error("a slice for an unscoped lease")
 	}
 	f.c.Tick()
-	want := []propertyCall{{"leases-p.slice", "CPUWeight=100"}, {"leases-q.slice", "CPUWeight=100"},
-		{"leases.slice", "CPUWeight=20"}}
+	want := []propertyCall{
+		{"agents.slice", "MemoryLow=" + itoa(int(0.20*float64(f.c.memTotal())))},
+		{"leases-p.slice", "CPUWeight=100"},
+		{"leases-q.slice", "CPUWeight=100"},
+		{"leases.slice", "CPUWeight=20"},
+	}
 	assertEq(t, len(calls), len(want))
 	for i := range want {
 		assertEq(t, calls[i], want[i])
 	}
 	f.c.Tick() // nothing changed: nothing set
-	assertEq(t, len(calls), 3)
+	assertEq(t, len(calls), 4)
 
-	// A config change re-weights the slices in use.
-	f.writeConfig("lease_cpu_weight = 5\n[projects.q]\nweight = 3\n")
+	// A config change re-weights the slices in use and updates agents.slice MemoryLow;
+	// overcommitted values (> 0.50) are rejected and keep the default.
+	f.writeConfig("lease_cpu_weight = 5\nagents_memory_low = 0.25\n[projects.q]\nweight = 3\n")
 	failing["leases.slice"] = true
 	calls = nil
 	f.c.Tick()
-	assertEq(t, len(calls), 2)
-	assertEq(t, calls[0], propertyCall{"leases-q.slice", "CPUWeight=300"})
-	assertEq(t, calls[1], propertyCall{"leases.slice", "CPUWeight=5"})
+	assertEq(t, len(calls), 3)
+	assertEq(t, calls[0], propertyCall{"agents.slice", "MemoryLow=" + itoa(int(0.25*float64(f.c.memTotal())))})
+	assertEq(t, calls[1], propertyCall{"leases-q.slice", "CPUWeight=300"})
+	assertEq(t, calls[2], propertyCall{"leases.slice", "CPUWeight=5"})
 	f.now += 10
 	f.c.Tick() // a failure is retried after SliceRetry, not every sample
-	assertEq(t, len(calls), 2)
+	assertEq(t, len(calls), 3)
 	delete(failing, "leases.slice")
 	f.now += SliceRetry
 	f.c.Tick()
-	assertEq(t, len(calls), 3)
+	assertEq(t, len(calls), 4)
 
 	status := f.c.Handle(m("op", "status"))
 	for _, l := range status["leases"].([]map[string]any) {
@@ -96,6 +102,14 @@ func TestLeasesGoInProjectSlicesWeightedByProject(t *testing.T) {
 			assertEq(t, l["cpu_weight"], any("idle"))
 		}
 	}
+
+	// Rejecting agents_memory_low > 0.50 keeps protection well under RAM.
+	f.writeConfig("agents_memory_low = 0.8\n")
+	calls = nil
+	f.c.Tick()
+	assertEq(t, f.c.config.AgentsMemoryLow, 0.20)
+	assertEq(t, len(f.c.config.Errors) > 0, true)
+	assertEq(t, calls[0], propertyCall{"agents.slice", "MemoryLow=" + itoa(int(0.20*float64(f.c.memTotal())))})
 }
 
 func TestRunPutsItsScopeInTheGrantedSlice(t *testing.T) {
