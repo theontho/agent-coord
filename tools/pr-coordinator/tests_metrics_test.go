@@ -5,13 +5,14 @@ package main
 // (The scanner was also checked against ast.walk on ~22,000 real files.)
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"sort"
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestEvidencePythonImportsMatchAst(t *testing.T) {
@@ -35,7 +36,7 @@ func TestEvidencePythonImportsMatchAst(t *testing.T) {
 		{"import a\\", nil},
 	}
 	for _, c := range cases {
-		names, ok := evidencePythonImports([]byte(c.src))
+		names, ok := pythonImports([]byte(c.src))
 		if c.want == nil {
 			if ok {
 				t.Errorf("%q: accepted, want SyntaxError", c.src)
@@ -61,6 +62,11 @@ func TestEvidencePythonImportsMatchAst(t *testing.T) {
 
 func TestJobsAPIPagesRetriesAndKeepsJobFields(t *testing.T) {
 	evidenceProject(t, "[github]\nrepo = \"example/gadgets\"\nowner = \"owner\"\n")
+	c := NewFixture(t)
+	c.Handle("gh", Reply("tok\n", 0))
+	a := *app
+	a.Runner, a.Clock = c.Runner, c.Clock
+	Patch(t, &app, &a)
 	hits := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits++
@@ -81,40 +87,38 @@ func TestJobsAPIPagesRetriesAndKeepsJobFields(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	Patch(t, &testsInventoryAPIHost, server.URL)
-	Patch(t, &testsInventorySleep, func(time.Duration) {})
-	Patch(t, &testsInventoryRunner, func(argv []string, o RunOpts) *Proc {
-		return &Proc{Args: argv, Stdout: "tok\n"}
-	})
-	jobs := NewJobsAPI().Jobs(7, 1)
-	AssertEqualJSON(t, jobs, Must(`[
-		{"id": 1, "name": "a", "conclusion": null, "started_at": null, "completed_at": null, "runner_name": null, "runner_group_name": null, "check_run_url": null},
-		{"id": 2, "name": "b", "conclusion": "success", "started_at": null, "completed_at": null, "runner_name": null, "runner_group_name": null, "check_run_url": null}]`))
-	if hits != 3 {
-		t.Fatal(hits)
+	Patch(t, &jobsAPIHost, server.URL)
+	ctx := context.Background()
+	api, err := newJobsAPI(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobs, err := api.Jobs(ctx, 7, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []actionsJob{{ID: 1, Name: "a"}, {ID: 2, Name: "b", Conclusion: "success"}}; !reflect.DeepEqual(jobs, want) || hits != 3 {
+		t.Fatalf("%+v after %d requests", jobs, hits)
 	}
 	server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(404) })
-	if exc := Raises(func() { NewJobsAPI().Jobs(7, 1) }); exc == nil || exc.Msg != "Jobs API HTTP 404" {
-		t.Fatal(exc)
+	if _, err := api.Jobs(ctx, 7, 1); err == nil || err.Error() != "Jobs API HTTP 404" {
+		t.Fatal(err)
 	}
 }
 
 func TestEvidenceNumberFormatting(t *testing.T) {
-	for v, want := range map[any]string{nil: "—", 0: "0", 1234.5: "1,234.5", 0.125: "0.12", 2.0: "2", -1234567.891: "-1,234,567.89"} {
-		if got := testsPageShow(v); got != want {
-			t.Errorf("show(%v) = %q, want %q", v, got, want)
+	for v, want := range map[float64]string{0: "0", 1234.5: "1,234.5", 0.125: "0.12", 2.0: "2", 100: "100", -1234567.891: "-1,234,567.89"} {
+		if got := showNumber(v); got != want {
+			t.Errorf("showNumber(%v) = %q, want %q", v, got, want)
 		}
 	}
-	if got := efficiencyReportFormatValue(-1.5); got != "-1.5" {
+	if got := showOptional(nil); got != "—" {
 		t.Error(got)
 	}
-	if got := evidenceComma(1234567); got != "1,234,567" {
+	if got := formatMetric(num(-1.5)); got != "-1.5" {
 		t.Error(got)
 	}
-	if got := Repr(evidenceSum([]any{0.1, 0.2, 0.3})); got != "0.6" {
-		t.Errorf("sum = %s (Python 3.12+ compensated sum is 0.6)", got)
-	}
-	if got := evidenceMedian([]any{1, 3}); got != 2.0 {
-		t.Errorf("median = %v", got)
+	if got := groupedDecimal(95.88, 2); got != "95.88" {
+		t.Error(got)
 	}
 }

@@ -104,13 +104,38 @@ func TestInvalidConfigurations(t *testing.T) {
 	}
 }
 
-func TestFreeFormTablesAcceptNestedKeys(t *testing.T) {
-	c, err := Parse("[tests.stage_workflows]\nready = \"checks.yml\"\n[tests.stage_workflows.nightly]\n\"nightly.yml\" = true\n[efficiency.targets]\n\"polling_hours.read_bash\" = 0\nreview_rounds_p50 = 1.5\n")
+func TestTestsTablesDecodeIntoTypes(t *testing.T) {
+	c, err := Parse("[tests.stage_workflows]\nready = \"checks.yml lint.yml\"\nqueue = [\"queue.yml\"]\n" +
+		"[tests.stage_workflows.nightly]\n\"nightly.yml\" = true\n" +
+		"[tests.stage_descriptions]\nready = [\"Ready\", \"Checks the head.\"]\n" +
+		"[tests.areas]\nzeta = \"z\"\nalpha = \"a\"\n" +
+		"[efficiency.targets]\n\"polling_hours.read_bash\" = 0\nreview_rounds_p50 = 1.5\n")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Efficiency.Targets["review_rounds_p50"] != 1.5 || c.Tests.StageWorkflows["ready"] != "checks.yml" {
-		t.Fatalf("%+v %+v", c.Efficiency, c.Tests.StageWorkflows)
+	if c.Efficiency.Targets["review_rounds_p50"] != 1.5 {
+		t.Fatalf("%+v", c.Efficiency)
+	}
+	sel := c.Tests.StageWorkflows
+	if !sel["ready"].Selects("lint.yml") || sel["ready"].Selects("other.yml") || !sel["queue"].Selects("queue.yml") ||
+		!sel["nightly"].Selects("nightly.yml") || sel["nightly"].Selects("checks.yml") {
+		t.Fatalf("%+v", sel)
+	}
+	if c.Tests.StageDescriptions["ready"] != (StageTitle{"Ready", "Checks the head."}) {
+		t.Fatalf("%+v", c.Tests.StageDescriptions)
+	}
+	if got := c.TestAreas(); !reflect.DeepEqual(got, []Area{{"zeta", "z"}, {"alpha", "a"}}) {
+		t.Fatal(got)
+	}
+	for text, want := range map[string]string{
+		"[tests.stage_workflows]\nready = 3\n":             "tests.stage_workflows entries must be",
+		"[tests.stage_descriptions]\nready = [\"only\"]\n": "tests.stage_descriptions entries must be",
+		"[tests.areas]\nbad = \"(?<=x)\"\n":                "invalid tests.areas.bad pattern",
+		"[tests]\nrelease_branch_pattern = \"(\"\n":        "invalid tests.release_branch_pattern pattern",
+	} {
+		if _, err := Parse(text); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%q: got %v, want %q", text, err, want)
+		}
 	}
 }
 

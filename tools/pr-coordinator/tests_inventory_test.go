@@ -4,11 +4,13 @@ package main
 // tests of test_coordinator.py (ProjectCLI).
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -24,122 +26,146 @@ func evidenceProject(t *testing.T, toml string) *Project {
 	return WithProject(t, fmt.Sprintf("[paths]\ncheckout = %s\n", jsonQuote(checkout))+toml, "")
 }
 
+// evidencePolicy compiles the test project's [tests] configuration.
+func evidencePolicy(t *testing.T, toml string) *testsPolicy {
+	t.Helper()
+	tp, err := newTestsPolicy(evidenceProject(t, toml))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tp
+}
+
+// assertJSON compares v's JSON encoding with a JSON literal.
+func assertJSON(t *testing.T, v any, want string) {
+	t.Helper()
+	got, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var a, b any
+	if json.Unmarshal(got, &a) != nil || json.Unmarshal([]byte(want), &b) != nil || !reflect.DeepEqual(a, b) {
+		t.Fatalf("got  %s\nwant %s", got, want)
+	}
+}
+
 func TestStageDistinguishesBasePushFromFeatureBranch(t *testing.T) {
-	evidenceProject(t, "[github]\nbase_branch = \"main\"\n")
+	tp := evidencePolicy(t, "[github]\nbase_branch = \"main\"\n")
 	for _, c := range [][4]string{
 		{"checks.yml", "push", "main", "main"},
 		{"checks.yml", "push", "feature", "other"},
 		{"checks.yml", "pull_request", "feature", "ready"},
 	} {
-		if got := testsPolicyStage(c[0], c[1], c[2]); got != c[3] {
+		if got := tp.stage(c[0], c[1], c[2]); got != c[3] {
 			t.Fatalf("stage%v = %q", c[:3], got)
 		}
 	}
 }
 
 func TestOnlyRealTestcasesEnterPassRate(t *testing.T) {
-	evidenceProject(t, "")
-	report := []byte(`<testsuites><testsuite>
+	tp := evidencePolicy(t, "")
+	parsed, err := tp.parseJUnit([]byte(`<testsuites><testsuite>
         <testcase classname="tests.foo.test_native.Example" name="test_a[one]" time="2.5"/>
         <testcase classname="tests.foo.test_native.Example" name="test_a[two]" time="NaN"><skipped/></testcase>
         <testcase classname="tests.test_native" name="test_b" time="1"><error message="No space left on device"/></testcase>
         <testcase classname="" name="tests/test_collection_failure.py"><error message="collection failed"/></testcase>
-        </testsuite></testsuites>`)
-	parsed := testsReportsCases(report)
-	AssertEqualJSON(t, IdxList(parsed, 0)[:5], Must(`["tests/foo/test_native.py", "Example::test_a[one]", "pass", 2.5, false]`))
-	AssertEqualJSON(t, IdxList(parsed, 1)[2:5], Must(`["skip", 0, false]`))
-	AssertEqualJSON(t, IdxList(parsed, 2)[2:5], Must(`["fail", 1, true]`))
-	if len(parsed) != 3 {
-		t.Fatal(JSONCompact(parsed))
+        </testsuite></testsuites>`))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if exc := Raises(func() { testsReportsCases([]byte(`<!DOCTYPE docs [<!ENTITY x "bad">]><docs/>`)) }); exc == nil || !exc.IsA("ValueError") {
-		t.Fatal(exc)
+	want := []junitCase{
+		{File: "tests/foo/test_native.py", Name: "Example::test_a[one]", Outcome: "pass", Seconds: 2.5},
+		{File: "tests/foo/test_native.py", Name: "Example::test_a[two]", Outcome: "skip"},
+		{File: "tests/test_native.py", Name: "test_b", Outcome: "fail", Seconds: 1, Infra: true, Fingerprint: "2ec76a181ae02be5"},
+	}
+	if !reflect.DeepEqual(parsed, want) {
+		t.Fatalf("%+v", parsed)
+	}
+	if _, err := tp.parseJUnit([]byte(`<!DOCTYPE docs [<!ENTITY x "bad">]><docs/>`)); err == nil {
+		t.Fatal("accepted a DOCTYPE")
 	}
 }
 
 func TestShardsCountOneAttemptAndUnchangedRecovery(t *testing.T) {
-	evidenceProject(t, "")
-	job := func(ident int, label, state string, minute, end int) *Map {
+	tp := evidencePolicy(t, "")
+	job := func(ident int64, label, state string, minute, end int) actionsJob {
 		runner := "runner"
 		if state == "skipped" {
 			runner = ""
 		}
-		return NewMap("id", ident, "name", "windows / test-windows / "+label, "conclusion", state, "runner_name", runner,
-			"started_at", fmt.Sprintf("2026-11-24T00:%02d:00Z", minute), "completed_at", fmt.Sprintf("2026-11-24T00:%02d:00Z", end))
+		return actionsJob{ID: ident, Name: "windows / test-windows / " + label, Conclusion: state, RunnerName: runner,
+			StartedAt: fmt.Sprintf("2026-11-24T00:%02d:00Z", minute), CompletedAt: fmt.Sprintf("2026-11-24T00:%02d:00Z", end)}
 	}
-	run := NewMap(
-		"id", 1, "path", ".github/workflows/pr_ci.yml", "event", "merge_group",
-		"head_branch", "gh-readonly-queue/main/pr-1500", "head_sha", "abc", "created_at", "2026-11-24T00:00:00Z",
-		"status", "completed", "conclusion", "success",
-		"attempts", NewMap(
-			"1", []any{job(10, "all", "failure", 1, 5), job(11, "shard-2", "success", 2, 6)},
-			"2", []any{job(12, "all", "success", 20, 24), job(13, "shard-2", "skipped", 20, 20)},
-		),
-	)
-	result, stats := testsMetricsJobsSummary(NewMap("runs", []any{run}), false)
-	if len(result) != 1 {
-		t.Fatal(JSONCompact(result))
+	run := actionsRun{
+		ID: 1, Path: ".github/workflows/pr_ci.yml", Event: "merge_group",
+		HeadBranch: "gh-readonly-queue/main/pr-1500", HeadSHA: "abc", CreatedAt: "2026-11-24T00:00:00Z",
+		Status: "completed", Conclusion: "success", RunAttempt: 2,
+		Attempts: map[int][]actionsJob{
+			1: {job(10, "all", "failure", 1, 5), job(11, "shard-2", "success", 2, 6)},
+			2: {job(12, "all", "success", 20, 24), job(13, "shard-2", "skipped", 20, 20)},
+		},
 	}
-	row := evidenceAsMap(result[0])
-	if row.Get("name") != testsPolicyFamily("windows / test-windows / all") {
-		t.Fatal(row.Get("name"))
+	rows, stats, err := tp.jobsSummary(context.Background(), activitySnapshot{Runs: []actionsRun{run}}, false)
+	if err != nil {
+		t.Fatal(err)
 	}
-	AssertEqualJSON(t, row.Get("outcomes"), Must(`{"failure": 1, "success": 1}`))
-	AssertEqualJSON(t, row.Get("signals"), Must(`{"flaky": 1}`))
-	AssertEqualJSON(t, []any{row.Get("wall"), row.Get("minutes"), row.Get("hours")}, Must(`[4.5, 6, 0.2]`))
-	if stats.Get("records") != 1 {
-		t.Fatal(JSONCompact(stats))
+	if len(rows) != 1 || rows[0].Name != jobFamily("windows / test-windows / all") {
+		t.Fatalf("%+v", rows)
+	}
+	row := rows[0]
+	assertJSON(t, row.Outcomes, `{"failure": 1, "success": 1}`)
+	assertJSON(t, row.Signals, `{"flaky": 1}`)
+	assertJSON(t, []any{row.Wall, row.Minutes, row.Hours}, `[4.5, 6, 0.2]`)
+	if stats.Records != 1 {
+		t.Fatalf("%+v", stats)
 	}
 }
 
 func TestNightlyMoveRequiresPassHistoryAndOverlap(t *testing.T) {
-	evidenceProject(t, "")
-	tests := []any{
-		NewMap("premerge", 120, "outcomes", NewMap("pass", 50), "name", "measured overlap"),
-		NewMap("premerge", 90, "outcomes", NewMap("pass", 20, "fail", 1), "name", "caught something"),
-		NewMap("premerge", 0, "outcomes", NewMap("pass", 100), "name", "no nightly overlap"),
+	tp := evidencePolicy(t, "")
+	tests := []*testRow{
+		{Premerge: 120, Outcomes: map[string]int{"pass": 50}, Name: "measured overlap"},
+		{Premerge: 90, Outcomes: map[string]int{"pass": 20, "fail": 1}, Name: "caught something"},
+		{Premerge: 0, Outcomes: map[string]int{"pass": 100}, Name: "no nightly overlap"},
 	}
-	candidates := testsMetricsRecommendations([]any{}, NewMap("tests", tests))
-	var names []any
-	for _, test := range IdxList(candidates, "move") {
-		names = append(names, Idx(test, "name"))
-	}
-	AssertEqualJSON(t, names, Must(`["measured overlap"]`))
-	if candidates.Get("move_hours") != 0.033 {
-		t.Fatal(candidates.Get("move_hours"))
+	s := tp.recommendations(nil, testEvidence{Tests: tests})
+	if len(s.Move) != 1 || s.Move[0].Name != "measured overlap" || s.MoveHours != 0.033 {
+		t.Fatalf("%+v", s)
 	}
 }
 
 func TestTestcaseClassificationRequiresCorrectOsShaAndPr(t *testing.T) {
-	evidenceProject(t, "")
+	tp := evidencePolicy(t, "")
 	file := "tests/test_ci_changes.py"
-	report := func(ident int, sha string, tests [][]any, lane string) *Map {
-		cases := []any{}
-		for _, c := range tests {
-			cases = append(cases, append([]any{file}, c...))
+	report := func(ident int, sha string, tests []junitCase, lane string) junitReport {
+		for i := range tests {
+			tests[i].File = file
 		}
-		return NewMap("id", fmt.Sprint(ident), "sha", sha, "pr", 1544, "lane", lane,
-			"at", fmt.Sprintf("2026-11-24T00:0%d:00Z", ident), "source", "GitHub Actions", "stage", "ready", "tests", cases)
+		return junitReport{ID: fmt.Sprint(ident), SHA: sha, PR: 1544, Lane: lane,
+			At: fmt.Sprintf("2026-11-24T00:0%d:00Z", ident), Source: "GitHub Actions", Stage: "ready", Tests: tests}
 	}
-	evidence := testsMetricsEvidenceSummary(NewMap("reports", []any{
-		report(1, "before", [][]any{
-			{"test_flaky", "fail", 1, false, "message"},
-			{"test_fix", "fail", 1, false, "message"},
-			{"test_wrong_platform", "fail", 1, false, "message"},
-			{"test_environment", "fail", 1, true, "disk"},
-		}, "ubuntu"),
-		report(2, "before", [][]any{{"test_flaky", "pass", 2, false, ""}}, "ubuntu"),
-		report(3, "after", [][]any{{"test_fix", "pass", 2, false, ""}}, "ubuntu"),
-		report(4, "before", [][]any{{"test_wrong_platform", "pass", 2, false, ""}}, "macos"),
-	}), []any{})
-	tests := map[string]*Map{}
-	for _, row := range IdxList(evidence, "tests") {
-		tests[IdxStr(row, "name")] = row.(*Map)
+	fail := func(name, fingerprint string, infra bool) junitCase {
+		return junitCase{Name: name, Outcome: "fail", Seconds: 1, Infra: infra, Fingerprint: fingerprint}
 	}
-	AssertEqualJSON(t, tests["test_flaky"].Get("signals"), Must(`{"flaky": 1}`))
-	AssertEqualJSON(t, tests["test_fix"].Get("pr_ids"), Must(`[1544]`))
-	AssertEqualJSON(t, tests["test_wrong_platform"].Get("signals"), Must(`{"unknown": 1}`))
-	AssertEqualJSON(t, tests["test_environment"].Get("signals"), Must(`{"infra": 1}`))
+	pass := func(name string) junitCase { return junitCase{Name: name, Outcome: "pass", Seconds: 2} }
+	evidence, err := tp.evidenceSummary(context.Background(), reportsSnapshot{Reports: []junitReport{
+		report(1, "before", []junitCase{fail("test_flaky", "message", false), fail("test_fix", "message", false),
+			fail("test_wrong_platform", "message", false), fail("test_environment", "disk", true)}, "ubuntu"),
+		report(2, "before", []junitCase{pass("test_flaky")}, "ubuntu"),
+		report(3, "after", []junitCase{pass("test_fix")}, "ubuntu"),
+		report(4, "before", []junitCase{pass("test_wrong_platform")}, "macos"),
+	}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tests := map[string]*testRow{}
+	for _, row := range evidence.Tests {
+		tests[row.Name] = row
+	}
+	assertJSON(t, tests["test_flaky"].Signals, `{"flaky": 1}`)
+	assertJSON(t, tests["test_fix"].PRIDs, `[1544]`)
+	assertJSON(t, tests["test_wrong_platform"].Signals, `{"unknown": 1}`)
+	assertJSON(t, tests["test_environment"].Signals, `{"infra": 1}`)
 }
 
 // ---- ProjectCLI ----

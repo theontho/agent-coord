@@ -3,91 +3,69 @@ package main
 // Offline, self-contained CI inventory for the coordinator dashboard.
 
 import (
+	"cmp"
+	"encoding/json"
 	"fmt"
 	"html"
-	"math"
+	"maps"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 )
 
-// testsPageEsc is html.escape(str(value)).
-func testsPageEsc(v any) string { return html.EscapeString(Str(v)) }
+var esc = html.EscapeString
 
-// testsPageShow is f"{value:,.2f}" without trailing zeros, or "—".
-func testsPageShow(v any) string {
-	if v == nil {
+// groupedDecimal is x with thousands separators and the given decimals.
+func groupedDecimal(x float64, decimals int) string {
+	s := FormatFloat(x, decimals)
+	sign := ""
+	if rest, ok := strings.CutPrefix(s, "-"); ok {
+		sign, s = "-", rest
+	}
+	whole, frac, _ := strings.Cut(s, ".")
+	n, err := strconv.Atoi(whole)
+	if err != nil { // not finite, or beyond int
+		return sign + s
+	}
+	if frac != "" {
+		frac = "." + frac
+	}
+	return sign + Thousands(n) + frac
+}
+
+// showNumber is x with thousands separators and at most two decimals.
+func showNumber(x float64) string {
+	s := groupedDecimal(x, 2)
+	return strings.TrimSuffix(strings.TrimRight(s, "0"), ".")
+}
+
+// showOptional is showNumber, or "—" for an unknown value.
+func showOptional(x *float64) string {
+	if x == nil {
 		return "—"
 	}
-	s := evidenceFormatGrouped(evidenceFloat(v), 2)
-	return strings.TrimRight(strings.TrimRight(s, "0"), ".")
+	return showNumber(*x)
 }
 
-// evidenceFormatGrouped is f"{x:,.Nf}".
-func evidenceFormatGrouped(x float64, prec int) string {
-	if math.IsNaN(x) {
-		return "nan"
+// clip is s[from:to] within its bounds.
+func clip(s string, from, to int) string {
+	to = min(to, len(s))
+	if from >= to {
+		return ""
 	}
-	if math.IsInf(x, 1) {
-		return "inf"
-	}
-	if math.IsInf(x, -1) {
-		return "-inf"
-	}
-	s := strconv.FormatFloat(x, 'f', prec, 64)
-	sign := ""
-	if strings.HasPrefix(s, "-") {
-		sign, s = "-", s[1:]
-	}
-	intPart, frac, _ := strings.Cut(s, ".")
-	var b strings.Builder
-	for i, c := range intPart {
-		if i > 0 && (len(intPart)-i)%3 == 0 {
-			b.WriteByte(',')
-		}
-		b.WriteRune(c)
-	}
-	if prec > 0 {
-		return sign + b.String() + "." + frac
-	}
-	return sign + b.String()
+	return s[from:to]
 }
 
-// evidenceComma is f"{n:,}".
-func evidenceComma(v any) string {
-	switch x := v.(type) {
-	case int:
-		return Thousands(x)
-	case bool:
-		if x {
-			return "1"
-		}
-		return "0"
-	case float64:
-		r := Str(x)
-		if strings.ContainsAny(r, "en") {
-			return r
-		}
-		intPart, frac, _ := strings.Cut(r, ".")
-		n, _ := strconv.Atoi(intPart)
-		g := Thousands(n)
-		if intPart == "-0" {
-			g = "-0"
-		}
-		return g + "." + frac
-	}
-	panic(ValueError("Cannot specify ',' with 's'."))
-}
-
-// testsPageTable renders an accessible scrolling table.
+// testsPageTable renders an accessible scrolling table; rows hold HTML.
 func testsPageTable(title string, headers []string, rows [][]string) string {
 	if len(rows) == 0 {
 		return `<p class="empty">No observations in this snapshot.</p>`
 	}
 	var header, body strings.Builder
 	for _, h := range headers {
-		header.WriteString(`<th scope="col">` + testsPageEsc(h) + `</th>`)
+		header.WriteString(`<th scope="col">` + esc(h) + `</th>`)
 	}
 	for _, row := range rows {
 		body.WriteString(`<tr><th scope="row">` + row[0] + `</th>`)
@@ -96,356 +74,333 @@ func testsPageTable(title string, headers []string, rows [][]string) string {
 		}
 		body.WriteString("</tr>")
 	}
-	return `<div class="scroll" tabindex="0" role="region" aria-label="` + testsPageEsc(title) + `"><table><thead><tr>` +
+	return `<div class="scroll" tabindex="0" role="region" aria-label="` + esc(title) + `"><table><thead><tr>` +
 		header.String() + `</tr></thead><tbody>` + body.String() + `</tbody></table></div>`
 }
 
-// testsPageStageOverview lists stages with the workflows that run in each.
-func testsPageStageOverview(spec *Map) string {
-	var lines strings.Builder
-	highlights := testsPolicyTable(P.Cfg.Tests.StageHighlights, "stage_highlights")
-	stages := testsPolicyStages()
-	details := testsPolicyDetails()
-	for _, key := range stages.Keys() {
-		if key == "other" {
+// testsPage renders one snapshot.
+type testsPage struct {
+	tp     *testsPolicy
+	data   testsSnapshot
+	policy map[string]workflowPolicy
+}
+
+// stageOverview lists stages with the workflows that run in each.
+func (pg *testsPage) stageOverview() string {
+	var out strings.Builder
+	for _, stage := range pg.tp.stages {
+		if stage.Key == "other" {
 			continue
 		}
-		title, desc := Idx(stages, key, 0), Idx(stages, key, 1)
 		var workflows strings.Builder
-		for _, file := range testsPolicyStageWorkflows(spec, key) {
-			jobs := []string{}
-			for _, j := range evidenceIter(Idx(spec, file, "jobs")) {
-				jobs = append(jobs, evidenceStr(j))
-			}
-			workflows.WriteString(`<li><strong>` + testsPageEsc(Idx(spec, file, "name")) + `</strong> <span class="muted">· ` +
-				testsPageEsc(strings.Join(jobs, ", ")) + `</span></li>`)
+		for _, file := range pg.tp.stageWorkflows(pg.policy, stage.Key) {
+			w := pg.policy[file]
+			workflows.WriteString(`<li><strong>` + esc(w.Name) + `</strong> <span class="muted">· ` +
+				esc(strings.Join(w.Jobs, ", ")) + `</span></li>`)
 		}
 		detail := ""
 		if workflows.Len() > 0 {
 			detail = `<ul class="workflow-list">` + workflows.String() + `</ul>`
 		}
-		lines.WriteString(`<details class="stage"><summary><strong>` + testsPageEsc(title) + `</strong><span>` + testsPageEsc(desc) + `</span>` +
-			`<span class="muted stage-lanes">` + testsPageEsc(highlights.GetOr(key, "")) + `</span></summary>` +
-			`<div class="inset"><p>` + testsPageEsc(details.GetOr(key, desc)) + `</p>` + detail + `</div></details>`)
+		details, ok := pg.tp.cfg.StageDetails[stage.Key]
+		if !ok {
+			details = stage.Description
+		}
+		out.WriteString(`<details class="stage"><summary><strong>` + esc(stage.Title) + `</strong><span>` + esc(stage.Description) + `</span>` +
+			`<span class="muted stage-lanes">` + esc(pg.tp.cfg.StageHighlights[stage.Key]) + `</span></summary>` +
+			`<div class="inset"><p>` + esc(details) + `</p>` + detail + `</div></details>`)
 	}
-	return lines.String()
+	return out.String()
 }
 
 var testsPageCheckColumns = []string{"Check / what it does", "Wall min", "Runner min", "Runs/day", "Runner h", "Pass", "Fail", "Cancelled", "Skipped", "Signal"}
 
 var testsPageJobSignals = [][2]string{{"real", "likely real"}, {"flaky", "flaky"}, {"infra", "infra"}, {"summary", "summary"}, {"unknown", "unclassified"}}
 
-// testsPageCheckRows renders one row per check family.
-func testsPageCheckRows(items []any, spec *Map) [][]string {
-	rows := [][]string{}
-	sorted := evidenceSortKey(items, func(r any) any {
-		return []any{evidenceSub(0, Idx(r, "hours")), Idx(r, "workflow"), Idx(r, "name")}
+// checkRows renders one row per check family.
+func (pg *testsPage) checkRows(items []checkFamily) [][]string {
+	sorted := slices.Clone(items)
+	slices.SortStableFunc(sorted, func(a, b checkFamily) int {
+		return cmp.Or(cmp.Compare(b.Hours, a.Hours), cmp.Compare(a.Workflow, b.Workflow), cmp.Compare(a.Name, b.Name))
 	})
-	for _, r := range sorted {
-		row := evidenceAsMap(r)
-		out, signals := evidenceAsMap(Idx(row, "outcomes")), evidenceAsMap(Idx(row, "signals"))
-		label := evidenceAsMap(spec.GetOr(Str(Idx(row, "workflow")), NewMap())).GetOr("name", Idx(row, "workflow"))
+	rows := [][]string{}
+	for _, row := range sorted {
+		label := row.Workflow
+		if w, ok := pg.policy[row.Workflow]; ok {
+			label = w.Name
+		}
 		var parts []string
 		for _, s := range testsPageJobSignals {
-			if Truthy(signals.Get(s[0])) {
-				parts = append(parts, Str(Idx(signals, s[0]))+" "+s[1])
+			if n := row.Signals[s[0]]; n != 0 {
+				parts = append(parts, fmt.Sprintf("%d %s", n, s[1]))
 			}
 		}
 		signal := strings.Join(parts, " · ")
-		if signal == "" && !Truthy(out.Get("failure")) && evidenceCompare(Idx(row, "hours"), 2) >= 0 && evidenceCompare(Idx(row, "allocated"), 5) >= 0 {
+		switch {
+		case signal == "" && row.expensiveNoFailures():
 			signal = `<span class="amber">Cost, no failures</span>`
-		} else if evidenceCompare(signals.GetOr("flaky", 0), 2) >= 0 && evidenceFloat(Idx(signals, "flaky")) > evidenceFloat(evidenceSum(signals.Values()))/2 {
-			signal = `<span class="amber">Mostly flaky</span><small>` + testsPageEsc(signal) + `</small>`
-		} else {
-			if signal == "" {
-				signal = "—"
-			}
-			signal = testsPageEsc(signal)
+		case row.mostlyFlaky():
+			signal = `<span class="amber">Mostly flaky</span><small>` + esc(signal) + `</small>`
+		default:
+			signal = esc(cmp.Or(signal, "—"))
 		}
-		if Truthy(out.Get("other")) {
-			signal += "<small>" + evidenceComma(Idx(out, "other")) + " other outcome(s)</small>"
+		if other := row.Outcomes["other"]; other != 0 {
+			signal += "<small>" + Thousands(other) + " other outcome(s)</small>"
 		}
 		cells := []string{
-			testsPageEsc(Idx(row, "name")) + "<small>" + testsPageEsc(label) + " · " + testsPageEsc(Idx(row, "why")) + "</small>",
-			testsPageShow(Idx(row, "wall")),
-			testsPageShow(Idx(row, "minutes")),
-			testsPageShow(Idx(row, "per_day")),
-			testsPageShow(Idx(row, "hours")),
+			esc(row.Name) + "<small>" + esc(label) + " · " + esc(row.Why) + "</small>",
+			showOptional(row.Wall), showOptional(row.Minutes), showNumber(row.PerDay), showNumber(row.Hours),
 		}
 		for _, key := range []string{"success", "failure", "cancelled", "skipped"} {
-			cells = append(cells, evidenceComma(out.GetOr(key, 0)))
+			cells = append(cells, Thousands(row.Outcomes[key]))
 		}
 		rows = append(rows, append(cells, signal))
 	}
 	return rows
 }
 
-// testsPageChecks renders the per-stage check tables.
-func testsPageChecks(data, spec *Map) string {
-	var result strings.Builder
-	stages := testsPolicyStages()
-	for _, stage := range stages.Keys() {
-		label := Idx(stages, stage, 0)
-		var rows []any
-		for _, row := range evidenceIter(data.GetOr("jobs", []any{})) {
-			if JSONEqual(Idx(row, "stage"), stage) {
+// checks renders the per-stage check tables.
+func (pg *testsPage) checks() string {
+	var out strings.Builder
+	for _, stage := range pg.tp.stages {
+		var rows []checkFamily
+		allocated, hours := 0, 0.0
+		for _, row := range pg.data.Jobs {
+			if row.Stage == stage.Key {
 				rows = append(rows, row)
+				allocated += row.Allocated
+				hours += row.Hours
 			}
-		}
-		active := []any{}
-		hours := []any{}
-		for _, row := range rows {
-			active = append(active, Idx(row, "allocated"))
-			hours = append(hours, Idx(row, "hours"))
 		}
 		status := "No measured runs"
 		if len(rows) > 0 {
-			status = fmt.Sprintf("%s families · %s runner allocations · %s h", Thousands(len(rows)), evidenceComma(evidenceSum(active)), testsPageShow(evidenceSum(hours)))
+			status = fmt.Sprintf("%s families · %s runner allocations · %s h", Thousands(len(rows)), Thousands(allocated), showNumber(hours))
 		}
-		result.WriteString(`<details class="group"><summary><strong>` + testsPageEsc(label) + `</strong><span class="muted">` + testsPageEsc(status) + `</span></summary>` +
-			testsPageTable(Str(label), testsPageCheckColumns, testsPageCheckRows(rows, spec)) + "</details>")
+		out.WriteString(`<details class="group"><summary><strong>` + esc(stage.Title) + `</strong><span class="muted">` + esc(status) + `</span></summary>` +
+			testsPageTable(stage.Title, testsPageCheckColumns, pg.checkRows(rows)) + "</details>")
 	}
-	return result.String()
+	return out.String()
 }
 
-// testsPageBreakdown renders tier, area or file rollups.
-func testsPageBreakdown(data *Map, title, key string) string {
-	result := [][]string{}
-	for _, r := range evidenceIter(data.GetOr(key, []any{})) {
-		row := evidenceAsMap(r)
-		out, signals := evidenceAsMap(Idx(row, "outcomes")), evidenceAsMap(Idx(row, "signals"))
-		lanes := evidenceAsMap(Idx(row, "lanes"))
-		var hosted []string
-		for _, lane := range []string{"ubuntu", "macos", "windows", "linux-arm64"} {
-			if lanes.Has(lane) {
-				hosted = append(hosted, lane+": "+evidenceComma(Idx(lanes, lane)))
-			}
-		}
-		name := testsPageEsc(Idx(row, "name"))
-		if key == "files" {
-			changed := row.Get("changed")
-			if !Truthy(changed) {
-				changed = "not mapped"
-			}
-			name += "<small>" + testsPageEsc(Idx(row, "area")) + " · " + testsPageEsc(Idx(row, "tier")) + " · source " + testsPageEsc(changed) + "</small>"
-		} else {
-			name += "<small>" + evidenceComma(Idx(row, "files")) + " files in current tree</small>"
-		}
-		counts := []string{}
-		for _, k := range []string{"pass", "fail", "skip"} {
-			counts = append(counts, evidenceComma(out.GetOr(k, 0)))
-		}
-		hostedText := strings.Join(hosted, " · ")
-		if hostedText == "" {
-			hostedText = "No hosted lane observed"
-		}
-		result = append(result, []string{
-			name,
-			evidenceComma(Idx(row, "tests")),
-			evidenceComma(Idx(row, "runs")),
-			evidenceComma(row.GetOr("reports", 0)),
-			strings.Join(counts, " / "),
-			testsPageShow(evidenceDiv(Idx(row, "seconds"), 3600)),
-			testsPageShow(Idx(row, "median")),
-			testsPageEsc(testsPageSignalsText(signals, Idx(row, "prs"))),
-			testsPageEsc(hostedText),
-		})
-		if key == "files" && len(result) == 20 {
-			break
+// breakdownRow renders a tier, area or file rollup; name is HTML.
+func breakdownRow(name string, r rollup) []string {
+	var hosted []string
+	for _, lane := range []string{"ubuntu", "macos", "windows", "linux-arm64"} {
+		if n, ok := r.Lanes[lane]; ok {
+			hosted = append(hosted, lane+": "+Thousands(n))
 		}
 	}
-	return testsPageTable(title, []string{"Group", "Test IDs", "Case runs", "Reports", "Pass / Fail / Skip", "Case h", "Median s/report", "Failure signal", "Hosted OS observations"}, result)
+	counts := []string{Thousands(r.Outcomes["pass"]), Thousands(r.Outcomes["fail"]), Thousands(r.Outcomes["skip"])}
+	return []string{
+		name, Thousands(r.Tests), Thousands(r.Runs), Thousands(r.Reports), strings.Join(counts, " / "),
+		showNumber(r.Seconds / 3600), showNumber(r.Median), esc(signalsText(r.Signals, r.PRs)),
+		esc(cmp.Or(strings.Join(hosted, " · "), "No hosted lane observed")),
+	}
 }
 
-// testsPageSignalsText summarizes per-test failure signals.
-func testsPageSignalsText(signals *Map, prs any) string {
+var testsPageBreakdownColumns = []string{"Group", "Test IDs", "Case runs", "Reports", "Pass / Fail / Skip", "Case h", "Median s/report", "Failure signal", "Hosted OS observations"}
+
+// groupBreakdown renders tier or area rollups.
+func groupBreakdown(title string, groups []groupRow) string {
+	rows := [][]string{}
+	for _, g := range groups {
+		rows = append(rows, breakdownRow(esc(g.Name)+"<small>"+Thousands(g.Files)+" files in current tree</small>", g.rollup))
+	}
+	return testsPageTable(title, testsPageBreakdownColumns, rows)
+}
+
+// fileBreakdown renders the 20 test files with the most case time.
+func fileBreakdown(title string, files []fileRow) string {
+	rows := [][]string{}
+	for _, f := range files[:min(20, len(files))] {
+		name := esc(f.Name) + "<small>" + esc(f.Area) + " · " + esc(f.Tier) + " · source " + esc(cmp.Or(f.Changed, "not mapped")) + "</small>"
+		rows = append(rows, breakdownRow(name, f.rollup))
+	}
+	return testsPageTable(title, testsPageBreakdownColumns, rows)
+}
+
+// signalsText summarizes per-test failure signals.
+func signalsText(signals map[string]int, prs int) string {
 	var parts []string
 	for _, s := range [][2]string{{"real", "likely real"}, {"persistent", "repeat failure"}, {"flaky", "flaky"}, {"infra", "environment"}, {"unknown", "unclassified"}} {
-		if Truthy(signals.Get(s[0])) {
-			parts = append(parts, Str(Idx(signals, s[0]))+" "+s[1])
+		if n := signals[s[0]]; n != 0 {
+			parts = append(parts, fmt.Sprintf("%d %s", n, s[1]))
 		}
 	}
-	if Truthy(prs) {
-		parts = append(parts, Str(prs)+" PRs")
+	if prs != 0 {
+		parts = append(parts, fmt.Sprintf("%d PRs", prs))
 	}
-	if len(parts) == 0 {
-		return "—"
-	}
-	return strings.Join(parts, " · ")
+	return cmp.Or(strings.Join(parts, " · "), "—")
 }
 
-// testsPageCandidateList renders the suggestions.
-func testsPageCandidateList(suggestions *Map) string {
-	var result []string
-	stages := testsPolicyStages()
-	expensive := evidenceIter(suggestions.GetOr("expensive", []any{}))
-	if len(expensive) > 3 {
-		expensive = expensive[:3]
+// candidates renders the suggestions.
+func (pg *testsPage) candidates() string {
+	s := pg.data.Suggestions
+	var out []string
+	for _, item := range s.Expensive[:min(3, len(s.Expensive))] {
+		out = append(out, `<li><strong>Review `+esc(item.Name)+` (`+esc(pg.tp.stageTitle(item.Stage))+`).</strong> `+
+			showNumber(item.Hours)+` runner hours in `+Thousands(item.Allocated)+` measured allocations, no observed failures. Check unique coverage before moving it.</li>`)
 	}
-	for _, it := range expensive {
-		item := evidenceAsMap(it)
-		result = append(result, `<li><strong>Review `+testsPageEsc(Idx(item, "name"))+` (`+testsPageEsc(Idx(stages, Str(Idx(item, "stage")), 0))+`).</strong> `+
-			testsPageShow(Idx(item, "hours"))+` runner hours in `+evidenceComma(Idx(item, "allocated"))+` measured allocations, no observed failures. Check unique coverage before moving it.</li>`)
+	for _, item := range s.Flaky[:min(2, len(s.Flaky))] {
+		out = append(out, `<li><strong>Fix the noise in `+esc(item.Name)+` first.</strong> `+Thousands(item.Signals["flaky"])+` of `+
+			Thousands(total(item.Signals))+` failed jobs passed again on the same SHA; `+
+			showNumber(item.Hours)+` runner hours across all allocations.</li>`)
 	}
-	flaky := evidenceIter(suggestions.GetOr("flaky", []any{}))
-	if len(flaky) > 2 {
-		flaky = flaky[:2]
+	if len(s.Move) > 0 {
+		first := s.Move[0]
+		out = append(out, `<li><strong>Try moving `+strconv.Itoa(len(s.Move))+` already-nightly tests out of repeated pre-merge runs.</strong> `+
+			`Up to `+showNumber(s.MoveHours)+` case-hours in this sample, before accounting for parallelism and shared fixtures. `+
+			`Largest candidate: <code>`+esc(first.File)+`::`+esc(first.Name)+`</code> `+
+			`(`+Thousands(first.Outcomes["pass"])+` passes; also seen nightly on `+esc(strings.Join(first.Overlap, ", "))+`).</li>`)
 	}
-	for _, it := range flaky {
-		item := evidenceAsMap(it)
-		signals := evidenceAsMap(Idx(item, "signals"))
-		result = append(result, `<li><strong>Fix the noise in `+testsPageEsc(Idx(item, "name"))+` first.</strong> `+evidenceComma(Idx(signals, "flaky"))+` of `+
-			evidenceComma(evidenceSum(signals.Values()))+` failed jobs passed again on the same SHA; `+
-			testsPageShow(Idx(item, "hours"))+` runner hours across all allocations.</li>`)
-	}
-	move := evidenceIter(suggestions.GetOr("move", []any{}))
-	if len(move) > 0 {
-		first := evidenceAsMap(move[0])
-		var overlap []string
-		for _, o := range evidenceIter(Idx(first, "overlap")) {
-			overlap = append(overlap, evidenceStr(o))
-		}
-		result = append(result, `<li><strong>Try moving `+strconv.Itoa(len(move))+` already-nightly tests out of repeated pre-merge runs.</strong> `+
-			`Up to `+testsPageShow(Idx(suggestions, "move_hours"))+` case-hours in this sample, before accounting for parallelism and shared fixtures. `+
-			`Largest candidate: <code>`+testsPageEsc(Idx(first, "file"))+`::`+testsPageEsc(Idx(first, "name"))+`</code> `+
-			`(`+evidenceComma(Idx(first, "outcomes", "pass"))+` passes; also seen nightly on `+testsPageEsc(strings.Join(overlap, ", "))+`).</li>`)
-	}
-	if len(result) == 0 {
+	if len(out) == 0 {
 		return `<p class="empty">Not enough evidence to suggest a change yet.</p>`
 	}
-	return "<ol>" + strings.Join(result, "") + "</ol>"
+	return "<ol>" + strings.Join(out, "") + "</ol>"
 }
 
-// testsPageSourceCards renders evidence coverage per source.
-func testsPageSourceCards(evidence *Map) string {
+// sourceCards renders the evidence coverage per source.
+func (pg *testsPage) sourceCards() string {
 	rows := [][]string{}
-	stages := testsPolicyStages()
-	for _, s := range evidenceIter(evidence.GetOr("sources", []any{})) {
-		source := evidenceAsMap(s)
+	for _, source := range pg.data.Evidence.Sources {
 		status := ""
-		if Truthy(source.Get("error")) {
-			status = "Unavailable: " + Str(Idx(source, "error"))
+		if source.Error != "" {
+			status = "Unavailable: " + source.Error
 		}
-		if source.Has("found") {
-			status += evidenceComma(Idx(source, "found")) + " XML files found; " + evidenceComma(Idx(source, "logs")) + " logs (not individual test outcomes)."
-		}
-		if source.Has("selected") {
-			selected := evidenceAsMap(Idx(source, "selected"))
-			var parts []string
-			for _, k := range selected.Keys() {
-				parts = append(parts, Str(selected.Get(k))+" "+Str(Idx(stages, k, 0)))
+		if source.Found != nil {
+			logs := 0
+			if source.Logs != nil {
+				logs = *source.Logs
 			}
-			status += strings.Join(parts, ", ")
-			status += "; " + Str(Idx(source, "errors")) + " artifact collection errors."
+			status += Thousands(*source.Found) + " XML files found; " + Thousands(logs) + " logs (not individual test outcomes)."
 		}
-		rows = append(rows, []string{testsPageEsc(Idx(source, "source")), evidenceComma(Idx(source, "reports")), testsPageEsc(status)})
+		if source.Errors != nil {
+			var parts []string
+			keys := slices.SortedFunc(maps.Keys(source.Selected), func(a, b string) int {
+				return cmp.Or(cmp.Compare(pg.stageIndex(a), pg.stageIndex(b)), cmp.Compare(a, b))
+			})
+			for _, k := range keys {
+				parts = append(parts, fmt.Sprintf("%d %s", source.Selected[k], pg.tp.stageTitle(k)))
+			}
+			status += strings.Join(parts, ", ") + fmt.Sprintf("; %d artifact collection errors.", *source.Errors)
+		}
+		rows = append(rows, []string{esc(source.Source), Thousands(source.Reports), esc(status)})
 	}
 	return testsPageTable("Evidence sources", []string{"Source", "Usable reports", "Coverage"}, rows)
 }
 
+// stageIndex orders stages as the page lists them (unknown ones last).
+func (pg *testsPage) stageIndex(key string) int {
+	if i := slices.IndexFunc(pg.tp.stages, func(s testsStage) bool { return s.Key == key }); i >= 0 {
+		return i
+	}
+	return len(pg.tp.stages)
+}
+
 var (
-	testsPageCacheMu      sync.Mutex
-	testsPageCacheVersion int64 = -1
-	testsPageCacheHTML    string
+	testsPageMu      sync.Mutex
+	testsPageVersion int64 = -1
+	testsPageHTML    string
 )
 
-// testsPageRender renders the page for a snapshot version (lru_cache of
-// size one keyed by the snapshot mtime).
-func testsPageRender(version int64) string {
-	testsPageCacheMu.Lock()
-	defer testsPageCacheMu.Unlock()
-	if version == testsPageCacheVersion {
-		return testsPageCacheHTML
-	}
-	html := testsPageRenderUncached()
-	testsPageCacheVersion, testsPageCacheHTML = version, html
-	return html
-}
-
-func testsPageRenderUncached() string {
-	data := evidenceAsMap(testsInventoryLoad(testsInventoryCache(), NewMap()))
-	spec, _ := data.Get("policy").(*Map)
-	if !Truthy(data.Get("policy")) {
-		spec = testsPolicyWorkflowMap()
-	}
-	evidence := evidenceAsMap(data.GetOr("evidence", NewMap()))
-	text := func(v any) string {
-		if !Truthy(v) {
-			return ""
-		}
-		return evidenceStr(v)
-	}
-	at, before, end := text(data.Get("activity_at")), text(evidence.Get("from")), text(evidence.Get("to"))
-	stats := evidenceAsMap(data.GetOr("stats", NewMap()))
-	tests := evidenceIter(evidence.GetOr("tests", []any{}))
-	total := evidenceAsMap(evidence.GetOr("totals", NewMap()))
-	suggestions := evidenceAsMap(data.GetOr("suggestions", NewMap()))
-	moveKeys := []any{}
-	for _, t := range evidenceIter(suggestions.GetOr("move", []any{})) {
-		moveKeys = append(moveKeys, []any{Idx(t, "file"), Idx(t, "name")})
-	}
-	selections := NewMap("testData", tests, "allFiles", evidence.GetOr("files", []any{}), "moveKeys", moveKeys)
-	freshness := "No jobs snapshot yet. Run <code>pr-coord tests --refresh</code>."
-	if at != "" {
-		freshness = `Jobs snapshot <time datetime="` + testsPageEsc(at) + `">` + testsPageEsc(evidenceSlice(at, 0, 10)) + " " + testsPageEsc(evidenceSlice(at, 11, 16)) + ` UTC</time>`
-	}
-	jobStats := evidenceComma(stats.GetOr("records", 0)) + " workflow records · " + evidenceComma(stats.GetOr("pending", 0)) + " still running · " +
-		evidenceComma(stats.GetOr("missing", 0)) + " completed records without available jobs · " + evidenceComma(data.GetOr("job_errors", 0)) + " failed attempt fetches."
-	if Truthy(data.Get("partial")) {
-		jobStats += " Collection is still partial; costs shown are lower bounds."
-	}
-	historical := ""
-	if Truthy(data.Get("historical_main_os_hours")) {
-		historical = `<p class="section-note">Older main-push OS suites account for ` + testsPageShow(Idx(data, "historical_main_os_hours")) + ` ` +
-			"recorded runner hours in this window. Use the stage policy above to see when those suites now run.</p>"
-	}
-	evidenceText := "No pytest reports loaded yet."
-	if len(tests) > 0 {
-		evidenceText = Thousands(len(tests)) + " distinct test IDs, " + evidenceComma(total.GetOr("runs", 0)) + " observations and " +
-			testsPageShow(evidenceDiv(total.GetOr("seconds", 0), 3600)) + " " +
-			"case-hours from " + evidenceComma(total.GetOr("reports", 0)) + " reports across " + Thousands(evidenceLen(evidence.GetOr("files", []any{}))) + " files " +
-			"(" + evidenceComma(evidence.GetOr("tracked_files", 0)) + " test files in the current tree). " +
-			testsPageEsc(evidenceSlice(before, 0, 10)) + " to " + testsPageEsc(evidenceSlice(end, 0, 10)) + " UTC."
-	}
-	tokens := map[string]string{
-		"FRESH":              freshness,
-		"POLICY":             "Current rules from checkout <code>" + testsPageEsc(data.GetOr("head", "HEAD")) + "</code>. " + testsPageEsc(P.Cfg.Tests.PolicyNote),
-		"STAGES":             testsPageStageOverview(spec),
-		"JOB_STATS":          jobStats,
-		"HISTORICAL_OS_COST": historical,
-		"CHECKS":             testsPageChecks(data, spec),
-		"EVIDENCE":           evidenceText,
-		"SOURCES":            testsPageSourceCards(evidence),
-		"TIERS":              testsPageBreakdown(evidence, "Pytest tiers", "tiers"),
-		"AREAS":              testsPageBreakdown(evidence, "Pytest areas", "areas"),
-		"SLOW":               testsPageBreakdown(evidence, "Slowest test files", "files"),
-		"CANDIDATES":         testsPageCandidateList(suggestions),
-		"DATA":               strings.ReplaceAll(JSONCompact(selections), "<", `<`),
-	}
-	return testsPageSubstitute(strings.ReplaceAll(testsPageTemplate, "__PR_WEB__", P.Web), tokens)
-}
-
-// testsPageSubstitute replaces @@NAME@@ tokens (KeyError for unknown ones).
-func testsPageSubstitute(template string, tokens map[string]string) string {
-	return evidenceRegex(`@@([A-Z_]+)@@`).ReplaceAllStringFunc(template, func(m string) string {
-		v, ok := tokens[m[2:len(m)-2]]
-		if !ok {
-			panic(KeyError(m[2 : len(m)-2]))
-		}
-		return v
-	})
-}
-
-// testsPagePage renders the current snapshot (cached by mtime).
-func testsPagePage() string {
+// testsPagePage renders the current snapshot, cached until the snapshot
+// file changes.
+func testsPagePage() (string, error) {
 	var version int64
 	if fi, err := os.Stat(testsInventoryCache()); err == nil {
 		version = fi.ModTime().UnixNano()
 	}
-	return testsPageRender(version)
+	testsPageMu.Lock()
+	defer testsPageMu.Unlock()
+	if version == testsPageVersion {
+		return testsPageHTML, nil
+	}
+	page, err := renderTestsPage()
+	if err != nil {
+		return "", err
+	}
+	testsPageVersion, testsPageHTML = version, page
+	return page, nil
 }
 
-// TEMPLATE (tests_page.py), byte-identical.
+func renderTestsPage() (string, error) {
+	tp, err := newTestsPolicy(P)
+	if err != nil {
+		return "", err
+	}
+	data, err := readTestsSnapshot()
+	if err != nil {
+		return "", err
+	}
+	pg := &testsPage{tp: tp, data: data, policy: data.Policy}
+	if len(pg.policy) == 0 {
+		if pg.policy, err = tp.workflowPolicies(); err != nil {
+			return "", err
+		}
+	}
+	evidence, stats := data.Evidence, data.Stats
+	if evidence.Tests == nil {
+		evidence.Tests = []*testRow{}
+	}
+	if evidence.Files == nil {
+		evidence.Files = []fileRow{}
+	}
+	moveKeys := [][2]string{}
+	for _, t := range data.Suggestions.Move {
+		moveKeys = append(moveKeys, [2]string{t.File, t.Name})
+	}
+	selections, err := json.Marshal(struct {
+		TestData []*testRow  `json:"testData"`
+		AllFiles []fileRow   `json:"allFiles"`
+		MoveKeys [][2]string `json:"moveKeys"`
+	}{evidence.Tests, evidence.Files, moveKeys}) // HTML-escaped for the script element
+	if err != nil {
+		return "", err
+	}
+	freshness := "No jobs snapshot yet. Run <code>pr-coord tests --refresh</code>."
+	if at := data.ActivityAt; at != "" {
+		freshness = `Jobs snapshot <time datetime="` + esc(at) + `">` + esc(clip(at, 0, 10)) + " " + esc(clip(at, 11, 16)) + ` UTC</time>`
+	}
+	jobStats := Thousands(stats.Records) + " workflow records · " + Thousands(stats.Pending) + " still running · " +
+		Thousands(stats.Missing) + " completed records without available jobs · " + Thousands(data.JobErrors) + " failed attempt fetches."
+	if data.Partial {
+		jobStats += " Collection is still partial; costs shown are lower bounds."
+	}
+	historical := ""
+	if data.HistoricalMainOSHours != 0 {
+		historical = `<p class="section-note">Older main-push OS suites account for ` + showNumber(data.HistoricalMainOSHours) + ` ` +
+			"recorded runner hours in this window. Use the stage policy above to see when those suites now run.</p>"
+	}
+	evidenceText := "No pytest reports loaded yet."
+	if len(evidence.Tests) > 0 {
+		totals := evidence.Totals
+		evidenceText = Thousands(len(evidence.Tests)) + " distinct test IDs, " + Thousands(totals.Runs) + " observations and " +
+			showNumber(totals.Seconds/3600) + " " +
+			"case-hours from " + Thousands(totals.Reports) + " reports across " + Thousands(len(evidence.Files)) + " files " +
+			"(" + Thousands(evidence.TrackedFiles) + " test files in the current tree). " +
+			esc(clip(evidence.From, 0, 10)) + " to " + esc(clip(evidence.To, 0, 10)) + " UTC."
+	}
+	tokens := []string{
+		"@@FRESH@@", freshness,
+		"@@POLICY@@", "Current rules from checkout <code>" + esc(cmp.Or(data.Head, "HEAD")) + "</code>. " + esc(P.Cfg.Tests.PolicyNote),
+		"@@STAGES@@", pg.stageOverview(),
+		"@@JOB_STATS@@", jobStats,
+		"@@HISTORICAL_OS_COST@@", historical,
+		"@@CHECKS@@", pg.checks(),
+		"@@EVIDENCE@@", evidenceText,
+		"@@SOURCES@@", pg.sourceCards(),
+		"@@TIERS@@", groupBreakdown("Pytest tiers", evidence.Tiers),
+		"@@AREAS@@", groupBreakdown("Pytest areas", evidence.Areas),
+		"@@SLOW@@", fileBreakdown("Slowest test files", evidence.Files),
+		"@@CANDIDATES@@", pg.candidates(),
+		"@@DATA@@", string(selections),
+		"__PR_WEB__", P.Web,
+	}
+	return strings.NewReplacer(tokens...).Replace(testsPageTemplate), nil
+}
+
+// testsPageTemplate is the page; @@NAME@@ tokens and __PR_WEB__ are
+// substituted.
 const testsPageTemplate = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Test inventory · Coordinator</title>

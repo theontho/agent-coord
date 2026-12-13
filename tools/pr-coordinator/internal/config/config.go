@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -198,7 +199,7 @@ type Efficiency struct {
 	LeaseHistoryFiles  []string `toml:"lease_history_files"`
 	SessionMetricsFile string   `toml:"session_metrics_file"`
 	CopilotDir         string   `toml:"copilot_dir"`
-	// Targets are upper bounds per report metric, in file order (TargetKeys).
+	// Targets are upper bounds per report metric.
 	Targets map[string]float64 `toml:"targets"`
 }
 
@@ -308,19 +309,90 @@ type Tests struct {
 
 	// HostedWorkflows maps a workflow file to event -> stage.
 	HostedWorkflows map[string]map[string]string `toml:"hosted_workflows"`
-	// Areas maps a product area to a test-file regex, matched in file order.
+	// Areas maps a product area to a test-file regex, matched in file order
+	// (Config.TestAreas).
 	Areas map[string]string `toml:"areas"`
 	// StageDescriptions maps a stage to [title, description].
-	StageDescriptions map[string][]string `toml:"stage_descriptions"`
-	StageDetails      map[string]string   `toml:"stage_details"`
-	StageHighlights   map[string]string   `toml:"stage_highlights"`
-	WorkflowPurpose   map[string]string   `toml:"workflow_purpose"`
-	JobPurpose        map[string]string   `toml:"job_purpose"`
-	EventStages       map[string]string   `toml:"event_stages"`
-	WorkflowEvents    map[string][]string `toml:"workflow_events"`
-	// StageWorkflows maps a stage to the workflows that run in it: a
-	// string (substring match), an array, or a table (its keys).
-	StageWorkflows map[string]any `toml:"stage_workflows"`
+	StageDescriptions map[string]StageTitle `toml:"stage_descriptions"`
+	StageDetails      map[string]string     `toml:"stage_details"`
+	StageHighlights   map[string]string     `toml:"stage_highlights"`
+	WorkflowPurpose   map[string]string     `toml:"workflow_purpose"`
+	JobPurpose        map[string]string     `toml:"job_purpose"`
+	EventStages       map[string]string     `toml:"event_stages"`
+	WorkflowEvents    map[string][]string   `toml:"workflow_events"`
+	// StageWorkflows maps a stage to the workflows that run in it.
+	StageWorkflows map[string]WorkflowSelector `toml:"stage_workflows"`
+}
+
+// StageTitle is a [tests.stage_descriptions] entry, written as a
+// ["title", "description"] array.
+type StageTitle struct {
+	Title, Description string
+}
+
+// UnmarshalTOML implements toml.Unmarshaler.
+func (s *StageTitle) UnmarshalTOML(v any) error {
+	if list, ok := v.([]any); ok && len(list) == 2 {
+		title, ok1 := list[0].(string)
+		desc, ok2 := list[1].(string)
+		if ok1 && ok2 {
+			*s = StageTitle{title, desc}
+			return nil
+		}
+	}
+	return errors.New("tests.stage_descriptions entries must be [title, description] string pairs")
+}
+
+// WorkflowSelector names the workflow files of a stage in
+// [tests.stage_workflows]: a string that contains their names, an array of
+// names, or a table keyed by name.
+type WorkflowSelector struct {
+	Contains string   // a string value
+	Files    []string // an array's items or a table's keys
+}
+
+// UnmarshalTOML implements toml.Unmarshaler.
+func (w *WorkflowSelector) UnmarshalTOML(v any) error {
+	switch x := v.(type) {
+	case string:
+		*w = WorkflowSelector{Contains: x}
+		return nil
+	case []any:
+		files, ok := stringList(x)
+		if ok {
+			*w = WorkflowSelector{Files: files}
+			return nil
+		}
+	case map[string]any:
+		files := make([]string, 0, len(x))
+		for k := range x {
+			files = append(files, k)
+		}
+		sort.Strings(files)
+		*w = WorkflowSelector{Files: files}
+		return nil
+	}
+	return errors.New("tests.stage_workflows entries must be a string, an array of workflow names or a table")
+}
+
+// Selects reports whether the stage runs workflow file.
+func (w WorkflowSelector) Selects(file string) bool {
+	return slices.Contains(w.Files, file) || (w.Contains != "" && strings.Contains(w.Contains, file))
+}
+
+// Area is a [tests.areas] entry: a product area and its test-file regexp.
+type Area struct {
+	Name, Pattern string
+}
+
+// TestAreas lists tests.areas in file order.
+func (c *Config) TestAreas() []Area {
+	keys := Ordered(c, c.Tests.Areas, "tests", "areas")
+	out := make([]Area, len(keys))
+	for i, k := range keys {
+		out[i] = Area{k, c.Tests.Areas[k]}
+	}
+	return out
 }
 
 // Cleanup is [cleanup].
@@ -491,9 +563,6 @@ type file struct {
 	HostTables map[string]toml.Primitive `toml:"hosts"`
 }
 
-// Free-form tables whose nested keys are data, not settings.
-var freeForm = []string{"tests.stage_workflows"}
-
 // Parse decodes TOML text over the defaults and validates it.
 func Parse(text string) (*Config, error) {
 	c := Default()
@@ -525,9 +594,6 @@ func Parse(text string) (*Config, error) {
 	}
 	var unknown []string
 	for _, key := range md.Undecoded() {
-		if isFreeForm(key) {
-			continue
-		}
 		if len(key) >= 2 && key[0] == "certification" && strings.HasSuffix(key[1], "_args") {
 			if len(key) == 2 {
 				target := strings.TrimSuffix(key[1], "_args")
@@ -564,16 +630,6 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	return c, nil
-}
-
-func isFreeForm(key toml.Key) bool {
-	s := key.String()
-	for _, prefix := range freeForm {
-		if strings.HasPrefix(s, prefix+".") {
-			return true
-		}
-	}
-	return false
 }
 
 func stringList(v any) (Command, bool) {
@@ -715,6 +771,22 @@ func (c *Config) Validate() error {
 	}
 	if _, err := c.GeneratedPattern(); err != nil {
 		errs = append(errs, err)
+	}
+	patterns := []struct{ key, re string }{
+		{"tests.artifact_pattern", c.Tests.ArtifactPattern},
+		{"tests.test_file_pattern", c.Tests.TestFilePattern},
+		{"tests.release_branch_pattern", c.Tests.ReleaseBranchPattern},
+		{"tests.junit_class_pattern", c.Tests.JUnitClassPattern},
+		{"tests.junit_file_pattern", c.Tests.JUnitFilePattern},
+		{"efficiency.lease_agent_pattern", c.Efficiency.LeaseAgentPattern},
+	}
+	for _, a := range c.TestAreas() {
+		patterns = append(patterns, struct{ key, re string }{"tests.areas." + a.Name, a.Pattern})
+	}
+	for _, p := range patterns {
+		if _, err := regexp.Compile(p.re); err != nil {
+			errs = append(errs, fmt.Errorf("invalid %s pattern: %w", p.key, err))
+		}
 	}
 	if c.AzureBudget.Subscription != "" {
 		if _, err := c.AzureBudget.SubscriptionID(); err != nil {

@@ -276,14 +276,3 @@ func (p *Project) Prepare() {
 func (p *Project) GraphQL(selection string) string {
 	return "{repository(owner:" + JSONCompact(p.RepoOwner) + ",name:" + JSONCompact(p.RepoName) + "){" + selection + "}}"
 }
-
-// ---- adapters for code that still uses *Map ----
-
-// tableMap is a configured table as a *Map, keys in the given order.
-func tableMap[V any](m map[string]V, keys []string) *Map {
-	out := NewMap()
-	for _, k := range keys {
-		out.Set(k, m[k])
-	}
-	return out
-}

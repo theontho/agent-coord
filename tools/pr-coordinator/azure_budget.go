@@ -3,277 +3,218 @@ package main
 // Advisory estimate for subscriptions with a fixed monthly Azure credit.
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"math"
 	"path/filepath"
-	"strconv"
-	"strings"
+	"slices"
 	"time"
 )
 
-// azureBudgetSettings is the validated [azure_budget] table.
-type azureBudgetSettings struct {
-	Subscription string
-	Grant, Burn  float64
+func init() { registerCommand("azure-budget", azureBudgetMain) }
+
+// azureBudgetCache is DATA/azure-budget.json.
+type azureBudgetCache struct {
+	Subscription     string   `json:"subscription"`
+	MonthlyCreditUSD float64  `json:"monthly_credit_usd"`
+	RemainingUSD     *float64 `json:"remaining_usd"`
+	ResetDate        string   `json:"reset_date"`
+	FetchedAt        string   `json:"fetched_at"`
 }
 
-// azureBudgetSettingsOf returns nil when the table has no subscription
-// (config.Validate has checked the values).
-func azureBudgetSettingsOf(project *Project) *azureBudgetSettings {
-	a := project.Cfg.AzureBudget
-	if a.Subscription == "" {
-		return nil
-	}
-	sub, err := a.SubscriptionID()
-	if err != nil {
-		panic(ValueError(err.Error()))
-	}
-	return &azureBudgetSettings{sub, a.MonthlyCreditUSD, a.ExpectedBurnUSDPerDay}
+// azureBudgetValue is the advisory (status "disabled", "missing", "stale",
+// "unavailable" or "estimated", with the estimate's fields).
+type azureBudgetValue struct {
+	Status       string   `json:"status"`
+	RemainingUSD *float64 `json:"remaining_usd,omitempty"`
+	ResetDate    string   `json:"reset_date,omitempty"`
+	DaysToReset  int      `json:"days_to_reset,omitempty"`
+	FetchedAt    string   `json:"fetched_at,omitempty"`
+	UseItScore   float64  `json:"use_it_score,omitempty"`
 }
 
-// azureBudgetRequest is azure_request (patched by tests).
-var azureBudgetRequest = azureBudgetRequestImpl
+func azureBudgetPath(project *Project) string {
+	return filepath.Join(project.Data, "azure-budget.json")
+}
 
-func azureBudgetRequestImpl(subscription, endpoint string, body *Map) *Map {
+// azureBudgetRequest calls an Azure management endpoint (a POST when body
+// is not nil) and returns its JSON (replaced in tests).
+var azureBudgetRequest = func(ctx context.Context, subscription, endpoint string, body any) ([]byte, error) {
 	args := []string{
 		"az", "rest",
 		"--url", fmt.Sprintf("https://management.azure.com/subscriptions/%s/providers/%s", subscription, endpoint),
-		"--subscription", subscription,
-		"--output", "json",
-		"--only-show-errors",
+		"--subscription", subscription, "--output", "json", "--only-show-errors",
 	}
 	if body != nil {
-		args = append(args, "--method", "post", "--body", JSONCompact(body))
-	}
-	response := Run(args, RunOpts{Check: true, DevNull: true, Capture: true, Timeout: 30})
-	result, err := JSONLoadsString(response.Stdout)
-	if err != nil {
-		panic(err)
-	}
-	m, ok := result.(*Map)
-	if !ok {
-		panic(ValueError("Azure did not return a JSON object"))
-	}
-	return m
-}
-
-// azureBudgetDate is date.fromisoformat.
-func azureBudgetDate(value any) time.Time {
-	s, ok := value.(string)
-	if !ok {
-		panic(TypeError("fromisoformat: argument must be str"))
-	}
-	for _, layout := range []string{"2006-01-02", "20060102"} {
-		if t, err := time.Parse(layout, s); err == nil {
-			return t
+		raw, err := json.Marshal(body)
+		if err != nil {
+			return nil, err
 		}
+		args = append(args, "--method", "post", "--body", string(raw))
 	}
-	panic(ValueError("Invalid isoformat string: " + strconv.Quote(s)))
+	r, err := runCapture(ctx, args, 30*time.Second)
+	if err == nil {
+		err = checkExit(r)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errAzureRequest, err)
+	}
+	return []byte(r.Stdout), nil
 }
 
-func azureBudgetDay(t time.Time) time.Time {
+// errAzureRequest marks a failed az call.
+var errAzureRequest = errors.New("Azure request failed")
+
+func azureDate(s string) (time.Time, error) { return time.Parse(time.DateOnly, s) }
+
+func utcDay(t time.Time) time.Time {
 	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC)
 }
 
-// azNumLess is a < b for JSON numbers.
-func azNumLess(a, b any) bool {
-	fa, _ := AsFloat(a)
-	fb, _ := AsFloat(b)
-	return fa < fb
-}
-
-// azSub is a - b keeping int when both are ints.
-func azSub(a, b any) any {
-	if IsInt(a) && IsInt(b) {
-		ia, _ := AsInt(a)
-		ib, _ := AsInt(b)
-		return ia - ib
+// azureBudgetRefresh queries the current billing period's cost and caches
+// the remaining credit.
+func azureBudgetRefresh(ctx context.Context, project *Project, now time.Time) error {
+	a := project.Cfg.AzureBudget
+	if a.Subscription == "" {
+		return errors.New("configure [azure_budget] before refreshing")
 	}
-	fa, _ := AsFloat(a)
-	fb, _ := AsFloat(b)
-	return fa - fb
-}
-
-func azureBudgetRefresh(project *Project, config *azureBudgetSettings, now time.Time) {
-	subscription, grant := config.Subscription, config.Grant
-	periods := azureBudgetRequest(subscription, "Microsoft.Billing/billingPeriods?api-version=2018-03-01-preview&$top=2", nil)
+	subscription, err := a.SubscriptionID()
+	if err != nil {
+		return err
+	}
+	raw, err := azureBudgetRequest(ctx, subscription, "Microsoft.Billing/billingPeriods?api-version=2018-03-01-preview&$top=2", nil)
+	if err != nil {
+		return err
+	}
+	var periods struct {
+		Value []struct {
+			Properties struct {
+				Start string `json:"billingPeriodStartDate"`
+				End   string `json:"billingPeriodEndDate"`
+			} `json:"properties"`
+		} `json:"value"`
+	}
+	if err := json.Unmarshal(raw, &periods); err != nil {
+		return fmt.Errorf("billing periods: %w", err)
+	}
 	var start, end time.Time
 	found := false
-	today := azureBudgetDay(now)
-	for _, item := range IdxList(periods, "value") {
-		props := Idx(item, "properties")
-		start = azureBudgetDate(Idx(props, "billingPeriodStartDate"))
-		end = azureBudgetDate(Idx(props, "billingPeriodEndDate"))
+	today := utcDay(now)
+	for _, p := range periods.Value {
+		if start, err = azureDate(p.Properties.Start); err == nil {
+			end, err = azureDate(p.Properties.End)
+		}
+		if err != nil {
+			return fmt.Errorf("billing periods: %w", err)
+		}
 		if !start.After(today) && !today.After(end) {
 			found = true
 			break
 		}
 	}
 	if !found {
-		panic(ValueError("Azure did not report a billing period covering today"))
+		return errors.New("Azure did not report a billing period covering today")
 	}
-	result := IdxMap(azureBudgetRequest(subscription, "Microsoft.CostManagement/query?api-version=2023-03-01", NewMap(
-		"type", "ActualCost",
-		"timeframe", "Custom",
-		"timePeriod", NewMap("from", IsoFormat(start), "to", IsoFormat(now)),
-		"dataset", NewMap(
-			"granularity", "None",
-			"aggregation", NewMap("totalCost", NewMap("name", "PreTaxCost", "function", "Sum")),
-		),
-	)), "properties")
-	var columns []any
-	for _, column := range IdxList(result, "columns") {
-		columns = append(columns, Idx(column, "name"))
+	query := map[string]any{
+		"type": "ActualCost", "timeframe": "Custom",
+		"timePeriod": map[string]string{"from": IsoFormat(start), "to": IsoFormat(now)},
+		"dataset": map[string]any{
+			"granularity": "None",
+			"aggregation": map[string]any{"totalCost": map[string]string{"name": "PreTaxCost", "function": "Sum"}},
+		},
 	}
-	index := func(name string) int {
-		for i, c := range columns {
-			if c == name {
-				return i
-			}
-		}
-		panic(ValueError(strconv.Quote(name) + " is not in list"))
+	if raw, err = azureBudgetRequest(ctx, subscription, "Microsoft.CostManagement/query?api-version=2023-03-01", query); err != nil {
+		return err
 	}
-	rows := IdxList(result, "rows")
-	if len(rows) != 1 || Idx(rows[0], index("Currency")) != "USD" {
-		panic(ValueError("Azure did not report one current-period USD cost total"))
+	var result struct {
+		Properties struct {
+			Columns []struct{ Name string } `json:"columns"`
+			Rows    [][]json.RawMessage     `json:"rows"`
+		} `json:"properties"`
 	}
-	cost := Idx(rows[0], index("PreTaxCost"))
-	if f, ok := AsFloat(cost); !IsNumber(cost) || !ok || math.IsInf(f, 0) || math.IsNaN(f) {
-		panic(ValueError("Azure returned an invalid period cost"))
+	if err := json.Unmarshal(raw, &result); err != nil {
+		return fmt.Errorf("cost query: %w", err)
+	}
+	column := func(name string) int {
+		return slices.IndexFunc(result.Properties.Columns, func(c struct{ Name string }) bool { return c.Name == name })
+	}
+	currencyAt, costAt := column("Currency"), column("PreTaxCost")
+	rows := result.Properties.Rows
+	var currency string
+	var cost float64
+	if currencyAt < 0 || costAt < 0 || len(rows) != 1 || max(currencyAt, costAt) >= len(rows[0]) ||
+		json.Unmarshal(rows[0][currencyAt], &currency) != nil || currency != "USD" {
+		return errors.New("Azure did not report one current-period USD cost total")
+	}
+	if json.Unmarshal(rows[0][costAt], &cost) != nil || math.IsInf(cost, 0) || math.IsNaN(cost) {
+		return errors.New("Azure returned an invalid period cost")
 	}
 	// The billing period end is inclusive.
-	var remaining any = azSub(grant, cost)
-	if !azNumLess(0, remaining) {
-		remaining = 0
-	}
-	if !azNumLess(remaining, grant) {
-		remaining = grant
-	}
-	if f, isFloat := remaining.(float64); isFloat {
-		remaining = roundTo(f, 2)
-	}
-	snapshot := NewMap(
-		"subscription", subscription,
-		"monthly_credit_usd", grant,
-		"remaining_usd", remaining,
-		"reset_date", end.AddDate(0, 0, 1).Format("2006-01-02"),
-		"fetched_at", IsoFormat(now),
-	)
-	Save(filepath.Join(project.Data, "azure-budget.json"), snapshot)
+	remaining := roundTo(min(max(a.MonthlyCreditUSD-cost, 0), a.MonthlyCreditUSD), 2)
+	return saveJSON(azureBudgetPath(project), azureBudgetCache{
+		Subscription: subscription, MonthlyCreditUSD: a.MonthlyCreditUSD, RemainingUSD: &remaining,
+		ResetDate: end.AddDate(0, 0, 1).Format(time.DateOnly), FetchedAt: IsoFormat(now),
+	})
 }
 
-// azureBudgetNow is datetime.now(UTC) (patched by tests).
-var azureBudgetNow = func() time.Time { return app.Clock.Now().UTC() }
-
-// azureBudgetStatus is status(project, now=now); a zero now means the
-// current time.
-func azureBudgetStatus(project *Project, now time.Time) *Map {
-	if now.IsZero() {
-		now = azureBudgetNow()
+// azureBudgetStatus is the advisory from the cached snapshot at now.
+func azureBudgetStatus(project *Project, now time.Time) azureBudgetValue {
+	a := project.Cfg.AzureBudget
+	if a.Subscription == "" {
+		return azureBudgetValue{Status: "disabled"}
 	}
-	var out *Map
-	var remaining any
-	var days int
-	var snapshot *Map
-	var burn any
-	err := Try(func() {
-		config := azureBudgetSettingsOf(project)
-		if config == nil {
-			out = NewMap("status", "disabled")
-			return
-		}
-		burn = config.Burn
-		loaded := Load(filepath.Join(project.Data, "azure-budget.json"), NewMap())
-		s, ok := loaded.(*Map)
-		if !ok {
-			panic(&PyErr{Type: "AttributeError", Msg: "'" + typeName(loaded) + "' object has no attribute 'get'"})
-		}
-		snapshot = s
-		if !JSONEqual(s.Get("subscription"), config.Subscription) || !JSONEqual(s.Get("monthly_credit_usd"), config.Grant) {
-			out = NewMap("status", "missing")
-			return
-		}
-		fetched, isStr := Idx(s, "fetched_at").(string)
-		if !isStr {
-			panic(TypeError("fromisoformat: argument must be str"))
-		}
-		t, naive, ok := ParseISO(fetched)
-		if !ok {
-			panic(ValueError("Invalid isoformat string: " + strconv.Quote(fetched)))
-		}
-		if naive {
-			panic(TypeError("can't subtract offset-naive and offset-aware datetimes"))
-		}
-		age := now.Sub(t)
-		days = int(azureBudgetDate(Idx(s, "reset_date")).Sub(azureBudgetDay(now)).Hours() / 24)
-		remaining = Idx(s, "remaining_usd")
-		if !IsNumber(remaining) || azNumLess(remaining, 0) || azNumLess(config.Grant, remaining) {
-			out = NewMap("status", "missing")
-			return
-		}
-		if age < 0 || age > 24*time.Hour || days <= 0 {
-			out = NewMap("status", "stale")
-		}
-	}, "AttributeError", "KeyError", "TypeError", "ValueError")
+	subscription, err := a.SubscriptionID()
 	if err != nil {
-		return NewMap("status", "unavailable")
+		return azureBudgetValue{Status: "unavailable"}
 	}
-	if out != nil {
-		return out
-	}
-	r, _ := AsFloat(remaining)
-	b, _ := AsFloat(burn)
-	return NewMap(
-		"status", "estimated",
-		"remaining_usd", remaining,
-		"reset_date", snapshot.Get("reset_date"),
-		"days_to_reset", days,
-		"fetched_at", snapshot.Get("fetched_at"),
-		"use_it_score", r/float64(days)/b,
-	)
-}
-
-// azureBudgetMoney is f"{x:,.2f}".
-func azureBudgetMoney(v any) string {
-	f, _ := AsFloat(v)
-	s := FormatFloat(f, 2)
-	neg := strings.HasPrefix(s, "-")
-	s = strings.TrimPrefix(s, "-")
-	whole, frac, _ := strings.Cut(s, ".")
-	var b strings.Builder
-	for i, c := range whole {
-		if i > 0 && (len(whole)-i)%3 == 0 {
-			b.WriteByte(',')
+	var s azureBudgetCache
+	if err := readJSON(azureBudgetPath(project), &s); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return azureBudgetValue{Status: "missing"}
 		}
-		b.WriteRune(c)
+		return azureBudgetValue{Status: "unavailable"}
 	}
-	out := b.String() + "." + frac
-	if neg {
-		out = "-" + out
+	if s.Subscription != subscription || s.MonthlyCreditUSD != a.MonthlyCreditUSD {
+		return azureBudgetValue{Status: "missing"}
 	}
-	return out
+	fetched, naive, ok := ParseISO(s.FetchedAt)
+	reset, err := azureDate(s.ResetDate)
+	if !ok || naive || err != nil {
+		return azureBudgetValue{Status: "unavailable"}
+	}
+	days := int(reset.Sub(utcDay(now)).Hours() / 24)
+	if s.RemainingUSD == nil || *s.RemainingUSD < 0 || *s.RemainingUSD > a.MonthlyCreditUSD {
+		return azureBudgetValue{Status: "missing"}
+	}
+	if age := now.Sub(fetched); age < 0 || age > 24*time.Hour || days <= 0 {
+		return azureBudgetValue{Status: "stale"}
+	}
+	return azureBudgetValue{
+		Status: "estimated", RemainingUSD: s.RemainingUSD, ResetDate: s.ResetDate, DaysToReset: days,
+		FetchedAt: s.FetchedAt, UseItScore: *s.RemainingUSD / float64(days) / a.ExpectedBurnUSDPerDay,
+	}
 }
 
-func azureBudgetSummary(value *Map) string {
-	if Idx(value, "status") != "estimated" {
-		return "Azure credit estimate: " + Str(Idx(value, "status"))
+// summary is the advisory as one line.
+func (v azureBudgetValue) summary() string {
+	if v.Status != "estimated" {
+		return "Azure credit estimate: " + v.Status
 	}
-	days := Idx(value, "days_to_reset")
 	unit := "days"
-	if JSONEqual(days, 1) {
+	if v.DaysToReset == 1 {
 		unit = "day"
 	}
-	score, _ := AsFloat(Idx(value, "use_it_score"))
-	return fmt.Sprintf("Azure: estimated $%s credit left, resets in %s %s (use-it score %s×)",
-		azureBudgetMoney(Idx(value, "remaining_usd")), Str(days), unit, FormatFloat(score, 2))
+	return fmt.Sprintf("Azure: estimated $%s credit left, resets in %d %s (use-it score %s×)",
+		groupedDecimal(*v.RemainingUSD, 2), v.DaysToReset, unit, FormatFloat(v.UseItScore, 2))
 }
 
+// azureBudgetSuggestion suggests using credit that would otherwise lapse.
 func azureBudgetSuggestion(project *Project, now time.Time) string {
-	value := azureBudgetStatus(project, now)
-	if value.Get("status") == "estimated" {
-		if score, _ := AsFloat(value.Get("use_it_score")); score >= 1 {
-			return azureBudgetSummary(value) + " — consider approved short cloud work (prefer Spot; verify cleanup)."
-		}
+	if v := azureBudgetStatus(project, now); v.Status == "estimated" && v.UseItScore >= 1 {
+		return v.summary() + " — consider approved short cloud work (prefer Spot; verify cleanup)."
 	}
 	return ""
 }
@@ -285,38 +226,31 @@ func azureBudgetMain(args []string) int {
 	if _, err := cl.Parse(args); err != nil {
 		return cl.Fail(err)
 	}
-	now := azureBudgetNow()
+	now := app.Clock.Now().UTC()
 	if *refresh {
-		var code int
-		err := Try(func() {
-			config := azureBudgetSettingsOf(P)
-			if config == nil {
-				panic(ValueError("configure [azure_budget] before refreshing"))
+		ctx, stop := signalContext()
+		defer stop()
+		if err := azureBudgetRefresh(ctx, P, now); err != nil {
+			if ctx.Err() != nil {
+				return 130
 			}
-			azureBudgetRefresh(P, config, now)
-		}, "CalledProcessError", "TimeoutExpired", "OSError", "KeyError", "IndexError", "TypeError", "ValueError")
-		if err != nil {
-			if err.IsA("CalledProcessError") || err.IsA("TimeoutExpired") {
+			if errors.Is(err, errAzureRequest) {
 				fmt.Fprintln(app.Stderr, "azure-budget: Azure request failed; check az login, billing access and offer support; cache unchanged")
 			} else {
-				fmt.Fprintf(app.Stderr, "azure-budget: refresh failed; cache unchanged: %s\n", err.Msg)
+				fmt.Fprintf(app.Stderr, "azure-budget: refresh failed; cache unchanged: %v\n", err)
 			}
-			code = 1
-		}
-		if code != 0 {
-			return code
+			return 1
 		}
 	}
 	value := azureBudgetStatus(P, now)
 	if *asJSON {
-		fmt.Fprintln(app.Stdout, JSONCompact(value))
+		raw, _ := json.Marshal(value)
+		fmt.Fprintln(app.Stdout, string(raw))
 	} else {
-		fmt.Fprintln(app.Stdout, azureBudgetSummary(value))
+		fmt.Fprintln(app.Stdout, value.summary())
 	}
 	return 0
 }
-
-func init() { registerCommand("azure-budget", azureBudgetMain) }
 
 // Data files this area writes (migrated by migrate-data).
 var _ = ownDataFiles("azure-budget.json")

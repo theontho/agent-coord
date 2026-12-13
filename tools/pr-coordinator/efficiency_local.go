@@ -1,156 +1,144 @@
 package main
 
-// Read local efficiency evidence without uploading session or log contents
-//. The Copilot session index is read with the sqlite3
-// command-line tool (read-only, JSON output); a missing tool or any sqlite3
-// failure is treated like Python's sqlite3.Error.
+// Read local efficiency evidence without uploading session or log
+// contents. The Copilot session index is read with the sqlite3
+// command-line tool (read-only, JSON output).
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
-// efficiencyLocalJSONLines decodes JSON lines (with their line endings). A
-// final line without a newline that fails to decode is ignored: it may be
-// in the middle of being appended.
-func efficiencyLocalJSONLines(lines []string) []any {
-	out := []any{}
-	for _, line := range lines {
-		v, err := JSONLoadsString(line)
-		if err != nil {
-			if strings.HasSuffix(line, "\n") {
-				panic(err)
-			}
+// jsonLines decodes JSON lines. A final line without a newline that fails
+// to decode is ignored: it may be in the middle of being appended.
+func jsonLines[T any](text string) ([]T, error) {
+	var out []T
+	for len(text) > 0 {
+		line, rest, complete := strings.Cut(text, "\n")
+		text = rest
+		if strings.TrimSpace(line) == "" {
 			continue
+		}
+		var v T
+		if err := json.Unmarshal([]byte(line), &v); err != nil {
+			if complete {
+				return nil, err
+			}
+			break
 		}
 		out = append(out, v)
 	}
-	return out
+	return out, nil
 }
 
-// evidenceFileLines reads a text file as Python's text-mode iteration does
-// (universal newlines, each line keeping its "\n"). replace decodes
-// invalid UTF-8 as U+FFFD; otherwise it raises UnicodeDecodeError.
-func evidenceFileLines(path string, replace bool) []string {
+// readText reads a text file with universal newlines; replace decodes
+// invalid UTF-8 as U+FFFD, otherwise it is an error.
+func readText(path string, replace bool) (string, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		panic(FromOSError(err, path))
+		return "", err
 	}
 	text := string(data)
 	if !utf8.ValidString(text) {
 		if !replace {
-			panic(&PyErr{Type: "UnicodeDecodeError", Msg: "'utf-8' codec can't decode bytes in " + strconv.Quote(path)})
+			return "", fmt.Errorf("%s: not UTF-8 text", path)
 		}
 		text = strings.ToValidUTF8(text, "�")
 	}
-	lines := strings.SplitAfter(evidenceUniversalNewlines(text), "\n")
-	if n := len(lines); n > 0 && lines[n-1] == "" {
-		lines = lines[:n-1]
-	}
-	return lines
+	return strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", "\n"), "\r", "\n"), nil
 }
 
-// evidenceSplitLinesKeep is str.splitlines(keepends=True).
-func evidenceSplitLinesKeep(s string) []string {
-	var out []string
-	rs := []rune(s)
-	start := 0
-	for i := 0; i < len(rs); i++ {
-		switch rs[i] {
-		case '\n', '\v', '\f', '\x1c', '\x1d', '\x1e', '\u0085', ' ', ' ':
-			out = append(out, string(rs[start:i+1]))
-			start = i + 1
-		case '\r':
-			if i+1 < len(rs) && rs[i+1] == '\n' {
-				i++
-			}
-			out = append(out, string(rs[start:i+1]))
-			start = i + 1
-		}
-	}
-	if start < len(rs) {
-		out = append(out, string(rs[start:]))
-	}
-	return out
-}
+var (
+	certLogRe  = regexp.MustCompile(`\Acert-(\d+)-.+-([0-9a-f]{7,40})\.log\z`)
+	certExitRe = regexp.MustCompile(`\AEXIT (\d+)\s*\z`)
+)
 
-// efficiencyLocalCertification counts certification attempts and busy
-// refusals in cert-*.log files ending in [lo, hi), and returns each PR's
-// certified (sha, start, end) spans and the count of legacy undated exits.
-func efficiencyLocalCertification(logdir string, lo, hi float64, markers []string) (map[int][]efficiencyCert, *Map, int) {
+// certificationEvidence counts certification attempts and busy refusals in
+// cert-*.log files ending in [lo, hi), and returns each PR's certified
+// (sha, start, end) spans and the number of legacy undated exits.
+func certificationEvidence(logdir string, lo, hi float64, markers []string) (map[int][]efficiencyCert, metricValues, int, error) {
 	byPR := map[int][]efficiencyCert{}
-	busy, legacy, count := 0, 0, 0
-	for _, path := range evidenceGlob(logdir, "cert-*.log") {
-		m := evidenceFull(`cert-(\d+)-.+-([0-9a-f]{7,40})\.log`, filepath.Base(path))
+	busy, legacy, attempts := 0, 0, 0
+	paths, err := globPaths(logdir, "cert-*.log")
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	for _, path := range paths {
+		m := certLogRe.FindStringSubmatch(filepath.Base(path))
 		if m == nil {
 			continue
 		}
 		fi, err := os.Stat(path)
 		if err != nil {
-			panic(FromOSError(err, path))
+			return nil, nil, 0, err
 		}
-		mtime := evidenceMtime(fi)
+		mtime := float64(fi.ModTime().UnixNano()) / 1e9
 		if mtime < lo {
 			continue
 		}
-		pr := parseInt(m[1])
-		refused := false
+		pr, _ := strconv.Atoi(m[1])
+		text, err := readText(path, true)
+		if err != nil {
+			return nil, nil, 0, err
+		}
+		refused, legacyAt := false, -1.0
 		var undated []bool
-		var legacyAt *float64
 		ended, start := 0.0, 0.0
-		for _, line := range evidenceFileLines(path, true) {
-			switch {
-			case strings.HasPrefix(line, "CERT START "):
-				started := strings.Fields(strings.TrimPrefix(line, "CERT START "))
-				if len(started) == 0 {
-					panic(&PyErr{Type: "IndexError", Msg: "list index out of range"})
+		for _, line := range strings.SplitAfter(text, "\n") {
+			if rest, ok := strings.CutPrefix(line, "CERT START "); ok {
+				fields := strings.Fields(rest)
+				if len(fields) == 0 {
+					return nil, nil, 0, fmt.Errorf("%s: CERT START without a time", path)
 				}
-				start = efficiencyGithubStamp(started[0])
-				if legacyAt == nil && len(started) == 2 {
-					v := parseFloat(started[1])
-					legacyAt = &v
+				if start, err = parseStamp(fields[0]); err != nil {
+					return nil, nil, 0, fmt.Errorf("%s: %w", path, err)
 				}
-			case strings.HasPrefix(line, "CERT END "):
-				ended = efficiencyGithubStamp(strings.TrimSpace(strings.TrimPrefix(line, "CERT END ")))
-			default:
-				if code := evidenceFull(`EXIT (\d+)\s*`, line); code != nil {
-					refusal := parseInt(code[1]) != 0 && refused
-					if ended == 0 {
-						undated = append(undated, refusal)
-					} else if lo <= ended && ended < hi {
-						count++
-						if refusal {
-							busy++
-						} else {
-							s := start
-							if s == 0 {
-								s = ended
-							}
-							byPR[pr] = append(byPR[pr], efficiencyCert{m[2], s, ended})
+				if legacyAt < 0 && len(fields) == 2 {
+					if legacyAt, err = strconv.ParseFloat(fields[1], 64); err != nil {
+						return nil, nil, 0, fmt.Errorf("%s: %w", path, err)
+					}
+				}
+			} else if rest, ok := strings.CutPrefix(line, "CERT END "); ok {
+				if ended, err = parseStamp(strings.TrimSpace(rest)); err != nil {
+					return nil, nil, 0, fmt.Errorf("%s: %w", path, err)
+				}
+			} else if code := certExitRe.FindStringSubmatch(line); code != nil {
+				refusal := strings.TrimLeft(code[1], "0") != "" && refused
+				if ended == 0 {
+					undated = append(undated, refusal)
+				} else if lo <= ended && ended < hi {
+					attempts++
+					if refusal {
+						busy++
+					} else {
+						s := start
+						if s == 0 {
+							s = ended
 						}
-					}
-					refused = false
-					ended, start = 0, 0
-					continue
-				}
-				for _, marker := range markers {
-					if strings.Contains(line, marker) {
-						refused = true
+						byPR[pr] = append(byPR[pr], efficiencyCert{m[2], s, ended})
 					}
 				}
+				refused, ended, start = false, 0, 0
+			} else if slices.ContainsFunc(markers, func(marker string) bool { return strings.Contains(line, marker) }) {
+				refused = true
 			}
 		}
 		at := mtime
-		if legacyAt != nil {
-			at = *legacyAt
+		if legacyAt >= 0 {
+			at = legacyAt
 		}
 		if lo <= at && at < hi {
-			count += len(undated)
+			attempts += len(undated)
 			legacy += len(undated)
 			for _, refusal := range undated {
 				if refusal {
@@ -161,192 +149,220 @@ func efficiencyLocalCertification(logdir string, lo, hi float64, markers []strin
 			}
 		}
 	}
-	return byPR, NewMap("cert_busy_refusals", busy, "cert_attempts", count), legacy
+	return byPR, metricValues{"cert_busy_refusals": num(float64(busy)), "cert_attempts": num(float64(attempts))}, legacy, nil
 }
 
-// efficiencyLocalQueueMetrics sums lease queue waits for matching agents.
-func efficiencyLocalQueueMetrics(sources [][]any, identity *regexp.Regexp, lo, hi float64) *Map {
-	counts := NewMap("started", 0.0, "cancelled", 0.0)
+// leaseEvent is a line of agent-coord's lease history.
+type leaseEvent struct {
+	Event string          `json:"event"`
+	Agent string          `json:"agent"`
+	Time  float64         `json:"time"`
+	ID    json.RawMessage `json:"id"`
+	Wait  float64         `json:"wait"`
+}
+
+// leaseQueueMetrics sums lease queue waits of matching agents.
+func leaseQueueMetrics(sources [][]leaseEvent, identity *regexp.Regexp, lo, hi float64) metricValues {
+	hours := map[string]float64{"started": 0, "cancelled": 0}
 	for _, rows := range sources {
-		seen := map[string]bool{}
-		for _, r := range rows {
-			row := evidenceAsMap(r)
-			event := Idx(row, "event")
-			es, isStr := event.(string)
-			if !isStr || !counts.Has(es) || !efficiencyLocalFullMatch(identity, evidenceStr(row.GetOr("agent", ""))) {
+		type key struct {
+			id, event string
+			time      float64
+		}
+		seen := map[key]bool{}
+		for _, row := range rows {
+			if _, ok := hours[row.Event]; !ok || !identity.MatchString(row.Agent) || row.Time < lo || row.Time >= hi {
 				continue
 			}
-			t := Idx(row, "time")
-			if !(evidenceCompare(lo, t) <= 0 && evidenceCompare(t, hi) < 0) {
-				continue
-			}
-			key := evidenceTuple(Idx(row, "id"), t, event)
-			if !seen[key] {
-				counts.Set(es, evidenceFloat(counts.Get(es))+evidenceDiv(row.GetOr("wait", 0), 3600))
-				seen[key] = true
+			if k := (key{string(row.ID), row.Event, row.Time}); !seen[k] {
+				seen[k] = true
+				hours[row.Event] += row.Wait / 3600
 			}
 		}
 	}
-	out := NewMap("lease_queue_hours", evidenceSum(counts.Values()))
-	for _, k := range counts.Keys() {
-		out.Set("lease_queue_hours_"+k, counts.Get(k))
+	return metricValues{
+		"lease_queue_hours":           num(hours["started"] + hours["cancelled"]),
+		"lease_queue_hours_started":   num(hours["started"]),
+		"lease_queue_hours_cancelled": num(hours["cancelled"]),
 	}
-	return out
 }
 
-func efficiencyLocalFullMatch(re *regexp.Regexp, s string) bool {
-	return evidenceFull(re.String(), s) != nil
-}
-
-// efficiencyLocalRunner is patchable (agent-coord history).
-var efficiencyLocalRunner = Run
-
-// efficiencyLocalNow is patchable (time.time()).
-var efficiencyLocalNow = UnixNow
-
-// efficiencyLocalLeases reads lease queue history from agent-coord and any
+// leaseEvidence reads lease queue history from agent-coord and any
 // configured exports.
-func efficiencyLocalLeases(project *Project, lo, hi float64) (*Map, []string) {
-	names := map[string]bool{project.Name: true, filepath.Base(project.Checkout): true}
-	var escaped []string
-	for n := range names {
-		escaped = append(escaped, regexp.QuoteMeta(n))
-	}
-	sort.Strings(escaped)
+func leaseEvidence(ctx context.Context, project *Project, lo, hi float64) (metricValues, []string, error) {
 	pattern := project.Cfg.Efficiency.LeaseAgentPattern
 	if pattern == "" {
-		pattern = strings.Join(escaped, "|")
+		names := []string{regexp.QuoteMeta(project.Name), regexp.QuoteMeta(filepath.Base(project.Checkout))}
+		pattern = strings.Join(slices.Compact(slices.Sorted(slices.Values(names))), "|")
 	}
-	identity := evidenceRegex(pattern)
+	identity, err := fullPattern(pattern)
+	if err != nil {
+		return nil, nil, fmt.Errorf("efficiency.lease_agent_pattern: %w", err)
+	}
 	extra := project.Cfg.Efficiency.LeaseHistoryFiles
-	var sources [][]any
+	var sources [][]leaseEvent
 	var notes []string
-	exc := Try(func() {
-		seconds := int(efficiencyLocalNow()-lo) + 2
-		if seconds < 1 {
-			seconds = 1
-		}
-		raw := efficiencyLocalRunner([]string{"agent-coord", "history", "--since", strconv.Itoa(seconds) + "s", "--json"},
-			RunOpts{Check: true, Capture: true, Timeout: 90}).Stdout
-		sources = append(sources, efficiencyLocalJSONLines(evidenceSplitLinesKeep(raw)))
-	}, "OSError", "ValueError", "SubprocessError")
-	if exc != nil {
+	since := max(1, int(UnixNow()-lo)+2)
+	r, err := runCapture(ctx, []string{"agent-coord", "history", "--since", strconv.Itoa(since) + "s", "--json"}, 90*time.Second)
+	if err == nil {
+		err = checkExit(r)
+	}
+	var rows []leaseEvent
+	if err == nil {
+		rows, err = jsonLines[leaseEvent](r.Stdout)
+	}
+	if ctx.Err() != nil {
+		return nil, nil, ctx.Err()
+	}
+	if err != nil {
 		notes = append(notes, "Local agent-coord history unavailable.")
+	} else {
+		sources = append(sources, rows)
 	}
 	for i, path := range extra {
-		if Try(func() {
-			sources = append(sources, efficiencyLocalJSONLines(evidenceFileLines(expandUser(path), false)))
-		}, "OSError", "ValueError") != nil {
-			notes = append(notes, "Configured lease history export "+strconv.Itoa(i+1)+" unavailable.")
+		text, err := readText(expandUser(path), false)
+		if err == nil {
+			rows, err = jsonLines[leaseEvent](text)
 		}
+		if err != nil {
+			notes = append(notes, fmt.Sprintf("Configured lease history export %d unavailable.", i+1))
+			continue
+		}
+		sources = append(sources, rows)
 	}
-	notes = append(notes, "Lease histories read: "+strconv.Itoa(len(sources))+"/"+strconv.Itoa(1+len(extra))+"; retained, matching agent names only.")
+	notes = append(notes, fmt.Sprintf("Lease histories read: %d/%d; retained, matching agent names only.", len(sources), 1+len(extra)))
 	if len(sources) == 0 {
-		return NewMap(), notes
+		return metricValues{}, notes, nil
 	}
-	return efficiencyLocalQueueMetrics(sources, identity, lo, hi), notes
+	return leaseQueueMetrics(sources, identity, lo, hi), notes, nil
 }
 
-// efficiencyLocalPollKind classifies model-attached waiting tool calls.
-func efficiencyLocalPollKind(tool string, args *Map) any {
-	if tool == "read_bash" || (tool == "read_agent" && Truthy(args.Get("wait"))) {
+var pollCommands = []struct {
+	kind string
+	re   *regexp.Regexp
+}{
+	{"bash.sleep", regexp.MustCompile(`\bsleep\s+[\d.]`)},
+	{"bash.gh_watch", regexp.MustCompile(`\bgh\s+(?:run\s+watch|pr\s+checks\b[^\n]*--watch)`)},
+	{"bash.pr_coord_events", regexp.MustCompile(`\bpr-coord\s+[^\n;|]*\bevents\b`)},
+}
+
+// toolArguments are the tool call arguments the session metrics read.
+type toolArguments struct {
+	Wait          looseInt `json:"wait"`
+	Mode, Command string
+}
+
+// pollKind classifies a model-attached waiting tool call ("" for none).
+func pollKind(tool string, args toolArguments) string {
+	if tool == "read_bash" || (tool == "read_agent" && args.Wait.N != 0) {
 		return tool
 	}
-	if tool != "bash" || JSONEqual(args.Get("mode"), "async") {
-		return nil
+	if tool != "bash" || args.Mode == "async" {
+		return ""
 	}
-	command := evidenceStr(args.GetOr("command", ""))
-	for _, p := range [][2]string{
-		{"bash.sleep", `\bsleep\s+[\d.]`},
-		{"bash.gh_watch", `\bgh\s+(?:run\s+watch|pr\s+checks\b[^\n]*--watch)`},
-		{"bash.pr_coord_events", `\bpr-coord\s+[^\n;|]*\bevents\b`},
-	} {
-		if evidenceSearch(p[1], command) != nil {
-			return p[0]
+	for _, p := range pollCommands {
+		if p.re.MatchString(args.Command) {
+			return p.kind
 		}
 	}
-	return nil
+	return ""
 }
 
-// efficiencyLocalSession is one session event file.
+// sessionEvent is a line of a Copilot session's events.jsonl.
+type sessionEvent struct {
+	Type      string `json:"type"`
+	Timestamp string `json:"timestamp"`
+	Data      struct {
+		ToolName     string            `json:"toolName"`
+		ToolCallID   string            `json:"toolCallId"`
+		Arguments    *toolArguments    `json:"arguments"`
+		ToolRequests []json.RawMessage `json:"toolRequests"`
+		Kind         json.RawMessage   `json:"kind"` // a string or {"type": ...}
+		Source       *string           `json:"source"`
+		AgentTaskID  string            `json:"agentTaskId"`
+	} `json:"data"`
+}
+
+// notificationKind is the event's kind (or its kind's type).
+func (e *sessionEvent) notificationKind() string {
+	var kind string
+	if json.Unmarshal(e.Data.Kind, &kind) != nil {
+		var obj struct{ Type string }
+		_ = json.Unmarshal(e.Data.Kind, &obj)
+		kind = obj.Type
+	}
+	return kind
+}
+
+// efficiencyLocalSession is one session's event file.
 type efficiencyLocalSession struct {
 	ID, Path string
 }
 
-// efficiencyLocalSessionMetrics measures polling, blocking questions and
-// supervisor idle gaps from Copilot session events.
-func efficiencyLocalSessionMetrics(paths []efficiencyLocalSession, supervisors map[string]bool, lo, hi, idleSeconds float64) *Map {
-	metrics := NewMap("blocking_question_hours", 0.0, "polling_hours", 0.0)
+var sessionEventKinds = map[string]bool{"tool.execution_start": true, "tool.execution_complete": true, "assistant.message": true,
+	"assistant.turn_start": true, "user.message": true, "system.notification": true}
+
+// sessionMetrics measures polling, blocking questions and supervisor idle
+// gaps from Copilot session events.
+func sessionMetrics(sessions []efficiencyLocalSession, supervisors map[string]bool, lo, hi, idleSeconds float64) (metricValues, error) {
+	hours := map[string]float64{"blocking_question_hours": 0, "polling_hours": 0}
 	for _, tool := range []string{"read_bash", "read_agent", "bash.sleep", "bash.gh_watch", "bash.pr_coord_events"} {
-		metrics.Set("polling_hours."+tool, 0.0)
+		hours["polling_hours."+tool] = 0
 	}
 	if len(supervisors) > 0 {
 		for _, who := range []string{"owner", "notification"} {
-			metrics.Set("supervisor_idle_hours_"+who, 0.0)
-			metrics.Set("supervisor_idle_gaps_"+who, 0)
+			hours["supervisor_idle_hours_"+who], hours["supervisor_idle_gaps_"+who] = 0, 0
 		}
 	}
-	addF := func(k string, v float64) { metrics.Set(k, evidenceFloat(metrics.GetOr(k, 0.0))+v) }
-	hours := func(start, end float64) float64 {
-		if end > hi {
-			end = hi
+	span := func(start, end float64) float64 { return max(min(end, hi)-max(start, lo), 0) / 3600 }
+	for _, s := range sessions {
+		text, err := readText(s.Path, false)
+		if err != nil {
+			return nil, err
 		}
-		if start < lo {
-			start = lo
+		events, err := jsonLines[sessionEvent](text)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", s.Path, err)
 		}
-		d := end - start
-		if d < 0 {
-			return 0
-		}
-		return d / 3600
-	}
-	kinds := map[string]bool{"tool.execution_start": true, "tool.execution_complete": true, "assistant.message": true,
-		"assistant.turn_start": true, "user.message": true, "system.notification": true}
-	for _, s := range paths {
-		type activeCall struct {
+		type call struct {
 			at       float64
 			category string
 		}
-		active := map[string]activeCall{}
-		final := 0.0
-		var resumeAt float64
-		var resumeWho string
-		hasResume := false
+		active := map[string]call{}
+		final, resumeAt, resumeWho := 0.0, 0.0, ""
 		supervisor := supervisors[s.ID]
-		for _, e := range efficiencyLocalJSONLines(evidenceFileLines(s.Path, false)) {
-			event := evidenceAsMap(e)
-			kind, _ := Idx(event, "type").(string)
-			if !kinds[kind] {
+		for i := range events {
+			e := &events[i]
+			if !sessionEventKinds[e.Type] {
 				continue
 			}
-			at := efficiencyGithubStamp(Idx(event, "timestamp"))
-			data := evidenceAsMap(event.GetOr("data", NewMap()))
-			switch kind {
+			at, err := parseStamp(e.Timestamp)
+			if err != nil {
+				return nil, fmt.Errorf("%s: %w", s.Path, err)
+			}
+			switch e.Type {
 			case "tool.execution_start":
-				tool := strings.TrimPrefix(IdxStr(data, "toolName"), "functions.")
-				args := data.Get("arguments")
-				if !Truthy(args) {
-					args = NewMap()
+				tool := strings.TrimPrefix(e.Data.ToolName, "functions.")
+				category := "question"
+				if tool != "ask_user" {
+					var args toolArguments
+					if e.Data.Arguments != nil {
+						args = *e.Data.Arguments
+					}
+					category = pollKind(tool, args)
 				}
-				var category any
-				if tool == "ask_user" {
-					category = "question"
-				} else {
-					category = efficiencyLocalPollKind(tool, evidenceAsMap(args))
-				}
-				if category != nil {
-					active[evidenceHashKey(Idx(data, "toolCallId"))] = activeCall{at, category.(string)}
+				if category != "" {
+					active[e.Data.ToolCallID] = call{at, category}
 				}
 			case "tool.execution_complete":
-				k := evidenceHashKey(Idx(data, "toolCallId"))
-				if item, ok := active[k]; ok {
-					delete(active, k)
-					duration := hours(item.at, at)
-					if item.category == "question" {
-						addF("blocking_question_hours", duration)
-					} else if duration != 0 {
-						addF("polling_hours", duration)
-						addF("polling_hours."+item.category, duration)
+				if c, ok := active[e.Data.ToolCallID]; ok {
+					delete(active, e.Data.ToolCallID)
+					d := span(c.at, at)
+					if c.category == "question" {
+						hours["blocking_question_hours"] += d
+					} else if d != 0 {
+						hours["polling_hours"] += d
+						hours["polling_hours."+c.category] += d
 					}
 				}
 			}
@@ -354,129 +370,121 @@ func efficiencyLocalSessionMetrics(paths []efficiencyLocalSession, supervisors m
 				continue
 			}
 			switch {
-			case kind == "assistant.message" && !Truthy(data.Get("toolRequests")):
-				final, hasResume = at, false
-			case kind == "system.notification" || kind == "user.message":
-				notification := data.Get("kind")
-				if m, ok := notification.(*Map); ok {
-					notification = m.Get("type")
-				}
-				if kind == "system.notification" && (JSONEqual(notification, "instruction_discovered") || JSONEqual(notification, "instruction_updated")) {
+			case e.Type == "assistant.message" && len(e.Data.ToolRequests) == 0:
+				final, resumeWho = at, ""
+			case e.Type == "system.notification" || e.Type == "user.message":
+				kind := e.notificationKind()
+				if e.Type == "system.notification" && (kind == "instruction_discovered" || kind == "instruction_updated") {
 					continue
 				}
 				// Agent and scheduled follow-ups are not owner messages.
-				source := data.Get("source")
 				who := "notification"
-				if kind == "user.message" && (source == nil || JSONEqual(source, "user")) && !Truthy(data.Get("agentTaskId")) {
+				if e.Type == "user.message" && (e.Data.Source == nil || *e.Data.Source == "user") && e.Data.AgentTaskID == "" {
 					who = "owner"
 				}
 				if final != 0 {
-					resumeAt, resumeWho, hasResume = at, who, true
+					resumeAt, resumeWho = at, who
 				}
-			case kind == "assistant.turn_start" && final != 0:
-				if hasResume {
-					if resumeAt-final >= idleSeconds && lo <= resumeAt && resumeAt < hi {
-						addF("supervisor_idle_hours_"+resumeWho, (resumeAt-final)/3600)
-						metrics.Set("supervisor_idle_gaps_"+resumeWho, evidenceAdd(metrics.GetOr("supervisor_idle_gaps_"+resumeWho, 0.0), 1))
-					}
+			case e.Type == "assistant.turn_start" && final != 0:
+				if resumeWho != "" && resumeAt-final >= idleSeconds && lo <= resumeAt && resumeAt < hi {
+					hours["supervisor_idle_hours_"+resumeWho] += (resumeAt - final) / 3600
+					hours["supervisor_idle_gaps_"+resumeWho]++
 				}
-				final, hasResume = 0, false
+				final, resumeWho = 0, ""
 			}
 		}
 	}
-	return metrics
+	metrics := metricValues{}
+	for k, v := range hours {
+		metrics[k] = num(v)
+	}
+	return metrics, nil
 }
 
-// efficiencyLocalSQLite is patchable: it runs a read-only query on a SQLite
-// database and returns the rows (raises "sqlite3.Error" on failure).
-var efficiencyLocalSQLite = func(db, query string) []any {
+var sessionIDRe = regexp.MustCompile(`\A[0-9a-fA-F-]{36}\z`)
+
+// copilotSessions lists the project's Copilot session event files modified
+// since lo, from the session index.
+func copilotSessions(ctx context.Context, project *Project, home string, hi, lo float64, supervisors map[string]bool) ([]efficiencyLocalSession, error) {
+	db := filepath.Join(Resolve(home), "session-store.db")
 	if !IsFile(db) {
-		panic(&PyErr{Type: "sqlite3.Error", Msg: "unable to open database file"})
+		return nil, errors.New("no Copilot session index")
 	}
-	var out string
-	exc := Try(func() {
-		out = Run([]string{"sqlite3", "-readonly", "-json", db, query}, RunOpts{DevNull: true, Capture: true, Check: true, Timeout: 60}).Stdout
-	}, "OSError", "SubprocessError")
-	if exc != nil {
-		panic(&PyErr{Type: "sqlite3.Error", Msg: exc.Msg})
+	day := isoUTC(hi)[:10]
+	r, err := runCaptureIn(ctx, []string{"sqlite3", "-readonly", "-json", db,
+		"SELECT id, repository, cwd FROM sessions WHERE substr(created_at,1,10) <= '" + day + "'"}, CmdOpts{Timeout: 60 * time.Second})
+	if err == nil {
+		err = checkExit(r)
 	}
-	if strings.TrimSpace(out) == "" {
-		return []any{}
-	}
-	rows, err := JSONLoadsString(out)
 	if err != nil {
-		panic(&PyErr{Type: "sqlite3.Error", Msg: err.Error()})
+		return nil, err
 	}
-	return evidenceIter(rows)
-}
-
-// efficiencyLocalSessions measures local Copilot sessions for the project.
-func efficiencyLocalSessions(project *Project, lo, hi float64, supervisors []string) (*Map, []string) {
-	eff := &project.Cfg.Efficiency
-	home := expandUser(eff.CopilotDir)
-	supervisorIDs := map[string]bool{}
-	for _, s := range eff.SupervisorSessions {
-		supervisorIDs[s] = true
-	}
-	for _, s := range supervisors {
-		supervisorIDs[s] = true
+	var rows []struct{ ID, Repository, Cwd *string }
+	if strings.TrimSpace(r.Stdout) != "" {
+		if err := json.Unmarshal([]byte(r.Stdout), &rows); err != nil {
+			return nil, err
+		}
 	}
 	aliases := map[string]bool{strings.ToLower(project.Repo): true}
-	for _, a := range eff.RepositoryAliases {
+	for _, a := range project.Cfg.Efficiency.RepositoryAliases {
 		aliases[strings.ToLower(a)] = true
 	}
+	var sessions []efficiencyLocalSession
+	for _, row := range rows {
+		if row.ID == nil || !sessionIDRe.MatchString(*row.ID) {
+			continue
+		}
+		id := *row.ID
+		repo, cwd := "", ""
+		if row.Repository != nil {
+			repo = strings.ToLower(*row.Repository)
+		}
+		if row.Cwd != nil {
+			cwd = *row.Cwd
+		}
+		if !supervisors[id] && !aliases[repo] && cwd != project.Checkout {
+			continue
+		}
+		path := filepath.Join(home, "session-state", id, "events.jsonl")
+		if fi, err := os.Stat(path); err == nil && fi.Mode().IsRegular() && float64(fi.ModTime().UnixNano())/1e9 >= lo {
+			sessions = append(sessions, efficiencyLocalSession{id, path})
+		}
+	}
+	return sessions, nil
+}
+
+// sessionEvidence measures the project's local Copilot sessions.
+func sessionEvidence(ctx context.Context, project *Project, lo, hi float64, extraSupervisors []string) (metricValues, []string, error) {
+	eff := &project.Cfg.Efficiency
+	supervisors := map[string]bool{}
+	for _, s := range append(slices.Clone(eff.SupervisorSessions), extraSupervisors...) {
+		supervisors[s] = true
+	}
 	var notes []string
-	metrics := NewMap()
-	exc := Try(func() {
-		day := evidenceSlice(efficiencyGithubIso(hi), 0, 10)
-		rows := efficiencyLocalSQLite(filepath.Join(Resolve(home), "session-store.db"),
-			"SELECT id, repository, cwd FROM sessions WHERE substr(created_at,1,10) <= '"+day+"'")
-		var paths []efficiencyLocalSession
-		for _, r := range rows {
-			row := evidenceAsMap(r)
-			id, repo, cwd := row.Get("id"), row.Get("repository"), row.Get("cwd")
-			sid, ok := id.(string)
-			if !ok {
-				panic(TypeError("expected string or bytes-like object, got '" + typeName(id) + "'"))
-			}
-			if evidenceFull(`[0-9a-fA-F-]{36}`, sid) == nil {
-				continue
-			}
-			repoText := ""
-			if Truthy(repo) {
-				repoText = strings.ToLower(evidenceStr(repo))
-			}
-			if supervisorIDs[sid] || aliases[repoText] || JSONEqual(cwd, project.Checkout) {
-				path := filepath.Join(home, "session-state", sid, "events.jsonl")
-				if fi, err := os.Stat(path); err == nil && fi.Mode().IsRegular() && evidenceMtime(fi) >= lo {
-					paths = append(paths, efficiencyLocalSession{sid, path})
-				}
+	metrics := metricValues{}
+	sessions, err := copilotSessions(ctx, project, expandUser(eff.CopilotDir), hi, lo, supervisors)
+	available := map[string]bool{}
+	if err == nil {
+		for _, s := range sessions {
+			if supervisors[s.ID] {
+				available[s.ID] = true
 			}
 		}
-		available := map[string]bool{}
-		for _, p := range paths {
-			if supervisorIDs[p.ID] {
-				available[p.ID] = true
-			}
+		if len(sessions) > 0 {
+			metrics, err = sessionMetrics(sessions, available, lo, hi, eff.IdleGapMinutes*60)
 		}
-		if len(paths) > 0 {
-			idle := eff.IdleGapMinutes * 60
-			metrics = efficiencyLocalSessionMetrics(paths, available, lo, hi, idle)
-		}
-		notes = append(notes, "Local Copilot event files: "+strconv.Itoa(len(paths))+"; supervisor files: "+strconv.Itoa(len(available))+".")
-	}, "OSError", "ValueError", "sqlite3.Error", "KeyError", "TypeError")
-	if exc != nil {
-		metrics = NewMap()
+	}
+	if ctx.Err() != nil {
+		return nil, nil, ctx.Err()
+	}
+	if err != nil {
+		metrics = metricValues{}
 		notes = append(notes, "Local Copilot session evidence unavailable.")
+	} else {
+		notes = append(notes, fmt.Sprintf("Local Copilot event files: %d; supervisor files: %d.", len(sessions), len(available)))
 	}
-	idle := false
-	for _, k := range metrics.Keys() {
-		if strings.HasPrefix(k, "supervisor_idle_") {
-			idle = true
-		}
-	}
-	if !idle {
+	if _, ok := metrics["supervisor_idle_hours_owner"]; !ok {
 		notes = append(notes, "Supervisor idle gaps unavailable without supervisor session evidence.")
 	}
-	return metrics, notes
+	return metrics, notes, nil
 }

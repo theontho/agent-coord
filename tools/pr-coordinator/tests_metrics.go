@@ -4,1447 +4,1020 @@ package main
 // outcomes.
 
 import (
+	"cmp"
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
-	"sort"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
-	"unicode"
-	"unicode/utf8"
-
-	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/config"
+	"sync"
+	"time"
 )
 
-func testsMetricsAnnotations() string { return filepath.Join(P.Data, "tests_inventory_annotations") }
+func testsAnnotationDir() string { return filepath.Join(P.Data, "tests_inventory_annotations") }
 
-const testsMetricsInfra = `(?i)lost (?:communication|connection)|runner (?:has |is )?(?:lost|disconnected|unavailable)|` +
-	`failed to acquire runner|failed to start the runner|job was abandoned|` +
-	`job .* exceeded (?:the )?maximum execution time|the operation was canceled due to a timeout|` +
-	`upstream package mirror unreachable|fetching artifact metadata failed|` +
-	`github actions service (?:is |was )?(?:unavailable|degraded)`
+var (
+	infraFailureRe = regexp.MustCompile(`(?i)lost (?:communication|connection)|runner (?:has |is )?(?:lost|disconnected|unavailable)|` +
+		`failed to acquire runner|failed to start the runner|job was abandoned|` +
+		`job .* exceeded (?:the )?maximum execution time|the operation was canceled due to a timeout|` +
+		`upstream package mirror unreachable|fetching artifact metadata failed|` +
+		`github actions service (?:is |was )?(?:unavailable|degraded)`)
+	exitCodeNoteRe = regexp.MustCompile(`\AProcess completed with exit code \d+\.\z`)
+)
 
-func testsMetricsGates() []any {
-	return ToAny(P.Cfg.Landing.AggregateChecks)
+// ---- snapshot model (tests_inventory.json) ----
+
+// testsSnapshot is the dashboard's /tests snapshot.
+type testsSnapshot struct {
+	Policy                map[string]workflowPolicy `json:"policy"`
+	Head                  string                    `json:"head"`
+	ActivityAt            string                    `json:"activity_at"`
+	Partial               bool                      `json:"partial"`
+	Stats                 jobStats                  `json:"stats"`
+	Jobs                  []checkFamily             `json:"jobs"`
+	JobErrors             int                       `json:"job_errors"`
+	HistoricalMainOSHours float64                   `json:"historical_main_os_hours"`
+	Evidence              testEvidence              `json:"evidence"`
+	Suggestions           suggestions               `json:"suggestions"`
 }
 
-func testsMetricsSuiteFiles() []any { return ToAny(P.Cfg.Tests.SuiteWorkflows) }
-func testsMetricsBuckets() *Map {
-	areas := P.Cfg.Tests.Areas
-	return tableMap(areas, config.Ordered(P.Cfg, areas, "tests", "areas"))
+// jobStats counts the workflow records of the activity window.
+type jobStats struct {
+	Records       int `json:"records"`
+	Pending       int `json:"pending"`
+	WorkflowSkips int `json:"workflow_skips"`
+	Missing       int `json:"missing"`
 }
 
-// testsMetricsRepoGit runs git in the checkout (patchable).
-var testsMetricsRepoGit = func(args ...string) string {
-	return Run(append([]string{"git"}, args...), RunOpts{Cwd: testsInventoryRoot(), Check: true, Capture: true}).Stdout
+// checkFamily summarizes a job family (shards and matrix legs combined) in
+// one stage, or a local certification layer.
+type checkFamily struct {
+	Stage    string         `json:"stage"`
+	Workflow string         `json:"workflow"`
+	Name     string         `json:"name"`
+	Why      string         `json:"why"`
+	Outcomes map[string]int `json:"outcomes"`
+	Signals  map[string]int `json:"signals"`
+	// Attempts counts run attempts (hosted families only).
+	Attempts  int `json:"attempts,omitempty"`
+	Allocated int `json:"allocated"`
+	// Wall and Minutes are medians per attempt, nil without durations.
+	Wall    *float64 `json:"wall"`
+	Minutes *float64 `json:"minutes"`
+	Hours   float64  `json:"hours"`
+	PerDay  float64  `json:"per_day"`
 }
 
-// testsMetricsArea is the configured product area of a test file.
-func testsMetricsArea(file string) string {
-	name := evidencePathName(file)
-	buckets := testsMetricsBuckets()
-	for _, key := range buckets.Keys() {
-		if evidenceSearch(Str(buckets.Get(key)), name) != nil {
-			return key
-		}
+// testEvidence is the per-test JUnit evidence.
+type testEvidence struct {
+	Sources      []reportSource `json:"sources"`
+	From         string         `json:"from"`
+	To           string         `json:"to"`
+	Tests        []*testRow     `json:"tests"`
+	Files        []fileRow      `json:"files"`
+	TrackedFiles int            `json:"tracked_files"`
+	Totals       rollup         `json:"totals"`
+	Areas        []groupRow     `json:"areas"`
+	Tiers        []groupRow     `json:"tiers"`
+}
+
+// testRow is one test ID's observations.
+type testRow struct {
+	File     string         `json:"file"`
+	Name     string         `json:"name"`
+	Area     string         `json:"area"`
+	Changed  string         `json:"changed"`
+	Outcomes map[string]int `json:"outcomes"`
+	Signals  map[string]int `json:"signals"`
+	Runs     int            `json:"runs"`
+	Seconds  float64        `json:"seconds"`
+	Median   float64        `json:"median"`
+	PRs      int            `json:"prs"`
+	PRIDs    []int          `json:"pr_ids"`
+	Lanes    map[string]int `json:"lanes"`
+	// Premerge is the passing time on pre-merge lanes of a test that also
+	// passes nightly; Overlap lists the nightly lanes it passed on.
+	Premerge float64  `json:"premerge"`
+	Overlap  []string `json:"overlap"`
+
+	times     []float64 // per observation
+	reportIDs []string  // per observation
+}
+
+// rollup totals the tests of a group.
+type rollup struct {
+	Tests    int            `json:"tests"`
+	Runs     int            `json:"runs"`
+	Reports  int            `json:"reports"`
+	Outcomes map[string]int `json:"outcomes"`
+	Signals  map[string]int `json:"signals"`
+	PRs      int            `json:"prs"`
+	Lanes    map[string]int `json:"lanes"`
+	Seconds  float64        `json:"seconds"`
+	Median   float64        `json:"median"`
+	Premerge float64        `json:"premerge"`
+}
+
+// fileRow is a test file's rollup.
+type fileRow struct {
+	Name     string `json:"name"`
+	Area     string `json:"area"`
+	Tier     string `json:"tier"`
+	Changed  string `json:"changed"`
+	Portable bool   `json:"portable"`
+	rollup
+}
+
+// groupRow is an area's or tier's rollup.
+type groupRow struct {
+	Name  string `json:"name"`
+	Files int    `json:"files"`
+	rollup
+}
+
+// suggestions are the dashboard's candidates to review.
+type suggestions struct {
+	Expensive []checkFamily `json:"expensive"`
+	Flaky     []checkFamily `json:"flaky"`
+	Move      []*testRow    `json:"move"`
+	MoveHours float64       `json:"move_hours"`
+}
+
+// readTestsSnapshot reads the snapshot (empty when there is none).
+func readTestsSnapshot() (testsSnapshot, error) {
+	var s testsSnapshot
+	err := readJSON(testsInventoryCache(), &s)
+	if errors.Is(err, fs.ErrNotExist) {
+		return testsSnapshot{}, nil
 	}
-	return "Other functionality"
+	return s, err
 }
 
-// testsMetricsSourceChange returns, per test file, the last change on HEAD
-// to a directly imported product module; no guess for external tools.
-func testsMetricsSourceChange(files []string) map[string]string {
-	root := testsInventoryRoot()
+// ---- small helpers ----
+
+// checkoutGit runs git in the project checkout and returns its output.
+func checkoutGit(ctx context.Context, args ...string) (string, error) {
+	r, err := runCaptureIn(ctx, append([]string{"git"}, args...), CmdOpts{Dir: P.Checkout})
+	if err == nil {
+		err = checkExit(r)
+	}
+	if err != nil {
+		return "", err
+	}
+	return r.Stdout, nil
+}
+
+// parseTimestamp reads an ISO 8601 time; one without an offset is local.
+func parseTimestamp(s string) (time.Time, error) {
+	t, naive, ok := ParseISO(s)
+	if !ok {
+		return time.Time{}, fmt.Errorf("invalid time %q", s)
+	}
+	if naive {
+		t = time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), time.Local)
+	}
+	return t, nil
+}
+
+// round2 rounds to two decimals, as the snapshot reports hours and minutes.
+func round2(x float64) float64 { return roundTo(x, 2) }
+
+func roundedPtr(x float64) *float64 { return &x }
+
+// total adds a counter's values.
+func total(m map[string]int) int {
+	t := 0
+	for _, n := range m {
+		t += n
+	}
+	return t
+}
+
+// ---- source changes ----
+
+// gitChangesCache is tests_inventory_git.json: the last change date of
+// product modules at a checkout HEAD.
+type gitChangesCache struct {
+	Head    string            `json:"head"`
+	Changes map[string]string `json:"changes"`
+}
+
+// sourceChanges returns, per test file, the date of the last change on
+// HEAD to a directly imported product module ("" when none is known; no
+// guess is made for external tools).
+func sourceChanges(ctx context.Context, files []string) (map[string]string, error) {
+	root := P.Checkout
+	cfg := &P.Cfg.Tests
 	modules := map[string]string{}
-	var importRoots []string
-	for _, r := range P.Cfg.Tests.PythonImportRoots {
-		importRoots = append(importRoots, evidenceJoin(root, r))
-	}
-	sourceRoots := P.Cfg.Tests.SourceRoots
-	for _, r := range sourceRoots {
-		for _, source := range evidenceGlob(evidenceJoin(root, r), "**/*.py") {
-			for _, parent := range importRoots {
-				rel, ok := evidenceRelative(source, parent)
+	for _, r := range cfg.SourceRoots {
+		sources, err := globPaths(joinPath(root, r), "**/*.py")
+		if err != nil {
+			return nil, err
+		}
+		for _, source := range sources {
+			for _, importRoot := range cfg.PythonImportRoots {
+				rel, ok := relativeInside(source, joinPath(root, importRoot))
 				if !ok {
 					continue
 				}
-				parts := evidencePathParts(rel)
-				if n := len(parts); n > 0 {
-					last := parts[n-1]
-					if i := strings.LastIndex(last, "."); i > 0 && i < len(last)-1 {
-						parts[n-1] = last[:i]
-					}
+				dir, name := parentDir(rel), pathStem(rel)
+				if dir != "." && dir != "" {
+					name = strings.ReplaceAll(dir, "/", ".") + "." + name
 				}
-				name := strings.TrimSuffix(strings.Join(parts, "."), ".__init__")
-				relRoot, _ := evidenceRelative(source, root)
-				modules[name] = relRoot
+				fromRoot, _ := relativeInside(source, root)
+				modules[strings.TrimSuffix(name, ".__init__")] = fromRoot
 				break
 			}
 		}
 	}
-	dependencies := map[string]map[string]bool{}
+	dependencies := map[string][]string{}
+	wanted := map[string]bool{}
 	for _, file := range files {
-		data, err := os.ReadFile(evidenceJoin(root, file))
+		data, err := os.ReadFile(joinPath(root, file))
 		if err != nil {
 			continue
 		}
-		imported, ok := evidencePythonImports(data)
+		imported, ok := pythonImports(data)
 		if !ok {
 			continue
 		}
-		deps := map[string]bool{}
-		for _, k := range imported {
-			if m, ok := modules[k]; ok {
-				deps[m] = true
+		deps := []string{}
+		for _, name := range imported {
+			if m, ok := modules[name]; ok {
+				deps = append(deps, m)
+				wanted[m] = true
 			}
 		}
 		dependencies[file] = deps
 	}
-	wanted := map[string]bool{}
-	for _, deps := range dependencies {
-		for d := range deps {
-			wanted[d] = true
-		}
-	}
 	recent := map[string]string{}
 	if len(wanted) > 0 {
-		sha := strings.TrimSpace(testsMetricsRepoGit("rev-parse", "HEAD"))
-		path := filepath.Join(testsInventoryHere(), "tests_inventory_git.json")
-		saved, _ := testsInventoryLoad(path, NewMap()).(*Map)
-		changes, _ := saved.GetOr("changes", NewMap()).(*Map)
-		covered := saved.Get("head") == sha
+		head, err := checkoutGit(ctx, "rev-parse", "HEAD")
+		if err != nil {
+			return nil, err
+		}
+		sha := strings.TrimSpace(head)
+		path := filepath.Join(P.Data, "tests_inventory_git.json")
+		var saved gitChangesCache
+		if err := readJSON(path, &saved); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return nil, err
+		}
+		covered := saved.Head == sha
 		for w := range wanted {
-			if !changes.Has(w) {
+			if _, ok := saved.Changes[w]; !ok {
 				covered = false
 			}
 		}
 		if covered {
-			for _, k := range changes.Keys() {
-				recent[k] = Str(changes.Get(k))
-			}
+			recent = saved.Changes
 		} else {
+			log, err := checkoutGit(ctx, append([]string{"log", "--format=@%as", "--name-only", "HEAD", "--"}, cfg.SourceRoots...)...)
+			if err != nil {
+				return nil, err
+			}
 			date := ""
-			for _, line := range splitLines(testsMetricsRepoGit(append([]string{"log", "--format=@%as", "--name-only", "HEAD", "--"}, sourceRoots...)...)) {
-				if strings.HasPrefix(line, "@") {
-					date = line[1:]
+			for _, line := range splitLines(log) {
+				if d, ok := strings.CutPrefix(line, "@"); ok {
+					date = d
 				} else if _, seen := recent[line]; wanted[line] && !seen {
 					recent[line] = date
 				}
 			}
-			keys := make([]string, 0, len(wanted))
+			changes := map[string]string{}
 			for w := range wanted {
-				keys = append(keys, w)
+				changes[w] = recent[w]
 			}
-			sort.Strings(keys)
-			out := NewMap()
-			for _, k := range keys {
-				out.Set(k, recent[k])
+			if err := saveCompactJSON(path, gitChangesCache{sha, changes}); err != nil {
+				return nil, err
 			}
-			testsInventorySave(path, NewMap("head", sha, "changes", out))
 		}
 	}
 	result := map[string]string{}
 	for file, deps := range dependencies {
 		best := ""
-		for d := range deps {
-			if recent[d] > best {
-				best = recent[d]
-			}
+		for _, d := range deps {
+			best = max(best, recent[d])
 		}
 		result[file] = best
 	}
-	return result
-}
-
-// evidenceJoin is Path(a) / b (absolute b replaces a; "." is dropped).
-func evidenceJoin(a, b string) string {
-	if filepath.IsAbs(b) || strings.HasPrefix(b, "/") {
-		return filepath.Clean(b)
-	}
-	return filepath.Join(a, b)
-}
-
-// evidenceRelative is path relative to base, slash-separated, when path is
-// base or inside it.
-func evidenceRelative(path, base string) (string, bool) {
-	rel, err := filepath.Rel(base, path)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return "", false
-	}
-	if rel == "." {
-		return "", true
-	}
-	return filepath.ToSlash(rel), true
-}
-
-// ---- Python import scanner (ast.Import / ast.ImportFrom level 0) ----
-
-// evidencePythonImports lists the names ast.walk would collect from Import
-// nodes (alias names) and level-0 ImportFrom nodes (module and
-// module.alias) anywhere in the file. ok is false when the source is
-// detectably invalid (Python's ast.parse raises SyntaxError and the file is
-// skipped): undecodable UTF-8 without a coding cookie, NUL bytes,
-// unterminated strings, unbalanced brackets, a trailing line continuation
-// or characters Python never accepts outside strings ($ ? `). Other syntax
-// errors are not detected, so such files still contribute their imports.
-func evidencePythonImports(data []byte) (names []string, ok bool) {
-	if strings.IndexByte(string(data), 0) >= 0 {
-		return nil, false
-	}
-	src := string(data)
-	src = strings.TrimPrefix(src, "\ufeff")
-	if !utf8.ValidString(src) {
-		if !evidenceLatinCookie(src) {
-			return nil, false
-		}
-		runes := make([]rune, len(data))
-		for i, b := range data {
-			runes[i] = rune(b)
-		}
-		src = string(runes)
-	}
-	toks, ok := evidenceTokenize(src)
-	if !ok {
-		return nil, false
-	}
-	// Split into statements: logical lines, ';' and ':' at bracket depth 0.
-	start := true
-	for i := 0; i < len(toks); i++ {
-		t := toks[i]
-		if t.kind == tokNewline || (t.kind == tokOp && (t.text == ";" || t.text == ":") && t.depth == 0) {
-			start = true
-			continue
-		}
-		if !start {
-			continue
-		}
-		start = false
-		if t.kind != tokName {
-			continue
-		}
-		// Python 3.15 lazy imports (PEP 810): `lazy import x`, `lazy from x import y`.
-		if t.text == "lazy" && i+1 < len(toks) && toks[i+1].kind == tokName && (toks[i+1].text == "import" || toks[i+1].text == "from") {
-			i++
-			t = toks[i]
-		}
-		switch t.text {
-		case "import":
-			i = evidenceParseImport(toks, i+1, &names)
-		case "from":
-			i = evidenceParseFrom(toks, i+1, &names)
-		}
-	}
-	return names, true
-}
-
-func evidenceLatinCookie(src string) bool {
-	lines := strings.SplitN(src, "\n", 3)
-	if len(lines) > 2 {
-		lines = lines[:2]
-	}
-	for _, line := range lines {
-		m := evidenceSearch(`^[ \t\f]*#.*?coding[:=][ \t]*([-\w.]+)`, line)
-		if m != nil {
-			enc := strings.ToLower(strings.ReplaceAll(m[1], "_", "-"))
-			return enc != "utf-8" && enc != "utf8"
-		}
-	}
-	return false
-}
-
-const (
-	tokName = iota
-	tokOp
-	tokOther
-	tokNewline
-)
-
-type evidenceToken struct {
-	kind  int
-	text  string
-	depth int
-}
-
-func evidenceIsIdentStart(r rune) bool {
-	return r == '_' || unicode.IsLetter(r) || unicode.Is(unicode.Nl, r) || unicode.Is(unicode.Other_ID_Start, r)
-}
-
-func evidenceIsIdentPart(r rune) bool {
-	return evidenceIsIdentStart(r) || unicode.IsDigit(r) || unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Mc, r) ||
-		unicode.Is(unicode.Nd, r) || unicode.Is(unicode.Pc, r) || unicode.Is(unicode.Other_ID_Continue, r)
-}
-
-func evidenceStringPrefix(s string) bool {
-	switch strings.ToLower(s) {
-	case "r", "u", "b", "f", "t", "br", "rb", "fr", "rf", "tr", "rt":
-		return true
-	}
-	return false
-}
-
-// evidenceTokenize produces names, operators and logical NEWLINE tokens,
-// skipping comments and string literals (f-string replacement fields are
-// scanned for nested strings but contribute no tokens).
-func evidenceTokenize(src string) ([]evidenceToken, bool) {
-	toks, fail := evidenceTokenizeAt(src)
-	return toks, fail < 0
-}
-
-// evidenceTokenizeAt returns the tokens, or the rune offset of the first
-// detected syntax error (-1 when none).
-func evidenceTokenizeAt(src string) ([]evidenceToken, int) {
-	var toks []evidenceToken
-	var brackets []rune
-	rs := []rune(src)
-	n := len(rs)
-	pairs := map[rune]rune{')': '(', ']': '[', '}': '{'}
-	for i := 0; i < n; {
-		c := rs[i]
-		switch {
-		case c == '#':
-			for i < n && rs[i] != '\n' && rs[i] != '\r' {
-				i++
-			}
-		case c == '\\':
-			j := i + 1
-			if j < n && rs[j] == '\r' {
-				j++
-			}
-			if j < n && rs[j] == '\n' {
-				i = j + 1
-				if i >= n {
-					return nil, i
-				}
-				continue
-			}
-			if j < n && rs[j-1] == '\r' {
-				i = j
-				continue
-			}
-			return nil, i
-		case c == '\n' || c == '\r':
-			if len(brackets) == 0 && len(toks) > 0 && toks[len(toks)-1].kind != tokNewline {
-				toks = append(toks, evidenceToken{kind: tokNewline})
-			}
-			i++
-		case c == ' ' || c == '\t' || c == '\f':
-			i++
-		case c == '"' || c == '\'':
-			end, ok := evidenceSkipString(rs, i, "")
-			if !ok {
-				return nil, i
-			}
-			toks = append(toks, evidenceToken{kind: tokOther, text: "str", depth: len(brackets)})
-			i = end
-		case evidenceIsIdentStart(c):
-			j := i
-			for j < n && evidenceIsIdentPart(rs[j]) {
-				j++
-			}
-			word := string(rs[i:j])
-			if j < n && (rs[j] == '"' || rs[j] == '\'') && evidenceStringPrefix(word) {
-				end, ok := evidenceSkipString(rs, j, strings.ToLower(word))
-				if !ok {
-					return nil, i
-				}
-				toks = append(toks, evidenceToken{kind: tokOther, text: "str", depth: len(brackets)})
-				i = end
-				continue
-			}
-			toks = append(toks, evidenceToken{kind: tokName, text: word, depth: len(brackets)})
-			i = j
-		case unicode.IsDigit(c) || (c == '.' && i+1 < n && unicode.IsDigit(rs[i+1])):
-			j := i
-			for j < n && (evidenceIsIdentPart(rs[j]) || rs[j] == '.' ||
-				((rs[j] == '+' || rs[j] == '-') && (rs[j-1] == 'e' || rs[j-1] == 'E') && !strings.ContainsAny(string(rs[i:j]), "xX"))) {
-				j++
-			}
-			toks = append(toks, evidenceToken{kind: tokOther, text: "num", depth: len(brackets)})
-			i = j
-		case c == '(' || c == '[' || c == '{':
-			toks = append(toks, evidenceToken{kind: tokOp, text: string(c), depth: len(brackets)})
-			brackets = append(brackets, c)
-			i++
-		case c == ')' || c == ']' || c == '}':
-			if len(brackets) == 0 || brackets[len(brackets)-1] != pairs[c] {
-				return nil, i
-			}
-			brackets = brackets[:len(brackets)-1]
-			toks = append(toks, evidenceToken{kind: tokOp, text: string(c), depth: len(brackets)})
-			i++
-		case c == '$' || c == '?' || c == '`':
-			return nil, i
-		case c == '.' && i+2 < n && rs[i+1] == '.' && rs[i+2] == '.':
-			toks = append(toks, evidenceToken{kind: tokOp, text: "...", depth: len(brackets)})
-			i += 3
-		case c == ':' && i+1 < n && rs[i+1] == '=':
-			toks = append(toks, evidenceToken{kind: tokOp, text: ":=", depth: len(brackets)})
-			i += 2
-		default:
-			toks = append(toks, evidenceToken{kind: tokOp, text: string(c), depth: len(brackets)})
-			i++
-		}
-	}
-	if len(brackets) != 0 {
-		return nil, n
-	}
-	toks = append(toks, evidenceToken{kind: tokNewline})
-	return toks, -1
-}
-
-// evidenceSkipString returns the index after the string literal starting
-// at the quote rs[i]; prefix decides raw and f-string handling.
-func evidenceSkipString(rs []rune, i int, prefix string) (int, bool) {
-	n := len(rs)
-	q := rs[i]
-	raw := strings.Contains(prefix, "r")
-	fmtStr := strings.Contains(prefix, "f") || strings.Contains(prefix, "t")
-	triple := i+2 < n && rs[i+1] == q && rs[i+2] == q
-	j := i + 1
-	if triple {
-		j = i + 3
-	}
-	for j < n {
-		c := rs[j]
-		switch {
-		case c == '\\':
-			if fmtStr && !raw && j+2 < n && rs[j+1] == 'N' && rs[j+2] == '{' {
-				for j < n && rs[j] != '}' && rs[j] != q {
-					j++
-				}
-				continue
-			}
-			if fmtStr && raw && j+1 < n && (rs[j+1] == '{' || rs[j+1] == '}') {
-				j++
-				continue
-			}
-			if j+2 < n && rs[j+1] == '\r' && rs[j+2] == '\n' {
-				j += 3
-				continue
-			}
-			j += 2
-			continue
-		case !triple && (c == '\n' || c == '\r'):
-			return 0, false
-		case c == q:
-			if !triple {
-				return j + 1, true
-			}
-			if j+2 < n && rs[j+1] == q && rs[j+2] == q {
-				return j + 3, true
-			}
-		case fmtStr && c == '{':
-			if j+1 < n && rs[j+1] == '{' {
-				j += 2
-				continue
-			}
-			end, ok := evidenceSkipField(rs, j+1, q, triple, raw)
-			if !ok {
-				return 0, false
-			}
-			j = end
-			continue
-		}
-		j++
-	}
-	return 0, false
-}
-
-// evidenceSkipField skips an f-string replacement field up to its closing
-// brace, following nested brackets, strings and comments (PEP 701) and the
-// format spec after a top-level ':' (which may hold nested fields).
-func evidenceSkipField(rs []rune, j int, q rune, triple, raw bool) (int, bool) {
-	depth := 0
-	n := len(rs)
-	for j < n {
-		c := rs[j]
-		switch {
-		case c == '"' || c == '\'':
-			k := j - 1
-			for k >= 0 && evidenceIsIdentPart(rs[k]) {
-				k--
-			}
-			end, ok := evidenceSkipString(rs, j, strings.ToLower(string(rs[k+1:j])))
-			if !ok {
-				return 0, false
-			}
-			j = end
-			continue
-		case c == '#':
-			for j < n && rs[j] != '\n' {
-				j++
-			}
-			continue
-		case c == '(' || c == '[' || c == '{':
-			depth++
-		case c == ')' || c == ']':
-			depth--
-		case c == '}':
-			if depth == 0 {
-				return j + 1, true
-			}
-			depth--
-		case c == '!' && depth == 0 && j+1 < n && rs[j+1] != '=':
-			j++
-			continue
-		case c == ':' && depth == 0:
-			return evidenceSkipSpec(rs, j+1, q, triple, raw)
-		}
-		j++
-	}
-	return 0, false
-}
-
-// evidenceSkipSpec skips a format spec up to the field's closing brace.
-func evidenceSkipSpec(rs []rune, j int, q rune, triple, raw bool) (int, bool) {
-	n := len(rs)
-	for j < n {
-		c := rs[j]
-		switch {
-		case c == '}':
-			return j + 1, true
-		case c == '{':
-			end, ok := evidenceSkipField(rs, j+1, q, triple, raw)
-			if !ok {
-				return 0, false
-			}
-			j = end
-			continue
-		case c == '\\' && !raw:
-			j += 2
-			continue
-		case c == q && !triple:
-			return 0, false
-		case !triple && (c == '\n' || c == '\r'):
-			return 0, false
-		}
-		j++
-	}
-	return 0, false
-}
-
-// evidenceDotted reads NAME ('.' NAME)* starting at toks[i].
-func evidenceDotted(toks []evidenceToken, i int) (string, int) {
-	if i >= len(toks) || toks[i].kind != tokName {
-		return "", i
-	}
-	parts := []string{toks[i].text}
-	i++
-	for i+1 < len(toks) && toks[i].kind == tokOp && toks[i].text == "." && toks[i+1].kind == tokName {
-		parts = append(parts, toks[i+1].text)
-		i += 2
-	}
-	return strings.Join(parts, "."), i
-}
-
-// evidenceParseImport handles `import a.b as c, d`; returns the index of
-// the last consumed token.
-func evidenceParseImport(toks []evidenceToken, i int, names *[]string) int {
-	for {
-		name, j := evidenceDotted(toks, i)
-		if name == "" {
-			return i - 1
-		}
-		*names = append(*names, name)
-		i = j
-		if i+1 < len(toks) && toks[i].kind == tokName && toks[i].text == "as" {
-			i += 2
-		}
-		if i < len(toks) && toks[i].kind == tokOp && toks[i].text == "," {
-			i++
-			continue
-		}
-		return i - 1
-	}
-}
-
-// evidenceParseFrom handles `from [.]*module import names`.
-func evidenceParseFrom(toks []evidenceToken, i int, names *[]string) int {
-	level := 0
-	for i < len(toks) && toks[i].kind == tokOp && (toks[i].text == "." || toks[i].text == "...") {
-		level += len(toks[i].text)
-		i++
-	}
-	module, j := evidenceDotted(toks, i)
-	i = j
-	if i >= len(toks) || toks[i].kind != tokName || toks[i].text != "import" {
-		return i - 1
-	}
-	i++
-	paren := i < len(toks) && toks[i].kind == tokOp && toks[i].text == "("
-	if paren {
-		i++
-	}
-	var aliases []string
-	for i < len(toks) {
-		t := toks[i]
-		if t.kind == tokOp && t.text == "*" {
-			aliases = append(aliases, "*")
-			i++
-		} else if t.kind == tokName {
-			aliases = append(aliases, t.text)
-			i++
-			if i+1 < len(toks) && toks[i].kind == tokName && toks[i].text == "as" {
-				i += 2
-			}
-		} else {
-			break
-		}
-		if i < len(toks) && toks[i].kind == tokOp && toks[i].text == "," {
-			i++
-			continue
-		}
-		break
-	}
-	if paren && i < len(toks) && toks[i].kind == tokOp && toks[i].text == ")" {
-		i++
-	}
-	if level == 0 && module != "" {
-		*names = append(*names, module)
-		for _, a := range aliases {
-			*names = append(*names, module+"."+a)
-		}
-	}
-	return i - 1
+	return result, nil
 }
 
 // ---- jobs ----
 
-// testsMetricsDtFields is a job's (start, end) runner span, if known.
-func testsMetricsDtFields(job *Map) (float64, float64, bool) {
-	if !Truthy(Idx(job, "runner_name")) || !Truthy(Idx(job, "started_at")) || !Truthy(Idx(job, "completed_at")) {
-		return 0, 0, false
-	}
-	start := evidenceTimestamp(testsInventoryParse(IdxStr(job, "started_at")))
-	end := evidenceTimestamp(testsInventoryParse(IdxStr(job, "completed_at")))
-	if end >= start {
-		return start, end, true
-	}
-	return 0, 0, false
+// jobObservation is a job of a run attempt with its run's context.
+type jobObservation struct {
+	actionsJob
+	runAt    string // the run's created_at
+	attempt  int
+	sha      string
+	pr       int
+	stage    string
+	workflow string
 }
 
-// testsMetricsAnnotation returns cached (or, with refresh, fetched) failure
-// annotation messages for a job.
-func testsMetricsAnnotation(job *Map, refresh bool) []any {
-	url, _ := job.Get("check_run_url").(string)
-	ident := url[strings.LastIndex(url, "/")+1:]
-	if !evidenceIsDigits(ident) {
-		return []any{}
+// compareObservations orders jobs by start (or run creation), attempt and ID.
+func compareObservations(a, b *jobObservation) int {
+	return cmp.Or(cmp.Compare(cmp.Or(a.StartedAt, a.runAt), cmp.Or(b.StartedAt, b.runAt)),
+		cmp.Compare(a.attempt, b.attempt), cmp.Compare(a.ID, b.ID))
+}
+
+// runnerSpan is a job's runner start and end, if known.
+func (j *actionsJob) runnerSpan() (start, end time.Time, ok bool, err error) {
+	if j.RunnerName == "" || j.StartedAt == "" || j.CompletedAt == "" {
+		return start, end, false, nil
 	}
-	path := filepath.Join(testsMetricsAnnotations(), ident+".json")
-	items := testsInventoryLoad(path, nil)
-	if items == nil && refresh {
-		var fetched []any
-		exc := Try(func() {
-			fetched = []any{}
-			for _, a := range testsInventoryAPI("check-runs/"+ident+"/annotations", "__array__") {
-				m := evidenceAsMap(a)
-				if JSONEqual(m.Get("annotation_level"), "failure") {
-					msg := m.Get("message")
-					if !Truthy(msg) {
-						msg = ""
-					}
-					fetched = append(fetched, msg)
-				}
-			}
-			testsInventorySave(path, fetched)
-		}, "RuntimeError", "SubprocessError")
-		if exc != nil {
-			return []any{}
+	if start, err = parseTimestamp(j.StartedAt); err == nil {
+		end, err = parseTimestamp(j.CompletedAt)
+	}
+	return start, end, err == nil && !end.Before(start), err
+}
+
+type jobAnnotation struct {
+	Level   string `json:"annotation_level"`
+	Message string `json:"message"`
+}
+
+// annotations returns a failed job's cached (or, with fetch, fetched)
+// failure annotation messages.
+func annotations(ctx context.Context, job *actionsJob, fetch bool) ([]string, error) {
+	ident := job.CheckRunURL[strings.LastIndex(job.CheckRunURL, "/")+1:]
+	if _, err := strconv.ParseUint(ident, 10, 64); err != nil {
+		return nil, nil
+	}
+	path := filepath.Join(testsAnnotationDir(), ident+".json")
+	var notes []string
+	if ok, err := readCached(path, &notes); ok || err != nil || !fetch {
+		return notes, err
+	}
+	rows, err := ghRepoList[jobAnnotation](ctx, "check-runs/"+ident+"/annotations", "")
+	if err != nil {
+		return nil, ctx.Err() // unavailable annotations are not an error
+	}
+	notes = []string{}
+	for _, a := range rows {
+		if a.Level == "failure" {
+			notes = append(notes, a.Message)
 		}
-		items = fetched
 	}
-	if !Truthy(items) {
-		return []any{}
-	}
-	return evidenceIter(items)
+	return notes, saveCompactJSON(path, notes)
 }
 
-// testsMetricsBucket folds a conclusion into an outcome bucket.
-func testsMetricsBucket(outcome any) string {
-	s, _ := outcome.(string)
-	switch s {
+// outcomeBucket folds a conclusion into an outcome bucket.
+func outcomeBucket(conclusion string) string {
+	switch conclusion {
 	case "success", "cancelled", "skipped":
-		return s
+		return conclusion
 	case "failure", "timed_out", "startup_failure", "action_required", "stale":
 		return "failure"
 	}
 	return "other"
 }
 
-type testsMetricsGroup struct {
-	stage, workflow, name string
-	runs                  [][]*Map // jobs per run attempt
+type familyKey struct{ stage, workflow, name string }
+
+type sameSHAKey struct{ workflow, stage, name, sha string }
+
+type samePRKey struct {
+	workflow, stage, name string
+	pr                    int
 }
 
-// testsMetricsJobsSummary rolls job attempts up into check families.
-func testsMetricsJobsSummary(activity *Map, fetchAnnotations bool) ([]any, *Map) {
-	var observations []*Map
-	categorized := map[string]*testsMetricsGroup{}
-	var catOrder []string
-	add := func(key, workflow, name string, jobs []*Map) {
-		k := evidenceTuple(key, workflow, name)
-		g, ok := categorized[k]
-		if !ok {
-			g = &testsMetricsGroup{stage: key, workflow: workflow, name: name}
-			categorized[k] = g
-			catOrder = append(catOrder, k)
+// jobsSummary rolls the activity's job attempts up into check families.
+func (tp *testsPolicy) jobsSummary(ctx context.Context, activity activitySnapshot, fetchAnnotations bool) ([]checkFamily, jobStats, error) {
+	var stats jobStats
+	var observations []*jobObservation
+	families := map[familyKey][][]*jobObservation{} // jobs per run attempt
+	var order []familyKey
+	add := func(k familyKey, jobs []*jobObservation) {
+		if _, ok := families[k]; !ok {
+			order = append(order, k)
 		}
-		g.runs = append(g.runs, jobs)
+		families[k] = append(families[k], jobs)
 	}
-	statuses := newEvidenceCounter()
-	for _, r := range evidenceIter(activity.GetOr("runs", []any{})) {
-		run := evidenceAsMap(r)
-		workflow := evidencePathName(strings.SplitN(IdxStr(run, "path"), "@", 2)[0])
-		branch, _ := run.Get("head_branch").(string)
-		key := testsPolicyStage(workflow, Str(Idx(run, "event")), branch)
-		statuses.Add("records", 1)
-		if !JSONEqual(Idx(run, "status"), "completed") {
-			statuses.Add("pending", 1)
+	for i := range activity.Runs {
+		run := &activity.Runs[i]
+		workflow := run.workflow()
+		stage := tp.stage(workflow, run.Event, run.HeadBranch)
+		stats.Records++
+		if run.Status != "completed" {
+			stats.Pending++
 		}
-		if JSONEqual(Idx(run, "conclusion"), "skipped") {
-			add(key, workflow, "Whole workflow skipped", nil)
-			statuses.Add("workflow_skips", 1)
-		} else if JSONEqual(Idx(run, "status"), "completed") && !Truthy(run.Get("attempts")) {
-			statuses.Add("missing", 1)
+		if run.Conclusion == "skipped" {
+			add(familyKey{stage, workflow, "Whole workflow skipped"}, nil)
+			stats.WorkflowSkips++
+		} else if run.Status == "completed" && len(run.Attempts) == 0 {
+			stats.Missing++
 		}
-		attempts := evidenceAsMap(run.GetOr("attempts", NewMap()))
-		for _, attempt := range attempts.Keys() {
-			grouped := NewMap()
-			for _, j := range evidenceIter(attempts.Get(attempt)) {
-				job := evidenceAsMap(j)
-				row := job.Copy().UpdateKV(
-					"run", Idx(run, "id"),
-					"at", Idx(run, "created_at"),
-					"attempt", parseInt(attempt),
-					"sha", Idx(run, "head_sha"),
-					"pr", testsReportsPrNumber(run),
-					"stage", key,
-					"workflow", workflow,
-				)
-				observations = append(observations, row)
-				fam := testsPolicyFamily(IdxStr(job, "name"))
-				list, _ := grouped.Get(fam).([]*Map)
-				grouped.Set(fam, append(list, row))
+		for _, attempt := range slices.Sorted(maps.Keys(run.Attempts)) {
+			grouped := map[string][]*jobObservation{}
+			var names []string
+			for _, job := range run.Attempts[attempt] {
+				o := &jobObservation{actionsJob: job, runAt: run.CreatedAt, attempt: attempt, sha: run.HeadSHA,
+					pr: run.prNumber(), stage: stage, workflow: workflow}
+				observations = append(observations, o)
+				family := jobFamily(job.Name)
+				if _, ok := grouped[family]; !ok {
+					names = append(names, family)
+				}
+				grouped[family] = append(grouped[family], o)
 			}
-			for _, name := range grouped.Keys() {
-				add(key, workflow, name, grouped.Get(name).([]*Map))
+			for _, name := range names {
+				add(familyKey{stage, workflow, name}, grouped[name])
 			}
 		}
 	}
 
-	var failed []*Map
-	for _, j := range observations {
-		if testsMetricsBucket(Idx(j, "conclusion")) == "failure" {
-			failed = append(failed, j)
+	var failed []*jobObservation
+	for _, o := range observations {
+		if outcomeBucket(o.Conclusion) == "failure" {
+			failed = append(failed, o)
 		}
 	}
-	notes := make([][]any, len(failed))
-	evidenceParallel(len(failed), 3, func(i int) { notes[i] = testsMetricsAnnotation(failed[i], fetchAnnotations) })
-	annotations := map[string][]any{}
-	for i, j := range failed {
-		annotations[evidenceHashKey(Idx(j, "id"))] = notes[i]
+	notes := map[int64][]string{}
+	var mu sync.Mutex
+	if err := parallel(len(failed), 3, func(i int) error {
+		n, err := annotations(ctx, &failed[i].actionsJob, fetchAnnotations)
+		mu.Lock()
+		notes[failed[i].ID] = n
+		mu.Unlock()
+		return err
+	}); err != nil {
+		return nil, stats, err
 	}
 
-	byName := map[string][]*Map{}
-	byPR := map[string][]*Map{}
-	for _, job := range observations {
-		byName[evidenceTuple(Idx(job, "workflow"), Idx(job, "stage"), Idx(job, "name"), Idx(job, "sha"))] = append(
-			byName[evidenceTuple(Idx(job, "workflow"), Idx(job, "stage"), Idx(job, "name"), Idx(job, "sha"))], job)
-		if Idx(job, "pr") != nil && JSONEqual(Idx(job, "stage"), "ready") {
-			k := evidenceTuple(Idx(job, "workflow"), Idx(job, "stage"), Idx(job, "name"), Idx(job, "pr"))
-			byPR[k] = append(byPR[k], job)
+	bySHA := map[sameSHAKey][]*jobObservation{}
+	byPR := map[samePRKey][]*jobObservation{}
+	for _, o := range observations {
+		k := sameSHAKey{o.workflow, o.stage, o.Name, o.sha}
+		bySHA[k] = append(bySHA[k], o)
+		if o.pr != 0 && o.stage == "ready" {
+			k := samePRKey{o.workflow, o.stage, o.Name, o.pr}
+			byPR[k] = append(byPR[k], o)
 		}
 	}
-	order := func(job *Map) any {
-		first := Idx(job, "started_at")
-		if !Truthy(first) {
-			first = Idx(job, "at")
-		}
-		return []any{first, Idx(job, "attempt"), Idx(job, "id")}
-	}
-	infraRe, envRe := evidenceRegex(testsMetricsInfra), evidenceRegex(testsReportsEnv)
-	gates := testsMetricsGates()
-	classify := func(job *Map) string {
-		jobNotes := annotations[evidenceHashKey(Idx(job, "id"))]
-		switch Idx(job, "conclusion") {
+	gates := P.Cfg.Landing.AggregateChecks
+	classify := func(job *jobObservation) string {
+		jobNotes := notes[job.ID]
+		switch job.Conclusion {
 		case "timed_out", "startup_failure", "stale":
 			return "infra"
 		}
 		for _, n := range jobNotes {
-			s := evidenceStr(n)
-			if infraRe.MatchString(s) || envRe.MatchString(s) {
+			if infraFailureRe.MatchString(n) || environmentFailureRe.MatchString(n) {
 				return "infra"
 			}
 		}
-		if evidenceContains(gates, Idx(job, "name")) {
+		if slices.Contains(gates, job.Name) {
 			return "summary"
 		}
-		var later []*Map
-		for _, j := range byName[evidenceTuple(Idx(job, "workflow"), Idx(job, "stage"), Idx(job, "name"), Idx(job, "sha"))] {
-			if evidenceCompare(order(j), order(job)) > 0 {
-				later = append(later, j)
+		var later []*jobObservation
+		for _, o := range bySHA[sameSHAKey{job.workflow, job.stage, job.Name, job.sha}] {
+			if compareObservations(o, job) > 0 {
+				later = append(later, o)
 			}
 		}
-		for _, j := range later {
-			if JSONEqual(Idx(j, "conclusion"), "success") {
-				return "flaky"
-			}
+		if slices.ContainsFunc(later, func(o *jobObservation) bool { return o.Conclusion == "success" }) {
+			return "flaky"
 		}
 		signature := map[string]bool{}
 		for _, n := range jobNotes {
-			s := evidenceStr(n)
-			if evidenceFull(`Process completed with exit code \d+\.`, s) == nil {
-				signature[s] = true
+			if !exitCodeNoteRe.MatchString(n) {
+				signature[n] = true
 			}
 		}
-		if len(signature) > 0 {
-			for _, j := range later {
-				for _, n := range annotations[evidenceHashKey(Idx(j, "id"))] {
-					if s, ok := n.(string); ok && signature[s] {
-						return "real"
-					}
-				}
+		for _, o := range later {
+			if slices.ContainsFunc(notes[o.ID], func(n string) bool { return signature[n] }) {
+				return "real"
 			}
 		}
-		if JSONEqual(Idx(job, "stage"), "ready") && Idx(job, "pr") != nil {
-			for _, j := range byPR[evidenceTuple(Idx(job, "workflow"), Idx(job, "stage"), Idx(job, "name"), Idx(job, "pr"))] {
-				if evidenceCompare(order(j), order(job)) > 0 && JSONEqual(Idx(j, "conclusion"), "success") && !JSONEqual(Idx(j, "sha"), Idx(job, "sha")) {
+		if job.stage == "ready" && job.pr != 0 {
+			for _, o := range byPR[samePRKey{job.workflow, job.stage, job.Name, job.pr}] {
+				if compareObservations(o, job) > 0 && o.Conclusion == "success" && o.sha != job.sha {
 					return "real"
 				}
 			}
 		}
 		return "unknown"
 	}
-	classifications := map[string]string{}
-	for _, j := range failed {
-		classifications[evidenceHashKey(Idx(j, "id"))] = classify(j)
+	classifications := map[int64]string{}
+	for _, o := range failed {
+		classifications[o.ID] = classify(o)
 	}
-	sort.SliceStable(catOrder, func(a, b int) bool {
-		ga, gb := categorized[catOrder[a]], categorized[catOrder[b]]
-		return evidenceCompare([]any{ga.stage, ga.workflow, ga.name}, []any{gb.stage, gb.workflow, gb.name}) < 0
+
+	slices.SortStableFunc(order, func(a, b familyKey) int {
+		return cmp.Or(cmp.Compare(a.stage, b.stage), cmp.Compare(a.workflow, b.workflow), cmp.Compare(a.name, b.name))
 	})
-	days := testsInventoryDaysFloat()
-	rows := []any{}
-	for _, k := range catOrder {
-		g := categorized[k]
-		outcomes, signals := newEvidenceCounter(), newEvidenceCounter()
+	activityDays := P.Cfg.Tests.ActivityDays
+	rows := []checkFamily{}
+	for _, k := range order {
+		runs := families[k]
+		row := checkFamily{Stage: k.stage, Workflow: k.workflow, Name: k.name, Outcomes: map[string]int{},
+			Signals: map[string]int{}, Attempts: len(runs)}
 		var wall, runner []float64
-		for _, jobs := range g.runs {
+		for _, jobs := range runs {
 			states := map[string]bool{}
 			for _, j := range jobs {
-				states[testsMetricsBucket(Idx(j, "conclusion"))] = true
+				states[outcomeBucket(j.Conclusion)] = true
 			}
 			if len(states) == 0 {
 				states["skipped"] = true
 			}
-			for _, state := range []string{"failure", "cancelled", "success", "other", "skipped"} {
-				if states[state] {
-					outcomes.Add(state, 1)
+			for _, s := range []string{"failure", "cancelled", "success", "other", "skipped"} {
+				if states[s] {
+					row.Outcomes[s]++
 					break
 				}
 			}
-			var spans [][2]float64
+			var lo, hi time.Time
+			var minutes float64
+			spans := 0
 			for _, j := range jobs {
-				if a, b, ok := testsMetricsDtFields(j); ok {
-					spans = append(spans, [2]float64{a, b})
+				start, end, ok, err := j.runnerSpan()
+				if err != nil {
+					return nil, stats, fmt.Errorf("job %d: %w", j.ID, err)
 				}
+				if !ok {
+					continue
+				}
+				if spans == 0 || start.Before(lo) {
+					lo = start
+				}
+				if spans == 0 || end.After(hi) {
+					hi = end
+				}
+				minutes += end.Sub(start).Minutes()
+				spans++
 			}
-			if len(spans) > 0 {
-				lo, hi := spans[0][0], spans[0][1]
-				var durations []float64
-				for _, s := range spans {
-					if s[0] < lo {
-						lo = s[0]
-					}
-					if s[1] > hi {
-						hi = s[1]
-					}
-					durations = append(durations, s[1]-s[0])
-				}
-				wall = append(wall, (hi-lo)/60)
-				runner = append(runner, evidenceFloat(evidenceSumFloats(durations))/60)
+			if spans > 0 {
+				wall = append(wall, hi.Sub(lo).Minutes())
+				runner = append(runner, minutes)
 			}
 			for _, j := range jobs {
-				if c, ok := classifications[evidenceHashKey(Idx(j, "id"))]; ok {
-					signals.Add(c, 1)
+				if c, ok := classifications[j.ID]; ok {
+					row.Signals[c]++
 				}
 			}
 		}
-		var why any
-		if g.name == "Whole workflow skipped" {
-			why = "The run was skipped without allocating a runner; individual job outcomes were not requested."
+		if k.name == "Whole workflow skipped" {
+			row.Why = "The run was skipped without allocating a runner; individual job outcomes were not requested."
 		} else {
-			why = testsPolicyJobPurpose(g.workflow, g.name)
+			row.Why = tp.jobPurpose(k.workflow, k.name)
 		}
-		var wallV, minutesV any
 		if len(wall) > 0 {
-			wallV = evidenceRound(evidenceMedian(ToAny(wall)), 2)
+			row.Wall = roundedPtr(round2(Median(wall)))
 		}
 		if len(runner) > 0 {
-			minutesV = evidenceRound(evidenceMedian(ToAny(runner)), 2)
+			row.Minutes = roundedPtr(round2(Median(runner)))
 		}
-		rows = append(rows, NewMap(
-			"stage", g.stage,
-			"workflow", g.workflow,
-			"name", g.name,
-			"why", why,
-			"outcomes", outcomes.Map(),
-			"signals", signals.Map(),
-			"attempts", len(g.runs),
-			"allocated", len(runner),
-			"wall", wallV,
-			"minutes", minutesV,
-			"hours", evidenceRound(evidenceDiv(evidenceSumFloats(runner), 60), 2),
-			"per_day", roundTo(float64(len(runner))/days, 2),
-		))
+		row.Allocated = len(runner)
+		row.Hours = round2(sumFloats(runner) / 60)
+		row.PerDay = round2(float64(len(runner)) / activityDays)
+		rows = append(rows, row)
 	}
-	return rows, statuses.Map()
+	return rows, stats, nil
 }
 
-// evidenceStr asserts a string (re.search on others raises TypeError).
-func evidenceStr(v any) string {
-	s, ok := v.(string)
-	if !ok {
-		panic(TypeError("expected string or bytes-like object, got '" + typeName(v) + "'"))
-	}
-	return s
+// tierInfo is a test file's entry in the tiers command's output.
+type tierInfo struct {
+	Tier     string `json:"tier"`
+	Portable bool   `json:"portable"`
 }
 
-// testsMetricsTestTiers runs tests.tiers_command with the sorted file list.
-func testsMetricsTestTiers(files []string) *Map {
+// testTiers runs tests.tiers_command with the sorted file list.
+func testTiers(ctx context.Context, files []string) (map[string]tierInfo, error) {
 	command := P.Expand(P.Cfg.Tests.TiersCommand, nil)
+	tiers := map[string]tierInfo{}
 	if len(command) == 0 {
-		return NewMap()
+		return tiers, nil
 	}
-	sorted := append([]string(nil), files...)
-	sort.Strings(sorted)
-	input := JSONCompact(ToAny(sorted))
-	result := Run(command, RunOpts{Input: &input, Cwd: testsInventoryRoot(), Capture: true, Timeout: 180, Check: true})
-	v, err := JSONLoadsString(result.Stdout)
+	input, err := json.Marshal(slices.Sorted(slices.Values(files)))
 	if err != nil {
-		panic(err)
+		return nil, err
 	}
-	return evidenceAsMap(v)
+	r, err := runCaptureIn(ctx, command, CmdOpts{Dir: P.Checkout, Input: string(input), Timeout: 180 * time.Second})
+	if err == nil {
+		err = checkExit(r)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal([]byte(r.Stdout), &tiers); err != nil {
+		return nil, fmt.Errorf("tests.tiers_command output: %w", err)
+	}
+	return tiers, nil
 }
 
-type testsMetricsObs struct {
-	report *Map
-	c      []any
+// ---- tests ----
+
+// caseObservation is a test case outcome in a report.
+type caseObservation struct {
+	report *junitReport
+	junitCase
 }
 
-// testsMetricsEvidenceSummary classifies per-test JUnit observations.
-func testsMetricsEvidenceSummary(reportData *Map, runs []any) *Map {
-	latest := map[string]*evidenceSet{}
-	window := func(sha any) *evidenceSet {
-		k := evidenceHashKey(sha)
-		if latest[k] == nil {
-			latest[k] = &evidenceSet{}
-		}
-		return latest[k]
-	}
-	for _, r := range runs {
-		run := evidenceAsMap(r)
-		if JSONEqual(Idx(run, "event"), "pull_request") {
-			if pr := testsReportsPrNumber(run); pr != nil {
-				window(Idx(run, "head_sha")).Add(pr)
-			}
-		}
-	}
-	reports := evidenceIter(reportData.GetOr("reports", []any{}))
-	for _, r := range reports {
-		report := evidenceAsMap(r)
-		if JSONEqual(Idx(report, "stage"), "ready") && Idx(report, "pr") != nil {
-			window(Idx(report, "sha")).Add(Idx(report, "pr"))
-		}
-	}
-	indexed := map[string][]testsMetricsObs{}
-	var indexOrder []string
-	indexKeys := map[string][2]any{}
-	for _, r := range reports {
-		report := evidenceAsMap(r)
-		candidates := window(Idx(report, "sha"))
-		if JSONEqual(Idx(report, "stage"), "local") && candidates.Len() == 1 {
-			report.Set("pr", candidates.items[0])
-		}
-		for _, c := range evidenceIter(Idx(report, "tests")) {
-			k := evidenceTuple(Idx(c, 0), Idx(c, 1))
-			if _, ok := indexed[k]; !ok {
-				indexOrder = append(indexOrder, k)
-				indexKeys[k] = [2]any{Idx(c, 0), Idx(c, 1)}
-			}
-			indexed[k] = append(indexed[k], testsMetricsObs{report, evidenceIter(c)})
-		}
-	}
+type testKey struct{ file, name string }
 
-	pattern := P.Cfg.Tests.TestFilePattern
-	roots := P.Cfg.Tests.TestRoots
-	trackedSet := map[string]bool{}
-	for _, file := range splitLines(testsMetricsRepoGit(append([]string{"ls-files"}, roots...)...)) {
-		if evidenceFull(pattern, file) != nil {
-			trackedSet[file] = true
-		}
-	}
-	tracked := make([]string, 0, len(trackedSet))
-	for f := range trackedSet {
-		tracked = append(tracked, f)
-	}
-	sort.Strings(tracked)
-	tierInput := map[string]bool{}
-	for _, f := range tracked {
-		tierInput[f] = true
-	}
-	for _, k := range indexOrder {
-		tierInput[Str(indexKeys[k][0])] = true
-	}
-	tierFiles := make([]string, 0, len(tierInput))
-	for f := range tierInput {
-		tierFiles = append(tierFiles, f)
-	}
-	tiers := testsMetricsTestTiers(tierFiles)
-	testTier := func(file any) any {
-		return evidenceAsMap(tiers.GetOr(Str(file), NewMap())).GetOr("tier", "unclassified")
-	}
-	changes := testsMetricsSourceChange(tracked)
-	changed := func(file any) string { return changes[Str(file)] }
+type laneKey struct{ source, lane, stage string }
 
-	type entries struct {
-		keys  []string
-		names map[string]any
-		items map[string][]*Map
-	}
-	newEntries := func() *entries { return &entries{names: map[string]any{}, items: map[string][]*Map{}} }
-	addEntry := func(e *entries, key any, row *Map) {
-		k := evidenceHashKey(key)
-		if _, ok := e.items[k]; !ok {
-			e.keys = append(e.keys, k)
-			e.names[k] = key
-		}
-		e.items[k] = append(e.items[k], row)
-	}
-	fileEntries, areaEntries, tierEntries := newEntries(), newEntries(), newEntries()
-
-	rollup := func(items []*Map) *Map {
-		outcomes, signals, lanes := newEvidenceCounter(), newEvidenceCounter(), newEvidenceCounter()
-		durations := NewMap()
-		prs := &evidenceSet{}
-		for _, item := range items {
-			for _, field := range []struct {
-				c *evidenceCounter
-				k string
-			}{{outcomes, "outcomes"}, {signals, "signals"}, {lanes, "lanes"}} {
-				m := evidenceAsMap(item.Get(field.k))
-				for _, key := range m.Keys() {
-					n, _ := AsInt(m.Get(key))
-					field.c.Add(key, n)
-				}
-			}
-			ids, times := item.Get("_report_ids").([]any), item.Get("_times").([]any)
-			for i, id := range ids {
-				k := Str(id)
-				durations.Set(k, evidenceAdd(durations.GetOr(k, 0.0), times[i]))
-			}
-			for _, pr := range item.Get("_prs").(*evidenceSet).items {
-				prs.Add(pr)
-			}
-		}
-		var median any = 0
-		if durations.Len() > 0 {
-			median = evidenceRound(evidenceMedian(durations.Values()), 3)
-		}
-		premerge := make([]any, len(items))
-		for i, item := range items {
-			premerge[i] = item.Get("premerge")
-		}
-		return NewMap(
-			"tests", len(items),
-			"runs", outcomes.Total(),
-			"reports", durations.Len(),
-			"outcomes", outcomes.Map(),
-			"signals", signals.Map(),
-			"prs", prs.Len(),
-			"lanes", lanes.Map(),
-			"seconds", evidenceRound(evidenceSum(durations.Values()), 2),
-			"median", median,
-			"premerge", evidenceRound(evidenceSum(premerge), 2),
-		)
-	}
-
-	for _, key := range indexOrder {
-		file, name := indexKeys[key][0], indexKeys[key][1]
-		observations := indexed[key]
-		sort.SliceStable(observations, func(a, b int) bool {
-			ra, rb := observations[a].report, observations[b].report
-			return evidenceCompare([]any{Idx(ra, "at"), Idx(ra, "id")}, []any{Idx(rb, "at"), Idx(rb, "id")}) < 0
-		})
-		signals, outcomes, lanes := newEvidenceCounter(), newEvidenceCounter(), newEvidenceCounter()
-		prs := &evidenceSet{}
-		nightly := &evidenceSet{}
-		premergeLanes := NewMap()
-		times := []any{}
-		for i, obs := range observations {
-			report, c := obs.report, obs.c
-			if len(c) != 6 {
-				panic(ValueError("not enough values to unpack (expected 4, got " + strconv.Itoa(len(c)-2) + ")"))
-			}
-			result, elapsed, infra, fingerprint := c[2], c[3], c[4], c[5]
-			outcomes.Add(result, 1)
-			times = append(times, elapsed)
-			var laneKey any = Idx(report, "lane")
-			if !JSONEqual(Idx(report, "stage"), "local") {
-				laneKey = Idx(report, "lane")
-			} else {
-				laneKey = Str(Idx(report, "source")) + " · " + Str(Idx(report, "lane"))
-			}
-			laneStr := evidenceJSONKey(laneKey)
-			stage := Idx(report, "stage")
-			if !JSONEqual(result, "skip") {
-				lanes.Add(laneKey, 1)
-			}
-			if JSONEqual(result, "pass") && JSONEqual(stage, "nightly") {
-				nightly.Add(laneStr)
-			}
-			if JSONEqual(result, "pass") && (JSONEqual(stage, "ready") || JSONEqual(stage, "queue")) {
-				premergeLanes.Set(laneStr, evidenceAdd(premergeLanes.GetOr(laneStr, 0.0), elapsed))
-			}
-			if !JSONEqual(result, "fail") {
-				continue
-			}
-			if Truthy(infra) {
-				signals.Add("infra", 1)
-				continue
-			}
-			match := []any{Idx(report, "source"), Idx(report, "lane"), Idx(report, "stage")}
-			var later, sameSHA []testsMetricsObs
-			for _, o := range observations[i+1:] {
-				r := o.report
-				if JSONEqual([]any{Idx(r, "source"), Idx(r, "lane"), Idx(r, "stage")}, match) && !JSONEqual(Idx(r, "id"), Idx(report, "id")) {
-					later = append(later, o)
-				}
-			}
-			for _, o := range later {
-				if Truthy(Idx(report, "sha")) && JSONEqual(Idx(o.report, "sha"), Idx(report, "sha")) {
-					sameSHA = append(sameSHA, o)
-				}
-			}
-			flaky := false
-			for _, o := range sameSHA {
-				if JSONEqual(o.c[2], "pass") {
-					flaky = true
-				}
-			}
-			fixed := false
-			if !flaky && Idx(report, "pr") != nil && (JSONEqual(stage, "ready") || JSONEqual(stage, "local")) && Truthy(Idx(report, "sha")) {
-				for _, o := range later {
-					r := o.report
-					if JSONEqual(Idx(r, "pr"), Idx(report, "pr")) && Truthy(Idx(r, "sha")) && !JSONEqual(Idx(r, "sha"), Idx(report, "sha")) && JSONEqual(o.c[2], "pass") {
-						fixed = true
-						break
-					}
-				}
-			}
-			persistent := false
-			if !flaky && !fixed && Truthy(fingerprint) {
-				for _, o := range sameSHA {
-					if JSONEqual(o.c[2], "fail") && JSONEqual(o.c[5], fingerprint) && !Truthy(o.c[4]) {
-						persistent = true
-						break
-					}
-				}
-			}
-			switch {
-			case flaky:
-				signals.Add("flaky", 1)
-			case fixed:
-				prs.Add(Idx(report, "pr"))
-				signals.Add("real", 1)
-			case persistent:
-				signals.Add("persistent", 1)
-			default:
-				signals.Add("unknown", 1)
-			}
-		}
-		// The dict display evaluates "premerge" first; its defaultdict lookups
-		// add every nightly lane to premerge_lanes before "overlap" intersects.
-		premerge := []any{}
-		for _, k := range nightly.items {
-			ks := k.(string)
-			premergeLanes.SetDefault(ks, 0.0)
-			premerge = append(premerge, premergeLanes.Get(ks))
-		}
-		var overlap []any
-		for _, k := range nightly.items {
-			if premergeLanes.Has(k.(string)) {
-				overlap = append(overlap, k)
-			}
-		}
-		reportIDs := make([]any, len(observations))
-		for i, o := range observations {
-			reportIDs[i] = Idx(o.report, "id")
-		}
-		area := testsMetricsArea(Str(file))
-		row := NewMap(
-			"file", file,
-			"name", name,
-			"area", area,
-			"changed", changed(file),
-			"outcomes", outcomes.Map(),
-			"signals", signals.Map(),
-			"runs", len(observations),
-			"seconds", evidenceRound(evidenceSum(times), 2),
-			"median", evidenceRound(evidenceMedian(times), 3),
-			"prs", prs.Len(),
-			"pr_ids", evidenceSortKey(prs.items, func(v any) any { return v }),
-			"_prs", prs,
-			"lanes", lanes.Map(),
-			"_times", times,
-			"_report_ids", reportIDs,
-			"premerge", evidenceRound(evidenceSum(premerge), 2),
-			"overlap", evidenceSortKey(overlap, func(v any) any { return v }),
-		)
-		addEntry(fileEntries, file, row)
-		addEntry(areaEntries, area, row)
-		addEntry(tierEntries, testTier(file), row)
-	}
-
-	sourceFiles := func(kind string, name any) int {
-		count := 0
-		for _, file := range tracked {
-			var label any
-			if kind == "area" {
-				label = testsMetricsArea(file)
-			} else {
-				label = testTier(file)
-			}
-			if JSONEqual(label, name) {
-				count++
-			}
-		}
-		return count
-	}
-	files := []any{}
-	for _, k := range fileEntries.keys {
-		file := fileEntries.names[k]
-		files = append(files, NewMap(
-			"name", file,
-			"area", testsMetricsArea(Str(file)),
-			"tier", testTier(file),
-			"changed", changed(file),
-			"portable", evidenceAsMap(tiers.GetOr(Str(file), NewMap())).GetOr("portable", false),
-		).Update(rollup(fileEntries.items[k])))
-	}
-	var allItems []*Map
-	for _, k := range fileEntries.keys {
-		allItems = append(allItems, fileEntries.items[k]...)
-	}
-	tests := []any{}
-	for _, item := range allItems {
-		public := NewMap()
-		for _, k := range item.Keys() {
-			if !strings.HasPrefix(k, "_") {
-				public.Set(k, item.Get(k))
-			}
-		}
-		tests = append(tests, public)
-	}
-	neg := func(v any) any { return evidenceSub(0, v) }
-	files = evidenceSortKey(files, func(v any) any { return neg(Idx(v, "seconds")) })
-	tests = evidenceSortKey(tests, func(v any) any { return []any{neg(Idx(v, "seconds")), Idx(v, "file"), Idx(v, "name")} })
-	groups := func(e *entries, kind string) []any {
-		keys := append([]string(nil), e.keys...)
-		sort.SliceStable(keys, func(a, b int) bool { return evidenceCompare(e.names[keys[a]], e.names[keys[b]]) < 0 })
-		out := []any{}
-		for _, k := range keys {
-			out = append(out, NewMap("name", e.names[k], "files", sourceFiles(kind, e.names[k])).Update(rollup(e.items[k])))
-		}
-		return out
-	}
-	return NewMap(
-		"sources", reportData.GetOr("sources", []any{}),
-		"from", reportData.Get("from"),
-		"to", reportData.Get("to"),
-		"tests", tests,
-		"files", files,
-		"tracked_files", len(tracked),
-		"totals", rollup(allItems),
-		"areas", groups(areaEntries, "area"),
-		"tiers", groups(tierEntries, "tier"),
-	)
+// orderedSet is an insertion-ordered set.
+type orderedSet[T comparable] struct {
+	items []T
+	seen  map[T]bool
 }
 
-// evidenceSet is an insertion-ordered set with Python equality.
-type evidenceSet struct {
-	items []any
-	keys  map[string]bool
-}
-
-func (s *evidenceSet) Add(v any) {
-	if s.keys == nil {
-		s.keys = map[string]bool{}
+func (s *orderedSet[T]) add(v T) {
+	if s.seen == nil {
+		s.seen = map[T]bool{}
 	}
-	k := evidenceHashKey(v)
-	if !s.keys[k] {
-		s.keys[k] = true
+	if !s.seen[v] {
+		s.seen[v] = true
 		s.items = append(s.items, v)
 	}
 }
 
-func (s *evidenceSet) Len() int { return len(s.items) }
-
-// PyJSON keeps the set out of JSON (it never reaches output).
-func (s *evidenceSet) MarshalJSON() ([]byte, error) { return json.Marshal(s.items) }
-
-// testsMetricsRecommendations suggests expensive, flaky and movable checks.
-func testsMetricsRecommendations(rows []any, evidence *Map) *Map {
-	release, nightly := testsPolicyRelease(), testsPolicyNightly()
-	neg := func(v any) any { return evidenceSub(0, v) }
-	var expensive, flaky, move []any
-	for _, r := range rows {
-		row := evidenceAsMap(r)
-		name := IdxStr(row, "name")
-		if evidenceCompare(Idx(row, "hours"), 2) >= 0 && evidenceCompare(Idx(row, "allocated"), 5) >= 0 &&
-			!Truthy(evidenceAsMap(Idx(row, "outcomes")).Get("failure")) &&
-			!JSONEqual(Idx(row, "stage"), "release") && !JSONEqual(Idx(row, "stage"), "nightly") &&
-			!evidenceContains(release, Idx(row, "workflow")) &&
-			!(evidenceContains(nightly, Idx(row, "workflow")) && JSONEqual(Idx(row, "stage"), "main")) &&
-			!strings.HasPrefix(name, "install /") && !strings.HasPrefix(name, "install-lab /") {
-			expensive = append(expensive, row)
-		}
-		signals := evidenceAsMap(Idx(row, "signals"))
-		if evidenceCompare(signals.GetOr("flaky", 0), 2) >= 0 &&
-			evidenceFloat(Idx(signals, "flaky")) > evidenceFloat(evidenceSum(signals.Values()))/2 {
-			flaky = append(flaky, row)
+// classifyFailure is the signal of a failed observation given the ones
+// after it on the same source, lane and stage.
+func classifyFailure(o caseObservation, later []caseObservation) (signal string, fixedPR int) {
+	if o.Infra {
+		return "infra", 0
+	}
+	r := o.report
+	var sameSHA []caseObservation
+	for _, l := range later {
+		if r.SHA != "" && l.report.SHA == r.SHA {
+			sameSHA = append(sameSHA, l)
 		}
 	}
-	for _, t := range evidenceIter(Idx(evidence, "tests")) {
-		test := evidenceAsMap(t)
-		outcomes := evidenceAsMap(Idx(test, "outcomes"))
-		if Truthy(Idx(test, "premerge")) && evidenceCompare(outcomes.GetOr("pass", 0), 15) >= 0 && !Truthy(outcomes.Get("fail")) {
-			move = append(move, test)
-		}
+	if slices.ContainsFunc(sameSHA, func(l caseObservation) bool { return l.Outcome == "pass" }) {
+		return "flaky", 0
 	}
-	expensive = evidenceSortKey(expensive, func(v any) any { return neg(Idx(v, "hours")) })
-	flaky = evidenceSortKey(flaky, func(v any) any { return neg(Idx(v, "signals", "flaky")) })
-	move = evidenceSortKey(move, func(v any) any { return neg(Idx(v, "premerge")) })
-	if len(move) > 20 {
-		move = move[:20]
+	if r.PR != 0 && (r.Stage == "ready" || r.Stage == "local") && r.SHA != "" &&
+		slices.ContainsFunc(later, func(l caseObservation) bool {
+			return l.report.PR == r.PR && l.report.SHA != "" && l.report.SHA != r.SHA && l.Outcome == "pass"
+		}) {
+		return "real", r.PR
 	}
-	premerge := make([]any, len(move))
-	for i, t := range move {
-		premerge[i] = Idx(t, "premerge")
+	if o.Fingerprint != "" && slices.ContainsFunc(sameSHA, func(l caseObservation) bool {
+		return l.Outcome == "fail" && l.Fingerprint == o.Fingerprint && !l.Infra
+	}) {
+		return "persistent", 0
 	}
-	head := func(l []any, n int) []any {
-		if len(l) > n {
-			l = l[:n]
-		}
-		if l == nil {
-			return []any{}
-		}
-		return l
-	}
-	return NewMap(
-		"expensive", head(expensive, 5),
-		"flaky", head(flaky, 5),
-		"move", head(move, 20),
-		"move_hours", roundTo(evidenceDiv(evidenceSum(premerge), 3600), 3),
-	)
+	return "unknown", 0
 }
 
-// testsMetricsLocalJobs summarizes certification layers from local hosts.
-func testsMetricsLocalJobs(reportData *Map) []any {
-	days := testsInventoryDaysFloat()
-	start := evidenceTimestamp(app.Clock.Now().UTC().Add(-evidenceDays(days)))
-	durations := map[string][]float64{}
-	outcomes := map[string]*evidenceCounter{}
-	names := map[string]any{}
-	var order []string
-	for _, s := range evidenceIter(reportData.GetOr("sources", []any{})) {
-		for _, l := range evidenceIter(evidenceAsMap(s).GetOr("layers", []any{})) {
-			layer := evidenceIter(l)
-			if len(layer) < 3 {
-				panic(ValueError("not enough values to unpack (expected at least 3, got " + strconv.Itoa(len(layer)) + ")"))
+// summarizeTest builds a test's row from its observations (in time order).
+func summarizeTest(key testKey, observations []caseObservation) *testRow {
+	row := &testRow{File: key.file, Name: key.name, Outcomes: map[string]int{}, Signals: map[string]int{},
+		Lanes: map[string]int{}, Runs: len(observations), PRIDs: []int{}, Overlap: []string{}}
+	var prs orderedSet[int]
+	var nightly orderedSet[string]
+	premergeLanes := map[string]float64{}
+	for i, o := range observations {
+		r := o.report
+		row.Outcomes[o.Outcome]++
+		row.times = append(row.times, o.Seconds)
+		row.reportIDs = append(row.reportIDs, r.ID)
+		lane := r.Lane
+		if r.Stage == "local" {
+			lane = r.Source + " · " + r.Lane
+		}
+		if o.Outcome != "skip" {
+			row.Lanes[lane]++
+		}
+		if o.Outcome == "pass" && r.Stage == "nightly" {
+			nightly.add(lane)
+		}
+		if o.Outcome == "pass" && (r.Stage == "ready" || r.Stage == "queue") {
+			premergeLanes[lane] += o.Seconds
+		}
+		if o.Outcome != "fail" {
+			continue
+		}
+		var later []caseObservation
+		for _, l := range observations[i+1:] {
+			if (laneKey{l.report.Source, l.report.Lane, l.report.Stage} == laneKey{r.Source, r.Lane, r.Stage}) && l.report.ID != r.ID {
+				later = append(later, l)
 			}
-			at, name, seconds, details := layer[0], layer[1], layer[2], layer[3:]
-			if evidenceCompare(at, start) < 0 {
+		}
+		signal, pr := classifyFailure(o, later)
+		row.Signals[signal]++
+		if pr != 0 {
+			prs.add(pr)
+		}
+	}
+	premerge := 0.0
+	for _, lane := range nightly.items {
+		premerge += premergeLanes[lane]
+	}
+	row.Seconds = round2(sumFloats(row.times))
+	row.Median = roundTo(Median(row.times), 3)
+	row.PRs = len(prs.items)
+	row.PRIDs = append(row.PRIDs, slices.Sorted(slices.Values(prs.items))...)
+	row.Premerge = round2(premerge)
+	row.Overlap = append(row.Overlap, slices.Sorted(slices.Values(nightly.items))...)
+	return row
+}
+
+// rollupTests totals a group of tests.
+func rollupTests(items []*testRow) rollup {
+	r := rollup{Tests: len(items), Outcomes: map[string]int{}, Signals: map[string]int{}, Lanes: map[string]int{}}
+	durations := map[string]float64{} // per report
+	prs := map[int]bool{}
+	premerge := 0.0
+	for _, item := range items {
+		for k, n := range item.Outcomes {
+			r.Outcomes[k] += n
+		}
+		for k, n := range item.Signals {
+			r.Signals[k] += n
+		}
+		for k, n := range item.Lanes {
+			r.Lanes[k] += n
+		}
+		for i, id := range item.reportIDs {
+			durations[id] += item.times[i]
+		}
+		for _, pr := range item.PRIDs {
+			prs[pr] = true
+		}
+		premerge += item.Premerge
+	}
+	values := slices.Collect(maps.Values(durations))
+	r.Runs, r.Reports, r.PRs = total(r.Outcomes), len(durations), len(prs)
+	r.Seconds = round2(sumFloats(values))
+	if len(values) > 0 {
+		r.Median = roundTo(Median(values), 3)
+	}
+	r.Premerge = round2(premerge)
+	return r
+}
+
+// evidenceSummary classifies the per-test JUnit observations.
+func (tp *testsPolicy) evidenceSummary(ctx context.Context, reports reportsSnapshot, runs []actionsRun) (testEvidence, error) {
+	// The PRs whose head each SHA was, to attribute local reports.
+	window := map[string]*orderedSet[int]{}
+	addPR := func(sha string, pr int) {
+		if window[sha] == nil {
+			window[sha] = &orderedSet[int]{}
+		}
+		window[sha].add(pr)
+	}
+	for i := range runs {
+		if pr := runs[i].prNumber(); runs[i].Event == "pull_request" && pr != 0 {
+			addPR(runs[i].HeadSHA, pr)
+		}
+	}
+	for _, r := range reports.Reports {
+		if r.Stage == "ready" && r.PR != 0 {
+			addPR(r.SHA, r.PR)
+		}
+	}
+	indexed := map[testKey][]caseObservation{}
+	var keys []testKey
+	for i := range reports.Reports {
+		report := &reports.Reports[i]
+		if candidates := window[report.SHA]; report.Stage == "local" && candidates != nil && len(candidates.items) == 1 {
+			report.PR = candidates.items[0]
+		}
+		for _, c := range report.Tests {
+			k := testKey{c.File, c.Name}
+			if _, ok := indexed[k]; !ok {
+				keys = append(keys, k)
+			}
+			indexed[k] = append(indexed[k], caseObservation{report, c})
+		}
+	}
+
+	listed, err := checkoutGit(ctx, append([]string{"ls-files"}, P.Cfg.Tests.TestRoots...)...)
+	if err != nil {
+		return testEvidence{}, err
+	}
+	trackedSet := map[string]bool{}
+	for _, file := range splitLines(listed) {
+		if tp.testFile.MatchString(file) {
+			trackedSet[file] = true
+		}
+	}
+	tracked := slices.Sorted(maps.Keys(trackedSet))
+	tierInput := maps.Clone(trackedSet)
+	for _, k := range keys {
+		tierInput[k.file] = true
+	}
+	tiers, err := testTiers(ctx, slices.Collect(maps.Keys(tierInput)))
+	if err != nil {
+		return testEvidence{}, err
+	}
+	tier := func(file string) string { return cmp.Or(tiers[file].Tier, "unclassified") }
+	changes, err := sourceChanges(ctx, tracked)
+	if err != nil {
+		return testEvidence{}, err
+	}
+
+	type group struct {
+		names []string
+		items map[string][]*testRow
+	}
+	newGroup := func() *group { return &group{items: map[string][]*testRow{}} }
+	addTo := func(g *group, name string, row *testRow) {
+		if _, ok := g.items[name]; !ok {
+			g.names = append(g.names, name)
+		}
+		g.items[name] = append(g.items[name], row)
+	}
+	byFile, byArea, byTier := newGroup(), newGroup(), newGroup()
+	for _, k := range keys {
+		observations := indexed[k]
+		slices.SortStableFunc(observations, func(a, b caseObservation) int {
+			return cmp.Or(cmp.Compare(a.report.At, b.report.At), cmp.Compare(a.report.ID, b.report.ID))
+		})
+		row := summarizeTest(k, observations)
+		row.Area, row.Changed = tp.area(k.file), changes[k.file]
+		addTo(byFile, k.file, row)
+		addTo(byArea, row.Area, row)
+		addTo(byTier, tier(k.file), row)
+	}
+
+	files := []fileRow{}
+	var all []*testRow
+	for _, name := range byFile.names {
+		files = append(files, fileRow{Name: name, Area: tp.area(name), Tier: tier(name), Changed: changes[name],
+			Portable: tiers[name].Portable, rollup: rollupTests(byFile.items[name])})
+		all = append(all, byFile.items[name]...)
+	}
+	tests := slices.Clone(all)
+	if tests == nil {
+		tests = []*testRow{}
+	}
+	slices.SortStableFunc(files, func(a, b fileRow) int { return cmp.Compare(b.Seconds, a.Seconds) })
+	slices.SortStableFunc(tests, func(a, b *testRow) int {
+		return cmp.Or(cmp.Compare(b.Seconds, a.Seconds), cmp.Compare(a.File, b.File), cmp.Compare(a.Name, b.Name))
+	})
+	groups := func(g *group, label func(string) string) []groupRow {
+		out := []groupRow{}
+		for _, name := range slices.Sorted(slices.Values(g.names)) {
+			n := 0
+			for _, file := range tracked {
+				if label(file) == name {
+					n++
+				}
+			}
+			out = append(out, groupRow{Name: name, Files: n, rollup: rollupTests(g.items[name])})
+		}
+		return out
+	}
+	sources := reports.Sources
+	if sources == nil {
+		sources = []reportSource{}
+	}
+	return testEvidence{
+		Sources: sources, From: reports.From, To: reports.To,
+		Tests: tests, Files: files, TrackedFiles: len(tracked), Totals: rollupTests(all),
+		Areas: groups(byArea, tp.area), Tiers: groups(byTier, tier),
+	}, nil
+}
+
+// expensiveNoFailures reports a family with at least two runner hours over
+// five allocations and no failures.
+func (f *checkFamily) expensiveNoFailures() bool {
+	return f.Hours >= 2 && f.Allocated >= 5 && f.Outcomes["failure"] == 0
+}
+
+// mostlyFlaky reports a family most of whose classified failures are flaky.
+func (f *checkFamily) mostlyFlaky() bool {
+	flaky := f.Signals["flaky"]
+	return flaky >= 2 && float64(flaky) > float64(total(f.Signals))/2
+}
+
+// recommendations suggests expensive, flaky and movable checks.
+func (tp *testsPolicy) recommendations(rows []checkFamily, evidence testEvidence) suggestions {
+	release, nightly := tp.cfg.ReleaseWorkflows, tp.cfg.NightlyWorkflows
+	s := suggestions{Expensive: []checkFamily{}, Flaky: []checkFamily{}, Move: []*testRow{}}
+	for _, row := range rows {
+		if row.expensiveNoFailures() && row.Stage != "release" && row.Stage != "nightly" &&
+			!slices.Contains(release, row.Workflow) && !(slices.Contains(nightly, row.Workflow) && row.Stage == "main") &&
+			!strings.HasPrefix(row.Name, "install /") && !strings.HasPrefix(row.Name, "install-lab /") {
+			s.Expensive = append(s.Expensive, row)
+		}
+		if row.mostlyFlaky() {
+			s.Flaky = append(s.Flaky, row)
+		}
+	}
+	for _, t := range evidence.Tests {
+		if t.Premerge != 0 && t.Outcomes["pass"] >= 15 && t.Outcomes["fail"] == 0 {
+			s.Move = append(s.Move, t)
+		}
+	}
+	slices.SortStableFunc(s.Expensive, func(a, b checkFamily) int { return cmp.Compare(b.Hours, a.Hours) })
+	slices.SortStableFunc(s.Flaky, func(a, b checkFamily) int { return cmp.Compare(b.Signals["flaky"], a.Signals["flaky"]) })
+	slices.SortStableFunc(s.Move, func(a, b *testRow) int { return cmp.Compare(b.Premerge, a.Premerge) })
+	s.Expensive, s.Flaky, s.Move = s.Expensive[:min(5, len(s.Expensive))], s.Flaky[:min(5, len(s.Flaky))], s.Move[:min(20, len(s.Move))]
+	premerge := 0.0
+	for _, t := range s.Move {
+		premerge += t.Premerge
+	}
+	s.MoveHours = roundTo(premerge/3600, 3)
+	return s
+}
+
+// localJobs summarizes certification layers from local hosts.
+func localJobs(reports reportsSnapshot) []checkFamily {
+	activityDays := P.Cfg.Tests.ActivityDays
+	start := float64(app.Clock.Now().Add(-days(activityDays)).UnixMicro()) / 1e6
+	outcomes := map[string]map[string]int{}
+	durations := map[string][]float64{}
+	for _, s := range reports.Sources {
+		for _, layer := range s.Layers {
+			if layer.At < start {
 				continue
 			}
-			k := evidenceHashKey(name)
-			if outcomes[k] == nil {
-				outcomes[k] = newEvidenceCounter()
-				names[k] = name
-				order = append(order, k)
+			if outcomes[layer.Name] == nil {
+				outcomes[layer.Name] = map[string]int{}
 			}
-			var state any = "success"
-			if len(details) > 0 {
-				state = details[0]
-			}
-			outcomes[k].Add(state, 1)
-			if seconds != nil {
-				durations[k] = append(durations[k], evidenceDiv(seconds, 60))
+			outcomes[layer.Name][layer.State]++
+			if layer.Seconds != nil {
+				durations[layer.Name] = append(durations[layer.Name], *layer.Seconds/60)
 			}
 		}
 	}
-	sort.SliceStable(order, func(a, b int) bool { return evidenceCompare(names[order[a]], names[order[b]]) < 0 })
-	rows := []any{}
-	for _, k := range order {
-		counts, times := outcomes[k], durations[k]
-		signals := NewMap()
-		if counts.Get("failure") != 0 {
-			signals.Set("unknown", counts.Get("failure"))
+	rows := []checkFamily{}
+	for _, name := range slices.Sorted(maps.Keys(outcomes)) {
+		counts, times := outcomes[name], durations[name]
+		n := total(counts)
+		row := checkFamily{
+			Stage: "local", Workflow: "Certification", Name: name,
+			Why:      fmt.Sprintf("Checks the matching PR head on an owned machine. Duration known for %d of %d retained outcomes.", len(times), n),
+			Outcomes: counts, Signals: map[string]int{}, Allocated: n, PerDay: round2(float64(n) / activityDays),
 		}
-		var wall, hours any = nil, 0
+		if failures := counts["failure"]; failures != 0 {
+			row.Signals["unknown"] = failures
+		}
 		if len(times) > 0 {
-			wall = evidenceRound(evidenceMedian(ToAny(times)), 2)
-			hours = evidenceRound(evidenceDiv(evidenceSumFloats(times), 60), 2)
+			row.Wall = roundedPtr(round2(Median(times)))
+			row.Minutes = row.Wall
+			row.Hours = round2(sumFloats(times) / 60)
 		}
-		rows = append(rows, NewMap(
-			"stage", "local",
-			"workflow", "Certification",
-			"name", names[k],
-			"why", "Checks the matching PR head on an owned machine. Duration known for "+strconv.Itoa(len(times))+" of "+strconv.Itoa(counts.Total())+" retained outcomes.",
-			"outcomes", counts.Map(),
-			"signals", signals,
-			"allocated", counts.Total(),
-			"wall", wall,
-			"minutes", wall,
-			"hours", hours,
-			"per_day", roundTo(float64(counts.Total())/days, 2),
-		))
+		rows = append(rows, row)
 	}
 	return rows
 }
 
-// testsMetricsBuild writes the dashboard snapshot (CACHE).
-func testsMetricsBuild(fetchAnnotations bool) *Map {
-	activity := testsInventoryReadActivity()
-	reports := evidenceAsMap(testsInventoryLoad(testsReportsReports(), NewMap()))
-	rows, stats := testsMetricsJobsSummary(activity, fetchAnnotations)
-	evidence := testsMetricsEvidenceSummary(reports, evidenceIter(activity.GetOr("runs", []any{})))
-	var partial any = activity.GetOr("partial", false)
-	if !Truthy(partial) {
-		partial = Truthy(activity.Get("errors"))
+// buildTestsSnapshot writes the dashboard snapshot.
+func buildTestsSnapshot(ctx context.Context, fetchAnnotations bool) (testsSnapshot, error) {
+	tp, err := newTestsPolicy(P)
+	if err != nil {
+		return testsSnapshot{}, err
 	}
-	nightly := testsPolicyNightly()
-	var mainHours []any
+	activity, err := readActivity()
+	if err != nil {
+		return testsSnapshot{}, err
+	}
+	reports, err := readReports()
+	if err != nil {
+		return testsSnapshot{}, err
+	}
+	rows, stats, err := tp.jobsSummary(ctx, activity, fetchAnnotations)
+	if err != nil {
+		return testsSnapshot{}, err
+	}
+	evidence, err := tp.evidenceSummary(ctx, reports, activity.Runs)
+	if err != nil {
+		return testsSnapshot{}, err
+	}
+	policy, err := tp.workflowPolicies()
+	if err != nil {
+		return testsSnapshot{}, err
+	}
+	head, err := checkoutGit(ctx, "rev-parse", "--short", "HEAD")
+	if err != nil {
+		return testsSnapshot{}, err
+	}
+	mainHours := 0.0
 	for _, r := range rows {
-		if JSONEqual(Idx(r, "stage"), "main") && evidenceContains(nightly, Idx(r, "workflow")) {
-			mainHours = append(mainHours, Idx(r, "hours"))
+		if r.Stage == "main" && slices.Contains(tp.cfg.NightlyWorkflows, r.Workflow) {
+			mainHours += r.Hours
 		}
 	}
-	snapshot := NewMap(
-		"policy", testsPolicyWorkflowMap(),
-		"head", strings.TrimSpace(testsMetricsRepoGit("rev-parse", "--short", "HEAD")),
-		"activity_at", activity.Get("collected_at"),
-		"partial", partial,
-		"stats", stats,
-		"jobs", append(append([]any{}, rows...), testsMetricsLocalJobs(reports)...),
-		"job_errors", evidenceLen(activity.GetOr("errors", []any{})),
-		"historical_main_os_hours", evidenceRound(evidenceSum(mainHours), 2),
-		"evidence", evidence,
-		"suggestions", testsMetricsRecommendations(rows, evidence),
-	)
-	testsInventorySave(testsInventoryCache(), snapshot)
-	return snapshot
+	snapshot := testsSnapshot{
+		Policy:                policy,
+		Head:                  strings.TrimSpace(head),
+		ActivityAt:            activity.CollectedAt,
+		Partial:               activity.Partial || len(activity.Errors) > 0,
+		Stats:                 stats,
+		Jobs:                  append(slices.Clone(rows), localJobs(reports)...),
+		JobErrors:             len(activity.Errors),
+		HistoricalMainOSHours: round2(mainHours),
+		Evidence:              evidence,
+		Suggestions:           tp.recommendations(rows, evidence),
+	}
+	return snapshot, saveCompactJSON(testsInventoryCache(), snapshot)
 }
 
 // Data files this area writes (migrated by migrate-data).

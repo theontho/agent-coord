@@ -3,217 +3,273 @@ package main
 // Current CI routing, with short descriptions for dashboard readers.
 
 import (
+	"fmt"
 	"maps"
+	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/config"
 )
 
-func evidenceUTF8Valid(s string) bool   { return utf8.ValidString(s) }
-func evidenceQuoteMeta(s string) string { return regexp.QuoteMeta(s) }
-
-// testsPolicyNightly is tests.nightly_workflows (a set).
-func testsPolicyNightly() []any { return ToAny(P.Cfg.Tests.NightlyWorkflows) }
-
-// testsPolicyRelease is tests.release_workflows (a set).
-func testsPolicyRelease() []any { return ToAny(P.Cfg.Tests.ReleaseWorkflows) }
-
-// testsPolicyStages maps stage key -> [title, description], defaults
-// updated by tests.stage_descriptions.
-func testsPolicyStages() *Map {
-	stages := NewMap(
-		"ready", []any{"Ready PR", "Validate the current PR head."},
-		"queue", []any{"Merge queue", "Validate the proposed merge against the current base."},
-		"main", []any{"Push to base", "Checks run after changes reach the base branch."},
-		"nightly", []any{"Nightly backstop", "Run broader checks on a schedule."},
-		"release", []any{"Release", "Validate distributable artifacts and release-critical checks."},
-		"scheduled", []any{"Scheduled", "Recurring checks and maintenance."},
-		"local", []any{"Local certification", "Record evidence from configured hosts."},
-		"other", []any{"Other", "Checks outside the recurring pipeline."},
-	)
-	descriptions := P.Cfg.Tests.StageDescriptions
-	for _, key := range config.Ordered(P.Cfg, descriptions, "tests", "stage_descriptions") {
-		stages.Set(key, ToAny(descriptions[key]))
-	}
-	return stages
+// testsStage is a pipeline stage and its dashboard title.
+type testsStage struct {
+	Key, Title, Description string
 }
 
-// testsPolicyTable is a configured [tests.NAME] table of strings as a *Map.
-func testsPolicyTable(m map[string]string, name string) *Map {
-	return tableMap(m, config.Ordered(P.Cfg, m, "tests", name))
+var testsDefaultStages = []testsStage{
+	{"ready", "Ready PR", "Validate the current PR head."},
+	{"queue", "Merge queue", "Validate the proposed merge against the current base."},
+	{"main", "Push to base", "Checks run after changes reach the base branch."},
+	{"nightly", "Nightly backstop", "Run broader checks on a schedule."},
+	{"release", "Release", "Validate distributable artifacts and release-critical checks."},
+	{"scheduled", "Scheduled", "Recurring checks and maintenance."},
+	{"local", "Local certification", "Record evidence from configured hosts."},
+	{"other", "Other", "Checks outside the recurring pipeline."},
 }
 
-func testsPolicyDetails() *Map { return testsPolicyTable(P.Cfg.Tests.StageDetails, "stage_details") }
-
-func testsPolicyWorkflowPurposeMap() *Map {
-	return testsPolicyTable(P.Cfg.Tests.WorkflowPurpose, "workflow_purpose")
+// testsArea is a configured product area with its compiled pattern.
+type testsArea struct {
+	name string
+	re   *regexp.Regexp
 }
 
-func testsPolicyJobPurposeMap() *Map {
-	return testsPolicyTable(P.Cfg.Tests.JobPurpose, "job_purpose")
+// testsPolicy is the project's [tests] configuration with its patterns
+// compiled.
+type testsPolicy struct {
+	cfg  *config.Tests
+	base string
+	// stages are the defaults updated by tests.stage_descriptions.
+	stages                  []testsStage
+	areas                   []testsArea
+	releaseBranch, testFile *regexp.Regexp
+	artifact                *regexp.Regexp
+	junitClass, junitFile   *regexp.Regexp
 }
 
-// testsPolicyWorkflowMap reads the checkout's workflow files.
-func testsPolicyWorkflowMap() *Map {
-	result := NewMap()
-	for _, file := range evidenceGlob(testsInventoryRoot(), P.Cfg.Tests.WorkflowGlob) {
-		text := evidenceReadText(file)
-		base := filepath.Base(file)
-		name := base
-		for _, line := range splitLines(text) {
-			if strings.HasPrefix(line, "name: ") {
-				name = strings.TrimSpace(string([]rune(line)[6:]))
-				break
-			}
+// newTestsPolicy compiles p's [tests] patterns.
+func newTestsPolicy(p *Project) (*testsPolicy, error) {
+	t := &p.Cfg.Tests
+	tp := &testsPolicy{cfg: t, base: p.Base, stages: slices.Clone(testsDefaultStages)}
+	for _, key := range config.Ordered(p.Cfg, t.StageDescriptions, "tests", "stage_descriptions") {
+		d := t.StageDescriptions[key]
+		stage := testsStage{key, d.Title, d.Description}
+		if i := slices.IndexFunc(tp.stages, func(s testsStage) bool { return s.Key == key }); i >= 0 {
+			tp.stages[i] = stage
+		} else {
+			tp.stages = append(tp.stages, stage)
 		}
-		triggers := testsPolicySection(text, "on")
-		jobs := testsPolicySection(text, "jobs")
-		result.Set(base, NewMap(
-			"name", name,
-			"triggers", evidenceFindAll(`(?m)^  ([\w-]+):`, triggers),
-			"jobs", evidenceFindAll(`(?m)^  ([\w-]+):`, jobs),
-			"cron", evidenceFindAll(`(?m)^\s+- cron: ["']?([^"'\n#]+)`, triggers),
-			"purpose", testsPolicyWorkflowPurposeMap().GetOr(evidencePathStem(base), ""),
-		))
 	}
-	return result
-}
-
-// evidenceReadText is Path.read_text(): strict UTF-8 with universal newlines.
-func evidenceReadText(path string) string {
-	text := ReadText(path)
-	if !evidenceUTF8Valid(text) {
-		panic(&PyErr{Type: "UnicodeDecodeError", Msg: "'utf-8' codec can't decode bytes in " + strconv.Quote(path)})
+	for _, a := range p.Cfg.TestAreas() {
+		re, err := regexp.Compile(a.Pattern)
+		if err != nil {
+			return nil, fmt.Errorf("tests.areas.%s: %w", a.Name, err)
+		}
+		tp.areas = append(tp.areas, testsArea{a.Name, re})
 	}
-	return evidenceUniversalNewlines(text)
-}
-
-func evidenceUniversalNewlines(s string) string {
-	return strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n")
-}
-
-// evidenceFindAll is re.findall with one group.
-func evidenceFindAll(pattern, s string) []any {
-	out := []any{}
-	for _, m := range evidenceRegex(pattern).FindAllStringSubmatch(s, -1) {
-		out = append(out, m[1])
+	for _, c := range []struct {
+		key, pattern string
+		dst          **regexp.Regexp
+	}{
+		{"release_branch_pattern", t.ReleaseBranchPattern, &tp.releaseBranch},
+		{"test_file_pattern", t.TestFilePattern, &tp.testFile},
+		{"artifact_pattern", t.ArtifactPattern, &tp.artifact},
+		{"junit_class_pattern", t.JUnitClassPattern, &tp.junitClass},
+		{"junit_file_pattern", t.JUnitFilePattern, &tp.junitFile},
+	} {
+		re, err := fullPattern(c.pattern)
+		if err != nil {
+			return nil, fmt.Errorf("tests.%s: %w", c.key, err)
+		}
+		*c.dst = re
 	}
-	return out
+	return tp, nil
 }
 
-// testsPolicySection returns the indented block under a top-level key.
-func testsPolicySection(text, name string) string {
-	m := evidenceSearch(`(?m)^`+evidenceQuoteMeta(name)+`:\s*\n((?:[ \t#].*\n|\n)*)`, text)
-	if m == nil {
-		return ""
+// fullPattern compiles a pattern that must match a whole string.
+func fullPattern(pattern string) (*regexp.Regexp, error) {
+	return regexp.Compile(`\A(?:` + pattern + `)\z`)
+}
+
+// stageTitle is a stage's title (its key when it is not a known stage).
+func (tp *testsPolicy) stageTitle(key string) string {
+	for _, s := range tp.stages {
+		if s.Key == key {
+			return s.Title
+		}
 	}
-	return m[1]
+	return key
 }
 
-// testsPolicyStage classifies a run into a pipeline stage.
-func testsPolicyStage(workflow, event, branch string) string {
-	if stage, ok := P.Cfg.Tests.EventStages[event]; ok {
+// area is the configured product area of a test file.
+func (tp *testsPolicy) area(file string) string {
+	name := pathName(file)
+	for _, a := range tp.areas {
+		if a.re.MatchString(name) {
+			return a.name
+		}
+	}
+	return "Other functionality"
+}
+
+// stage classifies a run into a pipeline stage.
+func (tp *testsPolicy) stage(workflow, event, branch string) string {
+	if stage, ok := tp.cfg.EventStages[event]; ok {
 		return stage
 	}
-	if event == "merge_group" {
+	switch event {
+	case "merge_group":
 		return "queue"
-	}
-	if event == "pull_request" || event == "pull_request_target" {
+	case "pull_request", "pull_request_target":
 		return "ready"
 	}
-	if slices.Contains(P.Cfg.Tests.ReleaseAlways, workflow) ||
-		(evidenceContains(testsPolicyRelease(), workflow) && event == "workflow_dispatch" &&
-			evidenceFull(P.Cfg.Tests.ReleaseBranchPattern, branch) != nil) {
+	if slices.Contains(tp.cfg.ReleaseAlways, workflow) ||
+		(slices.Contains(tp.cfg.ReleaseWorkflows, workflow) && event == "workflow_dispatch" && tp.releaseBranch.MatchString(branch)) {
 		return "release"
 	}
 	if event == "schedule" {
-		if evidenceContains(testsPolicyNightly(), workflow) {
+		if slices.Contains(tp.cfg.NightlyWorkflows, workflow) {
 			return "nightly"
 		}
 		return "scheduled"
 	}
-	if event == "push" && branch == P.Base {
+	if event == "push" && branch == tp.base {
 		return "main"
 	}
 	return "other"
 }
 
-// testsPolicyStageWorkflows lists workflow files that run in a stage.
-func testsPolicyStageWorkflows(policy *Map, key string) []string {
-	release, nightly := testsPolicyRelease(), testsPolicyNightly()
-	matches := func(file string, triggers []any) bool {
-		switch explicit := P.Cfg.Tests.StageWorkflows[key].(type) {
-		case string:
-			return strings.Contains(explicit, file)
-		case map[string]any:
-			_, ok := explicit[file]
-			return ok
-		case []any:
-			return evidenceContains(explicit, file)
-		case nil:
-		default:
-			return false
+// workflowPolicy is what the dashboard shows of one workflow file.
+type workflowPolicy struct {
+	Name     string   `json:"name"`
+	Triggers []string `json:"triggers"`
+	Jobs     []string `json:"jobs"`
+	Cron     []string `json:"cron"`
+	Purpose  string   `json:"purpose"`
+}
+
+var (
+	workflowKeyRe  = regexp.MustCompile(`(?m)^  ([\w-]+):`)
+	workflowCronRe = regexp.MustCompile(`(?m)^\s+- cron: ["']?([^"'\n#]+)`)
+)
+
+// workflowPolicies reads the checkout's workflow files, keyed by file name.
+func (tp *testsPolicy) workflowPolicies() (map[string]workflowPolicy, error) {
+	result := map[string]workflowPolicy{}
+	files, err := globPaths(P.Checkout, tp.cfg.WorkflowGlob)
+	if err != nil {
+		return nil, err
+	}
+	for _, file := range files {
+		data, err := os.ReadFile(file)
+		if err != nil {
+			return nil, err
 		}
-		eventStages := P.Cfg.Tests.EventStages
-		if slices.Contains(slices.Collect(maps.Values(eventStages)), key) {
-			for _, trigger := range triggers {
-				if t, ok := trigger.(string); ok && eventStages[t] == key {
-					return true
-				}
+		if !utf8.Valid(data) {
+			return nil, fmt.Errorf("%s: not UTF-8 text", file)
+		}
+		text := strings.ReplaceAll(strings.ReplaceAll(string(data), "\r\n", "\n"), "\r", "\n")
+		base := filepath.Base(file)
+		name := base
+		for _, line := range strings.Split(text, "\n") {
+			if rest, ok := strings.CutPrefix(line, "name: "); ok {
+				name = strings.TrimSpace(rest)
+				break
 			}
-			return false
 		}
-		has := func(t string) bool { return evidenceContains(triggers, t) }
+		triggers, jobs := workflowSection(text, "on"), workflowSection(text, "jobs")
+		result[base] = workflowPolicy{
+			Name:     name,
+			Triggers: submatches(workflowKeyRe, triggers),
+			Jobs:     submatches(workflowKeyRe, jobs),
+			Cron:     submatches(workflowCronRe, triggers),
+			Purpose:  tp.cfg.WorkflowPurpose[pathStem(base)],
+		}
+	}
+	return result, nil
+}
+
+// submatches lists the first group of every match of re in s.
+func submatches(re *regexp.Regexp, s string) []string {
+	out := []string{}
+	for _, m := range re.FindAllStringSubmatch(s, -1) {
+		out = append(out, m[1])
+	}
+	return out
+}
+
+// workflowSection returns the indented block under a top-level key.
+func workflowSection(text, name string) string {
+	re := regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(name) + `:\s*\n((?:[ \t#].*\n|\n)*)`)
+	if m := re.FindStringSubmatch(text); m != nil {
+		return m[1]
+	}
+	return ""
+}
+
+// stageWorkflows lists the workflow files (sorted) that run in a stage.
+func (tp *testsPolicy) stageWorkflows(policy map[string]workflowPolicy, key string) []string {
+	release, nightly := tp.cfg.ReleaseWorkflows, tp.cfg.NightlyWorkflows
+	explicit, hasExplicit := tp.cfg.StageWorkflows[key]
+	eventStage := slices.Contains(slices.Collect(maps.Values(tp.cfg.EventStages)), key)
+	matches := func(file string, triggers []string) bool {
+		if hasExplicit {
+			return explicit.Selects(file)
+		}
+		if eventStage {
+			return slices.ContainsFunc(triggers, func(t string) bool { return tp.cfg.EventStages[t] == key })
+		}
+		has := func(t string) bool { return slices.Contains(triggers, t) }
 		switch key {
 		case "release":
-			return evidenceContains(release, file)
+			return slices.Contains(release, file)
 		case "ready":
 			return has("pull_request") || has("pull_request_target")
 		case "queue":
 			return has("merge_group")
 		case "main":
-			return has("push") && !evidenceContains(release, file) && !evidenceContains(nightly, file)
+			return has("push") && !slices.Contains(release, file) && !slices.Contains(nightly, file)
 		case "nightly":
-			return evidenceContains(nightly, file)
+			return slices.Contains(nightly, file)
 		case "scheduled":
-			return has("schedule") && !evidenceContains(nightly, file)
+			return has("schedule") && !slices.Contains(nightly, file)
 		}
 		return key == "other" && has("workflow_dispatch")
 	}
 	out := []string{}
-	for _, file := range policy.Keys() {
-		if matches(file, evidenceIter(Idx(policy, file, "triggers"))) {
+	for _, file := range slices.Sorted(maps.Keys(policy)) {
+		if matches(file, policy[file].Triggers) {
 			out = append(out, file)
 		}
 	}
 	return out
 }
 
-// testsPolicyFamily groups shards and matrix legs under one job family.
-func testsPolicyFamily(name string) string {
+var (
+	jobShardRe  = regexp.MustCompile(`\A(?:all|native|core(?:-\d+)?|integration|shard-\d+)\z`)
+	jobMatrixRe = regexp.MustCompile(` \([^()]*(?:, |\bx64\b|\barm64\b|\blatest\b)[^()]*\)\z`)
+)
+
+// jobFamily groups shards and matrix legs under one job family.
+func jobFamily(name string) string {
 	if name == "required (draft)" {
 		return "required"
 	}
-	if strings.Contains(name, " / ") {
-		parts := strings.Split(name, " / ")
-		if evidenceFull(`all|native|core(?:-\d+)?|integration|shard-\d+`, parts[len(parts)-1]) != nil {
-			return strings.Join(parts[:len(parts)-1], " / ")
-		}
+	parts := strings.Split(name, " / ")
+	if len(parts) > 1 && jobShardRe.MatchString(parts[len(parts)-1]) {
+		return strings.Join(parts[:len(parts)-1], " / ")
 	}
-	return evidenceRegex(` \([^()]*(?:, |\bx64\b|\barm64\b|\blatest\b)[^()]*\)(\n?)\z`).ReplaceAllString(name, "${1}")
+	return jobMatrixRe.ReplaceAllString(name, "")
 }
 
-// testsPolicyJobPurpose describes a job for dashboard readers.
-func testsPolicyJobPurpose(workflow, name string) any {
+// jobPurpose describes a job for dashboard readers.
+func (tp *testsPolicy) jobPurpose(workflow, name string) string {
 	parts := strings.Split(name, " / ")
 	last := strings.ToLower(parts[len(parts)-1])
-	jobPurpose := testsPolicyJobPurposeMap()
-	if v, ok := jobPurpose.Lookup(last); ok {
+	if v, ok := tp.cfg.JobPurpose[last]; ok {
 		return v
 	}
 	for _, key := range []string{"test-ubuntu", "test-windows", "test-macos", "native-arm64"} {
@@ -221,12 +277,17 @@ func testsPolicyJobPurpose(workflow, name string) any {
 			return "Runs the CLI tests on the named operating system; shards share the workload."
 		}
 	}
-	purpose := testsPolicyWorkflowPurposeMap()
-	if last == "gitleaks" {
-		return purpose.GetOr("gitleaks", "Scans for leaked secrets.")
+	purpose := func(key, def string) string {
+		if v, ok := tp.cfg.WorkflowPurpose[key]; ok {
+			return v
+		}
+		return def
 	}
-	if last == "optional-tools" {
-		return purpose.GetOr("optional_tools", "Checks optional tools.")
+	switch last {
+	case "gitleaks":
+		return purpose("gitleaks", "Scans for leaked secrets.")
+	case "optional-tools":
+		return purpose("optional_tools", "Checks optional tools.")
 	}
-	return purpose.GetOr(evidencePathStem(workflow), "Runs validation described in the workflow definition.")
+	return purpose(pathStem(workflow), "Runs validation described in the workflow definition.")
 }

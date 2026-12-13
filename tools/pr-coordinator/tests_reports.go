@@ -1,614 +1,514 @@
 package main
 
-// Bounded, read-only collection of hosted and local pytest evidence
-//. The scanners sent to hosts stay the original Python and
-// PowerShell text; only the controller side is Go.
+// Bounded, read-only collection of hosted and local pytest evidence. The
+// scanners sent to hosts are Python and PowerShell scripts; only the
+// controller side is Go.
 
 import (
 	"archive/zip"
 	"bytes"
 	"cmp"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"maps"
 	"math"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 	"unicode/utf16"
+
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/config"
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
 
 const testsReportsDoc = "Bounded, read-only collection of hosted and local pytest evidence."
 
 func init() { registerCommand("reports", testsReportsMain) }
 
-func testsReportsReports() string     { return filepath.Join(P.Data, "tests_inventory_reports.json") }
-func testsReportsReportCache() string { return filepath.Join(P.Data, "tests_inventory_reports") }
-func testsReportsWindow() float64     { return P.Cfg.Tests.ReportDays }
+func testsReportsPath() string     { return filepath.Join(P.Data, "tests_inventory_reports.json") }
+func testsReportsCacheDir() string { return filepath.Join(P.Data, "tests_inventory_reports") }
 
-const testsReportsMaxXML = 16 * 1024 * 1024
+const (
+	maxJUnitXML  = 16 * 1024 * 1024
+	hostedSource = "GitHub Actions"
+)
 
-func testsReportsMaxHostedRunsPerStage() int {
-	return max(2, P.Cfg.Tests.MaxHostedRunsPerStage)
-}
-
-func testsReportsTestArtifact() string { return P.Cfg.Tests.ArtifactPattern }
-func testsReportsXMLFiles() []any      { return ToAny(P.Cfg.Tests.ArtifactXMLNames) }
-func testsReportsClassPattern() string { return P.Cfg.Tests.JUnitClassPattern }
-func testsReportsFilePattern() string  { return P.Cfg.Tests.JUnitFilePattern }
-func testsReportsPathPrefix() string   { return P.Cfg.Tests.JUnitPathPrefix }
-
-// testsReportsEnv matches environment (not product) failure text.
-const testsReportsEnv = `(?i)no space left on device|disk quota exceeded|connection (?:reset|refused|timed out)|` +
+// environmentFailureRe matches environment (not product) failure text.
+var environmentFailureRe = regexp.MustCompile(`(?i)no space left on device|disk quota exceeded|connection (?:reset|refused|timed out)|` +
 	`temporary failure in name resolution|runner (?:lost|disconnected)|` +
 	`resource temporarily unavailable|no matching distribution found|` +
 	`failed to (?:install|download) (?:locked|dependency|dependencies)|` +
-	`(?:command not found|dependency unavailable)`
+	`(?:command not found|dependency unavailable)`)
 
-// ---- minimal ElementTree ----
+// ---- records ----
 
-// evidenceElement is an xml.etree Element: tag, attributes, text before
-// the first child, and children.
-type evidenceElement struct {
-	Tag      string
-	Attrs    map[string]string
-	Text     *string
-	Children []*evidenceElement
+// junitCase is one test case outcome. In JSON it is the array
+// [file, name, outcome, seconds, environment failure, fingerprint].
+type junitCase struct {
+	File, Name string
+	Outcome    string // pass, fail or skip
+	Seconds    float64
+	// Infra marks a failure whose text names an environment problem.
+	Infra bool
+	// Fingerprint identifies a failure's normalized last message line.
+	Fingerprint string
 }
 
-func (e *evidenceElement) Get(name string) (string, bool) {
-	v, ok := e.Attrs[name]
-	return v, ok
+func (c junitCase) MarshalJSON() ([]byte, error) {
+	return state.Marshal([]any{c.File, c.Name, c.Outcome, c.Seconds, c.Infra, c.Fingerprint})
 }
 
-// Iter yields e and its descendants with the given tag (document order).
-func (e *evidenceElement) Iter(tag string, fn func(*evidenceElement)) {
-	if e.Tag == tag {
-		fn(e)
+func (c *junitCase) UnmarshalJSON(b []byte) error {
+	var fields []json.RawMessage
+	if err := json.Unmarshal(b, &fields); err != nil {
+		return err
 	}
-	for _, c := range e.Children {
-		c.Iter(tag, fn)
+	if len(fields) != 6 {
+		return fmt.Errorf("test case has %d fields, want 6", len(fields))
 	}
+	for i, dst := range []any{&c.File, &c.Name, &c.Outcome, &c.Seconds, &c.Infra, &c.Fingerprint} {
+		if err := json.Unmarshal(fields[i], dst); err != nil {
+			return fmt.Errorf("test case field %d: %w", i, err)
+		}
+	}
+	return nil
 }
 
-func evidenceXMLName(n xml.Name) string {
-	if n.Space != "" {
-		return "{" + n.Space + "}" + n.Local
-	}
-	return n.Local
+// junitReport is one JUnit report: a hosted artifact or a local XML file.
+type junitReport struct {
+	ID          string      `json:"id"`
+	Run         string      `json:"run"`
+	Source      string      `json:"source"`
+	Stage       string      `json:"stage"`
+	Lane        string      `json:"lane"`
+	SHA         string      `json:"sha"`
+	ObservedSHA string      `json:"observed_sha"`
+	PR          int         `json:"pr,omitempty"`
+	At          string      `json:"at"`
+	Tests       []junitCase `json:"tests"`
 }
 
-// evidenceParseXML is ET.fromstring; malformed input raises ParseError.
-func evidenceParseXML(data []byte) *evidenceElement {
+// certLayer is a certification layer outcome read from a host's logs. In
+// JSON it is the array [at, name, seconds or null, state].
+type certLayer struct {
+	At      float64
+	Name    string
+	Seconds *float64
+	State   string
+}
+
+func (l certLayer) MarshalJSON() ([]byte, error) {
+	return state.Marshal([]any{l.At, l.Name, l.Seconds, l.State})
+}
+
+func (l *certLayer) UnmarshalJSON(b []byte) error {
+	var fields []json.RawMessage
+	if err := json.Unmarshal(b, &fields); err != nil {
+		return err
+	}
+	if len(fields) < 3 {
+		return fmt.Errorf("certification layer has %d fields, want at least 3", len(fields))
+	}
+	*l = certLayer{State: "success"}
+	dst := []any{&l.At, &l.Name, &l.Seconds, &l.State}
+	for i := range min(len(fields), len(dst)) {
+		if err := json.Unmarshal(fields[i], dst[i]); err != nil {
+			return fmt.Errorf("certification layer field %d: %w", i, err)
+		}
+	}
+	return nil
+}
+
+// reportSource summarizes one evidence source: a host scan (Found, Logs,
+// Layers, or Error) or the hosted collection (Selected, Errors).
+type reportSource struct {
+	Source   string         `json:"source"`
+	Reports  int            `json:"reports"`
+	Error    string         `json:"error,omitempty"`
+	Found    *int           `json:"found,omitempty"`
+	Logs     *int           `json:"logs,omitempty"`
+	Layers   []certLayer    `json:"layers,omitempty"`
+	Selected map[string]int `json:"selected,omitempty"`
+	Errors   *int           `json:"errors,omitempty"`
+}
+
+// summary is a one-line description of the source for the terminal.
+func (s reportSource) summary() string {
+	parts := []string{fmt.Sprintf("%d reports", s.Reports)}
+	if s.Error != "" {
+		parts = append(parts, "unavailable: "+s.Error)
+	}
+	if s.Found != nil {
+		parts = append(parts, fmt.Sprintf("%d XML files", *s.Found))
+	}
+	if s.Logs != nil {
+		parts = append(parts, fmt.Sprintf("%d logs, %d layers", *s.Logs, len(s.Layers)))
+	}
+	if s.Errors != nil {
+		parts = append(parts, fmt.Sprintf("%d errors", *s.Errors))
+	}
+	return s.Source + ": " + strings.Join(parts, ", ")
+}
+
+// reportsSnapshot is tests_inventory_reports.json.
+type reportsSnapshot struct {
+	From    string         `json:"from"`
+	To      string         `json:"to"`
+	Sources []reportSource `json:"sources"`
+	Reports []junitReport  `json:"reports"`
+}
+
+// readReports reads the reports snapshot (empty when there is none).
+func readReports() (reportsSnapshot, error) {
+	var r reportsSnapshot
+	err := readJSON(testsReportsPath(), &r)
+	if errors.Is(err, fs.ErrNotExist) {
+		return reportsSnapshot{}, nil
+	}
+	return r, err
+}
+
+// ---- JUnit XML ----
+
+var (
+	xmlDoctypeRe = regexp.MustCompile(`(?i)<!\s*(?:DOCTYPE|ENTITY)`)
+	failureIDRe  = regexp.MustCompile(`0x[0-9a-fA-F]+|\b\d{3,}\b`)
+)
+
+type xmlTestcase struct {
+	Classname string     `xml:"classname,attr"`
+	File      string     `xml:"file,attr"`
+	Name      string     `xml:"name,attr"`
+	Time      string     `xml:"time,attr"`
+	Children  []xmlChild `xml:",any"`
+}
+
+type xmlChild struct {
+	XMLName xml.Name
+	Message string `xml:"message,attr"`
+	Text    string `xml:",chardata"`
+}
+
+// latin1Reader decodes ISO-8859-1 input.
+func latin1Reader(r io.Reader) (io.Reader, error) {
+	raw, err := io.ReadAll(r)
+	if err != nil {
+		return nil, err
+	}
+	runes := make([]rune, len(raw))
+	for i, b := range raw {
+		runes[i] = rune(b)
+	}
+	return strings.NewReader(string(runes)), nil
+}
+
+// parseJUnit reads the test cases of a JUnit XML report.
+func (tp *testsPolicy) parseJUnit(data []byte) ([]junitCase, error) {
+	if len(data) > maxJUnitXML || xmlDoctypeRe.Match(data) {
+		return nil, errors.New("oversized XML or unsupported document type")
+	}
 	dec := xml.NewDecoder(bytes.NewReader(data))
-	dec.Strict = true
 	dec.CharsetReader = func(label string, input io.Reader) (io.Reader, error) {
 		switch strings.ToLower(label) {
 		case "utf-8", "utf8", "us-ascii", "ascii":
 			return input, nil
 		case "iso-8859-1", "latin-1", "latin1":
-			raw, err := io.ReadAll(input)
-			if err != nil {
-				return nil, err
-			}
-			runes := make([]rune, len(raw))
-			for i, b := range raw {
-				runes[i] = rune(b)
-			}
-			return strings.NewReader(string(runes)), nil
+			return latin1Reader(input)
 		}
 		return nil, fmt.Errorf("unknown encoding: %s", label)
 	}
-	var root *evidenceElement
-	var stack []*evidenceElement
-	fail := func(msg string) {
-		panic(&PyErr{Type: "ParseError", Msg: msg})
-	}
+	cases := []junitCase{}
 	for {
 		tok, err := dec.Token()
 		if err == io.EOF {
-			break
+			return cases, nil
 		}
 		if err != nil {
-			fail(err.Error())
+			return nil, fmt.Errorf("invalid JUnit XML: %w", err)
 		}
-		switch t := tok.(type) {
-		case xml.StartElement:
-			if root != nil && len(stack) == 0 {
-				fail("junk after document element")
-			}
-			el := &evidenceElement{Tag: evidenceXMLName(t.Name), Attrs: map[string]string{}}
-			for _, a := range t.Attr {
-				if a.Name.Space == "xmlns" || (a.Name.Space == "" && a.Name.Local == "xmlns") {
-					continue
-				}
-				el.Attrs[evidenceXMLName(a.Name)] = a.Value
-			}
-			if len(stack) > 0 {
-				parent := stack[len(stack)-1]
-				parent.Children = append(parent.Children, el)
-			} else {
-				root = el
-			}
-			stack = append(stack, el)
-		case xml.EndElement:
-			stack = stack[:len(stack)-1]
-		case xml.CharData:
-			if len(stack) == 0 {
-				if root != nil && strings.TrimSpace(string(t)) != "" {
-					fail("junk after document element")
-				}
-				continue
-			}
-			cur := stack[len(stack)-1]
-			if len(cur.Children) == 0 {
-				s := string(t)
-				if cur.Text != nil {
-					s = *cur.Text + s
-				}
-				cur.Text = &s
-			}
+		start, ok := tok.(xml.StartElement)
+		if !ok || start.Name.Local != "testcase" || start.Name.Space != "" {
+			continue
+		}
+		var tc xmlTestcase
+		if err := dec.DecodeElement(&tc, &start); err != nil {
+			return nil, fmt.Errorf("invalid JUnit XML: %w", err)
+		}
+		c, ok, err := tp.junitCase(tc)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			cases = append(cases, c)
 		}
 	}
-	if root == nil {
-		fail("no element found")
-	}
-	if len(stack) != 0 {
-		fail("no element found")
-	}
-	return root
 }
 
-// testsReportsCases parses JUnit XML into [file, name, outcome, seconds,
-// environment failure, fingerprint] rows.
-func testsReportsCases(data []byte) []any {
-	if len(data) > testsReportsMaxXML || evidenceRegex(`(?i)<!\s*(?:DOCTYPE|ENTITY)`).Match(data) {
-		panic(ValueError("oversized XML or unsupported document type"))
+// junitCase maps a testcase element to a test file and ID; ok is false for
+// elements that are not test cases of a test file (e.g. collection errors).
+func (tp *testsPolicy) junitCase(tc xmlTestcase) (junitCase, bool, error) {
+	rawPath := strings.ReplaceAll(tc.File, `\`, "/")
+	var file, testClass string
+	if m := tp.junitClass.FindStringSubmatch(tc.Classname); m != nil {
+		if len(m) != 3 {
+			return junitCase{}, false, errors.New("tests.junit_class_pattern must have two groups: module and class")
+		}
+		file = strings.ReplaceAll(m[1], ".", "/") + ".py"
+		if prefix := tp.cfg.JUnitPathPrefix; !strings.HasPrefix(file, prefix) {
+			file = prefix + file
+		}
+		testClass = m[2]
+	} else if tp.junitFile.MatchString(rawPath) {
+		file = rawPath
+	} else {
+		return junitCase{}, false, nil
 	}
-	classPattern, filePattern, prefix := testsReportsClassPattern(), testsReportsFilePattern(), testsReportsPathPrefix()
-	result := []any{}
-	evidenceParseXML(data).Iter("testcase", func(c *evidenceElement) {
-		klass, _ := c.Get("classname")
-		rawPath, _ := c.Get("file")
-		rawPath = strings.ReplaceAll(rawPath, `\`, "/")
-		var file string
-		var testClass any
-		if m := evidenceFull(classPattern, klass); m != nil {
-			if len(m) != 3 {
-				panic(ValueError(fmt.Sprintf("too many values to unpack (expected 2, got %d)", len(m)-1)))
-			}
-			module := evidenceGroup(m, 1)
-			testClass = evidenceGroup(m, 2)
-			file = strings.ReplaceAll(Str(module), ".", "/") + ".py"
-			if !strings.HasPrefix(file, prefix) {
-				file = prefix + file
-			}
-		} else if evidenceFull(filePattern, rawPath) != nil {
-			file = rawPath
-		} else {
-			return
+	var parts []string
+	for _, p := range []string{testClass, tc.Name} {
+		if p != "" {
+			parts = append(parts, p)
 		}
-		var parts []string
-		if s, ok := testClass.(string); ok && s != "" {
-			parts = append(parts, s)
+	}
+	if len(parts) == 0 {
+		return junitCase{}, false, nil
+	}
+	c := junitCase{File: file, Name: strings.Join(parts, "::"), Outcome: "pass", Seconds: caseSeconds(tc.Time)}
+	for _, child := range tc.Children {
+		if child.XMLName.Local != "failure" && child.XMLName.Local != "error" {
+			continue
 		}
-		if s, ok := c.Get("name"); ok && s != "" {
-			parts = append(parts, s)
+		text := child.Message + " " + child.Text
+		last := child.Message
+		if last == "" {
+			lines := strings.Split(strings.TrimSpace(text), "\n")
+			last = lines[len(lines)-1]
 		}
-		name := strings.Join(parts, "::")
-		if name == "" {
-			return
+		if signature := failureIDRe.ReplaceAllLiteralString(strings.TrimSpace(last), "#"); signature != "" {
+			sum := sha256.Sum256([]byte(signature))
+			c.Fingerprint = hex.EncodeToString(sum[:])[:16]
 		}
-		var failure *evidenceElement
-		for _, child := range c.Children {
-			if child.Tag == "failure" || child.Tag == "error" {
-				failure = child
-				break
-			}
-		}
-		if failure != nil {
-			message, _ := failure.Get("message")
-			body := ""
-			if failure.Text != nil {
-				body = *failure.Text
-			}
-			text := message + " " + body
-			last := message
-			if last == "" {
-				lines := strings.Split(strings.TrimSpace(text), "\n")
-				last = lines[len(lines)-1]
-			}
-			last = strings.TrimSpace(last)
-			signature := evidenceRegex(`0x[0-9a-fA-F]+|\b\d{3,}\b`).ReplaceAllLiteralString(last, "#")
-			fingerprint := ""
-			if signature != "" {
-				sum := sha256.Sum256([]byte(signature))
-				fingerprint = hex.EncodeToString(sum[:])[:16]
-			}
-			result = append(result, []any{file, name, "fail", testsReportsSeconds(c), evidenceRegex(testsReportsEnv).MatchString(text), fingerprint})
-			return
-		}
-		outcome := "pass"
-		for _, child := range c.Children {
-			if child.Tag == "skipped" {
-				outcome = "skip"
-				break
-			}
-		}
-		result = append(result, []any{file, name, outcome, testsReportsSeconds(c), false, ""})
-	})
-	return result
+		c.Outcome, c.Infra = "fail", environmentFailureRe.MatchString(text)
+		return c, true, nil
+	}
+	if slices.ContainsFunc(tc.Children, func(ch xmlChild) bool { return ch.XMLName.Local == "skipped" }) {
+		c.Outcome = "skip"
+	}
+	return c, true, nil
 }
 
-// testsReportsSeconds is the case time, rounded, or 0.0 when unusable.
-func testsReportsSeconds(c *evidenceElement) float64 {
-	raw, ok := c.Get("time")
-	if !ok {
-		raw = "0"
-	}
-	var value float64
-	if Try(func() { value = parseFloat(raw) }, "ValueError") != nil {
-		return 0.0
-	}
-	if !math.IsInf(value, 0) && !math.IsNaN(value) && value > 0 {
-		return roundTo(value, 4)
-	}
-	return 0.0
-}
-
-// testsReportsPrNumber is the run's single PR, or the queue branch's PR.
-func testsReportsPrNumber(run *Map) any {
-	seen := map[string]any{}
-	var order []string
-	for _, p := range evidenceIter(run.GetOr("pull_requests", []any{})) {
-		n := Idx(p, "number")
-		k := evidenceHashKey(n)
-		if _, ok := seen[k]; !ok {
-			order = append(order, k)
-			seen[k] = n
-		}
-	}
-	if len(order) == 1 {
-		return evidencePyInt(seen[order[0]])
-	}
-	branch, _ := run.Get("head_branch").(string)
-	m := evidenceSearch(`(?:^|/)pr-(\d+)(?:-|$)`, branch)
-	if m != nil && JSONEqual(Idx(run, "event"), "merge_group") {
-		return parseInt(m[1])
-	}
-	return nil
-}
-
-// evidencePyInt is int(v).
-func evidencePyInt(v any) int {
-	switch x := v.(type) {
-	case int:
-		return x
-	case float64:
-		return int(x)
-	case bool:
-		if x {
-			return 1
-		}
+// caseSeconds is a case's time attribute rounded to 0.1 ms, or 0 when it is
+// missing, invalid or not positive.
+func caseSeconds(raw string) float64 {
+	v, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+	if err != nil || math.IsInf(v, 0) || math.IsNaN(v) || v <= 0 {
 		return 0
-	case string:
-		return parseInt(x)
 	}
-	panic(TypeError("int() argument must be a string, a bytes-like object or a real number, not '" + typeName(v) + "'"))
+	return roundTo(v, 4)
 }
 
-// testsReportsHostedStage is the configured stage for a hosted run.
-func testsReportsHostedStage(run *Map) string {
-	path := evidencePathName(strings.SplitN(IdxStr(run, "path"), "@", 2)[0])
-	return P.Cfg.Tests.HostedWorkflows[path][Str(Idx(run, "event"))]
-}
+// ---- hosted reports ----
 
-// testsReportsRunner is patchable (subprocess.run for artifacts and hosts).
-var testsReportsRunner = Run
+var queueBranchPRRe = regexp.MustCompile(`(?:^|/)pr-(\d+)(?:-|$)`)
 
-// testsReportsHostedReport downloads (or reuses) a run's JUnit artifacts.
-func testsReportsHostedReport(run *Map) (reports []any, errText string) {
-	rid := Idx(run, "id")
-	reports = []any{}
-	exc := Try(func() {
-		attempt := IdxInt(run, "run_attempt")
-		cache := testsReportsReportCache()
-		indexPath := filepath.Join(cache, fmt.Sprintf("index-%s-%d.json", Str(rid), attempt))
-		artifactPattern := testsReportsTestArtifact()
-		index := testsInventoryLoad(indexPath, nil)
-		if index == nil {
-			list := []any{}
-			for _, a := range testsInventoryAPI(fmt.Sprintf("actions/runs/%s/artifacts", Str(rid)), "artifacts") {
-				if evidenceFull(artifactPattern, IdxStr(a, "name")) == nil {
-					continue
-				}
-				row := NewMap()
-				for _, key := range []string{"id", "name", "expired", "size_in_bytes", "created_at"} {
-					row.Set(key, Idx(a, key))
-				}
-				list = append(list, row)
-			}
-			index = list
-			testsInventorySave(indexPath, index)
+// prNumber is the run's single PR, or the merge-queue branch's PR (0 when
+// neither is known).
+func (r *actionsRun) prNumber() int {
+	var numbers []int
+	for _, p := range r.PullRequests {
+		if !slices.Contains(numbers, p.Number) {
+			numbers = append(numbers, p.Number)
 		}
-		artifacts := NewMap()
-		for _, item := range evidenceIter(index) {
-			k := evidenceHashKey(Idx(item, "id"))
-			artifacts.Set(k, item)
-		}
-		for prior := 1; prior < attempt; prior++ {
-			for _, item := range evidenceIter(testsInventoryLoad(filepath.Join(cache, fmt.Sprintf("index-%s-%d.json", Str(rid), prior)), []any{})) {
-				if IsFile(filepath.Join(cache, Str(Idx(item, "id"))+".json")) {
-					artifacts.SetDefault(evidenceHashKey(Idx(item, "id")), item)
-				}
-			}
-		}
-		for _, a := range artifacts.Values() {
-			artifact := evidenceAsMap(a)
-			aid := Idx(artifact, "id")
-			path := filepath.Join(cache, Str(aid)+".json")
-			tests := testsInventoryLoad(path, nil)
-			if tests == nil {
-				if Truthy(Idx(artifact, "expired")) || evidenceCompare(Idx(artifact, "size_in_bytes"), testsReportsMaxXML) > 0 {
-					continue
-				}
-				zipBytes := testsReportsRunner(GhArgv("api", fmt.Sprintf("%s/actions/artifacts/%s/zip", testsInventoryBase(), Str(aid))),
-					RunOpts{Capture: true, Check: true, Timeout: 60, Cwd: testsInventoryRoot()}).Stdout
-				archive, err := zip.NewReader(bytes.NewReader([]byte(zipBytes)), int64(len(zipBytes)))
-				if err != nil {
-					panic(&PyErr{Type: "BadZipFile", Msg: err.Error()})
-				}
-				collected := []any{}
-				names := testsReportsXMLFiles()
-				for _, info := range archive.File {
-					if evidenceContains(names, evidencePathName(info.Name)) && info.UncompressedSize64 <= testsReportsMaxXML {
-						collected = append(collected, testsReportsCases(testsReportsZipRead(info))...)
-					}
-				}
-				tests = collected
-				testsInventorySave(path, tests)
-			}
-			if !Truthy(tests) {
-				continue
-			}
-			lane := evidenceFull(artifactPattern, IdxStr(artifact, "name"))
-			if lane == nil {
-				continue
-			}
-			var laneName any = Idx(artifact, "name")
-			if g := evidenceGroup(lane, 1); g != nil && g != "" {
-				laneName = g
-			}
-			reports = append(reports, NewMap(
-				"id", "artifact:"+Str(aid),
-				"run", Str(rid),
-				"source", "GitHub Actions",
-				"stage", testsReportsHostedStage(run),
-				"lane", laneName,
-				"observed_sha", Idx(run, "head_sha"),
-				"sha", Idx(run, "head_sha"),
-				"pr", testsReportsPrNumber(run),
-				"at", Idx(artifact, "created_at"),
-				"tests", tests,
-			))
-		}
-	}, "OSError", "RuntimeError", "SubprocessError", "ValueError", "ParseError", "BadZipFile")
-	if exc != nil {
-		return []any{}, fmt.Sprintf("GitHub run %s: %s", Str(rid), exc.Type)
 	}
-	return reports, ""
+	if len(numbers) == 1 {
+		return numbers[0]
+	}
+	if m := queueBranchPRRe.FindStringSubmatch(r.HeadBranch); m != nil && r.Event == "merge_group" {
+		n, _ := strconv.Atoi(m[1])
+		return n
+	}
+	return 0
 }
 
-func testsReportsZipRead(info *zip.File) []byte {
-	r, err := info.Open()
+// hostedStage is the configured stage of a hosted run ("" when its
+// workflow and event are not collected).
+func (r *actionsRun) hostedStage(cfg *config.Tests) string {
+	return cfg.HostedWorkflows[r.workflow()][r.Event]
+}
+
+// artifactRecord is a run artifact as the index cache keeps it.
+type artifactRecord struct {
+	ID          int64  `json:"id"`
+	Name        string `json:"name"`
+	Expired     bool   `json:"expired"`
+	SizeInBytes int64  `json:"size_in_bytes"`
+	CreatedAt   string `json:"created_at"`
+}
+
+// readCached decodes a cache file into v; ok is false when it is absent.
+func readCached(path string, v any) (ok bool, err error) {
+	err = readJSON(path, v)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// artifactIndex lists (or reads the cached list of) a run attempt's test
+// artifacts.
+func (tp *testsPolicy) artifactIndex(ctx context.Context, runID int64, attempt int, fetch bool) ([]artifactRecord, error) {
+	path := filepath.Join(testsReportsCacheDir(), fmt.Sprintf("index-%d-%d.json", runID, attempt))
+	var index []artifactRecord
+	if ok, err := readCached(path, &index); ok || err != nil || !fetch {
+		return index, err
+	}
+	all, err := ghRepoList[artifactRecord](ctx, fmt.Sprintf("actions/runs/%d/artifacts", runID), "artifacts")
 	if err != nil {
-		panic(&PyErr{Type: "BadZipFile", Msg: err.Error()})
+		return nil, err
+	}
+	index = []artifactRecord{}
+	for _, a := range all {
+		if tp.artifact.MatchString(a.Name) {
+			index = append(index, a)
+		}
+	}
+	return index, saveCompactJSON(path, index)
+}
+
+// hostedReports downloads (or reuses) the JUnit artifacts of a run.
+func (tp *testsPolicy) hostedReports(ctx context.Context, run *actionsRun) ([]junitReport, error) {
+	cache := testsReportsCacheDir()
+	attempt := run.RunAttempt
+	artifacts, err := tp.artifactIndex(ctx, run.ID, attempt, true)
+	if err != nil {
+		return nil, err
+	}
+	seen := map[int64]bool{}
+	for _, a := range artifacts {
+		seen[a.ID] = true
+	}
+	// Reruns replace artifacts; keep earlier attempts' collected ones.
+	for prior := 1; prior < attempt; prior++ {
+		earlier, err := tp.artifactIndex(ctx, run.ID, prior, false)
+		if err != nil {
+			return nil, err
+		}
+		for _, a := range earlier {
+			if !seen[a.ID] && IsFile(filepath.Join(cache, strconv.FormatInt(a.ID, 10)+".json")) {
+				seen[a.ID] = true
+				artifacts = append(artifacts, a)
+			}
+		}
+	}
+	reports := []junitReport{}
+	for _, a := range artifacts {
+		path := filepath.Join(cache, strconv.FormatInt(a.ID, 10)+".json")
+		var tests []junitCase
+		ok, err := readCached(path, &tests)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			if a.Expired || a.SizeInBytes > maxJUnitXML {
+				continue
+			}
+			if tests, err = tp.downloadCases(ctx, a.ID); err != nil {
+				return nil, err
+			}
+			if err := saveCompactJSON(path, tests); err != nil {
+				return nil, err
+			}
+		}
+		if len(tests) == 0 {
+			continue
+		}
+		m := tp.artifact.FindStringSubmatch(a.Name)
+		if m == nil {
+			continue
+		}
+		lane := a.Name
+		if len(m) > 1 && m[1] != "" {
+			lane = m[1]
+		}
+		reports = append(reports, junitReport{
+			ID: fmt.Sprintf("artifact:%d", a.ID), Run: strconv.FormatInt(run.ID, 10), Source: hostedSource,
+			Stage: run.hostedStage(tp.cfg), Lane: lane, SHA: run.HeadSHA, ObservedSHA: run.HeadSHA,
+			PR: run.prNumber(), At: a.CreatedAt, Tests: tests,
+		})
+	}
+	return reports, nil
+}
+
+// downloadCases downloads an artifact and parses its JUnit files.
+func (tp *testsPolicy) downloadCases(ctx context.Context, artifactID int64) ([]junitCase, error) {
+	r, err := runCaptureIn(ctx, GhArgv("api", fmt.Sprintf("repos/%s/actions/artifacts/%d/zip", P.Repo, artifactID)),
+		CmdOpts{Dir: P.Checkout, Timeout: 60 * time.Second})
+	if err == nil {
+		err = checkExit(r)
+	}
+	if err != nil {
+		return nil, err
+	}
+	archive, err := zip.NewReader(strings.NewReader(r.Stdout), int64(len(r.Stdout)))
+	if err != nil {
+		return nil, fmt.Errorf("artifact %d: %w", artifactID, err)
+	}
+	cases := []junitCase{}
+	for _, f := range archive.File {
+		if !slices.Contains(tp.cfg.ArtifactXMLNames, pathName(f.Name)) || f.UncompressedSize64 > maxJUnitXML {
+			continue
+		}
+		data, err := readZipFile(f)
+		if err != nil {
+			return nil, fmt.Errorf("artifact %d: %w", artifactID, err)
+		}
+		parsed, err := tp.parseJUnit(data)
+		if err != nil {
+			return nil, fmt.Errorf("artifact %d %s: %w", artifactID, f.Name, err)
+		}
+		cases = append(cases, parsed...)
+	}
+	return cases, nil
+}
+
+func readZipFile(f *zip.File) ([]byte, error) {
+	r, err := f.Open()
+	if err != nil {
+		return nil, err
 	}
 	defer r.Close()
-	data, err := io.ReadAll(r)
-	if err != nil {
-		if errors.Is(err, zip.ErrChecksum) || errors.Is(err, zip.ErrFormat) || errors.Is(err, zip.ErrAlgorithm) {
-			panic(&PyErr{Type: "BadZipFile", Msg: err.Error()})
-		}
-		panic(&PyErr{Type: "BadZipFile", Msg: err.Error()})
-	}
-	return data
+	return io.ReadAll(r)
 }
 
-// testsReportsMachine scans one configured host for retained JUnit reports.
-func testsReportsMachine(host string, after time.Time) ([]any, *Map) {
-	limit := [3]string{strconv.FormatInt(after.Unix(), 10), strconv.Itoa(P.Cfg.Tests.MaxLocalReportsPerHost), strconv.Itoa(testsReportsMaxXML)}
-	ssh := P.SSH(host)
-	spec := P.mustHost(host)
-	opts := *spec.JUnit
-	var argv []string
-	var script string
-	if spec.Windows {
-		opts.CertXML = cmp.Or(opts.CertXML, "out/certify/*/*/*.xml")
-		opts.CertLog = cmp.Or(opts.CertLog, "out/certify/*/*/run.log")
-		text := strings.ReplaceAll(testsReportsWindowsScan, "AFTER", limit[0])
-		text = strings.ReplaceAll(text, "LIMIT", limit[1])
-		text = strings.ReplaceAll(text, "MAXXML", limit[2])
-		text = strings.ReplaceAll(text, "OPTIONS", base64.StdEncoding.EncodeToString([]byte(JSONCompact(opts))))
-		units := utf16.Encode([]rune(text))
-		raw := make([]byte, 2*len(units))
-		for i, u := range units {
-			raw[2*i] = byte(u)
-			raw[2*i+1] = byte(u >> 8)
-		}
-		argv = append(append([]string{}, ssh...), "powershell", "-NoProfile", "-EncodedCommand", base64.StdEncoding.EncodeToString(raw))
-	} else {
-		argv = []string{"python3", "-", limit[0], limit[1], limit[2], JSONCompact(opts)}
-		if len(ssh) > 0 {
-			argv = append(append([]string{}, ssh...), spec.ShellPrefix+ShlexJoin(argv))
-		}
-		script = testsReportsPosixScan
-	}
-	var reports []any
-	var status *Map
-	exc := Try(func() {
-		action := testsReportsRunner(argv, RunOpts{Input: &script, Capture: true, Timeout: 110, Check: true})
-		lines := evidenceBytesSplitLines(action.Stdout)
-		if len(lines) == 0 {
-			panic(&PyErr{Type: "StopIteration"})
-		}
-		first, err := JSONLoadsString(lines[0])
-		if err != nil {
-			panic(err)
-		}
-		status = evidenceAsMapStar(first)
-		reports = []any{}
-		for _, line := range lines[1:] {
-			decoded, err := JSONLoadsString(line)
-			if err != nil {
-				panic(err)
-			}
-			fields, ok := decoded.([]any)
-			if !ok {
-				panic(TypeError("cannot unpack non-iterable " + typeName(decoded) + " object"))
-			}
-			if len(fields) != 6 {
-				if len(fields) > 6 {
-					panic(ValueError("too many values to unpack (expected 6)"))
-				}
-				panic(ValueError(fmt.Sprintf("not enough values to unpack (expected 6, got %d)", len(fields))))
-			}
-			at, file, sha, lane, pr, data := fields[0], fields[1], fields[2], fields[3], fields[4], fields[5]
-			reportID := fmt.Sprintf("%s:%s:%s", host, Str(file), Str(at))
-			var tests []any
-			if Try(func() { tests = testsReportsCases(evidenceB64Decode(data)) }, "ValueError", "ParseError") != nil {
-				continue
-			}
-			if len(tests) == 0 {
-				continue
-			}
-			atf := evidenceFloat(at)
-			reports = append(reports, NewMap(
-				"id", reportID,
-				"run", fmt.Sprintf("%s:%s:%d", host, evidencePathParent(Str(file)), int(math.Floor(atf/60))),
-				"source", host,
-				"stage", "local",
-				"lane", lane,
-				"sha", sha,
-				"observed_sha", sha,
-				"pr", pr,
-				"at", testsInventoryStamp(FromUnix(math.Floor(atf)).UTC()),
-				"tests", tests,
-			))
-		}
-	}, "OSError", "SubprocessError", "StopIteration", "ValueError")
-	if exc != nil {
-		return []any{}, NewMap("source", host, "reports", 0, "error", exc.Type)
-	}
-	return reports, NewMap("source", host, "reports", len(reports)).Update(status)
-}
-
-// evidenceAsMapStar is {**value}: a dict, else TypeError.
-func evidenceAsMapStar(v any) *Map {
-	if m, ok := v.(*Map); ok {
-		return m
-	}
-	panic(TypeError(fmt.Sprintf("expected an object, got %s", typeName(v))))
-}
-
-// evidenceBytesSplitLines is bytes.splitlines() (\n, \r\n and \r).
-func evidenceBytesSplitLines(s string) []string {
-	var out []string
-	for len(s) > 0 {
-		i := strings.IndexAny(s, "\r\n")
-		if i < 0 {
-			out = append(out, s)
-			break
-		}
-		out = append(out, s[:i])
-		if s[i] == '\r' && i+1 < len(s) && s[i+1] == '\n' {
-			i++
-		}
-		s = s[i+1:]
-	}
-	return out
-}
-
-// evidenceB64Decode is base64.b64decode(s) (binascii.a2b_base64 in
-// non-strict mode: characters outside the alphabet are skipped and data
-// after completed padding is ignored).
-func evidenceB64Decode(v any) []byte {
-	s, ok := v.(string)
-	if !ok {
-		panic(TypeError("argument should be a bytes-like object or ASCII string, not '" + typeName(v) + "'"))
-	}
-	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-	var out []byte
-	quad, pads, left, count := 0, 0, 0, 0
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c > 0x7f {
-			panic(ValueError("string argument should contain only ASCII characters"))
-		}
-		if c == '=' {
-			pads++
-			if quad >= 2 && quad+pads >= 4 {
-				return out
-			}
-			continue
-		}
-		v := strings.IndexByte(alphabet, c)
-		if v < 0 {
-			continue
-		}
-		pads = 0
-		count++
-		switch quad {
-		case 0:
-			left, quad = v, 1
-		case 1:
-			out = append(out, byte(left<<2|v>>4))
-			left, quad = v&0xf, 2
-		case 2:
-			out = append(out, byte(left<<4|v>>2))
-			left, quad = v&0x3, 3
-		case 3:
-			out = append(out, byte(left<<6|v))
-			quad = 0
-		}
-	}
-	if quad == 1 {
-		panic(ValueError(fmt.Sprintf("Invalid base64-encoded string: number of data characters (%d) cannot be 1 more than a multiple of 4", count)))
-	}
-	if quad != 0 {
-		panic(ValueError("Incorrect padding"))
-	}
-	return out
-}
-
-// testsReportsPickRuns selects completed hosted runs per stage, spread over
-// the window when there are too many.
-func testsReportsPickRuns(runs []any) []any {
-	targets := []any{}
-	limit := testsReportsMaxHostedRunsPerStage()
+// pickRuns selects completed hosted runs per stage, spread over the window
+// when there are too many.
+func (tp *testsPolicy) pickRuns(runs []actionsRun) []actionsRun {
+	var targets []actionsRun
+	limit := max(2, tp.cfg.MaxHostedRunsPerStage)
 	for _, stage := range []string{"ready", "queue", "nightly"} {
-		var items []any
+		var items []actionsRun
 		for _, r := range runs {
-			run := evidenceAsMap(r)
-			if testsReportsHostedStage(run) != stage || !JSONEqual(Idx(run, "status"), "completed") ||
-				strings.HasSuffix(strings.ToLower(IdxStr(run, "name")), "/ draft") {
+			if r.hostedStage(tp.cfg) != stage || r.Status != "completed" || strings.HasSuffix(strings.ToLower(r.Name), "/ draft") {
 				continue
 			}
-			switch Idx(run, "conclusion") {
+			switch r.Conclusion {
 			case "success", "failure", "cancelled", "timed_out":
-				items = append(items, run)
+				items = append(items, r)
 			}
 		}
-		items = evidenceSortKey(items, func(r any) any { return Idx(r, "created_at") })
+		slices.SortStableFunc(items, func(a, b actionsRun) int { return cmp.Compare(a.CreatedAt, b.CreatedAt) })
 		if len(items) > limit {
-			picked := make([]any, limit)
+			picked := make([]actionsRun, limit)
 			for i := range picked {
 				picked[i] = items[i*(len(items)-1)/(limit-1)]
 			}
@@ -619,115 +519,252 @@ func testsReportsPickRuns(runs []any) []any {
 	return targets
 }
 
-// testsReportsRefresh collects local and hosted reports into REPORTS.
-func testsReportsRefresh(localOnly bool) {
+// ---- local reports ----
+
+// hostScanStatus is the first line a host scanner prints.
+type hostScanStatus struct {
+	Found  int         `json:"found"`
+	Logs   int         `json:"logs"`
+	Layers []certLayer `json:"layers"`
+}
+
+// scannedReport is a report line a host scanner prints, as the array
+// [mtime, path, sha, lane, pr or null, base64 XML].
+type scannedReport struct {
+	At         float64
+	File, SHA  string
+	Lane, Data string
+	PR         *int
+}
+
+func (s *scannedReport) UnmarshalJSON(b []byte) error {
+	var fields []json.RawMessage
+	if err := json.Unmarshal(b, &fields); err != nil {
+		return err
+	}
+	if len(fields) != 6 {
+		return fmt.Errorf("report line has %d fields, want 6", len(fields))
+	}
+	for i, dst := range []any{&s.At, &s.File, &s.SHA, &s.Lane, &s.PR, &s.Data} {
+		if err := json.Unmarshal(fields[i], dst); err != nil {
+			return fmt.Errorf("report line field %d: %w", i, err)
+		}
+	}
+	return nil
+}
+
+// hostScanArgv is the command that scans a host for reports newer than
+// after, with the script to send on standard input (POSIX hosts).
+func hostScanArgv(host *config.Host, after time.Time) (argv []string, script string) {
+	limit := []string{strconv.FormatInt(after.Unix(), 10), strconv.Itoa(P.Cfg.Tests.MaxLocalReportsPerHost), strconv.Itoa(maxJUnitXML)}
+	var ssh []string
+	if host.SSH != "" {
+		ssh = []string{"ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", host.SSH}
+	}
+	opts := *host.JUnit
+	if !host.Windows {
+		optsJSON, _ := json.Marshal(opts) // a struct of strings always encodes
+		argv = append([]string{"python3", "-"}, append(limit, string(optsJSON))...)
+		if len(ssh) > 0 {
+			argv = append(slices.Clone(ssh), host.ShellPrefix+ShlexJoin(argv))
+		}
+		return argv, hostScanPosix
+	}
+	opts.CertXML = cmp.Or(opts.CertXML, "out/certify/*/*/*.xml")
+	opts.CertLog = cmp.Or(opts.CertLog, "out/certify/*/*/run.log")
+	optsJSON, _ := json.Marshal(opts)
+	text := strings.NewReplacer("AFTER", limit[0], "LIMIT", limit[1], "MAXXML", limit[2],
+		"OPTIONS", base64.StdEncoding.EncodeToString(optsJSON)).Replace(hostScanWindows)
+	units := utf16.Encode([]rune(text))
+	raw := make([]byte, 2*len(units))
+	for i, u := range units {
+		raw[2*i], raw[2*i+1] = byte(u), byte(u>>8)
+	}
+	return append(ssh, "powershell", "-NoProfile", "-EncodedCommand", base64.StdEncoding.EncodeToString(raw)), ""
+}
+
+// scanHost collects one host's retained JUnit reports. A failed scan is
+// recorded in the returned source; only cancellation is an error.
+func (tp *testsPolicy) scanHost(ctx context.Context, host *config.Host, after time.Time) ([]junitReport, reportSource, error) {
+	reports, status, err := tp.scanHostReports(ctx, host, after)
+	if ctx.Err() != nil {
+		return nil, reportSource{}, ctx.Err()
+	}
+	if err != nil {
+		return nil, reportSource{Source: host.Key, Error: err.Error()}, nil
+	}
+	return reports, reportSource{Source: host.Key, Reports: len(reports), Found: &status.Found, Logs: &status.Logs, Layers: status.Layers}, nil
+}
+
+func (tp *testsPolicy) scanHostReports(ctx context.Context, host *config.Host, after time.Time) ([]junitReport, hostScanStatus, error) {
+	var status hostScanStatus
+	argv, script := hostScanArgv(host, after)
+	r, err := runCaptureIn(ctx, argv, CmdOpts{Input: script, Timeout: 110 * time.Second})
+	if err != nil {
+		var timeout *TimeoutError
+		if errors.As(err, &timeout) {
+			return nil, status, errors.New("scan timed out")
+		}
+		return nil, status, err
+	}
+	if r.Code != 0 {
+		msg := fmt.Sprintf("scan exited with status %d", r.Code)
+		if line, _, _ := strings.Cut(strings.TrimSpace(r.Stderr), "\n"); line != "" {
+			msg += ": " + line
+		}
+		return nil, status, errors.New(msg)
+	}
+	lines := strings.FieldsFunc(r.Stdout, func(c rune) bool { return c == '\n' || c == '\r' })
+	if len(lines) == 0 {
+		return nil, status, errors.New("scan printed nothing")
+	}
+	if err := json.Unmarshal([]byte(lines[0]), &status); err != nil {
+		return nil, status, fmt.Errorf("scan status: %w", err)
+	}
+	reports := []junitReport{}
+	for _, line := range lines[1:] {
+		var s scannedReport
+		if err := json.Unmarshal([]byte(line), &s); err != nil {
+			return nil, status, fmt.Errorf("scan output: %w", err)
+		}
+		data, err := base64.StdEncoding.DecodeString(s.Data)
+		if err != nil {
+			continue
+		}
+		tests, err := tp.parseJUnit(data)
+		if err != nil || len(tests) == 0 {
+			continue
+		}
+		pr := 0
+		if s.PR != nil {
+			pr = *s.PR
+		}
+		reports = append(reports, junitReport{
+			ID:     fmt.Sprintf("%s:%s:%s", host.Key, s.File, formatMtime(s.At)),
+			Run:    fmt.Sprintf("%s:%s:%d", host.Key, parentDir(s.File), int64(math.Floor(s.At/60))),
+			Source: host.Key, Stage: "local", Lane: s.Lane, SHA: s.SHA, ObservedSHA: s.SHA, PR: pr,
+			At:    isoSeconds(time.Unix(int64(math.Floor(s.At)), 0).UTC()),
+			Tests: tests,
+		})
+	}
+	return reports, status, nil
+}
+
+// formatMtime writes a scanner's modification time in report IDs (the
+// shortest decimal that reads back to the same value).
+func formatMtime(at float64) string { return strconv.FormatFloat(at, 'f', -1, 64) }
+
+// ---- refresh ----
+
+// refreshReports collects local and hosted reports into the snapshot.
+func refreshReports(ctx context.Context, localOnly bool) error {
+	tp, err := newTestsPolicy(P)
+	if err != nil {
+		return err
+	}
 	now := app.Clock.Now().UTC()
-	after := now.Add(-evidenceDays(testsReportsWindow()))
-	MkdirMode(testsReportsReportCache(), 0o777, false, true)
-	var hosts []string
+	after := now.Add(-days(P.Cfg.Tests.ReportDays))
+	var prior reportsSnapshot
+	if localOnly {
+		if prior, err = readReports(); err != nil {
+			return err
+		}
+	}
+	var hosts []*config.Host
 	for _, h := range P.Cfg.Hosts {
 		if h.JUnit.Configured() {
-			hosts = append(hosts, h.Key)
+			hosts = append(hosts, h)
 		}
 	}
-	prior := NewMap()
-	if localOnly {
-		prior = evidenceAsMap(testsInventoryLoad(testsReportsReports(), NewMap()))
+	type scan struct {
+		reports []junitReport
+		source  reportSource
+		err     error
 	}
-	type machineResult struct {
-		reports []any
-		status  *Map
-		err     any
-	}
-	local := make([]chan machineResult, len(hosts))
+	scans := make([]chan scan, len(hosts))
 	for i, host := range hosts {
-		local[i] = make(chan machineResult, 1)
-		go func(i int, host string) {
-			defer func() {
-				if r := recover(); r != nil {
-					local[i] <- machineResult{err: r}
-				}
-			}()
-			reports, status := testsReportsMachine(host, after)
-			local[i] <- machineResult{reports: reports, status: status}
-		}(i, host)
+		scans[i] = make(chan scan, 1)
+		go func() {
+			reports, source, err := tp.scanHost(ctx, host, after)
+			scans[i] <- scan{reports, source, err}
+		}()
 	}
-	targets := []any{}
+	var targets []actionsRun
 	if !localOnly {
-		hostedKeys := slices.Sorted(maps.Keys(P.Cfg.Tests.HostedWorkflows))
-		targets = testsReportsPickRuns(testsInventoryWorkflowsRuns(hostedKeys, after, now))
+		runs, err := listWorkflowsRuns(ctx, slices.Sorted(maps.Keys(P.Cfg.Tests.HostedWorkflows)), after, now)
+		if err != nil {
+			return err
+		}
+		targets = tp.pickRuns(runs)
 	}
-	selected := newEvidenceCounter()
+	selected := map[string]int{}
+	var shown []string
 	for _, r := range targets {
-		selected.Add(testsReportsHostedStage(evidenceAsMap(r)), 1)
+		stage := r.hostedStage(tp.cfg)
+		if selected[stage] == 0 {
+			shown = append(shown, stage)
+		}
+		selected[stage]++
 	}
-	fmt.Fprintf(app.Stdout, "Selected %s hosted workflows\n", selected.Repr())
+	counts := make([]string, len(shown))
+	for i, stage := range shown {
+		counts[i] = fmt.Sprintf("%s %d", stage, selected[stage])
+	}
+	fmt.Fprintf(app.Stdout, "Selected %d hosted workflows (%s)\n", len(targets), strings.Join(counts, ", "))
 	flushStdout()
-	type hostedResult struct {
-		reports []any
-		err     string
+	hosted := make([][]junitReport, len(targets))
+	hostedErrors := make([]error, len(targets))
+	if err := parallel(len(targets), 6, func(i int) error {
+		hosted[i], hostedErrors[i] = tp.hostedReports(ctx, &targets[i])
+		return ctx.Err()
+	}); err != nil {
+		return err
 	}
-	hosted := make([]hostedResult, len(targets))
-	evidenceParallel(len(targets), 6, func(i int) {
-		reports, err := testsReportsHostedReport(evidenceAsMap(targets[i]))
-		hosted[i] = hostedResult{reports, err}
-	})
-	evidence := []any{}
-	sources := []any{}
-	for _, ch := range local {
-		res := <-ch
-		if res.err != nil {
-			panic(res.err)
+	snapshot := reportsSnapshot{From: isoSeconds(after), To: isoSeconds(now), Sources: []reportSource{}, Reports: []junitReport{}}
+	for _, ch := range scans {
+		s := <-ch
+		if s.err != nil {
+			return s.err
 		}
-		evidence = append(evidence, res.reports...)
-		sources = append(sources, res.status)
-	}
-	for _, h := range hosted {
-		evidence = append(evidence, h.reports...)
-	}
-	for _, report := range evidenceIter(prior.GetOr("reports", []any{})) {
-		if JSONEqual(Idx(report, "source"), "GitHub Actions") {
-			evidence = append(evidence, report)
-		}
+		snapshot.Reports = append(snapshot.Reports, s.reports...)
+		snapshot.Sources = append(snapshot.Sources, s.source)
 	}
 	errs := 0
-	for _, h := range hosted {
-		if h.err != "" {
+	for i, reports := range hosted {
+		snapshot.Reports = append(snapshot.Reports, reports...)
+		if hostedErrors[i] != nil {
 			errs++
 		}
 	}
+	for _, r := range prior.Reports {
+		if r.Source == hostedSource {
+			snapshot.Reports = append(snapshot.Reports, r)
+		}
+	}
 	if localOnly {
-		for _, source := range evidenceIter(prior.GetOr("sources", []any{})) {
-			if JSONEqual(Idx(source, "source"), "GitHub Actions") {
-				sources = append(sources, source)
+		for _, s := range prior.Sources {
+			if s.Source == hostedSource {
+				snapshot.Sources = append(snapshot.Sources, s)
 			}
 		}
 	} else {
 		count := 0
-		for _, r := range evidence {
-			if JSONEqual(Idx(r, "source"), "GitHub Actions") {
+		for _, r := range snapshot.Reports {
+			if r.Source == hostedSource {
 				count++
 			}
 		}
-		sources = append(sources, NewMap("source", "GitHub Actions", "reports", count, "selected", selected.Map(), "errors", errs))
+		snapshot.Sources = append(snapshot.Sources, reportSource{Source: hostedSource, Reports: count, Selected: selected, Errors: &errs})
 	}
-	testsInventorySave(testsReportsReports(), NewMap(
-		"from", testsInventoryStamp(after), "to", testsInventoryStamp(now), "sources", sources, "reports", evidence))
-	fmt.Fprintf(app.Stdout, "%d usable reports; %d hosted errors\n", len(evidence), errs)
+	if err := saveCompactJSON(testsReportsPath(), snapshot); err != nil {
+		return err
+	}
+	fmt.Fprintf(app.Stdout, "%d usable reports; %d hosted errors\n", len(snapshot.Reports), errs)
+	for _, s := range snapshot.Sources {
+		fmt.Fprintln(app.Stdout, s.summary())
+	}
 	flushStdout()
-	for _, s := range sources {
-		source := evidenceAsMap(s)
-		shown := NewMap()
-		for _, k := range source.Keys() {
-			if k == "layers" {
-				shown.Set(k, evidenceLen(source.Get(k)))
-			} else {
-				shown.Set(k, source.Get(k))
-			}
-		}
-		fmt.Fprintln(app.Stdout, Repr(shown))
-		flushStdout()
-	}
+	return nil
 }
 
 // testsReportsMain is the `reports` command.
@@ -737,12 +774,16 @@ func testsReportsMain(args []string) int {
 	if _, err := cl.Parse(args); err != nil {
 		return cl.Fail(err)
 	}
-	testsReportsRefresh(*localOnly)
+	ctx, stop := signalContext()
+	defer stop()
+	if err := refreshReports(ctx, *localOnly); err != nil {
+		return commandFailed(ctx, err)
+	}
 	return 0
 }
 
-// Sent to hosts verbatim.
-const testsReportsPosixScan = `
+// hostScanPosix is the Python scanner run on POSIX hosts (python3 -).
+const hostScanPosix = `
 import base64, json, os, re, sys
 from pathlib import Path
 home = Path.home()
@@ -804,8 +845,9 @@ for at, file, sha, lane, wt in sorted(reports, reverse=True)[:limit]:
                       base64.b64encode(file.read_bytes()).decode()]), flush=True)
 `
 
-// Sent to hosts verbatim.
-const testsReportsWindowsScan = `
+// hostScanWindows is the PowerShell scanner run on Windows hosts
+// (AFTER, LIMIT, MAXXML and OPTIONS are substituted).
+const hostScanWindows = `
 $after = [DateTimeOffset]::FromUnixTimeSeconds(AFTER).UtcDateTime
 $homeDir = $env:USERPROFILE
 $opts = ConvertFrom-Json -InputObject ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('OPTIONS')))

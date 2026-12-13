@@ -3,7 +3,6 @@ package main
 // Number formatting and statistics helpers, and URL query encoding.
 
 import (
-	"fmt"
 	"math"
 	"net/url"
 	"sort"
@@ -62,6 +61,20 @@ func Quantiles(values []float64, n int) []float64 {
 	return out
 }
 
+// Median is the median of values; it panics on an empty list.
+func Median(values []float64) float64 {
+	if len(values) == 0 {
+		panic(ValueError("no median for empty data"))
+	}
+	v := append([]float64(nil), values...)
+	sort.Float64s(v)
+	n := len(v)
+	if n%2 == 1 {
+		return v[n/2]
+	}
+	return (v[n/2-1] + v[n/2]) / 2
+}
+
 // Thousands formats n with comma thousands separators.
 func Thousands(n int) string {
 	s := strconv.Itoa(n)
@@ -84,24 +97,6 @@ func Thousands(n int) string {
 
 // FormatFloat formats x with n decimals.
 func FormatFloat(x float64, n int) string { return strconv.FormatFloat(x, 'f', n, 64) }
-
-// parseInt parses a decimal integer (surrounding space allowed).
-func parseInt(s string) int {
-	n, err := strconv.Atoi(strings.TrimSpace(s))
-	if err != nil {
-		panic(ValueError(fmt.Sprintf("invalid integer %q", s)))
-	}
-	return n
-}
-
-// parseFloat parses a decimal number (surrounding space allowed).
-func parseFloat(s string) float64 {
-	f, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
-	if err != nil {
-		panic(ValueError(fmt.Sprintf("invalid number %q", s)))
-	}
-	return f
-}
 
 // queryString encodes key/value pairs, in order, as a URL query.
 func queryString(pairs ...[2]any) string {

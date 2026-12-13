@@ -3,17 +3,22 @@ package main
 // Publish weekly system-efficiency evidence for a configured PR project.
 
 import (
-	"flag"
+	"bytes"
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
+	"io/fs"
+	"maps"
 	"math"
+	"os"
 	"path/filepath"
-	"sort"
-	"strconv"
+	"regexp"
+	"slices"
 	"strings"
 	"time"
-
-	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/config"
 )
 
 const efficiencyReportDoc = "Publish weekly system-efficiency evidence for a configured PR project."
@@ -26,52 +31,137 @@ const (
 	efficiencyReportSchema = 1
 )
 
-// efficiencyReportLabels names the standard metrics, in report order.
-var efficiencyReportLabels = NewMap(
-	"merged_prs", "Merged PRs",
-	"review_rounds_p50", "Copilot review rounds per merged PR (p50)",
-	"review_rounds_p90", "Copilot review rounds per merged PR (p90)",
-	"review_prs_at_least_4", "Merged PRs with ≥4 Copilot rounds",
-	"pushes_after_ready", "Observed pushes after first ready",
-	"superseded_hosted_runs", "Superseded hosted runs",
-	"superseded_certifications", "Superseded certifications",
-	"cert_attempts", "Certification log attempts",
-	"cert_busy_refusals", "Certification busy/no-host refusals",
-	"lease_queue_hours", "Lease queue hours",
-	"lease_queue_hours_started", "Lease queue hours (started)",
-	"lease_queue_hours_cancelled", "Lease queue hours (cancelled)",
-	"rerun_only_passes", "Rerun-only passes on merged heads",
-	"supervisor_idle_gaps_owner", "Supervisor idle gaps ended by owner",
-	"supervisor_idle_hours_owner", "Supervisor idle hours ended by owner",
-	"supervisor_idle_gaps_notification", "Supervisor idle gaps ended by notification",
-	"supervisor_idle_hours_notification", "Supervisor idle hours ended by notification",
-	"polling_hours", "Model-attached polling hours",
-	"blocking_question_hours", "Blocking question hours",
-)
+// efficiencyLabels names the standard metrics, in report order.
+var efficiencyLabels = [][2]string{
+	{"merged_prs", "Merged PRs"},
+	{"review_rounds_p50", "Copilot review rounds per merged PR (p50)"},
+	{"review_rounds_p90", "Copilot review rounds per merged PR (p90)"},
+	{"review_prs_at_least_4", "Merged PRs with ≥4 Copilot rounds"},
+	{"pushes_after_ready", "Observed pushes after first ready"},
+	{"superseded_hosted_runs", "Superseded hosted runs"},
+	{"superseded_certifications", "Superseded certifications"},
+	{"cert_attempts", "Certification log attempts"},
+	{"cert_busy_refusals", "Certification busy/no-host refusals"},
+	{"lease_queue_hours", "Lease queue hours"},
+	{"lease_queue_hours_started", "Lease queue hours (started)"},
+	{"lease_queue_hours_cancelled", "Lease queue hours (cancelled)"},
+	{"rerun_only_passes", "Rerun-only passes on merged heads"},
+	{"supervisor_idle_gaps_owner", "Supervisor idle gaps ended by owner"},
+	{"supervisor_idle_hours_owner", "Supervisor idle hours ended by owner"},
+	{"supervisor_idle_gaps_notification", "Supervisor idle gaps ended by notification"},
+	{"supervisor_idle_hours_notification", "Supervisor idle hours ended by notification"},
+	{"polling_hours", "Model-attached polling hours"},
+	{"blocking_question_hours", "Blocking question hours"},
+}
 
-const efficiencyReportSessionField = `(?:polling_hours(?:\.[a-z_]+(?:\.[a-z_]+)?)?|blocking_question_hours|` +
-	`supervisor_idle_(?:gaps|hours)_(?:owner|notification))`
-
-// efficiencyReportBounds is the UTC Monday 00:00 of an ISO week.
-func efficiencyReportBounds(value string) int {
-	if evidenceFull(`[0-9]{4}-W[0-9]{2}`, value) == nil {
-		panic(ValueError("week must use YYYY-Www (ISO week)"))
-	}
-	parts := strings.SplitN(value, "-W", 2)
-	year, week := parseInt(parts[0]), parseInt(parts[1])
-	if year < 1 || year > 9999 {
-		panic(ValueError(fmt.Sprintf("Year is out of range: %d", year)))
-	}
-	jan4 := time.Date(year, 1, 4, 0, 0, 0, 0, time.UTC)
-	firstWeekday := int(time.Date(year, 1, 1, 0, 0, 0, 0, time.UTC).Weekday()+6)%7 + 1
-	if week < 1 || week > 52 {
-		leap := year%4 == 0 && (year%100 != 0 || year%400 == 0)
-		if !(week == 53 && (firstWeekday == 4 || (firstWeekday == 3 && leap))) {
-			panic(ValueError(fmt.Sprintf("Invalid week: %d", week)))
+func efficiencyLabel(key string) (string, bool) {
+	for _, l := range efficiencyLabels {
+		if l[0] == key {
+			return l[1], true
 		}
 	}
+	return "", false
+}
+
+var (
+	sessionFieldRe = regexp.MustCompile(`\A(?:polling_hours(?:\.[a-z_]+(?:\.[a-z_]+)?)?|blocking_question_hours|` +
+		`supervisor_idle_(?:gaps|hours)_(?:owner|notification))\z`)
+	isoWeekRe = regexp.MustCompile(`\A([0-9]{4})-W([0-9]{2})\z`)
+)
+
+// ---- report model ----
+
+// metricRow is one metric of a report.
+type metricRow struct {
+	Value     *float64 `json:"value"`
+	Previous  *float64 `json:"previous"`
+	Delta     *float64 `json:"delta"`
+	TargetMax *float64 `json:"target_max"`
+}
+
+// metricRows are a report's metrics in report order (a JSON object).
+type metricRows struct {
+	Keys []string
+	Rows map[string]metricRow
+}
+
+func (m metricRows) MarshalJSON() ([]byte, error) {
+	var b bytes.Buffer
+	b.WriteByte('{')
+	for i, k := range m.Keys {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		key, _ := json.Marshal(k)
+		row, err := json.Marshal(m.Rows[k])
+		if err != nil {
+			return nil, err
+		}
+		b.Write(key)
+		b.WriteByte(':')
+		b.Write(row)
+	}
+	b.WriteByte('}')
+	return b.Bytes(), nil
+}
+
+func (m *metricRows) UnmarshalJSON(data []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return errors.New("metrics must be an object")
+	}
+	*m = metricRows{Rows: map[string]metricRow{}}
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		key, _ := tok.(string)
+		var row metricRow
+		if err := dec.Decode(&row); err != nil {
+			return err
+		}
+		m.Keys = append(m.Keys, key)
+		m.Rows[key] = row
+	}
+	return nil
+}
+
+// efficiencyReport is a published YYYY-Www.json report.
+type efficiencyReport struct {
+	Schema                int        `json:"schema"`
+	Project               string     `json:"project"`
+	Repository            string     `json:"repository"`
+	Week                  string     `json:"week"`
+	StartUTC              string     `json:"start_utc"`
+	EndUTCExclusive       string     `json:"end_utc_exclusive"`
+	PartialWeek           bool       `json:"partial_week"`
+	PreviousWeek          string     `json:"previous_week"`
+	Metrics               metricRows `json:"metrics"`
+	CoverageNotes         []string   `json:"coverage_notes"`
+	PreviousCoverageNotes []string   `json:"previous_coverage_notes"`
+}
+
+// ---- weeks ----
+
+// efficiencyReportBounds is the UTC Monday 00:00 of an ISO week.
+func efficiencyReportBounds(value string) (int, error) {
+	m := isoWeekRe.FindStringSubmatch(value)
+	if m == nil {
+		return 0, errors.New("week must use YYYY-Www (ISO week)")
+	}
+	var year, week int
+	fmt.Sscan(m[1], &year)
+	fmt.Sscan(m[2], &week)
+	if year < 1 {
+		return 0, fmt.Errorf("year is out of range: %d", year)
+	}
+	jan4 := time.Date(year, 1, 4, 0, 0, 0, 0, time.UTC)
 	monday := jan4.AddDate(0, 0, -(int(jan4.Weekday())+6)%7+(week-1)*7)
-	return int(monday.Unix())
+	if y, w := monday.ISOWeek(); week < 1 || y != year || w != week {
+		return 0, fmt.Errorf("invalid week: %d", week)
+	}
+	return int(monday.Unix()), nil
 }
 
 // efficiencyReportWeekOf is the ISO week (YYYY-Www) of a timestamp.
@@ -80,174 +170,171 @@ func efficiencyReportWeekOf(value int) string {
 	return fmt.Sprintf("%04d-W%02d", year, week)
 }
 
-// efficiencyReportNumeric is a finite, nonnegative int or float.
-func efficiencyReportNumeric(value any) bool {
-	switch x := value.(type) {
-	case int:
-		return x >= 0
-	case float64:
-		return !math.IsInf(x, 0) && !math.IsNaN(x) && x >= 0
-	}
-	return false
-}
-
-// efficiencyReportImportedSessions reads a week's session aggregates from a
-// supplied JSON file ("" means none).
-func efficiencyReportImportedSessions(path, week string) *Map {
+// importedSessions reads a week's session aggregates from a supplied JSON
+// file ("" means none).
+func importedSessions(path, week string) (metricValues, error) {
 	if path == "" {
-		return NewMap()
+		return metricValues{}, nil
 	}
-	text := ReadText(path)
-	if !evidenceUTF8Valid(text) {
-		panic(&PyErr{Type: "UnicodeDecodeError", Msg: "'utf-8' codec can't decode bytes in " + strconv.Quote(path)})
+	var payload struct {
+		Weeks map[string]json.RawMessage `json:"weeks"`
 	}
-	payload, err := JSONLoadsString(text)
-	if err != nil {
-		panic(err)
+	if err := readJSON(path, &payload); err != nil {
+		return nil, err
 	}
-	raw := evidenceAsMap(Idx(payload, "weeks")).GetOr(week, NewMap())
-	rows, ok := raw.(*Map)
-	valid := ok
-	if ok {
-		for _, key := range rows.Keys() {
-			if evidenceFull(efficiencyReportSessionField, key) == nil || !efficiencyReportNumeric(rows.Get(key)) {
-				valid = false
-			}
+	if payload.Weeks == nil {
+		return nil, fmt.Errorf("%s: no weeks", path)
+	}
+	out := metricValues{}
+	raw, ok := payload.Weeks[week]
+	if !ok {
+		return out, nil
+	}
+	var rows map[string]float64
+	err := json.Unmarshal(raw, &rows)
+	for key, v := range rows {
+		if !sessionFieldRe.MatchString(key) || v < 0 {
+			err = errors.New("bad field")
 		}
+		out[key] = num(v)
 	}
-	if !valid {
-		panic(ValueError("invalid session metrics for " + week))
+	if err != nil || rows == nil {
+		return nil, fmt.Errorf("invalid session metrics for %s", week)
 	}
-	return rows
+	return out, nil
 }
 
-// Patchable collectors (mock.patch("efficiency_report.leases") etc.).
+// Collectors (replaced in tests).
 var (
-	efficiencyReportLeases        = efficiencyLocalLeases
-	efficiencyReportSessions      = efficiencyLocalSessions
-	efficiencyReportCertification = efficiencyLocalCertification
-	efficiencyReportSleep         = func(d time.Duration) { app.Clock.Sleep(d) }
-	efficiencyReportNow           = func() int { return int(UnixNow()) }
+	efficiencyReportLeases        = leaseEvidence
+	efficiencyReportSessions      = sessionEvidence
+	efficiencyReportNewGitHub     = func(p *Project) *GitHub { return &GitHub{Project: p} }
+	efficiencyReportCertification = certificationEvidence
 )
 
-// efficiencyReportInputs gathers one week's metrics and coverage notes.
-func efficiencyReportInputs(project *Project, github *GitHub, lo, hi int, override *Map, supervisors []string) (*Map, []string) {
+// efficiencyInputs gathers one week's metrics and coverage notes.
+func efficiencyInputs(ctx context.Context, project *Project, github *GitHub, lo, hi int, override metricValues, supervisors []string) (metricValues, []string, error) {
 	notes := []string{}
 	logdir := filepath.Join(project.Data, "logs")
-	markers := []string{}
-	markers = append(markers, project.Cfg.Certification.BusyMarkers...)
-	markers = append(markers, "No available certification host", " is held by ")
-	certs, local, legacy := efficiencyReportCertification(logdir, float64(lo), float64(hi), markers)
-	if !Exists(logdir) {
+	markers := append(slices.Clone(project.Cfg.Certification.BusyMarkers), "No available certification host", " is held by ")
+	certs, local, legacy, err := efficiencyReportCertification(logdir, float64(lo), float64(hi), markers)
+	if err != nil {
+		return nil, nil, err
+	}
+	haveLogs := Exists(logdir)
+	if !haveLogs {
 		notes = append(notes, "Certification logs unavailable.")
-		local = NewMap()
+		local = metricValues{}
 	}
 	if legacy != 0 {
 		notes = append(notes, fmt.Sprintf("%d legacy certification exits dated by their file's last pre-upgrade modification time.", legacy))
 	}
 	missing := github.MissingAttempts
-	gh := github.Collect(lo, hi, certs).Copy()
-	if !Exists(logdir) {
-		gh.Set("superseded_certifications", nil)
+	gh, err := github.Collect(ctx, lo, hi, certs)
+	if err != nil {
+		return nil, nil, err
+	}
+	metrics := maps.Clone(gh)
+	if !haveLogs {
+		metrics["superseded_certifications"] = nil
 	}
 	if github.MissingAttempts > missing {
 		notes = append(notes, fmt.Sprintf("%d earlier Actions attempts were missing; rerun-only passes are a lower bound.", github.MissingAttempts-missing))
 	}
-	queue, queueNotes := efficiencyReportLeases(project, float64(lo), float64(hi))
-	copilot, sessionNotes := efficiencyReportSessions(project, float64(lo), float64(hi), supervisors)
-	notes = append(notes, queueNotes...)
-	notes = append(notes, sessionNotes...)
-	if override.Len() > 0 {
+	queue, queueNotes, err := efficiencyReportLeases(ctx, project, float64(lo), float64(hi))
+	if err != nil {
+		return nil, nil, err
+	}
+	copilot, sessionNotes, err := efficiencyReportSessions(ctx, project, float64(lo), float64(hi), supervisors)
+	if err != nil {
+		return nil, nil, err
+	}
+	notes = append(append(notes, queueNotes...), sessionNotes...)
+	if len(override) > 0 {
 		notes = append(notes, "Supplied session metrics override matching local metrics.")
 	}
-	return gh.Update(local).Update(queue).Update(copilot).Update(override), notes
+	for _, m := range []metricValues{local, queue, copilot, override} {
+		maps.Copy(metrics, m)
+	}
+	return metrics, notes, nil
 }
 
-// efficiencyReportReportData builds the published report.
-func efficiencyReportReportData(project *Project, week string, lo, hi int, metrics *Map, notes []string, previous *Map, priorNotes []string, targets *Map) *Map {
+// efficiencyReportData builds the published report.
+func efficiencyReportData(project *Project, week string, lo, hi int, metrics metricValues, notes []string,
+	previous metricValues, priorNotes []string, targets map[string]float64) efficiencyReport {
+	rows := metricRows{Rows: map[string]metricRow{}}
+	for _, l := range efficiencyLabels {
+		rows.Keys = append(rows.Keys, l[0])
+	}
 	extra := map[string]bool{}
-	for _, m := range []*Map{metrics, previous, targets} {
-		for _, k := range m.Keys() {
-			extra[k] = true
+	for _, keys := range [][]string{slices.Collect(maps.Keys(metrics)), slices.Collect(maps.Keys(previous)), slices.Collect(maps.Keys(targets))} {
+		for _, k := range keys {
+			if _, ok := efficiencyLabel(k); !ok {
+				extra[k] = true
+			}
 		}
 	}
-	sortedExtra := make([]string, 0, len(extra))
-	for k := range extra {
-		sortedExtra = append(sortedExtra, k)
-	}
-	sort.Strings(sortedExtra)
-	names := NewMap()
-	for _, k := range append(efficiencyReportLabels.Keys(), sortedExtra...) {
-		names.SetDefault(k, nil)
-	}
-	rows := NewMap()
-	for _, k := range names.Keys() {
-		value, prior := metrics.Get(k), previous.Get(k)
-		var delta any
-		if value != nil && prior != nil {
-			delta = evidenceRound(evidenceSub(value, prior), 6)
+	rows.Keys = append(rows.Keys, slices.Sorted(maps.Keys(extra))...)
+	for _, k := range rows.Keys {
+		row := metricRow{Value: metrics[k], Previous: previous[k]}
+		if row.Value != nil && row.Previous != nil {
+			row.Delta = num(roundTo(*row.Value-*row.Previous, 6))
 		}
-		rows.Set(k, NewMap("value", value, "previous", prior, "delta", delta, "target_max", targets.Get(k)))
+		if t, ok := targets[k]; ok {
+			row.TargetMax = num(t)
+		}
+		rows.Rows[k] = row
 	}
-	if notes == nil {
-		notes = []string{}
+	return efficiencyReport{
+		Schema: efficiencyReportSchema, Project: project.Name, Repository: project.Repo, Week: week,
+		StartUTC: isoUTC(float64(lo)), EndUTCExclusive: isoUTC(float64(hi)),
+		PartialWeek: hi < lo+efficiencyReportWeek, PreviousWeek: efficiencyReportWeekOf(lo - efficiencyReportWeek),
+		Metrics: rows, CoverageNotes: append([]string{}, notes...), PreviousCoverageNotes: append([]string{}, priorNotes...),
 	}
-	if priorNotes == nil {
-		priorNotes = []string{}
-	}
-	return NewMap(
-		"schema", efficiencyReportSchema,
-		"project", project.Name,
-		"repository", project.Repo,
-		"week", week,
-		"start_utc", efficiencyGithubIso(float64(lo)),
-		"end_utc_exclusive", efficiencyGithubIso(float64(hi)),
-		"partial_week", hi < lo+efficiencyReportWeek,
-		"previous_week", efficiencyReportWeekOf(lo-efficiencyReportWeek),
-		"metrics", rows,
-		"coverage_notes", ToAny(notes),
-		"previous_coverage_notes", ToAny(priorNotes),
-	)
 }
 
-// efficiencyReportFormatValue is f"{value:.3f}" without trailing zeros, or "—".
-func efficiencyReportFormatValue(value any) string {
+// formatMetric is a value with at most three decimals, or "—".
+func formatMetric(value *float64) string {
 	if value == nil {
 		return "—"
 	}
-	s := FormatFloat(evidenceFloat(value), 3)
+	s := FormatFloat(*value, 3)
 	return strings.TrimRight(strings.TrimRight(s, "0"), ".")
 }
 
-// efficiencyReportTableRows yields (label, value, previous, delta, target).
-func efficiencyReportTableRows(report *Map) [][]string {
-	metrics := IdxMap(report, "metrics")
+// tableRows lists (label, value, previous, delta, target) per metric.
+func (r *efficiencyReport) tableRows() [][]string {
 	var out [][]string
-	for _, key := range metrics.Keys() {
-		row := metrics.Get(key)
-		label := Str(efficiencyReportLabels.GetOr(key, "Polling hours: "+strings.TrimPrefix(key, "polling_hours.")))
-		cells := []string{label}
-		for _, col := range []string{"value", "previous", "delta", "target_max"} {
-			cells = append(cells, efficiencyReportFormatValue(Idx(row, col)))
+	for _, key := range r.Metrics.Keys {
+		row := r.Metrics.Rows[key]
+		label, ok := efficiencyLabel(key)
+		if !ok {
+			label = "Polling hours: " + strings.TrimPrefix(key, "polling_hours.")
 		}
-		out = append(out, cells)
+		out = append(out, []string{label, formatMetric(row.Value), formatMetric(row.Previous), formatMetric(row.Delta), formatMetric(row.TargetMax)})
 	}
 	return out
 }
 
 // efficiencyReportDashboardPage renders the newest retained report.
-func efficiencyReportDashboardPage(data string) string {
+func efficiencyReportDashboardPage(data string) (string, error) {
 	prefix := `<!doctype html><html lang="en"><meta charset="utf-8">` +
 		`<title>System efficiency</title><nav><a href="/">PR backlog</a></nav>` +
 		"<h1>System efficiency</h1>"
-	files := evidenceGlob(filepath.Join(data, "efficiency"), "????-W??.json")
-	for i := len(files) - 1; i >= 0; i-- {
-		report := evidenceAsMap(Load(files[i], NewMap()))
-		if !JSONEqual(report.Get("schema"), efficiencyReportSchema) {
+	files, err := globPaths(filepath.Join(data, "efficiency"), "????-W??.json")
+	if err != nil {
+		return "", err
+	}
+	for _, file := range slices.Backward(files) {
+		var report efficiencyReport
+		if err := readJSON(file, &report); err != nil {
+			return "", err
+		}
+		if report.Schema != efficiencyReportSchema {
 			continue
 		}
-		var rows strings.Builder
-		for _, cells := range efficiencyReportTableRows(report) {
+		var rows, notes strings.Builder
+		for _, cells := range report.tableRows() {
 			rows.WriteString("<tr>" + `<th scope="row">` + html.EscapeString(cells[0]) + "</th>")
 			for _, cell := range cells[1:] {
 				rows.WriteString("<td>" + html.EscapeString(cell) + "</td>")
@@ -255,164 +342,138 @@ func efficiencyReportDashboardPage(data string) string {
 			rows.WriteString("</tr>")
 		}
 		partial := ""
-		if Truthy(Idx(report, "partial_week")) {
+		if report.PartialWeek {
 			partial = " (current week is partial)"
 		}
-		var notes strings.Builder
-		for _, note := range evidenceIter(Idx(report, "coverage_notes")) {
-			notes.WriteString("<li>" + html.EscapeString(evidenceStr(note)) + "</li>")
+		for _, note := range report.CoverageNotes {
+			notes.WriteString("<li>" + html.EscapeString(note) + "</li>")
 		}
-		return prefix + "<p>" + html.EscapeString(evidenceStr(Idx(report, "week"))) + " vs. " + html.EscapeString(evidenceStr(Idx(report, "previous_week"))) +
+		return prefix + "<p>" + html.EscapeString(report.Week) + " vs. " + html.EscapeString(report.PreviousWeek) +
 			partial + "</p><table><thead><tr><th scope='col'>Metric</th>" +
 			"<th scope='col'>This week</th><th scope='col'>Previous</th>" +
 			"<th scope='col'>Change</th><th scope='col'>Max target</th></tr></thead>" +
 			"<tbody>" + rows.String() + "</tbody></table><h2>Coverage</h2>" +
-			"<p>— means unavailable or no eligible sample.</p><ul>" + notes.String() + "</ul></html>"
+			"<p>— means unavailable or no eligible sample.</p><ul>" + notes.String() + "</ul></html>", nil
 	}
-	return prefix + "<p>No weekly efficiency report has been published.</p></html>"
+	return prefix + "<p>No weekly efficiency report has been published.</p></html>", nil
 }
 
-// efficiencyReportMarkdown renders the report as Markdown.
-func efficiencyReportMarkdown(report *Map) string {
-	result := []string{
-		"# " + Str(Idx(report, "project")) + " system efficiency · " + Str(Idx(report, "week")),
+// markdown renders the report as Markdown.
+func (r *efficiencyReport) markdown() string {
+	out := []string{
+		"# " + r.Project + " system efficiency · " + r.Week,
 		"",
-		"UTC window: " + Str(Idx(report, "start_utc")) + " to " + Str(Idx(report, "end_utc_exclusive")) + " (exclusive).",
-		"Comparison: " + Str(Idx(report, "previous_week")) + " (full week).",
+		"UTC window: " + r.StartUTC + " to " + r.EndUTCExclusive + " (exclusive).",
+		"Comparison: " + r.PreviousWeek + " (full week).",
 	}
-	if Truthy(Idx(report, "partial_week")) {
-		result = append(result, "This week is in progress; totals are not directly comparable.")
+	if r.PartialWeek {
+		out = append(out, "This week is in progress; totals are not directly comparable.")
 	}
-	result = append(result, "", "| Metric | This week | Previous | Change | Max target |", "| --- | ---: | ---: | ---: | ---: |")
-	for _, row := range efficiencyReportTableRows(report) {
-		result = append(result, "| "+strings.Join(row, " | ")+" |")
+	out = append(out, "", "| Metric | This week | Previous | Change | Max target |", "| --- | ---: | ---: | ---: | ---: |")
+	for _, row := range r.tableRows() {
+		out = append(out, "| "+strings.Join(row, " | ")+" |")
 	}
-	result = append(result, "", "## Coverage", "", "— means unavailable or no eligible sample.")
-	for _, note := range evidenceIter(Idx(report, "coverage_notes")) {
-		result = append(result, "- "+Str(note))
+	out = append(out, "", "## Coverage", "", "— means unavailable or no eligible sample.")
+	for _, note := range r.CoverageNotes {
+		out = append(out, "- "+note)
 	}
-	for _, note := range evidenceIter(Idx(report, "previous_coverage_notes")) {
-		result = append(result, "- Previous week: "+Str(note))
+	for _, note := range r.PreviousCoverageNotes {
+		out = append(out, "- Previous week: "+note)
 	}
-	return strings.Join(result, "\n") + "\n"
+	return strings.Join(out, "\n") + "\n"
 }
 
-// efficiencyReportPublishOpts are publish()'s optional arguments. Paths are
-// "" when not given; Now is nil for the current time.
+// efficiencyReportPublishOpts are the options of one publication.
 type efficiencyReportPublishOpts struct {
-	OutputDir, SessionFile string
-	OutputSet, SessionSet  bool
+	OutputDir, SessionFile string // "" when not given
 	Supervisors            []string
-	Now                    *int
+	Now                    int // Unix seconds
 }
 
 // efficiencyReportPublish computes and writes one week's report.
-func efficiencyReportPublish(project *Project, week string, o efficiencyReportPublishOpts) {
-	now := efficiencyReportNow()
-	if o.Now != nil {
-		now = *o.Now
+func efficiencyReportPublish(ctx context.Context, project *Project, week string, o efficiencyReportPublishOpts) error {
+	lo, err := efficiencyReportBounds(week)
+	if err != nil {
+		return err
 	}
-	lo := efficiencyReportBounds(week)
-	hi := now + 1
-	if lo+efficiencyReportWeek < hi {
-		hi = lo + efficiencyReportWeek
-	}
+	hi := min(o.Now+1, lo+efficiencyReportWeek)
 	if hi <= lo {
-		panic(ValueError("cannot report a future week"))
+		return errors.New("cannot report a future week")
 	}
 	eff := &project.Cfg.Efficiency
-	targets := tableMap(eff.Targets, config.Ordered(project.Cfg, eff.Targets, "efficiency", "targets"))
-	for _, key := range targets.Keys() {
-		if (!efficiencyReportLabels.Has(key) && evidenceFull(efficiencyReportSessionField, key) == nil) || !efficiencyReportNumeric(targets.Get(key)) {
-			panic(ValueError("efficiency.targets must use report metric names and nonnegative numbers"))
+	for key, v := range eff.Targets {
+		if _, ok := efficiencyLabel(key); (!ok && !sessionFieldRe.MatchString(key)) || !(v >= 0) || math.IsInf(v, 0) {
+			return errors.New("efficiency.targets must use report metric names and nonnegative numbers")
 		}
 	}
-	sessionFile := ""
-	if o.SessionSet {
-		sessionFile = expandUser(evidencePathStr(o.SessionFile))
-	} else if configured := eff.SessionMetricsFile; configured != "" {
-		sessionFile = expandUser(configured)
+	sessionFile := cmp.Or(o.SessionFile, eff.SessionMetricsFile)
+	if sessionFile != "" {
+		sessionFile = expandUser(sessionFile)
 	}
 	directory := filepath.Join(project.Data, "efficiency")
-	github := NewGitHub(project)
-	if efficiencyReportNewGitHub != nil {
-		github = efficiencyReportNewGitHub(project)
+	github := efficiencyReportNewGitHub(project)
+	override, err := importedSessions(sessionFile, week)
+	if err != nil {
+		return err
 	}
-	metrics, notes := efficiencyReportInputs(project, github, lo, hi, efficiencyReportImportedSessions(sessionFile, week), o.Supervisors)
+	metrics, notes, err := efficiencyInputs(ctx, project, github, lo, hi, override, o.Supervisors)
+	if err != nil {
+		return err
+	}
 	priorWeek := efficiencyReportWeekOf(lo - efficiencyReportWeek)
-	cached := evidenceAsMap(Load(filepath.Join(directory, priorWeek+".json"), NewMap()))
-	var previous *Map
-	var priorNotes []string
-	if JSONEqual(cached.Get("schema"), efficiencyReportSchema) && JSONEqual(cached.Get("repository"), project.Repo) &&
-		JSONEqual(cached.Get("project"), project.Name) && JSONEqual(cached.Get("week"), priorWeek) &&
-		!Truthy(Idx(cached, "partial_week")) && sessionFile == "" && len(o.Supervisors) == 0 {
-		previous = NewMap()
-		cachedMetrics := IdxMap(cached, "metrics")
-		for _, key := range cachedMetrics.Keys() {
-			previous.Set(key, Idx(cachedMetrics.Get(key), "value"))
-		}
-		for _, n := range evidenceIter(Idx(cached, "coverage_notes")) {
-			priorNotes = append(priorNotes, evidenceStr(n))
-		}
-	} else {
-		previous, priorNotes = efficiencyReportInputs(project, github, lo-efficiencyReportWeek, lo,
-			efficiencyReportImportedSessions(sessionFile, priorWeek), o.Supervisors)
+	var cached efficiencyReport
+	if err := readJSON(filepath.Join(directory, priorWeek+".json"), &cached); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
 	}
-	info := efficiencyReportReportData(project, week, lo, hi, metrics, notes, previous, priorNotes, targets)
+	var previous metricValues
+	var priorNotes []string
+	if cached.Schema == efficiencyReportSchema && cached.Repository == project.Repo && cached.Project == project.Name &&
+		cached.Week == priorWeek && !cached.PartialWeek && sessionFile == "" && len(o.Supervisors) == 0 {
+		previous = metricValues{}
+		for k, row := range cached.Metrics.Rows {
+			previous[k] = row.Value
+		}
+		priorNotes = cached.CoverageNotes
+	} else {
+		priorOverride, err := importedSessions(sessionFile, priorWeek)
+		if err != nil {
+			return err
+		}
+		if previous, priorNotes, err = efficiencyInputs(ctx, project, github, lo-efficiencyReportWeek, lo, priorOverride, o.Supervisors); err != nil {
+			return err
+		}
+	}
+	report := efficiencyReportData(project, week, lo, hi, metrics, notes, previous, priorNotes, eff.Targets)
 	destinations := map[string]bool{filepath.Clean(directory): true}
 	if configured := eff.RepoReportDir; configured != "" {
 		checkout := Resolve(project.Checkout) // e.g. /var -> /private/var on macOS
-		dest := Resolve(evidenceJoin(checkout, configured))
-		if _, ok := evidenceRelative(dest, checkout); !ok || dest == checkout {
-			panic(ValueError("efficiency.repo_report_dir must be inside the project checkout"))
+		dest := Resolve(joinPath(checkout, configured))
+		if rel, ok := relativeInside(dest, checkout); !ok || rel == "" {
+			return errors.New("efficiency.repo_report_dir must be inside the project checkout")
 		}
 		destinations[dest] = true
 	}
-	if o.OutputSet {
-		destinations[Resolve(expandUser(evidencePathStr(o.OutputDir)))] = true
+	if o.OutputDir != "" {
+		destinations[Resolve(expandUser(o.OutputDir))] = true
 	}
-	var sorted []string
-	for d := range destinations {
-		sorted = append(sorted, d)
+	raw, err := json.MarshalIndent(report, "", "  ")
+	if err != nil {
+		return err
 	}
-	sort.Slice(sorted, func(i, j int) bool { return evidencePathLess(sorted[i], sorted[j]) })
-	for _, dest := range sorted {
-		MkdirMode(dest, 0o700, true, true)
-		AtomicText(filepath.Join(dest, week+".md"), efficiencyReportMarkdown(info))
-		evidenceCheckFinite(info)
-		AtomicText(filepath.Join(dest, week+".json"), JSONIndent(info, 2)+"\n")
+	for _, dest := range slices.Sorted(maps.Keys(destinations)) {
+		if err := os.MkdirAll(dest, 0o700); err != nil {
+			return err
+		}
+		if err := writeFileAtomic(filepath.Join(dest, week+".md"), []byte(report.markdown())); err != nil {
+			return err
+		}
+		if err := writeFileAtomic(filepath.Join(dest, week+".json"), append(raw, '\n')); err != nil {
+			return err
+		}
 		fmt.Fprintln(app.Stdout, filepath.Join(dest, week+".md"))
-		flushStdout()
 	}
-}
-
-// efficiencyReportNewGitHub is patchable (GitHub(project)).
-var efficiencyReportNewGitHub func(*Project) *GitHub
-
-// evidencePathStr is str(Path(s)) ("" becomes ".").
-func evidencePathStr(s string) string {
-	if s == "" {
-		return "."
-	}
-	return s
-}
-
-// evidenceCheckFinite is json.dumps(allow_nan=False)'s check.
-func evidenceCheckFinite(v any) {
-	switch x := v.(type) {
-	case float64:
-		if math.IsNaN(x) || math.IsInf(x, 0) {
-			panic(ValueError("Out of range float values are not JSON compliant: " + Str(x)))
-		}
-	case []any:
-		for _, item := range x {
-			evidenceCheckFinite(item)
-		}
-	case *Map:
-		for _, item := range x.Values() {
-			evidenceCheckFinite(item)
-		}
-	}
+	flushStdout()
+	return nil
 }
 
 // efficiencyReportMain is the `report` command.
@@ -431,14 +492,10 @@ func efficiencyReportMain(args []string) int {
 	if err != nil {
 		return cl.Fail(err)
 	}
-	set := map[string]bool{}
-	cl.Visit(func(f *flag.Flag) { set[f.Name] = true })
-	supervisors := []string(supervisorSessions)
-	if supervisors == nil {
-		supervisors = []string{}
-	}
+	ctx, stop := signalContext()
+	defer stop()
 	for {
-		now := efficiencyReportNow()
+		now := int(UnixNow())
 		week := *weekFlag
 		if week == "" {
 			offset := 0
@@ -447,29 +504,44 @@ func efficiencyReportMain(args []string) int {
 			}
 			week = efficiencyReportWeekOf(now - offset)
 		}
-		exc := Try(func() {
-			WithLock("efficiency-report.lock", false, "", func() {
-				existing := evidenceAsMap(Load(filepath.Join(P.Data, "efficiency", week+".json"), NewMap()))
-				if !*weekly || Truthy(existing.GetOr("partial_week", true)) {
-					efficiencyReportPublish(P, week, efficiencyReportPublishOpts{
-						OutputDir: *outputDir, OutputSet: set["output-dir"],
-						SessionFile: *sessionMetrics, SessionSet: set["session-metrics"],
-						Supervisors: supervisors, Now: &now,
-					})
-				}
-			})
-		}, "OSError", "ValueError", "KeyError", "SubprocessError")
-		if exc != nil {
-			if !*weekly {
-				panic(exc)
-			}
-			fmt.Fprintf(app.Stderr, "weekly efficiency report: %s\n", exc.Msg)
+		err := publishWeek(ctx, week, *weekly, efficiencyReportPublishOpts{
+			OutputDir: *outputDir, SessionFile: *sessionMetrics, Supervisors: supervisorSessions, Now: now})
+		if err != nil && (!*weekly || ctx.Err() != nil) {
+			return commandFailed(ctx, err)
+		}
+		if err != nil {
+			fmt.Fprintf(app.Stderr, "weekly efficiency report: %v\n", err)
 		}
 		if !*weekly {
 			return 0
 		}
-		efficiencyReportSleep(3600 * time.Second)
+		if err := sleepContext(ctx, time.Hour); err != nil {
+			return commandFailed(ctx, err)
+		}
 	}
+}
+
+// publishWeek publishes a week's report under the report lock; weekly
+// skips a week already published complete.
+func publishWeek(ctx context.Context, week string, weekly bool, o efficiencyReportPublishOpts) error {
+	release, err := lockFile(filepath.Join(P.Data, "locks", "efficiency-report.lock"), false)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if weekly {
+		var existing struct {
+			PartialWeek *bool `json:"partial_week"`
+		}
+		err := readJSON(filepath.Join(P.Data, "efficiency", week+".json"), &existing)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		if existing.PartialWeek != nil && !*existing.PartialWeek {
+			return nil
+		}
+	}
+	return efficiencyReportPublish(ctx, P, week, o)
 }
 
 // Data files this area writes (migrated by migrate-data).

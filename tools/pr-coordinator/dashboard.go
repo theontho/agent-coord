@@ -19,7 +19,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 	"unicode/utf8"
 
 	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
@@ -1220,10 +1219,10 @@ func dashboardPage() string {
 		summaryParts = append(summaryParts, fmt.Sprintf("%s: %s", Str(k), Str(counts.Get(k, 0))))
 	}
 	summary := strings.Join(summaryParts, " · ")
-	azure := azureBudgetStatus(P, time.Time{})
+	azure := azureBudgetStatus(P, app.Clock.Now().UTC())
 	azureLine := ""
-	if !JSONEqual(Idx(azure, "status"), "disabled") {
-		azureLine = "<p>" + dashboardEsc(azureBudgetSummary(azure)) + "</p>"
+	if azure.Status != "disabled" {
+		azureLine = "<p>" + dashboardEsc(azure.summary()) + "</p>"
 	}
 	return `<!doctype html><html><head><meta charset=utf-8>
 <meta name=viewport content='width=device-width,initial-scale=1'><title>PR backlog coordinator</title>
@@ -1304,10 +1303,16 @@ func dashboardDoGet(w http.ResponseWriter, path string) {
 		dashboardSend(w, 200, JSONCompact(payload), "application/json")
 	case "/lifecycle":
 		dashboardSend(w, 200, lifecyclePagePage(), "")
-	case "/tests":
-		dashboardSend(w, 200, testsPagePage(), "")
-	case "/efficiency":
-		dashboardSend(w, 200, efficiencyReportDashboardPage(P.Data), "")
+	case "/tests", "/efficiency":
+		render := testsPagePage
+		if path == "/efficiency" {
+			render = func() (string, error) { return efficiencyReportDashboardPage(P.Data) }
+		}
+		if page, err := render(); err != nil {
+			dashboardSend(w, 500, html.EscapeString(err.Error()), "")
+		} else {
+			dashboardSend(w, 200, page, "")
+		}
 	case "/":
 		dashboardSend(w, 200, strings.ReplaceAll(dashboardPage(), "__REPO_WEB__", P.Web), "")
 	default:

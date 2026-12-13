@@ -3,6 +3,9 @@ package main
 // Azure budget tests from test_coordinator.py (ProjectCLI).
 
 import (
+	"context"
+	"encoding/json"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -24,40 +27,29 @@ func TestAzureBudgetAdvisesFromCurrentCreditWithoutNetwork(t *testing.T) {
 	project := readIdleProject(c, nil)
 	os.MkdirAll(c.Data, 0o755)
 	fixture := filepath.Join(toolDir(), "fixtures", "azure-budget")
-	periods := c.ReadJSON(filepath.Join(fixture, "billing-periods.json")).(*Map)
-	cost := c.ReadJSON(filepath.Join(fixture, "cost-query.json")).(*Map)
 	now := time.Date(2026, 11, 27, 16, 0, 0, 0, time.UTC)
-	responses := []*Map{periods, cost}
-	Patch(t, &azureBudgetRequest, func(subscription, endpoint string, body *Map) *Map {
-		r := responses[0]
+	responses := []string{"billing-periods.json", "cost-query.json"}
+	Patch(t, &azureBudgetRequest, func(_ context.Context, subscription, endpoint string, body any) ([]byte, error) {
+		name := responses[0]
 		responses = responses[1:]
-		return r
+		return os.ReadFile(filepath.Join(fixture, name))
 	})
-	config := azureBudgetSettingsOf(project)
-	if config == nil {
-		t.Fatal("no azure settings")
+	if err := azureBudgetRefresh(context.Background(), project, now); err != nil {
+		t.Fatal(err)
 	}
-	azureBudgetRefresh(project, config, now)
 	value := azureBudgetStatus(project, now)
-	if r, _ := AsFloat(value.Get("remaining_usd")); math.Abs(r-95.88) > 1e-7 {
-		t.Fatal(JSONCompact(value))
-	}
-	if value.Get("reset_date") != "2026-12-06" {
-		t.Fatal(JSONCompact(value))
-	}
-	if s, _ := AsFloat(value.Get("use_it_score")); math.Abs(s-95.88/90) > 1e-7 {
-		t.Fatal(JSONCompact(value))
+	if value.Status != "estimated" || math.Abs(*value.RemainingUSD-95.88) > 1e-7 || value.ResetDate != "2026-12-06" ||
+		math.Abs(value.UseItScore-95.88/90) > 1e-7 {
+		t.Fatalf("%+v", value)
 	}
 	observedAt := float64(now.Unix())
-	state := NewMap(
-		"hosts_observed_at", observedAt,
-		"hosts", NewMap("worker", NewMap("reachable", true)),
-		"host_idle", NewMap("worker", NewMap("since", observedAt-3600, "id", "test")),
-	)
-	Patch(t, &azureBudgetRequest, func(subscription, endpoint string, body *Map) *Map {
-		panic(&PyErr{Type: "AssertionError", Msg: "not offline"})
+	state := parseState(t, fmt.Sprintf(`{"hosts_observed_at": %v, "hosts": {"worker": {"reachable": true}},
+		"host_idle": {"worker": {"since": %v, "id": "test"}}}`, observedAt, observedAt-3600))
+	Patch(t, &azureBudgetRequest, func(context.Context, string, string, any) ([]byte, error) {
+		t.Fatal("not offline")
+		return nil, nil
 	})
-	message := eventsIdleHosts(mapState(t, state), project, observedAt)[0].Message
+	message := eventsIdleHosts(state, project, observedAt)[0].Message
 	if !strings.Contains(message, "$95.88") || !strings.Contains(message, "prefer Spot") {
 		t.Fatal(message)
 	}
@@ -65,7 +57,9 @@ func TestAzureBudgetAdvisesFromCurrentCreditWithoutNetwork(t *testing.T) {
 		old := P
 		P = project
 		defer func() { P = old }()
-		Patch(t, &azureBudgetNow, func() time.Time { return now })
+		a := *app
+		a.Clock = NewFakeClock(now)
+		Patch(t, &app, &a)
 		if page := dashboardPage(); !strings.Contains(page, "estimated $95.88 credit left") {
 			t.Fatal("dashboard lacks the Azure estimate")
 		}
@@ -84,19 +78,18 @@ func TestAzureBudgetFailedRefreshKeepsCacheAndDefaultIsOffline(t *testing.T) {
 	os.MkdirAll(c.Data, 0o755)
 	now := c.Clock.Now().UTC()
 	cache := c.DataPath("azure-budget.json")
-	original := JSONCompact(NewMap(
-		"subscription", "00000000-0000-0000-0000-000000000001",
-		"monthly_credit_usd", 150,
-		"remaining_usd", 100,
-		"reset_date", now.AddDate(0, 0, 4).Format("2006-01-02"),
-		"fetched_at", IsoFormat(now),
-	))
+	remaining := 100.0
+	raw, _ := json.Marshal(azureBudgetCache{
+		Subscription: "00000000-0000-0000-0000-000000000001", MonthlyCreditUSD: 150, RemainingUSD: &remaining,
+		ResetDate: now.AddDate(0, 0, 4).Format(time.DateOnly), FetchedAt: IsoFormat(now),
+	})
+	original := string(raw)
 	c.WriteFile(cache, original)
 	c.Handle("az", Reply("", 1))
 	azCalled := func() bool { return len(c.Runner.CallsTo("az")) > 0 }
-	value := Must(c.Command("azure-budget", "--json").Stdout).(*Map)
-	if !JSONEqual(value.Get("remaining_usd"), 100) {
-		t.Fatal(JSONCompact(value))
+	var value azureBudgetValue
+	if err := json.Unmarshal([]byte(c.Command("azure-budget", "--json").Stdout), &value); err != nil || value.Status != "estimated" || *value.RemainingUSD != 100 {
+		t.Fatalf("%+v %v", value, err)
 	}
 	if azCalled() {
 		t.Fatal("az was called without --refresh")
