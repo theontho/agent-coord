@@ -28,20 +28,6 @@ func roundTo(x float64, ndigits int) float64 {
 // roundInt rounds x to the nearest int, ties to even.
 func roundInt(x float64) int { return int(math.RoundToEven(x)) }
 
-// Median is the median of values (which must not be empty).
-func Median(values []float64) float64 {
-	if len(values) == 0 {
-		panic(ValueError("no median for empty data"))
-	}
-	v := append([]float64(nil), values...)
-	sort.Float64s(v)
-	n := len(v)
-	if n%2 == 1 {
-		return v[n/2]
-	}
-	return (v[n/2-1] + v[n/2]) / 2
-}
-
 // Quantiles returns the n-1 cut points dividing values into n intervals
 // (the "exclusive" method).
 func Quantiles(values []float64, n int) []float64 {

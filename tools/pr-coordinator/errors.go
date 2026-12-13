@@ -99,16 +99,9 @@ func (e *PyErr) IsA(class string) bool {
 func RuntimeError(msg string) *PyErr { return &PyErr{Type: "RuntimeError", Msg: msg} }
 func ValueError(msg string) *PyErr   { return &PyErr{Type: "ValueError", Msg: msg} }
 func TypeError(msg string) *PyErr    { return &PyErr{Type: "TypeError", Msg: msg} }
-func OSError(msg string) *PyErr      { return &PyErr{Type: "OSError", Msg: msg} }
 
 // KeyError reports a missing key.
 func KeyError(key any) *PyErr { return &PyErr{Type: "KeyError", Msg: "missing key " + Repr(key)} }
-
-// SystemExit ends the command with a status (sys.exit / parser.error).
-func SystemExit(code int) *PyErr { return &PyErr{Type: "SystemExit", Code: code} }
-
-// Exit raises SystemExit(code).
-func Exit(code int) { panic(SystemExit(code)) }
 
 // FromOSError wraps a Go error as an OSError of the matching kind; its
 // message is the Go error's (which names the path).
