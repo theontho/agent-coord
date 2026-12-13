@@ -345,7 +345,7 @@ func Locked(name string, wait bool, data string) func() {
 
 // LockPath takes an exclusive flock on an arbitrary lock file.
 func LockPath(path string, wait bool) func() {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o666)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o666) // Windows LockFileEx needs read or write access, not append-only
 	if err != nil {
 		panic(FromOSError(err, path))
 	}

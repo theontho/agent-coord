@@ -655,7 +655,7 @@ func lifecycleCollect() {
 
 func lifecycleMain(args []string) int {
 	path := filepath.Join(P.Data, "locks/lifecycle.lock")
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o666)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o666) // Windows LockFileEx needs read or write access, not append-only
 	if err != nil {
 		panic(FromOSError(err, path))
 	}
