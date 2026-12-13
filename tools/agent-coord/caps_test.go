@@ -118,6 +118,84 @@ func TestLeaseCapsWholeMachineLeaseIsNeverThrottled(t *testing.T) {
 	equalKinds(t, actions)
 }
 
+func TestLeaseCapsMemoryPenaltyTiersThrottleBeforeKillAndDecay(t *testing.T) {
+	caps := newLeaseCaps(8, GiB, 8) // whole-machine lease: CPU never throttles, memory tiers still apply
+	caps.MemPolicy = PenaltyPolicy{Threshold: 1.0, After: 1.0, Decay: 100.0}
+	caps.MemTiers = []PenaltyTier{{0.8, 30}, {0.5, 60}, {0.3, 120}}
+
+	// Brief 1s spike over --mem warns once without entering a penalty tier.
+	equalKinds(t, caps.Step(0, one(0, GiB/2)))
+	equalKinds(t, caps.Step(1, one(0, GiB+GiB/8)), "warn") // +0.125 badness
+	if caps.Duty != 1.0 || caps.MemPenalty.Tier != 0 {
+		t.Fatalf("brief spike entered tier: duty=%v tier=%d", caps.Duty, caps.MemPenalty.Tier)
+	}
+
+	// Sustained 1.125x --mem (below KillAt=1.2x) accrues badness and enters P1 (80% duty).
+	var got []CapAction
+	now := 1.0
+	for i := 0; i < 8; i++ {
+		now++
+		got = append(got, caps.Step(now, one(0, GiB+GiB/8))...)
+	}
+	equalKinds(t, got, "penalty")
+	if caps.MemPenalty.Tier != 1 || caps.Duty != 0.8 {
+		t.Fatalf("expected P1 (duty 0.8), got tier=%d duty=%v", caps.MemPenalty.Tier, caps.Duty)
+	}
+
+	// Tier holds for its 30 s duration, then lifts when time passes.
+	now += 30
+	equalKinds(t, caps.Step(now, one(0, GiB/2)), "penalty-lifted")
+	if caps.MemPenalty.Tier != 0 || caps.MemPenalty.Level != 1 || caps.Duty != 1.0 {
+		t.Fatalf("after lift: tier=%d level=%d duty=%v", caps.MemPenalty.Tier, caps.MemPenalty.Level, caps.Duty)
+	}
+
+	// Second sustained offence escalates to P2 (50% duty).
+	got = nil
+	for i := 0; i < 8; i++ {
+		now++
+		got = append(got, caps.Step(now, one(0, GiB+GiB/8))...)
+	}
+	equalKinds(t, got, "penalty")
+	if caps.MemPenalty.Tier != 2 || caps.Duty != 0.5 {
+		t.Fatalf("expected P2 (duty 0.5), got tier=%d duty=%v", caps.MemPenalty.Tier, caps.Duty)
+	}
+
+	// After P2 lifts and stays calm past Decay, offence level decays.
+	now += 60
+	equalKinds(t, caps.Step(now, one(0, GiB/2)), "penalty-lifted")
+	now += 100
+	equalKinds(t, caps.Step(now, one(0, GiB/2)), "penalty-decayed")
+	if caps.MemPenalty.Level != 1 {
+		t.Fatalf("expected decayed level 1, got %d", caps.MemPenalty.Level)
+	}
+
+	// Crossing KillAt still sends TERM immediately.
+	equalKinds(t, caps.Step(now+1, one(0, GiB+GiB/2)), "term")
+}
+
+func TestLeaseCapsMemoryPenaltyCombinesWithCPUThrottle(t *testing.T) {
+	caps := newLeaseCaps(2, GiB, 8)
+	caps.MemPolicy = PenaltyPolicy{Threshold: 1.0, After: 0.5, Decay: 100.0}
+	caps.MemTiers = []PenaltyTier{{0.8, 30}, {0.5, 60}, {0.3, 120}}
+	caps.Step(0, one(0, GiB+GiB/8))
+	for i := 1; i <= 5; i++ {
+		caps.Step(float64(i), one(0, GiB+GiB/8))
+	}
+	if caps.MemPenalty.Tier != 1 || caps.Duty != 0.8 {
+		t.Fatalf("expected P1 duty 0.8, got tier=%d duty=%v", caps.MemPenalty.Tier, caps.Duty)
+	}
+	// Exceeding CPU quota while in P1 takes the stricter (lower) duty.
+	_, _, now := runFor(caps, 5, 12, 8, 0)
+	if !caps.Throttled || caps.Duty >= 0.8 {
+		t.Fatalf("expected CPU throttle tighter than P1, throttled=%v duty=%v", caps.Throttled, caps.Duty)
+	}
+	// When CPU demand drops, CPU unthrottles while P1 still caps duty at 0.8.
+	runFor(caps, now, 10, 0.5, 100)
+	if caps.Throttled || caps.Duty != 0.8 {
+		t.Fatalf("expected P1 duty 0.8 after CPU unthrottle, throttled=%v duty=%v", caps.Throttled, caps.Duty)
+	}
+}
+
 func TestDarwinLowPriorityNeverBackground(t *testing.T) {
 	var warned []string
 	warn := func(s string) { warned = append(warned, s) }

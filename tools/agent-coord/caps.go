@@ -11,9 +11,11 @@ import (
 
 // Tunables of LeaseCaps (variables so tests can shorten them).
 var (
-	capsCPUWindow = 10.0
-	capsMemGrace  = 5.0
-	capsMinDuty   = 0.05
+	capsCPUWindow    = 10.0
+	capsMemGrace     = 5.0
+	capsMinDuty      = 0.05
+	capsMemPenalty   = PenaltyPolicy{Threshold: 1.0, After: 1.0, Decay: 300.0}
+	capsPenaltyTiers = []PenaltyTier{{0.8, 30}, {0.5, 60}, {0.3, 120}}
 )
 
 // CapAction is something LeaseCaps wants done: warn, term, kill, throttle or
@@ -34,27 +36,34 @@ type capsWindowEntry struct{ t, used, dt float64 }
 // offers none (macOS: no cgroups, and setrlimit/taskpolicy -m memory limits
 // are not enforced). Pure policy: feed it samples, apply what it returns.
 //
-// Memory: past mem it warns once; past mem * DarwinMemKill it sends TERM,
-// then KILL to whatever survives capsMemGrace seconds.
+// Memory: past mem it warns once; sustained excess between mem and KillAt
+// accrues Arbiter2-style badness (#19) and enters decaying penalty tiers
+// (80/50/30% duty cycle via SIGSTOP/SIGCONT) to throttle allocations before
+// hitting the hard ceiling. Past mem * DarwinMemKill it sends TERM, then
+// KILL to whatever survives capsMemGrace seconds.
 // CPU: once the tree has averaged more than cores * DarwinCPUSlack over
 // capsCPUWindow seconds, it runs the tree on a duty cycle (stopped for part
 // of each period) sized so the average comes back to cores, and lets go when
 // demand falls to the lease's size.
 type LeaseCaps struct {
-	Cores     float64
-	Mem       int64
-	KillAt    int64
-	CPUCap    bool
-	Duty      float64
-	Peak      int64
-	Warned    bool
-	Killing   *float64
-	Throttled bool
+	Cores      float64
+	Mem        int64
+	KillAt     int64
+	CPUCap     bool
+	Duty       float64
+	Peak       int64
+	Warned     bool
+	Killing    *float64
+	Throttled  bool
+	MemPenalty Penalty
+	MemPolicy  PenaltyPolicy
+	MemTiers   []PenaltyTier
 
-	prev   map[any]ProcSample
-	prevT  float64
-	window []capsWindowEntry
-	calm   int
+	cpuDuty float64
+	prev    map[any]ProcSample
+	prevT   float64
+	window  []capsWindowEntry
+	calm    int
 }
 
 // newLeaseCaps makes the policy; totalCores <= 0 means this computer's.
@@ -63,11 +72,14 @@ func newLeaseCaps(cores float64, mem int64, totalCores float64) *LeaseCaps {
 		totalCores = float64(runtime.NumCPU())
 	}
 	return &LeaseCaps{
-		Cores:  cores,
-		Mem:    mem,
-		KillAt: int64(float64(mem) * math.Max(DarwinMemKill, 1.0)),
-		CPUCap: cores < totalCores,
-		Duty:   1.0,
+		Cores:     cores,
+		Mem:       mem,
+		KillAt:    int64(float64(mem) * math.Max(DarwinMemKill, 1.0)),
+		CPUCap:    cores < totalCores,
+		Duty:      1.0,
+		cpuDuty:   1.0,
+		MemPolicy: capsMemPenalty,
+		MemTiers:  capsPenaltyTiers,
 	}
 }
 
@@ -96,13 +108,44 @@ func (c *LeaseCaps) Step(t float64, sample map[any]ProcSample) []CapAction {
 	}
 	if mem > c.KillAt {
 		c.Killing = ptr(t)
-		c.Duty = 1.0
+		c.Duty, c.cpuDuty = 1.0, 1.0
 		return append(actions, CapAction{"term", fmt.Sprintf("used %s, over %s (--mem %s)",
 			human(float64(mem)), human(float64(c.KillAt)), human(float64(c.Mem)))})
+	}
+	// Memory throttle-before-kill tiers below the kill threshold (#19):
+	// brief spikes over --mem accrue little badness; sustained excess enters
+	// P1/P2/P3 (80/50/30% duty) using SIGSTOP/SIGCONT.
+	penaltyDuty := 1.0
+	if c.Mem > 0 && c.MemPolicy.After > 0 && c.MemPolicy.Threshold > 0 {
+		tiers := c.MemTiers
+		if len(tiers) == 0 {
+			tiers = capsPenaltyTiers
+		}
+		ratios := map[string]float64{"mem": float64(mem) / float64(c.Mem)}
+		// Offset by 1 so relative time t == 0 is distinct from Penalty's zero At.
+		switch c.MemPenalty.StepTiers(t+1, ratios, c.MemPolicy, tiers) {
+		case "entered":
+			tier := c.MemPenalty.Tier
+			tr := tiers[tier-1]
+			actions = append(actions, CapAction{"penalty", fmt.Sprintf(
+				"P%d (level %d): memory %s over --mem %s; throttling to %.0f%% duty for %s",
+				tier, c.MemPenalty.Level, human(float64(mem)), human(float64(c.Mem)),
+				100*tr.Fraction, durationText(tr.Duration))})
+		case "lifted":
+			actions = append(actions, CapAction{"penalty-lifted", fmt.Sprintf(
+				"level %d: memory %s; penalty lifted", c.MemPenalty.Level, human(float64(mem)))})
+		case "decayed":
+			actions = append(actions, CapAction{"penalty-decayed", fmt.Sprintf(
+				"level %d: penalty history decayed", c.MemPenalty.Level)})
+		}
+		if c.MemPenalty.Tier > 0 {
+			penaltyDuty = tiers[c.MemPenalty.Tier-1].Fraction
+		}
 	}
 	prev, prevT := c.prev, c.prevT
 	c.prev, c.prevT = sample, t
 	if prev == nil || t <= prevT || !c.CPUCap {
+		c.Duty = math.Min(c.cpuDuty, penaltyDuty)
 		return actions
 	}
 	used := 0.0
@@ -120,7 +163,7 @@ func (c *LeaseCaps) Step(t float64, sample map[any]ProcSample) []CapAction {
 	for _, w := range c.window {
 		span += w.dt
 	}
-	if c.Duty >= 1.0 {
+	if c.cpuDuty >= 1.0 {
 		rate := 0.0
 		if span > 0 {
 			total := 0.0
@@ -130,7 +173,7 @@ func (c *LeaseCaps) Step(t float64, sample map[any]ProcSample) []CapAction {
 			rate = total / span
 		}
 		if span >= capsCPUWindow*0.8 && rate > c.Cores*math.Max(DarwinCPUSlack, 1.0) {
-			c.Duty = math.Max(c.Cores/rate, capsMinDuty)
+			c.cpuDuty = math.Max(c.Cores/rate, capsMinDuty)
 			c.calm = 0
 			if !c.Throttled {
 				c.Throttled = true
@@ -138,10 +181,12 @@ func (c *LeaseCaps) Step(t float64, sample map[any]ProcSample) []CapAction {
 					"averaged %.1f cores over %.0fs, more than its %s", rate, span, g(c.Cores))})
 			}
 		}
+		c.Duty = math.Min(c.cpuDuty, penaltyDuty)
 		return actions
 	}
-	// Throttled: the tree ran duty of the period, so its demand is rate/duty.
-	demand := used / dt / c.Duty
+	// Throttled: the tree ran Duty of the period, so its demand is rate/Duty.
+	effectiveDuty := math.Max(c.Duty, capsMinDuty)
+	demand := used / dt / effectiveDuty
 	target := 1.0
 	if demand > 0 {
 		target = c.Cores / demand
@@ -149,14 +194,16 @@ func (c *LeaseCaps) Step(t float64, sample map[any]ProcSample) []CapAction {
 	if target >= 1.0 {
 		c.calm++
 		if c.calm >= 5 {
-			c.Duty, c.Throttled = 1.0, false
+			c.cpuDuty, c.Throttled = 1.0, false
 			c.window = nil
+			c.Duty = math.Min(c.cpuDuty, penaltyDuty)
 			return append(actions, CapAction{"unthrottle", fmt.Sprintf("demand fell to %.1f cores", demand)})
 		}
 	} else {
 		c.calm = 0
 	}
-	c.Duty = math.Min(math.Max(0.5*c.Duty+0.5*math.Min(target, 1.0), capsMinDuty), 1.0)
+	c.cpuDuty = math.Min(math.Max(0.5*c.cpuDuty+0.5*math.Min(target, 1.0), capsMinDuty), 1.0)
+	c.Duty = math.Min(c.cpuDuty, penaltyDuty)
 	return actions
 }
 
