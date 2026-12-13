@@ -135,7 +135,7 @@ func measure(sample float64) Sample {
 		after, _ = hostBusy()
 	}
 	return Sample{VMs: vms, Busy: round((after-before)/sample, 1),
-		Available: memAvailable(), CPUPSI: cpuPressure()}
+		Available: memAvailable(), CPUPSI: cpuPressure(), Pressure: readHostPressure(PressureDir)}
 }
 
 // treeBytes is the space the files under path use (allocated blocks where

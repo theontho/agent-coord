@@ -71,7 +71,8 @@ func TestWhyListsEveryRuleHoldingARequestBack(t *testing.T) {
 
 // The first rule explain fails is the one why() reports.
 func TestExplainAgreesWithWhy(t *testing.T) {
-	kinds := map[string]string{"mem": "memory", "available": "memory", "too-big": "size", "disk": "disk:/data"}
+	kinds := map[string]string{"mem": "memory", "available": "memory", "too-big": "size", "disk": "disk:/data",
+		"mem-pressure": "pressure", "io-pressure": "pressure"}
 	cases := map[string]func(f *fixture) *Lease{
 		"cores": func(f *fixture) *Lease {
 			f.ask(6)
@@ -99,6 +100,11 @@ func TestExplainAgreesWithWhy(t *testing.T) {
 			f.c.diskFree = func(string) int64 { return 30 * GiB }
 			f.c.mountOf = func(string) string { return "/data" }
 			return &Lease{Agent: "x", Cores: 1, Mem: GiB, Disk: map[string]int64{"/data": 20 * GiB}}
+		},
+		"pressure": func(f *fixture) *Lease {
+			f.c.pressure = &HostPressure{Memory: &PSI{Some10: 50}}
+			f.ask(6)
+			return &Lease{Agent: "x", Cores: 4, Mem: 2 * GiB}
 		},
 		"nothing": func(f *fixture) *Lease { return &Lease{Agent: "x", Cores: 1, Mem: GiB} },
 	}

@@ -284,6 +284,91 @@ user@UID.service
 Older services name no slice: the client then runs the scope in the
 manager's default slice, as before.
 
+## Pressure: holding and pausing leases (Linux)
+
+Pressure stall information (PSI, `/proc/pressure/*`, Linux 4.20 and later)
+measures the harm itself: the share of time in which tasks waited for memory
+or IO. The service reads it every tick (2 s), with the `memory.pressure` and
+`io.pressure` of `agents.slice` and `leases.slice`; `status` prints the host's
+avg10 values and `status --json` has them all under `pressure` (`host`, with
+`slices`; `holding` and `reason` while new leases wait; `paused` lease ids).
+
+- **Holding.** While host memory "some" avg10 is above
+  `pressure_hold_memory` (10%) or io "full" avg10 above `pressure_hold_io`
+  (20%), new leases wait, with kind `mem-pressure` or `io-pressure` (in
+  `status`, `why`, `waiting` history events). Requests up to 1 core and 1G
+  still start; under io pressure `--io` leases wait whatever their size.
+  While any lease is paused for pressure, new leases (beyond those tiny ones)
+  wait too: paused leases resume first. 10% memory "some" is systemd's own
+  default `MemoryPressureWatch` threshold (200 ms of stall per 2 s). IO uses
+  "full" because one task waiting on a sync already raises io "some" (an
+  idle Arch desktop showed io some 2%, full 1.6%).
+- **Pausing, before anything is killed.** When memory "full" avg10 stays at
+  or above `pressure_freeze_memory` (20%), or io "full" at
+  `pressure_freeze_io` (40%), for `pressure_freeze_after` (30 s), the newest
+  lease without a `--priority` class is paused: its scope or `--detach`
+  service is frozen (`systemctl --user freeze`, `cgroup.freeze`; written
+  directly on systemd before 246), or, for a `run` without a scope, its job's
+  processes are stopped with SIGSTOP (never the `run` client). While it
+  lasts, one more lease is paused every `pressure_freeze_after`. Once memory
+  "some" and io "full" are back under the hold limits for
+  `pressure_thaw_after` (60 s), the oldest paused lease resumes, one per
+  `pressure_thaw_after`. Paused leases keep their memory and their place;
+  they still count in admission. A released or ended lease is thawed first.
+  `--exclusive`, `--exclusive-lock`, `--headroom` (timing) and `--reserve`
+  leases and leases on processes the service did not start (`hold`,
+  `--pidfile`, `--unit`) are never paused. The holder is told in its inbox at
+  each pause and resume; the history has `frozen` (with `resource` and
+  `reason`) and `thawed` (with `paused` seconds) events; a `pressure` alert
+  stays up while leases are paused. Pausing at memory full 20% for 30 s acts
+  well before systemd-oomd's default kill (60% for 30 s); the dot-agent-deck
+  incident ran at io full 66% (avg300).
+- The kernel's `MemoryMax` per lease, the command RAM ceiling and
+  systemd-oomd stay the last resort; pausing never kills.
+- **Without PSI** (macOS, Windows, kernels without it or booted with
+  `psi=0`) there is no reading: admission and leases behave as before, and
+  `status --json` has `"pressure": null`. `pressure = false` turns holding
+  and pausing off (paused leases resume at once); the readings are still
+  shown.
+- PSI trigger file descriptors are not used: the kernel lets unprivileged
+  users create triggers only with windows in multiples of 2 s (older kernels,
+  before about 6.5, needed `CAP_SYS_RESOURCE` for any), the tick's own
+  period, so sampling avg10 every tick loses nothing and works on every
+  kernel with PSI.
+
+### Penalty tiers for agents' tool commands (Linux)
+
+Work agents run outside leases (a build in a CLI's scope) is throttled
+before it is killed, after Arbiter2's policy at Utah CHPC (#19). Each agent
+(the owner of one or more `agent-*.scope` CLI scopes, by `AGENT_COORD_AS` or
+its worktree) accrues badness while its tool commands use more than
+`penalty_threshold` (0.5) of a limit: the command RAM ceiling (20% of RAM,
+summed over its commands; the CLI's own memory does not count) or
+`penalty_cores` (4) cores (its scopes' CPU use). Badness grows by
+(use/limit − threshold)/threshold per second, so a short link step adds
+little; at the limit itself (twice the threshold) it reaches `penalty_after`
+(900) in 15 minutes, at 1.5 times the threshold in 30. Below the threshold it
+drains at half that rate. Reaching it enters the next tier:
+
+| Tier | Limits held to | For |
+| --- | --- | --- |
+| P1 | 80% | 30 min |
+| P2 | 50% | 60 min |
+| P3 | 30% (repeats) | 120 min |
+
+Held means throttled: each of the agent's CLI scopes gets `CPUQuota` at the
+tier's share of `penalty_cores` and `MemoryHigh` at the CLI's own memory plus
+the tier's share of the RAM ceiling (the kernel reclaims and slows
+allocations above it); both are reset when the tier ends. One level of
+history is forgiven per `penalty_decay` (3 h) without accruing. The agent is
+told at each tier change (everyone at P3), `penalty` history events record
+`entered`, `lifted` and `decayed` with the tier and level, and `status` shows
+active tiers (`penalties` in `--json`, kept in the state across restarts). A
+single command over the RAM ceiling is still stopped at once, as above, and
+leases need no tiers: their scopes are capped at their grant. `penalty =
+false` lifts every tier and forgets the records. Not yet done: tiers for
+`run` leases on macOS (no kernel caps there) and for whole projects.
+
 ## Use
 
 ```sh
@@ -1058,6 +1143,18 @@ reservation_depth = 1    # 1..64 waiting requests whose projected starts backfil
 backfill_window = 86400  # 600..604800 s that projections and expected starts look ahead
 backfill_resolution = 0  # 0..3600 s buckets projected times are rounded up to (0: exact)
 usage_half_life = 7200   # 60..2592000 s: recent use counts half after this (fair-share factor)
+pressure = true          # false: no holding or pausing for PSI (Linux; see "Pressure")
+pressure_hold_memory = 10    # (0..100] memory "some" avg10 %: above it new leases wait
+pressure_hold_io = 20        # (0..100] io "full" avg10 %: above it new leases wait
+pressure_freeze_memory = 20  # (0..100] memory "full" avg10 %: sustained, leases are paused
+pressure_freeze_io = 40      # (0..100] io "full" avg10 %: sustained, leases are paused
+pressure_freeze_after = 30   # 2..3600 s the pause condition must last (and between pauses)
+pressure_thaw_after = 60     # 2..3600 s under the hold limits before (and between) resumes
+penalty = true           # false: no penalty tiers for agents' tool commands (Linux)
+penalty_threshold = 0.5  # (0..1] share of a limit above which badness accrues
+penalty_cores = 4        # (0..4096] cores: an agent's tool commands' CPU limit
+penalty_after = 900      # 60..86400: badness (seconds at twice the threshold) that enters a tier
+penalty_decay = 10800    # 600..2592000 s without accruing per level forgiven
 
 [projects.some-repo]
 weight = 2               # > 0, <= 1000
@@ -1230,14 +1327,16 @@ Every lease event is appended as one JSON line to
 `~/.local/state/agent-coord/history.jsonl`, rotated at 8 MB (four older files,
 `history.jsonl.1` .. `.4`, are kept). Events: `requested`, `waiting` (the head
 of the line's reason, logged when its kind changes: `exclusive`, `lock:NAME`,
-`cores`, `mem`, `available`, `disk`, `headroom`; later requests also log changed
+`cores`, `mem`, `available`, `disk`, `headroom`, `mem-pressure`,
+`io-pressure`; later requests also log changed
 backfill hold reasons), `started` (with `wait` seconds and any backfill reason),
 `overrun` (with the delaying lease's notice), `ended` (with `wait`, `run` seconds
 and the command's exit `code` when `run` reports it), `cancelled` (released or died while waiting),
 `resized` (an elastic lease's grant changed: `from`, new `cores`, `kind`
 `preempted`, `grew`, `idle` or `fixed`, and the `reason`, e.g. which request
-preempted it) and `unfair` (other projects' fixed leases keep a waiting project
-below its share). Each carries the lease id, agent, project, label, cores (and
+preempted it), `unfair` (other projects' fixed leases keep a waiting project
+below its share), `frozen` and `thawed` (paused and resumed for pressure; see
+"Pressure"), and `penalty` (an agent's tier change, without lease fields). Each carries the lease id, agent, project, label, cores (and
 `min_cores`/`max_cores` for MIN:MAX), mem, IO flag, locks, expected seconds and
 estimate source, and exclusive mode
 (`machine`, `lock` or null); never commands, paths or environment.
@@ -1295,7 +1394,8 @@ is affected, once in its inbox. Nothing is pushed or leaves the machine.
 | `idle-with-queue` | requests wait, under a quarter of the cores are busy (measured) and nothing has started for 15 min | nobody (subject `host`) |
 | `long-wait` | a request has waited 30 min | the waiting agent |
 | `failing-unattended` | an unattended run (`run --unit`, `hold --unit` or `--pidfile`) ended with a non-zero exit or a signal twice in a row within a day (subject `unit NAME`, or `label LABEL` for PID files) | the lease's agent |
-| `stalled-lease` | a lease's process tree used under 30 CPU seconds in 30 min held (not `--reserve`, `--io` or exclusive leases, which have their own warnings) | the lease's agent |
+| `stalled-lease` | a lease's process tree used under 30 CPU seconds in 30 min held (not `--reserve`, `--io` or exclusive leases, which have their own warnings, nor leases paused for pressure) | the lease's agent |
+| `pressure` | leases are paused for host memory or io pressure (subject `host`; see "Pressure") | nobody (each paused lease's agent is told when it is paused) |
 | `disk-low` | a mount with running `--disk` leases has under the 20 GB margin free; the detail names the three leases whose measured growth there is largest (subject: the mount) | the agent of the lease that grew it most |
 
 Each is raised once per kind and subject (`host`, a lease id, a unit or
@@ -1325,8 +1425,8 @@ before the newest run are dropped.
 
 `state.json` holds only the leases, the line, locks (with counted slots, each name's last
 generation and any cooling), sessions (token hashes), watchers, inbox
-positions, active alerts, unattended runs' recent failures, port blocks and
-running leases' sampled peaks (under `peaks`, which older versions ignore).
+positions, active alerts, unattended runs' recent failures, port blocks,
+agents' penalty records and running leases' sampled peaks (under `peaks`, which older versions ignore).
 It is written (temp file, then rename) outside the service's lock, one
 write at a time: every request that changes something (`acquire`, `release`,
 `lock`, `unlock`, `send`, ...) and any reply after a grant waits until the

@@ -20,9 +20,12 @@ import (
 //     --pidfile) failed AlertFailRuns times in a row within AlertFailWindow.
 //   - stalled-lease: a lease's process tree used under AlertStalledCPU CPU
 //     seconds over AlertStalledAfter (not --reserve, --io or exclusive
-//     leases, which are idle by design or warned about separately).
+//     leases, which are idle by design or warned about separately, nor
+//     leases paused for pressure).
 //   - disk-low: a mount with running --disk leases has less than DiskMargin
 //     free (sizing.go).
+//   - pressure: leases are paused for host memory or io pressure
+//     (pressure.go).
 
 // Alert is an active alert.
 type Alert struct {
@@ -153,7 +156,7 @@ func (c *Coordinator) checkAlerts(cpu map[string]float64) bool {
 	marks := map[string]stallMark{}
 	for _, x := range c.State.Leases {
 		secs, ok := cpu[x.ID]
-		if !ok || x.Reserve || x.IO || len(c.exclusiveResources(x)) > 0 {
+		if !ok || x.Reserve || x.IO || len(c.exclusiveResources(x)) > 0 || x.Frozen != nil {
 			continue
 		}
 		mark, seen := c.stall[x.ID]
@@ -176,6 +179,7 @@ func (c *Coordinator) checkAlerts(cpu map[string]float64) bool {
 	c.stall = marks
 
 	c.diskLow(raise, still)
+	c.pressureAlerts(raise, still)
 
 	// failing-unattended: raised as runs end (noteEnd); cleared a day after
 	// the last failure.

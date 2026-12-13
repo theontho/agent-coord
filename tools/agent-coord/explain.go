@@ -119,7 +119,7 @@ func (c *Coordinator) explainRules(req *Lease) []Rule {
 	if tooBig := c.tooBig(req); tooBig != "" {
 		size.OK, size.Detail = false, "asks for "+tooBig
 	}
-	return append(rules, size, c.coresRule(req), c.memoryRule(req), c.headroomRule(req))
+	return append(rules, size, c.pressureRule(req), c.coresRule(req), c.memoryRule(req), c.headroomRule(req))
 }
 
 func (c *Coordinator) exclusiveRule(req *Lease) Rule {

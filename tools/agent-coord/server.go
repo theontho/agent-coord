@@ -43,6 +43,7 @@ func serve(socketPath, stateFile string, opts Options) error {
 		opts.ResizeAsync = true
 		if hasScopes() {
 			opts.SetProperty = setUnitProperty
+			opts.Freeze = freezeUnit
 		}
 	}
 	return serveContext(ctx, socketPath, stateFile, opts, nil)
@@ -75,10 +76,13 @@ func serveContext(ctx context.Context, socketPath, stateFile string, opts Option
 	} else {
 		_ = os.Remove(socketPath)
 	}
-	if linux && socketPath == SocketPath && stateFile == StateFile &&
-		os.Getenv("AGENT_COORD_RUNTIME_DIR") == "" && os.Getenv("AGENT_COORD_STATE_DIR") == "" &&
-		opts.CommandGuard == nil {
+	shared := linux && socketPath == SocketPath && stateFile == StateFile &&
+		os.Getenv("AGENT_COORD_RUNTIME_DIR") == "" && os.Getenv("AGENT_COORD_STATE_DIR") == ""
+	if shared && opts.CommandGuard == nil {
 		opts.CommandGuard = newCommandGuard()
+	}
+	if shared && opts.AgentScopes == nil {
+		opts.AgentScopes = agentScopeUsage // penalty tiers for the shared service's agents only
 	}
 	coordinator := newCoordinator(stateFile, opts)
 	// Load what was learned now, not on the first request; a rebuild from the

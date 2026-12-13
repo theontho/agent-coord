@@ -94,6 +94,14 @@ type Lease struct {
 	PIDStart string           `json:"pid_start,omitempty"`
 	LockGens map[string]int64 `json:"lock_gens,omitempty"`
 
+	// Paused for host pressure (pressure.go): since when, for which
+	// resource (mem or io), how ("unit NAME" frozen, or "signal": the job's
+	// processes stopped, listed with their start times).
+	Frozen     *float64       `json:"frozen,omitempty"`
+	FrozenFor  string         `json:"frozen_for,omitempty"`
+	FrozenHow  string         `json:"frozen_how,omitempty"`
+	FrozenPIDs map[int]string `json:"frozen_pids,omitempty"`
+
 	atMin bool // planning only: a backfilled request starts at its MIN
 }
 
@@ -198,6 +206,8 @@ type State struct {
 	// Running leases' sampled peaks by lease ID: filled only while encoding
 	// and loading (the coordinator keeps them in its own maps).
 	Peaks map[string]*LeasePeaks `json:"peaks,omitempty"`
+
+	Penalties map[string]*Penalty `json:"penalties,omitempty"` // agents' penalty records (penalty.go)
 }
 
 // LeasePeaks is what a running lease's samples have measured so far.
@@ -230,6 +240,7 @@ type Sample struct {
 	Busy      float64
 	Available int64
 	CPUPSI    *float64
+	Pressure  *HostPressure // nil without PSI (pressure.go)
 }
 
 // ---------------------------------------------------------------- helpers
