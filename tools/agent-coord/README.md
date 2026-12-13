@@ -1274,6 +1274,13 @@ block = 20               # 1..1000: default block size; blocks start at LOW + k 
 lock_delay = 30          # 0..60 s, for this name only
 count = 1                # 1..1000 holders at once (counted resources)
 labels = []              # run labels starting with these take a slot
+
+[quota]
+cache_ttl = 300          # 10..86400 s: cache live account quota probes (default 5 min)
+
+[quota.accounts.claude-work]   # optional multi-account entries (provider: agy, claude, codex, grok, copilot)
+provider = "claude"
+config_dir = "~/.claude-work"
 ```
 
 ### Counted resources: build slots and API concurrency
@@ -1571,6 +1578,83 @@ first save. Agents unseen for 7 days that hold nothing, messages older than 7
 days, and those agents' inbox positions are dropped. The service runs with a 128 MiB soft memory limit
 (`GOMEMLIMIT` overrides it). `status --json` reports its own memory under
 `service`.
+
+## Agent token usage and account quotas
+
+`agent-coord usage` tracks token usage and estimated cost across local coding
+agents (borrowing `bedside`'s incremental log-tailing and 15-minute UTC bucket
+design) without touching credential files or making provider requests:
+
+| Agent | Log source |
+| --- | --- |
+| `claude` | `~/.claude/projects` (`$CLAUDE_CONFIG_DIR`), `~/.config/claude/projects`, including subagents |
+| `codex` | `~/.codex/sessions` (`$CODEX_HOME`) |
+| `agy` | `~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript_full.jsonl` |
+| `grok` | `~/.grok/sessions/*/*/events.jsonl` and `usage.json` |
+| `copilot` | `~/.copilot/session-state/*/events.jsonl` |
+| `pi` | `~/.pi/agent/sessions` and `~/.omp/agent/sessions` |
+| `opencode` | `~/.local/share/opencode/opencode.db` (read-only via `sqlite3`, 1.x and 2.x schemas) |
+
+```sh
+agent-coord usage                          # last 7d grouped by agent
+agent-coord usage --since 30d --by model   # last 30d by model (also: repo, day, pr)
+agent-coord usage --agent pi --since 24h   # filter to one agent
+agent-coord usage --live                   # active/recent sessions (last 1h)
+agent-coord usage --sessions --since 7d    # linked session trees (subagents, coord jobs, PRs)
+agent-coord usage --by pr --since 30d      # attribute tokens, subagents, jobs & certs per PR
+agent-coord usage --bedside --since 365d   # merge historical buckets from bedside without double-counting
+agent-coord usage --bedside-compare        # compare agent-coord vs bedside totals side by side
+agent-coord usage --json                   # machine-readable report
+```
+
+**Linking sessions, subagents, coord jobs, PRs, and bedside:**
+
+- **Subagent trees**: rolls up child subagent sessions into their parent
+  (Claude `subagents/`, Codex `parent_thread_id`, Pi `parentSession`, Agy
+  `invoke_subagent` child conversations, Copilot background subagents).
+- **`agent-coord` jobs**: links overlapping compute leases from
+  `jobs/YYYY-MM.jsonl` (by repository/worktree and time window) to report job
+  count, core-hours, and OOMs alongside token spend.
+- **`pr-coord` PRs**: discovers `pr-coord` `state.json` files
+  (`$PR_COORD_DATA`, `~/.local/state/pr-coordinator/*/state.json`, or
+  `pr_coord_dirs = [...]` in `config.toml`) and PR numbers in session branches
+  and titles to attribute tokens, subagents, coord jobs, and `pr-coord`
+  certs/runs per PR (`--by pr`).
+- **`bedside` dataset**: reads `~/.local/state/bedside/agents/{days,state,journal}`
+  (override via `--bedside-dir` or `bedside_dir` in `config.toml`) read-only to
+  preserve historical buckets whose raw logs were rotated (`--bedside`) or to
+  verify parity before migrating off bedside (`--bedside-compare`).
+
+Costs use logged figures where recorded (`pi`, `grok`, `opencode`, `copilot` AI
+credits) and list-price estimates otherwise (embedded defaults in
+`usage_prices.toml`, overridable in `~/.config/agent-coord/prices.toml`).
+Offsets and 15-minute UTC buckets persist in `usage.json` in the state
+directory so rescans read only appended bytes.
+
+`agent-coord quota` tracks remaining quota and reset times across accounts for
+**`agy`**, **`claude`**, **`codex`**, **`grok`**, and **`copilot`**:
+
+```sh
+agent-coord quota                          # show cached or freshly fetched quotas (5m TTL)
+agent-coord quota --refresh                # force live refresh in parallel
+agent-coord quota --provider agy,codex     # filter providers or configured account names
+agent-coord quota --cached --json          # instant cached JSON (zero network/subprocesses)
+```
+
+How each provider is queried:
+
+- **`agy`**: `agy usage --json` (per model group: weekly and 5-hour limits).
+- **`grok`**: `grok usage --json` (plan, weekly % used/remaining, reset time, pay-as-you-go status).
+- **`codex`**: `codex app-server --stdio` JSON-RPC (`account/rateLimits/read`), falling back to the latest local `rate_limits` in `~/.codex/sessions`.
+- **`copilot`**: `gh api /copilot_internal/user` (using `gh`'s existing login), falling back to the latest local `quotaSnapshots` in `~/.copilot/session-state`.
+- **`claude`**: `claude auth status` for account/plan, plus live 5h/7d percentages from either:
+  1. Claude Code's `statusLine` JSON piped into `agent-coord quota --ingest-claude [--account NAME]` (zero API calls, never rate-limited), or
+  2. `GET https://api.anthropic.com/api/oauth/usage` when `$CLAUDE_CODE_OAUTH_TOKEN` or `~/.claude/.credentials.json` is present.
+
+Add `[quota.accounts.<name>]` tables in `~/.config/agent-coord/config.toml`
+(`provider`, plus optional `config_dir`, `codex_home`, `grok_home`, `gh_host`)
+to track multiple accounts side by side. Cached quotas also appear in
+`agent-coord status` and `status --json` with zero added latency.
 
 ## Job telemetry and report
 

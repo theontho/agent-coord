@@ -1,0 +1,222 @@
+package main
+
+import (
+	"encoding/json"
+	"math"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestPriceTableDefaultsOverridesAndLongTier(t *testing.T) {
+	pt := defaultPriceTable()
+	u := TokenUsage{Input: 1_000_000, Output: 100_000, CacheRead: 500_000, CacheWrite: 200_000}
+	// claude-opus-5-5: [4.0, 20.0, 0.20, 5.0, 8.0]
+	// 4.0 + 2.0 + 0.1 + 0.1*5.0 (5m) + 0.1*8.0 (1h) = 7.40; + 2 web searches ($0.02) = 7.42
+	cost, ok := pt.Estimate("anthropic.claude-opus-5.5[1m]", u, PriceExtra{CacheWrite1h: 100_000, WebSearches: 2})
+	if !ok || math.Abs(cost-7.42) > 1e-6 {
+		t.Fatalf("opus estimate: cost=%v ok=%v, want 7.42", cost, ok)
+	}
+	// Fast + US-only multipliers.
+	fastCost, ok := pt.Estimate("claude-opus-5-5", TokenUsage{Input: 1_000_000}, PriceExtra{Fast: true, USOnly: true})
+	if !ok || math.Abs(fastCost-4.0*2.0*1.1) > 1e-6 {
+		t.Fatalf("fast+us estimate: %v", fastCost)
+	}
+	// Long-prompt tier for claude-haiku-5-5 (>100k prompt -> $0.50/M input instead of $0.10/M).
+	shortH, ok := pt.Estimate("claude-haiku-5-5", TokenUsage{Input: 50_000}, PriceExtra{})
+	longH, ok2 := pt.Estimate("claude-haiku-5-5", TokenUsage{Input: 200_000}, PriceExtra{})
+	if !ok || !ok2 || math.Abs(shortH-0.005) > 1e-6 || math.Abs(longH-0.10) > 1e-6 {
+		t.Fatalf("haiku tiers: short=%v long=%v", shortH, longH)
+	}
+	// Unknown model returns ok=false.
+	if _, ok := pt.Estimate("mystery-model-99", u, PriceExtra{}); ok {
+		t.Fatal("unknown model should not be priced")
+	}
+	// User override.
+	if err := pt.Apply("[models]\n\"mystery-model-99\" = [1.0, 2.0, 0.1]\n", "user"); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	mc, ok := pt.Estimate("mystery-model-99", TokenUsage{Input: 1_000_000, Output: 1_000_000}, PriceExtra{})
+	if !ok || math.Abs(mc-3.0) > 1e-6 {
+		t.Fatalf("override estimate: %v ok=%v", mc, ok)
+	}
+}
+
+func TestAllSevenAgentParsersAndIncrementalTracking(t *testing.T) {
+	root := t.TempDir()
+	now := int64(1797200000) // fixed timestamp
+	tsISO := "2026-12-13T21:00:00Z"
+
+	mustWrite := func(rel, body string) string {
+		p := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	// 1. Claude (with duplicate streaming lines deduplicated by message.id/requestId)
+	claudeLine := `{"type":"assistant","sessionId":"cs1","cwd":"/src/repo-a","gitBranch":"main","timestamp":"` + tsISO + `","requestId":"r1","message":{"id":"m1","model":"claude-opus-5-5","stop_reason":"end_turn","usage":{"input_tokens":1000,"output_tokens":500,"cache_read_input_tokens":2000,"cache_creation_input_tokens":300}}}`
+	mustWrite(".claude/projects/repo-a/cs1.jsonl", claudeLine+"\n"+claudeLine+"\n")
+
+	// 2. Codex (cumulative diffing + rate_limits extraction)
+	codexLines := strings.Join([]string{
+		`{"type":"session_meta","timestamp":"` + tsISO + `","payload":{"id":"cx1","cwd":"/src/repo-b","git":{"branch":"dev"}}}`,
+		`{"type":"turn_context","timestamp":"` + tsISO + `","payload":{"model":"gpt-6.1-sol","cwd":"/src/repo-b"}}`,
+		`{"type":"event_msg","timestamp":"` + tsISO + `","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1200,"cached_input_tokens":200,"output_tokens":300,"reasoning_output_tokens":50,"cache_write_input_tokens":0}},"rate_limits":{"plan_type":"prolite","primary":{"used_percent":25.0,"window_minutes":300,"resets_at":1797210000}}}}`,
+		`{"type":"event_msg","timestamp":"` + tsISO + `","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1700,"cached_input_tokens":300,"output_tokens":400,"reasoning_output_tokens":50,"cache_write_input_tokens":0}}}}`,
+	}, "\n") + "\n"
+	mustWrite(".codex/sessions/2026/12/13/rollout-cx1.jsonl", codexLines)
+
+	// 3. Agy (step_index monotonic dedup)
+	agyStep := `{"source":"MODEL","step_index":1,"model":"gemini-4-neon","created_at":"` + tsISO + `","input_tokens":800,"cache_read_tokens":400,"output_tokens":200,"thinking_tokens":80}`
+	mustWrite(".gemini/antigravity-cli/brain/conv-1/.system_generated/logs/transcript_full.jsonl", agyStep+"\n"+agyStep+"\n")
+
+	// 4. Grok (events.jsonl + usage.json with costUsdTicks + percent-encoded cwd)
+	mustWrite(".grok/sessions/%2Fsrc%2Frepo-grok/g1/events.jsonl",
+		`{"type":"turn_started","session_id":"g1","model_id":"grok-4"}`+"\n"+
+			`{"type":"turn_ended"}`+"\n")
+	mustWrite(".grok/sessions/%2Fsrc%2Frepo-grok/g1/usage.json",
+		`{"sessionId":"g1","turns":[{"turnNumber":1,"primaryModelId":"grok-4","endedAt":"`+tsISO+`","inputTokens":600,"cachedReadTokens":100,"cacheCreationTokens":0,"outputTokens":250,"reasoningTokens":40,"costUsdTicks":500000000}]}`)
+
+	// 5. Copilot (sequence dedup + totalNanoAiu credits + quotaSnapshots)
+	copilotLines := strings.Join([]string{
+		`{"type":"session.start","timestamp":"` + tsISO + `","data":{"sessionId":"cp1","context":{"cwd":"/src/repo-cp","branch":"feat"}}}`,
+		`{"type":"session.usage_record","timestamp":"` + tsISO + `","data":{"usage":{"model":"claude-sonnet-5-5","accounting":{"sequence":1},"inputTokens":900,"cacheReadTokens":400,"cacheWriteTokens":0,"outputTokens":150,"copilotUsage":{"totalNanoAiu":2000000000}},"quotaSnapshots":{"premium_interactions":{"isUnlimitedEntitlement":false,"remainingPercentage":82.5,"resetDate":"2027-01-01T00:00:00Z"}}}}`,
+		`{"type":"session.usage_record","timestamp":"` + tsISO + `","data":{"usage":{"model":"claude-sonnet-5-5","accounting":{"sequence":1},"inputTokens":900,"cacheReadTokens":400,"cacheWriteTokens":0,"outputTokens":150}}}`,
+	}, "\n") + "\n"
+	mustWrite(".copilot/session-state/cp1/events.jsonl", copilotLines)
+
+	// 6. Pi (native cost + subagent session linking; remote-* mirror under .omp is skipped)
+	piLines := strings.Join([]string{
+		`{"type":"session","id":"pi1","cwd":"/src/repo-pi"}`,
+		`{"type":"message","timestamp":"` + tsISO + `","message":{"role":"assistant","model":"claude-sonnet-5-5","stopReason":"stop","usage":{"input":700,"cacheRead":100,"cacheWrite":50,"output":220,"reasoning":0,"cost":{"total":0.0123}}}}`,
+	}, "\n") + "\n"
+	mustWrite(".pi/agent/sessions/repo-pi/2026-12-13_pi1.jsonl", piLines)
+	mustWrite(".omp/agent/sessions/remote-other/--home-x--/2026-12-13_remote1.jsonl", piLines)
+
+	// 7. OpenCode (fake sqlite3RunFn for 2.x schema)
+	ocDB := mustWrite(".local/share/opencode/opencode.db", "fake-sqlite-bytes")
+	setConst(t, &sqlite3RunFn, func(dbPath, sql string) ([]byte, error) {
+		if dbPath != ocDB {
+			return nil, os.ErrNotExist
+		}
+		if strings.Contains(sql, "sqlite_master") {
+			return []byte("session_message\x1fid\x1esession_message\x1fsession_id\x1esession_message\x1ftime_created\x1esession_message\x1fdata\x1esession_message\x1ftype\x1esession_v2\x1fid\x1esession_v2\x1fdirectory\x1esession_v2\x1ftitle\x1e"), nil
+		}
+		// 'M', id, session_id, cwd, title, completed_ms, model, in, out, reason, cache_r, cache_w, cost
+		return []byte("M\x1fmsg1\x1foc-s1\x1f/src/repo-oc\x1fMy Session\x1f1797195600000\x1fgpt-6.1-sol\x1f500\x1f100\x1f40\x1f200\x1f0\x1f0.05\x1e"), nil
+	})
+
+	statePath := filepath.Join(root, "state", "usage.json")
+	tr := newUsageTracker(UsageOptions{
+		StatePath:   statePath,
+		HomeDir:     root,
+		OpenCodeDir: filepath.Join(root, ".local", "share", "opencode"),
+		ConfigDir:   filepath.Join(root, "config"),
+	})
+	tr.Scan(now)
+
+	rep := tr.Query(7*86400, "agent", "", true, now)
+	byKey := map[string]UsageRow{}
+	for _, r := range rep.Rows {
+		byKey[r.Key] = r
+	}
+	for _, kind := range AgentKinds {
+		if _, ok := byKey[kind]; !ok {
+			t.Fatalf("missing agent %q in report rows: %+v", kind, rep.Rows)
+		}
+	}
+	// Verify exact normalized token counts per agent.
+	assertEq(t, byKey["claude"].Input, int64(1000)) // deduped!
+	assertEq(t, byKey["claude"].Output, int64(500))
+	assertEq(t, byKey["claude"].CacheRead, int64(2000))
+	assertEq(t, byKey["claude"].CacheWrite, int64(300))
+
+	// Codex: tot went (1200,200,300) -> (1700,300,400); fresh input = (1200-200) + (500-100) = 1400.
+	assertEq(t, byKey["codex"].Input, int64(1400))
+	assertEq(t, byKey["codex"].CacheRead, int64(300))
+	assertEq(t, byKey["codex"].Output, int64(400))
+	assertEq(t, byKey["codex"].Turns, int64(2))
+
+	// Agy: deduped by step_index.
+	assertEq(t, byKey["agy"].Input, int64(800))
+	assertEq(t, byKey["agy"].Reasoning, int64(80))
+
+	// Grok: inputTokens(600) - cachedReadTokens(100) = 500 fresh, cost = 5e8/1e10 = $0.05.
+	assertEq(t, byKey["grok"].Input, int64(500))
+	assertEq(t, byKey["grok"].CacheRead, int64(100))
+	if byKey["grok"].Cost == nil || math.Abs(*byKey["grok"].Cost-0.05) > 1e-6 {
+		t.Fatalf("grok cost: %v", byKey["grok"].Cost)
+	}
+
+	// Copilot: deduped sequence 1, fresh input = 900 - 400 = 500, cost = 2 credits * $0.01 = $0.02.
+	assertEq(t, byKey["copilot"].Input, int64(500))
+	if byKey["copilot"].Cost == nil || math.Abs(*byKey["copilot"].Cost-0.02) > 1e-6 {
+		t.Fatalf("copilot cost: %v", byKey["copilot"].Cost)
+	}
+
+	// Pi: native cost $0.0123.
+	assertEq(t, byKey["pi"].Input, int64(700))
+	if byKey["pi"].Cost == nil || math.Abs(*byKey["pi"].Cost-0.0123) > 1e-6 {
+		t.Fatalf("pi cost: %v", byKey["pi"].Cost)
+	}
+
+	// OpenCode: output(100) + reasoning(40) = 140, cost $0.05.
+	assertEq(t, byKey["opencode"].Input, int64(500))
+	assertEq(t, byKey["opencode"].Output, int64(140))
+	assertEq(t, byKey["opencode"].Reasoning, int64(40))
+
+	// Local limits captured from Codex and Copilot logs.
+	limits := tr.LocalLimits()
+	if lim, ok := limits["codex|5h"]; !ok || lim.UsedPct != 25.0 || lim.Plan != "prolite" {
+		t.Fatalf("codex local limit: %+v", limits)
+	}
+	if lim, ok := limits["copilot|premium_interactions"]; !ok || lim.RemPct != 82.5 {
+		t.Fatalf("copilot local limit: %+v", limits)
+	}
+
+	// Reload from disk and rescan with no changes: totals must stay identical (idempotent).
+	tr2 := newUsageTracker(UsageOptions{
+		StatePath:   statePath,
+		HomeDir:     root,
+		OpenCodeDir: filepath.Join(root, ".local", "share", "opencode"),
+		ConfigDir:   filepath.Join(root, "config"),
+	})
+	tr2.Scan(now + 60)
+	rep2 := tr2.Query(7*86400, "agent", "", false, now+60)
+	assertEq(t, rep2.Totals.Total, rep.Totals.Total)
+
+	// Append a new Agy step (step_index 2) and rescan: only the delta is added.
+	agyPath := filepath.Join(root, ".gemini/antigravity-cli/brain/conv-1/.system_generated/logs/transcript_full.jsonl")
+	f, err := os.OpenFile(agyPath, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString(`{"source":"MODEL","step_index":2,"model":"gemini-4-neon","created_at":"` + tsISO + `","input_tokens":200,"cache_read_tokens":0,"output_tokens":100,"thinking_tokens":0}` + "\n")
+	_ = f.Close()
+	tr2.Scan(now + 120)
+	rep3 := tr2.Query(7*86400, "agent", "agy", false, now+120)
+	assertEq(t, len(rep3.Rows), 1)
+	assertEq(t, rep3.Rows[0].Input, int64(1000)) // 800 + 200
+	assertEq(t, rep3.Rows[0].Output, int64(300)) // 200 + 100
+
+	// Test grouping by repo and by day.
+	byRepo := tr2.Query(7*86400, "repo", "", false, now+120)
+	if len(byRepo.Rows) < 5 {
+		t.Fatalf("expected >=5 repos, got %+v", byRepo.Rows)
+	}
+	byDay := tr2.Query(7*86400, "day", "", false, now+120)
+	if len(byDay.Rows) == 0 || byDay.Rows[0].Total != rep2.Totals.Total+300 {
+		t.Fatalf("byDay mismatch: %+v", byDay.Rows)
+	}
+
+	// Verify JSON marshalling works cleanly.
+	if _, err := json.Marshal(rep3); err != nil {
+		t.Fatalf("marshal report: %v", err)
+	}
+}

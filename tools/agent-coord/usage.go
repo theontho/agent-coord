@@ -1,0 +1,984 @@
+package main
+
+// Incremental coding-agent token & cost usage tracker (borrowing design ideas
+// from bedside/src/agents). Reads only session logs each agent already writes,
+// aggregates into 15-minute UTC buckets, and persists offsets + buckets in
+// <stateDir>/usage.json so rescans only touch appended bytes.
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	usageStateVersion = 1
+	usageBucketSec    = 900 // 15-minute UTC buckets
+	usageRetentionDay = 365
+	usageScanInterval = 30.0 // background service scan interval (seconds)
+	usageActiveSec    = 300  // 5 min: active session
+	usageWorkingSec   = 30   // 30 s: actively writing
+	usageOpenSec      = 1800 // 30 min: open turn still counts as working
+)
+
+// UsageOptions configures root paths for UsageTracker (tests inject temp dirs).
+type UsageOptions struct {
+	StatePath   string
+	HomeDir     string
+	ClaudeDir   string
+	CodexDir    string
+	OpenCodeDir string
+	ConfigDir   string
+	Retention   int // days; 0 uses usageRetentionDay
+}
+
+// TrackedFile holds incremental tailing state for one session log file.
+type TrackedFile struct {
+	Kind     string   `json:"kind"`
+	Offset   int64    `json:"offset"`
+	Size     int64    `json:"size"`
+	MtimeNS  int64    `json:"mtime_ns"`
+	AuxMtime int64    `json:"aux_mtime,omitempty"` // grok usage.json mtime
+	AuxSize  int64    `json:"aux_size,omitempty"`
+	Ctx      ParseCtx `json:"ctx"`
+}
+
+// OpenCodeState tracks incremental query state for one opencode.db file.
+type OpenCodeState struct {
+	CursorMS  int64            `json:"cursor_ms"`
+	DBSize    int64            `json:"db_size"`
+	DBMtime   int64            `json:"db_mtime"`
+	WALSize   int64            `json:"wal_size"`
+	WALMtime  int64            `json:"wal_mtime"`
+	RecentIDs map[string]int64 `json:"recent_ids,omitempty"` // msgID -> completed_ms
+}
+
+// UsageBucket is one 15-minute UTC aggregate row.
+type UsageBucket struct {
+	TS    int64      `json:"ts"`
+	Kind  string     `json:"kind"`
+	Model string     `json:"model"`
+	Repo  string     `json:"repo"`
+	Usage TokenUsage `json:"usage"`
+}
+
+// UsageState is persisted to <stateDir>/usage.json.
+type UsageState struct {
+	Version  int                       `json:"version"`
+	Files    map[string]*TrackedFile   `json:"files"`
+	Seen     SeenResponses             `json:"seen"`
+	OpenCode map[string]*OpenCodeState `json:"opencode,omitempty"`
+	Buckets  map[string]*UsageBucket   `json:"buckets"`
+	Limits   map[string]*LocalLimit    `json:"limits,omitempty"`
+}
+
+// UsageRow is one grouped summary row returned by UsageTracker.Query.
+type UsageRow struct {
+	Key        string   `json:"key"`
+	Input      int64    `json:"input"`
+	Output     int64    `json:"output"`
+	CacheRead  int64    `json:"cache_read"`
+	CacheWrite int64    `json:"cache_write"`
+	Reasoning  int64    `json:"reasoning,omitempty"`
+	Total      int64    `json:"total"`
+	Turns      int64    `json:"turns"`
+	Cost       *float64 `json:"cost,omitempty"`
+	Unpriced   bool     `json:"unpriced,omitempty"`
+}
+
+// LiveAgentSession describes a recently active coding-agent session.
+type LiveAgentSession struct {
+	Kind    string     `json:"kind"`
+	Session string     `json:"session"`
+	Repo    string     `json:"repo"`
+	Branch  string     `json:"branch,omitempty"`
+	Model   string     `json:"model,omitempty"`
+	Title   string     `json:"title,omitempty"`
+	State   string     `json:"state"` // "working", "idle", or "recent"
+	LastTS  int64      `json:"last_ts"`
+	Sub     bool       `json:"sub,omitempty"`
+	BG      int        `json:"bg,omitempty"`
+	Usage   TokenUsage `json:"usage"`
+}
+
+// UsageReport is the full JSON/text report for "agent-coord usage".
+type UsageReport struct {
+	SinceSec       float64            `json:"since_seconds"`
+	By             string             `json:"by"`
+	AgentFilter    string             `json:"agent_filter,omitempty"`
+	Rows           []UsageRow         `json:"rows"`
+	Totals         UsageRow           `json:"totals"`
+	UnpricedModels []string           `json:"unpriced_models,omitempty"`
+	Live           []LiveAgentSession `json:"live,omitempty"`
+	ScannedAt      int64              `json:"scanned_at"`
+}
+
+// UsageTracker incrementally tails coding-agent logs and serves aggregated
+// usage reports. Safe for concurrent access.
+type UsageTracker struct {
+	mu       sync.Mutex
+	opts     UsageOptions
+	prices   *PriceTable
+	state    *UsageState
+	loaded   bool
+	dirty    bool
+	lastScan int64
+	schemas  map[string]*openCodeSchema
+}
+
+func newUsageTracker(opts UsageOptions) *UsageTracker {
+	if opts.HomeDir == "" {
+		opts.HomeDir = homeDir()
+	}
+	if opts.StatePath == "" {
+		opts.StatePath = filepath.Join(filepath.Dir(StateFile), "usage.json")
+	}
+	if opts.Retention <= 0 {
+		opts.Retention = usageRetentionDay
+	}
+	return &UsageTracker{
+		opts:    opts,
+		prices:  loadPriceTable(opts.ConfigDir),
+		schemas: map[string]*openCodeSchema{},
+	}
+}
+
+func emptyUsageState() *UsageState {
+	return &UsageState{
+		Version:  usageStateVersion,
+		Files:    map[string]*TrackedFile{},
+		Seen:     SeenResponses{Keys: map[string]int64{}},
+		OpenCode: map[string]*OpenCodeState{},
+		Buckets:  map[string]*UsageBucket{},
+		Limits:   map[string]*LocalLimit{},
+	}
+}
+
+func (u *UsageTracker) ensureLoaded() {
+	if u.loaded {
+		return
+	}
+	u.loaded = true
+	u.state = emptyUsageState()
+	data, err := os.ReadFile(u.opts.StatePath)
+	if err != nil {
+		return
+	}
+	var loaded UsageState
+	if err := json.Unmarshal(data, &loaded); err != nil || loaded.Version != usageStateVersion {
+		return
+	}
+	if loaded.Files == nil {
+		loaded.Files = map[string]*TrackedFile{}
+	}
+	if loaded.Seen.Keys == nil {
+		loaded.Seen.Keys = map[string]int64{}
+	}
+	if loaded.OpenCode == nil {
+		loaded.OpenCode = map[string]*OpenCodeState{}
+	}
+	if loaded.Buckets == nil {
+		loaded.Buckets = map[string]*UsageBucket{}
+	}
+	if loaded.Limits == nil {
+		loaded.Limits = map[string]*LocalLimit{}
+	}
+	u.state = &loaded
+}
+
+func (u *UsageTracker) saveLocked() {
+	if !u.dirty || u.opts.StatePath == "" {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(u.opts.StatePath), 0o700); err != nil {
+		return
+	}
+	data, err := json.Marshal(u.state)
+	if err != nil {
+		return
+	}
+	tmp := fmt.Sprintf("%s.%d.tmp", u.opts.StatePath, os.Getpid())
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return
+	}
+	if err := os.Rename(tmp, u.opts.StatePath); err != nil {
+		_ = os.Remove(tmp)
+		return
+	}
+	u.dirty = false
+}
+
+// ---------------------------------------------------------------- discovery
+
+type logPattern struct {
+	kind string
+	glob string
+}
+
+func (u *UsageTracker) logPatterns() []logPattern {
+	h := u.opts.HomeDir
+	claudeDir := u.opts.ClaudeDir
+	if claudeDir == "" {
+		if v := strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR")); v != "" {
+			claudeDir = expandUser(v)
+		} else {
+			claudeDir = filepath.Join(h, ".claude")
+		}
+	}
+	codexDir := u.opts.CodexDir
+	if codexDir == "" {
+		if v := strings.TrimSpace(os.Getenv("CODEX_HOME")); v != "" {
+			codexDir = expandUser(v)
+		} else {
+			codexDir = filepath.Join(h, ".codex")
+		}
+	}
+	patterns := []logPattern{
+		{"claude", filepath.Join(claudeDir, "projects", "*", "*.jsonl")},
+		{"claude", filepath.Join(claudeDir, "projects", "*", "*", "subagents", "*.jsonl")},
+		{"claude", filepath.Join(h, ".config", "claude", "projects", "*", "*.jsonl")},
+		{"claude", filepath.Join(h, ".config", "claude", "projects", "*", "*", "subagents", "*.jsonl")},
+		{"codex", filepath.Join(codexDir, "sessions", "*", "*", "*", "rollout-*.jsonl")},
+		{"pi", filepath.Join(h, ".pi", "agent", "sessions", "*", "*.jsonl")},
+		{"pi", filepath.Join(h, ".omp", "agent", "sessions", "*", "*.jsonl")},
+		{"pi", filepath.Join(h, ".omp", "agent", "sessions", "*", "*", "*.jsonl")},
+		{"copilot", filepath.Join(h, ".copilot", "session-state", "*", "events.jsonl")},
+		{"agy", filepath.Join(h, ".gemini", "antigravity-cli", "brain", "*", ".system_generated", "logs", "transcript_full.jsonl")},
+		{"grok", filepath.Join(h, ".grok", "sessions", "*", "*", "events.jsonl")},
+	}
+	return patterns
+}
+
+// isRemoteOmpMirror reports whether path sits under ~/.omp/agent/sessions/remote-<host>/,
+// which mirrors another host's sessions and would double-count them if read locally.
+func isRemoteOmpMirror(ompSessionsDir, path string) bool {
+	rel, err := filepath.Rel(ompSessionsDir, path)
+	if err != nil || strings.HasPrefix(rel, "..") {
+		return false
+	}
+	first, _, _ := strings.Cut(filepath.ToSlash(rel), "/")
+	return strings.HasPrefix(first, "remote-")
+}
+
+func (u *UsageTracker) openCodeDBs() []string {
+	dir := u.opts.OpenCodeDir
+	if dir == "" {
+		if xdg := strings.TrimSpace(os.Getenv("XDG_DATA_HOME")); xdg != "" {
+			dir = filepath.Join(expandUser(xdg), "opencode")
+		} else {
+			dir = filepath.Join(u.opts.HomeDir, ".local", "share", "opencode")
+		}
+	}
+	var dbs []string
+	seen := map[string]bool{}
+	for _, pat := range []string{"opencode.db", "opencode-*.db"} {
+		matches, _ := filepath.Glob(filepath.Join(dir, pat))
+		for _, p := range matches {
+			if !seen[p] {
+				seen[p] = true
+				dbs = append(dbs, p)
+			}
+		}
+	}
+	sort.Strings(dbs)
+	return dbs
+}
+
+func repoLabel(cwd string) string {
+	cwd = strings.TrimSpace(cwd)
+	if cwd == "" {
+		return "unknown"
+	}
+	clean := filepath.Clean(cwd)
+	base := filepath.Base(clean)
+	if base == "" || base == "." || base == string(filepath.Separator) {
+		return "unknown"
+	}
+	return base
+}
+
+func bucketKey(ts int64, kind, model, repo string) string {
+	return strconv.FormatInt(ts, 10) + "|" + kind + "|" + model + "|" + repo
+}
+
+func (u *UsageTracker) addBucketLocked(ts int64, kind, model, repo string, us TokenUsage) {
+	if ts <= 0 {
+		return
+	}
+	bts := ts - (ts % usageBucketSec)
+	if model == "" {
+		model = "unknown"
+	}
+	if repo == "" {
+		repo = "unknown"
+	}
+	key := bucketKey(bts, kind, model, repo)
+	b := u.state.Buckets[key]
+	if b == nil {
+		b = &UsageBucket{TS: bts, Kind: kind, Model: model, Repo: repo}
+		u.state.Buckets[key] = b
+	}
+	b.Usage.Add(us)
+	u.dirty = true
+}
+
+func (u *UsageTracker) recordLimitLocked(lim LocalLimit) {
+	if lim.Provider == "" || lim.Name == "" {
+		return
+	}
+	key := lim.Provider + "|" + lim.Name
+	prev := u.state.Limits[key]
+	if prev == nil || lim.TS >= prev.TS {
+		cp := lim
+		u.state.Limits[key] = &cp
+		u.dirty = true
+	}
+}
+
+// Scan incrementally reads new log data across all 7 agents and updates
+// buckets and local limit snapshots.
+func (u *UsageTracker) Scan(now int64) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.ensureLoaded()
+	if now <= 0 {
+		now = time.Now().Unix()
+	}
+	cutoff := now - int64(u.opts.Retention)*86400
+
+	// 1. JSONL / JSON log files.
+	ompSessions := filepath.Join(u.opts.HomeDir, ".omp", "agent", "sessions")
+	seenFiles := map[string]bool{}
+	for _, pat := range u.logPatterns() {
+		matches, _ := filepath.Glob(pat.glob)
+		for _, path := range matches {
+			if seenFiles[path] || isRemoteOmpMirror(ompSessions, path) {
+				continue
+			}
+			seenFiles[path] = true
+			u.scanFileLocked(pat.kind, path, cutoff)
+		}
+	}
+
+	// 2. OpenCode SQLite databases.
+	for _, dbPath := range u.openCodeDBs() {
+		u.scanOpenCodeLocked(dbPath, cutoff)
+	}
+
+	// 3. Prune expired dedup keys and buckets.
+	u.state.Seen.Prune(now - seenRetentionSec)
+	for k, b := range u.state.Buckets {
+		if b.TS < cutoff {
+			delete(u.state.Buckets, k)
+			u.dirty = true
+		}
+	}
+	u.lastScan = now
+	u.saveLocked()
+}
+
+func (u *UsageTracker) scanFileLocked(kind, path string, cutoff int64) {
+	info, err := os.Stat(path)
+	if err != nil || info.IsDir() {
+		return
+	}
+	size := info.Size()
+	mtimeNS := info.ModTime().UnixNano()
+	tf := u.state.Files[path]
+	if tf == nil && info.ModTime().Unix() < cutoff {
+		return
+	}
+
+	// Check Grok side file (usage.json) mtime/size as well.
+	var auxSize, auxMtime int64
+	grokUsagePath := ""
+	if kind == "grok" {
+		grokUsagePath = filepath.Join(filepath.Dir(path), "usage.json")
+		if ainfo, err := os.Stat(grokUsagePath); err == nil {
+			auxSize = ainfo.Size()
+			auxMtime = ainfo.ModTime().UnixNano()
+		}
+	}
+	if tf != nil && tf.Size == size && tf.MtimeNS == mtimeNS &&
+		(kind != "grok" || (tf.AuxSize == auxSize && tf.AuxMtime == auxMtime)) {
+		return
+	}
+	if tf == nil {
+		tf = &TrackedFile{Kind: kind}
+		u.state.Files[path] = tf
+	}
+	if size < tf.Offset {
+		tf.Offset = 0
+		tf.Ctx = ParseCtx{}
+	}
+
+	var out ParseOut
+	if size > tf.Offset {
+		f, err := os.Open(path)
+		if err == nil {
+			if _, err := f.Seek(tf.Offset, io.SeekStart); err == nil {
+				r := bufio.NewReaderSize(f, 64*1024)
+				consumed := tf.Offset
+				for {
+					line, rerr := r.ReadBytes('\n')
+					if len(line) > 0 {
+						if line[len(line)-1] == '\n' {
+							consumed += int64(len(line))
+							parseAgentLine(kind, line, &tf.Ctx, &u.state.Seen, u.prices, &out)
+						} else if rerr == io.EOF {
+							// Partial trailing line: leave for next pass.
+							break
+						}
+					}
+					if rerr != nil {
+						break
+					}
+				}
+				tf.Offset = consumed
+			}
+			_ = f.Close()
+		}
+	}
+
+	if kind == "grok" {
+		if tf.Ctx.Cwd == "" {
+			if parent := filepath.Base(filepath.Dir(filepath.Dir(path))); parent != "" && parent != "." {
+				tf.Ctx.Cwd = percentDecodePath(parent)
+			}
+		}
+		if tf.Ctx.Title == "" {
+			if sdata, err := os.ReadFile(filepath.Join(filepath.Dir(path), "summary.json")); err == nil {
+				var sv map[string]any
+				if json.Unmarshal(sdata, &sv) == nil {
+					setNonEmpty(&tf.Ctx.Title, strAt(sv, "generated_title"))
+				}
+			}
+		}
+		if grokUsagePath != "" && (tf.AuxSize != auxSize || tf.AuxMtime != auxMtime) {
+			if udata, err := os.ReadFile(grokUsagePath); err == nil {
+				parseGrokUsageJSON(udata, &tf.Ctx, &out)
+			}
+		}
+		tf.AuxSize, tf.AuxMtime = auxSize, auxMtime
+	}
+
+	// Agy: infer session ID from brain/<conversation>/...
+	if kind == "agy" && tf.Ctx.Session == "" {
+		// path = .../brain/<conv>/.system_generated/logs/transcript_full.jsonl
+		convDir := filepath.Dir(filepath.Dir(filepath.Dir(path)))
+		if base := filepath.Base(convDir); base != "" && base != "." {
+			tf.Ctx.Session = base
+		}
+	}
+
+	tf.Size = size
+	tf.MtimeNS = mtimeNS
+	u.dirty = true
+
+	repo := repoLabel(tf.Ctx.Cwd)
+	for _, ev := range out.Events {
+		ts := ev.TS
+		if ts == 0 {
+			ts = info.ModTime().Unix()
+		}
+		if ts >= cutoff {
+			u.addBucketLocked(ts, kind, ev.Model, repo, ev.Usage)
+		}
+	}
+	for _, lim := range out.Limits {
+		u.recordLimitLocked(lim)
+	}
+}
+
+func (u *UsageTracker) scanOpenCodeLocked(dbPath string, cutoff int64) {
+	info, err := os.Stat(dbPath)
+	if err != nil || info.IsDir() {
+		return
+	}
+	var walSize, walMtime int64
+	if wi, err := os.Stat(dbPath + "-wal"); err == nil {
+		walSize, walMtime = wi.Size(), wi.ModTime().UnixNano()
+	}
+	st := u.state.OpenCode[dbPath]
+	if st != nil && st.DBSize == info.Size() && st.DBMtime == info.ModTime().UnixNano() &&
+		st.WALSize == walSize && st.WALMtime == walMtime {
+		return
+	}
+	schema := u.schemas[dbPath]
+	if schema == nil {
+		raw, err := sqlite3RunFn(dbPath, openCodeProbeSQL)
+		if err != nil {
+			return
+		}
+		schema = probeOpenCodeSchema(splitSQLiteASCII(raw))
+		if schema == nil {
+			return
+		}
+		u.schemas[dbPath] = schema
+	}
+	if st == nil {
+		st = &OpenCodeState{RecentIDs: map[string]int64{}}
+		u.state.OpenCode[dbPath] = st
+	}
+	if st.RecentIDs == nil {
+		st.RecentIDs = map[string]int64{}
+	}
+	loMS := max(cutoff*1000, st.CursorMS-openCodeLookbackMS)
+	if st.CursorMS == 0 {
+		loMS = cutoff * 1000
+	}
+	for page := 0; page < 20; page++ {
+		raw, err := sqlite3RunFn(dbPath, buildOpenCodeQuerySQL(schema, loMS))
+		if err != nil {
+			return
+		}
+		msgs := parseOpenCodeRows(splitSQLiteASCII(raw), u.prices)
+		added := 0
+		for _, m := range msgs {
+			if _, done := st.RecentIDs[m.ID]; done {
+				continue
+			}
+			st.RecentIDs[m.ID] = m.CompletedMS
+			if m.CompletedMS > st.CursorMS {
+				st.CursorMS = m.CompletedMS
+			}
+			ts := m.CompletedMS / 1000
+			if ts >= cutoff {
+				u.addBucketLocked(ts, "opencode", m.Model, repoLabel(m.Cwd), m.Usage)
+			}
+			added++
+		}
+		if len(msgs) < openCodeBatch || added == 0 {
+			break
+		}
+		loMS = st.CursorMS
+	}
+	// Prune recent IDs older than cursor - 2*lookback.
+	pruneBefore := st.CursorMS - 2*openCodeLookbackMS
+	for id, ts := range st.RecentIDs {
+		if ts < pruneBefore {
+			delete(st.RecentIDs, id)
+		}
+	}
+	st.DBSize = info.Size()
+	st.DBMtime = info.ModTime().UnixNano()
+	st.WALSize = walSize
+	st.WALMtime = walMtime
+	u.dirty = true
+}
+
+// LocalLimits returns a copy of the latest locally observed plan limits (e.g.
+// Codex rate_limits, Copilot quotaSnapshots).
+func (u *UsageTracker) LocalLimits() map[string]LocalLimit {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.ensureLoaded()
+	out := map[string]LocalLimit{}
+	for k, v := range u.state.Limits {
+		if v != nil {
+			out[k] = *v
+		}
+	}
+	return out
+}
+
+// Query aggregates tracked 15-minute UTC buckets for the given window and
+// grouping ("agent", "model", "repo", or "day").
+func (u *UsageTracker) Query(sinceSec float64, by, filterAgent string, includeLive bool, now int64) UsageReport {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.ensureLoaded()
+	if now <= 0 {
+		now = time.Now().Unix()
+	}
+	if sinceSec <= 0 {
+		sinceSec = 7 * 86400
+	}
+	if by == "" {
+		by = "agent"
+	}
+	fromTS := now - int64(sinceSec)
+	filterAgent = strings.ToLower(strings.TrimSpace(filterAgent))
+
+	type acc struct {
+		usage    TokenUsage
+		unpriced bool
+	}
+	groups := map[string]*acc{}
+	var totals acc
+	unpricedModels := map[string]bool{}
+
+	for _, b := range u.state.Buckets {
+		if b.TS+usageBucketSec <= fromTS {
+			continue
+		}
+		if filterAgent != "" && b.Kind != filterAgent {
+			continue
+		}
+		var key string
+		switch by {
+		case "model":
+			key = b.Model
+		case "repo":
+			key = b.Repo
+		case "day":
+			key = time.Unix(b.TS, 0).Local().Format("2006-01-02")
+		default:
+			key = b.Kind
+		}
+		g := groups[key]
+		if g == nil {
+			g = &acc{}
+			groups[key] = g
+		}
+		g.usage.Add(b.Usage)
+		totals.usage.Add(b.Usage)
+		if b.Usage.Cost == nil && b.Usage.Total() > 0 {
+			g.unpriced = true
+			totals.unpriced = true
+			if b.Model != "" && b.Model != "unknown" {
+				unpricedModels[b.Model] = true
+			}
+		}
+	}
+
+	toRow := func(key string, a *acc) UsageRow {
+		return UsageRow{
+			Key:        key,
+			Input:      a.usage.Input,
+			Output:     a.usage.Output,
+			CacheRead:  a.usage.CacheRead,
+			CacheWrite: a.usage.CacheWrite,
+			Reasoning:  a.usage.Reasoning,
+			Total:      a.usage.Total(),
+			Turns:      a.usage.Turns,
+			Cost:       a.usage.Cost,
+			Unpriced:   a.unpriced,
+		}
+	}
+	rows := make([]UsageRow, 0, len(groups))
+	for k, a := range groups {
+		rows = append(rows, toRow(k, a))
+	}
+	if by == "day" {
+		sort.Slice(rows, func(i, j int) bool { return rows[i].Key < rows[j].Key })
+	} else {
+		sort.Slice(rows, func(i, j int) bool {
+			if rows[i].Total != rows[j].Total {
+				return rows[i].Total > rows[j].Total
+			}
+			return rows[i].Key < rows[j].Key
+		})
+	}
+	unpriced := make([]string, 0, len(unpricedModels))
+	for m := range unpricedModels {
+		unpriced = append(unpriced, m)
+	}
+	sort.Strings(unpriced)
+
+	rep := UsageReport{
+		SinceSec:       sinceSec,
+		By:             by,
+		AgentFilter:    filterAgent,
+		Rows:           rows,
+		Totals:         toRow("total", &totals),
+		UnpricedModels: unpriced,
+		ScannedAt:      u.lastScan,
+	}
+	if includeLive {
+		rep.Live = u.liveSessionsLocked(now, filterAgent)
+	}
+	return rep
+}
+
+func (u *UsageTracker) liveSessionsLocked(now int64, filterAgent string) []LiveAgentSession {
+	var out []LiveAgentSession
+	for _, tf := range u.state.Files {
+		if filterAgent != "" && tf.Kind != filterAgent {
+			continue
+		}
+		last := tf.Ctx.LastTS
+		if mt := tf.MtimeNS / 1e9; mt > last {
+			last = mt
+		}
+		if last == 0 {
+			continue
+		}
+		age := now - last
+		state := ""
+		switch {
+		case age <= usageWorkingSec || (tf.Ctx.TurnOpen && age <= usageOpenSec):
+			state = "working"
+		case age <= usageActiveSec:
+			state = "idle"
+		case age <= 3600:
+			state = "recent"
+		default:
+			continue
+		}
+		out = append(out, LiveAgentSession{
+			Kind:    tf.Kind,
+			Session: tf.Ctx.Session,
+			Repo:    repoLabel(tf.Ctx.Cwd),
+			Branch:  tf.Ctx.Branch,
+			Model:   tf.Ctx.Model,
+			Title:   tf.Ctx.Title,
+			State:   state,
+			LastTS:  last,
+			Sub:     tf.Ctx.Sub,
+			BG:      tf.Ctx.BG,
+			Usage:   tf.Ctx.Sum,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].LastTS > out[j].LastTS })
+	return out
+}
+
+// ---------------------------------------------------------------- formatting & CLI
+
+func humanTokens(n int64) string {
+	switch {
+	case n >= 1_000_000_000:
+		return fmt.Sprintf("%.2fB", float64(n)/1e9)
+	case n >= 1_000_000:
+		return fmt.Sprintf("%.1fM", float64(n)/1e6)
+	case n >= 1_000:
+		return fmt.Sprintf("%.1fK", float64(n)/1e3)
+	default:
+		return strconv.FormatInt(n, 10)
+	}
+}
+
+func humanCost(c *float64, unpriced bool) string {
+	if c == nil {
+		if unpriced {
+			return "-?"
+		}
+		return "-"
+	}
+	s := fmt.Sprintf("$%.2f", *c)
+	if unpriced {
+		s += "?"
+	}
+	return s
+}
+
+func cmdUsage(a *Args) error {
+	since := 7 * 86400.0
+	if a.Since != nil {
+		since = *a.Since
+	}
+	by := a.UsageBy
+	if by == "" {
+		by = "agent"
+	}
+	cfg := loadConfig(ConfigFile)
+	now := int64(nowFn())
+
+	// Linked session-tree (--sessions) and PR attribution (--by pr) views.
+	if a.Sessions || by == "pr" {
+		tr := newUsageTracker(UsageOptions{})
+		tr.Scan(now)
+		jobsDir := filepath.Join(filepath.Dir(StateFile), "jobs")
+		linked := tr.BuildLinkedReport(since, a.FilterAgent, jobsDir, cfg.PRCoordDirs, now)
+		if a.JSON {
+			out("%s", marshalIndent(linked))
+			return nil
+		}
+		if by == "pr" {
+			printLinkedPRs(linked.PRs)
+		} else {
+			printLinkedSessions(linked.Sessions)
+		}
+		return nil
+	}
+
+	// Side-by-side comparison against bedside's dataset (--bedside-compare).
+	if a.BedsideCompare {
+		tr := newUsageTracker(UsageOptions{})
+		tr.Scan(now)
+		ownRep := tr.Query(since, "agent", a.FilterAgent, false, now)
+		bdir := defaultBedsideAgentsDir(firstNonEmpty(a.BedsideDir, cfg.BedsideDir))
+		ds, err := readBedsideDataset(bdir)
+		if err != nil {
+			return fail("agent-coord usage --bedside-compare: %v", err)
+		}
+		bedRep := queryBedsideBuckets(ds, since, "agent", a.FilterAgent, now)
+		rows := compareBedsideReports(ownRep, bedRep)
+		if a.JSON {
+			out("%s", marshalIndent(map[string]any{"bedside": ds, "since_seconds": since, "rows": rows}))
+			return nil
+		}
+		printBedsideCompare(ds, rows)
+		return nil
+	}
+
+	// Merge bedside dataset (--bedside) into the report without double-counting.
+	if a.Bedside || a.BedsideDir != "" {
+		tr := newUsageTracker(UsageOptions{})
+		tr.Scan(now)
+		bdir := defaultBedsideAgentsDir(firstNonEmpty(a.BedsideDir, cfg.BedsideDir))
+		ds, err := readBedsideDataset(bdir)
+		if err != nil {
+			return fail("agent-coord usage --bedside: %v", err)
+		}
+		tr.mu.Lock()
+		merged := mergeBedsideBuckets(tr.state.Buckets, ds)
+		tr.mu.Unlock()
+		rep := tr.Query(since, by, a.FilterAgent, a.Live, now)
+		if a.JSON {
+			out("%s", marshalIndent(map[string]any{"report": rep, "bedside": ds, "merged_buckets": merged}))
+			return nil
+		}
+		printUsageReport(&rep, false, a.Live)
+		out("merged %d buckets from bedside dataset (%s; %d total, %d approx)", merged, ds.Dir, ds.BucketCount, ds.ApproxBuckets)
+		return nil
+	}
+
+	var rep UsageReport
+	if !a.Local {
+		// Try the running service first; fall back to direct local scan if unavailable.
+		req := map[string]any{"op": "usage", "since": since, "by": by, "live": a.Live}
+		if a.FilterAgent != "" {
+			req["filter_agent"] = a.FilterAgent
+		}
+		if r, err := callFn(req, "", 30, false); err == nil && r["error"] == nil {
+			if raw, err := json.Marshal(r); err == nil && json.Unmarshal(raw, &rep) == nil {
+				printUsageReport(&rep, a.JSON, a.Live)
+				return nil
+			}
+		}
+	}
+	tr := newUsageTracker(UsageOptions{})
+	tr.Scan(now)
+	rep = tr.Query(since, by, a.FilterAgent, a.Live, now)
+	printUsageReport(&rep, a.JSON, a.Live)
+	return nil
+}
+
+func firstNonEmpty(a, b string) string {
+	if strings.TrimSpace(a) != "" {
+		return a
+	}
+	return b
+}
+
+func printLinkedSessions(sessions []LinkedSession) {
+	if len(sessions) == 0 {
+		out("no linked agent sessions in that window")
+		return
+	}
+	out("%-8s %-18s %-20s %5s %9s %9s %5s %8s  %s",
+		"AGENT", "REPO", "MODEL", "SUBS", "TOTAL", "EST_COST", "JOBS", "CORE_H", "PRS / SESSION")
+	limit := min(len(sessions), 40)
+	for _, s := range sessions[:limit] {
+		extra := s.Session
+		if len(extra) > 12 {
+			extra = extra[:12]
+		}
+		if len(s.LinkedPRs) > 0 {
+			extra = strings.Join(s.LinkedPRs, ",") + " (" + extra + ")"
+		}
+		jobsStr := "-"
+		coreStr := "-"
+		if s.CoordJobCount > 0 {
+			jobsStr = strconv.Itoa(s.CoordJobCount)
+			coreStr = fmt.Sprintf("%.2f", s.CoordCoreSec/3600)
+			if s.CoordOOMs > 0 {
+				jobsStr += fmt.Sprintf("(%do)", s.CoordOOMs)
+			}
+		}
+		out("%-8s %-18s %-20s %5d %9s %9s %5s %8s  %s",
+			s.Kind, truncateRunes(s.Repo, 18), truncateRunes(s.Model, 20),
+			s.SubagentCount, humanTokens(s.TotalUsage.Total()), humanCost(s.TotalUsage.Cost, false),
+			jobsStr, coreStr, extra)
+	}
+	if len(sessions) > limit {
+		out("... showing top %d of %d sessions (use --json for all)", limit, len(sessions))
+	}
+}
+
+func printLinkedPRs(prs []LinkedPR) {
+	if len(prs) == 0 {
+		out("no linked PRs in that window (checked session branches, agent-coord jobs, and pr-coord state)")
+		return
+	}
+	out("%-24s %-10s %4s %4s %9s %9s %5s %7s %5s  %s",
+		"PR", "STAGE", "SES", "SUB", "TOKENS", "EST_COST", "JOBS", "CORE_H", "CERTS", "TITLE")
+	for _, p := range prs {
+		stage := p.Stage
+		if stage == "" {
+			stage = "-"
+		}
+		out("%-24s %-10s %4d %4d %9s %9s %5d %7.2f %5d  %s",
+			truncateRunes(p.Key, 24), truncateRunes(stage, 10),
+			p.SessionCount, p.SubagentCount,
+			humanTokens(p.Usage.Total()), humanCost(p.Usage.Cost, false),
+			p.CoordJobCount, p.CoordCoreSec/3600, p.PRCoordCerts, truncateRunes(p.Title, 40))
+	}
+}
+
+func printBedsideCompare(ds *BedsideDataset, rows []BedsideCompareRow) {
+	out("bedside dataset: %s (files: %s, %d buckets, %d approx)",
+		ds.Dir, strings.Join(ds.FilesRead, ","), ds.BucketCount, ds.ApproxBuckets)
+	out("%-12s %11s %11s %8s %10s %10s", "AGENT", "AGENT_COORD", "BEDSIDE", "DELTA%", "AC_COST", "BS_COST")
+	for _, r := range rows {
+		delta := "-"
+		if r.DeltaPct != nil {
+			delta = fmt.Sprintf("%+.1f%%", *r.DeltaPct)
+		}
+		out("%-12s %11s %11s %8s %10s %10s",
+			r.Agent, humanTokens(r.CoordTotal), humanTokens(r.BedsideTotal), delta,
+			humanCost(r.CoordCost, false), humanCost(r.BedsideCost, false))
+	}
+}
+
+func printUsageReport(rep *UsageReport, asJSON, liveOnly bool) {
+	if asJSON {
+		out("%s", marshalIndent(rep))
+		return
+	}
+	if liveOnly {
+		if len(rep.Live) == 0 {
+			out("no recent agent sessions (last 1h)")
+			return
+		}
+		out("%-10s %-8s %-20s %-24s %9s %9s %8s", "AGENT", "STATE", "REPO", "MODEL", "TOTAL", "OUTPUT", "COST")
+		for _, s := range rep.Live {
+			out("%-10s %-8s %-20s %-24s %9s %9s %8s",
+				s.Kind, s.State, truncateRunes(s.Repo, 20), truncateRunes(s.Model, 24),
+				humanTokens(s.Usage.Total()), humanTokens(s.Usage.Output), humanCost(s.Usage.Cost, false))
+		}
+		return
+	}
+	if len(rep.Rows) == 0 {
+		out("no agent token usage in that window")
+		return
+	}
+	out("%-28s %8s %8s %9s %9s %9s %7s %9s",
+		strings.ToUpper(rep.By), "INPUT", "OUTPUT", "CACHE_R", "CACHE_W", "TOTAL", "TURNS", "EST_COST")
+	for _, r := range rep.Rows {
+		out("%-28s %8s %8s %9s %9s %9s %7d %9s",
+			truncateRunes(r.Key, 28),
+			humanTokens(r.Input), humanTokens(r.Output),
+			humanTokens(r.CacheRead), humanTokens(r.CacheWrite),
+			humanTokens(r.Total), r.Turns, humanCost(r.Cost, r.Unpriced))
+	}
+	t := rep.Totals
+	out("%-28s %8s %8s %9s %9s %9s %7d %9s",
+		"TOTAL",
+		humanTokens(t.Input), humanTokens(t.Output),
+		humanTokens(t.CacheRead), humanTokens(t.CacheWrite),
+		humanTokens(t.Total), t.Turns, humanCost(t.Cost, t.Unpriced))
+	if len(rep.UnpricedModels) > 0 {
+		out("unpriced models (add to ~/.config/agent-coord/prices.toml): %s", strings.Join(rep.UnpricedModels, ", "))
+	}
+}

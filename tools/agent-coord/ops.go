@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
@@ -18,7 +19,7 @@ func errorReply(format string, args ...any) reply {
 
 // readOnlyOps change nothing that must survive a crash: their state writes
 // (reasons, projections, prunes) may wait for the next coalesced flush.
-var readOnlyOps = []string{"poll", "status", "ping", "check", "why", "agents"}
+var readOnlyOps = []string{"poll", "status", "ping", "check", "why", "agents", "usage"}
 
 // Handle answers one request. In the service, a request that changed what
 // must survive a crash (a mutating op, or a grant not yet written) replies
@@ -60,7 +61,7 @@ func (c *Coordinator) handle(req map[string]any) (out reply, staged int64) {
 		"release": c.opRelease, "demote": c.opDemote, "notice": c.opNotice, "check": c.opCheck, "lock": c.opLock,
 		"unlock": c.opUnlock, "send": c.opSend, "inbox": c.opInbox, "ping": c.opPing,
 		"agents": c.opAgents, "status": c.opStatus, "ports": c.opPorts, "session": c.opSession, "why": c.opWhy,
-		"disk_pool": c.opDiskPool,
+		"disk_pool": c.opDiskPool, "usage": c.opUsage,
 	}
 	handler, ok := handlers[op]
 	if !ok {
@@ -1053,7 +1054,33 @@ func (c *Coordinator) opStatus(_ map[string]any, _ string) reply {
 		"penalties":      c.penaltyStatus(),
 		"cgroups":        c.cgroupStatus(mounts),
 		"disk_pool":      c.diskPoolStatus(),
+		"quota":          cachedQuotaSummaryAt(filepath.Join(filepath.Dir(c.stateFile), "quota-cache.json")),
 	}
+}
+
+func (c *Coordinator) opUsage(req map[string]any, _ string) reply {
+	if c.usageTracker == nil {
+		c.usageTracker = newUsageTracker(UsageOptions{
+			StatePath: filepath.Join(filepath.Dir(c.stateFile), "usage.json"),
+			ConfigDir: filepath.Dir(c.configFile),
+		})
+	}
+	now := c.now()
+	if now-c.usageScanAt >= usageScanInterval || c.usageScanAt == 0 {
+		c.usageTracker.Scan(int64(now))
+		c.usageScanAt = now
+	}
+	since := getFloat(req, "since", 7*86400)
+	by := "agent"
+	if truthy(req["by"]) {
+		by = valueText(req["by"])
+	}
+	filterAgent := ""
+	if truthy(req["filter_agent"]) {
+		filterAgent = valueText(req["filter_agent"])
+	}
+	rep := c.usageTracker.Query(since, by, filterAgent, truthy(req["live"]), int64(now))
+	return toMap(rep)
 }
 
 // projectRows are the active projects for status (weight, share, cores
