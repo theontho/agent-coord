@@ -730,8 +730,6 @@ func evidenceCompare(a, b any) int {
 	panic(TypeError(fmt.Sprintf("'<' not supported between instances of '%s' and '%s'", pyTypeName(a), pyTypeName(b))))
 }
 
-func isBool(v any) bool { _, ok := v.(bool); return ok }
-
 func cmpInt(a, b int) int {
 	switch {
 	case a < b:

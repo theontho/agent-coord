@@ -5,6 +5,7 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -344,5 +345,18 @@ func TestIssue35RefusesAnActionThatDoesNotMatchTheUltimateBase(t *testing.T) {
 }
 
 func TestIssue35DashboardShowsDraftStackPosition(t *testing.T) {
-	t.Skip("needs triage.info and dashboard.page (read and agents groups)")
+	s := newStackFixture(t)
+	d := s.review(s.upper)
+	d.UpdateKV("title", "Add user API", "reviews", NewMap("nodes", []any{}),
+		"closingIssuesReferences", NewMap("nodes", []any{}),
+		"commits", NewMap("nodes", []any{NewMap("commit", NewMap("statusCheckRollup", nil))}))
+	body := JSONCompact(NewMap("data", NewMap("repository", NewMap("pullRequest", d))))
+	Patch(t, &triageGh, func(args ...string) string { return body })
+	row := triageInfo(102)
+	os.WriteFile(filepath.Join(s.project.Data, "triage.jsonl"), []byte(JSONCompact(row)+"\n"), 0o644)
+	os.WriteFile(filepath.Join(s.project.Data, "state.json"),
+		[]byte(JSONCompact(NewMap("prs", []any{NewMap("number", 102, "stage", "todo", "title", "Add user API")}))), 0o644)
+	if page := dashboardPage(); !strings.Contains(page, "stack #42 (2/2)") {
+		t.Fatal("dashboard lacks the stack position")
+	}
 }
