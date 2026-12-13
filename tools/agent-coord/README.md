@@ -332,18 +332,31 @@ Whole-machine `--exclusive` stops every other job, so it is kept short:
   `io`, `measured_cores`, and `claimed_mem` for running IO leases.
 - **CPU tuning** (each set by the service's environment, read at start):
   - *Learned CPU claims* (`AGENT_COORD_LEARNED_CPU`, default on). Once a
-    label has 5 successful runs of at least 30 s with measured peaks (this
-    agent's, else any agent's), a request with that label is admitted, and
-    counted while it warms up, at the 90th percentile of its last 20 runs'
-    peak cores plus 15% (`AGENT_COORD_CPU_LEARN_MARGIN`, at least 1 core),
-    when that is less than `--cores`. A label with fewer runs (most labels
-    are new) uses its project's last 20 runs across all labels instead, once
-    the project has 10. The scope keeps its `CPUQuota` at
-    `--cores`, so a run that needs more than its label's history only runs a
-    little slower beside the others; once it ramps up, its measured use counts.
-    `--exclusive`, `--exclusive-lock`, `--headroom`, `--reserve` and `--io`
-    leases always count at their size. Memory is not learned this way: it
-    stays on the rules below.
+    label has 5 successful runs with measured peaks (this agent's, else any
+    agent's), a request with that label is admitted, and counted while it
+    warms up, at its learned claim plus 15% (`AGENT_COORD_CPU_LEARN_MARGIN`,
+    at least 1 core), when that is less than `--cores`. A label with fewer
+    runs (most labels are new) uses its project's last 20 runs across all
+    labels instead, once the project has 10. The claim goes up fast and comes
+    down within a few runs:
+    - each of the last 20 samples (peak cores, at most the run's `--cores`;
+      a run shorter than 30 s counts at its size) weighs 0.5^(age / 5),
+      age in runs, newest 0, and the claim is the weighted 90th percentile,
+      so one new higher run raises it at once;
+    - never above the largest of the last 5 samples, so a label that now
+      uses less (a build change) is claimed at its new level within 5 runs
+      instead of after most of 20;
+    - a run that used all its cores (peak at least 95% of `--cores`, for at
+      least 30 s) is a lower bound on what it wanted: it is stored as capped
+      (`"cap": true` in `learned.json`) at its `--cores`, and the claim stays
+      at least that for the next 3 runs.
+    The scope keeps its `CPUQuota` at `--cores`, so a run that needs more
+    than its label's history only runs a little slower beside the others;
+    once it ramps up, its measured use counts. `--exclusive`,
+    `--exclusive-lock`, `--headroom`, `--reserve` and `--io` leases always
+    count at their size. `run`, `hold` and `check` hint on stderr when
+    `--cores` is over twice the label's learned claim (and at least 2 cores
+    more). Memory is learned with the estimator below.
   - *Warming leases count once* (`AGENT_COORD_WARMUP_ONCE`, default on). A
     lease in its first minute counts at its claim; the part of its own use
     that has already reached the smoothed busy figure comes off that figure,
@@ -376,12 +389,40 @@ Whole-machine `--exclusive` stops every other job, so it is kept short:
     10 minutes), and otherwise half of it but at least 1 GB. Never more than
     its size less its use: the hard cap stops it there.
     **Label history:** once a lease has been sampled, if its label has at
-    least 3 successful runs with measured peaks (this agent's, else any
-    agent's), it is expected to grow to at most the largest of the last 10
-    peaks plus 15%, young or not, while it stays at or below that; a lease
-    that goes past it is counted as above. `AGENT_COORD_MEM_HISTORY=0` turns
-    this off. Without it, leases sized at twice their use gain little: half
+    least 3 memory samples (this agent's, else any agent's), or a recent run
+    was killed for memory, it is expected to grow to at most the label's
+    learned memory estimate (below), young or not, while it stays at or
+    below that; a lease that goes past it is counted as above.
+    `AGENT_COORD_MEM_HISTORY=0` turns this off. Without it, leases sized at twice their use gain little: half
     of every settled lease's unused size is still held back.
+  **Learned memory estimate.** One estimator serves the label history above,
+  the sizing warnings, `history --peaks` and `report`. It goes up fast and
+  comes down slowly (the shape of Kubernetes' VPA, with age counted in runs,
+  because labels run irregularly). Samples are successful runs' sampled
+  peaks, the last 40 per label:
+  - *Memory kills.* A run killed for memory (the macOS caps' `memory-cap`;
+    on Linux an `oom_kill` in its scope's `memory.events`, carried as
+    `oom_kill` on its `ended` event; or exit 137/SIGKILL with a sampled peak
+    of at least 90% of `--mem`) only shows a lower bound. It adds a
+    synthetic sample of max(1.2 x its size, size + 100 MiB) at once, its
+    size being `--mem` or its sampled peak if larger. The next `run` or
+    `check` of the label below the estimate is warned, and the label
+    ceiling uses it at once. (Windows commit-limit failures are not
+    recognised yet.)
+  - *Few runs.* With 1 to 4 samples the estimate is the largest plus 15%,
+    times (1 + 1/n): x2.3 at one run, x1.73 at two, x1.44 at four.
+  - *Decay.* From 5 samples on, each weighs 0.5^(age / 10), age in runs
+    (newest 0), and the estimate is the weighted 95th percentile plus 15%,
+    never below the largest of the last 3 samples plus 15%. An old outlier
+    or bump fades over a few runs instead of holding for exactly 10 and
+    dropping off; a label bumped once that then runs at half the bump comes
+    back to within 15% of its new level.
+  - Estimates round up to 5% buckets so they don't churn.
+  agent-coord never changes `--mem` itself: the caller passes it. `run`,
+  `hold` and `check` warn when `--mem` is over twice the estimate (and at
+  least 1G more), or under it after a recent memory kill, or under the
+  largest of the last 3 peaks. A label that covers both small and large
+  jobs needs to be split into specific labels: no estimator fixes that.
   Each lease keeps its hard cap either way (`MemoryMax` of its scope), so a
   lease never gets more than it declared; only the line moves faster when
   leases are sized well above what they use.
@@ -424,7 +465,18 @@ Whole-machine `--exclusive` stops every other job, so it is kept short:
 - **Disk** (`--disk PATH:SIZE`): a request waits until PATH's disk has SIZE free
   beyond all held reservations on it and a 20 GB margin. Reservations count in
   full until the lease ends, so reserve the space the job still needs at its
-  peak (sort temp + outputs), not the inputs it already has.
+  peak (sort temp + outputs), not the inputs it already has. Every tick the
+  service reads each reserved mount's free space and keeps, per lease, the
+  largest drop since the lease started (`disk_peak` per mount on `ended`,
+  `dp` in the job record). Concurrent leases on one mount each see the
+  others' writes, so it is an upper bound. Running leases on a mount count
+  as the larger of their reservations' sum and the largest such drop, so a
+  job writing past its reservation stops others being admitted into space
+  that is gone. Successful runs' drops are learned per label and mount with
+  the memory estimator above; `history --peaks` suggests `--disk`, and
+  `run`/`check` warn when `--disk` is under the label's recent growth there
+  or over twice its estimate (and at least 10G more). A mount whose free
+  space falls under the margin while leases run raises `disk-low`.
 - **Named resources** (`lock`, `--lock`): one holder at a time. Use them for
   things that can't be shared (a VM's console/ownership, the GPU, a timed run's
   quiet NAS). They show in `status`; `unlock --force` takes one over and tells
@@ -834,17 +886,22 @@ shorter spike can be missed by `mem_peak`. To size `--mem` from them:
 
 ```sh
 agent-coord history --peaks "gate:"          # labels starting with "gate:"
-agent-coord history --peaks "gate:" --json   # {label: {runs, ok, mem_peak_max, mem_peak_last,
-                                             #   mem_asked_last, suggest_mem, cores_peak_max, ...}}
+agent-coord history --peaks "gate:" --json   # {label: {runs, ok, mem_samples, oom_bumps,
+                                             #   confidence_factor, suggest_mem, suggest_cores,
+                                             #   suggest_disk, mem_peak_max, cores_peak_max, ...}}
 ```
 
-It looks at each label's last 10 measured runs (`--last N`) in the last 30
-days (`--since`), and suggests `--mem` as the largest memory peak plus 15%.
+It looks at each label's last 40 measured runs (`--last N`) in the last 30
+days (`--since`) and suggests what the service learns from them (see
+"Learned memory estimate" and "Learned CPU claims" above): `--mem` from the
+successful runs' peaks and memory-kill bumps (`mem_samples` of them,
+`oom_bumps` bumps, times `confidence_factor` below 5), `--cores` once there
+are 5 successful runs, and `--disk` per mount from measured disk growth.
 
-`run`, `hold` and `check` warn (on stderr) when `--mem` is over twice what the
-label's recent runs peaked at, and at least 1G more, with the size those runs
-suggest. A request that then waits for memory but would start now at that
-size is also told so once, in its agent's inbox.
+`run`, `hold` and `check` warn (on stderr) when `--mem` is over twice the
+label's estimate, and at least 1G more, with the size it suggests, or under
+it (see above). A request that then waits for memory but would start now at
+the estimate is also told so once, in its agent's inbox.
 
 A job measured elsewhere (another host, a cloud run) can pass `--peak SIZE`:
 admission then counts that peak plus 15% instead of `--mem`, while `--mem`
@@ -863,6 +920,7 @@ is affected, once in its inbox. Nothing is pushed or leaves the machine.
 | `long-wait` | a request has waited 30 min | the waiting agent |
 | `failing-unattended` | an unattended run (`run --unit`, `hold --unit` or `--pidfile`) ended with a non-zero exit or a signal twice in a row within a day (subject `unit NAME`, or `label LABEL` for PID files) | the lease's agent |
 | `stalled-lease` | a lease's process tree used under 30 CPU seconds in 30 min held (not `--reserve`, `--io` or exclusive leases, which have their own warnings) | the lease's agent |
+| `disk-low` | a mount with running `--disk` leases has under the 20 GB margin free; the detail names the three leases whose measured growth there is largest (subject: the mount) | the agent of the lease that grew it most |
 
 Each is raised once per kind and subject (`host`, a lease id, a unit or
 label) as an `alert` history event (`kind`, `subject`, `detail`, `since`),
@@ -883,7 +941,10 @@ per agent and label, for `--expect` estimates and memory admission) is saved as
 a small summary, `~/.local/state/agent-coord/learned.json` (written every 15
 minutes and at shutdown), and loaded at startup. It is rebuilt from the history, one event at a time, only when it is
 missing, unreadable or behind the history (a crash before its last save), so
-learning outlives rotated history files. Labels with no run in the 90 days
+learning outlives rotated history files. Version 2 keeps each sample's
+flags: a memory-kill bump or a capped CPU run is stored as
+`{"v": ..., "t": time, "bump"|"cap": true}`, a plain sample as its value;
+disk growth is kept per mount. Version 1 files are read and converted. Labels with no run in the 90 days
 before the newest run are dropped.
 
 `state.json` holds only the leases, the line, locks, watchers, inbox
@@ -925,8 +986,9 @@ over run time), `cp` (peak cores over 4 s windows), `mp` (`memory.peak`), `oo`/`
 stall seconds, `{"c": [some, full], "m": [...], "i": [...]}`), `src` (`cg`, or
 `tree` for holds measured by process-tree CPU time), `gu`/`gx`/`gm` (average
 and peak GPU utilization and peak GPU memory, sampled every 30 s while the
-lease holds the `gpu` lock), and `tb` (bytes left in its private temp directory
-when it was removed). The service reads the counters from its own tick (every
+lease holds the `gpu` lock), `tb` (bytes left in its private temp directory
+when it was removed), and `dp` (largest drop in free space per `--disk`
+mount while it ran). The service reads the counters from its own tick (every
 2 s, a few small files per lease) and once more at the end; a scope that is
 already gone keeps its last reading.
 
@@ -941,11 +1003,14 @@ Per group: jobs, total/average queue wait (and seconds per wait reason in
 peak cores, requested vs 95th-percentile vs largest memory peak, OOM kills
 (or exit 137 without cgroup data), crash signals, CPU efficiency (CPU time
 over cores reserved times run time; peak over request without cgroup data)
-and a suggested reservation once a label has 3 successful measured runs:
-`--cores` as the 90th-percentile peak plus 15% (at most the request: a job
-at its cap cannot show it needs more), `--mem` as the larger of the
-95th-percentile peak times 1.25 and the largest peak plus 15%, and never
-less than 1.25 times the request after a kill. Leases that ended before job
+and a suggested reservation: `--cores` once a label has 3 successful
+measured runs, as the 90th-percentile peak plus 15% (at most the request: a
+job at its cap cannot show it needs more), and `--mem` from the learned
+memory estimate (above) over the group's successful runs and memory kills.
+`mem_unused_gib_h` is the memory reserved but never used, the sum of
+(requested - sampled peak) x run time in GiB-hours, and `mem_unused_frac`
+that share of what was reserved; below the table, `MOST MEMORY RESERVED BUT
+UNUSED` lists the five groups that waste the most. Leases that ended before job
 telemetry are rebuilt from the history (no cgroup counters). Below the table,
 `LONGEST WAITS` lists the five jobs that waited longest and what held them up
 (minutes per reason: `cores`, `mem`, `exclusive`, `lock:NAME`, `line`, ...).
