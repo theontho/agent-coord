@@ -9,7 +9,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -1355,7 +1354,7 @@ func testsMetricsRecommendations(rows []any, evidence *Map) *Map {
 // testsMetricsLocalJobs summarizes certification layers from local hosts.
 func testsMetricsLocalJobs(reportData *Map) []any {
 	days := testsInventoryDaysFloat()
-	start := evidenceTimestamp(time.Now().UTC().Add(-evidenceDays(days)))
+	start := evidenceTimestamp(app.Clock.Now().UTC().Add(-evidenceDays(days)))
 	durations := map[string][]float64{}
 	outcomes := map[string]*evidenceCounter{}
 	names := map[string]any{}

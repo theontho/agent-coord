@@ -3,9 +3,12 @@ package main
 // Landing train tests (ProjectCLI in test_coordinator.py).
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -190,48 +193,69 @@ func TestIssue37UnstableHeadNeedsAPassingGateAndOnlyLocalFailures(t *testing.T) 
 	if err := os.MkdirAll(c.Checkout, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	c.AppendConfig("\npr_checks_ready = [\"python3\", \"-c\", " +
-		"\"import json,sys; raise SystemExit(not any(r['bucket'] == 'pass' " +
-		"and r['name'] == 'required' for r in json.load(sys.stdin)))\"]\n")
+	c.AppendConfig("\npr_checks_ready = [\"checks-ready\"]\n")
+	// The gate passes when the required check passed.
+	c.Handle("checks-ready", func(inv *Invocation) int {
+		var rows []map[string]any
+		json.Unmarshal([]byte(inv.Input()), &rows)
+		for _, r := range rows {
+			if r["bucket"] == "pass" && r["name"] == "required" {
+				return 0
+			}
+		}
+		return 1
+	})
 	head := strings.Repeat("a", 40)
 	pr := landingReviewRow(head).Set("mergeStateStatus", "UNSTABLE")
 	cases := asList(Must(c.ReadFile(filepath.Join(toolDir(), "fixtures", "hosted-fallback-rollup.json"))))
 	merge := filepath.Join(c.Root, "merge")
-	scenario := filepath.Join(c.Root, "scenario.json")
-	c.WriteJSON(filepath.Join(c.Root, "pr.json"), pr)
-	c.FakeGh("")
-	c.WriteExecutable(filepath.Join(c.Root, "gh"), `#!/usr/bin/env python3
-import json, sys
-from pathlib import Path
-root = Path(__file__).parent
-head = "`+head+`"
-args = sys.argv[1:]
-case = json.loads((root / "scenario.json").read_text())
-if args[0] == "api" and args[-1].endswith("/stacks?pull_request=7"):
-    print("HTTP/2 200 OK\n\n[]")
-elif args[:2] == ["api", "graphql"]:
-    if "pullRequest(number:7)" in args[3]:
-        data = {"pullRequest": json.loads((root / "pr.json").read_text())}
-    else:
-        assert 'object(oid:"' + head + '")' in args[3], args
-        page = 1 if 'after:"next"' in args[3] else 0
-        more = page + 1 < len(case["pages"])
-        data = {"object": {"oid": "b" * 40 if case.get("wrong_head") else head,
-            "statusCheckRollup": {"contexts": {"nodes": case["pages"][page],
-                "pageInfo": {"hasNextPage": more, "endCursor": "next" if more else None}}}}}
-    print(json.dumps({"data": {"repository": data}}))
-elif args[:2] == ["pr", "checks"]:
-    print(json.dumps([{"name": "required", "bucket": case.get("gate", "pass")}]))
-elif args[:2] == ["pr", "merge"]:
-    (root / "merge").write_text(args[args.index("--match-head-commit") + 1])
-else:
-    raise SystemExit(f"unexpected fake gh invocation: {args}")
-`)
+	var scenario *Map
+	c.Handle("gh", func(inv *Invocation) int {
+		args := inv.Args[1:]
+		switch {
+		case args[0] == "api" && strings.HasSuffix(args[len(args)-1], "/stacks?pull_request=7"):
+			inv.Printf("HTTP/2 200 OK\n\n[]\n")
+		case inv.Prefix("api", "graphql"):
+			var data *Map
+			if strings.Contains(args[3], "pullRequest(number:7)") {
+				data = NewMap("pullRequest", pr)
+			} else {
+				if !strings.Contains(args[3], `object(oid:"`+head+`")`) {
+					t.Errorf("unexpected query %v", args)
+				}
+				pages := scenario.List("pages")
+				page := 0
+				if strings.Contains(args[3], `after:"next"`) {
+					page = 1
+				}
+				more := page+1 < len(pages)
+				var cursor any
+				if more {
+					cursor = "next"
+				}
+				oid := head
+				if Truthy(scenario.Get("wrong_head")) {
+					oid = strings.Repeat("b", 40)
+				}
+				data = NewMap("object", NewMap("oid", oid, "statusCheckRollup", NewMap("contexts", NewMap(
+					"nodes", pages[page], "pageInfo", NewMap("hasNextPage", more, "endCursor", cursor)))))
+			}
+			inv.Printf("%s\n", JSONCompact(NewMap("data", NewMap("repository", data))))
+		case inv.Prefix("pr", "checks"):
+			inv.Printf("%s\n", JSONCompact([]any{NewMap("name", "required", "bucket", scenario.GetOr("gate", "pass"))}))
+		case inv.Prefix("pr", "merge"):
+			os.WriteFile(merge, []byte(inv.After("--match-head-commit")), 0o644)
+		default:
+			t.Errorf("unexpected fake gh invocation: %v", args)
+			return 1
+		}
+		return 0
+	})
 	landingInProcess(c)
 	for _, tc := range cases {
 		name := IdxStr(tc, "name")
 		Unlink(merge)
-		c.WriteJSON(scenario, tc)
+		scenario = tc.(*Map)
 		outcome, _, _ := landingEnqueueResult(7, head, false, nil)
 		if Truthy(tc.(*Map).Get("enqueue")) {
 			if outcome != EnqueueQueued || c.ReadFile(merge) != head {
@@ -243,47 +267,50 @@ else:
 	}
 }
 
-func Test1632MergeableBehindOnlyRefreshesForGeneratedOverlap(t *testing.T) {
-	c := NewFixture(t)
-	landingCreateGit(c, "", "")
-	common := landingGit(c, "rev-parse", "HEAD^")
-	landingGit(c, "switch", "-c", "clean-base", common)
-	c.WriteFile(filepath.Join(c.Checkout, "separate.txt"), "unrelated")
-	landingGit(c, "add", "separate.txt")
-	landingGit(c, "commit", "-m", "unrelated main advancement")
-	cleanBase := landingGit(c, "rev-parse", "HEAD")
-	c.WriteFile(filepath.Join(c.Checkout, "generated.txt"), "changed on branch")
-	landingGit(c, "commit", "-am", "identical generated change on base")
-	overlapBase := landingGit(c, "rev-parse", "HEAD")
-	feature := landingGit(c, "rev-parse", "feature")
-	landingInProcess(c)
-	var got []any
-	for _, base := range []string{cleanBase, overlapBase} {
-		conflicts, overlap := trainRefreshRequirements(P.Checkout, base, feature)
-		got = append(got, []any{ToAny(conflicts), ToAny(overlap)})
-	}
-	AssertEqualJSON(t, got, Must(`[[[], []], [[], ["generated.txt"]]]`))
-}
-
 func TestIssue43RetryRefreshesOnlyWhenMainFixedTheFailure(t *testing.T) {
 	c := NewFixture(t)
-	landingCreateGit(c, "", "")
-	landingGit(c, "switch", "trunk")
-	fork := landingGit(c, "merge-base", "trunk", "feature")
-	first := landingGit(c, "rev-parse", "trunk") // main after the fork, before the fix
-	landingGit(c, "commit", "--allow-empty", "-m", "fix the red test on main")
-	landingGit(c, "push", "origin", "trunk")
-	tip := landingGit(c, "rev-parse", "HEAD")
-	head := landingGit(c, "rev-parse", "feature")
-	historyFile := filepath.Join(c.Root, "main-history.json")
-	c.FakeGh("")
-	c.WriteExecutable(filepath.Join(c.Root, "gh"), "#!/usr/bin/env python3\nimport json, re, sys\n"+
-		"history = json.load(open("+jsonQuote(historyFile)+"))\n"+
-		"path = next((a for a in sys.argv if '/check-runs' in a), '')\n"+
-		"sha = re.search(r'commits/([0-9a-f]+)/check-runs', path)\n"+
-		"if not sha or sha[1] not in history:\n"+
-		"    sys.exit(1)\n"+
-		"print(json.dumps([{'check_runs': history[sha[1]]}]))\n")
+	// Trunk's first-parent history, newest first: the fix on main, main
+	// after the PR forked (still red), and the PR's merge-base.
+	tip, first, fork := strings.Repeat("3", 40), strings.Repeat("2", 40), strings.Repeat("1", 40)
+	trunk := []string{tip, first, fork}
+	head := strings.Repeat("4", 40)
+	c.Handle("git", func(inv *Invocation) int {
+		args := inv.Args[1:]
+		switch {
+		case inv.Prefix("rev-parse", "origin/trunk"):
+			inv.Printf("%s\n", tip)
+		case inv.Prefix("merge-base", "origin/trunk", head):
+			inv.Printf("%s\n", fork)
+		case inv.Prefix("rev-list", "--first-parent"):
+			from, stop := args[3], ""
+			if len(args) > 4 {
+				stop = strings.TrimPrefix(args[4], "^")
+			}
+			if start := slices.Index(trunk, from); start >= 0 {
+				for _, sha := range trunk[start:] {
+					if sha == stop {
+						break
+					}
+					inv.Printf("%s\n", sha)
+				}
+			}
+		default:
+			t.Errorf("unexpected git %v", args)
+			return 1
+		}
+		return 0
+	})
+	var history *Map
+	shaRe := regexp.MustCompile(`commits/([0-9a-f]+)/check-runs`)
+	c.Handle("gh", func(inv *Invocation) int {
+		for _, a := range inv.Args {
+			if m := shaRe.FindStringSubmatch(a); m != nil && history.Has(m[1]) {
+				inv.Printf("%s\n", JSONCompact([]any{NewMap("check_runs", history.Get(m[1]))}))
+				return 0
+			}
+		}
+		return 1
+	})
 	landingInProcess(c)
 	rows := []any{
 		NewMap("name", "required", "bucket", "fail"),
@@ -295,8 +322,8 @@ func TestIssue43RetryRefreshesOnlyWhenMainFixedTheFailure(t *testing.T) {
 	Patch(t, &trainRefreshToDraft, func(n int, wt, branch, h string, active func() bool) {
 		calls = append(calls, []any{"refresh", n, branch, h})
 	})
-	run := func(history *Map, rows []any, stacked bool) (bool, []any) {
-		c.WriteJSON(historyFile, history)
+	run := func(h *Map, rows []any, stacked bool) (bool, []any) {
+		history = h
 		calls = nil
 		handled := trainRefreshIfMainFixed(7, "wt", "feature", head, rows, stacked, trainAlways)
 		return handled, calls
@@ -343,113 +370,49 @@ func TestIssue43RetryRefreshesOnlyWhenMainFixedTheFailure(t *testing.T) {
 	none(NewMap(tip, green), rows, false)
 }
 
-func TestTrainNeverPushesEnqueuedHeadOrDiscardsUnpushedMerge(t *testing.T) {
-	c := NewFixture(t)
-	remote, head := landingCreateGit(c, "", "")
-	landingFakeReview(c, head, true)
-	if got := landingRefresh(c); got != "queued" {
-		t.Fatalf("refresh %s", got)
-	}
-	merged := landingGit(c, "rev-parse", "HEAD")
-	if merged == head || c.Git(c.Root, "--git-dir", remote, "rev-parse", "feature") != head {
-		t.Fatal("queued head was pushed or not merged locally")
-	}
-	landingFakeReview(c, head, false)
-	if got := landingRefresh(c); got != "True" {
-		t.Fatalf("refresh %s", got)
-	}
-	if c.Git(c.Root, "--git-dir", remote, "rev-parse", "feature") != merged {
-		t.Fatal("unpushed merge was discarded")
-	}
-	if Exists(filepath.Join(c.Checkout, "generated.txt")) {
-		t.Fatal("generated file resurrected")
-	}
-}
-
-func TestBusyRemoteQuickGateFallsBackWithoutSynchronizing(t *testing.T) {
-	c := NewFixture(t)
-	remote, head := landingCreateGit(c, "", "")
-	landingFakeReview(c, head, false)
-	ran := filepath.Join(c.Root, "local-quick-gate")
-	reached := filepath.Join(c.Root, "remote-admission-checked")
-	config := c.ReadFile(c.Config)
-	config = config[:strings.Index(config, "quick_tests")]
-	c.WriteConfig(config + `
-quick_host = "worker"
-quick_gate = ["python3", "-c", "from pathlib import Path; import sys; Path(sys.argv[1]).touch()", ` + jsonQuote(ran) + `]
-[hosts.worker]
-ssh = "worker"
-rt = true
-checkout = "~/src/gadgets"
-rt_admission = ["agent-coord", "check", "--cores", "4", "--mem", "8G"]
-[remote_tests]
-prepare = ["must-not-run"]
-`)
-	c.WriteExecutable(filepath.Join(c.Root, "ssh"), `#!/usr/bin/env python3
-import sys
-from pathlib import Path
-if not sys.argv[-1].startswith("agent-coord check "):
-    raise SystemExit("remote preparation or testing was attempted")
-Path(`+jsonQuote(reached)+`).touch()
-raise SystemExit(1)
-`)
-	result := landingTry(c, "rt", "worker", c.Checkout, "--admit-now", "--", "false")
-	if result.Code != 75 || !Exists(reached) || Exists(ran) {
-		t.Fatalf("rt: %d %s", result.Code, result.Stderr)
-	}
-	Unlink(reached)
-	if got := landingRefresh(c); got != "True" {
-		for _, q := range landingQuestions(c) {
-			landingSkipIfStub(t, PyStr(Idx(q, "question")))
-		}
-		t.Fatalf("refresh %s", got)
-	}
-	if !Exists(reached) || !Exists(ran) {
-		t.Fatal("remote admission or local gate not run")
-	}
-	if c.Git(c.Root, "--git-dir", remote, "rev-parse", "feature") == head {
-		t.Fatal("not pushed")
-	}
-}
-
 func TestQueueRebuildRetryWaitsForHoldAndNeverUsesADifferentHead(t *testing.T) {
 	c := NewFixture(t)
 	state := filepath.Join(c.Root, "enqueue")
-	c.FakeGh("")
-	c.WriteExecutable(filepath.Join(c.Root, "gh"), `#!/usr/bin/env python3
-import json, os, sys
-from pathlib import Path
-kind, action, *rest = sys.argv[1:]
-head = os.environ["TEST_PR_HEAD"]
-p = Path(`+jsonQuote(state)+`)
-if kind == "pr" and action == "view":
-    data = {"state": "MERGED" if p.exists() else "OPEN", "headRefOid": head}
-elif kind == "api" and sys.argv[-1].endswith("/stacks?pull_request=7"):
-    print("HTTP/2 200 OK\n")
-    data = []
-elif kind == "api" and action == "graphql":
-    pull = {"mergeQueueEntry": None, "isDraft": False, "baseRefName": "trunk",
-        "state": "OPEN", "author": {"login": "owner"}, "isCrossRepository": False,
-        "labels": {"nodes": [], "pageInfo": {"hasNextPage": False}},
-        "reviewThreads": {"nodes": [], "pageInfo": {"hasNextPage": False}},
-        "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "reviewDecision": None,
-        "timelineItems": {"nodes": [{"reason": "failed_checks", "createdAt": "2026-01-01T00:00:00Z"}]}}
-    data = {"data": {"repository": {"pullRequest": dict(pull, headRefOid=head)}}}
-elif kind == "run" and action == "list":
-    data = [{"databaseId": 10, "headBranch": "gh-readonly-queue/trunk/pr-7-a"}]
-elif kind == "run" and action == "view":
-    data = {"jobs":[{"name":"test", "conclusion":"cancelled"}]}
-elif kind == "pr" and action == "checks":
-    data = [{"name":"required", "bucket":"pass"}]
-elif kind == "pr" and action == "merge":
-    p.write_text(rest[rest.index("--match-head-commit") + 1])
-    data = {}
-else:
-    raise SystemExit(f"unexpected fake gh invocation: {sys.argv}")
-print(json.dumps(data))
-`)
-	for _, head := range []string{"expected", "changed"} {
-		c.SetEnv("TEST_PR_HEAD", head)
+	var head string
+	c.Handle("gh", func(inv *Invocation) int {
+		args := inv.Args[1:]
+		var data any
+		switch {
+		case inv.Prefix("pr", "view"):
+			st := "OPEN"
+			if Exists(state) {
+				st = "MERGED"
+			}
+			data = NewMap("state", st, "headRefOid", head)
+		case args[0] == "api" && strings.HasSuffix(args[len(args)-1], "/stacks?pull_request=7"):
+			inv.Printf("HTTP/2 200 OK\n\n")
+			data = []any{}
+		case inv.Prefix("api", "graphql"):
+			pull := NewMap("mergeQueueEntry", nil, "isDraft", false, "baseRefName", "trunk",
+				"state", "OPEN", "author", NewMap("login", "owner"), "isCrossRepository", false,
+				"labels", NewMap("nodes", []any{}, "pageInfo", NewMap("hasNextPage", false)),
+				"reviewThreads", NewMap("nodes", []any{}, "pageInfo", NewMap("hasNextPage", false)),
+				"mergeable", "MERGEABLE", "mergeStateStatus", "CLEAN", "reviewDecision", nil,
+				"timelineItems", NewMap("nodes", []any{NewMap("reason", "failed_checks", "createdAt", "2026-01-01T00:00:00Z")}),
+				"headRefOid", head)
+			data = NewMap("data", NewMap("repository", NewMap("pullRequest", pull)))
+		case inv.Prefix("run", "list"):
+			data = []any{NewMap("databaseId", 10, "headBranch", "gh-readonly-queue/trunk/pr-7-a")}
+		case inv.Prefix("run", "view"):
+			data = NewMap("jobs", []any{NewMap("name", "test", "conclusion", "cancelled")})
+		case inv.Prefix("pr", "checks"):
+			data = []any{NewMap("name", "required", "bucket", "pass")}
+		case inv.Prefix("pr", "merge"):
+			os.WriteFile(state, []byte(inv.After("--match-head-commit")), 0o644)
+			data = NewMap()
+		default:
+			t.Errorf("unexpected fake gh invocation: %v", args)
+			return 1
+		}
+		inv.Printf("%s\n", JSONCompact(data))
+		return 0
+	})
+	for _, head = range []string{"expected", "changed"} {
 		landingInProcess(c)
 		hold := filepath.Join(P.Data, "locks/hold")
 		WriteText(hold, "")
@@ -469,22 +432,5 @@ print(json.dumps(data))
 				t.Fatalf("questions %s", JSONCompact(rows))
 			}
 		}
-	}
-}
-
-func TestSourceConflictAbortsAndRoutesToCoordinator(t *testing.T) {
-	c := NewFixture(t)
-	remote, head := landingCreateGit(c, "source.txt", "")
-	if got := landingRefresh(c); got != "None" {
-		t.Fatalf("refresh %s", got)
-	}
-	if Exists(filepath.Join(c.Checkout, ".git/MERGE_HEAD")) {
-		t.Fatal("merge not aborted")
-	}
-	if c.Git(c.Root, "--git-dir", remote, "rev-parse", "feature") != head {
-		t.Fatal("pushed")
-	}
-	if q := IdxStr(landingQuestions(c), 0, "question"); !strings.Contains(q, "source.txt") {
-		t.Fatalf("question %s", q)
 	}
 }

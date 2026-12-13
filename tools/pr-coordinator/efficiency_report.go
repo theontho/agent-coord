@@ -6,7 +6,6 @@ package main
 import (
 	"fmt"
 	"math"
-	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -123,7 +122,7 @@ var (
 	efficiencyReportLeases        = efficiencyLocalLeases
 	efficiencyReportSessions      = efficiencyLocalSessions
 	efficiencyReportCertification = efficiencyLocalCertification
-	efficiencyReportSleep         = time.Sleep
+	efficiencyReportSleep         = func(d time.Duration) { app.Clock.Sleep(d) }
 	efficiencyReportNow           = func() int { return int(UnixNow()) }
 )
 
@@ -379,8 +378,8 @@ func efficiencyReportPublish(project *Project, week string, o efficiencyReportPu
 		AtomicText(filepath.Join(dest, week+".md"), efficiencyReportMarkdown(info))
 		evidenceCheckFinite(info)
 		AtomicText(filepath.Join(dest, week+".json"), JSONIndent(info, 2)+"\n")
-		fmt.Println(filepath.Join(dest, week+".md"))
-		os.Stdout.Sync()
+		fmt.Fprintln(app.Stdout, filepath.Join(dest, week+".md"))
+		flushStdout()
 	}
 }
 
@@ -455,7 +454,7 @@ func efficiencyReportMain(args []string) int {
 			if !weekly {
 				panic(exc)
 			}
-			fmt.Fprintf(os.Stderr, "weekly efficiency report: %s\n", exc.Msg)
+			fmt.Fprintf(app.Stderr, "weekly efficiency report: %s\n", exc.Msg)
 		}
 		if !weekly {
 			return 0

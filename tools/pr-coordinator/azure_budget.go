@@ -6,7 +6,6 @@ package main
 import (
 	"fmt"
 	"math"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -198,7 +197,7 @@ func azureBudgetRefresh(project *Project, config *azureBudgetSettings, now time.
 }
 
 // azureBudgetNow is datetime.now(UTC) (patched by tests).
-var azureBudgetNow = func() time.Time { return time.Now().UTC() }
+var azureBudgetNow = func() time.Time { return app.Clock.Now().UTC() }
 
 // azureBudgetStatus is status(project, now=now); a zero now means the
 // current time.
@@ -330,9 +329,9 @@ func azureBudgetMain(args []string) int {
 		}, "CalledProcessError", "TimeoutExpired", "OSError", "KeyError", "IndexError", "TypeError", "ValueError")
 		if err != nil {
 			if err.IsA("CalledProcessError") || err.IsA("TimeoutExpired") {
-				fmt.Fprintln(os.Stderr, "azure-budget: Azure request failed; check az login, billing access and offer support; cache unchanged")
+				fmt.Fprintln(app.Stderr, "azure-budget: Azure request failed; check az login, billing access and offer support; cache unchanged")
 			} else {
-				fmt.Fprintf(os.Stderr, "azure-budget: refresh failed; cache unchanged: %s\n", err.Msg)
+				fmt.Fprintf(app.Stderr, "azure-budget: refresh failed; cache unchanged: %s\n", err.Msg)
 			}
 			code = 1
 		}
@@ -342,9 +341,9 @@ func azureBudgetMain(args []string) int {
 	}
 	value := azureBudgetStatus(P, now)
 	if ns.Bool("json") {
-		fmt.Println(JSONCompact(value))
+		fmt.Fprintln(app.Stdout, JSONCompact(value))
 	} else {
-		fmt.Println(azureBudgetSummary(value))
+		fmt.Fprintln(app.Stdout, azureBudgetSummary(value))
 	}
 	return 0
 }

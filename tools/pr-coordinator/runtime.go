@@ -80,69 +80,56 @@ func runProcess(argv []string, o RunOpts) *Proc {
 		ctx, cancel = context.WithTimeout(ctx, time.Duration(o.Timeout*float64(time.Second)))
 	}
 	defer cancel()
-	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
-	cmd.WaitDelay = 2 * time.Second
-	cmd.Dir = o.Cwd
-	cmd.Env = o.Env
+	c := &Cmd{Args: argv, Dir: o.Cwd, Env: o.Env, NewSession: o.NewSession}
 	switch {
 	case o.Input != nil:
-		cmd.Stdin = strings.NewReader(*o.Input)
+		c.Stdin = strings.NewReader(*o.Input)
 	case o.Stdin != nil:
-		cmd.Stdin = o.Stdin
+		c.Stdin = o.Stdin
 	case o.DevNull:
-		cmd.Stdin = nil
 	default:
-		cmd.Stdin = os.Stdin
+		c.Stdin = app.Stdin
 	}
 	var stdout, stderr bytes.Buffer
 	switch {
 	case o.Capture || o.CaptureStdout:
-		cmd.Stdout = &stdout
+		c.Stdout = &stdout
 	case o.Discard:
-		cmd.Stdout = nil
 	case o.Stdout != nil:
-		cmd.Stdout = o.Stdout
+		c.Stdout = o.Stdout
 	default:
-		cmd.Stdout = os.Stdout
+		c.Stdout = app.Stdout
 	}
 	switch {
 	case o.StderrToStdout:
-		cmd.Stderr = cmd.Stdout
+		c.Stderr = c.Stdout
 	case o.Capture:
-		cmd.Stderr = &stderr
+		c.Stderr = &stderr
 	case o.Discard || o.DiscardStderr:
-		cmd.Stderr = nil
 	case o.Stderr != nil:
-		cmd.Stderr = o.Stderr
+		c.Stderr = o.Stderr
 	default:
-		cmd.Stderr = os.Stderr
+		c.Stderr = app.Stderr
 	}
-	if o.NewSession {
-		setNewSession(cmd)
-	}
-	if strings.ContainsRune(argv[0], os.PathSeparator) || strings.ContainsRune(argv[0], '/') {
-		if _, err := os.Stat(argv[0]); err != nil {
-			panic(FromOSError(err, argv[0]))
+	proc, err := app.Runner.Start(ctx, c)
+	if err != nil {
+		if errors.Is(err, exec.ErrNotFound) {
+			panic(&PyErr{Type: "FileNotFoundError", Msg: fmt.Sprintf("[Errno 2] No such file or directory: %s", pyStrRepr(argv[0])), Cause: err})
 		}
-	} else if _, err := exec.LookPath(argv[0]); err != nil {
-		panic(&PyErr{Type: "FileNotFoundError", Msg: fmt.Sprintf("[Errno 2] No such file or directory: %s", pyStrRepr(argv[0])), Cause: err})
+		panic(FromOSError(err, argv[0]))
 	}
-	err := cmd.Run()
-	p := &Proc{Args: argv, Stdout: stdout.String(), Stderr: stderr.String()}
+	code, err := proc.Wait()
+	p := &Proc{Args: argv, Code: code, Stdout: stdout.String(), Stderr: stderr.String()}
 	if o.StderrToStdout && (o.Capture || o.CaptureStdout) {
 		p.Stderr = ""
 	}
-	if ctx.Err() == context.DeadlineExceeded {
+	if errors.Is(err, context.DeadlineExceeded) {
 		panic(&PyErr{Type: "TimeoutExpired", Cmd: argv, Output: p.Stdout, Stderr: p.Stderr,
 			Msg: fmt.Sprintf("Command '%s' timed out after %s seconds", PyRepr(argv), pyNum(o.Timeout))})
 	}
 	if err != nil {
-		var exitErr *exec.ExitError
-		if !errors.As(err, &exitErr) {
-			panic(FromOSError(err, argv[0]))
-		}
+		panic(FromOSError(err, argv[0]))
 	}
-	p.Code = exitCode(cmd.ProcessState)
 	if o.Check && p.Code != 0 {
 		panic(CalledProcessError(p))
 	}
@@ -209,11 +196,7 @@ func Gh(o RunOpts, args ...string) *Proc { return Run(GhArgv(args...), o) }
 
 // CLI is the argv to re-invoke this program for the selected project.
 func CLI(args ...string) []string {
-	exe, err := os.Executable()
-	if err != nil {
-		exe = os.Args[0]
-	}
-	return append([]string{exe, "--project", P.Name, "--config", P.ConfigFile, "--data-dir", P.Data}, args...)
+	return append([]string{app.Executable, "--project", P.Name, "--config", P.ConfigFile, "--data-dir", P.Data}, args...)
 }
 
 // ---- files ----
@@ -424,10 +407,10 @@ func AgentCoordStatus(runner func([]string, RunOpts) *Proc) *Map {
 // ---- time ----
 
 // Now is coord.now(): local "%Y-%m-%d %H:%M".
-func Now() string { return Strftime("%Y-%m-%d %H:%M", time.Now()) }
+func Now() string { return Strftime("%Y-%m-%d %H:%M", app.Clock.Now()) }
 
 // UnixNow is time.time().
-func UnixNow() float64 { return float64(time.Now().UnixNano()) / 1e9 }
+func UnixNow() float64 { return float64(app.Clock.Now().UnixNano()) / 1e9 }
 
 // FromUnix converts a time.time() value to local time.
 func FromUnix(ts float64) time.Time {
@@ -530,7 +513,7 @@ func Strftime(format string, t time.Time) string {
 }
 
 // UTCNowISO is time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()).
-func UTCNowISO() string { return Strftime("%Y-%m-%dT%H:%M:%SZ", time.Now().UTC()) }
+func UTCNowISO() string { return Strftime("%Y-%m-%dT%H:%M:%SZ", app.Clock.Now().UTC()) }
 
 // IsoFormat is datetime.isoformat() for an aware datetime (microseconds
 // omitted when zero; offset as +HH:MM).

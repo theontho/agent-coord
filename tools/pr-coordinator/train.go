@@ -12,7 +12,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"time"
 )
 
 const trainWaitingCapacity = "waiting-capacity"
@@ -39,7 +38,7 @@ var (
 
 func init() {
 	trainSh = trainShImpl
-	trainSleep = func(seconds float64) { time.Sleep(time.Duration(seconds * float64(time.Second))) }
+	trainSleep = sleepSeconds
 	trainTime = UnixNow
 	trainReview = landingReview
 	trainGh = Gh
@@ -124,7 +123,7 @@ func trainRows(v any) []any {
 	return l
 }
 
-func trainNow() string { return Strftime("%Y-%m-%d %H:%M", time.Now()) }
+func trainNow() string { return Strftime("%Y-%m-%d %H:%M", app.Clock.Now()) }
 
 func trainStatusImpl(n int, stage, note string) {
 	trainSh(trainCLI("pr", strconv.Itoa(n), stage, "--machine", "landing train", "--note", note), "", 0)
@@ -248,12 +247,12 @@ func trainRegister(pr int, wt, head string, o TrainRegisterOpts) {
 		if added {
 			trainSh(trainCLI("log", fmt.Sprintf("train #%d: %s: %s", pr, stage, o.WaitReason)), "", 0)
 		}
-		fmt.Printf("#%d handed to the landing train (%s); the train will mark it ready when admitted. You can stop now.\n", pr, stage)
+		fmt.Fprintf(app.Stdout, "#%d handed to the landing train (%s); the train will mark it ready when admitted. You can stop now.\n", pr, stage)
 	case added:
 		trainSh(trainCLI("log", fmt.Sprintf("#%d: registered %s with the landing train (%s)", pr, pyPrefix(head, 9), wt)), "", 0)
-		fmt.Printf("#%d handed to the landing train (%s); you can stop now.\n", pr, wt)
+		fmt.Fprintf(app.Stdout, "#%d handed to the landing train (%s); you can stop now.\n", pr, wt)
 	case o.Expected == "":
-		fmt.Printf("#%d already registered with the landing train at %s.\n", pr, pyPrefix(head, 9))
+		fmt.Fprintf(app.Stdout, "#%d already registered with the landing train at %s.\n", pr, pyPrefix(head, 9))
 	}
 }
 
@@ -425,7 +424,7 @@ func trainOnlyCancelled(n int) bool {
 	return false
 }
 
-func trainUTCStamp() string { return Strftime("%Y-%m-%dT%H:%M:%SZ", time.Now().UTC()) }
+func trainUTCStamp() string { return Strftime("%Y-%m-%dT%H:%M:%SZ", app.Clock.Now().UTC()) }
 
 // trainWaitMergedOrRemoved returns true once merged, false when parked; it
 // also returns false (Python None) when the entry is withdrawn.
@@ -1282,11 +1281,11 @@ func trainMain(args []string) int {
 			}
 			return out
 		}, []any{})
-		fmt.Printf("#%d removed from the landing train\n", pr)
+		fmt.Fprintf(app.Stdout, "#%d removed from the landing train\n", pr)
 	case "list":
 		if rows := trainLockedJSON(trainPath(), nil, []any{}); Truthy(rows) {
 			for _, e := range trainRows(rows) {
-				fmt.Println(PyRepr(e))
+				fmt.Fprintln(app.Stdout, PyRepr(e))
 			}
 		}
 	default:
@@ -1323,7 +1322,7 @@ func trainRun() {
 					defer func() {
 						if rec := recover(); rec != nil {
 							err := asPyErr(rec)
-							fmt.Fprintf(os.Stderr, "Exception in thread (land_safely):\nTraceback (most recent call last):\n%s\n%s: %s\n", debug.Stack(), err.Type, err.Msg)
+							fmt.Fprintf(app.Stderr, "Exception in thread (land_safely):\nTraceback (most recent call last):\n%s\n%s: %s\n", debug.Stack(), err.Type, err.Msg)
 						}
 					}()
 					trainLandSafely(e, 3, 120)

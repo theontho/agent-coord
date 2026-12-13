@@ -137,7 +137,7 @@ func newAgentsEnv(t *testing.T) *agentsEnv {
 		panic(&PyErr{Type: "AssertionError", Msg: "unmocked SSH call"})
 	})
 	Patch(t, &remoteAgentsStdinIsTTY, func() bool { return false })
-	Patch[io.Reader](t, &remoteAgentsStdin, agentsNoRead{t})
+	patchStdin(t, agentsNoRead{t})
 	e.prompt = filepath.Join(root, "prompt.md")
 	if err := os.WriteFile(e.prompt, []byte("\ufeffFix \"it\" & $(rm) %PATH% — café\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -167,27 +167,14 @@ type agentsKill struct {
 // agentsCaptureStdout runs fn with os.Stdout redirected.
 func agentsCaptureStdout(t *testing.T, fn func()) string {
 	t.Helper()
-	r, w, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	old, oldErr := os.Stdout, os.Stderr
-	devnull, _ := os.Open(os.DevNull)
-	os.Stdout, os.Stderr = w, devnull
-	done := make(chan string)
-	go func() {
-		b, _ := io.ReadAll(r)
-		done <- string(b)
-	}()
-	defer func() {
-		os.Stdout, os.Stderr = old, oldErr
-		w.Close()
-		devnull.Close()
-	}()
+	var out bytes.Buffer
+	a := *app
+	a.Stdout, a.Stderr = &out, io.Discard
+	saved := app
+	app = &a
+	defer func() { app = saved }()
 	fn()
-	os.Stdout, os.Stderr = old, oldErr
-	w.Close()
-	return <-done
+	return out.String()
 }
 
 // run is run_main: it returns the exit code, stdout, the transport, the
@@ -740,7 +727,7 @@ func TestTransportAppendsOnlyTheFirstStdinLineForPassthrough(t *testing.T) {
 		return &Proc{Args: argv}
 	})
 	stdin := bytes.NewBufferString("tok3n_value\nextra\n")
-	Patch[io.Reader](t, &remoteAgentsStdin, stdin)
+	patchStdin(t, stdin)
 	remoteAgentsWindowsTransportImpl("winenv", "HEADER", true, 60)
 	remoteAgentsWindowsTransportImpl("winenv", "HEADER", false, 60)
 	if runs[0].data != "HEADER\ntok3n_value\n" || runs[1].data != "HEADER\n" {
@@ -859,18 +846,28 @@ checkout = "~/src/project"
 remote_agents = true
 `)
 	calls := filepath.Join(c.Root, "ssh-calls")
-	c.WriteExecutable(filepath.Join(c.Root, "ssh"), `#!/bin/sh
-dir="$(dirname "$0")/ssh-calls"
-mkdir -p "$dir"
-n=$(ls "$dir" | grep -c '^argv' || true)
-n=$((n + 1))
-printf '%s\n' "$@" > "$dir/argv.$n"
-cat > "$dir/stdin.$n"
-if [ -f "$dir/reply.$n" ]; then cat "$dir/reply.$n"; else cat "$dir/reply"; fi
-if [ -f "$dir/stderr" ]; then cat "$dir/stderr" >&2; fi
-exit 1
-`)
-	c.SetEnv("PATH", c.Root+string(os.PathListSeparator)+c.Getenv("PATH"))
+	// ssh records its argv and stdin and answers from reply files.
+	c.Handle("ssh", func(inv *Invocation) int {
+		os.MkdirAll(calls, 0o755)
+		entries, _ := os.ReadDir(calls)
+		n := 1
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), "argv") {
+				n++
+			}
+		}
+		os.WriteFile(filepath.Join(calls, fmt.Sprintf("argv.%d", n)), []byte(strings.Join(inv.Args[1:], "\n")+"\n"), 0o644)
+		os.WriteFile(filepath.Join(calls, fmt.Sprintf("stdin.%d", n)), []byte(inv.Input()), 0o644)
+		reply, err := os.ReadFile(filepath.Join(calls, fmt.Sprintf("reply.%d", n)))
+		if err != nil {
+			reply, _ = os.ReadFile(filepath.Join(calls, "reply"))
+		}
+		inv.Stdout.Write(reply)
+		if stderr, err := os.ReadFile(filepath.Join(calls, "stderr")); err == nil {
+			inv.Stderr.Write(stderr)
+		}
+		return 1
+	})
 	reply := func(name, text string) { c.WriteFile(filepath.Join(calls, name), text) }
 	reset := func() {
 		os.RemoveAll(calls)

@@ -82,7 +82,7 @@ func TestAzureBudgetFailedRefreshKeepsCacheAndDefaultIsOffline(t *testing.T) {
 	c := NewFixture(t)
 	c.AppendConfig(readAzureConfig)
 	os.MkdirAll(c.Data, 0o755)
-	now := time.Now().UTC()
+	now := c.Clock.Now().UTC()
 	cache := c.DataPath("azure-budget.json")
 	original := JSONCompact(NewMap(
 		"subscription", "00000000-0000-0000-0000-000000000001",
@@ -92,21 +92,20 @@ func TestAzureBudgetFailedRefreshKeepsCacheAndDefaultIsOffline(t *testing.T) {
 		"fetched_at", IsoFormat(now),
 	))
 	c.WriteFile(cache, original)
-	marker := filepath.Join(c.Root, "azure-called")
-	c.WriteExecutable(filepath.Join(c.Root, "az"), "#!/bin/sh\ntouch azure-called\nexit 1\n")
-	c.SetEnv("PATH", c.Root+string(os.PathListSeparator)+c.Getenv("PATH"))
+	c.Handle("az", Reply("", 1))
+	azCalled := func() bool { return len(c.Runner.CallsTo("az")) > 0 }
 	value := Must(c.Command("azure-budget", "--json").Stdout).(*Map)
 	if !PyEqual(value.Get("remaining_usd"), 100) {
 		t.Fatal(JSONCompact(value))
 	}
-	if Exists(marker) {
+	if azCalled() {
 		t.Fatal("az was called without --refresh")
 	}
 	failed := c.Try("azure-budget", "--refresh")
 	if failed.Code != 1 {
 		t.Fatalf("%+v", failed)
 	}
-	if !Exists(marker) {
+	if !azCalled() {
 		t.Fatal("az was not called")
 	}
 	if c.ReadFile(cache) != original {

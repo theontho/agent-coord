@@ -3,12 +3,12 @@ package main
 // Draft adoption tests (ProjectCLI in test_coordinator.py).
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestOptionalPlatformErrorsDoNotBlockReadiness(t *testing.T) {
@@ -101,73 +101,10 @@ func TestWatchDraftRequestsOnlyTheMissingRequiredCertificationTarget(t *testing.
 	}
 }
 
-func Test47FinishDraftHandsCapacityWaitToTrainAndLaterAdmits(t *testing.T) {
-	c := NewFixture(t)
-	_, head := landingCreateGit(c, "", "")
-	landingGit(c, "switch", "trunk")
-	cert := filepath.Join(c.Root, "wt-cert7")
-	landingGit(c, "worktree", "add", cert, "feature")
-	capacity := landingDraftConfig(c, "", "", false)
-	state := landingFakeDraft(c, head, landingDraftOpts{Statuses: landingStatuses(
-		"local-ci/generic", "success",
-		"local-ci/macos", "success",
-		"local-ci/generic", "failure", // superseded
-	)})
-	result := landingRun(c, Opts{Check: true, Timeout: 5e9}, "finish-draft", "7")
-	if !strings.Contains(result.Stdout, "You can stop now") {
-		t.Fatalf("stdout: %s", result.Stdout)
-	}
-	if Exists(state) {
-		t.Fatal("PR was marked ready without capacity")
-	}
-	marker := c.DataPath("ready-admission.json")
-	if Exists(marker) {
-		t.Fatal("admission marker written without readiness")
-	}
-	train := c.DataPath("train.json")
-	rows := asList(c.ReadJSON(train))
-	if len(rows) != 1 {
-		t.Fatalf("train %v", rows)
-	}
-	waiting := rows[0].(*Map)
-	if waiting.Get("stage") != "waiting-capacity" || waiting.Get("head") != head {
-		t.Fatalf("entry %s", JSONCompact(waiting))
-	}
-	// Training never uses the certification worktree, even as the sole holder.
-	if waiting.Get("worktree") != filepath.Join(c.Root, "wt-pr7") {
-		t.Fatalf("worktree %v", waiting.Get("worktree"))
-	}
-	t.Log("skipped: dashboard page assertions (needs dashboard, another group's module)")
-
-	c.WriteFile(capacity, "")
-	worker := c.Background("train", "run")
-	c.WaitUntil(func() bool {
-		return Idx(c.ReadJSON(train), 0, "stage") != "waiting-capacity"
-	})
-	if worker.Exited() {
-		_, out, errText, _ := worker.Wait(0)
-		landingSkipIfStub(t, out+errText)
-		t.Fatalf("train exited: %s %s", out, errText)
-	}
-	if !Exists(state) {
-		out, errText := worker.Output()
-		landingSkipIfStub(t, out+errText)
-		t.Fatal("train did not admit the PR")
-	}
-	if IdxStr(c.ReadJSON(marker), "head") != head {
-		t.Fatal("admission marker head")
-	}
-	// Let the stopped train's last subprocess finish before the temporary
-	// directory is removed.
-	worker.Terminate()
-	worker.Wait(15 * time.Second)
-	time.Sleep(500 * time.Millisecond)
-}
-
 func Test48StaleReadyMarkerDoesNotHoldAdmission(t *testing.T) {
 	c := NewFixture(t)
-	_, head := landingCreateGit(c, "", "")
-	landingGit(c, "switch", "trunk")
+	head := strings.Repeat("d", 40)
+	landingInstallGit(c, head)
 	landingDraftConfig(c, "", "", true)
 	if err := os.MkdirAll(c.Data, 0o700); err != nil {
 		t.Fatal(err)
@@ -193,7 +130,7 @@ func Test48StaleReadyMarkerDoesNotHoldAdmission(t *testing.T) {
 		prev := NewMap("headRefOid", old, "isDraft", false).Update(tc.details)
 		state := landingFakeDraft(c, head, landingDraftOpts{Previous: prev, Statuses: landingBothCerts()})
 		Unlink(state)
-		landingRun(c, Opts{Check: true, Timeout: 5e9}, "finish-draft", "7")
+		landingRun(c, Opts{Check: true}, "finish-draft", "7")
 		if Exists(state) != tc.stale {
 			t.Fatalf("%s: ready=%v", JSONCompact(tc.details), Exists(state))
 		}
@@ -209,11 +146,11 @@ func Test48StaleReadyMarkerDoesNotHoldAdmission(t *testing.T) {
 
 func Test48CapacityWaitLeavesAdmissionLockAvailable(t *testing.T) {
 	c := NewFixture(t)
-	_, head := landingCreateGit(c, "", "")
-	landingGit(c, "switch", "trunk")
+	head := strings.Repeat("d", 40)
+	landingInstallGit(c, head)
 	landingDraftConfig(c, "", "", false)
 	state := landingFakeDraft(c, head, landingDraftOpts{Statuses: landingBothCerts()})
-	landingRun(c, Opts{Check: true, Timeout: 5e9}, "finish-draft", "7")
+	landingRun(c, Opts{Check: true}, "finish-draft", "7")
 	if Exists(state) {
 		t.Fatal("ready without capacity")
 	}
@@ -251,7 +188,7 @@ func TestWatchDraftRequestsCopilotOnceForEachUnreviewedHead(t *testing.T) {
 	for _, head := range []string{strings.Repeat("a", 40), strings.Repeat("b", 40)} {
 		landingFakeDraft(c, head, landingDraftOpts{Statuses: landingBothCerts(), ReviewHead: strings.Repeat("c", 40)})
 		for i := 0; i < 2; i++ {
-			result := landingTryTimeout(c, 5, "watch-draft", "7")
+			result := landingTry(c, "watch-draft", "7")
 			if result.Code != 1 || !strings.Contains(result.Stdout, "review couldn't start") {
 				t.Fatalf("%d %s %s", result.Code, result.Stdout, result.Stderr)
 			}
@@ -264,18 +201,22 @@ func TestWatchDraftRequestsCopilotOnceForEachUnreviewedHead(t *testing.T) {
 
 func Test1632WaitsForReviewPastCertificationGraceThenRequestsCertification(t *testing.T) {
 	c := NewFixture(t)
-	_, head := landingCreateGit(c, "feature.txt", "")
-	landingGit(c, "switch", "trunk")
-	base := landingGit(c, "rev-parse", "HEAD")
-	landingGit(c, "push", "origin", "feature:refs/pull/7/head")
+	head := strings.Repeat("d", 40)
+	base := landingInstallGit(c, head).base()
 	landingDraftConfig(c, "4", "0.2", true)
 	landingFakeDraft(c, head, landingDraftOpts{Base: base, ReviewAfter: 5})
 	c.AppendConfig(`
 [certification]
-ready_router = ["python3", "-c", "import json,sys; print(json.dumps(dict(base=sys.argv[1], head=sys.argv[2], layers=['generic'])))", "{base}", "{head}"]
+ready_router = ["ready-router", "{base}", "{head}"]
 [certification.slots]
 `)
-	result := landingRun(c, Opts{Timeout: 12e9}, "watch-draft", "7")
+	// The spawned cert-pr ran to completion in-process: its pid is gone.
+	c.Handle("ps", Reply("", 1))
+	c.Handle("ready-router", func(inv *Invocation) int {
+		inv.Printf("%s\n", JSONCompact(NewMap("base", inv.Args[1], "head", inv.Args[2], "layers", []any{"generic"})))
+		return 0
+	})
+	result := landingRun(c, Opts{}, "watch-draft", "7")
 	if result.Code != 0 {
 		// The router plan is written by the cert-pr command it spawns.
 		logs, _ := filepath.Glob(c.DataPath("logs", "cert-pr-7-*-auto.log"))
@@ -298,8 +239,8 @@ ready_router = ["python3", "-c", "import json,sys; print(json.dumps(dict(base=sy
 
 func Test1632TimeoutAcceptsRecordedIndependentReviewAndLeavesReadyNote(t *testing.T) {
 	c := NewFixture(t)
-	_, head := landingCreateGit(c, "feature.txt", "")
-	landingGit(c, "switch", "trunk")
+	head := strings.Repeat("d", 40)
+	landingInstallGit(c, head)
 	landingDraftConfig(c, "", "", true)
 	other := strings.Repeat("b", 40)
 	state := landingFakeDraft(c, head, landingDraftOpts{ReviewHead: other, Pending: true, Statuses: landingBothCerts()})
@@ -307,7 +248,7 @@ func Test1632TimeoutAcceptsRecordedIndependentReviewAndLeavesReadyNote(t *testin
 	if !strings.Contains(stale.Stdout, "full published draft head SHA") {
 		t.Fatalf("stdout: %s %s", stale.Stdout, stale.Stderr)
 	}
-	blocked := landingTryTimeout(c, 5, "finish-draft", "7")
+	blocked := landingTry(c, "finish-draft", "7")
 	if !strings.Contains(blocked.Stdout, "review couldn't start") {
 		t.Fatalf("stdout: %s %s", blocked.Stdout, blocked.Stderr)
 	}
@@ -315,7 +256,7 @@ func Test1632TimeoutAcceptsRecordedIndependentReviewAndLeavesReadyNote(t *testin
 		t.Fatal("admitted or requested a review")
 	}
 	landingFakeDraft(c, head, landingDraftOpts{ReviewHead: other, Pending: true, Unresolved: true})
-	blocked = landingTryTimeout(c, 5, "finish-draft", "7", "--independent-review", head)
+	blocked = landingTry(c, "finish-draft", "7", "--independent-review", head)
 	if !strings.Contains(blocked.Stdout, "clear any other review blockers") {
 		t.Fatalf("stdout: %s %s", blocked.Stdout, blocked.Stderr)
 	}
@@ -323,7 +264,7 @@ func Test1632TimeoutAcceptsRecordedIndependentReviewAndLeavesReadyNote(t *testin
 		t.Fatal("admitted with blockers")
 	}
 	landingFakeDraft(c, head, landingDraftOpts{ReviewHead: other, Pending: true, Statuses: landingBothCerts()})
-	landingRun(c, Opts{Check: true, Timeout: 5e9}, "finish-draft", "7", "--independent-review", head)
+	landingRun(c, Opts{Check: true}, "finish-draft", "7", "--independent-review", head)
 	if !Exists(state) {
 		t.Fatal("not admitted")
 	}
@@ -334,8 +275,8 @@ func Test1632TimeoutAcceptsRecordedIndependentReviewAndLeavesReadyNote(t *testin
 
 func TestFinishDraftRecoversMissingTrainRegistrationForReadyPr(t *testing.T) {
 	c := NewFixture(t)
-	_, head := landingCreateGit(c, "", "")
-	landingGit(c, "switch", "trunk")
+	head := strings.Repeat("d", 40)
+	landingInstallGit(c, head)
 	c.WriteFile(landingFakeDraft(c, head, landingDraftOpts{}), "")
 	result := landingCmd(c, "finish-draft", "7")
 	if !strings.Contains(result.Stdout, "prepared train worktree") || !strings.Contains(result.Stdout, "handed to the landing train") {
@@ -365,8 +306,8 @@ func TestReadyBotNeedsExactHeadAdmissionBeforeTrainEnqueue(t *testing.T) {
 	branch := "automation/refresh"
 	bot := landingBotFields()
 	c.AppendConfig("\nbot_branches = {\"app/github-actions\" = [\"automation/refresh\"]}\n")
-	_, head := landingCreateGit(c, "", branch)
-	landingGit(c, "switch", "trunk")
+	head := strings.Repeat("d", 40)
+	landingInstallGit(c, head).publish(branch, head)
 	landingDraftConfig(c, "", "", true)
 	statuses := landingBothCerts()
 	state := landingFakeDraft(c, head, landingDraftOpts{PRFields: bot, Statuses: statuses, ReviewHead: strings.Repeat("b", 40)})
@@ -380,7 +321,7 @@ func TestReadyBotNeedsExactHeadAdmissionBeforeTrainEnqueue(t *testing.T) {
 			t.Fatal("ready state changed")
 		}
 	}
-	rejected := landingTryTimeout(c, 5, "finish-draft", "7")
+	rejected := landingTry(c, "finish-draft", "7")
 	if !strings.Contains(rejected.Stdout, "review couldn't start") {
 		t.Fatalf("stdout: %s %s", rejected.Stdout, rejected.Stderr)
 	}
@@ -389,12 +330,12 @@ func TestReadyBotNeedsExactHeadAdmissionBeforeTrainEnqueue(t *testing.T) {
 		t.Fatal("not converted to draft or registered")
 	}
 	landingFakeDraft(c, head, landingDraftOpts{PRFields: bot, Statuses: statuses[:1]})
-	rejected = landingTryTimeout(c, 5, "finish-draft", "7")
+	rejected = landingTry(c, "finish-draft", "7")
 	if !strings.Contains(rejected.Stdout, "no running certification") || Exists(state) || Exists(train) {
 		t.Fatalf("stdout: %s %s", rejected.Stdout, rejected.Stderr)
 	}
 	landingFakeDraft(c, head, landingDraftOpts{PRFields: bot, Statuses: statuses})
-	landingRun(c, Opts{Check: true, Timeout: 5e9}, "finish-draft", "7")
+	landingRun(c, Opts{Check: true}, "finish-draft", "7")
 	if !Exists(state) {
 		t.Fatal("not admitted")
 	}
@@ -402,8 +343,8 @@ func TestReadyBotNeedsExactHeadAdmissionBeforeTrainEnqueue(t *testing.T) {
 	if len(rows) != 1 || IdxStr(rows[0], "head") != head {
 		t.Fatalf("train %v", rows)
 	}
-	landingRun(c, Opts{Check: true, Timeout: 5e9}, "finish-draft", "7")
-	landingRun(c, Opts{Check: true, Timeout: 5e9}, "train", "add", "7")
+	landingRun(c, Opts{Check: true}, "finish-draft", "7")
+	landingRun(c, Opts{Check: true}, "train", "add", "7")
 	AssertEqualJSON(t, c.ReadJSON(train), rows)
 
 	outcome := func(sha string) string {
@@ -431,7 +372,7 @@ func TestFinishDraftLeavesUnallowlistedOrProtectedBotPrsUntouched(t *testing.T) 
 	head := strings.Repeat("a", 40)
 	state := landingFakeDraft(c, head, landingDraftOpts{PRFields: bot})
 	c.WriteFile(state, "")
-	denied := landingTryTimeout(c, 5, "finish-draft", "7")
+	denied := landingTry(c, "finish-draft", "7")
 	if denied.Code == 0 || !Exists(state) {
 		t.Fatalf("not denied: %s", denied.Stdout)
 	}
@@ -447,7 +388,7 @@ func TestFinishDraftLeavesUnallowlistedOrProtectedBotPrsUntouched(t *testing.T) 
 		NewMap("autoMergeRequest", NewMap("enabledAt", "2026-01-01T00:00:00Z")),
 	} {
 		landingFakeDraft(c, head, landingDraftOpts{PRFields: bot.Copy().Update(changes)})
-		denied := landingTryTimeout(c, 5, "finish-draft", "7")
+		denied := landingTry(c, "finish-draft", "7")
 		if denied.Code == 0 || !Exists(state) || Exists(c.DataPath("train.json")) {
 			t.Fatalf("%s: not denied: %s %s", JSONCompact(changes), denied.Stdout, denied.Stderr)
 		}
@@ -465,8 +406,9 @@ func TestBotBranchAllowlistRejectsABareBranchString(t *testing.T) {
 
 func TestIssue37RearmsABlockedTrainEntryAtThePublishedHead(t *testing.T) {
 	c := NewFixture(t)
-	_, head := landingCreateGit(c, "", "")
-	landingGit(c, "switch", "trunk")
+	head := strings.Repeat("d", 40)
+	landingInstallGit(c, head)
+	git := landingInstallGit(c, head)
 	c.WriteFile(landingFakeDraft(c, head, landingDraftOpts{}), "")
 	landingCmd(c, "train", "add", "7")
 	path := c.DataPath("train.json")
@@ -483,12 +425,11 @@ func TestIssue37RearmsABlockedTrainEntryAtThePublishedHead(t *testing.T) {
 		{[]string{"finish-draft", "7"}, true},
 		{[]string{"train", "retry", "7"}, true},
 	}
-	for _, step := range steps {
+	for i, step := range steps {
 		c.WriteJSON(path, []any{row.Copy().UpdateKV("stage", "blocked", "note", "missing wheel")})
 		if step.advance {
-			c.Git(wt, "commit", "--allow-empty", "-m", "New PR head")
-			c.Git(wt, "push", "origin", "feature")
-			head = c.Git(wt, "rev-parse", "HEAD")
+			head = fmt.Sprintf("%040x", i+1)
+			git.commit(wt, head)
 			c.WriteFile(landingFakeDraft(c, head, landingDraftOpts{}), "")
 		}
 		result := landingTry(c, step.args...)

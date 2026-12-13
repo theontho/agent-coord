@@ -154,7 +154,7 @@ func worktreesPrepare(pr int, info *Map, kind string) string {
 		switch {
 		case !registered:
 			worktreesAdd(wt, branch, remoteRef, len(others) > 0)
-			fmt.Printf("PR #%d: prepared %s worktree %s at %s\n", pr, kind, wt, sha[:min(9, len(sha))])
+			fmt.Fprintf(app.Stdout, "PR #%d: prepared %s worktree %s at %s\n", pr, kind, wt, sha[:min(9, len(sha))])
 		case ref == nil || *ref != branchRef:
 			panic(ValueError(fmt.Sprintf("certification worktree is not on %s: %s", branch, wt)))
 		default:
@@ -180,7 +180,7 @@ func worktreesPrepare(pr int, info *Map, kind string) string {
 		} else {
 			wt = P.Worktree(pr, kind)
 			worktreesAdd(wt, branch, remoteRef, sharedCert)
-			fmt.Printf("PR #%d: prepared %s worktree %s at %s\n", pr, kind, wt, sha[:min(9, len(sha))])
+			fmt.Fprintf(app.Stdout, "PR #%d: prepared %s worktree %s at %s\n", pr, kind, wt, sha[:min(9, len(sha))])
 		}
 	}
 	if wt == P.Checkout || worktreesGit(wt, "status", "--porcelain") != "" {

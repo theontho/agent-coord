@@ -1,17 +1,13 @@
 package main
 
-// Dashboard tests: the two ProjectCLI dashboard tests of test_coordinator.py,
-// and an HTTP test that serves a populated data directory and records every
-// response so ./parity.sh compares the pages of both implementations (and,
-// when the Python reference is present, compares them directly).
+// Dashboard tests: rendering, review-round events, and the HTTP handler
+// serving a populated and an empty data directory.
 
 import (
-	"bufio"
-	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -19,29 +15,9 @@ import (
 	"time"
 )
 
-// agentsPorted reports whether a cross-group dependency is implemented
-// (its temporary stub raises RuntimeError("not ported")).
-func agentsPorted(probe func()) bool {
-	err := Try(probe, "Exception")
-	return err == nil || err.Msg != "not ported"
-}
-
-// agentsRequireDashboardDeps skips when the main page's dependencies are
-// still stubs.
-func agentsRequireDashboardDeps(t *testing.T) {
-	t.Helper()
-	if !agentsPorted(func() { azureBudgetStatus(P, time.Time{}) }) {
-		t.Skip("needs azure_budget")
-	}
-	if !agentsPorted(func() { lifecycleModelStamp("2026-01-01T00:00:00Z") }) {
-		t.Skip("needs lifecycle_model")
-	}
-}
-
 func TestDashboardKeepsQuestionLineBreaks(t *testing.T) {
 	root := t.TempDir()
 	WithProject(t, DefaultConfig(filepath.Join(root, "checkout"), root), filepath.Join(root, "state"))
-	agentsRequireDashboardDeps(t)
 	Save(dashboardQuestions(), Must(`[
 		{"id": 1, "question": "Intro\n- #1 <go>\n- #2 hold", "default": "hold",
 		 "asked": "2026-11-24T10:00:00Z", "blocks": "<release>"},
@@ -68,10 +44,6 @@ func TestDashboardKeepsQuestionLineBreaks(t *testing.T) {
 }
 
 func TestReviewRoundsIgnoreDuplicateHeadsAndEscalateOnce(t *testing.T) {
-	if !agentsPorted(func() { lifecycleModelReviewRounds(nil, regexp.MustCompile("x")) }) ||
-		!agentsPorted(func() { lifecycleModelWeeklyReviews(nil, 0) }) {
-		t.Skip("needs lifecycle_model (review_rounds, weekly_reviews)")
-	}
 	c := NewFixture(t)
 	review := func(head, login, state string) *Map {
 		var submitted any = "2026-11-24T10:00:00Z"
@@ -91,7 +63,7 @@ func TestReviewRoundsIgnoreDuplicateHeadsAndEscalateOnce(t *testing.T) {
 	}
 	pattern := regexp.MustCompile(`^(?:copilot-pull-request-reviewer\[bot\])$`)
 	os.MkdirAll(c.Data, 0o755)
-	c.FakeGh("")
+	c.Handle("gh", Reply("", 0))
 	collect := func(closed bool) []any {
 		count := lifecycleModelReviewRounds(timeline, pattern)
 		rows := []any{NewMap("pr", 26, "rounds", count, "merged", nil)}
@@ -225,61 +197,31 @@ runner_limit = 4
  "supervisor": {"last_heartbeat": "hb"}, "legacy_seen": []}`)
 }
 
-type agentsServer struct {
-	url  string
-	cmd  *exec.Cmd
-	done chan struct{}
-}
+type agentsServer struct{ url string }
 
-// agentsStartDashboard starts `dashboard --port 0` with the given argv
-// prefix and returns its base URL from the "Dashboard: URL" line.
-func agentsStartDashboard(c *Fixture, prefix []string, extra ...string) *agentsServer {
+// agentsStartDashboard serves the dashboard of the fixture's project
+// in-process (as `dashboard` with extra flags would) and returns its URL.
+func agentsStartDashboard(c *Fixture, extra ...string) *agentsServer {
 	t := c.T
 	t.Helper()
-	argv := append(append([]string{}, prefix...), "--project", c.Project, "--config", c.Config, "--data-dir", c.Data,
-		"dashboard", "--port", "0")
-	argv = append(argv, extra...)
-	cmd := exec.Command(argv[0], argv[1:]...)
-	cmd.Dir, cmd.Env = c.Root, c.Env
-	stdout, err := cmd.StdoutPipe()
+	p, err := NewProject(c.Project, ProjectOpts{ConfigFile: c.Config, DataDir: c.Data, ReadConfig: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd.Stderr = os.Stderr
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	s := &agentsServer{cmd: cmd, done: make(chan struct{})}
-	lines := make(chan string, 1)
-	go func() {
-		line, _ := bufio.NewReader(stdout).ReadString('\n')
-		lines <- line
-		io.Copy(io.Discard, stdout)
-	}()
-	go func() { cmd.Wait(); close(s.done) }()
-	t.Cleanup(func() {
-		cmd.Process.Signal(sigTERM)
-		select {
-		case <-s.done:
-		case <-time.After(10 * time.Second):
-			cmd.Process.Kill()
+	p.Prepare()
+	Patch(t, &P, p)
+	Patch(t, &app, &App{Stdin: strings.NewReader(""), Stdout: io.Discard, Stderr: io.Discard,
+		Environ: c.Env, Runner: c.Runner, Clock: c.Clock, Executable: "pr-coord"})
+	readOnly := !Truthy(p.Get("dashboard", "allow_answers", false))
+	for _, arg := range extra {
+		if arg == "--read-only" {
+			readOnly = true
 		}
-	})
-	select {
-	case line := <-lines:
-		url, ok := strings.CutPrefix(strings.TrimSpace(line), "Dashboard: ")
-		if !ok {
-			t.Fatalf("unexpected first line %q", line)
-		}
-		s.url = url
-	case <-s.done:
-		t.Fatal("dashboard exited before serving")
-	case <-time.After(120 * time.Second):
-		// Python's HTTPServer.server_bind resolves the bind address with
-		// socket.getfqdn, which can take tens of seconds on macOS CI.
-		t.Fatal("dashboard did not start")
 	}
-	return s
+	Patch(t, &dashboardReadOnly, readOnly)
+	server := httptest.NewServer(dashboardHandler{})
+	t.Cleanup(server.Close)
+	return &agentsServer{url: server.URL}
 }
 
 type agentsResponse struct {
@@ -329,22 +271,14 @@ func agentsNormalizePage(body string) string {
 	return agentsAgeRe.ReplaceAllString(body, "Open <AGE>")
 }
 
-// record writes the response into the parity transcript.
-func (r agentsResponse) record(c *Fixture, method, path string) {
-	text := fmt.Sprintf("content-type: %s\nlocation: %s\n%s", r.ctype, r.location, agentsNormalizePage(r.body))
-	c.transcript([]string{"HTTP", method, path}, Result{Code: r.status, Stdout: text})
-}
-
 func TestDashboardServesPagesFromSnapshots(t *testing.T) {
 	c := NewFixture(t)
 	agentsDashboardData(c)
 	root := t.TempDir()
 	WithProject(t, DefaultConfig(filepath.Join(root, "checkout"), root), "")
-	agentsRequireDashboardDeps(t)
-	server := agentsStartDashboard(c, implArgv(t))
+	server := agentsStartDashboard(c)
 	get := func(path string) agentsResponse {
 		r := server.do(t, "GET", path, "", -1)
-		r.record(c, "GET", path)
 		return r
 	}
 	page := get("/")
@@ -381,27 +315,13 @@ func TestDashboardServesPagesFromSnapshots(t *testing.T) {
 			t.Fatalf("%s: %+v", path, r)
 		}
 	}
-	for _, route := range []struct {
-		path  string
-		probe func()
-	}{
-		{"/lifecycle", func() { lifecyclePagePage() }},
-		{"/tests", func() { testsPagePage() }},
-		{"/efficiency", func() { efficiencyReportDashboardPage(P.Data) }},
-	} {
-		if agentsPorted(route.probe) {
-			if r := get(route.path); r.status != 200 {
-				t.Errorf("%s: %d", route.path, r.status)
-			}
+	for _, path := range []string{"/lifecycle", "/tests", "/efficiency"} {
+		if r := get(path); r.status != 200 {
+			t.Errorf("%s: %d", path, r.status)
 		}
 	}
 	if r := server.do(t, "PUT", "/", "", -1); r.status != 501 || !strings.Contains(r.body, "Unsupported method ('PUT')") {
 		t.Fatalf("%+v", r)
-	} else {
-		// The error page's markup varies across Python versions (3.12 vs 3.14+);
-		// record only the status line and content type.
-		r.body = ""
-		r.record(c, "PUT", "/")
 	}
 
 	m := agentsTokenRe.FindStringSubmatch(page.body)
@@ -411,7 +331,6 @@ func TestDashboardServesPagesFromSnapshots(t *testing.T) {
 	token := m[1]
 	post := func(body string, length int) agentsResponse {
 		r := server.do(t, "POST", "/answer", body, length)
-		r.record(c, "POST", "/answer")
 		return r
 	}
 	for _, tc := range []struct {
@@ -453,7 +372,7 @@ func TestDashboardServesPagesFromSnapshots(t *testing.T) {
 		t.Fatal("answer not shown")
 	}
 
-	readOnly := agentsStartDashboard(c, implArgv(t), "--read-only")
+	readOnly := agentsStartDashboard(c, "--read-only")
 	if r := readOnly.do(t, "POST", "/answer", "id=4&answer=x&token="+token, -1); r.status != 404 {
 		t.Fatalf("%+v", r)
 	}
@@ -462,26 +381,13 @@ func TestDashboardServesPagesFromSnapshots(t *testing.T) {
 	}
 }
 
-func agentsDiff(t *testing.T, path, want, got string) {
-	t.Helper()
-	i := 0
-	for i < len(want) && i < len(got) && want[i] == got[i] {
-		i++
-	}
-	lo := max(0, i-200)
-	t.Errorf("%s differs from Python at byte %d:\npython: %q\ngo:     %q", path, i,
-		want[lo:min(len(want), i+200)], got[lo:min(len(got), i+200)])
-}
-
 func TestDashboardServesAnEmptyDataDirectory(t *testing.T) {
 	c := NewFixture(t)
 	root := t.TempDir()
 	WithProject(t, DefaultConfig(filepath.Join(root, "checkout"), root), "")
-	agentsRequireDashboardDeps(t)
 	os.MkdirAll(c.Data, 0o700)
-	server := agentsStartDashboard(c, implArgv(t))
+	server := agentsStartDashboard(c)
 	page := server.do(t, "GET", "/", "", -1)
-	page.record(c, "GET", "/")
 	for _, want := range []string{"<p>No graph yet.</p>", "<p>No runner data yet.</p>", "<p>No open questions.</p>",
 		"<p>No certification running.</p>", "Last supervisor heartbeat: never · Owner-resume incidents: 0"} {
 		if !strings.Contains(page.body, want) {
@@ -489,7 +395,6 @@ func TestDashboardServesAnEmptyDataDirectory(t *testing.T) {
 		}
 	}
 	state := server.do(t, "GET", "/state.json", "", -1)
-	state.record(c, "GET", "/state.json")
 	if state.body != `{"state": {}, "questions": []}` {
 		t.Fatal(state.body)
 	}

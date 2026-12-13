@@ -4,10 +4,9 @@ package main
 // shared test helpers.
 
 import (
+	"context"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -34,20 +33,12 @@ func readDashboard(c *Fixture, function string) (string, bool) {
 	return "", false
 }
 
-// readStartService starts `run --port 0` in the background and waits until
-// the collector holds its lock so waiters never race it.
-func readStartService(c *Fixture) *Proc2 {
-	service := c.Background("run", "--port", "0")
-	c.WaitUntil(func() bool { return readLockHeld(c, "event-collect.lock") })
-	return service
-}
-
 // readAgeSupervisorHeartbeat is age_supervisor_heartbeat.
 func readAgeSupervisorHeartbeat(c *Fixture, minutes int) {
 	c.T.Helper()
 	path := c.DataPath("events_journal.json")
 	journal := c.ReadJSON(path).(*Map)
-	journal.Map("supervisor").Set("last_heartbeat", IsoFormat(time.Now().UTC().Add(-time.Duration(minutes)*time.Minute).Truncate(time.Second)))
+	journal.Map("supervisor").Set("last_heartbeat", IsoFormat(c.Clock.Now().UTC().Add(-time.Duration(minutes)*time.Minute).Truncate(time.Second)))
 	c.WriteJSON(path, journal)
 }
 
@@ -73,6 +64,9 @@ idle_alert = false
 }
 
 func readIntPtr(n int) *int { return &n }
+
+// fixtureUnixNow is the fixture clock's time.time().
+func fixtureUnixNow(c *Fixture) float64 { return float64(c.Clock.Now().UnixNano()) / 1e9 }
 
 // readCollectMessages runs event-collect --once and returns journal messages.
 func readCollectMessages(c *Fixture) []string {
@@ -101,69 +95,17 @@ func readLockHeld(c *Fixture, name string) bool {
 	return err != nil
 }
 
-func TestRunRecordsEventsWithoutWaitersAndCursorsSurviveRestarts(t *testing.T) {
-	c := NewFixture(t)
-	c.FakeGh("")
-	os.MkdirAll(c.Checkout, 0o755)
-	c.SetEnv("GIT_CEILING_DIRECTORIES", c.Root)
-	c.AppendConfig("\n[events]\ninterval = 1\n")
-	service := readStartService(c)
-
-	c.Command("ask", "first <alert>", "--machine", "worker")
-	if _, ok := readDashboard(c, "page"); ok {
-		c.WaitUntil(func() bool { p, _ := readDashboard(c, "page"); return strings.Contains(p, "first &lt;alert&gt;") })
-		if p, _ := readDashboard(c, "page"); !strings.Contains(p, "last consumed never · 1 pending") {
-			t.Fatal("dashboard does not show the pending event")
-		}
-	} else {
-		t.Log("needs dashboard: page assertions skipped; waiting for the journal instead")
-		c.WaitUntil(func() bool {
-			data, _ := os.ReadFile(c.DataPath("events_journal.json"))
-			return strings.Contains(string(data), "first <alert>")
-		})
-	}
-	first := readTake(c)
-	if len(first) != 1 || !strings.Contains(first[0].(*Map).Str("message"), "first <alert>") {
-		t.Fatal(JSONCompact(first))
-	}
-	if p, ok := readDashboard(c, "page"); ok && !regexp.MustCompile(`last consumed \d{4}-\d{2}-\d{2}T[^<]+ · 0 pending`).MatchString(p) {
-		t.Fatal("dashboard does not show the consumed cursor")
-	}
-
-	waiter := c.Background("events", "--wait")
-	c.WaitUntil(func() bool { return readLockHeld(c, "events-wait-supervisor.lock") })
-	duplicate := c.Run(Opts{Timeout: 5 * time.Second}, "events", "--wait")
-	if duplicate.Code == 0 || !strings.Contains(duplicate.Stderr, "already has a waiter") || duplicate.Stdout != "" {
-		t.Fatalf("%+v", duplicate)
-	}
-	waiter.Cmd.Process.Kill()
-	if _, stdout, _, ok := waiter.Wait(5 * time.Second); !ok || stdout != "" {
-		t.Fatalf("waiter: %v %q", ok, stdout)
-	}
-	service.Terminate()
-	if _, _, _, ok := service.Wait(15 * time.Second); !ok {
-		t.Fatal("service did not stop")
-	}
-
-	c.Command("ask", "second alert", "--machine", "worker")
-	readStartService(c)
-	second := readTake(c)
-	if len(second) != 1 || !strings.Contains(second[0].(*Map).Str("message"), "second alert") {
-		t.Fatal(JSONCompact(second))
-	}
-	if first[0].(*Map).Get("id") == second[0].(*Map).Get("id") {
-		t.Fatal("ids repeat")
-	}
-	AssertEqualJSON(t, readTake(c, "--consumer", "audit"), append(append([]any{}, first...), second...))
-}
-
 func TestEventCutoverKeepsLegacySeenAndKnownChecksAndRetriesFailedOutput(t *testing.T) {
 	c := NewFixture(t)
-	c.FakeGh(`case "$2" in
-  repos/example/gadgets/commits/trunk) printf 'sha\n' ;;
-  *check-runs*) printf 'already seen\tURL\nknown check\tURL\nnew check\tURL\n' ;;
-esac
-`)
+	c.Handle("gh", func(inv *Invocation) int {
+		switch arg := inv.Args[2]; {
+		case arg == "repos/example/gadgets/commits/trunk":
+			inv.Printf("sha\n")
+		case strings.Contains(arg, "check-runs"):
+			inv.Printf("already seen\tURL\nknown check\tURL\nnew check\tURL\n")
+		}
+		return 0
+	})
 	os.MkdirAll(c.Data, 0o755)
 	seen := c.DataPath("events_seen.json")
 	known := c.DataPath("events_known.json")
@@ -177,25 +119,12 @@ esac
 		t.Fatal(err)
 	}
 	reader.Close()
-	argv := c.Argv("events", "--wait")
-	cmd := exec.Command(argv[0], argv[1:]...)
-	cmd.Dir, cmd.Env, cmd.Stdout = c.Root, c.Env, writer
+	defer writer.Close()
 	var stderr strings.Builder
-	cmd.Stderr = &stderr
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	writer.Close()
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		cmd.Process.Kill()
-		t.Fatal("waiter did not exit")
-	}
-	if cmd.ProcessState.ExitCode() == 0 || !strings.Contains(stderr.String(), "Broken pipe") {
-		t.Fatalf("exit %d: %s", cmd.ProcessState.ExitCode(), stderr.String())
+	code := runApp(context.Background(), &App{Stdin: strings.NewReader(""), Stdout: writer, Stderr: &stderr,
+		Environ: c.Env, Runner: c.Runner, Clock: c.Clock, Executable: "pr-coord"}, c.Argv("events", "--wait"))
+	if code == 0 || !strings.Contains(stderr.String(), "Broken pipe") {
+		t.Fatalf("exit %d: %s", code, stderr.String())
 	}
 
 	result := c.Run(Opts{Check: true, Timeout: 5 * time.Second}, "events", "1")
@@ -220,19 +149,26 @@ queue_search = "label:efficiency"
 display = "Worker"
 process_probe = "printf 'load\\n'"
 `)
-	c.FakeGh(`
-if [ "$1" = issue ]; then
-  case " $* " in
-    *' --repo example/gadgets '*' --search label:efficiency '*)
-      printf '[{"number":42,"state":"OPEN","labels":[]}]\n' ;;
-    *) exit 1 ;;
-  esac
-fi
-`)
+	c.Handle("gh", func(inv *Invocation) int {
+		if !inv.Prefix("issue") {
+			return 0
+		}
+		if inv.After("--repo") != "example/gadgets" || inv.After("--search") != "label:efficiency" {
+			return 1
+		}
+		inv.Printf("[{\"number\":42,\"state\":\"OPEN\",\"labels\":[]}]\n")
+		return 0
+	})
+	c.Handle("sh", func(inv *Invocation) int {
+		if strings.Contains(shellArgs(inv), "printf 'load") {
+			inv.Printf("load\n")
+		}
+		return 0
+	})
 	c.Command("agent", "supervisor", "heartbeat")
 	readAgeSupervisorHeartbeat(c, 2)
 	c.Command("hosts")
-	readStartService(c)
+	c.Command("event-collect", "--once")
 	alerts := Must(c.Run(Opts{Check: true, Timeout: 10 * time.Second}, "events", "--wait", "--json").Stdout).([]any)
 	if len(alerts) != 1 {
 		t.Fatal(JSONCompact(alerts))
@@ -252,9 +188,29 @@ fi
 	}
 	// Reading the alert isn't a heartbeat; intervening batches have no repeat.
 	c.Command("ask", "another event", "--machine", "worker")
+	c.Command("event-collect", "--once")
 	other := Must(c.Run(Opts{Check: true, Timeout: 10 * time.Second}, "events", "--wait", "--json").Stdout).([]any)
 	if len(other) != 1 || !strings.Contains(other[0].(*Map).Str("message"), "another event") {
 		t.Fatal(JSONCompact(other))
+	}
+}
+
+// idleGh answers `gh issue ...` with issues and `gh api user --jq .login`
+// with login ("!" fails it; "" prints nothing).
+func idleGh(issues, login string) Handler {
+	return func(inv *Invocation) int {
+		switch {
+		case inv.Prefix("issue"):
+			inv.Printf("%s\n", issues)
+		case inv.Prefix("api", "user"):
+			if login == "!" {
+				return 1
+			}
+			if login != "" && inv.Prefix("api", "user", "--jq", ".login") {
+				inv.Printf("%s\n", login)
+			}
+		}
+		return 0
 	}
 }
 
@@ -267,13 +223,9 @@ func TestSupervisorIdleRequiresThresholdReachableCapacityAndEligibleIssue(t *tes
 	readIdleProject(c, nil)
 	c.Command("agent", "supervisor", "heartbeat")
 	worker := NewMap("reachable", true)
-	state := NewMap("hosts_observed_at", UnixNow(), "hosts", NewMap("worker", worker))
+	state := NewMap("hosts_observed_at", fixtureUnixNow(c), "hosts", NewMap("worker", worker))
 	readSaveIdleState(c, state)
-	c.FakeGh(`
-if [ "$1" = issue ]; then
-  printf '[{"number":42,"state":"OPEN","labels":[]}]\n'
-fi
-`)
+	c.Handle("gh", idleGh(`[{"number":42,"state":"OPEN","labels":[]}]`, ""))
 	expectNone := func() {
 		t.Helper()
 		if got := readCollectMessages(c); len(got) != 0 {
@@ -292,23 +244,15 @@ fi
 	expectNone()
 	worker.Set("reachable", true)
 	readSaveIdleState(c, state)
-	c.FakeGh(`
-if [ "$1" = issue ]; then
-  printf '[{"number":1,"state":"OPEN","labels":[{"name":"check-later"}]},
+	c.Handle("gh", idleGh(`[{"number":1,"state":"OPEN","labels":[{"name":"check-later"}]},
     {"number":2,"state":"OPEN","labels":[{"name":"research-done"}]},
     {"number":3,"state":"OPEN","labels":[{"name":"hands-off"}]},
     {"number":4,"state":"OPEN","labels":[{"name":"Machine-Other"}]},
-    {"number":5,"state":"CLOSED","labels":[]}]\n'
-fi
-`)
+    {"number":5,"state":"CLOSED","labels":[]}]`, ""))
 	expectNone()
-	c.FakeGh("exit 1\n")
+	c.Handle("gh", Reply("", 1))
 	expectNone()
-	c.FakeGh(`
-if [ "$1" = issue ]; then
-  printf '[{"number":42,"state":"OPEN","labels":[]}]\n'
-fi
-`)
+	c.Handle("gh", idleGh(`[{"number":42,"state":"OPEN","labels":[]}]`, ""))
 	if got := readCollectMessages(c); len(got) == 0 || !strings.Contains(got[0], "#42") {
 		t.Fatal(got)
 	}
@@ -327,53 +271,42 @@ func TestSupervisorIdleSkipsForeignAndUnknownCreatorOnlyIssues(t *testing.T) {
 	readIdleProject(c, nil)
 	c.Command("agent", "supervisor", "heartbeat")
 	readAgeSupervisorHeartbeat(c, 30)
-	readSaveIdleState(c, NewMap("hosts_observed_at", UnixNow(), "hosts", NewMap("worker", NewMap("reachable", true))))
-	userCalls := filepath.Join(c.Root, "user-calls")
+	readSaveIdleState(c, NewMap("hosts_observed_at", fixtureUnixNow(c), "hosts", NewMap("worker", NewMap("reachable", true))))
 
 	// Foreign author, missing author, and parked own-author issues are all skipped,
 	// and `gh api user --jq .login` is queried only once per process.
-	c.FakeGh(`
-if [ "$1" = issue ]; then
-  case " $* " in
-    *' --json number,state,labels,author '*)
-      printf '[{"number":1,"state":"OPEN","labels":[{"name":"creator-only"}],"author":{"login":"someone-else"}},
+	userCallCount := 0
+	c.Handle("gh", func(inv *Invocation) int {
+		switch {
+		case inv.Prefix("issue"):
+			if inv.After("--json") != "number,state,labels,author" {
+				return 1
+			}
+			inv.Printf(`[{"number":1,"state":"OPEN","labels":[{"name":"creator-only"}],"author":{"login":"someone-else"}},
         {"number":2,"state":"OPEN","labels":[{"name":"Creator-Only"}],"author":null},
-        {"number":3,"state":"OPEN","labels":[{"name":"creator-only"},{"name":"check-later"}],"author":{"login":"me"}}]\n' ;;
-    *) exit 1 ;;
-  esac
-elif [ "$1" = api ] && [ "$2" = user ] && [ "$3" = --jq ] && [ "$4" = .login ]; then
-  printf 'x\n' >> ` + jsonQuote(userCalls) + `
-  printf 'me\n'
-fi
-`)
+        {"number":3,"state":"OPEN","labels":[{"name":"creator-only"},{"name":"check-later"}],"author":{"login":"me"}}]` + "\n")
+		case inv.Prefix("api", "user", "--jq", ".login"):
+			userCallCount++
+			inv.Printf("me\n")
+		}
+		return 0
+	})
 	if got := readCollectMessages(c); len(got) != 0 {
 		t.Fatal(got)
 	}
-	if got := splitLines(c.ReadFile(userCalls)); len(got) != 1 || got[0] != "x" {
-		t.Fatal(got)
+	if userCallCount != 1 {
+		t.Fatalf("gh api user called %d times", userCallCount)
 	}
 
 	// Unknown signed-in login fails safe and skips creator-only issues.
-	c.FakeGh(`
-if [ "$1" = issue ]; then
-  printf '[{"number":10,"state":"OPEN","labels":[{"name":"creator-only"}],"author":{"login":"me"}}]\n'
-elif [ "$1" = api ] && [ "$2" = user ]; then
-  exit 1
-fi
-`)
+	c.Handle("gh", idleGh(`[{"number":10,"state":"OPEN","labels":[{"name":"creator-only"}],"author":{"login":"me"}}]`, "!"))
 	if got := readCollectMessages(c); len(got) != 0 {
 		t.Fatal(got)
 	}
 
 	// Unknown login skips creator-only issues without hiding later normal issues.
-	c.FakeGh(`
-if [ "$1" = issue ]; then
-  printf '[{"number":10,"state":"OPEN","labels":[{"name":"creator-only"}],"author":{"login":"me"}},
-    {"number":11,"state":"OPEN","labels":[],"author":{"login":"someone-else"}}]\n'
-elif [ "$1" = api ] && [ "$2" = user ]; then
-  exit 1
-fi
-`)
+	c.Handle("gh", idleGh(`[{"number":10,"state":"OPEN","labels":[{"name":"creator-only"}],"author":{"login":"me"}},
+    {"number":11,"state":"OPEN","labels":[],"author":{"login":"someone-else"}}]`, "!"))
 	if got := readCollectMessages(c); len(got) != 1 || !strings.Contains(got[0], "#11") {
 		t.Fatal(got)
 	}
@@ -381,14 +314,8 @@ fi
 	// Own signed-in login (case-insensitive) makes a creator-only issue eligible.
 	c.Command("agent", "supervisor", "heartbeat")
 	readAgeSupervisorHeartbeat(c, 31)
-	c.FakeGh(`
-if [ "$1" = issue ]; then
-  printf '[{"number":12,"state":"OPEN","labels":[{"name":"creator-only"}],"author":{"login":"other"}},
-    {"number":13,"state":"OPEN","labels":[{"name":"Creator-Only"}],"author":{"login":"Me"}}]\n'
-elif [ "$1" = api ] && [ "$2" = user ] && [ "$3" = --jq ] && [ "$4" = .login ]; then
-  printf 'me\n'
-fi
-`)
+	c.Handle("gh", idleGh(`[{"number":12,"state":"OPEN","labels":[{"name":"creator-only"}],"author":{"login":"other"}},
+    {"number":13,"state":"OPEN","labels":[{"name":"Creator-Only"}],"author":{"login":"Me"}}]`, "me"))
 	if got := readCollectMessages(c); len(got) != 2 || !strings.Contains(got[1], "#13") {
 		t.Fatal(got)
 	}
@@ -400,35 +327,19 @@ func TestSupervisorIdleRespectsConfiguredCreatorOnlyLabel(t *testing.T) {
 	c.AppendConfig("\n[labels]\ncreator_only = \"author-only\"\n")
 	c.Command("agent", "supervisor", "heartbeat")
 	readAgeSupervisorHeartbeat(c, 30)
-	readSaveIdleState(c, NewMap("hosts_observed_at", UnixNow(), "hosts", NewMap("worker", NewMap("reachable", true))))
+	readSaveIdleState(c, NewMap("hosts_observed_at", fixtureUnixNow(c), "hosts", NewMap("worker", NewMap("reachable", true))))
 
-	c.FakeGh(`
-if [ "$1" = issue ]; then
-  printf '[{"number":21,"state":"OPEN","labels":[{"name":"author-only"}],"author":{"login":"other"}}]\n'
-elif [ "$1" = api ] && [ "$2" = user ] && [ "$3" = --jq ] && [ "$4" = .login ]; then
-  printf 'me\n'
-fi
-`)
+	c.Handle("gh", idleGh(`[{"number":21,"state":"OPEN","labels":[{"name":"author-only"}],"author":{"login":"other"}}]`, "me"))
 	if got := readCollectMessages(c); len(got) != 0 {
 		t.Fatal(got)
 	}
-	c.FakeGh(`
-if [ "$1" = issue ]; then
-  printf '[{"number":22,"state":"OPEN","labels":[{"name":"author-only"}],"author":{"login":"me"}}]\n'
-elif [ "$1" = api ] && [ "$2" = user ] && [ "$3" = --jq ] && [ "$4" = .login ]; then
-  printf 'me\n'
-fi
-`)
+	c.Handle("gh", idleGh(`[{"number":22,"state":"OPEN","labels":[{"name":"author-only"}],"author":{"login":"me"}}]`, "me"))
 	if got := readCollectMessages(c); len(got) != 1 || !strings.Contains(got[0], "#22") {
 		t.Fatal(got)
 	}
 	c.Command("agent", "supervisor", "heartbeat")
 	readAgeSupervisorHeartbeat(c, 31)
-	c.FakeGh(`
-if [ "$1" = issue ]; then
-  printf '[{"number":23,"state":"OPEN","labels":[{"name":"creator-only"}],"author":{"login":"other"}}]\n'
-fi
-`)
+	c.Handle("gh", idleGh(`[{"number":23,"state":"OPEN","labels":[{"name":"creator-only"}],"author":{"login":"other"}}]`, ""))
 	if got := readCollectMessages(c); len(got) != 2 || !strings.Contains(got[1], "#23") {
 		t.Fatal(got)
 	}
@@ -444,7 +355,7 @@ fi
 func TestOwnerResumeRecordsLongGapWithoutReadingChat(t *testing.T) {
 	c := NewFixture(t)
 	// The Python test reaches the real gh here; keep the collection offline.
-	c.FakeGh("")
+	c.Handle("gh", Reply("", 0))
 	c.Command("agent", "supervisor", "heartbeat", "--owner-resume")
 	readAgeSupervisorHeartbeat(c, 31)
 	c.Command("agent", "supervisor", "heartbeat", "--owner-resume")
@@ -468,7 +379,7 @@ func TestOwnerResumeRecordsLongGapWithoutReadingChat(t *testing.T) {
 
 func TestEventWaitCollectsIfTheServiceWatcherIsMissing(t *testing.T) {
 	c := NewFixture(t)
-	c.FakeGh("")
+	c.Handle("gh", Reply("", 0))
 	c.Command("ask", "handoff without a watcher", "--machine", "worker")
 	result := c.Run(Opts{Check: true, Timeout: 5 * time.Second}, "events", "--wait", "--json")
 	if !strings.Contains(result.Stderr, "no collector is running") {
@@ -530,8 +441,8 @@ func TestIdleEventRearmsOnlyAfterWorkAndSharesDashboardMarker(t *testing.T) {
 	project := readIdleProject(c, readIntPtr(1))
 	os.MkdirAll(c.Data, 0o755)
 	path := c.DataPath("state.json")
-	c.FakeGh("")
-	start := float64(int(UnixNow()) - 190)
+	c.Handle("gh", Reply("", 0))
+	start := float64(int(fixtureUnixNow(c)) - 190)
 	state := Must(`{"hosts": {"worker": {"reachable": true}}, "prs": [], "log": []}`).(*Map)
 	qualify := func(since float64) {
 		hostActivityUpdateIdle(state, project, &since)

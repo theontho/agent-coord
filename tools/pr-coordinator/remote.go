@@ -44,8 +44,8 @@ var (
 	remoteCertArgs         = remoteCertArgsImpl
 	remoteAgentCoordStatus = AgentCoordStatus
 	remoteReachable        = func(key string) bool { return P.Reachable(key) }
-	remoteSleep            = func(seconds float64) { time.Sleep(time.Duration(seconds * float64(time.Second))) }
-	remoteMonotonic        = func() float64 { return float64(time.Since(remoteEpoch)) / float64(time.Second) }
+	remoteSleep            = sleepSeconds
+	remoteMonotonic        = func() float64 { return float64(app.Clock.Now().Sub(remoteEpoch)) / float64(time.Second) }
 	remoteCheckCertPlan    = remoteCheckCertPlanImpl
 	remoteTryAdmitCertHost = remoteTryAdmitCertHostImpl
 	remotePrepareWorktree  = worktreesPrepare
@@ -252,7 +252,7 @@ func remoteRtMain(raw []string) int {
 		return ok
 	}
 	declined := func() int {
-		fmt.Fprintf(os.Stderr, "Remote tests: %s cannot admit this run now.\n", host)
+		fmt.Fprintf(app.Stderr, "Remote tests: %s cannot admit this run now.\n", host)
 		return remoteRtNotAdmitted
 	}
 
@@ -287,7 +287,7 @@ func remoteRtMain(raw []string) int {
 	retry.Check()
 	step := "prepare"
 	if e := Try(func() {
-		fmt.Fprintf(os.Stderr, "Remote tests: preparing %s:%s at %s\n", host, dest, sha[:min(9, len(sha))])
+		fmt.Fprintf(app.Stderr, "Remote tests: preparing %s:%s at %s\n", host, dest, sha[:min(9, len(sha))])
 		remoteRemote(host, prep, "", RunOpts{Timeout: 1800, Check: true})
 		step = "synchronize"
 		sync := append(append([]string{}, argv...), wt+"/", PyStr(spec.Get("ssh"))+":"+strings.TrimPrefix(dest, "~/")+"/")
@@ -759,7 +759,7 @@ func remoteCertify(wt string, pr int, target, sha, base string, o RemoteCertifyO
 			log := bufio.NewWriterSize(file, 8192)
 			defer file.Close()
 			defer log.Flush()
-			fmt.Fprintf(log, "CERT START %s %s\n", IsoFormat(time.Now().UTC()), PyStr(previousMtime))
+			fmt.Fprintf(log, "CERT START %s %s\n", IsoFormat(app.Clock.Now().UTC()), PyStr(previousMtime))
 			log.Flush()
 			output := RunOpts{Stdout: file, StderrToStdout: true}
 			preparationStarted := o.Admitted == ""
@@ -787,7 +787,7 @@ func remoteCertify(wt string, pr int, target, sha, base string, o RemoteCertifyO
 						}
 					}
 				}
-				fmt.Fprintf(log, "\nCERT END %s\nEXIT %d\n", IsoFormat(time.Now().UTC()), code)
+				fmt.Fprintf(log, "\nCERT END %s\nEXIT %d\n", IsoFormat(app.Clock.Now().UTC()), code)
 			}()
 			if e := Try(func() {
 				ctx["envs"] = ""
@@ -870,7 +870,7 @@ func remoteCertify(wt string, pr int, target, sha, base string, o RemoteCertifyO
 		if retry {
 			if e := Try(hostRetry.Check, "RetryLimit"); e != nil {
 				remoteRecord("log", e.Msg)
-				fmt.Fprintln(os.Stderr, e.Msg)
+				fmt.Fprintln(app.Stderr, e.Msg)
 				retry = false
 			}
 		}
@@ -986,14 +986,14 @@ func remoteCertPrMain(args []string) int {
 	// Per head: a push while an older head certifies must start the new head
 	// (the old run is superseded).
 	if !remoteTryLock(stack, fmt.Sprintf("cert-pr-%d-%s.lock", number, sha)) {
-		fmt.Printf("PR #%d head %s: certification already running\n", number, sha[:min(9, len(sha))])
+		fmt.Fprintf(app.Stdout, "PR #%d head %s: certification already running\n", number, sha[:min(9, len(sha))])
 		return 0
 	}
 	// Per PR: the certification worktree serves one head at a time, from
 	// preparation through certification and cleanup, so a newer head waits
 	// until an older run (stopped at its next head check) releases it.
 	if !remoteTryLock(stack, fmt.Sprintf("cert-worktree-pr-%d.lock", number)) {
-		fmt.Printf("PR #%d head %s: waiting for an older certification to release the certification worktree\n", number, sha[:min(9, len(sha))])
+		fmt.Fprintf(app.Stdout, "PR #%d head %s: waiting for an older certification to release the certification worktree\n", number, sha[:min(9, len(sha))])
 		stack.Push(remoteLocked(fmt.Sprintf("cert-worktree-pr-%d.lock", number), true, ""))
 	}
 	if certPolicyRouted() {
@@ -1010,7 +1010,7 @@ func remoteCertPrMain(args []string) int {
 		blocked := remoteBlockedHosts(remoteDedupRetries(retries))
 		if len(blocked) > 0 && len(blocked) == len(hosts) {
 			for _, b := range blocked {
-				fmt.Fprintf(os.Stderr, "PR #%d %s on %s: %s\n", number, target, b.host, b.exc.Msg)
+				fmt.Fprintf(app.Stderr, "PR #%d %s on %s: %s\n", number, target, b.host, b.exc.Msg)
 			}
 		} else {
 			runnable = append(runnable, target)
@@ -1098,7 +1098,7 @@ func remoteCheckCertReview(pr int, head string, force, warn bool) {
 			panic(ValueError("review is unsettled on this head; use --force to override"))
 		}
 		if warn {
-			fmt.Fprintf(os.Stderr, "WARNING: forcing certification of unsettled head %s\n", head[:min(9, len(head))])
+			fmt.Fprintf(app.Stderr, "WARNING: forcing certification of unsettled head %s\n", head[:min(9, len(head))])
 		}
 	}
 }
@@ -1175,12 +1175,10 @@ func (e *remoteEvent) IsSet() bool {
 
 // Wait blocks up to seconds and reports whether the event is set.
 func (e *remoteEvent) Wait(seconds float64) bool {
-	t := time.NewTimer(time.Duration(seconds * float64(time.Second)))
-	defer t.Stop()
 	select {
 	case <-e.ch:
 		return true
-	case <-t.C:
+	case <-app.Clock.After(time.Duration(seconds * float64(time.Second))):
 		return e.IsSet()
 	}
 }
@@ -1272,7 +1270,7 @@ func remoteAdmitCertHost(pr int, layer string, targets []remoteLayerTarget, sha,
 			return "", "", false
 		}
 		if lastLog == nil || now-*lastLog >= logInterval {
-			fmt.Printf("PR #%d head %s: waiting for %s (%s)\n", pr, sha[:min(9, len(sha))], strings.Join(busyHosts, ", "), layer)
+			fmt.Fprintf(app.Stdout, "PR #%d head %s: waiting for %s (%s)\n", pr, sha[:min(9, len(sha))], strings.Join(busyHosts, ", "), layer)
 			lastLog = &now
 		}
 		sleepFor := min(poll, remaining)
@@ -1331,7 +1329,7 @@ func remoteCertifyRoute(pr int, row *Map, requested []string, slots *Map, force 
 		panic(ValueError("local tests failed on this certification plan"))
 	}
 	if saved.Get("outcome") == "complete" && len(requested) == 0 {
-		fmt.Printf("PR #%d head %s: certification plan already settled\n", pr, sha[:min(9, len(sha))])
+		fmt.Fprintf(app.Stdout, "PR #%d head %s: certification plan already settled\n", pr, sha[:min(9, len(sha))])
 		return 0
 	}
 	attemptPath := filepath.Join(filepath.Dir(path), fmt.Sprintf("%d-%s-attempts.json", pr, sha))
@@ -1587,7 +1585,7 @@ func remoteCertifyRoute(pr int, row *Map, requested []string, slots *Map, force 
 	remoteCheckCertPlan(pr, sha, base, force)
 	sortedHosted := certPolicySortedLayers(hosted)
 	if len(hosted) > 0 {
-		fmt.Printf("PR #%d head %s: hosted fallback for %s\n", pr, sha[:min(9, len(sha))], strings.Join(sortedHosted, ", "))
+		fmt.Fprintf(app.Stdout, "PR #%d head %s: hosted fallback for %s\n", pr, sha[:min(9, len(sha))], strings.Join(sortedHosted, ", "))
 	}
 	if len(requested) == 0 {
 		Save(path, NewMap("outcome", "complete", "hosted", ToAny(sortedHosted)))

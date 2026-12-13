@@ -5,7 +5,6 @@ package main
 
 import (
 	"fmt"
-	"io"
 	"os"
 	"regexp"
 	"strings"
@@ -65,12 +64,13 @@ var remoteAgentsSessionRe = regexp.MustCompile(`\A[A-Za-z0-9_-]+\z`)
 var (
 	remoteAgentsRecord = func(args ...string) { remoteRecord(ToAny(args)...) }
 	remoteAgentsRemote = func(host string, argv []string, o RunOpts) *Proc { return remoteRemote(host, argv, o.Cwd, o) }
-	// remoteAgentsStdin is this process's stdin; the credential is read from
-	// it only by the Windows transport, as raw bytes, never decoded or shown.
-	remoteAgentsStdin io.Reader = os.Stdin
-	// remoteAgentsStdinIsTTY is sys.stdin.isatty().
+	// remoteAgentsStdinIsTTY reports whether stdin is a terminal.
 	remoteAgentsStdinIsTTY = func() bool {
-		fi, err := os.Stdin.Stat()
+		f, ok := app.Stdin.(*os.File)
+		if !ok {
+			return false
+		}
+		fi, err := f.Stat()
 		return err == nil && fi.Mode()&os.ModeCharDevice != 0
 	}
 )
@@ -205,6 +205,6 @@ exit "$rc"
 		remoteAgentsRecord("agent", name, "error", "--task", "remote launch failed")
 		panic(err)
 	}
-	fmt.Printf("started agent-%s on %s\n", name, hostKey)
+	fmt.Fprintf(app.Stdout, "started agent-%s on %s\n", name, hostKey)
 	return 0
 }

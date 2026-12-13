@@ -336,7 +336,7 @@ func lifecycleResolveAgentQuestions(prs []lifecyclePR) {
 	Questions(true, func(rows []any) []any {
 		changed := false
 		newerTrain := map[int]bool{}
-		answeredAt := Strftime("%Y-%m-%d %H:%M", time.Now())
+		answeredAt := Strftime("%Y-%m-%d %H:%M", app.Clock.Now())
 		// Train questions are appended under the queue lock, even within one second.
 		for i := len(rows) - 1; i >= 0; i-- {
 			row := rows[i].(*Map)
@@ -650,7 +650,7 @@ func lifecycleCollect() {
 		"warnings", ToAny(sortedWarnings),
 		"scope_hours", 48,
 	))
-	fmt.Printf("%d PRs, %d merged, %d API warnings\n", len(series), mergedCount, len(cache.errors))
+	fmt.Fprintf(app.Stdout, "%d PRs, %d merged, %d API warnings\n", len(series), mergedCount, len(cache.errors))
 }
 
 func lifecycleMain(args []string) int {

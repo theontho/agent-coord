@@ -15,7 +15,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"time"
 )
 
 // graphG is G: git in the main checkout with the generated-file merge driver.
@@ -148,7 +147,7 @@ func graphMain(args []string) int {
 			"labels", t.GetOr("labels", []any{}),
 		))
 	}
-	graph := NewMap("nodes", nodes, "conflicts", conflicts, "waits", waits, "at", Strftime("%Y-%m-%d %H:%M", time.Now()))
+	graph := NewMap("nodes", nodes, "conflicts", conflicts, "waits", waits, "at", Strftime("%Y-%m-%d %H:%M", app.Clock.Now()))
 	release := LockPath(filepath.Join(here, "state.lock"), true)
 	defer release()
 	s, ok := Load(filepath.Join(here, "state.json"), nil).(*Map)

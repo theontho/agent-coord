@@ -1,79 +1,20 @@
 package main
 
-// Shared helpers for the certification ("cert" group) tests: the Python
-// ProjectCLI helpers git, create_git, fake_draft, prepare_worktree,
-// implementer_checkout, routed_checkout, setup_routed_cert and
-// install_flaky_fetch_git.
+// Shared helpers for the certification tests: Go fakes for gh (one draft
+// PR), ssh, agent-coord and the routed-certification hooks, and a scripted
+// git that models the checkout's worktrees for in-process unit tests.
 
 import (
+	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
-	"time"
 )
 
-// certGit is ProjectCLI.git: git ARGS in cwd (default: the checkout).
-func certGit(c *Fixture, cwd string, args ...string) string {
-	c.T.Helper()
-	if cwd == "" {
-		cwd = c.Checkout
-	}
-	cmd := exec.Command("git", args...)
-	cmd.Dir, cmd.Env = cwd, c.Env
-	out, err := cmd.Output()
-	if err != nil {
-		stderr := ""
-		if ee, ok := err.(*exec.ExitError); ok {
-			stderr = string(ee.Stderr)
-		}
-		c.T.Fatalf("git %v: %v\n%s", args, err, stderr)
-	}
-	return strings.TrimSpace(string(out))
-}
-
-// certCreateGit is ProjectCLI.create_git.
-func certCreateGit(c *Fixture, name, branch string) (string, string) {
-	c.T.Helper()
-	if name == "" {
-		name = "generated.txt"
-	}
-	if branch == "" {
-		branch = "feature"
-	}
-	// Fixed commit dates keep commit IDs identical across runs, so parity
-	// transcripts of the two implementations compare equal.
-	c.SetEnv("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z")
-	c.SetEnv("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z")
-	remote := filepath.Join(c.Root, "remote.git")
-	certGit(c, c.Root, "init", "--bare", "--initial-branch=trunk", remote)
-	certGit(c, c.Root, "clone", remote, c.Checkout)
-	certGit(c, "", "config", "user.email", "test@example.invalid")
-	certGit(c, "", "config", "user.name", "Test")
-	c.WriteFile(filepath.Join(c.Checkout, name), "initial")
-	certGit(c, "", "add", ".")
-	certGit(c, "", "commit", "-m", "base")
-	certGit(c, "", "push", "origin", "trunk")
-	certGit(c, "", "switch", "-c", branch)
-	c.WriteFile(filepath.Join(c.Checkout, name), "changed on branch")
-	certGit(c, "", "commit", "-am", "changes in generated file")
-	certGit(c, "", "push", "origin", branch)
-	head := certGit(c, "", "rev-parse", "HEAD")
-	certGit(c, "", "switch", "trunk")
-	certGit(c, "", "rm", name)
-	certGit(c, "", "commit", "-m", "remove stale generated output")
-	certGit(c, "", "push", "origin", "trunk")
-	certGit(c, "", "switch", branch)
-	return remote, head
-}
-
-// certPrependPath puts the fixture root first on PATH.
-func certPrependPath(c *Fixture) {
-	if !strings.HasPrefix(c.Getenv("PATH"), c.Root+string(os.PathListSeparator)) {
-		c.SetEnv("PATH", c.Root+string(os.PathListSeparator)+c.Getenv("PATH"))
-	}
-}
+// ---- gh ----
 
 // certDraftOpts are fake_draft's keyword arguments.
 type certDraftOpts struct {
@@ -87,15 +28,26 @@ type certDraftOpts struct {
 	PRFields    *Map
 }
 
-// certPyJSON embeds a value in a Python script as json.loads("...").
-func certPyJSON(v any) string { return "json.loads(" + jsonQuote(JSONCompact(v)) + ")" }
+// certDraft is a fake gh serving one PR (#7). Its draft state lives in
+// ROOT/ready and other side effects in files next to it.
+type certDraft struct {
+	mu                              sync.Mutex
+	state, notes, requests, queries string
+	review, previous                *Map
+	head, base, reviewHead, branch  string
+	after                           *int
+	statuses                        []any
+}
 
-// certFakeDraft is ProjectCLI.fake_draft: a fake gh serving one PR.
+// certFakeDraft installs a fake gh serving one PR and returns its
+// ready-state path.
 func certFakeDraft(c *Fixture, head string, o certDraftOpts) string {
-	state := filepath.Join(c.Root, "ready")
-	requests := filepath.Join(c.Root, "review-requests")
-	queries := filepath.Join(c.Root, "review-queries")
-	notes := filepath.Join(c.Root, "ready-notes")
+	d := certNewDraft(c, head, o)
+	c.Handle("gh", d.handle)
+	return d.state
+}
+
+func certNewDraft(c *Fixture, head string, o certDraftOpts) *certDraft {
 	base := o.Base
 	if base == "" {
 		base = "base"
@@ -135,128 +87,163 @@ func certFakeDraft(c *Fixture, head string, o certDraftOpts) string {
 	if reviewHead == "" {
 		reviewHead = head
 	}
-	var after any
-	if o.ReviewAfter != nil {
-		after = *o.ReviewAfter
-	}
 	statuses := o.Statuses
 	if statuses == nil {
 		statuses = []any{}
 	}
-	branch := review.Str("headRefName")
-	script := `#!/usr/bin/env python3
-import json, sys
-from pathlib import Path
-args = sys.argv[1:]
-state = Path(` + jsonQuote(state) + `)
-if args[:2] == ["api", "user"]:
-    print(json.dumps({"login": "owner"}))
-elif args[:2] == ["api", "graphql"]:
-    row = ` + certPyJSON(review) + `
-    row["isDraft"] = not state.exists()
-    if "pullRequest(number:8)" in args[3]:
-        row.update(` + certPyJSON(previous) + `)
-    print(json.dumps({"data": {"repository": {"pullRequest": row}}}))
-elif "stacks?pull_request=" in args[-1]:
-    print("HTTP/2 200 OK\n\n[]")
-elif args[:2] == ["pr", "view"]:
-    print(json.dumps({"number": 7, "headRefName": ` + jsonQuote(branch) + `, "headRefOid": ` + jsonQuote(head) + `,
-        "baseRefOid": ` + jsonQuote(base) + `, "isCrossRepository": False}))
-elif args[:2] == ["pr", "ready"]:
-    if "--undo" in args:
-        state.unlink()
-    else:
-        state.touch()
-elif args[:2] == ["pr", "checks"]:
-    bucket = "pass" if state.with_name("required-checks-passed").exists() else "fail"
-    print(json.dumps([{"name": "required", "bucket": bucket}]))
-    raise SystemExit(0 if bucket == "pass" else 1)
-elif args[:2] == ["pr", "merge"]:
-    state.with_name("merged-head").write_text(args[args.index("--match-head-commit") + 1])
-elif args[:2] == ["pr", "comment"]:
-    Path(` + jsonQuote(notes) + `).write_text(args[args.index("--body") + 1])
-elif args[:2] == ["pr", "edit"] and "@copilot" in args:
-    with Path(` + jsonQuote(requests) + `).open("a") as log:
-        log.write(` + jsonQuote(head) + ` + "\n")
-elif args[1].endswith("/reviews"):
-    count_file = Path(` + jsonQuote(queries) + `)
-    count = int(count_file.read_text()) + 1 if count_file.exists() else 1
-    count_file.write_text(str(count))
-    after = ` + certPyJSON(after) + `
-    print(json.dumps([[{"commit_id": ` + jsonQuote(reviewHead) + `,
-        "state": "COMMENTED", "user": {"login": "copilot-pull-request-reviewer[bot]", "type": "Bot"}}]
-        if after is None or count >= after else []]))
-elif args[1].endswith("/statuses"):
-    print(json.dumps([` + certPyJSON(statuses) + `]))
-elif "/actions/workflows/" in args[1]:
-    print(json.dumps({"workflow_runs": [{"head_sha": ` + jsonQuote(head) + `, "head_branch": ` + jsonQuote(branch) + `,
-        "head_repository": {"full_name": "example/gadgets"}, "pull_requests": [],
-        "display_title": "PR area / ready_for_review / ready"}]}))
-else:
-    raise SystemExit(f"unexpected fake gh invocation: {args}")
-`
-	path := filepath.Join(c.Root, "gh")
-	c.WriteFile(path, script)
-	if err := os.Chmod(path, 0o700); err != nil {
-		c.T.Fatal(err)
+	return &certDraft{
+		state: filepath.Join(c.Root, "ready"), notes: filepath.Join(c.Root, "ready-notes"),
+		requests: filepath.Join(c.Root, "review-requests"), queries: filepath.Join(c.Root, "review-queries"),
+		review: review, previous: previous, head: head, base: base, reviewHead: reviewHead,
+		branch: review.Str("headRefName"), after: o.ReviewAfter, statuses: statuses,
 	}
-	c.SetEnv("PATH", c.Root+string(os.PathListSeparator)+os.Getenv("PATH"))
-	return state
 }
+
+// SetHead moves the PR to a new published head.
+func (d *certDraft) SetHead(head string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.head, d.reviewHead = head, head
+	d.review.Set("headRefOid", head)
+}
+
+func (d *certDraft) handle(inv *Invocation) int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	args := inv.Args[1:]
+	second := ""
+	if len(args) > 1 {
+		second = args[1]
+	}
+	out := func(v any) { inv.Printf("%s\n", JSONCompact(v)) }
+	switch {
+	case inv.Prefix("api", "user"):
+		out(NewMap("login", "owner"))
+	case inv.Prefix("api", "graphql"):
+		row := d.review.Copy()
+		row.Set("isDraft", !Exists(d.state))
+		if len(args) > 3 && strings.Contains(args[3], "pullRequest(number:8)") {
+			row.Update(d.previous)
+		}
+		out(NewMap("data", NewMap("repository", NewMap("pullRequest", row))))
+	case strings.Contains(args[len(args)-1], "stacks?pull_request="):
+		inv.Printf("HTTP/2 200 OK\n\n[]\n")
+	case inv.Prefix("pr", "view"):
+		out(NewMap("number", 7, "headRefName", d.branch, "headRefOid", d.head, "baseRefOid", d.base, "isCrossRepository", false))
+	case inv.Prefix("pr", "ready"):
+		if inv.Has("--undo") {
+			os.Remove(d.state)
+		} else {
+			os.WriteFile(d.state, nil, 0o644)
+		}
+	case inv.Prefix("pr", "checks"):
+		bucket := "fail"
+		if Exists(filepath.Join(filepath.Dir(d.state), "required-checks-passed")) {
+			bucket = "pass"
+		}
+		out([]any{NewMap("name", "required", "bucket", bucket)})
+		if bucket != "pass" {
+			return 1
+		}
+	case inv.Prefix("pr", "merge"):
+		os.WriteFile(filepath.Join(filepath.Dir(d.state), "merged-head"), []byte(inv.After("--match-head-commit")), 0o644)
+	case inv.Prefix("pr", "comment"):
+		os.WriteFile(d.notes, []byte(inv.After("--body")), 0o644)
+	case inv.Prefix("pr", "edit") && inv.Has("@copilot"):
+		f, _ := os.OpenFile(d.requests, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+		fmt.Fprintln(f, d.head)
+		f.Close()
+	case strings.HasSuffix(second, "/reviews"):
+		count := 1
+		if data, err := os.ReadFile(d.queries); err == nil {
+			n, _ := strconv.Atoi(string(data))
+			count = n + 1
+		}
+		os.WriteFile(d.queries, []byte(strconv.Itoa(count)), 0o644)
+		page := []any{}
+		if d.after == nil || count >= *d.after {
+			page = []any{NewMap("commit_id", d.reviewHead, "state", "COMMENTED",
+				"user", NewMap("login", "copilot-pull-request-reviewer[bot]", "type", "Bot"))}
+		}
+		out([]any{page})
+	case strings.HasSuffix(second, "/statuses"):
+		out([]any{d.statuses})
+	case strings.Contains(second, "/actions/workflows/"):
+		out(NewMap("workflow_runs", []any{NewMap("head_sha", d.head, "head_branch", d.branch,
+			"head_repository", NewMap("full_name", "example/gadgets"), "pull_requests", []any{},
+			"display_title", "PR area / ready_for_review / ready")}))
+	default:
+		inv.Errorf("unexpected fake gh invocation: %v\n", args)
+		return 1
+	}
+	return 0
+}
+
+// ---- other programs ----
 
 // certFakeAgentCoord installs an agent-coord reporting no reservations.
-func certFakeAgentCoord(c *Fixture) {
-	path := filepath.Join(c.Root, "agent-coord")
-	c.WriteFile(path, "#!/bin/sh\nprintf '{}\\n'\n")
-	if err := os.Chmod(path, 0o700); err != nil {
-		c.T.Fatal(err)
-	}
+func certFakeAgentCoord(c *Fixture) { c.Handle("agent-coord", Reply("{}\n", 0)) }
+
+// certFakeSSH installs an ssh that runs the remote command (its last
+// argument, a POSIX shell line) locally: `exit N` and `cd DIR && ...` are
+// understood, everything else runs through the fixture's programs.
+func certFakeSSH(c *Fixture) {
+	c.Handle("ssh", func(inv *Invocation) int {
+		argv := ShlexSplit(inv.Args[len(inv.Args)-1])
+		if len(argv) == 0 {
+			return 0
+		}
+		if argv[0] == "exit" {
+			code := 0
+			if len(argv) > 1 {
+				code, _ = strconv.Atoi(argv[1])
+			}
+			return code
+		}
+		sub := *inv
+		if len(argv) > 3 && argv[0] == "cd" && argv[2] == "&&" {
+			sub.Dir, argv = argv[1], argv[3:]
+		}
+		return sub.Run(argv...)
+	})
 }
 
-// certWriteExec writes an executable script with mode 0700.
-func certWriteExec(c *Fixture, path, text string) {
-	c.WriteFile(path, text)
-	if err := os.Chmod(path, 0o700); err != nil {
-		c.T.Fatal(err)
+// certAppend appends text to path from a fake.
+func certAppend(path, text string) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return
 	}
+	defer f.Close()
+	f.WriteString(text)
+}
+
+// certInProcess points in-process calls at the fixture: its project, its
+// fake programs, clock and environment.
+func certInProcess(t *testing.T, c *Fixture) {
+	t.Helper()
+	project, err := NewProject(c.Project, ProjectOpts{ConfigFile: c.Config, DataDir: c.Data, ReadConfig: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	project.Prepare()
+	Patch(t, &P, project)
+	a := *app
+	a.Runner, a.Clock, a.Environ, a.Executable = c.Runner, c.Clock, c.Env, "pr-coord"
+	Patch(t, &app, &a)
 }
 
 // certPrepareWorktree is ProjectCLI.prepare_worktree: worktrees.prepare
-// in-process with the fixture's project and environment.
+// in-process against the fixture.
 func certPrepareWorktree(t *testing.T, c *Fixture, head, kind string, pr int) (wt string, err *PyErr) {
 	t.Helper()
 	if kind == "" {
 		kind = "cert"
 	}
-	project, perr := NewProject("gadgets", ProjectOpts{ConfigFile: c.Config, DataDir: c.Data, ReadConfig: true})
-	if perr != nil {
-		t.Fatal(perr)
-	}
-	old := P
-	P = project
-	defer func() { P = old }()
-	restore := certSetEnv(c)
-	defer restore()
+	certInProcess(t, c)
 	info := NewMap("headRefOid", head, "headRefName", "feature")
 	err = Try(func() { wt = worktreesPrepare(pr, info, kind) }, "Exception")
 	return wt, err
-}
-
-// certSetEnv applies the fixture environment to this process
-// (mock.patch.dict(os.environ, self.env)) and returns the restore func.
-func certSetEnv(c *Fixture) func() {
-	saved := os.Environ()
-	for _, kv := range c.Env {
-		k, v, _ := strings.Cut(kv, "=")
-		os.Setenv(k, v)
-	}
-	return func() {
-		os.Clearenv()
-		for _, kv := range saved {
-			k, v, _ := strings.Cut(kv, "=")
-			os.Setenv(k, v)
-		}
-	}
 }
 
 // certMustPrepare fails the test when preparation raises.
@@ -278,64 +265,359 @@ func certPrepareFails(t *testing.T, c *Fixture, head, text string) {
 	}
 }
 
-// certImplementerCheckout is ProjectCLI.implementer_checkout.
-func certImplementerCheckout(c *Fixture) (string, string) {
-	_, head := certCreateGit(c, "feature.txt", "")
-	certGit(c, "", "switch", "trunk")
-	implementer := filepath.Join(c.Root, "wt-implementer")
-	certGit(c, "", "worktree", "add", implementer, "feature")
-	return implementer, head
+// certPlan reads the saved certification plan.
+func certPlan(c *Fixture, head, base string) any {
+	return c.ReadJSON(c.DataPath("cert-plans", "7-"+head+"-"+base+".json"))
 }
 
-// certListNames lists a directory's entry names, sorted.
-func certListNames(t *testing.T, dir string) []string {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
+// certHoldLock takes a pr-coord lock file from the test (an flock on its
+// own open file, so it excludes the code under test even in-process).
+func certHoldLock(t *testing.T, c *Fixture, name string) func() {
+	locks := c.DataPath("locks")
+	if err := os.MkdirAll(locks, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	return LockPath(filepath.Join(locks, name), false)
+}
+
+// certLockFree reports whether a pr-coord lock is free right now.
+func certLockFree(c *Fixture, name string) bool {
+	var release func()
+	if Try(func() { release = LockPath(c.DataPath("locks", name), false) }, "OSError") != nil {
+		return false
+	}
+	release()
+	return true
+}
+
+// ---- scripted git ----
+
+// certTree is one worktree registered in the model.
+type certTree struct {
+	path, branch string
+	// files is the commit whose tree the index and files hold; HEAD is the
+	// branch, which another worktree on the same branch may move.
+	files string
+	dirty string // uncommitted changes (`git status --porcelain`)
+}
+
+// certGit models the git commands pr-coord runs while preparing and
+// routing certification: a checkout on trunk, published branches on
+// origin, local branches and registered worktrees. Calls it does not
+// model fail the test.
+type certGit struct {
+	t        *testing.T
+	mu       sync.Mutex
+	checkout string
+	// published maps origin branches to their heads; local maps local
+	// branches to theirs.
+	published, local map[string]string
+	trees            []*certTree
+	// fetchFailures is how many router fetches fail with a ref lock
+	// error; routerFetches counts the attempts.
+	fetchFailures, routerFetches int
+	calls                        [][]string
+}
+
+const certBase = "1111111111111111111111111111111111111111"
+
+// certNewGit installs a scripted git: trunk at certBase and branch
+// "feature" published at head (but not checked out locally).
+func certNewGit(c *Fixture, head string) *certGit {
+	g := &certGit{t: c.T, checkout: c.Checkout,
+		published: map[string]string{"trunk": certBase, "feature": head},
+		local:     map[string]string{"trunk": certBase}}
+	if err := os.MkdirAll(c.Checkout, 0o755); err != nil {
+		c.T.Fatal(err)
+	}
+	c.Handle("git", g.handle)
+	return g
+}
+
+// AddTree registers an existing worktree (an implementer's checkout).
+func (g *certGit) AddTree(path, branch string) *certTree {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if err := os.MkdirAll(path, 0o755); err != nil {
+		g.t.Fatal(err)
+	}
+	if _, ok := g.local[branch]; !ok {
+		g.local[branch] = g.published[branch]
+	}
+	tree := &certTree{path: Resolve(path), branch: branch, files: g.local[branch]}
+	g.trees = append(g.trees, tree)
+	return tree
+}
+
+// Push publishes branch at sha from the worktree at path (an implementer
+// committing and pushing).
+func (g *certGit) Push(path, branch, sha string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.local[branch], g.published[branch] = sha, sha
+	if t := g.tree(Resolve(path)); t != nil {
+		t.files = sha
+	}
+}
+
+// RemoveTree unregisters the worktree at path.
+func (g *certGit) RemoveTree(path string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	path = Resolve(path)
+	for i, t := range g.trees {
+		if t.path == path {
+			g.trees = append(g.trees[:i], g.trees[i+1:]...)
+			return
+		}
+	}
+}
+
+// Tree returns the registered worktree at path (nil if none).
+func (g *certGit) Tree(path string) *certTree {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.tree(Resolve(path))
+}
+
+func (g *certGit) tree(path string) *certTree {
+	for _, tree := range g.trees {
+		if tree.path == path {
+			return tree
+		}
+	}
+	return nil
+}
+
+// Calls returns the git calls with "-C DIR" removed and the directory
+// prepended ("DIR: args...").
+func (g *certGit) Calls() []string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
 	var out []string
-	for _, e := range entries {
-		out = append(out, e.Name())
+	for _, c := range g.calls {
+		out = append(out, strings.Join(c, " "))
 	}
 	return out
 }
 
-// certRoutedCheckout is ProjectCLI.routed_checkout.
-func certRoutedCheckout(t *testing.T, remote, prepareFails bool, busy string, certHostWait *int) {
-	c := NewFixture(t)
-	_, head := certCreateGit(c, "feature.txt", "")
-	certGit(c, "", "push", "origin", "HEAD:refs/pull/7/head")
-	certGit(c, "", "switch", "trunk")
-	base := certGit(c, "", "rev-parse", "HEAD")
-	certFakeDraft(c, head, certDraftOpts{Base: base})
-	certFakeAgentCoord(c)
-	certWriteExec(c, filepath.Join(c.Root, "ssh"), "#!/usr/bin/env python3\n"+
-		"import os, shlex, sys\n"+
-		"argv = shlex.split(sys.argv[-1])\n"+
-		"if argv != ['exit', '0']:\n"+
-		"    os.execvp(argv[0], argv)\n")
+// Ran reports whether any call contains the given subcommand words.
+func (g *certGit) Ran(words string) bool {
+	for _, c := range g.Calls() {
+		if strings.Contains(c, " "+words) {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *certGit) handle(inv *Invocation) int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	args := inv.Args[1:]
+	dir := inv.Dir
+	if len(args) > 1 && args[0] == "-C" {
+		dir, args = args[1], args[2:]
+	}
+	if dir == "" {
+		dir, _ = os.Getwd()
+	}
+	dir = Resolve(dir)
+	g.calls = append(g.calls, append([]string{dir + ":"}, args...))
+	out := func(s string) int {
+		if s != "" {
+			inv.Printf("%s\n", s)
+		}
+		return 0
+	}
+	fail := func() int {
+		inv.Errorf("fatal: unmodelled git %v in %s\n", args, dir)
+		g.t.Errorf("unmodelled git %v in %s", args, dir)
+		return 128
+	}
+	tree := g.tree(dir)
+	if dir == Resolve(g.checkout) {
+		tree = &certTree{path: dir, branch: "trunk", files: g.local["trunk"]}
+	}
+	if len(args) == 0 {
+		return fail()
+	}
+	switch args[0] {
+	case "fetch":
+		if strings.Join(args, " ") == "fetch -q --no-tags origin trunk pull/7/head" {
+			g.routerFetches++
+			if g.routerFetches <= g.fetchFailures {
+				inv.Errorf("error: cannot lock ref 'refs/remotes/origin/trunk': is at %s but expected %s\n",
+					strings.Repeat("1", 40), strings.Repeat("2", 40))
+				return 1
+			}
+		}
+		return 0
+	case "rev-parse":
+		if len(args) != 2 {
+			return fail()
+		}
+		ref := args[1]
+		switch {
+		case ref == "HEAD" && tree != nil:
+			return out(g.local[tree.branch])
+		case strings.HasPrefix(ref, "refs/remotes/origin/"):
+			return out(g.published[strings.TrimPrefix(ref, "refs/remotes/origin/")])
+		case strings.HasPrefix(ref, "refs/heads/"):
+			return out(g.local[strings.TrimPrefix(ref, "refs/heads/")])
+		case strings.HasSuffix(ref, "^{tree}"):
+			return out("tree-" + strings.TrimSuffix(ref, "^{tree}"))
+		}
+	case "worktree":
+		switch {
+		case len(args) > 1 && args[1] == "list":
+			var b strings.Builder
+			fmt.Fprintf(&b, "worktree %s\x00HEAD %s\x00branch refs/heads/trunk\x00\x00", g.checkout, g.local["trunk"])
+			for _, t := range g.trees {
+				fmt.Fprintf(&b, "worktree %s\x00HEAD %s\x00branch refs/heads/%s\x00\x00", t.path, g.local[t.branch], t.branch)
+			}
+			inv.Printf("%s", b.String())
+			return 0
+		case len(args) > 1 && args[1] == "add":
+			rest := args[2:]
+			force, track := false, ""
+			var pos []string
+			for i := 0; i < len(rest); i++ {
+				switch rest[i] {
+				case "-q":
+				case "--force":
+					force = true
+				case "--track":
+				case "-b":
+					i++
+					track = rest[i]
+				default:
+					pos = append(pos, rest[i])
+				}
+			}
+			wt, branch := pos[0], ""
+			if track != "" {
+				branch = track
+				g.local[branch] = g.published[branch]
+			} else {
+				branch = pos[1]
+				for _, t := range g.trees {
+					if t.branch == branch && !force {
+						inv.Errorf("fatal: '%s' is already used by worktree at '%s'\n", branch, t.path)
+						return 128
+					}
+				}
+			}
+			if err := os.MkdirAll(wt, 0o755); err != nil {
+				return fail()
+			}
+			g.trees = append(g.trees, &certTree{path: Resolve(wt), branch: branch, files: g.local[branch]})
+			return 0
+		}
+	case "branch":
+		if len(args) == 3 && args[1] == "--list" {
+			if _, ok := g.local[args[2]]; ok {
+				return out("  " + args[2])
+			}
+			return 0
+		}
+	case "status":
+		if tree != nil {
+			if tree.dirty == "" && tree.files != g.local[tree.branch] {
+				return out("M  feature.txt") // the branch moved under this worktree
+			}
+			return out(tree.dirty)
+		}
+	case "merge":
+		if len(args) == 3 && args[1] == "--ff-only" && tree != nil {
+			g.local[tree.branch], tree.files = args[2], args[2]
+			return 0
+		}
+	case "ls-files":
+		return 0
+	case "diff":
+		if tree != nil && tree.dirty != "" {
+			return 1
+		}
+		return 0
+	case "write-tree":
+		if tree != nil {
+			return out("tree-" + tree.files)
+		}
+	case "reset":
+		if tree != nil && strings.Join(args, " ") == "reset -q --hard" {
+			tree.files, tree.dirty = g.local[tree.branch], ""
+			return 0
+		}
+	case "symbolic-ref":
+		if tree != nil {
+			return out(tree.branch)
+		}
+	}
+	return fail()
+}
+
+// ---- routed certification ----
+
+// certRoutedConfig is the routed-checkout scenario's configuration and
+// fakes (ProjectCLI.routed_checkout): a router requiring the generic
+// layer, an environment selector, checkout hooks that link shared inputs
+// and a certifier that copies one input to the evidence file. It returns
+// the checkout the hooks prepare.
+func certRoutedConfig(c *Fixture, head, base string, remote, prepareFails bool, busy string, certHostWait *int) string {
 	shared := filepath.Join(c.Root, "shared-inputs")
 	c.WriteFile(filepath.Join(shared, "wheel"), "cached wheel")
 	evidence := filepath.Join(c.Root, "evidence")
-	script := filepath.Join(c.Root, "checkout-hooks.py")
-	c.WriteFile(script, "from pathlib import Path\n"+
-		"import sys\n"+
-		"step, path = sys.argv[1:3]\n"+
-		"links = Path(path) / 'out/certify'\n"+
-		"inputs = links / 'inputs'\n"+
-		"if step == 'prepare':\n"+
-		"    links.mkdir(parents=True)\n"+
-		"    inputs.symlink_to(sys.argv[3], target_is_directory=True)\n"+
-		"    if sys.argv[4] == 'fail':\n"+
-		"        raise SystemExit(2)\n"+
-		"    for env in sys.argv[5].split():\n"+
-		"        (Path(path) / '.pixi/envs' / env).mkdir(parents=True)\n"+
-		"elif step == 'cleanup':\n"+
-		"    inputs.unlink()\n"+
-		"else:\n"+
-		"    assert all((Path(path) / '.pixi/envs' / env).is_dir() for env in ('default', 'dev'))\n"+
-		"    Path(sys.argv[3]).write_text((inputs / 'wheel').read_text())\n")
-	executable := []any{"python3", script}
+	c.Handle("router", func(inv *Invocation) int {
+		inv.Printf("%s\n", JSONCompact(NewMap("layers", []any{"generic"}, "base", inv.Args[1], "head", inv.Args[2])))
+		return 0
+	})
+	c.Handle("selector", func(inv *Invocation) int {
+		if strings.Join(inv.Args[1:], " ") != base+" "+head+" generic" {
+			inv.Errorf("selector args %v\n", inv.Args[1:])
+			return 1
+		}
+		inv.Printf("default dev\n")
+		return 0
+	})
+	c.Handle("checkout-hooks", func(inv *Invocation) int {
+		step, path := inv.Args[1], inv.Args[2]
+		links := filepath.Join(path, "out/certify")
+		inputs := filepath.Join(links, "inputs")
+		switch step {
+		case "prepare":
+			if err := os.MkdirAll(links, 0o755); err != nil {
+				inv.Errorf("%v\n", err)
+				return 1
+			}
+			if err := os.Symlink(inv.Args[3], inputs); err != nil {
+				inv.Errorf("%v\n", err)
+				return 1
+			}
+			if inv.Args[4] == "fail" {
+				return 2
+			}
+			for _, env := range strings.Fields(inv.Args[5]) {
+				os.MkdirAll(filepath.Join(path, ".pixi/envs", env), 0o755)
+			}
+		case "cleanup":
+			os.Remove(inputs)
+		default:
+			for _, env := range []string{"default", "dev"} {
+				if !IsDir(filepath.Join(path, ".pixi/envs", env)) {
+					inv.Errorf("environment %s missing\n", env)
+					return 1
+				}
+			}
+			data, err := os.ReadFile(filepath.Join(inputs, "wheel"))
+			if err != nil {
+				inv.Errorf("%v\n", err)
+				return 1
+			}
+			os.WriteFile(inv.Args[3], data, 0o644)
+		}
+		return 0
+	})
 	worktree := "{worktree}"
 	if remote {
 		worktree = "{remote_worktree}"
@@ -344,31 +626,29 @@ func certRoutedCheckout(t *testing.T, remote, prepareFails bool, busy string, ce
 	if prepareFails {
 		outcome = "fail"
 	}
-	prepare := append(append([]any{}, executable...), "prepare", worktree, shared, outcome, "{envs}")
+	prepare := []any{"checkout-hooks", "prepare", worktree, shared, outcome, "{envs}"}
 	checkout := filepath.Join(c.Root, "wt-cert7")
 	kind := "local"
 	if remote {
 		checkout = filepath.Join(c.Root, "worker", "scratch", "certify-"+head)
 		kind = "remote"
 	}
-	router := "import json, sys; print(json.dumps({'layers': ['generic']} | dict(base=sys.argv[1], head=sys.argv[2])))"
-	selector := "import sys; assert sys.argv[1:] == ['" + base + "', '" + head + "', 'generic']; print('default dev')"
 	waitLine := ""
 	if certHostWait != nil {
-		waitLine = "cert_host_wait = " + PyStr(*certHostWait) + "\n"
+		waitLine = "cert_host_wait = " + strconv.Itoa(*certHostWait) + "\n"
 	}
 	checkoutPrepare := any(prepare)
 	if remote {
 		checkoutPrepare = []any{"use-host-hook"}
 	}
 	config := "\n[certification]\n" + waitLine +
-		"ready_router = " + JSONCompact([]any{"python3", "-c", router, "{base}", "{head}"}) + "\n" +
-		"environments = " + JSONCompact([]any{"python3", "-c", selector, "{base}", "{sha}", "{layer}"}) + "\n" +
+		"ready_router = [\"router\", \"{base}\", \"{head}\"]\n" +
+		"environments = [\"selector\", \"{base}\", \"{sha}\", \"{layer}\"]\n" +
 		"controller_prepare = [\"must-not-install\"]\n" +
 		kind + "_prepare = [\"must-not-install\"]\n" +
 		kind + "_checkout_prepare = " + JSONCompact(checkoutPrepare) + "\n" +
-		kind + "_cleanup = " + JSONCompact(append(append([]any{}, executable...), "cleanup", worktree)) + "\n" +
-		kind + "_command = " + JSONCompact(append(append([]any{}, executable...), "certify", worktree, evidence)) + "\n" +
+		kind + "_cleanup = " + JSONCompact([]any{"checkout-hooks", "cleanup", worktree}) + "\n" +
+		kind + "_command = " + JSONCompact([]any{"checkout-hooks", "certify", worktree, evidence}) + "\n" +
 		"[certification.slots]\ngeneric = [\"native\"]\n[hosts.native]\n"
 	if remote {
 		config += "\nssh = \"fixture-worker\"\n" +
@@ -376,15 +656,24 @@ func certRoutedCheckout(t *testing.T, remote, prepareFails bool, busy string, ce
 			"cert_prepare = [\"must-not-install\"]\n" +
 			"cert_checkout_prepare = " + JSONCompact(prepare) + "\n"
 		if busy != "" {
-			check := "raise SystemExit(1)"
-			if busy != "initial" {
-				check = "from pathlib import Path; raise SystemExit(Path('" + checkout + "').exists())"
-			}
-			config += "cert_admission = " + JSONCompact([]any{"python3", "-c", check}) + "\n"
+			config += "cert_admission = [\"admission\"]\n"
+			c.Handle("admission", func(inv *Invocation) int {
+				if busy == "initial" || Exists(checkout) {
+					return 1
+				}
+				return 0
+			})
 		}
 	}
 	c.AppendConfig(config)
-	result := c.Run(Opts{Check: true, Timeout: 15 * time.Second}, "cert-pr", "7", "--head", head)
+	return checkout
+}
+
+// certRoutedVerify runs cert-pr and checks the routed-checkout outcome.
+func certRoutedVerify(t *testing.T, c *Fixture, head, checkout string, prepareFails bool, busy string) {
+	t.Helper()
+	evidence := filepath.Join(c.Root, "evidence")
+	result := c.Run(Opts{Check: true}, "cert-pr", "7", "--head", head)
 	if busy != "" {
 		if !strings.Contains(result.Stdout, "hosted fallback for generic") {
 			t.Fatalf("no hosted fallback: %s", result.Stdout)
@@ -432,89 +721,46 @@ func certRoutedCheckout(t *testing.T, remote, prepareFails bool, busy string, ce
 	}
 }
 
-// certSetupRoutedCert is ProjectCLI.setup_routed_cert.
-func certSetupRoutedCert(c *Fixture, layers []string, extraCert, extraHosts string, slotsBlock *string) (string, string, string) {
-	_, head := certCreateGit(c, "feature.txt", "")
-	certGit(c, "", "push", "origin", "HEAD:refs/pull/7/head")
-	certGit(c, "", "switch", "trunk")
-	base := certGit(c, "", "rev-parse", "HEAD")
-	certFakeDraft(c, head, certDraftOpts{Base: base})
+// certRoutedCheckout is ProjectCLI.routed_checkout with scripted git.
+func certRoutedCheckout(t *testing.T, remote, prepareFails bool, busy string, certHostWait *int) {
+	c := NewFixture(t)
+	head := strings.Repeat("a", 40)
+	certNewGit(c, head)
+	certFakeDraft(c, head, certDraftOpts{Base: certBase})
 	certFakeAgentCoord(c)
+	certFakeSSH(c)
+	checkout := certRoutedConfig(c, head, certBase, remote, prepareFails, busy, certHostWait)
+	certRoutedVerify(t, c, head, checkout, prepareFails, busy)
+}
+
+// certSetupRoutedCert is ProjectCLI.setup_routed_cert with scripted git:
+// a router returning layers and a local certifier that records its layer.
+func certSetupRoutedCert(c *Fixture, layers []string, extraCert, extraHosts string, slotsBlock *string) (string, string, string, *certGit) {
+	head := strings.Repeat("a", 40)
+	g := certNewGit(c, head)
+	certFakeDraft(c, head, certDraftOpts{Base: certBase})
+	certFakeAgentCoord(c)
+	certFakeSSH(c)
 	ran := filepath.Join(c.Root, "cert-command")
 	if layers == nil {
 		layers = []string{"generic"}
 	}
-	quoted := make([]string, len(layers))
-	for i, l := range layers {
-		quoted[i] = "'" + l + "'"
-	}
-	router := "import json, sys; print(json.dumps({'layers': [" + strings.Join(quoted, ", ") + "]} " +
-		"| dict(base=sys.argv[1], head=sys.argv[2])))"
+	c.Handle("router", func(inv *Invocation) int {
+		inv.Printf("%s\n", JSONCompact(NewMap("layers", ToAny(layers), "base", inv.Args[1], "head", inv.Args[2])))
+		return 0
+	})
+	c.Handle("certify", func(inv *Invocation) int {
+		os.WriteFile(inv.Args[1], []byte(inv.Args[2]), 0o644)
+		return 0
+	})
 	slots := "generic = [\"local\"]\n"
 	if slotsBlock != nil {
 		slots = *slotsBlock
 	}
 	c.AppendConfig("\n[certification]\n" +
-		"ready_router = " + JSONCompact([]any{"python3", "-c", router, "{base}", "{head}"}) + "\n" +
-		"local_command = [\"python3\", \"-c\", \"from pathlib import Path; import sys; Path(sys.argv[1]).write_text(sys.argv[2])\", " + jsonQuote(ran) + ", \"{layer}\"]\n" +
+		"ready_router = [\"router\", \"{base}\", \"{head}\"]\n" +
+		"local_command = [\"certify\", " + jsonQuote(ran) + ", \"{layer}\"]\n" +
 		extraCert + "[certification.slots]\n" + slots + "[hosts.local]\n" +
 		"platform = \"linux-x64\"\nslots = 1\n" + extraHosts)
-	return head, base, ran
-}
-
-// certInstallFlakyFetchGit is ProjectCLI.install_flaky_fetch_git.
-func certInstallFlakyFetchGit(c *Fixture, failCount int) string {
-	realGit, err := exec.LookPath("git")
-	if err != nil {
-		c.T.Fatal(err)
-	}
-	attempts := filepath.Join(c.Root, "git-fetch-attempts")
-	certWriteExec(c, filepath.Join(c.Root, "git"), "#!/usr/bin/env python3\n"+
-		"import os, sys\n"+
-		"from pathlib import Path\n"+
-		"real_git = "+jsonQuote(realGit)+"\n"+
-		"attempts = Path("+jsonQuote(attempts)+")\n"+
-		"if len(sys.argv) > 1 and sys.argv[1] == 'fetch':\n"+
-		"    n = int(attempts.read_text()) + 1 if attempts.exists() else 1\n"+
-		"    attempts.write_text(str(n))\n"+
-		"    if n <= "+PyStr(failCount)+":\n"+
-		"        print(\"error: cannot lock ref 'refs/remotes/origin/trunk': "+
-		"is at 1111111111111111111111111111111111111111 but expected "+
-		"2222222222222222222222222222222222222222\", file=sys.stderr)\n"+
-		"        raise SystemExit(1)\n"+
-		"os.execv(real_git, [real_git, *sys.argv[1:]])\n")
-	return attempts
-}
-
-// certPlan reads the saved certification plan.
-func certPlan(c *Fixture, head, base string) any {
-	return c.ReadJSON(c.DataPath("cert-plans", "7-"+head+"-"+base+".json"))
-}
-
-// certHoldLock takes a pr-coord lock file from the test (fcntl.flock).
-func certHoldLock(t *testing.T, c *Fixture, name string) func() {
-	locks := c.DataPath("locks")
-	if err := os.MkdirAll(locks, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	return LockPath(filepath.Join(locks, name), false)
-}
-
-// certReadLine waits for the first full stdout line of a background process.
-func certReadLine(t *testing.T, p *Proc2) string {
-	t.Helper()
-	deadline := time.Now().Add(15 * time.Second)
-	for time.Now().Before(deadline) {
-		out, _ := p.Output()
-		if i := strings.Index(out, "\n"); i >= 0 {
-			return out[:i+1]
-		}
-		if p.Exited() {
-			out, errOut := p.Output()
-			t.Fatalf("exited before a line: %q %q", out, errOut)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatal("no output line")
-	return ""
+	return head, certBase, ran, g
 }

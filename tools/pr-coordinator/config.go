@@ -71,17 +71,17 @@ type ProjectOpts struct {
 
 // homePath is runtime.home_path: $VARIABLE or ~/fallback.
 func homePath(variable, fallback string) string {
-	if v := os.Getenv(variable); v != "" {
+	if v := app.Getenv(variable); v != "" {
 		return expandUser(v)
 	}
-	home, _ := os.UserHomeDir()
+	home := app.HomeDir()
 	return filepath.Join(home, fallback)
 }
 
 // expandUser is Path.expanduser for a leading ~ or ~/.
 func expandUser(p string) string {
 	if p == "~" || strings.HasPrefix(p, "~/") {
-		home, _ := os.UserHomeDir()
+		home := app.HomeDir()
 		return home + p[1:]
 	}
 	return p

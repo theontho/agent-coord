@@ -181,7 +181,7 @@ func triageMain(args []string) int {
 	}
 	sort.Ints(nums)
 	for _, n := range nums {
-		fmt.Println(JSONCompact(triageInfo(n)))
+		fmt.Fprintln(app.Stdout, JSONCompact(triageInfo(n)))
 	}
 	return 0
 }

@@ -1441,7 +1441,7 @@ func dashboardDoPost(w http.ResponseWriter, r *http.Request, path string) {
 			if PyStr(Idx(q, "id")) == qid && !Truthy(dashboardGet(q, "answer", nil)) {
 				m := q.(*Map)
 				m.Set("answer", answer)
-				m.Set("answered_at", Strftime("%Y-%m-%d %H:%M", time.Now()))
+				m.Set("answered_at", Strftime("%Y-%m-%d %H:%M", app.Clock.Now()))
 			}
 		}
 		return qs
@@ -1482,8 +1482,8 @@ func dashboardMain(argv []string) int {
 		panic(dashboardListenError(err))
 	}
 	defer listener.Close()
-	fmt.Printf("Dashboard: http://%s:%d\n", bind, listener.Addr().(*net.TCPAddr).Port)
-	os.Stdout.Sync()
+	fmt.Fprintf(app.Stdout, "Dashboard: http://%s:%d\n", bind, listener.Addr().(*net.TCPAddr).Port)
+	flushStdout()
 	server := &http.Server{Handler: dashboardHandler{}, ErrorLog: log.New(io.Discard, "", 0)}
 	if err := server.Serve(listener); err != nil {
 		panic(dashboardListenError(err))

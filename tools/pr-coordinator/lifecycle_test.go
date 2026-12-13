@@ -38,13 +38,12 @@ func TestLifecycleClearsStaleAgentQuestionsWithoutTouchingLiveOnes(t *testing.T)
 		))
 	}
 	graphql := JSONCompact(NewMap("data", NewMap("repository", repository)))
-	c.FakeGh(`case "$*" in
-*graphql*) printf '%s\n' '` + graphql + `' ;;
-*actions/runs*) printf '%s\n' '[{"workflow_runs":[]}]' ;;
-*check-runs*) printf '%s\n' '[{"check_runs":[]}]' ;;
-*statuses*) printf '%s\n' '[[]]' ;;
-*) exit 1 ;;
-esac`)
+	c.Handle("gh", Rules(
+		Rule{Contains: "graphql", Stdout: graphql + "\n"},
+		Rule{Contains: "actions/runs", Stdout: `[{"workflow_runs":[]}]` + "\n"},
+		Rule{Contains: "check-runs", Stdout: `[{"check_runs":[]}]` + "\n"},
+		Rule{Contains: "statuses", Stdout: "[[]]\n"},
+	))
 	agent := c.DataPath("agent_questions.json")
 	owner := c.DataPath("questions.json")
 	rows := Must(`[

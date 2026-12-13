@@ -6,6 +6,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"os/signal"
@@ -67,7 +68,7 @@ func eventsReadJournal() *Map {
 }
 
 func eventsTimestamp() string {
-	return IsoFormat(time.Now().UTC().Truncate(time.Second))
+	return IsoFormat(app.Clock.Now().UTC().Truncate(time.Second))
 }
 
 // eventsGhRun is subprocess.run for events' gh calls (patched by tests).
@@ -76,7 +77,7 @@ var eventsGhRun = Run
 func eventsGh(args ...string) string {
 	r := eventsGhRun(GhArgv(args...), RunOpts{Capture: true, Timeout: 90})
 	if r.Code != 0 {
-		fmt.Fprintf(os.Stderr, "events: %s\n", strings.TrimSpace(r.Stderr))
+		fmt.Fprintf(app.Stderr, "events: %s\n", strings.TrimSpace(r.Stderr))
 		return ""
 	}
 	return r.Stdout
@@ -311,7 +312,7 @@ func eventsSignedInLogin() string {
 	}
 	var login string
 	if err := Try(func() { login = strings.TrimSpace(eventsGh("api", "user", "--jq", ".login")) }, "OSError", "SubprocessError"); err != nil {
-		fmt.Fprintf(os.Stderr, "events: viewer login: %s\n", err.Msg)
+		fmt.Fprintf(app.Stderr, "events: viewer login: %s\n", err.Msg)
 		return ""
 	}
 	if login == "" || login == "null" || strings.IndexFunc(login, unicode.IsSpace) >= 0 {
@@ -463,7 +464,7 @@ func eventsCollect(legacyBaseline bool) {
 	for _, source := range []func() []eventItem{eventsMainFailures, eventsQueueRemovals} {
 		var found []eventItem
 		if err := Try(func() { found = source() }, "OSError", "ValueError", "KeyError", "TypeError", "SubprocessError"); err != nil {
-			fmt.Fprintf(os.Stderr, "events: %s\n", err.Msg)
+			fmt.Fprintf(app.Stderr, "events: %s\n", err.Msg)
 		}
 		events = append(events, found...)
 	}
@@ -562,7 +563,7 @@ func eventsCollectSupervisorIdle(key string, since any) {
 	}
 	var issue any
 	if err := Try(func() { issue = eventsEligibleIssue() }, "OSError", "ValueError", "KeyError", "TypeError", "SubprocessError"); err != nil {
-		fmt.Fprintf(os.Stderr, "events: issue queue: %s\n", err.Msg)
+		fmt.Fprintf(app.Stderr, "events: issue queue: %s\n", err.Msg)
 		return
 	}
 	if issue == nil {
@@ -595,7 +596,7 @@ func eventsCollectSupervisorIdle(key string, since any) {
 }
 
 // eventsSleep is time.sleep (patched by tests).
-var eventsSleep = func(seconds float64) { time.Sleep(time.Duration(seconds * float64(time.Second))) }
+var eventsSleep = sleepSeconds
 
 func eventsCollectMain(args []string) int {
 	parser := NewParser("Collect events independently of waiters.")
@@ -606,7 +607,7 @@ func eventsCollectMain(args []string) int {
 	defer release()
 	for {
 		if err := Try(func() { eventsCollect(false) }, "OSError", "ValueError", "KeyError", "TypeError"); err != nil {
-			fmt.Fprintf(os.Stderr, "event-collect: %s\n", err.Msg)
+			fmt.Fprintf(app.Stderr, "event-collect: %s\n", err.Msg)
 			if ns.Bool("once") {
 				return 1
 			}
@@ -635,7 +636,7 @@ func eventsPySlice(list []any, start int) []any {
 // eventsWrite prints text and flushes; a closed reader raises
 // BrokenPipeError like Python's print.
 func eventsWrite(text string) {
-	if _, err := os.Stdout.WriteString(text); err != nil {
+	if _, err := io.WriteString(app.Stdout, text); err != nil {
 		if errors.Is(err, syscall.EPIPE) {
 			panic(&PyErr{Type: "BrokenPipeError", Msg: "[Errno 32] Broken pipe", Cause: err})
 		}
@@ -690,13 +691,13 @@ func eventsWaitForEvents(consumer string, asJSON bool, interval float64, legacyB
 		} else if !errors.Is(err, os.ErrNotExist) {
 			panic(FromOSError(err, path))
 		}
-		if !time.Now().Before(pollAt) {
+		if !app.Clock.Now().Before(pollAt) {
 			collected := false
 			err := Try(func() {
 				release := Locked(eventsProducerLock, false, "")
 				defer release()
 				if !announced && !legacyBaseline {
-					fmt.Fprintln(os.Stderr, "events: no collector is running; collecting while waiting")
+					fmt.Fprintln(app.Stderr, "events: no collector is running; collecting while waiting")
 					announced = true
 				}
 				eventsCollect(legacyBaseline)
@@ -704,7 +705,7 @@ func eventsWaitForEvents(consumer string, asJSON bool, interval float64, legacyB
 			}, "BlockingIOError")
 			// BlockingIOError: the run service (or another legacy waiter) owns detection.
 			if err == nil && collected {
-				pollAt = time.Now().Add(time.Duration(interval * float64(time.Second)))
+				pollAt = app.Clock.Now().Add(time.Duration(interval * float64(time.Second)))
 				continue
 			}
 		}
@@ -737,7 +738,7 @@ func eventsMain(args []string) int {
 	}
 	var release func()
 	if err := Try(func() { release = Locked(fmt.Sprintf("events-wait-%s.lock", consumer), false, "") }, "BlockingIOError"); err != nil {
-		fmt.Fprintf(os.Stderr, "events: consumer %s already has a waiter\n", pyStrRepr(consumer))
+		fmt.Fprintf(app.Stderr, "events: consumer %s already has a waiter\n", pyStrRepr(consumer))
 		return 1
 	}
 	defer release()

@@ -11,7 +11,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"time"
 )
 
 var (
@@ -25,9 +24,9 @@ var stackPollSeconds = 300.0
 // Patchable for tests (time.sleep, time.time, time.monotonic and gh).
 var (
 	stackGh        = Gh
-	stackSleep     = func(seconds float64) { time.Sleep(time.Duration(seconds * float64(time.Second))) }
+	stackSleep     = sleepSeconds
 	stackTime      = UnixNow
-	stackMonotonic = func() float64 { return float64(time.Now().UnixNano()) / 1e9 }
+	stackMonotonic = func() float64 { return float64(app.Clock.Now().UnixNano()) / 1e9 }
 )
 
 // StackError is raised for any stack landing problem.

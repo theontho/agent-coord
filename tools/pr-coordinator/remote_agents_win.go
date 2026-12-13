@@ -215,7 +215,7 @@ func remoteAgentsWindowsTransportImpl(host, line string, passthrough bool, timeo
 		"powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", remoteAgentsWindowsBootEncoded)
 	data := line + "\n"
 	if passthrough {
-		data += string(remoteAgentsWindowsReadLine(remoteAgentsStdin, 4096))
+		data += string(remoteAgentsWindowsReadLine(app.Stdin, 4096))
 	}
 	return remoteAgentsWindowsRunner(argv, RunOpts{Input: &data, Capture: true, Timeout: timeout})
 }
@@ -468,7 +468,7 @@ func remoteAgentsWindowsStartAgent(host, name, prompt, session string) int {
 		remoteAgentsRecord("agent", name, "error", "--task", "remote launch failed")
 		panic(err)
 	}
-	fmt.Printf("started agent %s on %s (pid %s)\n", name, host, PyStr(remoteAgentsWindowsGet(rec, "pid", nil)))
+	fmt.Fprintf(app.Stdout, "started agent %s on %s (pid %s)\n", name, host, PyStr(remoteAgentsWindowsGet(rec, "pid", nil)))
 	return 0
 }
 
@@ -501,7 +501,7 @@ func remoteAgentsWindowsStop(host, name, session string) int {
 	}
 	remoteAgentsWindowsKillTree(host, root, "agent", name,
 		remoteAgentsWindowsPyInt(Idx(rec, "pid")), remoteAgentsWindowsPyInt(Idx(rec, "created")))
-	fmt.Printf("stopped agent %s on %s\n", name, host)
+	fmt.Fprintf(app.Stdout, "stopped agent %s on %s\n", name, host)
 	remoteAgentsRecord("agent", name, "done", "--task", "stopped by operator")
 	return 0
 }
@@ -529,12 +529,12 @@ func remoteAgentsWindowsDispatch(command string, args Namespace, parser *ArgPars
 			holder := remoteAgentsWindowsCall(hostKey, remoteAgentsWindowsHolderFacts, false, 60,
 				NewMap("root", root, "session", session))
 			if !remoteAgentsWindowsVerified(holder) {
-				fmt.Println("environment session is not running")
+				fmt.Fprintln(app.Stdout, "environment session is not running")
 				return 0
 			}
 			remoteAgentsWindowsKillTree(hostKey, root, "holder", session,
 				remoteAgentsWindowsPyInt(Idx(holder, "pid")), remoteAgentsWindowsPyInt(Idx(holder, "created")))
-			fmt.Println("environment session stopped; running agents keep their environment")
+			fmt.Fprintln(app.Stdout, "environment session stopped; running agents keep their environment")
 			return 0
 		}
 		if remoteAgentsStdinIsTTY() {
@@ -543,22 +543,22 @@ func remoteAgentsWindowsDispatch(command string, args Namespace, parser *ArgPars
 		prepared := remoteAgentsWindowsCall(hostKey, remoteAgentsWindowsEnvPrepare, false, 60,
 			NewMap("root", root, "session", session, "holder", remoteAgentsWindowsHolder))
 		if Truthy(remoteAgentsWindowsGet(prepared, "running", nil)) {
-			fmt.Println("environment holder is already running (a credential is given only" +
+			fmt.Fprintln(app.Stdout, "environment holder is already running (a credential is given only"+
 				" once); run agent-env HOST --stop first to replace it")
 			return 0
 		}
-		fmt.Println(PyStr(remoteAgentsWindowsCall(hostKey, remoteAgentsWindowsEnv, true, 90,
+		fmt.Fprintln(app.Stdout, PyStr(remoteAgentsWindowsCall(hostKey, remoteAgentsWindowsEnv, true, 90,
 			NewMap("root", root, "session", session))))
 		return 0
 	}
 	if args.Bool("list") {
 		data := remoteAgentsWindowsListAgents(hostKey, remoteAgentsWindowsAgentRoot(hostKey), session)
 		for _, rec := range remoteAgentsWindowsAsList(remoteAgentsWindowsGet(data, "agents", nil)) {
-			fmt.Printf("%s\t%s\t%s\n", PyStr(remoteAgentsWindowsGet(rec, "name", nil)), remoteAgentsWindowsState(rec),
+			fmt.Fprintf(app.Stdout, "%s\t%s\t%s\n", PyStr(remoteAgentsWindowsGet(rec, "name", nil)), remoteAgentsWindowsState(rec),
 				PyStr(remoteAgentsWindowsOr(remoteAgentsWindowsGet(rec, "started", nil), "-")))
 		}
 		if session != "" {
-			fmt.Printf("environment session %s: %s\n", session, PyStr(remoteAgentsWindowsGet(data, "env", nil)))
+			fmt.Fprintf(app.Stdout, "environment session %s: %s\n", session, PyStr(remoteAgentsWindowsGet(data, "env", nil)))
 		}
 		return 0
 	}
@@ -576,7 +576,7 @@ func remoteAgentsWindowsDispatch(command string, args Namespace, parser *ArgPars
 		}
 		data := remoteAgentsWindowsCall(hostKey, remoteAgentsWindowsTail, false, 60,
 			NewMap("root", remoteAgentsWindowsAgentRoot(hostKey), "name", name, "lines", lines))
-		fmt.Println(PyStr(remoteAgentsWindowsGet(data, "text", "")))
+		fmt.Fprintln(app.Stdout, PyStr(remoteAgentsWindowsGet(data, "text", "")))
 		return 0
 	}
 	if args.Bool("stop") {

@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 )
 
 var retryActionErrors = []string{"OSError", "RuntimeError", "ValueError", "KeyError", "SubprocessError"}
@@ -98,7 +97,7 @@ func (r *Retry) Failed(kind, detail string) string {
 		log := filepath.Join(logDir, fmt.Sprintf("retry-%s-%s.log", r.Command, UUID4Hex()[:12]))
 		inputs := JSONDumps(r.Inputs, DumpOpts{Indent: -1, SortKeys: true, DefaultStr: true})
 		AtomicText(log, fmt.Sprintf("%s %s %s\nInput fingerprint: %s\n%s: %s\n",
-			IsoFormat(time.Now().UTC()), r.Command, inputs, r.Key, kind, detail))
+			IsoFormat(app.Clock.Now().UTC()), r.Command, inputs, r.Key, kind, detail))
 		logs = append(logs, log)
 		failures.Set(kind, logs)
 		Save(r.Path, failures)

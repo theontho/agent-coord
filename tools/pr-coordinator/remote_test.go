@@ -6,7 +6,9 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode/utf16"
@@ -236,36 +238,42 @@ ssh = "spare"
 	}
 }
 
-func TestCertPrPreparesOnlyTheRequestedPublishedHead(t *testing.T) {
-	c := NewFixture(t)
-	_, head := certCreateGit(c, "feature.txt", "")
-	certGit(c, "", "switch", "trunk")
-	certFakeDraft(c, head, certDraftOpts{})
-	certFakeAgentCoord(c)
-	c.AppendConfig(`
+// certDefaultConfig is a non-routed local certification of "generic".
+const certDefaultConfig = `
 [certification]
 default_targets = ["generic"]
-local_command = ["python3", "-c", "from pathlib import Path; assert Path('feature.txt').exists()"]
+local_command = ["certify"]
 [certification.slots]
 generic = ["local"]
 [hosts.local]
-`)
+`
+
+func TestCertPrPreparesOnlyTheRequestedPublishedHead(t *testing.T) {
+	c := NewFixture(t)
+	head := strings.Repeat("a", 40)
+	g := certNewGit(c, head)
+	certFakeDraft(c, head, certDraftOpts{})
+	certFakeAgentCoord(c)
+	certifiedIn := ""
+	c.Handle("certify", func(inv *Invocation) int { certifiedIn = inv.Dir; return 0 })
+	c.AppendConfig(certDefaultConfig)
 	stale := c.Try("cert-pr", "7", "--head", strings.Repeat("c", 40))
 	if !strings.Contains(stale.Stderr, "head changed") {
 		t.Fatal(stale.Stderr)
 	}
-	if Exists(filepath.Join(c.Root, "wt-cert7")) {
+	if Exists(filepath.Join(c.Root, "wt-cert7")) || g.Ran("worktree add") {
 		t.Fatal("prepared a stale head")
 	}
-	result := c.Run(Opts{Timeout: 10 * time.Second}, "cert-pr", "7", "--head", head)
+	result := c.Try("cert-pr", "7", "--head", head)
 	if result.Code != 0 {
 		t.Fatal(result.Stderr)
 	}
 	if !strings.Contains(result.Stdout, "prepared cert worktree") {
 		t.Fatal(result.Stdout)
 	}
-	if !IsFile(filepath.Join(c.Root, "wt-cert7", "feature.txt")) {
-		t.Fatal("feature.txt missing")
+	wt := Resolve(filepath.Join(c.Root, "wt-cert7"))
+	if certifiedIn != wt || g.Tree(wt) == nil || g.Tree(wt).files != head {
+		t.Fatalf("certified in %q", certifiedIn)
 	}
 	cert := Idx(c.ReadJSON(c.DataPath("state.json")), "certs", 0)
 	if Idx(cert, "status") != "pass" {
@@ -273,163 +281,135 @@ generic = ["local"]
 	}
 }
 
+// certReadOnlyIn fails if git changed anything in dir.
+func certReadOnlyIn(t *testing.T, g *certGit, dir string) {
+	t.Helper()
+	for _, call := range g.Calls() {
+		if strings.HasPrefix(call, Resolve(dir)+": ") {
+			words := strings.Fields(call)
+			switch words[1] {
+			case "status", "rev-parse", "ls-files", "diff", "write-tree", "symbolic-ref":
+			default:
+				t.Fatalf("changed %s: %s", dir, call)
+			}
+		}
+	}
+}
+
 func TestCertWorktreeIsDedicatedEvenWhenImplementerHasTheBranch(t *testing.T) {
 	c := NewFixture(t)
-	implementer, head := certImplementerCheckout(c)
-	c.WriteFile(filepath.Join(implementer, "notes.txt"), "implementer's untracked work")
-	before := certListNames(t, implementer)
+	head := strings.Repeat("a", 40)
+	g := certNewGit(c, head)
+	implementer := filepath.Join(c.Root, "wt-implementer")
+	g.AddTree(implementer, "feature")
 	cert := certMustPrepare(t, c, head, "cert", 7)
 	if cert != Resolve(filepath.Join(c.Root, "wt-cert7")) {
 		t.Fatal(cert)
 	}
-	if certGit(c, cert, "rev-parse", "HEAD") != head || certGit(c, cert, "branch", "--show-current") != "feature" ||
-		certGit(c, cert, "status", "--porcelain") != "" {
-		t.Fatal("cert worktree not clean at head on feature")
+	// The certification worktree shares the implementer's branch.
+	if !g.Ran("worktree add -q --force "+cert+" feature") || g.Tree(cert).files != head {
+		t.Fatal(g.Calls())
 	}
-	if fmt.Sprint(certListNames(t, implementer)) != fmt.Sprint(before) {
-		t.Fatal("implementer files changed")
-	}
-	if certGit(c, implementer, "rev-parse", "HEAD") != head {
-		t.Fatal("implementer moved")
-	}
-	if got := certGit(c, implementer, "status", "--porcelain"); got != "?? notes.txt" {
-		t.Fatal(got)
-	}
+	certReadOnlyIn(t, g, implementer)
 	// A second certification of the same head reuses the dedicated worktree.
 	if got := certMustPrepare(t, c, head, "cert", 7); got != cert {
 		t.Fatal(got)
 	}
+	adds := 0
+	for _, call := range g.Calls() {
+		if strings.Contains(call, "worktree add") {
+			adds++
+		}
+	}
+	if adds != 1 {
+		t.Fatal(g.Calls())
+	}
 	// Training still prefers the implementer's checkout over the certification one.
-	os.Remove(filepath.Join(implementer, "notes.txt"))
 	if got := certMustPrepare(t, c, head, "train", 7); got != Resolve(implementer) {
 		t.Fatal(got)
 	}
+	certReadOnlyIn(t, g, implementer)
 }
 
-func TestCertWorktreeFollowsAPushedBranchButNeverMovesIt(t *testing.T) {
+func TestCertWorktreeRefusesAnImplementerBranchAheadOfThePublishedHead(t *testing.T) {
 	c := NewFixture(t)
-	implementer, head := certImplementerCheckout(c)
+	head, unpushed := strings.Repeat("a", 40), strings.Repeat("d", 40)
+	g := certNewGit(c, head)
+	implementer := filepath.Join(c.Root, "wt-implementer")
+	g.AddTree(implementer, "feature")
 	cert := certMustPrepare(t, c, head, "cert", 7)
-	if cert != Resolve(filepath.Join(c.Root, "wt-cert7")) {
-		t.Fatal(cert)
-	}
-	c.WriteFile(filepath.Join(implementer, "feature.txt"), "second change")
-	certGit(c, implementer, "commit", "-qam", "unpushed")
-	unpushed := certGit(c, implementer, "rev-parse", "HEAD")
+	// The implementer commits without pushing: the published head is stale.
+	g.mu.Lock()
+	g.local["feature"] = unpushed
+	g.tree(Resolve(implementer)).files = unpushed
+	g.mu.Unlock()
 	certPrepareFails(t, c, head, "not at the published head")
-	if certGit(c, "", "rev-parse", "refs/heads/feature") != unpushed || certGit(c, implementer, "status", "--porcelain") != "" {
-		t.Fatal("implementer branch changed")
-	}
-
-	certGit(c, implementer, "push", "-q", "origin", "feature")
+	certReadOnlyIn(t, g, implementer)
+	// Once pushed, the certification worktree follows the shared branch.
+	g.Push(implementer, "feature", unpushed)
 	if got := certMustPrepare(t, c, unpushed, "cert", 7); got != cert {
 		t.Fatal(got)
 	}
-	if certGit(c, cert, "status", "--porcelain") != "" || c.ReadFile(filepath.Join(cert, "feature.txt")) != "second change" {
+	if g.Tree(cert).files != unpushed || !g.Ran("reset -q --hard") {
 		t.Fatal("cert worktree did not follow the pushed branch")
 	}
-
-	// Someone else pushed: the implementer's branch is behind and stays there.
-	other := filepath.Join(c.Root, "other-clone")
-	certGit(c, c.Root, "clone", "-q", "-b", "feature", filepath.Join(c.Root, "remote.git"), other)
-	certGit(c, other, "-c", "user.email=bot@example.invalid", "-c", "user.name=Bot", "commit", "-q", "--allow-empty", "-m", "bot")
-	certGit(c, other, "push", "-q", "origin", "feature")
-	published := certGit(c, other, "rev-parse", "HEAD")
-	certPrepareFails(t, c, published, "not at the published head")
-	if certGit(c, "", "rev-parse", "refs/heads/feature") != unpushed || certGit(c, implementer, "status", "--porcelain") != "" {
-		t.Fatal("implementer branch changed")
-	}
+	certReadOnlyIn(t, g, implementer)
 }
 
 func TestCertWorktreeKeepsUnexplainedChanges(t *testing.T) {
-	c := NewFixture(t)
-	_, head := certCreateGit(c, "feature.txt", "")
-	certGit(c, "", "switch", "trunk")
-	cert := certMustPrepare(t, c, head, "cert", 7)
-	c.WriteFile(filepath.Join(cert, "feature.txt"), "hand edit")
-	certPrepareFails(t, c, head, "dirty worktree")
-	if c.ReadFile(filepath.Join(cert, "feature.txt")) != "hand edit" {
-		t.Fatal("hand edit lost")
-	}
-}
-
-func TestCertWorktreeKeepsAStagedRevertWhenTheBranchHasNotMoved(t *testing.T) {
-	c := NewFixture(t)
-	_, head := certCreateGit(c, "feature.txt", "")
-	certGit(c, "", "switch", "trunk")
-	cert := certMustPrepare(t, c, head, "cert", 7)
-	// The branch reflog holds the base tree, but the branch never moved.
-	certGit(c, cert, "checkout", "HEAD~1", "--", "feature.txt")
-	staged := certGit(c, cert, "diff", "--cached", "--name-only")
-	certPrepareFails(t, c, head, "dirty worktree")
-	if certGit(c, cert, "diff", "--cached", "--name-only") != staged || c.ReadFile(filepath.Join(cert, "feature.txt")) != "initial" {
-		t.Fatal("staged revert lost")
+	for _, change := range []string{" M feature.txt", "M  feature.txt"} { // edit; staged revert
+		t.Run(strings.TrimSpace(change[:2]), func(t *testing.T) {
+			c := NewFixture(t)
+			head := strings.Repeat("a", 40)
+			g := certNewGit(c, head)
+			cert := certMustPrepare(t, c, head, "cert", 7)
+			g.Tree(cert).dirty = change
+			certPrepareFails(t, c, head, "dirty worktree")
+			if g.Tree(cert).dirty != change {
+				t.Fatal("change lost")
+			}
+			certReadOnlyIn(t, g, cert)
+		})
 	}
 }
 
 func TestTrainingNeverUsesTheCertificationWorktree(t *testing.T) {
-	c := NewFixture(t)
-	implementer, head := certImplementerCheckout(c)
-	cert := certMustPrepare(t, c, head, "cert", 7)
-	c.WriteFile(filepath.Join(implementer, "feature.txt"), "second change")
-	certGit(c, implementer, "commit", "-qam", "pushed")
-	certGit(c, implementer, "push", "-q", "origin", "feature")
-	pushed := certGit(c, implementer, "rev-parse", "HEAD")
-	certGit(c, "", "worktree", "remove", implementer)
-	train := certMustPrepare(t, c, pushed, "train", 7)
-	if train != filepath.Join(c.Root, "wt-pr7") {
-		t.Fatal(train)
-	}
-	if certGit(c, train, "rev-parse", "HEAD") != pushed || certGit(c, train, "status", "--porcelain") != "" {
-		t.Fatal("train worktree not at pushed head")
-	}
-	if c.ReadFile(filepath.Join(cert, "feature.txt")) != "changed on branch" {
-		t.Fatal("cert worktree changed by training")
-	}
-	// Certification then catches up with the branch it shares with training.
-	if got := certMustPrepare(t, c, pushed, "cert", 7); got != cert {
-		t.Fatal(got)
-	}
-	if c.ReadFile(filepath.Join(cert, "feature.txt")) != "second change" {
-		t.Fatal("cert worktree did not catch up")
+	for _, pr := range []int{7, 8} { // the PR's own and another PR's certification worktree
+		t.Run(strconv.Itoa(pr), func(t *testing.T) {
+			c := NewFixture(t)
+			head, pushed := strings.Repeat("a", 40), strings.Repeat("e", 40)
+			g := certNewGit(c, head)
+			implementer := filepath.Join(c.Root, "wt-implementer")
+			g.AddTree(implementer, "feature")
+			cert := certMustPrepare(t, c, head, "cert", 7)
+			g.Push(implementer, "feature", pushed)
+			g.RemoveTree(implementer)
+			train := certMustPrepare(t, c, pushed, "train", pr)
+			if train != filepath.Join(c.Root, fmt.Sprintf("wt-pr%d", pr)) {
+				t.Fatal(train)
+			}
+			if g.Tree(train).files != pushed || !g.Ran("worktree add -q --force "+train+" feature") {
+				t.Fatal(g.Calls())
+			}
+			certReadOnlyIn(t, g, cert)
+			if pr != 7 {
+				return
+			}
+			// Certification then catches up with the branch it shares with training.
+			if got := certMustPrepare(t, c, pushed, "cert", 7); got != cert {
+				t.Fatal(got)
+			}
+			if g.Tree(cert).files != pushed {
+				t.Fatal("cert worktree did not catch up")
+			}
+		})
 	}
 }
 
-func TestTrainingNeverUsesAnotherPrsCertificationWorktree(t *testing.T) {
+func TestIsCertTreeRespectsTheConfiguredPattern(t *testing.T) {
 	c := NewFixture(t)
-	implementer, head := certImplementerCheckout(c)
-	cert := certMustPrepare(t, c, head, "cert", 7)
-	if cert != Resolve(filepath.Join(c.Root, "wt-cert7")) {
-		t.Fatal(cert)
-	}
-	c.WriteFile(filepath.Join(implementer, "feature.txt"), "second change")
-	certGit(c, implementer, "commit", "-qam", "pushed")
-	certGit(c, implementer, "push", "-q", "origin", "feature")
-	pushed := certGit(c, implementer, "rev-parse", "HEAD")
-	certGit(c, "", "worktree", "remove", implementer)
-
-	// PR 8 reuses the same branch while wt-cert7 is its only checkout.
-	train := certMustPrepare(t, c, pushed, "train", 8)
-	if train != filepath.Join(c.Root, "wt-pr8") {
-		t.Fatal(train)
-	}
-	if certGit(c, train, "rev-parse", "HEAD") != pushed || certGit(c, train, "status", "--porcelain") != "" {
-		t.Fatal("train worktree not at pushed head")
-	}
-	if c.ReadFile(filepath.Join(cert, "feature.txt")) != "changed on branch" {
-		t.Fatal("cert worktree changed by training")
-	}
-
-	// is_cert_tree respects configured cert_pattern and worktree_root.
-	custom := filepath.Join(c.Root, "custom.toml")
-	c.WriteFile(custom, strings.Replace(c.ReadFile(c.Config), "[paths]\n", "[paths]\ncert_pattern = \"cert.pr-{pr}\"\n", 1))
-	project, err := NewProject("gadgets", ProjectOpts{ConfigFile: custom, DataDir: c.Data, ReadConfig: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	old := P
-	P = project
-	defer func() { P = old }()
+	c.WriteConfig(strings.Replace(c.ReadFile(c.Config), "[paths]\n", "[paths]\ncert_pattern = \"cert.pr-{pr}\"\n", 1))
+	certInProcess(t, c)
 	if !worktreesIsCertTree(filepath.Join(c.Root, "cert.pr-7")) ||
 		worktreesIsCertTree(filepath.Join(c.Root, "certXpr-7")) ||
 		worktreesIsCertTree(filepath.Join(c.Root, "wt-cert7")) ||
@@ -438,47 +418,15 @@ func TestTrainingNeverUsesAnotherPrsCertificationWorktree(t *testing.T) {
 	}
 }
 
-func TestCertPrWaitsForAnOlderRunToReleaseTheCertWorktree(t *testing.T) {
-	c := NewFixture(t)
-	_, head := certCreateGit(c, "feature.txt", "")
-	certGit(c, "", "switch", "trunk")
-	certFakeDraft(c, head, certDraftOpts{})
-	certFakeAgentCoord(c)
-	c.AppendConfig(`
-[certification]
-default_targets = ["generic"]
-local_command = ["python3", "-c", "pass"]
-[certification.slots]
-generic = ["local"]
-[hosts.local]
-`)
-	release := certHoldLock(t, c, "cert-worktree-pr-7.lock")
-	newer := c.Background("cert-pr", "7", "--head", head)
-	time.Sleep(1500 * time.Millisecond)
-	if newer.Exited() {
-		t.Fatal("did not wait for the older run")
-	}
-	if Exists(filepath.Join(c.Root, "wt-cert7")) {
-		t.Fatal("prepared while the older run held the worktree")
-	}
-	release()
-	code, stdout, stderr, ok := newer.Wait(15 * time.Second)
-	if !ok || code != 0 {
-		t.Fatalf("exit %d: %s", code, stderr)
-	}
-	if !strings.Contains(stdout, "waiting for an older certification") || !strings.Contains(stdout, "prepared cert worktree") {
-		t.Fatal(stdout)
-	}
-}
-
 func Test1632PendingOrActionableReviewBlocksCertificationUntilForced(t *testing.T) {
 	c := NewFixture(t)
-	_, head := certCreateGit(c, "feature.txt", "")
-	certGit(c, "", "switch", "trunk")
+	head := strings.Repeat("a", 40)
+	certNewGit(c, head)
 	certFakeAgentCoord(c)
+	c.Handle("certify", Reply("", 0))
 	c.AppendConfig(`
 [certification]
-local_command = ["true"]
+local_command = ["certify"]
 [certification.slots]
 generic = ["local"]
 [hosts.local]
@@ -497,7 +445,7 @@ generic = ["local"]
 			t.Fatal("prepared an unsettled head")
 		}
 	}
-	result := c.Run(Opts{Check: true, Timeout: 10 * time.Second}, "cert-pr", "7", "generic", "--force")
+	result := c.Run(Opts{Check: true}, "cert-pr", "7", "generic", "--force")
 	if !strings.Contains(result.Stderr, "WARNING") || !IsDir(filepath.Join(c.Root, "wt-cert7")) {
 		t.Fatal(result.Stderr)
 	}
@@ -505,23 +453,29 @@ generic = ["local"]
 
 func Test1632PolicyRouterKeepsWorkflowSmokeHostedAndNeverProvisions(t *testing.T) {
 	c := NewFixture(t)
-	_, head := certCreateGit(c, "feature.txt", "")
-	certGit(c, "", "push", "origin", "HEAD:refs/pull/7/head")
-	certGit(c, "", "switch", "trunk")
-	base := certGit(c, "", "rev-parse", "HEAD")
+	head := strings.Repeat("a", 40)
+	certNewGit(c, head)
+	base := certBase
 	certFakeDraft(c, head, certDraftOpts{Base: base})
-	// Unlike the Python test, keep the host controller hermetic.
 	certFakeAgentCoord(c)
 	ran := filepath.Join(c.Root, "cert-command")
-	router := `print('routed=true\ncli=false\nrequired_layers=["generic", "linux-x64"]\nmove_modules=[]')`
+	c.Handle("router", Reply("routed=true\ncli=false\nrequired_layers=[\"generic\", \"linux-x64\"]\nmove_modules=[]\n", 0))
+	c.Handle("cleanup", func(inv *Invocation) int {
+		os.WriteFile(filepath.Join(inv.Dir, "unexpected-cleanup"), nil, 0o644)
+		return 0
+	})
+	c.Handle("certify", func(inv *Invocation) int {
+		os.WriteFile(inv.Args[1], []byte(inv.Args[2]), 0o644)
+		return 0
+	})
 	c.AppendConfig(`
 [certification]
 ready_router_format = "actions"
-ready_router = ` + JSONCompact([]any{"python3", "-c", router, "{base}", "{head}"}) + `
+ready_router = ["router", "{base}", "{head}"]
 controller_prepare = ["must-not-provision"]
 local_prepare = ["must-not-provision"]
-local_cleanup = ["python3", "-c", "from pathlib import Path; Path('unexpected-cleanup').touch()"]
-local_command = ["python3", "-c", "from pathlib import Path; import sys; Path(sys.argv[1]).write_text(sys.argv[2])", ` + jsonQuote(ran) + `, "{layer}"]
+local_cleanup = ["cleanup"]
+local_command = ["certify", ` + jsonQuote(ran) + `, "{layer}"]
 [certification.slots]
 generic = ["local"]
 linux = ["local"]
@@ -531,14 +485,17 @@ linux = "platform"
 platform = "linux-x64"
 slots = 2
 `)
-	c.Run(Opts{Check: true, Timeout: 10 * time.Second}, "cert-pr", "7")
+	c.Command("cert-pr", "7")
 	if c.ReadFile(ran) != "generic" {
 		t.Fatal(c.ReadFile(ran))
 	}
 	if Exists(filepath.Join(c.Root, "wt-cert7", "unexpected-cleanup")) {
 		t.Fatal("cleanup ran")
 	}
-	rerun := c.Run(Opts{Check: true, Timeout: 10 * time.Second}, "cert-pr", "7")
+	if len(c.Runner.CallsTo("must-not-provision")) != 0 {
+		t.Fatal("provisioned")
+	}
+	rerun := c.Command("cert-pr", "7")
 	if !strings.Contains(rerun.Stdout, "already settled") {
 		t.Fatal(rerun.Stdout)
 	}
@@ -566,22 +523,35 @@ func TestIssue38RemoteCertCleansUpIfHostBecomesBusy(t *testing.T) {
 	certRoutedCheckout(t, true, false, "after-prepare", nil)
 }
 
+// certAgentCoordCalls installs an agent-coord reporting no reservations
+// that calls each(n) on its n-th call (from 1).
+func certAgentCoordCalls(c *Fixture, each func(n int)) {
+	var mu sync.Mutex
+	calls := 0
+	c.Handle("agent-coord", func(inv *Invocation) int {
+		mu.Lock()
+		calls++
+		n := calls
+		mu.Unlock()
+		each(n)
+		inv.Printf("{}\n")
+		return 0
+	})
+}
+
 func TestRoutedCertWaitsForBusyHostLockBeforeFallingBack(t *testing.T) {
 	c := NewFixture(t)
-	head, base, ran := certSetupRoutedCert(c, nil, "cert_host_wait = 5\ncert_host_poll = 0.05\n", "", nil)
+	head, base, ran, _ := certSetupRoutedCert(c, nil, "cert_host_wait = 5\ncert_host_poll = 0.05\n", "", nil)
 	release := certHoldLock(t, c, "cert-host-local-0.lock")
-	proc := c.Background("cert-pr", "7", "--head", head)
-	first := certReadLine(t, proc)
-	if !strings.Contains(first, "waiting for local") {
-		t.Fatal(first)
-	}
-	release()
-	code, stdout, stderr, ok := proc.Wait(10 * time.Second)
-	if !ok || code != 0 {
-		t.Fatalf("exit %d: %s", code, stderr)
-	}
-	if strings.Count(stdout, "waiting for local") != 1 || strings.Contains(stdout, "hosted fallback") {
-		t.Fatal(stdout)
+	// The first probe finds the host busy; the slot frees before the retry.
+	certAgentCoordCalls(c, func(n int) {
+		if n == 2 {
+			release()
+		}
+	})
+	result := c.Command("cert-pr", "7", "--head", head)
+	if strings.Count(result.Stdout, "waiting for local") != 1 || strings.Contains(result.Stdout, "hosted fallback") {
+		t.Fatal(result.Stdout)
 	}
 	if c.ReadFile(ran) != "generic" {
 		t.Fatal("certifier did not run")
@@ -591,13 +561,17 @@ func TestRoutedCertWaitsForBusyHostLockBeforeFallingBack(t *testing.T) {
 
 func TestRoutedCertWaitsForBusyCertCapacityThenRunsLocally(t *testing.T) {
 	c := NewFixture(t)
-	counter := filepath.Join(c.Root, "admission-count")
-	check := "from pathlib import Path; p = Path('" + counter + "'); " +
-		"n = int(p.read_text()) + 1 if p.exists() else 1; " +
-		"p.write_text(str(n)); raise SystemExit(0 if n >= 3 else 1)"
-	head, base, ran := certSetupRoutedCert(c, nil, "cert_host_wait = 5\ncert_host_poll = 0.05\n",
-		"cert_admission = "+JSONCompact([]any{"python3", "-c", check})+"\n", nil)
-	result := c.Run(Opts{Check: true, Timeout: 10 * time.Second}, "cert-pr", "7", "--head", head)
+	admissions := 0
+	c.Handle("admission", func(inv *Invocation) int {
+		admissions++
+		if admissions >= 3 {
+			return 0
+		}
+		return 1
+	})
+	head, base, ran, _ := certSetupRoutedCert(c, nil, "cert_host_wait = 5\ncert_host_poll = 0.05\n",
+		"cert_admission = [\"admission\"]\n", nil)
+	result := c.Command("cert-pr", "7", "--head", head)
 	if strings.Count(result.Stdout, "waiting for local") != 1 || strings.Contains(result.Stdout, "hosted fallback") {
 		t.Fatal(result.Stdout)
 	}
@@ -609,9 +583,9 @@ func TestRoutedCertWaitsForBusyCertCapacityThenRunsLocally(t *testing.T) {
 
 func TestRoutedCertFallsBackAfterBoundedHostWaitExpires(t *testing.T) {
 	c := NewFixture(t)
-	head, base, ran := certSetupRoutedCert(c, nil, "cert_host_wait = 0.25\ncert_host_poll = 0.05\n", "", nil)
+	head, base, ran, _ := certSetupRoutedCert(c, nil, "cert_host_wait = 0.25\ncert_host_poll = 0.05\n", "", nil)
 	release := certHoldLock(t, c, "cert-host-local-0.lock")
-	result := c.Run(Opts{Check: true, Timeout: 10 * time.Second}, "cert-pr", "7", "--head", head)
+	result := c.Command("cert-pr", "7", "--head", head)
 	release()
 	if strings.Count(result.Stdout, "waiting for local") != 1 || !strings.Contains(result.Stdout, "hosted fallback for generic") {
 		t.Fatal(result.Stdout)
@@ -624,25 +598,24 @@ func TestRoutedCertFallsBackAfterBoundedHostWaitExpires(t *testing.T) {
 
 func TestRoutedCertStopsWaitingWhenHeadMoves(t *testing.T) {
 	c := NewFixture(t)
-	head, base, ran := certSetupRoutedCert(c, nil, "cert_host_wait = 5\ncert_host_poll = 0.05\n", "", nil)
+	head, base, ran, _ := certSetupRoutedCert(c, nil, "cert_host_wait = 5\ncert_host_poll = 0.05\n", "", nil)
+	draft := certNewDraft(c, head, certDraftOpts{Base: base})
+	c.Handle("gh", draft.handle)
 	release := certHoldLock(t, c, "cert-host-local-0.lock")
 	defer release()
-	proc := c.Background("cert-pr", "7", "--head", head)
-	first := certReadLine(t, proc)
-	if !strings.Contains(first, "waiting for local") {
-		t.Fatal(first)
+	// The head moves once the first probe found the host busy.
+	certAgentCoordCalls(c, func(n int) {
+		if n == 1 {
+			draft.SetHead(strings.Repeat("b", 40))
+		}
+	})
+	started := c.Clock.Now()
+	result := c.Try("cert-pr", "7", "--head", head)
+	if result.Code != 1 || !strings.Contains(result.Stdout, "waiting for local") || !strings.Contains(result.Stderr, "head changed") {
+		t.Fatalf("exit %d: %s%s", result.Code, result.Stdout, result.Stderr)
 	}
-	movedAt := time.Now()
-	certFakeDraft(c, strings.Repeat("b", 40), certDraftOpts{Base: base})
-	code, _, stderr, ok := proc.Wait(10 * time.Second)
-	if !ok || code != 1 {
-		t.Fatalf("exit %d: %s", code, stderr)
-	}
-	if time.Since(movedAt) >= 3*time.Second {
+	if c.Clock.Now().Sub(started) >= 3*time.Second {
 		t.Fatal("kept waiting after the head moved")
-	}
-	if !strings.Contains(stderr, "head changed") {
-		t.Fatal(stderr)
 	}
 	if Exists(ran) || Exists(filepath.Join(c.Root, "wt-cert7")) || Exists(c.DataPath("cert-plans", "7-"+head+"-"+base+".json")) {
 		t.Fatal("certified or saved a plan for a moved head")
@@ -651,10 +624,10 @@ func TestRoutedCertStopsWaitingWhenHeadMoves(t *testing.T) {
 
 func TestRoutedCertDoesNotWaitWhenNoLocalHostMapsToLayer(t *testing.T) {
 	c := NewFixture(t)
-	head, base, ran := certSetupRoutedCert(c, []string{"generic", "macos-arm64"}, "cert_host_wait = 600\ncert_host_poll = 30\n", "", nil)
-	started := time.Now()
-	result := c.Run(Opts{Check: true, Timeout: 10 * time.Second}, "cert-pr", "7", "--head", head)
-	if time.Since(started) >= 5*time.Second {
+	head, base, ran, _ := certSetupRoutedCert(c, []string{"generic", "macos-arm64"}, "cert_host_wait = 600\ncert_host_poll = 30\n", "", nil)
+	started := c.Clock.Now()
+	result := c.Command("cert-pr", "7", "--head", head)
+	if c.Clock.Now().Sub(started) >= 5*time.Second {
 		t.Fatal("waited for an unmapped layer")
 	}
 	if strings.Contains(result.Stdout, "waiting for") || !strings.Contains(result.Stdout, "hosted fallback for macos-arm64") {
@@ -668,34 +641,25 @@ func TestRoutedCertDoesNotWaitWhenNoLocalHostMapsToLayer(t *testing.T) {
 
 func TestRoutedCertRunsTwoLayersSequentiallyOnSingleSlotHost(t *testing.T) {
 	c := NewFixture(t)
-	_, head := certCreateGit(c, "feature.txt", "")
-	certGit(c, "", "push", "origin", "HEAD:refs/pull/7/head")
-	certGit(c, "", "switch", "trunk")
-	base := certGit(c, "", "rev-parse", "HEAD")
-	certFakeDraft(c, head, certDraftOpts{Base: base})
-	certFakeAgentCoord(c)
+	head, base, _, _ := certSetupRoutedCert(c, []string{"generic", "linux-x64"},
+		"cert_host_wait = 5\ncert_host_poll = 0.05\n[certification.layers]\nlinux = \"platform\"\n", "",
+		func() *string { s := "generic = [\"local\"]\nlinux = [\"local\"]\n"; return &s }())
 	ran := filepath.Join(c.Root, "cert-layers")
-	router := "import json, sys; print(json.dumps(" +
-		"{'layers': ['generic', 'linux-x64'], 'base': sys.argv[1], 'head': sys.argv[2]}))"
-	record := "from pathlib import Path; import sys; " +
-		"p = Path(sys.argv[1]); " +
-		"p.write_text((p.read_text() if p.exists() else '') + sys.argv[2] + '\\n')"
-	c.AppendConfig(`
-[certification]
-cert_host_wait = 5
-cert_host_poll = 0.05
-ready_router = ` + JSONCompact([]any{"python3", "-c", router, "{base}", "{head}"}) + `
-local_command = ["python3", "-c", ` + jsonQuote(record) + `, ` + jsonQuote(ran) + `, "{layer}"]
-[certification.layers]
-linux = "platform"
-[certification.slots]
-generic = ["local"]
-linux = ["local"]
-[hosts.local]
-platform = "linux-x64"
-slots = 1
-`)
-	result := c.Run(Opts{Check: true, Timeout: 10 * time.Second}, "cert-pr", "7", "--head", head)
+	var mu sync.Mutex
+	c.Handle("certify", func(inv *Invocation) int {
+		mu.Lock()
+		defer mu.Unlock()
+		certAppend(ran, inv.Args[2]+"\n")
+		return 0
+	})
+	// The waiting layer's retries (after the two initial probes) find the
+	// single slot only once the first layer released it.
+	certAgentCoordCalls(c, func(n int) {
+		for i := 0; n > 2 && i < 1000 && !certLockFree(c, "cert-host-local-0.lock"); i++ {
+			time.Sleep(10 * time.Millisecond)
+		}
+	})
+	result := c.Command("cert-pr", "7", "--head", head)
 	if strings.Contains(result.Stdout, "hosted fallback") {
 		t.Fatal(result.Stdout)
 	}
@@ -770,18 +734,14 @@ func TestAdmitCertHostDoesNotRetryAfterDeadlineExpires(t *testing.T) {
 func TestRoutedCertCancelsBusyHostWaitersWhenWorktreeLockIsBlocked(t *testing.T) {
 	c := NewFixture(t)
 	slots := "generic = [\"local\"]\nlinux = [\"busy-linux\"]\n"
-	head, base, ran := certSetupRoutedCert(c, []string{"generic", "linux-x64"},
+	head, base, ran, _ := certSetupRoutedCert(c, []string{"generic", "linux-x64"},
 		"cert_host_wait = 600\ncert_host_poll = 30\n[certification.layers]\nlinux = \"platform\"\n",
 		"[hosts.busy-linux]\nplatform = \"linux-x64\"\nslots = 1\n", &slots)
 	releaseHost := certHoldLock(t, c, "cert-host-busy-linux-0.lock")
 	releaseWt := certHoldLock(t, c, "worktree-pr-7.lock")
-	started := time.Now()
-	result := c.Run(Opts{Check: true, Timeout: 10 * time.Second}, "cert-pr", "7", "--head", head)
+	result := c.Command("cert-pr", "7", "--head", head)
 	releaseWt()
 	releaseHost()
-	if time.Since(started) >= 5*time.Second {
-		t.Fatal("kept waiting")
-	}
 	if !strings.Contains(result.Stdout, "hosted fallback for generic, linux-x64") {
 		t.Fatal(result.Stdout)
 	}
@@ -793,11 +753,11 @@ func TestRoutedCertCancelsBusyHostWaitersWhenWorktreeLockIsBlocked(t *testing.T)
 
 func TestRouterLayersRetriesTransientGitFetchLockFailure(t *testing.T) {
 	c := NewFixture(t)
-	head, base, ran := certSetupRoutedCert(c, nil, "", "", nil)
-	attempts := certInstallFlakyFetchGit(c, 2)
-	result := c.Run(Opts{Check: true, Timeout: 15 * time.Second}, "cert-pr", "7", "--head", head)
-	if c.ReadFile(attempts) != "3" {
-		t.Fatal(c.ReadFile(attempts))
+	head, base, ran, g := certSetupRoutedCert(c, nil, "", "", nil)
+	g.fetchFailures = 2
+	result := c.Command("cert-pr", "7", "--head", head)
+	if g.routerFetches != 3 {
+		t.Fatal(g.routerFetches)
 	}
 	if strings.Contains(result.Stdout, "hosted fallback") || c.ReadFile(ran) != "generic" {
 		t.Fatal(result.Stdout)
@@ -807,12 +767,12 @@ func TestRouterLayersRetriesTransientGitFetchLockFailure(t *testing.T) {
 
 func TestRouterUnavailableExitsNonzeroWithoutSavingCompletePlan(t *testing.T) {
 	c := NewFixture(t)
-	head, base, ran := certSetupRoutedCert(c, nil, "", "", nil)
+	head, base, ran, g := certSetupRoutedCert(c, nil, "", "", nil)
 	planPath := c.DataPath("cert-plans", "7-"+head+"-"+base+".json")
-	attempts := certInstallFlakyFetchGit(c, 10)
-	failed := c.Run(Opts{Timeout: 15 * time.Second}, "cert-pr", "7", "--head", head)
-	if failed.Code != 1 || c.ReadFile(attempts) != "4" {
-		t.Fatalf("exit %d attempts %s", failed.Code, c.ReadFile(attempts))
+	g.fetchFailures = 10
+	failed := c.Try("cert-pr", "7", "--head", head)
+	if failed.Code != 1 || g.routerFetches != 4 {
+		t.Fatalf("exit %d attempts %d", failed.Code, g.routerFetches)
 	}
 	if !strings.Contains(failed.Stderr, "ready router unavailable") || !strings.Contains(failed.Stderr, "cannot lock ref") {
 		t.Fatal(failed.Stderr)
@@ -821,8 +781,8 @@ func TestRouterUnavailableExitsNonzeroWithoutSavingCompletePlan(t *testing.T) {
 		t.Fatal("saved a plan or certified")
 	}
 	// Once the fetch/router recovers, a later run certifies locally instead of seeing a settled fallback plan.
-	os.Remove(filepath.Join(c.Root, "git"))
-	recovered := c.Run(Opts{Check: true, Timeout: 15 * time.Second}, "cert-pr", "7", "--head", head)
+	g.fetchFailures = 0
+	recovered := c.Command("cert-pr", "7", "--head", head)
 	if strings.Contains(recovered.Stdout, "hosted fallback") || c.ReadFile(ran) != "generic" {
 		t.Fatal(recovered.Stdout)
 	}
@@ -831,19 +791,22 @@ func TestRouterUnavailableExitsNonzeroWithoutSavingCompletePlan(t *testing.T) {
 
 func TestRouterCommandFailureExitsNonzeroWithoutSavingCompletePlan(t *testing.T) {
 	c := NewFixture(t)
-	_, head := certCreateGit(c, "feature.txt", "")
-	certGit(c, "", "push", "origin", "HEAD:refs/pull/7/head")
-	certGit(c, "", "switch", "trunk")
-	base := certGit(c, "", "rev-parse", "HEAD")
+	head := strings.Repeat("a", 40)
+	certNewGit(c, head)
+	base := certBase
 	certFakeDraft(c, head, certDraftOpts{Base: base})
+	c.Handle("router", func(inv *Invocation) int {
+		inv.Errorf("router boom\n")
+		return 2
+	})
 	c.AppendConfig(`
 [certification]
-ready_router = ["python3", "-c", "import sys; print('router boom', file=sys.stderr); raise SystemExit(2)"]
+ready_router = ["router"]
 [certification.slots]
 generic = ["local"]
 [hosts.local]
 `)
-	failed := c.Run(Opts{Timeout: 10 * time.Second}, "cert-pr", "7", "--head", head)
+	failed := c.Try("cert-pr", "7", "--head", head)
 	if failed.Code != 1 || !strings.Contains(failed.Stderr, "ready router unavailable") || !strings.Contains(failed.Stderr, "router boom") {
 		t.Fatalf("exit %d: %s", failed.Code, failed.Stderr)
 	}
@@ -854,9 +817,28 @@ generic = ["local"]
 
 func TestRtRefusesThirdIdenticalFailureBeforePreparingTheWorker(t *testing.T) {
 	c := NewFixture(t)
-	certCreateGit(c, "", "")
-	c.FakeGh("")
-	calls := filepath.Join(c.Root, "remote-calls")
+	if err := os.MkdirAll(c.Checkout, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	c.Handle("git", func(inv *Invocation) int {
+		if !inv.Has("rev-parse") {
+			inv.Errorf("unexpected git %v\n", inv.Args)
+			return 1
+		}
+		inv.Printf("%s\n", strings.Repeat("a", 40))
+		return 0
+	})
+	c.Handle("gh", Reply("", 0))
+	c.Handle("rsync", Reply("", 0))
+	var calls []string
+	c.Handle("ssh", func(inv *Invocation) int {
+		line := strings.Join(inv.Args[1:], " ")
+		calls = append(calls, line)
+		if strings.HasSuffix(line, "failing-command") {
+			return 42
+		}
+		return 0
+	})
 	c.AppendConfig(`
 [hosts.worker]
 ssh = "worker"
@@ -865,9 +847,7 @@ checkout = "~/src/gadgets"
 [remote_tests]
 prepare = ["prepare-worker"]
 `)
-	certWriteExec(c, filepath.Join(c.Root, "rsync"), "#!/bin/sh\nexit 0\n")
-	certWriteExec(c, filepath.Join(c.Root, "ssh"), "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '"+calls+"'\n"+
-		"case \"$*\" in *failing-command) exit 42 ;; *) exit 0 ;; esac\n")
+	prepares := func() int { return strings.Count(strings.Join(calls, "\n"), "prepare-worker") }
 	args := []string{"rt", "worker", c.Checkout, "--"}
 	for range 2 {
 		result := c.Try(append(args, "failing-command")...)
@@ -875,15 +855,15 @@ prepare = ["prepare-worker"]
 			t.Fatalf("exit %d: %s", result.Code, result.Stderr)
 		}
 	}
-	before := c.ReadFile(calls)
-	if strings.Count(before, "prepare-worker") != 2 {
-		t.Fatal(before)
+	if prepares() != 2 {
+		t.Fatal(calls)
 	}
+	before := len(calls)
 	result := c.Try(append(args, "failing-command")...)
 	if result.Code == 0 || !strings.Contains(result.Stderr, "third identical attempt refused") {
 		t.Fatalf("exit %d: %s", result.Code, result.Stderr)
 	}
-	if c.ReadFile(calls) != before {
+	if len(calls) != before {
 		t.Fatal("prepared the worker again")
 	}
 	logs, _ := filepath.Glob(c.DataPath("logs", "retry-rt-*.log"))
@@ -896,7 +876,7 @@ prepare = ["prepare-worker"]
 		}
 	}
 	c.Command(append(args, "different-command")...)
-	if !strings.Contains(c.ReadFile(calls), "different-command") {
+	if !strings.HasSuffix(calls[len(calls)-1], "different-command") {
 		t.Fatal("different command did not run")
 	}
 }
@@ -929,8 +909,8 @@ func Test1632ReconcileLeavesLiveRoutedCertificationRunning(t *testing.T) {
 	if err := os.MkdirAll(c.Data, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	c.FakeGh("exit 91\n")
-	certWriteExec(c, filepath.Join(c.Root, "ps"), "#!/bin/sh\nprintf '%s\\n' 'python3 pr-coord --project gadgets cert-pr 7'\n")
+	c.Handle("gh", Reply("", 91))
+	c.Handle("ps", Reply("python3 pr-coord --project gadgets cert-pr 7\n", 0))
 	existing := Must(`{"certs": [{"pr": 7, "target": "generic", "status": "running", "pid": 42, "sha": "` + strings.Repeat("a", 40) + `"}]}`)
 	c.WriteJSON(c.DataPath("state.json"), existing)
 	c.Command("reconcile")

@@ -9,7 +9,6 @@ import (
 	"regexp"
 	"sort"
 	"strings"
-	"time"
 )
 
 // ReviewState is the current-head review gate.
@@ -48,7 +47,7 @@ func (s ReviewState) Settled() bool {
 var certPolicyTime = UnixNow
 
 // certPolicySleep is time.sleep for fetch retries (patchable).
-var certPolicySleep = func(seconds float64) { time.Sleep(time.Duration(seconds * float64(time.Second))) }
+var certPolicySleep = sleepSeconds
 
 // certPolicyRun is subprocess.run for the router (patchable).
 var certPolicyRun = Run

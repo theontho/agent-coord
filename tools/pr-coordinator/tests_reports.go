@@ -15,7 +15,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -638,7 +637,7 @@ func testsReportsPickRuns(runs []any) []any {
 
 // testsReportsRefresh collects local and hosted reports into REPORTS.
 func testsReportsRefresh(localOnly bool) {
-	now := time.Now().UTC()
+	now := app.Clock.Now().UTC()
 	after := now.Add(-evidenceDays(testsReportsWindow()))
 	MkdirMode(testsReportsReportCache(), 0o777, false, true)
 	var hosts []string
@@ -679,8 +678,8 @@ func testsReportsRefresh(localOnly bool) {
 	for _, r := range targets {
 		selected.Add(testsReportsHostedStage(evidenceAsMap(r)), 1)
 	}
-	fmt.Printf("Selected %s hosted workflows\n", selected.Repr())
-	os.Stdout.Sync()
+	fmt.Fprintf(app.Stdout, "Selected %s hosted workflows\n", selected.Repr())
+	flushStdout()
 	type hostedResult struct {
 		reports []any
 		err     string
@@ -731,8 +730,8 @@ func testsReportsRefresh(localOnly bool) {
 	}
 	testsInventorySave(testsReportsReports(), NewMap(
 		"from", testsInventoryStamp(after), "to", testsInventoryStamp(now), "sources", sources, "reports", evidence))
-	fmt.Printf("%d usable reports; %d hosted errors\n", len(evidence), errs)
-	os.Stdout.Sync()
+	fmt.Fprintf(app.Stdout, "%d usable reports; %d hosted errors\n", len(evidence), errs)
+	flushStdout()
 	for _, s := range sources {
 		source := evidenceAsMap(s)
 		shown := NewMap()
@@ -743,8 +742,8 @@ func testsReportsRefresh(localOnly bool) {
 				shown.Set(k, source.Get(k))
 			}
 		}
-		fmt.Println(PyRepr(shown))
-		os.Stdout.Sync()
+		fmt.Fprintln(app.Stdout, PyRepr(shown))
+		flushStdout()
 	}
 }
 

@@ -186,16 +186,16 @@ func wtCleanMain(args []string) int {
 		worktree := resolvePath(path)
 		if worktree == P.Checkout || !registered[worktree] || active[worktree] ||
 			!isRelativeTo(worktree, P.Worktrees) || worktree == P.Worktrees {
-			fmt.Printf("SKIP %s: not a finished managed worktree\n", worktree)
+			fmt.Fprintf(app.Stdout, "SKIP %s: not a finished managed worktree\n", worktree)
 			continue
 		}
 		if strings.TrimSpace(wtCleanGit(worktree, "status", "--porcelain", "--untracked-files=normal")) != "" {
-			fmt.Printf("SKIP %s: dirty\n", worktree)
+			fmt.Fprintf(app.Stdout, "SKIP %s: dirty\n", worktree)
 			continue
 		}
 		head := strings.TrimSpace(wtCleanGit(worktree, "rev-parse", "HEAD"))
 		if strings.TrimSpace(wtCleanGit(P.Checkout, "for-each-ref", "--contains", head, "refs/remotes")) == "" {
-			fmt.Printf("SKIP %s: local head not reachable from a remote-tracking ref\n", worktree)
+			fmt.Fprintf(app.Stdout, "SKIP %s: local head not reachable from a remote-tracking ref\n", worktree)
 			continue
 		}
 		var others []string
@@ -205,15 +205,15 @@ func wtCleanMain(args []string) int {
 			}
 		}
 		if link := wtCleanInboundLink(worktree, others); link != "" {
-			fmt.Printf("SKIP %s: %s depends on it; relocate the shared input first\n", worktree, link)
+			fmt.Fprintf(app.Stdout, "SKIP %s: %s depends on it; relocate the shared input first\n", worktree, link)
 			continue
 		}
 		if opts.Bool("apply") {
 			wtCleanArchive(worktree)
 			wtCleanGit(P.Checkout, "worktree", "remove", worktree)
-			fmt.Printf("Removed %s\n", worktree)
+			fmt.Fprintf(app.Stdout, "Removed %s\n", worktree)
 		} else {
-			fmt.Printf("Would archive and remove %s\n", worktree)
+			fmt.Fprintf(app.Stdout, "Would archive and remove %s\n", worktree)
 		}
 	}
 	return 0

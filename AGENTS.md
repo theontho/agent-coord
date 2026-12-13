@@ -5,8 +5,11 @@
 - `tools/pr-coordinator/` is a Go program (`pr-coord`). Run `go vet ./... &&
   go test ./...` there (`gofmt -l .` must be empty). Keep its CLI output, data
   files and JSON formats unchanged (see `pyjson.go`): deployments rely on them.
-  Its tests use `python3` for fake `gh`/`ssh` scripts. Test landing changes
-  with local Git and a fake `gh`, never a live project. Keep real project
+  Unit tests run the CLI in-process (`Fixture.Run`) with Go fakes for every
+  external program (`c.Handle("gh", ...)`) and a fake clock; tests that need
+  real Git or several processes go in `integration_*_test.go`
+  (`//go:build integration`, `go test -tags integration ./...`). Test landing
+  changes with local Git and a fake `gh`, never a live project. Keep real project
   settings in `~/.config/pr-coordinator/` and datasets in
   `~/.local/state/pr-coordinator/`; only the example configuration belongs here.
 - skill-dump (github.com/theontho/skill-dump) installs these tools from

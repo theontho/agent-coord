@@ -12,7 +12,7 @@ import (
 )
 
 // Patchable for tests.
-var loopsSleep = func(seconds float64) { time.Sleep(time.Duration(seconds * float64(time.Second))) }
+var loopsSleep = sleepSeconds
 
 func init() {
 	for _, name := range []string{"supervise", "collect"} {
@@ -53,7 +53,7 @@ func loopsHeadline() {
 	hours, _ := AsFloat(P.Get("dashboard", "headline_hours", 24))
 	start := P.Get("dashboard", "headline_since", nil)
 	if !Truthy(start) {
-		start = Strftime("%Y-%m-%dT%H:%M:%SZ", time.Now().UTC().Add(-time.Duration(hours*float64(time.Hour))))
+		start = Strftime("%Y-%m-%dT%H:%M:%SZ", app.Clock.Now().UTC().Add(-time.Duration(hours*float64(time.Hour))))
 	}
 	merged := landingJSONGh("pr", "list", "--state", "merged", "--search", "merged:>="+PyStr(start),
 		"--limit", "500", "--json", "number")
@@ -115,7 +115,7 @@ func loopsTouch(path string) {
 		panic(FromOSError(err, path))
 	}
 	f.Close()
-	now := time.Now()
+	now := app.Clock.Now()
 	os.Chtimes(path, now, now)
 }
 
@@ -222,7 +222,7 @@ func loopsSuperviseCycle() {
 			if e.IsA("BlockingIOError") {
 				continue
 			}
-			fmt.Fprintf(os.Stderr, "supervise #%s: %s\n", PyStr(nv), e.Msg)
+			fmt.Fprintf(app.Stderr, "supervise #%s: %s\n", PyStr(nv), e.Msg)
 		}
 	}
 }
@@ -300,7 +300,7 @@ func loopsCollectCycle(tick int, mutate bool) {
 	}
 	for _, command := range jobs {
 		if e := Try(func() { Run(CLI(command), RunOpts{Check: true, Timeout: 1200}) }, "OSError", "SubprocessError"); e != nil {
-			fmt.Fprintf(os.Stderr, "collect %s: %s\n", command, e.Msg)
+			fmt.Fprintf(app.Stderr, "collect %s: %s\n", command, e.Msg)
 		}
 	}
 }
@@ -332,7 +332,7 @@ func loopsLoop(kind string, args []string) int {
 			}
 		}, "OSError", "RuntimeError", "ValueError", "KeyError", "SubprocessError")
 		if e != nil {
-			fmt.Fprintf(os.Stderr, "%s: %s\n", kind, e.Msg)
+			fmt.Fprintf(app.Stderr, "%s: %s\n", kind, e.Msg)
 			if once {
 				return 1
 			}

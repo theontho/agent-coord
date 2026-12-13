@@ -316,7 +316,7 @@ func coordMain(argv []string) int {
 				"blocks", optional("blocks"),
 			))
 		})
-		fmt.Println("sent to the coordinator")
+		fmt.Fprintln(app.Stdout, "sent to the coordinator")
 		return 0
 	case cmd == "ask":
 		rows := Questions(false, func(rows []any) []any {
@@ -339,7 +339,7 @@ func coordMain(argv []string) int {
 				"blocks", optional("blocks"),
 			))
 		})
-		fmt.Println(PyStr(rows[len(rows)-1].(*Map).Get("id")))
+		fmt.Fprintln(app.Stdout, PyStr(rows[len(rows)-1].(*Map).Get("id")))
 		return 0
 	case cmd == "answers":
 		for _, q := range LoadList(filepath.Join(P.Data, "questions.json")) {
@@ -348,7 +348,7 @@ func coordMain(argv []string) int {
 			if !Truthy(at) {
 				at = "open"
 			}
-			fmt.Printf("Q%s [%s] %s\n   -> %s\n", PyStr(qm.Get("id")), PyStr(at), PyStr(qm.Get("question")), PyStr(qm.Get("answer")))
+			fmt.Fprintf(app.Stdout, "Q%s [%s] %s\n   -> %s\n", PyStr(qm.Get("id")), PyStr(at), PyStr(qm.Get("question")), PyStr(qm.Get("answer")))
 		}
 		return 0
 	case cmd == "sync":

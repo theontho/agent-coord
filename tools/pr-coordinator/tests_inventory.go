@@ -224,7 +224,7 @@ var testsInventoryJobFields = []string{"id", "name", "conclusion", "started_at",
 var testsInventoryAPIHost = "https://api.github.com"
 
 // testsInventorySleep is patchable (time.sleep).
-var testsInventorySleep = time.Sleep
+var testsInventorySleep = func(d time.Duration) { app.Clock.Sleep(d) }
 
 // JobsAPI reuses HTTPS connections for thousands of immutable GETs and
 // throttles the initial backfill.
@@ -253,7 +253,7 @@ func NewJobsAPI() *JobsAPI {
 func (a *JobsAPI) Page(path string) (*Map, bool) {
 	for attempt := 0; attempt < 3; attempt++ {
 		a.lock.Lock()
-		now := time.Now()
+		now := app.Clock.Now()
 		wait := a.nextRequest.Sub(now)
 		if wait < 0 {
 			wait = 0
@@ -302,7 +302,7 @@ func (a *JobsAPI) Page(path string) (*Map, bool) {
 				delay = time.Duration(n) * time.Second
 			}
 			a.lock.Lock()
-			if until := time.Now().Add(delay); until.After(a.nextRequest) {
+			if until := app.Clock.Now().Add(delay); until.After(a.nextRequest) {
 				a.nextRequest = until
 			}
 			a.lock.Unlock()
@@ -414,8 +414,8 @@ func testsInventoryCollectAttempts(runs []any) ([]any, []string) {
 			skipped++
 		}
 	}
-	fmt.Printf("Listed %d workflow records (%d entirely skipped)\n", len(runs), skipped)
-	os.Stdout.Sync()
+	fmt.Fprintf(app.Stdout, "Listed %d workflow records (%d entirely skipped)\n", len(runs), skipped)
+	flushStdout()
 	failures := []string{}
 	source := testsInventoryNewJobsSource()
 	priority := evidenceIter(P.Get("tests", "priority_workflows", []any{}))
@@ -473,8 +473,8 @@ func testsInventoryCollectAttempts(runs []any) ([]any, []string) {
 		res.run.Set("attempts", res.attempts)
 		failures = append(failures, res.errors...)
 		if i%250 == 0 {
-			fmt.Printf("Jobs checked for %d/%d workflows (%d errors)\n", i, len(runs), len(failures))
-			os.Stdout.Sync()
+			fmt.Fprintf(app.Stdout, "Jobs checked for %d/%d workflows (%d errors)\n", i, len(runs), len(failures))
+			flushStdout()
 		}
 	}
 	if raised != nil {
@@ -537,20 +537,20 @@ func testsInventoryMain(args []string) int {
 			collectedAt = Idx(saved, "collected_at")
 			runs, errors = testsInventoryCollectAttempts(evidenceIter(Idx(saved, "runs")))
 		} else {
-			now := time.Now().UTC()
+			now := app.Clock.Now().UTC()
 			collectedAt = testsInventoryStamp(now)
 			runs, errors = testsInventoryFetchActivity(now)
 		}
 		testsInventorySave(testsInventoryActivity(), NewMap("collected_at", collectedAt, "runs", runs, "errors", ToAny(errors)))
-		fmt.Printf("Collected %d runs; %d unavailable job attempts.\n", len(runs), len(errors))
-		os.Stdout.Sync()
+		fmt.Fprintf(app.Stdout, "Collected %d runs; %d unavailable job attempts.\n", len(runs), len(errors))
+		flushStdout()
 	}
 	if ns.Bool("refresh") {
 		testsReportsRefresh(false)
 	}
 	if !ns.Bool("jobs_only") && !ns.Bool("resume_jobs") {
 		snapshot := testsMetricsBuild(ns.Bool("annotations") || ns.Bool("refresh"))
-		fmt.Printf("Wrote %s: %d job families, %d test IDs\n", filepath.Base(testsInventoryCache()),
+		fmt.Fprintf(app.Stdout, "Wrote %s: %d job families, %d test IDs\n", filepath.Base(testsInventoryCache()),
 			evidenceLen(Idx(snapshot, "jobs")), evidenceLen(Idx(snapshot, "evidence", "tests")))
 	}
 	return 0

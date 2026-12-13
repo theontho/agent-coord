@@ -8,7 +8,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 )
 
 const laneDriver = "merge.generated.driver=git merge-file --marker-size=%L %A %O %B"
@@ -16,7 +15,7 @@ const laneDriver = "merge.generated.driver=git merge-file --marker-size=%L %A %O
 // Patchable for tests.
 var (
 	laneGh    = Gh
-	laneSleep = func(seconds float64) { time.Sleep(time.Duration(seconds * float64(time.Second))) }
+	laneSleep = sleepSeconds
 )
 
 func init() { registerCommand("lane", laneMain) }
@@ -199,7 +198,7 @@ func laneAcquire(number int) bool {
 		fmt.Fprintf(&b, "%d %d\n", n, holders[n])
 	}
 	AtomicText(laneHolders(), b.String())
-	fmt.Printf("PR #%d: reserved a generated-files lane slot\n", number)
+	fmt.Fprintf(app.Stdout, "PR #%d: reserved a generated-files lane slot\n", number)
 	return true
 }
 
@@ -226,6 +225,6 @@ func laneMain(args []string) int {
 		}
 		laneSleep(120)
 	}
-	fmt.Printf("PR #%d has a conflict-free lane slot.\n", pr)
+	fmt.Fprintf(app.Stdout, "PR #%d has a conflict-free lane slot.\n", pr)
 	return 0
 }

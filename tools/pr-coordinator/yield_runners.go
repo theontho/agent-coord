@@ -80,7 +80,7 @@ type yieldRunJobs struct {
 // jobs by OS and by kind) in state.json for the dashboard.
 func yieldRunnersRecordRunnerUsage(runsJobs []yieldRunJobs, priorityBranches map[string]bool) {
 	usage := NewMap("running", NewMap(), "waiting", NewMap(), "by_kind", NewMap(), "oldest_wait_min", NewMap())
-	now := time.Now().UTC()
+	now := app.Clock.Now().UTC()
 	kinds := map[string]string{"merge_group": "merge queue", "pull_request": "agent PR", "push": "main push"}
 	for _, rj := range runsJobs {
 		event := PyStr(Idx(rj.run, "event"))
@@ -107,7 +107,7 @@ func yieldRunnersRecordRunnerUsage(runsJobs []yieldRunJobs, priorityBranches map
 			}
 		}
 	}
-	usage.Set("at", Strftime("%H:%M:%S", time.Now()))
+	usage.Set("at", Strftime("%H:%M:%S", app.Clock.Now()))
 	release := LockPath(filepath.Join(P.Data, "state.lock"), true)
 	defer release()
 	s, _ := Load(filepath.Join(P.Data, "state.json"), NewMap("prs", []any{}, "machines", []any{}, "log", []any{})).(*Map)
@@ -163,7 +163,7 @@ func yieldRunnersMain() {
 		page := yieldRunnersAPI(fmt.Sprintf("repos/%s/actions/runs?status=%s&per_page=100", P.Repo, status))
 		runs = append(runs, asList(page.GetOr("workflow_runs", []any{}))...)
 	}
-	now := time.Now().UTC()
+	now := app.Clock.Now().UTC()
 	var starving []string
 	var agentUnstarted []*Map
 	var runsJobs []yieldRunJobs
@@ -229,7 +229,7 @@ func yieldRunnersMain() {
 					"id", Idx(run, "id"),
 					"branch", Idx(run, "head_branch"),
 					"sha", Idx(run, "head_sha"),
-					"at", Strftime("%H:%M", time.Now()),
+					"at", Strftime("%H:%M", app.Clock.Now()),
 				))
 				Save(yieldRunnersCancelled(), cancelled)
 				yieldRunnersLog(fmt.Sprintf("yield: cancelled unstarted agent run %s (%s)", PyStr(Idx(run, "id")), PyStr(Idx(run, "head_branch"))))

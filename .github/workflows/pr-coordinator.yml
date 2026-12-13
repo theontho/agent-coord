@@ -1,7 +1,8 @@
 name: pr-coordinator
 
-# pr-coord's Go tests on Linux and macOS (the controller platforms), and vet
-# and build for Windows (release binary; Windows hosts are remote workers).
+# pr-coord's unit tests (in-process, no external programs) on Linux, macOS
+# and Windows, and the integration suite (the real binary against real Git)
+# on Linux and macOS, the controller platforms.
 
 on:
   push:
@@ -41,10 +42,13 @@ jobs:
           unformatted=$(gofmt -l .)
           if [ -n "$unformatted" ]; then echo "gofmt needed:"; echo "$unformatted"; exit 1; fi
       - name: go vet
-        run: go vet ./...
+        run: go vet ./... && go vet -tags integration ./...
       - name: go test
-        timeout-minutes: 15
+        timeout-minutes: 5
         run: go test -count=1 ./...
+      - name: go test -tags integration
+        timeout-minutes: 15
+        run: go test -count=1 -tags integration ./...
 
   windows:
     runs-on: windows-latest
@@ -60,5 +64,8 @@ jobs:
           cache-dependency-path: tools/pr-coordinator/go.sum
       - name: go vet
         run: go vet ./...
+      - name: go test
+        timeout-minutes: 5
+        run: go test -count=1 ./...
       - name: go build
         run: go build -o pr-coord.exe .

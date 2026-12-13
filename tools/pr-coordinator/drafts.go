@@ -3,16 +3,15 @@ package main
 // Verify and adopt a draft without bypassing the landing train (drafts.py).
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"syscall"
-	"time"
 )
 
 // DraftsEvidence is evidence()'s (accepted, statuses, running) tuple.
@@ -38,8 +37,8 @@ func init() {
 	draftsEvidence = draftsEvidenceImpl
 	draftsReviewState = certPolicyReviewState
 	draftsRequestCertification = draftsRequestCertificationImpl
-	draftsSleep = func(seconds float64) { time.Sleep(time.Duration(seconds * float64(time.Second))) }
-	draftsMonotonic = func() float64 { return float64(time.Now().UnixNano()) / 1e9 }
+	draftsSleep = sleepSeconds
+	draftsMonotonic = func() float64 { return float64(app.Clock.Now().UnixNano()) / 1e9 }
 	draftsGh = Gh
 	for _, name := range []string{"handoff", "watch-draft", "finish-draft"} {
 		command := name
@@ -79,7 +78,7 @@ func draftsHandoff(pr int, head string) int {
 		panic(ValueError("head changed before handoff"))
 	}
 	if trainRegistered(pr, head) {
-		fmt.Printf("#%d already registered with the landing train at %s.\n", pr, pyPrefix(head, 9))
+		fmt.Fprintf(app.Stdout, "#%d already registered with the landing train at %s.\n", pr, pyPrefix(head, 9))
 		return 0
 	}
 	wt, _ := draftsHandoffWorktree(pr, head)
@@ -236,14 +235,12 @@ func draftsRequestCertificationImpl(pr int, head string, targets []string) int {
 	}
 	defer out.Close()
 	argv := CLI(append(append([]string{"cert-pr", strconv.Itoa(pr)}, targets...), "--head", head)...)
-	cmd := exec.Command(argv[0], argv[1:]...)
-	cmd.Stdout, cmd.Stderr = out, out
-	setNewSession(cmd)
-	if err := cmd.Start(); err != nil {
+	proc, err := app.Runner.Start(context.Background(), &Cmd{Args: argv, Stdout: out, Stderr: out, NewSession: true})
+	if err != nil {
 		panic(FromOSError(err, argv[0]))
 	}
-	go cmd.Wait()
-	return cmd.Process.Pid
+	go proc.Wait()
+	return proc.Pid()
 }
 
 func draftsMarker(pr int, head string) (string, *Map) {
@@ -288,7 +285,7 @@ func draftsAwaitReview(pr int, head string) {
 		draftsGh(RunOpts{Check: true, Timeout: 90}, "pr", "edit", strconv.Itoa(pr), "--add-reviewer", reviewer)
 		marker.Set("review", true)
 		Save(path, marker)
-		fmt.Printf("PR #%d head %s: requested %s review\n", pr, pyPrefix(head, 9), reviewer)
+		fmt.Fprintf(app.Stdout, "PR #%d head %s: requested %s review\n", pr, pyPrefix(head, 9), reviewer)
 	}
 }
 
@@ -304,7 +301,7 @@ func draftsRecordIndependentReview(pr int, head string) {
 		marker.Set("independent_review", true)
 		Save(path, marker)
 	}()
-	fmt.Printf("PR #%d head %s: recorded clean independent review\n", pr, pyPrefix(head, 9))
+	fmt.Fprintf(app.Stdout, "PR #%d head %s: recorded clean independent review\n", pr, pyPrefix(head, 9))
 }
 
 // draftsRequestMissing requests certification of missing targets; base ""
@@ -388,7 +385,7 @@ func draftsRequestMissing(pr int, head string, result DraftsEvidence, base *stri
 	if len(targets) > 0 {
 		suffix = " (" + strings.Join(targets, ", ") + ")"
 	}
-	fmt.Printf("PR #%d head %s: requesting certification%s\n", pr, pyPrefix(head, 9), suffix)
+	fmt.Fprintf(app.Stdout, "PR #%d head %s: requesting certification%s\n", pr, pyPrefix(head, 9), suffix)
 	pid := draftsRequestCertification(pr, head, targets)
 	if base == nil {
 		add := ToAny(targets)
@@ -460,7 +457,7 @@ func draftsWatch(pr int) string {
 		}
 		previousHead = head
 		if draftsComplete(result, planned) && PyEqual(Idx(draftsLandingPr(pr, true), "headRefOid"), head) {
-			fmt.Printf("PR %d head %s: review and certification plan settled\n", pr, pyPrefix(head, 9))
+			fmt.Fprintf(app.Stdout, "PR %d head %s: review and certification plan settled\n", pr, pyPrefix(head, 9))
 			return head
 		}
 		statuses, running := result.Statuses, result.Running
@@ -715,7 +712,7 @@ func draftsMain(command string, args []string) (code int) {
 			code = draftsHandoff(pr, "")
 		}
 	}, "OSError", "RuntimeError", "ValueError", "KeyError", "SubprocessError"); e != nil {
-		fmt.Printf("ATTENTION #%d: %s\n", pr, e.Msg)
+		fmt.Fprintf(app.Stdout, "ATTENTION #%d: %s\n", pr, e.Msg)
 		return 1
 	}
 	return code

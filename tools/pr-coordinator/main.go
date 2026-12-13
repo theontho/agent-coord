@@ -2,10 +2,10 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
@@ -188,7 +188,7 @@ func migrate(args []string) int {
 			}()
 		}
 	})
-	fmt.Printf("Copied %d files; kept %d existing files in %s.\n", copied, skipped, data)
+	fmt.Fprintf(app.Stdout, "Copied %d files; kept %d existing files in %s.\n", copied, skipped, data)
 	return 0
 }
 
@@ -206,7 +206,7 @@ func splitLines(s string) []string {
 	return lines
 }
 
-func runStack(args []string) int {
+func runStack(ctx context.Context, args []string) int {
 	parser := NewParser(localDesc("run"))
 	parser.Add("--landing").SetAction("store_true").SetHelp("also supervise, run train and yield/cancel GitHub jobs")
 	parser.Add("--bind")
@@ -232,9 +232,12 @@ func runStack(args []string) int {
 		commands[1] = append(commands[1], "--mutate")
 		commands = append(commands, []string{"supervise"}, []string{"train", "run"})
 	}
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
 	type child struct {
 		name string
-		cmd  *exec.Cmd
+		proc Process
+		code int
 		done chan struct{}
 	}
 	var children []*child
@@ -243,13 +246,13 @@ func runStack(args []string) int {
 	defer signal.Stop(terms)
 	defer func() {
 		for _, c := range children {
-			killGroup(c.cmd.Process.Pid, sigTERM)
+			c.proc.Signal(sigTERM)
 		}
 		for _, c := range children {
 			select {
 			case <-c.done:
 			case <-time.After(10 * time.Second):
-				killGroup(c.cmd.Process.Pid, sigKILL)
+				c.proc.Signal(sigKILL)
 				<-c.done
 			}
 		}
@@ -258,26 +261,26 @@ func runStack(args []string) int {
 	defer release()
 	for _, command := range commands {
 		argv := CLI(command...)
-		cmd := exec.Command(argv[0], argv[1:]...)
-		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-		setNewSession(cmd)
-		if err := cmd.Start(); err != nil {
+		proc, err := app.Runner.Start(context.WithoutCancel(ctx), &Cmd{Args: argv, Stdin: app.Stdin, Stdout: app.Stdout, Stderr: app.Stderr, NewSession: true})
+		if err != nil {
 			panic(FromOSError(err, argv[0]))
 		}
-		c := &child{name: command[0], cmd: cmd, done: make(chan struct{})}
-		go func() { cmd.Wait(); close(c.done) }()
+		c := &child{name: command[0], proc: proc, done: make(chan struct{})}
+		go func() { c.code, _ = proc.Wait(); close(c.done) }()
 		children = append(children, c)
 	}
 	for {
 		for _, c := range children {
 			select {
 			case <-c.done:
-				panic(RuntimeError(fmt.Sprintf("%s exited with status %d; stopping stack", c.name, exitCode(c.cmd.ProcessState))))
+				panic(RuntimeError(fmt.Sprintf("%s exited with status %d; stopping stack", c.name, c.code)))
 			default:
 			}
 		}
 		select {
 		case <-terms:
+			return 0
+		case <-ctx.Done():
 			return 0
 		case <-time.After(time.Second):
 		}
@@ -295,7 +298,7 @@ func extraCommand(command string, args []string) int {
 			}
 		}
 		for landingPaused() {
-			time.Sleep(120 * time.Second)
+			app.Clock.Sleep(120 * time.Second)
 		}
 		capacity := P.Command("landing", "ci_capacity", nil, nil)
 		if len(capacity) == 0 {
@@ -304,7 +307,7 @@ func extraCommand(command string, args []string) int {
 		return Run(append(capacity, args...), RunOpts{Cwd: P.Checkout}).Code
 	case "status":
 		parser.Parse(args)
-		fmt.Println(JSONIndent(NewMap(
+		fmt.Fprintln(app.Stdout, JSONIndent(NewMap(
 			"project", P.Name,
 			"repo", P.Repo,
 			"config", P.ConfigFile,
@@ -318,9 +321,9 @@ func extraCommand(command string, args []string) int {
 		host := parser.Parse(args).Str("host")
 		ssh := P.SSH(host)
 		for len(ssh) > 0 && Run(append(append([]string{}, ssh...), "true"), RunOpts{Capture: true, Timeout: 30}).Code != 0 {
-			time.Sleep(120 * time.Second)
+			app.Clock.Sleep(120 * time.Second)
 		}
-		fmt.Printf("%s is reachable\n", host)
+		fmt.Fprintf(app.Stdout, "%s is reachable\n", host)
 	case "release-hold":
 		parser.Add("pr").SetType("int")
 		pr := parser.Parse(args).Int("pr")
@@ -328,7 +331,7 @@ func extraCommand(command string, args []string) int {
 			if v, _ := landingJSONGh("pr", "view", strconv.Itoa(pr), "--json", "state").(*Map); v.Str("state") == "MERGED" {
 				break
 			}
-			time.Sleep(120 * time.Second)
+			app.Clock.Sleep(120 * time.Second)
 		}
 		Unlink(filepath.Join(P.Data, "locks/hold"))
 		return Run(CLI("log", fmt.Sprintf("#%d merged; released fast-track hold", pr)), RunOpts{}).Code
@@ -341,7 +344,7 @@ func extraCommand(command string, args []string) int {
 		parser.Add("answer").SetNargs("*")
 		options := parser.Parse(args)
 		if options["id"] == nil {
-			fmt.Println(JSONIndent(Load(filepath.Join(P.Data, "agent_questions.json"), []any{}), 1))
+			fmt.Fprintln(app.Stdout, JSONIndent(Load(filepath.Join(P.Data, "agent_questions.json"), []any{}), 1))
 			return 0
 		}
 		answer := options.List("answer")
@@ -353,7 +356,7 @@ func extraCommand(command string, args []string) int {
 			for _, r := range rows {
 				row, _ := r.(*Map)
 				if row != nil && PyStr(row.Get("id")) == qid {
-					row.UpdateKV("answer", strings.Join(answer, " "), "answered_at", Strftime("%Y-%m-%d %H:%M", time.Now()))
+					row.UpdateKV("answer", strings.Join(answer, " "), "answered_at", Strftime("%Y-%m-%d %H:%M", app.Clock.Now()))
 					return rows
 				}
 			}
@@ -369,10 +372,12 @@ func extraCommand(command string, args []string) int {
 	return 0
 }
 
-func main() { os.Exit(runMain(os.Args[1:])) }
+func main() {
+	os.Exit(run(context.Background(), os.Args[1:], os.Environ(), os.Stdin, os.Stdout, os.Stderr))
+}
 
 // runMain is the Python main(): it returns the process exit status.
-func runMain(argv []string) (code int) {
+func runMain(ctx context.Context, argv []string) (code int) {
 	var order []string
 	help := map[string]string{}
 	for _, c := range moduleCommands {
@@ -407,10 +412,10 @@ func runMain(argv []string) (code int) {
 		case e.Type == "KeyboardInterrupt":
 			code = 130
 		case e.IsA("OSError"), e.IsA("ValueError"), e.IsA("RuntimeError"), e.IsA("KeyError"), e.IsA("SubprocessError"):
-			fmt.Fprintf(os.Stderr, "pr-coord: %s\n", e.Msg)
+			fmt.Fprintf(app.Stderr, "pr-coord: %s\n", e.Msg)
 			code = 1
 		default:
-			fmt.Fprintf(os.Stderr, "Traceback (most recent call last):\n%s\n%s: %s\n", debug.Stack(), e.Type, e.Msg)
+			fmt.Fprintf(app.Stderr, "Traceback (most recent call last):\n%s\n%s: %s\n", debug.Stack(), e.Type, e.Msg)
 			code = 1
 		}
 	}()
@@ -418,7 +423,7 @@ func runMain(argv []string) (code int) {
 	parser := NewParser("Operate one configured pull request coordination project.")
 	parser.RawText = true
 	parser.Epilog = epilog.String()
-	project := os.Getenv("PR_COORD_PROJECT")
+	project := app.Getenv("PR_COORD_PROJECT")
 	if project == "" {
 		project = "default"
 	}
@@ -460,7 +465,7 @@ func runMain(argv []string) (code int) {
 	if _, ok := help[cmd]; ok && isModuleCommand(cmd) {
 		if cmd == "cancel-stale" || cmd == "yield-runners" {
 			if helpOnly {
-				fmt.Println(help[cmd])
+				fmt.Fprintln(app.Stdout, help[cmd])
 				return 0
 			}
 			landingAssertOwner()
@@ -482,7 +487,7 @@ func runMain(argv []string) (code int) {
 	case "migrate":
 		return migrate(args)
 	case "run":
-		return runStack(args)
+		return runStack(ctx, args)
 	case "supervise", "collect", "handoff", "watch-draft", "finish-draft", "remote-agent", "agent-env":
 		return dispatch(cmd, args)
 	}

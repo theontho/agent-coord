@@ -6,7 +6,6 @@ package main
 
 import (
 	"fmt"
-	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -184,8 +183,8 @@ func (n Namespace) List(k string) []string {
 
 // Error prints usage and "PROG: error: MSG" to stderr and exits 2.
 func (p *ArgParser) Error(msg string) {
-	fmt.Fprint(os.Stderr, p.FormatUsage())
-	fmt.Fprintf(os.Stderr, "%s: error: %s\n", p.Prog, msg)
+	fmt.Fprint(app.Stderr, p.FormatUsage())
+	fmt.Fprintf(app.Stderr, "%s: error: %s\n", p.Prog, msg)
 	Exit(2)
 }
 
@@ -193,7 +192,7 @@ func (p *ArgParser) Error(msg string) {
 func (p *ArgParser) Errorf(format string, args ...any) { p.Error(fmt.Sprintf(format, args...)) }
 
 // PrintHelp writes the help text to stdout.
-func (p *ArgParser) PrintHelp() { fmt.Print(p.FormatHelp()) }
+func (p *ArgParser) PrintHelp() { fmt.Fprint(app.Stdout, p.FormatHelp()) }
 
 var negNumberRe = regexp.MustCompile(`^-\d+$|^-\d*\.\d+$`)
 
@@ -674,7 +673,7 @@ func (a *Arg) usagePart() string {
 }
 
 func helpWidth() int {
-	if c, err := strconv.Atoi(os.Getenv("COLUMNS")); err == nil && c > 0 {
+	if c, err := strconv.Atoi(app.Getenv("COLUMNS")); err == nil && c > 0 {
 		return c - 2
 	}
 	return 80 - 2

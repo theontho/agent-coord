@@ -4,13 +4,13 @@ package main
 // tests of test_coordinator.py (ProjectCLI).
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 )
 
 // evidenceProject sets P to a project whose checkout is an empty Git
@@ -155,11 +155,26 @@ func TestNearestTestsUsesTheWorktreeAndRelaysSelectorErrors(t *testing.T) {
 	if err := os.MkdirAll(nested, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	c.Git(c.Root, "init", "-q", worktree)
-	c.WriteFile(filepath.Join(worktree, "selector.py"), "import json, sys\n"+
-		"if 'broken' in sys.argv[1:]: raise SystemExit(4)\n"+
-		"print(json.dumps(sys.argv[1:]))\n")
-	c.AppendConfig("\n[tests]\nnearest_command = [\"python3\", \"selector.py\"]\n")
+	c.Handle("git", func(inv *Invocation) int {
+		if wd, _ := os.Getwd(); !inv.Prefix("rev-parse", "--show-toplevel") || wd != nested {
+			t.Errorf("unexpected git %v in %s", inv.Args, wd)
+			return 128
+		}
+		inv.Printf("%s\n", worktree)
+		return 0
+	})
+	c.Handle("selector", func(inv *Invocation) int {
+		if inv.Dir != worktree {
+			t.Errorf("selector ran in %q", inv.Dir)
+		}
+		if inv.Has("broken") {
+			return 4
+		}
+		out, _ := json.Marshal(inv.Args[1:])
+		inv.Printf("%s\n", out)
+		return 0
+	})
+	c.AppendConfig("\n[tests]\nnearest_command = [\"selector\"]\n")
 	for _, tc := range []struct {
 		paths []string
 		code  int
@@ -167,7 +182,7 @@ func TestNearestTestsUsesTheWorktreeAndRelaysSelectorErrors(t *testing.T) {
 		{[]string{"src/with spaces.py", "src/gone.py"}, 0},
 		{[]string{"broken"}, 4},
 	} {
-		run := c.Exec(Opts{Cwd: nested, Timeout: 5 * time.Second}, c.Argv(append([]string{"nearest-tests"}, tc.paths...)...)...)
+		run := c.Run(Opts{Cwd: nested}, append([]string{"nearest-tests"}, tc.paths...)...)
 		if run.Code != tc.code {
 			t.Fatalf("exit %d, want %d: %s", run.Code, tc.code, run.Stderr)
 		}
@@ -175,21 +190,4 @@ func TestNearestTestsUsesTheWorktreeAndRelaysSelectorErrors(t *testing.T) {
 			AssertEqualJSON(t, Must(run.Stdout), ToAny(tc.paths))
 		}
 	}
-}
-
-func TestCollectsConfiguredLocalJunitWithoutNetworkOrTestExecution(t *testing.T) {
-	c := NewFixture(t)
-	worktree := filepath.Join(c.Root, "rt-pr-7")
-	c.WriteFile(filepath.Join(worktree, "custom-reports", "suite.xml"),
-		`<testsuite><testcase classname="tests.test_example" name="test_one" time="1"/></testsuite>`)
-	c.AppendConfig(fmt.Sprintf("\n[hosts.local.junit]\nrt_worktrees = [%s]\nrt_xml = \"custom-reports/*.xml\"\n", jsonQuote(worktree)))
-	c.Command("reports", "--local-only")
-	evidence := c.ReadJSON(c.DataPath("tests_inventory_reports.json"))
-	reports := IdxList(evidence, "reports")
-	if len(reports) != 1 {
-		t.Fatal(JSONCompact(evidence))
-	}
-	report := reports[0]
-	AssertEqualJSON(t, []any{Idx(report, "source"), Idx(report, "lane"), Idx(report, "sha")}, Must(`["local", "remote test", ""]`))
-	AssertEqualJSON(t, IdxList(report, "tests", 0)[:4], Must(`["tests/test_example.py", "test_one", "pass", 1.0]`))
 }
