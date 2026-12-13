@@ -125,6 +125,14 @@ type coordFlags struct {
 // get returns the flag's value and whether it was given.
 func (f coordFlags) get(name string) (string, bool) { return *f.values[name], f.set[name] }
 
+// ptr returns the flag's value, or nil when it was not given.
+func (f coordFlags) ptr(name string) *string {
+	if v, ok := f.get(name); ok {
+		return &v
+	}
+	return nil
+}
+
 // setIf assigns the flag's value to *dst when it was given.
 func (f coordFlags) setIf(dst *string, name string) {
 	if v, ok := f.get(name); ok {
@@ -211,41 +219,18 @@ func coordMain(argv []string) int {
 			f.setIf(&m.OS, "os")
 			f.setIf(&m.Task, "task")
 		case "cert":
-			target, _ := f.get("target")
-			c := find(&s.Certs, func(c *state.Cert) bool { return c.PR == num && c.Target == target },
-				func() state.Cert { return state.Cert{PR: num, Target: target} })
-			c.Status, c.At = args[1], Now()
-			c.SHA, _ = f.get("sha")
-			c.Host, _ = f.get("machine")
-			if task, _ := f.get("task"); task != "" {
-				c.PID = state.TextID(task)
-			}
-			slices.SortStableFunc(s.Certs, func(a, b state.Cert) int {
-				return cmp.Or(cmp.Compare(a.PR, b.PR), cmp.Compare(a.Target, b.Target))
-			})
-			s.Certs = lastN(s.Certs, maxCerts)
+			u := certUpdate{PR: num, Status: args[1]}
+			u.Target, _ = f.get("target")
+			u.SHA, _ = f.get("sha")
+			u.Host, _ = f.get("machine")
+			u.Task, _ = f.get("task")
+			applyCert(s, u)
 		case "agent":
-			now := Now()
-			g := find(&s.Agents, func(g *state.Agent) bool { return g.Name == args[0] },
-				func() state.Agent { return state.Agent{Name: args[0], Started: now} })
-			g.Status, g.At = args[1], now
-			f.setIf(&g.PR, "title")
-			f.setIf(&g.Task, "task")
-			f.setIf(&g.Machine, "machine")
-			today := now[:10]
-			s.Agents = slices.DeleteFunc(s.Agents, func(g state.Agent) bool { return g.Status == "done" && g.At < today })
-			s.Agents = lastN(s.Agents, maxAgents)
+			applyAgent(s, agentUpdate{Name: args[0], Status: args[1], PR: f.ptr("title"), Task: f.ptr("task"), Machine: f.ptr("machine")})
 		case "run":
-			now := Now()
-			r := find(&s.Runs, func(r *state.Run) bool { return r.ID == args[0] },
-				func() state.Run { return state.Run{ID: args[0], Started: now} })
-			r.Status, r.At = args[1], now
-			f.setIf(&r.Host, "machine")
-			f.setIf(&r.Cmd, "task")
-			f.setIf(&r.Label, "title")
-			s.Runs = lastN(s.Runs, maxRuns)
+			applyRun(s, runUpdate{ID: args[0], Status: args[1], Host: f.ptr("machine"), Cmd: f.ptr("task"), Label: f.ptr("title")})
 		case "log":
-			s.Log = lastN(append(s.Log, state.LogEntry{At: Now(), Text: text}), maxLog)
+			applyLog(s, text)
 		case "headline":
 			s.Headline = text
 		case "sync":
@@ -253,10 +238,98 @@ func coordMain(argv []string) int {
 				return err
 			}
 		}
-		coordDeriveMachines(s, P.Cfg.Hosts, hostActivityUpdateIdle(s, P, nil))
-		s.Updated = Now()
+		coordRefresh(s)
 		return nil
 	}))
+}
+
+// coordRefresh rebuilds the derived machine cards and stamps the update.
+func coordRefresh(s *state.State) {
+	coordDeriveMachines(s, P.Cfg.Hosts, hostActivityUpdateIdle(s, P, nil))
+	s.Updated = Now()
+}
+
+// recordState applies update to state.json like the state commands do.
+// Callers record bookkeeping that must not fail the work it describes, so
+// a failure is reported on standard error and otherwise ignored.
+func recordState(update func(*state.State)) {
+	err := updateState(func(s *state.State) error {
+		update(s)
+		coordRefresh(s)
+		return nil
+	})
+	if err != nil {
+		fmt.Fprintf(app.Stderr, "pr-coord: recording state: %v\n", err)
+	}
+}
+
+// certUpdate is a certification's reported status (cert-state).
+type certUpdate struct {
+	PR                        int
+	Target, Status, SHA, Host string
+	Task                      string // the certifying process ID
+}
+
+func applyCert(s *state.State, u certUpdate) {
+	c := find(&s.Certs, func(c *state.Cert) bool { return c.PR == u.PR && c.Target == u.Target },
+		func() state.Cert { return state.Cert{PR: u.PR, Target: u.Target} })
+	c.Status, c.At = u.Status, Now()
+	c.SHA, c.Host = u.SHA, u.Host
+	if u.Task != "" {
+		c.PID = state.TextID(u.Task)
+	}
+	slices.SortStableFunc(s.Certs, func(a, b state.Cert) int {
+		return cmp.Or(cmp.Compare(a.PR, b.PR), cmp.Compare(a.Target, b.Target))
+	})
+	s.Certs = lastN(s.Certs, maxCerts)
+}
+
+// agentUpdate is an agent's reported status; nil fields keep their
+// recorded values.
+type agentUpdate struct {
+	Name, Status      string
+	PR, Task, Machine *string
+}
+
+func applyAgent(s *state.State, u agentUpdate) {
+	now := Now()
+	g := find(&s.Agents, func(g *state.Agent) bool { return g.Name == u.Name },
+		func() state.Agent { return state.Agent{Name: u.Name, Started: now} })
+	g.Status, g.At = u.Status, now
+	setIf(&g.PR, u.PR)
+	setIf(&g.Task, u.Task)
+	setIf(&g.Machine, u.Machine)
+	today := now[:10]
+	s.Agents = slices.DeleteFunc(s.Agents, func(g state.Agent) bool { return g.Status == "done" && g.At < today })
+	s.Agents = lastN(s.Agents, maxAgents)
+}
+
+// runUpdate is a remote test run's reported status; nil fields keep their
+// recorded values.
+type runUpdate struct {
+	ID, Status       string
+	Host, Cmd, Label *string
+}
+
+func applyRun(s *state.State, u runUpdate) {
+	now := Now()
+	r := find(&s.Runs, func(r *state.Run) bool { return r.ID == u.ID },
+		func() state.Run { return state.Run{ID: u.ID, Started: now} })
+	r.Status, r.At = u.Status, now
+	setIf(&r.Host, u.Host)
+	setIf(&r.Cmd, u.Cmd)
+	setIf(&r.Label, u.Label)
+	s.Runs = lastN(s.Runs, maxRuns)
+}
+
+func applyLog(s *state.State, text string) {
+	s.Log = lastN(append(s.Log, state.LogEntry{At: Now(), Text: text}), maxLog)
+}
+
+func setIf(dst *string, v *string) {
+	if v != nil {
+		*dst = *v
+	}
 }
 
 // coordAsk queues a question: agents' questions go to the coordinator,

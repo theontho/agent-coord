@@ -223,9 +223,6 @@ func (SystemClock) Sleep(d time.Duration) { time.Sleep(d) }
 // After implements Clock.
 func (SystemClock) After(d time.Duration) <-chan time.Time { return time.After(d) }
 
-// sleepSeconds sleeps on the invocation's clock.
-func sleepSeconds(seconds float64) { app.Clock.Sleep(time.Duration(seconds * float64(time.Second))) }
-
 // ---- entry point ----
 
 // run runs one pr-coord invocation with the operating system's programs

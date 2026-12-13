@@ -855,7 +855,7 @@ func dashboardPage() string {
 			panic(&PyErr{Type: "UnicodeDecodeError", Msg: "invalid utf-8"})
 		}
 		text := strings.ReplaceAll(strings.ReplaceAll(string(data), "\r\n", "\n"), "\r", "\n")
-		for _, line := range remoteAgentsWindowsSplitLines(text) {
+		for _, line := range splitAllLines(text) {
 			t, err := JSONLoadsString(line)
 			if err != nil {
 				panic(err)
@@ -1317,7 +1317,7 @@ func dashboardDoGet(w http.ResponseWriter, path string) {
 
 // dashboardPyInt is int(text) for a header value (ValueError otherwise).
 func dashboardPyInt(text string) (int, bool) {
-	s := strings.TrimFunc(text, remoteAgentsWindowsIsSpace)
+	s := strings.TrimFunc(text, isSpace)
 	if s == "" || strings.HasPrefix(s, "_") || strings.HasSuffix(s, "_") || strings.Contains(s, "__") {
 		return 0, false
 	}
@@ -1347,7 +1347,7 @@ func dashboardUnquote(s string) string {
 		}
 		raw = append(raw, s[i])
 	}
-	return remoteAgentsWindowsDecodeReplace(string(raw))
+	return decodeReplace(string(raw))
 }
 
 // dashboardParseQS is urllib.parse.parse_qs(s) (separator "&", blank values
@@ -1406,7 +1406,7 @@ func dashboardDoPost(w http.ResponseWriter, r *http.Request, path string) {
 		return
 	}
 	qid := first("id")
-	answer := strings.TrimFunc(first("answer"), remoteAgentsWindowsIsSpace)
+	answer := strings.TrimFunc(first("answer"), isSpace)
 	if answer == "" {
 		dashboardSend(w, 400, "answer is required", "")
 		return

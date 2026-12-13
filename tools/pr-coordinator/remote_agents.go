@@ -1,14 +1,19 @@
 package main
 
 // Launch configured implementers: tmux on POSIX hosts, WMI-detached wrappers
-// on Windows.
+// on Windows (remote_agents_win.go).
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"regexp"
 	"strings"
+	"time"
 	"unicode/utf8"
+
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
 
 const remoteAgentsStart = `
@@ -59,11 +64,13 @@ echo "environment session started"
 
 var remoteAgentsSessionRe = regexp.MustCompile(`\A[A-Za-z0-9_-]+\z`)
 
-// Seams the tests replace (mock.patch of remote_agents.record/remote, the
-// Windows module's record, and sys.stdin).
+// Seams the tests replace.
 var (
-	remoteAgentsRecord = func(args ...string) { remoteRecord(ToAny(args)...) }
-	remoteAgentsRemote = func(host string, argv []string, o RunOpts) *Proc { return remoteRemote(host, argv, o.Cwd, o) }
+	// remoteAgentsRemote runs argv on a POSIX host with the invocation's
+	// output and returns its exit status.
+	remoteAgentsRemote = func(ctx context.Context, host string, argv []string, o CmdOpts) (int, error) {
+		return onHost(ctx, host, argv, "", o, app.Stdout, app.Stderr)
+	}
 	// remoteAgentsStdinIsTTY reports whether stdin is a terminal.
 	remoteAgentsStdinIsTTY = func() bool {
 		f, ok := app.Stdin.(*os.File)
@@ -80,37 +87,26 @@ func init() {
 	registerCommand("agent-env", func(args []string) int { return remoteAgentsMain("agent-env", args) })
 }
 
-// remoteAgentsReadText is Path.read_text(encoding=...) for "utf-8" and
-// "utf-8-sig": strict decoding and universal newlines.
-func remoteAgentsReadText(path, encoding string) string {
-	text := ReadText(path)
-	if !utf8.ValidString(text) {
-		for i := 0; i < len(text); {
-			r, size := utf8.DecodeRuneInString(text[i:])
-			if r == utf8.RuneError && size <= 1 {
-				reason := "invalid start byte"
-				if text[i] >= 0xc2 && text[i] <= 0xf4 {
-					reason = "invalid continuation byte"
-					if i+size >= len(text) || len(text)-i < 2 {
-						reason = "unexpected end of data"
-					}
-				}
-				panic(&PyErr{Type: "UnicodeDecodeError", Msg: fmt.Sprintf(
-					"'%s' codec can't decode byte 0x%02x in position %d: %s",
-					strings.ReplaceAll(encoding, "-sig", "_sig"), text[i], i, reason)})
-			}
-			i += size
-		}
+// readUTF8 reads a UTF-8 text file with universal newlines, without a
+// leading byte order mark when stripBOM is set.
+func readUTF8(path string, stripBOM bool) (string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
 	}
-	if encoding == "utf-8-sig" {
+	if !utf8.Valid(data) {
+		return "", fmt.Errorf("%s: not valid UTF-8 text", path)
+	}
+	text := string(data)
+	if stripBOM {
 		text = strings.TrimPrefix(text, "\ufeff")
 	}
 	text = strings.ReplaceAll(text, "\r\n", "\n")
-	return strings.ReplaceAll(text, "\r", "\n")
+	return strings.ReplaceAll(text, "\r", "\n"), nil
 }
 
-// remoteAgentsPathName is pathlib.PurePosixPath(value).name.
-func remoteAgentsPathName(value string) string {
+// posixBase is the last element of a slash-separated path.
+func posixBase(value string) string {
 	value = strings.TrimRight(value, "/")
 	if i := strings.LastIndex(value, "/"); i >= 0 {
 		value = value[i+1:]
@@ -119,6 +115,19 @@ func remoteAgentsPathName(value string) string {
 		return ""
 	}
 	return value
+}
+
+// recordAgent records an agent's status on the dashboard; an empty task
+// or machine keeps the recorded one.
+func recordAgent(name, status, task, machine string) {
+	u := agentUpdate{Name: name, Status: status}
+	if task != "" {
+		u.Task = &task
+	}
+	if machine != "" {
+		u.Machine = &machine
+	}
+	recordState(func(s *state.State) { applyAgent(s, u) })
 }
 
 // remoteAgentArgs are the remote-agent and agent-env arguments.
@@ -165,75 +174,107 @@ func remoteAgentsMain(command string, argv []string) int {
 	if len(rest) > 2 {
 		args.prompt, args.hasPrompt = rest[2], true
 	}
-	hostKey := args.host
-	host := P.mustHost(hostKey)
-	ssh := P.SSH(hostKey)
-	if len(ssh) > 0 && host.Windows && host.RemoteAgents {
-		return remoteAgentsWindowsMain(command, args, cl)
+	ctx, stop := signalContext()
+	defer stop()
+	host, _ := P.Host(args.host)
+	if host.SSH != "" && host.Windows && host.RemoteAgents {
+		err = remoteAgentsWindowsMain(ctx, command, args)
+	} else {
+		var code int
+		code, err = remoteAgentsPosix(ctx, command, args)
+		if err == nil {
+			return code
+		}
 	}
-	if len(ssh) == 0 || host.Windows || !host.RemoteAgents {
-		cl.Usagef("%s", "this host is not configured for remote agents")
+	var usage *usageError
+	var refused *windowsAgentError
+	if errors.As(err, &usage) || errors.As(err, &refused) {
+		return cl.Fail(err)
+	}
+	if err != nil {
+		return commandFailed(ctx, err)
+	}
+	return 0
+}
+
+// remoteAgentsPosix launches an agent in tmux on a POSIX host, or starts
+// the host's environment session (agent-env).
+func remoteAgentsPosix(ctx context.Context, command string, args remoteAgentArgs) (int, error) {
+	hostKey := args.host
+	host, _ := P.Host(hostKey)
+	if host.SSH == "" || host.Windows || !host.RemoteAgents {
+		return 2, usagef("this host is not configured for remote agents")
 	}
 	if args.stop || args.list || args.log || args.lines.set {
-		cl.Usagef("%s", "--list, --log, --lines and --stop are for Windows hosts; use tmux on POSIX")
+		return 2, usagef("--list, --log, --lines and --stop are for Windows hosts; use tmux on POSIX")
 	}
 	name := args.name
 	if command == "remote-agent" && (name == "" || !args.hasPrompt) {
-		cl.Usagef("%s", "provide NAME and PROMPT_FILE")
+		return 2, usagef("provide NAME and PROMPT_FILE")
 	}
 	session := host.AgentEnvSession
 	if session != "" && !remoteAgentsSessionRe.MatchString(session) {
-		cl.Usagef("%s", "invalid tmux environment session name")
+		return 2, usagef("invalid tmux environment session name")
 	}
 	if command == "agent-env" {
 		if session == "" || remoteAgentsStdinIsTTY() {
-			cl.Usagef("%s", "configure agent_env_session and provide credential input on stdin")
+			return 2, usagef("configure agent_env_session and provide credential input on stdin")
 		}
-		return remoteAgentsRemote(hostKey, []string{"bash", "-c", remoteAgentsEnvSession, "agent-env", session},
-			RunOpts{Timeout: 30}).Code
+		// The credential reaches the host's script on standard input.
+		return remoteAgentsRemote(ctx, hostKey, []string{"bash", "-c", remoteAgentsEnvSession, "agent-env", session},
+			CmdOpts{Stdin: app.Stdin, Timeout: 30 * time.Second})
 	}
 	if !slugRe.MatchString(name) {
-		cl.Usagef("%s", "invalid agent name")
+		return 2, usagef("invalid agent name")
 	}
 	values := map[string]any{"host": hostKey, "name": name}
 	agent := P.Expand(P.Cfg.RemoteAgents.Command, values)
 	reporter := P.Expand(P.Cfg.RemoteAgents.Report, values)
 	if len(agent) == 0 || len(reporter) == 0 || host.Checkout == "" {
-		cl.Usagef("%s", "configure host checkout, remote_agents.command and remote_agents.report")
+		return 2, usagef("configure host checkout, remote_agents.command and remote_agents.report")
 	}
-	files := NewMap("prompt.md", remoteAgentsReadText(args.prompt, "utf-8"))
+	prompt, err := readUTF8(args.prompt, false)
+	if err != nil {
+		return 1, err
+	}
+	files := map[string]string{"prompt.md": prompt}
 	if runbook := P.Cfg.RemoteAgents.Runbook; runbook != "" {
-		base := remoteAgentsPathName(runbook)
+		base := posixBase(runbook)
 		if base == "prompt.md" || base == "run.sh" {
-			cl.Usagef("%s", "runbook filename conflicts with launch files")
+			return 2, usagef("runbook filename conflicts with launch files")
 		}
-		files.Set(base, remoteAgentsReadText(expandUser(runbook), "utf-8"))
+		if files[base], err = readUTF8(expandUser(runbook), false); err != nil {
+			return 1, err
+		}
 	}
 	report := ShlexJoin(append(append([]string{}, reporter...), "agent", "--task"))
 	working := ShlexJoin(append(append([]string{}, reporter...),
 		"agent", "--machine", hostKey, "--task", "started", name, "working"))
-	files.Set("run.sh", "#!/bin/bash\n"+host.ShellPrefix+`
+	files["run.sh"] = "#!/bin/bash\n" + host.ShellPrefix + `
 dir="$(cd -- "$(dirname -- "$0")" && pwd)" || exit 1
 cd "$dir/../../.." || exit 1
 umask 077
-`+working+` || true
-`+ShlexJoin(agent)+` -p "$(cat "$dir/prompt.md")" > "$dir/output.log" 2>&1
+` + working + ` || true
+` + ShlexJoin(agent) + ` -p "$(cat "$dir/prompt.md")" > "$dir/output.log" 2>&1
 rc=$?
 printf 'EXIT %s\\n' "$rc" >> "$dir/output.log"
-`+report+` "remote agent exited $rc; log $dir/output.log on $(hostname)" `+ShlexJoin([]string{name, "done"})+` || true
+` + report + ` "remote agent exited $rc; log $dir/output.log on $(hostname)" ` + ShlexJoin([]string{name, "done"}) + ` || true
 exit "$rc"
-`)
-	remoteAgentsRecord("agent", "--machine", hostKey, "--task", "launching", name, "starting")
-	input := JSONCompact(files)
-	launchErr := Try(func() {
-		remoteAgentsRemote(hostKey,
-			[]string{"bash", "-c", remoteAgentsStart, "remote-agent", host.Checkout, name, session},
-			RunOpts{Input: &input, Timeout: 60})
-	}, "OSError", "RuntimeError", "ValueError", "SubprocessError")
-	if launchErr != nil {
-		remoteAgentsRecord("agent", "--task", "remote launch failed", name, "error")
-		panic(launchErr)
+`
+	input, err := marshal(files)
+	if err != nil {
+		return 1, err
+	}
+	recordAgent(name, "starting", "launching", hostKey)
+	launch := []string{"bash", "-c", remoteAgentsStart, "remote-agent", host.Checkout, name, session}
+	code, err := remoteAgentsRemote(ctx, hostKey, launch, CmdOpts{Input: string(input), Timeout: 60 * time.Second})
+	if err == nil && code != 0 {
+		err = fmt.Errorf("launching agent-%s on %s: exit status %d", name, hostKey, code)
+	}
+	if err != nil {
+		recordAgent(name, "error", "remote launch failed", "")
+		return 1, err
 	}
 	fmt.Fprintf(app.Stdout, "started agent-%s on %s\n", name, hostKey)
-	return 0
+	return 0, nil
 }

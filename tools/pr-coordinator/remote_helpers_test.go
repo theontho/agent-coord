@@ -5,6 +5,7 @@ package main
 // git that models the checkout's worktrees for in-process unit tests.
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -235,15 +236,13 @@ func certInProcess(t *testing.T, c *Fixture) {
 
 // certPrepareWorktree is ProjectCLI.prepare_worktree: worktrees.prepare
 // in-process against the fixture.
-func certPrepareWorktree(t *testing.T, c *Fixture, head, kind string, pr int) (wt string, err *PyErr) {
+func certPrepareWorktree(t *testing.T, c *Fixture, head, kind string, pr int) (string, error) {
 	t.Helper()
 	if kind == "" {
 		kind = "cert"
 	}
 	certInProcess(t, c)
-	info := NewMap("headRefOid", head, "headRefName", "feature")
-	err = Try(func() { wt = legacyPrepareWorktree(pr, info, kind) }, "Exception")
-	return wt, err
+	return prepareWorktree(context.Background(), pr, head, "feature", kind)
 }
 
 // certMustPrepare fails the test when preparation raises.
@@ -251,16 +250,17 @@ func certMustPrepare(t *testing.T, c *Fixture, head, kind string, pr int) string
 	t.Helper()
 	wt, err := certPrepareWorktree(t, c, head, kind, pr)
 	if err != nil {
-		t.Fatalf("prepare: %s: %s", err.Type, err.Msg)
+		t.Fatalf("prepare: %v", err)
 	}
 	return wt
 }
 
-// certPrepareFails asserts a ValueError matching text.
+// certPrepareFails asserts a refusal (failure class ValueError) matching
+// text.
 func certPrepareFails(t *testing.T, c *Fixture, head, text string) {
 	t.Helper()
 	_, err := certPrepareWorktree(t, c, head, "cert", 7)
-	if err == nil || err.Type != "ValueError" || !strings.Contains(err.Msg, text) {
+	if err == nil || failureClass(asValueError(err)) != "ValueError" || !strings.Contains(err.Error(), text) {
 		t.Fatalf("expected ValueError %q, got %v", text, err)
 	}
 }

@@ -1,10 +1,14 @@
 package main
 
 import (
+	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -14,13 +18,30 @@ import (
 	"unicode/utf16"
 )
 
-func certNoLock(string, bool, string) func() { return func() {} }
+// certFakes runs the in-process code under test with a fake runner and
+// clock, gh answering with head as the PR head.
+func certFakes(t *testing.T, head string) (*FakeRunner, *FakeClock) {
+	runner := NewFakeRunner()
+	clock := NewFakeClock(time.Now())
+	clock.Limit = 7 * 24 * time.Hour
+	a := *app
+	a.Runner, a.Clock, a.Stdout, a.Stderr = runner, clock, io.Discard, io.Discard
+	Patch(t, &app, &a)
+	runner.Handle("gh", func(inv *Invocation) int {
+		inv.Printf("%s\n", JSONCompact(NewMap("headRefOid", head)))
+		return 0
+	})
+	runner.Handle("agent-coord", Reply("{}\n", 0))
+	return runner, clock
+}
+
+// certPhases records the phases certify reports.
+func certPhases(phases *[]string) certifyOpts {
+	return certifyOpts{OnStatus: func(phase string) { *phases = append(*phases, phase) }}
+}
 
 func TestCertificationWaitsWhenTheControllerFindsTheHostBusy(t *testing.T) {
 	root := realTempDir(t)
-	if err := os.Mkdir(filepath.Join(root, "locks"), 0o755); err != nil {
-		t.Fatal(err)
-	}
 	WithProject(t, `
 [certification]
 busy_markers = ["No available certification host"]
@@ -31,61 +52,42 @@ generic = ["worker"]
 [hosts.worker]
 slots = 1
 `, root)
-	var calls [][]string
-	var states []string
-	alwaysBusy := false
-	Patch(t, &remoteLocked, certNoLock)
-	Patch(t, &remoteRun, func(argv []string, o RunOpts) *Proc {
-		calls = append(calls, argv)
-		busy := alwaysBusy || len(calls) == 1
-		text := "ok\n"
-		if busy {
-			text = "No available certification host\n"
-		}
-		fmt.Fprint(o.Stdout, text)
-		code := 0
-		if busy {
-			code = 1
-		}
-		return &Proc{Args: argv, Code: code}
-	})
-	Patch(t, &remoteRecord, func(args ...any) {
-		if args[0] == "cert-state" {
-			states = append(states, Str(args[len(args)-1])) // cert-state [flags] PR STATE
-		}
-	})
-	Patch(t, &remoteJSONGh, func(...string) any { return NewMap("headRefOid", strings.Repeat("a", 40)) })
-	Patch(t, &remoteCertArgs, func(string, int, string, string, string, string) map[string]any { return map[string]any{} })
-	Patch(t, &remoteAgentCoordStatus, func(func([]string, RunOpts) *Proc) *Map { return NewMap() })
-	Patch(t, &remoteSleep, func(float64) {})
 	a, b := strings.Repeat("a", 40), strings.Repeat("b", 40)
-
-	if code := remoteCertify(root, 7, "generic", a, b, RemoteCertifyOpts{}); code != 0 {
-		t.Fatalf("code %d", code)
-	}
-	if len(calls) != 2 {
-		t.Fatalf("calls %v", calls)
-	}
-	for _, s := range states {
-		if s == "error" {
-			t.Fatalf("states %v", states)
+	runner, _ := certFakes(t, a)
+	calls := 0
+	alwaysBusy := false
+	runner.Handle("certify", func(inv *Invocation) int {
+		calls++
+		if alwaysBusy || calls == 1 {
+			inv.Printf("No available certification host\n")
+			return 1
 		}
+		inv.Printf("ok\n")
+		return 0
+	})
+	ctx := context.Background()
+	var states []string
+	if code, err := remoteCertify(ctx, root, 7, "generic", a, b, certPhases(&states)); err != nil || code != 0 {
+		t.Fatalf("code %d: %v", code, err)
 	}
-	if states[len(states)-1] != "pass" {
+	if calls != 2 {
+		t.Fatalf("calls %d", calls)
+	}
+	if slices.Contains(states, "error") || states[len(states)-1] != "pass" {
 		t.Fatalf("states %v", states)
 	}
 
 	// #27: a controller that reports busy repeatedly must not provision a third time.
 	alwaysBusy = true
-	if code := remoteCertify(root, 7, "generic", a, b, RemoteCertifyOpts{}); code != 1 {
-		t.Fatalf("code %d", code)
+	if code, err := remoteCertify(ctx, root, 7, "generic", a, b, certifyOpts{}); err != nil || code != 1 {
+		t.Fatalf("code %d: %v", code, err)
 	}
-	refused := Raises(func() { remoteCertify(root, 7, "generic", a, b, RemoteCertifyOpts{}) })
-	if refused == nil || !refused.IsA("RuntimeError") || !strings.Contains(refused.Msg, "third identical attempt refused") {
+	_, refused := remoteCertify(ctx, root, 7, "generic", a, b, certifyOpts{})
+	if refused == nil || !strings.Contains(refused.Error(), "third identical attempt refused") {
 		t.Fatalf("refused: %v", refused)
 	}
-	if len(calls) != 3 {
-		t.Fatalf("calls %d", len(calls))
+	if calls != 3 {
+		t.Fatalf("calls %d", calls)
 	}
 	logs, _ := filepath.Glob(filepath.Join(root, "logs", "retry-cert-*.log"))
 	sort.Strings(logs)
@@ -93,13 +95,17 @@ slots = 1
 		t.Fatalf("logs %v", logs)
 	}
 	for _, log := range logs {
-		if !strings.Contains(refused.Msg, log) {
-			t.Fatalf("%s not in %s", log, refused.Msg)
+		if !strings.Contains(refused.Error(), log) {
+			t.Fatalf("%s not in %s", log, refused)
 		}
 		data, _ := os.ReadFile(log)
 		if !strings.Contains(string(data), "busy:") {
 			t.Fatalf("log %s", data)
 		}
+	}
+	st, err := loadState()
+	if err != nil || len(st.Certs) != 1 || st.Certs[0].Status != "error" || st.Certs[0].Host != "pending" {
+		t.Fatalf("certs %+v: %v", st.Certs, err)
 	}
 }
 
@@ -114,26 +120,24 @@ macos = ["laptop"]
 slots = 1
 ssh = "laptop"
 `, root)
+	runner, clock := certFakes(t, strings.Repeat("a", 40))
+	runner.Handle("ssh", Reply("", 255))
+	started := clock.Now()
 	var states []string
-	var ran [][]string
-	Patch(t, &remoteLocked, certNoLock)
-	Patch(t, &remoteRecord, func(args ...any) {
-		if args[0] == "cert-state" {
-			states = append(states, Str(args[len(args)-1])) // cert-state [flags] PR STATE
-		}
-	})
-	Patch(t, &remoteRun, func(argv []string, o RunOpts) *Proc { ran = append(ran, argv); return &Proc{} })
-	Patch(t, &remoteAgentCoordStatus, func(func([]string, RunOpts) *Proc) *Map { return NewMap() })
-	Patch(t, &remoteReachable, func(string) bool { return false })
-	Patch(t, &remoteSleep, func(float64) { t.Fatal("waited for an offline host") })
-	if code := remoteCertify(root, 7, "macos", strings.Repeat("a", 40), strings.Repeat("b", 40), RemoteCertifyOpts{}); code != 0 {
-		t.Fatalf("code %d", code)
+	code, err := remoteCertify(context.Background(), root, 7, "macos", strings.Repeat("a", 40), strings.Repeat("b", 40), certPhases(&states))
+	if err != nil || code != 0 {
+		t.Fatalf("code %d: %v", code, err)
 	}
 	if states[len(states)-1] != "skipped" {
 		t.Fatalf("states %v", states)
 	}
-	if len(ran) != 0 {
-		t.Fatalf("ran %v", ran)
+	if clock.Now() != started {
+		t.Fatal("waited for an offline host")
+	}
+	for _, call := range runner.Calls() {
+		if call[0] != "agent-coord" && !slices.Equal(call[len(call)-2:], []string{"laptop", "exit 0"}) {
+			t.Fatalf("ran %v", call)
+		}
 	}
 }
 
@@ -184,45 +188,46 @@ cert_worker_lock = "worker-cert"
 [hosts.spare]
 ssh = "spare"
 `, JSONCompact(mustRun), JSONCompact(slots)), data)
+			runner, clock := certFakes(t, sha)
 			next := 0
-			var states []string
 			var events [][2]string
-			Patch(t, &remoteReachable, func(string) bool { return true })
-			Patch(t, &runHook, func(argv []string, o RunOpts) *Proc {
+			runner.Handle("agent-coord", func(inv *Invocation) int {
 				if next >= len(tc.controller) {
-					t.Fatalf("StopIteration: unexpected controller read %v", argv)
+					t.Errorf("unexpected controller read %v", inv.Args)
+					return 1
 				}
-				snapshot := tc.controller[next]
+				inv.Printf("%s", JSONCompact(tc.controller[next]))
 				next++
-				return &Proc{Args: argv, Stdout: JSONCompact(snapshot)}
+				return 0
 			})
-			Patch(t, &remoteRemote, func(host string, argv []string, cwd string, o RunOpts) *Proc {
-				if argv[0] == "agent-coord" {
-					return &Proc{Args: argv, Stdout: JSONCompact(tc.worker)}
+			hostOf := map[string]string{"mac-alias": "mac", "spare": "spare"}
+			runner.Handle("ssh", func(inv *Invocation) int {
+				command := ShlexSplit(inv.Args[len(inv.Args)-1])
+				switch command[0] {
+				case "exit":
+					return 0
+				case "agent-coord":
+					inv.Printf("%s", JSONCompact(tc.worker))
+					return 0
 				}
-				events = append(events, [2]string{host, argv[0]})
-				return &Proc{Args: argv}
+				events = append(events, [2]string{hostOf[inv.Args[len(inv.Args)-2]], command[0]})
+				return 0
 			})
-			Patch(t, &remoteRun, func(argv []string, o RunOpts) *Proc {
-				events = append(events, [2]string{"controller", argv[0]})
-				return &Proc{Args: argv}
+			runner.Handle("certify", func(inv *Invocation) int {
+				events = append(events, [2]string{"controller", "certify"})
+				return 0
 			})
-			Patch(t, &remoteJSONGh, func(...string) any { return NewMap("headRefOid", sha) })
-			Patch(t, &remoteRecord, func(args ...any) {
-				if args[0] == "cert-state" {
-					states = append(states, Str(args[len(args)-1])) // cert-state [flags] PR STATE
-				}
-			})
-			Patch(t, &remoteSleep, func(float64) { events = append(events, [2]string{"sleep", ""}) })
-			if code := remoteCertify(root, 7, "macos", sha, strings.Repeat("b", 40), RemoteCertifyOpts{}); code != 0 {
-				t.Fatalf("code %d", code)
+			started := clock.Now()
+			var states []string
+			if code, err := remoteCertify(context.Background(), root, 7, "macos", sha, strings.Repeat("b", 40), certPhases(&states)); err != nil || code != 0 {
+				t.Fatalf("code %d: %v", code, err)
+			}
+			if waited, want := clock.Now().Sub(started), time.Duration(len(tc.controller)-1)*30*time.Second; waited != want {
+				t.Fatalf("waited %s, want %s", waited, want)
 			}
 			var want [][2]string
-			for i := 0; i < len(tc.controller)-1; i++ {
-				want = append(want, [2]string{"sleep", ""})
-			}
 			if tc.prepared != "" {
-				want = append(want, [2]string{tc.prepared, "prepare"}, [2]string{"controller", "certify"})
+				want = [][2]string{{tc.prepared, "prepare"}, {"controller", "certify"}}
 			}
 			if fmt.Sprint(events) != fmt.Sprint(want) {
 				t.Fatalf("events %v, want %v", events, want)
@@ -671,63 +676,71 @@ func TestRoutedCertRunsTwoLayersSequentiallyOnSingleSlotHost(t *testing.T) {
 
 func TestAdmitCertHostDoesNotRetryAfterDeadlineExpires(t *testing.T) {
 	a, b := strings.Repeat("a", 40), strings.Repeat("b", 40)
-	targets := []remoteLayerTarget{{"generic", []string{"local"}}}
-	ten, thirty, four := 10.0, 30.0, 4.0
-	var now float64
-	var sleeps []float64
+	targets := []layerTarget{{"generic", []string{"local"}}}
+	_, clock := certFakes(t, a)
 	checks, tries := 0, 0
-	Patch(t, &remoteMonotonic, func() float64 { return now })
-	Patch(t, &remoteSleep, func(s float64) { sleeps = append(sleeps, s); now += s })
-	reset := func(start float64) { now, sleeps, checks, tries = start, nil, 0, 0 }
+	var started time.Time
+	reset := func() { started, checks, tries = clock.Now(), 0, 0 }
+	waited := func() time.Duration { return clock.Now().Sub(started) }
+	ctx := context.Background()
+	admit := func(wait, poll time.Duration, busy []string) bool {
+		_, _, ok, err := remoteAdmitCertHost(ctx, 7, "generic", targets, a, b, false, &lockStack{},
+			admitOpts{Wait: wait, Poll: poll, LogInterval: time.Hour, InitialBusy: busy})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ok
+	}
 
 	// Case 1: sleeping the remaining wait budget reaches the deadline;
-	// neither check_cert_plan nor _try_admit_cert_host is called after expiry.
-	reset(100)
-	Patch(t, &remoteCheckCertPlan, func(int, string, string, bool) { checks++ })
-	Patch(t, &remoteTryAdmitCertHost, func(int, string, string, string, []string, *remoteExitStack) (string, []string) {
+	// neither the plan check nor admission runs after expiry.
+	reset()
+	Patch(t, &remoteCheckCertPlan, func(context.Context, int, string, string, bool) error { checks++; return nil })
+	Patch(t, &remoteTryAdmitCertHost, func(context.Context, int, string, string, string, []string, *lockStack) (string, []string, error) {
 		tries++
-		return "local", nil
+		return "local", nil, nil
 	})
-	if _, _, ok := remoteAdmitCertHost(7, "generic", targets, a, b, false, &remoteExitStack{},
-		RemoteAdmitOpts{WaitSeconds: &ten, PollSeconds: &thirty, InitialBusy: []string{"local"}}); ok {
+	if admit(10*time.Second, 30*time.Second, []string{"local"}) {
 		t.Fatal("admitted")
 	}
-	if fmt.Sprint(sleeps) != "[10]" || checks != 0 || tries != 0 {
-		t.Fatalf("case 1: sleeps %v checks %d tries %d", sleeps, checks, tries)
+	if waited() != 10*time.Second || checks != 0 || tries != 0 {
+		t.Fatalf("case 1: waited %s checks %d tries %d", waited(), checks, tries)
 	}
 
-	// Case 2: first probe is busy when initial_busy is None, then sleeping
+	// Case 2: the first probe (no initial busy hosts) is busy, then sleeping
 	// the remaining budget expires the deadline before any retry.
-	reset(200)
-	Patch(t, &remoteTryAdmitCertHost, func(int, string, string, string, []string, *remoteExitStack) (string, []string) {
+	reset()
+	remoteTryAdmitCertHost = func(context.Context, int, string, string, string, []string, *lockStack) (string, []string, error) {
 		tries++
 		if tries == 1 {
-			return "", []string{"local"}
+			return "", []string{"local"}, nil
 		}
-		return "local", nil
-	})
-	if _, _, ok := remoteAdmitCertHost(7, "generic", targets, a, b, false, &remoteExitStack{},
-		RemoteAdmitOpts{WaitSeconds: &ten, PollSeconds: &thirty}); ok {
+		return "local", nil, nil
+	}
+	if admit(10*time.Second, 30*time.Second, nil) {
 		t.Fatal("admitted")
 	}
-	if fmt.Sprint(sleeps) != "[10]" || checks != 0 || tries != 1 {
-		t.Fatalf("case 2: sleeps %v checks %d tries %d", sleeps, checks, tries)
+	if waited() != 10*time.Second || checks != 0 || tries != 1 {
+		t.Fatalf("case 2: waited %s checks %d tries %d", waited(), checks, tries)
 	}
 
-	// Case 3: deadline is not expired before check_cert_plan, but expires
-	// during check_cert_plan; admission is not retried afterward.
-	reset(300)
-	Patch(t, &remoteCheckCertPlan, func(int, string, string, bool) { checks++; now += 6 })
-	Patch(t, &remoteTryAdmitCertHost, func(int, string, string, string, []string, *remoteExitStack) (string, []string) {
+	// Case 3: the deadline has not expired before the plan check but expires
+	// during it; admission is not retried afterwards.
+	reset()
+	remoteCheckCertPlan = func(context.Context, int, string, string, bool) error {
+		checks++
+		clock.Sleep(6 * time.Second)
+		return nil
+	}
+	remoteTryAdmitCertHost = func(context.Context, int, string, string, string, []string, *lockStack) (string, []string, error) {
 		tries++
-		return "local", nil
-	})
-	if _, _, ok := remoteAdmitCertHost(7, "generic", targets, a, b, false, &remoteExitStack{},
-		RemoteAdmitOpts{WaitSeconds: &ten, PollSeconds: &four, InitialBusy: []string{"local"}}); ok {
+		return "local", nil, nil
+	}
+	if admit(10*time.Second, 4*time.Second, []string{"local"}) {
 		t.Fatal("admitted")
 	}
-	if fmt.Sprint(sleeps) != "[4]" || checks != 1 || tries != 0 {
-		t.Fatalf("case 3: sleeps %v checks %d tries %d", sleeps, checks, tries)
+	if waited() != 10*time.Second || checks != 1 || tries != 0 {
+		t.Fatalf("case 3: waited %s checks %d tries %d", waited(), checks, tries)
 	}
 }
 
@@ -879,28 +892,15 @@ prepare = ["prepare-worker"]
 	if !strings.HasSuffix(calls[len(calls)-1], "different-command") {
 		t.Fatal("different command did not run")
 	}
-}
-
-func TestRemoteTestStatusUsesACommandTheCliAccepts(t *testing.T) {
-	var calls [][]string
-	Patch(t, &remoteRun, func(argv []string, o RunOpts) *Proc { calls = append(calls, argv); return &Proc{} })
-	remoteRecord("run-state", "rt-1", "done")
-	found := false
-	for _, a := range calls[0] {
-		if a == "run-state" {
-			found = true
-		}
+	// Each run is on the dashboard, finished.
+	runs := IdxList(c.ReadJSON(c.DataPath("state.json")), "runs")
+	if len(runs) != 3 {
+		t.Fatal(JSONCompact(runs))
 	}
-	if !found {
-		t.Fatal(calls[0])
-	}
-	c := NewFixture(t)
-	result := c.Try("run-state", "--machine", "worker", "rt-1", "running")
-	if result.Code != 0 {
-		t.Fatal(result.Stderr)
-	}
-	if strings.Contains(c.ReadFile(filepath.Join(toolDir(), "remote.go")), `remoteRecord("run",`) {
-		t.Fatal("remote.go records an unknown state command")
+	last := runs[len(runs)-1]
+	if IdxStr(last, "status") != "done" || IdxStr(last, "host") != "worker" || IdxStr(last, "cmd") != "different-command" ||
+		IdxStr(last, "label") != filepath.Base(c.Checkout) {
+		t.Fatal(JSONCompact(last))
 	}
 }
 
@@ -917,13 +917,16 @@ func Test1632ReconcileLeavesLiveRoutedCertificationRunning(t *testing.T) {
 	AssertEqualJSON(t, c.ReadJSON(c.DataPath("state.json")), existing)
 }
 
-// Mirrors test_remote_agents.test_remote_ps_quoting_doubles_unicode_single_quotes
-// for remote.remote's Windows form (owned here; the agents group ports the original).
+// A Windows host runs commands through PowerShell, quoting each argument
+// (PowerShell also ends a single-quoted string at U+2018..U+201B).
 func TestCertRemotePowerShellQuoting(t *testing.T) {
 	WithProject(t, "[hosts.w]\nssh = \"w\"\nwindows = true\n", "")
-	var seen []string
-	Patch(t, &remoteRun, func(argv []string, o RunOpts) *Proc {
-		raw, err := base64.StdEncoding.DecodeString(argv[len(argv)-1])
+	script := func(argv []string, dir string) string {
+		cmd, wd, err := hostCommand("w", argv, dir)
+		if err != nil || wd != "" {
+			t.Fatal(wd, err)
+		}
+		raw, err := base64.StdEncoding.DecodeString(cmd[len(cmd)-1])
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -931,17 +934,84 @@ func TestCertRemotePowerShellQuoting(t *testing.T) {
 		for i := range units {
 			units[i] = uint16(raw[2*i]) | uint16(raw[2*i+1])<<8
 		}
-		seen = append(seen, string(utf16.Decode(units)))
-		return &Proc{Args: argv}
-	})
-	remoteRemote("w", []string{"tool", "x’; Stop-Computer; #", "a‘b'c"}, "", RunOpts{Check: true})
-	if !strings.Contains(seen[0], "'x’’; Stop-Computer; #'") || !strings.Contains(seen[0], "'a‘‘b''c'") {
-		t.Fatal(seen[0])
+		return string(utf16.Decode(units))
 	}
-	seen = nil
-	remoteRemote("w", []string{"powershell-script", "param($a) $a", "it's"}, "~/src", RunOpts{})
+	seen := script([]string{"tool", "x’; Stop-Computer; #", "a‘b'c"}, "")
+	if !strings.Contains(seen, "'x’’; Stop-Computer; #'") || !strings.Contains(seen, "'a‘‘b''c'") {
+		t.Fatal(seen)
+	}
+	seen = script([]string{"powershell-script", "param($a) $a", "it's"}, "~/src")
 	want := "$ErrorActionPreference='Stop'; Set-Location -LiteralPath (Join-Path $HOME 'src'); & {\nparam($a) $a\n} 'it''s'; exit $LASTEXITCODE"
-	if seen[0] != want {
-		t.Fatalf("%q", seen[0])
+	if seen != want {
+		t.Fatalf("%q", seen)
 	}
+}
+
+// A POSIX host runs commands through its login shell in the directory.
+func TestHostCommandOnPosixAndLocalHosts(t *testing.T) {
+	p := WithProject(t, "[hosts.p]\nssh = \"p\"\nshell_prefix = \"source ~/.env; \"\n[hosts.l]\n", "")
+	cmd, wd, err := hostCommand("p", []string{"make", "it's"}, "~/src dir")
+	if err != nil || wd != "" || strings.Join(cmd, " ") != `ssh -o BatchMode=yes -o ConnectTimeout=8 p source ~/.env; cd "$HOME"/'src dir' && make 'it'"'"'s'` {
+		t.Fatal(cmd, wd, err)
+	}
+	cmd, wd, err = hostCommand("l", []string{"make"}, "")
+	if err != nil || wd != p.Checkout || strings.Join(cmd, " ") != "make" {
+		t.Fatal(cmd, wd, err)
+	}
+	if _, _, err := hostCommand("nowhere", []string{"make"}, ""); err == nil {
+		t.Fatal("unknown host accepted")
+	}
+}
+
+// A routed plan's file keeps the shape the Python-era tool wrote.
+func TestRoutedPlanFileShape(t *testing.T) {
+	for _, c := range []struct {
+		plan routedPlan
+		want string
+	}{
+		{routedPlan{Outcome: "failure"}, `{"outcome":"failure"}`},
+		{routedPlan{Outcome: "complete"}, `{"outcome":"complete","hosted":[]}`},
+		{routedPlan{Outcome: "complete", Hosted: []string{"generic"}}, `{"outcome":"complete","hosted":["generic"]}`},
+	} {
+		raw, err := marshal(c.plan)
+		if err != nil || string(raw) != c.want {
+			t.Fatal(string(raw), err)
+		}
+	}
+}
+
+// Waiting for a lock ends when the command is interrupted, and a lock
+// taken afterwards is released at once.
+func TestLockWaitStopsWhenInterrupted(t *testing.T) {
+	WithProject(t, "", "")
+	release := certHoldLockAt(t, filepath.Join(P.Data, "locks", "busy.lock"))
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := lockWait(ctx, "busy.lock")
+		done <- err
+	}()
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	release()
+	for i := 0; ; i++ {
+		if r, err := lockFile(filepath.Join(P.Data, "locks", "busy.lock"), false); err == nil {
+			r()
+			break
+		}
+		if i > 500 {
+			t.Fatal("the abandoned wait kept the lock")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func certHoldLockAt(t *testing.T, path string) func() {
+	release, err := lockFile(path, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return release
 }

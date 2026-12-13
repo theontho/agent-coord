@@ -183,6 +183,7 @@ func runCapture(ctx context.Context, argv []string, timeout time.Duration) (*Pro
 type CmdOpts struct {
 	Dir     string
 	Input   string        // standard input (none when empty)
+	Stdin   io.Reader     // standard input when Input is empty (none when nil)
 	Timeout time.Duration // none when zero
 }
 
@@ -221,6 +222,8 @@ func runCmdOpts(ctx context.Context, argv []string, o CmdOpts, stdout, stderr io
 	c := &Cmd{Args: argv, Dir: o.Dir, Stdout: stdout, Stderr: stderr}
 	if o.Input != "" {
 		c.Stdin = strings.NewReader(o.Input)
+	} else if o.Stdin != nil {
+		c.Stdin = o.Stdin
 	}
 	code, err := RunCmd(ctx, app.Runner, c)
 	if err != nil {
@@ -567,26 +570,6 @@ func updateState(update func(*state.State) error) error {
 		return err
 	}
 	return state.Save(statePath(), s)
-}
-
-// AgentCoordStatus reads live reservations (agent-coord status --json).
-func AgentCoordStatus(runner func([]string, RunOpts) *Proc) *Map {
-	if runner == nil {
-		runner = Run
-	}
-	var status *Map
-	Try(func() {
-		r := runner([]string{"agent-coord", "status", "--json"}, RunOpts{DevNull: true, Capture: true, Timeout: 10})
-		if r.Code == 0 {
-			if v, err := JSONLoadsString(r.Stdout); err == nil {
-				status, _ = v.(*Map)
-			}
-		}
-	}, "OSError", "TimeoutExpired", "ValueError")
-	if status == nil {
-		return NewMap()
-	}
-	return status
 }
 
 // ---- time ----

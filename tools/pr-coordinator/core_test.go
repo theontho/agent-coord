@@ -76,9 +76,6 @@ func TestRetryRefusesTheThirdIdenticalAttempt(t *testing.T) {
 	if third, _ := r.Record("exit-1", "again"); third != limit.Logs[1] {
 		t.Fatal("a third log was kept", third)
 	}
-	if e := Try(r.MustCheck, "RetryLimit"); e == nil {
-		t.Fatal("MustCheck did not raise RetryLimit")
-	}
 	var record RetryRecord
 	if err := readJSON(r.Path, &record); err != nil || len(record["exit-1"]) != 2 {
 		t.Fatal(record, err)

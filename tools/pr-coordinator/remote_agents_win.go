@@ -11,16 +11,19 @@ package main
 // Every remote call runs a small fixed bootstrap (`powershell -EncodedCommand`)
 // that reads one base64 JSON line from stdin: the script and its arguments as
 // data. No configured or user value is ever spliced into script text. The
-// PowerShell and C# sources at the end of this file are byte-identical to the
-// Python module's.
+// scripts travel with every call, so hosts need no installed helper.
 
 import (
+	"bytes"
+	"context"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
-	"io"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -61,7 +64,6 @@ var (
 	// Fixed bootstrap: reads base64 JSON {script, args} from the first stdin line
 	// and runs the script with args as data. Results come back as one marked line,
 	// because the SSH shell turns exit codes into 0/1 and re-encodes non-ASCII.
-	remoteAgentsWindowsBoot        = remoteAgentsWindowsBootSrc
 	remoteAgentsWindowsBootEncoded = remoteAgentsWindowsUTF16Base64(remoteAgentsWindowsBootSrc)
 	// Static wrapper written into each agent directory.
 	remoteAgentsWindowsRun = "$ErrorActionPreference = 'Stop'\n" + remoteAgentsWindowsNativeBlock() + remoteAgentsWindowsRunBodySrc
@@ -88,98 +90,119 @@ func remoteAgentsWindowsUTF16Base64(s string) string {
 	return base64.StdEncoding.EncodeToString(b)
 }
 
-func init() { pyBases["WindowsAgentError"] = "RuntimeError" }
+// windowsAgentError is a refusal by this module or by the host's scripts;
+// the command reports it as a usage error.
+type windowsAgentError struct{ msg string }
 
-// WindowsAgentError is the module's RuntimeError subclass; main reports it
-// through parser.error.
-func WindowsAgentError(msg string) *PyErr { return &PyErr{Type: "WindowsAgentError", Msg: msg} }
+func (e *windowsAgentError) Error() string { return e.msg }
 
-// Seams the tests replace: the only SSH call, the only remote kill, and the
-// subprocess runner the transport uses.
+func windowsAgentErrorf(format string, a ...any) error {
+	return &windowsAgentError{fmt.Sprintf(format, a...)}
+}
+
+// Seams the tests replace: the only SSH call and the only remote kill.
 var (
 	remoteAgentsWindowsTransport = remoteAgentsWindowsTransportImpl
 	remoteAgentsWindowsKillTree  = remoteAgentsWindowsKillTreeImpl
-	remoteAgentsWindowsRunner    = Run
 )
 
 func remoteAgentsWindowsSafePath(s string) bool {
 	return remoteAgentsWindowsPath.MatchString(s) && !remoteAgentsWindowsDotdot.MatchString(s)
 }
 
-func remoteAgentsWindowsAgentRoot(host string) string {
-	spec := P.mustHost(host)
+// remoteAgentsWindowsAgentRoot is the host's agent root: agent_root, or
+// the checkout's out\agents.
+func remoteAgentsWindowsAgentRoot(host string) (string, error) {
+	spec, _ := P.Host(host)
 	checkout := spec.Checkout
 	if checkout != "" && !remoteAgentsWindowsSafePath(checkout) {
-		panic(WindowsAgentError(fmt.Sprintf("hosts.%s.checkout must be a drive or ~\\ path of ASCII letters,"+
-			" digits, space, _ . - and separators", host)))
+		return "", windowsAgentErrorf("hosts.%s.checkout must be a drive or ~\\ path of ASCII letters,"+
+			" digits, space, _ . - and separators", host)
 	}
 	root := spec.AgentRoot
 	if root == "" && checkout != "" {
 		root = strings.TrimRight(checkout, "\\/") + "\\out\\agents"
 	}
 	if !remoteAgentsWindowsSafePath(root) {
-		panic(WindowsAgentError(fmt.Sprintf("set hosts.%s.agent_root (or checkout) to a drive or ~\\ path of"+
-			" ASCII letters, digits, space, _ . - and separators", host)))
+		return "", windowsAgentErrorf("set hosts.%s.agent_root (or checkout) to a drive or ~\\ path of"+
+			" ASCII letters, digits, space, _ . - and separators", host)
 	}
-	return root
+	return root, nil
 }
 
 func remoteAgentsWindowsValidName(name string) bool {
 	return remoteAgentsWindowsName.MatchString(name) && !remoteAgentsWindowsReserved.MatchString(name)
 }
 
-func remoteAgentsWindowsCheckCommand(argv []string, label string) []string {
+func remoteAgentsWindowsCheckCommand(argv []string, label string) error {
 	if len(argv) == 0 {
-		panic(WindowsAgentError(label + " is empty"))
+		return windowsAgentErrorf("%s is empty", label)
 	}
 	for _, arg := range argv {
 		if remoteAgentsWindowsCmdUnsafe.MatchString(arg) {
-			panic(WindowsAgentError(fmt.Sprintf("%s contains a character cmd.exe would interpret: %s", label, strconv.Quote(arg))))
+			return windowsAgentErrorf("%s contains a character cmd.exe would interpret: %s", label, strconv.Quote(arg))
 		}
 	}
-	return argv
+	return nil
 }
 
-func remoteAgentsWindowsAgentArgv(host, name string) []string {
-	cmd := P.mustHost(host).AgentCommand
+// remoteAgentsWindowsAgentArgv is the agent's command; the prompt always
+// arrives on stdin, and a runtime that wants a path gets {prompt_file}.
+func remoteAgentsWindowsAgentArgv(host, name string) ([]string, error) {
+	spec, _ := P.Host(host)
+	cmd := spec.AgentCommand
 	if cmd == nil {
 		cmd = P.Cfg.RemoteAgents.Command
 	}
 	argv := P.Expand(cmd, map[string]any{"host": host, "name": name})
-	argv = remoteAgentsWindowsCheckCommand(argv, "agent command")
-	// The prompt always arrives on stdin; a runtime that wants a path gets {prompt_file}.
+	if err := remoteAgentsWindowsCheckCommand(argv, "agent command"); err != nil {
+		return nil, err
+	}
 	for _, a := range argv {
 		if strings.Contains(a, "{prompt_file}") {
-			return argv
+			return argv, nil
 		}
 	}
-	return append(append([]string{}, argv...), "-p")
+	return append(argv, "-p"), nil
 }
 
-func remoteAgentsWindowsReporterArgv(host, name string) []string {
-	cmd := P.mustHost(host).AgentReport
+func remoteAgentsWindowsReporterArgv(host, name string) ([]string, error) {
+	spec, _ := P.Host(host)
+	cmd := spec.AgentReport
 	if cmd == nil {
 		cmd = P.Cfg.RemoteAgents.Report
 	}
 	argv := P.Expand(cmd, map[string]any{"host": host, "name": name})
 	if len(argv) > 0 {
-		return remoteAgentsWindowsCheckCommand(argv, "reporter")
+		if err := remoteAgentsWindowsCheckCommand(argv, "reporter"); err != nil {
+			return nil, err
+		}
 	}
-	return argv
+	return argv, nil
 }
 
-// remoteAgentsWindowsHeader is base64(json.dumps({"script": ..., "args": ...})).
-func remoteAgentsWindowsHeader(script string, args *Map) string {
+// windowsRequest is the bootstrap's input line: a script and its
+// arguments.
+type windowsRequest struct {
+	Script string `json:"script"`
+	Args   any    `json:"args"`
+}
+
+// remoteAgentsWindowsHeader is the base64 JSON request line.
+func remoteAgentsWindowsHeader(script string, args any) (string, error) {
 	if args == nil {
-		args = NewMap()
+		args = struct{}{}
 	}
-	return base64.StdEncoding.EncodeToString([]byte(JSONCompact(NewMap("script", script, "args", args))))
+	raw, err := marshal(windowsRequest{script, args})
+	if err != nil {
+		return "", err
+	}
+	return base64.StdEncoding.EncodeToString(raw), nil
 }
 
-// remoteAgentsWindowsReadLine is sys.stdin.buffer.readline(limit): bytes up to
-// and including the first newline, read one at a time so nothing past the
-// line is consumed.
-func remoteAgentsWindowsReadLine(r io.Reader, limit int) []byte {
+// readLine reads up to limit bytes through the first newline, one byte at
+// a time so nothing past the line is consumed.
+func readLine(r interface{ Read([]byte) (int, error) }, limit int) []byte {
 	var line []byte
 	buf := make([]byte, 1)
 	for len(line) < limit {
@@ -200,23 +223,23 @@ func remoteAgentsWindowsReadLine(r io.Reader, limit int) []byte {
 // remoteAgentsWindowsTransportImpl is the only SSH call. It sends the header
 // line (plus, with passthrough, the first line of this process's stdin, never
 // decoded or shown).
-func remoteAgentsWindowsTransportImpl(host, line string, passthrough bool, timeout float64) *Proc {
-	argv := append(append([]string{}, P.SSH(host)...),
-		"powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", remoteAgentsWindowsBootEncoded)
+func remoteAgentsWindowsTransportImpl(ctx context.Context, host, line string, passthrough bool, timeout time.Duration) (*Proc, error) {
+	argv := append(P.SSH(host), "powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", remoteAgentsWindowsBootEncoded)
 	data := line + "\n"
 	if passthrough {
-		data += string(remoteAgentsWindowsReadLine(app.Stdin, 4096))
+		data += string(readLine(app.Stdin, 4096))
 	}
-	return remoteAgentsWindowsRunner(argv, RunOpts{Input: &data, Capture: true, Timeout: timeout})
+	return runCaptureIn(ctx, argv, CmdOpts{Input: data, Timeout: timeout})
 }
 
-// remoteAgentsWindowsIsSpace is str.isspace for one character.
-func remoteAgentsWindowsIsSpace(r rune) bool {
+// isSpace is Python's str.isspace for one character.
+func isSpace(r rune) bool {
 	return unicode.IsSpace(r) || (r >= 0x1c && r <= 0x1f)
 }
 
-// remoteAgentsWindowsSplitLines is str.splitlines().
-func remoteAgentsWindowsSplitLines(s string) []string {
+// splitAllLines splits at every line boundary Python's str.splitlines
+// knows.
+func splitAllLines(s string) []string {
 	var lines []string
 	start := 0
 	for i := 0; i < len(s); {
@@ -253,8 +276,8 @@ func remoteAgentsWindowsStderrLines(text string) []string {
 		}
 	}
 	lines := []string{}
-	for _, line := range remoteAgentsWindowsSplitLines(text) {
-		stripped := strings.TrimFunc(line, remoteAgentsWindowsIsSpace)
+	for _, line := range splitAllLines(text) {
+		stripped := strings.TrimFunc(line, isSpace)
 		if stripped != "" && !strings.HasPrefix(line, "** ") {
 			lines = append(lines, stripped)
 		}
@@ -262,8 +285,8 @@ func remoteAgentsWindowsStderrLines(text string) []string {
 	return lines
 }
 
-// remoteAgentsWindowsDecodeReplace is bytes.decode("utf-8", "replace").
-func remoteAgentsWindowsDecodeReplace(s string) string {
+// decodeReplace decodes UTF-8, replacing each invalid byte with U+FFFD.
+func decodeReplace(s string) string {
 	if utf8.ValidString(s) {
 		return s
 	}
@@ -281,281 +304,383 @@ func remoteAgentsWindowsDecodeReplace(s string) string {
 }
 
 // remoteAgentsWindowsCall runs one remote script with args as data and
-// returns its decoded result.
-func remoteAgentsWindowsCall(host, script string, passthrough bool, timeout float64, args *Map) any {
-	if timeout == 0 {
-		timeout = 60
+// decodes its reply into reply. The host's refusals are
+// *windowsAgentError.
+func remoteAgentsWindowsCall(ctx context.Context, host, script string, passthrough bool, timeout time.Duration, args, reply any) error {
+	header, err := remoteAgentsWindowsHeader(script, args)
+	if err != nil {
+		return err
 	}
-	result := remoteAgentsWindowsTransport(host, remoteAgentsWindowsHeader(script, args), passthrough, timeout)
-	out := remoteAgentsWindowsDecodeReplace(result.Stdout)
-	errText := remoteAgentsWindowsDecodeReplace(result.Stderr)
-	lines := remoteAgentsWindowsSplitLines(out)
+	result, err := remoteAgentsWindowsTransport(ctx, host, header, passthrough, timeout)
+	if err != nil {
+		return err
+	}
+	out := decodeReplace(result.Stdout)
+	lines := splitAllLines(out)
 	for i := len(lines) - 1; i >= 0; i-- {
-		kind, payload, _ := strings.Cut(strings.TrimFunc(lines[i], remoteAgentsWindowsIsSpace), " ")
+		kind, payload, _ := strings.Cut(strings.TrimFunc(lines[i], isSpace), " ")
 		if kind != "PRCOORD-OK" && kind != "PRCOORD-ERROR" {
 			continue
 		}
 		raw, err := base64.StdEncoding.DecodeString(payload)
 		if err != nil || strings.ContainsAny(payload, "\r\n") || !utf8.Valid(raw) {
-			panic(WindowsAgentError("unexpected reply from the host"))
+			return windowsAgentErrorf("unexpected reply from the host")
 		}
-		text := string(raw)
-		if kind == "PRCOORD-OK" {
-			value, err := JSONLoadsString(text)
-			if err != nil {
-				panic(WindowsAgentError("unexpected reply from the host"))
-			}
-			return value
+		if kind == "PRCOORD-ERROR" {
+			return &windowsAgentError{string(raw)}
 		}
-		panic(WindowsAgentError(text))
+		if json.Unmarshal(raw, reply) != nil {
+			return windowsAgentErrorf("unexpected reply from the host")
+		}
+		return nil
 	}
-	errs := remoteAgentsWindowsStderrLines(errText)
+	errs := remoteAgentsWindowsStderrLines(decodeReplace(result.Stderr))
 	if len(errs) > 3 {
 		errs = errs[len(errs)-3:]
 	}
 	if msg := strings.Join(errs, "; "); msg != "" {
-		panic(WindowsAgentError(msg))
+		return &windowsAgentError{msg}
 	}
-	panic(WindowsAgentError("no reply from " + host))
+	return windowsAgentErrorf("no reply from %s", host)
 }
 
-func remoteAgentsWindowsAsList(value any) []any {
-	if value == nil {
-		return []any{}
-	}
-	if l, ok := value.([]any); ok {
-		return l
-	}
-	return []any{value}
+// ---- replies ----
+
+// looseInt is an integer in a host's reply: a JSON number, a numeric
+// string, a boolean, or null and absent (0). Bad marks anything else.
+type looseInt struct {
+	N   int64
+	Bad bool
 }
 
-// remoteAgentsWindowsPyInt is int(value) for JSON values, raising
-// ValueError/TypeError like Python.
-func remoteAgentsWindowsPyInt(value any) int {
-	switch x := value.(type) {
+func (n *looseInt) UnmarshalJSON(b []byte) error {
+	*n = looseInt{}
+	var v any
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.UseNumber()
+	if dec.Decode(&v) != nil {
+		n.Bad = true
+		return nil
+	}
+	switch x := v.(type) {
+	case nil:
 	case bool:
 		if x {
-			return 1
+			n.N = 1
 		}
-		return 0
-	case int:
-		return x
-	case float64:
-		if x != x {
-			panic(ValueError("cannot convert float NaN to integer"))
+	case json.Number:
+		if i, err := x.Int64(); err == nil {
+			n.N = i
+		} else if f, err := x.Float64(); err == nil && math.Abs(f) < 9.2e18 {
+			n.N = int64(f)
+		} else {
+			n.Bad = true
 		}
-		if x > 9.2e18 || x < -9.2e18 {
-			panic(&PyErr{Type: "OverflowError", Msg: "cannot convert float infinity to integer"})
-		}
-		return int(x)
 	case string:
-		s := strings.TrimFunc(x, remoteAgentsWindowsIsSpace)
-		clean := strings.ReplaceAll(s, "_", "")
-		n, err := strconv.Atoi(clean)
-		if err != nil || strings.HasPrefix(s, "_") || strings.HasSuffix(s, "_") || strings.Contains(s, "__") ||
-			strings.HasPrefix(clean, "+_") || strings.HasPrefix(clean, "-_") {
-			panic(ValueError("invalid integer " + strconv.Quote(x)))
-		}
-		return n
+		i, err := strconv.ParseInt(strings.TrimFunc(x, isSpace), 10, 64)
+		n.N, n.Bad = i, err != nil
+	default:
+		n.Bad = true
 	}
-	panic(TypeError("int() argument must be a string, a bytes-like object or a real number, not '" + typeName(value) + "'"))
+	return nil
 }
 
-// remoteAgentsWindowsOr is `value or default`.
-func remoteAgentsWindowsOr(value, def any) any {
-	if Truthy(value) {
-		return value
+// exactTrue is true only for the JSON value true.
+type exactTrue bool
+
+func (t *exactTrue) UnmarshalJSON(b []byte) error {
+	*t = string(bytes.TrimSpace(b)) == "true"
+	return nil
+}
+
+// truthy is false for null, false, 0, "", [] and {}.
+type truthy bool
+
+func (t *truthy) UnmarshalJSON(b []byte) error {
+	switch string(bytes.TrimSpace(b)) {
+	case "null", "false", "0", `""`, "[]", "{}":
+		*t = false
+	default:
+		*t = true
 	}
-	return def
+	return nil
 }
 
-func remoteAgentsWindowsRecord(rec any) *Map {
-	m, _ := rec.(*Map)
-	return m
+// looseText is a scalar in a host's reply as text; null and "" are unset.
+type looseText string
+
+func (t *looseText) UnmarshalJSON(b []byte) error {
+	var s string
+	if json.Unmarshal(b, &s) == nil {
+		*t = looseText(s)
+	} else if raw := string(bytes.TrimSpace(b)); raw != "null" {
+		*t = looseText(raw)
+	} else {
+		*t = ""
+	}
+	return nil
 }
 
-// remoteAgentsWindowsVerified is true only for a positive recorded pid whose
-// live process has the recorded start time, runs this agent's wrapper and
-// belongs to this user.
-func remoteAgentsWindowsVerified(value any) bool {
-	rec := remoteAgentsWindowsRecord(value)
-	var pid, created, live int
-	if Try(func() {
-		pid = remoteAgentsWindowsPyInt(remoteAgentsWindowsOr(rec.Get("pid"), 0))
-		created = remoteAgentsWindowsPyInt(remoteAgentsWindowsOr(rec.Get("created"), 0))
-		live = remoteAgentsWindowsPyInt(remoteAgentsWindowsOr(rec.Get("live_created"), 0))
-	}, "TypeError", "ValueError") != nil {
+// windowsFacts are what the host read about a recorded pid through one
+// process handle.
+type windowsFacts struct {
+	PID          looseInt  `json:"pid"`
+	Created      looseInt  `json:"created"`
+	LiveCreated  looseInt  `json:"live_created"`
+	CmdlineMatch exactTrue `json:"cmdline_match"`
+	OwnerMatch   exactTrue `json:"owner_match"`
+}
+
+// verified is true only for a positive recorded pid whose live process has
+// the recorded start time, runs the expected script and belongs to this
+// user.
+func (f windowsFacts) verified() bool {
+	if f.PID.Bad || f.Created.Bad || f.LiveCreated.Bad {
 		return false
 	}
-	return pid > 0 && created != 0 && live == created &&
-		rec.Get("cmdline_match") == true && rec.Get("owner_match") == true
+	return f.PID.N > 0 && f.Created.N != 0 && f.LiveCreated.N == f.Created.N &&
+		bool(f.CmdlineMatch) && bool(f.OwnerMatch)
 }
 
-func remoteAgentsWindowsState(value any) string {
-	rec := remoteAgentsWindowsRecord(value)
-	if rec.Truthy("untrusted") {
-		return fmt.Sprintf("untrusted (%s)", Str(Idx(rec, "untrusted")))
-	}
-	if rec.Truthy("stopped") {
+// windowsAgent is one agent in the host's list.
+type windowsAgent struct {
+	windowsFacts
+	Name      string    `json:"name"`
+	Started   string    `json:"started"`
+	RC        looseText `json:"rc"`
+	Stopped   truthy    `json:"stopped"`
+	Failed    string    `json:"failed"`
+	Untrusted string    `json:"untrusted"`
+}
+
+// State is the agent's state for --list and --stop.
+func (a windowsAgent) State() string {
+	switch {
+	case a.Untrusted != "":
+		return fmt.Sprintf("untrusted (%s)", a.Untrusted)
+	case bool(a.Stopped):
 		return "stopped"
-	}
-	if rc := rec.Get("rc"); rc != nil && rc != "" {
-		return "exited " + Str(Idx(rec, "rc"))
-	}
-	if remoteAgentsWindowsVerified(rec) {
+	case a.RC != "":
+		return "exited " + string(a.RC)
+	case a.verified():
 		return "running"
-	}
-	if remoteAgentsWindowsPyInt(remoteAgentsWindowsOr(rec.Get("pid"), 0)) > 0 {
+	case !a.PID.Bad && a.PID.N > 0:
 		return "lost" // e.g. killed outside pr-coord or by a reboot
-	}
-	if rec.Truthy("failed") {
+	case a.Failed != "":
 		return "failed"
 	}
 	return "starting"
 }
 
+// windowsAgentList is the list reply's agents: PowerShell serializes a
+// one-element array as the element.
+type windowsAgentList []windowsAgent
+
+func (l *windowsAgentList) UnmarshalJSON(b []byte) error {
+	b = bytes.TrimSpace(b)
+	switch {
+	case bytes.HasPrefix(b, []byte("[")):
+		return json.Unmarshal(b, (*[]windowsAgent)(l))
+	case string(b) == "null":
+		*l = nil
+		return nil
+	}
+	var one windowsAgent
+	if err := json.Unmarshal(b, &one); err != nil {
+		return err
+	}
+	*l = windowsAgentList{one}
+	return nil
+}
+
+// windowsListReply is the list script's reply.
+type windowsListReply struct {
+	Agents windowsAgentList `json:"agents"`
+	Env    string           `json:"env"`
+}
+
+// The scripts' arguments, in the order the host reads them.
+type (
+	windowsRootArgs struct {
+		Root    string `json:"root"`
+		Session string `json:"session"`
+	}
+	windowsTailArgs struct {
+		Root  string `json:"root"`
+		Name  string `json:"name"`
+		Lines int    `json:"lines"`
+	}
+	windowsKillArgs struct {
+		Root    string `json:"root"`
+		Kind    string `json:"kind"`
+		Name    string `json:"name"`
+		PID     int64  `json:"pid"`
+		Created int64  `json:"created"`
+	}
+	windowsEnvPrepareArgs struct {
+		Root    string `json:"root"`
+		Session string `json:"session"`
+		Holder  string `json:"holder"`
+	}
+	windowsStartArgs struct {
+		Root    string            `json:"root"`
+		Name    string            `json:"name"`
+		Session string            `json:"session"`
+		Files   map[string]string `json:"files"`
+	}
+	// windowsLaunch is an agent directory's launch.json, read by run.ps1.
+	windowsLaunch struct {
+		Cwd     string   `json:"cwd"`
+		Command []string `json:"command"`
+		Working []string `json:"working"`
+		// run.ps1 appends the exit summary, then DoneArgs.
+		Done     []string `json:"done"`
+		DoneArgs []string `json:"done_args"`
+	}
+)
+
 // remoteAgentsWindowsKillTreeImpl is the only path to a remote kill; the
 // host re-verifies the pid through the handle it terminates, and the
 // wrapper's job takes its tree with it.
-func remoteAgentsWindowsKillTreeImpl(host, root, kind, name string, pid, created int) any {
-	return remoteAgentsWindowsCall(host, remoteAgentsWindowsKill, false, 90,
-		NewMap("root", root, "kind", kind, "name", name, "pid", pid, "created", created))
+func remoteAgentsWindowsKillTreeImpl(ctx context.Context, host, root, kind, name string, pid, created int64) error {
+	var reply struct {
+		Killed looseInt `json:"killed"`
+	}
+	return remoteAgentsWindowsCall(ctx, host, remoteAgentsWindowsKill, false, 90*time.Second,
+		windowsKillArgs{root, kind, name, pid, created}, &reply)
 }
 
-func remoteAgentsWindowsListAgents(host, root, session string) any {
-	return remoteAgentsWindowsCall(host, remoteAgentsWindowsList, false, 60, NewMap("root", root, "session", session))
+func remoteAgentsWindowsListAgents(ctx context.Context, host, root, session string) (windowsListReply, error) {
+	var reply windowsListReply
+	err := remoteAgentsWindowsCall(ctx, host, remoteAgentsWindowsList, false, 60*time.Second, windowsRootArgs{root, session}, &reply)
+	return reply, err
 }
 
-func remoteAgentsWindowsStartAgent(host, name, prompt, session string) int {
-	spec := P.mustHost(host)
-	root := remoteAgentsWindowsAgentRoot(host)
-	argv := remoteAgentsWindowsAgentArgv(host, name)
-	reporter := remoteAgentsWindowsReporterArgv(host, name)
+func remoteAgentsWindowsStartAgent(ctx context.Context, host, name, prompt, session string) error {
+	spec, _ := P.Host(host)
+	root, err := remoteAgentsWindowsAgentRoot(host)
+	if err != nil {
+		return err
+	}
+	argv, err := remoteAgentsWindowsAgentArgv(host, name)
+	if err != nil {
+		return err
+	}
+	reporter, err := remoteAgentsWindowsReporterArgv(host, name)
+	if err != nil {
+		return err
+	}
 	if len(reporter) == 0 || spec.Checkout == "" {
-		panic(WindowsAgentError("configure host checkout, remote_agents.command and remote_agents.report"))
+		return windowsAgentErrorf("configure host checkout, remote_agents.command and remote_agents.report")
 	}
-	files := NewMap("prompt.md", remoteAgentsReadText(prompt, "utf-8-sig"))
+	text, err := readUTF8(prompt, true)
+	if err != nil {
+		return err
+	}
+	files := map[string]string{"prompt.md": text}
 	if runbook := P.Cfg.RemoteAgents.Runbook; runbook != "" {
-		base := remoteAgentsPathName(runbook)
+		base := posixBase(runbook)
 		if remoteAgentsWindowsLaunchFiles[base] || remoteAgentsWindowsStateFiles[base] || !remoteAgentsWindowsFileName.MatchString(base) {
-			panic(WindowsAgentError("runbook filename conflicts with launch files"))
+			return windowsAgentErrorf("runbook filename conflicts with launch files")
 		}
-		files.Set(base, remoteAgentsReadText(expandUser(runbook), "utf-8-sig"))
+		if files[base], err = readUTF8(expandUser(runbook), true); err != nil {
+			return err
+		}
 	}
-	files.Set("launch.json", JSONCompact(NewMap(
-		"cwd", spec.Checkout,
-		"command", ToAny(argv),
-		"working", ToAny(append(append([]string{}, reporter...), "agent", "--machine", host, "--task", "started", name, "working")),
-		// run.ps1 appends the exit summary, then done_args.
-		"done", ToAny(append(append([]string{}, reporter...), "agent", "--task")),
-		"done_args", ToAny([]string{name, "done"}),
-	)))
-	files.Set("run.ps1", remoteAgentsWindowsRun)
-	remoteAgentsRecord("agent", "--machine", host, "--task", "launching", name, "starting")
-	var rec any
-	if err := Try(func() {
-		rec = remoteAgentsWindowsCall(host, remoteAgentsWindowsStart, false, 120,
-			NewMap("root", root, "name", name, "session", session, "files", files))
-	}, "OSError", "RuntimeError", "ValueError", "SubprocessError"); err != nil {
-		remoteAgentsRecord("agent", "--task", "remote launch failed", name, "error")
-		panic(err)
+	launch, err := marshal(windowsLaunch{
+		Cwd:      spec.Checkout,
+		Command:  argv,
+		Working:  append(append([]string{}, reporter...), "agent", "--machine", host, "--task", "started", name, "working"),
+		Done:     append(append([]string{}, reporter...), "agent", "--task"),
+		DoneArgs: []string{name, "done"},
+	})
+	if err != nil {
+		return err
 	}
-	fmt.Fprintf(app.Stdout, "started agent %s on %s (pid %s)\n", name, host, Str(remoteAgentsWindowsGet(rec, "pid", nil)))
-	return 0
+	files["launch.json"] = string(launch)
+	files["run.ps1"] = remoteAgentsWindowsRun
+	recordAgent(name, "starting", "launching", host)
+	var started struct {
+		PID looseText `json:"pid"`
+	}
+	if err := remoteAgentsWindowsCall(ctx, host, remoteAgentsWindowsStart, false, 120*time.Second,
+		windowsStartArgs{root, name, session, files}, &started); err != nil {
+		recordAgent(name, "error", "remote launch failed", "")
+		return err
+	}
+	fmt.Fprintf(app.Stdout, "started agent %s on %s (pid %s)\n", name, host, cmpOr(string(started.PID), "unknown"))
+	return nil
 }
 
-// remoteAgentsWindowsGet is value.get(key, default) on a decoded reply
-// (AttributeError when the reply is not an object, as in Python).
-func remoteAgentsWindowsGet(value any, key string, def any) any {
-	m, ok := value.(*Map)
-	if !ok {
-		panic(&PyErr{Type: "AttributeError", Msg: fmt.Sprintf("'%s' object has no attribute 'get'", typeName(value))})
+func cmpOr(s, def string) string {
+	if s == "" {
+		return def
 	}
-	return m.GetOr(key, def)
+	return s
 }
 
-func remoteAgentsWindowsStop(host, name, session string) int {
-	root := remoteAgentsWindowsAgentRoot(host)
-	var rec any
-	found := false
-	for _, a := range remoteAgentsWindowsAsList(remoteAgentsWindowsGet(remoteAgentsWindowsListAgents(host, root, session), "agents", nil)) {
-		if JSONEqual(remoteAgentsWindowsGet(a, "name", nil), name) {
-			rec, found = a, true
+func remoteAgentsWindowsStop(ctx context.Context, host, name, session string) error {
+	root, err := remoteAgentsWindowsAgentRoot(host)
+	if err != nil {
+		return err
+	}
+	list, err := remoteAgentsWindowsListAgents(ctx, host, root, session)
+	if err != nil {
+		return err
+	}
+	var rec *windowsAgent
+	for i := range list.Agents {
+		if list.Agents[i].Name == name {
+			rec = &list.Agents[i]
 			break
 		}
 	}
-	if !found {
-		panic(WindowsAgentError(fmt.Sprintf("no agent %s on %s", name, host)))
+	if rec == nil {
+		return windowsAgentErrorf("no agent %s on %s", name, host)
 	}
-	current := remoteAgentsWindowsState(rec)
-	if current != "running" || !remoteAgentsWindowsVerified(rec) {
-		panic(WindowsAgentError(fmt.Sprintf("agent %s is not running (%s); nothing stopped", name, current)))
+	if current := rec.State(); current != "running" || !rec.verified() {
+		return windowsAgentErrorf("agent %s is not running (%s); nothing stopped", name, current)
 	}
-	remoteAgentsWindowsKillTree(host, root, "agent", name,
-		remoteAgentsWindowsPyInt(Idx(rec, "pid")), remoteAgentsWindowsPyInt(Idx(rec, "created")))
+	if err := remoteAgentsWindowsKillTree(ctx, host, root, "agent", name, rec.PID.N, rec.Created.N); err != nil {
+		return err
+	}
 	fmt.Fprintf(app.Stdout, "stopped agent %s on %s\n", name, host)
-	remoteAgentsRecord("agent", "--task", "stopped by operator", name, "done")
-	return 0
+	recordAgent(name, "done", "stopped by operator", "")
+	return nil
 }
 
-func remoteAgentsWindowsMain(command string, args remoteAgentArgs, cl *CommandLine) (code int) {
+// remoteAgentsWindowsMain runs remote-agent or agent-env for a Windows
+// host.
+func remoteAgentsWindowsMain(ctx context.Context, command string, args remoteAgentArgs) error {
 	hostKey := args.host
-	session := P.mustHost(hostKey).AgentEnvSession
+	spec, _ := P.Host(hostKey)
+	session := spec.AgentEnvSession
 	if session != "" && !remoteAgentsWindowsValidName(session) {
-		cl.Usagef("%s", "invalid environment session name")
+		return usagef("invalid environment session name")
 	}
-	if err := Try(func() { code = remoteAgentsWindowsDispatch(command, args, cl, hostKey, session) }, "WindowsAgentError"); err != nil {
-		cl.Usagef("%s", err.Msg)
-	}
-	return code
-}
-
-func remoteAgentsWindowsDispatch(command string, args remoteAgentArgs, cl *CommandLine, hostKey, session string) int {
 	if command == "agent-env" {
-		root := remoteAgentsWindowsAgentRoot(hostKey)
-		if session == "" {
-			cl.Usagef("%s", "configure agent_env_session for this host")
-		}
-		if args.stop {
-			holder := remoteAgentsWindowsCall(hostKey, remoteAgentsWindowsHolderFacts, false, 60,
-				NewMap("root", root, "session", session))
-			if !remoteAgentsWindowsVerified(holder) {
-				fmt.Fprintln(app.Stdout, "environment session is not running")
-				return 0
-			}
-			remoteAgentsWindowsKillTree(hostKey, root, "holder", session,
-				remoteAgentsWindowsPyInt(Idx(holder, "pid")), remoteAgentsWindowsPyInt(Idx(holder, "created")))
-			fmt.Fprintln(app.Stdout, "environment session stopped; running agents keep their environment")
-			return 0
-		}
-		if remoteAgentsStdinIsTTY() {
-			cl.Usagef("%s", "provide credential input on stdin")
-		}
-		prepared := remoteAgentsWindowsCall(hostKey, remoteAgentsWindowsEnvPrepare, false, 60,
-			NewMap("root", root, "session", session, "holder", remoteAgentsWindowsHolder))
-		if Truthy(remoteAgentsWindowsGet(prepared, "running", nil)) {
-			fmt.Fprintln(app.Stdout, "environment holder is already running (a credential is given only"+
-				" once); run agent-env --stop HOST first to replace it")
-			return 0
-		}
-		fmt.Fprintln(app.Stdout, Str(remoteAgentsWindowsCall(hostKey, remoteAgentsWindowsEnv, true, 90,
-			NewMap("root", root, "session", session))))
-		return 0
+		return remoteAgentsWindowsEnvMain(ctx, hostKey, session, args.stop)
 	}
 	if args.list {
-		data := remoteAgentsWindowsListAgents(hostKey, remoteAgentsWindowsAgentRoot(hostKey), session)
-		for _, rec := range remoteAgentsWindowsAsList(remoteAgentsWindowsGet(data, "agents", nil)) {
-			fmt.Fprintf(app.Stdout, "%s\t%s\t%s\n", Str(remoteAgentsWindowsGet(rec, "name", nil)), remoteAgentsWindowsState(rec),
-				Str(remoteAgentsWindowsOr(remoteAgentsWindowsGet(rec, "started", nil), "-")))
+		root, err := remoteAgentsWindowsAgentRoot(hostKey)
+		if err != nil {
+			return err
+		}
+		data, err := remoteAgentsWindowsListAgents(ctx, hostKey, root, session)
+		if err != nil {
+			return err
+		}
+		for _, rec := range data.Agents {
+			fmt.Fprintf(app.Stdout, "%s\t%s\t%s\n", rec.Name, rec.State(), cmpOr(rec.Started, "-"))
 		}
 		if session != "" {
-			fmt.Fprintf(app.Stdout, "environment session %s: %s\n", session, Str(remoteAgentsWindowsGet(data, "env", nil)))
+			fmt.Fprintf(app.Stdout, "environment session %s: %s\n", session, data.Env)
 		}
-		return 0
+		return nil
 	}
 	name := args.name
 	if name == "" || !remoteAgentsWindowsValidName(name) {
-		cl.Usagef("%s", "invalid agent name")
+		return usagef("invalid agent name")
 	}
 	if args.log {
 		lines := 40
@@ -563,23 +688,82 @@ func remoteAgentsWindowsDispatch(command string, args remoteAgentArgs, cl *Comma
 			lines = args.lines.n
 		}
 		if !(1 <= lines && lines <= 10000) {
-			cl.Usagef("%s", "--lines must be between 1 and 10000")
+			return usagef("--lines must be between 1 and 10000")
 		}
-		data := remoteAgentsWindowsCall(hostKey, remoteAgentsWindowsTail, false, 60,
-			NewMap("root", remoteAgentsWindowsAgentRoot(hostKey), "name", name, "lines", lines))
-		fmt.Fprintln(app.Stdout, Str(remoteAgentsWindowsGet(data, "text", "")))
-		return 0
+		root, err := remoteAgentsWindowsAgentRoot(hostKey)
+		if err != nil {
+			return err
+		}
+		var data struct {
+			Text string `json:"text"`
+		}
+		if err := remoteAgentsWindowsCall(ctx, hostKey, remoteAgentsWindowsTail, false, 60*time.Second,
+			windowsTailArgs{root, name, lines}, &data); err != nil {
+			return err
+		}
+		fmt.Fprintln(app.Stdout, data.Text)
+		return nil
 	}
 	if args.stop {
-		return remoteAgentsWindowsStop(hostKey, name, session)
+		return remoteAgentsWindowsStop(ctx, hostKey, name, session)
 	}
 	if !args.hasPrompt {
-		cl.Usagef("%s", "provide PROMPT_FILE, or --list, --log or --stop")
+		return usagef("provide PROMPT_FILE, or --list, --log or --stop")
 	}
-	return remoteAgentsWindowsStartAgent(hostKey, name, args.prompt, session)
+	return remoteAgentsWindowsStartAgent(ctx, hostKey, name, args.prompt, session)
 }
 
-// Remote sources, byte-identical to remote_agents_windows.py (NATIVE, HELPERS,
+// remoteAgentsWindowsEnvMain starts the host's environment holder with the
+// credential on stdin, or stops it.
+func remoteAgentsWindowsEnvMain(ctx context.Context, hostKey, session string, stop bool) error {
+	root, err := remoteAgentsWindowsAgentRoot(hostKey)
+	if err != nil {
+		return err
+	}
+	if session == "" {
+		return usagef("configure agent_env_session for this host")
+	}
+	if stop {
+		var holder windowsFacts
+		if err := remoteAgentsWindowsCall(ctx, hostKey, remoteAgentsWindowsHolderFacts, false, 60*time.Second,
+			windowsRootArgs{root, session}, &holder); err != nil {
+			return err
+		}
+		if !holder.verified() {
+			fmt.Fprintln(app.Stdout, "environment session is not running")
+			return nil
+		}
+		if err := remoteAgentsWindowsKillTree(ctx, hostKey, root, "holder", session, holder.PID.N, holder.Created.N); err != nil {
+			return err
+		}
+		fmt.Fprintln(app.Stdout, "environment session stopped; running agents keep their environment")
+		return nil
+	}
+	if remoteAgentsStdinIsTTY() {
+		return usagef("provide credential input on stdin")
+	}
+	var prepared struct {
+		Running truthy `json:"running"`
+	}
+	if err := remoteAgentsWindowsCall(ctx, hostKey, remoteAgentsWindowsEnvPrepare, false, 60*time.Second,
+		windowsEnvPrepareArgs{root, session, remoteAgentsWindowsHolder}, &prepared); err != nil {
+		return err
+	}
+	if prepared.Running {
+		fmt.Fprintln(app.Stdout, "environment holder is already running (a credential is given only"+
+			" once); run agent-env --stop HOST first to replace it")
+		return nil
+	}
+	var reply looseText
+	if err := remoteAgentsWindowsCall(ctx, hostKey, remoteAgentsWindowsEnv, true, 90*time.Second,
+		windowsRootArgs{root, session}, &reply); err != nil {
+		return err
+	}
+	fmt.Fprintln(app.Stdout, string(reply))
+	return nil
+}
+
+// Remote sources (NATIVE, HELPERS,
 // BOOT, the RUN and HOLDER bodies and each script body).
 const (
 	remoteAgentsWindowsNativeSrc = `

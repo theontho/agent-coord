@@ -14,6 +14,7 @@ import (
 	"io/fs"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -138,82 +139,43 @@ func (r *Retry) Record(kind, detail string) (string, error) {
 	return logs[len(logs)-1], nil
 }
 
-// failureClass names an error's failure class for Record: the exit status
-// of a failed command, else the class the Python-era tool recorded.
+// failureClass names an error's failure class for Record: the class an
+// error states (FailureClass), the exit status of a failed command, else
+// the class the Python-era tool recorded.
 func failureClass(err error) string {
 	var exit *ExitError
 	var path *fs.PathError
+	var classed interface{ FailureClass() string }
 	switch {
+	case errors.As(err, &classed):
+		return classed.FailureClass()
 	case errors.As(err, &exit):
 		return fmt.Sprintf("exit-%d", exit.Code)
 	case errors.Is(err, context.DeadlineExceeded):
 		return "TimeoutExpired"
+	case errors.Is(err, exec.ErrNotFound):
+		return "FileNotFoundError"
 	case errors.As(err, &path):
 		return "OSError"
 	}
 	return "RuntimeError"
 }
 
-// ---- adapters for callers still on the panicking error model ----
-
-var retryActionErrors = []string{"OSError", "RuntimeError", "ValueError", "KeyError", "SubprocessError"}
-
-// retryErrorClass names a raised error's failure class.
-func retryErrorClass(e *PyErr) string {
-	if e.Type == "CalledProcessError" {
-		return fmt.Sprintf("exit-%d", e.Code)
-	}
-	return e.Type
+// classError is an error with a stated failure class, such as the
+// "ValueError" of a refusal the Python-era tool raised as one, so retry
+// records keep counting under the same class.
+type classError struct {
+	class string
+	err   error
 }
 
-// retryRaise converts err for callers that catch "RetryLimit" and OSError.
-func retryRaise(err error) *PyErr {
-	if lim := (*RetryLimitError)(nil); errors.As(err, &lim) {
-		return &PyErr{Type: "RetryLimit", Msg: err.Error(), Cause: err}
-	}
-	return FromOSError(err, "")
-}
+func (e *classError) Error() string        { return e.err.Error() }
+func (e *classError) Unwrap() error        { return e.err }
+func (e *classError) FailureClass() string { return e.class }
 
-// MustCheck is Check raising a RetryLimit.
-func (r *Retry) MustCheck() {
-	if err := r.Check(); err != nil {
-		panic(retryRaise(err))
-	}
-}
-
-// MustRecord is Record raising its error.
-func (r *Retry) MustRecord(kind, detail string) string {
-	log, err := r.Record(kind, detail)
-	if err != nil {
-		panic(retryRaise(err))
-	}
-	return log
-}
-
-// Observe checks, runs fn and records the action errors fn raises (raising
-// them again).
-func (r *Retry) Observe(step string, fn func()) {
-	r.MustCheck()
-	defer func() {
-		rec := recover()
-		if rec == nil {
-			return
-		}
-		if e := asPyErr(rec); e.Type != "RetryLimit" {
-			for _, c := range retryActionErrors {
-				if e.IsA(c) {
-					kind := retryErrorClass(e)
-					if step != "" {
-						kind = step + "-" + kind
-					}
-					r.MustRecord(kind, e.Msg)
-					break
-				}
-			}
-		}
-		panic(rec)
-	}()
-	fn()
+// valueErrorf is a refusal whose failure class is "ValueError".
+func valueErrorf(format string, a ...any) error {
+	return &classError{"ValueError", fmt.Errorf(format, a...)}
 }
 
 // Data files this area writes (migrated by migrate-data).

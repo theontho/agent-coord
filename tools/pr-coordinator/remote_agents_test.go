@@ -7,14 +7,19 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/config"
 )
@@ -55,6 +60,16 @@ func agentsError(message string) string {
 	return "PRCOORD-ERROR " + base64.StdEncoding.EncodeToString([]byte(message)) + "\n"
 }
 
+// agentsDecode decodes a host's agent record.
+func agentsDecode(t *testing.T, rec *Map) windowsAgent {
+	t.Helper()
+	var a windowsAgent
+	if err := json.Unmarshal([]byte(JSONCompact(rec)), &a); err != nil {
+		t.Fatal(err)
+	}
+	return a
+}
+
 // agentsRunning is a verified running record with overrides.
 func agentsRunning(name string, extra ...any) *Map {
 	rec := NewMap(
@@ -77,7 +92,7 @@ type agentsCall struct {
 type agentsFakeTransport struct {
 	t       *testing.T
 	calls   []agentsCall
-	replies map[string]any // script -> reply text or *PyErr
+	replies map[string]any // script -> reply text or error
 }
 
 func newAgentsFakeTransport(t *testing.T, replies map[string]any) *agentsFakeTransport {
@@ -87,7 +102,7 @@ func newAgentsFakeTransport(t *testing.T, replies map[string]any) *agentsFakeTra
 	return &agentsFakeTransport{t: t, replies: replies}
 }
 
-func (f *agentsFakeTransport) call(host, line string, passthrough bool, timeout float64) *Proc {
+func (f *agentsFakeTransport) call(_ context.Context, host, line string, passthrough bool, _ time.Duration) (*Proc, error) {
 	raw, err := base64.StdEncoding.DecodeString(line)
 	if err != nil {
 		f.t.Fatal(err)
@@ -95,17 +110,17 @@ func (f *agentsFakeTransport) call(host, line string, passthrough bool, timeout 
 	head := Must(string(raw)).(*Map)
 	script := head.Str("script")
 	if script == remoteAgentsWindowsKill {
-		panic(&PyErr{Type: "AssertionError", Msg: "a remote kill was attempted outside kill_tree"})
+		f.t.Fatal("a remote kill was attempted outside kill_tree")
 	}
 	f.calls = append(f.calls, agentsCall{host, script, head.Map("args"), passthrough})
 	reply, ok := f.replies[script]
 	if !ok {
 		reply = agentsOk(NewMap())
 	}
-	if e, isErr := reply.(*PyErr); isErr {
-		panic(e)
+	if err, isErr := reply.(error); isErr {
+		return nil, err
 	}
-	return &Proc{Stdout: reply.(string)}
+	return &Proc{Stdout: reply.(string)}, nil
 }
 
 func (f *agentsFakeTransport) args(script string) []any {
@@ -122,7 +137,6 @@ type agentsEnv struct {
 	t       *testing.T
 	root    string
 	project *Project
-	records [][]string
 	prompt  string
 }
 
@@ -130,24 +144,40 @@ func newAgentsEnv(t *testing.T) *agentsEnv {
 	root := t.TempDir()
 	e := &agentsEnv{t: t, root: root}
 	e.project = WithProject(t, agentsConfig, root)
-	Patch(t, &remoteAgentsRecord, func(args ...string) { e.records = append(e.records, args) })
 	// Nothing here may reach the real SSH runners.
-	Patch(t, &remoteAgentsWindowsTransport, func(string, string, bool, float64) *Proc {
-		panic(&PyErr{Type: "AssertionError", Msg: "unmocked SSH call"})
+	Patch(t, &remoteAgentsWindowsTransport, func(context.Context, string, string, bool, time.Duration) (*Proc, error) {
+		t.Fatal("unmocked SSH call")
+		return nil, nil
 	})
-	Patch(t, &remoteAgentsRemote, func(string, []string, RunOpts) *Proc {
-		panic(&PyErr{Type: "AssertionError", Msg: "unmocked SSH call"})
+	Patch(t, &remoteAgentsRemote, func(context.Context, string, []string, CmdOpts) (int, error) {
+		t.Fatal("unmocked SSH call")
+		return 0, nil
 	})
 	Patch(t, &remoteAgentsStdinIsTTY, func() bool { return false })
 	patchStdin(t, agentsNoRead{t})
 	e.prompt = filepath.Join(root, "prompt.md")
-	if err := os.WriteFile(e.prompt, []byte("\ufeffFix \"it\" & $(rm) %PATH% — café\n"), 0o644); err != nil {
+	if err := os.WriteFile(e.prompt, []byte("\ufeffFix \"it\" & $(rm) %PATH% — café\r\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	return e
 }
 
-// agentsNoRead fails the test if stdin is read (stdin.read/readline not called).
+// agentStatus is the agent's status on the dashboard ("" when unrecorded).
+func (e *agentsEnv) agentStatus(name string) string {
+	e.t.Helper()
+	s, err := loadState()
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	for _, a := range s.Agents {
+		if a.Name == name {
+			return a.Status
+		}
+	}
+	return ""
+}
+
+// agentsNoRead fails the test if stdin is read.
 type agentsNoRead struct{ t *testing.T }
 
 func (r agentsNoRead) Read([]byte) (int, error) {
@@ -157,41 +187,36 @@ func (r agentsNoRead) Read([]byte) (int, error) {
 
 type agentsRunOpts struct {
 	transport *agentsFakeTransport
-	kill      func(host, root, kind, name string, pid, created int) any
+	kill      func(ctx context.Context, host, root, kind, name string, pid, created int64) error
 	tty       bool
 }
 
 type agentsKill struct {
 	host, root, kind, name string
-	pid, created           int
+	pid, created           int64
 }
 
-// agentsCaptureStdout runs fn with os.Stdout redirected.
-func agentsCaptureStdout(t *testing.T, fn func()) string {
-	t.Helper()
-	var out bytes.Buffer
-	a := *app
-	a.Stdout, a.Stderr = &out, io.Discard
-	saved := app
-	app = &a
-	defer func() { app = saved }()
-	fn()
-	return out.String()
+// agentsResult is a command's exit status, output and remote calls.
+type agentsResult struct {
+	code           int
+	stdout, stderr string
+	transport      *agentsFakeTransport
+	kills          []agentsKill
 }
 
-// run is run_main: it returns the exit code, stdout, the transport, the
-// recorded kills and the raised exception (SystemExit for parser errors).
-func (e *agentsEnv) run(command string, o agentsRunOpts, argv ...string) (int, string, *agentsFakeTransport, []agentsKill, *PyErr) {
+// run runs the command in-process with the transport and kill replaced.
+func (e *agentsEnv) run(command string, o agentsRunOpts, argv ...string) agentsResult {
 	t := e.t
+	t.Helper()
 	if o.transport == nil {
 		o.transport = newAgentsFakeTransport(t, nil)
 	}
-	var kills []agentsKill
+	r := agentsResult{transport: o.transport}
 	kill := o.kill
 	if kill == nil {
-		kill = func(host, root, kind, name string, pid, created int) any {
-			kills = append(kills, agentsKill{host, root, kind, name, pid, created})
-			return NewMap("killed", pid)
+		kill = func(_ context.Context, host, root, kind, name string, pid, created int64) error {
+			r.kills = append(r.kills, agentsKill{host, root, kind, name, pid, created})
+			return nil
 		}
 	}
 	oldT, oldK, oldTTY := remoteAgentsWindowsTransport, remoteAgentsWindowsKillTree, remoteAgentsStdinIsTTY
@@ -200,45 +225,31 @@ func (e *agentsEnv) run(command string, o agentsRunOpts, argv ...string) (int, s
 	defer func() {
 		remoteAgentsWindowsTransport, remoteAgentsWindowsKillTree, remoteAgentsStdinIsTTY = oldT, oldK, oldTTY
 	}()
-	code := 0
-	var exc *PyErr
-	var stderr strings.Builder
-	out := agentsCaptureStdout(t, func() {
-		saved := app.Stderr
-		app.Stderr = &stderr
-		defer func() { app.Stderr = saved }()
-		exc = Raises(func() {
-			defer func() {
-				// A usage error exits 2, as runMain reports it.
-				r := recover()
-				if u, ok := r.(*commandUsagePanic); ok {
-					code = u.cl.Fail(u.err)
-				} else if r != nil {
-					panic(r)
-				}
-			}()
-			code = remoteAgentsMain(command, argv)
-		})
-	})
-	if code == 2 && exc == nil {
-		exc = &PyErr{Type: "SystemExit", Code: 2, Msg: stderr.String()}
-	}
-	if exc != nil && exc.Type == "AssertionError" {
-		t.Fatal(exc.Msg)
-	}
-	return code, out, o.transport, kills, exc
+	var stdout, stderr strings.Builder
+	a := *app
+	a.Stdout, a.Stderr = &stdout, &stderr
+	saved := app
+	app = &a
+	defer func() { app = saved }()
+	r.code = remoteAgentsMain(command, argv)
+	r.stdout, r.stderr = stdout.String(), stderr.String()
+	return r
 }
 
-// agentsRecordSummary is "COMMAND NAME STATUS" of a recorded pr-coord call
-// (flags come first, so NAME and STATUS are the last two arguments).
-func agentsRecordSummary(args []string) string {
-	return args[0] + " " + strings.Join(args[len(args)-2:], " ")
-}
-
-func agentsAssertExit(t *testing.T, exc *PyErr, what string) {
+// agentsAssertUsage asserts the command was refused as a usage error.
+func agentsAssertUsage(t *testing.T, r agentsResult, what string) {
 	t.Helper()
-	if exc == nil || exc.Type != "SystemExit" {
-		t.Fatalf("%s: expected SystemExit, got %v", what, exc)
+	if r.code != 2 {
+		t.Fatalf("%s: expected a usage error, got exit %d: %s", what, r.code, r.stderr)
+	}
+}
+
+// agentsCall runs fn, which must fail with the host's refusal.
+func agentsRefused(t *testing.T, err error, what string) {
+	t.Helper()
+	var refused *windowsAgentError
+	if !errors.As(err, &refused) {
+		t.Errorf("%s: expected a refusal, got %v", what, err)
 	}
 }
 
@@ -262,8 +273,7 @@ func TestBadNamesNeverReachTheHost(t *testing.T) {
 	e := newAgentsEnv(t)
 	for _, bad := range []string{"a;b", "CON", "x'y", `..\x`, "a\u2019b"} {
 		transport := newAgentsFakeTransport(t, nil)
-		_, _, _, _, exc := e.run("remote-agent", agentsRunOpts{transport: transport}, "win", bad, e.prompt)
-		agentsAssertExit(t, exc, bad)
+		agentsAssertUsage(t, e.run("remote-agent", agentsRunOpts{transport: transport}, "win", bad, e.prompt), bad)
 		if len(transport.calls) != 0 {
 			t.Errorf("%q reached the host", bad)
 		}
@@ -272,15 +282,22 @@ func TestBadNamesNeverReachTheHost(t *testing.T) {
 
 func TestRootsAndCheckoutsAreConservativeAsciiPaths(t *testing.T) {
 	e := newAgentsEnv(t)
-	if got := remoteAgentsWindowsAgentRoot("win"); got != `D:\src\project\out\agents` {
+	root := func(host string) string {
+		got, err := remoteAgentsWindowsAgentRoot(host)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	if got := root("win"); got != `D:\src\project\out\agents` {
 		t.Fatal(got)
 	}
-	if got := remoteAgentsWindowsAgentRoot("winenv"); got != `~\agents` {
+	if got := root("winenv"); got != `~\agents` {
 		t.Fatal(got)
 	}
 	win := e.project.mustHost("win")
 	win.AgentRoot = `D:\dev\scratch\a b-1_x.y`
-	if got := remoteAgentsWindowsAgentRoot("win"); got != `D:\dev\scratch\a b-1_x.y` {
+	if got := root("win"); got != `D:\dev\scratch\a b-1_x.y` {
 		t.Fatal(got)
 	}
 	for _, bad := range []string{
@@ -289,22 +306,22 @@ func TestRootsAndCheckoutsAreConservativeAsciiPaths(t *testing.T) {
 		`D:\a&b`, `D:\a"b`, `D:\%x%`, `\\server\share`, "D:\\a\nb",
 	} {
 		win.AgentRoot = bad
-		if exc := Raises(func() { remoteAgentsWindowsAgentRoot("win") }); exc == nil || exc.Type != "WindowsAgentError" {
-			t.Errorf("%q: %v", bad, exc)
-		}
+		_, err := remoteAgentsWindowsAgentRoot("win")
+		agentsRefused(t, err, bad)
 	}
 	win.AgentRoot = ""
 	win.Checkout = "D:\\src\u2019; Stop-Computer; #"
-	if exc := Raises(func() { remoteAgentsWindowsAgentRoot("win") }); exc == nil || exc.Type != "WindowsAgentError" {
-		t.Fatal(exc)
-	}
+	_, err := remoteAgentsWindowsAgentRoot("win")
+	agentsRefused(t, err, win.Checkout)
 }
 
 func TestValuesTravelAsDataNotScriptText(t *testing.T) {
 	e := newAgentsEnv(t)
 	transport := newAgentsFakeTransport(t, map[string]any{remoteAgentsWindowsStart: agentsOk(NewMap("pid", 1))})
 	e.project.mustHost("win").AgentRoot = `D:\dev\agents`
-	e.run("remote-agent", agentsRunOpts{transport: transport}, "win", "a1", e.prompt)
+	if r := e.run("remote-agent", agentsRunOpts{transport: transport}, "win", "a1", e.prompt); r.code != 0 {
+		t.Fatal(r.stderr)
+	}
 	if len(transport.calls) != 1 {
 		t.Fatal(transport.calls)
 	}
@@ -338,28 +355,36 @@ func TestValuesTravelAsDataNotScriptText(t *testing.T) {
 
 func TestAgentAndReporterArgvRejectCmdMetacharacters(t *testing.T) {
 	e := newAgentsEnv(t)
-	AssertEqualJSON(t, ToAny(remoteAgentsWindowsAgentArgv("win", "a1")), Must(`["claude", "--model", "m", "-p"]`))
-	AssertEqualJSON(t, ToAny(remoteAgentsWindowsAgentArgv("winenv", "a1")),
-		[]any{`C:\Tools\copilot.cmd`, "--prompt-file", "{prompt_file}"})
+	argv := func(host string) []string {
+		got, err := remoteAgentsWindowsAgentArgv(host, "a1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	if got := argv("win"); !slices.Equal(got, []string{"claude", "--model", "m", "-p"}) {
+		t.Fatal(got)
+	}
+	if got := argv("winenv"); !slices.Equal(got, []string{`C:\Tools\copilot.cmd`, "--prompt-file", "{prompt_file}"}) {
+		t.Fatal(got)
+	}
 	settings := &e.project.Cfg.RemoteAgents
 	for _, bad := range []string{"a&b", "50%", "x|y", `q"`, "a>b", "!x", "^x"} {
 		settings.Command = config.Command{"claude", bad}
-		if exc := Raises(func() { remoteAgentsWindowsAgentArgv("win", "a1") }); exc == nil || exc.Type != "WindowsAgentError" {
-			t.Errorf("%q: %v", bad, exc)
-		}
+		_, err := remoteAgentsWindowsAgentArgv("win", "a1")
+		agentsRefused(t, err, bad)
 		settings.Report = config.Command{"report.cmd", bad}
-		if exc := Raises(func() { remoteAgentsWindowsReporterArgv("win", "a1") }); exc == nil || exc.Type != "WindowsAgentError" {
-			t.Errorf("%q: %v", bad, exc)
-		}
+		_, err = remoteAgentsWindowsReporterArgv("win", "a1")
+		agentsRefused(t, err, bad)
 	}
 }
 
 func TestStartSendsPromptOnlyAsAFileWithoutBom(t *testing.T) {
 	e := newAgentsEnv(t)
 	transport := newAgentsFakeTransport(t, map[string]any{remoteAgentsWindowsStart: agentsOk(NewMap("pid", 77, "created", 5))})
-	code, out, transport, _, exc := e.run("remote-agent", agentsRunOpts{transport: transport}, "win", "a1", e.prompt)
-	if exc != nil || code != 0 || !strings.Contains(out, "pid 77") {
-		t.Fatal(code, out, exc)
+	r := e.run("remote-agent", agentsRunOpts{transport: transport}, "win", "a1", e.prompt)
+	if r.code != 0 || !strings.Contains(r.stdout, "pid 77") {
+		t.Fatal(r.code, r.stdout, r.stderr)
 	}
 	if len(transport.calls) != 1 {
 		t.Fatal(transport.calls)
@@ -386,7 +411,7 @@ func TestStartSendsPromptOnlyAsAFileWithoutBom(t *testing.T) {
 	AssertEqualJSON(t, launch.Get("working"), Must(`["report.exe", "--project", "p", "agent", "--machine", "win", "--task", "started", "a1", "working"]`))
 	AssertEqualJSON(t, launch.Get("done"), Must(`["report.exe", "--project", "p", "agent", "--task"]`))
 	AssertEqualJSON(t, launch.Get("done_args"), Must(`["a1", "done"]`))
-	if got := agentsRecordSummary(e.records[0]); got != "agent a1 starting" {
+	if got := e.agentStatus("a1"); got != "starting" {
 		t.Fatal(got)
 	}
 }
@@ -398,8 +423,7 @@ func TestRunbookNameMayNotReplaceLaunchOrStateFiles(t *testing.T) {
 		os.WriteFile(runbook, []byte("x"), 0o644)
 		e.project.Cfg.RemoteAgents.Runbook = runbook
 		transport := newAgentsFakeTransport(t, nil)
-		_, _, _, _, exc := e.run("remote-agent", agentsRunOpts{transport: transport}, "win", "a1", e.prompt)
-		agentsAssertExit(t, exc, name)
+		agentsAssertUsage(t, e.run("remote-agent", agentsRunOpts{transport: transport}, "win", "a1", e.prompt), name)
 		if len(transport.calls) != 0 {
 			t.Fatal(name)
 		}
@@ -409,41 +433,61 @@ func TestRunbookNameMayNotReplaceLaunchOrStateFiles(t *testing.T) {
 func TestFailedLaunchIsRecordedAndHostErrorsAreShown(t *testing.T) {
 	e := newAgentsEnv(t)
 	transport := newAgentsFakeTransport(t, map[string]any{remoteAgentsWindowsStart: agentsError("agent is already running")})
-	_, _, _, _, exc := e.run("remote-agent", agentsRunOpts{transport: transport}, "win", "a1", e.prompt)
-	agentsAssertExit(t, exc, "host error")
-	if got := agentsRecordSummary(e.records[len(e.records)-1]); got != "agent a1 error" {
+	r := e.run("remote-agent", agentsRunOpts{transport: transport}, "win", "a1", e.prompt)
+	agentsAssertUsage(t, r, "host error")
+	if !strings.Contains(r.stderr, "pr-coord remote-agent: agent is already running") {
+		t.Fatal(r.stderr)
+	}
+	if got := e.agentStatus("a1"); got != "error" {
 		t.Fatal(got)
 	}
-	timeout := &PyErr{Type: "TimeoutExpired", Msg: "Command 'ssh' timed out after 90 seconds"}
+	timeout := &TimeoutError{Argv: []string{"ssh"}, Timeout: 90 * time.Second}
 	transport = newAgentsFakeTransport(t, map[string]any{remoteAgentsWindowsStart: timeout})
-	_, _, _, _, exc = e.run("remote-agent", agentsRunOpts{transport: transport}, "win", "a2", e.prompt)
-	if exc == nil || exc.Type != "TimeoutExpired" {
-		t.Fatal(exc)
+	r = e.run("remote-agent", agentsRunOpts{transport: transport}, "win", "a2", e.prompt)
+	if r.code != 1 || !strings.Contains(r.stderr, "pr-coord: ssh: timed out after 1m30s") {
+		t.Fatal(r.code, r.stderr)
+	}
+	if got := e.agentStatus("a2"); got != "error" {
+		t.Fatal(got)
 	}
 }
 
 func TestRepliesAreParsedFromTheMarkedLine(t *testing.T) {
 	newAgentsEnv(t)
-	answer := func(stdout, stderr string) func(string, string, bool, float64) *Proc {
-		return func(string, string, bool, float64) *Proc { return &Proc{Code: 1, Stdout: stdout, Stderr: stderr} }
+	answer := func(stdout, stderr string) func(context.Context, string, string, bool, time.Duration) (*Proc, error) {
+		return func(context.Context, string, string, bool, time.Duration) (*Proc, error) {
+			return &Proc{Code: 1, Stdout: stdout, Stderr: stderr}, nil
+		}
+	}
+	call := func() (map[string]any, error) {
+		var reply map[string]any
+		err := remoteAgentsWindowsCall(context.Background(), "win", remoteAgentsWindowsList, false, time.Minute, nil, &reply)
+		return reply, err
 	}
 	Patch(t, &remoteAgentsWindowsTransport, answer("noise\n"+agentsOk(NewMap("x", "caf\u00e9")), ""))
-	AssertEqualJSON(t, remoteAgentsWindowsCall("win", remoteAgentsWindowsList, false, 60, nil), NewMap("x", "caf\u00e9"))
+	if reply, err := call(); err != nil || reply["x"] != "caf\u00e9" {
+		t.Fatal(reply, err)
+	}
 	remoteAgentsWindowsTransport = answer(agentsError("refusing to stop"), "")
-	if exc := Raises(func() { remoteAgentsWindowsCall("win", remoteAgentsWindowsList, false, 60, nil) }); exc == nil ||
-		exc.Type != "WindowsAgentError" || !strings.Contains(exc.Msg, "refusing to stop") {
-		t.Fatal(exc)
+	if _, err := call(); !strings.Contains(fmt.Sprint(err), "refusing to stop") {
+		t.Fatal(err)
+	} else {
+		agentsRefused(t, err, "error line")
 	}
 	clixml := "#< CLIXML\r\n<Objs><S S=\"Error\">boom_x000D__x000A_</S></Objs>"
 	remoteAgentsWindowsTransport = answer("", "** banner\n"+clixml)
-	if exc := Raises(func() { remoteAgentsWindowsCall("win", remoteAgentsWindowsList, false, 60, nil) }); exc == nil ||
-		exc.Type != "WindowsAgentError" || !strings.Contains(exc.Msg, "boom") {
-		t.Fatal(exc)
+	if _, err := call(); !strings.Contains(fmt.Sprint(err), "boom") {
+		t.Fatal(err)
+	} else {
+		agentsRefused(t, err, "stderr")
 	}
 	remoteAgentsWindowsTransport = answer("PRCOORD-OK not-base64\n", "")
-	if exc := Raises(func() { remoteAgentsWindowsCall("win", remoteAgentsWindowsList, false, 60, nil) }); exc == nil ||
-		exc.Type != "WindowsAgentError" {
-		t.Fatal(exc)
+	_, err := call()
+	agentsRefused(t, err, "bad payload")
+	// The header carries the script and its arguments as data, nothing else.
+	header, err := remoteAgentsWindowsHeader("S", nil)
+	if raw, _ := base64.StdEncoding.DecodeString(header); err != nil || string(raw) != `{"script":"S","args":{}}` {
+		t.Fatal(string(raw), err)
 	}
 }
 
@@ -454,6 +498,8 @@ func TestStateIsDerivedFromRecordedFacts(t *testing.T) {
 		rec  *Map
 		want string
 	}{
+		{agentsRunning("a1", "rc", 0), "exited 0"},
+		{agentsRunning("a1", "pid", "x"), "starting"},
 		{agentsRunning("a1"), "running"},
 		{agentsRunning("a1", "rc", "3"), "exited 3"},
 		{agentsRunning("a1", "stopped", true), "stopped"},
@@ -465,7 +511,7 @@ func TestStateIsDerivedFromRecordedFacts(t *testing.T) {
 		{NewMap("name", "x"), "starting"},
 	}
 	for _, c := range cases {
-		if got := remoteAgentsWindowsState(c.rec); got != c.want {
+		if got := agentsDecode(t, c.rec).State(); got != c.want {
 			t.Errorf("%s: got %q want %q", JSONCompact(c.rec), got, c.want)
 		}
 	}
@@ -477,8 +523,9 @@ func TestListPrintsEachAgentAndTheEnvironmentSession(t *testing.T) {
 		agentsRunning("a1"), agentsRunning("a2", "rc", "0"),
 		NewMap("name", "evil", "untrusted", "is owned by another account"),
 	}, "env", "running"))
-	_, out, transport, _, _ := e.run("remote-agent",
+	r := e.run("remote-agent",
 		agentsRunOpts{transport: newAgentsFakeTransport(t, map[string]any{remoteAgentsWindowsList: reply})}, "--list", "winenv")
+	out, transport := r.stdout, r.transport
 	want := []string{
 		"a1\trunning\t2026-01-01T00:00:00Z",
 		"a2\texited 0\t2026-01-01T00:00:00Z",
@@ -490,9 +537,9 @@ func TestListPrintsEachAgentAndTheEnvironmentSession(t *testing.T) {
 	}
 	AssertEqualJSON(t, transport.args(remoteAgentsWindowsList), []any{NewMap("root", `~\agents`, "session", "coordenv")})
 	// PowerShell serializes a one-element array as an object.
-	_, out, _, _, _ = e.run("remote-agent", agentsRunOpts{transport: newAgentsFakeTransport(t, map[string]any{
+	out = e.run("remote-agent", agentsRunOpts{transport: newAgentsFakeTransport(t, map[string]any{
 		remoteAgentsWindowsList: agentsOk(NewMap("agents", agentsRunning("solo"), "env", "")),
-	})}, "--list", "win")
+	})}, "--list", "win").stdout
 	if strings.Split(out, "\t")[0] != "solo" {
 		t.Fatalf("%q", out)
 	}
@@ -501,25 +548,24 @@ func TestListPrintsEachAgentAndTheEnvironmentSession(t *testing.T) {
 func TestLogDecodesUtf8AndBoundsLines(t *testing.T) {
 	e := newAgentsEnv(t)
 	reply := agentsOk(NewMap("text", "café — ok\nEXIT 0"))
-	_, out, transport, _, _ := e.run("remote-agent",
+	r := e.run("remote-agent",
 		agentsRunOpts{transport: newAgentsFakeTransport(t, map[string]any{remoteAgentsWindowsTail: reply})},
 		"--log", "--lines", "5", "win", "a1")
-	if out != "café — ok\nEXIT 0\n" {
-		t.Fatalf("%q", out)
+	if r.stdout != "café — ok\nEXIT 0\n" {
+		t.Fatalf("%q", r.stdout)
 	}
-	if n := transport.args(remoteAgentsWindowsTail)[0].(*Map).Get("lines"); !JSONEqual(n, 5) {
+	if n := r.transport.args(remoteAgentsWindowsTail)[0].(*Map).Get("lines"); !JSONEqual(n, 5) {
 		t.Fatal(n)
 	}
 	for _, lines := range []string{"0", "10001"} {
-		_, _, _, _, exc := e.run("remote-agent", agentsRunOpts{}, "--log", "--lines", lines, "win", "a1")
-		agentsAssertExit(t, exc, lines)
+		agentsAssertUsage(t, e.run("remote-agent", agentsRunOpts{}, "--log", "--lines", lines, "win", "a1"), lines)
 	}
 }
 
 // Stop safety
 
 func TestVerificationRefusesMissingZeroReusedForeignOrOtherUsersPids(t *testing.T) {
-	if !remoteAgentsWindowsVerified(agentsRunning("a1")) {
+	if !agentsDecode(t, agentsRunning("a1")).verified() {
 		t.Fatal("running record not verified")
 	}
 	bad := [][]any{
@@ -531,11 +577,11 @@ func TestVerificationRefusesMissingZeroReusedForeignOrOtherUsersPids(t *testing.
 		{"owner_match", nil},
 	}
 	for _, kv := range bad {
-		if remoteAgentsWindowsVerified(agentsRunning("a1", kv...)) {
+		if agentsDecode(t, agentsRunning("a1", kv...)).verified() {
 			t.Errorf("verified with %v", kv)
 		}
 	}
-	if remoteAgentsWindowsVerified(NewMap("name", "a1")) {
+	if agentsDecode(t, NewMap("name", "a1")).verified() {
 		t.Fatal("empty record verified")
 	}
 }
@@ -543,16 +589,16 @@ func TestVerificationRefusesMissingZeroReusedForeignOrOtherUsersPids(t *testing.
 func TestStopKillsOnlyAVerifiedRunningAgent(t *testing.T) {
 	e := newAgentsEnv(t)
 	reply := agentsOk(NewMap("agents", []any{agentsRunning("a1"), agentsRunning("a2", "pid", 99)}, "env", ""))
-	code, _, _, kills, exc := e.run("remote-agent",
+	r := e.run("remote-agent",
 		agentsRunOpts{transport: newAgentsFakeTransport(t, map[string]any{remoteAgentsWindowsList: reply})}, "--stop", "win", "a2")
-	if exc != nil || code != 0 {
-		t.Fatal(code, exc)
+	if r.code != 0 {
+		t.Fatal(r.code, r.stderr)
 	}
 	want := []agentsKill{{"win", `D:\src\project\out\agents`, "agent", "a2", 99, agentsCreated}}
-	if fmt.Sprint(kills) != fmt.Sprint(want) {
-		t.Fatal(kills)
+	if fmt.Sprint(r.kills) != fmt.Sprint(want) {
+		t.Fatal(r.kills)
 	}
-	if got := agentsRecordSummary(e.records[len(e.records)-1]); got != "agent a2 done" {
+	if got := e.agentStatus("a2"); got != "done" {
 		t.Fatal(got)
 	}
 }
@@ -569,34 +615,36 @@ func TestStopNeverKillsAnUnverifiedFinishedOrUntrustedAgent(t *testing.T) {
 		agentsRunning("a1", "stopped", true),
 		NewMap("name", "a1", "untrusted", "is a junction or link"),
 	} {
-		_, _, _, _, exc := e.run("remote-agent", agentsRunOpts{
+		r := e.run("remote-agent", agentsRunOpts{
 			transport: newAgentsFakeTransport(t, map[string]any{remoteAgentsWindowsList: agentsOk(NewMap("agents", []any{rec}, "env", ""))}),
-			kill: func(string, string, string, string, int, int) any {
+			kill: func(context.Context, string, string, string, string, int64, int64) error {
 				t.Fatalf("kill_tree called for %s", JSONCompact(rec))
 				return nil
 			},
 		}, "--stop", "win", "a1")
-		agentsAssertExit(t, exc, JSONCompact(rec))
+		agentsAssertUsage(t, r, JSONCompact(rec))
 	}
-	_, _, _, _, exc := e.run("remote-agent", agentsRunOpts{
+	r := e.run("remote-agent", agentsRunOpts{
 		transport: newAgentsFakeTransport(t, map[string]any{remoteAgentsWindowsList: agentsOk(NewMap("agents", []any{}, "env", ""))}),
-		kill: func(string, string, string, string, int, int) any {
+		kill: func(context.Context, string, string, string, string, int64, int64) error {
 			t.Fatal("kill_tree called for a missing agent")
 			return nil
 		},
 	}, "--stop", "win", "nobody")
-	agentsAssertExit(t, exc, "nobody")
+	agentsAssertUsage(t, r, "nobody")
 }
 
 func TestKillTreeSendsTheVerifiedIdentityAsData(t *testing.T) {
 	newAgentsEnv(t)
 	var seen []*Map
-	Patch(t, &remoteAgentsWindowsTransport, func(host, line string, passthrough bool, timeout float64) *Proc {
+	Patch(t, &remoteAgentsWindowsTransport, func(_ context.Context, host, line string, passthrough bool, timeout time.Duration) (*Proc, error) {
 		raw, _ := base64.StdEncoding.DecodeString(line)
 		seen = append(seen, Must(string(raw)).(*Map))
-		return &Proc{Stdout: agentsOk(NewMap("killed", 9))}
+		return &Proc{Stdout: agentsOk(NewMap("killed", 9))}, nil
 	})
-	AssertEqualJSON(t, remoteAgentsWindowsKillTreeImpl("win", `D:\r`, "agent", "a1", 9, 123), NewMap("killed", 9))
+	if err := remoteAgentsWindowsKillTreeImpl(context.Background(), "win", `D:\r`, "agent", "a1", 9, 123); err != nil {
+		t.Fatal(err)
+	}
 	if seen[0].Str("script") != remoteAgentsWindowsKill {
 		t.Fatal("not the kill script")
 	}
@@ -721,9 +769,9 @@ func TestAgentEnvPipesTheCredentialWithoutPuttingItInArgv(t *testing.T) {
 		remoteAgentsWindowsEnvPrepare: agentsOk(NewMap("running", false)),
 		remoteAgentsWindowsEnv:        agentsOk("environment session started"),
 	})
-	code, out, transport, _, exc := e.run("agent-env", agentsRunOpts{transport: transport}, "winenv")
-	if exc != nil || code != 0 || strings.TrimSpace(out) != "environment session started" {
-		t.Fatal(code, out, exc)
+	r := e.run("agent-env", agentsRunOpts{transport: transport}, "winenv")
+	if r.code != 0 || strings.TrimSpace(r.stdout) != "environment session started" {
+		t.Fatal(r.code, r.stdout, r.stderr)
 	}
 	if len(transport.calls) != 2 {
 		t.Fatal(transport.calls)
@@ -749,14 +797,22 @@ func TestTransportAppendsOnlyTheFirstStdinLineForPassthrough(t *testing.T) {
 		data string
 	}
 	var runs []run
-	Patch(t, &remoteAgentsWindowsRunner, func(argv []string, o RunOpts) *Proc {
-		runs = append(runs, run{argv, *o.Input})
-		return &Proc{Args: argv}
+	runner := NewFakeRunner()
+	runner.Handle("ssh", func(inv *Invocation) int {
+		runs = append(runs, run{inv.Args, inv.Input()})
+		return 0
 	})
+	a := *app
+	a.Runner = runner
+	Patch(t, &app, &a)
 	stdin := bytes.NewBufferString("tok3n_value\nextra\n")
 	patchStdin(t, stdin)
-	remoteAgentsWindowsTransportImpl("winenv", "HEADER", true, 60)
-	remoteAgentsWindowsTransportImpl("winenv", "HEADER", false, 60)
+	ctx := context.Background()
+	for _, passthrough := range []bool{true, false} {
+		if _, err := remoteAgentsWindowsTransportImpl(ctx, "winenv", "HEADER", passthrough, time.Minute); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if runs[0].data != "HEADER\ntok3n_value\n" || runs[1].data != "HEADER\n" {
 		t.Fatalf("%q %q", runs[0].data, runs[1].data)
 	}
@@ -775,7 +831,8 @@ func TestTransportAppendsOnlyTheFirstStdinLineForPassthrough(t *testing.T) {
 func TestSecondAgentEnvSaysTheHolderIsAlreadyRunning(t *testing.T) {
 	e := newAgentsEnv(t)
 	transport := newAgentsFakeTransport(t, map[string]any{remoteAgentsWindowsEnvPrepare: agentsOk(NewMap("running", true))})
-	_, out, transport, _, _ := e.run("agent-env", agentsRunOpts{transport: transport}, "winenv")
+	r := e.run("agent-env", agentsRunOpts{transport: transport}, "winenv")
+	out, transport := r.stdout, r.transport
 	if !strings.Contains(out, "already running") || !strings.Contains(out, "--stop") {
 		t.Fatal(out)
 	}
@@ -791,8 +848,7 @@ func TestAgentEnvRequiresASessionAndPipedInput(t *testing.T) {
 		tty  bool
 	}{{"winenv", true}, {"win", false}} {
 		transport := newAgentsFakeTransport(t, nil)
-		_, _, _, _, exc := e.run("agent-env", agentsRunOpts{transport: transport, tty: c.tty}, c.host)
-		agentsAssertExit(t, exc, c.host)
+		agentsAssertUsage(t, e.run("agent-env", agentsRunOpts{transport: transport, tty: c.tty}, c.host), c.host)
 		if len(transport.calls) != 0 {
 			t.Fatal(c.host)
 		}
@@ -801,18 +857,18 @@ func TestAgentEnvRequiresASessionAndPipedInput(t *testing.T) {
 
 func TestAgentEnvStopKillsOnlyTheVerifiedHolder(t *testing.T) {
 	e := newAgentsEnv(t)
-	_, _, _, kills, _ := e.run("agent-env", agentsRunOpts{
+	kills := e.run("agent-env", agentsRunOpts{
 		transport: newAgentsFakeTransport(t, map[string]any{remoteAgentsWindowsHolderFacts: agentsOk(agentsRunning("holder"))}),
-	}, "--stop", "winenv")
+	}, "--stop", "winenv").kills
 	if fmt.Sprint(kills) != fmt.Sprint([]agentsKill{{"winenv", `~\agents`, "holder", "coordenv", 4242, agentsCreated}}) {
 		t.Fatal(kills)
 	}
 	for _, facts := range []*Map{agentsRunning("holder", "cmdline_match", false), agentsRunning("holder", "owner_match", false), NewMap("pid", 0)} {
-		_, out, _, kills, _ := e.run("agent-env", agentsRunOpts{
+		r := e.run("agent-env", agentsRunOpts{
 			transport: newAgentsFakeTransport(t, map[string]any{remoteAgentsWindowsHolderFacts: agentsOk(facts)}),
 		}, "--stop", "winenv")
-		if len(kills) != 0 || !strings.Contains(out, "not running") {
-			t.Fatal(kills, out)
+		if len(r.kills) != 0 || !strings.Contains(r.stdout, "not running") {
+			t.Fatal(r.kills, r.stdout)
 		}
 	}
 }
@@ -824,28 +880,62 @@ func TestPosixHostsKeepTheTmuxLaunch(t *testing.T) {
 	type call struct {
 		host string
 		argv []string
-		o    RunOpts
+		o    CmdOpts
 	}
 	var calls []call
-	Patch(t, &remoteAgentsRemote, func(host string, argv []string, o RunOpts) *Proc {
+	exit := 0
+	Patch(t, &remoteAgentsRemote, func(_ context.Context, host string, argv []string, o CmdOpts) (int, error) {
 		calls = append(calls, call{host, argv, o})
-		return &Proc{Args: argv}
+		return exit, nil
 	})
-	code, out, transport, _, exc := e.run("remote-agent", agentsRunOpts{}, "posix", "a1", e.prompt)
-	if exc != nil || code != 0 || strings.TrimSpace(out) != "started agent-a1 on posix" {
-		t.Fatal(code, out, exc)
+	r := e.run("remote-agent", agentsRunOpts{}, "posix", "a1", e.prompt)
+	if r.code != 0 || strings.TrimSpace(r.stdout) != "started agent-a1 on posix" {
+		t.Fatal(r.code, r.stdout, r.stderr)
 	}
-	if len(transport.calls) != 0 || len(calls) != 1 {
-		t.Fatal(transport.calls, calls)
+	if len(r.transport.calls) != 0 || len(calls) != 1 {
+		t.Fatal(r.transport.calls, calls)
 	}
 	AssertEqualJSON(t, ToAny(calls[0].argv), []any{"bash", "-c", remoteAgentsStart, "remote-agent", "~/src/project", "a1", ""})
-	files := Must(*calls[0].o.Input).(*Map)
+	files := Must(calls[0].o.Input).(*Map)
 	if !strings.Contains(files.Str("run.sh"), `claude --model m -p "$(cat "$dir/prompt.md")"`) {
 		t.Fatal(files.Str("run.sh"))
 	}
+	if files.Str("prompt.md") != "\ufeffFix \"it\" & $(rm) %PATH% — café\n" {
+		t.Fatalf("%q", files.Str("prompt.md"))
+	}
+	if got := e.agentStatus("a1"); got != "starting" {
+		t.Fatal(got)
+	}
+	// A launch the host refuses is recorded and fails the command.
+	exit = 1
+	if r := e.run("remote-agent", agentsRunOpts{}, "posix", "a2", e.prompt); r.code != 1 || !strings.Contains(r.stderr, "exit status 1") {
+		t.Fatal(r.code, r.stderr)
+	}
+	if got := e.agentStatus("a2"); got != "error" {
+		t.Fatal(got)
+	}
 	for _, flags := range [][]string{{"--list"}, {"--stop"}, {"--lines", "5"}} {
-		_, _, _, _, exc := e.run("remote-agent", agentsRunOpts{}, append(flags, "posix", "a1")...)
-		agentsAssertExit(t, exc, strings.Join(flags, " "))
+		agentsAssertUsage(t, e.run("remote-agent", agentsRunOpts{}, append(flags, "posix", "a1")...), strings.Join(flags, " "))
+	}
+}
+
+// agent-env on a POSIX host passes the credential on stdin.
+func TestPosixAgentEnvPassesTheCredentialOnStdin(t *testing.T) {
+	e := newAgentsEnv(t)
+	posix, _ := e.project.Host("posix")
+	posix.AgentEnvSession = "coordenv"
+	stdin := strings.NewReader("tok3n\n")
+	patchStdin(t, stdin)
+	var got CmdOpts
+	Patch(t, &remoteAgentsRemote, func(_ context.Context, host string, argv []string, o CmdOpts) (int, error) {
+		if host != "posix" || argv[len(argv)-1] != "coordenv" || slices.Contains(argv, "tok3n") {
+			t.Fatal(host, argv)
+		}
+		got = o
+		return 3, nil
+	})
+	if r := e.run("agent-env", agentsRunOpts{}, "posix"); r.code != 3 || got.Stdin != io.Reader(stdin) {
+		t.Fatal(r.code, r.stderr, got)
 	}
 }
 
