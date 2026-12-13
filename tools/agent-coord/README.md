@@ -1243,6 +1243,22 @@ environment). `AGENT_COORD_TMP_ROOT` moves the root; a trial instance
 (`AGENT_COORD_STATE_DIR`) uses `tmp/` in its state directory. `hold` leases
 get none.
 
+On Linux, `run --tmpfs SIZE` (both plain `run` and `run --detach`) backs the
+private `TMPDIR` with a size-capped `tmpfs` mounted via `bubblewrap` (`bwrap`
+0.10+, which added `--size`), so writes past `SIZE` fail with `ENOSPC` inside
+the job without filling `/tmp` for anyone else. The kernel charges `tmpfs`
+pages to the lease's memory cgroup, so they count against `--mem` (and appear
+in its recorded memory peak); `--tmpfs` larger than `--mem` or combined with
+`--shared-tmp` is refused. The client probes `bwrap` once per host (cached in
+`tmpfs-probe.json` in the state directory) and warns and falls back to the
+regular private directory on non-Linux hosts or when `bwrap` is missing, older
+than 0.10, or blocked by unprivileged user-namespace restrictions (such as
+Ubuntu's AppArmor profile). `--tmpfs` is opt-in because running inside an
+unprivileged user namespace has side effects: setuid binaries (including `sudo`
+and `sudo-session`) do not work inside the leased command, files owned by other
+users appear as `nobody`, and tools that create nested user namespaces may
+refuse to nest.
+
 Leased commands also run with a soft `RLIMIT_CORE` of 0, inherited by
 everything they start, so a crashing or aborting worker writes no core file
 (systemd-coredump honors it). `run --core-dumps` (or

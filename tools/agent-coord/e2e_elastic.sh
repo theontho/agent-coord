@@ -209,4 +209,27 @@ grep -qx 'frozen 0' "$dir/cgroup.events" || die "cgroup.events does not say froz
 grep -q '"frozen"' "$work/history.out" || die "history shows no frozen event"
 grep -q '"thawed"' "$work/history.out" || die "history shows no thawed event"
 log "pressure fell: scope thawed"
+
+# Optional size-capped tmpfs TMPDIR (#13): test when bwrap 0.10+ works here.
+if command -v bwrap >/dev/null 2>&1; then
+  probe_dir=$(mktemp -d)
+  if bwrap --unshare-user --uid "$(id -u)" --gid "$(id -g)" --dev-bind / / --size 1048576 --tmpfs "$probe_dir" -- true >/dev/null 2>&1; then
+    rmdir "$probe_dir"
+    if "$bin" run --cores 1 --mem 64M --tmpfs 2M --label e2e-tmpfs-cap -- \
+      sh -c 'dd if=/dev/zero of="$TMPDIR/fill" bs=1M count=3 2>&1' >"$work/tmpfs_cap.out" 2>&1; then
+      die "expected ENOSPC writing 3 MiB into 2 MiB --tmpfs"
+    fi
+    grep -qi "no space left on device" "$work/tmpfs_cap.out" || die "tmpfs cap output did not report ENOSPC: $(cat "$work/tmpfs_cap.out")"
+    log "tmpfs cap enforced ENOSPC"
+    "$bin" run --cores 1 --mem 64M --tmpfs 24M --label e2e-tmpfs-mem -- \
+      sh -c 'dd if=/dev/zero of="$TMPDIR/fill" bs=1M count=16 2>/dev/null; sleep 6'
+    peak=$("$bin" history --json | jq -s -r '[.[] | select(.label == "e2e-tmpfs-mem" and .event == "ended") | .mem_peak // 0] | last // 0')
+    [[ ${peak%.*} -ge 12582912 ]] || die "expected mem_peak >= 12 MiB for 16 MiB tmpfs write, got $peak"
+    log "tmpfs pages charged to memcg (mem_peak=$peak)"
+  else
+    rmdir "$probe_dir" 2>/dev/null || true
+    log "skipping --tmpfs e2e check (bwrap probe restricted on this host)"
+  fi
+fi
+
 log "PASS"

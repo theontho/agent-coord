@@ -36,7 +36,7 @@ QUOTA
       --cores MIN:MAX, another host).
   agent-coord run [--io] [--cores N|MIN:MAX] [--mem SIZE] [--peak SIZE] --label TEXT [--exclusive | --exclusive-lock NAME]
                   [--headroom N] [--expect D] [--max-wait D] [--priority ship]
-                  [--detach --unit NAME] [--shared-tmp] [--core-dumps] [--jobserver] [--ports N] [--idle]
+                  [--detach --unit NAME] [--shared-tmp] [--tmpfs SIZE] [--core-dumps] [--jobserver] [--ports N] [--idle]
                   [--notify-on-fail AGENT|all] [--notify-signal] [--oom-retry[=N]] [--project NAME] -- CMD ...
       Wait in line until N cores and SIZE of RAM are free, then run CMD capped
       at them (systemd scope: CPUQuota, MemoryMax; exceeding MemoryMax kills
@@ -51,8 +51,9 @@ QUOTA
       While it waits it prints the expected start (an estimate), again when
       that moves by more than a quarter.
       CMD gets a private TMPDIR (also TMP, TEMP), removed when the lease ends
-      however it ends (--shared-tmp: keep the usual temp directory), and runs
-      without core dumps (--core-dumps: allow them). --notify-on-fail sends
+      however it ends (--shared-tmp: keep the usual temp directory; --tmpfs SIZE:
+      back it with a size-capped tmpfs on Linux via bwrap, counted against --mem),
+      and runs without core dumps (--core-dumps: allow them). --notify-on-fail sends
       AGENT (or all) a message when CMD fails or is killed. CMD also sees
       COMPUTE_LEASE_MEM (MiB), e.g. for Bazel's --local_resources.
       On Linux the scope sits in leases.slice/leases-PROJECT.slice (CPU
@@ -395,6 +396,7 @@ type Args struct {
 	OOMRetry        int  // run --oom-retry[=N]: retries after a memory kill
 	Mem             *int64
 	Peak            *int64
+	Tmpfs           *int64
 	Hosts           string
 	FromReservation string
 	Headroom        float64
@@ -588,6 +590,7 @@ func optionsFor(action string) ([]option, []string) {
 				flagOpt("--detach", func(a *Args) *bool { return &a.Detach }),
 				strOpt("--managed-unit", func(a *Args) *string { return &a.ManagedUnit }),
 				flagOpt("--shared-tmp", func(a *Args) *bool { return &a.SharedTmp }),
+				ptrOpt("--tmpfs", parseSize, func(a *Args) **int64 { return &a.Tmpfs }),
 				flagOpt("--core-dumps", func(a *Args) *bool { return &a.CoreDumps }),
 				flagOpt("--idle", func(a *Args) *bool { return &a.Idle }),
 				strOpt("--notify-on-fail", func(a *Args) *string { return &a.NotifyOnFail }),
@@ -893,6 +896,18 @@ func validate(a *Args) error {
 	}
 	if a.Action == "run" && a.Detach != (a.Unit != "") {
 		return perr("run --detach and --unit NAME must be used together")
+	}
+	if a.Action == "run" && a.Tmpfs != nil {
+		if *a.Tmpfs <= 0 {
+			return perr("--tmpfs must be greater than 0")
+		}
+		if a.SharedTmp {
+			return perr("--tmpfs cannot be used with --shared-tmp")
+		}
+		if *a.Tmpfs > a.mem() {
+			return perr(fmt.Sprintf("--tmpfs %s exceeds --mem %s (tmpfs pages count against --mem)",
+				human(float64(*a.Tmpfs)), human(float64(a.mem()))))
+		}
 	}
 	return nil
 }
