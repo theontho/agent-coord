@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -60,6 +61,8 @@ var (
 	trainNeedAgent      func(ctx context.Context, n int, why string) error
 	trainLand           func(ctx context.Context, l *trainLanding) error
 	trainRefreshToDraft func(ctx context.Context, n int, wt, branch, head string, active func() bool) error
+	// trainPRStates returns GitHub's state (OPEN, MERGED, CLOSED) for each PR.
+	trainPRStates func(ctx context.Context, numbers []int) (map[int]string, error)
 )
 
 func init() {
@@ -71,6 +74,7 @@ func init() {
 	trainNeedAgent = trainNeedAgentImpl
 	trainLand = trainLandImpl
 	trainRefreshToDraft = trainRefreshToDraftImpl
+	trainPRStates = trainPRStatesImpl
 	registerCommand("train", trainMain)
 }
 
@@ -1780,7 +1784,17 @@ func trainRun(ctx context.Context) error {
 	var wg sync.WaitGroup
 	defer wg.Wait()
 	running := map[int]chan struct{}{}
+	var settled time.Time
 	for {
+		if now := app.Clock.Now(); now.Sub(settled) >= trainSettleEvery {
+			settled = now
+			if err := trainSettleParked(ctx, running); err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				fmt.Fprintf(app.Stderr, "train: checking parked PRs: %v\n", err)
+			}
+		}
 		for n, done := range running {
 			select {
 			case <-done:
@@ -1815,6 +1829,72 @@ func trainRun(ctx context.Context) error {
 			return err
 		}
 	}
+}
+
+// trainSettleEvery is how often the train checks parked rows on GitHub.
+const trainSettleEvery = 10 * time.Minute
+
+// trainSettleParked marks blocked and waiting rows whose PR was merged or
+// closed outside the train, so they stop counting as blocked.
+func trainSettleParked(ctx context.Context, running map[int]chan struct{}) error {
+	rows, err := trainRead()
+	if err != nil {
+		return err
+	}
+	var parked []int
+	seen := map[int]bool{}
+	for _, r := range rows {
+		if _, busy := running[r.PR]; busy || seen[r.PR] {
+			continue
+		}
+		if r.Stage == "blocked" || r.Stage == trainWaitingCapacity {
+			seen[r.PR] = true
+			parked = append(parked, r.PR)
+		}
+	}
+	if len(parked) == 0 {
+		return nil
+	}
+	states, err := trainPRStates(ctx, parked)
+	if err != nil {
+		return err
+	}
+	for _, n := range parked {
+		var err error
+		switch states[n] {
+		case "MERGED":
+			err = trainStatus(ctx, n, "merged", "merged outside the train")
+		case "CLOSED":
+			err = trainStatus(ctx, n, "closed", "closed outside the train")
+		}
+		if err != nil {
+			return fmt.Errorf("#%d: %w", n, err)
+		}
+	}
+	return nil
+}
+
+// trainPRStatesImpl asks GitHub for many PRs' states, 50 per GraphQL query.
+func trainPRStatesImpl(ctx context.Context, numbers []int) (map[int]string, error) {
+	states := make(map[int]string, len(numbers))
+	for chunk := range slices.Chunk(numbers, 50) {
+		var sel strings.Builder
+		for _, n := range chunk {
+			fmt.Fprintf(&sel, "p%d:pullRequest(number:%d){state} ", n, n)
+		}
+		repo, err := landingQuery[map[string]*struct {
+			State string `json:"state"`
+		}](ctx, sel.String())
+		if err != nil {
+			return nil, err
+		}
+		for alias, pr := range *repo {
+			if n, err := strconv.Atoi(strings.TrimPrefix(alias, "p")); err == nil && pr != nil {
+				states[n] = pr.State
+			}
+		}
+	}
+	return states, nil
 }
 
 // jsonList is items as a JSON list, for messages.

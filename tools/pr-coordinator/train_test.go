@@ -542,3 +542,42 @@ func TestTrainEntriesRoundTripAndMatchHeadlessRows(t *testing.T) {
 		t.Fatalf("row %+v", rows[0])
 	}
 }
+
+// The train settles parked rows whose PR was merged or closed outside it,
+// asks GitHub once for all of them, and leaves open ones parked.
+func TestTrainSettlesParkedRowsMergedOrClosedOutsideIt(t *testing.T) {
+	c := NewFixture(t)
+	landingInProcess(c)
+	rows := []state.TrainEntry{
+		{PR: 1, Stage: "blocked", Note: "checks failed"},
+		{PR: 2, Stage: "blocked", Note: "conflicts"},
+		{PR: 3, Stage: "blocked", Note: "gate rejected"},
+		{PR: 4, Stage: trainWaitingCapacity},
+		{PR: 5, Stage: "merged", Note: "landed by the train"},
+		{PR: 6, Stage: "blocked", Note: "busy"},
+	}
+	if err := state.SaveTrain(trainPath(), rows); err != nil {
+		t.Fatal(err)
+	}
+	var asked [][]int
+	Patch(t, &trainPRStates, func(_ context.Context, ns []int) (map[int]string, error) {
+		asked = append(asked, ns)
+		return map[int]string{1: "MERGED", 2: "CLOSED", 3: "OPEN", 4: "MERGED", 6: "MERGED"}, nil
+	})
+	got := map[int]string{}
+	Patch(t, &trainStatus, func(_ context.Context, n int, stage, note string) error {
+		got[n] = stage + ": " + note
+		return nil
+	})
+	running := map[int]chan struct{}{6: make(chan struct{})}
+	if err := trainSettleParked(context.Background(), running); err != nil {
+		t.Fatal(err)
+	}
+	if len(asked) != 1 || fmt.Sprint(asked[0]) != "[1 2 3 4]" {
+		t.Fatalf("asked %v", asked)
+	}
+	want := map[int]string{1: "merged: merged outside the train", 2: "closed: closed outside the train", 4: "merged: merged outside the train"}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("got %v", got)
+	}
+}
