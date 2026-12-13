@@ -34,13 +34,24 @@ type ElasticConfig struct {
 
 	Projects map[string]float64 // [projects.NAME] weight
 	Ports    PortConfig         // [ports] (ports.go); zero: the defaults
-	Errors   []string
+
+	// Named resources (locks.go): seconds a lock stays cooling after its
+	// holder died, its TTL lapsed or it was forced, and per-name settings.
+	LockDelay float64
+	Resources map[string]*ResourceConfig // [resources.NAME]
+
+	Errors []string
+}
+
+// ResourceConfig is one [resources.NAME] table.
+type ResourceConfig struct {
+	LockDelay *float64 // lock_delay: overrides the global lock_delay
 }
 
 func DefaultElasticConfig() *ElasticConfig {
 	return &ElasticConfig{DefaultWeight: 1, ResizeInterval: 60, IdleFraction: 0.5, IdleAfter: 120,
 		IdleTargetUse: 0.7, GrowDemand: 0.75, GrowMargin: 1, LeaseCPUWeight: 20,
-		Projects: map[string]float64{}}
+		Projects: map[string]float64{}, LockDelay: DefaultLockDelay, Resources: map[string]*ResourceConfig{}}
 }
 
 // configSetting is one setting's allowed range (low exclusive when openLow).
@@ -58,6 +69,7 @@ var configSettings = map[string]configSetting{
 	"idle_target_use": {0, 1, true, func(c *ElasticConfig) *float64 { return &c.IdleTargetUse }},
 	"grow_demand":     {0, 1, true, func(c *ElasticConfig) *float64 { return &c.GrowDemand }},
 	"grow_margin":     {0, 64, false, func(c *ElasticConfig) *float64 { return &c.GrowMargin }},
+	"lock_delay":      {0, MaxLockDelay, false, func(c *ElasticConfig) *float64 { return &c.LockDelay }},
 }
 
 func configNumber(v any, s configSetting) (float64, bool) {
@@ -103,7 +115,7 @@ func loadConfig(path string) *ElasticConfig {
 	}
 	for _, key := range sortedKeys(data) {
 		value := data[key]
-		if key == "projects" || key == "ports" {
+		if key == "projects" || key == "ports" || key == "resources" {
 			continue
 		}
 		setting, known := configSettings[key]
@@ -143,7 +155,43 @@ func loadConfig(path string) *ElasticConfig {
 	if raw, ok := data["ports"]; ok {
 		loadPortsConfig(config, path, raw)
 	}
+	loadResources(config, path, data["resources"])
 	return config
+}
+
+// loadResources reads the [resources.NAME] tables.
+func loadResources(config *ElasticConfig, path string, raw any) {
+	if raw == nil {
+		return
+	}
+	resources, isTable := raw.(map[string]any)
+	if !isTable {
+		config.Errors = append(config.Errors, fmt.Sprintf("%s: resources must be a table ([resources.NAME]); ignored", path))
+		return
+	}
+	for _, name := range sortedKeys(resources) {
+		entry, ok := resources[name].(map[string]any)
+		if !ok {
+			config.Errors = append(config.Errors, fmt.Sprintf("%s: resources.%s must be a table; ignored", path, name))
+			continue
+		}
+		r := &ResourceConfig{}
+		for _, key := range sortedKeys(entry) {
+			switch key {
+			case "lock_delay":
+				v, ok := configNumber(entry[key], configSetting{low: 0, high: MaxLockDelay})
+				if !ok {
+					config.Errors = append(config.Errors, fmt.Sprintf("%s: resources.%s.lock_delay = %s is not a "+
+						"number of seconds from 0 to %s; using lock_delay", path, name, configRepr(entry[key]), g(MaxLockDelay)))
+					continue
+				}
+				r.LockDelay = &v
+			default:
+				config.Errors = append(config.Errors, fmt.Sprintf("%s: unknown setting resources.%s.%s", path, name, key))
+			}
+		}
+		config.Resources[name] = r
+	}
 }
 
 // reloadConfig re-reads the configuration when its file changed (or

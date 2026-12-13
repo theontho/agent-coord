@@ -135,6 +135,7 @@ func (c *Coordinator) grant(req *Lease, cores float64) {
 	req.UnfairTold = false
 	now := c.now()
 	req.Granted = ptr(now)
+	c.grantLocks(req)
 	c.noteKind(req, "", now)
 	if req.PrivateTmp {
 		if path := c.privateTmp(req.ID, c.tmpRoot); path != "" {

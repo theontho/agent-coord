@@ -26,7 +26,6 @@ type Lease struct {
 	Disk         map[string]int64 `json:"disk"`
 
 	ExclusiveLocks  []string `json:"exclusive_locks,omitempty"`
-	PIDStart        string   `json:"pid_start,omitempty"` // PID's start time when recorded: a reused PID is not the holder
 	IO              bool     `json:"io,omitempty"`
 	Reserve         bool     `json:"reserve,omitempty"`
 	FromReservation string   `json:"from_reservation,omitempty"` // started in this --reserve lease's capacity
@@ -89,6 +88,11 @@ type Lease struct {
 	ShrinkTold     string   `json:"shrink_told,omitempty"`
 	UnfairTold     bool     `json:"unfair_told,omitempty"`
 
+	// Liveness and lock generations (locks.go): the PID's start time when
+	// recorded (a reused PID is not the holder), and each lock's generation.
+	PIDStart string           `json:"pid_start,omitempty"`
+	LockGens map[string]int64 `json:"lock_gens,omitempty"`
+
 	atMin bool // planning only: a backfilled request starts at its MIN
 }
 
@@ -138,6 +142,7 @@ type Lock struct {
 	PID      *int     `json:"pid"`
 	Expires  *float64 `json:"expires"`
 	PIDStart string   `json:"pid_start,omitempty"` // PID's start time when locked
+	Gen      int64    `json:"gen,omitempty"`       // generation (fencing token): see locks.go
 }
 
 // Watcher is an agent-wait process registered without a compute lease.
@@ -176,6 +181,9 @@ type State struct {
 	Alerts   []*Alert              `json:"alerts,omitempty"`   // active alerts (alerts.go)
 	Failures map[string][]float64  `json:"failures,omitempty"` // unattended runs' recent failures in a row
 	Ports    []*PortBlock          `json:"ports,omitempty"`    // held port blocks (ports.go)
+
+	LockGen map[string]int64    `json:"lock_gen,omitempty"` // each lock name's last generation (never reused)
+	Cooling map[string]*Cooling `json:"cooling,omitempty"`  // locks freed uncleanly, held back for the lock delay
 }
 
 func newState() *State {
