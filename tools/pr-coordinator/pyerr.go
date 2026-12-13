@@ -42,6 +42,7 @@ var pyBases = map[string]string{
 	"NotADirectoryError":  "OSError",
 	"TimeoutError":        "OSError",
 	"ConnectionError":     "OSError",
+	"BrokenPipeError":     "ConnectionError",
 	"BlockingIOError":     "OSError",
 	"ProcessLookupError":  "OSError",
 	"ChildProcessError":   "OSError",
