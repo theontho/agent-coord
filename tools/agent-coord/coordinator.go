@@ -195,9 +195,12 @@ type Coordinator struct {
 	resizeJobs   []resizeJob
 	resizeWake   chan struct{}
 	setProperty  func(unit, assignment string) bool
-	sliceSet     map[string]string  // slice -> the assignment last set
-	sliceFailed  map[string]float64 // slice -> when setting it last failed
+	sliceSet     map[string]string  // unit+"\x00"+prop -> the assignment last set
+	sliceFailed  map[string]float64 // unit+"\x00"+prop -> when setting it last failed
 	sliceBusy    bool
+	delegation   func() DelegationInfo
+	blockInfo    func(mount string) *BlockInfo
+	delegated    DelegationInfo
 
 	// Pressure (pressure.go) and penalties (penalty.go).
 	freeze      func(unit string, freeze bool) bool
@@ -257,6 +260,14 @@ func newCoordinator(stateFile string, o Options) *Coordinator {
 		resizeWake: make(chan struct{}, 1),
 	}
 	c.setProperty, c.sliceSet, c.sliceFailed = o.SetProperty, map[string]string{}, map[string]float64{}
+	c.delegation, c.blockInfo = o.Delegation, o.BlockInfo
+	if c.delegation == nil {
+		c.delegation = func() DelegationInfo { return readDelegation(delegateCgroup()) }
+	}
+	if c.blockInfo == nil {
+		c.blockInfo = blockInfoForMount
+	}
+	c.refreshDelegation()
 	c.freeze, c.agentScopes = o.Freeze, o.AgentScopes
 	if c.resize == nil {
 		c.resize = func(string, float64) bool { return false } // no scope can be resized

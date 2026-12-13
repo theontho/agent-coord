@@ -494,7 +494,6 @@ func (c *Coordinator) Tick() {
 	// Smoothed over ~10 s: a moment's burst shouldn't hold the line.
 	c.busy += BusySmoothing * (sample.Busy - c.busy)
 	c.reloadConfig()
-	c.syncSlices()
 	changed := c.prune() || penalized
 	if c.relievePressure() {
 		changed = true
@@ -514,6 +513,7 @@ func (c *Coordinator) Tick() {
 	if c.admit() {
 		changed = true
 	}
+	c.syncSlices()
 	if c.rebalance() {
 		changed = true
 	}
