@@ -278,16 +278,6 @@ func shellArgs(inv *Invocation) string {
 	return ""
 }
 
-// sshFake is an ssh that runs the remote command locally through the same
-// runner (the last argument, split like a POSIX shell).
-func sshFake(inv *Invocation) int {
-	argv := ShlexSplit(inv.Args[len(inv.Args)-1])
-	if len(argv) == 0 {
-		return 0
-	}
-	return inv.Run(argv...)
-}
-
 // TestFakeRunnerReportsMissingPrograms keeps FileNotFoundError mapping.
 func TestFakeRunnerReportsMissingPrograms(t *testing.T) {
 	t.Parallel()

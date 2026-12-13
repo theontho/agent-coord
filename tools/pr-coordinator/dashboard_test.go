@@ -266,11 +266,6 @@ var (
 	agentsAgeRe   = regexp.MustCompile(`Open (\d+h )?\d+m`)
 )
 
-func agentsNormalizePage(body string) string {
-	body = agentsTokenRe.ReplaceAllString(body, "name=token value='<TOKEN>'")
-	return agentsAgeRe.ReplaceAllString(body, "Open <AGE>")
-}
-
 func TestDashboardServesPagesFromSnapshots(t *testing.T) {
 	c := NewFixture(t)
 	agentsDashboardData(c)

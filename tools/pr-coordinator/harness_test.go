@@ -153,16 +153,6 @@ func (c *Fixture) SetEnv(key, value string) {
 	c.Runner.Env = c.Env
 }
 
-// Getenv reads the command environment.
-func (c *Fixture) Getenv(key string) string {
-	for _, kv := range c.Env {
-		if strings.HasPrefix(kv, key+"=") {
-			return kv[len(key)+1:]
-		}
-	}
-	return ""
-}
-
 // Argv is the pr-coord arguments selecting the fixture's project.
 func (c *Fixture) Argv(args ...string) []string {
 	return append([]string{"--project", c.Project, "--config", c.Config, "--data-dir", c.Data}, args...)

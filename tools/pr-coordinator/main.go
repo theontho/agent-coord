@@ -12,7 +12,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 )
@@ -509,14 +508,4 @@ func dispatch(cmd string, args []string) int {
 		panic(RuntimeError(cmd + " is not available in this build"))
 	}
 	return fn(args)
-}
-
-// onceValue caches a computed value (functools.lru_cache on a no-arg call).
-func onceValue[T any](fn func() T) func() T {
-	var once sync.Once
-	var v T
-	return func() T {
-		once.Do(func() { v = fn() })
-		return v
-	}
 }

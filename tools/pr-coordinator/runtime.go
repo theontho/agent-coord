@@ -57,9 +57,6 @@ type Proc struct {
 	Stdout, Stderr string
 }
 
-// Out returns stdout (CompletedProcess.stdout).
-func (p *Proc) Out() string { return p.Stdout }
-
 // Run is subprocess.run. It raises FileNotFoundError/OSError when the
 // program cannot start, TimeoutExpired on timeout, and CalledProcessError
 // for a nonzero exit when Check is set.
@@ -173,12 +170,6 @@ func pyNum(f float64) string {
 		return strconv.FormatInt(int64(f), 10)
 	}
 	return PyFloatRepr(f)
-}
-
-// Output runs argv, checks the exit status and returns stdout.
-func Output(argv []string, o RunOpts) string {
-	o.Capture, o.Check = true, true
-	return Run(argv, o).Stdout
 }
 
 // ---- gh ----
@@ -324,12 +315,6 @@ func UUID4Hex() string {
 	b[6] = b[6]&0x0f | 0x40
 	b[8] = b[8]&0x3f | 0x80
 	return hex.EncodeToString(b[:])
-}
-
-// UUID4 is str(uuid4()).
-func UUID4() string {
-	h := UUID4Hex()
-	return h[:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:]
 }
 
 // ---- locks ----
