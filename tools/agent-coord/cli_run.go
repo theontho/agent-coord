@@ -277,6 +277,7 @@ func cmdRun(a *Args) (int, error) {
 	env = setEnv(env, "COMPUTE_LEASE_MIN", g(low))
 	env = setEnv(env, "COMPUTE_LEASE_MAX", g(high))
 	env = setEnv(env, "COMPUTE_LEASE_FILE", leaseFile)
+	env = setEnv(env, "COMPUTE_LEASE_MEM", strconv.FormatInt(a.mem()/MiB, 10)) // MiB, for --local_resources and the like
 	// JVMs size their heap from the host's RAM, not the scope's limit, and
 	// get killed at it: tell them the lease's memory (heap up to 60% of it).
 	java := fmt.Sprintf("-XX:MaxRAM=%d -XX:MaxRAMPercentage=60", a.mem())
@@ -284,16 +285,29 @@ func cmdRun(a *Args) (int, error) {
 	// A private temp directory the service made at the grant and removes
 	// when the lease ends (a job killed at its memory cap never runs its own
 	// cleanup). Older services send none.
+	privateDir := ""
 	if tmp := str(granted["tmp"]); tmp != "" && ownedDirFn(tmp) {
+		privateDir = tmp
 		for _, key := range []string{"TMPDIR", "TMP", "TEMP"} {
 			env = setEnv(env, key, tmp)
+		}
+	}
+	elastic := truthy(granted["elastic"])
+	if a.Jobserver {
+		if js, err := startJobserverFn(privateDir, cores); err != nil {
+			jobserverNote(leaseID, err)
+		} else {
+			defer js.Close()
+			env = jobserverEnv(env, cores, js.Path())
+			if elastic {
+				js.Follow(leaseFile)
+			}
 		}
 	}
 	if !(a.CoreDumps || CoreDumps) {
 		noCoreDumpsFn()
 	}
 	opts := SpawnOptions{Unit: fmt.Sprintf("%s%s-%d", ScopePrefix, leaseID, pid)}
-	elastic := truthy(granted["elastic"])
 	if scope := str(granted["scope"]); scope != "" {
 		// The service names the scope (and resizes it by that name).
 		if !anyScope.MatchString(scope) {
@@ -436,7 +450,7 @@ func detachedRun(a *Args, command []string) error {
 		on   bool
 		name string
 	}{{a.IO, "io"}, {a.Exclusive, "exclusive"}, {a.AllowArchive, "allow-archive"}, {a.Reserve, "reserve"},
-		{a.SharedTmp, "shared-tmp"}, {a.CoreDumps, "core-dumps"}} {
+		{a.SharedTmp, "shared-tmp"}, {a.CoreDumps, "core-dumps"}, {a.Jobserver, "jobserver"}} {
 		if f.on {
 			worker = append(worker, "--"+f.name)
 		}

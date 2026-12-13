@@ -87,6 +87,11 @@ agent-coord check --cores 4 --mem 8G     # exit 0 if it would start now
 agent-coord run --cores 2:8 --mem 8G --label "full test suite" -- \
     sh -c 'make -j"$COMPUTE_LEASE_CORES" test'
 
+# The same with a jobserver: make, its sub-makes, cargo and ninja share the
+# lease's job slots (call make without -j; see "Jobserver").
+agent-coord run --cores 2:8 --mem 8G --jobserver --label "full test suite" -- make test
+
+
 # Fixed size (never resized): waits for 4 cores, runs capped at 4 cores / 8G.
 agent-coord run --cores 4 --mem 8G --label "ultima chr20 realign" -- \
     wgsextract realign --threads 4 ...
@@ -578,9 +583,9 @@ Optional: `~/.config/agent-coord/config.toml` (`$XDG_CONFIG_HOME` if set;
 value is checked: an unknown key, a value of the wrong type or out of range,
 or a file the service cannot parse keeps the default, is logged once per load
 and is listed in `status`; a bad file never stops the service. The service
-reads a small TOML subset: `key = number` lines and `[projects.NAME]` tables
-(NAME bare or quoted) with `weight = number`, and `#` comments. Defaults and
-ranges:
+reads a small TOML subset: `key = number` lines, `[projects.NAME]` tables
+(NAME bare or quoted) with `weight = number`, and `#`
+comments. Defaults and ranges:
 
 ```toml
 default_weight = 1       # > 0, <= 1000
@@ -617,6 +622,51 @@ everything they start, so a crashing or aborting worker writes no core file
 `AGENT_COORD_CORE_DUMPS=1`) keeps the inherited limit for a job that wants
 them. The job's exit signal is reported at release (`signal` on its `ended`
 event, `sg` in its job record).
+
+## Jobserver
+
+`run --jobserver` makes the run client a [GNU make
+jobserver](https://www.gnu.org/software/make/manual/html_node/POSIX-Jobserver.html)
+for the lease (Linux and macOS), so nested builds share its cores instead of
+each level starting N jobs or `nproc`: `make -j` that calls cargo or ninja, or
+a test runner that starts several builds, no longer brings a compiler and a
+linker per core per level (each with its own memory; many linkers are what run
+hosts out of memory).
+
+- The client makes a FIFO (mode 0600) in `.agent-coord-jobserver/` inside the
+  private `TMPDIR` (or a new private directory in the usual temp directory with
+  `--shared-tmp`) and writes N-1 tokens; the command holds the implicit Nth,
+  as make's own convention has it. N is `COMPUTE_LEASE_CORES`.
+- It exports `MAKEFLAGS` and `CARGO_MAKEFLAGS` as `-jN
+  --jobserver-auth=fifo:PATH`, keeping other flags already there and
+  replacing an enclosing make's `-j` and jobserver. GNU make 4.4+, cargo (as
+  client, and as server to rustc and build scripts) and Ninja 1.13+ join it.
+  Call them **without** `-j`: an explicit `make -jN` starts a jobserver of
+  its own (make warns that it is resetting jobserver mode). GNU make before
+  4.4 (macOS's `/usr/bin/make` is 3.81; `brew install make` gives `gmake`
+  4.4) ignores the FIFO and uses the `-jN` beside it, per make instance.
+  The older pipe style (`--jobserver-auth=R,W`) is not exported: it needs
+  descriptors inherited through every process between `run` and make, which
+  shells and wrappers do not reliably keep.
+- Elastic leases: when the grant grows the client writes more tokens; when
+  it shrinks it reads back and keeps tokens as clients return them, until the
+  count matches. Tokens a job holds can't be taken back, so the budget
+  converges as jobs finish (the scope's CPU cap applies at once regardless).
+- A client killed with tokens (SIGKILL) loses them; nothing counts them as
+  busy, and the FIFO goes when the lease ends however it ends: the client
+  removes it, and the service removes the private `TMPDIR` around it if the
+  client itself was killed.
+- Windows: not served yet (make there uses a named semaphore); `--jobserver`
+  says so and runs the command without one.
+
+Tokens have no memory dimension, so memory still relies on the lease's cap.
+Tools without a jobserver client still size from the environment: `go build`
+(`-p "$COMPUTE_LEASE_CORES"`), JVM builds (`COMPUTE_LEASE_CORES`, and the heap
+from `JAVA_TOOL_OPTIONS`), and Bazel, which takes its budget as flags, e.g. in
+a wrapper or a `.bazelrc` line generated from the environment:
+`bazel build --local_resources=cpu="$COMPUTE_LEASE_CORES"
+--local_resources=memory="$COMPUTE_LEASE_MEM"` (`COMPUTE_LEASE_MEM` is the
+lease's memory in MiB; every `run` sets it).
 
 ## History
 
@@ -703,7 +753,7 @@ learning outlives rotated history files. Labels with no run in the 90 days
 before the newest run are dropped.
 
 `state.json` holds only the leases, the line, locks, watchers, inbox
-positions, active alerts and unattended runs' recent failures, and is rewritten on each change. Messages are appended to
+positions, active alerts, unattended runs' recent failures, and is rewritten on each change. Messages are appended to
 `messages.jsonl`, which is compacted once trimming leaves it half again as
 long as what is kept. The agents seen go in `agents.json`, written when one
 appears or changes directory, and last-seen times at most once a minute.
