@@ -154,9 +154,9 @@ func TestAgentPlacesInAgentsSlice(t *testing.T) {
 func TestAgentOldSystemdWithoutExpandEnvironment(t *testing.T) {
 	fakeLinux(t, "/user.slice/user-1000.slice/session-3.scope", true, false)
 	got := captureExec(t)
-	runAgent(t, "--name", "Claude", "--", "claude")
+	runAgent(t, "--name", "Claude", "--", "sh", "-c", "true")
 	joined := strings.Join(*got, " ")
-	if strings.Contains(joined, "--expand-environment") || !strings.Contains(joined, "--unit=agent-claude-"+strconv.Itoa(os.Getpid())+" -- claude") {
+	if strings.Contains(joined, "--expand-environment") || !strings.Contains(joined, "--unit=agent-claude-"+strconv.Itoa(os.Getpid())+" -- sh -c true") {
 		t.Errorf("exec %q", *got)
 	}
 }
