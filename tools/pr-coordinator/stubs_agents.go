@@ -8,12 +8,6 @@ import (
 // Temporary stubs for functions of modules other groups are porting; the
 // integrator replaces each with the real implementation.
 
-// remote.record(*args)
-func remoteRecord(args ...string) { panic(RuntimeError("not ported")) }
-
-// remote.remote(host, argv, *, cwd=None, **run_kwargs); cwd travels in o.Cwd.
-func remoteRemote(host string, argv []string, o RunOpts) *Proc { panic(RuntimeError("not ported")) }
-
 // azure_budget.status(project, *, now=None)
 func azureBudgetStatus(project *Project, now *time.Time) *Map { panic(RuntimeError("not ported")) }
 

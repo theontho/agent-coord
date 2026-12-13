@@ -63,8 +63,8 @@ var remoteAgentsSessionRe = regexp.MustCompile(`\A[A-Za-z0-9_-]+\z`)
 // Seams the tests replace (mock.patch of remote_agents.record/remote, the
 // Windows module's record, and sys.stdin).
 var (
-	remoteAgentsRecord = func(args ...string) { remoteRecord(args...) }
-	remoteAgentsRemote = func(host string, argv []string, o RunOpts) *Proc { return remoteRemote(host, argv, o) }
+	remoteAgentsRecord = func(args ...string) { remoteRecord(ToAny(args)...) }
+	remoteAgentsRemote = func(host string, argv []string, o RunOpts) *Proc { return remoteRemote(host, argv, o.Cwd, o) }
 	// remoteAgentsStdin is this process's stdin; the credential is read from
 	// it only by the Windows transport, as raw bytes, never decoded or shown.
 	remoteAgentsStdin io.Reader = os.Stdin
