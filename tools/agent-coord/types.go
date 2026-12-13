@@ -24,6 +24,11 @@ type Lease struct {
 	Expect       float64          `json:"expect"`
 	ExpectSource string           `json:"expect_source"`
 	Disk         map[string]int64 `json:"disk"`
+	DiskSlotSize int64            `json:"disk_slot_size,omitempty"` // run --disk-slot SIZE
+	DiskSlotReq  string           `json:"disk_slot_req,omitempty"`  // run --disk-slot slotN
+	DiskSlotKeep bool             `json:"disk_slot_keep,omitempty"` // run --keep
+	DiskSlot     string           `json:"disk_slot,omitempty"`      // assigned slot name
+	DiskSlotPath string           `json:"disk_slot_path,omitempty"` // assigned slot path
 
 	ExclusiveLocks  []string `json:"exclusive_locks,omitempty"`
 	IO              bool     `json:"io,omitempty"`
@@ -209,6 +214,7 @@ type State struct {
 	Peaks map[string]*LeasePeaks `json:"peaks,omitempty"`
 
 	Penalties map[string]*Penalty `json:"penalties,omitempty"` // agents' penalty records (penalty.go)
+	DiskPool  *DiskPoolState      `json:"disk_pool,omitempty"` // pre-provisioned quota'd disk slots (diskpool.go)
 }
 
 // LeasePeaks is what a running lease's samples have measured so far.

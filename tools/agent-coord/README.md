@@ -845,6 +845,36 @@ Whole-machine `--exclusive` stops every other job, so it is kept short:
   `run`/`check` warn when `--disk` is under the label's recent growth there
   or over twice its estimate (and at least 10G more). A mount whose free
   space falls under the margin while leases run raises `disk-low`.
+- **Enforced disk pool** (`disk-pool`, `--disk-slot SIZE`, Linux only): `--disk`
+  only gates admission; it cannot stop a running job from filling a shared
+  filesystem. For hard per-job caps, provision a fixed pool of quota'd
+  directories once as root via `sudo-session`:
+
+  ```sh
+  # Preview exact commands first:
+  agent-coord disk-pool setup --fs btrfs --path /srv/agent-disk --slots "4x50G,4x200G" --dry-run
+  # Provision (idempotent):
+  sudo-session run -- agent-coord disk-pool setup --fs btrfs --path /srv/agent-disk --slots "4x50G,4x200G"
+  ```
+
+  Supported filesystems are `xfs` (project quotas via `xfs_quota`, mount with
+  `-o prjquota`), `btrfs` (subvolumes with `btrfs qgroup limit`, using simple
+  quotas on Linux 6.7+ where supported), and `zfs` (datasets with `refquota`).
+  `ext4` is refused because file owners can change project IDs (`chattr -p`)
+  to bypass the cap.
+
+  Once provisioned, `run --disk-slot SIZE` waits for a free slot at least
+  `SIZE` (smallest fit), empties its contents, exports `AGENT_COORD_DISK` (and
+  `AGENT_COORD_DISK_SLOT`), and empties it again at lease end. Point build
+  caches and scratch outputs at `$AGENT_COORD_DISK` (for example
+  `CARGO_TARGET_DIR="$AGENT_COORD_DISK/target"`,
+  `GO_BUILD_CACHE="$AGENT_COORD_DISK/gocache"`, or
+  `OUT_DIR="$AGENT_COORD_DISK/out"`). Writes past the slot cap fail with
+  `EDQUOT`/`ENOSPC` inside the job only and are recorded as `why: disk-quota`.
+  Pass `--keep` to preserve the slot's contents after the lease ends, then pass
+  `--disk-slot slotN` on a follow-up job to reuse it without emptying (or
+  `agent-coord disk-pool release slotN` to empty and free it). Slots are shown
+  in `status` and `disk-pool status`, and slot state survives service restarts.
 - **Named resources** (`lock`, `--lock`): one holder at a time. Use them for
   things that can't be shared (a VM's console/ownership, the GPU, a timed run's
   quiet NAS). They show in `status`; `unlock --force` takes one over and tells
@@ -1213,6 +1243,7 @@ lease_cpu_weight = 20    # 1..10000: CPUWeight of leases.slice (Linux); agent CL
 agents_memory_low = 0.20 # 0..0.50: fraction of RAM protected on agents.slice via MemoryLow (0 disables)
 lease_io_weight = 20     # 1..10000: IOWeight of leases.slice when io is delegated (Linux)
 agents_io_latency_ms = 50 # 0..10000 ms: IODeviceLatencyTargetSec on agents.slice when io is delegated (0 disables)
+# disk_pool = "/srv/agent-disk"  # optional override for disk-pool manifest path (auto-registered by disk-pool setup)
 lock_delay = 15          # 0..60 s a lock cools after an unclean loss (0: never)
 backfill_shortest_first = false  # true: try backfill candidates shortest expected run first
 reservation_depth = 1    # 1..64 waiting requests whose projected starts backfill may not delay

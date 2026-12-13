@@ -494,7 +494,8 @@ func (c *Coordinator) Tick() {
 	// Smoothed over ~10 s: a moment's burst shouldn't hold the line.
 	c.busy += BusySmoothing * (sample.Busy - c.busy)
 	c.reloadConfig()
-	changed := c.prune() || penalized
+	c.reloadDiskPool()
+	changed := c.prune() || c.sweepDiskSlots() || penalized
 	if c.relievePressure() {
 		changed = true
 	}

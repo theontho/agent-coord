@@ -331,6 +331,16 @@ func runLeased(a *Args, command []string, retry map[string]any, outcome *runOutc
 		}
 	}
 	env = leasePortsEnv(env, a, leaseID, granted)
+	diskSlotName := str(granted["disk_slot"])
+	diskSlotPath := str(granted["disk_slot_path"])
+	diskSlotSize := int64(fv(granted["disk_slot_size"]))
+	if diskSlotPath != "" {
+		env = setEnv(env, "AGENT_COORD_DISK", diskSlotPath)
+		if diskSlotName != "" {
+			env = setEnv(env, "AGENT_COORD_DISK_SLOT", diskSlotName)
+		}
+		errln("agent-coord: %s disk slot %s -> %s (%s)", leaseID, diskSlotName, diskSlotPath, human(float64(diskSlotSize)))
+	}
 	elastic := truthy(granted["elastic"])
 	if a.Jobserver {
 		if js, err := startJobserverFn(privateDir, cores); err != nil {
@@ -448,6 +458,15 @@ func runLeased(a *Args, command []string, retry map[string]any, outcome *runOutc
 	} else if code == -9 {
 		why = fmt.Sprintf("killed (memory over --mem %s?)", human(float64(a.mem())))
 		errln("agent-coord: %s was killed; if it used more than --mem %s, lease more", leaseID, human(float64(a.mem())))
+	} else if code != 0 && diskSlotPath != "" && diskSlotQuotaHitFn(diskSlotPath, diskSlotSize) {
+		end["why"] = "disk-quota"
+		why = fmt.Sprintf("hit disk slot quota (%s, %s)", diskSlotName, human(float64(diskSlotSize)))
+		errln("agent-coord: %s %s: writes past the cap failed with EDQUOT/ENOSPC; lease a larger --disk-slot",
+			leaseID, why)
+	}
+	if a.DiskSlotKeep && diskSlotName != "" {
+		errln("agent-coord: %s kept disk slot %s (%s); reuse with --disk-slot %s or release with: agent-coord disk-pool release %s",
+			leaseID, diskSlotName, diskSlotPath, diskSlotName, diskSlotName)
 	}
 	if code < 0 {
 		end["signal"] = -code
@@ -565,6 +584,14 @@ func detachedRun(a *Args, command []string) error {
 	}
 	if a.Tmpfs != nil && *a.Tmpfs > 0 {
 		worker = append(worker, fmt.Sprintf("--tmpfs=%d", *a.Tmpfs))
+	}
+	if a.DiskSlotReq != "" {
+		worker = append(worker, "--disk-slot="+a.DiskSlotReq)
+	} else if a.DiskSlotSize != nil && *a.DiskSlotSize > 0 {
+		worker = append(worker, fmt.Sprintf("--disk-slot=%d", *a.DiskSlotSize))
+	}
+	if a.DiskSlotKeep {
+		worker = append(worker, "--keep")
 	}
 	if a.MaxWait != nil {
 		worker = append(worker, fmt.Sprintf("--max-wait=%fs", *a.MaxWait))

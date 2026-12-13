@@ -60,6 +60,7 @@ func (c *Coordinator) handle(req map[string]any) (out reply, staged int64) {
 		"release": c.opRelease, "demote": c.opDemote, "notice": c.opNotice, "check": c.opCheck, "lock": c.opLock,
 		"unlock": c.opUnlock, "send": c.opSend, "inbox": c.opInbox, "ping": c.opPing,
 		"agents": c.opAgents, "status": c.opStatus, "ports": c.opPorts, "session": c.opSession, "why": c.opWhy,
+		"disk_pool": c.opDiskPool,
 	}
 	handler, ok := handlers[op]
 	if !ok {
@@ -179,12 +180,30 @@ func (c *Coordinator) opAcquire(req map[string]any, agent string) reply {
 	for path, size := range sizeMap(req["disk"]) {
 		disk[c.mountOf(path)] = size
 	}
+	var diskSlotSize int64
+	if truthy(req["disk_slot_size"]) {
+		if v, ok := num(req["disk_slot_size"]); ok && v > 0 {
+			diskSlotSize = int64(v)
+		} else {
+			return errorReply("--disk-slot size must be positive")
+		}
+	}
+	diskSlotReq := ""
+	if truthy(req["disk_slot_req"]) {
+		diskSlotReq = strings.TrimSpace(valueText(req["disk_slot_req"]))
+	}
+	if diskSlotSize > 0 || diskSlotReq != "" {
+		if bad := c.validateDiskSlotRequest(diskSlotSize, diskSlotReq); bad != "" {
+			return errorReply("%s", bad)
+		}
+	}
 	now := c.now()
 	lease := &Lease{
 		ID: fmt.Sprintf("L%d", c.State.Next), Agent: agent, PID: int(mustFloat(req, "pid")),
 		Cores: cores, Mem: int64(mem), Label: label, Exclusive: truthy(req["exclusive"]),
 		Asked: now, Cwd: getStr(req, "cwd", ""), Locks: c.requestLocks(req, scoped, label),
 		Expect: estimate, ExpectSource: source, Disk: disk,
+		DiskSlotSize: diskSlotSize, DiskSlotReq: diskSlotReq, DiskSlotKeep: truthy(req["disk_slot_keep"]),
 	}
 	lease.PIDStart = c.pidStart(lease.PID)
 	// Only set when used, so the state stays readable by older versions.
@@ -451,6 +470,13 @@ func (c *Coordinator) ticket(id string) reply {
 		if x.AllowedCPUs != "" {
 			out["allowed_cpus"] = x.AllowedCPUs
 		}
+		if x.DiskSlot != "" {
+			out["disk_slot"] = x.DiskSlot
+			out["disk_slot_path"] = x.DiskSlotPath
+			if sz := c.diskSlotSizeOf(x.DiskSlot); sz > 0 {
+				out["disk_slot_size"] = sz
+			}
+		}
 		if len(x.LockGens) > 0 {
 			out["lock_gens"] = x.LockGens
 		}
@@ -701,6 +727,14 @@ func (c *Coordinator) opCheck(req map[string]any, agent string) reply {
 		Agent: agent, Label: label}
 	if truthy(req["headroom"]) {
 		probe.Headroom = getFloat(req, "headroom", 0)
+	}
+	if truthy(req["disk_slot_size"]) {
+		if v, ok := num(req["disk_slot_size"]); ok && v > 0 {
+			probe.DiskSlotSize = int64(v)
+		}
+	}
+	if truthy(req["disk_slot_req"]) {
+		probe.DiskSlotReq = strings.TrimSpace(valueText(req["disk_slot_req"]))
 	}
 	if truthy(req["peak"]) {
 		probe.Peak = min(int64(getFloat(req, "peak", 0)), probe.Mem)
@@ -1018,6 +1052,7 @@ func (c *Coordinator) opStatus(_ map[string]any, _ string) reply {
 		"pressure":       c.pressureStatus(),
 		"penalties":      c.penaltyStatus(),
 		"cgroups":        c.cgroupStatus(mounts),
+		"disk_pool":      c.diskPoolStatus(),
 	}
 }
 

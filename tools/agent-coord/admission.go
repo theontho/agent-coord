@@ -642,7 +642,8 @@ func (c *Coordinator) why(req *Lease) (string, string) {
 	leases := c.State.Leases
 	now := c.now()
 	small := req.Cores <= SmallCores && req.Mem <= SmallMem && !req.Exclusive &&
-		len(req.Locks) == 0 && req.Headroom == 0 && len(req.Disk) == 0
+		len(req.Locks) == 0 && req.Headroom == 0 && len(req.Disk) == 0 &&
+		req.DiskSlotSize == 0 && req.DiskSlotReq == ""
 	for _, holder := range leases {
 		if holder.Exclusive {
 			if !(small && c.exclusiveIdle(holder, "machine", now)) {
@@ -664,6 +665,11 @@ func (c *Coordinator) why(req *Lease) (string, string) {
 		if req.Disk[mount] > free {
 			return "disk", fmt.Sprintf("%s of disk free on %s after reservations and a %s margin",
 				human(float64(max(free, 0))), mount, human(float64(DiskMargin)))
+		}
+	}
+	if req.DiskSlotSize > 0 || req.DiskSlotReq != "" {
+		if slot, reason := c.pickDiskSlot(req); slot == nil {
+			return "disk-slot", reason
 		}
 	}
 	if tooBig := c.tooBig(req); tooBig != "" {

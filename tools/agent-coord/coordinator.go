@@ -182,25 +182,29 @@ type Coordinator struct {
 	// CPU use over the last sample and its smoothed size, idle marks, and
 	// scope resizes (resize: unit name, cores -> success; with resizeAsync
 	// the calls run on the worker, never under the lock).
-	config       *ElasticConfig
-	configFile   string
-	configMtime  time.Time
-	configLoaded bool
-	rawCores     map[string]float64
-	sizeAvg      map[string]float64
-	idle         map[string]idleMark
-	resize       func(scope string, cores float64) bool
-	resizeAsync  bool
-	resizes      map[string]*resizeEntry
-	resizeJobs   []resizeJob
-	resizeWake   chan struct{}
-	setProperty  func(unit, assignment string) bool
-	sliceSet     map[string]string  // unit+"\x00"+prop -> the assignment last set
-	sliceFailed  map[string]float64 // unit+"\x00"+prop -> when setting it last failed
-	sliceBusy    bool
-	delegation   func() DelegationInfo
-	blockInfo    func(mount string) *BlockInfo
-	delegated    DelegationInfo
+	config         *ElasticConfig
+	configFile     string
+	configMtime    time.Time
+	configLoaded   bool
+	rawCores       map[string]float64
+	sizeAvg        map[string]float64
+	idle           map[string]idleMark
+	resize         func(scope string, cores float64) bool
+	resizeAsync    bool
+	resizes        map[string]*resizeEntry
+	resizeJobs     []resizeJob
+	resizeWake     chan struct{}
+	setProperty    func(unit, assignment string) bool
+	sliceSet       map[string]string  // unit+"\x00"+prop -> the assignment last set
+	sliceFailed    map[string]float64 // unit+"\x00"+prop -> when setting it last failed
+	sliceBusy      bool
+	delegation     func() DelegationInfo
+	blockInfo      func(mount string) *BlockInfo
+	delegated      DelegationInfo
+	emptySlot      func(path string) error
+	diskPoolLoaded bool
+	diskPoolPath   string
+	diskPoolMtime  time.Time
 
 	// Pressure (pressure.go) and penalties (penalty.go).
 	freeze      func(unit string, freeze bool) bool
@@ -267,6 +271,7 @@ func newCoordinator(stateFile string, o Options) *Coordinator {
 	if c.blockInfo == nil {
 		c.blockInfo = blockInfoForMount
 	}
+	c.emptySlot = emptyDirContents
 	c.refreshDelegation()
 	c.freeze, c.agentScopes = o.Freeze, o.AgentScopes
 	if c.resize == nil {
@@ -383,6 +388,8 @@ func newCoordinator(stateFile string, o Options) *Coordinator {
 	}
 	c.prune()
 	c.sweepPorts()
+	c.reloadDiskPool()
+	c.sweepDiskSlots()
 	c.sweepTmp()
 	return c
 }
@@ -713,6 +720,7 @@ func (c *Coordinator) logEnd(x *Lease, held bool, extra map[string]any) map[stri
 	delete(c.telGroups, x.ID)
 	delete(c.telFoundAt, x.ID)
 	c.releaseLeasePorts(x.ID)
+	c.releaseDiskSlot(x, held)
 	c.endTmp(x.ID, rec)
 	return ended
 }
