@@ -1,8 +1,12 @@
 [Unit]
-Description=Safety ceilings for agent CLI sessions
+Description=Safety ceilings for agent CLI sessions (agent-coord agent)
 
 [Slice]
 MemoryHigh=75%
 MemoryMax=80%
 MemorySwapMax=2G
 TasksMax=4096
+# Reclaim from leases and other work first. Effective only up to what the
+# ancestors (user.slice, user-UID.slice, user@UID.service) protect; keep the
+# total protection on the host well under RAM.
+MemoryLow=20%

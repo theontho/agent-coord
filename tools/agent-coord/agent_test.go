@@ -140,13 +140,13 @@ func TestAgentPlacesInAgentsSlice(t *testing.T) {
 	runAgent(t, "--", "sh", "-c", "echo $HOME")
 	pid := strconv.Itoa(os.Getpid())
 	want := []string{"--user", "--scope", "--quiet", "--collect", "--expand-environment=no",
-		"--slice=agents.slice", "--unit=agent-sh-" + pid, "--", "sh", "-c", "echo $HOME"}
+		"-p", "ManagedOOMPreference=avoid", "--slice=agents.slice", "--unit=agent-sh-" + pid, "--", "sh", "-c", "echo $HOME"}
 	if len(*got) < 2 || filepath.Base((*got)[0]) != "systemd-run" || (*got)[1] != "systemd-run" ||
 		!reflect.DeepEqual((*got)[2:], want) {
 		t.Fatalf("exec %q, want systemd-run %q", *got, want)
 	}
 	probe, _ := os.ReadFile(log)
-	if want := "--user --scope --quiet --collect --expand-environment=no --slice=agents.slice --unit=probe-agent-sh-" + pid + " -- true\n"; string(probe) != want {
+	if want := "--user --scope --quiet --collect --expand-environment=no -p ManagedOOMPreference=avoid --slice=agents.slice --unit=probe-agent-sh-" + pid + " -- true\n"; string(probe) != want {
 		t.Errorf("probe %q, want %q", probe, want)
 	}
 }
@@ -156,7 +156,7 @@ func TestAgentOldSystemdWithoutExpandEnvironment(t *testing.T) {
 	got := captureExec(t)
 	runAgent(t, "--name", "Claude", "--", "sh", "-c", "true")
 	joined := strings.Join(*got, " ")
-	if strings.Contains(joined, "--expand-environment") || !strings.Contains(joined, "--unit=agent-claude-"+strconv.Itoa(os.Getpid())+" -- sh -c true") {
+	if strings.Contains(joined, "--expand-environment") || strings.Contains(joined, "ManagedOOM") || !strings.Contains(joined, "--unit=agent-claude-"+strconv.Itoa(os.Getpid())+" -- sh -c true") {
 		t.Errorf("exec %q", *got)
 	}
 }
