@@ -1,5 +1,9 @@
 name: pr-coordinator
 
+# pr-coord's Go tests on Linux and macOS (the controller platforms), vet and
+# build for Windows (release binary; Windows hosts are remote workers), and,
+# while the Python reference exists, the same CLI tests against it.
+
 on:
   push:
     branches: [main]
@@ -14,32 +18,71 @@ concurrency:
   group: pr-coordinator-${{ github.ref }}
   cancel-in-progress: true
 
+defaults:
+  run:
+    shell: bash
+    working-directory: tools/pr-coordinator
+
 jobs:
-  test:
+  go:
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tools/pr-coordinator/go.mod
+          cache-dependency-path: tools/pr-coordinator/go.sum
+      - name: gofmt
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then echo "gofmt needed:"; echo "$unformatted"; exit 1; fi
+      - name: go vet
+        run: go vet ./...
+      - name: go test
+        timeout-minutes: 15
+        run: go test -count=1 ./...
+
+  windows:
+    runs-on: windows-latest
     timeout-minutes: 15
+    steps:
+      - name: Keep LF line endings (gofmt)
+        working-directory: .
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tools/pr-coordinator/go.mod
+          cache-dependency-path: tools/pr-coordinator/go.sum
+      - name: go vet
+        run: go vet ./...
+      - name: go build
+        run: go build -o pr-coord.exe .
+
+  python-reference:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-go@v5
         with:
-          node-version: 22
-      - name: Install test dependencies
-        run: python -m pip install --quiet websocket-client
-      - name: Compile
-        run: python -m py_compile tools/pr-coordinator/pr-coord tools/pr-coordinator/*.py
-      - name: Typecheck
-        run: |
-          for platform in Linux Darwin; do
-            npx --yes pyright@1.1.414 --pythonplatform "$platform" -p tools/pr-coordinator \
-              tools/pr-coordinator tools/pr-coordinator/pr-coord
-          done
-      - name: Test
-        working-directory: tools/pr-coordinator
+          go-version-file: tools/pr-coordinator/go.mod
+          cache-dependency-path: tools/pr-coordinator/go.sum
+      - name: Python unit tests
         run: python -m unittest discover -q
+      - name: Go CLI tests against the Python reference
+        env:
+          PR_COORD_IMPL: python
+        run: go test -count=1 ./...
