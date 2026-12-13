@@ -151,17 +151,16 @@ func landingAllowedBot(info *Map) bool {
 	author := info.Map("author")
 	// GraphQL returns an unprefixed login for a Bot; the config uses app/<login>.
 	branches := asList(P.BotBranches.Get("app/" + PyStr(author.Get("login"))))
+	if author.Get("__typename") != "Bot" || Idx(info, "isCrossRepository") != false || Idx(info, "baseRefName") != P.Base {
+		return false
+	}
 	head := Idx(info, "headRefName")
-	inBranches := false
 	for _, b := range branches {
 		if b == head {
-			inBranches = true
+			return true
 		}
 	}
-	return author.Get("__typename") == "Bot" &&
-		Idx(info, "isCrossRepository") == false &&
-		Idx(info, "baseRefName") == P.Base &&
-		inBranches
+	return false
 }
 
 func landingOwnerAuthored(info *Map) bool {
