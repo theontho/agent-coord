@@ -639,8 +639,6 @@ func Repr(v any) string {
 	return Str(v)
 }
 
-func isStr(v any) bool { _, ok := v.(string); return ok }
-
 // pyTypeName is type(v).__name__.
 func typeName(v any) string {
 	switch v.(type) {
