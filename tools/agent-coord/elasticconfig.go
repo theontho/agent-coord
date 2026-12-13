@@ -32,6 +32,21 @@ type ElasticConfig struct {
 	// agent CLIs in agents.slice have 100.
 	LeaseCPUWeight float64
 
+	// Scheduling (schedule.go). BackfillShortestFirst (0 or 1): try backfill
+	// candidates shortest predicted run first (SJBF) instead of in line order.
+	// ReservationDepth: backfill may delay none of the first this many
+	// waiting requests' projected starts (1: the head only, EASY).
+	// BackfillWindow: projections and expected starts look this many seconds
+	// ahead at most. BackfillResolution: projected times are rounded up to
+	// this many seconds (0: exact).
+	BackfillShortestFirst float64
+	ReservationDepth      float64
+	BackfillWindow        float64
+	BackfillResolution    float64
+	// UsageHalfLife: past CPU use counts half after this many seconds
+	// (fair-share factor, fairshare.go).
+	UsageHalfLife float64
+
 	Projects map[string]float64 // [projects.NAME] weight
 	Ports    PortConfig         // [ports] (ports.go); zero: the defaults
 
@@ -51,7 +66,8 @@ type ResourceConfig struct {
 func DefaultElasticConfig() *ElasticConfig {
 	return &ElasticConfig{DefaultWeight: 1, ResizeInterval: 60, IdleFraction: 0.5, IdleAfter: 120,
 		IdleTargetUse: 0.7, GrowDemand: 0.75, GrowMargin: 1, LeaseCPUWeight: 20,
-		Projects: map[string]float64{}, LockDelay: DefaultLockDelay, Resources: map[string]*ResourceConfig{}}
+		Projects: map[string]float64{}, LockDelay: DefaultLockDelay, Resources: map[string]*ResourceConfig{},
+		ReservationDepth: 1, BackfillWindow: 86400, UsageHalfLife: 7200}
 }
 
 // configSetting is one setting's allowed range (low exclusive when openLow).
@@ -60,6 +76,9 @@ type configSetting struct {
 	openLow   bool
 	field     func(*ElasticConfig) *float64
 }
+
+// booleanSettings also take true and false (as 1 and 0).
+var booleanSettings = map[string]bool{"backfill_shortest_first": true}
 
 var configSettings = map[string]configSetting{
 	"default_weight":  {0, 1000, true, func(c *ElasticConfig) *float64 { return &c.DefaultWeight }},
@@ -70,6 +89,21 @@ var configSettings = map[string]configSetting{
 	"grow_demand":     {0, 1, true, func(c *ElasticConfig) *float64 { return &c.GrowDemand }},
 	"grow_margin":     {0, 64, false, func(c *ElasticConfig) *float64 { return &c.GrowMargin }},
 	"lock_delay":      {0, MaxLockDelay, false, func(c *ElasticConfig) *float64 { return &c.LockDelay }},
+}
+
+// scheduleSettings are the line's settings (schedule.go), read like the others.
+var scheduleSettings = map[string]configSetting{
+	"backfill_shortest_first": {0, 1, false, func(c *ElasticConfig) *float64 { return &c.BackfillShortestFirst }},
+	"reservation_depth":       {1, 64, false, func(c *ElasticConfig) *float64 { return &c.ReservationDepth }},
+	"backfill_window":         {600, 7 * 86400, false, func(c *ElasticConfig) *float64 { return &c.BackfillWindow }},
+	"backfill_resolution":     {0, 3600, false, func(c *ElasticConfig) *float64 { return &c.BackfillResolution }},
+	"usage_half_life":         {60, 30 * 86400, false, func(c *ElasticConfig) *float64 { return &c.UsageHalfLife }},
+}
+
+func init() {
+	for key, setting := range scheduleSettings {
+		configSettings[key] = setting
+	}
 }
 
 func configNumber(v any, s configSetting) (float64, bool) {
@@ -122,6 +156,9 @@ func loadConfig(path string) *ElasticConfig {
 		if !known {
 			config.Errors = append(config.Errors, fmt.Sprintf("%s: unknown setting %s", path, key))
 			continue
+		}
+		if b, isBool := value.(bool); isBool && booleanSettings[key] {
+			value = map[bool]float64{true: 1, false: 0}[b]
 		}
 		number, ok := configNumber(value, setting)
 		if !ok {

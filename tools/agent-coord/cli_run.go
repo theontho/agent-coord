@@ -106,12 +106,22 @@ func waitFor(leaseID string, reply map[string]any, maxWait *float64, interrupted
 		deadline = time.Now().Add(time.Duration(*maxWait * float64(time.Second)))
 	}
 	said, saidAt, first := "", time.Time{}, true
+	var told *float64 // the expected start last printed, as seconds from then
+	var toldAt time.Time
 	for reply["state"] == "waiting" {
 		reason := str(reply["reason"])
 		// Free capacity changes by the second: repeat at most once a minute.
 		if first || (reason != said && time.Since(saidAt) > time.Minute) {
 			errln("agent-coord: %s waiting: %s", leaseID, reason)
 			said, saidAt, first = reason, time.Now(), false
+		}
+		// The expected start, when it first comes and when it moves by more
+		// than a quarter of the wait it predicted.
+		if in, ok := num(reply["expected_in"]); ok && reply["expected_in"] != nil {
+			if told == nil || expectedMoved(*told-time.Since(toldAt).Seconds(), in) {
+				errln("agent-coord: %s expected to start in %s (an estimate, not a promise)", leaseID, approxDuration(in))
+				told, toldAt = &in, time.Now()
+			}
 		}
 		if maxWait != nil && time.Now().After(deadline) {
 			if _, err := callFn(map[string]any{"op": "release", "id": leaseID, "why": "max-wait", "pid": getpid()}, "", 120, true); err != nil {

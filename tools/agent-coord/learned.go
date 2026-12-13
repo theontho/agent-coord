@@ -40,6 +40,9 @@ type learnedOnDisk struct {
 	Version int          `json:"version"`
 	Through float64      `json:"through"` // newest history event folded in
 	Keys    []learnedKey `json:"keys"`
+	// Decayed CPU use per project (fairshare.go), as of UsageAt.
+	Usage   map[string]float64 `json:"usage,omitempty"`
+	UsageAt float64            `json:"usage_at,omitempty"`
 }
 
 type learnedKey struct {
@@ -70,6 +73,7 @@ func (c *Coordinator) resetLearned() {
 	c.diskSamples = map[runKey]map[string][]sizeSample{}
 	c.lastRun = map[runKey]float64{}
 	c.learnedTo = 0
+	c.used, c.usedAt = map[string]float64{}, 0
 }
 
 // loadSamples loads the learned summary once: from learned.json when it is
@@ -131,6 +135,10 @@ func (c *Coordinator) loadLearned() bool {
 	}
 	c.learnedTo = disk.Through
 	c.learnedDirty = c.learnedDirty || disk.Version != learnedVersion // save it converted
+	for project, used := range disk.Usage {
+		c.used[project] = used
+	}
+	c.usedAt = disk.UsageAt
 	return true
 }
 
@@ -161,7 +169,8 @@ func (c *Coordinator) saveLearned(now bool) {
 		return
 	}
 	c.forgetLearned()
-	disk := learnedOnDisk{Version: learnedVersion, Through: c.learnedTo, Keys: []learnedKey{}}
+	disk := learnedOnDisk{Version: learnedVersion, Through: c.learnedTo, Keys: []learnedKey{},
+		Usage: c.usageSaved(), UsageAt: c.usedAt}
 	keys := make([]runKey, 0, len(c.lastRun))
 	for key := range c.lastRun {
 		keys = append(keys, key)

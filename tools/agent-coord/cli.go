@@ -19,10 +19,21 @@ const helpText = `agent-coord - share this computer's CPU and RAM between agents
 
 QUOTA
   agent-coord check [--io] [--cores N|MIN:MAX] [--mem SIZE] [--peak SIZE] [--exclusive | --exclusive-lock NAME]
-      Exit 0 if a lease that size would start now, else 1 with the reason.
-      --json adds free cores and memory and the line's length.
+      Exit 0 if a lease that size would start now, else 1 with the reason
+      and when it would be expected to start if it joined the line now (an
+      estimate). --json adds free cores and memory, the line's length and
+      expected_start/expected_in/expected_source.
       --hosts H1,H2,local asks each machine (over ssh; local is this one)
-      and ranks them: those that could start it first, then by free cores.
+      and ranks them: those that could start it first, then the soonest
+      expected start, then by free cores.
+      --explain lists every rule as "agent-coord why" does, for this probe.
+  agent-coord why ID [--json]
+      Why waiting request ID has not started: every rule on its own (not
+      just the first that blocks), pass or FAIL with the numbers and the
+      leases responsible (with their predicted ends), its place in line and
+      the backfill verdict, fair share, the expected start, and what would
+      let it start now (a smaller --mem from its label's learned estimate,
+      --cores MIN:MAX, another host).
   agent-coord run [--io] [--cores N|MIN:MAX] [--mem SIZE] [--peak SIZE] --label TEXT [--exclusive | --exclusive-lock NAME]
                   [--headroom N] [--expect D] [--max-wait D] [--priority ship]
                   [--detach --unit NAME] [--shared-tmp] [--core-dumps] [--jobserver] [--ports N] [--idle]
@@ -35,6 +46,8 @@ QUOTA
       (hard CPU rate cap, job memory limit, idle priority; allocations past the
       limit fail). CMD sees COMPUTE_LEASE_CORES=N:
       give its tools that many threads. The lease ends when CMD exits.
+      While it waits it prints the expected start (an estimate), again when
+      that moves by more than a quarter.
       CMD gets a private TMPDIR (also TMP, TEMP), removed when the lease ends
       however it ends (--shared-tmp: keep the usual temp directory), and runs
       without core dumps (--core-dumps: allow them). --notify-on-fail sends
@@ -95,7 +108,8 @@ QUOTA
       its measured use with the lease. A PID file or unit follows restarts.
   agent-coord hold --label watch:NAME --pid PID --owner-pid PID --expect D
       Register a watcher without a compute lease. D is a hard expiry.
-  agent-coord poll ID [--json]   Track a lease across process restarts.
+  agent-coord poll ID [--json]   Track a lease across process restarts; --json
+      adds a waiting request's position and expected start (an estimate).
   agent-coord release ID [--force]
       End a lease or queued request. Another agent's needs --force (they
       are told, and its locks cool as after a crash).
@@ -193,8 +207,10 @@ MESSAGES
       one was in use, NAME's inbox is told two sessions share the name.
       --pid PID ends the session when PID exits; --end ends it now.
 
-  agent-coord status [--json]              Leases, line, warnings, free capacity,
-                                           active projects and their shares.
+  agent-coord status [--json]              Leases, line (with expected starts),
+                                           warnings, free capacity, active
+                                           projects and their shares; --json adds
+                                           each lease's predicted end.
   agent-coord history [--since D] [--json] Lease events (requested, waiting,
                                            started, resized, ended, cancelled)
                                            with wait/run times and measured peaks
@@ -219,7 +235,9 @@ PROJECTS
   projects' elastic leases (never below MIN) as far as its project's fair
   share (cores x weight / active projects' weights, weight 1 by default), and
   elastic leases even out toward those shares; a timing run may take them down
-  to their MIN, whatever its share. Fixed and timing leases are never shrunk.
+  to their MIN, whatever its share. Between projects equally far over their
+  shares, the one that used more lately (decayed, usage_half_life 2h) gives
+  first. Fixed and timing leases are never shrunk.
   The line stays first come, first served. Optional
   ~/.config/agent-coord/config.toml: resize timings, [projects.NAME] weight = 2
   (bad values are ignored and shown in status).
@@ -388,6 +406,8 @@ type Args struct {
 	Gen                    *int
 	Extend, End            bool
 	ServiceAction          string
+
+	Explain bool // check --explain
 }
 
 func (a *Args) cores() float64 { return *a.Cores }
@@ -491,7 +511,7 @@ func flagOpt(name string, dest func(a *Args) *bool) option {
 }
 
 var subcommands = []string{"run", "hold", "check", "status", "poll", "phase", "history", "alerts", "report",
-	"send", "inbox", "agents", "lock", "unlock", "release", "demote", "session", "serve", "service", "ports"}
+	"send", "inbox", "agents", "lock", "unlock", "release", "demote", "session", "serve", "service", "ports", "why"}
 
 // optionsFor lists a subcommand's options and its required ones.
 func optionsFor(action string) ([]option, []string) {
@@ -524,7 +544,8 @@ func optionsFor(action string) ([]option, []string) {
 		opts = append(opts, strOpt("--label", func(a *Args) *string { return &a.Label }))
 		if action == "check" {
 			opts = append(opts, strOpt("--hosts", func(a *Args) *string { return &a.Hosts }),
-				flagOpt("--json", func(a *Args) *bool { return &a.JSON }))
+				flagOpt("--json", func(a *Args) *bool { return &a.JSON }),
+				flagOpt("--explain", func(a *Args) *bool { return &a.Explain }))
 			break
 		}
 		required = append(required, "--label")
@@ -565,7 +586,7 @@ func optionsFor(action string) ([]option, []string) {
 				valueOpt("--ports", parsePortCount, func(a *Args) *int { return &a.Ports }),
 			)
 		}
-	case "status", "poll":
+	case "status", "poll", "why":
 		opts = append(opts, flagOpt("--json", func(a *Args) *bool { return &a.JSON }))
 	case "ports":
 		opts = append(opts,
@@ -733,7 +754,7 @@ func parseArgs(argv []string) (*Args, error) {
 		}
 	}
 	switch a.Action {
-	case "poll", "release", "demote":
+	case "poll", "release", "demote", "why":
 		take(&a.ID, "id", true)
 	case "phase":
 		take(&a.ID, "id", false)
@@ -918,6 +939,8 @@ func dispatch(a *Args) error {
 		err = cmdReport(a)
 	case "poll":
 		code, err = cmdPoll(a)
+	case "why":
+		code, err = cmdWhy(a)
 	case "phase":
 		err = cmdPhase(a)
 	case "send":
@@ -1114,14 +1137,26 @@ func checkRequest(a *Args) map[string]any {
 
 func cmdCheck(a *Args) (int, error) {
 	if a.Hosts != "" {
+		if a.Explain {
+			return 0, &usageError{"agent-coord check", "--explain is for this machine; drop --hosts"}
+		}
 		return checkHosts(a)
 	}
-	reply, err := request(checkRequest(a))
+	req := checkRequest(a)
+	if a.Explain {
+		req["explain"] = true
+	}
+	reply, err := request(req)
 	if err != nil {
 		return 0, err
 	}
 	warnSize(reply)
-	if a.JSON {
+	if a.Explain && !a.JSON {
+		if _, ok := reply["rules"]; !ok {
+			return 0, fail("agent-coord: the service is older than this client and cannot --explain; restart it")
+		}
+		printExplain("this request", reply)
+	} else if a.JSON {
 		data, _ := marshal(reply)
 		out("%s", data)
 	} else if cores, ok := num(reply["cores"]); truthy(reply["ok"]) && ok && a.MaxCores != nil {
@@ -1129,12 +1164,28 @@ func cmdCheck(a *Args) (int, error) {
 	} else if truthy(reply["ok"]) {
 		out("ok")
 	} else {
-		out("no: %s", str(reply["reason"]))
+		out("no: %s; %s", str(reply["reason"]), expectedText(reply))
 	}
 	if truthy(reply["ok"]) {
 		return 0, nil
 	}
 	return 1, nil
+}
+
+// expectedText is a waiting request's expected start from a reply: "expected
+// start ~12m (estimate)", "expected start ? (why)", or "" from an older
+// service that sends none.
+func expectedText(reply map[string]any) string {
+	if _, ok := reply["expected_in"]; !ok {
+		return ""
+	}
+	if reply["expected_in"] == nil {
+		if note := str(reply["expected_note"]); note != "" {
+			return "expected start ? (" + note + ")"
+		}
+		return "expected start ?"
+	}
+	return "expected start " + approxDuration(fv(reply["expected_in"])) + " (estimate)"
 }
 
 func cmdHold(a *Args) error {
@@ -1413,6 +1464,9 @@ func cmdStatus(a *Args) error {
 		}
 		var detail string
 		if r.state == "waiting" {
+			if text := expectedText(x); text != "" {
+				flag += " " + text
+			}
 			detail = str(x["reason"])
 		} else if detail = str(x["overrun_reason"]); detail == "" {
 			detail = str(x["backfill_reason"])
@@ -1492,6 +1546,9 @@ func cmdStatus(a *Args) error {
 				fv(p["share"]), gv(p["held"]), gv(p["waiting"]))
 			if truthy(p["waiting"]) {
 				line += fmt.Sprintf(" (%s cores)", gv(p["waiting_cores"]))
+			}
+			if has(p, "fair_factor") {
+				line += fmt.Sprintf("  recent use %.1f core-h, factor %.2f", fv(p["usage"]), fv(p["fair_factor"]))
 			}
 			if truthy(p["warning"]) {
 				line += "  WARNING: " + str(p["warning"])

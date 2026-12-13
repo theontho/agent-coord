@@ -228,8 +228,11 @@ agent-coord run --lock gpu --cores 2 --mem 8G --label "parabricks" -- ...
 agent-coord lock windows-vm --extend --ttl 2h --gen 12
 agent-coord unlock windows-vm --gen 12
 
-# Which machine could start an 8-core, 24G job now? (ssh; "local" is this one)
+# Which machine could start an 8-core, 24G job now, or soonest? (ssh; "local" is this one)
 agent-coord check --cores 8 --mem 24G --hosts lin-gpu,lin-big,local
+
+# Why hasn't L42 started? Every rule, the leases in the way, its expected start.
+agent-coord why L42
 
 # Announce a failure (to an agent, or all) instead of leaving it in a log.
 agent-coord run --cores 4 --mem 12G --notify-on-fail all --label "overnight call" -- ...
@@ -591,8 +594,21 @@ Whole-machine `--exclusive` stops every other job, so it is kept short:
     only measured memory (at most their reservation), and non-ending leases'
     unmeasured memory growth is reserved against available memory.
     The head's first projected start is pinned and may only move earlier.
-    Holder ends use the median successful duration (156 seconds initially),
-    capped by their requested duration; overdue holders get a 60-second grace.
+    **Holder ends** are predicted from recent runs (Tsafrir, Etsion and
+    Feitelson found recent data beats both user estimates and mining the
+    whole history): an explicit `--expect` is taken at face value; otherwise
+    the mean of the label's last 2 successful runs (this agent's, else any
+    agent's), else the median of every label's runs, else 30m. A holder
+    that outlives its prediction is **corrected in steps** rather than being
+    treated as always about to end: its projected end moves out by 1 min,
+    then 15, 30, 60, 120 min and so on (the i-th step adds 15 x 2^(i-2) min)
+    each time it is reached. The steps taken stay on the lease, only rise
+    while it runs, and end with it; the next run's prediction learns from
+    the real run time instead (it becomes one of the last 2). `status --json`
+    shows each lease's `predicted_run`, `prediction_source` (`explicit`,
+    `history`, `all-labels`, `default`), `corrections` and `predicted_end`.
+    Predictions are for planning only: nothing is ever stopped for running
+    past one.
     Tiny jobs (at most 1 core/1 GiB, no disk) retain their pass rule even
     without a projection. After a capacity head waits 10 minutes, no new
     capacity backfill passes it. Jobs reserving disk do not pass capacity waits,
@@ -603,7 +619,24 @@ Whole-machine `--exclusive` stops every other job, so it is kept short:
     explicitly successful, non-held runs for the same agent and label, falls
     back to the same label across agents, or uses 30m without samples.
     Estimates are cached and updated as runs finish. Holder projections use
-    the median; candidate lengths use the conservative estimate.
+    the recent mean above; candidate lengths keep the conservative 90th
+    percentile, since underestimating a candidate is what delays the head.
+    Backfill candidates are tried in line order; `backfill_shortest_first =
+    true` in the config tries the shortest expected runs first (SJBF; off by
+    default because it changes which waiting job gets free capacity first).
+    **Reservation depth** (`reservation_depth`, default 1, Flux's "hybrid"
+    policy): a capacity backfill must also spare the projected starts of the
+    first K waiting requests ahead of it, checked against each prefix of them
+    in line (the first two together, the first three, ...) as for ship
+    requests; 1 is plain EASY, where only the head is protected and later
+    requests can slip. The 1-core tiny pass is unaffected. Projections look
+    at most `backfill_window` ahead (default 24 h): a holder predicted to end
+    later is not planned for, so a head that could only start after it has
+    no projected start (and only tiny jobs pass it). `backfill_resolution`
+    (seconds, default 0 = exact) rounds projected times up to buckets
+    (Slurm's `bf_resolution`, 60 s there) so plans do not churn. One
+    admission pass with 200 waiting requests and 20 holders takes about 5 ms
+    (`go test -bench AdmitPass -run X`).
     `check --label TEXT` uses the same learned estimate as `run`;
     `check --expect 10m` overrides it. Estimates start when granted; for `hold`,
     supply the expected remaining time.
@@ -631,6 +664,50 @@ Whole-machine `--exclusive` stops every other job, so it is kept short:
     never stuck. Once a stuck request is skipped, the existing ordering rules
     behind it remain: only tiny jobs (at most 1 core/1 GB, no disk) may pass
     the next capacity-blocked request without a named lock.
+
+  **Expected start times.** Every waiting request gets an estimate of when
+  it will start (like Slurm's `squeue --start`): `poll --json` returns
+  `expected_start` (epoch seconds), `expected_in` (seconds) and
+  `expected_source` (what it rests on: the `explicit`, `history`,
+  `all-labels` or `default` prediction of the job whose end lets it start,
+  `corrected` for a holder already past its prediction, `lock-expiry`, `lock-cooling`,
+  `projection` for the head's pinned projection, or `now`); `status` shows
+  "expected start ~12m (estimate)" on each waiting row and `status --json`
+  the same fields per queued request; `check --json` gives the start if
+  the probe joined the line now; `check --hosts` ranks machines that cannot
+  start the job now by it (then by free cores); and `run` prints it while it
+  waits, again whenever it moves by more than a quarter (and a minute). The
+  number comes from walking the line in order: holders end at their
+  predicted ends (above), each request ahead starts when it fits beside
+  what is still running and runs for its own estimate, and nothing
+  overtakes in the plan, so the starts never go down the line. Fits count
+  every lease at its reservation and outside load as measured now, and the
+  head starts no earlier than its pinned projection. **It is an estimate,
+  not a promise**: holders run longer or shorter than predicted, new
+  requests can join ahead (`--priority`), and under EASY backfill only the
+  head's start is protected, so later requests can slip; backfill and
+  measured memory admission can only make starts earlier. It is unknown
+  (`null`, with `expected_note`) for a request that would not fit even if
+  every lease ended (a lock held without expiry, memory or disk held
+  outside leases, a stuck request) or that would start more than
+  `backfill_window` (24 hours) ahead.
+
+  **Why is it waiting?** `agent-coord why ID` (a waiting request) and
+  `agent-coord check ... --explain` (a probe) evaluate every rule on its
+  own, where `poll` and `check` report only the first that blocks: one line
+  per rule (`exclusive`, each `lock:NAME`, each `disk:MOUNT`, `size`,
+  `cores`, `memory`, `headroom`, `line`, `fair-share`) with `ok` or `FAIL`,
+  its numbers (for example `memory: need 12.0G: 7.5G free by reservation,
+  9.1G actually available, 8.0G by measured use`) and, when it fails, the
+  leases responsible with their predicted ends; the line rule gives the
+  requests ahead, the head's projected start and the backfill verdict. Then
+  the expected start, and what would let it start now: a smaller `--mem`
+  when its label's learned memory estimate (see sizing above) would pass
+  the memory rule,
+  `--cores MIN:MAX` when fewer cores are free now, or another machine
+  (`check --hosts`). `--json` gives `rules` (`rule`, `ok`, `detail`,
+  `holders`), `blocking`, `starts_now`, `suggestions` and the expected-start
+  fields. A service older than the client says so instead of answering.
 
   A request that has waited a minute tells the holders (once) through their inbox.
   IO holders only get these messages when using at least half their CPU cap.
@@ -802,6 +879,22 @@ request may shrink other projects' elastic leases, how big a MIN:MAX lease
 starts and how elastic leases even out. They do not reorder the line, which
 stays first come, first served with the backfill rules above.
 
+The service also remembers **recent use**: each project's core-seconds
+(CPU claims of its leases, `--io` ones left out), decayed with a half-life
+of `usage_half_life` (default 2 h), so a project that held most of the
+machine all night does not look like one that just arrived. Finished
+leases count from their history (the whole run), running ones their use so
+far; it is kept in `learned.json` and rebuilt from the history with the
+rest of what is learned. From it each active project gets a **fair-share
+factor** F = 2^(-(U/total U) / (weight/total weight)) (Slurm's classic
+formula): 1 for a project that used nothing lately, 0.5 for one that used
+exactly its weight's portion, less the more it used. Where two projects'
+elastic leases are equally far over their shares, the one with the lower
+factor gives cores up first (preemption and evening out), and among
+projects equally far below their shares the one with the higher factor
+gets cores first. The factor never reorders the line and never shrinks a
+project below its share. A changed half-life applies to use from then on.
+
 What this does not do: a project facing another project's fixed or timing
 leases gets cores only as those leases end, never its fair share. When leases
 of other projects keep a waiting project below its share while elastic leases
@@ -817,8 +910,10 @@ than they hold; growth above the start size comes only from cores granted to
 no one. While an
 elastic lease exists, CPU checks allow 0.01 core of rounding.
 
-`agent-coord status` lists the active projects with weight, share, cores held
-and requests waiting, when more than one is active.
+`agent-coord status` lists the active projects with weight, share, cores held,
+requests waiting, recent use (decayed core-hours) and fair-share factor, when
+more than one is active; `status --json` has them as `usage` and
+`fair_factor` in `projects`.
 
 ### Configuration
 
@@ -827,10 +922,10 @@ Optional: `~/.config/agent-coord/config.toml` (`$XDG_CONFIG_HOME` if set;
 value is checked: an unknown key, a value of the wrong type or out of range,
 or a file the service cannot parse keeps the default, is logged once per load
 and is listed in `status`; a bad file never stops the service. The service
-reads a small TOML subset: `key = number` lines, `[projects.NAME]` tables
-(NAME bare or quoted) with `weight = number`, the `[ports]` table,
-`[resources.NAME]` tables with `lock_delay = number`, and `#` comments.
-Defaults and ranges:
+reads a small TOML subset: `key = number` lines (`true`/`false` for
+switches), `[projects.NAME]` tables (NAME bare or quoted) with
+`weight = number`, the `[ports]` table, `[resources.NAME]` tables with
+`lock_delay = number`, and `#` comments. Defaults and ranges:
 
 ```toml
 default_weight = 1       # > 0, <= 1000
@@ -842,6 +937,11 @@ grow_demand = 0.75       # (0..1]: grow while using at least this share of the g
 grow_margin = 1          # 0..64 cores kept free beyond a project's share when growing
 lease_cpu_weight = 20    # 1..10000: CPUWeight of leases.slice (Linux); agent CLIs have 100
 lock_delay = 15          # 0..60 s a lock cools after an unclean loss (0: never)
+backfill_shortest_first = false  # true: try backfill candidates shortest expected run first
+reservation_depth = 1    # 1..64 waiting requests whose projected starts backfill may not delay
+backfill_window = 86400  # 600..604800 s that projections and expected starts look ahead
+backfill_resolution = 0  # 0..3600 s buckets projected times are rounded up to (0: exact)
+usage_half_life = 7200   # 60..2592000 s: recent use counts half after this (fair-share factor)
 
 [projects.some-repo]
 weight = 2               # > 0, <= 1000

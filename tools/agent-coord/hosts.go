@@ -11,7 +11,8 @@ import (
 
 // check --hosts asks several machines (over ssh; "local" is this one)
 // whether a job of the given size could start now, and ranks them: those
-// that could first, then by free cores (#22).
+// that could first, then those expected to start it soonest, then by free
+// cores (#22, #5).
 
 const hostCheckTimeout = 20 * time.Second
 
@@ -25,6 +26,10 @@ type hostCheck struct {
 	Queue    int     `json:"queue"`
 	Warning  string  `json:"warning,omitempty"`
 	answered bool
+
+	// Seconds until it is expected to start there (an estimate; nil when
+	// unknown or from an older agent-coord).
+	ExpectedIn *float64 `json:"expected_in,omitempty"`
 }
 
 func sshQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
@@ -85,6 +90,9 @@ func (h *hostCheck) fill(reply map[string]any) {
 		h.Mem = int64(fv(free["mem"]))
 	}
 	h.Queue = int(fv(reply["queue"]))
+	if in, ok := num(reply["expected_in"]); ok && reply["expected_in"] != nil {
+		h.ExpectedIn = &in
+	}
 }
 
 func checkHost(a *Args, host string) *hostCheck {
@@ -147,26 +155,34 @@ func checkHosts(a *Args) (int, error) {
 		if x.answered != y.answered {
 			return x.answered
 		}
+		if (x.ExpectedIn != nil) != (y.ExpectedIn != nil) {
+			return x.ExpectedIn != nil
+		}
+		if x.ExpectedIn != nil && *x.ExpectedIn != *y.ExpectedIn {
+			return *x.ExpectedIn < *y.ExpectedIn
+		}
 		return x.Cores > y.Cores
 	})
 	if a.JSON {
 		data, _ := marshal(results)
 		out("%s", data)
 	} else {
-		out("%-24s %-5s %10s %9s %5s  %s", "HOST", "START", "FREE_CORES", "FREE_MEM", "QUEUE", "WHY NOT")
+		out("%-24s %-7s %10s %9s %5s  %s", "HOST", "START", "FREE_CORES", "FREE_MEM", "QUEUE", "WHY NOT")
 		for _, h := range results {
 			start, why := "no", h.Reason
 			switch {
 			case h.OK:
 				start, why = "yes", ""
+			case h.ExpectedIn != nil:
+				start = approxDuration(*h.ExpectedIn)
 			case !h.answered:
 				start, why = "?", h.Error
 			}
 			if !h.answered {
-				out("%-24s %-5s %10s %9s %5s  %s", h.Host, start, "-", "-", "-", why)
+				out("%-24s %-7s %10s %9s %5s  %s", h.Host, start, "-", "-", "-", why)
 				continue
 			}
-			out("%-24s %-5s %10.1f %9s %5d  %s", h.Host, start, h.Cores, human(float64(h.Mem)), h.Queue, why)
+			out("%-24s %-7s %10.1f %9s %5d  %s", h.Host, start, h.Cores, human(float64(h.Mem)), h.Queue, why)
 		}
 	}
 	if len(results) > 0 && results[0].OK {
