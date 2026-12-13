@@ -437,10 +437,18 @@ func parseTOML(text string) *Map {
 	}
 	order := map[string]int{}
 	for i, k := range md.Keys() {
-		order[strings.Join(k, "\x00")] = i
+		// Implicit parent tables ([a.b.c] without [a.b]) take the position
+		// of their first descendant, as tomllib orders them.
+		for j := 1; j <= len(k); j++ {
+			if p := strings.Join(k[:j], "\x00"); !hasKey(order, p) {
+				order[p] = i
+			}
+		}
 	}
 	return tomlValue(raw, nil, order).(*Map)
 }
+
+func hasKey(m map[string]int, k string) bool { _, ok := m[k]; return ok }
 
 func tomlValue(v any, path []string, order map[string]int) any {
 	switch x := v.(type) {
