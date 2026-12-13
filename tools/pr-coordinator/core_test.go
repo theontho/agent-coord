@@ -169,3 +169,24 @@ func TestStateCommandsAndUsageErrors(t *testing.T) {
 		t.Fatal(resume)
 	}
 }
+
+func TestPythonStdlibHelpers(t *testing.T) {
+	if HTMLEscape(`<a href="x">'&'</a>`) != "&lt;a href=&quot;x&quot;&gt;&#x27;&amp;&#x27;&lt;/a&gt;" {
+		t.Fatal(HTMLEscape(`<a href="x">'&'</a>`))
+	}
+	if URLEncode([2]any{"q", "a b/c"}, [2]any{"n", 2}) != "q=a+b%2Fc&n=2" {
+		t.Fatal(URLEncode([2]any{"q", "a b/c"}, [2]any{"n", 2}))
+	}
+	if ShlexJoin([]string{"a", "b c", "it's", ""}) != `a 'b c' 'it'"'"'s' ''` {
+		t.Fatal(ShlexJoin([]string{"a", "b c", "it's", ""}))
+	}
+	if PyRound(0.125, 2) != 0.12 || PyRound(2.675, 2) != 2.67 || PyRoundInt(2.5) != 2 {
+		t.Fatal("round")
+	}
+	if got := Quantiles([]float64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, 10); PyRepr(ToAny(got)) != "[1.1, 2.2, 3.3, 4.4, 5.5, 6.6, 7.7, 8.8, 9.9]" {
+		t.Fatal(got)
+	}
+	if Thousands(1234567) != "1,234,567" {
+		t.Fatal(Thousands(1234567))
+	}
+}
