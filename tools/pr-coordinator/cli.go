@@ -94,17 +94,6 @@ func (c *CommandLine) Fail(err error) int {
 	return 2
 }
 
-// Usagef panics with a usage error, for checks deep inside a command;
-// runMain reports it like Fail.
-func (c *CommandLine) Usagef(format string, a ...any) {
-	panic(&commandUsagePanic{c, usagef(format, a...)})
-}
-
-type commandUsagePanic struct {
-	cl  *CommandLine
-	err error
-}
-
 // ---- positional helpers ----
 
 // positionalInt parses a required integer positional argument.

@@ -475,10 +475,6 @@ func runMain(ctx context.Context, argv []string) (code int) {
 		if r == nil {
 			return
 		}
-		if u, ok := r.(*commandUsagePanic); ok {
-			code = u.cl.Fail(u.err)
-			return
-		}
 		e := asPyErr(r)
 		switch {
 		case e.Type == "SystemExit":
