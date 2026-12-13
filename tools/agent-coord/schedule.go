@@ -203,6 +203,7 @@ func (c *Coordinator) leavesRoom(req, head *Lease, waitingFor map[string]bool) b
 // remember adds a run to the learned samples: a successful one's run time
 // and peaks, or a memory-killed one's bumped memory sample (sizing.go).
 func (c *Coordinator) remember(e map[string]any) {
+	c.foldUsage(e)
 	label, _ := e["label"].(string)
 	agent, _ := e["agent"].(string)
 	at := numOr(e, "time", 0)

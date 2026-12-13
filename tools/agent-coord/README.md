@@ -702,7 +702,8 @@ Whole-machine `--exclusive` stops every other job, so it is kept short:
   leases responsible with their predicted ends; the line rule gives the
   requests ahead, the head's projected start and the backfill verdict. Then
   the expected start, and what would let it start now: a smaller `--mem`
-  when its label's measured peak (plus 15%) would pass the memory rule,
+  when its label's learned memory estimate (see sizing above) would pass
+  the memory rule,
   `--cores MIN:MAX` when fewer cores are free now, or another machine
   (`check --hosts`). `--json` gives `rules` (`rule`, `ok`, `detail`,
   `holders`), `blocking`, `starts_now`, `suggestions` and the expected-start
@@ -878,6 +879,22 @@ request may shrink other projects' elastic leases, how big a MIN:MAX lease
 starts and how elastic leases even out. They do not reorder the line, which
 stays first come, first served with the backfill rules above.
 
+The service also remembers **recent use**: each project's core-seconds
+(CPU claims of its leases, `--io` ones left out), decayed with a half-life
+of `usage_half_life` (default 2 h), so a project that held most of the
+machine all night does not look like one that just arrived. Finished
+leases count from their history (the whole run), running ones their use so
+far; it is kept in `learned.json` and rebuilt from the history with the
+rest of what is learned. From it each active project gets a **fair-share
+factor** F = 2^(-(U/total U) / (weight/total weight)) (Slurm's classic
+formula): 1 for a project that used nothing lately, 0.5 for one that used
+exactly its weight's portion, less the more it used. Where two projects'
+elastic leases are equally far over their shares, the one with the lower
+factor gives cores up first (preemption and evening out), and among
+projects equally far below their shares the one with the higher factor
+gets cores first. The factor never reorders the line and never shrinks a
+project below its share. A changed half-life applies to use from then on.
+
 What this does not do: a project facing another project's fixed or timing
 leases gets cores only as those leases end, never its fair share. When leases
 of other projects keep a waiting project below its share while elastic leases
@@ -893,8 +910,10 @@ than they hold; growth above the start size comes only from cores granted to
 no one. While an
 elastic lease exists, CPU checks allow 0.01 core of rounding.
 
-`agent-coord status` lists the active projects with weight, share, cores held
-and requests waiting, when more than one is active.
+`agent-coord status` lists the active projects with weight, share, cores held,
+requests waiting, recent use (decayed core-hours) and fair-share factor, when
+more than one is active; `status --json` has them as `usage` and
+`fair_factor` in `projects`.
 
 ### Configuration
 
@@ -922,6 +941,7 @@ backfill_shortest_first = false  # true: try backfill candidates shortest expect
 reservation_depth = 1    # 1..64 waiting requests whose projected starts backfill may not delay
 backfill_window = 86400  # 600..604800 s that projections and expected starts look ahead
 backfill_resolution = 0  # 0..3600 s buckets projected times are rounded up to (0: exact)
+usage_half_life = 7200   # 60..2592000 s: recent use counts half after this (fair-share factor)
 
 [projects.some-repo]
 weight = 2               # > 0, <= 1000

@@ -127,6 +127,9 @@ type Coordinator struct {
 	diskBase    map[string]map[string]int64        // lease: mount: free when first seen
 	diskGrowth  map[string]map[string]int64        // lease: mount: largest drop in free space
 
+	used   map[string]float64 // per project: decayed core-seconds as of usedAt (fairshare.go)
+	usedAt float64
+
 	memUse    map[string]int64
 	memPeak   map[string]int64
 	memStep   map[string]memStep

@@ -475,6 +475,18 @@ func (c *Coordinator) plan(req *Lease, allowed func() bool) ([]shrink, bool) {
 	}
 	surplus := func(x *Lease) float64 { return x.Cores - x.MinCores }
 	over := func(x *Lease) float64 { p := c.project(x); return held[p] - shares[p] }
+	factor := c.fairFactors(projects)
+	// Equally far over their shares: the project that used more lately
+	// (lower fair-share factor) gives first, then the larger surplus.
+	givesFirst := func(y, x *Lease) bool {
+		if over(y) != over(x) {
+			return over(y) > over(x)
+		}
+		if fy, fx := factor[c.project(y)], factor[c.project(x)]; fy != fx {
+			return fy < fx
+		}
+		return surplus(y) > surplus(x)
+	}
 	for !fits(target) {
 		var others, own []*Lease
 		for _, x := range donors {
@@ -493,7 +505,7 @@ func (c *Coordinator) plan(req *Lease, allowed func() bool) ([]shrink, bool) {
 			// A timing run may take other projects' elastic cores down to
 			// their MIN, whatever its share; others only up to theirs.
 			for _, y := range others {
-				if x == nil || over(y) > over(x) || (over(y) == over(x) && surplus(y) > surplus(x)) {
+				if x == nil || givesFirst(y, x) {
 					x = y
 				}
 			}
@@ -579,10 +591,14 @@ func (c *Coordinator) evenOut(elastic []*Lease, warming map[*Lease]bool, now flo
 	for p, e := range projects {
 		held[p] = e.held
 	}
+	factor := c.fairFactors(projects)
 	order := append([]*Lease{}, elastic...)
 	sort.SliceStable(order, func(i, j int) bool {
 		pi, pj := c.project(order[i]), c.project(order[j])
-		return held[pi]/c.weight(pi) < held[pj]/c.weight(pj)
+		if held[pi]/c.weight(pi) != held[pj]/c.weight(pj) {
+			return held[pi]/c.weight(pi) < held[pj]/c.weight(pj)
+		}
+		return factor[pi] > factor[pj] // the one that used less lately first
 	})
 	changed := false
 	for _, x := range order {
@@ -603,7 +619,8 @@ func (c *Coordinator) evenOut(elastic []*Lease, warming map[*Lease]bool, now flo
 				if c.project(d) == mine || !c.resizable(d) || spare(d) < 1-1e-9 || over(d) < 1-1e-9 || !c.settled(d, now) {
 					continue
 				}
-				if y == nil || over(d) > over(y) || (over(d) == over(y) && spare(d) > spare(y)) {
+				if y == nil || over(d) > over(y) || (over(d) == over(y) && (factor[c.project(d)] < factor[c.project(y)] ||
+					(factor[c.project(d)] == factor[c.project(y)] && spare(d) > spare(y)))) {
 					y = d
 				}
 			}

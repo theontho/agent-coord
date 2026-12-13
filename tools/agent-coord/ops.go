@@ -940,6 +940,7 @@ func (c *Coordinator) opStatus(_ map[string]any, _ string) reply {
 func (c *Coordinator) projectRows() ([]map[string]any, map[string][]string) {
 	projects := c.projects()
 	shares := c.shares(projects)
+	usage, factors := c.projectUsage(), c.fairFactors(projects)
 	rows := []map[string]any{}
 	holdingBack := map[string][]string{}
 	involved := c.elasticInvolved(nil)
@@ -955,7 +956,8 @@ func (c *Coordinator) projectRows() ([]map[string]any, map[string][]string) {
 			}
 		}
 		row := map[string]any{"name": name, "weight": c.weight(name), "share": round(shares[name], 2),
-			"held": round(entry.held, 2), "waiting": len(entry.waiting), "waiting_cores": waitingCores}
+			"held": round(entry.held, 2), "waiting": len(entry.waiting), "waiting_cores": waitingCores,
+			"usage": round(usage[name]/3600, 2), "fair_factor": round(factors[name], 3)}
 		if cpuWait && involved && entry.held < shares[name]-1e-9 {
 			if fixed := c.holdingBack(name, projects, shares); len(fixed) > 0 {
 				ids := []string{}

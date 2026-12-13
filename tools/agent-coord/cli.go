@@ -32,8 +32,8 @@ QUOTA
       just the first that blocks), pass or FAIL with the numbers and the
       leases responsible (with their predicted ends), its place in line and
       the backfill verdict, fair share, the expected start, and what would
-      let it start now (a smaller --mem from its label's peaks, --cores
-      MIN:MAX, another host).
+      let it start now (a smaller --mem from its label's learned estimate,
+      --cores MIN:MAX, another host).
   agent-coord run [--io] [--cores N|MIN:MAX] [--mem SIZE] [--peak SIZE] --label TEXT [--exclusive | --exclusive-lock NAME]
                   [--headroom N] [--expect D] [--max-wait D] [--priority ship]
                   [--detach --unit NAME] [--shared-tmp] [--core-dumps] [--jobserver] [--ports N] [--idle]
@@ -235,7 +235,9 @@ PROJECTS
   projects' elastic leases (never below MIN) as far as its project's fair
   share (cores x weight / active projects' weights, weight 1 by default), and
   elastic leases even out toward those shares; a timing run may take them down
-  to their MIN, whatever its share. Fixed and timing leases are never shrunk.
+  to their MIN, whatever its share. Between projects equally far over their
+  shares, the one that used more lately (decayed, usage_half_life 2h) gives
+  first. Fixed and timing leases are never shrunk.
   The line stays first come, first served. Optional
   ~/.config/agent-coord/config.toml: resize timings, [projects.NAME] weight = 2
   (bad values are ignored and shown in status).
@@ -1544,6 +1546,9 @@ func cmdStatus(a *Args) error {
 				fv(p["share"]), gv(p["held"]), gv(p["waiting"]))
 			if truthy(p["waiting"]) {
 				line += fmt.Sprintf(" (%s cores)", gv(p["waiting_cores"]))
+			}
+			if has(p, "fair_factor") {
+				line += fmt.Sprintf("  recent use %.1f core-h, factor %.2f", fv(p["usage"]), fv(p["fair_factor"]))
 			}
 			if truthy(p["warning"]) {
 				line += "  WARNING: " + str(p["warning"])

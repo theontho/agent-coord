@@ -43,6 +43,9 @@ type ElasticConfig struct {
 	ReservationDepth      float64
 	BackfillWindow        float64
 	BackfillResolution    float64
+	// UsageHalfLife: past CPU use counts half after this many seconds
+	// (fair-share factor, fairshare.go).
+	UsageHalfLife float64
 
 	Projects map[string]float64 // [projects.NAME] weight
 	Ports    PortConfig         // [ports] (ports.go); zero: the defaults
@@ -64,7 +67,7 @@ func DefaultElasticConfig() *ElasticConfig {
 	return &ElasticConfig{DefaultWeight: 1, ResizeInterval: 60, IdleFraction: 0.5, IdleAfter: 120,
 		IdleTargetUse: 0.7, GrowDemand: 0.75, GrowMargin: 1, LeaseCPUWeight: 20,
 		Projects: map[string]float64{}, LockDelay: DefaultLockDelay, Resources: map[string]*ResourceConfig{},
-		ReservationDepth: 1, BackfillWindow: 86400}
+		ReservationDepth: 1, BackfillWindow: 86400, UsageHalfLife: 7200}
 }
 
 // configSetting is one setting's allowed range (low exclusive when openLow).
@@ -94,6 +97,7 @@ var scheduleSettings = map[string]configSetting{
 	"reservation_depth":       {1, 64, false, func(c *ElasticConfig) *float64 { return &c.ReservationDepth }},
 	"backfill_window":         {600, 7 * 86400, false, func(c *ElasticConfig) *float64 { return &c.BackfillWindow }},
 	"backfill_resolution":     {0, 3600, false, func(c *ElasticConfig) *float64 { return &c.BackfillResolution }},
+	"usage_half_life":         {60, 30 * 86400, false, func(c *ElasticConfig) *float64 { return &c.UsageHalfLife }},
 }
 
 func init() {
