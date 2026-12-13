@@ -63,8 +63,8 @@ log "building"
 
 log "agent-coord agent: places CMD in agents.slice, once, and keeps its exit status"
 # shellcheck disable=SC2016 # expanded by the inner shell
-group=$("$bin" agent --name e2e -- sh -c '"$0" agent -- cat /proc/self/cgroup' "$bin" | sed -n 's/^0:://p')
-[[ $group == */agents.slice/agent-e2e-[0-9]*.scope ]] || die "agent ran in $group, not agents.slice/agent-e2e-PID.scope"
+group=$("$bin" agent --name check -- sh -c '"$0" agent -- cat /proc/self/cgroup' "$bin" | sed -n 's/^0:://p')
+[[ $group == */agents.slice/agent-check-[0-9]*.scope ]] || die "agent ran in $group, not agents.slice/agent-check-PID.scope"
 set +e
 "$bin" agent -- sh -c 'exit 7'
 code=$?
