@@ -3,7 +3,9 @@
 #
 # Builds agent-coord, starts a private service (its own socket, state,
 # history and config in a temporary directory; never the shared service),
-# runs an idle `run --cores 1:2` job and checks that:
+# checks that `agent-coord agent` starts a command in agents.slice (one scope
+# when nested, exit status kept), then runs an idle `run --cores 1:2` job and
+# checks that:
 #   - the job's scope has the CPUQuota of its grant (2 cores),
 #   - the service shrinks the idle lease to its MIN: the scope's CPUQuota and
 #     the job's COMPUTE_LEASE_FILE both change to 1 core,
@@ -58,6 +60,17 @@ trap cleanup EXIT
 bin=$work/agent-coord
 log "building"
 (cd "$here" && go build -o "$bin" .)
+
+log "agent-coord agent: places CMD in agents.slice, once, and keeps its exit status"
+# shellcheck disable=SC2016 # expanded by the inner shell
+group=$("$bin" agent --name e2e -- sh -c '"$0" agent -- cat /proc/self/cgroup' "$bin" | sed -n 's/^0:://p')
+[[ $group == */agents.slice/agent-e2e-[0-9]*.scope ]] || die "agent ran in $group, not agents.slice/agent-e2e-PID.scope"
+set +e
+"$bin" agent -- sh -c 'exit 7'
+code=$?
+set -e
+((code == 7)) || die "agent exited $code, want 7"
+log "agent scope: $group"
 
 log "starting a private service in $work"
 "$bin" serve >"$work/serve.log" 2>&1 &
