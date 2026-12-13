@@ -223,8 +223,10 @@ agent-coord run --cores 4 --mem 8G --disk /home:150G --label "30x realign" -- ..
 
 # Named resources: a VM, the GPU, the NAS link... (until unlock, PID exit or TTL)
 agent-coord lock windows-vm --reason "full SNP correctness until Tue AM" --pid 3442633
+# -> windows-vm generation 12
 agent-coord run --lock gpu --cores 2 --mem 8G --label "parabricks" -- ...
-agent-coord unlock windows-vm
+agent-coord lock windows-vm --extend --ttl 2h --gen 12
+agent-coord unlock windows-vm --gen 12
 
 # Which machine could start an 8-core, 24G job now? (ssh; "local" is this one)
 agent-coord check --cores 8 --mem 24G --hosts lin-gpu,lin-big,local
@@ -240,7 +242,52 @@ agent-coord history --since 6h           # leases and RAM-ceiling events (--json
 ```
 
 Agents are named after their git worktree's folder (`worktree-ultima`), or
-`--as NAME`.
+`--as NAME`. Two sessions in one worktree share that name and its inbox;
+give each its own with `--as`.
+
+### Named resources
+
+`lock NAME` and `run --lock NAME` (or `--exclusive-lock NAME`, or a `phase`
+lock) give NAME to one holder at a time. A lock ends at `unlock`, when its
+`--pid` exits, or when its `--ttl` lapses; a lease's locks end with the lease.
+
+- **Generations (fencing tokens).** Every grant of NAME gets the next number
+  of NAME's counter, kept in `state.json` and never reused, so a later
+  holder always has a higher one. `lock` prints it (`gpu generation 42`,
+  or `--json`), `status` shows it (`gpu#42`), and `run` gives its command
+  `AGENT_COORD_LOCK_GEN=gpu:42,vm:7`: a tool that writes shared results
+  can record it, and ignore writes stamped with an older one. Locking a
+  name you already hold is a new grant with a new number.
+- **Checked unlock and extend.** `unlock NAME --gen N` frees NAME only if it is
+  still generation N, even with `--force`. Use it from scripts: if your TTL
+  lapsed and someone (even another session under your name) locked NAME
+  again, your leftover `unlock` fails instead of freeing their lock.
+  `lock NAME --extend --ttl D [--gen N]` pushes your lock's expiry to D from
+  now and keeps its generation. `unlock` without `--gen` works as before.
+- **Lock delay.** A lock freed uncleanly (its holder's PID died, a lease
+  holding it ended because its process exited, its TTL lapsed, or it was
+  forced with `unlock --force` or `release --force`) *cools* for
+  `lock_delay` seconds (default 15, at most 60, per name with
+  `[resources.NAME] lock_delay`; see [Configuration](#configuration)) before
+  anyone may take it, since GPU memory or a VM's processes are released
+  after the holder exits, not with it. Waiting requests show
+  `gpu is cooling (holder died 8 s ago; free in 7 s)`, and `status` lists
+  cooling locks. A clean `unlock` or the end of a lease that released
+  normally frees NAME at once.
+- **Holder liveness.** Leases and PID-bound locks record the holder's PID
+  with its start time, so a dead holder whose PID was reused (even by another
+  user's process) no longer keeps them. The service watches each holder with
+  the kernel (Linux pidfd, macOS kqueue, Windows process handles) and frees
+  its leases and locks the moment it exits, including after SIGKILL; the
+  check on every request and tick stays as the fallback.
+- **Releasing a lease.** `release ID` ends your own lease or request; its
+  `run` client always may. Another agent's needs `release ID --force`, which
+  tells its owner and lets its locks cool. Older clients send no name with
+  `release` (their `run` releases its lease that way), so a nameless release
+  is still accepted.
+
+These are efficiency locks served by one service on one machine: generations
+close the zombie-holder bugs without needing consensus.
 
 ### Unattended drivers
 
@@ -501,7 +548,8 @@ Whole-machine `--exclusive` stops every other job, so it is kept short:
 - **Named resources** (`lock`, `--lock`): one holder at a time. Use them for
   things that can't be shared (a VM's console/ownership, the GPU, a timed run's
   quiet NAS). They show in `status`; `unlock --force` takes one over and tells
-  its holder.
+  its holder. A request also waits while a lock cools after an unclean loss
+  (see [Named resources](#named-resources)).
 - **The HDD archive pool (ZFS, `/mnt/nas`) holds reference archives only.**
   `run` refuses a command whose working directory, or whose output/temp
   options (`-o`, `--outdir`, `-T`, `--tmp-dir`, ...), are on it; reading inputs
@@ -756,8 +804,9 @@ value is checked: an unknown key, a value of the wrong type or out of range,
 or a file the service cannot parse keeps the default, is logged once per load
 and is listed in `status`; a bad file never stops the service. The service
 reads a small TOML subset: `key = number` lines, `[projects.NAME]` tables
-(NAME bare or quoted) with `weight = number`, the `[ports]` table, and `#`
-comments. Defaults and ranges:
+(NAME bare or quoted) with `weight = number`, the `[ports]` table,
+`[resources.NAME]` tables with `lock_delay = number`, and `#` comments.
+Defaults and ranges:
 
 ```toml
 default_weight = 1       # > 0, <= 1000
@@ -768,6 +817,7 @@ idle_target_use = 0.7    # (0..1]: ... down to ceil(peak / this)
 grow_demand = 0.75       # (0..1]: grow while using at least this share of the grant
 grow_margin = 1          # 0..64 cores kept free beyond a project's share when growing
 lease_cpu_weight = 20    # 1..10000: CPUWeight of leases.slice (Linux); agent CLIs have 100
+lock_delay = 15          # 0..60 s a lock cools after an unclean loss (0: never)
 
 [projects.some-repo]
 weight = 2               # > 0, <= 1000
@@ -775,6 +825,9 @@ weight = 2               # > 0, <= 1000
 [ports]                  # pool for agent-coord ports and run --ports
 range = "20000-29999"    # LOW-HIGH within 1024-65535
 block = 20               # 1..1000: default block size; blocks start at LOW + k * block
+
+[resources.gpu]
+lock_delay = 30          # 0..60 s, for this name only
 ```
 
 ## Private temp directories and core dumps
@@ -968,8 +1021,9 @@ flags: a memory-kill bump or a capped CPU run is stored as
 disk growth is kept per mount. Version 1 files are read and converted. Labels with no run in the 90 days
 before the newest run are dropped.
 
-`state.json` holds only the leases, the line, locks, watchers, inbox
-positions, active alerts, unattended runs' recent failures and port blocks, and is rewritten on each change. Messages are appended to
+`state.json` holds only the leases, the line, locks (with each name's last
+generation and any cooling), watchers, inbox positions, active alerts,
+unattended runs' recent failures and port blocks, and is rewritten on each change. Messages are appended to
 `messages.jsonl`, which is compacted once trimming leaves it half again as
 long as what is kept. The agents seen go in `agents.json`, written when one
 appears or changes directory, and last-seen times at most once a minute.

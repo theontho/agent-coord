@@ -655,8 +655,8 @@ func (c *Coordinator) why(req *Lease) (string, string) {
 		return "exclusive", fmt.Sprintf("%d other lease(s) must end first", len(leases))
 	}
 	for _, name := range req.Locks {
-		if holder := c.lockHolder(name, req.ID); holder != "" {
-			return "lock:" + name, fmt.Sprintf("%s is held by %s", name, holder)
+		if busy := c.lockBusy(name, req.ID); busy != "" {
+			return "lock:" + name, busy
 		}
 	}
 	for _, mount := range sortedKeys(req.Disk) {

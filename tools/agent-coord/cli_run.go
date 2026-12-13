@@ -114,7 +114,7 @@ func waitFor(leaseID string, reply map[string]any, maxWait *float64, interrupted
 			said, saidAt, first = reason, time.Now(), false
 		}
 		if maxWait != nil && time.Now().After(deadline) {
-			if _, err := callFn(map[string]any{"op": "release", "id": leaseID, "why": "max-wait"}, "", 120, true); err != nil {
+			if _, err := callFn(map[string]any{"op": "release", "id": leaseID, "why": "max-wait", "pid": getpid()}, "", 120, true); err != nil {
 				return nil, err
 			}
 			errln("agent-coord: gave up waiting")
@@ -263,7 +263,7 @@ func runLeased(a *Args, command []string, retry map[string]any, outcome *runOutc
 		stopping := stoppingUnit
 		mu.Unlock()
 		if !stopping {
-			release := map[string]any{"op": "release", "id": leaseID}
+			release := map[string]any{"op": "release", "id": leaseID, "agent": a.Agent, "pid": pid}
 			for k, v := range end {
 				release[k] = v
 			}
@@ -301,6 +301,11 @@ func runLeased(a *Args, command []string, retry map[string]any, outcome *runOutc
 	env = setEnv(env, "COMPUTE_LEASE_MAX", g(high))
 	env = setEnv(env, "COMPUTE_LEASE_FILE", leaseFile)
 	env = setEnv(env, "COMPUTE_LEASE_MEM", strconv.FormatInt(a.mem()/MiB, 10)) // MiB, for --local_resources and the like
+	// Each lock's generation (fencing token), for tools that record it
+	// with shared results.
+	if gens, ok := granted["lock_gens"].(map[string]any); ok && len(gens) > 0 {
+		env = setEnv(env, "AGENT_COORD_LOCK_GEN", genText(gens))
+	}
 	// JVMs size their heap from the host's RAM, not the scope's limit, and
 	// get killed at it: tell them the lease's memory (heap up to 60% of it).
 	java := fmt.Sprintf("-XX:MaxRAM=%d -XX:MaxRAMPercentage=60", a.mem())

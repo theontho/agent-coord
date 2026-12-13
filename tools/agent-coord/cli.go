@@ -96,7 +96,9 @@ QUOTA
   agent-coord hold --label watch:NAME --pid PID --owner-pid PID --expect D
       Register a watcher without a compute lease. D is a hard expiry.
   agent-coord poll ID [--json]   Track a lease across process restarts.
-  agent-coord release ID
+  agent-coord release ID [--force]
+      End a lease or queued request. Another agent's needs --force (they
+      are told, and its locks cool as after a crash).
   agent-coord demote ID [--headroom N]
       Turn a running --exclusive lease into a --headroom lease (default 2
       cores kept unclaimed) so other work can start beside it. Happens by
@@ -140,16 +142,25 @@ QUOTA
                 measures how far the disk's free space drops while the lease
                 runs and learns it per label.
   --lock NAME   Hold named resource NAME (windows-vm, gpu, nas-io, ...) for
-                the lease; waits while anyone else holds it. Repeatable.
+                the lease; waits while anyone else holds it. Repeatable. CMD
+                sees AGENT_COORD_LOCK_GEN=gpu:42,vm:7, each lock's generation.
 
 RESOURCES
   agent-coord phase [ID] (--exclusive-lock NAME | --release NAME)
       Acquire or release an exclusive lock on a running lease. Without ID,
       use the enclosing run. Acquisition fails if the lock or capacity is busy.
-  agent-coord lock NAME --reason TEXT [--pid PID] [--ttl D]
+  agent-coord lock NAME --reason TEXT [--pid PID] [--ttl D] [--json]
       Own NAME (a VM, the GPU, the NAS link ...) until unlock, PID exits or
-      D passes. Fails if someone else holds it.
-  agent-coord unlock NAME [--force]
+      D passes. Fails if someone else holds it. Prints the lock's generation
+      (fencing token): every grant of NAME gets a higher one, never reused.
+      After an unclean loss (holder died, TTL lapsed, forced) NAME cools for
+      lock_delay seconds (default 15) before anyone may take it.
+  agent-coord lock NAME --extend --ttl D [--gen N]
+      Push your lock's expiry to D from now, keeping its generation.
+  agent-coord unlock NAME [--gen N] [--force]
+      --gen N frees NAME only if it is still generation N (also with
+      --force): a lock you lost (TTL, crash, force) is never your successor's
+      to free. Forcing another agent's lock tells it, and NAME cools.
   agent-coord ports [--count N] [--json]
       Print the first port of this worktree's (agent's) block of N (default
       20) ports from the pool ([ports] range = "20000-29999", block = 20 in
@@ -366,6 +377,8 @@ type Args struct {
 	Wait                   *float64
 	Name, Reason           string
 	TTL                    *float64
+	Gen                    *int
+	Extend                 bool
 	ServiceAction          string
 }
 
@@ -585,9 +598,14 @@ func optionsFor(action string) ([]option, []string) {
 		opts = append(opts,
 			strOpt("--reason", func(a *Args) *string { return &a.Reason }),
 			ptrOpt("--pid", parseIntArg, func(a *Args) **int { return &a.PID }),
-			ptrOpt("--ttl", parseDuration, func(a *Args) **float64 { return &a.TTL }))
-		required = append(required, "--reason")
+			ptrOpt("--ttl", parseDuration, func(a *Args) **float64 { return &a.TTL }),
+			flagOpt("--extend", func(a *Args) *bool { return &a.Extend }),
+			ptrOpt("--gen", parseIntArg, func(a *Args) **int { return &a.Gen }),
+			flagOpt("--json", func(a *Args) *bool { return &a.JSON }))
 	case "unlock":
+		opts = append(opts, flagOpt("--force", func(a *Args) *bool { return &a.Force }),
+			ptrOpt("--gen", parseIntArg, func(a *Args) **int { return &a.Gen }))
+	case "release":
 		opts = append(opts, flagOpt("--force", func(a *Args) *bool { return &a.Force }))
 	}
 	return opts, required
@@ -724,6 +742,17 @@ func parseArgs(argv []string) (*Args, error) {
 	for _, name := range required {
 		if !seen[name] {
 			missing = append([]string{name}, missing...)
+		}
+	}
+	if a.Action == "lock" {
+		if a.Extend && !seen["--ttl"] {
+			missing = append(missing, "--ttl")
+		}
+		if !a.Extend && !seen["--reason"] {
+			missing = append([]string{"--reason"}, missing...)
+		}
+		if !a.Extend && a.Gen != nil {
+			return nil, &usageError{prog, "argument --gen: only with --extend (each lock gets a new generation)"}
 		}
 	}
 	if a.Action == "phase" {
@@ -888,7 +917,10 @@ func dispatch(a *Args) error {
 	case "ports":
 		err = cmdPorts(a)
 	case "release":
-		_, err = request(map[string]any{"op": "release", "id": a.ID})
+		var r map[string]any
+		if r, err = request(map[string]any{"op": "release", "id": a.ID, "agent": a.Agent, "force": a.Force}); err == nil {
+			warnReply(r)
+		}
 	case "demote":
 		var r map[string]any
 		if r, err = request(map[string]any{"op": "demote", "id": a.ID, "agent": a.Agent, "headroom": a.Headroom}); err == nil {
@@ -897,7 +929,11 @@ func dispatch(a *Args) error {
 	case "lock":
 		err = cmdLock(a)
 	case "unlock":
-		_, err = request(map[string]any{"op": "unlock", "agent": a.Agent, "name": a.Name, "force": a.Force})
+		var r map[string]any
+		if r, err = request(map[string]any{"op": "unlock", "agent": a.Agent, "name": a.Name, "force": a.Force,
+			"gen": nilOr(a.Gen)}); err == nil {
+			warnReply(r)
+		}
 	case "service":
 		code, err = cmdService(a.ServiceAction)
 	}
@@ -1039,6 +1075,7 @@ func cmdPhase(a *Args) error {
 	if err != nil {
 		return err
 	}
+	warnReply(reply)
 	out("%s", str(reply["id"]))
 	return nil
 }
@@ -1161,10 +1198,15 @@ func cmdInbox(a *Args) error {
 	}
 	deadline := time.Now().Add(time.Duration(wait * float64(time.Second)))
 	var messages []any
+	warned := false
 	for {
 		reply, err := request(map[string]any{"op": "inbox", "agent": a.Agent, "cwd": cwd(), "all": a.All})
 		if err != nil {
 			return err
+		}
+		if !warned {
+			warnReply(reply)
+			warned = true
 		}
 		messages, _ = reply["messages"].([]any)
 		if len(messages) > 0 || !time.Now().Before(deadline) {
@@ -1201,9 +1243,34 @@ func cmdLock(a *Args) error {
 	if a.PID != nil {
 		pid = *a.PID
 	}
-	_, err := request(map[string]any{"op": "lock", "agent": a.Agent, "cwd": cwd(), "name": a.Name,
-		"reason": a.Reason, "pid": pid, "ttl": nilOr(a.TTL)})
-	return err
+	req := map[string]any{"op": "lock", "agent": a.Agent, "cwd": cwd(), "name": a.Name,
+		"reason": a.Reason, "pid": pid, "ttl": nilOr(a.TTL)}
+	if a.Extend {
+		req["extend"], req["gen"] = true, nilOr(a.Gen)
+	}
+	r, err := request(req)
+	if err != nil {
+		return err
+	}
+	if a.Extend && !truthy(r["extended"]) {
+		// A service from before --extend took it as a new lock.
+		return fail("agent-coord: this service cannot extend locks (restart it to update); %s was locked again", a.Name)
+	}
+	warnReply(r)
+	if a.JSON {
+		data, _ := marshal(r)
+		out("%s", strings.TrimSpace(string(data)))
+	} else if truthy(r["gen"]) {
+		out("%s generation %s", a.Name, gv(r["gen"]))
+	}
+	return nil
+}
+
+// warnReply shows a reply's warning, if any, on stderr.
+func warnReply(r map[string]any) {
+	if w := str(r["warning"]); w != "" {
+		errln("agent-coord: %s", w)
+	}
 }
 
 func cmdStatus(a *Args) error {
@@ -1277,7 +1344,15 @@ func cmdStatus(a *Args) error {
 			flag += " PRIORITY " + str(x["priority"])
 		}
 		if truthy(x["locks"]) {
-			flag += " locks " + strings.Join(strList(x["locks"]), ",")
+			names := strList(x["locks"])
+			if gens, ok := x["lock_gens"].(map[string]any); ok {
+				for i, name := range names {
+					if gen := gens[name]; truthy(gen) {
+						names[i] += "#" + gv(gen)
+					}
+				}
+			}
+			flag += " locks " + strings.Join(names, ",")
 		}
 		if disk, ok := x["disk"].(map[string]any); ok && len(disk) > 0 {
 			var parts []string
@@ -1398,7 +1473,18 @@ func cmdStatus(a *Args) error {
 			if truthy(lock["expires"]) {
 				until = fmt.Sprintf(", expires in %.0f min", (fv(lock["expires"])-now)/60)
 			}
-			out("  lock   %-22s %5.0f min  %s: %s%s", name, since, str(lock["agent"]), str(lock["reason"]), until)
+			gen := ""
+			if truthy(lock["gen"]) {
+				gen = "#" + gv(lock["gen"])
+			}
+			out("  lock   %-22s %5.0f min  %s: %s%s", name+gen, since, str(lock["agent"]), str(lock["reason"]), until)
+		}
+	}
+	if cooling, ok := s["cooling"].(map[string]any); ok {
+		for _, name := range sortedKeys(cooling) {
+			cool, _ := cooling[name].(map[string]any)
+			out("  lock   %-22s cooling %.0f s more (%s %.0f s ago)", name, math.Ceil(fv(cool["until"])-now),
+				str(cool["why"]), now-fv(cool["since"]))
 		}
 	}
 	if disks, ok := s["disks"].(map[string]any); ok {

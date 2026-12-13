@@ -915,6 +915,7 @@ func (c *Coordinator) prune() bool {
 			if managed && x.MissingSince == nil && !c.holderAlive(x.PID, x.PIDStart) {
 				for _, name := range sortedKeys(x.PhaseLocks) {
 					c.phaseRelease(x, name)
+					c.cool(name, "holder died")
 				}
 				x.MissingSince = ptr(now)
 				c.log("restarting", x, nil)
@@ -934,6 +935,11 @@ func (c *Coordinator) prune() bool {
 				if tracked {
 					why = "registration inactive"
 				}
+				if key == "leases" {
+					for _, name := range x.Locks {
+						c.cool(name, "holder died")
+					}
+				}
 				c.logEnd(x, key == "leases", map[string]any{"why": why})
 			}
 		}
@@ -945,11 +951,19 @@ func (c *Coordinator) prune() bool {
 	}
 	for _, name := range sortedKeys(c.State.Locks) {
 		lock := c.State.Locks[name]
-		if (lock.PID != nil && *lock.PID != 0 && !c.holderAlive(*lock.PID, lock.PIDStart)) ||
-			(lock.Expires != nil && *lock.Expires != 0 && *lock.Expires < now) {
+		died := lock.PID != nil && *lock.PID != 0 && !c.holderAlive(*lock.PID, lock.PIDStart)
+		if died || (lock.Expires != nil && *lock.Expires != 0 && *lock.Expires < now) {
 			delete(c.State.Locks, name)
+			if died {
+				c.cool(name, "holder died")
+			} else {
+				c.cool(name, "TTL lapsed")
+			}
 			changed = true
 		}
+	}
+	if c.pruneCooling(now) {
+		changed = true
 	}
 	if now-c.staleAt >= StaleEvery {
 		c.staleAt = now
@@ -1175,8 +1189,18 @@ func quoteText(s string) string {
 	return b.String()
 }
 
-// lockHolder says who holds named resource name (a lock, or another lease's --lock).
+// lockHolder says who holds named resource name (a lock, or another
+// lease's --lock), or that it is cooling after an unclean loss: "" when it
+// is free.
 func (c *Coordinator) lockHolder(name, leaseID string) string {
+	if holder := c.lockOwner(name, leaseID); holder != "" {
+		return holder
+	}
+	return c.cooling(name)
+}
+
+// lockOwner says who holds named resource name ("" if nobody).
+func (c *Coordinator) lockOwner(name, leaseID string) string {
 	if lock, ok := c.State.Locks[name]; ok {
 		return fmt.Sprintf("%s (%s)", lock.Agent, lock.Reason)
 	}

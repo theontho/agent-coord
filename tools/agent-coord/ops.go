@@ -48,7 +48,8 @@ func (c *Coordinator) Handle(req map[string]any) (out reply) {
 	if !ok {
 		return errorReply("unknown op %s", quoteText(op))
 	}
-	if op == "poll" || op == "status" || op == "phase" {
+	if op == "poll" || op == "status" || op == "phase" || op == "lock" || op == "unlock" {
+		// Lock ops act on what still holds: a lapsed TTL or dead holder first.
 		c.prune()
 	}
 	out = handler(req, agent)
@@ -281,6 +282,7 @@ func (c *Coordinator) opAcquire(req map[string]any, agent string) reply {
 		c.log("requested", lease, map[string]any{"held": true})
 		lease.Granted = ptr(c.now())
 		lease.Running = true
+		c.grantLocks(lease)
 		if lease.PID <= 0 {
 			lease.MissingSince = ptr(*lease.Granted)
 		}
@@ -415,6 +417,9 @@ func (c *Coordinator) ticket(id string) reply {
 		if x.Slice != "" {
 			out["slice"] = x.Slice
 		}
+		if len(x.LockGens) > 0 {
+			out["lock_gens"] = x.LockGens
+		}
 		return out
 	}
 	for position, x := range c.State.Queue {
@@ -458,6 +463,7 @@ func (c *Coordinator) phaseRelease(x *Lease, name string) {
 	delete(x.PhaseLocks, name)
 	if !had {
 		x.Locks = remove(x.Locks, name)
+		delete(x.LockGens, name)
 	}
 	delete(x.ExclusiveWarnings, "idle:"+name)
 	if len(x.ExclusiveLocks) == 0 {
@@ -507,8 +513,8 @@ func (c *Coordinator) opPhase(req map[string]any, agent string) reply {
 	if contains(lease.ExclusiveLocks, name) {
 		return errorReply("%s is already exclusive for the entire lease", name)
 	}
-	if holder := c.lockHolder(name, lease.ID); holder != "" {
-		return errorReply("%s is held by %s", name, holder)
+	if busy := c.lockBusy(name, lease.ID); busy != "" {
+		return errorReply("%s", busy)
 	}
 	hadLock := contains(lease.Locks, name)
 	if !hadLock {
@@ -531,18 +537,47 @@ func (c *Coordinator) opPhase(req map[string]any, agent string) reply {
 		lease.PhaseLocks = map[string]bool{}
 	}
 	lease.PhaseLocks[name] = hadLock
+	c.grantLocks(lease)
 	c.usageRecord(lease, name).Since = c.now()
 	c.log("exclusive-started", lease, map[string]any{"resource": name})
-	return reply{"id": lease.ID, "locked": name}
+	return reply{"id": lease.ID, "locked": name, "gen": lease.LockGens[name]}
 }
 
-func (c *Coordinator) opRelease(req map[string]any, _ string) reply {
+// opRelease ends a lease or queued request. Its owner (by name, or its
+// own run client by PID) releases it cleanly; anyone else needs --force,
+// which tells the owner and lets its locks cool. A request without a name
+// (clients before 2026-12) is taken as the owner's: older run clients
+// release their own leases that way.
+func (c *Coordinator) opRelease(req map[string]any, agent string) reply {
 	id := getStr(req, "id", "None")
 	extra := map[string]any{}
 	for _, k := range []string{"code", "why", "signal"} {
 		if v, ok := req[k]; ok && v != nil {
 			extra[k] = v
 		}
+	}
+	var target *Lease
+	for _, x := range append(append([]*Lease{}, c.State.Leases...), c.State.Queue...) {
+		if x.ID == id {
+			target = x
+		}
+	}
+	if target == nil {
+		return errorReply("no lease %s", id)
+	}
+	pid, _ := num(req["pid"])
+	owner := !truthy(req["agent"]) || agent == target.Agent || (target.PID > 0 && int(pid) == target.PID)
+	if !owner {
+		if !truthy(req["force"]) {
+			return errorReply("%s is %s's lease (%s); --force to release it (they are told)", id, target.Agent, target.Label)
+		}
+		extra["why"] = "released by " + agent
+		if c.heldLease(id) != nil {
+			for _, name := range target.Locks {
+				c.cool(name, "force-released")
+			}
+		}
+		c.post(agent, target.Agent, fmt.Sprintf("I force-released your lease %s (%s).", id, target.Label))
 	}
 	found := false
 	out := reply{"released": true}
@@ -663,20 +698,26 @@ func (c *Coordinator) opCheck(req map[string]any, agent string) reply {
 	return out
 }
 
+// opLock takes a named lock, or (extend) pushes the TTL of one the caller
+// holds. Each grant, including the same agent locking again, gets the
+// name's next generation.
 func (c *Coordinator) opLock(req map[string]any, agent string) reply {
 	name := strings.TrimSpace(getStr(req, "name", ""))
 	if name == "" {
 		return errorReply("lock needs a name")
 	}
+	if truthy(req["extend"]) {
+		return c.extendLock(req, agent, name)
+	}
 	lock, held := c.State.Locks[name]
 	if held && lock.Agent != agent {
-		return errorReply("%s is held by %s", name, c.lockHolder(name, ""))
+		return errorReply("%s is held by %s", name, c.lockOwner(name, ""))
 	}
-	if holder := c.lockHolder(name, ""); holder != "" && !held {
-		return errorReply("%s is held by %s", name, holder)
+	if busy := c.lockBusy(name, ""); busy != "" && !held {
+		return errorReply("%s", busy)
 	}
 	now := c.now()
-	entry := &Lock{Agent: agent, Reason: getStr(req, "reason", ""), Since: now}
+	entry := &Lock{Agent: agent, Reason: getStr(req, "reason", ""), Since: now, Gen: c.nextGen(name)}
 	if truthy(req["pid"]) {
 		entry.PID = ptr(int(getFloat(req, "pid", 0)))
 		entry.PIDStart = c.pidStart(*entry.PID)
@@ -685,23 +726,32 @@ func (c *Coordinator) opLock(req map[string]any, agent string) reply {
 		entry.Expires = ptr(now + getFloat(req, "ttl", 0))
 	}
 	c.State.Locks[name] = entry
-	return reply{"locked": name}
+	return reply{"locked": name, "gen": entry.Gen}
 }
 
+// opUnlock frees a lock. With gen it frees only that generation (even
+// with force): a holder that lost the lock cannot free its successor's.
+// Forcing another agent's lock tells it and lets the lock cool.
 func (c *Coordinator) opUnlock(req map[string]any, agent string) reply {
 	name := getStr(req, "name", "")
+	gen, hasGen := reqGen(req)
 	lock, ok := c.State.Locks[name]
 	if !ok {
 		return errorReply("%s isn't locked", name)
+	}
+	if hasGen && gen != lock.Gen {
+		return staleGen(name, gen, lock)
 	}
 	if lock.Agent != agent && !truthy(req["force"]) {
 		return errorReply("%s is held by %s; --force to take it", name, lock.Agent)
 	}
 	delete(c.State.Locks, name)
+	out := reply{"unlocked": name, "gen": lock.Gen}
 	if lock.Agent != agent {
 		c.post(agent, lock.Agent, fmt.Sprintf("I force-unlocked %s (%s).", name, lock.Reason))
+		c.cool(name, "force-unlocked")
 	}
-	return reply{"unlocked": name}
+	return out
 }
 
 func (c *Coordinator) opSend(req map[string]any, agent string) reply {
@@ -827,6 +877,7 @@ func (c *Coordinator) opStatus(_ map[string]any, _ string) reply {
 		"vms":            c.vmsUnleased(),
 		"load":           load,
 		"locks":          c.State.Locks,
+		"cooling":        c.activeCooling(),
 		"watchers":       c.State.Watchers,
 		"disks":          disks,
 		"unleased_cores": round(c.unleased(), 1),
