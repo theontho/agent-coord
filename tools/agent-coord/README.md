@@ -624,6 +624,19 @@ Whole-machine `--exclusive` stops every other job, so it is kept short:
     Backfill candidates are tried in line order; `backfill_shortest_first =
     true` in the config tries the shortest expected runs first (SJBF; off by
     default because it changes which waiting job gets free capacity first).
+    **Reservation depth** (`reservation_depth`, default 1, Flux's "hybrid"
+    policy): a capacity backfill must also spare the projected starts of the
+    first K waiting requests ahead of it, checked against each prefix of them
+    in line (the first two together, the first three, ...) as for ship
+    requests; 1 is plain EASY, where only the head is protected and later
+    requests can slip. The 1-core tiny pass is unaffected. Projections look
+    at most `backfill_window` ahead (default 24 h): a holder predicted to end
+    later is not planned for, so a head that could only start after it has
+    no projected start (and only tiny jobs pass it). `backfill_resolution`
+    (seconds, default 0 = exact) rounds projected times up to buckets
+    (Slurm's `bf_resolution`, 60 s there) so plans do not churn. One
+    admission pass with 200 waiting requests and 20 holders takes about 5 ms
+    (`go test -bench AdmitPass -run X`).
     `check --label TEXT` uses the same learned estimate as `run`;
     `check --expect 10m` overrides it. Estimates start when granted; for `hold`,
     supply the expected remaining time.
@@ -676,8 +689,8 @@ Whole-machine `--exclusive` stops every other job, so it is kept short:
   measured memory admission can only make starts earlier. It is unknown
   (`null`, with `expected_note`) for a request that would not fit even if
   every lease ended (a lock held without expiry, memory or disk held
-  outside leases, a stuck request) or that would start more than 24 hours
-  ahead.
+  outside leases, a stuck request) or that would start more than
+  `backfill_window` (24 hours) ahead.
 
   **Why is it waiting?** `agent-coord why ID` (a waiting request) and
   `agent-coord check ... --explain` (a probe) evaluate every rule on its
@@ -906,6 +919,9 @@ grow_margin = 1          # 0..64 cores kept free beyond a project's share when g
 lease_cpu_weight = 20    # 1..10000: CPUWeight of leases.slice (Linux); agent CLIs have 100
 lock_delay = 15          # 0..60 s a lock cools after an unclean loss (0: never)
 backfill_shortest_first = false  # true: try backfill candidates shortest expected run first
+reservation_depth = 1    # 1..64 waiting requests whose projected starts backfill may not delay
+backfill_window = 86400  # 600..604800 s that projections and expected starts look ahead
+backfill_resolution = 0  # 0..3600 s buckets projected times are rounded up to (0: exact)
 
 [projects.some-repo]
 weight = 2               # > 0, <= 1000

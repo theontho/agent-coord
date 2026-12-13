@@ -4,6 +4,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -281,4 +282,137 @@ func TestCheckHostsRanksWaitingHostsByExpectedStart(t *testing.T) {
 		order = append(order, strings.Fields(l)[0]+" "+strings.Fields(l)[1])
 	}
 	assertEq(t, strings.Join(order, ","), "soon ~2m,later ~2h00m,old no")
+}
+
+// Reservation depth, planning window and resolution (#6).
+
+func TestReservationDepthProtectsTheSecondRequest(t *testing.T) {
+	for _, depth := range []float64{1, 3} {
+		f := newFixture(t)
+		f.c.config.ReservationDepth = depth
+		f.clock.freeze(100000)
+		f.ask(6, m("agent", "h", "expect", 3600.0))
+		f.setBusy(6)
+		f.clock.advance(120)
+		assertState(t, f.ask(4, m("agent", "head")), "waiting")
+		second := f.ask(4, m("agent", "second"))
+		assertState(t, second, "waiting")
+		// 2 cores free now. Beside the head (4 + 2 of 8 once h ends) it
+		// leaves room, but the head and the second request (8 together)
+		// would then have to wait for it.
+		c := f.ask(2, m("agent", "candidate", "expect", 7200.0))
+		if depth == 1 {
+			assertState(t, c, "granted")
+			continue
+		}
+		assertState(t, c, "waiting")
+		assertContains(t, f.lease(c).BackfillReason, "+"+second["id"].(string)+" projected start (reservation depth 3)")
+	}
+}
+
+func TestBackfillWindowBoundsProjections(t *testing.T) {
+	f := newFixture(t)
+	f.c.config.BackfillWindow = 3600
+	f.clock.freeze(100000)
+	f.ask(6, m("agent", "h", "expect", 7200.0)) // ends past the window
+	f.setBusy(6)
+	f.clock.advance(120)
+	head := f.ask(4, m("agent", "head"))
+	assertState(t, head, "waiting")
+	if f.lease(head).ProjectedStart != nil {
+		t.Fatalf("projected start %v past the window", *f.lease(head).ProjectedStart)
+	}
+	p := f.c.Handle(map[string]any{"op": "poll", "id": head["id"]})
+	if p["expected_start"] != nil {
+		t.Fatalf("expected start past the window: %v", p)
+	}
+	assertContains(t, p["expected_note"], "planning window")
+	// Inside the window both are known.
+	f.c.config.BackfillWindow = 86400
+	f.c.admit()
+	assertEq(t, *f.lease(head).ProjectedStart, 107200.0)
+}
+
+func TestBackfillResolutionRoundsProjectedTimesUp(t *testing.T) {
+	f := newFixture(t)
+	f.c.config.BackfillResolution = 60
+	f.clock.freeze(100000)
+	f.ask(6, m("agent", "h", "expect", 1000.0))
+	f.setBusy(6)
+	f.clock.advance(120)
+	head := f.ask(4, m("agent", "head", "expect", 100.0))
+	behind := f.ask(8, m("agent", "behind"))
+	assertEq(t, *f.lease(head).ProjectedStart, 101040.0) // 101000 rounded up
+	p := f.c.Handle(map[string]any{"op": "poll", "id": behind["id"]})
+	assertEq(t, expectedStart(t, p), 101160.0) // 101040 + 100, rounded up
+}
+
+func TestSchedulingConfigKeys(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	text := "reservation_depth = 4\nbackfill_window = 7200\nbackfill_resolution = 60\n"
+	if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	config := loadConfig(path)
+	assertEq(t, len(config.Errors), 0, config.Errors)
+	assertEq(t, config.ReservationDepth, 4.0)
+	assertEq(t, config.BackfillWindow, 7200.0)
+	assertEq(t, config.BackfillResolution, 60.0)
+	defaults := DefaultElasticConfig()
+	assertEq(t, defaults.ReservationDepth, 1.0)
+	assertEq(t, defaults.BackfillWindow, 86400.0)
+	assertEq(t, defaults.BackfillResolution, 0.0)
+	if err := os.WriteFile(path, []byte("reservation_depth = 0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	assertEq(t, loadConfig(path).ReservationDepth, 1.0)
+}
+
+// benchLine is a coordinator with holders running (3 cores each on 64) and
+// queued requests waiting behind a blocked head, half of which could pass
+// it if the rules allowed.
+func benchLine(b *testing.B, holders, queued int, depth float64) *Coordinator {
+	b.Helper()
+	dir := b.TempDir()
+	f := &fixture{dir: dir, state: filepath.Join(dir, "state.json"), available: 64 * GiB, clock: &clock{}}
+	f.c = f.make(Options{})
+	f.c.config.ReservationDepth = depth
+	f.clock.freeze(100000)
+	f.c.capacity = func() (float64, int64) { return 64, 256 * GiB }
+	for i := 0; i < holders; i++ {
+		f.ask(3, m("agent", "h", "label", "hold job", "expect", float64(600+60*i)))
+	}
+	f.setBusy(float64(3 * holders))
+	f.clock.advance(120)
+	f.ask(64, m("agent", "head", "label", "head job"))
+	for i := 1; i < queued; i++ {
+		f.ask(float64(4+i%2*4), m("agent", "q", "label", "queued job", "expect", 3600.0))
+	}
+	return f.c
+}
+
+// BenchmarkAdmitPass is one admission pass (go test -bench AdmitPass -run X).
+func BenchmarkAdmitPass(b *testing.B) {
+	for _, depth := range []float64{1, 8} {
+		for _, queued := range []int{10, 50, 200} {
+			b.Run(fmt.Sprintf("holders=20/queued=%d/depth=%g", queued, depth), func(b *testing.B) {
+				c := benchLine(b, 20, queued, depth)
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					c.mu.Lock()
+					c.admit()
+					c.mu.Unlock()
+				}
+			})
+		}
+	}
+}
+
+// BenchmarkPlanLine is the expected starts of a whole line (status).
+func BenchmarkPlanLine(b *testing.B) {
+	c := benchLine(b, 20, 200, 1)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		c.planLine(c.State.Queue)
+	}
 }

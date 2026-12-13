@@ -34,7 +34,15 @@ type ElasticConfig struct {
 
 	// Scheduling (schedule.go). BackfillShortestFirst (0 or 1): try backfill
 	// candidates shortest predicted run first (SJBF) instead of in line order.
+	// ReservationDepth: backfill may delay none of the first this many
+	// waiting requests' projected starts (1: the head only, EASY).
+	// BackfillWindow: projections and expected starts look this many seconds
+	// ahead at most. BackfillResolution: projected times are rounded up to
+	// this many seconds (0: exact).
 	BackfillShortestFirst float64
+	ReservationDepth      float64
+	BackfillWindow        float64
+	BackfillResolution    float64
 
 	Projects map[string]float64 // [projects.NAME] weight
 	Ports    PortConfig         // [ports] (ports.go); zero: the defaults
@@ -55,7 +63,8 @@ type ResourceConfig struct {
 func DefaultElasticConfig() *ElasticConfig {
 	return &ElasticConfig{DefaultWeight: 1, ResizeInterval: 60, IdleFraction: 0.5, IdleAfter: 120,
 		IdleTargetUse: 0.7, GrowDemand: 0.75, GrowMargin: 1, LeaseCPUWeight: 20,
-		Projects: map[string]float64{}, LockDelay: DefaultLockDelay, Resources: map[string]*ResourceConfig{}}
+		Projects: map[string]float64{}, LockDelay: DefaultLockDelay, Resources: map[string]*ResourceConfig{},
+		ReservationDepth: 1, BackfillWindow: 86400}
 }
 
 // configSetting is one setting's allowed range (low exclusive when openLow).
@@ -82,6 +91,9 @@ var configSettings = map[string]configSetting{
 // scheduleSettings are the line's settings (schedule.go), read like the others.
 var scheduleSettings = map[string]configSetting{
 	"backfill_shortest_first": {0, 1, false, func(c *ElasticConfig) *float64 { return &c.BackfillShortestFirst }},
+	"reservation_depth":       {1, 64, false, func(c *ElasticConfig) *float64 { return &c.ReservationDepth }},
+	"backfill_window":         {600, 7 * 86400, false, func(c *ElasticConfig) *float64 { return &c.BackfillWindow }},
+	"backfill_resolution":     {0, 3600, false, func(c *ElasticConfig) *float64 { return &c.BackfillResolution }},
 }
 
 func init() {

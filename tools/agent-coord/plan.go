@@ -86,7 +86,7 @@ func (c *Coordinator) newPlanner() *planner {
 		lockedForever: map[string]bool{}, lastSource: "now", window: c.planWindow(),
 		diskFreeByMount: map[string]int64{}, diskFreeMeasured: map[string]bool{}}
 	for _, x := range c.State.Leases {
-		end := c.holderEnd(x, now)
+		end := c.bucket(c.holderEnd(x, now))
 		_, source := c.holderPrediction(x)
 		if x.Corrections > 0 {
 			source = "corrected"
@@ -251,7 +251,7 @@ func (p *planner) place(req *Lease, pinned *float64) Planned {
 	}
 	start = p.at
 	expect := expectOf(req)
-	p.add(&planJob{end: start + expect, cores: p.c.cpuNeed(req), mem: p.c.memClaim(req), headroom: req.Headroom,
+	p.add(&planJob{end: p.c.bucket(start + expect), cores: p.c.cpuNeed(req), mem: p.c.memClaim(req), headroom: req.Headroom,
 		exclusive: req.Exclusive, lease: true, locks: req.Locks, disk: req.Disk, source: req.ExpectSource})
 	return Planned{Start: start, Known: true, Source: source}
 }
@@ -278,8 +278,17 @@ func (c *Coordinator) planLine(queue []*Lease) map[*Lease]Planned {
 	return out
 }
 
-// planWindow is how far ahead starts are planned (0: no bound).
-func (c *Coordinator) planWindow() float64 { return PlanWindow }
+// planWindow is how far ahead starts are planned (backfill_window).
+func (c *Coordinator) planWindow() float64 { return c.config.BackfillWindow }
+
+// bucket rounds a projected time up to backfill_resolution, so plans do not
+// churn by seconds (Slurm's bf_resolution).
+func (c *Coordinator) bucket(t float64) float64 {
+	if r := c.config.BackfillResolution; r > 0 {
+		return math.Ceil(t/r) * r
+	}
+	return t
+}
 
 // expected is the reply fields for a planned start.
 func expectedFields(p Planned, now float64) map[string]any {

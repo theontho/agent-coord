@@ -474,8 +474,12 @@ func (c *Coordinator) projection(head *Lease) (*float64, []*Lease) {
 	}
 	ends := []end{}
 	times := map[float64]bool{}
+	window := c.planWindow()
 	for _, x := range c.State.Leases {
-		at := c.holderEnd(x, now)
+		at := c.bucket(c.holderEnd(x, now))
+		if at > now+window {
+			continue // past backfill_window: not planned for
+		}
 		ends = append(ends, end{at, x})
 		times[at] = true
 	}
@@ -718,11 +722,61 @@ func (c *Coordinator) mayPass(req *Lease) bool {
 		return hold("overrun delays " + head.ID)
 	}
 	allowed, reason := c.easy(req, head)
+	if allowed {
+		if spared, why := c.sparesDepth(req, ahead); !spared {
+			allowed, reason = false, why
+		}
+	}
 	req.BackfillReason = reason
 	if allowed {
 		req.BackfillHead = head.ID
 	}
 	return allowed
+}
+
+// sparesDepth says whether req, which passes the head by the EASY rule, also
+// spares the projected starts of the first reservation_depth requests waiting
+// ahead of it (Flux's "hybrid" policy): checked, as for priority requests,
+// against each prefix of them in line (the first two together, the first
+// three, ...). Exclusive requests wait for every lease anyway and are left
+// out. Depth 1 is plain EASY.
+func (c *Coordinator) sparesDepth(req *Lease, ahead []*Lease) (bool, string) {
+	depth := int(c.config.ReservationDepth)
+	waiting := []*Lease{}
+	for _, x := range ahead {
+		if !x.Exclusive && len(waiting) < depth {
+			waiting = append(waiting, x)
+		}
+	}
+	for k := 2; k <= len(waiting); k++ {
+		if allowed, why := c.easy(req, c.prefixProbe(waiting[:k])); !allowed {
+			return false, fmt.Sprintf("%s (reservation depth %d)", why, depth)
+		}
+	}
+	return true, ""
+}
+
+// prefixProbe is the requests of prefix as one request (their claims
+// together), for checking that backfill spares them all; a prefix too big
+// for the machine at once is checked as its last request alone. A copy:
+// projections pin themselves on it, and only the head's is kept.
+func (c *Coordinator) prefixProbe(prefix []*Lease) *Lease {
+	ids := []string{}
+	group := &Lease{Label: "requests ahead", Agent: prefix[0].Agent, Locks: []string{}, Disk: map[string]int64{}}
+	for _, x := range prefix {
+		ids = append(ids, x.ID)
+		group.Cores += c.cpuClaim(x)
+		group.Mem += x.Mem
+		group.Headroom = math.Max(group.Headroom, x.Headroom)
+		group.Locks = append(group.Locks, x.Locks...)
+	}
+	group.ID = strings.Join(ids, "+")
+	if c.tooBig(group) != "" {
+		group = prefix[len(prefix)-1]
+	}
+	copied := *group
+	copied.ProjectedStart, copied.ProjectedEnding = nil, nil
+	return &copied
 }
 
 func indexOf(list []*Lease, x *Lease) int {
@@ -778,24 +832,8 @@ func (c *Coordinator) sparesPriority(req *Lease, ahead []*Lease) (bool, string) 
 		if k == 1 && len(queue) > 0 && prefix[0] == queue[0] {
 			probe = prefix[0] // the line's head: its projection is pinned, as admitPass does
 		} else {
-			ids := []string{}
-			group := &Lease{Label: "priority requests", Agent: prefix[0].Agent, Locks: []string{},
-				Disk: map[string]int64{}}
-			for _, x := range prefix {
-				ids = append(ids, x.ID)
-				group.Cores += c.cpuClaim(x)
-				group.Mem += x.Mem
-				group.Headroom = math.Max(group.Headroom, x.Headroom)
-				group.Locks = append(group.Locks, x.Locks...)
-			}
-			group.ID = strings.Join(ids, "+")
-			if c.tooBig(group) != "" {
-				group = prefix[len(prefix)-1]
-			}
-			// A copy: projections pin themselves on it, and only the head's is kept.
-			copied := *group
-			copied.ProjectedStart, copied.ProjectedEnding = nil, nil
-			probe = &copied
+			probe = c.prefixProbe(prefix)
+			probe.Label = "priority requests"
 		}
 		allowed, why := c.easy(req, probe)
 		switch {
