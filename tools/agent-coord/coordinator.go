@@ -467,7 +467,8 @@ func (c *Coordinator) entry(event string, x *Lease) map[string]any {
 
 // log appends one lease event to the history (labels only, no commands or
 // environment), rotating it by size. Never fails a request.
-func (c *Coordinator) log(event string, x *Lease, extra map[string]any) {
+// log records a lease's history event and returns it.
+func (c *Coordinator) log(event string, x *Lease, extra map[string]any) map[string]any {
 	e := c.entry(event, x)
 	if event == "started" {
 		c.lastStart = c.now()
@@ -476,6 +477,7 @@ func (c *Coordinator) log(event string, x *Lease, extra map[string]any) {
 		e[k] = v
 	}
 	c.record(e)
+	return e
 }
 
 func (c *Coordinator) record(e map[string]any) {
@@ -535,9 +537,11 @@ func (c *Coordinator) appendHistory(e map[string]any) {
 	}
 }
 
-func (c *Coordinator) logEnd(x *Lease, held bool, extra map[string]any) {
+// logEnd records a lease's end and returns its "ended" event (nil when it
+// never started).
+func (c *Coordinator) logEnd(x *Lease, held bool, extra map[string]any) map[string]any {
 	now := c.now()
-	var rec map[string]any
+	var rec, ended map[string]any
 	if held {
 		c.closeExclusive(x, c.exclusiveResources(x), now)
 		granted := now
@@ -558,7 +562,7 @@ func (c *Coordinator) logEnd(x *Lease, held bool, extra map[string]any) {
 		for k, v := range extra {
 			e[k] = v
 		}
-		c.log("ended", x, e)
+		ended = c.log("ended", x, e)
 		c.noteEnd(x, extra)
 		c.returnToReservation(x)
 		if c.jobTelemetry {
@@ -576,6 +580,7 @@ func (c *Coordinator) logEnd(x *Lease, held bool, extra map[string]any) {
 	delete(c.telFoundAt, x.ID)
 	c.releaseLeasePorts(x.ID)
 	c.endTmp(x.ID, rec)
+	return ended
 }
 
 // -- per-job telemetry and temp directories
@@ -703,6 +708,9 @@ func (c *Coordinator) jobRecord(x *Lease, now, wait, run float64, extra map[stri
 	}
 	if mode := exclusiveMode(x); mode != "" {
 		rec["ex"] = mode
+	}
+	if x.Attempt > 1 {
+		rec["at"] = x.Attempt
 	}
 	rec["xp"], rec["w"] = round(x.Expect, 1), wait
 	granted := now

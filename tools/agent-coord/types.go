@@ -62,6 +62,7 @@ type Lease struct {
 	Nudged          bool               `json:"nudged,omitempty"`
 	StuckTold       bool               `json:"stuck_told,omitempty"`
 	SizeTold        bool               `json:"size_told,omitempty"`  // told it would start at its label's peak
+	Attempt         int                `json:"attempt,omitempty"`    // run --oom-retry: 2 for the first retry
 	BlockTold       bool               `json:"block_told,omitempty"` // an --exclusive holder: told it blocks the line
 	Demoted         string             `json:"demoted,omitempty"`    // was --exclusive: why it no longer is
 	IOHint          bool               `json:"io_hint,omitempty"`

@@ -26,7 +26,7 @@ QUOTA
   agent-coord run [--io] [--cores N|MIN:MAX] [--mem SIZE] [--peak SIZE] --label TEXT [--exclusive | --exclusive-lock NAME]
                   [--headroom N] [--expect D] [--max-wait D] [--priority ship]
                   [--detach --unit NAME] [--shared-tmp] [--core-dumps] [--jobserver] [--ports N] [--idle]
-                  [--notify-on-fail AGENT|all] [--notify-signal] [--project NAME] -- CMD ...
+                  [--notify-on-fail AGENT|all] [--notify-signal] [--oom-retry[=N]] [--project NAME] -- CMD ...
       Wait in line until N cores and SIZE of RAM are free, then run CMD capped
       at them (systemd scope: CPUQuota, MemoryMax; exceeding MemoryMax kills
       CMD) at nice 19 and idle IO priority. On macOS the client samples CMD's
@@ -45,6 +45,10 @@ QUOTA
       MemoryHigh at 90% of SIZE; past SIZE the kernel kills the whole job
       (exit 137, why: oom). --idle: CPU only when the project's other leases
       leave some (CPUWeight=idle).
+      --oom-retry[=N] (for --detach; CMD must be safe to re-run): after CMD is
+      killed for memory, run it again (once, or up to N times) at the larger
+      of 1.5x --mem and the label's raised estimate; never after other
+      failures or past the lease capacity.
       --reserve holds capacity for later work (it needs --expect); a run or
       hold with --from-reservation ID then starts at once in part of that
       capacity, which goes back to the reservation when it ends.
@@ -330,6 +334,7 @@ type Args struct {
 	Count           int  // ports --count N
 	ReleasePorts    bool // ports --release
 	ListPorts       bool // ports --list
+	OOMRetry        int  // run --oom-retry[=N]: retries after a memory kill
 	Mem             *int64
 	Peak            *int64
 	Hosts           string
@@ -523,6 +528,17 @@ func optionsFor(action string) ([]option, []string) {
 				flagOpt("--core-dumps", func(a *Args) *bool { return &a.CoreDumps }),
 				flagOpt("--idle", func(a *Args) *bool { return &a.Idle }),
 				strOpt("--notify-on-fail", func(a *Args) *string { return &a.NotifyOnFail }),
+				option{name: "--oom-retry", optional: true, set: func(a *Args, v string) error {
+					a.OOMRetry = 1
+					if v != "" {
+						n, err := parseIntArg(v)
+						if err != nil || n < 0 {
+							return fmt.Errorf("invalid count: %s", v)
+						}
+						a.OOMRetry = n
+					}
+					return nil
+				}},
 				flagOpt("--notify-signal", func(a *Args) *bool { return &a.NotifySignal }),
 				flagOpt("--jobserver", func(a *Args) *bool { return &a.Jobserver }),
 				valueOpt("--ports", parsePortCount, func(a *Args) *int { return &a.Ports }),
@@ -657,7 +673,8 @@ func parseArgs(argv []string) (*Args, error) {
 				return nil, &usageError{prog, fmt.Sprintf("argument %s: ignored explicit argument '%s'", name, value)}
 			}
 		case spec.optional:
-			if !hasValue {
+			// run's first positional is its command: give run's values with =.
+			if !hasValue && a.Action != "run" {
 				if j+1 < len(rest) && !looksLikeOption(rest[j+1]) && rest[j+1] != "--" {
 					j++
 					value = rest[j]

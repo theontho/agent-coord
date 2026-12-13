@@ -173,16 +173,19 @@ func oomBump(size float64) float64 {
 	return math.Max(OOMBumpRatio*size, size+float64(OOMBumpMin))
 }
 
-// memoryKill says whether a run ended for using too much memory, and the
-// size it had reached: its --mem (the cap it was killed at) or its sampled
-// peak if larger. Memory kills are the macOS caps' "memory-cap", a cgroup
-// oom_kill on Linux, or a SIGKILL (exit 137) whose sampled peak reached
-// OOMNearCap of --mem. Windows commit-limit failures can't be told apart yet.
-func memoryKill(why string, oomKills float64, sigkill bool, peak, mem float64) (float64, bool) {
-	if mem <= 0 {
+// memoryKill says whether a failed run ended for using too much memory,
+// and the size it had reached: its --mem (the cap it was killed at) or its
+// sampled peak if larger. Memory kills are the macOS caps' "memory-cap", a
+// cgroup OOM kill on Linux (run's "oom", or an oom_kill count from the
+// scope's memory.events), or a SIGKILL (exit 137) whose sampled peak
+// reached OOMNearCap of --mem. A run that succeeded was not killed, whatever
+// its cgroup's counters say (a detached unit's count outlives a retry).
+// Windows commit-limit failures can't be told apart yet.
+func memoryKill(why string, oomKills float64, sigkill, failed bool, peak, mem float64) (float64, bool) {
+	if mem <= 0 || !failed {
 		return 0, false
 	}
-	if why == "memory-cap" || oomKills > 0 || (sigkill && peak >= OOMNearCap*mem) {
+	if why == "memory-cap" || why == "oom" || oomKills > 0 || (sigkill && peak >= OOMNearCap*mem) {
 		return math.Max(peak, mem), true
 	}
 	return 0, false
@@ -209,7 +212,9 @@ func endedMemSample(e map[string]any) (sizeSample, bool) {
 	code, _ := num(e["code"])
 	signal, _ := num(e["signal"])
 	sigkill := signal == 9 || (isInt(e["code"]) && code == 137)
-	if size, killed := memoryKill(str(e["why"]), numOr(e, "oom_kill", 0), sigkill, peak, numOr(e, "mem", 0)); killed {
+	failed := signal != 0 || code != 0 || truthy(e["why"])
+	if size, killed := memoryKill(str(e["why"]), numOr(e, "oom_kill", 0), sigkill, failed, peak,
+		numOr(e, "mem", 0)); killed {
 		return sizeSample{V: oomBump(size), T: at, Bump: true}, true
 	}
 	if endedOK(e) && isInt(e["mem_peak"]) {
