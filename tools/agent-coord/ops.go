@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"time"
 )
 
 type reply = map[string]any
@@ -815,7 +816,18 @@ func (c *Coordinator) opInbox(req map[string]any, agent string) reply {
 	return reply{"messages": mine}
 }
 
-func (c *Coordinator) opPing(_ map[string]any, _ string) reply {
+// opPing answers with the service's PID. With an agent and a pid
+// ("agent --adopt"), it also records that agent's CLI process.
+func (c *Coordinator) opPing(req map[string]any, agent string) reply {
+	if entry := c.State.Agents[agent]; entry != nil && truthy(req["agent"]) {
+		if pid, ok := num(req["pid"]); ok && pid > 0 && pid == math.Trunc(pid) {
+			cli := getStr(req, "cli", "")
+			if entry.PID != int(pid) || entry.CLI != cli {
+				entry.PID, entry.CLI = int(pid), cli
+				c.side.agentsAt = time.Time{}
+			}
+		}
+	}
 	return reply{"pid": os.Getpid()}
 }
 

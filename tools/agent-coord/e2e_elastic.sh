@@ -4,7 +4,9 @@
 # Builds agent-coord, starts a private service (its own socket, state,
 # history and config in a temporary directory; never the shared service),
 # checks that `agent-coord agent` starts a command in agents.slice (one scope
-# when nested, exit status kept), then runs an idle `run --cores 1:2` job and
+# when nested, exit status kept) and that `agent --adopt` moves a running
+# process tree there (by ancestry and by --pid, idempotently, registering the
+# agent with the service), then runs an idle `run --cores 1:2` job and
 # checks that:
 #   - the job's scope has the CPUQuota of its grant (2 cores),
 #   - the service shrinks the idle lease to its MIN: the scope's CPUQuota and
@@ -44,9 +46,10 @@ idle_after = 5
 resize_interval = 5
 EOF
 
-server_pid='' job_pid='' scope=''
+server_pid='' job_pid='' scope='' sleeper=''
 cleanup() {
   status=$?
+  [[ -z $sleeper ]] || kill "$sleeper" 2>/dev/null || true
   [[ -z $job_pid ]] || kill "$job_pid" 2>/dev/null || true
   [[ -z $scope ]] || systemctl --user stop "$scope" 2>/dev/null || true
   [[ -z $server_pid ]] || { kill "$server_pid" 2>/dev/null; wait "$server_pid" 2>/dev/null; } || true
@@ -82,6 +85,35 @@ for _ in $(seq 100); do
   sleep 0.1
 done
 [[ -S $AGENT_COORD_RUNTIME_DIR/sock ]] || die "service did not start"
+
+log "agent-coord agent --adopt: moves a running agent and its tree into agents.slice"
+# xargs stands in for an agent CLI started outside the slice. Its shell (as a
+# session-start hook would) starts a child, then adopts its nearest
+# non-wrapper ancestor, xargs, twice (the second call is a no-op).
+# shellcheck disable=SC2016 # expanded by the inner shell
+adopted=$(echo x | AGENT_COORD_AS=e2e-adopt xargs -I{} sh -c '
+  sleep 300 >/dev/null 2>&1 & child=$!
+  "$0" agent --status >&2; before=$?
+  "$0" agent --adopt --name adopted >&2 || exit 9
+  "$0" agent --adopt --name adopted >&2 || exit 9
+  "$0" agent --status >&2; after=$?
+  echo "$before $after $PPID $child"
+  sed -n "s/^0:://p" "/proc/$PPID/cgroup" "/proc/$child/cgroup" "/proc/$$/cgroup"
+  kill "$child"' "$bin")
+log "adopt: $(tr '\n' ' ' <<<"$adopted")"
+read -r before after xpid _ <<<"$(head -n1 <<<"$adopted")"
+((before == 1 && after == 0)) || die "agent --status said $before before and $after after --adopt, want 1 then 0"
+for group in $(tail -n +2 <<<"$adopted"); do
+  [[ $group == */agents.slice/agent-adopted-$xpid.scope ]] || die "adopted tree has a process in $group, not agents.slice/agent-adopted-$xpid.scope"
+done
+"$bin" agents | grep -q "e2e-adopt .*(adopted, pid $xpid)" || die "agents does not list e2e-adopt with pid $xpid: $("$bin" agents)"
+sleep 300 &
+sleeper=$!
+"$bin" agent --adopt --pid "$sleeper" --name sleeper >&2
+group=$(sed -n 's/^0:://p' "/proc/$sleeper/cgroup")
+[[ $group == */agents.slice/agent-sleeper-$sleeper.scope ]] || die "--pid $sleeper left it in $group"
+kill "$sleeper"
+sleeper=''
 
 log "running an idle elastic job (--cores 1:2)"
 # shellcheck disable=SC2016 # expanded by the job's shell
