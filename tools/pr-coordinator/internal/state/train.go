@@ -1,10 +1,12 @@
 package state
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
+	"strconv"
 )
 
 // TrainEntry is a row of train.json, the landing train's queue: a PR
@@ -87,10 +89,23 @@ type RunnerSample struct {
 }
 
 func (r RunnerSample) MarshalJSON() ([]byte, error) {
-	return Marshal([]any{r.At, r.Running, r.Waiting})
+	dst := make([]byte, 0, len(r.At)+24)
+	dst = append(dst, '[')
+	dst = appendJSONString(dst, r.At)
+	dst = append(dst, ',')
+	dst = appendJSONFloat(dst, r.Running)
+	dst = append(dst, ',')
+	dst = appendJSONFloat(dst, r.Waiting)
+	dst = append(dst, ']')
+	return dst, nil
 }
 
 func (r *RunnerSample) UnmarshalJSON(b []byte) error {
+	// Fast path for the standard [string, number, number] form.
+	if at, run, wait, ok := parseRunnerSampleFast(b); ok {
+		r.At, r.Running, r.Waiting = at, run, wait
+		return nil
+	}
 	var raw []json.RawMessage
 	if err := json.Unmarshal(b, &raw); err != nil {
 		return err
@@ -105,4 +120,49 @@ func (r *RunnerSample) UnmarshalJSON(b []byte) error {
 		return err
 	}
 	return json.Unmarshal(raw[2], &r.Waiting)
+}
+
+func parseRunnerSampleFast(b []byte) (at string, running, waiting float64, ok bool) {
+	s := bytes.TrimSpace(b)
+	if len(s) < 7 || s[0] != '[' || s[len(s)-1] != ']' {
+		return "", 0, 0, false
+	}
+	i := 1
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r') {
+		i++
+	}
+	if i >= len(s) || s[i] != '"' {
+		return "", 0, 0, false
+	}
+	i++
+	start := i
+	for i < len(s) && s[i] != '"' {
+		if s[i] == '\\' || s[i] < 0x20 {
+			return "", 0, 0, false
+		}
+		i++
+	}
+	if i >= len(s) {
+		return "", 0, 0, false
+	}
+	atBytes := s[start:i]
+	i++
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r') {
+		i++
+	}
+	if i >= len(s) || s[i] != ',' {
+		return "", 0, 0, false
+	}
+	i++
+	rest := s[i : len(s)-1]
+	comma := bytes.IndexByte(rest, ',')
+	if comma < 0 || bytes.IndexByte(rest[comma+1:], ',') >= 0 {
+		return "", 0, 0, false
+	}
+	v1, err1 := strconv.ParseFloat(string(bytes.TrimSpace(rest[:comma])), 64)
+	v2, err2 := strconv.ParseFloat(string(bytes.TrimSpace(rest[comma+1:])), 64)
+	if err1 != nil || err2 != nil {
+		return "", 0, 0, false
+	}
+	return string(atBytes), v1, v2, true
 }

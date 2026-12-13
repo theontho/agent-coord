@@ -189,7 +189,15 @@ type LogEntry struct {
 	Text string
 }
 
-func (e LogEntry) MarshalJSON() ([]byte, error) { return Marshal([2]string{e.At, e.Text}) }
+func (e LogEntry) MarshalJSON() ([]byte, error) {
+	dst := make([]byte, 0, len(e.At)+len(e.Text)+7)
+	dst = append(dst, '[')
+	dst = appendJSONString(dst, e.At)
+	dst = append(dst, ',')
+	dst = appendJSONString(dst, e.Text)
+	dst = append(dst, ']')
+	return dst, nil
+}
 
 func (e *LogEntry) UnmarshalJSON(b []byte) error {
 	var pair []string
@@ -280,15 +288,14 @@ func ReadJSON(path string, v any) error {
 // WriteJSON writes v to path as JSON indented by one space, through a
 // temporary file and rename.
 func WriteJSON(path string, v any) error {
-	raw, err := Marshal(v)
-	if err != nil {
-		return fmt.Errorf("%s: %w", path, err)
-	}
 	var b bytes.Buffer
-	if err := json.Indent(&b, raw, "", " "); err != nil {
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", " ")
+	if err := enc.Encode(v); err != nil {
 		return fmt.Errorf("%s: %w", path, err)
 	}
-	return WriteFileAtomic(path, b.Bytes())
+	return WriteFileAtomic(path, bytes.TrimSuffix(b.Bytes(), []byte("\n")))
 }
 
 // WriteFileAtomic replaces path with data through a synced temporary file

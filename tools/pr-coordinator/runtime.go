@@ -454,6 +454,26 @@ func IsoFormat(t time.Time) string {
 // write ("Z" accepted as UTC). Naive values are returned as UTC with
 // naive=true.
 func ParseISO(s string) (t time.Time, naive bool, ok bool) {
+	// Fast path for the standard GitHub Actions RFC3339 UTC timestamp:
+	// "YYYY-MM-DDTHH:MM:SSZ" (20 bytes, no whitespace or fractional seconds).
+	if len(s) == 20 && s[4] == '-' && s[7] == '-' && s[10] == 'T' && s[13] == ':' && s[16] == ':' && s[19] == 'Z' {
+		if y, ok1 := parse4Digits(s[0:4]); ok1 {
+			if mo, ok2 := parse2Digits(s[5:7]); ok2 && mo >= 1 && mo <= 12 {
+				if d, ok3 := parse2Digits(s[8:10]); ok3 && d >= 1 && d <= 31 {
+					if h, ok4 := parse2Digits(s[11:13]); ok4 && h <= 23 {
+						if mi, ok5 := parse2Digits(s[14:16]); ok5 && mi <= 59 {
+							if sec, ok6 := parse2Digits(s[17:19]); ok6 && sec <= 59 {
+								v := time.Date(y, time.Month(mo), d, h, mi, sec, 0, time.UTC)
+								if int(v.Month()) == mo && v.Day() == d {
+									return v, false, true
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
 	s = strings.TrimSpace(s)
 	if strings.HasSuffix(s, "Z") {
 		s = s[:len(s)-1] + "+00:00"
@@ -475,4 +495,21 @@ func ParseISO(s string) (t time.Time, naive bool, ok bool) {
 		}
 	}
 	return time.Time{}, false, false
+}
+
+func parse2Digits(s string) (int, bool) {
+	a, b := s[0]-'0', s[1]-'0'
+	if a > 9 || b > 9 {
+		return 0, false
+	}
+	return int(a)*10 + int(b), true
+}
+
+func parse4Digits(s string) (int, bool) {
+	hi, ok1 := parse2Digits(s[0:2])
+	lo, ok2 := parse2Digits(s[2:4])
+	if !ok1 || !ok2 {
+		return 0, false
+	}
+	return hi*100 + lo, true
 }

@@ -50,8 +50,12 @@ const formatFile = "format.json"
 func readDataFormat(data string) (version int, hasData bool, err error) {
 	raw, err := os.ReadFile(filepath.Join(data, formatFile))
 	if err == nil {
+		trimmed := bytes.TrimSpace(raw)
+		if bytes.Equal(trimmed, []byte(`{"version":1}`)) {
+			return 1, true, nil
+		}
 		var f struct{ Version int }
-		if err := json.Unmarshal(raw, &f); err != nil {
+		if err := json.Unmarshal(trimmed, &f); err != nil {
 			return 0, true, fmt.Errorf("%s: %w", filepath.Join(data, formatFile), err)
 		}
 		return f.Version, true, nil

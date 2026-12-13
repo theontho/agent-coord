@@ -458,28 +458,53 @@ func extraCommand(command string, args []string) int {
 
 // printStatus prints the project, its hold and its state and train.
 func printStatus() error {
-	s, err := loadState()
+	st, err := readRawJSONOrDefault(statePath(), `{"prs":[],"machines":[],"log":[]}`)
 	if err != nil {
 		return err
 	}
-	train, err := state.LoadTrain(filepath.Join(P.Data, "train.json"))
+	train, err := readRawJSONOrDefault(filepath.Join(P.Data, "train.json"), `[]`)
 	if err != nil {
 		return err
 	}
-	raw, err := state.Marshal(struct {
-		Project string             `json:"project"`
-		Repo    string             `json:"repo"`
-		Config  string             `json:"config"`
-		Data    string             `json:"data"`
-		Hold    bool               `json:"hold"`
-		State   *state.State       `json:"state"`
-		Train   []state.TrainEntry `json:"train"`
-	}{P.Name, P.Repo, P.ConfigFile, P.Data, landingPaused(), s, nonNilSlice(train)})
+	var b bytes.Buffer
+	b.Grow(len(st) + len(train) + 256)
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", " ")
+	err = enc.Encode(struct {
+		Project string          `json:"project"`
+		Repo    string          `json:"repo"`
+		Config  string          `json:"config"`
+		Data    string          `json:"data"`
+		Hold    bool            `json:"hold"`
+		State   json.RawMessage `json:"state"`
+		Train   json.RawMessage `json:"train"`
+	}{P.Name, P.Repo, P.ConfigFile, P.Data, landingPaused(), st, train})
 	if err != nil {
 		return err
 	}
-	fmt.Fprintln(app.Stdout, indentJSON(raw))
-	return nil
+	_, err = app.Stdout.Write(b.Bytes())
+	return err
+}
+
+// readRawJSONOrDefault reads a JSON file as validated RawMessage, returning
+// fallback when the file does not exist.
+func readRawJSONOrDefault(path, fallback string) (json.RawMessage, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return json.RawMessage(fallback), nil
+		}
+		return nil, err
+	}
+	trimmed := bytes.TrimSpace(data)
+	if !json.Valid(trimmed) {
+		var v any
+		if err := json.Unmarshal(trimmed, &v); err != nil {
+			return nil, fmt.Errorf("%s: %w", path, err)
+		}
+	}
+	return json.RawMessage(trimmed), nil
 }
 
 // fail reports err (if any) as the command's failure: exit status 1.
@@ -504,22 +529,32 @@ func main() {
 	os.Exit(run(context.Background(), os.Args[1:], os.Environ(), os.Stdin, os.Stdout, os.Stderr))
 }
 
-// runMain runs the command line and returns the process exit status.
-func runMain(ctx context.Context, argv []string) (code int) {
-	var order []string
-	help := map[string]string{}
+var (
+	commandOrder []string
+	commandHelp  map[string]string
+)
+
+func init() {
+	commandOrder = make([]string, 0, len(moduleCommands)+len(localCommands)+len(stateCommands))
+	commandHelp = make(map[string]string, len(moduleCommands)+len(localCommands)+len(stateCommands))
 	for _, c := range moduleCommands {
-		order = append(order, c.name)
-		help[c.name] = c.desc
+		commandOrder = append(commandOrder, c.name)
+		commandHelp[c.name] = c.desc
 	}
 	for _, c := range localCommands {
-		order = append(order, c.name)
-		help[c.name] = c.desc
+		commandOrder = append(commandOrder, c.name)
+		commandHelp[c.name] = c.desc
 	}
 	for _, c := range stateCommands {
-		order = append(order, c)
-		help[c] = "read or update coordinator state"
+		commandOrder = append(commandOrder, c)
+		commandHelp[c] = "read or update coordinator state"
 	}
+}
+
+// runMain runs the command line and returns the process exit status.
+func runMain(ctx context.Context, argv []string) (code int) {
+	order := commandOrder
+	help := commandHelp
 	defer func() {
 		// A panic is a bug: report it with its stack rather than crash
 		// the caller (tests run commands in-process).

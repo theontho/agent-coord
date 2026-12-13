@@ -6,6 +6,7 @@ package main
 
 import (
 	"archive/zip"
+	"bufio"
 	"bytes"
 	"cmp"
 	"context"
@@ -20,6 +21,7 @@ import (
 	"io/fs"
 	"maps"
 	"math"
+	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -70,6 +72,14 @@ func (c junitCase) MarshalJSON() ([]byte, error) {
 }
 
 func (c *junitCase) UnmarshalJSON(b []byte) error {
+	if parsed, end, ok := parseOneJUnitCaseFast(b, skipWS(b, 0), nil); ok && skipWS(b, end) == len(b) {
+		*c = parsed
+		return nil
+	}
+	return unmarshalJUnitCaseSlow(b, c)
+}
+
+func unmarshalJUnitCaseSlow(b []byte, c *junitCase) error {
 	var fields []json.RawMessage
 	if err := json.Unmarshal(b, &fields); err != nil {
 		return err
@@ -83,6 +93,350 @@ func (c *junitCase) UnmarshalJSON(b []byte) error {
 		}
 	}
 	return nil
+}
+
+func skipWS(b []byte, i int) int {
+	for i < len(b) && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r') {
+		i++
+	}
+	return i
+}
+
+// scanSimpleJSONString scans a JSON string starting at b[i] == '"' that has no
+// backslash escapes or control characters.
+func scanSimpleJSONString(b []byte, i int) (raw []byte, next int, ok bool) {
+	n := len(b)
+	if i >= n || b[i] != '"' {
+		return nil, i, false
+	}
+	i++
+	start := i
+	for i < n {
+		c := b[i]
+		if c == '"' {
+			return b[start:i], i + 1, true
+		}
+		if c == '\\' || c < 0x20 {
+			return nil, start - 1, false
+		}
+		i++
+	}
+	return nil, start - 1, false
+}
+
+func internOutcome(b []byte) string {
+	switch string(b) {
+	case "pass":
+		return "pass"
+	case "fail":
+		return "fail"
+	case "skip":
+		return "skip"
+	}
+	return string(b)
+}
+
+// parseOneJUnitCaseFast parses [file, name, outcome, seconds, infra, fp]
+// directly from JSON bytes without reflection when strings have no escapes.
+func parseOneJUnitCaseFast(b []byte, i int, intern func([]byte) string) (c junitCase, next int, ok bool) {
+	n := len(b)
+	if i >= n || b[i] != '[' {
+		return c, i, false
+	}
+	i = skipWS(b, i+1)
+
+	fileB, i, ok := scanSimpleJSONString(b, i)
+	if !ok {
+		return c, i, false
+	}
+	i = skipWS(b, i)
+	if i >= n || b[i] != ',' {
+		return c, i, false
+	}
+	i = skipWS(b, i+1)
+
+	nameB, i, ok := scanSimpleJSONString(b, i)
+	if !ok {
+		return c, i, false
+	}
+	i = skipWS(b, i)
+	if i >= n || b[i] != ',' {
+		return c, i, false
+	}
+	i = skipWS(b, i+1)
+
+	outcomeB, i, ok := scanSimpleJSONString(b, i)
+	if !ok {
+		return c, i, false
+	}
+	i = skipWS(b, i)
+	if i >= n || b[i] != ',' {
+		return c, i, false
+	}
+	i = skipWS(b, i+1)
+
+	// Seconds (JSON number)
+	numStart := i
+	for i < n {
+		ch := b[i]
+		if (ch >= '0' && ch <= '9') || ch == '.' || ch == '-' || ch == '+' || ch == 'e' || ch == 'E' {
+			i++
+			continue
+		}
+		break
+	}
+	if i == numStart {
+		return c, i, false
+	}
+	sec, err := strconv.ParseFloat(string(b[numStart:i]), 64)
+	if err != nil {
+		return c, i, false
+	}
+	i = skipWS(b, i)
+	if i >= n || b[i] != ',' {
+		return c, i, false
+	}
+	i = skipWS(b, i+1)
+
+	// Infra (JSON bool)
+	var infra bool
+	if i+4 <= n && string(b[i:i+4]) == "true" {
+		infra = true
+		i += 4
+	} else if i+5 <= n && string(b[i:i+5]) == "false" {
+		i += 5
+	} else {
+		return c, i, false
+	}
+	i = skipWS(b, i)
+	if i >= n || b[i] != ',' {
+		return c, i, false
+	}
+	i = skipWS(b, i+1)
+
+	fpB, i, ok := scanSimpleJSONString(b, i)
+	if !ok {
+		return c, i, false
+	}
+	i = skipWS(b, i)
+	if i >= n || b[i] != ']' {
+		return c, i, false
+	}
+	i++
+
+	if intern != nil {
+		c.File = intern(fileB)
+		c.Name = intern(nameB)
+	} else {
+		c.File = string(fileB)
+		c.Name = string(nameB)
+	}
+	c.Outcome = internOutcome(outcomeB)
+	c.Seconds = sec
+	c.Infra = infra
+	if len(fpB) > 0 {
+		c.Fingerprint = string(fpB)
+	}
+	return c, i, true
+}
+
+// parseJUnitCasesArray parses a JSON array of junitCase tuples into *dst,
+// reusing *dst's backing array and interning repeated file/name strings.
+func parseJUnitCasesArray(raw []byte, dst *[]junitCase, intern func([]byte) string) error {
+	i := skipWS(raw, 0)
+	if i >= len(raw) || bytes.Equal(bytes.TrimSpace(raw[i:]), []byte("null")) {
+		return nil
+	}
+	if raw[i] != '[' {
+		return errors.New("expected JSON array for report tests")
+	}
+	i = skipWS(raw, i+1)
+	if i < len(raw) && raw[i] == ']' {
+		return nil
+	}
+	for {
+		if c, next, ok := parseOneJUnitCaseFast(raw, i, intern); ok {
+			*dst = append(*dst, c)
+			i = skipWS(raw, next)
+		} else {
+			// Fallback to encoding/json for escaped strings or error reporting.
+			dec := json.NewDecoder(bytes.NewReader(raw[i:]))
+			var elem json.RawMessage
+			if err := dec.Decode(&elem); err != nil {
+				return err
+			}
+			var c junitCase
+			if err := unmarshalJUnitCaseSlow(elem, &c); err != nil {
+				return err
+			}
+			if intern != nil {
+				c.File = intern([]byte(c.File))
+				c.Name = intern([]byte(c.Name))
+			}
+			*dst = append(*dst, c)
+			i = skipWS(raw, i+int(dec.InputOffset()))
+		}
+		if i >= len(raw) {
+			return io.ErrUnexpectedEOF
+		}
+		if raw[i] == ',' {
+			i = skipWS(raw, i+1)
+			continue
+		}
+		if raw[i] == ']' {
+			return nil
+		}
+		return fmt.Errorf("unexpected character %q in report tests array", raw[i])
+	}
+}
+
+// junitReportMeta holds a junitReport's metadata without its Tests slice.
+type junitReportMeta struct {
+	ID          string
+	Run         string
+	Source      string
+	Stage       string
+	Lane        string
+	SHA         string
+	ObservedSHA string
+	PR          int
+	At          string
+}
+
+// streamReportsFile streams tests_inventory_reports.json one report at a time
+// so peak memory stays bounded even for large report files.
+func streamReportsFile(path string, onReport func(meta junitReportMeta, cases []junitCase) error) (from, to string, sources []reportSource, err error) {
+	f, err := os.Open(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return "", "", nil, nil
+		}
+		return "", "", nil, err
+	}
+	defer f.Close()
+	dec := json.NewDecoder(bufio.NewReaderSize(f, 256*1024))
+	tok, err := dec.Token()
+	if err != nil {
+		return "", "", nil, fmt.Errorf("%s: %w", path, err)
+	}
+	if tok == nil {
+		return "", "", nil, nil
+	}
+	if d, ok := tok.(json.Delim); !ok || d != '{' {
+		return "", "", nil, fmt.Errorf("%s: expected JSON object", path)
+	}
+	internMap := map[string]string{}
+	intern := func(b []byte) string {
+		if s, ok := internMap[string(b)]; ok {
+			return s
+		}
+		s := string(b)
+		internMap[s] = s
+		return s
+	}
+	casesBuf := make([]junitCase, 0, 4096)
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return "", "", nil, fmt.Errorf("%s: %w", path, err)
+		}
+		key, _ := keyTok.(string)
+		switch key {
+		case "from":
+			if err := dec.Decode(&from); err != nil {
+				return "", "", nil, fmt.Errorf("%s: %w", path, err)
+			}
+		case "to":
+			if err := dec.Decode(&to); err != nil {
+				return "", "", nil, fmt.Errorf("%s: %w", path, err)
+			}
+		case "sources":
+			if err := dec.Decode(&sources); err != nil {
+				return "", "", nil, fmt.Errorf("%s: %w", path, err)
+			}
+		case "reports":
+			rtok, err := dec.Token()
+			if err != nil {
+				return "", "", nil, fmt.Errorf("%s: %w", path, err)
+			}
+			if rtok == nil {
+				continue
+			}
+			if d, ok := rtok.(json.Delim); !ok || d != '[' {
+				return "", "", nil, fmt.Errorf("%s: expected reports array", path)
+			}
+			for dec.More() {
+				otok, err := dec.Token()
+				if err != nil {
+					return "", "", nil, fmt.Errorf("%s: %w", path, err)
+				}
+				if d, ok := otok.(json.Delim); !ok || d != '{' {
+					return "", "", nil, fmt.Errorf("%s: expected report object", path)
+				}
+				var meta junitReportMeta
+				var rawTests json.RawMessage
+				for dec.More() {
+					rkTok, err := dec.Token()
+					if err != nil {
+						return "", "", nil, fmt.Errorf("%s: %w", path, err)
+					}
+					rk, _ := rkTok.(string)
+					switch rk {
+					case "id":
+						err = dec.Decode(&meta.ID)
+					case "run":
+						err = dec.Decode(&meta.Run)
+					case "source":
+						err = dec.Decode(&meta.Source)
+					case "stage":
+						err = dec.Decode(&meta.Stage)
+					case "lane":
+						err = dec.Decode(&meta.Lane)
+					case "sha":
+						err = dec.Decode(&meta.SHA)
+					case "observed_sha":
+						err = dec.Decode(&meta.ObservedSHA)
+					case "pr":
+						err = dec.Decode(&meta.PR)
+					case "at":
+						err = dec.Decode(&meta.At)
+					case "tests":
+						err = dec.Decode(&rawTests)
+					default:
+						var discard json.RawMessage
+						err = dec.Decode(&discard)
+					}
+					if err != nil {
+						return "", "", nil, fmt.Errorf("%s: %w", path, err)
+					}
+				}
+				if _, err := dec.Token(); err != nil { // closing '}'
+					return "", "", nil, fmt.Errorf("%s: %w", path, err)
+				}
+				casesBuf = casesBuf[:0]
+				if len(rawTests) > 0 {
+					if err := parseJUnitCasesArray(rawTests, &casesBuf, intern); err != nil {
+						return "", "", nil, fmt.Errorf("%s: %w", path, err)
+					}
+				}
+				if err := onReport(meta, casesBuf); err != nil {
+					return "", "", nil, err
+				}
+			}
+			if _, err := dec.Token(); err != nil { // closing ']'
+				return "", "", nil, fmt.Errorf("%s: %w", path, err)
+			}
+		default:
+			var discard json.RawMessage
+			if err := dec.Decode(&discard); err != nil {
+				return "", "", nil, fmt.Errorf("%s: %w", path, err)
+			}
+		}
+	}
+	if _, err := dec.Token(); err != nil { // closing '}'
+		return "", "", nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return from, to, sources, nil
 }
 
 // junitReport is one JUnit report: a hosted artifact or a local XML file.

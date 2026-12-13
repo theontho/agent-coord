@@ -5,6 +5,7 @@ package main
 // modules (tests_*, efficiency_*).
 
 import (
+	"bufio"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -16,6 +17,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -502,39 +504,133 @@ func collectAttempts(ctx context.Context, runs []actionsRun) ([]actionsRun, []st
 	return runs, failures, err
 }
 
-// readActivity returns the complete activity snapshot, or a partial one
-// assembled from the run list and the cached attempts.
-func readActivity() (activitySnapshot, error) {
-	var complete activitySnapshot
-	err := state.ReadJSON(testsInventoryActivity(), &complete)
+// activityMeta holds the top-level metadata of a streamed activity snapshot.
+type activityMeta struct {
+	CollectedAt string
+	Partial     bool
+	ErrorCount  int
+}
+
+// streamActivity streams the complete activity snapshot one run at a time, or
+// assembles runs in bounded parallel batches from the run list and cached
+// attempt files so peak memory stays small.
+func streamActivity(onRun func(run *actionsRun) error) (activityMeta, error) {
+	actPath := testsInventoryActivity()
+	f, err := os.Open(actPath)
+	if err == nil {
+		defer f.Close()
+		return streamActivityFile(actPath, f, onRun)
+	}
 	if !errors.Is(err, fs.ErrNotExist) {
-		return complete, err
+		return activityMeta{}, err
 	}
 	var live activitySnapshot
 	if err := state.ReadJSON(testsInventoryRunList(), &live); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return activitySnapshot{}, nil
+			return activityMeta{}, nil
 		}
-		return live, err
+		return activityMeta{}, err
 	}
-	for i := range live.Runs {
-		run := &live.Runs[i]
-		run.Attempts = map[int][]actionsJob{}
-		for attempt := 1; attempt <= run.lastAttempt(); attempt++ {
-			if attempt == run.RunAttempt && run.Conclusion == "skipped" {
+	const batchSize = 128
+	workers := min(8, max(1, runtime.GOMAXPROCS(0)))
+	for start := 0; start < len(live.Runs); start += batchSize {
+		end := min(start+batchSize, len(live.Runs))
+		batch := live.Runs[start:end]
+		if err := parallel(len(batch), workers, func(j int) error {
+			run := &batch[j]
+			last := run.lastAttempt()
+			attempts := map[int][]actionsJob{}
+			for attempt := 1; attempt <= last; attempt++ {
+				if attempt == run.RunAttempt && run.Conclusion == "skipped" {
+					continue
+				}
+				jobs, ok, err := readAttempt(run.ID, attempt)
+				if err != nil {
+					return err
+				}
+				if ok {
+					attempts[attempt] = jobs
+				}
+			}
+			run.Attempts = attempts
+			return nil
+		}); err != nil {
+			return activityMeta{}, err
+		}
+		for j := range batch {
+			if err := onRun(&batch[j]); err != nil {
+				return activityMeta{}, err
+			}
+			batch[j].Attempts = nil
+		}
+	}
+	return activityMeta{CollectedAt: live.CollectedAt, Partial: true, ErrorCount: len(live.Errors)}, nil
+}
+
+func streamActivityFile(path string, f *os.File, onRun func(run *actionsRun) error) (activityMeta, error) {
+	var meta activityMeta
+	dec := json.NewDecoder(bufio.NewReaderSize(f, 256*1024))
+	tok, err := dec.Token()
+	if err != nil {
+		return meta, fmt.Errorf("%s: %w", path, err)
+	}
+	if tok == nil {
+		return meta, nil
+	}
+	if d, ok := tok.(json.Delim); !ok || d != '{' {
+		return meta, fmt.Errorf("%s: expected JSON object", path)
+	}
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return meta, fmt.Errorf("%s: %w", path, err)
+		}
+		key, _ := keyTok.(string)
+		switch key {
+		case "collected_at":
+			if err := dec.Decode(&meta.CollectedAt); err != nil {
+				return meta, fmt.Errorf("%s: %w", path, err)
+			}
+		case "errors":
+			var errs []string
+			if err := dec.Decode(&errs); err != nil {
+				return meta, fmt.Errorf("%s: %w", path, err)
+			}
+			meta.ErrorCount = len(errs)
+		case "runs":
+			rtok, err := dec.Token()
+			if err != nil {
+				return meta, fmt.Errorf("%s: %w", path, err)
+			}
+			if rtok == nil {
 				continue
 			}
-			jobs, ok, err := readAttempt(run.ID, attempt)
-			if err != nil {
-				return live, err
+			if d, ok := rtok.(json.Delim); !ok || d != '[' {
+				return meta, fmt.Errorf("%s: expected runs array", path)
 			}
-			if ok {
-				run.Attempts[attempt] = jobs
+			for dec.More() {
+				var run actionsRun
+				if err := dec.Decode(&run); err != nil {
+					return meta, fmt.Errorf("%s: %w", path, err)
+				}
+				if err := onRun(&run); err != nil {
+					return meta, err
+				}
+			}
+			if _, err := dec.Token(); err != nil { // closing ']'
+				return meta, fmt.Errorf("%s: %w", path, err)
+			}
+		default:
+			var discard json.RawMessage
+			if err := dec.Decode(&discard); err != nil {
+				return meta, fmt.Errorf("%s: %w", path, err)
 			}
 		}
 	}
-	live.Partial = true
-	return live, nil
+	if _, err := dec.Token(); err != nil { // closing '}'
+		return meta, fmt.Errorf("%s: %w", path, err)
+	}
+	return meta, nil
 }
 
 // testsInventoryMain is the `tests` command.

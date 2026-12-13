@@ -65,3 +65,34 @@ func TestLoadAndSave(t *testing.T) {
 		t.Fatal("activity is known unless recorded otherwise")
 	}
 }
+
+func TestRunnerSampleAndLogEntryFastPaths(t *testing.T) {
+	var samples []RunnerSample
+	in := `[["2026-12-01 09:00",4,1.5],["2026-12-01 \"09:05\"",0,2]]`
+	if err := json.Unmarshal([]byte(in), &samples); err != nil {
+		t.Fatal(err)
+	}
+	if len(samples) != 2 || samples[0] != (RunnerSample{At: "2026-12-01 09:00", Running: 4, Waiting: 1.5}) ||
+		samples[1] != (RunnerSample{At: `2026-12-01 "09:05"`, Running: 0, Waiting: 2}) {
+		t.Fatalf("%+v", samples)
+	}
+	out, err := Marshal(samples)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(out) != in {
+		t.Fatalf("got %s, want %s", out, in)
+	}
+	var bad RunnerSample
+	if err := json.Unmarshal([]byte(`["only",1]`), &bad); err == nil {
+		t.Fatal("accepted 2-item runner sample")
+	}
+	entry := LogEntry{At: "2026-12-01 09:00", Text: `a < b & "c"`}
+	raw, err := Marshal(entry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) != `["2026-12-01 09:00","a < b & \"c\""]` {
+		t.Fatalf("got %s", raw)
+	}
+}
