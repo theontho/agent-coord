@@ -194,6 +194,20 @@ type State struct {
 	// SlotCooling is their slots cooling after an unclean loss.
 	LockSlots   map[string][]*Lock    `json:"lock_slots,omitempty"`
 	SlotCooling map[string][]*Cooling `json:"slot_cooling,omitempty"`
+
+	// Running leases' sampled peaks by lease ID: filled only while encoding
+	// and loading (the coordinator keeps them in its own maps).
+	Peaks map[string]*LeasePeaks `json:"peaks,omitempty"`
+}
+
+// LeasePeaks is what a running lease's samples have measured so far.
+type LeasePeaks struct {
+	Mem      int64            `json:"mem,omitempty"`       // sampled memory peak
+	MemScope int64            `json:"mem_scope,omitempty"` // run scopes' kernel memory.peak
+	Cores    float64          `json:"cores,omitempty"`     // smoothed CPU peak
+	OOMKills int64            `json:"oom_kill,omitempty"`  // its cgroups' oom_kill count
+	DiskBase map[string]int64 `json:"disk_base,omitempty"` // per mount: free when first seen
+	Disk     map[string]int64 `json:"disk,omitempty"`      // per mount: largest drop in free space
 }
 
 func newState() *State {

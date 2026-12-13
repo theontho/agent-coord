@@ -83,6 +83,13 @@ func (c *Coordinator) sampleTelemetry(mono float64, every map[string]float64) {
 				tel.Groups[group] = s // a gone group keeps its last
 			}
 		}
+		var kills int64
+		for _, gr := range tel.Groups {
+			kills += gr["oom_kill"]
+		}
+		if kills > c.oomKills[l.id] {
+			c.oomKills[l.id] = kills // kept across a restart (#41)
+		}
 		var cpu float64
 		if len(tel.Groups) > 0 {
 			var usec int64
@@ -340,6 +347,16 @@ func (c *Coordinator) samplePeaks(wall, mono float64, cpu map[string]float64,
 			delete(c.peakOwn, id)
 		}
 	}
+	for id := range c.oomKills {
+		if _, ok := use[id]; !ok {
+			delete(c.oomKills, id)
+		}
+	}
+	for id := range c.seedPeak {
+		if _, ok := use[id]; !ok {
+			delete(c.seedPeak, id)
+		}
+	}
 	for _, x := range leases {
 		c.memUse[x.ID] = use[x.ID]
 		peak := max(c.memPeak[x.ID], use[x.ID])
@@ -350,6 +367,15 @@ func (c *Coordinator) samplePeaks(wall, mono float64, cpu map[string]float64,
 		}
 		if p := memory[x.PID].Peak; p != nil {
 			c.scopePeak[x.ID] = max(c.scopePeak[x.ID], *p)
+			if c.seedPeak[x.ID] {
+				// Restored without a saved peak: the kernel kept the scope's
+				// peak across the restart. It includes page cache, so it
+				// errs high rather than under-sizing; at most --mem.
+				c.memPeak[x.ID] = max(c.memPeak[x.ID], min(*p, max(x.Mem, peak)))
+			}
+		}
+		if _, sampled := memory[x.PID]; sampled {
+			delete(c.seedPeak, x.ID)
 		}
 	}
 	previous := c.peakCPU
@@ -489,7 +515,12 @@ func (c *Coordinator) Tick() {
 	if c.checkAlerts(every) {
 		changed = true
 	}
+	if !changed && now-c.peaksAt >= PeakSaveEvery {
+		// The peaks just sampled ride along with the state (#41).
+		changed = len(c.State.Leases) > 0
+	}
 	if changed {
+		c.peaksAt = now
 		c.save()
 	}
 }
