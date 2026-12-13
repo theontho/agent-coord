@@ -3,13 +3,22 @@ package main
 // Read native stack membership and track exact-head asynchronous landing.
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"math"
 	"net/http"
+	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 var (
@@ -20,230 +29,287 @@ var (
 // stackPollSeconds bounds waiting for a merge-async operation.
 var stackPollSeconds = 300.0
 
-// Patchable for tests (time.sleep, time.time, time.monotonic and gh).
+// Patchable for tests: gh, waiting, and the wall and monotonic clocks (in
+// seconds).
 var (
-	stackGh        = Gh
-	stackSleep     = sleepSeconds
+	stackGh        = ghCall
+	stackSleep     = sleepContext
 	stackTime      = UnixNow
 	stackMonotonic = func() float64 { return float64(app.Clock.Now().UnixNano()) / 1e9 }
 )
 
-// StackError is raised for any stack landing problem.
-func StackError(msg string) *PyErr { return &PyErr{Type: "StackError", Msg: msg} }
+// StackError reports a native stack landing problem.
+type StackError struct {
+	msg string
+	err error
+}
 
-// stackAPI calls the REST API with --include and returns status, headers
-// (lower-cased) and the decoded body.
-func stackAPI(path string, timeout float64, args ...string) (int, map[string]string, any) {
-	var result *Proc
-	var status int
-	headers := map[string]string{}
-	var body any
-	err := Try(func() {
-		endpoint := "repos/" + P.Repo
-		if path != "" {
-			endpoint += "/" + path
-		}
-		argv := append([]string{"api", "--hostname", "github.com", "--include",
-			"-H", "Accept: application/vnd.github+json",
-			"-H", "X-GitHub-Api-Version: 2026-03-10"}, args...)
-		argv = append(argv, endpoint)
-		result = stackGh(RunOpts{Capture: true, Timeout: timeout}, argv...)
-		head, rest, ok := strings.Cut(strings.ReplaceAll(result.Stdout, "\r\n", "\n"), "\n\n")
-		if !ok {
-			panic(ValueError("not enough values to unpack (expected 2, got 1)"))
-		}
-		lines := splitLines(head)
-		if len(lines) == 0 {
-			panic(&PyErr{Type: "IndexError", Msg: "list index out of range"})
-		}
-		fields := strings.Fields(lines[0])
-		if len(fields) < 2 {
-			panic(&PyErr{Type: "IndexError", Msg: "list index out of range"})
-		}
-		n, convErr := strconv.Atoi(fields[1])
-		if convErr != nil {
-			panic(ValueError(fmt.Sprintf("invalid integer %s", strconv.Quote(fields[1]))))
-		}
-		status = n
-		for _, line := range lines[1:] {
-			if k, v, ok := strings.Cut(line, ":"); ok {
-				headers[casefold(k)] = strings.TrimSpace(v)
-			}
-		}
-		// An HTTP error still has a useful body (notably a pending operation on 409).
-		if result.Code != 0 && status < 400 {
-			panic(ValueError(strings.TrimSpace(result.Stderr)))
-		}
-		parsed, perr := JSONLoadsString(rest)
-		if perr != nil {
-			if status < 400 {
-				panic(perr)
-			}
-			msg := strings.TrimSpace(result.Stderr)
-			if msg == "" {
-				msg = fmt.Sprintf("HTTP %d", status)
-			}
-			parsed = NewMap("message", msg)
-		}
-		body = parsed
-	}, "OSError", "ValueError", "IndexError", "SubprocessError")
+func (e *StackError) Error() string { return e.msg }
+func (e *StackError) Unwrap() error { return e.err }
+
+func stackErrorf(format string, args ...any) error {
+	return &StackError{msg: fmt.Sprintf(format, args...)}
+}
+
+// stackAPI calls the REST API with --include and returns the HTTP status,
+// the headers (lower-cased) and the body.
+func stackAPI(ctx context.Context, path string, timeout time.Duration, args ...string) (int, map[string]string, json.RawMessage, error) {
+	endpoint := "repos/" + P.Repo
+	if path != "" {
+		endpoint += "/" + path
+	}
+	argv := append([]string{"api", "--hostname", "github.com", "--include",
+		"-H", "Accept: application/vnd.github+json",
+		"-H", "X-GitHub-Api-Version: 2026-03-10"}, args...)
+	argv = append(argv, endpoint)
+	result, err := stackGh(ctx, timeout, argv...)
 	if err != nil {
-		diagnostic := err.Msg
-		if result != nil {
-			diagnostic = strings.TrimSpace(result.Stderr)
+		if ctx.Err() != nil {
+			return 0, nil, nil, err
 		}
+		return 0, nil, nil, &StackError{msg: path + ": " + err.Error(), err: err}
+	}
+	status, headers, body, ok := stackResponse(result)
+	if !ok {
+		diagnostic := strings.TrimSpace(result.Stderr)
 		if diagnostic == "" {
 			diagnostic = "invalid HTTP response"
 		}
-		panic(&PyErr{Type: "StackError", Msg: path + ": " + diagnostic, Cause: err})
+		return 0, nil, nil, &StackError{msg: path + ": " + diagnostic}
 	}
-	return status, headers, body
+	return status, headers, body, nil
 }
 
-func stackMessage(body any) string {
-	m, ok := body.(*Map)
-	if !ok {
-		return "unexpected response"
+// stackResponse parses gh api --include output. An HTTP error still has a
+// useful body (notably a pending operation on 409); one that is not JSON
+// becomes {"message": ...}.
+func stackResponse(result *Proc) (status int, headers map[string]string, body json.RawMessage, ok bool) {
+	head, rest, found := strings.Cut(strings.ReplaceAll(result.Stdout, "\r\n", "\n"), "\n\n")
+	if !found {
+		return 0, nil, nil, false
 	}
-	if details, ok := m.Get("details").(*Map); ok {
-		if msg := details.Get("message"); Truthy(msg) {
-			return Str(msg)
+	lines := splitLines(head)
+	if len(lines) == 0 {
+		return 0, nil, nil, false
+	}
+	fields := strings.Fields(lines[0])
+	if len(fields) < 2 {
+		return 0, nil, nil, false
+	}
+	status, err := strconv.Atoi(fields[1])
+	if err != nil {
+		return 0, nil, nil, false
+	}
+	headers = map[string]string{}
+	for _, line := range lines[1:] {
+		if k, v, ok := strings.Cut(line, ":"); ok {
+			headers[casefold(k)] = strings.TrimSpace(v)
 		}
 	}
-	if msg := m.Get("message"); Truthy(msg) {
-		return Str(msg)
+	if result.Code != 0 && status < 400 {
+		return 0, nil, nil, false
+	}
+	if rest = strings.TrimSpace(rest); rest == "" || !json.Valid([]byte(rest)) {
+		if status < 400 {
+			return 0, nil, nil, false
+		}
+		msg := strings.TrimSpace(result.Stderr)
+		if msg == "" {
+			msg = fmt.Sprintf("HTTP %d", status)
+		}
+		raw, _ := json.Marshal(map[string]string{"message": msg})
+		return status, headers, raw, true
+	}
+	return status, headers, json.RawMessage(rest), true
+}
+
+// stackObject decodes a JSON object (nil for anything else).
+func stackObject(body json.RawMessage) map[string]any {
+	var m map[string]any
+	if json.Unmarshal(body, &m) != nil {
+		return nil
+	}
+	return m
+}
+
+// stackMessage is a response's message, for errors and records.
+func stackMessage(body json.RawMessage) string {
+	m := stackObject(body)
+	if m == nil {
+		return "unexpected response"
+	}
+	if details, ok := m["details"].(map[string]any); ok && Truthy(details["message"]) {
+		return Str(details["message"])
+	}
+	if Truthy(m["message"]) {
+		return Str(m["message"])
 	}
 	return "unexpected response"
 }
 
 // stackRead GETs a stacks endpoint and requires HTTP 200.
-func stackRead(path string) any {
-	status, _, body := stackAPI(path, 30)
+func stackRead(ctx context.Context, path string) (json.RawMessage, error) {
+	status, _, body, err := stackAPI(ctx, path, 30*time.Second)
+	if err != nil {
+		return nil, err
+	}
 	if status != 200 {
-		panic(StackError(fmt.Sprintf("%s: HTTP %d: %s", path, status, stackMessage(body))))
+		return nil, stackErrorf("%s: HTTP %d: %s", path, status, stackMessage(body))
 	}
-	return body
+	return body, nil
 }
 
-// stackNumber validates a positive int.
-func stackNumber(value any) int {
-	n, ok := value.(int)
-	if !ok || n < 1 {
-		panic(StackError("invalid PR or stack number"))
+// errStackNumber rejects a PR or stack number below 1.
+var errStackNumber = errors.New("invalid PR or stack number")
+
+func stackNumberValid(n int) error {
+	if n < 1 {
+		return &StackError{msg: errStackNumber.Error(), err: errStackNumber}
 	}
-	return n
+	return nil
 }
 
-func stackMembershipRow(pr int) *Map {
-	data := stackRead(fmt.Sprintf("stacks?pull_request=%d", stackNumber(pr)))
-	if list, ok := data.([]any); ok {
-		if len(list) == 0 {
-			return nil
+// stackMembershipRow returns the stack pr is in (its number and GitHub's
+// description), or 0 after a successful, empty probe.
+func stackMembershipRow(ctx context.Context, pr int) (int, json.RawMessage, error) {
+	if err := stackNumberValid(pr); err != nil {
+		return 0, nil, err
+	}
+	data, err := stackRead(ctx, fmt.Sprintf("stacks?pull_request=%d", pr))
+	if err != nil {
+		return 0, nil, err
+	}
+	var rows []json.RawMessage
+	if json.Unmarshal(data, &rows) == nil && rows != nil {
+		if len(rows) == 0 {
+			return 0, nil, nil
 		}
-		if len(list) == 1 {
-			if row, ok := list[0].(*Map); ok {
-				stackNumber(row.Get("number"))
-				return row
-			}
+		var row struct {
+			Number int `json:"number"`
+		}
+		if len(rows) == 1 && bytes.HasPrefix(bytes.TrimSpace(rows[0]), []byte("{")) &&
+			json.Unmarshal(rows[0], &row) == nil && row.Number >= 1 {
+			return row.Number, rows[0], nil
 		}
 	}
-	panic(StackError(fmt.Sprintf("PR #%d: invalid stack membership response", pr)))
+	return 0, nil, stackErrorf("PR #%d: invalid stack membership response", pr)
 }
 
-// stackMembership returns the stack number, or nil only after a successful,
-// empty probe.
-func stackMembership(pr int) *int {
-	row := stackMembershipRow(pr)
-	if row == nil {
-		return nil
-	}
-	n := row.Int("number")
-	return &n
+// stackMembership returns the number of pr's stack, or 0 only after a
+// successful, empty probe.
+func stackMembership(ctx context.Context, pr int) (int, error) {
+	n, _, err := stackMembershipRow(ctx, pr)
+	return n, err
 }
 
 // Stack is a native stack seen from one member.
 type Stack struct {
-	Number   int
-	Base     string
-	Members  []*Map
+	Number  int
+	Base    string
+	Members []StackMember
+	// Position is the member's 1-based place, bottom first.
 	Position int
 }
 
-// Prefix is members[:position].
-func (s *Stack) Prefix() []*Map { return s.Members[:s.Position] }
+// StackMember is a stack's pull request as GitHub describes it.
+type StackMember struct {
+	Number   int    `json:"number"`
+	State    string `json:"state"`
+	Draft    *bool  `json:"draft"`
+	MergedAt string `json:"merged_at"`
+	Head     struct {
+		Ref string `json:"ref"`
+		SHA string `json:"sha"`
+	} `json:"head"`
+
+	raw json.RawMessage // the description, compared whole
+}
+
+// Prefix is the members up to and including the member.
+func (s *Stack) Prefix() []StackMember { return s.Members[:s.Position] }
 
 // Upper is the numbers above the member.
-func (s *Stack) Upper() []int {
-	var out []int
-	for _, row := range s.Members[s.Position:] {
-		out = append(out, row.Int("number"))
+func (s *Stack) Upper() []int { return memberNumbers(s.Members[s.Position:]) }
+
+func memberNumbers(members []StackMember) []int {
+	out := []int{}
+	for _, m := range members {
+		out = append(out, m.Number)
 	}
 	return out
 }
 
-func stackParse(data any, stack, pr int) *Stack {
-	var st *Stack
-	err := Try(func() {
-		d := data.(*Map)
-		baseV, ok := d.Get("base").(*Map).Lookup("ref")
-		if !ok {
-			panic(KeyError("ref"))
-		}
-		rowsV, ok := d.Lookup("pull_requests")
-		if !ok {
-			panic(KeyError("pull_requests"))
-		}
-		rows := rowsV.([]any)
-		ids := []int{}
-		seen := map[int]bool{}
-		members := []*Map{}
-		for _, r := range rows {
-			row := r.(*Map)
-			if !row.Has("number") {
-				panic(KeyError("number"))
-			}
-			id := stackNumber(row.Get("number"))
-			ids = append(ids, id)
-			seen[id] = true
-			members = append(members, row)
-		}
-		base, isStr := baseV.(string)
-		if !JSONEqual(d.Get("number"), stack) || !isStr || len(seen) != len(ids) {
-			panic(ValueError(""))
-		}
-		pos := -1
-		for i, id := range ids {
-			if id == pr {
-				pos = i
-				break
-			}
-		}
-		if pos < 0 {
-			panic(ValueError(""))
-		}
-		st = &Stack{Number: stack, Base: base, Members: members, Position: pos + 1}
-	}, "KeyError", "TypeError", "ValueError", "AttributeError", "StackError")
-	if err != nil {
-		if err.Type == "StackError" && err.Msg == "invalid PR or stack number" {
-			panic(&PyErr{Type: "StackError", Msg: fmt.Sprintf("invalid stack #%d detail for PR #%d", stack, pr), Cause: err})
-		}
-		panic(&PyErr{Type: "StackError", Msg: fmt.Sprintf("invalid stack #%d detail for PR #%d", stack, pr), Cause: err})
+// sameMembers reports whether GitHub describes the members identically.
+func sameMembers(a, b []StackMember) bool {
+	if len(a) != len(b) {
+		return false
 	}
-	return st
+	for i := range a {
+		var x, y any
+		if json.Unmarshal(a[i].raw, &x) != nil || json.Unmarshal(b[i].raw, &y) != nil || !reflect.DeepEqual(x, y) {
+			return false
+		}
+	}
+	return true
+}
+
+// stackParse reads GitHub's description of stack as seen from pr.
+func stackParse(data json.RawMessage, stack, pr int) (*Stack, error) {
+	invalid := stackErrorf("invalid stack #%d detail for PR #%d", stack, pr)
+	var d struct {
+		Number json.RawMessage `json:"number"`
+		Base   *struct {
+			Ref *string `json:"ref"`
+		} `json:"base"`
+		PullRequests *[]json.RawMessage `json:"pull_requests"`
+	}
+	if json.Unmarshal(data, &d) != nil || d.Base == nil || d.Base.Ref == nil || d.PullRequests == nil {
+		return nil, invalid
+	}
+	var number float64
+	if json.Unmarshal(d.Number, &number) != nil || number != float64(stack) {
+		return nil, invalid
+	}
+	seen := map[int]bool{}
+	members := []StackMember{}
+	pos := -1
+	for _, raw := range *d.PullRequests {
+		var m StackMember
+		if !bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{")) || json.Unmarshal(raw, &m) != nil || m.Number < 1 || seen[m.Number] {
+			return nil, invalid
+		}
+		m.raw = raw
+		seen[m.Number] = true
+		if m.Number == pr && pos < 0 {
+			pos = len(members)
+		}
+		members = append(members, m)
+	}
+	if pos < 0 {
+		return nil, invalid
+	}
+	return &Stack{Number: stack, Base: *d.Base.Ref, Members: members, Position: pos + 1}, nil
 }
 
 // stackDetail reads a stack seen from pr.
-func stackDetail(stack, pr int) *Stack {
-	return stackParse(stackRead(fmt.Sprintf("stacks/%d", stackNumber(stack))), stack, pr)
+func stackDetail(ctx context.Context, stack, pr int) (*Stack, error) {
+	if err := stackNumberValid(stack); err != nil {
+		return nil, err
+	}
+	data, err := stackRead(ctx, fmt.Sprintf("stacks/%d", stack))
+	if err != nil {
+		return nil, err
+	}
+	return stackParse(data, stack, pr)
 }
 
 // stackLookup returns pr's stack, or nil when it is not in one.
-func stackLookup(pr int) *Stack {
-	n := stackMembership(pr)
-	if n == nil {
-		return nil
+func stackLookup(ctx context.Context, pr int) (*Stack, error) {
+	n, err := stackMembership(ctx, pr)
+	if err != nil || n == 0 {
+		return nil, err
 	}
-	return stackDetail(*n, pr)
+	return stackDetail(ctx, n, pr)
 }
 
 // stackPrefixProblem: a train entry authorizes this PR only. Do not infer
@@ -252,8 +318,8 @@ func stackPrefixProblem(stack *Stack) string {
 	var lower []string
 	prefix := stack.Prefix()
 	for _, row := range prefix[:len(prefix)-1] {
-		if !Truthy(row.Get("merged_at")) {
-			lower = append(lower, fmt.Sprintf("#%d", row.Int("number")))
+		if row.MergedAt == "" {
+			lower = append(lower, fmt.Sprintf("#%d", row.Number))
 		}
 	}
 	if len(lower) > 0 {
@@ -280,161 +346,221 @@ func stackRetryAfter(headers map[string]string) float64 {
 	return 0
 }
 
-// stackMerge submits (or follows) a merge-async operation for the exact head.
-func stackMerge(pr int, head string, stack *Stack, action string, method *string, preflight func()) (string, string) {
+// stackMergeRecord is DATA/logs/stack-merge-PR-HEAD.json, the journal of
+// one exact-head merge-async operation. The first six fields identify the
+// landing it authorizes.
+type stackMergeRecord struct {
+	PR        int     `json:"pr"`
+	Stack     int     `json:"stack"`
+	Head      string  `json:"head"`
+	Action    string  `json:"action"`
+	Method    *string `json:"method"`
+	Prefix    []int   `json:"prefix"`
+	Status    string  `json:"status"`
+	Message   string  `json:"message"`
+	UUID      *string `json:"uuid"`
+	Upper     []int   `json:"upper"`
+	NotBefore float64 `json:"not_before"`
+}
+
+// sameLanding reports whether r records the landing want authorizes.
+func (r *stackMergeRecord) sameLanding(want *stackMergeRecord) bool {
+	return r.PR == want.PR && r.Stack == want.Stack && r.Head == want.Head && r.Action == want.Action &&
+		reflect.DeepEqual(r.Method, want.Method) && slices.Equal(r.Prefix, want.Prefix)
+}
+
+// stackOperation verifies that a pending operation is the authorized merge
+// and returns its UUID.
+func stackOperation(body json.RawMessage, conflict bool, action, head, method string) (string, error) {
+	top := stackObject(body)
+	fields, ok := top["details"].(map[string]any)
+	if !ok {
+		fields = map[string]any{}
+		if conflict && top != nil {
+			fields = top
+		}
+	}
+	uuid, isStr := fields["uuid"].(string)
+	bypass, hasBypass := fields["bypass_rules"]
+	if !isStr || !stackUUIDRe.MatchString(uuid) ||
+		fields["merge_action"] != action ||
+		fields["expected_head_sha"] != head ||
+		(hasBypass && bypass != false) ||
+		(method != "" && fields["merge_method"] != method) {
+		identity := ""
+		if isStr && stackUUIDRe.MatchString(uuid) {
+			identity = " " + uuid
+		}
+		return "", stackErrorf("pending operation%s does not match the authorized merge: %s", identity, stackMessage(body))
+	}
+	return uuid, nil
+}
+
+// stackMerge submits (or follows) a merge-async operation for the exact
+// head and returns its final status (enqueued or merged) and the record's
+// path. An indeterminate submission is never repeated: a later call polls
+// the recorded operation.
+func stackMerge(ctx context.Context, pr int, head string, stack *Stack, action, method string, preflight func() error) (string, string, error) {
 	if !stackSHARe.MatchString(head) {
-		panic(StackError("invalid head SHA for stack merge"))
+		return "", "", stackErrorf("invalid head SHA for stack merge")
 	}
-	endpoint := fmt.Sprintf("pulls/%d/merge-async", stackNumber(pr))
+	if err := stackNumberValid(pr); err != nil {
+		return "", "", err
+	}
+	endpoint := fmt.Sprintf("pulls/%d/merge-async", pr)
 	journal := filepath.Join(P.Data, "logs")
-	MkdirMode(journal, 0o700, false, true)
+	if err := os.Mkdir(journal, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+		return "", "", err
+	}
 	path := filepath.Join(journal, fmt.Sprintf("stack-merge-%d-%s.json", pr, head))
-	var methodV any
-	if method != nil {
-		methodV = *method
+	expected := stackMergeRecord{PR: pr, Stack: stack.Number, Head: head, Action: action, Prefix: memberNumbers(stack.Prefix())}
+	if method != "" {
+		expected.Method = &method
 	}
-	prefix := []any{}
-	for _, row := range stack.Prefix() {
-		prefix = append(prefix, row.Int("number"))
-	}
-	upper := []any{}
-	for _, n := range stack.Upper() {
-		upper = append(upper, n)
-	}
-	expected := NewMap("pr", pr, "stack", stack.Number, "head", head, "action", action, "method", methodV, "prefix", prefix)
-	record := func(state, text string, uuid any, notBefore any) {
-		rec := expected.Copy()
-		rec.UpdateKV("status", state, "message", text, "uuid", uuid, "upper", upper, "not_before", notBefore)
-		Save(path, rec)
-	}
-	operation := func(body any, conflict bool) string {
-		bm, _ := body.(*Map)
-		fields, ok := bm.Get("details").(*Map)
-		if !ok {
-			fields = NewMap()
-			if conflict && bm != nil {
-				fields = bm
-			}
+	record := func(status, text, uuid string, notBefore float64) error {
+		rec := expected
+		rec.Status, rec.Message, rec.Upper, rec.NotBefore = status, text, stack.Upper(), notBefore
+		if uuid != "" {
+			rec.UUID = &uuid
 		}
-		uuid, isStr := fields.Get("uuid").(string)
-		if !isStr || !stackUUIDRe.MatchString(uuid) ||
-			fields.Get("merge_action") != action ||
-			fields.Get("expected_head_sha") != head ||
-			fields.GetOr("bypass_rules", false) != false ||
-			(method != nil && fields.Get("merge_method") != *method) {
-			identity := ""
-			if isStr && stackUUIDRe.MatchString(uuid) {
-				identity = " " + uuid
-			}
-			panic(StackError(fmt.Sprintf("pending operation%s does not match the authorized merge: %s", identity, stackMessage(body))))
-		}
-		return uuid
+		return saveJSON(path, rec)
 	}
 
-	release := Locked(fmt.Sprintf("stack-merge-%d.lock", pr), true, P.Data)
+	release, err := lockFile(filepath.Join(P.Data, "locks", fmt.Sprintf("stack-merge-%d.lock", pr)), true)
+	if err != nil {
+		return "", "", err
+	}
 	defer release()
-	delay := 1.0
 	uuid := ""
-	var state string
-	var outPath string
-	err := Try(func() {
+	status, err := func() (string, error) {
+		delay := 1.0
 		var notBefore float64
-		if Exists(path) {
-			v, perr := JSONLoadsString(ReadText(path))
-			if perr != nil {
-				panic(perr)
+		var previous stackMergeRecord
+		switch err := readJSON(path, &previous); {
+		case err == nil:
+			if !previous.sameLanding(&expected) {
+				return "", stackErrorf("existing operation record does not match this landing")
 			}
-			previous, _ := v.(*Map)
-			for _, k := range expected.Keys() {
-				if !JSONEqual(previous.Get(k), expected.Get(k)) {
-					panic(StackError("existing operation record does not match this landing"))
-				}
+			if previous.UUID != nil {
+				uuid = *previous.UUID
 			}
-			state = previous.Str("status")
-			uuid, _ = previous.Get("uuid").(string)
-			if state == "enqueued" || state == "merged" {
-				outPath = path
-				return
+			if previous.Status == "enqueued" || previous.Status == "merged" {
+				return previous.Status, nil
 			}
-			if state != "pending" || uuid == "" || !stackUUIDRe.MatchString(uuid) {
-				panic(StackError(fmt.Sprintf("previous operation %s: %s", Str(previous.Get("status")), Str(previous.Get("message")))))
+			if previous.Status != "pending" || uuid == "" || !stackUUIDRe.MatchString(uuid) {
+				return "", stackErrorf("previous operation %s: %s", previous.Status, previous.Message)
 			}
 			// Poll the recorded operation; never repeat an indeterminate PUT.
-			notBefore, _ = AsFloat(previous.GetOr("not_before", 0))
-		} else {
-			preflight()
-			record("submitting", "awaiting the merge-async response", nil, 0)
+			notBefore = previous.NotBefore
+		case errors.Is(err, fs.ErrNotExist):
+			if err := preflight(); err != nil {
+				return "", err
+			}
+			if err := record("submitting", "awaiting the merge-async response", "", 0); err != nil {
+				return "", err
+			}
 			fields := []string{"-f", "sha=" + head, "-f", "merge_action=" + action}
-			if method != nil {
-				fields = append(fields, "-f", "merge_method="+*method)
+			if method != "" {
+				fields = append(fields, "-f", "merge_method="+method)
 			}
-			code, headers, body := stackAPI(endpoint, 30, append([]string{"--method", "PUT"}, fields...)...)
-			var st any
-			if bm, ok := body.(*Map); ok {
-				st = bm.Get("status")
+			code, headers, body, err := stackAPI(ctx, endpoint, 30*time.Second, append([]string{"--method", "PUT"}, fields...)...)
+			if err != nil {
+				return "", err
 			}
+			st := stackObject(body)["status"]
 			if code == 200 && (st == "enqueued" || st == "merged") {
-				record(st.(string), stackMessage(body), nil, 0)
-				state, outPath = st.(string), path
-				return
+				if err := record(st.(string), stackMessage(body), "", 0); err != nil {
+					return "", err
+				}
+				return st.(string), nil
 			}
 			if !((code == 202 && st == "pending") || (code == 409 && st == "pending") || (code == 409 && st == nil)) {
-				record("failed", fmt.Sprintf("HTTP %d: %s", code, stackMessage(body)), nil, 0)
-				panic(StackError(fmt.Sprintf("HTTP %d: %s", code, stackMessage(body))))
+				msg := fmt.Sprintf("HTTP %d: %s", code, stackMessage(body))
+				if err := record("failed", msg, "", 0); err != nil {
+					return "", err
+				}
+				return "", stackErrorf("%s", msg)
 			}
-			if e := Try(func() { uuid = operation(body, code == 409) }, "StackError"); e != nil {
-				record("unverified", e.Msg, nil, 0)
-				panic(e)
+			op, err := stackOperation(body, code == 409, action, head, method)
+			if err != nil {
+				if rerr := record("unverified", err.Error(), "", 0); rerr != nil {
+					return "", rerr
+				}
+				return "", err
 			}
+			uuid = op
 			notBefore = stackTime() + stackRetryAfter(headers)
-			record("pending", stackMessage(body), uuid, notBefore)
+			if err := record("pending", stackMessage(body), uuid, notBefore); err != nil {
+				return "", err
+			}
+		default:
+			return "", err
 		}
 		deadline := stackMonotonic() + stackPollSeconds
 		for {
 			wait := math.Max(delay, notBefore-stackTime())
 			remaining := deadline - stackMonotonic()
 			if wait >= remaining {
-				panic(StackError("timed out waiting for merge-async"))
+				return "", stackErrorf("timed out waiting for merge-async")
 			}
-			stackSleep(wait)
+			if err := stackSleep(ctx, seconds(wait)); err != nil {
+				return "", err
+			}
 			remaining = deadline - stackMonotonic()
 			if remaining <= 0 {
-				panic(StackError("timed out waiting for merge-async"))
+				return "", stackErrorf("timed out waiting for merge-async")
 			}
-			code, headers, body := stackAPI(endpoint+"/"+uuid, math.Min(30, remaining))
+			code, headers, body, err := stackAPI(ctx, endpoint+"/"+uuid, seconds(math.Min(30, remaining)))
+			if err != nil {
+				return "", err
+			}
 			delay = math.Min(delay*2, 15)
 			notBefore = stackTime() + stackRetryAfter(headers)
 			_, hasRetry := headers["retry-after"]
 			if code == 429 || code == 502 || code == 503 || code == 504 || (code == 403 && hasRetry) {
-				record("pending", stackMessage(body), uuid, notBefore)
+				if err := record("pending", stackMessage(body), uuid, notBefore); err != nil {
+					return "", err
+				}
 				continue
 			}
-			bm, isMap := body.(*Map)
-			if code != 200 || !isMap {
-				panic(StackError(fmt.Sprintf("HTTP %d: %s", code, stackMessage(body))))
+			top := stackObject(body)
+			if code != 200 || top == nil {
+				return "", stackErrorf("HTTP %d: %s", code, stackMessage(body))
 			}
-			st := bm.Get("status")
-			if st == "pending" && operation(body, false) == uuid {
-				record("pending", stackMessage(body), uuid, notBefore)
-				continue
+			st := top["status"]
+			if st == "pending" {
+				op, err := stackOperation(body, false, action, head, method)
+				if err != nil {
+					return "", err
+				}
+				if op == uuid {
+					if err := record("pending", stackMessage(body), uuid, notBefore); err != nil {
+						return "", err
+					}
+					continue
+				}
 			}
 			if st != "enqueued" && st != "merged" && st != "failed" {
-				panic(StackError("unexpected operation result: " + stackMessage(body)))
+				return "", stackErrorf("unexpected operation result: %s", stackMessage(body))
 			}
-			record(st.(string), stackMessage(body), uuid, 0)
+			if err := record(st.(string), stackMessage(body), uuid, 0); err != nil {
+				return "", err
+			}
 			if st == "failed" {
-				panic(StackError(stackMessage(body)))
+				return "", stackErrorf("%s", stackMessage(body))
 			}
-			state, outPath = st.(string), path
-			return
+			return st.(string), nil
 		}
-	}, "StackError")
-	if err != nil {
+	}()
+	if se := (*StackError)(nil); errors.As(err, &se) {
 		identity := ""
 		if uuid != "" {
 			identity = " operation " + uuid + ";"
 		}
-		panic(&PyErr{Type: "StackError", Msg: fmt.Sprintf("%s;%s record: %s", err.Msg, identity, path), Cause: err})
+		return "", "", &StackError{msg: fmt.Sprintf("%v;%s record: %s", err, identity, path), err: err}
 	}
-	return state, outPath
+	if err != nil {
+		return "", "", err
+	}
+	return status, path, nil
 }

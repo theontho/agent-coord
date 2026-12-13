@@ -13,24 +13,25 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
 
-// DraftsEvidence is evidence()'s (accepted, statuses, running) tuple.
+// DraftsEvidence is a draft head's certification evidence: whether its
+// review is settled, its certification statuses, and whether a
+// certification is still running.
 type DraftsEvidence struct {
 	Accepted bool
-	Statuses *Map
+	Statuses CertStatuses
 	Running  bool
 }
 
-// Patchable for tests (mock.patch.object(drafts, ...)).
+// Patchable for tests.
 var (
-	draftsLandingPr            func(pr int, draft bool) *Map
-	draftsEvidence             func(pr int, head string, state ReviewState) DraftsEvidence
-	draftsReviewState          func(pr int, head string, row *Map) ReviewState
-	draftsRequestCertification func(pr int, head string, targets []string) int
-	draftsSleep                func(seconds float64)
-	draftsMonotonic            func() float64
-	draftsGh                   func(o RunOpts, args ...string) *Proc
+	draftsLandingPr            func(ctx context.Context, pr int, draft bool) (*PullRequest, error)
+	draftsEvidence             func(ctx context.Context, pr int, head string, state ReviewState) (DraftsEvidence, error)
+	draftsReviewState          func(ctx context.Context, pr int, head string, row *PullRequest) (ReviewState, error)
+	draftsRequestCertification func(ctx context.Context, pr int, head string, targets []string) (int, error)
+	draftsSleep                func(ctx context.Context, d time.Duration) error
 )
 
 func init() {
@@ -38,140 +39,164 @@ func init() {
 	draftsEvidence = draftsEvidenceImpl
 	draftsReviewState = certPolicyReviewState
 	draftsRequestCertification = draftsRequestCertificationImpl
-	draftsSleep = sleepSeconds
-	draftsMonotonic = func() float64 { return float64(app.Clock.Now().UnixNano()) / 1e9 }
-	draftsGh = Gh
+	draftsSleep = sleepContext
 	for _, name := range []string{"handoff", "watch-draft", "finish-draft"} {
 		command := name
 		registerCommand(command, func(args []string) int { return draftsMain(command, args) })
 	}
 }
 
-func draftsLandingPrImpl(pr int, draft bool) *Map {
-	row := landingReview(pr)
+func draftsLandingPrImpl(ctx context.Context, pr int, draft bool) (*PullRequest, error) {
+	row, err := landingReview(ctx, pr)
+	if err != nil {
+		return nil, err
+	}
 	var stack *Stack
-	if !draft && !JSONEqual(Idx(row, "baseRefName"), P.Base) && landingOwnerAuthored(row) {
-		stack = stackLookup(pr)
+	if !draft && row.BaseRefName != P.Base && landingOwnerAuthored(row) {
+		if stack, err = stackLookup(ctx, pr); err != nil {
+			return nil, err
+		}
 	}
 	o := DefaultEligible()
 	o.Draft, o.Stack = draft, stack
 	if !landingEligible(row, o) {
-		panic(ValueError("not an eligible owner or allowlisted bot PR in the expected draft state"))
+		return nil, errors.New("not an eligible owner or allowlisted bot PR in the expected draft state")
 	}
-	return row
+	return row, nil
 }
 
-func draftsReadyPr(pr int) *Map {
-	row := draftsLandingPr(pr, false)
-	if !landingBotAdmitted(pr, row) {
-		panic(ValueError("bot PR head needs readiness admission via finish-draft"))
+func draftsReadyPr(ctx context.Context, pr int) (*PullRequest, error) {
+	row, err := draftsLandingPr(ctx, pr, false)
+	if err != nil {
+		return nil, err
 	}
-	return row
+	if !landingBotAdmitted(pr, row) {
+		return nil, errors.New("bot PR head needs readiness admission via finish-draft")
+	}
+	return row, nil
 }
 
 // draftsHandoff submits a ready PR at head ("" means its current head).
-func draftsHandoff(pr int, head string) int {
-	row := draftsReadyPr(pr)
+func draftsHandoff(ctx context.Context, pr int, head string) error {
+	row, err := draftsReadyPr(ctx, pr)
+	if err != nil {
+		return err
+	}
 	if head == "" {
-		head = IdxStr(row, "headRefOid")
+		head = row.HeadRefOid
 	}
-	if !JSONEqual(Idx(row, "headRefOid"), head) {
-		panic(ValueError("head changed before handoff"))
+	if row.HeadRefOid != head {
+		return errors.New("head changed before handoff")
 	}
-	if trainRegistered(pr, head) {
+	registered, err := trainRegistered(pr, head)
+	if err != nil {
+		return err
+	}
+	if registered {
 		fmt.Fprintf(app.Stdout, "#%d already registered with the landing train at %s.\n", pr, pyPrefix(head, 9))
-		return 0
+		return nil
 	}
-	wt, _ := draftsHandoffWorktree(pr, head)
-	return draftsSubmit(pr, wt, head, TrainRegisterOpts{})
-}
-
-func draftsSubmit(pr int, wt, head string, o TrainRegisterOpts) int {
-	trainRegister(pr, wt, head, o)
-	return 0
+	wt, _, err := draftsHandoffWorktree(ctx, pr, head)
+	if err != nil {
+		return err
+	}
+	return trainRegister(ctx, pr, wt, head, TrainRegisterOpts{})
 }
 
 // draftsHandoffWorktree returns the train worktree and branch; head ""
 // skips the head check.
-func draftsHandoffWorktree(pr int, head string) (string, string) {
-	release := Locked(fmt.Sprintf("worktree-pr-%d.lock", pr), true, "")
+func draftsHandoffWorktree(ctx context.Context, pr int, head string) (string, string, error) {
+	release, err := lockFile(filepath.Join(P.Data, "locks", fmt.Sprintf("worktree-pr-%d.lock", pr)), true)
+	if err != nil {
+		return "", "", err
+	}
 	defer release()
-	row := IdxMap(landingJSONGh("pr", "view", strconv.Itoa(pr), "--json", "headRefName,headRefOid"))
-	if head != "" && !JSONEqual(Idx(row, "headRefOid"), head) {
-		panic(ValueError("head changed before handoff"))
+	var row struct {
+		HeadRefName string `json:"headRefName"`
+		HeadRefOid  string `json:"headRefOid"`
 	}
-	return worktreesPrepare(pr, row, "train"), IdxStr(row, "headRefName")
+	if err := ghJSON(ctx, &row, "pr", "view", strconv.Itoa(pr), "--json", "headRefName,headRefOid"); err != nil {
+		return "", "", err
+	}
+	if head != "" && row.HeadRefOid != head {
+		return "", "", errors.New("head changed before handoff")
+	}
+	wt, err := prepareWorktree(ctx, pr, row.HeadRefOid, row.HeadRefName, "train")
+	return wt, row.HeadRefName, err
 }
 
-// draftsPyInt is int(value) for the values a state row can hold; ok=false
-// stands for the TypeError/ValueError Python raises.
-func draftsPyInt(v any) (int, bool) {
-	switch x := v.(type) {
-	case string:
-		var n int
-		if e := Try(func() { n = parseInt(x) }, "ValueError"); e != nil {
-			return 0, false
-		}
-		return n, true
-	case float64:
-		return int(x), true
+// certPID parses a recorded process ID (0 when it is not one).
+func certPID(text string) int {
+	text = strings.TrimSpace(text)
+	if n, err := strconv.Atoi(text); err == nil {
+		return n
 	}
-	return AsInt(v)
+	if f, err := strconv.ParseFloat(text, 64); err == nil {
+		return int(f)
+	}
+	return 0
 }
 
-func draftsRunningCerts(pr int, head string) bool {
-	if e := Try(func() {
-		release := Locked(fmt.Sprintf("cert-pr-%d-%s.lock", pr, head), false, "")
-		release()
-	}, "BlockingIOError"); e != nil {
-		return true
+// draftsRunningCerts reports a certification of the head that is still
+// running: one holding its lock, the routed request recorded for it, or a
+// live job in state.json.
+func draftsRunningCerts(pr int, head string) (bool, error) {
+	release, err := lockFile(filepath.Join(P.Data, "locks", fmt.Sprintf("cert-pr-%d-%s.lock", pr, head)), false)
+	if errors.Is(err, errLockHeld) {
+		return true, nil
 	}
-	marker, _ := Load(certPolicyReviewMarker(pr), NewMap()).(*Map)
-	if JSONEqual(marker.Get("head"), head) {
-		attempt, _ := marker.GetOr("route_attempt", NewMap()).(*Map)
-		if reconcileCertPid(attempt, false) != 0 {
-			return true
-		}
+	if err != nil {
+		return false, err
 	}
-	state, _ := Load(filepath.Join(P.Data, "state.json"), NewMap()).(*Map)
-	certs, _ := state.GetOr("certs", []any{}).([]any)
-	for _, r := range certs {
-		row, _ := r.(*Map)
-		sha := row.Get("sha")
-		st := row.Get("status")
-		if !JSONEqual(row.Get("pr"), pr) || !(sha == head || sha == pyPrefix(head, 9)) || (st != "queued" && st != "running") {
+	release()
+	if marker := loadDraftMarker(pr); marker.Head == head && marker.RouteAttempt != nil &&
+		certProcess(marker.RouteAttempt.PID, false) != 0 {
+		return true, nil
+	}
+	s, err := loadState()
+	if err != nil {
+		return false, err
+	}
+	for _, c := range s.Certs {
+		if c.PR != pr || (c.SHA != head && c.SHA != pyPrefix(head, 9)) || (c.Status != "queued" && c.Status != "running") || c.PID.IsZero() {
 			continue
 		}
-		raw, ok := row.Lookup("pid")
-		if !ok {
-			continue
-		}
-		pid, ok := draftsPyInt(raw)
-		if !ok || pid <= 0 {
+		pid := certPID(c.PID.String())
+		if pid <= 0 {
 			continue
 		}
 		proc, err := os.FindProcess(pid)
 		if err != nil {
 			continue
 		}
-		err = proc.Signal(syscall.Signal(0))
-		if err == nil || errors.Is(err, syscall.EPERM) {
-			return true
+		if err := proc.Signal(syscall.Signal(0)); err == nil || errors.Is(err, syscall.EPERM) {
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
-func draftsEvidenceImpl(pr int, head string, state ReviewState) DraftsEvidence {
-	return DraftsEvidence{state.Settled(), certPolicyStatuses(head), draftsRunningCerts(pr, head)}
-}
-
-func draftsBaseHead(pr int, head string) string {
-	row := landingJSONGh("pr", "view", strconv.Itoa(pr), "--json", "baseRefOid,headRefOid")
-	if !JSONEqual(Idx(row, "headRefOid"), head) {
-		panic(ValueError("head changed while checking the certification plan"))
+func draftsEvidenceImpl(ctx context.Context, pr int, head string, state ReviewState) (DraftsEvidence, error) {
+	statuses, err := certPolicyStatuses(ctx, head)
+	if err != nil {
+		return DraftsEvidence{}, err
 	}
-	return IdxStr(row, "baseRefOid")
+	running, err := draftsRunningCerts(pr, head)
+	return DraftsEvidence{state.Settled(), statuses, running}, err
+}
+
+func draftsBaseHead(ctx context.Context, pr int, head string) (string, error) {
+	var row struct {
+		BaseRefOid string `json:"baseRefOid"`
+		HeadRefOid string `json:"headRefOid"`
+	}
+	if err := ghJSON(ctx, &row, "pr", "view", strconv.Itoa(pr), "--json", "baseRefOid,headRefOid"); err != nil {
+		return "", err
+	}
+	if row.HeadRefOid != head {
+		return "", errors.New("head changed while checking the certification plan")
+	}
+	return row.BaseRefOid, nil
 }
 
 func draftsRequired() map[string]bool {
@@ -185,21 +210,23 @@ func draftsRequired() map[string]bool {
 // draftsBlocking returns the certifications that stop readiness: any test
 // failure, or an error on a required one. An error on an optional platform
 // (host offline, infrastructure) only means hosted CI covers it.
-func draftsBlocking(statuses *Map) *Map {
+func draftsBlocking(statuses CertStatuses) CertStatuses {
 	required := map[string]bool{}
 	if !certPolicyRouted() {
 		required = draftsRequired()
 	}
-	out := NewMap()
-	for _, context := range statuses.Keys() {
-		state := statuses.Get(context)
-		if state == "failure" || (state == "error" && required[context]) {
-			out.Set(context, state)
+	var out CertStatuses
+	for _, st := range statuses {
+		if st.State == "failure" || (st.State == "error" && required[st.Context]) {
+			out = append(out, st)
 		}
 	}
 	return out
 }
 
+// draftsComplete reports settled, passing evidence: with a ready router,
+// planned tells whether its plan completed; without one every required
+// status must pass.
 func draftsComplete(result DraftsEvidence, planned *bool) bool {
 	if !result.Accepted {
 		return false
@@ -210,7 +237,7 @@ func draftsComplete(result DraftsEvidence, planned *bool) bool {
 			return false
 		}
 	} else {
-		if statuses.Len() == 0 {
+		if len(statuses) == 0 {
 			return false
 		}
 		for context := range draftsRequired() {
@@ -219,95 +246,128 @@ func draftsComplete(result DraftsEvidence, planned *bool) bool {
 			}
 		}
 	}
-	for _, v := range statuses.Values() {
-		if v == "pending" {
+	for _, st := range statuses {
+		if st.State == "pending" {
 			return false
 		}
 	}
-	return draftsBlocking(statuses).Len() == 0 && !result.Running
+	return len(draftsBlocking(statuses)) == 0 && !result.Running
 }
 
-func draftsRequestCertificationImpl(pr int, head string, targets []string) int {
+// draftsRequestCertificationImpl starts cert-pr in the background and
+// returns its process ID.
+func draftsRequestCertificationImpl(ctx context.Context, pr int, head string, targets []string) (int, error) {
 	log := filepath.Join(P.Data, "logs", fmt.Sprintf("cert-pr-%d-%s-auto.log", pr, pyPrefix(head, 9)))
-	MkdirMode(filepath.Dir(log), 0o777, true, true)
+	if err := os.MkdirAll(filepath.Dir(log), 0o777); err != nil {
+		return 0, err
+	}
 	out, err := os.OpenFile(log, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o666)
 	if err != nil {
-		panic(FromOSError(err, log))
+		return 0, err
 	}
 	defer out.Close()
 	argv := CLI(append([]string{"cert-pr", "--head", head, strconv.Itoa(pr)}, targets...)...)
-	proc, err := app.Runner.Start(context.Background(), &Cmd{Args: argv, Stdout: out, Stderr: out, NewSession: true})
+	// The certification outlives this command.
+	proc, err := app.Runner.Start(context.WithoutCancel(ctx), &Cmd{Args: argv, Stdout: out, Stderr: out, NewSession: true})
 	if err != nil {
-		panic(FromOSError(err, argv[0]))
+		return 0, fmt.Errorf("%s: %w", argv[0], err)
 	}
 	go proc.Wait()
-	return proc.Pid()
+	return proc.Pid(), nil
 }
 
-func draftsMarker(pr int, head string) (string, *Map) {
-	path := certPolicyReviewMarker(pr)
-	marker, _ := Load(path, NewMap()).(*Map)
-	if marker == nil || !JSONEqual(marker.Get("head"), head) {
-		marker = NewMap("head", head)
+// draftsMarker returns the PR's marker path and its marker for head (a
+// fresh one when it records another head).
+func draftsMarker(pr int, head string) (string, draftMarker) {
+	marker := loadDraftMarker(pr)
+	if marker.Head != head {
+		marker = draftMarker{Head: head}
 	}
-	return path, marker
+	return certPolicyReviewMarker(pr), marker
 }
 
-func draftsAwaitReview(pr int, head string) {
-	release := Locked(fmt.Sprintf("draft-prerequisites-%d.lock", pr), true, "")
+// draftsLock takes the PR's draft-prerequisites lock.
+func draftsLock(pr int) (func(), error) {
+	return lockFile(filepath.Join(P.Data, "locks", fmt.Sprintf("draft-prerequisites-%d.lock", pr)), true)
+}
+
+// draftsAwaitReview requests the head's review once and fails when it has
+// not started (or finished) in time.
+func draftsAwaitReview(ctx context.Context, pr int, head string) error {
+	release, err := draftsLock(pr)
+	if err != nil {
+		return err
+	}
 	defer release()
-	row := draftsLandingPr(pr, true)
-	if !JSONEqual(Idx(row, "headRefOid"), head) {
-		return
+	row, err := draftsLandingPr(ctx, pr, true)
+	if err != nil || row.HeadRefOid != head {
+		return err
 	}
-	state := draftsReviewState(pr, head, row)
-	if state.Settled() {
-		return
+	state, err := draftsReviewState(ctx, pr, head, row)
+	if err != nil || state.Settled() {
+		return err
 	}
 	if state == ReviewStateBlocked {
-		panic(ValueError(fmt.Sprintf("review on %s has unresolved threads or required approvals", pyPrefix(head, 9))))
+		return fmt.Errorf("review on %s has unresolved threads or required approvals", pyPrefix(head, 9))
 	}
 	path, marker := draftsMarker(pr, head)
 	now := UnixNow()
-	if !marker.Has("review_wait_since") {
-		marker.Set("review_wait_since", now)
-		Save(path, marker)
-	}
-	since, _ := AsFloat(marker.Get("review_wait_since"))
-	if now-since >= certPolicyReviewStartSeconds() {
-		if state == ReviewStateInProgress {
-			panic(ValueError(fmt.Sprintf("Copilot review has not completed on %s; a review is still in progress", pyPrefix(head, 9))))
+	if marker.ReviewWaitSince == nil {
+		marker.ReviewWaitSince = &now
+		if err := saveJSON(path, marker); err != nil {
+			return err
 		}
-		panic(ValueError(fmt.Sprintf("Copilot review couldn't start on %s before the review-start timeout; "+
-			"record a clean independent review for this head and clear any other review blockers", pyPrefix(head, 9))))
 	}
-	if state == ReviewStateMissing && !Truthy(marker.Get("review")) {
+	if now-*marker.ReviewWaitSince >= P.Cfg.Drafts.ReviewStartSeconds {
+		if state == ReviewStateInProgress {
+			return fmt.Errorf("Copilot review has not completed on %s; a review is still in progress", pyPrefix(head, 9))
+		}
+		return fmt.Errorf("Copilot review couldn't start on %s before the review-start timeout; "+
+			"record a clean independent review for this head and clear any other review blockers", pyPrefix(head, 9))
+	}
+	if state == ReviewStateMissing && !marker.Review {
 		reviewer := P.Cfg.Drafts.Reviewer
-		draftsGh(RunOpts{Check: true, Timeout: 90}, "pr", "edit", strconv.Itoa(pr), "--add-reviewer", reviewer)
-		marker.Set("review", true)
-		Save(path, marker)
+		if err := ghDo(ctx, "pr", "edit", strconv.Itoa(pr), "--add-reviewer", reviewer); err != nil {
+			return err
+		}
+		marker.Review = true
+		if err := saveJSON(path, marker); err != nil {
+			return err
+		}
 		fmt.Fprintf(app.Stdout, "PR #%d head %s: requested %s review\n", pr, pyPrefix(head, 9), reviewer)
 	}
+	return nil
 }
 
-func draftsRecordIndependentReview(pr int, head string) {
-	func() {
-		release := Locked(fmt.Sprintf("draft-prerequisites-%d.lock", pr), true, "")
+func draftsRecordIndependentReview(ctx context.Context, pr int, head string) error {
+	err := func() error {
+		release, err := draftsLock(pr)
+		if err != nil {
+			return err
+		}
 		defer release()
-		row := draftsLandingPr(pr, true)
-		if !JSONEqual(Idx(row, "headRefOid"), head) {
-			panic(ValueError("--independent-review must match the full published draft head SHA"))
+		row, err := draftsLandingPr(ctx, pr, true)
+		if err != nil {
+			return err
+		}
+		if row.HeadRefOid != head {
+			return errors.New("--independent-review must match the full published draft head SHA")
 		}
 		path, marker := draftsMarker(pr, head)
-		marker.Set("independent_review", true)
-		Save(path, marker)
+		marker.IndependentReview = true
+		return saveJSON(path, marker)
 	}()
+	if err != nil {
+		return err
+	}
 	fmt.Fprintf(app.Stdout, "PR #%d head %s: recorded clean independent review\n", pr, pyPrefix(head, 9))
+	return nil
 }
 
-// draftsRequestMissing requests certification of missing targets; base ""
-// means None (no ready router).
-func draftsRequestMissing(pr int, head string, result DraftsEvidence, base *string) bool {
+// draftsRequestMissing requests certification of missing targets once per
+// head (or, with a ready router's base, a planned certification at most
+// twice) and reports whether it did.
+func draftsRequestMissing(ctx context.Context, pr int, head string, result DraftsEvidence, base *string) (bool, error) {
 	accepted, statuses, running := result.Accepted, result.Statuses, result.Running
 	mapping := P.Cfg.Drafts.StatusTargets
 	missing := map[string]bool{}
@@ -326,7 +386,7 @@ func draftsRequestMissing(pr int, head string, result DraftsEvidence, base *stri
 				contexts[cert.StatusPrefix+P.mustHost(host).Platform] = true
 			}
 		} else {
-			contexts[P.Cfg.Certification.StatusPrefix+layer] = true
+			contexts[cert.StatusPrefix+layer] = true
 		}
 		for key := range missing {
 			mapped, isMapped := mapping[key]
@@ -336,20 +396,23 @@ func draftsRequestMissing(pr int, head string, result DraftsEvidence, base *stri
 			}
 		}
 	}
-	if accepted && (running || (base == nil && statuses.Len() > 0 && len(missingTargets) == 0)) {
-		return false
+	if accepted && (running || (base == nil && len(statuses) > 0 && len(missingTargets) == 0)) {
+		return false, nil
 	}
-	release := Locked(fmt.Sprintf("draft-prerequisites-%d.lock", pr), true, "")
+	release, err := draftsLock(pr)
+	if err != nil {
+		return false, err
+	}
 	defer release()
 	path, marker := draftsMarker(pr, head)
-	row := draftsLandingPr(pr, true)
-	if !JSONEqual(Idx(row, "headRefOid"), head) {
-		return false
+	row, err := draftsLandingPr(ctx, pr, true)
+	if err != nil || row.HeadRefOid != head {
+		return false, err
 	}
-	requested := asList(marker.GetOr("cert", []any{}))
+	requested := marker.Cert
 	requestedSet := map[string]bool{}
 	for _, r := range requested {
-		requestedSet[Str(r)] = true
+		requestedSet[r] = true
 	}
 	targets := []string{}
 	for t := range missingTargets {
@@ -358,26 +421,34 @@ func draftsRequestMissing(pr int, head string, result DraftsEvidence, base *stri
 		}
 	}
 	sort.Strings(targets)
-	requestDefault := statuses.Len() == 0 && len(requested) == 0
-	routeAttempt, _ := marker.GetOr("route_attempt", NewMap()).(*Map)
-	var wantBase any
-	if base != nil {
-		wantBase = *base
+	requestDefault := len(statuses) == 0 && len(requested) == 0
+	attempt := routeAttempt{}
+	if marker.RouteAttempt != nil {
+		attempt = *marker.RouteAttempt
 	}
-	if !JSONEqual(routeAttempt.Get("base"), wantBase) {
-		routeAttempt = NewMap()
+	if base == nil || attempt.Base != *base {
+		attempt = routeAttempt{}
 	}
-	requestCert := accepted && draftsReviewState(pr, head, row).Settled() && !running
+	requestCert := false
+	if accepted && !running {
+		state, err := draftsReviewState(ctx, pr, head, row)
+		if err != nil {
+			return false, err
+		}
+		requestCert = state.Settled()
+	}
 	if requestCert {
 		if base != nil {
-			requests, _ := AsFloat(routeAttempt.GetOr("requests", 0))
-			requestCert = draftsPlanOutcome(pr, head, *base) == "" && requests < 2 && reconcileCertPid(routeAttempt, false) == 0
+			requestCert = certPolicyPlanOutcome(pr, head, *base) == "" && attempt.Requests < 2 && certProcess(attempt.PID, false) == 0
 		} else {
 			requestCert = requestDefault || (len(targets) > 0 && !requestedSet["*"])
 		}
 	}
-	if !requestCert || draftsRunningCerts(pr, head) {
-		return false
+	if !requestCert {
+		return false, nil
+	}
+	if running, err := draftsRunningCerts(pr, head); err != nil || running {
+		return false, err
 	}
 	if base != nil || requestDefault {
 		targets = []string{}
@@ -387,300 +458,412 @@ func draftsRequestMissing(pr int, head string, result DraftsEvidence, base *stri
 		suffix = " (" + strings.Join(targets, ", ") + ")"
 	}
 	fmt.Fprintf(app.Stdout, "PR #%d head %s: requesting certification%s\n", pr, pyPrefix(head, 9), suffix)
-	pid := draftsRequestCertification(pr, head, targets)
-	if base == nil {
-		add := ToAny(targets)
-		if len(add) == 0 {
-			add = []any{"*"}
-		}
-		marker.Set("cert", append(append([]any{}, requested...), add...))
-	} else {
-		requests := routeAttempt.GetOr("requests", 0)
-		next := any(nil)
-		if n, ok := requests.(int); ok {
-			next = n + 1
-		} else {
-			f, _ := AsFloat(requests)
-			next = f + 1
-		}
-		marker.Set("route_attempt", NewMap("base", *base, "pid", pid, "requests", next))
+	pid, err := draftsRequestCertification(ctx, pr, head, targets)
+	if err != nil {
+		return false, err
 	}
-	Save(path, marker)
-	return true
+	if base == nil {
+		add := targets
+		if len(add) == 0 {
+			add = []string{"*"}
+		}
+		marker.Cert = append(append([]string{}, requested...), add...)
+	} else {
+		marker.RouteAttempt = &routeAttempt{Base: *base, PID: pid, Requests: attempt.Requests + 1}
+	}
+	return true, saveJSON(path, marker)
 }
 
 // draftsWatch waits for settled exact-head review and certification and
 // returns the head.
-func draftsWatch(pr int) string {
-	interval := P.Cfg.Drafts.PollSeconds
-	grace := P.Cfg.Drafts.IdleSeconds
-	var idleSince *float64
+func draftsWatch(ctx context.Context, pr int) (string, error) {
+	interval := seconds(P.Cfg.Drafts.PollSeconds)
+	grace := seconds(P.Cfg.Drafts.IdleSeconds)
+	var idleSince time.Time
 	previousHead := ""
-	deadline := draftsMonotonic() + P.Cfg.Drafts.WatchTimeout
-	for {
-		if draftsMonotonic() >= deadline {
-			panic(ValueError("timed out waiting for settled review and certification"))
+	deadline := app.Clock.Now().Add(seconds(P.Cfg.Drafts.WatchTimeout))
+	for ; ; draftsSleep(ctx, interval) {
+		if err := ctx.Err(); err != nil {
+			return "", err
 		}
-		row := draftsLandingPr(pr, true)
-		head := IdxStr(row, "headRefOid")
-		state := draftsReviewState(pr, head, row)
+		if !app.Clock.Now().Before(deadline) {
+			return "", errors.New("timed out waiting for settled review and certification")
+		}
+		row, err := draftsLandingPr(ctx, pr, true)
+		if err != nil {
+			return "", err
+		}
+		head := row.HeadRefOid
+		state, err := draftsReviewState(ctx, pr, head, row)
+		if err != nil {
+			return "", err
+		}
 		if !state.Settled() {
-			draftsAwaitReview(pr, head)
-			idleSince = nil
-			draftsSleep(interval)
+			if err := draftsAwaitReview(ctx, pr, head); err != nil {
+				return "", err
+			}
+			idleSince = time.Time{}
 			continue
 		}
 		var base *string
+		outcome := ""
 		if certPolicyRouted() {
-			b := draftsBaseHead(pr, head)
+			b, err := draftsBaseHead(ctx, pr, head)
+			if err != nil {
+				return "", err
+			}
 			base = &b
 		}
-		result := draftsEvidence(pr, head, state)
-		outcome := ""
-		if base != nil {
-			outcome = draftsPlanOutcome(pr, head, *base)
-		}
-		if outcome == "failure" {
-			panic(ValueError(fmt.Sprintf("local tests failed on %s", pyPrefix(head, 9))))
+		result, err := draftsEvidence(ctx, pr, head, state)
+		if err != nil {
+			return "", err
 		}
 		var planned *bool
 		if base != nil {
-			p := outcome == "complete"
-			planned = &p
+			outcome = certPolicyPlanOutcome(pr, head, *base)
+			if outcome == "failure" {
+				return "", fmt.Errorf("local tests failed on %s", pyPrefix(head, 9))
+			}
+			complete := outcome == "complete"
+			planned = &complete
 		}
 		if previousHead != head || result.Running {
-			idleSince = nil
+			idleSince = time.Time{}
 		}
 		previousHead = head
-		if draftsComplete(result, planned) && JSONEqual(Idx(draftsLandingPr(pr, true), "headRefOid"), head) {
-			fmt.Fprintf(app.Stdout, "PR %d head %s: review and certification plan settled\n", pr, pyPrefix(head, 9))
-			return head
+		if draftsComplete(result, planned) {
+			again, err := draftsLandingPr(ctx, pr, true)
+			if err != nil {
+				return "", err
+			}
+			if again.HeadRefOid == head {
+				fmt.Fprintf(app.Stdout, "PR %d head %s: review and certification plan settled\n", pr, pyPrefix(head, 9))
+				return head, nil
+			}
 		}
-		statuses, running := result.Statuses, result.Running
-		if !running && draftsBlocking(statuses).Len() > 0 {
-			panic(ValueError(fmt.Sprintf("certification failed on %s: %s", pyPrefix(head, 9), Repr(statuses))))
+		if !result.Running && len(draftsBlocking(result.Statuses)) > 0 {
+			return "", fmt.Errorf("certification failed on %s: %s", pyPrefix(head, 9), result.Statuses)
 		}
-		if draftsRequestMissing(pr, head, result, base) {
-			idleSince = nil
-			draftsSleep(interval)
+		requested, err := draftsRequestMissing(ctx, pr, head, result, base)
+		if err != nil {
+			return "", err
+		}
+		if requested {
+			idleSince = time.Time{}
 			continue
 		}
-		if !running {
-			if idleSince == nil {
-				now := draftsMonotonic()
-				idleSince = &now
+		if !result.Running {
+			if idleSince.IsZero() {
+				idleSince = app.Clock.Now()
 			}
-			if draftsMonotonic()-*idleSince >= grace {
-				panic(ValueError(fmt.Sprintf("no running certification on %s; exact-head review settled, statuses=%s",
-					pyPrefix(head, 9), Repr(statuses))))
+			if app.Clock.Now().Sub(idleSince) >= grace {
+				return "", fmt.Errorf("no running certification on %s; exact-head review settled, statuses=%s",
+					pyPrefix(head, 9), result.Statuses)
 			}
 		}
-		draftsSleep(interval)
 	}
 }
 
+// readyAdmission is DATA/ready-admission.json: the latest PR marked ready,
+// whose ready workflow must start before the next admission.
+type readyAdmission struct {
+	PR       int    `json:"pr"`
+	Head     string `json:"head"`
+	Branch   string `json:"branch"`
+	Workflow string `json:"workflow"`
+	Since    string `json:"since"`
+	Suffix   string `json:"suffix"`
+}
+
+func readyAdmissionPath() string { return filepath.Join(P.Data, "ready-admission.json") }
+
 // draftsWaitRegistered checks the previous admission once, with the
-// admission lock held.
-func draftsWaitRegistered() bool {
-	marker := filepath.Join(P.Data, "ready-admission.json")
-	previous := Load(marker, nil)
-	if !Truthy(previous) {
-		return true
+// admission lock held: it reports whether its ready workflow has started
+// (forgetting it then) or it no longer needs one.
+func draftsWaitRegistered(ctx context.Context) (bool, error) {
+	marker := readyAdmissionPath()
+	var previous readyAdmission
+	if readJSON(marker, &previous) != nil || previous.PR == 0 {
+		return true, nil
 	}
-	row := landingReview(IdxInt(previous, "pr"))
-	if row.Len() == 0 ||
-		Idx(row, "state") != "OPEN" ||
-		Truthy(Idx(row, "isDraft")) ||
-		!JSONEqual(Idx(row, "headRefOid"), Idx(previous, "head")) ||
+	row, err := landingReview(ctx, previous.PR)
+	if err != nil {
+		return false, err
+	}
+	if row.State != "OPEN" || row.IsDraft || row.HeadRefOid != previous.Head ||
 		// GitHub runs no pull_request workflow without a merge ref, so a
 		// conflicted admission would hold every later admission forever.
-		row.Get("mergeable") == "CONFLICTING" {
-		Check(os.Remove(marker))
-		return true
+		row.Mergeable == "CONFLICTING" {
+		return true, os.Remove(marker)
 	}
 	query := queryString(
-		[2]any{"head_sha", Idx(previous, "head")},
+		[2]any{"head_sha", previous.Head},
 		[2]any{"event", "pull_request"},
-		[2]any{"created", ">=" + IdxStr(previous, "since")},
+		[2]any{"created", ">=" + previous.Since},
 	)
-	workflow := url.PathEscape(IdxStr(previous, "workflow"))
-	runs := landingJSONGh("api", fmt.Sprintf("repos/%s/actions/workflows/%s/runs?%s", P.Repo, workflow, query))
-	matches := func(r any) bool {
-		row := r.(*Map)
-		pulls, _ := row.Get("pull_requests").([]any)
-		repoMap, _ := row.Get("head_repository").(*Map)
-		repo := Str(repoMap.GetOr("full_name", ""))
-		title, _ := row.GetOr("display_title", "").(string)
-		if !JSONEqual(row.Get("head_sha"), Idx(previous, "head")) || !strings.HasSuffix(title, IdxStr(previous, "suffix")) {
+	var runs struct {
+		WorkflowRuns []workflowRun `json:"workflow_runs"`
+	}
+	if err := ghJSON(ctx, &runs, "api", fmt.Sprintf("repos/%s/actions/workflows/%s/runs?%s", P.Repo, url.PathEscape(previous.Workflow), query)); err != nil {
+		return false, err
+	}
+	matches := func(run *workflowRun) bool {
+		if run.HeadSHA != previous.Head || !strings.HasSuffix(run.DisplayTitle, previous.Suffix) {
 			return false
 		}
-		for _, p := range pulls {
-			if JSONEqual(Idx(p, "number"), Idx(previous, "pr")) {
+		for _, p := range run.PullRequests {
+			if p.Number == previous.PR {
 				return true
 			}
 		}
-		return len(pulls) == 0 && JSONEqual(row.Get("head_branch"), Idx(previous, "branch")) && casefold(repo) == casefold(P.Repo)
+		return len(run.PullRequests) == 0 && run.HeadBranch == previous.Branch && casefold(run.repo()) == casefold(P.Repo)
 	}
-	for _, r := range IdxList(runs, "workflow_runs") {
-		if matches(r) {
-			Check(os.Remove(marker))
-			return true
+	for i := range runs.WorkflowRuns {
+		if matches(&runs.WorkflowRuns[i]) {
+			return true, os.Remove(marker)
 		}
 	}
-	return false
+	return false, nil
 }
 
 // draftsTryAdmit marks a settled draft ready, or returns the reason
 // admission is deferred ("" when admitted).
-func draftsTryAdmit(pr int, head, branch string, active func() bool) string {
+func draftsTryAdmit(ctx context.Context, pr int, head, branch string, active func() bool) (string, error) {
 	if active == nil {
 		active = trainAlways
 	}
 	values := map[string]any{"pr": pr}
 	capacity := P.Expand(P.Cfg.Landing.CICapacity, values)
 	if len(capacity) == 0 {
-		panic(ValueError("landing.ci_capacity must be configured"))
+		return "", errors.New("landing.ci_capacity must be configured")
 	}
-	capacity = append(capacity, P.Expand(P.Cfg.Drafts.CapacityArgs, values)...)
 	// Older project configs let the capacity command poll. Only the train may wait now.
-	filtered := []string{}
-	for _, arg := range capacity {
+	var gate []string
+	for _, arg := range append(capacity, P.Expand(P.Cfg.Drafts.CapacityArgs, values)...) {
 		if arg != "--wait" {
-			filtered = append(filtered, arg)
+			gate = append(gate, arg)
 		}
 	}
-	capacity = filtered
-	reason, returned := "", false
-	if e := Try(func() {
-		release := Locked("draft-admission.lock", false, "")
+	release, err := lockFile(filepath.Join(P.Data, "locks", "draft-admission.lock"), false)
+	if errors.Is(err, errLockHeld) {
+		return "Another readiness admission is in progress", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	reason, err := func() (string, error) {
 		defer release()
-		reason, returned = draftsAdmitLocked(pr, head, branch, active, capacity)
-	}, "BlockingIOError"); e != nil {
-		return "Another readiness admission is in progress"
+		return draftsAdmitLocked(ctx, pr, head, branch, active, gate)
+	}()
+	if err != nil || reason != "" {
+		return reason, err
 	}
-	if returned {
-		return reason
+	ready, err := draftsReadyPr(ctx, pr)
+	if err != nil {
+		return "", err
 	}
-	if !JSONEqual(Idx(draftsReadyPr(pr), "headRefOid"), head) {
-		panic(ValueError("head changed at readiness; not submitted to train"))
+	if ready.HeadRefOid != head {
+		return "", errors.New("head changed at readiness; not submitted to train")
 	}
-	return ""
+	return "", nil
 }
 
-func draftsAdmitLocked(pr int, head, branch string, active func() bool, capacity []string) (string, bool) {
+// draftsAdmitLocked marks the draft ready, or returns why it waits.
+func draftsAdmitLocked(ctx context.Context, pr int, head, branch string, active func() bool, capacity []string) (string, error) {
 	if landingPaused() {
-		return "PR readiness admission is paused", true
+		return "PR readiness admission is paused", nil
 	}
-	if !draftsWaitRegistered() {
-		return "Waiting for the previous admission's ready workflow", true
+	if ok, err := draftsWaitRegistered(ctx); err != nil || !ok {
+		if err != nil {
+			return "", err
+		}
+		return "Waiting for the previous admission's ready workflow", nil
 	}
-	code := Run(capacity, RunOpts{Cwd: P.Checkout, Timeout: 180}).Code
+	code, err := runInherit(ctx, capacity, CmdOpts{Dir: P.Checkout, Timeout: 180 * time.Second})
+	if err != nil {
+		return "", err
+	}
 	if code == 3 {
-		return "Waiting for spare readiness capacity", true
+		return "Waiting for spare readiness capacity", nil
 	}
 	if code != 0 {
-		panic(ValueError(fmt.Sprintf("capacity gate exited %d", code)))
+		return "", fmt.Errorf("capacity gate exited %d", code)
 	}
 	var base *string
 	var planned *bool
 	if certPolicyRouted() {
-		b := draftsBaseHead(pr, head)
-		base = &b
-		p := draftsPlanOutcome(pr, head, b) == "complete"
-		planned = &p
+		b, err := draftsBaseHead(ctx, pr, head)
+		if err != nil {
+			return "", err
+		}
+		complete := certPolicyPlanOutcome(pr, head, b) == "complete"
+		base, planned = &b, &complete
 	}
-	row := draftsLandingPr(pr, true)
-	state := draftsReviewState(pr, head, row)
-	if !JSONEqual(Idx(row, "headRefOid"), head) || !draftsComplete(draftsEvidence(pr, head, state), planned) {
-		panic(ValueError("exact-head review or certification changed"))
+	row, err := draftsLandingPr(ctx, pr, true)
+	if err != nil {
+		return "", err
+	}
+	state, err := draftsReviewState(ctx, pr, head, row)
+	if err != nil {
+		return "", err
+	}
+	if row.HeadRefOid != head {
+		return "", errors.New("exact-head review or certification changed")
+	}
+	evidence, err := draftsEvidence(ctx, pr, head, state)
+	if err != nil {
+		return "", err
+	}
+	if !draftsComplete(evidence, planned) {
+		return "", errors.New("exact-head review or certification changed")
 	}
 	if state == ReviewStateStartTimeout {
-		draftsGh(RunOpts{Check: true, Timeout: 90}, "pr", "comment", strconv.Itoa(pr), "--body",
+		if err := ghDo(ctx, "pr", "comment", strconv.Itoa(pr), "--body",
 			fmt.Sprintf("(AI): Copilot review couldn't start before the timeout on `%s`. "+
-				"Clean independent review was recorded for this head.", head))
+				"Clean independent review was recorded for this head.", head)); err != nil {
+			return "", err
+		}
 	}
-	row = draftsLandingPr(pr, true)
-	if !JSONEqual(Idx(row, "headRefOid"), head) || !draftsReviewState(pr, head, row).Settled() ||
-		(base != nil && draftsBaseHead(pr, head) != *base) {
-		panic(ValueError("draft head, review or certification base changed"))
+	if row, err = draftsStillSettled(ctx, pr, head, base); err != nil {
+		return "", err
 	}
 	if landingPaused() || !active() {
-		return "PR readiness admission is paused or withdrawn", true
+		return "PR readiness admission is paused or withdrawn", nil
 	}
 	admission := ""
 	if landingAllowedBot(row) {
 		admission = landingBotAdmission(pr)
-	}
-	if admission != "" {
-		if !JSONEqual(Idx(row, "headRefName"), branch) {
-			panic(ValueError("bot PR branch changed before readiness"))
+		if row.HeadRefName != branch {
+			return "", errors.New("bot PR branch changed before readiness")
 		}
 		// Never reuse an earlier admission when re-admitting the same head.
-		MkdirMode(filepath.Dir(admission), 0o700, false, true)
-		Unlink(admission)
+		if err := os.MkdirAll(filepath.Dir(admission), 0o700); err != nil {
+			return "", err
+		}
+		if err := os.Remove(admission); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
 	}
 	since := trainUTCStamp()
-	draftsGh(RunOpts{Check: true, Timeout: 90}, "pr", "ready", strconv.Itoa(pr))
+	if err := ghDo(ctx, "pr", "ready", strconv.Itoa(pr)); err != nil {
+		return "", err
+	}
 	if workflow := P.Cfg.Drafts.ReadyWorkflow; workflow != "" {
-		Save(filepath.Join(P.Data, "ready-admission.json"), NewMap(
-			"pr", pr,
-			"head", head,
-			"branch", branch,
-			"workflow", workflow,
-			"since", since,
-			"suffix", P.Cfg.Drafts.ReadyRunSuffix,
-		))
+		if err := saveJSON(readyAdmissionPath(), readyAdmission{PR: pr, Head: head, Branch: branch,
+			Workflow: workflow, Since: since, Suffix: P.Cfg.Drafts.ReadyRunSuffix}); err != nil {
+			return "", err
+		}
 	}
 	if admission != "" {
-		ready := draftsLandingPr(pr, false)
-		if !landingAllowedBot(ready) || !JSONEqual(Idx(ready, "headRefOid"), head) || !JSONEqual(Idx(ready, "headRefName"), branch) {
-			panic(ValueError("bot PR head or eligibility changed at readiness"))
+		ready, err := draftsLandingPr(ctx, pr, false)
+		if err != nil {
+			return "", err
 		}
-		Save(admission, NewMap("head", head, "branch", branch))
+		if !landingAllowedBot(ready) || ready.HeadRefOid != head || ready.HeadRefName != branch {
+			return "", errors.New("bot PR head or eligibility changed at readiness")
+		}
+		if err := saveJSON(admission, botAdmission{Head: head, Branch: branch}); err != nil {
+			return "", err
+		}
 	}
-	return "", false
+	return "", nil
+}
+
+// draftsStillSettled re-reads the draft just before readiness and returns
+// it: same head, settled review and (with a ready router) the same base.
+func draftsStillSettled(ctx context.Context, pr int, head string, base *string) (*PullRequest, error) {
+	changed := errors.New("draft head, review or certification base changed")
+	row, err := draftsLandingPr(ctx, pr, true)
+	if err != nil {
+		return nil, err
+	}
+	if row.HeadRefOid != head {
+		return nil, changed
+	}
+	state, err := draftsReviewState(ctx, pr, head, row)
+	if err != nil {
+		return nil, err
+	}
+	if !state.Settled() {
+		return nil, changed
+	}
+	if base != nil {
+		current, err := draftsBaseHead(ctx, pr, head)
+		if err != nil {
+			return nil, err
+		}
+		if current != *base {
+			return nil, changed
+		}
+	}
+	return row, nil
 }
 
 // draftsFinish adopts a draft (or a ready bot PR) after review and
-// certification; independentReview "" means None.
-func draftsFinish(pr int, independentReview string) int {
-	release := Locked(fmt.Sprintf("finish-draft-%d.lock", pr), false, "")
+// certification; independentReview "" records none.
+func draftsFinish(ctx context.Context, pr int, independentReview string) error {
+	release, err := lockFile(filepath.Join(P.Data, "locks", fmt.Sprintf("finish-draft-%d.lock", pr)), false)
+	if err != nil {
+		return err
+	}
 	defer release()
-	row := landingReview(pr)
-	if !Truthy(Idx(row, "isDraft")) && landingAllowedBot(row) && !landingBotAdmitted(pr, row) {
+	row, err := landingReview(ctx, pr)
+	if err != nil {
+		return err
+	}
+	if !row.IsDraft && landingAllowedBot(row) && !landingBotAdmitted(pr, row) {
 		if !landingEligible(row, DefaultEligible()) {
-			panic(ValueError("bot PR is not eligible for readiness admission"))
+			return errors.New("bot PR is not eligible for readiness admission")
 		}
-		if landingPaused() || Truthy(Idx(row, "mergeQueueEntry")) || Truthy(Idx(row, "autoMergeRequest")) {
-			panic(ValueError("cannot draft a bot PR while paused, queued or set to auto-merge"))
+		if landingPaused() || row.MergeQueueEntry != nil || row.AutoMergeRequest != nil {
+			return errors.New("cannot draft a bot PR while paused, queued or set to auto-merge")
 		}
-		if independentReview != "" && !JSONEqual(Idx(row, "headRefOid"), independentReview) {
-			panic(ValueError("--independent-review must match the full published head SHA"))
+		if independentReview != "" && row.HeadRefOid != independentReview {
+			return errors.New("--independent-review must match the full published head SHA")
 		}
-		draftsGh(RunOpts{Check: true, Timeout: 90}, "pr", "ready", strconv.Itoa(pr), "--undo")
-		if !JSONEqual(Idx(draftsLandingPr(pr, true), "headRefOid"), Idx(row, "headRefOid")) {
-			panic(ValueError("bot PR head changed during conversion to draft"))
+		if err := ghDo(ctx, "pr", "ready", strconv.Itoa(pr), "--undo"); err != nil {
+			return err
 		}
-		row = row.Copy().Set("isDraft", true)
+		draft, err := draftsLandingPr(ctx, pr, true)
+		if err != nil {
+			return err
+		}
+		if draft.HeadRefOid != row.HeadRefOid {
+			return errors.New("bot PR head changed during conversion to draft")
+		}
+		converted := *row
+		converted.IsDraft = true
+		row = &converted
 	}
 	if independentReview != "" {
-		draftsRecordIndependentReview(pr, independentReview)
-	}
-	if !Truthy(Idx(row, "isDraft")) {
-		marker, _ := Load(filepath.Join(P.Data, "ready-admission.json"), NewMap()).(*Map)
-		head := ""
-		if JSONEqual(marker.Get("pr"), pr) {
-			head = IdxStr(marker, "head")
+		if err := draftsRecordIndependentReview(ctx, pr, independentReview); err != nil {
+			return err
 		}
-		return draftsHandoff(pr, head)
 	}
-	head := draftsWatch(pr)
-	wt, branch := draftsHandoffWorktree(pr, head)
-	reason := draftsTryAdmit(pr, head, branch, nil)
-	return draftsSubmit(pr, wt, head, TrainRegisterOpts{Readd: true, WaitReason: reason})
+	if !row.IsDraft {
+		var marker readyAdmission
+		head := ""
+		if readJSON(readyAdmissionPath(), &marker) == nil && marker.PR == pr {
+			head = marker.Head
+		}
+		return draftsHandoff(ctx, pr, head)
+	}
+	head, err := draftsWatch(ctx, pr)
+	if err != nil {
+		return err
+	}
+	wt, branch, err := draftsHandoffWorktree(ctx, pr, head)
+	if err != nil {
+		return err
+	}
+	reason, err := draftsTryAdmit(ctx, pr, head, branch, nil)
+	if err != nil {
+		return err
+	}
+	return trainRegister(ctx, pr, wt, head, TrainRegisterOpts{Readd: true, WaitReason: reason})
 }
 
-func draftsMain(command string, args []string) (code int) {
+func draftsMain(command string, args []string) int {
 	cl := newCommandLine(command, "PR", localDesc(command))
 	var independentReview string
 	if command != "handoff" {
@@ -701,37 +884,32 @@ func draftsMain(command string, args []string) (code int) {
 	if err != nil {
 		return cl.Fail(err)
 	}
-	if e := Try(func() {
-		landingAssertOwner()
+	ctx, stop := signalContext()
+	defer stop()
+	err = assertOwner(ctx)
+	if err == nil {
 		switch command {
 		case "finish-draft":
-			code = draftsFinish(pr, independentReview)
+			err = draftsFinish(ctx, pr, independentReview)
 		case "watch-draft":
 			if independentReview != "" {
-				draftsRecordIndependentReview(pr, independentReview)
+				err = draftsRecordIndependentReview(ctx, pr, independentReview)
 			}
-			draftsWatch(pr)
-			code = 0
+			if err == nil {
+				_, err = draftsWatch(ctx, pr)
+			}
 		default:
-			code = draftsHandoff(pr, "")
+			err = draftsHandoff(ctx, pr, "")
 		}
-	}, "OSError", "RuntimeError", "ValueError", "KeyError", "SubprocessError"); e != nil {
-		fmt.Fprintf(app.Stdout, "ATTENTION #%d: %s\n", pr, e.Msg)
+	}
+	if err != nil {
+		if ctx.Err() != nil {
+			return 130
+		}
+		fmt.Fprintf(app.Stdout, "ATTENTION #%d: %s\n", pr, err)
 		return 1
 	}
-	return code
-}
-
-// draftsPlanOutcome is cert_policy.plan_outcome as a string ("" for None).
-func draftsPlanOutcome(pr int, head, base string) string {
-	switch v := certPolicyPlanOutcome(pr, head, base).(type) {
-	case nil:
-		return ""
-	case string:
-		return v
-	default:
-		return Str(v)
-	}
+	return 0
 }
 
 // Data files this area writes (migrated by migrate-data).

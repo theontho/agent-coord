@@ -1,8 +1,20 @@
-{
- "7": {
+[
+ {
+  "pr": 7,
+  "head": "0123456789abcdef0123456789abcdef01234567",
   "worktree": "/home/u/src/wt-pr7",
-  "added": "2026-11-30T09:00:00Z",
-  "token": "abc",
-  "attempts": 1
+  "stage": "blocked",
+  "added": "2026-11-30 09:00",
+  "token": "3f2a9c0d8e7b4a1c9d0e8f7a6b5c4d3e",
+  "note": "#7: PR checks failed on the current head; see `gh pr checks 7`. Log: /home/u/.local/state/pr-coordinator/gadgets/logs/retry-train-checks-1a2b3c4d5e6f.log",
+  "at": "2026-11-30 10:15"
+ },
+ {
+  "pr": 5,
+  "worktree": "/home/u/src/wt-pr5",
+  "stage": "queued",
+  "added": "2026-11-29 17:42",
+  "note": "enqueued at 89abcdef0",
+  "at": "2026-11-29 18:03"
  }
-}
+]

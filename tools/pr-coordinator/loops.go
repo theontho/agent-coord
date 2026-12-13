@@ -3,15 +3,16 @@ package main
 // Foreground supervisor and collection loops; one of each per project.
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
-
-// Patchable for tests.
-var loopsSleep = sleepSeconds
 
 func init() {
 	for _, name := range []string{"supervise", "collect"} {
@@ -20,288 +21,378 @@ func init() {
 	}
 }
 
-// loopsRecord runs a coordinator state command (check=True, timeout 90 s).
-func loopsRecord(args ...any) {
-	argv := make([]string, len(args))
-	for i, a := range args {
-		argv[i] = Str(a)
-	}
-	Run(CLI(argv...), RunOpts{Check: true, Timeout: 90})
+// loopsRecord runs a coordinator state command.
+func loopsRecord(ctx context.Context, args ...string) error {
+	return runChecked(ctx, CLI(args...), CmdOpts{Timeout: ghTimeout})
 }
 
-// loopsSum is sum(d.values()): an int unless a value is a float.
-func loopsSum(d *Map) any {
-	total, isFloat := 0.0, false
-	for _, v := range d.Values() {
-		f, ok := AsFloat(v)
-		if !ok {
-			panic(TypeError(fmt.Sprintf("unsupported operand type(s) for +: 'int' and '%s'", typeName(v))))
-		}
-		if _, isF := v.(float64); isF {
-			isFloat = true
-		}
-		total += f
-	}
-	if isFloat {
-		return total
-	}
-	return int(total)
-}
+// formatCount formats a runner count.
+func formatCount(n float64) string { return strconv.FormatFloat(n, 'f', -1, 64) }
 
-func loopsHeadline() {
-	hours := P.Cfg.Dashboard.HeadlineHours
+func loopsHeadline(ctx context.Context) error {
 	start := P.Cfg.Dashboard.HeadlineSince
 	if start == "" {
+		hours := P.Cfg.Dashboard.HeadlineHours
 		start = Strftime("%Y-%m-%dT%H:%M:%SZ", app.Clock.Now().UTC().Add(-time.Duration(hours*float64(time.Hour))))
 	}
-	merged := landingJSONGh("pr", "list", "--state", "merged", "--search", "merged:>="+start,
-		"--limit", "500", "--json", "number")
+	var merged []struct {
+		Number int `json:"number"`
+	}
+	if err := ghJSON(ctx, &merged, "pr", "list", "--state", "merged", "--search", "merged:>="+start,
+		"--limit", "500", "--json", "number"); err != nil {
+		return err
+	}
+	numbers, err := landingQueueNumbers(ctx)
+	if err != nil {
+		return err
+	}
 	var queue []string
-	for _, n := range landingQueueNumbers() {
+	for _, n := range numbers {
 		queue = append(queue, fmt.Sprintf("#%d", n))
 	}
 	queueText := strings.Join(queue, " ")
 	if queueText == "" {
 		queueText = "empty"
 	}
-	var train []*Map
-	for _, r := range trainRows(Load(filepath.Join(P.Data, "train.json"), []any{})) {
-		row := r.(*Map)
-		if s := row.Get("stage"); s != "merged" && s != "closed" {
-			train = append(train, row)
+	rows, err := trainRead()
+	if err != nil {
+		return err
+	}
+	train, blocked := 0, []string{}
+	for _, row := range rows {
+		if row.Stage == "merged" || row.Stage == "closed" {
+			continue
+		}
+		train++
+		if row.Stage == "blocked" {
+			blocked = append(blocked, fmt.Sprintf("#%d", row.PR))
 		}
 	}
-	var blocked []string
-	for _, row := range train {
-		if row.Get("stage") == "blocked" {
-			blocked = append(blocked, "#"+Str(Idx(row, "pr")))
-		}
+	s, err := loadState()
+	if err != nil {
+		return err
 	}
-	state, _ := Load(filepath.Join(P.Data, "state.json"), NewMap()).(*Map)
-	runners, _ := state.GetOr("runners", NewMap()).(*Map)
-	running, _ := runners.GetOr("running", NewMap()).(*Map)
-	waiting, _ := runners.GetOr("waiting", NewMap()).(*Map)
-	mergedCount := 0
-	switch m := merged.(type) {
-	case []any:
-		mergedCount = len(m)
-	case *Map:
-		mergedCount = m.Len()
+	var running, waiting float64
+	if s.Runners != nil {
+		for _, v := range s.Runners.Running {
+			running += v
+		}
+		for _, v := range s.Runners.Waiting {
+			waiting += v
+		}
 	}
 	text := fmt.Sprintf("%d PRs merged since %s · merge queue: %s · landing train: %d PRs",
-		mergedCount, Str(start), queueText, len(train))
+		len(merged), start, queueText, train)
 	if len(blocked) > 0 {
 		text += fmt.Sprintf(" (%d blocked: %s)", len(blocked), strings.Join(blocked, " "))
 	}
-	text += fmt.Sprintf(" · runners %s running / %s waiting", Str(loopsSum(running)), Str(loopsSum(waiting)))
-	loopsRecord("headline", text)
+	text += fmt.Sprintf(" · runners %s running / %s waiting", formatCount(running), formatCount(waiting))
+	return loopsRecord(ctx, "headline", text)
 }
 
-func loopsQueueEvent(number int) *Map {
-	nodes := IdxList(landingPull(number, "timelineItems(last:1,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,"+
+// loopsQueueEvent is the PR's latest merge-queue event.
+func loopsQueueEvent(ctx context.Context, number int) (QueueEvent, error) {
+	pr, err := landingPull(ctx, number, "timelineItems(last:1,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,"+
 		"REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename "+
-		"... on RemovedFromMergeQueueEvent{reason createdAt}}}"), "timelineItems", "nodes")
-	if len(nodes) == 0 {
-		return NewMap()
+		"... on RemovedFromMergeQueueEvent{reason createdAt}}}")
+	if err != nil || len(pr.TimelineItems.Nodes) == 0 {
+		return QueueEvent{}, err
 	}
-	m, _ := nodes[0].(*Map)
-	return m
+	return pr.TimelineItems.Nodes[0], nil
 }
 
-func loopsTouch(path string) {
+func loopsTouch(path string) error {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0o666)
 	if err != nil {
-		panic(FromOSError(err, path))
+		return err
 	}
 	f.Close()
 	now := app.Clock.Now()
-	os.Chtimes(path, now, now)
+	return os.Chtimes(path, now, now)
 }
 
-func loopsPriorityPr(n int, current *Map) {
-	if stackMembership(n) != nil {
-		return // Do not dequeue or jump only one member of a native stack.
+func loopsPriorityPr(ctx context.Context, n int, current *PullRequest) error {
+	if stack, err := stackMembership(ctx, n); err != nil || stack != 0 {
+		return err // Do not dequeue or jump only one member of a native stack.
 	}
 	tags := landingLabels(current)
-	entry := Idx(current, "mergeQueueEntry")
-	authorized := tags[P.Cfg.Labels.LandAsap] || Truthy(Idx(current, "autoMergeRequest")) || Truthy(entry)
-	if !authorized {
-		loopsRecord("pr", "--machine", "priority (author)", "--note", "Waiting for author to request merge", n, "waiting")
-		return
+	entry := current.MergeQueueEntry
+	asap := tags[P.Cfg.Labels.LandAsap]
+	if !asap && current.AutoMergeRequest == nil && entry == nil {
+		return loopsRecord(ctx, "pr", "--machine", "priority (author)", "--note", "Waiting for author to request merge", strconv.Itoa(n), "waiting")
 	}
-	head := IdxStr(current, "headRefOid")
-	if tags[P.Cfg.Labels.LandAsap] && !Truthy(entry) {
-		runs := landingJSONGh("run", "list", "--commit", head, "--limit", "10", "--json", "databaseId,conclusion,event")
-		for _, run := range IdxList(runs) {
-			rid := Idx(run, "databaseId")
-			marker := filepath.Join(P.Data, "locks", "rerun-"+Str(rid))
-			if Idx(run, "event") == "pull_request" && Idx(run, "conclusion") == "cancelled" &&
-				!Exists(marker) && trainOnlyCancelledRun(rid) {
-				outcome := Gh(RunOpts{Capture: true, Timeout: 90}, "run", "rerun", Str(rid), "--failed")
-				if outcome.Code == 0 {
-					loopsTouch(marker)
-					loopsRecord("log", fmt.Sprintf("priority #%d: reran cancelled jobs in %s", n, Str(rid)))
+	head := current.HeadRefOid
+	if asap && entry == nil {
+		var runs []struct {
+			DatabaseID int64  `json:"databaseId"`
+			Conclusion string `json:"conclusion"`
+			Event      string `json:"event"`
+		}
+		if err := ghJSON(ctx, &runs, "run", "list", "--commit", head, "--limit", "10", "--json", "databaseId,conclusion,event"); err != nil {
+			return err
+		}
+		for _, run := range runs {
+			rid := strconv.FormatInt(run.DatabaseID, 10)
+			marker := filepath.Join(P.Data, "locks", "rerun-"+rid)
+			if run.Event != "pull_request" || run.Conclusion != "cancelled" || Exists(marker) {
+				continue
+			}
+			if only, err := trainOnlyCancelledRun(ctx, rid); err != nil || !only {
+				if err != nil {
+					return err
+				}
+				continue
+			}
+			outcome, err := landingGh(ctx, ghTimeout, "run", "rerun", rid, "--failed")
+			if err != nil {
+				return err
+			}
+			if outcome.Code == 0 {
+				if err := loopsTouch(marker); err != nil {
+					return err
+				}
+				if err := loopsRecord(ctx, "log", fmt.Sprintf("priority #%d: reran cancelled jobs in %s", n, rid)); err != nil {
+					return err
 				}
 			}
 		}
 	}
-	if !landingReviewed(current) || !landingMergeable(current, false) {
-		return
+	if !landingReviewed(current) {
+		return nil
 	}
-	if Truthy(entry) {
-		marker := filepath.Join(P.Data, "locks", fmt.Sprintf("jumped-%d-%s", n, pyPrefix(head, 9)))
-		position, _ := AsFloat(Idx(entry, "position"))
-		if position <= 1 || Exists(marker) {
-			return
-		}
-		if ready, _, _ := landingChecks(n); !ready {
-			return
-		}
-		// Re-read before moving an entry; do not touch anyone's branch.
-		now := landingReview(n)
-		o := DefaultEligible()
-		o.Owned = false
-		nowTags := landingLabels(now)
-		if !landingEligible(now, o) || !(nowTags[P.Cfg.Labels.Priority] || nowTags[P.Cfg.Labels.LandAsap]) ||
-			!JSONEqual(Idx(now, "headRefOid"), head) || !Truthy(Idx(now, "mergeQueueEntry")) {
-			return
-		}
-		if pos, _ := AsFloat(Idx(now, "mergeQueueEntry", "position")); pos <= 1 ||
-			!landingReviewed(now) || !landingMergeable(now, false) {
-			return
-		}
-		result := landingJSONGh("api", "graphql", "-f",
-			"query=mutation($id:ID!){dequeuePullRequest(input:{id:$id}){clientMutationId}}",
-			"-f", "id="+Str(Idx(now, "id")))
-		if rm, _ := result.(*Map); !Truthy(rm.Get("data")) {
-			return
-		}
-		// Use the same previously validated SHA; dequeue also disables auto-merge.
-		result = landingJSONGh("api", "graphql", "-f",
-			"query=mutation($id:ID!,$sha:GitObjectID!){enqueuePullRequest("+
-				"input:{pullRequestId:$id,jump:true,expectedHeadOid:$sha}){mergeQueueEntry{position}}}",
-			"-f", "id="+Str(Idx(now, "id")), "-f", "sha="+head)
-		rm, _ := result.(*Map)
-		if !Truthy(rm.Map("data").Map("enqueuePullRequest").Get("mergeQueueEntry")) {
-			panic(RuntimeError(fmt.Sprintf("priority #%d dequeued but could not be re-enqueued", n)))
-		}
-		loopsTouch(marker)
-		loopsRecord("log", fmt.Sprintf("priority #%d: moved to front of merge queue", n))
-	} else if tags[P.Cfg.Labels.LandAsap] && landingEnqueue(n, head, true) {
-		loopsRecord("log", fmt.Sprintf("priority #%d: enqueued at front", n))
+	if ok, err := landingMergeable(ctx, current, false); err != nil || !ok {
+		return err
 	}
+	if entry == nil {
+		if !asap {
+			return nil
+		}
+		ok, err := landingEnqueue(ctx, n, head, true)
+		if err != nil || !ok {
+			return err
+		}
+		return loopsRecord(ctx, "log", fmt.Sprintf("priority #%d: enqueued at front", n))
+	}
+	marker := filepath.Join(P.Data, "locks", fmt.Sprintf("jumped-%d-%s", n, pyPrefix(head, 9)))
+	if entry.Position <= 1 || Exists(marker) {
+		return nil
+	}
+	if ready, _, _, err := landingChecks(ctx, n); err != nil || !ready {
+		return err
+	}
+	// Re-read before moving an entry; do not touch anyone's branch.
+	now, err := landingReview(ctx, n)
+	if err != nil {
+		return err
+	}
+	o := DefaultEligible()
+	o.Owned = false
+	nowTags := landingLabels(now)
+	if !landingEligible(now, o) || !(nowTags[P.Cfg.Labels.Priority] || nowTags[P.Cfg.Labels.LandAsap]) ||
+		now.HeadRefOid != head || now.MergeQueueEntry == nil {
+		return nil
+	}
+	if now.MergeQueueEntry.Position <= 1 || !landingReviewed(now) {
+		return nil
+	}
+	if ok, err := landingMergeable(ctx, now, false); err != nil || !ok {
+		return err
+	}
+	var dequeued struct {
+		Data map[string]any `json:"data"`
+	}
+	if err := ghJSON(ctx, &dequeued, "api", "graphql", "-f",
+		"query=mutation($id:ID!){dequeuePullRequest(input:{id:$id}){clientMutationId}}",
+		"-f", "id="+now.ID); err != nil {
+		return err
+	}
+	if len(dequeued.Data) == 0 {
+		return nil
+	}
+	// Use the same previously validated SHA; dequeue also disables auto-merge.
+	var enqueued json.RawMessage
+	if err := ghJSON(ctx, &enqueued, "api", "graphql", "-f",
+		"query=mutation($id:ID!,$sha:GitObjectID!){enqueuePullRequest("+
+			"input:{pullRequestId:$id,jump:true,expectedHeadOid:$sha}){mergeQueueEntry{position}}}",
+		"-f", "id="+now.ID, "-f", "sha="+head); err != nil {
+		return err
+	}
+	if queued, err := enqueuedEntry(string(enqueued)); err != nil || !queued {
+		return fmt.Errorf("priority #%d dequeued but could not be re-enqueued", n)
+	}
+	if err := loopsTouch(marker); err != nil {
+		return err
+	}
+	return loopsRecord(ctx, "log", fmt.Sprintf("priority #%d: moved to front of merge queue", n))
 }
 
-func loopsRefreshTriage() string {
-	Run([]string{"git", "fetch", "-q", P.Remote, P.Base}, RunOpts{Cwd: P.Checkout, Check: true, Timeout: 180})
-	triage := Run(CLI("triage"), RunOpts{Capture: true, Timeout: 300, Check: true}).Stdout
-	AtomicText(filepath.Join(P.Data, "triage.jsonl"), triage)
-	loopsRecord("sync")
-	return triage
+func loopsRefreshTriage(ctx context.Context) (string, error) {
+	if err := runChecked(ctx, []string{"git", "fetch", "-q", P.Remote, P.Base}, CmdOpts{Dir: P.Checkout, Timeout: 180 * time.Second}); err != nil {
+		return "", err
+	}
+	r, err := runCaptureIn(ctx, CLI("triage"), CmdOpts{Timeout: 300 * time.Second})
+	if err != nil {
+		return "", err
+	}
+	if err := checkExit(r); err != nil {
+		return "", err
+	}
+	if err := writeFileAtomic(filepath.Join(P.Data, "triage.jsonl"), []byte(r.Stdout)); err != nil {
+		return "", err
+	}
+	return r.Stdout, loopsRecord(ctx, "sync")
 }
 
-func loopsSuperviseCycle() {
-	triage := loopsRefreshTriage()
-	loopsRecord("reconcile")
-	loopsHeadline()
+func loopsSuperviseCycle(ctx context.Context) error {
+	triage, err := loopsRefreshTriage(ctx)
+	if err != nil {
+		return err
+	}
+	if err := loopsRecord(ctx, "reconcile"); err != nil {
+		return err
+	}
+	if err := loopsHeadline(ctx); err != nil {
+		return err
+	}
+	rows, err := trainRead()
+	if err != nil {
+		return err
+	}
 	train := map[int]bool{}
-	for _, r := range trainRows(Load(filepath.Join(P.Data, "train.json"), []any{})) {
-		if s := r.(*Map).Get("stage"); s != "closed" && s != "merged" {
-			n, _ := AsInt(Idx(r, "pr"))
-			train[n] = true
+	for _, r := range rows {
+		if r.Stage != "closed" && r.Stage != "merged" {
+			train[r.PR] = true
 		}
 	}
 	for _, line := range splitLines(triage) {
-		row, err := JSONLoadsString(line)
-		if err != nil {
-			panic(err)
+		if strings.TrimSpace(line) == "" {
+			continue
 		}
-		nv := Idx(row, "n")
-		if e := Try(func() { loopsSuperviseOne(nv, train) }, "BlockingIOError", "OSError", "RuntimeError", "ValueError", "KeyError", "SubprocessError"); e != nil {
-			if e.IsA("BlockingIOError") {
-				continue
+		var row struct {
+			N int `json:"n"`
+		}
+		if err := json.Unmarshal([]byte(line), &row); err != nil {
+			return fmt.Errorf("triage: %w", err)
+		}
+		if err := loopsSuperviseOne(ctx, row.N, train); err != nil {
+			if ctx.Err() != nil {
+				return err
 			}
-			fmt.Fprintf(app.Stderr, "supervise #%s: %s\n", Str(nv), e.Msg)
+			if !errors.Is(err, errLockHeld) {
+				fmt.Fprintf(app.Stderr, "supervise #%d: %v\n", row.N, err)
+			}
 		}
 	}
+	return nil
 }
 
-func loopsSuperviseOne(nv any, train map[int]bool) {
-	n, ok := AsInt(nv)
-	if !ok {
-		n = parseInt(Str(nv))
+func loopsSuperviseOne(ctx context.Context, n int, train map[int]bool) error {
+	current, err := landingReview(ctx, n)
+	if err != nil {
+		return err
 	}
-	current := landingReview(n)
 	o := DefaultEligible()
 	o.Owned = false
 	if !landingEligible(current, o) {
-		return
+		return nil
 	}
-	tags := landingLabels(current)
-	if Truthy(Idx(current, "mergeQueueEntry")) {
-		loopsRecord("pr", "--note", "merge queue: position "+Str(Idx(current, "mergeQueueEntry", "position")), n, "queued")
+	pr := strconv.Itoa(n)
+	if current.MergeQueueEntry != nil {
+		note := fmt.Sprintf("merge queue: position %d", current.MergeQueueEntry.Position)
+		if err := loopsRecord(ctx, "pr", "--note", note, pr, "queued"); err != nil {
+			return err
+		}
 	}
-	if tags[P.Cfg.Labels.Priority] || tags[P.Cfg.Labels.LandAsap] {
-		loopsPriorityPr(n, current)
-		return
+	if tags := landingLabels(current); tags[P.Cfg.Labels.Priority] || tags[P.Cfg.Labels.LandAsap] {
+		return loopsPriorityPr(ctx, n, current)
 	}
 	noBots := DefaultEligible()
 	noBots.AllowBots = false
-	if train[n] || !landingEligible(current, noBots) || Truthy(Idx(current, "mergeQueueEntry")) || Truthy(Idx(current, "autoMergeRequest")) {
-		return
+	if train[n] || !landingEligible(current, noBots) || current.MergeQueueEntry != nil || current.AutoMergeRequest != nil {
+		return nil
 	}
-	lastEvent := loopsQueueEvent(n)
-	reason := lastEvent.Get("reason")
-	if reason == "failed_checks" {
-		loopsRecord("pr", n, "fixing", "--note", "Merge group failed; needs investigation before re-enqueue")
-		return
+	last, err := loopsQueueEvent(ctx, n)
+	if err != nil {
+		return err
 	}
-	if reason != nil && reason != "manual" && reason != "merged" {
-		loopsRecord("pr", n, "dropped", "--note",
-			fmt.Sprintf("Removed from the merge queue: %s at %s", Str(reason), Str(lastEvent.GetOr("createdAt", ""))))
-	}
-	if landingPaused() || !landingReviewed(current) || !landingMergeable(current, false) {
-		return
-	}
-	if ready, _, _ := landingChecks(n); !ready {
-		return
-	}
-	if laneTouches(n) && !laneAcquire(n) {
-		loopsRecord("pr", n, "waiting", "--note", "Passable; waiting for generated-files lane")
-		return
-	}
-	release := Locked(fmt.Sprintf("land-pr-%d.lock", n), false, "")
-	defer release()
-	for _, row := range trainRows(Load(filepath.Join(P.Data, "train.json"), []any{})) {
-		if JSONEqual(Idx(row, "pr"), n) {
-			if s := row.(*Map).Get("stage"); s != "closed" && s != "merged" {
-				return
-			}
+	switch reason := last.Reason; reason {
+	case "failed_checks":
+		return loopsRecord(ctx, "pr", "--note", "Merge group failed; needs investigation before re-enqueue", pr, "fixing")
+	case "", "manual", "merged":
+	default:
+		if err := loopsRecord(ctx, "pr", "--note", fmt.Sprintf("Removed from the merge queue: %s at %s", reason, last.CreatedAt), pr, "dropped"); err != nil {
+			return err
 		}
 	}
-	head := IdxStr(current, "headRefOid")
-	if trainEnqueueChecked(n, head, nil) {
-		loopsRecord("log", fmt.Sprintf("supervisor: enqueue #%d at %s", n, pyPrefix(head, 9)))
+	if landingPaused() || !landingReviewed(current) {
+		return nil
 	}
+	if ok, err := landingMergeable(ctx, current, false); err != nil || !ok {
+		return err
+	}
+	if ready, _, _, err := landingChecks(ctx, n); err != nil || !ready {
+		return err
+	}
+	touches, err := laneTouches(ctx, n)
+	if err != nil {
+		return err
+	}
+	if touches {
+		acquired, err := laneAcquire(ctx, n)
+		if err != nil {
+			return err
+		}
+		if !acquired {
+			return loopsRecord(ctx, "pr", "--note", "Passable; waiting for generated-files lane", pr, "waiting")
+		}
+	}
+	release, err := lockFile(filepath.Join(P.Data, "locks", fmt.Sprintf("land-pr-%d.lock", n)), false)
+	if err != nil {
+		return err
+	}
+	defer release()
+	rows, err := trainRead()
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
+		if row.PR == n && row.Stage != "closed" && row.Stage != "merged" {
+			return nil
+		}
+	}
+	head := current.HeadRefOid
+	queued, err := trainEnqueueChecked(ctx, n, head, nil)
+	if err != nil || !queued {
+		return err
+	}
+	return loopsRecord(ctx, "log", fmt.Sprintf("supervisor: enqueue #%d at %s", n, pyPrefix(head, 9)))
 }
 
-func loopsCollectCycle(tick int, mutate bool) {
+func loopsCollectCycle(ctx context.Context, tick int, mutate bool) error {
 	jobs := []string{"hosts"}
 	if mutate {
 		jobs = append(jobs, "yield-runners", "cancel-stale")
 	}
 	if tick%5 == 0 {
 		if !mutate {
-			loopsRefreshTriage()
-			loopsHeadline()
+			if _, err := loopsRefreshTriage(ctx); err != nil {
+				return err
+			}
+			if err := loopsHeadline(ctx); err != nil {
+				return err
+			}
 		}
 		jobs = append(jobs, "lifecycle", "graph")
 	}
 	for _, command := range jobs {
-		if e := Try(func() { Run(CLI(command), RunOpts{Check: true, Timeout: 1200}) }, "OSError", "SubprocessError"); e != nil {
-			fmt.Fprintf(app.Stderr, "collect %s: %s\n", command, e.Msg)
+		if err := runChecked(ctx, CLI(command), CmdOpts{Timeout: 1200 * time.Second}); err != nil {
+			if ctx.Err() != nil {
+				return err
+			}
+			fmt.Fprintf(app.Stderr, "collect %s: %v\n", command, err)
 		}
 	}
+	return nil
 }
 
 func loopsLoop(kind string, args []string) int {
@@ -314,25 +405,34 @@ func loopsLoop(kind string, args []string) int {
 	if _, err := cl.Parse(args); err != nil {
 		return cl.Fail(err)
 	}
+	ctx, stop := signalContext()
+	defer stop()
 	if mutate {
-		landingAssertOwner()
+		if err := assertOwner(ctx); err != nil {
+			return commandFailed(ctx, err)
+		}
 	}
-	release := Locked(kind+".lock", false, "")
+	release, err := lockFile(filepath.Join(P.Data, "locks", kind+".lock"), false)
+	if err != nil {
+		return commandFailed(ctx, err)
+	}
 	defer release()
 	delay := P.Cfg.Loops.CollectSeconds
 	if kind == "supervise" {
 		delay = P.Cfg.Loops.SuperviseSeconds
 	}
 	for tick := 0; ; tick++ {
-		e := Try(func() {
-			if kind == "supervise" {
-				loopsSuperviseCycle()
-			} else {
-				loopsCollectCycle(tick, mutate)
-			}
-		}, "OSError", "RuntimeError", "ValueError", "KeyError", "SubprocessError")
-		if e != nil {
-			fmt.Fprintf(app.Stderr, "%s: %s\n", kind, e.Msg)
+		var err error
+		if kind == "supervise" {
+			err = loopsSuperviseCycle(ctx)
+		} else {
+			err = loopsCollectCycle(ctx, tick, mutate)
+		}
+		if ctx.Err() != nil {
+			return 130
+		}
+		if err != nil {
+			fmt.Fprintf(app.Stderr, "%s: %v\n", kind, err)
 			if *once {
 				return 1
 			}
@@ -340,7 +440,9 @@ func loopsLoop(kind string, args []string) int {
 		if *once {
 			return 0
 		}
-		loopsSleep(delay)
+		if sleepContext(ctx, seconds(delay)) != nil {
+			return 130
+		}
 	}
 }
 

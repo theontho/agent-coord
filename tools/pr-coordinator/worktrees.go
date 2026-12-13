@@ -9,10 +9,14 @@ package main
 // but never moves it.
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 )
 
 // worktreesIsCertTree reports whether path matches paths.cert_pattern.
@@ -27,31 +31,38 @@ func worktreesIsCertTree(path string) bool {
 	return regexp.MustCompile(`\A(?:` + regex + `)\z`).MatchString(rel)
 }
 
-// worktreesGit runs git -C WT ARGS (check=True) and strips newlines.
-func worktreesGit(wt string, args ...string) string {
-	out := Run(append([]string{"git", "-C", wt}, args...), RunOpts{Capture: true, Check: true, Timeout: 180}).Stdout
-	return strings.Trim(out, "\n")
+// worktreesGit runs git -C WT ARGS and returns its output without
+// surrounding newlines; a nonzero exit is an *ExitError.
+func worktreesGit(ctx context.Context, wt string, args ...string) (string, error) {
+	r, err := runCaptureIn(ctx, append([]string{"git", "-C", wt}, args...), CmdOpts{Timeout: 180 * time.Second})
+	if err != nil {
+		return "", err
+	}
+	return strings.Trim(r.Stdout, "\n"), checkExit(r)
 }
 
 type worktreeEntry struct {
 	path   string
-	branch *string
+	branch string // a ref; "" when detached
 }
 
-// worktreesBranches maps each registered worktree to its branch ref (nil
-// if detached), in git's order.
-func worktreesBranches() []worktreeEntry {
+// worktreesBranches lists the registered worktrees and their branches, in
+// git's order.
+func worktreesBranches(ctx context.Context) ([]worktreeEntry, error) {
+	out, err := worktreesGit(ctx, P.Checkout, "worktree", "list", "--porcelain", "-z")
+	if err != nil {
+		return nil, err
+	}
 	var trees []worktreeEntry
-	for _, entry := range strings.Split(worktreesGit(P.Checkout, "worktree", "list", "--porcelain", "-z"), "\x00\x00") {
+	for _, entry := range strings.Split(out, "\x00\x00") {
 		fields := strings.Split(entry, "\x00")
 		if !strings.HasPrefix(fields[0], "worktree ") {
 			continue
 		}
-		var branch *string
+		branch := ""
 		for _, f := range fields {
-			if strings.HasPrefix(f, "branch ") {
-				b := f[7:]
-				branch = &b
+			if b, ok := strings.CutPrefix(f, "branch "); ok {
+				branch = b
 				break
 			}
 		}
@@ -66,98 +77,136 @@ func worktreesBranches() []worktreeEntry {
 			trees = append(trees, worktreeEntry{path, branch})
 		}
 	}
-	return trees
+	return trees, nil
 }
 
-func worktreesAdd(wt, branch, remoteRef string, shared bool) {
+func worktreesAdd(ctx context.Context, wt, branch, remoteRef string, shared bool) error {
 	if Exists(wt) || IsSymlink(wt) {
-		panic(ValueError("worktree destination already exists: " + wt))
+		return errors.New("worktree destination already exists: " + wt)
 	}
-	if worktreesGit(P.Checkout, "branch", "--list", branch) != "" {
+	listed, err := worktreesGit(ctx, P.Checkout, "branch", "--list", branch)
+	if err != nil {
+		return err
+	}
+	if listed != "" {
 		// --force lets the certification worktree share a branch checked out elsewhere.
 		args := []string{"worktree", "add", "-q"}
 		if shared {
 			args = append(args, "--force")
 		}
-		worktreesGit(P.Checkout, append(args, wt, branch)...)
+		_, err = worktreesGit(ctx, P.Checkout, append(args, wt, branch)...)
 	} else {
-		worktreesGit(P.Checkout, "worktree", "add", "-q", "--track", "-b", branch, wt, remoteRef)
+		_, err = worktreesGit(ctx, P.Checkout, "worktree", "add", "-q", "--track", "-b", branch, wt, remoteRef)
 	}
+	return err
+}
+
+// preparedTip is DATA/cert-worktrees/PR.json: the tip pr-coord last
+// prepared in the PR's certification worktree.
+type preparedTip struct {
+	Worktree string `json:"worktree"`
+	Tip      string `json:"tip"`
 }
 
 func worktreesPreparedTipPath(pr int) string {
 	return filepath.Join(P.Data, "cert-worktrees", fmt.Sprintf("%d.json", pr))
 }
 
-func worktreesRecordPreparedTip(pr int, wt, sha string) {
+func worktreesRecordPreparedTip(pr int, wt, sha string) error {
 	path := worktreesPreparedTipPath(pr)
-	MkdirMode(filepath.Dir(path), 0o700, true, true)
-	Save(path, NewMap("worktree", wt, "tip", sha))
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	return saveJSON(path, preparedTip{Worktree: wt, Tip: sha})
 }
 
 // worktreesRestoreMovedBranch updates wt's files when another worktree moved
 // their shared branch to sha. Only a checkout whose index and files still
 // hold the tip pr-coord last prepared there is updated, and only once the
 // shared branch reached a newly published head; the ref is never moved.
-func worktreesRestoreMovedBranch(pr int, wt, sha string) {
-	prepared := LoadMap(worktreesPreparedTipPath(pr))
-	tip := ""
-	if prepared.Get("worktree") == wt {
-		tip = prepared.Str("tip")
+func worktreesRestoreMovedBranch(ctx context.Context, pr int, wt, sha string) error {
+	var prepared preparedTip
+	if readJSON(worktreesPreparedTipPath(pr), &prepared) != nil || prepared.Worktree != wt {
+		return nil
 	}
-	if tip == "" || tip == sha || worktreesGit(wt, "rev-parse", "HEAD") != sha {
-		return
+	tip := prepared.Tip
+	if tip == "" || tip == sha {
+		return nil
 	}
-	if worktreesGit(wt, "ls-files", "--others", "--exclude-standard") != "" {
-		return
+	if head, err := worktreesGit(ctx, wt, "rev-parse", "HEAD"); err != nil || head != sha {
+		return err
 	}
-	if Run([]string{"git", "-C", wt, "diff", "--quiet"}, RunOpts{}).Code != 0 {
-		return
+	if untracked, err := worktreesGit(ctx, wt, "ls-files", "--others", "--exclude-standard"); err != nil || untracked != "" {
+		return err
 	}
-	if worktreesGit(wt, "write-tree") == worktreesGit(wt, "rev-parse", tip+"^{tree}") {
-		worktreesGit(wt, "reset", "-q", "--hard")
+	diff, err := runCaptureIn(ctx, []string{"git", "-C", wt, "diff", "--quiet"}, CmdOpts{})
+	if err != nil || diff.Code != 0 {
+		return err
 	}
+	index, err := worktreesGit(ctx, wt, "write-tree")
+	if err != nil {
+		return err
+	}
+	tree, err := worktreesGit(ctx, wt, "rev-parse", tip+"^{tree}")
+	if err != nil || index != tree {
+		return err
+	}
+	_, err = worktreesGit(ctx, wt, "reset", "-q", "--hard")
+	return err
 }
 
-// worktreesPrepare returns the worktree for pr ("cert" or "train" kind).
-func worktreesPrepare(pr int, info *Map, kind string) string {
-	sha, branch := info.Str("headRefOid"), info.Str("headRefName")
+// prepareWorktree returns the PR's worktree of kind "cert" or "train" at
+// its published head and branch.
+func prepareWorktree(ctx context.Context, pr int, sha, branch, kind string) (string, error) {
 	remoteRef := fmt.Sprintf("refs/remotes/%s/%s", P.Remote, branch)
 	branchRef := "refs/heads/" + branch
-	worktreesGit(P.Checkout, "fetch", "-q", P.Remote, "+"+branchRef+":"+remoteRef)
-	if worktreesGit(P.Checkout, "rev-parse", remoteRef) != sha {
-		panic(ValueError("published head changed while fetching; retry"))
+	if _, err := worktreesGit(ctx, P.Checkout, "fetch", "-q", P.Remote, "+"+branchRef+":"+remoteRef); err != nil {
+		return "", err
 	}
-	trees := worktreesBranches()
-	refOf := func(path string) (*string, bool) {
-		for _, t := range trees {
-			if t.path == path {
-				return t.branch, true
-			}
-		}
-		return nil, false
+	if published, err := worktreesGit(ctx, P.Checkout, "rev-parse", remoteRef); err != nil {
+		return "", err
+	} else if published != sha {
+		return "", errors.New("published head changed while fetching; retry")
+	}
+	trees, err := worktreesBranches(ctx)
+	if err != nil {
+		return "", err
 	}
 	var others []string
 	var wt string
 	if kind == "cert" {
 		wt = Resolve(P.Worktree(pr, "cert"))
+		registered := false
+		ref := ""
 		for _, t := range trees {
-			if t.branch != nil && *t.branch == branchRef && t.path != wt {
+			if t.branch == branchRef && t.path != wt {
 				others = append(others, t.path)
 			}
+			if t.path == wt && !registered {
+				registered, ref = true, t.branch
+			}
 		}
-		if len(others) > 0 && worktreesGit(P.Checkout, "rev-parse", branchRef) != sha {
-			panic(ValueError(fmt.Sprintf("%s in %s is not at the published head; not certifying", branch, others[0])))
+		if len(others) > 0 {
+			local, err := worktreesGit(ctx, P.Checkout, "rev-parse", branchRef)
+			if err != nil {
+				return "", err
+			}
+			if local != sha {
+				return "", fmt.Errorf("%s in %s is not at the published head; not certifying", branch, others[0])
+			}
 		}
-		ref, registered := refOf(wt)
 		switch {
 		case !registered:
-			worktreesAdd(wt, branch, remoteRef, len(others) > 0)
+			if err := worktreesAdd(ctx, wt, branch, remoteRef, len(others) > 0); err != nil {
+				return "", err
+			}
 			fmt.Fprintf(app.Stdout, "PR #%d: prepared %s worktree %s at %s\n", pr, kind, wt, sha[:min(9, len(sha))])
-		case ref == nil || *ref != branchRef:
-			panic(ValueError(fmt.Sprintf("certification worktree is not on %s: %s", branch, wt)))
+		case ref != branchRef:
+			return "", fmt.Errorf("certification worktree is not on %s: %s", branch, wt)
 		default:
-			worktreesRestoreMovedBranch(pr, wt, sha)
+			if err := worktreesRestoreMovedBranch(ctx, pr, wt, sha); err != nil {
+				return "", err
+			}
 		}
 	} else {
 		// Never train in a certification worktree: a fast-forward in the
@@ -166,7 +215,7 @@ func worktreesPrepare(pr int, info *Map, kind string) string {
 		var holders []string
 		sharedCert := false
 		for _, t := range trees {
-			if t.branch != nil && *t.branch == branchRef {
+			if t.branch == branchRef {
 				if worktreesIsCertTree(t.path) {
 					sharedCert = true
 				} else {
@@ -178,24 +227,41 @@ func worktreesPrepare(pr int, info *Map, kind string) string {
 			wt = holders[0]
 		} else {
 			wt = P.Worktree(pr, kind)
-			worktreesAdd(wt, branch, remoteRef, sharedCert)
+			if err := worktreesAdd(ctx, wt, branch, remoteRef, sharedCert); err != nil {
+				return "", err
+			}
 			fmt.Fprintf(app.Stdout, "PR #%d: prepared %s worktree %s at %s\n", pr, kind, wt, sha[:min(9, len(sha))])
 		}
 	}
-	if wt == P.Checkout || worktreesGit(wt, "status", "--porcelain") != "" {
-		panic(ValueError("refusing to use primary checkout or dirty worktree: " + wt))
+	if wt == P.Checkout {
+		return "", errors.New("refusing to use primary checkout or dirty worktree: " + wt)
 	}
-	if worktreesGit(wt, "rev-parse", "HEAD") != sha {
+	if status, err := worktreesGit(ctx, wt, "status", "--porcelain"); err != nil {
+		return "", err
+	} else if status != "" {
+		return "", errors.New("refusing to use primary checkout or dirty worktree: " + wt)
+	}
+	head, err := worktreesGit(ctx, wt, "rev-parse", "HEAD")
+	if err != nil {
+		return "", err
+	}
+	if head != sha {
 		if kind == "cert" && len(others) > 0 {
-			panic(ValueError(fmt.Sprintf("%s in %s is not at the published head; not certifying", branch, others[0])))
+			return "", fmt.Errorf("%s in %s is not at the published head; not certifying", branch, others[0])
 		}
-		worktreesGit(wt, "merge", "--ff-only", sha)
-		if worktreesGit(wt, "rev-parse", "HEAD") != sha {
-			panic(ValueError("worktree contains unpushed commits: " + wt))
+		if _, err := worktreesGit(ctx, wt, "merge", "--ff-only", sha); err != nil {
+			return "", err
+		}
+		if head, err = worktreesGit(ctx, wt, "rev-parse", "HEAD"); err != nil {
+			return "", err
+		} else if head != sha {
+			return "", errors.New("worktree contains unpushed commits: " + wt)
 		}
 	}
 	if kind == "cert" {
-		worktreesRecordPreparedTip(pr, wt, sha)
+		if err := worktreesRecordPreparedTip(pr, wt, sha); err != nil {
+			return "", err
+		}
 	}
-	return wt
+	return wt, nil
 }

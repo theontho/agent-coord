@@ -3,11 +3,15 @@ package main
 // Review evidence and ready-router plans for exact-head certification.
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 )
 
 // ReviewState is the current-head review gate.
@@ -31,134 +35,198 @@ var reviewStateNames = map[ReviewState]string{
 	ReviewStateStartTimeout: "START_TIMEOUT",
 }
 
-// Name is the enum member name (ReviewState.X.name).
+// Name is the state's name.
 func (s ReviewState) Name() string { return reviewStateNames[s] }
 
-// String is str(ReviewState.X).
 func (s ReviewState) String() string { return "ReviewState." + s.Name() }
 
-// Settled is the ReviewState.settled property.
+// Settled reports a review that no longer holds readiness back.
 func (s ReviewState) Settled() bool {
 	return s == ReviewStateSettled || s == ReviewStateStartTimeout
 }
 
-// certPolicyTime is time.time (patchable).
-var certPolicyTime = UnixNow
+// draftMarker is DATA/draft-prerequisites-PR.json: what has been done for
+// a draft's head on the way to readiness.
+type draftMarker struct {
+	Head string `json:"head"`
+	// ReviewWaitSince is when the wait for the head's review began (Unix
+	// time).
+	ReviewWaitSince   *float64 `json:"review_wait_since,omitempty"`
+	Review            bool     `json:"review,omitempty"`             // the reviewer was requested
+	IndependentReview bool     `json:"independent_review,omitempty"` // a clean independent review was recorded
+	// Cert lists the certification targets requested ("*" for the
+	// default set) when no ready router plans certification.
+	Cert         []string      `json:"cert,omitempty"`
+	RouteAttempt *routeAttempt `json:"route_attempt,omitempty"`
+}
 
-// certPolicySleep is time.sleep for fetch retries (patchable).
-var certPolicySleep = sleepSeconds
-
-// certPolicyRun is subprocess.run for the router (patchable).
-var certPolicyRun = Run
+// routeAttempt is the latest routed certification request.
+type routeAttempt struct {
+	Base     string `json:"base"`
+	PID      int    `json:"pid"`
+	Requests int    `json:"requests"`
+}
 
 func certPolicyReviewMarker(pr int) string {
 	return filepath.Join(P.Data, fmt.Sprintf("draft-prerequisites-%d.json", pr))
 }
 
-// certPolicyReviewStartSeconds is drafts.review_start_seconds (a number).
-func certPolicyReviewStartSeconds() float64 {
-	return P.Cfg.Drafts.ReviewStartSeconds
+// loadDraftMarker reads the PR's marker; an unreadable one is empty.
+func loadDraftMarker(pr int) draftMarker {
+	var m draftMarker
+	if readJSON(certPolicyReviewMarker(pr), &m) != nil {
+		return draftMarker{}
+	}
+	return m
 }
 
-// certPolicyFullmatch is re.fullmatch(pattern, text) is not None.
-func certPolicyFullmatch(pattern, text string) bool {
+// certPolicyFullmatch reports whether pattern matches all of text.
+func certPolicyFullmatch(pattern, text string) (bool, error) {
 	re, err := regexp.Compile(`\A(?:` + pattern + `)\z`)
 	if err != nil {
-		panic(&PyErr{Type: "PatternError", Msg: err.Error()})
+		return false, fmt.Errorf("drafts.reviewer_pattern: %w", err)
 	}
-	return re.MatchString(text)
+	return re.MatchString(text), nil
+}
+
+// prReview is a pull request review from the REST API.
+type prReview struct {
+	CommitID string `json:"commit_id"`
+	State    string `json:"state"`
+	User     *struct {
+		Login string `json:"login"`
+		Type  string `json:"type"`
+	} `json:"user"`
 }
 
 // certPolicyReviewState resolves the current-head review gate, including
 // recorded timeout evidence.
-func certPolicyReviewState(pr int, head string, row *Map) ReviewState {
-	if Idx(row, "headRefOid") != head {
-		return ReviewStateBlocked
+func certPolicyReviewState(ctx context.Context, pr int, head string, row *PullRequest) (ReviewState, error) {
+	if row.HeadRefOid != head {
+		return ReviewStateBlocked, nil
 	}
 	pattern := P.Cfg.Drafts.ReviewerPattern
-	reviews := landingJSONGh("api", fmt.Sprintf("repos/%s/pulls/%d/reviews", P.Repo, pr), "--paginate", "--slurp")
-	var exact []*Map
-	for _, page := range asList(reviews) {
-		for _, e := range asList(page) {
-			entry, _ := e.(*Map)
-			if entry.Get("commit_id") == head {
-				exact = append(exact, entry)
+	var pages [][]prReview
+	if err := ghJSON(ctx, &pages, "api", fmt.Sprintf("repos/%s/pulls/%d/reviews", P.Repo, pr), "--paginate", "--slurp"); err != nil {
+		return 0, err
+	}
+	var exact []prReview
+	for _, page := range pages {
+		for _, r := range page {
+			if r.CommitID == head {
+				exact = append(exact, r)
 			}
 		}
 	}
-	accepted := false
-	for _, entry := range exact {
-		st := entry.Get("state")
-		if st != "APPROVED" && st != "COMMENTED" && st != "CHANGES_REQUESTED" {
-			continue
-		}
-		user, _ := entry.Get("user").(*Map)
-		if !Truthy(user) || user.Get("type") != "Bot" {
-			continue
-		}
-		if certPolicyFullmatch(pattern, IdxStr(user, "login")) {
-			accepted = true
-			break
-		}
-	}
-	requests, _ := row.GetOr("reviewRequests", NewMap()).(*Map)
-	nodes := asList(requests.GetOr("nodes", []any{}))
-	pageInfo, _ := requests.GetOr("pageInfo", NewMap()).(*Map)
-	truncated := Truthy(pageInfo.Get("hasNextPage"))
-	inProgress := false
-	for _, entry := range exact {
-		if entry.Get("state") == "PENDING" {
+	accepted, inProgress := false, false
+	for _, r := range exact {
+		if r.State == "PENDING" {
 			inProgress = true
 		}
+		if accepted || (r.State != "APPROVED" && r.State != "COMMENTED" && r.State != "CHANGES_REQUESTED") ||
+			r.User == nil || r.User.Type != "Bot" {
+			continue
+		}
+		ok, err := certPolicyFullmatch(pattern, r.User.Login)
+		if err != nil {
+			return 0, err
+		}
+		accepted = ok
 	}
+	nodes := row.ReviewRequests.Nodes
+	truncated := row.ReviewRequests.PageInfo.HasNextPage
 	if inProgress || (accepted && (len(nodes) > 0 || truncated)) {
-		return ReviewStateInProgress
+		return ReviewStateInProgress, nil
 	}
 	if accepted {
 		if landingReviewed(row) {
-			return ReviewStateSettled
+			return ReviewStateSettled, nil
 		}
-		return ReviewStateBlocked
+		return ReviewStateBlocked, nil
 	}
-	marker := LoadMap(certPolicyReviewMarker(pr))
-	since := marker.Get("review_wait_since")
-	if marker.Get("head") == head && Truthy(marker.Get("independent_review")) && since != nil {
-		sinceF, _ := AsFloat(since)
-		if certPolicyTime()-sinceF >= certPolicyReviewStartSeconds() && !truncated {
-			all := true
-			for _, n := range nodes {
-				node, _ := n.(*Map)
-				reviewer, _ := node.Get("requestedReviewer").(*Map)
-				login := Str(reviewer.GetOr("login", ""))
-				if !certPolicyFullmatch(pattern, login) {
-					all = false
-					break
-				}
+	marker := loadDraftMarker(pr)
+	if marker.Head == head && marker.IndependentReview && marker.ReviewWaitSince != nil &&
+		UnixNow()-*marker.ReviewWaitSince >= P.Cfg.Drafts.ReviewStartSeconds && !truncated {
+		all := true
+		for _, n := range nodes {
+			login := ""
+			if n.RequestedReviewer != nil {
+				login = n.RequestedReviewer.Login
 			}
-			if all && landingReviewed(row) {
-				return ReviewStateStartTimeout
+			ok, err := certPolicyFullmatch(pattern, login)
+			if err != nil {
+				return 0, err
 			}
+			if !ok {
+				all = false
+				break
+			}
+		}
+		if all && landingReviewed(row) {
+			return ReviewStateStartTimeout, nil
 		}
 	}
 	if len(nodes) > 0 || truncated {
-		return ReviewStateRequested
+		return ReviewStateRequested, nil
 	}
-	return ReviewStateMissing
+	return ReviewStateMissing, nil
 }
 
-// certPolicyStatuses maps each certification context to its latest state.
-func certPolicyStatuses(head string) *Map {
-	pages := landingJSONGh("api", fmt.Sprintf("repos/%s/commits/%s/statuses", P.Repo, head), "--paginate", "--slurp")
-	latest := NewMap()
-	for _, page := range asList(pages) {
-		for _, row := range asList(page) {
-			context := IdxStr(row, "context")
-			if strings.HasPrefix(context, P.Cfg.Certification.StatusPrefix) {
-				latest.SetDefault(context, Idx(row, "state"))
+// CertStatus is a certification context's latest state on a commit.
+type CertStatus struct{ Context, State string }
+
+// CertStatuses are a commit's certification contexts, newest state of
+// each, in GitHub's order.
+type CertStatuses []CertStatus
+
+// Get returns the context's state ("" when it has none).
+func (s CertStatuses) Get(context string) string {
+	for _, st := range s {
+		if st.Context == context {
+			return st.State
+		}
+	}
+	return ""
+}
+
+// Has reports whether the context has a state.
+func (s CertStatuses) Has(context string) bool {
+	for _, st := range s {
+		if st.Context == context {
+			return true
+		}
+	}
+	return false
+}
+
+// String is the statuses as the Python-era tool showed them (a dict).
+func (s CertStatuses) String() string {
+	parts := make([]string, len(s))
+	for i, st := range s {
+		parts[i] = Repr(st.Context) + ": " + Repr(st.State)
+	}
+	return "{" + strings.Join(parts, ", ") + "}"
+}
+
+// certPolicyStatuses returns each certification context's latest state on
+// the commit.
+func certPolicyStatuses(ctx context.Context, head string) (CertStatuses, error) {
+	var pages [][]struct {
+		Context string `json:"context"`
+		State   string `json:"state"`
+	}
+	if err := ghJSON(ctx, &pages, "api", fmt.Sprintf("repos/%s/commits/%s/statuses", P.Repo, head), "--paginate", "--slurp"); err != nil {
+		return nil, err
+	}
+	var latest CertStatuses
+	for _, page := range pages {
+		for _, row := range page {
+			if strings.HasPrefix(row.Context, P.Cfg.Certification.StatusPrefix) && !latest.Has(row.Context) {
+				latest = append(latest, CertStatus{row.Context, row.State})
 			}
 		}
 	}
-	return latest
+	return latest, nil
 }
 
 func certPolicyRouted() bool {
@@ -169,12 +237,19 @@ func certPolicyPlannedPath(pr int, head, base string) string {
 	return filepath.Join(P.Data, "cert-plans", fmt.Sprintf("%d-%s-%s.json", pr, head, base))
 }
 
-// certPolicyPlanOutcome is the saved plan's outcome (nil when absent).
-func certPolicyPlanOutcome(pr int, head, base string) any {
-	return LoadMap(certPolicyPlannedPath(pr, head, base)).Get("outcome")
+// certPolicyPlanOutcome is the saved plan's outcome ("" when there is
+// none).
+func certPolicyPlanOutcome(pr int, head, base string) string {
+	var plan struct {
+		Outcome string `json:"outcome"`
+	}
+	if readJSON(certPolicyPlannedPath(pr, head, base), &plan) != nil {
+		return ""
+	}
+	return plan.Outcome
 }
 
-var certPolicyFetchRetryDelays = []float64{0.5, 1.0, 2.0}
+var certPolicyFetchRetryDelays = []time.Duration{500 * time.Millisecond, time.Second, 2 * time.Second}
 
 func certPolicyTransientFetchLockError(stderr string) bool {
 	text := strings.ToLower(stderr)
@@ -182,43 +257,51 @@ func certPolicyTransientFetchLockError(stderr string) bool {
 		(strings.Contains(text, "unable to create") && strings.Contains(text, ".lock") && strings.Contains(text, "file exists"))
 }
 
-func certPolicyFetchRouterRefs(pr int, delays []float64) {
+func certPolicyFetchRouterRefs(ctx context.Context, pr int, delays []time.Duration) error {
 	command := []string{"git", "fetch", "-q", "--no-tags", P.Remote, P.Base, fmt.Sprintf("pull/%d/head", pr)}
-	for attempt := 0; attempt <= len(delays); attempt++ {
-		result := certPolicyRun(command, RunOpts{Cwd: P.Checkout, Capture: true, Timeout: 120})
+	for attempt := 0; ; attempt++ {
+		result, err := runCaptureIn(ctx, command, CmdOpts{Dir: P.Checkout, Timeout: 120 * time.Second})
+		if err != nil {
+			return err
+		}
 		if result.Code == 0 {
-			return
+			return nil
 		}
 		if attempt < len(delays) && certPolicyTransientFetchLockError(result.Stderr) {
-			certPolicySleep(delays[attempt])
+			if err := sleepContext(ctx, delays[attempt]); err != nil {
+				return err
+			}
 			continue
 		}
-		panic(CalledProcessError(result))
+		return checkExit(result)
 	}
 }
 
 var certPolicyOIDRe = regexp.MustCompile(`\A[a-f0-9]{40}\z`)
 var certPolicyLayerRe = regexp.MustCompile(`\A[a-z0-9-]+\z`)
 
+var errRouterLayers = errors.New("ready router returned invalid certification layers")
+
 // certPolicyRouterLayers runs a trusted project router against the pinned
 // PR and base commits and returns the set of layers.
-func certPolicyRouterLayers(pr int, head, base string) map[string]bool {
+func certPolicyRouterLayers(ctx context.Context, pr int, head, base string) (map[string]bool, error) {
 	if !certPolicyOIDRe.MatchString(head) || !certPolicyOIDRe.MatchString(base) {
-		panic(ValueError("certification router needs full base and head commit IDs"))
+		return nil, errors.New("certification router needs full base and head commit IDs")
 	}
-	certPolicyFetchRouterRefs(pr, certPolicyFetchRetryDelays)
+	if err := certPolicyFetchRouterRefs(ctx, pr, certPolicyFetchRetryDelays); err != nil {
+		return nil, err
+	}
 	command := P.Expand(P.Cfg.Certification.ReadyRouter, map[string]any{"pr": pr, "head": head, "base": base})
-	output := certPolicyRun(command, RunOpts{Cwd: P.Checkout, Capture: true, Check: true, Timeout: 90}).Stdout
-	loads := func(s string) any {
-		v, err := JSONLoadsString(s)
-		if err != nil {
-			panic(err)
-		}
-		return v
+	result, err := runCaptureIn(ctx, command, CmdOpts{Dir: P.Checkout, Timeout: 90 * time.Second})
+	if err != nil {
+		return nil, err
 	}
+	if err := checkExit(result); err != nil {
+		return nil, err
+	}
+	output := result.Stdout
 	var layers any
 	if P.Cfg.Certification.ReadyRouterFormat == "actions" {
-
 		fields := map[string]string{}
 		for _, line := range splitLines(output) {
 			if k, v, ok := strings.Cut(line, "="); ok {
@@ -227,73 +310,90 @@ func certPolicyRouterLayers(pr int, head, base string) map[string]bool {
 		}
 		cli, hasCli := fields["cli"]
 		if fields["routed"] != "true" || !hasCli || (cli != "true" && cli != "false") {
-			panic(ValueError("ready router did not return valid route flags"))
+			return nil, errors.New("ready router did not return valid route flags")
 		}
 		// Hosted smoke/optional workflows in a policy-only diff are not local lanes.
 		required, ok := fields["required_layers"]
 		if !ok {
-			panic(KeyError("required_layers"))
+			return nil, errors.New("ready router did not return required_layers")
 		}
-		layers = loads(required)
+		if err := json.Unmarshal([]byte(required), &layers); err != nil {
+			return nil, fmt.Errorf("ready router required_layers: %w", err)
+		}
 		if cli == "false" {
 			layers = []any{"generic"}
 		} else {
 			moves, ok := fields["move_modules"]
 			if !ok {
-				panic(KeyError("move_modules"))
+				return nil, errors.New("ready router did not return move_modules")
 			}
-			if Truthy(loads(moves)) {
+			var moved any
+			if err := json.Unmarshal([]byte(moves), &moved); err != nil {
+				return nil, fmt.Errorf("ready router move_modules: %w", err)
+			}
+			if Truthy(moved) {
 				layers = []any{"generic"}
 			}
 		}
 	} else {
-		plan := loads(output)
-		if Idx(plan, "head") != head || Idx(plan, "base") != base {
-			panic(ValueError("ready router returned a plan for a different head or base"))
+		var plan struct {
+			Head   string `json:"head"`
+			Base   string `json:"base"`
+			Layers any    `json:"layers"`
 		}
-		layers = Idx(plan, "layers")
+		if err := json.Unmarshal([]byte(output), &plan); err != nil {
+			return nil, fmt.Errorf("ready router plan: %w", err)
+		}
+		if plan.Head != head || plan.Base != base {
+			return nil, errors.New("ready router returned a plan for a different head or base")
+		}
+		layers = plan.Layers
 	}
 	list, ok := layers.([]any)
-	valid := ok
-	hasGeneric := false
+	if !ok {
+		return nil, errRouterLayers
+	}
 	set := map[string]bool{}
-	if ok {
-		for _, l := range list {
-			s, isStr := l.(string)
-			if !isStr || !certPolicyLayerRe.MatchString(s) {
-				valid = false
-				continue
-			}
-			if s == "generic" {
-				hasGeneric = true
-			}
-			set[s] = true
+	for _, l := range list {
+		s, isStr := l.(string)
+		if !isStr || !certPolicyLayerRe.MatchString(s) {
+			return nil, errRouterLayers
 		}
+		set[s] = true
 	}
-	if !valid || !hasGeneric {
-		panic(ValueError("ready router returned invalid certification layers"))
+	if !set["generic"] {
+		return nil, errRouterLayers
 	}
-	return set
+	return set, nil
 }
 
+// RoutedTarget is a certification target's mapped hosts and the layer
+// each certifies.
+type RoutedTarget struct {
+	Target string
+	Hosts  []HostLayer
+}
+
+// HostLayer is a host certifying a layer.
+type HostLayer struct{ Host, Layer string }
+
 // certPolicyRoutedTargets maps attestations to aliases and slots without
-// substituting native platforms: target -> {host: layer}, in slot order.
-func certPolicyRoutedTargets(layers map[string]bool) *Map {
+// substituting native platforms, in slot order.
+func certPolicyRoutedTargets(layers map[string]bool) []RoutedTarget {
 	cert := &P.Cfg.Certification
-	out := NewMap()
+	var out []RoutedTarget
 	for _, target := range P.Cfg.SlotKeys() {
-		hosts := NewMap()
+		t := RoutedTarget{Target: target}
 		for _, host := range cert.Slots[target] {
 			layer := cert.Layer(target)
 			if layer == "platform" {
 				layer = P.mustHost(host).Platform
 			}
 			if layers[layer] {
-				hosts.Set(host, layer)
+				t.Hosts = append(t.Hosts, HostLayer{host, layer})
 			}
 		}
-
-		out.Set(target, hosts)
+		out = append(out, t)
 	}
 	return out
 }

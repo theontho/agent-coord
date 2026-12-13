@@ -58,7 +58,6 @@ var pyBases = map[string]string{
 	"OverflowError":       "ArithmeticError",
 	"NotImplementedError": "RuntimeError",
 	"RecursionError":      "RuntimeError",
-	"StackError":          "RuntimeError",
 	"RetryLimit":          "RuntimeError",
 	"ArgumentTypeError":   "Exception",
 	"ParseError":          "SyntaxError",

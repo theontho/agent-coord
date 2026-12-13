@@ -7,6 +7,7 @@ package main
 // train handoff with a separate `train run` process.
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -33,7 +34,11 @@ func landingRefresh(c *Fixture) string {
 	landingInProcess(c)
 	app.Executable = prCoordBinary(c.T)
 	defer landingStubGuard(c.T)
-	return Str(trainRefresh(7, c.Checkout, "feature", nil, nil))
+	result, err := trainRefresh(context.Background(), 7, c.Checkout, "feature", nil, "")
+	if err != nil {
+		c.T.Fatal(err)
+	}
+	return result.String()
 }
 
 func Test47FinishDraftHandsCapacityWaitToTrainAndLaterAdmits(t *testing.T) {
@@ -115,7 +120,10 @@ func Test1632MergeableBehindOnlyRefreshesForGeneratedOverlap(t *testing.T) {
 	landingInProcess(c)
 	var got []any
 	for _, base := range []string{cleanBase, overlapBase} {
-		conflicts, overlap := trainRefreshRequirements(P.Checkout, base, feature)
+		conflicts, overlap, err := trainRefreshRequirements(context.Background(), P.Checkout, base, feature)
+		if err != nil {
+			t.Fatal(err)
+		}
 		got = append(got, []any{ToAny(conflicts), ToAny(overlap)})
 	}
 	AssertEqualJSON(t, got, Must(`[[[], []], [[], ["generated.txt"]]]`))
@@ -133,7 +141,7 @@ func TestTrainNeverPushesEnqueuedHeadOrDiscardsUnpushedMerge(t *testing.T) {
 		t.Fatal("queued head was pushed or not merged locally")
 	}
 	landingFakeReview(c, head, false)
-	if got := landingRefresh(c); got != "true" {
+	if got := landingRefresh(c); got != "pushed" {
 		t.Fatalf("refresh %s", got)
 	}
 	if c.Git(c.Root, "--git-dir", remote, "rev-parse", "feature") != merged {
@@ -181,7 +189,7 @@ prepare = ["must-not-run"]
 		t.Fatalf("rt: %d %s", result.Code, result.Stderr)
 	}
 	Unlink(reached)
-	if got := landingRefresh(c); got != "true" {
+	if got := landingRefresh(c); got != "pushed" {
 		for _, q := range landingQuestions(c) {
 			landingSkipIfStub(t, Str(Idx(q, "question")))
 		}
@@ -198,7 +206,7 @@ prepare = ["must-not-run"]
 func TestSourceConflictAbortsAndRoutesToCoordinator(t *testing.T) {
 	c := NewIntegrationFixture(t)
 	remote, head := landingCreateGit(c, "source.txt", "")
-	if got := landingRefresh(c); got != "" {
+	if got := landingRefresh(c); got != "stopped" {
 		t.Fatalf("refresh %s", got)
 	}
 	if Exists(filepath.Join(c.Checkout, ".git/MERGE_HEAD")) {

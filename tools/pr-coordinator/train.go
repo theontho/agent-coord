@@ -3,8 +3,11 @@ package main
 // Refresh, validate and land ready PRs handed off by implementers.
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
-	"math"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime/debug"
@@ -12,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/config"
 	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
@@ -19,32 +23,49 @@ import (
 
 const trainWaitingCapacity = "waiting-capacity"
 
-// trainNoDecline is run_step(declined=None).
-const trainNoDecline = math.MinInt
+// trainNoDecline is a step that never declines (any nonzero exit fails).
+const trainNoDecline = -1 << 31
 
-// trainLock is the module LOCK serializing train.json updates in-process.
+// trainLock serializes train.json updates in-process.
 var trainLock sync.Mutex
 
-// Patchable for tests (train.sh, train.review, train.time.sleep, ...).
+// prView is `gh pr view --json
+// state,isDraft,headRefName,headRefOid,baseRefOid,mergeStateStatus`.
+type prView struct {
+	State            string `json:"state"`
+	IsDraft          bool   `json:"isDraft"`
+	HeadRefName      string `json:"headRefName"`
+	HeadRefOid       string `json:"headRefOid"`
+	BaseRefOid       string `json:"baseRefOid"`
+	MergeStateStatus string `json:"mergeStateStatus"`
+}
+
+// trainLanding is a train entry being landed, with the base its head was
+// last read against.
+type trainLanding struct {
+	state.TrainEntry
+	Base string
+}
+
+// Patchable for tests.
 var (
-	trainSh             func(cmd []string, cwd string, timeout float64) (int, string)
-	trainSleep          func(seconds float64)
-	trainTime           func() float64
-	trainReview         func(n int) *Map
-	trainGh             func(o RunOpts, args ...string) *Proc
-	trainPrInfo         func(n int) *Map
-	trainStatus         func(n int, stage, note string)
-	trainNeedAgent      func(n int, why string)
-	trainLand           func(entry *Map)
-	trainRefreshToDraft func(n int, wt, branch, head string, active func() bool)
+	// trainSh runs a command and returns its exit status and output
+	// (standard output, plus standard error when it failed). It fails only
+	// when the command cannot run, times out or ctx ends.
+	trainSh             func(ctx context.Context, argv []string, dir string, timeout time.Duration) (int, string, error)
+	trainSleep          func(ctx context.Context, d time.Duration) error
+	trainReview         func(ctx context.Context, n int) (*PullRequest, error)
+	trainPrInfo         func(ctx context.Context, n int) (*prView, error) // nil when gh cannot say
+	trainStatus         func(ctx context.Context, n int, stage, note string) error
+	trainNeedAgent      func(ctx context.Context, n int, why string) error
+	trainLand           func(ctx context.Context, l *trainLanding) error
+	trainRefreshToDraft func(ctx context.Context, n int, wt, branch, head string, active func() bool) error
 )
 
 func init() {
 	trainSh = trainShImpl
-	trainSleep = sleepSeconds
-	trainTime = UnixNow
+	trainSleep = sleepContext
 	trainReview = landingReview
-	trainGh = Gh
 	trainPrInfo = trainPrInfoImpl
 	trainStatus = trainStatusImpl
 	trainNeedAgent = trainNeedAgentImpl
@@ -55,7 +76,7 @@ func init() {
 
 func trainPath() string { return filepath.Join(P.Data, "train.json") }
 
-func trainQuickTests() []any { return ToAny(P.Cfg.Landing.QuickTests) }
+func trainQuickTests() []string { return P.Cfg.Landing.QuickTests }
 
 // pyPrefix is s[:n] on code points.
 func pyPrefix(s string, n int) string {
@@ -84,313 +105,359 @@ func pyFrom(s string, n int) string {
 	return string(r[n:])
 }
 
-func trainShImpl(cmd []string, cwd string, timeout float64) (int, string) {
-	r := Run(cmd, RunOpts{Cwd: cwd, Capture: true, Timeout: timeout})
-	if r.Code == 0 {
-		return r.Code, r.Stdout
+// optional is s, or nil when it is empty (an unknown head or base).
+func optional(s string) any {
+	if s == "" {
+		return nil
 	}
-	return r.Code, r.Stdout + r.Stderr
+	return s
 }
 
-func trainCLI(args ...string) []string { return CLI(args...) }
+func trainShImpl(ctx context.Context, argv []string, dir string, timeout time.Duration) (int, string, error) {
+	r, err := runCaptureIn(ctx, argv, CmdOpts{Dir: dir, Timeout: timeout})
+	if err != nil {
+		return 0, "", err
+	}
+	if r.Code == 0 {
+		return 0, r.Stdout, nil
+	}
+	return r.Code, r.Stdout + r.Stderr, nil
+}
 
-// trainLockedJSON is locked_json: read (default on error), optionally update
-// and save, under the in-process and file locks.
-func trainLockedJSON(path string, update func(any) any, def any) any {
+// trainLog adds a line to the coordinator log.
+func trainLog(ctx context.Context, msg string) error {
+	_, _, err := trainSh(ctx, CLI("log", msg), "", 0)
+	return err
+}
+
+// trainRead reads train.json without its lock.
+func trainRead() ([]state.TrainEntry, error) { return state.LoadTrain(trainPath()) }
+
+// trainUpdate updates train.json under the in-process and file locks.
+func trainUpdate(update func([]state.TrainEntry) ([]state.TrainEntry, error)) error {
 	trainLock.Lock()
 	defer trainLock.Unlock()
-	release := Locked("train.lock", true, "")
+	release, err := lockFile(filepath.Join(P.Data, "locks", "train.lock"), true)
+	if err != nil {
+		return err
+	}
 	defer release()
-	data := def
-	if raw, err := os.ReadFile(path); err == nil {
-		if v, perr := JSONLoads(raw); perr == nil {
-			data = v
-		}
+	rows, err := state.LoadTrain(trainPath())
+	if err != nil {
+		return err
 	}
-	if update != nil {
-		data = update(data)
-		Save(path, data)
+	if rows, err = update(rows); err != nil {
+		return err
 	}
-	return data
-}
-
-// trainRows iterates a train.json value like `for row in rows`.
-func trainRows(v any) []any {
-	if v == nil {
-		panic(TypeError("expected a list, got null"))
-	}
-	l, ok := v.([]any)
-	if !ok {
-		panic(TypeError(fmt.Sprintf("expected a list, got %s", typeName(v))))
-	}
-	return l
+	return state.SaveTrain(trainPath(), rows)
 }
 
 func trainNow() string { return Strftime("%Y-%m-%d %H:%M", app.Clock.Now()) }
 
-func trainStatusImpl(n int, stage, note string) {
-	trainSh(trainCLI("pr", "--machine", "landing train", "--note", note, strconv.Itoa(n), stage), "", 0)
-	trainSh(trainCLI("log", fmt.Sprintf("train #%d: %s: %s", n, stage, note)), "", 0)
-	trainLockedJSON(trainPath(), func(t any) any {
-		for _, e := range trainRows(t) {
-			if JSONEqual(Idx(e, "pr"), n) {
-				e.(*Map).UpdateKV("stage", stage, "note", note, "at", trainNow())
+func trainStatusImpl(ctx context.Context, n int, stage, note string) error {
+	if _, _, err := trainSh(ctx, CLI("pr", "--machine", "landing train", "--note", note, strconv.Itoa(n), stage), "", 0); err != nil {
+		return err
+	}
+	if err := trainLog(ctx, fmt.Sprintf("train #%d: %s: %s", n, stage, note)); err != nil {
+		return err
+	}
+	return trainUpdate(func(rows []state.TrainEntry) ([]state.TrainEntry, error) {
+		for i := range rows {
+			if rows[i].PR == n {
+				rows[i].Stage, rows[i].Note, rows[i].At = stage, note, trainNow()
 			}
 		}
-		return t
-	}, []any{})
+		return rows, nil
+	})
 }
 
-func trainNeedAgentImpl(n int, why string) {
-	Check(updateQuestions(true, func(qs []state.Question) ([]state.Question, bool) {
+func trainNeedAgentImpl(ctx context.Context, n int, why string) error {
+	if err := updateQuestions(true, func(qs []state.Question) ([]state.Question, bool) {
 		return append(qs, state.Question{
 			ID:       state.TextID(fmt.Sprintf("train-%d-%d", n, int64(UnixNow()))),
 			Agent:    "landing-train",
 			PR:       fmt.Sprintf("#%d", n),
 			Question: why,
 		}), true
-	}))
-	trainStatus(n, "blocked", pyPrefix(why, 200))
+	}); err != nil {
+		return err
+	}
+	return trainStatus(ctx, n, "blocked", pyPrefix(why, 200))
 }
 
-func trainStageIn(row any, stages ...string) bool {
-	stage := row.(*Map).Get("stage")
-	for _, s := range stages {
-		if stage == s {
-			return true
-		}
-	}
-	return false
+// trainParked reports a stage the train does not work on.
+func trainParked(stage string) bool {
+	return stage == trainWaitingCapacity || stage == "blocked" || stage == "closed" || stage == "merged"
 }
+
+// trainAtHead reports a row for head (rows that predate heads match any).
+func trainAtHead(row *state.TrainEntry, head string) bool { return row.Head == "" || row.Head == head }
 
 // trainRegistered: an active (not waiting or parked) entry at this head.
-func trainRegistered(pr int, head string) bool {
-	for _, row := range trainRows(Load(trainPath(), []any{})) {
-		if JSONEqual(Idx(row, "pr"), pr) && JSONEqual(row.(*Map).GetOr("head", head), head) &&
-			!trainStageIn(row, trainWaitingCapacity, "blocked", "closed", "merged") {
-			return true
+func trainRegistered(pr int, head string) (bool, error) {
+	rows, err := trainRead()
+	if err != nil {
+		return false, err
+	}
+	for i := range rows {
+		if rows[i].PR == pr && trainAtHead(&rows[i], head) && !trainParked(rows[i].Stage) {
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
-// TrainRegisterOpts are register's keyword arguments ("" means None).
+// TrainRegisterOpts are register's options.
 type TrainRegisterOpts struct {
 	Readd       bool
 	BlockedOnly bool
-	WaitReason  string
-	Expected    string
+	WaitReason  string // register waiting for readiness capacity, for this reason
+	Expected    string // only re-register the entry with this token
 }
 
-func trainRegister(pr int, wt, head string, o TrainRegisterOpts) {
+func trainRegister(ctx context.Context, pr int, wt, head string, o TrainRegisterOpts) error {
 	wt = Resolve(wt)
 	added := false
 	stage := "new"
 	if o.WaitReason != "" {
 		stage = trainWaitingCapacity
 	}
-	update := func(data any) any {
-		rows := trainRows(data)
-		if o.Expected != "" {
-			found := false
-			for _, row := range rows {
-				if JSONEqual(Idx(row, "pr"), pr) && JSONEqual(row.(*Map).Get("token"), o.Expected) {
-					found = true
-					break
-				}
-			}
-			if !found {
-				return rows
-			}
+	err := trainUpdate(func(rows []state.TrainEntry) ([]state.TrainEntry, error) {
+		if o.Expected != "" && !hasTrainRow(rows, func(r *state.TrainEntry) bool { return r.PR == pr && r.Token == o.Expected }) {
+			return rows, nil
 		}
-		if o.BlockedOnly {
-			found := false
-			for _, row := range rows {
-				if JSONEqual(Idx(row, "pr"), pr) && row.(*Map).Get("stage") == "blocked" {
-					found = true
-					break
-				}
-			}
-			if !found {
-				panic(ValueError(fmt.Sprintf("#%d has no blocked landing train entry", pr)))
-			}
+		if o.BlockedOnly && !hasTrainRow(rows, func(r *state.TrainEntry) bool { return r.PR == pr && r.Stage == "blocked" }) {
+			return nil, fmt.Errorf("#%d has no blocked landing train entry", pr)
 		}
-		for _, r := range rows {
-			row := r.(*Map)
-			if JSONEqual(Idx(row, "pr"), pr) && JSONEqual(row.GetOr("head", head), head) {
-				current := row.Get("stage")
-				if current != "blocked" && current != "closed" && current != "merged" &&
-					!((current == trainWaitingCapacity) != (o.WaitReason != "") ||
-						(o.Readd && !JSONEqual(Idx(row, "worktree"), wt))) {
-					row.SetDefault("head", head)
-					return rows
+		for i := range rows {
+			row := &rows[i]
+			if row.PR != pr || !trainAtHead(row, head) {
+				continue
+			}
+			current := row.Stage
+			if current != "blocked" && current != "closed" && current != "merged" &&
+				!((current == trainWaitingCapacity) != (o.WaitReason != "") || (o.Readd && row.Worktree != wt)) {
+				if row.Head == "" {
+					row.Head = head
 				}
+				return rows, nil
 			}
 		}
 		added = true
-		out := []any{}
+		out := []state.TrainEntry{}
 		for _, row := range rows {
-			if !JSONEqual(Idx(row, "pr"), pr) {
+			if row.PR != pr {
 				out = append(out, row)
 			}
 		}
-		entry := NewMap("pr", pr, "head", head, "worktree", wt, "stage", stage,
-			"added", trainNow(), "token", UUID4Hex())
+		entry := state.TrainEntry{PR: pr, Head: head, Worktree: wt, Stage: stage, Added: trainNow(), Token: UUID4Hex()}
 		if o.WaitReason != "" {
-			entry.UpdateKV("note", o.WaitReason, "at", trainNow())
+			entry.Note, entry.At = o.WaitReason, trainNow()
 		}
-		return append(out, entry)
+		return append(out, entry), nil
+	})
+	if err != nil {
+		return err
 	}
-	trainLockedJSON(trainPath(), update, []any{})
 	switch {
 	case o.WaitReason != "":
 		if added {
-			trainSh(trainCLI("log", fmt.Sprintf("train #%d: %s: %s", pr, stage, o.WaitReason)), "", 0)
+			if err := trainLog(ctx, fmt.Sprintf("train #%d: %s: %s", pr, stage, o.WaitReason)); err != nil {
+				return err
+			}
 		}
 		fmt.Fprintf(app.Stdout, "#%d handed to the landing train (%s); the train will mark it ready when admitted. You can stop now.\n", pr, stage)
 	case added:
-		trainSh(trainCLI("log", fmt.Sprintf("#%d: registered %s with the landing train (%s)", pr, pyPrefix(head, 9), wt)), "", 0)
+		if err := trainLog(ctx, fmt.Sprintf("#%d: registered %s with the landing train (%s)", pr, pyPrefix(head, 9), wt)); err != nil {
+			return err
+		}
 		fmt.Fprintf(app.Stdout, "#%d handed to the landing train (%s); you can stop now.\n", pr, wt)
 	case o.Expected == "":
 		fmt.Fprintf(app.Stdout, "#%d already registered with the landing train at %s.\n", pr, pyPrefix(head, 9))
 	}
+	return nil
 }
 
-// trainRetry is train_retry(n, head, step, **inputs); extra is key/value
-// pairs in call order.
-func trainRetry(n int, head any, step string, extra ...any) *Retry {
-	inputs := map[string]any{"pr": n, "head": head, "settings": P.Cfg.Landing}
+func hasTrainRow(rows []state.TrainEntry, match func(*state.TrainEntry) bool) bool {
+	for i := range rows {
+		if match(&rows[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+// trainRetry limits repeats of a train step for the PR at head ("" when
+// unknown); extra is further input names and values.
+func trainRetry(n int, head string, step string, extra ...any) *Retry {
+	inputs := map[string]any{"pr": n, "head": optional(head), "settings": P.Cfg.Landing}
 	for i := 0; i+1 < len(extra); i += 2 {
 		inputs[extra[i].(string)] = extra[i+1]
 	}
 	return NewRetry(P.Data, "train-"+step, inputs)
 }
 
-func trainRetryLimit(msg string, cause error) *PyErr {
-	return &PyErr{Type: "RetryLimit", Msg: msg, Cause: cause}
+// trainParkError stops the train's work on a PR until an agent acts.
+type trainParkError struct {
+	msg string
+	err error
+}
+
+func (e *trainParkError) Error() string { return e.msg }
+func (e *trainParkError) Unwrap() error { return e.err }
+
+// trainParks reports an error that parks the PR rather than being
+// retried: a refused retry or a park.
+func trainParks(err error) bool {
+	var park *trainParkError
+	var limit *RetryLimitError
+	return errors.As(err, &park) || errors.As(err, &limit)
 }
 
 func trainAlways() bool { return true }
 
-func trainEnqueueChecked(n int, head string, active func() bool) bool {
+func trainEnqueueChecked(ctx context.Context, n int, head string, active func() bool) (bool, error) {
 	if active == nil {
 		active = trainAlways
 	}
 	action := trainRetry(n, head, "enqueue")
-	dropped := trainRetry(n, head, "merge-group").MustPrevious("queue-failed_checks")
+	dropped, err := trainRetry(n, head, "merge-group").Previous("queue-failed_checks")
+	if err != nil {
+		return false, err
+	}
 	if len(dropped) > 0 {
-		panic(trainRetryLimit(fmt.Sprintf("Merge group failed at %s; diagnose before re-enqueueing. Log: %s",
-			pyPrefix(head, 9), Str(dropped[len(dropped)-1])), nil))
+		return false, &trainParkError{msg: fmt.Sprintf("Merge group failed at %s; diagnose before re-enqueueing. Log: %s",
+			pyPrefix(head, 9), dropped[len(dropped)-1])}
 	}
 	for attempt := 0; attempt < 2; attempt++ {
 		if !active() || landingPaused() {
-			return false
+			return false, nil
 		}
-		action.MustCheck()
-		var outcome EnqueueResult
-		var kind, detail string
-		classes := append([]string{"StackError"}, retryActionErrors...)
-		if e := Try(func() { outcome, kind, detail = landingEnqueueResult(n, head, false, active) }, classes...); e != nil {
-			if e.IsA("StackError") {
-				log := action.MustRecord("native-stack", e.Msg)
-				panic(trainRetryLimit(fmt.Sprintf("Native stack landing stopped: %s; log %s", e.Msg, log), e))
+		if err := action.Check(); err != nil {
+			return false, err
+		}
+		outcome, kind, detail, err := landingEnqueueResult(ctx, n, head, false, active)
+		if err != nil {
+			if ctx.Err() != nil || trainParks(err) {
+				return false, err
 			}
-			action.MustRecord(retryErrorClass(e), e.Msg)
-			panic(e)
+			if se := (*StackError)(nil); errors.As(err, &se) {
+				log, rerr := action.Record("native-stack", err.Error())
+				if rerr != nil {
+					return false, rerr
+				}
+				return false, &trainParkError{fmt.Sprintf("Native stack landing stopped: %s; log %s", err, log), err}
+			}
+			if _, rerr := action.Record(failureClass(err), err.Error()); rerr != nil {
+				return false, rerr
+			}
+			return false, err
 		}
 		if outcome == EnqueueQueued {
 			if detail != "" {
-				trainSh(trainCLI("log", fmt.Sprintf("train #%d: %s", n, detail)), "", 0)
+				if err := trainLog(ctx, fmt.Sprintf("train #%d: %s", n, detail)); err != nil {
+					return false, err
+				}
 			}
-			return true
+			return true, nil
 		}
 		if outcome == EnqueueStopped {
 			if strings.HasPrefix(kind, "stack-") {
-				panic(trainRetryLimit(detail, nil))
+				return false, &trainParkError{msg: detail}
 			}
-			return false
+			return false, nil
 		}
-		log := action.MustRecord(kind, detail)
-		if attempt == 0 {
-			action.MustCheck()
-			if !active() || landingPaused() {
-				return false
-			}
-			current := trainReview(n)
-			if current.Len() == 0 || !JSONEqual(Idx(current, "headRefOid"), head) {
-				return false
-			}
-			trainSh(trainCLI("log", fmt.Sprintf("train #%d: re-checking enqueue gate once; log %s", n, log)), "", 0)
-			trainSleep(P.Cfg.Landing.EnqueueRetrySeconds)
-		}
-	}
-	action.MustCheck()
-	return false
-}
-
-// trainGhJSON is gh_json: parsed stdout of a successful gh call that printed
-// an object or array, else nil.
-func trainGhJSON(args ...string) any {
-	code, out := trainSh(GhArgv(args...), "", 0)
-	trimmed := strings.TrimSpace(out)
-	if code == 0 && (strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[")) {
-		v, err := JSONLoadsString(out)
+		log, err := action.Record(kind, detail)
 		if err != nil {
-			panic(err)
+			return false, err
 		}
-		return v
+		if attempt == 0 {
+			if err := action.Check(); err != nil {
+				return false, err
+			}
+			if !active() || landingPaused() {
+				return false, nil
+			}
+			current, err := trainReview(ctx, n)
+			if err != nil {
+				return false, err
+			}
+			if current.HeadRefOid == "" || current.HeadRefOid != head {
+				return false, nil
+			}
+			if err := trainLog(ctx, fmt.Sprintf("train #%d: re-checking enqueue gate once; log %s", n, log)); err != nil {
+				return false, err
+			}
+			if err := trainSleep(ctx, seconds(P.Cfg.Landing.EnqueueRetrySeconds)); err != nil {
+				return false, err
+			}
+		}
 	}
-	return nil
+	return false, action.Check()
 }
 
-func trainPrInfoImpl(n int) *Map {
-	v := trainGhJSON("pr", "view", strconv.Itoa(n), "--json", "state,isDraft,headRefName,headRefOid,baseRefOid,mergeStateStatus")
-	if v == nil {
-		return nil
+// trainGhJSON decodes the output of a successful gh call that printed an
+// object or array into v, and reports whether it did.
+func trainGhJSON(ctx context.Context, v any, args ...string) (bool, error) {
+	code, out, err := trainSh(ctx, GhArgv(args...), "", 0)
+	if err != nil {
+		return false, err
 	}
-	m, ok := v.(*Map)
-	if !ok {
-		panic(TypeError("list indices must be integers or slices, not str"))
+	trimmed := strings.TrimSpace(out)
+	if code != 0 || !(strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[")) {
+		return false, nil
 	}
-	return m
+	if err := json.Unmarshal([]byte(out), v); err != nil {
+		return false, fmt.Errorf("gh %s: %w", args[0], err)
+	}
+	return true, nil
 }
 
-func trainInQueue(n int) bool { return landingQueued(n) }
-
-func trainLastRemoval(n int) (any, any) {
-	nodes := IdxList(landingPull(n, "timelineItems(last:1,itemTypes:[REMOVED_FROM_MERGE_QUEUE_EVENT])"+
-		"{nodes{... on RemovedFromMergeQueueEvent{reason createdAt}}}"), "timelineItems", "nodes")
-	if len(nodes) == 0 {
-		return nil, nil
+func trainPrInfoImpl(ctx context.Context, n int) (*prView, error) {
+	var info prView
+	ok, err := trainGhJSON(ctx, &info, "pr", "view", strconv.Itoa(n), "--json", "state,isDraft,headRefName,headRefOid,baseRefOid,mergeStateStatus")
+	if err != nil || !ok {
+		return nil, err
 	}
-	return Idx(nodes[0], "reason"), Idx(nodes[0], "createdAt")
+	return &info, nil
 }
 
-func trainChecksReady(n int) (bool, bool, []any) { return landingChecks(n) }
+// trainLastRemoval is the PR's latest removal from the merge queue.
+func trainLastRemoval(ctx context.Context, n int) (reason, at string, err error) {
+	pr, err := landingPull(ctx, n, "timelineItems(last:1,itemTypes:[REMOVED_FROM_MERGE_QUEUE_EVENT])"+
+		"{nodes{... on RemovedFromMergeQueueEvent{reason createdAt}}}")
+	if err != nil || len(pr.TimelineItems.Nodes) == 0 {
+		return "", "", err
+	}
+	return pr.TimelineItems.Nodes[0].Reason, pr.TimelineItems.Nodes[0].CreatedAt, nil
+}
 
 // trainOnlyCancelledRun: a workflow run's only non-success jobs are
 // cancelled ones (plus aggregate gates).
-func trainOnlyCancelledRun(runID any) bool {
-	code, out := trainSh(GhArgv("run", "view", Str(runID), "--json", "jobs"), "", 0)
-	jobs := []any{}
+func trainOnlyCancelledRun(ctx context.Context, runID string) (bool, error) {
+	code, out, err := trainSh(ctx, GhArgv("run", "view", runID, "--json", "jobs"), "", 0)
+	if err != nil {
+		return false, err
+	}
+	var run struct {
+		Jobs []runJob `json:"jobs"`
+	}
 	if code == 0 {
-		v, err := JSONLoadsString(out)
-		if err != nil {
-			panic(err)
+		if err := json.Unmarshal([]byte(out), &run); err != nil {
+			return false, fmt.Errorf("gh run view %s: %w", runID, err)
 		}
-		jobs = IdxList(v, "jobs")
 	}
 	aggregates := map[string]bool{}
 	for _, a := range P.Cfg.Landing.AggregateChecks {
 		aggregates[a] = true
 	}
-	return trainOnlyCancelledJobs(jobs, aggregates)
+	return trainOnlyCancelledJobs(run.Jobs, aggregates), nil
 }
 
-func trainOnlyCancelledJobs(jobs []any, aggregates map[string]bool) bool {
+func trainOnlyCancelledJobs(jobs []runJob, aggregates map[string]bool) bool {
 	anyCancelled := false
 	for _, j := range jobs {
-		if j.(*Map).Get("conclusion") == "cancelled" {
+		if j.Conclusion == "cancelled" {
 			anyCancelled = true
 			break
 		}
@@ -399,105 +466,140 @@ func trainOnlyCancelledJobs(jobs []any, aggregates map[string]bool) bool {
 		return false
 	}
 	for _, j := range jobs {
-		job := j.(*Map)
-		c := job.Get("conclusion")
-		if c == "success" || c == "skipped" || c == "neutral" || c == "cancelled" {
-			continue
+		switch c := j.Conclusion; {
+		case c == "success" || c == "skipped" || c == "neutral" || c == "cancelled":
+		case c == "failure" && aggregates[j.Name]:
+		default:
+			return false
 		}
-		name, ok := job.Get("name").(string)
-		if c == "failure" && ok && aggregates[name] {
-			continue
-		}
-		return false
 	}
 	return true
 }
 
-func trainOnlyCancelled(n int) bool {
-	runs, _ := trainGhJSON("run", "list", "--event", "merge_group", "--limit", "40", "--json", "databaseId,headBranch").([]any)
+func trainOnlyCancelled(ctx context.Context, n int) (bool, error) {
+	var runs []struct {
+		DatabaseID int64  `json:"databaseId"`
+		HeadBranch string `json:"headBranch"`
+	}
+	if _, err := trainGhJSON(ctx, &runs, "run", "list", "--event", "merge_group", "--limit", "40", "--json", "databaseId,headBranch"); err != nil {
+		return false, err
+	}
 	for _, run := range runs {
-		if strings.Contains(IdxStr(run, "headBranch"), fmt.Sprintf("pr-%d-", n)) {
-			return trainOnlyCancelledRun(Idx(run, "databaseId"))
+		if strings.Contains(run.HeadBranch, fmt.Sprintf("pr-%d-", n)) {
+			return trainOnlyCancelledRun(ctx, strconv.FormatInt(run.DatabaseID, 10))
 		}
 	}
-	return false
+	return false, nil
 }
 
 func trainUTCStamp() string { return Strftime("%Y-%m-%dT%H:%M:%SZ", app.Clock.Now().UTC()) }
 
-// trainWaitMergedOrRemoved returns true once merged, false when parked; it
-// also returns false (Python None) when the entry is withdrawn.
-func trainWaitMergedOrRemoved(n int, head, since string, active func() bool) bool {
+// trainWaitMergedOrRemoved returns true once merged, false when parked or
+// withdrawn.
+func trainWaitMergedOrRemoved(ctx context.Context, n int, head, since string, active func() bool) (bool, error) {
 	if active == nil {
 		active = trainAlways
 	}
 	action := trainRetry(n, head, "merge-group")
 	for active() {
-		info := trainPrInfo(n)
-		if info != nil && Idx(info, "state") == "MERGED" {
-			trainStatus(n, "merged", "landed by the train")
-			return true
+		info, err := trainPrInfo(ctx, n)
+		if err != nil {
+			return false, err
 		}
-		if !trainInQueue(n) {
-			reason, at := trainLastRemoval(n)
-			if Truthy(at) && Str(at) >= since {
+		if info != nil && info.State == "MERGED" {
+			return true, trainStatus(ctx, n, "merged", "landed by the train")
+		}
+		queued, err := landingQueued(ctx, n)
+		if err != nil {
+			return false, err
+		}
+		if !queued {
+			reason, at, err := trainLastRemoval(ctx, n)
+			if err != nil {
+				return false, err
+			}
+			if at != "" && at >= since {
 				if landingPaused() {
-					trainSleep(120)
+					if err := trainSleep(ctx, 120*time.Second); err != nil {
+						return false, err
+					}
 					continue
 				}
-				cancelled := reason == "failed_checks" && trainOnlyCancelled(n)
-				if cancelled && (info == nil || !JSONEqual(Idx(info, "headRefOid"), head)) {
-					trainNeedAgent(n, fmt.Sprintf("#%d: cancellation-only retry could not safely enqueue; head changed.", n))
-					return false
+				cancelled := false
+				if reason == "failed_checks" {
+					if cancelled, err = trainOnlyCancelled(ctx, n); err != nil {
+						return false, err
+					}
 				}
-				if cancelled && len(action.MustPrevious("queue-cancelled")) == 0 {
+				if cancelled && (info == nil || info.HeadRefOid != head) {
+					return false, trainNeedAgent(ctx, n, fmt.Sprintf("#%d: cancellation-only retry could not safely enqueue; head changed.", n))
+				}
+				retried, err := action.Previous("queue-cancelled")
+				if err != nil {
+					return false, err
+				}
+				if cancelled && len(retried) == 0 {
 					// The merge-group run was cancelled (queue rebuilt), not failed: re-enqueue once.
 					if !active() {
-						return false
+						return false, nil
 					}
-					action.MustRecord("queue-cancelled", fmt.Sprintf("Merge-group cancellation at %s.", Str(at)))
-					if !trainEnqueueChecked(n, head, active) {
-						trainNeedAgent(n, fmt.Sprintf("#%d: cancellation-only retry could not safely enqueue.", n))
-						return false
+					if _, err := action.Record("queue-cancelled", fmt.Sprintf("Merge-group cancellation at %s.", at)); err != nil {
+						return false, err
 					}
-					trainStatus(n, "queued", "merge-group run was cancelled (queue rebuilt); re-enqueued")
+					queued, err := trainEnqueueChecked(ctx, n, head, active)
+					if err != nil {
+						return false, err
+					}
+					if !queued {
+						return false, trainNeedAgent(ctx, n, fmt.Sprintf("#%d: cancellation-only retry could not safely enqueue.", n))
+					}
+					if err := trainStatus(ctx, n, "queued", "merge-group run was cancelled (queue rebuilt); re-enqueued"); err != nil {
+						return false, err
+					}
 					since = trainUTCStamp()
-					trainSleep(120)
+					if err := trainSleep(ctx, 120*time.Second); err != nil {
+						return false, err
+					}
 					continue
 				}
-				why := fmt.Sprintf("#%d was removed from the merge queue (%s at %s); look at the merge-group run.", n, Str(reason), Str(at))
-				log := action.MustRecord("queue-"+Str(reason), why)
-				trainNeedAgent(n, why+" Log: "+log)
-				return false
+				why := fmt.Sprintf("#%d was removed from the merge queue (%s at %s); look at the merge-group run.", n, reason, at)
+				log, err := action.Record("queue-"+reason, why)
+				if err != nil {
+					return false, err
+				}
+				return false, trainNeedAgent(ctx, n, why+" Log: "+log)
 			}
 		}
-		trainSleep(180)
+		if err := trainSleep(ctx, 180*time.Second); err != nil {
+			return false, err
+		}
 	}
-	return false
+	return false, nil
 }
 
 // trainSettledHead gives GitHub time to report our own just-pushed head
 // before calling it foreign.
-func trainSettledHead(n int, expected string, attempts int, pause float64) string {
-	read := func() any {
-		info := trainPrInfo(n)
-		if info == nil {
-			return nil
+func trainSettledHead(ctx context.Context, n int, expected string, attempts int, pause time.Duration) (string, error) {
+	read := func() (string, error) {
+		info, err := trainPrInfo(ctx, n)
+		if err != nil || info == nil {
+			return "", err
 		}
-		return Idx(info, "headRefOid")
+		return info.HeadRefOid, nil
 	}
-	head := read()
-	for i := 0; i < attempts; i++ {
-		if JSONEqual(head, expected) {
-			break
+	head, err := read()
+	for i := 0; err == nil && i < attempts && head != expected; i++ {
+		if err = trainSleep(ctx, pause); err == nil {
+			head, err = read()
 		}
-		trainSleep(pause)
-		head = read()
 	}
-	if head == nil {
-		panic(RuntimeError("could not read PR state"))
+	if err != nil {
+		return "", err
 	}
-	return Str(head)
+	if head == "" {
+		return "", errors.New("could not read PR state")
+	}
+	return head, nil
 }
 
 func trainAllGenerated(paths []string) bool {
@@ -509,16 +611,38 @@ func trainAllGenerated(paths []string) bool {
 	return true
 }
 
-// trainRefresh merges the base, regenerates and pushes. It returns nil
-// (stopped, an agent was asked), false (nothing to do), true (pushed) or
-// "queued".
-func trainRefresh(n int, wt, branch string, active func() bool, draftHead *string) any {
+// refreshResult is what a refresh did.
+type refreshResult int
+
+const (
+	refreshStopped   refreshResult = iota // stopped; an agent was asked or the entry withdrawn
+	refreshUnchanged                      // the head already contains the base
+	refreshPushed                         // a refreshed head was pushed
+	refreshQueued                         // the PR is in the merge queue; nothing pushed
+)
+
+func (r refreshResult) String() string {
+	return [...]string{"stopped", "unchanged", "pushed", "queued"}[r]
+}
+
+// trainRefresh merges the base, regenerates and pushes. draftHead, when
+// not empty, is the draft head the refresh may replace.
+func trainRefresh(ctx context.Context, n int, wt, branch string, active func() bool, draftHead string) (refreshResult, error) {
 	if active == nil {
 		active = trainAlways
 	}
+	sh := func(timeout time.Duration, argv ...string) (int, string, error) {
+		return trainSh(ctx, argv, wt, timeout)
+	}
+	ask := func(why string) (refreshResult, error) { return refreshStopped, trainNeedAgent(ctx, n, why) }
 	remoteBranch := P.Remote + "/" + branch
-	trainGitStep(wt, "fetch", "-q", P.Remote, P.Base, branch)
-	_, out := trainSh([]string{"git", "status", "--porcelain", "--untracked-files=no"}, wt, 0)
+	if _, err := trainGitStep(ctx, wt, "fetch", "-q", P.Remote, P.Base, branch); err != nil {
+		return 0, err
+	}
+	_, out, err := sh(0, "git", "status", "--porcelain", "--untracked-files=no")
+	if err != nil {
+		return 0, err
+	}
 	var dirty []string
 	for _, line := range splitLines(out) {
 		if strings.TrimSpace(line) != "" {
@@ -527,78 +651,121 @@ func trainRefresh(n int, wt, branch string, active func() bool, draftHead *strin
 	}
 	if len(dirty) > 0 && trainAllGenerated(dirty) {
 		// Leftover regeneration from an interrupted refresh: it is regenerated below anyway.
-		trainGitStep(wt, append([]string{"checkout", "--"}, dirty...)...)
+		if _, err := trainGitStep(ctx, wt, append([]string{"checkout", "--"}, dirty...)...); err != nil {
+			return 0, err
+		}
 		out = ""
 	}
 	if strings.TrimSpace(out) != "" {
-		trainNeedAgent(n, fmt.Sprintf("#%d: worktree %s has uncommitted changes; train won't touch it.", n, wt))
-		return nil
+		return ask(fmt.Sprintf("#%d: worktree %s has uncommitted changes; train won't touch it.", n, wt))
 	}
 	// Keep unpushed local commits (e.g. an agent's conflict resolution) when they build on the remote branch.
-	_, cur := trainSh([]string{"git", "rev-parse", "--abbrev-ref", "HEAD"}, wt, 0)
-	ahead := strings.TrimSpace(cur) == branch
-	if ahead {
-		code, _ := trainSh([]string{"git", "merge-base", "--is-ancestor", remoteBranch, "HEAD"}, wt, 0)
+	_, cur, err := sh(0, "git", "rev-parse", "--abbrev-ref", "HEAD")
+	if err != nil {
+		return 0, err
+	}
+	onBranch := strings.TrimSpace(cur) == branch
+	ahead := false
+	if onBranch {
+		code, _, err := sh(0, "git", "merge-base", "--is-ancestor", remoteBranch, "HEAD")
+		if err != nil {
+			return 0, err
+		}
 		ahead = code == 0
 	}
 	if !ahead {
 		// Never destroy divergent commits (or switch an unrelated branch in a supplied worktree).
-		diverged := strings.TrimSpace(cur) != branch
+		diverged := !onBranch
 		if !diverged {
-			code, _ := trainSh([]string{"git", "merge-base", "--is-ancestor", "HEAD", remoteBranch}, wt, 0)
+			code, _, err := sh(0, "git", "merge-base", "--is-ancestor", "HEAD", remoteBranch)
+			if err != nil {
+				return 0, err
+			}
 			diverged = code != 0
 		}
 		if diverged {
-			trainNeedAgent(n, fmt.Sprintf("#%d: worktree branch is wrong or diverged; local commits left intact.", n))
-			return nil
+			return ask(fmt.Sprintf("#%d: worktree branch is wrong or diverged; local commits left intact.", n))
 		}
-		trainGitStep(wt, "merge", "--ff-only", remoteBranch)
+		if _, err := trainGitStep(ctx, wt, "merge", "--ff-only", remoteBranch); err != nil {
+			return 0, err
+		}
 	}
-	_, localOnly := trainSh([]string{"git", "rev-list", "--count", remoteBranch + "..HEAD"}, wt, 0)
-	code, _ := trainSh([]string{"git", "merge-base", "--is-ancestor", P.BaseRef(), "HEAD"}, wt, 0)
+	_, localOnly, err := sh(0, "git", "rev-list", "--count", remoteBranch+"..HEAD")
+	if err != nil {
+		return 0, err
+	}
+	code, _, err := sh(0, "git", "merge-base", "--is-ancestor", P.BaseRef(), "HEAD")
+	if err != nil {
+		return 0, err
+	}
 	if lo := strings.TrimSpace(localOnly); code == 0 && lo != "" && lo != "0" {
 		code = 1 // main already merged locally but unpushed: still run regen/gate/push below
 	}
 	if code == 0 {
-		return false
+		return refreshUnchanged, nil
 	}
-	code, out = trainSh([]string{"git", "-c", "merge.generated.driver=true", "merge", "--no-edit", P.BaseRef()}, wt, 0)
+	if code, out, err = sh(0, "git", "-c", "merge.generated.driver=true", "merge", "--no-edit", P.BaseRef()); err != nil {
+		return 0, err
+	}
 	if code != 0 {
-		_, conflicted := trainSh([]string{"git", "diff", "--name-only", "--diff-filter=U"}, wt, 0)
+		_, conflicted, err := sh(0, "git", "diff", "--name-only", "--diff-filter=U")
+		if err != nil {
+			return 0, err
+		}
 		files := splitLines(conflicted)
 		if len(files) == 0 {
-			panic(RuntimeError("git merge failed: " + pySuffix(out, 500)))
+			return 0, errors.New("git merge failed: " + pySuffix(out, 500))
 		}
 		if !trainAllGenerated(files) {
-			trainSh([]string{"git", "merge", "--abort"}, wt, 0)
-			trainNeedAgent(n, fmt.Sprintf("#%d: merging main conflicts in source files %s; needs an agent to resolve.", n, Repr(ToAny(files))))
-			return nil
+			if _, _, err := sh(0, "git", "merge", "--abort"); err != nil {
+				return 0, err
+			}
+			return ask(fmt.Sprintf("#%d: merging main conflicts in source files %s; needs an agent to resolve.", n, Repr(ToAny(files))))
 		}
 		for _, f := range files {
 			// Take main's side. If main deleted the file (modify/delete), delete it too; never resurrect it.
-			onMain, _ := trainSh([]string{"git", "cat-file", "-e", P.BaseRef() + ":" + f}, wt, 0)
+			onMain, _, err := sh(0, "git", "cat-file", "-e", P.BaseRef()+":"+f)
+			if err != nil {
+				return 0, err
+			}
+			steps := [][]string{{"rm", "-q", "--", f}}
 			if onMain == 0 {
-				trainGitStep(wt, "checkout", "--theirs", "--", f)
-				trainGitStep(wt, "add", "--", f)
-			} else {
-				trainGitStep(wt, "rm", "-q", "--", f)
+				steps = [][]string{{"checkout", "--theirs", "--", f}, {"add", "--", f}}
+			}
+			for _, step := range steps {
+				if _, err := trainGitStep(ctx, wt, step...); err != nil {
+					return 0, err
+				}
 			}
 		}
-		trainGitStep(wt, "-c", "core.editor=true", "commit", "--no-edit", "-q")
+		if _, err := trainGitStep(ctx, wt, "-c", "core.editor=true", "commit", "--no-edit", "-q"); err != nil {
+			return 0, err
+		}
 	}
-	_, gone := trainSh([]string{"git", "diff", "--name-only", "--diff-filter=A", P.BaseRef(), "HEAD"}, wt, 0)
+	_, gone, err := sh(0, "git", "diff", "--name-only", "--diff-filter=A", P.BaseRef(), "HEAD")
+	if err != nil {
+		return 0, err
+	}
 	var stale []string
 	for _, f := range splitLines(gone) {
 		if !P.GeneratedFull(f) {
 			continue
 		}
-		if _, h := trainSh([]string{"git", "log", "-1", "--format=%h", P.BaseRef(), "--", f}, wt, 0); strings.TrimSpace(h) != "" {
+		_, h, err := sh(0, "git", "log", "-1", "--format=%h", P.BaseRef(), "--", f)
+		if err != nil {
+			return 0, err
+		}
+		if strings.TrimSpace(h) != "" {
 			stale = append(stale, f)
 		}
 	}
 	if len(stale) > 0 { // generated file main deleted but this PR still carries: remove it
-		trainGitStep(wt, append([]string{"rm", "-q", "--"}, stale...)...)
-		trainGitStep(wt, "commit", "-q", "-m", "Drop generated files that main no longer tracks")
+		if _, err := trainGitStep(ctx, wt, append([]string{"rm", "-q", "--"}, stale...)...); err != nil {
+			return 0, err
+		}
+		if _, err := trainGitStep(ctx, wt, "commit", "-q", "-m", "Drop generated files that main no longer tracks"); err != nil {
+			return 0, err
+		}
 	}
 	for _, step := range []struct {
 		name string
@@ -606,25 +773,33 @@ func trainRefresh(n int, wt, branch string, active func() bool, draftHead *strin
 	}{{"provision", P.Cfg.Landing.Provision}, {"regenerate", P.Cfg.Landing.Regenerate}} {
 		command := P.Expand(step.cmd, map[string]any{"worktree": wt, "pr": n})
 		if len(command) > 0 {
-			code, out, log := trainRunStep(n, wt, step.name, command, 1800, trainNoDecline)
+			code, out, log, err := trainRunStep(ctx, n, wt, step.name, command, 1800*time.Second, trainNoDecline)
+			if err != nil {
+				return 0, err
+			}
 			if code != 0 {
-				trainNeedAgent(n, fmt.Sprintf("#%d: %s failed after merging the base; log %s\n%s", n, step.name, log, pySuffix(out, 1500)))
-				return nil
+				return ask(fmt.Sprintf("#%d: %s failed after merging the base; log %s\n%s", n, step.name, log, pySuffix(out, 1500)))
 			}
 		}
 	}
-	_, changed := trainSh([]string{"git", "status", "--porcelain"}, wt, 0)
+	_, changed, err := sh(0, "git", "status", "--porcelain")
+	if err != nil {
+		return 0, err
+	}
 	if strings.TrimSpace(changed) != "" {
 		var paths []string
 		for _, line := range splitLines(changed) {
 			paths = append(paths, pyFrom(line, 3))
 		}
 		if !trainAllGenerated(paths) {
-			trainNeedAgent(n, fmt.Sprintf("#%d: regeneration modified non-generated files; review %s.", n, wt))
-			return nil
+			return ask(fmt.Sprintf("#%d: regeneration modified non-generated files; review %s.", n, wt))
 		}
-		trainGitStep(wt, append([]string{"add", "-A", "--"}, paths...)...)
-		trainGitStep(wt, "commit", "-q", "-m", "Regenerate references after merging the base")
+		if _, err := trainGitStep(ctx, wt, append([]string{"add", "-A", "--"}, paths...)...); err != nil {
+			return 0, err
+		}
+		if _, err := trainGitStep(ctx, wt, "commit", "-q", "-m", "Regenerate references after merging the base"); err != nil {
+			return 0, err
+		}
 	}
 	gate := P.Expand(P.Cfg.Landing.QuickGate, map[string]any{"worktree": wt, "pr": n})
 	quick := trainExistingTests(wt)
@@ -633,12 +808,16 @@ func trainRefresh(n int, wt, branch string, active func() bool, draftHead *strin
 		host := P.Cfg.Landing.QuickHost
 		if host != "" {
 			args := append([]string{"rt", "--admit-now", host, wt, "--"}, gate...)
-			code, out, log = trainRunStep(n, wt, "quick-gate", trainCLI(append(args, quick...)...), 5400, remoteRtNotAdmitted)
+			if code, out, log, err = trainRunStep(ctx, n, wt, "quick-gate", CLI(append(args, quick...)...), 5400*time.Second, remoteRtNotAdmitted); err != nil {
+				return 0, err
+			}
 		}
 		if host == "" || code == remoteRtNotAdmitted {
 			command := P.Expand(P.Cfg.Landing.QuickLocalPrefix, map[string]any{"pr": n})
 			argv := append(append(append([]string{}, command...), gate...), quick...)
-			code, out, log = trainRunStep(n, wt, "quick-gate", argv, 5400, trainNoDecline)
+			if code, out, log, err = trainRunStep(ctx, n, wt, "quick-gate", argv, 5400*time.Second, trainNoDecline); err != nil {
+				return 0, err
+			}
 		}
 	}
 	if code != 0 {
@@ -649,77 +828,102 @@ func trainRefresh(n int, wt, branch string, active func() bool, draftHead *strin
 			}
 		}
 		tail := pySuffix(strings.Join(kept, "\n"), 1500)
-		trainNeedAgent(n, fmt.Sprintf("#%d: quick gate failed after merging main + regen; log %s\n%s", n, log, tail))
-		return nil
+		return ask(fmt.Sprintf("#%d: quick gate failed after merging main + regen; log %s\n%s", n, log, tail))
 	}
 	if !active() {
-		return nil
+		return refreshStopped, nil
 	}
-	current := trainReview(n)
-	if current.Len() > 0 && Truthy(Idx(current, "mergeQueueEntry")) {
-		return "queued" // preserve any unpushed local resolutions
+	current, err := trainReview(ctx, n)
+	if err != nil {
+		return 0, err
 	}
-	remoteHead := strings.TrimSpace(trainGitStep(wt, "rev-parse", remoteBranch))
+	if current.MergeQueueEntry != nil {
+		return refreshQueued, nil // preserve any unpushed local resolutions
+	}
+	remoteHead, err := trainGitStep(ctx, wt, "rev-parse", remoteBranch)
+	if err != nil {
+		return 0, err
+	}
+	remoteHead = strings.TrimSpace(remoteHead)
 	var allowed bool
-	if draftHead == nil {
+	if draftHead == "" {
 		allowed = landingEligible(current, DefaultEligible())
 	} else {
-		allowed = current.Len() > 0 && Truthy(Idx(current, "isDraft")) && remoteHead == *draftHead &&
-			landingEligible(current.Copy().Set("isDraft", false), DefaultEligible())
+		ready := *current
+		ready.IsDraft = false
+		allowed = current.IsDraft && remoteHead == draftHead && landingEligible(&ready, DefaultEligible())
 	}
-	if !allowed || !JSONEqual(Idx(current, "headRefOid"), remoteHead) {
-		trainNeedAgent(n, fmt.Sprintf("#%d: head or eligibility changed during refresh; no push made.", n))
-		return nil
+	if !allowed || current.HeadRefOid != remoteHead {
+		return ask(fmt.Sprintf("#%d: head or eligibility changed during refresh; no push made.", n))
 	}
 	if !active() {
-		return nil
+		return refreshStopped, nil
 	}
-	code, out, log = trainRunStep(n, wt, "push", []string{"git", "push", "-q", P.Remote, "HEAD:refs/heads/" + branch}, 180, trainNoDecline)
+	code, out, log, err = trainRunStep(ctx, n, wt, "push", []string{"git", "push", "-q", P.Remote, "HEAD:refs/heads/" + branch}, 180*time.Second, trainNoDecline)
+	if err != nil {
+		return 0, err
+	}
 	if code != 0 {
-		trainNeedAgent(n, fmt.Sprintf("#%d: push failed; log %s: %s", n, log, pySuffix(out, 500)))
-		return nil
+		return ask(fmt.Sprintf("#%d: push failed; log %s: %s", n, log, pySuffix(out, 500)))
 	}
-	return true
+	return refreshPushed, nil
 }
 
-// trainGitStep runs git in wt (timeout 180 s) and raises on failure.
-func trainGitStep(wt string, args ...string) string {
-	code, out := trainSh(append([]string{"git"}, args...), wt, 180)
-	if code != 0 {
-		panic(RuntimeError(fmt.Sprintf("git %s failed: %s", args[0], pySuffix(out, 500))))
+// trainGitStep runs git in wt (timeout 180 s) and fails when git does.
+func trainGitStep(ctx context.Context, wt string, args ...string) (string, error) {
+	code, out, err := trainSh(ctx, append([]string{"git"}, args...), wt, 180*time.Second)
+	if err != nil {
+		return "", err
 	}
-	return out
+	if code != 0 {
+		return "", fmt.Errorf("git %s failed: %s", args[0], pySuffix(out, 500))
+	}
+	return out, nil
 }
 
 // trainRefreshRequirements returns conflicts and shared generated paths
 // (sorted), not mere distance from base.
-func trainRefreshRequirements(wt, base, head string) ([]string, []string) {
-	ancestor := strings.TrimSpace(trainGitStep(wt, "merge-base", base, head))
-	if ancestor == base {
-		return []string{}, []string{}
+func trainRefreshRequirements(ctx context.Context, wt, base, head string) (conflicts, overlap []string, err error) {
+	ancestor, err := trainGitStep(ctx, wt, "merge-base", base, head)
+	if err != nil {
+		return nil, nil, err
 	}
-	changes := func(tip string) map[string]bool {
-		out := trainGitStep(wt, "diff", "--name-only", "--no-renames", "-z", ancestor, tip, "--")
+	ancestor = strings.TrimSpace(ancestor)
+	if ancestor == base {
+		return []string{}, []string{}, nil
+	}
+	changes := func(tip string) (map[string]bool, error) {
+		out, err := trainGitStep(ctx, wt, "diff", "--name-only", "--no-renames", "-z", ancestor, tip, "--")
 		set := map[string]bool{}
 		for _, p := range strings.Split(strings.TrimRight(out, "\x00"), "\x00") {
 			set[p] = true
 		}
-		return set
+		return set, err
 	}
-	onBase, onHead := changes(base), changes(head)
-	overlap := []string{}
+	onBase, err := changes(base)
+	if err != nil {
+		return nil, nil, err
+	}
+	onHead, err := changes(head)
+	if err != nil {
+		return nil, nil, err
+	}
+	overlap = []string{}
 	for p := range onBase {
 		if onHead[p] && P.GeneratedFull(p) {
 			overlap = append(overlap, p)
 		}
 	}
 	sort.Strings(overlap)
-	code, out := trainSh([]string{"git", "-c", "merge.generated.driver=git merge-file --marker-size=%L %A %O %B",
-		"merge-tree", "--write-tree", "--name-only", base, head}, wt, 90)
-	if code != 0 && code != 1 {
-		panic(RuntimeError("could not compute merge requirements: " + pySuffix(out, 500)))
+	code, out, err := trainSh(ctx, []string{"git", "-c", laneDriver,
+		"merge-tree", "--write-tree", "--name-only", base, head}, wt, 90*time.Second)
+	if err != nil {
+		return nil, nil, err
 	}
-	conflicts := []string{}
+	if code != 0 && code != 1 {
+		return nil, nil, errors.New("could not compute merge requirements: " + pySuffix(out, 500))
+	}
+	conflicts = []string{}
 	if code != 0 {
 		first, _, _ := strings.Cut(out, "\n\n")
 		lines := splitLines(first)
@@ -731,24 +935,43 @@ func trainRefreshRequirements(wt, base, head string) ([]string, []string) {
 			}
 		}
 		if len(conflicts) == 0 {
-			panic(RuntimeError("could not identify files requiring conflict resolution"))
+			return nil, nil, errors.New("could not identify files requiring conflict resolution")
 		}
 	}
-	return conflicts, overlap
+	return conflicts, overlap, nil
 }
 
-func trainLatestRequirements(n int, head string) (string, []string, []string) {
+// trainRequirements is what landing a head on the latest base requires.
+type trainRequirements struct {
+	base               string
+	conflicts, overlap []string
+}
+
+func trainLatestRequirements(ctx context.Context, n int, head string) (trainRequirements, error) {
 	ref := fmt.Sprintf("refs/coord/train/%d", n)
-	trainGitStep(P.Checkout, "fetch", "-q", P.Remote, P.Base, fmt.Sprintf("+pull/%d/head:%s", n, ref))
-	if strings.TrimSpace(trainGitStep(P.Checkout, "rev-parse", ref)) != head {
-		panic(ValueError(fmt.Sprintf("#%d: head changed outside the train", n)))
+	if _, err := trainGitStep(ctx, P.Checkout, "fetch", "-q", P.Remote, P.Base, fmt.Sprintf("+pull/%d/head:%s", n, ref)); err != nil {
+		return trainRequirements{}, err
 	}
-	base := strings.TrimSpace(trainGitStep(P.Checkout, "rev-parse", P.BaseRef()))
-	conflicts, overlap := trainRefreshRequirements(P.Checkout, base, head)
-	return base, conflicts, overlap
+	fetched, err := trainGitStep(ctx, P.Checkout, "rev-parse", ref)
+	if err != nil {
+		return trainRequirements{}, err
+	}
+	if strings.TrimSpace(fetched) != head {
+		return trainRequirements{}, fmt.Errorf("#%d: head changed outside the train", n)
+	}
+	base, err := trainGitStep(ctx, P.Checkout, "rev-parse", P.BaseRef())
+	if err != nil {
+		return trainRequirements{}, err
+	}
+	base = strings.TrimSpace(base)
+	conflicts, overlap, err := trainRefreshRequirements(ctx, P.Checkout, base, head)
+	return trainRequirements{base, conflicts, overlap}, err
 }
 
-func trainUnresolvedSourceConflicts(n int, wt, head, base string, conflicts []string) bool {
+// trainUnresolvedSourceConflicts asks an agent (and reports true) when
+// source files conflict with the base and the worktree has not resolved
+// them.
+func trainUnresolvedSourceConflicts(ctx context.Context, n int, wt, head, base string, conflicts []string) (bool, error) {
 	var source []string
 	for _, p := range conflicts {
 		if !P.GeneratedFull(p) {
@@ -756,475 +979,692 @@ func trainUnresolvedSourceConflicts(n int, wt, head, base string, conflicts []st
 		}
 	}
 	if len(source) == 0 {
-		return false
+		return false, nil
 	}
-	local := strings.TrimSpace(trainGitStep(wt, "rev-parse", "HEAD"))
-	if local != head {
-		if code, _ := trainSh([]string{"git", "merge-base", "--is-ancestor", head, local}, wt, 30); code == 0 {
-			localConflicts, _ := trainRefreshRequirements(wt, base, local)
+	local, err := trainGitStep(ctx, wt, "rev-parse", "HEAD")
+	if err != nil {
+		return false, err
+	}
+	if local = strings.TrimSpace(local); local != head {
+		code, _, err := trainSh(ctx, []string{"git", "merge-base", "--is-ancestor", head, local}, wt, 30*time.Second)
+		if err != nil {
+			return false, err
+		}
+		if code == 0 {
+			localConflicts, _, err := trainRefreshRequirements(ctx, wt, base, local)
+			if err != nil {
+				return false, err
+			}
 			if trainAllGenerated(localConflicts) {
-				return false
+				return false, nil
 			}
 		}
 	}
-	trainNeedAgent(n, fmt.Sprintf("#%d: conflicts with main in source files %s; needs an agent to resolve.", n, Repr(ToAny(source))))
-	return true
+	return true, trainNeedAgent(ctx, n, fmt.Sprintf("#%d: conflicts with main in source files %s; needs an agent to resolve.", n, Repr(ToAny(source))))
 }
 
-func trainRefreshToDraftImpl(n int, wt, branch, head string, active func() bool) {
-	current := trainReview(n)
-	if !active() || !landingEligible(current, DefaultEligible()) || !JSONEqual(Idx(current, "headRefOid"), head) {
-		return
+func trainRefreshToDraftImpl(ctx context.Context, n int, wt, branch, head string, active func() bool) error {
+	current, err := trainReview(ctx, n)
+	if err != nil {
+		return err
+	}
+	if !active() || !landingEligible(current, DefaultEligible()) || current.HeadRefOid != head {
+		return nil
 	}
 	bot := landingAllowedBot(current)
-	if bot && (!landingBotAdmitted(n, current) || !JSONEqual(Idx(current, "headRefName"), branch)) {
-		trainNeedAgent(n, fmt.Sprintf("#%d: bot PR branch or admission changed; no refresh made.", n))
-		return
+	if bot && (!landingBotAdmitted(n, current) || current.HeadRefName != branch) {
+		return trainNeedAgent(ctx, n, fmt.Sprintf("#%d: bot PR branch or admission changed; no refresh made.", n))
 	}
-	if Truthy(Idx(current, "mergeQueueEntry")) || Truthy(Idx(current, "autoMergeRequest")) {
-		trainNeedAgent(n, fmt.Sprintf("#%d: dequeue or disable auto-merge before refreshing this PR.", n))
-		return
+	if current.MergeQueueEntry != nil || current.AutoMergeRequest != nil {
+		return trainNeedAgent(ctx, n, fmt.Sprintf("#%d: dequeue or disable auto-merge before refreshing this PR.", n))
 	}
-	trainGh(RunOpts{Check: true, Timeout: 90}, "pr", "ready", strconv.Itoa(n), "--undo")
+	if err := ghDo(ctx, "pr", "ready", strconv.Itoa(n), "--undo"); err != nil {
+		return err
+	}
 	if bot {
-		Unlink(landingBotAdmission(n))
+		if err := os.Remove(landingBotAdmission(n)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
 	}
-	pushed := trainRefresh(n, wt, branch, active, &head)
-	if pushed == true {
-		trainNeedAgent(n, fmt.Sprintf("#%d: refresh changed the head; review the new draft, then use finish-draft.", n))
-	} else if pushed == false {
-		trainNeedAgent(n, fmt.Sprintf("#%d: refresh is no longer needed; re-admit the draft with finish-draft.", n))
+	result, err := trainRefresh(ctx, n, wt, branch, active, head)
+	switch {
+	case err != nil:
+		return err
+	case result == refreshPushed:
+		return trainNeedAgent(ctx, n, fmt.Sprintf("#%d: refresh changed the head; review the new draft, then use finish-draft.", n))
+	case result == refreshUnchanged:
+		return trainNeedAgent(ctx, n, fmt.Sprintf("#%d: refresh is no longer needed; re-admit the draft with finish-draft.", n))
 	}
+	return nil
 }
 
-func trainFailed(conclusion any) bool { return conclusion == "failure" || conclusion == "timed_out" }
+func trainFailed(conclusion string) bool { return conclusion == "failure" || conclusion == "timed_out" }
 
 // trainMainConclusions returns the latest completed conclusion of each named
 // check on main's first-parent history from tip (stopping at stop).
-func trainMainConclusions(tip string, names []string, stop string) map[string]any {
+func trainMainConclusions(ctx context.Context, tip string, names []string, stop string) (map[string]string, error) {
 	limit := P.Cfg.Landing.MainHistoryCommits
 	span := []string{tip}
 	if stop != "" {
 		span = append(span, "^"+stop)
 	}
-	commits := strings.Fields(trainGitStep(P.Checkout, append([]string{"rev-list", "--first-parent", fmt.Sprintf("--max-count=%d", limit)}, span...)...))
-	wanted := map[string]bool{}
-	for _, n := range names {
-		wanted[n] = true
+	list, err := trainGitStep(ctx, P.Checkout, append([]string{"rev-list", "--first-parent", fmt.Sprintf("--max-count=%d", limit)}, span...)...)
+	if err != nil {
+		return nil, err
 	}
-	found := map[string]any{}
-	for _, sha := range commits {
-		pages := trainGhJSON("api", fmt.Sprintf("repos/%s/commits/%s/check-runs?per_page=100&filter=latest", P.Repo, sha), "--paginate", "--slurp")
-		if pages == nil {
-			return found // unknown history: never guess
-		}
-		list, isList := pages.([]any)
-		if !isList {
-			list = []any{pages}
-		}
-		for _, page := range list {
-			pm, _ := page.(*Map)
-			runs, _ := pm.GetOr("check_runs", []any{}).([]any)
-			for _, r := range runs {
-				run := r.(*Map)
-				name, ok := run.Get("name").(string)
-				if !ok || !wanted[name] {
-					continue
-				}
-				if _, seen := found[name]; !seen && run.Get("status") == "completed" {
-					found[name] = run.Get("conclusion")
-				}
+	found := map[string]string{}
+	missing := func() bool {
+		for _, n := range names {
+			if _, ok := found[n]; !ok {
+				return true
 			}
 		}
-		if len(found) >= len(wanted) {
-			all := true
-			for n := range wanted {
-				if _, ok := found[n]; !ok {
-					all = false
-				}
-			}
-			if all {
-				break
-			}
-		}
-	}
-	return found
-}
-
-// trainFixedOnMain returns the failing checks (sorted) that main already
-// failed at or before the PR's merge-base and has since fixed. Empty unless
-// every non-passing check qualifies, so a real PR failure is never refreshed
-// away.
-func trainFixedOnMain(head string, rows []any) []string {
-	var bad []*Map
-	for _, r := range rows {
-		row := r.(*Map)
-		if b := row.Get("bucket"); b != "pass" && b != "skipping" {
-			bad = append(bad, row)
-		}
-	}
-	if len(bad) == 0 {
-		return nil
-	}
-	set := map[string]bool{}
-	for _, row := range bad {
-		name, ok := row.Get("name").(string)
-		if !ok || row.Get("bucket") != "fail" {
-			return nil
-		}
-		set[name] = true
-	}
-	names := make([]string, 0, len(set))
-	for n := range set {
-		names = append(names, n)
-	}
-	sort.Strings(names)
-	tip := strings.TrimSpace(trainGitStep(P.Checkout, "rev-parse", P.BaseRef()))
-	fork := strings.TrimSpace(trainGitStep(P.Checkout, "merge-base", P.BaseRef(), head))
-	if fork == tip {
-		return nil
-	}
-	before := trainMainConclusions(fork, names, "")
-	after := trainMainConclusions(tip, names, fork)
-	for _, name := range names {
-		if !trainFailed(before[name]) || after[name] != "success" {
-			return nil
-		}
-	}
-	return names
-}
-
-// trainRefreshIfMainFixed refreshes a PR whose checks failed only because it
-// is built on a red main that is green again.
-func trainRefreshIfMainFixed(n int, wt, branch, head string, rows []any, stacked bool, active func() bool) bool {
-	if stacked {
 		return false
 	}
-	fixed := trainFixedOnMain(head, rows)
-	if len(fixed) == 0 {
-		return false
-	}
-	trainStatus(n, "fixing", fmt.Sprintf("checks %s failed on main at this PR's base and pass on main now; refreshing with main", Repr(ToAny(fixed))))
-	trainRefreshToDraft(n, wt, branch, head, active)
-	return true
-}
-
-func trainExistingTests(wt string) []string {
-	var out []string
-	for _, t := range trainQuickTests() {
-		if IsFile(filepath.Join(wt, Str(t))) {
-			out = append(out, Str(t))
+	for _, sha := range strings.Fields(list) {
+		var pages []struct {
+			CheckRuns []struct {
+				Name       string `json:"name"`
+				Status     string `json:"status"`
+				Conclusion string `json:"conclusion"`
+			} `json:"check_runs"`
+		}
+		ok, err := trainGhJSON(ctx, &pages, "api", fmt.Sprintf("repos/%s/commits/%s/check-runs?per_page=100&filter=latest", P.Repo, sha), "--paginate", "--slurp")
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return found, nil // unknown history: never guess
+		}
+		for _, page := range pages {
+			for _, run := range page.CheckRuns {
+				if _, seen := found[run.Name]; !seen && run.Status == "completed" && slicesContains(names, run.Name) {
+					found[run.Name] = run.Conclusion
+				}
+			}
+		}
+		if !missing() {
+			break
 		}
 	}
-	return out
+	return found, nil
 }
 
-func trainRunStep(n int, wt, step string, command []string, timeout float64, declined int) (int, string, string) {
-	head := strings.TrimSpace(trainGitStep(wt, "rev-parse", "HEAD"))
-	action := trainRetry(n, head, step, "argv", ToAny(command))
-	var code int
-	var out string
-	action.Observe("", func() { code, out = trainSh(command, wt, timeout) })
-	log := ""
-	if code != 0 && code != declined {
-		log = action.MustRecord(fmt.Sprintf("exit-%d", code), pySuffix(out, 16000))
-	}
-	return code, out, log
-}
-
-func trainToken(row *Map) any {
-	return row.GetOr("token", row.Get("added"))
-}
-
-func trainAssigned(entry *Map) bool {
-	token := trainToken(entry)
-	for _, row := range trainRows(Load(trainPath(), []any{})) {
-		if JSONEqual(Idx(row, "pr"), Idx(entry, "pr")) && JSONEqual(trainToken(row.(*Map)), token) {
+func slicesContains(list []string, s string) bool {
+	for _, x := range list {
+		if x == s {
 			return true
 		}
 	}
 	return false
 }
 
-func trainAdmitWaiting(entry *Map) {
-	n, head := IdxInt(entry, "pr"), IdxStr(entry, "head")
-	release := Locked(fmt.Sprintf("finish-draft-%d.lock", n), false, "")
+// trainFixedOnMain returns the failing checks (sorted) that main already
+// failed at or before the PR's merge-base and has since fixed. Empty unless
+// every non-passing check qualifies, so a real PR failure is never refreshed
+// away.
+func trainFixedOnMain(ctx context.Context, head string, rows []CheckRow) ([]string, error) {
+	set := map[string]bool{}
+	for _, row := range rows {
+		if row.Bucket == "pass" || row.Bucket == "skipping" {
+			continue
+		}
+		if row.Name == "" || row.Bucket != "fail" {
+			return nil, nil
+		}
+		set[row.Name] = true
+	}
+	if len(set) == 0 {
+		return nil, nil
+	}
+	names := make([]string, 0, len(set))
+	for n := range set {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	tip, err := trainGitStep(ctx, P.Checkout, "rev-parse", P.BaseRef())
+	if err != nil {
+		return nil, err
+	}
+	fork, err := trainGitStep(ctx, P.Checkout, "merge-base", P.BaseRef(), head)
+	if err != nil {
+		return nil, err
+	}
+	tip, fork = strings.TrimSpace(tip), strings.TrimSpace(fork)
+	if fork == tip {
+		return nil, nil
+	}
+	before, err := trainMainConclusions(ctx, fork, names, "")
+	if err != nil {
+		return nil, err
+	}
+	after, err := trainMainConclusions(ctx, tip, names, fork)
+	if err != nil {
+		return nil, err
+	}
+	for _, name := range names {
+		if !trainFailed(before[name]) || after[name] != "success" {
+			return nil, nil
+		}
+	}
+	return names, nil
+}
+
+// trainRefreshIfMainFixed refreshes a PR whose checks failed only because it
+// is built on a red main that is green again.
+func trainRefreshIfMainFixed(ctx context.Context, n int, wt, branch, head string, rows []CheckRow, stacked bool, active func() bool) (bool, error) {
+	if stacked {
+		return false, nil
+	}
+	fixed, err := trainFixedOnMain(ctx, head, rows)
+	if err != nil || len(fixed) == 0 {
+		return false, err
+	}
+	if err := trainStatus(ctx, n, "fixing", fmt.Sprintf("checks %s failed on main at this PR's base and pass on main now; refreshing with main", Repr(ToAny(fixed)))); err != nil {
+		return false, err
+	}
+	return true, trainRefreshToDraft(ctx, n, wt, branch, head, active)
+}
+
+func trainExistingTests(wt string) []string {
+	var out []string
+	for _, t := range trainQuickTests() {
+		if IsFile(filepath.Join(wt, t)) {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// trainRunStep runs a step's command in wt and records a failure (any
+// nonzero exit other than declined) for the retry limit.
+func trainRunStep(ctx context.Context, n int, wt, step string, command []string, timeout time.Duration, declined int) (code int, out, log string, err error) {
+	head, err := trainGitStep(ctx, wt, "rev-parse", "HEAD")
+	if err != nil {
+		return 0, "", "", err
+	}
+	action := trainRetry(n, strings.TrimSpace(head), step, "argv", command)
+	if err := action.Check(); err != nil {
+		return 0, "", "", err
+	}
+	code, out, err = trainSh(ctx, command, wt, timeout)
+	if err != nil {
+		if ctx.Err() == nil {
+			if _, rerr := action.Record(failureClass(err), err.Error()); rerr != nil {
+				return 0, "", "", rerr
+			}
+		}
+		return 0, "", "", err
+	}
+	if code != 0 && code != declined {
+		if log, err = action.Record(fmt.Sprintf("exit-%d", code), pySuffix(out, 16000)); err != nil {
+			return 0, "", "", err
+		}
+	}
+	return code, out, log, nil
+}
+
+// trainAssigned reports whether the entry's registration is still in
+// train.json (an unreadable file assigns nothing).
+func trainAssigned(entry *state.TrainEntry) bool {
+	rows, err := trainRead()
+	if err != nil {
+		return false
+	}
+	ticket := entry.Ticket()
+	return hasTrainRow(rows, func(r *state.TrainEntry) bool { return r.PR == entry.PR && r.Ticket() == ticket })
+}
+
+func trainAdmitWaiting(ctx context.Context, entry *state.TrainEntry) error {
+	n, head := entry.PR, entry.Head
+	release, err := lockFile(filepath.Join(P.Data, "locks", fmt.Sprintf("finish-draft-%d.lock", n)), false)
+	if err != nil {
+		return err
+	}
 	defer release()
 	if !trainAssigned(entry) {
-		return
+		return nil
 	}
-	row := trainReview(n)
-	if Idx(row, "state") != "OPEN" {
-		trainStatus(n, strings.ToLower(IdxStr(row, "state")), "no longer open")
-		return
+	row, err := trainReview(ctx, n)
+	if err != nil {
+		return err
 	}
-	if !JSONEqual(Idx(row, "headRefOid"), head) {
-		trainNeedAgent(n, fmt.Sprintf("#%d: draft head changed while waiting for capacity; rerun finish-draft.", n))
-		return
+	if row.State != "OPEN" {
+		return trainStatus(ctx, n, strings.ToLower(row.State), "no longer open")
 	}
-	if Truthy(Idx(row, "isDraft")) {
-		if draftsTryAdmit(n, head, IdxStr(row, "headRefName"), func() bool { return trainAssigned(entry) }) != "" {
-			return
+	if row.HeadRefOid != head {
+		return trainNeedAgent(ctx, n, fmt.Sprintf("#%d: draft head changed while waiting for capacity; rerun finish-draft.", n))
+	}
+	if row.IsDraft {
+		reason, err := draftsTryAdmit(ctx, n, head, row.HeadRefName, func() bool { return ctx.Err() == nil && trainAssigned(entry) })
+		if err != nil || reason != "" {
+			return err
 		}
-	} else if !JSONEqual(Idx(draftsReadyPr(n), "headRefOid"), head) {
+	} else {
 		// Recover if interrupted after marking ready but before updating train.json.
-		panic(ValueError("head changed before train registration"))
+		ready, err := draftsReadyPr(ctx, n)
+		if err != nil {
+			return err
+		}
+		if ready.HeadRefOid != head {
+			return errors.New("head changed before train registration")
+		}
 	}
-	trainRegister(n, IdxStr(entry, "worktree"), head, TrainRegisterOpts{Expected: Str(Idx(entry, "token"))})
+	return trainRegister(ctx, n, entry.Worktree, head, TrainRegisterOpts{Expected: entry.Token})
 }
 
 // trainLandSafely lands a PR, retrying transient failures (GitHub API,
 // network) before asking for help. land() resumes from the PR's current
-// state, so a retry repeats no completed step.
-func trainLandSafely(entry *Map, attempts int, pause float64) {
-	n := IdxInt(entry, "pr")
-	entry = entry.Copy()
-	waiting := func() bool { return entry.Get("stage") == trainWaitingCapacity }
-	Try(func() {
-		release := Locked(fmt.Sprintf("land-pr-%d.lock", n), false, "")
-		defer release()
-		for attempt := 1; attempt <= attempts; attempt++ {
-			if Truthy(entry.Get("added")) && !trainAssigned(entry) {
-				return
-			}
-			classes := append([]string{"RetryLimit"}, retryActionErrors...)
-			e := Try(func() {
-				if waiting() {
-					trainRetry(n, Idx(entry, "head"), "admit", "base", nil).MustCheck()
-					trainAdmitWaiting(entry)
-					return
-				}
-				info := trainPrInfo(n)
-				if info == nil {
-					panic(RuntimeError("could not read PR state"))
-				}
-				entry.Set("head", Idx(info, "headRefOid"))
-				entry.Set("base", info.Get("baseRefOid"))
-				trainRetry(n, entry.Get("head"), "land", "base", entry.Get("base")).MustCheck()
-				trainLand(entry)
-			}, classes...)
-			if e == nil {
-				return
-			}
-			if e.IsA("RetryLimit") {
-				if !Truthy(entry.Get("added")) || trainAssigned(entry) {
-					trainNeedAgent(n, e.Msg)
-				}
-				return
-			}
-			if e.IsA("BlockingIOError") || (Truthy(entry.Get("added")) && !trainAssigned(entry)) {
-				return
-			}
-			step := "land"
-			if waiting() {
-				step = "admit"
-			}
-			action := trainRetry(n, entry.Get("head"), step, "base", entry.Get("base"))
-			log := action.MustRecord(retryErrorClass(e), e.Msg)
-			if limit := Try(action.MustCheck, "RetryLimit"); limit != nil {
-				trainNeedAgent(n, limit.Msg)
-				return
-			}
-			if attempt == attempts {
-				trainNeedAgent(n, fmt.Sprintf("Train stopped safely: %s; log %s", e.Msg, log))
-				return
-			}
-			trainSh(trainCLI("log", fmt.Sprintf("train #%d: retrying after: %s; log %s", n, e.Msg, log)), "", 0)
-			trainSleep(pause * float64(attempt))
+// state, so a retry repeats no completed step. Cancelling ctx stops it
+// without recording a failure or asking for help.
+func trainLandSafely(ctx context.Context, entry state.TrainEntry, attempts int, pause time.Duration) {
+	n := entry.PR
+	l := &trainLanding{TrainEntry: entry}
+	waiting := l.Stage == trainWaitingCapacity
+	report := func(err error) {
+		if err != nil && ctx.Err() == nil {
+			fmt.Fprintf(app.Stderr, "train: landing #%d: %v\n", n, err)
 		}
-	}, "BlockingIOError")
+	}
+	release, err := lockFile(filepath.Join(P.Data, "locks", fmt.Sprintf("land-pr-%d.lock", n)), false)
+	if errors.Is(err, errLockHeld) {
+		return
+	}
+	if err != nil {
+		report(err)
+		return
+	}
+	defer release()
+	withdrawn := func() bool { return l.Added != "" && !trainAssigned(&l.TrainEntry) }
+	for attempt := 1; attempt <= attempts; attempt++ {
+		if withdrawn() {
+			return
+		}
+		err := trainLandAttempt(ctx, l, waiting)
+		if err == nil || ctx.Err() != nil {
+			return
+		}
+		if trainParks(err) {
+			if l.Added == "" || trainAssigned(&l.TrainEntry) {
+				report(trainNeedAgent(ctx, n, err.Error()))
+			}
+			return
+		}
+		if errors.Is(err, errLockHeld) || withdrawn() {
+			return
+		}
+		step := "land"
+		if waiting {
+			step = "admit"
+		}
+		action := trainRetry(n, l.Head, step, "base", optional(l.Base))
+		log, rerr := action.Record(failureClass(err), err.Error())
+		if rerr != nil {
+			report(rerr)
+			return
+		}
+		if limit := action.Check(); limit != nil {
+			if trainParks(limit) {
+				report(trainNeedAgent(ctx, n, limit.Error()))
+			} else {
+				report(limit)
+			}
+			return
+		}
+		if attempt == attempts {
+			report(trainNeedAgent(ctx, n, fmt.Sprintf("Train stopped safely: %s; log %s", err, log)))
+			return
+		}
+		if err := trainLog(ctx, fmt.Sprintf("train #%d: retrying after: %s; log %s", n, err, log)); err != nil {
+			report(err)
+			return
+		}
+		if trainSleep(ctx, pause*time.Duration(attempt)) != nil {
+			return
+		}
+	}
 }
 
-func trainLandImpl(entry *Map) {
-	n, wt := IdxInt(entry, "pr"), IdxStr(entry, "worktree")
-	active := func() bool { return trainAssigned(entry) }
+// trainLandAttempt admits a waiting draft, or lands the PR at its current
+// head.
+func trainLandAttempt(ctx context.Context, l *trainLanding, waiting bool) error {
+	if waiting {
+		if err := trainRetry(l.PR, l.Head, "admit", "base", nil).Check(); err != nil {
+			return err
+		}
+		return trainAdmitWaiting(ctx, &l.TrainEntry)
+	}
+	info, err := trainPrInfo(ctx, l.PR)
+	if err != nil {
+		return err
+	}
+	if info == nil {
+		return errors.New("could not read PR state")
+	}
+	l.Head, l.Base = info.HeadRefOid, info.BaseRefOid
+	if err := trainRetry(l.PR, l.Head, "land", "base", optional(l.Base)).Check(); err != nil {
+		return err
+	}
+	return trainLand(ctx, l)
+}
+
+func trainLandImpl(ctx context.Context, l *trainLanding) error {
+	n, wt := l.PR, l.Worktree
+	active := func() bool { return ctx.Err() == nil && trainAssigned(&l.TrainEntry) }
+	ask := func(why string) error { return trainNeedAgent(ctx, n, why) }
 	if !active() {
-		return
+		return nil
 	}
 	if !Exists(wt) && !IsSymlink(wt) {
-		head, _ := entry.Get("head").(string)
-		wt, _ = draftsHandoffWorktree(n, head)
-		trainLockedJSON(trainPath(), func(data any) any {
-			out := []any{}
-			for _, r := range trainRows(data) {
-				row := r.(*Map)
-				if JSONEqual(trainToken(row), trainToken(entry)) && JSONEqual(Idx(row, "pr"), n) {
-					out = append(out, row.Copy().Set("worktree", wt))
-				} else {
-					out = append(out, row)
+		var err error
+		if wt, _, err = draftsHandoffWorktree(ctx, n, l.Head); err != nil {
+			return err
+		}
+		ticket := l.Ticket()
+		if err := trainUpdate(func(rows []state.TrainEntry) ([]state.TrainEntry, error) {
+			for i := range rows {
+				if rows[i].Ticket() == ticket && rows[i].PR == n {
+					rows[i].Worktree = wt
 				}
 			}
-			return out
-		}, []any{})
+			return rows, nil
+		}); err != nil {
+			return err
+		}
 	}
-	if trainGitStep(wt, "rev-parse", "--path-format=absolute", "--git-common-dir") !=
-		trainGitStep(P.Checkout, "rev-parse", "--path-format=absolute", "--git-common-dir") {
-		trainNeedAgent(n, fmt.Sprintf("#%d: assigned worktree does not belong to the configured checkout.", n))
-		return
+	own, err := trainGitStep(ctx, wt, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	if err != nil {
+		return err
+	}
+	checkout, err := trainGitStep(ctx, P.Checkout, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	if err != nil {
+		return err
+	}
+	if own != checkout {
+		return ask(fmt.Sprintf("#%d: assigned worktree does not belong to the configured checkout.", n))
 	}
 	for active() {
-		info := trainPrInfo(n)
-		if info == nil {
-			panic(RuntimeError("could not read PR state"))
+		done, err := trainLandOnce(ctx, l, wt, active)
+		if err != nil || done {
+			return err
 		}
-		if Idx(info, "state") != "OPEN" {
-			trainStatus(n, strings.ToLower(IdxStr(info, "state")), "no longer open")
-			return
-		}
-		entry.Set("head", Idx(info, "headRefOid"))
-		entry.Set("base", info.Get("baseRefOid"))
-		trainRetry(n, entry.Get("head"), "land", "base", entry.Get("base")).MustCheck()
-		var stack *Stack
-		if e := Try(func() { stack = stackLookup(n) }, "StackError"); e != nil {
-			trainNeedAgent(n, "Could not determine stack membership: "+e.Msg)
-			return
-		}
-		current := trainReview(n)
-		o := DefaultEligible()
-		o.Stack = stack
-		if !landingEligible(current, o) {
-			trainNeedAgent(n, fmt.Sprintf("#%d is not an eligible ready owner or allowlisted bot PR targeting the configured base.", n))
-			return
-		}
-		if !landingBotAdmitted(n, current) {
-			trainNeedAgent(n, fmt.Sprintf("#%d: bot PR head needs readiness admission via finish-draft.", n))
-			return
-		}
-		if trainInQueue(n) {
-			trainStatus(n, "queued", "already in the merge queue; watching")
-			trainWaitMergedOrRemoved(n, IdxStr(info, "headRefOid"), trainUTCStamp(), active)
-			return
-		}
-		if stack != nil {
-			if problem := stackPrefixProblem(stack); problem != "" {
-				trainNeedAgent(n, problem)
-				return
-			}
-		}
-		head := IdxStr(info, "headRefOid")
-		branch := IdxStr(info, "headRefName")
-		base, conflicts, _ := trainLatestRequirements(n, head)
-		if trainUnresolvedSourceConflicts(n, wt, head, base, conflicts) {
-			return
-		}
-		needsLane := laneTouches(n)
-		trainStatus(n, "waiting", "waiting for a conflict-free lane slot")
-		for landingPaused() || (needsLane && !laneAcquire(n)) {
-			if !active() {
-				return
-			}
-			trainSleep(120)
-		}
-		if !active() {
-			return // removed from the train (an agent took it back)
-		}
-		base, conflicts, overlap := trainLatestRequirements(n, head)
-		if len(conflicts) > 0 || len(overlap) > 0 {
-			if !trainUnresolvedSourceConflicts(n, wt, head, base, conflicts) {
-				if stack != nil || stackMembership(n) != nil {
-					trainNeedAgent(n, fmt.Sprintf("#%d: the train cannot resolve generated overlap or conflicts in a stack.", n))
-					return
-				}
-				trainStatus(n, "fixing", "refreshing required generated overlap or conflict")
-				trainRefreshToDraft(n, wt, branch, head, active)
-			}
-			return
-		}
-		trainStatus(n, "waiting", "waiting for PR checks")
-		checkedHead := head
-		entry.Set("head", checkedHead)
-		checksAction := trainRetry(n, checkedHead, "checks")
-		checksAction.MustCheck()
-		rerunAction := trainRetry(n, checkedHead, "cancelled-checks")
-		deadline := trainTime() + 3*3600
-		for active() {
-			ok, pending, rows := trainChecksReady(n)
-			if ok {
-				break
-			}
-			if !pending {
-				// Lost runners/cancellations: rerun the run's failed+cancelled jobs once before asking for help.
-				runSet := map[string]bool{}
-				for _, r := range rows {
-					c := r.(*Map)
-					link, _ := c.GetOr("link", "").(string)
-					if b := c.Get("bucket"); (b == "fail" || b == "cancel") && strings.Contains(link, "/runs/") {
-						runID, _, _ := strings.Cut(strings.SplitN(link, "/runs/", 3)[1], "/")
-						runSet[runID] = true
-					}
-				}
-				failedRuns := make([]string, 0, len(runSet))
-				for r := range runSet {
-					failedRuns = append(failedRuns, r)
-				}
-				sort.Strings(failedRuns)
-				if len(failedRuns) > 0 && len(rerunAction.MustPrevious("cancelled")) == 0 && func() bool {
-					for _, r := range failedRuns {
-						if !trainOnlyCancelledRun(r) {
-							return false
-						}
-					}
-					return true
-				}() {
-					rerunAction.MustRecord("cancelled", "Cancelled workflows: "+Repr(ToAny(failedRuns)))
-					for _, r := range failedRuns {
-						trainSh(GhArgv("run", "rerun", r, "--failed"), "", 0)
-					}
-					trainStatus(n, "waiting", "reran cancelled jobs; waiting for PR checks")
-					trainSleep(180)
-					continue
-				}
-				if trainRefreshIfMainFixed(n, wt, branch, head, rows, stack != nil || stackMembership(n) != nil, active) {
-					return
-				}
-				why := fmt.Sprintf("#%d: PR checks failed on the current head; see `gh pr checks %d`.", n, n)
-				log := checksAction.MustRecord("failed-checks", why)
-				trainNeedAgent(n, why+" Log: "+log)
-				return
-			}
-			if trainTime() > deadline {
-				why := fmt.Sprintf("#%d: PR checks still pending after 3 h.", n)
-				log := checksAction.MustRecord("checks-timeout", why)
-				trainNeedAgent(n, why+" Log: "+log)
-				return
-			}
-			trainSleep(180)
-		}
-		if !active() {
-			return
-		}
-		head = trainSettledHead(n, checkedHead, 5, 30)
-		if head != checkedHead {
-			trainNeedAgent(n, fmt.Sprintf("#%d: head changed outside the train; no enqueue made.", n))
-			return
-		}
-		since := trainUTCStamp()
-		for landingPaused() {
-			if !active() {
-				return
-			}
-			_, conflicts, overlap := trainLatestRequirements(n, head)
-			if len(conflicts) > 0 || len(overlap) > 0 {
-				continue
-			}
-			trainSleep(120)
-		}
-		if !active() {
-			return
-		}
-		if !trainEnqueueChecked(n, head, active) {
-			if landingPaused() {
-				continue
-			}
-			if active() {
-				trainNeedAgent(n, fmt.Sprintf("#%d: enqueue gate rejected the current head; parked.", n))
-			}
-			return
-		}
-		trainStatus(n, "queued", "enqueued at "+pyPrefix(head, 9))
-		trainWaitMergedOrRemoved(n, head, since, active)
-		return
 	}
+	return nil
+}
+
+// trainLandOnce takes the PR through one round of checks and enqueueing;
+// it reports false when the queue was paused before enqueueing, to start
+// another round.
+func trainLandOnce(ctx context.Context, l *trainLanding, wt string, active func() bool) (bool, error) {
+	n := l.PR
+	ask := func(why string) (bool, error) { return true, trainNeedAgent(ctx, n, why) }
+	info, err := trainPrInfo(ctx, n)
+	if err != nil {
+		return true, err
+	}
+	if info == nil {
+		return true, errors.New("could not read PR state")
+	}
+	if info.State != "OPEN" {
+		return true, trainStatus(ctx, n, strings.ToLower(info.State), "no longer open")
+	}
+	l.Head, l.Base = info.HeadRefOid, info.BaseRefOid
+	if err := trainRetry(n, l.Head, "land", "base", optional(l.Base)).Check(); err != nil {
+		return true, err
+	}
+	stack, err := stackLookup(ctx, n)
+	if se := (*StackError)(nil); errors.As(err, &se) {
+		return ask("Could not determine stack membership: " + err.Error())
+	}
+	if err != nil {
+		return true, err
+	}
+	current, err := trainReview(ctx, n)
+	if err != nil {
+		return true, err
+	}
+	o := DefaultEligible()
+	o.Stack = stack
+	if !landingEligible(current, o) {
+		return ask(fmt.Sprintf("#%d is not an eligible ready owner or allowlisted bot PR targeting the configured base.", n))
+	}
+	if !landingBotAdmitted(n, current) {
+		return ask(fmt.Sprintf("#%d: bot PR head needs readiness admission via finish-draft.", n))
+	}
+	queued, err := landingQueued(ctx, n)
+	if err != nil {
+		return true, err
+	}
+	if queued {
+		if err := trainStatus(ctx, n, "queued", "already in the merge queue; watching"); err != nil {
+			return true, err
+		}
+		_, err := trainWaitMergedOrRemoved(ctx, n, info.HeadRefOid, trainUTCStamp(), active)
+		return true, err
+	}
+	if stack != nil {
+		if problem := stackPrefixProblem(stack); problem != "" {
+			return ask(problem)
+		}
+	}
+	head, branch := info.HeadRefOid, info.HeadRefName
+	req, err := trainLatestRequirements(ctx, n, head)
+	if err != nil {
+		return true, err
+	}
+	if stop, err := trainUnresolvedSourceConflicts(ctx, n, wt, head, req.base, req.conflicts); err != nil || stop {
+		return true, err
+	}
+	needsLane, err := laneTouches(ctx, n)
+	if err != nil {
+		return true, err
+	}
+	if err := trainStatus(ctx, n, "waiting", "waiting for a conflict-free lane slot"); err != nil {
+		return true, err
+	}
+	for {
+		blocked := landingPaused()
+		if !blocked && needsLane {
+			acquired, err := laneAcquire(ctx, n)
+			if err != nil {
+				return true, err
+			}
+			blocked = !acquired
+		}
+		if !blocked {
+			break
+		}
+		if !active() {
+			return true, nil
+		}
+		if err := trainSleep(ctx, 120*time.Second); err != nil {
+			return true, err
+		}
+	}
+	if !active() {
+		return true, nil // removed from the train (an agent took it back)
+	}
+	if req, err = trainLatestRequirements(ctx, n, head); err != nil {
+		return true, err
+	}
+	if len(req.conflicts) > 0 || len(req.overlap) > 0 {
+		stop, err := trainUnresolvedSourceConflicts(ctx, n, wt, head, req.base, req.conflicts)
+		if err != nil || stop {
+			return true, err
+		}
+		stacked, err := trainStacked(ctx, n, stack)
+		if err != nil {
+			return true, err
+		}
+		if stacked {
+			return ask(fmt.Sprintf("#%d: the train cannot resolve generated overlap or conflicts in a stack.", n))
+		}
+		if err := trainStatus(ctx, n, "fixing", "refreshing required generated overlap or conflict"); err != nil {
+			return true, err
+		}
+		return true, trainRefreshToDraft(ctx, n, wt, branch, head, active)
+	}
+	if err := trainStatus(ctx, n, "waiting", "waiting for PR checks"); err != nil {
+		return true, err
+	}
+	checkedHead := head
+	l.Head = checkedHead
+	if stop, err := trainAwaitChecks(ctx, n, wt, branch, checkedHead, stack, active); err != nil || stop {
+		return true, err
+	}
+	if !active() {
+		return true, nil
+	}
+	if head, err = trainSettledHead(ctx, n, checkedHead, 5, 30*time.Second); err != nil {
+		return true, err
+	}
+	if head != checkedHead {
+		return ask(fmt.Sprintf("#%d: head changed outside the train; no enqueue made.", n))
+	}
+	since := trainUTCStamp()
+	for landingPaused() {
+		if !active() {
+			return true, nil
+		}
+		// Re-check requirements while waiting (the result is not acted on
+		// until the pause ends), pacing every pass so a conflicting PR does
+		// not query GitHub in a tight loop.
+		if _, err := trainLatestRequirements(ctx, n, head); err != nil {
+			return true, err
+		}
+		if err := trainSleep(ctx, 120*time.Second); err != nil {
+			return true, err
+		}
+	}
+	if !active() {
+		return true, nil
+	}
+	enqueued, err := trainEnqueueChecked(ctx, n, head, active)
+	if err != nil {
+		return true, err
+	}
+	if !enqueued {
+		if landingPaused() {
+			return false, nil
+		}
+		if active() {
+			return ask(fmt.Sprintf("#%d: enqueue gate rejected the current head; parked.", n))
+		}
+		return true, nil
+	}
+	if err := trainStatus(ctx, n, "queued", "enqueued at "+pyPrefix(head, 9)); err != nil {
+		return true, err
+	}
+	_, err = trainWaitMergedOrRemoved(ctx, n, head, since, active)
+	return true, err
+}
+
+// trainStacked reports a PR in a native stack.
+func trainStacked(ctx context.Context, n int, stack *Stack) (bool, error) {
+	if stack != nil {
+		return true, nil
+	}
+	member, err := stackMembership(ctx, n)
+	return member != 0, err
+}
+
+// trainAwaitChecks waits for the PR's checks to pass at head; it reports
+// true when it stopped (an agent was asked, a refresh started, or the
+// entry was withdrawn).
+func trainAwaitChecks(ctx context.Context, n int, wt, branch, head string, stack *Stack, active func() bool) (bool, error) {
+	ask := func(why string) (bool, error) { return true, trainNeedAgent(ctx, n, why) }
+	checksAction := trainRetry(n, head, "checks")
+	if err := checksAction.Check(); err != nil {
+		return true, err
+	}
+	rerunAction := trainRetry(n, head, "cancelled-checks")
+	deadline := app.Clock.Now().Add(3 * time.Hour)
+	for active() {
+		ok, pending, rows, err := landingChecks(ctx, n)
+		if err != nil {
+			return true, err
+		}
+		if ok {
+			return false, nil
+		}
+		if !pending {
+			// Lost runners/cancellations: rerun the run's failed+cancelled jobs once before asking for help.
+			rerun, err := trainRerunCancelled(ctx, n, rows, rerunAction)
+			if err != nil {
+				return true, err
+			}
+			if rerun {
+				if err := trainSleep(ctx, 180*time.Second); err != nil {
+					return true, err
+				}
+				continue
+			}
+			stacked, err := trainStacked(ctx, n, stack)
+			if err != nil {
+				return true, err
+			}
+			refreshed, err := trainRefreshIfMainFixed(ctx, n, wt, branch, head, rows, stacked, active)
+			if err != nil || refreshed {
+				return true, err
+			}
+			why := fmt.Sprintf("#%d: PR checks failed on the current head; see `gh pr checks %d`.", n, n)
+			log, err := checksAction.Record("failed-checks", why)
+			if err != nil {
+				return true, err
+			}
+			return ask(why + " Log: " + log)
+		}
+		if app.Clock.Now().After(deadline) {
+			why := fmt.Sprintf("#%d: PR checks still pending after 3 h.", n)
+			log, err := checksAction.Record("checks-timeout", why)
+			if err != nil {
+				return true, err
+			}
+			return ask(why + " Log: " + log)
+		}
+		if err := trainSleep(ctx, 180*time.Second); err != nil {
+			return true, err
+		}
+	}
+	return true, nil
+}
+
+// trainRerunCancelled reruns, once per head, the workflow runs whose only
+// failures are cancelled jobs, and reports whether it did.
+func trainRerunCancelled(ctx context.Context, n int, rows []CheckRow, action *Retry) (bool, error) {
+	runSet := map[string]bool{}
+	for _, c := range rows {
+		if (c.Bucket == "fail" || c.Bucket == "cancel") && strings.Contains(c.Link, "/runs/") {
+			runID, _, _ := strings.Cut(strings.SplitN(c.Link, "/runs/", 3)[1], "/")
+			runSet[runID] = true
+		}
+	}
+	if len(runSet) == 0 {
+		return false, nil
+	}
+	failedRuns := make([]string, 0, len(runSet))
+	for r := range runSet {
+		failedRuns = append(failedRuns, r)
+	}
+	sort.Strings(failedRuns)
+	if previous, err := action.Previous("cancelled"); err != nil || len(previous) > 0 {
+		return false, err
+	}
+	for _, r := range failedRuns {
+		only, err := trainOnlyCancelledRun(ctx, r)
+		if err != nil || !only {
+			return false, err
+		}
+	}
+	if _, err := action.Record("cancelled", "Cancelled workflows: "+Repr(ToAny(failedRuns))); err != nil {
+		return false, err
+	}
+	for _, r := range failedRuns {
+		if _, _, err := trainSh(ctx, GhArgv("run", "rerun", r, "--failed"), "", 0); err != nil {
+			return false, err
+		}
+	}
+	return true, trainStatus(ctx, n, "waiting", "reran cancelled jobs; waiting for PR checks")
 }
 
 func trainMain(args []string) int {
@@ -1251,66 +1691,98 @@ func trainMain(args []string) int {
 	if err != nil {
 		return cl.Fail(err)
 	}
+	ctx, stop := signalContext()
+	defer stop()
 	switch cmd {
 	case "add", "retry":
-		landingAssertOwner()
-		retry := cmd == "retry"
-		path := *worktree
-		if retry {
-			var parked *Map
-			for _, row := range trainRows(Load(trainPath(), []any{})) {
-				if JSONEqual(Idx(row, "pr"), pr) && row.(*Map).Get("stage") == "blocked" {
-					parked = row.(*Map)
-					break
-				}
-			}
-			if parked == nil {
-				panic(ValueError(fmt.Sprintf("#%d has no blocked landing train entry", pr)))
-			}
-			if path == "" {
-				path = IdxStr(parked, "worktree")
-			}
-		}
-		head := IdxStr(draftsReadyPr(pr), "headRefOid")
-		wt := P.Worktree(pr, "train")
-		if path != "" {
-			wt = expandUser(path)
-		}
-		if !Exists(wt) && !IsSymlink(wt) {
-			wt, _ = draftsHandoffWorktree(pr, head)
-		}
-		trainRegister(pr, wt, head, TrainRegisterOpts{Readd: true, BlockedOnly: retry})
+		err = trainAdd(ctx, pr, *worktree, cmd == "retry")
 	case "remove":
-		trainLockedJSON(trainPath(), func(t any) any {
-			out := []any{}
-			if t == nil {
-				return out
-			}
-			for _, e := range trainRows(t) {
-				if !JSONEqual(Idx(e, "pr"), pr) {
+		err = trainUpdate(func(rows []state.TrainEntry) ([]state.TrainEntry, error) {
+			out := []state.TrainEntry{}
+			for _, e := range rows {
+				if e.PR != pr {
 					out = append(out, e)
 				}
 			}
-			return out
-		}, []any{})
-		fmt.Fprintf(app.Stdout, "#%d removed from the landing train\n", pr)
+			return out, nil
+		})
+		if err == nil {
+			fmt.Fprintf(app.Stdout, "#%d removed from the landing train\n", pr)
+		}
 	case "list":
-		if rows := trainLockedJSON(trainPath(), nil, []any{}); Truthy(rows) {
-			for _, e := range trainRows(rows) {
-				fmt.Fprintln(app.Stdout, Repr(e))
+		var rows []state.TrainEntry
+		if rows, err = trainRead(); err == nil {
+			for _, e := range rows {
+				line, merr := json.Marshal(e)
+				if merr != nil {
+					err = merr
+					break
+				}
+				fmt.Fprintln(app.Stdout, string(line))
 			}
 		}
 	default:
-		landingAssertOwner()
-		release := Locked("train-daemon.lock", false, "")
-		defer release()
-		trainRun()
+		if err = assertOwner(ctx); err == nil {
+			var release func()
+			if release, err = lockFile(filepath.Join(P.Data, "locks", "train-daemon.lock"), false); err == nil {
+				err = trainRun(ctx)
+				release()
+			}
+		}
+	}
+	if err != nil {
+		return commandFailed(ctx, err)
 	}
 	return 0
 }
 
-// trainRun starts a landing worker per active entry, every minute.
-func trainRun() {
+// trainAdd hands the PR's ready head to the train (retry: re-adds a
+// parked entry).
+func trainAdd(ctx context.Context, pr int, path string, retry bool) error {
+	if err := assertOwner(ctx); err != nil {
+		return err
+	}
+	if retry {
+		rows, err := trainRead()
+		if err != nil {
+			return err
+		}
+		var parked *state.TrainEntry
+		for i := range rows {
+			if rows[i].PR == pr && rows[i].Stage == "blocked" {
+				parked = &rows[i]
+				break
+			}
+		}
+		if parked == nil {
+			return fmt.Errorf("#%d has no blocked landing train entry", pr)
+		}
+		if path == "" {
+			path = parked.Worktree
+		}
+	}
+	ready, err := draftsReadyPr(ctx, pr)
+	if err != nil {
+		return err
+	}
+	head := ready.HeadRefOid
+	wt := P.Worktree(pr, "train")
+	if path != "" {
+		wt = expandUser(path)
+	}
+	if !Exists(wt) && !IsSymlink(wt) {
+		if wt, _, err = draftsHandoffWorktree(ctx, pr, head); err != nil {
+			return err
+		}
+	}
+	return trainRegister(ctx, pr, wt, head, TrainRegisterOpts{Readd: true, BlockedOnly: retry})
+}
+
+// trainRun starts a landing worker per active entry, every minute, until
+// ctx ends; it then waits for the workers to stop.
+func trainRun(ctx context.Context) error {
+	var wg sync.WaitGroup
+	defer wg.Wait()
 	running := map[int]chan struct{}{}
 	for {
 		for n, done := range running {
@@ -1320,28 +1792,32 @@ func trainRun() {
 			default:
 			}
 		}
-		if rows := trainLockedJSON(trainPath(), nil, []any{}); Truthy(rows) {
-			for _, r := range trainRows(rows) {
-				e := r.(*Map)
-				n := IdxInt(e, "pr")
-				if _, ok := running[n]; ok || trainStageIn(e, "merged", "closed", "blocked") {
-					continue
-				}
-				done := make(chan struct{})
-				running[n] = done
-				go func() {
-					defer close(done)
-					defer func() {
-						if rec := recover(); rec != nil {
-							err := asPyErr(rec)
-							fmt.Fprintf(app.Stderr, "train: landing #%d failed: %s\n%s", n, err.Msg, debug.Stack())
-						}
-					}()
-					trainLandSafely(e, 3, 120)
-				}()
-			}
+		rows, err := trainRead()
+		if err != nil {
+			return err
 		}
-		trainSleep(60)
+		for _, e := range rows {
+			n := e.PR
+			if _, ok := running[n]; ok || e.Stage == "merged" || e.Stage == "closed" || e.Stage == "blocked" {
+				continue
+			}
+			done := make(chan struct{})
+			running[n] = done
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer close(done)
+				defer func() {
+					if rec := recover(); rec != nil {
+						fmt.Fprintf(app.Stderr, "train: landing #%d failed: %v\n%s", n, rec, debug.Stack())
+					}
+				}()
+				trainLandSafely(ctx, e, 3, 120*time.Second)
+			}()
+		}
+		if err := trainSleep(ctx, 60*time.Second); err != nil {
+			return err
+		}
 	}
 }
 

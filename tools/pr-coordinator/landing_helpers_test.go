@@ -7,6 +7,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -38,27 +39,26 @@ func landingStubGuard(t *testing.T) {
 	}
 }
 
-// landingRaises returns the exception fn raised (skipping on a stub).
-func landingRaises(t *testing.T, fn func()) *PyErr {
+// landingAssertErr checks that err's message matches pattern (a regex
+// search).
+func landingAssertErr(t *testing.T, err error, pattern string) {
 	t.Helper()
-	e := Raises(fn)
-	if e != nil && strings.HasPrefix(e.Msg, "not ported: ") {
-		t.Skipf("needs %s (stubbed)", strings.TrimPrefix(e.Msg, "not ported: "))
+	if err == nil {
+		t.Fatalf("expected an error matching %q, got none", pattern)
 	}
-	return e
+	if !regexp.MustCompile(pattern).MatchString(err.Error()) {
+		t.Fatalf("expected an error matching %q, got %v", pattern, err)
+	}
 }
 
-// landingAssertRaises checks class and a regex search of the message.
-func landingAssertRaises(t *testing.T, class, pattern string, fn func()) *PyErr {
+// landingPR decodes a GraphQL pullRequest row.
+func landingPR(t *testing.T, row *Map) *PullRequest {
 	t.Helper()
-	e := landingRaises(t, fn)
-	if e == nil {
-		t.Fatalf("expected %s matching %q, nothing raised", class, pattern)
+	pr := &PullRequest{}
+	if err := json.Unmarshal([]byte(JSONCompact(row)), pr); err != nil {
+		t.Fatal(err)
 	}
-	if !e.IsA(class) || !regexp.MustCompile(pattern).MatchString(e.Msg) {
-		t.Fatalf("expected %s matching %q, got %s: %s", class, pattern, e.Type, e.Msg)
-	}
-	return e
+	return pr
 }
 
 // landingRun runs pr-coord, skipping runs that reach a stub.

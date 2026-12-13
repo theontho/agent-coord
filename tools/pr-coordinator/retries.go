@@ -6,6 +6,7 @@ package main
 // once any class has failed twice.
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -137,6 +138,22 @@ func (r *Retry) Record(kind, detail string) (string, error) {
 	return logs[len(logs)-1], nil
 }
 
+// failureClass names an error's failure class for Record: the exit status
+// of a failed command, else the class the Python-era tool recorded.
+func failureClass(err error) string {
+	var exit *ExitError
+	var path *fs.PathError
+	switch {
+	case errors.As(err, &exit):
+		return fmt.Sprintf("exit-%d", exit.Code)
+	case errors.Is(err, context.DeadlineExceeded):
+		return "TimeoutExpired"
+	case errors.As(err, &path):
+		return "OSError"
+	}
+	return "RuntimeError"
+}
+
 // ---- adapters for callers still on the panicking error model ----
 
 var retryActionErrors = []string{"OSError", "RuntimeError", "ValueError", "KeyError", "SubprocessError"}
@@ -162,15 +179,6 @@ func (r *Retry) MustCheck() {
 	if err := r.Check(); err != nil {
 		panic(retryRaise(err))
 	}
-}
-
-// MustPrevious is Previous raising its error.
-func (r *Retry) MustPrevious(kind string) []string {
-	logs, err := r.Previous(kind)
-	if err != nil {
-		panic(retryRaise(err))
-	}
-	return logs
 }
 
 // MustRecord is Record raising its error.

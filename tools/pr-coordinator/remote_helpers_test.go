@@ -242,7 +242,7 @@ func certPrepareWorktree(t *testing.T, c *Fixture, head, kind string, pr int) (w
 	}
 	certInProcess(t, c)
 	info := NewMap("headRefOid", head, "headRefName", "feature")
-	err = Try(func() { wt = worktreesPrepare(pr, info, kind) }, "Exception")
+	err = Try(func() { wt = legacyPrepareWorktree(pr, info, kind) }, "Exception")
 	return wt, err
 }
 

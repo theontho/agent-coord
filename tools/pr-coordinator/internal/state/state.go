@@ -41,6 +41,11 @@ type State struct {
 	// Graph is the PR dependency graph, replaced whole by `pr-coord graph`.
 	Graph json.RawMessage `json:"graph,omitempty"`
 
+	// Runners is the hosted runners' latest usage and RunnerHistory its
+	// recent totals, both written by yield-runners.
+	Runners       *RunnerUsage   `json:"runners,omitempty"`
+	RunnerHistory []RunnerSample `json:"runner_history,omitempty"`
+
 	Extra Extra `json:"-"`
 }
 

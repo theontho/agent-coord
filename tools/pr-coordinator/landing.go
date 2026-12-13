@@ -3,128 +3,278 @@ package main
 // Fail-closed GitHub checks shared by landing and refresh operations.
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
+
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
 
-// landingGh is patchable for tests.
-var landingGh = Gh
+// ghTimeout bounds one gh call.
+const ghTimeout = 90 * time.Second
 
-// landingJSONGh runs gh and parses JSON stdout; raises RuntimeError on a
-// nonzero exit or GraphQL errors.
-func landingJSONGh(args ...string) any {
-	result := landingGh(RunOpts{Capture: true, Timeout: 90}, args...)
-	if result.Code != 0 {
-		msg := strings.TrimSpace(result.Stderr)
-		if msg == "" {
-			msg = "gh " + args[0] + " failed"
-		}
-		panic(RuntimeError(msg))
-	}
-	data, err := JSONLoadsString(result.Stdout)
-	if err != nil {
-		panic(err)
-	}
-	if m, ok := data.(*Map); ok && Truthy(m.Get("errors")) {
-		panic(RuntimeError(Str(m.Get("errors"))))
-	}
-	return data
+// landingGh runs gh with a timeout and returns its exit status and output;
+// tests replace it.
+var landingGh = ghCall
+
+func ghCall(ctx context.Context, timeout time.Duration, args ...string) (*Proc, error) {
+	return runCapture(ctx, GhArgv(args...), timeout)
 }
 
-// landingQuery runs a repository GraphQL selection and returns repository.
-func landingQuery(selection string, args ...string) *Map {
-	data := landingJSONGh(append([]string{"api", "graphql", "-f", "query=" + P.GraphQL(selection)}, args...)...)
-	return IdxMap(data, "data", "repository")
+// ghFailed is the error of a failed gh call: its standard error, or
+// fallback.
+func ghFailed(r *Proc, fallback string) error {
+	if msg := strings.TrimSpace(r.Stderr); msg != "" {
+		return errors.New(msg)
+	}
+	return errors.New(fallback)
+}
+
+// ghJSON runs gh and decodes its JSON output into v. A failed call and a
+// GraphQL error are errors.
+func ghJSON(ctx context.Context, v any, args ...string) error {
+	r, err := landingGh(ctx, ghTimeout, args...)
+	if err != nil {
+		return err
+	}
+	if r.Code != 0 {
+		return ghFailed(r, "gh "+args[0]+" failed")
+	}
+	if msg := graphQLErrors(r.Stdout); msg != "" {
+		return errors.New(msg)
+	}
+	if err := json.Unmarshal([]byte(r.Stdout), v); err != nil {
+		return fmt.Errorf("gh %s: %w", args[0], err)
+	}
+	return nil
+}
+
+// ghDo runs a gh command that changes something, showing its output, and
+// fails with an *ExitError when gh does.
+func ghDo(ctx context.Context, args ...string) error {
+	return runChecked(ctx, GhArgv(args...), CmdOpts{Timeout: ghTimeout})
+}
+
+// graphQLErrors returns the messages of a GraphQL response's errors.
+func graphQLErrors(out string) string {
+	var resp struct {
+		Errors []struct {
+			Message string `json:"message"`
+		} `json:"errors"`
+	}
+	if json.Unmarshal([]byte(out), &resp) != nil || len(resp.Errors) == 0 {
+		return ""
+	}
+	msgs := make([]string, len(resp.Errors))
+	for i, e := range resp.Errors {
+		msgs[i] = e.Message
+	}
+	return "GraphQL: " + strings.Join(msgs, "; ")
+}
+
+// graphQLString quotes s as a GraphQL string literal.
+func graphQLString(s string) string {
+	b, _ := state.Marshal(s)
+	return string(b)
+}
+
+// ---- GitHub's view of a pull request ----
+
+// ghConnection is a GraphQL connection's page.
+type ghConnection[T any] struct {
+	Nodes    []T        `json:"nodes"`
+	PageInfo ghPageInfo `json:"pageInfo"`
+}
+
+type ghPageInfo struct {
+	HasNextPage bool   `json:"hasNextPage"`
+	EndCursor   string `json:"endCursor"`
+}
+
+// ghActor is a user or app.
+type ghActor struct {
+	Typename string `json:"__typename"`
+	Login    string `json:"login"`
+}
+
+// PullRequest is the landing view of a pull request: the fields of
+// landingReviewSelection (narrower queries fill fewer). A PR GitHub does
+// not know is the zero value.
+type PullRequest struct {
+	ID                string      `json:"id"`
+	State             string      `json:"state"`
+	IsDraft           bool        `json:"isDraft"`
+	Author            ghActor     `json:"author"`
+	IsCrossRepository bool        `json:"isCrossRepository"`
+	BaseRefName       string      `json:"baseRefName"`
+	HeadRefName       string      `json:"headRefName"`
+	HeadRefOid        string      `json:"headRefOid"`
+	Mergeable         string      `json:"mergeable"`
+	MergeStateStatus  string      `json:"mergeStateStatus"`
+	ReviewDecision    string      `json:"reviewDecision"`
+	MergeQueueEntry   *QueueEntry `json:"mergeQueueEntry"`
+	AutoMergeRequest  *struct {
+		EnabledAt string `json:"enabledAt"`
+	} `json:"autoMergeRequest"`
+	Labels         ghConnection[struct{ Name string }] `json:"labels"`
+	ReviewRequests ghConnection[ReviewRequest]         `json:"reviewRequests"`
+	ReviewThreads  ghConnection[struct {
+		IsResolved bool `json:"isResolved"`
+	}] `json:"reviewThreads"`
+	TimelineItems ghConnection[QueueEvent] `json:"timelineItems"`
+}
+
+// QueueEntry is a PR's place in the merge queue.
+type QueueEntry struct {
+	Position int `json:"position"`
+}
+
+// ReviewRequest is a pending review request.
+type ReviewRequest struct {
+	RequestedReviewer *ghActor `json:"requestedReviewer"`
+}
+
+// QueueEvent is a merge-queue timeline event; Reason and CreatedAt are
+// set for a removal.
+type QueueEvent struct {
+	Typename  string `json:"__typename"`
+	Reason    string `json:"reason"`
+	CreatedAt string `json:"createdAt"`
+}
+
+// landingQuery runs a repository GraphQL selection and decodes repository
+// into a T.
+func landingQuery[T any](ctx context.Context, selection string, args ...string) (*T, error) {
+	var resp struct {
+		Data struct {
+			Repository *T `json:"repository"`
+		} `json:"data"`
+	}
+	argv := append([]string{"api", "graphql", "-f", "query=" + P.GraphQL(selection)}, args...)
+	if err := ghJSON(ctx, &resp, argv...); err != nil {
+		return nil, err
+	}
+	if resp.Data.Repository == nil {
+		return nil, errors.New("GitHub returned no repository")
+	}
+	return resp.Data.Repository, nil
 }
 
 // landingPull returns pullRequest(number){selection}.
-func landingPull(number int, selection string) *Map {
-	return IdxMap(landingQuery(fmt.Sprintf("pullRequest(number:%d){%s}", number, selection)), "pullRequest")
+func landingPull(ctx context.Context, number int, selection string) (*PullRequest, error) {
+	repo, err := landingQuery[struct {
+		PullRequest *PullRequest `json:"pullRequest"`
+	}](ctx, fmt.Sprintf("pullRequest(number:%d){%s}", number, selection))
+	if err != nil {
+		return nil, err
+	}
+	if repo.PullRequest == nil {
+		return &PullRequest{}, nil
+	}
+	return repo.PullRequest, nil
 }
 
-func landingQueued(number int) bool {
-	return Truthy(Idx(landingPull(number, "mergeQueueEntry{position}"), "mergeQueueEntry"))
+func landingQueued(ctx context.Context, number int) (bool, error) {
+	pr, err := landingPull(ctx, number, "mergeQueueEntry{position}")
+	if err != nil {
+		return false, err
+	}
+	return pr.MergeQueueEntry != nil, nil
 }
 
 // landingQueueNumbers lists PR numbers in the base branch merge queue.
-func landingQueueNumbers() []int {
-	branch := JSONCompact(P.Base)
+func landingQueueNumbers(ctx context.Context) ([]int, error) {
+	type page struct {
+		MergeQueue *struct {
+			Entries ghConnection[struct {
+				PullRequest struct {
+					Number int `json:"number"`
+				} `json:"pullRequest"`
+			}] `json:"entries"`
+		} `json:"mergeQueue"`
+	}
 	cursor := ""
 	var out []int
 	for {
 		after := ""
 		if cursor != "" {
-			after = ",after:" + JSONCompact(cursor)
+			after = ",after:" + graphQLString(cursor)
 		}
-		queue := IdxMap(landingQuery("mergeQueue(branch:"+branch+"){entries(first:100"+after+")"+
-			"{nodes{pullRequest{number}} pageInfo{hasNextPage endCursor}}}"), "mergeQueue")
-		if queue == nil {
-			return out
+		repo, err := landingQuery[page](ctx, "mergeQueue(branch:"+graphQLString(P.Base)+"){entries(first:100"+after+")"+
+			"{nodes{pullRequest{number}} pageInfo{hasNextPage endCursor}}}")
+		if err != nil {
+			return nil, err
 		}
-		entries := IdxMap(queue, "entries")
-		for _, row := range IdxList(entries, "nodes") {
-			out = append(out, IdxInt(row, "pullRequest", "number"))
+		if repo.MergeQueue == nil {
+			return out, nil
 		}
-		if !Truthy(Idx(entries, "pageInfo", "hasNextPage")) {
-			return out
+		entries := repo.MergeQueue.Entries
+		for _, row := range entries.Nodes {
+			out = append(out, row.PullRequest.Number)
 		}
-		cursor = Str(Idx(entries, "pageInfo", "endCursor"))
+		if !entries.PageInfo.HasNextPage {
+			return out, nil
+		}
+		cursor = entries.PageInfo.EndCursor
 	}
 }
 
-// landingChecks returns (ready, pending, rows) for gh pr checks.
-func landingChecks(number int) (bool, bool, []any) {
-	result := landingGh(RunOpts{Capture: true, Timeout: 90}, "pr", "checks", strconv.Itoa(number), "--json", "bucket,name,workflow,link")
-	parsed, err := JSONLoadsString(result.Stdout)
+// CheckRow is a row of `gh pr checks --json bucket,name,workflow,link`.
+type CheckRow struct {
+	Bucket   string `json:"bucket"`
+	Name     string `json:"name"`
+	Workflow string `json:"workflow"`
+	Link     string `json:"link"`
+}
+
+// landingChecks returns whether the PR's checks are ready, whether any is
+// pending, and the rows of gh pr checks.
+func landingChecks(ctx context.Context, number int) (ready, pending bool, rows []CheckRow, err error) {
+	result, err := landingGh(ctx, ghTimeout, "pr", "checks", strconv.Itoa(number), "--json", "bucket,name,workflow,link")
 	if err != nil {
-		return false, false, []any{}
+		return false, false, nil, err
 	}
-	rows, ok := parsed.([]any)
-	if !ok {
-		return false, false, []any{}
+	var parsed []*CheckRow
+	if json.Unmarshal([]byte(result.Stdout), &parsed) != nil || parsed == nil || slices.Contains(parsed, nil) {
+		return false, false, nil, nil
 	}
-	for _, r := range rows {
-		if _, ok := r.(*Map); !ok {
-			return false, false, []any{}
-		}
-	}
-	pending := false
-	for _, r := range rows {
-		if r.(*Map).Get("bucket") == "pending" {
+	for _, r := range parsed {
+		rows = append(rows, *r)
+		if r.Bucket == "pending" {
 			pending = true
 		}
 	}
-	command := P.Expand(P.Cfg.Landing.PRChecksReady, map[string]any{"pr": number})
-	if len(command) > 0 {
-		input := result.Stdout
-		gate := Run(command, RunOpts{Cwd: P.Checkout, Input: &input, Capture: true, Timeout: 180})
-		return gate.Code == 0, pending, rows
-	}
-	required := map[string]bool{}
-	for _, r := range P.Cfg.Landing.RequiredChecks {
-		required[r] = true
+	if command := P.Expand(P.Cfg.Landing.PRChecksReady, map[string]any{"pr": number}); len(command) > 0 {
+		gate, err := runCaptureIn(ctx, command, CmdOpts{Dir: P.Checkout, Input: result.Stdout, Timeout: 180 * time.Second})
+		if err != nil {
+			return false, pending, rows, err
+		}
+		return gate.Code == 0, pending, rows, nil
 	}
 	passed := map[string]bool{}
 	allOK := true
-	for _, r := range rows {
-		row := r.(*Map)
-		bucket := row.Get("bucket")
-		if bucket == "pass" {
-			passed[Str(row.Get("name"))] = true
+	for _, row := range rows {
+		if row.Bucket == "pass" {
+			passed[row.Name] = true
 		}
-		if bucket != "pass" && bucket != "skipping" {
+		if row.Bucket != "pass" && row.Bucket != "skipping" {
 			allOK = false
 		}
 	}
+	required := P.Cfg.Landing.RequiredChecks
 	subset := true
-	for name := range required {
+	for _, name := range required {
 		if !passed[name] {
 			subset = false
 		}
 	}
-	return result.Code == 0 && len(required) > 0 && subset && allOK, pending, rows
+	return result.Code == 0 && len(required) > 0 && subset && allOK, pending, rows, nil
 }
 
 const landingReviewSelection = "id state isDraft author{__typename login} isCrossRepository baseRefName headRefName headRefOid " +
@@ -135,35 +285,37 @@ const landingReviewSelection = "id state isDraft author{__typename login} isCros
 	"reviewThreads(first:100){nodes{isResolved} pageInfo{hasNextPage}}"
 
 // landingReview fetches the fields every landing decision uses.
-func landingReview(number int) *Map { return landingPull(number, landingReviewSelection) }
+func landingReview(ctx context.Context, number int) (*PullRequest, error) {
+	return landingPull(ctx, number, landingReviewSelection)
+}
 
 // landingLabels is the set of label names.
-func landingLabels(info *Map) map[string]bool {
+func landingLabels(pr *PullRequest) map[string]bool {
 	out := map[string]bool{}
-	for _, e := range IdxList(info, "labels", "nodes") {
-		out[IdxStr(e, "name")] = true
+	for _, l := range pr.Labels.Nodes {
+		out[l.Name] = true
 	}
 	return out
 }
 
-func landingAllowedBot(info *Map) bool {
-	author := info.Map("author")
+func landingAllowedBot(pr *PullRequest) bool {
 	// GraphQL returns an unprefixed login for a Bot; the config uses app/<login>.
-	branches := P.Cfg.Landing.BotBranches["app/"+Str(author.Get("login"))]
-	if author.Get("__typename") != "Bot" || Idx(info, "isCrossRepository") != false || Idx(info, "baseRefName") != P.Base {
+	branches := P.Cfg.Landing.BotBranches["app/"+pr.Author.Login]
+	if pr.Author.Typename != "Bot" || pr.IsCrossRepository || pr.BaseRefName != P.Base {
 		return false
 	}
-	head := Idx(info, "headRefName")
-	for _, b := range branches {
-		if b == head {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(branches, pr.HeadRefName)
 }
 
-func landingOwnerAuthored(info *Map) bool {
-	return info.Map("author").Get("login") == P.Owner && !Truthy(Idx(info, "isCrossRepository"))
+func landingOwnerAuthored(pr *PullRequest) bool {
+	return pr.Author.Login == P.Owner && !pr.IsCrossRepository
+}
+
+// botAdmission is DATA/bot-admissions/PR.json: the exact head and branch a
+// bot PR was admitted to readiness at.
+type botAdmission struct {
+	Head   string `json:"head"`
+	Branch string `json:"branch"`
 }
 
 func landingBotAdmission(pr int) string {
@@ -172,14 +324,18 @@ func landingBotAdmission(pr int) string {
 
 // landingBotAdmitted: only allowlisted bots need a local record of exact-head
 // readiness admission.
-func landingBotAdmitted(pr int, info *Map) bool {
-	if !landingAllowedBot(info) {
+func landingBotAdmitted(number int, pr *PullRequest) bool {
+	if !landingAllowedBot(pr) {
 		return true
 	}
-	return JSONEqual(Load(landingBotAdmission(pr), NewMap()), NewMap("head", Idx(info, "headRefOid"), "branch", Idx(info, "headRefName")))
+	var admitted botAdmission
+	if readJSON(landingBotAdmission(number), &admitted) != nil {
+		return false
+	}
+	return admitted == botAdmission{Head: pr.HeadRefOid, Branch: pr.HeadRefName}
 }
 
-// EligibleOpts are landing.eligible keyword arguments.
+// EligibleOpts are landingEligible's options.
 type EligibleOpts struct {
 	Owned     bool // default true
 	Stack     *Stack
@@ -187,40 +343,39 @@ type EligibleOpts struct {
 	AllowBots bool // default true
 }
 
-// DefaultEligible is eligible()'s defaults.
+// DefaultEligible is landingEligible's defaults.
 func DefaultEligible() EligibleOpts { return EligibleOpts{Owned: true, AllowBots: true} }
 
-func landingEligible(info *Map, o EligibleOpts) bool {
-	if info == nil || info.Len() == 0 || Idx(info, "state") != "OPEN" || Idx(info, "isDraft") != o.Draft {
+func landingEligible(pr *PullRequest, o EligibleOpts) bool {
+	if pr == nil || pr.State != "OPEN" || pr.IsDraft != o.Draft {
 		return false
 	}
-	base := Idx(info, "baseRefName")
+	base := pr.BaseRefName
 	if o.Stack != nil {
 		base = o.Stack.Base
 	}
 	if base != P.Base {
 		return false
 	}
-	if Truthy(Idx(info, "labels", "pageInfo", "hasNextPage")) || landingLabels(info)[P.Cfg.Labels.HandsOff] {
+	if pr.Labels.PageInfo.HasNextPage || landingLabels(pr)[P.Cfg.Labels.HandsOff] {
 		return false
 	}
-	if o.Owned && !(landingOwnerAuthored(info) || (o.AllowBots && landingAllowedBot(info))) {
+	if o.Owned && !(landingOwnerAuthored(pr) || (o.AllowBots && landingAllowedBot(pr))) {
 		return false
 	}
 	return true
 }
 
-func landingReviewed(info *Map) bool {
-	threads := IdxMap(info, "reviewThreads")
-	decision := Idx(info, "reviewDecision")
-	if Truthy(Idx(threads, "pageInfo", "hasNextPage")) {
+func landingReviewed(pr *PullRequest) bool {
+	if pr.ReviewThreads.PageInfo.HasNextPage {
 		return false
 	}
-	for _, t := range IdxList(threads, "nodes") {
-		if !Truthy(Idx(t, "isResolved")) {
+	for _, t := range pr.ReviewThreads.Nodes {
+		if !t.IsResolved {
 			return false
 		}
 	}
+	decision := pr.ReviewDecision
 	if decision == "CHANGES_REQUESTED" || decision == "REVIEW_REQUIRED" {
 		return false
 	}
@@ -229,74 +384,87 @@ func landingReviewed(info *Map) bool {
 
 // landingOnlyFailedCertifications checks all contexts on the pinned commit,
 // not a branch or merge ref.
-func landingOnlyFailedCertifications(head string) bool {
+func landingOnlyFailedCertifications(ctx context.Context, head string) (bool, error) {
 	prefix := P.Cfg.Certification.StatusPrefix
 	if prefix == "" {
-		return false
+		return false, nil
+	}
+	type rollup struct {
+		Object *struct {
+			Oid               string `json:"oid"`
+			StatusCheckRollup *struct {
+				Contexts ghConnection[struct {
+					Typename   string `json:"__typename"`
+					Context    string `json:"context"`
+					State      string `json:"state"`
+					Status     string `json:"status"`
+					Conclusion string `json:"conclusion"`
+				}] `json:"contexts"`
+			} `json:"statusCheckRollup"`
+		} `json:"object"`
 	}
 	cursor := ""
 	failed := false
 	for {
 		after := ""
 		if cursor != "" {
-			after = ",after:" + JSONCompact(cursor)
+			after = ",after:" + graphQLString(cursor)
 		}
-		commit := IdxMap(landingQuery("object(oid:"+JSONCompact(head)+"){... on Commit{oid statusCheckRollup"+
+		repo, err := landingQuery[rollup](ctx, "object(oid:"+graphQLString(head)+"){... on Commit{oid statusCheckRollup"+
 			"{contexts(first:100"+after+"){nodes{__typename "+
 			"... on StatusContext{context state} ... on CheckRun{status conclusion}} "+
-			"pageInfo{hasNextPage endCursor}}}}}"), "object")
-		if commit.Len() == 0 || Idx(commit, "oid") != head || !Truthy(Idx(commit, "statusCheckRollup")) {
-			return false
+			"pageInfo{hasNextPage endCursor}}}}}")
+		if err != nil {
+			return false, err
 		}
-		contexts := IdxMap(commit, "statusCheckRollup", "contexts")
-		for _, n := range IdxList(contexts, "nodes") {
-			node, _ := n.(*Map)
-			if node.Len() == 0 {
-				return false
-			}
-			switch Idx(node, "__typename") {
+		commit := repo.Object
+		if commit == nil || commit.Oid != head || commit.StatusCheckRollup == nil {
+			return false, nil
+		}
+		contexts := commit.StatusCheckRollup.Contexts
+		for _, node := range contexts.Nodes {
+			switch node.Typename {
 			case "StatusContext":
-				st := Idx(node, "state")
-				if st == "SUCCESS" {
+				if node.State == "SUCCESS" {
 					continue
 				}
-				if (st == "FAILURE" || st == "ERROR") && strings.HasPrefix(IdxStr(node, "context"), prefix) {
+				if (node.State == "FAILURE" || node.State == "ERROR") && strings.HasPrefix(node.Context, prefix) {
 					failed = true
 					continue
 				}
 			case "CheckRun":
-				c := Idx(node, "conclusion")
-				if Idx(node, "status") == "COMPLETED" && (c == "SUCCESS" || c == "SKIPPED" || c == "NEUTRAL") {
+				c := node.Conclusion
+				if node.Status == "COMPLETED" && (c == "SUCCESS" || c == "SKIPPED" || c == "NEUTRAL") {
 					continue
 				}
 			}
-			return false
+			return false, nil
 		}
-		page := IdxMap(contexts, "pageInfo")
-		if !Truthy(Idx(page, "hasNextPage")) {
-			return failed
+		page := contexts.PageInfo
+		if !page.HasNextPage {
+			return failed, nil
 		}
-		end := Idx(page, "endCursor")
-		if !Truthy(end) || Str(end) == cursor {
-			return false
+		if page.EndCursor == "" || page.EndCursor == cursor {
+			return false, nil
 		}
-		cursor = Str(end)
+		cursor = page.EndCursor
 	}
 }
 
-func landingMergeable(info *Map, readinessPassed bool) bool {
-	if Idx(info, "mergeable") != "MERGEABLE" {
-		return false
+func landingMergeable(ctx context.Context, pr *PullRequest, readinessPassed bool) (bool, error) {
+	if pr.Mergeable != "MERGEABLE" {
+		return false, nil
 	}
-	state := Idx(info, "mergeStateStatus")
-	if state == "CLEAN" || state == "BEHIND" || state == "BLOCKED" {
-		return true
+	switch pr.MergeStateStatus {
+	case "CLEAN", "BEHIND", "BLOCKED":
+		return true, nil
 	}
 	// A configured readiness gate may accept hosted coverage instead of local
 	// attestations. Never turn that verdict into a successful local attestation.
-	return state == "UNSTABLE" && readinessPassed &&
-		len(P.Cfg.Landing.PRChecksReady) > 0 &&
-		landingOnlyFailedCertifications(IdxStr(info, "headRefOid"))
+	if pr.MergeStateStatus != "UNSTABLE" || !readinessPassed || len(P.Cfg.Landing.PRChecksReady) == 0 {
+		return false, nil
+	}
+	return landingOnlyFailedCertifications(ctx, pr.HeadRefOid)
 }
 
 // landingPaused reports a yield or hold marker.
@@ -322,110 +490,144 @@ func (r EnqueueResult) String() string {
 	return map[EnqueueResult]string{EnqueueQueued: "QUEUED", EnqueueRecheck: "RECHECK", EnqueueStopped: "STOPPED"}[r]
 }
 
-func landingEnqueue(number int, head string, priority bool) bool {
-	outcome, _, _ := landingEnqueueResult(number, head, priority, nil)
-	return outcome == EnqueueQueued
+func landingEnqueue(ctx context.Context, number int, head string, priority bool) (bool, error) {
+	outcome, _, _, err := landingEnqueueResult(ctx, number, head, priority, nil)
+	return outcome == EnqueueQueued, err
 }
 
-func landingStackAction(stack *Stack) (string, *string) {
-	action := P.Cfg.Landing.StackMergeAction
+// landingStackAction validates the configured stack merge action against
+// the base branch and returns it with the direct-merge method ("" for the
+// merge queue).
+func landingStackAction(ctx context.Context, stack *Stack) (action, method string, err error) {
+	action = P.Cfg.Landing.StackMergeAction
 	if action != "merge_queue" && action != "direct_merge" {
-		panic(StackError("landing.stack_merge_action must be merge_queue or direct_merge"))
+		return "", "", stackErrorf("landing.stack_merge_action must be merge_queue or direct_merge")
 	}
 	if stack.Base != P.Base {
-		panic(StackError(fmt.Sprintf("stack #%d targets unexpected base %s", stack.Number, strconv.Quote(stack.Base))))
+		return "", "", stackErrorf("stack #%d targets unexpected base %s", stack.Number, strconv.Quote(stack.Base))
 	}
-	var queue any
-	if err := Try(func() {
-		queue = Idx(landingQuery("mergeQueue(branch:"+JSONCompact(stack.Base)+"){id}"), "mergeQueue")
-	}, "RuntimeError", "ValueError", "KeyError", "SubprocessError"); err != nil {
-		panic(&PyErr{Type: "StackError", Msg: fmt.Sprintf("cannot determine merge queue for %s: %s", stack.Base, err.Msg), Cause: err})
+	repo, err := landingQuery[struct {
+		MergeQueue *struct {
+			ID string `json:"id"`
+		} `json:"mergeQueue"`
+	}](ctx, "mergeQueue(branch:"+graphQLString(stack.Base)+"){id}")
+	if err != nil {
+		if ctx.Err() != nil {
+			return "", "", err
+		}
+		return "", "", &StackError{msg: fmt.Sprintf("cannot determine merge queue for %s: %v", stack.Base, err), err: err}
 	}
-	if (queue != nil) != (action == "merge_queue") {
-		panic(StackError("landing.stack_merge_action does not match the queue on " + stack.Base))
+	if (repo.MergeQueue != nil) != (action == "merge_queue") {
+		return "", "", stackErrorf("landing.stack_merge_action does not match the queue on %s", stack.Base)
 	}
 	if action == "merge_queue" {
-		return action, nil
+		return action, "", nil
 	}
-	allowed, _ := stackRead("").(*Map)
-	var methods []any
-	if method := P.Cfg.Landing.StackMergeMethod; method == "" {
-		var preference any
-		Try(func() {
-			preference = strings.ToLower(IdxStr(landingQuery("viewerDefaultMergeMethod"), "viewerDefaultMergeMethod"))
-		}, "RuntimeError", "ValueError", "KeyError", "AttributeError", "SubprocessError", "TypeError")
-		methods = []any{preference, "merge", "squash", "rebase"}
-	} else {
-		methods = []any{method}
+	raw, err := stackRead(ctx, "")
+	if err != nil {
+		return "", "", err
 	}
-	for _, c := range methods {
-		s, ok := c.(string)
-		if ok && (s == "merge" || s == "squash" || s == "rebase") && allowed.Get("allow_"+s+"_merge") == true {
-			return action, &s
+	// The repository's settings, by GitHub's names.
+	var allowed map[string]any
+	_ = json.Unmarshal(raw, &allowed)
+	methods := []string{P.Cfg.Landing.StackMergeMethod}
+	if methods[0] == "" {
+		preference := ""
+		if repo, err := landingQuery[struct {
+			Method string `json:"viewerDefaultMergeMethod"`
+		}](ctx, "viewerDefaultMergeMethod"); err == nil {
+			preference = strings.ToLower(repo.Method)
+		}
+		methods = []string{preference, "merge", "squash", "rebase"}
+	}
+	for _, m := range methods {
+		// GitHub's repository settings: allow_merge_commit, allow_squash_merge, allow_rebase_merge.
+		setting := map[string]string{"merge": "allow_merge_commit", "squash": "allow_squash_merge", "rebase": "allow_rebase_merge"}[m]
+		if setting != "" && allowed[setting] == true {
+			return action, m, nil
 		}
 	}
-	panic(StackError("no allowed direct stack merge method"))
+	return "", "", stackErrorf("no allowed direct stack merge method")
 }
 
-func landingStackEnqueue(pr int, head string, stack *Stack, info *Map, active func() bool) (EnqueueResult, string, string) {
-	action, method := landingStackAction(stack)
-	numbers := func(rows []*Map) []int {
-		out := []int{}
-		for _, r := range rows {
-			out = append(out, r.Int("number"))
-		}
-		return out
+func landingStackEnqueue(ctx context.Context, pr int, head string, stack *Stack, info *PullRequest, active func() bool) (EnqueueResult, string, string, error) {
+	action, method, err := landingStackAction(ctx, stack)
+	if err != nil {
+		return 0, "", "", err
 	}
-	preflight := func() {
-		fresh := stackLookup(pr)
-		if fresh == nil || fresh.Number != stack.Number || fresh.Base != stack.Base ||
-			!JSONEqual(ToAny(fresh.Prefix()), ToAny(stack.Prefix())) {
-			panic(StackError("stack prefix changed before submission"))
+	preflight := func() error {
+		fresh, err := stackLookup(ctx, pr)
+		if err != nil {
+			return err
+		}
+		if fresh == nil || fresh.Number != stack.Number || fresh.Base != stack.Base || !sameMembers(fresh.Prefix(), stack.Prefix()) {
+			return stackErrorf("stack prefix changed before submission")
 		}
 		prefix := fresh.Prefix()
 		for _, lower := range prefix[:len(prefix)-1] {
-			if Idx(landingReview(lower.Int("number")), "state") != "MERGED" {
-				panic(StackError(fmt.Sprintf("lower stack PR #%d is not merged", lower.Int("number"))))
+			row, err := landingReview(ctx, lower.Number)
+			if err != nil {
+				return err
+			}
+			if row.State != "MERGED" {
+				return stackErrorf("lower stack PR #%d is not merged", lower.Number)
 			}
 		}
 		boundary := prefix[len(prefix)-1]
-		boundaryHead := boundary.Map("head")
-		current := landingReview(pr)
+		current, err := landingReview(ctx, pr)
+		if err != nil {
+			return err
+		}
 		o := DefaultEligible()
 		o.Stack = fresh
 		if !landingEligible(current, o) ||
 			!landingBotAdmitted(pr, current) ||
 			!landingReviewed(current) ||
-			Truthy(Idx(current, "mergeQueueEntry")) ||
-			Truthy(Idx(current, "autoMergeRequest")) ||
-			Idx(current, "headRefOid") != head ||
-			Idx(current, "headRefName") != Idx(info, "headRefName") ||
-			Idx(current, "baseRefName") != Idx(info, "baseRefName") ||
-			!landingMergeable(current, true) ||
-			boundary.Get("state") != "open" ||
-			boundary.Get("draft") != false ||
-			boundaryHead.Get("ref") != Idx(current, "headRefName") ||
-			boundaryHead.Get("sha") != head ||
+			current.MergeQueueEntry != nil ||
+			current.AutoMergeRequest != nil ||
+			current.HeadRefOid != head ||
+			current.HeadRefName != info.HeadRefName ||
+			current.BaseRefName != info.BaseRefName {
+			return stackErrorf("stack boundary changed or is no longer safe to submit")
+		}
+		mergeable, err := landingMergeable(ctx, current, true)
+		if err != nil {
+			return err
+		}
+		if !mergeable ||
+			boundary.State != "open" ||
+			boundary.Draft == nil || *boundary.Draft ||
+			boundary.Head.Ref != current.HeadRefName ||
+			boundary.Head.SHA != head ||
 			landingPaused() ||
 			!active() {
-			panic(StackError("stack boundary changed or is no longer safe to submit"))
+			return stackErrorf("stack boundary changed or is no longer safe to submit")
 		}
+		return nil
 	}
-	state, record := stackMerge(pr, head, stack, action, method, preflight)
-	if state == "enqueued" && action != "merge_queue" {
-		panic(StackError("unexpected queue result for direct stack merge; record: " + record))
+	result, record, err := stackMerge(ctx, pr, head, stack, action, method, preflight)
+	if err != nil {
+		return 0, "", "", err
 	}
-	fresh := stackDetail(stack.Number, pr)
-	if !JSONEqual(numbers(fresh.Prefix()), numbers(stack.Prefix())) {
-		panic(StackError("stack prefix changed after merge-async; record: " + record))
+	if result == "enqueued" && action != "merge_queue" {
+		return 0, "", "", stackErrorf("unexpected queue result for direct stack merge; record: %s", record)
+	}
+	fresh, err := stackDetail(ctx, stack.Number, pr)
+	if err != nil {
+		return 0, "", "", err
+	}
+	if !slices.Equal(memberNumbers(fresh.Prefix()), memberNumbers(stack.Prefix())) {
+		return 0, "", "", stackErrorf("stack prefix changed after merge-async; record: %s", record)
 	}
 	for _, member := range fresh.Prefix() {
-		n := member.Int("number")
-		current := landingReview(n)
-		if Idx(current, "state") != "MERGED" && !(state == "enqueued" && n == pr &&
-			Idx(current, "state") == "OPEN" && Idx(current, "headRefOid") == head &&
-			Truthy(Idx(current, "mergeQueueEntry"))) {
-			panic(StackError(fmt.Sprintf("could not verify #%d %s; record: %s", n, state, record)))
+		n := member.Number
+		current, err := landingReview(ctx, n)
+		if err != nil {
+			return 0, "", "", err
+		}
+		if current.State != "MERGED" && !(result == "enqueued" && n == pr &&
+			current.State == "OPEN" && current.HeadRefOid == head && current.MergeQueueEntry != nil) {
+			return 0, "", "", stackErrorf("could not verify #%d %s; record: %s", n, result, record)
 		}
 	}
 	var upper []string
@@ -436,133 +638,169 @@ func landingStackEnqueue(pr int, head string, stack *Stack, info *Map, active fu
 	if remaining == "" {
 		remaining = "none"
 	}
-	return EnqueueQueued, "", fmt.Sprintf("stack #%d %s; upper PRs not submitted: %s; record: %s", stack.Number, state, remaining, record)
+	return EnqueueQueued, "", fmt.Sprintf("stack #%d %s; upper PRs not submitted: %s; record: %s", stack.Number, result, remaining, record), nil
 }
 
-// landingEnqueueResult returns (outcome, failure kind, detail).
-func landingEnqueueResult(number int, head string, priority bool, active func() bool) (EnqueueResult, string, string) {
+// landingEnqueueResult tries to enqueue the PR at head and returns the
+// outcome, the failure kind and a detail.
+func landingEnqueueResult(ctx context.Context, number int, head string, priority bool, active func() bool) (EnqueueResult, string, string, error) {
 	if active == nil {
-		active = func() bool { return true }
+		active = trainAlways
 	}
-	stackNumber := stackMembership(number)
-	if stackNumber != nil && priority {
-		return EnqueueStopped, "", "use the landing train for native stacks"
+	stackNumber, err := stackMembership(ctx, number)
+	if err != nil {
+		return 0, "", "", err
+	}
+	if stackNumber != 0 && priority {
+		return EnqueueStopped, "", "use the landing train for native stacks", nil
 	}
 	var stack *Stack
-	if stackNumber != nil {
-		stack = stackDetail(*stackNumber, number)
-	}
-	if stack != nil {
+	if stackNumber != 0 {
+		if stack, err = stackDetail(ctx, stackNumber, number); err != nil {
+			return 0, "", "", err
+		}
 		if problem := stackPrefixProblem(stack); problem != "" {
-			return EnqueueStopped, "stack-prefix", problem
+			return EnqueueStopped, "stack-prefix", problem, nil
 		}
 	}
 	o := DefaultEligible()
 	o.Owned = !priority
 	o.Stack = stack
 	// Check before and after the CI gate: never apply an old verdict to a new head.
-	before := landingReview(number)
-	if !landingEligible(before, o) || (!priority && !landingBotAdmitted(number, before)) || Idx(before, "headRefOid") != head {
-		return EnqueueStopped, "", "PR head or eligibility changed"
+	before, err := landingReview(ctx, number)
+	if err != nil {
+		return 0, "", "", err
+	}
+	if !landingEligible(before, o) || (!priority && !landingBotAdmitted(number, before)) || before.HeadRefOid != head {
+		return EnqueueStopped, "", "PR head or eligibility changed", nil
 	}
 	if !priority && landingPaused() {
-		return EnqueueStopped, "", "landing paused"
+		return EnqueueStopped, "", "landing paused", nil
 	}
-	ready, _, rows := landingChecks(number)
+	ready, _, rows, err := landingChecks(ctx, number)
+	if err != nil {
+		return 0, "", "", err
+	}
 	if !ready {
 		var parts []string
-		for _, r := range rows {
-			row := r.(*Map)
-			parts = append(parts, Str(row.Get("name"))+": "+Str(row.Get("bucket")))
+		for _, row := range rows {
+			parts = append(parts, row.Name+": "+row.Bucket)
 		}
 		summary := strings.Join(parts, ", ")
 		if summary == "" {
 			summary = "no checks"
 		}
-		return EnqueueRecheck, "readiness-gate", fmt.Sprintf("PR readiness gate rejected %s: %s", head, summary)
+		return EnqueueRecheck, "readiness-gate", fmt.Sprintf("PR readiness gate rejected %s: %s", head, summary), nil
 	}
-	info := landingReview(number)
-	if !landingEligible(info, o) || (!priority && !landingBotAdmitted(number, info)) || !landingReviewed(info) || Idx(info, "headRefOid") != head {
-		return EnqueueStopped, "", "PR head, eligibility or review changed"
+	info, err := landingReview(ctx, number)
+	if err != nil {
+		return 0, "", "", err
 	}
-	if Truthy(Idx(info, "mergeQueueEntry")) {
-		return EnqueueQueued, "", ""
+	if !landingEligible(info, o) || (!priority && !landingBotAdmitted(number, info)) || !landingReviewed(info) || info.HeadRefOid != head {
+		return EnqueueStopped, "", "PR head, eligibility or review changed", nil
 	}
-	if !landingMergeable(info, !priority) {
+	if info.MergeQueueEntry != nil {
+		return EnqueueQueued, "", "", nil
+	}
+	mergeable, err := landingMergeable(ctx, info, !priority)
+	if err != nil {
+		return 0, "", "", err
+	}
+	if !mergeable {
 		// GitHub can still be computing mergeability just after a head update.
 		outcome := EnqueueStopped
-		if Idx(info, "mergeable") == "UNKNOWN" {
+		if info.Mergeable == "UNKNOWN" {
 			outcome = EnqueueRecheck
 		}
-		return outcome, "mergeability", fmt.Sprintf("PR mergeability: %s (%s)", Str(Idx(info, "mergeable")), Str(Idx(info, "mergeStateStatus")))
+		return outcome, "mergeability", fmt.Sprintf("PR mergeability: %s (%s)", info.Mergeable, info.MergeStateStatus), nil
 	}
 	if stack != nil {
-		if Truthy(Idx(info, "autoMergeRequest")) {
-			return EnqueueStopped, "stack-auto-merge", "disable auto-merge before landing a stack"
+		if info.AutoMergeRequest != nil {
+			return EnqueueStopped, "stack-auto-merge", "disable auto-merge before landing a stack", nil
 		}
-		return landingStackEnqueue(number, head, stack, info, active)
+		return landingStackEnqueue(ctx, number, head, stack, info, active)
 	}
-	if stackMembership(number) != nil || !active() {
-		return EnqueueStopped, "", "PR membership or train assignment changed"
+	if member, err := stackMembership(ctx, number); err != nil {
+		return 0, "", "", err
+	} else if member != 0 || !active() {
+		return EnqueueStopped, "", "PR membership or train assignment changed", nil
 	}
 	if priority {
 		if !landingLabels(info)[P.Cfg.Labels.LandAsap] {
-			return EnqueueStopped, "", "priority label removed"
+			return EnqueueStopped, "", "priority label removed", nil
 		}
-		result := landingGh(RunOpts{Capture: true, Timeout: 90}, "api", "graphql", "-f",
+		result, err := landingGh(ctx, ghTimeout, "api", "graphql", "-f",
 			"query=mutation($id:ID!,$sha:GitObjectID!){enqueuePullRequest("+
 				"input:{pullRequestId:$id,jump:true,expectedHeadOid:$sha}){mergeQueueEntry{position}}}",
-			"-f", "id="+Str(Idx(info, "id")), "-f", "sha="+head)
+			"-f", "id="+info.ID, "-f", "sha="+head)
+		if err != nil {
+			return 0, "", "", err
+		}
 		if result.Code == 0 {
-			parsed, err := JSONLoadsString(result.Stdout)
+			queued, err := enqueuedEntry(result.Stdout)
 			if err != nil {
-				panic(err)
+				return 0, "", "", err
 			}
-			pm, _ := parsed.(*Map)
-			if Truthy(pm.Map("data").Map("enqueuePullRequest").Get("mergeQueueEntry")) {
-				return EnqueueQueued, "", ""
+			if queued {
+				return EnqueueQueued, "", "", nil
 			}
 		}
 		msg := strings.TrimSpace(result.Stderr)
 		if msg == "" {
 			msg = "priority enqueue rejected"
 		}
-		return EnqueueRecheck, "priority-enqueue", msg
+		return EnqueueRecheck, "priority-enqueue", msg, nil
 	}
 	if landingPaused() {
-		return EnqueueStopped, "", "landing paused"
+		return EnqueueStopped, "", "landing paused", nil
 	}
 	flags := P.Expand(P.Cfg.Landing.MergeFlags, nil)
-	has := func(f string) bool {
-		for _, x := range flags {
-			if x == f {
-				return true
-			}
-		}
-		return false
+	if !slices.Contains(flags, "--auto") || slices.Contains(flags, "--admin") || slices.Contains(flags, "--disable-auto") {
+		return 0, "", "", errors.New("landing.merge_flags must enable auto-merge without bypassing protections")
 	}
-	if !has("--auto") || has("--admin") || has("--disable-auto") {
-		panic(ValueError("landing.merge_flags must enable auto-merge without bypassing protections"))
+	args := append(append([]string{"pr", "merge", strconv.Itoa(number)}, flags...), "--match-head-commit", head)
+	result, err := landingGh(ctx, ghTimeout, args...)
+	if err != nil {
+		return 0, "", "", err
 	}
-	args := append([]string{"pr", "merge", strconv.Itoa(number)}, flags...)
-	args = append(args, "--match-head-commit", head)
-	result := landingGh(RunOpts{Capture: true, Timeout: 90}, args...)
 	if result.Code != 0 {
 		msg := strings.TrimSpace(result.Stderr)
 		if msg == "" {
 			msg = fmt.Sprintf("gh merge exited %d", result.Code)
 		}
-		return EnqueueRecheck, fmt.Sprintf("merge-exit-%d", result.Code), msg
+		return EnqueueRecheck, fmt.Sprintf("merge-exit-%d", result.Code), msg, nil
 	}
-	return EnqueueQueued, "", ""
+	return EnqueueQueued, "", "", nil
 }
 
-// landingAssertOwner requires the authenticated login to be the owner.
-func landingAssertOwner() {
-	login := IdxStr(landingJSONGh("api", "user"), "login")
-	if casefold(login) != casefold(P.Owner) {
-		panic(RuntimeError(fmt.Sprintf("authenticated GitHub login %s is not configured owner %s", strconv.Quote(login), strconv.Quote(P.Owner))))
+// enqueuedEntry reports whether an enqueuePullRequest mutation's response
+// holds a merge queue entry.
+func enqueuedEntry(out string) (bool, error) {
+	var resp struct {
+		Data struct {
+			EnqueuePullRequest struct {
+				MergeQueueEntry *QueueEntry `json:"mergeQueueEntry"`
+			} `json:"enqueuePullRequest"`
+		} `json:"data"`
 	}
+	if err := json.Unmarshal([]byte(out), &resp); err != nil {
+		return false, fmt.Errorf("enqueuePullRequest: %w", err)
+	}
+	return resp.Data.EnqueuePullRequest.MergeQueueEntry != nil, nil
+}
+
+// assertOwner requires the authenticated login to be the owner.
+func assertOwner(ctx context.Context) error {
+	var user struct {
+		Login string `json:"login"`
+	}
+	if err := ghJSON(ctx, &user, "api", "user"); err != nil {
+		return err
+	}
+	if casefold(user.Login) != casefold(P.Owner) {
+		return fmt.Errorf("authenticated GitHub login %s is not configured owner %s", strconv.Quote(user.Login), strconv.Quote(P.Owner))
+	}
+	return nil
 }
 
 // Data files this area writes (migrated by migrate-data).

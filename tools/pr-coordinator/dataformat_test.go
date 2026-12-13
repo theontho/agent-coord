@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	coordstate "github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
 
 // copyFixture copies fixtures/NAME into dir.
@@ -117,6 +119,13 @@ func TestMigrateDataRewritesPythonEraFilesOnce(t *testing.T) {
 	c.Handle("gh", Reply("", 0))
 	if out := c.Run(Opts{Check: true, Timeout: 5 * time.Second}, "events", "--wait").Stdout; out != "IDLE: Worker has had no agent, lease or long run for 45 min\n" {
 		t.Fatal(out)
+	}
+	// The Python-era train queue loads as its entries; a row older than
+	// tokens and heads is identified by when it was added.
+	train, err := coordstate.LoadTrain(c.DataPath("train.json"))
+	if err != nil || len(train) != 2 || train[0].PR != 7 || train[0].Stage != "blocked" ||
+		train[0].Ticket() != "3f2a9c0d8e7b4a1c9d0e8f7a6b5c4d3e" || train[1].Head != "" || train[1].Ticket() != "2026-11-29 17:42" {
+		t.Fatalf("train %+v: %v", train, err)
 	}
 	retry := &Retry{Command: "cert", Path: c.DataPath("retries", "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0.json")}
 	var limit *RetryLimitError

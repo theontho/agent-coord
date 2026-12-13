@@ -4,10 +4,13 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/base64"
 	"encoding/binary"
+	"errors"
 	"flag"
 	"fmt"
+	"io/fs"
 	"iter"
 	"os"
 	"path/filepath"
@@ -37,7 +40,7 @@ var (
 	remoteRecord           = remoteRecordImpl
 	remoteRemote           = remoteRemoteImpl
 	remoteLocked           = Locked
-	remoteJSONGh           = landingJSONGh
+	remoteJSONGh           = legacyJSONGh
 	remoteCertArgs         = remoteCertArgsImpl
 	remoteAgentCoordStatus = AgentCoordStatus
 	remoteReachable        = func(key string) bool { return P.Reachable(key) }
@@ -45,7 +48,7 @@ var (
 	remoteMonotonic        = func() float64 { return float64(app.Clock.Now().Sub(remoteEpoch)) / float64(time.Second) }
 	remoteCheckCertPlan    = remoteCheckCertPlanImpl
 	remoteTryAdmitCertHost = remoteTryAdmitCertHostImpl
-	remotePrepareWorktree  = worktreesPrepare
+	remotePrepareWorktree  = legacyPrepareWorktree
 )
 
 var remoteEpoch = time.Now()
@@ -890,7 +893,7 @@ func remoteCertMain(args []string) int {
 	if err != nil {
 		return cl.Fail(err)
 	}
-	landingAssertOwner()
+	Check(assertOwner(context.Background()))
 	wt := resolvePath(rest[0])
 	prRef := ""
 	if n := *prFlag; n != 0 {
@@ -921,7 +924,7 @@ func remoteCertPrMain(args []string) int {
 	if err != nil {
 		return cl.Fail(err)
 	}
-	landingAssertOwner()
+	Check(assertOwner(context.Background()))
 	force := *forceFlag
 	requested := rest[1:]
 	source := requested
@@ -1059,16 +1062,24 @@ func remoteDedupRetries(in []remoteHostRetry) []remoteHostRetry {
 // remoteCheckCertReview requires the exact head, an eligible PR and a
 // settled review (unless forced).
 func remoteCheckCertReview(pr int, head string, force, warn bool) {
-	row := landingReview(pr)
-	if Idx(row, "headRefOid") != head {
+	ctx := context.Background()
+	row, err := landingReview(ctx, pr)
+	if err != nil {
+		panic(legacyError(err))
+	}
+	if row.HeadRefOid != head {
 		panic(ValueError("head changed before certification"))
 	}
-	draftless := row.Copy()
-	draftless.Set("isDraft", false)
-	if !landingEligible(draftless, DefaultEligible()) {
+	draftless := *row
+	draftless.IsDraft = false
+	if !landingEligible(&draftless, DefaultEligible()) {
 		panic(ValueError("cert-pr needs an eligible owner or allowlisted bot PR in the configured repository"))
 	}
-	if !certPolicyReviewState(pr, head, row).Settled() {
+	state, err := certPolicyReviewState(ctx, pr, head, row)
+	if err != nil {
+		panic(legacyError(err))
+	}
+	if !state.Settled() {
 		if !force {
 			panic(ValueError("review is unsettled on this head; use --force to override"))
 		}
@@ -1276,24 +1287,18 @@ func remoteCertifyRoute(pr int, row *Map, requested []string, force bool) int {
 	MkdirMode(filepath.Dir(path), 0o700, false, true)
 	remoteCheckCertPlan(pr, sha, base, force)
 	var layers map[string]bool
-	if e := Try(func() { layers = certPolicyRouterLayers(pr, sha, base) },
-		"OSError", "ValueError", "KeyError", "TypeError", "SubprocessError"); e != nil {
-		detail := e.Msg
-		if e.Type == "CalledProcessError" {
-			if stderr := strings.TrimSpace(e.Stderr); stderr != "" {
-				detail = e.Msg + ": " + stderr
-			}
-		}
-		panic(&PyErr{Type: "ValueError", Msg: "ready router unavailable: " + detail, Cause: e})
+	layers, err := certPolicyRouterLayers(context.Background(), pr, sha, base)
+	if err != nil {
+		panic(&PyErr{Type: "ValueError", Msg: "ready router unavailable: " + err.Error(), Cause: err})
 	}
 
-	mapping := certPolicyRoutedTargets(layers)
+	mapping := legacyRoutedTargets(layers)
 	for _, t := range requested {
 		if mapping.Map(t).Len() == 0 {
 			panic(ValueError("explicit certification targets must match the ready router plan"))
 		}
 	}
-	latest := certPolicyStatuses(sha)
+	latest := legacyStatuses(sha)
 	for _, v := range latest.Values() {
 		if v == "failure" {
 			panic(ValueError("local tests failed on this head; fix the failure before readiness"))
@@ -1566,4 +1571,87 @@ func remoteCertifyRoute(pr int, row *Map, requested []string, force bool) int {
 		Save(path, NewMap("outcome", "complete", "hosted", ToAny(sortedHosted)))
 	}
 	return 0
+}
+
+// ---- adapters from the typed landing code to the panicking model ----
+
+// legacyError converts an error of the typed landing code: a failed
+// command raises CalledProcessError, a refused retry RetryLimit, a file
+// error OSError, and anything else RuntimeError.
+func legacyError(err error) *PyErr {
+	var exit *ExitError
+	var limit *RetryLimitError
+	var path *fs.PathError
+	switch {
+	case errors.As(err, &exit):
+		e := CalledProcessError(&Proc{Args: exit.Argv, Code: exit.Code, Stderr: exit.Stderr})
+		e.Cause = err
+		return e
+	case errors.As(err, &limit):
+		return retryRaise(err)
+	case errors.As(err, &path):
+		return FromOSError(err, "")
+	}
+	return &PyErr{Type: "RuntimeError", Msg: err.Error(), Cause: err}
+}
+
+// legacyJSONGh runs gh and returns its decoded JSON output, raising
+// RuntimeError when gh fails or GraphQL reports errors.
+func legacyJSONGh(args ...string) any {
+	result, err := landingGh(context.Background(), ghTimeout, args...)
+	if err != nil {
+		panic(legacyError(err))
+	}
+	if result.Code != 0 {
+		panic(RuntimeError(ghFailed(result, "gh "+args[0]+" failed").Error()))
+	}
+	data, err := JSONLoadsString(result.Stdout)
+	if err != nil {
+		panic(err)
+	}
+	if m, ok := data.(*Map); ok && Truthy(m.Get("errors")) {
+		panic(RuntimeError(Str(m.Get("errors"))))
+	}
+	return data
+}
+
+// legacyPrepareWorktree is prepareWorktree for a `gh pr view` row; its
+// refusals raise ValueError.
+func legacyPrepareWorktree(pr int, info *Map, kind string) string {
+	wt, err := prepareWorktree(context.Background(), pr, info.Str("headRefOid"), info.Str("headRefName"), kind)
+	if err != nil {
+		e := legacyError(err)
+		if e.Type == "RuntimeError" {
+			e.Type = "ValueError"
+		}
+		panic(e)
+	}
+	return wt
+}
+
+// legacyRoutedTargets maps each certification target to its hosts and the
+// layer each certifies.
+func legacyRoutedTargets(layers map[string]bool) *Map {
+	out := NewMap()
+	for _, t := range certPolicyRoutedTargets(layers) {
+		hosts := NewMap()
+		for _, h := range t.Hosts {
+			hosts.Set(h.Host, h.Layer)
+		}
+		out.Set(t.Target, hosts)
+	}
+	return out
+}
+
+// legacyStatuses is each certification context's latest state on sha.
+func legacyStatuses(sha string) *Map {
+	statuses, err := certPolicyStatuses(context.Background(), sha)
+	if err != nil {
+		panic(legacyError(err))
+	}
+	out := NewMap()
+	for _, st := range statuses {
+		out.Set(st.Context, st.State)
+	}
+	return out
 }

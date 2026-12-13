@@ -3,141 +3,216 @@ package main
 // Conflict-aware reservations for PRs that touch generated files.
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"io/fs"
+	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const laneDriver = "merge.generated.driver=git merge-file --marker-size=%L %A %O %B"
 
-// Patchable for tests.
-var (
-	laneGh    = Gh
-	laneSleep = sleepSeconds
-)
-
 func init() { registerCommand("lane", laneMain) }
 
-func laneHolders() string { return filepath.Join(P.Data, "locks/lane.holders") }
+func laneHolders() string { return filepath.Join(P.Data, "locks", "lane.holders") }
 
-func laneGit(cwd string, check bool, args ...string) *Proc {
+// laneGit runs git with the generated-files merge driver in cwd (the
+// checkout when empty).
+func laneGit(ctx context.Context, cwd string, args ...string) (*Proc, error) {
 	if cwd == "" {
 		cwd = P.Checkout
 	}
-	return Run(append([]string{"git", "-c", laneDriver}, args...), RunOpts{Cwd: cwd, Capture: true, Timeout: 180, Check: check})
+	return runCaptureIn(ctx, append([]string{"git", "-c", laneDriver}, args...), CmdOpts{Dir: cwd, Timeout: 180 * time.Second})
+}
+
+// laneGitOK is laneGit failing on a nonzero exit.
+func laneGitOK(ctx context.Context, cwd string, args ...string) (string, error) {
+	r, err := laneGit(ctx, cwd, args...)
+	if err != nil {
+		return "", err
+	}
+	return r.Stdout, checkExit(r)
 }
 
 // laneTouches reports whether the PR changes a generated file. The files API
 // pages up to 3,000 files; `gh pr diff` refuses PRs over 300 (HTTP 406).
-func laneTouches(number int) bool {
-	result := laneGh(RunOpts{Capture: true, Timeout: 90, Check: true}, "api", "--paginate",
+func laneTouches(ctx context.Context, number int) (bool, error) {
+	result, err := landingGh(ctx, ghTimeout, "api", "--paginate",
 		fmt.Sprintf("repos/%s/pulls/%d/files?per_page=100", P.Repo, number), "--jq", ".[].filename")
-	for _, path := range splitLines(result.Stdout) {
-		if P.GeneratedFull(path) {
-			return true
-		}
+	if err != nil {
+		return false, err
 	}
-	return false
+	if err := checkExit(result); err != nil {
+		return false, err
+	}
+	return slices.ContainsFunc(splitLines(result.Stdout), P.GeneratedFull), nil
 }
 
-func laneRef(number int, worktrees map[int]string) string {
+// laneRef fetches the PR's published head and returns it, or the train
+// worktree's head when that builds on it.
+func laneRef(ctx context.Context, number int, worktrees map[int]string) (string, error) {
 	remote := fmt.Sprintf("refs/coord/lane/%d", number)
-	laneGit("", true, "fetch", "-q", P.Remote, fmt.Sprintf("+pull/%d/head:%s", number, remote))
+	if _, err := laneGitOK(ctx, "", "fetch", "-q", P.Remote, fmt.Sprintf("+pull/%d/head:%s", number, remote)); err != nil {
+		return "", err
+	}
 	if wt, ok := worktrees[number]; ok {
-		head := strings.TrimSpace(laneGit(wt, true, "rev-parse", "HEAD").Stdout)
-		if laneGit("", false, "merge-base", "--is-ancestor", remote, head).Code == 0 {
-			return head
+		out, err := laneGitOK(ctx, wt, "rev-parse", "HEAD")
+		if err != nil {
+			return "", err
+		}
+		head := strings.TrimSpace(out)
+		r, err := laneGit(ctx, "", "merge-base", "--is-ancestor", remote, head)
+		if err != nil {
+			return "", err
+		}
+		if r.Code == 0 {
+			return head, nil
 		}
 	}
-	return remote
+	return remote, nil
 }
 
-func laneOpenPr(number string) bool {
-	return Idx(landingJSONGh("pr", "view", number, "--json", "state"), "state") == "OPEN"
+func laneOpenPr(ctx context.Context, number int) (bool, error) {
+	var pr struct {
+		State string `json:"state"`
+	}
+	if err := ghJSON(ctx, &pr, "pr", "view", strconv.Itoa(number), "--json", "state"); err != nil {
+		return false, err
+	}
+	return pr.State == "OPEN", nil
 }
 
 // lanePriority is the configured lane.NAME list (top or priority) plus the
 // PR numbers in the lane.NAME lock file.
-func lanePriority(name string, configured []int) []int {
+func lanePriority(name string, configured []int) ([]int, error) {
+	all := slices.Clone(configured)
 	path := filepath.Join(P.Data, "locks", "lane."+name)
-	all := append([]int{}, configured...)
-	if Exists(path) {
-		for _, f := range strings.Fields(ReadText(path)) {
-			all = append(all, parseInt(f))
-		}
+	data, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
 	}
-	seen := map[int]bool{}
+	for _, f := range strings.Fields(string(data)) {
+		n, err := strconv.Atoi(f)
+		if err != nil {
+			return nil, fmt.Errorf("%s: invalid PR number %q", path, f)
+		}
+		all = append(all, n)
+	}
 	out := []int{}
 	for _, n := range all {
-		if !seen[n] {
-			seen[n] = true
+		if !slices.Contains(out, n) {
 			out = append(out, n)
 		}
 	}
-	return out
+	return out, nil
 }
 
-func laneContains(list []int, n int) bool {
-	for _, x := range list {
-		if x == n {
-			return true
+// laneHolder is a line of lane.holders: a PR holding a slot since a Unix
+// time.
+type laneHolder struct{ pr, since int }
+
+func readLaneHolders() ([]laneHolder, error) {
+	data, err := os.ReadFile(laneHolders())
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
 		}
+		return nil, err
 	}
-	return false
+	var out []laneHolder
+	for _, line := range splitLines(string(data)) {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) != 2 {
+			return nil, fmt.Errorf("%s: malformed line %q", laneHolders(), line)
+		}
+		pr, err1 := strconv.Atoi(fields[0])
+		since, err2 := strconv.Atoi(fields[1])
+		if err1 != nil || err2 != nil {
+			return nil, fmt.Errorf("%s: malformed line %q", laneHolders(), line)
+		}
+		out = append(out, laneHolder{pr, since})
+	}
+	return out, nil
 }
 
-func laneAcquire(number int) bool {
-	release := Locked("lane.lock", true, "")
+// laneAcquire reserves a generated-files lane slot for the PR when its
+// head merges cleanly with every holder's, queued PR's and favoured PR's.
+func laneAcquire(ctx context.Context, number int) (bool, error) {
+	release, err := lockFile(filepath.Join(P.Data, "locks", "lane.lock"), true)
+	if err != nil {
+		return false, err
+	}
 	defer release()
 	if landingPaused() {
-		return false
+		return false, nil
 	}
 	now := int(UnixNow())
+	queuedList, err := landingQueueNumbers(ctx)
+	if err != nil {
+		return false, err
+	}
 	queued := map[int]bool{}
-	for _, n := range landingQueueNumbers() {
+	for _, n := range queuedList {
 		queued[n] = true
 	}
-	var rows []string
-	if Exists(laneHolders()) {
-		rows = splitLines(ReadText(laneHolders()))
+	rows, err := readLaneHolders()
+	if err != nil {
+		return false, err
 	}
 	hold := P.Cfg.Lane.HoldSeconds
 	holders := map[int]int{}
 	var order []int
 	for _, row := range rows {
-		if strings.TrimSpace(row) == "" {
+		if !queued[row.pr] && float64(now-row.since) > hold {
 			continue
 		}
-		fields := strings.Fields(row)
-		if len(fields) > 2 {
-			panic(ValueError("too many values to unpack (expected 2)"))
+		open, err := laneOpenPr(ctx, row.pr)
+		if err != nil {
+			return false, err
 		}
-		if len(fields) < 2 {
-			panic(ValueError(fmt.Sprintf("not enough values to unpack (expected 2, got %d)", len(fields))))
-		}
-		n, since := parseInt(fields[0]), parseInt(fields[1])
-		if (queued[n] || float64(now-since) <= hold) && laneOpenPr(fields[0]) {
-			if _, ok := holders[n]; !ok {
-				order = append(order, n)
+		if open {
+			if _, ok := holders[row.pr]; !ok {
+				order = append(order, row.pr)
 			}
-			holders[n] = since
+			holders[row.pr] = row.since
 		}
 	}
 	if _, ok := holders[number]; ok {
-		return true
+		return true, nil
+	}
+	entries, err := trainRead()
+	if err != nil {
+		return false, err
 	}
 	allTrain := map[int]string{}
-	for _, row := range trainRows(Load(filepath.Join(P.Data, "train.json"), []any{})) {
-		allTrain[IdxInt(row, "pr")] = Str(Idx(row, "worktree"))
+	for _, e := range entries {
+		allTrain[e.PR] = e.Worktree
 	}
-	mine := laneRef(number, allTrain)
-	top, favored := lanePriority("top", P.Cfg.Lane.Top), lanePriority("priority", P.Cfg.Lane.Priority)
+	mine, err := laneRef(ctx, number, allTrain)
+	if err != nil {
+		return false, err
+	}
+	top, err := lanePriority("top", P.Cfg.Lane.Top)
+	if err != nil {
+		return false, err
+	}
+	favored, err := lanePriority("priority", P.Cfg.Lane.Priority)
+	if err != nil {
+		return false, err
+	}
 	var waitFor []int
-	if !laneContains(top, number) {
+	if !slices.Contains(top, number) {
 		waitFor = append(waitFor, top...)
-		if !laneContains(favored, number) {
+		if !slices.Contains(favored, number) {
 			waitFor = append(waitFor, favored...)
 		}
 	}
@@ -155,34 +230,54 @@ func laneAcquire(number int) bool {
 	sort.Ints(candidates)
 	var others []int
 	for _, n := range candidates {
-		if n != number && laneTouches(n) {
+		if n == number {
+			continue
+		}
+		touches, err := laneTouches(ctx, n)
+		if err != nil {
+			return false, err
+		}
+		if touches {
 			others = append(others, n)
 		}
 	}
 	for _, n := range waitFor {
-		if n != number && !laneContains(others, n) && laneOpenPr(strconv.Itoa(n)) {
+		if n == number || slices.Contains(others, n) {
+			continue
+		}
+		open, err := laneOpenPr(ctx, n)
+		if err != nil {
+			return false, err
+		}
+		if open {
 			others = append(others, n)
 		}
 	}
 	for _, n := range others {
-		merge := laneGit("", false, "merge-tree", "--write-tree", "--name-only", laneRef(n, allTrain), mine)
+		ref, err := laneRef(ctx, n, allTrain)
+		if err != nil {
+			return false, err
+		}
+		merge, err := laneGit(ctx, "", "merge-tree", "--write-tree", "--name-only", ref, mine)
+		if err != nil {
+			return false, err
+		}
 		if merge.Code != 0 {
-			AtomicText(filepath.Join(P.Data, "locks", fmt.Sprintf("lane-sim-%d.txt", number)),
-				fmt.Sprintf("Blocked by #%d\n%s%s", n, merge.Stdout, merge.Stderr))
-			return false
+			report := fmt.Sprintf("Blocked by #%d\n%s%s", n, merge.Stdout, merge.Stderr)
+			return false, writeFileAtomic(filepath.Join(P.Data, "locks", fmt.Sprintf("lane-sim-%d.txt", number)), []byte(report))
 		}
 	}
-	if _, ok := holders[number]; !ok {
-		order = append(order, number)
-	}
+	order = append(order, number)
 	holders[number] = now
 	var b strings.Builder
 	for _, n := range order {
 		fmt.Fprintf(&b, "%d %d\n", n, holders[n])
 	}
-	AtomicText(laneHolders(), b.String())
+	if err := writeFileAtomic(laneHolders(), []byte(b.String())); err != nil {
+		return false, err
+	}
 	fmt.Fprintf(app.Stdout, "PR #%d: reserved a generated-files lane slot\n", number)
-	return true
+	return true, nil
 }
 
 func laneMain(args []string) int {
@@ -203,7 +298,13 @@ func laneMain(args []string) int {
 	if err != nil {
 		return cl.Fail(err)
 	}
-	if !laneTouches(pr) {
+	ctx, stop := signalContext()
+	defer stop()
+	touched, err := laneTouches(ctx, pr)
+	if err != nil {
+		return commandFailed(ctx, err)
+	}
+	if !touched {
 		if *touches {
 			return 1
 		}
@@ -212,11 +313,20 @@ func laneMain(args []string) int {
 	if *touches {
 		return 0
 	}
-	for !laneAcquire(pr) {
+	for {
+		ok, err := laneAcquire(ctx, pr)
+		if err != nil {
+			return commandFailed(ctx, err)
+		}
+		if ok {
+			break
+		}
 		if *once {
 			return 3
 		}
-		laneSleep(120)
+		if err := sleepContext(ctx, 120*time.Second); err != nil {
+			return commandFailed(ctx, err)
+		}
 	}
 	fmt.Fprintf(app.Stdout, "PR #%d has a conflict-free lane slot.\n", pr)
 	return 0

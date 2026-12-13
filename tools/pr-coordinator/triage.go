@@ -160,18 +160,22 @@ func triageSortedSet(items []string) []string {
 	return append([]string{}, slices.Compact(out)...)
 }
 
-// triageStack looks up the PR's native stack (a boundary to the stack code,
-// which still reports errors by panicking).
-func triageStack(n int) (stack *TriageStack) {
-	if err := Try(func() {
-		if row := stackMembershipRow(n); row != nil {
-			found := stackParse(row, row.Int("number"), n)
-			stack = &TriageStack{Number: found.Number, Position: found.Position, Size: len(found.Members)}
-		}
-	}, "StackError"); err != nil {
-		stack = &TriageStack{Unknown: true}
+// triageStack looks up the PR's native stack; a failed lookup is an
+// unknown stack.
+func triageStack(n int) *TriageStack {
+	ctx := context.Background()
+	number, row, err := stackMembershipRow(ctx, n)
+	if err == nil && number == 0 {
+		return nil
 	}
-	return stack
+	var found *Stack
+	if err == nil {
+		found, err = stackParse(row, number, n)
+	}
+	if err != nil {
+		return &TriageStack{Unknown: true}
+	}
+	return &TriageStack{Number: found.Number, Position: found.Position, Size: len(found.Members)}
 }
 
 func triageInfo(n int) (*TriageRow, error) {

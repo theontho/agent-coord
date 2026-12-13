@@ -242,7 +242,7 @@ func runStack(ctx context.Context, args []string) int {
 		commands = append(commands, []string{"report", "--weekly"})
 	}
 	if *landing {
-		landingAssertOwner()
+		Check(assertOwner(context.Background()))
 		commands[1] = append(commands[1], "--mutate")
 		commands = append(commands, []string{"supervise"}, []string{"train", "run"})
 	}
@@ -367,7 +367,10 @@ func extraCommand(command string, args []string) int {
 			return cl.Fail(err)
 		}
 		for {
-			if v, _ := landingJSONGh("pr", "view", strconv.Itoa(pr), "--json", "state").(*Map); v.Str("state") == "MERGED" {
+			var v struct {
+				State string `json:"state"`
+			}
+			if Check(ghJSON(context.Background(), &v, "pr", "view", strconv.Itoa(pr), "--json", "state")); v.State == "MERGED" {
 				break
 			}
 			app.Clock.Sleep(120 * time.Second)
@@ -559,7 +562,7 @@ func runMain(ctx context.Context, argv []string) (code int) {
 				fmt.Fprintln(app.Stdout, help[cmd])
 				return 0
 			}
-			landingAssertOwner()
+			Check(assertOwner(context.Background()))
 		}
 		return dispatch(cmd, args)
 	}

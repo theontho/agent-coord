@@ -4,6 +4,7 @@ package main
 // offline.
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 type stackFixture struct {
@@ -29,6 +31,7 @@ type stackFixture struct {
 	retryAfter      string
 	ready           bool
 	queueConfigured bool
+	repoSettings    *Map // GET repos/OWNER/REPO; default allows squash only
 	seconds         float64
 	delays          []float64
 	submissions     [][2]any
@@ -66,7 +69,7 @@ func newStackFixture(t *testing.T) *stackFixture {
 	s.ready, s.queueConfigured = true, true
 	Patch(t, &landingGh, s.gh)
 	Patch(t, &stackGh, s.gh)
-	Patch(t, &trainSh, func([]string, string, float64) (int, string) { return 0, "" })
+	Patch(t, &trainSh, func(context.Context, []string, string, time.Duration) (int, string, error) { return 0, "", nil })
 	Patch(t, &stackSleep, s.sleep)
 	Patch(t, &trainSleep, s.sleep)
 	Patch(t, &stackTime, func() float64 { return 1_795_804_200 + s.seconds })
@@ -79,9 +82,10 @@ func mustRead(t *testing.T, path string) []byte {
 	return []byte(ReadText(path))
 }
 
-func (s *stackFixture) sleep(seconds float64) {
-	s.delays = append(s.delays, seconds)
-	s.seconds += seconds
+func (s *stackFixture) sleep(_ context.Context, d time.Duration) error {
+	s.delays = append(s.delays, d.Seconds())
+	s.seconds += d.Seconds()
+	return nil
 }
 
 func (s *stackFixture) review(pr *Map) *Map {
@@ -113,7 +117,7 @@ func (s *stackFixture) review(pr *Map) *Map {
 	)
 }
 
-func (s *stackFixture) gh(o RunOpts, args ...string) *Proc {
+func (s *stackFixture) gh(_ context.Context, _ time.Duration, args ...string) (*Proc, error) {
 	t := s.t
 	if len(args) > 1 && args[0] == "api" && args[1] == "graphql" {
 		var row *Map
@@ -135,14 +139,14 @@ func (s *stackFixture) gh(o RunOpts, args ...string) *Proc {
 				}
 			}
 		}
-		return &Proc{Args: args, Stdout: JSONCompact(NewMap("data", NewMap("repository", row)))}
+		return &Proc{Args: args, Stdout: JSONCompact(NewMap("data", NewMap("repository", row)))}, nil
 	}
 	if len(args) > 1 && args[0] == "pr" && args[1] == "checks" {
 		bucket, code := "pass", 0
 		if !s.ready {
 			bucket, code = "fail", 1
 		}
-		return &Proc{Args: args, Code: code, Stdout: JSONCompact([]any{NewMap("name", "required", "bucket", bucket)})}
+		return &Proc{Args: args, Code: code, Stdout: JSONCompact([]any{NewMap("name", "required", "bucket", bucket)})}, nil
 	}
 	index := func(flag string) int {
 		for i, a := range args {
@@ -171,6 +175,9 @@ func (s *stackFixture) gh(o RunOpts, args ...string) *Proc {
 		code, body = 200, s.stack
 	case route == "":
 		code, body = 200, NewMap("allow_squash_merge", true)
+		if s.repoSettings != nil {
+			body = s.repoSettings
+		}
 	case route == fmt.Sprintf("/pulls/%d/merge-async", s.target):
 		if args[index("--method")+1] != "PUT" {
 			t.Fatalf("method in %v", args)
@@ -205,7 +212,7 @@ func (s *stackFixture) gh(o RunOpts, args ...string) *Proc {
 		failed, stderr = 1, fmt.Sprintf("gh: HTTP %d", code)
 	}
 	return &Proc{Args: args, Code: failed,
-		Stdout: fmt.Sprintf("HTTP/2 %d status\r\n%s\r\n%s", code, headers, JSONCompact(body)), Stderr: stderr}
+		Stdout: fmt.Sprintf("HTTP/2 %d status\r\n%s\r\n%s", code, headers, JSONCompact(body)), Stderr: stderr}, nil
 }
 
 func (s *stackFixture) record() *Map {
@@ -218,7 +225,7 @@ func (s *stackFixture) record() *Map {
 
 func TestIssue35QueuesOnlyThroughTheRequestedBoundary(t *testing.T) {
 	s := newStackFixture(t)
-	if !trainEnqueueChecked(101, s.head, nil) {
+	if queued, err := trainEnqueueChecked(context.Background(), 101, s.head, nil); err != nil || !queued {
 		t.Fatal("not queued")
 	}
 	// Contract: exact head, explicit queue action, no method or upper PR.
@@ -238,9 +245,8 @@ func TestIssue35DoesNotInferAuthorizationForOpenLowerMembers(t *testing.T) {
 	s := newStackFixture(t)
 	s.target = 102
 	s.upper.Set("draft", false)
-	landingAssertRaises(t, "RuntimeError", `lower stack members first: #101`, func() {
-		trainEnqueueChecked(102, IdxStr(s.upper, "head", "sha"), nil)
-	})
+	_, err := trainEnqueueChecked(context.Background(), 102, IdxStr(s.upper, "head", "sha"), nil)
+	landingAssertErr(t, err, `lower stack members first: #101`)
 	if len(s.submissions) != 0 {
 		t.Fatal("submitted")
 	}
@@ -253,7 +259,7 @@ func TestIssue35CanLandAnUpperMemberAfterTheLowerOneMerged(t *testing.T) {
 	s.upper.Set("draft", false)
 	s.head = IdxStr(s.upper, "head", "sha")
 	IdxMap(s.fx, "pending", "details").Set("expected_head_sha", s.head)
-	if !trainEnqueueChecked(102, s.head, nil) {
+	if queued, err := trainEnqueueChecked(context.Background(), 102, s.head, nil); err != nil || !queued {
 		t.Fatal("not queued")
 	}
 	AssertEqualJSON(t, s.record().Get("prefix"), []any{101, 102})
@@ -262,7 +268,8 @@ func TestIssue35CanLandAnUpperMemberAfterTheLowerOneMerged(t *testing.T) {
 func TestIssue35UnknownMembershipNeverEnablesAutoMerge(t *testing.T) {
 	s := newStackFixture(t)
 	s.membershipCode = 404
-	landingAssertRaises(t, "RuntimeError", "HTTP 404", func() { trainEnqueueChecked(101, s.head, nil) })
+	_, err := trainEnqueueChecked(context.Background(), 101, s.head, nil)
+	landingAssertErr(t, err, "HTTP 404")
 	if len(s.submissions) != 0 || len(s.polls) != 0 {
 		t.Fatal("submitted or polled")
 	}
@@ -279,7 +286,8 @@ func TestIssue35ResumesMatchingConflictAndRejectsMismatches(t *testing.T) {
 	} {
 		saved := details.Get(tc[0])
 		details.Set(tc[0], tc[1])
-		landingAssertRaises(t, "RuntimeError", "does not match", func() { landingEnqueueResult(101, s.head, false, nil) })
+		_, _, _, err := landingEnqueueResult(context.Background(), 101, s.head, false, nil)
+		landingAssertErr(t, err, "does not match")
 		if len(s.polls) != 0 {
 			t.Fatalf("%s: polled", tc[0])
 		}
@@ -290,7 +298,7 @@ func TestIssue35ResumesMatchingConflictAndRejectsMismatches(t *testing.T) {
 		}
 		details.Set(tc[0], saved)
 	}
-	if !trainEnqueueChecked(101, s.head, nil) {
+	if queued, err := trainEnqueueChecked(context.Background(), 101, s.head, nil); err != nil || !queued {
 		t.Fatal("not queued")
 	}
 	if s.record().Get("uuid") != s.uuid {
@@ -302,7 +310,8 @@ func TestIssue35TimesOutWithoutPollingEarlyOrResubmitting(t *testing.T) {
 	s := newStackFixture(t)
 	s.retryAfter = "301"
 	for i := 0; i < 2; i++ {
-		landingAssertRaises(t, "RuntimeError", "timed out.*"+regexp.QuoteMeta(s.uuid), func() { landingEnqueueResult(101, s.head, false, nil) })
+		_, _, _, err := landingEnqueueResult(context.Background(), 101, s.head, false, nil)
+		landingAssertErr(t, err, "timed out.*"+regexp.QuoteMeta(s.uuid))
 	}
 	if len(s.submissions) != 1 || len(s.polls) != 0 || s.record().Get("status") != "pending" {
 		t.Fatalf("submissions %d polls %d", len(s.submissions), len(s.polls))
@@ -314,7 +323,8 @@ func TestIssue35RecordsServerFailureWithoutResubmitting(t *testing.T) {
 	s.final = "failed"
 	s.getCodes = []int{503, 200}
 	for i := 0; i < 2; i++ {
-		landingAssertRaises(t, "RuntimeError", "Merge conflict.*"+regexp.QuoteMeta(s.uuid), func() { landingEnqueueResult(101, s.head, false, nil) })
+		_, _, _, err := landingEnqueueResult(context.Background(), 101, s.head, false, nil)
+		landingAssertErr(t, err, "Merge conflict.*"+regexp.QuoteMeta(s.uuid))
 	}
 	if len(s.submissions) != 1 || s.record().Get("status") != "failed" {
 		t.Fatalf("submissions %d", len(s.submissions))
@@ -327,7 +337,7 @@ func TestIssue35DirectMergeUsesOnlyAnAllowedMethod(t *testing.T) {
 	s.project.Cfg.Landing.StackMergeAction, s.project.Cfg.Landing.StackMergeMethod = "direct_merge", "squash"
 	IdxMap(s.fx, "pending", "details").UpdateKV("merge_action", "direct_merge", "merge_method", "squash")
 	s.final = "merged"
-	if !trainEnqueueChecked(101, s.head, nil) {
+	if queued, err := trainEnqueueChecked(context.Background(), 101, s.head, nil); err != nil || !queued {
 		t.Fatal("not merged")
 	}
 	if s.submissions[0][1].(*Map).Get("merge_method") != "squash" || s.record().Get("status") != "merged" {
@@ -335,10 +345,26 @@ func TestIssue35DirectMergeUsesOnlyAnAllowedMethod(t *testing.T) {
 	}
 }
 
+func TestDirectMergeRecognisesGitHubsMergeCommitSetting(t *testing.T) {
+	s := newStackFixture(t)
+	s.queueConfigured = false
+	s.repoSettings = NewMap("allow_merge_commit", true, "allow_squash_merge", false, "allow_rebase_merge", false)
+	s.project.Cfg.Landing.StackMergeAction, s.project.Cfg.Landing.StackMergeMethod = "direct_merge", "merge"
+	IdxMap(s.fx, "pending", "details").UpdateKV("merge_action", "direct_merge", "merge_method", "merge")
+	s.final = "merged"
+	if queued, err := trainEnqueueChecked(context.Background(), 101, s.head, nil); err != nil || !queued {
+		t.Fatalf("not merged: %v", err)
+	}
+	if s.submissions[0][1].(*Map).Get("merge_method") != "merge" {
+		t.Fatal(s.submissions)
+	}
+}
+
 func TestIssue35RefusesAnActionThatDoesNotMatchTheUltimateBase(t *testing.T) {
 	s := newStackFixture(t)
 	s.queueConfigured = false
-	landingAssertRaises(t, "RuntimeError", "does not match the queue", func() { trainEnqueueChecked(101, s.head, nil) })
+	_, err := trainEnqueueChecked(context.Background(), 101, s.head, nil)
+	landingAssertErr(t, err, "does not match the queue")
 	if len(s.submissions) != 0 {
 		t.Fatal("submitted")
 	}

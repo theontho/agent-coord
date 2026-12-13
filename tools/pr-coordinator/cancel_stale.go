@@ -3,47 +3,97 @@ package main
 // Cancel stale work when a PR's head moves: hosted pull_request runs and
 // local certification jobs.
 //
-// Runs every minute from collect_loop.sh. Skips `priority` (human
+// Runs every minute from the collect loop. Skips `priority` (human
 // collaborator) PRs entirely; a collaborator's runs are never cancelled.
 // Merge-group runs are never touched.
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"os"
-	"path/filepath"
+	"strconv"
 	"strings"
 )
 
 func init() { registerCommand("cancel-stale", cancelStaleMain) }
 
-// cancelStaleRun returns stdout of a successful command, else "".
-func cancelStaleRun(cmd []string) string {
-	r := Run(cmd, RunOpts{Capture: true})
-	if r.Code == 0 {
-		return r.Stdout
-	}
-	return ""
+// openPR is a row of `gh pr list --json
+// number,headRefName,headRefOid,labels,author,isCrossRepository`.
+type openPR struct {
+	Number            int    `json:"number"`
+	HeadRefName       string `json:"headRefName"`
+	HeadRefOid        string `json:"headRefOid"`
+	IsCrossRepository bool   `json:"isCrossRepository"`
+	Author            struct {
+		Login string `json:"login"`
+	} `json:"author"`
+	Labels []struct {
+		Name string `json:"name"`
+	} `json:"labels"`
 }
 
-func cancelStaleLog(msg string) { Run(CLI("log", msg), RunOpts{}) }
-
-// cancelStaleKey makes a Python-equality dict key for PR numbers.
-func cancelStaleKey(v any) string {
-	if f, ok := AsFloat(v); ok && IsNumber(v) {
-		return "n:" + Str(f)
+// labels is the set of label names.
+func (p *openPR) labels() map[string]bool {
+	out := map[string]bool{}
+	for _, l := range p.Labels {
+		out[l.Name] = true
 	}
-	return "r:" + Repr(v)
+	return out
 }
 
-func cancelStaleLoads(text, fallback string) any {
-	if text == "" {
-		text = fallback
+// workflowRun is a GitHub Actions workflow run from the REST API.
+type workflowRun struct {
+	ID             int64  `json:"id"`
+	Name           string `json:"name"`
+	Event          string `json:"event"`
+	Status         string `json:"status"`
+	Conclusion     string `json:"conclusion"`
+	HeadBranch     string `json:"head_branch"`
+	HeadSHA        string `json:"head_sha"`
+	DisplayTitle   string `json:"display_title"`
+	HeadRepository *struct {
+		FullName string `json:"full_name"`
+	} `json:"head_repository"`
+	PullRequests []struct {
+		Number int `json:"number"`
+	} `json:"pull_requests"`
+}
+
+// repo is the full name of the repository the run's head is in.
+func (r *workflowRun) repo() string {
+	if r.HeadRepository == nil {
+		return ""
 	}
-	v, err := JSONLoadsString(text)
-	if err != nil {
-		panic(err)
+	return r.HeadRepository.FullName
+}
+
+func (r *workflowRun) id() string { return strconv.FormatInt(r.ID, 10) }
+
+// cancelStaleRun returns the output of a successful command, else "".
+func cancelStaleRun(ctx context.Context, argv []string) (string, error) {
+	r, err := runCaptureIn(ctx, argv, CmdOpts{})
+	if err != nil || r.Code != 0 {
+		return "", err
 	}
-	return v
+	return r.Stdout, nil
+}
+
+// cancelStaleDecode decodes the output of a successful command, if any.
+func cancelStaleDecode(ctx context.Context, v any, argv []string) error {
+	out, err := cancelStaleRun(ctx, argv)
+	if err != nil || out == "" {
+		return err
+	}
+	if err := json.Unmarshal([]byte(out), v); err != nil {
+		return fmt.Errorf("%s: %w", strings.Join(argv[:min(3, len(argv))], " "), err)
+	}
+	return nil
+}
+
+func cancelStaleLog(ctx context.Context, msg string) error {
+	_, err := runInherit(ctx, CLI("log", msg), CmdOpts{})
+	return err
 }
 
 // cancelStaleSplit is str.split(None, 2).
@@ -65,93 +115,108 @@ func cancelStaleSplit(line string) []string {
 }
 
 func cancelStaleMain(args []string) int {
+	ctx, stop := signalContext()
+	defer stop()
+	if err := cancelStale(ctx); err != nil {
+		return commandFailed(ctx, err)
+	}
+	return 0
+}
+
+func cancelStale(ctx context.Context) error {
 	repo := P.Repo
-	prs := cancelStaleLoads(cancelStaleRun(GhArgv("pr", "list", "--state", "open", "--limit", "100", "--json",
-		"number,headRefName,headRefOid,labels,author,isCrossRepository")), "[]")
-	heads := map[string]*Map{}
-	var headOrder []string
-	for _, x := range asList(prs) {
-		p, _ := x.(*Map)
-		author, _ := p.Get("author").(*Map)
-		if author.Get("login") != P.Owner || Truthy(p.Get("isCrossRepository")) {
+	var prs []openPR
+	if err := cancelStaleDecode(ctx, &prs, GhArgv("pr", "list", "--state", "open", "--limit", "100", "--json",
+		"number,headRefName,headRefOid,labels,author,isCrossRepository")); err != nil {
+		return err
+	}
+	heads := map[string]openPR{}
+	for _, p := range prs {
+		labels := p.labels()
+		if p.Author.Login != P.Owner || p.IsCrossRepository ||
+			labels[P.Cfg.Labels.Priority] || labels[P.Cfg.Labels.LandAsap] || labels[P.Cfg.Labels.HandsOff] {
 			continue
 		}
-		skip := false
-		for _, l := range IdxList(p, "labels") {
-			name := Idx(l, "name")
-			if name == P.Cfg.Labels.Priority || name == P.Cfg.Labels.LandAsap || name == P.Cfg.Labels.HandsOff {
-				skip = true
-			}
-		}
-		if skip {
-			continue
-		}
-		branch := IdxStr(p, "headRefName")
-		if _, ok := heads[branch]; !ok {
-			headOrder = append(headOrder, branch)
-		}
-		heads[branch] = p
+		heads[p.HeadRefName] = p
 	}
 	// 1. hosted pull_request runs on an old head of the same branch
 	for _, status := range []string{"queued", "in_progress"} {
-		data := cancelStaleLoads(cancelStaleRun(GhArgv("api",
-			fmt.Sprintf("repos/%s/actions/runs?event=pull_request&status=%s&per_page=100", repo, status))), "{}")
-		m, _ := data.(*Map)
-		for _, x := range asList(m.GetOr("workflow_runs", []any{})) {
-			r, _ := x.(*Map)
-			p := heads[Str(Idx(r, "head_branch"))]
-			if p == nil {
+		var page struct {
+			WorkflowRuns []workflowRun `json:"workflow_runs"`
+		}
+		if err := cancelStaleDecode(ctx, &page, GhArgv("api",
+			fmt.Sprintf("repos/%s/actions/runs?event=pull_request&status=%s&per_page=100", repo, status))); err != nil {
+			return err
+		}
+		for _, r := range page.WorkflowRuns {
+			p, ok := heads[r.HeadBranch]
+			if !ok || strings.ToLower(r.repo()) != strings.ToLower(repo) || r.HeadSHA == p.HeadRefOid {
 				continue
 			}
-			headRepo, _ := r.Get("head_repository").(*Map)
-			if strings.ToLower(Str(headRepo.GetOr("full_name", ""))) != strings.ToLower(repo) ||
-				JSONEqual(Idx(r, "head_sha"), Idx(p, "headRefOid")) {
-				continue
+			cancel, err := runCaptureIn(ctx, GhArgv("run", "cancel", r.id()), CmdOpts{})
+			if err != nil {
+				return err
 			}
-			id := Str(Idx(r, "id"))
-			if Run(GhArgv("run", "cancel", id), RunOpts{Capture: true}).Code == 0 {
-				headSHA := IdxStr(r, "head_sha")
-				cancelStaleLog(fmt.Sprintf("stale: cancelled run %s (%s) for #%s old head %s",
-					id, Str(Idx(r, "name")), Str(Idx(p, "number")), headSHA[:min(9, len(headSHA))]))
+			if cancel.Code == 0 {
+				if err := cancelStaleLog(ctx, fmt.Sprintf("stale: cancelled run %s (%s) for #%d old head %s",
+					r.id(), r.Name, p.Number, r.HeadSHA[:min(9, len(r.HeadSHA))])); err != nil {
+					return err
+				}
 			}
 		}
 	}
 	// 2. local certification jobs still running for a superseded head
-	byNumber := map[string]*Map{}
-	for _, branch := range headOrder {
-		p := heads[branch]
-		byNumber[cancelStaleKey(Idx(p, "number"))] = p
+	byNumber := map[int]openPR{}
+	for _, p := range heads {
+		byNumber[p.Number] = p
 	}
-	certs := asList(LoadMap(filepath.Join(P.Data, "state.json")).GetOr("certs", []any{}))
+	s, err := loadState()
+	if err != nil {
+		return err
+	}
 	type proc struct {
 		pid, parent int
 		args        string
 	}
 	var table []proc
-	for _, x := range splitLines(cancelStaleRun([]string{"ps", "-eo", "pid=,ppid=,args="})) {
+	listing, err := cancelStaleRun(ctx, []string{"ps", "-eo", "pid=,ppid=,args="})
+	if err != nil {
+		return err
+	}
+	for _, x := range splitLines(listing) {
 		parts := cancelStaleSplit(x)
-		if len(parts) == 3 {
-			table = append(table, proc{parseInt(parts[0]), parseInt(parts[1]), parts[2]})
+		if len(parts) != 3 {
+			continue
+		}
+		pid, err1 := strconv.Atoi(parts[0])
+		parent, err2 := strconv.Atoi(parts[1])
+		if err1 == nil && err2 == nil {
+			table = append(table, proc{pid, parent, parts[2]})
 		}
 	}
 	stopped := map[int]bool{}
-	for _, x := range certs {
-		c, _ := x.(*Map)
-		p := byNumber[cancelStaleKey(Idx(c, "pr"))]
+	for _, c := range s.Certs {
+		p, ok := byNumber[c.PR]
 		prefix := "~"
-		if s := c.Get("sha"); Truthy(s) {
-			prefix = Str(s)
+		if c.SHA != "" {
+			prefix = c.SHA
 		}
-		if c.Get("status") != "running" || p == nil || strings.HasPrefix(IdxStr(p, "headRefOid"), prefix) {
+		if c.Status != "running" || !ok || strings.HasPrefix(p.HeadRefOid, prefix) {
 			continue
 		}
 		// only cancel when the certified commit is an ancestor of the new head (the head moved on)
 		main := P.Checkout
-		Run([]string{"git", "-C", main, "fetch", "-q", P.Remote, fmt.Sprintf("pull/%s/head", Str(Idx(c, "pr")))}, RunOpts{Capture: true})
-		if Run([]string{"git", "-C", main, "merge-base", "--is-ancestor", Str(Idx(c, "sha")), IdxStr(p, "headRefOid")}, RunOpts{Capture: true}).Code != 0 {
+		if _, err := runCaptureIn(ctx, []string{"git", "-C", main, "fetch", "-q", P.Remote, fmt.Sprintf("pull/%d/head", c.PR)}, CmdOpts{}); err != nil {
+			return err
+		}
+		ancestor, err := runCaptureIn(ctx, []string{"git", "-C", main, "merge-base", "--is-ancestor", c.SHA, p.HeadRefOid}, CmdOpts{})
+		if err != nil {
+			return err
+		}
+		if ancestor.Code != 0 {
 			continue
 		}
-		root := reconcileCertPid(c, false)
+		root := certProcess(certPID(c.PID.String()), false)
 		if root == 0 {
 			continue
 		}
@@ -168,28 +233,30 @@ func cancelStaleMain(args []string) int {
 			}
 			frontier = next
 		}
-		matches := P.Cfg.Certification.CancelProcessMatches
 		for _, t := range table {
-			if stopped[t.pid] || !family[t.pid] {
-				continue
-			}
-			matched := false
-			for _, token := range matches {
-				if strings.Contains(t.args, token) {
-					matched = true
-				}
-			}
-			if !matched {
+			if stopped[t.pid] || !family[t.pid] || !cancelStaleMatches(t.args) {
 				continue
 			}
 			// the controller marks the status `error` and cleans up the worker
 			if process, err := os.FindProcess(t.pid); err == nil && process.Signal(sigTERM) == nil {
 				stopped[t.pid] = true
-				headOid := IdxStr(p, "headRefOid")
-				cancelStaleLog(fmt.Sprintf("stale: stopped %s certification of #%s at %s (head is now %s)",
-					Str(Idx(c, "target")), Str(Idx(c, "pr")), Str(Idx(c, "sha")), headOid[:min(9, len(headOid))]))
+				if err := cancelStaleLog(ctx, fmt.Sprintf("stale: stopped %s certification of #%d at %s (head is now %s)",
+					c.Target, c.PR, c.SHA, p.HeadRefOid[:min(9, len(p.HeadRefOid))])); err != nil {
+					return err
+				}
 			}
 		}
 	}
-	return 0
+	return nil
+}
+
+// cancelStaleMatches reports a process the certification may be stopped
+// through (certification.cancel_process_matches).
+func cancelStaleMatches(args string) bool {
+	for _, token := range P.Cfg.Certification.CancelProcessMatches {
+		if strings.Contains(args, token) {
+			return true
+		}
+	}
+	return false
 }

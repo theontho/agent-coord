@@ -3,7 +3,10 @@ package main
 // Landing train tests (ProjectCLI in test_coordinator.py).
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -12,76 +15,86 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
 
 func TestTrainRetriesCancellationsOnlyNotTimeoutsOrTestFailures(t *testing.T) {
-	jobs := []any{
-		NewMap("name", "required", "conclusion", "failure"),
-		NewMap("name", "one", "conclusion", "cancelled"),
+	jobs := []runJob{
+		{Name: "required", Conclusion: "failure"},
+		{Name: "one", Conclusion: "cancelled"},
 	}
 	aggregates := map[string]bool{"required": true}
 	if !trainOnlyCancelledJobs(jobs, aggregates) {
 		t.Fatal("cancellation with a failed aggregate gate should retry")
 	}
-	for _, result := range []any{"failure", "timed_out", "action_required", nil} {
-		more := append(append([]any{}, jobs...), NewMap("name", "tests", "conclusion", result))
+	for _, result := range []string{"failure", "timed_out", "action_required", ""} {
+		more := append(append([]runJob{}, jobs...), runJob{Name: "tests", Conclusion: result})
 		if trainOnlyCancelledJobs(more, aggregates) {
 			t.Fatalf("%v counted as cancellation-only", result)
 		}
 	}
 }
 
+func noSleep(context.Context, time.Duration) error { return nil }
+
 func TestTrainWaitsForGithubToReportItsOwnPush(t *testing.T) {
-	Patch(t, &trainSleep, func(float64) {})
+	ctx := context.Background()
+	Patch(t, &trainSleep, noSleep)
 	reported := []string{"old", "old", "pushed"}
-	Patch(t, &trainPrInfo, func(n int) *Map {
+	Patch(t, &trainPrInfo, func(_ context.Context, n int) (*prView, error) {
 		head := reported[0]
 		reported = reported[1:]
-		return NewMap("headRefOid", head)
+		return &prView{HeadRefOid: head}, nil
 	})
-	if got := trainSettledHead(7, "pushed", 5, 30); got != "pushed" {
-		t.Fatalf("got %s", got)
+	if got, err := trainSettledHead(ctx, 7, "pushed", 5, 30*time.Second); err != nil || got != "pushed" {
+		t.Fatalf("got %s, %v", got, err)
 	}
-	Patch(t, &trainPrInfo, func(n int) *Map { return NewMap("headRefOid", "someone-else") })
-	if got := trainSettledHead(7, "pushed", 5, 30); got != "someone-else" {
-		t.Fatalf("got %s", got)
+	Patch(t, &trainPrInfo, func(context.Context, int) (*prView, error) { return &prView{HeadRefOid: "someone-else"}, nil })
+	if got, err := trainSettledHead(ctx, 7, "pushed", 5, 30*time.Second); err != nil || got != "someone-else" {
+		t.Fatalf("got %s, %v", got, err)
 	}
 }
 
 func TestTrainSettledHeadRetriesAFailedPrRead(t *testing.T) {
-	Patch(t, &trainSleep, func(float64) {})
-	reported := []*Map{nil, NewMap("headRefOid", "pushed")}
-	Patch(t, &trainPrInfo, func(n int) *Map {
+	ctx := context.Background()
+	Patch(t, &trainSleep, noSleep)
+	reported := []*prView{nil, {HeadRefOid: "pushed"}}
+	Patch(t, &trainPrInfo, func(context.Context, int) (*prView, error) {
 		info := reported[0]
 		reported = reported[1:]
-		return info
+		return info, nil
 	})
-	if got := trainSettledHead(7, "pushed", 5, 30); got != "pushed" {
-		t.Fatalf("got %s", got)
+	if got, err := trainSettledHead(ctx, 7, "pushed", 5, 30*time.Second); err != nil || got != "pushed" {
+		t.Fatalf("got %s, %v", got, err)
 	}
-	Patch(t, &trainPrInfo, func(n int) *Map { return nil })
-	landingAssertRaises(t, "RuntimeError", "could not read PR state", func() { trainSettledHead(7, "pushed", 5, 30) })
+	Patch(t, &trainPrInfo, func(context.Context, int) (*prView, error) { return nil, nil })
+	_, err := trainSettledHead(ctx, 7, "pushed", 5, 30*time.Second)
+	landingAssertErr(t, err, "could not read PR state")
 }
 
 func TestTrainStopsAfterTwoIdenticalFailuresAcrossHandoffs(t *testing.T) {
 	c := NewFixture(t)
 	landingInProcess(c)
 	var calls, asked []string
-	Patch(t, &trainLand, func(entry *Map) {
-		calls = append(calls, entry.Str("head"))
-		if entry.Get("head") == "old" {
-			panic(CalledProcessError(&Proc{Args: []string{"gh", "pr", "diff"}, Code: 1}))
+	ctx := context.Background()
+	Patch(t, &trainLand, func(_ context.Context, l *trainLanding) error {
+		calls = append(calls, l.Head)
+		if l.Head == "old" {
+			return &ExitError{Argv: []string{"gh", "pr", "diff"}, Code: 1}
 		}
+		return nil
 	})
-	Patch(t, &trainNeedAgent, func(n int, why string) { asked = append(asked, why) })
-	Patch(t, &trainSh, func([]string, string, float64) (int, string) { return 0, "" })
-	Patch(t, &trainSleep, func(float64) {})
+	Patch(t, &trainNeedAgent, func(_ context.Context, n int, why string) error { asked = append(asked, why); return nil })
+	Patch(t, &trainSh, func(context.Context, []string, string, time.Duration) (int, string, error) { return 0, "", nil })
+	Patch(t, &trainSleep, noSleep)
 	head := "old"
-	Patch(t, &trainPrInfo, func(n int) *Map { return NewMap("headRefOid", head) })
-	entry := NewMap("pr", 7, "worktree", "wt")
-	trainLandSafely(entry, 1, 120)
-	trainLandSafely(entry, 1, 120)
-	trainLandSafely(entry, 3, 120)
+	Patch(t, &trainPrInfo, func(context.Context, int) (*prView, error) { return &prView{HeadRefOid: head}, nil })
+	entry := state.TrainEntry{PR: 7, Worktree: "wt"}
+	trainLandSafely(ctx, entry, 1, 120*time.Second)
+	trainLandSafely(ctx, entry, 1, 120*time.Second)
+	trainLandSafely(ctx, entry, 3, 120*time.Second)
 	if !reflect.DeepEqual(calls, []string{"old", "old"}) {
 		t.Fatalf("calls %v", calls)
 	}
@@ -100,7 +113,7 @@ func TestTrainStopsAfterTwoIdenticalFailuresAcrossHandoffs(t *testing.T) {
 		}
 	}
 	head = "new"
-	trainLandSafely(entry, 3, 120)
+	trainLandSafely(ctx, entry, 3, 120*time.Second)
 	if calls[len(calls)-1] != "new" {
 		t.Fatalf("calls %v", calls)
 	}
@@ -132,15 +145,18 @@ func TestTrainRechecksTransientEnqueueRejectionAndParksAfterTwo(t *testing.T) {
 	var checks []bool
 	checksReturn := false
 	checkCalls, merges, delays := 0, 0, 0
-	Patch(t, &stackGh, func(o RunOpts, args ...string) *Proc { return &Proc{Stdout: "HTTP/2 200 OK\n\n[]"} })
-	Patch(t, &landingGh, func(o RunOpts, args ...string) *Proc {
+	ctx := context.Background()
+	Patch(t, &stackGh, func(context.Context, time.Duration, ...string) (*Proc, error) {
+		return &Proc{Stdout: "HTTP/2 200 OK\n\n[]"}, nil
+	})
+	Patch(t, &landingGh, func(_ context.Context, _ time.Duration, args ...string) (*Proc, error) {
 		switch {
 		case len(args) > 1 && args[0] == "api" && args[1] == "graphql":
 			current := row
 			if len(reads) > 0 {
 				current, reads = reads[0], reads[1:]
 			}
-			return &Proc{Stdout: JSONCompact(NewMap("data", NewMap("repository", NewMap("pullRequest", current))))}
+			return &Proc{Stdout: JSONCompact(NewMap("data", NewMap("repository", NewMap("pullRequest", current))))}, nil
 		case len(args) > 1 && args[0] == "pr" && args[1] == "checks":
 			checkCalls++
 			ready := checksReturn
@@ -148,31 +164,36 @@ func TestTrainRechecksTransientEnqueueRejectionAndParksAfterTwo(t *testing.T) {
 				ready, checks = checks[0], checks[1:]
 			}
 			if ready {
-				return &Proc{Stdout: `[{"name": "required", "bucket": "pass"}]`}
+				return &Proc{Stdout: `[{"name": "required", "bucket": "pass"}]`}, nil
 			}
-			return &Proc{Stdout: `[]`}
+			return &Proc{Stdout: `[]`}, nil
 		case len(args) > 1 && args[0] == "pr" && args[1] == "merge":
 			merges++
-			return &Proc{}
+			return &Proc{}, nil
 		}
 		t.Fatalf("unexpected gh %v", args)
-		return nil
+		return nil, nil
 	})
-	Patch(t, &trainReview, func(n int) *Map { return row })
-	Patch(t, &trainSh, func([]string, string, float64) (int, string) { return 0, "" })
-	Patch(t, &trainSleep, func(float64) { delays++ })
+	Patch(t, &trainReview, func(context.Context, int) (*PullRequest, error) { return landingPR(t, row), nil })
+	Patch(t, &trainSh, func(context.Context, []string, string, time.Duration) (int, string, error) { return 0, "", nil })
+	Patch(t, &trainSleep, func(context.Context, time.Duration) error { delays++; return nil })
 
 	checks = []bool{false, true}
-	if !trainEnqueueChecked(7, head, nil) {
-		t.Fatal("transient rejection was not rechecked")
+	if queued, err := trainEnqueueChecked(ctx, 7, head, nil); err != nil || !queued {
+		t.Fatalf("transient rejection was not rechecked: %v", err)
 	}
 	if merges != 1 || delays != 1 {
 		t.Fatalf("merges %d delays %d", merges, delays)
 	}
 	checks, checksReturn = nil, false
-	landingAssertRaises(t, "RuntimeError", "third identical attempt refused", func() { trainEnqueueChecked(8, head, nil) })
+	_, err := trainEnqueueChecked(ctx, 8, head, nil)
+	landingAssertErr(t, err, "third identical attempt refused")
+	if !trainParks(err) {
+		t.Fatalf("a refused retry does not park: %v", err)
+	}
 	before := checkCalls
-	landingAssertRaises(t, "RuntimeError", "Previous logs:", func() { trainEnqueueChecked(8, head, nil) })
+	_, err = trainEnqueueChecked(ctx, 8, head, nil)
+	landingAssertErr(t, err, "Previous logs:")
 	if checkCalls != before {
 		t.Fatal("refused attempt still read checks")
 	}
@@ -180,8 +201,8 @@ func TestTrainRechecksTransientEnqueueRejectionAndParksAfterTwo(t *testing.T) {
 	// enqueue_result reads the review twice per attempt; only the attempt's
 	// first read matters once the gate rejects.
 	reads = []*Map{row, row.Copy().Set("headRefOid", strings.Repeat("b", 40))}
-	if trainEnqueueChecked(9, head, nil) {
-		t.Fatal("enqueued a changed head")
+	if queued, err := trainEnqueueChecked(ctx, 9, head, nil); err != nil || queued {
+		t.Fatalf("enqueued a changed head: %v", err)
 	}
 	if merges != 1 {
 		t.Fatalf("merges %d", merges)
@@ -256,7 +277,10 @@ func TestIssue37UnstableHeadNeedsAPassingGateAndOnlyLocalFailures(t *testing.T) 
 		name := IdxStr(tc, "name")
 		Unlink(merge)
 		scenario = tc.(*Map)
-		outcome, _, _ := landingEnqueueResult(7, head, false, nil)
+		outcome, _, _, err := landingEnqueueResult(context.Background(), 7, head, false, nil)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
 		if Truthy(tc.(*Map).Get("enqueue")) {
 			if outcome != EnqueueQueued || c.ReadFile(merge) != head {
 				t.Fatalf("%s: %v", name, outcome)
@@ -312,20 +336,27 @@ func TestIssue43RetryRefreshesOnlyWhenMainFixedTheFailure(t *testing.T) {
 		return 1
 	})
 	landingInProcess(c)
-	rows := []any{
-		NewMap("name", "required", "bucket", "fail"),
-		NewMap("name", "unit", "bucket", "fail"),
-		NewMap("name", "lint", "bucket", "pass"),
+	rows := []CheckRow{
+		{Name: "required", Bucket: "fail"},
+		{Name: "unit", Bucket: "fail"},
+		{Name: "lint", Bucket: "pass"},
 	}
 	var calls []any
-	Patch(t, &trainStatus, func(n int, stage, note string) { calls = append(calls, []any{"status", stage}) })
-	Patch(t, &trainRefreshToDraft, func(n int, wt, branch, h string, active func() bool) {
-		calls = append(calls, []any{"refresh", n, branch, h})
+	Patch(t, &trainStatus, func(_ context.Context, n int, stage, note string) error {
+		calls = append(calls, []any{"status", stage})
+		return nil
 	})
-	run := func(h *Map, rows []any, stacked bool) (bool, []any) {
+	Patch(t, &trainRefreshToDraft, func(_ context.Context, n int, wt, branch, h string, active func() bool) error {
+		calls = append(calls, []any{"refresh", n, branch, h})
+		return nil
+	})
+	run := func(h *Map, rows []CheckRow, stacked bool) (bool, []any) {
 		history = h
 		calls = nil
-		handled := trainRefreshIfMainFixed(7, "wt", "feature", head, rows, stacked, trainAlways)
+		handled, err := trainRefreshIfMainFixed(context.Background(), 7, "wt", "feature", head, rows, stacked, trainAlways)
+		if err != nil {
+			t.Fatal(err)
+		}
 		return handled, calls
 	}
 	runs := func(conclusion any, status string, names ...string) []any {
@@ -349,7 +380,7 @@ func TestIssue43RetryRefreshesOnlyWhenMainFixedTheFailure(t *testing.T) {
 	if handled, _ := run(NewMap(fork, red, first, green, tip, pending), rows, false); !handled {
 		t.Fatal("pending tip not handled")
 	}
-	none := func(history *Map, rows []any, stacked bool) {
+	none := func(history *Map, rows []CheckRow, stacked bool) {
 		t.Helper()
 		handled, got := run(history, rows, stacked)
 		if handled || len(got) != 0 {
@@ -364,7 +395,7 @@ func TestIssue43RetryRefreshesOnlyWhenMainFixedTheFailure(t *testing.T) {
 	stillRed := append(runs("success", "completed", "required"), runs("failure", "completed", "unit")...)
 	none(NewMap(fork, red, tip, stillRed), rows, false)
 	// A failing check main never ran is not main's failure.
-	extra := append(append([]any{}, rows...), NewMap("name", "extra", "bucket", "fail"))
+	extra := append(append([]CheckRow{}, rows...), CheckRow{Name: "extra", Bucket: "fail"})
 	none(NewMap(fork, red, tip, green), extra, false)
 	// Unreadable main history never refreshes.
 	none(NewMap(tip, green), rows, false)
@@ -416,8 +447,11 @@ func TestQueueRebuildRetryWaitsForHoldAndNeverUsesADifferentHead(t *testing.T) {
 		landingInProcess(c)
 		hold := filepath.Join(P.Data, "locks/hold")
 		WriteText(hold, "")
-		Patch(t, &trainSleep, func(float64) { Unlink(hold) })
-		result := trainWaitMergedOrRemoved(7, "expected", "2026-01-01T00:00:00Z", nil)
+		Patch(t, &trainSleep, func(context.Context, time.Duration) error { Unlink(hold); return nil })
+		result, err := trainWaitMergedOrRemoved(context.Background(), 7, "expected", "2026-01-01T00:00:00Z", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
 		if head == "expected" {
 			if c.ReadFile(state) != "expected" || !result {
 				t.Fatalf("result %v", result)
@@ -432,5 +466,82 @@ func TestQueueRebuildRetryWaitsForHoldAndNeverUsesADifferentHead(t *testing.T) {
 				t.Fatalf("questions %s", JSONCompact(rows))
 			}
 		}
+	}
+}
+
+// A cancelled train stops its workers without recording a failure or
+// parking the PR.
+func TestTrainRunStopsWorkersOnCancelWithoutRecordingOrAsking(t *testing.T) {
+	c := NewFixture(t)
+	landingInProcess(c)
+	if err := state.SaveTrain(trainPath(), []state.TrainEntry{{PR: 7, Head: "h", Worktree: "wt", Stage: "new", Added: "x", Token: "t"}}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	started := make(chan struct{})
+	var asked []string
+	Patch(t, &trainPrInfo, func(context.Context, int) (*prView, error) { return &prView{State: "OPEN", HeadRefOid: "h"}, nil })
+	Patch(t, &trainNeedAgent, func(_ context.Context, n int, why string) error { asked = append(asked, why); return nil })
+	Patch(t, &trainLand, func(ctx context.Context, l *trainLanding) error {
+		close(started)
+		<-ctx.Done()
+		return fmt.Errorf("gh pr checks: %w", ctx.Err())
+	})
+	Patch(t, &trainSleep, func(ctx context.Context, d time.Duration) error {
+		<-started
+		cancel()
+		return ctx.Err()
+	})
+	if err := trainRun(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("train run returned %v", err)
+	}
+	if len(asked) != 0 {
+		t.Fatalf("asked %v", asked)
+	}
+	if logs, _ := filepath.Glob(c.DataPath("logs", "retry-train-*.log")); len(logs) != 0 {
+		t.Fatalf("recorded %v", logs)
+	}
+}
+
+// Errors keep the failure classes the Python-era retry records used.
+func TestTrainFailureClasses(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{&ExitError{Argv: []string{"git"}, Code: 2}, "exit-2"},
+		{fmt.Errorf("gh: %w", &TimeoutError{Argv: []string{"gh"}}), "TimeoutExpired"},
+		{&os.PathError{Op: "open", Path: "x", Err: os.ErrNotExist}, "OSError"},
+		{errors.New("git merge failed"), "RuntimeError"},
+	} {
+		if got := failureClass(tc.err); got != tc.want {
+			t.Errorf("%v: %s, want %s", tc.err, got, tc.want)
+		}
+	}
+	if !trainParks(fmt.Errorf("x: %w", &trainParkError{msg: "stop"})) || trainParks(errors.New("other")) {
+		t.Fatal("park classification")
+	}
+}
+
+// train.json rows keep unknown keys and rows without a head match any.
+func TestTrainEntriesRoundTripAndMatchHeadlessRows(t *testing.T) {
+	c := NewFixture(t)
+	landingInProcess(c)
+	raw := `[{"pr": 7, "worktree": "/wt", "stage": "new", "added": "2026-01-01 00:00", "future": [1]}]`
+	c.WriteFile(trainPath(), raw)
+	if ok, err := trainRegistered(7, "anything"); err != nil || !ok {
+		t.Fatalf("headless row not registered: %v %v", ok, err)
+	}
+	Patch(t, &trainSh, func(context.Context, []string, string, time.Duration) (int, string, error) { return 0, "", nil })
+	if err := trainStatus(context.Background(), 7, "waiting", "note"); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := trainRead()
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("rows %v %v", rows, err)
+	}
+	if rows[0].Stage != "waiting" || rows[0].Ticket() != "2026-01-01 00:00" || strings.Join(strings.Fields(string(rows[0].Extra["future"])), "") != "[1]" {
+		t.Fatalf("row %+v", rows[0])
 	}
 }

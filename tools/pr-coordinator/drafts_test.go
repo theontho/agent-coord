@@ -3,12 +3,14 @@ package main
 // Draft adoption tests (ProjectCLI in test_coordinator.py).
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/config"
 )
@@ -16,10 +18,10 @@ import (
 func TestOptionalPlatformErrorsDoNotBlockReadiness(t *testing.T) {
 	defer landingStubGuard(t)
 	WithProject(t, "[drafts]\nrequired_statuses = [\"local-ci/generic\"]\n", "")
-	ok := func(extra ...string) *Map {
-		m := NewMap("local-ci/generic", "success")
+	ok := func(extra ...string) CertStatuses {
+		m := CertStatuses{{"local-ci/generic", "success"}}
 		for i := 0; i+1 < len(extra); i += 2 {
-			m.Set(extra[i], extra[i+1])
+			m = append(m, CertStatus{extra[i], extra[i+1]})
 		}
 		return m
 	}
@@ -29,7 +31,7 @@ func TestOptionalPlatformErrorsDoNotBlockReadiness(t *testing.T) {
 	if draftsComplete(DraftsEvidence{true, ok("local-ci/macos-arm64", "failure"), false}, nil) {
 		t.Fatal("a failure must block")
 	}
-	if draftsComplete(DraftsEvidence{true, NewMap("local-ci/generic", "error"), false}, nil) {
+	if draftsComplete(DraftsEvidence{true, CertStatuses{{"local-ci/generic", "error"}}, false}, nil) {
 		t.Fatal("an error on a required status must block")
 	}
 	if draftsComplete(DraftsEvidence{true, ok("local-ci/windows-x64", "pending"), false}, nil) {
@@ -39,14 +41,18 @@ func TestOptionalPlatformErrorsDoNotBlockReadiness(t *testing.T) {
 
 func landingPatchWatch(t *testing.T, head string, evidence DraftsEvidence) *[][]any {
 	calls := &[][]any{}
-	Patch(t, &draftsLandingPr, func(pr int, draft bool) *Map { return NewMap("headRefOid", head) })
-	Patch(t, &draftsEvidence, func(pr int, h string, s ReviewState) DraftsEvidence { return evidence })
-	Patch(t, &draftsReviewState, func(pr int, h string, row *Map) ReviewState { return ReviewStateSettled })
-	Patch(t, &draftsRequestCertification, func(pr int, h string, targets []string) int {
-		*calls = append(*calls, []any{pr, h, targets})
-		return 4242
+	Patch(t, &draftsLandingPr, func(context.Context, int, bool) (*PullRequest, error) {
+		return &PullRequest{HeadRefOid: head}, nil
 	})
-	Patch(t, &draftsSleep, func(float64) {})
+	Patch(t, &draftsEvidence, func(context.Context, int, string, ReviewState) (DraftsEvidence, error) { return evidence, nil })
+	Patch(t, &draftsReviewState, func(context.Context, int, string, *PullRequest) (ReviewState, error) {
+		return ReviewStateSettled, nil
+	})
+	Patch(t, &draftsRequestCertification, func(_ context.Context, pr int, h string, targets []string) (int, error) {
+		*calls = append(*calls, []any{pr, h, targets})
+		return 4242, nil
+	})
+	Patch(t, &draftsSleep, func(context.Context, time.Duration) error { return nil })
 	return calls
 }
 
@@ -56,13 +62,15 @@ func TestFinishDraftRequestsMissingCertificationOncePerHead(t *testing.T) {
 	landingDraftConfig(c, "", "", true)
 	landingInProcess(c)
 	head := strings.Repeat("a", 40)
-	calls := landingPatchWatch(t, head, DraftsEvidence{true, NewMap(), false})
-	landingAssertRaises(t, "ValueError", "no running certification", func() { draftsWatch(7) })
+	calls := landingPatchWatch(t, head, DraftsEvidence{true, nil, false})
+	_, err := draftsWatch(context.Background(), 7)
+	landingAssertErr(t, err, "no running certification")
 	if want := [][]any{{7, head, []string{}}}; !reflect.DeepEqual(*calls, want) {
 		t.Fatalf("requests %v", *calls)
 	}
 	*calls = nil
-	landingAssertRaises(t, "ValueError", "no running certification", func() { draftsWatch(7) })
+	_, err = draftsWatch(context.Background(), 7)
+	landingAssertErr(t, err, "no running certification")
 	if len(*calls) != 0 {
 		t.Fatalf("requested again: %v", *calls)
 	}
@@ -81,10 +89,10 @@ func TestCertificationOfAnOlderHeadDoesNotCountForTheNewHead(t *testing.T) {
 	oldHead, newHead := strings.Repeat("a", 40), strings.Repeat("b", 40)
 	release := LockPath(filepath.Join(locks, "cert-pr-7-"+oldHead+".lock"), true)
 	defer release()
-	if !draftsRunningCerts(7, oldHead) {
-		t.Fatal("held lock for the old head not seen as running")
+	if running, err := draftsRunningCerts(7, oldHead); err != nil || !running {
+		t.Fatalf("held lock for the old head not seen as running: %v", err)
 	}
-	if draftsRunningCerts(7, newHead) {
+	if running, err := draftsRunningCerts(7, newHead); err != nil || running {
 		t.Fatal("old head's certification counted for the new head")
 	}
 }
@@ -96,8 +104,9 @@ func TestWatchDraftRequestsOnlyTheMissingRequiredCertificationTarget(t *testing.
 	c.AppendConfig("\n[certification.slots]\ngeneric = [\"worker\"]\nmacos = [\"worker\"]\n[hosts.worker]\nplatform = \"macos-arm64\"\n")
 	landingInProcess(c)
 	head := strings.Repeat("a", 40)
-	calls := landingPatchWatch(t, head, DraftsEvidence{true, NewMap("local-ci/generic", "success"), false})
-	landingAssertRaises(t, "ValueError", "local-ci/generic", func() { draftsWatch(7) })
+	calls := landingPatchWatch(t, head, DraftsEvidence{true, CertStatuses{{"local-ci/generic", "success"}}, false})
+	_, err := draftsWatch(context.Background(), 7)
+	landingAssertErr(t, err, "local-ci/generic")
 	if want := [][]any{{7, head, []string{"macos"}}}; !reflect.DeepEqual(*calls, want) {
 		t.Fatalf("requests %v", *calls)
 	}
@@ -351,7 +360,10 @@ func TestReadyBotNeedsExactHeadAdmissionBeforeTrainEnqueue(t *testing.T) {
 
 	outcome := func(sha string) string {
 		landingInProcess(c)
-		r, _, _ := landingEnqueueResult(7, sha, false, nil)
+		r, _, _, err := landingEnqueueResult(context.Background(), 7, sha, false, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
 		return r.String()
 	}
 	receipt := filepath.Join(c.Root, "merged-head")

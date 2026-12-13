@@ -10,40 +10,58 @@ package main
 // cancelled (that would drop PRs from the merge queue).
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
+
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
 
 func init() {
-	registerCommand("yield-runners", func(args []string) int { yieldRunnersMain(); return 0 })
+	registerCommand("yield-runners", func(args []string) int {
+		ctx, stop := signalContext()
+		defer stop()
+		if err := yieldRunners(ctx); err != nil {
+			return commandFailed(ctx, err)
+		}
+		return 0
+	})
 }
 
 func yieldRunnersYield() string     { return filepath.Join(P.Data, "locks", "yield") }
 func yieldRunnersCancelled() string { return filepath.Join(P.Data, "yield_cancelled.json") }
 
-// yieldRunnersGrace is the minutes a priority job may wait before agents yield.
-func yieldRunnersGrace() float64 {
-	return P.Cfg.Landing.YieldGraceMinutes
+// yieldCancelled is a row of yield_cancelled.json: an agent run cancelled
+// for a priority PR, to rerun when the priority work has runners.
+type yieldCancelled struct {
+	ID     int64  `json:"id"`
+	Branch string `json:"branch"`
+	SHA    string `json:"sha"`
+	At     string `json:"at"`
 }
 
-func yieldRunnersAPI(path string) *Map {
-	m, _ := landingJSONGh("api", path).(*Map)
-	return m
+// runJob is a workflow run's job.
+type runJob struct {
+	Name       string   `json:"name"`
+	Status     string   `json:"status"`
+	Conclusion string   `json:"conclusion"`
+	Labels     []string `json:"labels"`
+	CreatedAt  string   `json:"created_at"`
 }
 
-func yieldRunnersLog(msg string) { Run(append(CLI(), "log", msg), RunOpts{}) }
+func yieldRunnersLog(ctx context.Context, msg string) error {
+	_, err := runInherit(ctx, CLI("log", msg), CmdOpts{})
+	return err
+}
 
-func yieldRunnersOsOf(job *Map) string {
-	var labels []string
-	for _, l := range asList(job.Get("labels")) {
-		labels = append(labels, Str(l))
-	}
-	text := strings.ToLower(strings.Join(labels, " "))
+func yieldRunnersOsOf(job *runJob) string {
+	text := strings.ToLower(strings.Join(job.Labels, " "))
 	for _, kv := range [][2]string{{"macos", "macOS"}, {"windows", "Windows"}, {"arm", "Linux ARM"}, {"ubuntu", "Linux"}, {"linux", "Linux"}} {
 		if strings.Contains(text, kv[0]) {
 			return kv[1]
@@ -53,146 +71,144 @@ func yieldRunnersOsOf(job *Map) string {
 }
 
 // yieldRunnersAge is the minutes since a job was created.
-func yieldRunnersAge(now time.Time, job *Map) float64 {
-	raw := strings.ReplaceAll(IdxStr(job, "created_at"), "Z", "+00:00")
-	created, naive, ok := ParseISO(raw)
-	if !ok {
-		panic(ValueError("Invalid isoformat string: " + strconv.Quote(raw)))
+func yieldRunnersAge(now time.Time, job *runJob) (float64, error) {
+	created, naive, ok := ParseISO(job.CreatedAt)
+	if !ok || naive {
+		return 0, fmt.Errorf("job %s: invalid created_at %q", job.Name, job.CreatedAt)
 	}
-	if naive {
-		panic(TypeError("can't subtract offset-naive and offset-aware datetimes"))
-	}
-	return now.Sub(created).Seconds() / 60
-}
-
-func yieldRunnersIncr(m *Map, key string) {
-	n, _ := AsInt(m.GetOr(key, 0))
-	m.Set(key, n+1)
+	return now.Sub(created).Minutes(), nil
 }
 
 type yieldRunJobs struct {
-	run  *Map
-	jobs []any
+	run  workflowRun
+	jobs []runJob
 }
 
 // yieldRunnersRecordRunnerUsage stores hosted runner usage (running/waiting
 // jobs by OS and by kind) in state.json for the dashboard.
-func yieldRunnersRecordRunnerUsage(runsJobs []yieldRunJobs, priorityBranches map[string]bool) {
-	usage := NewMap("running", NewMap(), "waiting", NewMap(), "by_kind", NewMap(), "oldest_wait_min", NewMap())
+func yieldRunnersRecordRunnerUsage(runsJobs []yieldRunJobs, priorityBranches map[string]bool) error {
+	usage := &state.RunnerUsage{Running: map[string]float64{}, Waiting: map[string]float64{},
+		ByKind: map[string]float64{}, OldestWaitMin: map[string]float64{}}
 	now := app.Clock.Now().UTC()
 	kinds := map[string]string{"merge_group": "merge queue", "pull_request": "agent PR", "push": "main push"}
 	for _, rj := range runsJobs {
-		event := Str(Idx(rj.run, "event"))
-		kind, ok := kinds[event]
+		kind, ok := kinds[rj.run.Event]
 		if !ok {
-			kind = event
+			kind = rj.run.Event
 		}
-		if priorityBranches[Str(Idx(rj.run, "head_branch"))] {
+		if priorityBranches[rj.run.HeadBranch] {
 			kind = "priority PR"
 		}
-		for _, j := range rj.jobs {
-			job := j.(*Map)
-			switch Idx(job, "status") {
+		for i := range rj.jobs {
+			job := &rj.jobs[i]
+			switch job.Status {
 			case "in_progress":
-				o := yieldRunnersOsOf(job)
-				yieldRunnersIncr(usage.Map("running"), o)
-				yieldRunnersIncr(usage.Map("by_kind"), kind)
+				usage.Running[yieldRunnersOsOf(job)]++
+				usage.ByKind[kind]++
 			case "queued", "waiting":
-				o := yieldRunnersOsOf(job)
-				yieldRunnersIncr(usage.Map("waiting"), o)
-				age := yieldRunnersAge(now, job)
-				old, _ := AsFloat(usage.Map("oldest_wait_min").GetOr(kind, 0))
-				usage.Map("oldest_wait_min").Set(kind, roundInt(math.Max(age, old)))
+				usage.Waiting[yieldRunnersOsOf(job)]++
+				age, err := yieldRunnersAge(now, job)
+				if err != nil {
+					return err
+				}
+				usage.OldestWaitMin[kind] = float64(roundInt(math.Max(age, usage.OldestWaitMin[kind])))
 			}
 		}
 	}
-	usage.Set("at", Strftime("%H:%M:%S", app.Clock.Now()))
-	release := LockPath(filepath.Join(P.Data, "state.lock"), true)
-	defer release()
-	s, _ := Load(filepath.Join(P.Data, "state.json"), NewMap("prs", []any{}, "machines", []any{}, "log", []any{})).(*Map)
-	if s == nil {
-		s = NewMap()
+	usage.At = Strftime("%H:%M:%S", app.Clock.Now())
+	sum := func(m map[string]float64) (total float64) {
+		for _, v := range m {
+			total += v
+		}
+		return total
 	}
-	hist := asList(s.GetOr("runner_history", []any{}))
-	if len(hist) > 180 {
-		hist = hist[len(hist)-180:]
-	}
-	hist = append(append([]any{}, hist...), []any{usage.Get("at"), loopsSum(usage.Map("running")), loopsSum(usage.Map("waiting"))})
-	s.Set("runners", usage)
-	s.Set("runner_history", hist)
-	tmp := filepath.Join(P.Data, "state.tmp")
-	WriteText(tmp, JSONIndent(s, 1))
-	if err := os.Rename(tmp, filepath.Join(P.Data, "state.json")); err != nil {
-		panic(FromOSError(err, tmp))
-	}
+	return updateState(func(s *state.State) error {
+		hist := s.RunnerHistory
+		if len(hist) > 180 {
+			hist = hist[len(hist)-180:]
+		}
+		s.Runners = usage
+		s.RunnerHistory = append(append([]state.RunnerSample{}, hist...),
+			state.RunnerSample{At: usage.At, Running: sum(usage.Running), Waiting: sum(usage.Waiting)})
+		return nil
+	})
 }
 
-func yieldRunnersLabelNames(p *Map) map[string]bool {
-	out := map[string]bool{}
-	for _, l := range IdxList(p, "labels") {
-		out[Str(Idx(l, "name"))] = true
+func yieldRunnersSameRepo(run *workflowRun) bool {
+	return casefold(run.repo()) == casefold(P.Repo)
+}
+
+// yieldRunnersAPI decodes a REST API response into v.
+func yieldRunnersAPI(ctx context.Context, v any, path string) error {
+	return ghJSON(ctx, v, "api", path)
+}
+
+func yieldRunners(ctx context.Context) error {
+	var prs []openPR
+	if err := ghJSON(ctx, &prs, "pr", "list", "--state", "open", "--limit", "100", "--json",
+		"headRefName,headRefOid,labels,author,isCrossRepository"); err != nil {
+		return err
 	}
-	return out
-}
-
-func yieldRunnersSameRepo(run *Map) bool {
-	repo, _ := run.Get("head_repository").(*Map)
-	return casefold(Str(repo.GetOr("full_name", ""))) == casefold(P.Repo)
-}
-
-func yieldRunnersMain() {
-	prs := IdxList(landingJSONGh("pr", "list", "--state", "open", "--limit", "100", "--json",
-		"headRefName,headRefOid,labels,author,isCrossRepository"))
+	labels := P.Cfg.Labels
 	priorityBranches := map[string]bool{}
 	ours := map[[2]string]bool{}
 	for _, p := range prs {
-		pm := p.(*Map)
-		names := yieldRunnersLabelNames(pm)
-		if (names[P.Cfg.Labels.Priority] || names[P.Cfg.Labels.LandAsap]) && !names[P.Cfg.Labels.HandsOff] {
-			priorityBranches[Str(Idx(pm, "headRefName"))] = true
+		names := p.labels()
+		if (names[labels.Priority] || names[labels.LandAsap]) && !names[labels.HandsOff] {
+			priorityBranches[p.HeadRefName] = true
 		}
-		author, _ := pm.Get("author").(*Map)
-		if JSONEqual(author.Get("login"), P.Owner) && !Truthy(pm.Get("isCrossRepository")) &&
-			!(names[P.Cfg.Labels.HandsOff] || names[P.Cfg.Labels.Priority] || names[P.Cfg.Labels.LandAsap]) {
-			ours[[2]string{Str(Idx(pm, "headRefName")), Str(Idx(pm, "headRefOid"))}] = true
+		if p.Author.Login == P.Owner && !p.IsCrossRepository &&
+			!(names[labels.HandsOff] || names[labels.Priority] || names[labels.LandAsap]) {
+			ours[[2]string{p.HeadRefName, p.HeadRefOid}] = true
 		}
 	}
-	var runs []any
+	var runs []workflowRun
 	for _, status := range []string{"queued", "in_progress"} {
-		page := yieldRunnersAPI(fmt.Sprintf("repos/%s/actions/runs?status=%s&per_page=100", P.Repo, status))
-		runs = append(runs, asList(page.GetOr("workflow_runs", []any{}))...)
+		var page struct {
+			WorkflowRuns []workflowRun `json:"workflow_runs"`
+		}
+		if err := yieldRunnersAPI(ctx, &page, fmt.Sprintf("repos/%s/actions/runs?status=%s&per_page=100", P.Repo, status)); err != nil {
+			return err
+		}
+		runs = append(runs, page.WorkflowRuns...)
 	}
 	now := app.Clock.Now().UTC()
 	var starving []string
-	var agentUnstarted []*Map
+	var agentUnstarted []workflowRun
 	var runsJobs []yieldRunJobs
-	grace := yieldRunnersGrace()
-	for _, r := range runs {
-		run := r.(*Map)
-		page := yieldRunnersAPI(fmt.Sprintf("repos/%s/actions/runs/%s/jobs?per_page=100", P.Repo, Str(Idx(run, "id"))))
-		jobs := asList(page.GetOr("jobs", []any{}))
+	grace := P.Cfg.Landing.YieldGraceMinutes
+	for _, run := range runs {
+		var page struct {
+			Jobs []runJob `json:"jobs"`
+		}
+		if err := yieldRunnersAPI(ctx, &page, fmt.Sprintf("repos/%s/actions/runs/%s/jobs?per_page=100", P.Repo, run.id())); err != nil {
+			return err
+		}
+		jobs := page.Jobs
 		runsJobs = append(runsJobs, yieldRunJobs{run, jobs})
-		branch := Str(Idx(run, "head_branch"))
+		branch := run.HeadBranch
 		if priorityBranches[branch] {
-			for _, j := range jobs {
-				job := j.(*Map)
-				if s := Idx(job, "status"); s != "queued" && s != "waiting" {
+			for i := range jobs {
+				job := &jobs[i]
+				if job.Status != "queued" && job.Status != "waiting" {
 					continue
 				}
-				age := yieldRunnersAge(now, job)
+				age, err := yieldRunnersAge(now, job)
+				if err != nil {
+					return err
+				}
 				if age >= grace {
-					starving = append(starving, fmt.Sprintf("%s: %s waiting %s min", branch, Str(Idx(job, "name")), FormatFloat(age, 0)))
+					starving = append(starving, fmt.Sprintf("%s: %s waiting %s min", branch, job.Name, FormatFloat(age, 0)))
 				}
 			}
 			continue
 		}
-		if Idx(run, "event") != "pull_request" || !yieldRunnersSameRepo(run) ||
-			!ours[[2]string{branch, Str(Idx(run, "head_sha"))}] || len(jobs) == 0 {
+		if run.Event != "pull_request" || !yieldRunnersSameRepo(&run) || !ours[[2]string{branch, run.HeadSHA}] || len(jobs) == 0 {
 			continue
 		}
 		unstarted := true
 		for _, j := range jobs {
-			if s := Idx(j, "status"); s != "queued" && s != "waiting" {
+			if j.Status != "queued" && j.Status != "waiting" {
 				unstarted = false
 			}
 		}
@@ -200,21 +216,26 @@ func yieldRunnersMain() {
 			agentUnstarted = append(agentUnstarted, run)
 		}
 	}
-	yieldRunnersRecordRunnerUsage(runsJobs, priorityBranches)
-	cancelled := asList(Load(yieldRunnersCancelled(), []any{}))
+	if err := yieldRunnersRecordRunnerUsage(runsJobs, priorityBranches); err != nil {
+		return err
+	}
+	var cancelled []yieldCancelled
+	if err := readJSON(yieldRunnersCancelled(), &cancelled); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
 	if len(starving) > 0 {
 		if !Exists(yieldRunnersYield()) {
-			first := starving
-			if len(first) > 3 {
-				first = first[:3]
+			if err := yieldRunnersLog(ctx, "YIELD to priority PRs: "+strings.Join(starving[:min(3, len(starving))], "; ")); err != nil {
+				return err
 			}
-			yieldRunnersLog("YIELD to priority PRs: " + Repr(ToAny(first)))
 		}
-		AtomicText(yieldRunnersYield(), strings.Join(starving, "\n")+"\n")
+		if err := writeFileAtomic(yieldRunnersYield(), []byte(strings.Join(starving, "\n")+"\n")); err != nil {
+			return err
+		}
 		for _, run := range agentUnstarted {
 			known := false
 			for _, row := range cancelled {
-				if JSONEqual(Idx(row, "id"), Idx(run, "id")) {
+				if row.ID == run.ID {
 					known = true
 					break
 				}
@@ -222,48 +243,69 @@ func yieldRunnersMain() {
 			if known {
 				continue
 			}
-			r := Run(GhArgv("run", "cancel", Str(Idx(run, "id"))), RunOpts{Capture: true, Timeout: 90})
+			r, err := runCaptureIn(ctx, GhArgv("run", "cancel", run.id()), CmdOpts{Timeout: ghTimeout})
+			if err != nil {
+				return err
+			}
 			if r.Code == 0 {
-				cancelled = append(cancelled, NewMap(
-					"id", Idx(run, "id"),
-					"branch", Idx(run, "head_branch"),
-					"sha", Idx(run, "head_sha"),
-					"at", Strftime("%H:%M", app.Clock.Now()),
-				))
-				Save(yieldRunnersCancelled(), cancelled)
-				yieldRunnersLog(fmt.Sprintf("yield: cancelled unstarted agent run %s (%s)", Str(Idx(run, "id")), Str(Idx(run, "head_branch"))))
-			}
-		}
-		Save(yieldRunnersCancelled(), cancelled)
-	} else if Exists(yieldRunnersYield()) || len(cancelled) > 0 {
-		Unlink(yieldRunnersYield())
-		remaining, retried := []any{}, 0
-		for _, c := range cancelled {
-			id := Idx(c, "id")
-			run := yieldRunnersAPI(fmt.Sprintf("repos/%s/actions/runs/%s", P.Repo, Str(id)))
-			if Idx(run, "event") != "pull_request" ||
-				!ours[[2]string{Str(Idx(run, "head_branch")), Str(Idx(run, "head_sha"))}] ||
-				!yieldRunnersSameRepo(run) {
-				continue
-			}
-			if Idx(run, "status") != "completed" {
-				remaining = append(remaining, c)
-				continue
-			}
-			if Idx(run, "conclusion") == "cancelled" && trainOnlyCancelledRun(id) {
-				result := Run(GhArgv("run", "rerun", Str(id), "--failed"), RunOpts{Capture: true, Timeout: 90})
-				if result.Code != 0 {
-					remaining = append(remaining, c)
-				} else {
-					retried++
+				cancelled = append(cancelled, yieldCancelled{ID: run.ID, Branch: run.HeadBranch, SHA: run.HeadSHA,
+					At: Strftime("%H:%M", app.Clock.Now())})
+				if err := saveJSON(yieldRunnersCancelled(), cancelled); err != nil {
+					return err
+				}
+				if err := yieldRunnersLog(ctx, fmt.Sprintf("yield: cancelled unstarted agent run %s (%s)", run.id(), run.HeadBranch)); err != nil {
+					return err
 				}
 			}
 		}
-		Save(yieldRunnersCancelled(), remaining)
-		if retried > 0 {
-			yieldRunnersLog(fmt.Sprintf("yield over: reran %d agent runs", retried))
+		return saveJSON(yieldRunnersCancelled(), nonNilSlice(cancelled))
+	}
+	if !Exists(yieldRunnersYield()) && len(cancelled) == 0 {
+		return nil
+	}
+	if err := os.Remove(yieldRunnersYield()); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	remaining, retried := []yieldCancelled{}, 0
+	for _, c := range cancelled {
+		var run workflowRun
+		if err := yieldRunnersAPI(ctx, &run, fmt.Sprintf("repos/%s/actions/runs/%d", P.Repo, c.ID)); err != nil {
+			return err
+		}
+		if run.Event != "pull_request" || !ours[[2]string{run.HeadBranch, run.HeadSHA}] || !yieldRunnersSameRepo(&run) {
+			continue
+		}
+		if run.Status != "completed" {
+			remaining = append(remaining, c)
+			continue
+		}
+		if run.Conclusion != "cancelled" {
+			continue
+		}
+		onlyCancelled, err := trainOnlyCancelledRun(ctx, run.id())
+		if err != nil {
+			return err
+		}
+		if !onlyCancelled {
+			continue
+		}
+		result, err := runCaptureIn(ctx, GhArgv("run", "rerun", run.id(), "--failed"), CmdOpts{Timeout: ghTimeout})
+		if err != nil {
+			return err
+		}
+		if result.Code != 0 {
+			remaining = append(remaining, c)
+		} else {
+			retried++
 		}
 	}
+	if err := saveJSON(yieldRunnersCancelled(), remaining); err != nil {
+		return err
+	}
+	if retried > 0 {
+		return yieldRunnersLog(ctx, fmt.Sprintf("yield over: reran %d agent runs", retried))
+	}
+	return nil
 }
 
 // Data files this area writes (migrated by migrate-data).

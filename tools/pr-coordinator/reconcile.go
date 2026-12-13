@@ -4,53 +4,15 @@ package main
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
 	"fmt"
-	"math"
 	"slices"
 	"strconv"
 	"strings"
 )
 
 func init() { registerCommand("reconcile", reconcileMain) }
-
-// reconcilePidValue is int(row.get("pid", 0)); ok is false on ValueError.
-func reconcilePidValue(v any) (int, bool) {
-	switch x := v.(type) {
-	case bool:
-		if x {
-			return 1, true
-		}
-		return 0, true
-	case int:
-		return x, true
-	case float64:
-		if math.IsNaN(x) {
-			return 0, false
-		}
-		if math.IsInf(x, 0) {
-			panic(&PyErr{Type: "OverflowError", Msg: "cannot convert float infinity to integer"})
-		}
-		return int(x), true
-	case string:
-		var n int
-		if e := Try(func() { n = parseInt(x) }, "ValueError"); e != nil {
-			return 0, false
-		}
-		return n, true
-	}
-	panic(TypeError("int() argument must be a string, a bytes-like object or a real number, not '" + typeName(v) + "'"))
-}
-
-// reconcileCertPid returns the pid of a live certification process
-// recorded in row (another area's *Map record), or 0.
-func reconcileCertPid(row *Map, legacy bool) int {
-	pid, ok := reconcilePidValue(row.GetOr("pid", 0))
-	if !ok {
-		return 0
-	}
-	return certProcess(pid, legacy)
-}
 
 // certProcess returns pid if it is a live pr-coord cert/cert-pr process
 // for this project (or, with legacy, a cert.sh), or 0.
@@ -104,7 +66,10 @@ func reconcile() error {
 			layer = P.HostSpec(c.Host).Platform
 		}
 		var statuses []certStatus
-		raw := landingGh(RunOpts{Capture: true, Timeout: 90}, "api", fmt.Sprintf("repos/%s/commits/%s/statuses", P.Repo, c.SHA))
+		raw, err := landingGh(context.Background(), ghTimeout, "api", fmt.Sprintf("repos/%s/commits/%s/statuses", P.Repo, c.SHA))
+		if err != nil {
+			return err
+		}
 		if raw.Code != 0 {
 			return fmt.Errorf("gh api: %s", cmp.Or(strings.TrimSpace(raw.Stderr), "gh api failed"))
 		}
