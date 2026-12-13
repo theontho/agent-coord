@@ -182,8 +182,9 @@ type State struct {
 	Failures map[string][]float64  `json:"failures,omitempty"` // unattended runs' recent failures in a row
 	Ports    []*PortBlock          `json:"ports,omitempty"`    // held port blocks (ports.go)
 
-	LockGen map[string]int64    `json:"lock_gen,omitempty"` // each lock name's last generation (never reused)
-	Cooling map[string]*Cooling `json:"cooling,omitempty"`  // locks freed uncleanly, held back for the lock delay
+	LockGen  map[string]int64    `json:"lock_gen,omitempty"` // each lock name's last generation (never reused)
+	Cooling  map[string]*Cooling `json:"cooling,omitempty"`  // locks freed uncleanly, held back for the lock delay
+	Sessions map[string]*Session `json:"sessions,omitempty"` // opt-in per-name session tokens (sessions.go)
 }
 
 func newState() *State {

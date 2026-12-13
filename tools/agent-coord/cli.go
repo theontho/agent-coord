@@ -184,6 +184,14 @@ MESSAGES
   agent-coord send --to AGENT|all TEXT
   agent-coord inbox [--wait D] [--all]     Unread messages (then marked read).
   agent-coord agents                       Agents seen, newest first.
+  eval "$(agent-coord [--as NAME] session [--pid PID])"
+      Opt-in session token for your agent name: prints AGENT_COORD_AS and
+      AGENT_COORD_SESSION for the shell, and every request from it carries
+      the token. While NAME has a session, lock, unlock, release, phase and
+      inbox refuse another session's token (requests without one still
+      work, with a warning). Running it again replaces the token; if the old
+      one was in use, NAME's inbox is told two sessions share the name.
+      --pid PID ends the session when PID exits; --end ends it now.
 
   agent-coord status [--json]              Leases, line, warnings, free capacity,
                                            active projects and their shares.
@@ -378,7 +386,7 @@ type Args struct {
 	Name, Reason           string
 	TTL                    *float64
 	Gen                    *int
-	Extend                 bool
+	Extend, End            bool
 	ServiceAction          string
 }
 
@@ -483,7 +491,7 @@ func flagOpt(name string, dest func(a *Args) *bool) option {
 }
 
 var subcommands = []string{"run", "hold", "check", "status", "poll", "phase", "history", "alerts", "report",
-	"send", "inbox", "agents", "lock", "unlock", "release", "demote", "serve", "service", "ports"}
+	"send", "inbox", "agents", "lock", "unlock", "release", "demote", "session", "serve", "service", "ports"}
 
 // optionsFor lists a subcommand's options and its required ones.
 func optionsFor(action string) ([]option, []string) {
@@ -607,6 +615,10 @@ func optionsFor(action string) ([]option, []string) {
 			ptrOpt("--gen", parseIntArg, func(a *Args) **int { return &a.Gen }))
 	case "release":
 		opts = append(opts, flagOpt("--force", func(a *Args) *bool { return &a.Force }))
+	case "session":
+		opts = append(opts, ptrOpt("--pid", parseIntArg, func(a *Args) **int { return &a.PID }),
+			flagOpt("--end", func(a *Args) *bool { return &a.End }),
+			flagOpt("--json", func(a *Args) *bool { return &a.JSON }))
 	}
 	return opts, required
 }
@@ -928,6 +940,8 @@ func dispatch(a *Args) error {
 		}
 	case "lock":
 		err = cmdLock(a)
+	case "session":
+		err = cmdSession(a)
 	case "unlock":
 		var r map[string]any
 		if r, err = request(map[string]any{"op": "unlock", "agent": a.Agent, "name": a.Name, "force": a.Force,
@@ -1184,6 +1198,37 @@ func cmdHold(a *Args) error {
 	out("%s", str(reply["id"]))
 	return nil
 }
+
+func cmdSession(a *Args) error {
+	req := map[string]any{"op": "session", "agent": a.Agent, "cwd": cwd(), "end": a.End}
+	if a.PID != nil {
+		req["pid"] = *a.PID
+	}
+	r, err := request(req)
+	if err != nil {
+		return err
+	}
+	if a.End {
+		errln("agent-coord: ended session %s; unset AGENT_COORD_SESSION", str(r["ended"]))
+		return nil
+	}
+	if !truthy(r["session"]) {
+		return fail("agent-coord: this service has no sessions (restart it to update)")
+	}
+	warnReply(r)
+	if a.JSON {
+		data, _ := marshal(r)
+		out("%s", strings.TrimSpace(string(data)))
+		return nil
+	}
+	out("export AGENT_COORD_AS=%s", posixQuote(a.Agent))
+	out("export AGENT_COORD_SESSION=%s", posixQuote(str(r["session"])))
+	errln("agent-coord: session %s for %s", str(r["id"]), a.Agent)
+	return nil
+}
+
+// posixQuote single-quotes s for a POSIX shell.
+func posixQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
 func cmdSend(a *Args) error {
 	_, err := request(map[string]any{"op": "send", "agent": a.Agent, "cwd": cwd(), "to": a.To,

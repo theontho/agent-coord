@@ -965,6 +965,9 @@ func (c *Coordinator) prune() bool {
 	if c.pruneCooling(now) {
 		changed = true
 	}
+	if c.pruneSessions(now) {
+		changed = true
+	}
 	if now-c.staleAt >= StaleEvery {
 		c.staleAt = now
 		changed = c.forgetStale(now) || changed

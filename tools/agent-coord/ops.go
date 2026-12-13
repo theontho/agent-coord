@@ -42,17 +42,27 @@ func (c *Coordinator) Handle(req map[string]any) (out reply) {
 		"acquire": c.opAcquire, "watch": c.opWatch, "poll": c.opPoll, "phase": c.opPhase,
 		"release": c.opRelease, "demote": c.opDemote, "notice": c.opNotice, "check": c.opCheck, "lock": c.opLock,
 		"unlock": c.opUnlock, "send": c.opSend, "inbox": c.opInbox, "ping": c.opPing,
-		"agents": c.opAgents, "status": c.opStatus, "ports": c.opPorts,
+		"agents": c.opAgents, "status": c.opStatus, "ports": c.opPorts, "session": c.opSession,
 	}
 	handler, ok := handlers[op]
 	if !ok {
 		return errorReply("unknown op %s", quoteText(op))
+	}
+	warning := ""
+	if contains(sessionOps, op) && !(op == "release" && c.ownRunRelease(req)) {
+		var refuse string
+		if refuse, warning = c.checkSession(agent, req); refuse != "" {
+			return errorReply("%s", refuse)
+		}
 	}
 	if op == "poll" || op == "status" || op == "phase" || op == "lock" || op == "unlock" {
 		// Lock ops act on what still holds: a lapsed TTL or dead holder first.
 		c.prune()
 	}
 	out = handler(req, agent)
+	if _, has := out["warning"]; warning != "" && !has && out["error"] == nil {
+		out["warning"] = warning
+	}
 	c.prune()
 	c.admit()
 	c.save()

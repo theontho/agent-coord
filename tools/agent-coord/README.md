@@ -243,7 +243,8 @@ agent-coord history --since 6h           # leases and RAM-ceiling events (--json
 
 Agents are named after their git worktree's folder (`worktree-ultima`), or
 `--as NAME`. Two sessions in one worktree share that name and its inbox;
-give each its own with `--as`.
+give each its own with `--as`, and see [Sessions](#sessions) to have the
+service catch a clash.
 
 ### Named resources
 
@@ -288,6 +289,29 @@ lock) give NAME to one holder at a time. A lock ends at `unlock`, when its
 
 These are efficiency locks served by one service on one machine: generations
 close the zombie-holder bugs without needing consensus.
+
+### Sessions
+
+Sessions are opt-in, and catch one agent acting as another by mistake (two
+sessions sharing a worktree's name), not an attacker: any process of yours
+can read a token.
+
+```sh
+eval "$(agent-coord --as review-1 session)"   # exports AGENT_COORD_AS and AGENT_COORD_SESSION
+eval "$(agent-coord session --pid $$)"        # ends when this shell exits
+agent-coord session --end
+```
+
+Every request from that shell carries the token. While a name has a session,
+`lock`, `unlock`, `release`, `phase` and `inbox` refuse a request with a
+different token for it, or with a token registered for another name
+(`this session is a's, not b's`). Requests without a token (older clients,
+shells without the variable) still work and get a warning. Running `session`
+again replaces the name's token; if the old one was used in the last 15
+minutes (or its `--pid` is alive), the name's inbox is told that two
+sessions share it, and the old session's next checked request is refused
+with advice to use `--as`. A session ends with its `--pid`, at `--end`, or
+after 7 days unused.
 
 ### Unattended drivers
 
@@ -1022,8 +1046,9 @@ disk growth is kept per mount. Version 1 files are read and converted. Labels wi
 before the newest run are dropped.
 
 `state.json` holds only the leases, the line, locks (with each name's last
-generation and any cooling), watchers, inbox positions, active alerts,
-unattended runs' recent failures and port blocks, and is rewritten on each change. Messages are appended to
+generation and any cooling), sessions (token hashes), watchers, inbox
+positions, active alerts, unattended runs' recent failures and port blocks,
+and is rewritten on each change. Messages are appended to
 `messages.jsonl`, which is compacted once trimming leaves it half again as
 long as what is kept. The agents seen go in `agents.json`, written when one
 appears or changes directory, and last-seen times at most once a minute.
@@ -1135,7 +1160,8 @@ platform layer differs:
   by `;`) to protect archive shares the same way.
 
 `AGENT_COORD_AS` sets the agent name on every platform. That helps when several
-sessions share a folder, since they would otherwise share a name and its inbox.
+sessions share a folder, since they would otherwise share a name and its inbox
+(`agent-coord session` sets it along with a session token).
 
 ## Operate
 

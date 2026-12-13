@@ -86,6 +86,7 @@ func rawCall(request map[string]any, socketPath string) (map[string]any, error) 
 	unreachable := func(err error) error {
 		return fail("agent-coord: the service isn't reachable (%v). %s", err, startHint())
 	}
+	request = withSession(request)
 	var conn net.Conn
 	var err error
 	if windows {
@@ -142,6 +143,21 @@ func rawCall(request map[string]any, socketPath string) (map[string]any, error) 
 		return nil, &exitError{msg: fmt.Sprintf("agent-coord: %v", msg), code: 1, service: true}
 	}
 	return reply, nil
+}
+
+// withSession adds the opt-in session token (agent-coord session) to a
+// request that has none.
+func withSession(request map[string]any) map[string]any {
+	token := os.Getenv("AGENT_COORD_SESSION")
+	if _, set := request["session"]; token == "" || set {
+		return request
+	}
+	out := make(map[string]any, len(request)+1)
+	for k, v := range request {
+		out[k] = v
+	}
+	out["session"] = token
+	return out
 }
 
 // marshal encodes like json.dumps would for our purposes, without HTML escaping.

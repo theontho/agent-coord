@@ -68,3 +68,16 @@ func TestLockCLI(t *testing.T) {
 	fakeCall(t, func(map[string]any) map[string]any { return map[string]any{"locked": "gpu"} })
 	assertEq(t, run([]string{"--as", "a", "lock", "gpu", "--extend", "--ttl", "1h"}), 1)
 }
+
+func TestSessionCLI(t *testing.T) {
+	calls := fakeCall(t, func(req map[string]any) map[string]any {
+		return map[string]any{"session": "abc", "id": "S1", "agent": "rev'1"}
+	})
+	o, _ := captureOutput(t)
+	assertEq(t, run([]string{"--as", "rev'1", "session", "--pid", "42"}), 0)
+	assertEq(t, o.String(), "export AGENT_COORD_AS='rev'\\''1'\nexport AGENT_COORD_SESSION='abc'\n")
+	assertEq(t, (*calls)[0]["pid"], any(42))
+	t.Setenv("AGENT_COORD_SESSION", "tok")
+	assertEq(t, withSession(map[string]any{"op": "inbox"})["session"], any("tok"))
+	assertEq(t, withSession(map[string]any{"op": "x", "session": "mine"})["session"], any("mine"))
+}
