@@ -7,3 +7,6 @@ node_modules/
 .ruff_cache/
 /tools/agent-coord/agent-coord
 /tools/agent-coord/agent-coord.exe
+/tools/pr-coordinator/pr-coordinator
+/tools/pr-coordinator/pr-coordinator.exe
+/tools/pr-coordinator/pr-coord.exe
