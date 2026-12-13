@@ -155,24 +155,23 @@ func testsMetricsSourceChange(files []string) map[string]string {
 
 // evidenceJoin is Path(a) / b (absolute b replaces a; "." is dropped).
 func evidenceJoin(a, b string) string {
-	if strings.HasPrefix(b, "/") {
+	if filepath.IsAbs(b) || strings.HasPrefix(b, "/") {
 		return filepath.Clean(b)
 	}
 	return filepath.Join(a, b)
 }
 
-// evidenceRelative is path.relative_to(base) when path.is_relative_to(base).
+// evidenceRelative is path relative to base, slash-separated, when path is
+// base or inside it.
 func evidenceRelative(path, base string) (string, bool) {
-	p, b := evidencePathParts(path), evidencePathParts(base)
-	if len(b) > len(p) {
+	rel, err := filepath.Rel(base, path)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", false
 	}
-	for i := range b {
-		if p[i] != b[i] {
-			return "", false
-		}
+	if rel == "." {
+		return "", true
 	}
-	return strings.Join(p[len(b):], "/"), true
+	return filepath.ToSlash(rel), true
 }
 
 // ---- Python import scanner (ast.Import / ast.ImportFrom level 0) ----
