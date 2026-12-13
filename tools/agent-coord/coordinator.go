@@ -199,6 +199,13 @@ type Coordinator struct {
 	sliceFailed  map[string]float64 // slice -> when setting it last failed
 	sliceBusy    bool
 
+	// Pressure (pressure.go) and penalties (penalty.go).
+	freeze      func(unit string, freeze bool) bool
+	agentScopes func() []AgentScopeUse
+	pressure    *HostPressure
+	press       pressureState
+	pen         penaltyState
+
 	// Holder-death detection (exitwatch.go): the watcher and the PIDs it
 	// watches (PID -> recorded start time); nil until watchExits.
 	exits       exitWatcher
@@ -250,6 +257,7 @@ func newCoordinator(stateFile string, o Options) *Coordinator {
 		resizeWake: make(chan struct{}, 1),
 	}
 	c.setProperty, c.sliceSet, c.sliceFailed = o.SetProperty, map[string]string{}, map[string]float64{}
+	c.freeze, c.agentScopes = o.Freeze, o.AgentScopes
 	if c.resize == nil {
 		c.resize = func(string, float64) bool { return false } // no scope can be resized
 	}
@@ -413,6 +421,7 @@ func (c *Coordinator) Prime(s Sample) {
 	c.vms = s.VMs
 	c.available = ptr(s.Available)
 	c.cpuPSI = s.CPUPSI
+	c.pressure = s.Pressure
 	c.busy = s.Busy
 }
 
@@ -655,6 +664,7 @@ func (c *Coordinator) appendHistory(e map[string]any) {
 func (c *Coordinator) logEnd(x *Lease, held bool, extra map[string]any) map[string]any {
 	now := c.now()
 	var rec, ended map[string]any
+	c.thaw(x, "")
 	if held {
 		c.closeExclusive(x, c.exclusiveResources(x), now)
 		granted := now

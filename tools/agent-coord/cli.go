@@ -226,11 +226,14 @@ MESSAGES
 
   agent-coord status [--json]              Leases, line (with expected starts),
                                            warnings, free capacity, active
-                                           projects and their shares; --json adds
-                                           each lease's predicted end.
+                                           projects and their shares, host
+                                           pressure (PSI, Linux) and agents'
+                                           penalty tiers; --json adds each
+                                           lease's predicted end.
   agent-coord history [--since D] [--json] Lease events (requested, waiting,
-                                           started, resized, ended, cancelled)
-                                           with wait/run times and measured peaks
+                                           started, resized, frozen, thawed,
+                                           ended, cancelled, penalty) with
+                                           wait/run times and measured peaks
                                            (memory, cores); default last 24h.
   agent-coord history --peaks [PREFIX] [--last N] [--since D] [--json]
       Per label starting with PREFIX: measured memory and CPU peaks of its
@@ -239,7 +242,8 @@ MESSAGES
       after a memory kill; x (1 + 1/n) with under 5 runs).
   agent-coord alerts [--since D] [--json]  Alerts raised and cleared (default last
                                            24h): idle-with-queue, long-wait,
-                                           failing-unattended, stalled-lease.
+                                           failing-unattended, stalled-lease,
+                                           disk-low, pressure.
   agent-coord report [--days N] [--by label|as|repo] [--top N] [--json]
       Per label (or agent, or repo) over the last N (30) days: jobs, queue
       wait, run time, reserved vs used cores and memory, OOM kills and crash
@@ -1439,6 +1443,7 @@ func cmdStatus(a *Args) error {
 			humanV(m["used"]), human(fv(capacity["mem"])-fv(free["mem"])), humanV(m["growth"]),
 			humanV(m["free"]), humanV(m["margin"]), gv(m["overcommit"]))
 	}
+	printPressure(s)
 	type row struct {
 		state string
 		x     map[string]any
@@ -1548,6 +1553,10 @@ func cmdStatus(a *Args) error {
 		}
 		if truthy(x["project"]) {
 			flag += " [project " + str(x["project"]) + "]"
+		}
+		if has(x, "frozen") {
+			flag += fmt.Sprintf(" PAUSED for %s pressure %.0f min", pressureName(str(x["frozen_for"])),
+				(now-fv(x["frozen"]))/60)
 		}
 		tracking := ""
 		if has(x, "missing_since") {
@@ -1753,6 +1762,15 @@ func cmdHistory(a *Args) error {
 		if e["event"] == "command-memory-limit" {
 			out("%s %s %s: %s %s", stamp, str(e["event"]), str(e["agent"]), str(e["scope"]),
 				rssOverLimit(fv(e["mem_peak"]), fv(e["mem_limit"])))
+			continue
+		}
+		if e["event"] == "penalty" {
+			line := fmt.Sprintf("%s penalty %s %s: P%s, level %s", stamp, str(e["action"]), str(e["agent"]),
+				gv(e["tier"]), gv(e["level"]))
+			if has(e, "until") {
+				line += fmt.Sprintf(" until %s (%s)", localTime(fv(e["until"]), "15:04"), str(e["resource"]))
+			}
+			out("%s", line)
 			continue
 		}
 		flag := ""

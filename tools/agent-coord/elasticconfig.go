@@ -47,6 +47,10 @@ type ElasticConfig struct {
 	// (fair-share factor, fairshare.go).
 	UsageHalfLife float64
 
+	// Host pressure (pressure.go) and agents' penalty tiers (penalty.go).
+	Pressure PressureConfig
+	Penalty  PenaltyConfig
+
 	Projects map[string]float64 // [projects.NAME] weight
 	Ports    PortConfig         // [ports] (ports.go); zero: the defaults
 
@@ -72,7 +76,8 @@ func DefaultElasticConfig() *ElasticConfig {
 	return &ElasticConfig{DefaultWeight: 1, ResizeInterval: 60, IdleFraction: 0.5, IdleAfter: 120,
 		IdleTargetUse: 0.7, GrowDemand: 0.75, GrowMargin: 1, LeaseCPUWeight: 20,
 		Projects: map[string]float64{}, LockDelay: DefaultLockDelay, Resources: map[string]*ResourceConfig{},
-		ReservationDepth: 1, BackfillWindow: 86400, UsageHalfLife: 7200}
+		ReservationDepth: 1, BackfillWindow: 86400, UsageHalfLife: 7200,
+		Pressure: DefaultPressureConfig(), Penalty: DefaultPenaltyConfig()}
 }
 
 // configSetting is one setting's allowed range (low exclusive when openLow).

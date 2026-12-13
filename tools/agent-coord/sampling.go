@@ -470,6 +470,7 @@ func (c *Coordinator) Tick() {
 		}
 	}
 	c.FinishJobs()
+	penalized := c.samplePenalties(now)
 	if c.jobTelemetry {
 		c.sampleTelemetry(now, every)
 		c.sampleGPU(now)
@@ -489,11 +490,15 @@ func (c *Coordinator) Tick() {
 	c.vms = sample.VMs
 	c.available = ptr(sample.Available)
 	c.cpuPSI = sample.CPUPSI
+	c.pressure = sample.Pressure
 	// Smoothed over ~10 s: a moment's burst shouldn't hold the line.
 	c.busy += BusySmoothing * (sample.Busy - c.busy)
 	c.reloadConfig()
 	c.syncSlices()
-	changed := c.prune()
+	changed := c.prune() || penalized
+	if c.relievePressure() {
+		changed = true
+	}
 	if sampleExclusive {
 		c.exclusiveSampleAt = stamp
 		if c.monitorExclusive(c.now(), gpu) {

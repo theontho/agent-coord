@@ -970,6 +970,8 @@ func (c *Coordinator) opStatus(_ map[string]any, _ string) reply {
 		"config_errors":  orEmpty(c.config.Errors),
 		"alerts":         append([]*Alert{}, c.State.Alerts...),
 		"ports":          append([]*PortBlock{}, c.State.Ports...),
+		"pressure":       c.pressureStatus(),
+		"penalties":      c.penaltyStatus(),
 	}
 }
 

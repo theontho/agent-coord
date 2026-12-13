@@ -126,6 +126,12 @@ type Options struct {
 	// ResizeAsync the calls run on their own goroutine.
 	SetProperty func(unit, assignment string) bool
 
+	// Freeze freezes (or thaws) a user unit for pressure (Linux; nil: only
+	// unscoped jobs can be paused, by signal). AgentScopes measures the
+	// agent CLI scopes for penalties (Linux; nil: no penalties).
+	Freeze      func(unit string, freeze bool) bool
+	AgentScopes func() []AgentScopeUse
+
 	MeasuredMem   *bool
 	LearnedCPU    *bool
 	CPUOvercommit *float64

@@ -13,7 +13,10 @@
 #     the job's COMPUTE_LEASE_FILE both change to 1 core,
 #   - history records a `resized` event,
 #   - the scope sits in leases.slice/leases-PROJECT.slice with memory.oom.group
-#     1 and memory.high at 90% of --mem.
+#     1 and memory.high at 90% of --mem,
+#   - sustained memory pressure (fake PSI files) freezes the scope
+#     (FreezerState frozen, cgroup.events frozen 1, a `frozen` event), and
+#     calm thaws it again.
 #
 # Needs a systemd user session (systemctl --user works, XDG_RUNTIME_DIR/bus
 # exists), go, jq and at least 3 CPUs (so the lease starts above its MIN).
@@ -38,13 +41,28 @@ export AGENT_COORD_STATE_DIR=$work/state
 export AGENT_COORD_RUNTIME_DIR=$work/run
 export AGENT_COORD_CONFIG=$work/config.toml
 export AGENT_COORD_AS=e2e
-mkdir -p "$AGENT_COORD_STATE_DIR" "$AGENT_COORD_RUNTIME_DIR"
+export AGENT_COORD_PRESSURE_DIR=$work/pressure
+mkdir -p "$AGENT_COORD_STATE_DIR" "$AGENT_COORD_RUNTIME_DIR" "$AGENT_COORD_PRESSURE_DIR"
 # Short idle shrink: an idle lease is offered down after 5 s idle (once its
-# 60 s warmup is over), at most every 5 s.
+# 60 s warmup is over), at most every 5 s. Pressure pauses after 2 s.
 cat >"$AGENT_COORD_CONFIG" <<'EOF'
 idle_after = 5
 resize_interval = 5
+pressure_freeze_after = 2
+pressure_thaw_after = 2
 EOF
+# psi PERCENT: fake host pressure files, memory some and full at PERCENT.
+psi() {
+  local r v
+  for r in memory io; do
+    v=0.00
+    [[ $r == memory ]] && v=$1
+    printf 'some avg10=%s avg60=0.00 avg300=0.00 total=0\nfull avg10=%s avg60=0.00 avg300=0.00 total=0\n' \
+      "$v" "$v" >"$AGENT_COORD_PRESSURE_DIR/$r.tmp"
+    mv "$AGENT_COORD_PRESSURE_DIR/$r.tmp" "$AGENT_COORD_PRESSURE_DIR/$r"
+  done
+}
+psi 0.00
 
 server_pid='' job_pid='' scope='' sleeper=''
 cleanup() {
@@ -175,4 +193,20 @@ log "scope CPUQuota is now 1 core; lease file says 1"
 "$bin" history --json >"$work/history.out"
 grep -q '"resized"' "$work/history.out" || die "history shows no resized event"
 grep '"resized"' "$work/history.out" | head -n3 >&2
+
+log "sustained memory pressure (fake full avg10 50%): the lease is paused"
+psi 50.00
+freezer() { systemctl --user show -p FreezerState --value "$scope" 2>/dev/null; }
+frozen() { [[ $(freezer) == frozen && $(lease_json | jq -r '.frozen_for // empty') == mem ]]; }
+wait_for 30 "the pressure freeze" frozen
+grep -qx 'frozen 1' "$dir/cgroup.events" || die "cgroup.events does not say frozen 1"
+log "scope $scope frozen ($(lease_json | jq -r .frozen_how))"
+psi 0.00
+thawed() { [[ $(freezer) == running && -z $(lease_json | jq -r '.frozen // empty') ]]; }
+wait_for 30 "the thaw" thawed
+grep -qx 'frozen 0' "$dir/cgroup.events" || die "cgroup.events does not say frozen 0"
+"$bin" history --json >"$work/history.out"
+grep -q '"frozen"' "$work/history.out" || die "history shows no frozen event"
+grep -q '"thawed"' "$work/history.out" || die "history shows no thawed event"
+log "pressure fell: scope thawed"
 log "PASS"

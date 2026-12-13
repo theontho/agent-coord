@@ -669,6 +669,9 @@ func (c *Coordinator) why(req *Lease) (string, string) {
 	if tooBig := c.tooBig(req); tooBig != "" {
 		return "too-big", tooBig
 	}
+	if kind, reason := c.pressureHold(req); kind != "" {
+		return kind, reason
+	}
 	cores, mem := c.capacity()
 	borrow := map[string]bool{}
 	if small {
