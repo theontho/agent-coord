@@ -156,8 +156,11 @@ QUOTA
                 measures how far the disk's free space drops while the lease
                 runs and learns it per label.
   --lock NAME   Hold named resource NAME (windows-vm, gpu, nas-io, ...) for
-                the lease; waits while anyone else holds it. Repeatable. CMD
-                sees AGENT_COORD_LOCK_GEN=gpu:42,vm:7, each lock's generation.
+                the lease; waits while anyone else holds it, or, for a counted
+                resource ([resources.NAME] count = N), while all N slots are
+                taken. Repeatable. CMD sees AGENT_COORD_LOCK_GEN=gpu:42,vm:7,
+                each lock's generation. A label starting with one of a
+                resource's labels = [...] takes a slot without --lock.
 
 RESOURCES
   agent-coord phase [ID] (--exclusive-lock NAME | --release NAME)
@@ -168,13 +171,17 @@ RESOURCES
       D passes. Fails if someone else holds it. Prints the lock's generation
       (fencing token): every grant of NAME gets a higher one, never reused.
       After an unclean loss (holder died, TTL lapsed, forced) NAME cools for
-      lock_delay seconds (default 15) before anyone may take it.
+      lock_delay seconds (default 15) before anyone may take it. For a
+      counted resource ([resources.NAME] count = N) it takes one of N slots
+      (each slot cools on its own); locking again with another --pid takes
+      another slot, so a launcher can hold one per agent session.
   agent-coord lock NAME --extend --ttl D [--gen N]
       Push your lock's expiry to D from now, keeping its generation.
   agent-coord unlock NAME [--gen N] [--force]
       --gen N frees NAME only if it is still generation N (also with
       --force): a lock you lost (TTL, crash, force) is never your successor's
-      to free. Forcing another agent's lock tells it, and NAME cools.
+      to free. Forcing another agent's lock tells it, and NAME cools. On a
+      counted resource --gen N picks the slot; without it, your only one.
   agent-coord ports [--count N] [--json]
       Print the first port of this worktree's (agent's) block of N (default
       20) ports from the pool ([ports] range = "20000-29999", block = 20 in
@@ -1368,10 +1375,27 @@ func cmdLock(a *Args) error {
 	if a.JSON {
 		data, _ := marshal(r)
 		out("%s", strings.TrimSpace(string(data)))
+	} else if truthy(r["gen"]) && truthy(r["count"]) {
+		out("%s generation %s (%s of %s slots held)", a.Name, gv(r["gen"]), gv(r["held"]), gv(r["count"]))
 	} else if truthy(r["gen"]) {
 		out("%s generation %s", a.Name, gv(r["gen"]))
 	}
 	return nil
+}
+
+// lockLine is status's line for a plain lock (or one slot of a counted
+// resource).
+func lockLine(name string, lock map[string]any, now float64) {
+	since := (now - numOr(lock, "since", 0)) / 60
+	until := ""
+	if truthy(lock["expires"]) {
+		until = fmt.Sprintf(", expires in %.0f min", (fv(lock["expires"])-now)/60)
+	}
+	gen := ""
+	if truthy(lock["gen"]) {
+		gen = "#" + gv(lock["gen"])
+	}
+	out("  lock   %-22s %5.0f min  %s: %s%s", name+gen, since, str(lock["agent"]), str(lock["reason"]), until)
 }
 
 // warnReply shows a reply's warning, if any, on stderr.
@@ -1580,18 +1604,26 @@ func cmdStatus(a *Args) error {
 			gv(s["unleased_cores"]))
 	}
 	if locks, ok := s["locks"].(map[string]any); ok {
+		slots, _ := s["lock_slots"].(map[string]any)
 		for _, name := range sortedKeys(locks) {
-			lock, _ := locks[name].(map[string]any)
-			since := (now - numOr(lock, "since", 0)) / 60
-			until := ""
-			if truthy(lock["expires"]) {
-				until = fmt.Sprintf(", expires in %.0f min", (fv(lock["expires"])-now)/60)
+			list := []any{locks[name]}
+			if more, ok := slots[name].([]any); ok {
+				list = append(list, more...)
 			}
-			gen := ""
-			if truthy(lock["gen"]) {
-				gen = "#" + gv(lock["gen"])
+			for _, item := range list {
+				lock, _ := item.(map[string]any)
+				lockLine(name, lock, now)
 			}
-			out("  lock   %-22s %5.0f min  %s: %s%s", name+gen, since, str(lock["agent"]), str(lock["reason"]), until)
+		}
+	}
+	if resources, ok := s["resources"].(map[string]any); ok {
+		for _, name := range sortedKeys(resources) {
+			r, _ := resources[name].(map[string]any)
+			line := fmt.Sprintf("  slots  %-22s %s/%s held", name, gv(r["held"]), gv(r["count"]))
+			if truthy(r["cooling"]) {
+				line += fmt.Sprintf(", %s cooling", gv(r["cooling"]))
+			}
+			out("%s", line)
 		}
 	}
 	if cooling, ok := s["cooling"].(map[string]any); ok {

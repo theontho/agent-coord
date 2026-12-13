@@ -163,7 +163,7 @@ func (c *Coordinator) opAcquire(req map[string]any, agent string) reply {
 	lease := &Lease{
 		ID: fmt.Sprintf("L%d", c.State.Next), Agent: agent, PID: int(mustFloat(req, "pid")),
 		Cores: cores, Mem: int64(mem), Label: label, Exclusive: truthy(req["exclusive"]),
-		Asked: now, Cwd: getStr(req, "cwd", ""), Locks: dedupe(append(strList(req["locks"]), scoped...)),
+		Asked: now, Cwd: getStr(req, "cwd", ""), Locks: c.requestLocks(req, scoped, label),
 		Expect: estimate, ExpectSource: source, Disk: disk,
 	}
 	lease.PIDStart = c.pidStart(lease.PID)
@@ -528,7 +528,7 @@ func (c *Coordinator) opPhase(req map[string]any, agent string) reply {
 	if contains(lease.ExclusiveLocks, name) {
 		return errorReply("%s is already exclusive for the entire lease", name)
 	}
-	if busy := c.lockBusy(name, lease.ID); busy != "" {
+	if busy := c.lockShort(name, lease.ID, c.lockCount(name)); busy != "" {
 		return errorReply("%s", busy)
 	}
 	hadLock := contains(lease.Locks, name)
@@ -589,7 +589,7 @@ func (c *Coordinator) opRelease(req map[string]any, agent string) reply {
 		extra["why"] = "released by " + agent
 		if c.heldLease(id) != nil {
 			for _, name := range target.Locks {
-				c.cool(name, "force-released")
+				c.coolSlots(target, name, "force-released")
 			}
 		}
 		c.post(agent, target.Agent, fmt.Sprintf("I force-released your lease %s (%s).", id, target.Label))
@@ -654,7 +654,7 @@ func (c *Coordinator) opCheck(req map[string]any, agent string) reply {
 		defMem = float64(IODefaultMem)
 	}
 	probe := &Lease{Cores: getFloat(req, "cores", 1), IO: io, Mem: int64(getFloat(req, "mem", defMem)),
-		Exclusive: truthy(req["exclusive"]), Locks: dedupe(append(strList(req["locks"]), scoped...)),
+		Exclusive: truthy(req["exclusive"]), Locks: c.requestLocks(req, scoped, label),
 		ExclusiveLocks: scoped, Disk: sizeMap(req["disk"]), Expect: seconds, ExpectSource: source,
 		Agent: agent, Label: label}
 	if truthy(req["headroom"]) {
@@ -744,6 +744,9 @@ func (c *Coordinator) opLock(req map[string]any, agent string) reply {
 	if truthy(req["extend"]) {
 		return c.extendLock(req, agent, name)
 	}
+	if c.lockCount(name) > 1 {
+		return c.lockSlot(req, agent, name)
+	}
 	lock, held := c.State.Locks[name]
 	if held && lock.Agent != agent {
 		return errorReply("%s is held by %s", name, c.lockOwner(name, ""))
@@ -770,6 +773,9 @@ func (c *Coordinator) opLock(req map[string]any, agent string) reply {
 func (c *Coordinator) opUnlock(req map[string]any, agent string) reply {
 	name := getStr(req, "name", "")
 	gen, hasGen := reqGen(req)
+	if len(c.State.LockSlots[name]) > 0 || c.lockCount(name) > 1 {
+		return c.unlockSlot(req, agent, name, gen, hasGen)
+	}
 	lock, ok := c.State.Locks[name]
 	if !ok {
 		return errorReply("%s isn't locked", name)
@@ -931,6 +937,8 @@ func (c *Coordinator) opStatus(_ map[string]any, _ string) reply {
 		"vms":            c.vmsUnleased(),
 		"load":           load,
 		"locks":          c.State.Locks,
+		"lock_slots":     c.State.LockSlots,
+		"resources":      c.resourceStatus(),
 		"cooling":        c.activeCooling(),
 		"watchers":       c.State.Watchers,
 		"disks":          disks,

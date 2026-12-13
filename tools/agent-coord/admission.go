@@ -655,7 +655,7 @@ func (c *Coordinator) why(req *Lease) (string, string) {
 		return "exclusive", fmt.Sprintf("%d other lease(s) must end first", len(leases))
 	}
 	for _, name := range req.Locks {
-		if busy := c.lockBusy(name, req.ID); busy != "" {
+		if busy := c.lockShort(name, req.ID, c.unitsOf(req, name)); busy != "" {
 			return "lock:" + name, busy
 		}
 	}

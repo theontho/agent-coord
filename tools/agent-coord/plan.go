@@ -69,7 +69,7 @@ type planner struct {
 	locks            map[string]int
 	disk             map[string]int64
 	headrooms        map[float64]int
-	lockedForever    map[string]bool // named locks with no expiry, outside any lease
+	lockedForever    map[string]int // slots of plain locks with no expiry, outside any lease
 	jobs             endHeap
 	lastSource       string
 	window           float64
@@ -83,7 +83,7 @@ func (c *Coordinator) newPlanner() *planner {
 	p := &planner{c: c, now: now, at: now, cores: cores, mem: mem,
 		outsideCores: c.unleased() + c.vmCores(), outsideMem: c.vmMem(),
 		locks: map[string]int{}, disk: map[string]int64{}, headrooms: map[float64]int{},
-		lockedForever: map[string]bool{}, lastSource: "now", window: c.planWindow(),
+		lockedForever: map[string]int{}, lastSource: "now", window: c.planWindow(),
 		diskFreeByMount: map[string]int64{}, diskFreeMeasured: map[string]bool{}}
 	for _, x := range c.State.Leases {
 		end := c.bucket(c.holderEnd(x, now))
@@ -92,21 +92,29 @@ func (c *Coordinator) newPlanner() *planner {
 			source = "corrected"
 		}
 		p.add(&planJob{end: end, cores: c.cpuClaim(x), mem: c.memClaim(x), headroom: x.Headroom,
-			exclusive: x.Exclusive, lease: true, locks: x.Locks, disk: x.Disk, source: source})
+			exclusive: x.Exclusive, lease: true, locks: c.slotNames(x), disk: x.Disk, source: source})
 	}
-	for _, name := range sortedKeys(c.State.Cooling) {
-		// A lock cooling after an unclean loss frees when its delay ends.
-		if cool := c.State.Cooling[name]; cool != nil && cool.Until > now {
+	cooling := map[string]bool{}
+	for name := range c.State.Cooling {
+		cooling[name] = true
+	}
+	for name := range c.State.SlotCooling {
+		cooling[name] = true
+	}
+	for _, name := range sortedKeys(cooling) {
+		// A lock (slot) cooling after an unclean loss frees when its delay ends.
+		for _, cool := range c.coolings(name) {
 			p.add(&planJob{end: cool.Until, locks: []string{name}, source: "lock-cooling"})
 		}
 	}
-	for _, name := range sortedKeys(c.State.Locks) {
-		lock := c.State.Locks[name]
-		if lock.Expires == nil {
-			p.lockedForever[name] = true
-			continue
+	for _, name := range c.plainLockNames() {
+		for _, lock := range c.plainLocks(name) {
+			if lock.Expires == nil {
+				p.lockedForever[name]++
+				continue
+			}
+			p.add(&planJob{end: math.Max(*lock.Expires, now), locks: []string{name}, source: "lock-expiry"})
 		}
-		p.add(&planJob{end: math.Max(*lock.Expires, now), locks: []string{name}, source: "lock-expiry"})
 	}
 	return p
 }
@@ -203,7 +211,11 @@ func (p *planner) fits(req *Lease, empty bool) bool {
 		}
 	}
 	for _, name := range req.Locks {
-		if p.lockedForever[name] || (!empty && p.locks[name] > 0) {
+		used := p.lockedForever[name]
+		if !empty {
+			used += p.locks[name]
+		}
+		if used+c.unitsOf(req, name) > c.lockCount(name) {
 			return false
 		}
 	}
@@ -258,7 +270,7 @@ func (p *planner) place(req *Lease, pinned *float64) Planned {
 	start = p.at
 	expect := expectOf(req)
 	p.add(&planJob{end: p.c.bucket(start + expect), cores: p.c.cpuNeed(req), mem: p.c.memClaim(req), headroom: req.Headroom,
-		exclusive: req.Exclusive, lease: true, locks: req.Locks, disk: req.Disk, source: req.ExpectSource})
+		exclusive: req.Exclusive, lease: true, locks: p.c.slotNames(req), disk: req.Disk, source: req.ExpectSource})
 	return Planned{Start: start, Known: true, Source: source}
 }
 
