@@ -1,8 +1,7 @@
 name: pr-coordinator
 
-# pr-coord's Go tests on Linux and macOS (the controller platforms), vet and
-# build for Windows (release binary; Windows hosts are remote workers), and,
-# while the Python reference exists, the same CLI tests against it.
+# pr-coord's Go tests on Linux and macOS (the controller platforms), and vet
+# and build for Windows (release binary; Windows hosts are remote workers).
 
 on:
   push:
@@ -63,26 +62,3 @@ jobs:
         run: go vet ./...
       - name: go build
         run: go build -o pr-coord.exe .
-
-  python-reference:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: tools/pr-coordinator/go.mod
-          cache-dependency-path: tools/pr-coordinator/go.sum
-      - name: Python unit tests
-        run: python -m unittest discover -q
-      - name: Go CLI tests against the Python reference
-        env:
-          PR_COORD_IMPL: python
-        run: go test -count=1 ./...

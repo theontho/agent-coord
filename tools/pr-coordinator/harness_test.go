@@ -4,13 +4,12 @@ package main
 //
 // Fixture tests run the program as a subprocess against an isolated config,
 // data directory, local Git repositories and a fake `gh` on PATH; nothing
-// contacts GitHub. PR_COORD_IMPL selects the implementation under test:
-// "go" (default; built once per test binary) or "python" (the reference
-// tools/pr-coordinator/pr-coord, while it exists). Running the Fixture tests
-// against both is the parity check. With PR_COORD_TRANSCRIPT=DIR, every
-// command's argv, status and output are appended to DIR/TEST.txt with the
-// temporary root, times and random IDs normalized, so scripts/parity.sh can
-// diff the two implementations' transcripts.
+// contacts GitHub. The binary is built once per test binary.
+//
+// During the port from Python, PR_COORD_IMPL=python ran these same tests
+// against the Python reference (tools/pr-coordinator/pr-coord, removed after
+// parity; see this directory's history) and PR_COORD_TRANSCRIPT=DIR wrote
+// normalized per-command transcripts that parity.sh diffed between the two.
 
 import (
 	"bytes"
@@ -41,9 +40,6 @@ func toolDir() string {
 
 // implArgv returns the argv prefix for the implementation under test.
 func implArgv(t testing.TB) []string {
-	if os.Getenv("PR_COORD_IMPL") == "python" {
-		return []string{"python3", filepath.Join(toolDir(), "pr-coord")}
-	}
 	buildOnce.Do(func() {
 		dir, err := os.MkdirTemp("", "pr-coord-bin-")
 		if err != nil {

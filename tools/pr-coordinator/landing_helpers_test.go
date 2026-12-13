@@ -16,12 +16,10 @@ import (
 
 var landingStubRe = regexp.MustCompile(`not ported: (\w+)|pr-coord: ([\w-]+) is not available in this build`)
 
-func landingIsGo() bool { return os.Getenv("PR_COORD_IMPL") != "python" }
-
 // landingSkipIfStub skips a Go run whose output shows a cross-group stub.
 func landingSkipIfStub(t *testing.T, text string) {
 	t.Helper()
-	if m := landingStubRe.FindStringSubmatch(text); m != nil && landingIsGo() {
+	if m := landingStubRe.FindStringSubmatch(text); m != nil {
 		if m[1] == "" {
 			t.Skipf("needs the %s command (another group's module)", m[2])
 		}

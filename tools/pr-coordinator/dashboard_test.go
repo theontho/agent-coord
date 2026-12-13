@@ -404,23 +404,6 @@ func TestDashboardServesPagesFromSnapshots(t *testing.T) {
 		r.record(c, "PUT", "/")
 	}
 
-	// Pages match the Python reference served from the same snapshots.
-	if os.Getenv("PR_COORD_IMPL") != "python" {
-		if _, err := os.Stat(filepath.Join(toolDir(), "pr-coord")); err == nil {
-			if _, err := exec.LookPath("python3"); err == nil {
-				reference := agentsStartDashboard(c, []string{"python3", filepath.Join(toolDir(), "pr-coord")})
-				for _, path := range []string{"/", "/state.json", "/missing"} {
-					got := server.do(t, "GET", path, "", -1)
-					want := reference.do(t, "GET", path, "", -1)
-					got.body, want.body = agentsNormalizePage(got.body), agentsNormalizePage(want.body)
-					if got != want {
-						agentsDiff(t, path, want.body, got.body)
-					}
-				}
-			}
-		}
-	}
-
 	m := agentsTokenRe.FindStringSubmatch(page.body)
 	if m == nil {
 		t.Fatal("no answer token in the page")
