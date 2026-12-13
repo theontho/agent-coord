@@ -98,13 +98,15 @@ func eachHistory(since float64, path string, fn func(map[string]any)) {
 }
 
 // peaks: per label starting with prefix, the measured peaks of its last runs
-// (ended leases with a memory sample, newest last), and --mem suggested as
-// the largest of those memory peaks plus PeakSizingMargin.
+// (ended leases with a memory sample, newest last), and the sizes the
+// learned estimators (sizing.go) suggest from them: --mem from successful
+// runs' peaks and memory-kill bumps, --cores from the learned CPU claim
+// (5 runs), --disk per mount from measured disk growth.
 func peaks(events []map[string]any, prefix string, last int) map[string]map[string]any {
 	runs := map[string][]map[string]any{}
 	for _, e := range events {
-		if e["event"] == "ended" && has(e, "mem_peak") && !truthy(e["reserve"]) &&
-			strings.HasPrefix(str(e["label"]), prefix) {
+		if e["event"] == "ended" && (has(e, "mem_peak") || has(e, "disk_peak") || truthy(e["oom_kill"]) || e["why"] == "memory-cap") &&
+			!truthy(e["reserve"]) && strings.HasPrefix(str(e["label"]), prefix) {
 			label := str(e["label"])
 			runs[label] = append(runs[label], e)
 		}
@@ -116,36 +118,89 @@ func peaks(events []map[string]any, prefix string, last int) map[string]map[stri
 			continue
 		}
 		var mem, cores, scope []float64
-		ok := 0
+		var memSamples, cpuSamples []sizeSample
+		diskSamples := map[string][]sizeSample{}
+		ok, bumps := 0, 0
 		for _, e := range ended {
-			mem = append(mem, numOr(e, "mem_peak", 0))
+			if has(e, "mem_peak") {
+				mem = append(mem, numOr(e, "mem_peak", 0))
+			}
 			if f, has := num(e["cores_peak"]); has {
 				cores = append(cores, f)
 			}
 			if f, has := num(e["mem_peak_scope"]); has {
 				scope = append(scope, f)
 			}
-			if f, has := num(e["code"]); has && f == 0 {
-				ok++
+			if sample, has := endedMemSample(e); has {
+				memSamples = append(memSamples, sample)
+				if sample.Bump {
+					bumps++
+				}
+			}
+			if !endedOK(e) {
+				continue
+			}
+			ok++
+			if sample, has := endedCPUSample(e); has {
+				cpuSamples = append(cpuSamples, sample)
+			}
+			for mount, sample := range endedDiskSamples(e) {
+				diskSamples[mount] = append(diskSamples[mount], sample)
 			}
 		}
 		lastRun := ended[len(ended)-1]
 		row := map[string]any{
-			"runs": len(ended), "ok": ok,
-			"mem_peak_max": maxOf(mem), "mem_peak_last": mem[len(mem)-1],
+			"runs": len(ended), "ok": ok, "mem_samples": len(memSamples), "oom_bumps": bumps,
 			"mem_asked_last": lastRun["mem"],
-			"suggest_mem":    math.Ceil(maxOf(mem) * (1 + PeakSizingMargin)),
 			"last_time":      lastRun["time"],
+		}
+		if len(mem) > 0 {
+			row["mem_peak_max"], row["mem_peak_last"] = maxOf(mem), mem[len(mem)-1]
+		}
+		if est, ok := estimateSize(memSamples, PeakSizingMargin); ok {
+			row["suggest_mem"], row["confidence_factor"] = est.Value, round(est.Factor, 3)
 		}
 		if len(cores) > 0 {
 			row["cores_peak_max"] = maxOf(cores)
 		}
+		if claim, ok := cpuEstimate(cpuSamples, CPULearnRuns); ok {
+			row["suggest_cores"] = math.Ceil(claim*2) / 2
+		}
 		if len(scope) > 0 {
 			row["mem_peak_scope_max"] = maxOf(scope)
+		}
+		if len(diskSamples) > 0 {
+			disk := map[string]any{}
+			for mount, samples := range diskSamples {
+				if est, ok := estimateSize(samples, PeakSizingMargin); ok {
+					disk[mount] = est.Value
+				}
+			}
+			row["suggest_disk"] = disk
 		}
 		out[label] = row
 	}
 	return out
+}
+
+// recordMemSample is the memory sample a job record teaches (as
+// endedMemSample for history events): its sampled peak after a successful
+// run, a bump after a memory kill.
+func recordMemSample(r map[string]any) (sizeSample, bool) {
+	if truthy(r["rs"]) || truthy(r["hold"]) {
+		return sizeSample{}, false
+	}
+	at := numOr(r, "t", 0)
+	mu := numOr(r, "mu", 0)
+	x, hasX := num(r["x"])
+	sigkill := numOr(r, "sg", 0) == 9 || (hasX && x == 137)
+	if size, killed := memoryKill(str(r["why"]), numOr(r, "ok", 0), sigkill, mu, numOr(r, "m", 0)); killed {
+		return sizeSample{V: oomBump(size), T: at, Bump: true}, true
+	}
+	if hasX && x == 0 && !truthy(r["why"]) && has(r, "mu") {
+		return sizeSample{V: mu, T: at}, true
+	}
+	return sizeSample{}, false
 }
 
 func maxOf(values []float64) float64 {
@@ -488,20 +543,27 @@ func summarizeJobs(records []map[string]any, by string) []map[string]any {
 			// A job at its cap may want more, but its runs cannot show it.
 			row["suggest_cores"] = math.Min(cores, maxOf(okCaps))
 		}
-		var okMem []float64
+		// --mem from the learned estimator (sizing.go): successful runs'
+		// peaks and memory-kill bumps, oldest first.
+		var memSamples []sizeSample
+		var unusedByteSeconds, reservedByteSeconds float64
 		for _, r := range rs {
-			if x, ok := num(r["x"]); ok && x == 0 && has(r, "mu") && !truthy(r["rs"]) {
-				okMem = append(okMem, numOr(r, "mu", 0))
+			if sample, ok := recordMemSample(r); ok {
+				memSamples = append(memSamples, sample)
+			}
+			if mu, ok := num(r["mu"]); ok && !truthy(r["rs"]) {
+				size, run := numOr(r, "m", 0), numOr(r, "r", 0)
+				reservedByteSeconds += size * run
+				unusedByteSeconds += math.Max(0, size-mu) * run
 			}
 		}
-		if len(okMem) >= 3 {
-			mem := math.Max(quantile(okMem, 0.95)*1.25, maxOf(okMem)*(1+PeakSizingMargin))
-			if killed > 0 {
-				// Something was killed at its cap: never suggest less than the
-				// largest request plus a quarter.
-				mem = math.Max(mem, maxOf(reqMem)*1.25)
-			}
-			row["suggest_mem"] = int64(roundUp(mem, float64(512*MiB)))
+		if est, ok := estimateSize(memSamples, PeakSizingMargin); ok {
+			row["suggest_mem"] = int64(est.Value)
+		}
+		// Memory reserved but never used: (requested - sampled peak) x run time.
+		if reservedByteSeconds > 0 {
+			row["mem_unused_gib_h"] = round(unusedByteSeconds/float64(GiB)/3600, 2)
+			row["mem_unused_frac"] = round(unusedByteSeconds/reservedByteSeconds, 2)
 		}
 		rows = append(rows, row)
 	}

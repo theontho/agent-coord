@@ -25,7 +25,10 @@ import (
 // bounded however long the service runs, and outlives rotated history files.
 
 const (
-	learnedVersion = 1
+	// Version 2 keeps each memory, CPU and disk sample with its time and
+	// whether it is a memory-kill bump or a capped CPU run (sizing.go).
+	// Version 1 files (bare peaks and cores) are read and converted.
+	learnedVersion = 2
 	// LearnedSaveEvery bounds how often the ~1 MB summary is rewritten. A
 	// crash before a save loses nothing: the summary is then behind the
 	// history, and startup rebuilds it (well under a second). Shutdown saves.
@@ -40,14 +43,17 @@ type learnedOnDisk struct {
 }
 
 type learnedKey struct {
-	Agent string    `json:"agent,omitempty"`
-	Any   bool      `json:"any,omitempty"`
-	Label string    `json:"label"`
-	Repo  string    `json:"project,omitempty"`
-	Last  float64   `json:"last"`
-	Runs  []float64 `json:"runs,omitempty"`
-	Peaks []int64   `json:"peaks,omitempty"`
-	Cores []float64 `json:"cores,omitempty"`
+	Agent string                  `json:"agent,omitempty"`
+	Any   bool                    `json:"any,omitempty"`
+	Label string                  `json:"label"`
+	Repo  string                  `json:"project,omitempty"`
+	Last  float64                 `json:"last"`
+	Runs  []float64               `json:"runs,omitempty"`
+	Peaks []int64                 `json:"peaks,omitempty"` // version 1
+	Cores []float64               `json:"cores,omitempty"` // version 1
+	Mem   []sizeSample            `json:"mem,omitempty"`
+	CPU   []sizeSample            `json:"cpu,omitempty"`
+	Disk  map[string][]sizeSample `json:"disk,omitempty"`
 }
 
 func (c *Coordinator) learnedPath() string {
@@ -59,8 +65,9 @@ func (c *Coordinator) learnedPath() string {
 
 func (c *Coordinator) resetLearned() {
 	c.samples = map[runKey][]float64{}
-	c.peakSamples = map[runKey][]int64{}
-	c.coresSamples = map[runKey][]float64{}
+	c.peakSamples = map[runKey][]sizeSample{}
+	c.coresSamples = map[runKey][]sizeSample{}
+	c.diskSamples = map[runKey]map[string][]sizeSample{}
 	c.lastRun = map[runKey]float64{}
 	c.learnedTo = 0
 }
@@ -94,7 +101,7 @@ func (c *Coordinator) loadLearned() bool {
 		return false
 	}
 	var disk learnedOnDisk
-	if json.Unmarshal(data, &disk) != nil || disk.Version != learnedVersion {
+	if json.Unmarshal(data, &disk) != nil || (disk.Version != learnedVersion && disk.Version != 1) {
 		return false
 	}
 	if newest, ok := newestHistoryTime(c.historyFile); ok && newest > disk.Through {
@@ -106,14 +113,24 @@ func (c *Coordinator) loadLearned() bool {
 		if len(k.Runs) > 0 {
 			c.samples[key] = k.Runs
 		}
-		if len(k.Peaks) > 0 {
-			c.peakSamples[key] = k.Peaks
+		for _, p := range k.Peaks { // version 1: undated, successful runs
+			k.Mem = append(k.Mem, sizeSample{V: float64(p), T: k.Last})
 		}
-		if len(k.Cores) > 0 {
-			c.coresSamples[key] = k.Cores
+		for _, v := range k.Cores {
+			k.CPU = append(k.CPU, sizeSample{V: v, T: k.Last})
+		}
+		if len(k.Mem) > 0 {
+			c.peakSamples[key] = k.Mem
+		}
+		if len(k.CPU) > 0 {
+			c.coresSamples[key] = k.CPU
+		}
+		if len(k.Disk) > 0 {
+			c.diskSamples[key] = k.Disk
 		}
 	}
 	c.learnedTo = disk.Through
+	c.learnedDirty = c.learnedDirty || disk.Version != learnedVersion // save it converted
 	return true
 }
 
@@ -131,6 +148,7 @@ func (c *Coordinator) forgetLearned() {
 			delete(c.samples, key)
 			delete(c.peakSamples, key)
 			delete(c.coresSamples, key)
+			delete(c.diskSamples, key)
 			c.learnedDirty = true
 		}
 	}
@@ -151,7 +169,8 @@ func (c *Coordinator) saveLearned(now bool) {
 	sortRunKeys(keys)
 	for _, key := range keys {
 		disk.Keys = append(disk.Keys, learnedKey{Agent: key.Agent, Any: key.Any, Label: key.Label, Repo: key.Repo,
-			Last: c.lastRun[key], Runs: c.samples[key], Peaks: c.peakSamples[key], Cores: c.coresSamples[key]})
+			Last: c.lastRun[key], Runs: c.samples[key], Mem: c.peakSamples[key], CPU: c.coresSamples[key],
+			Disk: c.diskSamples[key]})
 	}
 	data, err := json.Marshal(disk)
 	if err != nil {

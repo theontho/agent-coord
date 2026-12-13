@@ -21,6 +21,8 @@ import (
 //   - stalled-lease: a lease's process tree used under AlertStalledCPU CPU
 //     seconds over AlertStalledAfter (not --reserve, --io or exclusive
 //     leases, which are idle by design or warned about separately).
+//   - disk-low: a mount with running --disk leases has less than DiskMargin
+//     free (sizing.go).
 
 // Alert is an active alert.
 type Alert struct {
@@ -38,6 +40,7 @@ const (
 	alertLongWait  = "long-wait"
 	alertFailing   = "failing-unattended"
 	alertStalled   = "stalled-lease"
+	alertDiskLow   = "disk-low"
 )
 
 // stallMark is a lease's tree CPU seconds when it last showed activity.
@@ -171,6 +174,8 @@ func (c *Coordinator) checkAlerts(cpu map[string]float64) bool {
 		}
 	}
 	c.stall = marks
+
+	c.diskLow(raise, still)
 
 	// failing-unattended: raised as runs end (noteEnd); cleared a day after
 	// the last failure.

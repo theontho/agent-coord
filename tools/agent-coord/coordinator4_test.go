@@ -62,10 +62,15 @@ func TestMeasuredYoungAndRampingLeasesCountInFull(t *testing.T) {
 func TestMeasuredLabelHistoryCountsGrowthToItsPeak(t *testing.T) {
 	f := newMfix(t)
 	f.ownerSnapshot(true)
-	// Each may grow to 9G x 1.15 = 10.35G: 2.35G; 21 - 7.05 - 4 - 6.2 = 3.75G,
-	// even though the leases are young.
+	// Each may grow to about 9G x 1.15 = 10.35G (rounded up to a 5% bucket):
+	// 2.35G; 21 - 7.05 - 4 - 6.2 = 3.75G, even though the leases are young.
+	ceiling, ok := f.c.labelCeiling(f.c.State.Leases[0])
+	if !ok || float64(ceiling) < 10.35*float64(GiB) || float64(ceiling) > 10.35*1.05*float64(GiB) {
+		t.Fatalf("ceiling %v %v", human(float64(ceiling)), ok)
+	}
+	grow := float64(ceiling)/float64(GiB) - 8
 	room, _, _ := f.c.memRoom(nil)
-	assertNear(t, float64(room)/float64(GiB), 21-3*2.35-4-6.2, 0.01)
+	assertNear(t, float64(room)/float64(GiB), 21-3*grow-4-6.2, 0.01)
 	assertEq(t, f.ask(3, 3*GiB, false, nil)["state"], any("granted"))
 	// A lease that goes past its label's peaks loses the history credit.
 	f.use[f.pid(0)] = 11 * GiB
@@ -186,7 +191,8 @@ func TestMeasuredEndedEventRecordsPeaksAndPeaksQuery(t *testing.T) {
 	found := peaks(readHistory(0, f.c.historyFile), "gate:", 10)
 	row := found["gate: tests"]
 	assertEq(t, row["mem_peak_max"].(float64), gib(9))
-	assertEq(t, row["suggest_mem"].(float64), math.Ceil(gib(9)*1.15))
+	inBucket(t, row["suggest_mem"].(float64), gib(9)*1.15*(1+1.0/3)) // 3 runs: x (1 + 1/3)
+	assertEq(t, row["mem_samples"].(int), 3)
 	assertEq(t, row["runs"].(int), 3)
 	assertEq(t, len(peaks(readHistory(0, f.c.historyFile), "other", 10)), 0)
 }

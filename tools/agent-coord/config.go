@@ -209,7 +209,7 @@ var (
 	OversizeFactor      = 2.0
 	OversizeMin         = 1 * GiB
 	MemHistoryRuns      = 3
-	MemHistoryKeep      = 10
+	MemHistoryKeep      = 40
 	MemGrowthFloor      = GiB // never less (unless less is left to its size)
 	MemRamp             = 10 * 60.0
 	MemRampStep         = 0.05

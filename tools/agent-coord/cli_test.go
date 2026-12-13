@@ -158,7 +158,7 @@ func TestOptionForms(t *testing.T) {
 		t.Fatalf("--peak: %v %v", a, err)
 	}
 	a, err = parseArgs([]string{"history", "--peaks"})
-	if err != nil || a.Peaks == nil || *a.Peaks != "" || a.Last != 10 {
+	if err != nil || a.Peaks == nil || *a.Peaks != "" || a.Last != MemHistoryKeep {
 		t.Fatalf("peaks: %+v %v", a, err)
 	}
 	a, err = parseArgs([]string{"history", "--peaks", "gate:", "--json"})

@@ -75,12 +75,12 @@ func (c *Coordinator) admitPass() bool {
 			changed = true
 		}
 		if !head.SizeTold && (kind == "mem" || kind == "available") && c.oversized(head) != "" {
-			peak, _ := c.labelPeak(head)
-			if size := withMargin(peak); c.fitsAt(head, size) {
+			est, _ := c.memEstimate(head)
+			if size := int64(est.Value); c.fitsAt(head, size) {
 				head.SizeTold = true
 				c.post("agent-coord", head.Agent, fmt.Sprintf(
 					"%s (%s) waits for %s of memory but would start now at --mem %s: its label peaked at %s.",
-					head.ID, head.Label, human(float64(head.Mem)), human(float64(size)), human(float64(peak))))
+					head.ID, head.Label, human(float64(head.Mem)), human(float64(size)), human(est.Peak)))
 				changed = true
 			}
 		}
@@ -199,47 +199,51 @@ func (c *Coordinator) leavesRoom(req, head *Lease, waitingFor map[string]bool) b
 	return !(head.Headroom != 0 && c.claimed()-freedCores+needCores+head.Headroom > cores+c.eps())
 }
 
-// remember adds a successful run to the learned samples.
+// remember adds a run to the learned samples: a successful one's run time
+// and peaks, or a memory-killed one's bumped memory sample (sizing.go).
 func (c *Coordinator) remember(e map[string]any) {
-	run, runOK := num(e["run"])
-	if e["event"] != "ended" || !isInt(e["code"]) || truthy(e["held"]) || truthy(e["why"]) ||
-		truthy(e["reserve"]) || !runOK || !isNumber(e["run"]) || math.IsInf(run, 0) || math.IsNaN(run) || run <= 0 {
-		return
-	}
-	if code, _ := num(e["code"]); code != 0 {
-		return
-	}
 	label, _ := e["label"].(string)
 	agent, _ := e["agent"].(string)
 	at := numOr(e, "time", 0)
+	if sample, ok := endedMemSample(e); ok && sample.Bump {
+		c.learnedDirty = true
+		for _, key := range []runKey{agentKey(agent, label), anyKey(label)} {
+			c.lastRun[key] = math.Max(c.lastRun[key], at)
+			c.peakSamples[key] = lastN(append(c.peakSamples[key], sample), MemHistoryKeep)
+		}
+		return
+	}
+	run, runOK := num(e["run"])
+	if !endedOK(e) || !runOK || !isNumber(e["run"]) || math.IsInf(run, 0) || math.IsNaN(run) || run <= 0 {
+		return
+	}
 	c.learnedDirty = true
+	memSample, hasMem := endedMemSample(e)
+	cpuSample, hasCPU := endedCPUSample(e)
+	disk := endedDiskSamples(e)
 	for _, key := range []runKey{agentKey(agent, label), anyKey(label)} {
 		c.lastRun[key] = math.Max(c.lastRun[key], at)
 		c.samples[key] = lastN(append(c.samples[key], run), RunsKept)
-		if isInt(e["mem_peak"]) {
-			peak, _ := num(e["mem_peak"])
-			c.peakSamples[key] = lastN(append(c.peakSamples[key], int64(peak)), MemHistoryKeep)
+		if hasMem {
+			c.peakSamples[key] = lastN(append(c.peakSamples[key], memSample), MemHistoryKeep)
 		}
-		if isNumber(e["cores_peak"]) && isNumber(e["cores"]) && !truthy(e["io"]) && !truthy(e["exclusive"]) {
-			// A short run never reaches its smoothed peak: count it at its size.
-			sample, _ := num(e["cores_peak"])
-			cores, _ := num(e["cores"])
-			if run < CPULearnMinRun {
-				sample = cores
+		if hasCPU {
+			c.coresSamples[key] = lastN(append(c.coresSamples[key], cpuSample), CPULearnKeep)
+		}
+		for mount, sample := range disk {
+			if c.diskSamples[key] == nil {
+				c.diskSamples[key] = map[string][]sizeSample{}
 			}
-			c.coresSamples[key] = lastN(append(c.coresSamples[key], math.Min(sample, cores)), CPULearnKeep)
+			c.diskSamples[key][mount] = lastN(append(c.diskSamples[key][mount], sample), MemHistoryKeep)
 		}
 	}
 	// The project's CPU across all its labels: a fallback for labels with
 	// too few runs of their own (most labels are new; see learnedCores).
-	if project, _ := e["project"].(string); project != "" && project != "default" &&
-		isNumber(e["cores_peak"]) && isNumber(e["cores"]) && !truthy(e["io"]) && !truthy(e["exclusive"]) &&
+	if project, _ := e["project"].(string); project != "" && project != "default" && hasCPU &&
 		!truthy(e["elastic"]) && run >= CPULearnMinRun {
 		key := projectKey(project)
-		sample, _ := num(e["cores_peak"])
-		cores, _ := num(e["cores"])
 		c.lastRun[key] = math.Max(c.lastRun[key], at)
-		c.coresSamples[key] = lastN(append(c.coresSamples[key], math.Min(sample, cores)), CPULearnKeep)
+		c.coresSamples[key] = lastN(append(c.coresSamples[key], cpuSample), CPULearnKeep)
 	}
 }
 
