@@ -340,3 +340,13 @@ func patchStdin(t testing.TB, r io.Reader) {
 	a.Stdin = r
 	Patch(t, &app, &a)
 }
+
+// realTempDir is t.TempDir with symlinks and Windows short names resolved,
+// so it compares equal to the paths the program computes.
+func realTempDir(t testing.TB) string {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return root
+}

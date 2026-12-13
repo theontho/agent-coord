@@ -17,7 +17,7 @@ import (
 func certNoLock(string, bool, string) func() { return func() {} }
 
 func TestCertificationWaitsWhenTheControllerFindsTheHostBusy(t *testing.T) {
-	root := t.TempDir()
+	root := realTempDir(t)
 	if err := os.Mkdir(filepath.Join(root, "locks"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +104,7 @@ slots = 1
 }
 
 func TestCertificationSkipsAtOnceWhenNoHostIsOnline(t *testing.T) {
-	root := t.TempDir()
+	root := realTempDir(t)
 	WithProject(t, `
 [certification]
 must_run = ["generic"]
@@ -138,7 +138,7 @@ ssh = "laptop"
 }
 
 func TestCertificationFiltersReservationsBeforeRemoteProvisioning(t *testing.T) {
-	root := t.TempDir()
+	root := realTempDir(t)
 	data := filepath.Join(root, "state")
 	sha := strings.Repeat("a", 40)
 	manual := Must(`{"locks": {"mac-alias": {"reason": "whole-genome run"}}}`)

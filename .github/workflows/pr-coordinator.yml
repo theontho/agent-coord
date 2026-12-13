@@ -67,12 +67,5 @@ jobs:
       - name: go test
         timeout-minutes: 5
         run: go test -count=1 ./...
-      - name: go test each (debug)
-        if: failure()
-        timeout-minutes: 8
-        shell: bash
-        run: |
-          go test -c -o t.exe .
-          for t in $(./t.exe -test.list '.*'); do ./t.exe -test.run "^$t\$" >out.txt 2>&1 || { echo "=== FAILED $t"; grep -E "_test.go:|panic:|\.go:[0-9]+ " out.txt | head -8; }; done
       - name: go build
         run: go build -o pr-coord.exe .

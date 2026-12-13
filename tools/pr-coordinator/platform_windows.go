@@ -3,6 +3,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"syscall"
@@ -44,3 +45,8 @@ var (
 	sigTERM = syscall.SIGTERM
 	sigKILL = syscall.SIGKILL
 )
+
+// isBrokenPipe reports a write to a pipe whose reader has gone.
+func isBrokenPipe(err error) bool {
+	return errors.Is(err, syscall.EPIPE) || errors.Is(err, windows.ERROR_NO_DATA) || errors.Is(err, windows.ERROR_BROKEN_PIPE)
+}

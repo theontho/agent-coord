@@ -637,7 +637,7 @@ func eventsPySlice(list []any, start int) []any {
 // BrokenPipeError like Python's print.
 func eventsWrite(text string) {
 	if _, err := io.WriteString(app.Stdout, text); err != nil {
-		if errors.Is(err, syscall.EPIPE) {
+		if isBrokenPipe(err) {
 			panic(&PyErr{Type: "BrokenPipeError", Msg: "[Errno 32] Broken pipe", Cause: err})
 		}
 		panic(FromOSError(err, ""))

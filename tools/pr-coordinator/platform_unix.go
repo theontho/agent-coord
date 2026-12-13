@@ -3,6 +3,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -42,3 +43,6 @@ var (
 	sigTERM = syscall.SIGTERM
 	sigKILL = syscall.SIGKILL
 )
+
+// isBrokenPipe reports a write to a pipe whose reader has gone.
+func isBrokenPipe(err error) bool { return errors.Is(err, syscall.EPIPE) }
