@@ -5,3 +5,5 @@ __pycache__/
 node_modules/
 .pytest_cache/
 .ruff_cache/
+/tools/agent-coord/agent-coord
+/tools/agent-coord/agent-coord.exe
