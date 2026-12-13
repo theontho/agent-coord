@@ -261,6 +261,7 @@ func (f *efix) writeConfig(text string) string {
 		f.t.Fatal(err)
 	}
 	f.c.configFile = path
+	f.c.configLoaded = false
 	return path
 }
 

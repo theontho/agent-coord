@@ -114,6 +114,25 @@ func (c *Coordinator) explainRules(req *Lease) []Rule {
 		}
 		rules = append(rules, rule)
 	}
+	if req.DiskSlotSize > 0 || req.DiskSlotReq != "" {
+		slot, reason := c.pickDiskSlot(req)
+		rule := Rule{Rule: "disk-slot", OK: slot != nil}
+		if slot != nil {
+			rule.Detail = fmt.Sprintf("slot %s (%s) is available", slot.Name, human(float64(slot.Size)))
+		} else {
+			rule.Detail = reason
+			if c.State.DiskPool != nil {
+				for _, s := range c.State.DiskPool.Slots {
+					if s.State == "held" && (req.DiskSlotReq == s.Name || (req.DiskSlotReq == "" && s.Size >= req.DiskSlotSize)) {
+						if holder := c.heldLease(s.Lease); holder != nil {
+							rule.Holders = append(rule.Holders, c.ruleHolder(holder))
+						}
+					}
+				}
+			}
+		}
+		rules = append(rules, rule)
+	}
 	cores, mem := c.capacity()
 	size := Rule{Rule: "size", OK: true, Detail: fmt.Sprintf("fits this computer (%s cores, %s)", g(cores), human(float64(mem)))}
 	if tooBig := c.tooBig(req); tooBig != "" {

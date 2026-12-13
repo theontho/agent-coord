@@ -36,7 +36,7 @@ QUOTA
       --cores MIN:MAX, another host).
   agent-coord run [--io] [--cores N|MIN:MAX] [--mem SIZE] [--peak SIZE] --label TEXT [--exclusive | --exclusive-lock NAME]
                   [--headroom N] [--expect D] [--max-wait D] [--priority ship]
-                  [--detach --unit NAME] [--shared-tmp] [--tmpfs SIZE] [--core-dumps] [--jobserver] [--ports N] [--idle]
+                  [--detach --unit NAME] [--shared-tmp] [--tmpfs SIZE] [--disk-slot SIZE|slotN [--keep]] [--core-dumps] [--jobserver] [--ports N] [--idle]
                   [--notify-on-fail AGENT|all] [--notify-signal] [--oom-retry[=N]] [--project NAME] -- CMD ...
       Wait in line until N cores and SIZE of RAM are free, then run CMD capped
       at them (systemd scope: CPUQuota, MemoryMax; exceeding MemoryMax kills
@@ -158,6 +158,12 @@ QUOTA
                 beyond other reservations and a 20G margin. The service
                 measures how far the disk's free space drops while the lease
                 runs and learns it per label.
+  --disk-slot SIZE|slotN  Lease a pre-provisioned quota'd directory from the
+                disk pool (Linux; see disk-pool setup): waits for a free slot
+                >= SIZE (or kept slotN), empties a free slot, exports
+                AGENT_COORD_DISK (and AGENT_COORD_DISK_SLOT), and empties it
+                at lease end. --keep preserves contents for a follow-up job.
+                Writes past the cap fail inside the job (why: disk-quota).
   --lock NAME   Hold named resource NAME (windows-vm, gpu, nas-io, ...) for
                 the lease; waits while anyone else holds it, or, for a counted
                 resource ([resources.NAME] count = N), while all N slots are
@@ -217,6 +223,13 @@ AGENT SESSIONS (Linux RAM ceiling)
       delegates io and cpuset to user managers (run setup/undo through
       sudo-session run --). status shows the delegated controllers and the
       root block scheduler.
+  agent-coord disk-pool setup --fs xfs|btrfs|zfs --path DIR --slots "4x50G,4x200G" [--owner USER] [--dataset POOL/DS] [--dry-run]
+      One-time root setup (via sudo-session run --) of a pre-provisioned pool
+      of quota'd directories on Linux (refuses ext4 because project IDs are
+      bypassable). Prints every command it runs.
+  agent-coord disk-pool status [--json]
+  agent-coord disk-pool release (slotN|--all) [--force]
+      Show pool slots, or empty and free kept slots.
 
 MESSAGES
   agent-coord send --to AGENT|all TEXT
@@ -403,6 +416,9 @@ type Args struct {
 	Mem             *int64
 	Peak            *int64
 	Tmpfs           *int64
+	DiskSlotSize    *int64
+	DiskSlotReq     string
+	DiskSlotKeep    bool
 	Hosts           string
 	FromReservation string
 	Headroom        float64
@@ -436,6 +452,13 @@ type Args struct {
 	Extend, End            bool
 	ServiceAction          string
 	DelegateAction         string
+	DiskPoolAction         string
+	DiskPoolFS             string
+	DiskPoolPath           string
+	DiskPoolSlots          string
+	DiskPoolOwner          string
+	DiskPoolDataset        string
+	BaseProjID             int
 	DryRun                 bool
 
 	Explain bool // check --explain
@@ -542,7 +565,7 @@ func flagOpt(name string, dest func(a *Args) *bool) option {
 }
 
 var subcommands = []string{"run", "hold", "check", "status", "poll", "phase", "history", "alerts", "report",
-	"send", "inbox", "agents", "lock", "unlock", "release", "demote", "session", "serve", "service", "ports", "why", "delegate"}
+	"send", "inbox", "agents", "lock", "unlock", "release", "demote", "session", "serve", "service", "ports", "why", "delegate", "disk-pool"}
 
 // optionsFor lists a subcommand's options and its required ones.
 func optionsFor(action string) ([]option, []string) {
@@ -570,7 +593,27 @@ func optionsFor(action string) ([]option, []string) {
 			ptrOpt("--expect", parseExpect, func(a *Args) **float64 { return &a.Expect }),
 		)
 		if action != "hold" {
-			opts = append(opts, choiceOpt("--priority", Priorities, func(a *Args) *string { return &a.Priority }))
+			opts = append(opts,
+				choiceOpt("--priority", Priorities, func(a *Args) *string { return &a.Priority }),
+				option{name: "--disk-slot", set: func(a *Args, v string) error {
+					v = strings.TrimSpace(v)
+					if diskSlotNamePattern.MatchString(v) {
+						a.DiskSlotReq = v
+						a.DiskSlotSize = nil
+						return nil
+					}
+					sz, err := parseSize(v)
+					if err != nil {
+						return err
+					}
+					if sz <= 0 {
+						return errors.New("disk-slot size must be positive")
+					}
+					a.DiskSlotSize = &sz
+					a.DiskSlotReq = ""
+					return nil
+				}},
+			)
 		}
 		opts = append(opts, strOpt("--label", func(a *Args) *string { return &a.Label }))
 		if action == "check" {
@@ -599,6 +642,7 @@ func optionsFor(action string) ([]option, []string) {
 				strOpt("--managed-unit", func(a *Args) *string { return &a.ManagedUnit }),
 				flagOpt("--shared-tmp", func(a *Args) *bool { return &a.SharedTmp }),
 				ptrOpt("--tmpfs", parseSize, func(a *Args) **int64 { return &a.Tmpfs }),
+				flagOpt("--keep", func(a *Args) *bool { return &a.DiskSlotKeep }),
 				flagOpt("--core-dumps", func(a *Args) *bool { return &a.CoreDumps }),
 				flagOpt("--idle", func(a *Args) *bool { return &a.Idle }),
 				strOpt("--notify-on-fail", func(a *Args) *string { return &a.NotifyOnFail }),
@@ -676,6 +720,18 @@ func optionsFor(action string) ([]option, []string) {
 		opts = append(opts,
 			flagOpt("--dry-run", func(a *Args) *bool { return &a.DryRun }),
 			flagOpt("--json", func(a *Args) *bool { return &a.JSON }))
+	case "disk-pool":
+		opts = append(opts,
+			strOpt("--fs", func(a *Args) *string { return &a.DiskPoolFS }),
+			strOpt("--path", func(a *Args) *string { return &a.DiskPoolPath }),
+			strOpt("--slots", func(a *Args) *string { return &a.DiskPoolSlots }),
+			strOpt("--owner", func(a *Args) *string { return &a.DiskPoolOwner }),
+			strOpt("--dataset", func(a *Args) *string { return &a.DiskPoolDataset }),
+			valueOpt("--base-projid", parseIntArg, func(a *Args) *int { return &a.BaseProjID }),
+			flagOpt("--dry-run", func(a *Args) *bool { return &a.DryRun }),
+			flagOpt("--json", func(a *Args) *bool { return &a.JSON }),
+			flagOpt("--all", func(a *Args) *bool { return &a.All }),
+			flagOpt("--force", func(a *Args) *bool { return &a.Force }))
 	}
 	return opts, required
 }
@@ -808,6 +864,15 @@ func parseArgs(argv []string) (*Args, error) {
 		if a.DelegateAction != "" && !contains(delegateActions, a.DelegateAction) {
 			return nil, &usageError{prog, "argument delegate_action: " + choiceError(a.DelegateAction, delegateActions).Error()}
 		}
+	case "disk-pool":
+		take(&a.DiskPoolAction, "disk_pool_action", true)
+		diskPoolActions := []string{"setup", "status", "release"}
+		if a.DiskPoolAction != "" && !contains(diskPoolActions, a.DiskPoolAction) {
+			return nil, &usageError{prog, "argument disk_pool_action: " + choiceError(a.DiskPoolAction, diskPoolActions).Error()}
+		}
+		if a.DiskPoolAction == "release" {
+			take(&a.Name, "slot", false)
+		}
 	case "send":
 		if len(positionals) == 0 {
 			missing = append(missing, "text")
@@ -927,6 +992,9 @@ func validate(a *Args) error {
 				human(float64(*a.Tmpfs)), human(float64(a.mem()))))
 		}
 	}
+	if a.Action == "run" && a.DiskSlotKeep && a.DiskSlotSize == nil && a.DiskSlotReq == "" {
+		return perr("--keep requires --disk-slot")
+	}
 	return nil
 }
 
@@ -1029,6 +1097,8 @@ func dispatch(a *Args) error {
 		code, err = cmdService(a.ServiceAction)
 	case "delegate":
 		code, err = cmdDelegate(a)
+	case "disk-pool":
+		code, err = cmdDiskPool(a)
 	}
 	if err != nil {
 		return err
@@ -1105,7 +1175,9 @@ func leaseRequest(a *Args, pid int) map[string]any {
 		"expect": nilOr(a.Expect), "disk": disk, "reserve": a.Reserve,
 		"priority": nilIfEmpty(a.Priority), "repo": repo, "project": nilIfEmpty(a.Project),
 		"client": ClientVersion, "peak": nilOr(a.Peak),
-		"from_reservation": nilIfEmpty(a.FromReservation)}
+		"from_reservation": nilIfEmpty(a.FromReservation),
+		"disk_slot_size":   nilOr(a.DiskSlotSize), "disk_slot_req": nilIfEmpty(a.DiskSlotReq),
+		"disk_slot_keep": a.DiskSlotKeep}
 }
 
 // warnSize prints a reply's sizing warnings (--mem, --cores or --disk far
@@ -1188,7 +1260,8 @@ func checkRequest(a *Args) map[string]any {
 		"agent": agent, "label": a.Label, "expect": nilOr(a.Expect), "disk": disk,
 		"priority": nilIfEmpty(a.Priority), "peak": nilOr(a.Peak),
 		"project": nilIfEmpty(a.Project), "repo": nilIfEmpty(a.Repo), "client": ClientVersion,
-		"resizable": a.MaxCores != nil && hasScopesFn()}
+		"resizable":      a.MaxCores != nil && hasScopesFn(),
+		"disk_slot_size": nilOr(a.DiskSlotSize), "disk_slot_req": nilIfEmpty(a.DiskSlotReq)}
 }
 
 func cmdCheck(a *Args) (int, error) {
@@ -1592,6 +1665,9 @@ func cmdStatus(a *Args) error {
 		if cpus := str(x["allowed_cpus"]); cpus != "" {
 			flag += " cpus " + cpus
 		}
+		if slot := str(x["disk_slot"]); slot != "" {
+			flag += " disk-slot " + slot
+		}
 		if has(x, "frozen") {
 			flag += fmt.Sprintf(" PAUSED for %s pressure %.0f min", pressureName(str(x["frozen_for"])),
 				(now-fv(x["frozen"]))/60)
@@ -1691,6 +1767,9 @@ func cmdStatus(a *Args) error {
 			}
 			out("  disk   %-22s %s free, %s reserved%s", mount, humanV(d["free"]), humanV(d["reserved"]), extra)
 		}
+	}
+	if pool, ok := s["disk_pool"].(map[string]any); ok && len(pool) > 0 {
+		printDiskPool(pool, now)
 	}
 	ports, _ := s["ports"].([]any)
 	for _, item := range ports {

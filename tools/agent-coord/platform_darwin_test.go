@@ -58,7 +58,9 @@ func TestDarwinCapsStopsAChildTreeOverItsMemory(t *testing.T) {
 	if caps.Why() != "memory-cap" || !notices.has("term") {
 		t.Fatalf("why %q notices %v", caps.Why(), notices.kinds)
 	}
-	if caps.Peak() <= 300*MiB {
+	// On a busy host the 1 s sampler can catch and stop the hog as soon as it
+	// crosses the kill threshold (120 MiB), before all 400 MiB are faulted in.
+	if caps.Peak() <= int64(float64(100*MiB)*DarwinMemKill) {
 		t.Fatalf("peak %d", caps.Peak())
 	}
 }

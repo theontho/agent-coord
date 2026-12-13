@@ -63,6 +63,7 @@ type ElasticConfig struct {
 
 	Projects map[string]float64 // [projects.NAME] weight
 	Ports    PortConfig         // [ports] (ports.go); zero: the defaults
+	DiskPool string             // disk_pool: optional path to pre-provisioned quota'd disk pool (diskpool.go)
 
 	// Named resources (locks.go): seconds a lock stays cooling after its
 	// holder died, its TTL lapsed or it was forced, and per-name settings.
@@ -173,6 +174,14 @@ func loadConfig(path string) *ElasticConfig {
 	for _, key := range sortedKeys(data) {
 		value := data[key]
 		if key == "projects" || key == "ports" || key == "resources" {
+			continue
+		}
+		if key == "disk_pool" {
+			if s, ok := value.(string); ok {
+				config.DiskPool = strings.TrimSpace(s)
+			} else {
+				config.Errors = append(config.Errors, fmt.Sprintf("%s: disk_pool must be a directory path string; ignored", path))
+			}
 			continue
 		}
 		setting, known := configSettings[key]

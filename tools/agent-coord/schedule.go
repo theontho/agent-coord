@@ -142,6 +142,9 @@ func (c *Coordinator) grant(req *Lease, cores float64) {
 			req.Tmp = path
 		}
 	}
+	if req.DiskSlotSize > 0 || req.DiskSlotReq != "" {
+		c.claimDiskSlot(req)
+	}
 	if !strings.HasPrefix(req.BackfillReason, "backfilled:") {
 		req.BackfillReason, req.BackfillHead = "", ""
 	}
