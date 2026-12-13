@@ -338,6 +338,10 @@ avg10 values and `status --json` has them all under `pressure` (`host`, with
 
 ### Penalty tiers for agents' tool commands (Linux)
 
+Opt-in: off unless the configuration says `penalty = true`. The thresholds
+below are starting points from an HPC policy, not yet tuned on agent hosts;
+watch `penalty` history events and `status` after turning it on.
+
 Work agents run outside leases (a build in a CLI's scope) is throttled
 before it is killed, after Arbiter2's policy at Utah CHPC (#19). Each agent
 (the owner of one or more `agent-*.scope` CLI scopes, by `AGENT_COORD_AS` or
@@ -365,8 +369,8 @@ told at each tier change (everyone at P3), `penalty` history events record
 `entered`, `lifted` and `decayed` with the tier and level, and `status` shows
 active tiers (`penalties` in `--json`, kept in the state across restarts). A
 single command over the RAM ceiling is still stopped at once, as above, and
-leases need no tiers: their scopes are capped at their grant. `penalty =
-false` lifts every tier and forgets the records. Not yet done: tiers for
+leases need no tiers: their scopes are capped at their grant. Setting
+`penalty = false` again lifts every tier and forgets the records. Not yet done: tiers for
 `run` leases on macOS (no kernel caps there) and for whole projects.
 
 ## Use
@@ -1150,7 +1154,7 @@ pressure_freeze_memory = 20  # (0..100] memory "full" avg10 %: sustained, leases
 pressure_freeze_io = 40      # (0..100] io "full" avg10 %: sustained, leases are paused
 pressure_freeze_after = 30   # 2..3600 s the pause condition must last (and between pauses)
 pressure_thaw_after = 60     # 2..3600 s under the hold limits before (and between) resumes
-penalty = true           # false: no penalty tiers for agents' tool commands (Linux)
+penalty = false          # true: penalty tiers for agents' tool commands (Linux; opt-in, untuned)
 penalty_threshold = 0.5  # (0..1] share of a limit above which badness accrues
 penalty_cores = 4        # (0..4096] cores: an agent's tool commands' CPU limit
 penalty_after = 900      # 60..86400: badness (seconds at twice the threshold) that enters a tier

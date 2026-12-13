@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -107,10 +109,27 @@ func newPenFix(t *testing.T) *penFix {
 			return true
 		},
 	})
+	f.c.config.Penalty.On = 1 // opt-in
 	f.clock.freeze(1e6)
 	f.clock.freezeMono(1e6)
 	f.c.Tick()
 	return f
+}
+
+func TestPenaltiesAreOptIn(t *testing.T) {
+	assertEq(t, DefaultElasticConfig().Penalty.On, 0.0)
+	f := newPenFix(t)
+	f.c.config.Penalty.On = 0
+	f.scopes = []AgentScopeUse{{Scope: "agent-claude-1.scope", Owner: "wt"}}
+	f.run(1800, 8)
+	assertEq(t, len(f.c.State.Penalties), 0)
+	assertEq(t, len(f.props), 0)
+	// Turned on in the file.
+	path := filepath.Join(f.dir, "config.toml")
+	if err := os.WriteFile(path, []byte("penalty = true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	assertEq(t, loadConfig(path).Penalty.On, 1.0)
 }
 
 // run ticks every PenaltySample for seconds, the scope adding cores of CPU.
