@@ -20,6 +20,9 @@ package main
 //	P2: 50% for 60 min
 //	P3: 30% for 120 min (repeating)
 //
+// Opt-in (penalty = true): the thresholds are CHPC's starting points, not
+// yet tuned on agent hosts.
+//
 // "Held" means throttled, not killed: MemoryHigh on each CLI scope (the
 // CLI's own memory plus the tier's share of the RAM ceiling: the kernel
 // reclaims and slows allocations above it) and CPUQuota (the tier's share
@@ -116,7 +119,7 @@ func (p *Penalty) idle() bool {
 
 // PenaltyConfig is the penalty_* settings.
 type PenaltyConfig struct {
-	On        float64 // penalty = false turns tiers off (and lifts active ones)
+	On        float64 // penalty = true turns tiers on (opt-in); false lifts active ones
 	Threshold float64
 	Cores     float64 // an agent's tool commands' CPU limit (cores)
 	After     float64
@@ -124,7 +127,7 @@ type PenaltyConfig struct {
 }
 
 func DefaultPenaltyConfig() PenaltyConfig {
-	return PenaltyConfig{On: 1, Threshold: 0.5, Cores: 4, After: 900, Decay: 3 * 3600}
+	return PenaltyConfig{On: 0, Threshold: 0.5, Cores: 4, After: 900, Decay: 3 * 3600}
 }
 
 func init() {
