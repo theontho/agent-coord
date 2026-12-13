@@ -307,6 +307,7 @@ func (c *Coordinator) applyPenalty(owner string, p *Penalty, scopes []AgentScope
 			}
 			return ok
 		}, func(ok bool) {
+			c.save() // the applied limits are kept across restarts (a deferred write in the service)
 			if ok {
 				if want == "" {
 					delete(p.Applied, scope)
