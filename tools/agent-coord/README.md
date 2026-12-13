@@ -670,7 +670,7 @@ Whole-machine `--exclusive` stops every other job, so it is kept short:
   `expected_start` (epoch seconds), `expected_in` (seconds) and
   `expected_source` (what it rests on: the `explicit`, `history`,
   `all-labels` or `default` prediction of the job whose end lets it start,
-  `corrected` for a holder already past its prediction, `lock-expiry`,
+  `corrected` for a holder already past its prediction, `lock-expiry`, `lock-cooling`,
   `projection` for the head's pinned projection, or `now`); `status` shows
   "expected start ~12m (estimate)" on each waiting row and `status --json`
   the same fields per queued request; `check --json` gives the start if

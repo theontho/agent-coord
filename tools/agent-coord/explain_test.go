@@ -201,3 +201,19 @@ func TestWhyAgainstAnOlderService(t *testing.T) {
 	assertEq(t, run([]string{"why", "L1"}), 1)
 	assertContains(t, stderrBuf.String(), "older than this client")
 }
+
+// A lock cooling after an unclean loss shows in why, and the request is
+// expected to start when it has cooled.
+func TestWhyShowsACoolingLock(t *testing.T) {
+	f := newFixture(t)
+	f.clock.freeze(100000)
+	f.c.cool("gpu", "holder died")
+	r := f.ask(1, m("locks", []any{"gpu"}))
+	assertState(t, r, "waiting")
+	w := f.c.Handle(m("op", "why", "id", r["id"]))
+	rule := rulesOf(t, w)["lock:gpu"]
+	assertEq(t, rule.OK, false)
+	assertContains(t, rule.Detail, "gpu is cooling (holder died")
+	assertEq(t, w["expected_start"], 100000+DefaultLockDelay)
+	assertEq(t, w["expected_source"], "lock-cooling")
+}

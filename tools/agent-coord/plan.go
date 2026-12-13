@@ -23,7 +23,7 @@ import (
 type Planned struct {
 	Start  float64 // epoch seconds; valid when Known
 	Known  bool
-	Source string // what the start rests on: explicit, history, all-labels, default, corrected, lock-expiry, projection, now
+	Source string // what the start rests on: explicit, history, all-labels, default, corrected, lock-expiry, lock-cooling, projection, now
 	Note   string // why it is unknown
 }
 
@@ -93,6 +93,12 @@ func (c *Coordinator) newPlanner() *planner {
 		}
 		p.add(&planJob{end: end, cores: c.cpuClaim(x), mem: c.memClaim(x), headroom: x.Headroom,
 			exclusive: x.Exclusive, lease: true, locks: x.Locks, disk: x.Disk, source: source})
+	}
+	for _, name := range sortedKeys(c.State.Cooling) {
+		// A lock cooling after an unclean loss frees when its delay ends.
+		if cool := c.State.Cooling[name]; cool != nil && cool.Until > now {
+			p.add(&planJob{end: cool.Until, locks: []string{name}, source: "lock-cooling"})
+		}
 	}
 	for _, name := range sortedKeys(c.State.Locks) {
 		lock := c.State.Locks[name]

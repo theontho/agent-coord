@@ -72,8 +72,8 @@ func (c *Coordinator) explainRules(req *Lease) []Rule {
 	rules := []Rule{c.exclusiveRule(req)}
 	for _, name := range req.Locks {
 		rule := Rule{Rule: "lock:" + name, OK: true, Detail: name + " is free"}
-		if holder := c.lockHolder(name, req.ID); holder != "" {
-			rule.OK, rule.Detail = false, fmt.Sprintf("%s is held by %s", name, holder)
+		if busy := c.lockBusy(name, req.ID); busy != "" { // held, or cooling after an unclean loss
+			rule.OK, rule.Detail = false, busy
 			for _, x := range c.State.Leases {
 				if contains(x.Locks, name) && x.ID != req.ID {
 					rule.Holders = append(rule.Holders, c.ruleHolder(x))
