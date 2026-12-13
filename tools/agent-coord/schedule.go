@@ -148,6 +148,7 @@ func (c *Coordinator) grant(req *Lease, cores float64) {
 	req.Reason, req.ReasonKind = "", ""
 	req.HeadSince, req.ProjectedStart, req.ProjectedEnding = nil, nil, nil
 	c.State.Leases = append(c.State.Leases, req)
+	c.mustFlush = true // its holder starts on the reply: write it first
 	c.log("started", req, map[string]any{"wait": round(now-req.Asked, 1)})
 }
 

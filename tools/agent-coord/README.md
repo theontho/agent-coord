@@ -1252,7 +1252,13 @@ samples. A zero observed duration means there was no utilization evidence.
 largest sampled use as admission measures it), `mem_peak_scope` (the scope's
 kernel `memory.peak`, which includes page cache, when `run` made the scope)
 and `cores_peak` (CPU use smoothed over ~10 s). Samples come every 2 s, so a
-shorter spike can be missed by `mem_peak`. To size `--mem` from them:
+shorter spike can be missed by `mem_peak`. A running lease's peaks (memory,
+scope peak, CPU, disk growth and its cgroups' `oom_kill` count) are saved in
+`state.json` and restored when the service restarts, so a lease that spans a
+restart still records the highest value sampled before it. A lease restored
+from an older state file without saved peaks takes its scope's kernel
+`memory.peak` (Linux, kept across the restart; up to `--mem`) as its memory
+peak at the first sample. To size `--mem` from them:
 
 ```sh
 agent-coord history --peaks "gate:"          # labels starting with "gate:"
@@ -1317,10 +1323,23 @@ flags: a memory-kill bump or a capped CPU run is stored as
 disk growth is kept per mount. Version 1 files are read and converted. Labels with no run in the 90 days
 before the newest run are dropped.
 
-`state.json` holds only the leases, the line, locks (with each name's last
+`state.json` holds only the leases, the line, locks (with counted slots, each name's last
 generation and any cooling), sessions (token hashes), watchers, inbox
-positions, active alerts, unattended runs' recent failures and port blocks,
-and is rewritten on each change. Messages are appended to
+positions, active alerts, unattended runs' recent failures, port blocks and
+running leases' sampled peaks (under `peaks`, which older versions ignore).
+It is written (temp file, then rename) outside the service's lock, one
+write at a time: every request that changes something (`acquire`, `release`,
+`lock`, `unlock`, `send`, ...) and any reply after a grant waits until the
+change is on disk, so a crash never forgets a grant, a lock or a lease ID it
+already handed out; what only reads (`poll`, `status`, `check`, `why`,
+`ping`, `agents`) and the tick's own updates (reasons, projections, prunes,
+samples) are written within 250 ms, and peaks at least every 10 s while
+leases run. A crash in that window loses only what the next tick recomputes.
+The service also trusts a holder it is watching for exit (pidfd, kqueue or a
+process handle) as alive for up to 2 s between checks, so a request no
+longer reads every holder's process. `profile` replies count requests by op
+and state writes; the load test (`AGENT_COORD_LOAD=1 go test -run TestServiceLoad -v`) prints
+latency percentiles and state writes per second. Messages are appended to
 `messages.jsonl`, which is compacted once trimming leaves it half again as
 long as what is kept. The agents seen go in `agents.json`, written when one
 appears or changes directory, and last-seen times at most once a minute.

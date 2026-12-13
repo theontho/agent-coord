@@ -18,6 +18,7 @@ import (
 	"runtime/pprof"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -126,9 +127,27 @@ func serveContext(ctx context.Context, socketPath, stateFile string, opts Option
 		go coordinator.runResizer(ctx.Done())
 	}
 	coordinator.watchExits(ctx.Done())
+	// From here on, writes are coalesced: the flusher writes what nobody
+	// waits on within SaveCoalesce, and Flush writes the rest on the way out.
+	coordinator.mu.Lock()
+	coordinator.coalesce = true
+	coordinator.mu.Unlock()
 
 	var wg sync.WaitGroup
-	wg.Add(1)
+	wg.Add(2)
+	go func() { // the state flusher
+		defer wg.Done()
+		every := time.NewTicker(time.Duration(SaveCoalesce * float64(time.Second)))
+		defer every.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-every.C:
+				coordinator.flushState()
+			}
+		}
+	}()
 	go func() { // the ticker
 		defer wg.Done()
 		for {
@@ -229,6 +248,9 @@ func answer(line []byte, coordinator *Coordinator, token string, shutdown func()
 // requests counts requests by op, for profile.
 var requests = &opCounter{counts: map[string]int64{}}
 
+// stateWrites counts state.json rewrites, for profile and the load test.
+var stateWrites atomic.Int64
+
 type opCounter struct {
 	sync.Mutex
 	counts map[string]int64
@@ -285,7 +307,7 @@ func profile(c *Coordinator, req map[string]any) map[string]any {
 		os.Remove(path)
 		return map[string]any{"error": err.Error()}
 	}
-	before := requests.snapshot()
+	before, writes := requests.snapshot(), stateWrites.Load()
 	time.Sleep(time.Duration(seconds * float64(time.Second)))
 	pprof.StopCPUProfile()
 	after := requests.snapshot()
@@ -295,7 +317,8 @@ func profile(c *Coordinator, req map[string]any) map[string]any {
 			counts[op] = float64(d)
 		}
 	}
-	return map[string]any{"path": path, "seconds": seconds, "requests": counts}
+	return map[string]any{"path": path, "seconds": seconds, "requests": counts,
+		"state_writes": float64(stateWrites.Load() - writes)}
 }
 
 func writeEndpoint(path string, data map[string]any) error {

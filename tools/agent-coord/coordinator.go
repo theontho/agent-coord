@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -99,6 +100,22 @@ type Coordinator struct {
 
 	State *State
 	saved []byte
+
+	// Coalesced state writes (the service; #25): save only marks the state
+	// dirty. A mutating request (or one after an unwritten grant) encodes
+	// it under the lock and waits outside it until the writer has it on
+	// disk; the flusher writes the rest within SaveCoalesce.
+	coalesce  bool
+	dirty     bool
+	mustFlush bool // a grant not yet on disk: the next reply waits for it
+	writer    stateWriter
+	peaksAt   float64 // when peaks last marked the state for saving
+
+	// Liveness of exit-watched holders (exitwatch.go): pid -> last check.
+	aliveAt  map[int]aliveMark
+	exitGen  atomic.Int64     // bumped by every exit notification
+	seedPeak map[string]bool  // restored leases with no saved memory peak (#41)
+	oomKills map[string]int64 // largest oom_kill count seen per lease
 
 	vms       []VM
 	busy      float64 // cores busy host-wide (smoothed)
@@ -219,6 +236,7 @@ func newCoordinator(stateFile string, o Options) *Coordinator {
 		tel:         map[string]*telemetry{}, telGroups: map[string]map[string]bool{},
 		telFoundAt: map[string]float64{}, gpuAt: math.Inf(-1),
 		memUse: map[string]int64{}, memPeak: map[string]int64{}, memStep: map[string]memStep{},
+		aliveAt: map[int]aliveMark{}, seedPeak: map[string]bool{}, oomKills: map[string]int64{},
 		scopePeak: map[string]int64{}, coresPeak: map[string]float64{}, peakOwn: map[string]float64{},
 		measuredCores: map[string]float64{}, ownCores: map[string]float64{},
 		trees: map[string]map[int]bool{}, lowSince: map[lowKey]float64{},
@@ -335,6 +353,7 @@ func newCoordinator(stateFile string, o Options) *Coordinator {
 		if json.Unmarshal(data, loaded) == nil {
 			c.State = loaded
 			c.normalize()
+			c.restorePeaks()
 		}
 	}
 	c.loadSideFiles()
@@ -399,28 +418,114 @@ func (c *Coordinator) Prime(s Sample) {
 
 // -- persistence and housekeeping
 
+// save writes the state if it changed (caller holds c.mu); in the service
+// it only marks the state dirty.
 func (c *Coordinator) save() {
+	if c.coalesce {
+		c.dirty = true
+		return
+	}
+	if data := c.snapshot(); data != nil && c.writeState(data) {
+		c.saved = data
+	}
+}
+
+// snapshot saves the side files and returns the encoded state, or nil when
+// it is what was last encoded (caller holds c.mu).
+func (c *Coordinator) snapshot() []byte {
 	c.saveSideFiles()
 	serialized, err := c.encodeState()
 	if err != nil || bytes.Equal(serialized, c.saved) {
+		return nil
+	}
+	return serialized
+}
+
+// stage encodes a dirty state for the writer and returns its sequence
+// number, 0 when nothing is new (caller holds c.mu; the service only).
+func (c *Coordinator) stage() int64 {
+	if !c.dirty {
+		return 0
+	}
+	c.dirty, c.mustFlush = false, false
+	data := c.snapshot()
+	if data == nil {
+		return 0
+	}
+	c.saved = data // what was last staged, in the service
+	return c.writer.offer(data)
+}
+
+// flushState writes a dirty state now (outside c.mu while writing).
+func (c *Coordinator) flushState() {
+	c.mu.Lock()
+	seq := c.stage()
+	c.mu.Unlock()
+	c.writer.flush(seq, c.writeState)
+}
+
+// stateWriter writes staged states one at a time, newest first: a request
+// that waited while another wrote usually finds its state already written
+// (group commit), and a write never holds the coordinator's lock.
+type stateWriter struct {
+	mu      sync.Mutex // guards pending and staged
+	pending []byte
+	staged  int64
+	wmu     sync.Mutex // held across a write; guards written
+	written int64
+}
+
+func (w *stateWriter) offer(data []byte) int64 {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.staged++
+	w.pending = data
+	return w.staged
+}
+
+// flush returns once the state staged as seq (or a newer one) is written,
+// or its write failed; seq 0 retries what is staged and unwritten.
+func (w *stateWriter) flush(seq int64, write func([]byte) bool) {
+	w.wmu.Lock()
+	defer w.wmu.Unlock()
+	if seq != 0 && w.written >= seq {
 		return
 	}
+	w.mu.Lock()
+	data, staged := w.pending, w.staged
+	w.mu.Unlock()
+	if staged <= w.written || data == nil {
+		return
+	}
+	if write(data) {
+		w.written = staged
+		w.mu.Lock()
+		if w.staged == staged {
+			w.pending = nil
+		}
+		w.mu.Unlock()
+	}
+}
+
+// writeState replaces the state file with data (a temp file, then rename).
+func (c *Coordinator) writeState(data []byte) bool {
 	if err := os.MkdirAll(filepath.Dir(c.stateFile), 0o700); err != nil {
 		c.stderr("agent-coord: state: %v", err)
-		return
+		return false
 	}
 	tmp := strings.TrimSuffix(c.stateFile, filepath.Ext(c.stateFile)) + ".tmp"
 	// Inbox messages may include command arguments.
-	if err := os.WriteFile(tmp, serialized, 0o600); err == nil {
-		_ = os.Chmod(tmp, 0o600)
-		if err := os.Rename(tmp, c.stateFile); err != nil {
-			c.stderr("agent-coord: state: %v", err)
-			return
-		}
-		c.saved = serialized
-	} else {
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		c.stderr("agent-coord: state: %v", err)
+		return false
 	}
+	_ = os.Chmod(tmp, 0o600)
+	if err := os.Rename(tmp, c.stateFile); err != nil {
+		c.stderr("agent-coord: state: %v", err)
+		return false
+	}
+	stateWrites.Add(1)
+	return true
 }
 
 // entry is one history event's common fields for a lease.
@@ -564,7 +669,7 @@ func (c *Coordinator) logEnd(x *Lease, held bool, extra map[string]any) map[stri
 		if disk := c.diskPeaks(x); len(disk) > 0 {
 			e["disk_peak"] = disk
 		}
-		if kills := c.finalTelemetry(x.ID)["oom_kill"]; kills > 0 {
+		if kills := max(c.finalTelemetry(x.ID)["oom_kill"], c.oomKills[x.ID]); kills > 0 {
 			e["oom_kill"] = kills // learned as a memory kill (sizing.go)
 		}
 		for k, v := range extra {
@@ -890,10 +995,29 @@ func (c *Coordinator) peaks(leaseID string) map[string]any {
 // even another user's, is not the holder). Older state has no start time
 // and keeps the plain check.
 func (c *Coordinator) holderAlive(pid int, start string) bool {
-	if !c.alive(pid) {
+	watched, isWatched := c.exitWatched[pid]
+	isWatched = isWatched && watched == start
+	gen := c.exitGen.Load()
+	if mark, ok := c.aliveAt[pid]; ok && isWatched && mark.start == start && mark.gen == gen &&
+		c.mono()-mark.at < LivenessReuse {
+		return true // the kernel would have told us of its exit
+	}
+	delete(c.aliveAt, pid)
+	if !c.alive(pid) || (start != "" && c.processStart(pid) != start) {
 		return false
 	}
-	return start == "" || c.processStart(pid) == start
+	if isWatched {
+		c.aliveAt[pid] = aliveMark{start, gen, c.mono()}
+	}
+	return true
+}
+
+// aliveMark is when an exit-watched holder was last found alive, and the
+// exit generation then.
+type aliveMark struct {
+	start string
+	gen   int64
+	at    float64
 }
 
 // pidStart is pid's start time to record with it ("" if unknown).
@@ -1369,10 +1493,16 @@ func (c *Coordinator) recentFootprint(pid int) (int64, bool) {
 // seen times, and what was learned); the service calls it on the way out.
 func (c *Coordinator) Flush() {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.side.agentsAt = time.Time{}
-	c.save()
 	c.saveLearned(true)
+	if !c.coalesce {
+		c.save()
+		c.mu.Unlock()
+		return
+	}
+	c.dirty = true
+	c.mu.Unlock()
+	c.flushState()
 }
 
 // encodeState is the core of the state (leases, queue, inbox positions,
@@ -1381,5 +1511,65 @@ func (c *Coordinator) Flush() {
 func (c *Coordinator) encodeState() ([]byte, error) {
 	core := *c.State
 	core.Messages, core.Agents = nil, nil
+	core.Peaks = c.savedPeaks()
 	return json.Marshal(&core)
+}
+
+// savedPeaks are the running leases' sampled peaks, saved with the state so
+// a service restart does not reset them (#41).
+func (c *Coordinator) savedPeaks() map[string]*LeasePeaks {
+	out := map[string]*LeasePeaks{}
+	for _, x := range c.State.Leases {
+		p := &LeasePeaks{Mem: c.memPeak[x.ID], MemScope: c.scopePeak[x.ID], OOMKills: c.oomKills[x.ID]}
+		if v, ok := c.coresPeak[x.ID]; ok {
+			p.Cores = round(v, 3)
+		}
+		if base, ok := c.diskBase[x.ID]; ok {
+			p.DiskBase = base
+			p.Disk = c.diskGrowth[x.ID]
+		}
+		if p.Mem != 0 || p.MemScope != 0 || p.Cores != 0 || p.OOMKills != 0 || p.DiskBase != nil {
+			out[x.ID] = p
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// restorePeaks takes the saved peaks of the leases still held back into
+// the sampled ones; a held lease without a saved memory peak (an older
+// state file, or a crash before the first save) takes its scope's kernel
+// peak at the first sample instead.
+func (c *Coordinator) restorePeaks() {
+	saved := c.State.Peaks
+	c.State.Peaks = nil
+	for _, x := range c.State.Leases {
+		p := saved[x.ID]
+		if p == nil || p.Mem == 0 {
+			c.seedPeak[x.ID] = true
+		}
+		if p == nil {
+			continue
+		}
+		if p.Mem > 0 {
+			c.memPeak[x.ID] = p.Mem
+		}
+		if p.MemScope > 0 {
+			c.scopePeak[x.ID] = p.MemScope
+		}
+		if p.Cores > 0 {
+			c.coresPeak[x.ID] = p.Cores
+		}
+		if p.OOMKills > 0 {
+			c.oomKills[x.ID] = p.OOMKills
+		}
+		if p.DiskBase != nil {
+			c.diskBase[x.ID] = p.DiskBase
+			if p.Disk != nil {
+				c.diskGrowth[x.ID] = p.Disk
+			}
+		}
+	}
 }

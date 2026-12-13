@@ -140,6 +140,17 @@ var (
 	Tick          = 2.0
 	BusySmoothing = 0.2 // per tick, for host-wide and per-lease CPU use
 	Poll          = 3.0
+	// The service writes state.json at most this often for changes nobody
+	// waits on (reasons, projections, prunes, samples); grants, lock grants
+	// and every mutating request are on disk before their reply (#25).
+	SaveCoalesce = 0.25
+	// Running leases' sampled peaks are saved with the state at least this
+	// often, so a service restart keeps them (#41).
+	PeakSaveEvery = 10.0
+	// A holder whose exit the kernel is watching (exitwatch.go) is taken as
+	// alive for this long after its last check, unless an exit was reported
+	// since: prune runs on every request and need not re-read each process.
+	LivenessReuse = 2.0
 	// Holders hear about a request that has waited this long (once per request).
 	NudgeAfter = 60.0
 	// A new lease counts at its full size this long, until its use is measured.

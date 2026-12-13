@@ -16,8 +16,24 @@ func errorReply(format string, args ...any) reply {
 	return reply{"error": fmt.Sprintf(format, args...)}
 }
 
-// Handle answers one request.
-func (c *Coordinator) Handle(req map[string]any) (out reply) {
+// readOnlyOps change nothing that must survive a crash: their state writes
+// (reasons, projections, prunes) may wait for the next coalesced flush.
+var readOnlyOps = []string{"poll", "status", "ping", "check", "why", "agents"}
+
+// Handle answers one request. In the service, a request that changed what
+// must survive a crash (a mutating op, or a grant not yet written) replies
+// only once the state is on disk.
+func (c *Coordinator) Handle(req map[string]any) reply {
+	out, staged := c.handle(req)
+	if staged != 0 {
+		c.writer.flush(staged, c.writeState)
+	}
+	return out
+}
+
+// handle answers under the lock, and stages the state when the reply must
+// wait for it to be written.
+func (c *Coordinator) handle(req map[string]any) (out reply, staged int64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	defer func() {
@@ -47,13 +63,13 @@ func (c *Coordinator) Handle(req map[string]any) (out reply) {
 	}
 	handler, ok := handlers[op]
 	if !ok {
-		return errorReply("unknown op %s", quoteText(op))
+		return errorReply("unknown op %s", quoteText(op)), 0
 	}
 	warning := ""
 	if contains(sessionOps, op) && !(op == "release" && c.ownRunRelease(req)) {
 		var refuse string
 		if refuse, warning = c.checkSession(agent, req); refuse != "" {
-			return errorReply("%s", refuse)
+			return errorReply("%s", refuse), 0
 		}
 	}
 	if op == "poll" || op == "status" || op == "phase" || op == "lock" || op == "unlock" {
@@ -68,7 +84,11 @@ func (c *Coordinator) Handle(req map[string]any) (out reply) {
 	c.admit()
 	c.save()
 	c.syncExitWatches()
-	return out
+	readOnly := contains(readOnlyOps, op) && !(op == "poll" && truthy(req["scope_ready"]))
+	if c.coalesce && (!readOnly || c.mustFlush) {
+		staged = c.stage()
+	}
+	return out, staged
 }
 
 func validExpect(v any) bool {

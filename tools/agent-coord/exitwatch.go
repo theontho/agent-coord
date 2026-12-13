@@ -19,6 +19,7 @@ type exitWatcher interface {
 func (c *Coordinator) watchExits(done <-chan struct{}) {
 	wake := make(chan struct{}, 1)
 	w := newExitWatcher(func() {
+		c.exitGen.Add(1) // no cached liveness survives an exit
 		select {
 		case wake <- struct{}{}:
 		default:
@@ -80,6 +81,7 @@ func (c *Coordinator) syncExitWatches() {
 		if s, ok := want[pid]; !ok || s != start {
 			c.exits.unwatch(pid)
 			delete(c.exitWatched, pid)
+			delete(c.aliveAt, pid)
 		}
 	}
 	gone := false
@@ -91,6 +93,7 @@ func (c *Coordinator) syncExitWatches() {
 			continue
 		}
 		c.exitWatched[pid] = start
+		delete(c.aliveAt, pid)
 		// The watch pins whatever process has the PID now: if that is
 		// not the holder, the holder is already gone.
 		gone = gone || !c.holderAlive(pid, start)
