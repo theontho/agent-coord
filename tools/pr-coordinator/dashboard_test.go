@@ -272,7 +272,11 @@ func agentsStartDashboard(c *Fixture, prefix []string, extra ...string) *agentsS
 			t.Fatalf("unexpected first line %q", line)
 		}
 		s.url = url
-	case <-time.After(30 * time.Second):
+	case <-s.done:
+		t.Fatal("dashboard exited before serving")
+	case <-time.After(120 * time.Second):
+		// Python's HTTPServer.server_bind resolves the bind address with
+		// socket.getfqdn, which can take tens of seconds on macOS CI.
 		t.Fatal("dashboard did not start")
 	}
 	return s
