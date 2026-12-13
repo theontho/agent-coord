@@ -16,8 +16,7 @@ background process using an authenticated loopback endpoint. The state survives 
 leases and waiting requests are kept, and waiting `run` clients retry their
 polls for two minutes while the service restarts. The CLI
 is the same program, a single Go binary with no runtime dependencies. `skill-dump install`
-downloads the build CI published for this source (see the repository README,
-"Adding a tool"), checks its SHA256 and links it as `~/.local/bin/agent-coord`;
+downloads the build CI published for this source (see this repository's README), checks its SHA256 and links it as `~/.local/bin/agent-coord`;
 the service units run that binary. On macOS install loads the LaunchAgent and
 reloads it when the binary changes; to load it by hand:
 

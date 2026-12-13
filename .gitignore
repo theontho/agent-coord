@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+/out/
+/dist/
+node_modules/
+.pytest_cache/
+.ruff_cache/

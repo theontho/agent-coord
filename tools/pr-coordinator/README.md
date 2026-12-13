@@ -570,7 +570,7 @@ evidence when available.
    without overwriting existing files or importing scripts or process locks.
    The target defaults to `~/.local/state/pr-coordinator/PROJECT/`. Keep the old
    directory intact for rollback. Use a separate `--data-dir` to preview a copy.
-3. After the owner approves distribution and the commit lands in skill-dump,
+3. After the owner approves distribution and the commit lands in agent-coord,
    run `skill-dump update`; do not edit the installed clone.
 4. Verify `pr-coord --project PROJECT status`; start
    `pr-coord --project PROJECT run --landing` under your process manager and

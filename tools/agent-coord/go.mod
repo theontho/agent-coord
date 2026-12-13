@@ -1,4 +1,4 @@
-module github.com/theontho/skill-dump/tools/agent-coord
+module github.com/theontho/agent-coord/tools/agent-coord
 
 go 1.26.0
 

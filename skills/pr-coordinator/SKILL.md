@@ -47,7 +47,7 @@ every machine staffed with implementer or long-run work suited to its hardware.
 
 ## Coordinator setup
 
-1. Copy `tools/pr-coordinator/config.example.toml` from the skill-dump checkout
+1. Copy `tools/pr-coordinator/config.example.toml` from the agent-coord checkout (`~/.local/share/agent-coord`)
    to `~/.config/pr-coordinator/<project>.toml`. Set the repo, owner, checkout,
    labels, landing gates and hosts. Leave the config and datasets outside Git.
 2. Use `pr-coord --project <project> status`. For an old coordinator, stop its

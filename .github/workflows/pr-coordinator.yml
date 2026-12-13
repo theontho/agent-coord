@@ -1,0 +1,43 @@
+name: pr-coordinator
+
+on:
+  push:
+    branches: [main]
+    paths: ["tools/pr-coordinator/**", "skills/pr-coordinator/**", ".github/workflows/pr-coordinator.yml"]
+  pull_request:
+    paths: ["tools/pr-coordinator/**", "skills/pr-coordinator/**", ".github/workflows/pr-coordinator.yml"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-coordinator-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Compile
+        run: python -m py_compile tools/pr-coordinator/pr-coord tools/pr-coordinator/*.py
+      - name: Typecheck
+        run: |
+          for platform in Linux Darwin; do
+            npx --yes pyright@1.1.414 --pythonplatform "$platform" -p tools/pr-coordinator \
+              tools/pr-coordinator tools/pr-coordinator/pr-coord
+          done
+      - name: Test
+        working-directory: tools/pr-coordinator
+        run: python -m unittest discover -q
