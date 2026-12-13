@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -55,6 +56,28 @@ func alive(pid int) bool {
 	defer win.CloseHandle(h)
 	ev, _ := win.WaitForSingleObject(h, 0)
 	return ev == waitTimeout
+}
+
+// processStart is the process's creation time (100 ns units as
+// nanoseconds; its identity against PID reuse), "" once it has exited or
+// cannot be opened.
+func processStart(pid int) string {
+	if pid <= 0 {
+		return ""
+	}
+	h, err := openProcess(pid, synchronize|queryLimited)
+	if err != nil {
+		return ""
+	}
+	defer win.CloseHandle(h)
+	if ev, _ := win.WaitForSingleObject(h, 0); ev != waitTimeout {
+		return ""
+	}
+	var created, exited, kernel, user win.Filetime
+	if win.GetProcessTimes(h, &created, &exited, &kernel, &user) != nil {
+		return ""
+	}
+	return strconv.FormatInt(created.Nanoseconds(), 10)
 }
 
 type memoryStatusEx struct {
@@ -294,7 +317,6 @@ func measureVMs(sample float64) []VM {
 	return out
 }
 
-func processStart(pid int) string                                      { return "" }
 func signalProcess(pid int, start string, sig os.Signal, scope string) {}
 func unitPID(name string) int                                          { return 0 }
 func scopeMemoryPIDs(pids []int) (int64, *int64, bool)                 { return 0, nil, false }

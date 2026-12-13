@@ -26,6 +26,7 @@ type Lease struct {
 	Disk         map[string]int64 `json:"disk"`
 
 	ExclusiveLocks  []string `json:"exclusive_locks,omitempty"`
+	PIDStart        string   `json:"pid_start,omitempty"` // PID's start time when recorded: a reused PID is not the holder
 	IO              bool     `json:"io,omitempty"`
 	Reserve         bool     `json:"reserve,omitempty"`
 	FromReservation string   `json:"from_reservation,omitempty"` // started in this --reserve lease's capacity
@@ -131,11 +132,12 @@ type Message struct {
 
 // Lock is a named resource owned outside any lease (agent-coord lock).
 type Lock struct {
-	Agent   string   `json:"agent"`
-	Reason  string   `json:"reason"`
-	Since   float64  `json:"since"`
-	PID     *int     `json:"pid"`
-	Expires *float64 `json:"expires"`
+	Agent    string   `json:"agent"`
+	Reason   string   `json:"reason"`
+	Since    float64  `json:"since"`
+	PID      *int     `json:"pid"`
+	Expires  *float64 `json:"expires"`
+	PIDStart string   `json:"pid_start,omitempty"` // PID's start time when locked
 }
 
 // Watcher is an agent-wait process registered without a compute lease.

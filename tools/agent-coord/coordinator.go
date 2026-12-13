@@ -179,6 +179,11 @@ type Coordinator struct {
 	sliceFailed  map[string]float64 // slice -> when setting it last failed
 	sliceBusy    bool
 
+	// Holder-death detection (exitwatch.go): the watcher and the PIDs it
+	// watches (PID -> recorded start time); nil until watchExits.
+	exits       exitWatcher
+	exitWatched map[int]string
+
 	// Test hooks: when set and they answer ok, they replace the method.
 	hooks struct {
 		admit         func() (changed, ok bool)
@@ -877,6 +882,25 @@ func (c *Coordinator) peaks(leaseID string) map[string]any {
 	return out
 }
 
+// holderAlive says whether pid is still the process recorded as a holder:
+// alive and, when its start time was recorded, started then (a reused PID,
+// even another user's, is not the holder). Older state has no start time
+// and keeps the plain check.
+func (c *Coordinator) holderAlive(pid int, start string) bool {
+	if !c.alive(pid) {
+		return false
+	}
+	return start == "" || c.processStart(pid) == start
+}
+
+// pidStart is pid's start time to record with it ("" if unknown).
+func (c *Coordinator) pidStart(pid int) string {
+	if pid <= 0 {
+		return ""
+	}
+	return c.processStart(pid)
+}
+
 func (c *Coordinator) prune() bool {
 	changed := false
 	now := c.now()
@@ -888,7 +912,7 @@ func (c *Coordinator) prune() bool {
 		live := []*Lease{}
 		for _, x := range *list {
 			managed := x.RunUnit != ""
-			if managed && x.MissingSince == nil && !c.alive(x.PID) {
+			if managed && x.MissingSince == nil && !c.holderAlive(x.PID, x.PIDStart) {
 				for _, name := range sortedKeys(x.PhaseLocks) {
 					c.phaseRelease(x, name)
 				}
@@ -903,7 +927,7 @@ func (c *Coordinator) prune() bool {
 			}
 			if tracked && now-missing < RestartGrace {
 				live = append(live, x)
-			} else if !tracked && c.alive(x.PID) {
+			} else if !tracked && c.holderAlive(x.PID, x.PIDStart) {
 				live = append(live, x)
 			} else {
 				why := "process exited"
@@ -921,7 +945,7 @@ func (c *Coordinator) prune() bool {
 	}
 	for _, name := range sortedKeys(c.State.Locks) {
 		lock := c.State.Locks[name]
-		if (lock.PID != nil && *lock.PID != 0 && !c.alive(*lock.PID)) ||
+		if (lock.PID != nil && *lock.PID != 0 && !c.holderAlive(*lock.PID, lock.PIDStart)) ||
 			(lock.Expires != nil && *lock.Expires != 0 && *lock.Expires < now) {
 			delete(c.State.Locks, name)
 			changed = true
@@ -1083,7 +1107,7 @@ func (c *Coordinator) refreshTracking(stamp float64) {
 			for _, name := range sortedKeys(x.PhaseLocks) {
 				c.phaseRelease(x, name)
 			}
-			x.PID = pid
+			x.PID, x.PIDStart = pid, c.pidStart(pid)
 			c.forgetCPU(x.ID)
 			delete(c.measuredCores, x.ID)
 			delete(c.trees, x.ID)
@@ -1101,6 +1125,7 @@ func (c *Coordinator) refreshTracking(stamp float64) {
 	}
 	if changed {
 		c.save()
+		c.syncExitWatches()
 	}
 }
 

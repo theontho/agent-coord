@@ -55,6 +55,7 @@ func (c *Coordinator) Handle(req map[string]any) (out reply) {
 	c.prune()
 	c.admit()
 	c.save()
+	c.syncExitWatches()
 	return out
 }
 
@@ -153,6 +154,7 @@ func (c *Coordinator) opAcquire(req map[string]any, agent string) reply {
 		Asked: now, Cwd: getStr(req, "cwd", ""), Locks: dedupe(append(strList(req["locks"]), scoped...)),
 		Expect: estimate, ExpectSource: source, Disk: disk,
 	}
+	lease.PIDStart = c.pidStart(lease.PID)
 	// Only set when used, so the state stays readable by older versions.
 	if len(scoped) > 0 {
 		lease.ExclusiveLocks = scoped
@@ -225,7 +227,7 @@ func (c *Coordinator) opAcquire(req map[string]any, agent string) reply {
 			if existing.RunUnit != unit {
 				continue
 			}
-			if c.alive(existing.PID) {
+			if c.holderAlive(existing.PID, existing.PIDStart) {
 				return errorReply("unit %s already has a live lease", unit)
 			}
 			missing := c.now()
@@ -242,7 +244,7 @@ func (c *Coordinator) opAcquire(req map[string]any, agent string) reply {
 			for _, name := range sortedKeys(existing.PhaseLocks) {
 				c.phaseRelease(existing, name)
 			}
-			existing.PID = lease.PID
+			existing.PID, existing.PIDStart = lease.PID, lease.PIDStart
 			existing.MissingSince = nil
 			if c.cpuSample != nil {
 				delete(c.cpuSample.Secs, existing.ID)
@@ -677,6 +679,7 @@ func (c *Coordinator) opLock(req map[string]any, agent string) reply {
 	entry := &Lock{Agent: agent, Reason: getStr(req, "reason", ""), Since: now}
 	if truthy(req["pid"]) {
 		entry.PID = ptr(int(getFloat(req, "pid", 0)))
+		entry.PIDStart = c.pidStart(*entry.PID)
 	}
 	if truthy(req["ttl"]) {
 		entry.Expires = ptr(now + getFloat(req, "ttl", 0))

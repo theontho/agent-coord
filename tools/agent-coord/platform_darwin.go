@@ -106,8 +106,22 @@ func processTable() map[int]kinfo {
 	return table
 }
 
-// processStart: watchers are Linux-only.
-func processStart(pid int) string { return "" }
+// processStart is the process's start time in microseconds (its identity
+// against PID reuse), "" for an exited, zombie or unknown process.
+func processStart(pid int) string {
+	if pid <= 1 {
+		return ""
+	}
+	p, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
+	if err != nil || int(p.Proc.P_pid) != pid {
+		return ""
+	}
+	k := kinfoOf(p)
+	if k.zombie {
+		return ""
+	}
+	return darwinIdentity(k.start)
+}
 
 func signalProcess(pid int, start string, sig os.Signal, scope string) {}
 
