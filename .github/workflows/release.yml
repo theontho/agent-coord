@@ -85,9 +85,45 @@ jobs:
             done
           done
           (cd "$out" && sha256sum -- * >SHA256SUMS && cat SHA256SUMS)
+      - name: Tag
+        # GitHub refuses GITHUB_TOKEN creating a ref (by the refs API, the
+        # releases API or git push) that would create or change a workflow
+        # file compared with the existing ref it checks against: for a commit
+        # on the default branch, the branch's head. That needs the `workflows`
+        # permission, which GITHUB_TOKEN cannot have (403 "Resource not
+        # accessible by integration"). It happens when a workflow change lands
+        # while this run builds, or when an older commit is released. The tag
+        # names the tool's sources, so the default branch's head serves when
+        # its sources hash the same.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TOOL: ${{ matrix.tool }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          exists() { gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" >/dev/null 2>&1; }
+          create() { gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$1" >/dev/null; }
+          if exists; then
+            echo "$TAG exists"
+          elif create "$GITHUB_SHA"; then
+            echo "tagged $TAG at $GITHUB_SHA"
+          else
+            git fetch -q --depth=1 origin "$DEFAULT_BRANCH"
+            head=$(git rev-parse FETCH_HEAD)
+            git worktree add -q --detach "$RUNNER_TEMP/head" "$head"
+            if [[ $head != "$GITHUB_SHA" && $("$RUNNER_TEMP/head/scripts/release-tag" "$TOOL") == "$(scripts/release-tag "$TOOL")" ]] &&
+              create "$head"; then
+              echo "::notice::Tagged $TAG at $DEFAULT_BRANCH's head $head, whose $TOOL sources are the same: GitHub refused the tag at $GITHUB_SHA, whose workflow files differ from $DEFAULT_BRANCH's."
+            elif exists; then
+              echo "$TAG was created meanwhile"
+            else
+              echo "::error::Could not create $TAG. Push it by hand (git tag $TAG $GITHUB_SHA && git push origin $TAG), then run this workflow again."
+              exit 1
+            fi
+          fi
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "$TAG" --notes "Built from $GITHUB_SHA by ${{ github.workflow }}." --latest=false
