@@ -322,10 +322,6 @@ func TestValuesTravelAsDataNotScriptText(t *testing.T) {
 	}
 }
 
-func TestRemotePsQuotingDoublesUnicodeSingleQuotes(t *testing.T) {
-	t.Skip("needs remote (remote.remote's PowerShell quoting is ported by the cert group)")
-}
-
 // Commands
 
 func TestAgentAndReporterArgvRejectCmdMetacharacters(t *testing.T) {
