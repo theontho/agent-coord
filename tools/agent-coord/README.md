@@ -295,6 +295,61 @@ user@UID.service
 Older services name no slice: the client then runs the scope in the
 manager's default slice, as before.
 
+### Optional delegation of `io` and `cpuset` (Linux)
+
+Upstream systemd `user@.service` delegates only `pids memory cpu` to user
+managers, so `agent-coord` cannot use cgroup v2 `io` (`IOWeight`,
+`IODeviceLatencyTargetSec`) or `cpuset` (`AllowedCPUs`) until root delegates
+them once via a drop-in:
+
+```sh
+agent-coord delegate setup --dry-run                # preview the drop-in
+sudo-session run -- agent-coord delegate setup      # install and daemon-reload
+sudo-session run -- agent-coord delegate undo       # remove and daemon-reload
+agent-coord delegate status                         # show delegated controllers and scheduler
+```
+
+`delegate setup` is idempotent and writes
+`/etc/systemd/system/user@.service.d/agent-coord-delegate.conf`:
+
+```ini
+# Installed by agent-coord delegate setup (undo: agent-coord delegate undo)
+[Service]
+Delegate=pids memory cpu io cpuset
+```
+
+It then runs `systemctl daemon-reload` (required so systemd updates
+`cgroup.subtree_control`, RHEL-99876). Re-login or restart `user@UID.service`
+and `agent-coord` for the user manager's `cgroup.controllers` to include `io`
+and `cpuset`.
+
+At runtime `agent-coord` reads `cgroup.controllers` from its user manager and
+enables each feature only when delegated:
+
+- **`io` (`IOWeight` and `IODeviceLatencyTargetSec`).** Sets low `IOWeight` on
+  `leases.slice` (`lease_io_weight`, default 20; `agents.slice` keeps 100) and
+  `IODeviceLatencyTargetSec` (`io.latency`) on `agents.slice` for the root
+  block device (`agents_io_latency_ms`, default 50 ms; 0 disables) so
+  interactive agent CLIs stay responsive under heavy lease IO. `IOWeight` only
+  takes effect when the device uses the `bfq` scheduler or root-configured
+  `iocost` (`io.cost.qos`); `status --json` reports the active block scheduler
+  per reserved mount (under `disks`) and the delegated controllers and active
+  features (under `cgroups`), noting when `IOWeight` has no effect (e.g.
+  `none`, `mq-deadline`, `kyber`).
+- **Why no `io.max` bandwidth caps.** `IOReadBandwidthMax` /
+  `IOWriteBandwidthMax` (`io.max`) are not set by default because bandwidth
+  caps are not work-conserving: they throttle a lease even when the disk is
+  otherwise idle.
+- **Buffered writeback caveat.** Kernel cgroup v2 attributes buffered writeback
+  to a cgroup only when both `memory` and `io` are delegated, and only on
+  filesystems that support cgroup writeback (`ext2`, `ext4`, `btrfs`, `f2fs`,
+  `xfs`); writes to shared inodes may still be attributed to the first writer's
+  cgroup.
+- **`cpuset` (`AllowedCPUs`).** Pins `--exclusive-lock` and `--headroom` timing
+  runs to dedicated CPUs (stable for the lifetime of the run) and keeps sibling
+  non-timing leases off those cores until the timing run finishes, then
+  restores their `AllowedCPUs=`.
+
 ## Pressure: holding and pausing leases (Linux)
 
 Pressure stall information (PSI, `/proc/pressure/*`, Linux 4.20 and later)
@@ -1155,6 +1210,9 @@ idle_target_use = 0.7    # (0..1]: ... down to ceil(peak / this)
 grow_demand = 0.75       # (0..1]: grow while using at least this share of the grant
 grow_margin = 1          # 0..64 cores kept free beyond a project's share when growing
 lease_cpu_weight = 20    # 1..10000: CPUWeight of leases.slice (Linux); agent CLIs have 100
+agents_memory_low = 0.20 # 0..0.50: fraction of RAM protected on agents.slice via MemoryLow (0 disables)
+lease_io_weight = 20     # 1..10000: IOWeight of leases.slice when io is delegated (Linux)
+agents_io_latency_ms = 50 # 0..10000 ms: IODeviceLatencyTargetSec on agents.slice when io is delegated (0 disables)
 lock_delay = 15          # 0..60 s a lock cools after an unclean loss (0: never)
 backfill_shortest_first = false  # true: try backfill candidates shortest expected run first
 reservation_depth = 1    # 1..64 waiting requests whose projected starts backfill may not delay

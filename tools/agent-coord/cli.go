@@ -211,6 +211,12 @@ AGENT SESSIONS (Linux RAM ceiling)
   agent-coord agent --status [--pid PID] [--json]
       Exit 0 if the agent runs in agents.slice (or a lease scope), 1 if not,
       2 where there is none.
+  agent-coord delegate setup|undo|status [--dry-run] [--json]
+      Install or remove the optional Linux root drop-in
+      (/etc/systemd/system/user@.service.d/agent-coord-delegate.conf) that
+      delegates io and cpuset to user managers (run setup/undo through
+      sudo-session run --). status shows the delegated controllers and the
+      root block scheduler.
 
 MESSAGES
   agent-coord send --to AGENT|all TEXT
@@ -429,6 +435,8 @@ type Args struct {
 	Gen                    *int
 	Extend, End            bool
 	ServiceAction          string
+	DelegateAction         string
+	DryRun                 bool
 
 	Explain bool // check --explain
 }
@@ -534,7 +542,7 @@ func flagOpt(name string, dest func(a *Args) *bool) option {
 }
 
 var subcommands = []string{"run", "hold", "check", "status", "poll", "phase", "history", "alerts", "report",
-	"send", "inbox", "agents", "lock", "unlock", "release", "demote", "session", "serve", "service", "ports", "why"}
+	"send", "inbox", "agents", "lock", "unlock", "release", "demote", "session", "serve", "service", "ports", "why", "delegate"}
 
 // optionsFor lists a subcommand's options and its required ones.
 func optionsFor(action string) ([]option, []string) {
@@ -664,6 +672,10 @@ func optionsFor(action string) ([]option, []string) {
 		opts = append(opts, ptrOpt("--pid", parseIntArg, func(a *Args) **int { return &a.PID }),
 			flagOpt("--end", func(a *Args) *bool { return &a.End }),
 			flagOpt("--json", func(a *Args) *bool { return &a.JSON }))
+	case "delegate":
+		opts = append(opts,
+			flagOpt("--dry-run", func(a *Args) *bool { return &a.DryRun }),
+			flagOpt("--json", func(a *Args) *bool { return &a.JSON }))
 	}
 	return opts, required
 }
@@ -789,6 +801,12 @@ func parseArgs(argv []string) (*Args, error) {
 		serviceActions := []string{"install", "uninstall", "start", "stop", "restart", "status"}
 		if a.ServiceAction != "" && !contains(serviceActions, a.ServiceAction) {
 			return nil, &usageError{prog, "argument service_action: " + choiceError(a.ServiceAction, serviceActions).Error()}
+		}
+	case "delegate":
+		take(&a.DelegateAction, "delegate_action", true)
+		delegateActions := []string{"setup", "undo", "status"}
+		if a.DelegateAction != "" && !contains(delegateActions, a.DelegateAction) {
+			return nil, &usageError{prog, "argument delegate_action: " + choiceError(a.DelegateAction, delegateActions).Error()}
 		}
 	case "send":
 		if len(positionals) == 0 {
@@ -1009,6 +1027,8 @@ func dispatch(a *Args) error {
 		}
 	case "service":
 		code, err = cmdService(a.ServiceAction)
+	case "delegate":
+		code, err = cmdDelegate(a)
 	}
 	if err != nil {
 		return err
@@ -1569,6 +1589,9 @@ func cmdStatus(a *Args) error {
 		if truthy(x["project"]) {
 			flag += " [project " + str(x["project"]) + "]"
 		}
+		if cpus := str(x["allowed_cpus"]); cpus != "" {
+			flag += " cpus " + cpus
+		}
 		if has(x, "frozen") {
 			flag += fmt.Sprintf(" PAUSED for %s pressure %.0f min", pressureName(str(x["frozen_for"])),
 				(now-fv(x["frozen"]))/60)
@@ -1662,7 +1685,11 @@ func cmdStatus(a *Args) error {
 	if disks, ok := s["disks"].(map[string]any); ok {
 		for _, mount := range sortedKeys(disks) {
 			d, _ := disks[mount].(map[string]any)
-			out("  disk   %-22s %s free, %s reserved", mount, humanV(d["free"]), humanV(d["reserved"]))
+			extra := ""
+			if sched := str(d["scheduler"]); sched != "" {
+				extra = " (" + sched + ")"
+			}
+			out("  disk   %-22s %s free, %s reserved%s", mount, humanV(d["free"]), humanV(d["reserved"]), extra)
 		}
 	}
 	ports, _ := s["ports"].([]any)

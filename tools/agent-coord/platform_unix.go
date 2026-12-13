@@ -108,7 +108,7 @@ func limited(cmd []string, cores float64, mem int64, opts SpawnOptions) []string
 	if opts.Slice != "" {
 		out = append(out, "--slice="+opts.Slice)
 	}
-	out = append(out, systemdLimits(cores, mem, limitOptions{scope: true, idle: opts.Idle})...)
+	out = append(out, systemdLimits(cores, mem, limitOptions{scope: true, idle: opts.Idle, allowedCPUs: opts.AllowedCPUs})...)
 	return append(append(out, "--"), low...)
 }
 

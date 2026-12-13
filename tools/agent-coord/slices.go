@@ -113,15 +113,16 @@ func parseSystemdVersion(out string) int {
 
 // limitOptions are a lease unit's properties beyond its size.
 type limitOptions struct {
-	scope bool // a scope (else a service)
-	idle  bool // run --idle: CPU only when the project's other leases leave it
+	scope       bool   // a scope (else a service)
+	idle        bool   // run --idle: CPU only when the project's other leases leave it
+	allowedCPUs string // cpuset pin when cpuset is delegated (e.g. "0-3")
 }
 
 // systemdLimits are a lease unit's properties: its CPU and memory caps
 // (MemoryHigh at 90% of --mem reclaims and throttles before MemoryMax
 // kills), no swap, the whole unit killed together on OOM (OOMPolicy=kill:
 // memory.oom.group; on scopes from systemd 253, else the run client writes
-// memory.oom.group itself), and --idle's CPUWeight.
+// memory.oom.group itself), --idle's CPUWeight, and AllowedCPUs when pinned.
 func systemdLimits(cores float64, mem int64, o limitOptions) []string {
 	out := []string{"-p", cpuQuota(cores), "-p", fmt.Sprintf("MemoryMax=%d", mem)}
 	if high := mem / 10 * 9; high > 0 {
@@ -138,6 +139,9 @@ func systemdLimits(cores float64, mem int64, o limitOptions) []string {
 			weight = "1"
 		}
 		out = append(out, "-p", "CPUWeight="+weight)
+	}
+	if o.allowedCPUs != "" && anyCPUSet.MatchString(o.allowedCPUs) {
+		out = append(out, "-p", "AllowedCPUs="+o.allowedCPUs)
 	}
 	return out
 }
@@ -165,31 +169,65 @@ func (w *oomWatch) result() (kills, peak int64) {
 // before the next try (seconds).
 const SliceRetry = 60.0
 
+// sliceProp is one runtime unit property assignment managed by syncSlices.
+type sliceProp struct {
+	unit, prop, assignment string
+}
+
 // syncSlices gives leases.slice its configured CPU weight, agents.slice its
-// configured MemoryLow protection, and each project slice in use 100 x its
-// project's weight, where that differs from what was last set (a config
-// change, a new project, a restart of the service).
+// configured MemoryLow protection, each project slice in use 100 x its
+// project's weight, plus (when delegated) IOWeight / IODeviceLatencyTargetSec
+// and cpuset AllowedCPUs pinning for timing runs, where any of those differ
+// from what was last set (a config change, a new project, a restart of the
+// service).
 func (c *Coordinator) syncSlices() {
 	if c.setProperty == nil || c.sliceBusy {
 		return
 	}
-	want := map[string]string{LeasesSlice: fmt.Sprintf("CPUWeight=%d", int(c.config.LeaseCPUWeight))}
+	c.refreshDelegation()
+	want := map[string]sliceProp{}
+	add := func(p sliceProp) {
+		want[p.unit+"\x00"+p.prop] = p
+	}
+	add(sliceProp{LeasesSlice, "CPUWeight", fmt.Sprintf("CPUWeight=%d", int(c.config.LeaseCPUWeight))})
 	if total := c.memTotal(); total > 0 {
 		frac := math.Min(math.Max(c.config.AgentsMemoryLow, 0), MaxAgentsMemoryLow)
-		want[AgentsSlice] = fmt.Sprintf("MemoryLow=%d", int64(math.Round(frac*float64(total))))
+		add(sliceProp{AgentsSlice, "MemoryLow", fmt.Sprintf("MemoryLow=%d", int64(math.Round(frac*float64(total))))})
 	}
 	for _, list := range [][]*Lease{c.State.Leases, c.State.Queue} {
 		for _, x := range list {
 			if x.Slice != "" {
-				want[x.Slice] = fmt.Sprintf("CPUWeight=%d", sliceWeight(c.weight(c.project(x))))
+				add(sliceProp{x.Slice, "CPUWeight", fmt.Sprintf("CPUWeight=%d", sliceWeight(c.weight(c.project(x))))})
 			}
 		}
 	}
+	for _, p := range c.ioSliceProps() {
+		add(p)
+	}
+	for unit, assignment := range c.assignCPUPins() {
+		add(sliceProp{unit, "AllowedCPUs", assignment})
+	}
+	// Prune tracked properties for lease units that are no longer running.
+	liveUnits := map[string]bool{}
+	for _, x := range c.State.Leases {
+		if u := leaseUnit(x); u != "" {
+			liveUnits[u] = true
+		}
+	}
+	for key := range c.sliceSet {
+		unit, _, _ := strings.Cut(key, "\x00")
+		if !strings.HasSuffix(unit, ".slice") && !liveUnits[unit] {
+			delete(c.sliceSet, key)
+			delete(c.sliceFailed, key)
+		}
+	}
+
 	now := c.now()
 	var todo []string
-	for _, slice := range sortedKeys(want) {
-		if c.sliceSet[slice] != want[slice] && now-c.sliceFailed[slice] >= SliceRetry {
-			todo = append(todo, slice)
+	for _, key := range sortedKeys(want) {
+		p := want[key]
+		if c.sliceSet[key] != p.assignment && now-c.sliceFailed[key] >= SliceRetry {
+			todo = append(todo, key)
 		}
 	}
 	if len(todo) == 0 {
@@ -197,19 +235,21 @@ func (c *Coordinator) syncSlices() {
 	}
 	apply := func() map[string]bool {
 		ok := map[string]bool{}
-		for _, slice := range todo {
-			ok[slice] = c.setProperty(slice, want[slice])
+		for _, key := range todo {
+			p := want[key]
+			ok[key] = c.setProperty(p.unit, p.assignment)
 		}
 		return ok
 	}
 	record := func(ok map[string]bool) {
-		for slice, done := range ok {
+		for key, done := range ok {
+			p := want[key]
 			if done {
-				c.sliceSet[slice] = want[slice]
-				delete(c.sliceFailed, slice)
+				c.sliceSet[key] = p.assignment
+				delete(c.sliceFailed, key)
 			} else {
-				c.sliceFailed[slice] = now
-				c.stderr("agent-coord: could not set %s %s", slice, want[slice])
+				c.sliceFailed[key] = now
+				c.stderr("agent-coord: could not set %s %s", p.unit, p.assignment)
 			}
 		}
 	}

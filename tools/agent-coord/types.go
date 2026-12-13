@@ -79,8 +79,9 @@ type Lease struct {
 	Elastic        bool     `json:"elastic,omitempty"` // resizable: runs in a scope the service names
 	Scope          string   `json:"scope,omitempty"`
 	ScopeReady     bool     `json:"scope_ready,omitempty"`
-	Slice          string   `json:"slice,omitempty"`      // its project's slice (Linux scopes)
-	CPUWeight      string   `json:"cpu_weight,omitempty"` // its scope's: 100, or idle (run --idle)
+	Slice          string   `json:"slice,omitempty"`        // its project's slice (Linux scopes)
+	CPUWeight      string   `json:"cpu_weight,omitempty"`   // its scope's: 100, or idle (run --idle)
+	AllowedCPUs    string   `json:"allowed_cpus,omitempty"` // cpuset pin when cpuset is delegated (Linux)
 	ResizedAt      *float64 `json:"resized_at,omitempty"`
 	ResizeKind     string   `json:"resize_kind,omitempty"`
 	ResizeNote     string   `json:"resize_note,omitempty"`

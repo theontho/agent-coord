@@ -89,6 +89,7 @@ type SpawnOptions struct {
 	Unit           string   // systemd scope unit name (Linux)
 	Slice          string   // its slice (Linux; "" for the manager's default)
 	Idle           bool     // CPUWeight=idle (Linux); CPU weight 1 (Windows)
+	AllowedCPUs    string   // AllowedCPUs= cpuset pin when cpuset is delegated (Linux)
 	Lease          string   // the lease ID (Windows: to find timing runs among the others)
 	Stdout, Stderr *os.File // nil: inherit
 	NoScope        bool     // already inside a managed systemd service: low priority only
@@ -125,6 +126,12 @@ type Options struct {
 	// CPU weights) and says whether it worked; nil: none are set. With
 	// ResizeAsync the calls run on their own goroutine.
 	SetProperty func(unit, assignment string) bool
+
+	// Delegation reads the user manager's delegated cgroup v2 controllers
+	// (Linux); BlockInfo reads a mount's block scheduler. Nil uses the
+	// platform defaults.
+	Delegation func() DelegationInfo
+	BlockInfo  func(mount string) *BlockInfo
 
 	// Freeze freezes (or thaws) a user unit for pressure (Linux; nil: only
 	// unscoped jobs can be paused, by signal). AgentScopes measures the

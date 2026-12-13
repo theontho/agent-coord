@@ -35,6 +35,12 @@ type ElasticConfig struct {
 	// agents.slice via MemoryLow (Linux; default 0.20, capped at 0.50 so
 	// protection stays well under RAM; 0 disables).
 	AgentsMemoryLow float64
+	// LeaseIOWeight is leases.slice's IOWeight when the io controller is
+	// delegated (Linux; default 20; agent CLIs keep 100).
+	LeaseIOWeight float64
+	// AgentsIOLatencyMS is agents.slice's IODeviceLatencyTargetSec target in
+	// milliseconds when io is delegated (Linux; default 50; 0 disables).
+	AgentsIOLatencyMS float64
 
 	// Scheduling (schedule.go). BackfillShortestFirst (0 or 1): try backfill
 	// candidates shortest predicted run first (SJBF) instead of in line order.
@@ -79,6 +85,7 @@ const MaxResourceCount = 1000
 func DefaultElasticConfig() *ElasticConfig {
 	return &ElasticConfig{DefaultWeight: 1, ResizeInterval: 60, IdleFraction: 0.5, IdleAfter: 120,
 		IdleTargetUse: 0.7, GrowDemand: 0.75, GrowMargin: 1, LeaseCPUWeight: 20, AgentsMemoryLow: 0.20,
+		LeaseIOWeight: DefaultLeaseIOWeight, AgentsIOLatencyMS: DefaultAgentsIOLatencyMS,
 		Projects: map[string]float64{}, LockDelay: DefaultLockDelay, Resources: map[string]*ResourceConfig{},
 		ReservationDepth: 1, BackfillWindow: 86400, UsageHalfLife: 7200,
 		Pressure: DefaultPressureConfig(), Penalty: DefaultPenaltyConfig()}

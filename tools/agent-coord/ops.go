@@ -448,6 +448,9 @@ func (c *Coordinator) ticket(id string) reply {
 		if x.Slice != "" {
 			out["slice"] = x.Slice
 		}
+		if x.AllowedCPUs != "" {
+			out["allowed_cpus"] = x.AllowedCPUs
+		}
 		if len(x.LockGens) > 0 {
 			out["lock_gens"] = x.LockGens
 		}
@@ -957,7 +960,30 @@ func (c *Coordinator) opStatus(_ map[string]any, _ string) reply {
 	}
 	disks := map[string]any{}
 	for m := range mounts {
-		disks[m] = map[string]any{"free": c.diskFree(m), "reserved": c.reservedDisk(m)}
+		entry := map[string]any{"free": c.diskFree(m), "reserved": c.reservedDisk(m)}
+		if c.blockInfo != nil {
+			if bi := c.blockInfo(m); bi != nil {
+				if bi.Device != "" {
+					entry["device"] = bi.Device
+				}
+				if bi.Scheduler != "" {
+					entry["scheduler"] = bi.Scheduler
+				}
+				if len(bi.Schedulers) > 0 {
+					entry["schedulers"] = bi.Schedulers
+				}
+				if bi.IOCost {
+					entry["iocost"] = true
+				}
+				if bi.Scheduler != "" || bi.IOCost {
+					entry["io_weight_effective"] = bi.IOWeightEffective
+				}
+				if bi.Note != "" {
+					entry["note"] = bi.Note
+				}
+			}
+		}
+		disks[m] = entry
 	}
 	var available any
 	if c.available != nil {
@@ -991,6 +1017,7 @@ func (c *Coordinator) opStatus(_ map[string]any, _ string) reply {
 		"ports":          append([]*PortBlock{}, c.State.Ports...),
 		"pressure":       c.pressureStatus(),
 		"penalties":      c.penaltyStatus(),
+		"cgroups":        c.cgroupStatus(mounts),
 	}
 }
 

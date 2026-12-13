@@ -364,6 +364,9 @@ func runLeased(a *Args, command []string, retry map[string]any, outcome *runOutc
 	if slice := str(granted["slice"]); slice != "" && anySlice.MatchString(slice) {
 		opts.Slice = slice // older services name none: the manager's default slice
 	}
+	if cpus := str(granted["allowed_cpus"]); cpus != "" && anyCPUSet.MatchString(cpus) {
+		opts.AllowedCPUs = cpus
+	}
 	opts.Idle = a.Idle
 	if a.MaxCores != nil && !elastic {
 		errln("agent-coord: %s cannot be resized (no systemd scope); it keeps %s cores", leaseID, g(cores))
