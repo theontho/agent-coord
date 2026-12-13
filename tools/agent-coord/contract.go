@@ -7,7 +7,7 @@ import "os"
 // Platform layer (platform*.go, per-OS files with build tags) provides:
 //
 //	alive(pid int) bool
-//	processStart(pid int) string                 // Linux /proc start time; "" if gone/zombie or unsupported
+//	processStart(pid int) string                 // start time (identity against PID reuse); "" if gone/zombie
 //	signalProcess(pid int, start string, sig os.Signal, scope string) // no-op unless identity (and scope) match
 //	procFacts(pid int) (procFact, bool)          // parent, real user, identity (safesignal_*.go)
 //	safeSignal(pid int, start string, sig os.Signal) error // the only way to signal: see safesignal.go

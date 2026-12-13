@@ -125,6 +125,7 @@ func serveContext(ctx context.Context, socketPath, stateFile string, opts Option
 	if opts.ResizeAsync {
 		go coordinator.runResizer(ctx.Done())
 	}
+	coordinator.watchExits(ctx.Done())
 
 	var wg sync.WaitGroup
 	wg.Add(1)
