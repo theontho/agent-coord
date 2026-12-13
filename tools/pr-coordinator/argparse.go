@@ -842,10 +842,14 @@ func (p *ArgParser) FormatHelp() string {
 		maxPos = 4
 	}
 	invLen := 0
+	// help_position = min(max(len(invocation) + indent) + 2, max_help_position)
 	for _, a := range p.args {
-		if l := len(a.invocation()) + 2 + 2; l > invLen && l <= maxPos {
+		if l := len(a.invocation()) + 2 + 2; l > invLen {
 			invLen = l
 		}
+	}
+	if invLen > maxPos {
+		invLen = maxPos
 	}
 	section := func(title string, args []*Arg) {
 		if len(args) == 0 {
