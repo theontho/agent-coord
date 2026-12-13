@@ -1345,3 +1345,6 @@ func trainRun() {
 		trainSleep(60)
 	}
 }
+
+// Data files this area writes (migrated by migrate-data).
+var _ = ownDataFiles("train.json")

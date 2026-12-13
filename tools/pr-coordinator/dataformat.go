@@ -15,7 +15,10 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
+	"runtime"
+	"sort"
 	"strings"
 )
 
@@ -29,7 +32,7 @@ const dataFormatVersion = 1
 type migrationStep struct {
 	From int
 	Desc string
-	Run  func(data string) error
+	Run  func(data string, report func(string)) error
 }
 
 // migrationSteps are applied in order by migrate-data.
@@ -108,7 +111,7 @@ func migrateData(data string, report func(string)) error {
 		if step.From < version {
 			continue
 		}
-		if err := step.Run(data); err != nil {
+		if err := step.Run(data, report); err != nil {
 			return fmt.Errorf("migrating from format %d (%s): %w", step.From, step.Desc, err)
 		}
 		if err := writeDataFormat(data, step.From+1); err != nil {
@@ -119,71 +122,188 @@ func migrateData(data string, report func(string)) error {
 	return nil
 }
 
-// migrateRewriteJSON re-encodes every JSON and JSON-lines file in the data
-// directory (keeping key order), so all files share the Go layout.
-func migrateRewriteJSON(data string) error {
-	return filepath.WalkDir(data, func(path string, d fs.DirEntry, err error) error {
+// A dataFile is a file (or, with a "DIR/" prefix, a file in one directory
+// level) that pr-coord itself writes in the data directory. Owners register
+// their files next to the code that writes them (ownDataFiles); migrations
+// touch only these, never archives, worktrees, caches or operator files.
+type dataFile struct {
+	Pattern string // path.Match pattern relative to the data directory, '/'-separated
+	Lines   bool   // JSON lines rather than one JSON document
+}
+
+var dataFiles []dataFile
+
+// ownDataFiles registers JSON files written by the calling area.
+func ownDataFiles(patterns ...string) bool {
+	for _, p := range patterns {
+		dataFiles = append(dataFiles, dataFile{Pattern: p, Lines: strings.HasSuffix(p, ".jsonl")})
+	}
+	return true
+}
+
+// ownedDataFile reports whether rel ('/'-separated) is a registered file.
+func ownedDataFile(rel string) (dataFile, bool) {
+	for _, f := range dataFiles {
+		if ok, _ := path.Match(f.Pattern, rel); ok {
+			return f, true
+		}
+	}
+	return dataFile{}, false
+}
+
+// ownedDataDirs lists the directories that hold registered files.
+func ownedDataDirs() map[string]bool {
+	dirs := map[string]bool{}
+	for _, f := range dataFiles {
+		if dir, _, ok := strings.Cut(f.Pattern, "/"); ok {
+			dirs[dir] = true
+		}
+	}
+	return dirs
+}
+
+// dataFilesIn lists the registered files present in data, relative and
+// sorted, and the top-level entries it did not look into.
+func dataFilesIn(data string) (files []string, skipped []string, err error) {
+	entries, err := os.ReadDir(data)
+	if err != nil {
+		return nil, nil, err
+	}
+	dirs := ownedDataDirs()
+	for _, e := range entries {
+		name := e.Name()
+		switch {
+		case name == formatFile || name == "locks" || name == "logs" || strings.HasSuffix(name, ".lock") || strings.HasPrefix(name, "."):
+			// The format record, lock files, logs and temporary files.
+			continue
+		case e.IsDir() && dirs[name]:
+			inner, err := os.ReadDir(filepath.Join(data, name))
+			if err != nil {
+				return nil, nil, err
+			}
+			for _, f := range inner {
+				rel := name + "/" + f.Name()
+				if _, ok := ownedDataFile(rel); ok && f.Type().IsRegular() {
+					files = append(files, rel)
+				} else if !strings.HasPrefix(f.Name(), ".") {
+					skipped = append(skipped, rel)
+				}
+			}
+		case e.Type().IsRegular():
+			if _, ok := ownedDataFile(name); ok {
+				files = append(files, name)
+				continue
+			}
+			fallthrough
+		default:
+			if e.IsDir() {
+				name += "/"
+			}
+			skipped = append(skipped, name)
+		}
+	}
+	sort.Strings(files)
+	return files, skipped, nil
+}
+
+// migrateRewriteJSON re-encodes every registered JSON and JSON-lines file
+// (keeping key order), so all of pr-coord's files share the Go layout. Each
+// file is replaced atomically and only when its bytes change, so an
+// interrupted run can simply be started again.
+func migrateRewriteJSON(data string, report func(string)) error {
+	files, skipped, err := dataFilesIn(data)
+	if err != nil {
+		return err
+	}
+	rewritten := 0
+	for _, rel := range files {
+		f, _ := ownedDataFile(rel)
+		p := filepath.Join(data, filepath.FromSlash(rel))
+		var changed bool
+		if f.Lines {
+			changed, err = rewriteJSONLines(p)
+		} else {
+			changed, err = rewriteJSONFile(p)
+		}
 		if err != nil {
 			return err
 		}
-		if d.IsDir() || d.Type()&fs.ModeSymlink != 0 || d.Name() == formatFile {
-			return nil
+		if changed {
+			rewritten++
 		}
-		switch {
-		case strings.HasSuffix(path, ".json"):
-			return rewriteJSONFile(path)
-		case strings.HasSuffix(path, ".jsonl"):
-			return rewriteJSONLines(path)
+	}
+	report(fmt.Sprintf("rewrote %d of %d pr-coord data files", rewritten, len(files)))
+	if len(skipped) > 0 {
+		shown := skipped
+		if len(shown) > 20 {
+			shown = shown[:20]
 		}
-		return nil
-	})
+		more := ""
+		if len(skipped) > len(shown) {
+			more = fmt.Sprintf(" and %d more", len(skipped)-len(shown))
+		}
+		report(fmt.Sprintf("skipped %d entries pr-coord does not own: %s%s", len(skipped), strings.Join(shown, ", "), more))
+	}
+	return nil
 }
 
-func rewriteJSONFile(path string) error {
+// rewriteJSONFile re-encodes one JSON document; it reports whether the
+// file changed.
+func rewriteJSONFile(path string) (bool, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return err
+		return false, err
 	}
 	v, err := JSONLoads(raw)
 	if err != nil {
-		return fmt.Errorf("%s: %w", path, err)
+		return false, fmt.Errorf("%s: %w", path, err)
 	}
 	out, err := marshal(v)
 	if err != nil {
-		return fmt.Errorf("%s: %w", path, err)
+		return false, fmt.Errorf("%s: %w", path, err)
 	}
 	var b bytes.Buffer
 	if err := json.Indent(&b, out, "", " "); err != nil {
-		return fmt.Errorf("%s: %w", path, err)
+		return false, fmt.Errorf("%s: %w", path, err)
 	}
-	return writeFileAtomic(path, b.Bytes())
+	return replaceIfChanged(path, raw, b.Bytes())
 }
 
-func rewriteJSONLines(path string) error {
+// rewriteJSONLines re-encodes a JSON-lines file; it reports whether the
+// file changed.
+func rewriteJSONLines(path string) (bool, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return err
+		return false, err
 	}
-	var b strings.Builder
-	for _, line := range strings.Split(string(raw), "\n") {
+	var b bytes.Buffer
+	for i, line := range strings.Split(string(raw), "\n") {
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
 		v, err := JSONLoads([]byte(line))
 		if err != nil {
-			return fmt.Errorf("%s: %w", path, err)
+			return false, fmt.Errorf("%s:%d: %w", path, i+1, err)
 		}
 		out, err := marshal(v)
 		if err != nil {
-			return fmt.Errorf("%s: %w", path, err)
+			return false, fmt.Errorf("%s:%d: %w", path, i+1, err)
 		}
 		b.Write(out)
 		b.WriteByte('\n')
 	}
-	return writeFileAtomic(path, []byte(b.String()))
+	return replaceIfChanged(path, raw, b.Bytes())
 }
 
-// writeFileAtomic replaces path through a private temporary file.
+func replaceIfChanged(path string, old, data []byte) (bool, error) {
+	if bytes.Equal(old, data) {
+		return false, nil
+	}
+	return true, writeFileAtomic(path, data)
+}
+
+// writeFileAtomic replaces path through a synced temporary file in the same
+// directory, keeping its permissions; readers see the old or the new file.
 func writeFileAtomic(path string, data []byte) error {
 	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
 	if err != nil {
@@ -191,7 +311,19 @@ func writeFileAtomic(path string, data []byte) error {
 	}
 	tmp := f.Name()
 	defer os.Remove(tmp)
+	mode := os.FileMode(0o644)
+	if fi, err := os.Stat(path); err == nil {
+		mode = fi.Mode().Perm()
+	}
+	if err := f.Chmod(mode); err != nil && runtime.GOOS != "windows" {
+		f.Close()
+		return err
+	}
 	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
 		f.Close()
 		return err
 	}

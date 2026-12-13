@@ -131,3 +131,6 @@ func (r *Retry) Observe(step string, fn func()) {
 	}()
 	fn()
 }
+
+// Data files this area writes (migrated by migrate-data).
+var _ = ownDataFiles("retries/*.json")

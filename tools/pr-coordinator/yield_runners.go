@@ -266,3 +266,6 @@ func yieldRunnersMain() {
 		}
 	}
 }
+
+// Data files this area writes (migrated by migrate-data).
+var _ = ownDataFiles("yield_cancelled.json")

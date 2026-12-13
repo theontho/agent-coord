@@ -760,3 +760,6 @@ func init() {
 	registerCommand("events", eventsMain)
 	registerCommand("event-collect", eventsCollectMain)
 }
+
+// Data files this area writes (migrated by migrate-data).
+var _ = ownDataFiles("events_journal.json", "events_seen.json", "events_known.json")

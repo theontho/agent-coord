@@ -564,3 +564,6 @@ func landingAssertOwner() {
 		panic(RuntimeError(fmt.Sprintf("authenticated GitHub login %s is not configured owner %s", strconv.Quote(login), strconv.Quote(P.Owner))))
 	}
 }
+
+// Data files this area writes (migrated by migrate-data).
+var _ = ownDataFiles("bot-admissions/*.json")

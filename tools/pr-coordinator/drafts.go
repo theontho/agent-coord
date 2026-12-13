@@ -738,3 +738,6 @@ func draftsPlanOutcome(pr int, head, base string) string {
 		return Str(v)
 	}
 }
+
+// Data files this area writes (migrated by migrate-data).
+var _ = ownDataFiles("ready-admission.json")

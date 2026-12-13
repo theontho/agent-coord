@@ -854,3 +854,6 @@ foreach ($file in ($reports | Sort-Object LastWriteTimeUtc -Descending | Select-
     $file.Directory.Parent.Name, $file.Directory.Name, $pr, [Convert]::ToBase64String([IO.File]::ReadAllBytes($file.FullName)))
 }
 `
+
+// Data files this area writes (migrated by migrate-data).
+var _ = ownDataFiles("tests_inventory_reports.json", "tests_inventory_reports/*.json")

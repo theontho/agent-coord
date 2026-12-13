@@ -670,3 +670,6 @@ func lifecycleMain(args []string) int {
 }
 
 func init() { registerCommand("lifecycle", lifecycleMain) }
+
+// Data files this area writes (migrated by migrate-data).
+var _ = ownDataFiles("lifecycle.json", "lifecycle-cache.json", "lifecycle-coord-history.json")

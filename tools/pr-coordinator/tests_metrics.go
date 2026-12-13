@@ -1447,3 +1447,6 @@ func testsMetricsBuild(fetchAnnotations bool) *Map {
 	testsInventorySave(testsInventoryCache(), snapshot)
 	return snapshot
 }
+
+// Data files this area writes (migrated by migrate-data).
+var _ = ownDataFiles("tests_inventory_git.json", "tests_inventory_annotations/*.json")

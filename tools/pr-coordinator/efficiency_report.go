@@ -470,3 +470,6 @@ func efficiencyReportMain(args []string) int {
 		efficiencyReportSleep(3600 * time.Second)
 	}
 }
+
+// Data files this area writes (migrated by migrate-data).
+var _ = ownDataFiles("efficiency/*.json")

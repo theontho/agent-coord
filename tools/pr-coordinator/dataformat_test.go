@@ -110,15 +110,94 @@ func TestMigrateDataRewritesPythonEraFilesOnce(t *testing.T) {
 	}
 }
 
-func TestMigrateDataStopsOnACorruptFile(t *testing.T) {
+func TestMigrateDataStopsOnACorruptOwnedFile(t *testing.T) {
 	c := pythonEraFixture(t)
-	c.WriteFile(c.DataPath("broken.json"), `{"half": `)
+	c.WriteFile(c.DataPath("retries", "broken.json"), `{"half": `)
 	r := c.Try("migrate-data")
-	if r.Code != 1 || !strings.Contains(r.Stderr, "broken.json") {
+	if r.Code != 1 || !strings.Contains(r.Stderr, filepath.Join("retries", "broken.json")) {
 		t.Fatalf("%+v", r)
 	}
 	if Exists(c.DataPath(formatFile)) {
 		t.Fatal("format recorded despite the failure")
+	}
+	if r := c.Try("status"); r.Code != 1 {
+		t.Fatal("old-format data accepted after a failed migration")
+	}
+	// Fixing the file and running again finishes the migration.
+	c.WriteFile(c.DataPath("retries", "broken.json"), `{"half": 1}`)
+	c.Command("migrate-data")
+	AssertEqualJSON(t, c.ReadJSON(c.DataPath(formatFile)), Must(`{"version": 1}`))
+}
+
+func TestMigrateDataTouchesOnlyFilesPrCoordWrites(t *testing.T) {
+	c := pythonEraFixture(t)
+	foreign := map[string]string{
+		// Archived worktrees, tool caches and third-party test data.
+		"archive/wt-1877/1877/gitleaks-cache/repo/go/src/testdata/bar.json": ``,
+		"archive/wt-1877/1877/package.json":                                 `{"name": "x",  "version": "1.0"}`,
+		"archive/old/state.json":                                            `{"broken": `,
+		"cert-worktrees/wt-cert7/tsconfig.json":                             `{ // comments }`,
+		"cert-plans-stale/1660-a-b.json":                                    `not json`,
+		"efficiency/2026-W48.md":                                            "# report\n",
+		"tests_inventory_runs/notes.txt":                                    "operator note\n",
+		"ready-admission.json.stale-1796":                                   `{"stale": true}`,
+		"locks/lane.holders":                                                `{"x": 1}`,
+	}
+	for rel, text := range foreign {
+		c.WriteFile(c.DataPath(filepath.FromSlash(rel)), text)
+	}
+	owned := map[string]string{
+		"cert-plans/1660-a-b.json":           `{"pr": 1660,  "layers": []}`,
+		"tests_inventory_runs/44-1.json":     `[{"id": 1.0}]`,
+		"draft-prerequisites-1644.json":      `{"pr": 1644}`,
+		"bot-admissions/2445.json":           `{"pr": 2445}`,
+		"efficiency/2026-W48.json":           `{"week": "2026-W48"}`,
+		"tests_inventory_annotations/1.json": `[]`,
+	}
+	for rel, text := range owned {
+		c.WriteFile(c.DataPath(filepath.FromSlash(rel)), text)
+	}
+
+	out := c.Command("migrate-data").Stdout
+	for rel, text := range foreign {
+		if c.ReadFile(c.DataPath(filepath.FromSlash(rel))) != text {
+			t.Errorf("%s changed", rel)
+		}
+	}
+	for rel := range owned {
+		text := c.ReadFile(c.DataPath(filepath.FromSlash(rel)))
+		if text != JSONIndent(Must(text), 1) {
+			t.Errorf("%s not rewritten: %q", rel, text)
+		}
+	}
+	for _, want := range []string{"archive/", "cert-worktrees/", "cert-plans-stale/", "efficiency/2026-W48.md",
+		"tests_inventory_runs/notes.txt", "ready-admission.json.stale-1796"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("skipped entry %s not reported:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "locks") {
+		t.Errorf("locks reported:\n%s", out)
+	}
+}
+
+func TestMigrateDataResumesAfterAnInterruptedRun(t *testing.T) {
+	c := pythonEraFixture(t)
+	// A run that rewrote some files and then stopped leaves the format at 0;
+	// running again finishes, and a third run changes nothing.
+	if _, err := rewriteJSONFile(c.DataPath("state.json")); err != nil {
+		t.Fatal(err)
+	}
+	if r := c.Try("status"); r.Code != 1 {
+		t.Fatal("partly migrated data accepted")
+	}
+	c.Command("migrate-data")
+	before := c.ReadFile(c.DataPath("state.json"))
+	if out := c.Command("migrate-data").Stdout; strings.Contains(out, "->") {
+		t.Fatal(out)
+	}
+	if c.ReadFile(c.DataPath("state.json")) != before {
+		t.Fatal("rewritten twice")
 	}
 }
 

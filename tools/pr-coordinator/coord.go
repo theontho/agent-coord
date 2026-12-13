@@ -435,3 +435,6 @@ func sortByNumber(list []any) {
 		return list[i].(*Map).Int("number") < list[j].(*Map).Int("number")
 	})
 }
+
+// Data files this area writes (migrated by migrate-data).
+var _ = ownDataFiles("state.json", "questions.json", "agent_questions.json")

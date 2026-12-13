@@ -351,3 +351,6 @@ func azureBudgetMain(args []string) int {
 }
 
 func init() { registerCommand("azure-budget", azureBudgetMain) }
+
+// Data files this area writes (migrated by migrate-data).
+var _ = ownDataFiles("azure-budget.json")

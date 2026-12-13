@@ -344,3 +344,6 @@ func loopsLoop(kind string, args []string) int {
 		loopsSleep(delay)
 	}
 }
+
+// Data files this area writes (migrated by migrate-data).
+var _ = ownDataFiles("triage.jsonl")

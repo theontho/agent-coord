@@ -318,3 +318,6 @@ func certPolicySortedLayers(layers map[string]bool) []string {
 	sort.Strings(out)
 	return out
 }
+
+// Data files this area writes (migrated by migrate-data).
+var _ = ownDataFiles("cert-plans/*.json", "draft-prerequisites-*.json")

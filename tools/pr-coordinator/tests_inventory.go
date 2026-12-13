@@ -1221,3 +1221,6 @@ func evidenceJSONKey(k any) string {
 	}
 	return Str(k)
 }
+
+// Data files this area writes (migrated by migrate-data).
+var _ = ownDataFiles("tests_inventory.json", "tests_inventory_run_list.json", "tests_inventory_activity.json", "tests_inventory_runs/*.json")
