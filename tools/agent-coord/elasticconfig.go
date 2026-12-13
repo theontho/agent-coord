@@ -30,6 +30,7 @@ type ElasticConfig struct {
 	GrowMargin float64
 
 	Projects map[string]float64 // [projects.NAME] weight
+	Ports    PortConfig         // [ports] (ports.go); zero: the defaults
 	Errors   []string
 }
 
@@ -98,7 +99,7 @@ func loadConfig(path string) *ElasticConfig {
 	}
 	for _, key := range sortedKeys(data) {
 		value := data[key]
-		if key == "projects" {
+		if key == "projects" || key == "ports" {
 			continue
 		}
 		setting, known := configSettings[key]
@@ -134,6 +135,9 @@ func loadConfig(path string) *ElasticConfig {
 			}
 			config.Projects[name] = weight
 		}
+	}
+	if raw, ok := data["ports"]; ok {
+		loadPortsConfig(config, path, raw)
 	}
 	return config
 }

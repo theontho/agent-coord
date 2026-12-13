@@ -324,6 +324,7 @@ func newCoordinator(stateFile string, o Options) *Coordinator {
 		}
 	}
 	c.prune()
+	c.sweepPorts()
 	c.sweepTmp()
 	return c
 }
@@ -555,6 +556,7 @@ func (c *Coordinator) logEnd(x *Lease, held bool, extra map[string]any) {
 	delete(c.tel, x.ID)
 	delete(c.telGroups, x.ID)
 	delete(c.telFoundAt, x.ID)
+	c.releaseLeasePorts(x.ID)
 	c.endTmp(x.ID, rec)
 }
 
@@ -908,6 +910,7 @@ func (c *Coordinator) forgetStale(now float64) bool {
 			changed = true
 		}
 	}
+	changed = c.forgetPorts() || changed
 	for name := range c.State.Read {
 		if _, ok := c.State.Agents[name]; !ok && !busy[name] {
 			delete(c.State.Read, name)

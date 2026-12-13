@@ -170,6 +170,7 @@ type State struct {
 	Next     int                   `json:"next"`
 	Alerts   []*Alert              `json:"alerts,omitempty"`   // active alerts (alerts.go)
 	Failures map[string][]float64  `json:"failures,omitempty"` // unattended runs' recent failures in a row
+	Ports    []*PortBlock          `json:"ports,omitempty"`    // held port blocks (ports.go)
 }
 
 func newState() *State {

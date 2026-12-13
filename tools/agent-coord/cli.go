@@ -25,7 +25,7 @@ QUOTA
       and ranks them: those that could start it first, then by free cores.
   agent-coord run [--io] [--cores N|MIN:MAX] [--mem SIZE] [--peak SIZE] --label TEXT [--exclusive | --exclusive-lock NAME]
                   [--headroom N] [--expect D] [--max-wait D] [--priority ship]
-                  [--detach --unit NAME] [--shared-tmp] [--core-dumps] [--jobserver]
+                  [--detach --unit NAME] [--shared-tmp] [--core-dumps] [--jobserver] [--ports N]
                   [--notify-on-fail AGENT|all] [--notify-signal] [--project NAME] -- CMD ...
       Wait in line until N cores and SIZE of RAM are free, then run CMD capped
       at them (systemd scope: CPUQuota, MemoryMax; exceeding MemoryMax kills
@@ -67,6 +67,10 @@ QUOTA
                 CARGO_MAKEFLAGS (-jN --jobserver-auth=fifo:PATH); call make
                 without -j, which would start a jobserver of its own. Elastic
                 grants add slots, and a shrink withholds them as jobs finish.
+  --ports N     A block of N free TCP ports for the lease, freed when it
+                ends: AGENT_COORD_PORT_BASE, AGENT_COORD_PORTS (and PORT when
+                N is 1). For ports that stay put across runs use
+                agent-coord ports.
   --project NAME   Fair-share group: counts on its own only if NAME is listed
                 under [projects.NAME] in the config; otherwise the project is
                 the git repository (its main checkout's folder, worktrees
@@ -131,6 +135,12 @@ RESOURCES
       Own NAME (a VM, the GPU, the NAS link ...) until unlock, PID exits or
       D passes. Fails if someone else holds it.
   agent-coord unlock NAME [--force]
+  agent-coord ports [--count N] [--json]
+      Print the first port of this worktree's (agent's) block of N (default
+      20) ports from the pool ([ports] range = "20000-29999", block = 20 in
+      the config), skipping ports something listens on. Sticky: the same
+      block every time, until --release or the agent goes unseen for 7 days.
+  agent-coord ports --release | --list [--json]
   run refuses to work or write on the HDD archive pool (ZFS, /mnt/nas): its
   working directory, or -o/--outdir/-T/--tmp-dir/... values there. Reading
   references from it is fine. --allow-archive overrides (archiving a result).
@@ -291,6 +301,10 @@ type Args struct {
 	Repo            string // the repository the job runs in (set by validate)
 	NotifySignal    bool
 	Jobserver       bool // run --jobserver
+	Ports           int  // run --ports N
+	Count           int  // ports --count N
+	ReleasePorts    bool // ports --release
+	ListPorts       bool // ports --list
 	Mem             *int64
 	Peak            *int64
 	Hosts           string
@@ -426,7 +440,7 @@ func flagOpt(name string, dest func(a *Args) *bool) option {
 }
 
 var subcommands = []string{"run", "hold", "check", "status", "poll", "phase", "history", "alerts", "report",
-	"send", "inbox", "agents", "lock", "unlock", "release", "demote", "serve", "service"}
+	"send", "inbox", "agents", "lock", "unlock", "release", "demote", "serve", "service", "ports"}
 
 // optionsFor lists a subcommand's options and its required ones.
 func optionsFor(action string) ([]option, []string) {
@@ -485,10 +499,17 @@ func optionsFor(action string) ([]option, []string) {
 				strOpt("--notify-on-fail", func(a *Args) *string { return &a.NotifyOnFail }),
 				flagOpt("--notify-signal", func(a *Args) *bool { return &a.NotifySignal }),
 				flagOpt("--jobserver", func(a *Args) *bool { return &a.Jobserver }),
+				valueOpt("--ports", parsePortCount, func(a *Args) *int { return &a.Ports }),
 			)
 		}
 	case "status", "poll":
 		opts = append(opts, flagOpt("--json", func(a *Args) *bool { return &a.JSON }))
+	case "ports":
+		opts = append(opts,
+			valueOpt("--count", parsePortCount, func(a *Args) *int { return &a.Count }),
+			flagOpt("--release", func(a *Args) *bool { return &a.ReleasePorts }),
+			flagOpt("--list", func(a *Args) *bool { return &a.ListPorts }),
+			flagOpt("--json", func(a *Args) *bool { return &a.JSON }))
 	case "demote":
 		opts = append(opts, valueOpt("--headroom", parseFloatArg, func(a *Args) *float64 { return &a.Headroom }))
 	case "phase":
@@ -738,6 +759,12 @@ func validate(a *Args) error {
 	if a.Action == "hold" && !((a.PID != nil && *a.PID != 0) || (a.Pidfile != nil && *a.Pidfile != "") || a.Unit != "") {
 		return perr("hold requires --pid, --pidfile or --unit")
 	}
+	if a.Action == "ports" && a.ReleasePorts && (a.ListPorts || a.Count > 0) {
+		return perr("ports --release takes no --count or --list")
+	}
+	if a.Action == "ports" && a.ListPorts && a.Count > 0 {
+		return perr("ports --list takes no --count")
+	}
 	if a.Action == "run" && a.Detach != (a.Unit != "") {
 		return perr("run --detach and --unit NAME must be used together")
 	}
@@ -812,6 +839,8 @@ func dispatch(a *Args) error {
 		err = cmdInbox(a)
 	case "agents":
 		err = cmdAgents(a)
+	case "ports":
+		err = cmdPorts(a)
 	case "release":
 		_, err = request(map[string]any{"op": "release", "id": a.ID})
 	case "demote":
@@ -1329,6 +1358,10 @@ func cmdStatus(a *Args) error {
 			out("  disk   %-22s %s free, %s reserved", mount, humanV(d["free"]), humanV(d["reserved"]))
 		}
 	}
+	ports, _ := s["ports"].([]any)
+	for _, item := range ports {
+		out("%s", portsLine(item))
+	}
 	watchers, _ := s["watchers"].([]any)
 	for _, item := range watchers {
 		w, _ := item.(map[string]any)
@@ -1350,7 +1383,7 @@ func cmdStatus(a *Args) error {
 		out("  vm     running %4s cores %6s            %s (pid %s, measured)", gv(vm["cores"]), humanV(vm["mem"]),
 			name, gv(vm["pid"]))
 	}
-	if len(rows) == 0 && len(vms) == 0 && len(watchers) == 0 {
+	if len(rows) == 0 && len(vms) == 0 && len(watchers) == 0 && len(ports) == 0 {
 		out("  nothing held")
 	}
 	return nil
