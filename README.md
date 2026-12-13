@@ -30,11 +30,13 @@ local `go build`.
 
 ```sh
 cd tools/agent-coord && go vet ./... && go test ./...
-cd tools/pr-coordinator && python3 -m unittest discover -q
+cd tools/pr-coordinator && go vet ./... && go test ./...
 ```
 
 agent-coord's tests run on Linux, macOS and Windows; the elastic-lease
-end-to-end test (`e2e_elastic.sh`) needs a systemd user session.
+end-to-end test (`e2e_elastic.sh`) needs a systemd user session. pr-coord's
+tests run on Linux and macOS (Windows is vetted and built) with Git and
+`python3`, which their fake `gh`, `ssh` and gate scripts use.
 
 The history of both tools before December 2026 was carried over from
 skill-dump; `theontho/skill-dump#N` in older commit messages refers to pull

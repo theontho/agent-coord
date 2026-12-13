@@ -5,7 +5,9 @@
 Linux/macOS with Git and `gh`; remote features use SSH, `rt` also uses rsync,
 and resource probes and leases can use `agent-coord`. Windows can be a remote
 certification/JUnit worker and run remote implementers. Installing the command
-does not start anything.
+does not start anything. It replaced an earlier Python implementation with
+the same commands, configuration and data files (see this directory's history
+before the Go port).
 
 Regular expressions in the configuration (`lane.generated`,
 `drafts.reviewer_pattern`, test and agent patterns) use Go's RE2 syntax, which
@@ -584,5 +586,5 @@ evidence when available.
 
 For browser verification on a populated copy, run the standalone script
 `python3 browser_smoke.py --base http://127.0.0.1:8787 --out out/browser.json`.
-This optional test needs Python, Chromium and `websocket-client`; the tool and
-its test suite do not.
+This optional test needs Python, Chromium and `websocket-client`; the tool
+does not.

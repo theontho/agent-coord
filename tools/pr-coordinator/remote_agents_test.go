@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -833,39 +832,6 @@ func TestPosixHostsKeepTheTmuxLaunch(t *testing.T) {
 	for _, flags := range [][]string{{"--list"}, {"--stop"}, {"--lines", "5"}} {
 		_, _, _, _, exc := e.run("remote-agent", agentsRunOpts{}, append([]string{"posix", "a1"}, flags...)...)
 		agentsAssertExit(t, exc, strings.Join(flags, " "))
-	}
-}
-
-// The remote scripts and the POSIX launch text are byte-identical to the
-// Python module's (the hosts run exactly what they ran before).
-func TestRemoteAgentScriptsMatchPython(t *testing.T) {
-	if _, err := os.Stat(filepath.Join(toolDir(), "remote_agents_windows.py")); err != nil {
-		t.Skip("Python reference removed")
-	}
-	if _, err := exec.LookPath("python3"); err != nil {
-		t.Skip("python3 not installed")
-	}
-	script := `import json, remote_agents as r, remote_agents_windows as w
-print(json.dumps({k: getattr(w, k) for k in ("NATIVE", "HELPERS", "BOOT", "BOOT_ENCODED", "RUN", "HOLDER",
-    "START", "LIST", "TAIL", "KILL", "ENV_PREPARE", "ENV", "HOLDER_FACTS")} | {"POSIX_START": r.START, "ENV_SESSION": r.ENV_SESSION}))`
-	cmd := exec.Command("python3", "-c", script)
-	cmd.Dir = toolDir()
-	out, err := cmd.Output()
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := Must(string(out)).(*Map)
-	got := map[string]string{
-		"NATIVE": remoteAgentsWindowsNative, "HELPERS": remoteAgentsWindowsHelpers, "BOOT": remoteAgentsWindowsBoot,
-		"BOOT_ENCODED": remoteAgentsWindowsBootEncoded, "RUN": remoteAgentsWindowsRun, "HOLDER": remoteAgentsWindowsHolder,
-		"START": remoteAgentsWindowsStart, "LIST": remoteAgentsWindowsList, "TAIL": remoteAgentsWindowsTail,
-		"KILL": remoteAgentsWindowsKill, "ENV_PREPARE": remoteAgentsWindowsEnvPrepare, "ENV": remoteAgentsWindowsEnv,
-		"HOLDER_FACTS": remoteAgentsWindowsHolderFacts, "POSIX_START": remoteAgentsStart, "ENV_SESSION": remoteAgentsEnvSession,
-	}
-	for _, k := range want.Keys() {
-		if got[k] != want.Str(k) {
-			t.Errorf("%s differs from the Python module", k)
-		}
 	}
 }
 

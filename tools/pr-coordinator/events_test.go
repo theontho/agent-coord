@@ -13,70 +13,31 @@ import (
 	"time"
 )
 
-// readPythonImpl reports whether the CLI under test is the Python reference.
-func readPythonImpl() bool { return os.Getenv("PR_COORD_IMPL") == "python" }
-
 // readDashboard renders a dashboard function (page or events_panel) for the
-// fixture's project. Only the Python reference can render it until the Go
-// dashboard lands; ok is false for Go (those assertions need dashboard).
+// fixture's project in process.
 func readDashboard(c *Fixture, function string) (string, bool) {
 	c.T.Helper()
-	if !readPythonImpl() {
-		p, err := NewProject("gadgets", ProjectOpts{ConfigFile: c.Config, DataDir: c.Data, ReadConfig: true})
-		if err != nil {
-			c.T.Fatal(err)
-		}
-		old := P
-		P = p
-		defer func() { P = old }()
-		switch function {
-		case "page":
-			return dashboardPage(), true
-		case "events_panel":
-			return dashboardEventsPanel(), true
-		}
-		c.T.Fatalf("unknown dashboard function %s", function)
-	}
-	script := `import sys
-sys.path.insert(0, sys.argv[1])
-import runtime
-runtime.P = runtime.Project("gadgets", config_file=sys.argv[2], data_dir=sys.argv[3])
-import dashboard
-sys.stdout.write(getattr(dashboard, sys.argv[4])())
-`
-	cmd := exec.Command("python3", "-c", script, toolDir(), c.Config, c.Data, function)
-	cmd.Dir, cmd.Env = c.Root, c.Env
-	out, err := cmd.Output()
+	p, err := NewProject("gadgets", ProjectOpts{ConfigFile: c.Config, DataDir: c.Data, ReadConfig: true})
 	if err != nil {
-		stderr := ""
-		if ee, ok := err.(*exec.ExitError); ok {
-			stderr = string(ee.Stderr)
-		}
-		c.T.Fatalf("dashboard.%s: %v\n%s", function, err, stderr)
+		c.T.Fatal(err)
 	}
-	return string(out), true
+	old := P
+	P = p
+	defer func() { P = old }()
+	switch function {
+	case "page":
+		return dashboardPage(), true
+	case "events_panel":
+		return dashboardEventsPanel(), true
+	}
+	c.T.Fatalf("unknown dashboard function %s", function)
+	return "", false
 }
 
-// readGoHas reports whether the Go build implements a command (dispatch
-// fails for commands whose modules are not ported yet).
-func readGoHas(c *Fixture, command string) bool {
-	cmd := exec.Command(implArgv(c.T)[0], "--project", c.Project, "--config", c.Config, "--data-dir", c.Data, command, "--help")
-	cmd.Dir, cmd.Env = c.Root, c.Env
-	return cmd.Run() == nil
-}
-
-// readStartService starts `run --port 0` in the background. The Go build
-// starts only event-collect (the part these tests exercise) until its
-// dashboard and collect loops are ported.
-// It waits until the collector holds its lock so waiters never race it.
+// readStartService starts `run --port 0` in the background and waits until
+// the collector holds its lock so waiters never race it.
 func readStartService(c *Fixture) *Proc2 {
-	var service *Proc2
-	if readPythonImpl() || (readGoHas(c, "dashboard") && readGoHas(c, "collect")) {
-		service = c.Background("run", "--port", "0")
-	} else {
-		c.T.Log("needs dashboard: Go run unavailable; starting event-collect alone")
-		service = c.Background("event-collect")
-	}
+	service := c.Background("run", "--port", "0")
 	c.WaitUntil(func() bool { return readLockHeld(c, "event-collect.lock") })
 	return service
 }

@@ -4,7 +4,6 @@ package main
 
 import (
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -408,18 +407,6 @@ func TestReadyBotNeedsExactHeadAdmissionBeforeTrainEnqueue(t *testing.T) {
 	AssertEqualJSON(t, c.ReadJSON(train), rows)
 
 	outcome := func(sha string) string {
-		if !landingIsGo() {
-			script := "import sys\nimport runtime\n" +
-				"runtime.P = runtime.Project('gadgets', config_file=sys.argv[1], data_dir=sys.argv[2])\n" +
-				"from landing import enqueue_result\nprint(enqueue_result(7, sys.argv[3])[0].name)\n"
-			cmd := exec.Command("python3", "-c", script, c.Config, c.Data, sha)
-			cmd.Dir, cmd.Env = toolDir(), c.Env
-			out, err := cmd.Output()
-			if err != nil {
-				t.Fatal(err)
-			}
-			return strings.TrimSpace(string(out))
-		}
 		landingInProcess(c)
 		r, _, _ := landingEnqueueResult(7, sha, false, nil)
 		return r.String()
