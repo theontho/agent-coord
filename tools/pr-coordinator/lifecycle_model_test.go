@@ -3,9 +3,12 @@ package main
 // Exercise dashboard timing from representative API/coordinator records.
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
 
 const readEpoch = 1795500000
@@ -50,9 +53,10 @@ func TestQueueExitsAndParallelJobsAreCountedOnce(t *testing.T) {
 		NewMap("id", 12, "name", "macos / test", "created_at", readISO(10), "started_at", readISO(20),
 			"completed_at", readISO(40), "conclusion", "success", "html_url", readLink+"/job/12", "run_attempt", 2),
 	}
-	result := lifecycleModelBuild(1, pr, []any{hosted}, map[int][]any{1: jobs}, NewMap(), NewMap(), []any{checks},
-		NewMap("log", []any{}, "certs", []any{}), nil, lmNone, readEpoch+100)
-	stats := lifecycleModelSummarize([]any{result})
+	series := lifecycleModelBuild(1, decodeAs[*ghPR](t, pr), []ghRun{decodeAs[ghRun](t, hosted)},
+		map[int][]ghJob{1: decodeAs[[]ghJob](t, jobs)}, nil, nil, []ghRun{decodeAs[ghRun](t, checks)},
+		&lcHistory{}, nil, lmNone, readEpoch+100)
+	result, stats := asMap(t, series), asMap(t, lifecycleModelSummarize([]*lcSeries{series}))
 	phases := map[string]*Map{}
 	for _, p := range stats.List("phases") {
 		phases[p.(*Map).Str("phase")] = p.(*Map)
@@ -99,8 +103,8 @@ func TestCertificationWithoutStartIsNotElapsedRunTime(t *testing.T) {
 		"events", []any{NewMap("__typename", "HeadRefForcePushedEvent", "createdAt", readISO(15), "afterCommit", NewMap("oid", "new"))},
 	)
 	statuses := NewMap("old", []any{NewMap("context", "local-ci/macos-arm64", "state", "failure", "created_at", readISO(10), "target_url", nil)})
-	result := lifecycleModelBuild(1, pr, []any{}, map[int][]any{}, NewMap(), statuses, []any{},
-		NewMap("log", []any{}, "certs", []any{}), nil, lmNone, readEpoch+20)
+	result := asMap(t, lifecycleModelBuild(1, decodeAs[*ghPR](t, pr), nil, map[int][]ghJob{}, nil,
+		decodeAs[map[string][]ghStatus](t, statuses), nil, &lcHistory{}, nil, lmNone, readEpoch+20))
 	var cert *Map
 	for _, s := range result.List("segments") {
 		if s.(*Map).Str("phase") == "cert" {
@@ -117,4 +121,24 @@ func TestCertificationWithoutStartIsNotElapsedRunTime(t *testing.T) {
 	if Idx(result, "waste", 0, "kind") != "superseded_certs" {
 		t.Fatal(JSONCompact(result.Get("waste")))
 	}
+}
+
+// decodeAs converts a dynamic test value to a typed record through JSON.
+func decodeAs[T any](t *testing.T, v any) T {
+	t.Helper()
+	var out T
+	if err := json.Unmarshal([]byte(JSONCompact(v)), &out); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// asMap is a typed record as the *Map its JSON decodes to.
+func asMap(t *testing.T, v any) *Map {
+	t.Helper()
+	raw, err := state.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return Must(string(raw)).(*Map)
 }

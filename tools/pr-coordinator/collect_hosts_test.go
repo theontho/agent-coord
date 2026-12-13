@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/config"
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
 
 func TestHostSnapshotReportsIoLeaseAsWork(t *testing.T) {
@@ -15,12 +16,12 @@ func TestHostSnapshotReportsIoLeaseAsWork(t *testing.T) {
 		return "  L17 held    1-core cap, 0 used   0.5G     5 min  dev: download (pid 17)\n"
 	})
 	snapshot := collectHostsLeases(nil)
-	if !snapshot.Truthy("reachable") {
-		t.Fatal(JSONCompact(snapshot))
+	if !snapshot.Reachable {
+		t.Fatalf("%+v", snapshot)
 	}
 	var rows [][2]string
-	for _, row := range snapshot.List("leases") {
-		rows = append(rows, [2]string{row.(*Map).Str("state"), row.(*Map).Str("label")})
+	for _, row := range snapshot.Leases {
+		rows = append(rows, [2]string{row.State, row.Label})
 	}
 	if len(rows) != 1 || rows[0] != [2]string{"held", "dev: download"} {
 		t.Fatal(rows)
@@ -106,18 +107,18 @@ func TestRegisteredDetachedDriverPreventsIdleEvenWithoutCpuUse(t *testing.T) {
 			status.Set("busy_cores", 0)
 			Patch(t, &collectHostsRun, func(cmd []string, timeout float64) string { return JSONCompact(status) })
 			observation := collectHostsLeases([]string{"ssh", "worker-alias"})
-			state := NewMap("hosts", NewMap("worker", observation))
+			s := &state.State{Hosts: map[string]*state.Host{"worker": observation}}
 			for _, now := range []float64{0, 60, 120} {
-				hostActivityUpdateIdle(state, project, &now)
-				if got := eventsIdleHosts(state, project, now); len(got) != 0 {
+				hostActivityUpdateIdle(s, project, &now)
+				if got := eventsIdleHosts(stateMap(t, s), project, now); len(got) != 0 {
 					t.Fatal(got)
 				}
 			}
-			state.Map("hosts").Set("worker", NewMap("reachable", true))
+			s.Hosts["worker"] = &state.Host{Reachable: true}
 			for _, now := range []float64{180, 240} {
-				hostActivityUpdateIdle(state, project, &now)
+				hostActivityUpdateIdle(s, project, &now)
 			}
-			if got := eventsIdleHosts(state, project, 240); len(got) == 0 {
+			if got := eventsIdleHosts(stateMap(t, s), project, 240); len(got) == 0 {
 				t.Fatal("worker did not become idle")
 			}
 		})

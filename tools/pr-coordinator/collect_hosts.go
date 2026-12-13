@@ -4,12 +4,16 @@ package main
 // MacBook) into state.json.
 
 import (
-	"fmt"
+	"cmp"
+	"encoding/json"
+	"maps"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
 
 var (
@@ -37,81 +41,96 @@ var collectHostsRun = func(cmd []string, timeout float64) string {
 // collectHostsTime is time.time (patched by tests).
 var collectHostsTime = UnixNow
 
-// pyFormatG is f"{x:g}".
-func pyFormatG(v any) string {
-	f, _ := AsFloat(v)
-	return strconv.FormatFloat(f, 'g', 6, 64)
+// agentCoordStatus is the part of `agent-coord status --json` read here.
+type agentCoordStatus struct {
+	Leases    *[]agentCoordLease `json:"leases"`
+	Queue     []agentCoordLease  `json:"queue"`
+	BusyCores *float64           `json:"busy_cores"`
+	Locks     json.RawMessage    `json:"locks"` // name -> details
+}
+
+type agentCoordLease struct {
+	ID                string            `json:"id"`
+	Agent             string            `json:"agent"`
+	Label             string            `json:"label"`
+	Cores             float64           `json:"cores"`
+	Mem               float64           `json:"mem"`
+	ClaimedMem        *float64          `json:"claimed_mem"`
+	Granted           *float64          `json:"granted"`
+	Asked             *float64          `json:"asked"`
+	Unit              string            `json:"unit"`
+	RunUnit           string            `json:"run_unit"`
+	ExclusiveWarnings map[string]string `json:"exclusive_warnings"`
+	MissingSince      json.RawMessage   `json:"missing_since"`
+	Locks             []string          `json:"locks"`
+}
+
+// lockNames returns the names of a locks object (or list).
+func lockNames(raw json.RawMessage) []string {
+	var byName map[string]json.RawMessage
+	if json.Unmarshal(raw, &byName) == nil {
+		return slices.Collect(maps.Keys(byName))
+	}
+	var names []string
+	_ = json.Unmarshal(raw, &names)
+	return names
 }
 
 // collectHostsLeases reads a host's agent-coord status; prefix is the ssh
 // argv, or nil for the controller.
-func collectHostsLeases(prefix []string) *Map {
+func collectHostsLeases(prefix []string) *state.Host {
 	cmd := []string{"agent-coord", "status", "--json"}
 	if prefix != nil {
 		cmd = append(append([]string{}, prefix...), "agent-coord status --json")
 	}
 	out := collectHostsRun(cmd, 30)
-	snapshot, _ := JSONLoadsString(out)
-	if sm, ok := snapshot.(*Map); ok {
-		if _, isList := sm.Get("leases").([]any); isList {
-			now := collectHostsTime()
-			rows := []any{}
-			for _, ks := range [][2]string{{"leases", "held"}, {"queue", "waiting"}} {
-				for _, item := range eventsIter(sm.GetOr(ks[0], []any{})) {
-					x := item.(*Map)
-					id := Idx(x, "id")
-					cores := Idx(x, "cores")
-					memV := Idx(x, "mem")
-					if x.Has("claimed_mem") {
-						memV = x.Get("claimed_mem")
-					}
-					mem, _ := AsFloat(memV)
-					granted := x.GetOr("granted", x.GetOr("asked", now))
-					g, _ := AsFloat(granted)
-					minutes := max(0, roundInt((now-g)/60))
-					unit := x.Get("unit")
-					if !Truthy(unit) {
-						unit = x.Get("run_unit")
-					}
-					warnings := []any{}
-					if w, ok := x.GetOr("exclusive_warnings", NewMap()).(*Map); ok {
-						warnings = w.Values()
-					}
-					rows = append(rows, NewMap(
-						"id", id,
-						"state", ks[1],
-						"cores", cores,
-						"mem", FormatFloat(mem/(1024*1024*1024), 1)+"G",
-						"minutes", minutes,
-						"label", fmt.Sprintf("%s: %s", Str(Idx(x, "agent")), Str(Idx(x, "label"))),
-						"unit", unit,
-						"detached", x.Truthy("run_unit"),
-						"restarting", x.Has("missing_since"),
-						"warnings", warnings,
-					))
+	var status agentCoordStatus
+	if json.Unmarshal([]byte(out), &status) == nil && status.Leases != nil {
+		now := collectHostsTime()
+		var rows []state.Lease
+		for _, part := range []struct {
+			leases []agentCoordLease
+			state  string
+		}{{*status.Leases, "held"}, {status.Queue, "waiting"}} {
+			for _, x := range part.leases {
+				mem := x.Mem
+				if x.ClaimedMem != nil {
+					mem = *x.ClaimedMem
 				}
-			}
-			busy := sm.Get("busy_cores")
-			names := map[string]bool{}
-			for _, n := range eventsIter(sm.GetOr("locks", NewMap())) {
-				names[Str(n)] = true
-			}
-			for _, l := range sm.List("leases") {
-				for _, n := range eventsIter(eventsGetOr(l, "locks", []any{})) {
-					names[Str(n)] = true
+				since := now
+				if x.Granted != nil {
+					since = *x.Granted
+				} else if x.Asked != nil {
+					since = *x.Asked
 				}
+				var warnings []string
+				for _, k := range slices.Sorted(maps.Keys(x.ExclusiveWarnings)) {
+					warnings = append(warnings, x.ExclusiveWarnings[k])
+				}
+				rows = append(rows, state.Lease{
+					ID:         x.ID,
+					State:      part.state,
+					Cores:      x.Cores,
+					Mem:        FormatFloat(mem/(1024*1024*1024), 1) + "G",
+					Minutes:    state.Minutes{N: max(0, roundInt((now-since)/60))},
+					Label:      x.Agent + ": " + x.Label,
+					Unit:       cmp.Or(x.Unit, x.RunUnit),
+					Detached:   x.RunUnit != "",
+					Restarting: len(x.MissingSince) > 0,
+					Warnings:   warnings,
+				})
 			}
-			locks := make([]string, 0, len(names))
-			for n := range names {
-				locks = append(locks, n)
-			}
-			sort.Strings(locks)
-			summary := ""
-			if busy != nil {
-				summary = "cores busy now (measured): " + pyFormatG(busy)
-			}
-			return NewMap("leases", rows, "locks", ToAny(locks), "summary", summary, "reachable", true)
 		}
+		locks := lockNames(status.Locks)
+		for _, l := range *status.Leases {
+			locks = append(locks, l.Locks...)
+		}
+		slices.Sort(locks)
+		summary := ""
+		if status.BusyCores != nil {
+			summary = "cores busy now (measured): " + strconv.FormatFloat(*status.BusyCores, 'g', 6, 64)
+		}
+		return &state.Host{Reachable: true, Leases: rows, Locks: slices.Compact(locks), Summary: summary}
 	}
 	// Old hosts may not accept --json. If they returned text anyway, use it;
 	// otherwise retry the legacy command with only a short probe.
@@ -122,32 +141,29 @@ func collectHostsLeases(prefix []string) *Map {
 		}
 		out = collectHostsRun(cmd, 5)
 	}
-	rows := []any{}
-	summary := ""
+	host := &state.Host{Reachable: out != ""}
 	for _, line := range splitLines(out) {
 		if strings.Contains(line, "cores busy now") {
-			summary = strings.TrimSpace(line)
+			host.Summary = strings.TrimSpace(line)
 		}
 		if m := collectHostsLease.FindStringSubmatch(line); m != nil {
 			label := strings.TrimSpace(collectHostsPidRe.ReplaceAllString(m[6], ""))
-			label = collectHostsFreeRe.ReplaceAllString(label, "")
-			rows = append(rows, NewMap(
-				"id", m[1],
-				"state", m[2],
-				"cores", parseFloat(m[3]),
-				"mem", m[4],
-				"minutes", parseInt(m[5]),
-				"label", label,
-			))
+			cores, _ := strconv.ParseFloat(m[3], 64)
+			minutes, _ := strconv.Atoi(m[5])
+			host.Leases = append(host.Leases, state.Lease{
+				ID:      m[1],
+				State:   m[2],
+				Cores:   cores,
+				Mem:     m[4],
+				Minutes: state.Minutes{N: minutes},
+				Label:   collectHostsFreeRe.ReplaceAllString(label, ""),
+			})
 		}
-	}
-	locks := []any{}
-	for _, line := range splitLines(out) {
 		if m := collectHostsHostLock.FindStringSubmatch(line); m != nil {
-			locks = append(locks, m[1])
+			host.Locks = append(host.Locks, m[1])
 		}
 	}
-	return NewMap("leases", rows, "locks", locks, "summary", summary, "reachable", out != "")
+	return host
 }
 
 // pySplitN is str.split(None, maxsplit).
@@ -170,7 +186,7 @@ func pySplitN(s string, maxsplit int) []string {
 	return out
 }
 
-func collectHostsProcessProbe(host, probe string, timeout float64) *Map {
+func collectHostsProcessProbe(host, probe string, timeout float64) *state.Host {
 	alias := P.HostSpec(host).ProcessProbeSSH
 	ssh := P.SSH(host)
 	if alias != "" && len(ssh) > 0 {
@@ -181,89 +197,81 @@ func collectHostsProcessProbe(host, probe string, timeout float64) *Map {
 		cmd = append(append([]string{}, ssh...), probe)
 	}
 	out := collectHostsRun(cmd, timeout)
-	rows := []any{}
+	result := &state.Host{Reachable: out != ""}
 	lines := splitLines(out)
 	for i := 0; i+1 < len(lines); i++ {
 		parts := pySplitN(lines[i], 2)
 		if len(parts) != 3 {
 			continue
 		}
-		cpu, err := TryValue(func() float64 { return parseFloat(parts[0]) }, "ValueError")
-		if err != nil {
+		cpu, err := strconv.ParseFloat(parts[0], 64)
+		if err != nil || cpu < 50 {
 			continue
 		}
-		if cpu >= 50 {
-			command := parts[2]
-			label := ""
-			if m := collectHostsTagRe.FindStringSubmatch(command); m != nil {
-				label = m[1] + ": "
-			}
-			label += filepath.Base(strings.Fields(command)[0])
-			rows = append(rows, NewMap(
-				"state", "running",
-				"cores", roundTo(cpu/100, 1),
-				"minutes", parts[1],
-				"label", label,
-			))
+		command := parts[2]
+		label := ""
+		if m := collectHostsTagRe.FindStringSubmatch(command); m != nil {
+			label = m[1] + ": "
+		}
+		label += filepath.Base(strings.Fields(command)[0])
+		result.Leases = append(result.Leases, state.Lease{
+			State:   "running",
+			Cores:   roundTo(cpu/100, 1),
+			Minutes: state.Minutes{Text: parts[1]},
+			Label:   label,
+		})
+	}
+	if len(lines) > 0 {
+		if load := strings.TrimSpace(lines[len(lines)-1]); load != "" {
+			result.Summary = "load " + load
 		}
 	}
-	load := ""
-	if len(lines) > 0 {
-		load = strings.TrimSpace(lines[len(lines)-1])
+	if len(result.Leases) > 8 {
+		result.Leases = result.Leases[:8]
 	}
-	summary := ""
-	if load != "" {
-		summary = "load " + load
-	}
-	if len(rows) > 8 {
-		rows = rows[:8]
-	}
-	return NewMap("leases", rows, "summary", summary, "reachable", out != "")
+	return result
 }
 
 func collectHostsMain(args []string) int {
-	hosts := NewMap()
-	var controller *Map
+	hosts := map[string]*state.Host{}
+	var controller *state.Host
 	for _, host := range P.Cfg.Hosts {
 		key := host.Key
 		switch {
 		case host.AgentCoord:
 			if ssh := P.SSH(key); len(ssh) > 0 {
-				hosts.Set(key, collectHostsLeases(ssh))
+				hosts[key] = collectHostsLeases(ssh)
 			} else {
 				if controller == nil {
 					controller = collectHostsLeases(nil)
 				}
-				hosts.Set(key, controller)
+				hosts[key] = controller
 			}
-			if !Truthy(Idx(hosts, key, "reachable")) && host.ProcessProbe != "" {
+			if !hosts[key].Reachable && host.ProcessProbe != "" {
 				probe := collectHostsProcessProbe(key, host.ProcessProbe, 5)
-				probe.Set("activity_known", false)
-				hosts.Set(key, probe)
+				probe.ActivityKnown = new(false)
+				hosts[key] = probe
 			}
 		case host.ProcessProbe != "":
-			hosts.Set(key, collectHostsProcessProbe(key, host.ProcessProbe, 40))
+			hosts[key] = collectHostsProcessProbe(key, host.ProcessProbe, 40)
 		default:
-			hosts.Set(key, NewMap("reachable", P.Reachable(key)))
+			hosts[key] = &state.Host{Reachable: P.Reachable(key)}
 		}
 	}
-	if controller == nil && hosts.Len() > 0 {
+	if controller == nil && len(hosts) > 0 {
 		controller = collectHostsLeases(nil)
 	}
-	release := LockPath(filepath.Join(P.Data, "state.lock"), true)
-	defer release()
-	path := filepath.Join(P.Data, "state.json")
-	state, ok := Load(path, nil).(*Map)
-	if !ok {
-		state = NewMap("prs", []any{}, "machines", []any{}, "log", []any{})
-	}
-	state.Set("hosts", hosts)
-	state.Set("controller_locks", controller.GetOr("locks", []any{}))
-	now := collectHostsTime()
-	state.Set("hosts_at", Strftime("%Y-%m-%d %H:%M:%S", FromUnix(now)))
-	coordDeriveMachines(state, P.Cfg.Hosts, hostActivityUpdateIdle(state, P, &now))
-	Save(path, state)
-	return 0
+	return fail(updateState(func(s *state.State) error {
+		s.Hosts = hosts
+		s.ControllerLocks = nil
+		if controller != nil {
+			s.ControllerLocks = controller.Locks
+		}
+		now := collectHostsTime()
+		s.HostsAt = Strftime("%Y-%m-%d %H:%M:%S", FromUnix(now))
+		coordDeriveMachines(s, P.Cfg.Hosts, hostActivityUpdateIdle(s, P, &now))
+		return nil
+	}))
 }
 
 func init() { registerCommand("hosts", collectHostsMain) }

@@ -14,6 +14,7 @@ import (
 	"sync"
 
 	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/config"
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
 
 const trainWaitingCapacity = "waiting-capacity"
@@ -141,17 +142,14 @@ func trainStatusImpl(n int, stage, note string) {
 }
 
 func trainNeedAgentImpl(n int, why string) {
-	Questions(true, func(qs []any) []any {
-		if qs == nil {
-			qs = []any{}
-		}
-		return append(qs, NewMap(
-			"id", fmt.Sprintf("train-%d-%d", n, int64(UnixNow())),
-			"agent", "landing-train",
-			"pr", fmt.Sprintf("#%d", n),
-			"question", why,
-		))
-	})
+	Check(updateQuestions(true, func(qs []state.Question) ([]state.Question, bool) {
+		return append(qs, state.Question{
+			ID:       state.TextID(fmt.Sprintf("train-%d-%d", n, int64(UnixNow()))),
+			Agent:    "landing-train",
+			PR:       fmt.Sprintf("#%d", n),
+			Question: why,
+		}), true
+	}))
 	trainStatus(n, "blocked", pyPrefix(why, 200))
 }
 

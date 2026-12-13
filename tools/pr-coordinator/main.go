@@ -2,7 +2,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -16,6 +18,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
 
 var stateCommands = []string{"agent", "ask", "answers", "pr", "log", "headline", "machine", "run-state", "cert-state", "sync"}
@@ -385,31 +389,62 @@ func extraCommand(command string, args []string) int {
 			return cl.Fail(err)
 		}
 		if len(rest) == 0 {
-			fmt.Fprintln(app.Stdout, JSONIndent(Load(filepath.Join(P.Data, "agent_questions.json"), []any{}), 1))
+			rows, err := state.LoadQuestions(questionsPath(true))
+			if err != nil {
+				return fail(err)
+			}
+			raw, err := state.Marshal(rows)
+			if err != nil {
+				return fail(err)
+			}
+			fmt.Fprintln(app.Stdout, indentJSON(raw))
 			return 0
 		}
 		qid, answer := rest[0], rest[1:]
 		if len(answer) == 0 {
 			return cl.Fail(usagef("provide the answer"))
 		}
-		update := func(rows []any) []any {
-			for _, r := range rows {
-				row, _ := r.(*Map)
-				if row != nil && Str(row.Get("id")) == qid {
-					row.UpdateKV("answer", strings.Join(answer, " "), "answered_at", Strftime("%Y-%m-%d %H:%M", app.Clock.Now()))
-					return rows
+		found := false
+		update := func(rows []state.Question) ([]state.Question, bool) {
+			for i := range rows {
+				if rows[i].ID.String() == qid {
+					rows[i].Answer = strings.Join(answer, " ")
+					rows[i].AnsweredAt = Strftime("%Y-%m-%d %H:%M", app.Clock.Now())
+					found = true
+					return rows, true
 				}
 			}
-			return nil
+			return rows, false
 		}
-		if !agent && Questions(false, update) != nil {
-			return 0
+		if !agent {
+			if err := updateQuestions(false, update); err != nil || found {
+				return fail(err)
+			}
 		}
-		if Questions(true, update) == nil {
-			panic(ValueError("unknown question " + qid))
+		if err := updateQuestions(true, update); err != nil || found {
+			return fail(err)
 		}
+		return fail(fmt.Errorf("unknown question %s", qid))
 	}
 	return 0
+}
+
+// fail reports err (if any) as the command's failure: exit status 1.
+func fail(err error) int {
+	if err == nil {
+		return 0
+	}
+	fmt.Fprintf(app.Stderr, "pr-coord: %v\n", err)
+	return 1
+}
+
+// indentJSON indents compact JSON by one space per level.
+func indentJSON(raw []byte) string {
+	var b bytes.Buffer
+	if err := json.Indent(&b, raw, "", " "); err != nil {
+		return string(raw)
+	}
+	return b.String()
 }
 
 func main() {

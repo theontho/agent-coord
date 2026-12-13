@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
 
 func TestLifecycleClearsStaleAgentQuestionsWithoutTouchingLiveOnes(t *testing.T) {
@@ -80,4 +82,54 @@ func TestLifecycleClearsStaleAgentQuestionsWithoutTouchingLiveOnes(t *testing.T)
 	AssertEqualJSON(t, c.ReadJSON(owner), Must(`[{"id": 1, "pr": "#1"}]`))
 	c.Command("lifecycle")
 	AssertEqualJSON(t, c.ReadJSON(agent), results)
+}
+
+func TestLifecycleCacheAndHistoryRoundTrip(t *testing.T) {
+	c := NewFixture(t)
+	c.Command("status")
+	project, err := NewProject("gadgets", ProjectOpts{ConfigFile: c.Config, DataDir: c.Data, ReadConfig: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	Patch(t, &P, project)
+	at, _ := lcInstant("2026-11-24 10:00")
+	now := at + 3600
+	pr := Must(`{"createdAt": "2026-11-24T00:00:00Z", "mergedAt": "2026-11-24T09:00:00Z", "state": "MERGED",
+		"isDraft": false, "headRefName": "pr-7-fix", "headRefOid": "abc", "title": "Fix", "author": {"login": "dev"},
+		"events": [{"__typename": "PullRequestReview", "createdAt": "2026-11-24T01:00:00Z", "submittedAt": "2026-11-24T01:05:00Z",
+			"state": "COMMENTED", "url": "https://example/r", "author": {"login": "copilot"}, "commit": {"oid": "abc"}},
+			{"__typename": "HeadRefForcePushedEvent", "createdAt": "2026-11-24T02:00:00Z", "beforeCommit": {"oid": "old"},
+			"afterCommit": {"oid": "abc"}}]}`)
+	jobs := Must(`[{"id": 11, "name": "ubuntu / test", "created_at": "2026-11-24T03:00:00Z", "started_at": "2026-11-24T03:01:00Z",
+		"completed_at": "2026-11-24T03:09:00Z", "labels": ["ubuntu-latest"], "conclusion": "success",
+		"html_url": "https://example/j/11", "run_attempt": 1, "status": "completed"}]`)
+	cache := NewMap(
+		"pr:7", NewMap("at", now-60, "seen", now-60, "value", pr),
+		"jobs:1:1:completed", NewMap("at", now-60, "value", jobs),
+		"unused", NewMap("at", now-60, "seen", now-120, "value", []any{}),
+	)
+	c.WriteJSON(c.DataPath("lifecycle-cache.json"), cache)
+	lc := newLifecycleCache(now)
+	got := cacheGet(lc, "pr:7", 3600, func() (*ghPR, error) { t.Fatal("refetched a fresh record"); return nil, nil }, 0)
+	if got == nil || len(got.Events) != 2 || got.Events[0].Commit.OID != "abc" || got.Events[1].AfterCommit.OID != "abc" {
+		t.Fatalf("%+v", got)
+	}
+	if jobs := cacheGet(lc, "jobs:1:1:completed", 3600, func() ([]ghJob, error) { return nil, nil }, 0); len(jobs) != 1 || jobs[0].Labels[0] != "ubuntu-latest" {
+		t.Fatalf("%+v", jobs)
+	}
+	if err := lc.Save(); err != nil {
+		t.Fatal(err)
+	}
+	cache.Map("pr:7").Set("seen", now)
+	cache.Map("jobs:1:1:completed").Set("seen", now)
+	AssertEqualJSON(t, c.ReadJSON(c.DataPath("lifecycle-cache.json")), cache)
+
+	history := Must(`{"log": [["2026-11-24 09:00", "train #7: waiting: lane slot"], ["2026-11-24 09:30", "PR #7: generic cert exit 0 on abc"]],
+		"certs": [{"pr": 7, "target": "generic", "status": "pass", "sha": "abc", "host": "worker", "at": "2026-11-24 09:30",
+			"pid": 42, "written_by_another_version": {"kept": true}}]}`)
+	c.WriteJSON(c.DataPath("lifecycle-coord-history.json"), history)
+	if _, err := lifecycleLocalHistory(&state.State{}, now); err != nil {
+		t.Fatal(err)
+	}
+	AssertEqualJSON(t, c.ReadJSON(c.DataPath("lifecycle-coord-history.json")), history)
 }

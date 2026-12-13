@@ -21,6 +21,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
 
 // dashboardAnswerToken is ANSWER_TOKEN (secrets.token_urlsafe(32)).
@@ -1408,16 +1410,18 @@ func dashboardDoPost(w http.ResponseWriter, r *http.Request, path string) {
 		dashboardSend(w, 400, "answer is required", "")
 		return
 	}
-	Questions(false, func(qs []any) []any {
-		for _, q := range qs {
-			if Str(Idx(q, "id")) == qid && !Truthy(dashboardGet(q, "answer", nil)) {
-				m := q.(*Map)
-				m.Set("answer", answer)
-				m.Set("answered_at", Strftime("%Y-%m-%d %H:%M", app.Clock.Now()))
+	err := updateQuestions(false, func(qs []state.Question) ([]state.Question, bool) {
+		for i := range qs {
+			if q := &qs[i]; q.ID.String() == qid && q.Answer == "" {
+				q.Answer, q.AnsweredAt = answer, Strftime("%Y-%m-%d %H:%M", app.Clock.Now())
 			}
 		}
-		return qs
+		return qs, true
 	})
+	if err != nil {
+		dashboardSend(w, 500, err.Error(), "")
+		return
+	}
 	w.Header().Set("Location", "/")
 	w.WriteHeader(http.StatusSeeOther)
 }

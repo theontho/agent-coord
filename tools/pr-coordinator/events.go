@@ -258,7 +258,7 @@ func eventsReachableIdleHosts(state *Map, project *Project, now float64) []strin
 	if d := now - o; !(0 <= d && d <= hostActivityProbeWindow(project)) {
 		return nil
 	}
-	busy := hostActivityBusyHosts(state, project.Cfg.Hosts)
+	busy := hostActivityBusyHosts(stateFromMap(state), project.Cfg.Hosts)
 	hosts := state.Map("hosts")
 	var out []string
 	for _, spec := range project.Cfg.Hosts {

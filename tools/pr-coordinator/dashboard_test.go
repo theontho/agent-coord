@@ -65,7 +65,7 @@ func TestReviewRoundsIgnoreDuplicateHeadsAndEscalateOnce(t *testing.T) {
 	os.MkdirAll(c.Data, 0o755)
 	c.Handle("gh", Reply("", 0))
 	collect := func(closed bool) []any {
-		count := lifecycleModelReviewRounds(timeline, pattern)
+		count := lifecycleModelReviewRounds(decodeAs[[]ghEvent](t, timeline), pattern)
 		rows := []any{NewMap("pr", 26, "rounds", count, "merged", nil)}
 		if closed {
 			rows = append(rows, NewMap("pr", 28, "rounds", count, "merged", 1000000))
@@ -84,14 +84,14 @@ func TestReviewRoundsIgnoreDuplicateHeadsAndEscalateOnce(t *testing.T) {
 	}
 	timeline = append(timeline, review("d", bot, "COMMENTED"))
 	AssertEqualJSON(t, collect(false), entries)
-	weekly := lifecycleModelWeeklyReviews([]any{
-		NewMap("merged", 1000000, "rounds", lifecycleModelReviewRounds(timeline, pattern)),
+	weekly := lifecycleModelWeeklyReviews(decodeAs[[]lcReviewRound](t, []any{
+		NewMap("merged", 1000000, "rounds", lifecycleModelReviewRounds(decodeAs[[]ghEvent](t, timeline), pattern)),
 		NewMap("merged", 999999, "rounds", 0),
 		NewMap("merged", 100000, "rounds", 9),
 		NewMap("merged", nil, "rounds", 9),
-	}, 1000000)
+	}), 1000000)
 	panel := dashboardReviewPanel(NewMap(
-		"weekly_reviews", weekly,
+		"weekly_reviews", Must(JSONCompact(weekly)),
 		"review_rounds", []any{NewMap("pr", 26, "rounds", 4, "merged", nil)},
 	))
 	for _, want := range []string{"p90 4 rounds; 1/2 (50%)", "PR #26</a>: 4 Copilot review rounds"} {

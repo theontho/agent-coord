@@ -3,9 +3,11 @@ package main
 // Reconcile stopped certification jobs with GitHub's published status.
 
 import (
+	"cmp"
+	"encoding/json"
 	"fmt"
 	"math"
-	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -40,11 +42,20 @@ func reconcilePidValue(v any) (int, bool) {
 	panic(TypeError("int() argument must be a string, a bytes-like object or a real number, not '" + typeName(v) + "'"))
 }
 
-// reconcileCertPid returns the pid of a live pr-coord cert/cert-pr process
-// for this project recorded in row, or 0 (None).
+// reconcileCertPid returns the pid of a live certification process
+// recorded in row (another area's *Map record), or 0.
 func reconcileCertPid(row *Map, legacy bool) int {
 	pid, ok := reconcilePidValue(row.GetOr("pid", 0))
-	if !ok || pid < 2 {
+	if !ok {
+		return 0
+	}
+	return certProcess(pid, legacy)
+}
+
+// certProcess returns pid if it is a live pr-coord cert/cert-pr process
+// for this project (or, with legacy, a cert.sh), or 0.
+func certProcess(pid int, legacy bool) int {
+	if pid < 2 {
 		return 0
 	}
 	ps := Run([]string{"ps", "-p", strconv.Itoa(pid), "-o", "args="}, RunOpts{Capture: true, Timeout: 10})
@@ -63,51 +74,53 @@ func reconcileCertPid(row *Map, legacy bool) int {
 	return 0
 }
 
-func reconcileMain(args []string) int {
-	for _, c := range asList(LoadMap(filepath.Join(P.Data, "state.json")).GetOr("certs", []any{})) {
-		row, _ := c.(*Map)
-		st := row.Get("status")
-		if (st != "queued" && st != "running") || reconcileCertPid(row, true) != 0 {
+// certStatus is a GitHub commit status.
+type certStatus struct {
+	Context string `json:"context"`
+	State   string `json:"state"`
+}
+
+func reconcileMain(args []string) int { return fail(reconcile()) }
+
+// reconcile records the published verdict of certification jobs whose
+// process is gone.
+func reconcile() error {
+	s, err := loadState()
+	if err != nil {
+		return err
+	}
+	for _, c := range s.Certs {
+		if c.Status != "queued" && c.Status != "running" || c.SHA == "" {
 			continue
 		}
-		sha := row.Get("sha")
-		if !Truthy(sha) {
+		if pid, err := strconv.Atoi(strings.TrimSpace(c.PID.String())); err == nil && certProcess(pid, true) != 0 {
 			continue
 		}
-		target := Idx(row, "target")
-		var layer any = target
-		if l, ok := P.Cfg.Certification.Layers[Str(target)]; ok {
-			layer = l
+		layer, ok := P.Cfg.Certification.Layers[c.Target]
+		if !ok {
+			layer = c.Target
 		}
 		if layer == "platform" {
-			layer = nil
-			if host, ok := row.Get("host").(string); ok {
-				if platform := P.HostSpec(host).Platform; platform != "" {
-					layer = platform
-				}
-			}
+			layer = P.HostSpec(c.Host).Platform
 		}
-		statuses := landingJSONGh("api", fmt.Sprintf("repos/%s/commits/%s/statuses", P.Repo, Str(sha)))
-		verdict := any("")
-		for _, r := range asList(statuses) {
-			if Idx(r, "context") == P.Cfg.Certification.StatusPrefix+Str(layer) {
-				verdict = Idx(r, "state")
-				break
-			}
+		var statuses []certStatus
+		raw := landingGh(RunOpts{Capture: true, Timeout: 90}, "api", fmt.Sprintf("repos/%s/commits/%s/statuses", P.Repo, c.SHA))
+		if raw.Code != 0 {
+			return fmt.Errorf("gh api: %s", cmp.Or(strings.TrimSpace(raw.Stderr), "gh api failed"))
 		}
-		status := "error"
-		switch verdict {
-		case "success":
-			status = "pass"
-		case "failure":
-			status = "fail"
+		if err := json.Unmarshal([]byte(raw.Stdout), &statuses); err != nil {
+			return fmt.Errorf("commit statuses of %s: %w", c.SHA, err)
 		}
-		machine := row.Get("host")
-		if !Truthy(machine) {
-			machine = ""
+		verdict := ""
+		if i := slices.IndexFunc(statuses, func(r certStatus) bool { return r.Context == P.Cfg.Certification.StatusPrefix+layer }); i >= 0 {
+			verdict = statuses[i].State
 		}
-		Run(CLI("cert-state", "--target", Str(target), "--sha", Str(sha), "--machine", Str(machine), Str(Idx(row, "pr")), status),
+		status := map[string]string{"success": "pass", "failure": "fail"}[verdict]
+		if status == "" {
+			status = "error"
+		}
+		Run(CLI("cert-state", "--target", c.Target, "--sha", c.SHA, "--machine", c.Host, strconv.Itoa(c.PR), status),
 			RunOpts{Check: true, Timeout: 90})
 	}
-	return 0
+	return nil
 }

@@ -3,9 +3,11 @@ package main
 // Track idle episodes from the host collector and dashboard work records.
 
 import (
+	"cmp"
 	"strings"
 
 	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/config"
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
 
 func hostActivityProbeWindow(project *Project) float64 {
@@ -14,31 +16,27 @@ func hostActivityProbeWindow(project *Project) float64 {
 }
 
 // hostActivityBusyHosts returns the set of busy host keys.
-func hostActivityBusyHosts(state *Map, hosts []*config.Host) map[string]bool {
+func hostActivityBusyHosts(s *state.State, hosts []*config.Host) map[string]bool {
 	active := map[string]bool{}
-	for _, name := range state.List("controller_locks") {
-		active[casefold(Str(name))] = true
+	for _, name := range s.ControllerLocks {
+		active[casefold(name)] = true
 	}
-	for _, r := range state.List("agents") {
-		row, _ := r.(*Map)
-		if row == nil {
-			continue
-		}
-		status := row.Str("status")
-		if Truthy(row.Get("machine")) && (status == "working" || status == "waiting") {
-			active[casefold(strings.TrimSpace(row.Str("machine")))] = true
+	for _, g := range s.Agents {
+		if g.Machine != "" && (g.Status == "working" || g.Status == "waiting") {
+			active[casefold(strings.TrimSpace(g.Machine))] = true
 		}
 	}
 	running := map[string]bool{}
-	for _, kind := range []string{"certs", "runs"} {
-		for _, r := range state.List(kind) {
-			row, _ := r.(*Map)
-			if row.Str("status") == "running" {
-				running[Str(row.Get("host"))] = true
-			}
+	for _, c := range s.Certs {
+		if c.Status == "running" {
+			running[c.Host] = true
 		}
 	}
-	live := state.Map("hosts")
+	for _, r := range s.Runs {
+		if r.Status == "running" {
+			running[r.Host] = true
+		}
+	}
 	busy := map[string]bool{}
 	for _, spec := range hosts {
 		key := spec.Key
@@ -46,72 +44,63 @@ func hostActivityBusyHosts(state *Map, hosts []*config.Host) map[string]bool {
 			busy[key] = true
 			continue
 		}
-		aliases := append([]string{key, spec.Display, spec.SSH, spec.ProcessProbeSSH}, spec.Aliases...)
-		hit := false
-		for _, alias := range aliases {
+		for _, alias := range append([]string{key, spec.Display, spec.SSH, spec.ProcessProbeSSH}, spec.Aliases...) {
 			if alias != "" && active[casefold(strings.TrimSpace(alias))] {
-				hit = true
+				busy[key] = true
 			}
 		}
-		if !hit {
-			for _, l := range live.Map(key).List("leases") {
-				row, _ := l.(*Map)
-				st := row.Str("state")
-				if st == "held" || st == "running" || row.Truthy("detached") {
-					hit = true
+		if probe := s.Hosts[key]; probe != nil {
+			for _, l := range probe.Leases {
+				if l.State == "held" || l.State == "running" || l.Detached {
+					busy[key] = true
 				}
 			}
-		}
-		if hit {
-			busy[key] = true
 		}
 	}
 	return busy
 }
 
-// hostActivityUpdateIdle is called under the state lock. Only a fresh host
-// probe (observedAt != nil) can start the clock.
-func hostActivityUpdateIdle(state *Map, project *Project, observedAt *float64) map[string]bool {
-	hosts := project.Cfg.Hosts
-	busy := hostActivityBusyHosts(state, hosts)
-	idle, ok := state.Get("host_idle").(*Map)
-	if !ok {
-		idle = NewMap()
-		state.Set("host_idle", idle)
+// hostActivityUpdateIdle updates the hosts' idle episodes and returns the
+// busy hosts; it is called under the state lock. Only a fresh host probe
+// (observedAt != nil) can start an episode's clock.
+func hostActivityUpdateIdle(s *state.State, project *Project, observedAt *float64) map[string]bool {
+	busy := hostActivityBusyHosts(s, project.Cfg.Hosts)
+	if s.HostIdle == nil {
+		s.HostIdle = map[string]*state.IdleEpisode{}
 	}
-	for _, key := range idle.Keys() {
-		if _, configured := project.Host(key); !configured || busy[key] {
-			idle.Delete(key)
+	idle := s.HostIdle
+	for key, episode := range idle {
+		if _, configured := project.Host(key); !configured || busy[key] || episode == nil {
+			delete(idle, key)
 		}
 	}
-	if observedAt != nil {
-		at := *observedAt
-		previous, hasPrev := AsFloat(state.Get("hosts_observed_at"))
-		if state.Get("hosts_observed_at") == nil || !hasPrev || !(0 <= at-previous && at-previous <= hostActivityProbeWindow(project)) {
-			for _, k := range idle.Keys() {
-				idle.Map(k).Delete("since")
-			}
+	if observedAt == nil {
+		return busy
+	}
+	at := *observedAt
+	if previous := s.HostsObservedAt; previous == nil || !(0 <= at-*previous && at-*previous <= hostActivityProbeWindow(project)) {
+		for _, episode := range idle {
+			episode.Since = nil
 		}
-		state.Set("hosts_observed_at", at)
-		for _, key := range project.HostKeys() {
-			if busy[key] {
-				continue
+	}
+	s.HostsObservedAt = &at
+	for _, key := range project.HostKeys() {
+		if busy[key] {
+			continue
+		}
+		if probe := s.Hosts[key]; probe != nil && probe.Reachable && probe.Activity() {
+			episode := idle[key]
+			if episode == nil {
+				episode = &state.IdleEpisode{}
+				idle[key] = episode
 			}
-			observation := state.Map("hosts").Map(key)
-			if observation.Truthy("reachable") && Truthy(observation.GetOr("activity_known", true)) {
-				episode, ok := idle.Get(key).(*Map)
-				if !ok {
-					episode = NewMap()
-					idle.Set(key, episode)
-				}
-				if !episode.Has("since") {
-					episode.Set("since", at)
-					episode.SetDefault("id", UUID4Hex())
-				}
-			} else if idle.Has(key) {
-				// Losing contact breaks the timer, but does not re-arm an alert.
-				idle.Map(key).Delete("since")
+			if episode.Since == nil {
+				episode.Since = &at
+				episode.ID = cmp.Or(episode.ID, UUID4Hex())
 			}
+		} else if episode := idle[key]; episode != nil {
+			// Losing contact breaks the timer, but does not re-arm an alert.
+			episode.Since = nil
 		}
 	}
 	return busy

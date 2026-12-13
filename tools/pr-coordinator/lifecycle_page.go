@@ -3,10 +3,13 @@ package main
 // Self-contained dark dashboard extension for the lifecycle snapshot.
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
 
 // lifecyclePageVersion is file_version's (path, st_mtime_ns) pair.
@@ -22,19 +25,6 @@ func lifecyclePageFileVersion(name string) lifecyclePageVersion {
 		return lifecyclePageVersion{path, 0}
 	}
 	return lifecyclePageVersion{path, fi.ModTime().UnixNano()}
-}
-
-// lifecyclePageRead is read(): parsed JSON or nil on any read/parse error.
-func lifecyclePageRead(path string) any {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil
-	}
-	v, perr := JSONLoads(data)
-	if perr != nil {
-		return nil
-	}
-	return v
 }
 
 var (
@@ -60,20 +50,44 @@ func lifecyclePageRenderPage(snapshot, cache, history lifecyclePageVersion) stri
 	if lifecyclePageCacheKey != nil && *lifecyclePageCacheKey == key && lifecyclePageCacheRep == P.Repo {
 		return lifecyclePageCacheVal
 	}
-	data := lifecyclePageRead(snapshot.Path)
-	if Truthy(data) {
-		d, ok := data.(*Map)
-		if !ok {
-			panic(TypeError("'" + typeName(data) + "' object does not support item assignment"))
-		}
-		c, _ := lifecyclePageRead(cache.Path).(*Map)
-		h, _ := lifecyclePageRead(history.Path).(*Map)
-		d.Set("flow", lifecycleFlowOverview(d, c, h))
-	}
-	snap := strings.ReplaceAll(JSONCompact(data), "<", "\\u003c")
+	snap := strings.ReplaceAll(lifecyclePageSnapshot(snapshot.Path, cache.Path, history.Path), "<", "\\u003c")
 	page := strings.Replace(strings.ReplaceAll(lifecyclePageTemplate(), "__REPO_PATH__", strings.ToLower(P.Repo)), "__SNAPSHOT__", snap, 1)
 	lifecyclePageCacheKey, lifecyclePageCacheVal, lifecyclePageCacheRep = &key, page, P.Repo
 	return page
+}
+
+// lifecyclePageSnapshot is the snapshot JSON the page embeds, with the
+// flow overview added; "null" when there is no readable snapshot.
+func lifecyclePageSnapshot(snapshotPath, cachePath, historyPath string) string {
+	data, err := os.ReadFile(snapshotPath)
+	if err != nil || !json.Valid(data) {
+		return "null"
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(data, &fields) != nil || len(fields) == 0 {
+		// Not an object, or an empty one: shown as it is, without a flow.
+		compact, _ := JSONLoads(data)
+		return JSONCompact(compact)
+	}
+	var snapshot lcSnapshot
+	var cache map[string]*lcRecord
+	var history lcHistory
+	if json.Unmarshal(data, &snapshot) == nil {
+		if raw, err := os.ReadFile(cachePath); err == nil {
+			_ = json.Unmarshal(raw, &cache)
+		}
+		if raw, err := os.ReadFile(historyPath); err == nil {
+			_ = json.Unmarshal(raw, &history)
+		}
+		if flow, err := state.Marshal(lifecycleFlowOverview(&snapshot, cache, &history)); err == nil {
+			fields["flow"] = flow
+		}
+	}
+	out, err := state.Marshal(fields)
+	if err != nil {
+		return "null"
+	}
+	return string(out)
 }
 
 // lifecyclePagePage is page().

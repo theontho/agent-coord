@@ -13,12 +13,12 @@ func TestStageStripRevisitsQueueWithoutDoubleCounting(t *testing.T) {
 		{"phase": "queue", "start": 26, "end": 28},
 		{"phase": "refresh", "start": 28, "end": 31},
 		{"phase": "queue", "start": 31, "end": 40}]}`).(*Map)
-	got := lifecycleFlowStrip(pr, 40, []int{10})
+	got := lifecycleFlowStrip(decodeAs[*lcSeries](t, pr), 40, []int{10})
 	want := Must(`[{"stage": "dev", "start": 0, "end": 10}, {"stage": "unrecorded", "start": 10, "end": 12},
 		{"stage": "hosted", "start": 12, "end": 23}, {"stage": "checks", "start": 23, "end": 25},
 		{"stage": "unrecorded", "start": 25, "end": 26}, {"stage": "queue", "start": 26, "end": 28},
 		{"stage": "refresh", "start": 28, "end": 31}, {"stage": "queue", "start": 31, "end": 40}]`)
-	AssertEqualJSON(t, got, want)
+	AssertEqualJSON(t, Must(JSONCompact(got)), want)
 }
 
 func TestReadyTotalUsesPassingReviewIfItPrecededReady(t *testing.T) {
@@ -26,7 +26,7 @@ func TestReadyTotalUsesPassingReviewIfItPrecededReady(t *testing.T) {
 		{"__typename": "ReadyForReviewEvent", "createdAt": "2026-11-24T03:00:00Z"},
 		{"__typename": "PullRequestReview", "createdAt": "2026-11-24T01:00:00Z", "submittedAt": "2026-11-24T02:00:00Z", "state": "COMMENTED"},
 		{"__typename": "PullRequestReview", "createdAt": "2026-11-24T02:00:00Z", "submittedAt": "2026-11-24T02:30:00Z", "state": "APPROVED"}]}`).(*Map)
-	ready, qualifying := lifecycleFlowReadySignals(NewMap("first", 1795478400), raw, 1795492800)
+	ready, qualifying := lifecycleFlowReadySignals(&lcSeries{First: 1795478400}, decodeAs[*ghPR](t, raw), 1795492800)
 	if len(ready) != 1 {
 		t.Fatal(ready)
 	}
@@ -43,9 +43,9 @@ func readFlowPR(number int, phase string, finished any) *Map {
 }
 
 func TestOverviewOrdersOpenPrsByStageAndMergedPrsByFinish(t *testing.T) {
-	result := lifecycleFlowOverview(NewMap("generated", 30, "prs", []any{
+	result := asMap(t, lifecycleFlowOverview(decodeAs[*lcSnapshot](t, NewMap("generated", 30, "prs", []any{
 		readFlowPR(1, "queue", 15), readFlowPR(2, "queue", nil), readFlowPR(3, "cert", nil), readFlowPR(4, "queue", 20),
-	}), NewMap(), NewMap())
+	})), nil, &lcHistory{}))
 	var numbers []any
 	for _, row := range result.List("rows") {
 		numbers = append(numbers, row.(*Map).Get("number"))
@@ -60,7 +60,7 @@ func TestFlowStageUsesObservedDurationEvenIfStripAttributesOverlap(t *testing.T)
 		"segments": [{"phase": "hosted", "start": 5, "end": 21, "activity": "running"},
 			{"phase": "hosted", "start": 6, "end": 28, "activity": "running"},
 			{"phase": "lane", "start": 10, "end": 20, "activity": "waiting"}], "waste": []}`)
-	result := lifecycleFlowOverview(NewMap("generated", 30, "prs", []any{pr}), NewMap(), NewMap())
+	result := asMap(t, lifecycleFlowOverview(decodeAs[*lcSnapshot](t, NewMap("generated", 30, "prs", []any{pr})), nil, &lcHistory{}))
 	if Idx(result, "stages", "hosted", "median") != 23 || Idx(result, "stages", "lane", "median") != 10 {
 		t.Fatal(JSONCompact(result.Get("stages")))
 	}

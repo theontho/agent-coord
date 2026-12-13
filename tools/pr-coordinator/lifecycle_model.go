@@ -7,16 +7,16 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 )
 
 const (
 	lifecycleModelDay              = 86400
 	lifecycleModelReviewEscalation = 3
-	// lmNone stands for Python's None in integer timestamps.
+	// lmNone marks an unknown optional timestamp in the model's arithmetic.
 	lmNone = math.MinInt
 )
 
@@ -25,44 +25,28 @@ var (
 	lifecycleModelPriority = []string{"queue", "hosted", "refresh", "cert", "review", "lane", "checks", "dev"}
 )
 
-// lifecycleModelWeb is WEB (P.web at import time).
+// lifecycleModelWeb is the repository's web URL.
 func lifecycleModelWeb() string { return P.Web }
 
-// lifecycleModelInstant is the epoch seconds of a timestamp GitHub always sets.
-func lifecycleModelInstant(value any) int {
-	s, ok := value.(string)
-	if !ok {
-		panic(&PyErr{Type: "AttributeError", Msg: "'" + typeName(value) + "' object has no attribute 'replace'"})
-	}
-	t, naive, ok := ParseISO(strings.ReplaceAll(s, "Z", "+00:00"))
-	if !ok {
-		panic(ValueError("Invalid isoformat string: " + strconv.Quote(s)))
-	}
-	if naive {
-		t = time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), time.Local)
-	}
-	// int(timestamp()) truncates toward zero.
-	return int(math.Trunc(float64(t.UnixNano()) / 1e9))
-}
-
-// lifecycleModelStamp is the epoch seconds of an optional timestamp; ok is
-// false when it is unset (Python returns None).
+// lifecycleModelStamp is the epoch seconds of an optional timestamp read
+// from a dynamic value; ok is false when it is unset. It panics with
+// ValueError on text that is not a timestamp.
 func lifecycleModelStamp(value any) (int, bool) {
 	if !Truthy(value) {
 		return 0, false
 	}
-	return lifecycleModelInstant(value), true
-}
-
-// lmStamp is stamp() with lmNone for None.
-func lmStamp(value any) int {
-	if n, ok := lifecycleModelStamp(value); ok {
-		return n
+	s, ok := value.(string)
+	if !ok {
+		panic(&PyErr{Type: "AttributeError", Msg: "'" + typeName(value) + "' object has no attribute 'replace'"})
 	}
-	return lmNone
+	n, ok := lcInstant(s)
+	if !ok {
+		panic(ValueError("Invalid isoformat string: " + strconv.Quote(s)))
+	}
+	return n, true
 }
 
-// lmOr is Python's `a or b` for optional timestamps.
+// lmOr is `a or b` for optional timestamps (0 counts as unset).
 func lmOr(a, b int) int {
 	if a == lmNone || a == 0 {
 		return b
@@ -70,102 +54,68 @@ func lmOr(a, b int) int {
 	return a
 }
 
-// lmTruthy is the truthiness of an optional timestamp.
+// lmTruthy reports a set, nonzero optional timestamp.
 func lmTruthy(a int) bool { return a != lmNone && a != 0 }
 
-// lmVal converts an optional timestamp to a JSON value.
-func lmVal(a int) any {
-	if a == lmNone {
-		return nil
-	}
-	return a
-}
-
-// lmOpt reads an optional int from a JSON value.
-func lmOpt(v any) int {
-	if v == nil {
-		return lmNone
-	}
-	n, ok := AsInt(v)
-	if !ok {
-		panic(TypeError("expected int, got " + typeName(v)))
-	}
-	return n
-}
-
-// lifecycleFullmatch compiles a Python pattern for re.fullmatch.
+// lifecycleFullmatch compiles a pattern that must match the whole text.
 func lifecycleFullmatch(pattern string) *regexp.Regexp {
 	return regexp.MustCompile(`\A(?:` + pattern + `)\z`)
 }
 
-// lmLogin is (d.get(key) or {}).get("login") or "".
-func lmLogin(d *Map, key string) string {
-	m, _ := d.Get(key).(*Map)
-	s, _ := m.Get("login").(string)
-	return s
-}
-
 // lifecycleModelReviewRounds counts distinct commits with a submitted
-// Copilot review; reviewer must match the whole login (re.fullmatch).
-func lifecycleModelReviewRounds(events []any, reviewer *regexp.Regexp) int {
+// Copilot review; reviewer must match the whole login.
+func lifecycleModelReviewRounds(events []ghEvent, reviewer *regexp.Regexp) int {
 	heads := map[string]bool{}
 	for _, e := range events {
-		row, _ := e.(*Map)
-		if Idx(e, "__typename") != "PullRequestReview" || !row.Truthy("submittedAt") {
+		if e.Typename != "PullRequestReview" || e.SubmittedAt == "" {
 			continue
 		}
-		switch row.Get("state") {
+		switch e.State {
 		case "APPROVED", "COMMENTED", "CHANGES_REQUESTED", "DISMISSED":
 		default:
 			continue
 		}
-		if !reviewer.MatchString(lmLogin(row, "author")) {
+		if !reviewer.MatchString(e.Author.login()) {
 			continue
 		}
-		commit, _ := row.Get("commit").(*Map)
-		if head := commit.Get("oid"); Truthy(head) {
-			heads[Repr(head)] = true
+		if head := e.Commit.oid(); head != "" {
+			heads[head] = true
 		}
 	}
 	return len(heads)
 }
 
-// lmCeilP90 is math.ceil(n * 0.9) - 1.
+// lmCeilP90 is the index of the 90th percentile of n sorted values.
 func lmCeilP90(n int) int { return int(math.Ceil(float64(n)*0.9)) - 1 }
 
-func lifecycleModelWeeklyReviews(rows []any, now int) *Map {
+func lifecycleModelWeeklyReviews(rows []lcReviewRound, now int) lcWeekly {
 	var results []int
-	for _, r := range rows {
-		row := r.(*Map)
-		merged := Idx(row, "merged")
-		if merged == nil {
+	for _, row := range rows {
+		if row.Merged == nil {
 			continue
 		}
-		m := lmOpt(merged)
-		if now-7*lifecycleModelDay <= m && m <= now {
-			results = append(results, IdxInt(row, "rounds"))
+		if m := *row.Merged; now-7*lifecycleModelDay <= m && m <= now {
+			results = append(results, row.Rounds)
 		}
 	}
 	sort.Ints(results)
-	n := len(results)
-	var p90 any
-	if n > 0 {
-		p90 = results[lmCeilP90(n)]
+	out := lcWeekly{PRs: len(results)}
+	if n := len(results); n > 0 {
+		out.P90 = &results[lmCeilP90(n)]
 	}
-	four := 0
 	for _, c := range results {
 		if c >= 4 {
-			four++
+			out.FourOrMore++
 		}
 	}
-	return NewMap("prs", n, "p90", p90, "four_or_more", four)
+	return out
 }
 
-// lmRange is a (start, end) tuple.
+// lmRange is a [start, end] interval.
 type lmRange = [2]int
 
 func lifecycleModelUnion(ranges []lmRange) []lmRange {
-	sorted := append([]lmRange(nil), ranges...)
+	sorted := slices.Clone(ranges)
 	sort.SliceStable(sorted, func(i, j int) bool {
 		if sorted[i][0] != sorted[j][0] {
 			return sorted[i][0] < sorted[j][0]
@@ -222,12 +172,8 @@ var lmLanePatterns = []struct {
 	{regexp.MustCompile("ubuntu|linux"), "Linux x64"},
 }
 
-func lifecycleModelLane(job *Map) string {
-	var labels []string
-	for _, l := range asList(job.Get("labels")) {
-		labels = append(labels, IdxStrAny(l))
-	}
-	for _, source := range []string{strings.ToLower(IdxStr(job, "name")), strings.ToLower(strings.Join(labels, " "))} {
+func lifecycleModelLane(job ghJob) string {
+	for _, source := range []string{strings.ToLower(job.Name), strings.ToLower(strings.Join(job.Labels, " "))} {
 		for _, p := range lmLanePatterns {
 			if p.re.MatchString(source) {
 				return p.name
@@ -237,16 +183,7 @@ func lifecycleModelLane(job *Map) string {
 	return "Other"
 }
 
-// IdxStrAny asserts a str (TypeError otherwise), as str.join requires.
-func IdxStrAny(v any) string {
-	s, ok := v.(string)
-	if !ok {
-		panic(TypeError("sequence item 0: expected str instance, " + typeName(v) + " found"))
-	}
-	return s
-}
-
-func lifecycleModelOutcome(conclusion any) string {
+func lifecycleModelOutcome(conclusion string) string {
 	switch conclusion {
 	case "cancelled", "stale", "aborted", "superseded":
 		return "cancelled"
@@ -256,38 +193,41 @@ func lifecycleModelOutcome(conclusion any) string {
 	return "running"
 }
 
-// lmAddOpts are add()'s keyword arguments; Extra holds **extra in order.
+// lmAddOpts are a segment's optional attributes.
 type lmAddOpts struct {
 	Activity string // default "running"
-	Status   string // default activity
-	URL      any    // default link; None/"" also mean link
-	Detail   bool
-	Extra    *Map
+	Status   string // default Activity
+	URL      string // default the PR's link
+	Detail   bool   // a job row rather than a phase segment
+	Note     string
+	Lane     string
+	Run      *int
+	Job      string
 }
 
 type lmAddFunc func(phase string, start, end int, label string, o lmAddOpts)
-type lmWasteFunc func(kind, label string, at int, url any, count int, extra *Map)
+type lmWasteFunc func(kind, label string, at int, url string, count int, note string)
 
 type lmTransition struct {
 	at          int
 	stage, note string
 }
 
-func lifecycleModelCoordinator(number int, history *Map, train *Map, holder, merged, finish int, add lmAddFunc) {
+func lifecycleModelCoordinator(number int, history *lcHistory, train *lcTrainRow, holder, merged, finish int, add lmAddFunc) {
 	var transitions []lmTransition
 	trainRe := regexp.MustCompile(fmt.Sprintf(`^train #%d: (\w+): (.*)`, number))
-	for _, item := range IdxList(history, "log") {
-		date, msg := lmPair(item)
+	for _, item := range history.Log {
+		at, msg := lcStamp(item.At), item.Text
 		if m := trainRe.FindStringSubmatch(msg); m != nil {
-			transitions = append(transitions, lmTransition{lmStamp(date), m[1], m[2]})
+			transitions = append(transitions, lmTransition{at, m[1], m[2]})
 		} else if strings.HasPrefix(msg, fmt.Sprintf("lane: #%d waiting", number)) {
-			transitions = append(transitions, lmTransition{lmStamp(date), "waiting", "Waiting for a conflict-free lane slot"})
+			transitions = append(transitions, lmTransition{at, "waiting", "Waiting for a conflict-free lane slot"})
 		} else if strings.HasPrefix(msg, fmt.Sprintf("lane: #%d merges cleanly", number)) {
-			transitions = append(transitions, lmTransition{lmStamp(date), "granted", "Lane slot granted"})
+			transitions = append(transitions, lmTransition{at, "granted", "Lane slot granted"})
 		}
 	}
-	if train != nil && train.Truthy("at") {
-		transitions = append(transitions, lmTransition{lmStamp(Idx(train, "at")), Str(Idx(train, "stage")), Str(train.GetOr("note", ""))})
+	if train != nil && train.At != "" {
+		transitions = append(transitions, lmTransition{lcStamp(train.At), train.Stage, train.Note})
 	}
 	if lmTruthy(holder) && !lmTruthy(merged) {
 		transitions = append(transitions, lmTransition{holder, "granted", "Lane slot held"})
@@ -336,7 +276,7 @@ func lifecycleModelCoordinator(number int, history *Map, train *Map, holder, mer
 				status = lifecycleModelOutcome("fail")
 				detail = "Coordinator log · " + note
 			}
-			add(cur.phase, cur.at, end, cur.note, lmAddOpts{Activity: activity, Status: status, Extra: NewMap("note", detail)})
+			add(cur.phase, cur.at, end, cur.note, lmAddOpts{Activity: activity, Status: status, Note: detail})
 			if stage == "blocked" {
 				add(cur.phase, at, at, note, lmAddOpts{Status: "failed"})
 			}
@@ -352,22 +292,13 @@ func lifecycleModelCoordinator(number int, history *Map, train *Map, holder, mer
 type lmMilestone struct {
 	at     int
 	state  string
-	url    any
+	url    string
 	source string
 }
 
-// lmPair unpacks a (date, message) log entry.
-func lmPair(item any) (any, string) {
-	pair := IdxList(item)
-	if len(pair) != 2 {
-		panic(ValueError(fmt.Sprintf("not enough values to unpack (expected 2, got %d)", len(pair))))
-	}
-	return pair[0], Str(pair[1])
-}
-
-// lmShaFor is next((s for s in statuses if s.startswith(short)), short).
-func lmShaFor(statuses *Map, short string) string {
-	for _, s := range statuses.Keys() {
+// lmShaFor is the first status SHA starting with short, or short.
+func lmShaFor(shas []string, short string) string {
+	for _, s := range shas {
 		if strings.HasPrefix(s, short) {
 			return s
 		}
@@ -375,6 +306,7 @@ func lmShaFor(statuses *Map, short string) string {
 	return short
 }
 
+// lmPrefix is the first n code points of s.
 func lmPrefix(s string, n int) string {
 	r := []rune(s)
 	if len(r) > n {
@@ -383,7 +315,8 @@ func lmPrefix(s string, n int) string {
 	return s
 }
 
-func lifecycleModelCertifications(number int, history *Map, statuses *Map, head string, merged int, latest func(string, int) int, add lmAddFunc, waste lmWasteFunc) {
+func lifecycleModelCertifications(number int, history *lcHistory, statuses map[string][]ghStatus, head string, merged int,
+	latest func(string, int) int, add lmAddFunc, waste lmWasteFunc) {
 	type key struct{ sha, layer string }
 	var order []key
 	groups := map[key][]lmMilestone{}
@@ -394,12 +327,12 @@ func lifecycleModelCertifications(number int, history *Map, statuses *Map, head 
 		}
 		return groups[k]
 	}
-	for _, sha := range statuses.Keys() {
-		for _, e := range asList(statuses.Get(sha)) {
-			entry := e.(*Map)
-			k := key{sha, strings.TrimPrefix(IdxStr(entry, "context"), P.Cfg.Certification.StatusPrefix)}
-			groups[k] = append(group(k), lmMilestone{at: lmStamp(Idx(entry, "created_at")), state: Str(Idx(entry, "state")),
-				url: Idx(entry, "target_url"), source: "GitHub commit status"})
+	shas := sortedKeys(statuses)
+	for _, sha := range shas {
+		for _, entry := range statuses[sha] {
+			k := key{sha, strings.TrimPrefix(entry.Context, P.Cfg.Certification.StatusPrefix)}
+			groups[k] = append(group(k), lmMilestone{at: lcStamp(entry.CreatedAt), state: entry.State,
+				url: entry.TargetURL, source: "GitHub commit status"})
 		}
 	}
 	names := map[string]string{"macos": "macos-arm64", "windows": "windows-x64", "linux": "linux-x64", "local-linux": "linux-x64"}
@@ -409,37 +342,31 @@ func lifecycleModelCertifications(number int, history *Map, statuses *Map, head 
 		}
 		return target
 	}
-	for _, c := range IdxList(history, "certs") {
-		cert := c.(*Map)
-		if !JSONEqual(Idx(cert, "pr"), number) || !cert.Truthy("sha") {
+	for _, cert := range history.Certs {
+		if cert.PR != number || cert.SHA == "" {
 			continue
 		}
-		short, target := Str(Idx(cert, "sha")), Str(Idx(cert, "target"))
-		sha := lmShaFor(statuses, short)
-		layer := nameOf(target)
-		if l, ok := P.Cfg.Certification.Layers[target]; ok {
+		sha := lmShaFor(shas, cert.SHA)
+		layer := nameOf(cert.Target)
+		if l, ok := P.Cfg.Certification.Layers[cert.Target]; ok {
 			layer = l
 		}
 		if layer == "platform" {
-			host, _ := cert.Get("host").(string)
-			layer = cmp.Or(P.HostSpec(host).Platform, nameOf(target))
+			layer = cmp.Or(P.HostSpec(cert.Host).Platform, nameOf(cert.Target))
 		}
 		k := key{sha, layer}
-		groups[k] = append(group(k), lmMilestone{at: lmStamp(Idx(cert, "at")), state: Str(Idx(cert, "status")),
-			url: nil, source: "Coordinator certification record"})
+		groups[k] = append(group(k), lmMilestone{at: lcStamp(cert.At), state: cert.Status,
+			source: "Coordinator certification record"})
 	}
 	exitRe := regexp.MustCompile(fmt.Sprintf(`^PR #%d: ([\w-]+) cert exit (\d+) on ([a-f0-9]+)`, number))
-	for _, item := range IdxList(history, "log") {
-		date, message := lmPair(item)
-		m := exitRe.FindStringSubmatch(message)
+	for _, item := range history.Log {
+		m := exitRe.FindStringSubmatch(item.Text)
 		if m == nil {
 			continue
 		}
 		target, code, short := m[1], m[2], m[3]
-		platform := nameOf(target)
-		sha := lmShaFor(statuses, short)
-		at := lmStamp(date)
-		k := key{sha, platform}
+		at := lcStamp(item.At)
+		k := key{lmShaFor(shas, short), nameOf(target)}
 		found := false
 		for _, old := range group(k) {
 			if abs(at-old.at) < 120 && old.state != "running" && old.state != "pending" && old.state != "queued" {
@@ -452,13 +379,13 @@ func lifecycleModelCertifications(number int, history *Map, statuses *Map, head 
 			if code == "0" {
 				state = "success"
 			}
-			groups[k] = append(groups[k], lmMilestone{at: at, state: state, url: nil, source: "Coordinator certification exit"})
+			groups[k] = append(groups[k], lmMilestone{at: at, state: state, source: "Coordinator certification exit"})
 		}
 	}
 	web := lifecycleModelWeb()
 	for _, k := range order {
 		sha, platform := k.sha, k.layer
-		milestones := append([]lmMilestone(nil), groups[k]...)
+		milestones := slices.Clone(groups[k])
 		valid := strings.HasPrefix(head, sha)
 		pending, running, lastTerminal := lmNone, lmNone, lmNone
 		name := "Certification · " + platform
@@ -470,11 +397,7 @@ func lifecycleModelCertifications(number int, history *Map, statuses *Map, head 
 			if !valid {
 				detail += " · superseded head"
 			}
-			url := ms.url
-			if !Truthy(url) {
-				url = commit
-			}
-			extra := func() *Map { return NewMap("note", detail, "lane", platform) }
+			url := cmp.Or(ms.url, commit)
 			switch {
 			case state == "queued":
 				if pending == lmNone {
@@ -482,7 +405,7 @@ func lifecycleModelCertifications(number int, history *Map, statuses *Map, head 
 				}
 			case state == "running" || state == "pending":
 				if pending != lmNone && pending <= at {
-					add("cert", pending, at, name, lmAddOpts{Activity: "waiting", URL: url, Extra: extra()})
+					add("cert", pending, at, name, lmAddOpts{Activity: "waiting", URL: url, Note: detail, Lane: platform})
 					pending = lmNone
 				}
 				if running == lmNone {
@@ -495,11 +418,12 @@ func lifecycleModelCertifications(number int, history *Map, statuses *Map, head 
 				}
 				result := lifecycleModelOutcome(state)
 				if running != lmNone && at >= running {
-					add("cert", running, at, name, lmAddOpts{Status: result, URL: url, Extra: extra()})
+					add("cert", running, at, name, lmAddOpts{Status: result, URL: url, Note: detail, Lane: platform})
 				} else if pending != lmNone {
-					add("cert", pending, at, name, lmAddOpts{Activity: "waiting", Status: result, URL: url, Extra: extra()})
+					add("cert", pending, at, name, lmAddOpts{Activity: "waiting", Status: result, URL: url, Note: detail, Lane: platform})
 				} else {
-					add("cert", at, at, fmt.Sprintf("%s: %s; no start observed", name, state), lmAddOpts{Status: result, URL: url, Extra: extra()})
+					add("cert", at, at, fmt.Sprintf("%s: %s; no start observed", name, state),
+						lmAddOpts{Status: result, URL: url, Note: detail, Lane: platform})
 				}
 				terminalResult := false
 				switch state {
@@ -507,7 +431,7 @@ func lifecycleModelCertifications(number int, history *Map, statuses *Map, head 
 					terminalResult = true
 				}
 				if !valid && state != "skipped" && state != "superseded" && (running != lmNone || terminalResult) {
-					waste("superseded_certs", name, at, url, 1, NewMap("note", detail))
+					waste("superseded_certs", name, at, url, 1, detail)
 				}
 				pending, running = lmNone, lmNone
 				lastTerminal = at
@@ -531,12 +455,22 @@ func lifecycleModelCertifications(number int, history *Map, statuses *Map, head 
 				result = "cancelled"
 			}
 			if lmTruthy(ended) || valid {
-				add("cert", start, ended, name, lmAddOpts{Activity: activity, Status: result, URL: commit, Extra: NewMap("note", detail, "lane", platform)})
+				add("cert", start, ended, name, lmAddOpts{Activity: activity, Status: result, URL: commit, Note: detail, Lane: platform})
 			} else {
-				add("cert", start, start, name+": final time unknown", lmAddOpts{Status: result, URL: commit, Extra: NewMap("note", detail, "lane", platform)})
+				add("cert", start, start, name+": final time unknown", lmAddOpts{Status: result, URL: commit, Note: detail, Lane: platform})
 			}
 		}
 	}
+}
+
+// sortedKeys returns a map's keys in order.
+func sortedKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 func abs(n int) int {
@@ -549,12 +483,12 @@ func abs(n int) int {
 type lmTimed struct {
 	at    int
 	index int
-	e     *Map
+	e     *ghEvent
 }
 
 type lmQueueEntry struct {
 	begin, end int
-	reason     any
+	reason     string
 }
 
 type lmMovement struct {
@@ -562,19 +496,17 @@ type lmMovement struct {
 	sha string
 }
 
-// lifecycleModelBuild builds one PR's lifecycle. jobLists maps run IDs to job
-// lists; checks and statuses map head SHAs to lists; train is nil when
-// absent and holder is lmNone when absent.
-func lifecycleModelBuild(number int, pr *Map, runs []any, jobLists map[int][]any, checks, statuses *Map,
-	groups []any, history *Map, train *Map, holder int, now int) *Map {
+// lifecycleModelBuild builds one PR's lifecycle. jobLists maps run IDs to
+// their jobs; checks and statuses map head SHAs to their records; train
+// is nil when absent and holder is lmNone when absent.
+func lifecycleModelBuild(number int, pr *ghPR, runs []ghRun, jobLists map[int][]ghJob, checks map[string][]ghCheck,
+	statuses map[string][]ghStatus, groups []ghRun, history *lcHistory, train *lcTrainRow, holder int, now int) *lcSeries {
 	link := fmt.Sprintf("%s/pull/%d", lifecycleModelWeb(), number)
-	created := lifecycleModelInstant(Idx(pr, "createdAt"))
-	events := IdxList(pr, "events")
+	created := lcStamp(pr.CreatedAt)
 	var byTime []lmTimed
-	for i, ev := range events {
-		e := ev.(*Map)
-		if e.Truthy("createdAt") {
-			byTime = append(byTime, lmTimed{lifecycleModelInstant(e.Get("createdAt")), i, e})
+	for i := range pr.Events {
+		if e := &pr.Events[i]; e.CreatedAt != "" {
+			byTime = append(byTime, lmTimed{lcStamp(e.CreatedAt), i, e})
 		}
 	}
 	sort.SliceStable(byTime, func(i, j int) bool {
@@ -583,11 +515,11 @@ func lifecycleModelBuild(number int, pr *Map, runs []any, jobLists map[int][]any
 		}
 		return byTime[i].index < byTime[j].index
 	})
-	merged := lmStamp(Idx(pr, "mergedAt"))
+	merged := lcStamp(pr.MergedAt)
 	if !lmTruthy(merged) {
 		merged = lmNone
 		for _, t := range byTime {
-			if Idx(t.e, "__typename") == "MergedEvent" {
+			if t.e.Typename == "MergedEvent" {
 				merged = t.at
 				break
 			}
@@ -596,13 +528,11 @@ func lifecycleModelBuild(number int, pr *Map, runs []any, jobLists map[int][]any
 	finish := lmOr(merged, now)
 	first, source := created, "PR opened (first push not exposed by GitHub)"
 	havePush := false
-	for _, ev := range events {
-		e := ev.(*Map)
-		commit, _ := e.Get("commit").(*Map)
-		if !Truthy(commit) || !commit.Truthy("pushedDate") {
+	for _, e := range pr.Events {
+		if e.Commit == nil || e.Commit.PushedDate == "" {
 			continue
 		}
-		at := lifecycleModelInstant(commit.Get("pushedDate"))
+		at := lcStamp(e.Commit.PushedDate)
 		if created-7*lifecycleModelDay <= at && at <= created {
 			if !havePush || at < first {
 				first, source = at, "GitHub push timestamp"
@@ -610,55 +540,40 @@ func lifecycleModelBuild(number int, pr *Map, runs []any, jobLists map[int][]any
 			}
 		}
 	}
-	segments := []any{}
-	jobs := []any{}
-	wasted := []any{}
+	segments := []lcSegment{}
+	jobs := []lcSegment{}
+	wasted := []lcWaste{}
 	add := func(phase string, start, end int, label string, o lmAddOpts) {
 		if start == lmNone || start > finish || (end != lmNone && (end < start || end < first)) {
 			return
 		}
-		activity := o.Activity
-		if activity == "" {
-			activity = "running"
-		}
-		status := o.Status
-		if status == "" {
-			status = activity
-		}
-		url := o.URL
-		if !Truthy(url) {
-			url = link
-		}
-		var e any
+		activity := cmp.Or(o.Activity, "running")
+		var e *int
 		if end != lmNone {
-			e = min(end, finish)
+			e = lcOpt(min(end, finish))
 		} else if lmTruthy(merged) {
-			e = merged
+			e = lcOpt(merged)
 		}
-		seg := NewMap("phase", phase, "start", max(first, start), "end", e, "label", label,
-			"activity", activity, "status", status, "url", url)
-		seg.Update(o.Extra)
+		seg := lcSegment{Phase: phase, Start: max(first, start), End: e, Label: label, Activity: activity,
+			Status: cmp.Or(o.Status, activity), URL: cmp.Or(o.URL, link), Note: o.Note, Lane: o.Lane, Run: o.Run, Job: o.Job}
 		if o.Detail {
 			jobs = append(jobs, seg)
 		} else {
 			segments = append(segments, seg)
 		}
 	}
-	waste := func(kind, label string, at int, url any, count int, extra *Map) {
+	waste := func(kind, label string, at int, url string, count int, note string) {
 		if first <= at && at <= finish {
-			row := NewMap("kind", kind, "label", label, "at", at, "url", url, "count", count)
-			row.Update(extra)
-			wasted = append(wasted, row)
+			wasted = append(wasted, lcWaste{Kind: kind, Label: label, At: at, URL: url, Count: count, Note: note})
 		}
 	}
 	var transitions []string
 	for _, t := range byTime {
-		kind := Idx(t.e, "__typename")
-		if kind == "ReadyForReviewEvent" || kind == "ConvertToDraftEvent" {
-			transitions = append(transitions, kind.(string))
+		if kind := t.e.Typename; kind == "ReadyForReviewEvent" || kind == "ConvertToDraftEvent" {
+			transitions = append(transitions, kind)
 		}
 	}
-	initiallyDraft := Truthy(Idx(pr, "isDraft"))
+	initiallyDraft := pr.draft()
 	if len(transitions) > 0 {
 		initiallyDraft = transitions[0] == "ReadyForReviewEvent"
 	}
@@ -670,29 +585,27 @@ func lifecycleModelBuild(number int, pr *Map, runs []any, jobLists map[int][]any
 	var queue []lmQueueEntry
 	requested, entered := lmNone, lmNone
 	var movements []lmMovement
-	for _, r := range runs {
-		run := r.(*Map)
-		movements = append(movements, lmMovement{lifecycleModelInstant(Idx(run, "created_at")), Str(Idx(run, "head_sha"))})
+	for _, run := range runs {
+		movements = append(movements, lmMovement{lcStamp(run.CreatedAt), run.HeadSHA})
 	}
 	for _, t := range byTime {
 		at, e := t.at, t.e
-		kind := Idx(e, "__typename")
-		switch {
+		switch kind := e.Typename; {
 		case kind == "ReadyForReviewEvent" && readyStart == lmNone:
 			readyStart = at
 		case kind == "ConvertToDraftEvent" && readyStart != lmNone:
 			ready = append(ready, lmRange{readyStart, at})
 			readyStart = lmNone
-		case kind == "ReviewRequestedEvent" && strings.Contains(strings.ToLower(lmLogin(e, "requestedReviewer")), "copilot"):
+		case kind == "ReviewRequestedEvent" && strings.Contains(strings.ToLower(e.RequestedReviewer.login()), "copilot"):
 			if requested != lmNone {
 				add("review", requested, at, "Copilot request replaced", lmAddOpts{Activity: "waiting", Status: "cancelled"})
 			}
 			requested = at
-		case kind == "PullRequestReview" && strings.Contains(strings.ToLower(lmLogin(e, "author")), "copilot"):
-			if submitted := lmStamp(e.Get("submittedAt")); submitted != lmNone {
+		case kind == "PullRequestReview" && strings.Contains(strings.ToLower(e.Author.login()), "copilot"):
+			if submitted := lcStamp(e.SubmittedAt); submitted != lmNone {
 				add("review", min(lmOr(requested, at), submitted), submitted, "Copilot review turnaround",
-					lmAddOpts{Activity: "waiting", URL: Idx(e, "url"),
-						Extra: NewMap("note", "Request to submission, or review creation to submission if no request was visible.")})
+					lmAddOpts{Activity: "waiting", URL: e.URL,
+						Note: "Request to submission, or review creation to submission if no request was visible."})
 				requested = lmNone
 			}
 		case kind == "AddedToMergeQueueEvent":
@@ -701,21 +614,18 @@ func lifecycleModelBuild(number int, pr *Map, runs []any, jobLists map[int][]any
 			}
 			entered = at
 		case kind == "RemovedFromMergeQueueEvent":
-			reason := Idx(e, "reason")
-			if !Truthy(reason) {
-				reason = "unknown reason"
-			}
+			reason := cmp.Or(e.Reason, "unknown reason")
 			if entered != lmNone {
 				queue = append(queue, lmQueueEntry{entered, at, reason})
 				entered = lmNone
 			}
 			if reason != "merged" {
-				label := "Removed from queue: " + Str(reason)
-				waste("queue_removals", label, at, link, 1, nil)
+				label := "Removed from queue: " + reason
+				waste("queue_removals", label, at, link, 1, "")
 				add("queue", at, at, label, lmAddOpts{Status: "failed"})
 			}
-		case kind == "HeadRefForcePushedEvent" && e.Truthy("afterCommit"):
-			movements = append(movements, lmMovement{at, Str(Idx(e, "afterCommit", "oid"))})
+		case kind == "HeadRefForcePushedEvent" && e.AfterCommit != nil:
+			movements = append(movements, lmMovement{at, e.AfterCommit.OID})
 		}
 	}
 	if readyStart != lmNone {
@@ -725,7 +635,7 @@ func lifecycleModelBuild(number int, pr *Map, runs []any, jobLists map[int][]any
 		add("review", requested, merged, "Waiting for Copilot", lmAddOpts{Activity: "waiting"})
 	}
 	if entered != lmNone {
-		var reason any
+		reason := ""
 		if lmTruthy(merged) {
 			reason = "merged"
 		}
@@ -741,11 +651,10 @@ func lifecycleModelBuild(number int, pr *Map, runs []any, jobLists map[int][]any
 		return best
 	}
 	var readyOrder []string
-	readyBySha := map[string][]*Map{}
-	for _, r := range runs {
-		run := r.(*Map)
-		createdRun := lifecycleModelInstant(Idx(run, "created_at"))
-		suffix := strings.ToLower(IdxStr(run, "name"))
+	readyBySha := map[string][]ghRun{}
+	for _, run := range runs {
+		createdRun := lcStamp(run.CreatedAt)
+		suffix := strings.ToLower(run.Name)
 		if createdRun < first || createdRun > finish || strings.HasSuffix(suffix, "/ draft") {
 			continue
 		}
@@ -756,35 +665,31 @@ func lifecycleModelBuild(number int, pr *Map, runs []any, jobLists map[int][]any
 			}
 		}
 		if inReady {
-			sha := Str(Idx(run, "head_sha"))
-			if _, ok := readyBySha[sha]; !ok {
-				readyOrder = append(readyOrder, sha)
+			if _, ok := readyBySha[run.HeadSHA]; !ok {
+				readyOrder = append(readyOrder, run.HeadSHA)
 			}
-			readyBySha[sha] = append(readyBySha[sha], run)
+			readyBySha[run.HeadSHA] = append(readyBySha[run.HeadSHA], run)
 		}
 	}
-	queueIDs := map[string]bool{}
+	queueIDs := map[int]bool{}
 	for _, q := range queue {
 		begin, end, reason := q.begin, q.end, q.reason
 		stop := lmOr(end, finish)
 		var occupied []lmRange
-		for _, g := range groups {
-			run := g.(*Map)
-			at := lifecycleModelInstant(Idx(run, "created_at"))
-			id := Repr(Idx(run, "id"))
-			if !(begin <= at && at <= stop) || queueIDs[id] {
+		for _, run := range groups {
+			at := lcStamp(run.CreatedAt)
+			if !(begin <= at && at <= stop) || queueIDs[run.ID] {
 				continue
 			}
-			queueIDs[id] = true
-			url := Idx(run, "html_url")
-			result := lifecycleModelOutcome(Idx(run, "conclusion"))
-			started := lmStamp(Idx(run, "run_started_at"))
+			queueIDs[run.ID] = true
+			url := run.HTMLURL
+			result := lifecycleModelOutcome(run.Conclusion)
+			started := lcStamp(run.RunStartedAt)
 			done := lmNone
-			status := Idx(run, "status")
-			if status == "completed" {
-				done = lmStamp(Idx(run, "updated_at"))
+			if run.Status == "completed" {
+				done = lcStamp(run.UpdatedAt)
 			}
-			switch status {
+			switch run.Status {
 			case "queued", "waiting", "requested", "pending":
 			default:
 				if lmTruthy(started) && started <= stop {
@@ -793,21 +698,19 @@ func lifecycleModelBuild(number int, pr *Map, runs []any, jobLists map[int][]any
 					if lmTruthy(done) || lmTruthy(end) {
 						end2 = min(lmOr(done, stop), stop)
 					}
-					add("queue", started, end2, "Merge-group checks", lmAddOpts{Status: result, URL: url, Extra: NewMap("run", Idx(run, "id"))})
+					add("queue", started, end2, "Merge-group checks", lmAddOpts{Status: result, URL: url, Run: lcOpt(run.ID)})
 				}
 			}
 			if lmTruthy(done) && result != "running" && done <= stop {
-				add("queue", done, done, "Merge-group checks", lmAddOpts{Status: result, URL: url, Extra: NewMap("run", Idx(run, "id"))})
+				add("queue", done, done, "Merge-group checks", lmAddOpts{Status: result, URL: url, Run: lcOpt(run.ID)})
 			}
 			if result == "cancelled" {
-				waste("cancelled_runs", "Cancelled merge-group run", at, url, 1, nil)
+				waste("cancelled_runs", "Cancelled merge-group run", at, url, 1, "")
 			}
-			if attempt := IdxInt(run, "run_attempt"); attempt > 1 {
-				waste("reruns", "Merge-group checks", at, url, attempt-1, nil)
+			if run.RunAttempt > 1 {
+				waste("reruns", "Merge-group checks", at, url, run.RunAttempt-1, "")
 			}
-			rid, _ := AsInt(Idx(run, "id"))
-			for _, j := range jobLists[rid] {
-				job := j.(*Map)
+			for _, job := range jobLists[run.ID] {
 				lifecycleModelJobParts("queue", job, run, lifecycleModelLane(job), false, finish, add)
 			}
 		}
@@ -818,19 +721,17 @@ func lifecycleModelBuild(number int, pr *Map, runs []any, jobLists map[int][]any
 				e = lmNone
 			}
 			note := "Awaiting merge-group checks."
-			if Truthy(reason) {
-				note = "Queue exit: " + Str(reason)
+			if reason != "" {
+				note = "Queue exit: " + reason
 			}
-			add("queue", start, e, "In merge queue", lmAddOpts{Activity: "waiting", Extra: NewMap("note", note)})
+			add("queue", start, e, "In merge queue", lmAddOpts{Activity: "waiting", Note: note})
 		}
 	}
-	headRefOid := Idx(pr, "headRefOid")
 	for _, sha := range readyOrder {
-		superseded := sha != headRefOid
+		superseded := sha != pr.HeadRefOid
 		for _, run := range readyBySha[sha] {
-			at, ridV, url := lifecycleModelInstant(Idx(run, "created_at")), Idx(run, "id"), Idx(run, "html_url")
-			rid, _ := AsInt(ridV)
-			selected, ok := jobLists[rid]
+			at, url := lcStamp(run.CreatedAt), run.HTMLURL
+			selected, ok := jobLists[run.ID]
 			if !ok {
 				continue
 			}
@@ -838,48 +739,32 @@ func lifecycleModelBuild(number int, pr *Map, runs []any, jobLists map[int][]any
 			if superseded {
 				note += " · superseded"
 			}
-			runAttempt := IdxInt(run, "run_attempt")
 			if len(selected) == 0 {
-				selected = []any{}
-				for _, c := range asList(checks.Get(sha)) {
-					check := c.(*Map)
-					details, _ := check.Get("details_url").(string)
-					if strings.Contains(details, fmt.Sprintf("/actions/runs/%s/", Str(ridV))) {
-						selected = append(selected, check.Copy().Set("html_url", Idx(check, "details_url")))
+				selected = []ghJob{}
+				for _, check := range checks[sha] {
+					if strings.Contains(check.DetailsURL, fmt.Sprintf("/actions/runs/%d/", run.ID)) {
+						selected = append(selected, check.job())
 					}
 				}
 			}
-			cancelled := Idx(run, "conclusion") == "cancelled"
-			for _, j := range selected {
-				job := j.(*Map)
-				attempt := job.Get("run_attempt")
-				if !Truthy(attempt) {
-					attempt = 1
-				}
-				if Idx(job, "conclusion") == "cancelled" && lmOpt(attempt) < runAttempt {
+			cancelled := run.Conclusion == "cancelled"
+			for _, job := range selected {
+				if job.Conclusion == "cancelled" && max(job.RunAttempt, 1) < run.RunAttempt {
 					cancelled = true
 				}
 			}
-			runName := Str(Idx(run, "name"))
 			if cancelled {
-				waste("cancelled_runs", runName, at, url, 1, NewMap("note", note))
+				waste("cancelled_runs", run.Name, at, url, 1, note)
 			}
-			if superseded {
-				for _, j := range selected {
-					c := Idx(j, "conclusion")
-					if c != "skipped" && c != "neutral" {
-						waste("superseded_runs", runName, at, url, 1, NewMap("note", note))
-						break
-					}
-				}
+			if superseded && slices.ContainsFunc(selected, func(j ghJob) bool { return j.Conclusion != "skipped" && j.Conclusion != "neutral" }) {
+				waste("superseded_runs", run.Name, at, url, 1, note)
 			}
-			if runAttempt > 1 {
-				waste("reruns", runName, at, url, runAttempt-1, NewMap("note", note))
+			if run.RunAttempt > 1 {
+				waste("reruns", run.Name, at, url, run.RunAttempt-1, note)
 			}
 			var laneOrder []string
 			lanes := map[string][]lmPiece{}
-			for _, j := range selected {
-				job := j.(*Map)
+			for _, job := range selected {
 				osLane := lifecycleModelLane(job)
 				if _, ok := lanes[osLane]; !ok {
 					laneOrder = append(laneOrder, osLane)
@@ -910,43 +795,40 @@ func lifecycleModelBuild(number int, pr *Map, runs []any, jobLists map[int][]any
 					for _, r := range mr.ranges {
 						a, b := r[0], r[1]
 						end := b
-						if b == now && Idx(run, "status") != "completed" {
+						if b == now && run.Status != "completed" {
 							end = lmNone
 						}
 						label := osLane + " · waiting for a runner"
 						if mr.mode == "running" {
 							label = osLane + " · hosted jobs"
 						}
-						add("hosted", a, end, label, lmAddOpts{Activity: mr.mode, URL: url,
-							Extra: NewMap("lane", osLane, "note", note, "run", ridV)})
+						add("hosted", a, end, label, lmAddOpts{Activity: mr.mode, URL: url, Lane: osLane, Note: note, Run: lcOpt(run.ID)})
 					}
 				}
 			}
-			status := Idx(run, "status")
-			conclusion := Idx(run, "conclusion")
+			status, conclusion := run.Status, run.Conclusion
 			if !anyPieces && (status == "queued" || status == "requested" || status == "pending" || status == "waiting") {
-				add("hosted", at, lmNone, "Workflow queued; jobs not yet visible", lmAddOpts{Activity: "waiting", URL: url, Extra: NewMap("note", note)})
+				add("hosted", at, lmNone, "Workflow queued; jobs not yet visible", lmAddOpts{Activity: "waiting", URL: url, Note: note})
 			} else if !anyPieces && len(selected) == 0 && conclusion != "skipped" && conclusion != "neutral" {
-				started := lmStamp(Idx(run, "run_started_at"))
+				started := lcStamp(run.RunStartedAt)
 				done := lmNone
 				if status == "completed" {
-					done = lmStamp(Idx(run, "updated_at"))
+					done = lcStamp(run.UpdatedAt)
 				}
 				add("hosted", started, done, "Workflow activity; job timings unavailable",
-					lmAddOpts{Status: lifecycleModelOutcome(conclusion), URL: url, Extra: NewMap("note", note, "run", ridV)})
+					lmAddOpts{Status: lifecycleModelOutcome(conclusion), URL: url, Note: note, Run: lcOpt(run.ID)})
 			}
 			if lifecycleModelOutcome(conclusion) != "running" {
-				done := lmStamp(Idx(run, "updated_at"))
-				add("hosted", done, done, runName, lmAddOpts{Status: lifecycleModelOutcome(conclusion), URL: url, Extra: NewMap("note", note)})
+				done := lcStamp(run.UpdatedAt)
+				add("hosted", done, done, run.Name, lmAddOpts{Status: lifecycleModelOutcome(conclusion), URL: url, Note: note})
 			}
 		}
 	}
 	lifecycleModelCoordinator(number, history, train, holder, merged, finish, add)
-	lifecycleModelCertifications(number, history, statuses, Str(headRefOid), merged, latest, add, waste)
+	lifecycleModelCertifications(number, history, statuses, pr.HeadRefOid, merged, latest, add, waste)
 	var covered []lmRange
-	for _, s := range segments {
-		seg := s.(*Map)
-		covered = append(covered, lmRange{seg.Int("start"), lmOr(lmOpt(seg.Get("end")), finish)})
+	for _, seg := range segments {
+		covered = append(covered, lmRange{seg.Start, lmOr(lcVal(seg.End), finish)})
 	}
 	for _, r := range lifecycleModelMinus([]lmRange{{first, finish}}, lifecycleModelUnion(covered)) {
 		a, b := r[0], r[1]
@@ -954,7 +836,7 @@ func lifecycleModelBuild(number int, pr *Map, runs []any, jobLists map[int][]any
 		if b == now && !lmTruthy(merged) {
 			end = lmNone
 		}
-		add("dev", a, end, "Draft / development and unrecorded time", lmAddOpts{Activity: "unknown", Status: "waiting", Extra: NewMap("note", source)})
+		add("dev", a, end, "Draft / development and unrecorded time", lmAddOpts{Activity: "unknown", Status: "waiting", Note: source})
 	}
 	if lmTruthy(merged) {
 		add("merged", merged, merged, "Merged", lmAddOpts{})
@@ -962,23 +844,22 @@ func lifecycleModelBuild(number int, pr *Map, runs []any, jobLists map[int][]any
 	state := "open"
 	if lmTruthy(merged) {
 		state = "merged"
-	} else if Truthy(Idx(pr, "isDraft")) {
+	} else if pr.draft() {
 		state = "draft"
 	}
-	sorted := append([]any(nil), segments...)
-	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].(*Map).Int("start") < sorted[j].(*Map).Int("start") })
-	return NewMap(
-		"number", number,
-		"title", Idx(pr, "title"),
-		"url", link,
-		"state", state,
-		"first", first,
-		"first_source", source,
-		"merged", lmVal(merged),
-		"segments", sorted,
-		"jobs", jobs,
-		"waste", wasted,
-	)
+	sort.SliceStable(segments, func(i, j int) bool { return segments[i].Start < segments[j].Start })
+	return &lcSeries{
+		Number:      number,
+		Title:       pr.Title,
+		URL:         link,
+		State:       state,
+		First:       first,
+		FirstSource: source,
+		Merged:      lcOpt(merged),
+		Segments:    segments,
+		Jobs:        jobs,
+		Waste:       wasted,
+	}
 }
 
 type lmPiece struct {
@@ -986,107 +867,77 @@ type lmPiece struct {
 	mode string
 }
 
-func lifecycleModelJobParts(phase string, job, run *Map, osLane string, superseded bool, finish int, add lmAddFunc) []lmPiece {
-	conclusion := Idx(job, "conclusion")
+func lifecycleModelJobParts(phase string, job ghJob, run ghRun, osLane string, superseded bool, finish int, add lmAddFunc) []lmPiece {
+	conclusion := job.Conclusion
 	result := lifecycleModelOutcome(conclusion)
 	if conclusion == "skipped" || conclusion == "neutral" {
 		return nil
 	}
-	queued, started, done := lmStamp(job.Get("created_at")), lmStamp(job.Get("started_at")), lmStamp(job.Get("completed_at"))
+	queued, started, done := lcStamp(job.CreatedAt), lcStamp(job.StartedAt), lcStamp(job.CompletedAt)
 	if lmTruthy(started) && lmTruthy(done) && started > done {
 		started = lmNone
 	}
-	switch job.Get("status") {
+	switch job.Status {
 	case "queued", "waiting", "requested", "pending":
 		started = lmNone
 	}
-	url := job.Get("html_url")
-	if !Truthy(url) {
-		url = Idx(run, "html_url")
+	url := cmp.Or(job.HTMLURL, run.HTMLURL)
+	attempt := ""
+	if n := cmp.Or(job.RunAttempt, run.RunAttempt); n != 0 {
+		attempt = strconv.Itoa(n)
 	}
-	attempt := job.Get("run_attempt")
-	if !Truthy(attempt) {
-		attempt = Idx(run, "run_attempt")
-	}
-	note := fmt.Sprintf("%s · attempt %s", lmPrefix(IdxStr(run, "head_sha"), 9), Str(attempt))
+	note := fmt.Sprintf("%s · attempt %s", lmPrefix(run.HeadSHA, 9), attempt)
 	if superseded {
 		note += " · superseded head"
 	}
-	info := func() *Map {
-		return NewMap("lane", osLane, "job", Str(Idx(job, "id")), "run", Idx(run, "id"), "note", note)
-	}
-	name := Str(Idx(job, "name"))
+	info := lmAddOpts{URL: url, Detail: true, Lane: osLane, Job: strconv.Itoa(job.ID), Run: lcOpt(run.ID), Note: note}
 	var pieces []lmPiece
 	if lmTruthy(queued) && (started == lmNone || started > queued) {
-		status := "waiting"
+		o := info
+		o.Activity, o.Status = "waiting", "waiting"
 		if lmTruthy(done) && !lmTruthy(started) {
-			status = result
+			o.Status = result
 		}
-		add(phase, queued, lmOr(started, done), name, lmAddOpts{Activity: "waiting", Status: status, URL: url, Detail: true, Extra: info()})
+		add(phase, queued, lmOr(started, done), job.Name, o)
 		pieces = append(pieces, lmPiece{queued, lmOr(lmOr(started, done), finish), "waiting"})
 	}
 	if lmTruthy(started) {
-		add(phase, started, done, name, lmAddOpts{Status: result, URL: url, Detail: true, Extra: info()})
+		o := info
+		o.Status = result
+		add(phase, started, done, job.Name, o)
 		pieces = append(pieces, lmPiece{started, lmOr(done, finish), "running"})
 	}
 	return pieces
 }
 
+// lmIndex is the position of s in list; s must be there.
 func lmIndex(list []string, s string) int {
-	for i, v := range list {
-		if v == s {
-			return i
-		}
+	if i := slices.Index(list, s); i >= 0 {
+		return i
 	}
-	panic(ValueError("tuple.index(x): x not in tuple"))
+	panic(ValueError(fmt.Sprintf("%q is not a lifecycle phase", s)))
 }
 
-// lmCounter is an insertion-ordered counter (defaultdict(int) / Counter).
-type lmCounter struct {
-	keys []string
-	m    map[string]int
-}
-
-func newLMCounter() *lmCounter { return &lmCounter{m: map[string]int{}} }
-
-func (c *lmCounter) Add(k string, n int) {
-	if _, ok := c.m[k]; !ok {
-		c.keys = append(c.keys, k)
-	}
-	c.m[k] += n
-}
-
-func (c *lmCounter) Map() *Map {
-	out := NewMap()
-	for _, k := range c.keys {
-		out.Set(k, c.m[k])
-	}
-	return out
-}
-
-func lifecycleModelSummarize(prs []any) *Map {
-	var merged []*Map
-	for _, p := range prs {
-		pr := p.(*Map)
-		if Truthy(Idx(pr, "merged")) {
+func lifecycleModelSummarize(prs []*lcSeries) lcSummary {
+	var merged []*lcSeries
+	for _, pr := range prs {
+		if lmTruthy(lcVal(pr.Merged)) {
 			merged = append(merged, pr)
 		}
 	}
 	aggregate := map[[2]string]int{}
 	samples := map[string][]int{}
-	counts := newLMCounter()
+	counts := map[string]int{}
 	type edge struct {
 		index int
 		start bool
 	}
 	for _, pr := range merged {
-		segs := IdxList(pr, "segments")
+		segs := pr.Segments
 		edges := map[int][]edge{}
-		prMerged := lmOpt(pr.Get("merged"))
-		for index, s := range segs {
-			seg := s.(*Map)
-			a := lmOpt(Idx(seg, "start"))
-			b := lmOr(lmOpt(Idx(seg, "end")), prMerged)
+		for index, seg := range segs {
+			a := seg.Start
+			b := lmOr(lcVal(seg.End), *pr.Merged)
 			if a < b {
 				edges[a] = append(edges[a], edge{index, true})
 				edges[b] = append(edges[b], edge{index, false})
@@ -1097,9 +948,10 @@ func lifecycleModelSummarize(prs []any) *Map {
 			ats = append(ats, at)
 		}
 		sort.Ints(ats)
-		totals := newLMCounter()
+		var phaseOrder []string
+		totals := map[string]int{}
 		active := map[int]bool{}
-		previous := lmOpt(Idx(pr, "first"))
+		previous := pr.First
 		for _, at := range ats {
 			if len(active) > 0 && at > previous {
 				indices := make([]int, 0, len(active))
@@ -1107,19 +959,21 @@ func lifecycleModelSummarize(prs []any) *Map {
 					indices = append(indices, i)
 				}
 				sort.Ints(indices)
-				var selected *Map
+				var selected *lcSegment
 				bestP, bestW := 0, false
 				for _, i := range indices {
-					seg := segs[i].(*Map)
-					p := lmIndex(lifecycleModelPriority, Str(Idx(seg, "phase")))
-					w := Idx(seg, "activity") != "running"
+					seg := &segs[i]
+					p := lmIndex(lifecycleModelPriority, seg.Phase)
+					w := seg.Activity != "running"
 					if selected == nil || p < bestP || (p == bestP && !w && bestW) {
 						selected, bestP, bestW = seg, p, w
 					}
 				}
-				key := [2]string{Str(Idx(selected, "phase")), Str(Idx(selected, "activity"))}
-				aggregate[key] += at - previous
-				totals.Add(key[0], at-previous)
+				aggregate[[2]string{selected.Phase, selected.Activity}] += at - previous
+				if _, ok := totals[selected.Phase]; !ok {
+					phaseOrder = append(phaseOrder, selected.Phase)
+				}
+				totals[selected.Phase] += at - previous
 			}
 			previous = at
 			for _, ch := range edges[at] {
@@ -1130,32 +984,31 @@ func lifecycleModelSummarize(prs []any) *Map {
 				}
 			}
 		}
-		for _, phase := range totals.keys {
-			samples[phase] = append(samples[phase], totals.m[phase])
+		for _, phase := range phaseOrder {
+			samples[phase] = append(samples[phase], totals[phase])
 		}
-		for _, e := range IdxList(pr, "waste") {
-			counts.Add(Str(Idx(e, "kind")), IdxInt(e, "count"))
+		for _, e := range pr.Waste {
+			counts[e.Kind] += e.Count
 		}
 	}
-	rows := []any{}
+	rows := []lcPhaseRow{}
 	for _, phase := range lifecycleModelOrder {
-		observed := append([]int(nil), samples[phase]...)
-		sort.Ints(observed)
-		n := len(observed)
-		if n > 0 {
-			row := NewMap("phase", phase, "prs", n,
-				"median", lmFloorDiv(observed[(n-1)/2]+observed[n/2], 2),
-				"p90", observed[lmCeilP90(n)])
-			for _, mode := range []string{"waiting", "running", "unknown"} {
-				row.Set(mode, aggregate[[2]string{phase, mode}])
-			}
-			rows = append(rows, row)
+		observed := slices.Sorted(slices.Values(samples[phase]))
+		if n := len(observed); n > 0 {
+			rows = append(rows, lcPhaseRow{
+				Phase: phase, PRs: n,
+				Median:  lmFloorDiv(observed[(n-1)/2]+observed[n/2], 2),
+				P90:     observed[lmCeilP90(n)],
+				Waiting: aggregate[[2]string{phase, "waiting"}],
+				Running: aggregate[[2]string{phase, "running"}],
+				Unknown: aggregate[[2]string{phase, "unknown"}],
+			})
 		}
 	}
-	return NewMap("merged", len(merged), "phases", rows, "waste", counts.Map())
+	return lcSummary{Merged: len(merged), Phases: rows, Waste: counts}
 }
 
-// lmFloorDiv is Python's // for ints.
+// lmFloorDiv is integer division rounding toward negative infinity.
 func lmFloorDiv(a, b int) int {
 	q := a / b
 	if (a%b != 0) && ((a < 0) != (b < 0)) {

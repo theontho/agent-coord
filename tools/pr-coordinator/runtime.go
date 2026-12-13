@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -20,6 +21,8 @@ import (
 	"syscall"
 	"time"
 	"unicode/utf8"
+
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
 
 var (
@@ -343,6 +346,27 @@ func LockPath(path string, wait bool) func() {
 	return func() { f.Close() }
 }
 
+// lockFile takes an exclusive flock on path and returns its release
+// function. Without wait it fails at once (errLockHeld) when the lock is
+// held.
+func lockFile(path string, wait bool) (func(), error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o666) // Windows LockFileEx needs read or write access, not append-only
+	if err != nil {
+		return nil, err
+	}
+	if perr := flock(f, wait); perr != nil {
+		f.Close()
+		if perr.IsA("BlockingIOError") {
+			return nil, fmt.Errorf("%w: %s", errLockHeld, path)
+		}
+		return nil, perr
+	}
+	return func() { f.Close() }, nil
+}
+
+// errLockHeld reports a lock held by another process.
+var errLockHeld = errors.New("lock is held by another process")
+
 // WithLock runs fn holding the lock.
 func WithLock(name string, wait bool, data string, fn func()) {
 	release := Locked(name, wait, data)
@@ -350,25 +374,66 @@ func WithLock(name string, wait bool, data string, fn func()) {
 	fn()
 }
 
-// Questions updates a question queue under its lock. Returning nil from
-// update leaves the file unchanged (Python returns None).
-func Questions(agent bool, update func(rows []any) []any) []any {
-	name := "questions.json"
+// questionsPath is the owner's question queue, or the coordinator's queue
+// of agents' questions.
+func questionsPath(agent bool) string {
 	if agent {
-		name = "agent_questions.json"
+		return filepath.Join(P.Data, "agent_questions.json")
 	}
-	release := Locked(name+".lock", true, "")
+	return filepath.Join(P.Data, "questions.json")
+}
+
+// updateQuestions updates a question queue under its lock; update returns
+// the new rows and whether to save them.
+func updateQuestions(agent bool, update func(rows []state.Question) ([]state.Question, bool)) error {
+	path := questionsPath(agent)
+	release, err := lockFile(filepath.Join(P.Data, "locks", filepath.Base(path)+".lock"), true)
+	if err != nil {
+		return err
+	}
 	defer release()
-	path := filepath.Join(P.Data, name)
-	rows, _ := Load(path, []any{}).([]any)
-	if rows == nil {
-		rows = []any{}
+	rows, err := state.LoadQuestions(path)
+	if err != nil {
+		return err
 	}
-	out := update(rows)
-	if out != nil {
-		Save(path, out)
+	if rows, save := update(rows); save {
+		return state.SaveQuestions(path, rows)
 	}
-	return out
+	return nil
+}
+
+// statePath is the dashboard state, state.json.
+func statePath() string { return filepath.Join(P.Data, "state.json") }
+
+// loadState reads state.json without its lock (for readers).
+func loadState() (*state.State, error) { return state.Load(statePath()) }
+
+// stateFromMap converts state.json read as a *Map (by code that still
+// uses the dynamic model) into a State.
+func stateFromMap(m *Map) *state.State {
+	s := &state.State{}
+	if m != nil {
+		_ = json.Unmarshal([]byte(JSONCompact(m)), s)
+	}
+	return s
+}
+
+// updateState runs update on state.json under its lock and saves the
+// result unless update fails.
+func updateState(update func(*state.State) error) error {
+	release, err := lockFile(filepath.Join(P.Data, "state.lock"), true)
+	if err != nil {
+		return err
+	}
+	defer release()
+	s, err := state.Load(statePath())
+	if err != nil {
+		return err
+	}
+	if err := update(s); err != nil {
+		return err
+	}
+	return state.Save(statePath(), s)
 }
 
 // AgentCoordStatus reads live reservations (agent-coord status --json).

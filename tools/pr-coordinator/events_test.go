@@ -5,11 +5,14 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
 
 // readDashboard renders a dashboard function (page or events_panel) for the
@@ -412,14 +415,14 @@ func TestIdleEventUsesContinuousReachableObservations(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			state := Must(tc.work).(*Map)
-			state.Set("hosts", NewMap("worker", Must(tc.worker), "dedicated", NewMap("reachable", true)))
+			s := parseState(t, tc.work)
+			s.Hosts = map[string]*state.Host{"worker": parseHost(t, tc.worker), "dedicated": {Reachable: true}}
 			var matches []eventItem
 			var now float64
 			for minute := 0; minute < 46; minute++ {
 				now = float64(minute * 60)
-				hostActivityUpdateIdle(state, project, &now)
-				matches = eventsIdleHosts(state, project, now)
+				hostActivityUpdateIdle(s, project, &now)
+				matches = eventsIdleHosts(stateMap(t, s), project, now)
 				if (len(matches) > 0) != (tc.expected && minute == 45) {
 					t.Fatalf("minute %d: %v", minute, matches)
 				}
@@ -428,7 +431,7 @@ func TestIdleEventUsesContinuousReachableObservations(t *testing.T) {
 				if matches[0].Message != "IDLE: Worker display has had no agent, lease or long run for 45 min" {
 					t.Fatal(matches[0].Message)
 				}
-				if got := eventsIdleHosts(state, project, now+3600); len(got) != 0 {
+				if got := eventsIdleHosts(stateMap(t, s), project, now+3600); len(got) != 0 {
 					t.Fatal(got)
 				}
 			}
@@ -443,13 +446,15 @@ func TestIdleEventRearmsOnlyAfterWorkAndSharesDashboardMarker(t *testing.T) {
 	path := c.DataPath("state.json")
 	c.Handle("gh", Reply("", 0))
 	start := float64(int(fixtureUnixNow(c)) - 190)
-	state := Must(`{"hosts": {"worker": {"reachable": true}}, "prs": [], "log": []}`).(*Map)
+	s := parseState(t, `{"hosts": {"worker": {"reachable": true}}, "prs": [], "log": []}`)
 	qualify := func(since float64) {
-		hostActivityUpdateIdle(state, project, &since)
+		hostActivityUpdateIdle(s, project, &since)
 		later := since + 60
-		busy := hostActivityUpdateIdle(state, project, &later)
-		coordDeriveMachines(state, project.Cfg.Hosts, busy)
-		c.WriteJSON(path, state)
+		busy := hostActivityUpdateIdle(s, project, &later)
+		coordDeriveMachines(s, project.Cfg.Hosts, busy)
+		if err := state.Save(path, s); err != nil {
+			t.Fatal(err)
+		}
 	}
 	qualify(start)
 	if page, ok := readDashboard(c, "page"); ok {
@@ -462,10 +467,10 @@ func TestIdleEventRearmsOnlyAfterWorkAndSharesDashboardMarker(t *testing.T) {
 	if out := c.Run(Opts{Check: true, Timeout: 5 * time.Second}, "events").Stdout; !strings.Contains(out, "IDLE: Worker display") {
 		t.Fatal(out)
 	}
-	state.Map("hosts").Map("worker").Set("reachable", false)
+	s.Hosts["worker"].Reachable = false
 	at := start + 61
-	hostActivityUpdateIdle(state, project, &at)
-	state.Map("hosts").Map("worker").Set("reachable", true)
+	hostActivityUpdateIdle(s, project, &at)
+	s.Hosts["worker"].Reachable = true
 	qualify(start + 63)
 	c.Command("ask", "--machine", "worker", "next question")
 	result := c.Run(Opts{Check: true, Timeout: 5 * time.Second}, "events").Stdout
@@ -475,9 +480,41 @@ func TestIdleEventRearmsOnlyAfterWorkAndSharesDashboardMarker(t *testing.T) {
 
 	c.Command("agent", "--machine", "worker-alias", "brief-worker", "working")
 	c.Command("agent", "brief-worker", "done")
-	state = c.ReadJSON(path).(*Map)
+	s, err := state.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
 	qualify(start + 126)
 	if out := c.Run(Opts{Check: true, Timeout: 5 * time.Second}, "events").Stdout; !strings.Contains(out, "IDLE: Worker display") {
 		t.Fatal(out)
 	}
+}
+
+// parseState decodes a state.json document.
+func parseState(t *testing.T, text string) *state.State {
+	t.Helper()
+	s := &state.State{}
+	if err := json.Unmarshal([]byte(text), s); err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func parseHost(t *testing.T, text string) *state.Host {
+	t.Helper()
+	h := &state.Host{}
+	if err := json.Unmarshal([]byte(text), h); err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
+
+// stateMap is s as the *Map that code still on the dynamic model reads.
+func stateMap(t *testing.T, s *state.State) *Map {
+	t.Helper()
+	raw, err := state.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return Must(string(raw)).(*Map)
 }
