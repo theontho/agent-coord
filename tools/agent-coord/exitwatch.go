@@ -69,9 +69,11 @@ func (c *Coordinator) syncExitWatches() {
 			want[x.PID] = x.PIDStart
 		}
 	}
-	for _, l := range c.State.Locks {
-		if l.PID != nil && *l.PID > 1 {
-			want[*l.PID] = l.PIDStart
+	for _, name := range c.plainLockNames() {
+		for _, l := range c.plainLocks(name) {
+			if l.PID != nil && *l.PID > 1 {
+				want[*l.PID] = l.PIDStart
+			}
 		}
 	}
 	for pid, start := range c.exitWatched {

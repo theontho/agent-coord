@@ -188,6 +188,12 @@ type State struct {
 	LockGen  map[string]int64    `json:"lock_gen,omitempty"` // each lock name's last generation (never reused)
 	Cooling  map[string]*Cooling `json:"cooling,omitempty"`  // locks freed uncleanly, held back for the lock delay
 	Sessions map[string]*Session `json:"sessions,omitempty"` // opt-in per-name session tokens (sessions.go)
+
+	// Counted resources ([resources.NAME] count = N, locks.go): Locks holds
+	// a name's first plain holder, as for any lock, and LockSlots the others;
+	// SlotCooling is their slots cooling after an unclean loss.
+	LockSlots   map[string][]*Lock    `json:"lock_slots,omitempty"`
+	SlotCooling map[string][]*Cooling `json:"slot_cooling,omitempty"`
 }
 
 func newState() *State {

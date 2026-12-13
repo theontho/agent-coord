@@ -61,7 +61,12 @@ type ElasticConfig struct {
 // ResourceConfig is one [resources.NAME] table.
 type ResourceConfig struct {
 	LockDelay *float64 // lock_delay: overrides the global lock_delay
+	Count     int      // count: how many may hold it at once (0: 1)
+	Labels    []string // labels: run labels starting with one of these take a slot
 }
+
+// MaxResourceCount bounds [resources.NAME] count.
+const MaxResourceCount = 1000
 
 func DefaultElasticConfig() *ElasticConfig {
 	return &ElasticConfig{DefaultWeight: 1, ResizeInterval: 60, IdleFraction: 0.5, IdleAfter: 120,
@@ -124,6 +129,8 @@ func configRepr(v any) string {
 		return valueText(x)
 	case map[string]any:
 		return "a table"
+	case []any:
+		return "a list"
 	}
 	return fmt.Sprint(v)
 }
@@ -223,12 +230,45 @@ func loadResources(config *ElasticConfig, path string, raw any) {
 					continue
 				}
 				r.LockDelay = &v
+			case "count":
+				v, ok := configNumber(entry[key], configSetting{low: 1, high: MaxResourceCount})
+				if !ok || v != math.Trunc(v) {
+					config.Errors = append(config.Errors, fmt.Sprintf("%s: resources.%s.count = %s is not a "+
+						"whole number from 1 to %d; using 1", path, name, configRepr(entry[key]), MaxResourceCount))
+					continue
+				}
+				r.Count = int(v)
+			case "labels":
+				labels, ok := stringList(entry[key])
+				if !ok {
+					config.Errors = append(config.Errors, fmt.Sprintf("%s: resources.%s.labels must be a list of "+
+						"non-empty strings (label prefixes); ignored", path, name))
+					continue
+				}
+				r.Labels = labels
 			default:
 				config.Errors = append(config.Errors, fmt.Sprintf("%s: unknown setting resources.%s.%s", path, name, key))
 			}
 		}
 		config.Resources[name] = r
 	}
+}
+
+// stringList is v as a list of non-empty strings.
+func stringList(v any) ([]string, bool) {
+	items, ok := v.([]any)
+	if !ok {
+		return nil, false
+	}
+	out := []string{}
+	for _, item := range items {
+		s, ok := item.(string)
+		if !ok || strings.TrimSpace(s) == "" {
+			return nil, false
+		}
+		out = append(out, s)
+	}
+	return out, true
 }
 
 // reloadConfig re-reads the configuration when its file changed (or
@@ -253,7 +293,8 @@ func (c *Coordinator) reloadConfig() {
 
 // parseTOML reads the subset of TOML the configuration uses: comments,
 // [table] and [dotted.table] headers, and key = value lines whose value is a
-// number, a boolean or a string. Anything else is an error.
+// number, a boolean, a string or a one-line array of those. Anything else is
+// an error.
 func parseTOML(text string) (map[string]any, error) {
 	root := map[string]any{}
 	current := root
@@ -366,6 +407,8 @@ var tomlNumber = regexp.MustCompile(`^[+-]?(\d[\d_]*)(\.\d[\d_]*)?([eE][+-]?\d+)
 
 func tomlValue(text string) (any, error) {
 	switch {
+	case len(text) >= 2 && text[0] == '[' && text[len(text)-1] == ']':
+		return tomlArray(text[1 : len(text)-1])
 	case text == "true":
 		return true, nil
 	case text == "false":
@@ -386,4 +429,55 @@ func tomlValue(text string) (any, error) {
 		return f, nil
 	}
 	return nil, fmt.Errorf("invalid value %q", text)
+}
+
+// tomlArray reads a one-line array's items (numbers, booleans, strings; a
+// trailing comma is allowed).
+func tomlArray(text string) (any, error) {
+	items := []any{}
+	var quote rune
+	start := 0
+	add := func(part string, last bool) error {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			if last {
+				return nil
+			}
+			return fmt.Errorf("empty array item")
+		}
+		if part[0] == '[' {
+			return fmt.Errorf("nested arrays are not supported")
+		}
+		v, err := tomlValue(part)
+		if err != nil {
+			return err
+		}
+		items = append(items, v)
+		return nil
+	}
+	escaped := false
+	for i, r := range text {
+		switch {
+		case escaped:
+			escaped = false
+		case quote == '"' && r == '\\':
+			escaped = true
+		case quote != 0 && r == quote:
+			quote = 0
+		case quote == 0 && (r == '"' || r == '\''):
+			quote = r
+		case quote == 0 && r == ',':
+			if err := add(text[start:i], false); err != nil {
+				return nil, err
+			}
+			start = i + 1
+		}
+	}
+	if quote != 0 {
+		return nil, fmt.Errorf("unterminated string in array")
+	}
+	if err := add(text[start:], true); err != nil {
+		return nil, err
+	}
+	return items, nil
 }

@@ -72,14 +72,25 @@ func (c *Coordinator) explainRules(req *Lease) []Rule {
 	rules := []Rule{c.exclusiveRule(req)}
 	for _, name := range req.Locks {
 		rule := Rule{Rule: "lock:" + name, OK: true, Detail: name + " is free"}
-		if busy := c.lockBusy(name, req.ID); busy != "" { // held, or cooling after an unclean loss
+		count := c.lockCount(name)
+		if count > 1 {
+			held, cooling := c.slotsInUse(name)
+			rule.Detail = fmt.Sprintf("%s has %d of %d slots free", name, max(count-held-cooling, 0), count)
+		}
+		if busy := c.lockShort(name, req.ID, c.unitsOf(req, name)); busy != "" { // held, or cooling after an unclean loss
 			rule.OK, rule.Detail = false, busy
 			for _, x := range c.State.Leases {
 				if contains(x.Locks, name) && x.ID != req.ID {
 					rule.Holders = append(rule.Holders, c.ruleHolder(x))
 				}
 			}
-			if lock, ok := c.State.Locks[name]; ok {
+			if locks := c.plainLocks(name); len(locks) > 0 {
+				lock := locks[0]
+				for _, l := range locks[1:] { // a counted resource: the plain lock that ends first
+					if l.Expires != nil && (lock.Expires == nil || *l.Expires < *lock.Expires) {
+						lock = l
+					}
+				}
 				if lock.Expires != nil {
 					rule.Detail += fmt.Sprintf(", until %s", localTime(*lock.Expires, "15:04"))
 				} else {

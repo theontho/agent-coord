@@ -334,8 +334,10 @@ service catch a clash.
 ### Named resources
 
 `lock NAME` and `run --lock NAME` (or `--exclusive-lock NAME`, or a `phase`
-lock) give NAME to one holder at a time. A lock ends at `unlock`, when its
-`--pid` exits, or when its `--ttl` lapses; a lease's locks end with the lease.
+lock) give NAME to one holder at a time, or to N at a time for a
+[counted resource](#counted-resources-build-slots-and-api-concurrency). A lock
+ends at `unlock`, when its `--pid` exits, or when its `--ttl` lapses; a
+lease's locks end with the lease.
 
 - **Generations (fencing tokens).** Every grant of NAME gets the next number
   of NAME's counter, kept in `state.json` and never reused, so a later
@@ -1007,7 +1009,8 @@ and is listed in `status`; a bad file never stops the service. The service
 reads a small TOML subset: `key = number` lines (`true`/`false` for
 switches), `[projects.NAME]` tables (NAME bare or quoted) with
 `weight = number`, the `[ports]` table, `[resources.NAME]` tables with
-`lock_delay = number`, and `#` comments. Defaults and ranges:
+`lock_delay = number`, `count = number` and `labels = ["...", ...]` (one-line
+arrays), and `#` comments. Defaults and ranges:
 
 ```toml
 default_weight = 1       # > 0, <= 1000
@@ -1034,7 +1037,63 @@ block = 20               # 1..1000: default block size; blocks start at LOW + k 
 
 [resources.gpu]
 lock_delay = 30          # 0..60 s, for this name only
+count = 1                # 1..1000 holders at once (counted resources)
+labels = []              # run labels starting with these take a slot
 ```
+
+### Counted resources: build slots and API concurrency
+
+`[resources.NAME] count = N` lets N hold NAME at once, like Slurm's
+licenses. Each `run --lock NAME`, `lock NAME` and slot cooling after an
+unclean loss takes one slot; a request waits in line while all N are taken.
+`--exclusive-lock NAME` and a `phase` lock take every slot, so they wait
+until nobody else holds NAME. A name without a count has one slot and
+behaves as a plain lock.
+
+```toml
+[resources.cargo-build]          # at most 2 cargo builds at once on this host
+count = 2
+labels = ["cargo build", "cargo test"]  # run labels starting with these take a slot
+
+[resources.api-anthropic]        # at most 8 agent sessions on one API account
+count = 8
+lock_delay = 0
+```
+
+- **Build slots.** `run --lock cargo-build --label "cargo build" -- cargo
+  build` takes a slot. With `labels`, a request whose label starts with one
+  of them takes a slot without `--lock` (also on `check`).
+- **Per-provider concurrency.** Agent sessions are not `run` leases, so the
+  launcher (or pr-coord, before it dispatches an agent) takes a slot bound to
+  the session's PID; the slot frees when the session exits, however it ends:
+
+  ```sh
+  #!/bin/sh
+  # agent-claude: start a session only while an api-anthropic slot is free
+  agent-coord lock api-anthropic --pid $$ --reason "claude session" || exit 75
+  exec claude "$@"    # same PID, so the slot frees when the session exits
+  ```
+
+  `lock` doesn't wait; retry it, or wrap the session in
+  `run --lock api-anthropic` if it should queue. Locking again with another
+  `--pid` takes another slot; with the same `--pid` (or again without one) it
+  is a new grant of your slot. A token bucket (requests per minute) is a
+  different limit and is not provided.
+- **Generations and unlock.** Every slot grant gets its own generation.
+  `unlock NAME --gen N` frees that slot; `unlock NAME` frees your only slot
+  and asks for `--gen` if you hold several. Each slot freed uncleanly cools
+  on its own for `lock_delay`.
+- **Status.** `status` lists each slot holder as a `lock` line and a
+  summary (`slots  cargo-build  2/3 held`); `status --json` has
+  `resources.NAME` with `count`, `held`, `cooling` and `holders`, and the
+  holders after the first under `lock_slots`. `why`/`check --explain` show
+  `cargo-build has 1 of 3 slots free` or `all 3 cargo-build slots are taken:
+  held by ...`; the expected-start plan and backfill count slots, so a
+  request behind others for a resource with free slots isn't held back.
+- **Compatibility.** `locks` in `state.json` and `status --json` keep one
+  holder per name, as before; older clients' `lock`/`unlock` keep working on
+  names without a count. A service from before counted resources drops the
+  extra slot holders if it rewrites the state.
 
 ## Private temp directories and core dumps
 

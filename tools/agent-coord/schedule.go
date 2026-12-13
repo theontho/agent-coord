@@ -151,13 +151,47 @@ func (c *Coordinator) grant(req *Lease, cores float64) {
 	c.log("started", req, map[string]any{"wait": round(now-req.Asked, 1)})
 }
 
-// lockWait is the named locks head is waiting for (held by someone else).
+// lockWait is the named locks head is waiting for (held by someone else,
+// or a counted resource without the slots it needs free).
 func (c *Coordinator) lockWait(head *Lease) map[string]bool {
 	out := map[string]bool{}
 	for _, name := range head.Locks {
-		if c.lockHolder(name, head.ID) != "" {
+		if c.lockShort(name, head.ID, c.unitsOf(head, name)) != "" {
 			out[name] = true
 		}
+	}
+	return out
+}
+
+// lockEnding is the leases that must end before head gets the slots of
+// name it waits for. For a counted resource, plain locks and cooling slots
+// are taken to free first, then the leases with the smallest claims, so
+// the share counted as freed is never more than will be.
+func (c *Coordinator) lockEnding(head *Lease, name string) []*Lease {
+	cooling := len(c.coolings(name))
+	short := c.unitsOf(head, name) - c.lockCount(name) // slots that must free
+	free := cooling                                    // slots that free without a lease ending
+	short += cooling
+	leases := []*Lease{}
+	for _, h := range c.lockHolds(name, head.ID) {
+		short += h.units
+		if h.lease == nil {
+			free += h.units
+		} else if _, phase := h.lease.PhaseLocks[name]; phase {
+			free += h.units // a phase lock frees without its lease ending
+		} else {
+			leases = append(leases, h.lease)
+		}
+	}
+	short -= free
+	sort.SliceStable(leases, func(i, j int) bool { return c.cpuClaim(leases[i]) < c.cpuClaim(leases[j]) })
+	out := []*Lease{}
+	for _, x := range leases {
+		if short <= 0 {
+			break
+		}
+		out = append(out, x)
+		short -= c.unitsOf(x, name)
 	}
 	return out
 }
@@ -165,16 +199,17 @@ func (c *Coordinator) lockWait(head *Lease) map[string]bool {
 // leavesRoom says whether req can run alongside head once head's lock
 // frees: head keeps its place, so backfill never makes it wait for cores or
 // memory. Leases holding the awaited lock end when it frees, so their share
-// counts as free.
+// counts as free (for a counted resource, only as many as must end).
 func (c *Coordinator) leavesRoom(req, head *Lease, waitingFor map[string]bool) bool {
 	cores, mem := c.capacity()
 	usedCores, usedMem := c.usage(nil)
 	ending := []*Lease{}
-	for _, x := range c.State.Leases {
-		for _, name := range x.Locks {
-			if _, phase := x.PhaseLocks[name]; !phase && waitingFor[name] {
+	seen := map[*Lease]bool{}
+	for _, name := range sortedKeys(waitingFor) {
+		for _, x := range c.lockEnding(head, name) {
+			if !seen[x] {
+				seen[x] = true
 				ending = append(ending, x)
-				break
 			}
 		}
 	}
@@ -658,8 +693,9 @@ func (c *Coordinator) mayPass(req *Lease) bool {
 	if req.Exclusive {
 		return hold("exclusive requests never overtake")
 	}
+	ordered := c.lockOrderNames(req, ahead)
 	for _, x := range ahead {
-		if !c.stuck(x) && intersects(req.Locks, x.Locks) {
+		if !c.stuck(x) && intersects(ordered, x.Locks) {
 			id := x.ID
 			if id == "" {
 				id = "queued request"
@@ -849,4 +885,29 @@ func (c *Coordinator) sparesPriority(req *Lease, ahead []*Lease) (bool, string) 
 	req.BackfillReason = reason
 	req.BackfillHead = waiting[0].ID
 	return true, reason
+}
+
+// lockOrderNames is req's locks it must take in line order behind requests
+// ahead: every one-slot lock, and each counted resource whose free slots
+// don't cover what the requests ahead that want it and req need.
+func (c *Coordinator) lockOrderNames(req *Lease, ahead []*Lease) []string {
+	out := []string{}
+	for _, name := range req.Locks {
+		count := c.lockCount(name)
+		if count == 1 {
+			out = append(out, name)
+			continue
+		}
+		held, cooling := c.slotsInUse(name)
+		want := c.unitsOf(req, name)
+		for _, x := range ahead {
+			if !c.stuck(x) && contains(x.Locks, name) {
+				want += c.unitsOf(x, name)
+			}
+		}
+		if held+cooling+want > count {
+			out = append(out, name)
+		}
+	}
+	return out
 }

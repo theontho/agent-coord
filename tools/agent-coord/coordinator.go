@@ -940,7 +940,7 @@ func (c *Coordinator) prune() bool {
 				}
 				if key == "leases" {
 					for _, name := range x.Locks {
-						c.cool(name, "holder died")
+						c.coolSlots(x, name, "holder died")
 					}
 				}
 				c.logEnd(x, key == "leases", map[string]any{"why": why})
@@ -952,20 +952,24 @@ func (c *Coordinator) prune() bool {
 	if c.pruneWatchers(now) {
 		changed = true
 	}
-	for _, name := range sortedKeys(c.State.Locks) {
-		lock := c.State.Locks[name]
-		died := lock.PID != nil && *lock.PID != 0 && !c.holderAlive(*lock.PID, lock.PIDStart)
-		if died || (lock.Expires != nil && *lock.Expires != 0 && *lock.Expires < now) {
-			delete(c.State.Locks, name)
-			if died {
-				c.cool(name, "holder died")
-			} else {
-				c.cool(name, "TTL lapsed")
+	for _, name := range c.plainLockNames() {
+		for _, lock := range c.plainLocks(name) {
+			died := lock.PID != nil && *lock.PID != 0 && !c.holderAlive(*lock.PID, lock.PIDStart)
+			if died || (lock.Expires != nil && *lock.Expires != 0 && *lock.Expires < now) {
+				c.dropPlainLock(name, lock)
+				if died {
+					c.cool(name, "holder died")
+				} else {
+					c.cool(name, "TTL lapsed")
+				}
+				changed = true
 			}
-			changed = true
 		}
 	}
 	if c.pruneCooling(now) {
+		changed = true
+	}
+	if c.pruneSlotCooling(now) {
 		changed = true
 	}
 	if c.pruneSessions(now) {
@@ -989,8 +993,10 @@ func (c *Coordinator) forgetStale(now float64) bool {
 	for _, x := range append(append([]*Lease{}, c.State.Leases...), c.State.Queue...) {
 		busy[x.Agent] = true
 	}
-	for _, l := range c.State.Locks {
-		busy[l.Agent] = true
+	for _, name := range c.plainLockNames() {
+		for _, l := range c.plainLocks(name) {
+			busy[l.Agent] = true
+		}
 	}
 	for _, w := range c.State.Watchers {
 		busy[w.Agent] = true
@@ -1195,25 +1201,11 @@ func quoteText(s string) string {
 	return b.String()
 }
 
-// lockHolder says who holds named resource name (a lock, or another
-// lease's --lock), or that it is cooling after an unclean loss: "" when it
-// is free.
-func (c *Coordinator) lockHolder(name, leaseID string) string {
-	if holder := c.lockOwner(name, leaseID); holder != "" {
-		return holder
-	}
-	return c.cooling(name)
-}
-
-// lockOwner says who holds named resource name ("" if nobody).
+// lockOwner says who holds named resource name (its first holder; "" if
+// nobody).
 func (c *Coordinator) lockOwner(name, leaseID string) string {
-	if lock, ok := c.State.Locks[name]; ok {
-		return fmt.Sprintf("%s (%s)", lock.Agent, lock.Reason)
-	}
-	for _, x := range c.State.Leases {
-		if contains(x.Locks, name) && x.ID != leaseID {
-			return fmt.Sprintf("%s's lease %s (%s)", x.Agent, x.ID, x.Label)
-		}
+	if holds := c.lockHolds(name, leaseID); len(holds) > 0 {
+		return holds[0].who
 	}
 	return ""
 }
