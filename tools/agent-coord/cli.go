@@ -25,7 +25,7 @@ QUOTA
       and ranks them: those that could start it first, then by free cores.
   agent-coord run [--io] [--cores N|MIN:MAX] [--mem SIZE] [--peak SIZE] --label TEXT [--exclusive | --exclusive-lock NAME]
                   [--headroom N] [--expect D] [--max-wait D] [--priority ship]
-                  [--detach --unit NAME] [--shared-tmp] [--core-dumps]
+                  [--detach --unit NAME] [--shared-tmp] [--core-dumps] [--jobserver]
                   [--notify-on-fail AGENT|all] [--notify-signal] [--project NAME] -- CMD ...
       Wait in line until N cores and SIZE of RAM are free, then run CMD capped
       at them (systemd scope: CPUQuota, MemoryMax; exceeding MemoryMax kills
@@ -38,7 +38,8 @@ QUOTA
       CMD gets a private TMPDIR (also TMP, TEMP), removed when the lease ends
       however it ends (--shared-tmp: keep the usual temp directory), and runs
       without core dumps (--core-dumps: allow them). --notify-on-fail sends
-      AGENT (or all) a message when CMD fails or is killed.
+      AGENT (or all) a message when CMD fails or is killed. CMD also sees
+      COMPUTE_LEASE_MEM (MiB), e.g. for Bazel's --local_resources.
       --reserve holds capacity for later work (it needs --expect); a run or
       hold with --from-reservation ID then starts at once in part of that
       capacity, which goes back to the reservation when it ends.
@@ -60,6 +61,12 @@ QUOTA
                 its elastic grant changes. It TERMINATES a command without a
                 SIGUSR1 handler, including sh -c, make and other wrappers:
                 prefer polling the lease file.
+  --jobserver   Be a GNU make jobserver for the lease (Linux, macOS): nested
+                make (4.4+), cargo and ninja (1.13+) share N job slots
+                instead of each running N jobs. Sets MAKEFLAGS and
+                CARGO_MAKEFLAGS (-jN --jobserver-auth=fifo:PATH); call make
+                without -j, which would start a jobserver of its own. Elastic
+                grants add slots, and a shrink withholds them as jobs finish.
   --project NAME   Fair-share group: counts on its own only if NAME is listed
                 under [projects.NAME] in the config; otherwise the project is
                 the git repository (its main checkout's folder, worktrees
@@ -283,6 +290,7 @@ type Args struct {
 	Project         string
 	Repo            string // the repository the job runs in (set by validate)
 	NotifySignal    bool
+	Jobserver       bool // run --jobserver
 	Mem             *int64
 	Peak            *int64
 	Hosts           string
@@ -476,6 +484,7 @@ func optionsFor(action string) ([]option, []string) {
 				flagOpt("--core-dumps", func(a *Args) *bool { return &a.CoreDumps }),
 				strOpt("--notify-on-fail", func(a *Args) *string { return &a.NotifyOnFail }),
 				flagOpt("--notify-signal", func(a *Args) *bool { return &a.NotifySignal }),
+				flagOpt("--jobserver", func(a *Args) *bool { return &a.Jobserver }),
 			)
 		}
 	case "status", "poll":
