@@ -222,7 +222,7 @@ if command -v bwrap >/dev/null 2>&1; then
     grep -qi "no space left on device" "$work/tmpfs_cap.out" || die "tmpfs cap output did not report ENOSPC: $(cat "$work/tmpfs_cap.out")"
     log "tmpfs cap enforced ENOSPC"
     "$bin" run --cores 1 --mem 64M --tmpfs 24M --label e2e-tmpfs-mem -- \
-      sh -c 'dd if=/dev/zero of="$TMPDIR/fill" bs=1M count=16 2>/dev/null; sleep 1'
+      sh -c 'dd if=/dev/zero of="$TMPDIR/fill" bs=1M count=16 2>/dev/null; sleep 6'
     peak=$("$bin" history --json | jq -s -r '[.[] | select(.label == "e2e-tmpfs-mem" and .event == "ended") | .mem_peak // 0] | last // 0')
     [[ ${peak%.*} -ge 12582912 ]] || die "expected mem_peak >= 12 MiB for 16 MiB tmpfs write, got $peak"
     log "tmpfs pages charged to memcg (mem_peak=$peak)"
