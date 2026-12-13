@@ -114,13 +114,18 @@ type Coordinator struct {
 	jobsMonth string
 
 	samples      map[runKey][]float64 // nil until loaded (learned.go)
-	peakSamples  map[runKey][]int64
-	coresSamples map[runKey][]float64
+	peakSamples  map[runKey][]sizeSample
+	coresSamples map[runKey][]sizeSample
 	lastRun      map[runKey]float64 // time of each key's newest run
 	learnedFile  string             // the saved summary (learned.json)
 	learnedTo    float64            // newest history event folded in
 	learnedDirty bool
 	learnedAt    time.Time // last saved
+
+	// Learned sizes and measured disk growth (sizing.go).
+	diskSamples map[runKey]map[string][]sizeSample // disk growth per mount
+	diskBase    map[string]map[string]int64        // lease: mount: free when first seen
+	diskGrowth  map[string]map[string]int64        // lease: mount: largest drop in free space
 
 	memUse    map[string]int64
 	memPeak   map[string]int64
@@ -210,7 +215,9 @@ func newCoordinator(stateFile string, o Options) *Coordinator {
 		measuredCores: map[string]float64{}, ownCores: map[string]float64{},
 		trees: map[string]map[int]bool{}, lowSince: map[lowKey]float64{},
 		trackAt: math.Inf(-1), exclusiveSampleAt: math.Inf(-1), stall: map[string]stallMark{},
-		peakSamples: map[runKey][]int64{}, coresSamples: map[runKey][]float64{},
+		peakSamples: map[runKey][]sizeSample{}, coresSamples: map[runKey][]sizeSample{},
+		diskSamples: map[runKey]map[string][]sizeSample{},
+		diskBase:    map[string]map[string]int64{}, diskGrowth: map[string]map[string]int64{},
 		config: DefaultElasticConfig(), configFile: o.ConfigFile,
 		rawCores: map[string]float64{}, sizeAvg: map[string]float64{}, idle: map[string]idleMark{},
 		resize: o.Resize, resizeAsync: o.ResizeAsync, resizes: map[string]*resizeEntry{},
@@ -542,6 +549,12 @@ func (c *Coordinator) logEnd(x *Lease, held bool, extra map[string]any) {
 		for k, v := range c.peaks(x.ID) {
 			e[k] = v
 		}
+		if disk := c.diskPeaks(x); len(disk) > 0 {
+			e["disk_peak"] = disk
+		}
+		if kills := c.finalTelemetry(x.ID)["oom_kill"]; kills > 0 {
+			e["oom_kill"] = kills // learned as a memory kill (sizing.go)
+		}
 		for k, v := range extra {
 			e[k] = v
 		}
@@ -727,15 +740,12 @@ func (c *Coordinator) jobRecord(x *Lease, now, wait, run float64, extra map[stri
 	if v, ok := c.coresPeak[x.ID]; ok {
 		rec["cps"] = round(v, 2)
 	}
+	if disk := c.diskPeaks(x); len(disk) > 0 {
+		rec["dp"] = disk
+	}
 	tel := c.tel[x.ID]
 	if tel == nil {
 		tel = &telemetry{Groups: map[string]map[string]int64{}}
-	}
-	for group := range c.telGroups[x.ID] {
-		// A last read: a scope is usually collected moments after its job exits.
-		if latest := c.cgroupStats(group); latest != nil {
-			tel.Groups[group] = latest
-		}
 	}
 	groups := []map[string]int64{}
 	for _, name := range sortedKeys(tel.Groups) {
@@ -815,6 +825,31 @@ func sortedKeys[K cmp.Ordered, V any](m map[K]V) []K {
 	}
 	slices.Sort(keys)
 	return keys
+}
+
+// finalTelemetry reads the lease's cgroups once more (a scope is usually
+// collected moments after its job exits) and returns their counters summed.
+func (c *Coordinator) finalTelemetry(leaseID string) map[string]int64 {
+	if len(c.telGroups[leaseID]) == 0 {
+		return nil
+	}
+	tel := c.tel[leaseID]
+	if tel == nil {
+		tel = &telemetry{Groups: map[string]map[string]int64{}}
+		c.tel[leaseID] = tel
+	}
+	for group := range c.telGroups[leaseID] {
+		if latest := c.cgroupStats(group); latest != nil {
+			tel.Groups[group] = latest
+		}
+	}
+	sum := map[string]int64{}
+	for _, gr := range tel.Groups {
+		for k, v := range gr {
+			sum[k] += v
+		}
+	}
+	return sum
 }
 
 // peaks are a lease's measured peaks so far, for its "ended" event (sampled
@@ -1172,12 +1207,15 @@ func sameRun(existing, lease *Lease) bool {
 		existing.Headroom == lease.Headroom && existing.IO == lease.IO
 }
 
+// reservedDisk is what running leases hold on mount: their reservations,
+// or the largest drop in its free space measured since one of them started
+// when that is more (a job writing past its reservation).
 func (c *Coordinator) reservedDisk(mount string) int64 {
 	var sum int64
 	for _, x := range c.State.Leases {
 		sum += x.Disk[mount]
 	}
-	return sum
+	return max(sum, c.diskMeasured(mount))
 }
 
 func (c *Coordinator) seen(agent, cwd string) {

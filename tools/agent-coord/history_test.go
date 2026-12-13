@@ -42,9 +42,7 @@ func TestSummaryAndSuggestions(t *testing.T) {
 	if row["suggest_cores"] != 2.5 { // 2.0 + 15%, rounded up to a half core
 		t.Fatalf("suggest_cores: %v", row["suggest_cores"])
 	}
-	if row["suggest_mem"] != int64(1.5*float64(GiB)) { // 1G x 1.25 -> 1.5G
-		t.Fatalf("suggest_mem: %v", row["suggest_mem"])
-	}
+	inBucket(t, float64(row["suggest_mem"].(int64)), float64(GiB)*1.15) // 5 runs at 1G, + 15%
 	if !near(row["efficiency"].(float64), 0.15) || row["cores_used_avg"] != 0.6 {
 		t.Fatalf("efficiency/used: %v %v", row["efficiency"], row["cores_used_avg"])
 	}
@@ -57,9 +55,11 @@ func TestSuggestionsConservativeAfterKillsAndCappedAtRequest(t *testing.T) {
 	}
 	records = append(records, reportRecord("t", map[string]any{"x": 137.0, "sg": 9.0, "ok": 1.0, "mu": float64(GiB)}))
 	row := summarizeJobs(records, "label")[0]
-	if row["suggest_cores"] != 4.0 || row["suggest_mem"] != 10*GiB {
-		t.Fatalf("suggestions: %v %v", row["suggest_cores"], row["suggest_mem"])
+	if row["suggest_cores"] != 4.0 {
+		t.Fatalf("suggest_cores: %v", row["suggest_cores"])
 	}
+	// Killed at --mem 8G: a bump of 8G x 1.2, the newest sample, + 15%.
+	inBucket(t, float64(row["suggest_mem"].(int64)), float64(8*GiB)*1.2*1.15)
 	if row["oom_kills"] != 1.0 || row["killed"] != 1 {
 		t.Fatalf("kills: %v %v", row["oom_kills"], row["killed"])
 	}
@@ -250,9 +250,10 @@ func TestPeaksSuggestsMemoryPerLabel(t *testing.T) {
 	}
 	p := found["gate:a"]
 	if p["runs"] != 2 || p["ok"] != 2 || p["mem_peak_max"] != float64(2*GiB) || p["cores_peak_max"] != 1.5 ||
-		p["suggest_mem"] != math.Ceil(float64(2*GiB)*1.15) {
+		p["mem_samples"] != 2 || p["confidence_factor"] != 1.5 {
 		t.Fatalf("peaks: %v", p)
 	}
+	inBucket(t, p["suggest_mem"].(float64), float64(2*GiB)*1.15*1.5) // 2 runs: x (1 + 1/2)
 	if got := peaks(events, "gate:", 1)["gate:a"]; got["runs"] != 1 || got["mem_peak_last"] != float64(2*GiB) {
 		t.Fatalf("last: %v", got)
 	}

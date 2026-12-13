@@ -130,7 +130,7 @@ func (f *mfix) ownerSnapshot(history bool) {
 	size := trunc(18.9 * float64(GiB))
 	if history {
 		past := &Lease{ID: "old", Agent: "a0", Label: "gate", Cores: 1, Mem: size}
-		for _, peak := range []float64{8.5, 9.0, 8.8} {
+		for _, peak := range []float64{8.5, 9.0, 8.8, 8.7, 8.9} {
 			f.c.log("ended", past, map[string]any{"run": 900, "code": 0, "mem_peak": int64(peak * float64(GiB))})
 		}
 	}

@@ -458,6 +458,7 @@ func (c *Coordinator) Tick() {
 	}
 	c.sampleLeaseCPU(now, samples)
 	c.samplePeaks(c.now(), now, every, memory, trees)
+	c.sampleDisk()
 	c.saveLearned(false)
 	c.vms = sample.VMs
 	c.available = ptr(sample.Available)

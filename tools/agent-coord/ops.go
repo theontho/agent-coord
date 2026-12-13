@@ -303,7 +303,7 @@ func (c *Coordinator) opAcquire(req map[string]any, agent string) reply {
 	}
 	c.admit()
 	out := c.withID(lease.ID)
-	if warning := c.oversized(lease); warning != "" {
+	if warning := c.sizeWarning(lease); warning != "" {
 		out["warning"] = warning
 	}
 	return out
@@ -649,7 +649,7 @@ func (c *Coordinator) opCheck(req map[string]any, agent string) reply {
 		freeMem = max(freeMem, min(room, over))
 	}
 	out["free"] = map[string]any{"cores": math.Max(cores-usedCores, 0), "mem": max(freeMem, 0)}
-	if warning := c.oversized(probe); warning != "" {
+	if warning := c.sizeWarning(probe); warning != "" {
 		out["warning"] = warning
 	}
 	return out

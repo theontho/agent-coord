@@ -3,7 +3,6 @@ package main
 import (
 	"fmt"
 	"math"
-	"sort"
 )
 
 // -- admission
@@ -74,6 +73,12 @@ func (c *Coordinator) learnedCores(x *Lease) (float64, bool) {
 		x.Headroom != 0 || x.MaxCores > 0 || x.Label == "" {
 		return 0, false
 	}
+	return c.learnedClaim(x)
+}
+
+// learnedClaim is cpuEstimate (sizing.go) over the samples of x's label:
+// this agent's, else any agent's, else (a new label) its project's.
+func (c *Coordinator) learnedClaim(x *Lease) (float64, bool) {
 	c.runs(x.Agent, x.Label) // loads the history once
 	samples := c.coresSamples[agentKey(x.Agent, x.Label)]
 	if len(samples) < CPULearnRuns {
@@ -87,13 +92,7 @@ func (c *Coordinator) learnedCores(x *Lease) (float64, bool) {
 			}
 		}
 	}
-	if len(samples) < CPULearnRuns {
-		return 0, false
-	}
-	sorted := append([]float64{}, samples...)
-	sort.Float64s(sorted)
-	p90 := sorted[int(math.Ceil(0.9*float64(len(sorted))))-1]
-	return math.Max(CPULearnFloor, p90*(1+CPULearnMargin)), true
+	return cpuEstimate(samples, CPULearnRuns)
 }
 
 // cpuNeed is the cores a lease is admitted and warmed up at: its claim, or
@@ -139,34 +138,19 @@ func withMargin(peak int64) int64 {
 	return int64(math.Ceil(float64(peak) * (1 + PeakSizingMargin)))
 }
 
-// labelPeak is the largest measured peak of x's label's recent runs: this
-// agent's, else any agent's, and how many runs that is.
-func (c *Coordinator) labelPeak(x *Lease) (int64, int) {
-	c.runs(x.Agent, x.Label) // loads the history once
-	peaks := c.peakSamples[agentKey(x.Agent, x.Label)]
-	if len(peaks) == 0 {
-		peaks = c.peakSamples[anyKey(x.Label)]
-	}
-	var top int64
-	for _, p := range peaks {
-		top = max(top, p)
-	}
-	return top, len(peaks)
-}
-
 // oversized is a warning when x asks for more than OversizeFactor times
-// its label's measured peak (and at least OversizeMin more), or "".
+// its label's learned memory estimate (and at least OversizeMin more), or "".
 func (c *Coordinator) oversized(x *Lease) string {
 	if x.IO || x.Peak > 0 {
 		return ""
 	}
-	peak, runs := c.labelPeak(x)
-	if runs == 0 || peak <= 0 || float64(x.Mem) <= OversizeFactor*float64(peak) || x.Mem-peak < OversizeMin {
+	est, ok := c.memEstimate(x)
+	if !ok || est.Value <= 0 || float64(x.Mem) <= OversizeFactor*est.Value || float64(x.Mem)-est.Value < float64(OversizeMin) {
 		return ""
 	}
-	return fmt.Sprintf("--mem %s is over %gx what %s peaked at (%s over %d run(s)); --mem %s (peak + %.0f%%) "+
+	return fmt.Sprintf("--mem %s is over %gx what %s is estimated to need (peak %s over %d run(s)); --mem %s "+
 		"would do, or pass --peak if you measured it elsewhere", human(float64(x.Mem)), OversizeFactor, x.Label,
-		human(float64(peak)), runs, human(float64(withMargin(peak))), PeakSizingMargin*100)
+		human(est.Peak), est.Runs, human(est.Value))
 }
 
 // fitsAt says whether x would start now, ignoring the line, at mem.
@@ -247,9 +231,9 @@ func (c *Coordinator) growth(x *Lease, now float64) int64 {
 	return (peak - use) + share
 }
 
-// labelCeiling is the largest measured peak of the lease's label's last
-// runs (this agent's, else any agent's) plus PeakSizingMargin, once it has
-// MemHistoryRuns successful measured runs.
+// labelCeiling is the lease's label's learned memory estimate (sizing.go;
+// this agent's runs, else any agent's), once it has MemHistoryRuns samples
+// or a recent memory kill, or with --peak that peak plus PeakSizingMargin.
 func (c *Coordinator) labelCeiling(x *Lease) (int64, bool) {
 	if !MemHistory || x.IO {
 		return 0, false
@@ -257,19 +241,11 @@ func (c *Coordinator) labelCeiling(x *Lease) (int64, bool) {
 	if x.Peak > 0 {
 		return withMargin(x.Peak), true
 	}
-	c.runs(x.Agent, x.Label) // loads the history once
-	peaks := c.peakSamples[agentKey(x.Agent, x.Label)]
-	if len(peaks) < MemHistoryRuns {
-		peaks = c.peakSamples[anyKey(x.Label)]
-	}
-	if len(peaks) < MemHistoryRuns {
+	est, ok := c.memEstimate(x)
+	if !ok || (est.Runs < MemHistoryRuns && !est.Bumped) {
 		return 0, false
 	}
-	top := peaks[0]
-	for _, p := range peaks {
-		top = max(top, p)
-	}
-	return int64(math.Ceil(float64(top) * (1 + PeakSizingMargin))), true
+	return int64(est.Value), true
 }
 
 // memRoom is (room, overcommit room) for new leases under measured

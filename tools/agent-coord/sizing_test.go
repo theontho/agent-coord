@@ -8,15 +8,19 @@ import (
 // seedPeaks gives label runs that peaked at peaks (as if from history).
 func seedPeaks(f *fixture, label string, peaks ...int64) {
 	f.c.runs("a", label) // load the (empty) history first: it would replace these
-	f.c.peakSamples[anyKey(label)] = peaks
+	samples := []sizeSample{}
+	for _, p := range peaks {
+		samples = append(samples, sizeSample{V: float64(p)})
+	}
+	f.c.peakSamples[anyKey(label)] = samples
 }
 
 func TestRequestFarAbovePeakIsWarnedWithASuggestedSize(t *testing.T) {
 	f := newFixture(t)
-	seedPeaks(f, "sizing", 3*GiB, 4*GiB)
+	seedPeaks(f, "sizing", 3*GiB, 3*GiB, 3*GiB, 3*GiB, 4*GiB)
 	r := f.ask(1, m("label", "sizing", "mem", float64(12*GiB)))
 	w, _ := r["warning"].(string)
-	if !strings.Contains(w, "--mem 4.6G (peak + 15%)") || !strings.Contains(w, "4.0G over 2 run(s)") {
+	if !strings.Contains(w, "--mem 4.7G would do") || !strings.Contains(w, "peak 4.0G over 5 run(s)") {
 		t.Fatalf("warning %q", w)
 	}
 	for _, extra := range []map[string]any{
@@ -61,7 +65,7 @@ func TestAWaitingOversizedRequestIsToldItWouldStartAtItsPeak(t *testing.T) {
 	f := newFixture(t)
 	f.available = 24 * GiB
 	f.c.Tick()
-	seedPeaks(f, "sizing", 4*GiB)
+	seedPeaks(f, "sizing", 4*GiB, 4*GiB, 4*GiB, 4*GiB, 4*GiB)
 	f.ask(1, m("agent", "holder", "label", "holder", "mem", float64(10*GiB)))
 	r := f.ask(1, m("agent", "b", "label", "sizing", "mem", float64(12*GiB)))
 	if f.poll(r) != "waiting" {
@@ -70,7 +74,7 @@ func TestAWaitingOversizedRequestIsToldItWouldStartAtItsPeak(t *testing.T) {
 	f.c.Tick()
 	told := 0
 	for _, msg := range f.c.State.Messages {
-		if msg.To == "b" && strings.Contains(msg.Text, "would start now at --mem 4.6G") {
+		if msg.To == "b" && strings.Contains(msg.Text, "would start now at --mem 4.7G") {
 			told++
 		}
 	}

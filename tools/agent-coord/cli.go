@@ -48,6 +48,10 @@ QUOTA
       --reserve holds capacity for later work (it needs --expect); a run or
       hold with --from-reservation ID then starts at once in part of that
       capacity, which goes back to the reservation when it ends.
+      run, hold and check warn on stderr when --mem is under what the label
+      needed (a recent memory kill, or its last runs' peaks) or over twice
+      its estimate, --cores is over twice its learned claim, or --disk is
+      under its recent growth or over twice its estimate (history --peaks).
   --cores MIN:MAX  Elastic lease (prefer it for builds and test suites; Linux
                 with a systemd user session): starts as soon as MIN cores are
                 free, with as many up to MAX as a fixed --cores N would
@@ -128,7 +132,9 @@ QUOTA
                 check.
   --disk PATH:SIZE  Reserve SIZE of free space on PATH's disk for the job's
                 peak (temp + outputs); repeatable. Waits until it's free
-                beyond other reservations and a 20G margin.
+                beyond other reservations and a 20G margin. The service
+                measures how far the disk's free space drops while the lease
+                runs and learns it per label.
   --lock NAME   Hold named resource NAME (windows-vm, gpu, nas-io, ...) for
                 the lease; waits while anyone else holds it. Repeatable.
 
@@ -172,14 +178,17 @@ MESSAGES
                                            (memory, cores); default last 24h.
   agent-coord history --peaks [PREFIX] [--last N] [--since D] [--json]
       Per label starting with PREFIX: measured memory and CPU peaks of its
-      last N (10) runs in D (30 days), and --mem suggested as peak + 15%.
+      last N (40) runs in D (30 days), and the --mem, --cores and --disk the
+      service learns from them: decayed 95th percentile + 15% (raised at once
+      after a memory kill; x (1 + 1/n) with under 5 runs).
   agent-coord alerts [--since D] [--json]  Alerts raised and cleared (default last
                                            24h): idle-with-queue, long-wait,
                                            failing-unattended, stalled-lease.
   agent-coord report [--days N] [--by label|as|repo] [--top N] [--json]
       Per label (or agent, or repo) over the last N (30) days: jobs, queue
       wait, run time, reserved vs used cores and memory, OOM kills and crash
-      signals, CPU efficiency, and suggested --cores/--mem.
+      signals, CPU efficiency, suggested --cores/--mem, and the groups that
+      reserved the most memory they never used (GiB-hours).
 
 PROJECTS
   Use MIN:MAX for everything except timing runs. Fairness between projects
@@ -577,7 +586,7 @@ func looksLikeOption(arg string) bool {
 var errHelp = errors.New("help")
 
 func parseArgs(argv []string) (*Args, error) {
-	a := &Args{Last: 10, Days: 30, By: "label", Top: 30}
+	a := &Args{Last: MemHistoryKeep, Days: 30, By: "label", Top: 30}
 	i := 0
 	for ; i < len(argv); i++ {
 		arg := argv[i]
@@ -953,10 +962,13 @@ func leaseRequest(a *Args, pid int) map[string]any {
 		"from_reservation": nilIfEmpty(a.FromReservation)}
 }
 
-// warnSize prints a reply's sizing warning (--mem far above measured peaks).
+// warnSize prints a reply's sizing warnings (--mem, --cores or --disk far
+// off what the label's runs measured), one per line.
 func warnSize(reply map[string]any) {
 	if w := str(reply["warning"]); truthy(reply["warning"]) {
-		errln("agent-coord: warning: %s", w)
+		for _, part := range strings.Split(w, "\n") {
+			errln("agent-coord: warning: %s", part)
+		}
 	}
 }
 
@@ -1428,15 +1440,41 @@ func cmdHistory(a *Args) error {
 		sort.Strings(labels)
 		for _, label := range labels {
 			p := found[label]
-			cores, scope := "", ""
+			cores, scope, killed := "", "", ""
 			if v, ok := p["cores_peak_max"]; ok {
 				cores = fmt.Sprintf(", %s cores", gv(v))
 			}
 			if v, ok := p["mem_peak_scope_max"]; ok {
 				scope = fmt.Sprintf(" (scope %s with cache)", humanV(v))
 			}
-			out("%s: %s run(s), peak %s%s%s; asked %s; suggest --mem %s", label, gv(p["runs"]),
-				humanV(p["mem_peak_max"]), scope, cores, humanV(p["mem_asked_last"]), humanV(p["suggest_mem"]))
+			if truthy(p["oom_bumps"]) {
+				killed = fmt.Sprintf(", %s killed for memory", gv(p["oom_bumps"]))
+			}
+			peak := "-"
+			if v, ok := p["mem_peak_max"]; ok {
+				peak = humanV(v)
+			}
+			var suggest []string
+			if v, ok := p["suggest_mem"]; ok {
+				mem := "--mem " + humanV(v)
+				if f := fv(p["confidence_factor"]); f > 1 {
+					mem += fmt.Sprintf(" (x%.2f for few runs)", f)
+				}
+				suggest = append(suggest, mem)
+			}
+			if v, ok := p["suggest_cores"]; ok {
+				suggest = append(suggest, "--cores "+gv(v))
+			}
+			if disk, ok := p["suggest_disk"].(map[string]any); ok {
+				for _, mount := range sortedKeys(disk) {
+					suggest = append(suggest, "--disk "+mount+":"+humanV(disk[mount]))
+				}
+			}
+			if len(suggest) == 0 {
+				suggest = []string{"nothing yet"}
+			}
+			out("%s: %s run(s)%s, peak %s%s%s; asked %s; suggest %s", label, gv(p["runs"]), killed,
+				peak, scope, cores, humanV(p["mem_asked_last"]), strings.Join(suggest, " "))
 		}
 		if len(found) == 0 {
 			out("no measured runs for that label prefix")
@@ -1684,9 +1722,38 @@ func cmdReport(a *Args) error {
 	out("%s", "AVG_W/AVG_RUN per job; cores: requested / average used (cgroup CPU time over run time) / 90th "+
 		"percentile of peak; memory: requested / 95th percentile / largest measured peak (GiB); "+
 		"EFF: CPU time used over cores reserved x run time (peak over request without cgroup data); "+
-		"SUGGEST: p90 peak cores + 15%, p95 memory peak x 1.25 (at least largest + 15%).")
+		"SUGGEST: p90 peak cores + 15%; --mem as admission learns it (decayed p95 of peaks + 15%, "+
+		"raised after memory kills, more with under 5 runs).")
+	mostUnused(rows, 5)
 	longestWaits(records, 5)
 	return nil
+}
+
+// mostUnused prints the n groups that reserved the most memory they never
+// used (GiB-hours of requested minus sampled peak, over run time).
+func mostUnused(rows []map[string]any, n int) {
+	wasted := []map[string]any{}
+	for _, row := range rows {
+		if fv(row["mem_unused_gib_h"]) >= 0.1 {
+			wasted = append(wasted, row)
+		}
+	}
+	if len(wasted) == 0 {
+		return
+	}
+	sort.SliceStable(wasted, func(i, j int) bool {
+		return fv(wasted[i]["mem_unused_gib_h"]) > fv(wasted[j]["mem_unused_gib_h"])
+	})
+	out("")
+	out("MOST MEMORY RESERVED BUT UNUSED (GiB-hours of --mem above the sampled peak)")
+	for _, row := range wasted[:min(n, len(wasted))] {
+		suggest := ""
+		if v, ok := row["suggest_mem"]; ok {
+			suggest = "  suggest --mem " + humanV(v)
+		}
+		out("  %8.1f GiB-h  %3.0f%% unused  %-28s%s", fv(row["mem_unused_gib_h"]), 100*fv(row["mem_unused_frac"]),
+			truncateRunes(str(row["group"]), 28), suggest)
+	}
 }
 
 // longestWaits prints the n jobs that waited longest and what held them up.
