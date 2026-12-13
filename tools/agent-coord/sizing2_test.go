@@ -106,13 +106,17 @@ func TestMemoryKillsAreRecognised(t *testing.T) {
 		killed  bool
 	}{
 		{"macOS cap", "memory-cap", 0, false, 7 * float64(GiB), true},
+		{"Linux run's oom", "oom", 0, true, 7 * float64(GiB), true},
 		{"cgroup oom_kill", "", 1, true, 2 * float64(GiB), true},
 		{"SIGKILL at the cap", "", 0, true, 7.5 * float64(GiB), true},
 		{"SIGKILL well below", "", 0, true, 2 * float64(GiB), false},
 		{"plain failure", "", 0, false, 7.9 * float64(GiB), false},
 	}
+	if _, killed := memoryKill("", 1, false, false, 0, mem); killed {
+		t.Fatal("a successful run with an old oom_kill count was a kill")
+	}
 	for _, c := range cases {
-		size, killed := memoryKill(c.why, c.oom, c.sigkill, c.peak, mem)
+		size, killed := memoryKill(c.why, c.oom, c.sigkill, true, c.peak, mem)
 		if killed != c.killed || (killed && size != mem) {
 			t.Fatalf("%s: %v %v", c.name, size, killed)
 		}

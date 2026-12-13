@@ -197,6 +197,10 @@ func (c *Coordinator) opAcquire(req map[string]any, agent string) reply {
 		lease.Priority = valueText(req["priority"])
 	}
 	lease.Headroom = headroom
+	if isInt(req["attempt"]) && !running {
+		v, _ := num(req["attempt"])
+		lease.Attempt = max(0, int(v))
+	}
 	for _, key := range []string{"pidfile", "unit", "run_unit"} {
 		if truthy(req[key]) {
 			v := valueText(req[key])
@@ -301,6 +305,7 @@ func (c *Coordinator) opAcquire(req map[string]any, agent string) reply {
 		}
 		c.log("requested", lease, map[string]any{"reason": reason})
 	}
+	c.logRetry(lease, req)
 	c.admit()
 	out := c.withID(lease.ID)
 	if warning := c.sizeWarning(lease); warning != "" {
@@ -538,6 +543,7 @@ func (c *Coordinator) opRelease(req map[string]any, _ string) reply {
 		}
 	}
 	found := false
+	out := reply{"released": true}
 	for _, held := range []bool{true, false} {
 		list := &c.State.Queue
 		if held {
@@ -546,7 +552,7 @@ func (c *Coordinator) opRelease(req map[string]any, _ string) reply {
 		kept := []*Lease{}
 		for _, x := range *list {
 			if x.ID == id {
-				c.logEnd(x, held, extra)
+				c.memoryKillReply(x, c.logEnd(x, held, extra), out)
 				found = true
 			} else {
 				kept = append(kept, x)
@@ -557,7 +563,7 @@ func (c *Coordinator) opRelease(req map[string]any, _ string) reply {
 	if !found {
 		return errorReply("no lease %s", id)
 	}
-	return reply{"released": true}
+	return out
 }
 
 // opNotice is a run client's report on its own lease (macOS caps acting):

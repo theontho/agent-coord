@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -180,6 +181,15 @@ func cmdRun(a *Args) (int, error) {
 	if a.Detach {
 		return 0, detachedRun(a, command)
 	}
+	return runWithRetry(a, command)
+}
+
+// runLeasedFn is runLeased, replaceable in tests.
+var runLeasedFn = runLeased
+
+// runLeased leases, runs the command once and releases; retry carries a
+// retry's attempt, retry_of and mem_from (oomretry.go) into its request.
+func runLeased(a *Args, command []string, retry map[string]any, outcome *runOutcome) (int, error) {
 	pid := getpid()
 	inSystemd := a.ManagedUnit != "" && goos == "linux"
 	if inSystemd && unitPID(a.ManagedUnit) != pid {
@@ -196,12 +206,16 @@ func cmdRun(a *Args) (int, error) {
 	// A command in a scope of its own goes in its project's slice (Linux).
 	req["scoped"] = goos == "linux" && !inSystemd && hasScopesFn()
 	req["idle"] = a.Idle
+	for k, v := range retry {
+		req[k] = v
+	}
 	reply, err := request(req)
 	if err != nil {
 		return 0, err
 	}
 	warnSize(reply)
 	leaseID := str(reply["id"])
+	outcome.leaseID = leaseID
 
 	var (
 		mu           sync.Mutex
@@ -253,7 +267,7 @@ func cmdRun(a *Args) (int, error) {
 			for k, v := range end {
 				release[k] = v
 			}
-			_, _ = callFn(release, "", 120, true)
+			outcome.release, _ = callFn(release, "", 120, true)
 		}
 	}()
 	interrupt := func() (int, error) {
@@ -415,11 +429,11 @@ func cmdRun(a *Args) (int, error) {
 		code = 128 - code
 	}
 	end["code"] = code
-	if code != 0 && a.NotifyOnFail != "" {
+	if code != 0 {
 		if why == "" {
 			why = fmt.Sprintf("exit %d", code)
 		}
-		notifyFailure(a, leaseID, why)
+		outcome.why = why // told to --notify-on-fail by runWithRetry, unless it retries
 	}
 	return code, nil
 }
@@ -498,6 +512,9 @@ func detachedRun(a *Args, command []string) error {
 	if a.Ports > 0 {
 		worker = append(worker, fmt.Sprintf("--ports=%d", a.Ports))
 	}
+	if a.OOMRetry > 0 {
+		worker = append(worker, fmt.Sprintf("--oom-retry=%d", a.OOMRetry))
+	}
 	if a.Peak != nil {
 		worker = append(worker, fmt.Sprintf("--peak=%d", *a.Peak))
 	}
@@ -535,6 +552,19 @@ func detachedRun(a *Args, command []string) error {
 			"--property=Type=exec", "--property=KillMode=mixed", "--working-directory=" + dir}
 		cmd = append(cmd, "--slice="+projectSlice(a.Project))
 		cmd = append(cmd, systemdLimits(a.cores(), a.mem(), limitOptions{idle: a.Idle})...)
+		if a.OOMRetry > 0 {
+			// The kernel's kill of the command must not take the unit (and
+			// this run, its main process) with it: the run retries at a
+			// larger MemoryMax.
+			for i, p := range cmd {
+				if p == "OOMPolicy=kill" {
+					cmd[i] = "OOMPolicy=continue"
+				}
+			}
+			if !slices.Contains(cmd, "OOMPolicy=continue") {
+				cmd = append(cmd, "-p", "OOMPolicy=continue")
+			}
+		}
 		if strings.Contains(help, "--expand-environment") {
 			cmd = append(cmd, "--expand-environment=no")
 		} else {

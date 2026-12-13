@@ -105,7 +105,8 @@ func eachHistory(since float64, path string, fn func(map[string]any)) {
 func peaks(events []map[string]any, prefix string, last int) map[string]map[string]any {
 	runs := map[string][]map[string]any{}
 	for _, e := range events {
-		if e["event"] == "ended" && (has(e, "mem_peak") || has(e, "disk_peak") || truthy(e["oom_kill"]) || e["why"] == "memory-cap") &&
+		if e["event"] == "ended" && (has(e, "mem_peak") || has(e, "disk_peak") || truthy(e["oom_kill"]) ||
+			e["why"] == "memory-cap" || e["why"] == "oom") &&
 			!truthy(e["reserve"]) && strings.HasPrefix(str(e["label"]), prefix) {
 			label := str(e["label"])
 			runs[label] = append(runs[label], e)
@@ -194,7 +195,8 @@ func recordMemSample(r map[string]any) (sizeSample, bool) {
 	mu := numOr(r, "mu", 0)
 	x, hasX := num(r["x"])
 	sigkill := numOr(r, "sg", 0) == 9 || (hasX && x == 137)
-	if size, killed := memoryKill(str(r["why"]), numOr(r, "ok", 0), sigkill, mu, numOr(r, "m", 0)); killed {
+	failed := truthy(r["sg"]) || (hasX && x != 0) || truthy(r["why"])
+	if size, killed := memoryKill(str(r["why"]), numOr(r, "ok", 0), sigkill, failed, mu, numOr(r, "m", 0)); killed {
 		return sizeSample{V: oomBump(size), T: at, Bump: true}, true
 	}
 	if hasX && x == 0 && !truthy(r["why"]) && has(r, "mu") {

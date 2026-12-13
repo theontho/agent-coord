@@ -269,6 +269,26 @@ If the managed process is stopped and restarted within the grace period, it
 reattaches to the original lease. Use a driver that reports its own exit
 status or failure to its watcher.
 
+`run --oom-retry` (opt-in, meant for `--detach`) runs the command once more
+after it is killed for memory, at `--mem` of the larger of 1.5x the old size
+(`AGENT_COORD_OOM_RETRY_FACTOR`) and the label's learned estimate, which the
+kill has just raised (see "Learned memory estimate"). `--oom-retry=N` allows
+up to N retries (with `run`, give its value with `=`). A memory kill is
+recognised as in the estimator: `why: oom` or an `oom_kill` in the
+cgroup's `memory.events` on Linux, the macOS caps' `memory-cap`, or exit 137 with
+a sampled peak of at least 90% of `--mem`. Never after any other failure,
+and never when the larger size would exceed the lease capacity: that run
+fails as before, with one message saying so (also to `--notify-on-fail`).
+Each retry is a new lease, waits its turn, and is recorded as a `retried`
+history event (`id`, `retry_of`, `attempt`, `mem_from`, `mem`) and an
+attempt number `at` in its job record; `--notify-on-fail` recipients hear
+of each retry (`RETRYING: ...`) and of a final failure. A detached Linux run
+with `--oom-retry` sets `OOMPolicy=continue` instead of `kill` on its unit
+(the kernel then kills the largest process, normally the command, not the
+whole unit with the `run` that retries) and raises the unit's `MemoryMax`
+before each retry. **The command must be safe to run
+again** (idempotent, or cleaning up after itself): that is why it is opt-in.
+
 ### Exclusive phases
 
 In a leased driver, run `agent-coord phase --exclusive-lock gpu` just before
@@ -401,8 +421,9 @@ Whole-machine `--exclusive` stops every other job, so it is kept short:
   because labels run irregularly). Samples are successful runs' sampled
   peaks, the last 40 per label:
   - *Memory kills.* A run killed for memory (the macOS caps' `memory-cap`;
-    on Linux an `oom_kill` in its scope's `memory.events`, carried as
-    `oom_kill` on its `ended` event; or exit 137/SIGKILL with a sampled peak
+    on Linux `why: oom` from `run`, or an `oom_kill` in its cgroup's
+    `memory.events`, carried as `oom_kill` on its `ended` event; or exit
+    137/SIGKILL with a sampled peak
     of at least 90% of `--mem`) only shows a lower bound. It adds a
     synthetic sample of max(1.2 x its size, size + 100 MiB) at once, its
     size being `--mem` or its sampled peak if larger. The next `run` or
@@ -973,7 +994,7 @@ survive crashes without a database, and read with `jq` or `zcat`.
 Keys: `id`, `t` (end time), `as` (agent), `lb` (label), `repo` (the
 repository's main folder name, shared by its worktrees), `c`/`m` (requested
 cores, memory bytes), `io`, `lk` (locks), `ex` (exclusive mode), `hr`, `pr`,
-`rs`, `hold`, `xp` (expected seconds), `w` (queue wait s), `wk` (the reason it
+`rs`, `hold`, `at` (attempt, from 2 for an `--oom-retry` retry), `xp` (expected seconds), `w` (queue wait s), `wk` (the reason it
 waited longest: `cores`, `mem`, `available`, `headroom`, `disk`, `exclusive`,
 `lock:NAME`, `backfill`, `priority` or `line`), `wq` (seconds per reason, when
 several), `r` (run s), `x` (exit code), `sg` (signal that ended it: from the
