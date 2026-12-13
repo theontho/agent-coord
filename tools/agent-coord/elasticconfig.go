@@ -61,9 +61,12 @@ type ElasticConfig struct {
 	Pressure PressureConfig
 	Penalty  PenaltyConfig
 
-	Projects map[string]float64 // [projects.NAME] weight
-	Ports    PortConfig         // [ports] (ports.go); zero: the defaults
-	DiskPool string             // disk_pool: optional path to pre-provisioned quota'd disk pool (diskpool.go)
+	Projects    map[string]float64 // [projects.NAME] weight
+	Ports       PortConfig         // [ports] (ports.go); zero: the defaults
+	DiskPool    string             // disk_pool: optional path to pre-provisioned quota'd disk pool (diskpool.go)
+	BedsideDir  string             // bedside_dir: optional override for bedside agents/ dataset (usage_bedside.go)
+	PRCoordDirs []string           // pr_coord_dirs: optional extra pr-coord state directories (usage_link.go)
+	Quota       QuotaConfig        // [quota] and [quota.accounts.NAME] (quota.go)
 
 	// Named resources (locks.go): seconds a lock stays cooling after its
 	// holder died, its TTL lapsed or it was forced, and per-name settings.
@@ -173,7 +176,7 @@ func loadConfig(path string) *ElasticConfig {
 	}
 	for _, key := range sortedKeys(data) {
 		value := data[key]
-		if key == "projects" || key == "ports" || key == "resources" {
+		if key == "projects" || key == "ports" || key == "resources" || key == "quota" {
 			continue
 		}
 		if key == "disk_pool" {
@@ -181,6 +184,22 @@ func loadConfig(path string) *ElasticConfig {
 				config.DiskPool = strings.TrimSpace(s)
 			} else {
 				config.Errors = append(config.Errors, fmt.Sprintf("%s: disk_pool must be a directory path string; ignored", path))
+			}
+			continue
+		}
+		if key == "bedside_dir" {
+			if s, ok := value.(string); ok {
+				config.BedsideDir = strings.TrimSpace(s)
+			} else {
+				config.Errors = append(config.Errors, fmt.Sprintf("%s: bedside_dir must be a directory path string; ignored", path))
+			}
+			continue
+		}
+		if key == "pr_coord_dirs" {
+			if list, ok := stringList(value); ok {
+				config.PRCoordDirs = list
+			} else {
+				config.Errors = append(config.Errors, fmt.Sprintf("%s: pr_coord_dirs must be a list of directory paths; ignored", path))
 			}
 			continue
 		}
@@ -223,6 +242,9 @@ func loadConfig(path string) *ElasticConfig {
 	}
 	if raw, ok := data["ports"]; ok {
 		loadPortsConfig(config, path, raw)
+	}
+	if raw, ok := data["quota"]; ok {
+		loadQuotaConfig(config, path, raw)
 	}
 	loadResources(config, path, data["resources"])
 	return config

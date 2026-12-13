@@ -269,6 +269,18 @@ MESSAGES
       wait, run time, reserved vs used cores and memory, OOM kills and crash
       signals, CPU efficiency, suggested --cores/--mem, and the groups that
       reserved the most memory they never used (GiB-hours).
+  agent-coord usage [--since D] [--by agent|model|repo|day|pr] [--agent KIND] [--live] [--sessions] [--bedside] [--bedside-dir DIR] [--bedside-compare] [--local] [--json]
+      Token usage and estimated cost across coding agents (claude, codex, agy,
+      grok, copilot, pi, opencode) parsed incrementally from their local
+      session logs into 15-minute UTC buckets (default last 7d). --sessions
+      and --by pr link root sessions, subagents, agent-coord jobs and pr-coord
+      PRs. --bedside merges historical buckets from bedside's dataset without
+      double-counting; --bedside-compare compares totals side by side.
+  agent-coord quota [--provider LIST] [--refresh] [--cached] [--json]
+      Remaining account quota and reset times across agy, claude, codex, grok
+      and copilot (plus custom [quota.accounts.NAME] entries in config.toml),
+      cached for 5 min. --ingest-claude reads Claude Code statusLine JSON from
+      stdin to record live 5h/7d percentages with zero API calls.
 
 PROJECTS
   Use MIN:MAX for everything except timing runs. Fairness between projects
@@ -461,6 +473,18 @@ type Args struct {
 	BaseProjID             int
 	DryRun                 bool
 
+	UsageBy        string // usage --by agent|model|repo|day|pr
+	FilterAgent    string // usage --agent KIND
+	Live, Local    bool   // usage --live, --local
+	Sessions       bool   // usage --sessions (linked session trees + subagents + coord jobs + PRs)
+	Bedside        bool   // usage --bedside (merge bedside dataset)
+	BedsideDir     string // usage --bedside-dir DIR
+	BedsideCompare bool   // usage --bedside-compare
+	Provider       string // quota --provider LIST
+	Refresh        bool   // quota --refresh
+	Cached         bool   // quota --cached
+	IngestClaude   bool   // quota --ingest-claude
+
 	Explain bool // check --explain
 }
 
@@ -565,7 +589,7 @@ func flagOpt(name string, dest func(a *Args) *bool) option {
 }
 
 var subcommands = []string{"run", "hold", "check", "status", "poll", "phase", "history", "alerts", "report",
-	"send", "inbox", "agents", "lock", "unlock", "release", "demote", "session", "serve", "service", "ports", "why", "delegate", "disk-pool"}
+	"send", "inbox", "agents", "lock", "unlock", "release", "demote", "session", "serve", "service", "ports", "why", "delegate", "disk-pool", "usage", "quota"}
 
 // optionsFor lists a subcommand's options and its required ones.
 func optionsFor(action string) ([]option, []string) {
@@ -732,6 +756,26 @@ func optionsFor(action string) ([]option, []string) {
 			flagOpt("--json", func(a *Args) *bool { return &a.JSON }),
 			flagOpt("--all", func(a *Args) *bool { return &a.All }),
 			flagOpt("--force", func(a *Args) *bool { return &a.Force }))
+	case "usage":
+		opts = append(opts,
+			ptrOpt("--since", parseDuration, func(a *Args) **float64 { return &a.Since }),
+			choiceOpt("--by", []string{"agent", "model", "repo", "day", "pr"}, func(a *Args) *string { return &a.UsageBy }),
+			strOpt("--agent", func(a *Args) *string { return &a.FilterAgent }),
+			flagOpt("--live", func(a *Args) *bool { return &a.Live }),
+			flagOpt("--local", func(a *Args) *bool { return &a.Local }),
+			flagOpt("--sessions", func(a *Args) *bool { return &a.Sessions }),
+			flagOpt("--bedside", func(a *Args) *bool { return &a.Bedside }),
+			strOpt("--bedside-dir", func(a *Args) *string { return &a.BedsideDir }),
+			flagOpt("--bedside-compare", func(a *Args) *bool { return &a.BedsideCompare }),
+			flagOpt("--json", func(a *Args) *bool { return &a.JSON }))
+	case "quota":
+		opts = append(opts,
+			strOpt("--provider", func(a *Args) *string { return &a.Provider }),
+			strOpt("--account", func(a *Args) *string { return &a.Name }),
+			flagOpt("--refresh", func(a *Args) *bool { return &a.Refresh }),
+			flagOpt("--cached", func(a *Args) *bool { return &a.Cached }),
+			flagOpt("--ingest-claude", func(a *Args) *bool { return &a.IngestClaude }),
+			flagOpt("--json", func(a *Args) *bool { return &a.JSON }))
 	}
 	return opts, required
 }
@@ -1099,6 +1143,10 @@ func dispatch(a *Args) error {
 		code, err = cmdDelegate(a)
 	case "disk-pool":
 		code, err = cmdDiskPool(a)
+	case "usage":
+		err = cmdUsage(a)
+	case "quota":
+		err = cmdQuota(a)
 	}
 	if err != nil {
 		return err
@@ -1552,6 +1600,7 @@ func cmdStatus(a *Args) error {
 			humanV(m["free"]), humanV(m["margin"]), gv(m["overcommit"]))
 	}
 	printPressure(s)
+	printStatusQuota(s)
 	type row struct {
 		state string
 		x     map[string]any
