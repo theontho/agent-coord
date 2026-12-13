@@ -61,7 +61,15 @@ func TestAzureBudgetAdvisesFromCurrentCreditWithoutNetwork(t *testing.T) {
 	if !strings.Contains(message, "$95.88") || !strings.Contains(message, "prefer Spot") {
 		t.Fatal(message)
 	}
-	t.Log("needs dashboard: dashboard.page() Azure estimate assertion skipped")
+	func() {
+		old := P
+		P = project
+		defer func() { P = old }()
+		Patch(t, &azureBudgetNow, func() time.Time { return now })
+		if page := dashboardPage(); !strings.Contains(page, "estimated $95.88 credit left") {
+			t.Fatal("dashboard lacks the Azure estimate")
+		}
+	}()
 	if azureBudgetSuggestion(project, now.Add(48*time.Hour)) != "" {
 		t.Fatal("suggestion after the snapshot went stale")
 	}

@@ -22,7 +22,20 @@ func readPythonImpl() bool { return os.Getenv("PR_COORD_IMPL") == "python" }
 func readDashboard(c *Fixture, function string) (string, bool) {
 	c.T.Helper()
 	if !readPythonImpl() {
-		return "", false
+		p, err := NewProject("gadgets", ProjectOpts{ConfigFile: c.Config, DataDir: c.Data, ReadConfig: true})
+		if err != nil {
+			c.T.Fatal(err)
+		}
+		old := P
+		P = p
+		defer func() { P = old }()
+		switch function {
+		case "page":
+			return dashboardPage(), true
+		case "events_panel":
+			return dashboardEventsPanel(), true
+		}
+		c.T.Fatalf("unknown dashboard function %s", function)
 	}
 	script := `import sys
 sys.path.insert(0, sys.argv[1])

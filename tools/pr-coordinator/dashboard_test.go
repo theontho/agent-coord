@@ -30,7 +30,7 @@ func agentsPorted(probe func()) bool {
 // still stubs.
 func agentsRequireDashboardDeps(t *testing.T) {
 	t.Helper()
-	if !agentsPorted(func() { azureBudgetStatus(P, nil) }) {
+	if !agentsPorted(func() { azureBudgetStatus(P, time.Time{}) }) {
 		t.Skip("needs azure_budget")
 	}
 	if !agentsPorted(func() { lifecycleModelStamp("2026-01-01T00:00:00Z") }) {
@@ -211,7 +211,7 @@ runner_limit = 4
  {"id": 4, "question": "bad date", "asked": "not a date"}
 ]`)
 	c.WriteFile(c.DataPath("agent_questions.json"), `[{"agent": "impl", "pr": "#8", "question": "how?", "asked": "2021-06-01T12:00:00+02:00"}, {"answer": "x"}]`)
-	c.WriteFile(c.DataPath("lifecycle.json"), `{"review_rounds": [{"pr": 7, "rounds": 3, "merged": null}, {"pr": 8, "rounds": 1, "merged": null}],
+	c.WriteFile(c.DataPath("lifecycle.json"), `{"generated": 1765500000, "prs": [], "review_rounds": [{"pr": 7, "rounds": 3, "merged": null}, {"pr": 8, "rounds": 1, "merged": null}],
  "weekly_reviews": {"prs": 3, "p90": 4, "four_or_more": 1}}`)
 	c.WriteFile(c.DataPath("triage.jsonl"), `{"n": 7, "title": "Fix", "queue": "QUEUED", "merge": "CLEAN", "unresolved": 2, "issues": [3, 4], "stack": {"number": 1, "position": 1, "size": 2}}
 {"n": 8, "draft": true, "merge": "BLOCKED", "stack": {"unknown": true}}
