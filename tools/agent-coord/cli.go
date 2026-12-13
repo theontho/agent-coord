@@ -145,6 +145,15 @@ RESOURCES
   working directory, or -o/--outdir/-T/--tmp-dir/... values there. Reading
   references from it is fine. --allow-archive overrides (archiving a result).
 
+AGENT SESSIONS (Linux RAM ceiling)
+  agent-coord agent [--name NAME] -- CMD [ARG ...]
+      Start an agent CLI in its own scope (agent-NAME-PID.scope) in
+      agents.slice, then exec CMD unchanged (terminal, signals, exit status).
+      Use it in wrapper scripts, mise [wrappers] or aliases for claude, codex,
+      copilot, gemini, pi and the like. Nothing is placed when already in
+      agents.slice; without systemd and cgroup v2 (macOS, Windows,
+      containers) CMD just runs, after one warning.
+
 MESSAGES
   agent-coord send --to AGENT|all TEXT
   agent-coord inbox [--wait D] [--all]     Unread messages (then marked read).
@@ -776,6 +785,9 @@ func run(argv []string) int {
 	if len(argv) == 0 || argv[0] == "-h" || argv[0] == "--help" || argv[0] == "help" {
 		fmt.Fprint(stdout, helpText)
 		return 0
+	}
+	if argv[0] == "agent" {
+		return cmdAgent(argv[1:]) // CMD's arguments are never parsed
 	}
 	a, err := parseArgs(argv)
 	if err == nil {

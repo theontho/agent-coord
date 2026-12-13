@@ -9,4 +9,5 @@ Ordinary tests, lint, builds, browser runs and dev servers need **no lease**. Le
 - **Ports:** `PORT=$(agent-coord ports)` gives this worktree its own sticky block of ports (`run --ports N` one per lease), so dev servers in different worktrees don't collide on 3000.
 - **Own what can't be shared** (a VM, the GPU, the NAS link) with `agent-coord lock NAME --reason "…"` until `unlock NAME`; reserve big outputs with `--disk PATH:SIZE`.
 - **Messages:** read `agent-coord inbox` when you start and when a lease waits long; `agent-coord send --to AGENT|all "…"` for things that affect others. Your name is your worktree folder's name (`--as NAME` to change it).
+- **Agent CLIs on Linux:** start them (in wrappers, aliases, panes) as `agent-coord agent -- CLI ARGS...` so they run in `agents.slice` under the shared RAM ceiling.
 - **If a command is stopped** (Linux RAM ceilings), check the inbox. If the service is down, start it (`systemctl --user start agent-coord`, `launchctl kickstart "gui/$(id -u)/com.theontho.agent-coord"`, or `agent-coord service start` on Windows); don't work around it.

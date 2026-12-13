@@ -55,10 +55,45 @@ also counts CPU time from reaped children.
 ## Automatic RAM ceilings (Linux)
 
 Ordinary tests, lint, builds, browser runs and dev servers need no lease.
-Agents started inside `agents.slice` (for example with
-`systemd-run --user --scope --slice=agents.slice`) share it: reclaim starts at 75% of physical RAM,
+Agents started inside `agents.slice` share it: reclaim starts at 75% of physical RAM,
 with a hard cap at 80%, up to 2 GiB of swap, and 4,096 tasks (including
 threads). Lease scopes remain separate and keep their own caps.
+
+Start agent CLIs with `agent-coord agent`, which puts them there:
+
+```sh
+agent-coord agent [--name NAME] -- CMD [ARG ...]
+```
+
+It creates a transient scope `agent-NAME-PID.scope` in `agents.slice` (NAME
+defaults to CMD's file name, reduced to lowercase letters and dashes) and execs
+CMD through `systemd-run --scope`, so the PID, arguments (`$VARS` are not
+expanded), terminal, signals and exit status are CMD's own. A throwaway probe
+scope first checks that the user manager can move the process (some managers
+cannot move one out of an SSH login session); it adds about 30 ms. Nothing is
+placed when the process already runs in `agents.slice` (so nested calls make
+no second scope) or in a lease scope. Without a systemd user manager and
+cgroup v2 (macOS, Windows, containers), or when the probe fails, CMD runs
+directly after one warning on stderr (repeated only when the reason changes).
+
+Call it wherever the agents start: a wrapper script that the CLI name
+resolves to, an account wrapper such as omarchy's `omarchy-agent-account-exec`,
+a mise [command wrapper](https://mise.jdx.dev/dev-tools/shims.html#command-wrappers),
+or a shell alias:
+
+```sh
+#!/bin/sh
+# ~/.local/bin/claude, ahead of the real one in PATH
+exec agent-coord agent --name claude -- /path/to/real/claude "$@"
+```
+
+```sh
+alias codex='agent-coord agent -- codex'
+```
+
+Check with `agent-coord agent -- sh -c 'cat /proc/self/cgroup'` (it shows
+`.../agents.slice/agent-sh-PID.scope`), and with `systemd-cgtop --user`. A
+CLI started any other way runs outside the ceiling and the command guard.
 
 The service also samples each CLI child's process tree and each orphaned
 process group in the scope about every five seconds. If their summed RSS
