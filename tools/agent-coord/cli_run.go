@@ -346,6 +346,13 @@ func runLeased(a *Args, command []string, retry map[string]any, outcome *runOutc
 	if !(a.CoreDumps || CoreDumps) {
 		noCoreDumpsFn()
 	}
+	if a.Tmpfs != nil && *a.Tmpfs > 0 {
+		var warn string
+		command, env, warn = wrapTmpfs(command, env, privateDir, *a.Tmpfs)
+		if warn != "" {
+			errln("agent-coord: %s: %s", leaseID, warn)
+		}
+	}
 	opts := SpawnOptions{Unit: fmt.Sprintf("%s%s-%d", ScopePrefix, leaseID, pid)}
 	if scope := str(granted["scope"]); scope != "" {
 		// The service names the scope (and resizes it by that name).
@@ -517,6 +524,9 @@ func detachedRun(a *Args, command []string) error {
 	}
 	if a.Expect != nil {
 		worker = append(worker, fmt.Sprintf("--expect=%fs", *a.Expect))
+	}
+	if a.Tmpfs != nil && *a.Tmpfs > 0 {
+		worker = append(worker, fmt.Sprintf("--tmpfs=%d", *a.Tmpfs))
 	}
 	if a.MaxWait != nil {
 		worker = append(worker, fmt.Sprintf("--max-wait=%fs", *a.MaxWait))
