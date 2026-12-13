@@ -162,8 +162,9 @@ func detectFSAt(path string) (mount, fsType, source, superOpts string, ok bool) 
 		}
 		point := filepath.Clean(strings.ReplaceAll(lf[4], `\040`, " "))
 		prefix := point
-		if prefix != "/" {
-			prefix += "/"
+		sep := string(filepath.Separator)
+		if !strings.HasSuffix(prefix, sep) {
+			prefix += sep
 		}
 		if cur == point || strings.HasPrefix(cur, prefix) {
 			if len(point) > bestLen {
