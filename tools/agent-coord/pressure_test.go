@@ -255,6 +255,9 @@ func TestAPausedLeaseThawsWhenReleasedOrPausingIsTurnedOff(t *testing.T) {
 }
 
 func TestUnscopedRunsArePausedBySignalAndOthersNever(t *testing.T) {
+	if sigStop == nil {
+		t.Skip("no stop signal (Windows): leases are never paused")
+	}
 	f := newPfix(t)
 	held := f.ask(2, m("agent", "h", "running", true)) // a running process: never paused
 	run := f.ask(2, m("agent", "r"))                   // run without a scope
