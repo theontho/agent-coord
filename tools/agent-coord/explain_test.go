@@ -131,7 +131,7 @@ func TestCheckExplainSuggestsASmallerMemFromTheLabel(t *testing.T) {
 	c := f.c.Handle(m("op", "check", "agent", "a", "label", "suite", "cores", 1.0, "mem", gib(12), "explain", true))
 	assertEq(t, c["ok"], false)
 	assertStrings(t, strList(c["blocking"]), []string{"memory"})
-	assertContains(t, strings.Join(strList(c["suggestions"]), "\n"), "--mem 2.3G (its label peaked at 2.0G")
+	assertContains(t, strings.Join(strList(c["suggestions"]), "\n"), "--mem 3.2G (its label's learned estimate: peak 2.0G over 3 run(s))")
 	// Without --explain the reply is as before.
 	plain := f.c.Handle(m("op", "check", "agent", "a", "cores", 1.0, "mem", gib(12)))
 	if _, ok := plain["rules"]; ok {

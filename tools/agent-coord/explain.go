@@ -334,13 +334,13 @@ func (c *Coordinator) suggestions(req *Lease, rules []Rule, capacityOK bool) []s
 	}
 	out := []string{}
 	if failed["memory"] && !req.IO {
-		if peak, runs := c.labelPeak(req); runs > 0 && peak > 0 {
-			size := withMargin(peak)
+		if est, ok := c.memEstimate(req); ok && est.Value > 0 {
+			size := int64(est.Value)
 			probe := *req
 			probe.Mem, probe.Peak = size, 0
 			if size < req.Mem && c.memoryRule(&probe).OK {
-				out = append(out, fmt.Sprintf("--mem %s (its label peaked at %s over %d run(s), plus %.0f%%) would pass the memory rule now",
-					human(float64(size)), human(float64(peak)), runs, PeakSizingMargin*100))
+				out = append(out, fmt.Sprintf("--mem %s (its label's learned estimate: peak %s over %d run(s)) would pass the memory rule now",
+					human(est.Value), human(est.Peak), est.Runs))
 			}
 		}
 	}
