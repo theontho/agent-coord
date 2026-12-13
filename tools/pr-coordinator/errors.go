@@ -186,9 +186,3 @@ func Try(fn func(), classes ...string) (caught *PyErr) {
 	fn()
 	return nil
 }
-
-// TryValue is Try for a function returning a value.
-func TryValue[T any](fn func() T, classes ...string) (v T, caught *PyErr) {
-	caught = Try(func() { v = fn() }, classes...)
-	return v, caught
-}
