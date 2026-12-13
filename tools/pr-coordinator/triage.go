@@ -25,7 +25,8 @@ query($n:Int!){repository(owner:"__OWNER__",name:"__REPO__"){pullRequest(number:
 	return strings.ReplaceAll(strings.ReplaceAll(q, "__OWNER__", P.RepoOwner), "__REPO__", P.RepoName)
 }
 
-func triageGh(args ...string) string {
+// triageGh is patchable for tests.
+var triageGh = func(args ...string) string {
 	return Run(GhArgv(args...), RunOpts{Capture: true, Check: true}).Stdout
 }
 

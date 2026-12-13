@@ -1,10 +1,15 @@
 # PR coordinator
 
-`pr-coord` coordinates a GitHub PR backlog across machines. The controller runs on
-Linux/macOS with Python 3.11+, Git and `gh`; remote features use SSH, `rt` also
-uses rsync, and resource probes and leases can use `agent-coord`. Windows can be
-a remote certification/JUnit worker and run remote implementers. Installing the command does not start
-anything. No Python packages are needed for the tool.
+`pr-coord` coordinates a GitHub PR backlog across machines. It is a Go program
+(`skill-dump` installs the CI-built release binary). The controller runs on
+Linux/macOS with Git and `gh`; remote features use SSH, `rt` also uses rsync,
+and resource probes and leases can use `agent-coord`. Windows can be a remote
+certification/JUnit worker and run remote implementers. Installing the command
+does not start anything.
+
+Regular expressions in the configuration (`lane.generated`,
+`drafts.reviewer_pattern`, test and agent patterns) use Go's RE2 syntax, which
+covers the usual Python syntax but not lookarounds or backreferences.
 
 ## Set up a project
 
@@ -564,8 +569,8 @@ evidence when available.
 1. Stop **only** the old dashboard, supervisor, collector, train and event
    watcher through their existing launcher. Let current refresh and
    certification work finish first; stop agent submissions while migrating.
-2. Before installing, run the new entry point in the approved dev checkout:
-   `./tools/pr-coordinator/pr-coord --project PROJECT migrate --from OLD_DIR`.
+2. Before installing, run the new build from the approved dev checkout:
+   `cd tools/pr-coordinator && go run . --project PROJECT migrate --from OLD_DIR`.
    It copies recognized JSON/JSONL snapshots, caches and lane/priority markers
    without overwriting existing files or importing scripts or process locks.
    The target defaults to `~/.local/state/pr-coordinator/PROJECT/`. Keep the old
@@ -577,6 +582,7 @@ evidence when available.
    use `pr-coord --project PROJECT events --wait` for the next batch. Use
    dashboard-only mode to inspect migrated data before enabling any mutations.
 
-For browser verification on a populated copy, run `browser_smoke.py --base
-http://127.0.0.1:8787 --out out/browser.json`. This optional test needs Chromium
-and `websocket-client`; the regular tool and test suite do not.
+For browser verification on a populated copy, run the standalone script
+`python3 browser_smoke.py --base http://127.0.0.1:8787 --out out/browser.json`.
+This optional test needs Python, Chromium and `websocket-client`; the tool and
+its test suite do not.

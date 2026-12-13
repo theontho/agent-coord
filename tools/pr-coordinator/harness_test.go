@@ -425,6 +425,9 @@ var (
 		{regexp.MustCompile(`\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b`), "<UUID>"},
 		{regexp.MustCompile(`\b1[6-9]\d{8}(\.\d+)?\b`), "<UNIX>"},
 		{regexp.MustCompile(`(?m)^Traceback[\s\S]*`), "<TRACEBACK>"},
+		// Python 3.13+ dropped the quotes around the argv in subprocess
+		// errors; CI's 3.12 (and the Go port) keep them.
+		{regexp.MustCompile(`Command '(\[[^\n]*\])' (returned|timed out|died)`), "Command $1 $2"},
 		{regexp.MustCompile(`\b(retry-[a-z-]+-|rt-)[0-9a-f]{12}\b`), "${1}<HEX12>"},
 	}
 )
