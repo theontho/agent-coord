@@ -364,8 +364,9 @@ func runLeased(a *Args, command []string, retry map[string]any, outcome *runOutc
 	if inSystemd {
 		opts = SpawnOptions{NoScope: true}
 	} else if windows && a.ManagedUnit != "" {
-		opts = SpawnOptions{Stdout: os.Stdout, Stderr: os.Stderr}
+		opts = SpawnOptions{Stdout: os.Stdout, Stderr: os.Stderr, Idle: a.Idle}
 	}
+	opts.Lease = leaseID
 	select {
 	case <-interrupted:
 		return interrupt()
@@ -381,7 +382,9 @@ func runLeased(a *Args, command []string, retry map[string]any, outcome *runOutc
 		defer closer()
 	}
 	job, running = started, true
-	if darwin && DarwinCaps {
+	if (darwin && DarwinCaps) || windows {
+		// macOS: sampled caps; Windows: the job object's memory warnings
+		// and CPU rate switching (nil for a command without a job).
 		caps = startCaps(job.Pid(), cores, a.mem(), capsNotice(a, leaseID))
 	}
 	mu.Unlock()
@@ -552,7 +555,11 @@ func detachedRun(a *Args, command []string) error {
 	dir := cwd()
 	type kv struct{ key, value string }
 	var overrides []kv
-	for _, key := range []string{"AGENT_COORD_RUNTIME_DIR", "AGENT_COORD_STATE_DIR"} {
+	// The run client's own settings go with it (launchd starts it with no
+	// environment of the caller's).
+	for _, key := range []string{"AGENT_COORD_RUNTIME_DIR", "AGENT_COORD_STATE_DIR", "AGENT_COORD_DARWIN_QOS",
+		"AGENT_COORD_DARWIN_CAPS", "AGENT_COORD_WINDOWS_CPU", "AGENT_COORD_WINDOWS_CPU_WEIGHT",
+		"AGENT_COORD_WINDOWS_MEM_WARN"} {
 		if v, ok := os.LookupEnv(key); ok {
 			overrides = append(overrides, kv{key, v})
 		}
@@ -646,7 +653,18 @@ func xmlEscape(s string) string {
 	return b.String()
 }
 
-// launchdPlist is the job's property list (keys sorted, as plistlib writes them).
+// launchdRunProcessType is a detached run's launchd ProcessType. Unset
+// means Standard, which clamps the whole job to utility QoS and throughput
+// tier 2 (a CPU-bound job ran at 11-28% of its speed from a shell, measured
+// on macOS 27 under load); Adaptive (without XPC traffic) and Background run
+// it at background priority (3-31%), which can starve it for hours (#26).
+// Interactive leaves its priority to run, as for an attached run: nice 19,
+// the duty cycle, and AGENT_COORD_DARWIN_QOS.
+const launchdRunProcessType = "Interactive"
+
+// launchdPlist is the job's property list (keys sorted, as plistlib writes
+// them). Never add LowPriorityIO, Nice or a background ProcessType (see
+// DarwinQoS; TestLaunchdPlistsNeverBackground).
 func launchdPlist(label string, args []string, dir, log string, env map[string]string) string {
 	var b strings.Builder
 	b.WriteString(`<?xml version="1.0" encoding="UTF-8"?>
@@ -670,6 +688,8 @@ func launchdPlist(label string, args []string, dir, log string, env map[string]s
 	b.WriteString("\t</dict>\n")
 	key("\t", "Label")
 	value("\t", label)
+	key("\t", "ProcessType")
+	value("\t", launchdRunProcessType)
 	key("\t", "ProgramArguments")
 	b.WriteString("\t<array>\n")
 	for _, arg := range args {

@@ -88,7 +88,8 @@ type Caps interface {
 type SpawnOptions struct {
 	Unit           string   // systemd scope unit name (Linux)
 	Slice          string   // its slice (Linux; "" for the manager's default)
-	Idle           bool     // CPUWeight=idle (Linux)
+	Idle           bool     // CPUWeight=idle (Linux); CPU weight 1 (Windows)
+	Lease          string   // the lease ID (Windows: to find timing runs among the others)
 	Stdout, Stderr *os.File // nil: inherit
 	NoScope        bool     // already inside a managed systemd service: low priority only
 }

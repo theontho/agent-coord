@@ -42,9 +42,11 @@ QUOTA
       at them (systemd scope: CPUQuota, MemoryMax; exceeding MemoryMax kills
       CMD) at nice 19 and idle IO priority. On macOS the client samples CMD's
       tree each second: it throttles sustained CPU over N (stop/continue duty
-      cycle) and stops CMD past 1.2x SIZE. On Windows CMD runs in a job object
-      (hard CPU rate cap, job memory limit, idle priority; allocations past the
-      limit fail). CMD sees COMPUTE_LEASE_CORES=N:
+      cycle) and stops CMD past 1.2x SIZE; AGENT_COORD_DARWIN_QOS=utility adds
+      a utility QoS clamp (never background priority). On Windows CMD runs in
+      a job object (weight-based CPU sharing, a hard cap of N while a timing
+      run holds cores, job memory limit with a warning at 90%, idle priority;
+      allocations past the limit fail). CMD sees COMPUTE_LEASE_CORES=N:
       give its tools that many threads. The lease ends when CMD exits.
       While it waits it prints the expected start (an estimate), again when
       that moves by more than a quarter.
