@@ -135,7 +135,10 @@ func spawnBackground(cmd []string, cwd string, log *os.File) error {
 
 func lowPriority(cmd []string) []string {
 	if darwin {
-		return append([]string{"nice", "-n", "19"}, cmd...)
+		// Never taskpolicy -b (background priority starves; see DarwinQoS).
+		return darwinLowPriority(cmd, DarwinQoS, func(text string) {
+			darwinQoSWarning.Do(func() { errln("agent-coord: %s", text) })
+		})
 	}
 	return append([]string{"nice", "-n", "19", "ionice", "-c", "3"}, cmd...)
 }

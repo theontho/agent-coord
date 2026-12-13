@@ -3,7 +3,10 @@ package main
 import (
 	"fmt"
 	"math"
+	"os"
 	"runtime"
+	"strings"
+	"sync"
 )
 
 // Tunables of LeaseCaps (variables so tests can shorten them).
@@ -155,4 +158,191 @@ func (c *LeaseCaps) Step(t float64, sample map[any]ProcSample) []CapAction {
 	}
 	c.Duty = math.Min(math.Max(0.5*c.Duty+0.5*math.Min(target, 1.0), capsMinDuty), 1.0)
 	return actions
+}
+
+// ---------------------------------------------------------------- macOS priority
+
+// Priority of leased commands on macOS: nice 19, plus an optional QoS clamp
+// (AGENT_COORD_DARWIN_QOS=utility runs them under `taskpolicy -c utility`).
+//
+// Never background priority: no `taskpolicy -b`, setpriority(PRIO_DARWIN_BG),
+// launchd ProcessType=Background or Adaptive (a job without XPC traffic
+// stays background), LowPriorityIO or a `-c background`/`maintenance`
+// clamp. Those are not caps but a priority with no floor: on a 12-core Mac
+// running 28 agent sessions a 3 s probe under `taskpolicy -b` took a median
+// 668 s (worst 5,186 s) at load 500 (#26). The duty cycle of LeaseCaps gives
+// a bounded share instead, and nice and the utility clamp only demote.
+var (
+	DarwinQoS        = os.Getenv("AGENT_COORD_DARWIN_QOS")
+	darwinQoSWarning sync.Once
+)
+
+// darwinQoSClamps are the clamps AGENT_COORD_DARWIN_QOS may name.
+var darwinQoSClamps = map[string]bool{"utility": true}
+
+// darwinLowPriority is cmd under nice 19 and the configured QoS clamp; an
+// unknown or background clamp is ignored (with a warning from warn).
+func darwinLowPriority(cmd []string, qos string, warn func(string)) []string {
+	out := []string{"nice", "-n", "19"}
+	switch q := strings.ToLower(strings.TrimSpace(qos)); {
+	case q == "" || q == "0" || q == "off" || q == "none":
+	case darwinQoSClamps[q]:
+		out = append(out, "taskpolicy", "-c", q)
+	default:
+		if warn != nil {
+			warn(fmt.Sprintf("AGENT_COORD_DARWIN_QOS=%s ignored: only utility is allowed "+
+				"(background and maintenance can starve a job indefinitely)", qos))
+		}
+	}
+	return append(out, cmd...)
+}
+
+// darwinForbiddenPlistKeys are launchd keys a leased job's (or the
+// service's) property list must never set: background priority starves.
+var darwinForbiddenPlistKeys = []string{"LowPriorityIO", "LowPriorityBackgroundIO", "Nice"}
+
+// darwinForbiddenProcessTypes are ProcessType values never used: Background,
+// and Adaptive, which without XPC transactions runs as background (priority
+// 4, low-priority-cpu; measured on macOS 27).
+var darwinForbiddenProcessTypes = []string{"Background", "Adaptive"}
+
+// ---------------------------------------------------------------- Windows job limits
+
+// Windows CPU rate control of a lease's job object
+// (JOBOBJECT_CPU_RATE_CONTROL_INFORMATION). Weight-based control is work
+// conserving, like cpu.weight on Linux: the job may use idle cores. A hard
+// cap is kept where a ceiling is wanted (AGENT_COORD_WINDOWS_CPU=hardcap, or
+// while another lease is a timing run: --exclusive, --exclusive-lock or
+// --headroom). Weight, hard cap and min/max are mutually exclusive.
+const (
+	jobCPURateEnable      = 0x1
+	jobCPURateWeightBased = 0x2
+	jobCPURateHardCap     = 0x4
+)
+
+var (
+	// WindowsCPUMode is "weight" (default) or "hardcap".
+	WindowsCPUMode = os.Getenv("AGENT_COORD_WINDOWS_CPU")
+	// WindowsCPUWeight is an ordinary lease's weight, 1-9 (Windows'
+	// default for other work is 5); --idle leases get 1.
+	WindowsCPUWeight = envFloat("AGENT_COORD_WINDOWS_CPU_WEIGHT", 2)
+	// WindowsMemWarn is the fraction of --mem at which a job notification
+	// limit warns once (stderr and inbox) before allocations start failing
+	// at --mem; 0 turns it off.
+	WindowsMemWarn = envFloat("AGENT_COORD_WINDOWS_MEM_WARN", 0.9)
+	// WindowsRatePoll is how often (seconds) run checks for timing runs
+	// whose neighbours need the hard cap.
+	WindowsRatePoll = 10.0
+)
+
+// jobCPURateControl is JOBOBJECT_CPU_RATE_CONTROL_INFORMATION; Value is
+// CpuRate (hundredths of a percent of the machine) or Weight.
+type jobCPURateControl struct {
+	ControlFlags uint32
+	Value        uint32
+}
+
+// windowsCPURate is a lease job's CPU rate control: a hard cap of cores out
+// of total when hardCap, else a weight. ok is false for no rate control (a
+// hard cap of every core).
+func windowsCPURate(cores, total float64, idle, hardCap bool) (jobCPURateControl, bool) {
+	if hardCap {
+		if total <= 0 || cores >= total {
+			return jobCPURateControl{}, false
+		}
+		return jobCPURateControl{jobCPURateEnable | jobCPURateHardCap,
+			uint32(min(max(int(cores/total*10000), 1), 10000))}, true
+	}
+	weight := 1
+	if !idle {
+		weight = min(max(int(math.Round(WindowsCPUWeight)), 1), 9)
+	}
+	return jobCPURateControl{jobCPURateEnable | jobCPURateWeightBased, uint32(weight)}, true
+}
+
+// windowsHardCap says whether lease self's job should be hard capped: when
+// configured so, or while another lease in status (the service's status
+// reply) is a timing run whose cores must stay free.
+func windowsHardCap(mode string, status map[string]any, self string) bool {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "hardcap", "hard-cap", "hard", "cap":
+		return true
+	}
+	leases, _ := status["leases"].([]any)
+	for _, l := range leases {
+		m, _ := l.(map[string]any)
+		if m == nil || str(m["id"]) == self {
+			continue
+		}
+		if truthy(m["exclusive"]) || len(strList(m["exclusive_locks"])) > 0 || fv(m["headroom"]) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// windowsMemWarnAt is the job notification limit for mem: fraction of it,
+// or 0 for none (off, or not below mem).
+func windowsMemWarnAt(mem int64, fraction float64) int64 {
+	if fraction <= 0 || fraction >= 1 || mem <= 0 {
+		return 0
+	}
+	return int64(float64(mem) * fraction)
+}
+
+// Job object messages (JOBOBJECT_ASSOCIATE_COMPLETION_PORT) and limit flags.
+const (
+	jobMsgJobMemoryLimit    = 10
+	jobMsgNotificationLimit = 11
+	jobLimitJobMemory       = 0x200
+)
+
+// jobNotificationLimit is JOBOBJECT_NOTIFICATION_LIMIT_INFORMATION.
+type jobNotificationLimit struct {
+	IoReadBytesLimit             uint64
+	IoWriteBytesLimit            uint64
+	PerJobUserTimeLimit          int64
+	JobMemoryLimit               uint64
+	RateControlTolerance         uint32
+	RateControlToleranceInterval uint32
+	LimitFlags                   uint32
+}
+
+// jobLimitViolation is JOBOBJECT_LIMIT_VIOLATION_INFORMATION.
+type jobLimitViolation struct {
+	LimitFlags                uint32
+	ViolationLimitFlags       uint32
+	IoReadBytes               uint64
+	IoReadBytesLimit          uint64
+	IoWriteBytes              uint64
+	IoWriteBytesLimit         uint64
+	PerJobUserTime            int64
+	PerJobUserTimeLimit       int64
+	JobMemory                 uint64
+	JobMemoryLimit            uint64
+	RateControlTolerance      uint32
+	RateControlToleranceLimit uint32
+}
+
+// jobAssociateCompletionPort is JOBOBJECT_ASSOCIATE_COMPLETION_PORT.
+type jobAssociateCompletionPort struct {
+	CompletionKey  uintptr
+	CompletionPort uintptr
+}
+
+// windowsJobNotice turns a job object message into a one-time notice:
+// (kind, text, ok). used is the job's commit at the message (0: unknown).
+func windowsJobNotice(msg uint32, used, warnAt, mem int64) (string, string, bool) {
+	switch msg {
+	case jobMsgNotificationLimit:
+		usedText := ""
+		if used > 0 {
+			usedText = "uses " + human(float64(used)) + ", "
+		}
+		return "warn", fmt.Sprintf("%sover %s (%.0f%% of its --mem %s); allocations fail past --mem",
+			usedText, human(float64(warnAt)), float64(warnAt)/float64(max(mem, 1))*100, human(float64(mem))), true
+	case jobMsgJobMemoryLimit:
+		return "warn", fmt.Sprintf("reached its --mem %s; allocations past it fail", human(float64(mem))), true
+	}
+	return "", "", false
 }

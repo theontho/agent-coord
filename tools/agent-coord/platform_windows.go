@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -326,9 +327,6 @@ func cgroupStats(group string) map[string]int64                        { return 
 func loadAverage() []float64                                           { return nil }
 func noCoreDumps()                                                     {}
 func newCommandGuard() CommandGuard                                    { return nil }
-func startCaps(root int, cores float64, mem int64, notify func(kind, text string)) Caps {
-	return nil
-}
 
 func ownedDir(path string) bool {
 	info, err := os.Lstat(path)
@@ -382,18 +380,83 @@ func archiveMounts() []string {
 	return mounts
 }
 
-type jobCPURateControl struct {
-	ControlFlags uint32
-	CPURate      uint32
+// winJob is a lease's job object, known to startCaps by the root PID.
+type winJob struct {
+	job, port win.Handle // port: the job's completion port, 0 if none
+	cores     float64
+	mem       int64
+	warnAt    int64 // notification limit (bytes), 0 if none
+	idle      bool
+	lease     string
+	hardCap   bool
 }
 
-// jobFor makes a job object capping its processes at cores (hard CPU rate
-// cap) and mem (job commit limit) at idle priority, killed when the last
-// handle (this client's) closes: the counterpart of the systemd scope.
-func jobFor(cores float64, mem int64) (win.Handle, error) {
-	job, err := win.CreateJobObject(nil, nil)
+var (
+	winJobsMu sync.Mutex
+	winJobs   = map[int]*winJob{}
+)
+
+// setJobRate applies windowsCPURate to job (none: rate control off).
+func setJobRate(job win.Handle, cores float64, idle, hardCap bool) error {
+	rate, ok := windowsCPURate(cores, float64(runtime.NumCPU()), idle, hardCap)
+	if !ok {
+		rate = jobCPURateControl{} // off: a hard cap of every core
+	}
+	_, err := win.SetInformationJobObject(job, win.JobObjectCpuRateControlInformation,
+		uintptr(unsafe.Pointer(&rate)), uint32(unsafe.Sizeof(rate)))
+	if err != nil && ok {
+		// Switching kinds on a live job: turn rate control off, then on.
+		off := jobCPURateControl{}
+		if _, oerr := win.SetInformationJobObject(job, win.JobObjectCpuRateControlInformation,
+			uintptr(unsafe.Pointer(&off)), uint32(unsafe.Sizeof(off))); oerr == nil {
+			_, err = win.SetInformationJobObject(job, win.JobObjectCpuRateControlInformation,
+				uintptr(unsafe.Pointer(&rate)), uint32(unsafe.Sizeof(rate)))
+		}
+	}
+	return err
+}
+
+// jobRate reads back a job's CPU rate control.
+func jobRate(job win.Handle) (jobCPURateControl, error) {
+	var rate jobCPURateControl
+	err := win.QueryInformationJobObject(job, win.JobObjectCpuRateControlInformation,
+		uintptr(unsafe.Pointer(&rate)), uint32(unsafe.Sizeof(rate)), nil)
+	return rate, err
+}
+
+// watchJobMemory gives job a notification limit at warnAt bytes of commit
+// and a completion port that receives it (and the hard limit's message),
+// before any process runs in the job, so no crossing is missed.
+func watchJobMemory(job win.Handle, warnAt int64) (win.Handle, error) {
+	port, err := win.CreateIoCompletionPort(win.InvalidHandle, 0, 0, 1)
 	if err != nil {
 		return 0, err
+	}
+	assoc := jobAssociateCompletionPort{CompletionKey: uintptr(job), CompletionPort: uintptr(port)}
+	if _, err := win.SetInformationJobObject(job, win.JobObjectAssociateCompletionPortInformation,
+		uintptr(unsafe.Pointer(&assoc)), uint32(unsafe.Sizeof(assoc))); err != nil {
+		win.CloseHandle(port)
+		return 0, err
+	}
+	if warnAt > 0 {
+		limit := jobNotificationLimit{JobMemoryLimit: uint64(warnAt), LimitFlags: jobLimitJobMemory}
+		if _, err := win.SetInformationJobObject(job, win.JobObjectNotificationLimitInformation,
+			uintptr(unsafe.Pointer(&limit)), uint32(unsafe.Sizeof(limit))); err != nil {
+			fmt.Fprintf(os.Stderr, "agent-coord: no memory warning (%v)\n", err)
+		}
+	}
+	return port, nil
+}
+
+// jobFor makes a job object limiting its processes to mem (job commit
+// limit) at idle priority, with CPU rate control (a weight, or a hard cap of
+// cores; see windowsCPURate), killed when the last handle (this client's)
+// closes: the counterpart of the systemd scope. Its completion port (0 if
+// none) carries the memory notification limit at warnAt.
+func jobFor(cores float64, mem, warnAt int64, idle, hardCap bool) (win.Handle, win.Handle, error) {
+	job, err := win.CreateJobObject(nil, nil)
+	if err != nil {
+		return 0, 0, err
 	}
 	var limits win.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
 	limits.BasicLimitInformation.LimitFlags = win.JOB_OBJECT_LIMIT_PRIORITY_CLASS |
@@ -403,18 +466,32 @@ func jobFor(cores float64, mem int64) (win.Handle, error) {
 	if _, err := win.SetInformationJobObject(job, win.JobObjectExtendedLimitInformation,
 		uintptr(unsafe.Pointer(&limits)), uint32(unsafe.Sizeof(limits))); err != nil {
 		win.CloseHandle(job)
-		return 0, err
+		return 0, 0, err
 	}
-	total := float64(runtime.NumCPU())
-	if cores < total {
-		rate := jobCPURateControl{ControlFlags: 0x1 | 0x4, // ENABLE | HARD_CAP
-			CPURate: uint32(min(max(int(cores/total*10000), 1), 10000))}
-		if _, err := win.SetInformationJobObject(job, win.JobObjectCpuRateControlInformation,
-			uintptr(unsafe.Pointer(&rate)), uint32(unsafe.Sizeof(rate))); err != nil {
-			fmt.Fprintf(os.Stderr, "agent-coord: no CPU rate cap (%v)\n", err)
+	if _, ok := windowsCPURate(cores, float64(runtime.NumCPU()), idle, hardCap); ok {
+		if err := setJobRate(job, cores, idle, hardCap); err != nil {
+			fmt.Fprintf(os.Stderr, "agent-coord: no CPU rate control (%v)\n", err)
 		}
 	}
-	return job, nil
+	port, err := watchJobMemory(job, warnAt)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "agent-coord: no job notifications (%v)\n", err)
+	}
+	return job, port, nil
+}
+
+// leaseHardCap asks the service whether lease's neighbours include a timing
+// run (see windowsHardCap); false when it cannot tell. Never starts the
+// service.
+func leaseHardCap(lease string) bool {
+	if lease == "" {
+		return windowsHardCap(WindowsCPUMode, nil, "")
+	}
+	status, err := callFn(map[string]any{"op": "status"}, "", 0, false)
+	if err != nil {
+		return windowsHardCap(WindowsCPUMode, nil, lease)
+	}
+	return windowsHardCap(WindowsCPUMode, status, lease)
 }
 
 // lookPath resolves cmd[0] through PATH and PATHEXT (.cmd, .bat ...) of
@@ -466,13 +543,26 @@ func spawnLimited(cmd []string, cores float64, mem int64, env []string, opts Spa
 		}
 		return c.Process, nil
 	}
-	job, err := jobFor(cores, mem)
+	hardCap := leaseHardCap(opts.Lease)
+	warnAt := windowsMemWarnAt(mem, WindowsMemWarn)
+	job, port, err := jobFor(cores, mem, warnAt, opts.Idle, hardCap)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "agent-coord: no job object (%v); running uncapped at low priority\n", err)
 		proc, err := start(win.IDLE_PRIORITY_CLASS)
 		return proc, func() {}, err
 	}
-	cleanup := func() { win.CloseHandle(job) }
+	var registered int
+	cleanup := func() {
+		if registered != 0 {
+			winJobsMu.Lock()
+			delete(winJobs, registered)
+			winJobsMu.Unlock()
+		}
+		if port != 0 {
+			win.CloseHandle(port)
+		}
+		win.CloseHandle(job)
+	}
 	// Start suspended, so nothing the command starts escapes the job.
 	proc, err := start(win.CREATE_SUSPENDED)
 	if err != nil {
@@ -489,6 +579,11 @@ func spawnLimited(cmd []string, cores float64, mem int64, env []string, opts Spa
 	if err := win.AssignProcessToJobObject(job, h); err != nil {
 		fmt.Fprintf(os.Stderr, "agent-coord: not capped (%v)\n", err)
 	}
+	registered = proc.Pid
+	winJobsMu.Lock()
+	winJobs[proc.Pid] = &winJob{job: job, port: port, cores: cores, mem: mem, warnAt: warnAt,
+		idle: opts.Idle, lease: opts.Lease, hardCap: hardCap}
+	winJobsMu.Unlock()
 	procNtResumeProcess.Call(uintptr(h))
 	return proc, cleanup, nil
 }
@@ -509,4 +604,153 @@ func spawnBackground(cmd []string, cwd string, log *os.File) error {
 		}
 	}
 	return err
+}
+
+// ---------------------------------------------------------------- job caps
+
+// winCaps follows a lease's job object for run: it warns once at the
+// memory notification limit and once at the hard limit (stderr and inbox,
+// through notify), and switches the job between weight-based CPU control
+// and the hard cap as timing runs start and end. The kernel enforces the
+// limits; nothing is stopped or killed here.
+type winCaps struct {
+	j      *winJob
+	notify func(kind, text string)
+	done   chan struct{}
+	wg     sync.WaitGroup
+	once   sync.Once
+	mu     sync.Mutex
+	peak   int64
+	closed bool // the job handle may be closed soon: report the last peak
+}
+
+// startCaps follows the job spawnLimited made for root (nil if none: a
+// command not started by spawnLimited, or no job object).
+func startCaps(root int, cores float64, mem int64, notify func(kind, text string)) Caps {
+	winJobsMu.Lock()
+	j := winJobs[root]
+	winJobsMu.Unlock()
+	if j == nil {
+		return nil
+	}
+	if notify == nil {
+		notify = func(string, string) {}
+	}
+	c := &winCaps{j: j, notify: notify, done: make(chan struct{})}
+	if j.port != 0 {
+		c.wg.Add(1)
+		go c.watchMemory()
+	}
+	if j.lease != "" {
+		c.wg.Add(1)
+		go c.followTimingRuns()
+	}
+	return c
+}
+
+func (c *winCaps) say(kind, text string) {
+	defer func() { _ = recover() }() // a lost notice must not stop the caps
+	c.notify(kind, text)
+}
+
+// watchMemory reads the job's completion port until Close.
+func (c *winCaps) watchMemory() {
+	defer c.wg.Done()
+	told := map[uint32]bool{}
+	for {
+		var qty uint32
+		var key uintptr
+		var overlapped *win.Overlapped
+		err := win.GetQueuedCompletionStatus(c.j.port, &qty, &key, &overlapped, 500)
+		select {
+		case <-c.done:
+			return
+		default:
+		}
+		if err != nil {
+			continue // timeout (WAIT_TIMEOUT): look at done again
+		}
+		if told[qty] {
+			continue
+		}
+		used := int64(0)
+		if qty == jobMsgNotificationLimit {
+			var v jobLimitViolation
+			if win.QueryInformationJobObject(c.j.job, win.JobObjectLimitViolationInformation,
+				uintptr(unsafe.Pointer(&v)), uint32(unsafe.Sizeof(v)), nil) == nil {
+				if v.ViolationLimitFlags&jobLimitJobMemory == 0 {
+					continue // another limit (none is set today)
+				}
+				used = int64(v.JobMemory)
+			}
+		}
+		if kind, text, ok := windowsJobNotice(qty, used, c.j.warnAt, c.j.mem); ok {
+			told[qty] = true
+			c.say(kind, text)
+		}
+	}
+}
+
+// followTimingRuns re-checks every WindowsRatePoll seconds whether a timing
+// run needs this job hard capped, and switches its rate control.
+func (c *winCaps) followTimingRuns() {
+	defer c.wg.Done()
+	ticker := time.NewTicker(time.Duration(WindowsRatePoll * float64(time.Second)))
+	defer ticker.Stop()
+	for {
+		select {
+		case <-c.done:
+			return
+		case <-ticker.C:
+		}
+		want := leaseHardCap(c.j.lease)
+		if want == c.j.hardCap {
+			continue
+		}
+		if err := setJobRate(c.j.job, c.j.cores, c.j.idle, want); err != nil {
+			errln("agent-coord: %s: could not change CPU rate control (%v)", c.j.lease, err)
+			continue
+		}
+		c.j.hardCap = want
+		if want {
+			errln("agent-coord: %s: hard CPU cap of %s cores while a timing run holds its cores", c.j.lease, g(c.j.cores))
+		} else {
+			errln("agent-coord: %s: weight-based CPU sharing again", c.j.lease)
+		}
+	}
+}
+
+// jobPeak is the job's peak commit so far.
+func jobPeak(job win.Handle) int64 {
+	var limits win.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+	if win.QueryInformationJobObject(job, win.JobObjectExtendedLimitInformation,
+		uintptr(unsafe.Pointer(&limits)), uint32(unsafe.Sizeof(limits)), nil) != nil {
+		return 0
+	}
+	return int64(limits.PeakJobMemoryUsed)
+}
+
+func (c *winCaps) Resume()     {}
+func (c *winCaps) Why() string { return "" } // the kernel fails allocations; nothing is stopped
+func (c *winCaps) Peak() int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return c.peak
+	}
+	if p := jobPeak(c.j.job); p > c.peak {
+		c.peak = p
+	}
+	return c.peak
+}
+
+func (c *winCaps) Close() {
+	c.once.Do(func() {
+		close(c.done)
+		c.wg.Wait()
+		c.Peak()
+		c.mu.Lock()
+		c.closed = true
+		c.mu.Unlock()
+	})
 }

@@ -48,6 +48,37 @@ samples, and a tree left stopped if the client itself is SIGKILLed mid-cycle
 needs `kill -CONT`. Set `AGENT_COORD_DARWIN_CAPS=0` in the client's environment
 to turn them off.
 
+**Never background priority.** macOS offers no aggregate CPU or memory limit
+for a process tree (Apple DTS), only ways to demote it. Leased work never runs
+under `taskpolicy -b`, `setpriority(PRIO_DARWIN_BG)`, launchd
+`ProcessType=Background` or `Adaptive`, `LowPriorityIO` or a background or
+maintenance QoS clamp: background priority has no floor, so under load it
+starves rather than slows. On a 12-core Mac running 28 agent sessions a 3 s
+probe under `taskpolicy -b` took a median 668 s (worst 5,186 s) at load 500.
+The duty cycle gives a bounded share instead; nice and the utility clamp only
+demote. Measured here (10-core M-series, macOS 27, other agents' load
+17–55), a 2-thread CPU-bound job ran at 6–35% of its normal speed under
+`taskpolicy -b`, and at 3–31% as a launchd job with `ProcessType=Adaptive`.
+
+**Optional utility QoS clamp.** `AGENT_COORD_DARWIN_QOS=utility` in the
+client's environment runs leased commands under `taskpolicy -c utility` as
+well as nice 19 and the duty cycle (children inherit the clamp). Other values
+are ignored with a warning; background and maintenance are refused. In the
+same measurements the clamp cost the job 10–20% of its speed under nice 19,
+and kept a default-priority 130 ms probe's 95th percentile at 150–290 ms
+where nice 19 alone let it reach 200–500 ms; with a 3-thread job duty-cycled
+in a 1-core lease, the clamp cost it 5% and the probe's 95th percentile was
+186 ms against 1,102 ms without. It is off by default until it has been
+measured under a full build load.
+
+**launchd.** A LaunchAgent without `ProcessType` gets `Standard`, which
+launchd applies as a utility QoS clamp with throughput tier 2: a CPU-bound job
+ran at 11–28% of its speed from a shell (Adaptive: 3–31%). So the service plist and the
+plists of `run --detach` set `ProcessType=Interactive`, the treatment of a
+command started from a terminal; detached runs then get the same nice 19,
+duty cycle and optional clamp as attached ones. A test keeps background keys
+out of both.
+
 On macOS and Windows, CPU accounting uses the live process tree. Time from
 children that exit between samples may not be attributed to the lease. Linux
 also counts CPU time from reaped children.
@@ -1389,12 +1420,32 @@ platform layer differs:
   footprint is the larger of its working set and private commit. QEMU guests
   and readable WSL2/Hyper-V `vmmem` processes count as VMs. `status` shows no
   load average (Windows has none).
-- **`run`**: the command starts suspended in a job object with a hard CPU rate
-  cap of N cores, a job memory limit of SIZE, and idle priority (the
-  counterpart of nice 19); the job dies with `agent-coord run`. Past the memory
-  limit, allocations fail rather than the command being killed (out-of-memory
+- **`run`**: the command starts suspended in a job object with a job memory
+  limit of SIZE, idle priority (the counterpart of nice 19) and CPU rate
+  control; the job dies with `agent-coord run`. Past the memory limit,
+  allocations fail rather than the command being killed (out-of-memory
   errors rather than exit 137). Commands resolve through `PATHEXT`, so
   `npm`/`.cmd` work; run shell scripts as `bash script.sh`.
+- **CPU rate control**: ordinary leases are weight-based
+  (`JOB_OBJECT_CPU_RATE_CONTROL_WEIGHT_BASED`), the work-conserving
+  counterpart of `cpu.weight`: the job may use idle cores, and under
+  contention gets a share by weight. The weight is
+  `AGENT_COORD_WINDOWS_CPU_WEIGHT` (1–9, default 2; Windows' default for
+  other work is 5), and 1 for `--idle`. While another lease is a timing run
+  (`--exclusive`, `--exclusive-lock` or `--headroom`), `run` switches its job
+  to a hard cap of N cores, and back once the timing run ends; it checks
+  every 10 seconds. `AGENT_COORD_WINDOWS_CPU=hardcap` keeps the hard cap
+  always (the previous behaviour; a lease of every core then has no cap).
+  Weight, hard cap and min/max are mutually exclusive. Rates of nested jobs
+  are relative to the nearest parent job with rate control: if `run` itself
+  runs in such a job, a lease's share is of that job's, and jobs the command
+  creates inside its lease share the lease's.
+- **Memory warning**: a job notification limit at
+  `AGENT_COORD_WINDOWS_MEM_WARN` (default 0.9) of `--mem` warns once on
+  stderr and in the agent's inbox before allocations start failing, and
+  reaching `--mem` itself is reported once the same way (0 turns the warning
+  off). IO rate control is not used: only one is allowed per nested job
+  hierarchy.
 - **Disks**: `--disk` takes a path on a volume (`--disk D:\:150G`,
   `--disk C:\Users\me\work:20G`); reservations are per volume.
 - **Archives**: no ZFS detection; set `AGENT_COORD_ARCHIVE` (paths separated

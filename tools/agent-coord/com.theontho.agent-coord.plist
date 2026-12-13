@@ -11,5 +11,11 @@
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>Umask</key><integer>63</integer>
+  <!-- Interactive: launchd's default (Standard) clamps the job to utility
+       QoS with throughput tier 2 (11-28% of a shell's CPU throughput under
+       load, measured), and Background or Adaptive (without XPC traffic) run
+       it at background priority, which can starve it. Every agent waits on
+       this service's answers; it uses little CPU. -->
+  <key>ProcessType</key><string>Interactive</string>
 </dict>
 </plist>
