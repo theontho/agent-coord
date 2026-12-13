@@ -746,7 +746,11 @@ func dashboardFloorDiv(a, b int) int {
 
 func dashboardQuestionDetails(q any) string {
 	var asked any
-	if err := Try(func() { asked = lifecycleModelStamp(dashboardGet(q, "asked", nil)) }, "ValueError"); err != nil {
+	if err := Try(func() {
+		if n, ok := lifecycleModelStamp(dashboardGet(q, "asked", nil)); ok {
+			asked = n
+		}
+	}, "ValueError"); err != nil {
 		asked = nil
 	}
 	age := "Age unknown"
@@ -1215,7 +1219,7 @@ func dashboardPage() string {
 		summaryParts = append(summaryParts, fmt.Sprintf("%s: %s", PyStr(k), PyStr(counts.Get(k, 0))))
 	}
 	summary := strings.Join(summaryParts, " · ")
-	azure := azureBudgetStatus(P, nil)
+	azure := azureBudgetStatus(P, time.Time{})
 	azureLine := ""
 	if !PyEqual(Idx(azure, "status"), "disabled") {
 		azureLine = "<p>" + dashboardEsc(azureBudgetSummary(azure)) + "</p>"
