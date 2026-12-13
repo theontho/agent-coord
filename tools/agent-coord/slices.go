@@ -26,6 +26,13 @@ import (
 // LeasesSlice is the parent of the project slices.
 const LeasesSlice = "leases.slice"
 
+// AgentsSlice holds interactive agent CLI scopes.
+const AgentsSlice = "agents.slice"
+
+// MaxAgentsMemoryLow caps agents.slice's MemoryLow fraction well below RAM:
+// the kernel warns that overcommitted memory protection can cause constant OOMs.
+const MaxAgentsMemoryLow = 0.50
+
 // anySlice is a slice name the service may give its client.
 var anySlice = regexp.MustCompile(`^leases-[A-Za-z0-9:_.\\-]+\.slice$`)
 
@@ -158,14 +165,19 @@ func (w *oomWatch) result() (kills, peak int64) {
 // before the next try (seconds).
 const SliceRetry = 60.0
 
-// syncSlices gives leases.slice its configured CPU weight and each project
-// slice in use 100 x its project's weight, where that differs from what was
-// last set (a config change, a new project, a restart of the service).
+// syncSlices gives leases.slice its configured CPU weight, agents.slice its
+// configured MemoryLow protection, and each project slice in use 100 x its
+// project's weight, where that differs from what was last set (a config
+// change, a new project, a restart of the service).
 func (c *Coordinator) syncSlices() {
 	if c.setProperty == nil || c.sliceBusy {
 		return
 	}
 	want := map[string]string{LeasesSlice: fmt.Sprintf("CPUWeight=%d", int(c.config.LeaseCPUWeight))}
+	if total := c.memTotal(); total > 0 {
+		frac := math.Min(math.Max(c.config.AgentsMemoryLow, 0), MaxAgentsMemoryLow)
+		want[AgentsSlice] = fmt.Sprintf("MemoryLow=%d", int64(math.Round(frac*float64(total))))
+	}
 	for _, list := range [][]*Lease{c.State.Leases, c.State.Queue} {
 		for _, x := range list {
 			if x.Slice != "" {
@@ -218,4 +230,6 @@ func (c *Coordinator) syncSlices() {
 func init() {
 	configSettings["lease_cpu_weight"] = configSetting{1, 10000, false,
 		func(c *ElasticConfig) *float64 { return &c.LeaseCPUWeight }}
+	configSettings["agents_memory_low"] = configSetting{0, MaxAgentsMemoryLow, false,
+		func(c *ElasticConfig) *float64 { return &c.AgentsMemoryLow }}
 }
