@@ -29,6 +29,14 @@ func resizeScope(scope string, cores float64) bool {
 	return err == nil
 }
 
+// setUnitProperty sets a unit property (runtime only); systemd applies it
+// to a slice that is not active yet when it starts.
+func setUnitProperty(unit, assignment string) bool {
+	_, err := runOutput(time.Duration(ResizeTimeout*float64(time.Second)), "",
+		"systemctl", "--user", "set-property", "--runtime", unit, assignment)
+	return err == nil
+}
+
 // scopeExists says whether process pid already runs in systemd unit scope.
 func scopeExists(pid int, scope string) bool {
 	data, err := os.ReadFile(procPath(pid, "cgroup"))

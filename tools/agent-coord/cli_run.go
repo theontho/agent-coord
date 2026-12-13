@@ -60,6 +60,9 @@ func (c procChild) Wait() int {
 // hasScopesFn is hasScopes, replaceable in tests.
 var hasScopesFn = hasScopes
 
+// watchOOMFn is watchOOM, replaceable in tests.
+var watchOOMFn = watchOOM
+
 // spawnFn is spawnLimited behind the child interface, replaceable in tests.
 var spawnFn = func(cmd []string, cores float64, mem int64, env []string, opts SpawnOptions) (child, func(), error) {
 	p, closer, err := spawnLimited(cmd, cores, mem, env, opts)
@@ -190,6 +193,9 @@ func cmdRun(a *Args) (int, error) {
 	}
 	// Only a command in a scope of its own can be resized while it runs.
 	req["resizable"] = a.MaxCores != nil && !inSystemd && hasScopesFn()
+	// A command in a scope of its own goes in its project's slice (Linux).
+	req["scoped"] = goos == "linux" && !inSystemd && hasScopesFn()
+	req["idle"] = a.Idle
 	reply, err := request(req)
 	if err != nil {
 		return 0, err
@@ -319,6 +325,10 @@ func cmdRun(a *Args) (int, error) {
 		}
 		opts.Unit = strings.TrimSuffix(scope, ".scope")
 	}
+	if slice := str(granted["slice"]); slice != "" && anySlice.MatchString(slice) {
+		opts.Slice = slice // older services name none: the manager's default slice
+	}
+	opts.Idle = a.Idle
 	if a.MaxCores != nil && !elastic {
 		errln("agent-coord: %s cannot be resized (no systemd scope); it keeps %s cores", leaseID, g(cores))
 	}
@@ -347,6 +357,10 @@ func cmdRun(a *Args) (int, error) {
 	}
 	mu.Unlock()
 	stopFollowing := make(chan struct{})
+	var oom *oomWatch
+	if goos == "linux" && !opts.NoScope && opts.Unit != "" && hasScopesFn() {
+		oom = watchOOMFn(job.Pid(), opts.Unit+".scope", stopFollowing)
+	}
 	var following sync.WaitGroup
 	if elastic {
 		following.Add(2)
@@ -367,6 +381,10 @@ func cmdRun(a *Args) (int, error) {
 	code := job.Wait()
 	close(stopFollowing)
 	following.Wait()
+	oomKills, oomPeak := oom.result()
+	if oomPeak == 0 {
+		oomPeak = a.mem() // no memory.peak (kernels before 5.19): it reached its cap
+	}
 	mu.Lock()
 	running = false
 	mu.Unlock()
@@ -379,6 +397,12 @@ func cmdRun(a *Args) (int, error) {
 		why = fmt.Sprintf("stopped over --mem %s", human(float64(a.mem())))
 		errln("agent-coord: %s was stopped for using more than --mem %s (peak %s); lease more",
 			leaseID, human(float64(a.mem())), human(float64(caps.Peak())))
+	} else if oomKills > 0 {
+		// memory.oom.group: the kernel killed the whole job at MemoryMax.
+		end["why"] = "oom"
+		why = fmt.Sprintf("killed at --mem %s (peak %s)", human(float64(a.mem())), human(float64(oomPeak)))
+		errln("agent-coord: %s was killed at --mem %s (peak %s): out of memory, the whole job was stopped; lease more",
+			leaseID, human(float64(a.mem())), human(float64(oomPeak)))
 	} else if code == -9 {
 		why = fmt.Sprintf("killed (memory over --mem %s?)", human(float64(a.mem())))
 		errln("agent-coord: %s was killed; if it used more than --mem %s, lease more", leaseID, human(float64(a.mem())))
@@ -454,7 +478,7 @@ func detachedRun(a *Args, command []string) error {
 		on   bool
 		name string
 	}{{a.IO, "io"}, {a.Exclusive, "exclusive"}, {a.AllowArchive, "allow-archive"}, {a.Reserve, "reserve"},
-		{a.SharedTmp, "shared-tmp"}, {a.CoreDumps, "core-dumps"}, {a.Jobserver, "jobserver"}} {
+		{a.SharedTmp, "shared-tmp"}, {a.CoreDumps, "core-dumps"}, {a.Jobserver, "jobserver"}, {a.Idle, "idle"}} {
 		if f.on {
 			worker = append(worker, "--"+f.name)
 		}
@@ -509,7 +533,8 @@ func detachedRun(a *Args, command []string) error {
 		}
 		cmd := []string{"systemd-run", "--user", "--collect", "--unit=" + unit,
 			"--property=Type=exec", "--property=KillMode=mixed", "--working-directory=" + dir}
-		cmd = append(cmd, systemdLimits(a.cores(), a.mem())...)
+		cmd = append(cmd, "--slice="+projectSlice(a.Project))
+		cmd = append(cmd, systemdLimits(a.cores(), a.mem(), limitOptions{idle: a.Idle})...)
 		if strings.Contains(help, "--expand-environment") {
 			cmd = append(cmd, "--expand-environment=no")
 		} else {

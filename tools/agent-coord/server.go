@@ -40,6 +40,9 @@ func serve(socketPath, stateFile string, opts Options) error {
 	if opts.Resize == nil {
 		opts.Resize = resizeScope
 		opts.ResizeAsync = true
+		if hasScopes() {
+			opts.SetProperty = setUnitProperty
+		}
 	}
 	return serveContext(ctx, socketPath, stateFile, opts, nil)
 }

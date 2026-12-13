@@ -28,6 +28,9 @@ type ElasticConfig struct {
 	// project's share.
 	GrowDemand float64
 	GrowMargin float64
+	// CPUWeight of leases.slice, the parent of every lease's scope (Linux);
+	// agent CLIs in agents.slice have 100.
+	LeaseCPUWeight float64
 
 	Projects map[string]float64 // [projects.NAME] weight
 	Ports    PortConfig         // [ports] (ports.go); zero: the defaults
@@ -36,7 +39,8 @@ type ElasticConfig struct {
 
 func DefaultElasticConfig() *ElasticConfig {
 	return &ElasticConfig{DefaultWeight: 1, ResizeInterval: 60, IdleFraction: 0.5, IdleAfter: 120,
-		IdleTargetUse: 0.7, GrowDemand: 0.75, GrowMargin: 1, Projects: map[string]float64{}}
+		IdleTargetUse: 0.7, GrowDemand: 0.75, GrowMargin: 1, LeaseCPUWeight: 20,
+		Projects: map[string]float64{}}
 }
 
 // configSetting is one setting's allowed range (low exclusive when openLow).

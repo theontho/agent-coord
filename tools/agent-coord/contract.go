@@ -87,6 +87,8 @@ type Caps interface {
 // SpawnOptions are the extras spawnLimited takes.
 type SpawnOptions struct {
 	Unit           string   // systemd scope unit name (Linux)
+	Slice          string   // its slice (Linux; "" for the manager's default)
+	Idle           bool     // CPUWeight=idle (Linux)
 	Stdout, Stderr *os.File // nil: inherit
 	NoScope        bool     // already inside a managed systemd service: low priority only
 }
@@ -117,6 +119,11 @@ type Options struct {
 	// service) calls run on a worker (Coordinator.runResizer).
 	Resize      func(scope string, cores float64) bool
 	ResizeAsync bool
+
+	// SetProperty sets a unit property at runtime (Linux: the lease slices'
+	// CPU weights) and says whether it worked; nil: none are set. With
+	// ResizeAsync the calls run on their own goroutine.
+	SetProperty func(unit, assignment string) bool
 
 	MeasuredMem   *bool
 	LearnedCPU    *bool

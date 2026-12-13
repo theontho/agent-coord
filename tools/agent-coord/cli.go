@@ -25,7 +25,7 @@ QUOTA
       and ranks them: those that could start it first, then by free cores.
   agent-coord run [--io] [--cores N|MIN:MAX] [--mem SIZE] [--peak SIZE] --label TEXT [--exclusive | --exclusive-lock NAME]
                   [--headroom N] [--expect D] [--max-wait D] [--priority ship]
-                  [--detach --unit NAME] [--shared-tmp] [--core-dumps] [--jobserver] [--ports N]
+                  [--detach --unit NAME] [--shared-tmp] [--core-dumps] [--jobserver] [--ports N] [--idle]
                   [--notify-on-fail AGENT|all] [--notify-signal] [--project NAME] -- CMD ...
       Wait in line until N cores and SIZE of RAM are free, then run CMD capped
       at them (systemd scope: CPUQuota, MemoryMax; exceeding MemoryMax kills
@@ -40,6 +40,11 @@ QUOTA
       without core dumps (--core-dumps: allow them). --notify-on-fail sends
       AGENT (or all) a message when CMD fails or is killed. CMD also sees
       COMPUTE_LEASE_MEM (MiB), e.g. for Bazel's --local_resources.
+      On Linux the scope sits in leases.slice/leases-PROJECT.slice (CPU
+      shared by weight: agent CLIs first, then projects by weight) with
+      MemoryHigh at 90% of SIZE; past SIZE the kernel kills the whole job
+      (exit 137, why: oom). --idle: CPU only when the project's other leases
+      leave some (CPUWeight=idle).
       --reserve holds capacity for later work (it needs --expect); a run or
       hold with --from-reservation ID then starts at once in part of that
       capacity, which goes back to the reservation when it ends.
@@ -300,6 +305,8 @@ func parseDisk(text string) (diskSpec, error) {
 type Args struct {
 	Agent, Action string
 
+	Idle bool // run --idle: CPUWeight=idle (Linux)
+
 	IO, Exclusive, Reserve, AllowArchive, Detach, SharedTmp, CoreDumps bool
 	NotifyOnFail                                                       string
 	JSON, All, Force                                                   bool
@@ -505,6 +512,7 @@ func optionsFor(action string) ([]option, []string) {
 				strOpt("--managed-unit", func(a *Args) *string { return &a.ManagedUnit }),
 				flagOpt("--shared-tmp", func(a *Args) *bool { return &a.SharedTmp }),
 				flagOpt("--core-dumps", func(a *Args) *bool { return &a.CoreDumps }),
+				flagOpt("--idle", func(a *Args) *bool { return &a.Idle }),
 				strOpt("--notify-on-fail", func(a *Args) *string { return &a.NotifyOnFail }),
 				flagOpt("--notify-signal", func(a *Args) *bool { return &a.NotifySignal }),
 				flagOpt("--jobserver", func(a *Args) *bool { return &a.Jobserver }),

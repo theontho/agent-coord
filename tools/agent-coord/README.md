@@ -57,7 +57,9 @@ also counts CPU time from reaped children.
 Ordinary tests, lint, builds, browser runs and dev servers need no lease.
 Agents started inside `agents.slice` share it: reclaim starts at 75% of physical RAM,
 with a hard cap at 80%, up to 2 GiB of swap, and 4,096 tasks (including
-threads). Lease scopes remain separate and keep their own caps.
+threads), and it has `MemoryLow=20%` so the kernel reclaims from leases and
+other work before the agents' working sets (see [Leases in cgroups](#leases-in-cgroups-linux)).
+Lease scopes remain separate and keep their own caps.
 
 Start agent CLIs with `agent-coord agent`, which puts them there:
 
@@ -110,6 +112,64 @@ manager cannot place the process in a cgroup v2 scope.
 Use leases for sustained heavy jobs (more than 2 cores or 2 GB for more
 than a few minutes), exclusive or timing work, GPU/VM use, and disk
 reservations.
+
+## Leases in cgroups (Linux)
+
+Each `run` scope and `--detach` service sits in a slice of its project, below
+`leases.slice`, a sibling of `agents.slice`:
+
+```
+user@UID.service
+├─ agents.slice                 agent CLIs: MemoryHigh 75%, MemoryMax 80%, MemoryLow 20%
+│  └─ agent-claude-1234.scope
+└─ leases.slice                 CPUWeight 20 (lease_cpu_weight)
+   ├─ leases-my\x2drepo.slice   CPUWeight 100 x the project's weight
+   │  └─ agent-coord-L42-5678.scope
+   └─ leases-other.slice
+```
+
+- **CPU.** `CPUWeight` is work-conserving: leases take any CPU nobody else
+  wants, and under contention the agent CLIs (weight 100) are served about
+  five times as readily as all leases together (`lease_cpu_weight`, default
+  20), whatever their niceness (`nice` only orders processes inside one
+  cgroup). Projects then split the leases' part in the ratio of their
+  `[projects.NAME] weight`, fixed leases included; the service sets the slice
+  weights and updates them when the config changes. Each lease keeps its
+  `CPUQuota` ceiling (elastic leases are still resized within it), and
+  `nice 19` still orders the processes inside a lease. `run --idle` gives the
+  scope `CPUWeight=idle` (`cpu.idle`): it gets CPU only when the project's
+  other leases leave some, for background batch work. `systemd-cgtop --user`
+  shows use per project.
+- **Memory.** A lease has `MemoryHigh` at 90% of `--mem`, so the kernel
+  reclaims and throttles it before `MemoryMax` (`--mem`) is reached, and no
+  swap. At `MemoryMax` the kernel kills the whole scope at once
+  (`memory.oom.group`, set through `OOMPolicy=kill`, or by `run` itself on
+  scopes before systemd 253), rather than one compiler or linker of a
+  `make -j` that the rest then waits for. `run` watches the scope's
+  `memory.events`: after such a kill it says `killed at --mem SIZE (peak
+  SIZE)`, exits 137, and the `ended` event and job record carry `why: oom`.
+  Processes with `oom_score_adj` -1000 are exempt, as always.
+- **Why a sibling of `agents.slice`.** Lease admission already reserves
+  memory for every lease and each scope has its own cap, so leases stay out
+  of the agents' 80% ceiling. Inside it, a burst from the CLIs would throttle
+  or kill leases that admission had made room for.
+- **Protection.** `agents.slice` has `MemoryLow=20%`. It only takes effect up
+  to what its ancestors (`user.slice`, `user-UID.slice`, `user@UID.service`)
+  protect, which is often little (768M on one Arch host). Raise them as
+  root (`systemctl edit user@.service` with `MemoryLow=`) if the agents should
+  keep more. Keep the host's total protection well under RAM: the kernel warns
+  that overcommitted protection "may lead to constant OOMs". Change the
+  agents' value with `systemctl --user edit agents.slice`.
+- **systemd-oomd.** Agent scopes started by `agent-coord agent` have
+  `ManagedOOMPreference=avoid` (the `user.oomd_avoid` xattr; systemd 248 and
+  later, with xattr support), so where systemd-oomd watches the user manager
+  (Fedora sets `ManagedOOMMemoryPressure=kill` on `user@.service`; Arch and
+  Ubuntu do not by default) it kills other cgroups, such as a lease, first.
+  oomd honours it only because the agent's cgroup and the watched
+  `user@UID.service` have the same owner.
+
+Older services name no slice: the client then runs the scope in the
+manager's default slice, as before.
 
 ## Use
 
@@ -634,6 +694,7 @@ idle_after = 120         # 0..86400 s ...
 idle_target_use = 0.7    # (0..1]: ... down to ceil(peak / this)
 grow_demand = 0.75       # (0..1]: grow while using at least this share of the grant
 grow_margin = 1          # 0..64 cores kept free beyond a project's share when growing
+lease_cpu_weight = 20    # 1..10000: CPUWeight of leases.slice (Linux); agent CLIs have 100
 
 [projects.some-repo]
 weight = 2               # > 0, <= 1000

@@ -232,9 +232,24 @@ func TestUnitName(t *testing.T) {
 }
 
 func TestSystemdLimits(t *testing.T) {
-	got := strings.Join(systemdLimits(0.001, GiB), " ")
-	if got != "-p CPUQuota=1% -p MemoryMax=1073741824 -p MemorySwapMax=0" {
-		t.Fatal(got)
+	for _, c := range []struct {
+		version int
+		o       limitOptions
+		want    string
+	}{
+		{262, limitOptions{scope: true}, "-p CPUQuota=1% -p MemoryMax=1073741824 -p MemoryHigh=966367638 -p MemorySwapMax=0 -p OOMPolicy=kill"},
+		{252, limitOptions{scope: true, idle: true}, "-p CPUQuota=1% -p MemoryMax=1073741824 -p MemoryHigh=966367638 -p MemorySwapMax=0 -p CPUWeight=idle"},
+		{249, limitOptions{scope: true, idle: true}, "-p CPUQuota=1% -p MemoryMax=1073741824 -p MemoryHigh=966367638 -p MemorySwapMax=0 -p CPUWeight=1"},
+		{249, limitOptions{}, "-p CPUQuota=1% -p MemoryMax=1073741824 -p MemoryHigh=966367638 -p MemorySwapMax=0 -p OOMPolicy=kill"},
+		{0, limitOptions{scope: true}, "-p CPUQuota=1% -p MemoryMax=1073741824 -p MemoryHigh=966367638 -p MemorySwapMax=0"},
+	} {
+		setConst(t, &systemdVersionFn, func() int { return c.version })
+		if got := strings.Join(systemdLimits(0.001, GiB, c.o), " "); got != c.want {
+			t.Errorf("v%d %+v: %s", c.version, c.o, got)
+		}
+	}
+	if parseSystemdVersion("systemd 255 (255.4-1ubuntu8)\n+PAM ...") != 255 || parseSystemdVersion("nope") != 0 {
+		t.Error("parseSystemdVersion")
 	}
 }
 
