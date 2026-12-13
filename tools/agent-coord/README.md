@@ -91,6 +91,10 @@ agent-coord run --cores 2:8 --mem 8G --label "full test suite" -- \
 # lease's job slots (call make without -j; see "Jobserver").
 agent-coord run --cores 2:8 --mem 8G --jobserver --label "full test suite" -- make test
 
+# A dev server on ports of this worktree's own (sticky; see "Ports").
+PORT=$(agent-coord ports) npm run dev
+agent-coord run --cores 2 --mem 4G --ports 3 --label "e2e" -- \
+    sh -c 'npm run e2e -- --port "$AGENT_COORD_PORT_BASE"'
 
 # Fixed size (never resized): waits for 4 cores, runs capped at 4 cores / 8G.
 agent-coord run --cores 4 --mem 8G --label "ultima chr20 realign" -- \
@@ -584,7 +588,7 @@ value is checked: an unknown key, a value of the wrong type or out of range,
 or a file the service cannot parse keeps the default, is logged once per load
 and is listed in `status`; a bad file never stops the service. The service
 reads a small TOML subset: `key = number` lines, `[projects.NAME]` tables
-(NAME bare or quoted) with `weight = number`, and `#`
+(NAME bare or quoted) with `weight = number`, the `[ports]` table, and `#`
 comments. Defaults and ranges:
 
 ```toml
@@ -598,6 +602,10 @@ grow_margin = 1          # 0..64 cores kept free beyond a project's share when g
 
 [projects.some-repo]
 weight = 2               # > 0, <= 1000
+
+[ports]                  # pool for agent-coord ports and run --ports
+range = "20000-29999"    # LOW-HIGH within 1024-65535
+block = 20               # 1..1000: default block size; blocks start at LOW + k * block
 ```
 
 ## Private temp directories and core dumps
@@ -667,6 +675,36 @@ a wrapper or a `.bazelrc` line generated from the environment:
 `bazel build --local_resources=cpu="$COMPUTE_LEASE_CORES"
 --local_resources=memory="$COMPUTE_LEASE_MEM"` (`COMPUTE_LEASE_MEM` is the
 lease's memory in MiB; every `run` sets it).
+
+## Ports
+
+Agents in different worktrees otherwise start dev servers, test databases and
+browsers on the same defaults (`localhost:3000`, `5432`, `9222`): one fails, or
+worse, talks to another worktree's server. agent-coord hands out blocks of TCP
+ports from a pool (`[ports] range`, default 20000-29999, in blocks of
+`block`, default 20; see "Configuration"):
+
+- `agent-coord ports [--count N]` prints the first port of the calling agent's
+  (worktree's) block of N ports (default: the block size). It is **sticky**:
+  the same block comes back every time, so dev servers keep their URLs across
+  sessions, until `agent-coord ports --release` or the agent goes unseen for 7
+  days. Asking for a different `--count` replaces the block. `--json` prints
+  base, count, agent and since; `--list` lists every block.
+- `run --ports N` gives the lease a block of its own, freed when the lease
+  ends (however it ends), and exports `AGENT_COORD_PORT_BASE`,
+  `AGENT_COORD_PORTS` and, for N = 1, `PORT`. It is set aside when the
+  request is made, so a request that would find none fails at once.
+- A block starts at a multiple of the block size from the start of the range,
+  never overlaps another block, and skips ports something already listens on:
+  the service tries to bind each port on 127.0.0.1 and 0.0.0.0 (and ::1 and ::
+  where IPv6 works). It cannot see a port a stopped server will want again;
+  that is what sticky blocks are for.
+- Blocks are kept in `state.json`, so they survive service restarts, and
+  `status` lists them.
+
+For several services in one worktree, offset each service's usual port into
+the block, e.g. web on `BASE`, API on `BASE+1`, Postgres on `BASE+2`, or
+`BASE + (default port % N)` when the defaults differ in their last digits.
 
 ## History
 
@@ -753,7 +791,7 @@ learning outlives rotated history files. Labels with no run in the 90 days
 before the newest run are dropped.
 
 `state.json` holds only the leases, the line, locks, watchers, inbox
-positions, active alerts, unattended runs' recent failures, and is rewritten on each change. Messages are appended to
+positions, active alerts, unattended runs' recent failures and port blocks, and is rewritten on each change. Messages are appended to
 `messages.jsonl`, which is compacted once trimming leaves it half again as
 long as what is kept. The agents seen go in `agents.json`, written when one
 appears or changes directory, and last-seen times at most once a minute.

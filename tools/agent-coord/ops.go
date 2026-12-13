@@ -42,7 +42,7 @@ func (c *Coordinator) Handle(req map[string]any) (out reply) {
 		"acquire": c.opAcquire, "watch": c.opWatch, "poll": c.opPoll, "phase": c.opPhase,
 		"release": c.opRelease, "demote": c.opDemote, "notice": c.opNotice, "check": c.opCheck, "lock": c.opLock,
 		"unlock": c.opUnlock, "send": c.opSend, "inbox": c.opInbox, "ping": c.opPing,
-		"agents": c.opAgents, "status": c.opStatus,
+		"agents": c.opAgents, "status": c.opStatus, "ports": c.opPorts,
 	}
 	handler, ok := handlers[op]
 	if !ok {
@@ -243,6 +243,17 @@ func (c *Coordinator) opAcquire(req map[string]any, agent string) reply {
 			return c.withID(existing.ID)
 		}
 	}
+	if wanted, bad := portsWanted(req); bad != "" {
+		return errorReply("%s", bad)
+	} else if wanted > 0 && !running {
+		// Set aside now (a refusal below leaves it to sweepPorts); freed when the lease ends.
+		base, err := c.findPorts(wanted)
+		if err != "" {
+			return errorReply("%s", err)
+		}
+		c.State.Ports = append(c.State.Ports, &PortBlock{Base: base, Count: wanted, Agent: agent, Lease: lease.ID,
+			Cwd: lease.Cwd, Since: round(now, 1)})
+	}
 	c.State.Next++
 	if truthy(req["from_reservation"]) {
 		return c.fromReservation(lease, valueText(req["from_reservation"]), running)
@@ -383,6 +394,9 @@ func (c *Coordinator) ticket(id string) reply {
 		}
 		if x.Tmp != "" {
 			out["tmp"] = x.Tmp
+		}
+		if b := c.leasePorts(x.ID); b != nil {
+			out["port_base"], out["ports"] = b.Base, b.Count
 		}
 		return out
 	}
@@ -718,6 +732,7 @@ func (c *Coordinator) opAgents(_ map[string]any, _ string) reply {
 
 func (c *Coordinator) opStatus(_ map[string]any, _ string) reply {
 	c.pruneWatchers(c.now())
+	c.sweepPorts()
 	cores, mem := c.capacity()
 	usedCores, usedMem := c.usage(nil)
 	now := c.now()
@@ -799,6 +814,7 @@ func (c *Coordinator) opStatus(_ map[string]any, _ string) reply {
 		"projects":       projectRows,
 		"config_errors":  orEmpty(c.config.Errors),
 		"alerts":         append([]*Alert{}, c.State.Alerts...),
+		"ports":          append([]*PortBlock{}, c.State.Ports...),
 	}
 }
 

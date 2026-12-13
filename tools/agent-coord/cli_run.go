@@ -185,6 +185,9 @@ func cmdRun(a *Args) (int, error) {
 	req := leaseRequest(a, pid)
 	req["run_unit"] = nilIfEmpty(a.ManagedUnit)
 	req["private_tmp"] = PrivateTmp && !a.SharedTmp
+	if a.Ports > 0 {
+		req["ports"] = a.Ports
+	}
 	// Only a command in a scope of its own can be resized while it runs.
 	req["resizable"] = a.MaxCores != nil && !inSystemd && hasScopesFn()
 	reply, err := request(req)
@@ -292,6 +295,7 @@ func cmdRun(a *Args) (int, error) {
 			env = setEnv(env, key, tmp)
 		}
 	}
+	env = leasePortsEnv(env, a, leaseID, granted)
 	elastic := truthy(granted["elastic"])
 	if a.Jobserver {
 		if js, err := startJobserverFn(privateDir, cores); err != nil {
@@ -466,6 +470,9 @@ func detachedRun(a *Args, command []string) error {
 	}
 	if a.NotifyOnFail != "" {
 		worker = append(worker, "--notify-on-fail="+a.NotifyOnFail)
+	}
+	if a.Ports > 0 {
+		worker = append(worker, fmt.Sprintf("--ports=%d", a.Ports))
 	}
 	if a.Peak != nil {
 		worker = append(worker, fmt.Sprintf("--peak=%d", *a.Peak))
