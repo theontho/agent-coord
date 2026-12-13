@@ -147,33 +147,29 @@ func lcInstant(s string) (int, bool) {
 	return int(math.Trunc(float64(t.UnixNano()) / 1e9)), true
 }
 
-// lcStamp is the epoch seconds of an optional timestamp, or lmNone when it
-// is empty or not a timestamp.
-func lcStamp(s string) int {
-	if s == "" {
-		return lmNone
-	}
+// lcTime is the epoch seconds of an optional timestamp; nil when it is
+// empty or not a timestamp.
+func lcTime(s string) *int {
 	if n, ok := lcInstant(s); ok {
-		return n
+		return &n
 	}
-	return lmNone
+	return nil
 }
 
-// lcOpt is an optional timestamp as a JSON value (nil for lmNone).
-func lcOpt(a int) *int {
-	if a == lmNone {
-		return nil
+// timeSet reports a set time (the model, like the Python-era tool, takes
+// 0 for unset).
+func timeSet(t *int) bool { return t != nil && *t != 0 }
+
+// timeOr is *t when set, else def.
+func timeOr(t *int, def int) int {
+	if timeSet(t) {
+		return *t
 	}
-	return &a
+	return def
 }
 
-// lcVal is the value of an optional JSON timestamp, or lmNone.
-func lcVal(p *int) int {
-	if p == nil {
-		return lmNone
-	}
-	return *p
-}
+// ptr is a pointer to a copy of v.
+func ptr[T any](v T) *T { return &v }
 
 // ---- files ----
 

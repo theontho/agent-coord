@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
 
 func init() {
@@ -173,7 +175,7 @@ func loopsPriorityPr(ctx context.Context, n int, current *PullRequest) error {
 		}
 		return loopsRecord(ctx, "log", fmt.Sprintf("priority #%d: enqueued at front", n))
 	}
-	marker := filepath.Join(P.Data, "locks", fmt.Sprintf("jumped-%d-%s", n, pyPrefix(head, 9)))
+	marker := filepath.Join(P.Data, "locks", fmt.Sprintf("jumped-%d-%s", n, runePrefix(head, 9)))
 	if entry.Position <= 1 || Exists(marker) {
 		return nil
 	}
@@ -237,7 +239,7 @@ func loopsRefreshTriage(ctx context.Context) (string, error) {
 	if err := checkExit(r); err != nil {
 		return "", err
 	}
-	if err := writeFileAtomic(filepath.Join(P.Data, "triage.jsonl"), []byte(r.Stdout)); err != nil {
+	if err := state.WriteFileAtomic(filepath.Join(P.Data, "triage.jsonl"), []byte(r.Stdout)); err != nil {
 		return "", err
 	}
 	return r.Stdout, loopsRecord(ctx, "sync")
@@ -365,7 +367,7 @@ func loopsSuperviseOne(ctx context.Context, n int, train map[int]bool) error {
 	if err != nil || !queued {
 		return err
 	}
-	return loopsRecord(ctx, "log", fmt.Sprintf("supervisor: enqueue #%d at %s", n, pyPrefix(head, 9)))
+	return loopsRecord(ctx, "log", fmt.Sprintf("supervisor: enqueue #%d at %s", n, runePrefix(head, 9)))
 }
 
 func loopsCollectCycle(ctx context.Context, tick int, mutate bool) error {

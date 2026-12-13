@@ -129,7 +129,7 @@ func wtCleanCopy2(src, dst string, fi os.FileInfo) error {
 	return os.Chtimes(dst, fi.ModTime(), fi.ModTime())
 }
 
-// wtCleanGlob is Path.glob("*") (sorted; hidden names included).
+// wtCleanGlob lists dir's entries, sorted, hidden names included.
 func wtCleanGlob(dir string) []string {
 	entries, err := os.ReadDir(dir)
 	if err != nil {

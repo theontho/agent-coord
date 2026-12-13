@@ -17,6 +17,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
 
 // worktreesIsCertTree reports whether path matches paths.cert_pattern.
@@ -117,7 +119,7 @@ func worktreesRecordPreparedTip(pr int, wt, sha string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	return saveJSON(path, preparedTip{Worktree: wt, Tip: sha})
+	return state.WriteJSON(path, preparedTip{Worktree: wt, Tip: sha})
 }
 
 // worktreesRestoreMovedBranch updates wt's files when another worktree moved
@@ -126,7 +128,7 @@ func worktreesRecordPreparedTip(pr int, wt, sha string) error {
 // shared branch reached a newly published head; the ref is never moved.
 func worktreesRestoreMovedBranch(ctx context.Context, pr int, wt, sha string) error {
 	var prepared preparedTip
-	if readJSON(worktreesPreparedTipPath(pr), &prepared) != nil || prepared.Worktree != wt {
+	if state.ReadJSON(worktreesPreparedTipPath(pr), &prepared) != nil || prepared.Worktree != wt {
 		return nil
 	}
 	tip := prepared.Tip

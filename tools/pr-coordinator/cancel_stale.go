@@ -96,24 +96,6 @@ func cancelStaleLog(ctx context.Context, msg string) error {
 	return err
 }
 
-// cancelStaleSplit is str.split(None, 2).
-func cancelStaleSplit(line string) []string {
-	var out []string
-	rest := strings.TrimLeft(line, " \t\n\r\v\f")
-	for len(out) < 2 && rest != "" {
-		i := strings.IndexAny(rest, " \t\n\r\v\f")
-		if i < 0 {
-			break
-		}
-		out = append(out, rest[:i])
-		rest = strings.TrimLeft(rest[i:], " \t\n\r\v\f")
-	}
-	if rest != "" {
-		out = append(out, rest)
-	}
-	return out
-}
-
 func cancelStaleMain(args []string) int {
 	ctx, stop := signalContext()
 	defer stop()
@@ -184,7 +166,7 @@ func cancelStale(ctx context.Context) error {
 		return err
 	}
 	for _, x := range splitLines(listing) {
-		parts := cancelStaleSplit(x)
+		parts := splitFieldsN(x, 2)
 		if len(parts) != 3 {
 			continue
 		}

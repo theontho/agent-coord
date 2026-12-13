@@ -19,6 +19,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
 
 var (
@@ -138,11 +140,12 @@ func stackMessage(body json.RawMessage) string {
 	if m == nil {
 		return "unexpected response"
 	}
-	if details, ok := m["details"].(map[string]any); ok && Truthy(details["message"]) {
-		return Str(details["message"])
+	text := func(v any) string { s, _ := v.(string); return s }
+	if details, ok := m["details"].(map[string]any); ok && text(details["message"]) != "" {
+		return text(details["message"])
 	}
-	if Truthy(m["message"]) {
-		return Str(m["message"])
+	if text(m["message"]) != "" {
+		return text(m["message"])
 	}
 	return "unexpected response"
 }
@@ -423,7 +426,7 @@ func stackMerge(ctx context.Context, pr int, head string, stack *Stack, action, 
 		if uuid != "" {
 			rec.UUID = &uuid
 		}
-		return saveJSON(path, rec)
+		return state.WriteJSON(path, rec)
 	}
 
 	release, err := lockFile(filepath.Join(P.Data, "locks", fmt.Sprintf("stack-merge-%d.lock", pr)), true)
@@ -436,7 +439,7 @@ func stackMerge(ctx context.Context, pr int, head string, stack *Stack, action, 
 		delay := 1.0
 		var notBefore float64
 		var previous stackMergeRecord
-		switch err := readJSON(path, &previous); {
+		switch err := state.ReadJSON(path, &previous); {
 		case err == nil:
 			if !previous.sameLanding(&expected) {
 				return "", stackErrorf("existing operation record does not match this landing")

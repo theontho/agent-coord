@@ -3,6 +3,7 @@ package main
 // Self-contained dark dashboard extension for the lifecycle snapshot.
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -66,8 +67,9 @@ func lifecyclePageSnapshot(snapshotPath, cachePath, historyPath string) string {
 	var fields map[string]json.RawMessage
 	if json.Unmarshal(data, &fields) != nil || len(fields) == 0 {
 		// Not an object, or an empty one: shown as it is, without a flow.
-		compact, _ := JSONLoads(data)
-		return JSONCompact(compact)
+		var b bytes.Buffer
+		_ = json.Compact(&b, data)
+		return b.String()
 	}
 	var snapshot lcSnapshot
 	var cache map[string]*lcRecord
@@ -90,7 +92,7 @@ func lifecyclePageSnapshot(snapshotPath, cachePath, historyPath string) string {
 	return string(out)
 }
 
-// lifecyclePagePage is page().
+// lifecyclePagePage renders the lifecycle page.
 func lifecyclePagePage() string {
 	return lifecyclePageRenderPage(
 		lifecyclePageFileVersion("lifecycle.json"),

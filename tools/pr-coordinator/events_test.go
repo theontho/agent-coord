@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -28,9 +30,17 @@ func readDashboard(c *Fixture, function string) (string, bool) {
 	defer func() { P = old }()
 	switch function {
 	case "page":
-		return dashboardPage(), true
+		page, err := dashboardMainPage()
+		if err != nil {
+			c.T.Fatal(err)
+		}
+		return page, true
 	case "events_panel":
-		return dashboardEventsPanel(), true
+		j, _, err := readJournal()
+		if err != nil {
+			c.T.Fatal(err)
+		}
+		return dashboardEventsPanel(j), true
 	}
 	c.T.Fatalf("unknown dashboard function %s", function)
 	return "", false
@@ -40,8 +50,11 @@ func readDashboard(c *Fixture, function string) (string, bool) {
 func readAgeSupervisorHeartbeat(c *Fixture, minutes int) {
 	c.T.Helper()
 	path := c.DataPath("events_journal.json")
-	journal := c.ReadJSON(path).(*Map)
-	journal.Map("supervisor").Set("last_heartbeat", IsoFormat(c.Clock.Now().UTC().Add(-time.Duration(minutes)*time.Minute).Truncate(time.Second)))
+	journal := readJSONFile[Journal](c.T, path)
+	if journal.Supervisor == nil {
+		c.T.Fatal("the journal has no supervisor record")
+	}
+	journal.Supervisor.LastHeartbeat = IsoFormat(c.Clock.Now().UTC().Add(-time.Duration(minutes) * time.Minute).Truncate(time.Second))
 	c.WriteJSON(path, journal)
 }
 
@@ -56,7 +69,7 @@ ssh = "worker-alias"
 idle_alert = false
 `
 	if threshold != nil {
-		text += "\n[events]\nidle_minutes = " + Str(*threshold) + "\n"
+		text += "\n[events]\nidle_minutes = " + strconv.Itoa(*threshold) + "\n"
 	}
 	c.AppendConfig(text)
 	p, err := NewProject("gadgets", ProjectOpts{ConfigFile: c.Config, DataDir: c.Data, ReadConfig: true})
@@ -66,8 +79,6 @@ idle_alert = false
 	return p
 }
 
-func readIntPtr(n int) *int { return &n }
-
 // fixtureUnixNow is the fixture clock's time.time().
 func fixtureUnixNow(c *Fixture) float64 { return float64(c.Clock.Now().UnixNano()) / 1e9 }
 
@@ -76,26 +87,16 @@ func readCollectMessages(c *Fixture) []string {
 	c.T.Helper()
 	c.Command("event-collect", "--once")
 	var out []string
-	for _, row := range c.ReadJSON(c.DataPath("events_journal.json")).(*Map).List("events") {
-		out = append(out, row.(*Map).Str("message"))
+	for _, e := range readJSONFile[Journal](c.T, c.DataPath("events_journal.json")).Events {
+		out = append(out, e.Message)
 	}
 	return out
 }
 
-func readTake(c *Fixture, args ...string) []any {
+// readWaitJSON runs events --wait --json with a timeout and decodes the batch.
+func readWaitJSON(c *Fixture, timeout time.Duration) []Event {
 	c.T.Helper()
-	r := c.Run(Opts{Check: true, Timeout: 5 * time.Second}, append([]string{"events", "--wait", "--json"}, args...)...)
-	return Must(r.Stdout).([]any)
-}
-
-// readLockHeld reports whether another process holds DATA/locks/NAME.
-func readLockHeld(c *Fixture, name string) bool {
-	path := c.DataPath("locks", name)
-	if !Exists(path) {
-		return false
-	}
-	err := Try(func() { LockPath(path, false)() }, "BlockingIOError")
-	return err != nil
+	return decodeJSON[[]Event](c.T, c.Run(Opts{Check: true, Timeout: timeout}, "events", "--wait", "--json").Stdout)
 }
 
 func TestEventCutoverKeepsLegacySeenAndKnownChecksAndRetriesFailedOutput(t *testing.T) {
@@ -135,8 +136,12 @@ func TestEventCutoverKeepsLegacySeenAndKnownChecksAndRetriesFailedOutput(t *test
 		strings.Contains(result.Stdout, "'already seen'") {
 		t.Fatal(result.Stdout)
 	}
-	AssertEqualJSON(t, c.ReadJSON(seen), Must(`["main:sha:already seen"]`))
-	AssertEqualJSON(t, c.ReadJSON(known), Must(`["known check"]`))
+	if got := readJSONFile[[]string](t, seen); !slices.Equal(got, []string{"main:sha:already seen"}) {
+		t.Fatal(got)
+	}
+	if got := readJSONFile[[]string](t, known); !slices.Equal(got, []string{"known check"}) {
+		t.Fatal(got)
+	}
 }
 
 func TestSupervisorIdleWaiterAndDashboardAlertOnceUntilHeartbeat(t *testing.T) {
@@ -172,11 +177,11 @@ process_probe = "printf 'load\\n'"
 	readAgeSupervisorHeartbeat(c, 2)
 	c.Command("hosts")
 	c.Command("event-collect", "--once")
-	alerts := Must(c.Run(Opts{Check: true, Timeout: 10 * time.Second}, "events", "--wait", "--json").Stdout).([]any)
+	alerts := readWaitJSON(c, 10*time.Second)
 	if len(alerts) != 1 {
-		t.Fatal(JSONCompact(alerts))
+		t.Fatal(alerts)
 	}
-	message := alerts[0].(*Map).Str("message")
+	message := alerts[0].Message
 	for _, want := range []string{"SUPERVISOR-IDLE:", "Worker", "#42"} {
 		if !strings.Contains(message, want) {
 			t.Fatalf("%q lacks %q", message, want)
@@ -192,9 +197,9 @@ process_probe = "printf 'load\\n'"
 	// Reading the alert isn't a heartbeat; intervening batches have no repeat.
 	c.Command("ask", "--machine", "worker", "another event")
 	c.Command("event-collect", "--once")
-	other := Must(c.Run(Opts{Check: true, Timeout: 10 * time.Second}, "events", "--wait", "--json").Stdout).([]any)
-	if len(other) != 1 || !strings.Contains(other[0].(*Map).Str("message"), "another event") {
-		t.Fatal(JSONCompact(other))
+	other := readWaitJSON(c, 10*time.Second)
+	if len(other) != 1 || !strings.Contains(other[0].Message, "another event") {
+		t.Fatal(other)
 	}
 }
 
@@ -217,17 +222,25 @@ func idleGh(issues, login string) Handler {
 	}
 }
 
-func readSaveIdleState(c *Fixture, state *Map) {
-	Save(c.DataPath("state.json"), state)
+func readSaveIdleState(c *Fixture, s *state.State) {
+	c.T.Helper()
+	if err := state.Save(c.DataPath("state.json"), s); err != nil {
+		c.T.Fatal(err)
+	}
+}
+
+// readReachableWorkerState is a state.json observing a reachable worker now.
+func readReachableWorkerState(c *Fixture) *state.State {
+	return &state.State{HostsObservedAt: ptr(fixtureUnixNow(c)), Hosts: map[string]*state.Host{"worker": {Reachable: true}}}
 }
 
 func TestSupervisorIdleRequiresThresholdReachableCapacityAndEligibleIssue(t *testing.T) {
 	c := NewFixture(t)
 	readIdleProject(c, nil)
 	c.Command("agent", "supervisor", "heartbeat")
-	worker := NewMap("reachable", true)
-	state := NewMap("hosts_observed_at", fixtureUnixNow(c), "hosts", NewMap("worker", worker))
-	readSaveIdleState(c, state)
+	s := readReachableWorkerState(c)
+	worker := s.Hosts["worker"]
+	readSaveIdleState(c, s)
 	c.Handle("gh", idleGh(`[{"number":42,"state":"OPEN","labels":[]}]`, ""))
 	expectNone := func() {
 		t.Helper()
@@ -238,15 +251,15 @@ func TestSupervisorIdleRequiresThresholdReachableCapacityAndEligibleIssue(t *tes
 	readAgeSupervisorHeartbeat(c, 29)
 	expectNone()
 	readAgeSupervisorHeartbeat(c, 30)
-	worker.Set("leases", []any{NewMap("state", "held")})
-	readSaveIdleState(c, state)
+	worker.Leases = []state.Lease{{State: "held"}}
+	readSaveIdleState(c, s)
 	expectNone()
-	worker.Set("leases", []any{})
-	worker.Set("reachable", false)
-	readSaveIdleState(c, state)
+	worker.Leases = []state.Lease{}
+	worker.Reachable = false
+	readSaveIdleState(c, s)
 	expectNone()
-	worker.Set("reachable", true)
-	readSaveIdleState(c, state)
+	worker.Reachable = true
+	readSaveIdleState(c, s)
 	c.Handle("gh", idleGh(`[{"number":1,"state":"OPEN","labels":[{"name":"check-later"}]},
     {"number":2,"state":"OPEN","labels":[{"name":"research-done"}]},
     {"number":3,"state":"OPEN","labels":[{"name":"hands-off"}]},
@@ -274,7 +287,7 @@ func TestSupervisorIdleSkipsForeignAndUnknownCreatorOnlyIssues(t *testing.T) {
 	readIdleProject(c, nil)
 	c.Command("agent", "supervisor", "heartbeat")
 	readAgeSupervisorHeartbeat(c, 30)
-	readSaveIdleState(c, NewMap("hosts_observed_at", fixtureUnixNow(c), "hosts", NewMap("worker", NewMap("reachable", true))))
+	readSaveIdleState(c, readReachableWorkerState(c))
 
 	// Foreign author, missing author, and parked own-author issues are all skipped,
 	// and `gh api user --jq .login` is queried only once per process.
@@ -330,7 +343,7 @@ func TestSupervisorIdleRespectsConfiguredCreatorOnlyLabel(t *testing.T) {
 	c.AppendConfig("\n[labels]\ncreator_only = \"author-only\"\n")
 	c.Command("agent", "supervisor", "heartbeat")
 	readAgeSupervisorHeartbeat(c, 30)
-	readSaveIdleState(c, NewMap("hosts_observed_at", fixtureUnixNow(c), "hosts", NewMap("worker", NewMap("reachable", true))))
+	readSaveIdleState(c, readReachableWorkerState(c))
 
 	c.Handle("gh", idleGh(`[{"number":21,"state":"OPEN","labels":[{"name":"author-only"}],"author":{"login":"other"}}]`, "me"))
 	if got := readCollectMessages(c); len(got) != 0 {
@@ -363,11 +376,11 @@ func TestOwnerResumeRecordsLongGapWithoutReadingChat(t *testing.T) {
 	readAgeSupervisorHeartbeat(c, 31)
 	c.Command("agent", "--owner-resume", "supervisor", "heartbeat")
 	c.Command("agent", "--owner-resume", "supervisor", "heartbeat")
-	incidents := Must(c.Run(Opts{Check: true, Timeout: 5 * time.Second}, "events", "--wait", "--json").Stdout).([]any)
+	incidents := readWaitJSON(c, 5*time.Second)
 	if len(incidents) != 1 {
-		t.Fatal(JSONCompact(incidents))
+		t.Fatal(incidents)
 	}
-	message := incidents[0].(*Map).Str("message")
+	message := incidents[0].Message
 	if !strings.Contains(message, "OWNER-RESUME:") || !strings.Contains(message, "31 min") {
 		t.Fatal(message)
 	}
@@ -388,7 +401,7 @@ func TestEventWaitCollectsIfTheServiceWatcherIsMissing(t *testing.T) {
 	if !strings.Contains(result.Stderr, "no collector is running") {
 		t.Fatal(result.Stderr)
 	}
-	if !strings.Contains(Idx(Must(result.Stdout), 0, "message").(string), "handoff without a watcher") {
+	if batch := decodeJSON[[]Event](t, result.Stdout); len(batch) == 0 || !strings.Contains(batch[0].Message, "handoff without a watcher") {
 		t.Fatal(result.Stdout)
 	}
 }
@@ -441,7 +454,7 @@ func TestIdleEventUsesContinuousReachableObservations(t *testing.T) {
 
 func TestIdleEventRearmsOnlyAfterWorkAndSharesDashboardMarker(t *testing.T) {
 	c := NewFixture(t)
-	project := readIdleProject(c, readIntPtr(1))
+	project := readIdleProject(c, ptr(1))
 	os.MkdirAll(c.Data, 0o755)
 	path := c.DataPath("state.json")
 	c.Handle("gh", Reply("", 0))
@@ -507,10 +520,4 @@ func parseHost(t *testing.T, text string) *state.Host {
 		t.Fatal(err)
 	}
 	return h
-}
-
-// mapState decodes state.json written as a *Map.
-func mapState(t *testing.T, m *Map) *state.State {
-	t.Helper()
-	return parseState(t, JSONCompact(m))
 }

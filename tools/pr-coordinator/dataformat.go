@@ -13,13 +13,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
-	"runtime"
 	"sort"
+	"strconv"
 	"strings"
+
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
 
 // dataFormatVersion is the current data format.
@@ -73,7 +76,7 @@ func readDataFormat(data string) (version int, hasData bool, err error) {
 
 func writeDataFormat(data string, version int) error {
 	raw, _ := json.Marshal(map[string]int{"version": version})
-	return writeFileAtomic(filepath.Join(data, formatFile), append(raw, '\n'))
+	return state.WriteFileAtomic(filepath.Join(data, formatFile), append(raw, '\n'))
 }
 
 // checkDataFormat stamps a new data directory with the current version and
@@ -254,11 +257,7 @@ func rewriteJSONFile(path string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	v, err := JSONLoads(raw)
-	if err != nil {
-		return false, fmt.Errorf("%s: %w", path, err)
-	}
-	out, err := marshal(v)
+	out, err := reencodeJSON(raw)
 	if err != nil {
 		return false, fmt.Errorf("%s: %w", path, err)
 	}
@@ -281,11 +280,7 @@ func rewriteJSONLines(path string) (bool, error) {
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
-		v, err := JSONLoads([]byte(line))
-		if err != nil {
-			return false, fmt.Errorf("%s:%d: %w", path, i+1, err)
-		}
-		out, err := marshal(v)
+		out, err := reencodeJSON([]byte(line))
 		if err != nil {
 			return false, fmt.Errorf("%s:%d: %w", path, i+1, err)
 		}
@@ -299,38 +294,72 @@ func replaceIfChanged(path string, old, data []byte) (bool, error) {
 	if bytes.Equal(old, data) {
 		return false, nil
 	}
-	return true, writeFileAtomic(path, data)
+	return true, state.WriteFileAtomic(path, data)
 }
 
-// writeFileAtomic replaces path through a synced temporary file in the same
-// directory, keeping its permissions; readers see the old or the new file.
-func writeFileAtomic(path string, data []byte) error {
-	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
+// reencodeJSON re-encodes one JSON value compactly as encoding/json
+// writes it, keeping the order of object keys: strings without HTML
+// escaping, and numbers with a fraction or exponent as a float64.
+func reencodeJSON(raw []byte) ([]byte, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var b bytes.Buffer
+	if err := reencodeValue(dec, &b); err != nil {
+		return nil, err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, errors.New("invalid JSON: extra data after the value")
+	}
+	return b.Bytes(), nil
+}
+
+func reencodeValue(dec *json.Decoder, b *bytes.Buffer) error {
+	tok, err := dec.Token()
 	if err != nil {
 		return err
 	}
-	tmp := f.Name()
-	defer os.Remove(tmp)
-	mode := os.FileMode(0o644)
-	if fi, err := os.Stat(path); err == nil {
-		mode = fi.Mode().Perm()
+	switch t := tok.(type) {
+	case json.Delim:
+		b.WriteByte(byte(t))
+		for first := true; dec.More(); first = false {
+			if !first {
+				b.WriteByte(',')
+			}
+			if t == '{' {
+				if err := reencodeValue(dec, b); err != nil { // the key
+					return err
+				}
+				b.WriteByte(':')
+			}
+			if err := reencodeValue(dec, b); err != nil {
+				return err
+			}
+		}
+		end, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		b.WriteByte(byte(end.(json.Delim)))
+		return nil
+	case json.Number:
+		if !strings.ContainsAny(string(t), ".eE") {
+			if n, err := t.Int64(); err == nil {
+				b.WriteString(strconv.FormatInt(n, 10))
+				return nil
+			}
+		}
+		f, err := t.Float64()
+		if err != nil {
+			return err
+		}
+		tok = f
 	}
-	if err := f.Chmod(mode); err != nil && runtime.GOOS != "windows" {
-		f.Close()
+	out, err := state.Marshal(tok)
+	if err != nil {
 		return err
 	}
-	if _, err := f.Write(data); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	b.Write(out)
+	return nil
 }
 
 // migrateDataMain is the migrate-data command.
@@ -342,9 +371,13 @@ func migrateDataMain(args []string) int {
 		}
 		return cl.Fail(err)
 	}
-	release := Locked("migrate.lock", false, "")
+	release, err := lockFile(filepath.Join(P.Data, "locks", "migrate.lock"), false)
+	if err != nil {
+		fmt.Fprintf(app.Stderr, "pr-coord migrate-data: %v\n", err)
+		return 1
+	}
 	defer release()
-	err := migrateData(P.Data, func(line string) { fmt.Fprintln(app.Stdout, line) })
+	err = migrateData(P.Data, func(line string) { fmt.Fprintln(app.Stdout, line) })
 	if err != nil {
 		fmt.Fprintf(app.Stderr, "pr-coord migrate-data: %v\n", err)
 		return 1

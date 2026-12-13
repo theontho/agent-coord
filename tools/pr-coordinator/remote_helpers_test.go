@@ -13,32 +13,34 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
 
 // ---- gh ----
 
 // certDraftOpts are fake_draft's keyword arguments.
 type certDraftOpts struct {
-	Statuses    []any
-	ReviewHead  string
-	Pending     bool
-	Unresolved  bool
-	Base        string // default "base"
-	ReviewAfter *int
-	Previous    *Map
-	PRFields    *Map
+	Base       string // default "base"
+	ReviewHead string // the head Copilot reviewed (default: the PR head)
+	Pending    bool   // a Copilot review request is pending
+	Unresolved bool   // a review thread is unresolved
 }
 
-// certDraft is a fake gh serving one PR (#7). Its draft state lives in
-// ROOT/ready and other side effects in files next to it.
+// certDraft is a fake gh serving one PR (#7) on branch "feature". Its
+// draft state lives in ROOT/ready and other side effects in files next to
+// it.
 type certDraft struct {
 	mu                              sync.Mutex
 	state, notes, requests, queries string
-	review, previous                *Map
-	head, base, reviewHead, branch  string
-	after                           *int
-	statuses                        []any
+	head, base, reviewHead          string
+	// threads and requested are the GraphQL reviewThreads and
+	// reviewRequests nodes.
+	threads, requested string
 }
+
+// certDraftBranch is the fake PR's head branch.
+const certDraftBranch = "feature"
 
 // certFakeDraft installs a fake gh serving one PR and returns its
 // ready-state path.
@@ -53,50 +55,21 @@ func certNewDraft(c *Fixture, head string, o certDraftOpts) *certDraft {
 	if base == "" {
 		base = "base"
 	}
-	threads := []any{}
-	if o.Unresolved {
-		threads = []any{NewMap("isResolved", false)}
-	}
-	requested := []any{}
-	if o.Pending {
-		requested = []any{NewMap("requestedReviewer", NewMap("login", "copilot-pull-request-reviewer[bot]"))}
-	}
-	review := NewMap(
-		"state", "OPEN",
-		"baseRefName", "trunk",
-		"headRefName", "feature",
-		"headRefOid", head,
-		"isCrossRepository", false,
-		"author", NewMap("login", "owner"),
-		"labels", NewMap("nodes", []any{}, "pageInfo", NewMap("hasNextPage", false)),
-		"reviewThreads", NewMap("nodes", threads, "pageInfo", NewMap("hasNextPage", false)),
-		"reviewRequests", NewMap("nodes", requested, "pageInfo", NewMap("hasNextPage", false)),
-		"reviewDecision", nil,
-		"mergeQueueEntry", nil,
-		"autoMergeRequest", nil,
-		"mergeable", "MERGEABLE",
-		"mergeStateStatus", "CLEAN",
-	)
-	if o.PRFields != nil {
-		review.Update(o.PRFields)
-	}
-	previous := o.Previous
-	if previous == nil {
-		previous = NewMap()
-	}
 	reviewHead := o.ReviewHead
 	if reviewHead == "" {
 		reviewHead = head
 	}
-	statuses := o.Statuses
-	if statuses == nil {
-		statuses = []any{}
+	threads, requested := `[]`, `[]`
+	if o.Unresolved {
+		threads = `[{"isResolved": false}]`
+	}
+	if o.Pending {
+		requested = `[{"requestedReviewer": {"login": "copilot-pull-request-reviewer[bot]"}}]`
 	}
 	return &certDraft{
 		state: filepath.Join(c.Root, "ready"), notes: filepath.Join(c.Root, "ready-notes"),
 		requests: filepath.Join(c.Root, "review-requests"), queries: filepath.Join(c.Root, "review-queries"),
-		review: review, previous: previous, head: head, base: base, reviewHead: reviewHead,
-		branch: review.Str("headRefName"), after: o.ReviewAfter, statuses: statuses,
+		head: head, base: base, reviewHead: reviewHead, threads: threads, requested: requested,
 	}
 }
 
@@ -105,8 +78,19 @@ func (d *certDraft) SetHead(head string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.head, d.reviewHead = head, head
-	d.review.Set("headRefOid", head)
 }
+
+// certDraftReview is the GraphQL pull request row: an open, mergeable PR
+// from trunk's "feature" branch without labels (arguments: head, review
+// thread nodes, review request nodes, draft).
+const certDraftReview = `{"data": {"repository": {"pullRequest": {
+	"state": "OPEN", "baseRefName": "trunk", "headRefName": "feature", "headRefOid": %q,
+	"isCrossRepository": false, "author": {"login": "owner"},
+	"labels": {"nodes": [], "pageInfo": {"hasNextPage": false}},
+	"reviewThreads": {"nodes": %s, "pageInfo": {"hasNextPage": false}},
+	"reviewRequests": {"nodes": %s, "pageInfo": {"hasNextPage": false}},
+	"reviewDecision": null, "mergeQueueEntry": null, "autoMergeRequest": null,
+	"mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "isDraft": %t}}}}`
 
 func (d *certDraft) handle(inv *Invocation) int {
 	d.mu.Lock()
@@ -116,21 +100,16 @@ func (d *certDraft) handle(inv *Invocation) int {
 	if len(args) > 1 {
 		second = args[1]
 	}
-	out := func(v any) { inv.Printf("%s\n", JSONCompact(v)) }
 	switch {
 	case inv.Prefix("api", "user"):
-		out(NewMap("login", "owner"))
+		inv.Printf("{\"login\": \"owner\"}\n")
 	case inv.Prefix("api", "graphql"):
-		row := d.review.Copy()
-		row.Set("isDraft", !Exists(d.state))
-		if len(args) > 3 && strings.Contains(args[3], "pullRequest(number:8)") {
-			row.Update(d.previous)
-		}
-		out(NewMap("data", NewMap("repository", NewMap("pullRequest", row))))
+		inv.Printf(certDraftReview+"\n", d.head, d.threads, d.requested, !Exists(d.state))
 	case strings.Contains(args[len(args)-1], "stacks?pull_request="):
 		inv.Printf("HTTP/2 200 OK\n\n[]\n")
 	case inv.Prefix("pr", "view"):
-		out(NewMap("number", 7, "headRefName", d.branch, "headRefOid", d.head, "baseRefOid", d.base, "isCrossRepository", false))
+		inv.Printf(`{"number": 7, "headRefName": %q, "headRefOid": %q, "baseRefOid": %q, "isCrossRepository": false}`+"\n",
+			certDraftBranch, d.head, d.base)
 	case inv.Prefix("pr", "ready"):
 		if inv.Has("--undo") {
 			os.Remove(d.state)
@@ -142,7 +121,7 @@ func (d *certDraft) handle(inv *Invocation) int {
 		if Exists(filepath.Join(filepath.Dir(d.state), "required-checks-passed")) {
 			bucket = "pass"
 		}
-		out([]any{NewMap("name", "required", "bucket", bucket)})
+		inv.Printf(`[{"name": "required", "bucket": %q}]`+"\n", bucket)
 		if bucket != "pass" {
 			return 1
 		}
@@ -161,18 +140,12 @@ func (d *certDraft) handle(inv *Invocation) int {
 			count = n + 1
 		}
 		os.WriteFile(d.queries, []byte(strconv.Itoa(count)), 0o644)
-		page := []any{}
-		if d.after == nil || count >= *d.after {
-			page = []any{NewMap("commit_id", d.reviewHead, "state", "COMMENTED",
-				"user", NewMap("login", "copilot-pull-request-reviewer[bot]", "type", "Bot"))}
-		}
-		out([]any{page})
+		inv.Printf(`[[{"commit_id": %q, "state": "COMMENTED", "user": {"login": "copilot-pull-request-reviewer[bot]", "type": "Bot"}}]]`+"\n", d.reviewHead)
 	case strings.HasSuffix(second, "/statuses"):
-		out([]any{d.statuses})
+		inv.Printf("[[]]\n")
 	case strings.Contains(second, "/actions/workflows/"):
-		out(NewMap("workflow_runs", []any{NewMap("head_sha", d.head, "head_branch", d.branch,
-			"head_repository", NewMap("full_name", "example/gadgets"), "pull_requests", []any{},
-			"display_title", "PR area / ready_for_review / ready")}))
+		inv.Printf(`{"workflow_runs": [{"head_sha": %q, "head_branch": %q, "head_repository": {"full_name": "example/gadgets"}, "pull_requests": [], "display_title": "PR area / ready_for_review / ready"}]}`+"\n",
+			d.head, certDraftBranch)
 	default:
 		inv.Errorf("unexpected fake gh invocation: %v\n", args)
 		return 1
@@ -190,7 +163,7 @@ func certFakeAgentCoord(c *Fixture) { c.Handle("agent-coord", Reply("{}\n", 0)) 
 // understood, everything else runs through the fixture's programs.
 func certFakeSSH(c *Fixture) {
 	c.Handle("ssh", func(inv *Invocation) int {
-		argv := ShlexSplit(inv.Args[len(inv.Args)-1])
+		argv := shellWords(inv)
 		if len(argv) == 0 {
 			return 0
 		}
@@ -265,9 +238,10 @@ func certPrepareFails(t *testing.T, c *Fixture, head, text string) {
 	}
 }
 
-// certPlan reads the saved certification plan.
-func certPlan(c *Fixture, head, base string) any {
-	return c.ReadJSON(c.DataPath("cert-plans", "7-"+head+"-"+base+".json"))
+// certPlan reads the saved certification plan as written (decoded
+// free-form, so assertions see exactly the keys the file holds).
+func certPlan(c *Fixture, head, base string) map[string]any {
+	return readJSONFile[map[string]any](c.T, c.DataPath("cert-plans", "7-"+head+"-"+base+".json"))
 }
 
 // certHoldLock takes a pr-coord lock file from the test (an flock on its
@@ -277,17 +251,12 @@ func certHoldLock(t *testing.T, c *Fixture, name string) func() {
 	if err := os.MkdirAll(locks, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	return LockPath(filepath.Join(locks, name), false)
+	return holdLock(t, filepath.Join(locks, name), false)
 }
 
 // certLockFree reports whether a pr-coord lock is free right now.
 func certLockFree(c *Fixture, name string) bool {
-	var release func()
-	if Try(func() { release = LockPath(c.DataPath("locks", name), false) }, "OSError") != nil {
-		return false
-	}
-	release()
-	return true
+	return !lockHeld(c.T, c.DataPath("locks", name))
 }
 
 // ---- scripted git ----
@@ -559,6 +528,13 @@ func (g *certGit) handle(inv *Invocation) int {
 
 // ---- routed certification ----
 
+// certRouterReply is the ready router's output.
+type certRouterReply struct {
+	Layers []string `json:"layers"`
+	Base   string   `json:"base"`
+	Head   string   `json:"head"`
+}
+
 // certRoutedConfig is the routed-checkout scenario's configuration and
 // fakes (ProjectCLI.routed_checkout): a router requiring the generic
 // layer, an environment selector, checkout hooks that link shared inputs
@@ -569,7 +545,7 @@ func certRoutedConfig(c *Fixture, head, base string, remote, prepareFails bool, 
 	c.WriteFile(filepath.Join(shared, "wheel"), "cached wheel")
 	evidence := filepath.Join(c.Root, "evidence")
 	c.Handle("router", func(inv *Invocation) int {
-		inv.Printf("%s\n", JSONCompact(NewMap("layers", []any{"generic"}, "base", inv.Args[1], "head", inv.Args[2])))
+		inv.Printf("%s\n", mustJSON(c.T, certRouterReply{[]string{"generic"}, inv.Args[1], inv.Args[2]}))
 		return 0
 	})
 	c.Handle("selector", func(inv *Invocation) int {
@@ -626,7 +602,7 @@ func certRoutedConfig(c *Fixture, head, base string, remote, prepareFails bool, 
 	if prepareFails {
 		outcome = "fail"
 	}
-	prepare := []any{"checkout-hooks", "prepare", worktree, shared, outcome, "{envs}"}
+	prepare := []string{"checkout-hooks", "prepare", worktree, shared, outcome, "{envs}"}
 	checkout := filepath.Join(c.Root, "wt-cert7")
 	kind := "local"
 	if remote {
@@ -637,24 +613,24 @@ func certRoutedConfig(c *Fixture, head, base string, remote, prepareFails bool, 
 	if certHostWait != nil {
 		waitLine = "cert_host_wait = " + strconv.Itoa(*certHostWait) + "\n"
 	}
-	checkoutPrepare := any(prepare)
+	checkoutPrepare := prepare
 	if remote {
-		checkoutPrepare = []any{"use-host-hook"}
+		checkoutPrepare = []string{"use-host-hook"}
 	}
 	config := "\n[certification]\n" + waitLine +
 		"ready_router = [\"router\", \"{base}\", \"{head}\"]\n" +
 		"environments = [\"selector\", \"{base}\", \"{sha}\", \"{layer}\"]\n" +
 		"controller_prepare = [\"must-not-install\"]\n" +
 		kind + "_prepare = [\"must-not-install\"]\n" +
-		kind + "_checkout_prepare = " + JSONCompact(checkoutPrepare) + "\n" +
-		kind + "_cleanup = " + JSONCompact([]any{"checkout-hooks", "cleanup", worktree}) + "\n" +
-		kind + "_command = " + JSONCompact([]any{"checkout-hooks", "certify", worktree, evidence}) + "\n" +
+		kind + "_checkout_prepare = " + mustJSON(c.T, checkoutPrepare) + "\n" +
+		kind + "_cleanup = " + mustJSON(c.T, []string{"checkout-hooks", "cleanup", worktree}) + "\n" +
+		kind + "_command = " + mustJSON(c.T, []string{"checkout-hooks", "certify", worktree, evidence}) + "\n" +
 		"[certification.slots]\ngeneric = [\"native\"]\n[hosts.native]\n"
 	if remote {
 		config += "\nssh = \"fixture-worker\"\n" +
 			"checkout = " + jsonQuote(filepath.Join(c.Root, "worker")) + "\n" +
 			"cert_prepare = [\"must-not-install\"]\n" +
-			"cert_checkout_prepare = " + JSONCompact(prepare) + "\n"
+			"cert_checkout_prepare = " + mustJSON(c.T, prepare) + "\n"
 		if busy != "" {
 			config += "cert_admission = [\"admission\"]\n"
 			c.Handle("admission", func(inv *Invocation) int {
@@ -688,11 +664,11 @@ func certRoutedVerify(t *testing.T, c *Fixture, head, checkout string, prepareFa
 			return
 		}
 	}
-	certs := IdxList(c.ReadJSON(c.DataPath("state.json")), "certs")
+	certs := readJSONFile[state.State](t, c.DataPath("state.json")).Certs
 	if len(certs) != 1 {
-		t.Fatalf("certs: %s", JSONCompact(certs))
+		t.Fatalf("certs: %s", mustJSON(t, certs))
 	}
-	status := IdxStr(certs[0], "status")
+	status := certs[0].Status
 	switch {
 	case busy != "":
 		if status != "skipped" {
@@ -746,7 +722,7 @@ func certSetupRoutedCert(c *Fixture, layers []string, extraCert, extraHosts stri
 		layers = []string{"generic"}
 	}
 	c.Handle("router", func(inv *Invocation) int {
-		inv.Printf("%s\n", JSONCompact(NewMap("layers", ToAny(layers), "base", inv.Args[1], "head", inv.Args[2])))
+		inv.Printf("%s\n", mustJSON(c.T, certRouterReply{layers, inv.Args[1], inv.Args[2]}))
 		return 0
 	})
 	c.Handle("certify", func(inv *Invocation) int {

@@ -4,14 +4,17 @@ package main
 // values derived from it at startup.
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/config"
 )
@@ -38,15 +41,15 @@ type Project struct {
 	generatedFull *regexp.Regexp
 }
 
-// P is the selected project.
-var P = mustProject(NewProject("default", ProjectOpts{}))
-
-func mustProject(p *Project, err error) *Project {
+// P is the selected project: runMain replaces the default project's
+// built-in configuration with the selected one.
+var P = func() *Project {
+	p, err := NewProject("default", ProjectOpts{})
 	if err != nil {
-		panic(err)
+		return &Project{Name: "default", Cfg: config.Default()}
 	}
 	return p
-}
+}()
 
 // ProjectOpts select the configuration and data directory.
 type ProjectOpts struct {
@@ -189,16 +192,6 @@ func (p *Project) HostSpec(key string) *config.Host {
 	return config.DefaultHost(key)
 }
 
-// mustHost returns the configured host and panics with a KeyError for an
-// unknown one (for callers that still report failures by panicking).
-func (p *Project) mustHost(key string) *config.Host {
-	h, ok := p.Cfg.Host(key)
-	if !ok {
-		panic(KeyError(key))
-	}
-	return h
-}
-
 // HostKeys lists the configured hosts in file order.
 func (p *Project) HostKeys() []string { return p.Cfg.HostKeys() }
 
@@ -207,11 +200,9 @@ func (p *Project) BaseRef() string { return p.Remote + "/" + p.Base }
 
 // Expand substitutes {name} placeholders in a configured command with
 // project values and values.
-func (p *Project) Expand(cmd config.Command, values map[string]any) []string {
+func (p *Project) Expand(cmd config.Command, values map[string]string) []string {
 	vars := p.vars()
-	for k, v := range values {
-		vars[k] = Str(v)
-	}
+	maps.Copy(vars, values)
 	return cmd.Expand(vars)
 }
 
@@ -244,7 +235,7 @@ func (p *Project) Worktree(pr int, kind string) string {
 
 // SSH returns the ssh argv prefix for a host, or nil for a local host.
 func (p *Project) SSH(key string) []string {
-	host := p.mustHost(key)
+	host := p.HostSpec(key)
 	if host.SSH == "" {
 		return nil
 	}
@@ -257,22 +248,16 @@ func (p *Project) Reachable(key string) bool {
 	if argv == nil {
 		return true
 	}
-	var code int
-	err := Try(func() {
-		code = Run(append(argv, "exit 0"), RunOpts{DevNull: true, Discard: true, Timeout: 30}).Code
-	}, "OSError", "TimeoutExpired")
-	return err == nil && code == 0
+	r, err := runCapture(context.Background(), append(argv, "exit 0"), 30*time.Second)
+	return err == nil && r.Code == 0
 }
 
 // Prepare creates the data and locks directories.
-func (p *Project) Prepare() {
-	Check(os.MkdirAll(p.Data, 0o700))
-	if err := os.Mkdir(filepath.Join(p.Data, "locks"), 0o700); err != nil && !os.IsExist(err) {
-		Check(err)
-	}
+func (p *Project) Prepare() error {
+	return os.MkdirAll(filepath.Join(p.Data, "locks"), 0o700)
 }
 
 // GraphQL wraps a selection in the repository query.
 func (p *Project) GraphQL(selection string) string {
-	return "{repository(owner:" + JSONCompact(p.RepoOwner) + ",name:" + JSONCompact(p.RepoName) + "){" + selection + "}}"
+	return "{repository(owner:" + strconv.Quote(p.RepoOwner) + ",name:" + strconv.Quote(p.RepoName) + "){" + selection + "}}"
 }

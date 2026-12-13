@@ -84,7 +84,7 @@ func (id *ID) UnmarshalJSON(b []byte) error {
 // LoadQuestions reads a question queue; a missing file is an empty queue.
 func LoadQuestions(path string) ([]Question, error) {
 	var qs []Question
-	if err := readJSON(path, &qs); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if err := ReadJSON(path, &qs); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
 	}
 	if qs == nil {
@@ -94,4 +94,4 @@ func LoadQuestions(path string) ([]Question, error) {
 }
 
 // SaveQuestions writes a question queue atomically.
-func SaveQuestions(path string, qs []Question) error { return writeJSON(path, nonNil(qs)) }
+func SaveQuestions(path string, qs []Question) error { return WriteJSON(path, nonNil(qs)) }

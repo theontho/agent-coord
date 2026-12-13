@@ -71,9 +71,9 @@ func lifecycleFlowTimes(values []int) lcTimes {
 func lfInPriority(phase string) bool { return slices.Contains(lifecycleModelPriority, phase) }
 
 // lifecycleFlowReadySignals returns the sorted ready markers and the first
-// qualifying ready time (lmNone when there is none).
-func lifecycleFlowReadySignals(pr *lcSeries, raw *ghPR, end int) ([]int, int) {
-	opened := lmOr(lcStamp(raw.CreatedAt), pr.First)
+// qualifying ready time (nil when there is none).
+func lifecycleFlowReadySignals(pr *lcSeries, raw *ghPR, end int) ([]int, *int) {
+	opened := timeOr(lcTime(raw.CreatedAt), pr.First)
 	type ordered struct {
 		at, i int
 		e     *ghEvent
@@ -81,7 +81,7 @@ func lifecycleFlowReadySignals(pr *lcSeries, raw *ghPR, end int) ([]int, int) {
 	var list []ordered
 	for i := range raw.Events {
 		e := &raw.Events[i]
-		if at := lcStamp(e.CreatedAt); at != lmNone && opened <= at && at <= end {
+		if at, ok := lcInstant(e.CreatedAt); ok && opened <= at && at <= end {
 			list = append(list, ordered{at, i, e})
 		}
 	}
@@ -107,19 +107,18 @@ func lifecycleFlowReadySignals(pr *lcSeries, raw *ghPR, end int) ([]int, int) {
 		(len(transitions) == 0 && raw.IsDraft != nil && !*raw.IsDraft) {
 		ready = append([]int{opened}, ready...)
 	}
-	best := lmNone
+	var best *int
 	for _, at := range ready {
-		if best == lmNone || at < best {
-			best = at
+		if best == nil || at < *best {
+			best = ptr(at)
 		}
 	}
 	for _, o := range list {
 		if o.e.Typename != "PullRequestReview" || o.e.State != "APPROVED" {
 			continue
 		}
-		at := lcStamp(o.e.SubmittedAt)
-		if at != lmNone && opened <= at && at <= end && (best == lmNone || at < best) {
-			best = at
+		if at, ok := lcInstant(o.e.SubmittedAt); ok && opened <= at && at <= end && (best == nil || at < *best) {
+			best = ptr(at)
 		}
 	}
 	markers := slices.Compact(slices.Sorted(slices.Values(ready)))
@@ -155,10 +154,8 @@ func lifecycleFlowStrip(pr *lcSeries, end int, ready []int) []lcInterval {
 			changes[b] = append(changes[b], change{index, false})
 		}
 	}
-	firstReady := lmNone
 	if len(ready) > 0 {
-		firstReady = ready[0]
-		touch(firstReady)
+		touch(ready[0])
 	}
 	touch(end)
 	ats := make([]int, 0, len(changes))
@@ -181,7 +178,7 @@ func lifecycleFlowStrip(pr *lcSeries, end int, ready []int) []lcInterval {
 			}
 			if phase == "" {
 				// After readiness, silence is not evidence that development resumed.
-				if firstReady == lmNone || previous < firstReady {
+				if len(ready) == 0 || previous < ready[0] {
 					phase = "dev"
 				} else {
 					phase = "unrecorded"
@@ -227,25 +224,28 @@ func lifecycleFlowRework(pr *lcSeries, raw *ghPR, runs []ghRun, end int) map[str
 	for _, e := range raw.Events {
 		if e.Typename == "PullRequestReview" && strings.Contains(strings.ToLower(e.Author.login()), "copilot") {
 			if oid := e.Commit.oid(); oid != "" {
-				if submitted := lcStamp(e.SubmittedAt); submitted != lmNone {
+				if submitted, ok := lcInstant(e.SubmittedAt); ok {
 					reviews = append(reviews, lfRevision{submitted, oid})
 				}
 			}
 		}
 		var sha string
-		at := lmNone
+		var at int
+		var ok bool
 		if e.Typename == "HeadRefForcePushedEvent" {
-			sha, at = e.AfterCommit.oid(), lcStamp(e.CreatedAt)
+			sha = e.AfterCommit.oid()
+			at, ok = lcInstant(e.CreatedAt)
 		} else if e.Commit != nil {
-			sha, at = e.Commit.OID, lcStamp(e.Commit.PushedDate)
+			sha = e.Commit.OID
+			at, ok = lcInstant(e.Commit.PushedDate)
 		}
-		if sha != "" && at != lmNone {
+		if sha != "" && ok {
 			revisions = append(revisions, lfRevision{at, sha})
 		}
 	}
 	runShas := map[int]string{}
 	for _, run := range runs {
-		if at := lcStamp(run.CreatedAt); at != lmNone {
+		if at, ok := lcInstant(run.CreatedAt); ok {
 			revisions = append(revisions, lfRevision{at, run.HeadSHA})
 		}
 		runShas[run.ID] = run.HeadSHA
@@ -272,7 +272,7 @@ func lifecycleFlowRework(pr *lcSeries, raw *ghPR, runs []ghRun, end int) map[str
 			continue
 		}
 		start := seg.Start
-		segEnd := lmOr(lcVal(seg.End), end)
+		segEnd := timeOr(seg.End, end)
 		if seg.Phase == "hosted" && seg.Run != nil && start < segEnd {
 			if _, ok := runShas[*seg.Run]; ok {
 				key := *seg.Run
@@ -342,8 +342,8 @@ func lifecycleFlowOverview(snapshot *lcSnapshot, cache map[string]*lcRecord, his
 	var full, readyToMerge, actualPushes []int
 	for _, pr := range snapshot.PRs {
 		n := pr.Number
-		merged := lcVal(pr.Merged)
-		end := lmOr(merged, snapshot.Generated)
+		merged := timeSet(pr.Merged)
+		end := timeOr(pr.Merged, snapshot.Generated)
 		raw := &ghPR{}
 		lcCachedValue(cache, fmt.Sprintf("pr:%d", n), raw)
 		var runs []ghRun
@@ -351,7 +351,7 @@ func lifecycleFlowOverview(snapshot *lcSnapshot, cache map[string]*lcRecord, his
 		markers, ready := lifecycleFlowReadySignals(pr, raw, end)
 		intervals := lifecycleFlowStrip(pr, end, markers)
 		current := "dev"
-		if lmTruthy(merged) {
+		if merged {
 			current = "merged"
 		} else if len(intervals) > 0 {
 			current = intervals[len(intervals)-1].Stage
@@ -365,18 +365,18 @@ func lifecycleFlowOverview(snapshot *lcSnapshot, cache map[string]*lcRecord, his
 				}
 			}
 		}
-		if activePhase != "" && !lmTruthy(merged) {
+		if activePhase != "" && !merged {
 			current = activePhase
-		} else if raw.draft() && !lmTruthy(merged) {
+		} else if raw.draft() && !merged {
 			current = "dev"
-		} else if !lmTruthy(merged) && len(markers) > 0 && markers[len(markers)-1] == end {
+		} else if !merged && len(markers) > 0 && markers[len(markers)-1] == end {
 			current = "ready"
 		}
 		rows = append(rows, lcFlowRow{
 			Number: n, Title: pr.Title, URL: pr.URL, Current: current, Merged: pr.Merged,
 			First: pr.First, FirstSource: pr.FirstSource, End: end, Strip: intervals, Ready: markers,
 		})
-		if !lmTruthy(merged) {
+		if !merged {
 			continue
 		}
 		first := pr.First
@@ -385,8 +385,8 @@ func lifecycleFlowOverview(snapshot *lcSnapshot, cache map[string]*lcRecord, his
 		if pr.FirstSource == "GitHub push timestamp" {
 			actualPushes = append(actualPushes, elapsed)
 		}
-		if ready != lmNone {
-			readyToMerge = append(readyToMerge, end-ready)
+		if ready != nil {
+			readyToMerge = append(readyToMerge, end-*ready)
 		}
 		var order []string
 		durations := map[string][]lmRange{}
@@ -433,9 +433,9 @@ func lifecycleFlowOverview(snapshot *lcSnapshot, cache map[string]*lcRecord, his
 		conflict := false
 		seen := map[state.LogEntry]bool{}
 		for _, item := range history.Log {
-			at := lcStamp(item.At)
+			at, ok := lcInstant(item.At)
 			key := state.LogEntry{At: item.At, Text: item.Text}
-			if seen[key] || at == lmNone || !(first <= at && at <= end) {
+			if seen[key] || !ok || !(first <= at && at <= end) {
 				continue
 			}
 			seen[key] = true
@@ -458,7 +458,7 @@ func lifecycleFlowOverview(snapshot *lcSnapshot, cache map[string]*lcRecord, his
 	}
 	keyOf := func(row lcFlowRow) sortKey {
 		k := sortKey{merged: row.Merged != nil, number: -row.Number}
-		if lmTruthy(lcVal(row.Merged)) {
+		if timeSet(row.Merged) {
 			k.second = -*row.Merged
 		} else {
 			k.second = lmIndex(lifecycleFlowRowOrder, row.Current)

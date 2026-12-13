@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"slices"
 	"time"
+
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
 
 func init() { registerCommand("azure-budget", azureBudgetMain) }
@@ -154,7 +156,7 @@ func azureBudgetRefresh(ctx context.Context, project *Project, now time.Time) er
 	}
 	// The billing period end is inclusive.
 	remaining := roundTo(min(max(a.MonthlyCreditUSD-cost, 0), a.MonthlyCreditUSD), 2)
-	return saveJSON(azureBudgetPath(project), azureBudgetCache{
+	return state.WriteJSON(azureBudgetPath(project), azureBudgetCache{
 		Subscription: subscription, MonthlyCreditUSD: a.MonthlyCreditUSD, RemainingUSD: &remaining,
 		ResetDate: end.AddDate(0, 0, 1).Format(time.DateOnly), FetchedAt: IsoFormat(now),
 	})
@@ -171,7 +173,7 @@ func azureBudgetStatus(project *Project, now time.Time) azureBudgetValue {
 		return azureBudgetValue{Status: "unavailable"}
 	}
 	var s azureBudgetCache
-	if err := readJSON(azureBudgetPath(project), &s); err != nil {
+	if err := state.ReadJSON(azureBudgetPath(project), &s); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return azureBudgetValue{Status: "missing"}
 		}

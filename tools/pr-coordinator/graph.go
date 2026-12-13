@@ -10,6 +10,7 @@ package main
 //	waits     — directed: a PR that conflicts with a queued PR or a lane holder must wait for it.
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -27,9 +28,13 @@ func graphG(args ...string) []string {
 	return append([]string{"git", "-C", P.Checkout, "-c", "merge.generated.driver=git merge-file --marker-size=%L %A %O %B"}, args...)
 }
 
-// graphRun is run(cmd): (returncode, stdout) with stderr captured.
-var graphRun = func(cmd []string) (int, string) {
-	r := Run(cmd, RunOpts{Capture: true})
+// graphRun runs cmd and returns its exit status and output; a command
+// that cannot run counts as failed.
+func graphRun(cmd []string) (int, string) {
+	r, err := runCapture(context.Background(), cmd, 0)
+	if err != nil {
+		return 1, ""
+	}
 	return r.Code, r.Stdout
 }
 

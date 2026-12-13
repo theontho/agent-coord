@@ -16,6 +16,8 @@ import (
 	"testing"
 	"time"
 	"unicode/utf16"
+
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
 
 // certFakes runs the in-process code under test with a fake runner and
@@ -28,7 +30,7 @@ func certFakes(t *testing.T, head string) (*FakeRunner, *FakeClock) {
 	a.Runner, a.Clock, a.Stdout, a.Stderr = runner, clock, io.Discard, io.Discard
 	Patch(t, &app, &a)
 	runner.Handle("gh", func(inv *Invocation) int {
-		inv.Printf("%s\n", JSONCompact(NewMap("headRefOid", head)))
+		inv.Printf("{\"headRefOid\": %q}\n", head)
 		return 0
 	})
 	runner.Handle("agent-coord", Reply("{}\n", 0))
@@ -145,34 +147,35 @@ func TestCertificationFiltersReservationsBeforeRemoteProvisioning(t *testing.T) 
 	root := realTempDir(t)
 	data := filepath.Join(root, "state")
 	sha := strings.Repeat("a", 40)
-	manual := Must(`{"locks": {"mac-alias": {"reason": "whole-genome run"}}}`)
-	short := Must(`{"locks": {"mac-alias": {"reason": "remote certification"}}}`)
-	long := Must(`{"leases": [{"locks": ["mac-alias"], "label": "remote certification", "expect": 7200}]}`)
-	worker := Must(`{"leases": [{"locks": ["worker-cert"], "label": "benchmark", "expect": 300}]}`)
-	empty := Must(`{}`)
+	// agent-coord status replies.
+	manual := `{"locks": {"mac-alias": {"reason": "whole-genome run"}}}`
+	short := `{"locks": {"mac-alias": {"reason": "remote certification"}}}`
+	long := `{"leases": [{"locks": ["mac-alias"], "label": "remote certification", "expect": 7200}]}`
+	worker := `{"leases": [{"locks": ["worker-cert"], "label": "benchmark", "expect": 300}]}`
+	empty := `{}`
 	cases := []struct {
 		name       string
-		controller []any
-		worker     any
+		controller []string
+		worker     string
 		required   bool
 		prepared   string
 	}{
-		{"optional", []any{manual}, empty, false, ""},
-		{"long", []any{long}, empty, false, ""},
-		{"required", []any{manual, manual, empty}, empty, true, "mac"},
-		{"alternative", []any{manual}, empty, false, "spare"},
-		{"transient", []any{short, empty}, empty, false, "mac"},
-		{"worker", []any{empty}, worker, false, ""},
+		{"optional", []string{manual}, empty, false, ""},
+		{"long", []string{long}, empty, false, ""},
+		{"required", []string{manual, manual, empty}, empty, true, "mac"},
+		{"alternative", []string{manual}, empty, false, "spare"},
+		{"transient", []string{short, empty}, empty, false, "mac"},
+		{"worker", []string{empty}, worker, false, ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			slots := []any{"mac"}
+			slots := []string{"mac"}
 			if tc.prepared == "spare" {
-				slots = []any{"mac", "spare"}
+				slots = []string{"mac", "spare"}
 			}
-			mustRun := []any{}
+			mustRun := []string{}
 			if tc.required {
-				mustRun = []any{"macos"}
+				mustRun = []string{"macos"}
 			}
 			WithProject(t, fmt.Sprintf(`
 [certification]
@@ -187,7 +190,7 @@ agent_coord = true
 cert_worker_lock = "worker-cert"
 [hosts.spare]
 ssh = "spare"
-`, JSONCompact(mustRun), JSONCompact(slots)), data)
+`, mustJSON(t, mustRun), mustJSON(t, slots)), data)
 			runner, clock := certFakes(t, sha)
 			next := 0
 			var events [][2]string
@@ -196,18 +199,18 @@ ssh = "spare"
 					t.Errorf("unexpected controller read %v", inv.Args)
 					return 1
 				}
-				inv.Printf("%s", JSONCompact(tc.controller[next]))
+				inv.Printf("%s", tc.controller[next])
 				next++
 				return 0
 			})
 			hostOf := map[string]string{"mac-alias": "mac", "spare": "spare"}
 			runner.Handle("ssh", func(inv *Invocation) int {
-				command := ShlexSplit(inv.Args[len(inv.Args)-1])
+				command := shellWords(inv)
 				switch command[0] {
 				case "exit":
 					return 0
 				case "agent-coord":
-					inv.Printf("%s", JSONCompact(tc.worker))
+					inv.Printf("%s", tc.worker)
 					return 0
 				}
 				events = append(events, [2]string{hostOf[inv.Args[len(inv.Args)-2]], command[0]})
@@ -262,14 +265,14 @@ func TestCertPrPreparesOnlyTheRequestedPublishedHead(t *testing.T) {
 	certifiedIn := ""
 	c.Handle("certify", func(inv *Invocation) int { certifiedIn = inv.Dir; return 0 })
 	c.AppendConfig(certDefaultConfig)
-	stale := c.Try("cert-pr", "--head", strings.Repeat("c", 40), "7")
+	stale := c.Invoke("cert-pr", "--head", strings.Repeat("c", 40), "7")
 	if !strings.Contains(stale.Stderr, "head changed") {
 		t.Fatal(stale.Stderr)
 	}
 	if Exists(filepath.Join(c.Root, "wt-cert7")) || g.Ran("worktree add") {
 		t.Fatal("prepared a stale head")
 	}
-	result := c.Try("cert-pr", "--head", head, "7")
+	result := c.Invoke("cert-pr", "--head", head, "7")
 	if result.Code != 0 {
 		t.Fatal(result.Stderr)
 	}
@@ -280,9 +283,8 @@ func TestCertPrPreparesOnlyTheRequestedPublishedHead(t *testing.T) {
 	if certifiedIn != wt || g.Tree(wt) == nil || g.Tree(wt).files != head {
 		t.Fatalf("certified in %q", certifiedIn)
 	}
-	cert := Idx(c.ReadJSON(c.DataPath("state.json")), "certs", 0)
-	if Idx(cert, "status") != "pass" {
-		t.Fatal(JSONCompact(cert))
+	if certs := readJSONFile[state.State](t, c.DataPath("state.json")).Certs; len(certs) == 0 || certs[0].Status != "pass" {
+		t.Fatal(mustJSON(t, certs))
 	}
 }
 
@@ -442,7 +444,7 @@ generic = ["local"]
 		{ReviewHead: strings.Repeat("b", 40)},
 	} {
 		certFakeDraft(c, head, reason)
-		result := c.Try("cert-pr", "7", "generic")
+		result := c.Invoke("cert-pr", "7", "generic")
 		if result.Code != 1 || !strings.Contains(result.Stderr, "--force") {
 			t.Fatalf("%+v: %d %s", reason, result.Code, result.Stderr)
 		}
@@ -504,7 +506,7 @@ slots = 2
 	if !strings.Contains(rerun.Stdout, "already settled") {
 		t.Fatal(rerun.Stdout)
 	}
-	AssertEqualJSON(t, Idx(certPlan(c, head, base), "hosted"), []any{})
+	assertJSONEqual(t, certPlan(c, head, base)["hosted"], `[]`)
 }
 
 func TestIssue38RoutedLocalCertInstallsSelectedEnvironmentsAndLinksInputs(t *testing.T) {
@@ -561,7 +563,7 @@ func TestRoutedCertWaitsForBusyHostLockBeforeFallingBack(t *testing.T) {
 	if c.ReadFile(ran) != "generic" {
 		t.Fatal("certifier did not run")
 	}
-	AssertEqualJSON(t, certPlan(c, head, base), Must(`{"outcome": "complete", "hosted": []}`))
+	assertJSONEqual(t, certPlan(c, head, base), `{"outcome": "complete", "hosted": []}`)
 }
 
 func TestRoutedCertWaitsForBusyCertCapacityThenRunsLocally(t *testing.T) {
@@ -583,7 +585,7 @@ func TestRoutedCertWaitsForBusyCertCapacityThenRunsLocally(t *testing.T) {
 	if c.ReadFile(ran) != "generic" {
 		t.Fatal("certifier did not run")
 	}
-	AssertEqualJSON(t, certPlan(c, head, base), Must(`{"outcome": "complete", "hosted": []}`))
+	assertJSONEqual(t, certPlan(c, head, base), `{"outcome": "complete", "hosted": []}`)
 }
 
 func TestRoutedCertFallsBackAfterBoundedHostWaitExpires(t *testing.T) {
@@ -598,7 +600,7 @@ func TestRoutedCertFallsBackAfterBoundedHostWaitExpires(t *testing.T) {
 	if Exists(ran) || Exists(filepath.Join(c.Root, "wt-cert7")) {
 		t.Fatal("certified despite the busy host")
 	}
-	AssertEqualJSON(t, certPlan(c, head, base), Must(`{"outcome": "complete", "hosted": ["generic"]}`))
+	assertJSONEqual(t, certPlan(c, head, base), `{"outcome": "complete", "hosted": ["generic"]}`)
 }
 
 func TestRoutedCertStopsWaitingWhenHeadMoves(t *testing.T) {
@@ -615,7 +617,7 @@ func TestRoutedCertStopsWaitingWhenHeadMoves(t *testing.T) {
 		}
 	})
 	started := c.Clock.Now()
-	result := c.Try("cert-pr", "--head", head, "7")
+	result := c.Invoke("cert-pr", "--head", head, "7")
 	if result.Code != 1 || !strings.Contains(result.Stdout, "waiting for local") || !strings.Contains(result.Stderr, "head changed") {
 		t.Fatalf("exit %d: %s%s", result.Code, result.Stdout, result.Stderr)
 	}
@@ -641,7 +643,7 @@ func TestRoutedCertDoesNotWaitWhenNoLocalHostMapsToLayer(t *testing.T) {
 	if c.ReadFile(ran) != "generic" {
 		t.Fatal("certifier did not run")
 	}
-	AssertEqualJSON(t, certPlan(c, head, base), Must(`{"outcome": "complete", "hosted": ["macos-arm64"]}`))
+	assertJSONEqual(t, certPlan(c, head, base), `{"outcome": "complete", "hosted": ["macos-arm64"]}`)
 }
 
 func TestRoutedCertRunsTwoLayersSequentiallyOnSingleSlotHost(t *testing.T) {
@@ -671,7 +673,7 @@ func TestRoutedCertRunsTwoLayersSequentiallyOnSingleSlotHost(t *testing.T) {
 	if got := splitLines(c.ReadFile(ran)); fmt.Sprint(got) != "[generic linux-x64]" {
 		t.Fatal(got)
 	}
-	AssertEqualJSON(t, certPlan(c, head, base), Must(`{"outcome": "complete", "hosted": []}`))
+	assertJSONEqual(t, certPlan(c, head, base), `{"outcome": "complete", "hosted": []}`)
 }
 
 func TestAdmitCertHostDoesNotRetryAfterDeadlineExpires(t *testing.T) {
@@ -761,7 +763,7 @@ func TestRoutedCertCancelsBusyHostWaitersWhenWorktreeLockIsBlocked(t *testing.T)
 	if Exists(ran) || Exists(filepath.Join(c.Root, "wt-cert7")) {
 		t.Fatal("certified without the worktree lock")
 	}
-	AssertEqualJSON(t, certPlan(c, head, base), Must(`{"outcome": "complete", "hosted": ["generic", "linux-x64"]}`))
+	assertJSONEqual(t, certPlan(c, head, base), `{"outcome": "complete", "hosted": ["generic", "linux-x64"]}`)
 }
 
 func TestRouterLayersRetriesTransientGitFetchLockFailure(t *testing.T) {
@@ -775,7 +777,7 @@ func TestRouterLayersRetriesTransientGitFetchLockFailure(t *testing.T) {
 	if strings.Contains(result.Stdout, "hosted fallback") || c.ReadFile(ran) != "generic" {
 		t.Fatal(result.Stdout)
 	}
-	AssertEqualJSON(t, certPlan(c, head, base), Must(`{"outcome": "complete", "hosted": []}`))
+	assertJSONEqual(t, certPlan(c, head, base), `{"outcome": "complete", "hosted": []}`)
 }
 
 func TestRouterUnavailableExitsNonzeroWithoutSavingCompletePlan(t *testing.T) {
@@ -783,7 +785,7 @@ func TestRouterUnavailableExitsNonzeroWithoutSavingCompletePlan(t *testing.T) {
 	head, base, ran, g := certSetupRoutedCert(c, nil, "", "", nil)
 	planPath := c.DataPath("cert-plans", "7-"+head+"-"+base+".json")
 	g.fetchFailures = 10
-	failed := c.Try("cert-pr", "--head", head, "7")
+	failed := c.Invoke("cert-pr", "--head", head, "7")
 	if failed.Code != 1 || g.routerFetches != 4 {
 		t.Fatalf("exit %d attempts %d", failed.Code, g.routerFetches)
 	}
@@ -799,7 +801,7 @@ func TestRouterUnavailableExitsNonzeroWithoutSavingCompletePlan(t *testing.T) {
 	if strings.Contains(recovered.Stdout, "hosted fallback") || c.ReadFile(ran) != "generic" {
 		t.Fatal(recovered.Stdout)
 	}
-	AssertEqualJSON(t, c.ReadJSON(planPath), Must(`{"outcome": "complete", "hosted": []}`))
+	assertJSONEqual(t, readJSONFile[map[string]any](t, planPath), `{"outcome": "complete", "hosted": []}`)
 }
 
 func TestRouterCommandFailureExitsNonzeroWithoutSavingCompletePlan(t *testing.T) {
@@ -819,7 +821,7 @@ ready_router = ["router"]
 generic = ["local"]
 [hosts.local]
 `)
-	failed := c.Try("cert-pr", "--head", head, "7")
+	failed := c.Invoke("cert-pr", "--head", head, "7")
 	if failed.Code != 1 || !strings.Contains(failed.Stderr, "ready router unavailable") || !strings.Contains(failed.Stderr, "router boom") {
 		t.Fatalf("exit %d: %s", failed.Code, failed.Stderr)
 	}
@@ -863,7 +865,7 @@ prepare = ["prepare-worker"]
 	prepares := func() int { return strings.Count(strings.Join(calls, "\n"), "prepare-worker") }
 	args := []string{"rt", "worker", c.Checkout, "--"}
 	for range 2 {
-		result := c.Try(append(args, "failing-command")...)
+		result := c.Invoke(append(args, "failing-command")...)
 		if result.Code != 42 {
 			t.Fatalf("exit %d: %s", result.Code, result.Stderr)
 		}
@@ -872,7 +874,7 @@ prepare = ["prepare-worker"]
 		t.Fatal(calls)
 	}
 	before := len(calls)
-	result := c.Try(append(args, "failing-command")...)
+	result := c.Invoke(append(args, "failing-command")...)
 	if result.Code == 0 || !strings.Contains(result.Stderr, "third identical attempt refused") {
 		t.Fatalf("exit %d: %s", result.Code, result.Stderr)
 	}
@@ -893,14 +895,13 @@ prepare = ["prepare-worker"]
 		t.Fatal("different command did not run")
 	}
 	// Each run is on the dashboard, finished.
-	runs := IdxList(c.ReadJSON(c.DataPath("state.json")), "runs")
+	runs := readJSONFile[state.State](t, c.DataPath("state.json")).Runs
 	if len(runs) != 3 {
-		t.Fatal(JSONCompact(runs))
+		t.Fatal(mustJSON(t, runs))
 	}
 	last := runs[len(runs)-1]
-	if IdxStr(last, "status") != "done" || IdxStr(last, "host") != "worker" || IdxStr(last, "cmd") != "different-command" ||
-		IdxStr(last, "label") != filepath.Base(c.Checkout) {
-		t.Fatal(JSONCompact(last))
+	if last.Status != "done" || last.Host != "worker" || last.Cmd != "different-command" || last.Label != filepath.Base(c.Checkout) {
+		t.Fatal(mustJSON(t, last))
 	}
 }
 
@@ -911,10 +912,10 @@ func Test1632ReconcileLeavesLiveRoutedCertificationRunning(t *testing.T) {
 	}
 	c.Handle("gh", Reply("", 91))
 	c.Handle("ps", Reply("python3 pr-coord --project gadgets cert-pr 7\n", 0))
-	existing := Must(`{"certs": [{"pr": 7, "target": "generic", "status": "running", "pid": 42, "sha": "` + strings.Repeat("a", 40) + `"}]}`)
-	c.WriteJSON(c.DataPath("state.json"), existing)
+	existing := `{"certs": [{"pr": 7, "target": "generic", "status": "running", "pid": 42, "sha": "` + strings.Repeat("a", 40) + `"}]}`
+	c.WriteFile(c.DataPath("state.json"), existing)
 	c.Command("reconcile")
-	AssertEqualJSON(t, c.ReadJSON(c.DataPath("state.json")), existing)
+	assertJSONEqual(t, decodeJSON[any](t, c.ReadFile(c.DataPath("state.json"))), existing)
 }
 
 // A Windows host runs commands through PowerShell, quoting each argument
@@ -973,7 +974,7 @@ func TestRoutedPlanFileShape(t *testing.T) {
 		{routedPlan{Outcome: "complete"}, `{"outcome":"complete","hosted":[]}`},
 		{routedPlan{Outcome: "complete", Hosted: []string{"generic"}}, `{"outcome":"complete","hosted":["generic"]}`},
 	} {
-		raw, err := marshal(c.plan)
+		raw, err := state.Marshal(c.plan)
 		if err != nil || string(raw) != c.want {
 			t.Fatal(string(raw), err)
 		}

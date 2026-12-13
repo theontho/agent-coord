@@ -199,12 +199,12 @@ func triageInfo(n int) (*TriageRow, error) {
 	}
 	row := &TriageRow{
 		N:         n,
-		Title:     lmPrefix(d.Title, 60),
+		Title:     runePrefix(d.Title, 60),
 		Draft:     d.IsDraft,
 		Stack:     triageStack(n),
 		Merge:     d.MergeStateStatus,
 		Mergeable: d.Mergeable,
-		Head:      lmPrefix(d.HeadRefOid, 9),
+		Head:      runePrefix(d.HeadRefOid, 9),
 		Branch:    d.HeadRefName,
 		Local:     map[string]string{},
 		Auto:      d.AutoMergeRequest != nil,

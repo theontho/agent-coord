@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 func init() { registerCommand("reconcile", reconcileMain) }
@@ -20,8 +21,8 @@ func certProcess(pid int, legacy bool) int {
 	if pid < 2 {
 		return 0
 	}
-	ps := Run([]string{"ps", "-p", strconv.Itoa(pid), "-o", "args="}, RunOpts{Capture: true, Timeout: 10})
-	if ps.Code != 0 {
+	ps, err := runCapture(context.Background(), []string{"ps", "-p", strconv.Itoa(pid), "-o", "args="}, 10*time.Second)
+	if err != nil || ps.Code != 0 {
 		return 0
 	}
 	out := ps.Stdout
@@ -84,8 +85,10 @@ func reconcile() error {
 		if status == "" {
 			status = "error"
 		}
-		Run(CLI("cert-state", "--target", c.Target, "--sha", c.SHA, "--machine", c.Host, strconv.Itoa(c.PR), status),
-			RunOpts{Check: true, Timeout: 90})
+		if err := runChecked(context.Background(), CLI("cert-state", "--target", c.Target, "--sha", c.SHA, "--machine", c.Host, strconv.Itoa(c.PR), status),
+			CmdOpts{Timeout: 90 * time.Second}); err != nil {
+			return err
+		}
 	}
 	return nil
 }

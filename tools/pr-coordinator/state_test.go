@@ -1,8 +1,14 @@
 package main
 
 import (
+	"encoding/json"
+	"maps"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
 
 // fullState carries every key any command writes into state.json, keys
@@ -29,25 +35,43 @@ const fullState = `{
 }`
 
 // stateDiff reports the keys whose values differ between two state.json
-// documents, ignoring the keys a command rewrites by design.
-func stateDiff(t *testing.T, before, after *Map, rewritten ...string) []string {
+// documents, ignoring the keys a command rewrites by design. A missing key
+// equals null.
+func stateDiff(t *testing.T, before, after map[string]json.RawMessage, rewritten ...string) []string {
 	t.Helper()
 	skip := map[string]bool{"updated": true, "machines": true}
 	for _, k := range rewritten {
 		skip[k] = true
 	}
 	var diff []string
-	for _, k := range before.Keys() {
-		if !skip[k] && !JSONEqual(before.Get(k), after.Get(k)) {
-			diff = append(diff, k+": "+JSONCompact(before.Get(k))+" -> "+JSONCompact(after.Get(k)))
+	for _, k := range slices.Sorted(maps.Keys(before)) {
+		if !skip[k] && !sameJSON(t, before[k], after[k]) {
+			diff = append(diff, k+": "+string(before[k])+" -> "+string(after[k]))
 		}
 	}
-	for _, k := range after.Keys() {
-		if !before.Has(k) && !skip[k] {
+	for _, k := range slices.Sorted(maps.Keys(after)) {
+		if _, ok := before[k]; !ok && !skip[k] {
 			diff = append(diff, "added "+k)
 		}
 	}
 	return diff
+}
+
+// sameJSON compares two JSON texts by value, ignoring key order and
+// formatting; an empty text is null.
+func sameJSON(t *testing.T, a, b []byte) bool {
+	t.Helper()
+	decode := func(text []byte) any {
+		if len(text) == 0 {
+			return nil
+		}
+		var v any
+		if err := json.Unmarshal(text, &v); err != nil {
+			t.Fatalf("%v: %s", err, text)
+		}
+		return v
+	}
+	return reflect.DeepEqual(decode(a), decode(b))
 }
 
 func TestStateUpdatesKeepEveryKeyOtherWritersPutThere(t *testing.T) {
@@ -57,50 +81,57 @@ func TestStateUpdatesKeepEveryKeyOtherWritersPutThere(t *testing.T) {
 	Patch(t, &collectHostsRun, func(cmd []string, timeout float64) string {
 		return `{"leases": [{"id": "L2", "agent": "dev", "label": "test", "cores": 1, "mem": 1073741824, "granted": 0}], "queue": [], "busy_cores": 0.5, "locks": {}}`
 	})
-	original := Must(fullState).(*Map)
+	original := decodeJSON[map[string]json.RawMessage](t, fullState)
+	// extra is the JSON text of a key the typed record keeps without modelling.
+	extra := func(e state.Extra, key string) string { return string(e[key]) }
 	for _, step := range []struct {
 		args      []string
 		rewritten []string
-		check     func(after *Map) bool
+		check     func(after *state.State) bool
 	}{
-		{[]string{"pr", "--note", "landing", "7", "queued"}, []string{"prs"}, func(after *Map) bool {
-			pr := IdxMap(after, "prs", 0)
-			return pr.Str("stage") == "queued" && pr.Str("note") == "landing" && pr.Str("reviewer") == "x" &&
-				pr.Has("machine") && pr.Str("title") == "Fix"
+		{[]string{"pr", "--note", "landing", "7", "queued"}, []string{"prs"}, func(after *state.State) bool {
+			pr := after.PRs[0]
+			_, hasMachine := pr.Extra["machine"]
+			return pr.Stage == "queued" && pr.Note == "landing" && extra(pr.Extra, "reviewer") == `"x"` &&
+				(hasMachine || pr.Machine != "") && pr.Title == "Fix"
 		}},
-		{[]string{"pr", "8", "todo"}, []string{"prs"}, func(after *Map) bool {
-			return len(after.List("prs")) == 2 && JSONEqual(IdxMap(after, "prs", 0), original.List("prs")[0])
+		{[]string{"pr", "8", "todo"}, []string{"prs"}, func(after *state.State) bool {
+			return len(after.PRs) == 2 && sameJSON(t, []byte(mustJSON(t, after.PRs[0])),
+				[]byte(`{"number": 7, "title": "Fix", "stage": "ready", "machine": "", "note": null, "reviewer": "x"}`))
 		}},
-		{[]string{"agent", "--task", "fix", "impl-1", "waiting"}, []string{"agents"}, func(after *Map) bool {
-			g := IdxMap(after, "agents", 0)
-			return g.Str("status") == "waiting" && g.Str("task") == "fix" && g.Str("updated") == "old" && g.Str("machine") == "worker"
+		{[]string{"agent", "--task", "fix", "impl-1", "waiting"}, []string{"agents"}, func(after *state.State) bool {
+			g := after.Agents[0]
+			return g.Status == "waiting" && g.Task == "fix" && extra(g.Extra, "updated") == `"old"` && g.Machine == "worker"
 		}},
-		{[]string{"log", "--", "-v", "text"}, []string{"log"}, func(after *Map) bool {
-			log := after.List("log")
-			return len(log) == 2 && JSONEqual(log[0], original.List("log")[0]) && Idx(log[1], 1) == "-v text"
+		{[]string{"log", "--", "-v", "text"}, []string{"log"}, func(after *state.State) bool {
+			return len(after.Log) == 2 && after.Log[0] == state.LogEntry{At: "2026-12-01 09:00", Text: "train: #7 queued"} &&
+				after.Log[1].Text == "-v text"
 		}},
-		{[]string{"cert-state", "--target", "generic", "--sha", "bbbbbbbbb", "7", "running"}, []string{"certs"}, func(after *Map) bool {
-			cert := IdxMap(after, "certs", 0)
-			return cert.Str("sha") == "bbbbbbbbb" && cert.Str("log") == "cert.log" && JSONEqual(cert.Get("pid"), 42)
+		{[]string{"cert-state", "--target", "generic", "--sha", "bbbbbbbbb", "7", "running"}, []string{"certs"}, func(after *state.State) bool {
+			cert := after.Certs[0]
+			pid, isNumber := cert.PID.Number()
+			return cert.SHA == "bbbbbbbbb" && extra(cert.Extra, "log") == `"cert.log"` && isNumber && pid == 42
 		}},
-		{[]string{"run-state", "rt-1", "done"}, []string{"runs"}, func(after *Map) bool {
-			r := IdxMap(after, "runs", 0)
-			return r.Str("status") == "done" && JSONEqual(r.Get("exit"), 0) && r.Str("cmd") == "just test"
+		{[]string{"run-state", "rt-1", "done"}, []string{"runs"}, func(after *state.State) bool {
+			r := after.Runs[0]
+			return r.Status == "done" && extra(r.Extra, "exit") == "0" && r.Cmd == "just test"
 		}},
-		{[]string{"headline", "Landing", "#8"}, []string{"headline"}, func(after *Map) bool { return after.Str("headline") == "Landing #8" }},
-		{[]string{"hosts"}, []string{"hosts", "hosts_at", "hosts_observed_at", "controller_locks", "host_idle"}, func(after *Map) bool {
-			worker := IdxMap(after, "hosts", "worker")
-			return worker.Truthy("reachable") && IdxStr(worker, "leases", 0, "id") == "L2" && IdxMap(after, "hosts", "other").Truthy("reachable")
+		{[]string{"headline", "Landing", "#8"}, []string{"headline"}, func(after *state.State) bool { return after.Headline == "Landing #8" }},
+		{[]string{"hosts"}, []string{"hosts", "hosts_at", "hosts_observed_at", "controller_locks", "host_idle"}, func(after *state.State) bool {
+			worker, other := after.Hosts["worker"], after.Hosts["other"]
+			return worker != nil && worker.Reachable && len(worker.Leases) > 0 && worker.Leases[0].ID == "L2" &&
+				other != nil && other.Reachable
 		}},
 	} {
 		c.WriteFile(c.DataPath("state.json"), fullState)
 		c.Command(step.args...)
-		after := c.ReadJSON(c.DataPath("state.json")).(*Map)
+		text := c.ReadFile(c.DataPath("state.json"))
+		after := decodeJSON[map[string]json.RawMessage](t, text)
 		if diff := stateDiff(t, original, after, step.rewritten...); len(diff) > 0 {
 			t.Errorf("%s lost or changed:\n%s", strings.Join(step.args, " "), strings.Join(diff, "\n"))
 		}
-		if !step.check(after) {
-			t.Errorf("%s: unexpected result %s", strings.Join(step.args, " "), JSONCompact(after))
+		if typed := decodeJSON[state.State](t, text); !step.check(&typed) {
+			t.Errorf("%s: unexpected result %s", strings.Join(step.args, " "), text)
 		}
 	}
 }
@@ -109,7 +140,7 @@ func TestCorruptStateIsReportedNotReplaced(t *testing.T) {
 	c := NewFixture(t)
 	c.Command("status")
 	c.WriteFile(c.DataPath("state.json"), `{"prs": [{"number": "seven"}]}`)
-	r := c.Try("pr", "7", "queued")
+	r := c.Invoke("pr", "7", "queued")
 	if r.Code != 1 || !strings.Contains(r.Stderr, "state.json") {
 		t.Fatalf("%d %q", r.Code, r.Stderr)
 	}
@@ -126,23 +157,27 @@ func TestQuestionsKeepIDTypesAndUnknownKeys(t *testing.T) {
 		t.Fatal(out)
 	}
 	c.Command("answer", "5", "yes")
-	got := c.ReadJSON(c.DataPath("questions.json"))
-	if !JSONEqual(Idx(got, 0), Must(`{"id": 4, "question": "old?", "answer": null, "pr": "", "via": "mail"}`)) {
-		t.Fatal(JSONCompact(got))
+	text := c.ReadFile(c.DataPath("questions.json"))
+	// The untouched question keeps its exact keys and values.
+	if raw := decodeJSON[[]json.RawMessage](t, text); len(raw) != 2 ||
+		!sameJSON(t, raw[0], []byte(`{"id": 4, "question": "old?", "answer": null, "pr": "", "via": "mail"}`)) {
+		t.Fatal(text)
 	}
-	if q := IdxMap(got, 1); !JSONEqual(q.Get("id"), 5) || q.Str("answer") != "yes" || q.Str("default") != "no" {
-		t.Fatal(JSONCompact(q))
+	if q := decodeJSON[[]state.Question](t, text)[1]; func() bool { n, ok := q.ID.Number(); return !ok || n != 5 }() ||
+		q.Answer != "yes" || q.Default != "no" {
+		t.Fatal(text)
 	}
 	c.Command("ask", "--machine", "worker", "--pr", "#7", "Split it?")
-	agent := c.ReadJSON(c.DataPath("agent_questions.json"))
-	if q := IdxMap(agent, 0); len(q.Str("id")) != 32 || q.Str("agent") != "worker" || q.Str("pr") != "#7" {
-		t.Fatal(JSONCompact(agent))
+	agent := readJSONFile[[]state.Question](t, c.DataPath("agent_questions.json"))
+	if q := agent[0]; func() bool { _, isNumber := q.ID.Number(); return isNumber }() || len(q.ID.String()) != 32 ||
+		q.Agent != "worker" || q.PR != "#7" {
+		t.Fatal(mustJSON(t, agent))
 	}
-	c.Command("answer", IdxStr(agent, 0, "id"), "no")
-	if IdxStr(c.ReadJSON(c.DataPath("agent_questions.json")), 0, "answer") != "no" {
+	c.Command("answer", agent[0].ID.String(), "no")
+	if readJSONFile[[]state.Question](t, c.DataPath("agent_questions.json"))[0].Answer != "no" {
 		t.Fatal("agent question not answered")
 	}
-	if r := c.Try("answer", "99", "x"); r.Code != 1 || !strings.Contains(r.Stderr, "unknown question 99") {
+	if r := c.Invoke("answer", "99", "x"); r.Code != 1 || !strings.Contains(r.Stderr, "unknown question 99") {
 		t.Fatalf("%d %q", r.Code, r.Stderr)
 	}
 }

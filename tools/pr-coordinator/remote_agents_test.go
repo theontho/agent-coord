@@ -52,8 +52,9 @@ checkout = "~/src/project"
 
 const agentsCreated = 133800000000000000
 
-func agentsOk(value any) string {
-	return "PRCOORD-OK " + base64.StdEncoding.EncodeToString([]byte(JSONCompact(value))) + "\n"
+// agentsOk is the host's success line carrying the JSON text reply.
+func agentsOk(reply string) string {
+	return "PRCOORD-OK " + base64.StdEncoding.EncodeToString([]byte(reply)) + "\n"
 }
 
 func agentsError(message string) string {
@@ -61,29 +62,55 @@ func agentsError(message string) string {
 }
 
 // agentsDecode decodes a host's agent record.
-func agentsDecode(t *testing.T, rec *Map) windowsAgent {
+func agentsDecode(t *testing.T, rec map[string]any) windowsAgent {
 	t.Helper()
-	var a windowsAgent
-	if err := json.Unmarshal([]byte(JSONCompact(rec)), &a); err != nil {
-		t.Fatal(err)
-	}
-	return a
+	return decodeJSON[windowsAgent](t, mustJSON(t, rec))
 }
 
-// agentsRunning is a verified running record with overrides.
-func agentsRunning(name string, extra ...any) *Map {
-	rec := NewMap(
-		"name", name, "pid", 4242, "created", agentsCreated, "live_created", agentsCreated,
-		"cmdline_match", true, "owner_match", true, "rc", nil, "stopped", false, "failed", nil,
-		"started", "2026-01-01T00:00:00Z",
-	)
-	rec.UpdateKV(extra...)
+// agentsRunning is a verified running record with overrides (alternating
+// keys and values). Records are free-form: the tests feed the host's loose
+// JSON types (strings for numbers, null, ...) on purpose.
+func agentsRunning(name string, overrides ...any) map[string]any {
+	rec := map[string]any{
+		"name": name, "pid": 4242, "created": agentsCreated, "live_created": agentsCreated,
+		"cmdline_match": true, "owner_match": true, "rc": nil, "stopped": false, "failed": nil,
+		"started": "2026-01-01T00:00:00Z",
+	}
+	for i := 0; i+1 < len(overrides); i += 2 {
+		rec[overrides[i].(string)] = overrides[i+1]
+	}
 	return rec
+}
+
+// agentsList is the list script's reply text.
+func agentsList(t *testing.T, env string, agents ...any) string {
+	t.Helper()
+	if agents == nil {
+		agents = []any{}
+	}
+	return mustJSON(t, map[string]any{"agents": agents, "env": env})
+}
+
+// agentsRequest is a decoded request header: the script and its arguments
+// as sent.
+type agentsRequest struct {
+	Script string          `json:"script"`
+	Args   json.RawMessage `json:"args"`
+}
+
+// agentsDecodeHeader decodes a base64 request header line.
+func agentsDecodeHeader(t *testing.T, line string) agentsRequest {
+	t.Helper()
+	raw, err := base64.StdEncoding.DecodeString(line)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return decodeJSON[agentsRequest](t, string(raw))
 }
 
 type agentsCall struct {
 	host, script string
-	args         *Map
+	args         json.RawMessage
 	passthrough  bool
 }
 
@@ -103,19 +130,14 @@ func newAgentsFakeTransport(t *testing.T, replies map[string]any) *agentsFakeTra
 }
 
 func (f *agentsFakeTransport) call(_ context.Context, host, line string, passthrough bool, _ time.Duration) (*Proc, error) {
-	raw, err := base64.StdEncoding.DecodeString(line)
-	if err != nil {
-		f.t.Fatal(err)
-	}
-	head := Must(string(raw)).(*Map)
-	script := head.Str("script")
-	if script == remoteAgentsWindowsKill {
+	head := agentsDecodeHeader(f.t, line)
+	if head.Script == remoteAgentsWindowsKill {
 		f.t.Fatal("a remote kill was attempted outside kill_tree")
 	}
-	f.calls = append(f.calls, agentsCall{host, script, head.Map("args"), passthrough})
-	reply, ok := f.replies[script]
+	f.calls = append(f.calls, agentsCall{host, head.Script, head.Args, passthrough})
+	reply, ok := f.replies[head.Script]
 	if !ok {
-		reply = agentsOk(NewMap())
+		reply = agentsOk(`{}`)
 	}
 	if err, isErr := reply.(error); isErr {
 		return nil, err
@@ -123,8 +145,8 @@ func (f *agentsFakeTransport) call(_ context.Context, host, line string, passthr
 	return &Proc{Stdout: reply.(string)}, nil
 }
 
-func (f *agentsFakeTransport) args(script string) []any {
-	var out []any
+func (f *agentsFakeTransport) args(script string) []json.RawMessage {
+	var out []json.RawMessage
 	for _, c := range f.calls {
 		if c.script == script {
 			out = append(out, c.args)
@@ -295,7 +317,7 @@ func TestRootsAndCheckoutsAreConservativeAsciiPaths(t *testing.T) {
 	if got := root("winenv"); got != `~\agents` {
 		t.Fatal(got)
 	}
-	win := e.project.mustHost("win")
+	win := e.project.HostSpec("win")
 	win.AgentRoot = `D:\dev\scratch\a b-1_x.y`
 	if got := root("win"); got != `D:\dev\scratch\a b-1_x.y` {
 		t.Fatal(got)
@@ -317,8 +339,8 @@ func TestRootsAndCheckoutsAreConservativeAsciiPaths(t *testing.T) {
 
 func TestValuesTravelAsDataNotScriptText(t *testing.T) {
 	e := newAgentsEnv(t)
-	transport := newAgentsFakeTransport(t, map[string]any{remoteAgentsWindowsStart: agentsOk(NewMap("pid", 1))})
-	e.project.mustHost("win").AgentRoot = `D:\dev\agents`
+	transport := newAgentsFakeTransport(t, map[string]any{remoteAgentsWindowsStart: agentsOk(`{"pid": 1}`)})
+	e.project.HostSpec("win").AgentRoot = `D:\dev\agents`
 	if r := e.run("remote-agent", agentsRunOpts{transport: transport}, "win", "a1", e.prompt); r.code != 0 {
 		t.Fatal(r.stderr)
 	}
@@ -329,8 +351,8 @@ func TestValuesTravelAsDataNotScriptText(t *testing.T) {
 	if call.script != remoteAgentsWindowsStart { // the fixed script, nothing spliced in
 		t.Fatal("script differs")
 	}
-	if call.args.Str("root") != `D:\dev\agents` || strings.Contains(call.script, `D:\dev\agents`) {
-		t.Fatal(call.args)
+	if args := decodeJSON[windowsStartArgs](t, string(call.args)); args.Root != `D:\dev\agents` || strings.Contains(call.script, `D:\dev\agents`) {
+		t.Fatal(string(call.args))
 	}
 	// The SSH command line is the fixed bootstrap only.
 	if len(remoteAgentsWindowsBootEncoded) >= 3000 {
@@ -381,7 +403,7 @@ func TestAgentAndReporterArgvRejectCmdMetacharacters(t *testing.T) {
 
 func TestStartSendsPromptOnlyAsAFileWithoutBom(t *testing.T) {
 	e := newAgentsEnv(t)
-	transport := newAgentsFakeTransport(t, map[string]any{remoteAgentsWindowsStart: agentsOk(NewMap("pid", 77, "created", 5))})
+	transport := newAgentsFakeTransport(t, map[string]any{remoteAgentsWindowsStart: agentsOk(`{"pid": 77, "created": 5}`)})
 	r := e.run("remote-agent", agentsRunOpts{transport: transport}, "win", "a1", e.prompt)
 	if r.code != 0 || !strings.Contains(r.stdout, "pid 77") {
 		t.Fatal(r.code, r.stdout, r.stderr)
@@ -393,24 +415,31 @@ func TestStartSendsPromptOnlyAsAFileWithoutBom(t *testing.T) {
 	if call.host != "win" || call.script != remoteAgentsWindowsStart || call.passthrough {
 		t.Fatal(call.host, call.passthrough)
 	}
-	args := call.args
-	AssertEqualJSON(t, NewMap("root", args.Get("root"), "name", args.Get("name"), "session", args.Get("session")),
-		NewMap("root", `D:\src\project\out\agents`, "name", "a1", "session", ""))
-	files := args.Map("files")
-	if files.Str("prompt.md") != "Fix \"it\" & $(rm) %PATH% — café\n" {
-		t.Fatalf("%q", files.Str("prompt.md"))
+	args := decodeJSON[struct {
+		Root    *string           `json:"root"`
+		Name    *string           `json:"name"`
+		Session *string           `json:"session"`
+		Files   map[string]string `json:"files"`
+	}](t, string(call.args))
+	if args.Root == nil || *args.Root != `D:\src\project\out\agents` || args.Name == nil || *args.Name != "a1" ||
+		args.Session == nil || *args.Session != "" {
+		t.Fatal(string(call.args))
 	}
-	if files.Str("run.ps1") != remoteAgentsWindowsRun {
+	files := args.Files
+	if files["prompt.md"] != "Fix \"it\" & $(rm) %PATH% — café\n" {
+		t.Fatalf("%q", files["prompt.md"])
+	}
+	if files["run.ps1"] != remoteAgentsWindowsRun {
 		t.Fatal("run.ps1 differs")
 	}
-	launch := Must(files.Str("launch.json")).(*Map)
-	if launch.Str("cwd") != `D:\src\project` {
-		t.Fatal(launch)
+	launch := decodeJSON[windowsLaunch](t, files["launch.json"])
+	if launch.Cwd != `D:\src\project` ||
+		!slices.Equal(launch.Command, []string{"claude", "--model", "m", "-p"}) ||
+		!slices.Equal(launch.Working, []string{"report.exe", "--project", "p", "agent", "--machine", "win", "--task", "started", "a1", "working"}) ||
+		!slices.Equal(launch.Done, []string{"report.exe", "--project", "p", "agent", "--task"}) ||
+		!slices.Equal(launch.DoneArgs, []string{"a1", "done"}) {
+		t.Fatal(files["launch.json"])
 	}
-	AssertEqualJSON(t, launch.Get("command"), Must(`["claude", "--model", "m", "-p"]`))
-	AssertEqualJSON(t, launch.Get("working"), Must(`["report.exe", "--project", "p", "agent", "--machine", "win", "--task", "started", "a1", "working"]`))
-	AssertEqualJSON(t, launch.Get("done"), Must(`["report.exe", "--project", "p", "agent", "--task"]`))
-	AssertEqualJSON(t, launch.Get("done_args"), Must(`["a1", "done"]`))
 	if got := e.agentStatus("a1"); got != "starting" {
 		t.Fatal(got)
 	}
@@ -464,7 +493,7 @@ func TestRepliesAreParsedFromTheMarkedLine(t *testing.T) {
 		err := remoteAgentsWindowsCall(context.Background(), "win", remoteAgentsWindowsList, false, time.Minute, nil, &reply)
 		return reply, err
 	}
-	Patch(t, &remoteAgentsWindowsTransport, answer("noise\n"+agentsOk(NewMap("x", "caf\u00e9")), ""))
+	Patch(t, &remoteAgentsWindowsTransport, answer("noise\n"+agentsOk(`{"x": "caf\u00e9"}`), ""))
 	if reply, err := call(); err != nil || reply["x"] != "caf\u00e9" {
 		t.Fatal(reply, err)
 	}
@@ -495,7 +524,7 @@ func TestRepliesAreParsedFromTheMarkedLine(t *testing.T) {
 
 func TestStateIsDerivedFromRecordedFacts(t *testing.T) {
 	cases := []struct {
-		rec  *Map
+		rec  map[string]any
 		want string
 	}{
 		{agentsRunning("a1", "rc", 0), "exited 0"},
@@ -507,22 +536,22 @@ func TestStateIsDerivedFromRecordedFacts(t *testing.T) {
 		{agentsRunning("a1", "owner_match", false), "lost"},
 		{agentsRunning("a1", "pid", 0, "created", 0, "live_created", 0), "starting"},
 		{agentsRunning("a1", "pid", 0, "created", 0, "live_created", 0, "failed", "did not start"), "failed"},
-		{NewMap("name", "x", "untrusted", "is a junction or link"), "untrusted (is a junction or link)"},
-		{NewMap("name", "x"), "starting"},
+		{map[string]any{"name": "x", "untrusted": "is a junction or link"}, "untrusted (is a junction or link)"},
+		{map[string]any{"name": "x"}, "starting"},
 	}
 	for _, c := range cases {
 		if got := agentsDecode(t, c.rec).State(); got != c.want {
-			t.Errorf("%s: got %q want %q", JSONCompact(c.rec), got, c.want)
+			t.Errorf("%s: got %q want %q", mustJSON(t, c.rec), got, c.want)
 		}
 	}
 }
 
 func TestListPrintsEachAgentAndTheEnvironmentSession(t *testing.T) {
 	e := newAgentsEnv(t)
-	reply := agentsOk(NewMap("agents", []any{
+	reply := agentsOk(agentsList(t, "running",
 		agentsRunning("a1"), agentsRunning("a2", "rc", "0"),
-		NewMap("name", "evil", "untrusted", "is owned by another account"),
-	}, "env", "running"))
+		map[string]any{"name": "evil", "untrusted": "is owned by another account"},
+	))
 	r := e.run("remote-agent",
 		agentsRunOpts{transport: newAgentsFakeTransport(t, map[string]any{remoteAgentsWindowsList: reply})}, "--list", "winenv")
 	out, transport := r.stdout, r.transport
@@ -535,10 +564,10 @@ func TestListPrintsEachAgentAndTheEnvironmentSession(t *testing.T) {
 	if got := splitLines(out); strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("%q", got)
 	}
-	AssertEqualJSON(t, transport.args(remoteAgentsWindowsList), []any{NewMap("root", `~\agents`, "session", "coordenv")})
+	assertJSONEqual(t, transport.args(remoteAgentsWindowsList), `[{"root": "~\\agents", "session": "coordenv"}]`)
 	// PowerShell serializes a one-element array as an object.
 	out = e.run("remote-agent", agentsRunOpts{transport: newAgentsFakeTransport(t, map[string]any{
-		remoteAgentsWindowsList: agentsOk(NewMap("agents", agentsRunning("solo"), "env", "")),
+		remoteAgentsWindowsList: agentsOk(mustJSON(t, map[string]any{"agents": agentsRunning("solo"), "env": ""})),
 	})}, "--list", "win").stdout
 	if strings.Split(out, "\t")[0] != "solo" {
 		t.Fatalf("%q", out)
@@ -547,15 +576,15 @@ func TestListPrintsEachAgentAndTheEnvironmentSession(t *testing.T) {
 
 func TestLogDecodesUtf8AndBoundsLines(t *testing.T) {
 	e := newAgentsEnv(t)
-	reply := agentsOk(NewMap("text", "café — ok\nEXIT 0"))
+	reply := agentsOk(`{"text": "café — ok\nEXIT 0"}`)
 	r := e.run("remote-agent",
 		agentsRunOpts{transport: newAgentsFakeTransport(t, map[string]any{remoteAgentsWindowsTail: reply})},
 		"--log", "--lines", "5", "win", "a1")
 	if r.stdout != "café — ok\nEXIT 0\n" {
 		t.Fatalf("%q", r.stdout)
 	}
-	if n := r.transport.args(remoteAgentsWindowsTail)[0].(*Map).Get("lines"); !JSONEqual(n, 5) {
-		t.Fatal(n)
+	if args := decodeJSON[windowsTailArgs](t, string(r.transport.args(remoteAgentsWindowsTail)[0])); args.Lines != 5 {
+		t.Fatal(args.Lines)
 	}
 	for _, lines := range []string{"0", "10001"} {
 		agentsAssertUsage(t, e.run("remote-agent", agentsRunOpts{}, "--log", "--lines", lines, "win", "a1"), lines)
@@ -581,14 +610,14 @@ func TestVerificationRefusesMissingZeroReusedForeignOrOtherUsersPids(t *testing.
 			t.Errorf("verified with %v", kv)
 		}
 	}
-	if agentsDecode(t, NewMap("name", "a1")).verified() {
+	if agentsDecode(t, map[string]any{"name": "a1"}).verified() {
 		t.Fatal("empty record verified")
 	}
 }
 
 func TestStopKillsOnlyAVerifiedRunningAgent(t *testing.T) {
 	e := newAgentsEnv(t)
-	reply := agentsOk(NewMap("agents", []any{agentsRunning("a1"), agentsRunning("a2", "pid", 99)}, "env", ""))
+	reply := agentsOk(agentsList(t, "", agentsRunning("a1"), agentsRunning("a2", "pid", 99)))
 	r := e.run("remote-agent",
 		agentsRunOpts{transport: newAgentsFakeTransport(t, map[string]any{remoteAgentsWindowsList: reply})}, "--stop", "win", "a2")
 	if r.code != 0 {
@@ -605,7 +634,7 @@ func TestStopKillsOnlyAVerifiedRunningAgent(t *testing.T) {
 
 func TestStopNeverKillsAnUnverifiedFinishedOrUntrustedAgent(t *testing.T) {
 	e := newAgentsEnv(t)
-	for _, rec := range []*Map{
+	for _, rec := range []map[string]any{
 		agentsRunning("a1", "pid", 0, "created", 0, "live_created", 0),
 		agentsRunning("a1", "live_created", 0),
 		agentsRunning("a1", "live_created", 1),
@@ -613,19 +642,19 @@ func TestStopNeverKillsAnUnverifiedFinishedOrUntrustedAgent(t *testing.T) {
 		agentsRunning("a1", "owner_match", false),
 		agentsRunning("a1", "rc", "3"),
 		agentsRunning("a1", "stopped", true),
-		NewMap("name", "a1", "untrusted", "is a junction or link"),
+		{"name": "a1", "untrusted": "is a junction or link"},
 	} {
 		r := e.run("remote-agent", agentsRunOpts{
-			transport: newAgentsFakeTransport(t, map[string]any{remoteAgentsWindowsList: agentsOk(NewMap("agents", []any{rec}, "env", ""))}),
+			transport: newAgentsFakeTransport(t, map[string]any{remoteAgentsWindowsList: agentsOk(agentsList(t, "", rec))}),
 			kill: func(context.Context, string, string, string, string, int64, int64) error {
-				t.Fatalf("kill_tree called for %s", JSONCompact(rec))
+				t.Fatalf("kill_tree called for %s", mustJSON(t, rec))
 				return nil
 			},
 		}, "--stop", "win", "a1")
-		agentsAssertUsage(t, r, JSONCompact(rec))
+		agentsAssertUsage(t, r, mustJSON(t, rec))
 	}
 	r := e.run("remote-agent", agentsRunOpts{
-		transport: newAgentsFakeTransport(t, map[string]any{remoteAgentsWindowsList: agentsOk(NewMap("agents", []any{}, "env", ""))}),
+		transport: newAgentsFakeTransport(t, map[string]any{remoteAgentsWindowsList: agentsOk(agentsList(t, ""))}),
 		kill: func(context.Context, string, string, string, string, int64, int64) error {
 			t.Fatal("kill_tree called for a missing agent")
 			return nil
@@ -636,21 +665,19 @@ func TestStopNeverKillsAnUnverifiedFinishedOrUntrustedAgent(t *testing.T) {
 
 func TestKillTreeSendsTheVerifiedIdentityAsData(t *testing.T) {
 	newAgentsEnv(t)
-	var seen []*Map
+	var seen []agentsRequest
 	Patch(t, &remoteAgentsWindowsTransport, func(_ context.Context, host, line string, passthrough bool, timeout time.Duration) (*Proc, error) {
-		raw, _ := base64.StdEncoding.DecodeString(line)
-		seen = append(seen, Must(string(raw)).(*Map))
-		return &Proc{Stdout: agentsOk(NewMap("killed", 9))}, nil
+		seen = append(seen, agentsDecodeHeader(t, line))
+		return &Proc{Stdout: agentsOk(`{"killed": 9}`)}, nil
 	})
 	if err := remoteAgentsWindowsKillTreeImpl(context.Background(), "win", `D:\r`, "agent", "a1", 9, 123); err != nil {
 		t.Fatal(err)
 	}
-	if seen[0].Str("script") != remoteAgentsWindowsKill {
+	if seen[0].Script != remoteAgentsWindowsKill {
 		t.Fatal("not the kill script")
 	}
-	AssertEqualJSON(t, seen[0].Get("args"), NewMap("root", `D:\r`, "kind", "agent", "name", "a1", "pid", 9, "created", 123))
-	// The identity travels in this order.
-	if got := JSONCompact(seen[0].Get("args")); got != `{"root":"D:\\r","kind":"agent","name":"a1","pid":9,"created":123}` {
+	// The identity travels as data, in this order.
+	if got := string(seen[0].Args); got != `{"root":"D:\\r","kind":"agent","name":"a1","pid":9,"created":123}` {
 		t.Fatal(got)
 	}
 }
@@ -766,8 +793,8 @@ func TestRootMayNotSitUnderALink(t *testing.T) {
 func TestAgentEnvPipesTheCredentialWithoutPuttingItInArgv(t *testing.T) {
 	e := newAgentsEnv(t)
 	transport := newAgentsFakeTransport(t, map[string]any{
-		remoteAgentsWindowsEnvPrepare: agentsOk(NewMap("running", false)),
-		remoteAgentsWindowsEnv:        agentsOk("environment session started"),
+		remoteAgentsWindowsEnvPrepare: agentsOk(`{"running": false}`),
+		remoteAgentsWindowsEnv:        agentsOk(`"environment session started"`),
 	})
 	r := e.run("agent-env", agentsRunOpts{transport: transport}, "winenv")
 	if r.code != 0 || strings.TrimSpace(r.stdout) != "environment session started" {
@@ -780,13 +807,13 @@ func TestAgentEnvPipesTheCredentialWithoutPuttingItInArgv(t *testing.T) {
 	if c1.script != remoteAgentsWindowsEnvPrepare || c1.passthrough {
 		t.Fatal("first call")
 	}
-	if c1.args.Str("holder") != remoteAgentsWindowsHolder {
+	if decodeJSON[windowsEnvPrepareArgs](t, string(c1.args)).Holder != remoteAgentsWindowsHolder {
 		t.Fatal("holder script differs")
 	}
 	if c2.script != remoteAgentsWindowsEnv || !c2.passthrough {
 		t.Fatal("second call")
 	}
-	AssertEqualJSON(t, c2.args, NewMap("root", `~\agents`, "session", "coordenv"))
+	assertJSONEqual(t, c2.args, `{"root": "~\\agents", "session": "coordenv"}`)
 	// agentsNoRead fails the test if this process's stdin was read here.
 }
 
@@ -830,7 +857,7 @@ func TestTransportAppendsOnlyTheFirstStdinLineForPassthrough(t *testing.T) {
 
 func TestSecondAgentEnvSaysTheHolderIsAlreadyRunning(t *testing.T) {
 	e := newAgentsEnv(t)
-	transport := newAgentsFakeTransport(t, map[string]any{remoteAgentsWindowsEnvPrepare: agentsOk(NewMap("running", true))})
+	transport := newAgentsFakeTransport(t, map[string]any{remoteAgentsWindowsEnvPrepare: agentsOk(`{"running": true}`)})
 	r := e.run("agent-env", agentsRunOpts{transport: transport}, "winenv")
 	out, transport := r.stdout, r.transport
 	if !strings.Contains(out, "already running") || !strings.Contains(out, "--stop") {
@@ -858,14 +885,14 @@ func TestAgentEnvRequiresASessionAndPipedInput(t *testing.T) {
 func TestAgentEnvStopKillsOnlyTheVerifiedHolder(t *testing.T) {
 	e := newAgentsEnv(t)
 	kills := e.run("agent-env", agentsRunOpts{
-		transport: newAgentsFakeTransport(t, map[string]any{remoteAgentsWindowsHolderFacts: agentsOk(agentsRunning("holder"))}),
+		transport: newAgentsFakeTransport(t, map[string]any{remoteAgentsWindowsHolderFacts: agentsOk(mustJSON(t, agentsRunning("holder")))}),
 	}, "--stop", "winenv").kills
 	if fmt.Sprint(kills) != fmt.Sprint([]agentsKill{{"winenv", `~\agents`, "holder", "coordenv", 4242, agentsCreated}}) {
 		t.Fatal(kills)
 	}
-	for _, facts := range []*Map{agentsRunning("holder", "cmdline_match", false), agentsRunning("holder", "owner_match", false), NewMap("pid", 0)} {
+	for _, facts := range []map[string]any{agentsRunning("holder", "cmdline_match", false), agentsRunning("holder", "owner_match", false), {"pid": 0}} {
 		r := e.run("agent-env", agentsRunOpts{
-			transport: newAgentsFakeTransport(t, map[string]any{remoteAgentsWindowsHolderFacts: agentsOk(facts)}),
+			transport: newAgentsFakeTransport(t, map[string]any{remoteAgentsWindowsHolderFacts: agentsOk(mustJSON(t, facts))}),
 		}, "--stop", "winenv")
 		if len(r.kills) != 0 || !strings.Contains(r.stdout, "not running") {
 			t.Fatal(r.kills, r.stdout)
@@ -895,13 +922,15 @@ func TestPosixHostsKeepTheTmuxLaunch(t *testing.T) {
 	if len(r.transport.calls) != 0 || len(calls) != 1 {
 		t.Fatal(r.transport.calls, calls)
 	}
-	AssertEqualJSON(t, ToAny(calls[0].argv), []any{"bash", "-c", remoteAgentsStart, "remote-agent", "~/src/project", "a1", ""})
-	files := Must(calls[0].o.Input).(*Map)
-	if !strings.Contains(files.Str("run.sh"), `claude --model m -p "$(cat "$dir/prompt.md")"`) {
-		t.Fatal(files.Str("run.sh"))
+	if want := []string{"bash", "-c", remoteAgentsStart, "remote-agent", "~/src/project", "a1", ""}; !slices.Equal(calls[0].argv, want) {
+		t.Fatalf("%q", calls[0].argv)
 	}
-	if files.Str("prompt.md") != "\ufeffFix \"it\" & $(rm) %PATH% — café\n" {
-		t.Fatalf("%q", files.Str("prompt.md"))
+	files := decodeJSON[map[string]string](t, calls[0].o.Input)
+	if !strings.Contains(files["run.sh"], `claude --model m -p "$(cat "$dir/prompt.md")"`) {
+		t.Fatal(files["run.sh"])
+	}
+	if files["prompt.md"] != "\ufeffFix \"it\" & $(rm) %PATH% — café\n" {
+		t.Fatalf("%q", files["prompt.md"])
 	}
 	if got := e.agentStatus("a1"); got != "starting" {
 		t.Fatal(got)
@@ -990,14 +1019,10 @@ remote_agents = true
 		os.RemoveAll(calls)
 		os.MkdirAll(calls, 0o755)
 	}
-	header := func(n int) (*Map, string) {
+	header := func(n int) (agentsRequest, string) {
 		stdin := c.ReadFile(filepath.Join(calls, fmt.Sprintf("stdin.%d", n)))
 		line, rest, _ := strings.Cut(stdin, "\n")
-		raw, err := base64.StdEncoding.DecodeString(line)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return Must(string(raw)).(*Map), rest
+		return agentsDecodeHeader(t, line), rest
 	}
 	prompt := filepath.Join(c.Root, "prompt.md")
 	c.WriteFile(prompt, "fix it\n")
@@ -1013,7 +1038,7 @@ remote_agents = true
 		{"remote-agent", "nowhere"},
 	} {
 		reset()
-		if r := c.Try(args...); r.Code != 2 {
+		if r := c.Invoke(args...); r.Code != 2 {
 			t.Fatalf("%v: %+v", args, r)
 		}
 		if entries, _ := os.ReadDir(calls); len(entries) != 0 {
@@ -1022,9 +1047,9 @@ remote_agents = true
 	}
 
 	reset()
-	reply("reply", "banner\n"+agentsOk(NewMap("agents", []any{
-		agentsRunning("a1"), agentsRunning("a2", "rc", 0), NewMap("name", "evil", "untrusted", "is owned by another account"),
-	}, "env", "running")))
+	reply("reply", "banner\n"+agentsOk(agentsList(t, "running",
+		agentsRunning("a1"), agentsRunning("a2", "rc", 0), map[string]any{"name": "evil", "untrusted": "is owned by another account"},
+	)))
 	r := c.Command("remote-agent", "--list", "winenv")
 	want := "a1\trunning\t2026-01-01T00:00:00Z\na2\texited 0\t2026-01-01T00:00:00Z\n" +
 		"evil\tuntrusted (is owned by another account)\t-\nenvironment session coordenv: running\n"
@@ -1032,63 +1057,66 @@ remote_agents = true
 		t.Fatalf("%q", r.Stdout)
 	}
 	argv := splitLines(c.ReadFile(filepath.Join(calls, "argv.1")))
-	AssertEqualJSON(t, ToAny(argv), ToAny([]string{"-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "winenv-alias",
-		"powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", remoteAgentsWindowsBootEncoded}))
+	if want := []string{"-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "winenv-alias",
+		"powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", remoteAgentsWindowsBootEncoded}; !slices.Equal(argv, want) {
+		t.Fatalf("%q", argv)
+	}
 	head, rest := header(1)
-	if head.Str("script") != remoteAgentsWindowsList || rest != "" {
+	if head.Script != remoteAgentsWindowsList || rest != "" {
 		t.Fatal("list header")
 	}
-	AssertEqualJSON(t, head.Get("args"), NewMap("root", `~\agents`, "session", "coordenv"))
+	assertJSONEqual(t, head.Args, `{"root": "~\\agents", "session": "coordenv"}`)
 
 	reset()
-	reply("reply", agentsOk(NewMap("text", "café — ok\nEXIT 0")))
+	reply("reply", agentsOk(`{"text": "café — ok\nEXIT 0"}`))
 	if r := c.Command("remote-agent", "--log", "--lines", "3", "win", "a1"); r.Stdout != "café — ok\nEXIT 0\n" {
 		t.Fatalf("%q", r.Stdout)
 	}
 	head, _ = header(1)
-	AssertEqualJSON(t, head.Get("args"), NewMap("root", `D:\src\project\out\agents`, "name", "a1", "lines", 3))
+	assertJSONEqual(t, head.Args, `{"root": "D:\\src\\project\\out\\agents", "name": "a1", "lines": 3}`)
 
 	reset()
 	reply("reply", agentsError("no agents on this host"))
-	if r := c.Try("remote-agent", "--list", "win"); r.Code != 2 || !strings.Contains(r.Stderr, "pr-coord remote-agent: no agents on this host") {
+	if r := c.Invoke("remote-agent", "--list", "win"); r.Code != 2 || !strings.Contains(r.Stderr, "pr-coord remote-agent: no agents on this host") {
 		t.Fatalf("%+v", r)
 	}
 	reset()
 	reply("reply", "")
 	c.WriteFile(filepath.Join(calls, "stderr"), "** banner\n#< CLIXML\r\n<Objs><S S=\"Error\">a &lt;b&gt;_x000D__x000A_</S><S S=\"Error\">c_x000A_</S></Objs>")
-	if r := c.Try("remote-agent", "--list", "win"); r.Code != 2 || !strings.Contains(r.Stderr, "pr-coord remote-agent: a <b>; c\n") {
+	if r := c.Invoke("remote-agent", "--list", "win"); r.Code != 2 || !strings.Contains(r.Stderr, "pr-coord remote-agent: a <b>; c\n") {
 		t.Fatalf("%+v", r)
 	}
 	reset()
 	reply("reply", "")
-	if r := c.Try("remote-agent", "--stop", "win", "a1"); r.Code != 2 || !strings.Contains(r.Stderr, "pr-coord remote-agent: no reply from win\n") {
+	if r := c.Invoke("remote-agent", "--stop", "win", "a1"); r.Code != 2 || !strings.Contains(r.Stderr, "pr-coord remote-agent: no reply from win\n") {
 		t.Fatalf("%+v", r)
 	}
 
 	reset()
-	reply("reply", agentsOk(NewMap("pid", 0)))
+	reply("reply", agentsOk(`{"pid": 0}`))
 	if r := c.Command("agent-env", "--stop", "winenv"); r.Stdout != "environment session is not running\n" {
 		t.Fatalf("%q", r.Stdout)
 	}
 	head, _ = header(1)
-	if head.Str("script") != remoteAgentsWindowsHolderFacts {
+	if head.Script != remoteAgentsWindowsHolderFacts {
 		t.Fatal("holder facts header")
 	}
 
 	// The credential travels only on the second call's stdin, after the header.
 	reset()
-	reply("reply.1", agentsOk(NewMap("running", false)))
-	reply("reply.2", agentsOk("environment session started"))
+	reply("reply.1", agentsOk(`{"running": false}`))
+	reply("reply.2", agentsOk(`"environment session started"`))
 	r = c.Run(Opts{Check: true, Stdin: "tok3n_value\nmore\n"}, "agent-env", "winenv")
 	if r.Stdout != "environment session started\n" {
 		t.Fatalf("%q", r.Stdout)
 	}
 	head, rest = header(1)
-	if head.Str("script") != remoteAgentsWindowsEnvPrepare || rest != "" || head.Map("args").Str("holder") != remoteAgentsWindowsHolder {
+	if head.Script != remoteAgentsWindowsEnvPrepare || rest != "" ||
+		decodeJSON[windowsEnvPrepareArgs](t, string(head.Args)).Holder != remoteAgentsWindowsHolder {
 		t.Fatal("prepare call")
 	}
 	head, rest = header(2)
-	if head.Str("script") != remoteAgentsWindowsEnv || rest != "tok3n_value\n" {
+	if head.Script != remoteAgentsWindowsEnv || rest != "tok3n_value\n" {
 		t.Fatalf("env call stdin %q", rest)
 	}
 	for _, n := range []int{1, 2} {
@@ -1097,7 +1125,7 @@ remote_agents = true
 		}
 	}
 	reset()
-	reply("reply", agentsOk(NewMap("running", true)))
+	reply("reply", agentsOk(`{"running": true}`))
 	if r := c.Run(Opts{Check: true, Stdin: "tok\n"}, "agent-env", "winenv"); !strings.Contains(r.Stdout, "already running") {
 		t.Fatalf("%q", r.Stdout)
 	}

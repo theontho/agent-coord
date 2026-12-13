@@ -119,29 +119,12 @@ func TestTrainStopsAfterTwoIdenticalFailuresAcrossHandoffs(t *testing.T) {
 	}
 }
 
-func landingReviewRow(head string) *Map {
-	return NewMap(
-		"state", "OPEN",
-		"isDraft", false,
-		"headRefOid", head,
-		"baseRefName", "trunk",
-		"author", NewMap("login", "owner"),
-		"isCrossRepository", false,
-		"labels", NewMap("nodes", []any{}, "pageInfo", NewMap("hasNextPage", false)),
-		"reviewThreads", NewMap("nodes", []any{}, "pageInfo", NewMap("hasNextPage", false)),
-		"reviewDecision", nil,
-		"mergeQueueEntry", nil,
-		"mergeable", "MERGEABLE",
-		"mergeStateStatus", "CLEAN",
-	)
-}
-
 func TestTrainRechecksTransientEnqueueRejectionAndParksAfterTwo(t *testing.T) {
 	c := NewFixture(t)
 	landingInProcess(c)
 	head := strings.Repeat("a", 40)
-	row := landingReviewRow(head)
-	var reads []*Map // landing.review side effects; empty means return row
+	row := landingOpenPR(head)
+	var reads []PullRequest // landing.review side effects; empty means return row
 	var checks []bool
 	checksReturn := false
 	checkCalls, merges, delays := 0, 0, 0
@@ -156,7 +139,7 @@ func TestTrainRechecksTransientEnqueueRejectionAndParksAfterTwo(t *testing.T) {
 			if len(reads) > 0 {
 				current, reads = reads[0], reads[1:]
 			}
-			return &Proc{Stdout: JSONCompact(NewMap("data", NewMap("repository", NewMap("pullRequest", current))))}, nil
+			return &Proc{Stdout: landingPullResponse(t, current)}, nil
 		case len(args) > 1 && args[0] == "pr" && args[1] == "checks":
 			checkCalls++
 			ready := checksReturn
@@ -174,7 +157,7 @@ func TestTrainRechecksTransientEnqueueRejectionAndParksAfterTwo(t *testing.T) {
 		t.Fatalf("unexpected gh %v", args)
 		return nil, nil
 	})
-	Patch(t, &trainReview, func(context.Context, int) (*PullRequest, error) { return landingPR(t, row), nil })
+	Patch(t, &trainReview, func(context.Context, int) (*PullRequest, error) { current := row; return &current, nil })
 	Patch(t, &trainSh, func(context.Context, []string, string, time.Duration) (int, string, error) { return 0, "", nil })
 	Patch(t, &trainSleep, func(context.Context, time.Duration) error { delays++; return nil })
 
@@ -200,7 +183,9 @@ func TestTrainRechecksTransientEnqueueRejectionAndParksAfterTwo(t *testing.T) {
 	checks = []bool{false, true}
 	// enqueue_result reads the review twice per attempt; only the attempt's
 	// first read matters once the gate rejects.
-	reads = []*Map{row, row.Copy().Set("headRefOid", strings.Repeat("b", 40))}
+	changed := row
+	changed.HeadRefOid = strings.Repeat("b", 40)
+	reads = []PullRequest{row, changed}
 	if queued, err := trainEnqueueChecked(ctx, 9, head, nil); err != nil || queued {
 		t.Fatalf("enqueued a changed head: %v", err)
 	}
@@ -227,43 +212,57 @@ func TestIssue37UnstableHeadNeedsAPassingGateAndOnlyLocalFailures(t *testing.T) 
 		return 1
 	})
 	head := strings.Repeat("a", 40)
-	pr := landingReviewRow(head).Set("mergeStateStatus", "UNSTABLE")
-	cases := asList(Must(c.ReadFile(filepath.Join(toolDir(), "fixtures", "hosted-fallback-rollup.json"))))
+	pr := landingOpenPR(head)
+	pr.MergeStateStatus = "UNSTABLE"
+	// Each case is a paged status check rollup of head (GraphQL union
+	// nodes, served as written), the readiness gate's bucket and whether
+	// the train may enqueue.
+	type rollupCase struct {
+		Name      string              `json:"name"`
+		Enqueue   bool                `json:"enqueue"`
+		Gate      string              `json:"gate"`
+		WrongHead bool                `json:"wrong_head"`
+		Pages     [][]json.RawMessage `json:"pages"`
+	}
+	cases := readJSONFile[[]rollupCase](t, filepath.Join(toolDir(), "fixtures", "hosted-fallback-rollup.json"))
 	merge := filepath.Join(c.Root, "merge")
-	var scenario *Map
+	var scenario rollupCase
 	c.Handle("gh", func(inv *Invocation) int {
 		args := inv.Args[1:]
 		switch {
 		case args[0] == "api" && strings.HasSuffix(args[len(args)-1], "/stacks?pull_request=7"):
 			inv.Printf("HTTP/2 200 OK\n\n[]\n")
 		case inv.Prefix("api", "graphql"):
-			var data *Map
 			if strings.Contains(args[3], "pullRequest(number:7)") {
-				data = NewMap("pullRequest", pr)
-			} else {
-				if !strings.Contains(args[3], `object(oid:"`+head+`")`) {
-					t.Errorf("unexpected query %v", args)
-				}
-				pages := scenario.List("pages")
-				page := 0
-				if strings.Contains(args[3], `after:"next"`) {
-					page = 1
-				}
-				more := page+1 < len(pages)
-				var cursor any
-				if more {
-					cursor = "next"
-				}
-				oid := head
-				if Truthy(scenario.Get("wrong_head")) {
-					oid = strings.Repeat("b", 40)
-				}
-				data = NewMap("object", NewMap("oid", oid, "statusCheckRollup", NewMap("contexts", NewMap(
-					"nodes", pages[page], "pageInfo", NewMap("hasNextPage", more, "endCursor", cursor)))))
+				inv.Printf("%s\n", landingPullResponse(t, pr))
+				break
 			}
-			inv.Printf("%s\n", JSONCompact(NewMap("data", NewMap("repository", data))))
+			if !strings.Contains(args[3], `object(oid:"`+head+`")`) {
+				t.Errorf("unexpected query %v", args)
+			}
+			pages := scenario.Pages
+			page := 0
+			if strings.Contains(args[3], `after:"next"`) {
+				page = 1
+			}
+			more := page+1 < len(pages)
+			cursor := "null"
+			if more {
+				cursor = `"next"`
+			}
+			oid := head
+			if scenario.WrongHead {
+				oid = strings.Repeat("b", 40)
+			}
+			inv.Printf(`{"data": {"repository": {"object": {"oid": %s, "statusCheckRollup": {"contexts": {`+
+				`"nodes": %s, "pageInfo": {"hasNextPage": %t, "endCursor": %s}}}}}}}`+"\n",
+				jsonQuote(oid), mustJSON(t, pages[page]), more, cursor)
 		case inv.Prefix("pr", "checks"):
-			inv.Printf("%s\n", JSONCompact([]any{NewMap("name", "required", "bucket", scenario.GetOr("gate", "pass"))}))
+			gate := scenario.Gate
+			if gate == "" {
+				gate = "pass"
+			}
+			inv.Printf(`[{"name": "required", "bucket": %s}]`+"\n", jsonQuote(gate))
 		case inv.Prefix("pr", "merge"):
 			os.WriteFile(merge, []byte(inv.After("--match-head-commit")), 0o644)
 		default:
@@ -274,14 +273,14 @@ func TestIssue37UnstableHeadNeedsAPassingGateAndOnlyLocalFailures(t *testing.T) 
 	})
 	landingInProcess(c)
 	for _, tc := range cases {
-		name := IdxStr(tc, "name")
-		Unlink(merge)
-		scenario = tc.(*Map)
+		name := tc.Name
+		os.Remove(merge)
+		scenario = tc
 		outcome, _, _, err := landingEnqueueResult(context.Background(), 7, head, false, nil)
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
-		if Truthy(tc.(*Map).Get("enqueue")) {
+		if tc.Enqueue {
 			if outcome != EnqueueQueued || c.ReadFile(merge) != head {
 				t.Fatalf("%s: %v", name, outcome)
 			}
@@ -324,13 +323,16 @@ func TestIssue43RetryRefreshesOnlyWhenMainFixedTheFailure(t *testing.T) {
 		}
 		return 0
 	})
-	var history *Map
+	// history is each main commit's check runs.
+	var history map[string][]runJob
 	shaRe := regexp.MustCompile(`commits/([0-9a-f]+)/check-runs`)
 	c.Handle("gh", func(inv *Invocation) int {
 		for _, a := range inv.Args {
-			if m := shaRe.FindStringSubmatch(a); m != nil && history.Has(m[1]) {
-				inv.Printf("%s\n", JSONCompact([]any{NewMap("check_runs", history.Get(m[1]))}))
-				return 0
+			if m := shaRe.FindStringSubmatch(a); m != nil {
+				if runs, ok := history[m[1]]; ok {
+					inv.Printf(`[{"check_runs": %s}]`+"\n", mustJSON(t, runs))
+					return 0
+				}
 			}
 		}
 		return 1
@@ -341,16 +343,16 @@ func TestIssue43RetryRefreshesOnlyWhenMainFixedTheFailure(t *testing.T) {
 		{Name: "unit", Bucket: "fail"},
 		{Name: "lint", Bucket: "pass"},
 	}
-	var calls []any
+	var calls []string
 	Patch(t, &trainStatus, func(_ context.Context, n int, stage, note string) error {
-		calls = append(calls, []any{"status", stage})
+		calls = append(calls, "status "+stage)
 		return nil
 	})
 	Patch(t, &trainRefreshToDraft, func(_ context.Context, n int, wt, branch, h string, active func() bool) error {
-		calls = append(calls, []any{"refresh", n, branch, h})
+		calls = append(calls, fmt.Sprintf("refresh %d %s %s", n, branch, h))
 		return nil
 	})
-	run := func(h *Map, rows []CheckRow, stacked bool) (bool, []any) {
+	run := func(h map[string][]runJob, rows []CheckRow, stacked bool) (bool, []string) {
 		history = h
 		calls = nil
 		handled, err := trainRefreshIfMainFixed(context.Background(), 7, "wt", "feature", head, rows, stacked, trainAlways)
@@ -359,28 +361,29 @@ func TestIssue43RetryRefreshesOnlyWhenMainFixedTheFailure(t *testing.T) {
 		}
 		return handled, calls
 	}
-	runs := func(conclusion any, status string, names ...string) []any {
-		out := []any{}
+	runs := func(conclusion, status string, names ...string) []runJob {
+		out := []runJob{}
 		for _, name := range names {
-			out = append(out, NewMap("name", name, "status", status, "conclusion", conclusion))
+			out = append(out, runJob{Name: name, Status: status, Conclusion: conclusion})
 		}
 		return out
 	}
 	red := runs("failure", "completed", "required", "unit")
 	green := runs("success", "completed", "required", "unit")
 	// Main was red at the PR's merge-base and is green now: refresh with main.
-	handled, got := run(NewMap(fork, red, first, red, tip, green), rows, false)
+	handled, got := run(map[string][]runJob{fork: red, first: red, tip: green}, rows, false)
 	if !handled {
 		t.Fatal("not handled")
 	}
-	AssertEqualJSON(t, got[0], []any{"status", "fixing"})
-	AssertEqualJSON(t, got[len(got)-1], []any{"refresh", 7, "feature", head})
+	if got[0] != "status fixing" || got[len(got)-1] != "refresh 7 feature "+head {
+		t.Fatalf("calls %q", got)
+	}
 	// A pending main tip falls back to the latest completed main commit.
-	pending := runs(nil, "in_progress", "required", "unit")
-	if handled, _ := run(NewMap(fork, red, first, green, tip, pending), rows, false); !handled {
+	pending := runs("", "in_progress", "required", "unit")
+	if handled, _ := run(map[string][]runJob{fork: red, first: green, tip: pending}, rows, false); !handled {
 		t.Fatal("pending tip not handled")
 	}
-	none := func(history *Map, rows []CheckRow, stacked bool) {
+	none := func(history map[string][]runJob, rows []CheckRow, stacked bool) {
 		t.Helper()
 		handled, got := run(history, rows, stacked)
 		if handled || len(got) != 0 {
@@ -388,82 +391,76 @@ func TestIssue43RetryRefreshesOnlyWhenMainFixedTheFailure(t *testing.T) {
 		}
 	}
 	// Stacked PRs are never refreshed by the train.
-	none(NewMap(fork, red, tip, green), rows, true)
+	none(map[string][]runJob{fork: red, tip: green}, rows, true)
 	// The checks passed on main at the merge-base: a real PR failure, recheck.
-	none(NewMap(fork, green, tip, green), rows, false)
+	none(map[string][]runJob{fork: green, tip: green}, rows, false)
 	// Main is still red for one of the checks: recheck, do not refresh.
 	stillRed := append(runs("success", "completed", "required"), runs("failure", "completed", "unit")...)
-	none(NewMap(fork, red, tip, stillRed), rows, false)
+	none(map[string][]runJob{fork: red, tip: stillRed}, rows, false)
 	// A failing check main never ran is not main's failure.
 	extra := append(append([]CheckRow{}, rows...), CheckRow{Name: "extra", Bucket: "fail"})
-	none(NewMap(fork, red, tip, green), extra, false)
+	none(map[string][]runJob{fork: red, tip: green}, extra, false)
 	// Unreadable main history never refreshes.
-	none(NewMap(tip, green), rows, false)
+	none(map[string][]runJob{tip: green}, rows, false)
 }
 
 func TestQueueRebuildRetryWaitsForHoldAndNeverUsesADifferentHead(t *testing.T) {
 	c := NewFixture(t)
-	state := filepath.Join(c.Root, "enqueue")
+	enqueued := filepath.Join(c.Root, "enqueue")
 	var head string
 	c.Handle("gh", func(inv *Invocation) int {
 		args := inv.Args[1:]
-		var data any
+		var out string
 		switch {
 		case inv.Prefix("pr", "view"):
 			st := "OPEN"
-			if Exists(state) {
+			if Exists(enqueued) {
 				st = "MERGED"
 			}
-			data = NewMap("state", st, "headRefOid", head)
+			out = mustJSON(t, prView{State: st, HeadRefOid: head})
 		case args[0] == "api" && strings.HasSuffix(args[len(args)-1], "/stacks?pull_request=7"):
-			inv.Printf("HTTP/2 200 OK\n\n")
-			data = []any{}
+			out = "HTTP/2 200 OK\n\n[]"
 		case inv.Prefix("api", "graphql"):
-			pull := NewMap("mergeQueueEntry", nil, "isDraft", false, "baseRefName", "trunk",
-				"state", "OPEN", "author", NewMap("login", "owner"), "isCrossRepository", false,
-				"labels", NewMap("nodes", []any{}, "pageInfo", NewMap("hasNextPage", false)),
-				"reviewThreads", NewMap("nodes", []any{}, "pageInfo", NewMap("hasNextPage", false)),
-				"mergeable", "MERGEABLE", "mergeStateStatus", "CLEAN", "reviewDecision", nil,
-				"timelineItems", NewMap("nodes", []any{NewMap("reason", "failed_checks", "createdAt", "2026-01-01T00:00:00Z")}),
-				"headRefOid", head)
-			data = NewMap("data", NewMap("repository", NewMap("pullRequest", pull)))
+			pull := landingOpenPR(head)
+			pull.TimelineItems.Nodes = []QueueEvent{{Reason: "failed_checks", CreatedAt: "2026-01-01T00:00:00Z"}}
+			out = landingPullResponse(t, pull)
 		case inv.Prefix("run", "list"):
-			data = []any{NewMap("databaseId", 10, "headBranch", "gh-readonly-queue/trunk/pr-7-a")}
+			out = `[{"databaseId": 10, "headBranch": "gh-readonly-queue/trunk/pr-7-a"}]`
 		case inv.Prefix("run", "view"):
-			data = NewMap("jobs", []any{NewMap("name", "test", "conclusion", "cancelled")})
+			out = `{"jobs": [{"name": "test", "conclusion": "cancelled"}]}`
 		case inv.Prefix("pr", "checks"):
-			data = []any{NewMap("name", "required", "bucket", "pass")}
+			out = `[{"name": "required", "bucket": "pass"}]`
 		case inv.Prefix("pr", "merge"):
-			os.WriteFile(state, []byte(inv.After("--match-head-commit")), 0o644)
-			data = NewMap()
+			os.WriteFile(enqueued, []byte(inv.After("--match-head-commit")), 0o644)
+			out = `{}`
 		default:
 			t.Errorf("unexpected fake gh invocation: %v", args)
 			return 1
 		}
-		inv.Printf("%s\n", JSONCompact(data))
+		inv.Printf("%s\n", out)
 		return 0
 	})
 	for _, head = range []string{"expected", "changed"} {
 		landingInProcess(c)
 		hold := filepath.Join(P.Data, "locks/hold")
-		WriteText(hold, "")
-		Patch(t, &trainSleep, func(context.Context, time.Duration) error { Unlink(hold); return nil })
+		os.WriteFile(hold, nil, 0o644)
+		Patch(t, &trainSleep, func(context.Context, time.Duration) error { os.Remove(hold); return nil })
 		result, err := trainWaitMergedOrRemoved(context.Background(), 7, "expected", "2026-01-01T00:00:00Z", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if head == "expected" {
-			if c.ReadFile(state) != "expected" || !result {
+			if c.ReadFile(enqueued) != "expected" || !result {
 				t.Fatalf("result %v", result)
 			}
-			Unlink(state)
+			os.Remove(enqueued)
 		} else {
-			if Exists(state) || result {
+			if Exists(enqueued) || result {
 				t.Fatalf("result %v", result)
 			}
 			rows := landingQuestions(c)
-			if !strings.Contains(IdxStr(rows, 0, "question"), "could not safely enqueue") {
-				t.Fatalf("questions %s", JSONCompact(rows))
+			if len(rows) == 0 || !strings.Contains(rows[0].Question, "could not safely enqueue") {
+				t.Fatalf("questions %s", mustJSON(t, rows))
 			}
 		}
 	}

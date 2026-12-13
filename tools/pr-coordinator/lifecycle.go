@@ -3,6 +3,7 @@ package main
 // Refresh the coordinator's PR lifecycle snapshot (GitHub + local evidence).
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -48,22 +49,29 @@ timelineItems(first:100 %s itemTypes:[%s]) {
 	lifecycleStatus = "context state created_at target_url description"
 )
 
-// lifecycleGhRun runs gh for the collector (patched by tests).
-var lifecycleGhRun = Run
-
-// lifecycleGh runs gh and returns its output; it panics (as Run does) when
-// gh fails.
-func lifecycleGh(args ...string) []byte {
-	return []byte(lifecycleGhRun(GhArgv(args...), RunOpts{Timeout: 90, Capture: true, Check: true}).Stdout)
+// lifecycleGh runs gh and returns its output.
+func lifecycleGh(args ...string) ([]byte, error) {
+	p, err := runCapture(context.Background(), GhArgv(args...), 90*time.Second)
+	if err == nil {
+		err = checkExit(p)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return []byte(p.Stdout), nil
 }
 
 // lifecycleRest fetches every page of a REST list; query pairs follow
 // per_page=100 in order. resultKey names the list in each page, or "" when
 // the page is the list.
-func lifecycleRest[T any](path, resultKey string, query ...[2]any) ([]T, error) {
-	suffix := queryString(append([][2]any{{"per_page", 100}}, query...)...)
+func lifecycleRest[T any](path, resultKey string, query ...[2]string) ([]T, error) {
+	suffix := queryString(append([][2]string{{"per_page", "100"}}, query...)...)
+	raw, err := lifecycleGh("api", "--paginate", "--slurp", fmt.Sprintf("repos/%s/%s?%s", P.Repo, path, suffix))
+	if err != nil {
+		return nil, err
+	}
 	var pages []json.RawMessage
-	if err := json.Unmarshal(lifecycleGh("api", "--paginate", "--slurp", fmt.Sprintf("repos/%s/%s?%s", P.Repo, path, suffix)), &pages); err != nil {
+	if err := json.Unmarshal(raw, &pages); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	out := []T{}
@@ -127,7 +135,11 @@ func lifecycleGraphql(cursors []lifecycleCursor) (map[string]*ghPRPage, error) {
 		} `json:"data"`
 		Errors json.RawMessage `json:"errors"`
 	}
-	if err := json.Unmarshal(lifecycleGh("api", "graphql", "-f", "query="+query), &result); err != nil {
+	out, err := lifecycleGh("api", "graphql", "-f", "query="+query)
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(out, &result); err != nil {
 		return nil, fmt.Errorf("GraphQL: %w", err)
 	}
 	if len(result.Errors) > 0 && !isEmptyJSON(result.Errors) {
@@ -167,25 +179,18 @@ func (c *lifecycleCache) fresh(key string, ttl int) bool {
 	return rec != nil && rec.At+ttl > c.now
 }
 
-// lifecycleErrorText is the error output of a failed command, or its message.
-func lifecycleErrorText(e *PyErr) string {
-	if e.Stderr != "" {
-		return e.Stderr
-	}
-	return e.Msg
-}
-
-// lifecycleFetch runs fetch; a failed command or an unreadable reply is
-// returned as text.
+// lifecycleFetch runs fetch; a failure is returned as text: a failed
+// command's error output, else the error's message.
 func lifecycleFetch[T any](fetch func() (T, error)) (value T, failure string) {
-	var err error
-	if e := Try(func() { value, err = fetch() }, "SubprocessError", "ValueError", "KeyError", "OSError"); e != nil {
-		return value, lifecycleErrorText(e)
+	value, err := fetch()
+	var exit *ExitError
+	switch {
+	case err == nil:
+		return value, ""
+	case errors.As(err, &exit) && exit.Stderr != "":
+		return value, exit.Stderr
 	}
-	if err != nil {
-		return value, err.Error()
-	}
-	return value, ""
+	return value, err.Error()
 }
 
 // cacheGet returns the cached value under key, fetching it again when it is
@@ -204,7 +209,7 @@ func cacheGet[T any](c *lifecycleCache, key string, ttl int, fetch func() (T, er
 		}
 		c.mu.Lock()
 		if failure != "" {
-			c.errors = append(c.errors, fmt.Sprintf("%s: %s", key, lmPrefix(strings.TrimSpace(failure), 180)))
+			c.errors = append(c.errors, fmt.Sprintf("%s: %s", key, runePrefix(strings.TrimSpace(failure), 180)))
 		} else {
 			c.data[key] = &lcRecord{At: c.now, Value: raw}
 		}
@@ -232,15 +237,15 @@ func (c *lifecycleCache) Timelines(numbers []int) []lifecyclePR {
 		if saved != nil {
 			_ = json.Unmarshal(saved.Value, &value)
 		}
-		closed := lcStamp(value.ClosedAt)
-		if lmTruthy(closed) && closed > c.now-2*lifecycleModelDay {
+		closed := lcTime(value.ClosedAt)
+		if timeSet(closed) && *closed > c.now-2*lifecycleModelDay {
 			for _, e := range value.Events {
 				if e.Typename == "PullRequestReview" && e.State == "" {
 					return 0
 				}
 			}
 		}
-		if lmTruthy(closed) && saved != nil && saved.At > closed+600 {
+		if timeSet(closed) && saved != nil && saved.At > *closed+600 {
 			return 7 * lifecycleModelDay
 		}
 		return 240
@@ -260,7 +265,7 @@ func (c *lifecycleCache) Timelines(numbers []int) []lifecyclePR {
 		}
 		page, failure := lifecycleFetch(func() (map[string]*ghPRPage, error) { return lifecycleGraphql(cursors) })
 		if failure != "" {
-			c.errors = append(c.errors, "PR timelines: "+lmPrefix(strings.TrimSpace(failure), 180))
+			c.errors = append(c.errors, "PR timelines: "+runePrefix(strings.TrimSpace(failure), 180))
 		}
 		maps.Copy(first, page)
 	}
@@ -327,7 +332,7 @@ func lifecycleLocalHistory(s *state.State, now int) (*lcHistory, error) {
 	history := &lcHistory{Log: []state.LogEntry{}, Certs: []state.Cert{}}
 	seen := map[state.LogEntry]bool{}
 	for _, item := range slices.Concat(saved.Log, s.Log) {
-		if at := lcStamp(item.At); at == lmNone || at < cutoff {
+		if at, ok := lcInstant(item.At); !ok || at < cutoff {
 			continue
 		}
 		key := state.LogEntry{At: item.At, Text: item.Text}
@@ -343,7 +348,7 @@ func lifecycleLocalHistory(s *state.State, now int) (*lcHistory, error) {
 	}
 	index := map[certKey]int{}
 	for _, c := range slices.Concat(saved.Certs, s.Certs) {
-		if at := lmOr(lcStamp(c.At), 0); at < cutoff {
+		if at := timeOr(lcTime(c.At), 0); at < cutoff {
 			continue
 		}
 		key := certKey{c.PR, c.Target, c.SHA, c.Status, c.At}
@@ -484,30 +489,30 @@ func lifecycleCollect() error {
 		if pr == nil {
 			continue
 		}
-		merged := lcStamp(pr.MergedAt)
-		if pr.State == "OPEN" || (lmTruthy(merged) && merged >= now-7*lifecycleModelDay) {
-			reviews = append(reviews, lcReviewRound{PR: item.N, Merged: lcOpt(merged),
+		merged := lcTime(pr.MergedAt)
+		if pr.State == "OPEN" || (timeSet(merged) && *merged >= now-7*lifecycleModelDay) {
+			reviews = append(reviews, lcReviewRound{PR: item.N, Merged: merged,
 				Rounds: lifecycleModelReviewRounds(pr.Events, reviewer)})
 		}
-		if pr.State == "OPEN" || (pr.MergedAt != "" && merged >= now-2*lifecycleModelDay) {
+		if pr.State == "OPEN" || (merged != nil && *merged >= now-2*lifecycleModelDay) {
 			selected = append(selected, item)
 		}
 	}
 	since := IsoFormat(time.Unix(int64(now-3*lifecycleModelDay), 0).UTC())
 	groups := cacheGet(cache, "merge_groups", 240, func() ([]ghRun, error) {
-		return lifecycleRest[ghRun]("actions/runs", "workflow_runs", [2]any{"event", "merge_group"}, [2]any{"created", ">=" + since})
+		return lifecycleRest[ghRun]("actions/runs", "workflow_runs", [2]string{"event", "merge_group"}, [2]string{"created", ">=" + since})
 	}, 0)
 	collectPR := func(item lifecyclePR) *lcSeries {
 		n, pr := item.N, item.PR
-		merged := lcStamp(pr.MergedAt)
-		settled := lmTruthy(merged) && now > merged+600
+		merged := lcTime(pr.MergedAt)
+		settled := timeSet(merged) && now > *merged+600
 		stable, finalizedAfter := 240, 0
 		if settled {
-			stable, finalizedAfter = 7*lifecycleModelDay, merged+600
+			stable, finalizedAfter = 7*lifecycleModelDay, *merged+600
 		}
 		runs := cacheGet(cache, fmt.Sprintf("branch:%d:%s", n, pr.HeadRefName), stable, func() ([]ghRun, error) {
 			return lifecycleRest[ghRun]("actions/runs", "workflow_runs",
-				[2]any{"event", "pull_request"}, [2]any{"branch", pr.HeadRefName}, [2]any{"created", ">=" + pr.CreatedAt})
+				[2]string{"event", "pull_request"}, [2]string{"branch", pr.HeadRefName}, [2]string{"created", ">=" + pr.CreatedAt})
 		}, finalizedAfter)
 		branchRe := regexp.MustCompile(fmt.Sprintf(`(?:^|/)pr-%d-`, n))
 		var groupsForPR []ghRun
@@ -518,8 +523,8 @@ func lifecycleCollect() error {
 		}
 		var recent []ghRun
 		for _, r := range runs {
-			created := lcStamp(r.CreatedAt)
-			if created >= now-2*lifecycleModelDay && (!lmTruthy(merged) || created <= merged) {
+			created, ok := lcInstant(r.CreatedAt)
+			if ok && created >= now-2*lifecycleModelDay && (!timeSet(merged) || created <= *merged) {
 				recent = append(recent, r)
 			}
 		}
@@ -530,7 +535,7 @@ func lifecycleCollect() error {
 		}
 		heads[pr.HeadRefOid] = true
 		for _, e := range pr.Events {
-			if e.CreatedAt != "" && lcStamp(e.CreatedAt) >= now-2*lifecycleModelDay {
+			if at, ok := lcInstant(e.CreatedAt); ok && at >= now-2*lifecycleModelDay {
 				for _, c := range []*ghCommit{e.AfterCommit, e.BeforeCommit} {
 					if c != nil {
 						heads[c.OID] = true
@@ -557,7 +562,7 @@ func lifecycleCollect() error {
 				ttl = stable
 			}
 			checks[sha] = cacheGet(cache, "checks:"+sha, ttl, func() ([]ghCheck, error) {
-				return lifecycleRest[ghCheck](fmt.Sprintf("commits/%s/check-runs", sha), "check_runs", [2]any{"filter", "all"})
+				return lifecycleRest[ghCheck](fmt.Sprintf("commits/%s/check-runs", sha), "check_runs", [2]string{"filter", "all"})
 			}, finalizedAfter)
 			statuses[sha] = cacheGet(cache, "statuses:"+sha, ttl, func() ([]ghStatus, error) {
 				all, err := lifecycleRest[ghStatus](fmt.Sprintf("commits/%s/statuses", sha), "")
@@ -576,39 +581,30 @@ func lifecycleCollect() error {
 				ttl = 7 * lifecycleModelDay
 			}
 			list := cacheGet(cache, fmt.Sprintf("jobs:%d:%d:%s", r.ID, r.RunAttempt, r.Status), ttl, func() ([]ghJob, error) {
-				return lifecycleRest[ghJob](fmt.Sprintf("actions/runs/%d/jobs", r.ID), "jobs", [2]any{"filter", "all"})
+				return lifecycleRest[ghJob](fmt.Sprintf("actions/runs/%d/jobs", r.ID), "jobs", [2]string{"filter", "all"})
 			}, 0)
 			if list == nil {
 				list = []ghJob{}
 			}
 			jobs[r.ID] = list
 		}
-		holder, ok := holders[n]
-		if !ok {
-			holder = lmNone
+		var holder *int
+		if at, ok := holders[n]; ok {
+			holder = &at
 		}
 		return lifecycleModelBuild(n, pr, runs, jobs, checks, statuses, groupsForPR, history, train[n], holder, now)
 	}
 	series := make([]*lcSeries, len(selected))
-	failures := make([]error, len(selected))
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 4)
 	for i, item := range selected {
 		wg.Go(func() {
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			defer func() {
-				if r := recover(); r != nil {
-					failures[i] = asPyErr(r)
-				}
-			}()
 			series[i] = collectPR(item)
 		})
 	}
 	wg.Wait()
-	if err := errors.Join(failures...); err != nil {
-		return err
-	}
 	sort.SliceStable(series, func(i, j int) bool {
 		a, b := series[i], series[j]
 		if (a.Merged != nil) != (b.Merged != nil) {

@@ -10,20 +10,30 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
 
 func TestDashboardKeepsQuestionLineBreaks(t *testing.T) {
 	root := t.TempDir()
 	WithProject(t, DefaultConfig(filepath.Join(root, "checkout"), root), filepath.Join(root, "state"))
-	Save(dashboardQuestions(), Must(`[
+	if err := os.WriteFile(questionsPath(false), []byte(`[
 		{"id": 1, "question": "Intro\n- #1 <go>\n- #2 hold", "default": "hold",
 		 "asked": "2026-11-24T10:00:00Z", "blocks": "<release>"},
-		{"id": 2, "question": "Done?\nyes", "answer": "ok\nthanks"}]`))
-	Patch(t, &dashboardTime, func() float64 { return 1795518000 })
-	html := dashboardPage()
+		{"id": 2, "question": "Done?\nyes", "answer": "ok\nthanks"}]`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	a := *app
+	a.Clock = NewFakeClock(time.Unix(1795518000, 0))
+	Patch(t, &app, &a)
+	html, err := dashboardMainPage()
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, want := range []string{
 		"<div class=qtext>Intro\n- #1 &lt;go&gt;\n- #2 hold</div>",
 		"Open 1h 0m",
@@ -45,16 +55,15 @@ func TestDashboardKeepsQuestionLineBreaks(t *testing.T) {
 
 func TestReviewRoundsIgnoreDuplicateHeadsAndEscalateOnce(t *testing.T) {
 	c := NewFixture(t)
-	review := func(head, login, state string) *Map {
-		var submitted any = "2026-11-24T10:00:00Z"
-		if state == "PENDING" {
-			submitted = nil
+	review := func(head, login, state string) ghEvent {
+		e := ghEvent{Typename: "PullRequestReview", Commit: &ghCommit{OID: head}, Author: &ghLogin{login}, State: state}
+		if state != "PENDING" {
+			e.SubmittedAt = "2026-11-24T10:00:00Z"
 		}
-		return NewMap("__typename", "PullRequestReview", "commit", NewMap("oid", head),
-			"author", NewMap("login", login), "state", state, "submittedAt", submitted)
+		return e
 	}
 	const bot = "copilot-pull-request-reviewer[bot]"
-	timeline := []any{
+	timeline := []ghEvent{
 		review("a", bot, "COMMENTED"),
 		review("b", bot, "COMMENTED"),
 		review("a", bot, "COMMENTED"),
@@ -64,36 +73,38 @@ func TestReviewRoundsIgnoreDuplicateHeadsAndEscalateOnce(t *testing.T) {
 	pattern := regexp.MustCompile(`^(?:copilot-pull-request-reviewer\[bot\])$`)
 	os.MkdirAll(c.Data, 0o755)
 	c.Handle("gh", Reply("", 0))
-	collect := func(closed bool) []any {
-		count := lifecycleModelReviewRounds(decodeAs[[]ghEvent](t, timeline), pattern)
-		rows := []any{NewMap("pr", 26, "rounds", count, "merged", nil)}
+	collect := func(closed bool) []Event {
+		count := lifecycleModelReviewRounds(timeline, pattern)
+		rows := []lcReviewRound{{PR: 26, Rounds: count}}
 		if closed {
-			rows = append(rows, NewMap("pr", 28, "rounds", count, "merged", 1000000))
+			rows = append(rows, lcReviewRound{PR: 28, Rounds: count, Merged: ptr(1000000)})
 		}
-		c.WriteJSON(c.DataPath("lifecycle.json"), NewMap("review_rounds", rows))
+		c.WriteJSON(c.DataPath("lifecycle.json"), dashboardLifecycle{ReviewRounds: rows})
 		c.Run(Opts{Check: true, Timeout: 5 * time.Second}, "event-collect", "--once")
-		return IdxList(c.ReadJSON(c.DataPath("events_journal.json")), "events")
+		return readJSONFile[Journal](t, c.DataPath("events_journal.json")).Events
 	}
 	if got := collect(false); len(got) != 0 {
 		t.Fatal(got)
 	}
 	timeline = append(timeline, review("c", bot, "COMMENTED"))
 	entries := collect(true)
-	if len(entries) != 1 || !strings.Contains(IdxStr(entries[0], "message"), "PR #26 has 3 Copilot review rounds") {
+	if len(entries) != 1 || !strings.Contains(entries[0].Message, "PR #26 has 3 Copilot review rounds") {
 		t.Fatal(entries)
 	}
 	timeline = append(timeline, review("d", bot, "COMMENTED"))
-	AssertEqualJSON(t, collect(false), entries)
-	weekly := lifecycleModelWeeklyReviews(decodeAs[[]lcReviewRound](t, []any{
-		NewMap("merged", 1000000, "rounds", lifecycleModelReviewRounds(decodeAs[[]ghEvent](t, timeline), pattern)),
-		NewMap("merged", 999999, "rounds", 0),
-		NewMap("merged", 100000, "rounds", 9),
-		NewMap("merged", nil, "rounds", 9),
-	}), 1000000)
-	panel := dashboardReviewPanel(NewMap(
-		"weekly_reviews", Must(JSONCompact(weekly)),
-		"review_rounds", []any{NewMap("pr", 26, "rounds", 4, "merged", nil)},
-	))
+	if got := collect(false); !slices.Equal(got, entries) {
+		t.Fatalf("got %v, want %v", got, entries)
+	}
+	weekly := lifecycleModelWeeklyReviews([]lcReviewRound{
+		{Merged: ptr(1000000), Rounds: lifecycleModelReviewRounds(timeline, pattern)},
+		{Merged: ptr(999999), Rounds: 0},
+		{Merged: ptr(100000), Rounds: 9},
+		{Rounds: 9},
+	}, 1000000)
+	panel := dashboardReviewPanel(dashboardLifecycle{
+		WeeklyReviews: &weekly,
+		ReviewRounds:  []lcReviewRound{{PR: 26, Rounds: 4}},
+	})
 	for _, want := range []string{"p90 4 rounds; 1/2 (50%)", "PR #26</a>: 4 Copilot review rounds"} {
 		if !strings.Contains(panel, want) {
 			t.Errorf("missing %q in %s", want, panel)
@@ -103,7 +114,7 @@ func TestReviewRoundsIgnoreDuplicateHeadsAndEscalateOnce(t *testing.T) {
 
 func TestDashboardReviewPanelFormatsRounds(t *testing.T) {
 	WithProject(t, DefaultConfig("/tmp/checkout", "/tmp"), "")
-	panel := dashboardReviewPanel(Must(`{"weekly_reviews": {"prs": 3, "p90": 5, "four_or_more": 2},
+	panel := dashboardReviewPanel(decodeJSON[dashboardLifecycle](t, `{"weekly_reviews": {"prs": 3, "p90": 5, "four_or_more": 2},
 		"review_rounds": [{"pr": 26, "rounds": 3, "merged": null}, {"pr": 27, "rounds": 2, "merged": null},
 		{"pr": 28, "rounds": 9, "merged": 5}]}`))
 	want := "<h2>Copilot review rounds</h2><p>Tracked merges, last 7 days: p90 5 rounds; 2/3 (67%) with 4+ rounds.</p>" +
@@ -111,10 +122,10 @@ func TestDashboardReviewPanelFormatsRounds(t *testing.T) {
 	if panel != want {
 		t.Fatalf("%s", panel)
 	}
-	if got := dashboardReviewPanel(Must(`{"weekly_reviews": {"prs": 0, "p90": null, "four_or_more": 0}}`)); !strings.Contains(got, "No tracked merges") {
+	if got := dashboardReviewPanel(decodeJSON[dashboardLifecycle](t, `{"weekly_reviews": {"prs": 0, "p90": null, "four_or_more": 0}}`)); !strings.Contains(got, "No tracked merges") {
 		t.Fatal(got)
 	}
-	if dashboardReviewPanel(NewMap()) != "" {
+	if dashboardReviewPanel(dashboardLifecycle{}) != "" {
 		t.Fatal("panel without weekly reviews")
 	}
 }
@@ -173,7 +184,7 @@ runner_limit = 4
   {"name": "a", "status": "done", "at": "2026-01-01"}, {"name": "c", "status": "done", "at": "2026-01-03"},
   {"name": "d", "status": "blocked"}, {"name": "e", "status": "waiting"}, {"name": "f", "status": "odd"}
  ],
- "runs": [{"host": "h", "label": "l", "cmd": ["go", "test"], "status": "ok", "started": "2026-01-02"}],
+ "runs": [{"host": "h", "label": "l", "cmd": "go test", "status": "ok", "started": "2026-01-02"}],
  "log": [["10:00", "started <x>"], ["10:01", "done"]]
 }`)
 	c.WriteFile(c.DataPath("questions.json"), `[
@@ -208,7 +219,9 @@ func agentsStartDashboard(c *Fixture, extra ...string) *agentsServer {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p.Prepare()
+	if err := p.Prepare(); err != nil {
+		t.Fatal(err)
+	}
 	Patch(t, &P, p)
 	Patch(t, &app, &App{Stdin: strings.NewReader(""), Stdout: io.Discard, Stderr: io.Discard,
 		Environ: c.Env, Runner: c.Runner, Clock: c.Clock, Executable: "pr-coord"})
@@ -263,7 +276,6 @@ func (s *agentsServer) do(t *testing.T, method, path, body string, length int) a
 
 var (
 	agentsTokenRe = regexp.MustCompile(`name=token value='([A-Za-z0-9_-]+)'`)
-	agentsAgeRe   = regexp.MustCompile(`Open (\d+h )?\d+m`)
 )
 
 func TestDashboardServesPagesFromSnapshots(t *testing.T) {
@@ -300,10 +312,10 @@ func TestDashboardServesPagesFromSnapshots(t *testing.T) {
 	if strings.Contains(page.body, "__REPO_WEB__") {
 		t.Error("placeholder left in page")
 	}
-	state := get("/state.json")
-	if state.status != 200 || state.ctype != "application/json" || !strings.HasPrefix(state.body, `{"state":{"updated":`) ||
-		!strings.Contains(state.body, `"agent_questions":[`) {
-		t.Fatalf("%+v", state)
+	snapshot := get("/state.json")
+	if snapshot.status != 200 || snapshot.ctype != "application/json" || !strings.HasPrefix(snapshot.body, `{"state":{"updated":`) ||
+		!strings.Contains(snapshot.body, `"agent_questions":[`) {
+		t.Fatalf("%+v", snapshot)
 	}
 	for _, path := range []string{"/missing", "/?x=1", "/state.json?"} {
 		if r := get(path); r.status != 404 || r.body != "not found" || r.ctype != "text/html; charset=utf-8" {
@@ -352,14 +364,14 @@ func TestDashboardServesPagesFromSnapshots(t *testing.T) {
 	if r.status != 303 || r.location != "/" {
 		t.Fatalf("%+v", r)
 	}
-	questions := c.ReadJSON(c.DataPath("questions.json")).([]any)
-	if got := IdxStr(questions[0], "answer"); got != "\ufffd" {
+	questions := readJSONFile[[]state.Question](t, c.DataPath("questions.json"))
+	if got := questions[0].Answer; got != "\ufffd" {
 		t.Fatalf("%q", got)
 	}
-	if got := IdxStr(questions[2], "answer"); got != "Ship it <now>; ok" {
+	if got := questions[2].Answer; got != "Ship it <now>; ok" {
 		t.Fatalf("%q", got)
 	}
-	if _, ok := questions[2].(*Map).Lookup("answered_at"); !ok {
+	if questions[2].AnsweredAt == "" {
 		t.Fatal("no answered_at")
 	}
 	after := get("/")
@@ -389,9 +401,9 @@ func TestDashboardServesAnEmptyDataDirectory(t *testing.T) {
 			t.Errorf("page lacks %q", want)
 		}
 	}
-	state := server.do(t, "GET", "/state.json", "", -1)
-	if state.body != `{"state":{},"questions":[]}` {
-		t.Fatal(state.body)
+	snapshot := server.do(t, "GET", "/state.json", "", -1)
+	if snapshot.body != `{"state":{"prs":[],"machines":[],"log":[]},"questions":[]}` {
+		t.Fatal(snapshot.body)
 	}
 	// Read-only by default: answers are refused.
 	if r := server.do(t, "POST", "/answer", "id=1&answer=x&token=y", -1); r.status != 404 {

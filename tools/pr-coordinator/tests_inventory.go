@@ -389,7 +389,7 @@ func attemptPath(runID int64, attempt int) string {
 
 // readAttempt reads a cached attempt; ok is false when it is not cached.
 func readAttempt(runID int64, attempt int) (jobs []actionsJob, ok bool, err error) {
-	err = readJSON(attemptPath(runID, attempt), &jobs)
+	err = state.ReadJSON(attemptPath(runID, attempt), &jobs)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, false, nil
 	}
@@ -506,12 +506,12 @@ func collectAttempts(ctx context.Context, runs []actionsRun) ([]actionsRun, []st
 // assembled from the run list and the cached attempts.
 func readActivity() (activitySnapshot, error) {
 	var complete activitySnapshot
-	err := readJSON(testsInventoryActivity(), &complete)
+	err := state.ReadJSON(testsInventoryActivity(), &complete)
 	if !errors.Is(err, fs.ErrNotExist) {
 		return complete, err
 	}
 	var live activitySnapshot
-	if err := readJSON(testsInventoryRunList(), &live); err != nil {
+	if err := state.ReadJSON(testsInventoryRunList(), &live); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return activitySnapshot{}, nil
 		}
@@ -552,7 +552,7 @@ func testsInventoryMain(args []string) int {
 	}
 	var saved activitySnapshot
 	if *resumeJobs {
-		if err := readJSON(testsInventoryRunList(), &saved); err != nil {
+		if err := state.ReadJSON(testsInventoryRunList(), &saved); err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
 				return cl.Fail(usagef("no saved run list; use --jobs-only first"))
 			}
@@ -643,7 +643,7 @@ func saveCompactJSON(path string, v any) error {
 	if err != nil {
 		return fmt.Errorf("%s: %w", path, err)
 	}
-	return writeFileAtomic(path, raw)
+	return state.WriteFileAtomic(path, raw)
 }
 
 // pathName is the last element of a slash-separated path ("" for none).

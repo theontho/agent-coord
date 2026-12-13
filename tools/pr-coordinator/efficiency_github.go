@@ -166,7 +166,7 @@ func (g *GitHub) get(ctx context.Context, v any, path string, args ...string) er
 // Window reads an inclusive second-resolution API range [lo, hi), split
 // before the 1,000-result cap, and returns the rows of field key.
 func (g *GitHub) Window(ctx context.Context, path, key, parameter string, lo, hi int, prefix string) ([]json.RawMessage, error) {
-	query := [][2]any{{parameter, prefix + isoUTC(float64(lo)) + ".." + isoUTC(float64(hi-1))}, {"per_page", 100}}
+	query := [][2]string{{parameter, prefix + isoUTC(float64(lo)) + ".." + isoUTC(float64(hi-1))}, {"per_page", "100"}}
 	var page map[string]json.RawMessage
 	var head struct {
 		Count      int  `json:"total_count"`
@@ -197,7 +197,7 @@ func (g *GitHub) Window(ctx context.Context, path, key, parameter string, lo, hi
 	}
 	for number := 2; number <= (head.Count+99)/100; number++ {
 		var next map[string]json.RawMessage
-		if err := g.get(ctx, &next, path+"?"+queryString(append(slices.Clone(query), [2]any{"page", number})...)); err != nil {
+		if err := g.get(ctx, &next, path+"?"+queryString(append(slices.Clone(query), [2]string{"page", strconv.Itoa(number)})...)); err != nil {
 			return nil, err
 		}
 		var more []json.RawMessage

@@ -4,12 +4,15 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"syscall"
 )
 
-func flock(f *os.File, wait bool) *PyErr {
+// flock takes an exclusive lock on f; without wait it fails at once with
+// errLockHeld when another process holds it.
+func flock(f *os.File, wait bool) error {
 	how := syscall.LOCK_EX
 	if !wait {
 		how |= syscall.LOCK_NB
@@ -23,9 +26,9 @@ func flock(f *os.File, wait bool) *PyErr {
 			return nil
 		}
 		if err == syscall.EWOULDBLOCK || err == syscall.EAGAIN {
-			return &PyErr{Type: "BlockingIOError", Msg: "lock " + f.Name() + " is held by another process", Cause: err}
+			return fmt.Errorf("%w: %s", errLockHeld, f.Name())
 		}
-		return FromOSError(err, f.Name())
+		return &os.PathError{Op: "flock", Path: f.Name(), Err: err}
 	}
 }
 

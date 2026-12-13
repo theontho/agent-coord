@@ -8,144 +8,28 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"slices"
 	"strings"
 	"syscall"
 	"time"
-	"unicode/utf8"
 
 	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
 
-var (
-	errNotExist   = fs.ErrNotExist
-	errExist      = fs.ErrExist
-	errPermission = fs.ErrPermission
-)
-
 // ---- subprocess ----
 
-// RunOpts mirrors the subprocess.run keyword arguments used by the tool.
-type RunOpts struct {
-	Cwd     string
-	Env     []string // full environment; nil inherits
-	Input   *string  // text for stdin (input=...)
-	DevNull bool     // stdin=DEVNULL
-	Stdin   io.Reader
-	// Capture is capture_output=True. Discard sends stdout/stderr to DEVNULL.
-	Capture, Discard bool
-	// CaptureStdout captures only stdout (stdout=PIPE); stderr is inherited
-	// unless StderrToStdout or DiscardStderr.
-	CaptureStdout  bool
-	DiscardStderr  bool
-	StderrToStdout bool
-	Stdout, Stderr io.Writer
-	Timeout        float64 // seconds; 0 means none
-	Check          bool
-	NewSession     bool
-}
-
-// Proc is a CompletedProcess.
+// Proc is a finished command: its arguments, exit status and output.
 type Proc struct {
 	Args           []string
 	Code           int
 	Stdout, Stderr string
-}
-
-// Run is subprocess.run. It raises FileNotFoundError/OSError when the
-// program cannot start, TimeoutExpired on timeout, and CalledProcessError
-// for a nonzero exit when Check is set.
-func Run(argv []string, o RunOpts) *Proc { return runHook(argv, o) }
-
-// runHook lets tests replace every subprocess call (mock.patch of
-// subprocess.run); modules that tests patch individually use their own
-// package-level function variables.
-var runHook = runProcess
-
-func runProcess(argv []string, o RunOpts) *Proc {
-	if len(argv) == 0 {
-		panic(&PyErr{Type: "IndexError", Msg: "list index out of range"})
-	}
-	ctx := context.Background()
-	var cancel context.CancelFunc = func() {}
-	if o.Timeout > 0 {
-		ctx, cancel = context.WithTimeout(ctx, time.Duration(o.Timeout*float64(time.Second)))
-	}
-	defer cancel()
-	c := &Cmd{Args: argv, Dir: o.Cwd, Env: o.Env, NewSession: o.NewSession}
-	switch {
-	case o.Input != nil:
-		c.Stdin = strings.NewReader(*o.Input)
-	case o.Stdin != nil:
-		c.Stdin = o.Stdin
-	case o.DevNull:
-	default:
-		c.Stdin = app.Stdin
-	}
-	var stdout, stderr bytes.Buffer
-	switch {
-	case o.Capture || o.CaptureStdout:
-		c.Stdout = &stdout
-	case o.Discard:
-	case o.Stdout != nil:
-		c.Stdout = o.Stdout
-	default:
-		c.Stdout = app.Stdout
-	}
-	switch {
-	case o.StderrToStdout:
-		c.Stderr = c.Stdout
-	case o.Capture:
-		c.Stderr = &stderr
-	case o.Discard || o.DiscardStderr:
-	case o.Stderr != nil:
-		c.Stderr = o.Stderr
-	default:
-		c.Stderr = app.Stderr
-	}
-	proc, err := app.Runner.Start(ctx, c)
-	if err != nil {
-		if errors.Is(err, exec.ErrNotFound) {
-			panic(&PyErr{Type: "FileNotFoundError", Msg: err.Error(), Cause: err})
-		}
-		panic(FromOSError(err, argv[0]))
-	}
-	code, err := proc.Wait()
-	p := &Proc{Args: argv, Code: code, Stdout: stdout.String(), Stderr: stderr.String()}
-	if o.StderrToStdout && (o.Capture || o.CaptureStdout) {
-		p.Stderr = ""
-	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		panic(&PyErr{Type: "TimeoutExpired", Cmd: argv, Output: p.Stdout, Stderr: p.Stderr,
-			Msg: fmt.Sprintf("%s: timed out after %s", commandLine(argv), time.Duration(o.Timeout*float64(time.Second)))})
-	}
-	if err != nil {
-		panic(FromOSError(err, argv[0]))
-	}
-	if o.Check && p.Code != 0 {
-		panic(CalledProcessError(p))
-	}
-	return p
-}
-
-// CalledProcessError builds the exception for a failed Proc.
-func CalledProcessError(p *Proc) *PyErr {
-	var msg string
-	if p.Code < 0 {
-		msg = fmt.Sprintf("%s: killed by signal %d", commandLine(p.Args), -p.Code)
-	} else {
-		msg = fmt.Sprintf("%s: exit status %d", commandLine(p.Args), p.Code)
-	}
-	return &PyErr{Type: "CalledProcessError", Msg: msg, Code: p.Code, Cmd: p.Args, Output: p.Stdout, Stderr: p.Stderr}
 }
 
 // commandLine is argv as a shell-quoted line for messages (long
@@ -244,7 +128,10 @@ type ExitError struct {
 }
 
 func (e *ExitError) Error() string {
-	msg := CalledProcessError(&Proc{Args: e.Argv, Code: e.Code}).Msg
+	msg := fmt.Sprintf("%s: exit status %d", commandLine(e.Argv), e.Code)
+	if e.Code < 0 {
+		msg = fmt.Sprintf("%s: killed by signal %d", commandLine(e.Argv), -e.Code)
+	}
 	if s := strings.TrimSpace(e.Stderr); s != "" {
 		msg += ": " + s
 	}
@@ -324,142 +211,40 @@ func CLI(args ...string) []string {
 
 // ---- files ----
 
-// Load is runtime.load: parsed JSON, or def on any read or parse error.
-func Load(path string, def any) any {
-	data, err := os.ReadFile(path)
-	if err != nil || !utf8.Valid(data) {
-		return def
-	}
-	v, perr := JSONLoads(data)
-	if perr != nil {
-		return def
-	}
-	return v
-}
-
-// LoadMap loads a JSON object (or an empty Map).
-func LoadMap(path string) *Map {
-	if m, ok := Load(path, nil).(*Map); ok {
-		return m
-	}
-	return NewMap()
-}
-
-// AtomicText writes data through a private temporary file and rename.
-func AtomicText(path, data string) {
-	tmp := filepath.Join(filepath.Dir(path), "."+filepath.Base(path)+"."+UUID4Hex())
-	defer os.Remove(tmp)
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
-		panic(FromOSError(err, tmp))
-	}
-	_, werr := f.WriteString(data)
-	cerr := f.Close()
-	Check(werr)
-	Check(cerr)
-	if err := os.Rename(tmp, path); err != nil {
-		panic(FromOSError(err, tmp))
-	}
-}
-
-// Save writes json.dumps(data, indent=1) atomically.
-func Save(path string, data any) { AtomicText(path, JSONIndent(data, 1)) }
-
-// saveJSON writes v to path as JSON indented by one space, through a
-// temporary file and rename.
-func saveJSON(path string, v any) error {
-	raw, err := state.Marshal(v)
-	if err != nil {
-		return fmt.Errorf("%s: %w", path, err)
-	}
-	var b bytes.Buffer
-	if err := json.Indent(&b, raw, "", " "); err != nil {
-		return fmt.Errorf("%s: %w", path, err)
-	}
-	return writeFileAtomic(path, b.Bytes())
-}
-
-// readJSON decodes the JSON file at path into v; a missing file is
-// reported with fs.ErrNotExist.
-func readJSON(path string, v any) error {
-	data, err := os.ReadFile(path)
-	if err != nil {
+// readOptionalJSON decodes the JSON file at path into v; a missing file
+// leaves v unchanged.
+func readOptionalJSON(path string, v any) error {
+	if err := state.ReadJSON(path, v); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
-	}
-	if err := json.Unmarshal(data, v); err != nil {
-		return fmt.Errorf("%s: %w", path, err)
 	}
 	return nil
 }
 
-// Exists is Path.exists() (following symlinks).
+// Exists reports whether path exists (following symlinks).
 func Exists(path string) bool {
 	_, err := os.Stat(path)
 	return err == nil
 }
 
-// IsSymlink is Path.is_symlink().
+// IsSymlink reports whether path is a symbolic link.
 func IsSymlink(path string) bool {
 	fi, err := os.Lstat(path)
 	return err == nil && fi.Mode()&os.ModeSymlink != 0
 }
 
-// IsFile is Path.is_file().
+// IsFile reports whether path is a regular file (following symlinks).
 func IsFile(path string) bool {
 	fi, err := os.Stat(path)
 	return err == nil && fi.Mode().IsRegular()
 }
 
-// IsDir is Path.is_dir().
+// IsDir reports whether path is a directory (following symlinks).
 func IsDir(path string) bool {
 	fi, err := os.Stat(path)
 	return err == nil && fi.IsDir()
 }
 
-// ReadText is Path.read_text(); raises on error.
-func ReadText(path string) string {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		panic(FromOSError(err, path))
-	}
-	return string(data)
-}
-
-// WriteText is Path.write_text().
-func WriteText(path, text string) {
-	if err := os.WriteFile(path, []byte(text), 0o666); err != nil {
-		panic(FromOSError(err, path))
-	}
-}
-
-// MkdirMode is Path.mkdir(mode, parents, exist_ok).
-func MkdirMode(path string, mode os.FileMode, parents, existOK bool) {
-	var err error
-	if parents {
-		if existOK || !Exists(path) {
-			err = os.MkdirAll(path, mode)
-		} else {
-			err = &fs.PathError{Op: "mkdir", Path: path, Err: fs.ErrExist}
-		}
-	} else {
-		err = os.Mkdir(path, mode)
-		if err != nil && existOK && os.IsExist(err) && IsDir(path) {
-			err = nil
-		}
-	}
-	if err != nil {
-		panic(FromOSError(err, path))
-	}
-}
-
-// Unlink is Path.unlink(missing_ok=True).
-func Unlink(path string) {
-	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-		panic(FromOSError(err, path))
-	}
-}
-
-// UUID4Hex is uuid4().hex.
+// UUID4Hex is a random (version 4) UUID as 32 hex digits.
 func UUID4Hex() string {
 	var b [16]byte
 	_, _ = rand.Read(b[:])
@@ -470,28 +255,6 @@ func UUID4Hex() string {
 
 // ---- locks ----
 
-// Locked takes an exclusive flock on DATA/locks/NAME and returns the release
-// function. Without wait it raises BlockingIOError when the lock is held.
-func Locked(name string, wait bool, data string) func() {
-	if data == "" {
-		data = P.Data
-	}
-	return LockPath(filepath.Join(data, "locks", name), wait)
-}
-
-// LockPath takes an exclusive flock on an arbitrary lock file.
-func LockPath(path string, wait bool) func() {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o666) // Windows LockFileEx needs read or write access, not append-only
-	if err != nil {
-		panic(FromOSError(err, path))
-	}
-	if err := flock(f, wait); err != nil {
-		f.Close()
-		panic(err)
-	}
-	return func() { f.Close() }
-}
-
 // lockFile takes an exclusive flock on path and returns its release
 // function. Without wait it fails at once (errLockHeld) when the lock is
 // held.
@@ -500,25 +263,15 @@ func lockFile(path string, wait bool) (func(), error) {
 	if err != nil {
 		return nil, err
 	}
-	if perr := flock(f, wait); perr != nil {
+	if err := flock(f, wait); err != nil {
 		f.Close()
-		if perr.IsA("BlockingIOError") {
-			return nil, fmt.Errorf("%w: %s", errLockHeld, path)
-		}
-		return nil, perr
+		return nil, err
 	}
 	return func() { f.Close() }, nil
 }
 
 // errLockHeld reports a lock held by another process.
 var errLockHeld = errors.New("lock is held by another process")
-
-// WithLock runs fn holding the lock.
-func WithLock(name string, wait bool, data string, fn func()) {
-	release := Locked(name, wait, data)
-	defer release()
-	fn()
-}
 
 // questionsPath is the owner's question queue, or the coordinator's queue
 // of agents' questions.
@@ -574,20 +327,19 @@ func updateState(update func(*state.State) error) error {
 
 // ---- time ----
 
-// Now is coord.now(): local "%Y-%m-%d %H:%M".
+// Now is the local time as "YYYY-MM-DD HH:MM".
 func Now() string { return Strftime("%Y-%m-%d %H:%M", app.Clock.Now()) }
 
-// UnixNow is time.time().
+// UnixNow is the current Unix time in seconds.
 func UnixNow() float64 { return float64(app.Clock.Now().UnixNano()) / 1e9 }
 
-// FromUnix converts a time.time() value to local time.
+// FromUnix converts Unix seconds to local time.
 func FromUnix(ts float64) time.Time {
 	sec := int64(ts)
 	return time.Unix(sec, int64((ts-float64(sec))*1e9))
 }
 
-// Strftime formats t with C strftime directives (as Python's time.strftime
-// and datetime.strftime do on POSIX).
+// Strftime formats t with C strftime directives.
 func Strftime(format string, t time.Time) string {
 	var b strings.Builder
 	for i := 0; i < len(format); i++ {
@@ -680,10 +432,10 @@ func Strftime(format string, t time.Time) string {
 	return b.String()
 }
 
-// UTCNowISO is time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()).
+// UTCNowISO is the current UTC time as "YYYY-MM-DDTHH:MM:SSZ".
 func UTCNowISO() string { return Strftime("%Y-%m-%dT%H:%M:%SZ", app.Clock.Now().UTC()) }
 
-// IsoFormat is datetime.isoformat() for an aware datetime (microseconds
+// IsoFormat is t in ISO 8601 with its offset (microseconds
 // omitted when zero; offset as +HH:MM).
 func IsoFormat(t time.Time) string {
 	s := Strftime("%Y-%m-%dT%H:%M:%S", t)
@@ -698,7 +450,7 @@ func IsoFormat(t time.Time) string {
 	return s + fmt.Sprintf("%s%02d:%02d", sign, off/3600, off%3600/60)
 }
 
-// ParseISO is datetime.fromisoformat for the forms GitHub and the tool
+// ParseISO parses the ISO 8601 forms GitHub and the tool
 // write ("Z" accepted as UTC). Naive values are returned as UTC with
 // naive=true.
 func ParseISO(s string) (t time.Time, naive bool, ok bool) {

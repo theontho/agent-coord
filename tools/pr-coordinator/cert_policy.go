@@ -10,8 +10,11 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
 
 // ReviewState is the current-head review gate.
@@ -25,15 +28,6 @@ const (
 	ReviewStateSettled
 	ReviewStateStartTimeout
 )
-
-var reviewStateNames = map[ReviewState]string{
-	ReviewStateMissing:      "MISSING",
-	ReviewStateRequested:    "REQUESTED",
-	ReviewStateInProgress:   "IN_PROGRESS",
-	ReviewStateBlocked:      "BLOCKED",
-	ReviewStateSettled:      "SETTLED",
-	ReviewStateStartTimeout: "START_TIMEOUT",
-}
 
 // Settled reports a review that no longer holds readiness back.
 func (s ReviewState) Settled() bool {
@@ -69,7 +63,7 @@ func certPolicyReviewMarker(pr int) string {
 // loadDraftMarker reads the PR's marker; an unreadable one is empty.
 func loadDraftMarker(pr int) draftMarker {
 	var m draftMarker
-	if readJSON(certPolicyReviewMarker(pr), &m) != nil {
+	if state.ReadJSON(certPolicyReviewMarker(pr), &m) != nil {
 		return draftMarker{}
 	}
 	return m
@@ -194,11 +188,11 @@ func (s CertStatuses) Has(context string) bool {
 	return false
 }
 
-// String is the statuses as the Python-era tool showed them (a dict).
+// String lists each context's state, for messages.
 func (s CertStatuses) String() string {
 	parts := make([]string, len(s))
 	for i, st := range s {
-		parts[i] = Repr(st.Context) + ": " + Repr(st.State)
+		parts[i] = strconv.Quote(st.Context) + ": " + strconv.Quote(st.State)
 	}
 	return "{" + strings.Join(parts, ", ") + "}"
 }
@@ -238,7 +232,7 @@ func certPolicyPlanOutcome(pr int, head, base string) string {
 	var plan struct {
 		Outcome string `json:"outcome"`
 	}
-	if readJSON(certPolicyPlannedPath(pr, head, base), &plan) != nil {
+	if state.ReadJSON(certPolicyPlannedPath(pr, head, base), &plan) != nil {
 		return ""
 	}
 	return plan.Outcome
@@ -286,7 +280,7 @@ func certPolicyRouterLayers(ctx context.Context, pr int, head, base string) (map
 	if err := certPolicyFetchRouterRefs(ctx, pr, certPolicyFetchRetryDelays); err != nil {
 		return nil, err
 	}
-	command := P.Expand(P.Cfg.Certification.ReadyRouter, map[string]any{"pr": pr, "head": head, "base": base})
+	command := P.Expand(P.Cfg.Certification.ReadyRouter, map[string]string{"pr": strconv.Itoa(pr), "head": head, "base": base})
 	result, err := runCaptureIn(ctx, command, CmdOpts{Dir: P.Checkout, Timeout: 90 * time.Second})
 	if err != nil {
 		return nil, err
@@ -326,7 +320,7 @@ func certPolicyRouterLayers(ctx context.Context, pr int, head, base string) (map
 			if err := json.Unmarshal([]byte(moves), &moved); err != nil {
 				return nil, fmt.Errorf("ready router move_modules: %w", err)
 			}
-			if Truthy(moved) {
+			if routerMovesModules(moved) {
 				layers = []any{"generic"}
 			}
 		}
@@ -362,6 +356,26 @@ func certPolicyRouterLayers(ctx context.Context, pr int, head, base string) (map
 	return set, nil
 }
 
+// routerMovesModules reports whether the router's move_modules value names
+// any move: a non-empty list or object, true, a nonzero number or text.
+func routerMovesModules(v any) bool {
+	switch x := v.(type) {
+	case nil:
+		return false
+	case bool:
+		return x
+	case float64:
+		return x != 0
+	case string:
+		return x != ""
+	case []any:
+		return len(x) > 0
+	case map[string]any:
+		return len(x) > 0
+	}
+	return true
+}
+
 // RoutedTarget is a certification target's mapped hosts and the layer
 // each certifies.
 type RoutedTarget struct {
@@ -382,7 +396,7 @@ func certPolicyRoutedTargets(layers map[string]bool) []RoutedTarget {
 		for _, host := range cert.Slots[target] {
 			layer := cert.Layer(target)
 			if layer == "platform" {
-				layer = P.mustHost(host).Platform
+				layer = P.HostSpec(host).Platform
 			}
 			if layers[layer] {
 				t.Hosts = append(t.Hosts, HostLayer{host, layer})

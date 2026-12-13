@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"path/filepath"
 	"testing"
+
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
 
 // The POSIX JUnit scanner is a Python script pr-coord runs on each host
@@ -18,7 +20,7 @@ func TestCollectsConfiguredLocalJunitWithoutNetworkOrTestExecution(t *testing.T)
 	c.AppendConfig(fmt.Sprintf("\n[hosts.local.junit]\nrt_worktrees = [%s]\nrt_xml = \"custom-reports/*.xml\"\n", jsonQuote(worktree)))
 	c.Command("reports", "--local-only")
 	var evidence reportsSnapshot
-	if err := readJSON(c.DataPath("tests_inventory_reports.json"), &evidence); err != nil || len(evidence.Reports) != 1 {
+	if err := state.ReadJSON(c.DataPath("tests_inventory_reports.json"), &evidence); err != nil || len(evidence.Reports) != 1 {
 		t.Fatalf("%+v %v", evidence, err)
 	}
 	report := evidence.Reports[0]

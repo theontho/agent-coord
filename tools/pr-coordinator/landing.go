@@ -250,7 +250,7 @@ func landingChecks(ctx context.Context, number int) (ready, pending bool, rows [
 			pending = true
 		}
 	}
-	if command := P.Expand(P.Cfg.Landing.PRChecksReady, map[string]any{"pr": number}); len(command) > 0 {
+	if command := P.Expand(P.Cfg.Landing.PRChecksReady, map[string]string{"pr": strconv.Itoa(number)}); len(command) > 0 {
 		gate, err := runCaptureIn(ctx, command, CmdOpts{Dir: P.Checkout, Input: result.Stdout, Timeout: 180 * time.Second})
 		if err != nil {
 			return false, pending, rows, err
@@ -329,7 +329,7 @@ func landingBotAdmitted(number int, pr *PullRequest) bool {
 		return true
 	}
 	var admitted botAdmission
-	if readJSON(landingBotAdmission(number), &admitted) != nil {
+	if state.ReadJSON(landingBotAdmission(number), &admitted) != nil {
 		return false
 	}
 	return admitted == botAdmission{Head: pr.HeadRefOid, Branch: pr.HeadRefName}

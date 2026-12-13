@@ -19,6 +19,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
 
 func testsAnnotationDir() string { return filepath.Join(P.Data, "tests_inventory_annotations") }
@@ -153,7 +155,7 @@ type suggestions struct {
 // readTestsSnapshot reads the snapshot (empty when there is none).
 func readTestsSnapshot() (testsSnapshot, error) {
 	var s testsSnapshot
-	err := readJSON(testsInventoryCache(), &s)
+	err := state.ReadJSON(testsInventoryCache(), &s)
 	if errors.Is(err, fs.ErrNotExist) {
 		return testsSnapshot{}, nil
 	}
@@ -266,7 +268,7 @@ func sourceChanges(ctx context.Context, files []string) (map[string]string, erro
 		sha := strings.TrimSpace(head)
 		path := filepath.Join(P.Data, "tests_inventory_git.json")
 		var saved gitChangesCache
-		if err := readJSON(path, &saved); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if err := state.ReadJSON(path, &saved); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return nil, err
 		}
 		covered := saved.Head == sha

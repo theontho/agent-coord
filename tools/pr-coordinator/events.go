@@ -129,7 +129,7 @@ func eventsLock(name string, wait bool) (func(), error) {
 // exists is false).
 func readJournal() (j *Journal, exists bool, err error) {
 	j = &Journal{}
-	if err := readJSON(eventsJournalPath(), j); err != nil {
+	if err := state.ReadJSON(eventsJournalPath(), j); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return j, false, nil
 		}
@@ -154,7 +154,7 @@ func updateJournal(update func(j *Journal, exists bool) (bool, error)) error {
 	if err != nil || !changed {
 		return err
 	}
-	return saveJSON(eventsJournalPath(), j)
+	return state.WriteJSON(eventsJournalPath(), j)
 }
 
 func eventsTimestamp() string {
@@ -192,7 +192,7 @@ func eventsKnownChecks() map[string]bool {
 		known[k] = true
 	}
 	var listed []string
-	if err := readJSON(filepath.Join(P.Data, "events_known.json"), &listed); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if err := state.ReadJSON(filepath.Join(P.Data, "events_known.json"), &listed); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		fmt.Fprintf(app.Stderr, "events: %v\n", err)
 	}
 	for _, k := range listed {
@@ -223,7 +223,7 @@ func eventsMainFailures(ctx context.Context) ([]eventItem, error) {
 		}
 		events = append(events, eventItem{
 			fmt.Sprintf("main:%s:%s", sha, name),
-			fmt.Sprintf("MAIN RED: '%s' failed on main %s — %s", name, lmPrefix(sha, 9), url),
+			fmt.Sprintf("MAIN RED: '%s' failed on main %s — %s", name, runePrefix(sha, 9), url),
 		})
 	}
 	return events, nil
@@ -272,7 +272,7 @@ func eventsQueueRemovals(ctx context.Context) ([]eventItem, error) {
 			events = append(events, eventItem{
 				fmt.Sprintf("dropped:%d:%s", pr.Number, ev.CreatedAt),
 				fmt.Sprintf("DROPPED: #%d (%s) removed from merge queue: %s at %s",
-					pr.Number, lmPrefix(pr.Title, 60), ev.Reason, ev.CreatedAt),
+					pr.Number, runePrefix(pr.Title, 60), ev.Reason, ev.CreatedAt),
 			})
 		}
 	}
@@ -291,7 +291,7 @@ func eventsAnswers() ([]eventItem, error) {
 		}
 		out = append(out, eventItem{
 			fmt.Sprintf("answer:%s:%s", q.ID, q.AnsweredAt),
-			fmt.Sprintf("ANSWER Q%s: %s  (question: %s)", q.ID, q.Answer, lmPrefix(q.Question, 160)),
+			fmt.Sprintf("ANSWER Q%s: %s  (question: %s)", q.ID, q.Answer, runePrefix(q.Question, 160)),
 		})
 	}
 	return out, nil
@@ -520,7 +520,7 @@ func eventsHeartbeat(ownerResume bool) error {
 // (other than idle and review alerts) as seen.
 func eventsLegacySeen(events []eventItem, legacyBaseline bool) ([]string, error) {
 	var seen []string
-	err := readJSON(filepath.Join(P.Data, "events_seen.json"), &seen)
+	err := state.ReadJSON(filepath.Join(P.Data, "events_seen.json"), &seen)
 	switch {
 	case err == nil:
 		return seen, nil

@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
 
 func evidenceFixtures() string { return filepath.Join(toolDir(), "fixtures", "efficiency") }
@@ -41,7 +43,7 @@ func TestPostmortemReviewPushAndRerunDefinitions(t *testing.T) {
 		Runs     []effRun               `json:"runs"`
 		Attempts map[int64][]effAttempt `json:"attempts"`
 	}
-	if err := readJSON(filepath.Join(evidenceFixtures(), "github.json"), &data); err != nil {
+	if err := state.ReadJSON(filepath.Join(evidenceFixtures(), "github.json"), &data); err != nil {
 		t.Fatal(err)
 	}
 	certs, local, legacy, err := certificationEvidence(evidenceFixtures(), float64(start), float64(start+efficiencyReportWeek),
@@ -230,10 +232,10 @@ func TestPublicationMirrorsFormatsAndImportsCloudAggregates(t *testing.T) {
 		}
 	}
 	var report efficiencyReport
-	if err := readJSON(retained, &report); err != nil {
+	if err := state.ReadJSON(retained, &report); err != nil {
 		t.Fatal(err)
 	}
-	assertJSON(t, report.Metrics.Rows["polling_hours"], `{"value": 2.5, "previous": 4, "delta": -1.5, "target_max": 1}`)
+	assertJSONEqual(t, report.Metrics.Rows["polling_hours"], `{"value": 2.5, "previous": 4, "delta": -1.5, "target_max": 1}`)
 	if report.Metrics.Keys[0] != "merged_prs" {
 		t.Fatal(report.Metrics.Keys)
 	}

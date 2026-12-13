@@ -5,6 +5,7 @@ package main
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
 	"maps"
 	"path/filepath"
@@ -25,20 +26,17 @@ var (
 	collectHostsTagRe    = regexp.MustCompile(`scratch/(certify-[0-9a-f]{9}|rt-[\w-]+|wt-[\w-]+)`)
 )
 
-// collectHostsRun is run(cmd, timeout) (patched by tests): stdout on
-// success, "" on failure, OSError or timeout.
+// collectHostsRun runs cmd with a timeout in seconds (patched by tests):
+// its output when it succeeds, else "".
 var collectHostsRun = func(cmd []string, timeout float64) string {
-	var out string
-	Try(func() {
-		r := Run(cmd, RunOpts{Capture: true, Timeout: timeout})
-		if r.Code == 0 {
-			out = r.Stdout
-		}
-	}, "OSError", "TimeoutExpired")
-	return out
+	p, err := runCapture(context.Background(), cmd, seconds(timeout))
+	if err != nil || p.Code != 0 {
+		return ""
+	}
+	return p.Stdout
 }
 
-// collectHostsTime is time.time (patched by tests).
+// collectHostsTime is the current Unix time (patched by tests).
 var collectHostsTime = UnixNow
 
 // agentCoordStatus is the part of `agent-coord status --json` read here.
@@ -166,8 +164,9 @@ func collectHostsLeases(prefix []string) *state.Host {
 	return host
 }
 
-// pySplitN is str.split(None, maxsplit).
-func pySplitN(s string, maxsplit int) []string {
+// splitFieldsN splits s at runs of white space into at most maxsplit+1
+// fields, the last holding the rest of s.
+func splitFieldsN(s string, maxsplit int) []string {
 	var out []string
 	s = strings.TrimLeft(s, " \t\n\r\v\f")
 	for s != "" {
@@ -200,7 +199,7 @@ func collectHostsProcessProbe(host, probe string, timeout float64) *state.Host {
 	result := &state.Host{Reachable: out != ""}
 	lines := splitLines(out)
 	for i := 0; i+1 < len(lines); i++ {
-		parts := pySplitN(lines[i], 2)
+		parts := splitFieldsN(lines[i], 2)
 		if len(parts) != 3 {
 			continue
 		}

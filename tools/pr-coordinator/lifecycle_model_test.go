@@ -3,12 +3,9 @@ package main
 // Exercise dashboard timing from representative API/coordinator records.
 
 import (
-	"encoding/json"
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
 
 const readEpoch = 1795500000
@@ -16,66 +13,74 @@ const readLink = "https://github.com/example/project/actions/runs/1"
 
 func readISO(delta int) string { return IsoFormat(time.Unix(int64(readEpoch+delta), 0).UTC()) }
 
-func readEvent(kind string, at int, kv ...any) *Map {
-	return NewMap(append([]any{"__typename", kind, "createdAt", readISO(at)}, kv...)...)
+// readEvent is a timeline event of kind delta seconds after readEpoch.
+func readEvent(kind string, at int) ghEvent {
+	return ghEvent{Typename: kind, CreatedAt: readISO(at)}
+}
+
+// readQueueExit is a merge-queue removal for reason.
+func readQueueExit(at int, reason string) ghEvent {
+	e := readEvent("RemovedFromMergeQueueEvent", at)
+	e.Reason = reason
+	return e
 }
 
 func TestQueueExitsAndParallelJobsAreCountedOnce(t *testing.T) {
-	pr := NewMap(
-		"createdAt", readISO(0),
-		"mergedAt", readISO(70),
-		"isDraft", false,
-		"title", "Example",
-		"headRefOid", "abc",
-		"events", []any{
+	pr := &ghPR{
+		CreatedAt:  readISO(0),
+		MergedAt:   readISO(70),
+		IsDraft:    ptr(false),
+		Title:      "Example",
+		HeadRefOid: "abc",
+		Events: []ghEvent{
 			readEvent("ReadyForReviewEvent", 5),
 			readEvent("AddedToMergeQueueEvent", 40),
-			readEvent("RemovedFromMergeQueueEvent", 45, "reason", "failed_checks"),
+			readQueueExit(45, "failed_checks"),
 			readEvent("AddedToMergeQueueEvent", 50),
-			readEvent("RemovedFromMergeQueueEvent", 70, "reason", "merged"),
+			readQueueExit(70, "merged"),
 		},
-	)
-	hosted := NewMap(
-		"id", 1,
-		"created_at", readISO(10),
-		"head_sha", "abc",
-		"name", "ready checks",
-		"html_url", readLink,
-		"run_attempt", 2,
-		"status", "completed",
-		"conclusion", "success",
-		"updated_at", readISO(40),
-	)
-	checks := hosted.Copy().UpdateKV("id", 2, "created_at", readISO(52), "run_started_at", readISO(54), "updated_at", readISO(68), "run_attempt", 1)
-	jobs := []any{
-		NewMap("id", 11, "name", "ubuntu / test", "created_at", readISO(10), "started_at", readISO(14),
-			"completed_at", readISO(39), "conclusion", "success", "html_url", readLink+"/job/11", "run_attempt", 2),
-		NewMap("id", 12, "name", "macos / test", "created_at", readISO(10), "started_at", readISO(20),
-			"completed_at", readISO(40), "conclusion", "success", "html_url", readLink+"/job/12", "run_attempt", 2),
 	}
-	series := lifecycleModelBuild(1, decodeAs[*ghPR](t, pr), []ghRun{decodeAs[ghRun](t, hosted)},
-		map[int][]ghJob{1: decodeAs[[]ghJob](t, jobs)}, nil, nil, []ghRun{decodeAs[ghRun](t, checks)},
-		&lcHistory{}, nil, lmNone, readEpoch+100)
-	result, stats := asMap(t, series), asMap(t, lifecycleModelSummarize([]*lcSeries{series}))
-	phases := map[string]*Map{}
-	for _, p := range stats.List("phases") {
-		phases[p.(*Map).Str("phase")] = p.(*Map)
+	hosted := ghRun{
+		ID:         1,
+		CreatedAt:  readISO(10),
+		HeadSHA:    "abc",
+		Name:       "ready checks",
+		HTMLURL:    readLink,
+		RunAttempt: 2,
+		Status:     "completed",
+		Conclusion: "success",
+		UpdatedAt:  readISO(40),
 	}
-	AssertEqualJSON(t, phases["hosted"], Must(`{"phase": "hosted", "prs": 1, "median": 30, "p90": 30, "waiting": 4, "running": 26, "unknown": 0}`))
-	if phases["queue"].Int("waiting") != 11 || phases["queue"].Int("running") != 14 {
-		t.Fatal(JSONCompact(phases["queue"]))
+	checks := hosted
+	checks.ID, checks.CreatedAt, checks.RunStartedAt, checks.UpdatedAt, checks.RunAttempt = 2, readISO(52), readISO(54), readISO(68), 1
+	jobs := []ghJob{
+		{ID: 11, Name: "ubuntu / test", CreatedAt: readISO(10), StartedAt: readISO(14), CompletedAt: readISO(39),
+			Conclusion: "success", HTMLURL: readLink + "/job/11", RunAttempt: 2},
+		{ID: 12, Name: "macos / test", CreatedAt: readISO(10), StartedAt: readISO(20), CompletedAt: readISO(40),
+			Conclusion: "success", HTMLURL: readLink + "/job/12", RunAttempt: 2},
+	}
+	series := lifecycleModelBuild(1, pr, []ghRun{hosted}, map[int][]ghJob{1: jobs}, nil, nil, []ghRun{checks},
+		&lcHistory{}, nil, nil, readEpoch+100)
+	stats := lifecycleModelSummarize([]*lcSeries{series})
+	phases := map[string]lcPhaseRow{}
+	for _, p := range stats.Phases {
+		phases[p.Phase] = p
+	}
+	assertJSONEqual(t, phases["hosted"], `{"phase": "hosted", "prs": 1, "median": 30, "p90": 30, "waiting": 4, "running": 26, "unknown": 0}`)
+	if q := phases["queue"]; q.Waiting != 11 || q.Running != 14 {
+		t.Fatalf("%+v", q)
 	}
 	total := 0
 	for _, p := range phases {
-		total += p.Int("waiting") + p.Int("running") + p.Int("unknown")
+		total += p.Waiting + p.Running + p.Unknown
 	}
 	if total != 70 {
 		t.Fatal(total)
 	}
-	AssertEqualJSON(t, stats.Get("waste"), Must(`{"queue_removals": 1, "reruns": 1}`))
+	assertJSONEqual(t, stats.Waste, `{"queue_removals": 1, "reruns": 1}`)
 	found := false
-	for _, s := range result.List("segments") {
-		if s.(*Map).Str("status") == "failed" && strings.Contains(s.(*Map).Str("label"), "failed_checks") {
+	for _, s := range series.Segments {
+		if s.Status == "failed" && strings.Contains(s.Label, "failed_checks") {
 			found = true
 		}
 	}
@@ -83,8 +88,8 @@ func TestQueueExitsAndParallelJobsAreCountedOnce(t *testing.T) {
 		t.Fatal("no failed queue exit segment")
 	}
 	found = false
-	for _, s := range result.List("jobs") {
-		if s.(*Map).Str("lane") == "macOS" && strings.HasSuffix(s.(*Map).Str("url"), "/job/12") {
+	for _, s := range series.Jobs {
+		if s.Lane == "macOS" && strings.HasSuffix(s.URL, "/job/12") {
 			found = true
 		}
 	}
@@ -94,51 +99,32 @@ func TestQueueExitsAndParallelJobsAreCountedOnce(t *testing.T) {
 }
 
 func TestCertificationWithoutStartIsNotElapsedRunTime(t *testing.T) {
-	pr := NewMap(
-		"createdAt", readISO(0),
-		"mergedAt", nil,
-		"isDraft", true,
-		"title", "Example",
-		"headRefOid", "new",
-		"events", []any{NewMap("__typename", "HeadRefForcePushedEvent", "createdAt", readISO(15), "afterCommit", NewMap("oid", "new"))},
-	)
-	statuses := NewMap("old", []any{NewMap("context", "local-ci/macos-arm64", "state", "failure", "created_at", readISO(10), "target_url", nil)})
-	result := asMap(t, lifecycleModelBuild(1, decodeAs[*ghPR](t, pr), nil, map[int][]ghJob{}, nil,
-		decodeAs[map[string][]ghStatus](t, statuses), nil, &lcHistory{}, nil, lmNone, readEpoch+20))
-	var cert *Map
-	for _, s := range result.List("segments") {
-		if s.(*Map).Str("phase") == "cert" {
-			cert = s.(*Map)
+	pr := &ghPR{
+		CreatedAt:  readISO(0),
+		IsDraft:    ptr(true),
+		Title:      "Example",
+		HeadRefOid: "new",
+		Events: []ghEvent{{Typename: "HeadRefForcePushedEvent", CreatedAt: readISO(15),
+			AfterCommit: &ghCommit{OID: "new"}}},
+	}
+	statuses := map[string][]ghStatus{
+		"old": {{Context: "local-ci/macos-arm64", State: "failure", CreatedAt: readISO(10)}},
+	}
+	result := lifecycleModelBuild(1, pr, nil, map[int][]ghJob{}, nil, statuses, nil, &lcHistory{}, nil, nil, readEpoch+20)
+	var cert *lcSegment
+	for i := range result.Segments {
+		if result.Segments[i].Phase == "cert" {
+			cert = &result.Segments[i]
 			break
 		}
 	}
-	if cert == nil || cert.Int("start") != readEpoch+10 || cert.Int("end") != readEpoch+10 {
-		t.Fatal(JSONCompact(cert))
+	if cert == nil || cert.Start != readEpoch+10 || cert.End == nil || *cert.End != readEpoch+10 {
+		t.Fatalf("%+v", cert)
 	}
-	if cert.Str("status") != "failed" {
-		t.Fatal(cert.Str("status"))
+	if cert.Status != "failed" {
+		t.Fatal(cert.Status)
 	}
-	if Idx(result, "waste", 0, "kind") != "superseded_certs" {
-		t.Fatal(JSONCompact(result.Get("waste")))
+	if len(result.Waste) == 0 || result.Waste[0].Kind != "superseded_certs" {
+		t.Fatalf("%+v", result.Waste)
 	}
-}
-
-// decodeAs converts a dynamic test value to a typed record through JSON.
-func decodeAs[T any](t *testing.T, v any) T {
-	t.Helper()
-	var out T
-	if err := json.Unmarshal([]byte(JSONCompact(v)), &out); err != nil {
-		t.Fatal(err)
-	}
-	return out
-}
-
-// asMap is a typed record as the *Map its JSON decodes to.
-func asMap(t *testing.T, v any) *Map {
-	t.Helper()
-	raw, err := state.Marshal(v)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return Must(string(raw)).(*Map)
 }

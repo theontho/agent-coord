@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
 
 const laneDriver = "merge.generated.driver=git merge-file --marker-size=%L %A %O %B"
@@ -264,7 +266,7 @@ func laneAcquire(ctx context.Context, number int) (bool, error) {
 		}
 		if merge.Code != 0 {
 			report := fmt.Sprintf("Blocked by #%d\n%s%s", n, merge.Stdout, merge.Stderr)
-			return false, writeFileAtomic(filepath.Join(P.Data, "locks", fmt.Sprintf("lane-sim-%d.txt", number)), []byte(report))
+			return false, state.WriteFileAtomic(filepath.Join(P.Data, "locks", fmt.Sprintf("lane-sim-%d.txt", number)), []byte(report))
 		}
 	}
 	order = append(order, number)
@@ -273,7 +275,7 @@ func laneAcquire(ctx context.Context, number int) (bool, error) {
 	for _, n := range order {
 		fmt.Fprintf(&b, "%d %d\n", n, holders[n])
 	}
-	if err := writeFileAtomic(laneHolders(), []byte(b.String())); err != nil {
+	if err := state.WriteFileAtomic(laneHolders(), []byte(b.String())); err != nil {
 		return false, err
 	}
 	fmt.Fprintf(app.Stdout, "PR #%d: reserved a generated-files lane slot\n", number)

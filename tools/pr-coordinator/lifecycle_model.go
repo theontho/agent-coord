@@ -16,8 +16,6 @@ import (
 const (
 	lifecycleModelDay              = 86400
 	lifecycleModelReviewEscalation = 3
-	// lmNone marks an unknown optional timestamp in the model's arithmetic.
-	lmNone = math.MinInt
 )
 
 var (
@@ -27,35 +25,6 @@ var (
 
 // lifecycleModelWeb is the repository's web URL.
 func lifecycleModelWeb() string { return P.Web }
-
-// lifecycleModelStamp is the epoch seconds of an optional timestamp read
-// from a dynamic value; ok is false when it is unset. It panics with
-// ValueError on text that is not a timestamp.
-func lifecycleModelStamp(value any) (int, bool) {
-	if !Truthy(value) {
-		return 0, false
-	}
-	s, ok := value.(string)
-	if !ok {
-		panic(&PyErr{Type: "AttributeError", Msg: "'" + typeName(value) + "' object has no attribute 'replace'"})
-	}
-	n, ok := lcInstant(s)
-	if !ok {
-		panic(ValueError("Invalid isoformat string: " + strconv.Quote(s)))
-	}
-	return n, true
-}
-
-// lmOr is `a or b` for optional timestamps (0 counts as unset).
-func lmOr(a, b int) int {
-	if a == lmNone || a == 0 {
-		return b
-	}
-	return a
-}
-
-// lmTruthy reports a set, nonzero optional timestamp.
-func lmTruthy(a int) bool { return a != lmNone && a != 0 }
 
 // lifecycleFullmatch compiles a pattern that must match the whole text.
 func lifecycleFullmatch(pattern string) *regexp.Regexp {
@@ -205,7 +174,8 @@ type lmAddOpts struct {
 	Job      string
 }
 
-type lmAddFunc func(phase string, start, end int, label string, o lmAddOpts)
+// lmAddFunc adds a segment from start to end; a nil end is still open.
+type lmAddFunc func(phase string, start int, end *int, label string, o lmAddOpts)
 type lmWasteFunc func(kind, label string, at int, url string, count int, note string)
 
 type lmTransition struct {
@@ -213,11 +183,15 @@ type lmTransition struct {
 	stage, note string
 }
 
-func lifecycleModelCoordinator(number int, history *lcHistory, train *lcTrainRow, holder, merged, finish int, add lmAddFunc) {
+func lifecycleModelCoordinator(number int, history *lcHistory, train *lcTrainRow, holder, merged *int, finish int, add lmAddFunc) {
 	var transitions []lmTransition
 	trainRe := regexp.MustCompile(fmt.Sprintf(`^train #%d: (\w+): (.*)`, number))
 	for _, item := range history.Log {
-		at, msg := lcStamp(item.At), item.Text
+		at, ok := lcInstant(item.At)
+		if !ok {
+			continue
+		}
+		msg := item.Text
 		if m := trainRe.FindStringSubmatch(msg); m != nil {
 			transitions = append(transitions, lmTransition{at, m[1], m[2]})
 		} else if strings.HasPrefix(msg, fmt.Sprintf("lane: #%d waiting", number)) {
@@ -226,11 +200,13 @@ func lifecycleModelCoordinator(number int, history *lcHistory, train *lcTrainRow
 			transitions = append(transitions, lmTransition{at, "granted", "Lane slot granted"})
 		}
 	}
-	if train != nil && train.At != "" {
-		transitions = append(transitions, lmTransition{lcStamp(train.At), train.Stage, train.Note})
+	if train != nil {
+		if at, ok := lcInstant(train.At); ok {
+			transitions = append(transitions, lmTransition{at, train.Stage, train.Note})
+		}
 	}
-	if lmTruthy(holder) && !lmTruthy(merged) {
-		transitions = append(transitions, lmTransition{holder, "granted", "Lane slot held"})
+	if timeSet(holder) && !timeSet(merged) {
+		transitions = append(transitions, lmTransition{*holder, "granted", "Lane slot held"})
 	}
 	sort.SliceStable(transitions, func(i, j int) bool { return transitions[i].at < transitions[j].at })
 	type current struct {
@@ -266,9 +242,9 @@ func lifecycleModelCoordinator(number int, history *lcHistory, train *lcTrainRow
 			if cur.phase == "refresh" {
 				activity = "running"
 			}
-			end := at
-			if stage == "terminal" && !lmTruthy(merged) {
-				end = lmNone
+			end := ptr(at)
+			if stage == "terminal" && !timeSet(merged) {
+				end = nil
 			}
 			status := activity
 			detail := "Coordinator log · minute precision"
@@ -278,7 +254,7 @@ func lifecycleModelCoordinator(number int, history *lcHistory, train *lcTrainRow
 			}
 			add(cur.phase, cur.at, end, cur.note, lmAddOpts{Activity: activity, Status: status, Note: detail})
 			if stage == "blocked" {
-				add(cur.phase, at, at, note, lmAddOpts{Status: "failed"})
+				add(cur.phase, at, ptr(at), note, lmAddOpts{Status: "failed"})
 			}
 		}
 		if phase != "" {
@@ -306,17 +282,8 @@ func lmShaFor(shas []string, short string) string {
 	return short
 }
 
-// lmPrefix is the first n code points of s.
-func lmPrefix(s string, n int) string {
-	r := []rune(s)
-	if len(r) > n {
-		return string(r[:n])
-	}
-	return s
-}
-
-func lifecycleModelCertifications(number int, history *lcHistory, statuses map[string][]ghStatus, head string, merged int,
-	latest func(string, int) int, add lmAddFunc, waste lmWasteFunc) {
+func lifecycleModelCertifications(number int, history *lcHistory, statuses map[string][]ghStatus, head string, merged *int,
+	latest func(string, int) *int, add lmAddFunc, waste lmWasteFunc) {
 	type key struct{ sha, layer string }
 	var order []key
 	groups := map[key][]lmMilestone{}
@@ -330,8 +297,12 @@ func lifecycleModelCertifications(number int, history *lcHistory, statuses map[s
 	shas := sortedKeys(statuses)
 	for _, sha := range shas {
 		for _, entry := range statuses[sha] {
+			at, ok := lcInstant(entry.CreatedAt)
+			if !ok {
+				continue
+			}
 			k := key{sha, strings.TrimPrefix(entry.Context, P.Cfg.Certification.StatusPrefix)}
-			groups[k] = append(group(k), lmMilestone{at: lcStamp(entry.CreatedAt), state: entry.State,
+			groups[k] = append(group(k), lmMilestone{at: at, state: entry.State,
 				url: entry.TargetURL, source: "GitHub commit status"})
 		}
 	}
@@ -343,7 +314,8 @@ func lifecycleModelCertifications(number int, history *lcHistory, statuses map[s
 		return target
 	}
 	for _, cert := range history.Certs {
-		if cert.PR != number || cert.SHA == "" {
+		at, ok := lcInstant(cert.At)
+		if cert.PR != number || cert.SHA == "" || !ok {
 			continue
 		}
 		sha := lmShaFor(shas, cert.SHA)
@@ -355,7 +327,7 @@ func lifecycleModelCertifications(number int, history *lcHistory, statuses map[s
 			layer = cmp.Or(P.HostSpec(cert.Host).Platform, nameOf(cert.Target))
 		}
 		k := key{sha, layer}
-		groups[k] = append(group(k), lmMilestone{at: lcStamp(cert.At), state: cert.Status,
+		groups[k] = append(group(k), lmMilestone{at: at, state: cert.Status,
 			source: "Coordinator certification record"})
 	}
 	exitRe := regexp.MustCompile(fmt.Sprintf(`^PR #%d: ([\w-]+) cert exit (\d+) on ([a-f0-9]+)`, number))
@@ -365,7 +337,10 @@ func lifecycleModelCertifications(number int, history *lcHistory, statuses map[s
 			continue
 		}
 		target, code, short := m[1], m[2], m[3]
-		at := lcStamp(item.At)
+		at, ok := lcInstant(item.At)
+		if !ok {
+			continue
+		}
 		k := key{lmShaFor(shas, short), nameOf(target)}
 		found := false
 		for _, old := range group(k) {
@@ -387,42 +362,42 @@ func lifecycleModelCertifications(number int, history *lcHistory, statuses map[s
 		sha, platform := k.sha, k.layer
 		milestones := slices.Clone(groups[k])
 		valid := strings.HasPrefix(head, sha)
-		pending, running, lastTerminal := lmNone, lmNone, lmNone
+		var pending, running, lastTerminal *int
 		name := "Certification · " + platform
 		commit := web + "/commit/" + sha
 		sort.SliceStable(milestones, func(i, j int) bool { return milestones[i].at < milestones[j].at })
 		for _, ms := range milestones {
 			at, state := ms.at, ms.state
-			detail := ms.source + " · " + lmPrefix(sha, 9)
+			detail := ms.source + " · " + runePrefix(sha, 9)
 			if !valid {
 				detail += " · superseded head"
 			}
 			url := cmp.Or(ms.url, commit)
 			switch {
 			case state == "queued":
-				if pending == lmNone {
-					pending = at
+				if pending == nil {
+					pending = ptr(at)
 				}
 			case state == "running" || state == "pending":
-				if pending != lmNone && pending <= at {
-					add("cert", pending, at, name, lmAddOpts{Activity: "waiting", URL: url, Note: detail, Lane: platform})
-					pending = lmNone
+				if pending != nil && *pending <= at {
+					add("cert", *pending, ptr(at), name, lmAddOpts{Activity: "waiting", URL: url, Note: detail, Lane: platform})
+					pending = nil
 				}
-				if running == lmNone {
-					running = at
+				if running == nil {
+					running = ptr(at)
 				}
 			default:
 				// GitHub and the coordinator may both record the same finish.
-				if lastTerminal != lmNone && at-lastTerminal < 120 && running == lmNone && pending == lmNone {
+				if lastTerminal != nil && at-*lastTerminal < 120 && running == nil && pending == nil {
 					continue
 				}
 				result := lifecycleModelOutcome(state)
-				if running != lmNone && at >= running {
-					add("cert", running, at, name, lmAddOpts{Status: result, URL: url, Note: detail, Lane: platform})
-				} else if pending != lmNone {
-					add("cert", pending, at, name, lmAddOpts{Activity: "waiting", Status: result, URL: url, Note: detail, Lane: platform})
+				if running != nil && at >= *running {
+					add("cert", *running, ptr(at), name, lmAddOpts{Status: result, URL: url, Note: detail, Lane: platform})
+				} else if pending != nil {
+					add("cert", *pending, ptr(at), name, lmAddOpts{Activity: "waiting", Status: result, URL: url, Note: detail, Lane: platform})
 				} else {
-					add("cert", at, at, fmt.Sprintf("%s: %s; no start observed", name, state),
+					add("cert", at, ptr(at), fmt.Sprintf("%s: %s; no start observed", name, state),
 						lmAddOpts{Status: result, URL: url, Note: detail, Lane: platform})
 				}
 				terminalResult := false
@@ -430,34 +405,34 @@ func lifecycleModelCertifications(number int, history *lcHistory, statuses map[s
 				case "pass", "success", "failure", "fail", "error":
 					terminalResult = true
 				}
-				if !valid && state != "skipped" && state != "superseded" && (running != lmNone || terminalResult) {
+				if !valid && state != "skipped" && state != "superseded" && (running != nil || terminalResult) {
 					waste("superseded_certs", name, at, url, 1, detail)
 				}
-				pending, running = lmNone, lmNone
-				lastTerminal = at
+				pending, running = nil, nil
+				lastTerminal = ptr(at)
 			}
 		}
-		detail := lmPrefix(sha, 9)
+		detail := runePrefix(sha, 9)
 		if !valid {
 			detail += " · superseded head"
 		}
-		if pending != lmNone || running != lmNone {
+		if pending != nil || running != nil {
 			start, activity := pending, "waiting"
-			if running != lmNone {
+			if running != nil {
 				start, activity = running, "running"
 			}
 			ended := merged
-			if !valid {
-				ended = lmOr(latest(sha, start), merged)
+			if later := latest(sha, *start); !valid && timeSet(later) {
+				ended = later
 			}
 			result := activity
 			if !valid {
 				result = "cancelled"
 			}
-			if lmTruthy(ended) || valid {
-				add("cert", start, ended, name, lmAddOpts{Activity: activity, Status: result, URL: commit, Note: detail, Lane: platform})
+			if timeSet(ended) || valid {
+				add("cert", *start, ended, name, lmAddOpts{Activity: activity, Status: result, URL: commit, Note: detail, Lane: platform})
 			} else {
-				add("cert", start, start, name+": final time unknown", lmAddOpts{Status: result, URL: commit, Note: detail, Lane: platform})
+				add("cert", *start, start, name+": final time unknown", lmAddOpts{Status: result, URL: commit, Note: detail, Lane: platform})
 			}
 		}
 	}
@@ -487,8 +462,9 @@ type lmTimed struct {
 }
 
 type lmQueueEntry struct {
-	begin, end int
-	reason     string
+	begin  int
+	end    *int // nil while queued
+	reason string
 }
 
 type lmMovement struct {
@@ -498,15 +474,15 @@ type lmMovement struct {
 
 // lifecycleModelBuild builds one PR's lifecycle. jobLists maps run IDs to
 // their jobs; checks and statuses map head SHAs to their records; train
-// is nil when absent and holder is lmNone when absent.
+// and holder are nil when absent.
 func lifecycleModelBuild(number int, pr *ghPR, runs []ghRun, jobLists map[int][]ghJob, checks map[string][]ghCheck,
-	statuses map[string][]ghStatus, groups []ghRun, history *lcHistory, train *lcTrainRow, holder int, now int) *lcSeries {
+	statuses map[string][]ghStatus, groups []ghRun, history *lcHistory, train *lcTrainRow, holder *int, now int) *lcSeries {
 	link := fmt.Sprintf("%s/pull/%d", lifecycleModelWeb(), number)
-	created := lcStamp(pr.CreatedAt)
+	created, _ := lcInstant(pr.CreatedAt)
 	var byTime []lmTimed
 	for i := range pr.Events {
-		if e := &pr.Events[i]; e.CreatedAt != "" {
-			byTime = append(byTime, lmTimed{lcStamp(e.CreatedAt), i, e})
+		if at, ok := lcInstant(pr.Events[i].CreatedAt); ok {
+			byTime = append(byTime, lmTimed{at, i, &pr.Events[i]})
 		}
 	}
 	sort.SliceStable(byTime, func(i, j int) bool {
@@ -515,25 +491,25 @@ func lifecycleModelBuild(number int, pr *ghPR, runs []ghRun, jobLists map[int][]
 		}
 		return byTime[i].index < byTime[j].index
 	})
-	merged := lcStamp(pr.MergedAt)
-	if !lmTruthy(merged) {
-		merged = lmNone
+	merged := lcTime(pr.MergedAt)
+	if !timeSet(merged) {
+		merged = nil
 		for _, t := range byTime {
 			if t.e.Typename == "MergedEvent" {
-				merged = t.at
+				merged = ptr(t.at)
 				break
 			}
 		}
 	}
-	finish := lmOr(merged, now)
+	finish := timeOr(merged, now)
 	first, source := created, "PR opened (first push not exposed by GitHub)"
 	havePush := false
 	for _, e := range pr.Events {
 		if e.Commit == nil || e.Commit.PushedDate == "" {
 			continue
 		}
-		at := lcStamp(e.Commit.PushedDate)
-		if created-7*lifecycleModelDay <= at && at <= created {
+		at, ok := lcInstant(e.Commit.PushedDate)
+		if ok && created-7*lifecycleModelDay <= at && at <= created {
 			if !havePush || at < first {
 				first, source = at, "GitHub push timestamp"
 				havePush = true
@@ -543,16 +519,16 @@ func lifecycleModelBuild(number int, pr *ghPR, runs []ghRun, jobLists map[int][]
 	segments := []lcSegment{}
 	jobs := []lcSegment{}
 	wasted := []lcWaste{}
-	add := func(phase string, start, end int, label string, o lmAddOpts) {
-		if start == lmNone || start > finish || (end != lmNone && (end < start || end < first)) {
+	add := func(phase string, start int, end *int, label string, o lmAddOpts) {
+		if start > finish || (end != nil && (*end < start || *end < first)) {
 			return
 		}
 		activity := cmp.Or(o.Activity, "running")
 		var e *int
-		if end != lmNone {
-			e = lcOpt(min(end, finish))
-		} else if lmTruthy(merged) {
-			e = lcOpt(merged)
+		if end != nil {
+			e = ptr(min(*end, finish))
+		} else if timeSet(merged) {
+			e = ptr(*merged)
 		}
 		seg := lcSegment{Phase: phase, Start: max(first, start), End: e, Label: label, Activity: activity,
 			Status: cmp.Or(o.Status, activity), URL: cmp.Or(o.URL, link), Note: o.Note, Lane: o.Lane, Run: o.Run, Job: o.Job}
@@ -577,75 +553,78 @@ func lifecycleModelBuild(number int, pr *ghPR, runs []ghRun, jobLists map[int][]
 	if len(transitions) > 0 {
 		initiallyDraft = transitions[0] == "ReadyForReviewEvent"
 	}
-	readyStart := created
-	if initiallyDraft {
-		readyStart = lmNone
+	var readyStart *int
+	if !initiallyDraft {
+		readyStart = ptr(created)
 	}
 	var ready []lmRange
 	var queue []lmQueueEntry
-	requested, entered := lmNone, lmNone
+	var requested, entered *int
 	var movements []lmMovement
 	for _, run := range runs {
-		movements = append(movements, lmMovement{lcStamp(run.CreatedAt), run.HeadSHA})
+		if at, ok := lcInstant(run.CreatedAt); ok {
+			movements = append(movements, lmMovement{at, run.HeadSHA})
+		}
 	}
 	for _, t := range byTime {
 		at, e := t.at, t.e
 		switch kind := e.Typename; {
-		case kind == "ReadyForReviewEvent" && readyStart == lmNone:
-			readyStart = at
-		case kind == "ConvertToDraftEvent" && readyStart != lmNone:
-			ready = append(ready, lmRange{readyStart, at})
-			readyStart = lmNone
+		case kind == "ReadyForReviewEvent" && readyStart == nil:
+			readyStart = ptr(at)
+		case kind == "ConvertToDraftEvent" && readyStart != nil:
+			ready = append(ready, lmRange{*readyStart, at})
+			readyStart = nil
 		case kind == "ReviewRequestedEvent" && strings.Contains(strings.ToLower(e.RequestedReviewer.login()), "copilot"):
-			if requested != lmNone {
-				add("review", requested, at, "Copilot request replaced", lmAddOpts{Activity: "waiting", Status: "cancelled"})
+			if requested != nil {
+				add("review", *requested, ptr(at), "Copilot request replaced", lmAddOpts{Activity: "waiting", Status: "cancelled"})
 			}
-			requested = at
+			requested = ptr(at)
 		case kind == "PullRequestReview" && strings.Contains(strings.ToLower(e.Author.login()), "copilot"):
-			if submitted := lcStamp(e.SubmittedAt); submitted != lmNone {
-				add("review", min(lmOr(requested, at), submitted), submitted, "Copilot review turnaround",
+			if submitted, ok := lcInstant(e.SubmittedAt); ok {
+				add("review", min(timeOr(requested, at), submitted), ptr(submitted), "Copilot review turnaround",
 					lmAddOpts{Activity: "waiting", URL: e.URL,
 						Note: "Request to submission, or review creation to submission if no request was visible."})
-				requested = lmNone
+				requested = nil
 			}
 		case kind == "AddedToMergeQueueEvent":
-			if entered != lmNone {
-				queue = append(queue, lmQueueEntry{entered, at, "re-enqueued"})
+			if entered != nil {
+				queue = append(queue, lmQueueEntry{*entered, ptr(at), "re-enqueued"})
 			}
-			entered = at
+			entered = ptr(at)
 		case kind == "RemovedFromMergeQueueEvent":
 			reason := cmp.Or(e.Reason, "unknown reason")
-			if entered != lmNone {
-				queue = append(queue, lmQueueEntry{entered, at, reason})
-				entered = lmNone
+			if entered != nil {
+				queue = append(queue, lmQueueEntry{*entered, ptr(at), reason})
+				entered = nil
 			}
 			if reason != "merged" {
 				label := "Removed from queue: " + reason
 				waste("queue_removals", label, at, link, 1, "")
-				add("queue", at, at, label, lmAddOpts{Status: "failed"})
+				add("queue", at, ptr(at), label, lmAddOpts{Status: "failed"})
 			}
 		case kind == "HeadRefForcePushedEvent" && e.AfterCommit != nil:
 			movements = append(movements, lmMovement{at, e.AfterCommit.OID})
 		}
 	}
-	if readyStart != lmNone {
-		ready = append(ready, lmRange{readyStart, finish + 1})
+	if readyStart != nil {
+		ready = append(ready, lmRange{*readyStart, finish + 1})
 	}
-	if requested != lmNone {
-		add("review", requested, merged, "Waiting for Copilot", lmAddOpts{Activity: "waiting"})
+	if requested != nil {
+		add("review", *requested, merged, "Waiting for Copilot", lmAddOpts{Activity: "waiting"})
 	}
-	if entered != lmNone {
+	if entered != nil {
 		reason := ""
-		if lmTruthy(merged) {
+		if timeSet(merged) {
 			reason = "merged"
 		}
-		queue = append(queue, lmQueueEntry{entered, merged, reason})
+		queue = append(queue, lmQueueEntry{*entered, merged, reason})
 	}
-	latest := func(sha string, start int) int {
-		best := lmNone
+	// latest is the first movement of the head away from sha after start.
+	latest := func(sha string, start int) *int {
+		var best *int
 		for _, m := range movements {
-			if m.at > start && !strings.HasPrefix(m.sha, sha) && (best == lmNone || m.at < best) {
-				best = m.at
+			if m.at > start && !strings.HasPrefix(m.sha, sha) && (best == nil || m.at < *best) {
+				best = ptr(m.at)
 			}
 		}
 		return best
@@ -653,9 +632,9 @@ func lifecycleModelBuild(number int, pr *ghPR, runs []ghRun, jobLists map[int][]
 	var readyOrder []string
 	readyBySha := map[string][]ghRun{}
 	for _, run := range runs {
-		createdRun := lcStamp(run.CreatedAt)
+		createdRun, ok := lcInstant(run.CreatedAt)
 		suffix := strings.ToLower(run.Name)
-		if createdRun < first || createdRun > finish || strings.HasSuffix(suffix, "/ draft") {
+		if !ok || createdRun < first || createdRun > finish || strings.HasSuffix(suffix, "/ draft") {
 			continue
 		}
 		inReady := strings.HasSuffix(suffix, "/ ready")
@@ -674,35 +653,35 @@ func lifecycleModelBuild(number int, pr *ghPR, runs []ghRun, jobLists map[int][]
 	queueIDs := map[int]bool{}
 	for _, q := range queue {
 		begin, end, reason := q.begin, q.end, q.reason
-		stop := lmOr(end, finish)
+		stop := timeOr(end, finish)
 		var occupied []lmRange
 		for _, run := range groups {
-			at := lcStamp(run.CreatedAt)
-			if !(begin <= at && at <= stop) || queueIDs[run.ID] {
+			at, ok := lcInstant(run.CreatedAt)
+			if !ok || !(begin <= at && at <= stop) || queueIDs[run.ID] {
 				continue
 			}
 			queueIDs[run.ID] = true
 			url := run.HTMLURL
 			result := lifecycleModelOutcome(run.Conclusion)
-			started := lcStamp(run.RunStartedAt)
-			done := lmNone
+			started := lcTime(run.RunStartedAt)
+			var done *int
 			if run.Status == "completed" {
-				done = lcStamp(run.UpdatedAt)
+				done = lcTime(run.UpdatedAt)
 			}
 			switch run.Status {
 			case "queued", "waiting", "requested", "pending":
 			default:
-				if lmTruthy(started) && started <= stop {
-					occupied = append(occupied, lmRange{started, min(lmOr(done, stop), stop)})
-					end2 := lmNone
-					if lmTruthy(done) || lmTruthy(end) {
-						end2 = min(lmOr(done, stop), stop)
+				if timeSet(started) && *started <= stop {
+					occupied = append(occupied, lmRange{*started, min(timeOr(done, stop), stop)})
+					var end2 *int
+					if timeSet(done) || timeSet(end) {
+						end2 = ptr(min(timeOr(done, stop), stop))
 					}
-					add("queue", started, end2, "Merge-group checks", lmAddOpts{Status: result, URL: url, Run: lcOpt(run.ID)})
+					add("queue", *started, end2, "Merge-group checks", lmAddOpts{Status: result, URL: url, Run: ptr(run.ID)})
 				}
 			}
-			if lmTruthy(done) && result != "running" && done <= stop {
-				add("queue", done, done, "Merge-group checks", lmAddOpts{Status: result, URL: url, Run: lcOpt(run.ID)})
+			if timeSet(done) && result != "running" && *done <= stop {
+				add("queue", *done, ptr(*done), "Merge-group checks", lmAddOpts{Status: result, URL: url, Run: ptr(run.ID)})
 			}
 			if result == "cancelled" {
 				waste("cancelled_runs", "Cancelled merge-group run", at, url, 1, "")
@@ -716,9 +695,9 @@ func lifecycleModelBuild(number int, pr *ghPR, runs []ghRun, jobLists map[int][]
 		}
 		for _, r := range lifecycleModelMinus([]lmRange{{begin, stop}}, lifecycleModelUnion(occupied)) {
 			start, finishWait := r[0], r[1]
-			e := finishWait
-			if end == lmNone && finishWait == now {
-				e = lmNone
+			e := ptr(finishWait)
+			if end == nil && finishWait == now {
+				e = nil
 			}
 			note := "Awaiting merge-group checks."
 			if reason != "" {
@@ -730,12 +709,13 @@ func lifecycleModelBuild(number int, pr *ghPR, runs []ghRun, jobLists map[int][]
 	for _, sha := range readyOrder {
 		superseded := sha != pr.HeadRefOid
 		for _, run := range readyBySha[sha] {
-			at, url := lcStamp(run.CreatedAt), run.HTMLURL
+			at, _ := lcInstant(run.CreatedAt) // ready runs have a creation time
+			url := run.HTMLURL
 			selected, ok := jobLists[run.ID]
 			if !ok {
 				continue
 			}
-			note := "Head " + lmPrefix(sha, 9)
+			note := "Head " + runePrefix(sha, 9)
 			if superseded {
 				note += " · superseded"
 			}
@@ -794,33 +774,33 @@ func lifecycleModelBuild(number int, pr *ghPR, runs []ghRun, jobLists map[int][]
 				}{{"running", active}, {"waiting", lifecycleModelMinus(waiting, active)}} {
 					for _, r := range mr.ranges {
 						a, b := r[0], r[1]
-						end := b
+						end := ptr(b)
 						if b == now && run.Status != "completed" {
-							end = lmNone
+							end = nil
 						}
 						label := osLane + " · waiting for a runner"
 						if mr.mode == "running" {
 							label = osLane + " · hosted jobs"
 						}
-						add("hosted", a, end, label, lmAddOpts{Activity: mr.mode, URL: url, Lane: osLane, Note: note, Run: lcOpt(run.ID)})
+						add("hosted", a, end, label, lmAddOpts{Activity: mr.mode, URL: url, Lane: osLane, Note: note, Run: ptr(run.ID)})
 					}
 				}
 			}
 			status, conclusion := run.Status, run.Conclusion
 			if !anyPieces && (status == "queued" || status == "requested" || status == "pending" || status == "waiting") {
-				add("hosted", at, lmNone, "Workflow queued; jobs not yet visible", lmAddOpts{Activity: "waiting", URL: url, Note: note})
+				add("hosted", at, nil, "Workflow queued; jobs not yet visible", lmAddOpts{Activity: "waiting", URL: url, Note: note})
 			} else if !anyPieces && len(selected) == 0 && conclusion != "skipped" && conclusion != "neutral" {
-				started := lcStamp(run.RunStartedAt)
-				done := lmNone
+				var done *int
 				if status == "completed" {
-					done = lcStamp(run.UpdatedAt)
+					done = lcTime(run.UpdatedAt)
 				}
-				add("hosted", started, done, "Workflow activity; job timings unavailable",
-					lmAddOpts{Status: lifecycleModelOutcome(conclusion), URL: url, Note: note, Run: lcOpt(run.ID)})
+				if started, ok := lcInstant(run.RunStartedAt); ok {
+					add("hosted", started, done, "Workflow activity; job timings unavailable",
+						lmAddOpts{Status: lifecycleModelOutcome(conclusion), URL: url, Note: note, Run: ptr(run.ID)})
+				}
 			}
-			if lifecycleModelOutcome(conclusion) != "running" {
-				done := lcStamp(run.UpdatedAt)
-				add("hosted", done, done, run.Name, lmAddOpts{Status: lifecycleModelOutcome(conclusion), URL: url, Note: note})
+			if done, ok := lcInstant(run.UpdatedAt); ok && lifecycleModelOutcome(conclusion) != "running" {
+				add("hosted", done, ptr(done), run.Name, lmAddOpts{Status: lifecycleModelOutcome(conclusion), URL: url, Note: note})
 			}
 		}
 	}
@@ -828,21 +808,21 @@ func lifecycleModelBuild(number int, pr *ghPR, runs []ghRun, jobLists map[int][]
 	lifecycleModelCertifications(number, history, statuses, pr.HeadRefOid, merged, latest, add, waste)
 	var covered []lmRange
 	for _, seg := range segments {
-		covered = append(covered, lmRange{seg.Start, lmOr(lcVal(seg.End), finish)})
+		covered = append(covered, lmRange{seg.Start, timeOr(seg.End, finish)})
 	}
 	for _, r := range lifecycleModelMinus([]lmRange{{first, finish}}, lifecycleModelUnion(covered)) {
 		a, b := r[0], r[1]
-		end := b
-		if b == now && !lmTruthy(merged) {
-			end = lmNone
+		end := ptr(b)
+		if b == now && !timeSet(merged) {
+			end = nil
 		}
 		add("dev", a, end, "Draft / development and unrecorded time", lmAddOpts{Activity: "unknown", Status: "waiting", Note: source})
 	}
-	if lmTruthy(merged) {
-		add("merged", merged, merged, "Merged", lmAddOpts{})
+	if timeSet(merged) {
+		add("merged", *merged, merged, "Merged", lmAddOpts{})
 	}
 	state := "open"
-	if lmTruthy(merged) {
+	if timeSet(merged) {
 		state = "merged"
 	} else if pr.draft() {
 		state = "draft"
@@ -855,7 +835,7 @@ func lifecycleModelBuild(number int, pr *ghPR, runs []ghRun, jobLists map[int][]
 		State:       state,
 		First:       first,
 		FirstSource: source,
-		Merged:      lcOpt(merged),
+		Merged:      merged,
 		Segments:    segments,
 		Jobs:        jobs,
 		Waste:       wasted,
@@ -873,55 +853,59 @@ func lifecycleModelJobParts(phase string, job ghJob, run ghRun, osLane string, s
 	if conclusion == "skipped" || conclusion == "neutral" {
 		return nil
 	}
-	queued, started, done := lcStamp(job.CreatedAt), lcStamp(job.StartedAt), lcStamp(job.CompletedAt)
-	if lmTruthy(started) && lmTruthy(done) && started > done {
-		started = lmNone
+	queued, started, done := lcTime(job.CreatedAt), lcTime(job.StartedAt), lcTime(job.CompletedAt)
+	if timeSet(started) && timeSet(done) && *started > *done {
+		started = nil
 	}
 	switch job.Status {
 	case "queued", "waiting", "requested", "pending":
-		started = lmNone
+		started = nil
 	}
 	url := cmp.Or(job.HTMLURL, run.HTMLURL)
 	attempt := ""
 	if n := cmp.Or(job.RunAttempt, run.RunAttempt); n != 0 {
 		attempt = strconv.Itoa(n)
 	}
-	note := fmt.Sprintf("%s · attempt %s", lmPrefix(run.HeadSHA, 9), attempt)
+	note := fmt.Sprintf("%s · attempt %s", runePrefix(run.HeadSHA, 9), attempt)
 	if superseded {
 		note += " · superseded head"
 	}
-	info := lmAddOpts{URL: url, Detail: true, Lane: osLane, Job: strconv.Itoa(job.ID), Run: lcOpt(run.ID), Note: note}
+	info := lmAddOpts{URL: url, Detail: true, Lane: osLane, Job: strconv.Itoa(job.ID), Run: ptr(run.ID), Note: note}
 	var pieces []lmPiece
-	if lmTruthy(queued) && (started == lmNone || started > queued) {
+	if timeSet(queued) && (started == nil || *started > *queued) {
 		o := info
 		o.Activity, o.Status = "waiting", "waiting"
-		if lmTruthy(done) && !lmTruthy(started) {
+		if timeSet(done) && !timeSet(started) {
 			o.Status = result
 		}
-		add(phase, queued, lmOr(started, done), job.Name, o)
-		pieces = append(pieces, lmPiece{queued, lmOr(lmOr(started, done), finish), "waiting"})
+		waited := started // until the job started, or else finished
+		if !timeSet(waited) {
+			waited = done
+		}
+		add(phase, *queued, waited, job.Name, o)
+		pieces = append(pieces, lmPiece{*queued, timeOr(waited, finish), "waiting"})
 	}
-	if lmTruthy(started) {
+	if timeSet(started) {
 		o := info
 		o.Status = result
-		add(phase, started, done, job.Name, o)
-		pieces = append(pieces, lmPiece{started, lmOr(done, finish), "running"})
+		add(phase, *started, done, job.Name, o)
+		pieces = append(pieces, lmPiece{*started, timeOr(done, finish), "running"})
 	}
 	return pieces
 }
 
-// lmIndex is the position of s in list; s must be there.
+// lmIndex is the rank of s in list; an unknown s ranks last.
 func lmIndex(list []string, s string) int {
 	if i := slices.Index(list, s); i >= 0 {
 		return i
 	}
-	panic(ValueError(fmt.Sprintf("%q is not a lifecycle phase", s)))
+	return len(list)
 }
 
 func lifecycleModelSummarize(prs []*lcSeries) lcSummary {
 	var merged []*lcSeries
 	for _, pr := range prs {
-		if lmTruthy(lcVal(pr.Merged)) {
+		if timeSet(pr.Merged) {
 			merged = append(merged, pr)
 		}
 	}
@@ -937,7 +921,7 @@ func lifecycleModelSummarize(prs []*lcSeries) lcSummary {
 		edges := map[int][]edge{}
 		for index, seg := range segs {
 			a := seg.Start
-			b := lmOr(lcVal(seg.End), *pr.Merged)
+			b := timeOr(seg.End, *pr.Merged)
 			if a < b {
 				edges[a] = append(edges[a], edge{index, true})
 				edges[b] = append(edges[b], edge{index, false})

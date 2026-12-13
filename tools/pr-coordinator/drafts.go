@@ -14,6 +14,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
 
 // DraftsEvidence is a draft head's certification evidence: whether its
@@ -28,7 +30,7 @@ type DraftsEvidence struct {
 // Patchable for tests.
 var (
 	draftsLandingPr            func(ctx context.Context, pr int, draft bool) (*PullRequest, error)
-	draftsEvidence             func(ctx context.Context, pr int, head string, state ReviewState) (DraftsEvidence, error)
+	draftsEvidence             func(ctx context.Context, pr int, head string, review ReviewState) (DraftsEvidence, error)
 	draftsReviewState          func(ctx context.Context, pr int, head string, row *PullRequest) (ReviewState, error)
 	draftsRequestCertification func(ctx context.Context, pr int, head string, targets []string) (int, error)
 	draftsSleep                func(ctx context.Context, d time.Duration) error
@@ -93,7 +95,7 @@ func draftsHandoff(ctx context.Context, pr int, head string) error {
 		return err
 	}
 	if registered {
-		fmt.Fprintf(app.Stdout, "#%d already registered with the landing train at %s.\n", pr, pyPrefix(head, 9))
+		fmt.Fprintf(app.Stdout, "#%d already registered with the landing train at %s.\n", pr, runePrefix(head, 9))
 		return nil
 	}
 	wt, _, err := draftsHandoffWorktree(ctx, pr, head)
@@ -158,7 +160,7 @@ func draftsRunningCerts(pr int, head string) (bool, error) {
 		return false, err
 	}
 	for _, c := range s.Certs {
-		if c.PR != pr || (c.SHA != head && c.SHA != pyPrefix(head, 9)) || (c.Status != "queued" && c.Status != "running") || c.PID.IsZero() {
+		if c.PR != pr || (c.SHA != head && c.SHA != runePrefix(head, 9)) || (c.Status != "queued" && c.Status != "running") || c.PID.IsZero() {
 			continue
 		}
 		pid := certPID(c.PID.String())
@@ -176,13 +178,13 @@ func draftsRunningCerts(pr int, head string) (bool, error) {
 	return false, nil
 }
 
-func draftsEvidenceImpl(ctx context.Context, pr int, head string, state ReviewState) (DraftsEvidence, error) {
+func draftsEvidenceImpl(ctx context.Context, pr int, head string, review ReviewState) (DraftsEvidence, error) {
 	statuses, err := certPolicyStatuses(ctx, head)
 	if err != nil {
 		return DraftsEvidence{}, err
 	}
 	running, err := draftsRunningCerts(pr, head)
-	return DraftsEvidence{state.Settled(), statuses, running}, err
+	return DraftsEvidence{review.Settled(), statuses, running}, err
 }
 
 func draftsBaseHead(ctx context.Context, pr int, head string) (string, error) {
@@ -257,7 +259,7 @@ func draftsComplete(result DraftsEvidence, planned *bool) bool {
 // draftsRequestCertificationImpl starts cert-pr in the background and
 // returns its process ID.
 func draftsRequestCertificationImpl(ctx context.Context, pr int, head string, targets []string) (int, error) {
-	log := filepath.Join(P.Data, "logs", fmt.Sprintf("cert-pr-%d-%s-auto.log", pr, pyPrefix(head, 9)))
+	log := filepath.Join(P.Data, "logs", fmt.Sprintf("cert-pr-%d-%s-auto.log", pr, runePrefix(head, 9)))
 	if err := os.MkdirAll(filepath.Dir(log), 0o777); err != nil {
 		return 0, err
 	}
@@ -303,38 +305,38 @@ func draftsAwaitReview(ctx context.Context, pr int, head string) error {
 	if err != nil || row.HeadRefOid != head {
 		return err
 	}
-	state, err := draftsReviewState(ctx, pr, head, row)
-	if err != nil || state.Settled() {
+	review, err := draftsReviewState(ctx, pr, head, row)
+	if err != nil || review.Settled() {
 		return err
 	}
-	if state == ReviewStateBlocked {
-		return fmt.Errorf("review on %s has unresolved threads or required approvals", pyPrefix(head, 9))
+	if review == ReviewStateBlocked {
+		return fmt.Errorf("review on %s has unresolved threads or required approvals", runePrefix(head, 9))
 	}
 	path, marker := draftsMarker(pr, head)
 	now := UnixNow()
 	if marker.ReviewWaitSince == nil {
 		marker.ReviewWaitSince = &now
-		if err := saveJSON(path, marker); err != nil {
+		if err := state.WriteJSON(path, marker); err != nil {
 			return err
 		}
 	}
 	if now-*marker.ReviewWaitSince >= P.Cfg.Drafts.ReviewStartSeconds {
-		if state == ReviewStateInProgress {
-			return fmt.Errorf("Copilot review has not completed on %s; a review is still in progress", pyPrefix(head, 9))
+		if review == ReviewStateInProgress {
+			return fmt.Errorf("Copilot review has not completed on %s; a review is still in progress", runePrefix(head, 9))
 		}
 		return fmt.Errorf("Copilot review couldn't start on %s before the review-start timeout; "+
-			"record a clean independent review for this head and clear any other review blockers", pyPrefix(head, 9))
+			"record a clean independent review for this head and clear any other review blockers", runePrefix(head, 9))
 	}
-	if state == ReviewStateMissing && !marker.Review {
+	if review == ReviewStateMissing && !marker.Review {
 		reviewer := P.Cfg.Drafts.Reviewer
 		if err := ghDo(ctx, "pr", "edit", strconv.Itoa(pr), "--add-reviewer", reviewer); err != nil {
 			return err
 		}
 		marker.Review = true
-		if err := saveJSON(path, marker); err != nil {
+		if err := state.WriteJSON(path, marker); err != nil {
 			return err
 		}
-		fmt.Fprintf(app.Stdout, "PR #%d head %s: requested %s review\n", pr, pyPrefix(head, 9), reviewer)
+		fmt.Fprintf(app.Stdout, "PR #%d head %s: requested %s review\n", pr, runePrefix(head, 9), reviewer)
 	}
 	return nil
 }
@@ -355,12 +357,12 @@ func draftsRecordIndependentReview(ctx context.Context, pr int, head string) err
 		}
 		path, marker := draftsMarker(pr, head)
 		marker.IndependentReview = true
-		return saveJSON(path, marker)
+		return state.WriteJSON(path, marker)
 	}()
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(app.Stdout, "PR #%d head %s: recorded clean independent review\n", pr, pyPrefix(head, 9))
+	fmt.Fprintf(app.Stdout, "PR #%d head %s: recorded clean independent review\n", pr, runePrefix(head, 9))
 	return nil
 }
 
@@ -383,7 +385,7 @@ func draftsRequestMissing(ctx context.Context, pr int, head string, result Draft
 		contexts := map[string]bool{}
 		if layer == "platform" {
 			for _, host := range cert.Slots[target] {
-				contexts[cert.StatusPrefix+P.mustHost(host).Platform] = true
+				contexts[cert.StatusPrefix+P.HostSpec(host).Platform] = true
 			}
 		} else {
 			contexts[cert.StatusPrefix+layer] = true
@@ -431,11 +433,11 @@ func draftsRequestMissing(ctx context.Context, pr int, head string, result Draft
 	}
 	requestCert := false
 	if accepted && !running {
-		state, err := draftsReviewState(ctx, pr, head, row)
+		review, err := draftsReviewState(ctx, pr, head, row)
 		if err != nil {
 			return false, err
 		}
-		requestCert = state.Settled()
+		requestCert = review.Settled()
 	}
 	if requestCert {
 		if base != nil {
@@ -457,7 +459,7 @@ func draftsRequestMissing(ctx context.Context, pr int, head string, result Draft
 	if len(targets) > 0 {
 		suffix = " (" + strings.Join(targets, ", ") + ")"
 	}
-	fmt.Fprintf(app.Stdout, "PR #%d head %s: requesting certification%s\n", pr, pyPrefix(head, 9), suffix)
+	fmt.Fprintf(app.Stdout, "PR #%d head %s: requesting certification%s\n", pr, runePrefix(head, 9), suffix)
 	pid, err := draftsRequestCertification(ctx, pr, head, targets)
 	if err != nil {
 		return false, err
@@ -471,7 +473,7 @@ func draftsRequestMissing(ctx context.Context, pr int, head string, result Draft
 	} else {
 		marker.RouteAttempt = &routeAttempt{Base: *base, PID: pid, Requests: attempt.Requests + 1}
 	}
-	return true, saveJSON(path, marker)
+	return true, state.WriteJSON(path, marker)
 }
 
 // draftsWatch waits for settled exact-head review and certification and
@@ -494,11 +496,11 @@ func draftsWatch(ctx context.Context, pr int) (string, error) {
 			return "", err
 		}
 		head := row.HeadRefOid
-		state, err := draftsReviewState(ctx, pr, head, row)
+		review, err := draftsReviewState(ctx, pr, head, row)
 		if err != nil {
 			return "", err
 		}
-		if !state.Settled() {
+		if !review.Settled() {
 			if err := draftsAwaitReview(ctx, pr, head); err != nil {
 				return "", err
 			}
@@ -514,7 +516,7 @@ func draftsWatch(ctx context.Context, pr int) (string, error) {
 			}
 			base = &b
 		}
-		result, err := draftsEvidence(ctx, pr, head, state)
+		result, err := draftsEvidence(ctx, pr, head, review)
 		if err != nil {
 			return "", err
 		}
@@ -522,7 +524,7 @@ func draftsWatch(ctx context.Context, pr int) (string, error) {
 		if base != nil {
 			outcome = certPolicyPlanOutcome(pr, head, *base)
 			if outcome == "failure" {
-				return "", fmt.Errorf("local tests failed on %s", pyPrefix(head, 9))
+				return "", fmt.Errorf("local tests failed on %s", runePrefix(head, 9))
 			}
 			complete := outcome == "complete"
 			planned = &complete
@@ -537,12 +539,12 @@ func draftsWatch(ctx context.Context, pr int) (string, error) {
 				return "", err
 			}
 			if again.HeadRefOid == head {
-				fmt.Fprintf(app.Stdout, "PR %d head %s: review and certification plan settled\n", pr, pyPrefix(head, 9))
+				fmt.Fprintf(app.Stdout, "PR %d head %s: review and certification plan settled\n", pr, runePrefix(head, 9))
 				return head, nil
 			}
 		}
 		if !result.Running && len(draftsBlocking(result.Statuses)) > 0 {
-			return "", fmt.Errorf("certification failed on %s: %s", pyPrefix(head, 9), result.Statuses)
+			return "", fmt.Errorf("certification failed on %s: %s", runePrefix(head, 9), result.Statuses)
 		}
 		requested, err := draftsRequestMissing(ctx, pr, head, result, base)
 		if err != nil {
@@ -558,7 +560,7 @@ func draftsWatch(ctx context.Context, pr int) (string, error) {
 			}
 			if app.Clock.Now().Sub(idleSince) >= grace {
 				return "", fmt.Errorf("no running certification on %s; exact-head review settled, statuses=%s",
-					pyPrefix(head, 9), result.Statuses)
+					runePrefix(head, 9), result.Statuses)
 			}
 		}
 	}
@@ -583,7 +585,7 @@ func readyAdmissionPath() string { return filepath.Join(P.Data, "ready-admission
 func draftsWaitRegistered(ctx context.Context) (bool, error) {
 	marker := readyAdmissionPath()
 	var previous readyAdmission
-	if readJSON(marker, &previous) != nil || previous.PR == 0 {
+	if state.ReadJSON(marker, &previous) != nil || previous.PR == 0 {
 		return true, nil
 	}
 	row, err := landingReview(ctx, previous.PR)
@@ -597,9 +599,9 @@ func draftsWaitRegistered(ctx context.Context) (bool, error) {
 		return true, os.Remove(marker)
 	}
 	query := queryString(
-		[2]any{"head_sha", previous.Head},
-		[2]any{"event", "pull_request"},
-		[2]any{"created", ">=" + previous.Since},
+		[2]string{"head_sha", previous.Head},
+		[2]string{"event", "pull_request"},
+		[2]string{"created", ">=" + previous.Since},
 	)
 	var runs struct {
 		WorkflowRuns []workflowRun `json:"workflow_runs"`
@@ -632,7 +634,7 @@ func draftsTryAdmit(ctx context.Context, pr int, head, branch string, active fun
 	if active == nil {
 		active = trainAlways
 	}
-	values := map[string]any{"pr": pr}
+	values := map[string]string{"pr": strconv.Itoa(pr)}
 	capacity := P.Expand(P.Cfg.Landing.CICapacity, values)
 	if len(capacity) == 0 {
 		return "", errors.New("landing.ci_capacity must be configured")
@@ -703,21 +705,21 @@ func draftsAdmitLocked(ctx context.Context, pr int, head, branch string, active 
 	if err != nil {
 		return "", err
 	}
-	state, err := draftsReviewState(ctx, pr, head, row)
+	review, err := draftsReviewState(ctx, pr, head, row)
 	if err != nil {
 		return "", err
 	}
 	if row.HeadRefOid != head {
 		return "", errors.New("exact-head review or certification changed")
 	}
-	evidence, err := draftsEvidence(ctx, pr, head, state)
+	evidence, err := draftsEvidence(ctx, pr, head, review)
 	if err != nil {
 		return "", err
 	}
 	if !draftsComplete(evidence, planned) {
 		return "", errors.New("exact-head review or certification changed")
 	}
-	if state == ReviewStateStartTimeout {
+	if review == ReviewStateStartTimeout {
 		if err := ghDo(ctx, "pr", "comment", strconv.Itoa(pr), "--body",
 			fmt.Sprintf("(AI): Copilot review couldn't start before the timeout on `%s`. "+
 				"Clean independent review was recorded for this head.", head)); err != nil {
@@ -749,7 +751,7 @@ func draftsAdmitLocked(ctx context.Context, pr int, head, branch string, active 
 		return "", err
 	}
 	if workflow := P.Cfg.Drafts.ReadyWorkflow; workflow != "" {
-		if err := saveJSON(readyAdmissionPath(), readyAdmission{PR: pr, Head: head, Branch: branch,
+		if err := state.WriteJSON(readyAdmissionPath(), readyAdmission{PR: pr, Head: head, Branch: branch,
 			Workflow: workflow, Since: since, Suffix: P.Cfg.Drafts.ReadyRunSuffix}); err != nil {
 			return "", err
 		}
@@ -762,7 +764,7 @@ func draftsAdmitLocked(ctx context.Context, pr int, head, branch string, active 
 		if !landingAllowedBot(ready) || ready.HeadRefOid != head || ready.HeadRefName != branch {
 			return "", errors.New("bot PR head or eligibility changed at readiness")
 		}
-		if err := saveJSON(admission, botAdmission{Head: head, Branch: branch}); err != nil {
+		if err := state.WriteJSON(admission, botAdmission{Head: head, Branch: branch}); err != nil {
 			return "", err
 		}
 	}
@@ -780,11 +782,11 @@ func draftsStillSettled(ctx context.Context, pr int, head string, base *string) 
 	if row.HeadRefOid != head {
 		return nil, changed
 	}
-	state, err := draftsReviewState(ctx, pr, head, row)
+	review, err := draftsReviewState(ctx, pr, head, row)
 	if err != nil {
 		return nil, err
 	}
-	if !state.Settled() {
+	if !review.Settled() {
 		return nil, changed
 	}
 	if base != nil {
@@ -843,7 +845,7 @@ func draftsFinish(ctx context.Context, pr int, independentReview string) error {
 	if !row.IsDraft {
 		var marker readyAdmission
 		head := ""
-		if readJSON(readyAdmissionPath(), &marker) == nil && marker.PR == pr {
+		if state.ReadJSON(readyAdmissionPath(), &marker) == nil && marker.PR == pr {
 			head = marker.Head
 		}
 		return draftsHandoff(ctx, pr, head)

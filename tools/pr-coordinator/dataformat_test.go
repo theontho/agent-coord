@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"os"
@@ -47,10 +49,28 @@ func pythonEraFixture(t *testing.T) *Fixture {
 	return c
 }
 
+// goLayout is text as encoding/json writes it, keeping key order: compact
+// when indent is "", else indented by indent.
+func goLayout(t *testing.T, text, indent string) string {
+	t.Helper()
+	raw, err := reencodeJSON([]byte(text))
+	if err != nil {
+		t.Fatalf("%v: %s", err, text)
+	}
+	if indent == "" {
+		return string(raw)
+	}
+	var b bytes.Buffer
+	if err := json.Indent(&b, raw, "", indent); err != nil {
+		t.Fatal(err)
+	}
+	return b.String()
+}
+
 func TestPythonEraDataIsRefusedUntilMigrated(t *testing.T) {
 	c := pythonEraFixture(t)
 	before := c.ReadFile(c.DataPath("state.json"))
-	r := c.Try("status")
+	r := c.Invoke("status")
 	if r.Code != 1 || !strings.Contains(r.Stderr, "holds data in format 0; run `pr-coord --project gadgets migrate-data` once") {
 		t.Fatalf("%+v", r)
 	}
@@ -61,11 +81,11 @@ func TestPythonEraDataIsRefusedUntilMigrated(t *testing.T) {
 
 func TestMigrateDataRewritesPythonEraFilesOnce(t *testing.T) {
 	c := pythonEraFixture(t)
-	original := map[string]any{}
+	original := map[string]string{}
 	jsonFiles := []string{"state.json", "questions.json", "agent_questions.json", "events_journal.json",
 		"events_seen.json", "train.json", "retries/0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0.json"}
 	for _, name := range jsonFiles {
-		original[name] = c.ReadJSON(c.DataPath(name))
+		original[name] = c.ReadFile(c.DataPath(name))
 	}
 	triage := c.ReadFile(c.DataPath("triage.jsonl"))
 
@@ -74,12 +94,11 @@ func TestMigrateDataRewritesPythonEraFilesOnce(t *testing.T) {
 		!strings.HasSuffix(out, "is at data format 1\n") {
 		t.Fatal(out)
 	}
-	AssertEqualJSON(t, c.ReadJSON(c.DataPath(formatFile)), Must(`{"version": 1}`))
+	assertJSONEqual(t, readJSONFile[any](t, c.DataPath(formatFile)), `{"version": 1}`)
 	for _, name := range jsonFiles {
 		text := c.ReadFile(c.DataPath(name))
-		v := Must(text)
-		AssertEqualJSON(t, v, original[name])
-		if text != JSONIndent(v, 1) {
+		assertJSONEqual(t, decodeJSON[any](t, text), original[name])
+		if text != goLayout(t, text, " ") {
 			t.Errorf("%s is not in the Go layout:\n%s", name, text)
 		}
 	}
@@ -91,7 +110,7 @@ func TestMigrateDataRewritesPythonEraFilesOnce(t *testing.T) {
 	}
 	var wantTriage string
 	for _, line := range strings.Split(strings.TrimSpace(triage), "\n") {
-		wantTriage += JSONCompact(Must(line)) + "\n"
+		wantTriage += goLayout(t, line, "") + "\n"
 	}
 	if got := c.ReadFile(c.DataPath("triage.jsonl")); got != wantTriage {
 		t.Fatalf("triage.jsonl was %q, now %q", triage, got)
@@ -109,10 +128,10 @@ func TestMigrateDataRewritesPythonEraFilesOnce(t *testing.T) {
 	// The migrated Python-era state loads: status and the dashboard read it.
 	c.Command("status")
 	c.Command("pr", "--note", "train", "7", "landing")
-	migrated := c.ReadJSON(c.DataPath("state.json")).(*Map)
-	if IdxStr(migrated, "prs", 0, "stage") != "landing" || IdxStr(migrated, "prs", 0, "title") != "Fix <parser> édge case" ||
-		IdxStr(migrated, "agents", 0, "name") != "impl-1" {
-		t.Fatal(JSONCompact(migrated))
+	migrated := readJSONFile[coordstate.State](t, c.DataPath("state.json"))
+	if len(migrated.PRs) == 0 || len(migrated.Agents) == 0 || migrated.PRs[0].Stage != "landing" ||
+		migrated.PRs[0].Title != "Fix <parser> édge case" || migrated.Agents[0].Name != "impl-1" {
+		t.Fatalf("%+v", migrated)
 	}
 
 	// The migrated journal and retry record load as their types.
@@ -137,20 +156,20 @@ func TestMigrateDataRewritesPythonEraFilesOnce(t *testing.T) {
 func TestMigrateDataStopsOnACorruptOwnedFile(t *testing.T) {
 	c := pythonEraFixture(t)
 	c.WriteFile(c.DataPath("retries", "broken.json"), `{"half": `)
-	r := c.Try("migrate-data")
+	r := c.Invoke("migrate-data")
 	if r.Code != 1 || !strings.Contains(r.Stderr, filepath.Join("retries", "broken.json")) {
 		t.Fatalf("%+v", r)
 	}
 	if Exists(c.DataPath(formatFile)) {
 		t.Fatal("format recorded despite the failure")
 	}
-	if r := c.Try("status"); r.Code != 1 {
+	if r := c.Invoke("status"); r.Code != 1 {
 		t.Fatal("old-format data accepted after a failed migration")
 	}
 	// Fixing the file and running again finishes the migration.
 	c.WriteFile(c.DataPath("retries", "broken.json"), `{"half": 1}`)
 	c.Command("migrate-data")
-	AssertEqualJSON(t, c.ReadJSON(c.DataPath(formatFile)), Must(`{"version": 1}`))
+	assertJSONEqual(t, readJSONFile[any](t, c.DataPath(formatFile)), `{"version": 1}`)
 }
 
 func TestMigrateDataTouchesOnlyFilesPrCoordWrites(t *testing.T) {
@@ -190,7 +209,7 @@ func TestMigrateDataTouchesOnlyFilesPrCoordWrites(t *testing.T) {
 	}
 	for rel := range owned {
 		text := c.ReadFile(c.DataPath(filepath.FromSlash(rel)))
-		if text != JSONIndent(Must(text), 1) {
+		if text != goLayout(t, text, " ") {
 			t.Errorf("%s not rewritten: %q", rel, text)
 		}
 	}
@@ -212,7 +231,7 @@ func TestMigrateDataResumesAfterAnInterruptedRun(t *testing.T) {
 	if _, err := rewriteJSONFile(c.DataPath("state.json")); err != nil {
 		t.Fatal(err)
 	}
-	if r := c.Try("status"); r.Code != 1 {
+	if r := c.Invoke("status"); r.Code != 1 {
 		t.Fatal("partly migrated data accepted")
 	}
 	c.Command("migrate-data")
@@ -231,9 +250,9 @@ func TestNewDataDirectoryStartsAtTheCurrentFormat(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.Command("status")
-	AssertEqualJSON(t, c.ReadJSON(c.DataPath(formatFile)), Must(`{"version": 1}`))
+	assertJSONEqual(t, readJSONFile[any](t, c.DataPath(formatFile)), `{"version": 1}`)
 	c.WriteFile(c.DataPath(formatFile), `{"version": 99}`)
-	if r := c.Try("status"); r.Code != 1 || !strings.Contains(r.Stderr, "newer than this pr-coord") {
+	if r := c.Invoke("status"); r.Code != 1 || !strings.Contains(r.Stderr, "newer than this pr-coord") {
 		t.Fatalf("%+v", r)
 	}
 }

@@ -19,6 +19,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
 
 const efficiencyReportDoc = "Publish weekly system-efficiency evidence for a configured PR project."
@@ -179,7 +181,7 @@ func importedSessions(path, week string) (metricValues, error) {
 	var payload struct {
 		Weeks map[string]json.RawMessage `json:"weeks"`
 	}
-	if err := readJSON(path, &payload); err != nil {
+	if err := state.ReadJSON(path, &payload); err != nil {
 		return nil, err
 	}
 	if payload.Weeks == nil {
@@ -327,7 +329,7 @@ func efficiencyReportDashboardPage(data string) (string, error) {
 	}
 	for _, file := range slices.Backward(files) {
 		var report efficiencyReport
-		if err := readJSON(file, &report); err != nil {
+		if err := state.ReadJSON(file, &report); err != nil {
 			return "", err
 		}
 		if report.Schema != efficiencyReportSchema {
@@ -422,7 +424,7 @@ func efficiencyReportPublish(ctx context.Context, project *Project, week string,
 	}
 	priorWeek := efficiencyReportWeekOf(lo - efficiencyReportWeek)
 	var cached efficiencyReport
-	if err := readJSON(filepath.Join(directory, priorWeek+".json"), &cached); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if err := state.ReadJSON(filepath.Join(directory, priorWeek+".json"), &cached); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
 	var previous metricValues
@@ -464,10 +466,10 @@ func efficiencyReportPublish(ctx context.Context, project *Project, week string,
 		if err := os.MkdirAll(dest, 0o700); err != nil {
 			return err
 		}
-		if err := writeFileAtomic(filepath.Join(dest, week+".md"), []byte(report.markdown())); err != nil {
+		if err := state.WriteFileAtomic(filepath.Join(dest, week+".md"), []byte(report.markdown())); err != nil {
 			return err
 		}
-		if err := writeFileAtomic(filepath.Join(dest, week+".json"), append(raw, '\n')); err != nil {
+		if err := state.WriteFileAtomic(filepath.Join(dest, week+".json"), append(raw, '\n')); err != nil {
 			return err
 		}
 		fmt.Fprintln(app.Stdout, filepath.Join(dest, week+".md"))
@@ -533,7 +535,7 @@ func publishWeek(ctx context.Context, week string, weekly bool, o efficiencyRepo
 		var existing struct {
 			PartialWeek *bool `json:"partial_week"`
 		}
-		err := readJSON(filepath.Join(P.Data, "efficiency", week+".json"), &existing)
+		err := state.ReadJSON(filepath.Join(P.Data, "efficiency", week+".json"), &existing)
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}

@@ -44,14 +44,14 @@ func (e TrainEntry) MarshalJSON() ([]byte, error) { return encodeKeep(plainTrain
 // LoadTrain reads train.json; a missing file is an empty queue.
 func LoadTrain(path string) ([]TrainEntry, error) {
 	var rows []TrainEntry
-	if err := readJSON(path, &rows); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if err := ReadJSON(path, &rows); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
 	}
 	return rows, nil
 }
 
 // SaveTrain writes train.json atomically.
-func SaveTrain(path string, rows []TrainEntry) error { return writeJSON(path, nonNil(rows)) }
+func SaveTrain(path string, rows []TrainEntry) error { return WriteJSON(path, nonNil(rows)) }
 
 // RunnerUsage is the hosted runners' latest usage, by operating system and
 // by kind of run, as yield-runners records it for the dashboard.

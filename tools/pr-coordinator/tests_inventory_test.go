@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -34,19 +35,6 @@ func evidencePolicy(t *testing.T, toml string) *testsPolicy {
 		t.Fatal(err)
 	}
 	return tp
-}
-
-// assertJSON compares v's JSON encoding with a JSON literal.
-func assertJSON(t *testing.T, v any, want string) {
-	t.Helper()
-	got, err := json.Marshal(v)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var a, b any
-	if json.Unmarshal(got, &a) != nil || json.Unmarshal([]byte(want), &b) != nil || !reflect.DeepEqual(a, b) {
-		t.Fatalf("got  %s\nwant %s", got, want)
-	}
 }
 
 func TestStageDistinguishesBasePushFromFeatureBranch(t *testing.T) {
@@ -113,9 +101,9 @@ func TestShardsCountOneAttemptAndUnchangedRecovery(t *testing.T) {
 		t.Fatalf("%+v", rows)
 	}
 	row := rows[0]
-	assertJSON(t, row.Outcomes, `{"failure": 1, "success": 1}`)
-	assertJSON(t, row.Signals, `{"flaky": 1}`)
-	assertJSON(t, []any{row.Wall, row.Minutes, row.Hours}, `[4.5, 6, 0.2]`)
+	assertJSONEqual(t, row.Outcomes, `{"failure": 1, "success": 1}`)
+	assertJSONEqual(t, row.Signals, `{"flaky": 1}`)
+	assertJSONEqual(t, []any{row.Wall, row.Minutes, row.Hours}, `[4.5, 6, 0.2]`)
 	if stats.Records != 1 {
 		t.Fatalf("%+v", stats)
 	}
@@ -162,17 +150,17 @@ func TestTestcaseClassificationRequiresCorrectOsShaAndPr(t *testing.T) {
 	for _, row := range evidence.Tests {
 		tests[row.Name] = row
 	}
-	assertJSON(t, tests["test_flaky"].Signals, `{"flaky": 1}`)
-	assertJSON(t, tests["test_fix"].PRIDs, `[1544]`)
-	assertJSON(t, tests["test_wrong_platform"].Signals, `{"unknown": 1}`)
-	assertJSON(t, tests["test_environment"].Signals, `{"infra": 1}`)
+	assertJSONEqual(t, tests["test_flaky"].Signals, `{"flaky": 1}`)
+	assertJSONEqual(t, tests["test_fix"].PRIDs, `[1544]`)
+	assertJSONEqual(t, tests["test_wrong_platform"].Signals, `{"unknown": 1}`)
+	assertJSONEqual(t, tests["test_environment"].Signals, `{"infra": 1}`)
 }
 
 // ---- ProjectCLI ----
 
 func TestNearestTestsUsesTheWorktreeAndRelaysSelectorErrors(t *testing.T) {
 	c := NewFixture(t)
-	missing := c.Try("nearest-tests", "file.py")
+	missing := c.Invoke("nearest-tests", "file.py")
 	if missing.Code == 0 || !strings.Contains(missing.Stderr, "tests.nearest_command") {
 		t.Fatal(missing)
 	}
@@ -213,7 +201,9 @@ func TestNearestTestsUsesTheWorktreeAndRelaysSelectorErrors(t *testing.T) {
 			t.Fatalf("exit %d, want %d: %s", run.Code, tc.code, run.Stderr)
 		}
 		if tc.code == 0 {
-			AssertEqualJSON(t, Must(run.Stdout), ToAny(tc.paths))
+			if got := decodeJSON[[]string](t, run.Stdout); !slices.Equal(got, tc.paths) {
+				t.Fatalf("%q, want %q", got, tc.paths)
+			}
 		}
 	}
 }

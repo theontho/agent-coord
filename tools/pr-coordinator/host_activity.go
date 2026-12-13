@@ -106,5 +106,5 @@ func hostActivityUpdateIdle(s *state.State, project *Project, observedAt *float6
 	return busy
 }
 
-// casefold approximates str.casefold for the ASCII names used here.
+// casefold folds case for caseless comparison of the ASCII names used here.
 func casefold(s string) string { return strings.ToLower(s) }

@@ -27,6 +27,8 @@ import (
 	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
+
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
 
 var (
@@ -154,7 +156,7 @@ func remoteAgentsWindowsAgentArgv(host, name string) ([]string, error) {
 	if cmd == nil {
 		cmd = P.Cfg.RemoteAgents.Command
 	}
-	argv := P.Expand(cmd, map[string]any{"host": host, "name": name})
+	argv := P.Expand(cmd, map[string]string{"host": host, "name": name})
 	if err := remoteAgentsWindowsCheckCommand(argv, "agent command"); err != nil {
 		return nil, err
 	}
@@ -172,7 +174,7 @@ func remoteAgentsWindowsReporterArgv(host, name string) ([]string, error) {
 	if cmd == nil {
 		cmd = P.Cfg.RemoteAgents.Report
 	}
-	argv := P.Expand(cmd, map[string]any{"host": host, "name": name})
+	argv := P.Expand(cmd, map[string]string{"host": host, "name": name})
 	if len(argv) > 0 {
 		if err := remoteAgentsWindowsCheckCommand(argv, "reporter"); err != nil {
 			return nil, err
@@ -193,7 +195,7 @@ func remoteAgentsWindowsHeader(script string, args any) (string, error) {
 	if args == nil {
 		args = struct{}{}
 	}
-	raw, err := marshal(windowsRequest{script, args})
+	raw, err := state.Marshal(windowsRequest{script, args})
 	if err != nil {
 		return "", err
 	}
@@ -232,13 +234,14 @@ func remoteAgentsWindowsTransportImpl(ctx context.Context, host, line string, pa
 	return runCaptureIn(ctx, argv, CmdOpts{Input: data, Timeout: timeout})
 }
 
-// isSpace is Python's str.isspace for one character.
+// isSpace reports Unicode white space, including the ASCII information
+// separators.
 func isSpace(r rune) bool {
 	return unicode.IsSpace(r) || (r >= 0x1c && r <= 0x1f)
 }
 
-// splitAllLines splits at every line boundary Python's str.splitlines
-// knows.
+// splitAllLines splits at every Unicode line boundary (\n, \r\n, \r, \v,
+// \f, the information separators, NEL, LS and PS).
 func splitAllLines(s string) []string {
 	var lines []string
 	start := 0
@@ -587,7 +590,7 @@ func remoteAgentsWindowsStartAgent(ctx context.Context, host, name, prompt, sess
 			return err
 		}
 	}
-	launch, err := marshal(windowsLaunch{
+	launch, err := state.Marshal(windowsLaunch{
 		Cwd:      spec.Checkout,
 		Command:  argv,
 		Working:  append(append([]string{}, reporter...), "agent", "--machine", host, "--task", "started", name, "working"),

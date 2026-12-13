@@ -8,6 +8,9 @@ package main
 // (integration_test.go, -tags integration).
 
 import (
+	"errors"
+	"reflect"
+
 	"bytes"
 	"context"
 	"encoding/json"
@@ -19,6 +22,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
 
 // toolDir is tools/pr-coordinator (the test's working directory).
@@ -175,8 +180,8 @@ func (c *Fixture) Command(args ...string) Result {
 	return c.Run(Opts{Check: true}, args...)
 }
 
-// Try runs pr-coord without checking the exit status.
-func (c *Fixture) Try(args ...string) Result {
+// Invoke runs pr-coord without checking the exit status.
+func (c *Fixture) Invoke(args ...string) Result {
 	c.T.Helper()
 	return c.Run(Opts{}, args...)
 }
@@ -218,14 +223,6 @@ func (s *syncBuffer) String() string {
 	return s.b.String()
 }
 
-// WriteExecutable writes a 0755 script.
-func (c *Fixture) WriteExecutable(path, text string) {
-	c.WriteFile(path, text)
-	if err := os.Chmod(path, 0o755); err != nil {
-		c.T.Fatal(err)
-	}
-}
-
 // WriteFile writes a file, creating parent directories.
 func (c *Fixture) WriteFile(path, text string) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
@@ -245,51 +242,52 @@ func (c *Fixture) ReadFile(path string) string {
 	return string(data)
 }
 
-// WriteJSON writes json.dumps(value) (Python separators).
-func (c *Fixture) WriteJSON(path string, value any) { c.WriteFile(path, JSONCompact(value)) }
+// WriteJSON writes value as JSON.
+func (c *Fixture) WriteJSON(path string, value any) { c.WriteFile(path, mustJSON(c.T, value)) }
 
-// ReadJSON parses a JSON file into dynamic values.
-func (c *Fixture) ReadJSON(path string) any {
-	v, err := JSONLoadsString(c.ReadFile(path))
+// mustJSON is value's JSON encoding.
+func mustJSON(t testing.TB, value any) string {
+	t.Helper()
+	raw, err := state.Marshal(value)
 	if err != nil {
-		c.T.Fatalf("%s: %v", path, err)
+		t.Fatal(err)
+	}
+	return string(raw)
+}
+
+// decodeJSON decodes JSON text into a T.
+func decodeJSON[T any](t testing.TB, text string) T {
+	t.Helper()
+	var v T
+	if err := json.Unmarshal([]byte(text), &v); err != nil {
+		t.Fatalf("%v: %s", err, text)
 	}
 	return v
+}
+
+// readJSONFile decodes the JSON file at path into a T.
+func readJSONFile[T any](t testing.TB, path string) T {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return decodeJSON[T](t, string(data))
+}
+
+// assertJSONEqual fails unless got encodes to the same JSON value as the
+// JSON text want (object key order aside).
+func assertJSONEqual(t testing.TB, got any, want string) {
+	t.Helper()
+	text := mustJSON(t, got)
+	if !reflect.DeepEqual(decodeJSON[any](t, text), decodeJSON[any](t, want)) {
+		t.Fatalf("got  %s\nwant %s", text, want)
+	}
 }
 
 // DataPath joins under the data directory.
 func (c *Fixture) DataPath(parts ...string) string {
 	return filepath.Join(append([]string{c.Data}, parts...)...)
-}
-
-// WaitUntil polls predicate for up to 10 seconds.
-func (c *Fixture) WaitUntil(pred func() bool) {
-	c.T.Helper()
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		if pred() {
-			return
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	c.T.Fatal("background operation did not become ready")
-}
-
-// Must decodes a JSON literal for expectations.
-func Must(text string) any {
-	v, err := JSONLoadsString(text)
-	if err != nil {
-		panic(err)
-	}
-	return v
-}
-
-// AssertEqualJSON compares dynamic values with Python ==.
-func AssertEqualJSON(t testing.TB, got, want any) {
-	t.Helper()
-	if !JSONEqual(got, want) {
-		t.Fatalf("got  %s\nwant %s", JSONCompact(got), JSONCompact(want))
-	}
 }
 
 // ---- in-process helpers ----
@@ -310,22 +308,46 @@ func WithProject(t testing.TB, tomlText, data string) *Project {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p.Prepare()
+	if err := p.Prepare(); err != nil {
+		t.Fatal(err)
+	}
 	old := P
 	P = p
 	t.Cleanup(func() { P = old })
 	return p
 }
 
-// Patch replaces *target with value for the test (mock.patch.object).
+// holdLock takes the lock file at path for the test until the returned
+// release is called.
+func holdLock(t testing.TB, path string, wait bool) func() {
+	t.Helper()
+	release, err := lockFile(path, wait)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return release
+}
+
+// lockHeld reports whether another holder has the lock file at path.
+func lockHeld(t testing.TB, path string) bool {
+	t.Helper()
+	release, err := lockFile(path, false)
+	if errors.Is(err, errLockHeld) {
+		return true
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+	return false
+}
+
+// Patch replaces *target with value for the test.
 func Patch[T any](t testing.TB, target *T, value T) {
 	old := *target
 	*target = value
 	t.Cleanup(func() { *target = old })
 }
-
-// Raises runs fn and returns the raised *PyErr (nil if none).
-func Raises(fn func()) *PyErr { return Try(fn, "BaseException") }
 
 // patchStdin gives in-process code r as standard input for the test.
 func patchStdin(t testing.TB, r io.Reader) {

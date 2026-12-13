@@ -1,41 +1,30 @@
 package main
 
 // Shared helpers for the landing group's tests (drafts, train, stack
-// landing): draft and review fakes of gh as Go handlers, a capacity gate,
+// landing): a draft fake of gh as a Go handler, a capacity gate,
 // a small model of the Git commands the draft/train flows run, and
 // in-process access to the fixture's project.
 
 import (
 	"bytes"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
 
-var landingStubRe = regexp.MustCompile(`not ported: (\w+)|pr-coord: ([\w-]+) is not available in this build`)
+var landingStubRe = regexp.MustCompile(`pr-coord: ([\w-]+) is not available in this build`)
 
-// landingSkipIfStub skips a run whose output shows a cross-group stub.
+// landingSkipIfStub skips a run whose output shows a command missing from
+// this build.
 func landingSkipIfStub(t *testing.T, text string) {
 	t.Helper()
 	if m := landingStubRe.FindStringSubmatch(text); m != nil {
-		if m[1] == "" {
-			t.Skipf("needs the %s command (another group's module)", m[2])
-		}
-		t.Skipf("needs %s (stubbed)", m[1])
-	}
-}
-
-// landingStubGuard (deferred) turns a stub panic into a skip.
-func landingStubGuard(t *testing.T) {
-	if r := recover(); r != nil {
-		if e, ok := r.(*PyErr); ok && strings.HasPrefix(e.Msg, "not ported: ") {
-			t.Skipf("needs %s (stubbed)", strings.TrimPrefix(e.Msg, "not ported: "))
-		}
-		panic(r)
+		t.Skipf("needs the %s command (another group's module)", m[1])
 	}
 }
 
@@ -51,17 +40,27 @@ func landingAssertErr(t *testing.T, err error, pattern string) {
 	}
 }
 
-// landingPR decodes a GraphQL pullRequest row.
-func landingPR(t *testing.T, row *Map) *PullRequest {
-	t.Helper()
-	pr := &PullRequest{}
-	if err := json.Unmarshal([]byte(JSONCompact(row)), pr); err != nil {
-		t.Fatal(err)
+// landingOpenPR is an open, mergeable, clean pull request by owner onto
+// trunk at head, as the GraphQL review query describes it.
+func landingOpenPR(head string) PullRequest {
+	return PullRequest{
+		State:             "OPEN",
+		BaseRefName:       "trunk",
+		HeadRefOid:        head,
+		IsCrossRepository: false,
+		Author:            ghActor{Login: "owner"},
+		Mergeable:         "MERGEABLE",
+		MergeStateStatus:  "CLEAN",
 	}
-	return pr
 }
 
-// landingRun runs pr-coord, skipping runs that reach a stub.
+// landingPullResponse is gh api graphql's answer for a pullRequest query.
+func landingPullResponse(t testing.TB, pr PullRequest) string {
+	t.Helper()
+	return `{"data": {"repository": {"pullRequest": ` + mustJSON(t, pr) + `}}}`
+}
+
+// landingRun runs pr-coord, skipping runs that reach a missing command.
 func landingRun(c *Fixture, o Opts, args ...string) Result {
 	c.T.Helper()
 	check := o.Check
@@ -124,14 +123,16 @@ func landingDraftConfig(c *Fixture, reviewStart, poll string, spare bool) string
 
 // landingDraftOpts configure landingFakeDraft.
 type landingDraftOpts struct {
-	Statuses    []any
+	Statuses    CertStatuses
 	ReviewHead  string
 	Pending     bool
 	Unresolved  bool
 	Base        string
 	ReviewAfter int // 0: the review is visible at once
-	Previous    *Map
-	PRFields    *Map
+	// Previous edits the row served for PR #8 (the previous admission).
+	Previous func(*PullRequest)
+	// Edit edits the row served for PR #7.
+	Edit func(*PullRequest)
 }
 
 // landingFakeDraft installs a gh serving one PR #7: a draft unless
@@ -141,46 +142,34 @@ type landingDraftOpts struct {
 // passes once ROOT/required-checks-passed exists. Returns ROOT/ready.
 func landingFakeDraft(c *Fixture, head string, o landingDraftOpts) string {
 	t := c.T
-	state := filepath.Join(c.Root, "ready")
+	ready := filepath.Join(c.Root, "ready")
 	notes := filepath.Join(c.Root, "ready-notes")
 	requests := filepath.Join(c.Root, "review-requests")
 	queries := filepath.Join(c.Root, "review-queries")
 	if o.Base == "" {
 		o.Base = "base"
 	}
-	threads := []any{}
+	review := landingOpenPR(head)
+	review.HeadRefName = "feature"
 	if o.Unresolved {
-		threads = []any{NewMap("isResolved", false)}
+		review.ReviewThreads.Nodes = append(review.ReviewThreads.Nodes, struct {
+			IsResolved bool `json:"isResolved"`
+		}{false})
 	}
-	requested := []any{}
 	if o.Pending {
-		requested = []any{NewMap("requestedReviewer", NewMap("login", "copilot-pull-request-reviewer[bot]"))}
+		review.ReviewRequests.Nodes = []ReviewRequest{{RequestedReviewer: &ghActor{Login: "copilot-pull-request-reviewer[bot]"}}}
 	}
-	review := NewMap(
-		"state", "OPEN",
-		"baseRefName", "trunk",
-		"headRefName", "feature",
-		"headRefOid", head,
-		"isCrossRepository", false,
-		"author", NewMap("login", "owner"),
-		"labels", NewMap("nodes", []any{}, "pageInfo", NewMap("hasNextPage", false)),
-		"reviewThreads", NewMap("nodes", threads, "pageInfo", NewMap("hasNextPage", false)),
-		"reviewRequests", NewMap("nodes", requested, "pageInfo", NewMap("hasNextPage", false)),
-		"reviewDecision", nil,
-		"mergeQueueEntry", nil,
-		"autoMergeRequest", nil,
-		"mergeable", "MERGEABLE",
-		"mergeStateStatus", "CLEAN",
-	)
-	review.Update(o.PRFields)
-	branch := review.Str("headRefName")
+	if o.Edit != nil {
+		o.Edit(&review)
+	}
+	branch := review.HeadRefName
 	reviewHead := o.ReviewHead
 	if reviewHead == "" {
 		reviewHead = head
 	}
-	statuses := o.Statuses
-	if statuses == nil {
-		statuses = []any{}
+	statuses := make([]ghStatus, 0, len(o.Statuses))
+	for _, s := range o.Statuses {
+		statuses = append(statuses, ghStatus{Context: s.Context, State: s.State})
 	}
 	c.Handle("gh", func(inv *Invocation) int {
 		args := inv.Args[1:]
@@ -189,22 +178,22 @@ func landingFakeDraft(c *Fixture, head string, o landingDraftOpts) string {
 		case inv.Prefix("api", "user"):
 			inv.Printf("%s\n", `{"login": "owner"}`)
 		case inv.Prefix("api", "graphql"):
-			row := review.Copy()
-			row.Set("isDraft", !Exists(state))
+			row := review
+			row.IsDraft = !Exists(ready)
 			if strings.Contains(args[3], "pullRequest(number:8)") && o.Previous != nil {
-				row.Update(o.Previous)
+				o.Previous(&row)
 			}
-			inv.Printf("%s\n", JSONCompact(NewMap("data", NewMap("repository", NewMap("pullRequest", row)))))
+			inv.Printf("%s\n", landingPullResponse(t, row))
 		case strings.Contains(last, "stacks?pull_request="):
 			inv.Printf("HTTP/2 200 OK\n\n[]\n")
 		case inv.Prefix("pr", "view"):
-			inv.Printf("%s\n", JSONCompact(NewMap("number", 7, "headRefName", branch, "headRefOid", head,
-				"baseRefOid", o.Base, "isCrossRepository", false)))
+			inv.Printf(`{"number": 7, "headRefName": %s, "headRefOid": %s, "baseRefOid": %s, "isCrossRepository": false}`+"\n",
+				jsonQuote(branch), jsonQuote(head), jsonQuote(o.Base))
 		case inv.Prefix("pr", "ready"):
 			if inv.Has("--undo") {
-				os.Remove(state)
+				os.Remove(ready)
 			} else {
-				os.WriteFile(state, nil, 0o644)
+				os.WriteFile(ready, nil, 0o644)
 			}
 		case inv.Prefix("pr", "checks"):
 			bucket := "fail"
@@ -230,67 +219,39 @@ func landingFakeDraft(c *Fixture, head string, o landingDraftOpts) string {
 				count++
 			}
 			os.WriteFile(queries, []byte(fmt.Sprint(count)), 0o644)
-			page := []any{}
+			page := "[]"
 			if o.ReviewAfter == 0 || count >= o.ReviewAfter {
-				page = []any{NewMap("commit_id", reviewHead, "state", "COMMENTED",
-					"user", NewMap("login", "copilot-pull-request-reviewer[bot]", "type", "Bot"))}
+				page = `[{"commit_id": ` + jsonQuote(reviewHead) + `, "state": "COMMENTED",` +
+					` "user": {"login": "copilot-pull-request-reviewer[bot]", "type": "Bot"}}]`
 			}
-			inv.Printf("%s\n", JSONCompact([]any{page}))
+			inv.Printf("[%s]\n", page)
 		case len(args) > 1 && strings.HasSuffix(args[1], "/statuses"):
-			inv.Printf("%s\n", JSONCompact([]any{statuses}))
+			inv.Printf("[%s]\n", mustJSON(t, statuses))
 		case len(args) > 1 && strings.Contains(args[1], "/actions/workflows/"):
-			inv.Printf("%s\n", JSONCompact(NewMap("workflow_runs", []any{NewMap(
-				"head_sha", head, "head_branch", branch,
-				"head_repository", NewMap("full_name", "example/gadgets"), "pull_requests", []any{},
-				"display_title", "PR area / ready_for_review / ready")})))
+			inv.Printf(`{"workflow_runs": [{"head_sha": %s, "head_branch": %s,`+
+				` "head_repository": {"full_name": "example/gadgets"}, "pull_requests": [],`+
+				` "display_title": "PR area / ready_for_review / ready"}]}`+"\n", jsonQuote(head), jsonQuote(branch))
 		default:
 			t.Errorf("unexpected fake gh invocation: %v", args)
 			return 1
 		}
 		return 0
 	})
-	return state
+	return ready
 }
 
-// landingStatuses builds status rows from context/state pairs.
-func landingStatuses(pairs ...string) []any {
-	out := []any{}
+// landingStatuses builds statuses from context/state pairs.
+func landingStatuses(pairs ...string) CertStatuses {
+	out := CertStatuses{}
 	for i := 0; i+1 < len(pairs); i += 2 {
-		out = append(out, NewMap("context", pairs[i], "state", pairs[i+1]))
+		out = append(out, CertStatus{Context: pairs[i], State: pairs[i+1]})
 	}
 	return out
 }
 
 // landingBothCerts is the two successful required statuses.
-func landingBothCerts() []any {
+func landingBothCerts() CertStatuses {
 	return landingStatuses("local-ci/generic", "success", "local-ci/macos", "success")
-}
-
-// landingFakeReview is a gh answering only the review query.
-func landingFakeReview(c *Fixture, head string, queued bool) {
-	var entry any
-	if queued {
-		entry = NewMap("position", 1)
-	}
-	review := NewMap(
-		"state", "OPEN",
-		"isDraft", false,
-		"baseRefName", "trunk",
-		"headRefOid", head,
-		"isCrossRepository", false,
-		"author", NewMap("login", "owner"),
-		"labels", NewMap("nodes", []any{}, "pageInfo", NewMap("hasNextPage", false)),
-		"mergeQueueEntry", entry,
-	)
-	data := JSONCompact(NewMap("data", NewMap("repository", NewMap("pullRequest", review))))
-	c.Handle("gh", func(inv *Invocation) int {
-		if !inv.Prefix("api", "graphql") || !strings.Contains(inv.Args[len(inv.Args)-1], `owner:"example",name:"gadgets"`) {
-			c.T.Errorf("unexpected gh %v", inv.Args)
-			return 1
-		}
-		inv.Printf("%s\n", data)
-		return 0
-	})
 }
 
 // landingInProcess makes in-process code see the fixture: its project,
@@ -309,8 +270,9 @@ func landingInProcess(c *Fixture) *Project {
 }
 
 // landingQuestions reads the agent question queue.
-func landingQuestions(c *Fixture) []any {
-	return asList(c.ReadJSON(c.DataPath("agent_questions.json")))
+func landingQuestions(c *Fixture) []state.Question {
+	c.T.Helper()
+	return readJSONFile[[]state.Question](c.T, c.DataPath("agent_questions.json"))
 }
 
 // ---- a model of the Git commands the draft and train flows run ----

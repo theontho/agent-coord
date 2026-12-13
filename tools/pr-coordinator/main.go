@@ -8,7 +8,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
+	"io/fs"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -26,7 +26,7 @@ var stateCommands = []string{"agent", "ask", "answers", "pr", "log", "headline",
 
 type commandSpec struct{ name, desc string }
 
-// moduleCommands are implemented in the modules (COMMANDS in Python), in
+// moduleCommands are implemented in the modules, in
 // help order. Implementations register themselves in commandImpls.
 var moduleCommands = []commandSpec{
 	{"dashboard", "serve the PR, lifecycle and test pages"},
@@ -114,7 +114,7 @@ func migrate(args []string) int {
 	abs, _ := filepath.Abs(source)
 	real, err := filepath.EvalSymlinks(abs)
 	if err != nil {
-		panic(FromOSError(err, abs))
+		return fail(err)
 	}
 	source = real
 	data := P.Data
@@ -147,63 +147,77 @@ func migrate(args []string) int {
 			}
 		}
 	}
-	copied, skipped := 0, 0
-	WithLock("migrate.lock", false, "", func() {
-		for _, path := range paths {
-			if !IsFile(path) || IsSymlink(path) || !isRelativeTo(Resolve(path), source) {
-				continue
-			}
-			legacy := path == filepath.Join(source, "events_known.txt")
-			rel, _ := filepath.Rel(source, path)
-			target := filepath.Join(data, rel)
-			if legacy {
-				target = filepath.Join(data, "events_known.json")
-			}
-			if Exists(target) || IsSymlink(target) {
-				skipped++
-				continue
-			}
-			MkdirMode(filepath.Dir(target), 0o700, true, true)
-			stage := filepath.Join(filepath.Dir(target), ".migrate-"+UUID4Hex())
-			func() {
-				defer os.Remove(stage)
-				f, err := os.OpenFile(stage, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-				if err != nil {
-					panic(FromOSError(err, stage))
-				}
-				if legacy {
-					names := []any{}
-					for _, line := range splitLines(ReadText(path)) {
-						if name := strings.TrimSpace(line); name != "" {
-							names = append(names, name)
-						}
-					}
-					_, err = f.WriteString(JSONCompact(names))
-				} else {
-					var src *os.File
-					src, err = os.Open(path)
-					if err == nil {
-						_, err = io.Copy(f, src)
-						src.Close()
-					}
-				}
-				f.Close()
-				Check(err)
-				if err := os.Link(stage, target); err == nil {
-					copied++
-				} else if os.IsExist(err) {
-					skipped++
-				} else {
-					panic(FromOSError(err, target))
-				}
-			}()
-		}
-	})
+	release, err := lockFile(filepath.Join(P.Data, "locks", "migrate.lock"), false)
+	if err != nil {
+		return fail(err)
+	}
+	defer release()
+	copied, skipped, err := migrateCopy(source, data, paths)
+	if err != nil {
+		return fail(err)
+	}
 	fmt.Fprintf(app.Stdout, "Copied %d files; kept %d existing files in %s.\n", copied, skipped, data)
 	return 0
 }
 
-// splitLines is str.splitlines().
+// migrateCopy copies the data files at paths under source to the same
+// place under data, leaving files that exist there alone.
+func migrateCopy(source, data string, paths []string) (copied, skipped int, err error) {
+	for _, path := range paths {
+		if !IsFile(path) || IsSymlink(path) || !isRelativeTo(Resolve(path), source) {
+			continue
+		}
+		legacy := path == filepath.Join(source, "events_known.txt")
+		rel, _ := filepath.Rel(source, path)
+		target := filepath.Join(data, rel)
+		if legacy {
+			target = filepath.Join(data, "events_known.json")
+		}
+		if Exists(target) || IsSymlink(target) {
+			skipped++
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+			return copied, skipped, err
+		}
+		var content []byte
+		if legacy {
+			text, err := os.ReadFile(path)
+			if err != nil {
+				return copied, skipped, err
+			}
+			names := []string{}
+			for _, line := range splitLines(string(text)) {
+				if name := strings.TrimSpace(line); name != "" {
+					names = append(names, name)
+				}
+			}
+			content, _ = json.Marshal(names)
+		} else if content, err = os.ReadFile(path); err != nil {
+			return copied, skipped, err
+		}
+		// Link a private staged copy into place, so a concurrent copy
+		// never overwrites the target.
+		stage := filepath.Join(filepath.Dir(target), ".migrate-"+UUID4Hex())
+		if err := os.WriteFile(stage, content, 0o600); err != nil {
+			return copied, skipped, err
+		}
+		err := os.Link(stage, target)
+		os.Remove(stage)
+		switch {
+		case err == nil:
+			copied++
+		case os.IsExist(err):
+			skipped++
+		default:
+			return copied, skipped, err
+		}
+	}
+	return copied, skipped, nil
+}
+
+// splitLines splits s into lines at \n, \r\n or \r, without a trailing
+// empty line.
 func splitLines(s string) []string {
 	if s == "" {
 		return nil
@@ -242,7 +256,9 @@ func runStack(ctx context.Context, args []string) int {
 		commands = append(commands, []string{"report", "--weekly"})
 	}
 	if *landing {
-		Check(assertOwner(context.Background()))
+		if err := assertOwner(context.Background()); err != nil {
+			return fail(err)
+		}
 		commands[1] = append(commands[1], "--mutate")
 		commands = append(commands, []string{"supervise"}, []string{"train", "run"})
 	}
@@ -271,13 +287,16 @@ func runStack(ctx context.Context, args []string) int {
 			}
 		}
 	}()
-	release := Locked("stack.lock", false, "")
+	release, err := lockFile(filepath.Join(P.Data, "locks", "stack.lock"), false)
+	if err != nil {
+		return fail(err)
+	}
 	defer release()
 	for _, command := range commands {
 		argv := CLI(command...)
 		proc, err := app.Runner.Start(context.WithoutCancel(ctx), &Cmd{Args: argv, Stdin: app.Stdin, Stdout: app.Stdout, Stderr: app.Stderr, NewSession: true})
 		if err != nil {
-			panic(FromOSError(err, argv[0]))
+			return fail(fmt.Errorf("%s: %w", command[0], err))
 		}
 		c := &child{name: command[0], proc: proc, done: make(chan struct{})}
 		go func() { c.code, _ = proc.Wait(); close(c.done) }()
@@ -287,7 +306,7 @@ func runStack(ctx context.Context, args []string) int {
 		for _, c := range children {
 			select {
 			case <-c.done:
-				panic(RuntimeError(fmt.Sprintf("%s exited with status %d; stopping stack", c.name, c.code)))
+				return fail(fmt.Errorf("%s exited with status %d; stopping stack", c.name, c.code))
 			default:
 			}
 		}
@@ -317,7 +336,11 @@ func extraCommand(command string, args []string) int {
 		if len(capacity) == 0 {
 			return 0
 		}
-		return Run(append(capacity, args...), RunOpts{Cwd: P.Checkout}).Code
+		code, err := runInherit(context.Background(), append(capacity, args...), CmdOpts{Dir: P.Checkout, Stdin: app.Stdin})
+		if err != nil {
+			return fail(err)
+		}
+		return code
 	case "status":
 		cl := newCommandLine(command, "", localDesc(command))
 		if rest, err := cl.Parse(args); err != nil || len(rest) > 0 {
@@ -326,15 +349,7 @@ func extraCommand(command string, args []string) int {
 			}
 			return cl.Fail(err)
 		}
-		fmt.Fprintln(app.Stdout, JSONIndent(NewMap(
-			"project", P.Name,
-			"repo", P.Repo,
-			"config", P.ConfigFile,
-			"data", P.Data,
-			"hold", landingPaused(),
-			"state", Load(filepath.Join(P.Data, "state.json"), NewMap()),
-			"train", Load(filepath.Join(P.Data, "train.json"), []any{}),
-		), 1))
+		return fail(printStatus())
 	case "host-back":
 		cl := newCommandLine(command, "HOST", localDesc(command))
 		rest, err := cl.Parse(args)
@@ -349,7 +364,7 @@ func extraCommand(command string, args []string) int {
 		}
 		host := rest[0]
 		ssh := P.SSH(host)
-		for len(ssh) > 0 && Run(append(append([]string{}, ssh...), "true"), RunOpts{Capture: true, Timeout: 30}).Code != 0 {
+		for len(ssh) > 0 && !P.Reachable(host) {
 			app.Clock.Sleep(120 * time.Second)
 		}
 		fmt.Fprintf(app.Stdout, "%s is reachable\n", host)
@@ -370,13 +385,22 @@ func extraCommand(command string, args []string) int {
 			var v struct {
 				State string `json:"state"`
 			}
-			if Check(ghJSON(context.Background(), &v, "pr", "view", strconv.Itoa(pr), "--json", "state")); v.State == "MERGED" {
+			if err := ghJSON(context.Background(), &v, "pr", "view", strconv.Itoa(pr), "--json", "state"); err != nil {
+				return fail(err)
+			}
+			if v.State == "MERGED" {
 				break
 			}
 			app.Clock.Sleep(120 * time.Second)
 		}
-		Unlink(filepath.Join(P.Data, "locks/hold"))
-		return Run(CLI("log", fmt.Sprintf("#%d merged; released fast-track hold", pr)), RunOpts{}).Code
+		if err := os.Remove(filepath.Join(P.Data, "locks/hold")); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return fail(err)
+		}
+		code, err := runInherit(context.Background(), CLI("log", fmt.Sprintf("#%d merged; released fast-track hold", pr)), CmdOpts{})
+		if err != nil {
+			return fail(err)
+		}
+		return code
 	case "answer", "agent-questions":
 		agent := command == "agent-questions"
 		synopsis := "ID ANSWER..."
@@ -432,6 +456,32 @@ func extraCommand(command string, args []string) int {
 	return 0
 }
 
+// printStatus prints the project, its hold and its state and train.
+func printStatus() error {
+	s, err := loadState()
+	if err != nil {
+		return err
+	}
+	train, err := state.LoadTrain(filepath.Join(P.Data, "train.json"))
+	if err != nil {
+		return err
+	}
+	raw, err := state.Marshal(struct {
+		Project string             `json:"project"`
+		Repo    string             `json:"repo"`
+		Config  string             `json:"config"`
+		Data    string             `json:"data"`
+		Hold    bool               `json:"hold"`
+		State   *state.State       `json:"state"`
+		Train   []state.TrainEntry `json:"train"`
+	}{P.Name, P.Repo, P.ConfigFile, P.Data, landingPaused(), s, nonNilSlice(train)})
+	if err != nil {
+		return err
+	}
+	fmt.Fprintln(app.Stdout, indentJSON(raw))
+	return nil
+}
+
 // fail reports err (if any) as the command's failure: exit status 1.
 func fail(err error) int {
 	if err == nil {
@@ -454,7 +504,7 @@ func main() {
 	os.Exit(run(context.Background(), os.Args[1:], os.Environ(), os.Stdin, os.Stdout, os.Stderr))
 }
 
-// runMain is the Python main(): it returns the process exit status.
+// runMain runs the command line and returns the process exit status.
 func runMain(ctx context.Context, argv []string) (code int) {
 	var order []string
 	help := map[string]string{}
@@ -471,21 +521,10 @@ func runMain(ctx context.Context, argv []string) (code int) {
 		help[c] = "read or update coordinator state"
 	}
 	defer func() {
-		r := recover()
-		if r == nil {
-			return
-		}
-		e := asPyErr(r)
-		switch {
-		case e.Type == "SystemExit":
-			code = e.Code
-		case e.Type == "KeyboardInterrupt":
-			code = 130
-		case e.IsA("OSError"), e.IsA("ValueError"), e.IsA("RuntimeError"), e.IsA("KeyError"), e.IsA("SubprocessError"):
-			fmt.Fprintf(app.Stderr, "pr-coord: %s\n", e.Msg)
-			code = 1
-		default:
-			fmt.Fprintf(app.Stderr, "pr-coord: internal error: %s\n%s", e.Msg, debug.Stack())
+		// A panic is a bug: report it with its stack rather than crash
+		// the caller (tests run commands in-process).
+		if r := recover(); r != nil {
+			fmt.Fprintf(app.Stderr, "pr-coord: internal error: %v\n%s", r, debug.Stack())
 			code = 1
 		}
 	}()
@@ -544,7 +583,10 @@ func runMain(ctx context.Context, argv []string) (code int) {
 	}
 	P = p
 	if !helpOnly {
-		P.Prepare()
+		if err := P.Prepare(); err != nil {
+			fmt.Fprintf(app.Stderr, "pr-coord: %v\n", err)
+			return 1
+		}
 		if cmd != "migrate" && cmd != "migrate-data" {
 			if err := checkDataFormat(P.Name, P.Data); err != nil {
 				fmt.Fprintf(app.Stderr, "pr-coord: %v\n", err)
@@ -558,7 +600,9 @@ func runMain(ctx context.Context, argv []string) (code int) {
 				fmt.Fprintln(app.Stdout, help[cmd])
 				return 0
 			}
-			Check(assertOwner(context.Background()))
+			if err := assertOwner(context.Background()); err != nil {
+				return fail(err)
+			}
 		}
 		return dispatch(cmd, args)
 	}
@@ -598,7 +642,7 @@ func isModuleCommand(cmd string) bool {
 func dispatch(cmd string, args []string) int {
 	fn, ok := commandImpls[cmd]
 	if !ok {
-		panic(RuntimeError(cmd + " is not available in this build"))
+		return fail(fmt.Errorf("%s is not available in this build", cmd))
 	}
 	return fn(args)
 }

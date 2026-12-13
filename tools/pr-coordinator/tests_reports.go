@@ -172,7 +172,7 @@ type reportsSnapshot struct {
 // readReports reads the reports snapshot (empty when there is none).
 func readReports() (reportsSnapshot, error) {
 	var r reportsSnapshot
-	err := readJSON(testsReportsPath(), &r)
+	err := state.ReadJSON(testsReportsPath(), &r)
 	if errors.Is(err, fs.ErrNotExist) {
 		return reportsSnapshot{}, nil
 	}
@@ -357,7 +357,7 @@ type artifactRecord struct {
 
 // readCached decodes a cache file into v; ok is false when it is absent.
 func readCached(path string, v any) (ok bool, err error) {
-	err = readJSON(path, v)
+	err = state.ReadJSON(path, v)
 	if errors.Is(err, fs.ErrNotExist) {
 		return false, nil
 	}

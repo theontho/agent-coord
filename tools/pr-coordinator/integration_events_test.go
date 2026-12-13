@@ -5,6 +5,7 @@ package main
 import (
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -19,6 +20,22 @@ func readStartService(c *Fixture) *BackgroundProc {
 	service := c.Background("run", "--port", "0")
 	c.WaitUntil(func() bool { return readLockHeld(c, "event-collect.lock") })
 	return service
+}
+
+// readTake runs events --wait --json and decodes the delivered batch.
+func readTake(c *Fixture, args ...string) []Event {
+	c.T.Helper()
+	r := c.Run(Opts{Check: true, Timeout: 5 * time.Second}, append([]string{"events", "--wait", "--json"}, args...)...)
+	return decodeJSON[[]Event](c.T, r.Stdout)
+}
+
+// readLockHeld reports whether another process holds DATA/locks/NAME.
+func readLockHeld(c *Fixture, name string) bool {
+	path := c.DataPath("locks", name)
+	if !Exists(path) {
+		return false
+	}
+	return lockHeld(c.T, path)
 }
 
 func TestRunRecordsEventsWithoutWaitersAndCursorsSurviveRestarts(t *testing.T) {
@@ -43,8 +60,8 @@ func TestRunRecordsEventsWithoutWaitersAndCursorsSurviveRestarts(t *testing.T) {
 		})
 	}
 	first := readTake(c)
-	if len(first) != 1 || !strings.Contains(first[0].(*Map).Str("message"), "first <alert>") {
-		t.Fatal(JSONCompact(first))
+	if len(first) != 1 || !strings.Contains(first[0].Message, "first <alert>") {
+		t.Fatal(first)
 	}
 	if p, ok := readDashboard(c, "page"); ok && !regexp.MustCompile(`last consumed \d{4}-\d{2}-\d{2}T[^<]+ · 0 pending`).MatchString(p) {
 		t.Fatal("dashboard does not show the consumed cursor")
@@ -68,11 +85,13 @@ func TestRunRecordsEventsWithoutWaitersAndCursorsSurviveRestarts(t *testing.T) {
 	c.Command("ask", "--machine", "worker", "second alert")
 	readStartService(c)
 	second := readTake(c)
-	if len(second) != 1 || !strings.Contains(second[0].(*Map).Str("message"), "second alert") {
-		t.Fatal(JSONCompact(second))
+	if len(second) != 1 || !strings.Contains(second[0].Message, "second alert") {
+		t.Fatal(second)
 	}
-	if first[0].(*Map).Get("id") == second[0].(*Map).Get("id") {
+	if first[0].ID == second[0].ID {
 		t.Fatal("ids repeat")
 	}
-	AssertEqualJSON(t, readTake(c, "--consumer", "audit"), append(append([]any{}, first...), second...))
+	if audit, want := readTake(c, "--consumer", "audit"), append(slices.Clone(first), second...); !slices.Equal(audit, want) {
+		t.Fatalf("audit consumer got %v, want %v", audit, want)
+	}
 }

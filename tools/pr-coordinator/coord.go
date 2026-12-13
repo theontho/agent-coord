@@ -15,7 +15,7 @@ package main
 
 import (
 	"cmp"
-	"encoding/json"
+	"context"
 	"flag"
 	"fmt"
 	"slices"
@@ -380,8 +380,6 @@ func coordAnswers() error {
 
 // coordSync refreshes the tracked PRs' titles and stages from GitHub.
 func coordSync(s *state.State) error {
-	out := Run(GhArgv("pr", "list", "--state", "open", "--limit", "100", "--json", "number,title,author,labels"),
-		RunOpts{Capture: true, Check: true}).Stdout
 	var listed []struct {
 		Number int    `json:"number"`
 		Title  string `json:"title"`
@@ -392,8 +390,8 @@ func coordSync(s *state.State) error {
 			Name string `json:"name"`
 		} `json:"labels"`
 	}
-	if err := json.Unmarshal([]byte(out), &listed); err != nil {
-		return fmt.Errorf("gh pr list: %w", err)
+	if err := ghJSON(context.Background(), &listed, "pr", "list", "--state", "open", "--limit", "100", "--json", "number,title,author,labels"); err != nil {
+		return err
 	}
 	open := map[int]string{}
 	var order []int
@@ -416,7 +414,10 @@ func coordSync(s *state.State) error {
 		if _, ok := open[pr.Number]; ok || pr.Stage == "merged" || pr.Stage == "closed" {
 			continue
 		}
-		res := Run(GhArgv("pr", "view", strconv.Itoa(pr.Number), "--json", "state", "--jq", ".state"), RunOpts{Capture: true})
+		res, err := runCapture(context.Background(), GhArgv("pr", "view", strconv.Itoa(pr.Number), "--json", "state", "--jq", ".state"), 0)
+		if err != nil {
+			return err
+		}
 		if st := strings.ToLower(strings.TrimSpace(res.Stdout)); st != "" {
 			pr.Stage = st
 		}

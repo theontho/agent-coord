@@ -220,7 +220,7 @@ func yieldRunners(ctx context.Context) error {
 		return err
 	}
 	var cancelled []yieldCancelled
-	if err := readJSON(yieldRunnersCancelled(), &cancelled); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if err := state.ReadJSON(yieldRunnersCancelled(), &cancelled); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
 	if len(starving) > 0 {
@@ -229,7 +229,7 @@ func yieldRunners(ctx context.Context) error {
 				return err
 			}
 		}
-		if err := writeFileAtomic(yieldRunnersYield(), []byte(strings.Join(starving, "\n")+"\n")); err != nil {
+		if err := state.WriteFileAtomic(yieldRunnersYield(), []byte(strings.Join(starving, "\n")+"\n")); err != nil {
 			return err
 		}
 		for _, run := range agentUnstarted {
@@ -250,7 +250,7 @@ func yieldRunners(ctx context.Context) error {
 			if r.Code == 0 {
 				cancelled = append(cancelled, yieldCancelled{ID: run.ID, Branch: run.HeadBranch, SHA: run.HeadSHA,
 					At: Strftime("%H:%M", app.Clock.Now())})
-				if err := saveJSON(yieldRunnersCancelled(), cancelled); err != nil {
+				if err := state.WriteJSON(yieldRunnersCancelled(), cancelled); err != nil {
 					return err
 				}
 				if err := yieldRunnersLog(ctx, fmt.Sprintf("yield: cancelled unstarted agent run %s (%s)", run.id(), run.HeadBranch)); err != nil {
@@ -258,7 +258,7 @@ func yieldRunners(ctx context.Context) error {
 				}
 			}
 		}
-		return saveJSON(yieldRunnersCancelled(), nonNilSlice(cancelled))
+		return state.WriteJSON(yieldRunnersCancelled(), nonNilSlice(cancelled))
 	}
 	if !Exists(yieldRunnersYield()) && len(cancelled) == 0 {
 		return nil
@@ -299,7 +299,7 @@ func yieldRunners(ctx context.Context) error {
 			retried++
 		}
 	}
-	if err := saveJSON(yieldRunnersCancelled(), remaining); err != nil {
+	if err := state.WriteJSON(yieldRunnersCancelled(), remaining); err != nil {
 		return err
 	}
 	if retried > 0 {

@@ -324,3 +324,24 @@ func (c *Fixture) CreateGit(name, branch string) (string, string) {
 	git("switch", branch)
 	return remote, head
 }
+
+// WriteExecutable writes a 0755 script.
+func (c *Fixture) WriteExecutable(path, text string) {
+	c.WriteFile(path, text)
+	if err := os.Chmod(path, 0o755); err != nil {
+		c.T.Fatal(err)
+	}
+}
+
+// WaitUntil polls predicate for up to 10 seconds.
+func (c *Fixture) WaitUntil(pred func() bool) {
+	c.T.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if pred() {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	c.T.Fatal("background operation did not become ready")
+}

@@ -78,8 +78,8 @@ func trainPath() string { return filepath.Join(P.Data, "train.json") }
 
 func trainQuickTests() []string { return P.Cfg.Landing.QuickTests }
 
-// pyPrefix is s[:n] on code points.
-func pyPrefix(s string, n int) string {
+// runePrefix is the first n code points of s.
+func runePrefix(s string, n int) string {
 	r := []rune(s)
 	if len(r) <= n {
 		return s
@@ -87,8 +87,8 @@ func pyPrefix(s string, n int) string {
 	return string(r[:n])
 }
 
-// pySuffix is s[-n:] on code points.
-func pySuffix(s string, n int) string {
+// runeSuffix is the last n code points of s.
+func runeSuffix(s string, n int) string {
 	r := []rune(s)
 	if len(r) <= n {
 		return s
@@ -96,8 +96,8 @@ func pySuffix(s string, n int) string {
 	return string(r[len(r)-n:])
 }
 
-// pyFrom is s[n:] on code points.
-func pyFrom(s string, n int) string {
+// runesFrom is s without its first n code points.
+func runesFrom(s string, n int) string {
 	r := []rune(s)
 	if len(r) <= n {
 		return ""
@@ -182,7 +182,7 @@ func trainNeedAgentImpl(ctx context.Context, n int, why string) error {
 	}); err != nil {
 		return err
 	}
-	return trainStatus(ctx, n, "blocked", pyPrefix(why, 200))
+	return trainStatus(ctx, n, "blocked", runePrefix(why, 200))
 }
 
 // trainParked reports a stage the train does not work on.
@@ -268,12 +268,12 @@ func trainRegister(ctx context.Context, pr int, wt, head string, o TrainRegister
 		}
 		fmt.Fprintf(app.Stdout, "#%d handed to the landing train (%s); the train will mark it ready when admitted. You can stop now.\n", pr, stage)
 	case added:
-		if err := trainLog(ctx, fmt.Sprintf("#%d: registered %s with the landing train (%s)", pr, pyPrefix(head, 9), wt)); err != nil {
+		if err := trainLog(ctx, fmt.Sprintf("#%d: registered %s with the landing train (%s)", pr, runePrefix(head, 9), wt)); err != nil {
 			return err
 		}
 		fmt.Fprintf(app.Stdout, "#%d handed to the landing train (%s); you can stop now.\n", pr, wt)
 	case o.Expected == "":
-		fmt.Fprintf(app.Stdout, "#%d already registered with the landing train at %s.\n", pr, pyPrefix(head, 9))
+		fmt.Fprintf(app.Stdout, "#%d already registered with the landing train at %s.\n", pr, runePrefix(head, 9))
 	}
 	return nil
 }
@@ -327,7 +327,7 @@ func trainEnqueueChecked(ctx context.Context, n int, head string, active func() 
 	}
 	if len(dropped) > 0 {
 		return false, &trainParkError{msg: fmt.Sprintf("Merge group failed at %s; diagnose before re-enqueueing. Log: %s",
-			pyPrefix(head, 9), dropped[len(dropped)-1])}
+			runePrefix(head, 9), dropped[len(dropped)-1])}
 	}
 	for attempt := 0; attempt < 2; attempt++ {
 		if !active() || landingPaused() {
@@ -621,10 +621,6 @@ const (
 	refreshQueued                         // the PR is in the merge queue; nothing pushed
 )
 
-func (r refreshResult) String() string {
-	return [...]string{"stopped", "unchanged", "pushed", "queued"}[r]
-}
-
 // trainRefresh merges the base, regenerates and pushes. draftHead, when
 // not empty, is the draft head the refresh may replace.
 func trainRefresh(ctx context.Context, n int, wt, branch string, active func() bool, draftHead string) (refreshResult, error) {
@@ -646,7 +642,7 @@ func trainRefresh(ctx context.Context, n int, wt, branch string, active func() b
 	var dirty []string
 	for _, line := range splitLines(out) {
 		if strings.TrimSpace(line) != "" {
-			dirty = append(dirty, pyFrom(line, 3))
+			dirty = append(dirty, runesFrom(line, 3))
 		}
 	}
 	if len(dirty) > 0 && trainAllGenerated(dirty) {
@@ -714,13 +710,13 @@ func trainRefresh(ctx context.Context, n int, wt, branch string, active func() b
 		}
 		files := splitLines(conflicted)
 		if len(files) == 0 {
-			return 0, errors.New("git merge failed: " + pySuffix(out, 500))
+			return 0, errors.New("git merge failed: " + runeSuffix(out, 500))
 		}
 		if !trainAllGenerated(files) {
 			if _, _, err := sh(0, "git", "merge", "--abort"); err != nil {
 				return 0, err
 			}
-			return ask(fmt.Sprintf("#%d: merging main conflicts in source files %s; needs an agent to resolve.", n, Repr(ToAny(files))))
+			return ask(fmt.Sprintf("#%d: merging main conflicts in source files %s; needs an agent to resolve.", n, jsonList(files)))
 		}
 		for _, f := range files {
 			// Take main's side. If main deleted the file (modify/delete), delete it too; never resurrect it.
@@ -771,14 +767,14 @@ func trainRefresh(ctx context.Context, n int, wt, branch string, active func() b
 		name string
 		cmd  config.Command
 	}{{"provision", P.Cfg.Landing.Provision}, {"regenerate", P.Cfg.Landing.Regenerate}} {
-		command := P.Expand(step.cmd, map[string]any{"worktree": wt, "pr": n})
+		command := P.Expand(step.cmd, map[string]string{"worktree": wt, "pr": strconv.Itoa(n)})
 		if len(command) > 0 {
 			code, out, log, err := trainRunStep(ctx, n, wt, step.name, command, 1800*time.Second, trainNoDecline)
 			if err != nil {
 				return 0, err
 			}
 			if code != 0 {
-				return ask(fmt.Sprintf("#%d: %s failed after merging the base; log %s\n%s", n, step.name, log, pySuffix(out, 1500)))
+				return ask(fmt.Sprintf("#%d: %s failed after merging the base; log %s\n%s", n, step.name, log, runeSuffix(out, 1500)))
 			}
 		}
 	}
@@ -789,7 +785,7 @@ func trainRefresh(ctx context.Context, n int, wt, branch string, active func() b
 	if strings.TrimSpace(changed) != "" {
 		var paths []string
 		for _, line := range splitLines(changed) {
-			paths = append(paths, pyFrom(line, 3))
+			paths = append(paths, runesFrom(line, 3))
 		}
 		if !trainAllGenerated(paths) {
 			return ask(fmt.Sprintf("#%d: regeneration modified non-generated files; review %s.", n, wt))
@@ -801,7 +797,7 @@ func trainRefresh(ctx context.Context, n int, wt, branch string, active func() b
 			return 0, err
 		}
 	}
-	gate := P.Expand(P.Cfg.Landing.QuickGate, map[string]any{"worktree": wt, "pr": n})
+	gate := P.Expand(P.Cfg.Landing.QuickGate, map[string]string{"worktree": wt, "pr": strconv.Itoa(n)})
 	quick := trainExistingTests(wt)
 	code, out, log := 0, "", ""
 	if len(gate) > 0 && (len(quick) > 0 || len(trainQuickTests()) == 0) {
@@ -813,7 +809,7 @@ func trainRefresh(ctx context.Context, n int, wt, branch string, active func() b
 			}
 		}
 		if host == "" || code == remoteRtNotAdmitted {
-			command := P.Expand(P.Cfg.Landing.QuickLocalPrefix, map[string]any{"pr": n})
+			command := P.Expand(P.Cfg.Landing.QuickLocalPrefix, map[string]string{"pr": strconv.Itoa(n)})
 			argv := append(append(append([]string{}, command...), gate...), quick...)
 			if code, out, log, err = trainRunStep(ctx, n, wt, "quick-gate", argv, 5400*time.Second, trainNoDecline); err != nil {
 				return 0, err
@@ -827,7 +823,7 @@ func trainRefresh(ctx context.Context, n int, wt, branch string, active func() b
 				kept = append(kept, l)
 			}
 		}
-		tail := pySuffix(strings.Join(kept, "\n"), 1500)
+		tail := runeSuffix(strings.Join(kept, "\n"), 1500)
 		return ask(fmt.Sprintf("#%d: quick gate failed after merging main + regen; log %s\n%s", n, log, tail))
 	}
 	if !active() {
@@ -864,7 +860,7 @@ func trainRefresh(ctx context.Context, n int, wt, branch string, active func() b
 		return 0, err
 	}
 	if code != 0 {
-		return ask(fmt.Sprintf("#%d: push failed; log %s: %s", n, log, pySuffix(out, 500)))
+		return ask(fmt.Sprintf("#%d: push failed; log %s: %s", n, log, runeSuffix(out, 500)))
 	}
 	return refreshPushed, nil
 }
@@ -876,7 +872,7 @@ func trainGitStep(ctx context.Context, wt string, args ...string) (string, error
 		return "", err
 	}
 	if code != 0 {
-		return "", fmt.Errorf("git %s failed: %s", args[0], pySuffix(out, 500))
+		return "", fmt.Errorf("git %s failed: %s", args[0], runeSuffix(out, 500))
 	}
 	return out, nil
 }
@@ -921,7 +917,7 @@ func trainRefreshRequirements(ctx context.Context, wt, base, head string) (confl
 		return nil, nil, err
 	}
 	if code != 0 && code != 1 {
-		return nil, nil, errors.New("could not compute merge requirements: " + pySuffix(out, 500))
+		return nil, nil, errors.New("could not compute merge requirements: " + runeSuffix(out, 500))
 	}
 	conflicts = []string{}
 	if code != 0 {
@@ -1000,7 +996,7 @@ func trainUnresolvedSourceConflicts(ctx context.Context, n int, wt, head, base s
 			}
 		}
 	}
-	return true, trainNeedAgent(ctx, n, fmt.Sprintf("#%d: conflicts with main in source files %s; needs an agent to resolve.", n, Repr(ToAny(source))))
+	return true, trainNeedAgent(ctx, n, fmt.Sprintf("#%d: conflicts with main in source files %s; needs an agent to resolve.", n, jsonList(source)))
 }
 
 func trainRefreshToDraftImpl(ctx context.Context, n int, wt, branch, head string, active func() bool) error {
@@ -1160,7 +1156,7 @@ func trainRefreshIfMainFixed(ctx context.Context, n int, wt, branch, head string
 	if err != nil || len(fixed) == 0 {
 		return false, err
 	}
-	if err := trainStatus(ctx, n, "fixing", fmt.Sprintf("checks %s failed on main at this PR's base and pass on main now; refreshing with main", Repr(ToAny(fixed)))); err != nil {
+	if err := trainStatus(ctx, n, "fixing", fmt.Sprintf("checks %s failed on main at this PR's base and pass on main now; refreshing with main", jsonList(fixed))); err != nil {
 		return false, err
 	}
 	return true, trainRefreshToDraft(ctx, n, wt, branch, head, active)
@@ -1197,7 +1193,7 @@ func trainRunStep(ctx context.Context, n int, wt, step string, command []string,
 		return 0, "", "", err
 	}
 	if code != 0 && code != declined {
-		if log, err = action.Record(fmt.Sprintf("exit-%d", code), pySuffix(out, 16000)); err != nil {
+		if log, err = action.Record(fmt.Sprintf("exit-%d", code), runeSuffix(out, 16000)); err != nil {
 			return 0, "", "", err
 		}
 	}
@@ -1552,7 +1548,7 @@ func trainLandOnce(ctx context.Context, l *trainLanding, wt string, active func(
 		}
 		return true, nil
 	}
-	if err := trainStatus(ctx, n, "queued", "enqueued at "+pyPrefix(head, 9)); err != nil {
+	if err := trainStatus(ctx, n, "queued", "enqueued at "+runePrefix(head, 9)); err != nil {
 		return true, err
 	}
 	_, err = trainWaitMergedOrRemoved(ctx, n, head, since, active)
@@ -1656,7 +1652,7 @@ func trainRerunCancelled(ctx context.Context, n int, rows []CheckRow, action *Re
 			return false, err
 		}
 	}
-	if _, err := action.Record("cancelled", "Cancelled workflows: "+Repr(ToAny(failedRuns))); err != nil {
+	if _, err := action.Record("cancelled", "Cancelled workflows: "+jsonList(failedRuns)); err != nil {
 		return false, err
 	}
 	for _, r := range failedRuns {
@@ -1819,6 +1815,12 @@ func trainRun(ctx context.Context) error {
 			return err
 		}
 	}
+}
+
+// jsonList is items as a JSON list, for messages.
+func jsonList[T any](items []T) string {
+	raw, _ := state.Marshal(nonNilSlice(items))
+	return string(raw)
 }
 
 // Data files this area writes (migrated by migrate-data).

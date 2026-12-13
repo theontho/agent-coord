@@ -18,6 +18,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
 
 // RetryRecord is a retries/KEY.json file: the logs of each failure class
@@ -42,32 +44,34 @@ type Retry struct {
 	Inputs  map[string]any // the inputs named in logs: pr, head, target and host
 	Key     string
 	Path    string
+	err     error // inputs that could not be fingerprinted
 }
 
 // NewRetry identifies command with inputs; any change to an input is a new
 // action.
 func NewRetry(data, command string, inputs map[string]any) *Retry {
-	sorted := make(map[string]any, len(inputs))
 	kept := map[string]any{}
 	for k, v := range inputs {
-		sorted[k] = sortedValue(v) // values still on the dynamic model hash with sorted keys
 		if k == "pr" || k == "head" || k == "target" || k == "host" {
 			kept[k] = v
 		}
 	}
-	fingerprint, err := marshal([]any{command, sorted})
+	fingerprint, err := state.Marshal([]any{command, inputs})
 	if err != nil {
-		panic(TypeError("cannot encode retry inputs: " + err.Error()))
+		err = fmt.Errorf("%s: cannot fingerprint the inputs: %w", command, err)
 	}
 	sum := sha256.Sum256(fingerprint)
 	key := hex.EncodeToString(sum[:])
 	return &Retry{Data: data, Command: command, Inputs: kept, Key: key,
-		Path: filepath.Join(data, "retries", key+".json")}
+		Path: filepath.Join(data, "retries", key+".json"), err: err}
 }
 
 func (r *Retry) read() (RetryRecord, error) {
+	if r.err != nil {
+		return nil, r.err
+	}
 	var record RetryRecord
-	if err := readJSON(r.Path, &record); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if err := state.ReadJSON(r.Path, &record); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
 	}
 	if record == nil {
@@ -121,18 +125,18 @@ func (r *Retry) Record(kind, detail string) (string, error) {
 	logs := record[kind]
 	if len(logs) < 2 {
 		log := filepath.Join(logDir, fmt.Sprintf("retry-%s-%s.log", r.Command, UUID4Hex()[:12]))
-		inputs, err := marshal(r.Inputs)
+		inputs, err := state.Marshal(r.Inputs)
 		if err != nil {
 			return "", err
 		}
 		text := fmt.Sprintf("%s %s %s\nInput fingerprint: %s\n%s: %s\n",
 			IsoFormat(app.Clock.Now().UTC()), r.Command, inputs, r.Key, kind, detail)
-		if err := writeFileAtomic(log, []byte(text)); err != nil {
+		if err := state.WriteFileAtomic(log, []byte(text)); err != nil {
 			return "", err
 		}
 		logs = append(logs, log)
 		record[kind] = logs
-		if err := saveJSON(r.Path, record); err != nil {
+		if err := state.WriteJSON(r.Path, record); err != nil {
 			return "", err
 		}
 	}

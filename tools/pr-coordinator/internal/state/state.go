@@ -16,6 +16,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 )
 
@@ -254,17 +255,18 @@ func nonNil[T any](s []T) []T {
 // Load reads a state file; a missing file is an empty state.
 func Load(path string) (*State, error) {
 	s := &State{}
-	if err := readJSON(path, s); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if err := ReadJSON(path, s); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
 	}
 	return s, nil
 }
 
 // Save writes a state file atomically.
-func Save(path string, s *State) error { return writeJSON(path, s) }
+func Save(path string, s *State) error { return WriteJSON(path, s) }
 
-// readJSON decodes the JSON file at path into v.
-func readJSON(path string, v any) error {
+// ReadJSON decodes the JSON file at path into v; a missing file is
+// reported with fs.ErrNotExist.
+func ReadJSON(path string, v any) error {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return err
@@ -275,9 +277,9 @@ func readJSON(path string, v any) error {
 	return nil
 }
 
-// writeJSON writes v to path as JSON indented by one space, through a
+// WriteJSON writes v to path as JSON indented by one space, through a
 // temporary file and rename.
-func writeJSON(path string, v any) error {
+func WriteJSON(path string, v any) error {
 	raw, err := Marshal(v)
 	if err != nil {
 		return fmt.Errorf("%s: %w", path, err)
@@ -286,13 +288,32 @@ func writeJSON(path string, v any) error {
 	if err := json.Indent(&b, raw, "", " "); err != nil {
 		return fmt.Errorf("%s: %w", path, err)
 	}
+	return WriteFileAtomic(path, b.Bytes())
+}
+
+// WriteFileAtomic replaces path with data through a synced temporary file
+// in the same directory and a rename, keeping the file's permissions;
+// readers see the old or the new file.
+func WriteFileAtomic(path string, data []byte) error {
 	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
 	if err != nil {
 		return err
 	}
 	tmp := f.Name()
 	defer os.Remove(tmp)
-	if _, err := f.Write(b.Bytes()); err != nil {
+	mode := os.FileMode(0o644)
+	if fi, err := os.Stat(path); err == nil {
+		mode = fi.Mode().Perm()
+	}
+	if err := f.Chmod(mode); err != nil && runtime.GOOS != "windows" {
+		f.Close()
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
 		f.Close()
 		return err
 	}

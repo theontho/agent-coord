@@ -4,27 +4,53 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
 
-func TestJSONEncodingKeepsKeyOrder(t *testing.T) {
-	m := NewMap("b", 1, "a", []any{1.5, nil, true}, "s", "\u00e9\n<x>")
-	if got, want := JSONCompact(m), `{"b":1,"a":[1.5,null,true],"s":"é\n<x>"}`; got != want {
-		t.Fatalf("compact:\n%s\n%s", got, want)
+func TestDataFilesKeepFieldOrderAndPlainText(t *testing.T) {
+	type record struct {
+		B int    `json:"b"`
+		A []any  `json:"a"`
+		S string `json:"s"`
 	}
-	if got, want := JSONIndent(NewMap("a", []any{}, "b", NewMap(), "c", []any{1}), 1), "{\n \"a\": [],\n \"b\": {},\n \"c\": [\n  1\n ]\n}"; got != want {
-		t.Fatalf("indent:\n%s\n%s", got, want)
-	}
-	v, err := JSONLoadsString(`{"z": 1, "a": 1.5, "n": null}`)
+	raw, err := state.Marshal(record{B: 1, A: []any{1.5, nil, true}, S: "\u00e9\n<x>"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := JSONCompact(v); got != `{"z":1,"a":1.5,"n":null}` {
-		t.Fatal(got)
+	if got, want := string(raw), `{"b":1,"a":[1.5,null,true],"s":"é\n<x>"}`; got != want {
+		t.Fatalf("compact:\n%s\n%s", got, want)
 	}
-	if got := Repr(NewMap("a", []any{"x'y", nil})); got != `{"a":["x'y",null]}` {
-		t.Fatal(got)
+	path := filepath.Join(t.TempDir(), "layout.json")
+	layout := struct {
+		A []int    `json:"a"`
+		B struct{} `json:"b"`
+		C []int    `json:"c"`
+	}{A: []int{}, C: []int{1}}
+	if err := state.WriteJSON(path, layout); err != nil {
+		t.Fatal(err)
+	}
+	text, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := string(text), "{\n \"a\": [],\n \"b\": {},\n \"c\": [\n  1\n ]\n}"; got != want {
+		t.Fatalf("indent:\n%s\n%s", got, want)
+	}
+	type numbers struct {
+		Z int      `json:"z"`
+		A float64  `json:"a"`
+		N *float64 `json:"n"`
+	}
+	back, err := state.Marshal(decodeJSON[numbers](t, `{"z": 1, "a": 1.5, "n": null}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(back) != `{"z":1,"a":1.5,"n":null}` {
+		t.Fatal(string(back))
 	}
 }
 
@@ -35,8 +61,8 @@ func TestRetryFingerprintIsStable(t *testing.T) {
 	if a.Key != "18374c9333684f5997330966ed18fe4f6ad45f9cef0096f431dacfe19548d5c6" {
 		t.Fatal(a.Key)
 	}
-	b := NewRetry(t.TempDir(), "cert", map[string]any{"target": "generic", "head": "a", "pr": 7, "nested": NewMap("z", 1, "a", 2)})
-	c := NewRetry(t.TempDir(), "cert", map[string]any{"target": "generic", "head": "a", "pr": 7, "nested": NewMap("a", 2, "z", 1)})
+	b := NewRetry(t.TempDir(), "cert", map[string]any{"target": "generic", "head": "a", "pr": 7, "nested": map[string]int{"z": 1, "a": 2}})
+	c := NewRetry(t.TempDir(), "cert", map[string]any{"target": "generic", "head": "a", "pr": 7, "nested": map[string]int{"a": 2, "z": 1}})
 	if b.Key != c.Key || b.Key == a.Key {
 		t.Fatal(b.Key, c.Key)
 	}
@@ -77,7 +103,7 @@ func TestRetryRefusesTheThirdIdenticalAttempt(t *testing.T) {
 		t.Fatal("a third log was kept", third)
 	}
 	var record RetryRecord
-	if err := readJSON(r.Path, &record); err != nil || len(record["exit-1"]) != 2 {
+	if err := state.ReadJSON(r.Path, &record); err != nil || len(record["exit-1"]) != 2 {
 		t.Fatal(record, err)
 	}
 }
@@ -100,9 +126,11 @@ func TestConfigSelectionAndDataOverride(t *testing.T) {
 	if filepath.Dir(p.Worktree(3, "train")) != c.Root {
 		t.Fatal(p.Worktree(3, "train"))
 	}
-	status := c.Command("status")
-	if got := Idx(Must(status.Stdout), "data"); got != c.Data {
-		t.Fatal(got)
+	status := decodeJSON[struct {
+		Data string `json:"data"`
+	}](t, c.Command("status").Stdout)
+	if status.Data != c.Data {
+		t.Fatal(status.Data)
 	}
 	if _, err := NewProject("../gadgets", ProjectOpts{}); err == nil || !strings.Contains(err.Error(), "invalid project name") {
 		t.Fatal(err)
@@ -112,13 +140,13 @@ func TestConfigSelectionAndDataOverride(t *testing.T) {
 func TestInvalidConfigurationStopsEveryCommandNamingTheKey(t *testing.T) {
 	c := NewFixture(t)
 	c.AppendConfig("\n[hosts.worker]\nshh = \"worker-alias\"\n")
-	r := c.Try("status")
+	r := c.Invoke("status")
 	if r.Code != 1 || !strings.Contains(r.Stderr, "pr-coord: ") || !strings.Contains(r.Stderr, "unknown configuration keys: hosts.worker.shh") {
 		t.Fatalf("%d %q", r.Code, r.Stderr)
 	}
 	c.WriteConfig(strings.Replace(c.ReadFile(c.Config), "shh = ", "ssh = ", 1))
 	c.AppendConfig("\n[certification]\nlocal_command = \"just certify\"\n")
-	if r := c.Try("status"); r.Code != 1 || !strings.Contains(r.Stderr, "certification.local_command") {
+	if r := c.Invoke("status"); r.Code != 1 || !strings.Contains(r.Stderr, "certification.local_command") {
 		t.Fatalf("%d %q", r.Code, r.Stderr)
 	}
 }
@@ -143,13 +171,15 @@ func TestMigrationPreservesExistingStateAndDoesNotImportScriptsOrLocks(t *testin
 	c.WriteFile(c.DataPath("state.json"), `{"keep": true}`)
 	c.Command("migrate", "--from", old)
 	c.Command("migrate", "--from", old)
-	AssertEqualJSON(t, c.ReadJSON(c.DataPath("state.json")), Must(`{"keep": true}`))
+	assertJSONEqual(t, readJSONFile[any](t, c.DataPath("state.json")), `{"keep": true}`)
 	for _, p := range []string{"locks/hold", "tests_inventory_runs/42-1.json"} {
 		if !Exists(c.DataPath(p)) {
 			t.Fatal(p)
 		}
 	}
-	AssertEqualJSON(t, c.ReadJSON(c.DataPath("events_known.json")), Must(`["assigned check"]`))
+	if known := readJSONFile[[]string](t, c.DataPath("events_known.json")); !slices.Equal(known, []string{"assigned check"}) {
+		t.Fatal(known)
+	}
 	for _, p := range []string{"train.json", "dashboard.py", "locks/lane.lock"} {
 		if Exists(c.DataPath(p)) {
 			t.Fatal(p)
@@ -160,26 +190,38 @@ func TestMigrationPreservesExistingStateAndDoesNotImportScriptsOrLocks(t *testin
 func TestAgentAndOwnerQuestionsAreIndependent(t *testing.T) {
 	c := NewFixture(t)
 	c.Command("ask", "--pr", "#5", "--machine", "worker", "--default", "continue elsewhere", "--blocks", "publishing the release", "agent question")
-	question := IdxMap(Must(c.Command("agent-questions").Stdout), 0)
-	if question.Get("default") != "continue elsewhere" || question.Get("blocks") != "publishing the release" ||
-		Truthy(question.Get("answer")) || !Truthy(question.Get("asked")) {
-		t.Fatal(JSONCompact(question))
+	questions := decodeJSON[[]state.Question](t, c.Command("agent-questions").Stdout)
+	if len(questions) != 1 {
+		t.Fatalf("%+v", questions)
 	}
-	id := question.Str("id")
+	question := questions[0]
+	if question.Default != "continue elsewhere" || question.Blocks != "publishing the release" ||
+		question.Answer != "" || question.Asked == "" {
+		t.Fatalf("%+v", question)
+	}
+	id := question.ID.String()
 	c.Command("answer", id, "resolved")
 	c.Command("ask", "--owner", "owner question")
 	c.Command("answer", "1", "yes")
-	if IdxStr(c.ReadJSON(c.DataPath("questions.json")), 0, "answer") != "yes" {
+	firstAnswer := func(path string) string {
+		t.Helper()
+		rows := readJSONFile[[]state.Question](t, path)
+		if len(rows) == 0 {
+			t.Fatalf("%s is empty", path)
+		}
+		return rows[0].Answer
+	}
+	if firstAnswer(c.DataPath("questions.json")) != "yes" {
 		t.Fatal("owner answer")
 	}
-	if IdxStr(c.ReadJSON(c.DataPath("agent_questions.json")), 0, "answer") != "resolved" {
+	if firstAnswer(c.DataPath("agent_questions.json")) != "resolved" {
 		t.Fatal("agent answer")
 	}
 	c.Command("agent-questions", id, "updated")
-	if IdxStr(Must(c.Command("agent-questions").Stdout), 0, "answer") != "updated" {
+	if listed := decodeJSON[[]state.Question](t, c.Command("agent-questions").Stdout); len(listed) == 0 || listed[0].Answer != "updated" {
 		t.Fatal("updated")
 	}
-	unknown := c.Try("answer", "missing", "no")
+	unknown := c.Invoke("answer", "missing", "no")
 	if unknown.Code == 0 || !strings.Contains(unknown.Stderr, "unknown question missing") {
 		t.Fatal(unknown)
 	}
@@ -192,40 +234,37 @@ func TestStateCommandsAndUsageErrors(t *testing.T) {
 	c.Command("log", "hello", "world")
 	c.Command("headline", "landing")
 	c.Command("agent", "--pr", "#5", "--machine", "a-host", "impl-1", "working")
-	state := c.ReadJSON(c.DataPath("state.json")).(*Map)
-	if Idx(state, "headline") != "landing" || IdxInt(state, "prs", 0, "number") != 5 {
-		t.Fatal(JSONCompact(state))
+	saved := readJSONFile[state.State](t, c.DataPath("state.json"))
+	if saved.Headline != "landing" || len(saved.PRs) == 0 || saved.PRs[0].Number != 5 {
+		t.Fatalf("%+v", saved)
 	}
-	machines := IdxList(state, "machines")
-	if IdxStr(machines, 0, "name") != "B" || IdxStr(machines, 1, "name") != "a" || IdxStr(machines, 1, "status") != "busy" {
-		t.Fatal(JSONCompact(machines))
+	machines := saved.Machines
+	if len(machines) < 2 || machines[0].Name != "B" || machines[1].Name != "a" || machines[1].Status != "busy" {
+		t.Fatalf("%+v", machines)
 	}
-	bad := c.Try("bogus")
+	bad := c.Invoke("bogus")
 	if bad.Code != 2 || !strings.Contains(bad.Stderr, `pr-coord: unknown command "bogus"`) {
 		t.Fatal(bad)
 	}
-	missing := c.Try("answer")
+	missing := c.Invoke("answer")
 	if missing.Code != 2 || !strings.HasPrefix(missing.Stderr, "pr-coord answer: missing question ID\nusage: pr-coord answer ID ANSWER...\n") {
 		t.Fatalf("%q", missing.Stderr)
 	}
-	resume := c.Try("agent", "--owner-resume", "x", "working")
+	resume := c.Invoke("agent", "--owner-resume", "x", "working")
 	if resume.Code != 2 || !strings.Contains(resume.Stderr, "--owner-resume requires agent supervisor heartbeat") {
 		t.Fatal(resume)
 	}
 }
 
 func TestFormattingHelpers(t *testing.T) {
-	if queryString([2]any{"q", "a b/c"}, [2]any{"n", 2}) != "q=a+b%2Fc&n=2" {
-		t.Fatal(queryString([2]any{"q", "a b/c"}, [2]any{"n", 2}))
+	if got := queryString([2]string{"q", "a b/c"}, [2]string{"n", "2"}); got != "q=a+b%2Fc&n=2" {
+		t.Fatal(got)
 	}
 	if ShlexJoin([]string{"a", "b c", "it's", ""}) != `a 'b c' 'it'"'"'s' ''` {
 		t.Fatal(ShlexJoin([]string{"a", "b c", "it's", ""}))
 	}
 	if roundTo(0.125, 2) != 0.12 || roundTo(2.675, 2) != 2.67 || roundInt(2.5) != 2 {
 		t.Fatal("round")
-	}
-	if got := Quantiles([]float64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, 10); Repr(ToAny(got)) != "[1.1,2.2,3.3,4.4,5.5,6.6,7.7,8.8,9.9]" {
-		t.Fatal(got)
 	}
 	if Thousands(1234567) != "1,234,567" {
 		t.Fatal(Thousands(1234567))

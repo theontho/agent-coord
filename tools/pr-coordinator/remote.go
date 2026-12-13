@@ -324,7 +324,7 @@ func remoteRt(ctx context.Context, host, wt string, gate []string, envs string, 
 	name := filepath.Base(wt)
 	dest := fmt.Sprintf("%s/%s/rt-%s", root, spec.RTRoot, name)
 	rt := &P.Cfg.RemoteTests
-	values := map[string]any{
+	values := map[string]string{
 		"host":            host,
 		"sha":             sha,
 		"worktree":        wt,
@@ -454,9 +454,9 @@ type certValues struct {
 }
 
 // vars are the values for Project.Expand.
-func (v certValues) vars() map[string]any {
-	m := map[string]any{
-		"worktree": v.Worktree, "pr": v.PR, "target": v.Target, "sha": v.SHA, "base": v.Base,
+func (v certValues) vars() map[string]string {
+	m := map[string]string{
+		"worktree": v.Worktree, "pr": strconv.Itoa(v.PR), "target": v.Target, "sha": v.SHA, "base": v.Base,
 		"host": v.Host, "platform": v.Platform, "layer": v.Layer, "remote_worktree": v.RemoteWorktree,
 		"host_checkout": v.HostCheckout, "remote_config": v.RemoteConfig,
 	}
@@ -903,7 +903,7 @@ func certifyAttempt(ctx context.Context, wt string, pr int, target, sha, base st
 
 	logPath := filepath.Join(logDir, fmt.Sprintf("cert-%d-%s-%s.log", pr, target, short))
 	var start int64
-	var previousMtime any = 0
+	previousMtime := 0.0
 	if fi, err := os.Stat(logPath); err == nil {
 		start = fi.Size()
 		mt := fi.ModTime()
@@ -911,7 +911,7 @@ func certifyAttempt(ctx context.Context, wt string, pr int, target, sha, base st
 	}
 	run, err := certRun(ctx, certRunSpec{
 		wt: wt, host: host, remote: isRemote, admitted: o.Admitted != "",
-		command: command, values: &values, logPath: logPath, previousMtime: Str(previousMtime),
+		command: command, values: &values, logPath: logPath, previousMtime: strconv.FormatFloat(previousMtime, 'f', -1, 64),
 	})
 	if err != nil {
 		return failed(err)
@@ -1272,7 +1272,7 @@ func remoteCertPR(ctx context.Context, number int, wantHead string, requested, t
 		if err != nil {
 			return "", asValueError(err)
 		}
-		prep := P.Expand(P.Cfg.Certification.ControllerPrepare, map[string]any{"pr": number, "sha": sha, "worktree": wt})
+		prep := P.Expand(P.Cfg.Certification.ControllerPrepare, map[string]string{"pr": strconv.Itoa(number), "sha": sha, "worktree": wt})
 		if len(prep) > 0 {
 			if err := runChecked(ctx, prep, CmdOpts{Dir: wt, Timeout: 1800 * time.Second}); err != nil {
 				return "", err
@@ -1546,15 +1546,6 @@ func (p routedPlan) MarshalJSON() ([]byte, error) {
 	}{p.Outcome, hosted})
 }
 
-// readOptionalJSON decodes the JSON file at path into v; a missing file
-// leaves v unchanged.
-func readOptionalJSON(path string, v any) error {
-	if err := readJSON(path, v); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return err
-	}
-	return nil
-}
-
 // remoteCertifyRoute certifies the layers the ready router requires on
 // mapped local hosts, leaving the rest to hosted CI.
 func remoteCertifyRoute(ctx context.Context, pr int, row prHead, requested []string, force bool) (int, error) {
@@ -1733,7 +1724,7 @@ func remoteCertifyRoute(ctx context.Context, pr int, row prHead, requested []str
 		}
 		for _, o := range outcomes {
 			if o.phase == "fail" {
-				if err := saveJSON(path, routedPlan{Outcome: "failure"}); err != nil {
+				if err := state.WriteJSON(path, routedPlan{Outcome: "failure"}); err != nil {
 					return 1, err
 				}
 				return 1, nil
@@ -1753,7 +1744,7 @@ func remoteCertifyRoute(ctx context.Context, pr int, row prHead, requested []str
 		fmt.Fprintf(app.Stdout, "PR #%d head %s: hosted fallback for %s\n", pr, shortSHA(sha), strings.Join(sortedHosted, ", "))
 	}
 	if len(requested) == 0 {
-		if err := saveJSON(path, routedPlan{Outcome: "complete", Hosted: sortedHosted}); err != nil {
+		if err := state.WriteJSON(path, routedPlan{Outcome: "complete", Hosted: sortedHosted}); err != nil {
 			return 1, err
 		}
 	}
@@ -1818,7 +1809,7 @@ func (r *layerRunner) attempt(layer, phase string) error {
 	r.attemptMu.Lock()
 	defer r.attemptMu.Unlock()
 	r.attempted[layer] = phase
-	return saveJSON(r.attemptPath, r.attempted)
+	return state.WriteJSON(r.attemptPath, r.attempted)
 }
 
 // layer certifies one layer on its admitted host, releasing layerStack's

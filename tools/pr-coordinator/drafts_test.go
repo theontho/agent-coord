@@ -13,10 +13,10 @@ import (
 	"time"
 
 	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/config"
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
 
 func TestOptionalPlatformErrorsDoNotBlockReadiness(t *testing.T) {
-	defer landingStubGuard(t)
 	WithProject(t, "[drafts]\nrequired_statuses = [\"local-ci/generic\"]\n", "")
 	ok := func(extra ...string) CertStatuses {
 		m := CertStatuses{{"local-ci/generic", "success"}}
@@ -57,7 +57,6 @@ func landingPatchWatch(t *testing.T, head string, evidence DraftsEvidence) *[][]
 }
 
 func TestFinishDraftRequestsMissingCertificationOncePerHead(t *testing.T) {
-	defer landingStubGuard(t)
 	c := NewFixture(t)
 	landingDraftConfig(c, "", "", true)
 	landingInProcess(c)
@@ -77,7 +76,6 @@ func TestFinishDraftRequestsMissingCertificationOncePerHead(t *testing.T) {
 }
 
 func TestCertificationOfAnOlderHeadDoesNotCountForTheNewHead(t *testing.T) {
-	defer landingStubGuard(t)
 	root := t.TempDir()
 	locks := filepath.Join(root, "locks")
 	if err := os.Mkdir(locks, 0o700); err != nil {
@@ -87,7 +85,7 @@ func TestCertificationOfAnOlderHeadDoesNotCountForTheNewHead(t *testing.T) {
 	P = &Project{Name: "gadgets", Data: root, Cfg: config.Default()}
 	t.Cleanup(func() { P = old })
 	oldHead, newHead := strings.Repeat("a", 40), strings.Repeat("b", 40)
-	release := LockPath(filepath.Join(locks, "cert-pr-7-"+oldHead+".lock"), true)
+	release := holdLock(t, filepath.Join(locks, "cert-pr-7-"+oldHead+".lock"), true)
 	defer release()
 	if running, err := draftsRunningCerts(7, oldHead); err != nil || !running {
 		t.Fatalf("held lock for the old head not seen as running: %v", err)
@@ -98,7 +96,6 @@ func TestCertificationOfAnOlderHeadDoesNotCountForTheNewHead(t *testing.T) {
 }
 
 func TestWatchDraftRequestsOnlyTheMissingRequiredCertificationTarget(t *testing.T) {
-	defer landingStubGuard(t)
 	c := NewFixture(t)
 	landingDraftConfig(c, "", "", true)
 	c.AppendConfig("\n[certification.slots]\ngeneric = [\"worker\"]\nmacos = [\"worker\"]\n[hosts.worker]\nplatform = \"macos-arm64\"\n")
@@ -122,35 +119,39 @@ func Test48StaleReadyMarkerDoesNotHoldAdmission(t *testing.T) {
 	}
 	marker := c.DataPath("ready-admission.json")
 	old := strings.Repeat("a", 40)
-	previous := NewMap("pr", 8, "head", old, "branch", "old-feature",
-		"workflow", "pull_request.yml", "since", "2026-01-01T00:00:00Z", "suffix", "/ ready")
+	previous := readyAdmission{PR: 8, Head: old, Branch: "old-feature",
+		Workflow: "pull_request.yml", Since: "2026-01-01T00:00:00Z", Suffix: "/ ready"}
 	cases := []struct {
-		details *Map
-		stale   bool
+		name  string
+		edit  func(*PullRequest)
+		stale bool
 	}{
-		{NewMap(), false},
-		{NewMap("isDraft", true), true},
-		{NewMap("state", "CLOSED"), true},
-		{NewMap("state", "MERGED"), true},
-		{NewMap("headRefOid", strings.Repeat("b", 40)), true},
-		{NewMap("mergeable", "CONFLICTING"), true},
-		{NewMap("mergeable", "UNKNOWN"), false},
+		{"unchanged", func(*PullRequest) {}, false},
+		{"draft", func(pr *PullRequest) { pr.IsDraft = true }, true},
+		{"closed", func(pr *PullRequest) { pr.State = "CLOSED" }, true},
+		{"merged", func(pr *PullRequest) { pr.State = "MERGED" }, true},
+		{"new head", func(pr *PullRequest) { pr.HeadRefOid = strings.Repeat("b", 40) }, true},
+		{"conflicting", func(pr *PullRequest) { pr.Mergeable = "CONFLICTING" }, true},
+		{"mergeability unknown", func(pr *PullRequest) { pr.Mergeable = "UNKNOWN" }, false},
 	}
 	for _, tc := range cases {
 		c.WriteJSON(marker, previous)
-		prev := NewMap("headRefOid", old, "isDraft", false).Update(tc.details)
-		state := landingFakeDraft(c, head, landingDraftOpts{Previous: prev, Statuses: landingBothCerts()})
-		Unlink(state)
+		prev := func(pr *PullRequest) {
+			pr.HeadRefOid, pr.IsDraft = old, false
+			tc.edit(pr)
+		}
+		ready := landingFakeDraft(c, head, landingDraftOpts{Previous: prev, Statuses: landingBothCerts()})
+		os.Remove(ready)
 		landingRun(c, Opts{Check: true}, "finish-draft", "7")
-		if Exists(state) != tc.stale {
-			t.Fatalf("%s: ready=%v", JSONCompact(tc.details), Exists(state))
+		if Exists(ready) != tc.stale {
+			t.Fatalf("%s: ready=%v", tc.name, Exists(ready))
 		}
 		want := 8
 		if tc.stale {
 			want = 7
 		}
-		if IdxInt(c.ReadJSON(marker), "pr") != want {
-			t.Fatalf("%s: marker %s", JSONCompact(tc.details), c.ReadFile(marker))
+		if got := readJSONFile[readyAdmission](t, marker); got.PR != want {
+			t.Fatalf("%s: marker %s", tc.name, c.ReadFile(marker))
 		}
 	}
 }
@@ -160,14 +161,13 @@ func Test48CapacityWaitLeavesAdmissionLockAvailable(t *testing.T) {
 	head := strings.Repeat("d", 40)
 	landingInstallGit(c, head)
 	landingDraftConfig(c, "", "", false)
-	state := landingFakeDraft(c, head, landingDraftOpts{Statuses: landingBothCerts()})
+	ready := landingFakeDraft(c, head, landingDraftOpts{Statuses: landingBothCerts()})
 	landingRun(c, Opts{Check: true}, "finish-draft", "7")
-	if Exists(state) {
+	if Exists(ready) {
 		t.Fatal("ready without capacity")
 	}
-	release := Raises(func() { LockPath(c.DataPath("locks", "draft-admission.lock"), false)() })
-	if release != nil {
-		t.Fatalf("admission lock held: %v", release.Msg)
+	if lockHeld(t, c.DataPath("locks", "draft-admission.lock")) {
+		t.Fatal("admission lock held")
 	}
 }
 
@@ -178,15 +178,15 @@ func TestFinishDraftRejectsStaleReviewAndMissingCertification(t *testing.T) {
 		statuses := landingStatuses("local-ci/generic", "success")
 		o := landingDraftOpts{Statuses: statuses}
 		if stale {
-			o.Statuses = append(statuses, NewMap("context", "local-ci/macos", "state", "success"))
+			o.Statuses = append(statuses, CertStatus{Context: "local-ci/macos", State: "success"})
 			o.ReviewHead = strings.Repeat("b", 40)
 		}
-		state := landingFakeDraft(c, strings.Repeat("a", 40), o)
+		ready := landingFakeDraft(c, strings.Repeat("a", 40), o)
 		result := landingTry(c, "finish-draft", "7")
 		if result.Code != 1 || !strings.Contains(result.Stdout, "ATTENTION") {
 			t.Fatalf("stale=%v: %d %s %s", stale, result.Code, result.Stdout, result.Stderr)
 		}
-		if Exists(state) || Exists(c.DataPath("train.json")) {
+		if Exists(ready) || Exists(c.DataPath("train.json")) {
 			t.Fatalf("stale=%v: admitted", stale)
 		}
 	}
@@ -224,7 +224,7 @@ ready_router = ["ready-router", "{base}", "{head}"]
 	// The spawned cert-pr ran to completion in-process: its pid is gone.
 	c.Handle("ps", Reply("", 1))
 	c.Handle("ready-router", func(inv *Invocation) int {
-		inv.Printf("%s\n", JSONCompact(NewMap("base", inv.Args[1], "head", inv.Args[2], "layers", []any{"generic"})))
+		inv.Printf(`{"base": %s, "head": %s, "layers": ["generic"]}`+"\n", jsonQuote(inv.Args[1]), jsonQuote(inv.Args[2]))
 		return 0
 	})
 	result := landingRun(c, Opts{}, "watch-draft", "7")
@@ -254,7 +254,7 @@ func Test1632TimeoutAcceptsRecordedIndependentReviewAndLeavesReadyNote(t *testin
 	landingInstallGit(c, head)
 	landingDraftConfig(c, "", "", true)
 	other := strings.Repeat("b", 40)
-	state := landingFakeDraft(c, head, landingDraftOpts{ReviewHead: other, Pending: true, Statuses: landingBothCerts()})
+	ready := landingFakeDraft(c, head, landingDraftOpts{ReviewHead: other, Pending: true, Statuses: landingBothCerts()})
 	stale := landingTry(c, "finish-draft", "--independent-review", other, "7")
 	if !strings.Contains(stale.Stdout, "full published draft head SHA") {
 		t.Fatalf("stdout: %s %s", stale.Stdout, stale.Stderr)
@@ -263,7 +263,7 @@ func Test1632TimeoutAcceptsRecordedIndependentReviewAndLeavesReadyNote(t *testin
 	if !strings.Contains(blocked.Stdout, "review couldn't start") {
 		t.Fatalf("stdout: %s %s", blocked.Stdout, blocked.Stderr)
 	}
-	if Exists(state) || Exists(filepath.Join(c.Root, "review-requests")) {
+	if Exists(ready) || Exists(filepath.Join(c.Root, "review-requests")) {
 		t.Fatal("admitted or requested a review")
 	}
 	landingFakeDraft(c, head, landingDraftOpts{ReviewHead: other, Pending: true, Unresolved: true})
@@ -271,12 +271,12 @@ func Test1632TimeoutAcceptsRecordedIndependentReviewAndLeavesReadyNote(t *testin
 	if !strings.Contains(blocked.Stdout, "clear any other review blockers") {
 		t.Fatalf("stdout: %s %s", blocked.Stdout, blocked.Stderr)
 	}
-	if Exists(state) {
+	if Exists(ready) {
 		t.Fatal("admitted with blockers")
 	}
 	landingFakeDraft(c, head, landingDraftOpts{ReviewHead: other, Pending: true, Statuses: landingBothCerts()})
 	landingRun(c, Opts{Check: true}, "finish-draft", "--independent-review", head, "7")
-	if !Exists(state) {
+	if !Exists(ready) {
 		t.Fatal("not admitted")
 	}
 	if note := c.ReadFile(filepath.Join(c.Root, "ready-notes")); !strings.Contains(note, "couldn't start before the timeout on `"+head+"`") {
@@ -294,41 +294,55 @@ func TestFinishDraftRecoversMissingTrainRegistrationForReadyPr(t *testing.T) {
 		t.Fatalf("stdout: %s", result.Stdout)
 	}
 	train := c.DataPath("train.json")
-	row := Idx(c.ReadJSON(train), 0).(*Map)
-	if row.Get("head") != head || !IsDir(row.Str("worktree")) {
-		t.Fatalf("row %s", JSONCompact(row))
+	rows := landingTrain(t, train)
+	if len(rows) != 1 {
+		t.Fatalf("train %+v", rows)
+	}
+	row := rows[0]
+	if row.Head != head || !IsDir(row.Worktree) {
+		t.Fatalf("row %+v", row)
 	}
 	landingCmd(c, "finish-draft", "7")
 	landingCmd(c, "train", "add", "7")
-	AssertEqualJSON(t, c.ReadJSON(train), []any{row})
-	Unlink(train)
+	if got := landingTrain(t, train); !reflect.DeepEqual(got, []state.TrainEntry{row}) {
+		t.Fatalf("train %+v, want %+v", got, row)
+	}
+	os.Remove(train)
 	landingCmd(c, "train", "add", "7")
-	if IdxStr(c.ReadJSON(train), 0, "worktree") != row.Str("worktree") {
-		t.Fatal("worktree changed")
+	if got := landingTrain(t, train); len(got) != 1 || got[0].Worktree != row.Worktree {
+		t.Fatalf("worktree changed: %+v", got)
 	}
 }
 
-func landingBotFields() *Map {
-	return NewMap("author", NewMap("__typename", "Bot", "login", "github-actions"), "headRefName", "automation/refresh")
+// landingTrain reads train.json.
+func landingTrain(t *testing.T, path string) []state.TrainEntry {
+	t.Helper()
+	return readJSONFile[[]state.TrainEntry](t, path)
+}
+
+// landingBot makes the PR an allowlisted bot's automation branch.
+func landingBot(pr *PullRequest) {
+	pr.Author = ghActor{Typename: "Bot", Login: "github-actions"}
+	pr.HeadRefName = "automation/refresh"
 }
 
 func TestReadyBotNeedsExactHeadAdmissionBeforeTrainEnqueue(t *testing.T) {
 	c := NewFixture(t)
 	branch := "automation/refresh"
-	bot := landingBotFields()
+	bot := landingBot
 	c.AppendConfig("\nbot_branches = {\"app/github-actions\" = [\"automation/refresh\"]}\n")
 	head := strings.Repeat("d", 40)
 	landingInstallGit(c, head).publish(branch, head)
 	landingDraftConfig(c, "", "", true)
 	statuses := landingBothCerts()
-	state := landingFakeDraft(c, head, landingDraftOpts{PRFields: bot, Statuses: statuses, ReviewHead: strings.Repeat("b", 40)})
-	c.WriteFile(state, "")
+	ready := landingFakeDraft(c, head, landingDraftOpts{Edit: bot, Statuses: statuses, ReviewHead: strings.Repeat("b", 40)})
+	c.WriteFile(ready, "")
 	for _, args := range [][]string{{"train", "add", "7"}, {"handoff", "7"}} {
 		rejected := landingTry(c, args...)
 		if rejected.Code == 0 || !strings.Contains(rejected.Stdout+rejected.Stderr, "needs readiness admission") {
 			t.Fatalf("%v: %d %s %s", args, rejected.Code, rejected.Stdout, rejected.Stderr)
 		}
-		if !Exists(state) {
+		if !Exists(ready) {
 			t.Fatal("ready state changed")
 		}
 	}
@@ -337,74 +351,82 @@ func TestReadyBotNeedsExactHeadAdmissionBeforeTrainEnqueue(t *testing.T) {
 		t.Fatalf("stdout: %s %s", rejected.Stdout, rejected.Stderr)
 	}
 	train := c.DataPath("train.json")
-	if Exists(state) || Exists(train) { // initial ready PR was converted to draft
+	if Exists(ready) || Exists(train) { // initial ready PR was converted to draft
 		t.Fatal("not converted to draft or registered")
 	}
-	landingFakeDraft(c, head, landingDraftOpts{PRFields: bot, Statuses: statuses[:1]})
+	landingFakeDraft(c, head, landingDraftOpts{Edit: bot, Statuses: statuses[:1]})
 	rejected = landingTry(c, "finish-draft", "7")
-	if !strings.Contains(rejected.Stdout, "no running certification") || Exists(state) || Exists(train) {
+	if !strings.Contains(rejected.Stdout, "no running certification") || Exists(ready) || Exists(train) {
 		t.Fatalf("stdout: %s %s", rejected.Stdout, rejected.Stderr)
 	}
-	landingFakeDraft(c, head, landingDraftOpts{PRFields: bot, Statuses: statuses})
+	landingFakeDraft(c, head, landingDraftOpts{Edit: bot, Statuses: statuses})
 	landingRun(c, Opts{Check: true}, "finish-draft", "7")
-	if !Exists(state) {
+	if !Exists(ready) {
 		t.Fatal("not admitted")
 	}
-	rows := asList(c.ReadJSON(train))
-	if len(rows) != 1 || IdxStr(rows[0], "head") != head {
-		t.Fatalf("train %v", rows)
+	rows := landingTrain(t, train)
+	if len(rows) != 1 || rows[0].Head != head {
+		t.Fatalf("train %+v", rows)
 	}
 	landingRun(c, Opts{Check: true}, "finish-draft", "7")
 	landingRun(c, Opts{Check: true}, "train", "add", "7")
-	AssertEqualJSON(t, c.ReadJSON(train), rows)
+	if got := landingTrain(t, train); !reflect.DeepEqual(got, rows) {
+		t.Fatalf("train %+v, want %+v", got, rows)
+	}
 
-	outcome := func(sha string) string {
+	outcome := func(sha string) EnqueueResult {
 		landingInProcess(c)
 		r, _, _, err := landingEnqueueResult(context.Background(), 7, sha, false, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		return r.String()
+		return r
 	}
 	receipt := filepath.Join(c.Root, "merged-head")
-	if got := outcome(head); got != "RECHECK" || Exists(receipt) {
-		t.Fatalf("outcome %s", got)
+	if got := outcome(head); got != EnqueueRecheck || Exists(receipt) {
+		t.Fatalf("outcome %v", got)
 	}
 	c.WriteFile(filepath.Join(c.Root, "required-checks-passed"), "")
-	if got := outcome(head); got != "QUEUED" || c.ReadFile(receipt) != head {
-		t.Fatalf("outcome %s", got)
+	if got := outcome(head); got != EnqueueQueued || c.ReadFile(receipt) != head {
+		t.Fatalf("outcome %v", got)
 	}
-	landingFakeDraft(c, strings.Repeat("c", 40), landingDraftOpts{PRFields: bot, Statuses: statuses})
-	if got := outcome(strings.Repeat("c", 40)); got != "STOPPED" || c.ReadFile(receipt) != head {
-		t.Fatalf("outcome %s", got)
+	landingFakeDraft(c, strings.Repeat("c", 40), landingDraftOpts{Edit: bot, Statuses: statuses})
+	if got := outcome(strings.Repeat("c", 40)); got != EnqueueStopped || c.ReadFile(receipt) != head {
+		t.Fatalf("outcome %v", got)
 	}
 }
 
 func TestFinishDraftLeavesUnallowlistedOrProtectedBotPrsUntouched(t *testing.T) {
 	c := NewFixture(t)
-	bot := landingBotFields()
 	head := strings.Repeat("a", 40)
-	state := landingFakeDraft(c, head, landingDraftOpts{PRFields: bot})
-	c.WriteFile(state, "")
+	ready := landingFakeDraft(c, head, landingDraftOpts{Edit: landingBot})
+	c.WriteFile(ready, "")
 	denied := landingTry(c, "finish-draft", "7")
-	if denied.Code == 0 || !Exists(state) {
+	if denied.Code == 0 || !Exists(ready) {
 		t.Fatalf("not denied: %s", denied.Stdout)
 	}
 	c.AppendConfig("\nbot_branches = {\"app/github-actions\" = [\"automation/refresh\"]}\n")
-	for _, changes := range []*Map{
-		NewMap("author", NewMap("__typename", "User", "login", "github-actions")),
-		NewMap("author", NewMap("__typename", "Bot", "login", "another-app")),
-		NewMap("headRefName", "automation/refresh-extra"),
-		NewMap("isCrossRepository", true),
-		NewMap("baseRefName", "other"),
-		NewMap("labels", NewMap("nodes", []any{NewMap("name", "hands-off")}, "pageInfo", NewMap("hasNextPage", false))),
-		NewMap("mergeQueueEntry", NewMap("position", 1)),
-		NewMap("autoMergeRequest", NewMap("enabledAt", "2026-01-01T00:00:00Z")),
+	for _, tc := range []struct {
+		name   string
+		change func(*PullRequest)
+	}{
+		{"user author", func(pr *PullRequest) { pr.Author = ghActor{Typename: "User", Login: "github-actions"} }},
+		{"another app", func(pr *PullRequest) { pr.Author = ghActor{Typename: "Bot", Login: "another-app"} }},
+		{"other branch", func(pr *PullRequest) { pr.HeadRefName = "automation/refresh-extra" }},
+		{"cross-repository", func(pr *PullRequest) { pr.IsCrossRepository = true }},
+		{"other base", func(pr *PullRequest) { pr.BaseRefName = "other" }},
+		{"hands-off label", func(pr *PullRequest) { pr.Labels.Nodes = []struct{ Name string }{{Name: "hands-off"}} }},
+		{"queued", func(pr *PullRequest) { pr.MergeQueueEntry = &QueueEntry{Position: 1} }},
+		{"auto-merge", func(pr *PullRequest) {
+			pr.AutoMergeRequest = &struct {
+				EnabledAt string `json:"enabledAt"`
+			}{EnabledAt: "2026-01-01T00:00:00Z"}
+		}},
 	} {
-		landingFakeDraft(c, head, landingDraftOpts{PRFields: bot.Copy().Update(changes)})
+		landingFakeDraft(c, head, landingDraftOpts{Edit: func(pr *PullRequest) { landingBot(pr); tc.change(pr) }})
 		denied := landingTry(c, "finish-draft", "7")
-		if denied.Code == 0 || !Exists(state) || Exists(c.DataPath("train.json")) {
-			t.Fatalf("%s: not denied: %s %s", JSONCompact(changes), denied.Stdout, denied.Stderr)
+		if denied.Code == 0 || !Exists(ready) || Exists(c.DataPath("train.json")) {
+			t.Fatalf("%s: not denied: %s %s", tc.name, denied.Stdout, denied.Stderr)
 		}
 	}
 }
@@ -426,8 +448,8 @@ func TestIssue37RearmsABlockedTrainEntryAtThePublishedHead(t *testing.T) {
 	c.WriteFile(landingFakeDraft(c, head, landingDraftOpts{}), "")
 	landingCmd(c, "train", "add", "7")
 	path := c.DataPath("train.json")
-	row := Idx(c.ReadJSON(path), 0).(*Map)
-	wt := row.Str("worktree")
+	row := landingTrain(t, path)[0]
+	wt := row.Worktree
 	steps := []struct {
 		args    []string
 		advance bool
@@ -440,7 +462,9 @@ func TestIssue37RearmsABlockedTrainEntryAtThePublishedHead(t *testing.T) {
 		{[]string{"train", "retry", "7"}, true},
 	}
 	for i, step := range steps {
-		c.WriteJSON(path, []any{row.Copy().UpdateKV("stage", "blocked", "note", "missing wheel")})
+		blocked := row
+		blocked.Stage, blocked.Note = "blocked", "missing wheel"
+		c.WriteJSON(path, []state.TrainEntry{blocked})
 		if step.advance {
 			head = fmt.Sprintf("%040x", i+1)
 			git.commit(wt, head)
@@ -450,14 +474,14 @@ func TestIssue37RearmsABlockedTrainEntryAtThePublishedHead(t *testing.T) {
 		if result.Code != 0 {
 			t.Fatalf("%v: %s %s", step.args, result.Stdout, result.Stderr)
 		}
-		rows := asList(c.ReadJSON(path))
+		rows := landingTrain(t, path)
 		if len(rows) != 1 {
-			t.Fatalf("rows %v", rows)
+			t.Fatalf("rows %+v", rows)
 		}
-		current := rows[0].(*Map)
-		if current.Get("head") != head || current.Get("stage") != "new" || current.Get("worktree") != wt ||
-			current.Get("token") == row.Get("token") || current.Has("note") {
-			t.Fatalf("%v: %s", step.args, JSONCompact(current))
+		current := rows[0]
+		if current.Head != head || current.Stage != "new" || current.Worktree != wt ||
+			current.Token == row.Token || current.Note != "" {
+			t.Fatalf("%v: %s", step.args, mustJSON(t, current))
 		}
 		row = current
 	}
@@ -465,5 +489,7 @@ func TestIssue37RearmsABlockedTrainEntryAtThePublishedHead(t *testing.T) {
 	if result.Code == 0 || !strings.Contains(result.Stderr, "no blocked landing train entry") {
 		t.Fatalf("%d %s", result.Code, result.Stderr)
 	}
-	AssertEqualJSON(t, c.ReadJSON(path), []any{row})
+	if got := landingTrain(t, path); !reflect.DeepEqual(got, []state.TrainEntry{row}) {
+		t.Fatalf("train %+v, want %+v", got, row)
+	}
 }

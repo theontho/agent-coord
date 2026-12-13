@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
 
 // certImplementerCheckout is ProjectCLI.implementer_checkout: the PR branch
@@ -51,7 +53,7 @@ func TestIntegrationCertPrPreparesOnlyTheRequestedPublishedHead(t *testing.T) {
 		return 0
 	})
 	c.AppendConfig(certDefaultConfig)
-	stale := c.Try("cert-pr", "--head", strings.Repeat("c", 40), "7")
+	stale := c.Invoke("cert-pr", "--head", strings.Repeat("c", 40), "7")
 	if !strings.Contains(stale.Stderr, "head changed") {
 		t.Fatal(stale.Stderr)
 	}
@@ -68,9 +70,8 @@ func TestIntegrationCertPrPreparesOnlyTheRequestedPublishedHead(t *testing.T) {
 	if !IsFile(filepath.Join(c.Root, "wt-cert7", "feature.txt")) {
 		t.Fatal("feature.txt missing")
 	}
-	cert := Idx(c.ReadJSON(c.DataPath("state.json")), "certs", 0)
-	if Idx(cert, "status") != "pass" {
-		t.Fatal(JSONCompact(cert))
+	if certs := readJSONFile[state.State](t, c.DataPath("state.json")).Certs; len(certs) == 0 || certs[0].Status != "pass" {
+		t.Fatal(mustJSON(t, certs))
 	}
 }
 

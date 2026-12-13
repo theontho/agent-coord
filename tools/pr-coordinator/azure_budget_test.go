@@ -60,7 +60,7 @@ func TestAzureBudgetAdvisesFromCurrentCreditWithoutNetwork(t *testing.T) {
 		a := *app
 		a.Clock = NewFakeClock(now)
 		Patch(t, &app, &a)
-		if page := dashboardPage(); !strings.Contains(page, "estimated $95.88 credit left") {
+		if page, err := dashboardMainPage(); err != nil || !strings.Contains(page, "estimated $95.88 credit left") {
 			t.Fatal("dashboard lacks the Azure estimate")
 		}
 	}()
@@ -94,7 +94,7 @@ func TestAzureBudgetFailedRefreshKeepsCacheAndDefaultIsOffline(t *testing.T) {
 	if azCalled() {
 		t.Fatal("az was called without --refresh")
 	}
-	failed := c.Try("azure-budget", "--refresh")
+	failed := c.Invoke("azure-budget", "--refresh")
 	if failed.Code != 1 {
 		t.Fatalf("%+v", failed)
 	}

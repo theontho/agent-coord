@@ -227,7 +227,7 @@ func remoteAgentsPosix(ctx context.Context, command string, args remoteAgentArgs
 	if !slugRe.MatchString(name) {
 		return 2, usagef("invalid agent name")
 	}
-	values := map[string]any{"host": hostKey, "name": name}
+	values := map[string]string{"host": hostKey, "name": name}
 	agent := P.Expand(P.Cfg.RemoteAgents.Command, values)
 	reporter := P.Expand(P.Cfg.RemoteAgents.Report, values)
 	if len(agent) == 0 || len(reporter) == 0 || host.Checkout == "" {
@@ -261,7 +261,7 @@ printf 'EXIT %s\\n' "$rc" >> "$dir/output.log"
 ` + report + ` "remote agent exited $rc; log $dir/output.log on $(hostname)" ` + ShlexJoin([]string{name, "done"}) + ` || true
 exit "$rc"
 `
-	input, err := marshal(files)
+	input, err := state.Marshal(files)
 	if err != nil {
 		return 1, err
 	}
