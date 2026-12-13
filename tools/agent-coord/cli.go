@@ -19,10 +19,13 @@ const helpText = `agent-coord - share this computer's CPU and RAM between agents
 
 QUOTA
   agent-coord check [--io] [--cores N|MIN:MAX] [--mem SIZE] [--peak SIZE] [--exclusive | --exclusive-lock NAME]
-      Exit 0 if a lease that size would start now, else 1 with the reason.
-      --json adds free cores and memory and the line's length.
+      Exit 0 if a lease that size would start now, else 1 with the reason
+      and when it would be expected to start if it joined the line now (an
+      estimate). --json adds free cores and memory, the line's length and
+      expected_start/expected_in/expected_source.
       --hosts H1,H2,local asks each machine (over ssh; local is this one)
-      and ranks them: those that could start it first, then by free cores.
+      and ranks them: those that could start it first, then the soonest
+      expected start, then by free cores.
   agent-coord run [--io] [--cores N|MIN:MAX] [--mem SIZE] [--peak SIZE] --label TEXT [--exclusive | --exclusive-lock NAME]
                   [--headroom N] [--expect D] [--max-wait D] [--priority ship]
                   [--detach --unit NAME] [--shared-tmp] [--core-dumps] [--jobserver] [--ports N] [--idle]
@@ -35,6 +38,8 @@ QUOTA
       (hard CPU rate cap, job memory limit, idle priority; allocations past the
       limit fail). CMD sees COMPUTE_LEASE_CORES=N:
       give its tools that many threads. The lease ends when CMD exits.
+      While it waits it prints the expected start (an estimate), again when
+      that moves by more than a quarter.
       CMD gets a private TMPDIR (also TMP, TEMP), removed when the lease ends
       however it ends (--shared-tmp: keep the usual temp directory), and runs
       without core dumps (--core-dumps: allow them). --notify-on-fail sends
@@ -95,7 +100,8 @@ QUOTA
       its measured use with the lease. A PID file or unit follows restarts.
   agent-coord hold --label watch:NAME --pid PID --owner-pid PID --expect D
       Register a watcher without a compute lease. D is a hard expiry.
-  agent-coord poll ID [--json]   Track a lease across process restarts.
+  agent-coord poll ID [--json]   Track a lease across process restarts; --json
+      adds a waiting request's position and expected start (an estimate).
   agent-coord release ID [--force]
       End a lease or queued request. Another agent's needs --force (they
       are told, and its locks cool as after a crash).
@@ -193,8 +199,10 @@ MESSAGES
       one was in use, NAME's inbox is told two sessions share the name.
       --pid PID ends the session when PID exits; --end ends it now.
 
-  agent-coord status [--json]              Leases, line, warnings, free capacity,
-                                           active projects and their shares.
+  agent-coord status [--json]              Leases, line (with expected starts),
+                                           warnings, free capacity, active
+                                           projects and their shares; --json adds
+                                           each lease's predicted end.
   agent-coord history [--since D] [--json] Lease events (requested, waiting,
                                            started, resized, ended, cancelled)
                                            with wait/run times and measured peaks
@@ -1129,12 +1137,28 @@ func cmdCheck(a *Args) (int, error) {
 	} else if truthy(reply["ok"]) {
 		out("ok")
 	} else {
-		out("no: %s", str(reply["reason"]))
+		out("no: %s; %s", str(reply["reason"]), expectedText(reply))
 	}
 	if truthy(reply["ok"]) {
 		return 0, nil
 	}
 	return 1, nil
+}
+
+// expectedText is a waiting request's expected start from a reply: "expected
+// start ~12m (estimate)", "expected start ? (why)", or "" from an older
+// service that sends none.
+func expectedText(reply map[string]any) string {
+	if _, ok := reply["expected_in"]; !ok {
+		return ""
+	}
+	if reply["expected_in"] == nil {
+		if note := str(reply["expected_note"]); note != "" {
+			return "expected start ? (" + note + ")"
+		}
+		return "expected start ?"
+	}
+	return "expected start " + approxDuration(fv(reply["expected_in"])) + " (estimate)"
 }
 
 func cmdHold(a *Args) error {
@@ -1413,6 +1437,9 @@ func cmdStatus(a *Args) error {
 		}
 		var detail string
 		if r.state == "waiting" {
+			if text := expectedText(x); text != "" {
+				flag += " " + text
+			}
 			detail = str(x["reason"])
 		} else if detail = str(x["overrun_reason"]); detail == "" {
 			detail = str(x["backfill_reason"])

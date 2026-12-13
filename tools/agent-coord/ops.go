@@ -438,7 +438,11 @@ func (c *Coordinator) ticket(id string) reply {
 			if position > 0 {
 				reason = fmt.Sprintf("%d request(s) ahead in line; %s", position, reason)
 			}
-			return reply{"state": "waiting", "reason": reason}
+			out := reply{"state": "waiting", "reason": reason, "position": position}
+			for k, v := range expectedFields(c.planLine(c.State.Queue[:position+1])[x], c.now()) {
+				out[k] = v
+			}
+			return out
 		}
 	}
 	return reply{"state": "gone"}
@@ -636,11 +640,11 @@ func (c *Coordinator) opCheck(req map[string]any, agent string) reply {
 		return errorReply("expect must be a positive finite duration")
 	}
 	label := getStr(req, "label", "")
-	seconds := 0.0
+	seconds, source := 0.0, "explicit"
 	if hasExpect {
 		seconds, _ = num(expect)
 	} else {
-		seconds, _ = c.estimate(agent, label)
+		seconds, source = c.estimate(agent, label)
 	}
 	scoped := strList(req["exclusive_locks"])
 	io := truthy(req["io"])
@@ -650,7 +654,8 @@ func (c *Coordinator) opCheck(req map[string]any, agent string) reply {
 	}
 	probe := &Lease{Cores: getFloat(req, "cores", 1), IO: io, Mem: int64(getFloat(req, "mem", defMem)),
 		Exclusive: truthy(req["exclusive"]), Locks: dedupe(append(strList(req["locks"]), scoped...)),
-		ExclusiveLocks: scoped, Disk: sizeMap(req["disk"]), Expect: seconds, Agent: agent, Label: label}
+		ExclusiveLocks: scoped, Disk: sizeMap(req["disk"]), Expect: seconds, ExpectSource: source,
+		Agent: agent, Label: label}
 	if truthy(req["headroom"]) {
 		probe.Headroom = getFloat(req, "headroom", 0)
 	}
@@ -694,6 +699,19 @@ func (c *Coordinator) opCheck(req map[string]any, agent string) reply {
 		out["reason"] = reason
 	} else {
 		out["cores"] = c.grantSize(probe)
+	}
+	// When it would start if it joined the line now (an estimate).
+	planned := Planned{Start: c.now(), Known: true, Source: "now"}
+	if reason != "" {
+		at := len(c.State.Queue)
+		if probe.Priority != "" {
+			at = c.priorityIndex()
+		}
+		line := append(append(append([]*Lease{}, c.State.Queue[:at]...), probe), c.State.Queue[at:]...)
+		planned = c.planLine(line[:at+1])[probe]
+	}
+	for k, v := range expectedFields(planned, c.now()) {
+		out[k] = v
 	}
 	cores, mem := c.capacity()
 	usedCores, usedMem := c.usage(nil)
@@ -835,11 +853,15 @@ func (c *Coordinator) opStatus(_ map[string]any, _ string) reply {
 	projectRows, holdingBack := c.projectRows()
 	leases := []map[string]any{}
 	for _, x := range c.State.Leases {
+		end := c.holderEnd(x, now) // before toMap: it may take a correction step
 		m := toMap(x)
 		m["project"] = c.project(x)
 		if x.Slice != "" {
 			m["slice_weight"] = sliceWeight(c.weight(c.project(x)))
 		}
+		run, source := c.holderPrediction(x)
+		m["predicted_run"], m["prediction_source"] = round(run, 1), source
+		m["predicted_end"], m["corrections"] = round(end, 1), x.Corrections
 		if names := holdingBack[x.ID]; len(names) > 0 {
 			m["holding_back"] = names
 		}
@@ -854,10 +876,14 @@ func (c *Coordinator) opStatus(_ map[string]any, _ string) reply {
 		leases = append(leases, measured(x, m))
 	}
 	queue := []map[string]any{}
+	plan := c.planLine(c.State.Queue)
 	for _, x := range c.State.Queue {
 		m := toMap(x)
 		m["project"] = c.project(x)
 		m["reason"] = c.queueReason(x)
+		for k, v := range expectedFields(plan[x], now) {
+			m[k] = v
+		}
 		queue = append(queue, m)
 	}
 	mounts := map[string]bool{}

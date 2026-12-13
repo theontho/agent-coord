@@ -32,6 +32,10 @@ type ElasticConfig struct {
 	// agent CLIs in agents.slice have 100.
 	LeaseCPUWeight float64
 
+	// Scheduling (schedule.go). BackfillShortestFirst (0 or 1): try backfill
+	// candidates shortest predicted run first (SJBF) instead of in line order.
+	BackfillShortestFirst float64
+
 	Projects map[string]float64 // [projects.NAME] weight
 	Ports    PortConfig         // [ports] (ports.go); zero: the defaults
 
@@ -61,6 +65,9 @@ type configSetting struct {
 	field     func(*ElasticConfig) *float64
 }
 
+// booleanSettings also take true and false (as 1 and 0).
+var booleanSettings = map[string]bool{"backfill_shortest_first": true}
+
 var configSettings = map[string]configSetting{
 	"default_weight":  {0, 1000, true, func(c *ElasticConfig) *float64 { return &c.DefaultWeight }},
 	"resize_interval": {0, 3600, false, func(c *ElasticConfig) *float64 { return &c.ResizeInterval }},
@@ -70,6 +77,17 @@ var configSettings = map[string]configSetting{
 	"grow_demand":     {0, 1, true, func(c *ElasticConfig) *float64 { return &c.GrowDemand }},
 	"grow_margin":     {0, 64, false, func(c *ElasticConfig) *float64 { return &c.GrowMargin }},
 	"lock_delay":      {0, MaxLockDelay, false, func(c *ElasticConfig) *float64 { return &c.LockDelay }},
+}
+
+// scheduleSettings are the line's settings (schedule.go), read like the others.
+var scheduleSettings = map[string]configSetting{
+	"backfill_shortest_first": {0, 1, false, func(c *ElasticConfig) *float64 { return &c.BackfillShortestFirst }},
+}
+
+func init() {
+	for key, setting := range scheduleSettings {
+		configSettings[key] = setting
+	}
 }
 
 func configNumber(v any, s configSetting) (float64, bool) {
@@ -122,6 +140,9 @@ func loadConfig(path string) *ElasticConfig {
 		if !known {
 			config.Errors = append(config.Errors, fmt.Sprintf("%s: unknown setting %s", path, key))
 			continue
+		}
+		if b, isBool := value.(bool); isBool && booleanSettings[key] {
+			value = map[bool]float64{true: 1, false: 0}[b]
 		}
 		number, ok := configNumber(value, setting)
 		if !ok {

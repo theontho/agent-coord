@@ -256,6 +256,10 @@ func (c *Coordinator) runs(agent, label string) []float64 {
 	return c.samples[anyKey(label)]
 }
 
+// estimate is a candidate's run time when it gives no --expect, and its
+// source: the 90th percentile of the label's last RunsKept successful runs,
+// else DefaultExpect. Underestimating a candidate is what delays the head,
+// so candidates stay conservative; holders use holderPrediction.
 func (c *Coordinator) estimate(agent, label string) (float64, string) {
 	runs := append([]float64{}, c.runs(agent, label)...)
 	if len(runs) == 0 {
@@ -263,6 +267,16 @@ func (c *Coordinator) estimate(agent, label string) (float64, string) {
 	}
 	sort.Float64s(runs)
 	return runs[int(math.Ceil(.9*float64(len(runs))))-1], "history"
+}
+
+// recentMean is the mean of the newest PredictRuns of runs (oldest first).
+func recentMean(runs []float64) float64 {
+	last := lastN(runs, PredictRuns)
+	sum := 0.0
+	for _, r := range last {
+		sum += r
+	}
+	return sum / float64(len(last))
 }
 
 func (c *Coordinator) leaseEnd(x *Lease) float64 {
@@ -280,36 +294,82 @@ func granted(x *Lease, def float64) float64 {
 	return def
 }
 
-func (c *Coordinator) holderExpect(x *Lease) float64 {
+// holderPrediction is how long a running lease is predicted to run from its
+// grant, before overrun corrections, and where that comes from:
+//
+//   - "explicit": its --expect, at face value;
+//   - "history": the mean of its label's last PredictRuns successful runs,
+//     this agent's, else any agent's (Tsafrir, Etsion and Feitelson: recent
+//     runs predict better than the whole history);
+//   - "all-labels": the median of every label's kept runs;
+//   - "default": DefaultExpect.
+func (c *Coordinator) holderPrediction(x *Lease) (float64, string) {
 	if x.ExpectSource == "explicit" {
 		if x.Expect == 0 {
-			return DefaultExpect
+			return DefaultExpect, "explicit"
 		}
-		return x.Expect
+		return x.Expect, "explicit"
 	}
-	runs := append([]float64{}, c.runs(x.Agent, x.Label)...)
-	if len(runs) == 0 {
-		// Label-independent fallback, counting each successful run once.
-		for key, samples := range c.samples {
-			if key.Any {
-				runs = append(runs, samples...)
-			}
+	if runs := c.runs(x.Agent, x.Label); len(runs) > 0 {
+		return recentMean(runs), "history"
+	}
+	// Label-independent fallback, counting each successful run once.
+	runs := []float64{}
+	for key, samples := range c.samples {
+		if key.Any {
+			runs = append(runs, samples...)
 		}
 	}
 	if len(runs) == 0 {
-		return DefaultExpect
+		return DefaultExpect, "default"
 	}
 	sort.Float64s(runs)
 	n := len(runs)
-	return (runs[(n-1)/2] + runs[n/2]) / 2
+	return (runs[(n-1)/2] + runs[n/2]) / 2, "all-labels"
 }
 
+func (c *Coordinator) holderExpect(x *Lease) float64 {
+	expect, _ := c.holderPrediction(x)
+	return expect
+}
+
+// correctionStep is what the i-th overrun correction (from 1) adds to a
+// holder's predicted end: 1 min, then 15 x 2^(i-2) min (15, 30, 60, 120 ...).
+func correctionStep(i int) float64 {
+	if i <= 1 {
+		return 60
+	}
+	return 15 * 60 * math.Pow(2, float64(i-2))
+}
+
+// corrected is the total added by the first n corrections.
+func corrected(n int) float64 {
+	sum := 0.0
+	for i := 1; i <= n; i++ {
+		sum += correctionStep(i)
+	}
+	return sum
+}
+
+// holderEnd is when x is projected to end. A holder that outlives its
+// prediction has it raised in steps (correctionStep) rather than being
+// treated as always about to end; the steps taken are kept on the lease
+// (Corrections), only ever rise while it runs, and go with it when it ends.
+// The next run's prediction learns from this one's real run time instead.
 func (c *Coordinator) holderEnd(x *Lease, now float64) float64 {
 	end := granted(x, now) + c.holderExpect(x)
-	if end > now {
-		return end
+	for end+corrected(x.Corrections) <= now && x.Corrections < maxCorrections {
+		x.Corrections++
 	}
-	return now + ProjectionGrace
+	return end + corrected(x.Corrections)
+}
+
+// maxCorrections bounds the steps (they double, so this is never reached).
+const maxCorrections = 64
+
+// overdue says whether x has outlived its prediction (before corrections).
+func (c *Coordinator) overdue(x *Lease, now float64) bool {
+	return granted(x, now)+c.holderExpect(x) <= now
 }
 
 // projectedFit uses admission's measured CPU, full memory claims, and
@@ -488,7 +548,7 @@ func (c *Coordinator) easy(req, head *Lease) (bool, string) {
 	// every single departure that would let the head start, even when the
 	// pinned projection grouped several holders.
 	for _, holder := range c.State.Leases {
-		if granted(holder, now)+c.holderExpect(holder) <= now &&
+		if c.overdue(holder, now) &&
 			c.projectedFit(head, []*Lease{holder}, nil) &&
 			!c.projectedFit(head, []*Lease{holder}, req) {
 			return false, fmt.Sprintf("backfill held: would delay %s after an overdue holder ends", head.ID)
@@ -517,7 +577,13 @@ func (c *Coordinator) backfill(head *Lease) bool {
 			started = true
 		}
 	}
-	for _, req := range append([]*Lease{}, c.State.Queue[1:]...) {
+	candidates := append([]*Lease{}, c.State.Queue[1:]...)
+	if c.config.BackfillShortestFirst != 0 {
+		// SJBF: shorter predicted runs first; each still has to pass the
+		// same rules, so the head is protected as before.
+		sort.SliceStable(candidates, func(i, j int) bool { return expectOf(candidates[i]) < expectOf(candidates[j]) })
+	}
+	for _, req := range candidates {
 		req.BackfillReason, req.BackfillHead = "", ""
 		kind, reason := c.why(req)
 		// A backfilled request starts at its MIN: shrink others only for that.

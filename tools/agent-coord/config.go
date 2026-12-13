@@ -148,8 +148,9 @@ var (
 	IODefaultMem = 512 * MiB
 	// Estimate until this agent/label has completed a run.
 	DefaultExpect      = 30 * 60.0
-	ProjectionGrace    = 60.0
 	BackfillPassWindow = 10 * 60.0
+	// Expected starts (plan.go) are planned this far ahead at most.
+	PlanWindow = 24 * 3600.0
 	// Preserve the original ordering behind a skipped stuck request.
 	BackfillCores = 1.0
 	BackfillMem   = GiB
@@ -222,6 +223,7 @@ var (
 	PeakWindow          = 4.0  // peak cores are the largest use over windows at least this long
 	GPUSample           = 30.0 // GPU use of leases holding the gpu lock is sampled this often
 	RunsKept            = 20   // successful run times kept per agent/label for estimates
+	PredictRuns         = 2    // a holder's prediction is the mean of its label's newest runs (schedule.go)
 	JobsKeepMonthsFloor = 1
 	// Alerts (alerts.go), recorded only: history, status and the affected
 	// agent's inbox. Requests waiting while under AlertIdleBusy of the cores

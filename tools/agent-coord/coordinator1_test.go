@@ -736,7 +736,7 @@ func TestReviewAuthoritativeStaleAvailableSample(t *testing.T) {
 	assertStrings(t, states(replies), []string{"granted", "waiting", "waiting", "waiting"})
 }
 
-func TestReviewHolderMedianAndCandidatePercentileAreDistinct(t *testing.T) {
+func TestHolderLastTwoMeanAndCandidatePercentileAreDistinct(t *testing.T) {
 	f := newFixture(t)
 	x := &Lease{ID: "old", Agent: "a", Label: "a job", Cores: 1, Mem: GiB}
 	for run := 10; run < 210; run += 10 {
@@ -746,12 +746,15 @@ func TestReviewHolderMedianAndCandidatePercentileAreDistinct(t *testing.T) {
 	est, source := f.c.estimate("a", "a job")
 	assertEq(t, est, 180.0)
 	assertEq(t, source, "history")
+	// Holders: the mean of the last two runs (190, 200).
 	y := *x
 	y.Granted, y.Expect = ptr(100000.0), 180
-	assertEq(t, f.c.holderEnd(&y, f.c.now()), 100105.0)
+	assertEq(t, f.c.holderEnd(&y, f.c.now()), 100195.0)
+	// Past it: corrected by +1 min, then +15 min (not now + 60 s).
 	z := *x
 	z.Granted = ptr(99000.0)
-	assertEq(t, f.c.holderEnd(&z, f.c.now()), 100060.0)
+	assertEq(t, f.c.holderEnd(&z, f.c.now()), 99000.0+195+60+900)
+	assertEq(t, z.Corrections, 2)
 }
 
 func TestReviewHeldRunNeverTeachesAnEstimate(t *testing.T) {

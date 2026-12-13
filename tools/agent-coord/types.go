@@ -59,6 +59,7 @@ type Lease struct {
 	HeadSince       *float64           `json:"head_since,omitempty"`
 	ProjectedStart  *float64           `json:"projected_start,omitempty"`
 	ProjectedEnding []string           `json:"projected_ending,omitempty"`
+	Corrections     int                `json:"corrections,omitempty"` // a holder's overrun corrections so far (holderEnd)
 	Nudged          bool               `json:"nudged,omitempty"`
 	StuckTold       bool               `json:"stuck_told,omitempty"`
 	SizeTold        bool               `json:"size_told,omitempty"`  // told it would start at its label's peak
