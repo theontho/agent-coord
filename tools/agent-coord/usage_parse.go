@@ -1277,7 +1277,11 @@ func parseCopilotLine(line []byte, ctx *ParseCtx, prices *PriceTable, out *Parse
 	}
 }
 
-const agyMaxLastIDs = 64
+const (
+	agyMaxLastIDs     = 64
+	agyNoStepLinesKey = "agy:nostep_lines"
+	agyNoStepSkipKey  = "agy:nostep_skip"
+)
 
 func parseAgyLine(line []byte, ctx *ParseCtx, prices *PriceTable, out *ParseOut) {
 	// Older agy transcripts (pre-Nov 2026) omitted "model" on PLANNER_RESPONSE
@@ -1375,6 +1379,18 @@ func parseAgyLine(line []byte, ctx *ParseCtx, prices *PriceTable, out *ParseOut)
 		us.Cost = &c
 	}
 	if !hasStep {
+		if ctx.SubSeq == nil {
+			ctx.SubSeq = map[string]int64{}
+		}
+		ctx.SubSeq[agyNoStepLinesKey]++
+		if skip := ctx.SubSeq[agyNoStepSkipKey]; skip > 0 {
+			if skip == 1 {
+				delete(ctx.SubSeq, agyNoStepSkipKey)
+			} else {
+				ctx.SubSeq[agyNoStepSkipKey] = skip - 1
+			}
+			return
+		}
 		key := fmt.Sprintf("agy:%d:%s:%d:%d:%d:%d", ts, modelStr, us.Input, us.Output, us.CacheRead, us.Reasoning)
 		if contains(ctx.LastIDs, key) {
 			return

@@ -351,11 +351,16 @@ func (u *UsageTracker) transferAgyConversationLocked(newPath string) {
 		return
 	}
 	// Reset Offset/Size/MtimeNS to 0 so newPath is scanned from byte 0 while
-	// preserving Ctx.Seq (step_index) and Ctx.LastIDs so previously counted
-	// steps are skipped and only newer steps are added.
+	// preserving Ctx.Seq (step_index), Ctx.LastIDs, and any step-less replay
+	// cursor so previously counted steps are skipped and only newer steps are added.
+	transferred := cloneParseCtx(oldTF.Ctx)
+	if totalNoStep := transferred.SubSeq[agyNoStepLinesKey] + transferred.SubSeq[agyNoStepSkipKey]; totalNoStep > 0 {
+		transferred.SubSeq[agyNoStepSkipKey] = totalNoStep
+		delete(transferred.SubSeq, agyNoStepLinesKey)
+	}
 	u.state.Files[newPath] = &TrackedFile{
 		Kind: "agy",
-		Ctx:  cloneParseCtx(oldTF.Ctx),
+		Ctx:  transferred,
 	}
 	delete(u.state.Files, oldPath)
 	u.dirty = true
