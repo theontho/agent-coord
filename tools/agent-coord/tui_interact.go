@@ -530,6 +530,8 @@ func tuiRedactSnapshot(snap tuiSnapshot, level int, usageBy string) (tuiSnapshot
 			if len(s.CoordJobs) > 0 {
 				jobs := make([]LinkedCoordJob, len(s.CoordJobs))
 				for j, jb := range s.CoordJobs {
+					jb.Agent = r.agentName(jb.Agent)
+					jb.Repo = r.repo(jb.Repo)
 					jb.Label = r.alias("job", jb.Label)
 					if level >= 2 && jb.ID != "" {
 						jb.ID = strings.ToUpper(r.alias("j", jb.ID))

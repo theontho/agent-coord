@@ -529,3 +529,168 @@ func TestRenderFullScreenSessionView_LoadingAndPrivacyRedaction(t *testing.T) {
 		}
 	}
 }
+
+func TestTuiSessionView_InteractiveFlowMouseAndJobBreadcrumb(t *testing.T) {
+	origQuery := jobViewHistoryQueryFn
+	defer func() { jobViewHistoryQueryFn = origQuery }()
+
+	baseTS := time.Date(2026, 12, 14, 14, 0, 0, 0, time.UTC).Unix()
+	tr := makeTestUsageTrackerWithBuckets(t, baseTS, "claude", "secret-monorepo")
+	sess := makeRichTestSession(baseTS, 12, 4)
+
+	jobViewHistoryQueryFn = func(ctx context.Context, socketPath string, start, end int64, step uint32, metrics []string) (*BedsideHistory, error) {
+		return &BedsideHistory{
+			Start: start, Step: 300, NB: 4, Tier: "1m",
+			Series: []BedsideHistorySeries{
+				{Name: "cpu", Buckets: []BedsideHistoryBucket{
+					{Valid: true, Avg: 35}, {Valid: true, Avg: 65}, {Valid: true, Avg: 80}, {Valid: true, Avg: 45},
+				}},
+				{Name: "mem.used", Buckets: []BedsideHistoryBucket{
+					{Valid: true, Avg: 10240}, {Valid: true, Avg: 16384}, {Valid: true, Avg: 20480}, {Valid: true, Avg: 14336},
+				}},
+				{Name: "p.wall", Buckets: []BedsideHistoryBucket{
+					{Valid: true, Avg: 25}, {Valid: true, Avg: 42}, {Valid: true, Avg: 55}, {Valid: true, Avg: 31},
+				}},
+			},
+		}, nil
+	}
+
+	m := sampleTuiModel(baseTS + 4*3600)
+	m.snap.host = "MacBookPro.localdomain"
+	m.snap.linked.Sessions = []LinkedSession{sess}
+	m.snap.recentJobs = []TuiJobSummary{
+		{
+			ID: "L901", Label: "cargo test --secret-suite-1", Agent: "secret-worker-wt", Repo: "secret-monorepo",
+			State: "OOM", StartTS: baseTS + 1200, EndTS: baseTS + 1800, WallSec: 600,
+			ResCores: 6.0, ResMemBytes: 5 * GiB, CoresAvg: 5.2, CoresMax: 6.0, MemPeakBytes: 5 * GiB,
+			EnergyTotalWh: 1.88, CostUSD: 0.0019, Currency: "$",
+		},
+	}
+
+	// Switch to 3:Sessions; 'i' toggles quick drawer; Enter opens Full-Screen Session View.
+	m.handleKey(tuiKeyEvent{kind: keyChar, ch: '3'})
+	assertEq(t, m.tab, tuiTabSessions)
+	m.handleKey(tuiKeyEvent{kind: keyChar, ch: 'i'})
+	assertEq(t, m.detailOpen[tuiTabSessions], true)
+	if f := stripANSI(m.renderFrame(132, 32, false)); !strings.Contains(f, "Enter:deep-dive") {
+		t.Fatalf("Sessions footer/drawer should hint Enter:deep-dive:\n%s", f)
+	}
+
+	m.handleKey(tuiKeyEvent{kind: keyEnter})
+	if !m.sessionViewOpen || !m.sessionViewNeedsFetch {
+		t.Fatalf("expected sessionViewOpen & needsFetch, got open=%v needs=%v", m.sessionViewOpen, m.sessionViewNeedsFetch)
+	}
+	loadFrame := stripANSI(m.renderFrame(132, 32, false))
+	if !strings.Contains(loadFrame, "Loading session telemetry...") {
+		t.Fatalf("expected immediate loading state:\n%s", loadFrame)
+	}
+
+	// Simulate async completion of BuildSessionTimeSeries.
+	ser := BuildSessionTimeSeries(context.Background(), tr, sess, 132, 10.0, 32*GiB)
+	m.sessionViewSeries = &ser
+	m.sessionViewNeedsFetch = false
+
+	// Render loaded frame and check geometry.
+	loadedFrame := m.renderFrame(132, 34, true)
+	loadedLines := strings.Split(loadedFrame, "\n")
+	if len(loadedLines) != 34 {
+		t.Fatalf("expected 34 lines, got %d", len(loadedLines))
+	}
+	for i, ln := range loadedLines {
+		if vw := tuiVisibleWidth(ln); vw != 132 {
+			t.Fatalf("loaded session view line %d width %d != 132", i, vw)
+		}
+	}
+
+	// Mouse hover over Braille graph scrubs crosshair without pinning; click pins.
+	gRow := m.sessionViewTopRow + m.sessionViewLayout.GraphTopRow
+	m.handleKey(tuiKeyEvent{kind: keyMouse, mouseBtn: 35, mouseCol: 40, mouseRow: gRow})
+	assertEq(t, m.sessionViewState.ScrubCol, 39)
+	assertEq(t, m.sessionViewState.ScrubPinned, false)
+	m.handleKey(tuiKeyEvent{kind: keyMouse, mouseBtn: 0, mouseCol: 40, mouseRow: gRow})
+	assertEq(t, m.sessionViewState.ScrubPinned, true)
+	// First Esc clears pinned scrub crosshair while staying in Session View.
+	m.handleKey(tuiKeyEvent{kind: keyEsc})
+	assertEq(t, m.sessionViewOpen, true)
+	assertEq(t, m.sessionViewState.ScrubCol, -1)
+
+	// Toggle Spend ($/h) with 'c', expand host with 'g', step scrub with ']'.
+	m.handleKey(tuiKeyEvent{kind: keyChar, ch: 'c'})
+	assertEq(t, m.sessionViewState.Metric, "spend")
+	m.handleKey(tuiKeyEvent{kind: keyChar, ch: 'g'})
+	assertEq(t, m.sessionViewState.HostExpanded, true)
+	m.handleKey(tuiKeyEvent{kind: keyChar, ch: ']'})
+	if m.sessionViewState.ScrubCol < 0 || !m.sessionViewState.ScrubPinned {
+		t.Fatalf("expected ']' to activate pinned scrub, got %+v", m.sessionViewState)
+	}
+	m.handleKey(tuiKeyEvent{kind: keyEsc}) // clear scrub
+
+	// Enter on selected subagent (item 0) toggles inline inspector card.
+	m.handleKey(tuiKeyEvent{kind: keyEnter})
+	assertEq(t, m.sessionViewState.ExpandedSubID, "secret-sub-001-abcdef")
+	expFrame := stripANSI(m.renderFrame(132, 34, false))
+	if !strings.Contains(expFrame, "Subagent: secret-sub-001-abcdef") {
+		t.Fatalf("expected expanded subagent inspector card:\n%s", expFrame)
+	}
+	// Second Enter collapses the card.
+	m.handleKey(tuiKeyEvent{kind: keyEnter})
+	assertEq(t, m.sessionViewState.ExpandedSubID, "")
+
+	// Cycle filter with 'f': all -> subagents -> jobs, sort with 's': cost -> tokens -> recent.
+	m.handleKey(tuiKeyEvent{kind: keyChar, ch: 'f'})
+	assertEq(t, m.sessionViewState.FilterMode, "subagents")
+	m.handleKey(tuiKeyEvent{kind: keyChar, ch: 'f'})
+	assertEq(t, m.sessionViewState.FilterMode, "jobs")
+	m.handleKey(tuiKeyEvent{kind: keyChar, ch: 's'})
+	assertEq(t, m.sessionViewState.SortMode, "tokens")
+	m.renderFrame(132, 34, false)
+
+	// Select job L901 (move cursor to it) and press Enter -> jumps into RenderFullScreenJobView!
+	items := m.sessionViewTreeItems()
+	l901Idx := -1
+	for i, it := range items {
+		if it.ID == "L901" {
+			l901Idx = i
+			break
+		}
+	}
+	if l901Idx < 0 {
+		t.Fatalf("expected L901 in jobs filter, got %+v", items)
+	}
+	m.sessionViewState.Cursor = l901Idx
+	m.handleKey(tuiKeyEvent{kind: keyEnter})
+	if !m.jobViewOpen || !m.returnToSessionView || m.jobViewJob.ID != "L901" {
+		t.Fatalf("expected Enter on L901 to open Job View with returnToSessionView, got jobOpen=%v ret=%v id=%q",
+			m.jobViewOpen, m.returnToSessionView, m.jobViewJob.ID)
+	}
+	// Verify breadcrumb footer says "Esc back to session" and privacy=2 redacts cleanly.
+	m.privacy = 2
+	jobFrame := stripANSI(m.renderFrame(120, 30, false))
+	if !strings.Contains(jobFrame, "Esc back to session") {
+		t.Fatalf("expected breadcrumb footer 'Esc back to session':\n%s", jobFrame)
+	}
+	for _, leak := range []string{"MacBookPro.localdomain", "secret-monorepo", "L901", "cargo test --secret-suite-1"} {
+		if strings.Contains(jobFrame, leak) {
+			t.Fatalf("drilled job view privacy=2 leaked %q:\n%s", leak, jobFrame)
+		}
+	}
+	m.privacy = 0
+
+	// First Esc pops cleanly back to Session View (preserving filter/sort/series!).
+	m.handleKey(tuiKeyEvent{kind: keyEsc})
+	if m.jobViewOpen || m.returnToSessionView || !m.sessionViewOpen {
+		t.Fatalf("first Esc from drilled Job View should return to Session View, got jobOpen=%v ret=%v sessOpen=%v",
+			m.jobViewOpen, m.returnToSessionView, m.sessionViewOpen)
+	}
+	assertEq(t, m.sessionViewState.FilterMode, "jobs")
+	assertEq(t, m.sessionViewState.SortMode, "tokens")
+	if m.sessionViewSeries == nil {
+		t.Fatal("returning from Job View should preserve loaded sessionViewSeries")
+	}
+
+	// Second Esc returns cleanly from Session View to 3:Sessions!
+	m.handleKey(tuiKeyEvent{kind: keyEsc})
+	if m.sessionViewOpen || m.tab != tuiTabSessions {
+		t.Fatalf("second Esc should return to 3:Sessions, got sessOpen=%v tab=%v", m.sessionViewOpen, m.tab)
+	}
+}

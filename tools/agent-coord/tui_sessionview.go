@@ -1537,21 +1537,35 @@ func sessionViewPrimaryHostSpec(series *TuiSessionSeries, compact bool) (vals []
 	var summary []string
 	if len(series.HostCPUCores) > 0 {
 		if series.HostCPUIsPct {
-			summary = append(summary, fmt.Sprintf("cpu %.0f%%", series.HostCPUMax))
+			summary = append(summary, fmt.Sprintf("%.0f%%", series.HostCPUMax))
+		} else if compact {
+			summary = append(summary, fmt.Sprintf("%.1fc", series.HostCPUMax))
 		} else {
 			summary = append(summary, fmt.Sprintf("cpu %.1fc", series.HostCPUMax))
 		}
 	}
 	if len(series.HostMemBytes) > 0 {
-		summary = append(summary, "mem "+jobViewFmtBytesFloat(series.HostMemMaxBytes))
+		if compact {
+			summary = append(summary, jobViewFmtBytesFloat(series.HostMemMaxBytes))
+		} else {
+			summary = append(summary, "mem "+jobViewFmtBytesFloat(series.HostMemMaxBytes))
+		}
 	}
 	if len(series.HostPowerW) > 0 {
-		summary = append(summary, fmt.Sprintf("%.1fW", series.HostPowerMaxW))
+		if compact {
+			summary = append(summary, fmt.Sprintf("%.0fW", series.HostPowerMaxW))
+		} else {
+			summary = append(summary, fmt.Sprintf("%.1fW", series.HostPowerMaxW))
+		}
 	}
 	if !compact {
 		summary = append(summary, "g:expand")
 	}
-	right = strings.Join(summary, " · ")
+	sep := " · "
+	if compact {
+		sep = " "
+	}
+	right = strings.Join(summary, sep)
 
 	if len(series.HostCPUCores) > 0 {
 		vals = series.HostCPUCores
@@ -1722,6 +1736,8 @@ func sessionViewFormatInspectLine(pt TuiSessionInspectPoint, pinned bool, privac
 		var cStr string
 		if pt.HostCPUIsPct {
 			cStr = fmt.Sprintf("cpu %.0f%%", pt.HostCPU)
+		} else if compact {
+			cStr = fmt.Sprintf("%.1fc", pt.HostCPU)
 		} else {
 			cStr = fmt.Sprintf("cpu %.1fc", pt.HostCPU)
 		}
@@ -1744,7 +1760,10 @@ func sessionViewFormatInspectLine(pt TuiSessionInspectPoint, pinned bool, privac
 		segs = append(segs, pStr)
 	}
 	if pt.ActiveJob != nil {
-		jStr := "job " + firstNonEmpty(pt.ActiveJob.Job.ID, "job")
+		jStr := firstNonEmpty(pt.ActiveJob.Job.ID, "job")
+		if !compact {
+			jStr = "job " + jStr
+		}
 		if pt.ActiveJob.State != "DONE" {
 			jStr += " " + pt.ActiveJob.State
 		}
@@ -1763,6 +1782,9 @@ func sessionViewFormatInspectLine(pt TuiSessionInspectPoint, pinned bool, privac
 		pinHint = pal.dim + "  (Esc:clear)" + pal.reset
 	}
 	sep := pal.dim + " · " + pal.reset
+	if compact {
+		sep = pal.dim + " " + pal.reset
+	}
 	return pal.accent + "◆ " + clock + pal.reset + sep + strings.Join(segs, sep) + pinHint
 }
 
@@ -1952,7 +1974,7 @@ func sessionViewFormatTreeRow(it TuiSessionTreeItem, sel bool, expanded bool, ma
 	compact := innerW < 74
 	durStr := "-"
 	if it.DurSec > 0 {
-		durStr = jobViewFmtDuration(it.DurSec)
+		durStr = sessionViewFmtShortDur(it.DurSec)
 	}
 
 	if compact {
@@ -2215,6 +2237,23 @@ func sessionViewFmtTokenRate(tpm float64) string {
 	}
 }
 
+func sessionViewFmtShortDur(sec float64) string {
+	if sec <= 0 || math.IsNaN(sec) || math.IsInf(sec, 0) {
+		return "0s"
+	}
+	total := int64(math.Round(sec))
+	if total < 60 {
+		return fmt.Sprintf("%ds", total)
+	}
+	if total < 3600 {
+		return fmt.Sprintf("%dm%02ds", total/60, total%60)
+	}
+	if total < 100*3600 {
+		return fmt.Sprintf("%dh%02dm", total/3600, (total%3600)/60)
+	}
+	return fmt.Sprintf("%dd%02dh", total/86400, (total%86400)/3600)
+}
+
 func sessionViewFmtTokenAxis(top float64) string {
 	v := sessionFiniteNonNeg(top)
 	switch {
@@ -2227,4 +2266,208 @@ func sessionViewFmtTokenAxis(top float64) string {
 	default:
 		return jobViewFmtAxisNum(v)
 	}
+}
+
+// ---------------------------------------------------------------- tuiModel Session View wiring
+
+func (m *tuiModel) sessionViewTreeItems() []TuiSessionTreeItem {
+	return BuildSessionTreeItems(m.sessionViewSession, m.sessionViewState.FilterMode, m.sessionViewState.SortMode)
+}
+
+func (m *tuiModel) moveSessionTreeCursor(delta int) {
+	items := m.sessionViewTreeItems()
+	if len(items) == 0 {
+		m.sessionViewState.Cursor = 0
+		m.sessionViewState.Scroll = 0
+		return
+	}
+	c := m.sessionViewState.Cursor + delta
+	if c < 0 {
+		c = 0
+	}
+	if c >= len(items) {
+		c = len(items) - 1
+	}
+	m.sessionViewState.Cursor = c
+}
+
+func (m *tuiModel) activateSessionTreeItem() {
+	items := m.sessionViewTreeItems()
+	if len(items) == 0 {
+		return
+	}
+	idx := jobViewClampInt(m.sessionViewState.Cursor, 0, len(items)-1)
+	it := items[idx]
+	switch it.Kind {
+	case sessionTreeKindSubagent:
+		if m.sessionViewState.ExpandedSubID == it.ID {
+			m.sessionViewState.ExpandedSubID = ""
+		} else {
+			m.sessionViewState.ExpandedSubID = it.ID
+		}
+		m.notice = ""
+	case sessionTreeKindJob:
+		if it.CoordJob != nil {
+			m.jobViewOpen = true
+			m.returnToSessionView = true
+			m.jobViewJob = JobSummaryFromLinkedCoordJob(*it.CoordJob, m.snap.recentJobs)
+			m.jobViewSeries = nil
+			m.jobViewNeedsFetch = true
+			m.notice = ""
+		}
+	}
+}
+
+func (m *tuiModel) handleSessionViewKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQuota bool) {
+	plotW := m.sessionViewLayout.GraphWidth
+	if plotW <= 0 {
+		plotW = max(40, m.layout.lastWidth)
+	}
+	switch ev.kind {
+	case keyEsc:
+		if m.sessionViewState.ScrubPinned || m.sessionViewState.ScrubCol >= 0 {
+			m.sessionViewState.ScrubPinned = false
+			m.sessionViewState.ScrubCol = -1
+			m.notice = ""
+			return false, false, false
+		}
+		m.sessionViewOpen = false
+		m.sessionViewSeries = nil
+		m.sessionViewNeedsFetch = false
+		m.notice = ""
+		return false, false, false
+	case keyMouse:
+		if ev.mouseRelease {
+			return false, false, false
+		}
+		gTop := m.sessionViewTopRow + m.sessionViewLayout.GraphTopRow
+		gBot := m.sessionViewTopRow + m.sessionViewLayout.GraphBotRow
+		inGraph := m.sessionViewSeries != nil && m.sessionViewSeries.Loaded &&
+			m.sessionViewLayout.GraphTopRow >= 0 &&
+			ev.mouseRow >= gTop && ev.mouseRow <= gBot &&
+			ev.mouseCol >= 1 && ev.mouseCol <= m.sessionViewLayout.GraphWidth
+		if ev.mouseBtn&32 != 0 {
+			if !m.sessionViewState.ScrubPinned {
+				if inGraph {
+					m.sessionViewState.ScrubCol = ev.mouseCol - 1
+				} else if m.sessionViewState.ScrubCol >= 0 {
+					m.sessionViewState.ScrubCol = -1
+				}
+			}
+			return false, false, false
+		}
+		switch ev.mouseBtn {
+		case 64:
+			m.moveSessionTreeCursor(-1)
+		case 65:
+			m.moveSessionTreeCursor(1)
+		case 2:
+			return m.handleSessionViewKey(tuiKeyEvent{kind: keyEsc})
+		case 0:
+			if m.layout.lastHeight > 0 && ev.mouseRow == m.layout.lastHeight {
+				m.sessionViewOpen = false
+				m.sessionViewSeries = nil
+				m.sessionViewNeedsFetch = false
+				m.notice = ""
+				return false, false, false
+			}
+			if inGraph {
+				col := ev.mouseCol - 1
+				if m.sessionViewState.ScrubPinned && m.sessionViewState.ScrubCol == col {
+					m.sessionViewState.ScrubPinned = false
+					m.sessionViewState.ScrubCol = -1
+				} else {
+					m.sessionViewState.ScrubPinned = true
+					m.sessionViewState.ScrubCol = col
+				}
+				return false, false, false
+			}
+			if m.sessionViewLayout.TreeStartRow >= 0 {
+				relRow := ev.mouseRow - (m.sessionViewTopRow + m.sessionViewLayout.TreeStartRow)
+				if relRow >= 0 && relRow < len(m.sessionViewLayout.TreeRowMap) {
+					if itemIdx := m.sessionViewLayout.TreeRowMap[relRow]; itemIdx >= 0 {
+						if itemIdx == m.sessionViewState.Cursor {
+							m.activateSessionTreeItem()
+						} else {
+							m.sessionViewState.Cursor = itemIdx
+						}
+					}
+				}
+			}
+		}
+		return false, false, false
+	case keyUp:
+		m.moveSessionTreeCursor(-1)
+	case keyDown:
+		m.moveSessionTreeCursor(1)
+	case keyPgUp, keyCtrlU:
+		m.moveSessionTreeCursor(-10)
+	case keyPgDn, keyCtrlD:
+		m.moveSessionTreeCursor(10)
+	case keyHome:
+		m.sessionViewState.Cursor = 0
+		m.sessionViewState.Scroll = 0
+	case keyEnd:
+		m.moveSessionTreeCursor(100000)
+	case keyEnter:
+		m.activateSessionTreeItem()
+	case keyChar:
+		switch ev.ch {
+		case 'q', 'Q':
+			m.quit = true
+		case 'j':
+			m.moveSessionTreeCursor(1)
+		case 'k':
+			m.moveSessionTreeCursor(-1)
+		case 'J':
+			m.moveSessionTreeCursor(5)
+		case 'K':
+			m.moveSessionTreeCursor(-5)
+		case 'G':
+			m.moveSessionTreeCursor(100000)
+		case ' ':
+			m.activateSessionTreeItem()
+		case 'c':
+			if m.sessionViewState.Metric == "spend" {
+				m.sessionViewState.Metric = "tokens"
+				m.notice = "session graph: tokens/min"
+			} else {
+				m.sessionViewState.Metric = "spend"
+				m.notice = "session graph: spend ($/h)"
+			}
+		case 'g':
+			if m.sessionViewSeries != nil && m.sessionViewSeries.HasHostTelemetry {
+				m.sessionViewState.HostExpanded = !m.sessionViewState.HostExpanded
+				if m.sessionViewState.HostExpanded {
+					m.notice = "host telemetry: expanded"
+				} else {
+					m.notice = "host telemetry: compact"
+				}
+			} else {
+				m.notice = "host telemetry unavailable (bedside offline)"
+			}
+		case 'f':
+			m.sessionViewState.FilterMode = NextSessionFilterMode(m.sessionViewState.FilterMode)
+			m.sessionViewState.Cursor = 0
+			m.sessionViewState.Scroll = 0
+			m.notice = "filter: " + m.sessionViewState.FilterMode
+		case 's':
+			m.sessionViewState.SortMode = NextSessionSortMode(m.sessionViewState.SortMode)
+			m.sessionViewState.Cursor = 0
+			m.sessionViewState.Scroll = 0
+			m.notice = "sort: " + m.sessionViewState.SortMode
+		case '[', ',':
+			SessionViewStepScrub(&m.sessionViewState, plotW, -1)
+		case ']', '.':
+			SessionViewStepScrub(&m.sessionViewState, plotW, 1)
+		case 'p':
+			m.privacy = (m.privacy + 1) % 3
+			m.notice = "privacy: " + tuiPrivacyLabel(m.privacy)
+		case 'r':
+			m.sessionViewSeries = nil
+			m.sessionViewNeedsFetch = true
+			m.notice = "reloading session telemetry..."
+		}
+	}
+	return false, false, false
 }
