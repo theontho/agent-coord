@@ -651,6 +651,127 @@ func TestFleetRollupFetchZeroSSHCachingAndLegacyFallback(t *testing.T) {
 	}
 }
 
+func TestFleetRollupSub24hBypassAndAgentFilterLive(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("HOME", tmp)
+	t.Setenv("USERPROFILE", tmp)
+	setConst(t, &StateFile, filepath.Join(tmp, "state", "state.json"))
+
+	savedSSH := fleetSSHRunFn
+	t.Cleanup(func() { fleetSSHRunFn = savedSSH })
+
+	now := time.Date(2026, 6, 15, 14, 0, 0, 0, time.Local).Unix()
+	today := time.Unix(now, 0).Local().Format("2006-01-02")
+
+	// 1. Sub-24h script must run exact --since '2h' even when rollup is available.
+	s2h := buildFleetRemoteScript(2*3600, "agent", "claude", false)
+	if !strings.Contains(s2h, `if [ "$rl" != "null" ]; then us=$(_ac_j agent-coord usage --agent 'claude' --live --since '2h' --by 'agent' --json);`) {
+		t.Fatalf("sub-24h remote script did not query exact --since '2h': %s", s2h)
+	}
+
+	peerRollup := UsageRollup{
+		Version:     usageRollupVersion,
+		GeneratedAt: now,
+		Host:        "peer-a",
+		Daily: []UsageRollupRow{
+			{Day: today, Kind: "claude", Model: "claude-opus-4-6", Repo: "r1", Input: 10000, Output: 2000, Turns: 5, Cost: 1.0, HasCost: true},
+			{Day: today, Kind: "codex", Model: "gpt-5.3-codex", Repo: "r2", Input: 4000, Output: 1000, Turns: 2, Cost: 0.4, HasCost: true},
+		},
+		Last24h: []UsageRollupRow{
+			{Day: today, Kind: "claude", Model: "claude-opus-4-6", Repo: "r1", Input: 10000, Output: 2000, Turns: 5, Cost: 1.0, HasCost: true},
+			{Day: today, Kind: "codex", Model: "gpt-5.3-codex", Repo: "r2", Input: 4000, Output: 1000, Turns: 2, Cost: 0.4, HasCost: true},
+		},
+	}
+
+	var sshCalls atomic.Int32
+	fleetSSHRunFn = func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		sshCalls.Add(1)
+		script := strings.Join(args, " ")
+		if strings.Contains(script, "--since '2h'") {
+			return json.Marshal(map[string]any{
+				"status": nil,
+				"rollup": peerRollup,
+				"usage": UsageReport{
+					SinceSec: 2 * 3600,
+					By:       "agent",
+					Rows:     []UsageRow{{Key: "claude", Input: 500, Total: 500, Turns: 1}},
+					Totals:   UsageRow{Key: "total", Input: 500, Total: 500, Turns: 1},
+					Live: []LiveAgentSession{
+						{Kind: "claude", Session: "s-claude", Repo: "r1", State: "working", LastTS: now},
+					},
+				},
+				"daily":  nil,
+				"repos":  []UsageRow{{Key: "r1", Input: 500, Total: 500, Turns: 1}},
+				"quotas": nil,
+			})
+		}
+		return json.Marshal(map[string]any{
+			"status": nil,
+			"rollup": peerRollup,
+			"usage": UsageReport{
+				Live: []LiveAgentSession{
+					{Kind: "claude", Session: "s-claude", Repo: "r1", State: "working", LastTS: now},
+					{Kind: "codex", Session: "s-codex", Repo: "r2", State: "idle", LastTS: now - 60},
+				},
+			},
+			"daily":  nil,
+			"repos":  nil,
+			"quotas": nil,
+		})
+	}
+
+	fc := NewFleetCache(30 * time.Second)
+	fc.now = func() time.Time { return time.Unix(now, 0) }
+
+	// 2. Initial 7d query with AgentFilter="claude" must filter Live sessions to claude only,
+	//    while preserving unfiltered allLive for subsequent reslicing.
+	sClaude := fc.Get(context.Background(), nil, FleetOptions{
+		ExplicitHosts: "peer-a", SinceSec: 7 * 86400, By: "agent", AgentFilter: "claude", Now: now,
+	})
+	if sshCalls.Load() != 1 {
+		t.Fatalf("sshCalls = %d, want 1", sshCalls.Load())
+	}
+	if len(sClaude.Live) != 1 || sClaude.Live[0].Kind != "claude" || len(sClaude.Usage.Live) != 1 ||
+		sClaude.Hosts[0].ActiveSessions != 1 || sClaude.Hosts[0].WorkingSessions != 1 {
+		t.Fatalf("claude filter live mismatch: live=%+v host=%+v", sClaude.Live, sClaude.Hosts[0])
+	}
+
+	// Reslice to codex -> 0 SSH calls, Live filtered to codex only (1 idle, 0 working)!
+	sCodex := fc.Get(context.Background(), nil, FleetOptions{
+		ExplicitHosts: "peer-a", SinceSec: 7 * 86400, By: "model", AgentFilter: "codex", Now: now,
+	})
+	if sshCalls.Load() != 1 {
+		t.Fatalf("codex reslice triggered SSH: sshCalls=%d, want 1", sshCalls.Load())
+	}
+	if len(sCodex.Live) != 1 || sCodex.Live[0].Kind != "codex" || len(sCodex.Usage.Live) != 1 ||
+		sCodex.Hosts[0].ActiveSessions != 1 || sCodex.Hosts[0].WorkingSessions != 0 {
+		t.Fatalf("codex reslice live mismatch: live=%+v host=%+v", sCodex.Live, sCodex.Hosts[0])
+	}
+
+	// Reslice to all agents ("") -> 0 SSH calls, both live sessions restored!
+	sAll := fc.Get(context.Background(), nil, FleetOptions{
+		ExplicitHosts: "peer-a", SinceSec: 24 * 3600, By: "agent", AgentFilter: "", Now: now,
+	})
+	if sshCalls.Load() != 1 {
+		t.Fatalf("all-agent reslice triggered SSH: sshCalls=%d, want 1", sshCalls.Load())
+	}
+	if len(sAll.Live) != 2 || len(sAll.Usage.Live) != 2 ||
+		sAll.Hosts[0].ActiveSessions != 2 || sAll.Hosts[0].WorkingSessions != 1 {
+		t.Fatalf("all-agent reslice live mismatch: live=%+v host=%+v", sAll.Live, sAll.Hosts[0])
+	}
+
+	// 3. Sub-24h query (2h) MUST bypass rollup reslicing and return exact 500 tokens (not 17,000)!
+	sSub := fc.Get(context.Background(), nil, FleetOptions{
+		ExplicitHosts: "peer-a", SinceSec: 2 * 3600, By: "agent", AgentFilter: "", Now: now,
+	})
+	if sshCalls.Load() != 2 {
+		t.Fatalf("sub-24h query did not bypass rollup cache: sshCalls=%d, want 2", sshCalls.Load())
+	}
+	if sSub.Usage.Totals.Total != 500 {
+		t.Fatalf("sub-24h total = %d, want 500 (must not return 24h rollup total)", sSub.Usage.Totals.Total)
+	}
+}
+
 func TestTUIInstantStartupAndZeroLatencyNavigation(t *testing.T) {
 	tmp := t.TempDir()
 	t.Setenv("HOME", tmp)

@@ -1509,6 +1509,18 @@ func (u *UsageTracker) LocalLimits() map[string]LocalLimit {
 	return out
 }
 
+// LiveSessions returns recently active coding-agent sessions matching
+// filterAgent ("" for all), safe for concurrent callers.
+func (u *UsageTracker) LiveSessions(now int64, filterAgent string) []LiveAgentSession {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.ensureLoaded()
+	if now <= 0 {
+		now = time.Now().Unix()
+	}
+	return u.liveSessionsLocked(now, strings.ToLower(strings.TrimSpace(filterAgent)))
+}
+
 // Rollup returns a compact 365-day + rolling-24h UsageRollup built from the
 // tracker's loaded buckets (safe for concurrent callers).
 func (u *UsageTracker) Rollup(host string, now int64) UsageRollup {

@@ -247,6 +247,7 @@ type FleetSnapshot struct {
 	Quotas       []AccountQuota         `json:"quotas,omitempty"`
 	PerHostUsage map[string]UsageReport `json:"per_host_usage,omitempty"`
 	Rollups      map[string]UsageRollup `json:"rollups,omitempty"`
+	allLive      []FleetLiveSession     // unfiltered live sessions across hosts for rollup reslicing
 }
 
 // FleetOptions configures CollectFleet and FleetCache lookups.
@@ -598,6 +599,7 @@ func buildFleetRemoteScript(sinceSec float64, by, agentFilter string, localScan 
 		extraArgs += " --agent " + sshQuote(fa)
 	}
 
+	subDayWindow := sinceSec > 0 && sinceSec < 86400
 	var sb strings.Builder
 	sb.WriteString(`PATH="$HOME/.local/bin:$PATH"; `)
 	sb.WriteString(`command -v agent-coord >/dev/null 2>&1 || { echo "agent-coord not found" >&2; exit 127; }; `)
@@ -605,7 +607,18 @@ func buildFleetRemoteScript(sinceSec float64, by, agentFilter string, localScan 
 	sb.WriteString(`st=$(_ac_j agent-coord status --json); `)
 	fmt.Fprintf(&sb, `rl=$(_ac_j agent-coord usage%s --rollup --json); `, localArg)
 	sb.WriteString(`if [ "$rl" != "null" ]; then `)
-	fmt.Fprintf(&sb, `us=$(_ac_j agent-coord usage%s --live --since 24h --by agent --json); dy=null; rp=null; `, localArg)
+	if subDayWindow {
+		fmt.Fprintf(&sb, `us=$(_ac_j agent-coord usage%s --live --since %s --by %s --json); dy=null; `,
+			extraArgs, sshQuote(sinceArg), sshQuote(queryBy))
+		if queryBy == "repo" {
+			sb.WriteString(`rp="$us"; `)
+		} else {
+			fmt.Fprintf(&sb, `rp=$(_ac_j agent-coord usage%s --since %s --by repo --json); `,
+				extraArgs, sshQuote(sinceArg))
+		}
+	} else {
+		fmt.Fprintf(&sb, `us=$(_ac_j agent-coord usage%s --live --since 24h --by agent --json); dy=null; rp=null; `, localArg)
+	}
 	sb.WriteString(`else `)
 	fmt.Fprintf(&sb, `us=$(_ac_j agent-coord usage%s --live --since %s --by %s --json); `,
 		extraArgs, sshQuote(sinceArg), sshQuote(queryBy))
@@ -651,6 +664,7 @@ type fleetHostResult struct {
 	daily   []UsageRow
 	repos   []UsageRow
 	live    []FleetLiveSession
+	allLive []FleetLiveSession
 	quotas  []AccountQuota
 }
 
@@ -729,6 +743,45 @@ func populateSummaryFromStatus(s *FleetHostSummary, status map[string]any) {
 	}
 }
 
+func filterLiveSessionsByAgent(sessions []LiveAgentSession, agentFilter string) []LiveAgentSession {
+	fa := strings.ToLower(strings.TrimSpace(agentFilter))
+	if fa == "" || fa == "all" || len(sessions) == 0 {
+		return append([]LiveAgentSession(nil), sessions...)
+	}
+	var out []LiveAgentSession
+	for _, s := range sessions {
+		if strings.EqualFold(s.Kind, fa) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func filterFleetLiveSessionsByAgent(sessions []FleetLiveSession, agentFilter string) []FleetLiveSession {
+	fa := strings.ToLower(strings.TrimSpace(agentFilter))
+	if fa == "" || fa == "all" || len(sessions) == 0 {
+		return append([]FleetLiveSession(nil), sessions...)
+	}
+	var out []FleetLiveSession
+	for _, s := range sessions {
+		if strings.EqualFold(s.Kind, fa) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func tagHostLiveSessions(hostLabel string, sessions []LiveAgentSession) []FleetLiveSession {
+	if len(sessions) == 0 {
+		return nil
+	}
+	out := make([]FleetLiveSession, len(sessions))
+	for i, s := range sessions {
+		out[i] = FleetLiveSession{LiveAgentSession: s, Host: hostLabel}
+	}
+	return out
+}
+
 func populateSummaryFromUsage(s *FleetHostSummary, hostLabel string, rep *UsageReport) []FleetLiveSession {
 	if rep == nil {
 		return nil
@@ -788,6 +841,11 @@ func collectLocalFleetHost(_ context.Context, cfg *ElasticConfig, opts FleetOpti
 	rep := tr.Query(sinceSec, queryBy, opts.AgentFilter, true, now)
 	res.usage = &rep
 	res.live = populateSummaryFromUsage(&res.summary, hostLabel, &rep)
+	if strings.TrimSpace(opts.AgentFilter) == "" {
+		res.allLive = res.live
+	} else {
+		res.allLive = tagHostLiveSessions(hostLabel, tr.LiveSessions(now, ""))
+	}
 
 	if queryBy == "day" && int64(math.Round(sinceSec)) == int64(fleetDailyWindowSec) {
 		res.daily = append([]UsageRow(nil), rep.Rows...)
@@ -871,19 +929,34 @@ func collectRemoteFleetHost(ctx context.Context, host string, opts FleetOptions,
 			rl.Host = host
 		}
 		res.rollup = &rl
-		queryBy := normalizeFleetBy(opts.By)
-		rep := QueryRollup([]UsageRollup{rl}, sinceSec, queryBy, opts.AgentFilter, now)
-		if payload.Usage != nil && len(payload.Usage.Live) > 0 {
-			rep.Live = payload.Usage.Live
-		}
-		res.usage = &rep
-		res.live = populateSummaryFromUsage(&res.summary, host, &rep)
 		res.daily = QueryRollup([]UsageRollup{rl}, fleetDailyWindowSec, "day", opts.AgentFilter, now).Rows
-		res.repos = QueryRollup([]UsageRollup{rl}, sinceSec, "repo", opts.AgentFilter, now).Rows
+		if sinceSec >= 86400 {
+			queryBy := normalizeFleetBy(opts.By)
+			rep := QueryRollup([]UsageRollup{rl}, sinceSec, queryBy, opts.AgentFilter, now)
+			if payload.Usage != nil && len(payload.Usage.Live) > 0 {
+				res.allLive = tagHostLiveSessions(host, payload.Usage.Live)
+				rep.Live = filterLiveSessionsByAgent(payload.Usage.Live, opts.AgentFilter)
+			}
+			res.usage = &rep
+			res.live = populateSummaryFromUsage(&res.summary, host, &rep)
+			res.repos = QueryRollup([]UsageRollup{rl}, sinceSec, "repo", opts.AgentFilter, now).Rows
+		} else {
+			if payload.Usage != nil {
+				res.usage = payload.Usage
+				res.live = populateSummaryFromUsage(&res.summary, host, payload.Usage)
+				if strings.TrimSpace(opts.AgentFilter) == "" {
+					res.allLive = res.live
+				}
+			}
+			res.repos = repoRows
+		}
 	} else {
 		if payload.Usage != nil {
 			res.usage = payload.Usage
 			res.live = populateSummaryFromUsage(&res.summary, host, payload.Usage)
+			if strings.TrimSpace(opts.AgentFilter) == "" {
+				res.allLive = res.live
+			}
 		}
 		res.daily = dailyRows
 		res.repos = repoRows
@@ -1731,6 +1804,8 @@ func CollectFleet(ctx context.Context, cfg *ElasticConfig, opts FleetOptions) Fl
 	var dailySets [][]UsageRow
 	var repoSets [][]UsageRow
 	var allLive []FleetLiveSession
+	var unfilteredLive []FleetLiveSession
+	hasUnfilteredLive := true
 	var quotaSets []fleetHostQuotas
 	var remotePeerQuotas []fleetHostQuotas
 
@@ -1764,6 +1839,11 @@ func CollectFleet(ctx context.Context, cfg *ElasticConfig, opts FleetOptions) Fl
 		if len(r.live) > 0 {
 			allLive = append(allLive, r.live...)
 		}
+		if len(r.allLive) > 0 {
+			unfilteredLive = append(unfilteredLive, r.allLive...)
+		} else if len(r.live) > 0 {
+			hasUnfilteredLive = false
+		}
 		if !r.summary.Local && r.summary.Host != "" {
 			remotePeerQuotas = append(remotePeerQuotas, fleetHostQuotas{
 				host:   r.summary.Host,
@@ -1787,6 +1867,11 @@ func CollectFleet(ctx context.Context, cfg *ElasticConfig, opts FleetOptions) Fl
 	snap.Daily = MergeFleetUsageRows(dailySets, true)
 	snap.ByRepo = MergeFleetUsageRows(repoSets, false)
 	snap.Live = MergeFleetLive(allLive)
+	if hasUnfilteredLive {
+		snap.allLive = MergeFleetLive(unfilteredLive)
+	} else if strings.TrimSpace(opts.AgentFilter) == "" {
+		snap.allLive = snap.Live
+	}
 	if len(snap.Live) > 0 {
 		plain := make([]LiveAgentSession, len(snap.Live))
 		for i, ls := range snap.Live {
@@ -2049,13 +2134,20 @@ func resliceFleetSnapshotFromRollups(base FleetSnapshot, hostRollups map[string]
 	}
 	queryBy := normalizeFleetBy(opts.By)
 
+	baseLive := base.allLive
+	if len(baseLive) == 0 && strings.TrimSpace(base.AgentFilter) == "" {
+		baseLive = base.Live
+	}
+	filteredLive := filterFleetLiveSessionsByAgent(baseLive, opts.AgentFilter)
+
 	snap := FleetSnapshot{
 		FetchedAt:    base.FetchedAt,
 		SinceSec:     sinceSec,
 		By:           queryBy,
 		AgentFilter:  strings.TrimSpace(opts.AgentFilter),
 		Hosts:        make([]FleetHostSummary, len(base.Hosts)),
-		Live:         append([]FleetLiveSession(nil), base.Live...),
+		Live:         filteredLive,
+		allLive:      baseLive,
 		Quotas:       append([]AccountQuota(nil), base.Quotas...),
 		PerHostUsage: make(map[string]UsageReport, len(base.Hosts)),
 		Rollups:      make(map[string]UsageRollup, len(hostRollups)),
@@ -2064,10 +2156,24 @@ func resliceFleetSnapshotFromRollups(base FleetSnapshot, hostRollups map[string]
 		snap.Rollups[k] = r
 	}
 
+	activeByHost := map[string]int{}
+	workingByHost := map[string]int{}
+	for _, ls := range filteredLive {
+		switch ls.State {
+		case "working":
+			workingByHost[ls.Host]++
+			activeByHost[ls.Host]++
+		case "idle", "active":
+			activeByHost[ls.Host]++
+		}
+	}
+
 	onlineRollups := make([]UsageRollup, 0, len(base.Hosts))
 	for i, h := range base.Hosts {
 		hs := h
 		if hs.Online {
+			hs.ActiveSessions = activeByHost[hs.Host]
+			hs.WorkingSessions = workingByHost[hs.Host]
 			if r, ok := hostRollups[hs.Host]; ok {
 				onlineRollups = append(onlineRollups, r)
 				perRep := QueryRollup([]UsageRollup{r}, sinceSec, queryBy, opts.AgentFilter, now)
@@ -2098,12 +2204,27 @@ func resliceFleetSnapshotFromRollups(base FleetSnapshot, hostRollups map[string]
 }
 
 func (c *FleetCache) tryResliceFromRollupsLocked(hostsKey string, opts FleetOptions, now time.Time) (FleetSnapshot, bool) {
+	sinceSec := opts.SinceSec
+	if sinceSec <= 0 {
+		sinceSec = 7 * 86400
+	}
+	// Rollups store daily rows + rolling 24h; sub-24h windows (e.g. 2h) need exact bucket queries.
+	if sinceSec < 86400 {
+		return FleetSnapshot{}, false
+	}
 	rTTL := c.rollupTTL
 	if rTTL <= 0 {
 		rTTL = DefaultFleetRollupTTL
 	}
 	base, ok := c.baseSnaps[hostsKey]
 	if !ok || now.Sub(base.fetchedAt) >= rTTL {
+		return FleetSnapshot{}, false
+	}
+	// If base was captured with an AgentFilter and lacks unfiltered allLive,
+	// avoid reslicing to a different AgentFilter that could miss other agents' live sessions.
+	reqAgent := strings.ToLower(strings.TrimSpace(opts.AgentFilter))
+	baseAgent := strings.ToLower(strings.TrimSpace(base.snap.AgentFilter))
+	if baseAgent != "" && len(base.snap.allLive) == 0 && reqAgent != baseAgent {
 		return FleetSnapshot{}, false
 	}
 	onlineCount := 0
@@ -2240,7 +2361,15 @@ func (c *FleetCache) Get(ctx context.Context, cfg *ElasticConfig, opts FleetOpti
 						stale:     false,
 					}
 				}
-				c.baseSnaps[hostsKey] = fleetCacheEntry{snap: snap, fetchedAt: nowDone}
+				// Preserve unfiltered allLive if an existing fresh base had it and
+				// this snapshot came from a filtered sub-24h query.
+				baseSnap := snap
+				if len(baseSnap.allLive) == 0 && strings.TrimSpace(baseSnap.AgentFilter) != "" {
+					if prev, ok := c.baseSnaps[hostsKey]; ok && len(prev.snap.allLive) > 0 {
+						baseSnap.allLive = prev.snap.allLive
+					}
+				}
+				c.baseSnaps[hostsKey] = fleetCacheEntry{snap: baseSnap, fetchedAt: nowDone}
 				if c.persistRollups {
 					hostsCopy := make(map[string]UsageRollup, len(c.rollups))
 					for h, e := range c.rollups {

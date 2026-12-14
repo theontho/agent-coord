@@ -2949,7 +2949,7 @@ func (m *tuiModel) loadInitialRollupCaches(now int64) bool {
 // recomputeUsageFromRollups synchronously recomputes m.snap.usage and
 // m.snap.allAnalytics in memory (< 0.5 ms) from loaded local + peer rollups.
 func (m *tuiModel) recomputeUsageFromRollups(now int64) bool {
-	if m.usageBy() == "pr" {
+	if m.usageBy() == "pr" || m.sinceSecs() < 86400 {
 		return false
 	}
 	rollups := RollupListForHosts(m.localRollup, m.peerRollups, m.fleetPeers, m.fleetEnabled)
@@ -2962,8 +2962,20 @@ func (m *tuiModel) recomputeUsageFromRollups(now int64) bool {
 	by := m.usageBy()
 	fa := m.filterAgent()
 	rep := QueryRollup(rollups, m.sinceSecs(), by, fa, now)
-	if len(m.snap.usage.Live) > 0 {
-		rep.Live = m.snap.usage.Live
+	if m.fleetEnabled && m.snap.fleet != nil {
+		baseLive := m.snap.fleet.allLive
+		if len(baseLive) == 0 && strings.TrimSpace(m.snap.fleet.AgentFilter) == "" {
+			baseLive = m.snap.fleet.Live
+		}
+		if filtered := filterFleetLiveSessionsByAgent(baseLive, fa); len(filtered) > 0 {
+			plain := make([]LiveAgentSession, len(filtered))
+			for i, ls := range filtered {
+				plain[i] = ls.LiveAgentSession
+			}
+			rep.Live = plain
+		}
+	} else if len(m.snap.usage.Live) > 0 {
+		rep.Live = filterLiveSessionsByAgent(m.snap.usage.Live, fa)
 	}
 	allAnal := BuildDailySeriesFromRollups(rollups, fa, defaultAnalyticsDays, now)
 	m.snap.usage = rep
