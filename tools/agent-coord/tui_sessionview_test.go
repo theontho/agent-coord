@@ -567,8 +567,8 @@ func TestTuiSessionView_InteractiveFlowMouseAndJobBreadcrumb(t *testing.T) {
 		},
 	}
 
-	// Switch to 3:Sessions; 'i' toggles quick drawer; Enter opens Full-Screen Session View.
-	m.handleKey(tuiKeyEvent{kind: keyChar, ch: '3'})
+	// Switch to 4:Sessions; 'i' toggles quick drawer; Enter opens Full-Screen Session View.
+	m.handleKey(tuiKeyEvent{kind: keyChar, ch: '4'})
 	assertEq(t, m.tab, tuiTabSessions)
 	m.handleKey(tuiKeyEvent{kind: keyChar, ch: 'i'})
 	assertEq(t, m.detailOpen[tuiTabSessions], true)
@@ -703,10 +703,10 @@ func TestTuiSessionView_InteractiveFlowMouseAndJobBreadcrumb(t *testing.T) {
 		t.Fatal("returning from Job View should preserve loaded sessionViewSeries")
 	}
 
-	// Second Esc returns cleanly from Session View to 3:Sessions!
+	// Second Esc returns cleanly from Session View to 4:Sessions!
 	m.handleKey(tuiKeyEvent{kind: keyEsc})
 	if m.sessionViewOpen || m.tab != tuiTabSessions {
-		t.Fatalf("second Esc should return to 3:Sessions, got sessOpen=%v tab=%v", m.sessionViewOpen, m.tab)
+		t.Fatalf("second Esc should return to 4:Sessions, got sessOpen=%v tab=%v", m.sessionViewOpen, m.tab)
 	}
 }
 

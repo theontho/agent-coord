@@ -602,7 +602,7 @@ func TestTuiLayout_VerifierRegressions(t *testing.T) {
 	m.tab = tuiTabUsage
 	m.detailOpen[tuiTabUsage] = false
 	_ = m.renderFrame(160, 48, false) // non-overflowing
-	m.handleKey(tuiKeyEvent{kind: keyChar, ch: '4'})
+	m.handleKey(tuiKeyEvent{kind: keyChar, ch: '3'})
 	m.handleKey(tuiKeyEvent{kind: keyChar, ch: 'G'})
 	qAfterSwitch := stripANSI(m.renderFrame(36, 20, false))
 	if !strings.Contains(qAfterSwitch, "openai") {

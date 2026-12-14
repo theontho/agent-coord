@@ -300,7 +300,7 @@ MESSAGES
       Organization / API spend and extra credit tracking across Copilot AI
       Credits (1 AIC = $0.01), Anthropic/Claude, OpenAI/Codex, and Google
       Cloud/Gemini (plus [org.credits.NAME] grants in config.toml).
-  agent-coord [tui|top] [--tab overview|usage|sessions|quotas|leases] [--since D]
+  agent-coord [tui|top] [--tab overview|usage|quotas|sessions|leases] [--since D]
                       [--by agent|model|repo|day|pr] [--agent KIND] [--hosts H1,H2]
                       [--privacy 0|1|2] [--no-mouse] [--refresh] [--interval D]
                       [--dump WxH | --dump-ansi WxH] [--keys STR] [--no-color]
@@ -520,7 +520,7 @@ type Args struct {
 	Cached         bool   // quota --cached
 	IngestClaude   bool   // quota --ingest-claude
 
-	Tab      string   // tui --tab overview|usage|sessions|quotas|leases
+	Tab      string   // tui --tab overview|usage|quotas|sessions|leases
 	Dump     string   // tui --dump WxH
 	DumpANSI string   // tui --dump-ansi WxH
 	Keys     string   // tui --keys STR
@@ -886,7 +886,7 @@ func optionsFor(action string) ([]option, []string) {
 			flagOpt("--json", func(a *Args) *bool { return &a.JSON }))
 	case "tui", "top":
 		opts = append(opts,
-			choiceOpt("--tab", []string{"overview", "usage", "sessions", "quotas", "leases", "jobs"}, func(a *Args) *string { return &a.Tab }),
+			choiceOpt("--tab", []string{"overview", "usage", "quotas", "sessions", "leases", "jobs"}, func(a *Args) *string { return &a.Tab }),
 			ptrOpt("--since", parseDuration, func(a *Args) **float64 { return &a.Since }),
 			choiceOpt("--by", []string{"agent", "model", "repo", "day", "pr"}, func(a *Args) *string { return &a.UsageBy }),
 			strOpt("--agent", func(a *Args) *string { return &a.FilterAgent }),

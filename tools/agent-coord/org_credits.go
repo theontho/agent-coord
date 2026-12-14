@@ -2259,6 +2259,20 @@ func formatOrgDateOrCountdown(ts, now int64) string {
 	return dateStr
 }
 
+func formatOrgExpiryWithCountdown(ts, now int64) string {
+	if ts <= 0 {
+		return "-"
+	}
+	dateStr := time.Unix(ts, 0).UTC().Format("2006-01-02")
+	if now <= 0 {
+		return dateStr
+	}
+	if ts <= now {
+		return dateStr + " (expired)"
+	}
+	return fmt.Sprintf("%s (%s)", dateStr, formatResetIn(ts, now))
+}
+
 func formatOrgUSD(v float64) string {
 	return fmt.Sprintf("$%.2f", v)
 }
@@ -2490,9 +2504,25 @@ func FormatOrgCreditSummaryLine(a OrgCreditAccount, now int64) string {
 	return fmt.Sprintf("%s: %s", a.Name, strings.Join(parts, " · "))
 }
 
+// orgCreditsHeaderRows returns the number of table header lines rendered above
+// account rows by BuildOrgCreditsTUILinesSelected at the given inner width.
+func orgCreditsHeaderRows(innerW int) int {
+	if innerW < 78 {
+		return 0
+	}
+	return 1
+}
+
 // BuildOrgCreditsTUILines builds styled body lines for TUI Quotas/Overview
 // boxes (compatible with tuiBox and tuiPalette in tui.go).
 func BuildOrgCreditsTUILines(rep OrgCreditReport, innerW int, pal tuiPalette, now int64) []string {
+	return BuildOrgCreditsTUILinesSelected(rep, innerW, pal, now, -1)
+}
+
+// BuildOrgCreditsTUILinesSelected builds styled body lines for TUI Quotas/Overview
+// boxes and highlights row selectedIdx (0-based into rep.Accounts) using
+// tuiSelectRow when selectedIdx >= 0.
+func BuildOrgCreditsTUILinesSelected(rep OrgCreditReport, innerW int, pal tuiPalette, now int64, selectedIdx int) []string {
 	if now <= 0 {
 		now = rep.FetchedAt
 	}
@@ -2502,7 +2532,7 @@ func BuildOrgCreditsTUILines(rep OrgCreditReport, innerW int, pal tuiPalette, no
 	compact := innerW < 78
 	var rows []string
 	if compact {
-		for _, a := range rep.Accounts {
+		for i, a := range rep.Accounts {
 			stColor := pal.dim
 			switch a.Status {
 			case "ok":
@@ -2512,9 +2542,10 @@ func BuildOrgCreditsTUILines(rep OrgCreditReport, innerW int, pal tuiPalette, no
 			case "error":
 				stColor = pal.red
 			}
-			rows = append(rows, fmt.Sprintf(" %s%-8s%s %s",
+			line := fmt.Sprintf(" %s%-8s%s %s",
 				stColor, truncateRunes(a.Name, 8), pal.reset,
-				truncateRunes(FormatOrgCreditSummaryLine(a, now), max(10, innerW-11))))
+				truncateRunes(FormatOrgCreditSummaryLine(a, now), max(10, innerW-11)))
+			rows = append(rows, tuiSelectRow(line, i == selectedIdx, pal))
 		}
 		return rows
 	}
@@ -2563,7 +2594,7 @@ func BuildOrgCreditsTUILines(rep OrgCreditReport, innerW int, pal tuiPalette, no
 			pal.bold, acctW, "ACCOUNT", provW, "PROV", orgW, "ORG/PLAN",
 			usedW, "USED", remW, "REMAINING", expW, "EXPIRES", "SOURCE", pal.reset))
 	}
-	for _, a := range rep.Accounts {
+	for i, a := range rep.Accounts {
 		stColor := pal.dim
 		switch a.Status {
 		case "ok":
@@ -2585,12 +2616,13 @@ func BuildOrgCreditsTUILines(rep OrgCreditReport, innerW int, pal tuiPalette, no
 		if expTS > 0 {
 			expStr = time.Unix(expTS, 0).UTC().Format("2006-01-02")
 		}
+		var line string
 		if showNote {
 			note := a.Error
 			if note == "" {
 				note = a.Note
 			}
-			rows = append(rows, fmt.Sprintf(" %s%-*s%s %-*s %-*s %*s %*s %-*s %s%-*s%s  %s%s%s",
+			line = fmt.Sprintf(" %s%-*s%s %-*s %-*s %*s %*s %-*s %s%-*s%s  %s%s%s",
 				stColor, acctW, truncateRunes(a.Name, acctW), pal.reset,
 				provW, truncateRunes(a.Provider, provW),
 				orgW, truncateRunes(orgPlan, orgW),
@@ -2599,9 +2631,9 @@ func BuildOrgCreditsTUILines(rep OrgCreditReport, innerW int, pal tuiPalette, no
 				expW, expStr,
 				pal.dim, srcW, truncateRunes(a.Source, srcW), pal.reset,
 				pal.dim, truncateRunes(note, noteW), pal.reset,
-			))
+			)
 		} else {
-			rows = append(rows, fmt.Sprintf(" %s%-*s%s %-*s %-*s %*s %*s %-*s %s%s%s",
+			line = fmt.Sprintf(" %s%-*s%s %-*s %-*s %*s %*s %-*s %s%s%s",
 				stColor, acctW, truncateRunes(a.Name, acctW), pal.reset,
 				provW, truncateRunes(a.Provider, provW),
 				orgW, truncateRunes(orgPlan, orgW),
@@ -2609,8 +2641,9 @@ func BuildOrgCreditsTUILines(rep OrgCreditReport, innerW int, pal tuiPalette, no
 				remW, truncateRunes(formatOrgRemCell(a), remW),
 				expW, expStr,
 				pal.dim, truncateRunes(a.Source, srcW), pal.reset,
-			))
+			)
 		}
+		rows = append(rows, tuiSelectRow(line, i == selectedIdx, pal))
 	}
 	return rows
 }

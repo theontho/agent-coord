@@ -21,8 +21,8 @@ type tuiTab int
 const (
 	tuiTabOverview tuiTab = iota
 	tuiTabUsage
-	tuiTabSessions
 	tuiTabQuotas
+	tuiTabSessions
 	tuiTabLeases
 	tuiTabCount
 )
@@ -30,16 +30,16 @@ const (
 var tuiTabNames = [tuiTabCount]string{
 	"Overview",
 	"Usage",
-	"Sessions",
 	"Quotas",
+	"Sessions",
 	"Jobs",
 }
 
 var tuiTabShort = [tuiTabCount]string{
 	"Ov",
 	"Us",
-	"Se",
 	"Qu",
+	"Se",
 	"Jb",
 }
 
@@ -664,10 +664,10 @@ func parseTuiTab(s string) tuiTab {
 	switch strings.ToLower(strings.TrimSpace(s)) {
 	case "usage", "tokens", "2":
 		return tuiTabUsage
-	case "sessions", "session", "links", "3":
-		return tuiTabSessions
-	case "quotas", "quota", "4":
+	case "quotas", "quota", "3":
 		return tuiTabQuotas
+	case "sessions", "session", "links", "4":
+		return tuiTabSessions
 	case "leases", "lease", "jobs", "job", "coord", "5":
 		return tuiTabLeases
 	default:
@@ -1039,9 +1039,9 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 		case '2':
 			m.switchTab(tuiTabUsage)
 		case '3':
-			m.switchTab(tuiTabSessions)
-		case '4':
 			m.switchTab(tuiTabQuotas)
+		case '4':
+			m.switchTab(tuiTabSessions)
 		case '5':
 			m.switchTab(tuiTabLeases)
 		case 'h':
@@ -1194,7 +1194,7 @@ func (m *tuiModel) activateSelected() (requery bool, refresh bool, forceQuota bo
 			m.notice = ""
 		}
 	case tuiTabQuotas:
-		if tuiCountQuotaRows(m.snap.quotas) > 0 {
+		if m.rowCount(tuiTabQuotas) > 0 {
 			m.detailOpen[tuiTabQuotas] = !m.detailOpen[tuiTabQuotas]
 			m.invalidateViewportBounds()
 			if m.detailOpen[tuiTabQuotas] {
@@ -1253,7 +1253,7 @@ func (m *tuiModel) rowCount(tab tuiTab) int {
 	case tuiTabSessions:
 		return len(m.snap.linked.Sessions)
 	case tuiTabQuotas:
-		return tuiCountQuotaRows(m.snap.quotas)
+		return tuiCountQuotaRows(m.snap.quotas) + tuiCountOrgCreditRows(m.snap.orgCredits)
 	case tuiTabLeases:
 		return len(tuiMapSlice(m.snap.status, "leases")) + len(tuiMapSlice(m.snap.status, "queue")) + len(m.snap.recentJobs)
 	default:
@@ -1337,7 +1337,7 @@ func (m *tuiModel) handleMouseWheel(dir, col, row int) {
 	}
 	hasOverflow := m.layout.viewTotalLines > m.layout.viewBodyH && m.layout.viewBodyH > 0
 	reg, hit := m.layout.hitRegion(col, row)
-	if hit && reg.Kind == "list" && reg.Tab == m.tab {
+	if hit && (reg.Kind == "list" || reg.ListCount > 0) && reg.Tab == m.tab {
 		n := m.rowCount(m.tab)
 		cur := m.cursor[m.tab]
 		if (dir < 0 && cur > 0) || (dir > 0 && cur < n-1) {
@@ -1940,6 +1940,20 @@ func tuiWrapLines(lines []string, maxW int, contIndent string) []string {
 	return out
 }
 
+// wrapDetailLines masks money/AIC figures before wrapping at privacy level 2 so
+// narrow wrapping can never separate a numeric value from its unit (e.g.
+// "1,000,000" / "AIC").
+func (m *tuiModel) wrapDetailLines(lines []string, maxW int, contIndent string) []string {
+	if m.privacy >= 2 {
+		masked := make([]string, len(lines))
+		for i, l := range lines {
+			masked[i] = tuiMaskMoneyCompact(l)
+		}
+		lines = masked
+	}
+	return tuiWrapLines(lines, maxW, contIndent)
+}
+
 func countDegradedProviders(rep ProviderStatusReport) int {
 	n := 0
 	for _, st := range rep.Statuses {
@@ -2272,7 +2286,7 @@ func (m *tuiModel) renderFrame(width, height int, useColor bool) string {
 		return sb.String()
 	}
 
-	// Full-screen bedside-style agent session telemetry deep dive (Esc returns to 3:Sessions).
+	// Full-screen bedside-style agent session telemetry deep dive (Esc returns to 4:Sessions).
 	if m.sessionViewOpen {
 		sessH := height - 1 // footer (1)
 		if m.devBar != "" && height >= 6 {
@@ -2680,7 +2694,7 @@ func (m *tuiModel) renderHelpBlocks(width, height int, pal tuiPalette) []tuiVBlo
 	if width >= 100 {
 		// Concise 2-column layout so all keybindings & borders fit cleanly on 132x24.
 		leftEntries := [][2]string{
-			{"1..5", "Jump to Overview/Usage/Sessions/Quotas/Jobs"},
+			{"1..5", "Jump to Overview/Usage/Quotas/Sessions/Jobs"},
 			{"Tab / h / l", "Next / previous tab (Shift-Tab, Left/Right)"},
 			{"j/k, ↑/↓", "Select row (or scroll Overview / Help)"},
 			{"J/K, ^d/^u", "Scroll stacked viewport down / up"},
@@ -2692,7 +2706,7 @@ func (m *tuiModel) renderHelpBlocks(width, height int, pal tuiPalette) []tuiVBlo
 		rightEntries := [][2]string{
 			{"Enter / Spc", "Sessions: deep-dive · Jobs: graphs · Usage: models"},
 			{"", "Session View: Enter subagent card / job graphs"},
-			{"i", "Toggle inline details drawer (Usage/Sessions/Jobs)"},
+			{"i", "Toggle inline details (Usage/Quotas/Sessions/Jobs)"},
 			{"Esc", "Close session/job view / drawer / back out"},
 			{"w / v / a", "Cycle window (24h..365d) / group / agent filter"},
 			{"b", "Toggle Bedside parity comparison on Usage"},
@@ -2842,7 +2856,7 @@ func (m *tuiModel) renderOverviewBlocks(width, height int, pal tuiPalette) []tui
 		actMax = max(2, height-usedH-2)
 	}
 	actTitle := "Active Leases & Live Sessions"
-	actNote := "3:Sessions │ 5:Jobs"
+	actNote := "4:Sessions │ 5:Jobs"
 	if compact {
 		actTitle = "Active"
 		actNote = ""
@@ -3871,7 +3885,7 @@ func (m *tuiModel) renderUsageBlocks(width, height int, pal tuiPalette) []tuiVBl
 		if r.Unpriced {
 			rawLines = append(rawLines, " "+pal.yellow+"Unpriced model: add rates in ~/.config/agent-coord/prices.toml"+pal.reset)
 		}
-		dLines := tuiWrapLines(rawLines, boxInner, " ")
+		dLines := m.wrapDetailLines(rawLines, boxInner, " ")
 		blocks = append(blocks, tuiVBlock{
 			kind:  "detail",
 			title: "Usage Details",
@@ -4007,7 +4021,7 @@ func (m *tuiModel) renderUsageByPRBlocks(width, height int, pal tuiPalette) []tu
 				p.SessionCount, p.SubagentCount, humanTokens(p.Usage.Total()), humanCost(p.Usage.Cost, false),
 				p.CoordJobCount, p.CoordCoreSec/3600, p.PRCoordCerts),
 		}
-		dLines := tuiWrapLines(rawLines, boxInner, " ")
+		dLines := m.wrapDetailLines(rawLines, boxInner, " ")
 		blocks = append(blocks, tuiVBlock{
 			kind:  "detail",
 			title: "PR Details",
@@ -4217,7 +4231,7 @@ func (m *tuiModel) renderSessionsBlocks(width, height int, pal tuiPalette) []tui
 					j.ID, j.Cores, humanBytesShort(float64(j.Mem)), j.RunSec, truncateRunes(j.Label, max(10, innerW-36))))
 			}
 		}
-		dLines = tuiWrapLines(dLines, boxInner, " ")
+		dLines = m.wrapDetailLines(dLines, boxInner, " ")
 		drawerRight := s.Kind + " │ " + s.Repo
 		if width >= 76 {
 			drawerRight += " │ Enter:deep-dive"
@@ -4246,6 +4260,33 @@ func tuiCountQuotaRows(quotas []AccountQuota) int {
 	return n
 }
 
+func tuiCountOrgCreditRows(rep *OrgCreditReport) int {
+	if rep == nil {
+		return 0
+	}
+	return len(rep.Accounts)
+}
+
+func lookupOrgProviderAnalytics(paMap map[string]ProviderAnalyticsSummary, provider string) (ProviderAnalyticsSummary, bool) {
+	if len(paMap) == 0 {
+		return ProviderAnalyticsSummary{}, false
+	}
+	if pa, ok := paMap[provider]; ok && pa.Window30dTokens > 0 {
+		return pa, true
+	}
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "openai":
+		if pa, ok := paMap["codex"]; ok && pa.Window30dTokens > 0 {
+			return pa, true
+		}
+	case "google":
+		if pa, ok := paMap["gemini"]; ok && pa.Window30dTokens > 0 {
+			return pa, true
+		}
+	}
+	return ProviderAnalyticsSummary{}, false
+}
+
 func (m *tuiModel) renderQuotasBlocks(width, height int, pal tuiPalette) []tuiVBlock {
 	boxInner := width - 2
 	innerW := width - 4
@@ -4272,8 +4313,27 @@ func (m *tuiModel) renderQuotasBlocks(width, height int, pal tuiPalette) []tuiVB
 		}
 	}
 
-	showDetail := m.detailOpen[tuiTabQuotas] && len(flat) > 0
-	showCredits := m.snap.orgCredits != nil && len(m.snap.orgCredits.Accounts) > 0
+	orgCount := tuiCountOrgCreditRows(m.snap.orgCredits)
+	showCredits := orgCount > 0
+	totalRows := len(flat) + orgCount
+	if totalRows <= 0 {
+		m.cursor[tuiTabQuotas] = 0
+		m.scroll[tuiTabQuotas] = 0
+	} else {
+		if m.cursor[tuiTabQuotas] >= totalRows {
+			m.cursor[tuiTabQuotas] = totalRows - 1
+		}
+		if m.cursor[tuiTabQuotas] < 0 {
+			m.cursor[tuiTabQuotas] = 0
+		}
+	}
+	inOrgCredits := showCredits && m.cursor[tuiTabQuotas] >= len(flat) && m.cursor[tuiTabQuotas] < totalRows
+	selOrgIdx := -1
+	if inOrgCredits {
+		selOrgIdx = m.cursor[tuiTabQuotas] - len(flat)
+	}
+	showQuotaDetail := m.detailOpen[tuiTabQuotas] && len(flat) > 0 && !inOrgCredits
+	showOrgDetail := m.detailOpen[tuiTabQuotas] && inOrgCredits
 
 	var body []string
 	var listStartIdx, listCount int
@@ -4308,13 +4368,27 @@ func (m *tuiModel) renderQuotasBlocks(width, height int, pal tuiPalette) []tuiVB
 		// (<= 16) when detail drawer is closed, and size cleanly when detail is open
 		// so both the selected row and Quota Details are immediately visible even at 36x20.
 		maxVisRows := max(10, height-4-bannerLines)
-		if showDetail {
+		if showQuotaDetail {
 			maxVisRows = max(4, height-10-bannerLines)
 		} else if len(flat) <= 16 {
 			maxVisRows = len(flat)
 		}
 		visRows := max(1, maxVisRows)
-		m.clampScroll(tuiTabQuotas, len(flat), visRows)
+		if !inOrgCredits {
+			if m.cursor[tuiTabQuotas] < m.scroll[tuiTabQuotas] {
+				m.scroll[tuiTabQuotas] = m.cursor[tuiTabQuotas]
+			}
+			if m.cursor[tuiTabQuotas] >= m.scroll[tuiTabQuotas]+visRows {
+				m.scroll[tuiTabQuotas] = m.cursor[tuiTabQuotas] - visRows + 1
+			}
+		}
+		maxQuotaScroll := max(0, len(flat)-visRows)
+		if m.scroll[tuiTabQuotas] > maxQuotaScroll {
+			m.scroll[tuiTabQuotas] = maxQuotaScroll
+		}
+		if m.scroll[tuiTabQuotas] < 0 {
+			m.scroll[tuiTabQuotas] = 0
+		}
 		start := m.scroll[tuiTabQuotas]
 		end := min(len(flat), start+visRows)
 		listStartIdx = start
@@ -4525,7 +4599,7 @@ func (m *tuiModel) renderQuotasBlocks(width, height int, pal tuiPalette) []tuiVB
 	if bdr == "" {
 		bdr = pal.dim
 	}
-	if showDetail {
+	if showQuotaDetail {
 		r := flat[min(m.cursor[tuiTabQuotas], len(flat)-1)]
 		q := r.acct
 		var dLines []string
@@ -4668,7 +4742,7 @@ func (m *tuiModel) renderQuotasBlocks(width, height int, pal tuiPalette) []tuiVB
 				dLines = append(dLines, " "+pal.red+"Error: "+q.Error+pal.reset)
 			}
 		}
-		dLines = tuiWrapLines(dLines, boxInner, " ")
+		dLines = m.wrapDetailLines(dLines, boxInner, " ")
 		note := "Esc: close │ R: refresh"
 		if compact {
 			note = "Esc:close"
@@ -4684,7 +4758,7 @@ func (m *tuiModel) renderQuotasBlocks(width, height int, pal tuiPalette) []tuiVB
 	// Non-replacing stacked box (P0-1): ALWAYS render Org & Extra Credits when available,
 	// even when Quota Details is open, and never slice off trailing org accounts!
 	if showCredits {
-		cLines := BuildOrgCreditsTUILines(*m.snap.orgCredits, innerW, pal, m.snap.now)
+		cLines := BuildOrgCreditsTUILinesSelected(*m.snap.orgCredits, innerW, pal, m.snap.now, selOrgIdx)
 		cTitle := "Org & Extra Credits"
 		cRight := ""
 		if m.snap.orgCredits.TotalUsedUSD > 0 || m.snap.orgCredits.TotalRemUSD > 0 {
@@ -4702,13 +4776,248 @@ func (m *tuiModel) renderQuotasBlocks(width, height int, pal tuiPalette) []tuiVB
 			}
 		}
 		blocks = append(blocks, tuiVBlock{
-			kind:  "credits",
-			title: "Org Credits",
+			kind:         "credits",
+			title:        "Org Credits",
+			tab:          tuiTabQuotas,
+			lines:        tuiBox(cTitle, cRight, cLines, width, pal),
+			hasList:      true,
+			listRowOff:   1 + orgCreditsHeaderRows(innerW),
+			listStartIdx: len(flat),
+			listCount:    orgCount,
+			listTotal:    orgCount,
+		})
+	}
+
+	if showOrgDetail {
+		oc := m.snap.orgCredits.Accounts[selOrgIdx]
+		dLines := m.buildOrgCreditDetailLines(oc, innerW, boxInner, compact, pal)
+		dLines = m.wrapDetailLines(dLines, boxInner, " ")
+		note := "Esc: close │ R: refresh"
+		if compact {
+			note = "Esc:close"
+		}
+		blocks = append(blocks, tuiVBlock{
+			kind:  "detail",
+			title: "Org Credit Details",
 			tab:   tuiTabQuotas,
-			lines: tuiBox(cTitle, cRight, cLines, width, pal),
+			lines: tuiBox("Org Credit Details", note, dLines, width, pal),
 		})
 	}
 	return blocks
+}
+
+func (m *tuiModel) buildOrgCreditDetailLines(oc OrgCreditAccount, innerW, boxInner int, compact bool, pal tuiPalette) []string {
+	bdr := pal.border
+	if bdr == "" {
+		bdr = pal.dim
+	}
+	stColor := pal.dim
+	switch oc.Status {
+	case "ok":
+		stColor = pal.green
+	case "info":
+		stColor = pal.cyan
+	case "error":
+		stColor = pal.red
+	}
+	acctLbl := firstNonEmpty(oc.Name, oc.Provider)
+	srcStr := firstNonEmpty(oc.Source, "-")
+	if oc.FetchedAt > 0 {
+		age := tuiFormatAge(m.snap.now - oc.FetchedAt)
+		if compact {
+			srcStr = fmt.Sprintf("%s (%s ago)", srcStr, age)
+		} else {
+			srcStr = fmt.Sprintf("%s (%s ago · %s)", srcStr, age, tuiFormatUnix(oc.FetchedAt))
+		}
+	}
+
+	var dLines []string
+	if compact {
+		dLines = append(dLines, fmt.Sprintf(" %s (%s)  %s%s%s  %s",
+			acctLbl, oc.Provider, stColor, firstNonEmpty(oc.Status, "-"), pal.reset, srcStr))
+		var metaParts []string
+		if oc.Org != "" && oc.Org != "-" {
+			metaParts = append(metaParts, "Org: "+oc.Org)
+		}
+		if oc.Plan != "" && oc.Plan != "-" {
+			metaParts = append(metaParts, "Plan: "+oc.Plan)
+		}
+		if oc.Account != "" && oc.Account != acctLbl && oc.Account != "-" {
+			metaParts = append(metaParts, "ID: "+oc.Account)
+		}
+		if len(metaParts) > 0 {
+			dLines = append(dLines, " "+strings.Join(metaParts, "  "))
+		}
+	} else {
+		dLines = append(dLines, fmt.Sprintf(" %sAccount:%s %s (%s)  %sStatus:%s %s%s%s  %sSource:%s %s",
+			pal.bold, pal.reset, acctLbl, oc.Provider,
+			pal.bold, pal.reset, stColor, firstNonEmpty(oc.Status, "-"), pal.reset,
+			pal.bold, pal.reset, srcStr))
+		var metaParts []string
+		if oc.Org != "" && oc.Org != "-" {
+			metaParts = append(metaParts, fmt.Sprintf("%sOrg:%s %s", pal.bold, pal.reset, oc.Org))
+		}
+		if oc.Plan != "" && oc.Plan != "-" {
+			metaParts = append(metaParts, fmt.Sprintf("%sPlan:%s %s", pal.bold, pal.reset, oc.Plan))
+		}
+		if oc.Account != "" && oc.Account != acctLbl && oc.Account != "-" {
+			metaParts = append(metaParts, fmt.Sprintf("%sIdentity:%s %s", pal.bold, pal.reset, oc.Account))
+		}
+		if len(metaParts) > 0 {
+			dLines = append(dLines, " "+strings.Join(metaParts, "  "))
+		}
+	}
+
+	usedStr := formatOrgUsedCell(oc)
+	remStr := formatOrgRemCell(oc)
+	limStr := formatOrgLimitCell(oc)
+	periodStr := oc.PeriodLabel
+	if periodStr == "" && oc.PeriodDays > 0 {
+		periodStr = fmt.Sprintf("%dd", oc.PeriodDays)
+	}
+	if usedStr != "-" || remStr != "-" || limStr != "-" {
+		if compact {
+			var cParts []string
+			if usedStr != "-" {
+				cParts = append(cParts, "Used: "+usedStr)
+			}
+			if remStr != "-" {
+				cParts = append(cParts, "Rem: "+remStr)
+			}
+			if limStr != "-" {
+				cParts = append(cParts, "Limit: "+limStr)
+			}
+			if periodStr != "" {
+				cParts = append(cParts, "Period: "+periodStr)
+			}
+			dLines = append(dLines, " "+strings.Join(cParts, "  "))
+		} else {
+			line := fmt.Sprintf(" %sUsed:%s %s  %sRemaining:%s %s  %sLimit:%s %s",
+				pal.bold, pal.reset, usedStr,
+				pal.bold, pal.reset, remStr,
+				pal.bold, pal.reset, limStr)
+			if periodStr != "" {
+				line += fmt.Sprintf("  %sPeriod:%s %s", pal.bold, pal.reset, periodStr)
+			}
+			dLines = append(dLines, line)
+		}
+	} else if periodStr != "" && !compact {
+		dLines = append(dLines, fmt.Sprintf(" %sPeriod:%s %s", pal.bold, pal.reset, periodStr))
+	}
+
+	if oc.OverageEnabled || oc.OverageUsedUSD > 0 || oc.OverageLimitUSD > 0 {
+		ovState, ovColor := "off", pal.dim
+		if oc.OverageEnabled {
+			ovState, ovColor = "enabled", pal.green
+		}
+		ovExtra := ""
+		if oc.OverageLimitUSD > 0 {
+			ovExtra = fmt.Sprintf(" (%s / %s)", formatOrgUSD(oc.OverageUsedUSD), formatOrgUSD(oc.OverageLimitUSD))
+		} else if oc.OverageUsedUSD > 0 {
+			ovExtra = fmt.Sprintf(" (%s used)", formatOrgUSD(oc.OverageUsedUSD))
+		}
+		if compact {
+			dLines = append(dLines, fmt.Sprintf(" Extra: %s%s%s%s", ovColor, ovState, pal.reset, ovExtra))
+		} else {
+			dLines = append(dLines, fmt.Sprintf(" %sOverage / Extra:%s %s%s%s%s", pal.bold, pal.reset, ovColor, ovState, pal.reset, ovExtra))
+		}
+	}
+
+	if oc.PlanExpiresAt > 0 || oc.CreditExpiresAt > 0 {
+		var expParts []string
+		if oc.PlanExpiresAt > 0 {
+			pe := FormatPlanExpiry(oc.PlanExpiresAt)
+			if m.snap.now > 0 {
+				if oc.PlanExpiresAt <= m.snap.now {
+					pe += " (expired)"
+				} else {
+					pe += fmt.Sprintf(" (%s)", formatResetIn(oc.PlanExpiresAt, m.snap.now))
+				}
+			}
+			expParts = append(expParts, pe)
+		}
+		if oc.CreditExpiresAt > 0 && oc.CreditExpiresAt != oc.PlanExpiresAt {
+			expParts = append(expParts, "Credits expire: "+formatOrgExpiryWithCountdown(oc.CreditExpiresAt, m.snap.now))
+		}
+		dLines = append(dLines, " "+strings.Join(expParts, "  "))
+	}
+
+	if oc.ResetCreditsAvail > 0 {
+		rc := fmt.Sprintf("%d available", oc.ResetCreditsAvail)
+		if oc.ResetCreditsExpiry > 0 {
+			rc += " (expires " + formatOrgExpiryWithCountdown(oc.ResetCreditsExpiry, m.snap.now) + ")"
+		}
+		if compact {
+			dLines = append(dLines, " Reset credits: "+rc)
+		} else {
+			dLines = append(dLines, fmt.Sprintf(" %sReset Credits:%s %s", pal.bold, pal.reset, rc))
+		}
+	}
+
+	if top := formatOrgTopModels(oc.ByModel, 6); top != "" {
+		if compact {
+			dLines = append(dLines, " Models: "+top)
+		} else {
+			dLines = append(dLines, fmt.Sprintf(" %sBy Model:%s %s", pal.bold, pal.reset, top))
+		}
+	}
+
+	if pa, ok := lookupOrgProviderAnalytics(m.snap.provAnalytics, oc.Provider); ok && pa.Window30dTokens > 0 {
+		if compact {
+			spark := RenderSparkline(pa.Daily, m.chartByCost && pa.Window30dHasCost, min(14, max(8, boxInner-22)))
+			costStr := humanCostPtrCompact(func() *float64 {
+				if !pa.Window30dHasCost {
+					return nil
+				}
+				c := pa.Window30dCost
+				return &c
+			}(), false)
+			dLines = append(dLines, fmt.Sprintf(" 30d: %s (%s) %s▕%s%s%s%s▏%s",
+				humanTokens(pa.Window30dTokens), costStr,
+				bdr, pal.reset, pal.cyan, spark, bdr, pal.reset))
+			if len(pa.TopProjects) > 0 {
+				var pparts []string
+				for i, proj := range pa.TopProjects {
+					if i >= 3 {
+						break
+					}
+					pparts = append(pparts, fmt.Sprintf("%s %.0f%%", proj.Repo, proj.SharePct))
+				}
+				dLines = append(dLines, " Projects: "+strings.Join(pparts, " │ "))
+			}
+		} else {
+			spark := RenderSparkline(pa.Daily, m.chartByCost && pa.Window30dHasCost, min(30, max(12, innerW-50)))
+			framedSpark := bdr + "▕" + pal.reset + pal.cyan + spark + pal.reset + bdr + "▏" + pal.reset
+			dLines = append(dLines, fmt.Sprintf(" %s30d:%s %s (%s)  Today: %s  %s",
+				pal.bold, pal.reset, humanTokens(pa.Window30dTokens),
+				humanCost(func() *float64 {
+					if !pa.Window30dHasCost {
+						return nil
+					}
+					c := pa.Window30dCost
+					return &c
+				}(), false),
+				humanTokens(pa.Today.Tokens), framedSpark))
+			if len(pa.TopProjects) > 0 {
+				var pparts []string
+				for i, proj := range pa.TopProjects {
+					if i >= 3 {
+						break
+					}
+					pparts = append(pparts, fmt.Sprintf("%s %.0f%%", proj.Repo, proj.SharePct))
+				}
+				dLines = append(dLines, fmt.Sprintf(" %sTop Projects:%s %s", pal.bold, pal.reset, strings.Join(pparts, " │ ")))
+			}
+		}
+	}
+
+	if oc.Error != "" {
+		dLines = append(dLines, " "+pal.red+"Error: "+oc.Error+pal.reset)
+	}
+	if oc.Note != "" {
+		dLines = append(dLines, " "+pal.dim+"Note: "+oc.Note+pal.reset)
+	}
+	return dLines
 }
 
 // ---------------------------------------------------------------- Leases tab
@@ -4946,7 +5255,7 @@ func (m *tuiModel) renderLeasesBlocks(width, height int, pal tuiPalette) []tuiVB
 			}
 		}
 		if len(dLines) > 0 {
-			dLines = tuiWrapLines(dLines, boxInner, " ")
+			dLines = m.wrapDetailLines(dLines, boxInner, " ")
 			blocks = append(blocks, tuiVBlock{
 				kind:  "detail",
 				title: dTitle,
@@ -4969,7 +5278,7 @@ func (m *tuiModel) renderLeasesBlocks(width, height int, pal tuiPalette) []tuiVB
 					truncateRunes(str(lk["reason"]), max(8, innerW-36))))
 			}
 		}
-		lkLines = tuiWrapLines(lkLines, boxInner, " ")
+		lkLines = m.wrapDetailLines(lkLines, boxInner, " ")
 		blocks = append(blocks, tuiVBlock{
 			kind:  "locks",
 			title: "Named Locks",
@@ -5604,7 +5913,7 @@ func cmdTUI(a *Args) error {
 				(m.snap.linkedSince != m.sinceLabel() || m.snap.linkedAgent != m.filterAgent()) &&
 				!m.refreshingUsage {
 				// Window or agent filter changed via instant rollup while on another
-				// tab; refresh linked sessions immediately upon entering 3:Sessions.
+				// tab; refresh linked sessions immediately upon entering 4:Sessions.
 				startUsageRefresh(false, false)
 			}
 			if refresh {
