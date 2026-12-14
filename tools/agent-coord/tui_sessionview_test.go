@@ -804,6 +804,8 @@ func TestTuiSessionView_CopilotReviewRegressions(t *testing.T) {
 		},
 	}
 	m := sampleTuiModel(baseTS + 3600)
+	m.snap.status = nil // isolate job alias numbering to tiedSess (L902 -> J-1, L901 -> J-2)
+	m.snap.recentJobs = nil
 	m.snap.linked.Sessions = []LinkedSession{tiedSess}
 	m.privacy = 2
 	m.tab = tuiTabSessions

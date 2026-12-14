@@ -662,6 +662,7 @@ type TuiJobViewState struct {
 	ScrubCol    int  // -1 = inactive; 0..plotWidth-1 = active synchronized timeline crosshair
 	ScrubPinned bool // true when pinned via [/] or left-click
 	Privacy     int  // 0 = off, 1 = names/ids/hosts/repos, 2 = also costs/jobIDs
+	redactor    *tuiPrivacyRedactor
 }
 
 // DefaultJobViewState returns a fresh interactive state for opening a job view.
@@ -711,12 +712,12 @@ type TuiJobInspectPoint struct {
 	HasGPU    bool
 }
 
-// JobViewStepScrub moves the Job View timeline crosshair left/right by delta steps.
+// JobViewStepScrub moves the Job View timeline crosshair left/right by delta
+// columns (1 column per press for delta = ±1, matching smooth mouse hover).
 func JobViewStepScrub(state *TuiJobViewState, plotWidth, delta int) {
 	if state == nil || plotWidth <= 0 {
 		return
 	}
-	step := max(1, plotWidth/40)
 	if state.ScrubCol < 0 || state.ScrubCol >= plotWidth {
 		if delta < 0 {
 			state.ScrubCol = plotWidth - 1
@@ -724,7 +725,7 @@ func JobViewStepScrub(state *TuiJobViewState, plotWidth, delta int) {
 			state.ScrubCol = 0
 		}
 	} else {
-		state.ScrubCol += delta * step
+		state.ScrubCol += delta
 		if state.ScrubCol < 0 {
 			state.ScrubCol = 0
 		} else if state.ScrubCol >= plotWidth {
@@ -882,7 +883,10 @@ func RenderFullScreenJobViewWithState(job TuiJobSummary, series *TuiJobSeries, l
 	showAssoc := hasState || len(assocRows) > 0
 
 	if st.Privacy > 0 {
-		r := newTuiPrivacyRedactor(st.Privacy)
+		r := st.redactor
+		if r == nil {
+			r = newTuiPrivacyRedactor(st.Privacy)
+		}
 		if host != "" {
 			host = r.host(host)
 		}
@@ -973,7 +977,7 @@ func RenderFullScreenJobViewWithState(job TuiJobSummary, series *TuiJobSeries, l
 	if hasState && st.ScrubCol >= 0 && st.ScrubCol < width {
 		cursorCol = st.ScrubCol
 	}
-	mid, gTopRel, gBotRel := jobViewRenderMiddleWithCursor(job, series, width, midH, cursorCol, st.ScrubPinned, pal)
+	mid, gTopRel, gBotRel := jobViewRenderMiddleWithCursor(job, series, width, midH, cursorCol, st.ScrubPinned, hasState, pal)
 
 	lines := make([]string, 0, height)
 	lines = append(lines, header...)
@@ -1124,11 +1128,11 @@ type jobViewGraphSpec struct {
 }
 
 func jobViewRenderMiddle(job TuiJobSummary, series *TuiJobSeries, width, midH int, pal tuiPalette) []string {
-	lines, _, _ := jobViewRenderMiddleWithCursor(job, series, width, midH, -1, false, pal)
+	lines, _, _ := jobViewRenderMiddleWithCursor(job, series, width, midH, -1, false, false, pal)
 	return lines
 }
 
-func jobViewRenderMiddleWithCursor(job TuiJobSummary, series *TuiJobSeries, width, midH int, cursorCol int, scrubPinned bool, pal tuiPalette) (lines []string, graphTopRel, graphBotRel int) {
+func jobViewRenderMiddleWithCursor(job TuiJobSummary, series *TuiJobSeries, width, midH int, cursorCol int, scrubPinned bool, reserveReadout bool, pal tuiPalette) (lines []string, graphTopRel, graphBotRel int) {
 	graphTopRel, graphBotRel = -1, -1
 	if midH <= 0 {
 		return nil, -1, -1
@@ -1230,10 +1234,12 @@ func jobViewRenderMiddleWithCursor(job TuiJobSummary, series *TuiJobSeries, widt
 		return jobViewRenderFallbackPanel(job, series.Err, width, midH, pal), -1, -1
 	}
 
-	// Reserve 1 line at the bottom of the graph band for the synchronized crosshair readout when active.
-	showInspect := cursorCol >= 0 && cursorCol < width && midH >= 3
+	// Reserve a stable 1-line readout/hint row at the bottom of the graph band
+	// whenever interactive scrubbing is enabled (or active) so hovering along
+	// the bottom graph row never shrinks GraphBotRow or flickers.
+	showReadoutSlot := (reserveReadout || (cursorCol >= 0 && cursorCol < width)) && midH >= 3
 	availGraphH := midH
-	if showInspect {
+	if showReadoutSlot {
 		availGraphH--
 	}
 
@@ -1278,9 +1284,17 @@ func jobViewRenderMiddleWithCursor(job TuiJobSummary, series *TuiJobSeries, widt
 		}
 		graphBotRel = len(lines) - 1
 	}
-	if showInspect {
-		pt := JobInspectAtCol(job, series, cursorCol, width)
-		lines = append(lines, tuiFit(jobViewFormatInspectLine(pt, scrubPinned, width < 76, pal), width))
+	if showReadoutSlot {
+		if cursorCol >= 0 && cursorCol < width {
+			pt := JobInspectAtCol(job, series, cursorCol, width)
+			lines = append(lines, tuiFit(jobViewFormatInspectLine(pt, scrubPinned, width < 76, pal), width))
+		} else {
+			hint := " hover graph or press [/] to scrub cpu · mem · power"
+			if width < 76 {
+				hint = " hover or [/] scrub"
+			}
+			lines = append(lines, tuiFit(pal.dim+hint+pal.reset, width))
+		}
 	}
 	for len(lines) < midH {
 		lines = append(lines, tuiFit("", width))

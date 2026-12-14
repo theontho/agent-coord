@@ -701,3 +701,161 @@ func TestSeamlessBidirectionalNavStack_RoundTripAndCap16(t *testing.T) {
 		t.Fatalf("expected 0x7f and 0x08 to decode as keyBackspace, got %+v", evs)
 	}
 }
+
+func TestNavTree_CopilotReviewRegressions(t *testing.T) {
+	baseTS := time.Date(2026, 12, 14, 17, 0, 0, 0, time.UTC).Unix()
+
+	// 1. Long 14-char tail breadcrumb segments on 44-col terminal keep full current-view label unclipped.
+	m := sampleTuiModel(baseTS + 1800)
+	m.tab = tuiTabSessions
+	s1 := LinkedSession{Kind: "claude", Session: "sess-alpha-1234", Repo: "repo-a", FirstTS: baseTS, LastTS: baseTS + 600}
+	s2 := LinkedSession{Kind: "claude", Session: "sess-final-9876", Repo: "repo-a", FirstTS: baseTS, LastTS: baseTS + 600}
+	j1 := TuiJobSummary{ID: "JOB-LONG-99999", Label: "build", Repo: "repo-a", StartTS: baseTS, EndTS: baseTS + 200, WallSec: 200}
+	m.openSessionViewFromTab(s1)
+	m.jumpSessionToJob(j1)
+	m.jumpJobToSession(s2, "")
+	bc := stripANSI(m.renderBreadcrumbBar(44, makeTuiPalette(false), nil))
+	if vw := tuiVisibleWidth(bc); vw != 44 {
+		t.Fatalf("44-col breadcrumb width=%d want 44 (%q)", vw, bc)
+	}
+	if !strings.Contains(bc, "sess-final-987") {
+		t.Fatalf("expected full current-view label preserved in 44-col breadcrumb, got %q", bc)
+	}
+
+	// 2. Shared per-frame redactor at privacy=2 keeps identical alias across breadcrumb and detail header.
+	mPriv := sampleTuiModel(baseTS + 1800)
+	mPriv.devBar = ""
+	mPriv.snap.status = nil
+	mPriv.snap.host = "secret-host"
+	mPriv.snap.linked.Sessions = []LinkedSession{
+		{Kind: "claude", Session: "first-secret-sess", Repo: "repo-a", FirstTS: baseTS, LastTS: baseTS + 600},
+		{Kind: "claude", Session: "second-secret-sess", Repo: "repo-a", FirstTS: baseTS, LastTS: baseTS + 600},
+	}
+	mPriv.snap.recentJobs = []TuiJobSummary{
+		{ID: "L100", Label: "first-job", Repo: "repo-a", StartTS: baseTS, EndTS: baseTS + 100, WallSec: 100},
+		{ID: "L200", Label: "second-job", Repo: "repo-a", StartTS: baseTS + 100, EndTS: baseTS + 200, WallSec: 100},
+	}
+	mPriv.privacy = 2
+	mPriv.tab = tuiTabLeases
+	mPriv.openJobViewFromTab(mPriv.snap.recentJobs[1]) // L200 is aliased J-2 in snapshot redactor!
+	mPriv.jobViewSeries = sampleSeriesForViewTest()
+	jLines := strings.Split(stripANSI(mPriv.renderFrame(120, 30, false)), "\n")
+	if !strings.Contains(jLines[0], "J-2") || !strings.Contains(jLines[2], "J-2") {
+		t.Fatalf("expected shared redactor alias J-2 in BOTH breadcrumb (%q) and job header (%q)", jLines[0], jLines[2])
+	}
+	if strings.Contains(jLines[2], "J-1") {
+		t.Fatalf("job header must not reset redactor to J-1 when breadcrumb is J-2:\n%s", strings.Join(jLines[:4], "\n"))
+	}
+
+	mPriv.openSessionViewFromTab(mPriv.snap.linked.Sessions[1]) // second-secret-sess is sess-2!
+	mPriv.sessionViewSeries = &TuiSessionSeries{SessionID: "second-secret-sess", Loaded: true, StartTS: baseTS, EndTS: baseTS + 600}
+	sLines := strings.Split(stripANSI(mPriv.renderFrame(120, 30, false)), "\n")
+	if !strings.Contains(sLines[0], "sess-2") || !strings.Contains(sLines[2], "sess-2") {
+		t.Fatalf("expected shared redactor alias sess-2 in BOTH breadcrumb (%q) and session header (%q)", sLines[0], sLines[2])
+	}
+
+	// 3. Keyboard scrubbing in Job View steps strictly 1 column at a time at 132 & 160 widths.
+	for _, w := range []int{132, 160} {
+		st := DefaultJobViewState()
+		JobViewStepScrub(&st, w, 1)
+		assertEq(t, st.ScrubCol, 0)
+		JobViewStepScrub(&st, w, 1)
+		assertEq(t, st.ScrubCol, 1)
+		JobViewStepScrub(&st, w, 1)
+		assertEq(t, st.ScrubCol, 2)
+		JobViewStepScrub(&st, w, -1)
+		assertEq(t, st.ScrubCol, 1)
+	}
+
+	// 4. Hovering along GraphBotRow in Job View keeps GraphTopRow/GraphBotRow stable (zero flicker).
+	mHover := sampleTuiModel(baseTS + 600)
+	mHover.snap.linked.Sessions = []LinkedSession{s1}
+	job := sampleJobForViewTest(false)
+	job.StartTS = baseTS
+	job.EndTS = baseTS + 374
+	ser := sampleSeriesForViewTest()
+	ser.StartTS = job.StartTS
+	ser.EndTS = job.EndTS
+	mHover.openJobViewFromTab(job)
+	mHover.jobViewSeries = ser
+	mHover.jobViewNeedsFetch = false
+
+	mHover.renderFrame(120, 30, false)
+	topBefore := mHover.jobViewLayout.GraphTopRow
+	botBefore := mHover.jobViewLayout.GraphBotRow
+	if topBefore < 0 || botBefore < topBefore {
+		t.Fatalf("invalid initial graph bounds: %+v", mHover.jobViewLayout)
+	}
+	botScreenRow := mHover.jobViewTopRow + botBefore
+	// Move horizontally along the exact bottom graph row across consecutive columns.
+	for col := 10; col <= 13; col++ {
+		mHover.handleKey(tuiKeyEvent{kind: keyMouse, mouseBtn: 35, mouseCol: col, mouseRow: botScreenRow})
+		assertEq(t, mHover.jobViewState.ScrubCol, col-1)
+		mHover.renderFrame(120, 30, false)
+		assertEq(t, mHover.jobViewLayout.GraphTopRow, topBefore)
+		assertEq(t, mHover.jobViewLayout.GraphBotRow, botBefore)
+	}
+
+	// 5. FindSessionsForJob compatibility gate reuses subagentExplicitMatch (live lease with embedded subagent ID & empty Repo).
+	sessWithSub := LinkedSession{
+		Kind:    "claude",
+		Session: "sess-parent-1",
+		Repo:    "repo-a",
+		FirstTS: baseTS,
+		LastTS:  baseTS + 1000,
+		Subagents: []LinkedSubagent{
+			{
+				Session: "sub-worker-42",
+				Repo:    "repo-a",
+				FirstTS: baseTS + 100,
+				LastTS:  baseTS + 500,
+			},
+			{
+				Session: "sub-other-repo-99",
+				Repo:    "repo-b",
+				FirstTS: baseTS + 100,
+				LastTS:  baseTS + 500,
+			},
+		},
+	}
+	liveExplicit := TuiJobSummary{
+		ID:      "L-live-explicit",
+		Agent:   "swarm-sub-worker-42",
+		Repo:    "",
+		Active:  true,
+		State:   "HELD",
+		StartTS: baseTS + 200,
+		EndTS:   baseTS + 300,
+		WallSec: 100,
+	}
+	gotExplicit := FindSessionsForJob(liveExplicit, []LinkedSession{sessWithSub})
+	if len(gotExplicit) != 1 || gotExplicit[0].Session.Session != "sess-parent-1" {
+		t.Fatalf("expected explicit subagent agent match to include sess-parent-1, got %+v", gotExplicit)
+	}
+	if len(gotExplicit[0].Subagents) == 0 || gotExplicit[0].Subagents[0].Subagent.Session != "sub-worker-42" || gotExplicit[0].Subagents[0].MatchKind != "direct" {
+		t.Fatalf("expected direct sub-worker-42 match, got %+v", gotExplicit[0].Subagents)
+	}
+
+	// 6. Reverse lookup rejects simultaneous subagent from a mismatched repo (repo-b inside repo-a session).
+	repoAJob := TuiJobSummary{
+		ID:      "L-repo-a",
+		Agent:   "repo-a",
+		Repo:    "repo-a",
+		State:   "DONE",
+		StartTS: baseTS + 200,
+		EndTS:   baseTS + 300,
+		WallSec: 100,
+	}
+	gotRepoA := FindSessionsForJob(repoAJob, []LinkedSession{sessWithSub})
+	if len(gotRepoA) != 1 {
+		t.Fatalf("expected 1 session match for repoAJob, got %d", len(gotRepoA))
+	}
+	for _, sub := range gotRepoA[0].Subagents {
+		if sub.Subagent.Session == "sub-other-repo-99" {
+			t.Fatalf("reverse lookup must not match simultaneous subagent from mismatched repo-b: %+v", gotRepoA[0].Subagents)
+		}
+	}
+	if len(gotRepoA[0].Subagents) != 1 || gotRepoA[0].Subagents[0].Subagent.Session != "sub-worker-42" {
+		t.Fatalf("expected only repo-a sub-worker-42, got %+v", gotRepoA[0].Subagents)
+	}
+}

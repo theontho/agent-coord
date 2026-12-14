@@ -1425,7 +1425,8 @@ func (m *tuiModel) renderBreadcrumbBar(width int, pal tuiPalette, r *tuiPrivacyR
 	sep := " › "
 	sepW := utf8.RuneCountInString(sep)
 
-	// Elide oldest middle segments when the full trail exceeds width-2.
+	// Elide oldest segments first, then drop origin if needed so the current
+	// view segment is always preserved in full whenever it fits in width-1.
 	display := append([]string(nil), segs...)
 	calcW := func(parts []string) int {
 		tot := 1 // leading space
@@ -1437,13 +1438,32 @@ func (m *tuiModel) renderBreadcrumbBar(width int, pal tuiPalette, r *tuiPrivacyR
 		}
 		return tot
 	}
-	if calcW(display) > width-1 && len(display) > 3 {
-		elided := []string{display[0], "…"}
-		tailStart := len(display) - 2
-		for tailStart > 1 && calcW(append(append([]string(nil), elided...), display[tailStart-1:]...)) <= width-1 {
-			tailStart--
+	if calcW(display) > width-1 && len(display) >= 2 {
+		cur := display[len(display)-1]
+		// 1. Try [origin, "…", trailing...] dropping older middle segments first.
+		best := []string(nil)
+		if len(display) > 2 {
+			for tailStart := 2; tailStart < len(display); tailStart++ {
+				cand := make([]string, 0, 2+len(display)-tailStart)
+				cand = append(cand, display[0], "…")
+				cand = append(cand, display[tailStart:]...)
+				if calcW(cand) <= width-1 {
+					best = cand
+					break
+				}
+			}
 		}
-		display = append(elided, display[tailStart:]...)
+		// 2. If [origin, "…", cur] still overflows, drop origin to keep "… › cur".
+		if best == nil {
+			cand := []string{"…", cur}
+			if calcW(cand) <= width-1 {
+				best = cand
+			} else {
+				// 3. Ultra-narrow fallback: show current view label directly.
+				best = []string{truncateRunes(cur, max(4, width-2))}
+			}
+		}
+		display = best
 	}
 
 	var b strings.Builder
@@ -2505,6 +2525,7 @@ func (m *tuiModel) renderFrame(width, height int, useColor bool) string {
 		assocSessions := FindSessionsForJob(m.jobViewJob, origLinkedSessions)
 		st := m.jobViewState
 		st.Privacy = m.privacy
+		st.redactor = redactor
 		var lay TuiJobViewLayout
 		jLines := RenderFullScreenJobViewWithState(m.jobViewJob, m.jobViewSeries, assocSessions, origHost, width, max(8, jobH), &st, pal, &lay)
 		m.jobViewState.Cursor = st.Cursor
@@ -2549,6 +2570,7 @@ func (m *tuiModel) renderFrame(width, height int, useColor bool) string {
 		m.sessionViewTopRow = len(lines) + 1
 		st := m.sessionViewState
 		st.Privacy = m.privacy
+		st.redactor = redactor
 		var lay TuiSessionViewLayout
 		sLines := RenderFullScreenSessionView(m.sessionViewSession, m.sessionViewSeries, origHost, width, max(8, sessH), &st, pal, &lay)
 		m.sessionViewState.Cursor = st.Cursor

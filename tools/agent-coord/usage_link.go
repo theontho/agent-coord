@@ -958,6 +958,12 @@ func jobMatchesSessionRepoOrAgent(job TuiJobSummary, sess LinkedSession) bool {
 	if jobRepo != "" && sess.Repo != "" && sess.Repo != "unknown" && strings.EqualFold(sess.Repo, jobRepo) {
 		return true
 	}
+	synth := LinkedCoordJob{
+		ID:    job.ID,
+		Agent: job.Agent,
+		Label: job.Label,
+		Repo:  job.Repo,
+	}
 	if jobAgent != "" {
 		if sess.Repo != "" && sess.Repo != "unknown" && strings.EqualFold(sess.Repo, jobAgent) {
 			return true
@@ -975,6 +981,9 @@ func jobMatchesSessionRepoOrAgent(job TuiJobSummary, sess LinkedSession) bool {
 			}
 		}
 		for _, sub := range sess.Subagents {
+			if subagentExplicitMatch(synth, sub, sess) {
+				return true
+			}
 			if sub.Session != "" && strings.EqualFold(sub.Session, jobAgent) {
 				return true
 			}
@@ -1029,6 +1038,9 @@ func matchSubagentsForJob(job TuiJobSummary, jStart, jEnd int64, hasJobTime bool
 			continue
 		}
 		if hasJobTime {
+			if job.Repo != "" && sub.Repo != "" && sub.Repo != "unknown" && !strings.EqualFold(job.Repo, sub.Repo) {
+				continue
+			}
 			if sLo, sHi, ok := linkedSubagentBounds(sub); ok {
 				if jStart <= sHi && jEnd >= sLo {
 					seen[sub.Session] = true

@@ -114,6 +114,7 @@ type TuiSessionViewState struct {
 	ScrubCol      int             // -1 = inactive; 0..plotWidth-1 = active timeline crosshair
 	ScrubPinned   bool            // true when pinned via [/] or left-click
 	Privacy       int             // 0 = off, 1 = names/ids/hosts/repos/branches/titles, 2 = also costs/jobIDs
+	redactor      *tuiPrivacyRedactor
 }
 
 func cloneSessionViewState(st TuiSessionViewState) TuiSessionViewState {
@@ -1292,7 +1293,10 @@ func RenderFullScreenSessionView(sess LinkedSession, series *TuiSessionSeries, h
 	// Apply privacy redaction when requested directly via state.Privacy.
 	expandedID := st.ExpandedSubID
 	if st.Privacy > 0 {
-		r := newTuiPrivacyRedactor(st.Privacy)
+		r := st.redactor
+		if r == nil {
+			r = newTuiPrivacyRedactor(st.Privacy)
+		}
 		if host != "" {
 			host = r.host(host)
 		}
