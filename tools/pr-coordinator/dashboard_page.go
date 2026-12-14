@@ -455,13 +455,18 @@ func dashboardQuestionDetails(q state.Question) string {
 	return details
 }
 
-// dashboardMainPage renders the main page from the data files.
+// dashboardMainPage renders the main page from the data files (read-only).
 func dashboardMainPage() (string, error) {
+	return dashboardMainPageWithReadOnly(true)
+}
+
+// dashboardMainPageWithReadOnly renders the main page from the data files.
+func dashboardMainPageWithReadOnly(readOnly bool) (string, error) {
 	d, err := loadDashboardData()
 	if err != nil {
 		return "", err
 	}
-	page, err := d.page()
+	page, err := d.page(readOnly)
 	return strings.ReplaceAll(page, "__REPO_WEB__", P.Web), err
 }
 
@@ -740,7 +745,7 @@ func (d *dashboardData) agentTables() (active, finished string, finishedCount in
 
 // questionPanels is the owner's open questions, with the answer form
 // unless read-only, and the last answered ones.
-func (d *dashboardData) questionPanels() (open string, openCount int, answered string) {
+func (d *dashboardData) questionPanels(readOnly bool) (open string, openCount int, answered string) {
 	var openQ, doneQ []state.Question
 	for _, q := range d.Questions {
 		if q.Answer != "" {
@@ -755,7 +760,7 @@ func (d *dashboardData) questionPanels() (open string, openCount int, answered s
 		fmt.Fprintf(&b, "<div class='card q'><div><b>Q%s</b> %s</div>", id, esc(q.PR))
 		fmt.Fprintf(&b, "<div class=qtext>%s</div>", esc(q.Question))
 		b.WriteString(dashboardQuestionDetails(q))
-		if !dashboardReadOnly {
+		if !readOnly {
 			fmt.Fprintf(&b, "<form method=post action=/answer><input type=hidden name=id value='%s'>", id)
 			fmt.Fprintf(&b, "<input type=hidden name=token value='%s'>", dashboardAnswerToken)
 			b.WriteString("<textarea name=answer rows=3></textarea><button>Answer</button></form>")
@@ -793,7 +798,7 @@ func (d *dashboardData) agentQuestions() string {
 }
 
 // page renders the main page.
-func (d *dashboardData) page() (string, error) {
+func (d *dashboardData) page(readOnly bool) (string, error) {
 	s := d.State
 	var graph Graph
 	if len(s.Graph) > 0 {
@@ -819,7 +824,7 @@ func (d *dashboardData) page() (string, error) {
 		fmt.Fprintf(&runs, "<tr><td>%s</td><td>%s</td><td><small>%s</small></td>", esc(r.Host), esc(r.Label), esc(r.Cmd))
 		fmt.Fprintf(&runs, "<td>%s</td><td><small>%s</small></td></tr>", esc(r.Status), esc(r.Started))
 	}
-	questions, openQuestions, answered := d.questionPanels()
+	questions, openQuestions, answered := d.questionPanels(readOnly)
 	var logHTML strings.Builder
 	for _, entry := range reversed(lastN(s.Log, 40)) {
 		fmt.Fprintf(&logHTML, "<li><small>%s</small> %s</li>", esc(entry.At), esc(entry.Text))

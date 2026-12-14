@@ -19,9 +19,12 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
+
+const graphCmdTimeout = 180 * time.Second
 
 // graphG is G: git in the main checkout with the generated-file merge driver.
 func graphG(args ...string) []string {
@@ -30,8 +33,8 @@ func graphG(args ...string) []string {
 
 // graphRun runs cmd and returns its exit status and output; a command
 // that cannot run counts as failed.
-func graphRun(cmd []string) (int, string) {
-	r, err := runCapture(context.Background(), cmd, 0)
+func graphRun(ctx context.Context, cmd []string) (int, string) {
+	r, err := runCapture(ctx, cmd, graphCmdTimeout)
 	if err != nil {
 		return 1, ""
 	}
@@ -81,9 +84,16 @@ type GraphWait struct {
 	To   int `json:"to"`
 }
 
-func graphMain(args []string) int { return fail(graphCollect()) }
+func graphMain(args []string) int {
+	ctx, stop := signalContext()
+	defer stop()
+	if err := graphCollect(ctx); err != nil {
+		return commandFailed(ctx, err)
+	}
+	return 0
+}
 
-func graphCollect() error {
+func graphCollect(ctx context.Context) error {
 	here := P.Data
 	raw, err := os.ReadFile(filepath.Join(here, "triage.jsonl"))
 	if err != nil {
@@ -111,13 +121,13 @@ func graphCollect() error {
 		}
 	}
 	for _, n := range nums {
-		graphRun(graphG("fetch", "-q", P.Remote, fmt.Sprintf("pull/%d/head:refs/coord/graph/%d", n, n)))
+		graphRun(ctx, graphG("fetch", "-q", P.Remote, fmt.Sprintf("pull/%d/head:refs/coord/graph/%d", n, n)))
 		// Prefer the worktree's unpushed resolution when it builds on the pushed head.
 		if wt := train[n]; wt != "" {
-			code, head := graphRun([]string{"git", "-C", wt, "rev-parse", "HEAD"})
+			code, head := graphRun(ctx, []string{"git", "-C", wt, "rev-parse", "HEAD"})
 			if code == 0 {
-				if c, _ := graphRun(graphG("merge-base", "--is-ancestor", fmt.Sprintf("refs/coord/graph/%d", n), strings.TrimSpace(head))); c == 0 {
-					graphRun(graphG("update-ref", fmt.Sprintf("refs/coord/graph/%d", n), strings.TrimSpace(head)))
+				if c, _ := graphRun(ctx, graphG("merge-base", "--is-ancestor", fmt.Sprintf("refs/coord/graph/%d", n), strings.TrimSpace(head))); c == 0 {
+					graphRun(ctx, graphG("update-ref", fmt.Sprintf("refs/coord/graph/%d", n), strings.TrimSpace(head)))
 				}
 			}
 		}
@@ -125,8 +135,8 @@ func graphCollect() error {
 	files := map[int]map[string]bool{}
 	for _, n := range nums {
 		ref := fmt.Sprintf("refs/coord/graph/%d", n)
-		_, base := graphRun(graphG("merge-base", P.BaseRef(), ref))
-		_, out := graphRun(graphG("diff", "--name-only", strings.TrimSpace(base), ref))
+		_, base := graphRun(ctx, graphG("merge-base", P.BaseRef(), ref))
+		_, out := graphRun(ctx, graphG("diff", "--name-only", strings.TrimSpace(base), ref))
 		files[n] = map[string]bool{}
 		for _, f := range strings.Fields(out) {
 			files[n][f] = true
@@ -145,7 +155,7 @@ func graphCollect() error {
 			if !shared {
 				continue
 			}
-			code, out := graphRun(graphG("merge-tree", "--write-tree", "--name-only",
+			code, out := graphRun(ctx, graphG("merge-tree", "--write-tree", "--name-only",
 				fmt.Sprintf("refs/coord/graph/%d", a), fmt.Sprintf("refs/coord/graph/%d", b)))
 			if code == 1 {
 				paths := []string{}

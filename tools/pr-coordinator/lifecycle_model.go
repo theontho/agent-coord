@@ -543,6 +543,62 @@ func lifecycleModelBuild(number int, pr *ghPR, runs []ghRun, jobLists map[int][]
 			wasted = append(wasted, lcWaste{Kind: kind, Label: label, At: at, URL: url, Count: count, Note: note})
 		}
 	}
+	ready, queue, movements := lifecycleModelTimeline(pr, byTime, runs, created, finish, merged, link, add, waste)
+	// latest is the first movement of the head away from sha after start.
+	latest := func(sha string, start int) *int {
+		var best *int
+		for _, m := range movements {
+			if m.at > start && !strings.HasPrefix(m.sha, sha) && (best == nil || m.at < *best) {
+				best = ptr(m.at)
+			}
+		}
+		return best
+	}
+	readyOrder, readyBySha := lifecycleModelReadyRuns(runs, ready, first, finish)
+	lifecycleModelQueueRuns(queue, groups, jobLists, finish, now, add, waste)
+	lifecycleModelHostedRuns(pr.HeadRefOid, readyOrder, readyBySha, jobLists, checks, finish, now, add, waste)
+	lifecycleModelCoordinator(number, history, train, holder, merged, finish, add)
+	lifecycleModelCertifications(number, history, statuses, pr.HeadRefOid, merged, latest, add, waste)
+	var covered []lmRange
+	for _, seg := range segments {
+		covered = append(covered, lmRange{seg.Start, timeOr(seg.End, finish)})
+	}
+	for _, r := range lifecycleModelMinus([]lmRange{{first, finish}}, lifecycleModelUnion(covered)) {
+		a, b := r[0], r[1]
+		end := ptr(b)
+		if b == now && !timeSet(merged) {
+			end = nil
+		}
+		add("dev", a, end, "Draft / development and unrecorded time", lmAddOpts{Activity: "unknown", Status: "waiting", Note: source})
+	}
+	if timeSet(merged) {
+		add("merged", *merged, merged, "Merged", lmAddOpts{})
+	}
+	state := "open"
+	if timeSet(merged) {
+		state = "merged"
+	} else if pr.draft() {
+		state = "draft"
+	}
+	sort.SliceStable(segments, func(i, j int) bool { return segments[i].Start < segments[j].Start })
+	return &lcSeries{
+		Number:      number,
+		Title:       pr.Title,
+		URL:         link,
+		State:       state,
+		First:       first,
+		FirstSource: source,
+		Merged:      merged,
+		Segments:    segments,
+		Jobs:        jobs,
+		Waste:       wasted,
+	}
+}
+
+// lifecycleModelTimeline extracts ready intervals, merge-queue entries, head
+// movements, and Copilot review segments from the PR's sorted timeline events.
+func lifecycleModelTimeline(pr *ghPR, byTime []lmTimed, runs []ghRun, created, finish int, merged *int, link string,
+	add lmAddFunc, waste lmWasteFunc) (ready []lmRange, queue []lmQueueEntry, movements []lmMovement) {
 	var transitions []string
 	for _, t := range byTime {
 		if kind := t.e.Typename; kind == "ReadyForReviewEvent" || kind == "ConvertToDraftEvent" {
@@ -557,10 +613,7 @@ func lifecycleModelBuild(number int, pr *ghPR, runs []ghRun, jobLists map[int][]
 	if !initiallyDraft {
 		readyStart = ptr(created)
 	}
-	var ready []lmRange
-	var queue []lmQueueEntry
 	var requested, entered *int
-	var movements []lmMovement
 	for _, run := range runs {
 		if at, ok := lcInstant(run.CreatedAt); ok {
 			movements = append(movements, lmMovement{at, run.HeadSHA})
@@ -619,16 +672,12 @@ func lifecycleModelBuild(number int, pr *ghPR, runs []ghRun, jobLists map[int][]
 		}
 		queue = append(queue, lmQueueEntry{*entered, merged, reason})
 	}
-	// latest is the first movement of the head away from sha after start.
-	latest := func(sha string, start int) *int {
-		var best *int
-		for _, m := range movements {
-			if m.at > start && !strings.HasPrefix(m.sha, sha) && (best == nil || m.at < *best) {
-				best = ptr(m.at)
-			}
-		}
-		return best
-	}
+	return ready, queue, movements
+}
+
+// lifecycleModelReadyRuns groups non-draft workflow runs created during ready
+// intervals by head SHA, preserving first-seen SHA order.
+func lifecycleModelReadyRuns(runs []ghRun, ready []lmRange, first, finish int) ([]string, map[string][]ghRun) {
 	var readyOrder []string
 	readyBySha := map[string][]ghRun{}
 	for _, run := range runs {
@@ -650,6 +699,13 @@ func lifecycleModelBuild(number int, pr *ghPR, runs []ghRun, jobLists map[int][]
 			readyBySha[run.HeadSHA] = append(readyBySha[run.HeadSHA], run)
 		}
 	}
+	return readyOrder, readyBySha
+}
+
+// lifecycleModelQueueRuns records merge-group workflow runs and waiting gaps
+// for each merge-queue stay.
+func lifecycleModelQueueRuns(queue []lmQueueEntry, groups []ghRun, jobLists map[int][]ghJob, finish, now int,
+	add lmAddFunc, waste lmWasteFunc) {
 	queueIDs := map[int]bool{}
 	for _, q := range queue {
 		begin, end, reason := q.begin, q.end, q.reason
@@ -706,8 +762,14 @@ func lifecycleModelBuild(number int, pr *ghPR, runs []ghRun, jobLists map[int][]
 			add("queue", start, e, "In merge queue", lmAddOpts{Activity: "waiting", Note: note})
 		}
 	}
+}
+
+// lifecycleModelHostedRuns records per-OS-lane hosted job intervals and waste
+// markers for ready workflow runs.
+func lifecycleModelHostedRuns(headOID string, readyOrder []string, readyBySha map[string][]ghRun,
+	jobLists map[int][]ghJob, checks map[string][]ghCheck, finish, now int, add lmAddFunc, waste lmWasteFunc) {
 	for _, sha := range readyOrder {
-		superseded := sha != pr.HeadRefOid
+		superseded := sha != headOID
 		for _, run := range readyBySha[sha] {
 			at, _ := lcInstant(run.CreatedAt) // ready runs have a creation time
 			url := run.HTMLURL
@@ -803,42 +865,6 @@ func lifecycleModelBuild(number int, pr *ghPR, runs []ghRun, jobLists map[int][]
 				add("hosted", done, ptr(done), run.Name, lmAddOpts{Status: lifecycleModelOutcome(conclusion), URL: url, Note: note})
 			}
 		}
-	}
-	lifecycleModelCoordinator(number, history, train, holder, merged, finish, add)
-	lifecycleModelCertifications(number, history, statuses, pr.HeadRefOid, merged, latest, add, waste)
-	var covered []lmRange
-	for _, seg := range segments {
-		covered = append(covered, lmRange{seg.Start, timeOr(seg.End, finish)})
-	}
-	for _, r := range lifecycleModelMinus([]lmRange{{first, finish}}, lifecycleModelUnion(covered)) {
-		a, b := r[0], r[1]
-		end := ptr(b)
-		if b == now && !timeSet(merged) {
-			end = nil
-		}
-		add("dev", a, end, "Draft / development and unrecorded time", lmAddOpts{Activity: "unknown", Status: "waiting", Note: source})
-	}
-	if timeSet(merged) {
-		add("merged", *merged, merged, "Merged", lmAddOpts{})
-	}
-	state := "open"
-	if timeSet(merged) {
-		state = "merged"
-	} else if pr.draft() {
-		state = "draft"
-	}
-	sort.SliceStable(segments, func(i, j int) bool { return segments[i].Start < segments[j].Start })
-	return &lcSeries{
-		Number:      number,
-		Title:       pr.Title,
-		URL:         link,
-		State:       state,
-		First:       first,
-		FirstSource: source,
-		Merged:      merged,
-		Segments:    segments,
-		Jobs:        jobs,
-		Waste:       wasted,
 	}
 }
 

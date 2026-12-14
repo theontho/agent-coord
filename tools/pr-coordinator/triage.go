@@ -34,7 +34,7 @@ query($n:Int!){repository(owner:"__OWNER__",name:"__REPO__"){pullRequest(number:
 // triageGh runs gh and returns its standard output; a failed call is an
 // error. Tests replace it.
 var triageGh = func(args ...string) (string, error) {
-	r, err := runCapture(context.Background(), GhArgv(args...), 0)
+	r, err := runCapture(context.Background(), GhArgv(args...), ghTimeout)
 	if err != nil {
 		return "", err
 	}
@@ -162,8 +162,7 @@ func triageSortedSet(items []string) []string {
 
 // triageStack looks up the PR's native stack; a failed lookup is an
 // unknown stack.
-func triageStack(n int) *TriageStack {
-	ctx := context.Background()
+func triageStack(ctx context.Context, n int) *TriageStack {
 	number, row, err := stackMembershipRow(ctx, n)
 	if err == nil && number == 0 {
 		return nil
@@ -179,6 +178,13 @@ func triageStack(n int) *TriageStack {
 }
 
 func triageInfo(n int) (*TriageRow, error) {
+	return triageInfoContext(context.Background(), n)
+}
+
+func triageInfoContext(ctx context.Context, n int) (*TriageRow, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	out, err := triageGh("api", "graphql", "-f", "query="+triageQ(), "-F", fmt.Sprintf("n=%d", n))
 	if err != nil {
 		return nil, err
@@ -201,7 +207,7 @@ func triageInfo(n int) (*TriageRow, error) {
 		N:         n,
 		Title:     runePrefix(d.Title, 60),
 		Draft:     d.IsDraft,
-		Stack:     triageStack(n),
+		Stack:     triageStack(ctx, n),
 		Merge:     d.MergeStateStatus,
 		Mergeable: d.Mergeable,
 		Head:      runePrefix(d.HeadRefOid, 9),
@@ -291,33 +297,31 @@ func triageTracked() ([]int, error) {
 }
 
 func triageMain(args []string) int {
-	fail := func(err error) int {
-		fmt.Fprintf(app.Stderr, "pr-coord: %v\n", err)
-		return 1
-	}
+	ctx, stop := signalContext()
+	defer stop()
 	var nums []int
 	for _, x := range args {
 		n, err := strconv.Atoi(strings.TrimSpace(x))
 		if err != nil {
-			return fail(fmt.Errorf("invalid integer %q", x))
+			return commandFailed(ctx, fmt.Errorf("invalid integer %q", x))
 		}
 		nums = append(nums, n)
 	}
 	if len(nums) == 0 {
 		var err error
 		if nums, err = triageTracked(); err != nil {
-			return fail(err)
+			return commandFailed(ctx, err)
 		}
 	}
 	slices.Sort(nums)
 	for _, n := range nums {
-		row, err := triageInfo(n)
+		row, err := triageInfoContext(ctx, n)
 		if err != nil {
-			return fail(err)
+			return commandFailed(ctx, err)
 		}
 		raw, err := state.Marshal(row)
 		if err != nil {
-			return fail(err)
+			return commandFailed(ctx, err)
 		}
 		fmt.Fprintln(app.Stdout, string(raw))
 	}

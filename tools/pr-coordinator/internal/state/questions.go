@@ -61,7 +61,7 @@ func (id ID) MarshalJSON() ([]byte, error) {
 	if id.number {
 		return []byte(id.text), nil
 	}
-	return Marshal(id.text)
+	return appendJSONString(nil, id.text), nil
 }
 
 func (id *ID) UnmarshalJSON(b []byte) error {
