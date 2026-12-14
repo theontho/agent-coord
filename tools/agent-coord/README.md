@@ -1659,21 +1659,24 @@ to track multiple accounts side by side. Cached quotas also appear in
 ### Interactive TUI
 
 Browse host capacity, active leases, AI account quotas, token usage, linked
-sessions/subagents/jobs/PRs, and `bedside` parity comparisons interactively:
+sessions/subagents/jobs/PRs, and `bedside` parity comparisons interactively
+(scales cleanly from mobile 36–60 column terminals to wide monitors):
 
 ```sh
-agent-coord tui                            # launch interactive TUI (alias: agent-coord top)
+agent-coord                                # launch interactive TUI on a TTY (help when piped)
 agent-coord tui --tab sessions --since 30d # open directly on a tab and window
-agent-coord tui --dump 120x35              # render one plain-text frame and exit
-agent-coord tui --dump-ansi 120x35 --keys 4 # render one colored frame after keypresses
+agent-coord tui --dump 44x28               # mobile-width plain-text snapshot
+agent-coord tui --dump-ansi 120x35 --keys 4 # colored frame after keypresses
 ```
 
 Keybindings: `1`–`5` / `Tab` switch views (`Overview`, `Usage`, `Sessions`,
-`Quotas`, `Leases`), `j`/`k` or arrows scroll, `Enter`/`Space` toggles the
-session detail drawer, `w` cycles time window (`24h`/`7d`/`30d`/`365d`), `v`
-cycles Usage grouping (`agent`/`model`/`repo`/`day`/`pr`), `a` cycles agent
-filter, `b` toggles `bedside` parity comparison, `r` refreshes, `R` forces live
-quota refresh, `?` opens help, `q` quits.
+`Quotas`, `Leases`), `j`/`k` or arrows scroll, `Enter`/`Space` drills down
+(`Usage` by agent → models for that agent) or toggles the detail drawer on
+`Usage`, `Sessions`, `Quotas`, and `Leases`, `Esc` closes details or backs out
+of a drill-down, `w` cycles time window (`24h`/`7d`/`30d`/`365d`), `v` cycles
+Usage grouping (`agent`/`model`/`repo`/`day`/`pr`), `a` cycles agent filter,
+`b` toggles `bedside` parity comparison, `r` refreshes, `R` forces live quota
+refresh, `?` opens help, `q` quits.
 
 ## Job telemetry and report
 
