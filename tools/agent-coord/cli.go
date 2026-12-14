@@ -302,12 +302,15 @@ MESSAGES
       Cloud/Gemini (plus [org.credits.NAME] grants in config.toml).
   agent-coord [tui|top] [--tab overview|usage|sessions|quotas|leases] [--since D]
                       [--by agent|model|repo|day|pr] [--agent KIND] [--hosts H1,H2]
-                      [--refresh] [--interval D] [--dump WxH | --dump-ansi WxH] [--keys STR] [--no-color]
+                      [--privacy 0|1|2] [--no-mouse] [--refresh] [--interval D]
+                      [--dump WxH | --dump-ansi WxH] [--keys STR] [--no-color]
       Interactive terminal UI (launched by default when run with no arguments
       on a TTY; prints help when piped). Responsive from mobile (32 cols) to
-      wide terminals. Keys: 1-5/Tab views, j/k scroll, Enter drill-down/details,
-      Esc back, w window, v group, a agent, c chart cost/tok, f fleet toggle,
-      b bedside, r refresh, R live quotas/credits/status, ? help, q quit.
+      wide terminals. Supports mouse clicks/scroll wheel (--no-mouse disables)
+      and --privacy 1|2 screenshot redaction (p cycles off/names/all).
+      Keys: 1-5/Tab views, j/k scroll, Enter drill-down/job graphs, Esc back,
+      w window, v group, a agent, c chart cost/tok, f fleet toggle, p privacy,
+      r refresh, R live quotas/credits/status, ? help, q quit.
 
 PROJECTS
   Use MIN:MAX for everything except timing runs. Fairness between projects
@@ -521,6 +524,8 @@ type Args struct {
 	Keys     string   // tui --keys STR
 	Interval *float64 // tui --interval D
 	NoColor  bool     // tui --no-color
+	NoMouse  bool     // tui --no-mouse
+	Privacy  int      // tui --privacy 0|1|2
 
 	Explain bool // check --explain
 }
@@ -867,7 +872,15 @@ func optionsFor(action string) ([]option, []string) {
 			strOpt("--dump", func(a *Args) *string { return &a.Dump }),
 			strOpt("--dump-ansi", func(a *Args) *string { return &a.DumpANSI }),
 			strOpt("--keys", func(a *Args) *string { return &a.Keys }),
-			flagOpt("--no-color", func(a *Args) *bool { return &a.NoColor }))
+			flagOpt("--no-color", func(a *Args) *bool { return &a.NoColor }),
+			flagOpt("--no-mouse", func(a *Args) *bool { return &a.NoMouse }),
+			valueOpt("--privacy", func(v string) (int, error) {
+				n, err := parseIntArg(v)
+				if err != nil || n < 0 || n > 2 {
+					return 0, fmt.Errorf("expected 0, 1, or 2, got %q", v)
+				}
+				return n, nil
+			}, func(a *Args) *int { return &a.Privacy }))
 	}
 	return opts, required
 }

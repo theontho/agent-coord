@@ -73,11 +73,16 @@ const (
 	keyEnter
 	keyEsc
 	keyCtrlC
+	keyMouse
 )
 
 type tuiKeyEvent struct {
-	kind tuiKey
-	ch   rune
+	kind         tuiKey
+	ch           rune
+	mouseBtn     int
+	mouseCol     int
+	mouseRow     int
+	mouseRelease bool
 }
 
 type tuiPalette struct {
@@ -181,11 +186,20 @@ type tuiModel struct {
 	refreshingQuota   bool
 	notice            string
 	devBar            string
+	privacy           int
+	mouseEnabled      bool
+	layout            tuiLayout
 	quit              bool
 }
 
 func newTuiModel(a *Args, cfg *ElasticConfig) *tuiModel {
 	peers := DiscoverFleetHosts(cfg, a.Hosts)
+	priv := a.Privacy
+	if priv < 0 {
+		priv = 0
+	} else if priv > 2 {
+		priv = 2
+	}
 	m := &tuiModel{
 		tab:          parseTuiTab(a.Tab),
 		winIdx:       1, // 7d
@@ -197,6 +211,8 @@ func newTuiModel(a *Args, cfg *ElasticConfig) *tuiModel {
 		localOnly:    a.Local,
 		bedsideDir:   firstNonEmpty(a.BedsideDir, cfg.BedsideDir),
 		devBar:       devBuildBarText(),
+		privacy:      priv,
+		mouseEnabled: !a.NoMouse,
 		prCoordDirs:  cfg.PRCoordDirs,
 		jobsDir:      filepath.Join(filepath.Dir(StateFile), "jobs"),
 	}
@@ -365,7 +381,7 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 		return false, false, false
 	}
 	if m.showHelp {
-		if ev.kind == keyEsc || (ev.kind == keyChar && (ev.ch == '?' || ev.ch == 'q')) {
+		if ev.kind == keyEsc || (ev.kind == keyChar && (ev.ch == '?' || ev.ch == 'q')) || (ev.kind == keyMouse && !ev.mouseRelease && (ev.mouseBtn == 0 || ev.mouseBtn == 2)) {
 			m.showHelp = false
 		}
 		return false, false, false
@@ -378,10 +394,22 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 			m.notice = ""
 			return false, false, false
 		}
+		if ev.kind == keyMouse {
+			if !ev.mouseRelease && (ev.mouseBtn == 2 || (ev.mouseBtn == 0 && m.layout.lastHeight > 0 && ev.mouseRow == m.layout.lastHeight)) {
+				m.jobViewOpen = false
+				m.jobViewSeries = nil
+				m.jobViewNeedsFetch = false
+				m.notice = ""
+			}
+			return false, false, false
+		}
 		if ev.kind == keyChar {
 			switch ev.ch {
 			case 'q', 'Q':
 				m.quit = true
+			case 'p':
+				m.privacy = (m.privacy + 1) % 3
+				m.notice = "privacy: " + tuiPrivacyLabel(m.privacy)
 			case 'r':
 				m.jobViewSeries = nil
 				m.jobViewNeedsFetch = true
@@ -391,6 +419,40 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 		return false, false, false
 	}
 	switch ev.kind {
+	case keyMouse:
+		if ev.mouseRelease {
+			return false, false, false
+		}
+		switch ev.mouseBtn {
+		case 64: // scroll wheel up
+			if m.tab == tuiTabOverview {
+				m.moveCursor(-3)
+			} else {
+				m.moveCursor(-1)
+			}
+		case 65: // scroll wheel down
+			if m.tab == tuiTabOverview {
+				m.moveCursor(3)
+			} else {
+				m.moveCursor(1)
+			}
+		case 2: // right click = back / close drawer
+			return m.handleKey(tuiKeyEvent{kind: keyEsc})
+		case 0: // left click
+			if tab, ok := m.layout.hitTab(ev.mouseCol, ev.mouseRow); ok {
+				m.tab = tab
+				m.notice = ""
+				return false, false, false
+			}
+			if idx, ok := m.layout.hitListRow(m.tab, ev.mouseRow); ok {
+				if idx == m.cursor[m.tab] {
+					return m.activateSelected()
+				}
+				m.cursor[m.tab] = idx
+				return false, false, false
+			}
+		}
+		return false, false, false
 	case keyTab, keyRight:
 		m.tab = (m.tab + 1) % tuiTabCount
 		m.notice = ""
@@ -509,6 +571,9 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 				}
 				return true, false, false
 			}
+		case 'p':
+			m.privacy = (m.privacy + 1) % 3
+			m.notice = "privacy: " + tuiPrivacyLabel(m.privacy)
 		case 'r':
 			m.notice = "refreshing..."
 			return false, true, false
@@ -646,6 +711,16 @@ func tuiDecodeKeys(s string) []tuiKeyEvent {
 			out = append(out, tuiKeyEvent{kind: keyCtrlC})
 			i++
 		case 0x1b:
+			if ev, n, ok := parseSGRMouse(s, i); ok {
+				out = append(out, ev)
+				i += n
+				continue
+			}
+			if ev, n, ok := parseX10Mouse(s, i); ok {
+				out = append(out, ev)
+				i += n
+				continue
+			}
 			if i+2 < len(s) && s[i+1] == '[' {
 				switch s[i+2] {
 				case 'A':
@@ -893,6 +968,17 @@ func (m *tuiModel) renderFrame(width, height int, useColor bool) string {
 	if height < 10 {
 		height = 10
 	}
+	m.layout = tuiLayout{lastWidth: width, lastHeight: height, listTab: -1}
+
+	var redactor *tuiPrivacyRedactor
+	if m.privacy > 0 {
+		origSnap := m.snap
+		redactedSnap, r := tuiRedactSnapshot(m.snap, m.privacy, m.usageBy())
+		m.snap = redactedSnap
+		redactor = r
+		defer func() { m.snap = origSnap }()
+	}
+
 	pal := makeTuiPalette(useColor)
 	var lines []string
 
@@ -903,7 +989,11 @@ func (m *tuiModel) renderFrame(width, height int, useColor bool) string {
 			lines = append(lines, m.renderDevBar(width, pal))
 			jobH--
 		}
-		jLines := RenderFullScreenJobView(m.jobViewJob, m.jobViewSeries, m.snap.host, width, max(8, jobH), pal)
+		job := m.jobViewJob
+		if redactor != nil {
+			job = redactor.redactJob(job)
+		}
+		jLines := RenderFullScreenJobView(job, m.jobViewSeries, m.snap.host, width, max(8, jobH), pal)
 		if len(jLines) > jobH {
 			jLines = jLines[:jobH]
 		}
@@ -915,6 +1005,9 @@ func (m *tuiModel) renderFrame(width, height int, useColor bool) string {
 		var sb strings.Builder
 		sb.Grow(width * height)
 		for i, l := range lines {
+			if m.privacy >= 2 {
+				l = tuiMaskMoneyLine(l)
+			}
 			sb.WriteString(tuiFit(l, width))
 			if i < len(lines)-1 {
 				sb.WriteByte('\n')
@@ -931,6 +1024,7 @@ func (m *tuiModel) renderFrame(width, height int, useColor bool) string {
 	}
 
 	// Header bar (2 lines: title/tabs + divider).
+	m.layout.tabRow = len(lines) + 1
 	lines = append(lines, m.renderHeader(width, pal))
 	divClr := pal.border
 	if divClr == "" {
@@ -944,6 +1038,7 @@ func (m *tuiModel) renderFrame(width, height int, useColor bool) string {
 		bodyH--
 	}
 
+	bodyStartRow := len(lines) + 1
 	var body []string
 	if m.showHelp {
 		body = m.renderHelp(width, bodyH, pal)
@@ -952,13 +1047,13 @@ func (m *tuiModel) renderFrame(width, height int, useColor bool) string {
 		case tuiTabOverview:
 			body = m.renderOverview(width, bodyH, pal)
 		case tuiTabUsage:
-			body = m.renderUsage(width, bodyH, pal)
+			body = m.renderUsage(width, bodyH, bodyStartRow, pal)
 		case tuiTabSessions:
-			body = m.renderSessions(width, bodyH, pal)
+			body = m.renderSessions(width, bodyH, bodyStartRow, pal)
 		case tuiTabQuotas:
-			body = m.renderQuotas(width, bodyH, pal)
+			body = m.renderQuotas(width, bodyH, bodyStartRow, pal)
 		case tuiTabLeases:
-			body = m.renderLeases(width, bodyH, pal)
+			body = m.renderLeases(width, bodyH, bodyStartRow, pal)
 		}
 	}
 	if len(body) > bodyH {
@@ -973,6 +1068,9 @@ func (m *tuiModel) renderFrame(width, height int, useColor bool) string {
 	var sb strings.Builder
 	sb.Grow(width * height)
 	for i, l := range lines {
+		if m.privacy >= 2 {
+			l = tuiMaskMoneyLine(l)
+		}
 		sb.WriteString(tuiFit(l, width))
 		if i < len(lines)-1 {
 			sb.WriteByte('\n')
@@ -984,6 +1082,7 @@ func (m *tuiModel) renderFrame(width, height int, useColor bool) string {
 func (m *tuiModel) renderDevBar(width int, pal tuiPalette) string {
 	// Matches bedside's amber dev strip (#f6c453 bg, #402b08 fg):
 	// " DEV  <branch - commit - time>" padded edge-to-edge.
+	// At privacy >= 1 hide branch/commit info just like bedside.
 	const badge = "DEV"
 	if width <= 6 {
 		text := truncateRunes(" "+badge, width)
@@ -991,7 +1090,11 @@ func (m *tuiModel) renderDevBar(width int, pal tuiPalette) string {
 		return pal.devBarBold + text + strings.Repeat(" ", pad) + pal.reset
 	}
 	avail := width - (1 + len(badge) + 2) // leading space + "DEV" + two spaces
-	info := truncateRunes(m.devBar, avail)
+	rawInfo := m.devBar
+	if m.privacy > 0 {
+		rawInfo = "development build"
+	}
+	info := truncateRunes(rawInfo, avail)
 	used := 1 + len(badge) + 2 + utf8.RuneCountInString(info)
 	pad := max(0, width-used)
 	return pal.devBar + " " + pal.devBarBold + badge + pal.reset + pal.devBar + "  " + info + strings.Repeat(" ", pad) + pal.reset
@@ -999,47 +1102,72 @@ func (m *tuiModel) renderDevBar(width int, pal tuiPalette) string {
 
 func (m *tuiModel) renderHeader(width int, pal tuiPalette) string {
 	var left strings.Builder
+	col := 1 // 1-based visible terminal column
+	writeSeg := func(vis, styled string) {
+		left.WriteString(styled)
+		col += utf8.RuneCountInString(vis)
+	}
 	switch {
 	case width < 52:
 		// Mobile ultra-compact header: `1 2 3 4 5` with active tab name.
 		for i := tuiTab(0); i < tuiTabCount; i++ {
+			startCol := col
 			if i == m.tab {
-				left.WriteString(pal.sel + fmt.Sprintf(" %d:%s ", i+1, tuiTabShort[i]) + pal.reset + " ")
+				vis := fmt.Sprintf(" %d:%s ", i+1, tuiTabShort[i])
+				writeSeg(vis, pal.sel+vis+pal.reset)
+				m.layout.tabZones[i] = tuiColSpan{start: startCol, end: col - 1}
+				writeSeg(" ", " ")
 			} else {
-				left.WriteString(pal.dim + fmt.Sprintf("%d", i+1) + pal.reset + " ")
+				vis := fmt.Sprintf("%d", i+1)
+				writeSeg(vis, pal.dim+vis+pal.reset)
+				m.layout.tabZones[i] = tuiColSpan{start: startCol, end: col - 1}
+				writeSeg(" ", " ")
 			}
 		}
 	case width < 96:
-		// Compact header: `ac  1:Ov 2:Us 3:Se 4:Qu 5:Le`
-		left.WriteString(pal.bold + pal.cyan + "ac" + pal.reset + " ")
+		// Compact header: `ac  1:Ov 2:Us 3:Se 4:Qu 5:Jb`
+		writeSeg("ac ", pal.bold+pal.cyan+"ac"+pal.reset+" ")
 		for i := tuiTab(0); i < tuiTabCount; i++ {
 			lbl := fmt.Sprintf("%d:%s", i+1, tuiTabShort[i])
+			startCol := col
 			if i == m.tab {
-				left.WriteString(pal.sel + " " + lbl + " " + pal.reset + " ")
+				vis := " " + lbl + " "
+				writeSeg(vis, pal.sel+vis+pal.reset)
+				m.layout.tabZones[i] = tuiColSpan{start: startCol, end: col - 1}
+				writeSeg(" ", " ")
 			} else {
-				left.WriteString(pal.dim + lbl + pal.reset + " ")
+				writeSeg(lbl, pal.dim+lbl+pal.reset)
+				m.layout.tabZones[i] = tuiColSpan{start: startCol, end: col - 1}
+				writeSeg(" ", " ")
 			}
 		}
 	default:
-		left.WriteString(pal.bold + pal.cyan + "agent-coord" + pal.reset)
+		writeSeg("agent-coord", pal.bold+pal.cyan+"agent-coord"+pal.reset)
 		if m.snap.host != "" && width >= 112 {
 			// Reserve space for app name, tabs (~58 cols), and right status (~24 cols),
 			// giving the hostname whatever room remains instead of a fixed 20-char cap.
 			hostBudget := max(14, width-96)
-			left.WriteString(pal.dim + "@" + truncateRunes(m.snap.host, hostBudget) + pal.reset)
+			hvis := "@" + truncateRunes(m.snap.host, hostBudget)
+			writeSeg(hvis, pal.dim+hvis+pal.reset)
 		}
-		left.WriteString("  ")
+		writeSeg("  ", "  ")
 		for i := tuiTab(0); i < tuiTabCount; i++ {
-			lbl := fmt.Sprintf("%d:%s", i+1, tuiTabNames[i])
+			vis := fmt.Sprintf(" %d:%s ", i+1, tuiTabNames[i])
+			startCol := col
 			if i == m.tab {
-				left.WriteString(pal.sel + " " + lbl + " " + pal.reset + " ")
+				writeSeg(vis, pal.sel+vis+pal.reset)
 			} else {
-				left.WriteString(pal.dim + " " + lbl + " " + pal.reset + " ")
+				writeSeg(vis, pal.dim+vis+pal.reset)
 			}
+			m.layout.tabZones[i] = tuiColSpan{start: startCol, end: col - 1}
+			writeSeg(" ", " ")
 		}
 	}
 
 	var rightParts []string
+	if m.privacy > 0 {
+		rightParts = append(rightParts, "PRIV:"+tuiPrivacyLabel(m.privacy))
+	}
 	rightParts = append(rightParts, m.sinceLabel())
 	if fa := m.filterAgent(); fa != "" {
 		rightParts = append(rightParts, fa)
@@ -1049,7 +1177,11 @@ func (m *tuiModel) renderHeader(width int, pal tuiPalette) string {
 	} else if m.snap.now > 0 && width >= 68 {
 		rightParts = append(rightParts, time.Unix(m.snap.now, 0).Format("15:04:05"))
 	}
-	right := pal.dim + strings.Join(rightParts, "│") + pal.reset
+	rightColor := pal.dim
+	if m.privacy > 0 {
+		rightColor = pal.yellow
+	}
+	right := rightColor + strings.Join(rightParts, "│") + pal.reset
 	lStr := left.String()
 	gap := width - tuiVisibleWidth(lStr) - tuiVisibleWidth(right)
 	if gap < 1 {
@@ -1059,8 +1191,12 @@ func (m *tuiModel) renderHeader(width int, pal tuiPalette) string {
 }
 
 func (m *tuiModel) renderFooter(width int, pal tuiPalette) string {
+	privHint := "  p:priv"
+	if m.privacy > 0 {
+		privHint = "  p:priv[" + tuiPrivacyLabel(m.privacy) + "]"
+	}
 	if m.jobViewOpen {
-		left := pal.dim + "Esc back · r reload telemetry · q quits" + pal.reset
+		left := pal.dim + "Esc back · r reload · p privacy · q quits" + pal.reset
 		if m.notice != "" {
 			note := pal.yellow + m.notice + pal.reset
 			if gap := width - tuiVisibleWidth(left) - tuiVisibleWidth(note); gap >= 2 {
@@ -1084,38 +1220,42 @@ func (m *tuiModel) renderFooter(width int, pal tuiPalette) string {
 		if HasRemoteFleetHosts(m.fleetPeers) {
 			fShort = " f"
 		}
+		pShort := " p"
+		if m.privacy > 0 {
+			pShort = fmt.Sprintf(" p%d", m.privacy)
+		}
 		switch m.tab {
 		case tuiTabOverview:
-			keys = "1-5 j/k w" + fShort + " r R ? q"
+			keys = "1-5 j/k w" + fShort + pShort + " r R ? q"
 		case tuiTabUsage:
 			if m.usageBy() == "agent" {
-				keys = "↵:drill v w a c" + fShort + " ? q"
+				keys = "↵:drill v w a c" + fShort + pShort + " ? q"
 			} else {
-				keys = "↵:info Esc v w a c ? q"
+				keys = "↵:info Esc v w a c" + pShort + " ? q"
 			}
 		case tuiTabSessions:
-			keys = "↵:info j/k a w ? q"
+			keys = "↵:info j/k a w" + pShort + " ? q"
 		case tuiTabQuotas:
-			keys = "↵:info R:live" + fShort + " r ? q"
+			keys = "↵:info R:live" + fShort + pShort + " r ? q"
 		case tuiTabLeases:
-			keys = "↵:graphs j/k w r ? q"
+			keys = "↵:graphs j/k w" + pShort + " r ? q"
 		}
 	} else {
 		switch m.tab {
 		case tuiTabOverview:
-			keys = "1-5/Tab views  j/k scroll  w window" + fleetHint + "  r refresh  R live-quota  ? help  q quit"
+			keys = "1-5/Tab views  j/k scroll  w window" + fleetHint + privHint + "  r refresh  R live-quota  ? help  q quit"
 		case tuiTabUsage:
 			act := "Enter:details"
 			if m.usageBy() == "agent" {
 				act = "Enter:drill-models"
 			}
-			keys = act + "  v group:" + m.usageBy() + "  a agent  w:" + m.sinceLabel() + "  c:chart" + fleetHint + "  r refresh  ? help  q quit"
+			keys = act + "  v group:" + m.usageBy() + "  a agent  w:" + m.sinceLabel() + "  c:chart" + fleetHint + privHint + "  r refresh  ? help  q quit"
 		case tuiTabSessions:
-			keys = "Enter:details  j/k select  a agent  w:" + m.sinceLabel() + "  r refresh  ? help  q quit"
+			keys = "Enter:details  j/k select  a agent  w:" + m.sinceLabel() + privHint + "  r refresh  ? help  q quit"
 		case tuiTabQuotas:
-			keys = "Enter:details  R:live-refresh" + fleetHint + "  r:reload  j/k select  ? help  q quit"
+			keys = "Enter:details  R:live-refresh" + fleetHint + privHint + "  r:reload  j/k select  ? help  q quit"
 		case tuiTabLeases:
-			keys = "Enter:job-graphs  j/k select  w:" + m.sinceLabel() + "  r:refresh  1-5 views  ? help  q quit"
+			keys = "Enter:job-graphs  j/k select  w:" + m.sinceLabel() + privHint + "  r:refresh  1-5 views  ? help  q quit"
 		}
 	}
 	left := pal.dim + keys + pal.reset
@@ -1134,24 +1274,26 @@ func (m *tuiModel) renderHelp(width, height int, pal tuiPalette) []string {
 	var rows []string
 	if width < 72 {
 		rows = []string{
-			" 1-5 / Tab  Switch views",
-			" j/k, ↑/↓   Scroll / select",
+			" 1-5 / Tab  Switch views (or click)",
+			" j/k, ↑/↓   Scroll / select (wheel)",
 			" Enter/Spc  Drill / job graphs",
-			" Esc        Close details / back",
+			" Esc/RClick Close details / back",
 			" w          Window (24h/7d/30d/365d)",
 			" v / a      Usage group / agent",
 			" c / f      Chart cost/tok / Fleet",
+			" p          Privacy (off/names/all)",
 			" r / R      Refresh / live quotas",
 			" ? / q      Help / Quit",
 		}
 	} else {
 		rows = []string{
 			"",
-			"  " + pal.bold + "Navigation" + pal.reset,
+			"  " + pal.bold + "Navigation & Mouse" + pal.reset,
 			"    1..5              Jump to Overview / Usage / Sessions / Quotas / Jobs",
 			"    Tab / Shift-Tab   Next / previous tab (also h/l or Left/Right)",
 			"    j/k, Up/Down      Move selection (or scroll Overview on short screens)",
 			"    PgUp / PgDn       Scroll 10 rows   |   g / G   Top / bottom",
+			"    Mouse             Click tabs/rows, click selected to open, wheel scroll, right-click back",
 			"",
 			"  " + pal.bold + "Selection & Actions" + pal.reset,
 			"    Enter / Space     Usage (agent): drill into that agent's models",
@@ -1163,6 +1305,7 @@ func (m *tuiModel) renderHelp(width, height int, pal tuiPalette) []string {
 			"    a                 Cycle agent filter (all -> claude -> codex -> ...)",
 			"    c                 Toggle 30-day trend chart between Cost (USD) and Tokens",
 			"    f                 Toggle Fleet multi-machine aggregation (when peers configured)",
+			"    p                 Cycle screenshot privacy (off -> names -> all; CLI: --privacy 1|2)",
 			"    r / R             Refresh data / force live parallel quota + credits + status probe",
 			"    ? / q / Ctrl-C    Toggle help / Quit",
 			"",
@@ -1704,13 +1847,13 @@ func (m *tuiModel) buildActiveActivityLines(innerW, maxRows int, pal tuiPalette)
 
 // ---------------------------------------------------------------- Usage tab
 
-func (m *tuiModel) renderUsage(width, height int, pal tuiPalette) []string {
+func (m *tuiModel) renderUsage(width, height, bodyStartRow int, pal tuiPalette) []string {
 	innerW := width - 4
 	compact := width < 76
 	by := m.usageBy()
 
 	if by == "pr" {
-		return m.renderUsageByPR(width, height, pal)
+		return m.renderUsageByPR(width, height, bodyStartRow, pal)
 	}
 
 	rep := m.snap.usage
@@ -1748,6 +1891,7 @@ func (m *tuiModel) renderUsage(width, height int, pal tuiPalette) []string {
 		m.clampScroll(tuiTabUsage, len(rep.Rows), visRows)
 		start := m.scroll[tuiTabUsage]
 		end := min(len(rep.Rows), start+visRows)
+		m.layout.setList(tuiTabUsage, bodyStartRow+2, start, end-start)
 		totTok := max(int64(1), rep.Totals.Total)
 
 		if compact {
@@ -1907,7 +2051,7 @@ func (m *tuiModel) renderUsage(width, height int, pal tuiPalette) []string {
 	return out
 }
 
-func (m *tuiModel) renderUsageByPR(width, height int, pal tuiPalette) []string {
+func (m *tuiModel) renderUsageByPR(width, height, bodyStartRow int, pal tuiPalette) []string {
 	prs := m.snap.linked.PRs
 	innerW := width - 4
 	compact := width < 80
@@ -1929,6 +2073,7 @@ func (m *tuiModel) renderUsageByPR(width, height int, pal tuiPalette) []string {
 		m.clampScroll(tuiTabUsage, len(prs), visRows)
 		start := m.scroll[tuiTabUsage]
 		end := min(len(prs), start+visRows)
+		m.layout.setList(tuiTabUsage, bodyStartRow+2, start, end-start)
 		if compact {
 			prW := max(10, innerW-20)
 			body = append(body, fmt.Sprintf(" %s%-*s %8s %9s%s", pal.bold, prW, "PR", "TOKENS", "COST", pal.reset))
@@ -1973,7 +2118,7 @@ func (m *tuiModel) renderUsageByPR(width, height int, pal tuiPalette) []string {
 
 // ---------------------------------------------------------------- Sessions tab
 
-func (m *tuiModel) renderSessions(width, height int, pal tuiPalette) []string {
+func (m *tuiModel) renderSessions(width, height, bodyStartRow int, pal tuiPalette) []string {
 	sessions := m.snap.linked.Sessions
 	innerW := width - 4
 	compact := width < 84
@@ -1995,6 +2140,7 @@ func (m *tuiModel) renderSessions(width, height int, pal tuiPalette) []string {
 		m.clampScroll(tuiTabSessions, len(sessions), visRows)
 		start := m.scroll[tuiTabSessions]
 		end := min(len(sessions), start+visRows)
+		m.layout.setList(tuiTabSessions, bodyStartRow+2, start, end-start)
 
 		if compact {
 			repoW := max(8, innerW-26)
@@ -2144,7 +2290,7 @@ func tuiCountQuotaRows(quotas []AccountQuota) int {
 	return n
 }
 
-func (m *tuiModel) renderQuotas(width, height int, pal tuiPalette) []string {
+func (m *tuiModel) renderQuotas(width, height, bodyStartRow int, pal tuiPalette) []string {
 	innerW := width - 4
 	compact := width < 86
 
@@ -2216,6 +2362,7 @@ func (m *tuiModel) renderQuotas(width, height int, pal tuiPalette) []string {
 		m.clampScroll(tuiTabQuotas, len(flat), visRows)
 		start := m.scroll[tuiTabQuotas]
 		end := min(len(flat), start+visRows)
+		m.layout.setList(tuiTabQuotas, bodyStartRow+2+bannerLines, start, end-start)
 
 		if compact {
 			barW := min(10, max(5, innerW-28))
@@ -2551,7 +2698,7 @@ func (m *tuiModel) renderQuotas(width, height int, pal tuiPalette) []string {
 
 // ---------------------------------------------------------------- Leases tab
 
-func (m *tuiModel) renderLeases(width, height int, pal tuiPalette) []string {
+func (m *tuiModel) renderLeases(width, height, bodyStartRow int, pal tuiPalette) []string {
 	innerW := width - 4
 	compact := width < 80
 	var out []string
@@ -2601,6 +2748,7 @@ func (m *tuiModel) renderLeases(width, height int, pal tuiPalette) []string {
 		m.clampScroll(tuiTabLeases, len(all), visRows)
 		start := m.scroll[tuiTabLeases]
 		end := min(len(all), start+visRows)
+		m.layout.setList(tuiTabLeases, bodyStartRow+len(out)+2, start, end-start)
 		if compact {
 			lblW := max(8, innerW-23)
 			rows = append(rows, fmt.Sprintf(" %s%-4s %-6s %4s %5s %s%s", pal.bold, "ST", "ID", "CPU", "MEM", "LABEL", pal.reset))
@@ -3022,9 +3170,15 @@ func cmdTUI(a *Args) error {
 	}
 	defer restore()
 
-	_, _ = io.WriteString(os.Stdout, "\x1b[?1049h\x1b[?25l")
+	enterSeq := "\x1b[?1049h\x1b[?25l"
+	leaveSeq := "\x1b[?25h\x1b[?1049l"
+	if m.mouseEnabled {
+		enterSeq += "\x1b[?1000h\x1b[?1006h"
+		leaveSeq = "\x1b[?1006l\x1b[?1000l" + leaveSeq
+	}
+	_, _ = io.WriteString(os.Stdout, enterSeq)
 	defer func() {
-		_, _ = io.WriteString(os.Stdout, "\x1b[?25h\x1b[?1049l")
+		_, _ = io.WriteString(os.Stdout, leaveSeq)
 	}()
 
 	sigCh := make(chan os.Signal, 2)
