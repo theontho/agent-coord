@@ -124,17 +124,33 @@ type UsageReport struct {
 	ScannedAt      int64              `json:"scanned_at"`
 }
 
+type agyMetaCacheKey struct {
+	histExists bool
+	histSize   int64
+	histMtime  int64
+	dbExists   bool
+	dbSize     int64
+	dbMtime    int64
+	walExists  bool
+	walSize    int64
+	walMtime   int64
+}
+
 // UsageTracker incrementally tails coding-agent logs and serves aggregated
 // usage reports. Safe for concurrent access.
 type UsageTracker struct {
-	mu       sync.Mutex
-	opts     UsageOptions
-	prices   *PriceTable
-	state    *UsageState
-	loaded   bool
-	dirty    bool
-	lastScan int64
-	schemas  map[string]*openCodeSchema
+	scanMu        sync.Mutex // serializes Scan() without blocking Query/analytics readers
+	mu            sync.Mutex // guards state, loaded, dirty, lastScan, schemas, agyMeta*
+	opts          UsageOptions
+	prices        *PriceTable
+	state         *UsageState
+	loaded        bool
+	dirty         bool
+	lastScan      int64
+	schemas       map[string]*openCodeSchema
+	agyMetaCached bool
+	agyMetaKey    agyMetaCacheKey
+	agyMetaData   map[string]agyMetaEntry
 }
 
 func newUsageTracker(opts UsageOptions) *UsageTracker {
@@ -197,23 +213,53 @@ func (u *UsageTracker) ensureLoaded() {
 	u.state = &loaded
 }
 
+func writeUsageStateAtomic(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, filepath.Base(path)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if !windows {
+		if err := f.Chmod(0o600); err != nil {
+			_ = f.Close()
+			return err
+		}
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
 func (u *UsageTracker) saveLocked() {
 	if !u.dirty || u.opts.StatePath == "" {
 		return
 	}
-	if err := os.MkdirAll(filepath.Dir(u.opts.StatePath), 0o700); err != nil {
-		return
-	}
 	data, err := json.Marshal(u.state)
 	if err != nil {
+		fmt.Fprintf(os.Stderr, "agent-coord: usage state marshal failed: %v\n", err)
 		return
 	}
-	tmp := fmt.Sprintf("%s.%d.tmp", u.opts.StatePath, os.Getpid())
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return
-	}
-	if err := os.Rename(tmp, u.opts.StatePath); err != nil {
-		_ = os.Remove(tmp)
+	if err := writeUsageStateAtomic(u.opts.StatePath, data); err != nil {
+		fmt.Fprintf(os.Stderr, "agent-coord: usage state save failed: %v\n", err)
 		return
 	}
 	u.dirty = false
@@ -368,6 +414,21 @@ type fileScanResult struct {
 
 const scanBufSize = 256 * 1024
 
+var scanBufPool = sync.Pool{
+	New: func() any {
+		return bufio.NewReaderSize(nil, scanBufSize)
+	},
+}
+
+func getScanBufReader() *bufio.Reader {
+	return scanBufPool.Get().(*bufio.Reader)
+}
+
+func putScanBufReader(br *bufio.Reader) {
+	br.Reset(nil)
+	scanBufPool.Put(br)
+}
+
 // readLineReuse reads the next '\n'-terminated line from r with zero
 // allocation whenever the line fits inside r's internal buffer.
 func readLineReuse(r *bufio.Reader, scratch *[]byte) (line []byte, complete bool, err error) {
@@ -468,62 +529,424 @@ func executeFileScanTask(task fileScanTask, prices *PriceTable, seen *SeenRespon
 	return fileScanResult{task: task, offset: offset, ctx: ctx, out: out}
 }
 
-// Scan incrementally reads new log data across all 7 agents and updates
-// buckets and local limit snapshots.
-func (u *UsageTracker) Scan(now int64) {
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	u.ensureLoaded()
-	if now <= 0 {
-		now = time.Now().Unix()
+func cloneTrackedFile(tf *TrackedFile) *TrackedFile {
+	if tf == nil {
+		return nil
 	}
-	cutoff := now - int64(u.opts.Retention)*86400
+	cp := *tf
+	cp.Ctx = cloneParseCtx(tf.Ctx)
+	if cp.Ctx.Sum.Cost != nil {
+		c := *cp.Ctx.Sum.Cost
+		cp.Ctx.Sum.Cost = &c
+	}
+	return &cp
+}
 
-	// 0. Load agy conversation workspace/title/parent metadata so agy sessions
-	//    resolve real repo names instead of "unknown" (both pre- and post-scan).
-	agyMeta := u.loadAgyMetadataLocked()
-	u.applyAgyMetadataLocked(agyMeta)
+func cloneOpenCodeState(st *OpenCodeState) *OpenCodeState {
+	if st == nil {
+		return nil
+	}
+	cp := *st
+	if len(st.RecentIDs) > 0 {
+		cp.RecentIDs = make(map[string]int64, len(st.RecentIDs))
+		for k, v := range st.RecentIDs {
+			cp.RecentIDs[k] = v
+		}
+	} else if st.RecentIDs != nil {
+		cp.RecentIDs = map[string]int64{}
+	}
+	return &cp
+}
 
-	// 1. Discover changed JSONL / JSON log files in deterministic order.
-	ompSessions := filepath.Join(u.opts.HomeDir, ".omp", "agent", "sessions")
+type discoveredLogFile struct {
+	kind          string
+	path          string
+	size          int64
+	mtimeNS       int64
+	mtimeUnix     int64
+	grokUsagePath string
+	auxSize       int64
+	auxMtime      int64
+}
+
+func discoverLogFiles(homeDir string, patterns []logPattern) []discoveredLogFile {
+	ompSessions := filepath.Join(homeDir, ".omp", "agent", "sessions")
 	seenFiles := map[string]bool{}
-	var tasks []fileScanTask
-	for _, pat := range u.logPatterns() {
+	var out []discoveredLogFile
+	for _, pat := range patterns {
 		matches, _ := filepath.Glob(pat.glob)
 		for _, path := range matches {
 			if seenFiles[path] || isRemoteOmpMirror(ompSessions, path) {
 				continue
 			}
 			seenFiles[path] = true
-			switch pat.kind {
-			case "agy":
-				u.transferAgyConversationLocked(path)
-			case "grok":
-				u.transferGrokSessionLocked(path)
+			info, err := os.Stat(path)
+			if err != nil || info.IsDir() {
+				continue
 			}
-			if task, ok := u.prepareFileTaskLocked(pat.kind, path, cutoff); ok {
-				if pat.kind == "agy" {
-					applyAgyMetaToTask(agyMeta, path, &task.ctx)
+			d := discoveredLogFile{
+				kind:      pat.kind,
+				path:      path,
+				size:      info.Size(),
+				mtimeNS:   info.ModTime().UnixNano(),
+				mtimeUnix: info.ModTime().Unix(),
+			}
+			if pat.kind == "grok" {
+				gp := filepath.Join(filepath.Dir(path), "usage.json")
+				if ainfo, err := os.Stat(gp); err == nil {
+					d.grokUsagePath = gp
+					d.auxSize = ainfo.Size()
+					d.auxMtime = ainfo.ModTime().UnixNano()
 				}
-				tasks = append(tasks, task)
+			}
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+type openCodeDBStat struct {
+	dbPath   string
+	dbSize   int64
+	dbMtime  int64
+	walSize  int64
+	walMtime int64
+}
+
+func statOpenCodeDBs(dbs []string) []openCodeDBStat {
+	var out []openCodeDBStat
+	for _, dbPath := range dbs {
+		info, err := os.Stat(dbPath)
+		if err != nil || info.IsDir() {
+			continue
+		}
+		var walSize, walMtime int64
+		if wi, err := os.Stat(dbPath + "-wal"); err == nil {
+			walSize, walMtime = wi.Size(), wi.ModTime().UnixNano()
+		}
+		out = append(out, openCodeDBStat{
+			dbPath:   dbPath,
+			dbSize:   info.Size(),
+			dbMtime:  info.ModTime().UnixNano(),
+			walSize:  walSize,
+			walMtime: walMtime,
+		})
+	}
+	return out
+}
+
+type openCodeScanJob struct {
+	stat   openCodeDBStat
+	schema *openCodeSchema
+	st     *OpenCodeState
+}
+
+type openCodeScanResult struct {
+	dbPath  string
+	schema  *openCodeSchema
+	st      *OpenCodeState
+	buckets []struct {
+		ts    int64
+		model string
+		repo  string
+		usage TokenUsage
+	}
+	updated bool
+}
+
+func executeOpenCodeScanJob(job openCodeScanJob, cutoff int64, prices *PriceTable) openCodeScanResult {
+	res := openCodeScanResult{dbPath: job.stat.dbPath, schema: job.schema}
+	schema := job.schema
+	if schema == nil {
+		raw, err := sqlite3RunFn(job.stat.dbPath, openCodeProbeSQL)
+		if err != nil {
+			return res
+		}
+		schema = probeOpenCodeSchema(splitSQLiteASCII(raw))
+		if schema == nil {
+			return res
+		}
+		res.schema = schema
+	}
+	st := job.st
+	if st == nil {
+		st = &OpenCodeState{RecentIDs: map[string]int64{}}
+	}
+	if st.RecentIDs == nil {
+		st.RecentIDs = map[string]int64{}
+	}
+	loMS := max(cutoff*1000, st.CursorMS-openCodeLookbackMS)
+	if st.CursorMS == 0 {
+		loMS = cutoff * 1000
+	}
+	for page := 0; page < 20; page++ {
+		raw, err := sqlite3RunFn(job.stat.dbPath, buildOpenCodeQuerySQL(schema, loMS))
+		if err != nil {
+			return res
+		}
+		msgs := parseOpenCodeRows(splitSQLiteASCII(raw), prices)
+		added := 0
+		for _, m := range msgs {
+			if _, done := st.RecentIDs[m.ID]; done {
+				continue
+			}
+			st.RecentIDs[m.ID] = m.CompletedMS
+			if m.CompletedMS > st.CursorMS {
+				st.CursorMS = m.CompletedMS
+			}
+			ts := m.CompletedMS / 1000
+			if ts >= cutoff {
+				res.buckets = append(res.buckets, struct {
+					ts    int64
+					model string
+					repo  string
+					usage TokenUsage
+				}{ts: ts, model: m.Model, repo: repoLabel(m.Cwd), usage: m.Usage})
+			}
+			added++
+		}
+		if len(msgs) < openCodeBatch || added == 0 {
+			break
+		}
+		loMS = st.CursorMS
+	}
+	pruneBefore := st.CursorMS - 2*openCodeLookbackMS
+	for id, ts := range st.RecentIDs {
+		if ts < pruneBefore {
+			delete(st.RecentIDs, id)
+		}
+	}
+	st.DBSize = job.stat.dbSize
+	st.DBMtime = job.stat.dbMtime
+	st.WALSize = job.stat.walSize
+	st.WALMtime = job.stat.walMtime
+	res.st = st
+	res.updated = true
+	return res
+}
+
+type surfaceStage struct {
+	tracker       *UsageTracker
+	origFileKeys  map[string]struct{}
+	includeLimits bool
+}
+
+func (u *UsageTracker) newSurfaceStageLocked(
+	fileKinds func(kind string) bool,
+	ocPrefix string,
+	shareSeen bool,
+	includeLimits bool,
+) surfaceStage {
+	st := emptyUsageState()
+	st.Seen.Keys = nil
+	if shareSeen {
+		// Read-only view of u.state.Seen.Keys (safe while u.scanMu is held).
+		st.Seen.base = u.state.Seen.Keys
+	}
+	var origKeys map[string]struct{}
+	if fileKinds != nil {
+		for path, tf := range u.state.Files {
+			if tf != nil && fileKinds(tf.Kind) {
+				st.Files[path] = cloneTrackedFile(tf)
+				if origKeys == nil {
+					origKeys = make(map[string]struct{}, 8)
+				}
+				origKeys[path] = struct{}{}
 			}
 		}
 	}
+	if ocPrefix != "" {
+		for k, oc := range u.state.OpenCode {
+			if strings.HasPrefix(k, ocPrefix) {
+				st.OpenCode[k] = cloneOpenCodeState(oc)
+			}
+		}
+	}
+	if includeLimits {
+		for k, lim := range u.state.Limits {
+			if lim != nil {
+				cp := *lim
+				st.Limits[k] = &cp
+			}
+		}
+	}
+	return surfaceStage{
+		tracker: &UsageTracker{
+			opts:    u.opts,
+			prices:  u.prices,
+			state:   st,
+			loaded:  true,
+			schemas: map[string]*openCodeSchema{},
+		},
+		origFileKeys:  origKeys,
+		includeLimits: includeLimits,
+	}
+}
 
-	// 2. Scan changed files (in parallel when >=2 files need work) and
-	//    overlap OpenCode SQLite queries with file workers when possible.
+func (u *UsageTracker) mergeSurfaceStageLocked(stage surfaceStage) {
+	tr := stage.tracker
+	if !tr.dirty && len(tr.state.Seen.Keys) == 0 {
+		return
+	}
+	for k := range stage.origFileKeys {
+		if _, ok := tr.state.Files[k]; !ok {
+			delete(u.state.Files, k)
+		}
+	}
+	for k, tf := range tr.state.Files {
+		u.state.Files[k] = tf
+	}
+	for k, oc := range tr.state.OpenCode {
+		u.state.OpenCode[k] = oc
+	}
+	for k, b := range tr.state.Buckets {
+		if b == nil {
+			continue
+		}
+		if existing := u.state.Buckets[k]; existing != nil {
+			existing.Usage.Add(b.Usage)
+		} else {
+			u.state.Buckets[k] = b
+		}
+	}
+	if len(tr.state.Seen.Keys) > 0 {
+		if u.state.Seen.Keys == nil {
+			u.state.Seen.Keys = map[string]int64{}
+		}
+		for k, ts := range tr.state.Seen.Keys {
+			if _, exists := u.state.Seen.Keys[k]; !exists {
+				u.state.Seen.Keys[k] = ts
+			}
+		}
+	}
+	if stage.includeLimits {
+		for _, lim := range tr.state.Limits {
+			if lim != nil {
+				u.recordLimitLocked(*lim)
+			}
+		}
+	}
+	if tr.dirty {
+		u.dirty = true
+	}
+}
+
+// Scan incrementally reads new log data across all supported agents and updates
+// buckets and local limit snapshots. Heavy filesystem, JSONL, SQLite, and disk
+// save I/O executes outside u.mu so concurrent Query/analytics readers do not
+// stall during scans.
+func (u *UsageTracker) Scan(now int64) {
+	u.scanMu.Lock()
+	defer u.scanMu.Unlock()
+
+	if now <= 0 {
+		now = time.Now().Unix()
+	}
+
+	// Phase 0: Snapshot scan configuration under a brief lock.
+	u.mu.Lock()
+	u.ensureLoaded()
+	homeDir := u.opts.HomeDir
+	retention := u.opts.Retention
+	prices := u.prices
+	patterns := u.logPatterns()
+	ocDBPaths := u.openCodeDBs()
+	prevMetaCached := u.agyMetaCached
+	prevMetaKey := u.agyMetaKey
+	prevMetaData := u.agyMetaData
+	u.mu.Unlock()
+
+	cutoff := now - int64(retention)*86400
+
+	// Phase 0b (outside u.mu): Load agy metadata only when history.jsonl or
+	// conversation_summaries.db(+wal) changed, and discover log files + OpenCode DBs.
+	curMetaKey := statAgyMetaKey(homeDir)
+	agyMeta := prevMetaData
+	agyMetaUpdated := false
+	if !prevMetaCached || curMetaKey != prevMetaKey {
+		agyMeta = loadAgyMetadata(homeDir)
+		agyMetaUpdated = true
+	}
+	discovered := discoverLogFiles(homeDir, patterns)
+	ocStats := statOpenCodeDBs(ocDBPaths)
+
+	// Phase 1 (brief lock): Prepare changed file tasks and OpenCode scan jobs.
+	u.mu.Lock()
+	if agyMetaUpdated {
+		u.agyMetaCached = true
+		u.agyMetaKey = curMetaKey
+		u.agyMetaData = agyMeta
+	}
+	u.applyAgyMetadataLocked(agyMeta)
+
+	var tasks []fileScanTask
+	for _, d := range discovered {
+		switch d.kind {
+		case "agy":
+			u.transferAgyConversationLocked(d.path)
+		case "grok":
+			u.transferGrokSessionLocked(d.path)
+		}
+		tf := u.state.Files[d.path]
+		if tf == nil && d.mtimeUnix < cutoff {
+			continue
+		}
+		if tf != nil && tf.Size == d.size && tf.MtimeNS == d.mtimeNS &&
+			(d.kind != "grok" || (tf.AuxSize == d.auxSize && tf.AuxMtime == d.auxMtime)) {
+			continue
+		}
+		task := fileScanTask{
+			kind:      d.kind,
+			path:      d.path,
+			size:      d.size,
+			mtimeNS:   d.mtimeNS,
+			mtimeUnix: d.mtimeUnix,
+			auxSize:   d.auxSize,
+			auxMtime:  d.auxMtime,
+		}
+		if d.kind == "grok" && d.grokUsagePath != "" && (tf == nil || tf.AuxSize != d.auxSize || tf.AuxMtime != d.auxMtime) {
+			task.grokUsagePath = d.grokUsagePath
+		}
+		if tf != nil {
+			task.offset = tf.Offset
+			task.ctx = cloneParseCtx(tf.Ctx)
+		}
+		if d.kind == "agy" {
+			applyAgyMetaToTask(agyMeta, d.path, &task.ctx)
+		}
+		tasks = append(tasks, task)
+	}
+
+	var ocJobs []openCodeScanJob
+	for _, stInfo := range ocStats {
+		st := u.state.OpenCode[stInfo.dbPath]
+		if st != nil && st.DBSize == stInfo.dbSize && st.DBMtime == stInfo.dbMtime &&
+			st.WALSize == stInfo.walSize && st.WALMtime == stInfo.walMtime {
+			continue
+		}
+		ocJobs = append(ocJobs, openCodeScanJob{
+			stat:   stInfo,
+			schema: u.schemas[stInfo.dbPath],
+			st:     cloneOpenCodeState(st),
+		})
+	}
+	u.mu.Unlock()
+
+	// Phase 2 (outside u.mu): Scan changed files (in parallel when >=2) while
+	// running OpenCode SQLite queries on this goroutine.
+	results := make([]fileScanResult, len(tasks))
+	var ocResults []openCodeScanResult
 	if len(tasks) <= 1 {
 		if len(tasks) == 1 {
-			br := bufio.NewReaderSize(nil, scanBufSize)
+			br := getScanBufReader()
 			var scratch []byte
-			res := executeFileScanTask(tasks[0], u.prices, &u.state.Seen, br, &scratch)
-			u.applyFileScanResultLocked(res, cutoff)
+			results[0] = executeFileScanTask(tasks[0], prices, nil, br, &scratch)
+			putScanBufReader(br)
 		}
-		for _, dbPath := range u.openCodeDBs() {
-			u.scanOpenCodeLocked(dbPath, cutoff)
+		for _, job := range ocJobs {
+			ocResults = append(ocResults, executeOpenCodeScanJob(job, cutoff, prices))
 		}
 	} else {
-		results := make([]fileScanResult, len(tasks))
 		workers := min(len(tasks), max(2, runtime.NumCPU()))
 		var next atomic.Int64
 		var wg sync.WaitGroup
@@ -531,7 +954,8 @@ func (u *UsageTracker) Scan(now int64) {
 		for w := 0; w < workers; w++ {
 			go func() {
 				defer wg.Done()
-				br := bufio.NewReaderSize(nil, scanBufSize)
+				br := getScanBufReader()
+				defer putScanBufReader(br)
 				var scratch []byte
 				for {
 					idx := int(next.Add(1) - 1)
@@ -540,33 +964,76 @@ func (u *UsageTracker) Scan(now int64) {
 					}
 					// Pass seen=nil so Claude cross-file dedup happens deterministically
 					// during the ordered merge below with zero lock contention.
-					results[idx] = executeFileScanTask(tasks[idx], u.prices, nil, br, &scratch)
+					results[idx] = executeFileScanTask(tasks[idx], prices, nil, br, &scratch)
 				}
 			}()
 		}
-		// Run OpenCode SQLite reads on the coordinator goroutine while file workers run.
-		dbs := u.openCodeDBs()
-		for _, dbPath := range dbs {
-			u.scanOpenCodeLocked(dbPath, cutoff)
+		for _, job := range ocJobs {
+			ocResults = append(ocResults, executeOpenCodeScanJob(job, cutoff, prices))
 		}
 		wg.Wait()
-		for _, res := range results {
-			u.applyFileScanResultLocked(res, cutoff)
+	}
+
+	// Phase 2 merge + snapshot disjoint staging trackers for surface scanners.
+	u.mu.Lock()
+	for _, res := range results {
+		u.applyFileScanResultLocked(res, cutoff)
+	}
+	for _, res := range ocResults {
+		if res.schema != nil {
+			u.schemas[res.dbPath] = res.schema
+		}
+		if res.updated {
+			u.state.OpenCode[res.dbPath] = res.st
+			for _, b := range res.buckets {
+				u.addBucketLocked(b.ts, "opencode", b.model, b.repo, b.usage)
+			}
+			u.dirty = true
 		}
 	}
 
-	// 2b. Scan additional coding-agent surfaces (VS Code Copilot Chat, Gemini CLI,
-	//     Cursor IDE/CLI, Grok Build Desktop, Amp, Hermes, and Desktop IDE apps).
-	u.scanVSCodeCopilotLocked(cutoff)
-	u.scanGeminiCLILocked(cutoff)
-	u.scanCursorLocked(cutoff)
-	u.scanExtraAgentsLocked(cutoff)
-	u.scanDesktopAppsLocked(cutoff)
+	stageVSCode := u.newSurfaceStageLocked(func(k string) bool { return k == "vscode-copilot" }, "", false, false)
+	stageGemini := u.newSurfaceStageLocked(func(k string) bool { return k == "gemini" }, "", true, false)
+	stageCursor := u.newSurfaceStageLocked(func(k string) bool { return k == "cursor" || k == "cursor-agent" }, "cursor", true, false)
+	stageExtra := u.newSurfaceStageLocked(func(k string) bool { return k == "grok" || k == "amp" || k == "hermes" }, "hermes:", false, false)
+	stageDesktop := u.newSurfaceStageLocked(func(k string) bool { return k == "claude" || k == "agy" }, "", true, true)
+	u.mu.Unlock()
 
-	// 2c. Apply agy workspace/title/parent metadata to any newly discovered agy sessions.
+	// Phase 2b (outside u.mu): Run disjoint surface scanners in parallel.
+	// SQLite-using surfaces (Cursor + Extra/Hermes) run sequentially on this
+	// goroutine so sqlite3RunFn is never invoked concurrently across goroutines,
+	// while file-only surfaces (VS Code, Gemini, Desktop) run in parallel.
+	var swg sync.WaitGroup
+	swg.Add(3)
+	go func() {
+		defer swg.Done()
+		stageVSCode.tracker.scanVSCodeCopilotLocked(cutoff)
+	}()
+	go func() {
+		defer swg.Done()
+		stageGemini.tracker.scanGeminiCLILocked(cutoff)
+	}()
+	go func() {
+		defer swg.Done()
+		stageDesktop.tracker.scanDesktopAppsLocked(cutoff)
+	}()
+	stageCursor.tracker.scanCursorLocked(cutoff)
+	stageExtra.tracker.scanExtraAgentsLocked(cutoff)
+	swg.Wait()
+
+	// Phase 3 (brief lock): Merge surface results in deterministic order, apply
+	// agy metadata, prune expired entries, and marshal state if dirty.
+	var savePath string
+	var saveData []byte
+	u.mu.Lock()
+	u.mergeSurfaceStageLocked(stageVSCode)
+	u.mergeSurfaceStageLocked(stageGemini)
+	u.mergeSurfaceStageLocked(stageCursor)
+	u.mergeSurfaceStageLocked(stageExtra)
+	u.mergeSurfaceStageLocked(stageDesktop)
+
 	u.applyAgyMetadataLocked(agyMeta)
 
-	// 3. Prune expired dedup keys and buckets.
 	u.state.Seen.Prune(now - seenRetentionSec)
 	for k, b := range u.state.Buckets {
 		if b.TS < cutoff {
@@ -575,7 +1042,26 @@ func (u *UsageTracker) Scan(now int64) {
 		}
 	}
 	u.lastScan = now
-	u.saveLocked()
+	if u.dirty && u.opts.StatePath != "" {
+		if data, err := json.Marshal(u.state); err != nil {
+			fmt.Fprintf(os.Stderr, "agent-coord: usage state marshal failed: %v\n", err)
+		} else {
+			savePath = u.opts.StatePath
+			saveData = data
+			u.dirty = false
+		}
+	}
+	u.mu.Unlock()
+
+	// Phase 4 (outside u.mu): Atomic state write on disk.
+	if len(saveData) > 0 {
+		if err := writeUsageStateAtomic(savePath, saveData); err != nil {
+			fmt.Fprintf(os.Stderr, "agent-coord: usage state save failed: %v\n", err)
+			u.mu.Lock()
+			u.dirty = true
+			u.mu.Unlock()
+		}
+	}
 }
 
 type agyMetaEntry struct {
@@ -584,15 +1070,53 @@ type agyMetaEntry struct {
 	Parent string
 }
 
+func statAgyMetaKey(homeDir string) agyMetaCacheKey {
+	var key agyMetaCacheKey
+	if homeDir == "" {
+		return key
+	}
+	base := filepath.Join(homeDir, ".gemini", "antigravity-cli")
+	if info, err := os.Stat(filepath.Join(base, "history.jsonl")); err == nil && !info.IsDir() {
+		key.histExists = true
+		key.histSize = info.Size()
+		key.histMtime = info.ModTime().UnixNano()
+	}
+	dbPath := filepath.Join(base, "conversation_summaries.db")
+	if info, err := os.Stat(dbPath); err == nil && !info.IsDir() {
+		key.dbExists = true
+		key.dbSize = info.Size()
+		key.dbMtime = info.ModTime().UnixNano()
+	}
+	if info, err := os.Stat(dbPath + "-wal"); err == nil && !info.IsDir() {
+		key.walExists = true
+		key.walSize = info.Size()
+		key.walMtime = info.ModTime().UnixNano()
+	}
+	return key
+}
+
 // loadAgyMetadataLocked reads workspace paths, titles, and parent conversation
 // IDs for agy sessions from ~/.gemini/antigravity-cli/history.jsonl and
-// ~/.gemini/antigravity-cli/conversation_summaries.db (read-only).
+// ~/.gemini/antigravity-cli/conversation_summaries.db (read-only), caching by
+// (mtime, size) across repeated calls.
 func (u *UsageTracker) loadAgyMetadataLocked() map[string]agyMetaEntry {
+	key := statAgyMetaKey(u.opts.HomeDir)
+	if u.agyMetaCached && key == u.agyMetaKey {
+		return u.agyMetaData
+	}
+	out := loadAgyMetadata(u.opts.HomeDir)
+	u.agyMetaCached = true
+	u.agyMetaKey = key
+	u.agyMetaData = out
+	return out
+}
+
+func loadAgyMetadata(homeDir string) map[string]agyMetaEntry {
 	out := map[string]agyMetaEntry{}
-	if u.opts.HomeDir == "" {
+	if homeDir == "" {
 		return out
 	}
-	base := filepath.Join(u.opts.HomeDir, ".gemini", "antigravity-cli")
+	base := filepath.Join(homeDir, ".gemini", "antigravity-cli")
 
 	// 1. Plaintext history.jsonl (conversationId + workspace).
 	histPath := filepath.Join(base, "history.jsonl")

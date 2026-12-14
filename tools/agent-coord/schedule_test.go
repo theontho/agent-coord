@@ -416,3 +416,56 @@ func BenchmarkPlanLine(b *testing.B) {
 		c.planLine(c.State.Queue)
 	}
 }
+
+func TestAdmitCacheMatchesUncachedProjectedFitAndInvalidatesOnGrant(t *testing.T) {
+	f := newFixture(t)
+	f.clock.freeze(100000)
+	f.c.capacity = func() (float64, int64) { return 16, 64 * GiB }
+	f.c.config.ReservationDepth = 3
+
+	// Start 2 holders: one overdue, one running with headroom & expect.
+	f.ask(6, m("agent", "h1", "label", "old", "expect", 60.0))
+	f.ask(6, m("agent", "h2", "label", "run", "expect", 600.0))
+	f.setBusy(12)
+	f.clock.advance(120) // h1 is now overdue (120 > 60)
+
+	// Queue a blocked head (needs 12 cores), a small quick job that should backfill
+	// (short expect), and a long job that must wait behind head.
+	head := f.ask(12, m("agent", "head", "label", "big", "expect", 1200.0))
+	if head["state"] != "waiting" {
+		t.Fatalf("expected head waiting, got %v", head)
+	}
+	quick := f.ask(2, m("agent", "q1", "label", "quick", "expect", 30.0))
+	long := f.ask(3, m("agent", "q2", "label", "long", "expect", 3600.0))
+
+	// Quick job (<= BackfillCores) backfills immediately, invalidating the cache;
+	// long job must still be evaluated against the post-grant lease set.
+	if quick["state"] != "granted" {
+		t.Fatalf("expected quick job granted, got %v", quick)
+	}
+	if long["state"] != "waiting" {
+		t.Fatalf("expected long job waiting behind overdue holder/head, got %v", long)
+	}
+
+	// Verify cached vs uncached projectedFit agreement across ending subsets.
+	f.c.mu.Lock()
+	defer f.c.mu.Unlock()
+	cache := newAdmitCache()
+	probeHead := &Lease{ID: "P", Cores: 10, Mem: 8 * GiB}
+	probeReq := &Lease{ID: "R", Cores: 2, Mem: 4 * GiB}
+	subsets := [][]*Lease{
+		nil,
+		{f.c.State.Leases[0]},
+		{f.c.State.Leases[1]},
+		append([]*Lease{}, f.c.State.Leases...),
+	}
+	for i, ending := range subsets {
+		for _, req := range []*Lease{nil, probeReq} {
+			got := f.c.projectedFitCached(probeHead, ending, req, cache)
+			want := f.c.projectedFit(probeHead, ending, req)
+			if got != want {
+				t.Fatalf("subset %d req=%v: cached=%v want=%v", i, req != nil, got, want)
+			}
+		}
+	}
+}

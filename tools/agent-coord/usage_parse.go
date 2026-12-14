@@ -130,6 +130,7 @@ type ParseOut struct {
 // subagents, and backgrounded sessions using FNV-1a hashes (7-day retention).
 type SeenResponses struct {
 	Keys map[string]int64 `json:"keys"` // hex fnv64a -> unix ts
+	base map[string]int64 // optional read-only snapshot for zero-copy parallel staging
 }
 
 const seenRetentionSec = 7 * 86400
@@ -144,10 +145,15 @@ func (s *SeenResponses) First(key string, ts int64) bool {
 	if s == nil {
 		return true
 	}
+	hk := fnvKey(key)
+	if s.base != nil {
+		if _, exists := s.base[hk]; exists {
+			return false
+		}
+	}
 	if s.Keys == nil {
 		s.Keys = map[string]int64{}
 	}
-	hk := fnvKey(key)
 	if _, exists := s.Keys[hk]; exists {
 		return false
 	}
@@ -182,6 +188,9 @@ func parseUsageTime(v any) int64 {
 		s := strings.TrimSpace(x)
 		if s == "" {
 			return 0
+		}
+		if ts, ok := parseISO8601Bytes([]byte(s)); ok {
+			return ts
 		}
 		if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
 			return t.Unix()
@@ -316,6 +325,81 @@ func parseAgentLine(kind string, line []byte, ctx *ParseCtx, seen *SeenResponses
 	}
 }
 
+// rawStr holds either an unescaped raw byte slice from the JSON line or an
+// already-decoded Go string (only populated when escapes are present).
+type rawStr struct {
+	raw     []byte
+	decoded string
+	escaped bool
+}
+
+func (r *rawStr) read(s *jsonFilterScanner) {
+	raw, esc, isStr := s.readStringBytes()
+	if !isStr || len(raw) == 0 {
+		*r = rawStr{}
+		return
+	}
+	if !esc {
+		*r = rawStr{raw: raw}
+		return
+	}
+	var out string
+	if err := json.Unmarshal(raw, &out); err != nil {
+		s.failed = true
+		return
+	}
+	*r = rawStr{decoded: out, escaped: true}
+}
+
+func (r rawStr) empty() bool {
+	if r.escaped {
+		return r.decoded == ""
+	}
+	return len(r.raw) == 0
+}
+
+func (r rawStr) str() string {
+	if r.escaped {
+		return r.decoded
+	}
+	if len(r.raw) == 0 {
+		return ""
+	}
+	return string(r.raw)
+}
+
+func (r rawStr) applyNonEmpty(dst *string) {
+	if r.escaped {
+		setNonEmpty(dst, r.decoded)
+		return
+	}
+	raw := r.raw
+	if len(raw) == 0 {
+		return
+	}
+	if len(raw) > 512 {
+		raw = raw[:512]
+	}
+	if len(*dst) == len(raw) && *dst == string(raw) {
+		return
+	}
+	*dst = string(raw)
+}
+
+func (r rawStr) eqBytes(want []byte) bool {
+	if r.escaped {
+		return len(r.decoded) == len(want) && r.decoded == string(want)
+	}
+	return bytes.Equal(r.raw, want)
+}
+
+func (r rawStr) len() int {
+	if r.escaped {
+		return len(r.decoded)
+	}
+	return len(r.raw)
+}
+
 func keepClaudeJSON(depth int, key []byte) bool {
 	switch depth {
 	case 0:
@@ -379,48 +463,179 @@ func parseClaudeLine(line []byte, ctx *ParseCtx, seen *SeenResponses, prices *Pr
 			return
 		}
 	}
-	v, ok := parseJSONFiltered(line, keepClaudeJSON)
+
+	const (
+		claudeTypeNone = iota
+		claudeTypeTitle
+		claudeTypeAssistant
+	)
+	var (
+		lineType    int
+		customTitle rawStr
+		aiTitle     rawStr
+		sessionID   rawStr
+		cwd         rawStr
+		gitBranch   rawStr
+		requestID   rawStr
+		isSidechain bool
+		ts          int64
+		hasMsg      bool
+		msgID       rawStr
+		model       rawStr
+		stopReason  rawStr
+		hasUsage    bool
+		us          TokenUsage
+		ephem1h     int64
+		webSearches int64
+		usOnly      bool
+		fast        bool
+	)
+
+	ok := scanJSONObject(line, func(key []byte, s *jsonFilterScanner) bool {
+		switch string(key) {
+		case "type":
+			var ty rawStr
+			ty.read(s)
+			switch {
+			case ty.eqBytes([]byte("assistant")):
+				lineType = claudeTypeAssistant
+			case ty.eqBytes([]byte("ai-title")), ty.eqBytes([]byte("custom-title")):
+				lineType = claudeTypeTitle
+			default:
+				lineType = claudeTypeNone
+			}
+			return true
+		case "customTitle":
+			customTitle.read(s)
+			return true
+		case "aiTitle":
+			aiTitle.read(s)
+			return true
+		case "sessionId":
+			sessionID.read(s)
+			return true
+		case "cwd":
+			cwd.read(s)
+			return true
+		case "gitBranch":
+			gitBranch.read(s)
+			return true
+		case "isSidechain":
+			isSidechain = s.readBool()
+			return true
+		case "timestamp":
+			ts = s.readTimestamp()
+			return true
+		case "requestId":
+			requestID.read(s)
+			return true
+		case "message":
+			hasMsg = s.scanSubObject(1, func(mk []byte, ms *jsonFilterScanner) bool {
+				switch string(mk) {
+				case "id":
+					msgID.read(ms)
+					return true
+				case "model":
+					model.read(ms)
+					return true
+				case "stop_reason":
+					stopReason.read(ms)
+					return true
+				case "usage":
+					hasUsage = ms.scanSubObject(2, func(uk []byte, uss *jsonFilterScanner) bool {
+						switch string(uk) {
+						case "input_tokens":
+							us.Input = uss.readInt64()
+							return true
+						case "output_tokens":
+							us.Output = uss.readInt64()
+							return true
+						case "cache_read_input_tokens":
+							us.CacheRead = uss.readInt64()
+							return true
+						case "cache_creation_input_tokens":
+							us.CacheWrite = uss.readInt64()
+							return true
+						case "output_tokens_details":
+							uss.scanSubObject(3, func(dk []byte, ds *jsonFilterScanner) bool {
+								if bytes.Equal(dk, []byte("thinking_tokens")) {
+									us.Reasoning = ds.readInt64()
+									return true
+								}
+								return false
+							})
+							return true
+						case "cache_creation":
+							uss.scanSubObject(3, func(ck []byte, cs *jsonFilterScanner) bool {
+								if bytes.Equal(ck, []byte("ephemeral_1h_input_tokens")) {
+									ephem1h = cs.readInt64()
+									return true
+								}
+								return false
+							})
+							return true
+						case "server_tool_use":
+							uss.scanSubObject(3, func(sk []byte, ss *jsonFilterScanner) bool {
+								if bytes.Equal(sk, []byte("web_search_requests")) {
+									webSearches = ss.readInt64()
+									return true
+								}
+								return false
+							})
+							return true
+						case "inference_geo":
+							usOnly = uss.readStringEquals([]byte("us"))
+							return true
+						case "speed":
+							fast = uss.readStringEquals([]byte("fast"))
+							return true
+						}
+						return false
+					})
+					return true
+				}
+				return false
+			})
+			return true
+		}
+		return false
+	})
 	if !ok {
 		return
 	}
-	ty := strAt(v, "type")
-	if ty == "ai-title" || ty == "custom-title" {
-		t := strAt(v, "customTitle")
-		if t == "" {
-			t = strAt(v, "aiTitle")
+	if lineType == claudeTypeTitle {
+		if !customTitle.empty() {
+			customTitle.applyNonEmpty(&ctx.Title)
+		} else {
+			aiTitle.applyNonEmpty(&ctx.Title)
 		}
-		setNonEmpty(&ctx.Title, t)
 		return
 	}
-	if ty != "assistant" {
+	if lineType != claudeTypeAssistant {
 		return
 	}
-	setNonEmpty(&ctx.Session, strAt(v, "sessionId"))
-	setNonEmpty(&ctx.Cwd, strAt(v, "cwd"))
-	setNonEmpty(&ctx.Branch, strAt(v, "gitBranch"))
-	if b, ok := v["isSidechain"].(bool); ok && b {
+	sessionID.applyNonEmpty(&ctx.Session)
+	cwd.applyNonEmpty(&ctx.Cwd)
+	gitBranch.applyNonEmpty(&ctx.Branch)
+	if isSidechain {
 		ctx.Sub = true
 	}
-	msg, ok := v["message"].(map[string]any)
-	if !ok {
+	if !hasMsg {
 		return
 	}
-	switch strAt(msg, "stop_reason") {
-	case "":
-	case "tool_use":
-		ctx.TurnOpen = true
-	default:
-		ctx.TurnOpen = false
+	if !stopReason.empty() {
+		if stopReason.eqBytes([]byte("tool_use")) {
+			ctx.TurnOpen = true
+		} else {
+			ctx.TurnOpen = false
+		}
 	}
-	uObj, ok := msg["usage"].(map[string]any)
-	if !ok {
+	if !hasUsage {
 		return
 	}
-	ts := parseUsageTime(v["timestamp"])
-	model := strAt(msg, "model")
-	key := strAt(msg, "id") + "/" + strAt(v, "requestId")
 	deferredKey := ""
-	if len(key) > 1 {
+	if msgID.len()+requestID.len() > 0 {
+		key := msgID.str() + "/" + requestID.str()
 		if contains(ctx.LastIDs, key) {
 			return
 		}
@@ -436,20 +651,21 @@ func parseClaudeLine(line []byte, ctx *ParseCtx, seen *SeenResponses, prices *Pr
 			deferredKey = key
 		}
 	}
-	us := TokenUsage{
-		Input:      intAt(uObj, "input_tokens"),
-		Output:     intAt(uObj, "output_tokens"),
-		CacheRead:  intAt(uObj, "cache_read_input_tokens"),
-		CacheWrite: intAt(uObj, "cache_creation_input_tokens"),
-		Reasoning:  intAt(uObj, "output_tokens_details", "thinking_tokens"),
+	modelStr := ""
+	if !model.empty() {
+		if !model.escaped && len(ctx.Model) == len(model.raw) && ctx.Model == string(model.raw) {
+			modelStr = ctx.Model
+		} else {
+			modelStr = model.str()
+		}
 	}
 	extra := PriceExtra{
-		CacheWrite1h: min(intAt(uObj, "cache_creation", "ephemeral_1h_input_tokens"), us.CacheWrite),
-		WebSearches:  intAt(uObj, "server_tool_use", "web_search_requests"),
-		USOnly:       strAt(uObj, "inference_geo") == "us",
-		Fast:         strAt(uObj, "speed") == "fast",
+		CacheWrite1h: min(ephem1h, us.CacheWrite),
+		WebSearches:  webSearches,
+		USOnly:       usOnly,
+		Fast:         fast,
 	}
-	if cost, ok := prices.Estimate(model, us, extra); ok {
+	if cost, ok := prices.Estimate(modelStr, us, extra); ok {
 		us.Cost = &cost
 	}
 	if deferredKey != "" {
@@ -459,30 +675,61 @@ func parseClaudeLine(line []byte, ctx *ParseCtx, seen *SeenResponses, prices *Pr
 		if us.Turns == 0 {
 			us.Turns = 1
 		}
-		setNonEmpty(&ctx.Model, model)
+		setNonEmpty(&ctx.Model, modelStr)
 		out.Events = append(out.Events, UsageEvent{TS: ts, Model: ctx.Model, Usage: us, DedupeKey: deferredKey})
 		return
 	}
-	emitUsage(ctx, out, ts, model, us)
+	emitUsage(ctx, out, ts, modelStr, us)
 }
 
-func keepCodexJSON(depth int, key []byte) bool {
-	switch depth {
-	case 0:
-		switch string(key) {
-		case "type", "timestamp", "payload":
+type codexRateWindow struct {
+	hasPct  bool
+	usedPct float64
+	mins    int64
+	resets  int64
+}
+
+func scanCodexRateWindow(s *jsonFilterScanner, dst *codexRateWindow) bool {
+	return s.scanSubObject(3, func(k []byte, ws *jsonFilterScanner) bool {
+		switch string(k) {
+		case "used_percent":
+			if f, ok := ws.readFloat64(); ok {
+				dst.usedPct = f
+				dst.hasPct = true
+			}
+			return true
+		case "window_minutes":
+			dst.mins = ws.readInt64()
+			return true
+		case "resets_at":
+			dst.resets = ws.readInt64()
 			return true
 		}
 		return false
-	case 1:
-		switch string(key) {
-		case "id", "cwd", "git", "source", "model", "type", "rate_limits", "info":
+	})
+}
+
+func scanCodexTokenCounts(s *jsonFilterScanner, dst *[5]int64) bool {
+	return s.scanSubObject(3, func(k []byte, ts *jsonFilterScanner) bool {
+		switch string(k) {
+		case "input_tokens":
+			dst[0] = ts.readInt64()
+			return true
+		case "cached_input_tokens":
+			dst[1] = ts.readInt64()
+			return true
+		case "output_tokens":
+			dst[2] = ts.readInt64()
+			return true
+		case "reasoning_output_tokens":
+			dst[3] = ts.readInt64()
+			return true
+		case "cache_write_input_tokens":
+			dst[4] = ts.readInt64()
 			return true
 		}
 		return false
-	default:
-		return true
-	}
+	})
 }
 
 func parseCodexLine(line []byte, ctx *ParseCtx, prices *PriceTable, out *ParseOut) {
@@ -527,48 +774,183 @@ func parseCodexLine(line []byte, ctx *ParseCtx, prices *PriceTable, out *ParseOu
 			return
 		}
 	}
-	v, ok := parseJSONFiltered(line, keepCodexJSON)
-	if !ok {
-		return
-	}
-	p, ok := v["payload"].(map[string]any)
-	if !ok {
-		return
-	}
-	ts := parseUsageTime(v["timestamp"])
-	switch strAt(v, "type") {
-	case "session_meta":
-		setNonEmpty(&ctx.Session, strAt(p, "id"))
-		setNonEmpty(&ctx.Cwd, strAt(p, "cwd"))
-		setNonEmpty(&ctx.Branch, strAt(p, "git", "branch"))
-		if src, ok := p["source"].(map[string]any); ok && src["subagent"] != nil {
-			ctx.Sub = true
-			parentID := strAt(src, "subagent", "thread_spawn", "parent_thread_id")
-			if parentID == "" {
-				parentID = strAt(src, "subagent", "parent_thread_id")
+
+	const (
+		codexTypeNone = iota
+		codexTypeSessionMeta
+		codexTypeTurnContext
+		codexTypeEventMsg
+	)
+	var (
+		lineType      int
+		ts            int64
+		hasPayload    bool
+		pID           rawStr
+		pCwd          rawStr
+		pBranch       rawStr
+		pModel        rawStr
+		pIsTokenCount bool
+		hasSubagent   bool
+		parentThread1 rawStr
+		parentThread2 rawStr
+		hasRateLimits bool
+		rlPlan        rawStr
+		rlPrimary     codexRateWindow
+		rlSecondary   codexRateWindow
+		hasInfo       bool
+		hasTotal      bool
+		totCounts     [5]int64
+		hasLast       bool
+		lastCounts    [5]int64
+	)
+
+	ok := scanJSONObject(line, func(key []byte, s *jsonFilterScanner) bool {
+		switch string(key) {
+		case "type":
+			var lt rawStr
+			lt.read(s)
+			switch {
+			case lt.eqBytes([]byte("event_msg")):
+				lineType = codexTypeEventMsg
+			case lt.eqBytes([]byte("turn_context")):
+				lineType = codexTypeTurnContext
+			case lt.eqBytes([]byte("session_meta")):
+				lineType = codexTypeSessionMeta
+			default:
+				lineType = codexTypeNone
 			}
-			setNonEmpty(&ctx.ParentSession, parentID)
+			return true
+		case "timestamp":
+			ts = s.readTimestamp()
+			return true
+		case "payload":
+			hasPayload = s.scanSubObject(1, func(pk []byte, ps *jsonFilterScanner) bool {
+				switch string(pk) {
+				case "id":
+					pID.read(ps)
+					return true
+				case "cwd":
+					pCwd.read(ps)
+					return true
+				case "model":
+					pModel.read(ps)
+					return true
+				case "type":
+					pIsTokenCount = ps.readStringEquals([]byte("token_count"))
+					return true
+				case "git":
+					ps.scanSubObject(2, func(gk []byte, gs *jsonFilterScanner) bool {
+						if bytes.Equal(gk, []byte("branch")) {
+							pBranch.read(gs)
+							return true
+						}
+						return false
+					})
+					return true
+				case "source":
+					ps.scanSubObject(2, func(sk []byte, ss *jsonFilterScanner) bool {
+						if bytes.Equal(sk, []byte("subagent")) {
+							ss.skipWS()
+							if ss.i < len(ss.b) && bytes.HasPrefix(ss.b[ss.i:], []byte("null")) {
+								ss.i += 4
+								return true
+							}
+							hasSubagent = true
+							if ss.i < len(ss.b) && ss.b[ss.i] == '{' {
+								ss.scanObject(3, func(subk []byte, subs *jsonFilterScanner) bool {
+									switch string(subk) {
+									case "thread_spawn":
+										subs.scanSubObject(4, func(tk []byte, ts2 *jsonFilterScanner) bool {
+											if bytes.Equal(tk, []byte("parent_thread_id")) {
+												parentThread1.read(ts2)
+												return true
+											}
+											return false
+										})
+										return true
+									case "parent_thread_id":
+										parentThread2.read(subs)
+										return true
+									}
+									return false
+								})
+								return true
+							}
+							if !ss.skipValue(3) {
+								ss.failed = true
+							}
+							return true
+						}
+						return false
+					})
+					return true
+				case "rate_limits":
+					hasRateLimits = ps.scanSubObject(2, func(rk []byte, rs *jsonFilterScanner) bool {
+						switch string(rk) {
+						case "plan_type":
+							rlPlan.read(rs)
+							return true
+						case "primary":
+							scanCodexRateWindow(rs, &rlPrimary)
+							return true
+						case "secondary":
+							scanCodexRateWindow(rs, &rlSecondary)
+							return true
+						}
+						return false
+					})
+					return true
+				case "info":
+					hasInfo = ps.scanSubObject(2, func(ik []byte, is *jsonFilterScanner) bool {
+						switch string(ik) {
+						case "total_token_usage":
+							hasTotal = scanCodexTokenCounts(is, &totCounts)
+							return true
+						case "last_token_usage":
+							hasLast = scanCodexTokenCounts(is, &lastCounts)
+							return true
+						}
+						return false
+					})
+					return true
+				}
+				return false
+			})
+			return true
 		}
-	case "turn_context":
-		setNonEmpty(&ctx.Model, strAt(p, "model"))
-		setNonEmpty(&ctx.Cwd, strAt(p, "cwd"))
-	case "event_msg":
-		if strAt(p, "type") != "token_count" {
+		return false
+	})
+	if !ok || !hasPayload {
+		return
+	}
+
+	switch lineType {
+	case codexTypeSessionMeta:
+		pID.applyNonEmpty(&ctx.Session)
+		pCwd.applyNonEmpty(&ctx.Cwd)
+		pBranch.applyNonEmpty(&ctx.Branch)
+		if hasSubagent {
+			ctx.Sub = true
+			if !parentThread1.empty() {
+				parentThread1.applyNonEmpty(&ctx.ParentSession)
+			} else {
+				parentThread2.applyNonEmpty(&ctx.ParentSession)
+			}
+		}
+	case codexTypeTurnContext:
+		pModel.applyNonEmpty(&ctx.Model)
+		pCwd.applyNonEmpty(&ctx.Cwd)
+	case codexTypeEventMsg:
+		if !pIsTokenCount {
 			return
 		}
-		if rl, ok := p["rate_limits"].(map[string]any); ok {
-			plan := strAt(rl, "plan_type")
-			for _, k := range []string{"primary", "secondary"} {
-				w, ok := rl[k].(map[string]any)
-				if !ok {
+		if hasRateLimits {
+			plan := rlPlan.str()
+			for _, w := range [2]codexRateWindow{rlPrimary, rlSecondary} {
+				if !w.hasPct {
 					continue
 				}
-				pct, ok := floatAt(w, "used_percent")
-				if !ok {
-					continue
-				}
-				mins := intAt(w, "window_minutes")
-				name := windowName(mins)
+				name := windowName(w.mins)
 				if name == "" {
 					continue
 				}
@@ -576,51 +958,37 @@ func parseCodexLine(line []byte, ctx *ParseCtx, prices *PriceTable, out *ParseOu
 					Provider: "codex",
 					Plan:     plan,
 					Name:     name,
-					UsedPct:  pct,
-					RemPct:   math.Max(0, 100-pct),
-					ResetsAt: intAt(w, "resets_at"),
+					UsedPct:  w.usedPct,
+					RemPct:   math.Max(0, 100-w.usedPct),
+					ResetsAt: w.resets,
 					TS:       ts,
 				})
 			}
 		}
-		info, ok := p["info"].(map[string]any)
-		if !ok {
+		if !hasInfo {
 			return
 		}
-		counts := func(o map[string]any) [5]int64 {
-			if o == nil {
-				return [5]int64{}
-			}
-			return [5]int64{
-				intAt(o, "input_tokens"),
-				intAt(o, "cached_input_tokens"),
-				intAt(o, "output_tokens"),
-				intAt(o, "reasoning_output_tokens"),
-				intAt(o, "cache_write_input_tokens"),
-			}
-		}
 		var d [5]int64
-		if totObj, ok := info["total_token_usage"].(map[string]any); ok {
-			cur := counts(totObj)
+		if hasTotal {
 			back := false
 			for i := 0; i < 5; i++ {
-				if cur[i] < ctx.Tot[i] {
+				if totCounts[i] < ctx.Tot[i] {
 					back = true
 					break
 				}
 			}
 			if back {
-				if lastObj, ok := info["last_token_usage"].(map[string]any); ok {
-					d = counts(lastObj)
+				if hasLast {
+					d = lastCounts
 				}
 			} else {
 				for i := 0; i < 5; i++ {
-					d[i] = cur[i] - ctx.Tot[i]
+					d[i] = totCounts[i] - ctx.Tot[i]
 				}
 			}
-			ctx.Tot = cur
-		} else if lastObj, ok := info["last_token_usage"].(map[string]any); ok {
-			d = counts(lastObj)
+			ctx.Tot = totCounts
+		} else if hasLast {
+			d = lastCounts
 		}
 		// OpenAI input_tokens includes cached reads and writes.
 		freshIn := max(0, d[0]-d[1]-d[4])
@@ -909,17 +1277,6 @@ func parseCopilotLine(line []byte, ctx *ParseCtx, prices *PriceTable, out *Parse
 	}
 }
 
-func keepAgyJSON(depth int, key []byte) bool {
-	if depth != 0 {
-		return false
-	}
-	switch string(key) {
-	case "source", "step_index", "model", "created_at", "input_tokens", "cache_read_tokens", "output_tokens", "thinking_tokens":
-		return true
-	}
-	return false
-}
-
 func parseAgyLine(line []byte, ctx *ParseCtx, prices *PriceTable, out *ParseOut) {
 	// Older agy transcripts (pre-Nov 2026) omitted "model" on PLANNER_RESPONSE
 	// lines, recording the chosen model only in <USER_SETTINGS_CHANGE> lines.
@@ -953,44 +1310,76 @@ func parseAgyLine(line []byte, ctx *ParseCtx, prices *PriceTable, out *ParseOut)
 	if !bytes.Contains(line, []byte(`"input_tokens"`)) && !bytes.Contains(line, []byte(`"output_tokens"`)) {
 		return
 	}
-	v, ok := parseJSONFiltered(line, keepAgyJSON)
-	if !ok {
+
+	var (
+		isModel bool
+		hasStep bool
+		stepVal float64
+		model   rawStr
+		ts      int64
+		us      TokenUsage
+	)
+	ok := scanJSONObject(line, func(key []byte, s *jsonFilterScanner) bool {
+		switch string(key) {
+		case "source":
+			isModel = s.readStringEquals([]byte("MODEL"))
+			return true
+		case "step_index":
+			if f, isNum := s.readFloat64(); isNum {
+				stepVal = f
+				hasStep = true
+			}
+			return true
+		case "model":
+			model.read(s)
+			return true
+		case "created_at":
+			ts = s.readTimestamp()
+			return true
+		case "input_tokens":
+			us.Input = s.readInt64()
+			return true
+		case "cache_read_tokens":
+			us.CacheRead = s.readInt64()
+			return true
+		case "output_tokens":
+			us.Output = s.readInt64()
+			return true
+		case "thinking_tokens":
+			us.Reasoning = s.readInt64()
+			return true
+		}
+		return false
+	})
+	if !ok || !isModel {
 		return
 	}
-	if strAt(v, "source") != "MODEL" {
-		return
-	}
-	hasStep := false
-	if step, ok := floatAt(v, "step_index"); ok {
-		hasStep = true
-		s := int64(step)
+	if hasStep {
+		s := int64(stepVal)
 		if s <= ctx.Seq {
 			return
 		}
 		ctx.Seq = s
 	}
-	us := TokenUsage{
-		Input:     intAt(v, "input_tokens"),
-		CacheRead: intAt(v, "cache_read_tokens"),
-		Output:    intAt(v, "output_tokens"),
-		Reasoning: intAt(v, "thinking_tokens"),
+	modelStr := ctx.Model
+	if !model.empty() {
+		if !model.escaped && len(ctx.Model) == len(model.raw) && ctx.Model == string(model.raw) {
+			modelStr = ctx.Model
+		} else {
+			modelStr = model.str()
+		}
 	}
-	model := strAt(v, "model")
-	if model == "" {
-		model = ctx.Model
-	}
-	if c, ok := prices.Estimate(model, us, PriceExtra{}); ok {
+	if c, ok := prices.Estimate(modelStr, us, PriceExtra{}); ok {
 		us.Cost = &c
 	}
-	ts := parseUsageTime(v["created_at"])
 	if !hasStep {
-		key := fmt.Sprintf("agy:%d:%s:%d:%d:%d:%d", ts, model, us.Input, us.Output, us.CacheRead, us.Reasoning)
+		key := fmt.Sprintf("agy:%d:%s:%d:%d:%d:%d", ts, modelStr, us.Input, us.Output, us.CacheRead, us.Reasoning)
 		if contains(ctx.LastIDs, key) {
 			return
 		}
 		ctx.LastIDs = append(ctx.LastIDs, key)
 	}
-	emitUsage(ctx, out, ts, model, us)
+	emitUsage(ctx, out, ts, modelStr, us)
 }
 
 // extractAgyModelSelection parses the model display name from an agy

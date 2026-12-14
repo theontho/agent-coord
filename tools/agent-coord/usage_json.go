@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"math"
 	"strconv"
+	"time"
 )
 
 // parseJSONFiltered parses a JSON object from data while skipping any object
@@ -26,9 +28,435 @@ func parseJSONFiltered(data []byte, keep func(depth int, key []byte) bool) (map[
 const maxFilterJSONDepth = 64
 
 type jsonFilterScanner struct {
-	b    []byte
-	i    int
-	keep func(depth int, key []byte) bool
+	b      []byte
+	i      int
+	keep   func(depth int, key []byte) bool
+	failed bool
+}
+
+// scanJSONObject scans a top-level JSON object using typed callbacks without
+// allocating intermediate map[string]any or boxing values.
+func scanJSONObject(data []byte, onField func(key []byte, s *jsonFilterScanner) bool) bool {
+	s := jsonFilterScanner{b: data}
+	s.skipWS()
+	if s.i >= len(s.b) || s.b[s.i] != '{' {
+		return false
+	}
+	return s.scanObject(0, onField) && !s.failed
+}
+
+// scanObject parses a JSON object at s.b[s.i] == '{', calling onField(key, s)
+// for each member. If onField returns false, the member's value is skipped at
+// raw byte speed. If onField consumes a value and encounters invalid JSON, it
+// sets s.failed = true (via the read* helpers).
+func (s *jsonFilterScanner) scanObject(depth int, onField func(key []byte, s *jsonFilterScanner) bool) bool {
+	if depth > maxFilterJSONDepth || s.i >= len(s.b) || s.b[s.i] != '{' {
+		s.failed = true
+		return false
+	}
+	s.i++
+	s.skipWS()
+	if s.i < len(s.b) && s.b[s.i] == '}' {
+		s.i++
+		return true
+	}
+	for {
+		s.skipWS()
+		keyStart := s.i
+		rawKey, escaped, ok := s.scanString()
+		if !ok {
+			s.failed = true
+			return false
+		}
+		var keyBytes []byte
+		if escaped {
+			var decoded string
+			if err := json.Unmarshal(s.b[keyStart:s.i], &decoded); err != nil {
+				s.failed = true
+				return false
+			}
+			keyBytes = []byte(decoded)
+		} else {
+			keyBytes = rawKey
+		}
+		s.skipWS()
+		if s.i >= len(s.b) || s.b[s.i] != ':' {
+			s.failed = true
+			return false
+		}
+		s.i++
+		s.skipWS()
+		if !onField(keyBytes, s) {
+			if !s.skipValue(depth + 1) {
+				s.failed = true
+				return false
+			}
+		} else if s.failed {
+			return false
+		}
+		s.skipWS()
+		if s.i >= len(s.b) {
+			s.failed = true
+			return false
+		}
+		if s.b[s.i] == ',' {
+			s.i++
+			continue
+		}
+		if s.b[s.i] == '}' {
+			s.i++
+			return true
+		}
+		s.failed = true
+		return false
+	}
+}
+
+// scanSubObject scans a nested JSON object if the next token is '{'; otherwise
+// skips the value (e.g. null) cleanly without failing. Returns true if an
+// object was present and scanned.
+func (s *jsonFilterScanner) scanSubObject(depth int, onField func(key []byte, s *jsonFilterScanner) bool) bool {
+	s.skipWS()
+	if s.i >= len(s.b) {
+		s.failed = true
+		return false
+	}
+	if s.b[s.i] != '{' {
+		if !s.skipValue(depth) {
+			s.failed = true
+		}
+		return false
+	}
+	return s.scanObject(depth, onField)
+}
+
+// readStringBytes reads a JSON string value without allocating a Go string when
+// unescaped. If the next value is not a string, it skips it and returns isStr=false.
+func (s *jsonFilterScanner) readStringBytes() (raw []byte, escaped bool, isStr bool) {
+	s.skipWS()
+	if s.i >= len(s.b) {
+		s.failed = true
+		return nil, false, false
+	}
+	if s.b[s.i] != '"' {
+		if !s.skipValue(0) {
+			s.failed = true
+		}
+		return nil, false, false
+	}
+	start := s.i
+	r, esc, ok := s.scanString()
+	if !ok {
+		s.failed = true
+		return nil, false, false
+	}
+	if esc {
+		// Return full quoted slice in raw when escaped so caller can unmarshal if needed.
+		return s.b[start:s.i], true, true
+	}
+	return r, false, true
+}
+
+// readString decodes a JSON string value. Non-string values are skipped and
+// return "".
+func (s *jsonFilterScanner) readString() string {
+	s.skipWS()
+	if s.i >= len(s.b) {
+		s.failed = true
+		return ""
+	}
+	if s.b[s.i] != '"' {
+		if !s.skipValue(0) {
+			s.failed = true
+		}
+		return ""
+	}
+	str, ok := s.decodeString()
+	if !ok {
+		s.failed = true
+		return ""
+	}
+	return str
+}
+
+// readStringInto sets *dst if the JSON string is non-empty and differs from
+// *dst, avoiding string allocation when the value matches *dst (e.g. repeated
+// sessionId/cwd/model across JSONL lines).
+func (s *jsonFilterScanner) readStringInto(dst *string) {
+	raw, escaped, isStr := s.readStringBytes()
+	if !isStr || len(raw) == 0 {
+		return
+	}
+	if !escaped {
+		if len(raw) > 512 {
+			raw = raw[:512]
+		}
+		if len(*dst) == len(raw) && *dst == string(raw) {
+			return
+		}
+		*dst = string(raw)
+		return
+	}
+	var out string
+	if err := json.Unmarshal(raw, &out); err != nil {
+		s.failed = true
+		return
+	}
+	if out != "" {
+		if len(out) > 512 {
+			out = out[:512]
+		}
+		*dst = out
+	}
+}
+
+// readStringEquals reports whether the next JSON value is a string equal to want,
+// without allocating when unescaped.
+func (s *jsonFilterScanner) readStringEquals(want []byte) bool {
+	raw, escaped, isStr := s.readStringBytes()
+	if !isStr {
+		return false
+	}
+	if !escaped {
+		return bytes.Equal(raw, want)
+	}
+	var out string
+	if err := json.Unmarshal(raw, &out); err != nil {
+		s.failed = true
+		return false
+	}
+	return bytes.Equal([]byte(out), want)
+}
+
+// readBool reads a JSON boolean value. Non-booleans are skipped and return false.
+func (s *jsonFilterScanner) readBool() bool {
+	s.skipWS()
+	if s.i >= len(s.b) {
+		s.failed = true
+		return false
+	}
+	if bytes.HasPrefix(s.b[s.i:], []byte("true")) {
+		s.i += 4
+		return true
+	}
+	if bytes.HasPrefix(s.b[s.i:], []byte("false")) {
+		s.i += 5
+		return false
+	}
+	if !s.skipValue(0) {
+		s.failed = true
+	}
+	return false
+}
+
+// readFloat64 reads a JSON number as float64. Returns (val, isNum). Non-numbers
+// are skipped and return (0, false).
+func (s *jsonFilterScanner) readFloat64() (float64, bool) {
+	s.skipWS()
+	if s.i >= len(s.b) {
+		s.failed = true
+		return 0, false
+	}
+	c := s.b[s.i]
+	if c != '-' && (c < '0' || c > '9') {
+		if !s.skipValue(0) {
+			s.failed = true
+		}
+		return 0, false
+	}
+	start := s.i
+	if !s.skipNumber() {
+		s.failed = true
+		return 0, false
+	}
+	raw := s.b[start:s.i]
+	if len(raw) <= 15 && raw[0] >= '0' && raw[0] <= '9' {
+		var n int64
+		allDigits := true
+		for _, ch := range raw {
+			if ch < '0' || ch > '9' {
+				allDigits = false
+				break
+			}
+			n = n*10 + int64(ch-'0')
+		}
+		if allDigits {
+			return float64(n), true
+		}
+	}
+	f, err := strconv.ParseFloat(string(raw), 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0, false
+	}
+	return f, true
+}
+
+// readInt64 reads a non-negative JSON number clamped to [0, 1e15], matching
+// intAt semantics with zero heap allocations.
+func (s *jsonFilterScanner) readInt64() int64 {
+	s.skipWS()
+	if s.i >= len(s.b) {
+		s.failed = true
+		return 0
+	}
+	c := s.b[s.i]
+	if c != '-' && (c < '0' || c > '9') {
+		if !s.skipValue(0) {
+			s.failed = true
+		}
+		return 0
+	}
+	start := s.i
+	if !s.skipNumber() {
+		s.failed = true
+		return 0
+	}
+	raw := s.b[start:s.i]
+	if raw[0] == '-' {
+		return 0
+	}
+	if len(raw) <= 15 {
+		var n int64
+		allDigits := true
+		for _, ch := range raw {
+			if ch < '0' || ch > '9' {
+				allDigits = false
+				break
+			}
+			n = n*10 + int64(ch-'0')
+		}
+		if allDigits {
+			if n > 1_000_000_000_000_000 {
+				return 1_000_000_000_000_000
+			}
+			return n
+		}
+	}
+	f, err := strconv.ParseFloat(string(raw), 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f <= 0 {
+		return 0
+	}
+	if f > 1e15 {
+		return 1_000_000_000_000_000
+	}
+	return int64(f)
+}
+
+// readTimestamp reads an RFC3339 string or Unix epoch (s or ms) timestamp
+// without allocating in the common ISO-8601 and numeric cases.
+func (s *jsonFilterScanner) readTimestamp() int64 {
+	s.skipWS()
+	if s.i >= len(s.b) {
+		s.failed = true
+		return 0
+	}
+	switch s.b[s.i] {
+	case '"':
+		raw, escaped, isStr := s.readStringBytes()
+		if !isStr || len(raw) == 0 {
+			return 0
+		}
+		if !escaped {
+			if ts, ok := parseISO8601Bytes(raw); ok {
+				return ts
+			}
+			return parseUsageTime(string(raw))
+		}
+		var str string
+		if err := json.Unmarshal(raw, &str); err != nil {
+			s.failed = true
+			return 0
+		}
+		return parseUsageTime(str)
+	case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		f, ok := s.readFloat64()
+		if !ok || f <= 0 {
+			return 0
+		}
+		if f > 1e12 {
+			return int64(f / 1000)
+		}
+		return int64(f)
+	default:
+		if !s.skipValue(0) {
+			s.failed = true
+		}
+		return 0
+	}
+}
+
+// parseISO8601Bytes parses standard RFC3339 timestamps ("YYYY-MM-DDTHH:MM:SS(.frac)?(Z|[+-]HH:MM)")
+// directly from raw bytes with zero allocations.
+func parseISO8601Bytes(b []byte) (int64, bool) {
+	b = bytes.TrimSpace(b)
+	if len(b) < 20 {
+		return 0, false
+	}
+	if b[4] != '-' || b[7] != '-' || (b[10] != 'T' && b[10] != 't' && b[10] != ' ') || b[13] != ':' || b[16] != ':' {
+		return 0, false
+	}
+	d2 := func(i int) (int, bool) {
+		c0, c1 := b[i], b[i+1]
+		if c0 < '0' || c0 > '9' || c1 < '0' || c1 > '9' {
+			return 0, false
+		}
+		return int(c0-'0')*10 + int(c1-'0'), true
+	}
+	y1, ok1 := d2(0)
+	y2, ok2 := d2(2)
+	mon, ok3 := d2(5)
+	day, ok4 := d2(8)
+	hr, ok5 := d2(11)
+	minVal, ok6 := d2(14)
+	sec, ok7 := d2(17)
+	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 || !ok7 {
+		return 0, false
+	}
+	if mon < 1 || mon > 12 || day < 1 || day > 31 || hr > 23 || minVal > 59 || sec > 59 {
+		return 0, false
+	}
+	year := y1*100 + y2
+	i := 19
+	if i < len(b) && b[i] == '.' {
+		i++
+		if i >= len(b) || b[i] < '0' || b[i] > '9' {
+			return 0, false
+		}
+		for i < len(b) && b[i] >= '0' && b[i] <= '9' {
+			i++
+		}
+	}
+	if i >= len(b) {
+		return 0, false
+	}
+	var tzOffset int64
+	switch b[i] {
+	case 'Z', 'z':
+		if i+1 != len(b) {
+			return 0, false
+		}
+	case '+', '-':
+		if i+6 != len(b) || b[i+3] != ':' {
+			return 0, false
+		}
+		tzh, okH := d2(i + 1)
+		tzm, okM := d2(i + 4)
+		if !okH || !okM || tzh > 23 || tzm > 59 {
+			return 0, false
+		}
+		tzOffset = int64(tzh*3600 + tzm*60)
+		if b[i] == '-' {
+			tzOffset = -tzOffset
+		}
+	default:
+		return 0, false
+	}
+	t := time.Date(year, time.Month(mon), day, hr, minVal, sec, 0, time.UTC)
+	// Reject invalid calendar dates like Feb 30 (which time.Date normalizes).
+	if t.Year() != year || int(t.Month()) != mon || t.Day() != day {
+		return 0, false
+	}
+	return t.Unix() - tzOffset, true
 }
 
 func (s *jsonFilterScanner) skipWS() {
@@ -98,9 +526,34 @@ func (s *jsonFilterScanner) decodeString() (string, bool) {
 	return out, true
 }
 
+// skipString skips a JSON string starting at s.b[s.i] == '"' without scanning
+// the string contents a second time for internal backslashes.
 func (s *jsonFilterScanner) skipString() bool {
-	_, _, ok := s.scanString()
-	return ok
+	b := s.b
+	if s.i >= len(b) || b[s.i] != '"' {
+		return false
+	}
+	start := s.i + 1
+	i := start
+	for {
+		p := bytes.IndexByte(b[i:], '"')
+		if p < 0 {
+			return false
+		}
+		q := i + p
+		if q > start && b[q-1] == '\\' {
+			bs := 1
+			for k := q - 2; k >= start && b[k] == '\\'; k-- {
+				bs++
+			}
+			if bs%2 == 1 {
+				i = q + 1
+				continue
+			}
+		}
+		s.i = q + 1
+		return true
+	}
 }
 
 func (s *jsonFilterScanner) skipValue(depth int) bool {

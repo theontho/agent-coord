@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/signal"
@@ -16,12 +17,15 @@ import (
 	"runtime"
 	"runtime/debug"
 	"runtime/pprof"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 )
+
+// maxIPCRequestBytes caps a single JSON RPC line read in handleConn so a
+// runaway or malformed client without '\n' cannot allocate unbounded memory.
+var maxIPCRequestBytes int64 = 4 << 20
 
 // serve answers requests until SIGTERM or SIGINT. On Windows socketPath is
 // the endpoint file, and a second server for the same endpoint exits at once.
@@ -176,9 +180,33 @@ func serveContext(ctx context.Context, socketPath, stateFile string, opts Option
 			}
 		}
 	}()
+	var readingMu sync.Mutex
+	readingConns := map[net.Conn]struct{}{}
+	closing := false
+	registerReading := func(c net.Conn) bool {
+		readingMu.Lock()
+		defer readingMu.Unlock()
+		if closing {
+			return false
+		}
+		readingConns[c] = struct{}{}
+		return true
+	}
+	unregisterReading := func(c net.Conn) {
+		readingMu.Lock()
+		delete(readingConns, c)
+		readingMu.Unlock()
+	}
+
 	go func() {
 		<-ctx.Done()
 		listener.Close()
+		readingMu.Lock()
+		closing = true
+		for c := range readingConns {
+			_ = c.SetReadDeadline(time.Now())
+		}
+		readingMu.Unlock()
 	}()
 	fmt.Fprintf(stdout, "agent-coord: serving on %s\n", socketPath)
 	if ready != nil {
@@ -194,7 +222,11 @@ func serveContext(ctx context.Context, socketPath, stateFile string, opts Option
 			time.Sleep(100 * time.Millisecond)
 			continue
 		}
-		go handleConn(conn, coordinator, token, cancel)
+		wg.Add(1)
+		go func(c net.Conn) {
+			defer wg.Done()
+			handleConnWithHooks(c, coordinator, token, cancel, registerReading, unregisterReading)
+		}(conn)
 	}
 	wg.Wait()
 	coordinator.FinishJobs() // records of leases that just ended
@@ -206,11 +238,36 @@ func serveContext(ctx context.Context, socketPath, stateFile string, opts Option
 }
 
 func handleConn(conn net.Conn, coordinator *Coordinator, token string, shutdown func()) {
+	handleConnWithHooks(conn, coordinator, token, shutdown, nil, nil)
+}
+
+func handleConnWithHooks(
+	conn net.Conn,
+	coordinator *Coordinator,
+	token string,
+	shutdown func(),
+	registerReading func(net.Conn) bool,
+	unregisterReading func(net.Conn),
+) {
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(5 * time.Minute))
-	line, err := bufio.NewReader(conn).ReadBytes('\n')
+	if registerReading != nil {
+		if !registerReading(conn) {
+			return
+		}
+	}
+	limit := maxIPCRequestBytes
+	if limit <= 0 {
+		limit = 4 << 20
+	}
+	line, err := bufio.NewReader(io.LimitReader(conn, limit+1)).ReadBytes('\n')
+	if unregisterReading != nil {
+		unregisterReading(conn)
+	}
 	var reply map[string]any
-	if err != nil && len(line) == 0 {
+	if int64(len(line)) > limit {
+		reply = map[string]any{"error": fmt.Sprintf("bad request: request exceeds %d bytes", limit)}
+	} else if err != nil && len(line) == 0 {
 		reply = map[string]any{"error": fmt.Sprintf("bad request: %v", err)}
 	} else {
 		reply = answer(line, coordinator, token, shutdown)
@@ -339,11 +396,35 @@ func writeEndpoint(path string, data map[string]any) error {
 	if err != nil {
 		return err
 	}
-	tmp := path + "." + strconv.Itoa(os.Getpid()) + ".tmp"
-	if err := os.WriteFile(tmp, payload, 0o600); err != nil {
+	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	tmp := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if _, err := f.Write(payload); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if !windows {
+		if err := f.Chmod(0o600); err != nil {
+			_ = f.Close()
+			return err
+		}
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 // removeEndpoint removes the endpoint file if it still names this process.

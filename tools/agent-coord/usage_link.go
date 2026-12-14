@@ -6,7 +6,6 @@ package main
 
 import (
 	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -127,25 +126,45 @@ var prNumberPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`#([1-9][0-9]*)`),
 }
 
+func hasASCIIDigit(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= '0' && s[i] <= '9' {
+			return true
+		}
+	}
+	return false
+}
+
 // extractPRNumbers pulls PR numbers referenced in a branch name, worktree name,
 // title, or pr-coord label (e.g. "pr-42", "pr/42", "#42", "sheprd-pr-1560").
 func extractPRNumbers(texts ...string) []int {
-	seen := map[int]bool{}
+	var seen map[int]bool
 	var out []int
 	for _, t := range texts {
-		if t == "" {
+		if t == "" || !hasASCIIDigit(t) {
 			continue
 		}
-		for _, re := range prNumberPatterns {
+		hasHash := strings.IndexByte(t, '#') >= 0
+		for i, re := range prNumberPatterns {
+			if i == 1 && !hasHash {
+				continue
+			}
 			for _, m := range re.FindAllStringSubmatch(t, -1) {
-				if n, err := strconv.Atoi(m[1]); err == nil && n > 0 && n < 10_000_000 && !seen[n] {
-					seen[n] = true
-					out = append(out, n)
+				if n, err := strconv.Atoi(m[1]); err == nil && n > 0 && n < 10_000_000 {
+					if seen == nil {
+						seen = map[int]bool{}
+					}
+					if !seen[n] {
+						seen[n] = true
+						out = append(out, n)
+					}
 				}
 			}
 		}
 	}
-	sort.Ints(out)
+	if len(out) > 1 {
+		sort.Ints(out)
+	}
 	return out
 }
 
@@ -233,41 +252,39 @@ func loadLinkedCoordJobs(sinceTS float64, jobsDir string) []LinkedCoordJob {
 	return out
 }
 
-// BuildLinkedReport constructs the unified graph linking root agent sessions,
-// subagents, agent-coord jobs, and pr-coord PRs for the window [now-sinceSec, now].
-func (u *UsageTracker) BuildLinkedReport(sinceSec float64, filterAgent string, jobsDir string, prCoordDirs []string, now int64) LinkedUsageReport {
-	u.mu.Lock()
+type linkedFileNode struct {
+	kind      string
+	sessionID string
+	parentID  string
+	cwd       string
+	branch    string
+	model     string
+	title     string
+	bg        int
+	sum       TokenUsage
+	firstTS   int64
+	lastTS    int64
+}
+
+func cloneTokenUsage(src TokenUsage) TokenUsage {
+	if src.Cost != nil {
+		c := *src.Cost
+		src.Cost = &c
+	}
+	return src
+}
+
+// snapshotLinkedNodesLocked filters u.state.Files by agent and time window
+// while under u.mu, copying only active entries into lightweight nodes.
+func (u *UsageTracker) snapshotLinkedNodesLocked(fromTS int64, filterAgent string) ([]linkedFileNode, map[string]string) {
 	u.ensureLoaded()
-	files := make(map[string]*TrackedFile, len(u.state.Files))
-	for k, v := range u.state.Files {
-		cp := *v
-		files[k] = &cp
-	}
-	u.mu.Unlock()
+	nodes := make([]linkedFileNode, 0, min(len(u.state.Files), 256))
+	var childToParent map[string]string
 
-	if now <= 0 {
-		now = int64(nowFn())
-	}
-	if sinceSec <= 0 {
-		sinceSec = 7 * 86400
-	}
-	fromTS := now - int64(sinceSec)
-	filterAgent = strings.ToLower(strings.TrimSpace(filterAgent))
-
-	// 1. Collect all sessions active in window and resolve parent -> child relationships.
-	type fileNode struct {
-		path      string
-		kind      string
-		sessionID string
-		parentID  string
-		ctx       ParseCtx
-		firstTS   int64
-		lastTS    int64
-	}
-	var nodes []*fileNode
-	childToParent := map[string]string{} // childSessionID -> parentSessionID (e.g. Agy invoke_subagent)
-
-	for path, tf := range files {
+	for path, tf := range u.state.Files {
+		if tf == nil {
+			continue
+		}
 		if filterAgent != "" && tf.Kind != filterAgent {
 			continue
 		}
@@ -275,15 +292,15 @@ func (u *UsageTracker) BuildLinkedReport(sinceSec float64, filterAgent string, j
 		if lastTS == 0 {
 			lastTS = tf.MtimeNS / 1e9
 		}
-		firstTS := tf.Ctx.FirstTS
-		if firstTS == 0 {
-			firstTS = lastTS
-		}
 		if lastTS < fromTS {
 			continue
 		}
 		if tf.Ctx.Sum.Total() == 0 && tf.Ctx.Sum.Turns == 0 && len(tf.Ctx.ChildSessions) == 0 {
 			continue
+		}
+		firstTS := tf.Ctx.FirstTS
+		if firstTS == 0 {
+			firstTS = lastTS
 		}
 		sid := tf.Ctx.Session
 		if sid == "" {
@@ -296,37 +313,57 @@ func (u *UsageTracker) BuildLinkedReport(sinceSec float64, filterAgent string, j
 			parentID = sid
 			sid = strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
 		}
-		for _, cid := range tf.Ctx.ChildSessions {
-			childToParent[cid] = sid
+		if len(tf.Ctx.ChildSessions) > 0 {
+			if childToParent == nil {
+				childToParent = make(map[string]string, len(tf.Ctx.ChildSessions))
+			}
+			for _, cid := range tf.Ctx.ChildSessions {
+				childToParent[cid] = sid
+			}
 		}
-		nodes = append(nodes, &fileNode{
-			path: path, kind: tf.Kind, sessionID: sid, parentID: parentID,
-			ctx: tf.Ctx, firstTS: firstTS, lastTS: lastTS,
+		nodes = append(nodes, linkedFileNode{
+			kind:      tf.Kind,
+			sessionID: sid,
+			parentID:  parentID,
+			cwd:       tf.Ctx.Cwd,
+			branch:    tf.Ctx.Branch,
+			model:     tf.Ctx.Model,
+			title:     tf.Ctx.Title,
+			bg:        tf.Ctx.BG,
+			sum:       cloneTokenUsage(tf.Ctx.Sum),
+			firstTS:   firstTS,
+			lastTS:    lastTS,
 		})
 	}
+	return nodes, childToParent
+}
+
+func buildLinkedSessionTrees(nodes []linkedFileNode, childToParent map[string]string) []*LinkedSession {
 	// Apply reverse child -> parent links (e.g. Agy invoke_subagent).
-	for _, n := range nodes {
-		if n.parentID == "" {
-			if p, ok := childToParent[n.sessionID]; ok && p != n.sessionID {
-				n.parentID = p
+	if len(childToParent) > 0 {
+		for i := range nodes {
+			if nodes[i].parentID == "" {
+				if p, ok := childToParent[nodes[i].sessionID]; ok && p != nodes[i].sessionID {
+					nodes[i].parentID = p
+				}
 			}
 		}
 	}
 
-	// Group into root LinkedSessions + Subagents.
-	rootsByKey := map[string]*LinkedSession{}
-	var subNodes []*fileNode
-	for _, n := range nodes {
+	rootsByKey := make(map[string]*LinkedSession, len(nodes))
+	var subNodes []int
+	for i := range nodes {
+		n := &nodes[i]
 		if n.parentID != "" {
-			subNodes = append(subNodes, n)
+			subNodes = append(subNodes, i)
 			continue
 		}
 		key := n.kind + "|" + n.sessionID
 		ls := rootsByKey[key]
 		if ls == nil {
 			ls = &LinkedSession{
-				Kind: n.kind, Session: n.sessionID, Repo: repoLabel(n.ctx.Cwd),
-				Cwd: n.ctx.Cwd, Branch: n.ctx.Branch, Model: n.ctx.Model, Title: n.ctx.Title,
+				Kind: n.kind, Session: n.sessionID, Repo: repoLabel(n.cwd),
+				Cwd: n.cwd, Branch: n.branch, Model: n.model, Title: n.title,
 				FirstTS: n.firstTS, LastTS: n.lastTS,
 			}
 			rootsByKey[key] = ls
@@ -338,21 +375,22 @@ func (u *UsageTracker) BuildLinkedReport(sinceSec float64, filterAgent string, j
 				ls.LastTS = n.lastTS
 			}
 		}
-		ls.OwnUsage.Add(n.ctx.Sum)
-		ls.TotalUsage.Add(n.ctx.Sum)
-		if n.ctx.BG > 0 {
-			ls.SubagentCount += n.ctx.BG
+		ls.OwnUsage.Add(n.sum)
+		ls.TotalUsage.Add(n.sum)
+		if n.bg > 0 {
+			ls.SubagentCount += n.bg
 		}
 	}
-	for _, sub := range subNodes {
+	for _, idx := range subNodes {
+		sub := &nodes[idx]
 		key := sub.kind + "|" + sub.parentID
 		parent := rootsByKey[key]
 		if parent == nil {
 			// Orphaned subagent whose parent session fell outside the window or was pruned:
 			// create a synthetic root container so its tokens are still attributed.
 			parent = &LinkedSession{
-				Kind: sub.kind, Session: sub.parentID, Repo: repoLabel(sub.ctx.Cwd),
-				Cwd: sub.ctx.Cwd, Branch: sub.ctx.Branch, Model: sub.ctx.Model,
+				Kind: sub.kind, Session: sub.parentID, Repo: repoLabel(sub.cwd),
+				Cwd: sub.cwd, Branch: sub.branch, Model: sub.model,
 				FirstTS: sub.firstTS, LastTS: sub.lastTS,
 			}
 			rootsByKey[key] = parent
@@ -364,42 +402,88 @@ func (u *UsageTracker) BuildLinkedReport(sinceSec float64, filterAgent string, j
 			parent.LastTS = sub.lastTS
 		}
 		parent.SubagentCount++
-		parent.SubagentUsage.Add(sub.ctx.Sum)
-		parent.TotalUsage.Add(sub.ctx.Sum)
+		parent.SubagentUsage.Add(sub.sum)
+		parent.TotalUsage.Add(sub.sum)
 		parent.Subagents = append(parent.Subagents, LinkedSubagent{
-			Session: sub.sessionID, Model: sub.ctx.Model,
-			FirstTS: sub.firstTS, LastTS: sub.lastTS, Usage: sub.ctx.Sum,
+			Session: sub.sessionID, Model: sub.model,
+			FirstTS: sub.firstTS, LastTS: sub.lastTS, Usage: sub.sum,
 		})
 	}
 
 	sessions := make([]*LinkedSession, 0, len(rootsByKey))
 	for _, ls := range rootsByKey {
-		sort.Slice(ls.Subagents, func(i, j int) bool { return ls.Subagents[i].Usage.Total() > ls.Subagents[j].Usage.Total() })
+		if len(ls.Subagents) > 1 {
+			sort.Slice(ls.Subagents, func(i, j int) bool { return ls.Subagents[i].Usage.Total() > ls.Subagents[j].Usage.Total() })
+		}
 		sessions = append(sessions, ls)
 	}
+	return sessions
+}
 
-	// 2. Link agent-coord jobs to overlapping sessions in the same repo/agent.
-	jobs := loadLinkedCoordJobs(float64(fromTS), jobsDir)
+func linkCoordJobsToSessions(sessions []*LinkedSession, jobs []LinkedCoordJob) {
+	if len(sessions) == 0 || len(jobs) == 0 {
+		return
+	}
 	const overlapSlack = int64(300)
+	byRepo := make(map[string][]*LinkedSession, len(sessions))
+	byCwdTail := make(map[string][]*LinkedSession)
+	for _, ls := range sessions {
+		if ls.Repo != "" {
+			byRepo[ls.Repo] = append(byRepo[ls.Repo], ls)
+		}
+		if sep := strings.LastIndexByte(ls.Cwd, filepath.Separator); sep >= 0 && sep+1 < len(ls.Cwd) {
+			tail := ls.Cwd[sep+1:]
+			if tail != "" && tail != ls.Repo {
+				byCwdTail[tail] = append(byCwdTail[tail], ls)
+			}
+		}
+	}
+
+	consider := func(cands []*LinkedSession, jobStart, jobEnd int64, best **LinkedSession, bestOverlap *int64) {
+		for _, ls := range cands {
+			if jobEnd < ls.FirstTS-overlapSlack || jobStart > ls.LastTS+overlapSlack {
+				continue
+			}
+			ov := min(jobEnd, ls.LastTS) - max(jobStart, ls.FirstTS)
+			if *best == nil || ov > *bestOverlap {
+				*best = ls
+				*bestOverlap = ov
+			}
+		}
+	}
+
 	for _, job := range jobs {
 		jobStart := job.EndedAt - int64(job.RunSec)
 		jobEnd := job.EndedAt
 		var best *LinkedSession
 		bestOverlap := int64(-1)
-		for _, ls := range sessions {
-			repoMatch := (job.Repo != "" && ls.Repo == job.Repo) ||
-				(job.Agent != "" && (ls.Repo == job.Agent || strings.HasSuffix(ls.Cwd, string(filepath.Separator)+job.Agent)))
-			if !repoMatch {
-				continue
+		if job.Agent != "" && strings.IndexByte(job.Agent, filepath.Separator) >= 0 {
+			// Rare multi-segment agent name: preserve exact suffix semantics.
+			suffix := string(filepath.Separator) + job.Agent
+			for _, ls := range sessions {
+				repoMatch := (job.Repo != "" && ls.Repo == job.Repo) ||
+					ls.Repo == job.Agent || strings.HasSuffix(ls.Cwd, suffix)
+				if !repoMatch {
+					continue
+				}
+				if jobEnd < ls.FirstTS-overlapSlack || jobStart > ls.LastTS+overlapSlack {
+					continue
+				}
+				ov := min(jobEnd, ls.LastTS) - max(jobStart, ls.FirstTS)
+				if best == nil || ov > bestOverlap {
+					best = ls
+					bestOverlap = ov
+				}
 			}
-			// Check temporal overlap with ±5 min slack.
-			if jobEnd < ls.FirstTS-overlapSlack || jobStart > ls.LastTS+overlapSlack {
-				continue
+		} else {
+			if job.Repo != "" {
+				consider(byRepo[job.Repo], jobStart, jobEnd, &best, &bestOverlap)
 			}
-			ov := min(jobEnd, ls.LastTS) - max(jobStart, ls.FirstTS)
-			if best == nil || ov > bestOverlap {
-				best = ls
-				bestOverlap = ov
+			if job.Agent != "" {
+				if job.Agent != job.Repo {
+					consider(byRepo[job.Agent], jobStart, jobEnd, &best, &bestOverlap)
+				}
+				consider(byCwdTail[job.Agent], jobStart, jobEnd, &best, &bestOverlap)
 			}
 		}
 		if best != nil {
@@ -411,14 +495,14 @@ func (u *UsageTracker) BuildLinkedReport(sinceSec float64, filterAgent string, j
 			best.CoordJobs = append(best.CoordJobs, job)
 		}
 	}
+}
 
-	// 3. Link pr-coord PRs <-> sessions & coord jobs.
-	snaps := discoverPRCoordStates(prCoordDirs)
+func linkPRsToSessionsAndJobs(sessions []*LinkedSession, jobs []LinkedCoordJob, snaps []prCoordSnapshot) []LinkedPR {
 	prMap := map[string]*LinkedPR{}
 	prAgents := map[string]map[string]bool{} // prKey -> set of agent/worktree names
 
 	ensurePR := func(project string, num int) *LinkedPR {
-		k := fmt.Sprintf("%s#%d", project, num)
+		k := project + "#" + strconv.Itoa(num)
 		p := prMap[k]
 		if p == nil {
 			p = &LinkedPR{Key: k, Project: project, Number: num}
@@ -456,26 +540,46 @@ func (u *UsageTracker) BuildLinkedReport(sinceSec float64, filterAgent string, j
 		}
 	}
 
+	// Reverse index: agent/worktree name -> []prKey for O(1) lookups.
+	agentToPRs := make(map[string][]string)
+	for prKey, agSet := range prAgents {
+		for ag := range agSet {
+			agentToPRs[ag] = append(agentToPRs[ag], prKey)
+		}
+	}
+
 	// Match each session to PRs by (a) explicit PR number in branch/title/cwd,
 	// or (b) matching a pr-coord agent's worktree name in the same project.
 	for _, ls := range sessions {
-		matched := map[string]bool{}
-		// (a) Explicit PR number in branch, title, or cwd.
-		for _, n := range extractPRNumbers(ls.Branch, ls.Title, filepath.Base(ls.Cwd)) {
-			proj := ls.Repo
-			if proj == "" || proj == "unknown" {
-				continue
+		var matched map[string]bool
+		addMatch := func(k string) {
+			if matched == nil {
+				matched = make(map[string]bool, 2)
 			}
-			// If a pr-coord snapshot has this project (or base repo name), link it;
-			// otherwise still record "<repo>#<N>" so PR attribution works even without pr-coord!
-			p := ensurePR(proj, n)
-			matched[p.Key] = true
+			matched[k] = true
 		}
-		// (b) Match pr-coord agent/worktree names.
-		for prKey, agSet := range prAgents {
-			if agSet[ls.Repo] || agSet[filepath.Base(ls.Cwd)] {
-				matched[prKey] = true
+		cwdBase := ""
+		if ls.Cwd != "" {
+			cwdBase = filepath.Base(ls.Cwd)
+		}
+		// (a) Explicit PR number in branch, title, or cwd.
+		if ls.Repo != "" && ls.Repo != "unknown" {
+			for _, n := range extractPRNumbers(ls.Branch, ls.Title, cwdBase) {
+				p := ensurePR(ls.Repo, n)
+				addMatch(p.Key)
 			}
+		}
+		// (b) Match pr-coord agent/worktree names via reverse index.
+		for _, prKey := range agentToPRs[ls.Repo] {
+			addMatch(prKey)
+		}
+		if cwdBase != "" && cwdBase != ls.Repo {
+			for _, prKey := range agentToPRs[cwdBase] {
+				addMatch(prKey)
+			}
+		}
+		if len(matched) == 0 {
+			continue
 		}
 		for prKey := range matched {
 			p := prMap[prKey]
@@ -488,52 +592,49 @@ func (u *UsageTracker) BuildLinkedReport(sinceSec float64, filterAgent string, j
 			p.LinkedSessions = append(p.LinkedSessions, ls.Kind+":"+ls.Session)
 			ls.LinkedPRs = append(ls.LinkedPRs, prKey)
 		}
-		sort.Strings(ls.LinkedPRs)
+		if len(ls.LinkedPRs) > 1 {
+			sort.Strings(ls.LinkedPRs)
+		}
 	}
 
 	// Also link any standalone coord jobs whose agent matches a pr-coord agent
 	// (or whose label names a PR) even if no local agent session matched it.
-	linkedJobIDs := map[string]bool{}
-	for _, ls := range sessions {
-		for _, j := range ls.CoordJobs {
-			linkedJobIDs[j.ID] = true
-		}
-	}
-	for _, job := range jobs {
-		if linkedJobIDs[job.ID] {
-			continue
-		}
-		matched := map[string]bool{}
-		for prKey, agSet := range prAgents {
-			if agSet[job.Agent] {
-				matched[prKey] = true
+	if len(jobs) > 0 {
+		linkedJobIDs := make(map[string]bool, len(jobs))
+		for _, ls := range sessions {
+			for _, j := range ls.CoordJobs {
+				linkedJobIDs[j.ID] = true
 			}
 		}
-		if job.Repo != "" {
-			for _, n := range extractPRNumbers(job.Label, job.Agent) {
-				p := ensurePR(job.Repo, n)
-				matched[p.Key] = true
+		for _, job := range jobs {
+			if linkedJobIDs[job.ID] {
+				continue
+			}
+			var matched map[string]bool
+			addMatch := func(k string) {
+				if matched == nil {
+					matched = make(map[string]bool, 2)
+				}
+				matched[k] = true
+			}
+			for _, prKey := range agentToPRs[job.Agent] {
+				addMatch(prKey)
+			}
+			if job.Repo != "" {
+				for _, n := range extractPRNumbers(job.Label, job.Agent) {
+					p := ensurePR(job.Repo, n)
+					addMatch(p.Key)
+				}
+			}
+			for prKey := range matched {
+				p := prMap[prKey]
+				p.CoordJobCount++
+				p.CoordCoreSec += job.Cores * job.RunSec
+				if job.Why == "oom" || job.Why == "memory-cap" {
+					p.CoordOOMs++
+				}
 			}
 		}
-		for prKey := range matched {
-			p := prMap[prKey]
-			p.CoordJobCount++
-			p.CoordCoreSec += job.Cores * job.RunSec
-			if job.Why == "oom" || job.Why == "memory-cap" {
-				p.CoordOOMs++
-			}
-		}
-	}
-
-	sort.Slice(sessions, func(i, j int) bool {
-		if sessions[i].TotalUsage.Total() != sessions[j].TotalUsage.Total() {
-			return sessions[i].TotalUsage.Total() > sessions[j].TotalUsage.Total()
-		}
-		return sessions[i].LastTS > sessions[j].LastTS
-	})
-	outSessions := make([]LinkedSession, len(sessions))
-	for i, s := range sessions {
-		outSessions[i] = *s
 	}
 
 	prs := make([]LinkedPR, 0, len(prMap))
@@ -557,6 +658,46 @@ func (u *UsageTracker) BuildLinkedReport(sinceSec float64, filterAgent string, j
 		}
 		return prs[i].Key < prs[j].Key
 	})
+	return prs
+}
+
+// BuildLinkedReport constructs the unified graph linking root agent sessions,
+// subagents, agent-coord jobs, and pr-coord PRs for the window [now-sinceSec, now].
+func (u *UsageTracker) BuildLinkedReport(sinceSec float64, filterAgent string, jobsDir string, prCoordDirs []string, now int64) LinkedUsageReport {
+	if now <= 0 {
+		now = int64(nowFn())
+	}
+	if sinceSec <= 0 {
+		sinceSec = 7 * 86400
+	}
+	fromTS := now - int64(sinceSec)
+	filterAgent = strings.ToLower(strings.TrimSpace(filterAgent))
+
+	u.mu.Lock()
+	nodes, childToParent := u.snapshotLinkedNodesLocked(fromTS, filterAgent)
+	u.mu.Unlock()
+
+	// 1. Build session trees from active nodes.
+	sessions := buildLinkedSessionTrees(nodes, childToParent)
+
+	// 2. Link agent-coord jobs to overlapping sessions in the same repo/agent.
+	jobs := loadLinkedCoordJobs(float64(fromTS), jobsDir)
+	linkCoordJobsToSessions(sessions, jobs)
+
+	// 3. Link pr-coord PRs <-> sessions & coord jobs.
+	snaps := discoverPRCoordStates(prCoordDirs)
+	prs := linkPRsToSessionsAndJobs(sessions, jobs, snaps)
+
+	sort.Slice(sessions, func(i, j int) bool {
+		if sessions[i].TotalUsage.Total() != sessions[j].TotalUsage.Total() {
+			return sessions[i].TotalUsage.Total() > sessions[j].TotalUsage.Total()
+		}
+		return sessions[i].LastTS > sessions[j].LastTS
+	})
+	outSessions := make([]LinkedSession, len(sessions))
+	for i, s := range sessions {
+		outSessions[i] = *s
+	}
 
 	return LinkedUsageReport{
 		SinceSec: sinceSec,

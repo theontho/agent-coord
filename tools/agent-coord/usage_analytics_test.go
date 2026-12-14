@@ -588,3 +588,124 @@ func TestScanAgentStorageDeduplicatesOverlappingRoots(t *testing.T) {
 		t.Fatalf("codex paths = %v, want [%s]", rep.Entries[0].Paths, codexRoot)
 	}
 }
+
+func TestDayIndexForTSBoundaries(t *testing.T) {
+	nowT := time.Date(2026, 12, 13, 15, 30, 0, 0, time.Local)
+	pts, bounds := makeContiguousDayWindow(30, nowT.Unix())
+	if len(pts) != 30 || len(bounds) != 31 {
+		t.Fatalf("unexpected lengths: pts=%d bounds=%d", len(pts), len(bounds))
+	}
+	if got := dayIndexForTS(bounds[0]-1, bounds); got != -1 {
+		t.Fatalf("before start = %d, want -1", got)
+	}
+	if got := dayIndexForTS(bounds[30], bounds); got != -1 {
+		t.Fatalf("at exclusive end = %d, want -1", got)
+	}
+	for i := 0; i < len(pts); i++ {
+		for _, ts := range []int64{bounds[i], bounds[i] + 3600, bounds[i+1] - 1} {
+			got := dayIndexForTS(ts, bounds)
+			if got != i {
+				t.Fatalf("dayIndexForTS(%d) = %d, want %d", ts, got, i)
+			}
+			wantDate := time.Unix(ts, 0).Local().Format("2006-01-02")
+			if pts[got].Date != wantDate {
+				t.Fatalf("pts[%d].Date = %q, want %q for ts=%d", got, pts[got].Date, wantDate, ts)
+			}
+		}
+	}
+}
+
+func TestBuildAllProviderAnalyticsMatchesSingleProvider(t *testing.T) {
+	nowT := time.Date(2026, 12, 13, 12, 0, 0, 0, time.Local)
+	now := nowT.Unix()
+	buckets := map[string]*UsageBucket{
+		"c1":  makeTestBucket(now-1800, "claude", "claude-opus-4-6", "agent-coord", 1000, 300, 500, 100, 2, f64ptr(1.50)),
+		"c2":  makeTestBucket(now-3*86400, "claude", "claude-sonnet-4-6", "pr-coord", 2000, 400, 0, 0, 3, f64ptr(0.80)),
+		"x1":  makeTestBucket(now-3600, "codex", "gpt-5.4", "agent-coord", 5000, 800, 0, 0, 4, f64ptr(2.20)),
+		"cp1": makeTestBucket(now-900, "copilot", "gpt-5.4", "skill-dump", 700, 200, 0, 0, 1, f64ptr(0.10)),
+		"cp2": makeTestBucket(now-2*86400, "vscode-copilot", "claude-opus-4-6", "skill-dump", 900, 300, 0, 0, 2, f64ptr(0.25)),
+		"cu1": makeTestBucket(now-4*86400, "cursor", "claude-opus-4-6", "web-app", 1200, 300, 0, 0, 1, f64ptr(0.40)),
+		"cu2": makeTestBucket(now-5*86400, "cursor-agent", "gpt-5.4", "web-app", 800, 100, 0, 0, 1, f64ptr(0.15)),
+		"old": makeTestBucket(now-60*86400, "claude", "claude-opus-4-6", "agent-coord", 99999, 0, 0, 0, 99, f64ptr(99.0)),
+	}
+
+	specs := []ProviderAnalyticsSpec{
+		{Provider: "", ResetsAt: 0, WindowSec: 7 * 86400},
+		{Provider: "claude", ResetsAt: now + 2*86400, WindowSec: 7 * 86400},
+		{Provider: "codex", ResetsAt: now + 3600, WindowSec: 5 * 3600},
+		{Provider: "copilot", ResetsAt: now + 10*86400, WindowSec: 30 * 86400},
+		{Provider: "cursor", ResetsAt: 0, WindowSec: 7 * 86400},
+		{Provider: "gemini", ResetsAt: 0, WindowSec: 7 * 86400},
+	}
+
+	assertSummaryEq := func(label string, got, want ProviderAnalyticsSummary) {
+		t.Helper()
+		const eps = 1e-9
+		if got.Provider != want.Provider || got.Window30dTokens != want.Window30dTokens ||
+			got.Window30dHasCost != want.Window30dHasCost || got.TopModel != want.TopModel ||
+			math.Abs(got.Window30dCost-want.Window30dCost) > eps {
+			t.Fatalf("%s summary mismatch:\ngot:  %+v\nwant: %+v", label, got, want)
+		}
+		if len(got.Daily) != len(want.Daily) {
+			t.Fatalf("%s daily len %d != %d", label, len(got.Daily), len(want.Daily))
+		}
+		for i := range got.Daily {
+			g, w := got.Daily[i], want.Daily[i]
+			if g.Date != w.Date || g.Tokens != w.Tokens || g.Turns != w.Turns || g.HasCost != w.HasCost ||
+				g.TopModel != w.TopModel || g.TopModelTokens != w.TopModelTokens ||
+				math.Abs(g.Cost-w.Cost) > eps || math.Abs(g.TopModelCost-w.TopModelCost) > eps {
+				t.Fatalf("%s daily[%d] mismatch:\ngot:  %+v\nwant: %+v", label, i, g, w)
+			}
+		}
+		if len(got.RecentWindows) != len(want.RecentWindows) {
+			t.Fatalf("%s recent len %d != %d", label, len(got.RecentWindows), len(want.RecentWindows))
+		}
+		for i := range got.RecentWindows {
+			g, w := got.RecentWindows[i], want.RecentWindows[i]
+			if g.Label != w.Label || g.StartTS != w.StartTS || g.EndTS != w.EndTS ||
+				g.Tokens != w.Tokens || g.Turns != w.Turns || g.HasCost != w.HasCost ||
+				g.TopModel != w.TopModel || math.Abs(g.Cost-w.Cost) > eps {
+				t.Fatalf("%s recent[%d] mismatch:\ngot:  %+v\nwant: %+v", label, i, g, w)
+			}
+		}
+		if len(got.TopProjects) != len(want.TopProjects) {
+			t.Fatalf("%s top_projects len %d != %d", label, len(got.TopProjects), len(want.TopProjects))
+		}
+		for i := range got.TopProjects {
+			g, w := got.TopProjects[i], want.TopProjects[i]
+			if g.Repo != w.Repo || g.Tokens != w.Tokens || g.Turns != w.Turns ||
+				g.HasCost != w.HasCost || g.SharePct != w.SharePct || math.Abs(g.Cost-w.Cost) > eps {
+				t.Fatalf("%s project[%d] mismatch:\ngot:  %+v\nwant: %+v", label, i, g, w)
+			}
+		}
+	}
+
+	gotAll := BuildAllProviderAnalytics(buckets, specs, now)
+	if len(gotAll) != len(specs) {
+		t.Fatalf("len(gotAll) = %d, want %d", len(gotAll), len(specs))
+	}
+	for _, sp := range specs {
+		key := sp.Provider
+		if key == "" {
+			key = "all"
+		}
+		got, ok := gotAll[key]
+		if !ok {
+			t.Fatalf("missing key %q in BuildAllProviderAnalytics", key)
+		}
+		want := BuildProviderAnalytics(buckets, sp.Provider, sp.ResetsAt, sp.WindowSec, now)
+		assertSummaryEq("batch/"+key, got, want)
+	}
+
+	// Verify UsageTracker.BuildAllProviderAnalytics wrapper.
+	tr := newUsageTracker(UsageOptions{HomeDir: t.TempDir(), StatePath: filepath.Join(t.TempDir(), "usage.json")})
+	tr.ensureLoaded()
+	tr.state.Buckets = buckets
+	trAll := tr.BuildAllProviderAnalytics(specs, now)
+	if len(trAll) != len(gotAll) {
+		t.Fatalf("tracker BuildAllProviderAnalytics len %d != %d", len(trAll), len(gotAll))
+	}
+	for k, want := range gotAll {
+		assertSummaryEq("tracker/"+k, trAll[k], want)
+	}
+}
