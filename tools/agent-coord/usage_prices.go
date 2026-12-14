@@ -1,7 +1,6 @@
 package main
 
 import (
-	_ "embed"
 	"fmt"
 	"math"
 	"os"
@@ -9,9 +8,6 @@ import (
 	"strconv"
 	"strings"
 )
-
-//go:embed usage_prices.toml
-var defaultPricesTOML string
 
 // PriceRates are USD per million tokens: [input, output, cache_read, cache_write_5m, cache_write_1h].
 type PriceRates [5]float64

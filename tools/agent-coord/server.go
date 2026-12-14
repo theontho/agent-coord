@@ -246,6 +246,9 @@ func answer(line []byte, coordinator *Coordinator, token string, shutdown func()
 	if op == "profile" {
 		return profile(coordinator, req)
 	}
+	if op == "usage" {
+		return coordinator.handleUsage(req)
+	}
 	return coordinator.Handle(req)
 }
 

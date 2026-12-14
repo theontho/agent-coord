@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestPriceTableDefaultsOverridesAndLongTier(t *testing.T) {
@@ -218,5 +219,123 @@ func TestAllSevenAgentParsersAndIncrementalTracking(t *testing.T) {
 	// Verify JSON marshalling works cleanly.
 	if _, err := json.Marshal(rep3); err != nil {
 		t.Fatalf("marshal report: %v", err)
+	}
+}
+
+func TestParseJSONFilteredMatchesStdlibAndSkipsHugeFields(t *testing.T) {
+	hugeBlob := strings.Repeat(`quote \" and \\ and \\\" and [1,2,{\"a\":\"b\"}] `, 500)
+	sample := `{"type":"assistant","sessionId":"s-1","cwd":"/tmp/a\"b","big_ignored":"` + hugeBlob + `","nested_ignored":{"arr":[1,true,null,-3.5e2,{"deep":"x"}]},"message":{"id":"m1","content":[{"type":"text","text":"` + hugeBlob + `"}],"model":"claude-opus-5","usage":{"input_tokens":123,"output_tokens":45,"cache_read_input_tokens":67890,"speed":"fast"}}}`
+	if !json.Valid([]byte(sample)) {
+		t.Fatal("test fixture sample is not valid JSON")
+	}
+
+	v, ok := parseJSONFiltered([]byte(sample), keepClaudeJSON)
+	if !ok {
+		t.Fatal("parseJSONFiltered returned !ok")
+	}
+	if _, has := v["big_ignored"]; has {
+		t.Fatal("big_ignored should have been skipped")
+	}
+	if _, has := v["nested_ignored"]; has {
+		t.Fatal("nested_ignored should have been skipped")
+	}
+	assertEq(t, strAt(v, "type"), "assistant")
+	assertEq(t, strAt(v, "sessionId"), "s-1")
+	assertEq(t, strAt(v, "cwd"), `/tmp/a"b`)
+	assertEq(t, strAt(v, "message", "model"), "claude-opus-5")
+	assertEq(t, intAt(v, "message", "usage", "input_tokens"), int64(123))
+	assertEq(t, intAt(v, "message", "usage", "output_tokens"), int64(45))
+	assertEq(t, intAt(v, "message", "usage", "cache_read_input_tokens"), int64(67890))
+	if msg, ok := v["message"].(map[string]any); ok {
+		if _, has := msg["content"]; has {
+			t.Fatal("message.content should have been skipped")
+		}
+	}
+
+	// Prefix type helpers.
+	ty, ok := prefixType([]byte(`{"type":"session.usage_record","data":{}}`))
+	if !ok || string(ty) != "session.usage_record" {
+		t.Fatalf("prefixType = %q, %v", ty, ok)
+	}
+	cty, ok := codexPrefixType([]byte(`{"timestamp":"2026-12-13T10:00:00Z","type":"event_msg","payload":{}}`))
+	if !ok || string(cty) != "event_msg" {
+		t.Fatalf("codexPrefixType = %q, %v", cty, ok)
+	}
+}
+
+func TestParallelScanDeterministicClaudeDedup(t *testing.T) {
+	root := t.TempDir()
+	now := time.Now().Unix() - 120
+	tsISO := time.Unix(now, 0).UTC().Format(time.RFC3339)
+
+	// Two Claude logs sharing the same message.id/requestId (forked subagent copy),
+	// plus a unique turn in the second file.
+	sharedLine := `{"type":"assistant","sessionId":"s-main","cwd":"/work/repo","timestamp":"` + tsISO + `","requestId":"req-shared","message":{"id":"msg-shared","model":"claude-opus-4-6","stop_reason":"end_turn","usage":{"input_tokens":500,"output_tokens":100}}}` + "\n"
+	uniqueLine := `{"type":"assistant","sessionId":"s-sub","isSidechain":true,"cwd":"/work/repo","timestamp":"` + tsISO + `","requestId":"req-unique","message":{"id":"msg-unique","model":"claude-opus-4-6","stop_reason":"end_turn","usage":{"input_tokens":200,"output_tokens":50}}}` + "\n"
+
+	pdir := filepath.Join(root, ".claude/projects/p1")
+	if err := os.MkdirAll(pdir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pdir, "a-main.jsonl"), []byte(sharedLine+sharedLine), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pdir, "b-sub.jsonl"), []byte(sharedLine+uniqueLine), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	tr := newUsageTracker(UsageOptions{
+		StatePath:   filepath.Join(root, "usage.json"),
+		HomeDir:     root,
+		ClaudeDir:   filepath.Join(root, ".claude"),
+		OpenCodeDir: filepath.Join(root, "none"),
+		ConfigDir:   filepath.Join(root, "config"),
+	})
+	tr.Scan(now + 10)
+	rep := tr.Query(7*86400, "agent", "claude", false, now+10)
+	assertEq(t, len(rep.Rows), 1)
+	assertEq(t, rep.Rows[0].Input, int64(700))  // 500 (shared counted once) + 200
+	assertEq(t, rep.Rows[0].Output, int64(150)) // 100 + 50
+	assertEq(t, rep.Rows[0].Turns, int64(2))
+}
+
+func TestVersionFlag(t *testing.T) {
+	outBuf, _ := captureOutput(t)
+	if code := run([]string{"--version"}); code != 0 {
+		t.Fatalf("--version exit code %d", code)
+	}
+	if !strings.HasPrefix(strings.TrimSpace(outBuf.String()), "agent-coord ") {
+		t.Fatalf("unexpected --version output: %q", outBuf.String())
+	}
+	outBuf.Reset()
+	if code := run([]string{"version"}); code != 0 {
+		t.Fatalf("version exit code %d", code)
+	}
+	if !strings.HasPrefix(strings.TrimSpace(outBuf.String()), "agent-coord ") {
+		t.Fatalf("unexpected version output: %q", outBuf.String())
+	}
+}
+
+func TestNoUnhashedGoEmbeds(t *testing.T) {
+	// scripts/release-tag and skill-dump's source_hash hash only *.go, go.mod,
+	// and go.sum. Guard against introducing a //go:embed on a non-Go file that
+	// could silently miss a release tag bump.
+	matches, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range matches {
+		if strings.HasSuffix(path, "_test.go") {
+			continue
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, line := range strings.Split(string(data), "\n") {
+			if strings.HasPrefix(line, "//go:embed ") {
+				t.Fatalf("%s uses //go:embed (scripts/release-tag only hashes *.go, go.mod, go.sum)", path)
+			}
+		}
 	}
 }

@@ -12,10 +12,12 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -343,6 +345,122 @@ func (u *UsageTracker) recordLimitLocked(lim LocalLimit) {
 	}
 }
 
+type fileScanTask struct {
+	kind          string
+	path          string
+	size          int64
+	mtimeNS       int64
+	mtimeUnix     int64
+	grokUsagePath string
+	auxSize       int64
+	auxMtime      int64
+	offset        int64
+	ctx           ParseCtx
+}
+
+type fileScanResult struct {
+	task   fileScanTask
+	offset int64
+	ctx    ParseCtx
+	out    ParseOut
+}
+
+const scanBufSize = 256 * 1024
+
+// readLineReuse reads the next '\n'-terminated line from r with zero
+// allocation whenever the line fits inside r's internal buffer.
+func readLineReuse(r *bufio.Reader, scratch *[]byte) (line []byte, complete bool, err error) {
+	frag, err := r.ReadSlice('\n')
+	if err == nil {
+		return frag, true, nil
+	}
+	if err != bufio.ErrBufferFull {
+		return frag, len(frag) > 0 && frag[len(frag)-1] == '\n', err
+	}
+	buf := append((*scratch)[:0], frag...)
+	for err == bufio.ErrBufferFull {
+		frag, err = r.ReadSlice('\n')
+		buf = append(buf, frag...)
+	}
+	*scratch = buf
+	return buf, len(buf) > 0 && buf[len(buf)-1] == '\n', err
+}
+
+func cloneParseCtx(src ParseCtx) ParseCtx {
+	cp := src
+	if len(src.LastIDs) > 0 {
+		cp.LastIDs = append([]string(nil), src.LastIDs...)
+	}
+	if len(src.ChildSessions) > 0 {
+		cp.ChildSessions = append([]string(nil), src.ChildSessions...)
+	}
+	return cp
+}
+
+func executeFileScanTask(task fileScanTask, prices *PriceTable, seen *SeenResponses, br *bufio.Reader, scratch *[]byte) fileScanResult {
+	ctx := task.ctx
+	offset := task.offset
+	if task.size < offset {
+		offset = 0
+		ctx = ParseCtx{}
+	}
+	var out ParseOut
+	if task.size > offset {
+		f, err := os.Open(task.path)
+		if err == nil {
+			if _, err := f.Seek(offset, io.SeekStart); err == nil {
+				br.Reset(f)
+				consumed := offset
+				for {
+					line, complete, rerr := readLineReuse(br, scratch)
+					if complete {
+						consumed += int64(len(line))
+						parseAgentLine(task.kind, line, &ctx, seen, prices, &out)
+					} else if rerr == io.EOF {
+						break
+					}
+					if rerr != nil {
+						break
+					}
+				}
+				offset = consumed
+			}
+			_ = f.Close()
+		}
+	}
+
+	if task.kind == "grok" {
+		if ctx.Cwd == "" {
+			if parent := filepath.Base(filepath.Dir(filepath.Dir(task.path))); parent != "" && parent != "." {
+				ctx.Cwd = percentDecodePath(parent)
+			}
+		}
+		if ctx.Title == "" {
+			if sdata, err := os.ReadFile(filepath.Join(filepath.Dir(task.path), "summary.json")); err == nil {
+				var sv map[string]any
+				if json.Unmarshal(sdata, &sv) == nil {
+					setNonEmpty(&ctx.Title, strAt(sv, "generated_title"))
+				}
+			}
+		}
+		if task.grokUsagePath != "" {
+			if udata, err := os.ReadFile(task.grokUsagePath); err == nil {
+				parseGrokUsageJSON(udata, &ctx, &out)
+			}
+		}
+	}
+
+	// Agy: infer session ID from brain/<conversation>/...
+	if task.kind == "agy" && ctx.Session == "" {
+		convDir := filepath.Dir(filepath.Dir(filepath.Dir(task.path)))
+		if base := filepath.Base(convDir); base != "" && base != "." {
+			ctx.Session = base
+		}
+	}
+
+	return fileScanResult{task: task, offset: offset, ctx: ctx, out: out}
+}
+
 // Scan incrementally reads new log data across all 7 agents and updates
 // buckets and local limit snapshots.
 func (u *UsageTracker) Scan(now int64) {
@@ -354,9 +472,10 @@ func (u *UsageTracker) Scan(now int64) {
 	}
 	cutoff := now - int64(u.opts.Retention)*86400
 
-	// 1. JSONL / JSON log files.
+	// 1. Discover changed JSONL / JSON log files in deterministic order.
 	ompSessions := filepath.Join(u.opts.HomeDir, ".omp", "agent", "sessions")
 	seenFiles := map[string]bool{}
+	var tasks []fileScanTask
 	for _, pat := range u.logPatterns() {
 		matches, _ := filepath.Glob(pat.glob)
 		for _, path := range matches {
@@ -364,13 +483,55 @@ func (u *UsageTracker) Scan(now int64) {
 				continue
 			}
 			seenFiles[path] = true
-			u.scanFileLocked(pat.kind, path, cutoff)
+			if task, ok := u.prepareFileTaskLocked(pat.kind, path, cutoff); ok {
+				tasks = append(tasks, task)
+			}
 		}
 	}
 
-	// 2. OpenCode SQLite databases.
-	for _, dbPath := range u.openCodeDBs() {
-		u.scanOpenCodeLocked(dbPath, cutoff)
+	// 2. Scan changed files (in parallel when >=2 files need work) and
+	//    overlap OpenCode SQLite queries with file workers when possible.
+	if len(tasks) <= 1 {
+		if len(tasks) == 1 {
+			br := bufio.NewReaderSize(nil, scanBufSize)
+			var scratch []byte
+			res := executeFileScanTask(tasks[0], u.prices, &u.state.Seen, br, &scratch)
+			u.applyFileScanResultLocked(res, cutoff)
+		}
+		for _, dbPath := range u.openCodeDBs() {
+			u.scanOpenCodeLocked(dbPath, cutoff)
+		}
+	} else {
+		results := make([]fileScanResult, len(tasks))
+		workers := min(len(tasks), max(2, runtime.NumCPU()))
+		var next atomic.Int64
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				br := bufio.NewReaderSize(nil, scanBufSize)
+				var scratch []byte
+				for {
+					idx := int(next.Add(1) - 1)
+					if idx >= len(tasks) {
+						return
+					}
+					// Pass seen=nil so Claude cross-file dedup happens deterministically
+					// during the ordered merge below with zero lock contention.
+					results[idx] = executeFileScanTask(tasks[idx], u.prices, nil, br, &scratch)
+				}
+			}()
+		}
+		// Run OpenCode SQLite reads on the coordinator goroutine while file workers run.
+		dbs := u.openCodeDBs()
+		for _, dbPath := range dbs {
+			u.scanOpenCodeLocked(dbPath, cutoff)
+		}
+		wg.Wait()
+		for _, res := range results {
+			u.applyFileScanResultLocked(res, cutoff)
+		}
 	}
 
 	// 3. Prune expired dedup keys and buckets.
@@ -385,19 +546,18 @@ func (u *UsageTracker) Scan(now int64) {
 	u.saveLocked()
 }
 
-func (u *UsageTracker) scanFileLocked(kind, path string, cutoff int64) {
+func (u *UsageTracker) prepareFileTaskLocked(kind, path string, cutoff int64) (fileScanTask, bool) {
 	info, err := os.Stat(path)
 	if err != nil || info.IsDir() {
-		return
+		return fileScanTask{}, false
 	}
 	size := info.Size()
 	mtimeNS := info.ModTime().UnixNano()
 	tf := u.state.Files[path]
 	if tf == nil && info.ModTime().Unix() < cutoff {
-		return
+		return fileScanTask{}, false
 	}
 
-	// Check Grok side file (usage.json) mtime/size as well.
 	var auxSize, auxMtime int64
 	grokUsagePath := ""
 	if kind == "grok" {
@@ -409,91 +569,62 @@ func (u *UsageTracker) scanFileLocked(kind, path string, cutoff int64) {
 	}
 	if tf != nil && tf.Size == size && tf.MtimeNS == mtimeNS &&
 		(kind != "grok" || (tf.AuxSize == auxSize && tf.AuxMtime == auxMtime)) {
-		return
+		return fileScanTask{}, false
 	}
+	task := fileScanTask{
+		kind:      kind,
+		path:      path,
+		size:      size,
+		mtimeNS:   mtimeNS,
+		mtimeUnix: info.ModTime().Unix(),
+		auxSize:   auxSize,
+		auxMtime:  auxMtime,
+	}
+	if kind == "grok" && (tf == nil || tf.AuxSize != auxSize || tf.AuxMtime != auxMtime) {
+		task.grokUsagePath = grokUsagePath
+	}
+	if tf != nil {
+		task.offset = tf.Offset
+		task.ctx = cloneParseCtx(tf.Ctx)
+	}
+	return task, true
+}
+
+func (u *UsageTracker) applyFileScanResultLocked(res fileScanResult, cutoff int64) {
+	task := res.task
+	tf := u.state.Files[task.path]
 	if tf == nil {
-		tf = &TrackedFile{Kind: kind}
-		u.state.Files[path] = tf
+		tf = &TrackedFile{Kind: task.kind}
+		u.state.Files[task.path] = tf
 	}
-	if size < tf.Offset {
-		tf.Offset = 0
-		tf.Ctx = ParseCtx{}
+	tf.Offset = res.offset
+	tf.Ctx = res.ctx
+	tf.Size = task.size
+	tf.MtimeNS = task.mtimeNS
+	if task.kind == "grok" {
+		tf.AuxSize = task.auxSize
+		tf.AuxMtime = task.auxMtime
 	}
-
-	var out ParseOut
-	if size > tf.Offset {
-		f, err := os.Open(path)
-		if err == nil {
-			if _, err := f.Seek(tf.Offset, io.SeekStart); err == nil {
-				r := bufio.NewReaderSize(f, 64*1024)
-				consumed := tf.Offset
-				for {
-					line, rerr := r.ReadBytes('\n')
-					if len(line) > 0 {
-						if line[len(line)-1] == '\n' {
-							consumed += int64(len(line))
-							parseAgentLine(kind, line, &tf.Ctx, &u.state.Seen, u.prices, &out)
-						} else if rerr == io.EOF {
-							// Partial trailing line: leave for next pass.
-							break
-						}
-					}
-					if rerr != nil {
-						break
-					}
-				}
-				tf.Offset = consumed
-			}
-			_ = f.Close()
-		}
-	}
-
-	if kind == "grok" {
-		if tf.Ctx.Cwd == "" {
-			if parent := filepath.Base(filepath.Dir(filepath.Dir(path))); parent != "" && parent != "." {
-				tf.Ctx.Cwd = percentDecodePath(parent)
-			}
-		}
-		if tf.Ctx.Title == "" {
-			if sdata, err := os.ReadFile(filepath.Join(filepath.Dir(path), "summary.json")); err == nil {
-				var sv map[string]any
-				if json.Unmarshal(sdata, &sv) == nil {
-					setNonEmpty(&tf.Ctx.Title, strAt(sv, "generated_title"))
-				}
-			}
-		}
-		if grokUsagePath != "" && (tf.AuxSize != auxSize || tf.AuxMtime != auxMtime) {
-			if udata, err := os.ReadFile(grokUsagePath); err == nil {
-				parseGrokUsageJSON(udata, &tf.Ctx, &out)
-			}
-		}
-		tf.AuxSize, tf.AuxMtime = auxSize, auxMtime
-	}
-
-	// Agy: infer session ID from brain/<conversation>/...
-	if kind == "agy" && tf.Ctx.Session == "" {
-		// path = .../brain/<conv>/.system_generated/logs/transcript_full.jsonl
-		convDir := filepath.Dir(filepath.Dir(filepath.Dir(path)))
-		if base := filepath.Base(convDir); base != "" && base != "." {
-			tf.Ctx.Session = base
-		}
-	}
-
-	tf.Size = size
-	tf.MtimeNS = mtimeNS
 	u.dirty = true
 
 	repo := repoLabel(tf.Ctx.Cwd)
-	for _, ev := range out.Events {
+	for _, ev := range res.out.Events {
+		if ev.DedupeKey != "" {
+			if !u.state.Seen.First(ev.DedupeKey, ev.TS) {
+				continue
+			}
+			tf.Ctx.Sum.Add(ev.Usage)
+			updateSpan(&tf.Ctx, ev.TS)
+		}
 		ts := ev.TS
 		if ts == 0 {
-			ts = info.ModTime().Unix()
+			ts = task.mtimeUnix
 		}
 		if ts >= cutoff {
-			u.addBucketLocked(ts, kind, ev.Model, repo, ev.Usage)
+			u.addBucketLocked(ts, task.kind, ev.Model, repo, ev.Usage)
 		}
 	}
-	for _, lim := range out.Limits {
+	for _, lim := range res.out.Limits {
 		u.recordLimitLocked(lim)
 	}
 }

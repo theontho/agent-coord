@@ -66,10 +66,13 @@ func (u *TokenUsage) Add(o TokenUsage) {
 }
 
 // UsageEvent is one model response's usage extracted from a session log.
+// When DedupeKey is non-empty (Claude parallel worker mode), the caller must
+// filter it through SeenResponses.First before counting it into Sum/buckets.
 type UsageEvent struct {
-	TS    int64
-	Model string
-	Usage TokenUsage
+	TS        int64
+	Model     string
+	Usage     TokenUsage
+	DedupeKey string
 }
 
 // LocalLimit is a plan-limit reading logged locally by an agent (Codex
@@ -302,21 +305,71 @@ func parseAgentLine(kind string, line []byte, ctx *ParseCtx, seen *SeenResponses
 	}
 }
 
+func keepClaudeJSON(depth int, key []byte) bool {
+	switch depth {
+	case 0:
+		switch string(key) {
+		case "type", "sessionId", "cwd", "gitBranch", "isSidechain", "timestamp", "requestId", "message", "customTitle", "aiTitle":
+			return true
+		}
+		return false
+	case 1:
+		switch string(key) {
+		case "id", "model", "stop_reason", "usage":
+			return true
+		}
+		return false
+	default:
+		return true
+	}
+}
+
 func parseClaudeLine(line []byte, ctx *ParseCtx, seen *SeenResponses, prices *PriceTable, out *ParseOut) {
 	head := line
 	if len(head) > 512 {
 		head = head[:512]
 	}
-	if bytes.Contains(head, []byte(`"type":"user"`)) && !bytes.Contains(line, []byte(`"usage"`)) {
-		ctx.TurnOpen = !bytes.Contains(line, []byte("[Request interrupted by user"))
-		return
+	if ty, ok := prefixType(line); ok {
+		switch string(ty) {
+		case "user":
+			if bytes.Contains(head, []byte(`"type":"user","message"`)) {
+				ctx.TurnOpen = !bytes.Contains(line, []byte("[Request interrupted by user"))
+			}
+			return
+		case "ai-title", "custom-title":
+			// fall through to parse title
+		case "assistant":
+			if !bytes.Contains(line, []byte(`"usage"`)) {
+				return
+			}
+		default:
+			return
+		}
+	} else {
+		if bytes.Contains(head, []byte(`"type":"user","message"`)) {
+			ctx.TurnOpen = !bytes.Contains(line, []byte("[Request interrupted by user"))
+			return
+		}
+		if bytes.HasPrefix(line, []byte(`{"parentUuid":`)) &&
+			(bytes.Contains(head, []byte(`,"type":"attachment",`)) ||
+				bytes.Contains(head, []byte(`,"type":"system",`)) ||
+				bytes.Contains(head, []byte(`,"type":"progress",`))) {
+			return
+		}
+		knownAssistant := bytes.Contains(head, []byte(`"type":"assistant"`))
+		if !knownAssistant {
+			hasTitle := bytes.Contains(head, []byte(`"ai-title"`)) || bytes.Contains(head, []byte(`"custom-title"`))
+			if !hasTitle {
+				if !bytes.Contains(line, []byte(`"usage"`)) || !bytes.Contains(line, []byte(`"assistant"`)) {
+					return
+				}
+			}
+		} else if !bytes.Contains(line, []byte(`"usage"`)) {
+			return
+		}
 	}
-	hasTitle := bytes.Contains(head, []byte(`"ai-title"`)) || bytes.Contains(head, []byte(`"custom-title"`))
-	if !hasTitle && !bytes.Contains(line, []byte(`"usage"`)) {
-		return
-	}
-	var v map[string]any
-	if err := json.Unmarshal(line, &v); err != nil {
+	v, ok := parseJSONFiltered(line, keepClaudeJSON)
+	if !ok {
 		return
 	}
 	ty := strAt(v, "type")
@@ -355,6 +408,7 @@ func parseClaudeLine(line []byte, ctx *ParseCtx, seen *SeenResponses, prices *Pr
 	ts := parseUsageTime(v["timestamp"])
 	model := strAt(msg, "model")
 	key := strAt(msg, "id") + "/" + strAt(v, "requestId")
+	deferredKey := ""
 	if len(key) > 1 {
 		if contains(ctx.LastIDs, key) {
 			return
@@ -363,8 +417,12 @@ func parseClaudeLine(line []byte, ctx *ParseCtx, seen *SeenResponses, prices *Pr
 		if len(ctx.LastIDs) > 8 {
 			ctx.LastIDs = ctx.LastIDs[len(ctx.LastIDs)-8:]
 		}
-		if !seen.First(key, ts) {
-			return
+		if seen != nil {
+			if !seen.First(key, ts) {
+				return
+			}
+		} else {
+			deferredKey = key
 		}
 	}
 	us := TokenUsage{
@@ -383,7 +441,37 @@ func parseClaudeLine(line []byte, ctx *ParseCtx, seen *SeenResponses, prices *Pr
 	if cost, ok := prices.Estimate(model, us, extra); ok {
 		us.Cost = &cost
 	}
+	if deferredKey != "" {
+		if us.Total() == 0 && (us.Cost == nil || *us.Cost == 0) {
+			return
+		}
+		if us.Turns == 0 {
+			us.Turns = 1
+		}
+		setNonEmpty(&ctx.Model, model)
+		out.Events = append(out.Events, UsageEvent{TS: ts, Model: ctx.Model, Usage: us, DedupeKey: deferredKey})
+		return
+	}
 	emitUsage(ctx, out, ts, model, us)
+}
+
+func keepCodexJSON(depth int, key []byte) bool {
+	switch depth {
+	case 0:
+		switch string(key) {
+		case "type", "timestamp", "payload":
+			return true
+		}
+		return false
+	case 1:
+		switch string(key) {
+		case "id", "cwd", "git", "source", "model", "type", "rate_limits", "info":
+			return true
+		}
+		return false
+	default:
+		return true
+	}
 }
 
 func parseCodexLine(line []byte, ctx *ParseCtx, prices *PriceTable, out *ParseOut) {
@@ -391,21 +479,45 @@ func parseCodexLine(line []byte, ctx *ParseCtx, prices *PriceTable, out *ParseOu
 	if len(head) > 200 {
 		head = head[:200]
 	}
-	if bytes.Contains(head, []byte(`"type":"task_started"`)) {
-		ctx.TurnOpen = true
-		return
+	ty, hasPfx := codexPrefixType(line)
+	if !hasPfx {
+		ty, hasPfx = prefixType(line)
 	}
-	if bytes.Contains(head, []byte(`"type":"task_complete"`)) || bytes.Contains(head, []byte(`"type":"turn_aborted"`)) {
-		ctx.TurnOpen = false
-		return
+	if hasPfx {
+		switch string(ty) {
+		case "event_msg":
+			if bytes.Contains(head, []byte(`{"type":"task_started"`)) {
+				ctx.TurnOpen = true
+				return
+			}
+			if bytes.Contains(head, []byte(`{"type":"task_complete"`)) || bytes.Contains(head, []byte(`{"type":"turn_aborted"`)) {
+				ctx.TurnOpen = false
+				return
+			}
+			if !bytes.Contains(line, []byte(`"token_count"`)) {
+				return
+			}
+		case "turn_context", "session_meta":
+		default:
+			return
+		}
+	} else {
+		if bytes.Contains(head, []byte(`"type":"task_started"`)) {
+			ctx.TurnOpen = true
+			return
+		}
+		if bytes.Contains(head, []byte(`"type":"task_complete"`)) || bytes.Contains(head, []byte(`"type":"turn_aborted"`)) {
+			ctx.TurnOpen = false
+			return
+		}
+		if !bytes.Contains(line, []byte(`"token_count"`)) &&
+			!bytes.Contains(line, []byte(`"turn_context"`)) &&
+			!bytes.Contains(line, []byte(`"session_meta"`)) {
+			return
+		}
 	}
-	if !bytes.Contains(line, []byte(`"token_count"`)) &&
-		!bytes.Contains(line, []byte(`"turn_context"`)) &&
-		!bytes.Contains(line, []byte(`"session_meta"`)) {
-		return
-	}
-	var v map[string]any
-	if err := json.Unmarshal(line, &v); err != nil {
+	v, ok := parseJSONFiltered(line, keepCodexJSON)
+	if !ok {
 		return
 	}
 	p, ok := v["payload"].(map[string]any)
@@ -515,23 +627,58 @@ func parseCodexLine(line []byte, ctx *ParseCtx, prices *PriceTable, out *ParseOu
 	}
 }
 
+func keepPiJSON(depth int, key []byte) bool {
+	switch depth {
+	case 0:
+		switch string(key) {
+		case "type", "id", "parentSession", "cwd", "modelId", "model", "timestamp", "message":
+			return true
+		}
+		return false
+	case 1:
+		switch string(key) {
+		case "role", "stopReason", "usage", "model", "timestamp":
+			return true
+		}
+		return false
+	default:
+		return true
+	}
+}
+
 func parsePiLine(line []byte, ctx *ParseCtx, prices *PriceTable, out *ParseOut) {
 	head := line
 	if len(head) > 256 {
 		head = head[:256]
 	}
-	if bytes.Contains(head, []byte(`"type":"message"`)) &&
-		(bytes.Contains(head, []byte(`"role":"user"`)) || bytes.Contains(head, []byte(`"role":"toolResult"`))) {
-		ctx.TurnOpen = true
-		return
+	if ty, ok := prefixType(line); ok {
+		switch string(ty) {
+		case "message":
+			if bytes.Contains(head, []byte(`"role":"user"`)) || bytes.Contains(head, []byte(`"role":"toolResult"`)) {
+				ctx.TurnOpen = true
+				return
+			}
+			if !bytes.Contains(line, []byte(`"usage"`)) {
+				return
+			}
+		case "session", "model_change":
+		default:
+			return
+		}
+	} else {
+		if bytes.Contains(head, []byte(`"type":"message"`)) &&
+			(bytes.Contains(head, []byte(`"role":"user"`)) || bytes.Contains(head, []byte(`"role":"toolResult"`))) {
+			ctx.TurnOpen = true
+			return
+		}
+		if !bytes.Contains(line, []byte(`"usage"`)) &&
+			!bytes.Contains(line, []byte(`"session"`)) &&
+			!bytes.Contains(line, []byte(`"model_change"`)) {
+			return
+		}
 	}
-	if !bytes.Contains(line, []byte(`"usage"`)) &&
-		!bytes.Contains(line, []byte(`"session"`)) &&
-		!bytes.Contains(line, []byte(`"model_change"`)) {
-		return
-	}
-	var v map[string]any
-	if err := json.Unmarshal(line, &v); err != nil {
+	v, ok := parseJSONFiltered(line, keepPiJSON)
+	if !ok {
 		return
 	}
 	switch strAt(v, "type") {
@@ -597,34 +744,78 @@ func parsePiLine(line []byte, ctx *ParseCtx, prices *PriceTable, out *ParseOut) 
 	}
 }
 
-func parseCopilotLine(line []byte, ctx *ParseCtx, prices *PriceTable, out *ParseOut) {
-	hasUsage := bytes.Contains(line, []byte(`"session.usage_record"`))
-	hasStart := bytes.Contains(line, []byte(`"session.start"`))
-	hasModel := bytes.Contains(line, []byte(`"session.model_change"`))
-	hasQuota := bytes.Contains(line, []byte(`"quotaSnapshots"`))
-	if !hasUsage && !hasStart && !hasModel && !hasQuota {
-		head := line
-		if len(head) > 256 {
-			head = head[:256]
+func keepCopilotJSON(depth int, key []byte) bool {
+	switch depth {
+	case 0:
+		switch string(key) {
+		case "type", "timestamp", "data":
+			return true
 		}
-		switch {
-		case bytes.Contains(head, []byte(`"type":"abort"`)),
-			bytes.Contains(head, []byte(`"type":"session.error"`)),
-			bytes.Contains(head, []byte(`"type":"session.task_complete"`)):
+		return false
+	case 1:
+		switch string(key) {
+		case "sessionId", "context", "newModel", "usage", "quotaSnapshots":
+			return true
+		}
+		return false
+	default:
+		return true
+	}
+}
+
+func parseCopilotLine(line []byte, ctx *ParseCtx, prices *PriceTable, out *ParseOut) {
+	if ty, ok := prefixType(line); ok {
+		switch string(ty) {
+		case "abort", "session.error", "session.task_complete":
 			ctx.TurnOpen = false
-		case bytes.Contains(head, []byte(`"type":"session.shutdown"`)):
+			return
+		case "session.shutdown":
 			ctx.TurnOpen = false
 			ctx.BG = 0
-		case bytes.Contains(head, []byte(`"type":"subagent.started"`)):
+			return
+		case "subagent.started":
 			ctx.BG = min(ctx.BG+1, 1000)
-		case bytes.Contains(head, []byte(`"type":"subagent.completed"`)),
-			bytes.Contains(head, []byte(`"type":"subagent.failed"`)):
+			return
+		case "subagent.completed", "subagent.failed":
 			ctx.BG = max(ctx.BG-1, 0)
+			return
+		case "session.usage_record", "session.start", "session.model_change":
+		case "model.model_call_success", "assistant.usage":
+			if !bytes.Contains(line, []byte(`"quotaSnapshots"`)) {
+				return
+			}
+		default:
+			return
 		}
-		return
+	} else {
+		hasUsage := bytes.Contains(line, []byte(`"session.usage_record"`))
+		hasStart := bytes.Contains(line, []byte(`"session.start"`))
+		hasModel := bytes.Contains(line, []byte(`"session.model_change"`))
+		hasQuota := bytes.Contains(line, []byte(`"quotaSnapshots"`))
+		if !hasUsage && !hasStart && !hasModel && !hasQuota {
+			head := line
+			if len(head) > 256 {
+				head = head[:256]
+			}
+			switch {
+			case bytes.Contains(head, []byte(`"type":"abort"`)),
+				bytes.Contains(head, []byte(`"type":"session.error"`)),
+				bytes.Contains(head, []byte(`"type":"session.task_complete"`)):
+				ctx.TurnOpen = false
+			case bytes.Contains(head, []byte(`"type":"session.shutdown"`)):
+				ctx.TurnOpen = false
+				ctx.BG = 0
+			case bytes.Contains(head, []byte(`"type":"subagent.started"`)):
+				ctx.BG = min(ctx.BG+1, 1000)
+			case bytes.Contains(head, []byte(`"type":"subagent.completed"`)),
+				bytes.Contains(head, []byte(`"type":"subagent.failed"`)):
+				ctx.BG = max(ctx.BG-1, 0)
+			}
+			return
+		}
 	}
-	var v map[string]any
-	if err := json.Unmarshal(line, &v); err != nil {
+	v, ok := parseJSONFiltered(line, keepCopilotJSON)
+	if !ok {
 		return
 	}
 	d, ok := v["data"].(map[string]any)
@@ -696,6 +887,17 @@ func parseCopilotLine(line []byte, ctx *ParseCtx, prices *PriceTable, out *Parse
 	}
 }
 
+func keepAgyJSON(depth int, key []byte) bool {
+	if depth != 0 {
+		return false
+	}
+	switch string(key) {
+	case "source", "step_index", "model", "created_at", "input_tokens", "cache_read_tokens", "output_tokens", "thinking_tokens":
+		return true
+	}
+	return false
+}
+
 func parseAgyLine(line []byte, ctx *ParseCtx, prices *PriceTable, out *ParseOut) {
 	if bytes.Contains(line, []byte(`"invoke_subagent"`)) {
 		// Record child conversation IDs spawned by invoke_subagent for session-tree linking.
@@ -722,8 +924,8 @@ func parseAgyLine(line []byte, ctx *ParseCtx, prices *PriceTable, out *ParseOut)
 	if !bytes.Contains(line, []byte(`"input_tokens"`)) && !bytes.Contains(line, []byte(`"output_tokens"`)) {
 		return
 	}
-	var v map[string]any
-	if err := json.Unmarshal(line, &v); err != nil {
+	v, ok := parseJSONFiltered(line, keepAgyJSON)
+	if !ok {
 		return
 	}
 	if strAt(v, "source") != "MODEL" {

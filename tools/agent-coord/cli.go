@@ -1048,6 +1048,10 @@ func run(argv []string) int {
 		fmt.Fprint(stdout, helpText)
 		return 0
 	}
+	if argv[0] == "--version" || argv[0] == "-V" || argv[0] == "version" {
+		fmt.Fprintln(stdout, versionString())
+		return 0
+	}
 	if argv[0] == "agent" {
 		return cmdAgent(argv[1:]) // CMD's arguments are never parsed
 	}

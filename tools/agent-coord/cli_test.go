@@ -524,7 +524,7 @@ func TestServiceIODefaultsAndHistoryRoundTrip(t *testing.T) {
 		t.Fatalf("hold: %d %s", code, errs)
 	}
 	o, _, _ := cliProcess(t, dir, "status")
-	if !strings.Contains(o, "1-core cap") || !strings.Contains(o, "stream io") {
+	if !strings.Contains(o, "1-core cap") || !strings.Contains(o, "stream") || !strings.Contains(o, " io ") {
 		t.Fatalf("status: %s", o)
 	}
 	o, _, _ = cliProcess(t, dir, "status", "--json")

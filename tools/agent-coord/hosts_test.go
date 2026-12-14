@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -11,9 +12,12 @@ func TestCheckHostsRanksMachinesThatCanStartTheJobFirst(t *testing.T) {
 	stdoutBuf, _ := captureOutput(t)
 	saved := commandOutput
 	defer func() { commandOutput = saved }()
+	var remoteMu sync.Mutex
 	var remote []string
 	commandOutput = func(argv []string, _ time.Duration) (string, error) {
+		remoteMu.Lock()
 		remote = append(remote, argv[len(argv)-1])
+		remoteMu.Unlock()
 		switch argv[len(argv)-2] {
 		case "busy":
 			return `{"ok":false,"reason":"1.0 of 12 cores free","free":{"cores":1,"mem":1073741824},"queue":3}` + "\n",

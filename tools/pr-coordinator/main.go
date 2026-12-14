@@ -571,6 +571,7 @@ func runMain(ctx context.Context, argv []string) (code int) {
 	top.StringVar(&project, "project", project, "project `name` (default $PR_COORD_PROJECT or \"default\")")
 	configFile := top.String("config", "", "override project TOML `path`")
 	dataDir := top.String("data-dir", "", "override project data `directory`")
+	showVersion := top.Bool("version", false, "print build version and exit")
 	top.Usage = func() {
 		top.printUsage()
 		fmt.Fprintln(top.Output(), "\ncommands:")
@@ -584,6 +585,10 @@ func runMain(ctx context.Context, argv []string) (code int) {
 			return 0
 		}
 		return 2
+	}
+	if *showVersion || (top.NArg() > 0 && top.Arg(0) == "version") {
+		fmt.Fprintln(app.Stdout, versionString())
+		return 0
 	}
 	if top.NArg() == 0 {
 		fmt.Fprintln(app.Stderr, "pr-coord: missing command")
