@@ -1656,6 +1656,25 @@ Add `[quota.accounts.<name>]` tables in `~/.config/agent-coord/config.toml`
 to track multiple accounts side by side. Cached quotas also appear in
 `agent-coord status` and `status --json` with zero added latency.
 
+### Interactive TUI
+
+Browse host capacity, active leases, AI account quotas, token usage, linked
+sessions/subagents/jobs/PRs, and `bedside` parity comparisons interactively:
+
+```sh
+agent-coord tui                            # launch interactive TUI (alias: agent-coord top)
+agent-coord tui --tab sessions --since 30d # open directly on a tab and window
+agent-coord tui --dump 120x35              # render one plain-text frame and exit
+agent-coord tui --dump-ansi 120x35 --keys 4 # render one colored frame after keypresses
+```
+
+Keybindings: `1`–`5` / `Tab` switch views (`Overview`, `Usage`, `Sessions`,
+`Quotas`, `Leases`), `j`/`k` or arrows scroll, `Enter`/`Space` toggles the
+session detail drawer, `w` cycles time window (`24h`/`7d`/`30d`/`365d`), `v`
+cycles Usage grouping (`agent`/`model`/`repo`/`day`/`pr`), `a` cycles agent
+filter, `b` toggles `bedside` parity comparison, `r` refreshes, `R` forces live
+quota refresh, `?` opens help, `q` quits.
+
 ## Job telemetry and report
 
 When a lease ends, the service appends one compact record to
