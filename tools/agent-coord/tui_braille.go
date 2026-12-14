@@ -256,6 +256,12 @@ func brailleLevel(v, top float64, height int) int {
 // peak = grad.End). It always returns exactly height lines (nil when height <= 0),
 // each with visible width equal to width.
 func RenderBrailleGraph(samples []float64, top float64, width, height int, grad tuiGrad, useColor bool) []string {
+	return RenderBrailleGraphWithCursor(samples, top, width, height, grad, useColor, -1)
+}
+
+// RenderBrailleGraphWithCursor renders RenderBrailleGraph and, when cursorCol
+// is in [0, width), draws a highlighted vertical crosshair at that column.
+func RenderBrailleGraphWithCursor(samples []float64, top float64, width, height int, grad tuiGrad, useColor bool, cursorCol int) []string {
 	if height <= 0 {
 		return nil
 	}
@@ -286,6 +292,7 @@ func RenderBrailleGraph(samples []float64, top float64, width, height int, grad 
 
 	denom := float64(max(1, height-1))
 	rowBuf := make([]rune, width)
+	hasCursor := cursorCol >= 0 && cursorCol < width
 
 	for row := 0; row < height; row++ {
 		base := (height - 1 - row) * 4
@@ -308,6 +315,26 @@ func RenderBrailleGraph(samples []float64, top float64, width, height int, grad 
 				hasInk = true
 			}
 			rowBuf[cx] = ch
+		}
+		if hasCursor {
+			mid := rowBuf[cursorCol]
+			if mid == ' ' {
+				mid = '┆'
+			}
+			leftPart := string(rowBuf[:cursorCol])
+			rightPart := string(rowBuf[cursorCol+1:])
+			if !useColor {
+				lines[row] = leftPart + string(mid) + rightPart
+				continue
+			}
+			frac := float64(height-1-row) / denom
+			rowClr := grad.At(frac).FG()
+			curClr := tuiColorAmber.BoldFG()
+			if rowBuf[cursorCol] == ' ' {
+				curClr = tuiColorAmber.FG()
+			}
+			lines[row] = rowClr + leftPart + curClr + string(mid) + rowClr + rightPart + "\x1b[0m"
+			continue
 		}
 		rowStr := string(rowBuf)
 		if !useColor || !hasInk {

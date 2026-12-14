@@ -15,14 +15,19 @@ type tuiColSpan struct {
 }
 
 type tuiLayout struct {
-	lastWidth    int
-	lastHeight   int
-	tabRow       int // 1-based screen row of the tab header bar
-	tabZones     [tuiTabCount]tuiColSpan
-	listTab      tuiTab
-	listStartRow int // 1-based screen row of the first visible selectable item
-	listStartIdx int // model index of the first visible item (scroll offset)
-	listCount    int // number of visible selectable items
+	lastWidth         int
+	lastHeight        int
+	tabRow            int // 1-based screen row of the tab header bar
+	tabZones          [tuiTabCount]tuiColSpan
+	listTab           tuiTab
+	listStartRow      int // 1-based screen row of the first visible selectable item
+	listStartIdx      int // model index of the first visible item (scroll offset)
+	listCount         int // number of visible selectable items
+	chartTopRow       int // 1-based inclusive top row of 30-day trend plot
+	chartBotRow       int // 1-based inclusive bottom row of 30-day trend plot (including date axis)
+	chartPlotStartCol int // 1-based first plot column inside chart box
+	chartPlotWidth    int // plot width in columns
+	chartDayCount     int // number of days in chart series
 }
 
 func (l *tuiLayout) setList(tab tuiTab, startRow, startIdx, count int) {
@@ -30,6 +35,27 @@ func (l *tuiLayout) setList(tab tuiTab, startRow, startIdx, count int) {
 	l.listStartRow = startRow
 	l.listStartIdx = startIdx
 	l.listCount = count
+}
+
+func (l *tuiLayout) setChart(topRow, botRow, plotStartCol, plotWidth, dayCount int) {
+	l.chartTopRow = topRow
+	l.chartBotRow = botRow
+	l.chartPlotStartCol = plotStartCol
+	l.chartPlotWidth = plotWidth
+	l.chartDayCount = dayCount
+}
+
+func (l *tuiLayout) hitChartDay(col, row int) (int, bool) {
+	if l.chartDayCount <= 0 || l.chartPlotWidth <= 0 || l.chartTopRow <= 0 {
+		return -1, false
+	}
+	if row < l.chartTopRow || row > l.chartBotRow {
+		return -1, false
+	}
+	if col < l.chartPlotStartCol || col >= l.chartPlotStartCol+l.chartPlotWidth {
+		return -1, false
+	}
+	return plotColToDayIdx(col-l.chartPlotStartCol, l.chartPlotWidth, l.chartDayCount), true
 }
 
 func (l *tuiLayout) hitTab(col, row int) (tuiTab, bool) {

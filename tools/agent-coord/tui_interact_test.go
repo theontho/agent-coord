@@ -229,3 +229,135 @@ func TestTuiPrivacyAndNoMouseCLIFlags(t *testing.T) {
 		}
 	}
 }
+
+func TestTuiUsageDrillDownShowsLoadingInsteadOfStaleRows(t *testing.T) {
+	now := time.Now().Unix()
+	m := sampleTuiModel(now)
+	m.snap.usageBy = "agent"
+	m.snap.usageSince = "7d"
+	m.tab = tuiTabUsage
+
+	// Press Enter on claude -> drills into models; while async fetch runs (usagePending=true),
+	// never display stale agent rows under the "Usage by MODEL [claude]" header.
+	req, _, _ := m.handleKey(tuiKeyEvent{kind: keyEnter})
+	if !req || m.usageBy() != "model" || m.filterAgent() != "claude" {
+		t.Fatalf("expected drill into claude models, got req=%v by=%q agent=%q", req, m.usageBy(), m.filterAgent())
+	}
+	m.usagePending = true
+	frame := stripANSI(m.renderFrame(130, 30, false))
+	if !strings.Contains(frame, "Loading claude models (7d)") || !strings.Contains(frame, "loading...") {
+		t.Fatalf("expected immediate loading indicator during agent->model drill-down:\n%s", frame)
+	}
+	if strings.Contains(frame, "$142.50") || strings.Contains(frame, "codex") {
+		t.Fatalf("drill-down showed stale previous agent rows while loading:\n%s", frame)
+	}
+
+	// Press Esc -> returns to AGENT; while async fetch runs, show Loading instead of stale models.
+	req, _, _ = m.handleKey(tuiKeyEvent{kind: keyEsc})
+	if !req || m.usageBy() != "agent" || m.filterAgent() != "" {
+		t.Fatalf("expected back to all agents, got req=%v by=%q agent=%q", req, m.usageBy(), m.filterAgent())
+	}
+	m.usagePending = true
+	frameBack := stripANSI(m.renderFrame(130, 30, false))
+	if !strings.Contains(frameBack, "Loading usage by AGENT (7d)") {
+		t.Fatalf("expected loading indicator when backing out to agents:\n%s", frameBack)
+	}
+}
+
+func TestTui30DayTrendHoverClickAndKeyboardInspect(t *testing.T) {
+	now := time.Now().Unix()
+	m := sampleTuiModel(now)
+	m.tab = tuiTabUsage
+
+	// Build 30 daily points ending 2026-12-13 with a distinct peak on Dec 13.
+	base := time.Date(2026, 11, 14, 12, 0, 0, 0, time.UTC)
+	daily := make([]DailyPoint, 30)
+	var totTok int64
+	var totCost float64
+	for i := 0; i < 30; i++ {
+		d := base.AddDate(0, 0, i).Format("2006-01-02")
+		tok := int64(50_000_000 + i*5_000_000)
+		cost := 25.0 + float64(i)*3.0
+		tm := "claude-sonnet-4-6"
+		tmCost := cost * 0.7
+		if i == 29 {
+			tok = 877_400_000
+			cost = 371.67
+			tm = "claude-opus-4-6"
+			tmCost = 298.40
+		}
+		daily[i] = DailyPoint{
+			Date: d, Tokens: tok, Cost: cost, HasCost: true, Turns: int64(200 + i*10),
+			TopModel: tm, TopModelTokens: tok * 7 / 10, TopModelCost: tmCost,
+		}
+		totTok += tok
+		totCost += cost
+	}
+	m.snap.allAnalytics = ProviderAnalyticsSummary{
+		Window30dTokens:  totTok,
+		Window30dCost:    totCost,
+		Window30dHasCost: true,
+		Daily:            daily,
+	}
+
+	// Render once to populate chart layout coordinates.
+	m.renderFrame(130, 32, true)
+	if m.layout.chartPlotWidth <= 0 || m.layout.chartDayCount != 30 {
+		t.Fatalf("expected valid 30-day chart hit zone, got %+v", m.layout)
+	}
+
+	// 1. Hover over the rightmost column (Dec 13) -> live preview without pinning.
+	rightCol := m.layout.chartPlotStartCol + m.layout.chartPlotWidth - 1
+	midRow := (m.layout.chartTopRow + m.layout.chartBotRow) / 2
+	m.handleKey(tuiKeyEvent{kind: keyMouse, mouseBtn: 35, mouseCol: rightCol, mouseRow: midRow})
+	assertEq(t, m.trendDayIdx, 29)
+	assertEq(t, m.trendPinned, false)
+	hoverFrame := stripANSI(m.renderFrame(130, 32, true))
+	for _, want := range []string{"Dec 13", "$371.67", "877.4M tok", "claude-opus-4-6", "$298.40", "▲"} {
+		if !strings.Contains(hoverFrame, want) {
+			t.Fatalf("hovered 30-day chart missing %q:\n%s", want, hoverFrame)
+		}
+	}
+
+	// 2. Hover outside chart -> clears unpinned preview.
+	m.handleKey(tuiKeyEvent{kind: keyMouse, mouseBtn: 35, mouseCol: 1, mouseRow: 1})
+	assertEq(t, m.trendDayIdx, -1)
+
+	// 3. Left-click on rightmost column -> pins Dec 13; hovering away keeps it pinned.
+	m.handleKey(tuiKeyEvent{kind: keyMouse, mouseBtn: 0, mouseCol: rightCol, mouseRow: midRow})
+	assertEq(t, m.trendDayIdx, 29)
+	assertEq(t, m.trendPinned, true)
+	m.handleKey(tuiKeyEvent{kind: keyMouse, mouseBtn: 35, mouseCol: 1, mouseRow: 1})
+	assertEq(t, m.trendDayIdx, 29)
+
+	// 4. Keyboard '[' steps back to Dec 12; ']' steps forward to Dec 13; Esc clears pin.
+	m.handleKey(tuiKeyEvent{kind: keyChar, ch: '['})
+	assertEq(t, m.trendDayIdx, 28)
+	m.handleKey(tuiKeyEvent{kind: keyChar, ch: ']'})
+	assertEq(t, m.trendDayIdx, 29)
+
+	// Privacy level 2 on inspected day preserves box right borders and masks money.
+	m.privacy = 2
+	privFrame := stripANSI(m.renderFrame(130, 32, false))
+	if strings.Contains(privFrame, "$371.67") || strings.Contains(privFrame, "$298.40") {
+		t.Fatalf("privacy=2 leaked inspected day dollars:\n%s", privFrame)
+	}
+	for _, ln := range strings.Split(privFrame, "\n") {
+		if strings.HasPrefix(ln, "│") && !strings.HasSuffix(ln, "│") {
+			t.Fatalf("privacy=2 inspected day shifted box border: %q", ln)
+		}
+	}
+	m.privacy = 0
+
+	m.handleKey(tuiKeyEvent{kind: keyEsc})
+	assertEq(t, m.trendPinned, false)
+	assertEq(t, m.trendDayIdx, -1)
+
+	// 5. 'd' jumps straight to peak day (Dec 13) and toggles off on second press.
+	m.handleKey(tuiKeyEvent{kind: keyChar, ch: 'd'})
+	assertEq(t, m.trendDayIdx, 29)
+	assertEq(t, m.trendPinned, true)
+	m.handleKey(tuiKeyEvent{kind: keyChar, ch: 'd'})
+	assertEq(t, m.trendDayIdx, -1)
+	assertEq(t, m.trendPinned, false)
+}

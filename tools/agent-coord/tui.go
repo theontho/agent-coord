@@ -141,6 +141,9 @@ type tuiSnapshot struct {
 	statusErr      string
 	usage          UsageReport
 	usageBy        string
+	usageAgent     string
+	usageSince     string
+	usageFleet     bool
 	linked         LinkedUsageReport
 	bedsideDS      *BedsideDataset
 	bedsideRows    []BedsideCompareRow
@@ -183,7 +186,10 @@ type tuiModel struct {
 	jobsDir           string
 	snap              tuiSnapshot
 	refreshingUsage   bool
+	usagePending      bool
 	refreshingQuota   bool
+	trendDayIdx       int
+	trendPinned       bool
 	notice            string
 	devBar            string
 	privacy           int
@@ -204,6 +210,7 @@ func newTuiModel(a *Args, cfg *ElasticConfig) *tuiModel {
 		tab:          parseTuiTab(a.Tab),
 		winIdx:       1, // 7d
 		chartByCost:  true,
+		trendDayIdx:  -1,
 		hostsSpec:    a.Hosts,
 		fleetPeers:   peers,
 		fleetEnabled: HasRemoteFleetHosts(peers),
@@ -309,8 +316,10 @@ func tuiFetchStatus() (map[string]any, string) {
 	return r, ""
 }
 
-func tuiFetchUsageData(tr *UsageTracker, since float64, by, filterAgent, jobsDir, bedsideDir string, prDirs []string, wantBedside bool, now int64) (UsageReport, LinkedUsageReport, *BedsideDataset, []BedsideCompareRow, string) {
-	tr.Scan(now)
+func tuiFetchUsageData(tr *UsageTracker, since float64, by, filterAgent, jobsDir, bedsideDir string, prDirs []string, wantBedside, forceScan bool, now int64) (UsageReport, LinkedUsageReport, *BedsideDataset, []BedsideCompareRow, string) {
+	if forceScan {
+		tr.Scan(now)
+	}
 	qBy := by
 	if qBy == "pr" {
 		qBy = "agent"
@@ -423,6 +432,17 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 		if ev.mouseRelease {
 			return false, false, false
 		}
+		// SGR motion / hover events (bit 5 = 32): live-hover the 30-day trend chart.
+		if ev.mouseBtn&32 != 0 {
+			if m.tab == tuiTabUsage && !m.trendPinned && !m.usagePending {
+				if idx, ok := m.layout.hitChartDay(ev.mouseCol, ev.mouseRow); ok {
+					m.trendDayIdx = idx
+				} else if m.trendDayIdx >= 0 {
+					m.trendDayIdx = -1
+				}
+			}
+			return false, false, false
+		}
 		switch ev.mouseBtn {
 		case 64: // scroll wheel up
 			if m.tab == tuiTabOverview {
@@ -443,6 +463,18 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 				m.tab = tab
 				m.notice = ""
 				return false, false, false
+			}
+			if m.tab == tuiTabUsage && !m.usagePending {
+				if idx, ok := m.layout.hitChartDay(ev.mouseCol, ev.mouseRow); ok {
+					if m.trendPinned && m.trendDayIdx == idx {
+						m.trendPinned = false
+						m.trendDayIdx = -1
+					} else {
+						m.trendPinned = true
+						m.trendDayIdx = idx
+					}
+					return false, false, false
+				}
 			}
 			if idx, ok := m.layout.hitListRow(m.tab, ev.mouseRow); ok {
 				if idx == m.cursor[m.tab] {
@@ -475,6 +507,12 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 	case keyEnter:
 		return m.activateSelected()
 	case keyEsc:
+		if m.tab == tuiTabUsage && m.trendPinned {
+			m.trendPinned = false
+			m.trendDayIdx = -1
+			m.notice = ""
+			return false, false, false
+		}
 		if m.detailOpen[m.tab] {
 			m.detailOpen[m.tab] = false
 			m.notice = ""
@@ -552,6 +590,18 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 				return true, false, false
 			}
 			m.notice = "bedside comparison: off"
+		case '[', ',':
+			if m.tab == tuiTabUsage {
+				m.stepTrendDay(-1)
+			}
+		case ']', '.':
+			if m.tab == tuiTabUsage {
+				m.stepTrendDay(1)
+			}
+		case 'd':
+			if m.tab == tuiTabUsage {
+				m.toggleTrendInspect()
+			}
 		case 'c':
 			m.chartByCost = !m.chartByCost
 			if m.chartByCost {
@@ -695,6 +745,54 @@ func (m *tuiModel) moveCursor(delta int) {
 		c = n - 1
 	}
 	m.cursor[m.tab] = c
+}
+
+func (m *tuiModel) peakTrendDayIndex() int {
+	daily := m.snap.allAnalytics.Daily
+	if len(daily) == 0 {
+		return -1
+	}
+	byCost := m.chartByCost && m.snap.allAnalytics.Window30dHasCost
+	bestIdx := len(daily) - 1
+	bestVal := -1.0
+	for i, p := range daily {
+		v := dailyMetricValue(p, byCost)
+		if v > bestVal {
+			bestVal = v
+			bestIdx = i
+		}
+	}
+	return bestIdx
+}
+
+func (m *tuiModel) stepTrendDay(delta int) {
+	n := len(m.snap.allAnalytics.Daily)
+	if n == 0 {
+		return
+	}
+	if m.trendDayIdx < 0 || m.trendDayIdx >= n {
+		m.trendDayIdx = n - 1
+	} else {
+		m.trendDayIdx += delta
+		if m.trendDayIdx < 0 {
+			m.trendDayIdx = 0
+		} else if m.trendDayIdx >= n {
+			m.trendDayIdx = n - 1
+		}
+	}
+	m.trendPinned = true
+}
+
+func (m *tuiModel) toggleTrendInspect() {
+	if m.trendPinned && m.trendDayIdx >= 0 {
+		m.trendPinned = false
+		m.trendDayIdx = -1
+		return
+	}
+	if idx := m.peakTrendDayIndex(); idx >= 0 {
+		m.trendDayIdx = idx
+		m.trendPinned = true
+	}
 }
 
 func tuiDecodeKeys(s string) []tuiKeyEvent {
@@ -1249,7 +1347,7 @@ func (m *tuiModel) renderFooter(width int, pal tuiPalette) string {
 			if m.usageBy() == "agent" {
 				act = "Enter:drill-models"
 			}
-			keys = act + "  v group:" + m.usageBy() + "  a agent  w:" + m.sinceLabel() + "  c:chart" + fleetHint + privHint + "  r refresh  ? help  q quit"
+			keys = act + "  v group:" + m.usageBy() + "  a agent  w:" + m.sinceLabel() + "  c:chart  [/]:day" + fleetHint + privHint + "  r refresh  ? help  q quit"
 		case tuiTabSessions:
 			keys = "Enter:details  j/k select  a agent  w:" + m.sinceLabel() + privHint + "  r refresh  ? help  q quit"
 		case tuiTabQuotas:
@@ -1304,6 +1402,7 @@ func (m *tuiModel) renderHelp(width, height int, pal tuiPalette) []string {
 			"    v                 Cycle Usage grouping (agent -> model -> repo -> day -> pr)",
 			"    a                 Cycle agent filter (all -> claude -> codex -> ...)",
 			"    c                 Toggle 30-day trend chart between Cost (USD) and Tokens",
+			"    [ / ] or d        Inspect individual days on 30-day chart (or hover/click chart)",
 			"    f                 Toggle Fleet multi-machine aggregation (when peers configured)",
 			"    p                 Cycle screenshot privacy (off -> names -> all; CLI: --privacy 1|2)",
 			"    r / R             Refresh data / force live parallel quota + credits + status probe",
@@ -1861,28 +1960,55 @@ func (m *tuiModel) renderUsage(width, height, bodyStartRow int, pal tuiPalette) 
 	if fa := m.filterAgent(); fa != "" {
 		title += " [" + fa + "]"
 	}
-	right := fmt.Sprintf("%s │ %s", humanTokens(rep.Totals.Total), humanCost(rep.Totals.Cost, rep.Totals.Unpriced))
-	if !compact {
-		right = fmt.Sprintf("%s tok │ %d turns │ %s", humanTokens(rep.Totals.Total), rep.Totals.Turns, humanCost(rep.Totals.Cost, rep.Totals.Unpriced))
+	pending := !m.snap.loadedUsage || m.usagePending
+	right := "loading..."
+	if !pending {
+		right = fmt.Sprintf("%s │ %s", humanTokens(rep.Totals.Total), humanCost(rep.Totals.Cost, rep.Totals.Unpriced))
+		if !compact {
+			right = fmt.Sprintf("%s tok │ %d turns │ %s", humanTokens(rep.Totals.Total), rep.Totals.Turns, humanCost(rep.Totals.Cost, rep.Totals.Unpriced))
+		}
+	}
+
+	daily := m.snap.allAnalytics.Daily
+	selDayIdx := -1
+	if !pending && m.trendDayIdx >= 0 && len(daily) > 0 {
+		selDayIdx = min(m.trendDayIdx, len(daily)-1)
 	}
 
 	extraH := 0
 	if m.showBedside && height >= 14 {
 		extraH += min(8, height/3)
 	}
-	if m.detailOpen[tuiTabUsage] && len(rep.Rows) > 0 && height-extraH >= 12 {
+	if !pending && m.detailOpen[tuiTabUsage] && len(rep.Rows) > 0 && height-extraH >= 12 {
 		extraH += 6
 	}
-	showTrend := len(m.snap.allAnalytics.Daily) > 0 && height-extraH >= 20 && !compact
+	showTrend := (len(daily) > 0 || pending) && height-extraH >= 20 && !compact
 	if showTrend {
-		extraH += 7
+		if selDayIdx >= 0 {
+			extraH += 8
+		} else {
+			extraH += 7
+		}
 	}
 	bodyH := max(4, height-extraH-2)
 
 	var body []string
-	if len(rep.Rows) == 0 {
-		if !m.snap.loadedUsage || m.refreshingUsage {
-			body = append(body, " "+pal.dim+"Loading token usage..."+pal.reset)
+	if pending {
+		scope := fmt.Sprintf("usage by %s (%s)", strings.ToUpper(by), m.sinceLabel())
+		if fa := m.filterAgent(); fa != "" {
+			if by == "model" {
+				scope = fmt.Sprintf("%s models (%s)", fa, m.sinceLabel())
+			} else {
+				scope = fmt.Sprintf("%s %s (%s)", fa, by, m.sinceLabel())
+			}
+		}
+		if m.fleetEnabled {
+			scope += " · fleet"
+		}
+		body = append(body, " "+pal.yellow+"Loading "+scope+"..."+pal.reset)
+	} else if len(rep.Rows) == 0 {
+		if m.refreshingUsage {
+			body = append(body, " "+pal.yellow+"Loading token usage..."+pal.reset)
 		} else {
 			body = append(body, " "+pal.dim+"No token usage found in this window."+pal.reset)
 		}
@@ -1963,29 +2089,49 @@ func (m *tuiModel) renderUsage(width, height, bodyStartRow int, pal tuiPalette) 
 	out := tuiBox(title, right, body, width, pal)
 
 	if showTrend && height-len(out) >= 7 {
-		chartH := min(5, max(3, height-len(out)-2))
-		byCost := m.chartByCost && m.snap.allAnalytics.Window30dHasCost
-		mode := "cost"
-		if !byCost {
-			mode = "tokens"
+		trendPending := pending && (len(daily) == 0 || m.snap.usageAgent != m.filterAgent() || m.snap.usageFleet != m.fleetEnabled)
+		if trendPending {
+			tLines := []string{" " + pal.yellow + "Loading 30-day daily trend..." + pal.reset}
+			out = append(out, tuiBox("30-Day Daily Trend", "loading...", tLines, width, pal)...)
+		} else if len(daily) > 0 {
+			inspectExtra := 0
+			if selDayIdx >= 0 {
+				inspectExtra = 1
+			}
+			chartH := min(5, max(3, height-len(out)-2-inspectExtra))
+			byCost := m.chartByCost && m.snap.allAnalytics.Window30dHasCost
+			mode := "cost"
+			if !byCost {
+				mode = "tokens"
+			}
+			chartRight := fmt.Sprintf("%s (c:toggle) │ 30d: %s %s",
+				mode, humanTokens(m.snap.allAnalytics.Window30dTokens),
+				humanCost(func() *float64 {
+					if !m.snap.allAnalytics.Window30dHasCost {
+						return nil
+					}
+					c := m.snap.allAnalytics.Window30dCost
+					return &c
+				}(), false))
+			if m.snap.storage != nil && m.snap.storage.HumanBytes != "" {
+				chartRight += " │ disk " + m.snap.storage.HumanBytes
+			}
+			if selDayIdx < 0 && innerW >= 90 {
+				chartRight = "hover/click or [/] day │ " + chartRight
+			}
+			chartTopRow := bodyStartRow + len(out) + 1
+			chartLines, prefixW, plotW := RenderDailyBarChartWithCursor(daily, byCost, max(24, innerW), chartH, selDayIdx, pal)
+			if plotW > 0 {
+				m.layout.setChart(chartTopRow, chartTopRow+len(chartLines)-1, 2+prefixW, plotW, len(daily))
+			}
+			if selDayIdx >= 0 {
+				chartLines = append(chartLines, FormatDailyInspectLine(daily[selDayIdx], m.trendPinned, max(24, innerW), pal))
+			}
+			out = append(out, tuiBox("30-Day Daily Trend", chartRight, chartLines, width, pal)...)
 		}
-		chartRight := fmt.Sprintf("%s (c:toggle) │ 30d: %s %s",
-			mode, humanTokens(m.snap.allAnalytics.Window30dTokens),
-			humanCost(func() *float64 {
-				if !m.snap.allAnalytics.Window30dHasCost {
-					return nil
-				}
-				c := m.snap.allAnalytics.Window30dCost
-				return &c
-			}(), false))
-		if m.snap.storage != nil && m.snap.storage.HumanBytes != "" {
-			chartRight += " │ disk " + m.snap.storage.HumanBytes
-		}
-		chartLines := RenderDailyBarChart(m.snap.allAnalytics.Daily, byCost, max(24, innerW), chartH, pal)
-		out = append(out, tuiBox("30-Day Daily Trend", chartRight, chartLines, width, pal)...)
 	}
 
-	if m.detailOpen[tuiTabUsage] && len(rep.Rows) > 0 && height-len(out) >= 4 {
+	if !pending && m.detailOpen[tuiTabUsage] && len(rep.Rows) > 0 && height-len(out) >= 4 {
 		idx := min(m.cursor[tuiTabUsage], len(rep.Rows)-1)
 		r := rep.Rows[idx]
 		share := 100.0 * float64(r.Total) / float64(max(int64(1), rep.Totals.Total))
@@ -2062,9 +2208,12 @@ func (m *tuiModel) renderUsageByPR(width, height, bodyStartRow int, pal tuiPalet
 	listH := height - detailH
 
 	var body []string
-	if len(prs) == 0 {
-		if !m.snap.loadedUsage || m.refreshingUsage {
-			body = append(body, " "+pal.dim+"Loading linked PRs..."+pal.reset)
+	pending := !m.snap.loadedUsage || m.usagePending
+	if pending {
+		body = append(body, " "+pal.yellow+"Loading linked PRs ("+m.sinceLabel()+")..."+pal.reset)
+	} else if len(prs) == 0 {
+		if m.refreshingUsage {
+			body = append(body, " "+pal.yellow+"Loading linked PRs..."+pal.reset)
 		} else {
 			body = append(body, " "+pal.dim+"No linked PRs in "+m.sinceLabel()+"."+pal.reset)
 		}
@@ -3127,9 +3276,12 @@ func cmdTUI(a *Args) error {
 			m.snap.providerStatus = CollectProviderStatus("", nil, true, now)
 		}
 		// Load initial usage before replaying keys so Enter drill-downs see rows.
-		rep, linked, bds, brows, berr := tuiFetchUsageData(tr, m.sinceSecs(), m.usageBy(), m.filterAgent(), m.jobsDir, m.bedsideDir, m.prCoordDirs, m.showBedside, now)
+		rep, linked, bds, brows, berr := tuiFetchUsageData(tr, m.sinceSecs(), m.usageBy(), m.filterAgent(), m.jobsDir, m.bedsideDir, m.prCoordDirs, m.showBedside, true, now)
 		m.snap.usage, m.snap.linked, m.snap.bedsideDS, m.snap.bedsideRows, m.snap.bedsideErr = rep, linked, bds, brows, berr
 		m.snap.usageBy = m.usageBy()
+		m.snap.usageAgent = m.filterAgent()
+		m.snap.usageSince = m.sinceLabel()
+		m.snap.usageFleet = m.fleetEnabled
 		m.snap.allAnalytics = tr.BuildProviderAnalytics(m.filterAgent(), 0, 0, now)
 		m.snap.provAnalytics = tuiBuildProviderAnalyticsMap(tr, m.snap.quotas, now)
 		m.snap.recentJobs = LoadRecentJobsForTUI(m.sinceSecs(), 50, m.bedsideDir, now)
@@ -3142,9 +3294,12 @@ func cmdTUI(a *Args) error {
 			}
 		}
 		if needRequery {
-			rep, linked, bds, brows, berr = tuiFetchUsageData(tr, m.sinceSecs(), m.usageBy(), m.filterAgent(), m.jobsDir, m.bedsideDir, m.prCoordDirs, m.showBedside, now)
+			rep, linked, bds, brows, berr = tuiFetchUsageData(tr, m.sinceSecs(), m.usageBy(), m.filterAgent(), m.jobsDir, m.bedsideDir, m.prCoordDirs, m.showBedside, false, now)
 			m.snap.usage, m.snap.linked, m.snap.bedsideDS, m.snap.bedsideRows, m.snap.bedsideErr = rep, linked, bds, brows, berr
 			m.snap.usageBy = m.usageBy()
+			m.snap.usageAgent = m.filterAgent()
+			m.snap.usageSince = m.sinceLabel()
+			m.snap.usageFleet = m.fleetEnabled
 			m.snap.allAnalytics = tr.BuildProviderAnalytics(m.filterAgent(), 0, 0, now)
 			m.snap.recentJobs = LoadRecentJobsForTUI(m.sinceSecs(), 50, m.bedsideDir, now)
 		}
@@ -3173,8 +3328,9 @@ func cmdTUI(a *Args) error {
 	enterSeq := "\x1b[?1049h\x1b[?25l"
 	leaveSeq := "\x1b[?25h\x1b[?1049l"
 	if m.mouseEnabled {
-		enterSeq += "\x1b[?1000h\x1b[?1006h"
-		leaveSeq = "\x1b[?1006l\x1b[?1000l" + leaveSeq
+		// 1000: click/wheel, 1003: any-event hover motion (for 30-day trend chart), 1006: SGR encoding.
+		enterSeq += "\x1b[?1000h\x1b[?1003h\x1b[?1006h"
+		leaveSeq = "\x1b[?1006l\x1b[?1003l\x1b[?1000l" + leaveSeq
 	}
 	_, _ = io.WriteString(os.Stdout, enterSeq)
 	defer func() {
@@ -3206,8 +3362,12 @@ func cmdTUI(a *Args) error {
 	}()
 
 	type usageMsg struct {
+		seq        uint64
 		rep        UsageReport
 		by         string
+		agent      string
+		sinceLbl   string
+		fleet      bool
 		linked     LinkedUsageReport
 		bds        *BedsideDataset
 		brows      []BedsideCompareRow
@@ -3216,6 +3376,7 @@ func cmdTUI(a *Args) error {
 		provAnal   map[string]ProviderAnalyticsSummary
 		fleetSnap  *FleetSnapshot
 		recentJobs []TuiJobSummary
+		scanned    bool
 		now        int64
 	}
 	type jobSeriesMsg struct {
@@ -3253,22 +3414,39 @@ func cmdTUI(a *Args) error {
 		m.snap.loadedQuotas = true
 	}
 
-	startUsageRefresh := func() {
-		if m.refreshingUsage {
-			return
+	var usageReqSeq uint64
+	var usageCancel context.CancelFunc
+	var lastScanAt int64
+	defer func() {
+		if usageCancel != nil {
+			usageCancel()
 		}
+	}()
+
+	startUsageRefresh := func(forceScan, showLoading bool) {
+		if usageCancel != nil {
+			usageCancel()
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		usageCancel = cancel
+		usageReqSeq++
+		seq := usageReqSeq
 		m.refreshingUsage = true
-		since, by, fa, wantBed, useFleet, hostsSpec := m.sinceSecs(), m.usageBy(), m.filterAgent(), m.showBedside, m.fleetEnabled, m.hostsSpec
+		if showLoading {
+			m.usagePending = true
+		}
+		since, sinceLbl, by, fa, wantBed, useFleet, hostsSpec := m.sinceSecs(), m.sinceLabel(), m.usageBy(), m.filterAgent(), m.showBedside, m.fleetEnabled, m.hostsSpec
 		curQuotas := append([]AccountQuota(nil), m.snap.quotas...)
+		needScan := forceScan || lastScanAt == 0 || (time.Now().Unix()-lastScanAt) >= 15
 		go func() {
+			defer cancel()
 			t := time.Now().Unix()
-			rep, linked, bds, brows, berr := tuiFetchUsageData(tr, since, by, fa, m.jobsDir, m.bedsideDir, m.prCoordDirs, wantBed, t)
+			rep, linked, bds, brows, berr := tuiFetchUsageData(tr, since, by, fa, m.jobsDir, m.bedsideDir, m.prCoordDirs, wantBed, needScan, t)
 			allAnal := tr.BuildProviderAnalytics(fa, 0, 0, t)
 			provAnal := tuiBuildProviderAnalyticsMap(tr, curQuotas, t)
 			recJobs := LoadRecentJobsForTUI(since, 50, m.bedsideDir, t)
 			var fSnap *FleetSnapshot
 			if useFleet && m.fleetCache != nil {
-				ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 				fs := m.fleetCache.Get(ctx, cfg, FleetOptions{
 					ExplicitHosts: hostsSpec,
 					SinceSec:      since,
@@ -3276,18 +3454,45 @@ func cmdTUI(a *Args) error {
 					AgentFilter:   fa,
 					LocalTracker:  tr,
 				})
-				cancel()
+				if ctx.Err() != nil {
+					return
+				}
 				fSnap = &fs
 				if len(fs.Usage.Rows) > 0 {
 					rep = fs.Usage
 				}
 				if len(fs.Daily) > 0 {
-					allAnal.Daily = BuildDailySeriesFromRows(fs.Daily, 30, t)
+					localByDate := make(map[string]DailyPoint, len(allAnal.Daily))
+					for _, lp := range allAnal.Daily {
+						localByDate[lp.Date] = lp
+					}
+					fleetDaily := BuildDailySeriesFromRows(fs.Daily, 30, t)
+					var totTok int64
+					var totCost float64
+					hasCost := false
+					for i := range fleetDaily {
+						if lp, ok := localByDate[fleetDaily[i].Date]; ok && fleetDaily[i].TopModel == "" && lp.TopModel != "" {
+							fleetDaily[i].TopModel = lp.TopModel
+							fleetDaily[i].TopModelTokens = lp.TopModelTokens
+							fleetDaily[i].TopModelCost = lp.TopModelCost
+						}
+						totTok += fleetDaily[i].Tokens
+						if fleetDaily[i].HasCost {
+							totCost += fleetDaily[i].Cost
+							hasCost = true
+						}
+					}
+					allAnal.Daily = fleetDaily
+					allAnal.Window30dTokens = totTok
+					allAnal.Window30dCost = totCost
+					allAnal.Window30dHasCost = hasCost
 				}
 			}
 			usageCh <- usageMsg{
-				rep: rep, by: by, linked: linked, bds: bds, brows: brows, berr: berr,
-				allAnal: allAnal, provAnal: provAnal, fleetSnap: fSnap, recentJobs: recJobs, now: t,
+				seq: seq, rep: rep, by: by, agent: fa, sinceLbl: sinceLbl, fleet: useFleet,
+				linked: linked, bds: bds, brows: brows, berr: berr,
+				allAnal: allAnal, provAnal: provAnal, fleetSnap: fSnap, recentJobs: recJobs,
+				scanned: needScan, now: t,
 			}
 		}()
 	}
@@ -3337,7 +3542,7 @@ func cmdTUI(a *Args) error {
 	}
 
 	startStatusRefresh()
-	startUsageRefresh()
+	startUsageRefresh(true, true)
 	startStorageScan()
 	// Auto-refresh live quotas, org credits, and provider status when cache is
 	// missing or older than the 5-minute TTL (never stalling frame 0).
@@ -3373,19 +3578,24 @@ func cmdTUI(a *Args) error {
 				m.quit = true
 				break
 			}
+			isMotion := ev.kind == keyMouse && ev.mouseBtn&32 != 0
+			prevTrendDay := m.trendDayIdx
 			requery, refresh, forceQ := m.handleKey(ev)
 			if m.quit {
 				break
 			}
+			if isMotion && m.trendDayIdx == prevTrendDay {
+				continue
+			}
 			if requery {
-				startUsageRefresh()
+				startUsageRefresh(false, true)
 			}
 			if refresh {
 				if m.fleetCache != nil {
 					m.fleetCache.Invalidate()
 				}
 				startStatusRefresh()
-				startUsageRefresh()
+				startUsageRefresh(true, false)
 				startStorageScan()
 				nowRef := time.Now().Unix()
 				m.snap.quotas, m.snap.quotaAt = tuiFetchCachedQuotas(cfg, nowRef)
@@ -3411,10 +3621,20 @@ func cmdTUI(a *Args) error {
 				draw()
 			}
 		case msg := <-usageCh:
+			if msg.seq != usageReqSeq {
+				continue
+			}
 			m.refreshingUsage = false
+			m.usagePending = false
 			m.snap.loadedUsage = true
+			if msg.scanned {
+				lastScanAt = msg.now
+			}
 			m.snap.usage = msg.rep
 			m.snap.usageBy = msg.by
+			m.snap.usageAgent = msg.agent
+			m.snap.usageSince = msg.sinceLbl
+			m.snap.usageFleet = msg.fleet
 			m.snap.linked = msg.linked
 			m.snap.bedsideDS = msg.bds
 			m.snap.bedsideRows = msg.brows
@@ -3468,8 +3688,8 @@ func cmdTUI(a *Args) error {
 		case <-ticker.C:
 			tickCount++
 			startStatusRefresh()
-			if tickCount%15 == 0 {
-				startUsageRefresh()
+			if tickCount%15 == 0 && !m.refreshingUsage {
+				startUsageRefresh(true, false)
 			}
 		}
 	}

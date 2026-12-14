@@ -462,34 +462,146 @@ func formatShortDate(iso string) string {
 	return t.Format("Jan 2")
 }
 
-func buildDateAxisLine(points []DailyPoint, prefixW, plotW int, pal tuiPalette) string {
+func dayIdxToPlotCol(idx, dayCount, plotW int) int {
+	if dayCount <= 1 || plotW <= 1 || idx <= 0 {
+		return 0
+	}
+	if idx >= dayCount-1 {
+		return plotW - 1
+	}
+	c := int(math.Round(float64(idx) * float64(plotW-1) / float64(dayCount-1)))
+	if c < 0 {
+		return 0
+	}
+	if c >= plotW {
+		return plotW - 1
+	}
+	return c
+}
+
+func plotColToDayIdx(colOffset, plotW, dayCount int) int {
+	if dayCount <= 1 || plotW <= 1 || colOffset <= 0 {
+		return 0
+	}
+	if colOffset >= plotW-1 {
+		return dayCount - 1
+	}
+	idx := int(math.Round(float64(colOffset) * float64(dayCount-1) / float64(plotW-1)))
+	if idx < 0 {
+		return 0
+	}
+	if idx >= dayCount {
+		return dayCount - 1
+	}
+	return idx
+}
+
+func buildDateAxisLineWithCursor(points []DailyPoint, prefixW, plotW, selCol int, pal tuiPalette) string {
 	if len(points) == 0 || plotW <= 0 {
 		return ""
 	}
 	startLbl := formatShortDate(points[0].Date)
 	endLbl := formatShortDate(points[len(points)-1].Date)
-	var axis string
+	buf := make([]rune, plotW)
+	for i := range buf {
+		buf[i] = ' '
+	}
+	place := func(pos int, s string) {
+		for _, r := range s {
+			if pos >= 0 && pos < plotW {
+				buf[pos] = r
+			}
+			pos++
+		}
+	}
 	switch {
 	case len(points) == 1 || startLbl == endLbl:
-		axis = truncateRunes(startLbl, plotW)
+		place(0, truncateRunes(startLbl, plotW))
 	case plotW >= utf8.RuneCountInString(startLbl)+utf8.RuneCountInString(endLbl)+1:
-		gap := plotW - utf8.RuneCountInString(startLbl) - utf8.RuneCountInString(endLbl)
-		axis = startLbl + strings.Repeat(" ", gap) + endLbl
+		place(0, startLbl)
+		place(plotW-utf8.RuneCountInString(endLbl), endLbl)
 	default:
-		axis = truncateRunes(startLbl+".."+endLbl, plotW)
+		place(0, truncateRunes(startLbl+".."+endLbl, plotW))
 	}
-	return strings.Repeat(" ", prefixW) + pal.dim + axis + pal.reset
+	if selCol >= 0 && selCol < plotW {
+		leftStr := string(buf[:selCol])
+		rightStr := string(buf[selCol+1:])
+		curClr := pal.yellow
+		if pal.color {
+			curClr = tuiColorAmber.BoldFG()
+		}
+		return strings.Repeat(" ", prefixW) + pal.dim + leftStr + pal.reset + curClr + "▲" + pal.reset + pal.dim + rightStr + pal.reset
+	}
+	return strings.Repeat(" ", prefixW) + pal.dim + string(buf) + pal.reset
+}
+
+func buildDateAxisLine(points []DailyPoint, prefixW, plotW int, pal tuiPalette) string {
+	return buildDateAxisLineWithCursor(points, prefixW, plotW, -1, pal)
+}
+
+// FormatDailyInspectLine builds a compact CodexBar-style single-day readout
+// (e.g. "▸ Dec 13 (Sat): $371.67 · 877.4M tok · 4,120 turns · top: claude-opus-4-6 ($298.40)").
+func FormatDailyInspectLine(p DailyPoint, pinned bool, width int, pal tuiPalette) string {
+	dateStr := formatShortDate(p.Date)
+	if t, err := time.Parse("2006-01-02", strings.TrimSpace(p.Date)); err == nil {
+		dateStr = t.Format("Jan 2 (Mon)")
+	}
+	marker := "▸"
+	if pinned {
+		marker = "◆"
+	}
+	clr := pal.yellow
+	if pal.color {
+		clr = tuiColorAmber.BoldFG()
+	}
+	if p.Tokens <= 0 && !p.HasCost {
+		txt := fmt.Sprintf(" %s%s %s:%s %sno usage recorded%s", clr, marker, dateStr, pal.reset, pal.dim, pal.reset)
+		return tuiFit(txt, width)
+	}
+	var stats []string
+	if p.HasCost {
+		stats = append(stats, fmt.Sprintf("$%.2f", p.Cost))
+	}
+	stats = append(stats, humanTokens(p.Tokens)+" tok")
+	if p.Turns > 0 {
+		stats = append(stats, formatIntWithCommas(p.Turns)+" turns")
+	}
+	detail := strings.Join(stats, " · ")
+	if p.TopModel != "" {
+		topPart := "top: " + p.TopModel
+		if p.TopModelCost > 0 {
+			topPart += fmt.Sprintf(" ($%.2f)", p.TopModelCost)
+		} else if p.TopModelTokens > 0 {
+			topPart += " (" + humanTokens(p.TopModelTokens) + ")"
+		}
+		detail += " · " + topPart
+	}
+	hint := ""
+	if pinned {
+		hint = "  [/] step · Esc clear"
+	}
+	line := fmt.Sprintf(" %s%s %s:%s %s%s%s%s", clr, marker, dateStr, pal.reset, detail, pal.dim, hint, pal.reset)
+	return tuiFit(line, width)
 }
 
 // RenderDailyBarChart renders a multi-row terminal bar chart with Y-axis
 // peak/mid/zero labels and start/end date labels, degrading gracefully to a
 // 1-row sparkline on narrow (<24 cols) or short (height<=1) screens.
 func RenderDailyBarChart(points []DailyPoint, byCost bool, width, height int, pal tuiPalette) []string {
+	lines, _, _ := RenderDailyBarChartWithCursor(points, byCost, width, height, -1, pal)
+	return lines
+}
+
+// RenderDailyBarChartWithCursor renders RenderDailyBarChart with an optional
+// highlighted day cursor (selectedIdx in [0, len(points))), returning the
+// rendered lines along with the Y-axis prefix width and plot width in columns
+// for exact mouse hover/click hit-testing.
+func RenderDailyBarChartWithCursor(points []DailyPoint, byCost bool, width, height, selectedIdx int, pal tuiPalette) ([]string, int, int) {
 	if width <= 0 || height <= 0 {
-		return nil
+		return nil, 0, 0
 	}
 	if len(points) == 0 {
-		return []string{tuiFit(pal.dim+"no daily usage data"+pal.reset, width)}
+		return []string{tuiFit(pal.dim+"no daily usage data"+pal.reset, width)}, 0, 0
 	}
 
 	// Narrow or single-row screens degrade gracefully to a 1-row sparkline.
@@ -498,7 +610,7 @@ func RenderDailyBarChart(points []DailyPoint, byCost bool, width, height int, pa
 		if pal.color {
 			spark = pal.cyan + spark + pal.reset
 		}
-		return []string{tuiFit(spark, width)}
+		return []string{tuiFit(spark, width)}, 0, width
 	}
 
 	// Short 2-row screen: sparkline on row 0, start/end dates on row 1.
@@ -507,8 +619,12 @@ func RenderDailyBarChart(points []DailyPoint, byCost bool, width, height int, pa
 		if pal.color {
 			spark = pal.cyan + spark + pal.reset
 		}
-		dateRow := buildDateAxisLine(points, 0, width, pal)
-		return []string{tuiFit(spark, width), tuiFit(dateRow, width)}
+		selCol := -1
+		if selectedIdx >= 0 && selectedIdx < len(points) {
+			selCol = dayIdxToPlotCol(selectedIdx, len(points), width)
+		}
+		dateRow := buildDateAxisLineWithCursor(points, 0, width, selCol, pal)
+		return []string{tuiFit(spark, width), tuiFit(dateRow, width)}, 0, width
 	}
 
 	// Full multi-row bar chart: (height-1) plot rows + 1 bottom X-axis date row.
@@ -533,7 +649,12 @@ func RenderDailyBarChart(points []DailyPoint, byCost bool, width, height int, pa
 		if pal.color {
 			spark = pal.cyan + spark + pal.reset
 		}
-		return []string{tuiFit(spark, width)}
+		return []string{tuiFit(spark, width)}, 0, width
+	}
+
+	selCol := -1
+	if selectedIdx >= 0 && selectedIdx < len(points) {
+		selCol = dayIdxToPlotCol(selectedIdx, len(points), plotW)
 	}
 
 	vals, maxVal := resampleDailyValues(points, byCost, plotW)
@@ -546,7 +667,7 @@ func RenderDailyBarChart(points []DailyPoint, byCost bool, width, height int, pa
 		for i, p := range points {
 			rawVals[i] = dailyMetricValue(p, byCost)
 		}
-		brailleRows := RenderBrailleGraph(rawVals, rawMax, plotW, plotH, tuiGradTrend, true)
+		brailleRows := RenderBrailleGraphWithCursor(rawVals, rawMax, plotW, plotH, tuiGradTrend, true, selCol)
 		bdr := pal.border
 		if bdr == "" {
 			bdr = pal.dim
@@ -565,8 +686,8 @@ func RenderDailyBarChart(points []DailyPoint, byCost bool, width, height int, pa
 			line := fmt.Sprintf("%s%*s │%s %s", bdr, yLabelW, lbl, pal.reset, brailleRows[i])
 			lines = append(lines, tuiFit(line, width))
 		}
-		lines = append(lines, tuiFit(buildDateAxisLine(points, prefixW, plotW, pal), width))
-		return lines
+		lines = append(lines, tuiFit(buildDateAxisLineWithCursor(points, prefixW, plotW, selCol, pal), width))
+		return lines, prefixW, plotW
 	}
 
 	for r := plotH - 1; r >= 0; r-- {
@@ -613,6 +734,9 @@ func RenderDailyBarChart(points []DailyPoint, byCost bool, width, height int, pa
 				}
 			}
 		}
+		if selCol >= 0 && selCol < plotW && rowRunes[selCol] == ' ' {
+			rowRunes[selCol] = '┆'
+		}
 		yPrefix := fmt.Sprintf("%*s │ ", yLabelW, lbl)
 		barStr := string(rowRunes)
 		if pal.color {
@@ -622,8 +746,8 @@ func RenderDailyBarChart(points []DailyPoint, byCost bool, width, height int, pa
 		lines = append(lines, tuiFit(yPrefix+barStr, width))
 	}
 
-	lines = append(lines, tuiFit(buildDateAxisLine(points, prefixW, plotW, pal), width))
-	return lines
+	lines = append(lines, tuiFit(buildDateAxisLineWithCursor(points, prefixW, plotW, selCol, pal), width))
+	return lines, prefixW, plotW
 }
 
 // ---------------------------------------------------------------- provider analytics & rolling windows
