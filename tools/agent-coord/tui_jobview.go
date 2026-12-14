@@ -326,6 +326,9 @@ func jobViewSummaryFromRecord(r map[string]any, b *BedsideJobRecord) TuiJobSumma
 	if s.CostUSD > 0 && s.Currency == "" {
 		s.Currency = "$"
 	}
+	if s.CoresMax > 0 && s.CoresP95 > s.CoresMax {
+		s.CoresP95 = s.CoresMax
+	}
 
 	s.HasGPU = s.GPUSMAvg > 0 || s.VRAMPeakBytes > 0 || s.EnergyGPUWh > 0 ||
 		(b != nil && (b.SMAvg != nil || b.VRAMPeak != nil || (b.GPUActiveS != nil && *b.GPUActiveS > 0)))
@@ -664,7 +667,11 @@ func RenderFullScreenJobView(job TuiJobSummary, series *TuiJobSeries, host strin
 	}
 
 	header := jobViewRenderHeader(job, host, width, pal)
-	footer := jobViewRenderFooter(job, width, pal)
+	maxFooter := height - len(header) - 6
+	if maxFooter < 3 {
+		maxFooter = max(1, height-len(header)-2)
+	}
+	footer := jobViewRenderFooter(job, width, maxFooter, pal)
 
 	// Guard tiny terminals gracefully so we always return exact height lines.
 	if height <= len(header) {
@@ -978,7 +985,11 @@ func jobViewRenderFallbackPanel(job TuiJobSummary, errMsg string, width, midH in
 		cpuStats = append(cpuStats, fmt.Sprintf("avg %.2fc", job.CoresAvg))
 	}
 	if job.CoresP95 > 0 {
-		cpuStats = append(cpuStats, fmt.Sprintf("p95 %.2fc", job.CoresP95))
+		p95 := job.CoresP95
+		if job.CoresMax > 0 && p95 > job.CoresMax {
+			p95 = job.CoresMax
+		}
+		cpuStats = append(cpuStats, fmt.Sprintf("p95 %.2fc", p95))
 	}
 	if job.CoresMax > 0 {
 		cpuStats = append(cpuStats, fmt.Sprintf("max %.2fc", job.CoresMax))
@@ -1084,19 +1095,45 @@ func jobViewRenderFallbackPanel(job TuiJobSummary, errMsg string, width, midH in
 	return out
 }
 
-func jobViewRenderFooter(job TuiJobSummary, width int, pal tuiPalette) []string {
+func jobViewWrapParts(parts []string, sep string, width int, prefixStyle, suffixStyle string) []string {
+	if len(parts) == 0 {
+		return nil
+	}
+	sepW := utf8.RuneCountInString(sep)
+	var lines []string
+	cur := parts[0]
+	curW := utf8.RuneCountInString(cur)
+	for _, p := range parts[1:] {
+		pw := utf8.RuneCountInString(p)
+		if curW+sepW+pw <= width {
+			cur += sep + p
+			curW += sepW + pw
+		} else {
+			lines = append(lines, tuiFit(prefixStyle+cur+suffixStyle, width))
+			cur = p
+			curW = pw
+		}
+	}
+	lines = append(lines, tuiFit(prefixStyle+cur+suffixStyle, width))
+	return lines
+}
+
+func jobViewRenderFooter(job TuiJobSummary, width, maxLines int, pal tuiPalette) []string {
 	// Line 1: cores avg 2.80 · p95 4.00 · max 4.02 · cpu user 860.4s · sys 186.4s
 	var cpuParts []string
 	cpuParts = append(cpuParts, fmt.Sprintf("cores avg %.2f", job.CoresAvg))
 	if job.CoresP95 > 0 {
-		cpuParts = append(cpuParts, fmt.Sprintf("p95 %.2f", job.CoresP95))
+		p95 := job.CoresP95
+		if job.CoresMax > 0 && p95 > job.CoresMax {
+			p95 = job.CoresMax
+		}
+		cpuParts = append(cpuParts, fmt.Sprintf("p95 %.2f", p95))
 	}
 	cpuParts = append(cpuParts, fmt.Sprintf("max %.2f", job.CoresMax))
 	if job.CPUUserS > 0 || job.CPUSysS > 0 {
 		cpuParts = append(cpuParts, fmt.Sprintf("cpu user %.1fs", job.CPUUserS))
 		cpuParts = append(cpuParts, fmt.Sprintf("sys %.1fs", job.CPUSysS))
 	}
-	line1 := strings.Join(cpuParts, " · ")
 
 	// Line 2: mem avg 2.8G · peak 4.3G · io read 0B · written 0B
 	var memParts []string
@@ -1106,35 +1143,46 @@ func jobViewRenderFooter(job TuiJobSummary, width int, pal tuiPalette) []string 
 	} else {
 		memParts = append(memParts, "mem peak "+jobViewFmtBytes(job.MemPeakBytes))
 	}
-	memParts = append(memParts, "io read "+jobViewFmtBytes(job.IOReadBytes))
-	memParts = append(memParts, "written "+jobViewFmtBytes(job.IOWriteBytes))
-	line2 := strings.Join(memParts, " · ")
+	if width < 52 {
+		memParts = append(memParts, fmt.Sprintf("io %s/%s", jobViewFmtBytes(job.IOReadBytes), jobViewFmtBytes(job.IOWriteBytes)))
+	} else {
+		memParts = append(memParts, "io read "+jobViewFmtBytes(job.IOReadBytes))
+		memParts = append(memParts, "written "+jobViewFmtBytes(job.IOWriteBytes))
+	}
 
 	// Line 3 (warm amber #f6c453): energy cpu 3.32Wh · gpu 0.00Wh · total 3.32Wh · cost $0.0018
-	var line3 string
+	var energyParts []string
+	energyStyle := pal.dim
 	if job.EnergyTotalWh > 0 || job.EnergyCPUWh > 0 || job.EnergyGPUWh > 0 || job.CostUSD > 0 {
 		eCPU := job.EnergyCPUWh
 		if eCPU == 0 && job.EnergyGPUWh == 0 && job.EnergyTotalWh > 0 {
 			eCPU = job.EnergyTotalWh
 		}
-		eText := fmt.Sprintf("energy cpu %.2fWh · gpu %.2fWh · total %.2fWh", eCPU, job.EnergyGPUWh, job.EnergyTotalWh)
+		energyParts = append(energyParts,
+			fmt.Sprintf("energy cpu %.2fWh", eCPU),
+			fmt.Sprintf("gpu %.2fWh", job.EnergyGPUWh),
+			fmt.Sprintf("total %.2fWh", job.EnergyTotalWh),
+		)
 		if job.CostUSD > 0 {
-			eText += " · cost " + formatEnergyCost(job.CostUSD, job.Currency)
+			energyParts = append(energyParts, "cost "+formatEnergyCost(job.CostUSD, job.Currency))
 		}
-		line3 = jobViewAmberColor(pal) + eText + pal.reset
+		energyStyle = jobViewAmberColor(pal)
 	} else if job.WattsAvg > 0 {
-		line3 = jobViewAmberColor(pal) + fmt.Sprintf("energy avg %.1fW · total 0.00Wh", job.WattsAvg) + pal.reset
+		energyParts = append(energyParts, fmt.Sprintf("energy avg %.1fW", job.WattsAvg), "total 0.00Wh")
+		energyStyle = jobViewAmberColor(pal)
 	} else {
-		line3 = pal.dim + "energy cpu 0.00Wh · gpu 0.00Wh · total 0.00Wh" + pal.reset
+		energyParts = append(energyParts, "energy cpu 0.00Wh", "gpu 0.00Wh", "total 0.00Wh")
 	}
 
-	// Line 4: pressure stalls cpu 10.8s · mem 0.9s · io 3.8s (plus gpu sm X% · vram Y.YG if HasGPU)
+	// Line 4: omitted when !job.HasPSI && !job.HasGPU (+1 row for Braille graphs on macOS/Windows).
 	var line4Parts []string
 	if job.HasPSI {
-		line4Parts = append(line4Parts, fmt.Sprintf("pressure stalls cpu %.1fs · mem %.1fs · io %.1fs",
-			job.PSICPUS, job.PSIMemS, job.PSIIOS))
-	} else {
-		line4Parts = append(line4Parts, "pressure stalls cpu 0.0s · mem 0.0s · io 0.0s")
+		if width < 52 {
+			line4Parts = append(line4Parts, fmt.Sprintf("psi cpu %.1fs", job.PSICPUS), fmt.Sprintf("mem %.1fs", job.PSIMemS), fmt.Sprintf("io %.1fs", job.PSIIOS))
+		} else {
+			line4Parts = append(line4Parts, fmt.Sprintf("pressure stalls cpu %.1fs · mem %.1fs · io %.1fs",
+				job.PSICPUS, job.PSIMemS, job.PSIIOS))
+		}
 	}
 	if job.HasGPU {
 		gpuSeg := fmt.Sprintf("gpu sm %.0f%%", job.GPUSMAvg)
@@ -1143,14 +1191,30 @@ func jobViewRenderFooter(job TuiJobSummary, width int, pal tuiPalette) []string 
 		}
 		line4Parts = append(line4Parts, gpuSeg)
 	}
-	line4 := pal.dim + strings.Join(line4Parts, " · ") + pal.reset
 
-	return []string{
-		tuiFit(line1, width),
-		tuiFit(line2, width),
-		tuiFit(line3, width),
-		tuiFit(line4, width),
+	var out []string
+	out = append(out, jobViewWrapParts(cpuParts, " · ", width, "", "")...)
+	out = append(out, jobViewWrapParts(memParts, " · ", width, "", "")...)
+	out = append(out, jobViewWrapParts(energyParts, " · ", width, energyStyle, pal.reset)...)
+	if len(line4Parts) > 0 {
+		out = append(out, jobViewWrapParts(line4Parts, " · ", width, pal.dim, pal.reset)...)
 	}
+	if maxLines > 0 && len(out) > maxLines {
+		// Fall back to 1-line-per-group fitted lines on ultra-short terminals
+		// so the Braille graphs keep vertical room.
+		compact := make([]string, 0, 4)
+		compact = append(compact, tuiFit(strings.Join(cpuParts, " · "), width))
+		compact = append(compact, tuiFit(strings.Join(memParts, " · "), width))
+		compact = append(compact, tuiFit(energyStyle+strings.Join(energyParts, " · ")+pal.reset, width))
+		if len(line4Parts) > 0 {
+			compact = append(compact, tuiFit(pal.dim+strings.Join(line4Parts, " · ")+pal.reset, width))
+		}
+		if len(compact) > maxLines {
+			compact = compact[:maxLines]
+		}
+		return compact
+	}
+	return out
 }
 
 // ---------------------------------------------------------------- Braille fallback & formatting helpers

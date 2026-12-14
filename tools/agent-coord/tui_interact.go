@@ -14,11 +14,37 @@ type tuiColSpan struct {
 	end   int // 1-based inclusive terminal column
 }
 
+type tuiRegion struct {
+	Kind              string // "list", "detail", "credits", "trend", "bedside", "locks", "host", "help", "overview_host", "overview_quotas", "overview_usage", "overview_active"
+	Tab               tuiTab // owning tab (or target tab for overview shortcuts)
+	TopRow            int    // 1-based inclusive screen row
+	BotRow            int    // 1-based inclusive screen row
+	HeaderRow         int    // 1-based screen row of actual top border (0 if scrolled off top)
+	StartCol          int    // 1-based inclusive screen col
+	EndCol            int    // 1-based inclusive screen col
+	ListStartRow      int    // 1-based screen row of first visible item
+	ListStartIdx      int    // model index of first visible item
+	ListCount         int    // visible selectable item count inside viewport
+	ListTotal         int    // total items in the list
+	ChartTopRow       int    // 1-based inclusive top row of chart plot
+	ChartBotRow       int    // 1-based inclusive bottom row of chart plot
+	ChartPlotStartCol int    // 1-based first plot column
+	ChartPlotWidth    int    // plot width in columns
+	ChartDayCount     int    // number of days in chart series
+}
+
 type tuiLayout struct {
 	lastWidth         int
 	lastHeight        int
 	tabRow            int // 1-based screen row of the tab header bar
 	tabZones          [tuiTabCount]tuiColSpan
+	bodyTopRow        int         // 1-based inclusive top row of body viewport
+	bodyBotRow        int         // 1-based inclusive bottom row of body viewport
+	viewScroll        int         // current vertical viewport scroll offset (lines)
+	viewTotalLines    int         // total virtual lines in current tab/help
+	viewBodyH         int         // visible height of body viewport (lines)
+	belowTitle        string      // title of first stacked box below viewport bottom
+	regions           []tuiRegion // stacked/split interactive regions in screen coords
 	listTab           tuiTab
 	listStartRow      int // 1-based screen row of the first visible selectable item
 	listStartIdx      int // model index of the first visible item (scroll offset)
@@ -28,6 +54,42 @@ type tuiLayout struct {
 	chartPlotStartCol int // 1-based first plot column inside chart box
 	chartPlotWidth    int // plot width in columns
 	chartDayCount     int // number of days in chart series
+}
+
+func (l *tuiLayout) addRegion(r tuiRegion) {
+	if r.TopRow <= 0 || r.BotRow < r.TopRow {
+		return
+	}
+	if r.StartCol <= 0 {
+		r.StartCol = 1
+	}
+	if r.EndCol <= 0 {
+		r.EndCol = max(1, l.lastWidth)
+	}
+	l.regions = append(l.regions, r)
+	if r.Kind == "list" && r.ListCount > 0 && l.listCount == 0 {
+		l.listTab = r.Tab
+		l.listStartRow = r.ListStartRow
+		l.listStartIdx = r.ListStartIdx
+		l.listCount = r.ListCount
+	}
+	if r.ChartDayCount > 0 && r.ChartPlotWidth > 0 && l.chartDayCount == 0 {
+		l.chartTopRow = r.ChartTopRow
+		l.chartBotRow = r.ChartBotRow
+		l.chartPlotStartCol = r.ChartPlotStartCol
+		l.chartPlotWidth = r.ChartPlotWidth
+		l.chartDayCount = r.ChartDayCount
+	}
+}
+
+func (l *tuiLayout) hitRegion(col, row int) (tuiRegion, bool) {
+	for i := len(l.regions) - 1; i >= 0; i-- {
+		r := l.regions[i]
+		if row >= r.TopRow && row <= r.BotRow && col >= r.StartCol && col <= r.EndCol {
+			return r, true
+		}
+	}
+	return tuiRegion{}, false
 }
 
 func (l *tuiLayout) setList(tab tuiTab, startRow, startIdx, count int) {
@@ -46,6 +108,14 @@ func (l *tuiLayout) setChart(topRow, botRow, plotStartCol, plotWidth, dayCount i
 }
 
 func (l *tuiLayout) hitChartDay(col, row int) (int, bool) {
+	for _, r := range l.regions {
+		if r.ChartDayCount <= 0 || r.ChartPlotWidth <= 0 || r.ChartTopRow <= 0 {
+			continue
+		}
+		if row >= r.ChartTopRow && row <= r.ChartBotRow && col >= r.ChartPlotStartCol && col < r.ChartPlotStartCol+r.ChartPlotWidth {
+			return plotColToDayIdx(col-r.ChartPlotStartCol, r.ChartPlotWidth, r.ChartDayCount), true
+		}
+	}
 	if l.chartDayCount <= 0 || l.chartPlotWidth <= 0 || l.chartTopRow <= 0 {
 		return -1, false
 	}
@@ -72,6 +142,13 @@ func (l *tuiLayout) hitTab(col, row int) (tuiTab, bool) {
 }
 
 func (l *tuiLayout) hitListRow(tab tuiTab, row int) (int, bool) {
+	for _, r := range l.regions {
+		if r.Kind == "list" && r.Tab == tab && r.ListCount > 0 && r.ListStartRow > 0 {
+			if row >= r.ListStartRow && row < r.ListStartRow+r.ListCount {
+				return r.ListStartIdx + (row - r.ListStartRow), true
+			}
+		}
+	}
 	if l.listTab != tab || l.listCount <= 0 || l.listStartRow <= 0 {
 		return 0, false
 	}
@@ -190,7 +267,7 @@ var (
 	reEmail     = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
 	reHomePath  = regexp.MustCompile(`(/(?:Users|home)/[^\s,;:'"()]+|[A-Za-z]:\\Users\\[^\s,;:'"()]+)`)
 	rePrivHost  = regexp.MustCompile(`[A-Za-z0-9][A-Za-z0-9._\-]*\.(?:ts\.net|localdomain|local|lan|internal|corp|home\.arpa)\b`)
-	reDollarAmt = regexp.MustCompile(`\$\s?[0-9][0-9,]*(?:\.[0-9]+)?`)
+	reDollarAmt = regexp.MustCompile(`\$\s?[0-9][0-9,]*(?:\.[0-9]+)?[kKmMbB]?`)
 	reAICAmt    = regexp.MustCompile(`\b[0-9][0-9,]*\s+AIC\b`)
 )
 
