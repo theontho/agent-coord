@@ -1,9 +1,11 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"strings"
+	"time"
 )
 
 // sampleTelemetry records cgroup counters of each lease's job (found in
@@ -157,6 +159,257 @@ func (c *Coordinator) sampleGPU(mono float64) {
 			gpu = *tel.GPU
 		}
 		tel.GPU = &[4]float64{gpu[0] + 1, gpu[1] + util, math.Max(gpu[2], util), math.Max(gpu[3], float64(mem))}
+	}
+}
+
+func (c *Coordinator) wallTime() time.Time {
+	sec, frac := math.Modf(c.now())
+	return time.Unix(int64(sec), int64(frac*1e9))
+}
+
+// sampleBedsideProcs queries bedside Protocol 4 `p <pids>` on a bounded
+// cadence (~8 s) while active leases exist, aggregating per-PID GPU % and VRAM
+// (col 25 gpu_mem) onto each lease's telemetry.
+func (c *Coordinator) sampleBedsideProcs(mono float64) {
+	if c.bedside == nil || mono-c.bedsideProcAt < BedsideProcSample {
+		return
+	}
+	snap, ok := c.bedside.LiveSnapshot()
+	if !ok || snap.Stale(c.wallTime()) {
+		return
+	}
+	type leaseRef struct {
+		id  string
+		pid int
+	}
+	c.mu.Lock()
+	var active []leaseRef
+	for _, x := range c.State.Leases {
+		if x.PID > 0 && x.MissingSince == nil {
+			active = append(active, leaseRef{x.ID, x.PID})
+		}
+	}
+	c.mu.Unlock()
+	if len(active) == 0 {
+		return
+	}
+	c.bedsideProcAt = mono
+
+	// Collect root PIDs first, then descendants, capped at bedsideMaxPIDs (256).
+	pidOwner := make(map[int]string, len(active)*4)
+	pidList := make([]int, 0, len(active)*4)
+	addPID := func(pid int, leaseID string) {
+		if pid <= 0 || len(pidList) >= bedsideMaxPIDs {
+			return
+		}
+		if _, exists := pidOwner[pid]; exists {
+			return
+		}
+		pidOwner[pid] = leaseID
+		pidList = append(pidList, pid)
+	}
+	for _, l := range active {
+		addPID(l.pid, l.id)
+	}
+	tree := c.treePIDs
+	if c.realTrees {
+		tree = c.walks.tree
+	}
+	for _, l := range active {
+		if len(pidList) >= bedsideMaxPIDs {
+			break
+		}
+		for _, p := range tree(l.pid) {
+			addPID(p, l.id)
+			if len(pidList) >= bedsideMaxPIDs {
+				break
+			}
+		}
+	}
+	if len(pidList) == 0 {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	procs, err := c.bedside.QueryProcs(ctx, pidList)
+	cancel()
+	if err != nil || len(procs) == 0 {
+		return
+	}
+
+	vramByLease := map[string]int64{}
+	gpuByLease := map[string]float64{}
+	gpuSeen := map[string]bool{}
+	for _, p := range procs {
+		leaseID, ok := pidOwner[p.PID]
+		if !ok {
+			continue
+		}
+		if p.GPUMemBytes != nil && *p.GPUMemBytes > 0 {
+			vramByLease[leaseID] += *p.GPUMemBytes
+		}
+		if p.GPUPct != nil {
+			gpuByLease[leaseID] += math.Max(0, *p.GPUPct)
+			gpuSeen[leaseID] = true
+		}
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	live := map[string]bool{}
+	for _, x := range c.State.Leases {
+		live[x.ID] = true
+	}
+	for _, l := range active {
+		if !live[l.id] {
+			continue
+		}
+		vram := vramByLease[l.id]
+		seen := gpuSeen[l.id]
+		if vram == 0 && !seen {
+			continue
+		}
+		tel := c.tel[l.id]
+		if tel == nil {
+			tel = &telemetry{Groups: map[string]map[string]int64{}}
+			c.tel[l.id] = tel
+		}
+		if vram > tel.PeakVRAMBytes {
+			tel.PeakVRAMBytes = vram
+		}
+		if seen {
+			pct := clamp(gpuByLease[l.id], 0, 100)
+			tel.GPUPctNow = pct
+			tel.HasGPUPctNow = true
+			tel.GPUPctSum += pct
+			tel.GPUPctSamples++
+			if pct > tel.GPUPctPeak {
+				tel.GPUPctPeak = pct
+			}
+		}
+	}
+}
+
+// sampleBedsideEnergy apportions host CPU package power and GPU power from
+// bedside's latest live snapshot across running leases, accumulating EnergyWh,
+// average watts, and cost. Ignores snapshots older than bedsideStaleAfter (10 s).
+func (c *Coordinator) sampleBedsideEnergy(mono float64) {
+	if c.bedside == nil {
+		return
+	}
+	snap, ok := c.bedside.LiveSnapshot()
+	if !ok || snap.Stale(c.wallTime()) {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	type item struct {
+		lease      *Lease
+		tel        *telemetry
+		dt         float64
+		jobCPUUs   float64
+		hasGPULock bool
+	}
+	var items []item
+	var totalJobCPUUs float64
+	var smTotal float64
+	var gpuLockHolders int
+
+	for _, x := range c.State.Leases {
+		if x.PID <= 0 || x.MissingSince != nil {
+			continue
+		}
+		tel := c.tel[x.ID]
+		if tel == nil {
+			tel = &telemetry{Groups: map[string]map[string]int64{}}
+			c.tel[x.ID] = tel
+		}
+		hasGPULock := contains(x.Locks, "gpu") || contains(x.ExclusiveLocks, "gpu")
+		if hasGPULock {
+			gpuLockHolders++
+		}
+		if tel.HasGPUPctNow && tel.GPUPctNow > 0 {
+			smTotal += tel.GPUPctNow
+		}
+		var cpuNow float64
+		if tel.CPU != nil {
+			cpuNow = *tel.CPU
+		}
+		if tel.LastEnergyAt == 0 {
+			tel.LastEnergyAt = mono
+			tel.LastEnergyCPU = cpuNow
+			continue
+		}
+		dt := mono - tel.LastEnergyAt
+		if dt <= 0 || dt > 60 {
+			tel.LastEnergyAt = mono
+			tel.LastEnergyCPU = cpuNow
+			continue
+		}
+		var jobCPUUs float64
+		if tel.CPU != nil {
+			jobCPUUs = math.Max(0, cpuNow-tel.LastEnergyCPU) * 1e6
+		}
+		tel.LastEnergyAt = mono
+		tel.LastEnergyCPU = cpuNow
+		totalJobCPUUs += jobCPUUs
+		items = append(items, item{
+			lease:      x,
+			tel:        tel,
+			dt:         dt,
+			jobCPUUs:   jobCPUUs,
+			hasGPULock: hasGPULock,
+		})
+	}
+	if len(items) == 0 {
+		return
+	}
+
+	cores := float64(snap.Cores)
+	if cores <= 0 {
+		cores = c.capacityCores()
+	}
+
+	for _, it := range items {
+		hostBusyUs := (snap.CPUPct / 100.0) * cores * it.dt * 1e6
+		if totalJobCPUUs > hostBusyUs {
+			hostBusyUs = totalJobCPUUs
+		}
+		cpuW := 0.0
+		if snap.HasPkgW && snap.PkgW > 0 && hostBusyUs > 0 && it.jobCPUUs > 0 {
+			cpuW = snap.PkgW * clamp(it.jobCPUUs/hostBusyUs, 0, 1)
+		}
+		gpuW := 0.0
+		gpuApplies := false
+		if snap.HasGPUW && snap.GPUW > 0 {
+			if smTotal > 0 && it.tel.HasGPUPctNow && it.tel.GPUPctNow > 0 {
+				gpuW = snap.GPUW * clamp(it.tel.GPUPctNow/smTotal, 0, 1)
+				gpuApplies = true
+			} else if smTotal == 0 && gpuLockHolders > 0 && it.hasGPULock {
+				gpuW = snap.GPUW / float64(gpuLockHolders)
+				gpuApplies = true
+			}
+		}
+		if !snap.HasPkgW && !gpuApplies {
+			continue
+		}
+		totalW := cpuW + gpuW
+		it.tel.EnergyCPUJ += cpuW * it.dt
+		it.tel.EnergyGPUJ += gpuW * it.dt
+		it.tel.EnergyWh = (it.tel.EnergyCPUJ + it.tel.EnergyGPUJ) / 3600.0
+		it.tel.WattsNow = totalW
+		it.tel.WattsSum += totalW
+		it.tel.WattsSamples++
+		if snap.HasPrice && snap.PricePerKWh > 0 {
+			it.tel.HasCost = true
+			if snap.Currency != "" {
+				it.tel.Currency = snap.Currency
+			} else if it.tel.Currency == "" {
+				it.tel.Currency = "$"
+			}
+			it.tel.CostUSD = (it.tel.EnergyWh / 1000.0) * snap.PricePerKWh
+		}
 	}
 }
 
@@ -473,6 +726,8 @@ func (c *Coordinator) Tick() {
 	penalized := c.samplePenalties(now)
 	if c.jobTelemetry {
 		c.sampleTelemetry(now, every)
+		c.sampleBedsideProcs(now)
+		c.sampleBedsideEnergy(now)
 		c.sampleGPU(now)
 	}
 	c.mu.Lock()

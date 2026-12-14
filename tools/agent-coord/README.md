@@ -1682,18 +1682,27 @@ service): `cu`/`cs` (user/system CPU seconds), `ca` (average cores: CPU time
 over run time), `cp` (peak cores over 4 s windows), `mp` (`memory.peak`), `oo`/`ok`
 (`memory.events` oom / oom_kill), `rb`/`wb` (`io.stat` bytes), `ps` (pressure
 stall seconds, `{"c": [some, full], "m": [...], "i": [...]}`), `src` (`cg`, or
-`tree` for holds measured by process-tree CPU time), `gu`/`gx`/`gm` (average
-and peak GPU utilization and peak GPU memory, sampled every 30 s while the
-lease holds the `gpu` lock), `tb` (bytes left in its private temp directory
+`tree` for holds measured by process-tree CPU time), `gu`/`gx`/`gm` (average and peak GPU utilization and peak GPU memory, from `bedside` per-PID `p <pids>` every ~8 s when available, else `nvidia-smi` every 30 s while the lease holds the `gpu` lock), `ew`/`ewc`/`ewg` (apportioned total, CPU, and GPU energy in Wh), `wa` (average apportioned watts), `cost`/`cur` (estimated electricity cost and currency using `bedside`'s `price_per_kwh`), `tb` (bytes left in its private temp directory
 when it was removed), and `dp` (largest drop in free space per `--disk`
 mount while it ran). The service reads the counters from its own tick (every
 2 s, a few small files per lease) and once more at the end; a scope that is
 already gone keeps its last reading.
 
+When a local `bedside` daemon (Protocol 4) is running on `$BEDSIDE_SOCKET`
+(default `$XDG_RUNTIME_DIR/bedside.sock`, else `~/.local/state/bedside/sock`,
+or `\\.\pipe\bedside-<SID>` on Windows), `agent-coord` subscribes to live
+power/CPU samples (`D`/`L`) and polls per-PID GPU/VRAM (`p <pids>`) only while
+leases are active, attributing watts, Wh, cost, GPU %, and peak VRAM per lease
+(`AGENT_COORD_BEDSIDE=0` disables it; absent `bedside` is a silent no-op).
+
 ```sh
 agent-coord report                    # last 30 days, per label
 agent-coord report --days 7 --by repo # or --by as (agent)
 agent-coord report --json --top 0     # every group, machine-readable
+agent-coord report --bedside          # merge historical bedside jobs/*.jsonl (deduped by lease ID)
+agent-coord report --bedside-compare  # compare agent-coord vs bedside job totals side by side
+agent-coord jobs --since 7d           # list completed jobs with CPU/mem/IO/GPU/VRAM/watts/Wh/cost
+agent-coord jobs --overlay L42        # overlay host CPU/power/GPU/temp from bedside Protocol 4 history
 ```
 
 Per group: jobs, total/average queue wait (and seconds per wait reason in

@@ -145,6 +145,10 @@ type Options struct {
 	WarmupOnce    *bool
 	JobTelemetry  *bool
 
+	// Bedside supplies optional Protocol 4 live power/GPU telemetry; nil disables it
+	// (serveContext starts a real BedsideClient when BedsideEnabled is true).
+	Bedside BedsideSource
+
 	// Clocks: wall seconds since the epoch, and monotonic seconds.
 	Now  func() float64
 	Mono func() float64

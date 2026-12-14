@@ -219,12 +219,24 @@ type State struct {
 
 // LeasePeaks is what a running lease's samples have measured so far.
 type LeasePeaks struct {
-	Mem      int64            `json:"mem,omitempty"`       // sampled memory peak
-	MemScope int64            `json:"mem_scope,omitempty"` // run scopes' kernel memory.peak
-	Cores    float64          `json:"cores,omitempty"`     // smoothed CPU peak
-	OOMKills int64            `json:"oom_kill,omitempty"`  // its cgroups' oom_kill count
-	DiskBase map[string]int64 `json:"disk_base,omitempty"` // per mount: free when first seen
-	Disk     map[string]int64 `json:"disk,omitempty"`      // per mount: largest drop in free space
+	Mem           int64            `json:"mem,omitempty"`             // sampled memory peak
+	MemScope      int64            `json:"mem_scope,omitempty"`       // run scopes' kernel memory.peak
+	Cores         float64          `json:"cores,omitempty"`           // smoothed CPU peak
+	OOMKills      int64            `json:"oom_kill,omitempty"`        // its cgroups' oom_kill count
+	DiskBase      map[string]int64 `json:"disk_base,omitempty"`       // per mount: free when first seen
+	Disk          map[string]int64 `json:"disk,omitempty"`            // per mount: largest drop in free space
+	EnergyCPUJ    float64          `json:"energy_cpu_j,omitempty"`    // accumulated CPU energy (J)
+	EnergyGPUJ    float64          `json:"energy_gpu_j,omitempty"`    // accumulated GPU energy (J)
+	EnergyWh      float64          `json:"energy_wh,omitempty"`       // accumulated energy (Wh)
+	WattsSum      float64          `json:"watts_sum,omitempty"`       // sum of apportioned watts samples
+	WattsSamples  int64            `json:"watts_samples,omitempty"`   // count of watts samples
+	CostUSD       float64          `json:"cost_usd,omitempty"`        // accumulated energy cost
+	Currency      string           `json:"currency,omitempty"`        // cost currency symbol
+	HasCost       bool             `json:"has_cost,omitempty"`        // price_per_kwh was known
+	PeakVRAMBytes int64            `json:"peak_vram_bytes,omitempty"` // peak per-PID VRAM (bytes)
+	GPUPctSum     float64          `json:"gpu_pct_sum,omitempty"`     // sum of per-PID GPU % samples
+	GPUPctPeak    float64          `json:"gpu_pct_peak,omitempty"`    // peak per-PID GPU %
+	GPUPctSamples int64            `json:"gpu_pct_samples,omitempty"` // count of per-PID GPU % samples
 }
 
 func newState() *State {

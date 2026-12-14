@@ -356,10 +356,18 @@ func jobsFromHistory(events []map[string]any) []map[string]any {
 				}
 			}
 		}
-		for _, kv := range [][2]string{{"mem_peak", "mu"}, {"mem_peak_scope", "mp"}, {"cores_peak", "cps"}} {
+		for _, kv := range [][2]string{
+			{"mem_peak", "mu"}, {"mem_peak_scope", "mp"}, {"cores_peak", "cps"},
+			{"energy_wh", "ew"}, {"watts_avg", "wa"}, {"cost_usd", "cost"}, {"currency", "cur"},
+			{"gpu_pct_avg", "gu"}, {"gpu_pct_peak", "gx"},
+			{"io_read_bytes", "rb"}, {"io_write_bytes", "wb"},
+		} {
 			if v, ok := e[kv[0]]; ok {
 				rec[kv[1]] = v
 			}
+		}
+		if v, ok := num(e["peak_vram_mib"]); ok && v > 0 {
+			rec["gm"] = v * float64(MiB)
 		}
 		t, _ := num(rec["t"])
 		r, _ := num(rec["r"])
@@ -566,6 +574,63 @@ func summarizeJobs(records []map[string]any, by string) []map[string]any {
 		if reservedByteSeconds > 0 {
 			row["mem_unused_gib_h"] = round(unusedByteSeconds/float64(GiB)/3600, 2)
 			row["mem_unused_frac"] = round(unusedByteSeconds/reservedByteSeconds, 2)
+		}
+		// Power, energy, cost, GPU/VRAM, and I/O telemetry totals (omitted when absent).
+		var totalWh, totalCost, wattsSum, gpuSum, ioRead, ioWrite float64
+		var wattsN, gpuN int
+		var vramMax float64
+		currency := ""
+		for _, r := range rs {
+			if v, ok := num(r["ew"]); ok && v > 0 {
+				totalWh += v
+			}
+			if v, ok := num(r["wa"]); ok && v > 0 {
+				wattsSum += v
+				wattsN++
+			}
+			if v, ok := num(r["cost"]); ok && v > 0 {
+				totalCost += v
+				if currency == "" {
+					currency = str(r["cur"])
+				}
+			}
+			if v, ok := num(r["gm"]); ok && v > vramMax {
+				vramMax = v
+			}
+			if v, ok := num(r["gu"]); ok && v > 0 {
+				gpuSum += v
+				gpuN++
+			}
+			if v, ok := num(r["rb"]); ok && v > 0 {
+				ioRead += v
+			}
+			if v, ok := num(r["wb"]); ok && v > 0 {
+				ioWrite += v
+			}
+		}
+		if totalWh > 0 {
+			row["energy_wh_total"] = round(totalWh, 3)
+		}
+		if wattsN > 0 {
+			row["watts_avg"] = round(wattsSum/float64(wattsN), 1)
+		}
+		if totalCost > 0 {
+			row["cost_total"] = round(totalCost, 4)
+			if currency != "" {
+				row["currency"] = currency
+			}
+		}
+		if vramMax > 0 {
+			row["vram_peak_max"] = int64(vramMax)
+		}
+		if gpuN > 0 {
+			row["gpu_pct_avg"] = round(gpuSum/float64(gpuN), 1)
+		}
+		if ioRead > 0 {
+			row["io_read_total"] = int64(ioRead)
+		}
+		if ioWrite > 0 {
+			row["io_write_total"] = int64(ioWrite)
 		}
 		rows = append(rows, row)
 	}
