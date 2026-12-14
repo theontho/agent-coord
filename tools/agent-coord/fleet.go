@@ -29,6 +29,10 @@ const (
 	DefaultFleetTimeout = 6 * time.Second
 	// DefaultFleetCacheTTL is the default in-memory TTL for FleetCache.
 	DefaultFleetCacheTTL = 30 * time.Second
+	// DefaultFleetRollupTTL is the in-memory TTL for per-host UsageRollups
+	// cached in FleetCache (allowing instant view/window/filter reslicing with
+	// zero SSH round-trips).
+	DefaultFleetRollupTTL = 5 * time.Minute
 	// DefaultPeerQuotaPullTimeout bounds fast cached-only peer quota pulls.
 	DefaultPeerQuotaPullTimeout = 2500 * time.Millisecond
 	// fleetQuotaResetToleranceSec is the max difference in ResetsAt timestamps
@@ -242,6 +246,7 @@ type FleetSnapshot struct {
 	Live         []FleetLiveSession     `json:"live,omitempty"`
 	Quotas       []AccountQuota         `json:"quotas,omitempty"`
 	PerHostUsage map[string]UsageReport `json:"per_host_usage,omitempty"`
+	Rollups      map[string]UsageRollup `json:"rollups,omitempty"`
 }
 
 // FleetOptions configures CollectFleet and FleetCache lookups.
@@ -583,8 +588,10 @@ func buildFleetRemoteScript(sinceSec float64, by, agentFilter string, localScan 
 	sinceArg := formatFleetDurationArg(sinceSec)
 	dailyArg := formatFleetDurationArg(fleetDailyWindowSec)
 
+	localArg := ""
 	extraArgs := ""
 	if localScan {
+		localArg = " --local"
 		extraArgs += " --local"
 	}
 	if fa := strings.TrimSpace(agentFilter); fa != "" {
@@ -596,6 +603,10 @@ func buildFleetRemoteScript(sinceSec float64, by, agentFilter string, localScan 
 	sb.WriteString(`command -v agent-coord >/dev/null 2>&1 || { echo "agent-coord not found" >&2; exit 127; }; `)
 	sb.WriteString(`_ac_j() { _o=$("$@" 2>/dev/null); case "$_o" in \{*|\[*) printf '%s' "$_o" ;; *) printf 'null' ;; esac; }; `)
 	sb.WriteString(`st=$(_ac_j agent-coord status --json); `)
+	fmt.Fprintf(&sb, `rl=$(_ac_j agent-coord usage%s --rollup --json); `, localArg)
+	sb.WriteString(`if [ "$rl" != "null" ]; then `)
+	fmt.Fprintf(&sb, `us=$(_ac_j agent-coord usage%s --live --since 24h --by agent --json); dy=null; rp=null; `, localArg)
+	sb.WriteString(`else `)
 	fmt.Fprintf(&sb, `us=$(_ac_j agent-coord usage%s --live --since %s --by %s --json); `,
 		extraArgs, sshQuote(sinceArg), sshQuote(queryBy))
 	if queryBy == "day" && int64(math.Round(sinceSec)) == int64(fleetDailyWindowSec) {
@@ -610,8 +621,9 @@ func buildFleetRemoteScript(sinceSec float64, by, agentFilter string, localScan 
 		fmt.Fprintf(&sb, `rp=$(_ac_j agent-coord usage%s --since %s --by repo --json); `,
 			extraArgs, sshQuote(sinceArg))
 	}
+	sb.WriteString(`fi; `)
 	sb.WriteString(`qt=$(_ac_j agent-coord quota --cached --json); `)
-	sb.WriteString(`printf '{"status":%s,"usage":%s,"daily":%s,"repos":%s,"quotas":%s}\n' "$st" "$us" "$dy" "$rp" "$qt"`)
+	sb.WriteString(`printf '{"status":%s,"rollup":%s,"usage":%s,"daily":%s,"repos":%s,"quotas":%s}\n' "$st" "$rl" "$us" "$dy" "$rp" "$qt"`)
 	return sb.String()
 }
 
@@ -619,6 +631,7 @@ func buildFleetRemoteScript(sinceSec float64, by, agentFilter string, localScan 
 
 type fleetRemotePayload struct {
 	Status map[string]any  `json:"status"`
+	Rollup *UsageRollup    `json:"rollup,omitempty"`
 	Usage  *UsageReport    `json:"usage"`
 	Daily  json.RawMessage `json:"daily"`
 	Repos  json.RawMessage `json:"repos"`
@@ -634,6 +647,7 @@ type fleetHostQuotas struct {
 type fleetHostResult struct {
 	summary FleetHostSummary
 	usage   *UsageReport
+	rollup  *UsageRollup
 	daily   []UsageRow
 	repos   []UsageRow
 	live    []FleetLiveSession
@@ -769,6 +783,8 @@ func collectLocalFleetHost(_ context.Context, cfg *ElasticConfig, opts FleetOpti
 		tr = newUsageTracker(UsageOptions{})
 	}
 	tr.Scan(now)
+	rl := tr.Rollup(hostLabel, now)
+	res.rollup = &rl
 	rep := tr.Query(sinceSec, queryBy, opts.AgentFilter, true, now)
 	res.usage = &rep
 	res.live = populateSummaryFromUsage(&res.summary, hostLabel, &rep)
@@ -835,8 +851,9 @@ func collectRemoteFleetHost(ctx context.Context, host string, opts FleetOptions,
 	dailyRows := parseUsageRowsJSON(payload.Daily)
 	repoRows := parseUsageRowsJSON(payload.Repos)
 	quotas := parseQuotasJSON(payload.Quotas)
+	hasRollup := payload.Rollup != nil && payload.Rollup.Version == usageRollupVersion
 
-	hasAny := payload.Status != nil || payload.Usage != nil || len(dailyRows) > 0 || len(repoRows) > 0 || len(quotas) > 0
+	hasAny := payload.Status != nil || hasRollup || payload.Usage != nil || len(dailyRows) > 0 || len(repoRows) > 0 || len(quotas) > 0
 	if !hasAny {
 		if err != nil {
 			res.summary.Error = err.Error()
@@ -848,12 +865,29 @@ func collectRemoteFleetHost(ctx context.Context, host string, opts FleetOptions,
 
 	res.summary.Online = true
 	populateSummaryFromStatus(&res.summary, payload.Status)
-	if payload.Usage != nil {
-		res.usage = payload.Usage
-		res.live = populateSummaryFromUsage(&res.summary, host, payload.Usage)
+	if hasRollup {
+		rl := *payload.Rollup
+		if strings.TrimSpace(rl.Host) == "" {
+			rl.Host = host
+		}
+		res.rollup = &rl
+		queryBy := normalizeFleetBy(opts.By)
+		rep := QueryRollup([]UsageRollup{rl}, sinceSec, queryBy, opts.AgentFilter, now)
+		if payload.Usage != nil && len(payload.Usage.Live) > 0 {
+			rep.Live = payload.Usage.Live
+		}
+		res.usage = &rep
+		res.live = populateSummaryFromUsage(&res.summary, host, &rep)
+		res.daily = QueryRollup([]UsageRollup{rl}, fleetDailyWindowSec, "day", opts.AgentFilter, now).Rows
+		res.repos = QueryRollup([]UsageRollup{rl}, sinceSec, "repo", opts.AgentFilter, now).Rows
+	} else {
+		if payload.Usage != nil {
+			res.usage = payload.Usage
+			res.live = populateSummaryFromUsage(&res.summary, host, payload.Usage)
+		}
+		res.daily = dailyRows
+		res.repos = repoRows
 	}
-	res.daily = dailyRows
-	res.repos = repoRows
 	res.quotas = quotas
 	return res
 }
@@ -1715,6 +1749,12 @@ func CollectFleet(ctx context.Context, cfg *ElasticConfig, opts FleetOptions) Fl
 		if r.usage != nil {
 			snap.PerHostUsage[r.summary.Host] = *r.usage
 		}
+		if r.rollup != nil {
+			if snap.Rollups == nil {
+				snap.Rollups = map[string]UsageRollup{}
+			}
+			snap.Rollups[r.summary.Host] = *r.rollup
+		}
 		if len(r.daily) > 0 {
 			dailySets = append(dailySets, r.daily)
 		}
@@ -1765,6 +1805,12 @@ type fleetCacheEntry struct {
 	fetchedAt time.Time
 }
 
+type fleetRollupEntry struct {
+	rollup    UsageRollup
+	fetchedAt time.Time
+	stale     bool
+}
+
 type fleetFlight struct {
 	done    chan struct{}
 	snap    FleetSnapshot
@@ -1774,33 +1820,179 @@ type fleetFlight struct {
 }
 
 // FleetCache is a thread-safe in-memory TTL cache around CollectFleet with
-// per-key singleflight deduplication and expired-entry eviction so TUI
-// navigation and concurrent callers never stampede SSH probes.
+// per-key singleflight deduplication, expired-entry eviction, and a 5-minute
+// per-host UsageRollup cache (with stale-while-revalidate and optional disk
+// persistence in fleet-rollup-cache.json) so TUI navigation never stampedes
+// SSH probes.
 type FleetCache struct {
-	mu       sync.Mutex
-	ttl      time.Duration
-	now      func() time.Time
-	gen      uint64
-	entries  map[string]fleetCacheEntry
-	inflight map[string]*fleetFlight
+	mu              sync.Mutex
+	ttl             time.Duration
+	rollupTTL       time.Duration
+	now             func() time.Time
+	gen             uint64
+	entries         map[string]fleetCacheEntry
+	baseSnaps       map[string]fleetCacheEntry
+	rollups         map[string]fleetRollupEntry
+	inflight        map[string]*fleetFlight
+	persistRollups  bool
+	rollupCachePath string
 }
 
-// NewFleetCache constructs a FleetCache with the given TTL (default 30s).
+// NewFleetCache constructs a FleetCache with the given snapshot TTL (default 30s)
+// and a 5-minute per-host UsageRollup TTL.
 func NewFleetCache(ttl time.Duration) *FleetCache {
 	if ttl <= 0 {
 		ttl = DefaultFleetCacheTTL
 	}
 	return &FleetCache{
-		ttl:      ttl,
-		now:      time.Now,
-		entries:  map[string]fleetCacheEntry{},
-		inflight: map[string]*fleetFlight{},
+		ttl:       ttl,
+		rollupTTL: DefaultFleetRollupTTL,
+		now:       time.Now,
+		entries:   map[string]fleetCacheEntry{},
+		baseSnaps: map[string]fleetCacheEntry{},
+		rollups:   map[string]fleetRollupEntry{},
+		inflight:  map[string]*fleetFlight{},
 	}
+}
+
+// EnableRollupDiskCache enables loading and persisting per-host UsageRollups
+// in path (defaulting to <stateDir>/fleet-rollup-cache.json).
+func (c *FleetCache) EnableRollupDiskCache(path string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.persistRollups = true
+	c.rollupCachePath = path
+	c.mu.Unlock()
+}
+
+// LoadRollupsFromDisk populates the in-memory rollup map from disk as stale
+// entries (for instant stale-while-revalidate startup rendering) and returns a
+// copy of all known host rollups.
+func (c *FleetCache) LoadRollupsFromDisk() map[string]UsageRollup {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	path := c.rollupCachePath
+	c.mu.Unlock()
+
+	if cached, ok := LoadFleetRollupCache(path); ok && len(cached.Hosts) > 0 {
+		c.mu.Lock()
+		if c.rollups == nil {
+			c.rollups = map[string]fleetRollupEntry{}
+		}
+		for host, r := range cached.Hosts {
+			if r.Version != usageRollupVersion {
+				continue
+			}
+			if prev, exists := c.rollups[host]; !exists || r.GeneratedAt > prev.rollup.GeneratedAt {
+				c.rollups[host] = fleetRollupEntry{
+					rollup:    r,
+					fetchedAt: time.Unix(r.GeneratedAt, 0),
+					stale:     true,
+				}
+			}
+		}
+		c.mu.Unlock()
+	}
+	return c.Rollups()
+}
+
+// Rollups returns a snapshot copy of all cached per-host UsageRollups (both
+// fresh and stale-while-revalidate entries) for instant in-memory querying.
+func (c *FleetCache) Rollups() map[string]UsageRollup {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.rollups) == 0 {
+		return nil
+	}
+	out := make(map[string]UsageRollup, len(c.rollups))
+	for k, e := range c.rollups {
+		out[k] = e.rollup
+	}
+	return out
+}
+
+// RollupsFresh reports whether this host set has already been synced with
+// fresh rollups within the rollup TTL (5 minutes by default), avoiding
+// redundant SSH probes when a peer is offline or already cached.
+func (c *FleetCache) RollupsFresh(hosts []string, localScan bool) bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := c.now()
+	ttl := c.rollupTTL
+	if ttl <= 0 {
+		ttl = DefaultFleetRollupTTL
+	}
+	normHosts := normalizeFleetHostList(hosts, false)
+	hostsKey := fleetHostsBaseKey(normHosts, localScan)
+	if base, ok := c.baseSnaps[hostsKey]; ok && now.Sub(base.fetchedAt) < ttl {
+		allOnlineHaveRollup := true
+		for _, h := range base.snap.Hosts {
+			if !h.Online {
+				continue
+			}
+			entry, found := c.lookupRollupEntryLocked(h.Host)
+			if !found || entry.stale || now.Sub(entry.fetchedAt) >= ttl {
+				allOnlineHaveRollup = false
+				break
+			}
+		}
+		if allOnlineHaveRollup {
+			return true
+		}
+	}
+	hasRemote := false
+	for _, h := range normHosts {
+		if strings.TrimSpace(h) == "" || isLocalFleetTarget(h) {
+			continue
+		}
+		hasRemote = true
+		entry, ok := c.lookupRollupEntryLocked(h)
+		if !ok || entry.stale || now.Sub(entry.fetchedAt) >= ttl {
+			return false
+		}
+	}
+	return hasRemote
+}
+
+func (c *FleetCache) lookupRollupEntryLocked(host string) (fleetRollupEntry, bool) {
+	if len(c.rollups) == 0 {
+		return fleetRollupEntry{}, false
+	}
+	if e, ok := c.rollups[host]; ok && e.rollup.Version == usageRollupVersion {
+		return e, true
+	}
+	for k, e := range c.rollups {
+		if e.rollup.Version != usageRollupVersion {
+			continue
+		}
+		if fleetHostsMatch(k, host) {
+			return e, true
+		}
+	}
+	return fleetRollupEntry{}, false
 }
 
 // TTL returns the configured cache lifetime.
 func (c *FleetCache) TTL() time.Duration {
 	return c.ttl
+}
+
+// RollupTTL returns the configured per-host rollup cache lifetime.
+func (c *FleetCache) RollupTTL() time.Duration {
+	if c == nil || c.rollupTTL <= 0 {
+		return DefaultFleetRollupTTL
+	}
+	return c.rollupTTL
 }
 
 func fleetCacheKeyAndHosts(cfg *ElasticConfig, opts FleetOptions) (string, []string) {
@@ -1824,6 +2016,10 @@ func fleetCacheKeyAndHosts(cfg *ElasticConfig, opts FleetOptions) (string, []str
 	return key, hosts
 }
 
+func fleetHostsBaseKey(hosts []string, localScan bool) string {
+	return fmt.Sprintf("%s|%v", strings.Join(hosts, ","), localScan)
+}
+
 func fleetCacheKey(cfg *ElasticConfig, opts FleetOptions) string {
 	key, _ := fleetCacheKeyAndHosts(cfg, opts)
 	return key
@@ -1835,6 +2031,102 @@ func (c *FleetCache) evictExpiredLocked(now time.Time) {
 			delete(c.entries, k)
 		}
 	}
+	rTTL := c.rollupTTL
+	if rTTL <= 0 {
+		rTTL = DefaultFleetRollupTTL
+	}
+	for k, e := range c.baseSnaps {
+		if now.Sub(e.fetchedAt) >= rTTL {
+			delete(c.baseSnaps, k)
+		}
+	}
+}
+
+func resliceFleetSnapshotFromRollups(base FleetSnapshot, hostRollups map[string]UsageRollup, opts FleetOptions, now int64) FleetSnapshot {
+	sinceSec := opts.SinceSec
+	if sinceSec <= 0 {
+		sinceSec = 7 * 86400
+	}
+	queryBy := normalizeFleetBy(opts.By)
+
+	snap := FleetSnapshot{
+		FetchedAt:    base.FetchedAt,
+		SinceSec:     sinceSec,
+		By:           queryBy,
+		AgentFilter:  strings.TrimSpace(opts.AgentFilter),
+		Hosts:        make([]FleetHostSummary, len(base.Hosts)),
+		Live:         append([]FleetLiveSession(nil), base.Live...),
+		Quotas:       append([]AccountQuota(nil), base.Quotas...),
+		PerHostUsage: make(map[string]UsageReport, len(base.Hosts)),
+		Rollups:      make(map[string]UsageRollup, len(hostRollups)),
+	}
+	for k, r := range hostRollups {
+		snap.Rollups[k] = r
+	}
+
+	onlineRollups := make([]UsageRollup, 0, len(base.Hosts))
+	for i, h := range base.Hosts {
+		hs := h
+		if hs.Online {
+			if r, ok := hostRollups[hs.Host]; ok {
+				onlineRollups = append(onlineRollups, r)
+				perRep := QueryRollup([]UsageRollup{r}, sinceSec, queryBy, opts.AgentFilter, now)
+				hs.TotalTokens = perRep.Totals.Total
+				hs.TotalTurns = perRep.Totals.Turns
+				hs.TotalCost = nil
+				if perRep.Totals.Cost != nil {
+					cv := *perRep.Totals.Cost
+					hs.TotalCost = &cv
+				}
+				snap.PerHostUsage[hs.Host] = perRep
+			}
+		}
+		snap.Hosts[i] = hs
+	}
+
+	snap.Usage = QueryRollup(onlineRollups, sinceSec, queryBy, opts.AgentFilter, now)
+	if len(snap.Live) > 0 {
+		plain := make([]LiveAgentSession, len(snap.Live))
+		for i, ls := range snap.Live {
+			plain[i] = ls.LiveAgentSession
+		}
+		snap.Usage.Live = plain
+	}
+	snap.Daily = QueryRollup(onlineRollups, fleetDailyWindowSec, "day", opts.AgentFilter, now).Rows
+	snap.ByRepo = QueryRollup(onlineRollups, sinceSec, "repo", opts.AgentFilter, now).Rows
+	return snap
+}
+
+func (c *FleetCache) tryResliceFromRollupsLocked(hostsKey string, opts FleetOptions, now time.Time) (FleetSnapshot, bool) {
+	rTTL := c.rollupTTL
+	if rTTL <= 0 {
+		rTTL = DefaultFleetRollupTTL
+	}
+	base, ok := c.baseSnaps[hostsKey]
+	if !ok || now.Sub(base.fetchedAt) >= rTTL {
+		return FleetSnapshot{}, false
+	}
+	onlineCount := 0
+	hostRollups := make(map[string]UsageRollup, len(base.snap.Hosts))
+	for _, h := range base.snap.Hosts {
+		if !h.Online {
+			continue
+		}
+		onlineCount++
+		entry, found := c.lookupRollupEntryLocked(h.Host)
+		if !found || entry.stale || now.Sub(entry.fetchedAt) >= rTTL {
+			return FleetSnapshot{}, false
+		}
+		hostRollups[h.Host] = entry.rollup
+	}
+	if onlineCount == 0 {
+		return FleetSnapshot{}, false
+	}
+	nowUnix := opts.Now
+	if nowUnix <= 0 {
+		nowUnix = now.Unix()
+	}
+	return resliceFleetSnapshotFromRollups(base.snap, hostRollups, opts, nowUnix), true
 }
 
 // Peek returns a cached snapshot if present and still fresh, without blocking
@@ -1843,22 +2135,27 @@ func (c *FleetCache) Peek(cfg *ElasticConfig, opts FleetOptions) (FleetSnapshot,
 	if c == nil {
 		return FleetSnapshot{}, false
 	}
-	key := fleetCacheKey(cfg, opts)
+	key, hosts := fleetCacheKeyAndHosts(cfg, opts)
+	hostsKey := fleetHostsBaseKey(hosts, opts.LocalScan)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	entry, ok := c.entries[key]
-	if !ok {
-		return FleetSnapshot{}, false
-	}
-	if c.now().Sub(entry.fetchedAt) >= c.ttl {
+	now := c.now()
+	if entry, ok := c.entries[key]; ok {
+		if now.Sub(entry.fetchedAt) < c.ttl {
+			return entry.snap, true
+		}
 		delete(c.entries, key)
-		return FleetSnapshot{}, false
 	}
-	return entry.snap, true
+	if snap, ok := c.tryResliceFromRollupsLocked(hostsKey, opts, now); ok {
+		return snap, true
+	}
+	return FleetSnapshot{}, false
 }
 
 // Get returns a fresh cached FleetSnapshot or collects a new one on cache miss,
-// deduplicating concurrent misses for the same key via singleflight.
+// deduplicating concurrent misses for the same key via singleflight. When fresh
+// per-host UsageRollups are cached, any new (By, SinceSec, AgentFilter) view is
+// resliced in-memory in < 1ms with zero SSH calls.
 func (c *FleetCache) Get(ctx context.Context, cfg *ElasticConfig, opts FleetOptions) FleetSnapshot {
 	if c == nil {
 		return CollectFleet(ctx, cfg, opts)
@@ -1867,6 +2164,7 @@ func (c *FleetCache) Get(ctx context.Context, cfg *ElasticConfig, opts FleetOpti
 		ctx = context.Background()
 	}
 	key, hosts := fleetCacheKeyAndHosts(cfg, opts)
+	hostsKey := fleetHostsBaseKey(hosts, opts.LocalScan)
 	c.mu.Lock()
 	now := c.now()
 	if entry, ok := c.entries[key]; ok {
@@ -1876,6 +2174,11 @@ func (c *FleetCache) Get(ctx context.Context, cfg *ElasticConfig, opts FleetOpti
 			return snap
 		}
 		delete(c.entries, key)
+	}
+	if snap, ok := c.tryResliceFromRollupsLocked(hostsKey, opts, now); ok {
+		c.entries[key] = fleetCacheEntry{snap: snap, fetchedAt: now}
+		c.mu.Unlock()
+		return snap
 	}
 	if ctx.Err() != nil {
 		c.mu.Unlock()
@@ -1912,6 +2215,9 @@ func (c *FleetCache) Get(ctx context.Context, cfg *ElasticConfig, opts FleetOpti
 		snap := CollectFleet(flightCtx, cfg, callOpts)
 		f.snap = snap
 
+		var diskCache *FleetRollupCacheFile
+		var diskPath string
+
 		c.mu.Lock()
 		if cur, ok := c.inflight[key]; ok && cur == f {
 			delete(c.inflight, key)
@@ -1920,8 +2226,39 @@ func (c *FleetCache) Get(ctx context.Context, cfg *ElasticConfig, opts FleetOpti
 			nowDone := c.now()
 			c.evictExpiredLocked(nowDone)
 			c.entries[key] = fleetCacheEntry{snap: snap, fetchedAt: nowDone}
+			if len(snap.Rollups) > 0 {
+				if c.rollups == nil {
+					c.rollups = map[string]fleetRollupEntry{}
+				}
+				if c.baseSnaps == nil {
+					c.baseSnaps = map[string]fleetCacheEntry{}
+				}
+				for h, r := range snap.Rollups {
+					c.rollups[h] = fleetRollupEntry{
+						rollup:    r,
+						fetchedAt: nowDone,
+						stale:     false,
+					}
+				}
+				c.baseSnaps[hostsKey] = fleetCacheEntry{snap: snap, fetchedAt: nowDone}
+				if c.persistRollups {
+					hostsCopy := make(map[string]UsageRollup, len(c.rollups))
+					for h, e := range c.rollups {
+						hostsCopy[h] = e.rollup
+					}
+					diskPath = c.rollupCachePath
+					diskCache = &FleetRollupCacheFile{
+						Version:   fleetRollupCacheVersion,
+						UpdatedAt: nowDone.Unix(),
+						Hosts:     hostsCopy,
+					}
+				}
+			}
 		}
 		c.mu.Unlock()
+		if diskCache != nil {
+			_ = SaveFleetRollupCache(diskPath, *diskCache)
+		}
 		close(f.done)
 	}()
 
@@ -1946,7 +2283,9 @@ func (c *FleetCache) waitFlight(ctx context.Context, key string, f *fleetFlight)
 	}
 }
 
-// Invalidate clears all cached snapshots (e.g. on manual 'r' refresh in TUI).
+// Invalidate clears all cached snapshots and marks cached rollups stale so the
+// next Get forces fresh SSH fetches while keeping stale rollups readable for
+// stale-while-revalidate UI rendering.
 func (c *FleetCache) Invalidate() {
 	if c == nil {
 		return
@@ -1954,7 +2293,12 @@ func (c *FleetCache) Invalidate() {
 	c.mu.Lock()
 	c.gen++
 	c.entries = map[string]fleetCacheEntry{}
+	c.baseSnaps = map[string]fleetCacheEntry{}
 	c.inflight = map[string]*fleetFlight{}
+	for k, e := range c.rollups {
+		e.stale = true
+		c.rollups[k] = e
+	}
 	c.mu.Unlock()
 	resetFleetPeerQuotaMemCache()
 }

@@ -1156,6 +1156,10 @@ func (c *Coordinator) handleUsage(req map[string]any) reply {
 		c.usageTracker.Scan(int64(now))
 		c.usageScanAt = now
 	}
+	if truthy(req["rollup"]) {
+		rollup := c.usageTracker.Rollup(LocalHostLabel(), int64(now))
+		return toMap(rollup)
+	}
 	since := getFloat(req, "since", 7*86400)
 	by := "agent"
 	if truthy(req["by"]) {
