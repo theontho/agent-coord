@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -198,11 +199,33 @@ func GhArgv(args ...string) []string {
 	return append([]string{"gh"}, args...)
 }
 
+// cliExecutable returns the executable path for re-invoking pr-coord. If
+// app.Executable is an explicit path that no longer exists on disk (e.g. a
+// pruned versioned binary directory), it falls back to PATH / ~/.local/bin
+// without mutating shared global state.
+func cliExecutable() string {
+	exe := app.Executable
+	if strings.ContainsRune(exe, '/') || strings.ContainsRune(exe, os.PathSeparator) {
+		if _, err := os.Stat(exe); errors.Is(err, os.ErrNotExist) {
+			if found, lerr := lookPath("pr-coord", app.Environ); lerr == nil && found != "" {
+				return found
+			}
+			if home := app.HomeDir(); home != "" {
+				fallback := filepath.Join(home, ".local", "bin", prCoordBinaryName())
+				if fi, serr := os.Stat(fallback); serr == nil && !fi.IsDir() && (runtime.GOOS == "windows" || fi.Mode()&0o111 != 0) {
+					return fallback
+				}
+			}
+		}
+	}
+	return exe
+}
+
 // CLI is the argv to re-invoke this program for the selected project. The
 // free-text argument of log and headline follows "--", so text starting
 // with "-" is not taken for a flag.
 func CLI(args ...string) []string {
-	argv := []string{app.Executable, "--project", P.Name, "--config", P.ConfigFile, "--data-dir", P.Data}
+	argv := []string{cliExecutable(), "--project", P.Name, "--config", P.ConfigFile, "--data-dir", P.Data}
 	if len(args) > 0 && (args[0] == "log" || args[0] == "headline") && !slices.Contains(args, "--") {
 		return append(append(append(argv, args[0]), "--"), args[1:]...)
 	}

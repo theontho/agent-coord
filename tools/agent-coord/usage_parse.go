@@ -1277,6 +1277,8 @@ func parseCopilotLine(line []byte, ctx *ParseCtx, prices *PriceTable, out *Parse
 	}
 }
 
+const agyMaxLastIDs = 64
+
 func parseAgyLine(line []byte, ctx *ParseCtx, prices *PriceTable, out *ParseOut) {
 	// Older agy transcripts (pre-Nov 2026) omitted "model" on PLANNER_RESPONSE
 	// lines, recording the chosen model only in <USER_SETTINGS_CHANGE> lines.
@@ -1378,6 +1380,12 @@ func parseAgyLine(line []byte, ctx *ParseCtx, prices *PriceTable, out *ParseOut)
 			return
 		}
 		ctx.LastIDs = append(ctx.LastIDs, key)
+		if len(ctx.LastIDs) > agyMaxLastIDs {
+			drop := len(ctx.LastIDs) - agyMaxLastIDs
+			copy(ctx.LastIDs, ctx.LastIDs[drop:])
+			clear(ctx.LastIDs[agyMaxLastIDs:])
+			ctx.LastIDs = ctx.LastIDs[:agyMaxLastIDs]
+		}
 	}
 	emitUsage(ctx, out, ts, modelStr, us)
 }

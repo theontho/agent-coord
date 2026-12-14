@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"fmt"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -641,6 +643,166 @@ func TestTuiApplyUsageMsgTimeoutClearsFlagsPreservesData(t *testing.T) {
 	if !ok || m.refreshingUsage || m.snap.usage.Totals.Total != 9999 || lastScanAt != 2000 || m.snapGen != prevGen+1 {
 		t.Fatalf("normal completion state unexpected: ok=%v refreshing=%v total=%d lastScan=%d gen=%d",
 			ok, m.refreshingUsage, m.snap.usage.Totals.Total, lastScanAt, m.snapGen)
+	}
+}
+
+func TestTuiApplyStatusMsgIdleSkipsSnapGenAndRedraw(t *testing.T) {
+	baseNow := int64(1797210000) // divisible by 60
+	m := sampleTuiModel(baseNow)
+	m.privacy = 2
+	m.snap.loadedStatus = false
+	m.snap.status = nil
+	m.snap.statusErr = ""
+
+	makeStatus := func(heapBytes int, load0 float64, leases []any) map[string]any {
+		return map[string]any{
+			"capacity":  map[string]any{"cores": 12.0, "mem": float64(64 * GiB)},
+			"free":      map[string]any{"cores": 12.0, "mem": float64(64 * GiB)},
+			"available": float64(48 * GiB),
+			"load":      []any{load0, 0.5, 0.4},
+			"pressure": map[string]any{
+				"host": map[string]any{
+					"cpu":    map[string]any{"some": 0.1},
+					"memory": map[string]any{"some": 0.0},
+					"io":     map[string]any{"some": 0.2},
+				},
+			},
+			"leases":  leases,
+			"queue":   []any{},
+			"locks":   map[string]any{},
+			"service": map[string]any{"heap_inuse": heapBytes},
+			"quota":   map[string]any{"age_sec": heapBytes},
+		}
+	}
+
+	// 1. First load marks loadedStatus=true, bumps snapGen, and requests redraw.
+	gen0 := m.snapGen
+	if !m.applyStatusMsg(tuiStatusMsg{st: makeStatus(1000, 0.51, nil), now: baseNow}) {
+		t.Fatal("first status load must redraw")
+	}
+	if !m.snap.loadedStatus || m.snapGen != gen0+1 {
+		t.Fatalf("expected loadedStatus=true and snapGen=%d, got loaded=%v gen=%d", gen0+1, m.snap.loadedStatus, m.snapGen)
+	}
+
+	// Prime the redacted snapshot cache.
+	_ = m.renderFrame(130, 32, false)
+	if !m.redactedCacheOK || m.redactedRedactor == nil {
+		t.Fatal("expected redacted snapshot cache to be populated")
+	}
+	cachedRedactor := m.redactedRedactor
+	genAfterFirst := m.snapGen
+
+	// 2. Idle poll in the same minute with only daemon-internal noise (service/quota
+	//    and sub-0.1 load jitter) must NOT bump snapGen, invalidate cache, or redraw.
+	if m.applyStatusMsg(tuiStatusMsg{st: makeStatus(2000, 0.54, []any{}), now: baseNow + 2}) {
+		t.Fatal("idle unchanged status within same minute should not redraw")
+	}
+	if m.snapGen != genAfterFirst || !m.redactedCacheOK {
+		t.Fatalf("idle unchanged status must preserve snapGen (%d vs %d) and redactedCacheOK (%v)",
+			m.snapGen, genAfterFirst, m.redactedCacheOK)
+	}
+
+	// 3. Minute boundary crossing refreshes clock & redraws WITHOUT invalidating
+	//    the redacted snapshot cache.
+	nextMin := baseNow + 60
+	if !m.applyStatusMsg(tuiStatusMsg{st: makeStatus(3000, 0.52, []any{}), now: nextMin}) {
+		t.Fatal("minute boundary crossing should trigger redraw for clock/countdowns")
+	}
+	if m.snap.now != nextMin || m.snapGen != genAfterFirst || !m.redactedCacheOK {
+		t.Fatalf("minute tick should update now without bumping snapGen: now=%d gen=%d ok=%v",
+			m.snap.now, m.snapGen, m.redactedCacheOK)
+	}
+	frameNextMin := stripANSI(m.renderFrame(130, 32, false))
+	if m.redactedRedactor != cachedRedactor {
+		t.Fatal("expected redacted snapshot cache hit across minute tick")
+	}
+	wantClock := time.Unix(nextMin, 0).Format("15:04:05")
+	if !strings.Contains(frameNextMin, wantClock) {
+		t.Fatalf("expected header clock %s after minute tick, frame:\n%s", wantClock, frameNextMin)
+	}
+
+	// 4. Actual status change (e.g. active lease appears) bumps snapGen and redraws.
+	lease := map[string]any{"id": "L1", "agent": "worker", "cores": 2.0, "mem": float64(4 * GiB), "granted": float64(nextMin)}
+	if !m.applyStatusMsg(tuiStatusMsg{st: makeStatus(4000, 0.52, []any{lease}), now: nextMin + 2}) {
+		t.Fatal("lease change should redraw")
+	}
+	if m.snapGen != genAfterFirst+1 {
+		t.Fatalf("lease change should bump snapGen to %d, got %d", genAfterFirst+1, m.snapGen)
+	}
+	genWithLease := m.snapGen
+	_ = m.renderFrame(130, 32, false)
+	leaseRedactor := m.redactedRedactor
+
+	// 5. While a lease is active, unchanged status still redraws elapsed wall time
+	//    without bumping snapGen or invalidating the redacted cache.
+	if !m.applyStatusMsg(tuiStatusMsg{st: makeStatus(5000, 0.52, []any{lease}), now: nextMin + 4}) {
+		t.Fatal("active lease should redraw wall time on 2s tick")
+	}
+	if m.snapGen != genWithLease || !m.redactedCacheOK {
+		t.Fatalf("unchanged active lease should not bump snapGen: gen=%d ok=%v", m.snapGen, m.redactedCacheOK)
+	}
+	_ = m.renderFrame(130, 32, false)
+	if m.redactedRedactor != leaseRedactor {
+		t.Fatal("expected redacted cache reuse on unchanged active lease tick")
+	}
+
+	// 6. Status error change bumps snapGen and redraws.
+	if !m.applyStatusMsg(tuiStatusMsg{st: nil, err: "daemon offline", now: nextMin + 6}) {
+		t.Fatal("status error change should redraw")
+	}
+	if m.snapGen != genWithLease+1 || m.snap.statusErr != "daemon offline" {
+		t.Fatalf("status error should bump snapGen and set statusErr, got gen=%d err=%q", m.snapGen, m.snap.statusErr)
+	}
+}
+
+func TestTuiBuildProviderAnalyticsMapMatchesSingleAndBatchesAll(t *testing.T) {
+	now := int64(1797210000)
+	tr := newUsageTracker(UsageOptions{HomeDir: t.TempDir(), StatePath: filepath.Join(t.TempDir(), "usage.json")})
+	tr.ensureLoaded()
+	c1, c2 := 1.25, 0.75
+	tr.state.Buckets = map[string]*UsageBucket{
+		"b1": {TS: now - 3600, Kind: "claude", Model: "claude-opus-4-6", Repo: "repo-a", Usage: TokenUsage{Input: 1000, Output: 500, Cost: &c1}},
+		"b2": {TS: now - 7200, Kind: "codex", Model: "gpt-5.4", Repo: "repo-b", Usage: TokenUsage{Input: 2000, Output: 400, Cost: &c2}},
+		"b3": {TS: now - 86400, Kind: "gemini", Model: "gemini-2.5-pro", Repo: "repo-c", Usage: TokenUsage{Input: 3000, Output: 600}},
+	}
+
+	quotas := []AccountQuota{
+		{Provider: "claude", Windows: []QuotaWindow{
+			{Name: "5h", WindowSec: 5 * 3600, ResetsAt: now + 3600},
+			{Name: "weekly", WindowSec: 7 * 86400, ResetsAt: now + 3*86400},
+		}},
+		{Provider: "claude", Windows: []QuotaWindow{
+			{Name: "weekly", WindowSec: 7 * 86400, ResetsAt: now + 5*86400}, // duplicate provider must keep first
+		}},
+		{Provider: "Codex", Windows: []QuotaWindow{
+			{Name: "5h", WindowSec: 5 * 3600, ResetsAt: now + 7200},
+		}},
+		{Provider: ""},
+	}
+
+	gotMap := tuiBuildProviderAnalyticsMap(tr, quotas, now)
+	if len(gotMap) != 2 {
+		t.Fatalf("expected 2 providers, got %d: %v", len(gotMap), gotMap)
+	}
+	wantClaude := tr.BuildProviderAnalytics("claude", now+3*86400, 7*86400, now)
+	wantCodex := tr.BuildProviderAnalytics("Codex", now+7200, 5*3600, now)
+	if !reflect.DeepEqual(gotMap["claude"], wantClaude) {
+		t.Fatalf("claude analytics mismatch:\ngot:  %+v\nwant: %+v", gotMap["claude"], wantClaude)
+	}
+	if !reflect.DeepEqual(gotMap["Codex"], wantCodex) {
+		t.Fatalf("Codex analytics mismatch:\ngot:  %+v\nwant: %+v", gotMap["Codex"], wantCodex)
+	}
+
+	// Verify combined all + provider analytics for both unfiltered ("") and colliding filter ("claude").
+	for _, fa := range []string{"", "claude", "gemini"} {
+		gotAll, gotProv := tuiBuildAllAndProviderAnalytics(tr, fa, quotas, now)
+		wantAll := tr.BuildProviderAnalytics(fa, 0, 0, now)
+		if !reflect.DeepEqual(gotAll, wantAll) {
+			t.Fatalf("filter=%q allAnalytics mismatch:\ngot:  %+v\nwant: %+v", fa, gotAll, wantAll)
+		}
+		if !reflect.DeepEqual(gotProv, gotMap) {
+			t.Fatalf("filter=%q provAnalytics mismatch", fa)
+		}
 	}
 }
 

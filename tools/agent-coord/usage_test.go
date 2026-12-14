@@ -704,3 +704,36 @@ func TestFastTypedJSONLParsersEdgeCases(t *testing.T) {
 	assertEq(t, xout.Events[0].Usage.CacheRead, int64(100))
 	assertEq(t, xout.Events[0].Usage.Output, int64(80))
 }
+
+func TestParseAgyLineLastIDsBoundedAndDedup(t *testing.T) {
+	pt := defaultPriceTable()
+	var ctx ParseCtx
+	var out ParseOut
+
+	baseTS := int64(1797210000)
+	makeLine := func(i int) []byte {
+		ts := time.Unix(baseTS+int64(i), 0).UTC().Format(time.RFC3339)
+		return []byte(fmt.Sprintf(
+			`{"source":"MODEL","model":"gemini-3-pro","created_at":%q,"input_tokens":%d,"output_tokens":50,"cache_read_tokens":10,"thinking_tokens":5}`,
+			ts, 100+i,
+		))
+	}
+
+	totalUnique := agyMaxLastIDs + 40
+	for i := 0; i < totalUnique; i++ {
+		line := makeLine(i)
+		parseAgyLine(line, &ctx, pt, &out)
+		// Immediate duplicate must be deduplicated without growing LastIDs.
+		parseAgyLine(line, &ctx, pt, &out)
+		if len(ctx.LastIDs) > agyMaxLastIDs {
+			t.Fatalf("step %d: len(ctx.LastIDs)=%d exceeds cap %d", i, len(ctx.LastIDs), agyMaxLastIDs)
+		}
+	}
+
+	// Replaying an entry still inside the trailing window must be deduplicated.
+	parseAgyLine(makeLine(totalUnique-agyMaxLastIDs), &ctx, pt, &out)
+	parseAgyLine(makeLine(totalUnique-1), &ctx, pt, &out)
+
+	assertEq(t, len(out.Events), totalUnique)
+	assertEq(t, len(ctx.LastIDs), agyMaxLastIDs)
+}

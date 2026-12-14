@@ -36,17 +36,75 @@ type App struct {
 var app = newOSApp(os.Environ(), os.Stdin, os.Stdout, os.Stderr)
 
 func newOSApp(environ []string, stdin io.Reader, stdout, stderr io.Writer) *App {
-	exe, err := os.Executable()
-	if err != nil {
-		exe = os.Args[0]
-	}
 	return &App{
 		Stdin: stdin, Stdout: stdout, Stderr: stderr,
 		Environ:    environ,
 		Runner:     ExecRunner{},
 		Clock:      SystemClock{},
-		Executable: exe,
+		Executable: stableExecutable(environ),
 	}
+}
+
+func prCoordBinaryName() string {
+	if runtime.GOOS == "windows" {
+		return "pr-coord.exe"
+	}
+	return "pr-coord"
+}
+
+func homeDirFromEnv(environ []string) string {
+	key := "HOME"
+	if runtime.GOOS == "windows" {
+		key = "USERPROFILE"
+	}
+	if home, ok := lookupEnv(environ, key); ok && home != "" {
+		return home
+	}
+	home, _ := os.UserHomeDir()
+	return home
+}
+
+// stableExecutable is this program's path as child invocations should run it:
+// the launcher on PATH (~/.local/bin/pr-coord) when it leads to this binary,
+// not the versioned file /proc/self/exe resolves to, which an update prunes.
+func stableExecutable(environ []string) string {
+	exe, err := os.Executable()
+	if err != nil {
+		return os.Args[0]
+	}
+	return resolveStableExecutable(exe, environ)
+}
+
+func resolveStableExecutable(exe string, environ []string) string {
+	candidates := []string{}
+	if found, err := lookPath("pr-coord", environ); err == nil {
+		candidates = append(candidates, found)
+	}
+	if home := homeDirFromEnv(environ); home != "" {
+		candidates = append(candidates, filepath.Join(home, ".local", "bin", prCoordBinaryName()))
+		if runtime.GOOS == "windows" {
+			candidates = append(candidates, filepath.Join(home, ".local", "bin", "pr-coord"))
+		}
+	}
+	return stablePath(exe, candidates)
+}
+
+// stablePath is the first absolute candidate that resolves to the same file as
+// exe, or exe itself.
+func stablePath(exe string, candidates []string) string {
+	real, err := filepath.EvalSymlinks(exe)
+	if err != nil {
+		return exe
+	}
+	for _, c := range candidates {
+		if !filepath.IsAbs(c) {
+			continue
+		}
+		if target, err := filepath.EvalSymlinks(c); err == nil && target == real {
+			return c
+		}
+	}
+	return exe
 }
 
 // Getenv returns the value of key in the invocation's environment.
@@ -57,15 +115,7 @@ func (a *App) Getenv(key string) string {
 
 // HomeDir is the user's home directory ($HOME, or %USERPROFILE% on Windows).
 func (a *App) HomeDir() string {
-	key := "HOME"
-	if runtime.GOOS == "windows" {
-		key = "USERPROFILE"
-	}
-	if home := a.Getenv(key); home != "" {
-		return home
-	}
-	home, _ := os.UserHomeDir()
-	return home
+	return homeDirFromEnv(a.Environ)
 }
 
 func lookupEnv(environ []string, key string) (string, bool) {

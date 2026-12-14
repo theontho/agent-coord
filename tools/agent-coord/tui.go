@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"syscall"
@@ -167,7 +168,6 @@ type tuiRedactCacheKey struct {
 	snapGen      uint64
 	privacy      int
 	usageBy      string
-	now          int64
 	host         string
 	quotaAt      int64
 	statusErr    string
@@ -255,7 +255,6 @@ func (m *tuiModel) redactCacheKey() tuiRedactCacheKey {
 		snapGen:      m.snapGen,
 		privacy:      m.privacy,
 		usageBy:      m.usageBy(),
-		now:          m.snap.now,
 		host:         m.snap.host,
 		quotaAt:      m.snap.quotaAt,
 		statusErr:    m.snap.statusErr,
@@ -301,6 +300,105 @@ func tuiSendOrCancel[T any](ctx context.Context, ch chan<- T, v T) bool {
 	case <-ctx.Done():
 		return false
 	}
+}
+
+type tuiStatusMsg struct {
+	st  map[string]any
+	err string
+	now int64
+}
+
+func tuiAvailDisplay(st map[string]any) string {
+	avail := fv(st["available"])
+	if avail <= 0 {
+		return ""
+	}
+	return human(avail)
+}
+
+func tuiLoadDisplay(st map[string]any) string {
+	load, ok := st["load"].([]any)
+	if !ok || len(load) == 0 {
+		return ""
+	}
+	if len(load) >= 3 {
+		return fmt.Sprintf("%.1f %.1f %.1f", fv(load[0]), fv(load[1]), fv(load[2]))
+	}
+	return fmt.Sprintf("%.1f", fv(load[0]))
+}
+
+func tuiPressureDisplay(st map[string]any) string {
+	pr, ok := st["pressure"].(map[string]any)
+	if !ok {
+		return ""
+	}
+	hostPR := pr
+	if h, ok := pr["host"].(map[string]any); ok {
+		hostPR = h
+	}
+	return fmt.Sprintf("%.1f %.1f %.1f",
+		fv(mapAt(hostPR, "cpu", "some")),
+		fv(mapAt(hostPR, "memory", "some")),
+		fv(mapAt(hostPR, "io", "some")))
+}
+
+// tuiStatusEqual compares the TUI-visible fields of two coordinator status
+// payloads, ignoring noisy internal daemon stats (like service heap bytes or
+// quota cache age_sec) that change on every poll while idle.
+func tuiStatusEqual(a, b map[string]any) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	if fv(mapAt(a, "capacity", "cores")) != fv(mapAt(b, "capacity", "cores")) ||
+		fv(mapAt(a, "capacity", "mem")) != fv(mapAt(b, "capacity", "mem")) ||
+		fv(mapAt(a, "free", "cores")) != fv(mapAt(b, "free", "cores")) ||
+		fv(mapAt(a, "free", "mem")) != fv(mapAt(b, "free", "mem")) {
+		return false
+	}
+	if tuiAvailDisplay(a) != tuiAvailDisplay(b) ||
+		tuiLoadDisplay(a) != tuiLoadDisplay(b) ||
+		tuiPressureDisplay(a) != tuiPressureDisplay(b) {
+		return false
+	}
+	aLeases, bLeases := tuiMapSlice(a, "leases"), tuiMapSlice(b, "leases")
+	if (len(aLeases) != 0 || len(bLeases) != 0) && !reflect.DeepEqual(a["leases"], b["leases"]) {
+		return false
+	}
+	aQueue, bQueue := tuiMapSlice(a, "queue"), tuiMapSlice(b, "queue")
+	if (len(aQueue) != 0 || len(bQueue) != 0) && !reflect.DeepEqual(a["queue"], b["queue"]) {
+		return false
+	}
+	aLocks, bLocks := tuiLocks(a), tuiLocks(b)
+	if (len(aLocks) != 0 || len(bLocks) != 0) && !reflect.DeepEqual(a["locks"], b["locks"]) {
+		return false
+	}
+	return true
+}
+
+// applyStatusMsg applies an async coordinator status poll and reports whether
+// the screen needs redrawing. It bumps snapGen only when the status payload or
+// error actually changed, preserving the redacted snapshot cache across idle
+// clock ticks.
+func (m *tuiModel) applyStatusMsg(msg tuiStatusMsg) bool {
+	m.refreshingStatus = false
+	changed := !m.snap.loadedStatus || msg.err != m.snap.statusErr || !tuiStatusEqual(m.snap.status, msg.st)
+	prevNow := m.snap.now
+	m.snap.loadedStatus = true
+	if changed {
+		m.snap.status = msg.st
+		m.snap.statusErr = msg.err
+		m.snap.now = msg.now
+		m.bumpSnapGen()
+		return true
+	}
+	if len(tuiMapSlice(m.snap.status, "leases")) > 0 || msg.now/60 != prevNow/60 {
+		m.snap.now = msg.now
+		return true
+	}
+	return false
 }
 
 type tuiUsageMsg struct {
@@ -1988,7 +2086,9 @@ func (m *tuiModel) renderFrame(width, height int, useColor bool) string {
 			m.redactedKey = key
 			m.redactedCacheOK = true
 		}
-		m.snap = m.redactedSnap
+		redacted := m.redactedSnap
+		redacted.now = origSnap.now
+		m.snap = redacted
 		redactor = m.redactedRedactor
 		defer func() { m.snap = origSnap }()
 	}
@@ -4873,8 +4973,7 @@ func cmdTUI(a *Args) error {
 		m.snap.usageAgent = m.filterAgent()
 		m.snap.usageSince = m.sinceLabel()
 		m.snap.usageFleet = m.fleetEnabled
-		m.snap.allAnalytics = tr.BuildProviderAnalytics(m.filterAgent(), 0, 0, now)
-		m.snap.provAnalytics = tuiBuildProviderAnalyticsMap(tr, m.snap.quotas, now)
+		m.snap.allAnalytics, m.snap.provAnalytics = tuiBuildAllAndProviderAnalytics(tr, m.filterAgent(), m.snap.quotas, now)
 		m.snap.recentJobs = LoadRecentJobsForTUI(m.sinceSecs(), 50, m.bedsideDir, now)
 		m.snap.loadedUsage = true
 		m.layout.lastWidth = w
@@ -4984,11 +5083,6 @@ func cmdTUI(a *Args) error {
 	type orgCreditsMsg struct {
 		credits *OrgCreditReport
 	}
-	type statusMsg struct {
-		st  map[string]any
-		err string
-		now int64
-	}
 	type storageMsg struct {
 		rep AgentStorageReport
 	}
@@ -4997,7 +5091,7 @@ func cmdTUI(a *Args) error {
 	quotaCh := make(chan quotaMsg, 2)
 	provStatusCh := make(chan provStatusMsg, 2)
 	orgCreditsCh := make(chan orgCreditsMsg, 2)
-	statusCh := make(chan statusMsg, 2)
+	statusCh := make(chan tuiStatusMsg, 2)
 	storageCh := make(chan storageMsg, 1)
 	jobSeriesCh := make(chan jobSeriesMsg, 2)
 	sessionSeriesCh := make(chan sessionSeriesMsg, 2)
@@ -5044,8 +5138,7 @@ func cmdTUI(a *Args) error {
 				tuiSendOrCancel(tuiCtx, usageCh, tuiUsageMsg{seq: seq, canceled: true})
 				return
 			}
-			allAnal := tr.BuildProviderAnalytics(fa, 0, 0, t)
-			provAnal := tuiBuildProviderAnalyticsMap(tr, curQuotas, t)
+			allAnal, provAnal := tuiBuildAllAndProviderAnalytics(tr, fa, curQuotas, t)
 			recJobs := LoadRecentJobsForTUI(since, 50, m.bedsideDir, t)
 			var fSnap *FleetSnapshot
 			if useFleet && m.fleetCache != nil {
@@ -5117,7 +5210,7 @@ func cmdTUI(a *Args) error {
 		m.refreshingStatus = true
 		go func() {
 			st, serr := tuiFetchStatus()
-			tuiSendOrCancel(tuiCtx, statusCh, statusMsg{st: st, err: serr, now: time.Now().Unix()})
+			tuiSendOrCancel(tuiCtx, statusCh, tuiStatusMsg{st: st, err: serr, now: time.Now().Unix()})
 		}()
 	}
 	startStorageScan := func() {
@@ -5301,13 +5394,9 @@ func cmdTUI(a *Args) error {
 			m.bumpSnapGen()
 			draw()
 		case msg := <-statusCh:
-			m.refreshingStatus = false
-			m.snap.loadedStatus = true
-			m.snap.status = msg.st
-			m.snap.statusErr = msg.err
-			m.snap.now = msg.now
-			m.bumpSnapGen()
-			draw()
+			if m.applyStatusMsg(msg) {
+				draw()
+			}
 		case msg := <-storageCh:
 			m.refreshingStorage = false
 			m.snap.loadedStorage = true
@@ -5318,7 +5407,7 @@ func cmdTUI(a *Args) error {
 		case <-ticker.C:
 			tickCount++
 			startStatusRefresh()
-			if tickCount%15 == 0 && !m.refreshingUsage {
+			if tickCount%30 == 0 && !m.refreshingUsage {
 				startUsageRefresh(true, false)
 			}
 			nowTick := time.Now().Unix()
@@ -5339,18 +5428,23 @@ func cmdTUI(a *Args) error {
 	return nil
 }
 
-func tuiBuildProviderAnalyticsMap(tr *UsageTracker, quotas []AccountQuota, now int64) map[string]ProviderAnalyticsSummary {
-	out := map[string]ProviderAnalyticsSummary{}
-	if tr == nil {
-		return out
-	}
+type tuiProvAnalyticsEntry struct {
+	raw     string
+	normKey string
+}
+
+func tuiCollectProviderAnalyticsSpecs(quotas []AccountQuota) ([]ProviderAnalyticsSpec, []tuiProvAnalyticsEntry) {
+	seenRaw := make(map[string]struct{}, len(quotas))
+	specs := make([]ProviderAnalyticsSpec, 0, len(quotas))
+	entries := make([]tuiProvAnalyticsEntry, 0, len(quotas))
 	for _, q := range quotas {
 		if q.Provider == "" {
 			continue
 		}
-		if _, seen := out[q.Provider]; seen {
+		if _, seen := seenRaw[q.Provider]; seen {
 			continue
 		}
+		seenRaw[q.Provider] = struct{}{}
 		var resetsAt, winSec int64
 		for _, w := range q.Windows {
 			if w.WindowSec >= 86400*5 || strings.Contains(strings.ToLower(w.Name), "week") {
@@ -5363,7 +5457,68 @@ func tuiBuildProviderAnalyticsMap(tr *UsageTracker, quotas []AccountQuota, now i
 			resetsAt = q.Windows[0].ResetsAt
 			winSec = q.Windows[0].WindowSec
 		}
-		out[q.Provider] = tr.BuildProviderAnalytics(q.Provider, resetsAt, winSec, now)
+		norm := strings.ToLower(strings.TrimSpace(q.Provider))
+		if norm == "" {
+			norm = "all"
+		}
+		specs = append(specs, ProviderAnalyticsSpec{
+			Provider:  q.Provider,
+			ResetsAt:  resetsAt,
+			WindowSec: winSec,
+		})
+		entries = append(entries, tuiProvAnalyticsEntry{raw: q.Provider, normKey: norm})
+	}
+	return specs, entries
+}
+
+func tuiBuildProviderAnalyticsMap(tr *UsageTracker, quotas []AccountQuota, now int64) map[string]ProviderAnalyticsSummary {
+	out := map[string]ProviderAnalyticsSummary{}
+	if tr == nil || len(quotas) == 0 {
+		return out
+	}
+	specs, entries := tuiCollectProviderAnalyticsSpecs(quotas)
+	if len(specs) == 0 {
+		return out
+	}
+	batch := tr.BuildAllProviderAnalytics(specs, now)
+	for _, e := range entries {
+		if pa, ok := batch[e.normKey]; ok {
+			out[e.raw] = pa
+		}
 	}
 	return out
+}
+
+func tuiBuildAllAndProviderAnalytics(tr *UsageTracker, filterAgent string, quotas []AccountQuota, now int64) (ProviderAnalyticsSummary, map[string]ProviderAnalyticsSummary) {
+	if tr == nil {
+		return ProviderAnalyticsSummary{}, map[string]ProviderAnalyticsSummary{}
+	}
+	specs, entries := tuiCollectProviderAnalyticsSpecs(quotas)
+	normFA := strings.ToLower(strings.TrimSpace(filterAgent))
+	if normFA == "" {
+		normFA = "all"
+	}
+	collides := false
+	for _, e := range entries {
+		if e.normKey == normFA {
+			collides = true
+			break
+		}
+	}
+	if !collides {
+		combined := make([]ProviderAnalyticsSpec, 0, len(specs)+1)
+		combined = append(combined, ProviderAnalyticsSpec{Provider: filterAgent})
+		combined = append(combined, specs...)
+		batch := tr.BuildAllProviderAnalytics(combined, now)
+		out := make(map[string]ProviderAnalyticsSummary, len(entries))
+		for _, e := range entries {
+			if pa, ok := batch[e.normKey]; ok {
+				out[e.raw] = pa
+			}
+		}
+		return batch[normFA], out
+	}
+	allAnal := tr.BuildProviderAnalytics(filterAgent, 0, 0, now)
+	provAnal := tuiBuildProviderAnalyticsMap(tr, quotas, now)
+	return allAnal, provAnal
 }
