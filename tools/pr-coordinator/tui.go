@@ -1,0 +1,4626 @@
+package main
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"math"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/config"
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
+)
+
+func init() {
+	registerCommand("tui", tuiMain)
+	registerCommand("top", tuiMain)
+}
+
+// ---------------------------------------------------------------- tabs, keys & palette
+
+type tuiTab int
+
+const (
+	tuiTabOverview tuiTab = iota
+	tuiTabPRs
+	tuiTabIssues
+	tuiTabHosts
+	tuiTabEvents
+	tuiTabCount
+)
+
+var tuiTabNames = [tuiTabCount]string{
+	"Overview",
+	"PRs",
+	"Issues",
+	"Hosts",
+	"Events",
+}
+
+var tuiTabShort = [tuiTabCount]string{
+	"Ov",
+	"PR",
+	"Is",
+	"Ho",
+	"Ev",
+}
+
+type tuiKey int
+
+const (
+	keyNone tuiKey = iota
+	keyChar
+	keyUp
+	keyDown
+	keyLeft
+	keyRight
+	keyPgUp
+	keyPgDn
+	keyHome
+	keyEnd
+	keyTab
+	keyBacktab
+	keyEnter
+	keyEsc
+	keyCtrlC
+	keyMouse
+)
+
+type tuiKeyEvent struct {
+	kind         tuiKey
+	ch           rune
+	mouseBtn     int
+	mouseCol     int
+	mouseRow     int
+	mouseRelease bool
+}
+
+type tuiPalette struct {
+	color      bool
+	reset      string
+	bold       string
+	dim        string
+	border     string
+	title      string
+	cyan       string
+	green      string
+	yellow     string
+	red        string
+	magenta    string
+	accent     string
+	sel        string
+	devBar     string
+	devBarBold string
+}
+
+func makeTuiPalette(color bool) tuiPalette {
+	if !color {
+		return tuiPalette{}
+	}
+	return tuiPalette{
+		color:      true,
+		reset:      "\x1b[0m",
+		bold:       "\x1b[1m",
+		dim:        tuiColorMuted.FG(),
+		border:     tuiColorBorder.FG(),
+		title:      tuiColorTitle.BoldFG(),
+		cyan:       tuiRGB{0x5c, 0xc8, 0xf0}.FG(),
+		green:      tuiRGB{0x5f, 0xd3, 0xa0}.FG(),
+		yellow:     tuiColorAmber.FG(),
+		red:        tuiRGB{0xff, 0x5c, 0x5c}.FG(),
+		magenta:    tuiRGB{0xc4, 0xb5, 0xfd}.FG(),
+		accent:     tuiColorAmber.BoldFG(),
+		sel:        "\x1b[1;38;2;240;244;248;48;2;42;52;68m",
+		devBar:     "\x1b[38;2;64;43;8;48;2;246;196;83m",
+		devBarBold: "\x1b[1;38;2;64;43;8;48;2;246;196;83m",
+	}
+}
+
+// ---------------------------------------------------------------- domain view models
+
+type tuiPRConflict struct {
+	Other      int
+	OtherTitle string
+	Files      []string
+}
+
+type tuiPRCertRow struct {
+	Cert     state.Cert
+	SHAMatch int // 1 = matches PR head, -1 = mismatch, 0 = unknown
+}
+
+type tuiPRRow struct {
+	Number         int
+	Title          string
+	Stage          string
+	Bucket         string
+	Machine        string
+	Note           string
+	Author         string
+	Branch         string
+	Head           string
+	Draft          bool
+	Merge          string
+	Mergeable      string
+	Auto           bool
+	Queue          string
+	Stack          *TriageStack
+	Unresolved     int
+	CopilotOnHead  bool
+	CopilotReviews int
+	ReviewRounds   int
+	Rollup         string
+	Local          map[string]string
+	Failing        []string
+	Labels         []string
+	Issues         []int
+	Priority       bool
+	Train          *state.TrainEntry
+	Certs          []state.Cert
+	CertRows       []tuiPRCertRow
+	WaitsFor       []int
+	Blocking       []int
+	Conflicts      []tuiPRConflict
+	LaneHolder     bool
+	Lifecycle      *lcSeries
+}
+
+type tuiIssueRow struct {
+	Number       int
+	Title        string
+	State        string
+	Author       string
+	Assignees    []string
+	Labels       []string
+	UpdatedAt    string
+	URL          string
+	Eligibility  string // ELIGIBLE, PRIORITY, PARKED, ASSIGNED, CREATOR-ONLY, IN-PR, ACTIVE
+	EligDetail   string
+	AssignedHost string
+	LinkedPRs    []int
+	ActiveAgent  string
+	FromTriage   bool
+}
+
+type tuiHostRow struct {
+	Key          string
+	Display      string
+	Platform     string
+	Description  string
+	SSH          string
+	Roles        []string
+	Cores        int
+	Slots        int
+	CertPriority string
+	RemoteAgents bool
+	IdleAlert    bool
+	Status       string // busy, idle, offline, unknown
+	BusyCores    float64
+	Task         string
+	IdleMinutes  int
+	IdleWarn     bool
+	Probe        *state.Host
+	Certs        []state.Cert
+	Runs         []state.Run
+	Agents       []state.Agent
+}
+
+type tuiEventRow struct {
+	Kind       string // owner_ask, agent_ask, event, log
+	ID         string
+	At         string
+	Severity   string // critical, warn, info, ok, dim
+	Badge      string
+	Unseen     bool
+	PR         string
+	Agent      string
+	Title      string
+	Default    string
+	Blocks     string
+	Answer     string
+	AnsweredAt string
+	URL        string
+}
+
+type tuiSnapshot struct {
+	now                 time.Time
+	projectName         string
+	repo                string
+	baseBranch          string
+	webURL              string
+	dataDir             string
+	configFile          string
+	noConfig            bool
+	formatBanner        string
+	loadErr             string
+	loadedLocal         bool
+	state               *state.State
+	questions           []state.Question
+	agentQuestions      []state.Question
+	train               []state.TrainEntry
+	triage              map[int]*TriageRow
+	journal             *Journal
+	lifecycle           lcSnapshot
+	graph               *Graph
+	azure               azureBudgetValue
+	azureCreditUSD      float64
+	holdActive          bool
+	yieldActive         bool
+	laneHolders         []int
+	runnerLimit         float64
+	idleThresholdMin    int
+	supIdleThresholdMin int
+	certPrefix          string
+	priorityLabel       string
+	landAsapLabel       string
+	machinePrefix       string
+	prs                 []tuiPRRow
+	hosts               []tuiHostRow
+	events              []tuiEventRow
+	unseenEvents        int
+	ownerResumeCount    int
+	supHeartbeat        string
+	supHeartbeatAgeMin  int
+	supHeartbeatStale   bool
+	openOwnerAsks       int
+	openAgentAsks       int
+	issues              []tuiIssueRow
+	issuesSource        string // "loading", "github", "local/triage", "error"
+	issuesErr           string
+	issuesViewer        string
+	issuesLoaded        bool
+}
+
+// ---------------------------------------------------------------- project discovery & read-only resolution
+
+type tuiLaunchOpts struct {
+	Project         string
+	ProjectExplicit bool
+	ConfigFile      string
+	DataDir         string
+}
+
+// tuiDiscoverProjects returns all configured project names from
+// ~/.config/pr-coordinator/*.toml sorted alphabetically.
+func tuiDiscoverProjects() []string {
+	dir := filepath.Join(homePath("XDG_CONFIG_HOME", ".config"), "pr-coordinator")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	var names []string
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if !strings.HasSuffix(name, ".toml") {
+			continue
+		}
+		base := strings.TrimSuffix(name, ".toml")
+		if slugRe.MatchString(base) {
+			names = append(names, base)
+		}
+	}
+	sort.Strings(names)
+	return names
+}
+
+// tuiResolveProject resolves a read-only *Project for the TUI without mutating
+// any directory or file. It returns the project, whether config is missing, the
+// discovered project list, and any fatal config error (only for explicit bad
+// --config or corrupt TOML).
+func tuiResolveProject(o tuiLaunchOpts) (proj *Project, noConfig bool, discovered []string, err error) {
+	discovered = tuiDiscoverProjects()
+	explicit := o.ProjectExplicit || o.ConfigFile != "" || o.DataDir != ""
+
+	name := o.Project
+	if name == "" {
+		name = "default"
+	}
+
+	if !explicit {
+		defaultFile := filepath.Join(homePath("XDG_CONFIG_HOME", ".config"), "pr-coordinator", "default.toml")
+		if !Exists(defaultFile) && len(discovered) > 0 {
+			name = discovered[0]
+		}
+	}
+
+	p, err := NewProject(name, ProjectOpts{
+		ConfigFile: o.ConfigFile,
+		DataDir:    o.DataDir,
+		Required:   false,
+		ReadConfig: true,
+	})
+	if err != nil {
+		return nil, false, discovered, err
+	}
+	if !Exists(p.ConfigFile) && o.DataDir == "" {
+		noConfig = true
+	}
+	return p, noConfig, discovered, nil
+}
+
+// ---------------------------------------------------------------- immutable-Project local & async loaders
+
+var tuiPRFilters = []string{"active", "all", "queue", "ready", "conflict", "draft", "failing"}
+var tuiPRSorts = []string{"bucket", "number", "ci", "rounds"}
+var tuiIssueFilters = []string{"eligible", "all", "priority", "assigned", "parked", "linked-pr"}
+var tuiEventFilters = []string{"all", "asks", "events", "log"}
+
+// tuiLoadLocalSnapshot reads all local coordinator datasets for proj without
+// reading global P or mutating any file on disk.
+func tuiLoadLocalSnapshot(proj *Project, noConfig bool, now time.Time) tuiSnapshot {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	snap := tuiSnapshot{
+		now:                now,
+		noConfig:           noConfig,
+		loadedLocal:        true,
+		state:              &state.State{},
+		triage:             map[int]*TriageRow{},
+		journal:            &Journal{},
+		supHeartbeatAgeMin: -1,
+		issuesSource:       "local/triage",
+	}
+	if proj == nil {
+		return snap
+	}
+	snap.projectName = proj.Name
+	snap.repo = proj.Repo
+	snap.baseBranch = proj.Base
+	snap.webURL = proj.Web
+	snap.dataDir = proj.Data
+	snap.configFile = proj.ConfigFile
+	if proj.Cfg != nil {
+		snap.runnerLimit = proj.Cfg.Dashboard.RunnerLimit
+		snap.idleThresholdMin = proj.Cfg.Events.IdleMinutes
+		snap.supIdleThresholdMin = proj.Cfg.Events.SupervisorIdleMinutes
+		snap.certPrefix = proj.Cfg.Certification.StatusPrefix
+		snap.priorityLabel = proj.Cfg.Labels.Priority
+		snap.landAsapLabel = proj.Cfg.Labels.LandAsap
+		snap.machinePrefix = proj.Cfg.Labels.MachinePrefix
+		snap.azureCreditUSD = proj.Cfg.AzureBudget.MonthlyCreditUSD
+	}
+
+	// Read-only data format check (never writes format.json).
+	if ver, hasData, err := readDataFormat(proj.Data); err != nil {
+		snap.formatBanner = err.Error()
+	} else if hasData && ver < dataFormatVersion {
+		snap.formatBanner = fmt.Sprintf("Data dir is format %d; run: pr-coord --project %s migrate-data", ver, proj.Name)
+	} else if hasData && ver > dataFormatVersion {
+		snap.formatBanner = fmt.Sprintf("Data dir is format %d (newer than %d); update pr-coord", ver, dataFormatVersion)
+	}
+
+	var errs []string
+	recordErr := func(label string, err error) {
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			errs = append(errs, label+": "+err.Error())
+		}
+	}
+
+	if st, err := state.Load(filepath.Join(proj.Data, "state.json")); err == nil && st != nil {
+		snap.state = st
+	} else {
+		recordErr("state.json", err)
+	}
+
+	if qs, err := state.LoadQuestions(filepath.Join(proj.Data, "questions.json")); err == nil {
+		snap.questions = qs
+	} else {
+		recordErr("questions.json", err)
+	}
+	if aqs, err := state.LoadQuestions(filepath.Join(proj.Data, "agent_questions.json")); err == nil {
+		snap.agentQuestions = aqs
+	} else {
+		recordErr("agent_questions.json", err)
+	}
+	if tr, err := state.LoadTrain(filepath.Join(proj.Data, "train.json")); err == nil {
+		snap.train = tr
+	} else {
+		recordErr("train.json", err)
+	}
+
+	// triage.jsonl (tolerates partial last line just like loadTriageRows).
+	if raw, err := os.ReadFile(filepath.Join(proj.Data, "triage.jsonl")); err == nil {
+		for _, line := range splitLines(string(raw)) {
+			row := &TriageRow{}
+			if json.Unmarshal([]byte(line), row) == nil && row.N > 0 {
+				snap.triage[row.N] = row
+			}
+		}
+	} else {
+		recordErr("triage.jsonl", err)
+	}
+
+	// events_journal.json (strictly read-only).
+	j := &Journal{}
+	if err := state.ReadJSON(filepath.Join(proj.Data, eventsJournal), j); err == nil {
+		snap.journal = j
+	} else {
+		recordErr(eventsJournal, err)
+	}
+
+	// lifecycle.json (best-effort).
+	if raw, err := os.ReadFile(filepath.Join(proj.Data, "lifecycle.json")); err == nil {
+		var lc lcSnapshot
+		if json.Unmarshal(raw, &lc) == nil {
+			snap.lifecycle = lc
+		}
+	}
+
+	// azure-budget.json (read-only).
+	if proj.Cfg != nil {
+		snap.azure = azureBudgetStatus(proj, now.UTC())
+	}
+
+	// Live lock markers (read-only).
+	snap.holdActive = Exists(filepath.Join(proj.Data, "locks", "hold"))
+	snap.yieldActive = Exists(filepath.Join(proj.Data, "locks", "yield"))
+	if raw, err := os.ReadFile(filepath.Join(proj.Data, "locks", "lane.holders")); err == nil {
+		for _, line := range splitLines(string(raw)) {
+			if fields := strings.Fields(line); len(fields) > 0 {
+				if n, err := strconv.Atoi(fields[0]); err == nil && n > 0 {
+					snap.laneHolders = append(snap.laneHolders, n)
+				}
+			}
+		}
+	}
+
+	// Decode graph from state.Graph.
+	if len(snap.state.Graph) > 0 {
+		var g Graph
+		if json.Unmarshal(snap.state.Graph, &g) == nil {
+			snap.graph = &g
+		}
+	}
+
+	if len(errs) > 0 {
+		snap.loadErr = strings.Join(errs, "; ")
+	}
+
+	// Derive joined PRs, hosts, events, and triage fallback issues.
+	snap.prs = tuiBuildPRRows(&snap)
+	snap.hosts = tuiBuildHostRows(proj, &snap)
+	tuiBuildEvents(&snap)
+	snap.issues = tuiBuildTriageFallbackIssues(&snap)
+	tuiSanitizeSnapshot(&snap)
+
+	return snap
+}
+
+func tuiComputeSHAMatch(certSHA, headSHA string) int {
+	certSHA = strings.TrimSpace(certSHA)
+	headSHA = strings.TrimSpace(headSHA)
+	if certSHA == "" || headSHA == "" {
+		return 0
+	}
+	if strings.HasPrefix(headSHA, certSHA) || strings.HasPrefix(certSHA, headSHA) {
+		return 1
+	}
+	return -1
+}
+
+func tuiSanitizeSnapshot(snap *tuiSnapshot) {
+	if snap == nil {
+		return
+	}
+	snap.formatBanner = tuiSanitizeText(snap.formatBanner)
+	snap.loadErr = tuiSanitizeText(snap.loadErr)
+	snap.projectName = tuiSanitizeText(snap.projectName)
+	snap.repo = tuiSanitizeText(snap.repo)
+	snap.baseBranch = tuiSanitizeText(snap.baseBranch)
+	if snap.state != nil {
+		snap.state.Headline = tuiSanitizeText(snap.state.Headline)
+		for i := range snap.state.Agents {
+			snap.state.Agents[i].Name = tuiSanitizeText(snap.state.Agents[i].Name)
+			snap.state.Agents[i].PR = tuiSanitizeText(snap.state.Agents[i].PR)
+			snap.state.Agents[i].Task = tuiSanitizeText(snap.state.Agents[i].Task)
+			snap.state.Agents[i].Machine = tuiSanitizeText(snap.state.Agents[i].Machine)
+		}
+		for i := range snap.state.Runs {
+			snap.state.Runs[i].Label = tuiSanitizeText(snap.state.Runs[i].Label)
+			snap.state.Runs[i].Cmd = tuiSanitizeText(snap.state.Runs[i].Cmd)
+			snap.state.Runs[i].Host = tuiSanitizeText(snap.state.Runs[i].Host)
+		}
+		for i := range snap.state.Log {
+			snap.state.Log[i].At = tuiSanitizeText(snap.state.Log[i].At)
+			snap.state.Log[i].Text = tuiSanitizeText(snap.state.Log[i].Text)
+		}
+	}
+	for i := range snap.questions {
+		snap.questions[i].PR = tuiSanitizeText(snap.questions[i].PR)
+		snap.questions[i].Question = tuiSanitizeText(snap.questions[i].Question)
+		snap.questions[i].Default = tuiSanitizeText(snap.questions[i].Default)
+		snap.questions[i].Blocks = tuiSanitizeText(snap.questions[i].Blocks)
+		snap.questions[i].Answer = tuiSanitizeText(snap.questions[i].Answer)
+	}
+	for i := range snap.agentQuestions {
+		snap.agentQuestions[i].Agent = tuiSanitizeText(snap.agentQuestions[i].Agent)
+		snap.agentQuestions[i].PR = tuiSanitizeText(snap.agentQuestions[i].PR)
+		snap.agentQuestions[i].Question = tuiSanitizeText(snap.agentQuestions[i].Question)
+		snap.agentQuestions[i].Default = tuiSanitizeText(snap.agentQuestions[i].Default)
+		snap.agentQuestions[i].Blocks = tuiSanitizeText(snap.agentQuestions[i].Blocks)
+		snap.agentQuestions[i].Answer = tuiSanitizeText(snap.agentQuestions[i].Answer)
+	}
+	for i := range snap.prs {
+		p := &snap.prs[i]
+		p.Title = tuiSanitizeText(p.Title)
+		p.Stage = tuiSanitizeText(p.Stage)
+		p.Machine = tuiSanitizeText(p.Machine)
+		p.Note = tuiSanitizeText(p.Note)
+		p.Author = tuiSanitizeText(p.Author)
+		p.Branch = tuiSanitizeText(p.Branch)
+		p.Head = tuiSanitizeText(p.Head)
+		for j := range p.Labels {
+			p.Labels[j] = tuiSanitizeText(p.Labels[j])
+		}
+		for j := range p.Failing {
+			p.Failing[j] = tuiSanitizeText(p.Failing[j])
+		}
+		if p.Train != nil {
+			tr := *p.Train
+			tr.Stage = tuiSanitizeText(tr.Stage)
+			tr.Worktree = tuiSanitizeText(tr.Worktree)
+			tr.Note = tuiSanitizeText(tr.Note)
+			p.Train = &tr
+		}
+		for j := range p.Conflicts {
+			p.Conflicts[j].OtherTitle = tuiSanitizeText(p.Conflicts[j].OtherTitle)
+			for k := range p.Conflicts[j].Files {
+				p.Conflicts[j].Files[k] = tuiSanitizeText(p.Conflicts[j].Files[k])
+			}
+		}
+		for j := range p.Certs {
+			p.Certs[j].Target = tuiSanitizeText(p.Certs[j].Target)
+			p.Certs[j].Status = tuiSanitizeText(p.Certs[j].Status)
+			p.Certs[j].Host = tuiSanitizeText(p.Certs[j].Host)
+			p.Certs[j].SHA = tuiSanitizeText(p.Certs[j].SHA)
+		}
+		for j := range p.CertRows {
+			p.CertRows[j].Cert.Target = tuiSanitizeText(p.CertRows[j].Cert.Target)
+			p.CertRows[j].Cert.Status = tuiSanitizeText(p.CertRows[j].Cert.Status)
+			p.CertRows[j].Cert.Host = tuiSanitizeText(p.CertRows[j].Cert.Host)
+			p.CertRows[j].Cert.SHA = tuiSanitizeText(p.CertRows[j].Cert.SHA)
+		}
+	}
+	for i := range snap.hosts {
+		h := &snap.hosts[i]
+		h.Display = tuiSanitizeText(h.Display)
+		h.Platform = tuiSanitizeText(h.Platform)
+		h.Description = tuiSanitizeText(h.Description)
+		h.Task = tuiSanitizeText(h.Task)
+		if h.Probe != nil {
+			pr := *h.Probe
+			pr.Summary = tuiSanitizeText(pr.Summary)
+			if len(pr.Leases) > 0 {
+				ls := make([]state.Lease, len(pr.Leases))
+				for j, l := range pr.Leases {
+					l.Label = tuiSanitizeText(l.Label)
+					l.Unit = tuiSanitizeText(l.Unit)
+					for k := range l.Warnings {
+						l.Warnings[k] = tuiSanitizeText(l.Warnings[k])
+					}
+					ls[j] = l
+				}
+				pr.Leases = ls
+			}
+			h.Probe = &pr
+		}
+	}
+	for i := range snap.events {
+		e := &snap.events[i]
+		e.ID = tuiSanitizeText(e.ID)
+		e.At = tuiSanitizeText(e.At)
+		e.PR = tuiSanitizeText(e.PR)
+		e.Agent = tuiSanitizeText(e.Agent)
+		e.Title = tuiSanitizeText(e.Title)
+		e.Default = tuiSanitizeText(e.Default)
+		e.Blocks = tuiSanitizeText(e.Blocks)
+		e.Answer = tuiSanitizeText(e.Answer)
+		e.URL = tuiSanitizeText(e.URL)
+	}
+	for i := range snap.issues {
+		tuiSanitizeIssue(&snap.issues[i])
+	}
+}
+
+func tuiSanitizeIssue(is *tuiIssueRow) {
+	is.Title = tuiSanitizeText(is.Title)
+	is.Author = tuiSanitizeText(is.Author)
+	is.EligDetail = tuiSanitizeText(is.EligDetail)
+	is.AssignedHost = tuiSanitizeText(is.AssignedHost)
+	is.ActiveAgent = tuiSanitizeText(is.ActiveAgent)
+	is.URL = tuiSanitizeText(is.URL)
+	for i := range is.Assignees {
+		is.Assignees[i] = tuiSanitizeText(is.Assignees[i])
+	}
+	for i := range is.Labels {
+		is.Labels[i] = tuiSanitizeText(is.Labels[i])
+	}
+}
+
+func tuiPRBucketOrder(b string) int {
+	switch b {
+	case "queue":
+		return 0
+	case "ready":
+		return 1
+	case "conflict":
+		return 2
+	case "waiting-capacity":
+		return 3
+	case "draft":
+		return 4
+	case "unknown":
+		return 5
+	case "done":
+		return 6
+	default:
+		return 7
+	}
+}
+
+func tuiBuildPRRows(snap *tuiSnapshot) []tuiPRRow {
+	dd := &dashboardData{
+		State:  snap.state,
+		Triage: snap.triage,
+		Train:  snap.train,
+	}
+	basePRs := dd.dashboardPRs()
+	seen := make(map[int]bool, len(basePRs))
+	for _, p := range basePRs {
+		seen[p.Number] = true
+	}
+	// Include any PR present in triage.jsonl that hasn't been synced into state.PRs yet.
+	var extraNums []int
+	for n := range snap.triage {
+		if !seen[n] {
+			extraNums = append(extraNums, n)
+		}
+	}
+	sort.Ints(extraNums)
+	for _, n := range extraNums {
+		t := snap.triage[n]
+		stage := "todo"
+		if t.Draft {
+			stage = "draft"
+		} else if deref(t.Queue) != "" {
+			stage = "queued"
+		} else if t.Merge == "DIRTY" {
+			stage = "conflict"
+		}
+		basePRs = append(basePRs, state.PR{
+			Number: n,
+			Title:  t.Title,
+			Stage:  stage,
+		})
+	}
+
+	trainByPR := map[int]*state.TrainEntry{}
+	for i := range snap.train {
+		e := snap.train[i]
+		trainByPR[e.PR] = &e
+	}
+	certsByPR := map[int][]state.Cert{}
+	for _, c := range snap.state.Certs {
+		certsByPR[c.PR] = append(certsByPR[c.PR], c)
+	}
+	roundsByPR := map[int]int{}
+	for _, r := range snap.lifecycle.ReviewRounds {
+		roundsByPR[r.PR] = r.Rounds
+	}
+	lcByPR := map[int]*lcSeries{}
+	for _, s := range snap.lifecycle.PRs {
+		if s != nil {
+			lcByPR[s.Number] = s
+		}
+	}
+	holderSet := map[int]bool{}
+	for _, n := range snap.laneHolders {
+		holderSet[n] = true
+	}
+	titleByPR := map[int]string{}
+	for _, p := range basePRs {
+		titleByPR[p.Number] = p.Title
+	}
+	waitsByPR := map[int][]int{}
+	blockingByPR := map[int][]int{}
+	conflictsByPR := map[int][]tuiPRConflict{}
+	if snap.graph != nil {
+		for _, gn := range snap.graph.Nodes {
+			if gn.Holder {
+				holderSet[gn.N] = true
+			}
+			if titleByPR[gn.N] == "" && gn.Title != "" {
+				titleByPR[gn.N] = gn.Title
+			}
+		}
+		for _, w := range snap.graph.Waits {
+			waitsByPR[w.From] = append(waitsByPR[w.From], w.To)
+			blockingByPR[w.To] = append(blockingByPR[w.To], w.From)
+		}
+		for _, c := range snap.graph.Conflicts {
+			conflictsByPR[c.A] = append(conflictsByPR[c.A], tuiPRConflict{
+				Other:      c.B,
+				OtherTitle: titleByPR[c.B],
+				Files:      slices.Clone(c.Files),
+			})
+			conflictsByPR[c.B] = append(conflictsByPR[c.B], tuiPRConflict{
+				Other:      c.A,
+				OtherTitle: titleByPR[c.A],
+				Files:      slices.Clone(c.Files),
+			})
+		}
+	}
+
+	out := make([]tuiPRRow, 0, len(basePRs))
+	for _, p := range basePRs {
+		t := snap.triage[p.Number]
+		row := tuiPRRow{
+			Number:     p.Number,
+			Title:      p.Title,
+			Stage:      p.Stage,
+			Bucket:     dd.bucket(p),
+			Machine:    p.Machine,
+			Note:       p.Note,
+			Train:      trainByPR[p.Number],
+			Certs:      certsByPR[p.Number],
+			WaitsFor:   waitsByPR[p.Number],
+			Blocking:   blockingByPR[p.Number],
+			Conflicts:  conflictsByPR[p.Number],
+			LaneHolder: holderSet[p.Number],
+			Lifecycle:  lcByPR[p.Number],
+		}
+		if t != nil {
+			if row.Title == "" {
+				row.Title = t.Title
+			}
+			row.Author = deref(t.Author)
+			row.Branch = t.Branch
+			row.Head = t.Head
+			row.Draft = t.Draft
+			row.Merge = t.Merge
+			row.Mergeable = t.Mergeable
+			row.Auto = t.Auto
+			row.Queue = deref(t.Queue)
+			row.Stack = t.Stack
+			row.Unresolved = t.Unresolved
+			row.CopilotOnHead = t.CopilotOnHead
+			row.CopilotReviews = t.CopilotReviews
+			row.Rollup = deref(t.Rollup)
+			row.Local = t.Local
+			row.Failing = slices.Clone(t.Failing)
+			row.Labels = slices.Clone(t.Labels)
+			row.Issues = slices.Clone(t.Issues)
+			for _, lab := range t.Labels {
+				if (snap.priorityLabel != "" && lab == snap.priorityLabel) ||
+					(snap.landAsapLabel != "" && lab == snap.landAsapLabel) {
+					row.Priority = true
+				}
+			}
+		}
+		row.ReviewRounds = max(roundsByPR[p.Number], row.CopilotReviews)
+		if len(row.Certs) > 0 {
+			row.CertRows = make([]tuiPRCertRow, len(row.Certs))
+			for ci, c := range row.Certs {
+				row.CertRows[ci] = tuiPRCertRow{
+					Cert:     c,
+					SHAMatch: tuiComputeSHAMatch(c.SHA, row.Head),
+				}
+			}
+		}
+		out = append(out, row)
+	}
+	return out
+}
+
+func tuiBuildHostRows(proj *Project, snap *tuiSnapshot) []tuiHostRow {
+	var specs []*config.Host
+	if proj != nil && proj.Cfg != nil {
+		specs = proj.Cfg.Hosts
+	}
+	busy := hostActivityBusyHosts(snap.state, specs)
+	nowUnix := float64(snap.now.Unix())
+	idleWarnMin := 0
+	if snap.idleThresholdMin > 0 {
+		idleWarnMin = max(1, (snap.idleThresholdMin*3)/4)
+	}
+
+	buildRow := func(spec *config.Host) tuiHostRow {
+		key := spec.Key
+		probe := snap.state.Hosts[key]
+		row := tuiHostRow{
+			Key:          key,
+			Display:      spec.DisplayName(),
+			Platform:     spec.Platform,
+			Description:  spec.Description,
+			SSH:          spec.SSH,
+			Roles:        slices.Clone(spec.Roles),
+			Cores:        spec.Cores,
+			Slots:        spec.Slots,
+			CertPriority: spec.CertPriority,
+			RemoteAgents: spec.RemoteAgents,
+			IdleAlert:    spec.IdleAlert,
+			IdleMinutes:  -1,
+			Probe:        probe,
+		}
+		var parts []string
+		for _, c := range snap.state.Certs {
+			if c.Host == key {
+				row.Certs = append(row.Certs, c)
+				if c.Status == "running" {
+					parts = append(parts, fmt.Sprintf("cert #%d %s", c.PR, c.Target))
+				}
+			}
+		}
+		for _, r := range snap.state.Runs {
+			if r.Host == key {
+				row.Runs = append(row.Runs, r)
+				if r.Status == "running" {
+					parts = append(parts, "rt "+r.Label)
+				}
+			}
+		}
+		matchHost := func(m string) bool {
+			mc := casefold(strings.TrimSpace(m))
+			if mc == "" {
+				return false
+			}
+			for _, al := range append([]string{key, spec.Display, spec.SSH, spec.ProcessProbeSSH}, spec.Aliases...) {
+				if al != "" && casefold(strings.TrimSpace(al)) == mc {
+					return true
+				}
+			}
+			return false
+		}
+		for _, a := range snap.state.Agents {
+			if matchHost(a.Machine) {
+				row.Agents = append(row.Agents, a)
+				if a.Status == "working" || a.Status == "waiting" {
+					task := a.Name
+					if a.PR != "" {
+						task += " (" + a.PR + ")"
+					}
+					parts = append(parts, task)
+				}
+			}
+		}
+		if probe != nil {
+			for _, l := range probe.Leases {
+				if l.State == "held" || l.State == "running" {
+					row.BusyCores += l.Cores
+				}
+				if l.State == "held" || l.State == "running" || l.Detached {
+					parts = append(parts, l.Label)
+				}
+			}
+		}
+		switch {
+		case probe != nil && !probe.Reachable:
+			row.Status = "offline"
+		case busy[key] || row.BusyCores > 0:
+			row.Status = "busy"
+		case probe != nil && probe.Activity():
+			row.Status = "idle"
+		default:
+			row.Status = "unknown"
+		}
+		if ep := snap.state.HostIdle[key]; row.Status == "idle" && ep != nil && ep.Since != nil {
+			mins := max(0, int(math.Floor((nowUnix-*ep.Since)/60)))
+			row.IdleMinutes = mins
+			if spec.IdleAlert && idleWarnMin > 0 && mins >= idleWarnMin {
+				row.IdleWarn = true
+			}
+			parts = append(parts, fmt.Sprintf("idle %dm", mins))
+		}
+		row.Task = strings.Join(parts, "; ")
+		if row.Task == "" && probe != nil && probe.Summary != "" {
+			row.Task = probe.Summary
+		}
+		return row
+	}
+
+	seen := map[string]bool{}
+	var out []tuiHostRow
+	for _, spec := range specs {
+		seen[spec.Key] = true
+		out = append(out, buildRow(spec))
+	}
+	// Include any host probed in state.Hosts not present in config.
+	extraKeys := make([]string, 0)
+	for k := range snap.state.Hosts {
+		if !seen[k] {
+			extraKeys = append(extraKeys, k)
+		}
+	}
+	sort.Strings(extraKeys)
+	for _, k := range extraKeys {
+		out = append(out, buildRow(config.DefaultHost(k)))
+	}
+	// If no hosts configured or probed, fall back to state.Machines cards.
+	if len(out) == 0 && len(snap.state.Machines) > 0 {
+		for _, mc := range snap.state.Machines {
+			out = append(out, tuiHostRow{
+				Key:         mc.Name,
+				Display:     mc.Name,
+				Platform:    mc.OS,
+				Status:      cmp.Or(mc.Status, "unknown"),
+				Task:        mc.Task,
+				IdleMinutes: -1,
+			})
+		}
+	}
+	return out
+}
+
+func tuiClassifyEvent(msg string) (badge, severity string) {
+	u := strings.ToUpper(msg)
+	switch {
+	case strings.HasPrefix(u, "MAIN RED"):
+		return "MAIN RED", "critical"
+	case strings.HasPrefix(u, "DROPPED"):
+		return "DROPPED", "critical"
+	case strings.HasPrefix(u, "OWNER-RESUME"):
+		return "OWNER-RESUME", "warn"
+	case strings.HasPrefix(u, "SUPERVISOR-IDLE"):
+		return "SUP-IDLE", "warn"
+	case strings.HasPrefix(u, "REVIEW ESCALATION"):
+		return "REVIEW ESC", "warn"
+	case strings.HasPrefix(u, "IDLE:"):
+		return "IDLE", "warn"
+	case strings.HasPrefix(u, "AGENT QUESTION"):
+		return "AGENT-Q", "info"
+	case strings.HasPrefix(u, "ANSWER"):
+		return "ANSWER", "ok"
+	default:
+		return "EVENT", "info"
+	}
+}
+
+func tuiExtractURL(s string) string {
+	idx := strings.Index(s, "https://")
+	if idx < 0 {
+		idx = strings.Index(s, "http://")
+	}
+	if idx < 0 {
+		return ""
+	}
+	rest := s[idx:]
+	if sp := strings.IndexAny(rest, " \t\r\n)]}>\"'"); sp >= 0 {
+		rest = rest[:sp]
+	}
+	return rest
+}
+
+func tuiBuildEvents(snap *tuiSnapshot) {
+	j := snap.journal
+	if j == nil {
+		j = &Journal{}
+	}
+	supCursor := 0
+	if c, ok := j.Consumers[eventsDefaultConsumer]; ok {
+		supCursor = c.Cursor
+	}
+	snap.unseenEvents = max(0, len(j.Events)-supCursor)
+	for _, e := range j.Events {
+		if strings.HasPrefix(e.ID, "owner-resume:") {
+			snap.ownerResumeCount++
+		}
+	}
+	if j.Supervisor != nil {
+		snap.supHeartbeat = j.Supervisor.LastHeartbeat
+		if act := j.Supervisor.ActivitySince(); act != "" {
+			if t, _, ok := ParseISO(act); ok {
+				mins := max(0, int(math.Floor(snap.now.Sub(t).Minutes())))
+				snap.supHeartbeatAgeMin = mins
+				if snap.supIdleThresholdMin > 0 && mins >= snap.supIdleThresholdMin {
+					snap.supHeartbeatStale = true
+				}
+			}
+		}
+	}
+
+	var openAsks, answeredAsks, evRows, logRows []tuiEventRow
+
+	for _, q := range snap.questions {
+		r := tuiEventRow{
+			Kind:       "owner_ask",
+			ID:         "Q" + q.ID.String(),
+			At:         q.Asked,
+			PR:         q.PR,
+			Title:      q.Question,
+			Default:    q.Default,
+			Blocks:     q.Blocks,
+			Answer:     q.Answer,
+			AnsweredAt: q.AnsweredAt,
+			Badge:      "OWNER-ASK",
+			Severity:   "warn",
+		}
+		if q.Answer == "" {
+			snap.openOwnerAsks++
+			r.Unseen = true
+			openAsks = append(openAsks, r)
+		} else {
+			r.Badge = "ANSWERED"
+			r.Severity = "ok"
+			answeredAsks = append(answeredAsks, r)
+		}
+	}
+	for _, q := range snap.agentQuestions {
+		r := tuiEventRow{
+			Kind:       "agent_ask",
+			ID:         q.ID.String(),
+			At:         q.Asked,
+			PR:         q.PR,
+			Agent:      q.Agent,
+			Title:      q.Question,
+			Default:    q.Default,
+			Blocks:     q.Blocks,
+			Answer:     q.Answer,
+			AnsweredAt: q.AnsweredAt,
+			Badge:      "AGENT-Q",
+			Severity:   "info",
+		}
+		if q.Answer == "" {
+			snap.openAgentAsks++
+			r.Unseen = true
+			openAsks = append(openAsks, r)
+		} else {
+			r.Badge = "AGENT-ANS"
+			r.Severity = "dim"
+			answeredAsks = append(answeredAsks, r)
+		}
+	}
+
+	// Journal events newest-first.
+	for idx := len(j.Events) - 1; idx >= 0; idx-- {
+		e := j.Events[idx]
+		badge, sev := tuiClassifyEvent(e.Message)
+		evRows = append(evRows, tuiEventRow{
+			Kind:     "event",
+			ID:       e.ID,
+			At:       e.At,
+			Severity: sev,
+			Badge:    badge,
+			Unseen:   idx >= supCursor,
+			Title:    e.Message,
+			URL:      tuiExtractURL(e.Message),
+		})
+	}
+
+	// Coordinator log newest-first.
+	for idx := len(snap.state.Log) - 1; idx >= 0; idx-- {
+		e := snap.state.Log[idx]
+		logRows = append(logRows, tuiEventRow{
+			Kind:     "log",
+			ID:       fmt.Sprintf("log-%d", idx+1),
+			At:       e.At,
+			Severity: "dim",
+			Badge:    "LOG",
+			Title:    e.Text,
+		})
+	}
+
+	var all []tuiEventRow
+	all = append(all, openAsks...)
+	all = append(all, evRows...)
+	all = append(all, logRows...)
+	all = append(all, answeredAsks...)
+	snap.events = all
+}
+
+// tuiBuildTriageFallbackIssues synthesizes PR-linked issue rows from local
+// triage.jsonl when offline or before GitHub issues load.
+func tuiBuildTriageFallbackIssues(snap *tuiSnapshot) []tuiIssueRow {
+	byIssue := map[int]*tuiIssueRow{}
+	for _, pr := range snap.prs {
+		for _, num := range pr.Issues {
+			if num <= 0 {
+				continue
+			}
+			row, ok := byIssue[num]
+			if !ok {
+				url := ""
+				if snap.webURL != "" {
+					url = fmt.Sprintf("%s/issues/%d", snap.webURL, num)
+				}
+				row = &tuiIssueRow{
+					Number:      num,
+					Title:       fmt.Sprintf("Linked to PR #%d: %s", pr.Number, pr.Title),
+					State:       "OPEN",
+					URL:         url,
+					Eligibility: "IN-PR",
+					EligDetail:  fmt.Sprintf("#%d (%s)", pr.Number, pr.Stage),
+					FromTriage:  true,
+				}
+				byIssue[num] = row
+			}
+			if !slices.Contains(row.LinkedPRs, pr.Number) {
+				row.LinkedPRs = append(row.LinkedPRs, pr.Number)
+			}
+		}
+	}
+	nums := make([]int, 0, len(byIssue))
+	for n := range byIssue {
+		nums = append(nums, n)
+	}
+	sort.Ints(nums)
+	out := make([]tuiIssueRow, 0, len(nums))
+	for _, n := range nums {
+		out = append(out, *byIssue[n])
+	}
+	return out
+}
+
+// ---------------------------------------------------------------- async GitHub issue loader
+
+type tuiGHIssue struct {
+	Number    int    `json:"number"`
+	Title     string `json:"title"`
+	State     string `json:"state"`
+	UpdatedAt string `json:"updatedAt"`
+	Labels    []struct {
+		Name string `json:"name"`
+	} `json:"labels"`
+	Author *struct {
+		Login string `json:"login"`
+	} `json:"author"`
+	Assignees []struct {
+		Login string `json:"login"`
+	} `json:"assignees"`
+}
+
+type tuiIssueFetchResult struct {
+	seq    int
+	proj   string
+	issues []tuiIssueRow
+	viewer string
+	err    string
+}
+
+func tuiRunCmdWithRunner(ctx context.Context, runner Runner, environ []string, argv []string, timeout time.Duration) (*Proc, error) {
+	if runner == nil {
+		runner = ExecRunner{}
+	}
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	var stdout, stderr bytes.Buffer
+	code, err := RunCmd(ctx, runner, &Cmd{
+		Args:   argv,
+		Env:    environ,
+		Stdout: &stdout,
+		Stderr: &stderr,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &Proc{Args: argv, Code: code, Stdout: stdout.String(), Stderr: stderr.String()}, nil
+}
+
+// tuiFetchGitHubIssues runs `gh issue list` against proj.Repo using explicit
+// runner/environ/proj (never reading package globals P or app) and evaluates
+// each issue using the exact eligibility rules from events.go.
+func tuiFetchGitHubIssues(
+	ctx context.Context,
+	runner Runner,
+	environ []string,
+	proj *Project,
+	triage map[int]*TriageRow,
+	agents []state.Agent,
+	cachedViewer string,
+) ([]tuiIssueRow, string, error) {
+	if proj == nil || proj.Repo == "" {
+		return nil, cachedViewer, errors.New("no repository configured")
+	}
+	argv := []string{
+		"gh", "issue", "list",
+		"--repo", proj.Repo,
+		"--state", "open",
+		"--limit", "200",
+		"--json", "number,title,state,labels,author,assignees,updatedAt",
+	}
+	if proj.Cfg != nil && proj.Cfg.Events.QueueSearch != "" {
+		argv = append(argv, "--search", proj.Cfg.Events.QueueSearch)
+	}
+	proc, err := tuiRunCmdWithRunner(ctx, runner, environ, argv, 25*time.Second)
+	if err != nil {
+		return nil, cachedViewer, err
+	}
+	if proc.Code != 0 {
+		msg := strings.TrimSpace(proc.Stderr)
+		if msg == "" {
+			msg = fmt.Sprintf("gh issue list exited %d", proc.Code)
+		}
+		return nil, cachedViewer, errors.New(msg)
+	}
+	var rawIssues []tuiGHIssue
+	if err := json.Unmarshal([]byte(proc.Stdout), &rawIssues); err != nil {
+		return nil, cachedViewer, fmt.Errorf("parse gh issues: %w", err)
+	}
+
+	// Build cross-reference maps from triage & active agents.
+	linkedPRsByIssue := map[int][]int{}
+	for _, tr := range triage {
+		for _, num := range tr.Issues {
+			linkedPRsByIssue[num] = append(linkedPRsByIssue[num], tr.N)
+		}
+	}
+	for k := range linkedPRsByIssue {
+		sort.Ints(linkedPRsByIssue[k])
+	}
+
+	activeAgentByIssue := map[int]string{}
+	for _, a := range agents {
+		if a.Status != "working" && a.Status != "waiting" {
+			continue
+		}
+		for _, txt := range []string{a.PR, a.Task} {
+			for _, num := range tuiExtractIssueNums(txt) {
+				if _, ok := activeAgentByIssue[num]; !ok {
+					activeAgentByIssue[num] = a.Name
+				}
+			}
+		}
+	}
+
+	machinePrefix := ""
+	creatorOnly := ""
+	handsOff := ""
+	priorityLab := ""
+	landAsapLab := ""
+	if proj.Cfg != nil {
+		machinePrefix = casefold(proj.Cfg.Labels.MachinePrefix)
+		creatorOnly = casefold(proj.Cfg.Labels.CreatorOnly)
+		handsOff = casefold(proj.Cfg.Labels.HandsOff)
+		priorityLab = casefold(proj.Cfg.Labels.Priority)
+		landAsapLab = casefold(proj.Cfg.Labels.LandAsap)
+	}
+
+	viewer := cachedViewer
+	viewerChecked := cachedViewer != ""
+	lookupViewer := func() string {
+		if viewerChecked {
+			return viewer
+		}
+		viewerChecked = true
+		p, err := tuiRunCmdWithRunner(ctx, runner, environ, []string{"gh", "api", "user", "--jq", ".login"}, 10*time.Second)
+		if err != nil || p.Code != 0 {
+			return ""
+		}
+		login := strings.TrimSpace(p.Stdout)
+		if login == "" || login == "null" || strings.IndexFunc(login, unicode.IsSpace) >= 0 {
+			return ""
+		}
+		viewer = casefold(login)
+		return viewer
+	}
+
+	out := make([]tuiIssueRow, 0, len(rawIssues))
+	for _, is := range rawIssues {
+		if is.State != "" && !strings.EqualFold(is.State, "OPEN") {
+			continue
+		}
+		row := tuiIssueRow{
+			Number:      is.Number,
+			Title:       is.Title,
+			State:       cmp.Or(is.State, "OPEN"),
+			UpdatedAt:   is.UpdatedAt,
+			LinkedPRs:   slices.Clone(linkedPRsByIssue[is.Number]),
+			ActiveAgent: activeAgentByIssue[is.Number],
+		}
+		if proj.Web != "" {
+			row.URL = fmt.Sprintf("%s/issues/%d", proj.Web, is.Number)
+		}
+		if is.Author != nil {
+			row.Author = is.Author.Login
+		}
+		for _, as := range is.Assignees {
+			if as.Login != "" {
+				row.Assignees = append(row.Assignees, as.Login)
+			}
+		}
+		labelsFold := map[string]bool{}
+		var parkedReason, assignedHost string
+		isPriority := false
+		for _, lab := range is.Labels {
+			row.Labels = append(row.Labels, lab.Name)
+			lf := casefold(lab.Name)
+			labelsFold[lf] = true
+			if eventsParkedLabels[lf] || (handsOff != "" && lf == handsOff) {
+				if parkedReason == "" {
+					parkedReason = lab.Name
+				}
+			}
+			if machinePrefix != "" && strings.HasPrefix(lf, machinePrefix) && assignedHost == "" {
+				assignedHost = lab.Name[len(machinePrefix):]
+			}
+			if (priorityLab != "" && lf == priorityLab) || (landAsapLab != "" && lf == landAsapLab) {
+				isPriority = true
+			}
+		}
+		row.AssignedHost = assignedHost
+
+		// Evaluate eligibility using exact events.go semantics.
+		switch {
+		case parkedReason != "":
+			row.Eligibility = "PARKED"
+			row.EligDetail = parkedReason
+		case assignedHost != "":
+			row.Eligibility = "ASSIGNED"
+			row.EligDetail = assignedHost
+		case creatorOnly != "" && labelsFold[creatorOnly]:
+			v := lookupViewer()
+			if v == "" || row.Author == "" || casefold(row.Author) != v {
+				row.Eligibility = "CREATOR-ONLY"
+				if v == "" {
+					row.EligDetail = "viewer unknown"
+				} else {
+					row.EligDetail = "author:" + row.Author
+				}
+			} else if len(row.LinkedPRs) > 0 {
+				row.Eligibility = "IN-PR"
+				row.EligDetail = fmt.Sprintf("#%d", row.LinkedPRs[0])
+			} else if row.ActiveAgent != "" {
+				row.Eligibility = "ACTIVE"
+				row.EligDetail = row.ActiveAgent
+			} else if isPriority {
+				row.Eligibility = "PRIORITY"
+				row.EligDetail = "priority"
+			} else {
+				row.Eligibility = "ELIGIBLE"
+				row.EligDetail = "creator-ok"
+			}
+		case len(row.LinkedPRs) > 0:
+			row.Eligibility = "IN-PR"
+			row.EligDetail = fmt.Sprintf("#%d", row.LinkedPRs[0])
+		case row.ActiveAgent != "":
+			row.Eligibility = "ACTIVE"
+			row.EligDetail = row.ActiveAgent
+		case isPriority:
+			row.Eligibility = "PRIORITY"
+			row.EligDetail = "priority"
+		default:
+			row.Eligibility = "ELIGIBLE"
+		}
+		tuiSanitizeIssue(&row)
+		out = append(out, row)
+	}
+	return out, viewer, nil
+}
+
+func tuiExtractIssueNums(s string) []int {
+	var nums []int
+	for i := 0; i < len(s); i++ {
+		if s[i] == '#' && i+1 < len(s) && s[i+1] >= '0' && s[i+1] <= '9' {
+			j := i + 1
+			for j < len(s) && s[j] >= '0' && s[j] <= '9' {
+				j++
+			}
+			if n, err := strconv.Atoi(s[i+1 : j]); err == nil && n > 0 {
+				nums = append(nums, n)
+			}
+			i = j - 1
+		}
+	}
+	return nums
+}
+
+// ---------------------------------------------------------------- model
+
+type tuiModel struct {
+	tab            tuiTab
+	projects       []string
+	projIdx        int
+	proj           *Project
+	noConfig       bool
+	snap           tuiSnapshot
+	prFilterIdx    int
+	prSortIdx      int
+	issueFilterIdx int
+	eventFilterIdx int
+	cursor         [tuiTabCount]int
+	scroll         [tuiTabCount]int
+	detailOpen     [tuiTabCount]bool
+	showHelp       bool
+	helpScroll     int
+	prViewOpen     bool
+	prViewNum      int
+	prViewLogs     []tuiLogFile
+	prViewLogIdx   int
+	prViewLogPath  string
+	prViewTail     *tuiLogTail
+	prViewFollow   bool
+	prViewScroll   int
+	offline        bool
+	liveGH         bool
+	privacy        int
+	mouseEnabled   bool
+	noColor        bool
+	interval       time.Duration
+	devBar         string
+	notice         string
+	refreshingGH   bool
+	viewerCache    string
+	layout         tuiLayout
+	quit           bool
+}
+
+type tuiFlags struct {
+	tab      string
+	interval time.Duration
+	offline  bool
+	liveGH   bool
+	dump     string
+	dumpANSI string
+	keys     string
+	noColor  bool
+	noMouse  bool
+	privacy  int
+}
+
+func parseTuiTab(s string) tuiTab {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "prs", "pr", "2":
+		return tuiTabPRs
+	case "issues", "issue", "queue", "3":
+		return tuiTabIssues
+	case "hosts", "host", "machines", "4":
+		return tuiTabHosts
+	case "events", "event", "asks", "log", "5":
+		return tuiTabEvents
+	default:
+		return tuiTabOverview
+	}
+}
+
+func newTuiModel(proj *Project, noConfig bool, projects []string, fl tuiFlags) *tuiModel {
+	priv := fl.privacy
+	if priv < 0 {
+		priv = 0
+	} else if priv > 2 {
+		priv = 2
+	}
+	projIdx := 0
+	if proj != nil {
+		for i, name := range projects {
+			if name == proj.Name {
+				projIdx = i
+				break
+			}
+		}
+	}
+	return &tuiModel{
+		tab:          parseTuiTab(fl.tab),
+		projects:     projects,
+		projIdx:      projIdx,
+		proj:         proj,
+		noConfig:     noConfig,
+		offline:      fl.offline,
+		liveGH:       fl.liveGH,
+		privacy:      priv,
+		mouseEnabled: !fl.noMouse,
+		noColor:      fl.noColor,
+		interval:     fl.interval,
+		devBar:       devBuildBarText(),
+		prViewFollow: true,
+	}
+}
+
+func (m *tuiModel) prFilter() string { return tuiPRFilters[m.prFilterIdx%len(tuiPRFilters)] }
+func (m *tuiModel) prSort() string   { return tuiPRSorts[m.prSortIdx%len(tuiPRSorts)] }
+func (m *tuiModel) issueFilter() string {
+	return tuiIssueFilters[m.issueFilterIdx%len(tuiIssueFilters)]
+}
+func (m *tuiModel) eventFilter() string {
+	return tuiEventFilters[m.eventFilterIdx%len(tuiEventFilters)]
+}
+
+func (m *tuiModel) filteredPRs() []tuiPRRow {
+	f := m.prFilter()
+	var out []tuiPRRow
+	for _, p := range m.snap.prs {
+		switch f {
+		case "active":
+			if p.Bucket == "done" {
+				continue
+			}
+		case "all":
+		case "queue":
+			if p.Bucket != "queue" {
+				continue
+			}
+		case "ready":
+			if p.Bucket != "ready" {
+				continue
+			}
+		case "conflict":
+			if p.Bucket != "conflict" && len(p.Conflicts) == 0 {
+				continue
+			}
+		case "draft":
+			if p.Bucket != "draft" && !p.Draft {
+				continue
+			}
+		case "failing":
+			if len(p.Failing) == 0 && p.Rollup != "FAILURE" && p.Rollup != "ERROR" {
+				continue
+			}
+		}
+		out = append(out, p)
+	}
+	switch m.prSort() {
+	case "number":
+		sort.SliceStable(out, func(i, j int) bool { return out[i].Number < out[j].Number })
+	case "ci":
+		sort.SliceStable(out, func(i, j int) bool {
+			fi, fj := len(out[i].Failing), len(out[j].Failing)
+			if fi != fj {
+				return fi > fj
+			}
+			return out[i].Number < out[j].Number
+		})
+	case "rounds":
+		sort.SliceStable(out, func(i, j int) bool {
+			if out[i].ReviewRounds != out[j].ReviewRounds {
+				return out[i].ReviewRounds > out[j].ReviewRounds
+			}
+			return out[i].Number < out[j].Number
+		})
+	default: // bucket
+		sort.SliceStable(out, func(i, j int) bool {
+			bi, bj := tuiPRBucketOrder(out[i].Bucket), tuiPRBucketOrder(out[j].Bucket)
+			if bi != bj {
+				return bi < bj
+			}
+			if out[i].Priority != out[j].Priority {
+				return out[i].Priority
+			}
+			return out[i].Number < out[j].Number
+		})
+	}
+	return out
+}
+
+func (m *tuiModel) filteredIssues() []tuiIssueRow {
+	f := m.issueFilter()
+	var out []tuiIssueRow
+	for _, is := range m.snap.issues {
+		switch f {
+		case "eligible":
+			if is.Eligibility != "ELIGIBLE" && is.Eligibility != "PRIORITY" {
+				continue
+			}
+		case "all":
+		case "priority":
+			if is.Eligibility != "PRIORITY" {
+				continue
+			}
+		case "assigned":
+			if is.Eligibility != "ASSIGNED" && is.Eligibility != "ACTIVE" {
+				continue
+			}
+		case "parked":
+			if is.Eligibility != "PARKED" && is.Eligibility != "CREATOR-ONLY" {
+				continue
+			}
+		case "linked-pr":
+			if len(is.LinkedPRs) == 0 {
+				continue
+			}
+		}
+		out = append(out, is)
+	}
+	return out
+}
+
+func (m *tuiModel) filteredEvents() []tuiEventRow {
+	f := m.eventFilter()
+	var out []tuiEventRow
+	for _, ev := range m.snap.events {
+		switch f {
+		case "all":
+		case "asks":
+			if ev.Kind != "owner_ask" && ev.Kind != "agent_ask" {
+				continue
+			}
+		case "events":
+			if ev.Kind != "event" {
+				continue
+			}
+		case "log":
+			if ev.Kind != "log" {
+				continue
+			}
+		}
+		out = append(out, ev)
+	}
+	return out
+}
+
+func (m *tuiModel) openPRView(pr tuiPRRow) {
+	m.prViewOpen = true
+	m.prViewNum = pr.Number
+	m.prViewLogIdx = 0
+	m.prViewLogPath = ""
+	m.prViewFollow = true
+	m.prViewScroll = 0
+	m.reloadPRViewLogs(pr)
+}
+
+func (m *tuiModel) findPR(num int) (tuiPRRow, bool) {
+	for _, p := range m.snap.prs {
+		if p.Number == num {
+			return p, true
+		}
+	}
+	return tuiPRRow{}, false
+}
+
+func (m *tuiModel) reloadPRViewLogs(pr tuiPRRow) {
+	var notes []string
+	if pr.Note != "" {
+		notes = append(notes, pr.Note)
+	}
+	if pr.Train != nil && pr.Train.Note != "" {
+		notes = append(notes, pr.Train.Note)
+	}
+	m.prViewLogs = tuiDiscoverPRLogs(m.snap.dataDir, pr.Number, notes...)
+	if len(m.prViewLogs) == 0 {
+		m.prViewLogIdx = 0
+		m.prViewLogPath = ""
+		m.prViewTail = nil
+		return
+	}
+	// Preserve the selected log file path across mtime-sorted rediscovery so
+	// activity in another log never silently switches the displayed file.
+	resolved := -1
+	if m.prViewLogPath != "" {
+		for i, lf := range m.prViewLogs {
+			if lf.Path == m.prViewLogPath {
+				resolved = i
+				break
+			}
+		}
+	}
+	if resolved >= 0 {
+		m.prViewLogIdx = resolved
+	} else {
+		if m.prViewLogIdx < 0 || m.prViewLogIdx >= len(m.prViewLogs) {
+			m.prViewLogIdx = 0
+		}
+		m.prViewLogPath = m.prViewLogs[m.prViewLogIdx].Path
+	}
+	t := tuiReadLogTail(m.prViewLogs[m.prViewLogIdx].Path, tuiDefaultLogMaxBytes, tuiDefaultLogMaxLines)
+	m.prViewTail = &t
+}
+
+func (m *tuiModel) cyclePRLog(delta int) {
+	if len(m.prViewLogs) <= 1 {
+		return
+	}
+	m.prViewLogIdx = (m.prViewLogIdx + delta + len(m.prViewLogs)) % len(m.prViewLogs)
+	m.prViewLogPath = m.prViewLogs[m.prViewLogIdx].Path
+	t := tuiReadLogTail(m.prViewLogs[m.prViewLogIdx].Path, tuiDefaultLogMaxBytes, tuiDefaultLogMaxLines)
+	m.prViewTail = &t
+	m.prViewScroll = 0
+}
+
+// ---------------------------------------------------------------- key & mouse handling
+
+type tuiKeyAction struct {
+	reloadLocal   bool
+	refreshGitHub bool
+	switchProject bool
+}
+
+func (m *tuiModel) clampCursor(tab tuiTab, n int) {
+	if n <= 0 {
+		m.cursor[tab] = 0
+		m.scroll[tab] = 0
+		return
+	}
+	if m.cursor[tab] < 0 {
+		m.cursor[tab] = 0
+	}
+	if m.cursor[tab] >= n {
+		m.cursor[tab] = n - 1
+	}
+}
+
+func (m *tuiModel) clampScroll(tab tuiTab, n, vis int) {
+	m.clampCursor(tab, n)
+	if vis < 1 {
+		vis = 1
+	}
+	if m.cursor[tab] < m.scroll[tab] {
+		m.scroll[tab] = m.cursor[tab]
+	}
+	if m.cursor[tab] >= m.scroll[tab]+vis {
+		m.scroll[tab] = m.cursor[tab] - vis + 1
+	}
+	maxSc := max(0, n-vis)
+	if m.scroll[tab] > maxSc {
+		m.scroll[tab] = maxSc
+	}
+	if m.scroll[tab] < 0 {
+		m.scroll[tab] = 0
+	}
+}
+
+func (m *tuiModel) tabItemCount(tab tuiTab) int {
+	switch tab {
+	case tuiTabPRs:
+		return len(m.filteredPRs())
+	case tuiTabIssues:
+		return len(m.filteredIssues())
+	case tuiTabHosts:
+		return len(m.snap.hosts)
+	case tuiTabEvents:
+		return len(m.filteredEvents())
+	default:
+		return 0
+	}
+}
+
+func (m *tuiModel) handleKey(ev tuiKeyEvent) tuiKeyAction {
+	var act tuiKeyAction
+	if ev.kind == keyCtrlC {
+		m.quit = true
+		return act
+	}
+	if ev.kind == keyMouse {
+		return m.handleMouse(ev)
+	}
+	m.notice = ""
+
+	if ev.kind == keyChar && ev.ch == 'q' {
+		m.quit = true
+		return act
+	}
+	if ev.kind == keyChar && ev.ch == '?' {
+		m.showHelp = !m.showHelp
+		m.helpScroll = 0
+		return act
+	}
+	if ev.kind == keyChar && ev.ch == 'p' {
+		m.privacy = (m.privacy + 1) % 3
+		m.notice = "privacy: " + tuiPrivacyLabel(m.privacy)
+		return act
+	}
+
+	// Help overlay navigation.
+	if m.showHelp {
+		switch ev.kind {
+		case keyEsc:
+			m.showHelp = false
+		case keyDown:
+			m.helpScroll++
+		case keyUp:
+			m.helpScroll = max(0, m.helpScroll-1)
+		case keyPgDn:
+			m.helpScroll += 10
+		case keyPgUp:
+			m.helpScroll = max(0, m.helpScroll-10)
+		case keyHome:
+			m.helpScroll = 0
+		case keyChar:
+			switch ev.ch {
+			case 'j':
+				m.helpScroll++
+			case 'k':
+				m.helpScroll = max(0, m.helpScroll-1)
+			case 'g':
+				m.helpScroll = 0
+			case 'G':
+				m.helpScroll = 9999
+			}
+		}
+		return act
+	}
+
+	// Full-screen PR detail & log tail view.
+	if m.prViewOpen {
+		switch ev.kind {
+		case keyEsc:
+			m.prViewOpen = false
+		case keyTab:
+			m.cyclePRLog(1)
+		case keyBacktab:
+			m.cyclePRLog(-1)
+		case keyDown:
+			m.prViewFollow = false
+			m.prViewScroll++
+		case keyUp:
+			m.prViewFollow = false
+			m.prViewScroll = max(0, m.prViewScroll-1)
+		case keyPgDn:
+			m.prViewFollow = false
+			m.prViewScroll += 12
+		case keyPgUp:
+			m.prViewFollow = false
+			m.prViewScroll = max(0, m.prViewScroll-12)
+		case keyHome:
+			m.prViewFollow = false
+			m.prViewScroll = 0
+		case keyEnd:
+			m.prViewFollow = true
+			m.prViewScroll = 999999
+		case keyChar:
+			switch ev.ch {
+			case 'j':
+				m.prViewFollow = false
+				m.prViewScroll++
+			case 'k':
+				m.prViewFollow = false
+				m.prViewScroll = max(0, m.prViewScroll-1)
+			case 'g':
+				m.prViewFollow = false
+				m.prViewScroll = 0
+			case 'G':
+				m.prViewFollow = true
+				m.prViewScroll = 999999
+			case '[':
+				m.cyclePRLog(-1)
+			case ']':
+				m.cyclePRLog(1)
+			case 'f':
+				m.prViewFollow = !m.prViewFollow
+				if m.prViewFollow {
+					m.notice = "log follow: on"
+				} else {
+					m.notice = "log follow: paused"
+				}
+			case 'r':
+				act.reloadLocal = true
+				if pr, ok := m.findPR(m.prViewNum); ok {
+					m.reloadPRViewLogs(pr)
+				}
+				m.notice = "reloaded"
+			}
+		}
+		return act
+	}
+
+	// Main tab view navigation.
+	switch ev.kind {
+	case keyEsc:
+		if m.detailOpen[m.tab] {
+			m.detailOpen[m.tab] = false
+		}
+	case keyTab, keyRight:
+		m.tab = (m.tab + 1) % tuiTabCount
+	case keyBacktab, keyLeft:
+		m.tab = (m.tab + tuiTabCount - 1) % tuiTabCount
+	case keyDown:
+		m.moveDown(1)
+	case keyUp:
+		m.moveUp(1)
+	case keyPgDn:
+		m.moveDown(10)
+	case keyPgUp:
+		m.moveUp(10)
+	case keyHome:
+		m.cursor[m.tab] = 0
+		m.scroll[m.tab] = 0
+	case keyEnd:
+		if m.tab == tuiTabOverview {
+			m.scroll[m.tab] = 9999
+		} else if n := m.tabItemCount(m.tab); n > 0 {
+			m.cursor[m.tab] = n - 1
+		}
+	case keyEnter:
+		if m.tab == tuiTabPRs {
+			prs := m.filteredPRs()
+			if len(prs) > 0 {
+				idx := min(m.cursor[tuiTabPRs], len(prs)-1)
+				m.openPRView(prs[idx])
+			}
+		} else if m.tab != tuiTabOverview {
+			m.detailOpen[m.tab] = !m.detailOpen[m.tab]
+		}
+	case keyChar:
+		switch ev.ch {
+		case '1':
+			m.tab = tuiTabOverview
+		case '2':
+			m.tab = tuiTabPRs
+		case '3':
+			m.tab = tuiTabIssues
+		case '4':
+			m.tab = tuiTabHosts
+		case '5':
+			m.tab = tuiTabEvents
+		case 'h':
+			m.tab = (m.tab + tuiTabCount - 1) % tuiTabCount
+		case 'l':
+			m.tab = (m.tab + 1) % tuiTabCount
+		case 'j':
+			m.moveDown(1)
+		case 'k':
+			m.moveUp(1)
+		case 'g':
+			m.cursor[m.tab] = 0
+			m.scroll[m.tab] = 0
+		case 'G':
+			if m.tab == tuiTabOverview {
+				m.scroll[m.tab] = 9999
+			} else if n := m.tabItemCount(m.tab); n > 0 {
+				m.cursor[m.tab] = n - 1
+			}
+		case ' ', 'd':
+			if m.tab != tuiTabOverview {
+				m.detailOpen[m.tab] = !m.detailOpen[m.tab]
+			}
+		case 'f':
+			switch m.tab {
+			case tuiTabPRs:
+				m.prFilterIdx = (m.prFilterIdx + 1) % len(tuiPRFilters)
+				m.cursor[tuiTabPRs] = 0
+				m.scroll[tuiTabPRs] = 0
+				m.notice = "filter: " + m.prFilter()
+			case tuiTabIssues:
+				m.issueFilterIdx = (m.issueFilterIdx + 1) % len(tuiIssueFilters)
+				m.cursor[tuiTabIssues] = 0
+				m.scroll[tuiTabIssues] = 0
+				m.notice = "filter: " + m.issueFilter()
+			case tuiTabEvents:
+				m.eventFilterIdx = (m.eventFilterIdx + 1) % len(tuiEventFilters)
+				m.cursor[tuiTabEvents] = 0
+				m.scroll[tuiTabEvents] = 0
+				m.notice = "filter: " + m.eventFilter()
+			}
+		case 's':
+			if m.tab == tuiTabPRs {
+				m.prSortIdx = (m.prSortIdx + 1) % len(tuiPRSorts)
+				m.cursor[tuiTabPRs] = 0
+				m.scroll[tuiTabPRs] = 0
+				m.notice = "sort: " + m.prSort()
+			}
+		case 'P':
+			if len(m.projects) > 1 {
+				m.projIdx = (m.projIdx + 1) % len(m.projects)
+				act.switchProject = true
+				m.notice = "project: " + m.projects[m.projIdx]
+			} else {
+				m.notice = "only 1 project configured"
+			}
+		case 'r':
+			act.reloadLocal = true
+			m.notice = "reloaded local state"
+		case 'R':
+			act.reloadLocal = true
+			act.refreshGitHub = true
+			m.notice = "refreshing GitHub issues..."
+		}
+	}
+	return act
+}
+
+func (m *tuiModel) moveDown(delta int) {
+	if m.tab == tuiTabOverview {
+		m.scroll[tuiTabOverview] += delta
+		return
+	}
+	n := m.tabItemCount(m.tab)
+	if n <= 0 {
+		return
+	}
+	m.cursor[m.tab] = min(n-1, m.cursor[m.tab]+delta)
+}
+
+func (m *tuiModel) moveUp(delta int) {
+	if m.tab == tuiTabOverview {
+		m.scroll[tuiTabOverview] = max(0, m.scroll[tuiTabOverview]-delta)
+		return
+	}
+	m.cursor[m.tab] = max(0, m.cursor[m.tab]-delta)
+}
+
+func (m *tuiModel) handleMouse(ev tuiKeyEvent) tuiKeyAction {
+	var act tuiKeyAction
+	if ev.mouseRelease {
+		return act
+	}
+	btn := ev.mouseBtn
+	// Mouse wheel (64 = wheel up, 65 = wheel down).
+	if btn&64 != 0 {
+		up := (btn & 1) == 0
+		if m.showHelp {
+			if up {
+				m.helpScroll = max(0, m.helpScroll-3)
+			} else {
+				m.helpScroll += 3
+			}
+			return act
+		}
+		if m.prViewOpen {
+			m.prViewFollow = false
+			if up {
+				m.prViewScroll = max(0, m.prViewScroll-3)
+			} else {
+				m.prViewScroll += 3
+			}
+			return act
+		}
+		if up {
+			m.moveUp(3)
+		} else {
+			m.moveDown(3)
+		}
+		return act
+	}
+	// Motion / hover events (bit 32).
+	if btn&32 != 0 {
+		return act
+	}
+	baseBtn := btn & 3
+	// Right-click = back / close overlay.
+	if baseBtn == 2 {
+		switch {
+		case m.showHelp:
+			m.showHelp = false
+		case m.prViewOpen:
+			m.prViewOpen = false
+		case m.detailOpen[m.tab]:
+			m.detailOpen[m.tab] = false
+		}
+		return act
+	}
+	// Left-click.
+	if baseBtn != 0 {
+		return act
+	}
+	if m.showHelp {
+		m.showHelp = false
+		return act
+	}
+	if m.prViewOpen {
+		return act
+	}
+	if tab, ok := m.layout.hitTab(ev.mouseCol, ev.mouseRow); ok {
+		m.tab = tab
+		return act
+	}
+	if idx, ok := m.layout.hitListRow(m.tab, ev.mouseRow); ok {
+		n := m.tabItemCount(m.tab)
+		if idx >= 0 && idx < n {
+			if m.cursor[m.tab] == idx {
+				// Clicking the already-selected row activates Enter behavior.
+				if m.tab == tuiTabPRs {
+					prs := m.filteredPRs()
+					if idx < len(prs) {
+						m.openPRView(prs[idx])
+					}
+				} else {
+					m.detailOpen[m.tab] = !m.detailOpen[m.tab]
+				}
+			} else {
+				m.cursor[m.tab] = idx
+			}
+		}
+	}
+	return act
+}
+
+// ---------------------------------------------------------------- key decoder & rendering primitives
+
+// tuiDecodeKeys decodes a complete key/mouse stream (such as --keys),
+// flushing any trailing standalone Escape byte.
+func tuiDecodeKeys(s string) []tuiKeyEvent {
+	evs, _ := tuiDecodeKeysStream([]byte(s), true)
+	return evs
+}
+
+// tuiDecodeKeysStream decodes complete key and mouse events from buf. When
+// flush is false, an incomplete trailing escape sequence (split CSI arrow,
+// PgUp/PgDn, SGR/X10 mouse report, or incomplete UTF-8 rune) is returned as
+// rest so the next terminal read can complete it.
+func tuiDecodeKeysStream(buf []byte, flush bool) ([]tuiKeyEvent, []byte) {
+	s := string(buf)
+	var out []tuiKeyEvent
+	i := 0
+	for i < len(s) {
+		switch s[i] {
+		case '\r', '\n':
+			out = append(out, tuiKeyEvent{kind: keyEnter})
+			i++
+		case '\t':
+			out = append(out, tuiKeyEvent{kind: keyTab})
+			i++
+		case 0x03:
+			out = append(out, tuiKeyEvent{kind: keyCtrlC})
+			i++
+		case 0x1b:
+			if !flush && tuiIncompleteEscape(s[i:]) {
+				return out, append([]byte(nil), buf[i:]...)
+			}
+			if ev, n, ok := parseSGRMouse(s, i); ok {
+				out = append(out, ev)
+				i += n
+				continue
+			}
+			if ev, n, ok := parseX10Mouse(s, i); ok {
+				out = append(out, ev)
+				i += n
+				continue
+			}
+			if i+2 < len(s) && s[i+1] == '[' {
+				switch s[i+2] {
+				case 'A':
+					out = append(out, tuiKeyEvent{kind: keyUp})
+					i += 3
+					continue
+				case 'B':
+					out = append(out, tuiKeyEvent{kind: keyDown})
+					i += 3
+					continue
+				case 'C':
+					out = append(out, tuiKeyEvent{kind: keyRight})
+					i += 3
+					continue
+				case 'D':
+					out = append(out, tuiKeyEvent{kind: keyLeft})
+					i += 3
+					continue
+				case 'Z':
+					out = append(out, tuiKeyEvent{kind: keyBacktab})
+					i += 3
+					continue
+				case 'H':
+					out = append(out, tuiKeyEvent{kind: keyHome})
+					i += 3
+					continue
+				case 'F':
+					out = append(out, tuiKeyEvent{kind: keyEnd})
+					i += 3
+					continue
+				case '5':
+					if i+3 < len(s) && s[i+3] == '~' {
+						out = append(out, tuiKeyEvent{kind: keyPgUp})
+						i += 4
+						continue
+					}
+				case '6':
+					if i+3 < len(s) && s[i+3] == '~' {
+						out = append(out, tuiKeyEvent{kind: keyPgDn})
+						i += 4
+						continue
+					}
+				}
+			}
+			out = append(out, tuiKeyEvent{kind: keyEsc})
+			i++
+		default:
+			if !flush && !utf8.FullRuneInString(s[i:]) {
+				return out, append([]byte(nil), buf[i:]...)
+			}
+			r, sz := utf8.DecodeRuneInString(s[i:])
+			out = append(out, tuiKeyEvent{kind: keyChar, ch: r})
+			i += sz
+		}
+	}
+	return out, nil
+}
+
+// tuiIncompleteEscape reports whether tail (which starts with 0x1b) is a valid
+// prefix of an incomplete CSI/SGR/X10 terminal escape sequence.
+func tuiIncompleteEscape(tail string) bool {
+	if len(tail) == 1 {
+		return true // lone ESC; wait briefly for '['
+	}
+	if tail[1] != '[' {
+		return false
+	}
+	if len(tail) == 2 {
+		return true // ESC [
+	}
+	// X10 mouse: ESC [ M <cb> <cx> <cy> (6 bytes total)
+	if tail[2] == 'M' {
+		return len(tail) < 6
+	}
+	// SGR mouse: ESC [ < digits/semicolons M/m
+	if tail[2] == '<' {
+		for j := 3; j < len(tail); j++ {
+			c := tail[j]
+			if c == 'M' || c == 'm' {
+				return false
+			}
+			if (c < '0' || c > '9') && c != ';' {
+				return false
+			}
+		}
+		return true
+	}
+	// Parameterized CSI sequence (e.g. ESC [ 5 ~, ESC [ 1 ; 5 C): wait until final byte 0x40..0x7e.
+	for j := 2; j < len(tail); j++ {
+		c := tail[j]
+		if c >= 0x40 && c <= 0x7e {
+			return false
+		}
+		if (c < '0' || c > '?') && (c < ' ' || c > '/') {
+			return false
+		}
+	}
+	return true
+}
+
+// stripAllEscapes removes ANSI/VT CSI, OSC, and 2-byte ESC sequences as well
+// as stray ESC bytes from untrusted display strings.
+func stripAllEscapes(s string) string {
+	if !strings.ContainsRune(s, 0x1b) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		if s[i] != 0x1b {
+			b.WriteByte(s[i])
+			i++
+			continue
+		}
+		if i+1 >= len(s) {
+			break
+		}
+		switch s[i+1] {
+		case '[': // CSI: ESC [ ... final byte 0x40..0x7e
+			j := i + 2
+			for j < len(s) && (s[j] < 0x40 || s[j] > 0x7e) {
+				j++
+			}
+			if j < len(s) {
+				i = j + 1
+			} else {
+				i = len(s)
+			}
+		case ']': // OSC: ESC ] ... BEL or ST (ESC \)
+			j := i + 2
+			for j < len(s) {
+				if s[j] == 0x07 {
+					j++
+					break
+				}
+				if s[j] == 0x1b && j+1 < len(s) && s[j+1] == '\\' {
+					j += 2
+					break
+				}
+				j++
+			}
+			i = j
+		case 'P', 'X', '^', '_': // DCS / SOS / PM / APC terminated by ST
+			j := i + 2
+			for j < len(s) {
+				if s[j] == 0x1b && j+1 < len(s) && s[j+1] == '\\' {
+					j += 2
+					break
+				}
+				j++
+			}
+			i = j
+		default: // 2-byte ESC sequence
+			i += 2
+		}
+	}
+	return b.String()
+}
+
+// tuiSanitizeText strips terminal escape sequences and normalizes control
+// characters (turning newlines, carriage returns, and tabs into spaces and
+// dropping C0/C1 controls) so untrusted text cannot disrupt frame geometry or
+// emit terminal control actions.
+func tuiSanitizeText(s string) string {
+	if s == "" {
+		return ""
+	}
+	s = stripAllEscapes(s)
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch {
+		case r == '\n' || r == '\r' || r == '\t':
+			b.WriteByte(' ')
+		case r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f):
+			// drop C0/C1 control characters
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// isSGRSequence checks whether s[i:] starts with a valid ANSI SGR sequence
+// (\x1b[0-9;]*m) and returns the index immediately after 'm'.
+func tuiScanSGR(s string, i int) (int, bool) {
+	if i+2 >= len(s) || s[i] != 0x1b || s[i+1] != '[' {
+		return i, false
+	}
+	j := i + 2
+	for j < len(s) && ((s[j] >= '0' && s[j] <= '9') || s[j] == ';') {
+		j++
+	}
+	if j < len(s) && s[j] == 'm' {
+		return j + 1, true
+	}
+	return i, false
+}
+
+// tuiSkipEscape skips any CSI/OSC/ESC sequence starting at s[i] == 0x1b and
+// returns the next byte index.
+func tuiSkipEscape(s string, i int) int {
+	if i+1 >= len(s) {
+		return len(s)
+	}
+	switch s[i+1] {
+	case '[':
+		j := i + 2
+		for j < len(s) && (s[j] < 0x40 || s[j] > 0x7e) {
+			j++
+		}
+		if j < len(s) {
+			return j + 1
+		}
+		return len(s)
+	case ']':
+		j := i + 2
+		for j < len(s) {
+			if s[j] == 0x07 {
+				return j + 1
+			}
+			if s[j] == 0x1b && j+1 < len(s) && s[j+1] == '\\' {
+				return j + 2
+			}
+			j++
+		}
+		return len(s)
+	default:
+		return i + 2
+	}
+}
+
+func tuiVisibleWidth(s string) int {
+	n := 0
+	for i := 0; i < len(s); {
+		if s[i] == 0x1b {
+			i = tuiSkipEscape(s, i)
+			continue
+		}
+		r, sz := utf8.DecodeRuneInString(s[i:])
+		n += tuiRuneWidth(r)
+		i += sz
+	}
+	return n
+}
+
+func stripANSI(s string) string {
+	return stripAllEscapes(s)
+}
+
+// tuiFit clips or pads s (which may contain renderer-generated ANSI SGR codes)
+// to exact terminal cell width so lines never wrap or tear. Non-SGR escape
+// sequences and raw control characters are dropped/normalized defensively.
+func tuiFit(s string, width int) string {
+	if width <= 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(s) + 8)
+	vis := 0
+	hadANSI := false
+	for i := 0; i < len(s); {
+		if s[i] == 0x1b {
+			if next, ok := tuiScanSGR(s, i); ok {
+				b.WriteString(s[i:next])
+				hadANSI = true
+				i = next
+				continue
+			}
+			// Drop any non-SGR escape sequence (e.g. ESC[2J, OSC).
+			i = tuiSkipEscape(s, i)
+			continue
+		}
+		r, sz := utf8.DecodeRuneInString(s[i:])
+		if r == '\n' || r == '\r' || r == '\t' {
+			r = ' '
+		} else if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			i += sz
+			continue
+		}
+		rw := tuiRuneWidth(r)
+		if rw == 0 {
+			// Attach zero-width combining marks to preceding base cell if we have started.
+			if vis > 0 && vis <= width {
+				b.WriteRune(r)
+			}
+			i += sz
+			continue
+		}
+		if vis+rw > width {
+			break
+		}
+		b.WriteRune(r)
+		vis += rw
+		i += sz
+	}
+	if hadANSI {
+		b.WriteString("\x1b[0m")
+	}
+	if vis < width {
+		b.WriteString(strings.Repeat(" ", width-vis))
+	}
+	return b.String()
+}
+
+// tuiSelectRow marks a selected table row with a leading bold-accent triangle
+// (▸) and highlights its leading label while preserving all inner ANSI colors.
+func tuiSelectRow(line string, selected bool, pal tuiPalette) string {
+	if !selected || len(line) == 0 {
+		return line
+	}
+	rest := line
+	if rest[0] == ' ' {
+		rest = rest[1:]
+	}
+	if !pal.color {
+		return "▸" + rest
+	}
+	cut := len(rest)
+	if idx := strings.IndexByte(rest, 0x1b); idx >= 0 && idx < cut {
+		cut = idx
+	}
+	if idx := strings.Index(rest[:cut], "  "); idx > 0 {
+		cut = idx
+	}
+	if cut == 0 {
+		return pal.accent + "▸" + pal.reset + pal.bold + rest
+	}
+	return pal.accent + "▸" + rest[:cut] + pal.reset + rest[cut:]
+}
+
+func tuiBox(title, rightNote string, body []string, width int, pal tuiPalette) []string {
+	if width < 10 {
+		width = 10
+	}
+	inner := width - 2
+	maxTitle := max(4, inner-4)
+	tStr := truncateRunes(title, maxTitle)
+	bdr := pal.border
+	if bdr == "" {
+		bdr = pal.dim
+	}
+	tStyle := pal.title
+	if tStyle == "" {
+		tStyle = pal.bold + pal.cyan
+	}
+	var top strings.Builder
+	top.WriteString(bdr + "╭─" + pal.reset)
+	leftUsed := 2
+	if tStr != "" {
+		top.WriteString(" " + tStyle + tStr + pal.reset + " ")
+		leftUsed += tuiVisibleWidth(tStr) + 2
+	}
+	rightStr := ""
+	rightUsed := 0
+	if rightNote != "" {
+		maxRight := inner - leftUsed - 4
+		if maxRight >= 4 {
+			rn := truncateRunes(rightNote, maxRight)
+			if rn != "" {
+				rightStr = " " + pal.dim + rn + pal.reset + " "
+				rightUsed = tuiStringWidth(rn) + 2
+			}
+		}
+	}
+	dashes := max(0, inner-leftUsed-rightUsed)
+	top.WriteString(bdr + strings.Repeat("─", dashes) + pal.reset)
+	top.WriteString(rightStr)
+	top.WriteString(bdr + "─╮" + pal.reset)
+
+	lines := make([]string, 0, len(body)+2)
+	lines = append(lines, tuiFit(top.String(), width))
+	for _, row := range body {
+		lines = append(lines, bdr+"│"+pal.reset+tuiFit(row, inner)+bdr+"│"+pal.reset)
+	}
+	lines = append(lines, bdr+"╰"+strings.Repeat("─", inner)+"╯"+pal.reset)
+	return lines
+}
+
+func tuiSideBySide(left, right []string, leftW, rightW int) []string {
+	n := max(len(left), len(right))
+	out := make([]string, n)
+	for i := 0; i < n; i++ {
+		l := ""
+		if i < len(left) {
+			l = left[i]
+		}
+		r := ""
+		if i < len(right) {
+			r = right[i]
+		}
+		out[i] = tuiFit(l, leftW) + " " + tuiFit(r, rightW)
+	}
+	return out
+}
+
+func tuiStageBadge(stage string, pal tuiPalette) string {
+	s := cmp.Or(stage, "-")
+	if !pal.color {
+		return s
+	}
+	clr := pal.dim
+	switch strings.ToLower(s) {
+	case "merged":
+		clr = pal.magenta
+	case "queued":
+		clr = pal.cyan
+	case "ready", "passed":
+		clr = pal.green
+	case "certifying", "review":
+		clr = pal.yellow
+	case "conflict", "dropped", "fixing", "failed", "closed":
+		clr = pal.red
+	case "waiting-capacity", "waiting", "blocked":
+		clr = pal.yellow
+	}
+	return clr + s + pal.reset
+}
+
+func tuiAgeFromString(ts string, now time.Time) string {
+	if ts == "" {
+		return "-"
+	}
+	t, naive, ok := ParseISO(ts)
+	if !ok {
+		return ts
+	}
+	if naive {
+		t = time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), 0, now.Location())
+	}
+	sec := int64(math.Max(0, now.Sub(t).Seconds()))
+	return tuiFormatAge(sec)
+}
+
+func tuiFormatAge(sec int64) string {
+	if sec < 0 {
+		sec = 0
+	}
+	if sec < 60 {
+		return fmt.Sprintf("%ds", sec)
+	}
+	if sec < 3600 {
+		return fmt.Sprintf("%dm", sec/60)
+	}
+	if sec < 86400 {
+		h := sec / 3600
+		mins := (sec % 3600) / 60
+		if mins == 0 {
+			return fmt.Sprintf("%dh", h)
+		}
+		return fmt.Sprintf("%dh%dm", h, mins)
+	}
+	d := sec / 86400
+	h := (sec % 86400) / 3600
+	if h == 0 {
+		return fmt.Sprintf("%dd", d)
+	}
+	return fmt.Sprintf("%dd%dh", d, h)
+}
+
+func tuiWrapText(s string, width int, maxLines int) []string {
+	if width < 8 {
+		width = 8
+	}
+	if s == "" {
+		return []string{"-"}
+	}
+	var out []string
+	words := strings.Fields(s)
+	if len(words) == 0 {
+		return []string{"-"}
+	}
+	cur := ""
+	for _, w := range words {
+		if tuiStringWidth(w) > width {
+			if cur != "" {
+				out = append(out, cur)
+				cur = ""
+			}
+			for tuiStringWidth(w) > width {
+				var chunk strings.Builder
+				cw := 0
+				consumed := 0
+				for i, r := range w {
+					rw := tuiRuneWidth(r)
+					if cw+rw > width && cw > 0 {
+						break
+					}
+					chunk.WriteRune(r)
+					cw += rw
+					consumed = i + utf8.RuneLen(r)
+				}
+				if consumed == 0 {
+					break
+				}
+				out = append(out, chunk.String())
+				w = w[consumed:]
+			}
+			cur = w
+			continue
+		}
+		if cur == "" {
+			cur = w
+		} else if tuiStringWidth(cur)+1+tuiStringWidth(w) <= width {
+			cur += " " + w
+		} else {
+			out = append(out, cur)
+			cur = w
+		}
+		if maxLines > 0 && len(out) >= maxLines {
+			out[maxLines-1] = truncateRunes(out[maxLines-1], width)
+			return out[:maxLines]
+		}
+	}
+	if cur != "" {
+		out = append(out, cur)
+	}
+	if maxLines > 0 && len(out) > maxLines {
+		out = out[:maxLines]
+		out[maxLines-1] = truncateRunes(out[maxLines-1], width)
+	}
+	return out
+}
+
+// ---------------------------------------------------------------- frame rendering
+
+func (m *tuiModel) renderDevBar(width int, pal tuiPalette) string {
+	const badge = "DEV"
+	if width <= 6 {
+		text := truncateRunes(" "+badge, width)
+		pad := max(0, width-tuiStringWidth(text))
+		return pal.devBarBold + text + strings.Repeat(" ", pad) + pal.reset
+	}
+	avail := width - (1 + len(badge) + 2)
+	rawInfo := tuiSanitizeText(m.devBar)
+	if m.privacy > 0 {
+		rawInfo = "development build"
+	}
+	info := truncateRunes(rawInfo, avail)
+	used := 1 + len(badge) + 2 + tuiStringWidth(info)
+	pad := max(0, width-used)
+	return pal.devBar + " " + pal.devBarBold + badge + pal.reset + pal.devBar + "  " + info + strings.Repeat(" ", pad) + pal.reset
+}
+
+func (m *tuiModel) renderHeader(width int, pal tuiPalette) string {
+	var left strings.Builder
+	col := 1 // 1-based terminal column
+	writeSeg := func(vis, styled string) {
+		left.WriteString(styled)
+		col += tuiStringWidth(vis)
+	}
+
+	switch {
+	case width < 52:
+		// Mobile header: `1 2 3 4 5` with active tab expanded (`2:PR`)
+		writeSeg(" ", " ")
+		for i := tuiTab(0); i < tuiTabCount; i++ {
+			startCol := col
+			if i == m.tab {
+				vis := fmt.Sprintf(" %d:%s ", i+1, tuiTabShort[i])
+				writeSeg(vis, pal.sel+vis+pal.reset)
+				m.layout.tabZones[i] = tuiColSpan{start: startCol, end: col - 1}
+				writeSeg(" ", " ")
+			} else {
+				vis := fmt.Sprintf("%d", i+1)
+				writeSeg(vis, pal.dim+vis+pal.reset)
+				m.layout.tabZones[i] = tuiColSpan{start: startCol, end: col - 1}
+				writeSeg(" ", " ")
+			}
+		}
+	case width < 96:
+		// Medium header: `pc  1:Ov 2:PR 3:Is 4:Ho 5:Ev`
+		writeSeg("pc  ", pal.bold+pal.cyan+"pc"+pal.reset+"  ")
+		for i := tuiTab(0); i < tuiTabCount; i++ {
+			lbl := fmt.Sprintf("%d:%s", i+1, tuiTabShort[i])
+			startCol := col
+			if i == m.tab {
+				vis := " " + lbl + " "
+				writeSeg(vis, pal.sel+vis+pal.reset)
+				m.layout.tabZones[i] = tuiColSpan{start: startCol, end: col - 1}
+				writeSeg(" ", " ")
+			} else {
+				writeSeg(lbl, pal.dim+lbl+pal.reset)
+				m.layout.tabZones[i] = tuiColSpan{start: startCol, end: col - 1}
+				writeSeg(" ", " ")
+			}
+		}
+	default:
+		// Wide header: `pr-coord@<project>   1:Overview  2:PRs  3:Issues  4:Hosts  5:Events`
+		writeSeg("pr-coord", pal.bold+pal.cyan+"pr-coord"+pal.reset)
+		if m.snap.projectName != "" {
+			projBudget := max(10, width-92)
+			pvis := "@" + truncateRunes(m.snap.projectName, projBudget)
+			writeSeg(pvis, pal.dim+pvis+pal.reset)
+		}
+		writeSeg("   ", "   ")
+		for i := tuiTab(0); i < tuiTabCount; i++ {
+			vis := fmt.Sprintf(" %d:%s ", i+1, tuiTabNames[i])
+			startCol := col
+			if i == m.tab {
+				writeSeg(vis, pal.sel+vis+pal.reset)
+			} else {
+				writeSeg(vis, pal.dim+vis+pal.reset)
+			}
+			m.layout.tabZones[i] = tuiColSpan{start: startCol, end: col - 1}
+			writeSeg(" ", " ")
+		}
+	}
+
+	var rightParts []string
+	rightColor := pal.dim
+	if m.snap.holdActive {
+		rightParts = append(rightParts, "HOLD")
+		rightColor = pal.red
+	}
+	if m.privacy > 0 {
+		rightParts = append(rightParts, "PRIV:"+tuiPrivacyLabel(m.privacy))
+		if !m.snap.holdActive {
+			rightColor = pal.yellow
+		}
+	}
+	if m.offline {
+		rightParts = append(rightParts, "OFFLINE")
+	}
+	if m.refreshingGH {
+		rightParts = append(rightParts, "sync")
+	} else if !m.snap.now.IsZero() && width >= 68 {
+		rightParts = append(rightParts, m.snap.now.Format("15:04:05"))
+	}
+	if len(rightParts) == 0 {
+		return tuiFit(left.String(), width)
+	}
+	right := rightColor + strings.Join(rightParts, "│") + pal.reset
+	lStr := left.String()
+	gap := width - tuiVisibleWidth(lStr) - tuiVisibleWidth(right)
+	if gap < 1 {
+		return tuiFit(lStr, width)
+	}
+	return lStr + strings.Repeat(" ", gap) + right
+}
+
+func (m *tuiModel) alertStripText() (string, string) {
+	if m.snap.noConfig {
+		return "No project config found — create ~/.config/pr-coordinator/<name>.toml or pass --data-dir", "warn"
+	}
+	if m.snap.formatBanner != "" {
+		return m.snap.formatBanner, "warn"
+	}
+	if m.snap.loadErr != "" {
+		return "Partial data error: " + m.snap.loadErr, "warn"
+	}
+	var parts []string
+	sev := "warn"
+	if m.snap.holdActive {
+		parts = append(parts, "HOLD active (locks/hold)")
+		sev = "crit"
+	}
+	if m.snap.openOwnerAsks > 0 {
+		parts = append(parts, fmt.Sprintf("%d unanswered owner ask(s)", m.snap.openOwnerAsks))
+	}
+	if m.snap.supHeartbeatStale {
+		parts = append(parts, fmt.Sprintf("supervisor heartbeat stale (%dm)", m.snap.supHeartbeatAgeMin))
+	}
+	if len(parts) == 0 {
+		return "", ""
+	}
+	return strings.Join(parts, " · "), sev
+}
+
+func (m *tuiModel) renderFooter(width int, scrollHint string, pal tuiPalette) string {
+	privHint := " p:priv"
+	if m.privacy > 0 {
+		privHint = " p:" + tuiPrivacyLabel(m.privacy)
+	}
+	projHint := ""
+	if len(m.projects) > 1 {
+		projHint = " P:proj"
+	}
+
+	var keys string
+	switch {
+	case m.showHelp:
+		keys = "Esc/?:close  j/k:scroll  q:quit"
+	case m.prViewOpen:
+		if width < 72 {
+			keys = "Esc [/]:log f:flw j/k r p q"
+		} else {
+			keys = "Esc:back  [/]/Tab:logs  f:follow  j/k/PgDn:scroll  r:reload" + privHint + "  q:quit"
+		}
+	case width < 76:
+		pShort := " p"
+		if m.privacy > 0 {
+			pShort = fmt.Sprintf(" p%d", m.privacy)
+		}
+		switch m.tab {
+		case tuiTabOverview:
+			keys = "1-5 j/k" + pShort + " r R ? q"
+		case tuiTabPRs:
+			keys = "↵:log Spc f:" + m.prFilter() + " s" + pShort + " ? q"
+		case tuiTabIssues:
+			keys = "↵:info f:" + m.issueFilter() + " R" + pShort + " ? q"
+		case tuiTabHosts:
+			keys = "↵:info j/k r" + pShort + " ? q"
+		case tuiTabEvents:
+			keys = "↵:info f:" + m.eventFilter() + " r" + pShort + " ? q"
+		}
+	default:
+		switch m.tab {
+		case tuiTabOverview:
+			keys = "1-5/Tab:views  j/k:scroll" + projHint + privHint + "  r:reload  R:gh-issues  ?:help  q:quit"
+		case tuiTabPRs:
+			keys = "Enter:PR+log  Space:preview  f:" + m.prFilter() + "  s:" + m.prSort() + projHint + privHint + "  r:reload  ?:help  q:quit"
+		case tuiTabIssues:
+			keys = "Enter:details  f:" + m.issueFilter() + "  R:fetch-gh" + projHint + privHint + "  r:reload  ?:help  q:quit"
+		case tuiTabHosts:
+			keys = "Enter/Space:details  j/k:select" + projHint + privHint + "  r:reload  ?:help  q:quit"
+		case tuiTabEvents:
+			keys = "Enter:details  f:" + m.eventFilter() + "  j/k:select" + projHint + privHint + "  r:reload  ?:help  q:quit"
+		}
+	}
+
+	left := pal.dim + keys + pal.reset
+	var rightPieces []string
+	if scrollHint != "" {
+		rightPieces = append(rightPieces, pal.cyan+scrollHint+pal.reset)
+	}
+	if m.notice != "" {
+		rightPieces = append(rightPieces, pal.yellow+tuiSanitizeText(m.notice)+pal.reset)
+	}
+	if len(rightPieces) == 0 {
+		return left
+	}
+	right := strings.Join(rightPieces, "  ")
+	gap := width - tuiVisibleWidth(left) - tuiVisibleWidth(right)
+	if gap >= 2 {
+		return left + strings.Repeat(" ", gap) + right
+	}
+	if scrollHint != "" && m.notice == "" {
+		return tuiFit(left, max(8, width-tuiVisibleWidth(right)-1)) + " " + right
+	}
+	return right
+}
+
+func (m *tuiModel) renderFrame(width, height int, useColor bool) string {
+	if width < 32 {
+		width = 32
+	}
+	if height < 10 {
+		height = 10
+	}
+	m.layout = tuiLayout{lastWidth: width, lastHeight: height, listTab: -1}
+
+	var redactor *tuiPrivacyRedactor
+	if m.privacy > 0 {
+		origSnap := m.snap
+		origNotice := m.notice
+		redactedSnap, r := tuiRedactSnapshot(m.snap, m.privacy)
+		m.snap = redactedSnap
+		if m.notice != "" {
+			m.notice = r.scrubText(m.notice)
+		}
+		redactor = r
+		defer func() {
+			m.snap = origSnap
+			m.notice = origNotice
+		}()
+	}
+
+	pal := makeTuiPalette(useColor)
+	var lines []string
+
+	// Full-screen PR & Certification Detail + Log Tail View (Help takes precedence).
+	if m.prViewOpen && !m.showHelp {
+		viewH := height - 1 // footer
+		if m.devBar != "" && height >= 6 {
+			lines = append(lines, m.renderDevBar(width, pal))
+			viewH--
+		}
+		pr, ok := m.findPR(m.prViewNum)
+		if !ok {
+			pr = tuiPRRow{Number: m.prViewNum, Title: "(PR no longer in state)"}
+		}
+		var tailCopy *tuiLogTail
+		if m.prViewTail != nil {
+			tc := *m.prViewTail
+			if redactor != nil {
+				tc = redactor.redactLogTail(tc)
+			}
+			tailCopy = &tc
+		}
+		logsView := m.prViewLogs
+		if redactor != nil && len(logsView) > 0 {
+			lv := make([]tuiLogFile, len(logsView))
+			for i, lf := range logsView {
+				if m.privacy >= 2 {
+					lf.Name = redactor.alias("log", lf.Name) + ".log"
+				} else {
+					lf.Name = redactor.scrubText(lf.Name)
+				}
+				lf.Path = "~/" + redactor.alias("path", lf.Path)
+				lv[i] = lf
+			}
+			logsView = lv
+		}
+		vLines := RenderFullScreenPRView(pr, m.snap.dataDir, logsView, m.prViewLogIdx, tailCopy, m.prViewFollow, &m.prViewScroll, width, max(8, viewH), pal)
+		lines = append(lines, vLines...)
+		lines = append(lines, m.renderFooter(width, "", pal))
+		return m.finalizeLines(lines, width, height)
+	}
+
+	// Sticky top chrome: optional DEV bar + header + divider + optional alert strip.
+	bodyH := height - 3 // header (2) + footer (1)
+	if m.devBar != "" && height >= 6 {
+		lines = append(lines, m.renderDevBar(width, pal))
+		bodyH--
+	}
+
+	m.layout.tabRow = len(lines) + 1
+	lines = append(lines, m.renderHeader(width, pal))
+	divClr := pal.border
+	if divClr == "" {
+		divClr = pal.dim
+	}
+	lines = append(lines, divClr+strings.Repeat("─", width)+pal.reset)
+
+	if alertText, alertSev := m.alertStripText(); alertText != "" && bodyH >= 8 {
+		aClr := pal.yellow
+		if alertSev == "crit" {
+			aClr = pal.red + pal.bold
+		}
+		lines = append(lines, " "+aClr+"! "+truncateRunes(alertText, max(12, width-4))+pal.reset)
+		bodyH--
+	}
+
+	bodyStartRow := len(lines) + 1
+	m.layout.bodyTopRow = bodyStartRow
+	m.layout.bodyBotRow = bodyStartRow + bodyH - 1
+
+	var body []string
+	var scrollHint string
+	if m.showHelp {
+		body, scrollHint = m.renderHelp(width, bodyH, pal)
+	} else {
+		switch m.tab {
+		case tuiTabOverview:
+			body, scrollHint = m.renderOverview(width, bodyH, pal)
+		case tuiTabPRs:
+			body, scrollHint = m.renderPRsTab(width, bodyH, bodyStartRow, pal)
+		case tuiTabIssues:
+			body, scrollHint = m.renderIssuesTab(width, bodyH, bodyStartRow, pal)
+		case tuiTabHosts:
+			body, scrollHint = m.renderHostsTab(width, bodyH, bodyStartRow, pal)
+		case tuiTabEvents:
+			body, scrollHint = m.renderEventsTab(width, bodyH, bodyStartRow, pal)
+		}
+	}
+
+	if len(body) > bodyH {
+		body = body[:bodyH]
+	}
+	for len(body) < bodyH {
+		body = append(body, "")
+	}
+	lines = append(lines, body...)
+	lines = append(lines, m.renderFooter(width, scrollHint, pal))
+
+	return m.finalizeLines(lines, width, height)
+}
+
+func (m *tuiModel) finalizeLines(lines []string, width, height int) string {
+	if len(lines) > height {
+		lines = lines[:height]
+	}
+	for len(lines) < height {
+		lines = append(lines, "")
+	}
+	var sb strings.Builder
+	sb.Grow(width * height)
+	for i, l := range lines {
+		if m.privacy >= 2 {
+			l = tuiMaskMoneyLine(l)
+		}
+		sb.WriteString(tuiFit(l, width))
+		if i < len(lines)-1 {
+			sb.WriteByte('\n')
+		}
+	}
+	return sb.String()
+}
+
+func tuiSliceScrollable(all []string, scroll *int, bodyH int) ([]string, string) {
+	if len(all) <= bodyH {
+		*scroll = 0
+		return all, ""
+	}
+	maxSc := max(0, len(all)-bodyH)
+	if *scroll < 0 {
+		*scroll = 0
+	} else if *scroll > maxSc {
+		*scroll = maxSc
+	}
+	end := min(len(all), *scroll+bodyH)
+	hint := fmt.Sprintf("↕ %d-%d/%d", *scroll+1, end, len(all))
+	return all[*scroll:end], hint
+}
+
+// ---------------------------------------------------------------- Tab 1: Overview
+
+func (m *tuiModel) renderOverview(width, bodyH int, pal tuiPalette) ([]string, string) {
+	var all []string
+	compact := width < 68
+
+	// ---- Project Status Strip ----
+	var strip []string
+	modeStr := pal.green + "ACTIVE" + pal.reset
+	if m.snap.holdActive {
+		modeStr = pal.red + pal.bold + "HOLD" + pal.reset
+	} else if m.snap.yieldActive {
+		modeStr = pal.yellow + "YIELD" + pal.reset
+	}
+	if len(m.snap.laneHolders) > 0 {
+		hs := make([]string, len(m.snap.laneHolders))
+		for i, n := range m.snap.laneHolders {
+			hs[i] = fmt.Sprintf("#%d", n)
+		}
+		modeStr += " " + pal.magenta + "lane:" + strings.Join(hs, ",") + pal.reset
+	}
+	repoLabel := cmp.Or(m.snap.repo, "(unconfigured)")
+	if m.snap.baseBranch != "" && !compact {
+		repoLabel += " [" + m.snap.baseBranch + "]"
+	}
+	updAge := tuiAgeFromString(m.snap.state.Updated, m.snap.now)
+	hbStr := pal.dim + "hb:never" + pal.reset
+	if m.snap.supHeartbeatAgeMin >= 0 {
+		hbClr := pal.green
+		if m.snap.supHeartbeatStale {
+			hbClr = pal.red
+		}
+		hbStr = hbClr + fmt.Sprintf("hb:%dm", m.snap.supHeartbeatAgeMin) + pal.reset
+	}
+
+	if compact {
+		strip = append(strip, fmt.Sprintf(" %s%s%s  %s  %s", pal.bold, truncateRunes(repoLabel, max(12, width-20)), pal.reset, modeStr, hbStr))
+	} else {
+		strip = append(strip, fmt.Sprintf(" %s%s%s  %sMode:%s %s  %sUpdated:%s %s  %s",
+			pal.bold, repoLabel, pal.reset, pal.dim, pal.reset, modeStr, pal.dim, pal.reset, updAge, hbStr))
+	}
+	if hl := strings.TrimSpace(m.snap.state.Headline); hl != "" {
+		strip = append(strip, " "+pal.dim+"Headline:"+pal.reset+" "+truncateRunes(hl, max(12, width-15)))
+	}
+	if m.snap.azure.Status != "" && m.snap.azure.Status != "disabled" {
+		if m.snap.azure.Status == "estimated" && m.snap.azure.RemainingUSD != nil {
+			rem := *m.snap.azure.RemainingUSD
+			tot := max(1.0, m.snap.azureCreditUSD)
+			frac := rem / tot
+			barW := min(16, max(6, width-56))
+			meter := tuiGradMeter(frac, barW, tuiGradQuotaRem, pal.color)
+			strip = append(strip, fmt.Sprintf(" %sAzure:%s %s $%.2f left · %dd to reset (%.1f×)",
+				pal.dim, pal.reset, meter, rem, m.snap.azure.DaysToReset, m.snap.azure.UseItScore))
+		} else {
+			strip = append(strip, fmt.Sprintf(" %sAzure:%s %s", pal.dim, pal.reset, m.snap.azure.Status))
+		}
+	}
+	all = append(all, tuiBox("Project Status", m.snap.projectName, strip, width, pal)...)
+
+	// ---- Left Column: PR Pipeline & Pending Asks ----
+	buildLeft := func(colW int) []string {
+		innerW := colW - 4
+		counts := map[string]int{}
+		for _, p := range m.snap.prs {
+			counts[p.Bucket]++
+		}
+		openCount := len(m.snap.prs) - counts["done"]
+		var pipeLines []string
+		buckets := []struct {
+			key   string
+			label string
+			clr   string
+		}{
+			{"queue", "In Queue", pal.cyan},
+			{"ready", "Ready", pal.green},
+			{"conflict", "Conflict", pal.red},
+			{"waiting-capacity", "Waiting-Cap", pal.yellow},
+			{"draft", "Draft", pal.dim},
+			{"unknown", "Other", pal.dim},
+			{"done", "Merged/Cls", pal.magenta},
+		}
+		totForBar := max(1, len(m.snap.prs))
+		barW := min(18, max(6, innerW-24))
+		if len(m.snap.prs) == 0 {
+			pipeLines = append(pipeLines, " "+pal.dim+"No tracked PRs in state.json or triage.jsonl."+pal.reset)
+		} else {
+			for _, b := range buckets {
+				c := counts[b.key]
+				if c == 0 && (b.key == "unknown" || b.key == "waiting-capacity") {
+					continue
+				}
+				filled := int(math.Round(float64(c) / float64(totForBar) * float64(barW)))
+				if c > 0 && filled == 0 {
+					filled = 1
+				}
+				var bar string
+				if pal.color {
+					bar = b.clr + strings.Repeat("█", filled) + tuiColorTrack.FG() + strings.Repeat("░", barW-filled) + pal.reset
+				} else {
+					bar = strings.Repeat("█", filled) + strings.Repeat("░", barW-filled)
+				}
+				pipeLines = append(pipeLines, fmt.Sprintf(" %-11s %s %3d", b.label, bar, c))
+			}
+		}
+
+		// Urgent PR highlights (queued, failing CI, conflicted, >=4 rounds, priority).
+		var urgent []string
+		for _, p := range m.snap.prs {
+			if p.Bucket == "done" {
+				continue
+			}
+			var reasons []string
+			if p.Priority {
+				reasons = append(reasons, pal.yellow+"PRIO"+pal.reset)
+			}
+			if p.Bucket == "queue" {
+				reasons = append(reasons, pal.cyan+"QUEUE"+pal.reset)
+			}
+			if len(p.Failing) > 0 {
+				reasons = append(reasons, fmt.Sprintf("%sCI:%d✗%s", pal.red, len(p.Failing), pal.reset))
+			}
+			if p.Bucket == "conflict" || len(p.Conflicts) > 0 {
+				reasons = append(reasons, pal.red+"CONFLICT"+pal.reset)
+			}
+			if p.ReviewRounds >= 4 {
+				reasons = append(reasons, fmt.Sprintf("%s%d-RND%s", pal.yellow, p.ReviewRounds, pal.reset))
+			}
+			if len(reasons) == 0 {
+				continue
+			}
+			titleW := max(10, innerW-22)
+			urgent = append(urgent, fmt.Sprintf(" %s#%-4d%s %s %s",
+				pal.bold, p.Number, pal.reset, strings.Join(reasons, " "), truncateRunes(p.Title, titleW)))
+			if len(urgent) >= 5 {
+				break
+			}
+		}
+		if len(urgent) > 0 {
+			pipeLines = append(pipeLines, " "+tuiSectionRule("Urgent PRs", fmt.Sprintf("%d flagged", len(urgent)), max(12, innerW-1), pal.color))
+			pipeLines = append(pipeLines, urgent...)
+		}
+		leftOut := tuiBox("PR Pipeline", fmt.Sprintf("%d open / %d total", openCount, len(m.snap.prs)), pipeLines, colW, pal)
+
+		// Pending Owner Asks & Agent Questions.
+		var askLines []string
+		for _, q := range m.snap.questions {
+			if q.Answer != "" {
+				continue
+			}
+			age := tuiAgeFromString(q.Asked, m.snap.now)
+			prRef := ""
+			if q.PR != "" {
+				prRef = " " + pal.cyan + q.PR + pal.reset
+			}
+			askLines = append(askLines, fmt.Sprintf(" %sQ%s%s %s%s%s%s %s",
+				pal.yellow+pal.bold, q.ID.String(), pal.reset, pal.dim, age, pal.reset, prRef,
+				truncateRunes(q.Question, max(12, innerW-18))))
+			if q.Blocks != "" || q.Default != "" {
+				sub := ""
+				if q.Blocks != "" {
+					sub += "blocks:" + q.Blocks
+				}
+				if q.Default != "" {
+					if sub != "" {
+						sub += " · "
+					}
+					sub += "default:" + q.Default
+				}
+				askLines = append(askLines, "   "+pal.dim+truncateRunes(sub, max(12, innerW-4))+pal.reset)
+			}
+		}
+		for _, q := range m.snap.agentQuestions {
+			if q.Answer != "" {
+				continue
+			}
+			age := tuiAgeFromString(q.Asked, m.snap.now)
+			askLines = append(askLines, fmt.Sprintf(" %s[%s]%s %s%s%s %s",
+				pal.cyan, truncateRunes(cmp.Or(q.Agent, "agent"), 10), pal.reset,
+				pal.dim, age, pal.reset, truncateRunes(q.Question, max(12, innerW-20))))
+		}
+		if len(askLines) == 0 {
+			askLines = append(askLines, " "+pal.green+"✓"+pal.reset+" "+pal.dim+"No unanswered owner or agent questions."+pal.reset)
+		}
+		askRight := fmt.Sprintf("%d owner · %d agent", m.snap.openOwnerAsks, m.snap.openAgentAsks)
+		leftOut = append(leftOut, tuiBox("Pending Asks", askRight, askLines, colW, pal)...)
+		return leftOut
+	}
+
+	// ---- Right Column: Fleet Hosts & Hosted Runners ----
+	buildRight := func(colW int) []string {
+		innerW := colW - 4
+		var hostLines []string
+		busyCnt, idleCnt, offCnt := 0, 0, 0
+		for _, h := range m.snap.hosts {
+			icon := pal.dim + "?" + pal.reset
+			switch h.Status {
+			case "busy":
+				icon = pal.green + "●" + pal.reset
+				busyCnt++
+			case "idle":
+				icon = pal.yellow + "○" + pal.reset
+				idleCnt++
+			case "offline":
+				icon = pal.red + "✕" + pal.reset
+				offCnt++
+			}
+			nameW := min(14, max(8, innerW/4))
+			if h.Cores > 0 && innerW >= 40 {
+				frac := h.BusyCores / float64(h.Cores)
+				bar := tuiGradMeter(frac, 8, tuiGradCPU, pal.color)
+				info := h.Task
+				if info == "" {
+					info = h.Status
+				}
+				infoClr := pal.dim
+				if h.IdleWarn {
+					infoClr = pal.yellow
+				}
+				hostLines = append(hostLines, fmt.Sprintf(" %s %-*s %s %s%s%s",
+					icon, nameW, truncateRunes(h.Display, nameW), bar, infoClr,
+					truncateRunes(info, max(8, innerW-nameW-14)), pal.reset))
+			} else {
+				info := cmp.Or(h.Task, h.Platform, h.Status)
+				hostLines = append(hostLines, fmt.Sprintf(" %s %-*s %s%s%s",
+					icon, nameW, truncateRunes(h.Display, nameW), pal.dim,
+					truncateRunes(info, max(8, innerW-nameW-5)), pal.reset))
+			}
+		}
+		if len(hostLines) == 0 {
+			hostLines = append(hostLines, " "+pal.dim+"No hosts configured or probed yet."+pal.reset)
+		}
+
+		// Active workers, certs, runs.
+		var actLines []string
+		for _, a := range m.snap.state.Agents {
+			if a.Status == "working" || a.Status == "waiting" {
+				actLines = append(actLines, fmt.Sprintf(" %sagent%s %-10s %s %s",
+					pal.cyan, pal.reset, truncateRunes(a.Name, 10), a.Status,
+					truncateRunes(cmp.Or(a.PR+" "+a.Task, a.Machine), max(8, innerW-26))))
+			}
+		}
+		for _, c := range m.snap.state.Certs {
+			if c.Status == "running" || c.Status == "queued" {
+				actLines = append(actLines, fmt.Sprintf(" %scert%s  #%-4d %-10s %s on %s",
+					pal.magenta, pal.reset, c.PR, truncateRunes(c.Target, 10), c.Status, c.Host))
+			}
+		}
+		for _, r := range m.snap.state.Runs {
+			if r.Status == "running" {
+				actLines = append(actLines, fmt.Sprintf(" %srun%s   %-10s on %s",
+					pal.yellow, pal.reset, truncateRunes(cmp.Or(r.Label, r.ID), 10), r.Host))
+			}
+		}
+		if len(actLines) > 0 {
+			hostLines = append(hostLines, " "+tuiSectionRule("Active Work", fmt.Sprintf("%d active", len(actLines)), max(12, innerW-1), pal.color))
+			hostLines = append(hostLines, actLines[:min(5, len(actLines))]...)
+		}
+		hostRight := fmt.Sprintf("%d● %d○ %d✕", busyCnt, idleCnt, offCnt)
+		rightOut := tuiBox("Fleet Hosts", hostRight, hostLines, colW, pal)
+
+		// Hosted Runners Braille area graph (or fallback to recent state.Log).
+		var runLines []string
+		hist := m.snap.state.RunnerHistory
+		if len(hist) > 0 {
+			graphW := max(12, innerW-2)
+			graphH := 4
+			runningSeries := make([]float64, len(hist))
+			totalSeries := make([]float64, len(hist))
+			maxVal := m.snap.runnerLimit
+			for i, pt := range hist {
+				runningSeries[i] = pt.Running
+				totalSeries[i] = pt.Running + pt.Waiting
+				if totalSeries[i] > maxVal {
+					maxVal = totalSeries[i]
+				}
+			}
+			top := tuiNiceTop(max(1.0, maxVal))
+			last := hist[len(hist)-1]
+			limStr := ""
+			if m.snap.runnerLimit > 0 {
+				limStr = fmt.Sprintf(" / lim %.0f", m.snap.runnerLimit)
+			}
+			runLines = append(runLines, fmt.Sprintf(" %sRun:%s %.0f  %sWait:%s %.0f%s  %s(top %.0f)%s",
+				pal.green, pal.reset, last.Running, pal.yellow, pal.reset, last.Waiting, limStr, pal.dim, top, pal.reset))
+			for _, gl := range RenderBrailleGraph(totalSeries, top, graphW, graphH, tuiGradCPU, pal.color) {
+				runLines = append(runLines, " "+gl)
+			}
+			axis := fmt.Sprintf(" %s%s → %s (%d pts)%s", pal.dim, hist[0].At, last.At, len(hist), pal.reset)
+			runLines = append(runLines, axis)
+			rightOut = append(rightOut, tuiBox("Hosted Runners", fmt.Sprintf("%.0f run · %.0f wait", last.Running, last.Waiting), runLines, colW, pal)...)
+		} else {
+			// Fallback to recent coordinator log activity.
+			lg := m.snap.state.Log
+			if len(lg) == 0 {
+				runLines = append(runLines, " "+pal.dim+"No runner history or coordinator log yet."+pal.reset)
+			} else {
+				start := max(0, len(lg)-5)
+				for i := len(lg) - 1; i >= start; i-- {
+					e := lg[i]
+					runLines = append(runLines, fmt.Sprintf(" %s%s%s %s",
+						pal.dim, truncateRunes(e.At, 16), pal.reset, truncateRunes(e.Text, max(8, innerW-19))))
+				}
+			}
+			rightOut = append(rightOut, tuiBox("Recent Activity", fmt.Sprintf("%d log", len(lg)), runLines, colW, pal)...)
+		}
+		return rightOut
+	}
+
+	if width >= 100 {
+		leftW := (width - 1) / 2
+		rightW := width - 1 - leftW
+		all = append(all, tuiSideBySide(buildLeft(leftW), buildRight(rightW), leftW, rightW)...)
+	} else {
+		all = append(all, buildLeft(width)...)
+		all = append(all, buildRight(width)...)
+	}
+
+	return tuiSliceScrollable(all, &m.scroll[tuiTabOverview], bodyH)
+}
+
+// ---------------------------------------------------------------- Tab 2: PRs
+
+func (m *tuiModel) renderPRsTab(width, bodyH, bodyStartRow int, pal tuiPalette) ([]string, string) {
+	prs := m.filteredPRs()
+	innerW := width - 4
+
+	drawerH := 0
+	if m.detailOpen[tuiTabPRs] && len(prs) > 0 && bodyH >= 12 {
+		drawerH = min(8, max(5, bodyH/3))
+	}
+	listBoxH := max(5, bodyH-drawerH)
+
+	var body []string
+	var scrollHint string
+	if len(prs) == 0 {
+		body = append(body, fmt.Sprintf(" %sNo PRs match filter %q (press f to cycle filters).%s", pal.dim, m.prFilter(), pal.reset))
+	} else {
+		visRows := max(1, listBoxH-3) // box top + header + box bottom
+		m.clampScroll(tuiTabPRs, len(prs), visRows)
+		start := m.scroll[tuiTabPRs]
+		end := min(len(prs), start+visRows)
+		m.layout.setList(tuiTabPRs, bodyStartRow+2, start, end-start)
+		if len(prs) > visRows {
+			scrollHint = fmt.Sprintf("↕ %d-%d/%d", start+1, end, len(prs))
+		}
+
+		switch {
+		case width >= 108:
+			// Wide: PR, Title, Stage, Stack/Queue, CI/Checks, Review, Cert, Host, Note
+			titleW := max(16, min(32, innerW-74))
+			noteW := max(8, innerW-titleW-68)
+			body = append(body, fmt.Sprintf(" %s%-6s %-*s %-10s %-11s %-8s %-10s %-8s %-9s %s%s",
+				pal.bold, "PR", titleW, "TITLE", "STAGE", "STACK/Q", "CI", "REVIEW", "CERT", "HOST", "NOTE", pal.reset))
+			for i := start; i < end; i++ {
+				p := prs[i]
+				sq := tuiPRStackQueueCell(p)
+				ci := tuiPRCICell(p, pal)
+				rev := tuiPRReviewCell(p, pal)
+				cert := tuiPRCertCell(p, pal)
+				stage := tuiStageBadge(truncateRunes(cmp.Or(p.Stage, p.Bucket), 10), pal)
+				line := fmt.Sprintf(" #%-5d %-*s %s %-11s %s %s %s %-9s %s",
+					p.Number,
+					titleW, truncateRunes(p.Title, titleW),
+					tuiFit(stage, 10),
+					truncateRunes(sq, 11),
+					tuiFit(ci, 8),
+					tuiFit(rev, 10),
+					tuiFit(cert, 8),
+					truncateRunes(cmp.Or(p.Machine, "-"), 9),
+					truncateRunes(p.Note, noteW))
+				body = append(body, tuiSelectRow(line, i == m.cursor[tuiTabPRs], pal))
+			}
+		case width >= 68:
+			// Medium: PR, Title, Stage, CI, Cert, Host
+			titleW := max(14, innerW-44)
+			body = append(body, fmt.Sprintf(" %s%-6s %-*s %-10s %-8s %-8s %-9s%s",
+				pal.bold, "PR", titleW, "TITLE", "STAGE", "CI", "CERT", "HOST", pal.reset))
+			for i := start; i < end; i++ {
+				p := prs[i]
+				stage := tuiStageBadge(truncateRunes(cmp.Or(p.Stage, p.Bucket), 10), pal)
+				ci := tuiPRCICell(p, pal)
+				cert := tuiPRCertCell(p, pal)
+				line := fmt.Sprintf(" #%-5d %-*s %s %s %s %-9s",
+					p.Number,
+					titleW, truncateRunes(p.Title, titleW),
+					tuiFit(stage, 10),
+					tuiFit(ci, 8),
+					tuiFit(cert, 8),
+					truncateRunes(cmp.Or(p.Machine, "-"), 9))
+				body = append(body, tuiSelectRow(line, i == m.cursor[tuiTabPRs], pal))
+			}
+		default:
+			// Mobile: PR, Stage, CI, Title
+			titleW := max(8, innerW-24)
+			body = append(body, fmt.Sprintf(" %s%-5s %-8s %-6s %s%s", pal.bold, "PR", "STAGE", "CI", "TITLE", pal.reset))
+			for i := start; i < end; i++ {
+				p := prs[i]
+				stage := tuiStageBadge(truncateRunes(cmp.Or(p.Stage, p.Bucket), 8), pal)
+				ci := tuiPRCICell(p, pal)
+				line := fmt.Sprintf(" #%-4d %s %s %s",
+					p.Number, tuiFit(stage, 8), tuiFit(ci, 6), truncateRunes(p.Title, titleW))
+				body = append(body, tuiSelectRow(line, i == m.cursor[tuiTabPRs], pal))
+			}
+		}
+	}
+
+	rightNote := fmt.Sprintf("%d PRs · filter:%s · sort:%s", len(prs), m.prFilter(), m.prSort())
+	if scrollHint != "" {
+		rightNote = scrollHint + " · " + rightNote
+	}
+	out := tuiBox("Pull Requests", rightNote, body, width, pal)
+
+	if drawerH > 0 && len(prs) > 0 {
+		p := prs[min(m.cursor[tuiTabPRs], len(prs)-1)]
+		var dLines []string
+		headShort := p.Head
+		if len(headShort) > 9 {
+			headShort = headShort[:9]
+		}
+		dLines = append(dLines, fmt.Sprintf(" %sBranch:%s %s  %sHead:%s %s  %sAuthor:%s %s",
+			pal.dim, pal.reset, cmp.Or(p.Branch, "-"),
+			pal.dim, pal.reset, cmp.Or(headShort, "-"),
+			pal.dim, pal.reset, cmp.Or(p.Author, "-")))
+		var mid []string
+		if len(p.Issues) > 0 {
+			iss := make([]string, len(p.Issues))
+			for i, n := range p.Issues {
+				iss[i] = fmt.Sprintf("#%d", n)
+			}
+			mid = append(mid, pal.dim+"Issues:"+pal.reset+" "+strings.Join(iss, " "))
+		}
+		if len(p.Failing) > 0 {
+			mid = append(mid, pal.red+"Failing:"+pal.reset+" "+strings.Join(p.Failing, ", "))
+		}
+		if len(p.Conflicts) > 0 {
+			cs := make([]string, len(p.Conflicts))
+			for i, c := range p.Conflicts {
+				cs[i] = fmt.Sprintf("#%d", c.Other)
+			}
+			mid = append(mid, pal.red+"Conflicts:"+pal.reset+" "+strings.Join(cs, ", "))
+		}
+		if len(mid) > 0 {
+			dLines = append(dLines, " "+strings.Join(mid, "  "))
+		}
+		if p.Train != nil {
+			dLines = append(dLines, fmt.Sprintf(" %sTrain:%s %s  wt:%s  %s",
+				pal.dim, pal.reset, p.Train.Stage, p.Train.Worktree, p.Train.Note))
+		}
+		if len(p.Certs) > 0 {
+			var cp []string
+			for _, c := range p.Certs {
+				cp = append(cp, fmt.Sprintf("%s:%s(%s)", c.Target, c.Status, c.Host))
+			}
+			dLines = append(dLines, " "+pal.dim+"Certs:"+pal.reset+" "+strings.Join(cp, ", "))
+		}
+		maxD := max(1, drawerH-2)
+		if len(dLines) > maxD {
+			dLines = dLines[:maxD]
+		}
+		out = append(out, tuiBox(fmt.Sprintf("PR #%d Preview", p.Number), "Enter: full log view · Esc: close", dLines, width, pal)...)
+	}
+
+	return out, scrollHint
+}
+
+func tuiPRStackQueueCell(p tuiPRRow) string {
+	if p.Queue != "" {
+		return "Q:" + strings.ToLower(p.Queue)
+	}
+	if p.Stack != nil {
+		if p.Stack.Unknown {
+			return "stk:?"
+		}
+		return fmt.Sprintf("s#%d %d/%d", p.Stack.Number, p.Stack.Position, p.Stack.Size)
+	}
+	if p.Auto {
+		return "auto"
+	}
+	if p.LaneHolder {
+		return "lane"
+	}
+	return "-"
+}
+
+func tuiPRCICell(p tuiPRRow, pal tuiPalette) string {
+	if len(p.Failing) > 0 {
+		return fmt.Sprintf("%s%d fail%s", pal.red, len(p.Failing), pal.reset)
+	}
+	switch strings.ToUpper(p.Rollup) {
+	case "SUCCESS":
+		return pal.green + "✓ pass" + pal.reset
+	case "FAILURE", "ERROR":
+		return pal.red + "✕ fail" + pal.reset
+	case "PENDING", "EXPECTED":
+		return pal.yellow + "… pend" + pal.reset
+	default:
+		return pal.dim + "-" + pal.reset
+	}
+}
+
+func tuiPRReviewCell(p tuiPRRow, pal tuiPalette) string {
+	if p.ReviewRounds == 0 && p.Unresolved == 0 && !p.CopilotOnHead {
+		return pal.dim + "-" + pal.reset
+	}
+	clr := pal.dim
+	if p.ReviewRounds >= 4 || p.Unresolved > 0 {
+		clr = pal.yellow
+	} else if p.CopilotOnHead {
+		clr = pal.green
+	}
+	mark := "·"
+	if p.CopilotOnHead {
+		mark = "✓"
+	}
+	return fmt.Sprintf("%s%s r%d t%d%s", clr, mark, p.ReviewRounds, p.Unresolved, pal.reset)
+}
+
+func tuiPRCertCell(p tuiPRRow, pal tuiPalette) string {
+	if len(p.Certs) == 0 && len(p.Local) == 0 {
+		return pal.dim + "-" + pal.reset
+	}
+	passed, failed, running := 0, 0, 0
+	for _, st := range p.Local {
+		switch strings.ToUpper(st) {
+		case "SUCCESS":
+			passed++
+		case "FAILURE", "ERROR":
+			failed++
+		case "PENDING":
+			running++
+		}
+	}
+	for _, c := range p.Certs {
+		switch c.Status {
+		case "running", "queued":
+			running++
+		case "failed", "error":
+			failed++
+		case "passed", "ok", "success":
+			if len(p.Local) == 0 {
+				passed++
+			}
+		}
+	}
+	switch {
+	case failed > 0:
+		return fmt.Sprintf("%s%d✗%s", pal.red, failed, pal.reset)
+	case running > 0:
+		return fmt.Sprintf("%s%d…%s", pal.cyan, running, pal.reset)
+	case passed > 0:
+		return fmt.Sprintf("%s%d✓%s", pal.green, passed, pal.reset)
+	default:
+		return pal.dim + "-" + pal.reset
+	}
+}
+
+// ---------------------------------------------------------------- Tab 3: Issues
+
+func (m *tuiModel) renderIssuesTab(width, bodyH, bodyStartRow int, pal tuiPalette) ([]string, string) {
+	issues := m.filteredIssues()
+	innerW := width - 4
+
+	drawerH := 0
+	if m.detailOpen[tuiTabIssues] && len(issues) > 0 && bodyH >= 12 {
+		drawerH = min(8, max(5, bodyH/3))
+	}
+	listBoxH := max(5, bodyH-drawerH)
+
+	var body []string
+	var scrollHint string
+	extraHeaderRows := 0
+
+	// Honest loading / source notice row.
+	switch m.snap.issuesSource {
+	case "loading":
+		body = append(body, " "+pal.yellow+"Loading issue queue from GitHub..."+pal.reset)
+		extraHeaderRows = 1
+	case "local/triage":
+		body = append(body, " "+pal.dim+"source: local/triage — press R to fetch GitHub issues"+pal.reset)
+		extraHeaderRows = 1
+	case "error":
+		msg := cmp.Or(m.snap.issuesErr, "GitHub fetch failed")
+		body = append(body, " "+pal.red+"gh error: "+truncateRunes(msg, max(12, innerW-12))+pal.reset+pal.dim+" (showing local/triage)"+pal.reset)
+		extraHeaderRows = 1
+	}
+
+	if m.snap.issuesSource == "loading" && len(issues) == 0 {
+		// Keep honest loading message without fake empty state.
+	} else if len(issues) == 0 {
+		body = append(body, fmt.Sprintf(" %sNo issues match filter %q (press f to cycle filters).%s", pal.dim, m.issueFilter(), pal.reset))
+	} else {
+		visRows := max(1, listBoxH-3-extraHeaderRows)
+		m.clampScroll(tuiTabIssues, len(issues), visRows)
+		start := m.scroll[tuiTabIssues]
+		end := min(len(issues), start+visRows)
+		m.layout.setList(tuiTabIssues, bodyStartRow+2+extraHeaderRows, start, end-start)
+		if len(issues) > visRows {
+			scrollHint = fmt.Sprintf("↕ %d-%d/%d", start+1, end, len(issues))
+		}
+
+		switch {
+		case width >= 96:
+			titleW := max(20, innerW-52)
+			body = append(body, fmt.Sprintf(" %s%-6s %-16s %-12s %-14s %s%s",
+				pal.bold, "ISSUE", "ELIGIBILITY", "AUTHOR", "LABELS", "TITLE", pal.reset))
+			for i := start; i < end; i++ {
+				is := issues[i]
+				badge := tuiIssueEligBadge(is, pal)
+				labs := strings.Join(is.Labels, ",")
+				line := fmt.Sprintf(" #%-5d %s %-12s %-14s %s",
+					is.Number,
+					tuiFit(badge, 16),
+					truncateRunes(cmp.Or(is.Author, "-"), 12),
+					truncateRunes(cmp.Or(labs, "-"), 14),
+					truncateRunes(is.Title, titleW))
+				body = append(body, tuiSelectRow(line, i == m.cursor[tuiTabIssues], pal))
+			}
+		case width >= 60:
+			titleW := max(14, innerW-25)
+			body = append(body, fmt.Sprintf(" %s%-6s %-16s %s%s", pal.bold, "ISSUE", "ELIGIBILITY", "TITLE", pal.reset))
+			for i := start; i < end; i++ {
+				is := issues[i]
+				badge := tuiIssueEligBadge(is, pal)
+				line := fmt.Sprintf(" #%-5d %s %s",
+					is.Number, tuiFit(badge, 16), truncateRunes(is.Title, titleW))
+				body = append(body, tuiSelectRow(line, i == m.cursor[tuiTabIssues], pal))
+			}
+		default:
+			titleW := max(8, innerW-18)
+			body = append(body, fmt.Sprintf(" %s%-5s %-10s %s%s", pal.bold, "NUM", "STATUS", "TITLE", pal.reset))
+			for i := start; i < end; i++ {
+				is := issues[i]
+				badge := tuiIssueEligBadge(is, pal)
+				line := fmt.Sprintf(" #%-4d %s %s",
+					is.Number, tuiFit(badge, 10), truncateRunes(is.Title, titleW))
+				body = append(body, tuiSelectRow(line, i == m.cursor[tuiTabIssues], pal))
+			}
+		}
+	}
+
+	rightNote := fmt.Sprintf("%d issues · filter:%s · %s", len(issues), m.issueFilter(), m.snap.issuesSource)
+	if scrollHint != "" {
+		rightNote = scrollHint + " · " + rightNote
+	}
+	out := tuiBox("Issue Queue", rightNote, body, width, pal)
+
+	if drawerH > 0 && len(issues) > 0 {
+		is := issues[min(m.cursor[tuiTabIssues], len(issues)-1)]
+		var dLines []string
+		dLines = append(dLines, fmt.Sprintf(" %s#%d%s %s", pal.bold, is.Number, pal.reset, truncateRunes(is.Title, max(12, innerW-10))))
+		reason := is.Eligibility
+		if is.EligDetail != "" {
+			reason += " (" + is.EligDetail + ")"
+		}
+		dLines = append(dLines, fmt.Sprintf(" %sEligibility:%s %s  %sAuthor:%s %s  %sHost/Agent:%s %s",
+			pal.dim, pal.reset, reason,
+			pal.dim, pal.reset, cmp.Or(is.Author, "-"),
+			pal.dim, pal.reset, cmp.Or(is.AssignedHost, is.ActiveAgent, "-")))
+		if len(is.Labels) > 0 {
+			dLines = append(dLines, " "+pal.dim+"Labels:"+pal.reset+" "+strings.Join(is.Labels, ", "))
+		}
+		if len(is.LinkedPRs) > 0 {
+			var prParts []string
+			for _, n := range is.LinkedPRs {
+				if pr, ok := m.findPR(n); ok {
+					prParts = append(prParts, fmt.Sprintf("#%d(%s)", n, cmp.Or(pr.Stage, pr.Bucket)))
+				} else {
+					prParts = append(prParts, fmt.Sprintf("#%d", n))
+				}
+			}
+			dLines = append(dLines, " "+pal.dim+"Linked PRs:"+pal.reset+" "+strings.Join(prParts, ", "))
+		}
+		if is.URL != "" {
+			dLines = append(dLines, " "+pal.dim+"URL:"+pal.reset+" "+is.URL)
+		}
+		maxD := max(1, drawerH-2)
+		if len(dLines) > maxD {
+			dLines = dLines[:maxD]
+		}
+		out = append(out, tuiBox(fmt.Sprintf("Issue #%d Details", is.Number), "Esc: close", dLines, width, pal)...)
+	}
+
+	return out, scrollHint
+}
+
+func tuiIssueEligBadge(is tuiIssueRow, pal tuiPalette) string {
+	lbl := is.Eligibility
+	switch is.Eligibility {
+	case "ASSIGNED":
+		if is.AssignedHost != "" {
+			lbl = "ASSIGNED:" + is.AssignedHost
+		}
+	case "IN-PR":
+		if len(is.LinkedPRs) > 0 {
+			lbl = fmt.Sprintf("IN-PR #%d", is.LinkedPRs[0])
+		}
+	case "ACTIVE":
+		if is.ActiveAgent != "" {
+			lbl = "ACTIVE:" + is.ActiveAgent
+		}
+	}
+	if !pal.color {
+		return lbl
+	}
+	clr := pal.dim
+	switch is.Eligibility {
+	case "ELIGIBLE":
+		clr = pal.green
+	case "PRIORITY":
+		clr = pal.yellow + pal.bold
+	case "IN-PR", "ACTIVE":
+		clr = pal.cyan
+	case "ASSIGNED":
+		clr = pal.magenta
+	case "CREATOR-ONLY":
+		clr = pal.yellow
+	case "PARKED":
+		clr = pal.dim
+	}
+	return clr + lbl + pal.reset
+}
+
+// ---------------------------------------------------------------- Tab 4: Hosts
+
+func (m *tuiModel) renderHostsTab(width, bodyH, bodyStartRow int, pal tuiPalette) ([]string, string) {
+	hosts := m.snap.hosts
+	innerW := width - 4
+
+	// Top fleet strip.
+	busyCnt, idleCnt, offCnt, unkCnt := 0, 0, 0, 0
+	totalBusyCores, totalCfgCores := 0.0, 0
+	for _, h := range hosts {
+		switch h.Status {
+		case "busy":
+			busyCnt++
+		case "idle":
+			idleCnt++
+		case "offline":
+			offCnt++
+		default:
+			unkCnt++
+		}
+		totalBusyCores += h.BusyCores
+		totalCfgCores += h.Cores
+	}
+	var topLines []string
+	coreBar := ""
+	if totalCfgCores > 0 {
+		barW := min(16, max(6, innerW-50))
+		frac := totalBusyCores / float64(totalCfgCores)
+		coreBar = fmt.Sprintf("  %s %4.1f/%dc", tuiGradMeter(frac, barW, tuiGradCPU, pal.color), totalBusyCores, totalCfgCores)
+	}
+	probeAge := tuiAgeFromString(m.snap.state.HostsAt, m.snap.now)
+	hbStr := "hb:never"
+	if m.snap.supHeartbeatAgeMin >= 0 {
+		hbStr = fmt.Sprintf("hb:%dm", m.snap.supHeartbeatAgeMin)
+	}
+	topLines = append(topLines, fmt.Sprintf(" %s%d●%s %s%d○%s %s%d✕%s %s%d?%s%s  %sprobe:%s %s%s",
+		pal.green, busyCnt, pal.reset,
+		pal.yellow, idleCnt, pal.reset,
+		pal.red, offCnt, pal.reset,
+		pal.dim, unkCnt, pal.reset,
+		coreBar, pal.dim, probeAge, hbStr, pal.reset))
+	if len(m.snap.state.ControllerLocks) > 0 {
+		topLines = append(topLines, " "+pal.yellow+"Controller locks:"+pal.reset+" "+strings.Join(m.snap.state.ControllerLocks, ", "))
+	}
+	if hist := m.snap.state.RunnerHistory; len(hist) > 0 && innerW >= 30 {
+		vals := make([]float64, len(hist))
+		mx := m.snap.runnerLimit
+		for i, pt := range hist {
+			vals[i] = pt.Running + pt.Waiting
+			if vals[i] > mx {
+				mx = vals[i]
+			}
+		}
+		sparkW := min(32, max(10, innerW-24))
+		spark := RenderBrailleGraph(vals, tuiNiceTop(max(1.0, mx)), sparkW, 1, tuiGradCPU, pal.color)
+		if len(spark) > 0 {
+			last := hist[len(hist)-1]
+			topLines = append(topLines, fmt.Sprintf(" %sRunners:%s %s %.0fr/%.0fw",
+				pal.dim, pal.reset, spark[0], last.Running, last.Waiting))
+		}
+	}
+	topBox := tuiBox("Fleet Summary", fmt.Sprintf("%d hosts", len(hosts)), topLines, width, pal)
+
+	remH := max(4, bodyH-len(topBox))
+	showDetail := len(hosts) > 0 && ((m.detailOpen[tuiTabHosts] && remH >= 9) || remH >= 14)
+	showWorkers := (len(m.snap.state.Agents) > 0 || len(m.snap.state.Runs) > 0) && remH >= 20
+
+	detailH := 0
+	if showDetail {
+		detailH = min(9, max(5, remH/3))
+	}
+	workersH := 0
+	if showWorkers {
+		workersH = min(6, max(4, remH/4))
+	}
+	listBoxH := max(4, remH-detailH-workersH)
+
+	var hostBody []string
+	var scrollHint string
+	if len(hosts) == 0 {
+		hostBody = append(hostBody, " "+pal.dim+"No hosts configured or probed."+pal.reset)
+	} else {
+		visRows := max(1, listBoxH-3)
+		m.clampScroll(tuiTabHosts, len(hosts), visRows)
+		start := m.scroll[tuiTabHosts]
+		end := min(len(hosts), start+visRows)
+		m.layout.setList(tuiTabHosts, bodyStartRow+len(topBox)+2, start, end-start)
+		if len(hosts) > visRows {
+			scrollHint = fmt.Sprintf("↕ %d-%d/%d", start+1, end, len(hosts))
+		}
+
+		if width >= 88 {
+			taskW := max(16, innerW-62)
+			hostBody = append(hostBody, fmt.Sprintf(" %s%-2s %-14s %-12s %-12s %-16s %s%s",
+				pal.bold, "ST", "HOST", "PLATFORM", "ROLES", "CORES/LEASES", "TASK / IDLE", pal.reset))
+			for i := start; i < end; i++ {
+				h := hosts[i]
+				icon := tuiHostIcon(h.Status, pal)
+				roles := strings.Join(h.Roles, ",")
+				meter := tuiHostCoresCell(h, 8, pal)
+				task := cmp.Or(h.Task, h.Status)
+				taskClr := ""
+				if h.IdleWarn {
+					taskClr = pal.yellow
+				}
+				line := fmt.Sprintf(" %s %-14s %-12s %-12s %s %s%s%s",
+					icon,
+					truncateRunes(h.Display, 14),
+					truncateRunes(cmp.Or(h.Platform, "-"), 12),
+					truncateRunes(cmp.Or(roles, "-"), 12),
+					tuiFit(meter, 16),
+					taskClr, truncateRunes(task, taskW), pal.reset)
+				hostBody = append(hostBody, tuiSelectRow(line, i == m.cursor[tuiTabHosts], pal))
+			}
+		} else {
+			taskW := max(10, innerW-24)
+			hostBody = append(hostBody, fmt.Sprintf(" %s%-2s %-12s %-6s %s%s", pal.bold, "ST", "HOST", "CORES", "TASK", pal.reset))
+			for i := start; i < end; i++ {
+				h := hosts[i]
+				icon := tuiHostIcon(h.Status, pal)
+				cStr := "-"
+				if h.Cores > 0 {
+					cStr = fmt.Sprintf("%.0f/%d", h.BusyCores, h.Cores)
+				}
+				line := fmt.Sprintf(" %s %-12s %-6s %s",
+					icon, truncateRunes(h.Display, 12), cStr, truncateRunes(cmp.Or(h.Task, h.Status), taskW))
+				hostBody = append(hostBody, tuiSelectRow(line, i == m.cursor[tuiTabHosts], pal))
+			}
+		}
+	}
+
+	out := append([]string{}, topBox...)
+	listRight := fmt.Sprintf("%d hosts", len(hosts))
+	if scrollHint != "" {
+		listRight = scrollHint + " · " + listRight
+	}
+	out = append(out, tuiBox("Managed Hosts", listRight, hostBody, width, pal)...)
+
+	if detailH > 0 && len(hosts) > 0 {
+		h := hosts[min(m.cursor[tuiTabHosts], len(hosts)-1)]
+		var dLines []string
+		sshDisp := cmp.Or(h.SSH, "local")
+		dLines = append(dLines, fmt.Sprintf(" %sSSH:%s %s  %sCores:%s %d  %sSlots:%s %d  %sCertPrio:%s %s  %sRemoteAgents:%s %v  %sIdleAlert:%s %v",
+			pal.dim, pal.reset, sshDisp,
+			pal.dim, pal.reset, h.Cores,
+			pal.dim, pal.reset, h.Slots,
+			pal.dim, pal.reset, cmp.Or(h.CertPriority, "-"),
+			pal.dim, pal.reset, h.RemoteAgents,
+			pal.dim, pal.reset, h.IdleAlert))
+		if h.Probe != nil {
+			if len(h.Probe.Locks) > 0 {
+				dLines = append(dLines, " "+pal.yellow+"Locks:"+pal.reset+" "+strings.Join(h.Probe.Locks, ", "))
+			}
+			for _, l := range h.Probe.Leases {
+				flags := ""
+				if l.Detached {
+					flags += " [detached]"
+				}
+				if l.Restarting {
+					flags += " [restarting]"
+				}
+				if len(l.Warnings) > 0 {
+					flags += " !" + strings.Join(l.Warnings, ";")
+				}
+				dLines = append(dLines, fmt.Sprintf(" %s%-7s%s %.1fc %-5s %sm  %s%s%s",
+					pal.cyan, l.State, pal.reset, l.Cores, cmp.Or(l.Mem, "-"), l.Minutes.String(),
+					l.Label, pal.dim, flags+pal.reset))
+			}
+			if len(h.Probe.Leases) == 0 && h.Probe.Summary != "" {
+				dLines = append(dLines, " "+pal.dim+"Summary:"+pal.reset+" "+h.Probe.Summary)
+			}
+		}
+		if len(h.Certs) > 0 || len(h.Runs) > 0 || len(h.Agents) > 0 {
+			var parts []string
+			for _, c := range h.Certs {
+				parts = append(parts, fmt.Sprintf("cert #%d %s:%s", c.PR, c.Target, c.Status))
+			}
+			for _, r := range h.Runs {
+				parts = append(parts, fmt.Sprintf("run %s:%s", cmp.Or(r.Label, r.ID), r.Status))
+			}
+			for _, a := range h.Agents {
+				parts = append(parts, fmt.Sprintf("agent %s:%s", a.Name, a.Status))
+			}
+			dLines = append(dLines, " "+pal.dim+"Assigned:"+pal.reset+" "+strings.Join(parts, " · "))
+		}
+		maxD := max(1, detailH-2)
+		if len(dLines) > maxD {
+			dLines = dLines[:maxD]
+		}
+		out = append(out, tuiBox("Host Details: "+h.Display, h.Status, dLines, width, pal)...)
+	}
+
+	if workersH > 0 {
+		var wLines []string
+		for _, a := range m.snap.state.Agents {
+			wLines = append(wLines, fmt.Sprintf(" %sagent%s %-12s %-8s %-10s %s",
+				pal.cyan, pal.reset, truncateRunes(a.Name, 12), a.Status, truncateRunes(a.Machine, 10),
+				truncateRunes(cmp.Or(a.PR+" "+a.Task, a.At), max(10, innerW-42))))
+		}
+		for _, r := range m.snap.state.Runs {
+			wLines = append(wLines, fmt.Sprintf(" %srun%s   %-12s %-8s %-10s %s",
+				pal.yellow, pal.reset, truncateRunes(cmp.Or(r.Label, r.ID), 12), r.Status, truncateRunes(r.Host, 10),
+				truncateRunes(cmp.Or(r.Cmd, r.At), max(10, innerW-42))))
+		}
+		maxW := max(1, workersH-2)
+		if len(wLines) > maxW {
+			wLines = wLines[:maxW]
+		}
+		out = append(out, tuiBox("Workers & Remote Runs", fmt.Sprintf("%d agents · %d runs", len(m.snap.state.Agents), len(m.snap.state.Runs)), wLines, width, pal)...)
+	}
+
+	return out, scrollHint
+}
+
+func tuiHostIcon(status string, pal tuiPalette) string {
+	switch status {
+	case "busy":
+		return pal.green + "●" + pal.reset
+	case "idle":
+		return pal.yellow + "○" + pal.reset
+	case "offline":
+		return pal.red + "✕" + pal.reset
+	default:
+		return pal.dim + "?" + pal.reset
+	}
+}
+
+func tuiHostCoresCell(h tuiHostRow, barW int, pal tuiPalette) string {
+	if h.Cores <= 0 {
+		if h.Probe != nil && len(h.Probe.Leases) > 0 {
+			return fmt.Sprintf("%d leases", len(h.Probe.Leases))
+		}
+		return pal.dim + "-" + pal.reset
+	}
+	frac := h.BusyCores / float64(h.Cores)
+	return tuiGradMeter(frac, barW, tuiGradCPU, pal.color) + fmt.Sprintf(" %.0f/%d", h.BusyCores, h.Cores)
+}
+
+// ---------------------------------------------------------------- Tab 5: Events
+
+func (m *tuiModel) renderEventsTab(width, bodyH, bodyStartRow int, pal tuiPalette) ([]string, string) {
+	evs := m.filteredEvents()
+	innerW := width - 4
+
+	// Consumer cursor header strip.
+	supLast := "never"
+	if m.snap.journal != nil {
+		if c, ok := m.snap.journal.Consumers[eventsDefaultConsumer]; ok && c.LastConsumed != "" {
+			supLast = c.LastConsumed
+		}
+	}
+	hbDisp := cmp.Or(m.snap.supHeartbeat, "never")
+	var hdrLines []string
+	if width < 76 {
+		hdrLines = append(hdrLines, fmt.Sprintf(" %ssup:%s %d unseen · %d asks · %d resume",
+			pal.bold, pal.reset, m.snap.unseenEvents, m.snap.openOwnerAsks+m.snap.openAgentAsks, m.snap.ownerResumeCount))
+	} else {
+		hdrLines = append(hdrLines, fmt.Sprintf(" %ssupervisor:%s consumed:%s · %sunseen:%d%s · hb:%s · owner-resumes:%d",
+			pal.bold, pal.reset, supLast,
+			pal.yellow, m.snap.unseenEvents, pal.reset,
+			hbDisp, m.snap.ownerResumeCount))
+	}
+	if m.snap.openOwnerAsks > 0 {
+		hdrLines = append(hdrLines, " "+pal.dim+`Answer hint: pr-coord answer <ID> "<answer>"`+pal.reset)
+	}
+	hdrBox := tuiBox("Events & Asks Status", fmt.Sprintf("filter:%s", m.eventFilter()), hdrLines, width, pal)
+
+	remH := max(4, bodyH-len(hdrBox))
+	drawerH := 0
+	if m.detailOpen[tuiTabEvents] && len(evs) > 0 && remH >= 10 {
+		drawerH = min(8, max(5, remH/3))
+	}
+	listBoxH := max(3, remH-drawerH)
+
+	var body []string
+	var scrollHint string
+	if len(evs) == 0 {
+		body = append(body, fmt.Sprintf(" %sNo items match filter %q.%s", pal.dim, m.eventFilter(), pal.reset))
+	} else {
+		visRows := max(1, listBoxH-2)
+		m.clampScroll(tuiTabEvents, len(evs), visRows)
+		start := m.scroll[tuiTabEvents]
+		end := min(len(evs), start+visRows)
+		m.layout.setList(tuiTabEvents, bodyStartRow+len(hdrBox)+1, start, end-start)
+		if len(evs) > visRows {
+			scrollHint = fmt.Sprintf("↕ %d-%d/%d", start+1, end, len(evs))
+		}
+
+		for i := start; i < end; i++ {
+			ev := evs[i]
+			badge := tuiEventBadge(ev, pal)
+			unseenTag := ""
+			if ev.Unseen && ev.Kind == "event" {
+				unseenTag = pal.yellow + "UNSEEN " + pal.reset
+			}
+			atShort := truncateRunes(ev.At, 16)
+			if width < 64 {
+				msgW := max(10, innerW-15)
+				line := fmt.Sprintf(" %s %s%s", tuiFit(badge, 10), unseenTag, truncateRunes(ev.Title, msgW))
+				body = append(body, tuiSelectRow(line, i == m.cursor[tuiTabEvents], pal))
+			} else {
+				prefix := ""
+				if ev.Kind == "owner_ask" {
+					prefix = ev.ID + " "
+				} else if ev.Kind == "agent_ask" && ev.Agent != "" {
+					prefix = "[" + ev.Agent + "] "
+				}
+				msgW := max(12, innerW-34)
+				line := fmt.Sprintf(" %s %-16s %s%s%s",
+					tuiFit(badge, 12), atShort, unseenTag, prefix, truncateRunes(ev.Title, msgW))
+				body = append(body, tuiSelectRow(line, i == m.cursor[tuiTabEvents], pal))
+			}
+		}
+	}
+
+	out := append([]string{}, hdrBox...)
+	listRight := fmt.Sprintf("%d items", len(evs))
+	if scrollHint != "" {
+		listRight = scrollHint + " · " + listRight
+	}
+	out = append(out, tuiBox("Stream & Queue", listRight, body, width, pal)...)
+
+	if drawerH > 0 && len(evs) > 0 {
+		ev := evs[min(m.cursor[tuiTabEvents], len(evs)-1)]
+		var dLines []string
+		meta := fmt.Sprintf(" %sID:%s %s  %sAt:%s %s", pal.dim, pal.reset, cmp.Or(ev.ID, "-"), pal.dim, pal.reset, cmp.Or(ev.At, "-"))
+		if ev.Unseen {
+			meta += "  " + pal.yellow + "UNSEEN" + pal.reset
+		}
+		if ev.PR != "" {
+			meta += "  " + pal.cyan + ev.PR + pal.reset
+		}
+		dLines = append(dLines, meta)
+		for _, wl := range tuiWrapText(ev.Title, max(12, innerW-2), 2) {
+			dLines = append(dLines, " "+wl)
+		}
+		if ev.Blocks != "" || ev.Default != "" {
+			dLines = append(dLines, fmt.Sprintf(" %sBlocks:%s %s  %sDefault:%s %s",
+				pal.dim, pal.reset, cmp.Or(ev.Blocks, "-"), pal.dim, pal.reset, cmp.Or(ev.Default, "-")))
+		}
+		if ev.Answer != "" {
+			dLines = append(dLines, fmt.Sprintf(" %sAnswer (%s):%s %s", pal.green, cmp.Or(ev.AnsweredAt, "done"), pal.reset, ev.Answer))
+		}
+		if ev.URL != "" {
+			dLines = append(dLines, " "+pal.dim+"URL:"+pal.reset+" "+ev.URL)
+		}
+		maxD := max(1, drawerH-2)
+		if len(dLines) > maxD {
+			dLines = dLines[:maxD]
+		}
+		out = append(out, tuiBox("Entry Details", "Esc: close", dLines, width, pal)...)
+	}
+
+	return out, scrollHint
+}
+
+func tuiEventBadge(ev tuiEventRow, pal tuiPalette) string {
+	if !pal.color {
+		return ev.Badge
+	}
+	clr := pal.dim
+	switch ev.Severity {
+	case "critical":
+		clr = pal.red + pal.bold
+	case "warn":
+		clr = pal.yellow
+	case "info":
+		clr = pal.cyan
+	case "ok":
+		clr = pal.green
+	}
+	return clr + ev.Badge + pal.reset
+}
+
+// ---------------------------------------------------------------- Help Overlay
+
+func (m *tuiModel) renderHelp(width, bodyH int, pal tuiPalette) ([]string, string) {
+	innerW := max(20, width-4)
+	rows := []string{
+		" " + pal.bold + "Navigation" + pal.reset,
+		"   1-5, Tab/Shift+Tab, h/l, ←/→   Switch tabs (Overview, PRs, Issues, Hosts, Events)",
+		"   j/k, ↑/↓, PgUp/PgDn, g/G       Move selection or scroll vertically",
+		"   Enter                          Open full-screen PR/Cert Log View (2:PRs) or Details",
+		"   Space / d                      Toggle stacked inline detail drawer",
+		"   Esc / Right-click              Close help, PR log view, or detail drawer",
+		"",
+		" " + pal.bold + "Filters, Refresh & Views" + pal.reset,
+		"   f                              Cycle tab filter (or toggle log follow in PR view)",
+		"   s                              Cycle sort order on 2:PRs (bucket/number/ci/rounds)",
+		"   [ / ] / Tab                    Cycle log files inside full-screen PR Log View",
+		"   r                              Reload local state files (and current PR log)",
+		"   R                              Refresh live GitHub issue queue in background",
+		"   P                              Switch configured project (~/.config/pr-coordinator)",
+		"   p                              Cycle privacy redaction: off → names → all",
+		"   ?                              Toggle this help overlay",
+		"   q / Ctrl+C                     Quit",
+		"",
+		" " + pal.bold + "Mouse" + pal.reset,
+		"   Left-click                     Select header tab; select row (click again to open)",
+		"   Wheel                          Scroll active list, overview, or log tail",
+		"   Right-click                    Back / close overlay",
+		"",
+		" " + pal.bold + "Read-Only Guarantee" + pal.reset,
+		"   The TUI never mutates state.json, questions, locks, format.json, or event cursors.",
+	}
+	wrapped := make([]string, 0, len(rows))
+	for _, r := range rows {
+		if r == "" {
+			wrapped = append(wrapped, "")
+			continue
+		}
+		wrapped = append(wrapped, tuiFit(r, innerW))
+	}
+	boxLines := tuiBox("pr-coord TUI Help", "Esc or ? to close", wrapped, width, pal)
+	return tuiSliceScrollable(boxLines, &m.helpScroll, bodyH)
+}
+
+// ---------------------------------------------------------------- CLI & interactive event loop
+
+func parseTuiDumpSize(spec string) (int, int, error) {
+	parts := strings.Split(strings.ToLower(strings.TrimSpace(spec)), "x")
+	if len(parts) != 2 {
+		return 0, 0, fmt.Errorf("expected WxH (e.g. 120x36 or 36x20), got %q", spec)
+	}
+	w, err1 := strconv.Atoi(parts[0])
+	h, err2 := strconv.Atoi(parts[1])
+	if err1 != nil || err2 != nil || w < 32 || h < 10 || w > 500 || h > 200 {
+		return 0, 0, fmt.Errorf("invalid dump size %q (min 32x10, max 500x200)", spec)
+	}
+	return w, h, nil
+}
+
+func parseTuiFlags(cmd string, args []string) (*CommandLine, tuiFlags, error) {
+	cl := newCommandLine(cmd, "", "Interactive bedside-styled terminal dashboard for pr-coord.")
+	var fl tuiFlags
+	cl.StringVar(&fl.tab, "tab", "overview", "initial tab: overview|prs|issues|hosts|events")
+	cl.DurationVar(&fl.interval, "interval", 2*time.Second, "local state poll interval (min 250ms)")
+	cl.BoolVar(&fl.offline, "offline", false, "skip background gh issue list fetch; render local state only")
+	cl.BoolVar(&fl.liveGH, "live-gh", false, "allow live gh issue list in --dump / --dump-ansi mode")
+	cl.StringVar(&fl.dump, "dump", "", "render one plain-text frame at `WxH` and exit")
+	cl.StringVar(&fl.dumpANSI, "dump-ansi", "", "render one truecolor ANSI frame at `WxH` and exit")
+	cl.StringVar(&fl.keys, "keys", "", "replay key/mouse events before headless --dump render")
+	cl.BoolVar(&fl.noColor, "no-color", false, "disable ANSI colors (also honors NO_COLOR)")
+	cl.BoolVar(&fl.noMouse, "no-mouse", false, "disable SGR mouse tracking")
+	cl.IntVar(&fl.privacy, "privacy", 0, "screenshot redaction level: 0 (off), 1 (names), 2 (all)")
+	rest, err := cl.Parse(args)
+	if err != nil {
+		return cl, fl, err
+	}
+	if len(rest) > 0 {
+		return cl, fl, usagef("unexpected arguments: %s", strings.Join(rest, " "))
+	}
+	if fl.interval < 250*time.Millisecond {
+		fl.interval = 250 * time.Millisecond
+	}
+	if fl.privacy < 0 || fl.privacy > 2 {
+		return cl, fl, usagef("--privacy must be 0, 1, or 2")
+	}
+	if app.Getenv("NO_COLOR") != "" {
+		fl.noColor = true
+	}
+	return cl, fl, nil
+}
+
+func tuiMain(args []string) int {
+	return tuiLaunch(context.Background(), "tui", tuiLaunchOpts{
+		Project:         P.Name,
+		ProjectExplicit: true,
+		ConfigFile:      P.ConfigFile,
+		DataDir:         P.Data,
+	}, args)
+}
+
+func tuiLaunch(ctx context.Context, cmd string, opts tuiLaunchOpts, args []string) int {
+	cl, fl, err := parseTuiFlags(cmd, args)
+	if err != nil {
+		return cl.Fail(err)
+	}
+
+	proj, noConfig, projects, err := tuiResolveProject(opts)
+	if err != nil {
+		return fail(err)
+	}
+
+	m := newTuiModel(proj, noConfig, projects, fl)
+	now := app.Clock.Now()
+	m.snap = tuiLoadLocalSnapshot(proj, noConfig, now)
+
+	// Headless snapshot mode (--dump or --dump-ansi): strictly synchronous,
+	// zero lingering goroutines.
+	dumpSpec := fl.dump
+	dumpANSI := false
+	if fl.dumpANSI != "" {
+		dumpSpec = fl.dumpANSI
+		dumpANSI = true
+	}
+	if dumpSpec != "" {
+		w, h, err := parseTuiDumpSize(dumpSpec)
+		if err != nil {
+			return fail(fmt.Errorf("pr-coord %s: %v", cmd, err))
+		}
+		if fl.liveGH && !fl.offline && !noConfig && proj.Repo != "" {
+			issues, viewer, err := tuiFetchGitHubIssues(ctx, app.Runner, app.Environ, proj, m.snap.triage, m.snap.state.Agents, m.viewerCache)
+			m.viewerCache = viewer
+			if err != nil {
+				m.snap.issuesSource = "error"
+				m.snap.issuesErr = err.Error()
+			} else {
+				m.snap.issues = issues
+				m.snap.issuesSource = "github"
+				m.snap.issuesViewer = viewer
+				m.snap.issuesLoaded = true
+			}
+		}
+
+		// Render once before replaying keys so m.layout has hit zones for any mouse events in --keys.
+		useColor := dumpANSI && !fl.noColor
+		if fl.keys != "" {
+			_ = m.renderFrame(w, h, useColor)
+			for _, ev := range tuiDecodeKeys(fl.keys) {
+				act := m.handleKey(ev)
+				if act.switchProject && len(m.projects) > 0 {
+					nextName := m.projects[m.projIdx]
+					if np, err := NewProject(nextName, ProjectOpts{ReadConfig: true}); err == nil {
+						m.proj = np
+						m.noConfig = !Exists(np.ConfigFile)
+						m.snap = tuiLoadLocalSnapshot(np, m.noConfig, app.Clock.Now())
+					}
+				} else if act.reloadLocal {
+					m.snap = tuiLoadLocalSnapshot(m.proj, m.noConfig, app.Clock.Now())
+				}
+				if act.refreshGitHub && fl.liveGH && !m.offline && !m.noConfig && m.proj.Repo != "" {
+					issues, viewer, err := tuiFetchGitHubIssues(ctx, app.Runner, app.Environ, m.proj, m.snap.triage, m.snap.state.Agents, m.viewerCache)
+					m.viewerCache = viewer
+					if err != nil {
+						m.snap.issuesSource = "error"
+						m.snap.issuesErr = err.Error()
+					} else {
+						m.snap.issues = issues
+						m.snap.issuesSource = "github"
+						m.snap.issuesViewer = viewer
+						m.snap.issuesLoaded = true
+					}
+				}
+				_ = m.renderFrame(w, h, useColor)
+			}
+		}
+		fmt.Fprintln(app.Stdout, m.renderFrame(w, h, useColor))
+		return 0
+	}
+
+	// Interactive TTY mode.
+	inFile, inOK := app.Stdin.(*os.File)
+	outFile, outOK := app.Stdout.(*os.File)
+	if !inOK || !outOK || !tuiIsTTY(inFile) || !tuiIsTTY(outFile) {
+		return fail(fmt.Errorf("pr-coord %s: requires an interactive terminal (use --dump WxH for non-interactive snapshots)", cmd))
+	}
+
+	restore, err := tuiEnterRaw(inFile)
+	if err != nil {
+		return fail(fmt.Errorf("pr-coord %s: raw terminal mode: %w", cmd, err))
+	}
+	defer restore()
+
+	// Alt screen, hide cursor, optional SGR mouse tracking.
+	var initSeq strings.Builder
+	initSeq.WriteString("\x1b[?1049h\x1b[?25l\x1b[H")
+	if m.mouseEnabled {
+		initSeq.WriteString("\x1b[?1000h\x1b[?1006h")
+	}
+	_, _ = io.WriteString(outFile, initSeq.String())
+	defer func() {
+		var endSeq strings.Builder
+		if m.mouseEnabled {
+			endSeq.WriteString("\x1b[?1006l\x1b[?1000l")
+		}
+		endSeq.WriteString("\x1b[?25h\x1b[?1049l")
+		_, _ = io.WriteString(outFile, endSeq.String())
+	}()
+
+	runner := app.Runner
+	environ := slices.Clone(app.Environ)
+
+	// Input reader + buffered escape-sequence assembler so split CSI/mouse
+	// reports across reads are reassembled while lone Escape flushes promptly.
+	rawCh := make(chan []byte, 32)
+	go func() {
+		buf := make([]byte, 256)
+		for {
+			n, err := inFile.Read(buf)
+			if n > 0 {
+				chunk := make([]byte, n)
+				copy(chunk, buf[:n])
+				rawCh <- chunk
+			}
+			if err != nil {
+				close(rawCh)
+				return
+			}
+		}
+	}()
+
+	keyCh := make(chan tuiKeyEvent, 64)
+	go func() {
+		defer close(keyCh)
+		const escFlushDelay = 35 * time.Millisecond
+		var pending []byte
+		var flushTimer *time.Timer
+		var flushC <-chan time.Time
+		stopTimer := func() {
+			if flushTimer != nil {
+				if !flushTimer.Stop() {
+					select {
+					case <-flushTimer.C:
+					default:
+					}
+				}
+				flushTimer = nil
+				flushC = nil
+			}
+		}
+		armTimer := func() {
+			stopTimer()
+			flushTimer = time.NewTimer(escFlushDelay)
+			flushC = flushTimer.C
+		}
+		for {
+			select {
+			case chunk, ok := <-rawCh:
+				if !ok {
+					stopTimer()
+					if len(pending) > 0 {
+						evs, _ := tuiDecodeKeysStream(pending, true)
+						for _, ev := range evs {
+							keyCh <- ev
+						}
+					}
+					return
+				}
+				pending = append(pending, chunk...)
+				evs, rest := tuiDecodeKeysStream(pending, false)
+				pending = rest
+				for _, ev := range evs {
+					keyCh <- ev
+				}
+				if len(pending) > 0 {
+					armTimer()
+				} else {
+					stopTimer()
+				}
+			case <-flushC:
+				flushTimer = nil
+				flushC = nil
+				if len(pending) > 0 {
+					evs, _ := tuiDecodeKeysStream(pending, true)
+					pending = nil
+					for _, ev := range evs {
+						keyCh <- ev
+					}
+				}
+			}
+		}
+	}()
+
+	resizeCh, stopResize := tuiWatchResize()
+	defer stopResize()
+
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+
+	ticker := time.NewTicker(m.interval)
+	defer ticker.Stop()
+
+	// Async GitHub issue fetcher with reqSeq + context.CancelFunc.
+	issueCh := make(chan tuiIssueFetchResult, 4)
+	var issueWG sync.WaitGroup
+	var issueCancel context.CancelFunc
+	reqSeq := 0
+	startIssueFetch := func(p *Project, triage map[int]*TriageRow, agents []state.Agent, viewer string) {
+		if m.offline || m.noConfig || p == nil || p.Repo == "" {
+			return
+		}
+		if issueCancel != nil {
+			issueCancel()
+		}
+		reqSeq++
+		mySeq := reqSeq
+		var fctx context.Context
+		fctx, issueCancel = context.WithCancel(ctx)
+		m.refreshingGH = true
+		if !m.snap.issuesLoaded {
+			m.snap.issuesSource = "loading"
+		}
+		// Copy triage/agents references safely (immutable after load).
+		tCopy := triage
+		aCopy := agents
+		pCopy := p
+		issueWG.Add(1)
+		go func() {
+			defer issueWG.Done()
+			issues, v, err := tuiFetchGitHubIssues(fctx, runner, environ, pCopy, tCopy, aCopy, viewer)
+			res := tuiIssueFetchResult{seq: mySeq, proj: pCopy.Name, issues: issues, viewer: v}
+			if err != nil {
+				res.err = err.Error()
+			}
+			select {
+			case issueCh <- res:
+			case <-fctx.Done():
+			}
+		}()
+	}
+	defer func() {
+		if issueCancel != nil {
+			issueCancel()
+		}
+		issueWG.Wait()
+	}()
+
+	// Trigger initial background GitHub issue fetch so frame 0 shows honest "Loading...".
+	if !m.offline && !m.noConfig && m.proj != nil && m.proj.Repo != "" {
+		startIssueFetch(m.proj, m.snap.triage, m.snap.state.Agents, m.viewerCache)
+	}
+
+	draw := func() {
+		w, h := tuiTermSize(outFile)
+		frame := m.renderFrame(w, h, !m.noColor)
+		_, _ = io.WriteString(outFile, "\x1b[H"+strings.ReplaceAll(frame, "\n", "\r\n"))
+	}
+
+	draw()
+
+	for !m.quit {
+		select {
+		case <-ctx.Done():
+			m.quit = true
+		case <-sigCh:
+			m.quit = true
+		case <-resizeCh:
+			draw()
+		case <-ticker.C:
+			prevIssues := m.snap.issues
+			prevSource := m.snap.issuesSource
+			prevErr := m.snap.issuesErr
+			prevLoaded := m.snap.issuesLoaded
+			prevViewer := m.snap.issuesViewer
+			m.snap = tuiLoadLocalSnapshot(m.proj, m.noConfig, time.Now())
+			if prevLoaded || prevSource == "loading" || prevSource == "github" || prevSource == "error" {
+				m.snap.issues = prevIssues
+				m.snap.issuesSource = prevSource
+				m.snap.issuesErr = prevErr
+				m.snap.issuesLoaded = prevLoaded
+				m.snap.issuesViewer = prevViewer
+			}
+			if m.prViewOpen {
+				if pr, ok := m.findPR(m.prViewNum); ok {
+					m.reloadPRViewLogs(pr)
+				}
+			}
+			draw()
+		case res := <-issueCh:
+			if res.seq != reqSeq || m.proj == nil || res.proj != m.proj.Name {
+				continue // discard stale response
+			}
+			m.refreshingGH = false
+			if res.viewer != "" {
+				m.viewerCache = res.viewer
+			}
+			if res.err != "" {
+				m.snap.issuesSource = "error"
+				m.snap.issuesErr = res.err
+				m.snap.issues = tuiBuildTriageFallbackIssues(&m.snap)
+			} else {
+				m.snap.issues = res.issues
+				m.snap.issuesSource = "github"
+				m.snap.issuesErr = ""
+				m.snap.issuesViewer = res.viewer
+				m.snap.issuesLoaded = true
+			}
+			draw()
+		case ev, ok := <-keyCh:
+			if !ok {
+				m.quit = true
+				break
+			}
+			act := m.handleKey(ev)
+			if act.switchProject && len(m.projects) > 0 {
+				nextName := m.projects[m.projIdx]
+				if np, err := NewProject(nextName, ProjectOpts{ReadConfig: true}); err == nil {
+					if issueCancel != nil {
+						issueCancel()
+					}
+					m.proj = np
+					m.noConfig = !Exists(np.ConfigFile)
+					m.refreshingGH = false
+					m.cursor = [tuiTabCount]int{}
+					m.scroll = [tuiTabCount]int{}
+					m.prViewOpen = false
+					m.snap = tuiLoadLocalSnapshot(np, m.noConfig, time.Now())
+					if !m.offline && !m.noConfig && np.Repo != "" {
+						startIssueFetch(np, m.snap.triage, m.snap.state.Agents, m.viewerCache)
+					}
+				} else {
+					m.notice = "switch failed: " + err.Error()
+				}
+			} else if act.reloadLocal {
+				prevIssues := m.snap.issues
+				prevSource := m.snap.issuesSource
+				prevErr := m.snap.issuesErr
+				prevLoaded := m.snap.issuesLoaded
+				prevViewer := m.snap.issuesViewer
+				m.snap = tuiLoadLocalSnapshot(m.proj, m.noConfig, time.Now())
+				if !act.refreshGitHub && (prevLoaded || prevSource == "loading" || prevSource == "github" || prevSource == "error") {
+					m.snap.issues = prevIssues
+					m.snap.issuesSource = prevSource
+					m.snap.issuesErr = prevErr
+					m.snap.issuesLoaded = prevLoaded
+					m.snap.issuesViewer = prevViewer
+				}
+			}
+			if act.refreshGitHub {
+				m.offline = false
+				startIssueFetch(m.proj, m.snap.triage, m.snap.state.Agents, m.viewerCache)
+			}
+			if !m.quit {
+				draw()
+			}
+		}
+	}
+	return 0
+}

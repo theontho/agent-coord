@@ -1,0 +1,760 @@
+package main
+
+import (
+	"fmt"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
+)
+
+// ---------------------------------------------------------------- mouse layout & hit-testing
+
+type tuiColSpan struct {
+	start int // 1-based inclusive terminal column
+	end   int // 1-based inclusive terminal column
+}
+
+type tuiLayout struct {
+	lastWidth     int
+	lastHeight    int
+	tabRow        int // 1-based screen row of the tab header bar
+	tabZones      [tuiTabCount]tuiColSpan
+	bodyTopRow    int // 1-based inclusive top row of scrollable body
+	bodyBotRow    int // 1-based inclusive bottom row of scrollable body
+	listTab       tuiTab
+	listStartRow  int // 1-based screen row of the first visible selectable item
+	listStartIdx  int // model index of the first visible item (scroll offset)
+	listCount     int // number of visible selectable items
+	listRowStride int // rows per list item (default 1)
+}
+
+func (l *tuiLayout) setList(tab tuiTab, startRow, startIdx, count int) {
+	l.listTab = tab
+	l.listStartRow = startRow
+	l.listStartIdx = startIdx
+	l.listCount = count
+	l.listRowStride = 1
+}
+
+func (l *tuiLayout) hitTab(col, row int) (tuiTab, bool) {
+	if l.tabRow <= 0 || row != l.tabRow {
+		return tuiTabOverview, false
+	}
+	for i := tuiTab(0); i < tuiTabCount; i++ {
+		z := l.tabZones[i]
+		if z.start > 0 && col >= z.start && col <= z.end {
+			return i, true
+		}
+	}
+	return tuiTabOverview, false
+}
+
+func (l *tuiLayout) hitListRow(tab tuiTab, row int) (int, bool) {
+	if l.listTab != tab || l.listCount <= 0 || l.listStartRow <= 0 {
+		return 0, false
+	}
+	stride := l.listRowStride
+	if stride <= 0 {
+		stride = 1
+	}
+	if row < l.listStartRow || row >= l.listStartRow+l.listCount*stride {
+		return 0, false
+	}
+	return l.listStartIdx + (row-l.listStartRow)/stride, true
+}
+
+func (l *tuiLayout) inBody(row int) bool {
+	if l.bodyTopRow <= 0 || l.bodyBotRow < l.bodyTopRow {
+		return true
+	}
+	return row >= l.bodyTopRow && row <= l.bodyBotRow
+}
+
+// parseSGRMouse decodes an SGR mouse report starting at s[i] == 0x1b:
+//
+//	\x1b[<btn;col;rowM  (press / wheel / hover)
+//	\x1b[<btn;col;rowm  (release)
+//
+// Returns the event, bytes consumed, and ok.
+func parseSGRMouse(s string, i int) (tuiKeyEvent, int, bool) {
+	if i+5 >= len(s) || s[i] != 0x1b || s[i+1] != '[' || s[i+2] != '<' {
+		return tuiKeyEvent{}, 0, false
+	}
+	j := i + 3
+	for j < len(s) && s[j] != 'M' && s[j] != 'm' {
+		c := s[j]
+		if (c < '0' || c > '9') && c != ';' {
+			return tuiKeyEvent{}, 0, false
+		}
+		j++
+	}
+	if j >= len(s) {
+		return tuiKeyEvent{}, 0, false
+	}
+	parts := strings.Split(s[i+3:j], ";")
+	if len(parts) != 3 {
+		return tuiKeyEvent{}, 0, false
+	}
+	btn, err1 := strconv.Atoi(parts[0])
+	col, err2 := strconv.Atoi(parts[1])
+	row, err3 := strconv.Atoi(parts[2])
+	if err1 != nil || err2 != nil || err3 != nil {
+		return tuiKeyEvent{}, 0, false
+	}
+	return tuiKeyEvent{
+		kind:         keyMouse,
+		mouseBtn:     btn,
+		mouseCol:     col,
+		mouseRow:     row,
+		mouseRelease: s[j] == 'm',
+	}, (j - i) + 1, true
+}
+
+// parseX10Mouse decodes a legacy X10/normal mouse report \x1b[M<cb><cx><cy>.
+func parseX10Mouse(s string, i int) (tuiKeyEvent, int, bool) {
+	if i+5 >= len(s) || s[i] != 0x1b || s[i+1] != '[' || s[i+2] != 'M' {
+		return tuiKeyEvent{}, 0, false
+	}
+	cb := int(s[i+3]) - 32
+	cx := int(s[i+4]) - 32
+	cy := int(s[i+5]) - 32
+	if cb < 0 || cx < 1 || cy < 1 {
+		return tuiKeyEvent{}, 0, false
+	}
+	rel := (cb & 3) == 3
+	return tuiKeyEvent{
+		kind:         keyMouse,
+		mouseBtn:     cb,
+		mouseCol:     cx,
+		mouseRow:     cy,
+		mouseRelease: rel,
+	}, 6, true
+}
+
+// ---------------------------------------------------------------- privacy redaction (--privacy 0|1|2, p key)
+
+// tuiPrivacyLabel returns a short display label for privacy levels 0..2.
+func tuiPrivacyLabel(level int) string {
+	switch level {
+	case 1:
+		return "names"
+	case 2:
+		return "all"
+	default:
+		return "off"
+	}
+}
+
+type tuiPrivacyRedactor struct {
+	level        int
+	maps         map[string]map[string]string
+	replacements map[string]string
+	repKeys      []string
+	repDirty     bool
+}
+
+func newTuiPrivacyRedactor(level int) *tuiPrivacyRedactor {
+	return &tuiPrivacyRedactor{
+		level:        level,
+		maps:         make(map[string]map[string]string),
+		replacements: make(map[string]string),
+	}
+}
+
+func (r *tuiPrivacyRedactor) remember(raw, alias string) {
+	raw = strings.TrimSpace(raw)
+	if len(raw) < 2 || raw == alias || raw == "default" || raw == "local" || raw == "main" || raw == "master" {
+		return
+	}
+	if _, ok := r.replacements[raw]; !ok {
+		r.replacements[raw] = alias
+		r.repDirty = true
+	}
+}
+
+func (r *tuiPrivacyRedactor) alias(kind, raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "-" || raw == "unknown" || raw == "local" {
+		return raw
+	}
+	m := r.maps[kind]
+	if m == nil {
+		m = make(map[string]string)
+		r.maps[kind] = m
+	}
+	if v, ok := m[raw]; ok {
+		return v
+	}
+	v := fmt.Sprintf("%s-%d", kind, len(m)+1)
+	m[raw] = v
+	r.remember(raw, v)
+	return v
+}
+
+func (r *tuiPrivacyRedactor) project(name string) string {
+	name = strings.TrimSpace(name)
+	if name == "" || name == "-" {
+		return name
+	}
+	return r.alias("proj", name)
+}
+
+func (r *tuiPrivacyRedactor) repo(full string) string {
+	full = strings.TrimSpace(full)
+	if full == "" || full == "-" {
+		return full
+	}
+	if org, name, ok := strings.Cut(full, "/"); ok {
+		ao := r.alias("org", org)
+		ar := r.alias("repo", name)
+		joined := ao + "/" + ar
+		r.remember(full, joined)
+		return joined
+	}
+	return r.alias("repo", full)
+}
+
+func (r *tuiPrivacyRedactor) host(h string) string {
+	h = strings.TrimSpace(h)
+	if h == "" || h == "-" || h == "unknown" || h == "landing train" {
+		return h
+	}
+	return r.alias("host", h)
+}
+
+// hostAlias binds multiple identifiers (key, display name, SSH alias) to the
+// same deterministic host-N alias.
+func (r *tuiPrivacyRedactor) registerHostAliases(canonical string, aliases ...string) string {
+	a := r.host(canonical)
+	if a == "" || a == canonical {
+		return a
+	}
+	m := r.maps["host"]
+	for _, al := range aliases {
+		al = strings.TrimSpace(al)
+		if al == "" || al == "-" {
+			continue
+		}
+		if _, exists := m[al]; !exists {
+			m[al] = a
+		}
+		r.remember(al, a)
+	}
+	return a
+}
+
+func (r *tuiPrivacyRedactor) branch(b string) string {
+	b = strings.TrimSpace(b)
+	if b == "" || b == "-" {
+		return b
+	}
+	return r.alias("branch", b)
+}
+
+func (r *tuiPrivacyRedactor) user(u string) string {
+	u = strings.TrimSpace(u)
+	if u == "" || u == "-" {
+		return u
+	}
+	if strings.Contains(u, "@") {
+		return r.alias("user", u) + "@example"
+	}
+	return r.alias("user", u)
+}
+
+func (r *tuiPrivacyRedactor) agent(a string) string {
+	a = strings.TrimSpace(a)
+	if a == "" || a == "-" {
+		return a
+	}
+	return r.alias("agent", a)
+}
+
+func (r *tuiPrivacyRedactor) sha(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" || s == "-" {
+		return s
+	}
+	if r.level < 2 {
+		return s
+	}
+	return r.alias("sha", s)
+}
+
+func (r *tuiPrivacyRedactor) label(lab, machinePrefix string) string {
+	lab = strings.TrimSpace(lab)
+	if lab == "" {
+		return ""
+	}
+	if machinePrefix != "" && strings.HasPrefix(strings.ToLower(lab), strings.ToLower(machinePrefix)) {
+		hostPart := lab[len(machinePrefix):]
+		return machinePrefix + r.host(hostPart)
+	}
+	return r.scrubText(lab)
+}
+
+var (
+	reEmail     = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
+	reHomePath  = regexp.MustCompile(`(/(?:Users|home)/[^\s,;:'"()]+|[A-Za-z]:\\Users\\[^\s,;:'"()]+)`)
+	rePrivHost  = regexp.MustCompile(`[A-Za-z0-9][A-Za-z0-9._\-]*\.(?:ts\.net|localdomain|local|lan|internal|corp|home\.arpa)\b`)
+	reGitHubURL = regexp.MustCompile(`https?://github\.com/([A-Za-z0-9_.\-]+)/([A-Za-z0-9_.\-]+)`)
+	reDollarAmt = regexp.MustCompile(`\$\s?[0-9][0-9,]*(?:\.[0-9]+)?`)
+	reHexSHA    = regexp.MustCompile(`\b[0-9a-f]{7,40}\b`)
+)
+
+func (r *tuiPrivacyRedactor) scrubText(s string) string {
+	if s == "" || r.level <= 0 {
+		return s
+	}
+	out := reGitHubURL.ReplaceAllStringFunc(s, func(m string) string {
+		sub := reGitHubURL.FindStringSubmatch(m)
+		if len(sub) == 3 {
+			return "https://github.com/" + r.repo(sub[1]+"/"+sub[2])
+		}
+		return m
+	})
+	out = reEmail.ReplaceAllStringFunc(out, func(m string) string {
+		return r.alias("user", m) + "@example"
+	})
+	out = reHomePath.ReplaceAllStringFunc(out, func(m string) string {
+		return "~/" + r.alias("path", m)
+	})
+	out = rePrivHost.ReplaceAllStringFunc(out, func(m string) string {
+		return r.alias("host", m)
+	})
+	// Replace any remembered project/repo/host/branch/user/agent identifiers
+	// longest-first so compound strings match cleanly.
+	if len(r.replacements) > 0 {
+		if r.repDirty {
+			r.repKeys = make([]string, 0, len(r.replacements))
+			for k := range r.replacements {
+				r.repKeys = append(r.repKeys, k)
+			}
+			sort.Slice(r.repKeys, func(i, j int) bool {
+				if len(r.repKeys[i]) != len(r.repKeys[j]) {
+					return len(r.repKeys[i]) > len(r.repKeys[j])
+				}
+				return r.repKeys[i] < r.repKeys[j]
+			})
+			r.repDirty = false
+		}
+		for _, k := range r.repKeys {
+			if strings.Contains(out, k) {
+				out = strings.ReplaceAll(out, k, r.replacements[k])
+			}
+		}
+	}
+	if r.level >= 2 {
+		out = reHexSHA.ReplaceAllStringFunc(out, func(m string) string {
+			return r.alias("sha", m)
+		})
+	}
+	return out
+}
+
+func (r *tuiPrivacyRedactor) redactFreeText(s string) string {
+	if s == "" || r.level <= 0 {
+		return s
+	}
+	if r.level >= 2 {
+		return "(redacted)"
+	}
+	return r.scrubText(s)
+}
+
+// tuiRedactSnapshot produces a redacted display copy of snap for the given
+// privacy level (1 or 2) without mutating snap or any slice/map it owns.
+func tuiRedactSnapshot(snap tuiSnapshot, level int) (tuiSnapshot, *tuiPrivacyRedactor) {
+	if level <= 0 {
+		return snap, nil
+	}
+	r := newTuiPrivacyRedactor(level)
+	out := snap
+
+	// Register core project/repo/baseBranch/host identifiers first so scrubText
+	// can catch them anywhere in notes, URLs, logs, or banners.
+	out.projectName = r.project(snap.projectName)
+	out.repo = r.repo(snap.repo)
+	out.baseBranch = r.branch(snap.baseBranch)
+	if snap.webURL != "" {
+		out.webURL = r.scrubText(snap.webURL)
+	}
+	if snap.dataDir != "" {
+		out.dataDir = "~/" + r.alias("path", snap.dataDir)
+	}
+	if snap.configFile != "" {
+		out.configFile = "~/" + r.alias("path", snap.configFile)
+	}
+	if snap.formatBanner != "" {
+		out.formatBanner = r.scrubText(snap.formatBanner)
+	}
+	if snap.loadErr != "" {
+		out.loadErr = r.scrubText(snap.loadErr)
+	}
+	if snap.issuesErr != "" {
+		out.issuesErr = r.scrubText(snap.issuesErr)
+	}
+	if snap.issuesViewer != "" {
+		out.issuesViewer = r.user(snap.issuesViewer)
+	}
+
+	// Pre-register hosts, authors, branches, and agents so scrubText catches
+	// them anywhere in headlines, notes, questions, events, or logs regardless
+	// of field iteration order.
+	for _, h := range snap.hosts {
+		r.registerHostAliases(h.Key, h.Display, h.SSH)
+	}
+	for _, p := range snap.prs {
+		r.user(p.Author)
+		r.branch(p.Branch)
+		r.host(p.Machine)
+	}
+	for _, is := range snap.issues {
+		r.user(is.Author)
+		for _, u := range is.Assignees {
+			r.user(u)
+		}
+		r.host(is.AssignedHost)
+		r.agent(is.ActiveAgent)
+	}
+	if snap.state != nil {
+		for _, a := range snap.state.Agents {
+			r.agent(a.Name)
+			r.host(a.Machine)
+		}
+	}
+	for _, q := range snap.agentQuestions {
+		r.agent(q.Agent)
+	}
+
+	// Clone and redact state.State.
+	if snap.state != nil {
+		st := *snap.state
+		st.Headline = r.redactFreeText(st.Headline)
+		if len(st.ControllerLocks) > 0 {
+			locks := make([]string, len(st.ControllerLocks))
+			for i, lk := range st.ControllerLocks {
+				locks[i] = r.host(lk)
+			}
+			st.ControllerLocks = locks
+		}
+		if len(st.Agents) > 0 {
+			agents := make([]state.Agent, len(st.Agents))
+			for i, a := range st.Agents {
+				a.Name = r.agent(a.Name)
+				a.Machine = r.host(a.Machine)
+				a.Task = r.redactFreeText(a.Task)
+				agents[i] = a
+			}
+			st.Agents = agents
+		}
+		if len(st.Certs) > 0 {
+			certs := make([]state.Cert, len(st.Certs))
+			for i, c := range st.Certs {
+				c.Host = r.host(c.Host)
+				c.SHA = r.sha(c.SHA)
+				certs[i] = c
+			}
+			st.Certs = certs
+		}
+		if len(st.Runs) > 0 {
+			runs := make([]state.Run, len(st.Runs))
+			for i, rn := range st.Runs {
+				rn.Host = r.host(rn.Host)
+				rn.Label = r.redactFreeText(rn.Label)
+				rn.Cmd = r.redactFreeText(rn.Cmd)
+				runs[i] = rn
+			}
+			st.Runs = runs
+		}
+		if len(st.Log) > 0 {
+			lg := make([]state.LogEntry, len(st.Log))
+			for i, e := range st.Log {
+				e.Text = r.redactFreeText(e.Text)
+				lg[i] = e
+			}
+			st.Log = lg
+		}
+		out.state = &st
+	}
+
+	// Redact hosts.
+	if len(snap.hosts) > 0 {
+		hosts := make([]tuiHostRow, len(snap.hosts))
+		for i, h := range snap.hosts {
+			alias := r.host(h.Key)
+			h.Key = alias
+			h.Display = alias
+			if h.SSH != "" {
+				h.SSH = alias
+			}
+			h.Description = r.scrubText(h.Description)
+			h.Task = r.redactFreeText(h.Task)
+			if h.Probe != nil {
+				p := *h.Probe
+				p.Summary = r.redactFreeText(p.Summary)
+				if len(p.Leases) > 0 {
+					ls := make([]state.Lease, len(p.Leases))
+					for j, l := range p.Leases {
+						l.Label = r.redactFreeText(l.Label)
+						if l.Unit != "" {
+							l.Unit = r.alias("unit", l.Unit)
+						}
+						if level >= 2 && l.ID != "" {
+							l.ID = r.alias("lease", l.ID)
+						}
+						if len(l.Warnings) > 0 {
+							ws := make([]string, len(l.Warnings))
+							for k, w := range l.Warnings {
+								ws[k] = r.redactFreeText(w)
+							}
+							l.Warnings = ws
+						}
+						ls[j] = l
+					}
+					p.Leases = ls
+				}
+				if len(p.Locks) > 0 {
+					lks := make([]string, len(p.Locks))
+					for j, lk := range p.Locks {
+						lks[j] = r.alias("lock", lk)
+					}
+					p.Locks = lks
+				}
+				h.Probe = &p
+			}
+			if len(h.Certs) > 0 {
+				cs := make([]state.Cert, len(h.Certs))
+				for j, c := range h.Certs {
+					c.Host = r.host(c.Host)
+					c.SHA = r.sha(c.SHA)
+					cs[j] = c
+				}
+				h.Certs = cs
+			}
+			if len(h.Runs) > 0 {
+				rs := make([]state.Run, len(h.Runs))
+				for j, rn := range h.Runs {
+					rn.Host = r.host(rn.Host)
+					rn.Label = r.redactFreeText(rn.Label)
+					rn.Cmd = r.redactFreeText(rn.Cmd)
+					rs[j] = rn
+				}
+				h.Runs = rs
+			}
+			if len(h.Agents) > 0 {
+				as := make([]state.Agent, len(h.Agents))
+				for j, a := range h.Agents {
+					a.Name = r.agent(a.Name)
+					a.Machine = r.host(a.Machine)
+					a.Task = r.redactFreeText(a.Task)
+					as[j] = a
+				}
+				h.Agents = as
+			}
+			hosts[i] = h
+		}
+		out.hosts = hosts
+	}
+
+	// Redact PR rows.
+	if len(snap.prs) > 0 {
+		prs := make([]tuiPRRow, len(snap.prs))
+		for i, p := range snap.prs {
+			p.Author = r.user(p.Author)
+			p.Branch = r.branch(p.Branch)
+			p.Head = r.sha(p.Head)
+			p.Machine = r.host(p.Machine)
+			p.Title = r.redactFreeText(p.Title)
+			p.Note = r.redactFreeText(p.Note)
+			if len(p.Labels) > 0 {
+				labs := make([]string, len(p.Labels))
+				for j, lab := range p.Labels {
+					labs[j] = r.label(lab, snap.machinePrefix)
+				}
+				p.Labels = labs
+			}
+			if len(p.Failing) > 0 {
+				fs := make([]string, len(p.Failing))
+				for j, f := range p.Failing {
+					fs[j] = r.scrubText(f)
+				}
+				p.Failing = fs
+			}
+			if p.Train != nil {
+				tr := *p.Train
+				tr.Head = r.sha(tr.Head)
+				if tr.Worktree != "" {
+					tr.Worktree = "~/" + r.alias("path", tr.Worktree)
+				}
+				tr.Note = r.redactFreeText(tr.Note)
+				p.Train = &tr
+			}
+			if len(p.Certs) > 0 {
+				cs := make([]state.Cert, len(p.Certs))
+				for j, c := range p.Certs {
+					c.Host = r.host(c.Host)
+					c.SHA = r.sha(c.SHA)
+					cs[j] = c
+				}
+				p.Certs = cs
+			}
+			if len(p.CertRows) > 0 {
+				crs := make([]tuiPRCertRow, len(p.CertRows))
+				for j, cr := range p.CertRows {
+					cr.Cert.Host = r.host(cr.Cert.Host)
+					cr.Cert.SHA = r.sha(cr.Cert.SHA)
+					crs[j] = cr
+				}
+				p.CertRows = crs
+			}
+			if len(p.Conflicts) > 0 {
+				cf := make([]tuiPRConflict, len(p.Conflicts))
+				for j, c := range p.Conflicts {
+					c.OtherTitle = r.redactFreeText(c.OtherTitle)
+					if len(c.Files) > 0 {
+						fl := make([]string, len(c.Files))
+						for k, f := range c.Files {
+							if level >= 2 {
+								fl[k] = r.alias("file", f)
+							} else {
+								fl[k] = r.scrubText(f)
+							}
+						}
+						c.Files = fl
+					}
+					cf[j] = c
+				}
+				p.Conflicts = cf
+			}
+			prs[i] = p
+		}
+		out.prs = prs
+	}
+
+	// Redact issues.
+	if len(snap.issues) > 0 {
+		issues := make([]tuiIssueRow, len(snap.issues))
+		for i, is := range snap.issues {
+			is.Author = r.user(is.Author)
+			is.AssignedHost = r.host(is.AssignedHost)
+			is.ActiveAgent = r.agent(is.ActiveAgent)
+			is.Title = r.redactFreeText(is.Title)
+			is.URL = r.scrubText(is.URL)
+			if is.EligDetail != "" {
+				is.EligDetail = r.scrubText(is.EligDetail)
+			}
+			if len(is.Assignees) > 0 {
+				as := make([]string, len(is.Assignees))
+				for j, u := range is.Assignees {
+					as[j] = r.user(u)
+				}
+				is.Assignees = as
+			}
+			if len(is.Labels) > 0 {
+				labs := make([]string, len(is.Labels))
+				for j, lab := range is.Labels {
+					labs[j] = r.label(lab, snap.machinePrefix)
+				}
+				is.Labels = labs
+			}
+			issues[i] = is
+		}
+		out.issues = issues
+	}
+
+	// Redact questions & agent questions.
+	redactQuestions := func(src []state.Question) []state.Question {
+		if len(src) == 0 {
+			return nil
+		}
+		dst := make([]state.Question, len(src))
+		for i, q := range src {
+			q.Agent = r.agent(q.Agent)
+			q.Question = r.redactFreeText(q.Question)
+			q.Default = r.redactFreeText(q.Default)
+			q.Blocks = r.redactFreeText(q.Blocks)
+			q.Answer = r.redactFreeText(q.Answer)
+			dst[i] = q
+		}
+		return dst
+	}
+	out.questions = redactQuestions(snap.questions)
+	out.agentQuestions = redactQuestions(snap.agentQuestions)
+
+	// Redact unified events list.
+	if len(snap.events) > 0 {
+		evs := make([]tuiEventRow, len(snap.events))
+		for i, ev := range snap.events {
+			ev.Agent = r.agent(ev.Agent)
+			ev.Title = r.redactFreeText(ev.Title)
+			ev.Default = r.redactFreeText(ev.Default)
+			ev.Blocks = r.redactFreeText(ev.Blocks)
+			ev.Answer = r.redactFreeText(ev.Answer)
+			ev.URL = r.scrubText(ev.URL)
+			if level >= 2 && ev.ID != "" && (ev.Kind == "event") {
+				ev.ID = r.alias("ev", ev.ID)
+			} else if ev.ID != "" {
+				ev.ID = r.scrubText(ev.ID)
+			}
+			evs[i] = ev
+		}
+		out.events = evs
+	}
+
+	return out, r
+}
+
+// tuiRedactLogTail returns a privacy-redacted copy of a log tail without
+// mutating the underlying cached log tail.
+func (r *tuiPrivacyRedactor) redactLogTail(t tuiLogTail) tuiLogTail {
+	if r == nil || r.level <= 0 {
+		return t
+	}
+	out := t
+	if out.Path != "" {
+		out.Path = "~/" + r.alias("path", out.Path)
+	}
+	if r.level >= 2 && out.Name != "" {
+		out.Name = r.alias("log", out.Name) + ".log"
+	} else if out.Name != "" {
+		out.Name = r.scrubText(out.Name)
+	}
+	if out.Err != "" {
+		out.Err = r.scrubText(out.Err)
+	}
+	if len(t.Lines) > 0 {
+		lines := make([]string, len(t.Lines))
+		for i, l := range t.Lines {
+			if r.level >= 2 {
+				lines[i] = "(redacted log line)"
+			} else {
+				lines[i] = r.scrubText(l)
+			}
+		}
+		out.Lines = lines
+	}
+	return out
+}
+
+// tuiMaskMoneyLine masks dollar amounts ($123.45 -> $***) in rendered text at
+// privacy level 2 while preserving exact visible width so box borders and
+// table columns never shift.
+func tuiMaskMoneyLine(line string) string {
+	return reDollarAmt.ReplaceAllStringFunc(line, func(m string) string {
+		n := len(m)
+		switch {
+		case n <= 2:
+			return "$*"[:n]
+		case n == 3:
+			return "$**"
+		case n == 4:
+			return "$***"
+		default:
+			return strings.Repeat(" ", n-4) + "$***"
+		}
+	})
+}

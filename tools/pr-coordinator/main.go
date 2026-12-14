@@ -29,6 +29,8 @@ type commandSpec struct{ name, desc string }
 // moduleCommands are implemented in the modules, in
 // help order. Implementations register themselves in commandImpls.
 var moduleCommands = []commandSpec{
+	{"tui", "interactive bedside-styled terminal dashboard"},
+	{"top", "alias for tui"},
 	{"dashboard", "serve the PR, lifecycle and test pages"},
 	{"azure-budget", "show or refresh Azure credit estimates"},
 	{"train", "hand ready PRs to the landing train"},
@@ -564,7 +566,8 @@ func runMain(ctx context.Context, argv []string) (code int) {
 		}
 	}()
 	top := newCommandLine("", "COMMAND [ARGS...]", "Operate one configured pull request coordination project.")
-	project := app.Getenv("PR_COORD_PROJECT")
+	envProject := app.Getenv("PR_COORD_PROJECT")
+	project := envProject
 	if project == "" {
 		project = "default"
 	}
@@ -586,20 +589,42 @@ func runMain(ctx context.Context, argv []string) (code int) {
 		}
 		return 2
 	}
+	projectFlagSet := false
+	top.FlagSet.Visit(func(f *flag.Flag) {
+		if f.Name == "project" {
+			projectFlagSet = true
+		}
+	})
 	if *showVersion || (top.NArg() > 0 && top.Arg(0) == "version") {
 		fmt.Fprintln(app.Stdout, versionString())
 		return 0
 	}
 	if top.NArg() == 0 {
-		fmt.Fprintln(app.Stderr, "pr-coord: missing command")
+		if app.Stdin == os.Stdin && app.Stdout == os.Stdout && tuiIsTTY(os.Stdin) && tuiIsTTY(os.Stdout) {
+			return tuiLaunch(ctx, "tui", tuiLaunchOpts{
+				Project:         project,
+				ProjectExplicit: projectFlagSet || envProject != "",
+				ConfigFile:      *configFile,
+				DataDir:         *dataDir,
+			}, nil)
+		}
+		top.SetOutput(app.Stdout)
 		top.Usage()
-		return 2
+		return 0
 	}
 	cmd, args := top.Arg(0), top.Args()[1:]
 	if _, ok := help[cmd]; !ok {
 		fmt.Fprintf(app.Stderr, "pr-coord: unknown command %q\n", cmd)
 		top.Usage()
 		return 2
+	}
+	if cmd == "tui" || cmd == "top" {
+		return tuiLaunch(ctx, cmd, tuiLaunchOpts{
+			Project:         project,
+			ProjectExplicit: projectFlagSet || envProject != "",
+			ConfigFile:      *configFile,
+			DataDir:         *dataDir,
+		}, args)
 	}
 	helpArgs := args
 	for i, a := range args {
