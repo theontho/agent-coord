@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"math"
@@ -119,19 +120,29 @@ func makeTuiPalette(color bool) tuiPalette {
 // tuiSnapshot holds all data rendered by a TUI frame (immutable once sent over
 // channels from background refresh goroutines).
 type tuiSnapshot struct {
-	now         int64
-	host        string
-	status      map[string]any
-	statusErr   string
-	usage       UsageReport
-	usageBy     string
-	linked      LinkedUsageReport
-	bedsideDS   *BedsideDataset
-	bedsideRows []BedsideCompareRow
-	bedsideErr  string
-	quotas      []AccountQuota
-	quotaAt     int64
-	quotaErr    string
+	now            int64
+	host           string
+	loadedStatus   bool
+	loadedUsage    bool
+	loadedQuotas   bool
+	loadedStorage  bool
+	status         map[string]any
+	statusErr      string
+	usage          UsageReport
+	usageBy        string
+	linked         LinkedUsageReport
+	bedsideDS      *BedsideDataset
+	bedsideRows    []BedsideCompareRow
+	bedsideErr     string
+	quotas         []AccountQuota
+	quotaAt        int64
+	quotaErr       string
+	providerStatus ProviderStatusReport
+	orgCredits     *OrgCreditReport
+	allAnalytics   ProviderAnalyticsSummary
+	provAnalytics  map[string]ProviderAnalyticsSummary
+	storage        *AgentStorageReport
+	fleet          *FleetSnapshot
 }
 
 type tuiModel struct {
@@ -141,6 +152,11 @@ type tuiModel struct {
 	agentIdx        int // 0 = all, 1..len(AgentKinds)
 	drillFromAgent  bool
 	showBedside     bool
+	chartByCost     bool
+	fleetEnabled    bool
+	hostsSpec       string
+	fleetPeers      []string
+	fleetCache      *FleetCache
 	showHelp        bool
 	detailOpen      [tuiTabCount]bool
 	cursor          [tuiTabCount]int
@@ -158,14 +174,20 @@ type tuiModel struct {
 }
 
 func newTuiModel(a *Args, cfg *ElasticConfig) *tuiModel {
+	peers := DiscoverFleetHosts(cfg, a.Hosts)
 	m := &tuiModel{
-		tab:         parseTuiTab(a.Tab),
-		winIdx:      1, // 7d
-		localOnly:   a.Local,
-		bedsideDir:  firstNonEmpty(a.BedsideDir, cfg.BedsideDir),
-		devBar:      devBuildBarText(),
-		prCoordDirs: cfg.PRCoordDirs,
-		jobsDir:     filepath.Join(filepath.Dir(StateFile), "jobs"),
+		tab:          parseTuiTab(a.Tab),
+		winIdx:       1, // 7d
+		chartByCost:  true,
+		hostsSpec:    a.Hosts,
+		fleetPeers:   peers,
+		fleetEnabled: HasRemoteFleetHosts(peers),
+		fleetCache:   NewFleetCache(DefaultFleetCacheTTL),
+		localOnly:    a.Local,
+		bedsideDir:   firstNonEmpty(a.BedsideDir, cfg.BedsideDir),
+		devBar:       devBuildBarText(),
+		prCoordDirs:  cfg.PRCoordDirs,
+		jobsDir:      filepath.Join(filepath.Dir(StateFile), "jobs"),
 	}
 	if a.Since != nil {
 		m.winIdx = nearestTuiWindow(*a.Since)
@@ -437,6 +459,25 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 				return true, false, false
 			}
 			m.notice = "bedside comparison: off"
+		case 'c':
+			m.chartByCost = !m.chartByCost
+			if m.chartByCost {
+				m.notice = "trend chart: cost (USD)"
+			} else {
+				m.notice = "trend chart: tokens"
+			}
+		case 'f':
+			if !HasRemoteFleetHosts(m.fleetPeers) {
+				m.notice = "no fleet peers configured (use --hosts H1,H2 or [fleet] in config.toml)"
+			} else {
+				m.fleetEnabled = !m.fleetEnabled
+				if m.fleetEnabled {
+					m.notice = "fleet mode: on"
+				} else {
+					m.notice = "fleet mode: local only"
+				}
+				return true, false, false
+			}
 		case 'r':
 			m.notice = "refreshing..."
 			return false, true, false
@@ -776,6 +817,12 @@ func (m *tuiModel) renderFrame(width, height int, useColor bool) string {
 	lines = append(lines, m.renderHeader(width, pal))
 	lines = append(lines, pal.dim+strings.Repeat("─", width)+pal.reset)
 
+	// Optional degraded provider status banner (silent when all operational).
+	if warn := FormatDegradedStatusSummary(m.snap.providerStatus); warn != "" && bodyH >= 8 {
+		lines = append(lines, " "+pal.yellow+"! Status: "+truncateRunes(warn, max(12, width-12))+pal.reset)
+		bodyH--
+	}
+
 	var body []string
 	if m.showHelp {
 		body = m.renderHelp(width, bodyH, pal)
@@ -1047,6 +1094,12 @@ func (m *tuiModel) renderOverview(width, height int, pal tuiPalette) []string {
 }
 
 func (m *tuiModel) hostRightNote(compact bool) string {
+	if !m.snap.loadedStatus {
+		if compact {
+			return "..."
+		}
+		return "loading..."
+	}
 	if m.snap.status == nil {
 		if m.snap.statusErr != "" {
 			return "offline"
@@ -1059,12 +1112,22 @@ func (m *tuiModel) hostRightNote(compact bool) string {
 	if compact {
 		return fmt.Sprintf("%dL %dQ", leases, waiting)
 	}
-	return fmt.Sprintf("%d leases │ %d queued │ %d locks", leases, waiting, locks)
+	note := fmt.Sprintf("%d leases │ %d queued │ %d locks", leases, waiting, locks)
+	if m.snap.storage != nil && m.snap.storage.HumanBytes != "" {
+		note += " │ storage " + m.snap.storage.HumanBytes
+	}
+	return note
 }
 
 func (m *tuiModel) quotaRightNote(compact bool) string {
 	if m.refreshingQuota {
 		return "probing..."
+	}
+	if !m.snap.loadedQuotas {
+		if compact {
+			return "..."
+		}
+		return "loading..."
 	}
 	if m.snap.quotaAt > 0 && m.snap.now > 0 {
 		age := max(int64(0), m.snap.now-m.snap.quotaAt)
@@ -1086,6 +1149,9 @@ func (m *tuiModel) quotaRightNote(compact bool) string {
 }
 
 func (m *tuiModel) buildHostSummaryLines(innerW int, pal tuiPalette) []string {
+	if !m.snap.loadedStatus {
+		return []string{" " + pal.dim + "Loading coordinator status..." + pal.reset}
+	}
 	st := m.snap.status
 	if st == nil {
 		msg := "service offline (local usage & cached quotas)"
@@ -1146,11 +1212,19 @@ func (m *tuiModel) buildHostSummaryLines(innerW int, pal tuiPalette) []string {
 		lines = append(lines, fmt.Sprintf(" %sPSI avg10: cpu %4.1f%%  mem %4.1f%%  io %4.1f%%%s",
 			pal.dim, cpuSome, memSome, ioSome, pal.reset))
 	}
+	if m.snap.fleet != nil && len(m.snap.fleet.Hosts) > 1 {
+		if strip := FormatFleetHostStrip(*m.snap.fleet, max(20, innerW-9)); strip != "" {
+			lines = append(lines, " "+pal.cyan+"Fleet:"+pal.reset+" "+strip)
+		}
+	}
 	return lines
 }
 
 func (m *tuiModel) buildCompactQuotaLines(innerW, maxRows int, pal tuiPalette) []string {
 	if len(m.snap.quotas) == 0 {
+		if !m.snap.loadedQuotas || m.refreshingQuota {
+			return []string{" " + pal.dim + "Loading quotas..." + pal.reset}
+		}
 		msg := "No cached quotas yet. Press R to probe."
 		if innerW < 38 {
 			msg = "No quotas (press R)"
@@ -1180,8 +1254,15 @@ func (m *tuiModel) buildCompactQuotaLines(innerW, maxRows int, pal tuiPalette) [
 			continue
 		}
 		if len(q.Windows) == 0 {
-			plan := firstNonEmpty(q.Plan, q.Source)
-			rows = append(rows, fmt.Sprintf(" %-*s %s%s%s", nameW, truncateRunes(label, nameW), pal.dim, truncateRunes(plan, max(8, innerW-nameW-3)), pal.reset))
+			info := firstNonEmpty(q.Plan, q.Source)
+			if q.Note != "" && !compact {
+				if info != "" && info != q.Note {
+					info += " — " + q.Note
+				} else {
+					info = q.Note
+				}
+			}
+			rows = append(rows, fmt.Sprintf(" %-*s %s%s%s", nameW, truncateRunes(label, nameW), pal.dim, truncateRunes(info, max(8, innerW-nameW-3)), pal.reset))
 			continue
 		}
 		best := q.Windows[0]
@@ -1229,6 +1310,9 @@ func (m *tuiModel) buildCompactQuotaLines(innerW, maxRows int, pal tuiPalette) [
 func (m *tuiModel) buildCompactUsageLines(innerW, maxRows int, pal tuiPalette) []string {
 	rep := m.snap.usage
 	if len(rep.Rows) == 0 {
+		if !m.snap.loadedUsage || m.refreshingUsage {
+			return []string{" " + pal.dim + "Loading token usage..." + pal.reset}
+		}
 		return []string{" " + pal.dim + "No token usage in " + m.sinceLabel() + "." + pal.reset}
 	}
 	totTok := max(int64(1), rep.Totals.Total)
@@ -1326,7 +1410,11 @@ func (m *tuiModel) buildActiveActivityLines(innerW, maxRows int, pal tuiPalette)
 		}
 	}
 	if len(rows) == 0 {
-		rows = append(rows, " "+pal.dim+"No active leases or recent sessions."+pal.reset)
+		if !m.snap.loadedStatus || !m.snap.loadedUsage {
+			rows = append(rows, " "+pal.dim+"Loading leases & live sessions..."+pal.reset)
+		} else {
+			rows = append(rows, " "+pal.dim+"No active leases or recent sessions."+pal.reset)
+		}
 	}
 	return rows
 }
@@ -1359,11 +1447,19 @@ func (m *tuiModel) renderUsage(width, height int, pal tuiPalette) []string {
 	if m.detailOpen[tuiTabUsage] && len(rep.Rows) > 0 && height-extraH >= 12 {
 		extraH += 6
 	}
+	showTrend := len(m.snap.allAnalytics.Daily) > 0 && height-extraH >= 20 && !compact
+	if showTrend {
+		extraH += 7
+	}
 	bodyH := max(4, height-extraH-2)
 
 	var body []string
 	if len(rep.Rows) == 0 {
-		body = append(body, " "+pal.dim+"No token usage found in this window."+pal.reset)
+		if !m.snap.loadedUsage || m.refreshingUsage {
+			body = append(body, " "+pal.dim+"Loading token usage..."+pal.reset)
+		} else {
+			body = append(body, " "+pal.dim+"No token usage found in this window."+pal.reset)
+		}
 	} else {
 		visRows := max(1, bodyH-2) // header + totals line
 		m.clampScroll(tuiTabUsage, len(rep.Rows), visRows)
@@ -1430,6 +1526,28 @@ func (m *tuiModel) renderUsage(width, height int, pal tuiPalette) []string {
 	}
 
 	out := tuiBox(title, right, body, width, pal)
+
+	if showTrend && height-len(out) >= 7 {
+		byCost := m.chartByCost && m.snap.allAnalytics.Window30dHasCost
+		mode := "cost"
+		if !byCost {
+			mode = "tokens"
+		}
+		chartRight := fmt.Sprintf("%s (c:toggle) │ 30d: %s %s",
+			mode, humanTokens(m.snap.allAnalytics.Window30dTokens),
+			humanCost(func() *float64 {
+				if !m.snap.allAnalytics.Window30dHasCost {
+					return nil
+				}
+				c := m.snap.allAnalytics.Window30dCost
+				return &c
+			}(), false))
+		if m.snap.storage != nil && m.snap.storage.HumanBytes != "" {
+			chartRight += " │ disk " + m.snap.storage.HumanBytes
+		}
+		chartLines := RenderDailyBarChart(m.snap.allAnalytics.Daily, byCost, max(24, innerW), 5, pal)
+		out = append(out, tuiBox("30-Day Daily Trend", chartRight, chartLines, width, pal)...)
+	}
 
 	if m.detailOpen[tuiTabUsage] && len(rep.Rows) > 0 && height-len(out) >= 4 {
 		idx := min(m.cursor[tuiTabUsage], len(rep.Rows)-1)
@@ -1509,7 +1627,11 @@ func (m *tuiModel) renderUsageByPR(width, height int, pal tuiPalette) []string {
 
 	var body []string
 	if len(prs) == 0 {
-		body = append(body, " "+pal.dim+"No linked PRs in "+m.sinceLabel()+"."+pal.reset)
+		if !m.snap.loadedUsage || m.refreshingUsage {
+			body = append(body, " "+pal.dim+"Loading linked PRs..."+pal.reset)
+		} else {
+			body = append(body, " "+pal.dim+"No linked PRs in "+m.sinceLabel()+"."+pal.reset)
+		}
 	} else {
 		visRows := max(1, listH-3)
 		m.clampScroll(tuiTabUsage, len(prs), visRows)
@@ -1571,7 +1693,11 @@ func (m *tuiModel) renderSessions(width, height int, pal tuiPalette) []string {
 
 	var body []string
 	if len(sessions) == 0 {
-		body = append(body, " "+pal.dim+"No linked sessions in "+m.sinceLabel()+"."+pal.reset)
+		if !m.snap.loadedUsage || m.refreshingUsage {
+			body = append(body, " "+pal.dim+"Loading linked sessions..."+pal.reset)
+		} else {
+			body = append(body, " "+pal.dim+"No linked sessions in "+m.sinceLabel()+"."+pal.reset)
+		}
 	} else {
 		visRows := max(1, listBoxH-3)
 		m.clampScroll(tuiTabSessions, len(sessions), visRows)
@@ -1727,13 +1853,21 @@ func (m *tuiModel) renderQuotas(width, height int, pal tuiPalette) []string {
 
 	detailH := 0
 	if m.detailOpen[tuiTabQuotas] && len(flat) > 0 && height >= 14 {
-		detailH = min(10, height/2)
+		detailH = min(13, height/2)
 	}
-	listH := height - detailH
+	creditsH := 0
+	if m.snap.orgCredits != nil && len(m.snap.orgCredits.Accounts) > 0 && height-detailH >= 16 {
+		creditsH = min(7, len(m.snap.orgCredits.Accounts)+3)
+	}
+	listH := height - detailH - creditsH
 
 	var body []string
 	if len(flat) == 0 {
-		body = append(body, " "+pal.dim+"No quota data cached yet. Press R to probe live accounts."+pal.reset)
+		if !m.snap.loadedQuotas || m.refreshingQuota {
+			body = append(body, " "+pal.dim+"Loading quotas..."+pal.reset)
+		} else {
+			body = append(body, " "+pal.dim+"No quota data cached yet. Press R to probe live accounts."+pal.reset)
+		}
 	} else {
 		visRows := max(1, listH-3)
 		m.clampScroll(tuiTabQuotas, len(flat), visRows)
@@ -1912,7 +2046,12 @@ func (m *tuiModel) renderQuotas(width, height int, pal tuiPalette) []string {
 				dLines = append(dLines, fmt.Sprintf(" %sWindow:%s %s  Used: %.1f%%  Rem: %.1f%%  Elapsed: %.0f%%  Resets: %s",
 					pal.bold, pal.reset, r.winLbl, r.win.Used, r.win.Remaining, r.win.ElapsedPct, resetStr))
 				if r.win.PaceText != "" {
-					dLines = append(dLines, fmt.Sprintf(" %sPace / Runway:%s %s", pal.bold, pal.reset, tuiPaceBadge(r.win, 0, pal)))
+					res := FormatReserveSummary(r.win, m.snap.now)
+					if res != "" && res != r.win.PaceText {
+						dLines = append(dLines, fmt.Sprintf(" %sPace / Reserve:%s %s  %s(%s)%s", pal.bold, pal.reset, tuiPaceBadge(r.win, 0, pal), pal.dim, res, pal.reset))
+					} else {
+						dLines = append(dLines, fmt.Sprintf(" %sPace / Runway:%s %s", pal.bold, pal.reset, tuiPaceBadge(r.win, 0, pal)))
+					}
 				}
 				if r.win.Models != "" {
 					dLines = append(dLines, fmt.Sprintf(" %sPool Models:%s %s", pal.bold, pal.reset, r.win.Models))
@@ -1922,7 +2061,65 @@ func (m *tuiModel) renderQuotas(width, height int, pal tuiPalette) []string {
 				dLines = append(dLines, fmt.Sprintf(" %sPayable / Reserve:%s %s", pal.bold, pal.reset, q.Payable.Summary))
 			}
 			if q.ResetCredits != nil && q.ResetCredits.Summary != "" {
-				dLines = append(dLines, fmt.Sprintf(" %sReset Credits:%s %s", pal.bold, pal.reset, q.ResetCredits.Summary))
+				badge := FormatResetCreditsBadge(q.ResetCredits, m.snap.now)
+				summary := q.ResetCredits.Summary
+				if badge != "" && !strings.Contains(summary, badge) {
+					summary += " (" + badge + ")"
+				}
+				dLines = append(dLines, fmt.Sprintf(" %sReset Credits:%s %s", pal.bold, pal.reset, summary))
+			}
+			if m.snap.orgCredits != nil {
+				for _, oc := range m.snap.orgCredits.Accounts {
+					if oc.Provider == q.Provider && oc.PlanExpiresAt > 0 {
+						dLines = append(dLines, " "+pal.dim+FormatPlanExpiry(oc.PlanExpiresAt)+pal.reset)
+						break
+					}
+				}
+			}
+			if pa, ok := m.snap.provAnalytics[q.Provider]; ok && pa.Window30dTokens > 0 {
+				spark := RenderSparkline(pa.Daily, m.chartByCost && pa.Window30dHasCost, min(30, max(12, innerW-48)))
+				dLines = append(dLines, fmt.Sprintf(" %s30d:%s %s (%s)  Today: %s  %s",
+					pal.bold, pal.reset, humanTokens(pa.Window30dTokens),
+					humanCost(func() *float64 {
+						if !pa.Window30dHasCost {
+							return nil
+						}
+						c := pa.Window30dCost
+						return &c
+					}(), false),
+					humanTokens(pa.Today.Tokens), pal.cyan+spark+pal.reset))
+				if len(pa.RecentWindows) > 0 {
+					var wparts []string
+					for i, rw := range pa.RecentWindows {
+						if i >= 3 {
+							break
+						}
+						lbl := rw.Label
+						if lbl == "Current window" {
+							lbl = "Cur"
+						} else if lbl == "Previous window" {
+							lbl = "Prev"
+						} else if lbl == "2 windows ago" {
+							lbl = "-2w"
+						}
+						if rw.HasCost {
+							wparts = append(wparts, fmt.Sprintf("%s:$%.0f(%s)", lbl, rw.Cost, humanTokens(rw.Tokens)))
+						} else {
+							wparts = append(wparts, fmt.Sprintf("%s:%s", lbl, humanTokens(rw.Tokens)))
+						}
+					}
+					dLines = append(dLines, fmt.Sprintf(" %sWindows:%s %s", pal.bold, pal.reset, strings.Join(wparts, "  ")))
+				}
+				if len(pa.TopProjects) > 0 {
+					var pparts []string
+					for i, proj := range pa.TopProjects {
+						if i >= 3 {
+							break
+						}
+						pparts = append(pparts, fmt.Sprintf("%s %.0f%%", proj.Repo, proj.SharePct))
+					}
+					dLines = append(dLines, fmt.Sprintf(" %sTop Projects:%s %s", pal.bold, pal.reset, strings.Join(pparts, " │ ")))
+				}
 			}
 			if len(q.Breakdown) > 0 {
 				var parts []string
@@ -1947,6 +2144,18 @@ func (m *tuiModel) renderQuotas(width, height int, pal tuiPalette) []string {
 			note = "Esc:close"
 		}
 		out = append(out, tuiBox("Quota Details", note, dLines, width, pal)...)
+	}
+	if creditsH > 0 && m.snap.orgCredits != nil && height-len(out) >= 4 {
+		cLines := BuildOrgCreditsTUILines(*m.snap.orgCredits, innerW, pal, m.snap.now)
+		maxC := max(1, creditsH-2)
+		if len(cLines) > maxC {
+			cLines = cLines[:maxC]
+		}
+		cRight := ""
+		if m.snap.orgCredits.TotalUsedUSD > 0 || m.snap.orgCredits.TotalRemUSD > 0 {
+			cRight = fmt.Sprintf("used $%.2f │ rem $%.2f", m.snap.orgCredits.TotalUsedUSD, m.snap.orgCredits.TotalRemUSD)
+		}
+		out = append(out, tuiBox("Org & Extra Credits", cRight, cLines, width, pal)...)
 	}
 	return out
 }
@@ -1987,7 +2196,11 @@ func (m *tuiModel) renderLeases(width, height int, pal tuiPalette) []string {
 
 	var rows []string
 	if len(all) == 0 {
-		rows = append(rows, " "+pal.dim+"No active leases or waiting requests."+pal.reset)
+		if !m.snap.loadedStatus {
+			rows = append(rows, " "+pal.dim+"Loading leases, queue & locks..."+pal.reset)
+		} else {
+			rows = append(rows, " "+pal.dim+"No active leases or waiting requests."+pal.reset)
+		}
 	} else {
 		visRows := max(1, rem-3)
 		m.clampScroll(tuiTabLeases, len(all), visRows)
@@ -2303,14 +2516,22 @@ func cmdTUI(a *Args) error {
 			return fail("agent-coord tui: %v", err)
 		}
 		m.snap.status, m.snap.statusErr = tuiFetchStatus()
+		m.snap.loadedStatus = true
 		m.snap.quotas, m.snap.quotaAt = tuiFetchCachedQuotas(cfg, now)
+		m.snap.providerStatus = LoadProviderStatusCache("")
+		m.snap.orgCredits = CachedOrgCreditsSummary("")
+		m.snap.loadedQuotas = true
 		if len(m.snap.quotas) == 0 && a.Refresh {
 			m.snap.quotas, m.snap.quotaAt = tuiFetchLiveQuotas(cfg, tr, true, now)
+			m.snap.providerStatus = CollectProviderStatus("", nil, true, now)
 		}
 		// Load initial usage before replaying keys so Enter drill-downs see rows.
 		rep, linked, bds, brows, berr := tuiFetchUsageData(tr, m.sinceSecs(), m.usageBy(), m.filterAgent(), m.jobsDir, m.bedsideDir, m.prCoordDirs, m.showBedside, now)
 		m.snap.usage, m.snap.linked, m.snap.bedsideDS, m.snap.bedsideRows, m.snap.bedsideErr = rep, linked, bds, brows, berr
 		m.snap.usageBy = m.usageBy()
+		m.snap.allAnalytics = tr.BuildProviderAnalytics(m.filterAgent(), 0, 0, now)
+		m.snap.provAnalytics = tuiBuildProviderAnalyticsMap(tr, m.snap.quotas, now)
+		m.snap.loadedUsage = true
 		needRequery := false
 		for _, ev := range tuiDecodeKeys(a.Keys) {
 			req, _, _ := m.handleKey(ev)
@@ -2322,6 +2543,7 @@ func cmdTUI(a *Args) error {
 			rep, linked, bds, brows, berr = tuiFetchUsageData(tr, m.sinceSecs(), m.usageBy(), m.filterAgent(), m.jobsDir, m.bedsideDir, m.prCoordDirs, m.showBedside, now)
 			m.snap.usage, m.snap.linked, m.snap.bedsideDS, m.snap.bedsideRows, m.snap.bedsideErr = rep, linked, bds, brows, berr
 			m.snap.usageBy = m.usageBy()
+			m.snap.allAnalytics = tr.BuildProviderAnalytics(m.filterAgent(), 0, 0, now)
 		}
 		useColor := dumpANSI && !a.NoColor
 		fmt.Fprintln(stdout, m.renderFrame(w, h, useColor))
@@ -2368,41 +2590,82 @@ func cmdTUI(a *Args) error {
 	}()
 
 	type usageMsg struct {
-		rep    UsageReport
-		by     string
-		linked LinkedUsageReport
-		bds    *BedsideDataset
-		brows  []BedsideCompareRow
-		berr   string
-		now    int64
+		rep       UsageReport
+		by        string
+		linked    LinkedUsageReport
+		bds       *BedsideDataset
+		brows     []BedsideCompareRow
+		berr      string
+		allAnal   ProviderAnalyticsSummary
+		provAnal  map[string]ProviderAnalyticsSummary
+		fleetSnap *FleetSnapshot
+		now       int64
 	}
 	type quotaMsg struct {
-		quotas []AccountQuota
-		at     int64
+		quotas  []AccountQuota
+		at      int64
+		pStatus ProviderStatusReport
+		credits *OrgCreditReport
 	}
 	type statusMsg struct {
 		st  map[string]any
 		err string
 		now int64
 	}
+	type storageMsg struct {
+		rep AgentStorageReport
+	}
 
 	usageCh := make(chan usageMsg, 2)
 	quotaCh := make(chan quotaMsg, 2)
 	statusCh := make(chan statusMsg, 2)
+	storageCh := make(chan storageMsg, 1)
 
+	// Load fast local caches synchronously (0ms network) while marking status &
+	// usage as loading until their async workers complete — never showing fake
+	// empty states during startup.
 	m.snap.quotas, m.snap.quotaAt = tuiFetchCachedQuotas(cfg, now)
-	m.snap.status, m.snap.statusErr = tuiFetchStatus()
+	m.snap.providerStatus = LoadProviderStatusCache("")
+	m.snap.orgCredits = CachedOrgCreditsSummary("")
+	if len(m.snap.quotas) > 0 {
+		m.snap.loadedQuotas = true
+	}
 
 	startUsageRefresh := func() {
 		if m.refreshingUsage {
 			return
 		}
 		m.refreshingUsage = true
-		since, by, fa, wantBed := m.sinceSecs(), m.usageBy(), m.filterAgent(), m.showBedside
+		since, by, fa, wantBed, useFleet, hostsSpec := m.sinceSecs(), m.usageBy(), m.filterAgent(), m.showBedside, m.fleetEnabled, m.hostsSpec
+		curQuotas := append([]AccountQuota(nil), m.snap.quotas...)
 		go func() {
 			t := time.Now().Unix()
 			rep, linked, bds, brows, berr := tuiFetchUsageData(tr, since, by, fa, m.jobsDir, m.bedsideDir, m.prCoordDirs, wantBed, t)
-			usageCh <- usageMsg{rep: rep, by: by, linked: linked, bds: bds, brows: brows, berr: berr, now: t}
+			allAnal := tr.BuildProviderAnalytics(fa, 0, 0, t)
+			provAnal := tuiBuildProviderAnalyticsMap(tr, curQuotas, t)
+			var fSnap *FleetSnapshot
+			if useFleet && m.fleetCache != nil {
+				ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+				fs := m.fleetCache.Get(ctx, cfg, FleetOptions{
+					ExplicitHosts: hostsSpec,
+					SinceSec:      since,
+					By:            by,
+					AgentFilter:   fa,
+					LocalTracker:  tr,
+				})
+				cancel()
+				fSnap = &fs
+				if len(fs.Usage.Rows) > 0 {
+					rep = fs.Usage
+				}
+				if len(fs.Daily) > 0 {
+					allAnal.Daily = BuildDailySeriesFromRows(fs.Daily, 30, t)
+				}
+			}
+			usageCh <- usageMsg{
+				rep: rep, by: by, linked: linked, bds: bds, brows: brows, berr: berr,
+				allAnal: allAnal, provAnal: provAnal, fleetSnap: fSnap, now: t,
+			}
 		}()
 	}
 	startQuotaRefresh := func(force bool) {
@@ -2413,7 +2676,13 @@ func cmdTUI(a *Args) error {
 		go func() {
 			t := time.Now().Unix()
 			q, at := tuiFetchLiveQuotas(cfg, tr, force, t)
-			quotaCh <- quotaMsg{quotas: q, at: at}
+			pSt := CollectProviderStatus("", nil, force, t)
+			credRep := CollectOrgCredits(OrgCreditOptions{
+				ConfigPath:    ConfigFile,
+				Refresh:       force,
+				LocalSpendUSD: CollectLocalSpendUSD(DefaultOrgCreditsDays, t),
+			}, t)
+			quotaCh <- quotaMsg{quotas: q, at: at, pStatus: pSt, credits: &credRep}
 		}()
 	}
 	startStatusRefresh := func() {
@@ -2422,9 +2691,19 @@ func cmdTUI(a *Args) error {
 			statusCh <- statusMsg{st: st, err: serr, now: time.Now().Unix()}
 		}()
 	}
+	startStorageScan := func() {
+		go func() {
+			storageCh <- storageMsg{rep: ScanAgentStorage("", 50000)}
+		}()
+	}
 
+	startStatusRefresh()
 	startUsageRefresh()
-	if len(m.snap.quotas) == 0 || a.Refresh {
+	startStorageScan()
+	// Auto-refresh live quotas, org credits, and provider status when cache is
+	// missing or older than the 5-minute TTL (never stalling frame 0).
+	staleQuota := m.snap.quotaAt == 0 || (now-m.snap.quotaAt) > DefaultQuotaCacheTTL
+	if len(m.snap.quotas) == 0 || a.Refresh || staleQuota {
 		startQuotaRefresh(a.Refresh)
 	}
 
@@ -2463,8 +2742,12 @@ func cmdTUI(a *Args) error {
 				startUsageRefresh()
 			}
 			if refresh {
+				if m.fleetCache != nil {
+					m.fleetCache.Invalidate()
+				}
 				startStatusRefresh()
 				startUsageRefresh()
+				startStorageScan()
 				m.snap.quotas, m.snap.quotaAt = tuiFetchCachedQuotas(cfg, time.Now().Unix())
 			}
 			if forceQ {
@@ -2473,12 +2756,20 @@ func cmdTUI(a *Args) error {
 			draw()
 		case msg := <-usageCh:
 			m.refreshingUsage = false
+			m.snap.loadedUsage = true
 			m.snap.usage = msg.rep
 			m.snap.usageBy = msg.by
 			m.snap.linked = msg.linked
 			m.snap.bedsideDS = msg.bds
 			m.snap.bedsideRows = msg.brows
 			m.snap.bedsideErr = msg.berr
+			m.snap.allAnalytics = msg.allAnal
+			m.snap.provAnalytics = msg.provAnal
+			m.snap.fleet = msg.fleetSnap
+			if msg.fleetSnap != nil && len(msg.fleetSnap.Quotas) > 0 {
+				m.snap.quotas = msg.fleetSnap.Quotas
+				m.snap.loadedQuotas = true
+			}
 			m.snap.now = msg.now
 			if m.notice == "refreshing..." {
 				m.notice = ""
@@ -2486,16 +2777,27 @@ func cmdTUI(a *Args) error {
 			draw()
 		case msg := <-quotaCh:
 			m.refreshingQuota = false
+			m.snap.loadedQuotas = true
 			m.snap.quotas = msg.quotas
 			m.snap.quotaAt = msg.at
+			m.snap.providerStatus = msg.pStatus
+			if msg.credits != nil {
+				m.snap.orgCredits = msg.credits
+			}
 			if m.notice == "refreshing live quotas..." {
 				m.notice = ""
 			}
 			draw()
 		case msg := <-statusCh:
+			m.snap.loadedStatus = true
 			m.snap.status = msg.st
 			m.snap.statusErr = msg.err
 			m.snap.now = msg.now
+			draw()
+		case msg := <-storageCh:
+			m.snap.loadedStorage = true
+			cp := msg.rep
+			m.snap.storage = &cp
 			draw()
 		case <-ticker.C:
 			tickCount++
@@ -2506,4 +2808,33 @@ func cmdTUI(a *Args) error {
 		}
 	}
 	return nil
+}
+
+func tuiBuildProviderAnalyticsMap(tr *UsageTracker, quotas []AccountQuota, now int64) map[string]ProviderAnalyticsSummary {
+	out := map[string]ProviderAnalyticsSummary{}
+	if tr == nil {
+		return out
+	}
+	for _, q := range quotas {
+		if q.Provider == "" {
+			continue
+		}
+		if _, seen := out[q.Provider]; seen {
+			continue
+		}
+		var resetsAt, winSec int64
+		for _, w := range q.Windows {
+			if w.WindowSec >= 86400*5 || strings.Contains(strings.ToLower(w.Name), "week") {
+				resetsAt = w.ResetsAt
+				winSec = w.WindowSec
+				break
+			}
+		}
+		if resetsAt == 0 && len(q.Windows) > 0 {
+			resetsAt = q.Windows[0].ResetsAt
+			winSec = q.Windows[0].WindowSec
+		}
+		out[q.Provider] = tr.BuildProviderAnalytics(q.Provider, resetsAt, winSec, now)
+	}
+	return out
 }

@@ -1,0 +1,556 @@
+package main
+
+import (
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func f64ptr(v float64) *float64 { return &v }
+
+func makeTestBucket(ts int64, kind, model, repo string, in, out, cacheR, cacheW, turns int64, cost *float64) *UsageBucket {
+	return &UsageBucket{
+		TS:    ts,
+		Kind:  kind,
+		Model: model,
+		Repo:  repo,
+		Usage: TokenUsage{
+			Input:      in,
+			Output:     out,
+			CacheRead:  cacheR,
+			CacheWrite: cacheW,
+			Turns:      turns,
+			Cost:       cost,
+		},
+	}
+}
+
+func TestAnalyticsDailySeries(t *testing.T) {
+	// Anchor at local noon on 2026-12-13 so local calendar day boundaries are unambiguous.
+	nowT := time.Date(2026, 12, 13, 12, 0, 0, 0, time.Local)
+	now := nowT.Unix()
+	day0 := nowT.AddDate(0, 0, -29).Unix() // 2026-11-14
+	day15 := nowT.AddDate(0, 0, -14).Unix()
+	dayOld := nowT.AddDate(0, 0, -35).Unix() // outside 30-day window
+
+	buckets := map[string]*UsageBucket{
+		"b1": makeTestBucket(now-3600, "claude", "claude-opus-4-6", "agent-coord", 1000, 500, 200, 100, 3, f64ptr(12.50)),
+		"b2": makeTestBucket(now-1800, "claude", "claude-sonnet-4-6", "agent-coord", 400, 200, 0, 0, 2, f64ptr(1.25)),
+		"b3": makeTestBucket(now-900, "codex", "gpt-5.4", "pr-coord", 5000, 1000, 0, 0, 5, f64ptr(8.00)),
+		"b4": makeTestBucket(day15, "claude", "claude-opus-4-6", "skill-dump", 2000, 1000, 0, 0, 4, f64ptr(25.00)),
+		"b5": makeTestBucket(day0, "claude", "claude-haiku-4-5", "agent-coord", 500, 100, 0, 0, 1, f64ptr(0.50)),
+		"b6": makeTestBucket(dayOld, "claude", "claude-opus-4-6", "agent-coord", 99999, 0, 0, 0, 99, f64ptr(999.00)),
+	}
+
+	// Default days (0 -> 30), all agents.
+	all := BuildDailySeries(buckets, "", 0, now)
+	if len(all) != 30 {
+		t.Fatalf("len(all) = %d, want 30", len(all))
+	}
+	if all[0].Date != "2026-11-14" || all[29].Date != "2026-12-13" {
+		t.Fatalf("date span = %s..%s, want 2026-11-14..2026-12-13", all[0].Date, all[29].Date)
+	}
+	// Verify zero-filled gap day.
+	if all[1].Tokens != 0 || all[1].Cost != 0 || all[1].HasCost || all[1].Turns != 0 {
+		t.Fatalf("expected zero-filled gap day at index 1, got %+v", all[1])
+	}
+	// Today should combine claude + codex; codex gpt-5.4 has highest tokens (6000 vs 1800 vs 600).
+	today := all[29]
+	if today.Tokens != 8400 || today.Turns != 10 || !today.HasCost || math.Abs(today.Cost-21.75) > 1e-6 {
+		t.Fatalf("unexpected today totals: %+v", today)
+	}
+	if today.TopModel != "gpt-5.4" || today.TopModelTokens != 6000 || math.Abs(today.TopModelCost-8.00) > 1e-6 {
+		t.Fatalf("unexpected today top model: %+v", today)
+	}
+
+	// Filtered to claude only.
+	claudeOnly := BuildDailySeries(buckets, "claude", 30, now)
+	if claudeOnly[29].Tokens != 2400 || claudeOnly[29].TopModel != "claude-opus-4-6" {
+		t.Fatalf("unexpected claude-only today: %+v", claudeOnly[29])
+	}
+	if math.Abs(claudeOnly[29].Cost-13.75) > 1e-6 {
+		t.Fatalf("claude-only today cost = %.4f, want 13.75", claudeOnly[29].Cost)
+	}
+	if claudeOnly[0].Tokens != 600 || claudeOnly[0].TopModel != "claude-haiku-4-5" {
+		t.Fatalf("unexpected claude-only day0: %+v", claudeOnly[0])
+	}
+
+	// BuildDailySeriesFromRows (including duplicate date merge & Total fallback).
+	rows := []UsageRow{
+		{Key: "2026-12-13", Total: 3000, Turns: 4, Cost: f64ptr(5.50)},
+		{Key: "2026-12-13", Input: 1000, Output: 500, Turns: 2, Cost: f64ptr(2.25)}, // merged into same day
+		{Key: "2026-12-10", Total: 700, Turns: 1},
+		{Key: "2026-10-01", Total: 9999, Turns: 9, Cost: f64ptr(99.0)}, // outside 7d
+	}
+	fromRows := BuildDailySeriesFromRows(rows, 7, now)
+	if len(fromRows) != 7 {
+		t.Fatalf("len(fromRows) = %d, want 7", len(fromRows))
+	}
+	if fromRows[0].Date != "2026-12-07" || fromRows[6].Date != "2026-12-13" {
+		t.Fatalf("fromRows span = %s..%s, want 2026-12-07..2026-12-13", fromRows[0].Date, fromRows[6].Date)
+	}
+	if fromRows[6].Tokens != 4500 || fromRows[6].Turns != 6 || !fromRows[6].HasCost || math.Abs(fromRows[6].Cost-7.75) > 1e-6 {
+		t.Fatalf("unexpected merged row today: %+v", fromRows[6])
+	}
+	if fromRows[3].Date != "2026-12-10" || fromRows[3].Tokens != 700 || fromRows[3].HasCost {
+		t.Fatalf("unexpected unpriced day row: %+v", fromRows[3])
+	}
+	if fromRows[2].Tokens != 0 {
+		t.Fatalf("expected 0-filled gap on 2026-12-09, got %+v", fromRows[2])
+	}
+
+	// UsageTracker.BuildDailySeries wrapper.
+	tr := newUsageTracker(UsageOptions{HomeDir: t.TempDir(), StatePath: filepath.Join(t.TempDir(), "usage.json")})
+	tr.ensureLoaded()
+	tr.state.Buckets = buckets
+	got := tr.BuildDailySeries("codex", 7, now)
+	if len(got) != 7 || got[6].Tokens != 6000 {
+		t.Fatalf("tracker BuildDailySeries unexpected: len=%d today=%+v", len(got), got[len(got)-1])
+	}
+}
+
+func TestSparklineAndBarChart(t *testing.T) {
+	nowT := time.Date(2026, 12, 13, 12, 0, 0, 0, time.Local)
+	pts, _ := makeContiguousDays(30, nowT.Unix())
+	pts[0].Tokens, pts[0].Cost, pts[0].HasCost = 100_000, 120.0, true
+	pts[10].Tokens, pts[10].Cost, pts[10].HasCost = 6_200_000, 854.5, true
+	pts[20].Tokens, pts[20].Cost, pts[20].HasCost = 12_400_000, 1709.4, true
+	pts[29].Tokens, pts[29].Cost, pts[29].HasCost = 3_100_000, 420.0, true
+
+	// 1. RenderSparkline 1:1 width.
+	s30 := RenderSparkline(pts, true, 30)
+	if got := len([]rune(s30)); got != 30 {
+		t.Fatalf("sparkline rune len = %d, want 30", got)
+	}
+	runes := []rune(s30)
+	if runes[1] != ' ' {
+		t.Fatalf("expected space for zero day, got %q", runes[1])
+	}
+	if runes[20] != '█' {
+		t.Fatalf("expected full block '█' for peak day, got %q", runes[20])
+	}
+	if runes[0] != '▁' {
+		t.Fatalf("expected lowest block '▁' for small positive day, got %q", runes[0])
+	}
+
+	// 2. Downsampling (30 -> 10) preserves peak block '█'.
+	s10 := RenderSparkline(pts, true, 10)
+	if len([]rune(s10)) != 10 {
+		t.Fatalf("downsampled sparkline len = %d, want 10", len([]rune(s10)))
+	}
+	if !strings.ContainsRune(s10, '█') {
+		t.Fatalf("downsampled sparkline lost peak '█': %q", s10)
+	}
+
+	// 3. Upsampling (5 -> 15).
+	sUp := RenderSparkline(pts[18:23], false, 15)
+	if len([]rune(sUp)) != 15 || !strings.ContainsRune(sUp, '█') {
+		t.Fatalf("upsampled sparkline unexpected: %q (len %d)", sUp, len([]rune(sUp)))
+	}
+
+	// 4. All-zero & empty edge cases.
+	zeroPts, _ := makeContiguousDays(5, nowT.Unix())
+	if got := RenderSparkline(zeroPts, true, 5); got != "     " {
+		t.Fatalf("all-zero sparkline = %q, want 5 spaces", got)
+	}
+	if got := RenderSparkline(nil, true, 10); got != "" {
+		t.Fatalf("empty sparkline = %q, want empty", got)
+	}
+	if got := RenderSparkline(pts, true, 0); got != "" {
+		t.Fatalf("zero-width sparkline = %q, want empty", got)
+	}
+
+	// 5. RenderDailyBarChart full multi-row (cost mode, plain text).
+	plainPal := makeTuiPalette(false)
+	chart := RenderDailyBarChart(pts, true, 48, 5, plainPal)
+	if len(chart) != 5 {
+		t.Fatalf("chart height = %d, want 5", len(chart))
+	}
+	joined := strings.Join(chart, "\n")
+	if strings.Contains(joined, "\x1b[") {
+		t.Fatalf("plain palette chart unexpectedly contains ANSI escapes: %q", joined)
+	}
+	for i, line := range chart {
+		if w := tuiVisibleWidth(line); w != 48 {
+			t.Fatalf("line %d visible width = %d, want 48: %q", i, w, line)
+		}
+	}
+	for _, want := range []string{"$1,709", "$854", "$0", "Nov 14", "Dec 13"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("chart missing %q:\n%s", want, joined)
+		}
+	}
+
+	// 6. Token mode with color palette.
+	colorPal := makeTuiPalette(true)
+	tokChart := RenderDailyBarChart(pts, false, 48, 5, colorPal)
+	if len(tokChart) != 5 {
+		t.Fatalf("token chart height = %d, want 5", len(tokChart))
+	}
+	tokJoined := strings.Join(tokChart, "\n")
+	if !strings.Contains(tokJoined, "\x1b[") {
+		t.Fatalf("color chart missing ANSI codes")
+	}
+	tokPlain := stripANSI(tokJoined)
+	for _, want := range []string{"12.4M", "6.2M", "0", "Nov 14", "Dec 13"} {
+		if !strings.Contains(tokPlain, want) {
+			t.Fatalf("token chart missing %q:\n%s", want, tokPlain)
+		}
+	}
+	for i, line := range tokChart {
+		if w := tuiVisibleWidth(line); w != 48 {
+			t.Fatalf("color line %d visible width = %d, want 48", i, w)
+		}
+	}
+
+	// 7. Graceful degradation on short & narrow screens.
+	short1 := RenderDailyBarChart(pts, true, 30, 1, plainPal)
+	if len(short1) != 1 || tuiVisibleWidth(short1[0]) != 30 || !strings.ContainsRune(short1[0], '█') {
+		t.Fatalf("height=1 degradation unexpected: %#v", short1)
+	}
+	short2 := RenderDailyBarChart(pts, true, 30, 2, plainPal)
+	if len(short2) != 2 || !strings.Contains(short2[1], "Nov 14") || !strings.Contains(short2[1], "Dec 13") {
+		t.Fatalf("height=2 degradation unexpected: %#v", short2)
+	}
+	narrow := RenderDailyBarChart(pts, true, 16, 5, plainPal)
+	if len(narrow) != 1 || tuiVisibleWidth(narrow[0]) != 16 || !strings.ContainsRune(narrow[0], '█') {
+		t.Fatalf("narrow width=16 degradation unexpected: %#v", narrow)
+	}
+
+	// 8. All-zero multi-row chart does not panic or repeat bogus labels.
+	zeroChart := RenderDailyBarChart(zeroPts, true, 36, 4, plainPal)
+	if len(zeroChart) != 4 {
+		t.Fatalf("zero chart len = %d, want 4", len(zeroChart))
+	}
+}
+
+func TestRollingWindowsAndProviderAnalytics(t *testing.T) {
+	const week = int64(7 * 86400)
+	nowT := time.Date(2026, 12, 13, 12, 0, 0, 0, time.Local)
+	now := nowT.Unix()
+	resetsAt := now + 2*86400 // Current window: [now-5d, now+2d)
+
+	// Place one bucket cleanly inside each of the 4 rolling windows for copilot + vscode-copilot,
+	// plus an unrelated claude bucket to verify provider filtering.
+	curStart := resetsAt - week
+	prevStart := curStart - week
+	twoAgoStart := prevStart - week
+	threeAgoStart := twoAgoStart - week
+
+	buckets := map[string]*UsageBucket{
+		"cur_cli":     makeTestBucket(curStart+3600, "copilot", "gpt-5.4", "agent-coord", 1000, 500, 0, 0, 3, f64ptr(4.0)),
+		"cur_vsc":     makeTestBucket(now-900, "vscode-copilot", "claude-sonnet-4-6", "pr-coord", 2000, 1000, 0, 0, 5, f64ptr(6.0)),
+		"prev_cli":    makeTestBucket(prevStart+7200, "copilot", "gpt-5.4", "agent-coord", 4000, 1000, 0, 0, 8, f64ptr(10.0)),
+		"two_ago":     makeTestBucket(twoAgoStart+7200, "vscode-copilot", "gpt-5.2", "skill-dump", 800, 200, 0, 0, 2, f64ptr(1.5)),
+		"three_ago":   makeTestBucket(threeAgoStart+7200, "copilot", "gpt-5.1", "agent-coord", 300, 100, 0, 0, 1, f64ptr(0.5)),
+		"boundary_in": makeTestBucket(prevStart, "copilot", "gpt-5.4", "agent-coord", 500, 0, 0, 0, 1, f64ptr(0.25)), // exactly at prevStart -> previous window, NOT 2 windows ago
+		"other_agent": makeTestBucket(now-900, "claude", "claude-opus-4-6", "secret-repo", 999999, 0, 0, 0, 99, f64ptr(500.0)),
+	}
+
+	summary := BuildProviderAnalytics(buckets, "copilot", resetsAt, week, now)
+	if summary.Provider != "copilot" {
+		t.Fatalf("Provider = %q, want copilot", summary.Provider)
+	}
+	if len(summary.RecentWindows) != 4 {
+		t.Fatalf("len(RecentWindows) = %d, want 4", len(summary.RecentWindows))
+	}
+	wantLabels := []string{"Current window", "Previous window", "2 windows ago", "3 windows ago"}
+	wantTokens := []int64{4500, 5500, 1000, 400}
+	wantModels := []string{"claude-sonnet-4-6", "gpt-5.4", "gpt-5.2", "gpt-5.1"}
+	for i := 0; i < 4; i++ {
+		rw := summary.RecentWindows[i]
+		if rw.Label != wantLabels[i] {
+			t.Fatalf("window[%d].Label = %q, want %q", i, rw.Label, wantLabels[i])
+		}
+		if rw.Tokens != wantTokens[i] {
+			t.Fatalf("window[%d] (%s) Tokens = %d, want %d", i, rw.Label, rw.Tokens, wantTokens[i])
+		}
+		if rw.TopModel != wantModels[i] {
+			t.Fatalf("window[%d] (%s) TopModel = %q, want %q", i, rw.Label, rw.TopModel, wantModels[i])
+		}
+		if rw.EndTS-rw.StartTS != week {
+			t.Fatalf("window[%d] span = %d, want %d", i, rw.EndTS-rw.StartTS, week)
+		}
+	}
+
+	// Verify 30d totals == sum(Daily) == sum(TopProjects), and claude bucket was excluded.
+	var dailySum int64
+	for _, d := range summary.Daily {
+		dailySum += d.Tokens
+	}
+	if summary.Window30dTokens != 11400 || dailySum != summary.Window30dTokens {
+		t.Fatalf("30d tokens mismatch: summary=%d dailySum=%d want=11400", summary.Window30dTokens, dailySum)
+	}
+	if math.Abs(summary.Window30dCost-22.25) > 1e-6 {
+		t.Fatalf("30d cost = %.4f, want 22.25", summary.Window30dCost)
+	}
+	if summary.Today.Tokens != 3000 {
+		t.Fatalf("Today.Tokens = %d, want 3000", summary.Today.Tokens)
+	}
+	if summary.TopModel != "gpt-5.4" {
+		t.Fatalf("TopModel = %q, want gpt-5.4", summary.TopModel)
+	}
+	if len(summary.TopProjects) != 3 {
+		t.Fatalf("len(TopProjects) = %d, want 3: %+v", len(summary.TopProjects), summary.TopProjects)
+	}
+	// agent-coord: 1500+5000+400+500 = 7400 (64.9%), pr-coord: 3000 (26.3%), skill-dump: 1000 (8.8%).
+	if summary.TopProjects[0].Repo != "agent-coord" || summary.TopProjects[0].Tokens != 7400 || math.Abs(summary.TopProjects[0].SharePct-64.9) > 0.1 {
+		t.Fatalf("TopProjects[0] = %+v", summary.TopProjects[0])
+	}
+	if summary.TopProjects[1].Repo != "pr-coord" || summary.TopProjects[1].Tokens != 3000 {
+		t.Fatalf("TopProjects[1] = %+v", summary.TopProjects[1])
+	}
+
+	// Stale resetsAt in the past (2 weeks earlier) must align to the exact same window boundaries.
+	stale := BuildProviderAnalytics(buckets, "copilot", resetsAt-2*week, week, now)
+	if stale.RecentWindows[0].StartTS != curStart || stale.RecentWindows[0].EndTS != resetsAt {
+		t.Fatalf("stale resetsAt alignment = [%d,%d), want [%d,%d)",
+			stale.RecentWindows[0].StartTS, stale.RecentWindows[0].EndTS, curStart, resetsAt)
+	}
+	if stale.RecentWindows[0].Tokens != 4500 {
+		t.Fatalf("stale resetsAt current window tokens = %d, want 4500", stale.RecentWindows[0].Tokens)
+	}
+
+	// resetsAt == 0 aligns rolling 7d windows ending at now (including exact TS == now).
+	exactNowBuckets := map[string]*UsageBucket{
+		"at_now":  makeTestBucket(now, "cursor", "claude-sonnet-4-6", "repo-a", 100, 50, 0, 0, 1, f64ptr(1.0)),
+		"cli_cur": makeTestBucket(now-86400, "cursor-agent", "gpt-5.4", "repo-a", 200, 100, 0, 0, 2, f64ptr(2.0)),
+		"prev":    makeTestBucket(now-8*86400, "cursor", "gpt-5.4", "repo-b", 400, 100, 0, 0, 3, f64ptr(3.0)),
+	}
+	curSummary := BuildProviderAnalytics(exactNowBuckets, "cursor", 0, 0, now)
+	if curSummary.RecentWindows[0].EndTS != now || curSummary.RecentWindows[0].StartTS != now-week {
+		t.Fatalf("resetsAt=0 window = [%d,%d], want [%d,%d]",
+			curSummary.RecentWindows[0].StartTS, curSummary.RecentWindows[0].EndTS, now-week, now)
+	}
+	if curSummary.RecentWindows[0].Tokens != 450 || curSummary.RecentWindows[1].Tokens != 500 {
+		t.Fatalf("cursor rolling tokens = [%d, %d], want [450, 500]",
+			curSummary.RecentWindows[0].Tokens, curSummary.RecentWindows[1].Tokens)
+	}
+
+	// Empty provider matches all agents.
+	allSummary := BuildProviderAnalytics(buckets, "", resetsAt, week, now)
+	if allSummary.Window30dTokens != 11400+999999 {
+		t.Fatalf("all-provider 30d tokens = %d, want %d", allSummary.Window30dTokens, 11400+999999)
+	}
+}
+
+func TestAnalyticsReserveExpiryAndCredits(t *testing.T) {
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC).Unix()
+	const week = int64(7 * 86400)
+
+	// 1. Reserve projected at reset: 50% elapsed, 15% used -> pace 0.30 -> 70% in reserve.
+	wSpare := QuotaWindow{
+		Name:      "weekly",
+		Used:      15,
+		Remaining: 85,
+		WindowSec: week,
+		ResetsAt:  now + week/2,
+	}
+	if got := FormatReserveSummary(wSpare, now); got != "70% in reserve · Lasts until reset" {
+		t.Fatalf("FormatReserveSummary(spare) = %q, want %q", got, "70% in reserve · Lasts until reset")
+	}
+	// Same result after enrichQuotaMetrics.
+	aq := AccountQuota{Name: "claude", Provider: "claude", FetchedAt: now, Windows: []QuotaWindow{wSpare}}
+	enrichQuotaMetrics(&aq, now)
+	if got := FormatReserveSummary(aq.Windows[0], now); got != "70% in reserve · Lasts until reset" {
+		t.Fatalf("FormatReserveSummary(enriched spare) = %q, want %q", got, "70% in reserve · Lasts until reset")
+	}
+
+	// 2. Fast burn projected to exhaust before reset:
+	// 2d elapsed (5d remaining), 50% used -> 25%/day -> 2d runway -> exhausts 3d before reset.
+	wFast := QuotaWindow{
+		Name:      "weekly",
+		Used:      50,
+		Remaining: 50,
+		WindowSec: week,
+		ResetsAt:  now + 5*86400,
+	}
+	if got := FormatReserveSummary(wFast, now); got != "Exhausts ~3d before reset" {
+		t.Fatalf("FormatReserveSummary(fast 3d) = %q, want %q", got, "Exhausts ~3d before reset")
+	}
+
+	// 3. Fractional day exhaustion: 3.5d elapsed (3.5d rem), 87.5% used (12.5% rem)
+	// -> runway = 0.5d -> exhausts 3d before reset; try 2.5d (2d 12h):
+	// 3.5d elapsed, 3.5d rem; want runway = 1d -> rem/used = 1/3.5 -> used = 77.7778%, rem = 22.2222% -> early = 2d 12h.
+	wFast2 := QuotaWindow{
+		Name:      "weekly",
+		Used:      700.0 / 9.0,
+		Remaining: 200.0 / 9.0,
+		WindowSec: week,
+		ResetsAt:  now + 84*3600,
+	}
+	if got := FormatReserveSummary(wFast2, now); got != "Exhausts ~2d 12h before reset" {
+		t.Fatalf("FormatReserveSummary(fast 2d 12h) = %q, want %q", got, "Exhausts ~2d 12h before reset")
+	}
+
+	// 4. Unlimited, Idle, Exhausted, Early.
+	if got := FormatReserveSummary(QuotaWindow{Name: "chat", Unlimited: true}, now); got != "Unlimited" {
+		t.Fatalf("FormatReserveSummary(unlimited) = %q", got)
+	}
+	if got := FormatReserveSummary(QuotaWindow{Name: "weekly", Used: 0, Remaining: 100, WindowSec: week, ResetsAt: now + 3*86400}, now); got != "100% in reserve · Lasts until reset" {
+		t.Fatalf("FormatReserveSummary(idle) = %q", got)
+	}
+	if got := FormatReserveSummary(QuotaWindow{Name: "5h", Used: 100, Remaining: 0, WindowSec: 5 * 3600, ResetsAt: now + 2*3600 + 15*60}, now); got != "Exhausted · Resets in 2h 15m" {
+		t.Fatalf("FormatReserveSummary(exhausted) = %q", got)
+	}
+	if got := FormatReserveSummary(QuotaWindow{Name: "weekly", Used: 5, Remaining: 95, WindowSec: week, ResetsAt: now + week - 600}, now); got != "95% remaining · Early in window" {
+		t.Fatalf("FormatReserveSummary(early) = %q", got)
+	}
+
+	// 5. FormatResetCreditsBadge.
+	rc := &QuotaResetCredits{Available: 1, NextExpiresAt: now + 85*86400 + 4*3600}
+	if got := FormatResetCreditsBadge(rc, now); got != "1 avail · 85d 4h" {
+		t.Fatalf("FormatResetCreditsBadge = %q, want %q", got, "1 avail · 85d 4h")
+	}
+	if got := FormatResetCreditsBadge(&QuotaResetCredits{Available: 2}, now); got != "2 avail" {
+		t.Fatalf("FormatResetCreditsBadge(no exp) = %q, want %q", got, "2 avail")
+	}
+	if got := FormatResetCreditsBadge(&QuotaResetCredits{Available: 1, NextExpiresAt: now - 10}, now); got != "" {
+		t.Fatalf("FormatResetCreditsBadge(expired) = %q, want empty", got)
+	}
+	if got := FormatResetCreditsBadge(nil, now); got != "" {
+		t.Fatalf("FormatResetCreditsBadge(nil) = %q, want empty", got)
+	}
+
+	// 6. FormatPlanExpiry.
+	dec16 := time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC).Unix()
+	if got := FormatPlanExpiry(dec16); got != "Plan expires: Dec 16, 2026" {
+		t.Fatalf("FormatPlanExpiry = %q, want %q", got, "Plan expires: Dec 16, 2026")
+	}
+	if got := FormatPlanExpiry(0); got != "" {
+		t.Fatalf("FormatPlanExpiry(0) = %q, want empty", got)
+	}
+}
+
+func writeSizedFile(t *testing.T, path string, size int) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", path, err)
+	}
+	if err := os.WriteFile(path, make([]byte, size), 0o644); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+}
+
+func TestStorageScanner(t *testing.T) {
+	home := t.TempDir()
+
+	// Create synthetic storage across tracked agents.
+	writeSizedFile(t, filepath.Join(home, ".claude", "projects", "p1", "sess.jsonl"), 4096)
+	writeSizedFile(t, filepath.Join(home, ".codex", "sessions", "2026", "12", "13", "rollout-1.jsonl"), 10240)
+	writeSizedFile(t, filepath.Join(home, ".gemini", "antigravity-cli", "brain", "s1", "transcript.jsonl"), 8192)
+	writeSizedFile(t, filepath.Join(home, ".gemini", "tmp", "proj", "chats", "session-1.jsonl"), 1024)
+	writeSizedFile(t, filepath.Join(home, ".grok", "sessions", "p", "s", "events.jsonl"), 2048)
+	writeSizedFile(t, filepath.Join(home, ".copilot", "session-state", "s1", "events.jsonl"), 512)
+	writeSizedFile(t, filepath.Join(home, ".pi", "agent", "sessions", "s1.jsonl"), 700)
+	writeSizedFile(t, filepath.Join(home, ".omp", "agent", "sessions", "s2.jsonl"), 300)
+	writeSizedFile(t, filepath.Join(home, ".local", "share", "opencode", "opencode.db"), 3072)
+	writeSizedFile(t, filepath.Join(home, ".cursor", "projects", "p", "a.jsonl"), 1536)
+	writeSizedFile(t, filepath.Join(home, "Library", "Application Support", "Code", "User", "workspaceStorage", "ws1", "chatSessions", "c1.jsonl"), 600)
+	writeSizedFile(t, filepath.Join(home, "Library", "Application Support", "Code", "User", "globalStorage", "emptyWindowChatSessions", "c2.jsonl"), 400)
+	writeSizedFile(t, filepath.Join(home, "Library", "Application Support", "Claude", "cache.bin"), 6144)
+
+	// Add a symlink inside ~/.claude pointing outside to a large file; walker must NOT follow it.
+	outside := filepath.Join(t.TempDir(), "giant.bin")
+	writeSizedFile(t, outside, 500_000)
+	_ = os.Symlink(outside, filepath.Join(home, ".claude", "outside-link.bin"))
+	// Also add a symlink loop inside ~/.codex.
+	_ = os.Symlink(filepath.Join(home, ".codex"), filepath.Join(home, ".codex", "loop"))
+
+	rep := ScanAgentStorage(home, 10000)
+	if rep.Truncated {
+		t.Fatalf("unexpected truncation on small temp dir: %+v", rep)
+	}
+	wantTotal := int64(4096 + 10240 + 8192 + 1024 + 2048 + 512 + 700 + 300 + 3072 + 1536 + 600 + 400 + 6144)
+	if rep.TotalBytes != wantTotal {
+		t.Fatalf("TotalBytes = %d, want %d (entries: %+v)", rep.TotalBytes, wantTotal, rep.Entries)
+	}
+	if rep.TotalFiles != 13 {
+		t.Fatalf("TotalFiles = %d, want 13", rep.TotalFiles)
+	}
+	if len(rep.Entries) != 11 {
+		t.Fatalf("len(Entries) = %d, want 11: %+v", len(rep.Entries), rep.Entries)
+	}
+	// Sorted largest first: codex (10240) -> agy (8192) -> claude-desktop (6144) -> claude (4096) ...
+	if rep.Entries[0].Agent != "codex" || rep.Entries[0].Bytes != 10240 {
+		t.Fatalf("Entries[0] = %+v, want codex 10240", rep.Entries[0])
+	}
+	if rep.Entries[1].Agent != "agy" || rep.Entries[1].Bytes != 8192 {
+		t.Fatalf("Entries[1] = %+v, want agy 8192", rep.Entries[1])
+	}
+	if rep.Entries[2].Agent != "claude-desktop" || rep.Entries[2].Bytes != 6144 {
+		t.Fatalf("Entries[2] = %+v, want claude-desktop 6144", rep.Entries[2])
+	}
+	for i := 1; i < len(rep.Entries); i++ {
+		if rep.Entries[i].Bytes > rep.Entries[i-1].Bytes {
+			t.Fatalf("entries not sorted descending at %d: %+v", i, rep.Entries)
+		}
+	}
+
+	// Verify pi combined ~/.pi + ~/.omp (1000 bytes, 2 paths) and vscode-copilot combined both chat dirs (1000 bytes, 2 paths).
+	byAgent := map[string]AgentStorageEntry{}
+	for _, e := range rep.Entries {
+		byAgent[e.Agent] = e
+	}
+	if byAgent["pi"].Bytes != 1000 || len(byAgent["pi"].Paths) != 2 {
+		t.Fatalf("pi entry unexpected: %+v", byAgent["pi"])
+	}
+	if byAgent["vscode-copilot"].Bytes != 1000 || len(byAgent["vscode-copilot"].Paths) != 2 {
+		t.Fatalf("vscode-copilot entry unexpected: %+v", byAgent["vscode-copilot"])
+	}
+
+	// Verify bounded walk & fairness: one huge dir (120 files) + one small dir (5 files) with maxWalkFiles=40.
+	boundHome := t.TempDir()
+	for i := 0; i < 120; i++ {
+		writeSizedFile(t, filepath.Join(boundHome, ".claude", fmt.Sprintf("f%03d.jsonl", i)), 100)
+	}
+	for i := 0; i < 5; i++ {
+		writeSizedFile(t, filepath.Join(boundHome, ".codex", fmt.Sprintf("c%02d.jsonl", i)), 100)
+	}
+	bounded := ScanAgentStorage(boundHome, 40)
+	if !bounded.Truncated {
+		t.Fatalf("expected Truncated=true when file count exceeds maxWalkFiles")
+	}
+	if bounded.TotalFiles > 40 {
+		t.Fatalf("TotalFiles = %d, exceeded maxWalkFiles=40", bounded.TotalFiles)
+	}
+	bMap := map[string]AgentStorageEntry{}
+	for _, e := range bounded.Entries {
+		bMap[e.Agent] = e
+	}
+	// Small agent (codex) must finish completely without starvation.
+	if bMap["codex"].Files != 5 || bMap["codex"].Truncated {
+		t.Fatalf("codex should not be starved: %+v", bMap["codex"])
+	}
+	if bMap["claude"].Files != 35 || !bMap["claude"].Truncated {
+		t.Fatalf("claude should receive remaining 35 files and be truncated: %+v", bMap["claude"])
+	}
+
+	// Empty home directory.
+	emptyRep := ScanAgentStorage(t.TempDir(), 100)
+	if emptyRep.TotalBytes != 0 || emptyRep.HumanBytes != "0 B" || len(emptyRep.Entries) != 0 {
+		t.Fatalf("empty home report unexpected: %+v", emptyRep)
+	}
+
+	// FormatStorageBytes formatting cases.
+	cases := []struct {
+		in   int64
+		want string
+	}{
+		{0, "0 B"},
+		{512, "512 B"},
+		{1536, "1.5 KB"},
+		{5 * 1024 * 1024, "5.0 MB"},
+		{10*GiB + 205*MiB, "10.2 GB"},
+		{2 * 1024 * 1024 * 1024 * 1024, "2.00 TB"},
+	}
+	for _, tc := range cases {
+		if got := FormatStorageBytes(tc.in); got != tc.want {
+			t.Fatalf("FormatStorageBytes(%d) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}

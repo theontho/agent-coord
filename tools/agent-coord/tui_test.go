@@ -14,8 +14,12 @@ func sampleTuiModel(now int64) *tuiModel {
 	delta := 0.0
 	m := newTuiModel(&Args{}, &ElasticConfig{})
 	m.snap = tuiSnapshot{
-		now:  now,
-		host: "test-host",
+		now:           now,
+		host:          "test-host",
+		loadedStatus:  true,
+		loadedUsage:   true,
+		loadedQuotas:  true,
+		loadedStorage: true,
 		status: map[string]any{
 			"capacity":  map[string]any{"cores": 12.0, "mem": float64(64 * GiB)},
 			"free":      map[string]any{"cores": 7.0, "mem": float64(42 * GiB)},
@@ -352,5 +356,29 @@ func TestTuiWideNoUnnecessaryTruncation(t *testing.T) {
 	}
 	if !strings.Contains(frame, "Claude and GPT models/weekly") {
 		t.Fatalf("expected full quota window label on 150-col terminal:\n%s", frame)
+	}
+}
+
+func TestTuiLoadingStatesNeverShowFakeEmpty(t *testing.T) {
+	m := newTuiModel(&Args{}, &ElasticConfig{})
+	m.snap.now = time.Now().Unix()
+	for tab := tuiTab(0); tab < tuiTabCount; tab++ {
+		m.tab = tab
+		frame := m.renderFrame(120, 30, false)
+		for _, bad := range []string{
+			"No active leases",
+			"No token usage",
+			"No cached quotas",
+			"No quota data cached",
+			"No linked sessions",
+			"service offline",
+		} {
+			if strings.Contains(frame, bad) {
+				t.Fatalf("tab %d showed fake empty/offline state %q before load completed:\n%s", tab, bad, frame)
+			}
+		}
+		if !strings.Contains(frame, "Loading") {
+			t.Fatalf("tab %d expected Loading indicator before first fetch:\n%s", tab, frame)
+		}
 	}
 }

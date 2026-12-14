@@ -1135,6 +1135,26 @@ func humanCost(c *float64, unpriced bool) string {
 }
 
 func cmdUsage(a *Args) error {
+	if a.Hosts != "" {
+		return cmdFleet(a)
+	}
+	if a.Storage {
+		rep := ScanAgentStorage("", 200000)
+		if a.JSON {
+			out("%s", marshalIndent(rep))
+			return nil
+		}
+		out("%-18s %10s %8s  %s", "AGENT", "SIZE", "FILES", "PATHS")
+		for _, e := range rep.Entries {
+			out("%-18s %10s %8d  %s", e.Agent, FormatStorageBytes(e.Bytes), e.Files, strings.Join(e.Paths, ", "))
+		}
+		trunc := ""
+		if rep.Truncated {
+			trunc = " (walk limit reached)"
+		}
+		out("%-18s %10s %8d%s", "TOTAL", rep.HumanBytes, rep.TotalFiles, trunc)
+		return nil
+	}
 	since := 7 * 86400.0
 	if a.Since != nil {
 		since = *a.Since
