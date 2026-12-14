@@ -5,13 +5,19 @@ package main
 // credential files are never opened here.
 //
 // Supported agents:
-//   claude   ~/.claude/projects (and $CLAUDE_CONFIG_DIR, ~/.config/claude/projects)
-//   codex    ~/.codex/sessions (and $CODEX_HOME)
-//   pi       ~/.pi/agent/sessions and ~/.omp/agent/sessions
-//   copilot  ~/.copilot/session-state/*/events.jsonl
-//   agy      ~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript_full.jsonl
-//   grok     ~/.grok/sessions/*/*/events.jsonl + usage.json
-//   opencode ~/.local/share/opencode/opencode.db (read-only via sqlite3 CLI)
+//   claude          ~/.claude/projects (and $CLAUDE_CONFIG_DIR, ~/.config/claude/projects, Cowork desktop)
+//   codex           ~/.codex/sessions (and $CODEX_HOME, shared with Codex Desktop)
+//   agy             ~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript_full.jsonl (+ desktop IDE)
+//   gemini          ~/.gemini/tmp/*/chats/session-*.{jsonl,json} (and $GEMINI_CLI_HOME)
+//   grok            ~/.grok/sessions/*/*/events.jsonl + ~/.grok/agent-host/sessions/*/usage.json
+//   copilot         ~/.copilot/session-state/*/events.jsonl
+//   vscode-copilot  VS Code workspaceStorage/*/chatSessions + emptyWindowChatSessions
+//   cursor          Cursor state.vscdb + local tokscale/CSV cache
+//   cursor-agent    ~/.cursor/projects/*/agent-transcripts/*.jsonl + ~/.cursor/chats/*/*/store.db
+//   pi              ~/.pi/agent/sessions and ~/.omp/agent/sessions
+//   opencode        ~/.local/share/opencode/opencode.db (read-only via sqlite3 CLI)
+//   amp             ~/.local/share/amp/threads/**/*.json (and $AMP_DATA_DIR)
+//   hermes          ~/.hermes/state.db and profiles/*/state.db (and $HERMES_HOME)
 
 import (
 	"bytes"
@@ -30,7 +36,11 @@ import (
 )
 
 // AgentKinds are the supported coding-agent kinds in canonical display order.
-var AgentKinds = []string{"claude", "codex", "agy", "grok", "copilot", "pi", "opencode"}
+var AgentKinds = []string{
+	"claude", "codex", "agy", "gemini", "grok",
+	"copilot", "vscode-copilot", "cursor", "cursor-agent",
+	"pi", "opencode", "amp", "hermes",
+}
 
 // TokenUsage holds normalized token counts and optional USD cost for one turn
 // or aggregated bucket. Reasoning is a subset of Output (not added again in Total).
@@ -899,6 +909,13 @@ func keepAgyJSON(depth int, key []byte) bool {
 }
 
 func parseAgyLine(line []byte, ctx *ParseCtx, prices *PriceTable, out *ParseOut) {
+	// Older agy transcripts (pre-Nov 2026) omitted "model" on PLANNER_RESPONSE
+	// lines, recording the chosen model only in <USER_SETTINGS_CHANGE> lines.
+	if bytes.Contains(line, []byte("Model Selection")) {
+		if m := extractAgyModelSelection(line); m != "" {
+			ctx.Model = m
+		}
+	}
 	if bytes.Contains(line, []byte(`"invoke_subagent"`)) {
 		// Record child conversation IDs spawned by invoke_subagent for session-tree linking.
 		for _, field := range []string{`"conversationId":"`, `"conversation_id":"`} {
@@ -945,10 +962,75 @@ func parseAgyLine(line []byte, ctx *ParseCtx, prices *PriceTable, out *ParseOut)
 		Reasoning: intAt(v, "thinking_tokens"),
 	}
 	model := strAt(v, "model")
+	if model == "" {
+		model = ctx.Model
+	}
 	if c, ok := prices.Estimate(model, us, PriceExtra{}); ok {
 		us.Cost = &c
 	}
 	emitUsage(ctx, out, parseUsageTime(v["created_at"]), model, us)
+}
+
+// extractAgyModelSelection parses the model display name from an agy
+// <USER_SETTINGS_CHANGE> entry ("The user changed setting `Model Selection`
+// from X to Y.") and normalizes it to a canonical slug (e.g.
+// "Gemini 3.8 Flash (Medium)" -> "gemini-3.8-flash-medium").
+func extractAgyModelSelection(line []byte) string {
+	var row struct {
+		Content string `json:"content"`
+	}
+	content := ""
+	if json.Unmarshal(line, &row) == nil && row.Content != "" {
+		content = row.Content
+	} else {
+		content = string(line)
+	}
+	const marker = "Model Selection` from "
+	idx := strings.LastIndex(content, marker)
+	if idx < 0 {
+		return ""
+	}
+	rest := content[idx+len(marker):]
+	toIdx := strings.Index(rest, " to ")
+	if toIdx < 0 {
+		return ""
+	}
+	rest = rest[toIdx+len(" to "):]
+	// Stop at sentence-ending period (followed by space, newline, '<', or EOF),
+	// NOT a decimal dot inside a version number like "3.8".
+	end := len(rest)
+	for i := 0; i < len(rest); i++ {
+		if rest[i] == '\n' || rest[i] == '\r' || rest[i] == '<' {
+			end = i
+			break
+		}
+		if rest[i] == '.' && (i+1 == len(rest) || rest[i+1] == ' ' || rest[i+1] == '\n' || rest[i+1] == '\r' || rest[i+1] == '<') {
+			end = i
+			break
+		}
+	}
+	return normalizeAgyDisplayModel(rest[:end])
+}
+
+func normalizeAgyDisplayModel(name string) string {
+	name = strings.TrimSpace(strings.ToLower(name))
+	if name == "" || name == "none" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(name))
+	prevDash := false
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' {
+			b.WriteByte(c)
+			prevDash = false
+		} else if !prevDash && b.Len() > 0 {
+			b.WriteByte('-')
+			prevDash = true
+		}
+	}
+	return strings.Trim(b.String(), "-.")
 }
 
 func parseGrokEventLine(line []byte, ctx *ParseCtx) {

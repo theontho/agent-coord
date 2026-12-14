@@ -1652,6 +1652,10 @@ func collectQuotas(cfg *ElasticConfig, providerFilter string, refresh, cachedOnl
 				q = fetchCopilotQuota(tgt.name, tgt.cfg, localLimits, now)
 			case "claude":
 				q = fetchClaudeQuota(tgt.name, tgt.cfg, now)
+			case "gemini":
+				q = fetchGeminiQuota(tgt.name, tgt.cfg, now)
+			case "cursor":
+				q = fetchCursorQuota(tgt.name, tgt.cfg, now)
 			default:
 				q = AccountQuota{Name: tgt.name, Provider: tgt.provider, Status: "unavailable", Error: "unsupported provider"}
 			}

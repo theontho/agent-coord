@@ -263,3 +263,94 @@ func TestTuiDumpCLI(t *testing.T) {
 		t.Fatalf("expected Quotas tab after --keys 4:\n%s", frame)
 	}
 }
+
+func TestTuiDevBuildBar(t *testing.T) {
+	now := time.Now().Unix()
+
+	// Release build has no dev bar.
+	mRel := sampleTuiModel(now)
+	mRel.devBar = ""
+	relFrame := mRel.renderFrame(100, 24, false)
+	relLines := strings.Split(relFrame, "\n")
+	if len(relLines) != 24 {
+		t.Fatalf("release frame got %d lines, want 24", len(relLines))
+	}
+	if strings.Contains(relLines[0], "DEV") {
+		t.Fatalf("release frame should not show DEV bar on row 0: %q", relLines[0])
+	}
+
+	// Dev build shows amber DEV banner on row 0 and preserves total frame height.
+	mDev := sampleTuiModel(now)
+	mDev.devBar = "dev-bar - 99b28a7 - 2026-12-13 18:55 UTC"
+	for _, useColor := range []bool{false, true} {
+		frame := mDev.renderFrame(100, 24, useColor)
+		lines := strings.Split(frame, "\n")
+		if len(lines) != 24 {
+			t.Fatalf("dev frame (color=%v) got %d lines, want 24", useColor, len(lines))
+		}
+		if vis := tuiVisibleWidth(lines[0]); vis != 100 {
+			t.Fatalf("dev bar visible width = %d, want 100 (color=%v)", vis, useColor)
+		}
+		plain := stripANSI(lines[0])
+		if !strings.Contains(plain, "DEV") || !strings.Contains(plain, "dev-bar - 99b28a7") {
+			t.Fatalf("unexpected dev bar row 0 (color=%v): %q", useColor, plain)
+		}
+		if useColor && !strings.Contains(lines[0], "\x1b[38;2;64;43;8;48;2;246;196;83m") {
+			t.Fatalf("expected amber RGB ANSI sequence in dev bar: %q", lines[0])
+		}
+	}
+
+	// Narrow mobile width truncates cleanly without wrapping.
+	mobile := mDev.renderFrame(36, 18, true)
+	mLines := strings.Split(mobile, "\n")
+	if len(mLines) != 18 {
+		t.Fatalf("mobile dev frame got %d lines, want 18", len(mLines))
+	}
+	if vis := tuiVisibleWidth(mLines[0]); vis != 36 {
+		t.Fatalf("mobile dev bar visible width = %d, want 36", vis)
+	}
+}
+
+func TestDevBuildBarTextHelper(t *testing.T) {
+	savedTag, savedCommit, savedDev, savedBranch, savedTime := buildTag, buildCommit, buildDev, buildBranch, buildTime
+	defer func() {
+		buildTag, buildCommit, buildDev, buildBranch, buildTime = savedTag, savedCommit, savedDev, savedBranch, savedTime
+	}()
+
+	// Release tag disables dev bar.
+	buildTag, buildCommit, buildDev, buildBranch, buildTime = "agent-coord-abc123", "1234567890ab", "", "", ""
+	if isDevBuild() || devBuildBarText() != "" {
+		t.Fatalf("expected release build to suppress dev bar, got %q", devBuildBarText())
+	}
+
+	// Explicit buildDev=true enables dev bar even when buildTag is populated.
+	buildDev = "true"
+	buildBranch = "feat/tui"
+	buildTime = "2026-12-13 18:55 UTC"
+	if !isDevBuild() {
+		t.Fatal("expected buildDev=true to enable dev build")
+	}
+	if got, want := devBuildBarText(), "feat/tui - 1234567 - 2026-12-13 18:55 UTC"; got != want {
+		t.Fatalf("devBuildBarText() = %q, want %q", got, want)
+	}
+}
+
+func TestTuiWideNoUnnecessaryTruncation(t *testing.T) {
+	now := time.Now().Unix()
+	m := sampleTuiModel(now)
+	m.snap.host = "MacBookPro.localdomain"
+	m.snap.quotas = append(m.snap.quotas, AccountQuota{
+		Name: "agy", Provider: "agy", Source: "cached",
+		Windows: []QuotaWindow{
+			{Group: "Claude and GPT models", Name: "weekly", Remaining: 100, ResetsAt: now + 3600},
+		},
+	})
+	m.tab = tuiTabQuotas
+	frame := m.renderFrame(150, 26, false)
+	if !strings.Contains(frame, "MacBookPro.localdomain") {
+		t.Fatalf("expected full hostname on 150-col terminal:\n%s", frame)
+	}
+	if !strings.Contains(frame, "Claude and GPT models/weekly") {
+		t.Fatalf("expected full quota window label on 150-col terminal:\n%s", frame)
+	}
+}
