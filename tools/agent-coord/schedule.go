@@ -23,6 +23,7 @@ func (c *Coordinator) admit() bool {
 // without postponing its projected start (exclusive windows keep their rules).
 func (c *Coordinator) admitPass() bool {
 	changed := false
+	cache := newAdmitCache()
 	for len(c.State.Queue) > 0 {
 		head := c.State.Queue[0]
 		if head.HeadSince == nil {
@@ -31,15 +32,18 @@ func (c *Coordinator) admitPass() bool {
 		}
 		kind, reason := c.why(head)
 		if isCPUWait(kind) && c.preempt(head, nil) {
+			cache.invalidate()
 			kind, reason = c.why(head)
 			changed = true
 		}
 		if kind == "" && c.topUp(head) {
+			cache.invalidate()
 			changed = true
 		}
 		if kind == "" {
 			c.State.Queue = c.State.Queue[1:]
 			c.grant(head, c.grantSize(head))
+			cache.invalidate()
 			changed = true
 			continue
 		}
@@ -66,7 +70,7 @@ func (c *Coordinator) admitPass() bool {
 			}
 			changed = true
 		}
-		if !head.StuckTold && c.stuck(head) {
+		if !head.StuckTold && cache.isStuck(c, head) {
 			head.StuckTold = true
 			c.post("agent-coord", head.Agent, fmt.Sprintf(
 				"%s (%s) needs %s, more than would be available even if every lease ended; "+
@@ -85,11 +89,11 @@ func (c *Coordinator) admitPass() bool {
 			}
 		}
 		before := head.ProjectedStart
-		c.projection(head)
+		c.projectionCached(head, cache)
 		if (before == nil) != (head.ProjectedStart == nil) || (before != nil && *before != *head.ProjectedStart) {
 			changed = true
 		}
-		return c.backfill(head) || changed
+		return c.backfillCached(head, cache) || changed
 	}
 	return changed
 }
@@ -413,99 +417,369 @@ func (c *Coordinator) overdue(x *Lease, now float64) bool {
 	return granted(x, now)+c.holderExpect(x) <= now
 }
 
+// leaseSnapshot caches per-pass properties of c.State.Leases that remain
+// invariant across projectedFit/projection/overruns calls until a lease is
+// granted or resized.
+type leaseSnapshot struct {
+	now         float64
+	cores       float64
+	mem         int64
+	eps         float64
+	vmCores     float64
+	vmMem       int64
+	outside     float64 // unleased() + vmCores()
+	netBusy     float64 // netBusy(nil)
+	available   *int64
+	measuredMem bool
+	footprints  map[string]int64
+	outOfBusy   map[string]bool
+
+	leases          []*Lease
+	leaseIdx        map[*Lease]int
+	leaseMemClaim   []int64
+	leaseCPUClaim   []float64
+	leaseReserved   []float64
+	leaseIO         []bool
+	leaseOutOfBusy  []bool
+	leaseFootprint  []int64
+	leaseHeadroom   []float64
+	overdueHolders  []*Lease
+	totalMemClaim   int64
+	totalGrowth     int64
+	totalIOUsed     float64
+	totalReserved   float64
+	totalNotOnceCPU float64
+	totalCPUClaim   float64
+	maxHeadroom     float64
+
+	// Lazily populated only when !reserved and measuredMem && available != nil.
+	memRoomReady   bool
+	leaseMemUse    []int64
+	leaseMemGrowth []int64
+	totalMemGrowth int64
+}
+
+type projCacheEntry struct {
+	start  *float64
+	ending []*Lease
+}
+
+type admitCache struct {
+	snap        *leaseSnapshot
+	overruns    map[*Lease][]*Lease
+	projections map[*Lease]projCacheEntry
+	overdueFit  map[*Lease][]*Lease
+	stuck       map[*Lease]bool
+	depthProbes map[string]*Lease
+	prioProbes  map[string]*Lease
+}
+
+func newAdmitCache() *admitCache {
+	return &admitCache{}
+}
+
+func (ac *admitCache) invalidate() {
+	if ac == nil {
+		return
+	}
+	ac.snap = nil
+	clear(ac.overruns)
+	clear(ac.projections)
+	clear(ac.overdueFit)
+	clear(ac.stuck)
+	clear(ac.depthProbes)
+	clear(ac.prioProbes)
+}
+
+func (ac *admitCache) isStuck(c *Coordinator, req *Lease) bool {
+	if ac == nil {
+		return c.stuck(req)
+	}
+	if ac.stuck == nil {
+		ac.stuck = make(map[*Lease]bool, 8)
+	}
+	if v, ok := ac.stuck[req]; ok {
+		return v
+	}
+	v := c.stuck(req)
+	ac.stuck[req] = v
+	return v
+}
+
+func (ac *admitCache) snapshot(c *Coordinator) *leaseSnapshot {
+	if ac != nil && ac.snap != nil {
+		return ac.snap
+	}
+	leases := c.State.Leases
+	n := len(leases)
+	cores, mem := c.capacity()
+	now := c.now()
+	vmCores := c.vmCores()
+	vmMem := c.vmMem()
+	once := c.outOfBusy()
+	warmingList := c.warming()
+	var warmingSet map[*Lease]bool
+	if len(warmingList) > 0 {
+		warmingSet = make(map[*Lease]bool, len(warmingList))
+		for _, x := range warmingList {
+			warmingSet[x] = true
+		}
+	}
+	var footprints map[string]int64
+	if c.available != nil {
+		footprints = c.measuredMemOf(leases)
+	}
+	s := &leaseSnapshot{
+		now:            now,
+		cores:          cores,
+		mem:            mem,
+		eps:            c.eps(),
+		vmCores:        vmCores,
+		vmMem:          vmMem,
+		outside:        c.unleased() + vmCores,
+		netBusy:        c.netBusy(nil),
+		available:      c.available,
+		measuredMem:    c.measuredMem,
+		footprints:     footprints,
+		outOfBusy:      once,
+		leases:         leases,
+		leaseIdx:       make(map[*Lease]int, n),
+		leaseMemClaim:  make([]int64, n),
+		leaseCPUClaim:  make([]float64, n),
+		leaseReserved:  make([]float64, n),
+		leaseIO:        make([]bool, n),
+		leaseOutOfBusy: make([]bool, n),
+		leaseFootprint: make([]int64, n),
+		leaseHeadroom:  make([]float64, n),
+	}
+	for i, x := range leases {
+		s.leaseIdx[x] = i
+		mc := c.memClaim(x)
+		cc := c.cpuClaim(x)
+		s.leaseMemClaim[i] = mc
+		s.leaseCPUClaim[i] = cc
+		s.leaseIO[i] = x.IO
+		oob := once[x.ID]
+		s.leaseOutOfBusy[i] = oob
+		s.leaseHeadroom[i] = x.Headroom
+		s.totalMemClaim += mc
+		s.totalCPUClaim += cc
+		if x.Headroom > s.maxHeadroom {
+			s.maxHeadroom = x.Headroom
+		}
+		if x.IO {
+			s.totalIOUsed += cc
+		}
+		if !oob {
+			s.totalNotOnceCPU += cc
+		}
+		if !x.IO {
+			isWarm := warmingSet != nil && warmingSet[x]
+			if isWarm {
+				r := c.cpuNeed(x)
+				s.leaseReserved[i] = r
+				s.totalReserved += r
+			} else if len(x.ExclusiveLocks) > 0 || x.Reserve || x.Elastic {
+				s.leaseReserved[i] = x.Cores
+				s.totalReserved += x.Cores
+			}
+		}
+		if footprints != nil {
+			fp := footprints[x.ID]
+			s.leaseFootprint[i] = fp
+			s.totalGrowth += mc - fp
+		}
+		if c.overdue(x, now) {
+			s.overdueHolders = append(s.overdueHolders, x)
+		}
+	}
+	if ac != nil {
+		ac.snap = s
+	}
+	return s
+}
+
+func (c *Coordinator) memFitsSnap(s *leaseSnapshot, need int64, ending []*Lease, isEnding []bool) bool {
+	if !s.measuredMem || s.available == nil {
+		return false
+	}
+	if !s.memRoomReady {
+		n := len(s.leases)
+		s.leaseMemUse = make([]int64, n)
+		s.leaseMemGrowth = make([]int64, n)
+		for i, x := range s.leases {
+			s.leaseMemUse[i] = min(c.memUse[x.ID], s.leaseMemClaim[i])
+			g := c.growth(x, s.now)
+			s.leaseMemGrowth[i] = g
+			s.totalMemGrowth += g
+		}
+		s.memRoomReady = true
+	}
+	var freed, growth, sizes int64
+	if len(ending) == 0 {
+		growth = s.totalMemGrowth
+		sizes = s.totalMemClaim
+	} else {
+		for _, x := range ending {
+			if idx, ok := s.leaseIdx[x]; ok {
+				freed += s.leaseMemUse[idx]
+			} else {
+				freed += min(c.memUse[x.ID], c.memClaim(x))
+			}
+		}
+		for i := range s.leases {
+			if isEnding[i] {
+				continue
+			}
+			growth += s.leaseMemGrowth[i]
+			sizes += s.leaseMemClaim[i]
+		}
+	}
+	total := s.mem + ReserveMem
+	room := min(*s.available, total) + freed - growth - ReserveMem - int64(MemMargin*float64(total))
+	sizes += s.vmMem
+	over := int64(MemOvercommit*float64(s.mem)) - sizes
+	return need <= min(room, over)
+}
+
 // projectedFit uses admission's measured CPU, full memory claims, and
 // reserves any remaining memory growth against the measured available
 // sample.
 func (c *Coordinator) projectedFit(head *Lease, ending []*Lease, req *Lease) bool {
-	gone := map[*Lease]bool{}
-	for _, x := range ending {
-		gone[x] = true
-	}
-	remaining := []*Lease{}
-	for _, x := range c.State.Leases {
-		if !gone[x] {
-			remaining = append(remaining, x)
+	return c.projectedFitCached(head, ending, req, nil)
+}
+
+func (c *Coordinator) projectedFitCached(head *Lease, ending []*Lease, req *Lease, cache *admitCache) bool {
+	s := cache.snapshot(c)
+	n := len(s.leases)
+
+	var isEndingBuf [64]bool
+	var isEnding []bool
+	if len(ending) > 0 {
+		if n <= len(isEndingBuf) {
+			isEnding = isEndingBuf[:n]
+		} else {
+			isEnding = make([]bool, n)
+		}
+		for _, x := range ending {
+			if idx, ok := s.leaseIdx[x]; ok {
+				isEnding[idx] = true
+			}
 		}
 	}
-	jobs := append(append([]*Lease{}, remaining...), head)
-	if req != nil {
-		jobs = append(jobs, req)
-	}
-	cores, mem := c.capacity()
+
 	need := head.Mem
+	headMemClaim := c.memClaim(head)
+	claims := headMemClaim
 	if req != nil {
 		need += req.Mem
+		claims += c.memClaim(req)
 	}
-	var claims int64
-	for _, x := range jobs {
-		claims += c.memClaim(x)
-	}
-	reserved := claims+c.vmMem() <= mem
-	if reserved && c.available != nil {
-		footprints := c.measuredMemOf(c.State.Leases)
-		var freed, growth int64
-		for _, x := range ending {
-			freed += footprints[x.ID]
+
+	var remMemClaims, remGrowth, freed int64
+	var remIOUsed, remReservedCPU, remNotOnceCPU, remCPUClaims, headroom float64
+	if len(ending) == 0 {
+		remMemClaims = s.totalMemClaim
+		remGrowth = s.totalGrowth
+		remIOUsed = s.totalIOUsed
+		remReservedCPU = s.totalReserved
+		remNotOnceCPU = s.totalNotOnceCPU
+		remCPUClaims = s.totalCPUClaim
+		headroom = s.maxHeadroom
+	} else {
+		if s.available != nil {
+			for _, x := range ending {
+				if idx, ok := s.leaseIdx[x]; ok {
+					freed += s.leaseFootprint[idx]
+				} else if s.footprints != nil {
+					freed += s.footprints[x.ID]
+				}
+			}
 		}
-		for _, x := range remaining {
-			growth += c.memClaim(x) - footprints[x.ID]
+		for i := 0; i < n; i++ {
+			if isEnding[i] {
+				continue
+			}
+			mc := s.leaseMemClaim[i]
+			remMemClaims += mc
+			if s.available != nil {
+				remGrowth += mc - s.leaseFootprint[i]
+			}
+			cc := s.leaseCPUClaim[i]
+			if s.leaseIO[i] {
+				remIOUsed += cc
+			}
+			remReservedCPU += s.leaseReserved[i]
+			if !s.leaseOutOfBusy[i] {
+				remNotOnceCPU += cc
+			}
+			remCPUClaims += cc
+			if h := s.leaseHeadroom[i]; h > headroom {
+				headroom = h
+			}
 		}
-		reserved = need <= *c.available+freed-growth-ReserveMem
 	}
-	if !reserved && !c.memFits(need, ending) {
+	claims += remMemClaims
+
+	reserved := claims+s.vmMem <= s.mem
+	if reserved && s.available != nil {
+		reserved = need <= *s.available+freed-remGrowth-ReserveMem
+	}
+	if !reserved && !c.memFitsSnap(s, need, ending, isEnding) {
 		return false
 	}
-	ioUsed := 0.0
-	for _, x := range remaining {
-		if x.IO {
-			ioUsed += c.cpuClaim(x)
-		}
-	}
-	outside := c.unleased() + c.vmCores()
-	once := c.outOfBusy() // in reservedCPU, out of netBusy
-	net := c.netBusy(nil)
+
 	var used float64
 	if req == nil {
 		// Measured use finds the head's likely start, but subtracting a full
 		// ending claim can undercount holders that remain.
-		used = net
+		used = s.netBusy
 		for _, x := range ending {
-			if !once[x.ID] {
+			if idx, ok := s.leaseIdx[x]; ok {
+				if !s.leaseOutOfBusy[idx] {
+					used -= s.leaseCPUClaim[idx]
+				}
+			} else if !s.outOfBusy[x.ID] {
 				used -= c.cpuClaim(x)
 			}
 		}
 	} else {
-		claims := 0.0
-		for _, x := range remaining {
-			if !once[x.ID] {
-				claims += c.cpuClaim(x)
-			}
-		}
-		used = outside + math.Min(claims, math.Max(0, net-outside))
+		used = s.outside + math.Min(remNotOnceCPU, math.Max(0, s.netBusy-s.outside))
 	}
-	used = math.Max(outside+ioUsed, used) + c.reservedCPU(remaining)
+	used = math.Max(s.outside+remIOUsed, used) + remReservedCPU
 	needCPU := c.cpuNeed(head)
 	if req != nil {
 		needCPU += c.cpuNeed(req)
 	}
-	if used+needCPU > cores+c.eps() {
+	if used+needCPU > s.cores+s.eps {
 		return false
 	}
-	headroom, claimsCPU := 0.0, 0.0
-	for _, x := range jobs {
-		headroom = math.Max(headroom, x.Headroom)
-		claimsCPU += c.cpuClaim(x)
+
+	headroom = math.Max(headroom, head.Headroom)
+	claimsCPU := remCPUClaims + c.cpuClaim(head)
+	if req != nil {
+		headroom = math.Max(headroom, req.Headroom)
+		claimsCPU += c.cpuClaim(req)
 	}
-	if headroom != 0 && claimsCPU+outside+headroom > cores+c.eps() {
+	if headroom != 0 && claimsCPU+s.outside+headroom > s.cores+s.eps {
 		return false
 	}
 	return true
 }
 
 func (c *Coordinator) projection(head *Lease) (*float64, []*Lease) {
+	return c.projectionCached(head, nil)
+}
+
+func (c *Coordinator) projectionCached(head *Lease, cache *admitCache) (*float64, []*Lease) {
 	if c.hooks.projection != nil {
 		if start, ending, ok := c.hooks.projection(head); ok {
 			return start, ending
+		}
+	}
+	if cache != nil && cache.projections != nil {
+		if entry, ok := cache.projections[head]; ok {
+			return entry.start, entry.ending
 		}
 	}
 	now := c.now()
@@ -513,8 +787,7 @@ func (c *Coordinator) projection(head *Lease) (*float64, []*Lease) {
 		at float64
 		x  *Lease
 	}
-	ends := []end{}
-	times := map[float64]bool{}
+	ends := make([]end, 0, len(c.State.Leases))
 	window := c.planWindow()
 	for _, x := range c.State.Leases {
 		at := c.bucket(c.holderEnd(x, now))
@@ -522,52 +795,82 @@ func (c *Coordinator) projection(head *Lease) (*float64, []*Lease) {
 			continue // past backfill_window: not planned for
 		}
 		ends = append(ends, end{at, x})
-		times[at] = true
 	}
-	starts := []float64{}
-	for at := range times {
-		starts = append(starts, at)
+	sort.Slice(ends, func(i, j int) bool { return ends[i].at < ends[j].at })
+	starts := make([]float64, 0, len(ends)+1)
+	starts = append(starts, now)
+	for _, e := range ends {
+		if len(starts) == 1 || e.at != starts[len(starts)-1] {
+			if e.at != now {
+				starts = append(starts, e.at)
+			}
+		}
 	}
-	sort.Float64s(starts)
-	for _, start := range append([]float64{now}, starts...) {
-		ending := []*Lease{}
+	ending := make([]*Lease, 0, len(ends))
+	for _, start := range starts {
+		ending = ending[:0]
 		for _, e := range ends {
 			if e.at <= start {
 				ending = append(ending, e.x)
+			} else {
+				break
 			}
 		}
-		if c.projectedFit(head, ending, nil) {
+		if c.projectedFitCached(head, ending, nil, cache) {
 			if head.ProjectedStart == nil || start < *head.ProjectedStart {
 				head.ProjectedStart = ptr(start)
-				ids := []string{}
-				for _, x := range ending {
-					ids = append(ids, x.ID)
+				ids := make([]string, len(ending))
+				for i, x := range ending {
+					ids[i] = x.ID
 				}
 				head.ProjectedEnding = ids
 			}
 			break
 		}
 	}
-	out := []*Lease{}
+	out := make([]*Lease, 0, len(head.ProjectedEnding))
 	for _, x := range c.State.Leases {
 		if contains(head.ProjectedEnding, x.ID) {
 			out = append(out, x)
 		}
 	}
+	if cache != nil {
+		if cache.projections == nil {
+			cache.projections = make(map[*Lease]projCacheEntry, 4)
+		}
+		cache.projections[head] = projCacheEntry{start: head.ProjectedStart, ending: out}
+	}
 	return head.ProjectedStart, out
 }
 
 func (c *Coordinator) overruns(head *Lease) []*Lease {
-	overdue := []*Lease{}
+	return c.overrunsCached(head, nil)
+}
+
+func (c *Coordinator) overrunsCached(head *Lease, cache *admitCache) []*Lease {
+	if cache != nil && cache.overruns != nil {
+		if ov, ok := cache.overruns[head]; ok {
+			return ov
+		}
+	}
+	var overdue []*Lease
+	now := c.now()
 	for _, x := range c.State.Leases {
-		if x.BackfillHead == head.ID && c.leaseEnd(x) <= c.now() {
+		if x.BackfillHead == head.ID && c.leaseEnd(x) <= now {
 			overdue = append(overdue, x)
 		}
 	}
-	if len(overdue) > 0 && c.projectedFit(head, overdue, nil) {
-		return overdue
+	var res []*Lease
+	if len(overdue) > 0 && c.projectedFitCached(head, overdue, nil, cache) {
+		res = overdue
 	}
-	return nil
+	if cache != nil {
+		if cache.overruns == nil {
+			cache.overruns = make(map[*Lease][]*Lease, 4)
+		}
+		cache.overruns[head] = res
+	}
+	return res
 }
 
 func expectOf(x *Lease) float64 {
@@ -578,31 +881,58 @@ func expectOf(x *Lease) float64 {
 }
 
 func (c *Coordinator) easy(req, head *Lease) (bool, string) {
-	if len(c.overruns(head)) > 0 {
+	return c.easyCached(req, head, nil)
+}
+
+func (c *Coordinator) easyCached(req, head *Lease, cache *admitCache) (bool, string) {
+	if len(c.overrunsCached(head, cache)) > 0 {
 		return false, "backfill held: overrun delays " + head.ID
 	}
 	if len(req.Disk) > 0 {
 		return false, "backfill held: disk reservations do not overtake capacity waits"
 	}
 	now := c.now()
-	start, ending := c.projection(head)
+	start, ending := c.projectionCached(head, cache)
 	if start == nil {
 		return false, "backfill held: no projected start for " + head.ID
 	}
 	// Expired estimates cannot tell us which holder ends first. Protect
 	// every single departure that would let the head start, even when the
 	// pinned projection grouped several holders.
-	for _, holder := range c.State.Leases {
-		if c.overdue(holder, now) &&
-			c.projectedFit(head, []*Lease{holder}, nil) &&
-			!c.projectedFit(head, []*Lease{holder}, req) {
-			return false, fmt.Sprintf("backfill held: would delay %s after an overdue holder ends", head.ID)
+	s := cache.snapshot(c)
+	if len(s.overdueHolders) > 0 {
+		var fitHolders []*Lease
+		var hasCached bool
+		if cache != nil && cache.overdueFit != nil {
+			fitHolders, hasCached = cache.overdueFit[head]
+		}
+		if !hasCached {
+			var single [1]*Lease
+			for _, holder := range s.overdueHolders {
+				single[0] = holder
+				if c.projectedFitCached(head, single[:], nil, cache) {
+					fitHolders = append(fitHolders, holder)
+				}
+			}
+			if cache != nil {
+				if cache.overdueFit == nil {
+					cache.overdueFit = make(map[*Lease][]*Lease, 4)
+				}
+				cache.overdueFit[head] = fitHolders
+			}
+		}
+		var single [1]*Lease
+		for _, holder := range fitHolders {
+			single[0] = holder
+			if !c.projectedFitCached(head, single[:], req, cache) {
+				return false, fmt.Sprintf("backfill held: would delay %s after an overdue holder ends", head.ID)
+			}
 		}
 	}
 	if now+expectOf(req) <= *start {
 		return true, fmt.Sprintf("backfilled: expected end before %s projected start", head.ID)
 	}
-	if c.projectedFit(head, ending, req) {
+	if c.projectedFitCached(head, ending, req, cache) {
 		return true, fmt.Sprintf("backfilled: leaves capacity for %s projected start", head.ID)
 	}
 	return false, fmt.Sprintf("backfill held: would delay %s projected start", head.ID)
@@ -610,8 +940,12 @@ func (c *Coordinator) easy(req, head *Lease) (bool, string) {
 
 // backfill starts the requests behind a blocked head that fit and may pass.
 func (c *Coordinator) backfill(head *Lease) bool {
+	return c.backfillCached(head, newAdmitCache())
+}
+
+func (c *Coordinator) backfillCached(head *Lease, cache *admitCache) bool {
 	started := false
-	for _, holder := range c.overruns(head) {
+	for _, holder := range c.overrunsCached(head, cache) {
 		if holder.OverrunTold != head.ID {
 			holder.OverrunTold = head.ID
 			reason := fmt.Sprintf("backfill overrun: lease %s delays %s (%s); no new backfill until capacity frees",
@@ -633,13 +967,15 @@ func (c *Coordinator) backfill(head *Lease) bool {
 		kind, reason := c.why(req)
 		// A backfilled request starts at its MIN: shrink others only for that.
 		req.atMin = true
-		if isCPUWait(kind) && c.preempt(req, func() bool { return c.mayPass(req) }) {
+		if isCPUWait(kind) && c.preempt(req, func() bool { return c.mayPassCached(req, nil) }) {
+			cache.invalidate()
 			kind, reason = "", "" // elastic leases were shrunk for it (not only for the head)
 		}
 		req.atMin = false
-		if kind == "" && c.mayPass(req) {
+		if kind == "" && c.mayPassCached(req, cache) {
 			c.State.Queue = remove(c.State.Queue, req)
 			c.grant(req, 0)
+			cache.invalidate()
 			started = true
 			continue
 		}
@@ -674,6 +1010,10 @@ func (c *Coordinator) backfill(head *Lease) bool {
 //     stop passing BackfillPassWindow after head arrival, except --io ones.
 //   - A stuck request (see stuck) doesn't count as being ahead.
 func (c *Coordinator) mayPass(req *Lease) bool {
+	return c.mayPassCached(req, nil)
+}
+
+func (c *Coordinator) mayPassCached(req *Lease, cache *admitCache) bool {
 	if c.hooks.mayPass != nil {
 		if answer, ok := c.hooks.mayPass(req); ok {
 			return answer
@@ -698,14 +1038,18 @@ func (c *Coordinator) mayPass(req *Lease) bool {
 	if req.Exclusive {
 		return hold("exclusive requests never overtake")
 	}
-	ordered := c.lockOrderNames(req, ahead)
-	for _, x := range ahead {
-		if !c.stuck(x) && intersects(ordered, x.Locks) {
-			id := x.ID
-			if id == "" {
-				id = "queued request"
+	if len(req.Locks) > 0 {
+		ordered := c.lockOrderNamesCached(req, ahead, cache)
+		if len(ordered) > 0 {
+			for _, x := range ahead {
+				if !cache.isStuck(c, x) && intersects(ordered, x.Locks) {
+					id := x.ID
+					if id == "" {
+						id = "queued request"
+					}
+					return hold("lock order behind " + id)
+				}
 			}
-			return hold("lock order behind " + id)
 		}
 	}
 	now := c.now()
@@ -717,20 +1061,26 @@ func (c *Coordinator) mayPass(req *Lease) bool {
 		}
 	}
 	skippedStuck := false
-	rest := []*Lease{}
 	for _, x := range ahead {
-		if c.stuck(x) {
+		if cache.isStuck(c, x) {
 			skippedStuck = true
-		} else {
-			rest = append(rest, x)
+			break
 		}
 	}
-	ahead = rest
+	if skippedStuck {
+		rest := make([]*Lease, 0, len(ahead))
+		for _, x := range ahead {
+			if !cache.isStuck(c, x) {
+				rest = append(rest, x)
+			}
+		}
+		ahead = rest
+	}
 	if len(ahead) == 0 {
 		return true
 	}
 	if req.Priority == "" {
-		if allowed, reason := c.sparesPriority(req, ahead); !allowed {
+		if allowed, reason := c.sparesPriorityCached(req, ahead, cache); !allowed {
 			return hold(strings.TrimPrefix(reason, "backfill held: ") + " (ship priority)")
 		}
 	}
@@ -738,10 +1088,10 @@ func (c *Coordinator) mayPass(req *Lease) bool {
 	if head.Exclusive {
 		return true
 	}
-	if waitingFor := c.lockWait(head); len(waitingFor) > 0 {
-		return c.leavesRoom(req, head, waitingFor) || hold("lock-wait head capacity reservation")
-	}
 	if len(head.Locks) > 0 {
+		if waitingFor := c.lockWait(head); len(waitingFor) > 0 {
+			return c.leavesRoom(req, head, waitingFor) || hold("lock-wait head capacity reservation")
+		}
 		return hold("lock-owning head waits for capacity")
 	}
 	tiny := reqCores <= BackfillCores && req.Mem <= BackfillMem && len(req.Disk) == 0
@@ -760,12 +1110,12 @@ func (c *Coordinator) mayPass(req *Lease) bool {
 	if now-headSince >= BackfillPassWindow && !req.IO {
 		return hold("capacity pass window expired")
 	}
-	if len(c.overruns(head)) > 0 {
+	if len(c.overrunsCached(head, cache)) > 0 {
 		return hold("overrun delays " + head.ID)
 	}
-	allowed, reason := c.easy(req, head)
+	allowed, reason := c.easyCached(req, head, cache)
 	if allowed {
-		if spared, why := c.sparesDepth(req, ahead); !spared {
+		if spared, why := c.sparesDepthCached(req, ahead, cache); !spared {
 			allowed, reason = false, why
 		}
 	}
@@ -783,15 +1133,57 @@ func (c *Coordinator) mayPass(req *Lease) bool {
 // three, ...). Exclusive requests wait for every lease anyway and are left
 // out. Depth 1 is plain EASY.
 func (c *Coordinator) sparesDepth(req *Lease, ahead []*Lease) (bool, string) {
+	return c.sparesDepthCached(req, ahead, nil)
+}
+
+func prefixProbeKey(prefix []*Lease) string {
+	var b strings.Builder
+	for i, x := range prefix {
+		if i > 0 {
+			b.WriteByte('+')
+		}
+		b.WriteString(x.ID)
+	}
+	return b.String()
+}
+
+func (c *Coordinator) sparesDepthCached(req *Lease, ahead []*Lease, cache *admitCache) (bool, string) {
 	depth := int(c.config.ReservationDepth)
-	waiting := []*Lease{}
+	if depth < 2 {
+		return true, ""
+	}
+	var waitingBuf [16]*Lease
+	var waiting []*Lease
+	if depth <= len(waitingBuf) {
+		waiting = waitingBuf[:0]
+	} else {
+		waiting = make([]*Lease, 0, depth)
+	}
 	for _, x := range ahead {
-		if !x.Exclusive && len(waiting) < depth {
+		if !x.Exclusive {
 			waiting = append(waiting, x)
+			if len(waiting) >= depth {
+				break
+			}
 		}
 	}
 	for k := 2; k <= len(waiting); k++ {
-		if allowed, why := c.easy(req, c.prefixProbe(waiting[:k])); !allowed {
+		prefix := waiting[:k]
+		var probe *Lease
+		if cache != nil {
+			key := prefixProbeKey(prefix)
+			if cache.depthProbes == nil {
+				cache.depthProbes = make(map[string]*Lease, depth)
+			}
+			probe = cache.depthProbes[key]
+			if probe == nil {
+				probe = c.prefixProbe(prefix)
+				cache.depthProbes[key] = probe
+			}
+		} else {
+			probe = c.prefixProbe(prefix)
+		}
+		if allowed, why := c.easyCached(req, probe, cache); !allowed {
 			return false, fmt.Sprintf("%s (reservation depth %d)", why, depth)
 		}
 	}
@@ -853,7 +1245,11 @@ func (c *Coordinator) priorityIndex() int {
 // with no projected start. When it passes, the first priority request is its
 // backfill head (overrun tracking).
 func (c *Coordinator) sparesPriority(req *Lease, ahead []*Lease) (bool, string) {
-	waiting := []*Lease{}
+	return c.sparesPriorityCached(req, ahead, nil)
+}
+
+func (c *Coordinator) sparesPriorityCached(req *Lease, ahead []*Lease, cache *admitCache) (bool, string) {
+	var waiting []*Lease
 	for _, x := range ahead {
 		if x.Priority != "" && !x.Exclusive {
 			waiting = append(waiting, x)
@@ -873,11 +1269,22 @@ func (c *Coordinator) sparesPriority(req *Lease, ahead []*Lease) (bool, string) 
 		var probe *Lease
 		if k == 1 && len(queue) > 0 && prefix[0] == queue[0] {
 			probe = prefix[0] // the line's head: its projection is pinned, as admitPass does
+		} else if cache != nil {
+			key := prefixProbeKey(prefix)
+			if cache.prioProbes == nil {
+				cache.prioProbes = make(map[string]*Lease, len(waiting))
+			}
+			probe = cache.prioProbes[key]
+			if probe == nil {
+				probe = c.prefixProbe(prefix)
+				probe.Label = "priority requests"
+				cache.prioProbes[key] = probe
+			}
 		} else {
 			probe = c.prefixProbe(prefix)
 			probe.Label = "priority requests"
 		}
-		allowed, why := c.easy(req, probe)
+		allowed, why := c.easyCached(req, probe, cache)
 		switch {
 		case allowed:
 			reason = why
@@ -896,7 +1303,14 @@ func (c *Coordinator) sparesPriority(req *Lease, ahead []*Lease) (bool, string) 
 // ahead: every one-slot lock, and each counted resource whose free slots
 // don't cover what the requests ahead that want it and req need.
 func (c *Coordinator) lockOrderNames(req *Lease, ahead []*Lease) []string {
-	out := []string{}
+	return c.lockOrderNamesCached(req, ahead, nil)
+}
+
+func (c *Coordinator) lockOrderNamesCached(req *Lease, ahead []*Lease, cache *admitCache) []string {
+	if len(req.Locks) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(req.Locks))
 	for _, name := range req.Locks {
 		count := c.lockCount(name)
 		if count == 1 {
@@ -906,7 +1320,7 @@ func (c *Coordinator) lockOrderNames(req *Lease, ahead []*Lease) []string {
 		held, cooling := c.slotsInUse(name)
 		want := c.unitsOf(req, name)
 		for _, x := range ahead {
-			if !c.stuck(x) && contains(x.Locks, name) {
+			if !cache.isStuck(c, x) && contains(x.Locks, name) {
 				want += c.unitsOf(x, name)
 			}
 		}

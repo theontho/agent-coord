@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -483,4 +485,222 @@ func TestCopilotSubagentSequenceNotDropped(t *testing.T) {
 	if math.Abs(sumUSD-0.14) > 1e-6 {
 		t.Fatalf("sumUSD = %.6f, want 0.140000", sumUSD)
 	}
+}
+
+func TestUsageTrackerAgyMetadataCacheByMtimeAndSize(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	now := int64(1797200000)
+
+	base := filepath.Join(home, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(base, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	histPath := filepath.Join(base, "history.jsonl")
+	dbPath := filepath.Join(base, "conversation_summaries.db")
+	if err := os.WriteFile(histPath, []byte(`{"conversationId":"conv-1","workspace":"/src/repo-one"}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dbPath, []byte("fake-db-v1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	agyLog := filepath.Join(base, "brain", "conv-1", ".system_generated", "logs", "transcript_full.jsonl")
+	if err := os.MkdirAll(filepath.Dir(agyLog), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(agyLog, []byte(`{"source":"MODEL","step_index":1,"model":"gemini-3.8-flash","created_at":"2026-12-13T21:00:00Z","input_tokens":500,"output_tokens":100}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var calls atomic.Int32
+	title := "Initial Title"
+	setConst(t, &sqlite3RunFn, func(gotDB, _ string) ([]byte, error) {
+		if gotDB != dbPath {
+			return nil, os.ErrNotExist
+		}
+		calls.Add(1)
+		return []byte("conv-1\x1f" + title + "\x1f[\"file:///src/repo-one\"]\x1f\x1e"), nil
+	})
+
+	tr := newUsageTracker(UsageOptions{
+		StatePath:   filepath.Join(home, "state", "usage.json"),
+		HomeDir:     home,
+		OpenCodeDir: filepath.Join(home, "no-opencode"),
+	})
+
+	// First scan populates the cache -> 1 sqlite3 call.
+	tr.Scan(now)
+	assertEq(t, calls.Load(), int32(1))
+
+	// Repeated scans with unchanged history.jsonl & db -> 0 additional sqlite3 calls!
+	tr.Scan(now + 10)
+	tr.Scan(now + 20)
+	assertEq(t, calls.Load(), int32(1))
+
+	// Modifying conversation_summaries.db-wal invalidates cache -> triggers 2nd sqlite3 call.
+	title = "Updated Title"
+	if err := os.WriteFile(dbPath+"-wal", []byte("wal-bytes-123"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tr.Scan(now + 30)
+	assertEq(t, calls.Load(), int32(2))
+
+	// Unchanged again -> stays at 2 calls.
+	tr.Scan(now + 40)
+	assertEq(t, calls.Load(), int32(2))
+}
+
+func TestUsageTrackerConcurrentScanAndNonBlockingQuery(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	now := int64(1797200000)
+
+	// Seed one Claude file and a fake agy DB whose sqlite3RunFn pauses on a gate
+	// so we can prove Query/BuildProviderAnalytics/BuildLinkedReport do NOT block
+	// while Scan() performs external SQLite I/O.
+	claudeLog := filepath.Join(home, ".claude", "projects", "agent-coord", "s1.jsonl")
+	if err := os.MkdirAll(filepath.Dir(claudeLog), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(claudeLog, []byte(`{"type":"assistant","sessionId":"s1","cwd":"/src/agent-coord","gitBranch":"main","timestamp":"2026-12-13T21:00:00Z","requestId":"r1","message":{"id":"m1","model":"claude-opus-4-6","stop_reason":"end_turn","usage":{"input_tokens":1000,"output_tokens":200}}}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(home, ".gemini", "antigravity-cli", "conversation_summaries.db")
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dbPath, []byte("fake-db"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	inSQL := make(chan struct{})
+	releaseSQL := make(chan struct{})
+	var gateOnce sync.Once
+	setConst(t, &sqlite3RunFn, func(gotDB, _ string) ([]byte, error) {
+		if gotDB == dbPath {
+			gateOnce.Do(func() {
+				close(inSQL)
+				<-releaseSQL
+			})
+			return []byte("conv-1\x1fTitle\x1f[\"file:///src/agent-coord\"]\x1f\x1e"), nil
+		}
+		return nil, os.ErrNotExist
+	})
+
+	tr := newUsageTracker(UsageOptions{
+		StatePath:   filepath.Join(home, "state", "usage.json"),
+		HomeDir:     home,
+		OpenCodeDir: filepath.Join(home, "no-opencode"),
+	})
+
+	scanDone := make(chan struct{})
+	go func() {
+		defer close(scanDone)
+		tr.Scan(now)
+	}()
+
+	<-inSQL // Scan is now blocked inside sqlite3RunFn; u.mu MUST NOT be held!
+
+	queryDone := make(chan struct{})
+	go func() {
+		defer close(queryDone)
+		_ = tr.Query(7*86400, "agent", "", true, now)
+		_ = tr.LocalLimits()
+		_ = tr.BuildProviderAnalytics("claude", 0, 7*86400, now)
+		_ = tr.BuildAllProviderAnalytics([]ProviderAnalyticsSpec{{Provider: "all"}, {Provider: "claude"}}, now)
+		_ = tr.BuildLinkedReport(7*86400, "", filepath.Join(home, "jobs"), nil, now)
+	}()
+
+	select {
+	case <-queryDone:
+	case <-time.After(2 * time.Second):
+		close(releaseSQL)
+		<-scanDone
+		t.Fatal("readers blocked while Scan() was performing SQLite I/O")
+	}
+
+	close(releaseSQL)
+	<-scanDone
+
+	// Concurrent stress test under -race: parallel Scans + Queries + Analytics + Linked reports.
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(2)
+		go func(k int) {
+			defer wg.Done()
+			tr.Scan(now + int64(k))
+		}(i)
+		go func(k int) {
+			defer wg.Done()
+			_ = tr.Query(7*86400, "agent", "", true, now+int64(k))
+			_ = tr.BuildAllProviderAnalytics([]ProviderAnalyticsSpec{{Provider: ""}, {Provider: "claude"}}, now+int64(k))
+			_ = tr.BuildLinkedReport(7*86400, "", filepath.Join(home, "jobs"), nil, now+int64(k))
+		}(i)
+	}
+	wg.Wait()
+
+	rep := tr.Query(7*86400, "agent", "", false, now)
+	if rep.Totals.Total != 1200 {
+		t.Fatalf("expected 1200 total tokens after concurrent scans, got %d", rep.Totals.Total)
+	}
+}
+
+func TestFastTypedJSONLParsersEdgeCases(t *testing.T) {
+	pt := defaultPriceTable()
+
+	// 1. parseISO8601Bytes vs time.Parse across timezones, fractional seconds, and invalid calendar date.
+	for _, tsStr := range []string{
+		"2026-12-13T21:00:00Z",
+		"2026-12-13T21:00:00.123456789Z",
+		"2026-12-13T23:30:00+02:30",
+		"2026-12-13T13:00:00-08:00",
+	} {
+		wantT, err := time.Parse(time.RFC3339Nano, tsStr)
+		if err != nil {
+			t.Fatalf("stdlib parse %q: %v", tsStr, err)
+		}
+		got, ok := parseISO8601Bytes([]byte(tsStr))
+		if !ok || got != wantT.Unix() {
+			t.Fatalf("parseISO8601Bytes(%q) = (%d, %v), want (%d, true)", tsStr, got, ok, wantT.Unix())
+		}
+	}
+	if _, ok := parseISO8601Bytes([]byte("2026-02-30T12:00:00Z")); ok {
+		t.Fatal("expected Feb 30 to be rejected by parseISO8601Bytes")
+	}
+
+	// 2. Claude line with key order reversed ("message" before "type"), escaped cwd,
+	//    thinking_tokens, ephemeral_1h_input_tokens, web_search_requests, inference_geo, speed.
+	var cctx ParseCtx
+	var cout ParseOut
+	claudeLine := []byte(`{"message":{"usage":{"input_tokens":1000,"output_tokens":200,"cache_read_input_tokens":500,"cache_creation_input_tokens":300,"output_tokens_details":{"thinking_tokens":50},"cache_creation":{"ephemeral_1h_input_tokens":100},"server_tool_use":{"web_search_requests":2},"inference_geo":"us","speed":"fast"},"model":"claude-opus-5-5","stop_reason":"tool_use","id":"m9"},"requestId":"r9","cwd":"/tmp/a\"b","isSidechain":true,"sessionId":"s9","gitBranch":"feat-9","timestamp":"2026-12-13T21:00:00Z","type":"assistant"}`)
+	parseClaudeLine(claudeLine, &cctx, nil, pt, &cout)
+	assertEq(t, cctx.Session, "s9")
+	assertEq(t, cctx.Cwd, `/tmp/a"b`)
+	assertEq(t, cctx.Branch, "feat-9")
+	assertEq(t, cctx.Sub, true)
+	assertEq(t, cctx.TurnOpen, true)
+	assertEq(t, len(cout.Events), 1)
+	assertEq(t, cout.Events[0].Usage.Reasoning, int64(50))
+	assertEq(t, cout.Events[0].DedupeKey, "m9/r9")
+	if cout.Events[0].Usage.Cost == nil {
+		t.Fatal("expected priced claude event")
+	}
+
+	// 3. Codex backward cumulative counter falls back to last_token_usage + subagent parent parsing.
+	var xctx ParseCtx
+	var xout ParseOut
+	parseCodexLine([]byte(`{"timestamp":"2026-12-13T21:00:00Z","type":"session_meta","payload":{"id":"sub-1","cwd":"/src/app","git":{"branch":"pr-7"},"source":{"subagent":{"thread_spawn":{"parent_thread_id":"root-1"}}}}}`), &xctx, pt, &xout)
+	assertEq(t, xctx.Sub, true)
+	assertEq(t, xctx.ParentSession, "root-1")
+	parseCodexLine([]byte(`{"timestamp":"2026-12-13T21:00:01Z","type":"turn_context","payload":{"model":"gpt-5.4"}}`), &xctx, pt, &xout)
+	xctx.Tot = [5]int64{5000, 1000, 500, 100, 0}
+	parseCodexLine([]byte(`{"timestamp":"2026-12-13T21:00:02Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"plan_type":"pro","primary":{"used_percent":35.5,"window_minutes":300,"resets_at":1797210000}},"info":{"total_token_usage":{"input_tokens":1000,"cached_input_tokens":200,"output_tokens":100,"reasoning_output_tokens":20,"cache_write_input_tokens":0},"last_token_usage":{"input_tokens":600,"cached_input_tokens":100,"output_tokens":80,"reasoning_output_tokens":10,"cache_write_input_tokens":0}}}}`), &xctx, pt, &xout)
+	assertEq(t, len(xout.Limits), 1)
+	assertEq(t, xout.Limits[0].Name, "5h")
+	assertEq(t, len(xout.Events), 1)
+	assertEq(t, xout.Events[0].Usage.Input, int64(500)) // 600 - 100 cached
+	assertEq(t, xout.Events[0].Usage.CacheRead, int64(100))
+	assertEq(t, xout.Events[0].Usage.Output, int64(80))
 }

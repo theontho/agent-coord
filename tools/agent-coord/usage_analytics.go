@@ -127,6 +127,21 @@ func ProviderAgentKinds(provider string) []string {
 	}
 }
 
+// matchProviderKind reports whether bucket kind k belongs to normalized
+// provider p ("" or "all" matches every kind), with zero allocations.
+func matchProviderKind(normProv, kind string) bool {
+	switch normProv {
+	case "", "all":
+		return true
+	case "copilot":
+		return strings.EqualFold(kind, "copilot") || strings.EqualFold(kind, "vscode-copilot")
+	case "cursor":
+		return strings.EqualFold(kind, "cursor") || strings.EqualFold(kind, "cursor-agent")
+	default:
+		return strings.EqualFold(kind, normProv)
+	}
+}
+
 func providerKindSet(provider string) map[string]bool {
 	list := ProviderAgentKinds(provider)
 	if len(list) == 0 {
@@ -147,12 +162,71 @@ type modelAccum struct {
 	hasCost bool
 }
 
-func pickTopModel(models map[string]*modelAccum) (name string, tokens int64, cost float64) {
+type modelEntry struct {
+	name    string
+	tokens  int64
+	cost    float64
+	hasCost bool
+}
+
+type modelSlice []modelEntry
+
+func (ms *modelSlice) add(name string, tok int64, cost float64, hasCost bool) {
+	s := *ms
+	for i := range s {
+		if s[i].name == name {
+			s[i].tokens += tok
+			if hasCost {
+				s[i].cost += cost
+				s[i].hasCost = true
+			}
+			return
+		}
+	}
+	*ms = append(s, modelEntry{name: name, tokens: tok, cost: cost, hasCost: hasCost})
+}
+
+func (ms modelSlice) pickTop() (name string, tokens int64, cost float64) {
+	if len(ms) == 0 {
+		return "", 0, 0
+	}
+	hasKnown := false
+	for i := range ms {
+		if ms[i].name != "" && ms[i].name != "unknown" && ms[i].tokens > 0 {
+			hasKnown = true
+			break
+		}
+	}
+	bestIdx := -1
+	for i := range ms {
+		e := &ms[i]
+		if e.name == "" || (hasKnown && e.name == "unknown") {
+			continue
+		}
+		if bestIdx < 0 {
+			bestIdx = i
+			continue
+		}
+		b := &ms[bestIdx]
+		if e.tokens > b.tokens ||
+			(e.tokens == b.tokens && e.cost > b.cost) ||
+			(e.tokens == b.tokens && e.cost == b.cost && e.name < b.name) {
+			bestIdx = i
+		}
+	}
+	if bestIdx < 0 {
+		return "", 0, 0
+	}
+	return ms[bestIdx].name, ms[bestIdx].tokens, ms[bestIdx].cost
+}
+
+func pickTopModel(models map[string]modelAccum) (name string, tokens int64, cost float64) {
 	if len(models) == 0 {
 		return "", 0, 0
 	}
 	bestName := ""
-	var best *modelAccum
+	var best modelAccum
+	hasBest := false
 	// Prefer any known model over "unknown" when both exist.
 	hasKnown := false
 	for m, a := range models {
@@ -165,21 +239,25 @@ func pickTopModel(models map[string]*modelAccum) (name string, tokens int64, cos
 		if m == "" || (hasKnown && m == "unknown") {
 			continue
 		}
-		if best == nil ||
+		if !hasBest ||
 			a.tokens > best.tokens ||
 			(a.tokens == best.tokens && a.cost > best.cost) ||
 			(a.tokens == best.tokens && a.cost == best.cost && m < bestName) {
 			bestName = m
 			best = a
+			hasBest = true
 		}
 	}
-	if best == nil {
+	if !hasBest {
 		return "", 0, 0
 	}
 	return bestName, best.tokens, best.cost
 }
 
-func makeContiguousDays(days int, now int64) ([]DailyPoint, map[string]int) {
+// makeContiguousDayWindow returns days contiguous local-calendar DailyPoints
+// ending on the local calendar day of now, plus exact local-midnight Unix
+// timestamps bounds[0..days] such that day i is [bounds[i], bounds[i+1]).
+func makeContiguousDayWindow(days int, now int64) ([]DailyPoint, []int64) {
 	if days <= 0 {
 		days = defaultAnalyticsDays
 	}
@@ -191,29 +269,59 @@ func makeContiguousDays(days int, now int64) ([]DailyPoint, map[string]int) {
 	start := today.AddDate(0, 0, -(days - 1))
 
 	points := make([]DailyPoint, days)
-	dateIdx := make(map[string]int, days)
+	bounds := make([]int64, days+1)
 	for i := 0; i < days; i++ {
-		d := start.AddDate(0, 0, i).Format("2006-01-02")
-		points[i] = DailyPoint{Date: d}
-		dateIdx[d] = i
+		t := start.AddDate(0, 0, i)
+		points[i] = DailyPoint{Date: t.Format("2006-01-02")}
+		bounds[i] = t.Unix()
+	}
+	bounds[days] = start.AddDate(0, 0, days).Unix()
+	return points, bounds
+}
+
+// dayIndexForTS maps a Unix timestamp to its local-calendar day index in
+// bounds[0..days] using O(1) integer arithmetic with DST adjustment (zero
+// time.Format calls or string allocations). Returns -1 if outside the window.
+func dayIndexForTS(ts int64, bounds []int64) int {
+	n := len(bounds) - 1
+	if n <= 0 || ts < bounds[0] || ts >= bounds[n] {
+		return -1
+	}
+	idx := int((ts - bounds[0]) / 86400)
+	if idx >= n {
+		idx = n - 1
+	}
+	for idx > 0 && ts < bounds[idx] {
+		idx--
+	}
+	for idx+1 < n && ts >= bounds[idx+1] {
+		idx++
+	}
+	return idx
+}
+
+func makeContiguousDays(days int, now int64) ([]DailyPoint, map[string]int) {
+	points, _ := makeContiguousDayWindow(days, now)
+	dateIdx := make(map[string]int, len(points))
+	for i := range points {
+		dateIdx[points[i].Date] = i
 	}
 	return points, dateIdx
 }
 
 func buildDailySeriesForKinds(buckets map[string]*UsageBucket, kinds map[string]bool, days int, now int64) []DailyPoint {
-	points, dateIdx := makeContiguousDays(days, now)
-	dayModels := make([]map[string]*modelAccum, len(points))
+	points, bounds := makeContiguousDayWindow(days, now)
+	dayModels := make([]modelSlice, len(points))
 
 	for _, b := range buckets {
 		if b == nil || b.TS <= 0 {
 			continue
 		}
-		if kinds != nil && !kinds[strings.ToLower(b.Kind)] {
+		idx := dayIndexForTS(b.TS, bounds)
+		if idx < 0 {
 			continue
 		}
-		dayKey := time.Unix(b.TS, 0).Local().Format("2006-01-02")
-		idx, ok := dateIdx[dayKey]
-		if !ok {
+		if kinds != nil && !kinds[b.Kind] && !kinds[strings.ToLower(b.Kind)] {
 			continue
 		}
 		tok := b.Usage.Total()
@@ -229,25 +337,13 @@ func buildDailySeriesForKinds(buckets map[string]*UsageBucket, kinds map[string]
 			hasC = true
 		}
 		if b.Model != "" {
-			if dayModels[idx] == nil {
-				dayModels[idx] = map[string]*modelAccum{}
-			}
-			ma := dayModels[idx][b.Model]
-			if ma == nil {
-				ma = &modelAccum{}
-				dayModels[idx][b.Model] = ma
-			}
-			ma.tokens += tok
-			if hasC {
-				ma.cost += c
-				ma.hasCost = true
-			}
+			dayModels[idx].add(b.Model, tok, c, hasC)
 		}
 	}
 
 	for i := range points {
 		if len(dayModels[i]) > 0 {
-			m, mt, mc := pickTopModel(dayModels[i])
+			m, mt, mc := dayModels[i].pickTop()
 			points[i].TopModel = m
 			points[i].TopModelTokens = mt
 			points[i].TopModelCost = mc
@@ -778,32 +874,39 @@ func alignRollingWindowEnd(resetsAt, windowSec, now int64) (curEnd int64, inclus
 	return curEnd, false
 }
 
-// BuildProviderAnalytics computes a CodexBar-style 30-day summary, today's
-// point, 4 reset-aligned rolling quota windows, daily series, and top project
-// breakdown for provider (or all agents when provider == "").
-func BuildProviderAnalytics(buckets map[string]*UsageBucket, provider string, resetsAt, windowSec int64, now int64) ProviderAnalyticsSummary {
-	if now <= 0 {
-		now = time.Now().Unix()
-	}
+type projAccum struct {
+	tokens  int64
+	cost    float64
+	hasCost bool
+	turns   int64
+}
+
+type providerAnalyticsAcc struct {
+	provider      string
+	daily         []DailyPoint
+	dayModels     [defaultAnalyticsDays]modelSlice
+	recent        []RollingWindowStat
+	winModels     [4]modelSlice
+	curEnd        int64
+	windowSec     int64
+	winMinTS      int64
+	inclusiveEnd  bool
+	projects      map[string]projAccum
+	models30d     modelSlice
+	win30dTokens  int64
+	win30dCost    float64
+	win30dHasCost bool
+}
+
+func newProviderAnalyticsAcc(normProv string, baseDaily []DailyPoint, resetsAt, windowSec, now int64) *providerAnalyticsAcc {
 	if windowSec <= 0 {
 		windowSec = defaultRollingWindowSec
 	}
-	normProv := strings.ToLower(strings.TrimSpace(provider))
-	kinds := providerKindSet(normProv)
-
-	daily := buildDailySeriesForKinds(buckets, kinds, defaultAnalyticsDays, now)
-	today := daily[len(daily)-1]
-
-	// Date set for the exact 30 local calendar days in daily so 30d totals,
-	// top model, and top projects stay 100% consistent with daily.
-	daySet := make(map[string]bool, len(daily))
-	for _, d := range daily {
-		daySet[d.Date] = true
-	}
+	daily := make([]DailyPoint, len(baseDaily))
+	copy(daily, baseDaily)
 
 	curEnd, inclusiveEnd := alignRollingWindowEnd(resetsAt, windowSec, now)
 	recent := make([]RollingWindowStat, len(rollingWindowLabels))
-	winModels := make([]map[string]*modelAccum, len(rollingWindowLabels))
 	for i, lbl := range rollingWindowLabels {
 		endTS := curEnd - int64(i)*windowSec
 		startTS := endTS - windowSec
@@ -812,118 +915,98 @@ func BuildProviderAnalytics(buckets map[string]*UsageBucket, provider string, re
 			StartTS: startTS,
 			EndTS:   endTS,
 		}
-		winModels[i] = map[string]*modelAccum{}
+	}
+	return &providerAnalyticsAcc{
+		provider:     normProv,
+		daily:        daily,
+		recent:       recent,
+		curEnd:       curEnd,
+		windowSec:    windowSec,
+		winMinTS:     curEnd - int64(len(rollingWindowLabels))*windowSec,
+		inclusiveEnd: inclusiveEnd,
+		projects:     map[string]projAccum{},
+	}
+}
+
+func (a *providerAnalyticsAcc) addBucket(b *UsageBucket, dayIdx int, tok int64, cost float64, hasC bool) {
+	// 1. Daily series, 30-day totals, top model, and top projects.
+	if dayIdx >= 0 {
+		p := &a.daily[dayIdx]
+		p.Tokens += tok
+		p.Turns += b.Usage.Turns
+		if hasC {
+			p.Cost += cost
+			p.HasCost = true
+		}
+		a.win30dTokens += tok
+		if hasC {
+			a.win30dCost += cost
+			a.win30dHasCost = true
+		}
+		if b.Model != "" {
+			a.dayModels[dayIdx].add(b.Model, tok, cost, hasC)
+			a.models30d.add(b.Model, tok, cost, hasC)
+		}
+		repo := strings.TrimSpace(b.Repo)
+		if repo == "" {
+			repo = "unknown"
+		}
+		pa := a.projects[repo]
+		pa.tokens += tok
+		pa.turns += b.Usage.Turns
+		if hasC {
+			pa.cost += cost
+			pa.hasCost = true
+		}
+		a.projects[repo] = pa
 	}
 
-	type projAccum struct {
-		tokens  int64
-		cost    float64
-		hasCost bool
-		turns   int64
-	}
-	projects := map[string]*projAccum{}
-	models30d := map[string]*modelAccum{}
-	var win30dTokens int64
-	var win30dCost float64
-	win30dHasCost := false
-
-	for _, b := range buckets {
-		if b == nil || b.TS <= 0 {
-			continue
+	// 2. Reset-aligned rolling windows (strictly non-overlapping, O(1) index).
+	ts := b.TS
+	if ts >= a.winMinTS && (ts < a.curEnd || (a.inclusiveEnd && ts == a.curEnd)) {
+		var wIdx int
+		if ts == a.curEnd {
+			wIdx = 0
+		} else {
+			wIdx = int((a.curEnd - 1 - ts) / a.windowSec)
 		}
-		if kinds != nil && !kinds[strings.ToLower(b.Kind)] {
-			continue
-		}
-		tok := b.Usage.Total()
-		var c float64
-		hasC := false
-		if b.Usage.Cost != nil && !math.IsNaN(*b.Usage.Cost) && !math.IsInf(*b.Usage.Cost, 0) {
-			c = *b.Usage.Cost
-			hasC = true
-		}
-
-		// 1. 30-day totals, top model, and top projects.
-		dayKey := time.Unix(b.TS, 0).Local().Format("2006-01-02")
-		if daySet[dayKey] {
-			win30dTokens += tok
-			if hasC {
-				win30dCost += c
-				win30dHasCost = true
-			}
-			if b.Model != "" {
-				ma := models30d[b.Model]
-				if ma == nil {
-					ma = &modelAccum{}
-					models30d[b.Model] = ma
-				}
-				ma.tokens += tok
-				if hasC {
-					ma.cost += c
-					ma.hasCost = true
-				}
-			}
-			repo := strings.TrimSpace(b.Repo)
-			if repo == "" {
-				repo = "unknown"
-			}
-			pa := projects[repo]
-			if pa == nil {
-				pa = &projAccum{}
-				projects[repo] = pa
-			}
-			pa.tokens += tok
-			pa.turns += b.Usage.Turns
-			if hasC {
-				pa.cost += c
-				pa.hasCost = true
-			}
-		}
-
-		// 2. Reset-aligned rolling windows (strictly non-overlapping).
-		for i := range recent {
-			rw := &recent[i]
-			inWin := b.TS >= rw.StartTS && b.TS < rw.EndTS
-			if i == 0 && inclusiveEnd {
-				inWin = b.TS >= rw.StartTS && b.TS <= rw.EndTS
-			}
-			if !inWin {
-				continue
-			}
+		if wIdx >= 0 && wIdx < len(a.recent) {
+			rw := &a.recent[wIdx]
 			rw.Tokens += tok
 			rw.Turns += b.Usage.Turns
 			if hasC {
-				rw.Cost += c
+				rw.Cost += cost
 				rw.HasCost = true
 			}
 			if b.Model != "" {
-				ma := winModels[i][b.Model]
-				if ma == nil {
-					ma = &modelAccum{}
-					winModels[i][b.Model] = ma
-				}
-				ma.tokens += tok
-				if hasC {
-					ma.cost += c
-					ma.hasCost = true
-				}
+				a.winModels[wIdx].add(b.Model, tok, cost, hasC)
 			}
-			break
 		}
 	}
+}
 
-	for i := range recent {
-		if m, _, _ := pickTopModel(winModels[i]); m != "" {
-			recent[i].TopModel = m
+func (a *providerAnalyticsAcc) finish() ProviderAnalyticsSummary {
+	for i := range a.daily {
+		if len(a.dayModels[i]) > 0 {
+			m, mt, mc := a.dayModels[i].pickTop()
+			a.daily[i].TopModel = m
+			a.daily[i].TopModelTokens = mt
+			a.daily[i].TopModelCost = mc
 		}
 	}
-
-	topModel30d, _, _ := pickTopModel(models30d)
-
-	topProjects := make([]ProjectUsageRow, 0, len(projects))
-	for repo, pa := range projects {
+	for i := range a.recent {
+		if len(a.winModels[i]) > 0 {
+			if m, _, _ := a.winModels[i].pickTop(); m != "" {
+				a.recent[i].TopModel = m
+			}
+		}
+	}
+	topModel30d, _, _ := a.models30d.pickTop()
+	topProjects := make([]ProjectUsageRow, 0, len(a.projects))
+	for repo, pa := range a.projects {
 		share := 0.0
-		if win30dTokens > 0 {
-			share = round(100.0*float64(pa.tokens)/float64(win30dTokens), 1)
+		if a.win30dTokens > 0 {
+			share = round(100.0*float64(pa.tokens)/float64(a.win30dTokens), 1)
 		}
 		topProjects = append(topProjects, ProjectUsageRow{
 			Repo:     repo,
@@ -945,16 +1028,165 @@ func BuildProviderAnalytics(buckets map[string]*UsageBucket, provider string, re
 	})
 
 	return ProviderAnalyticsSummary{
-		Provider:         normProv,
-		Today:            today,
-		Window30dTokens:  win30dTokens,
-		Window30dCost:    win30dCost,
-		Window30dHasCost: win30dHasCost,
+		Provider:         a.provider,
+		Today:            a.daily[len(a.daily)-1],
+		Window30dTokens:  a.win30dTokens,
+		Window30dCost:    a.win30dCost,
+		Window30dHasCost: a.win30dHasCost,
 		TopModel:         topModel30d,
-		RecentWindows:    recent,
-		Daily:            daily,
+		RecentWindows:    a.recent,
+		Daily:            a.daily,
 		TopProjects:      topProjects,
 	}
+}
+
+// BuildProviderAnalytics computes a CodexBar-style 30-day summary, today's
+// point, 4 reset-aligned rolling quota windows, daily series, and top project
+// breakdown for provider (or all agents when provider == "").
+func BuildProviderAnalytics(buckets map[string]*UsageBucket, provider string, resetsAt, windowSec int64, now int64) ProviderAnalyticsSummary {
+	if now <= 0 {
+		now = time.Now().Unix()
+	}
+	if windowSec <= 0 {
+		windowSec = defaultRollingWindowSec
+	}
+	normProv := strings.ToLower(strings.TrimSpace(provider))
+	baseDaily, bounds := makeContiguousDayWindow(defaultAnalyticsDays, now)
+	acc := newProviderAnalyticsAcc(normProv, baseDaily, resetsAt, windowSec, now)
+
+	minRelevant := min(bounds[0], acc.winMinTS)
+	maxRelevant := max(bounds[len(bounds)-1], acc.curEnd+1)
+
+	for _, b := range buckets {
+		if b == nil || b.TS <= 0 {
+			continue
+		}
+		if b.TS < minRelevant || b.TS >= maxRelevant {
+			continue
+		}
+		if !matchProviderKind(normProv, b.Kind) {
+			continue
+		}
+		dayIdx := dayIndexForTS(b.TS, bounds)
+		inRoll := b.TS >= acc.winMinTS && (b.TS < acc.curEnd || (acc.inclusiveEnd && b.TS == acc.curEnd))
+		if dayIdx < 0 && !inRoll {
+			continue
+		}
+		tok := b.Usage.Total()
+		var c float64
+		hasC := false
+		if b.Usage.Cost != nil && !math.IsNaN(*b.Usage.Cost) && !math.IsInf(*b.Usage.Cost, 0) {
+			c = *b.Usage.Cost
+			hasC = true
+		}
+		acc.addBucket(b, dayIdx, tok, c, hasC)
+	}
+	return acc.finish()
+}
+
+// ProviderAnalyticsSpec configures one provider summary entry for
+// BuildAllProviderAnalytics.
+type ProviderAnalyticsSpec struct {
+	Provider  string
+	ResetsAt  int64
+	WindowSec int64
+}
+
+// BuildAllProviderAnalytics computes ProviderAnalyticsSummary for every spec in
+// a single pass over buckets, sharing day-bound calculations and eliminating
+// repeated scans across providers. Keys in the returned map are normalized
+// provider names (with "" mapped to "all").
+func BuildAllProviderAnalytics(buckets map[string]*UsageBucket, specs []ProviderAnalyticsSpec, now int64) map[string]ProviderAnalyticsSummary {
+	out := make(map[string]ProviderAnalyticsSummary, len(specs))
+	if len(specs) == 0 {
+		return out
+	}
+	if now <= 0 {
+		now = time.Now().Unix()
+	}
+	baseDaily, bounds := makeContiguousDayWindow(defaultAnalyticsDays, now)
+
+	var allAccs []*providerAnalyticsAcc
+	byKind := make(map[string][]*providerAnalyticsAcc, len(specs)*2)
+	orderedKeys := make([]string, 0, len(specs))
+	accsByKey := make(map[string]*providerAnalyticsAcc, len(specs))
+
+	minRelevant := bounds[0]
+	maxRelevant := bounds[len(bounds)-1]
+
+	for _, sp := range specs {
+		normProv := strings.ToLower(strings.TrimSpace(sp.Provider))
+		mapKey := normProv
+		if mapKey == "" {
+			mapKey = "all"
+		}
+		if _, dup := accsByKey[mapKey]; dup {
+			continue
+		}
+		acc := newProviderAnalyticsAcc(normProv, baseDaily, sp.ResetsAt, sp.WindowSec, now)
+		accsByKey[mapKey] = acc
+		orderedKeys = append(orderedKeys, mapKey)
+		if acc.winMinTS < minRelevant {
+			minRelevant = acc.winMinTS
+		}
+		if acc.curEnd+1 > maxRelevant {
+			maxRelevant = acc.curEnd + 1
+		}
+		kinds := ProviderAgentKinds(normProv)
+		if len(kinds) == 0 {
+			allAccs = append(allAccs, acc)
+		} else {
+			for _, k := range kinds {
+				byKind[k] = append(byKind[k], acc)
+			}
+		}
+	}
+
+	for _, b := range buckets {
+		if b == nil || b.TS <= 0 {
+			continue
+		}
+		if b.TS < minRelevant || b.TS >= maxRelevant {
+			continue
+		}
+		matched := byKind[b.Kind]
+		if matched == nil && b.Kind != "" {
+			if lower := strings.ToLower(b.Kind); lower != b.Kind {
+				matched = byKind[lower]
+			}
+		}
+		if len(allAccs) == 0 && len(matched) == 0 {
+			continue
+		}
+		dayIdx := dayIndexForTS(b.TS, bounds)
+		tok := b.Usage.Total()
+		var c float64
+		hasC := false
+		if b.Usage.Cost != nil && !math.IsNaN(*b.Usage.Cost) && !math.IsInf(*b.Usage.Cost, 0) {
+			c = *b.Usage.Cost
+			hasC = true
+		}
+		for _, acc := range allAccs {
+			acc.addBucket(b, dayIdx, tok, c, hasC)
+		}
+		for _, acc := range matched {
+			acc.addBucket(b, dayIdx, tok, c, hasC)
+		}
+	}
+
+	for _, k := range orderedKeys {
+		out[k] = accsByKey[k].finish()
+	}
+	return out
+}
+
+// BuildAllProviderAnalytics computes summaries for all requested specs from the
+// tracker's loaded buckets under a single lock acquisition.
+func (u *UsageTracker) BuildAllProviderAnalytics(specs []ProviderAnalyticsSpec, now int64) map[string]ProviderAnalyticsSummary {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.ensureLoaded()
+	return BuildAllProviderAnalytics(u.state.Buckets, specs, now)
 }
 
 // BuildProviderAnalytics returns a 30-day provider analytics summary from the
@@ -1461,37 +1693,43 @@ func (st *dirWalkState) runRound(budget int64, sem chan struct{}) int64 {
 				return
 			}
 
-			entries, err := os.ReadDir(dir)
+			f, err := os.Open(dir)
 			if err != nil {
 				continue
 			}
-			var subdirs []string
-			var regEntries []os.DirEntry
-			for _, e := range entries {
-				typ := e.Type()
-				if typ&os.ModeSymlink != 0 {
-					continue
-				}
-				if e.IsDir() {
-					subdirs = append(subdirs, filepath.Join(dir, e.Name()))
-					continue
-				}
-				if typ.IsRegular() || typ == 0 {
-					regEntries = append(regEntries, e)
-				}
+			entries, err := f.ReadDir(-1)
+			_ = f.Close()
+			if err != nil && len(entries) == 0 {
+				continue
 			}
-
-			if len(regEntries) > 0 {
-				claimed := int(claimWalkBudget(&st.budget, int64(len(regEntries))))
+			var subdirs []string
+			// Fast path: when budget covers all entries in this directory, stat
+			// regular files inline without allocating an intermediate regEntries slice.
+			preClaim := int(claimWalkBudget(&st.budget, int64(len(entries))))
+			if preClaim == len(entries) {
 				var locBytes, locFiles, refund int64
-				for _, e := range regEntries[:claimed] {
-					info, err := e.Info()
-					if err != nil || !info.Mode().IsRegular() {
+				for _, e := range entries {
+					typ := e.Type()
+					if typ&os.ModeSymlink != 0 {
 						refund++
 						continue
 					}
-					locFiles++
-					locBytes += info.Size()
+					if e.IsDir() {
+						subdirs = append(subdirs, filepath.Join(dir, e.Name()))
+						refund++
+						continue
+					}
+					if typ.IsRegular() || typ == 0 {
+						info, ierr := e.Info()
+						if ierr != nil || !info.Mode().IsRegular() {
+							refund++
+							continue
+						}
+						locFiles++
+						locBytes += info.Size()
+					} else {
+						refund++
+					}
 				}
 				if refund > 0 {
 					st.budget.Add(refund)
@@ -1500,17 +1738,57 @@ func (st *dirWalkState) runRound(budget int64, sem chan struct{}) int64 {
 					st.files.Add(locFiles)
 					st.bytes.Add(locBytes)
 				}
-				if claimed < len(regEntries) {
-					left := make([]string, 0, len(regEntries)-claimed)
-					for _, e := range regEntries[claimed:] {
-						left = append(left, filepath.Join(dir, e.Name()))
+			} else {
+				// Near budget limit: refund pre-claim and count exact regular entries
+				// so directories/symlinks never truncate regular files prematurely.
+				if preClaim > 0 {
+					st.budget.Add(int64(preClaim))
+				}
+				regEntries := make([]os.DirEntry, 0, len(entries))
+				for _, e := range entries {
+					typ := e.Type()
+					if typ&os.ModeSymlink != 0 {
+						continue
 					}
-					st.mu.Lock()
-					st.pendingFiles = append(st.pendingFiles, left...)
-					st.pendingDirs = append(st.pendingDirs, subdirs...)
-					st.pendingDirs = append(st.pendingDirs, stack...)
-					st.mu.Unlock()
-					return
+					if e.IsDir() {
+						subdirs = append(subdirs, filepath.Join(dir, e.Name()))
+						continue
+					}
+					if typ.IsRegular() || typ == 0 {
+						regEntries = append(regEntries, e)
+					}
+				}
+				if len(regEntries) > 0 {
+					claimed := int(claimWalkBudget(&st.budget, int64(len(regEntries))))
+					var locBytes, locFiles, refund int64
+					for _, e := range regEntries[:claimed] {
+						info, ierr := e.Info()
+						if ierr != nil || !info.Mode().IsRegular() {
+							refund++
+							continue
+						}
+						locFiles++
+						locBytes += info.Size()
+					}
+					if refund > 0 {
+						st.budget.Add(refund)
+					}
+					if locFiles > 0 {
+						st.files.Add(locFiles)
+						st.bytes.Add(locBytes)
+					}
+					if claimed < len(regEntries) {
+						left := make([]string, 0, len(regEntries)-claimed)
+						for _, e := range regEntries[claimed:] {
+							left = append(left, filepath.Join(dir, e.Name()))
+						}
+						st.mu.Lock()
+						st.pendingFiles = append(st.pendingFiles, left...)
+						st.pendingDirs = append(st.pendingDirs, subdirs...)
+						st.pendingDirs = append(st.pendingDirs, stack...)
+						st.mu.Unlock()
+						return
+					}
 				}
 			}
 
