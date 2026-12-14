@@ -18,6 +18,8 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -665,31 +667,65 @@ func claudeStatusLinePath(name string) string {
 	return filepath.Join(filepath.Dir(quotaCachePath()), "claude-quota-"+safe+".json")
 }
 
-// claudeOAuthToken returns a local Claude OAuth access token if present in
-// CLAUDE_CODE_OAUTH_TOKEN or <claudeDir>/.credentials.json (never printed or
-// logged; never invokes interactive macOS Keychain prompts).
-func claudeOAuthToken(claudeDir string) string {
-	if tok := strings.TrimSpace(os.Getenv("CLAUDE_CODE_OAUTH_TOKEN")); tok != "" {
-		return tok
-	}
-	if claudeDir == "" {
-		if v := strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR")); v != "" {
-			claudeDir = expandUser(v)
-		} else {
-			claudeDir = filepath.Join(homeDir(), ".claude")
-		}
-	}
-	data, err := os.ReadFile(filepath.Join(claudeDir, ".credentials.json"))
-	if err != nil {
-		return ""
-	}
+// parseClaudeCredentialsToken extracts an OAuth accessToken from Claude Code's
+// credentials JSON payload (never printed or logged).
+func parseClaudeCredentialsToken(data []byte) string {
 	var creds struct {
+		AccessToken   string `json:"accessToken"`
 		ClaudeAiOauth struct {
 			AccessToken string `json:"accessToken"`
 		} `json:"claudeAiOauth"`
 	}
-	if json.Unmarshal(data, &creds) == nil {
-		return strings.TrimSpace(creds.ClaudeAiOauth.AccessToken)
+	if json.Unmarshal(data, &creds) != nil {
+		return ""
+	}
+	if tok := strings.TrimSpace(creds.ClaudeAiOauth.AccessToken); tok != "" {
+		return tok
+	}
+	return strings.TrimSpace(creds.AccessToken)
+}
+
+// claudeOAuthToken returns a local Claude OAuth access token if present in
+// CLAUDE_CODE_OAUTH_TOKEN, <claudeDir>/.credentials.json, or (on macOS) the
+// Claude Code-credentials Keychain entry. Tokens are only held in memory and
+// never printed, logged, or cached.
+func claudeOAuthToken(claudeDir string) string {
+	if tok := strings.TrimSpace(os.Getenv("CLAUDE_CODE_OAUTH_TOKEN")); tok != "" {
+		return tok
+	}
+	defaultDir := filepath.Join(homeDir(), ".claude")
+	explicitDir := claudeDir != ""
+	if claudeDir == "" {
+		if v := strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR")); v != "" {
+			claudeDir = expandUser(v)
+			explicitDir = true
+		} else {
+			claudeDir = defaultDir
+		}
+	}
+	if data, err := os.ReadFile(filepath.Join(claudeDir, ".credentials.json")); err == nil {
+		if tok := parseClaudeCredentialsToken(data); tok != "" {
+			return tok
+		}
+	}
+	if goos == "darwin" {
+		var services []string
+		cleanDir := filepath.Clean(claudeDir)
+		if explicitDir && cleanDir != filepath.Clean(defaultDir) {
+			sum := sha256.Sum256([]byte(cleanDir))
+			services = append(services, "Claude Code-credentials-"+hex.EncodeToString(sum[:])[:8])
+		} else {
+			services = append(services, "Claude Code-credentials")
+		}
+		for _, svc := range services {
+			raw, err := quotaRunCmd(2*time.Second, nil, "security", "find-generic-password", "-s", svc, "-w")
+			if err != nil {
+				continue
+			}
+			if tok := parseClaudeCredentialsToken([]byte(raw)); tok != "" {
+				return tok
+			}
+		}
 	}
 	return ""
 }
@@ -704,6 +740,7 @@ func fetchClaudeOAuthUsage(token string) ([]byte, error) {
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("anthropic-beta", "oauth-2025-04-20")
 	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "claude-code/2.0")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return nil, err
@@ -721,9 +758,10 @@ func fetchClaudeOAuthUsage(token string) ([]byte, error) {
 
 func parseClaudeUsageWindows(raw []byte) []QuotaWindow {
 	type win struct {
-		Utilization float64 `json:"utilization"`
-		UsedPct     float64 `json:"used_percentage"`
-		ResetsAt    any     `json:"resets_at"`
+		Utilization        float64  `json:"utilization"`
+		UtilizationPrecise *float64 `json:"utilization_precise"`
+		UsedPct            float64  `json:"used_percentage"`
+		ResetsAt           any      `json:"resets_at"`
 	}
 	var doc map[string]json.RawMessage
 	if json.Unmarshal(raw, &doc) != nil {
@@ -731,6 +769,7 @@ func parseClaudeUsageWindows(raw []byte) []QuotaWindow {
 	}
 	// Support both OAuth API top-level keys (five_hour, seven_day, ...) and
 	// statusLine nested {"rate_limits": {"five_hour": ..., "seven_day": ...}}.
+	origDoc := doc
 	if rlRaw, ok := doc["rate_limits"]; ok {
 		var inner map[string]json.RawMessage
 		if json.Unmarshal(rlRaw, &inner) == nil {
@@ -744,6 +783,7 @@ func parseClaudeUsageWindows(raw []byte) []QuotaWindow {
 		{"seven_day_opus", "weekly-opus"},
 	}
 	var windows []QuotaWindow
+	seenNames := map[string]bool{}
 	for _, pair := range labels {
 		r, ok := doc[pair[0]]
 		if !ok || string(r) == "null" {
@@ -754,16 +794,61 @@ func parseClaudeUsageWindows(raw []byte) []QuotaWindow {
 			continue
 		}
 		used := w.Utilization
-		if used == 0 && w.UsedPct > 0 {
+		if w.UtilizationPrecise != nil {
+			used = *w.UtilizationPrecise
+		} else if used == 0 && w.UsedPct > 0 {
 			used = w.UsedPct
 		}
 		used = clamp(used, 0, 100)
+		seenNames[pair[1]] = true
 		windows = append(windows, QuotaWindow{
 			Name:      pair[1],
 			Remaining: round(100-used, 1),
 			Used:      round(used, 1),
 			ResetsAt:  parseUsageTime(w.ResetsAt),
 		})
+	}
+	// Also parse scoped model limits from the newer OAuth API `limits` array
+	// (e.g. weekly_scoped for Fable) without duplicating five_hour/seven_day.
+	if limRaw, ok := origDoc["limits"]; ok && string(limRaw) != "null" {
+		var limits []struct {
+			Kind           string   `json:"kind"`
+			Group          string   `json:"group"`
+			Percent        float64  `json:"percent"`
+			PercentPrecise *float64 `json:"percent_precise"`
+			ResetsAt       any      `json:"resets_at"`
+			Scope          *struct {
+				Model *struct {
+					DisplayName string `json:"display_name"`
+				} `json:"model"`
+			} `json:"scope"`
+		}
+		if json.Unmarshal(limRaw, &limits) == nil {
+			for _, l := range limits {
+				name := l.Group
+				if name == "" {
+					name = l.Kind
+				}
+				if l.Scope != nil && l.Scope.Model != nil && l.Scope.Model.DisplayName != "" {
+					name = name + " (" + l.Scope.Model.DisplayName + ")"
+				}
+				if name == "" || seenNames[name] {
+					continue
+				}
+				used := l.Percent
+				if l.PercentPrecise != nil {
+					used = *l.PercentPrecise
+				}
+				used = clamp(used, 0, 100)
+				seenNames[name] = true
+				windows = append(windows, QuotaWindow{
+					Name:      name,
+					Remaining: round(100-used, 1),
+					Used:      round(used, 1),
+					ResetsAt:  parseUsageTime(l.ResetsAt),
+				})
+			}
+		}
 	}
 	return windows
 }

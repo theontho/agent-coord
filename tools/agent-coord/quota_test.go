@@ -198,3 +198,38 @@ codex_home = "` + filepath.ToSlash(filepath.Join(dir, "codex-personal")) + `"
 	assertEq(t, len(got.Accounts), 1)
 	assertEq(t, got.Accounts[0].Windows[0].Remaining, 72.0)
 }
+
+func TestClaudeKeychainAndScopedLimits(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("CLAUDE_CODE_OAUTH_TOKEN", "")
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	setConst(t, &goos, "darwin")
+	setConst(t, &quotaRunCmd, func(_ time.Duration, _ []string, name string, args ...string) (string, error) {
+		if name == "security" && len(args) >= 4 && args[0] == "find-generic-password" && args[2] == "Claude Code-credentials" {
+			return `{"claudeAiOauth":{"accessToken":"tok-from-keychain"}}`, nil
+		}
+		return "", errors.New("unexpected command")
+	})
+	if got := claudeOAuthToken(""); got != "tok-from-keychain" {
+		t.Fatalf("claudeOAuthToken = %q, want tok-from-keychain", got)
+	}
+
+	raw := []byte(`{
+		"five_hour": null,
+		"seven_day": {"utilization": 100.0, "utilization_precise": 100.0, "resets_at": "2026-12-16T05:59:59Z"},
+		"limits": [
+			{"kind": "weekly_all", "group": "weekly", "percent": 100, "percent_precise": 100.0, "resets_at": "2026-12-16T05:59:59Z"},
+			{"kind": "weekly_scoped", "group": "weekly", "percent": 0, "percent_precise": 0.0, "resets_at": "2026-12-16T06:00:00Z", "scope": {"model": {"display_name": "Fable"}}}
+		]
+	}`)
+	wins := parseClaudeUsageWindows(raw)
+	if len(wins) != 2 {
+		t.Fatalf("expected 2 windows (weekly + weekly (Fable)), got %+v", wins)
+	}
+	assertEq(t, wins[0].Name, "weekly")
+	assertEq(t, wins[0].Remaining, 0.0)
+	assertEq(t, wins[0].Used, 100.0)
+	assertEq(t, wins[1].Name, "weekly (Fable)")
+	assertEq(t, wins[1].Remaining, 100.0)
+}
