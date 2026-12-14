@@ -657,4 +657,37 @@ func TestTuiLayout_VerifierRegressions(t *testing.T) {
 			t.Fatalf("Usage 44x24 with 8 models + details clipped %q:\n%s", want, u44)
 		}
 	}
+
+	// 4. Copilot review regressions:
+	// (a) Opening Quota Details on 36x20 with 16 quota rows & row 0 selected
+	// immediately reveals Quota Details inside the viewport (never hidden below fold).
+	m4 := richLayoutTestModel(now)
+	m4.tab = tuiTabQuotas
+	m4.snap.quotas = nil
+	for i := 0; i < 16; i++ {
+		m4.snap.quotas = append(m4.snap.quotas, AccountQuota{
+			Name: fmt.Sprintf("acct-%d", i+1), Provider: fmt.Sprintf("prov%d", i+1),
+			Source: "oauth", Status: "ok", FetchedAt: now - 30,
+			Windows: []QuotaWindow{{Name: "weekly", Remaining: 75}},
+		})
+	}
+	m4.snap.quotaAt = now - 30
+	m4.handleKey(tuiKeyEvent{kind: keyEnter})
+	q36Detail := stripANSI(m4.renderFrame(36, 20, false))
+	if !strings.Contains(q36Detail, "Quota Details") {
+		t.Fatalf("Enter on 16-row Quotas at 36x20 hid Quota Details below viewport:\n%s", q36Detail)
+	}
+
+	// (b) Scrolling a detail drawer past its top border sets HeaderRow=0 so clicking
+	// its first visible content row does NOT unexpectedly close the drawer.
+	m4.viewScroll[tuiTabQuotas] = 100
+	_ = m4.renderFrame(36, 12, false)
+	for _, r := range m4.layout.regions {
+		if r.Kind == "detail" && r.HeaderRow == 0 {
+			m4.handleKey(tuiKeyEvent{kind: keyMouse, mouseBtn: 0, mouseCol: 10, mouseRow: r.TopRow})
+			if !m4.detailOpen[tuiTabQuotas] {
+				t.Fatal("clicking visible content row of scrolled detail drawer closed it unexpectedly")
+			}
+		}
+	}
 }

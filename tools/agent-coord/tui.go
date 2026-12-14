@@ -704,7 +704,7 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 				case "overview_host":
 					m.switchTab(tuiTabLeases)
 				case "detail":
-					if ev.mouseRow == reg.TopRow && m.detailOpen[m.tab] {
+					if reg.HeaderRow > 0 && ev.mouseRow == reg.HeaderRow && m.detailOpen[m.tab] {
 						m.detailOpen[m.tab] = false
 						m.notice = ""
 						m.invalidateViewportBounds()
@@ -1769,7 +1769,13 @@ func tuiRenderViewport(blocks []tuiVBlock, scrollY *int, autoReveal bool, selIdx
 		if detailStart >= 0 && detailEnd > *scrollY+bodyH {
 			want := detailEnd - bodyH
 			if selVirtualLine >= 0 && want > selVirtualLine {
-				want = selVirtualLine
+				// Keep selected row visible when both fit; if the detail header
+				// would still be completely offscreen, reveal its top lines.
+				if detailStart < selVirtualLine+bodyH {
+					want = selVirtualLine
+				} else {
+					want = detailStart - bodyH + min(4, detailEnd-detailStart)
+				}
 			}
 			if want > *scrollY {
 				*scrollY = want
@@ -1824,26 +1830,32 @@ func tuiRenderViewport(blocks []tuiVBlock, scrollY *int, autoReveal bool, selIdx
 			visBot := min(p.vEnd-1, off+bodyH-1)
 			screenTop := bodyStartRow + (visTop - off)
 			screenBot := bodyStartRow + (visBot - off)
+			headerRow := 0
+			if p.vStart >= off {
+				headerRow = bodyStartRow + (p.vStart - off)
+			}
 			if len(b.subRegions) > 0 {
 				for _, sr := range b.subRegions {
 					layout.addRegion(tuiRegion{
-						Kind:     sr.kind,
-						Tab:      sr.tab,
-						TopRow:   screenTop,
-						BotRow:   screenBot,
-						StartCol: sr.startCol,
-						EndCol:   sr.endCol,
+						Kind:      sr.kind,
+						Tab:       sr.tab,
+						TopRow:    screenTop,
+						BotRow:    screenBot,
+						HeaderRow: headerRow,
+						StartCol:  sr.startCol,
+						EndCol:    sr.endCol,
 					})
 				}
 				continue
 			}
 			reg := tuiRegion{
-				Kind:     b.kind,
-				Tab:      b.tab,
-				TopRow:   screenTop,
-				BotRow:   screenBot,
-				StartCol: 1,
-				EndCol:   width,
+				Kind:      b.kind,
+				Tab:       b.tab,
+				TopRow:    screenTop,
+				BotRow:    screenBot,
+				HeaderRow: headerRow,
+				StartCol:  1,
+				EndCol:    width,
 			}
 			if b.hasList && b.listCount > 0 {
 				itemVStart := p.vStart + b.listRowOff
@@ -3840,9 +3852,12 @@ func (m *tuiModel) renderQuotasBlocks(width, height int, pal tuiPalette) []tuiVB
 			}
 		}
 		// Non-replacing stacked layout (P0-1): show all rows for typical quota counts
-		// (<= 16), paginating cleanly only when there are very many rows.
+		// (<= 16) when detail drawer is closed, and size cleanly when detail is open
+		// so both the selected row and Quota Details are immediately visible even at 36x20.
 		maxVisRows := max(10, height-4-bannerLines)
-		if len(flat) <= 16 {
+		if showDetail {
+			maxVisRows = max(4, height-10-bannerLines)
+		} else if len(flat) <= 16 {
 			maxVisRows = len(flat)
 		}
 		visRows := max(1, maxVisRows)

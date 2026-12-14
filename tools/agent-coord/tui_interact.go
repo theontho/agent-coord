@@ -19,6 +19,7 @@ type tuiRegion struct {
 	Tab               tuiTab // owning tab (or target tab for overview shortcuts)
 	TopRow            int    // 1-based inclusive screen row
 	BotRow            int    // 1-based inclusive screen row
+	HeaderRow         int    // 1-based screen row of actual top border (0 if scrolled off top)
 	StartCol          int    // 1-based inclusive screen col
 	EndCol            int    // 1-based inclusive screen col
 	ListStartRow      int    // 1-based screen row of first visible item
