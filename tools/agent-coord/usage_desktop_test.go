@@ -5,7 +5,9 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestDesktopClaudeCoworkAndDedup(t *testing.T) {
@@ -372,4 +374,97 @@ func TestDesktopAgyTwoWayDedupDesktopFirstThenCLI(t *testing.T) {
 	assertEq(t, rep3.Totals.Input, int64(800))
 	assertEq(t, rep3.Totals.Output, int64(150))
 	assertEq(t, rep3.Totals.Turns, int64(2))
+}
+
+func TestAgyDesktopToCLIHandoffStepLessOverCap(t *testing.T) {
+	root := t.TempDir()
+	now := time.Now().Unix()
+
+	mustWrite := func(rel, body string) string {
+		p := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	row := func(i int) string {
+		ts := time.Unix(now-3600+int64(i), 0).UTC().Format(time.RFC3339)
+		return `{"source":"MODEL","model":"gemini-3-pro","created_at":"` + ts + `","input_tokens":` + strconv.Itoa(100+i) + `,"cache_read_tokens":0,"output_tokens":50,"thinking_tokens":0}`
+	}
+
+	const initialRows = agyMaxLastIDs + 10 // > 64 step-less rows
+	const addedRows = 3
+
+	var deskBuf strings.Builder
+	var wantIn1 int64
+	for i := 0; i < initialRows; i++ {
+		deskBuf.WriteString(row(i))
+		deskBuf.WriteByte('\n')
+		wantIn1 += int64(100 + i)
+	}
+	deskPath := mustWrite(".gemini/antigravity/brain/conv-stepless/.system_generated/logs/transcript_full.jsonl", deskBuf.String())
+
+	statePath := filepath.Join(root, "state", "usage.json")
+	tr := newUsageTracker(UsageOptions{
+		StatePath: statePath,
+		HomeDir:   root,
+		ConfigDir: filepath.Join(root, "config"),
+	})
+	tr.Scan(now)
+
+	rep1 := tr.Query(7*86400, "agent", "agy", false, now)
+	assertEq(t, rep1.Totals.Turns, int64(initialRows))
+	assertEq(t, rep1.Totals.Input, wantIn1)
+	assertEq(t, rep1.Totals.Output, int64(initialRows*50))
+
+	tr.mu.Lock()
+	if got := len(tr.state.Files[deskPath].Ctx.LastIDs); got != agyMaxLastIDs {
+		tr.mu.Unlock()
+		t.Fatalf("expected desktop LastIDs capped at %d, got %d", agyMaxLastIDs, got)
+	}
+	tr.mu.Unlock()
+
+	// Scan 2: CLI mirror appears with all initialRows (already counted) plus addedRows new rows.
+	var cliBuf strings.Builder
+	cliBuf.WriteString(deskBuf.String())
+	wantIn2 := wantIn1
+	for i := initialRows; i < initialRows+addedRows; i++ {
+		cliBuf.WriteString(row(i))
+		cliBuf.WriteByte('\n')
+		wantIn2 += int64(100 + i)
+	}
+	cliPath := mustWrite(".gemini/antigravity-cli/brain/conv-stepless/.system_generated/logs/transcript_full.jsonl", cliBuf.String())
+
+	tr2 := newUsageTracker(UsageOptions{
+		StatePath: statePath,
+		HomeDir:   root,
+		ConfigDir: filepath.Join(root, "config"),
+	})
+	tr2.Scan(now + 60)
+
+	rep2 := tr2.Query(7*86400, "agent", "agy", false, now+60)
+	assertEq(t, rep2.Totals.Turns, int64(initialRows+addedRows))
+	assertEq(t, rep2.Totals.Input, wantIn2)
+	assertEq(t, rep2.Totals.Output, int64((initialRows+addedRows)*50))
+
+	tr2.mu.Lock()
+	_, hasDesk := tr2.state.Files[deskPath]
+	cliTF := tr2.state.Files[cliPath]
+	tr2.mu.Unlock()
+	if hasDesk || cliTF == nil {
+		t.Fatalf("expected handoff to CLI mirror, hasDesk=%v hasCLI=%v", hasDesk, cliTF != nil)
+	}
+	if got := len(cliTF.Ctx.LastIDs); got != agyMaxLastIDs {
+		t.Fatalf("expected CLI LastIDs capped at %d, got %d", agyMaxLastIDs, got)
+	}
+
+	// Scan 3: rescanning remains strictly idempotent.
+	tr2.Scan(now + 120)
+	rep3 := tr2.Query(7*86400, "agent", "agy", false, now+120)
+	assertEq(t, rep3.Totals.Turns, int64(initialRows+addedRows))
+	assertEq(t, rep3.Totals.Input, wantIn2)
+	assertEq(t, rep3.Totals.Output, int64((initialRows+addedRows)*50))
 }
