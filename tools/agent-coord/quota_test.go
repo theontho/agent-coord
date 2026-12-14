@@ -233,3 +233,52 @@ func TestClaudeKeychainAndScopedLimits(t *testing.T) {
 	assertEq(t, wins[1].Name, "weekly (Fable)")
 	assertEq(t, wins[1].Remaining, 100.0)
 }
+
+func TestQuotaPacePayableAndBreakdown(t *testing.T) {
+	now := int64(1797200000)
+	// Fast burn: 60% used when only 30% of a 5h window elapsed -> 2.0x pace, ~1h left.
+	qFast := AccountQuota{
+		Name: "agy", Provider: "agy", FetchedAt: now,
+		Windows: []QuotaWindow{{
+			Name: "5h", Used: 60, Remaining: 40, WindowSec: 5 * 3600,
+			ResetsAt: now + int64(0.7*5*3600),
+		}},
+	}
+	classifyQuota(&qFast)
+	if qFast.Windows[0].PaceRatio < 1.9 || qFast.Windows[0].RunwaySec <= 0 || !strings.Contains(qFast.Windows[0].PaceText, "fast") {
+		t.Fatalf("expected fast burn pace, got %+v", qFast.Windows[0])
+	}
+
+	// On-track burn: 40% used when 80% of 7d window elapsed -> 0.5x pace, ~50% spare.
+	qTrack := AccountQuota{
+		Name: "grok", Provider: "grok", FetchedAt: now,
+		Windows: []QuotaWindow{{
+			Name: "weekly", Used: 40, Remaining: 60, WindowSec: 7 * 86400,
+			ResetsAt: now + int64(0.2*7*86400),
+		}},
+	}
+	classifyQuota(&qTrack)
+	if qTrack.Windows[0].PaceRatio < 0.45 || qTrack.Windows[0].PaceRatio > 0.55 || !strings.Contains(qTrack.Windows[0].PaceText, "on track") {
+		t.Fatalf("expected on-track pace, got %+v", qTrack.Windows[0])
+	}
+
+	// Claude extras: extra_usage + spend + promo_credits + seven_day_breakdown.
+	claudeRaw := []byte(`{
+		"extra_usage": {"is_enabled": true, "monthly_limit": 5000, "used_credits": 1240, "currency": "USD"},
+		"promo_credits": {"remaining": 25.0},
+		"seven_day_breakdown": {"rows": [
+			{"key": "claude_code", "display_name": "Claude Code", "percent": 92, "percent_of_limit": 92},
+			{"key": "chat", "display_name": "Chats", "percent": 8, "percent_of_limit": 8}
+		]}
+	}`)
+	var cq AccountQuota
+	parseClaudeOAuthExtras(claudeRaw, &cq)
+	if cq.Payable == nil || !cq.Payable.Enabled || cq.Payable.UsedUSD != 12.40 || cq.Payable.ReserveUSD == nil || *cq.Payable.ReserveUSD != 25.0 {
+		t.Fatalf("unexpected claude payable: %+v", cq.Payable)
+	}
+	if !strings.Contains(cq.Payable.Summary, "$12.40 / $50.00") || !strings.Contains(cq.Payable.Summary, "reserve $25.00") {
+		t.Fatalf("unexpected payable summary: %q", cq.Payable.Summary)
+	}
+	assertEq(t, len(cq.Breakdown), 2)
+	assertEq(t, cq.Breakdown[0].Name, "Claude Code")
+}

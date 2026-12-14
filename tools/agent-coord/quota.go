@@ -28,6 +28,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -56,30 +57,63 @@ type QuotaAccountConfig struct {
 	GHHost    string // optional GitHub hostname for gh api
 }
 
+// QuotaPayable summarizes pay-as-you-go, overage, or reserve credit capacity
+// alongside an account's included subscription windows.
+type QuotaPayable struct {
+	Enabled           bool     `json:"enabled"`
+	Mode              string   `json:"mode,omitempty"` // unlimited, capped, off, overage, reserve
+	Currency          string   `json:"currency,omitempty"`
+	UsedUSD           float64  `json:"used_usd,omitempty"`
+	LimitUSD          *float64 `json:"limit_usd,omitempty"`
+	ReserveUSD        *float64 `json:"reserve_usd,omitempty"`
+	CreditsUsed       int64    `json:"credits_used,omitempty"`
+	OverageCount      int64    `json:"overage_count,omitempty"`
+	OveragePermitted  bool     `json:"overage_permitted,omitempty"`
+	SpendLimitReached bool     `json:"spend_limit_reached,omitempty"`
+	Summary           string   `json:"summary,omitempty"`
+}
+
+// QuotaBreakdown is one surface or model share contributing to a quota window
+// (e.g. Claude's seven_day_breakdown: Claude Code, Chats, Cowork, Other).
+type QuotaBreakdown struct {
+	Name           string  `json:"name"`
+	Percent        float64 `json:"percent"`
+	PercentOfLimit float64 `json:"percent_of_limit,omitempty"`
+}
+
 // QuotaWindow is one rate-limit or credit window for an account.
 type QuotaWindow struct {
-	Name      string  `json:"name"`
-	Group     string  `json:"group,omitempty"`
-	Remaining float64 `json:"remaining_percent"`
-	Used      float64 `json:"used_percent"`
-	Unlimited bool    `json:"unlimited,omitempty"`
-	ResetsAt  int64   `json:"resets_at,omitempty"`
-	ResetText string  `json:"reset_text,omitempty"`
-	Detail    string  `json:"detail,omitempty"`
+	Name           string  `json:"name"`
+	Group          string  `json:"group,omitempty"`
+	Remaining      float64 `json:"remaining_percent"`
+	Used           float64 `json:"used_percent"`
+	Unlimited      bool    `json:"unlimited,omitempty"`
+	WindowSec      int64   `json:"window_sec,omitempty"`
+	ResetsAt       int64   `json:"resets_at,omitempty"`
+	ResetText      string  `json:"reset_text,omitempty"`
+	ElapsedPct     float64 `json:"elapsed_percent,omitempty"`
+	PaceRatio      float64 `json:"pace_ratio,omitempty"`
+	RunwaySec      int64   `json:"runway_sec,omitempty"`
+	ProjectedSpare float64 `json:"projected_spare_percent,omitempty"`
+	PaceText       string  `json:"pace_text,omitempty"`
+	Models         string  `json:"models,omitempty"`
+	Detail         string  `json:"detail,omitempty"`
 }
 
 // AccountQuota is the current quota snapshot for one provider account.
 type AccountQuota struct {
-	Name      string        `json:"name"`
-	Provider  string        `json:"provider"`
-	Account   string        `json:"account,omitempty"`
-	Plan      string        `json:"plan,omitempty"`
-	Status    string        `json:"status"` // ok, low, critical, unlimited, info, unavailable
-	Source    string        `json:"source"` // live, local-log, statusline, oauth-api, cached
-	FetchedAt int64         `json:"fetched_at"`
-	Windows   []QuotaWindow `json:"windows,omitempty"`
-	Note      string        `json:"note,omitempty"`
-	Error     string        `json:"error,omitempty"`
+	Name      string           `json:"name"`
+	Provider  string           `json:"provider"`
+	Account   string           `json:"account,omitempty"`
+	Plan      string           `json:"plan,omitempty"`
+	Status    string           `json:"status"` // ok, low, critical, unlimited, info, unavailable
+	Source    string           `json:"source"` // live, local-log, statusline, oauth-api, cached
+	FetchedAt int64            `json:"fetched_at"`
+	Windows   []QuotaWindow    `json:"windows,omitempty"`
+	Payable   *QuotaPayable    `json:"payable,omitempty"`
+	Breakdown []QuotaBreakdown `json:"breakdown,omitempty"`
+	Note      string           `json:"note,omitempty"`
+	Error     string           `json:"error,omitempty"`
 }
 
 // QuotaCache is persisted at <stateDir>/quota-cache.json.
@@ -248,6 +282,110 @@ func classifyQuota(q *AccountQuota) {
 	default:
 		q.Status = "ok"
 	}
+	enrichQuotaMetrics(q, q.FetchedAt)
+}
+
+func inferQuotaWindowSec(name string) int64 {
+	s := strings.ToLower(strings.TrimSpace(name))
+	if i := strings.IndexByte(s, ' '); i > 0 {
+		s = s[:i]
+	}
+	switch {
+	case s == "5h" || strings.HasSuffix(s, "/5h"):
+		return 5 * 3600
+	case s == "daily" || s == "day" || s == "24h" || strings.HasSuffix(s, "/daily"):
+		return 86400
+	case s == "weekly" || s == "week" || strings.HasPrefix(s, "weekly-") || strings.HasSuffix(s, "/weekly"):
+		return 7 * 86400
+	case s == "monthly" || s == "month" || s == "premium_interactions" || s == "chat" || s == "completions":
+		return 30 * 86400
+	case strings.HasSuffix(s, "h"):
+		if n, err := strconv.ParseInt(strings.TrimSuffix(s, "h"), 10, 64); err == nil && n > 0 {
+			return n * 3600
+		}
+	case strings.HasSuffix(s, "m"):
+		if n, err := strconv.ParseInt(strings.TrimSuffix(s, "m"), 10, 64); err == nil && n > 0 {
+			return n * 60
+		}
+	}
+	return 0
+}
+
+func formatCompactDuration(sec int64) string {
+	if sec <= 0 {
+		return "now"
+	}
+	if sec < 3600 {
+		return fmt.Sprintf("%dm", max(int64(1), (sec+59)/60))
+	}
+	if sec < 86400 {
+		return fmt.Sprintf("%dh%02dm", sec/3600, (sec%3600)/60)
+	}
+	return fmt.Sprintf("%dd%dh", sec/86400, (sec%86400)/3600)
+}
+
+// enrichQuotaMetrics computes elapsed %, burn pace ratio, projected runway or
+// spare capacity at reset for each quota window.
+func enrichQuotaMetrics(q *AccountQuota, now int64) {
+	if q == nil {
+		return
+	}
+	if now <= 0 {
+		now = time.Now().Unix()
+	}
+	for i := range q.Windows {
+		w := &q.Windows[i]
+		if w.Unlimited {
+			w.PaceText = "unlimited"
+			continue
+		}
+		if w.WindowSec <= 0 {
+			w.WindowSec = inferQuotaWindowSec(w.Name)
+		}
+		if w.Remaining <= 0 {
+			w.PaceText = "exhausted"
+			if w.ResetsAt > now {
+				w.PaceText = "exhausted (resets " + formatResetIn(w.ResetsAt, now) + ")"
+			}
+		}
+		if w.WindowSec <= 0 || w.ResetsAt <= now {
+			continue
+		}
+		remSec := w.ResetsAt - now
+		if remSec > w.WindowSec {
+			// Window reset is further out than nominal duration (e.g. 31-day month).
+			w.WindowSec = remSec
+		}
+		elapsedSec := w.WindowSec - remSec
+		elapsedPct := clamp(100.0*float64(elapsedSec)/float64(w.WindowSec), 0, 100)
+		w.ElapsedPct = round(elapsedPct, 1)
+		if w.Remaining <= 0 {
+			continue
+		}
+		if w.Used <= 0 {
+			w.PaceRatio = 0
+			w.ProjectedSpare = 100
+			w.PaceText = "idle (100% spare)"
+			continue
+		}
+		if elapsedPct < 2.0 {
+			w.PaceText = fmt.Sprintf("%.0f%% used (early)", w.Used)
+			continue
+		}
+		pace := w.Used / elapsedPct
+		w.PaceRatio = round(pace, 2)
+		if pace > 1.05 {
+			burnPerSec := w.Used / float64(elapsedSec)
+			if burnPerSec > 0 {
+				w.RunwaySec = int64(w.Remaining / burnPerSec)
+				w.PaceText = fmt.Sprintf("%.1fx fast (~%s left)", pace, formatCompactDuration(w.RunwaySec))
+			}
+		} else {
+			spare := clamp(100.0-pace*100.0, 0, 100)
+			w.ProjectedSpare = round(spare, 1)
+			w.PaceText = fmt.Sprintf("%.1fx on track (~%.0f%% spare)", pace, spare)
+		}
+	}
 }
 
 // ---------------------------------------------------------------- provider fetchers
@@ -273,8 +411,9 @@ func fetchAgyQuota(name string, now int64) AccountQuota {
 		Command struct {
 			Data struct {
 				Groups []struct {
-					Name    string `json:"name"`
-					Buckets []struct {
+					Name        string `json:"name"`
+					Description string `json:"description"`
+					Buckets     []struct {
 						ID                string  `json:"id"`
 						Name              string  `json:"name"`
 						Window            string  `json:"window"`
@@ -291,6 +430,7 @@ func fetchAgyQuota(name string, now int64) AccountQuota {
 		return q
 	}
 	for _, g := range doc.Command.Data.Groups {
+		models := strings.TrimSpace(strings.TrimPrefix(g.Description, "Models within this group:"))
 		for _, b := range g.Buckets {
 			rem := clamp(b.RemainingFraction*100, 0, 100)
 			win := b.Window
@@ -302,8 +442,10 @@ func fetchAgyQuota(name string, now int64) AccountQuota {
 				Name:      win,
 				Remaining: round(rem, 1),
 				Used:      round(100-rem, 1),
+				WindowSec: inferQuotaWindowSec(win),
 				ResetsAt:  parseUsageTime(b.ResetTime),
 				ResetText: b.ResetTime,
+				Models:    models,
 			})
 		}
 	}
@@ -331,8 +473,9 @@ func fetchGrokQuota(name string, cfg *QuotaAccountConfig, now int64) AccountQuot
 		UsedPercent float64 `json:"usedPercent"`
 		ResetsAt    string  `json:"resetsAt"`
 		PayAsYouGo  *struct {
-			Mode      string  `json:"mode"`
-			UsedCents float64 `json:"usedCents"`
+			Mode       string   `json:"mode"`
+			UsedCents  float64  `json:"usedCents"`
+			LimitCents *float64 `json:"limitCents"`
 		} `json:"payAsYouGo"`
 	}
 	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
@@ -348,12 +491,28 @@ func fetchGrokQuota(name string, cfg *QuotaAccountConfig, now int64) AccountQuot
 	}
 	detail := ""
 	if doc.PayAsYouGo != nil && doc.PayAsYouGo.Mode != "" {
-		detail = fmt.Sprintf("pay-as-you-go: %s ($%.2f)", doc.PayAsYouGo.Mode, doc.PayAsYouGo.UsedCents/100)
+		usedUSD := doc.PayAsYouGo.UsedCents / 100
+		p := &QuotaPayable{
+			Enabled:  doc.PayAsYouGo.Mode != "off" && doc.PayAsYouGo.Mode != "disabled",
+			Mode:     doc.PayAsYouGo.Mode,
+			Currency: "USD",
+			UsedUSD:  round(usedUSD, 2),
+		}
+		if doc.PayAsYouGo.LimitCents != nil && *doc.PayAsYouGo.LimitCents > 0 {
+			lim := round(*doc.PayAsYouGo.LimitCents/100, 2)
+			p.LimitUSD = &lim
+			p.Summary = fmt.Sprintf("PAYG %s ($%.2f / $%.2f)", p.Mode, usedUSD, lim)
+		} else {
+			p.Summary = fmt.Sprintf("PAYG %s ($%.2f used)", p.Mode, usedUSD)
+		}
+		q.Payable = p
+		detail = fmt.Sprintf("pay-as-you-go: %s ($%.2f)", doc.PayAsYouGo.Mode, usedUSD)
 	}
 	q.Windows = append(q.Windows, QuotaWindow{
 		Name:      period,
 		Remaining: round(100-used, 1),
 		Used:      round(used, 1),
+		WindowSec: inferQuotaWindowSec(period),
 		ResetsAt:  parseUsageTime(doc.ResetsAt),
 		ResetText: doc.ResetsAt,
 		Detail:    detail,
@@ -493,10 +652,21 @@ func parseCodexRPCResponse(raw []byte, q *AccountQuota) bool {
 		}
 		detail := ""
 		if e.Credits != nil && e.Credits.HasCredits {
+			p := &QuotaPayable{Enabled: true, Currency: "USD", Mode: "reserve"}
 			if e.Credits.Unlimited {
+				p.Mode = "unlimited"
+				p.Summary = "credits unlimited"
 				detail = "credits: unlimited"
 			} else if e.Credits.Balance != nil {
+				if bal, err := strconv.ParseFloat(strings.TrimPrefix(strings.TrimSpace(*e.Credits.Balance), "$"), 64); err == nil {
+					b := round(bal, 2)
+					p.ReserveUSD = &b
+				}
+				p.Summary = "reserve credits: " + *e.Credits.Balance
 				detail = "credits: " + *e.Credits.Balance
+			}
+			if q.Payable == nil {
+				q.Payable = p
 			}
 		}
 		for _, w := range []*rlWin{e.Primary, e.Secondary} {
@@ -513,6 +683,7 @@ func parseCodexRPCResponse(raw []byte, q *AccountQuota) bool {
 				Name:      wname,
 				Remaining: round(100-used, 1),
 				Used:      round(used, 1),
+				WindowSec: w.WindowDurationMins * 60,
 				ResetsAt:  w.ResetsAt,
 				Detail:    detail,
 			})
@@ -588,6 +759,7 @@ func parseCopilotUserJSON(raw []byte, q *AccountQuota) bool {
 		Entitlement      int64   `json:"entitlement"`
 		Remaining        int64   `json:"remaining"`
 		OverageCount     int64   `json:"overage_count"`
+		OveragePermitted bool    `json:"overage_permitted"`
 		CreditsUsed      int64   `json:"credits_used"`
 	}
 	var doc struct {
@@ -640,15 +812,42 @@ func parseCopilotUserJSON(raw []byte, q *AccountQuota) bool {
 		if s.OverageCount > 0 {
 			details = append(details, fmt.Sprintf("overage=%d", s.OverageCount))
 		}
+		if k == "premium_interactions" || s.OveragePermitted || s.CreditsUsed > 0 || s.OverageCount > 0 {
+			if q.Payable == nil {
+				q.Payable = &QuotaPayable{Mode: "overage"}
+			}
+			if s.OveragePermitted {
+				q.Payable.Enabled = true
+				q.Payable.OveragePermitted = true
+			}
+			q.Payable.CreditsUsed += s.CreditsUsed
+			q.Payable.OverageCount += s.OverageCount
+		}
 		q.Windows = append(q.Windows, QuotaWindow{
 			Name:      k,
 			Remaining: round(rem, 1),
 			Used:      round(100-rem, 1),
 			Unlimited: s.Unlimited,
+			WindowSec: 30 * 86400,
 			ResetsAt:  resetsAt,
 			ResetText: resetText,
 			Detail:    strings.Join(details, ", "),
 		})
+	}
+	if q.Payable != nil {
+		var parts []string
+		if q.Payable.OveragePermitted {
+			parts = append(parts, "overage permitted")
+		} else {
+			parts = append(parts, "overage off")
+		}
+		if q.Payable.OverageCount > 0 {
+			parts = append(parts, fmt.Sprintf("%d overage", q.Payable.OverageCount))
+		}
+		if q.Payable.CreditsUsed > 0 {
+			parts = append(parts, fmt.Sprintf("%d credits used", q.Payable.CreditsUsed))
+		}
+		q.Payable.Summary = strings.Join(parts, " · ")
 	}
 	return len(q.Windows) > 0 || q.LoginOrPlanPresent()
 }
@@ -853,6 +1052,146 @@ func parseClaudeUsageWindows(raw []byte) []QuotaWindow {
 	return windows
 }
 
+// parseClaudeOAuthExtras extracts payable/overage credits (`extra_usage`,
+// `spend`, `promo_credits`) and surface shares (`seven_day_breakdown`) from
+// Claude's /api/oauth/usage response.
+func parseClaudeOAuthExtras(raw []byte, q *AccountQuota) {
+	var doc struct {
+		ExtraUsage *struct {
+			IsEnabled         bool     `json:"is_enabled"`
+			MonthlyLimit      *float64 `json:"monthly_limit"`
+			UsedCredits       *float64 `json:"used_credits"`
+			Currency          string   `json:"currency"`
+			SpendLimitReached bool     `json:"spend_limit_reached"`
+			DisabledReason    string   `json:"disabled_reason"`
+		} `json:"extra_usage"`
+		Spend *struct {
+			Enabled bool `json:"enabled"`
+			Used    *struct {
+				AmountMinor float64 `json:"amount_minor"`
+				Currency    string  `json:"currency"`
+				Exponent    int     `json:"exponent"`
+			} `json:"used"`
+			Limit *struct {
+				AmountMinor float64 `json:"amount_minor"`
+				Exponent    int     `json:"exponent"`
+			} `json:"limit"`
+			Balance *struct {
+				AmountMinor float64 `json:"amount_minor"`
+				Exponent    int     `json:"exponent"`
+			} `json:"balance"`
+		} `json:"spend"`
+		PromoCredits *struct {
+			Remaining   *float64 `json:"remaining"`
+			AmountMinor *float64 `json:"amount_minor"`
+			Exponent    int      `json:"exponent"`
+		} `json:"promo_credits"`
+		SevenDayBreakdown *struct {
+			Rows []struct {
+				Key            string  `json:"key"`
+				DisplayName    string  `json:"display_name"`
+				Percent        float64 `json:"percent"`
+				PercentOfLimit float64 `json:"percent_of_limit"`
+			} `json:"rows"`
+		} `json:"seven_day_breakdown"`
+	}
+	if json.Unmarshal(raw, &doc) != nil {
+		return
+	}
+	minorToMajor := func(minor float64, exp int) float64 {
+		div := 1.0
+		for i := 0; i < exp; i++ {
+			div *= 10
+		}
+		if div == 1 && exp == 0 {
+			div = 100
+		}
+		return round(minor/div, 2)
+	}
+	if doc.ExtraUsage != nil || doc.Spend != nil || doc.PromoCredits != nil {
+		p := &QuotaPayable{Currency: "USD", Mode: "off"}
+		if doc.ExtraUsage != nil {
+			p.Enabled = doc.ExtraUsage.IsEnabled
+			p.SpendLimitReached = doc.ExtraUsage.SpendLimitReached
+			if doc.ExtraUsage.Currency != "" {
+				p.Currency = doc.ExtraUsage.Currency
+			}
+			if doc.ExtraUsage.UsedCredits != nil {
+				p.UsedUSD = round(*doc.ExtraUsage.UsedCredits/100, 2)
+			}
+			if doc.ExtraUsage.MonthlyLimit != nil && *doc.ExtraUsage.MonthlyLimit > 0 {
+				lim := round(*doc.ExtraUsage.MonthlyLimit/100, 2)
+				p.LimitUSD = &lim
+			}
+		}
+		if doc.Spend != nil {
+			if doc.Spend.Enabled {
+				p.Enabled = true
+			}
+			if doc.Spend.Used != nil {
+				if doc.Spend.Used.Currency != "" {
+					p.Currency = doc.Spend.Used.Currency
+				}
+				u := minorToMajor(doc.Spend.Used.AmountMinor, doc.Spend.Used.Exponent)
+				if u > 0 {
+					p.UsedUSD = u
+				}
+			}
+			if doc.Spend.Limit != nil && doc.Spend.Limit.AmountMinor > 0 {
+				lim := minorToMajor(doc.Spend.Limit.AmountMinor, doc.Spend.Limit.Exponent)
+				p.LimitUSD = &lim
+			}
+			if doc.Spend.Balance != nil && doc.Spend.Balance.AmountMinor > 0 {
+				bal := minorToMajor(doc.Spend.Balance.AmountMinor, doc.Spend.Balance.Exponent)
+				p.ReserveUSD = &bal
+			}
+		}
+		if doc.PromoCredits != nil {
+			if doc.PromoCredits.Remaining != nil && *doc.PromoCredits.Remaining > 0 {
+				bal := round(*doc.PromoCredits.Remaining, 2)
+				p.ReserveUSD = &bal
+			} else if doc.PromoCredits.AmountMinor != nil && *doc.PromoCredits.AmountMinor > 0 {
+				bal := minorToMajor(*doc.PromoCredits.AmountMinor, doc.PromoCredits.Exponent)
+				p.ReserveUSD = &bal
+			}
+		}
+		var parts []string
+		if p.Enabled {
+			if p.LimitUSD != nil {
+				p.Mode = "capped"
+				parts = append(parts, fmt.Sprintf("extra usage $%.2f / $%.2f", p.UsedUSD, *p.LimitUSD))
+			} else {
+				p.Mode = "unlimited"
+				parts = append(parts, fmt.Sprintf("extra usage $%.2f used", p.UsedUSD))
+			}
+			if p.SpendLimitReached {
+				parts = append(parts, "limit reached")
+			}
+		} else {
+			p.Mode = "off"
+			parts = append(parts, "extra usage off")
+		}
+		if p.ReserveUSD != nil && *p.ReserveUSD > 0 {
+			parts = append(parts, fmt.Sprintf("reserve $%.2f", *p.ReserveUSD))
+		}
+		p.Summary = strings.Join(parts, " · ")
+		q.Payable = p
+	}
+	if doc.SevenDayBreakdown != nil {
+		for _, r := range doc.SevenDayBreakdown.Rows {
+			name := firstNonEmpty(r.DisplayName, r.Key)
+			if name == "" {
+				continue
+			}
+			q.Breakdown = append(q.Breakdown, QuotaBreakdown{
+				Name:           name,
+				Percent:        round(r.Percent, 1),
+				PercentOfLimit: round(r.PercentOfLimit, 1),
+			})
+		}
+	}
+}
+
 func fetchClaudeQuota(name string, cfg *QuotaAccountConfig, now int64) AccountQuota {
 	q := AccountQuota{Name: name, Provider: "claude", Source: "live", FetchedAt: now}
 	claudeDir := ""
@@ -905,6 +1244,7 @@ func fetchClaudeQuota(name string, cfg *QuotaAccountConfig, now int64) AccountQu
 		if body, apiErr := quotaClaudeAPI(tok); apiErr == nil {
 			if wins := parseClaudeUsageWindows(body); len(wins) > 0 {
 				q.Windows = wins
+				parseClaudeOAuthExtras(body, &q)
 				q.Source = "oauth-api"
 				q.Error = ""
 				classifyQuota(&q)
@@ -1014,9 +1354,13 @@ func collectQuotas(cfg *ElasticConfig, providerFilter string, refresh, cachedOnl
 		if !refresh {
 			if prev := cache.Accounts[t.name]; prev != nil && (cachedOnly || now-prev.FetchedAt < ttl) {
 				cp := *prev
+				if len(prev.Windows) > 0 {
+					cp.Windows = append([]QuotaWindow(nil), prev.Windows...)
+				}
 				if cp.Source != "cached" && now-cp.FetchedAt > 5 {
 					cp.Source = "cached"
 				}
+				enrichQuotaMetrics(&cp, now)
 				results[i] = cp
 				continue
 			}
@@ -1134,12 +1478,33 @@ func cmdQuota(a *Args) error {
 				remStr = "unlimited"
 			}
 			resetStr := formatResetIn(w.ResetsAt, now)
-			extra := ""
+			var extras []string
+			if w.PaceText != "" && w.PaceText != "unlimited" {
+				extras = append(extras, w.PaceText)
+			}
 			if w.Detail != "" {
-				extra = " (" + w.Detail + ")"
+				extras = append(extras, w.Detail)
+			}
+			extra := ""
+			if len(extras) > 0 {
+				extra = " (" + strings.Join(extras, "; ") + ")"
 			}
 			out("%-14s %-12s %-30s %10s  %-12s  %-10s  %s%s",
 				acctCol, planCol, truncateRunes(winLabel, 30), remStr, resetStr, statusCol, srcCol, extra)
+		}
+		if acc.Payable != nil && acc.Payable.Summary != "" {
+			out("  payable/reserve: %s", acc.Payable.Summary)
+		}
+		if len(acc.Breakdown) > 0 {
+			var bparts []string
+			for _, b := range acc.Breakdown {
+				if b.Percent > 0 || len(bparts) < 3 {
+					bparts = append(bparts, fmt.Sprintf("%s %.0f%%", b.Name, b.Percent))
+				}
+			}
+			if len(bparts) > 0 {
+				out("  breakdown: %s", strings.Join(bparts, ", "))
+			}
 		}
 		if acc.Note != "" {
 			out("  note: %s", acc.Note)
