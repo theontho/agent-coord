@@ -1361,6 +1361,62 @@ func TestMergeFleetQuotasSmartDedupAndNoiseSuppression(t *testing.T) {
 	if len(stubMerged) != 1 || stubMerged[0].Source != "cached@lin-omarchy" {
 		t.Fatalf("identical unnamed 0-window stubs = %+v", stubMerged)
 	}
+
+	// Identified info row (Account != "") is NOT suppressed by an unidentified healthy quota.
+	identifiedMerged := MergeFleetQuotas([]fleetHostQuotas{
+		{
+			host: "mahyar-pro-14", local: true,
+			quotas: []AccountQuota{{Name: "grok", Provider: "grok", Account: "", Plan: "Enterprise", Status: "ok", Source: "live", FetchedAt: now,
+				Windows: []QuotaWindow{{Name: "weekly", Remaining: 70, ResetsAt: now + 86400}}}},
+		},
+		{
+			host: "lin-omarchy", local: false,
+			quotas: []AccountQuota{{Name: "grok", Provider: "grok", Account: "personal-id", Status: "info", Source: "live", FetchedAt: now, Note: "plan usage unavailable"}},
+		},
+	})
+	if len(identifiedMerged) != 2 {
+		t.Fatalf("identified info row must not be suppressed by unnamed quota: got %d (%+v)", len(identifiedMerged), identifiedMerged)
+	}
+
+	// Forwarded/peer-adopted named quota collapses with its origin while host-local
+	// accounts on other hosts remain separate.
+	forwardedNamed := MergeFleetQuotas([]fleetHostQuotas{
+		{
+			host: "lin-omarchy", local: true,
+			quotas: []AccountQuota{{Name: "grok-work", Provider: "grok", Account: "", Status: "ok", Source: "live@mahyar-pro-14", FetchedAt: now - 10,
+				Windows: []QuotaWindow{{Name: "weekly", Remaining: 70}}}},
+		},
+		{
+			host: "mahyar-pro-14", local: false,
+			quotas: []AccountQuota{{Name: "grok-work", Provider: "grok", Account: "", Status: "ok", Source: "live", FetchedAt: now,
+				Windows: []QuotaWindow{{Name: "weekly", Remaining: 68}}}},
+		},
+		{
+			host: "lin-big-omarchy", local: false,
+			quotas: []AccountQuota{{Name: "grok-work", Provider: "grok", Account: "", Status: "ok", Source: "live", FetchedAt: now - 5,
+				Windows: []QuotaWindow{{Name: "weekly", Remaining: 50}}}},
+		},
+	})
+	if len(forwardedNamed) != 2 {
+		t.Fatalf("forwarded named quota should collapse with origin (want 2, got %d): %+v", len(forwardedNamed), forwardedNamed)
+	}
+
+	// Same-host rolled-over anonymous agy (>120s ResetsAt shift) reconciles to 1 freshest entry.
+	rolloverMerged := MergeFleetQuotas([]fleetHostQuotas{
+		{
+			host: "mahyar-pro-14", local: true,
+			quotas: []AccountQuota{{Name: "agy", Provider: "agy", Account: "", Status: "ok", Source: "live", FetchedAt: now - 60,
+				Windows: []QuotaWindow{{Name: "5h", Remaining: 10, ResetsAt: now + 60}}}},
+		},
+		{
+			host: "mahyar-pro-14", local: true,
+			quotas: []AccountQuota{{Name: "agy", Provider: "agy", Account: "", Status: "ok", Source: "live", FetchedAt: now,
+				Windows: []QuotaWindow{{Name: "5h", Remaining: 100, ResetsAt: now + 18000}}}},
+		},
+	})
+	if len(rolloverMerged) != 1 || rolloverMerged[0].FetchedAt != now || rolloverMerged[0].Windows[0].Remaining != 100 {
+		t.Fatalf("same-host window rollover should reconcile to freshest entry, got %+v", rolloverMerged)
+	}
 }
 
 func TestDefaultPullFleetPeerQuotas(t *testing.T) {

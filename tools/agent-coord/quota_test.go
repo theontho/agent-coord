@@ -840,4 +840,27 @@ func TestQuotaPeerFirstAdoption(t *testing.T) {
 	repFQDN2 := collectQuotas(cfgFQDN, "claude", false, false, nil, now)
 	assertEq(t, peerPullCalls, 0)
 	assertEq(t, repFQDN2.Accounts[0].Source, "oauth-api@mahyar-pro-14")
+
+	// Case 10: Local host knows its own Account ID ("claude@hmmfn.com"), but peer
+	// quota has empty Account "" -> must NOT adopt or relabel the unidentified peer;
+	// probes locally instead.
+	resetProbes()
+	resetFleetPeerQuotaMemCache()
+	peerPullCalls = 0
+	setConst(t, &fleetPeerQuotasFn, func(_ context.Context, _ []string, _ time.Duration) []fleetHostQuotas {
+		peerPullCalls++
+		return []fleetHostQuotas{{
+			host: "mahyar-pro-14", local: false,
+			quotas: []AccountQuota{
+				{Name: "claude", Provider: "claude", Account: "", Plan: "max_20x", Status: "ok", Source: "oauth-api", FetchedAt: now - 5,
+					Windows: []QuotaWindow{{Name: "5h", Remaining: 99, ResetsAt: now + 7200}}},
+			},
+		}}
+	})
+	saveQuotaCache(cachePath, &QuotaCache{Accounts: map[string]*AccountQuota{}})
+	repUnident := collectQuotas(cfg, "claude", false, false, nil, now)
+	assertEq(t, peerPullCalls, 1)
+	assertEq(t, localProbes["claude"], 1)
+	assertEq(t, localProbes["claude-api"], 1)
+	assertEq(t, repUnident.Accounts[0].Source, "oauth-api")
 }

@@ -1922,8 +1922,10 @@ func peerQuotaMatchesLocal(tgt quotaTarget, localAcct, localPlan string, peer Ac
 			return false
 		}
 	}
-	if localAcct != "" && peerAcct != "" && !strings.EqualFold(localAcct, peerAcct) {
-		return false
+	if localAcct != "" {
+		if peerAcct == "" || !strings.EqualFold(localAcct, peerAcct) {
+			return false
+		}
 	}
 	if localPlan != "" && peerPlan != "" && !strings.EqualFold(localPlan, peerPlan) {
 		return false
@@ -1989,9 +1991,6 @@ func selectPeerQuotaForTarget(tgt quotaTarget, localAcct, localPlan string, peer
 			base = "cached"
 		}
 		adopted.Source = base
-	}
-	if adopted.Account == "" && localAcct != "" {
-		adopted.Account = localAcct
 	}
 	return adopted, true
 }

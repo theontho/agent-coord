@@ -454,15 +454,7 @@ func (m *tuiModel) applyUsageMsg(msg tuiUsageMsg, curSeq uint64, lastScanAt *int
 	if msg.fleetSnap != nil && len(msg.fleetSnap.Quotas) > 0 {
 		mergedQuotas := msg.fleetSnap.Quotas
 		if m.snap.loadedQuotas && len(m.snap.quotas) > 0 {
-			var localOnly []AccountQuota
-			for _, q := range m.snap.quotas {
-				if !strings.Contains(q.Source, "@") {
-					localOnly = append(localOnly, q)
-				}
-			}
-			if len(localOnly) > 0 {
-				mergedQuotas, _ = tuiMergeFleetAndLocalQuotas(msg.fleetSnap.Quotas, localOnly, m.snap.host, true)
-			}
+			mergedQuotas, _ = tuiMergeFleetAndLocalQuotas(msg.fleetSnap.Quotas, m.snap.quotas, m.snap.host, true)
 		}
 		m.snap.quotas = mergedQuotas
 		m.snap.loadedQuotas = true
@@ -487,37 +479,41 @@ func (m *tuiModel) applyUsageMsg(msg tuiUsageMsg, curSeq uint64, lastScanAt *int
 // tuiMergeFleetAndLocalQuotas merges remote peer quotas from fleetQuotas with
 // localQuotas using MergeFleetQuotas so local refreshes never drop remote-only
 // accounts or overwrite a healthy/fresher peer quota with a local 429/error.
+// Both slices preserve any "@<peer>" provenance tags so fresher peer-adopted
+// local entries also keep their freshness over older FleetSnapshots.
 func tuiMergeFleetAndLocalQuotas(fleetQuotas, localQuotas []AccountQuota, localHost string, includeFleetLocal bool) ([]AccountQuota, int64) {
 	if localHost == "" {
 		localHost = LocalHostLabel()
 	}
-	var sets []fleetHostQuotas
-	if len(localQuotas) > 0 {
-		sets = append(sets, fleetHostQuotas{
-			host:   localHost,
-			local:  true,
-			quotas: localQuotas,
-		})
-	}
-	var fleetLocal []AccountQuota
+	var localSet []AccountQuota
 	remoteByHost := map[string][]AccountQuota{}
 	var remoteHosts []string
-	for _, q := range fleetQuotas {
+	addRemote := func(q AccountQuota, h string) {
+		if _, seen := remoteByHost[h]; !seen {
+			remoteHosts = append(remoteHosts, h)
+		}
+		remoteByHost[h] = append(remoteByHost[h], q)
+	}
+	for _, q := range localQuotas {
 		if idx := strings.LastIndex(q.Source, "@"); idx >= 0 && idx+1 < len(q.Source) {
-			h := q.Source[idx+1:]
-			if _, seen := remoteByHost[h]; !seen {
-				remoteHosts = append(remoteHosts, h)
-			}
-			remoteByHost[h] = append(remoteByHost[h], q)
-		} else if includeFleetLocal {
-			fleetLocal = append(fleetLocal, q)
+			addRemote(q, q.Source[idx+1:])
+		} else {
+			localSet = append(localSet, q)
 		}
 	}
-	if len(fleetLocal) > 0 {
+	for _, q := range fleetQuotas {
+		if idx := strings.LastIndex(q.Source, "@"); idx >= 0 && idx+1 < len(q.Source) {
+			addRemote(q, q.Source[idx+1:])
+		} else if includeFleetLocal {
+			localSet = append(localSet, q)
+		}
+	}
+	var sets []fleetHostQuotas
+	if len(localSet) > 0 {
 		sets = append(sets, fleetHostQuotas{
 			host:   localHost,
 			local:  true,
-			quotas: fleetLocal,
+			quotas: localSet,
 		})
 	}
 	for _, h := range remoteHosts {

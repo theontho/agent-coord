@@ -1272,6 +1272,15 @@ func sameEmptyQuotaStub(a, b AccountQuota) bool {
 //     configured accounts (Name != Provider) remain separate.
 //
 // Remote winners have their Source annotated with "@<host>".
+func fleetQuotaOriginHost(w fleetQuotaWinner) string {
+	if idx := strings.LastIndex(w.quota.Source, "@"); idx >= 0 && idx+1 < len(w.quota.Source) {
+		if h := strings.ToLower(shortFleetHost(w.quota.Source[idx+1:])); h != "" {
+			return h
+		}
+	}
+	return strings.ToLower(shortFleetHost(w.host))
+}
+
 func MergeFleetQuotas(byHost []fleetHostQuotas) []AccountQuota {
 	type candEntry struct {
 		winner        fleetQuotaWinner
@@ -1279,7 +1288,6 @@ func MergeFleetQuotas(byHost []fleetHostQuotas) []AccountQuota {
 	}
 
 	providerHasHealthy := map[string]bool{}
-	providerHasHealthyUnnamed := map[string]bool{}
 	var all []candEntry
 
 	for _, entry := range byHost {
@@ -1294,9 +1302,6 @@ func MergeFleetQuotas(byHost []fleetHostQuotas) []AccountQuota {
 			isDef := name == "" || name == prov
 			if qual == 3 {
 				providerHasHealthy[prov] = true
-				if acct == "" {
-					providerHasHealthyUnnamed[prov] = true
-				}
 			}
 			all = append(all, candEntry{
 				winner: fleetQuotaWinner{
@@ -1318,15 +1323,12 @@ func MergeFleetQuotas(byHost []fleetHostQuotas) []AccountQuota {
 
 	var acctPass, namedPass, unnamedPass []candEntry
 	for _, c := range all {
-		// Suppress inferior default unnamed wins==0 noise (info/unavailable/error)
-		// whenever any host has a healthy wins>0 quota for that provider.
-		if c.isDefaultName && len(c.winner.quota.Windows) == 0 {
-			if c.winner.acct == "" && providerHasHealthy[c.winner.prov] {
-				continue
-			}
-			if c.winner.acct != "" && c.winner.quota.Status == "info" && providerHasHealthyUnnamed[c.winner.prov] {
-				continue
-			}
+		// Suppress inferior default unnamed empty-account wins==0 noise
+		// (info/unavailable/error) whenever any host has healthy wins>0 windows
+		// for that provider. Identified accounts (acct != "") are never suppressed
+		// provider-wide and instead reconcile by (Provider, Account) in Pass A.
+		if c.isDefaultName && c.winner.acct == "" && len(c.winner.quota.Windows) == 0 && providerHasHealthy[c.winner.prov] {
+			continue
 		}
 		switch {
 		case c.winner.acct != "":
@@ -1357,21 +1359,21 @@ func MergeFleetQuotas(byHost []fleetHostQuotas) []AccountQuota {
 		}
 	}
 
-	// Pass B: explicitly named configured accounts with empty Account stay separate per host.
-	type namedKey struct {
-		provider string
-		host     string
-		name     string
-		local    bool
+	// Pass B: explicitly named configured accounts with empty Account stay separate
+	// per originating host (using @origin when forwarded/peer-adopted so a forwarded
+	// copy and its origin collapse cleanly while distinct host-local accounts stay separate).
+	type hostTargetKey struct {
+		provider   string
+		originHost string
+		name       string
 	}
-	namedIdx := map[namedKey]int{}
+	namedIdx := map[hostTargetKey]int{}
 	var namedWinners []fleetQuotaWinner
 	for _, c := range namedPass {
-		k := namedKey{
-			provider: c.winner.prov,
-			host:     strings.ToLower(strings.TrimSpace(c.winner.host)),
-			name:     c.winner.name,
-			local:    c.winner.local,
+		k := hostTargetKey{
+			provider:   c.winner.prov,
+			originHost: fleetQuotaOriginHost(c.winner),
+			name:       c.winner.name,
 		}
 		if idx, ok := namedIdx[k]; ok {
 			if fleetQuotaWinnerBetter(c.winner, namedWinners[idx]) {
@@ -1383,11 +1385,32 @@ func MergeFleetQuotas(byHost []fleetHostQuotas) []AccountQuota {
 		}
 	}
 
-	// Pass C: default unnamed empty-Account entries -> deduplicate same-subscription
+	// Pass C1: reconcile multiple observations of the same (provider, originHost, name)
+	// target by quality and freshness before cross-host subscription matching (so a
+	// rolled-over anonymous window on the same host never leaves stale duplicates).
+	unnamedHostIdx := map[hostTargetKey]int{}
+	var reconciledUnnamed []candEntry
+	for _, c := range unnamedPass {
+		k := hostTargetKey{
+			provider:   c.winner.prov,
+			originHost: fleetQuotaOriginHost(c.winner),
+			name:       c.winner.name,
+		}
+		if idx, ok := unnamedHostIdx[k]; ok {
+			if fleetQuotaWinnerBetter(c.winner, reconciledUnnamed[idx].winner) {
+				reconciledUnnamed[idx] = c
+			}
+		} else {
+			unnamedHostIdx[k] = len(reconciledUnnamed)
+			reconciledUnnamed = append(reconciledUnnamed, c)
+		}
+	}
+
+	// Pass C2: default unnamed empty-Account entries -> deduplicate same-subscription
 	// entries across hosts (first checking existing known-account winners for the
 	// same provider during rolling upgrades, then existing unnamed winners).
 	var unnamedWinners []fleetQuotaWinner
-	for _, c := range unnamedPass {
+	for _, c := range reconciledUnnamed {
 		matched := false
 		for i := range acctWinners {
 			if acctWinners[i].prov != c.winner.prov {

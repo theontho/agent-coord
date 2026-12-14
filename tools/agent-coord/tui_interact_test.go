@@ -908,14 +908,28 @@ func TestTuiFleetQuotaCooperation(t *testing.T) {
 		t.Fatalf("expected both codex free and prolite, got %v", codexPlans)
 	}
 
-	// 2. An older fleetSnap arriving via applyUsageMsg MUST NOT overwrite the
-	//    fresher local codex prolite (FetchedAt=now vs older now-100).
+	// 2. After applyQuotaMsg installs a fresher peer-adopted quota (Source contains "@"),
+	//    an older fleetSnap arriving via applyUsageMsg MUST NOT overwrite either the
+	//    fresher peer-adopted quota OR the fresher local codex prolite!
+	m.applyQuotaMsg([]AccountQuota{
+		{
+			Name: "claude", Provider: "claude", Account: "claude@hmmfn.com", Plan: "max_20x",
+			Status: "ok", Source: "oauth-api@mahyar-pro-14", FetchedAt: now + 2,
+			Windows: []QuotaWindow{{Name: "5h", Remaining: 71, ResetsAt: now + 7200}},
+		},
+		{
+			Name: "codex", Provider: "codex", Account: "acct-prolite", Plan: "prolite",
+			Status: "ok", Source: "oauth-api", FetchedAt: now,
+			Windows: []QuotaWindow{{Name: "5h", Remaining: 62, ResetsAt: now + 9000}},
+		},
+	}, now+2)
+
 	olderFleet := &FleetSnapshot{
 		Quotas: []AccountQuota{
 			{
 				Name: "claude", Provider: "claude", Account: "claude@hmmfn.com", Plan: "max_20x",
-				Status: "ok", Source: "oauth-api@mahyar-pro-14", FetchedAt: now - 10,
-				Windows: []QuotaWindow{{Name: "5h", Remaining: 70, ResetsAt: now + 7200}},
+				Status: "ok", Source: "oauth-api@mahyar-pro-14", FetchedAt: now - 30,
+				Windows: []QuotaWindow{{Name: "5h", Remaining: 79, ResetsAt: now + 7200}},
 			},
 			{
 				Name: "codex", Provider: "codex", Account: "acct-prolite", Plan: "prolite",
@@ -926,6 +940,11 @@ func TestTuiFleetQuotaCooperation(t *testing.T) {
 	}
 	m.applyUsageMsg(tuiUsageMsg{seq: 1, fleet: true, fleetSnap: olderFleet, now: now}, 1, nil)
 	for _, q := range m.snap.quotas {
+		if q.Provider == "claude" {
+			if q.FetchedAt != now+2 || q.Windows[0].Remaining != 71 {
+				t.Fatalf("older fleetSnap overwrote fresher peer-adopted claude: %+v", q)
+			}
+		}
 		if q.Provider == "codex" && q.Plan == "prolite" {
 			if q.FetchedAt != now || q.Windows[0].Remaining != 62 {
 				t.Fatalf("older fleetSnap overwrote fresher local codex prolite: %+v", q)
