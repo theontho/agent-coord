@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -264,11 +265,19 @@ MESSAGES
                                            24h): idle-with-queue, long-wait,
                                            failing-unattended, stalled-lease,
                                            disk-low, pressure.
-  agent-coord report [--days N] [--by label|as|repo] [--top N] [--json]
+  agent-coord report [--days N] [--by label|as|repo] [--top N] [--bedside] [--bedside-dir DIR] [--bedside-compare] [--json]
       Per label (or agent, or repo) over the last N (30) days: jobs, queue
       wait, run time, reserved vs used cores and memory, OOM kills and crash
-      signals, CPU efficiency, suggested --cores/--mem, and the groups that
-      reserved the most memory they never used (GiB-hours).
+      signals, CPU efficiency, suggested --cores/--mem, energy/power/GPU
+      totals when measured, and the groups that reserved the most memory they
+      never used (GiB-hours). --bedside merges historical bedside jobs/*.jsonl
+      records without double-counting; --bedside-compare compares side by side.
+  agent-coord jobs [--since D] [--days N] [--by label|as|repo] [--top N] [--bedside] [--bedside-dir DIR] [--bedside-compare] [--overlay ID] [--json]
+      Completed job telemetry (CPU, memory, disk I/O, PSI, per-PID GPU/VRAM,
+      apportioned watts, energy Wh, and cost). --bedside imports/merges
+      bedside jobs/*.jsonl (deduped by lease ID); --bedside-compare compares
+      agent-coord vs bedside totals; --overlay ID queries bedside Protocol 4
+      history for that job's [start, end] window.
   agent-coord usage [--since D] [--by agent|model|repo|day|pr] [--agent KIND] [--live] [--sessions] [--bedside] [--bedside-dir DIR] [--bedside-compare] [--local] [--json]
       Token usage and estimated cost across coding agents (claude, codex, agy,
       grok, copilot, pi, opencode) parsed incrementally from their local
@@ -477,9 +486,11 @@ type Args struct {
 	FilterAgent    string // usage --agent KIND
 	Live, Local    bool   // usage --live, --local
 	Sessions       bool   // usage --sessions (linked session trees + subagents + coord jobs + PRs)
-	Bedside        bool   // usage --bedside (merge bedside dataset)
-	BedsideDir     string // usage --bedside-dir DIR
-	BedsideCompare bool   // usage --bedside-compare
+	Bedside        bool   // usage/report/jobs --bedside (merge bedside dataset)
+	BedsideDir     string // usage/report/jobs --bedside-dir DIR
+	BedsideCompare bool   // usage/report/jobs --bedside-compare
+	Overlay        string // jobs --overlay ID (query bedside Protocol 4 history for job window)
+	JobsGrouped    bool   // jobs --by set explicitly
 	Provider       string // quota --provider LIST
 	Refresh        bool   // quota --refresh
 	Cached         bool   // quota --cached
@@ -588,7 +599,7 @@ func flagOpt(name string, dest func(a *Args) *bool) option {
 	return option{name: name, flag: true, set: func(a *Args, _ string) error { *dest(a) = true; return nil }}
 }
 
-var subcommands = []string{"run", "hold", "check", "status", "poll", "phase", "history", "alerts", "report",
+var subcommands = []string{"run", "hold", "check", "status", "poll", "phase", "history", "alerts", "report", "jobs",
 	"send", "inbox", "agents", "lock", "unlock", "release", "demote", "session", "serve", "service", "ports", "why", "delegate", "disk-pool", "usage", "quota"}
 
 // optionsFor lists a subcommand's options and its required ones.
@@ -715,6 +726,28 @@ func optionsFor(action string) ([]option, []string) {
 			valueOpt("--days", parseFloatArg, func(a *Args) *float64 { return &a.Days }),
 			choiceOpt("--by", []string{"label", "as", "repo"}, func(a *Args) *string { return &a.By }),
 			valueOpt("--top", parseIntArg, func(a *Args) *int { return &a.Top }),
+			flagOpt("--bedside", func(a *Args) *bool { return &a.Bedside }),
+			strOpt("--bedside-dir", func(a *Args) *string { return &a.BedsideDir }),
+			flagOpt("--bedside-compare", func(a *Args) *bool { return &a.BedsideCompare }),
+			flagOpt("--json", func(a *Args) *bool { return &a.JSON }))
+	case "jobs":
+		opts = append(opts,
+			ptrOpt("--since", parseDuration, func(a *Args) **float64 { return &a.Since }),
+			valueOpt("--days", parseFloatArg, func(a *Args) *float64 { return &a.Days }),
+			option{name: "--by", set: func(a *Args, v string) error {
+				choices := []string{"label", "as", "repo"}
+				if !contains(choices, v) {
+					return choiceError(v, choices)
+				}
+				a.By = v
+				a.JobsGrouped = true
+				return nil
+			}},
+			valueOpt("--top", parseIntArg, func(a *Args) *int { return &a.Top }),
+			flagOpt("--bedside", func(a *Args) *bool { return &a.Bedside }),
+			strOpt("--bedside-dir", func(a *Args) *string { return &a.BedsideDir }),
+			flagOpt("--bedside-compare", func(a *Args) *bool { return &a.BedsideCompare }),
+			strOpt("--overlay", func(a *Args) *string { return &a.Overlay }),
 			flagOpt("--json", func(a *Args) *bool { return &a.JSON }))
 	case "send":
 		opts = append(opts, strOpt("--to", func(a *Args) *string { return &a.To }))
@@ -1107,6 +1140,8 @@ func dispatch(a *Args) error {
 		err = cmdAlerts(a)
 	case "report":
 		err = cmdReport(a)
+	case "jobs":
+		err = cmdJobs(a)
 	case "poll":
 		code, err = cmdPoll(a)
 	case "why":
@@ -1725,6 +1760,9 @@ func cmdStatus(a *Args) error {
 			flag += fmt.Sprintf(" PAUSED for %s pressure %.0f min", pressureName(str(x["frozen_for"])),
 				(now-fv(x["frozen"]))/60)
 		}
+		if telTag := formatLeaseTelemetryTag(x); telTag != "" {
+			flag += " " + telTag
+		}
 		tracking := ""
 		if has(x, "missing_since") {
 			tracking = " restarting"
@@ -1998,6 +2036,9 @@ func cmdHistory(a *Args) error {
 			}
 			times = append(times, "peak "+strings.Join(peak, ", "))
 		}
+		if telParts := formatHistoryTelemetryParts(e); len(telParts) > 0 {
+			times = append(times, telParts...)
+		}
 		if has(e, "exclusive_seconds") {
 			for _, key := range []string{"exclusive", "observed", "active"} {
 				times = append(times, key+" "+minutes(e[key+"_seconds"]))
@@ -2086,8 +2127,7 @@ func truncateRunes(s string, n int) string {
 	return s
 }
 
-func cmdReport(a *Args) error {
-	since := nowFn() - a.Days*86400
+func loadCoordJobRecords(since float64) []map[string]any {
 	records := readJobsFn(since, "")
 	seen := map[string]bool{}
 	for _, r := range records {
@@ -2099,6 +2139,167 @@ func cmdReport(a *Args) error {
 			records = append(records, r)
 		}
 	}
+	return records
+}
+
+func humanBytesShort(b float64) string {
+	switch {
+	case b >= float64(GiB):
+		return fmt.Sprintf("%.1fG", b/float64(GiB))
+	case b >= float64(MiB):
+		return fmt.Sprintf("%.0fM", b/float64(MiB))
+	case b >= 1024:
+		return fmt.Sprintf("%.0fK", b/1024)
+	default:
+		return fmt.Sprintf("%.0fB", b)
+	}
+}
+
+func formatEnergyCost(cost float64, cur string) string {
+	if cur == "" {
+		cur = "$"
+	}
+	if cost >= 0.01 {
+		return fmt.Sprintf("%s%.2f", cur, cost)
+	}
+	return fmt.Sprintf("%s%.4f", cur, cost)
+}
+
+func formatLeaseTelemetryTag(x map[string]any) string {
+	var parts []string
+	w := fv(x["watts"])
+	wh := fv(x["energy_wh"])
+	cost := fv(x["cost_usd"])
+	cur := str(x["currency"])
+	if w > 0 || wh > 0 {
+		var p string
+		if w > 0 {
+			p = fmt.Sprintf("%.1fW", w)
+		}
+		if wh > 0 {
+			if p != "" {
+				p += fmt.Sprintf(" (%.2fWh", wh)
+				if cost > 0 {
+					p += " " + formatEnergyCost(cost, cur)
+				}
+				p += ")"
+			} else {
+				p = fmt.Sprintf("%.2fWh", wh)
+				if cost > 0 {
+					p += " " + formatEnergyCost(cost, cur)
+				}
+			}
+		}
+		parts = append(parts, p)
+	}
+	gpuPct := fv(x["gpu_pct"])
+	if gpuPct == 0 {
+		gpuPct = fv(x["gpu_pct_avg"])
+	}
+	vramMiB := fv(x["peak_vram_mib"])
+	if gpuPct > 0 || vramMiB > 0 {
+		gpart := "gpu"
+		if gpuPct > 0 {
+			gpart += fmt.Sprintf(" %.0f%%", gpuPct)
+		}
+		if vramMiB > 0 {
+			gpart += " " + humanBytesShort(vramMiB*float64(MiB))
+		}
+		parts = append(parts, gpart)
+	}
+	rb, wb := fv(x["io_read_bytes"]), fv(x["io_write_bytes"])
+	if rb > 0 || wb > 0 {
+		parts = append(parts, fmt.Sprintf("io %s/%s", humanBytesShort(rb), humanBytesShort(wb)))
+	}
+	pc, pm, pi := fv(x["psi_cpu_avg"]), fv(x["psi_mem_avg"]), fv(x["psi_io_avg"])
+	if pc > 0 || pm > 0 || pi > 0 {
+		parts = append(parts, fmt.Sprintf("psi %.1f%%/%.1f%%/%.1f%%", pc, pm, pi))
+	}
+	return strings.Join(parts, " ")
+}
+
+func formatHistoryTelemetryParts(e map[string]any) []string {
+	var parts []string
+	wh := fv(e["energy_wh"])
+	wa := fv(e["watts_avg"])
+	cost := fv(e["cost_usd"])
+	cur := str(e["currency"])
+	if wh > 0 || wa > 0 {
+		var sub []string
+		if wa > 0 {
+			sub = append(sub, fmt.Sprintf("%.1fW", wa))
+		}
+		if cost > 0 {
+			sub = append(sub, formatEnergyCost(cost, cur))
+		}
+		if wh > 0 {
+			s := fmt.Sprintf("%.2fWh", wh)
+			if len(sub) > 0 {
+				s += " (" + strings.Join(sub, ", ") + ")"
+			}
+			parts = append(parts, s)
+		} else {
+			parts = append(parts, strings.Join(sub, ", "))
+		}
+	}
+	gpuAvg := fv(e["gpu_pct_avg"])
+	vramMiB := fv(e["peak_vram_mib"])
+	if gpuAvg > 0 || vramMiB > 0 {
+		var gp []string
+		if gpuAvg > 0 {
+			gp = append(gp, fmt.Sprintf("%.0f%%", gpuAvg))
+		}
+		if vramMiB > 0 {
+			gp = append(gp, humanBytesShort(vramMiB*float64(MiB))+" vram")
+		}
+		parts = append(parts, "gpu "+strings.Join(gp, " "))
+	}
+	rb, wb := fv(e["io_read_bytes"]), fv(e["io_write_bytes"])
+	if rb > 0 || wb > 0 {
+		parts = append(parts, fmt.Sprintf("io %s/%s", humanBytesShort(rb), humanBytesShort(wb)))
+	}
+	pc, pm, pi := fv(e["psi_cpu_avg"]), fv(e["psi_mem_avg"]), fv(e["psi_io_avg"])
+	if pc > 0 || pm > 0 || pi > 0 {
+		parts = append(parts, fmt.Sprintf("psi %.1f%%/%.1f%%/%.1f%%", pc, pm, pi))
+	}
+	return parts
+}
+
+func cmdReport(a *Args) error {
+	since := nowFn() - a.Days*86400
+	records := loadCoordJobRecords(since)
+	cfg := loadConfig(ConfigFile)
+
+	if a.BedsideCompare {
+		bdir := defaultBedsideJobsDir(firstNonEmpty(a.BedsideDir, cfg.BedsideDir))
+		ds, err := readBedsideJobs(bdir, since)
+		if err != nil {
+			return fail("agent-coord report --bedside-compare: %v", err)
+		}
+		cmpRows := compareBedsideJobs(records, ds, a.By)
+		if a.Top > 0 && len(cmpRows) > a.Top {
+			cmpRows = cmpRows[:a.Top]
+		}
+		if a.JSON {
+			out("%s", marshalIndent(map[string]any{"days": a.Days, "by": a.By, "bedside": ds, "rows": cmpRows}))
+			return nil
+		}
+		printBedsideJobsCompare(ds, cmpRows, a.By)
+		return nil
+	}
+
+	var bedsideDS *BedsideJobsDataset
+	var bedsideAdded, bedsideEnriched int
+	if a.Bedside || a.BedsideDir != "" {
+		bdir := defaultBedsideJobsDir(firstNonEmpty(a.BedsideDir, cfg.BedsideDir))
+		ds, err := readBedsideJobs(bdir, since)
+		if err != nil {
+			return fail("agent-coord report --bedside: %v", err)
+		}
+		bedsideDS = ds
+		records, bedsideAdded, bedsideEnriched = mergeBedsideJobs(records, ds)
+	}
+
 	rows := summarizeJobs(records, a.By)
 	if a.Top > 0 && len(rows) > a.Top {
 		rows = rows[:a.Top]
@@ -2107,7 +2308,13 @@ func cmdReport(a *Args) error {
 		if rows == nil {
 			rows = []map[string]any{}
 		}
-		out("%s", marshalIndent(map[string]any{"days": a.Days, "by": a.By, "jobs": len(records), "groups": rows}))
+		payload := map[string]any{"days": a.Days, "by": a.By, "jobs": len(records), "groups": rows}
+		if bedsideDS != nil {
+			payload["bedside"] = bedsideDS
+			payload["bedside_added"] = bedsideAdded
+			payload["bedside_enriched"] = bedsideEnriched
+		}
+		out("%s", marshalIndent(payload))
 		return nil
 	}
 	if len(rows) == 0 {
@@ -2126,12 +2333,25 @@ func cmdReport(a *Args) error {
 		}
 		return fmt.Sprintf("%.1f", fv(v)/float64(GiB))
 	}
-	totalWait, totalRun := 0.0, 0.0
+	totalWait, totalRun, totalWh, totalCost := 0.0, 0.0, 0.0, 0.0
+	costCur := ""
 	for _, r := range records {
 		totalWait += numOr(r, "w", 0)
 		totalRun += numOr(r, "r", 0)
+		totalWh += numOr(r, "ew", 0)
+		totalCost += numOr(r, "cost", 0)
+		if costCur == "" && truthy(r["cur"]) {
+			costCur = str(r["cur"])
+		}
 	}
-	out("%d jobs in %s days: %.1f h queued, %.1f h running", len(records), g(a.Days), totalWait/3600, totalRun/3600)
+	headerLine := fmt.Sprintf("%d jobs in %s days: %.1f h queued, %.1f h running", len(records), g(a.Days), totalWait/3600, totalRun/3600)
+	if totalWh > 0 {
+		headerLine += fmt.Sprintf(", %.2f Wh", totalWh)
+		if totalCost > 0 {
+			headerLine += " (" + formatEnergyCost(totalCost, costCur) + ")"
+		}
+	}
+	out("%s", headerLine)
 	out("%-28s %5s %7s %6s %7s  %20s  %18s %4s %9s %4s  SUGGEST", strings.ToUpper(a.By), "JOBS", "WAIT_H",
 		"AVG_W", "AVG_RUN", "CORES req/avg/p90pk", "MEM_G req/p95/max", "OOM", "SIG", "EFF")
 	for _, row := range rows {
@@ -2154,6 +2374,16 @@ func cmdReport(a *Args) error {
 		if v, ok := row["suggest_mem"]; ok {
 			suggest = append(suggest, "--mem "+g(roundUp(fv(v)/float64(GiB), 0.5))+"G")
 		}
+		if wh := fv(row["energy_wh_total"]); wh > 0 {
+			eTag := fmt.Sprintf("%.2fWh", wh)
+			if c := fv(row["cost_total"]); c > 0 {
+				eTag += "/" + formatEnergyCost(c, str(row["currency"]))
+			}
+			suggest = append(suggest, eTag)
+		}
+		if vram := fv(row["vram_peak_max"]); vram > 0 {
+			suggest = append(suggest, "vram "+humanBytesShort(vram))
+		}
 		oom := gv(row["oom_kills"])
 		if !truthy(row["oom_kills"]) {
 			oom = gv(row["killed"])
@@ -2167,9 +2397,259 @@ func cmdReport(a *Args) error {
 		"EFF: CPU time used over cores reserved x run time (peak over request without cgroup data); "+
 		"SUGGEST: p90 peak cores + 15%; --mem as admission learns it (decayed p95 of peaks + 15%, "+
 		"raised after memory kills, more with under 5 runs).")
+	if bedsideDS != nil {
+		out("merged bedside jobs (%s): %d added, %d enriched (%d bedside total)", bedsideDS.Dir, bedsideAdded, bedsideEnriched, bedsideDS.JobCount)
+	}
 	mostUnused(rows, 5)
 	longestWaits(records, 5)
 	return nil
+}
+
+func cmdJobs(a *Args) error {
+	sinceSec := a.Days * 86400
+	if a.Since != nil {
+		sinceSec = *a.Since
+	}
+	since := nowFn() - sinceSec
+	records := loadCoordJobRecords(since)
+	cfg := loadConfig(ConfigFile)
+
+	if a.BedsideCompare {
+		bdir := defaultBedsideJobsDir(firstNonEmpty(a.BedsideDir, cfg.BedsideDir))
+		ds, err := readBedsideJobs(bdir, since)
+		if err != nil {
+			return fail("agent-coord jobs --bedside-compare: %v", err)
+		}
+		cmpRows := compareBedsideJobs(records, ds, a.By)
+		if a.Top > 0 && len(cmpRows) > a.Top {
+			cmpRows = cmpRows[:a.Top]
+		}
+		if a.JSON {
+			out("%s", marshalIndent(map[string]any{"since_seconds": sinceSec, "by": a.By, "bedside": ds, "rows": cmpRows}))
+			return nil
+		}
+		printBedsideJobsCompare(ds, cmpRows, a.By)
+		return nil
+	}
+
+	var bedsideDS *BedsideJobsDataset
+	var bedsideAdded, bedsideEnriched int
+	if a.Bedside || a.BedsideDir != "" {
+		bdir := defaultBedsideJobsDir(firstNonEmpty(a.BedsideDir, cfg.BedsideDir))
+		ds, err := readBedsideJobs(bdir, since)
+		if err != nil {
+			return fail("agent-coord jobs --bedside: %v", err)
+		}
+		bedsideDS = ds
+		records, bedsideAdded, bedsideEnriched = mergeBedsideJobs(records, ds)
+	}
+
+	// Optional Protocol 4 history overlay for a specific completed job window.
+	if a.Overlay != "" {
+		var target map[string]any
+		for i := len(records) - 1; i >= 0; i-- {
+			if str(records[i]["id"]) == a.Overlay {
+				target = records[i]
+				break
+			}
+		}
+		if target == nil {
+			return fail("agent-coord jobs --overlay: job %s not found", a.Overlay)
+		}
+		endTS := int64(numOr(target, "t", 0))
+		runS := int64(math.Max(1, math.Ceil(numOr(target, "r", 1))))
+		startTS := endTS - runS
+		step := uint32(max(1, runS/60))
+		metrics := []string{"cpu", "p.pkg", "p.cpu", "p.wall", "g0.u", "g0.pw", "t.cpu"}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		hist, err := QueryBedsideHistoryOnce(ctx, "", startTS, endTS+1, step, metrics)
+		cancel()
+		if err != nil {
+			return fail("agent-coord jobs --overlay %s: %v", a.Overlay, err)
+		}
+		if a.JSON {
+			out("%s", marshalIndent(map[string]any{"job": target, "overlay": hist}))
+			return nil
+		}
+		out("job %s (%s): %s .. %s (%ds, tier %s, step %ds)",
+			str(target["id"]), str(target["lb"]),
+			localTime(float64(startTS), "01-02 15:04:05"),
+			localTime(float64(endTS), "15:04:05"),
+			runS, hist.Tier, hist.Step)
+		for _, s := range hist.Series {
+			var sumV, maxV float64
+			minV := math.Inf(1)
+			n := 0
+			for _, b := range s.Buckets {
+				if !b.Valid {
+					continue
+				}
+				sumV += b.Avg
+				if b.Min < minV {
+					minV = b.Min
+				}
+				if b.Max > maxV {
+					maxV = b.Max
+				}
+				n++
+			}
+			if n == 0 {
+				continue
+			}
+			out("  %-10s  avg %7.1f  min %7.1f  max %7.1f  (%d buckets)", s.Name, sumV/float64(n), minV, maxV, n)
+		}
+		return nil
+	}
+
+	// Grouped mode (--by)
+	if a.JobsGrouped {
+		rows := summarizeJobs(records, a.By)
+		if a.Top > 0 && len(rows) > a.Top {
+			rows = rows[:a.Top]
+		}
+		if a.JSON {
+			payload := map[string]any{"since_seconds": sinceSec, "by": a.By, "jobs": len(records), "groups": rows}
+			if bedsideDS != nil {
+				payload["bedside"] = bedsideDS
+				payload["bedside_added"] = bedsideAdded
+				payload["bedside_enriched"] = bedsideEnriched
+			}
+			out("%s", marshalIndent(payload))
+			return nil
+		}
+		if len(rows) == 0 {
+			out("no jobs in that time")
+			return nil
+		}
+		out("%-24s %5s %7s %7s %8s %8s %7s %7s",
+			strings.ToUpper(a.By), "JOBS", "RUN_M", "WATTS", "WH", "COST", "GPU%", "VRAM")
+		for _, row := range rows {
+			watts := "-"
+			if v := fv(row["watts_avg"]); v > 0 {
+				watts = fmt.Sprintf("%.1fW", v)
+			}
+			wh := "-"
+			if v := fv(row["energy_wh_total"]); v > 0 {
+				wh = fmt.Sprintf("%.2f", v)
+			}
+			cost := "-"
+			if v := fv(row["cost_total"]); v > 0 {
+				cost = formatEnergyCost(v, str(row["currency"]))
+			}
+			gpu := "-"
+			if v := fv(row["gpu_pct_avg"]); v > 0 {
+				gpu = fmt.Sprintf("%.0f%%", v)
+			}
+			vram := "-"
+			if v := fv(row["vram_peak_max"]); v > 0 {
+				vram = humanBytesShort(v)
+			}
+			out("%-24s %5s %7.1f %7s %8s %8s %7s %7s",
+				truncateRunes(str(row["group"]), 24), gv(row["jobs"]), fv(row["run_total_s"])/60,
+				watts, wh, cost, gpu, vram)
+		}
+		if bedsideDS != nil {
+			out("merged bedside jobs (%s): %d added, %d enriched (%d bedside total)", bedsideDS.Dir, bedsideAdded, bedsideEnriched, bedsideDS.JobCount)
+		}
+		return nil
+	}
+
+	// Per-job list (newest first)
+	sort.SliceStable(records, func(i, j int) bool {
+		return numOr(records[i], "t", 0) > numOr(records[j], "t", 0)
+	})
+	shown := records
+	if a.Top > 0 && len(shown) > a.Top {
+		shown = shown[:a.Top]
+	}
+	if a.JSON {
+		payload := map[string]any{"since_seconds": sinceSec, "jobs": shown}
+		if bedsideDS != nil {
+			payload["bedside"] = bedsideDS
+			payload["bedside_added"] = bedsideAdded
+			payload["bedside_enriched"] = bedsideEnriched
+		}
+		out("%s", marshalIndent(payload))
+		return nil
+	}
+	if len(shown) == 0 {
+		out("no jobs in that time")
+		return nil
+	}
+	out("%-7s %-20s %6s %5s %6s %11s %6s %6s %6s %7s %7s",
+		"ID", "LABEL", "RUN", "CPU", "MEM", "IO(R/W)", "GPU%", "VRAM", "WATTS", "WH", "COST")
+	for _, r := range shown {
+		runStr := fmt.Sprintf("%.0fs", numOr(r, "r", 0))
+		if run := numOr(r, "r", 0); run >= 60 {
+			runStr = fmt.Sprintf("%.1fm", run/60)
+		}
+		cpuStr := "-"
+		if v, ok := num(r["ca"]); ok && v > 0 {
+			cpuStr = fmt.Sprintf("%.1fc", v)
+		} else if v, ok := num(r["cp"]); ok && v > 0 {
+			cpuStr = fmt.Sprintf("%.1fc", v)
+		}
+		memStr := "-"
+		if v, ok := num(r["mu"]); ok && v > 0 {
+			memStr = humanBytesShort(v)
+		}
+		ioStr := "-"
+		rb, wb := numOr(r, "rb", 0), numOr(r, "wb", 0)
+		if rb > 0 || wb > 0 {
+			ioStr = humanBytesShort(rb) + "/" + humanBytesShort(wb)
+		}
+		gpuStr := "-"
+		if v, ok := num(r["gu"]); ok && v > 0 {
+			gpuStr = fmt.Sprintf("%.0f%%", v)
+		}
+		vramStr := "-"
+		if v, ok := num(r["gm"]); ok && v > 0 {
+			vramStr = humanBytesShort(v)
+		}
+		wStr := "-"
+		if v, ok := num(r["wa"]); ok && v > 0 {
+			wStr = fmt.Sprintf("%.1fW", v)
+		}
+		whStr := "-"
+		if v, ok := num(r["ew"]); ok && v > 0 {
+			whStr = fmt.Sprintf("%.2f", v)
+		}
+		costStr := "-"
+		if v, ok := num(r["cost"]); ok && v > 0 {
+			costStr = formatEnergyCost(v, str(r["cur"]))
+		}
+		out("%-7s %-20s %6s %5s %6s %11s %6s %6s %6s %7s %7s",
+			truncateRunes(str(r["id"]), 7), truncateRunes(str(r["lb"]), 20),
+			runStr, cpuStr, memStr, ioStr, gpuStr, vramStr, wStr, whStr, costStr)
+	}
+	if bedsideDS != nil {
+		out("merged bedside jobs (%s): %d added, %d enriched (%d bedside total)", bedsideDS.Dir, bedsideAdded, bedsideEnriched, bedsideDS.JobCount)
+	}
+	return nil
+}
+
+func printBedsideJobsCompare(ds *BedsideJobsDataset, rows []BedsideJobCompareRow, by string) {
+	out("bedside jobs dataset: %s (files: %s, %d jobs, %.2f Wh)",
+		ds.Dir, strings.Join(ds.FilesRead, ","), ds.JobCount, ds.TotalWh)
+	if len(rows) == 0 {
+		out("no jobs to compare")
+		return
+	}
+	out("%-24s %5s %5s %5s %8s %8s %8s %7s",
+		strings.ToUpper(by), "AC_N", "BS_N", "BOTH", "AC_WH", "BS_WH", "DELTA%", "BS_VRAM")
+	for _, r := range rows {
+		delta := "-"
+		if r.DeltaWhPct != nil {
+			delta = fmt.Sprintf("%+.1f%%", *r.DeltaWhPct)
+		}
+		vram := "-"
+		if r.BedsideVRAMPeak > 0 {
+			vram = humanBytesShort(float64(r.BedsideVRAMPeak))
+		}
+		out("%-24s %5d %5d %5d %8.2f %8.2f %8s %7s",
+			truncateRunes(r.Group, 24), r.CoordJobs, r.BedsideJobs, r.OverlapJobs,
+			r.CoordWh, r.BedsideWh, delta, vram)
+	}
 }
 
 // mostUnused prints the n groups that reserved the most memory they never

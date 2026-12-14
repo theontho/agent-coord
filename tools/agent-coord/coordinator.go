@@ -36,7 +36,56 @@ type telemetry struct {
 	CPU    *float64
 	CPU0   *float64    // the tree's CPU time at the last sample (without cgroups)
 	Window *[2]float64 // (mono, cpu) at the window's start
-	GPU    *[4]float64 // samples, utilization sum, peak utilization, peak memory
+	GPU    *[4]float64 // samples, utilization sum, peak utilization, peak memory (nvidia-smi fallback)
+
+	// Bedside live energy/power attribution (accumulated per tick when bedside is fresh).
+	EnergyCPUJ    float64
+	EnergyGPUJ    float64
+	EnergyWh      float64
+	WattsSum      float64
+	WattsSamples  int64
+	WattsNow      float64
+	CostUSD       float64
+	Currency      string
+	HasCost       bool
+	LastEnergyAt  float64
+	LastEnergyCPU float64
+
+	// Bedside per-PID GPU/VRAM telemetry (from p <pids>).
+	PeakVRAMBytes int64
+	GPUPctSum     float64
+	GPUPctPeak    float64
+	GPUPctSamples int64
+	GPUPctNow     float64
+	HasGPUPctNow  bool
+}
+
+func (t *telemetry) wattsAvg() (float64, bool) {
+	if t == nil || t.WattsSamples <= 0 {
+		return 0, false
+	}
+	return t.WattsSum / float64(t.WattsSamples), true
+}
+
+func (t *telemetry) gpuSummary() (avgPct, peakPct float64, peakVRAM int64, hasUtil, hasVRAM bool) {
+	if t == nil {
+		return 0, 0, 0, false, false
+	}
+	if t.GPUPctSamples > 0 {
+		avgPct = t.GPUPctSum / float64(t.GPUPctSamples)
+		peakPct = t.GPUPctPeak
+		hasUtil = true
+	} else if t.GPU != nil && t.GPU[0] > 0 {
+		avgPct = t.GPU[1] / t.GPU[0]
+		peakPct = t.GPU[2]
+		hasUtil = true
+	}
+	peakVRAM = t.PeakVRAMBytes
+	if t.GPU != nil && int64(t.GPU[3]) > peakVRAM {
+		peakVRAM = int64(t.GPU[3])
+	}
+	hasVRAM = peakVRAM > 0
+	return avgPct, peakPct, peakVRAM, hasUtil, hasVRAM
 }
 
 type cpuSample struct {
@@ -122,10 +171,12 @@ type Coordinator struct {
 	available *int64  // memory available, as last measured
 	cpuPSI    *float64
 
-	tel        map[string]*telemetry
-	telGroups  map[string]map[string]bool
-	telFoundAt map[string]float64
-	gpuAt      float64
+	tel           map[string]*telemetry
+	telGroups     map[string]map[string]bool
+	telFoundAt    map[string]float64
+	gpuAt         float64
+	bedside       BedsideSource
+	bedsideProcAt float64
 
 	pending   []pendingJob
 	jobsMonth string
@@ -252,6 +303,7 @@ func newCoordinator(stateFile string, o Options) *Coordinator {
 		stderr:      func(format string, args ...any) { fmt.Fprintf(os.Stderr, format+"\n", args...) },
 		tel:         map[string]*telemetry{}, telGroups: map[string]map[string]bool{},
 		telFoundAt: map[string]float64{}, gpuAt: math.Inf(-1),
+		bedside: o.Bedside, bedsideProcAt: math.Inf(-1),
 		memUse: map[string]int64{}, memPeak: map[string]int64{}, memStep: map[string]memStep{},
 		aliveAt: map[int]aliveMark{}, seedPeak: map[string]bool{}, oomKills: map[string]int64{},
 		scopePeak: map[string]int64{}, coresPeak: map[string]float64{}, peakOwn: map[string]float64{},
@@ -700,8 +752,48 @@ func (c *Coordinator) logEnd(x *Lease, held bool, extra map[string]any) map[stri
 		if disk := c.diskPeaks(x); len(disk) > 0 {
 			e["disk_peak"] = disk
 		}
-		if kills := max(c.finalTelemetry(x.ID)["oom_kill"], c.oomKills[x.ID]); kills > 0 {
+		finalCG := c.finalTelemetry(x.ID)
+		if kills := max(finalCG["oom_kill"], c.oomKills[x.ID]); kills > 0 {
 			e["oom_kill"] = kills // learned as a memory kill (sizing.go)
+		}
+		if rb := finalCG["rbytes"]; rb > 0 {
+			e["io_read_bytes"] = rb
+		}
+		if wb := finalCG["wbytes"]; wb > 0 {
+			e["io_write_bytes"] = wb
+		}
+		if run > 0 {
+			if v := finalCG["cpu_some"]; v > 0 {
+				e["psi_cpu_avg"] = round(clamp(100.0*(float64(v)/1e6)/run, 0, 100), 2)
+			}
+			if v := finalCG["memory_some"]; v > 0 {
+				e["psi_mem_avg"] = round(clamp(100.0*(float64(v)/1e6)/run, 0, 100), 2)
+			}
+			if v := finalCG["io_some"]; v > 0 {
+				e["psi_io_avg"] = round(clamp(100.0*(float64(v)/1e6)/run, 0, 100), 2)
+			}
+		}
+		if tel := c.tel[x.ID]; tel != nil {
+			if tel.EnergyWh > 0 {
+				e["energy_wh"] = round(tel.EnergyWh, 3)
+			}
+			if wa, ok := tel.wattsAvg(); ok && wa > 0 {
+				e["watts_avg"] = round(wa, 1)
+			}
+			if tel.HasCost && tel.CostUSD > 0 {
+				e["cost_usd"] = round(tel.CostUSD, 4)
+				if tel.Currency != "" {
+					e["currency"] = tel.Currency
+				}
+			}
+			avgGPU, peakGPU, peakVRAM, hasUtil, hasVRAM := tel.gpuSummary()
+			if hasVRAM {
+				e["peak_vram_mib"] = round(float64(peakVRAM)/float64(MiB), 1)
+			}
+			if hasUtil && (avgGPU > 0 || peakGPU > 0) {
+				e["gpu_pct_avg"] = round(avgGPU, 1)
+				e["gpu_pct_peak"] = round(peakGPU, 1)
+			}
 		}
 		for k, v := range extra {
 			e[k] = v
@@ -954,8 +1046,32 @@ func (c *Coordinator) jobRecord(x *Lease, now, wait, run float64, extra map[stri
 	if tel.Peak != 0 {
 		rec["cp"] = round(tel.Peak, 2)
 	}
-	if gpu := tel.GPU; gpu != nil && gpu[0] > 0 {
-		rec["gu"], rec["gx"], rec["gm"] = round(gpu[1]/gpu[0], 1), gpu[2], int64(gpu[3])
+	avgGPU, peakGPU, peakVRAM, hasUtil, hasVRAM := tel.gpuSummary()
+	if hasUtil || hasVRAM {
+		if hasUtil {
+			rec["gu"], rec["gx"] = round(avgGPU, 1), round(peakGPU, 1)
+		}
+		if hasVRAM {
+			rec["gm"] = peakVRAM
+		}
+	}
+	if tel.EnergyWh > 0 {
+		rec["ew"] = round(tel.EnergyWh, 3)
+	}
+	if tel.EnergyCPUJ > 0 {
+		rec["ewc"] = round(tel.EnergyCPUJ/3600.0, 3)
+	}
+	if tel.EnergyGPUJ > 0 {
+		rec["ewg"] = round(tel.EnergyGPUJ/3600.0, 3)
+	}
+	if wa, ok := tel.wattsAvg(); ok && wa > 0 {
+		rec["wa"] = round(wa, 1)
+	}
+	if tel.HasCost && tel.CostUSD > 0 {
+		rec["cost"] = round(tel.CostUSD, 4)
+		if tel.Currency != "" {
+			rec["cur"] = tel.Currency
+		}
 	}
 	return rec
 }
@@ -1560,7 +1676,22 @@ func (c *Coordinator) savedPeaks() map[string]*LeasePeaks {
 			p.DiskBase = base
 			p.Disk = c.diskGrowth[x.ID]
 		}
-		if p.Mem != 0 || p.MemScope != 0 || p.Cores != 0 || p.OOMKills != 0 || p.DiskBase != nil {
+		if tel := c.tel[x.ID]; tel != nil {
+			p.EnergyCPUJ = round(tel.EnergyCPUJ, 3)
+			p.EnergyGPUJ = round(tel.EnergyGPUJ, 3)
+			p.EnergyWh = round(tel.EnergyWh, 4)
+			p.WattsSum = round(tel.WattsSum, 3)
+			p.WattsSamples = tel.WattsSamples
+			p.CostUSD = round(tel.CostUSD, 6)
+			p.Currency = tel.Currency
+			p.HasCost = tel.HasCost
+			p.PeakVRAMBytes = tel.PeakVRAMBytes
+			p.GPUPctSum = round(tel.GPUPctSum, 2)
+			p.GPUPctPeak = round(tel.GPUPctPeak, 2)
+			p.GPUPctSamples = tel.GPUPctSamples
+		}
+		if p.Mem != 0 || p.MemScope != 0 || p.Cores != 0 || p.OOMKills != 0 || p.DiskBase != nil ||
+			p.EnergyWh != 0 || p.PeakVRAMBytes != 0 || p.GPUPctSamples != 0 {
 			out[x.ID] = p
 		}
 	}
@@ -1602,6 +1733,26 @@ func (c *Coordinator) restorePeaks() {
 			if p.Disk != nil {
 				c.diskGrowth[x.ID] = p.Disk
 			}
+		}
+		if p.EnergyWh != 0 || p.EnergyCPUJ != 0 || p.EnergyGPUJ != 0 || p.WattsSamples != 0 ||
+			p.PeakVRAMBytes != 0 || p.GPUPctSamples != 0 {
+			tel := c.tel[x.ID]
+			if tel == nil {
+				tel = &telemetry{Groups: map[string]map[string]int64{}}
+				c.tel[x.ID] = tel
+			}
+			tel.EnergyCPUJ = p.EnergyCPUJ
+			tel.EnergyGPUJ = p.EnergyGPUJ
+			tel.EnergyWh = p.EnergyWh
+			tel.WattsSum = p.WattsSum
+			tel.WattsSamples = p.WattsSamples
+			tel.CostUSD = p.CostUSD
+			tel.Currency = p.Currency
+			tel.HasCost = p.HasCost
+			tel.PeakVRAMBytes = p.PeakVRAMBytes
+			tel.GPUPctSum = p.GPUPctSum
+			tel.GPUPctPeak = p.GPUPctPeak
+			tel.GPUPctSamples = p.GPUPctSamples
 		}
 	}
 }

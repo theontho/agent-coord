@@ -84,6 +84,12 @@ func serveContext(ctx context.Context, socketPath, stateFile string, opts Option
 	if shared && opts.AgentScopes == nil {
 		opts.AgentScopes = agentScopeUsage // penalty tiers for the shared service's agents only
 	}
+	var ownedBedside *BedsideClient
+	if opts.Bedside == nil && BedsideEnabled && envOn("AGENT_COORD_BEDSIDE", true) {
+		ownedBedside = newBedsideClient("")
+		opts.Bedside = ownedBedside
+		defer ownedBedside.Close()
+	}
 	coordinator := newCoordinator(stateFile, opts)
 	// Load what was learned now, not on the first request; a rebuild from the
 	// history leaves garbage behind, so hand that memory back to the system.

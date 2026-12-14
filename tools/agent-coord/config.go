@@ -231,6 +231,7 @@ var (
 	CPULearnMinRun      = 30.0 // runs shorter than this never reach a smoothed peak
 	PeakWindow          = 4.0  // peak cores are the largest use over windows at least this long
 	GPUSample           = 30.0 // GPU use of leases holding the gpu lock is sampled this often
+	BedsideProcSample   = 8.0  // per-PID GPU/VRAM query cadence via bedside p <pids> (6-10 s)
 	RunsKept            = 20   // successful run times kept per agent/label for estimates
 	PredictRuns         = 2    // a holder's prediction is the mean of its label's newest runs (schedule.go)
 	JobsKeepMonthsFloor = 1
@@ -363,6 +364,9 @@ var (
 	// kept JobsKeepMonths months. AGENT_COORD_JOB_TELEMETRY=0 turns it off.
 	JobTelemetry   = envOn("AGENT_COORD_JOB_TELEMETRY", true)
 	JobsKeepMonths = int(math.Max(1, envFloat("AGENT_COORD_JOBS_KEEP_MONTHS", 24)))
+	// BedsideEnabled connects the daemon to the local bedside Protocol 4 socket
+	// for power/energy/cost and per-PID GPU/VRAM enrichment. AGENT_COORD_BEDSIDE=0 disables it.
+	BedsideEnabled = envOn("AGENT_COORD_BEDSIDE", true)
 
 	PrivateTmp = envOn("AGENT_COORD_PRIVATE_TMP", true)
 	// Leased jobs run with RLIMIT_CORE 0 (no core dumps) unless run

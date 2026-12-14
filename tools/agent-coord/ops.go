@@ -938,6 +938,61 @@ func (c *Coordinator) opStatus(_ map[string]any, _ string) reply {
 		if use, ok := c.memUse[x.ID]; ok {
 			m["mem_used"], m["mem_peak"], m["mem_growth"] = use, c.memPeak[x.ID], c.growth(x, now)
 		}
+		if tel := c.tel[x.ID]; tel != nil {
+			if wa, ok := tel.wattsAvg(); ok && (wa > 0 || tel.WattsNow > 0) {
+				if tel.WattsNow > 0 {
+					m["watts"] = round(tel.WattsNow, 1)
+				} else {
+					m["watts"] = round(wa, 1)
+				}
+				m["watts_avg"] = round(wa, 1)
+			}
+			if tel.EnergyWh > 0 {
+				m["energy_wh"] = round(tel.EnergyWh, 3)
+			}
+			if tel.HasCost && tel.CostUSD > 0 {
+				m["cost_usd"] = round(tel.CostUSD, 4)
+				if tel.Currency != "" {
+					m["currency"] = tel.Currency
+				}
+			}
+			avgGPU, peakGPU, peakVRAM, hasUtil, hasVRAM := tel.gpuSummary()
+			if hasVRAM {
+				m["peak_vram_mib"] = round(float64(peakVRAM)/float64(MiB), 1)
+			}
+			if hasUtil && (avgGPU > 0 || peakGPU > 0 || tel.GPUPctNow > 0) {
+				if tel.HasGPUPctNow {
+					m["gpu_pct"] = round(tel.GPUPctNow, 1)
+				}
+				m["gpu_pct_avg"] = round(avgGPU, 1)
+				m["gpu_pct_peak"] = round(peakGPU, 1)
+			}
+			var rbytes, wbytes, cpuSome, memSome, ioSome int64
+			for _, gr := range tel.Groups {
+				rbytes += gr["rbytes"]
+				wbytes += gr["wbytes"]
+				cpuSome += gr["cpu_some"]
+				memSome += gr["memory_some"]
+				ioSome += gr["io_some"]
+			}
+			if rbytes > 0 {
+				m["io_read_bytes"] = rbytes
+			}
+			if wbytes > 0 {
+				m["io_write_bytes"] = wbytes
+			}
+			if elapsed := now - granted(x, now); elapsed > 0 {
+				if cpuSome > 0 {
+					m["psi_cpu_avg"] = round(clamp(100.0*(float64(cpuSome)/1e6)/elapsed, 0, 100), 2)
+				}
+				if memSome > 0 {
+					m["psi_mem_avg"] = round(clamp(100.0*(float64(memSome)/1e6)/elapsed, 0, 100), 2)
+				}
+				if ioSome > 0 {
+					m["psi_io_avg"] = round(clamp(100.0*(float64(ioSome)/1e6)/elapsed, 0, 100), 2)
+				}
+			}
+		}
 		return m
 	}
 	var measuredMem any
@@ -1028,7 +1083,7 @@ func (c *Coordinator) opStatus(_ map[string]any, _ string) reply {
 	if l := c.loadAverage(); l != nil {
 		load = l
 	}
-	return reply{
+	out := reply{
 		"capacity":       map[string]any{"cores": cores, "mem": mem, "reserve": ReserveMem},
 		"free":           map[string]any{"cores": cores - usedCores, "mem": mem - usedMem},
 		"measured_mem":   measuredMem,
@@ -1056,6 +1111,29 @@ func (c *Coordinator) opStatus(_ map[string]any, _ string) reply {
 		"disk_pool":      c.diskPoolStatus(),
 		"quota":          cachedQuotaSummaryAt(filepath.Join(filepath.Dir(c.stateFile), "quota-cache.json")),
 	}
+	if c.bedside != nil {
+		if snap, ok := c.bedside.LiveSnapshot(); ok && !snap.Stale(c.wallTime()) {
+			bs := map[string]any{"connected": true}
+			if snap.HasCPU {
+				bs["cpu_pct"] = round(snap.CPUPct, 1)
+			}
+			if snap.HasPkgW {
+				bs["pkg_w"] = round(snap.PkgW, 1)
+			}
+			if snap.HasGPUW {
+				bs["gpu_w"] = round(snap.GPUW, 1)
+			}
+			if snap.HasWallW {
+				bs["wall_w"] = round(snap.WallW, 1)
+			}
+			if snap.HasPrice {
+				bs["price_per_kwh"] = snap.PricePerKWh
+				bs["currency"] = snap.Currency
+			}
+			out["bedside"] = bs
+		}
+	}
+	return out
 }
 
 func (c *Coordinator) opUsage(req map[string]any, _ string) reply {
