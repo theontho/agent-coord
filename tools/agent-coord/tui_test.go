@@ -106,15 +106,13 @@ func sampleTuiModel(now int64) *tuiModel {
 
 func TestTuiRenderAllTabsWideAndNarrow(t *testing.T) {
 	now := time.Now().Unix()
-	sizes := [][2]int{{140, 38}, {80, 24}}
+	sizes := [][2]int{{140, 38}, {80, 24}, {60, 22}, {42, 28}, {36, 20}}
 	for _, sz := range sizes {
 		w, h := sz[0], sz[1]
 		for tab := tuiTab(0); tab < tuiTabCount; tab++ {
 			m := sampleTuiModel(now)
 			m.tab = tab
-			if tab == tuiTabSessions {
-				m.sessionDetail = true
-			}
+			m.detailOpen[tab] = true
 			if tab == tuiTabUsage {
 				m.showBedside = true
 			}
@@ -137,10 +135,31 @@ func TestTuiRenderAllTabsWideAndNarrow(t *testing.T) {
 func TestTuiKeyNavigationAndToggles(t *testing.T) {
 	m := sampleTuiModel(time.Now().Unix())
 
-	// Tab switching.
+	// Tab 2 (Usage by agent): Enter drills down into that agent's models; Esc backs out.
 	m.handleKey(tuiKeyEvent{kind: keyChar, ch: '2'})
 	assertEq(t, m.tab, tuiTabUsage)
-	req, _, _ := m.handleKey(tuiKeyEvent{kind: keyChar, ch: 'v'})
+	req, _, _ := m.handleKey(tuiKeyEvent{kind: keyEnter})
+	if !req || m.filterAgent() != "claude" || m.usageBy() != "model" || !m.drillFromAgent {
+		t.Fatalf("expected drill into claude models, got agent=%q by=%q drill=%v", m.filterAgent(), m.usageBy(), m.drillFromAgent)
+	}
+	// On model view, Enter opens Usage Details drawer; first Esc closes drawer, second Esc backs out of drill-down.
+	m.handleKey(tuiKeyEvent{kind: keyEnter})
+	if !m.detailOpen[tuiTabUsage] {
+		t.Fatal("Enter on Usage by model should open Usage Details")
+	}
+	if frame := m.renderFrame(110, 30, false); !strings.Contains(frame, "Usage Details") {
+		t.Fatalf("missing Usage Details:\n%s", frame)
+	}
+	m.handleKey(tuiKeyEvent{kind: keyEsc})
+	if m.detailOpen[tuiTabUsage] {
+		t.Fatal("first Esc should close Usage Details")
+	}
+	req, _, _ = m.handleKey(tuiKeyEvent{kind: keyEsc})
+	if !req || m.usageBy() != "agent" || m.filterAgent() != "" {
+		t.Fatalf("second Esc should back out of drill-down, got by=%q agent=%q", m.usageBy(), m.filterAgent())
+	}
+
+	req, _, _ = m.handleKey(tuiKeyEvent{kind: keyChar, ch: 'v'})
 	if !req || m.usageBy() != "model" {
 		t.Fatalf("expected group=model, got %q (req=%v)", m.usageBy(), req)
 	}
@@ -161,12 +180,33 @@ func TestTuiKeyNavigationAndToggles(t *testing.T) {
 	m.handleKey(tuiKeyEvent{kind: keyChar, ch: '3'})
 	assertEq(t, m.tab, tuiTabSessions)
 	m.handleKey(tuiKeyEvent{kind: keyEnter})
-	if !m.sessionDetail {
+	if !m.detailOpen[tuiTabSessions] {
 		t.Fatal("Enter should toggle session detail drawer")
 	}
-	frame := m.renderFrame(120, 34, false)
-	if !strings.Contains(frame, "Session Details") || !strings.Contains(frame, "agent-coord#67") {
+	if frame := m.renderFrame(120, 34, false); !strings.Contains(frame, "Session Details") || !strings.Contains(frame, "agent-coord#67") {
 		t.Fatalf("session detail missing expected content:\n%s", frame)
+	}
+
+	// Quotas tab + Enter expands Quota Details; selected row shows ▸ and preserves bar ANSI colors.
+	m.handleKey(tuiKeyEvent{kind: keyChar, ch: '4'})
+	assertEq(t, m.tab, tuiTabQuotas)
+	m.handleKey(tuiKeyEvent{kind: keyEnter})
+	if !m.detailOpen[tuiTabQuotas] {
+		t.Fatal("Enter should toggle quota detail drawer")
+	}
+	if frame := m.renderFrame(120, 30, true); !strings.Contains(frame, "Quota Details") || !strings.Contains(frame, "▸") || !strings.Contains(frame, "\x1b[32m") {
+		t.Fatalf("quota detail / colored triangle selection missing:\n%s", frame)
+	}
+
+	// Leases tab + Enter expands Lease Details.
+	m.handleKey(tuiKeyEvent{kind: keyChar, ch: '5'})
+	assertEq(t, m.tab, tuiTabLeases)
+	m.handleKey(tuiKeyEvent{kind: keyEnter})
+	if !m.detailOpen[tuiTabLeases] {
+		t.Fatal("Enter should toggle lease detail drawer")
+	}
+	if frame := m.renderFrame(120, 30, false); !strings.Contains(frame, "Lease Details") || !strings.Contains(frame, "L101") {
+		t.Fatalf("lease detail missing:\n%s", frame)
 	}
 
 	// Help overlay + Esc closes it.

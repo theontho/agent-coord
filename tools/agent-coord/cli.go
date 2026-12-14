@@ -290,13 +290,14 @@ MESSAGES
       and copilot (plus custom [quota.accounts.NAME] entries in config.toml),
       cached for 5 min. --ingest-claude reads Claude Code statusLine JSON from
       stdin to record live 5h/7d percentages with zero API calls.
-  agent-coord tui|top [--tab overview|usage|sessions|quotas|leases] [--since D]
+  agent-coord [tui|top] [--tab overview|usage|sessions|quotas|leases] [--since D]
                       [--by agent|model|repo|day|pr] [--agent KIND] [--refresh]
                       [--interval D] [--dump WxH | --dump-ansi WxH] [--keys STR] [--no-color]
-      Interactive terminal UI for browsing host capacity, leases, AI account
-      quotas, token usage, linked sessions/subagents/jobs/PRs, and bedside
-      parity comparisons. Keys: 1-5/Tab views, j/k scroll, Enter details,
-      w window, v group, a agent, b bedside, r refresh, R live quotas, ? help, q quit.
+      Interactive terminal UI (launched by default when run with no arguments
+      on a TTY; prints help when piped). Responsive from mobile (32 cols) to
+      wide terminals. Keys: 1-5/Tab views, j/k scroll, Enter drill-down/details,
+      Esc back, w window, v group, a agent, b bedside, r refresh, R live quotas,
+      ? help, q quit.
 
 PROJECTS
   Use MIN:MAX for everything except timing runs. Fairness between projects
@@ -1106,7 +1107,14 @@ func validate(a *Args) error {
 
 // run is the CLI: it returns the process's exit code.
 func run(argv []string) int {
-	if len(argv) == 0 || argv[0] == "-h" || argv[0] == "--help" || argv[0] == "help" {
+	if len(argv) == 0 {
+		if stdout == os.Stdout && tuiIsTTY(os.Stdin) && tuiIsTTY(os.Stdout) {
+			return exitCode(cmdTUI(&Args{Action: "tui"}))
+		}
+		fmt.Fprint(stdout, helpText)
+		return 0
+	}
+	if argv[0] == "-h" || argv[0] == "--help" || argv[0] == "help" {
 		fmt.Fprint(stdout, helpText)
 		return 0
 	}

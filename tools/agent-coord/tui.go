@@ -33,6 +33,14 @@ var tuiTabNames = [tuiTabCount]string{
 	"Leases",
 }
 
+var tuiTabShort = [tuiTabCount]string{
+	"Ov",
+	"Us",
+	"Se",
+	"Qu",
+	"Le",
+}
+
 var tuiWindows = []struct {
 	label string
 	secs  float64
@@ -127,9 +135,10 @@ type tuiModel struct {
 	winIdx          int // index into tuiWindows (default 1 = 7d)
 	groupIdx        int // index into tuiUsageGroups (default 0 = agent)
 	agentIdx        int // 0 = all, 1..len(AgentKinds)
+	drillFromAgent  bool
 	showBedside     bool
 	showHelp        bool
-	sessionDetail   bool
+	detailOpen      [tuiTabCount]bool
 	cursor          [tuiTabCount]int
 	scroll          [tuiTabCount]int
 	localOnly       bool
@@ -223,6 +232,16 @@ func (m *tuiModel) filterAgent() string {
 		return ""
 	}
 	return AgentKinds[m.agentIdx-1]
+}
+
+func (m *tuiModel) setFilterAgent(name string) {
+	m.agentIdx = 0
+	for i, k := range AgentKinds {
+		if k == strings.ToLower(name) {
+			m.agentIdx = i + 1
+			return
+		}
+	}
 }
 
 // ---------------------------------------------------------------- data loaders
@@ -333,12 +352,21 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 	case keyEnd:
 		m.moveCursor(100000)
 	case keyEnter:
-		if m.tab == tuiTabSessions {
-			m.sessionDetail = !m.sessionDetail
-		}
+		return m.activateSelected()
 	case keyEsc:
-		if m.sessionDetail {
-			m.sessionDetail = false
+		if m.detailOpen[m.tab] {
+			m.detailOpen[m.tab] = false
+			m.notice = ""
+			return false, false, false
+		}
+		if m.tab == tuiTabUsage && m.drillFromAgent {
+			m.drillFromAgent = false
+			m.groupIdx = 0 // back to agent
+			m.agentIdx = 0 // all agents
+			m.cursor[tuiTabUsage] = 0
+			m.scroll[tuiTabUsage] = 0
+			m.notice = "back to all agents"
+			return true, false, false
 		}
 	case keyChar:
 		switch ev.ch {
@@ -370,9 +398,7 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 		case 'G':
 			m.moveCursor(100000)
 		case ' ':
-			if m.tab == tuiTabSessions {
-				m.sessionDetail = !m.sessionDetail
-			}
+			return m.activateSelected()
 		case 'w':
 			m.winIdx = (m.winIdx + 1) % len(tuiWindows)
 			m.cursor[tuiTabUsage] = 0
@@ -380,11 +406,15 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 			m.notice = "window: " + m.sinceLabel()
 			return true, false, false
 		case 'v':
+			m.drillFromAgent = false
+			m.detailOpen[tuiTabUsage] = false
 			m.groupIdx = (m.groupIdx + 1) % len(tuiUsageGroups)
 			m.cursor[tuiTabUsage] = 0
+			m.scroll[tuiTabUsage] = 0
 			m.notice = "group by: " + m.usageBy()
 			return true, false, false
 		case 'a':
+			m.drillFromAgent = false
 			m.agentIdx = (m.agentIdx + 1) % (len(AgentKinds) + 1)
 			m.cursor[tuiTabUsage] = 0
 			m.cursor[tuiTabSessions] = 0
@@ -412,8 +442,47 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 	return false, false, false
 }
 
+// activateSelected handles Enter/Space on the currently selected item in any
+// selectable tab: drills down on Usage by agent, or toggles the detail drawer
+// on Usage (model/repo/day/pr), Sessions, Quotas, and Leases.
+func (m *tuiModel) activateSelected() (requery bool, refresh bool, forceQuota bool) {
+	switch m.tab {
+	case tuiTabUsage:
+		if m.usageBy() == "agent" && len(m.snap.usage.Rows) > 0 {
+			idx := min(m.cursor[tuiTabUsage], len(m.snap.usage.Rows)-1)
+			agent := m.snap.usage.Rows[idx].Key
+			m.setFilterAgent(agent)
+			m.groupIdx = 1 // model
+			m.drillFromAgent = true
+			m.detailOpen[tuiTabUsage] = false
+			m.cursor[tuiTabUsage] = 0
+			m.scroll[tuiTabUsage] = 0
+			m.notice = agent + " models (Esc: back)"
+			return true, false, false
+		}
+		if m.rowCount(tuiTabUsage) > 0 {
+			m.detailOpen[tuiTabUsage] = !m.detailOpen[tuiTabUsage]
+		}
+	case tuiTabSessions:
+		if len(m.snap.linked.Sessions) > 0 {
+			m.detailOpen[tuiTabSessions] = !m.detailOpen[tuiTabSessions]
+		}
+	case tuiTabQuotas:
+		if tuiCountQuotaRows(m.snap.quotas) > 0 {
+			m.detailOpen[tuiTabQuotas] = !m.detailOpen[tuiTabQuotas]
+		}
+	case tuiTabLeases:
+		if m.rowCount(tuiTabLeases) > 0 {
+			m.detailOpen[tuiTabLeases] = !m.detailOpen[tuiTabLeases]
+		}
+	}
+	return false, false, false
+}
+
 func (m *tuiModel) rowCount(tab tuiTab) int {
 	switch tab {
+	case tuiTabOverview:
+		return 0
 	case tuiTabUsage:
 		if m.usageBy() == "pr" {
 			return len(m.snap.linked.PRs)
@@ -431,6 +500,16 @@ func (m *tuiModel) rowCount(tab tuiTab) int {
 }
 
 func (m *tuiModel) moveCursor(delta int) {
+	if m.tab == tuiTabOverview {
+		// Overview has no selectable rows; j/k scrolls the overview vertically
+		// on short/mobile screens.
+		s := m.scroll[tuiTabOverview] + delta
+		if s < 0 {
+			s = 0
+		}
+		m.scroll[tuiTabOverview] = s
+		return
+	}
 	n := m.rowCount(m.tab)
 	if n <= 0 {
 		m.cursor[m.tab] = 0
@@ -616,30 +695,32 @@ func tuiBox(title, rightNote string, body []string, width int, pal tuiPalette) [
 		width = 10
 	}
 	inner := width - 2
+	maxTitle := max(4, inner-4)
+	tStr := truncateRunes(title, maxTitle)
 	var top strings.Builder
 	top.WriteString(pal.dim + "╭─" + pal.reset)
-	if title != "" {
-		top.WriteString(" " + pal.bold + pal.cyan + title + pal.reset + " ")
-	}
 	leftUsed := 2
-	if title != "" {
-		leftUsed += tuiVisibleWidth(title) + 2
+	if tStr != "" {
+		top.WriteString(" " + pal.bold + pal.cyan + tStr + pal.reset + " ")
+		leftUsed += tuiVisibleWidth(tStr) + 2
 	}
 	rightStr := ""
 	rightUsed := 0
 	if rightNote != "" {
-		maxRight := max(0, inner-leftUsed-3)
-		rn := truncateRunes(rightNote, maxRight)
-		if rn != "" {
-			rightStr = " " + pal.dim + rn + pal.reset + " "
-			rightUsed = utf8.RuneCountInString(rn) + 2
+		maxRight := inner - leftUsed - 4
+		if maxRight >= 4 {
+			rn := truncateRunes(rightNote, maxRight)
+			if rn != "" {
+				rightStr = " " + pal.dim + rn + pal.reset + " "
+				rightUsed = utf8.RuneCountInString(rn) + 2
+			}
 		}
 	}
 	dashes := max(0, inner-leftUsed-rightUsed)
 	top.WriteString(pal.dim + strings.Repeat("─", dashes) + pal.reset)
 	top.WriteString(rightStr)
 	top.WriteString(pal.dim + "─╮" + pal.reset)
-	// Ensure exact width on top border.
+
 	lines := make([]string, 0, len(body)+2)
 	lines = append(lines, tuiFit(top.String(), width))
 	for _, row := range body {
@@ -669,11 +750,11 @@ func tuiSideBySide(left, right []string, leftW, rightW int) []string {
 // ---------------------------------------------------------------- frame rendering
 
 func (m *tuiModel) renderFrame(width, height int, useColor bool) string {
-	if width < 60 {
-		width = 60
+	if width < 32 {
+		width = 32
 	}
-	if height < 14 {
-		height = 14
+	if height < 10 {
+		height = 10
 	}
 	pal := makeTuiPalette(useColor)
 	var lines []string
@@ -722,30 +803,54 @@ func (m *tuiModel) renderFrame(width, height int, useColor bool) string {
 
 func (m *tuiModel) renderHeader(width int, pal tuiPalette) string {
 	var left strings.Builder
-	left.WriteString(pal.bold + pal.cyan + "agent-coord" + pal.reset)
-	if m.snap.host != "" {
-		left.WriteString(pal.dim + "@" + m.snap.host + pal.reset)
-	}
-	left.WriteString("  ")
-	for i := tuiTab(0); i < tuiTabCount; i++ {
-		lbl := fmt.Sprintf("%d:%s", i+1, tuiTabNames[i])
-		if i == m.tab {
-			left.WriteString(pal.sel + " " + lbl + " " + pal.reset + " ")
-		} else {
-			left.WriteString(pal.dim + " " + lbl + " " + pal.reset + " ")
+	switch {
+	case width < 52:
+		// Mobile ultra-compact header: `1 2 3 4 5` with active tab name.
+		for i := tuiTab(0); i < tuiTabCount; i++ {
+			if i == m.tab {
+				left.WriteString(pal.sel + fmt.Sprintf(" %d:%s ", i+1, tuiTabShort[i]) + pal.reset + " ")
+			} else {
+				left.WriteString(pal.dim + fmt.Sprintf("%d", i+1) + pal.reset + " ")
+			}
+		}
+	case width < 96:
+		// Compact header: `ac  1:Ov 2:Us 3:Se 4:Qu 5:Le`
+		left.WriteString(pal.bold + pal.cyan + "ac" + pal.reset + " ")
+		for i := tuiTab(0); i < tuiTabCount; i++ {
+			lbl := fmt.Sprintf("%d:%s", i+1, tuiTabShort[i])
+			if i == m.tab {
+				left.WriteString(pal.sel + " " + lbl + " " + pal.reset + " ")
+			} else {
+				left.WriteString(pal.dim + lbl + pal.reset + " ")
+			}
+		}
+	default:
+		left.WriteString(pal.bold + pal.cyan + "agent-coord" + pal.reset)
+		if m.snap.host != "" && width >= 112 {
+			left.WriteString(pal.dim + "@" + truncateRunes(m.snap.host, 20) + pal.reset)
+		}
+		left.WriteString("  ")
+		for i := tuiTab(0); i < tuiTabCount; i++ {
+			lbl := fmt.Sprintf("%d:%s", i+1, tuiTabNames[i])
+			if i == m.tab {
+				left.WriteString(pal.sel + " " + lbl + " " + pal.reset + " ")
+			} else {
+				left.WriteString(pal.dim + " " + lbl + " " + pal.reset + " ")
+			}
 		}
 	}
+
 	var rightParts []string
-	rightParts = append(rightParts, "win:"+m.sinceLabel())
+	rightParts = append(rightParts, m.sinceLabel())
 	if fa := m.filterAgent(); fa != "" {
-		rightParts = append(rightParts, "agent:"+fa)
+		rightParts = append(rightParts, fa)
 	}
 	if m.refreshingUsage || m.refreshingQuota {
-		rightParts = append(rightParts, "syncing...")
-	} else if m.snap.now > 0 {
+		rightParts = append(rightParts, "sync")
+	} else if m.snap.now > 0 && width >= 68 {
 		rightParts = append(rightParts, time.Unix(m.snap.now, 0).Format("15:04:05"))
 	}
-	right := pal.dim + strings.Join(rightParts, " │ ") + pal.reset
+	right := pal.dim + strings.Join(rightParts, "│") + pal.reset
 	lStr := left.String()
 	gap := width - tuiVisibleWidth(lStr) - tuiVisibleWidth(right)
 	if gap < 1 {
@@ -755,14 +860,42 @@ func (m *tuiModel) renderHeader(width int, pal tuiPalette) string {
 }
 
 func (m *tuiModel) renderFooter(width int, pal tuiPalette) string {
-	keys := "1-5/Tab views  j/k scroll  w window  r refresh  R live-quota  ? help  q quit"
-	switch m.tab {
-	case tuiTabUsage:
-		keys = "v group:" + m.usageBy() + "  a agent  w window:" + m.sinceLabel() + "  b bedside  j/k scroll  r refresh  ? help  q quit"
-	case tuiTabSessions:
-		keys = "Enter details  j/k select  a agent  w window:" + m.sinceLabel() + "  r refresh  ? help  q quit"
-	case tuiTabQuotas:
-		keys = "R live-refresh  r reload-cache  j/k scroll  1-5 views  ? help  q quit"
+	compact := width < 76
+	var keys string
+	if compact {
+		switch m.tab {
+		case tuiTabOverview:
+			keys = "1-5 j/k w r R ? q"
+		case tuiTabUsage:
+			if m.usageBy() == "agent" {
+				keys = "↵:drill v w a b ? q"
+			} else {
+				keys = "↵:info Esc v w a ? q"
+			}
+		case tuiTabSessions:
+			keys = "↵:info j/k a w ? q"
+		case tuiTabQuotas:
+			keys = "↵:info R:live r ? q"
+		case tuiTabLeases:
+			keys = "↵:info j/k r ? q"
+		}
+	} else {
+		switch m.tab {
+		case tuiTabOverview:
+			keys = "1-5/Tab views  j/k scroll  w window  r refresh  R live-quota  ? help  q quit"
+		case tuiTabUsage:
+			act := "Enter:details"
+			if m.usageBy() == "agent" {
+				act = "Enter:drill-models"
+			}
+			keys = act + "  v group:" + m.usageBy() + "  a agent  w:" + m.sinceLabel() + "  b bedside  r refresh  ? help  q quit"
+		case tuiTabSessions:
+			keys = "Enter:details  j/k select  a agent  w:" + m.sinceLabel() + "  r refresh  ? help  q quit"
+		case tuiTabQuotas:
+			keys = "Enter:details  R:live-refresh  r:reload  j/k select  ? help  q quit"
+		case tuiTabLeases:
+			keys = "Enter:details  j/k select  r:refresh  1-5 views  ? help  q quit"
+		}
 	}
 	left := pal.dim + keys + pal.reset
 	if m.notice != "" {
@@ -777,50 +910,65 @@ func (m *tuiModel) renderFooter(width int, pal tuiPalette) string {
 }
 
 func (m *tuiModel) renderHelp(width, height int, pal tuiPalette) []string {
-	rows := []string{
-		"",
-		"  " + pal.bold + "Navigation" + pal.reset,
-		"    1..5              Jump directly to Overview / Usage / Sessions / Quotas / Leases",
-		"    Tab / Shift-Tab   Next / previous tab (also h/l or Left/Right)",
-		"    j/k, Up/Down      Move selection or scroll one row",
-		"    PgUp / PgDn       Scroll 10 rows",
-		"    g / G             Jump to top / bottom",
-		"",
-		"  " + pal.bold + "Filtering & Actions" + pal.reset,
-		"    w                 Cycle time window (24h -> 7d -> 30d -> 365d)",
-		"    v                 Cycle Usage grouping (agent -> model -> repo -> day -> pr)",
-		"    a                 Cycle agent filter (all -> claude -> codex -> agy -> ...)",
-		"    b                 Toggle bedside dataset parity comparison on Usage tab",
-		"    Enter / Space     Expand or collapse selected session details (Sessions tab)",
-		"    r                 Refresh leases, usage logs, and cached quotas",
-		"    R                 Force live parallel quota probe across all providers",
-		"    ?                 Toggle this help screen",
-		"    q / Ctrl-C        Quit",
-		"",
+	var rows []string
+	if width < 72 {
+		rows = []string{
+			" 1-5 / Tab  Switch views",
+			" j/k, ↑/↓   Scroll / select",
+			" Enter/Spc  Drill down / details",
+			" Esc        Close details / back",
+			" w          Window (24h/7d/30d/365d)",
+			" v          Usage group",
+			" a          Filter agent",
+			" b          Bedside parity toggle",
+			" r / R      Refresh / live quotas",
+			" ? / q      Help / Quit",
+		}
+	} else {
+		rows = []string{
+			"",
+			"  " + pal.bold + "Navigation" + pal.reset,
+			"    1..5              Jump to Overview / Usage / Sessions / Quotas / Leases",
+			"    Tab / Shift-Tab   Next / previous tab (also h/l or Left/Right)",
+			"    j/k, Up/Down      Move selection (or scroll Overview on short screens)",
+			"    PgUp / PgDn       Scroll 10 rows   |   g / G   Top / bottom",
+			"",
+			"  " + pal.bold + "Selection & Actions" + pal.reset,
+			"    Enter / Space     Usage (agent): drill into that agent's models",
+			"                      Usage (other), Sessions, Quotas, Leases: toggle details",
+			"    Esc               Close detail drawer or back out of Usage drill-down",
+			"    w                 Cycle time window (24h -> 7d -> 30d -> 365d)",
+			"    v                 Cycle Usage grouping (agent -> model -> repo -> day -> pr)",
+			"    a                 Cycle agent filter (all -> claude -> codex -> ...)",
+			"    b                 Toggle bedside dataset parity comparison on Usage tab",
+			"    r / R             Refresh data / force live parallel quota probe",
+			"    ? / q / Ctrl-C    Toggle help / Quit",
+			"",
+		}
 	}
-	return tuiBox("Keybindings", "press ? or Esc to close", rows, width, pal)
+	return tuiBox("Keybindings", "?/Esc close", rows, width, pal)
 }
 
 // ---------------------------------------------------------------- Overview tab
 
 func (m *tuiModel) renderOverview(width, height int, pal tuiPalette) []string {
 	var out []string
+	compact := width < 76
 
 	// 1. Host & Leases summary strip.
 	hostLines := m.buildHostSummaryLines(width-4, pal)
-	hostBox := tuiBox("Host & Coordinator", m.hostRightNote(), hostLines, width, pal)
-	out = append(out, hostBox...)
-
-	rem := height - len(out)
-	if rem < 6 {
-		return out
+	hostTitle := "Host & Coordinator"
+	if compact {
+		hostTitle = "Host"
 	}
+	out = append(out, tuiBox(hostTitle, m.hostRightNote(compact), hostLines, width, pal)...)
 
-	// 2. Middle section: Quotas + Usage side-by-side (when wide) or stacked.
+	// 2. Quotas + Usage: side-by-side when wide (>=110), stacked on narrower/mobile.
 	if width >= 110 {
+		rem := max(6, height-len(out))
 		leftW := (width - 1) / 2
 		rightW := width - 1 - leftW
-		maxRows := max(4, (rem-4)/2)
+		maxRows := max(5, (rem-4)/2)
 		qLines := m.buildCompactQuotaLines(leftW-4, maxRows, pal)
 		uLines := m.buildCompactUsageLines(rightW-4, maxRows, pal)
 		boxRows := max(len(qLines), len(uLines))
@@ -830,50 +978,78 @@ func (m *tuiModel) renderOverview(width, height int, pal tuiPalette) []string {
 		for len(uLines) < boxRows {
 			uLines = append(uLines, "")
 		}
-		qBox := tuiBox("AI Account Quotas", m.quotaRightNote(), qLines, leftW, pal)
+		qBox := tuiBox("AI Account Quotas", m.quotaRightNote(false), qLines, leftW, pal)
 		uBox := tuiBox("Token Usage ("+m.sinceLabel()+")", humanCost(m.snap.usage.Totals.Cost, m.snap.usage.Totals.Unpriced), uLines, rightW, pal)
 		out = append(out, tuiSideBySide(qBox, uBox, leftW, rightW)...)
 	} else {
 		qLines := m.buildCompactQuotaLines(width-4, 5, pal)
-		out = append(out, tuiBox("AI Account Quotas", m.quotaRightNote(), qLines, width, pal)...)
-		if height-len(out) >= 5 {
-			uLines := m.buildCompactUsageLines(width-4, 5, pal)
-			out = append(out, tuiBox("Token Usage ("+m.sinceLabel()+")", humanCost(m.snap.usage.Totals.Cost, m.snap.usage.Totals.Unpriced), uLines, width, pal)...)
-		}
+		out = append(out, tuiBox("Quotas", m.quotaRightNote(compact), qLines, width, pal)...)
+		uLines := m.buildCompactUsageLines(width-4, 5, pal)
+		out = append(out, tuiBox("Usage ("+m.sinceLabel()+")", humanCost(m.snap.usage.Totals.Cost, m.snap.usage.Totals.Unpriced), uLines, width, pal)...)
 	}
 
-	// 3. Bottom panel: Active leases & live coding sessions.
-	rem = height - len(out)
-	if rem >= 4 {
-		actLines := m.buildActiveActivityLines(width-4, rem-2, pal)
-		out = append(out, tuiBox("Active Leases & Live Sessions", "press 3:Sessions or 5:Leases", actLines, width, pal)...)
+	// 3. Active leases & live coding sessions.
+	actMax := 5
+	if width >= 110 && height-len(out) >= 4 {
+		actMax = max(2, height-len(out)-2)
+	}
+	actTitle := "Active Leases & Live Sessions"
+	actNote := "3:Sessions │ 5:Leases"
+	if compact {
+		actTitle = "Active"
+		actNote = ""
+	}
+	actLines := m.buildActiveActivityLines(width-4, actMax, pal)
+	out = append(out, tuiBox(actTitle, actNote, actLines, width, pal)...)
+
+	// Allow vertical scrolling of Overview when terminal is short (e.g. mobile).
+	if len(out) > height {
+		maxScroll := len(out) - height
+		if m.scroll[tuiTabOverview] > maxScroll {
+			m.scroll[tuiTabOverview] = maxScroll
+		}
+		out = out[m.scroll[tuiTabOverview]:]
+	} else {
+		m.scroll[tuiTabOverview] = 0
 	}
 	return out
 }
 
-func (m *tuiModel) hostRightNote() string {
+func (m *tuiModel) hostRightNote(compact bool) string {
 	if m.snap.status == nil {
 		if m.snap.statusErr != "" {
-			return "daemon offline"
+			return "offline"
 		}
 		return ""
 	}
 	leases := len(tuiMapSlice(m.snap.status, "leases"))
 	waiting := len(tuiMapSlice(m.snap.status, "queue"))
 	locks := len(tuiLocks(m.snap.status))
+	if compact {
+		return fmt.Sprintf("%dL %dQ", leases, waiting)
+	}
 	return fmt.Sprintf("%d leases │ %d queued │ %d locks", leases, waiting, locks)
 }
 
-func (m *tuiModel) quotaRightNote() string {
+func (m *tuiModel) quotaRightNote(compact bool) string {
 	if m.refreshingQuota {
 		return "probing..."
 	}
 	if m.snap.quotaAt > 0 && m.snap.now > 0 {
 		age := max(int64(0), m.snap.now-m.snap.quotaAt)
+		if compact {
+			if age < 60 {
+				return fmt.Sprintf("%ds", age)
+			}
+			return fmt.Sprintf("%dm", age/60)
+		}
 		if age < 60 {
 			return fmt.Sprintf("cached %ds ago", age)
 		}
 		return fmt.Sprintf("cached %dm ago", age/60)
+	}
+	if compact {
+		return "R:probe"
 	}
 	return "press R to probe"
 }
@@ -881,9 +1057,9 @@ func (m *tuiModel) quotaRightNote() string {
 func (m *tuiModel) buildHostSummaryLines(innerW int, pal tuiPalette) []string {
 	st := m.snap.status
 	if st == nil {
-		msg := "service not reachable (showing local usage & cached quotas)"
-		if m.snap.statusErr != "" {
-			msg = "service offline: " + truncateRunes(m.snap.statusErr, max(20, innerW-18))
+		msg := "service offline (local usage & cached quotas)"
+		if innerW < 42 {
+			msg = "daemon offline"
 		}
 		return []string{" " + pal.dim + msg + pal.reset}
 	}
@@ -901,6 +1077,20 @@ func (m *tuiModel) buildHostSummaryLines(innerW int, pal tuiPalette) []string {
 	if totalMem > 0 {
 		memFrac = usedMem / totalMem
 	}
+
+	if innerW < 72 {
+		barW := min(16, max(6, innerW-22))
+		l1 := fmt.Sprintf(" CPU %s %4.1f/%.0fc", tuiMeter(cpuFrac, barW, pal, false), usedCores, totalCores)
+		if load, ok := st["load"].([]any); ok && len(load) >= 1 && innerW >= 42 {
+			l1 += fmt.Sprintf(" %sld %.1f%s", pal.dim, fv(load[0]), pal.reset)
+		}
+		l2 := fmt.Sprintf(" MEM %s %4s/%4s", tuiMeter(memFrac, barW, pal, false), human(usedMem), human(totalMem))
+		if avail := fv(st["available"]); avail > 0 && innerW >= 40 {
+			l2 += fmt.Sprintf(" %sav %s%s", pal.dim, human(avail), pal.reset)
+		}
+		return []string{l1, l2}
+	}
+
 	barW := min(22, max(10, (innerW-64)/2))
 	extra := ""
 	if avail := fv(st["available"]); avail > 0 {
@@ -930,31 +1120,39 @@ func (m *tuiModel) buildHostSummaryLines(innerW int, pal tuiPalette) []string {
 
 func (m *tuiModel) buildCompactQuotaLines(innerW, maxRows int, pal tuiPalette) []string {
 	if len(m.snap.quotas) == 0 {
-		return []string{" " + pal.dim + "No cached quotas yet. Press R to probe live accounts." + pal.reset}
+		msg := "No cached quotas yet. Press R to probe."
+		if innerW < 38 {
+			msg = "No quotas (press R)"
+		}
+		return []string{" " + pal.dim + msg + pal.reset}
 	}
-	barW := min(18, max(8, innerW-38))
+	compact := innerW < 48
+	barW := min(18, max(6, innerW-38))
+	if compact {
+		barW = min(10, max(5, innerW-22))
+	}
 	var rows []string
 	for _, q := range m.snap.quotas {
 		if len(rows) >= maxRows {
 			break
 		}
 		label := q.Provider
-		if q.Account != "" && q.Account != "default" {
-			label += "/" + q.Account
+		if !compact && q.Name != "" && q.Name != q.Provider {
+			label = q.Name
+		}
+		nameW := 12
+		if compact {
+			nameW = 7
 		}
 		if q.Error != "" && len(q.Windows) == 0 {
-			rows = append(rows, fmt.Sprintf(" %-12s %s%s%s", truncateRunes(label, 12), pal.red, truncateRunes(q.Error, max(10, innerW-15)), pal.reset))
+			rows = append(rows, fmt.Sprintf(" %-*s %s%s%s", nameW, truncateRunes(label, nameW), pal.red, truncateRunes(q.Error, max(8, innerW-nameW-3)), pal.reset))
 			continue
 		}
 		if len(q.Windows) == 0 {
-			plan := q.Plan
-			if plan == "" {
-				plan = q.Source
-			}
-			rows = append(rows, fmt.Sprintf(" %-12s %s%s%s", truncateRunes(label, 12), pal.dim, truncateRunes(plan, max(10, innerW-15)), pal.reset))
+			plan := firstNonEmpty(q.Plan, q.Source)
+			rows = append(rows, fmt.Sprintf(" %-*s %s%s%s", nameW, truncateRunes(label, nameW), pal.dim, truncateRunes(plan, max(8, innerW-nameW-3)), pal.reset))
 			continue
 		}
-		// Pick the most constrained (lowest remaining) window for compact view.
 		best := q.Windows[0]
 		for _, w := range q.Windows[1:] {
 			if !w.Unlimited && (best.Unlimited || w.Remaining < best.Remaining) {
@@ -962,17 +1160,30 @@ func (m *tuiModel) buildCompactQuotaLines(innerW, maxRows int, pal tuiPalette) [
 			}
 		}
 		if best.Unlimited {
-			rows = append(rows, fmt.Sprintf(" %-12s %s%-*s%s  unlim  %s",
-				truncateRunes(label, 12), pal.green, barW, strings.Repeat("█", barW), pal.reset,
-				pal.dim+truncateRunes(best.Name, 14)+pal.reset))
-		} else {
-			reset := ""
-			if best.ResetsAt > 0 {
-				reset = " " + pal.dim + tuiCountdown(best.ResetsAt, m.snap.now) + pal.reset
+			if compact {
+				rows = append(rows, fmt.Sprintf(" %-*s %s unlim", nameW, truncateRunes(label, nameW),
+					pal.green+strings.Repeat("█", barW)+pal.reset))
+			} else {
+				rows = append(rows, fmt.Sprintf(" %-*s %s  unlim  %s", nameW, truncateRunes(label, nameW),
+					pal.green+strings.Repeat("█", barW)+pal.reset, pal.dim+truncateRunes(best.Name, 14)+pal.reset))
 			}
-			rows = append(rows, fmt.Sprintf(" %-12s %s %5.1f%% %s%s",
-				truncateRunes(label, 12), tuiMeter(best.Remaining/100.0, barW, pal, true),
-				best.Remaining, pal.dim+truncateRunes(best.Name, 10)+pal.reset, reset))
+		} else {
+			if compact {
+				reset := ""
+				if best.ResetsAt > 0 && innerW >= 34 {
+					reset = " " + pal.dim + tuiShortCountdown(best.ResetsAt, m.snap.now) + pal.reset
+				}
+				rows = append(rows, fmt.Sprintf(" %-*s %s %3.0f%%%s", nameW, truncateRunes(label, nameW),
+					tuiMeter(best.Remaining/100.0, barW, pal, true), best.Remaining, reset))
+			} else {
+				reset := ""
+				if best.ResetsAt > 0 {
+					reset = " " + pal.dim + tuiCountdown(best.ResetsAt, m.snap.now) + pal.reset
+				}
+				rows = append(rows, fmt.Sprintf(" %-*s %s %5.1f%% %s%s",
+					nameW, truncateRunes(label, nameW), tuiMeter(best.Remaining/100.0, barW, pal, true),
+					best.Remaining, pal.dim+truncateRunes(best.Name, 10)+pal.reset, reset))
+			}
 		}
 	}
 	return rows
@@ -981,33 +1192,51 @@ func (m *tuiModel) buildCompactQuotaLines(innerW, maxRows int, pal tuiPalette) [
 func (m *tuiModel) buildCompactUsageLines(innerW, maxRows int, pal tuiPalette) []string {
 	rep := m.snap.usage
 	if len(rep.Rows) == 0 {
-		return []string{" " + pal.dim + "No agent token usage in " + m.sinceLabel() + "." + pal.reset}
+		return []string{" " + pal.dim + "No token usage in " + m.sinceLabel() + "." + pal.reset}
 	}
 	totTok := max(int64(1), rep.Totals.Total)
+	compact := innerW < 48
 	barW := min(16, max(6, innerW-42))
 	var rows []string
 	limit := min(len(rep.Rows), max(1, maxRows-1))
 	for _, r := range rep.Rows[:limit] {
-		frac := float64(r.Total) / float64(totTok)
-		rows = append(rows, fmt.Sprintf(" %-10s %s %8s %6dt %9s",
-			truncateRunes(r.Key, 10), tuiMeter(frac, barW, pal, false),
-			humanTokens(r.Total), r.Turns, humanCost(r.Cost, r.Unpriced)))
+		if compact {
+			rows = append(rows, fmt.Sprintf(" %-8s %8s %9s",
+				truncateRunes(r.Key, 8), humanTokens(r.Total), humanCost(r.Cost, r.Unpriced)))
+		} else {
+			frac := float64(r.Total) / float64(totTok)
+			rows = append(rows, fmt.Sprintf(" %-10s %s %8s %6dt %9s",
+				truncateRunes(r.Key, 10), tuiMeter(frac, barW, pal, false),
+				humanTokens(r.Total), r.Turns, humanCost(r.Cost, r.Unpriced)))
+		}
 	}
 	t := rep.Totals
-	rows = append(rows, fmt.Sprintf(" %s%-10s %*s %8s %6dt %9s%s",
-		pal.bold, "TOTAL", barW, "", humanTokens(t.Total), t.Turns, humanCost(t.Cost, t.Unpriced), pal.reset))
+	if compact {
+		rows = append(rows, fmt.Sprintf(" %s%-8s %8s %9s%s",
+			pal.bold, "TOTAL", humanTokens(t.Total), humanCost(t.Cost, t.Unpriced), pal.reset))
+	} else {
+		rows = append(rows, fmt.Sprintf(" %s%-10s %*s %8s %6dt %9s%s",
+			pal.bold, "TOTAL", barW, "", humanTokens(t.Total), t.Turns, humanCost(t.Cost, t.Unpriced), pal.reset))
+	}
 	return rows
 }
 
 func (m *tuiModel) buildActiveActivityLines(innerW, maxRows int, pal tuiPalette) []string {
+	compact := innerW < 58
 	var rows []string
 	for _, l := range tuiMapSlice(m.snap.status, "leases") {
 		if len(rows) >= maxRows {
 			break
 		}
-		rows = append(rows, fmt.Sprintf(" %sLEASE%s %-7s %-14s %4.1fc %5s  %s",
-			pal.green, pal.reset, str(l["id"]), truncateRunes(str(l["agent"]), 14),
-			fv(l["cores"]), human(fv(l["mem"])), truncateRunes(str(l["label"]), max(10, innerW-42))))
+		if compact {
+			rows = append(rows, fmt.Sprintf(" %sL%s %-5s %.0fc %4s %s",
+				pal.green, pal.reset, str(l["id"]), fv(l["cores"]), human(fv(l["mem"])),
+				truncateRunes(str(l["label"]), max(6, innerW-20))))
+		} else {
+			rows = append(rows, fmt.Sprintf(" %sLEASE%s %-7s %-14s %4.1fc %5s  %s",
+				pal.green, pal.reset, str(l["id"]), truncateRunes(str(l["agent"]), 14),
+				fv(l["cores"]), human(fv(l["mem"])), truncateRunes(str(l["label"]), max(10, innerW-42))))
+		}
 	}
 	for _, s := range m.snap.usage.Live {
 		if len(rows) >= maxRows {
@@ -1019,13 +1248,25 @@ func (m *tuiModel) buildActiveActivityLines(innerW, maxRows int, pal tuiPalette)
 		} else if s.State == "active" {
 			stColor = pal.yellow
 		}
-		rows = append(rows, fmt.Sprintf(" %s%-7s%s %-8s %-16s %-20s %8s %8s",
-			stColor, strings.ToUpper(s.State), pal.reset, s.Kind,
-			truncateRunes(s.Repo, 16), truncateRunes(s.Model, 20),
-			humanTokens(s.Usage.Total()), humanCost(s.Usage.Cost, false)))
+		if compact {
+			st := "REC"
+			if s.State == "working" {
+				st = "WRK"
+			} else if s.State == "active" {
+				st = "ACT"
+			}
+			rows = append(rows, fmt.Sprintf(" %s%-3s%s %-7s %7s %8s",
+				stColor, st, pal.reset, truncateRunes(s.Kind, 7),
+				humanTokens(s.Usage.Total()), humanCost(s.Usage.Cost, false)))
+		} else {
+			rows = append(rows, fmt.Sprintf(" %s%-7s%s %-8s %-16s %-20s %8s %8s",
+				stColor, strings.ToUpper(s.State), pal.reset, s.Kind,
+				truncateRunes(s.Repo, 16), truncateRunes(s.Model, 20),
+				humanTokens(s.Usage.Total()), humanCost(s.Usage.Cost, false)))
+		}
 	}
 	if len(rows) == 0 {
-		rows = append(rows, " "+pal.dim+"No active leases or coding-agent sessions in the last hour."+pal.reset)
+		rows = append(rows, " "+pal.dim+"No active leases or recent sessions."+pal.reset)
 	}
 	return rows
 }
@@ -1034,6 +1275,7 @@ func (m *tuiModel) buildActiveActivityLines(innerW, maxRows int, pal tuiPalette)
 
 func (m *tuiModel) renderUsage(width, height int, pal tuiPalette) []string {
 	innerW := width - 4
+	compact := width < 76
 	by := m.usageBy()
 
 	if by == "pr" {
@@ -1041,57 +1283,120 @@ func (m *tuiModel) renderUsage(width, height int, pal tuiPalette) []string {
 	}
 
 	rep := m.snap.usage
-	title := fmt.Sprintf("Token Usage by %s (%s)", strings.ToUpper(by), m.sinceLabel())
-	right := fmt.Sprintf("%s tok │ %d turns │ %s", humanTokens(rep.Totals.Total), rep.Totals.Turns, humanCost(rep.Totals.Cost, rep.Totals.Unpriced))
-
-	bodyH := height - 2
-	if m.showBedside {
-		bodyH = max(5, height-10)
+	title := fmt.Sprintf("Usage by %s (%s)", strings.ToUpper(by), m.sinceLabel())
+	if fa := m.filterAgent(); fa != "" {
+		title += " [" + fa + "]"
 	}
+	right := fmt.Sprintf("%s │ %s", humanTokens(rep.Totals.Total), humanCost(rep.Totals.Cost, rep.Totals.Unpriced))
+	if !compact {
+		right = fmt.Sprintf("%s tok │ %d turns │ %s", humanTokens(rep.Totals.Total), rep.Totals.Turns, humanCost(rep.Totals.Cost, rep.Totals.Unpriced))
+	}
+
+	extraH := 0
+	if m.showBedside && height >= 14 {
+		extraH += min(8, height/3)
+	}
+	if m.detailOpen[tuiTabUsage] && len(rep.Rows) > 0 && height-extraH >= 12 {
+		extraH += 6
+	}
+	bodyH := max(4, height-extraH-2)
+
 	var body []string
 	if len(rep.Rows) == 0 {
 		body = append(body, " "+pal.dim+"No token usage found in this window."+pal.reset)
 	} else {
-		barW := 0
-		if innerW >= 100 {
-			barW = min(18, innerW-88)
-		}
-		hdr := fmt.Sprintf(" %-26s %8s %8s %9s %9s %9s %7s %9s",
-			strings.ToUpper(by), "INPUT", "OUTPUT", "CACHE_R", "CACHE_W", "TOTAL", "TURNS", "EST_COST")
-		if barW > 0 {
-			hdr += "  SHARE"
-		}
-		body = append(body, pal.bold+hdr+pal.reset)
-
 		visRows := max(1, bodyH-2) // header + totals line
 		m.clampScroll(tuiTabUsage, len(rep.Rows), visRows)
 		start := m.scroll[tuiTabUsage]
 		end := min(len(rep.Rows), start+visRows)
 		totTok := max(int64(1), rep.Totals.Total)
-		for i := start; i < end; i++ {
-			r := rep.Rows[i]
-			line := fmt.Sprintf(" %-26s %8s %8s %9s %9s %9s %7d %9s",
-				truncateRunes(r.Key, 26),
-				humanTokens(r.Input), humanTokens(r.Output),
-				humanTokens(r.CacheRead), humanTokens(r.CacheWrite),
-				humanTokens(r.Total), r.Turns, humanCost(r.Cost, r.Unpriced))
+
+		if compact {
+			keyW := max(8, innerW-20)
+			if innerW >= 50 {
+				keyW = max(10, innerW-27)
+				body = append(body, pal.bold+fmt.Sprintf(" %-*s %8s %6s %9s", keyW, strings.ToUpper(by), "TOTAL", "TURNS", "COST")+pal.reset)
+			} else {
+				body = append(body, pal.bold+fmt.Sprintf(" %-*s %8s %9s", keyW, strings.ToUpper(by), "TOTAL", "COST")+pal.reset)
+			}
+			for i := start; i < end; i++ {
+				r := rep.Rows[i]
+				var line string
+				if innerW >= 50 {
+					line = fmt.Sprintf(" %-*s %8s %6d %9s", keyW, truncateRunes(r.Key, keyW), humanTokens(r.Total), r.Turns, humanCost(r.Cost, r.Unpriced))
+				} else {
+					line = fmt.Sprintf(" %-*s %8s %9s", keyW, truncateRunes(r.Key, keyW), humanTokens(r.Total), humanCost(r.Cost, r.Unpriced))
+				}
+				line = tuiSelectRow(line, i == m.cursor[tuiTabUsage], pal)
+				body = append(body, line)
+			}
+			t := rep.Totals
+			if innerW >= 50 {
+				body = append(body, fmt.Sprintf(" %s%-*s %8s %6d %9s%s", pal.bold, keyW, "TOTAL", humanTokens(t.Total), t.Turns, humanCost(t.Cost, t.Unpriced), pal.reset))
+			} else {
+				body = append(body, fmt.Sprintf(" %s%-*s %8s %9s%s", pal.bold, keyW, "TOTAL", humanTokens(t.Total), humanCost(t.Cost, t.Unpriced), pal.reset))
+			}
+		} else {
+			barW := 0
+			if innerW >= 100 {
+				barW = min(18, innerW-88)
+			}
+			hdr := fmt.Sprintf(" %-26s %8s %8s %9s %9s %9s %7s %9s",
+				strings.ToUpper(by), "INPUT", "OUTPUT", "CACHE_R", "CACHE_W", "TOTAL", "TURNS", "EST_COST")
 			if barW > 0 {
-				line += "  " + tuiMeter(float64(r.Total)/float64(totTok), barW, pal, false)
+				hdr += "  SHARE"
 			}
-			if i == m.cursor[tuiTabUsage] {
-				line = pal.sel + tuiFit(stripANSI(line), innerW) + pal.reset
+			body = append(body, pal.bold+hdr+pal.reset)
+			for i := start; i < end; i++ {
+				r := rep.Rows[i]
+				line := fmt.Sprintf(" %-26s %8s %8s %9s %9s %9s %7d %9s",
+					truncateRunes(r.Key, 26),
+					humanTokens(r.Input), humanTokens(r.Output),
+					humanTokens(r.CacheRead), humanTokens(r.CacheWrite),
+					humanTokens(r.Total), r.Turns, humanCost(r.Cost, r.Unpriced))
+				if barW > 0 {
+					line += "  " + tuiMeter(float64(r.Total)/float64(totTok), barW, pal, false)
+				}
+				line = tuiSelectRow(line, i == m.cursor[tuiTabUsage], pal)
+				body = append(body, line)
 			}
-			body = append(body, line)
+			t := rep.Totals
+			body = append(body, fmt.Sprintf(" %s%-26s %8s %8s %9s %9s %9s %7d %9s%s",
+				pal.bold, "TOTAL",
+				humanTokens(t.Input), humanTokens(t.Output),
+				humanTokens(t.CacheRead), humanTokens(t.CacheWrite),
+				humanTokens(t.Total), t.Turns, humanCost(t.Cost, t.Unpriced), pal.reset))
 		}
-		t := rep.Totals
-		body = append(body, fmt.Sprintf(" %s%-26s %8s %8s %9s %9s %9s %7d %9s%s",
-			pal.bold, "TOTAL",
-			humanTokens(t.Input), humanTokens(t.Output),
-			humanTokens(t.CacheRead), humanTokens(t.CacheWrite),
-			humanTokens(t.Total), t.Turns, humanCost(t.Cost, t.Unpriced), pal.reset))
 	}
 
 	out := tuiBox(title, right, body, width, pal)
+
+	if m.detailOpen[tuiTabUsage] && len(rep.Rows) > 0 && height-len(out) >= 4 {
+		idx := min(m.cursor[tuiTabUsage], len(rep.Rows)-1)
+		r := rep.Rows[idx]
+		share := 100.0 * float64(r.Total) / float64(max(int64(1), rep.Totals.Total))
+		cacheDenom := r.Input + r.CacheRead + r.CacheWrite
+		cacheHit := 0.0
+		if cacheDenom > 0 {
+			cacheHit = 100.0 * float64(r.CacheRead) / float64(cacheDenom)
+		}
+		perM := "-"
+		if r.Cost != nil && r.Total > 0 {
+			perM = fmt.Sprintf("$%.2f/MTok", *r.Cost/(float64(r.Total)/1e6))
+		}
+		dLines := []string{
+			fmt.Sprintf(" %sKey:%s %s  (%s%.1f%% of window%s)", pal.bold, pal.reset, r.Key, pal.dim, share, pal.reset),
+			fmt.Sprintf(" In: %s  Out: %s  CacheR: %s  CacheW: %s",
+				humanTokens(r.Input), humanTokens(r.Output), humanTokens(r.CacheRead), humanTokens(r.CacheWrite)),
+			fmt.Sprintf(" Turns: %d  CacheHit: %.1f%%  Cost: %s (%s)",
+				r.Turns, cacheHit, humanCost(r.Cost, r.Unpriced), perM),
+		}
+		if r.Unpriced {
+			dLines = append(dLines, " "+pal.yellow+"Unpriced model: add rates in ~/.config/agent-coord/prices.toml"+pal.reset)
+		}
+		out = append(out, tuiBox("Usage Details", "Esc: close", dLines, width, pal)...)
+	}
+
 	if m.showBedside && height-len(out) >= 4 {
 		var bLines []string
 		bRight := ""
@@ -1101,21 +1406,33 @@ func (m *tuiModel) renderUsage(width, height int, pal tuiPalette) []string {
 			bLines = append(bLines, " "+pal.dim+"No bedside data loaded."+pal.reset)
 		} else {
 			if m.snap.bedsideDS != nil {
-				bRight = fmt.Sprintf("%d buckets (%s)", m.snap.bedsideDS.BucketCount, strings.Join(m.snap.bedsideDS.FilesRead, ","))
+				bRight = fmt.Sprintf("%d buckets", m.snap.bedsideDS.BucketCount)
 			}
-			bLines = append(bLines, fmt.Sprintf(" %s%-12s %11s %11s %8s %10s %10s%s",
-				pal.bold, "AGENT", "AGENT_COORD", "BEDSIDE", "DELTA%", "AC_COST", "BS_COST", pal.reset))
-			for _, r := range m.snap.bedsideRows {
-				delta := "-"
-				if r.DeltaPct != nil {
-					delta = fmt.Sprintf("%+.1f%%", *r.DeltaPct)
+			if compact {
+				bLines = append(bLines, fmt.Sprintf(" %s%-8s %8s %8s %7s%s", pal.bold, "AGENT", "AC", "BEDSIDE", "DELTA", pal.reset))
+				for _, r := range m.snap.bedsideRows {
+					delta := "-"
+					if r.DeltaPct != nil {
+						delta = fmt.Sprintf("%+.1f%%", *r.DeltaPct)
+					}
+					bLines = append(bLines, fmt.Sprintf(" %-8s %8s %8s %7s",
+						truncateRunes(r.Agent, 8), humanTokens(r.CoordTotal), humanTokens(r.BedsideTotal), delta))
 				}
-				bLines = append(bLines, fmt.Sprintf(" %-12s %11s %11s %8s %10s %10s",
-					r.Agent, humanTokens(r.CoordTotal), humanTokens(r.BedsideTotal), delta,
-					humanCost(r.CoordCost, false), humanCost(r.BedsideCost, false)))
+			} else {
+				bLines = append(bLines, fmt.Sprintf(" %s%-12s %11s %11s %8s %10s %10s%s",
+					pal.bold, "AGENT", "AGENT_COORD", "BEDSIDE", "DELTA%", "AC_COST", "BS_COST", pal.reset))
+				for _, r := range m.snap.bedsideRows {
+					delta := "-"
+					if r.DeltaPct != nil {
+						delta = fmt.Sprintf("%+.1f%%", *r.DeltaPct)
+					}
+					bLines = append(bLines, fmt.Sprintf(" %-12s %11s %11s %8s %10s %10s",
+						r.Agent, humanTokens(r.CoordTotal), humanTokens(r.BedsideTotal), delta,
+						humanCost(r.CoordCost, false), humanCost(r.BedsideCost, false)))
+				}
 			}
 		}
-		out = append(out, tuiBox("Bedside Parity Comparison ("+m.sinceLabel()+")", bRight, bLines, width, pal)...)
+		out = append(out, tuiBox("Bedside Parity ("+m.sinceLabel()+")", bRight, bLines, width, pal)...)
 	}
 	return out
 }
@@ -1123,35 +1440,61 @@ func (m *tuiModel) renderUsage(width, height int, pal tuiPalette) []string {
 func (m *tuiModel) renderUsageByPR(width, height int, pal tuiPalette) []string {
 	prs := m.snap.linked.PRs
 	innerW := width - 4
+	compact := width < 80
+	detailH := 0
+	if m.detailOpen[tuiTabUsage] && len(prs) > 0 && height >= 14 {
+		detailH = 6
+	}
+	listH := height - detailH
+
 	var body []string
 	if len(prs) == 0 {
-		body = append(body, " "+pal.dim+"No linked PRs found in "+m.sinceLabel()+" (checks session branches, agent-coord jobs, and pr-coord state)."+pal.reset)
+		body = append(body, " "+pal.dim+"No linked PRs in "+m.sinceLabel()+"."+pal.reset)
 	} else {
-		body = append(body, fmt.Sprintf(" %s%-22s %-10s %4s %4s %9s %9s %5s %6s %5s  %s%s",
-			pal.bold, "PR", "STAGE", "SES", "SUB", "TOKENS", "EST_COST", "JOBS", "CORE_H", "CERTS", "TITLE", pal.reset))
-		visRows := max(1, height-4)
+		visRows := max(1, listH-3)
 		m.clampScroll(tuiTabUsage, len(prs), visRows)
 		start := m.scroll[tuiTabUsage]
 		end := min(len(prs), start+visRows)
-		for i := start; i < end; i++ {
-			p := prs[i]
-			stage := p.Stage
-			if stage == "" {
-				stage = "-"
+		if compact {
+			prW := max(10, innerW-20)
+			body = append(body, fmt.Sprintf(" %s%-*s %8s %9s%s", pal.bold, prW, "PR", "TOKENS", "COST", pal.reset))
+			for i := start; i < end; i++ {
+				p := prs[i]
+				line := fmt.Sprintf(" %-*s %8s %9s", prW, truncateRunes(p.Key, prW),
+					humanTokens(p.Usage.Total()), humanCost(p.Usage.Cost, false))
+				line = tuiSelectRow(line, i == m.cursor[tuiTabUsage], pal)
+				body = append(body, line)
 			}
-			line := fmt.Sprintf(" %-22s %-10s %4d %4d %9s %9s %5d %6.2f %5d  %s",
-				truncateRunes(p.Key, 22), truncateRunes(stage, 10),
-				p.SessionCount, p.SubagentCount,
-				humanTokens(p.Usage.Total()), humanCost(p.Usage.Cost, false),
-				p.CoordJobCount, p.CoordCoreSec/3600, p.PRCoordCerts,
-				truncateRunes(p.Title, max(12, innerW-84)))
-			if i == m.cursor[tuiTabUsage] {
-				line = pal.sel + tuiFit(line, innerW) + pal.reset
+		} else {
+			body = append(body, fmt.Sprintf(" %s%-22s %-10s %4s %4s %9s %9s %5s %6s %5s  %s%s",
+				pal.bold, "PR", "STAGE", "SES", "SUB", "TOKENS", "EST_COST", "JOBS", "CORE_H", "CERTS", "TITLE", pal.reset))
+			for i := start; i < end; i++ {
+				p := prs[i]
+				stage := firstNonEmpty(p.Stage, "-")
+				line := fmt.Sprintf(" %-22s %-10s %4d %4d %9s %9s %5d %6.2f %5d  %s",
+					truncateRunes(p.Key, 22), truncateRunes(stage, 10),
+					p.SessionCount, p.SubagentCount,
+					humanTokens(p.Usage.Total()), humanCost(p.Usage.Cost, false),
+					p.CoordJobCount, p.CoordCoreSec/3600, p.PRCoordCerts,
+					truncateRunes(p.Title, max(10, innerW-84)))
+				line = tuiSelectRow(line, i == m.cursor[tuiTabUsage], pal)
+				body = append(body, line)
 			}
-			body = append(body, line)
 		}
 	}
-	return tuiBox("Usage & Compute Attributed by PR ("+m.sinceLabel()+")", fmt.Sprintf("%d PRs", len(prs)), body, width, pal)
+	out := tuiBox("Usage by PR ("+m.sinceLabel()+")", fmt.Sprintf("%d PRs", len(prs)), body, width, pal)
+	if detailH > 0 && len(prs) > 0 {
+		p := prs[min(m.cursor[tuiTabUsage], len(prs)-1)]
+		dLines := []string{
+			fmt.Sprintf(" %sPR:%s %s  %sStage:%s %s", pal.bold, pal.reset, p.Key, pal.bold, pal.reset, firstNonEmpty(p.Stage, "-")),
+			fmt.Sprintf(" %sTitle:%s %s", pal.bold, pal.reset, firstNonEmpty(p.Title, "-")),
+			fmt.Sprintf(" Sessions: %d (+%d sub)  Tokens: %s (%s)  Jobs: %d (%.2f core-h)  Certs: %d",
+				p.SessionCount, p.SubagentCount, humanTokens(p.Usage.Total()), humanCost(p.Usage.Cost, false),
+				p.CoordJobCount, p.CoordCoreSec/3600, p.PRCoordCerts),
+		}
+		out = append(out, tuiBox("PR Details", "Esc: close", dLines, width, pal)...)
+	}
+	return out
 }
 
 // ---------------------------------------------------------------- Sessions tab
@@ -1159,9 +1502,10 @@ func (m *tuiModel) renderUsageByPR(width, height int, pal tuiPalette) []string {
 func (m *tuiModel) renderSessions(width, height int, pal tuiPalette) []string {
 	sessions := m.snap.linked.Sessions
 	innerW := width - 4
+	compact := width < 84
 	detailH := 0
-	if m.sessionDetail && len(sessions) > 0 && height >= 16 {
-		detailH = min(11, height/2)
+	if m.detailOpen[tuiTabSessions] && len(sessions) > 0 && height >= 14 {
+		detailH = min(10, height/2)
 	}
 	listBoxH := height - detailH
 
@@ -1169,42 +1513,61 @@ func (m *tuiModel) renderSessions(width, height int, pal tuiPalette) []string {
 	if len(sessions) == 0 {
 		body = append(body, " "+pal.dim+"No linked sessions in "+m.sinceLabel()+"."+pal.reset)
 	} else {
-		body = append(body, fmt.Sprintf(" %s%-8s %-18s %-20s %4s %9s %9s %5s %7s  %s%s",
-			pal.bold, "AGENT", "REPO", "MODEL", "SUBS", "TOTAL", "EST_COST", "JOBS", "CORE_H", "PRS / SESSION", pal.reset))
 		visRows := max(1, listBoxH-3)
 		m.clampScroll(tuiTabSessions, len(sessions), visRows)
 		start := m.scroll[tuiTabSessions]
 		end := min(len(sessions), start+visRows)
-		for i := start; i < end; i++ {
-			s := sessions[i]
-			extra := s.Session
-			if len(extra) > 12 {
-				extra = extra[:12]
-			}
-			if len(s.LinkedPRs) > 0 {
-				extra = strings.Join(s.LinkedPRs, ",") + " (" + extra + ")"
-			}
-			jobsStr := "-"
-			coreStr := "-"
-			if s.CoordJobCount > 0 {
-				jobsStr = strconv.Itoa(s.CoordJobCount)
-				coreStr = fmt.Sprintf("%.2f", s.CoordCoreSec/3600)
-				if s.CoordOOMs > 0 {
-					jobsStr += fmt.Sprintf("(%do)", s.CoordOOMs)
+
+		if compact {
+			repoW := max(8, innerW-26)
+			body = append(body, fmt.Sprintf(" %s%-6s %-*s %8s %8s%s", pal.bold, "AGT", repoW, "REPO", "TOTAL", "COST", pal.reset))
+			for i := start; i < end; i++ {
+				s := sessions[i]
+				repo := s.Repo
+				if s.SubagentCount > 0 {
+					repo += fmt.Sprintf("+%d", s.SubagentCount)
 				}
+				line := fmt.Sprintf(" %-6s %-*s %8s %8s",
+					truncateRunes(s.Kind, 6), repoW, truncateRunes(repo, repoW),
+					humanTokens(s.TotalUsage.Total()), humanCost(s.TotalUsage.Cost, false))
+				line = tuiSelectRow(line, i == m.cursor[tuiTabSessions], pal)
+				body = append(body, line)
 			}
-			line := fmt.Sprintf(" %-8s %-18s %-20s %4d %9s %9s %5s %7s  %s",
-				s.Kind, truncateRunes(s.Repo, 18), truncateRunes(s.Model, 20),
-				s.SubagentCount, humanTokens(s.TotalUsage.Total()), humanCost(s.TotalUsage.Cost, false),
-				jobsStr, coreStr, truncateRunes(extra, max(12, innerW-88)))
-			if i == m.cursor[tuiTabSessions] {
-				line = pal.sel + tuiFit(line, innerW) + pal.reset
+		} else {
+			body = append(body, fmt.Sprintf(" %s%-8s %-18s %-20s %4s %9s %9s %5s %7s  %s%s",
+				pal.bold, "AGENT", "REPO", "MODEL", "SUBS", "TOTAL", "EST_COST", "JOBS", "CORE_H", "PRS / SESSION", pal.reset))
+			for i := start; i < end; i++ {
+				s := sessions[i]
+				extra := s.Session
+				if len(extra) > 12 {
+					extra = extra[:12]
+				}
+				if len(s.LinkedPRs) > 0 {
+					extra = strings.Join(s.LinkedPRs, ",") + " (" + extra + ")"
+				}
+				jobsStr := "-"
+				coreStr := "-"
+				if s.CoordJobCount > 0 {
+					jobsStr = strconv.Itoa(s.CoordJobCount)
+					coreStr = fmt.Sprintf("%.2f", s.CoordCoreSec/3600)
+					if s.CoordOOMs > 0 {
+						jobsStr += fmt.Sprintf("(%do)", s.CoordOOMs)
+					}
+				}
+				line := fmt.Sprintf(" %-8s %-18s %-20s %4d %9s %9s %5s %7s  %s",
+					s.Kind, truncateRunes(s.Repo, 18), truncateRunes(s.Model, 20),
+					s.SubagentCount, humanTokens(s.TotalUsage.Total()), humanCost(s.TotalUsage.Cost, false),
+					jobsStr, coreStr, truncateRunes(extra, max(12, innerW-88)))
+				line = tuiSelectRow(line, i == m.cursor[tuiTabSessions], pal)
+				body = append(body, line)
 			}
-			body = append(body, line)
 		}
 	}
-	out := tuiBox("Linked Sessions, Subagents, Jobs & PRs ("+m.sinceLabel()+")",
-		fmt.Sprintf("%d sessions │ Enter: details", len(sessions)), body, width, pal)
+	title := "Linked Sessions (" + m.sinceLabel() + ")"
+	if !compact {
+		title = "Linked Sessions, Subagents, Jobs & PRs (" + m.sinceLabel() + ")"
+	}
+	out := tuiBox(title, fmt.Sprintf("%d sessions", len(sessions)), body, width, pal)
 
 	if detailH > 0 && len(sessions) > 0 {
 		idx := min(m.cursor[tuiTabSessions], len(sessions)-1)
@@ -1214,36 +1577,44 @@ func (m *tuiModel) renderSessions(width, height int, pal tuiPalette) []string {
 		if s.FirstTS > 0 {
 			span = fmt.Sprintf("%s -> %s", time.Unix(s.FirstTS, 0).Format("01-02 15:04"), time.Unix(s.LastTS, 0).Format("15:04"))
 		}
-		dLines = append(dLines, fmt.Sprintf(" %sSession:%s %s  %sBranch:%s %s  %sSpan:%s %s",
-			pal.bold, pal.reset, s.Session, pal.bold, pal.reset, firstNonEmpty(s.Branch, "-"), pal.bold, pal.reset, firstNonEmpty(span, "-")))
-		dLines = append(dLines, fmt.Sprintf(" %sOwn:%s %s (%s)   %sSubagents (%d):%s %s (%s)   %sTotal:%s %s (%s)",
-			pal.bold, pal.reset, humanTokens(s.OwnUsage.Total()), humanCost(s.OwnUsage.Cost, false),
-			pal.bold, s.SubagentCount, pal.reset, humanTokens(s.SubagentUsage.Total()), humanCost(s.SubagentUsage.Cost, false),
-			pal.bold, pal.reset, humanTokens(s.TotalUsage.Total()), humanCost(s.TotalUsage.Cost, false)))
+		if compact {
+			dLines = append(dLines, fmt.Sprintf(" %s %s  br:%s", s.Kind, truncateRunes(s.Model, max(10, innerW-18)), firstNonEmpty(s.Branch, "-")))
+			dLines = append(dLines, fmt.Sprintf(" Own:%s  Sub(%d):%s  Tot:%s",
+				humanTokens(s.OwnUsage.Total()), s.SubagentCount, humanTokens(s.SubagentUsage.Total()), humanTokens(s.TotalUsage.Total())))
+			dLines = append(dLines, fmt.Sprintf(" Cost:%s  Jobs:%d (%.1fh)  %s",
+				humanCost(s.TotalUsage.Cost, false), s.CoordJobCount, s.CoordCoreSec/3600, span))
+		} else {
+			dLines = append(dLines, fmt.Sprintf(" %sSession:%s %s  %sBranch:%s %s  %sSpan:%s %s",
+				pal.bold, pal.reset, s.Session, pal.bold, pal.reset, firstNonEmpty(s.Branch, "-"), pal.bold, pal.reset, firstNonEmpty(span, "-")))
+			dLines = append(dLines, fmt.Sprintf(" %sOwn:%s %s (%s)   %sSubagents (%d):%s %s (%s)   %sTotal:%s %s (%s)",
+				pal.bold, pal.reset, humanTokens(s.OwnUsage.Total()), humanCost(s.OwnUsage.Cost, false),
+				pal.bold, s.SubagentCount, pal.reset, humanTokens(s.SubagentUsage.Total()), humanCost(s.SubagentUsage.Cost, false),
+				pal.bold, pal.reset, humanTokens(s.TotalUsage.Total()), humanCost(s.TotalUsage.Cost, false)))
+		}
 		if len(s.LinkedPRs) > 0 {
-			dLines = append(dLines, " "+pal.bold+"Linked PRs:"+pal.reset+" "+strings.Join(s.LinkedPRs, ", "))
+			dLines = append(dLines, " "+pal.bold+"PRs:"+pal.reset+" "+strings.Join(s.LinkedPRs, ", "))
 		}
 		if len(s.Subagents) > 0 {
 			dLines = append(dLines, " "+pal.bold+"Subagents:"+pal.reset)
 			for i, sub := range s.Subagents {
-				if i >= 3 {
-					dLines = append(dLines, fmt.Sprintf("   %s... +%d more%s", pal.dim, len(s.Subagents)-3, pal.reset))
+				if i >= 2 {
+					dLines = append(dLines, fmt.Sprintf("   %s... +%d more%s", pal.dim, len(s.Subagents)-2, pal.reset))
 					break
 				}
-				dLines = append(dLines, fmt.Sprintf("   └─ %-14s %-22s %8s %8s",
-					truncateRunes(sub.Session, 14), truncateRunes(sub.Model, 22),
+				dLines = append(dLines, fmt.Sprintf("   └─ %-12s %-18s %8s %8s",
+					truncateRunes(sub.Session, 12), truncateRunes(sub.Model, 18),
 					humanTokens(sub.Usage.Total()), humanCost(sub.Usage.Cost, false)))
 			}
 		}
 		if len(s.CoordJobs) > 0 {
 			dLines = append(dLines, " "+pal.bold+"Coord Jobs:"+pal.reset)
 			for i, j := range s.CoordJobs {
-				if i >= 3 {
-					dLines = append(dLines, fmt.Sprintf("   %s... +%d more%s", pal.dim, len(s.CoordJobs)-3, pal.reset))
+				if i >= 2 {
+					dLines = append(dLines, fmt.Sprintf("   %s... +%d more%s", pal.dim, len(s.CoordJobs)-2, pal.reset))
 					break
 				}
 				dLines = append(dLines, fmt.Sprintf("   • %-7s %4.1fc %5s %5.0fs  %s",
-					j.ID, j.Cores, human(float64(j.Mem)), j.RunSec, truncateRunes(j.Label, max(12, innerW-36))))
+					j.ID, j.Cores, human(float64(j.Mem)), j.RunSec, truncateRunes(j.Label, max(10, innerW-36))))
 			}
 		}
 		maxD := max(1, detailH-2)
@@ -1271,27 +1642,18 @@ func tuiCountQuotaRows(quotas []AccountQuota) int {
 
 func (m *tuiModel) renderQuotas(width, height int, pal tuiPalette) []string {
 	innerW := width - 4
-	barW := min(24, max(10, innerW-76))
+	compact := width < 86
 
 	type qRow struct {
-		provider string
-		account  string
-		plan     string
-		window   string
-		remPct   float64
-		unlim    bool
-		hasWin   bool
-		resetsAt int64
-		source   string
-		errText  string
+		acct   AccountQuota
+		win    QuotaWindow
+		hasWin bool
+		winLbl string
 	}
 	var flat []qRow
 	for _, q := range m.snap.quotas {
 		if len(q.Windows) == 0 {
-			flat = append(flat, qRow{
-				provider: q.Provider, account: q.Account, plan: q.Plan,
-				source: q.Source, errText: q.Error,
-			})
+			flat = append(flat, qRow{acct: q})
 			continue
 		}
 		for _, w := range q.Windows {
@@ -1299,72 +1661,157 @@ func (m *tuiModel) renderQuotas(width, height int, pal tuiPalette) []string {
 			if w.Group != "" {
 				winName = w.Group + "/" + w.Name
 			}
-			flat = append(flat, qRow{
-				provider: q.Provider, account: firstNonEmpty(q.Name, q.Account), plan: q.Plan,
-				window: winName, remPct: w.Remaining, unlim: w.Unlimited, hasWin: true,
-				resetsAt: w.ResetsAt, source: q.Source, errText: q.Error,
-			})
+			flat = append(flat, qRow{acct: q, win: w, hasWin: true, winLbl: winName})
 		}
 	}
 
+	detailH := 0
+	if m.detailOpen[tuiTabQuotas] && len(flat) > 0 && height >= 14 {
+		detailH = 7
+	}
+	listH := height - detailH
+
 	var body []string
 	if len(flat) == 0 {
-		body = append(body, " "+pal.dim+"No quota data cached yet. Press R to run a live parallel probe."+pal.reset)
+		body = append(body, " "+pal.dim+"No quota data cached yet. Press R to probe live accounts."+pal.reset)
 	} else {
-		body = append(body, fmt.Sprintf(" %s%-9s %-10s %-11s %-26s %-*s %7s  %-12s %s%s",
-			pal.bold, "PROVIDER", "ACCOUNT", "PLAN", "WINDOW", barW, "REMAINING", "PCT", "RESETS", "SOURCE", pal.reset))
-		visRows := max(1, height-4)
+		visRows := max(1, listH-3)
 		m.clampScroll(tuiTabQuotas, len(flat), visRows)
 		start := m.scroll[tuiTabQuotas]
 		end := min(len(flat), start+visRows)
-		for i := start; i < end; i++ {
-			r := flat[i]
-			plan := firstNonEmpty(r.plan, "-")
-			var line string
-			if !r.hasWin {
-				status := r.source
-				if r.errText != "" {
-					status = pal.red + r.errText + pal.reset
+
+		if compact {
+			barW := min(10, max(5, innerW-28))
+			winW := max(8, innerW-barW-16)
+			body = append(body, fmt.Sprintf(" %s%-7s %-*s %-*s %5s%s", pal.bold, "PROV", winW, "WINDOW", barW, "REM", "PCT", pal.reset))
+			for i := start; i < end; i++ {
+				r := flat[i]
+				var line string
+				if !r.hasWin {
+					status := firstNonEmpty(r.acct.Plan, r.acct.Source)
+					if r.acct.Error != "" {
+						status = pal.red + r.acct.Error + pal.reset
+					}
+					line = fmt.Sprintf(" %-7s %s", truncateRunes(r.acct.Provider, 7), truncateRunes(status, max(8, innerW-10)))
+				} else if r.win.Unlimited {
+					line = fmt.Sprintf(" %-7s %-*s %s unlim", truncateRunes(r.acct.Provider, 7),
+						winW, tuiCompactWindow(r.winLbl, winW), pal.green+strings.Repeat("█", barW)+pal.reset)
+				} else {
+					line = fmt.Sprintf(" %-7s %-*s %s %4.0f%%", truncateRunes(r.acct.Provider, 7),
+						winW, tuiCompactWindow(r.winLbl, winW), tuiMeter(r.win.Remaining/100.0, barW, pal, true), r.win.Remaining)
 				}
-				line = fmt.Sprintf(" %-9s %-10s %-11s %s",
-					r.provider, truncateRunes(r.account, 10), truncateRunes(plan, 11),
-					truncateRunes(status, max(20, innerW-36)))
-			} else if r.unlim {
-				line = fmt.Sprintf(" %-9s %-10s %-11s %-26s %s %7s  %-12s %s",
-					r.provider, truncateRunes(r.account, 10), truncateRunes(plan, 11),
-					truncateRunes(r.window, 26),
-					pal.green+strings.Repeat("█", barW)+pal.reset, "unlim",
-					tuiCountdown(r.resetsAt, m.snap.now), pal.dim+r.source+pal.reset)
-			} else {
-				line = fmt.Sprintf(" %-9s %-10s %-11s %-26s %s %6.1f%%  %-12s %s",
-					r.provider, truncateRunes(r.account, 10), truncateRunes(plan, 11),
-					truncateRunes(r.window, 26),
-					tuiMeter(r.remPct/100.0, barW, pal, true), r.remPct,
-					tuiCountdown(r.resetsAt, m.snap.now), pal.dim+r.source+pal.reset)
+				line = tuiSelectRow(line, i == m.cursor[tuiTabQuotas], pal)
+				body = append(body, line)
 			}
-			if i == m.cursor[tuiTabQuotas] {
-				line = pal.sel + tuiFit(stripANSI(line), innerW) + pal.reset
+		} else {
+			barW := min(24, max(10, innerW-76))
+			body = append(body, fmt.Sprintf(" %s%-9s %-10s %-11s %-26s %-*s %7s  %-12s %s%s",
+				pal.bold, "PROVIDER", "ACCOUNT", "PLAN", "WINDOW", barW, "REMAINING", "PCT", "RESETS", "SOURCE", pal.reset))
+			for i := start; i < end; i++ {
+				r := flat[i]
+				plan := firstNonEmpty(r.acct.Plan, "-")
+				acctName := firstNonEmpty(r.acct.Name, r.acct.Account)
+				var line string
+				if !r.hasWin {
+					status := r.acct.Source
+					if r.acct.Error != "" {
+						status = pal.red + r.acct.Error + pal.reset
+					} else if r.acct.Note != "" {
+						status = pal.dim + r.acct.Note + pal.reset
+					}
+					line = fmt.Sprintf(" %-9s %-10s %-11s %s",
+						r.acct.Provider, truncateRunes(acctName, 10), truncateRunes(plan, 11),
+						truncateRunes(status, max(20, innerW-36)))
+				} else if r.win.Unlimited {
+					line = fmt.Sprintf(" %-9s %-10s %-11s %-26s %s %7s  %-12s %s",
+						r.acct.Provider, truncateRunes(acctName, 10), truncateRunes(plan, 11),
+						truncateRunes(r.winLbl, 26),
+						pal.green+strings.Repeat("█", barW)+pal.reset, "unlim",
+						tuiCountdown(r.win.ResetsAt, m.snap.now), pal.dim+r.acct.Source+pal.reset)
+				} else {
+					line = fmt.Sprintf(" %-9s %-10s %-11s %-26s %s %6.1f%%  %-12s %s",
+						r.acct.Provider, truncateRunes(acctName, 10), truncateRunes(plan, 11),
+						truncateRunes(r.winLbl, 26),
+						tuiMeter(r.win.Remaining/100.0, barW, pal, true), r.win.Remaining,
+						tuiCountdown(r.win.ResetsAt, m.snap.now), pal.dim+r.acct.Source+pal.reset)
+				}
+				line = tuiSelectRow(line, i == m.cursor[tuiTabQuotas], pal)
+				body = append(body, line)
 			}
-			body = append(body, line)
 		}
 	}
-	return tuiBox("AI Account Quotas", m.quotaRightNote()+" │ R: live refresh", body, width, pal)
+	out := tuiBox("AI Account Quotas", m.quotaRightNote(compact), body, width, pal)
+
+	if detailH > 0 && len(flat) > 0 {
+		r := flat[min(m.cursor[tuiTabQuotas], len(flat)-1)]
+		q := r.acct
+		var dLines []string
+		acctLbl := firstNonEmpty(firstNonEmpty(q.Name, q.Account), "default")
+		if compact {
+			dLines = append(dLines, fmt.Sprintf(" %s (%s)  plan:%s  %s", acctLbl, q.Provider, firstNonEmpty(q.Plan, "-"), firstNonEmpty(q.Status, "-")))
+			if r.hasWin {
+				dLines = append(dLines, " "+truncateRunes(r.winLbl, innerW-2))
+				resetStr := tuiCountdown(r.win.ResetsAt, m.snap.now)
+				dLines = append(dLines, fmt.Sprintf(" Rem:%.1f%% Used:%.1f%% (%s)", r.win.Remaining, r.win.Used, resetStr))
+			}
+			if q.Error != "" {
+				dLines = append(dLines, " "+pal.red+q.Error+pal.reset)
+			} else if q.Note != "" {
+				dLines = append(dLines, " "+pal.dim+q.Note+pal.reset)
+			} else {
+				dLines = append(dLines, fmt.Sprintf(" %sSource:%s %s  %s", pal.dim, pal.reset, firstNonEmpty(q.Source, "-"), tuiFormatUnix(q.FetchedAt)))
+			}
+		} else {
+			dLines = append(dLines, fmt.Sprintf(" %sAccount:%s %s (%s)  %sPlan:%s %s  %sStatus:%s %s",
+				pal.bold, pal.reset, acctLbl, q.Provider,
+				pal.bold, pal.reset, firstNonEmpty(q.Plan, "-"),
+				pal.bold, pal.reset, firstNonEmpty(q.Status, "-")))
+			if r.hasWin {
+				resetStr := "-"
+				if r.win.ResetsAt > 0 {
+					resetStr = fmt.Sprintf("%s (%s)", tuiCountdown(r.win.ResetsAt, m.snap.now), time.Unix(r.win.ResetsAt, 0).Format("Jan 02 15:04"))
+				}
+				dLines = append(dLines, fmt.Sprintf(" %sWindow:%s %s  Used: %.1f%%  Rem: %.1f%%  Resets: %s",
+					pal.bold, pal.reset, r.winLbl, r.win.Used, r.win.Remaining, resetStr))
+				if r.win.Detail != "" {
+					dLines = append(dLines, " "+pal.dim+r.win.Detail+pal.reset)
+				}
+			}
+			if q.Note != "" {
+				dLines = append(dLines, " "+pal.dim+"Note: "+q.Note+pal.reset)
+			}
+			if q.Error != "" {
+				dLines = append(dLines, " "+pal.red+"Error: "+q.Error+pal.reset)
+			}
+			dLines = append(dLines, fmt.Sprintf(" %sSource:%s %s  Fetched: %s",
+				pal.bold, pal.reset, firstNonEmpty(q.Source, "-"),
+				tuiFormatUnix(q.FetchedAt)))
+		}
+		maxD := max(1, detailH-2)
+		if len(dLines) > maxD {
+			dLines = dLines[:maxD]
+		}
+		note := "Esc: close │ R: refresh"
+		if compact {
+			note = "Esc:close"
+		}
+		out = append(out, tuiBox("Quota Details", note, dLines, width, pal)...)
+	}
+	return out
 }
 
 // ---------------------------------------------------------------- Leases tab
 
 func (m *tuiModel) renderLeases(width, height int, pal tuiPalette) []string {
 	innerW := width - 4
+	compact := width < 80
 	var out []string
-	out = append(out, tuiBox("Host Capacity", m.hostRightNote(), m.buildHostSummaryLines(innerW, pal), width, pal)...)
+	out = append(out, tuiBox("Host Capacity", m.hostRightNote(compact), m.buildHostSummaryLines(innerW, pal), width, pal)...)
 
 	leases := tuiMapSlice(m.snap.status, "leases")
 	waiting := tuiMapSlice(m.snap.status, "queue")
 	locks := tuiLocks(m.snap.status)
 
-	var rows []string
-	rows = append(rows, fmt.Sprintf(" %s%-6s %-8s %-14s %6s %7s %7s %-14s %s%s",
-		pal.bold, "STATE", "ID", "AGENT", "CORES", "MEM_REQ", "MEM_USE", "PROJECT", "LABEL", pal.reset))
 	type lRow struct {
 		state string
 		m     map[string]any
@@ -1376,48 +1823,93 @@ func (m *tuiModel) renderLeases(width, height int, pal tuiPalette) []string {
 	for _, w := range waiting {
 		all = append(all, lRow{"WAIT", w})
 	}
-	rem := max(4, height-len(out)-2)
-	if len(locks) > 0 && rem > 6 {
-		rem -= min(4, len(locks)+2)
+
+	detailH := 0
+	if m.detailOpen[tuiTabLeases] && len(all) > 0 && height-len(out) >= 12 {
+		detailH = 6
 	}
+	lockH := 0
+	if len(locks) > 0 && height-len(out)-detailH >= 9 {
+		lockH = min(4, len(locks)+2)
+	}
+	rem := max(4, height-len(out)-detailH-lockH)
+
+	var rows []string
 	if len(all) == 0 {
 		rows = append(rows, " "+pal.dim+"No active leases or waiting requests."+pal.reset)
 	} else {
-		visRows := max(1, rem-2)
+		visRows := max(1, rem-3)
 		m.clampScroll(tuiTabLeases, len(all), visRows)
 		start := m.scroll[tuiTabLeases]
 		end := min(len(all), start+visRows)
-		for i := start; i < end; i++ {
-			item := all[i]
-			l := item.m
-			stClr := pal.green
-			if item.state == "WAIT" {
-				stClr = pal.yellow
+		if compact {
+			lblW := max(8, innerW-23)
+			rows = append(rows, fmt.Sprintf(" %s%-4s %-6s %4s %5s %s%s", pal.bold, "ST", "ID", "CPU", "MEM", "LABEL", pal.reset))
+			for i := start; i < end; i++ {
+				item := all[i]
+				l := item.m
+				stClr := pal.green
+				if item.state == "WAIT" {
+					stClr = pal.yellow
+				}
+				line := fmt.Sprintf(" %s%-4s%s %-6s %3.0fc %5s %s",
+					stClr, item.state, pal.reset, truncateRunes(str(l["id"]), 6),
+					fv(l["cores"]), human(fv(l["mem"])), truncateRunes(str(l["label"]), lblW))
+				line = tuiSelectRow(line, i == m.cursor[tuiTabLeases], pal)
+				rows = append(rows, line)
 			}
-			memUse := "-"
-			if u := fv(l["mem_used"]); u > 0 {
-				memUse = human(u)
+		} else {
+			rows = append(rows, fmt.Sprintf(" %s%-6s %-8s %-14s %6s %7s %7s %-14s %s%s",
+				pal.bold, "STATE", "ID", "AGENT", "CORES", "MEM_REQ", "MEM_USE", "PROJECT", "LABEL", pal.reset))
+			for i := start; i < end; i++ {
+				item := all[i]
+				l := item.m
+				stClr := pal.green
+				if item.state == "WAIT" {
+					stClr = pal.yellow
+				}
+				memUse := "-"
+				if u := fv(l["mem_used"]); u > 0 {
+					memUse = human(u)
+				}
+				line := fmt.Sprintf(" %s%-6s%s %-8s %-14s %5.1fc %7s %7s %-14s %s",
+					stClr, item.state, pal.reset, str(l["id"]),
+					truncateRunes(str(l["agent"]), 14), fv(l["cores"]),
+					human(fv(l["mem"])), memUse,
+					truncateRunes(str(l["project"]), 14),
+					truncateRunes(str(l["label"]), max(10, innerW-74)))
+				line = tuiSelectRow(line, i == m.cursor[tuiTabLeases], pal)
+				rows = append(rows, line)
 			}
-			line := fmt.Sprintf(" %s%-6s%s %-8s %-14s %5.1fc %7s %7s %-14s %s",
-				stClr, item.state, pal.reset, str(l["id"]),
-				truncateRunes(str(l["agent"]), 14), fv(l["cores"]),
-				human(fv(l["mem"])), memUse,
-				truncateRunes(str(l["project"]), 14),
-				truncateRunes(str(l["label"]), max(10, innerW-74)))
-			if i == m.cursor[tuiTabLeases] {
-				line = pal.sel + tuiFit(stripANSI(line), innerW) + pal.reset
-			}
-			rows = append(rows, line)
 		}
 	}
-	out = append(out, tuiBox("Leases & Queue", fmt.Sprintf("%d held │ %d waiting", len(leases), len(waiting)), rows, width, pal)...)
+	out = append(out, tuiBox("Leases & Queue", fmt.Sprintf("%d held │ %d queued", len(leases), len(waiting)), rows, width, pal)...)
 
-	if len(locks) > 0 && height-len(out) >= 3 {
+	if detailH > 0 && len(all) > 0 {
+		item := all[min(m.cursor[tuiTabLeases], len(all)-1)]
+		l := item.m
+		dLines := []string{
+			fmt.Sprintf(" %sID:%s %s (%s)  %sAgent:%s %s  %sProject:%s %s  %sPID:%s %.0f",
+				pal.bold, pal.reset, str(l["id"]), item.state,
+				pal.bold, pal.reset, str(l["agent"]),
+				pal.bold, pal.reset, firstNonEmpty(str(l["project"]), "-"),
+				pal.bold, pal.reset, fv(l["pid"])),
+			fmt.Sprintf(" %sLabel:%s %s", pal.bold, pal.reset, firstNonEmpty(str(l["label"]), "-")),
+			fmt.Sprintf(" Cores: %.1f  MemReq: %s  MemUse: %s  MemPeak: %s",
+				fv(l["cores"]), human(fv(l["mem"])), human(fv(l["mem_used"])), human(fv(l["mem_peak"]))),
+		}
+		if reason := str(l["why"]); reason != "" {
+			dLines = append(dLines, " "+pal.yellow+"Waiting: "+reason+pal.reset)
+		}
+		out = append(out, tuiBox("Lease Details", "Esc: close", dLines, width, pal)...)
+	}
+
+	if lockH > 0 && len(locks) > 0 {
 		var lkLines []string
 		for _, lk := range locks {
-			lkLines = append(lkLines, fmt.Sprintf(" %-16s holder=%-14s %s",
-				truncateRunes(str(lk["name"]), 16), truncateRunes(str(lk["agent"]), 14),
-				truncateRunes(str(lk["reason"]), max(10, innerW-40))))
+			lkLines = append(lkLines, fmt.Sprintf(" %-14s holder=%-12s %s",
+				truncateRunes(str(lk["name"]), 14), truncateRunes(str(lk["agent"]), 12),
+				truncateRunes(str(lk["reason"]), max(8, innerW-36))))
 		}
 		out = append(out, tuiBox("Named Locks", fmt.Sprintf("%d held", len(locks)), lkLines, width, pal)...)
 	}
@@ -1505,6 +1997,73 @@ func tuiCountdown(resetsAt, now int64) string {
 	return fmt.Sprintf("in %dd%dh", d/86400, (d%86400)/3600)
 }
 
+func tuiShortCountdown(resetsAt, now int64) string {
+	if resetsAt <= 0 {
+		return ""
+	}
+	if now <= 0 {
+		now = time.Now().Unix()
+	}
+	d := resetsAt - now
+	if d <= 0 {
+		return "now"
+	}
+	if d < 3600 {
+		return fmt.Sprintf("%dm", (d+59)/60)
+	}
+	if d < 86400 {
+		return fmt.Sprintf("%dh", d/3600)
+	}
+	return fmt.Sprintf("%dd", d/86400)
+}
+
+// tuiSelectRow marks a selected table row with a leading bold-accent triangle
+// (▸) and highlights its leading label while preserving all inner ANSI colors
+// (quota/share bars, status badges, dim metadata).
+func tuiSelectRow(line string, selected bool, pal tuiPalette) string {
+	if !selected || len(line) == 0 {
+		return line
+	}
+	rest := line
+	if rest[0] == ' ' {
+		rest = rest[1:]
+	}
+	if !pal.color {
+		return "▸" + rest
+	}
+	cut := len(rest)
+	if idx := strings.IndexByte(rest, 0x1b); idx >= 0 && idx < cut {
+		cut = idx
+	}
+	if idx := strings.Index(rest[:cut], "  "); idx > 0 {
+		cut = idx
+	}
+	if cut == 0 {
+		return pal.accent + "▸" + pal.reset + pal.bold + rest
+	}
+	return pal.accent + "▸" + rest[:cut] + pal.reset + rest[cut:]
+}
+
+func tuiCompactWindow(label string, maxW int) string {
+	if utf8.RuneCountInString(label) <= maxW {
+		return label
+	}
+	if grp, win, ok := strings.Cut(label, "/"); ok {
+		winShort := strings.ReplaceAll(win, "weekly", "wk")
+		winShort = strings.ReplaceAll(winShort, "monthly", "mo")
+		keepGrp := max(2, maxW-utf8.RuneCountInString(winShort)-1)
+		return truncateRunes(grp, keepGrp) + "/" + winShort
+	}
+	return truncateRunes(label, maxW)
+}
+
+func tuiFormatUnix(ts int64) string {
+	if ts <= 0 {
+		return "-"
+	}
+	return time.Unix(ts, 0).Format("2006-01-02 15:04:05")
+}
+
 func stripANSI(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
@@ -1528,12 +2087,12 @@ func stripANSI(s string) string {
 func parseDumpSize(spec string) (int, int, error) {
 	parts := strings.Split(strings.ToLower(strings.TrimSpace(spec)), "x")
 	if len(parts) != 2 {
-		return 0, 0, fmt.Errorf("expected WxH (e.g. 120x35), got %q", spec)
+		return 0, 0, fmt.Errorf("expected WxH (e.g. 120x35 or 42x28), got %q", spec)
 	}
 	w, err1 := strconv.Atoi(parts[0])
 	h, err2 := strconv.Atoi(parts[1])
-	if err1 != nil || err2 != nil || w < 40 || h < 12 || w > 500 || h > 200 {
-		return 0, 0, fmt.Errorf("invalid dump size %q (min 40x12, max 500x200)", spec)
+	if err1 != nil || err2 != nil || w < 32 || h < 10 || w > 500 || h > 200 {
+		return 0, 0, fmt.Errorf("invalid dump size %q (min 32x10, max 500x200)", spec)
 	}
 	return w, h, nil
 }
@@ -1564,12 +2123,22 @@ func cmdTUI(a *Args) error {
 		if len(m.snap.quotas) == 0 && a.Refresh {
 			m.snap.quotas, m.snap.quotaAt = tuiFetchLiveQuotas(cfg, tr, true, now)
 		}
-		for _, ev := range tuiDecodeKeys(a.Keys) {
-			m.handleKey(ev)
-		}
+		// Load initial usage before replaying keys so Enter drill-downs see rows.
 		rep, linked, bds, brows, berr := tuiFetchUsageData(tr, m.sinceSecs(), m.usageBy(), m.filterAgent(), m.jobsDir, m.bedsideDir, m.prCoordDirs, m.showBedside, now)
 		m.snap.usage, m.snap.linked, m.snap.bedsideDS, m.snap.bedsideRows, m.snap.bedsideErr = rep, linked, bds, brows, berr
 		m.snap.usageBy = m.usageBy()
+		needRequery := false
+		for _, ev := range tuiDecodeKeys(a.Keys) {
+			req, _, _ := m.handleKey(ev)
+			if req {
+				needRequery = true
+			}
+		}
+		if needRequery {
+			rep, linked, bds, brows, berr = tuiFetchUsageData(tr, m.sinceSecs(), m.usageBy(), m.filterAgent(), m.jobsDir, m.bedsideDir, m.prCoordDirs, m.showBedside, now)
+			m.snap.usage, m.snap.linked, m.snap.bedsideDS, m.snap.bedsideRows, m.snap.bedsideErr = rep, linked, bds, brows, berr
+			m.snap.usageBy = m.usageBy()
+		}
 		useColor := dumpANSI && !a.NoColor
 		fmt.Fprintln(stdout, m.renderFrame(w, h, useColor))
 		return nil
@@ -1585,7 +2154,6 @@ func cmdTUI(a *Args) error {
 	}
 	defer restore()
 
-	// Enter alternate screen buffer and hide cursor; guarantee restore.
 	_, _ = io.WriteString(os.Stdout, "\x1b[?1049h\x1b[?25l")
 	defer func() {
 		_, _ = io.WriteString(os.Stdout, "\x1b[?25h\x1b[?1049l")
@@ -1598,7 +2166,6 @@ func cmdTUI(a *Args) error {
 	resizeCh, stopResize := tuiWatchResize()
 	defer stopResize()
 
-	// Background key reader goroutine.
 	keyCh := make(chan tuiKeyEvent, 32)
 	go func() {
 		buf := make([]byte, 64)
@@ -1639,7 +2206,6 @@ func cmdTUI(a *Args) error {
 	quotaCh := make(chan quotaMsg, 2)
 	statusCh := make(chan statusMsg, 2)
 
-	// Load cached quotas immediately (zero network/subprocess latency).
 	m.snap.quotas, m.snap.quotaAt = tuiFetchCachedQuotas(cfg, now)
 	m.snap.status, m.snap.statusErr = tuiFetchStatus()
 
@@ -1689,7 +2255,6 @@ func cmdTUI(a *Args) error {
 	draw := func() {
 		w, h := tuiTermSize(os.Stdout)
 		frame := m.renderFrame(w, h, useColor)
-		// Cursor home + write frame in a single write (no full-screen clear flash).
 		_, _ = io.WriteString(os.Stdout, "\x1b[H"+strings.ReplaceAll(frame, "\n", "\r\n"))
 	}
 	draw()
@@ -1711,7 +2276,6 @@ func cmdTUI(a *Args) error {
 				break
 			}
 			if requery {
-				// Fast in-memory re-query if tracker is already loaded.
 				startUsageRefresh()
 			}
 			if refresh {
@@ -1752,7 +2316,7 @@ func cmdTUI(a *Args) error {
 		case <-ticker.C:
 			tickCount++
 			startStatusRefresh()
-			if tickCount%15 == 0 { // refresh usage logs every ~30s automatically
+			if tickCount%15 == 0 {
 				startUsageRefresh()
 			}
 		}
