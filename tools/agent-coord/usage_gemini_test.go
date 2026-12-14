@@ -239,6 +239,79 @@ func TestGeminiUsageLegacyJSONAndMigration(t *testing.T) {
 	assertEq(t, rep3.Rows[0].Turns, int64(3))
 }
 
+func TestGeminiLegacyMigrationPreservesPendingMessage(t *testing.T) {
+	t.Setenv("GEMINI_CLI_HOME", "")
+	root := t.TempDir()
+	now := int64(1797200000)
+	ts1 := "2026-12-13T20:00:00Z"
+	ts2 := "2026-12-13T20:05:00Z"
+	ts3 := "2026-12-13T20:10:00Z"
+
+	gDir := filepath.Join(root, ".gemini")
+	chatsDir := filepath.Join(gDir, "tmp", "demo-proj", "chats")
+	if err := os.MkdirAll(chatsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	jsonPath := filepath.Join(chatsDir, "session-2026-12-13T20-00-pending.json")
+	// Scan 1: m1 completed (1000 tokens), m2 pending (tokens: null).
+	doc1 := `{
+		"sessionId": "pending-mig-sess",
+		"startTime": "` + ts1 + `",
+		"lastUpdated": "` + ts2 + `",
+		"messages": [
+			{"id":"m1","timestamp":"` + ts1 + `","type":"gemini","model":"gemini-2.5-flash","tokens":{"input":800,"output":200,"total":1000}},
+			{"id":"m2","timestamp":"` + ts2 + `","type":"gemini","model":"gemini-2.5-flash","tokens":null}
+		]
+	}`
+	if err := os.WriteFile(jsonPath, []byte(doc1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	tr := newUsageTracker(UsageOptions{
+		StatePath: filepath.Join(root, "usage.json"),
+		HomeDir:   root,
+		ConfigDir: filepath.Join(root, "config"),
+	})
+	tr.mu.Lock()
+	tr.scanGeminiCLILocked(now - 30*86400)
+	tr.mu.Unlock()
+
+	rep1 := tr.Query(7*86400, "agent", "gemini", false, now)
+	assertEq(t, rep1.Totals.Total, int64(1000))
+	assertEq(t, rep1.Totals.Turns, int64(1))
+	assertEq(t, tr.state.Files[jsonPath].Ctx.Seq, int64(1))
+
+	// Migration happens while m2 is STILL null-token in .json (and even if an unconsumed
+	// completed m2b was written to .json before migration without being scanned).
+	// Also clear Seen to prove migration guard handles sessions past 7-day Seen retention.
+	tr.mu.Lock()
+	tr.state.Seen.Keys = map[string]int64{}
+	tr.mu.Unlock()
+
+	jsonlPath := jsonPath + "l"
+	migrated := strings.Join([]string{
+		`{"sessionId":"pending-mig-sess","startTime":"` + ts1 + `","lastUpdated":"` + ts3 + `","kind":"main"}`,
+		`{"id":"m1","timestamp":"` + ts1 + `","type":"gemini","model":"gemini-2.5-flash","tokens":{"input":800,"output":200,"total":1000}}`,
+		`{"id":"m2","timestamp":"` + ts2 + `","type":"gemini","model":"gemini-2.5-flash","tokens":{"input":500,"output":100,"total":600}}`,
+		`{"id":"m3","timestamp":"` + ts3 + `","type":"gemini","model":"gemini-2.5-flash","tokens":{"input":300,"output":100,"total":400}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(jsonlPath, []byte(migrated), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	tr.mu.Lock()
+	tr.scanGeminiCLILocked(now - 30*86400)
+	tr.mu.Unlock()
+
+	rep2 := tr.Query(7*86400, "agent", "gemini", false, now)
+	// m1 skipped (already counted), completed m2 (600) AND m3 (400) MUST both be counted!
+	assertEq(t, rep2.Totals.Total, int64(1000+600+400))
+	assertEq(t, rep2.Totals.Turns, int64(3))
+	if _, stillLegacy := tr.state.Files[jsonPath]; stillLegacy {
+		t.Fatal("expected legacy .json TrackedFile entry to be retired after migration")
+	}
+}
+
 func TestGeminiUsageSubagentLinkingAndEnvOverride(t *testing.T) {
 	customHome := t.TempDir()
 	t.Setenv("GEMINI_CLI_HOME", customHome)

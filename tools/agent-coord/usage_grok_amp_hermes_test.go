@@ -666,3 +666,218 @@ VALUES ('gw-1', 'telegram', 'claude-haiku-5-5', %d.0, %d.0, 3, 500, 120, 40, '/s
 	assertEq(t, byModel2["gpt-5"].Input, int64(1000))
 	assertEq(t, byModel2["claude-haiku-5-5"].Input, int64(500))
 }
+
+func TestGrokTwoWayDedupDesktopFirstThenCLI(t *testing.T) {
+	root := t.TempDir()
+	now := int64(1797200000)
+	ts1 := "2026-12-13T20:30:00Z"
+	ts2 := "2026-12-13T20:35:00Z"
+	ts3 := "2026-12-13T20:40:00Z"
+
+	mustWrite := func(rel, body string) string {
+		p := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	// Scan 1: session tracked from Grok Build Desktop ONLY (includes a 0-token turnNumber=1
+	// and two distinct turnIds sharing turnNumber=2 so Desktop's array Seq=3 while maxTurnNumber=2).
+	deskPath := mustWrite(".grok/agent-host/sessions/two-way-ses/usage.json", `{
+		"sessionId": "two-way-ses",
+		"updatedAt": "`+ts2+`",
+		"turns": [
+			{"turnNumber": 1, "turnId": "t1-zero", "endedAt": "`+ts1+`", "inputTokens": 0, "outputTokens": 0},
+			{"turnNumber": 2, "turnId": "usage:t2-a", "endedAt": "`+ts1+`", "inputTokens": 1000, "cachedReadTokens": 200, "outputTokens": 100, "costUsdTicks": 100000000, "primaryModelId": "grok-4"},
+			{"turnNumber": 2, "turnId": "t2-b", "endedAt": "`+ts2+`", "inputTokens": 500, "cachedReadTokens": 100, "outputTokens": 50, "costUsdTicks": 50000000, "primaryModelId": "grok-4"}
+		]
+	}`)
+
+	statePath := filepath.Join(root, "state", "usage.json")
+	tr := newUsageTracker(UsageOptions{
+		StatePath: statePath,
+		HomeDir:   root,
+		ConfigDir: filepath.Join(root, "config"),
+	})
+	tr.Scan(now)
+
+	rep1 := tr.Query(7*86400, "agent", "grok", false, now)
+	assertEq(t, len(rep1.Rows), 1)
+	// Fresh input: (1000-200) + (500-100) = 1200, CacheRead: 300, Output: 150, Turns: 2.
+	assertEq(t, rep1.Rows[0].Input, int64(1200))
+	assertEq(t, rep1.Rows[0].CacheRead, int64(300))
+	assertEq(t, rep1.Rows[0].Output, int64(150))
+	assertEq(t, rep1.Rows[0].Turns, int64(2))
+
+	// Scan 2: same session appears under Grok CLI (~/.grok/sessions/*/*/events.jsonl + usage.json)
+	// with turnNumber 1 & 2 (already counted by Desktop) PLUS new turnNumber 3.
+	cliEvents := mustWrite(".grok/sessions/%2Fsrc%2Frepo-cli/two-way-ses/events.jsonl",
+		`{"type":"turn_started","session_id":"two-way-ses","model_id":"grok-4"}`+"\n"+`{"type":"turn_ended"}`+"\n")
+	mustWrite(".grok/sessions/%2Fsrc%2Frepo-cli/two-way-ses/usage.json", `{
+		"sessionId": "two-way-ses",
+		"turns": [
+			{"turnNumber": 1, "primaryModelId": "grok-4", "endedAt": "`+ts1+`", "inputTokens": 0, "outputTokens": 0},
+			{"turnNumber": 2, "primaryModelId": "grok-4", "endedAt": "`+ts2+`", "inputTokens": 1500, "cachedReadTokens": 300, "outputTokens": 150, "costUsdTicks": 150000000},
+			{"turnNumber": 3, "primaryModelId": "grok-4", "endedAt": "`+ts3+`", "inputTokens": 600, "cachedReadTokens": 100, "outputTokens": 80, "costUsdTicks": 60000000}
+		]
+	}`)
+
+	tr2 := newUsageTracker(UsageOptions{
+		StatePath: statePath,
+		HomeDir:   root,
+		ConfigDir: filepath.Join(root, "config"),
+	})
+	tr2.Scan(now + 60)
+
+	rep2 := tr2.Query(7*86400, "agent", "grok", false, now+60)
+	assertEq(t, len(rep2.Rows), 1)
+	// Turn 2 must NOT be doubled; only turn 3 (fresh in 500, cacheR 100, out 80) is added!
+	assertEq(t, rep2.Rows[0].Input, int64(1200+500))
+	assertEq(t, rep2.Rows[0].CacheRead, int64(300+100))
+	assertEq(t, rep2.Rows[0].Output, int64(150+80))
+	assertEq(t, rep2.Rows[0].Turns, int64(3))
+
+	tr2.mu.Lock()
+	_, hasDesk := tr2.state.Files[deskPath]
+	_, hasCLI := tr2.state.Files[cliEvents]
+	tr2.mu.Unlock()
+	if hasDesk || !hasCLI {
+		t.Fatalf("expected ownership transfer from desktop to CLI, hasDesk=%v hasCLI=%v", hasDesk, hasCLI)
+	}
+
+	// Scan 3: rescan remains strictly idempotent.
+	tr2.Scan(now + 120)
+	rep3 := tr2.Query(7*86400, "agent", "grok", false, now+120)
+	assertEq(t, rep3.Totals.Input, int64(1700))
+	assertEq(t, rep3.Totals.Turns, int64(3))
+}
+
+func TestHermesLegacySchemaAndMixedCostStatusRealSQLite(t *testing.T) {
+	bin := findSQLite3()
+	if bin == "" {
+		t.Skip("sqlite3 binary not available")
+	}
+
+	t.Run("legacy schema without last_activity_at or ended_at avoids 1-arg COALESCE", func(t *testing.T) {
+		root := t.TempDir()
+		now := int64(1797200000)
+		dbPath := filepath.Join(root, "legacy-hermes", "state.db")
+		if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("HERMES_HOME", filepath.Dir(dbPath))
+
+		// Verify SQL builder does not emit 1-argument COALESCE for minimal schema.
+		sqlStr := buildHermesQuerySQL(&hermesSchema{}, now-86400)
+		if strings.Contains(sqlStr, "COALESCE(CASE WHEN s.started_at") && !strings.Contains(sqlStr, "s.last_activity_at") && !strings.Contains(sqlStr, "s.ended_at") {
+			t.Fatalf("unexpected 1-arg COALESCE in legacy Hermes SQL: %s", sqlStr)
+		}
+
+		initSQL := fmt.Sprintf(`
+CREATE TABLE sessions (
+	id TEXT PRIMARY KEY,
+	model TEXT,
+	started_at REAL NOT NULL,
+	input_tokens INTEGER DEFAULT 0,
+	output_tokens INTEGER DEFAULT 0
+);
+INSERT INTO sessions (id, model, started_at, input_tokens, output_tokens)
+VALUES ('legacy-1', 'gpt-5', %d.0, 1000000, 100000);
+`, now-300)
+		cmd := exec.Command(bin, dbPath)
+		cmd.Stdin = strings.NewReader(initSQL)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("sqlite3 init failed: %v: %s", err, out)
+		}
+
+		tr := newUsageTracker(UsageOptions{StatePath: filepath.Join(root, "usage.json"), HomeDir: root})
+		runExtraScanForTest(tr, now)
+
+		rep := tr.Query(7*86400, "agent", "hermes", false, now)
+		assertEq(t, len(rep.Rows), 1)
+		assertEq(t, rep.Rows[0].Input, int64(1000000))
+		assertEq(t, rep.Rows[0].Output, int64(100000))
+		// gpt-5 fallback pricing: 1M*$1.25 + 0.1M*$10.0 = $2.25
+		if rep.Rows[0].Cost == nil || math.Abs(*rep.Rows[0].Cost-2.25) > 1e-6 {
+			t.Fatalf("legacy hermes cost = %v, want 2.25", rep.Rows[0].Cost)
+		}
+	})
+
+	t.Run("mixed actual/included/estimated rows resolve cost per row before summing", func(t *testing.T) {
+		root := t.TempDir()
+		now := int64(1797200000)
+		dbPath := filepath.Join(root, "mixed-hermes", "state.db")
+		if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("HERMES_HOME", filepath.Dir(dbPath))
+
+		initSQL := fmt.Sprintf(`
+CREATE TABLE sessions (
+	id TEXT PRIMARY KEY,
+	model TEXT,
+	started_at REAL NOT NULL,
+	last_activity_at REAL,
+	input_tokens INTEGER DEFAULT 0,
+	output_tokens INTEGER DEFAULT 0
+);
+CREATE TABLE session_model_usage (
+	session_id TEXT NOT NULL,
+	model TEXT NOT NULL,
+	task TEXT NOT NULL DEFAULT '',
+	api_call_count INTEGER NOT NULL DEFAULT 0,
+	input_tokens INTEGER NOT NULL DEFAULT 0,
+	output_tokens INTEGER NOT NULL DEFAULT 0,
+	estimated_cost_usd REAL NOT NULL DEFAULT 0,
+	actual_cost_usd REAL NOT NULL DEFAULT 0,
+	cost_status TEXT,
+	first_seen REAL,
+	last_seen REAL,
+	PRIMARY KEY (session_id, model, task)
+);
+INSERT INTO sessions VALUES ('s-mix', 'gpt-5', %d.0, %d.0, 0, 0);
+INSERT INTO sessions VALUES ('s-inc-mix', 'claude-sonnet-5-5', %d.0, %d.0, 0, 0);
+INSERT INTO sessions VALUES ('s-inc-only', 'claude-haiku-5-5', %d.0, %d.0, 0, 0);
+-- s-mix / gpt-5: $1.00 actual (est $1.25) + $2.00 estimated -> must report $3.00!
+INSERT INTO session_model_usage VALUES ('s-mix', 'gpt-5', 't1', 1, 1000, 200, 1.25, 1.00, 'actual', %d.0, %d.0);
+INSERT INTO session_model_usage VALUES ('s-mix', 'gpt-5', 't2', 1, 2000, 400, 2.00, 0.00, 'estimated', %d.0, %d.0);
+-- s-inc-mix / claude-sonnet-5-5: $0.00 included (est $0.75) + $1.50 estimated -> must report $1.50!
+INSERT INTO session_model_usage VALUES ('s-inc-mix', 'claude-sonnet-5-5', 't1', 1, 500, 100, 0.75, 0.00, 'included', %d.0, %d.0);
+INSERT INTO session_model_usage VALUES ('s-inc-mix', 'claude-sonnet-5-5', 't2', 1, 500, 100, 1.50, 0.00, 'estimated', %d.0, %d.0);
+-- s-inc-only / claude-haiku-5-5: $0.00 included (est $0.90) -> must report $0.00 (not estimated)!
+INSERT INTO session_model_usage VALUES ('s-inc-only', 'claude-haiku-5-5', 't1', 1, 100000, 20000, 0.90, 0.00, 'included', %d.0, %d.0);
+`, now-500, now-100, now-500, now-100, now-500, now-100,
+			now-500, now-200, now-200, now-100,
+			now-500, now-200, now-200, now-100,
+			now-500, now-100)
+
+		cmd := exec.Command(bin, dbPath)
+		cmd.Stdin = strings.NewReader(initSQL)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("sqlite3 init failed: %v: %s", err, out)
+		}
+
+		tr := newUsageTracker(UsageOptions{StatePath: filepath.Join(root, "usage.json"), HomeDir: root})
+		runExtraScanForTest(tr, now)
+
+		rep := tr.Query(7*86400, "model", "hermes", false, now)
+		byModel := map[string]UsageRow{}
+		for _, r := range rep.Rows {
+			byModel[r.Key] = r
+		}
+		assertEq(t, byModel["gpt-5"].Input, int64(3000))
+		if byModel["gpt-5"].Cost == nil || math.Abs(*byModel["gpt-5"].Cost-3.00) > 1e-6 {
+			t.Fatalf("mixed actual+estimated gpt-5 cost = %v, want 3.00", byModel["gpt-5"].Cost)
+		}
+		if byModel["claude-sonnet-5-5"].Cost == nil || math.Abs(*byModel["claude-sonnet-5-5"].Cost-1.50) > 1e-6 {
+			t.Fatalf("mixed included+estimated sonnet cost = %v, want 1.50", byModel["claude-sonnet-5-5"].Cost)
+		}
+		if byModel["claude-haiku-5-5"].Cost == nil || math.Abs(*byModel["claude-haiku-5-5"].Cost-0.0) > 1e-6 {
+			t.Fatalf("included-only haiku cost = %v, want 0.00", byModel["claude-haiku-5-5"].Cost)
+		}
+	})
+}

@@ -452,3 +452,135 @@ func jsonInt(v int64) string {
 	b, _ := json.Marshal(v)
 	return string(b)
 }
+
+func TestVSCodeCopilotJSONToJSONLMigrationTransfer(t *testing.T) {
+	root := t.TempDir()
+	now := int64(1797200000)
+	tsMS := (now - 120) * 1000
+	userDir := vscodeTestUserDir(root)
+
+	wsDir := filepath.Join(userDir, "workspaceStorage", "ws-mig")
+	writeVSCodeTestFile(t, filepath.Join(wsDir, "workspace.json"), `{"folder": "file:///Users/dev/src/mig-repo"}`)
+
+	jsonPath := filepath.Join(wsDir, "chatSessions", "sess-mig-1.json")
+	jsonlPath := filepath.Join(wsDir, "chatSessions", "sess-mig-1.jsonl")
+
+	// Scan 1: legacy .json session with req-1 and req-2.
+	jsonDoc := `{
+		"version": 3,
+		"sessionId": "sess-mig-1",
+		"customTitle": "Migrate session",
+		"creationDate": ` + jsonInt(tsMS-60000) + `,
+		"requests": [
+			{"requestId": "req-1", "timestamp": ` + jsonInt(tsMS-30000) + `, "modelId": "copilot/claude-sonnet-4", "result": {"details": "Claude Sonnet 4 • 3 credits", "metadata": {"promptTokens": 500, "outputTokens": 200}}},
+			{"requestId": "req-2", "timestamp": ` + jsonInt(tsMS-15000) + `, "modelId": "copilot/claude-sonnet-4", "result": {"details": "Claude Sonnet 4 • 2 credits", "metadata": {"promptTokens": 300, "outputTokens": 100}}}
+		]
+	}`
+	writeVSCodeTestFile(t, jsonPath, jsonDoc)
+
+	statePath := filepath.Join(root, "state", "usage.json")
+	tr := newUsageTracker(UsageOptions{StatePath: statePath, HomeDir: root, ConfigDir: filepath.Join(root, "config")})
+	tr.mu.Lock()
+	tr.scanVSCodeCopilotLocked(now - 365*86400)
+	tr.saveLocked()
+	tr.mu.Unlock()
+
+	rep1 := tr.Query(7*86400, "agent", vscodeCopilotKind, false, now)
+	assertEq(t, rep1.Totals.Input, int64(800))
+	assertEq(t, rep1.Totals.Output, int64(300))
+	assertEq(t, rep1.Totals.Turns, int64(2))
+
+	// Scan 2: VS Code migrates sess-mig-1.json -> sess-mig-1.jsonl containing req-1, req-2,
+	// plus a new req-3 (legacy .json remains alongside).
+	jsonlDoc := `{"kind":0,"v":{"version":3,"sessionId":"sess-mig-1","customTitle":"Migrate session","creationDate":` + jsonInt(tsMS-60000) + `,"requests":[` +
+		`{"requestId":"req-1","timestamp":` + jsonInt(tsMS-30000) + `,"modelId":"copilot/claude-sonnet-4","result":{"details":"Claude Sonnet 4 • 3 credits","metadata":{"promptTokens":500,"outputTokens":200}}},` +
+		`{"requestId":"req-2","timestamp":` + jsonInt(tsMS-15000) + `,"modelId":"copilot/claude-sonnet-4","result":{"details":"Claude Sonnet 4 • 2 credits","metadata":{"promptTokens":300,"outputTokens":100}}},` +
+		`{"requestId":"req-3","timestamp":` + jsonInt(tsMS) + `,"modelId":"copilot/claude-sonnet-4","result":{"details":"Claude Sonnet 4 • 1 credit","metadata":{"promptTokens":400,"outputTokens":50}}}` +
+		`]}}` + "\n"
+	writeVSCodeTestFile(t, jsonlPath, jsonlDoc)
+
+	tr2 := newUsageTracker(UsageOptions{StatePath: statePath, HomeDir: root, ConfigDir: filepath.Join(root, "config")})
+	tr2.mu.Lock()
+	tr2.scanVSCodeCopilotLocked(now - 365*86400)
+	tr2.saveLocked()
+	_, hasOld := tr2.state.Files[jsonPath]
+	newTF := tr2.state.Files[jsonlPath]
+	tr2.mu.Unlock()
+
+	if hasOld {
+		t.Fatal("expected migrated .json TrackedFile entry to be retired")
+	}
+	if newTF == nil || newTF.Ctx.Sum.Turns != 3 {
+		t.Fatalf("expected migrated .jsonl TrackedFile to preserve 3 total turns, got %+v", newTF)
+	}
+
+	rep2 := tr2.Query(7*86400, "agent", vscodeCopilotKind, true, now)
+	// req-1 & req-2 must NOT be double-counted; only req-3 (400/50, $0.01) is added.
+	assertEq(t, rep2.Totals.Input, int64(1200))
+	assertEq(t, rep2.Totals.Output, int64(350))
+	assertEq(t, rep2.Totals.Turns, int64(3))
+	if rep2.Totals.Cost == nil || math.Abs(*rep2.Totals.Cost-0.06) > 1e-6 {
+		t.Fatalf("migrated cost = %v, want 0.06", rep2.Totals.Cost)
+	}
+	assertEq(t, len(rep2.Live), 1)
+	assertEq(t, rep2.Live[0].Usage.Turns, int64(3))
+}
+
+func TestVSCodeCopilotRetainsOver1024RequestIDs(t *testing.T) {
+	root := t.TempDir()
+	now := int64(1797200000)
+	baseMS := (now - 1800) * 1000
+	userDir := vscodeTestUserDir(root)
+
+	sessPath := filepath.Join(userDir, "globalStorage", "emptyWindowChatSessions", "sess-many.jsonl")
+	buildReq := func(i int) string {
+		return `{"requestId":"req-` + itoa64(int64(i)) + `","timestamp":` + jsonInt(baseMS+int64(i)*1000) + `,"modelId":"copilot/gpt-4.1","result":{"details":"GPT-4.1 • 1 credit","metadata":{"promptTokens":10,"outputTokens":5}}}`
+	}
+
+	const initialCount = 1100
+	var b strings.Builder
+	b.WriteString(`{"kind":0,"v":{"version":3,"sessionId":"sess-many","creationDate":` + jsonInt(baseMS) + `,"requests":[`)
+	for i := 0; i < initialCount; i++ {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(buildReq(i))
+	}
+	b.WriteString("]}}\n")
+	writeVSCodeTestFile(t, sessPath, b.String())
+
+	statePath := filepath.Join(root, "state", "usage.json")
+	tr := newUsageTracker(UsageOptions{StatePath: statePath, HomeDir: root, ConfigDir: filepath.Join(root, "config")})
+	tr.mu.Lock()
+	tr.scanVSCodeCopilotLocked(now - 365*86400)
+	tr.saveLocked()
+	tr.mu.Unlock()
+
+	rep1 := tr.Query(7*86400, "agent", vscodeCopilotKind, false, now)
+	assertEq(t, rep1.Totals.Turns, int64(initialCount))
+	assertEq(t, rep1.Totals.Input, int64(initialCount*10))
+
+	// Append 1 more request via kind=2 patch -> full replay must NOT double-count earlier evicted IDs!
+	f, err := os.OpenFile(sessPath, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(`{"kind":2,"k":["requests"],"v":[` + buildReq(initialCount) + `]}` + "\n"); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	mod2 := time.Unix(now+10, 0)
+	_ = os.Chtimes(sessPath, mod2, mod2)
+
+	tr2 := newUsageTracker(UsageOptions{StatePath: statePath, HomeDir: root, ConfigDir: filepath.Join(root, "config")})
+	tr2.mu.Lock()
+	tr2.scanVSCodeCopilotLocked(now - 365*86400)
+	tr2.saveLocked()
+	tr2.mu.Unlock()
+
+	rep2 := tr2.Query(7*86400, "agent", vscodeCopilotKind, false, now+10)
+	assertEq(t, rep2.Totals.Turns, int64(initialCount+1))
+	assertEq(t, rep2.Totals.Input, int64((initialCount+1)*10))
+	assertEq(t, rep2.Totals.Output, int64((initialCount+1)*5))
+}

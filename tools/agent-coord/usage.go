@@ -489,6 +489,12 @@ func (u *UsageTracker) Scan(now int64) {
 				continue
 			}
 			seenFiles[path] = true
+			switch pat.kind {
+			case "agy":
+				u.transferAgyConversationLocked(path)
+			case "grok":
+				u.transferGrokSessionLocked(path)
+			}
 			if task, ok := u.prepareFileTaskLocked(pat.kind, path, cutoff); ok {
 				if pat.kind == "agy" {
 					applyAgyMetaToTask(agyMeta, path, &task.ctx)

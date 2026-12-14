@@ -456,3 +456,227 @@ func TestCursorLiveLocalReadOnly(t *testing.T) {
 	t.Logf("quota probe: status=%s source=%s account=%q plan=%q windows=%d note=%q err=%q",
 		q.Status, q.Source, q.Account, q.Plan, len(q.Windows), q.Note, q.Error)
 }
+
+func TestCursorStateDBAndDashboardReconciliation(t *testing.T) {
+	now := int64(1797200000)
+	cutoff := now - 7*86400
+	tsOverlap := now - 3600
+	tsOverlapISO := time.Unix(tsOverlap, 0).UTC().Format(time.RFC3339)
+	tsNewer := now - 300
+	tsNewerISO := time.Unix(tsNewer, 0).UTC().Format(time.RFC3339)
+	tsOlder := now - 7200
+
+	t.Run("both present on initial scan: dashboard authoritative for covered period, DB fills newer period", func(t *testing.T) {
+		root := t.TempDir()
+		dbPath := filepath.Join(root, "Library", "Application Support", "Cursor", "User", "globalStorage", "state.vscdb")
+		mustCreateSQLiteDB(t, dbPath,
+			`CREATE TABLE cursorDiskKV (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB);`,
+			`INSERT INTO cursorDiskKV VALUES ('bubbleId:comp-1:a1', '{"type":2,"modelInfo":{"modelName":"claude-4.5-sonnet"},"createdAt":"`+tsOverlapISO+`","tokenUsage":{"inputTokens":1000,"outputTokens":200,"totalCents":5.0}}');`,
+			`INSERT INTO cursorDiskKV VALUES ('bubbleId:comp-2:a2', '{"type":2,"modelInfo":{"modelName":"claude-4.5-sonnet"},"createdAt":"`+tsNewerISO+`","tokenUsage":{"inputTokens":400,"outputTokens":100,"totalCents":2.0}}');`,
+		)
+		cacheDir := filepath.Join(root, ".config", "tokscale", "cursor-cache")
+		if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		// Authoritative dashboard row covers tsOverlap (+3s server skew).
+		jsonBody := `{"usageEventsDisplay":[
+			{"usageEventId":"ev-1","conversationId":"comp-1","timestamp":"` + itoa64((tsOverlap+3)*1000) + `","model":"claude-4.5-sonnet","chargedCents":5.0,"tokenUsage":{"inputTokens":1000,"outputTokens":200,"totalCents":5.0}}
+		]}`
+		if err := os.WriteFile(filepath.Join(cacheDir, "usage.json"), []byte(jsonBody), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		statePath := filepath.Join(root, "state", "usage.json")
+		tr := newUsageTracker(UsageOptions{StatePath: statePath, HomeDir: root, ConfigDir: filepath.Join(root, "cfg")})
+		tr.mu.Lock()
+		tr.ensureLoaded()
+		tr.scanCursorLocked(cutoff)
+		tr.saveLocked()
+		tr.mu.Unlock()
+
+		rep := tr.Query(7*86400, "agent", "cursor", false, now)
+		assertEq(t, len(rep.Rows), 1)
+		// comp-1 (1000/200, $0.05) counted ONCE from cache + comp-2 (400/100, $0.02) from DB = 1400/300, 2 turns, $0.07.
+		assertEq(t, rep.Rows[0].Input, int64(1400))
+		assertEq(t, rep.Rows[0].Output, int64(300))
+		assertEq(t, rep.Rows[0].Turns, int64(2))
+		if rep.Rows[0].Cost == nil || math.Abs(*rep.Rows[0].Cost-0.07) > 1e-6 {
+			t.Fatalf("reconciled cost = %v, want 0.07", rep.Rows[0].Cost)
+		}
+
+		// Rescan after reload when DB gets a 3rd bubble outside cache span -> only 3rd bubble added.
+		tsLatest := now - 60
+		tsLatestISO := time.Unix(tsLatest, 0).UTC().Format(time.RFC3339)
+		mustCreateSQLiteDB(t, dbPath,
+			`INSERT INTO cursorDiskKV VALUES ('bubbleId:comp-1:a3', '{"type":2,"modelInfo":{"modelName":"claude-4.5-sonnet"},"createdAt":"`+tsLatestISO+`","tokenUsage":{"inputTokens":200,"outputTokens":50,"totalCents":1.0}}');`,
+		)
+		future := time.Now().Add(2 * time.Second)
+		_ = os.Chtimes(dbPath, future, future)
+
+		tr2 := newUsageTracker(UsageOptions{StatePath: statePath, HomeDir: root, ConfigDir: filepath.Join(root, "cfg")})
+		tr2.mu.Lock()
+		tr2.ensureLoaded()
+		tr2.scanCursorLocked(cutoff)
+		tr2.saveLocked()
+		tr2.mu.Unlock()
+
+		rep2 := tr2.Query(7*86400, "agent", "cursor", false, now)
+		assertEq(t, rep2.Totals.Input, int64(1600))
+		assertEq(t, rep2.Totals.Output, int64(350))
+		assertEq(t, rep2.Totals.Turns, int64(3))
+	})
+
+	t.Run("DB scanned first then dashboard cache added later does not double-count", func(t *testing.T) {
+		root := t.TempDir()
+		dbPath := filepath.Join(root, "Library", "Application Support", "Cursor", "User", "globalStorage", "state.vscdb")
+		mustCreateSQLiteDB(t, dbPath,
+			`CREATE TABLE cursorDiskKV (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB);`,
+			`INSERT INTO cursorDiskKV VALUES ('bubbleId:comp-1:a1', '{"type":2,"modelInfo":{"modelName":"claude-4.5-sonnet"},"createdAt":"`+tsOverlapISO+`","tokenUsage":{"inputTokens":1000,"outputTokens":200,"totalCents":5.0}}');`,
+		)
+
+		statePath := filepath.Join(root, "state", "usage.json")
+		tr := newUsageTracker(UsageOptions{StatePath: statePath, HomeDir: root, ConfigDir: filepath.Join(root, "cfg")})
+		tr.mu.Lock()
+		tr.ensureLoaded()
+		tr.scanCursorLocked(cutoff)
+		tr.saveLocked()
+		tr.mu.Unlock()
+
+		rep1 := tr.Query(7*86400, "agent", "cursor", false, now)
+		assertEq(t, rep1.Totals.Input, int64(1000))
+		assertEq(t, rep1.Totals.Turns, int64(1))
+
+		// Later, user installs Tokscale and drops usage.json covering both the already-counted
+		// comp-1 request and an earlier request (tsOlder) that wasn't in state.vscdb.
+		cacheDir := filepath.Join(root, ".config", "tokscale", "cursor-cache")
+		if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		jsonBody := `{"usageEventsDisplay":[
+			{"usageEventId":"ev-old","conversationId":"comp-old","timestamp":"` + itoa64(tsOlder*1000) + `","model":"claude-4.5-sonnet","chargedCents":3.0,"tokenUsage":{"inputTokens":600,"outputTokens":100,"totalCents":3.0}},
+			{"usageEventId":"ev-dup","conversationId":"comp-1","timestamp":"` + itoa64((tsOverlap+4)*1000) + `","model":"claude-4.5-sonnet","chargedCents":5.0,"tokenUsage":{"inputTokens":1000,"outputTokens":200,"totalCents":5.0}}
+		]}`
+		if err := os.WriteFile(filepath.Join(cacheDir, "usage.json"), []byte(jsonBody), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		tr2 := newUsageTracker(UsageOptions{StatePath: statePath, HomeDir: root, ConfigDir: filepath.Join(root, "cfg")})
+		tr2.mu.Lock()
+		tr2.ensureLoaded()
+		tr2.scanCursorLocked(cutoff)
+		tr2.saveLocked()
+		tr2.mu.Unlock()
+
+		rep2 := tr2.Query(7*86400, "agent", "cursor", false, now)
+		// Only ev-old (600/100, $0.03) is added; ev-dup (comp-1 at tsOverlap) is NOT doubled!
+		assertEq(t, rep2.Totals.Input, int64(1600))
+		assertEq(t, rep2.Totals.Output, int64(300))
+		assertEq(t, rep2.Totals.Turns, int64(2))
+		if rep2.Totals.Cost == nil || math.Abs(*rep2.Totals.Cost-0.08) > 1e-6 {
+			t.Fatalf("post-tokscale cost = %v, want 0.08", rep2.Totals.Cost)
+		}
+	})
+}
+
+func TestCursorOverlappingCSVExportsSharedDedup(t *testing.T) {
+	root := t.TempDir()
+	now := int64(1797200000)
+	cutoff := now - 7*86400
+	ts1 := time.Unix(now-7200, 0).UTC().Format(time.RFC3339)
+	ts2 := time.Unix(now-3600, 0).UTC().Format(time.RFC3339)
+	ts3 := time.Unix(now-1800, 0).UTC().Format(time.RFC3339)
+	ts4 := time.Unix(now-900, 0).UTC().Format(time.RFC3339)
+
+	cacheDir := filepath.Join(root, ".config", "tokscale", "cursor-cache")
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	header := "Date,Kind,Model,Max Mode,Input (w/ Cache Write),Input (w/o Cache Write),Cache Read,Output Tokens,Total Tokens,Cost\n"
+	rowA := ts1 + ",Included,claude-4.5-sonnet,No,1000,1000,0,100,1100,$0.01\n"
+	rowB := ts2 + ",Included,claude-4.5-sonnet,No,2000,2000,0,200,2200,$0.02\n"
+	rowC := ts3 + ",Included,claude-4.5-sonnet,No,3000,3000,0,300,3300,$0.03\n"
+	rowD := ts4 + ",Included,claude-4.5-sonnet,No,500,500,0,50,550,$0.005\n"
+
+	csv1 := filepath.Join(cacheDir, "usage-jan.csv")
+	csv2 := filepath.Join(cacheDir, "usage-feb.csv")
+	if err := os.WriteFile(csv1, []byte(header+rowA+rowB), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Overlapping export contains rowB again plus new rowC.
+	if err := os.WriteFile(csv2, []byte(header+rowB+rowC), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	statePath := filepath.Join(root, "state", "usage.json")
+	tr := newUsageTracker(UsageOptions{StatePath: statePath, HomeDir: root, ConfigDir: filepath.Join(root, "cfg")})
+	tr.mu.Lock()
+	tr.ensureLoaded()
+	tr.scanCursorLocked(cutoff)
+	tr.saveLocked()
+	tr.mu.Unlock()
+
+	rep := tr.Query(7*86400, "agent", "cursor", false, now)
+	assertEq(t, len(rep.Rows), 1)
+	// rowA (1000/100) + rowB (2000/200, counted ONCE) + rowC (3000/300) = 6000/600, 3 turns, $0.06.
+	assertEq(t, rep.Rows[0].Input, int64(6000))
+	assertEq(t, rep.Rows[0].Output, int64(600))
+	assertEq(t, rep.Rows[0].Turns, int64(3))
+	if rep.Rows[0].Cost == nil || math.Abs(*rep.Rows[0].Cost-0.06) > 1e-6 {
+		t.Fatalf("shared CSV dedup cost = %v, want 0.06", rep.Rows[0].Cost)
+	}
+
+	// Append rowD to csv2 and reload: file fingerprints remain separate and only rowD is added.
+	if err := os.WriteFile(csv2, []byte(header+rowB+rowC+rowD), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().Add(2 * time.Second)
+	_ = os.Chtimes(csv2, future, future)
+
+	tr2 := newUsageTracker(UsageOptions{StatePath: statePath, HomeDir: root, ConfigDir: filepath.Join(root, "cfg")})
+	tr2.mu.Lock()
+	tr2.ensureLoaded()
+	tr2.scanCursorLocked(cutoff)
+	tr2.saveLocked()
+	tr2.mu.Unlock()
+
+	rep2 := tr2.Query(7*86400, "agent", "cursor", false, now)
+	assertEq(t, rep2.Totals.Input, int64(6500))
+	assertEq(t, rep2.Totals.Output, int64(650))
+	assertEq(t, rep2.Totals.Turns, int64(4))
+}
+
+func TestCursorJSONCostOnlyPositiveChargedCents(t *testing.T) {
+	now := int64(1797200000)
+	tsMS := (now - 1800) * 1000
+	pt := defaultPriceTable()
+
+	// Both object form and compact tuple form with KNOWN models, absent/zero tokens,
+	// no totalCents, and positive chargedCents must be retained (not estimated as $0).
+	// Also include a token-bearing row with chargedCents=0 (falls back to estimation).
+	raw := []byte(`{
+		"usageEventsDisplay": [
+			{"usageEventId":"cost-only-obj","conversationId":"c1","timestamp":"` + itoa64(tsMS) + `","model":"claude-4.5-sonnet","chargedCents":12.5},
+			["c2", ` + itoa64(tsMS+1000) + `, "gpt-5", 7.5],
+			{"usageEventId":"tok-included","conversationId":"c3","timestamp":"` + itoa64(tsMS+2000) + `","model":"gpt-5","chargedCents":0,"tokenUsage":{"inputTokens":1000000,"outputTokens":0}},
+			{"usageEventId":"zero-everything","conversationId":"c4","timestamp":"` + itoa64(tsMS+3000) + `","model":"claude-4.5-sonnet","chargedCents":0}
+		]
+	}`)
+
+	rows := parseCursorUsageJSONFile(raw, pt)
+	assertEq(t, len(rows), 3)
+	// Row 0: cost-only object -> $0.125
+	assertEq(t, rows[0].Usage.Total(), int64(0))
+	assertEq(t, rows[0].Usage.Turns, int64(1))
+	if rows[0].Usage.Cost == nil || math.Abs(*rows[0].Usage.Cost-0.125) > 1e-9 {
+		t.Fatalf("cost-only object row cost = %v, want 0.125", rows[0].Usage.Cost)
+	}
+	// Row 1: cost-only tuple -> $0.075
+	assertEq(t, rows[1].Usage.Total(), int64(0))
+	if rows[1].Usage.Cost == nil || math.Abs(*rows[1].Usage.Cost-0.075) > 1e-9 {
+		t.Fatalf("cost-only tuple row cost = %v, want 0.075", rows[1].Usage.Cost)
+	}
+	// Row 2: token-bearing included row (chargedCents=0, no totalCents) -> estimated ($1.25 for 1M gpt-5 input)
+	if rows[2].Usage.Cost == nil || math.Abs(*rows[2].Usage.Cost-1.25) > 1e-6 {
+		t.Fatalf("token-bearing fallback cost = %v, want 1.25", rows[2].Usage.Cost)
+	}
+}

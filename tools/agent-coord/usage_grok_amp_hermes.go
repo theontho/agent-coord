@@ -32,7 +32,160 @@ import (
 	"time"
 )
 
-const extraAgentMaxTok = int64(1_000_000_000_000_000)
+const (
+	extraAgentMaxTok    = int64(1_000_000_000_000_000)
+	grokMaxTurnIDPrefix = "#tn:"
+)
+
+func grokMaxTurnFromLastIDs(ids []string) int64 {
+	for _, id := range ids {
+		if strings.HasPrefix(id, grokMaxTurnIDPrefix) {
+			if n, err := strconv.ParseInt(strings.TrimPrefix(id, grokMaxTurnIDPrefix), 10, 64); err == nil && n > 0 {
+				return n
+			}
+		}
+	}
+	return 0
+}
+
+func setGrokMaxTurnInLastIDs(ctx *ParseCtx, tn int64) {
+	if tn <= 0 {
+		return
+	}
+	if tn <= grokMaxTurnFromLastIDs(ctx.LastIDs) {
+		return
+	}
+	marker := grokMaxTurnIDPrefix + strconv.FormatInt(tn, 10)
+	for i, id := range ctx.LastIDs {
+		if strings.HasPrefix(id, grokMaxTurnIDPrefix) {
+			ctx.LastIDs[i] = marker
+			return
+		}
+	}
+	ctx.LastIDs = append(ctx.LastIDs, marker)
+}
+
+func recordGrokDesktopTurnID(ctx *ParseCtx, tid string) {
+	var maxMarker string
+	turnIDs := make([]string, 0, len(ctx.LastIDs)+1)
+	for _, id := range ctx.LastIDs {
+		if strings.HasPrefix(id, grokMaxTurnIDPrefix) {
+			maxMarker = id
+			continue
+		}
+		turnIDs = append(turnIDs, id)
+	}
+	turnIDs = append(turnIDs, tid)
+	if len(turnIDs) > 32 {
+		turnIDs = turnIDs[len(turnIDs)-32:]
+	}
+	if maxMarker != "" {
+		turnIDs = append(turnIDs, maxMarker)
+	}
+	ctx.LastIDs = turnIDs
+}
+
+// grokCLISessionIDs returns candidate session IDs for a Grok CLI events.jsonl
+// path by inspecting its sibling usage.json (if present) and parent directory name.
+func grokCLISessionIDs(eventsPath string) []string {
+	var ids []string
+	add := func(s string) {
+		s = strings.TrimSpace(s)
+		if s != "" && s != "." && !contains(ids, s) {
+			ids = append(ids, s)
+		}
+	}
+	if raw, err := os.ReadFile(filepath.Join(filepath.Dir(eventsPath), "usage.json")); err == nil {
+		var doc struct {
+			SessionID string `json:"sessionId"`
+		}
+		if json.Unmarshal(raw, &doc) == nil {
+			add(doc.SessionID)
+		}
+	}
+	add(filepath.Base(filepath.Dir(eventsPath)))
+	return ids
+}
+
+func grokTrackedMaxTurnNumber(oldPath string, oldTF *TrackedFile) int64 {
+	if oldTF == nil {
+		return 0
+	}
+	// Grok Desktop tracks usage.json files directly and stores the consumed turns
+	// array count in Ctx.Seq (because turnNumber can repeat with distinct turnIds).
+	// Recover the highest consumed turnNumber from LastIDs (or by inspecting the
+	// first Ctx.Seq entries in oldPath for states written before #tn: markers).
+	if filepath.Base(oldPath) == "usage.json" {
+		if tn := grokMaxTurnFromLastIDs(oldTF.Ctx.LastIDs); tn > 0 {
+			return tn
+		}
+		if raw, err := os.ReadFile(oldPath); err == nil {
+			var parsed grokDesktopUsageFile
+			if json.Unmarshal(raw, &parsed) == nil {
+				limit := int(oldTF.Ctx.Seq)
+				if limit > len(parsed.Turns) {
+					limit = len(parsed.Turns)
+				}
+				var maxTN int64
+				for i := 0; i < limit; i++ {
+					if parsed.Turns[i].TurnNumber > maxTN {
+						maxTN = parsed.Turns[i].TurnNumber
+					}
+				}
+				if maxTN > 0 {
+					return maxTN
+				}
+			}
+		}
+		return oldTF.Ctx.Seq
+	}
+	return oldTF.Ctx.Seq
+}
+
+// transferGrokSessionLocked hands off counted-turn state when a Grok session
+// previously tracked from Grok Build Desktop (~/.grok/agent-host*/sessions/*)
+// later appears under Grok CLI (~/.grok/sessions/*/*/events.jsonl), preventing
+// one-way double-counting while still picking up newer CLI turns.
+// Caller must hold u.mu.
+func (u *UsageTracker) transferGrokSessionLocked(eventsPath string) {
+	if u.state.Files[eventsPath] != nil {
+		return
+	}
+	info, err := os.Stat(eventsPath)
+	if err != nil || info.IsDir() {
+		return
+	}
+	cands := grokCLISessionIDs(eventsPath)
+	if len(cands) == 0 {
+		return
+	}
+	cleanNew := filepath.Clean(eventsPath)
+	var oldPath string
+	var oldTF *TrackedFile
+	for _, p := range sortedKeys(u.state.Files) {
+		tf := u.state.Files[p]
+		if tf == nil || tf.Kind != "grok" || tf.Ctx.Session == "" || filepath.Clean(p) == cleanNew {
+			continue
+		}
+		if contains(cands, tf.Ctx.Session) {
+			oldPath = p
+			oldTF = tf
+			break
+		}
+	}
+	if oldTF == nil {
+		return
+	}
+	cliCtx := cloneParseCtx(oldTF.Ctx)
+	cliCtx.Seq = grokTrackedMaxTurnNumber(oldPath, oldTF)
+	cliCtx.LastIDs = nil
+	u.state.Files[eventsPath] = &TrackedFile{
+		Kind: "grok",
+		Ctx:  cliCtx,
+	}
+	delete(u.state.Files, oldPath)
+	u.dirty = true
+}
 
 func clampExtraTok(v int64) int64 {
 	if v <= 0 {
@@ -285,15 +438,13 @@ func parseGrokDesktopUsage(file *grokDesktopUsageFile, fallbackTS int64, ctx *Pa
 	for i := start; i < total; i++ {
 		ctx.Seq = int64(i + 1)
 		t := file.Turns[i]
+		setGrokMaxTurnInLastIDs(ctx, t.TurnNumber)
 		tid := strings.TrimSpace(t.TurnID)
 		if tid != "" {
 			if contains(ctx.LastIDs, tid) {
 				continue
 			}
-			ctx.LastIDs = append(ctx.LastIDs, tid)
-			if len(ctx.LastIDs) > 32 {
-				ctx.LastIDs = ctx.LastIDs[len(ctx.LastIDs)-32:]
-			}
+			recordGrokDesktopTurnID(ctx, tid)
 		}
 
 		ts := parseUsageTime(t.EndedAt)
@@ -936,7 +1087,10 @@ func buildHermesQuerySQL(s *hermesSchema, cutoff int64) string {
 		actParts = append(actParts, hermesEpochExpr("s.ended_at"))
 	}
 	actParts = append(actParts, startedExpr)
-	sesActivityExpr := fmt.Sprintf("COALESCE(%s)", strings.Join(actParts, ", "))
+	sesActivityExpr := startedExpr
+	if len(actParts) > 1 {
+		sesActivityExpr = fmt.Sprintf("COALESCE(%s)", strings.Join(actParts, ", "))
+	}
 
 	colOrZero := func(ok bool, expr string) string {
 		if ok {
@@ -1020,20 +1174,46 @@ func buildHermesQuerySQL(s *hermesSchema, cutoff int64) string {
 	if s.muHasReasoning {
 		muReason = "SUM(COALESCE(u.reasoning_tokens, 0))"
 	}
-	muActual := "NULL"
+	var rowCostWhens []string
 	if s.muHasActual {
 		if s.muHasCostStatus {
-			muActual = "CASE WHEN SUM(CASE WHEN u.cost_status IN ('actual','included') OR u.actual_cost_usd > 0 THEN 1 ELSE 0 END) > 0 THEN SUM(COALESCE(u.actual_cost_usd, 0)) ELSE NULL END"
+			rowCostWhens = append(rowCostWhens,
+				"WHEN u.cost_status IN ('actual','included') THEN COALESCE(u.actual_cost_usd, 0)",
+				"WHEN u.actual_cost_usd > 0 THEN u.actual_cost_usd",
+			)
 		} else {
-			muActual = "CASE WHEN SUM(CASE WHEN u.actual_cost_usd > 0 THEN 1 ELSE 0 END) > 0 THEN SUM(COALESCE(u.actual_cost_usd, 0)) ELSE NULL END"
+			rowCostWhens = append(rowCostWhens,
+				"WHEN u.actual_cost_usd > 0 THEN u.actual_cost_usd",
+			)
 		}
 	}
-	muEst := "NULL"
 	if s.muHasEstimated {
 		if s.muHasCostStatus {
-			muEst = "CASE WHEN SUM(CASE WHEN u.cost_status = 'estimated' OR u.estimated_cost_usd > 0 THEN 1 ELSE 0 END) > 0 THEN SUM(COALESCE(u.estimated_cost_usd, 0)) ELSE NULL END"
+			rowCostWhens = append(rowCostWhens,
+				"WHEN u.cost_status = 'estimated' THEN COALESCE(u.estimated_cost_usd, 0)",
+				"WHEN u.estimated_cost_usd > 0 THEN u.estimated_cost_usd",
+			)
 		} else {
-			muEst = "CASE WHEN SUM(CASE WHEN u.estimated_cost_usd > 0 THEN 1 ELSE 0 END) > 0 THEN SUM(COALESCE(u.estimated_cost_usd, 0)) ELSE NULL END"
+			rowCostWhens = append(rowCostWhens,
+				"WHEN u.estimated_cost_usd > 0 THEN u.estimated_cost_usd",
+			)
+		}
+	}
+	muActual := "NULL"
+	muEst := "NULL"
+	if len(rowCostWhens) > 0 {
+		resolvedCostExpr := "CASE " + strings.Join(rowCostWhens, " ") + " ELSE NULL END"
+		if s.muHasActual {
+			hasActualCond := "u.actual_cost_usd > 0"
+			if s.muHasCostStatus {
+				hasActualCond = "u.cost_status IN ('actual','included') OR u.actual_cost_usd > 0"
+			}
+			muActual = fmt.Sprintf("CASE WHEN MAX(CASE WHEN %s THEN 1 ELSE 0 END) = 1 THEN SUM(%s) ELSE NULL END", hasActualCond, resolvedCostExpr)
+			if s.muHasEstimated {
+				muEst = fmt.Sprintf("CASE WHEN MAX(CASE WHEN %s THEN 1 ELSE 0 END) = 0 THEN SUM(%s) ELSE NULL END", hasActualCond, resolvedCostExpr)
+			}
+		} else if s.muHasEstimated {
+			muEst = fmt.Sprintf("SUM(%s)", resolvedCostExpr)
 		}
 	}
 	muStatus := "''"

@@ -42,6 +42,11 @@ const (
 // DefaultQuotaProviders are probed when no custom [quota.accounts.*] are set.
 var DefaultQuotaProviders = []string{"agy", "claude", "codex", "grok", "copilot"}
 
+// SupportedQuotaProviders are all providers accepted by [quota.accounts.*]
+// config validation and explicit --provider filters (including optional probes
+// kept out of DefaultQuotaProviders).
+var SupportedQuotaProviders = []string{"agy", "claude", "codex", "grok", "copilot", "gemini", "cursor"}
+
 // QuotaConfig holds [quota] and [quota.accounts.NAME] settings from config.toml.
 type QuotaConfig struct {
 	CacheTTL float64                        // seconds; 0 -> DefaultQuotaCacheTTL
@@ -50,7 +55,7 @@ type QuotaConfig struct {
 
 // QuotaAccountConfig defines one account to track under [quota.accounts.NAME].
 type QuotaAccountConfig struct {
-	Provider  string // agy, claude, codex, grok, copilot
+	Provider  string // agy, claude, codex, grok, copilot, gemini, cursor
 	ConfigDir string // optional CLAUDE_CONFIG_DIR
 	CodexHome string // optional CODEX_HOME
 	GrokHome  string // optional GROK_HOME
@@ -208,9 +213,9 @@ func loadQuotaConfig(config *ElasticConfig, path string, raw any) {
 						config.Errors = append(config.Errors, fmt.Sprintf("%s: unknown setting quota.accounts.%s.%s", path, name, ak))
 					}
 				}
-				if !contains(DefaultQuotaProviders, acc.Provider) {
+				if !contains(SupportedQuotaProviders, acc.Provider) {
 					config.Errors = append(config.Errors, fmt.Sprintf("%s: quota.accounts.%s.provider must be one of %s; ignored",
-						path, name, strings.Join(DefaultQuotaProviders, ", ")))
+						path, name, strings.Join(SupportedQuotaProviders, ", ")))
 					continue
 				}
 				qc.Accounts[name] = acc
@@ -1589,7 +1594,11 @@ func resolveQuotaTargets(cfg *ElasticConfig, providerFilter string) []quotaTarge
 			}
 		}
 	}
-	for _, p := range DefaultQuotaProviders {
+	candidates := DefaultQuotaProviders
+	if len(filter) > 0 {
+		candidates = SupportedQuotaProviders
+	}
+	for _, p := range candidates {
 		if covered[p] {
 			continue
 		}

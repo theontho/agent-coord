@@ -298,6 +298,111 @@ func cursorProjectSlugRepo(slug string) string {
 	return repoLabel(slug)
 }
 
+const cursorOverlapSlackSec = 300 // 5-minute clock/RPC slack when reconciling IDE DB vs dashboard cache
+
+type cursorTimeSpan struct {
+	minTS int64
+	maxTS int64
+}
+
+// cursorSourceCoverage tracks time periods and conversations already accounted
+// for by one Cursor source (IDE state.vscdb or dashboard/Tokscale cache) so
+// overlapping requests across sources are never double-counted.
+type cursorSourceCoverage struct {
+	spans      []cursorTimeSpan
+	convMinTS  map[string]int64
+	convMaxTS  map[string]int64
+	timestamps []int64 // sorted individual event timestamps
+}
+
+func (c *cursorSourceCoverage) addConvTS(convID string, ts int64) {
+	if convID == "" || ts <= 0 {
+		return
+	}
+	if c.convMinTS == nil {
+		c.convMinTS = map[string]int64{}
+		c.convMaxTS = map[string]int64{}
+	}
+	if prev, ok := c.convMinTS[convID]; !ok || ts < prev {
+		c.convMinTS[convID] = ts
+	}
+	if prev, ok := c.convMaxTS[convID]; !ok || ts > prev {
+		c.convMaxTS[convID] = ts
+	}
+}
+
+func (c *cursorSourceCoverage) addSpan(minTS, maxTS int64) {
+	if minTS <= 0 || maxTS <= 0 {
+		return
+	}
+	if maxTS < minTS {
+		minTS, maxTS = maxTS, minTS
+	}
+	c.spans = append(c.spans, cursorTimeSpan{minTS: minTS, maxTS: maxTS})
+}
+
+func (c *cursorSourceCoverage) covers(convID string, ts int64) bool {
+	if c == nil || ts <= 0 {
+		return false
+	}
+	if convID != "" {
+		if maxTS, ok := c.convMaxTS[convID]; ok {
+			minTS := c.convMinTS[convID]
+			if minTS <= 0 {
+				minTS = maxTS
+			}
+			if ts >= minTS-cursorOverlapSlackSec && ts <= maxTS+cursorOverlapSlackSec {
+				return true
+			}
+		}
+	}
+	for _, sp := range c.spans {
+		if ts >= sp.minTS-cursorOverlapSlackSec && ts <= sp.maxTS+cursorOverlapSlackSec {
+			return true
+		}
+	}
+	if len(c.timestamps) > 0 {
+		lo := ts - cursorOverlapSlackSec
+		hi := ts + cursorOverlapSlackSec
+		idx := sort.Search(len(c.timestamps), func(i int) bool { return c.timestamps[i] >= lo })
+		if idx < len(c.timestamps) && c.timestamps[idx] <= hi {
+			return true
+		}
+	}
+	return false
+}
+
+func (u *UsageTracker) buildCursorDBCoverageLocked(dbPaths []string) *cursorSourceCoverage {
+	cov := &cursorSourceCoverage{}
+	for _, dbPath := range dbPaths {
+		st := u.state.OpenCode["cursor:"+dbPath]
+		if st == nil || len(st.RecentIDs) == 0 {
+			continue
+		}
+		for k, ts := range st.RecentIDs {
+			if ts <= 0 {
+				continue
+			}
+			switch {
+			case strings.HasPrefix(k, "b:"):
+				rest := strings.TrimPrefix(k, "b:")
+				cid, _, _ := strings.Cut(rest, ":")
+				cov.addConvTS(cid, ts)
+				cov.timestamps = append(cov.timestamps, ts)
+			case strings.HasPrefix(k, "c:"):
+				cid := strings.TrimPrefix(k, "c:")
+				cov.addConvTS(cid, ts)
+				cov.timestamps = append(cov.timestamps, ts)
+			case strings.HasPrefix(k, "cs:"):
+				cid := strings.TrimPrefix(k, "cs:")
+				cov.addConvTS(cid, ts)
+			}
+		}
+	}
+	sort.Slice(cov.timestamps, func(i, j int) bool { return cov.timestamps[i] < cov.timestamps[j] })
+	return cov
+}
+
 // ---------------------------------------------------------------- main entry point
 
 // scanCursorLocked incrementally scans all local Cursor IDE and cursor-agent
@@ -309,13 +414,21 @@ func (u *UsageTracker) scanCursorLocked(cutoff int64) {
 		home = homeDir()
 	}
 
-	// 1. Cursor IDE state.vscdb databases (kind = "cursor").
-	for _, dbPath := range cursorStateDBPaths(home) {
-		u.scanCursorStateDBLocked(dbPath, cutoff)
-	}
+	stateDBs := cursorStateDBPaths(home)
+	dbCov := u.buildCursorDBCoverageLocked(stateDBs)
 
-	// 2. Local Cursor dashboard / Tokscale cache (kind = "cursor").
-	u.scanCursorTokscaleCacheLocked(cursorTokscaleCacheDir(home), cutoff)
+	// 1. Local Cursor dashboard / Tokscale cache (kind = "cursor").
+	//    Scanned before state.vscdb so the dashboard export is authoritative for
+	//    its covered period when both sources exist, while skipping rows that
+	//    overlap events already counted from state.vscdb on an earlier scan.
+	cacheCov := u.scanCursorTokscaleCacheLocked(cursorTokscaleCacheDir(home), cutoff, dbCov)
+
+	// 2. Cursor IDE state.vscdb databases (kind = "cursor").
+	//    Skips events covered by the dashboard/Tokscale cache while counting
+	//    IDE activity outside the cache's covered period.
+	for _, dbPath := range stateDBs {
+		u.scanCursorStateDBLocked(dbPath, cutoff, cacheCov)
+	}
 
 	// 3. Cursor Agent CLI JSONL transcripts (kind = "cursor-agent").
 	for _, path := range cursorTranscriptFiles(home) {
@@ -425,7 +538,7 @@ func parseSQLiteOptFloat(s string) (float64, bool) {
 	return f, true
 }
 
-func (u *UsageTracker) scanCursorStateDBLocked(dbPath string, cutoff int64) {
+func (u *UsageTracker) scanCursorStateDBLocked(dbPath string, cutoff int64, cacheCov *cursorSourceCoverage) {
 	info, err := os.Stat(dbPath)
 	if err != nil || info.IsDir() {
 		return
@@ -595,7 +708,11 @@ func (u *UsageTracker) scanCursorStateDBLocked(dbPath string, cutoff int64) {
 			composerHasBubbleUsage[composerID] = true
 
 			dedupeKey := "b:" + rest
+			suppKey := "s:" + rest
 			if _, done := st.RecentIDs[dedupeKey]; done {
+				continue
+			}
+			if _, supp := st.RecentIDs[suppKey]; supp {
 				continue
 			}
 			model := strings.TrimSpace(r[3])
@@ -621,6 +738,10 @@ func (u *UsageTracker) scanCursorStateDBLocked(dbPath string, cutoff int64) {
 			}
 			if ts == 0 {
 				ts = info.ModTime().Unix()
+			}
+			if cacheCov != nil && cacheCov.covers(composerID, ts) {
+				st.RecentIDs[suppKey] = ts
+				continue
 			}
 			st.RecentIDs[dedupeKey] = ts
 			if ts*1000 > st.CursorMS {
@@ -707,6 +828,17 @@ func (u *UsageTracker) scanCursorStateDBLocked(dbPath string, cutoff int64) {
 					us.Cost = &est
 				}
 			}
+			if cacheCov != nil && cacheCov.covers(cid, ts) {
+				continue
+			}
+			if prev := st.RecentIDs["c:"+cid]; ts > prev {
+				st.RecentIDs["c:"+cid] = ts
+			}
+			if c.CreatedTS > 0 {
+				if prev := st.RecentIDs["cs:"+cid]; prev == 0 || c.CreatedTS < prev {
+					st.RecentIDs["cs:"+cid] = c.CreatedTS
+				}
+			}
 			if ts >= cutoff {
 				u.addBucketLocked(ts, "cursor", model, composerRepo(cid), us)
 			}
@@ -715,10 +847,18 @@ func (u *UsageTracker) scanCursorStateDBLocked(dbPath string, cutoff int64) {
 
 	// Prune expired bubble keys and stale composer usageData keys.
 	for k, v := range st.RecentIDs {
-		if strings.HasPrefix(k, "b:") && v > 0 && v < cutoff {
+		if (strings.HasPrefix(k, "b:") || strings.HasPrefix(k, "s:") || strings.HasPrefix(k, "c:")) && v > 0 && v < cutoff {
 			delete(st.RecentIDs, k)
 		} else if strings.HasPrefix(k, "u:") && !activeUsageKeys[k] {
 			delete(st.RecentIDs, k)
+		}
+	}
+	for k := range st.RecentIDs {
+		if strings.HasPrefix(k, "cs:") {
+			cid := strings.TrimPrefix(k, "cs:")
+			if _, ok := st.RecentIDs["c:"+cid]; !ok {
+				delete(st.RecentIDs, k)
+			}
 		}
 	}
 	st.DBSize = info.Size()
@@ -732,24 +872,26 @@ func (u *UsageTracker) scanCursorStateDBLocked(dbPath string, cutoff int64) {
 
 type cursorCacheRow struct {
 	DedupeKey string
+	ConvID    string
 	TS        int64
 	Model     string
 	Usage     TokenUsage
 }
 
-func (u *UsageTracker) scanCursorTokscaleCacheLocked(cacheDir string, cutoff int64) {
+func (u *UsageTracker) scanCursorTokscaleCacheLocked(cacheDir string, cutoff int64, dbCov *cursorSourceCoverage) *cursorSourceCoverage {
 	if cacheDir == "" {
-		return
+		return nil
 	}
+	cov := &cursorSourceCoverage{}
 	jsonPath := filepath.Join(cacheDir, "usage.json")
 	if info, err := os.Stat(jsonPath); err == nil && !info.IsDir() {
 		// Authoritative JSON cache present: scan only usage.json (never combine with CSVs).
-		u.scanCursorCacheFileLocked(jsonPath, info, cutoff, parseCursorUsageJSONFile)
-		return
+		u.scanCursorCacheFileLocked(jsonPath, "cursor-cache:"+jsonPath, info, cutoff, dbCov, cov, parseCursorUsageJSONFile)
+		return cov
 	}
 	entries, err := os.ReadDir(cacheDir)
 	if err != nil {
-		return
+		return cov
 	}
 	var csvPaths []string
 	for _, e := range entries {
@@ -762,17 +904,52 @@ func (u *UsageTracker) scanCursorTokscaleCacheLocked(cacheDir string, cutoff int
 		}
 	}
 	sort.Strings(csvPaths)
+	// Share counted-event dedup state across all usage*.csv exports in cacheDir
+	// while keeping each file's size/mtime fingerprint separate.
+	sharedCSVKey := "cursor-cache-csv:" + filepath.Clean(cacheDir)
 	for _, p := range csvPaths {
 		if info, err := os.Stat(p); err == nil && !info.IsDir() {
-			u.scanCursorCacheFileLocked(p, info, cutoff, parseCursorUsageCSVFile)
+			u.scanCursorCacheFileLocked(p, sharedCSVKey, info, cutoff, dbCov, cov, parseCursorUsageCSVFile)
+		}
+	}
+	return cov
+}
+
+func collectCursorCacheFileCoverage(st *OpenCodeState, cov *cursorSourceCoverage) {
+	if st == nil || cov == nil || len(st.RecentIDs) == 0 {
+		return
+	}
+	spanMin := st.RecentIDs["span_min"]
+	spanMax := st.RecentIDs["span_max"]
+	if spanMin > 0 && spanMax > 0 {
+		cov.addSpan(spanMin, spanMax)
+	}
+	for k, ts := range st.RecentIDs {
+		if ts <= 0 {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(k, "conv:"):
+			cov.addConvTS(strings.TrimPrefix(k, "conv:"), ts)
+		case strings.HasPrefix(k, "cmin:"):
+			cov.addConvTS(strings.TrimPrefix(k, "cmin:"), ts)
 		}
 	}
 }
 
-func (u *UsageTracker) scanCursorCacheFileLocked(path string, info os.FileInfo, cutoff int64, parser func([]byte, *PriceTable) []cursorCacheRow) {
+func (u *UsageTracker) scanCursorCacheFileLocked(
+	path, dedupeStateKey string,
+	info os.FileInfo,
+	cutoff int64,
+	dbCov, cacheCov *cursorSourceCoverage,
+	parser func([]byte, *PriceTable) []cursorCacheRow,
+) {
 	stateKey := "cursor-cache:" + path
 	st := u.state.OpenCode[stateKey]
 	if st != nil && st.DBSize == info.Size() && st.DBMtime == info.ModTime().UnixNano() {
+		// Unchanged file: still surface its persisted covered time span / conversations
+		// so state.vscdb scanning knows this period is covered by the cache.
+		collectCursorCacheFileCoverage(st, cacheCov)
 		return
 	}
 	data, err := os.ReadFile(path)
@@ -786,24 +963,83 @@ func (u *UsageTracker) scanCursorCacheFileLocked(path string, info os.FileInfo, 
 	if st.RecentIDs == nil {
 		st.RecentIDs = map[string]int64{}
 	}
+	dedupeSt := st
+	if dedupeStateKey != "" && dedupeStateKey != stateKey {
+		dedupeSt = u.state.OpenCode[dedupeStateKey]
+		if dedupeSt == nil {
+			dedupeSt = &OpenCodeState{RecentIDs: map[string]int64{}}
+			u.state.OpenCode[dedupeStateKey] = dedupeSt
+		}
+		if dedupeSt.RecentIDs == nil {
+			dedupeSt.RecentIDs = map[string]int64{}
+		}
+		// Migrate any legacy per-file CSV dedup keys into the shared CSV dedup map.
+		for k, ts := range st.RecentIDs {
+			if strings.HasPrefix(k, "csv:") {
+				if _, exists := dedupeSt.RecentIDs[k]; !exists {
+					dedupeSt.RecentIDs[k] = ts
+				}
+				delete(st.RecentIDs, k)
+			}
+		}
+	}
+
 	rows := parser(data, u.prices)
+	var spanMin, spanMax int64
 	for _, r := range rows {
-		if _, done := st.RecentIDs[r.DedupeKey]; done {
+		if r.TS > 0 {
+			if spanMin == 0 || r.TS < spanMin {
+				spanMin = r.TS
+			}
+			if r.TS > spanMax {
+				spanMax = r.TS
+			}
+		}
+		if r.ConvID != "" && r.TS > 0 {
+			if prev := st.RecentIDs["conv:"+r.ConvID]; r.TS > prev {
+				st.RecentIDs["conv:"+r.ConvID] = r.TS
+			}
+			if prev := st.RecentIDs["cmin:"+r.ConvID]; prev == 0 || r.TS < prev {
+				st.RecentIDs["cmin:"+r.ConvID] = r.TS
+			}
+		}
+		if _, done := dedupeSt.RecentIDs[r.DedupeKey]; done {
 			continue
 		}
-		st.RecentIDs[r.DedupeKey] = r.TS
-		if r.TS*1000 > st.CursorMS {
-			st.CursorMS = r.TS * 1000
+		dedupeSt.RecentIDs[r.DedupeKey] = r.TS
+		if r.TS*1000 > dedupeSt.CursorMS {
+			dedupeSt.CursorMS = r.TS * 1000
+		}
+		if dbCov != nil && dbCov.covers(r.ConvID, r.TS) {
+			continue
 		}
 		if r.TS >= cutoff {
 			u.addBucketLocked(r.TS, "cursor", r.Model, "unknown", r.Usage)
 		}
 	}
-	for k, ts := range st.RecentIDs {
+	if spanMin > 0 && spanMax > 0 {
+		st.RecentIDs["span_min"] = spanMin
+		st.RecentIDs["span_max"] = spanMax
+	} else {
+		delete(st.RecentIDs, "span_min")
+		delete(st.RecentIDs, "span_max")
+	}
+	for k, ts := range dedupeSt.RecentIDs {
+		if k == "span_min" || k == "span_max" || strings.HasPrefix(k, "conv:") || strings.HasPrefix(k, "cmin:") {
+			continue
+		}
 		if ts > 0 && ts < cutoff {
-			delete(st.RecentIDs, k)
+			delete(dedupeSt.RecentIDs, k)
 		}
 	}
+	for k, ts := range st.RecentIDs {
+		if strings.HasPrefix(k, "conv:") && ts > 0 && ts < cutoff {
+			cid := strings.TrimPrefix(k, "conv:")
+			delete(st.RecentIDs, k)
+			delete(st.RecentIDs, "cmin:"+cid)
+		}
+	}
+	collectCursorCacheFileCoverage(st, cacheCov)
 	st.DBSize = info.Size()
 	st.DBMtime = info.ModTime().UnixNano()
 	u.dirty = true
@@ -938,10 +1174,12 @@ func parseCursorUsageJSONFile(data []byte, prices *PriceTable) []cursorCacheRow 
 			continue
 		}
 		if pr.usage.Cost == nil {
-			if est, ok := estimateCursorCost(prices, pr.model, pr.usage); ok {
-				pr.usage.Cost = &est
-			} else if hasCharged && chargedCents > 0 {
+			if hasCharged && chargedCents > 0 {
 				pr.usage.Cost = optCost(chargedCents/100.0, true)
+			} else if pr.usage.Total() > 0 {
+				if est, ok := estimateCursorCost(prices, pr.model, pr.usage); ok {
+					pr.usage.Cost = &est
+				}
 			}
 		}
 		if pr.rank == 0 && hasCharged {
@@ -990,14 +1228,19 @@ func parseCursorUsageJSONFile(data []byte, prices *PriceTable) []cursorCacheRow 
 		if pr.id != "" {
 			key = "id:" + pr.id
 		} else {
-			sig := fmt.Sprintf("%s|%d|%s|%d|%d|%d|%d",
+			costMC := int64(0)
+			if pr.usage.Cost != nil {
+				costMC = int64(math.Round(*pr.usage.Cost * 100000))
+			}
+			sig := fmt.Sprintf("%s|%d|%s|%d|%d|%d|%d|%d",
 				pr.convID, pr.ts, pr.model,
-				pr.usage.Input, pr.usage.Output, pr.usage.CacheRead, pr.usage.CacheWrite)
+				pr.usage.Input, pr.usage.Output, pr.usage.CacheRead, pr.usage.CacheWrite, costMC)
 			occ[sig]++
 			key = "h:" + fnvKey(fmt.Sprintf("%s#%d", sig, occ[sig]))
 		}
 		out = append(out, cursorCacheRow{
 			DedupeKey: key,
+			ConvID:    pr.convID,
 			TS:        pr.ts,
 			Model:     pr.model,
 			Usage:     pr.usage,

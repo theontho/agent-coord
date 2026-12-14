@@ -948,7 +948,9 @@ func parseAgyLine(line []byte, ctx *ParseCtx, prices *PriceTable, out *ParseOut)
 	if strAt(v, "source") != "MODEL" {
 		return
 	}
+	hasStep := false
 	if step, ok := floatAt(v, "step_index"); ok {
+		hasStep = true
 		s := int64(step)
 		if s <= ctx.Seq {
 			return
@@ -968,7 +970,15 @@ func parseAgyLine(line []byte, ctx *ParseCtx, prices *PriceTable, out *ParseOut)
 	if c, ok := prices.Estimate(model, us, PriceExtra{}); ok {
 		us.Cost = &c
 	}
-	emitUsage(ctx, out, parseUsageTime(v["created_at"]), model, us)
+	ts := parseUsageTime(v["created_at"])
+	if !hasStep {
+		key := fmt.Sprintf("agy:%d:%s:%d:%d:%d:%d", ts, model, us.Input, us.Output, us.CacheRead, us.Reasoning)
+		if contains(ctx.LastIDs, key) {
+			return
+		}
+		ctx.LastIDs = append(ctx.LastIDs, key)
+	}
+	emitUsage(ctx, out, ts, model, us)
 }
 
 // extractAgyModelSelection parses the model display name from an agy

@@ -302,3 +302,74 @@ func TestDesktopAgyTranscriptDedup(t *testing.T) {
 	assertEq(t, rep2.Rows[0].Output, int64(340))
 	assertEq(t, rep2.Rows[0].Turns, int64(4))
 }
+
+func TestDesktopAgyTwoWayDedupDesktopFirstThenCLI(t *testing.T) {
+	root := t.TempDir()
+	now := int64(1797200000)
+	tsISO := "2026-12-13T21:00:00Z"
+
+	mustWrite := func(rel, body string) string {
+		p := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	step := func(idx, inTok, outTok int) string {
+		return `{"source":"MODEL","step_index":` + strconv.Itoa(idx) + `,"model":"gemini-4-neon","created_at":"` + tsISO + `","input_tokens":` + strconv.Itoa(inTok) + `,"cache_read_tokens":0,"output_tokens":` + strconv.Itoa(outTok) + `,"thinking_tokens":0}`
+	}
+
+	// Scan 1: conversation tracked from Antigravity Desktop ONLY.
+	deskPath := mustWrite(".gemini/antigravity/brain/conv-two-way/.system_generated/logs/transcript_full.jsonl", step(1, 500, 100)+"\n")
+
+	statePath := filepath.Join(root, "state", "usage.json")
+	tr := newUsageTracker(UsageOptions{
+		StatePath: statePath,
+		HomeDir:   root,
+		ConfigDir: filepath.Join(root, "config"),
+	})
+	tr.Scan(now)
+
+	rep1 := tr.Query(7*86400, "agent", "agy", false, now)
+	assertEq(t, len(rep1.Rows), 1)
+	assertEq(t, rep1.Rows[0].Input, int64(500))
+	assertEq(t, rep1.Rows[0].Output, int64(100))
+	assertEq(t, rep1.Rows[0].Turns, int64(1))
+
+	// Scan 2: CLI mirror appears with step 1 (already counted) plus new step 2.
+	cliPath := mustWrite(".gemini/antigravity-cli/brain/conv-two-way/.system_generated/logs/transcript_full.jsonl",
+		step(1, 500, 100)+"\n"+step(2, 300, 50)+"\n")
+
+	tr2 := newUsageTracker(UsageOptions{
+		StatePath: statePath,
+		HomeDir:   root,
+		ConfigDir: filepath.Join(root, "config"),
+	})
+	tr2.Scan(now + 60)
+
+	rep2 := tr2.Query(7*86400, "agent", "agy", false, now+60)
+	assertEq(t, len(rep2.Rows), 1)
+	// Step 1 must NOT be double-counted; only step 2 (300/50) is added.
+	assertEq(t, rep2.Rows[0].Input, int64(800))
+	assertEq(t, rep2.Rows[0].Output, int64(150))
+	assertEq(t, rep2.Rows[0].Turns, int64(2))
+
+	// Desktop entry should have been retired in favor of the CLI owner.
+	tr2.mu.Lock()
+	_, hasDesk := tr2.state.Files[deskPath]
+	_, hasCLI := tr2.state.Files[cliPath]
+	tr2.mu.Unlock()
+	if hasDesk || !hasCLI {
+		t.Fatalf("expected ownership transfer from desktop to CLI, hasDesk=%v hasCLI=%v", hasDesk, hasCLI)
+	}
+
+	// Scan 3: rescanning unchanged files remains strictly idempotent.
+	tr2.Scan(now + 120)
+	rep3 := tr2.Query(7*86400, "agent", "agy", false, now+120)
+	assertEq(t, rep3.Totals.Input, int64(800))
+	assertEq(t, rep3.Totals.Output, int64(150))
+	assertEq(t, rep3.Totals.Turns, int64(2))
+}

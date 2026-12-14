@@ -345,25 +345,63 @@ type geminiLegacySession struct {
 	Messages    []geminiLegacyMessage `json:"messages"`
 }
 
-// collectLegacyJSONMsgIDs reads message IDs from a legacy .json session file
-// that was already tracked before Gemini CLI migrated it to a sibling .jsonl file,
-// preventing double-counting even for sessions older than seenRetentionSec.
-func collectLegacyJSONMsgIDs(jsonPath string) map[string]bool {
+// collectLegacyJSONMsgIDs reads message IDs that were actually consumed and
+// counted from a legacy .json session file before Gemini CLI migrated it to a
+// sibling .jsonl file. Pending messages (tokens == nil), zero-token messages,
+// and unconsumed messages at/after legacyTF.Ctx.Seq not recorded in LastIDs are
+// excluded so their completed JSONL records are not lost on migration.
+func collectLegacyJSONMsgIDs(jsonPath string, legacyTF *TrackedFile) map[string]bool {
+	if legacyTF == nil {
+		return nil
+	}
 	data, err := os.ReadFile(jsonPath)
 	if err != nil {
 		return nil
 	}
-	var doc struct {
-		Messages []struct {
-			ID string `json:"id"`
-		} `json:"messages"`
-	}
+	var doc geminiLegacySession
 	if json.Unmarshal(data, &doc) != nil || len(doc.Messages) == 0 {
 		return nil
 	}
-	out := make(map[string]bool, len(doc.Messages))
-	for _, m := range doc.Messages {
-		if m.ID != "" {
+	sessID := legacyTF.Ctx.Session
+	if sessID == "" {
+		sessID = doc.SessionID
+	}
+	consumed := int(legacyTF.Ctx.Seq)
+	if consumed < 0 {
+		consumed = 0
+	}
+	if consumed > len(doc.Messages) {
+		consumed = len(doc.Messages)
+	}
+	lastSet := make(map[string]bool, len(legacyTF.Ctx.LastIDs))
+	for _, id := range legacyTF.Ctx.LastIDs {
+		lastSet[id] = true
+	}
+	out := make(map[string]bool, consumed)
+	for i, m := range doc.Messages {
+		if m.ID == "" || m.Type != "gemini" || m.Tokens == nil {
+			continue
+		}
+		us := parseGeminiTokens(
+			m.Tokens.Input,
+			m.Tokens.Output,
+			m.Tokens.Cached,
+			m.Tokens.Thoughts,
+			m.Tokens.Tool,
+			m.Tokens.Total,
+			"",
+			nil,
+		)
+		if us.Total() == 0 {
+			continue
+		}
+		if i < consumed {
+			out[m.ID] = true
+			continue
+		}
+		ts := parseUsageTime(m.Timestamp)
+		key := geminiMessageDedupeKey(sessID, jsonPath, m.ID, ts, firstNonEmpty(m.Model, legacyTF.Ctx.Model), us)
+		if lastSet[key] {
 			out[m.ID] = true
 		}
 	}
@@ -439,6 +477,7 @@ func (u *UsageTracker) scanGeminiJSONLLocked(
 	var ctx ParseCtx
 	var offset int64
 	var migratedIDs map[string]bool
+	var migratedLegacyPath string
 	if tf != nil {
 		ctx = cloneParseCtx(tf.Ctx)
 		offset = tf.Offset
@@ -448,11 +487,14 @@ func (u *UsageTracker) scanGeminiJSONLLocked(
 		}
 	} else {
 		// One-time migration guard: if a legacy .json sibling was previously tracked,
-		// skip its already-counted message IDs when first reading the new .jsonl file.
+		// transfer its counted state and skip only its actually counted message IDs
+		// when first reading the new .jsonl file.
 		legacyPath := strings.TrimSuffix(sf.path, "l")
 		if legacyTF := u.state.Files[legacyPath]; legacyTF != nil {
-			migratedIDs = collectLegacyJSONMsgIDs(legacyPath)
-			ctx.LastIDs = append([]string(nil), legacyTF.Ctx.LastIDs...)
+			migratedIDs = collectLegacyJSONMsgIDs(legacyPath, legacyTF)
+			ctx = cloneParseCtx(legacyTF.Ctx)
+			ctx.Seq = 0
+			migratedLegacyPath = legacyPath
 		}
 	}
 
@@ -507,6 +549,9 @@ func (u *UsageTracker) scanGeminiJSONLLocked(
 	if tf == nil {
 		tf = &TrackedFile{Kind: "gemini"}
 		u.state.Files[sf.path] = tf
+		if migratedLegacyPath != "" {
+			delete(u.state.Files, migratedLegacyPath)
+		}
 	}
 	tf.Kind = "gemini"
 	tf.Offset = offset

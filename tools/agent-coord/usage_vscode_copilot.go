@@ -38,9 +38,8 @@ import (
 )
 
 const (
-	vscodeCopilotKind          = "vscode-copilot"
-	vscodeMaxTrackedRequestIDs = 1024
-	vscodeMaxPatchIndex        = 100000
+	vscodeCopilotKind   = "vscode-copilot"
+	vscodeMaxPatchIndex = 100000
 )
 
 // ---------------------------------------------------------------- discovery
@@ -724,7 +723,14 @@ func (u *UsageTracker) scanVSCodeCopilotFileLocked(path string, cutoff int64, ws
 	mtimeUnix := info.ModTime().Unix()
 
 	tf := u.state.Files[path]
-	if tf == nil && mtimeUnix < cutoff {
+	var migratedFrom string
+	if tf == nil && strings.EqualFold(filepath.Ext(path), ".jsonl") {
+		legacyPath := path[:len(path)-len(filepath.Ext(path))] + ".json"
+		if legacyTF := u.state.Files[legacyPath]; legacyTF != nil && legacyTF.Kind == vscodeCopilotKind {
+			migratedFrom = legacyPath
+		}
+	}
+	if tf == nil && migratedFrom == "" && mtimeUnix < cutoff {
 		return
 	}
 	if tf != nil && tf.Size == size && tf.MtimeNS == mtimeNS {
@@ -738,6 +744,14 @@ func (u *UsageTracker) scanVSCodeCopilotFileLocked(path string, cutoff int64, ws
 
 	if tf == nil {
 		tf = &TrackedFile{Kind: vscodeCopilotKind}
+		if migratedFrom != "" {
+			if legacyTF := u.state.Files[migratedFrom]; legacyTF != nil {
+				if doc.SessionID == "" || legacyTF.Ctx.Session == "" || doc.SessionID == legacyTF.Ctx.Session {
+					tf.Ctx = cloneParseCtx(legacyTF.Ctx)
+				}
+				delete(u.state.Files, migratedFrom)
+			}
+		}
 		u.state.Files[path] = tf
 	} else if doc.SessionID != "" && tf.Ctx.Session != "" && doc.SessionID != tf.Ctx.Session {
 		// Unlikely path reuse for a different session ID; reset per-session state.
@@ -799,9 +813,6 @@ func (u *UsageTracker) scanVSCodeCopilotFileLocked(path string, cutoff int64, ws
 
 		seenIDs[reqKey] = true
 		tf.Ctx.LastIDs = append(tf.Ctx.LastIDs, reqKey)
-		if len(tf.Ctx.LastIDs) > vscodeMaxTrackedRequestIDs {
-			tf.Ctx.LastIDs = tf.Ctx.LastIDs[len(tf.Ctx.LastIDs)-vscodeMaxTrackedRequestIDs:]
-		}
 		tf.Ctx.Seq++
 
 		setNonEmpty(&tf.Ctx.Model, model)

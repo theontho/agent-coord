@@ -317,6 +317,50 @@ func agyConversationID(path string) string {
 	return id
 }
 
+// transferAgyConversationLocked hands off an already-tracked Antigravity
+// conversation's cursor (Seq, Sum, metadata, LastIDs) when a mirror transcript
+// appears at newPath (e.g. ~/.gemini/antigravity-cli/brain/<conv> after the
+// conversation was first tracked from Desktop/IDE). Caller must hold u.mu.
+func (u *UsageTracker) transferAgyConversationLocked(newPath string) {
+	if u.state.Files[newPath] != nil {
+		return
+	}
+	info, err := os.Stat(newPath)
+	if err != nil || info.IsDir() {
+		return
+	}
+	convID := agyConversationID(newPath)
+	if convID == "" {
+		return
+	}
+	cleanNew := filepath.Clean(newPath)
+	var oldPath string
+	var oldTF *TrackedFile
+	for _, p := range sortedKeys(u.state.Files) {
+		tf := u.state.Files[p]
+		if tf == nil || tf.Kind != "agy" || filepath.Clean(p) == cleanNew {
+			continue
+		}
+		if agyConversationID(p) == convID {
+			oldPath = p
+			oldTF = tf
+			break
+		}
+	}
+	if oldTF == nil {
+		return
+	}
+	// Reset Offset/Size/MtimeNS to 0 so newPath is scanned from byte 0 while
+	// preserving Ctx.Seq (step_index) and Ctx.LastIDs so previously counted
+	// steps are skipped and only newer steps are added.
+	u.state.Files[newPath] = &TrackedFile{
+		Kind: "agy",
+		Ctx:  cloneParseCtx(oldTF.Ctx),
+	}
+	delete(u.state.Files, oldPath)
+	u.dirty = true
+}
+
 // discoverAgyDesktopFiles finds Antigravity Desktop and Antigravity IDE
 // transcript_full.jsonl files while deduplicating by conversation UUID against
 // already-tracked agy files (e.g. ~/.gemini/antigravity-cli/brain) and across
