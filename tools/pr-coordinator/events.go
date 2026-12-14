@@ -20,6 +20,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unicode"
@@ -28,10 +29,13 @@ import (
 )
 
 const (
-	eventsJournal         = "events_journal.json"
-	eventsDefaultConsumer = "supervisor"
-	eventsProducerLock    = "event-collect.lock"
-	eventsJournalLock     = "events-journal.lock"
+	eventsJournal             = "events_journal.json"
+	eventsDefaultConsumer     = "supervisor"
+	eventsProducerLock        = "event-collect.lock"
+	eventsJournalLock         = "events-journal.lock"
+	eventsMaxJournalEvents    = 1000
+	eventsRetainJournalEvents = 500
+	eventsMaxLegacySeen       = 2000
 )
 
 var eventsParkedLabels = map[string]bool{"check-later": true, "research-done": true, "hands-off": true}
@@ -96,6 +100,47 @@ func (j *Journal) supervisor() *Supervisor {
 		j.Supervisor = &Supervisor{}
 	}
 	return j.Supervisor
+}
+
+// compact drops already-consumed events from the front of the journal when
+// it grows past eventsMaxJournalEvents, preserving at least
+// eventsRetainJournalEvents recent events, shifting every consumer cursor
+// by the dropped count, and recording dropped IDs in LegacySeen so they
+// are never re-emitted.
+func (j *Journal) compact() bool {
+	if len(j.Events) <= eventsMaxJournalEvents || len(j.Consumers) == 0 {
+		return false
+	}
+	if _, ok := j.Consumers[eventsDefaultConsumer]; !ok {
+		return false
+	}
+	minCursor := len(j.Events)
+	for _, c := range j.Consumers {
+		minCursor = min(minCursor, max(c.Cursor, 0))
+	}
+	drop := min(minCursor, len(j.Events)-eventsRetainJournalEvents)
+	if drop <= 0 {
+		return false
+	}
+	seenLegacy := make(map[string]bool, len(j.LegacySeen)+drop)
+	for _, id := range j.LegacySeen {
+		seenLegacy[id] = true
+	}
+	for _, e := range j.Events[:drop] {
+		if !seenLegacy[e.ID] {
+			j.LegacySeen = append(j.LegacySeen, e.ID)
+			seenLegacy[e.ID] = true
+		}
+	}
+	if len(j.LegacySeen) > eventsMaxLegacySeen {
+		j.LegacySeen = append([]string(nil), j.LegacySeen[len(j.LegacySeen)-eventsMaxLegacySeen:]...)
+	}
+	j.Events = append([]Event(nil), j.Events[drop:]...)
+	for name, c := range j.Consumers {
+		c.Cursor = max(0, c.Cursor-drop)
+		j.Consumers[name] = c
+	}
+	return true
 }
 
 // MarshalJSON writes empty lists and objects rather than null.
@@ -170,18 +215,30 @@ func eventsIgnoredChecks() []string {
 	return []string{P.Cfg.Certification.StatusPrefix}
 }
 
+// eventsGhCapture runs gh and returns its stdout plus any stderr warning
+// from a nonzero exit without touching app.Stderr (safe for parallel callers).
+func eventsGhCapture(ctx context.Context, args ...string) (stdout, warn string, err error) {
+	r, err := runCapture(ctx, GhArgv(args...), 90*time.Second)
+	if err != nil {
+		return "", "", err
+	}
+	if r.Code != 0 {
+		return "", strings.TrimSpace(r.Stderr), nil
+	}
+	return r.Stdout, "", nil
+}
+
 // eventsGh runs gh and returns its output. A failed gh call is reported on
 // standard error and yields ""; only a gh that cannot run is an error.
 func eventsGh(ctx context.Context, args ...string) (string, error) {
-	r, err := runCapture(ctx, GhArgv(args...), 90*time.Second)
+	out, warn, err := eventsGhCapture(ctx, args...)
 	if err != nil {
 		return "", err
 	}
-	if r.Code != 0 {
-		fmt.Fprintf(app.Stderr, "events: %s\n", strings.TrimSpace(r.Stderr))
-		return "", nil
+	if warn != "" {
+		fmt.Fprintf(app.Stderr, "events: %s\n", warn)
 	}
-	return r.Stdout, nil
+	return out, nil
 }
 
 // eventsKnownChecks are the failing checks already assigned: the
@@ -201,17 +258,24 @@ func eventsKnownChecks() map[string]bool {
 	return known
 }
 
-func eventsMainFailures(ctx context.Context) ([]eventItem, error) {
-	out, err := eventsGh(ctx, "api", fmt.Sprintf("repos/%s/commits/%s", P.Repo, P.Base), "--jq", ".sha")
+func eventsMainFailures(ctx context.Context) ([]eventItem, []string, error) {
+	var warns []string
+	out, warn, err := eventsGhCapture(ctx, "api", fmt.Sprintf("repos/%s/commits/%s", P.Repo, P.Base), "--jq", ".sha")
+	if warn != "" {
+		warns = append(warns, warn)
+	}
 	sha := strings.TrimSpace(out)
 	if err != nil || sha == "" {
-		return nil, err
+		return nil, warns, err
 	}
-	runs, err := eventsGh(ctx, "api", fmt.Sprintf("repos/%s/commits/%s/check-runs?per_page=100", P.Repo, sha), "--paginate", "--jq",
+	runs, warn, err := eventsGhCapture(ctx, "api", fmt.Sprintf("repos/%s/commits/%s/check-runs?per_page=100", P.Repo, sha), "--paginate", "--jq",
 		`.check_runs[] | select(.status=="completed" and (.conclusion=="failure" or .conclusion=="timed_out"))`+
 			` | "\(.name)\t\(.html_url)"`)
+	if warn != "" {
+		warns = append(warns, warn)
+	}
 	if err != nil {
-		return nil, err
+		return nil, warns, err
 	}
 	known := eventsKnownChecks()
 	ignored := eventsIgnoredChecks()
@@ -226,7 +290,7 @@ func eventsMainFailures(ctx context.Context) ([]eventItem, error) {
 			fmt.Sprintf("MAIN RED: '%s' failed on main %s — %s", name, runePrefix(sha, 9), url),
 		})
 	}
-	return events, nil
+	return events, warns, nil
 }
 
 // eventsQueueResponse is the part of the merge-queue removals query read.
@@ -249,19 +313,23 @@ type eventsQueueResponse struct {
 	} `json:"data"`
 }
 
-func eventsQueueRemovals(ctx context.Context) ([]eventItem, error) {
+func eventsQueueRemovals(ctx context.Context) ([]eventItem, []string, error) {
 	q := `{repository(owner:"__OWNER__",name:"__REPO__"){pullRequests(states:OPEN,first:60,` +
 		"orderBy:{field:UPDATED_AT,direction:DESC}){nodes{number title timelineItems(last:1," +
 		"itemTypes:[REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{... on RemovedFromMergeQueueEvent{reason createdAt}}}}}}}"
 	q = strings.ReplaceAll(q, "__OWNER__", P.RepoOwner)
 	q = strings.ReplaceAll(q, "__REPO__", P.RepoName)
-	out, err := eventsGh(ctx, "api", "graphql", "-f", "query="+q)
+	var warns []string
+	out, warn, err := eventsGhCapture(ctx, "api", "graphql", "-f", "query="+q)
+	if warn != "" {
+		warns = append(warns, warn)
+	}
 	if err != nil || out == "" {
-		return nil, err
+		return nil, warns, err
 	}
 	var resp eventsQueueResponse
 	if err := json.Unmarshal([]byte(out), &resp); err != nil {
-		return nil, fmt.Errorf("merge queue removals: %w", err)
+		return nil, warns, fmt.Errorf("merge queue removals: %w", err)
 	}
 	var events []eventItem
 	for _, pr := range resp.Data.Repository.PullRequests.Nodes {
@@ -276,7 +344,7 @@ func eventsQueueRemovals(ctx context.Context) ([]eventItem, error) {
 			})
 		}
 	}
-	return events, nil
+	return events, warns, nil
 }
 
 func eventsAnswers() ([]eventItem, error) {
@@ -398,13 +466,14 @@ func eventsIdleHosts(s *state.State, project *Project, now float64) []eventItem 
 	return events
 }
 
-var eventsSignedInLoginCache string
-
-// eventsSignedInLogin caches only a successful lookup so a transient gh
-// failure is retried. It returns "" when unknown.
+// eventsSignedInLogin caches only a successful lookup on P so a transient gh
+// failure is retried and project switches start fresh. It returns "" when unknown.
 func eventsSignedInLogin(ctx context.Context) string {
-	if eventsSignedInLoginCache != "" {
-		return eventsSignedInLoginCache
+	P.signedInLoginMu.Lock()
+	cached := P.signedInLogin
+	P.signedInLoginMu.Unlock()
+	if cached != "" {
+		return cached
 	}
 	out, err := eventsGh(ctx, "api", "user", "--jq", ".login")
 	if err != nil {
@@ -415,8 +484,11 @@ func eventsSignedInLogin(ctx context.Context) string {
 	if login == "" || login == "null" || strings.IndexFunc(login, unicode.IsSpace) >= 0 {
 		return ""
 	}
-	eventsSignedInLoginCache = casefold(login)
-	return eventsSignedInLoginCache
+	folded := casefold(login)
+	P.signedInLoginMu.Lock()
+	P.signedInLogin = folded
+	P.signedInLoginMu.Unlock()
+	return folded
 }
 
 // eventsIssue is a row of `gh issue list --json number,state,labels,author`.
@@ -552,15 +624,34 @@ func eventsCollect(ctx context.Context, legacyBaseline bool) error {
 		events = append(events, found...)
 	}
 	events = append(events, eventsReviewEscalations()...)
-	for _, source := range []func(context.Context) ([]eventItem, error){eventsMainFailures, eventsQueueRemovals} {
-		found, err := source(ctx)
-		if err != nil {
+	type ghResult struct {
+		items []eventItem
+		warns []string
+		err   error
+	}
+	ghSources := []func(context.Context) ([]eventItem, []string, error){eventsMainFailures, eventsQueueRemovals}
+	ghResults := make([]ghResult, len(ghSources))
+	var wg sync.WaitGroup
+	for i, src := range ghSources {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			items, warns, err := src(ctx)
+			ghResults[i] = ghResult{items: items, warns: warns, err: err}
+		}()
+	}
+	wg.Wait()
+	for _, res := range ghResults {
+		for _, w := range res.warns {
+			fmt.Fprintf(app.Stderr, "events: %s\n", w)
+		}
+		if res.err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			fmt.Fprintf(app.Stderr, "events: %v\n", err)
+			fmt.Fprintf(app.Stderr, "events: %v\n", res.err)
 		}
-		events = append(events, found...)
+		events = append(events, res.items...)
 	}
 	events = append(events, eventsIdleHosts(eventsLoadState(), P, UnixNow())...)
 
@@ -592,6 +683,9 @@ func eventsCollect(ctx context.Context, legacyBaseline bool) error {
 				seen[e.Key] = true
 				changed = true
 			}
+		}
+		if j.compact() {
+			changed = true
 		}
 		return changed, nil
 	})
@@ -717,17 +811,132 @@ func eventsWrite(text string) error {
 	return nil
 }
 
+// jsonArrayTail scans a JSON array without allocating per-element wrappers,
+// returning the total element count and raw slices for elements at index >= start.
+func jsonArrayTail(b []byte, start int) (total int, tail [][]byte, ok bool) {
+	i, n := 0, len(b)
+	for i < n && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r') {
+		i++
+	}
+	if i >= n || b[i] != '[' {
+		return 0, nil, false
+	}
+	i++
+	for {
+		for i < n && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r') {
+			i++
+		}
+		if i >= n {
+			return 0, nil, false
+		}
+		if b[i] == ']' {
+			return total, tail, true
+		}
+		if total > 0 {
+			if b[i] != ',' {
+				return 0, nil, false
+			}
+			i++
+			for i < n && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r') {
+				i++
+			}
+			if i >= n {
+				return 0, nil, false
+			}
+		}
+		elemStart := i
+		switch b[i] {
+		case '"':
+			i++
+			for i < n && b[i] != '"' {
+				if b[i] == '\\' {
+					i += 2
+					continue
+				}
+				i++
+			}
+			if i >= n {
+				return 0, nil, false
+			}
+			i++
+		case '{', '[':
+			depth := 1
+			i++
+			for i < n && depth > 0 {
+				switch b[i] {
+				case '"':
+					i++
+					for i < n && b[i] != '"' {
+						if b[i] == '\\' {
+							i += 2
+							continue
+						}
+						i++
+					}
+					if i >= n {
+						return 0, nil, false
+					}
+				case '{', '[':
+					depth++
+				case '}', ']':
+					depth--
+				}
+				i++
+			}
+			if depth != 0 {
+				return 0, nil, false
+			}
+		default:
+			for i < n && b[i] != ',' && b[i] != ']' && b[i] != ' ' && b[i] != '\t' && b[i] != '\n' && b[i] != '\r' {
+				i++
+			}
+		}
+		if total >= start {
+			tail = append(tail, b[elemStart:i])
+		}
+		total++
+	}
+}
+
 // eventsDeliver prints the events after consumer's cursor and advances the
 // cursor; it reports whether there were any.
 func eventsDeliver(consumer string, asJSON bool) (bool, error) {
-	j, _, err := readJournal()
-	if err != nil {
+	var view struct {
+		Events    json.RawMessage     `json:"events"`
+		Consumers map[string]Consumer `json:"consumers"`
+	}
+	if err := state.ReadJSON(eventsJournalPath(), &view); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
 		return false, err
 	}
-	cursor := min(max(j.Consumers[consumer].Cursor, 0), len(j.Events))
-	batch := j.Events[cursor:]
-	if len(batch) == 0 {
-		return false, nil
+	wantCursor := max(view.Consumers[consumer].Cursor, 0)
+	var batch []Event
+	var cursor int
+	if total, rawTail, ok := jsonArrayTail(view.Events, wantCursor); ok {
+		cursor = min(wantCursor, total)
+		if len(rawTail) == 0 {
+			return false, nil
+		}
+		batch = make([]Event, len(rawTail))
+		for i, raw := range rawTail {
+			if err := json.Unmarshal(raw, &batch[i]); err != nil {
+				return false, fmt.Errorf("%s: %w", eventsJournalPath(), err)
+			}
+		}
+	} else {
+		var all []Event
+		if len(view.Events) > 0 {
+			if err := json.Unmarshal(view.Events, &all); err != nil {
+				return false, fmt.Errorf("%s: %w", eventsJournalPath(), err)
+			}
+		}
+		cursor = min(wantCursor, len(all))
+		batch = all[cursor:]
+		if len(batch) == 0 {
+			return false, nil
+		}
 	}
 	var body string
 	if asJSON {
@@ -749,11 +958,12 @@ func eventsDeliver(consumer string, asJSON bool) (bool, error) {
 	}
 	// The waiter lock keeps reads for this consumer exclusive even while the
 	// producer appends to the journal.
-	err = updateJournal(func(j *Journal, _ bool) (bool, error) {
+	err := updateJournal(func(j *Journal, _ bool) (bool, error) {
 		if j.Consumers == nil {
 			j.Consumers = map[string]Consumer{}
 		}
 		j.Consumers[consumer] = Consumer{Cursor: cursor + len(batch), LastConsumed: eventsTimestamp()}
+		j.compact()
 		return true, nil
 	})
 	return true, err
@@ -769,7 +979,7 @@ func eventsWaitForEvents(ctx context.Context, consumer string, asJSON bool, inte
 	path := eventsJournalPath()
 	for {
 		if fi, err := os.Stat(path); err == nil {
-			if previous == nil || !os.SameFile(previous, fi) || !previous.ModTime().Equal(fi.ModTime()) {
+			if previous == nil || !os.SameFile(previous, fi) || !previous.ModTime().Equal(fi.ModTime()) || previous.Size() != fi.Size() {
 				delivered, err := eventsDeliver(consumer, asJSON)
 				if err != nil || delivered {
 					return err

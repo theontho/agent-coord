@@ -234,7 +234,9 @@ func coordMain(argv []string) int {
 		case "headline":
 			s.Headline = text
 		case "sync":
-			if err := coordSync(s); err != nil {
+			ctx, stop := signalContext()
+			defer stop()
+			if err := coordSync(ctx, s); err != nil {
 				return err
 			}
 		}
@@ -379,7 +381,7 @@ func coordAnswers() error {
 }
 
 // coordSync refreshes the tracked PRs' titles and stages from GitHub.
-func coordSync(s *state.State) error {
+func coordSync(ctx context.Context, s *state.State) error {
 	var listed []struct {
 		Number int    `json:"number"`
 		Title  string `json:"title"`
@@ -390,7 +392,7 @@ func coordSync(s *state.State) error {
 			Name string `json:"name"`
 		} `json:"labels"`
 	}
-	if err := ghJSON(context.Background(), &listed, "pr", "list", "--state", "open", "--limit", "100", "--json", "number,title,author,labels"); err != nil {
+	if err := ghJSON(ctx, &listed, "pr", "list", "--state", "open", "--limit", "100", "--json", "number,title,author,labels"); err != nil {
 		return err
 	}
 	open := map[int]string{}
@@ -409,17 +411,31 @@ func coordSync(s *state.State) error {
 			open[pr.Number] = pr.Title
 		}
 	}
+	var missing []int
 	for i := range s.PRs {
 		pr := &s.PRs[i]
 		if _, ok := open[pr.Number]; ok || pr.Stage == "merged" || pr.Stage == "closed" {
 			continue
 		}
-		res, err := runCapture(context.Background(), GhArgv("pr", "view", strconv.Itoa(pr.Number), "--json", "state", "--jq", ".state"), 0)
-		if err != nil {
+		missing = append(missing, i)
+	}
+	if len(missing) > 0 {
+		stages := make([]string, len(missing))
+		if err := parallel(len(missing), 6, func(k int) error {
+			pr := &s.PRs[missing[k]]
+			res, err := runCapture(ctx, GhArgv("pr", "view", strconv.Itoa(pr.Number), "--json", "state", "--jq", ".state"), ghTimeout)
+			if err != nil {
+				return err
+			}
+			stages[k] = strings.ToLower(strings.TrimSpace(res.Stdout))
+			return nil
+		}); err != nil {
 			return err
 		}
-		if st := strings.ToLower(strings.TrimSpace(res.Stdout)); st != "" {
-			pr.Stage = st
+		for k, idx := range missing {
+			if stages[k] != "" {
+				s.PRs[idx].Stage = stages[k]
+			}
 		}
 	}
 	for _, n := range order {

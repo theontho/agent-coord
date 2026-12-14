@@ -11,7 +11,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"strconv"
 	"strings"
 )
@@ -72,7 +71,7 @@ func (r *workflowRun) id() string { return strconv.FormatInt(r.ID, 10) }
 
 // cancelStaleRun returns the output of a successful command, else "".
 func cancelStaleRun(ctx context.Context, argv []string) (string, error) {
-	r, err := runCaptureIn(ctx, argv, CmdOpts{})
+	r, err := runCaptureIn(ctx, argv, CmdOpts{Timeout: ghTimeout})
 	if err != nil || r.Code != 0 {
 		return "", err
 	}
@@ -156,25 +155,9 @@ func cancelStale(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	type proc struct {
-		pid, parent int
-		args        string
-	}
-	var table []proc
-	listing, err := cancelStaleRun(ctx, []string{"ps", "-eo", "pid=,ppid=,args="})
+	table, err := listProcesses(ctx)
 	if err != nil {
 		return err
-	}
-	for _, x := range splitLines(listing) {
-		parts := splitFieldsN(x, 2)
-		if len(parts) != 3 {
-			continue
-		}
-		pid, err1 := strconv.Atoi(parts[0])
-		parent, err2 := strconv.Atoi(parts[1])
-		if err1 == nil && err2 == nil {
-			table = append(table, proc{pid, parent, parts[2]})
-		}
 	}
 	stopped := map[int]bool{}
 	for _, c := range s.Certs {
@@ -220,7 +203,7 @@ func cancelStale(ctx context.Context) error {
 				continue
 			}
 			// the controller marks the status `error` and cleans up the worker
-			if process, err := os.FindProcess(t.pid); err == nil && process.Signal(sigTERM) == nil {
+			if cancelStaleSignal(t.pid, sigTERM) {
 				stopped[t.pid] = true
 				if err := cancelStaleLog(ctx, fmt.Sprintf("stale: stopped %s certification of #%d at %s (head is now %s)",
 					c.Target, c.PR, c.SHA, p.HeadRefOid[:min(9, len(p.HeadRefOid))])); err != nil {
@@ -231,6 +214,10 @@ func cancelStale(ctx context.Context) error {
 	}
 	return nil
 }
+
+// cancelStaleSignal delivers a signal to a matched stale worker process;
+// tests replace it to avoid signalling real OS PIDs.
+var cancelStaleSignal = signalProcess
 
 // cancelStaleMatches reports a process the certification may be stopped
 // through (certification.cancel_process_matches).

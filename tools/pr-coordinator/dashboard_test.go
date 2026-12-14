@@ -231,8 +231,7 @@ func agentsStartDashboard(c *Fixture, extra ...string) *agentsServer {
 			readOnly = true
 		}
 	}
-	Patch(t, &dashboardReadOnly, readOnly)
-	server := httptest.NewServer(dashboardHandler{})
+	server := httptest.NewServer(dashboardHandler{readOnly: readOnly})
 	t.Cleanup(server.Close)
 	return &agentsServer{url: server.URL}
 }
@@ -408,5 +407,61 @@ func TestDashboardServesAnEmptyDataDirectory(t *testing.T) {
 	// Read-only by default: answers are refused.
 	if r := server.do(t, "POST", "/answer", "id=1&answer=x&token=y", -1); r.status != 404 {
 		t.Fatalf("%+v", r)
+	}
+}
+
+func TestDashboardStateJSONSkipsUnrelatedFilesAndAcceptsChunkedAnswer(t *testing.T) {
+	c := NewFixture(t)
+	c.AppendConfig("\n[dashboard]\nallow_answers = true\n")
+	if err := os.MkdirAll(c.Data, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	c.WriteFile(c.DataPath("state.json"), `{"updated":"2026-01-02 10:00","prs":[],"machines":[],"log":[]}`)
+	c.WriteFile(c.DataPath("questions.json"), `[{"id":1,"question":"Ship it?"}]`)
+	// Corrupt unrelated files that /state.json must not read.
+	c.WriteFile(c.DataPath("lifecycle.json"), `{corrupt`)
+	c.WriteFile(c.DataPath("train.json"), `{corrupt`)
+	c.WriteFile(c.DataPath("events_journal.json"), `{corrupt`)
+
+	server := agentsStartDashboard(c)
+	snap := server.do(t, "GET", "/state.json", "", -1)
+	if snap.status != 200 || !strings.Contains(snap.body, `"updated":"2026-01-02 10:00"`) {
+		t.Fatalf("unexpected /state.json: %+v", snap)
+	}
+
+	// Chunked POST (ContentLength = -1) with valid token succeeds.
+	chunkedReq, err := http.NewRequest("POST", server.url+"/answer", io.NopCloser(strings.NewReader("id=1&answer=chunked+ok&token="+dashboardAnswerToken)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunkedReq.ContentLength = -1
+	chunkedReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resp, err := agentsNoRedirect.Do(chunkedReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("chunked POST status = %d, want 303", resp.StatusCode)
+	}
+	qs := readJSONFile[[]state.Question](t, c.DataPath("questions.json"))
+	if len(qs) != 1 || qs[0].Answer != "chunked ok" {
+		t.Fatalf("questions = %+v", qs)
+	}
+
+	// Oversized chunked POST is rejected cleanly with 400.
+	bigReq, err := http.NewRequest("POST", server.url+"/answer", io.NopCloser(strings.NewReader(strings.Repeat("x", maxDashboardAnswerBytes+5))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bigReq.ContentLength = -1
+	resp2, err := agentsNoRedirect.Do(bigReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body2, _ := io.ReadAll(resp2.Body)
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusBadRequest || string(body2) != "invalid answer length" {
+		t.Fatalf("oversized chunked POST: status=%d body=%q", resp2.StatusCode, string(body2))
 	}
 }

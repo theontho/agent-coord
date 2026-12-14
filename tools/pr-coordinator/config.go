@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/config"
@@ -39,6 +40,9 @@ type Project struct {
 	Data       string
 	// generatedFull fully matches any lane.generated pattern.
 	generatedFull *regexp.Regexp
+	// signedInLogin caches the GitHub viewer login for this project.
+	signedInLoginMu sync.Mutex
+	signedInLogin   string
 }
 
 // P is the selected project: runMain replaces the default project's

@@ -61,43 +61,115 @@ func structFieldMap(t reflect.Type) *structFields {
 }
 
 // decodeKeep decodes data into v (a pointer to a struct) and keeps the
-// keys v does not model in extra, parsing the JSON object once.
+// keys v does not model in extra, decoding known fields in one pass and
+// scanning top-level keys without allocating a map when no extra or
+// empty keys are present.
 func decodeKeep(data []byte, v any, extra *Extra) error {
 	trimmed := bytes.TrimSpace(data)
 	if bytes.Equal(trimmed, []byte("null")) {
 		*extra = nil
 		return nil
 	}
-	var all map[string]json.RawMessage
-	if err := json.Unmarshal(trimmed, &all); err != nil {
+	if err := json.Unmarshal(trimmed, v); err != nil {
 		return err
 	}
-	rv := reflect.ValueOf(v).Elem()
-	sf := structFieldMap(rv.Type())
-	*extra = nil
-	for k, raw := range all {
-		idx, ok := sf.exact[k]
-		if !ok {
-			idx, ok = sf.fold[strings.ToLower(k)]
-		}
-		if ok {
-			if err := json.Unmarshal(raw, rv.Field(idx).Addr().Interface()); err != nil {
-				return err
-			}
-			if isEmpty(raw) {
-				if *extra == nil {
-					*extra = Extra{}
-				}
-				(*extra)[k] = raw
-			}
-			continue
-		}
-		if *extra == nil {
-			*extra = Extra{}
-		}
-		(*extra)[k] = raw
-	}
+	sf := structFieldMap(reflect.TypeOf(v).Elem())
+	*extra = scanKeepExtra(trimmed, sf)
 	return nil
+}
+
+// scanKeepExtra scans a validated top-level JSON object for keys not modelled
+// by sf or modelled keys holding an empty JSON value. It allocates nothing
+// when all keys are modelled and non-empty.
+func scanKeepExtra(b []byte, sf *structFields) Extra {
+	i, n := 0, len(b)
+	for i < n && b[i] != '{' {
+		i++
+	}
+	if i >= n {
+		return nil
+	}
+	i++ // skip '{'
+	var extra Extra
+	for i < n {
+		for i < n && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r' || b[i] == ',') {
+			i++
+		}
+		if i >= n || b[i] == '}' {
+			break
+		}
+		if b[i] != '"' {
+			break
+		}
+		start := i
+		i++
+		escaped := false
+		for i < n && b[i] != '"' {
+			if b[i] == '\\' {
+				escaped = true
+				i += 2
+				continue
+			}
+			i++
+		}
+		if i >= n {
+			break
+		}
+		end := i + 1
+		i = end
+		// Skip whitespace and ':'.
+		for i < n && b[i] != ':' {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		i++
+		for i < n && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r') {
+			i++
+		}
+		valStart := i
+		valEnd := skipJSONValue(b, valStart)
+		i = valEnd
+		valBytes := b[valStart:valEnd]
+
+		if !escaped {
+			keyBytes := b[start+1 : end-1]
+			_, known := sf.exact[string(keyBytes)]
+			if !known {
+				_, known = sf.fold[strings.ToLower(string(keyBytes))]
+			}
+			if !known || isEmpty(valBytes) {
+				if extra == nil {
+					extra = Extra{}
+				}
+				extra[string(keyBytes)] = json.RawMessage(bytes.Clone(valBytes))
+			} else if extra != nil {
+				delete(extra, string(keyBytes))
+			}
+		} else {
+			var key string
+			if json.Unmarshal(b[start:end], &key) != nil {
+				continue
+			}
+			_, known := sf.exact[key]
+			if !known {
+				_, known = sf.fold[strings.ToLower(key)]
+			}
+			if !known || isEmpty(valBytes) {
+				if extra == nil {
+					extra = Extra{}
+				}
+				extra[key] = json.RawMessage(bytes.Clone(valBytes))
+			} else if extra != nil {
+				delete(extra, key)
+			}
+		}
+	}
+	if len(extra) == 0 {
+		return nil
+	}
+	return extra
 }
 
 // isEmpty reports whether raw is an empty JSON value.
@@ -236,30 +308,72 @@ func skipJSONValue(b []byte, i int) int {
 	}
 }
 
+const maxPooledBuf = 1 << 20 // 1 MiB
+
+type pooledEncoder struct {
+	buf bytes.Buffer
+	enc *json.Encoder
+}
+
+var marshalPool = sync.Pool{
+	New: func() any {
+		pe := &pooledEncoder{}
+		pe.enc = json.NewEncoder(&pe.buf)
+		pe.enc.SetEscapeHTML(false)
+		return pe
+	},
+}
+
+var indentMarshalPool = sync.Pool{
+	New: func() any {
+		pe := &pooledEncoder{}
+		pe.enc = json.NewEncoder(&pe.buf)
+		pe.enc.SetEscapeHTML(false)
+		pe.enc.SetIndent("", " ")
+		return pe
+	},
+}
+
+func putPooledEncoder(pool *sync.Pool, pe *pooledEncoder) {
+	if pe.buf.Cap() <= maxPooledBuf {
+		pe.buf.Reset()
+		pool.Put(pe)
+	}
+}
+
 // encodeKeep encodes v (a struct) followed by the keys in extra that it
 // did not write.
 func encodeKeep(v any, extra Extra) ([]byte, error) {
-	b, err := Marshal(v)
-	if err != nil || len(extra) == 0 {
-		return b, err
+	if len(extra) == 0 {
+		return Marshal(v)
 	}
+	pe := marshalPool.Get().(*pooledEncoder)
+	pe.buf.Reset()
+	if err := pe.enc.Encode(v); err != nil {
+		return nil, err
+	}
+	b := bytes.TrimSuffix(pe.buf.Bytes(), []byte("\n"))
 	written := topLevelKeysPresent(b, extra)
-	out := bytes.NewBuffer(b[:len(b)-1]) // drop the closing brace
+	pe.buf.Truncate(len(b) - 1) // drop the closing brace
 	first := len(b) == 2
 	for _, k := range slices.Sorted(maps.Keys(extra)) {
 		if written[k] {
 			continue
 		}
 		if !first {
-			out.WriteByte(',')
+			pe.buf.WriteByte(',')
 		}
 		first = false
-		out.Write(appendJSONString(nil, k))
-		out.WriteByte(':')
-		out.Write(extra[k])
+		pe.buf.Write(appendJSONString(nil, k))
+		pe.buf.WriteByte(':')
+		pe.buf.Write(extra[k])
 	}
-	out.WriteByte('}')
-	return out.Bytes(), nil
+	pe.buf.WriteByte('}')
+	raw := pe.buf.Bytes()
+	out := make([]byte, len(raw))
+	copy(out, raw)
+	putPooledEncoder(&marshalPool, pe)
+	return out, nil
 }
 
 // appendJSONString appends s as a JSON string without HTML escaping.
@@ -291,11 +405,14 @@ func appendJSONFloat(dst []byte, f float64) []byte {
 // Marshal is json.Marshal without HTML escaping: the data files are read
 // by people and tools, never embedded in HTML.
 func Marshal(v any) ([]byte, error) {
-	var b bytes.Buffer
-	enc := json.NewEncoder(&b)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(v); err != nil {
+	pe := marshalPool.Get().(*pooledEncoder)
+	pe.buf.Reset()
+	if err := pe.enc.Encode(v); err != nil {
 		return nil, err
 	}
-	return bytes.TrimSuffix(b.Bytes(), []byte("\n")), nil
+	raw := bytes.TrimSuffix(pe.buf.Bytes(), []byte("\n"))
+	out := make([]byte, len(raw))
+	copy(out, raw)
+	putPooledEncoder(&marshalPool, pe)
+	return out, nil
 }

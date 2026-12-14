@@ -20,9 +20,18 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
+)
+
+const (
+	maxDashboardAnswerBytes    = 20000
+	dashboardReadHeaderTimeout = 10 * time.Second
+	dashboardReadTimeout       = 30 * time.Second
+	dashboardWriteTimeout      = 60 * time.Second
+	dashboardIdleTimeout       = 120 * time.Second
 )
 
 // dashboardAnswerToken guards the answer form against cross-site posts.
@@ -31,9 +40,6 @@ var dashboardAnswerToken = func() string {
 	_, _ = rand.Read(b[:])
 	return base64.RawURLEncoding.EncodeToString(b[:])
 }()
-
-// dashboardReadOnly refuses answers; dashboardMain sets it from --read-only.
-var dashboardReadOnly = true
 
 func init() { registerCommand("dashboard", dashboardMain) }
 
@@ -112,13 +118,21 @@ type dashboardSnapshot struct {
 }
 
 func dashboardStateJSON() (string, error) {
-	d, err := loadDashboardData()
+	s, err := loadState()
 	if err != nil {
 		return "", err
 	}
-	snapshot := dashboardSnapshot{State: d.State, Questions: d.Questions}
+	qs, err := state.LoadQuestions(questionsPath(false))
+	if err != nil {
+		return "", err
+	}
+	snapshot := dashboardSnapshot{State: s, Questions: qs}
 	if P.Cfg.Dashboard.ShowAgentQuestions {
-		snapshot.AgentQuestions = &d.AgentQuestions
+		agentQs, err := state.LoadQuestions(questionsPath(true))
+		if err != nil {
+			return "", err
+		}
+		snapshot.AgentQuestions = &agentQs
 	}
 	raw, err := state.Marshal(snapshot)
 	return string(raw), err
@@ -157,11 +171,22 @@ var dashboardPages = map[string]struct {
 }
 
 // dashboardHandler serves the pages and the answer form.
-type dashboardHandler struct{}
+type dashboardHandler struct {
+	readOnly bool
+}
 
-func (dashboardHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+func (h dashboardHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
+		if r.RequestURI == "/" {
+			body, err := dashboardMainPageWithReadOnly(h.readOnly)
+			if err != nil {
+				dashboardSend(w, http.StatusInternalServerError, html.EscapeString(err.Error()), dashboardHTML)
+				return
+			}
+			dashboardSend(w, http.StatusOK, body, dashboardHTML)
+			return
+		}
 		page, ok := dashboardPages[r.RequestURI]
 		if !ok {
 			dashboardNotFound(w)
@@ -174,7 +199,7 @@ func (dashboardHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		dashboardSend(w, http.StatusOK, body, page.ctype)
 	case http.MethodPost:
-		if r.RequestURI != "/answer" || dashboardReadOnly {
+		if r.RequestURI != "/answer" || h.readOnly {
 			dashboardNotFound(w)
 			return
 		}
@@ -187,13 +212,19 @@ func (dashboardHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // dashboardAnswer records the answer form's answer to an open question.
 func dashboardAnswer(w http.ResponseWriter, r *http.Request) {
-	if r.ContentLength <= 0 || r.ContentLength > 20000 {
+	if r.ContentLength == 0 || r.ContentLength > maxDashboardAnswerBytes {
 		dashboardSend(w, http.StatusBadRequest, "invalid answer length", dashboardHTML)
 		return
 	}
-	body := make([]byte, r.ContentLength)
-	n, _ := io.ReadFull(r.Body, body)
-	body = body[:n]
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxDashboardAnswerBytes+1))
+	if err != nil {
+		dashboardSend(w, http.StatusBadRequest, "invalid answer", dashboardHTML)
+		return
+	}
+	if len(body) == 0 || len(body) > maxDashboardAnswerBytes {
+		dashboardSend(w, http.StatusBadRequest, "invalid answer length", dashboardHTML)
+		return
+	}
 	if !utf8.Valid(body) {
 		dashboardSend(w, http.StatusBadRequest, "invalid answer", dashboardHTML)
 		return
@@ -209,7 +240,7 @@ func dashboardAnswer(w http.ResponseWriter, r *http.Request) {
 		dashboardSend(w, http.StatusBadRequest, "answer is required", dashboardHTML)
 		return
 	}
-	err := updateQuestions(false, func(qs []state.Question) ([]state.Question, bool) {
+	err = updateQuestions(false, func(qs []state.Question) ([]state.Question, bool) {
 		for i := range qs {
 			if q := &qs[i]; q.ID.String() == qid && q.Answer == "" {
 				q.Answer, q.AnsweredAt = answer, Now()
@@ -272,7 +303,6 @@ func dashboardMain(argv []string) int {
 	if _, err := cl.Parse(argv); err != nil {
 		return cl.Fail(err)
 	}
-	dashboardReadOnly = *readOnly
 	listener, err := net.Listen("tcp4", net.JoinHostPort(*bind, strconv.Itoa(*port)))
 	if err != nil {
 		return fail(err)
@@ -280,6 +310,13 @@ func dashboardMain(argv []string) int {
 	defer listener.Close()
 	fmt.Fprintf(app.Stdout, "Dashboard: http://%s:%d\n", *bind, listener.Addr().(*net.TCPAddr).Port)
 	flushStdout()
-	server := &http.Server{Handler: dashboardHandler{}, ErrorLog: log.New(io.Discard, "", 0)}
+	server := &http.Server{
+		Handler:           dashboardHandler{readOnly: *readOnly},
+		ErrorLog:          log.New(io.Discard, "", 0),
+		ReadHeaderTimeout: dashboardReadHeaderTimeout,
+		ReadTimeout:       dashboardReadTimeout,
+		WriteTimeout:      dashboardWriteTimeout,
+		IdleTimeout:       dashboardIdleTimeout,
+	}
 	return fail(server.Serve(listener))
 }

@@ -27,6 +27,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf16"
 
@@ -1035,11 +1036,19 @@ func refreshReports(ctx context.Context, localOnly bool) error {
 		source  reportSource
 		err     error
 	}
+	scanCtx, cancelScans := context.WithCancel(ctx)
+	var scanWG sync.WaitGroup
+	defer func() {
+		cancelScans()
+		scanWG.Wait()
+	}()
 	scans := make([]chan scan, len(hosts))
 	for i, host := range hosts {
 		scans[i] = make(chan scan, 1)
+		scanWG.Add(1)
 		go func() {
-			reports, source, err := tp.scanHost(ctx, host, after)
+			defer scanWG.Done()
+			reports, source, err := tp.scanHost(scanCtx, host, after)
 			scans[i] <- scan{reports, source, err}
 		}()
 	}

@@ -153,9 +153,9 @@ func (m Minutes) String() string {
 
 func (m Minutes) MarshalJSON() ([]byte, error) {
 	if m.Text != "" {
-		return Marshal(m.Text)
+		return appendJSONString(nil, m.Text), nil
 	}
-	return Marshal(m.N)
+	return strconv.AppendInt(nil, int64(m.N), 10), nil
 }
 
 func (m *Minutes) UnmarshalJSON(b []byte) error {
@@ -200,6 +200,10 @@ func (e LogEntry) MarshalJSON() ([]byte, error) {
 }
 
 func (e *LogEntry) UnmarshalJSON(b []byte) error {
+	if at, text, ok := parseLogEntryFast(b); ok {
+		e.At, e.Text = at, text
+		return nil
+	}
 	var pair []string
 	if err := json.Unmarshal(b, &pair); err != nil {
 		return err
@@ -209,6 +213,66 @@ func (e *LogEntry) UnmarshalJSON(b []byte) error {
 	}
 	e.At, e.Text = pair[0], pair[1]
 	return nil
+}
+
+func parseLogEntryFast(b []byte) (at, text string, ok bool) {
+	s := bytes.TrimSpace(b)
+	if len(s) < 7 || s[0] != '[' || s[len(s)-1] != ']' {
+		return "", "", false
+	}
+	i := 1
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r') {
+		i++
+	}
+	if i >= len(s) || s[i] != '"' {
+		return "", "", false
+	}
+	i++
+	aStart := i
+	for i < len(s) && s[i] != '"' {
+		if s[i] == '\\' || s[i] < 0x20 {
+			return "", "", false
+		}
+		i++
+	}
+	if i >= len(s) {
+		return "", "", false
+	}
+	aEnd := i
+	i++
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r') {
+		i++
+	}
+	if i >= len(s) || s[i] != ',' {
+		return "", "", false
+	}
+	i++
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r') {
+		i++
+	}
+	if i >= len(s) || s[i] != '"' {
+		return "", "", false
+	}
+	i++
+	tStart := i
+	for i < len(s) && s[i] != '"' {
+		if s[i] == '\\' || s[i] < 0x20 {
+			return "", "", false
+		}
+		i++
+	}
+	if i >= len(s) {
+		return "", "", false
+	}
+	tEnd := i
+	i++
+	for i < len(s)-1 && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r') {
+		i++
+	}
+	if i != len(s)-1 {
+		return "", "", false
+	}
+	return string(s[aStart:aEnd]), string(s[tStart:tEnd]), true
 }
 
 // The plain types decode and encode the modelled keys; the methods below
@@ -234,20 +298,104 @@ func (s State) MarshalJSON() ([]byte, error) {
 	s.Log = nonNil(s.Log)
 	return encodeKeep(plainState(s), s.Extra)
 }
-func (p *PR) UnmarshalJSON(b []byte) error      { return decodeKeep(b, (*plainPR)(p), &p.Extra) }
-func (p PR) MarshalJSON() ([]byte, error)       { return encodeKeep(plainPR(p), p.Extra) }
+func appendOptStringField(dst []byte, key, val string) []byte {
+	if val == "" {
+		return dst
+	}
+	dst = append(dst, ',')
+	dst = append(dst, key...)
+	return appendJSONString(dst, val)
+}
+
+func (p *PR) UnmarshalJSON(b []byte) error { return decodeKeep(b, (*plainPR)(p), &p.Extra) }
+func (p PR) MarshalJSON() ([]byte, error) {
+	if len(p.Extra) > 0 {
+		return encodeKeep(plainPR(p), p.Extra)
+	}
+	dst := make([]byte, 0, 64+len(p.Title)+len(p.Stage)+len(p.Machine)+len(p.Note))
+	dst = append(dst, `{"number":`...)
+	dst = strconv.AppendInt(dst, int64(p.Number), 10)
+	dst = appendOptStringField(dst, `"title":`, p.Title)
+	dst = appendOptStringField(dst, `"stage":`, p.Stage)
+	dst = appendOptStringField(dst, `"machine":`, p.Machine)
+	dst = appendOptStringField(dst, `"note":`, p.Note)
+	return append(dst, '}'), nil
+}
 func (m *Machine) UnmarshalJSON(b []byte) error { return decodeKeep(b, (*plainMachine)(m), &m.Extra) }
-func (m Machine) MarshalJSON() ([]byte, error)  { return encodeKeep(plainMachine(m), m.Extra) }
-func (c *Cert) UnmarshalJSON(b []byte) error    { return decodeKeep(b, (*plainCert)(c), &c.Extra) }
-func (c Cert) MarshalJSON() ([]byte, error)     { return encodeKeep(plainCert(c), c.Extra) }
-func (a *Agent) UnmarshalJSON(b []byte) error   { return decodeKeep(b, (*plainAgent)(a), &a.Extra) }
-func (a Agent) MarshalJSON() ([]byte, error)    { return encodeKeep(plainAgent(a), a.Extra) }
-func (r *Run) UnmarshalJSON(b []byte) error     { return decodeKeep(b, (*plainRun)(r), &r.Extra) }
-func (r Run) MarshalJSON() ([]byte, error)      { return encodeKeep(plainRun(r), r.Extra) }
-func (h *Host) UnmarshalJSON(b []byte) error    { return decodeKeep(b, (*plainHost)(h), &h.Extra) }
-func (h Host) MarshalJSON() ([]byte, error)     { return encodeKeep(plainHost(h), h.Extra) }
-func (l *Lease) UnmarshalJSON(b []byte) error   { return decodeKeep(b, (*plainLease)(l), &l.Extra) }
-func (l Lease) MarshalJSON() ([]byte, error)    { return encodeKeep(plainLease(l), l.Extra) }
+func (m Machine) MarshalJSON() ([]byte, error) {
+	if len(m.Extra) > 0 {
+		return encodeKeep(plainMachine(m), m.Extra)
+	}
+	dst := make([]byte, 0, 48+len(m.Name)+len(m.OS)+len(m.Status)+len(m.Task))
+	dst = append(dst, `{"name":`...)
+	dst = appendJSONString(dst, m.Name)
+	dst = append(dst, `,"os":`...)
+	dst = appendJSONString(dst, m.OS)
+	dst = append(dst, `,"status":`...)
+	dst = appendJSONString(dst, m.Status)
+	dst = append(dst, `,"task":`...)
+	dst = appendJSONString(dst, m.Task)
+	return append(dst, '}'), nil
+}
+func (c *Cert) UnmarshalJSON(b []byte) error { return decodeKeep(b, (*plainCert)(c), &c.Extra) }
+func (c Cert) MarshalJSON() ([]byte, error) {
+	if len(c.Extra) > 0 {
+		return encodeKeep(plainCert(c), c.Extra)
+	}
+	dst := make([]byte, 0, 80+len(c.Target)+len(c.Status)+len(c.SHA)+len(c.Host)+len(c.At))
+	dst = append(dst, `{"pr":`...)
+	dst = strconv.AppendInt(dst, int64(c.PR), 10)
+	dst = appendOptStringField(dst, `"target":`, c.Target)
+	dst = appendOptStringField(dst, `"status":`, c.Status)
+	dst = appendOptStringField(dst, `"sha":`, c.SHA)
+	dst = appendOptStringField(dst, `"host":`, c.Host)
+	dst = appendOptStringField(dst, `"at":`, c.At)
+	if !c.PID.IsZero() {
+		dst = append(dst, `,"pid":`...)
+		if c.PID.number {
+			dst = append(dst, c.PID.text...)
+		} else {
+			dst = appendJSONString(dst, c.PID.text)
+		}
+	}
+	return append(dst, '}'), nil
+}
+func (a *Agent) UnmarshalJSON(b []byte) error { return decodeKeep(b, (*plainAgent)(a), &a.Extra) }
+func (a Agent) MarshalJSON() ([]byte, error) {
+	if len(a.Extra) > 0 {
+		return encodeKeep(plainAgent(a), a.Extra)
+	}
+	dst := make([]byte, 0, 80+len(a.Name)+len(a.Status)+len(a.Started)+len(a.At)+len(a.PR)+len(a.Task)+len(a.Machine))
+	dst = append(dst, `{"name":`...)
+	dst = appendJSONString(dst, a.Name)
+	dst = appendOptStringField(dst, `"status":`, a.Status)
+	dst = appendOptStringField(dst, `"started":`, a.Started)
+	dst = appendOptStringField(dst, `"at":`, a.At)
+	dst = appendOptStringField(dst, `"pr":`, a.PR)
+	dst = appendOptStringField(dst, `"task":`, a.Task)
+	dst = appendOptStringField(dst, `"machine":`, a.Machine)
+	return append(dst, '}'), nil
+}
+func (r *Run) UnmarshalJSON(b []byte) error { return decodeKeep(b, (*plainRun)(r), &r.Extra) }
+func (r Run) MarshalJSON() ([]byte, error) {
+	if len(r.Extra) > 0 {
+		return encodeKeep(plainRun(r), r.Extra)
+	}
+	dst := make([]byte, 0, 80+len(r.ID)+len(r.Status)+len(r.Started)+len(r.At)+len(r.Host)+len(r.Cmd)+len(r.Label))
+	dst = append(dst, `{"id":`...)
+	dst = appendJSONString(dst, r.ID)
+	dst = appendOptStringField(dst, `"status":`, r.Status)
+	dst = appendOptStringField(dst, `"started":`, r.Started)
+	dst = appendOptStringField(dst, `"at":`, r.At)
+	dst = appendOptStringField(dst, `"host":`, r.Host)
+	dst = appendOptStringField(dst, `"cmd":`, r.Cmd)
+	dst = appendOptStringField(dst, `"label":`, r.Label)
+	return append(dst, '}'), nil
+}
+func (h *Host) UnmarshalJSON(b []byte) error  { return decodeKeep(b, (*plainHost)(h), &h.Extra) }
+func (h Host) MarshalJSON() ([]byte, error)   { return encodeKeep(plainHost(h), h.Extra) }
+func (l *Lease) UnmarshalJSON(b []byte) error { return decodeKeep(b, (*plainLease)(l), &l.Extra) }
+func (l Lease) MarshalJSON() ([]byte, error)  { return encodeKeep(plainLease(l), l.Extra) }
 func (e *IdleEpisode) UnmarshalJSON(b []byte) error {
 	return decodeKeep(b, (*plainIdle)(e), &e.Extra)
 }
@@ -288,14 +436,14 @@ func ReadJSON(path string, v any) error {
 // WriteJSON writes v to path as JSON indented by one space, through a
 // temporary file and rename.
 func WriteJSON(path string, v any) error {
-	var b bytes.Buffer
-	enc := json.NewEncoder(&b)
-	enc.SetEscapeHTML(false)
-	enc.SetIndent("", " ")
-	if err := enc.Encode(v); err != nil {
+	pe := indentMarshalPool.Get().(*pooledEncoder)
+	pe.buf.Reset()
+	if err := pe.enc.Encode(v); err != nil {
 		return fmt.Errorf("%s: %w", path, err)
 	}
-	return WriteFileAtomic(path, bytes.TrimSuffix(b.Bytes(), []byte("\n")))
+	err := WriteFileAtomic(path, bytes.TrimSuffix(pe.buf.Bytes(), []byte("\n")))
+	putPooledEncoder(&indentMarshalPool, pe)
+	return err
 }
 
 // WriteFileAtomic replaces path with data through a synced temporary file

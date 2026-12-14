@@ -95,4 +95,86 @@ func TestRunnerSampleAndLogEntryFastPaths(t *testing.T) {
 	if string(raw) != `["2026-12-01 09:00","a < b & \"c\""]` {
 		t.Fatalf("got %s", raw)
 	}
+	var decoded LogEntry
+	if err := json.Unmarshal(raw, &decoded); err != nil || decoded != entry {
+		t.Fatalf("got %+v, err=%v", decoded, err)
+	}
+	var plain LogEntry
+	if err := json.Unmarshal([]byte(`["2026-12-01 09:00","plain text"]`), &plain); err != nil ||
+		plain != (LogEntry{At: "2026-12-01 09:00", Text: "plain text"}) {
+		t.Fatalf("got %+v, err=%v", plain, err)
+	}
+}
+
+func TestDecodeKeepEdgeCases(t *testing.T) {
+	// Duplicate key: empty first, non-empty second should not keep empty in Extra.
+	var pr PR
+	if err := json.Unmarshal([]byte(`{"number":5,"note":null,"note":"kept"}`), &pr); err != nil {
+		t.Fatal(err)
+	}
+	if pr.Note != "kept" || pr.Extra != nil {
+		t.Fatalf("got %+v extra=%v", pr, pr.Extra)
+	}
+	// Duplicate key: non-empty first, empty second should preserve empty spelling.
+	var pr2 PR
+	if err := json.Unmarshal([]byte(`{"number":5,"note":"first","note":""}`), &pr2); err != nil {
+		t.Fatal(err)
+	}
+	if pr2.Note != "" || string(pr2.Extra["note"]) != `""` {
+		t.Fatalf("got %+v extra=%v", pr2, pr2.Extra)
+	}
+	// Escaped key name and case-folded known key.
+	var pr3 PR
+	if err := json.Unmarshal([]byte(`{"NUMBER":9,"t\u0069tle":"ok","ext\"k":1}`), &pr3); err != nil {
+		t.Fatal(err)
+	}
+	if pr3.Number != 9 || pr3.Title != "ok" || string(pr3.Extra[`ext"k`]) != "1" {
+		t.Fatalf("got %+v extra=%v", pr3, pr3.Extra)
+	}
+	// Invalid JSON / wrong type still errors.
+	var pr4 PR
+	if err := json.Unmarshal([]byte(`[1,2]`), &pr4); err == nil {
+		t.Fatal("expected error for array")
+	}
+	// Null resets Extra.
+	pr3.Extra = Extra{"x": json.RawMessage("1")}
+	if err := json.Unmarshal([]byte(`null`), &pr3); err != nil || pr3.Extra != nil {
+		t.Fatalf("null decode: err=%v extra=%v", err, pr3.Extra)
+	}
+}
+
+func TestFastPathMarshalMatchesPlainEncoding(t *testing.T) {
+	cases := []struct {
+		name  string
+		fast  any
+		plain any
+	}{
+		{"pr", PR{Number: 12, Title: `a < b & "c"`, Stage: "ready", Machine: "m1", Note: "ok"},
+			plainPR(PR{Number: 12, Title: `a < b & "c"`, Stage: "ready", Machine: "m1", Note: "ok"})},
+		{"pr-minimal", PR{Number: 0}, plainPR(PR{Number: 0})},
+		{"machine", Machine{Name: "mac", OS: "macOS", Status: "busy", Task: "cert #1"},
+			plainMachine(Machine{Name: "mac", OS: "macOS", Status: "busy", Task: "cert #1"})},
+		{"cert-num", Cert{PR: 7, Target: "linux", Status: "pass", SHA: "abc", Host: "h", At: "now", PID: NumberID(42)},
+			plainCert(Cert{PR: 7, Target: "linux", Status: "pass", SHA: "abc", Host: "h", At: "now", PID: NumberID(42)})},
+		{"cert-text", Cert{PR: 7, PID: TextID("p-1")}, plainCert(Cert{PR: 7, PID: TextID("p-1")})},
+		{"agent", Agent{Name: "w1", Status: "working", Started: "s", At: "a", PR: "#1", Task: "t", Machine: "m"},
+			plainAgent(Agent{Name: "w1", Status: "working", Started: "s", At: "a", PR: "#1", Task: "t", Machine: "m"})},
+		{"run", Run{ID: "r1", Status: "ok", Started: "s", At: "a", Host: "h", Cmd: "go test", Label: "unit"},
+			plainRun(Run{ID: "r1", Status: "ok", Started: "s", At: "a", Host: "h", Cmd: "go test", Label: "unit"})},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := Marshal(tc.fast)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want, err := Marshal(tc.plain)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != string(want) {
+				t.Fatalf("got  %s\nwant %s", got, want)
+			}
+		})
+	}
 }

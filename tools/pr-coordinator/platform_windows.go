@@ -3,11 +3,14 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"sync"
 	"syscall"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -36,12 +39,91 @@ func setNewSession(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NEW_PROCESS_GROUP}
 }
 
-func killGroup(pid int, sig syscall.Signal) bool {
-	p, err := os.FindProcess(pid)
+// processGroup tracks a started Windows child process via a Job Object (and a
+// verified process handle + creation time fallback) so Signal never falls back
+// to a raw PID-based os.Process.Kill().
+type processGroup struct {
+	mu       sync.Mutex
+	job      windows.Handle
+	proc     windows.Handle
+	created  windows.Filetime
+	haveTime bool
+}
+
+func startProcessGroup(cmd *exec.Cmd) *processGroup {
+	if cmd == nil || cmd.Process == nil {
+		return nil
+	}
+	pg := &processGroup{}
+	const access = windows.PROCESS_SET_QUOTA | windows.PROCESS_TERMINATE | windows.PROCESS_QUERY_LIMITED_INFORMATION | windows.SYNCHRONIZE
+	h, err := windows.OpenProcess(access, false, uint32(cmd.Process.Pid))
 	if err != nil {
+		return pg
+	}
+	pg.proc = h
+	var exited, kernel, user windows.Filetime
+	if windows.GetProcessTimes(h, &pg.created, &exited, &kernel, &user) == nil {
+		pg.haveTime = true
+	}
+	job, err := windows.CreateJobObject(nil, nil)
+	if err == nil {
+		info := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{
+			BasicLimitInformation: windows.JOBOBJECT_BASIC_LIMIT_INFORMATION{
+				LimitFlags: windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+			},
+		}
+		if _, err := windows.SetInformationJobObject(
+			job,
+			windows.JobObjectExtendedLimitInformation,
+			uintptr(unsafe.Pointer(&info)),
+			uint32(unsafe.Sizeof(info)),
+		); err == nil && windows.AssignProcessToJobObject(job, h) == nil {
+			pg.job = job
+		} else {
+			windows.CloseHandle(job)
+		}
+	}
+	return pg
+}
+
+func (pg *processGroup) signal(sig syscall.Signal) bool {
+	if pg == nil {
 		return false
 	}
-	return p.Kill() == nil
+	pg.mu.Lock()
+	defer pg.mu.Unlock()
+	if pg.job != 0 {
+		return windows.TerminateJobObject(pg.job, 1) == nil
+	}
+	if pg.proc == 0 || !pg.haveTime {
+		return false
+	}
+	// Verify the held process handle has not already exited and still matches
+	// the recorded creation timestamp before terminating.
+	if ev, err := windows.WaitForSingleObject(pg.proc, 0); err != nil || ev == windows.WAIT_OBJECT_0 {
+		return false
+	}
+	var created, exited, kernel, user windows.Filetime
+	if windows.GetProcessTimes(pg.proc, &created, &exited, &kernel, &user) != nil || created != pg.created {
+		return false
+	}
+	return windows.TerminateProcess(pg.proc, 1) == nil
+}
+
+func (pg *processGroup) close() {
+	if pg == nil {
+		return
+	}
+	pg.mu.Lock()
+	defer pg.mu.Unlock()
+	if pg.job != 0 {
+		_ = windows.CloseHandle(pg.job)
+		pg.job = 0
+	}
+	if pg.proc != 0 {
+		_ = windows.CloseHandle(pg.proc)
+		pg.proc = 0
+	}
 }
 
 var (
@@ -52,4 +134,30 @@ var (
 // isBrokenPipe reports a write to a pipe whose reader has gone.
 func isBrokenPipe(err error) bool {
 	return errors.Is(err, syscall.EPIPE) || errors.Is(err, windows.ERROR_NO_DATA) || errors.Is(err, windows.ERROR_BROKEN_PIPE)
+}
+
+// osProc is a process row returned by listProcesses.
+type osProc struct {
+	pid, parent int
+	args        string
+}
+
+// processCommandLine returns the command line of pid, or ("", false) when
+// unavailable. Local certification controllers run on Unix; Windows does not
+// invoke Unix-only `ps`.
+func processCommandLine(ctx context.Context, pid int) (string, bool) {
+	return "", false
+}
+
+// listProcesses returns the local process table for stale-certification
+// cancellation. Local certification controllers run on Unix; Windows does not
+// invoke Unix-only `ps`.
+func listProcesses(ctx context.Context) ([]osProc, error) {
+	return nil, nil
+}
+
+// signalProcess sends sig to pid when supported; Windows does not signal bare
+// PIDs without verified process handles.
+func signalProcess(pid int, sig syscall.Signal) bool {
+	return false
 }

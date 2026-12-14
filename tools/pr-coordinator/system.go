@@ -147,18 +147,23 @@ func (ExecRunner) Start(ctx context.Context, c *Cmd) (Process, error) {
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
-	return &execProcess{ctx: ctx, cmd: cmd, group: c.NewSession}, nil
+	var pg *processGroup
+	if c.NewSession {
+		pg = startProcessGroup(cmd)
+	}
+	return &execProcess{ctx: ctx, cmd: cmd, group: pg}, nil
 }
 
 type execProcess struct {
 	ctx   context.Context
 	cmd   *exec.Cmd
-	group bool
+	group *processGroup
 }
 
 func (p *execProcess) Pid() int { return p.cmd.Process.Pid }
 
 func (p *execProcess) Wait() (int, error) {
+	defer p.group.close()
 	err := p.cmd.Wait()
 	if ctxErr := p.ctx.Err(); ctxErr != nil {
 		return exitCode(p.cmd.ProcessState), fmt.Errorf("%s: %w", p.cmd.Args[0], ctxErr)
@@ -171,7 +176,7 @@ func (p *execProcess) Wait() (int, error) {
 }
 
 func (p *execProcess) Signal(sig os.Signal) error {
-	if s, ok := sig.(syscall.Signal); ok && p.group && killGroup(p.cmd.Process.Pid, s) {
+	if s, ok := sig.(syscall.Signal); ok && p.group != nil && p.group.signal(s) {
 		return nil
 	}
 	return p.cmd.Process.Signal(sig)
@@ -242,25 +247,20 @@ func runApp(ctx context.Context, a *App, args []string) int {
 }
 
 type globals struct {
-	app       *App
-	project   *Project
-	readOnly  bool
-	loginSeen string
+	app     *App
+	project *Project
 }
 
 func saveGlobals() globals {
-	return globals{app, P, dashboardReadOnly, eventsSignedInLoginCache}
+	return globals{app, P}
 }
 
 func (g globals) restore() {
-	app, P, dashboardReadOnly, eventsSignedInLoginCache = g.app, g.project, g.readOnly, g.loginSeen
+	app, P = g.app, g.project
 }
 
 // resetInvocationState clears per-process caches for a new invocation.
-func resetInvocationState() {
-	dashboardReadOnly = true
-	eventsSignedInLoginCache = ""
-}
+func resetInvocationState() {}
 
 // flushStdout flushes standard output when it is a file.
 func flushStdout() {
