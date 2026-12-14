@@ -140,6 +140,11 @@ type tuiPRConflict struct {
 	Files      []string
 }
 
+type tuiPRCertRow struct {
+	Cert     state.Cert
+	SHAMatch int // 1 = matches PR head, -1 = mismatch, 0 = unknown
+}
+
 type tuiPRRow struct {
 	Number         int
 	Title          string
@@ -168,6 +173,7 @@ type tuiPRRow struct {
 	Priority       bool
 	Train          *state.TrainEntry
 	Certs          []state.Cert
+	CertRows       []tuiPRCertRow
 	WaitsFor       []int
 	Blocking       []int
 	Conflicts      []tuiPRConflict
@@ -495,8 +501,160 @@ func tuiLoadLocalSnapshot(proj *Project, noConfig bool, now time.Time) tuiSnapsh
 	snap.hosts = tuiBuildHostRows(proj, &snap)
 	tuiBuildEvents(&snap)
 	snap.issues = tuiBuildTriageFallbackIssues(&snap)
+	tuiSanitizeSnapshot(&snap)
 
 	return snap
+}
+
+func tuiComputeSHAMatch(certSHA, headSHA string) int {
+	certSHA = strings.TrimSpace(certSHA)
+	headSHA = strings.TrimSpace(headSHA)
+	if certSHA == "" || headSHA == "" {
+		return 0
+	}
+	if strings.HasPrefix(headSHA, certSHA) || strings.HasPrefix(certSHA, headSHA) {
+		return 1
+	}
+	return -1
+}
+
+func tuiSanitizeSnapshot(snap *tuiSnapshot) {
+	if snap == nil {
+		return
+	}
+	snap.formatBanner = tuiSanitizeText(snap.formatBanner)
+	snap.loadErr = tuiSanitizeText(snap.loadErr)
+	snap.projectName = tuiSanitizeText(snap.projectName)
+	snap.repo = tuiSanitizeText(snap.repo)
+	snap.baseBranch = tuiSanitizeText(snap.baseBranch)
+	if snap.state != nil {
+		snap.state.Headline = tuiSanitizeText(snap.state.Headline)
+		for i := range snap.state.Agents {
+			snap.state.Agents[i].Name = tuiSanitizeText(snap.state.Agents[i].Name)
+			snap.state.Agents[i].PR = tuiSanitizeText(snap.state.Agents[i].PR)
+			snap.state.Agents[i].Task = tuiSanitizeText(snap.state.Agents[i].Task)
+			snap.state.Agents[i].Machine = tuiSanitizeText(snap.state.Agents[i].Machine)
+		}
+		for i := range snap.state.Runs {
+			snap.state.Runs[i].Label = tuiSanitizeText(snap.state.Runs[i].Label)
+			snap.state.Runs[i].Cmd = tuiSanitizeText(snap.state.Runs[i].Cmd)
+			snap.state.Runs[i].Host = tuiSanitizeText(snap.state.Runs[i].Host)
+		}
+		for i := range snap.state.Log {
+			snap.state.Log[i].At = tuiSanitizeText(snap.state.Log[i].At)
+			snap.state.Log[i].Text = tuiSanitizeText(snap.state.Log[i].Text)
+		}
+	}
+	for i := range snap.questions {
+		snap.questions[i].PR = tuiSanitizeText(snap.questions[i].PR)
+		snap.questions[i].Question = tuiSanitizeText(snap.questions[i].Question)
+		snap.questions[i].Default = tuiSanitizeText(snap.questions[i].Default)
+		snap.questions[i].Blocks = tuiSanitizeText(snap.questions[i].Blocks)
+		snap.questions[i].Answer = tuiSanitizeText(snap.questions[i].Answer)
+	}
+	for i := range snap.agentQuestions {
+		snap.agentQuestions[i].Agent = tuiSanitizeText(snap.agentQuestions[i].Agent)
+		snap.agentQuestions[i].PR = tuiSanitizeText(snap.agentQuestions[i].PR)
+		snap.agentQuestions[i].Question = tuiSanitizeText(snap.agentQuestions[i].Question)
+		snap.agentQuestions[i].Default = tuiSanitizeText(snap.agentQuestions[i].Default)
+		snap.agentQuestions[i].Blocks = tuiSanitizeText(snap.agentQuestions[i].Blocks)
+		snap.agentQuestions[i].Answer = tuiSanitizeText(snap.agentQuestions[i].Answer)
+	}
+	for i := range snap.prs {
+		p := &snap.prs[i]
+		p.Title = tuiSanitizeText(p.Title)
+		p.Stage = tuiSanitizeText(p.Stage)
+		p.Machine = tuiSanitizeText(p.Machine)
+		p.Note = tuiSanitizeText(p.Note)
+		p.Author = tuiSanitizeText(p.Author)
+		p.Branch = tuiSanitizeText(p.Branch)
+		p.Head = tuiSanitizeText(p.Head)
+		for j := range p.Labels {
+			p.Labels[j] = tuiSanitizeText(p.Labels[j])
+		}
+		for j := range p.Failing {
+			p.Failing[j] = tuiSanitizeText(p.Failing[j])
+		}
+		if p.Train != nil {
+			tr := *p.Train
+			tr.Stage = tuiSanitizeText(tr.Stage)
+			tr.Worktree = tuiSanitizeText(tr.Worktree)
+			tr.Note = tuiSanitizeText(tr.Note)
+			p.Train = &tr
+		}
+		for j := range p.Conflicts {
+			p.Conflicts[j].OtherTitle = tuiSanitizeText(p.Conflicts[j].OtherTitle)
+			for k := range p.Conflicts[j].Files {
+				p.Conflicts[j].Files[k] = tuiSanitizeText(p.Conflicts[j].Files[k])
+			}
+		}
+		for j := range p.Certs {
+			p.Certs[j].Target = tuiSanitizeText(p.Certs[j].Target)
+			p.Certs[j].Status = tuiSanitizeText(p.Certs[j].Status)
+			p.Certs[j].Host = tuiSanitizeText(p.Certs[j].Host)
+			p.Certs[j].SHA = tuiSanitizeText(p.Certs[j].SHA)
+		}
+		for j := range p.CertRows {
+			p.CertRows[j].Cert.Target = tuiSanitizeText(p.CertRows[j].Cert.Target)
+			p.CertRows[j].Cert.Status = tuiSanitizeText(p.CertRows[j].Cert.Status)
+			p.CertRows[j].Cert.Host = tuiSanitizeText(p.CertRows[j].Cert.Host)
+			p.CertRows[j].Cert.SHA = tuiSanitizeText(p.CertRows[j].Cert.SHA)
+		}
+	}
+	for i := range snap.hosts {
+		h := &snap.hosts[i]
+		h.Display = tuiSanitizeText(h.Display)
+		h.Platform = tuiSanitizeText(h.Platform)
+		h.Description = tuiSanitizeText(h.Description)
+		h.Task = tuiSanitizeText(h.Task)
+		if h.Probe != nil {
+			pr := *h.Probe
+			pr.Summary = tuiSanitizeText(pr.Summary)
+			if len(pr.Leases) > 0 {
+				ls := make([]state.Lease, len(pr.Leases))
+				for j, l := range pr.Leases {
+					l.Label = tuiSanitizeText(l.Label)
+					l.Unit = tuiSanitizeText(l.Unit)
+					for k := range l.Warnings {
+						l.Warnings[k] = tuiSanitizeText(l.Warnings[k])
+					}
+					ls[j] = l
+				}
+				pr.Leases = ls
+			}
+			h.Probe = &pr
+		}
+	}
+	for i := range snap.events {
+		e := &snap.events[i]
+		e.ID = tuiSanitizeText(e.ID)
+		e.At = tuiSanitizeText(e.At)
+		e.PR = tuiSanitizeText(e.PR)
+		e.Agent = tuiSanitizeText(e.Agent)
+		e.Title = tuiSanitizeText(e.Title)
+		e.Default = tuiSanitizeText(e.Default)
+		e.Blocks = tuiSanitizeText(e.Blocks)
+		e.Answer = tuiSanitizeText(e.Answer)
+		e.URL = tuiSanitizeText(e.URL)
+	}
+	for i := range snap.issues {
+		tuiSanitizeIssue(&snap.issues[i])
+	}
+}
+
+func tuiSanitizeIssue(is *tuiIssueRow) {
+	is.Title = tuiSanitizeText(is.Title)
+	is.Author = tuiSanitizeText(is.Author)
+	is.EligDetail = tuiSanitizeText(is.EligDetail)
+	is.AssignedHost = tuiSanitizeText(is.AssignedHost)
+	is.ActiveAgent = tuiSanitizeText(is.ActiveAgent)
+	is.URL = tuiSanitizeText(is.URL)
+	for i := range is.Assignees {
+		is.Assignees[i] = tuiSanitizeText(is.Assignees[i])
+	}
+	for i := range is.Labels {
+		is.Labels[i] = tuiSanitizeText(is.Labels[i])
+	}
 }
 
 func tuiPRBucketOrder(b string) int {
@@ -660,6 +818,15 @@ func tuiBuildPRRows(snap *tuiSnapshot) []tuiPRRow {
 			}
 		}
 		row.ReviewRounds = max(roundsByPR[p.Number], row.CopilotReviews)
+		if len(row.Certs) > 0 {
+			row.CertRows = make([]tuiPRCertRow, len(row.Certs))
+			for ci, c := range row.Certs {
+				row.CertRows[ci] = tuiPRCertRow{
+					Cert:     c,
+					SHAMatch: tuiComputeSHAMatch(c.SHA, row.Head),
+				}
+			}
+		}
 		out = append(out, row)
 	}
 	return out
@@ -751,7 +918,7 @@ func tuiBuildHostRows(proj *Project, snap *tuiSnapshot) []tuiHostRow {
 			row.Status = "offline"
 		case busy[key] || row.BusyCores > 0:
 			row.Status = "busy"
-		case probe != nil:
+		case probe != nil && probe.Activity():
 			row.Status = "idle"
 		default:
 			row.Status = "unknown"
@@ -1236,6 +1403,7 @@ func tuiFetchGitHubIssues(
 		default:
 			row.Eligibility = "ELIGIBLE"
 		}
+		tuiSanitizeIssue(&row)
 		out = append(out, row)
 	}
 	return out, viewer, nil
@@ -1280,6 +1448,7 @@ type tuiModel struct {
 	prViewNum      int
 	prViewLogs     []tuiLogFile
 	prViewLogIdx   int
+	prViewLogPath  string
 	prViewTail     *tuiLogTail
 	prViewFollow   bool
 	prViewScroll   int
@@ -1493,6 +1662,7 @@ func (m *tuiModel) openPRView(pr tuiPRRow) {
 	m.prViewOpen = true
 	m.prViewNum = pr.Number
 	m.prViewLogIdx = 0
+	m.prViewLogPath = ""
 	m.prViewFollow = true
 	m.prViewScroll = 0
 	m.reloadPRViewLogs(pr)
@@ -1518,11 +1688,28 @@ func (m *tuiModel) reloadPRViewLogs(pr tuiPRRow) {
 	m.prViewLogs = tuiDiscoverPRLogs(m.snap.dataDir, pr.Number, notes...)
 	if len(m.prViewLogs) == 0 {
 		m.prViewLogIdx = 0
+		m.prViewLogPath = ""
 		m.prViewTail = nil
 		return
 	}
-	if m.prViewLogIdx >= len(m.prViewLogs) {
-		m.prViewLogIdx = 0
+	// Preserve the selected log file path across mtime-sorted rediscovery so
+	// activity in another log never silently switches the displayed file.
+	resolved := -1
+	if m.prViewLogPath != "" {
+		for i, lf := range m.prViewLogs {
+			if lf.Path == m.prViewLogPath {
+				resolved = i
+				break
+			}
+		}
+	}
+	if resolved >= 0 {
+		m.prViewLogIdx = resolved
+	} else {
+		if m.prViewLogIdx < 0 || m.prViewLogIdx >= len(m.prViewLogs) {
+			m.prViewLogIdx = 0
+		}
+		m.prViewLogPath = m.prViewLogs[m.prViewLogIdx].Path
 	}
 	t := tuiReadLogTail(m.prViewLogs[m.prViewLogIdx].Path, tuiDefaultLogMaxBytes, tuiDefaultLogMaxLines)
 	m.prViewTail = &t
@@ -1533,6 +1720,7 @@ func (m *tuiModel) cyclePRLog(delta int) {
 		return
 	}
 	m.prViewLogIdx = (m.prViewLogIdx + delta + len(m.prViewLogs)) % len(m.prViewLogs)
+	m.prViewLogPath = m.prViewLogs[m.prViewLogIdx].Path
 	t := tuiReadLogTail(m.prViewLogs[m.prViewLogIdx].Path, tuiDefaultLogMaxBytes, tuiDefaultLogMaxLines)
 	m.prViewTail = &t
 	m.prViewScroll = 0
@@ -1937,9 +2125,22 @@ func (m *tuiModel) handleMouse(ev tuiKeyEvent) tuiKeyAction {
 
 // ---------------------------------------------------------------- key decoder & rendering primitives
 
+// tuiDecodeKeys decodes a complete key/mouse stream (such as --keys),
+// flushing any trailing standalone Escape byte.
 func tuiDecodeKeys(s string) []tuiKeyEvent {
+	evs, _ := tuiDecodeKeysStream([]byte(s), true)
+	return evs
+}
+
+// tuiDecodeKeysStream decodes complete key and mouse events from buf. When
+// flush is false, an incomplete trailing escape sequence (split CSI arrow,
+// PgUp/PgDn, SGR/X10 mouse report, or incomplete UTF-8 rune) is returned as
+// rest so the next terminal read can complete it.
+func tuiDecodeKeysStream(buf []byte, flush bool) ([]tuiKeyEvent, []byte) {
+	s := string(buf)
 	var out []tuiKeyEvent
-	for i := 0; i < len(s); {
+	i := 0
+	for i < len(s) {
 		switch s[i] {
 		case '\r', '\n':
 			out = append(out, tuiKeyEvent{kind: keyEnter})
@@ -1951,6 +2152,9 @@ func tuiDecodeKeys(s string) []tuiKeyEvent {
 			out = append(out, tuiKeyEvent{kind: keyCtrlC})
 			i++
 		case 0x1b:
+			if !flush && tuiIncompleteEscape(s[i:]) {
+				return out, append([]byte(nil), buf[i:]...)
+			}
 			if ev, n, ok := parseSGRMouse(s, i); ok {
 				out = append(out, ev)
 				i += n
@@ -2008,56 +2212,212 @@ func tuiDecodeKeys(s string) []tuiKeyEvent {
 			out = append(out, tuiKeyEvent{kind: keyEsc})
 			i++
 		default:
+			if !flush && !utf8.FullRuneInString(s[i:]) {
+				return out, append([]byte(nil), buf[i:]...)
+			}
 			r, sz := utf8.DecodeRuneInString(s[i:])
 			out = append(out, tuiKeyEvent{kind: keyChar, ch: r})
 			i += sz
 		}
 	}
-	return out
+	return out, nil
+}
+
+// tuiIncompleteEscape reports whether tail (which starts with 0x1b) is a valid
+// prefix of an incomplete CSI/SGR/X10 terminal escape sequence.
+func tuiIncompleteEscape(tail string) bool {
+	if len(tail) == 1 {
+		return true // lone ESC; wait briefly for '['
+	}
+	if tail[1] != '[' {
+		return false
+	}
+	if len(tail) == 2 {
+		return true // ESC [
+	}
+	// X10 mouse: ESC [ M <cb> <cx> <cy> (6 bytes total)
+	if tail[2] == 'M' {
+		return len(tail) < 6
+	}
+	// SGR mouse: ESC [ < digits/semicolons M/m
+	if tail[2] == '<' {
+		for j := 3; j < len(tail); j++ {
+			c := tail[j]
+			if c == 'M' || c == 'm' {
+				return false
+			}
+			if (c < '0' || c > '9') && c != ';' {
+				return false
+			}
+		}
+		return true
+	}
+	// Parameterized CSI sequence (e.g. ESC [ 5 ~, ESC [ 1 ; 5 C): wait until final byte 0x40..0x7e.
+	for j := 2; j < len(tail); j++ {
+		c := tail[j]
+		if c >= 0x40 && c <= 0x7e {
+			return false
+		}
+		if (c < '0' || c > '?') && (c < ' ' || c > '/') {
+			return false
+		}
+	}
+	return true
+}
+
+// stripAllEscapes removes ANSI/VT CSI, OSC, and 2-byte ESC sequences as well
+// as stray ESC bytes from untrusted display strings.
+func stripAllEscapes(s string) string {
+	if !strings.ContainsRune(s, 0x1b) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		if s[i] != 0x1b {
+			b.WriteByte(s[i])
+			i++
+			continue
+		}
+		if i+1 >= len(s) {
+			break
+		}
+		switch s[i+1] {
+		case '[': // CSI: ESC [ ... final byte 0x40..0x7e
+			j := i + 2
+			for j < len(s) && (s[j] < 0x40 || s[j] > 0x7e) {
+				j++
+			}
+			if j < len(s) {
+				i = j + 1
+			} else {
+				i = len(s)
+			}
+		case ']': // OSC: ESC ] ... BEL or ST (ESC \)
+			j := i + 2
+			for j < len(s) {
+				if s[j] == 0x07 {
+					j++
+					break
+				}
+				if s[j] == 0x1b && j+1 < len(s) && s[j+1] == '\\' {
+					j += 2
+					break
+				}
+				j++
+			}
+			i = j
+		case 'P', 'X', '^', '_': // DCS / SOS / PM / APC terminated by ST
+			j := i + 2
+			for j < len(s) {
+				if s[j] == 0x1b && j+1 < len(s) && s[j+1] == '\\' {
+					j += 2
+					break
+				}
+				j++
+			}
+			i = j
+		default: // 2-byte ESC sequence
+			i += 2
+		}
+	}
+	return b.String()
+}
+
+// tuiSanitizeText strips terminal escape sequences and normalizes control
+// characters (turning newlines, carriage returns, and tabs into spaces and
+// dropping C0/C1 controls) so untrusted text cannot disrupt frame geometry or
+// emit terminal control actions.
+func tuiSanitizeText(s string) string {
+	if s == "" {
+		return ""
+	}
+	s = stripAllEscapes(s)
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch {
+		case r == '\n' || r == '\r' || r == '\t':
+			b.WriteByte(' ')
+		case r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f):
+			// drop C0/C1 control characters
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// isSGRSequence checks whether s[i:] starts with a valid ANSI SGR sequence
+// (\x1b[0-9;]*m) and returns the index immediately after 'm'.
+func tuiScanSGR(s string, i int) (int, bool) {
+	if i+2 >= len(s) || s[i] != 0x1b || s[i+1] != '[' {
+		return i, false
+	}
+	j := i + 2
+	for j < len(s) && ((s[j] >= '0' && s[j] <= '9') || s[j] == ';') {
+		j++
+	}
+	if j < len(s) && s[j] == 'm' {
+		return j + 1, true
+	}
+	return i, false
+}
+
+// tuiSkipEscape skips any CSI/OSC/ESC sequence starting at s[i] == 0x1b and
+// returns the next byte index.
+func tuiSkipEscape(s string, i int) int {
+	if i+1 >= len(s) {
+		return len(s)
+	}
+	switch s[i+1] {
+	case '[':
+		j := i + 2
+		for j < len(s) && (s[j] < 0x40 || s[j] > 0x7e) {
+			j++
+		}
+		if j < len(s) {
+			return j + 1
+		}
+		return len(s)
+	case ']':
+		j := i + 2
+		for j < len(s) {
+			if s[j] == 0x07 {
+				return j + 1
+			}
+			if s[j] == 0x1b && j+1 < len(s) && s[j+1] == '\\' {
+				return j + 2
+			}
+			j++
+		}
+		return len(s)
+	default:
+		return i + 2
+	}
 }
 
 func tuiVisibleWidth(s string) int {
 	n := 0
 	for i := 0; i < len(s); {
-		if s[i] == 0x1b && i+1 < len(s) && s[i+1] == '[' {
-			j := i + 2
-			for j < len(s) && !((s[j] >= 'A' && s[j] <= 'Z') || (s[j] >= 'a' && s[j] <= 'z')) {
-				j++
-			}
-			if j < len(s) {
-				i = j + 1
-				continue
-			}
+		if s[i] == 0x1b {
+			i = tuiSkipEscape(s, i)
+			continue
 		}
-		_, sz := utf8.DecodeRuneInString(s[i:])
-		n++
+		r, sz := utf8.DecodeRuneInString(s[i:])
+		n += tuiRuneWidth(r)
 		i += sz
 	}
 	return n
 }
 
 func stripANSI(s string) string {
-	var b strings.Builder
-	b.Grow(len(s))
-	for i := 0; i < len(s); {
-		if s[i] == 0x1b && i+1 < len(s) && s[i+1] == '[' {
-			j := i + 2
-			for j < len(s) && !((s[j] >= 'A' && s[j] <= 'Z') || (s[j] >= 'a' && s[j] <= 'z')) {
-				j++
-			}
-			if j < len(s) {
-				i = j + 1
-				continue
-			}
-		}
-		b.WriteByte(s[i])
-		i++
-	}
-	return b.String()
+	return stripAllEscapes(s)
 }
 
-// tuiFit clips or pads s (which may contain ANSI SGR codes) to exact visible
-// width so lines never wrap or tear.
+// tuiFit clips or pads s (which may contain renderer-generated ANSI SGR codes)
+// to exact terminal cell width so lines never wrap or tear. Non-SGR escape
+// sequences and raw control characters are dropped/normalized defensively.
 func tuiFit(s string, width int) string {
 	if width <= 0 {
 		return ""
@@ -2067,24 +2427,38 @@ func tuiFit(s string, width int) string {
 	vis := 0
 	hadANSI := false
 	for i := 0; i < len(s); {
-		if s[i] == 0x1b && i+1 < len(s) && s[i+1] == '[' {
-			j := i + 2
-			for j < len(s) && !((s[j] >= 'A' && s[j] <= 'Z') || (s[j] >= 'a' && s[j] <= 'z')) {
-				j++
-			}
-			if j < len(s) {
-				b.WriteString(s[i : j+1])
+		if s[i] == 0x1b {
+			if next, ok := tuiScanSGR(s, i); ok {
+				b.WriteString(s[i:next])
 				hadANSI = true
-				i = j + 1
+				i = next
 				continue
 			}
+			// Drop any non-SGR escape sequence (e.g. ESC[2J, OSC).
+			i = tuiSkipEscape(s, i)
+			continue
 		}
 		r, sz := utf8.DecodeRuneInString(s[i:])
-		if vis >= width {
+		if r == '\n' || r == '\r' || r == '\t' {
+			r = ' '
+		} else if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			i += sz
+			continue
+		}
+		rw := tuiRuneWidth(r)
+		if rw == 0 {
+			// Attach zero-width combining marks to preceding base cell if we have started.
+			if vis > 0 && vis <= width {
+				b.WriteRune(r)
+			}
+			i += sz
+			continue
+		}
+		if vis+rw > width {
 			break
 		}
 		b.WriteRune(r)
-		vis++
+		vis += rw
 		i += sz
 	}
 	if hadANSI {
@@ -2152,7 +2526,7 @@ func tuiBox(title, rightNote string, body []string, width int, pal tuiPalette) [
 			rn := truncateRunes(rightNote, maxRight)
 			if rn != "" {
 				rightStr = " " + pal.dim + rn + pal.reset + " "
-				rightUsed = utf8.RuneCountInString(rn) + 2
+				rightUsed = tuiStringWidth(rn) + 2
 			}
 		}
 	}
@@ -2265,22 +2639,36 @@ func tuiWrapText(s string, width int, maxLines int) []string {
 	}
 	cur := ""
 	for _, w := range words {
-		if utf8.RuneCountInString(w) > width {
+		if tuiStringWidth(w) > width {
 			if cur != "" {
 				out = append(out, cur)
 				cur = ""
 			}
-			for utf8.RuneCountInString(w) > width {
-				runes := []rune(w)
-				out = append(out, string(runes[:width]))
-				w = string(runes[width:])
+			for tuiStringWidth(w) > width {
+				var chunk strings.Builder
+				cw := 0
+				consumed := 0
+				for i, r := range w {
+					rw := tuiRuneWidth(r)
+					if cw+rw > width && cw > 0 {
+						break
+					}
+					chunk.WriteRune(r)
+					cw += rw
+					consumed = i + utf8.RuneLen(r)
+				}
+				if consumed == 0 {
+					break
+				}
+				out = append(out, chunk.String())
+				w = w[consumed:]
 			}
 			cur = w
 			continue
 		}
 		if cur == "" {
 			cur = w
-		} else if utf8.RuneCountInString(cur)+1+utf8.RuneCountInString(w) <= width {
+		} else if tuiStringWidth(cur)+1+tuiStringWidth(w) <= width {
 			cur += " " + w
 		} else {
 			out = append(out, cur)
@@ -2307,16 +2695,16 @@ func (m *tuiModel) renderDevBar(width int, pal tuiPalette) string {
 	const badge = "DEV"
 	if width <= 6 {
 		text := truncateRunes(" "+badge, width)
-		pad := max(0, width-utf8.RuneCountInString(text))
+		pad := max(0, width-tuiStringWidth(text))
 		return pal.devBarBold + text + strings.Repeat(" ", pad) + pal.reset
 	}
 	avail := width - (1 + len(badge) + 2)
-	rawInfo := m.devBar
+	rawInfo := tuiSanitizeText(m.devBar)
 	if m.privacy > 0 {
 		rawInfo = "development build"
 	}
 	info := truncateRunes(rawInfo, avail)
-	used := 1 + len(badge) + 2 + utf8.RuneCountInString(info)
+	used := 1 + len(badge) + 2 + tuiStringWidth(info)
 	pad := max(0, width-used)
 	return pal.devBar + " " + pal.devBarBold + badge + pal.reset + pal.devBar + "  " + info + strings.Repeat(" ", pad) + pal.reset
 }
@@ -2326,7 +2714,7 @@ func (m *tuiModel) renderHeader(width int, pal tuiPalette) string {
 	col := 1 // 1-based terminal column
 	writeSeg := func(vis, styled string) {
 		left.WriteString(styled)
-		col += utf8.RuneCountInString(vis)
+		col += tuiStringWidth(vis)
 	}
 
 	switch {
@@ -2504,7 +2892,7 @@ func (m *tuiModel) renderFooter(width int, scrollHint string, pal tuiPalette) st
 		rightPieces = append(rightPieces, pal.cyan+scrollHint+pal.reset)
 	}
 	if m.notice != "" {
-		rightPieces = append(rightPieces, pal.yellow+m.notice+pal.reset)
+		rightPieces = append(rightPieces, pal.yellow+tuiSanitizeText(m.notice)+pal.reset)
 	}
 	if len(rightPieces) == 0 {
 		return left
@@ -2548,8 +2936,8 @@ func (m *tuiModel) renderFrame(width, height int, useColor bool) string {
 	pal := makeTuiPalette(useColor)
 	var lines []string
 
-	// Full-screen PR & Certification Detail + Log Tail View.
-	if m.prViewOpen {
+	// Full-screen PR & Certification Detail + Log Tail View (Help takes precedence).
+	if m.prViewOpen && !m.showHelp {
 		viewH := height - 1 // footer
 		if m.devBar != "" && height >= 6 {
 			lines = append(lines, m.renderDevBar(width, pal))
@@ -3988,20 +4376,83 @@ func tuiLaunch(ctx context.Context, cmd string, opts tuiLaunchOpts, args []strin
 	runner := app.Runner
 	environ := slices.Clone(app.Environ)
 
-	// Input reader goroutine.
-	keyCh := make(chan tuiKeyEvent, 64)
+	// Input reader + buffered escape-sequence assembler so split CSI/mouse
+	// reports across reads are reassembled while lone Escape flushes promptly.
+	rawCh := make(chan []byte, 32)
 	go func() {
 		buf := make([]byte, 256)
 		for {
 			n, err := inFile.Read(buf)
 			if n > 0 {
-				for _, ev := range tuiDecodeKeys(string(buf[:n])) {
-					keyCh <- ev
-				}
+				chunk := make([]byte, n)
+				copy(chunk, buf[:n])
+				rawCh <- chunk
 			}
 			if err != nil {
-				close(keyCh)
+				close(rawCh)
 				return
+			}
+		}
+	}()
+
+	keyCh := make(chan tuiKeyEvent, 64)
+	go func() {
+		defer close(keyCh)
+		const escFlushDelay = 35 * time.Millisecond
+		var pending []byte
+		var flushTimer *time.Timer
+		var flushC <-chan time.Time
+		stopTimer := func() {
+			if flushTimer != nil {
+				if !flushTimer.Stop() {
+					select {
+					case <-flushTimer.C:
+					default:
+					}
+				}
+				flushTimer = nil
+				flushC = nil
+			}
+		}
+		armTimer := func() {
+			stopTimer()
+			flushTimer = time.NewTimer(escFlushDelay)
+			flushC = flushTimer.C
+		}
+		for {
+			select {
+			case chunk, ok := <-rawCh:
+				if !ok {
+					stopTimer()
+					if len(pending) > 0 {
+						evs, _ := tuiDecodeKeysStream(pending, true)
+						for _, ev := range evs {
+							keyCh <- ev
+						}
+					}
+					return
+				}
+				pending = append(pending, chunk...)
+				evs, rest := tuiDecodeKeysStream(pending, false)
+				pending = rest
+				for _, ev := range evs {
+					keyCh <- ev
+				}
+				if len(pending) > 0 {
+					armTimer()
+				} else {
+					stopTimer()
+				}
+			case <-flushC:
+				flushTimer = nil
+				flushC = nil
+				if len(pending) > 0 {
+					evs, _ := tuiDecodeKeysStream(pending, true)
+					pending = nil
+					for _, ev := range evs {
+						keyCh <- ev
+					}
+				}
 			}
 		}
 	}()

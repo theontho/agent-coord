@@ -897,3 +897,245 @@ func TestTuiCLIWiringAutoDiscoveryAndReadOnly(t *testing.T) {
 		t.Fatalf("expected 'P' to switch to beta.toml: code=%d err=%q out:\n%s", pCode, pErr.String(), pOut.String())
 	}
 }
+
+// ---------------------------------------------------------------- 8. Regression tests for Copilot review findings
+
+func TestTuiReviewFindingsFixes(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+
+	t.Run("UnknownActivityProbeNotIdle", func(t *testing.T) {
+		c, proj := buildRichTuiFixture(t)
+		st, err := state.Load(c.DataPath("state.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		unknownAct := false
+		st.Certs = nil
+		st.Hosts["win-node-02"] = &state.Host{
+			Reachable:     true,
+			ActivityKnown: &unknownAct,
+			Summary:       "agent-coord unreachable; fallback probe only",
+		}
+		if err := state.Save(c.DataPath("state.json"), st); err != nil {
+			t.Fatal(err)
+		}
+		snap := tuiLoadLocalSnapshot(proj, false, now)
+		found := false
+		for _, h := range snap.hosts {
+			if h.Key == "win-node-02" {
+				found = true
+				if h.Status != "unknown" {
+					t.Fatalf("win-node-02 with ActivityKnown=false got status %q, want unknown", h.Status)
+				}
+			}
+		}
+		if !found {
+			t.Fatal("win-node-02 missing from hosts")
+		}
+	})
+
+	t.Run("PreserveSelectedLogPathAcrossRediscovery", func(t *testing.T) {
+		_, proj := buildRichTuiFixture(t)
+		m := newTuiModel(proj, false, []string{proj.Name}, tuiFlags{tab: "prs"})
+		m.snap = tuiLoadLocalSnapshot(proj, false, now)
+		m.openPRView(m.snap.prs[0])
+		if len(m.prViewLogs) < 2 {
+			t.Fatalf("expected >=2 logs, got %d", len(m.prViewLogs))
+		}
+		// Switch to second log file and remember its path.
+		m.handleKey(tuiKeyEvent{kind: keyChar, ch: ']'})
+		selectedPath := m.prViewLogs[m.prViewLogIdx].Path
+		otherIdx := (m.prViewLogIdx + 1) % len(m.prViewLogs)
+		otherPath := m.prViewLogs[otherIdx].Path
+
+		// Make the other log file strictly newer so rediscovery reorders it to index 0.
+		future := time.Now().Add(2 * time.Hour)
+		if err := os.Chtimes(otherPath, future, future); err != nil {
+			t.Fatal(err)
+		}
+		m.reloadPRViewLogs(m.snap.prs[0])
+		if got := m.prViewLogs[m.prViewLogIdx].Path; got != selectedPath {
+			t.Fatalf("rediscovery switched selected log from %q to %q", selectedPath, got)
+		}
+
+		// Opening a PR view fresh should clear previous selection and pick newest (otherPath).
+		m.openPRView(m.snap.prs[0])
+		if got := m.prViewLogs[m.prViewLogIdx].Path; got != otherPath {
+			t.Fatalf("fresh openPRView expected newest log %q, got %q", otherPath, got)
+		}
+	})
+
+	t.Run("SanitizeUntrustedDisplayText", func(t *testing.T) {
+		c, proj := buildRichTuiFixture(t)
+		st, err := state.Load(c.DataPath("state.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload := "\x1b[2J\x1b]0;pwned\x07Evil\r\n\tTitle"
+		st.Headline = payload
+		st.PRs[0].Title = payload
+		if err := state.Save(c.DataPath("state.json"), st); err != nil {
+			t.Fatal(err)
+		}
+		m := newTuiModel(proj, false, []string{proj.Name}, tuiFlags{noColor: true})
+		m.snap = tuiLoadLocalSnapshot(proj, false, now)
+		for _, tab := range []tuiTab{tuiTabOverview, tuiTabPRs, tuiTabEvents} {
+			m.tab = tab
+			frame := m.renderFrame(100, 28, false)
+			assertFrameGeometry(t, "sanitized "+tuiTabNames[tab], frame, 100, 28)
+			if strings.Contains(frame, "\x1b") || strings.Contains(frame, "\x07") || strings.Contains(frame, "\r") || strings.Contains(frame, "\t") {
+				t.Fatalf("tab %s emitted unsanitized terminal control bytes:\n%q", tuiTabNames[tab], frame)
+			}
+		}
+		// Defense-in-depth inside tuiFit itself: non-SGR CSI like ESC[2J is stripped while SGR color is preserved.
+		fitted := tuiFit("\x1b[2J\x1b[32mok\x1b[0m\x1b]0;x\x07\n", 10)
+		if strings.Contains(fitted, "\x1b[2J") || strings.Contains(fitted, "\x1b]") || strings.Contains(fitted, "\n") {
+			t.Fatalf("tuiFit leaked control sequence: %q", fitted)
+		}
+		if tuiVisibleWidth(fitted) != 10 {
+			t.Fatalf("tuiFit width = %d, want 10", tuiVisibleWidth(fitted))
+		}
+	})
+
+	t.Run("TerminalCellWidthsCJKAndEmoji", func(t *testing.T) {
+		cjk := "日本語テスト" // 6 wide runes = 12 terminal cells
+		if got := tuiStringWidth(cjk); got != 12 {
+			t.Fatalf("tuiStringWidth(%q) = %d, want 12", cjk, got)
+		}
+		comb := "cafe\u0301" // 'e' + combining acute = 4 cells
+		if got := tuiStringWidth(comb); got != 4 {
+			t.Fatalf("tuiStringWidth(%q) = %d, want 4", comb, got)
+		}
+		emoji := "🚀🔥" // 2 wide emoji = 4 cells
+		if got := tuiStringWidth(emoji); got != 4 {
+			t.Fatalf("tuiStringWidth(%q) = %d, want 4", emoji, got)
+		}
+		if got := tuiStringWidth(truncateRunes(cjk, 7)); got > 7 {
+			t.Fatalf("truncateRunes CJK exceeded 7 cells: %d (%q)", got, truncateRunes(cjk, 7))
+		}
+		// Box and section rule containing CJK + emoji + combining marks must stay exact cell width.
+		pal := makeTuiPalette(true)
+		rule := tuiSectionRule("PR #1 · 日本語🚀 cafe\u0301", "状態", 44, true)
+		if got := tuiVisibleWidth(rule); got != 44 {
+			t.Fatalf("tuiSectionRule cell width = %d, want 44", got)
+		}
+		box := tuiBox("日本語 🚀", "cafe\u0301", []string{" " + cjk + " " + emoji + " " + comb}, 44, pal)
+		for i, l := range box {
+			if got := tuiVisibleWidth(l); got != 44 {
+				t.Fatalf("tuiBox line %d cell width = %d, want 44: %q", i, got, stripANSI(l))
+			}
+		}
+	})
+
+	t.Run("HelpRendersOverFullScreenPRView", func(t *testing.T) {
+		_, proj := buildRichTuiFixture(t)
+		m := newTuiModel(proj, false, []string{proj.Name}, tuiFlags{tab: "prs"})
+		m.snap = tuiLoadLocalSnapshot(proj, false, now)
+		m.openPRView(m.snap.prs[0])
+
+		m.handleKey(tuiKeyEvent{kind: keyChar, ch: '?'})
+		if !m.showHelp || !m.prViewOpen {
+			t.Fatalf("expected showHelp=true and prViewOpen=true, got %v/%v", m.showHelp, m.prViewOpen)
+		}
+		helpFrame := stripANSI(m.renderFrame(100, 28, false))
+		assertFrameGeometry(t, "help over prview", helpFrame, 100, 28)
+		if !strings.Contains(helpFrame, "pr-coord TUI Help") {
+			t.Fatalf("expected Help overlay over PR view, got:\n%s", helpFrame)
+		}
+
+		// Esc closes Help and returns straight back to the PR view.
+		m.handleKey(tuiKeyEvent{kind: keyEsc})
+		if m.showHelp || !m.prViewOpen {
+			t.Fatalf("Esc from Help should return to PR view: showHelp=%v prViewOpen=%v", m.showHelp, m.prViewOpen)
+		}
+		prFrame := stripANSI(m.renderFrame(100, 28, false))
+		if !strings.Contains(prFrame, "Certification & Checks") {
+			t.Fatalf("expected PR view after closing Help, got:\n%s", prFrame)
+		}
+	})
+
+	t.Run("BufferedSplitEscapeSequences", func(t *testing.T) {
+		// Split arrow up: "\x1b[" then "A".
+		evs, rest := tuiDecodeKeysStream([]byte("\x1b["), false)
+		if len(evs) != 0 || string(rest) != "\x1b[" {
+			t.Fatalf("expected incomplete ESC[ buffered, got evs=%+v rest=%q", evs, rest)
+		}
+		evs, rest = tuiDecodeKeysStream(append(rest, 'A'), false)
+		if len(evs) != 1 || evs[0].kind != keyUp || len(rest) != 0 {
+			t.Fatalf("expected keyUp after completing chunk, got evs=%+v rest=%q", evs, rest)
+		}
+
+		// Split PgUp: "\x1b[5" then "~".
+		evs, rest = tuiDecodeKeysStream([]byte("\x1b[5"), false)
+		if len(evs) != 0 || string(rest) != "\x1b[5" {
+			t.Fatalf("expected incomplete ESC[5 buffered, got evs=%+v rest=%q", evs, rest)
+		}
+		evs, rest = tuiDecodeKeysStream(append(rest, '~'), false)
+		if len(evs) != 1 || evs[0].kind != keyPgUp || len(rest) != 0 {
+			t.Fatalf("expected keyPgUp, got evs=%+v rest=%q", evs, rest)
+		}
+
+		// Split SGR mouse: "\x1b[<0;12;" then "5M".
+		evs, rest = tuiDecodeKeysStream([]byte("\x1b[<0;12;"), false)
+		if len(evs) != 0 || string(rest) != "\x1b[<0;12;" {
+			t.Fatalf("expected incomplete SGR mouse buffered, got evs=%+v rest=%q", evs, rest)
+		}
+		evs, rest = tuiDecodeKeysStream(append(rest, []byte("5M")...), false)
+		if len(evs) != 1 || evs[0].kind != keyMouse || evs[0].mouseCol != 12 || evs[0].mouseRow != 5 || len(rest) != 0 {
+			t.Fatalf("expected completed SGR mouse event, got evs=%+v rest=%q", evs, rest)
+		}
+
+		// Split X10 mouse: "\x1b[M " then "!#".
+		evs, rest = tuiDecodeKeysStream([]byte("\x1b[M "), false)
+		if len(evs) != 0 || len(rest) != 4 {
+			t.Fatalf("expected incomplete X10 mouse buffered, got evs=%+v rest=%q", evs, rest)
+		}
+		evs, rest = tuiDecodeKeysStream(append(rest, '!', '#'), false)
+		if len(evs) != 1 || evs[0].kind != keyMouse || evs[0].mouseCol != 1 || evs[0].mouseRow != 3 || len(rest) != 0 {
+			t.Fatalf("expected completed X10 mouse event, got evs=%+v rest=%q", evs, rest)
+		}
+
+		// Standalone ESC buffers until flush=true.
+		evs, rest = tuiDecodeKeysStream([]byte{0x1b}, false)
+		if len(evs) != 0 || len(rest) != 1 {
+			t.Fatalf("expected lone ESC buffered when flush=false, got evs=%+v rest=%q", evs, rest)
+		}
+		evs, rest = tuiDecodeKeysStream(rest, true)
+		if len(evs) != 1 || evs[0].kind != keyEsc || len(rest) != 0 {
+			t.Fatalf("expected keyEsc on flush=true, got evs=%+v rest=%q", evs, rest)
+		}
+	})
+
+	t.Run("RedactBaseBranchAndPreserveSHAMatchAtPrivacy2", func(t *testing.T) {
+		c, _ := buildRichTuiFixture(t)
+		cfgText := strings.Replace(c.ReadFile(c.Config), `base_branch = "main"`, `base_branch = "release/customer-secret"`, 1)
+		c.WriteConfig(cfgText)
+		proj, err := NewProject(c.Project, ProjectOpts{ConfigFile: c.Config, DataDir: c.Data, Required: true, ReadConfig: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := newTuiModel(proj, false, []string{proj.Name}, tuiFlags{tab: "overview"})
+		m.snap = tuiLoadLocalSnapshot(proj, false, now)
+
+		for _, lvl := range []int{1, 2} {
+			m.privacy = lvl
+			m.tab = tuiTabOverview
+			ov := stripANSI(m.renderFrame(120, 36, false))
+			if strings.Contains(ov, "release/customer-secret") {
+				t.Fatalf("privacy=%d leaked base_branch in Overview:\n%s", lvl, ov)
+			}
+		}
+
+		// At privacy=2, PR #101 (head deadbeef123456, cert SHA deadbeef1) must still show '✓', not '≠'.
+		m.privacy = 2
+		m.tab = tuiTabPRs
+		m.openPRView(m.snap.prs[0])
+		pv := stripANSI(m.renderFrame(120, 36, false))
+		if strings.Contains(pv, "deadbeef1") {
+			t.Fatalf("privacy=2 leaked cert SHA:\n%s", pv)
+		}
+		if !strings.Contains(pv, "linux-unit") || !strings.Contains(pv, "✓") || strings.Contains(pv, "≠") {
+			t.Fatalf("privacy=2 broke cert SHA match indicator (expected ✓, no ≠):\n%s", pv)
+		}
+	})
+}

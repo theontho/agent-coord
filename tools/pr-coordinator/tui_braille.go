@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
-	"unicode/utf8"
+	"unicode"
 )
 
 // tuiRGB represents a 24-bit truecolor RGB value for terminal SGR escape codes.
@@ -345,20 +345,139 @@ func RenderBrailleGraphWithCursor(samples []float64, top float64, width, height 
 	return lines
 }
 
-// truncateRunes shortens s to at most maxRunes runes, adding an ellipsis when
-// clipped and maxRunes > 1.
-func truncateRunes(s string, maxRunes int) string {
-	if maxRunes <= 0 {
+// tuiRuneWidth returns the terminal cell width (0, 1, or 2) of r without
+// external dependencies. Combining marks and format characters occupy 0 cells,
+// East Asian Wide / Fullwidth and common wide emoji occupy 2 cells, and other
+// printable runes occupy 1 cell.
+func tuiRuneWidth(r rune) int {
+	if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+		return 0
+	}
+	if r < 0x7f {
+		return 1
+	}
+	if unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) || unicode.Is(unicode.Cf, r) {
+		return 0
+	}
+	// Hangul Jamo medial vowels and final consonants are zero-width when combined.
+	if (r >= 0x1160 && r <= 0x11ff) || (r >= 0xd7b0 && r <= 0xd7ff) {
+		return 0
+	}
+	if tuiIsWideRune(r) {
+		return 2
+	}
+	return 1
+}
+
+func tuiIsWideRune(r rune) bool {
+	switch {
+	case r >= 0x1100 && r <= 0x115f: // Hangul Jamo init. consonants
+		return true
+	case r == 0x2329 || r == 0x232a:
+		return true
+	case r >= 0x231a && r <= 0x231b: // Watch, Hourglass
+		return true
+	case r >= 0x23e9 && r <= 0x23f3:
+		return true
+	case r >= 0x23f8 && r <= 0x23fa:
+		return true
+	case r >= 0x25fd && r <= 0x25fe:
+		return true
+	case r >= 0x2614 && r <= 0x2615:
+		return true
+	case r >= 0x2648 && r <= 0x2653:
+		return true
+	case r == 0x267f || r == 0x2693 || r == 0x26a1 || r == 0x26aa || r == 0x26ab:
+		return true
+	case r >= 0x26bd && r <= 0x26be:
+		return true
+	case r >= 0x26c4 && r <= 0x26c5:
+		return true
+	case r == 0x26ce || r == 0x26d4 || r == 0x26ea || r == 0x26f2 || r == 0x26f3 || r == 0x26f5 || r == 0x26fa || r == 0x26fd:
+		return true
+	case r == 0x2705 || r == 0x270a || r == 0x270b || r == 0x2728 || r == 0x274c || r == 0x274e:
+		return true
+	case r >= 0x2753 && r <= 0x2755:
+		return true
+	case r == 0x2757 || r == 0x2795 || r == 0x2796 || r == 0x2797 || r == 0x27b0 || r == 0x27bf:
+		return true
+	case r >= 0x2b1b && r <= 0x2b1c:
+		return true
+	case r == 0x2b50 || r == 0x2b55:
+		return true
+	case r >= 0x2e80 && r <= 0x303e: // CJK Radicals .. CJK Symbols
+		return true
+	case r >= 0x3041 && r <= 0x33ff: // Hiragana, Katakana, Bopomofo, CJK Compat
+		return true
+	case r >= 0x3400 && r <= 0x4dbf: // CJK Unified Ext A
+		return true
+	case r >= 0x4e00 && r <= 0xa4cf: // CJK Unified Ideographs .. Yi
+		return true
+	case r >= 0xa960 && r <= 0xa97f: // Hangul Jamo Extended-A
+		return true
+	case r >= 0xac00 && r <= 0xd7a3: // Hangul Syllables
+		return true
+	case r >= 0xf900 && r <= 0xfaff: // CJK Compatibility Ideographs
+		return true
+	case r >= 0xfe10 && r <= 0xfe19: // Vertical forms
+		return true
+	case r >= 0xfe30 && r <= 0xfe6f: // CJK Compatibility Forms
+		return true
+	case r >= 0xff01 && r <= 0xff60: // Fullwidth Forms
+		return true
+	case r >= 0xffe0 && r <= 0xffe6: // Fullwidth Signs
+		return true
+	case r >= 0x1f000 && r <= 0x1fbff: // Emoji & Symbols blocks
+		return true
+	case r >= 0x20000 && r <= 0x3fffd: // CJK Unified Ext B..I
+		return true
+	}
+	return false
+}
+
+// tuiStringWidth returns the terminal cell width of plain string s.
+func tuiStringWidth(s string) int {
+	w := 0
+	for _, r := range s {
+		w += tuiRuneWidth(r)
+	}
+	return w
+}
+
+// truncateRunes shortens plain string s to at most maxCells terminal cells,
+// adding a 1-cell ellipsis ('…') when clipped and maxCells > 1.
+func truncateRunes(s string, maxCells int) string {
+	if maxCells <= 0 {
 		return ""
 	}
-	if utf8.RuneCountInString(s) <= maxRunes {
+	if tuiStringWidth(s) <= maxCells {
 		return s
 	}
-	runes := []rune(s)
-	if maxRunes == 1 {
-		return string(runes[:1])
+	if maxCells == 1 {
+		for _, r := range s {
+			if tuiRuneWidth(r) == 1 {
+				return string(r)
+			}
+			if tuiRuneWidth(r) > 1 {
+				return "…"
+			}
+		}
+		return ""
 	}
-	return string(runes[:maxRunes-1]) + "…"
+	limit := maxCells - 1 // reserve 1 cell for '…'
+	var b strings.Builder
+	b.Grow(len(s))
+	w := 0
+	for _, r := range s {
+		rw := tuiRuneWidth(r)
+		if w+rw > limit {
+			break
+		}
+		b.WriteRune(r)
+		w += rw
+	}
+	b.WriteRune('…')
+	return b.String()
 }
 
 // tuiSectionRule renders a bedside-style horizontal section rule:
@@ -390,7 +509,7 @@ func tuiSectionRule(title, rightNote string, width int, useColor bool) string {
 		maxT := width - 4 // "── " + title + " "
 		if maxT >= 1 {
 			tStr = truncateRunes(title, maxT)
-			leftUsed = 2 + utf8.RuneCountInString(tStr) + 2
+			leftUsed = 2 + tuiStringWidth(tStr) + 2
 		}
 	}
 
@@ -404,7 +523,7 @@ func tuiSectionRule(title, rightNote string, width int, useColor bool) string {
 		availRight := width - leftUsed - minGap - 4 // " " + rightNote + " ──"
 		if availRight >= 1 {
 			rStr = truncateRunes(rightNote, availRight)
-			rightUsed = utf8.RuneCountInString(rStr) + 4
+			rightUsed = tuiStringWidth(rStr) + 4
 		}
 	}
 

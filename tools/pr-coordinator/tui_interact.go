@@ -374,10 +374,11 @@ func tuiRedactSnapshot(snap tuiSnapshot, level int) (tuiSnapshot, *tuiPrivacyRed
 	r := newTuiPrivacyRedactor(level)
 	out := snap
 
-	// Register core project/repo/host identifiers first so scrubText can catch
-	// them anywhere in notes, URLs, logs, or banners.
+	// Register core project/repo/baseBranch/host identifiers first so scrubText
+	// can catch them anywhere in notes, URLs, logs, or banners.
 	out.projectName = r.project(snap.projectName)
 	out.repo = r.repo(snap.repo)
+	out.baseBranch = r.branch(snap.baseBranch)
 	if snap.webURL != "" {
 		out.webURL = r.scrubText(snap.webURL)
 	}
@@ -600,6 +601,15 @@ func tuiRedactSnapshot(snap tuiSnapshot, level int) (tuiSnapshot, *tuiPrivacyRed
 					cs[j] = c
 				}
 				p.Certs = cs
+			}
+			if len(p.CertRows) > 0 {
+				crs := make([]tuiPRCertRow, len(p.CertRows))
+				for j, cr := range p.CertRows {
+					cr.Cert.Host = r.host(cr.Cert.Host)
+					cr.Cert.SHA = r.sha(cr.Cert.SHA)
+					crs[j] = cr
+				}
+				p.CertRows = crs
 			}
 			if len(p.Conflicts) > 0 {
 				cf := make([]tuiPRConflict, len(p.Conflicts))

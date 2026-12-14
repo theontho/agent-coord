@@ -12,7 +12,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 )
 
 const (
@@ -189,15 +188,15 @@ func tuiReadLogTail(path string, maxBytes int64, maxLines int) tuiLogTail {
 }
 
 func tuiSanitizeLogLine(s string) string {
-	s = stripANSI(s)
+	s = stripAllEscapes(s)
 	var b strings.Builder
 	b.Grow(len(s))
 	for _, r := range s {
 		switch {
 		case r == '\t':
 			b.WriteString("    ")
-		case r < 0x20 || r == 0x7f:
-			// drop non-printable control bytes
+		case r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f):
+			// drop non-printable C0/C1 control characters
 		default:
 			b.WriteRune(r)
 		}
@@ -436,15 +435,22 @@ func RenderFullScreenPRView(
 			matrix = append(matrix, " "+pal.dim+"Statuses:"+pal.reset+" "+strings.Join(pills, "  "))
 		}
 
-		// state.Certs rows.
-		for _, c := range pr.Certs {
+		// state.Certs rows (using precomputed SHAMatch so privacy redaction preserves ✓/≠).
+		certRows := pr.CertRows
+		if len(certRows) == 0 && len(pr.Certs) > 0 {
+			certRows = make([]tuiPRCertRow, len(pr.Certs))
+			for i, c := range pr.Certs {
+				certRows[i] = tuiPRCertRow{Cert: c, SHAMatch: tuiComputeSHAMatch(c.SHA, pr.Head)}
+			}
+		}
+		for _, cr := range certRows {
+			c := cr.Cert
 			shaMatch := pal.dim + "-" + pal.reset
-			if c.SHA != "" && pr.Head != "" {
-				if strings.HasPrefix(pr.Head, c.SHA) || strings.HasPrefix(c.SHA, pr.Head) {
-					shaMatch = pal.green + "✓" + pal.reset
-				} else {
-					shaMatch = pal.red + "≠" + pal.reset
-				}
+			switch cr.SHAMatch {
+			case 1:
+				shaMatch = pal.green + "✓" + pal.reset
+			case -1:
+				shaMatch = pal.red + "≠" + pal.reset
 			}
 			stClr := pal.dim
 			switch c.Status {
@@ -557,9 +563,19 @@ func RenderFullScreenPRView(
 			}
 			prSuffix := fmt.Sprintf(" for PR #%d", pr.Number)
 			maxDir := max(10, width-len(" No log found in ")-len(prSuffix)-1)
-			if utf8.RuneCountInString(dirDisp) > maxDir {
+			if tuiStringWidth(dirDisp) > maxDir {
 				runes := []rune(dirDisp)
-				dirDisp = "…" + string(runes[len(runes)-(maxDir-1):])
+				w := 1 // leading '…'
+				start := len(runes)
+				for start > 0 {
+					rw := tuiRuneWidth(runes[start-1])
+					if w+rw > maxDir {
+						break
+					}
+					w += rw
+					start--
+				}
+				dirDisp = "…" + string(runes[start:])
 			}
 			logBody = append(logBody, fmt.Sprintf(" %sNo log found in %s%s%s", pal.dim, dirDisp, prSuffix, pal.reset))
 		case tail.Err != "":
