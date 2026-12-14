@@ -73,11 +73,24 @@ func authCheckRedirect(req *http.Request, via []*http.Request) error {
 	}
 	orig := via[0]
 	if !sameHTTPOrigin(orig.URL, req.URL) || !sameHTTPOrigin(prev.URL, req.URL) {
+		if hasRequestBody(req) {
+			return fmt.Errorf("refusing cross-origin redirect with request body from %s to %s", prev.URL.Host, req.URL.Host)
+		}
 		for _, hdr := range sensitiveAuthHeaders {
 			req.Header.Del(hdr)
 		}
 	}
 	return nil
+}
+
+func hasRequestBody(req *http.Request) bool {
+	if req == nil {
+		return false
+	}
+	if req.ContentLength > 0 || req.GetBody != nil {
+		return true
+	}
+	return req.Body != nil && req.Body != http.NoBody
 }
 
 func sameHTTPOrigin(a, b *url.URL) bool {

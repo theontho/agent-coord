@@ -594,6 +594,56 @@ func TestTuiSendOrCancelNonBlockingOnQuit(t *testing.T) {
 	}
 }
 
+func TestTuiApplyUsageMsgTimeoutClearsFlagsPreservesData(t *testing.T) {
+	now := time.Now().Unix()
+	m := sampleTuiModel(now)
+	m.refreshingUsage = true
+	m.usagePending = true
+	m.notice = "refreshing..."
+	origRows := len(m.snap.usage.Rows)
+	origTotal := m.snap.usage.Totals.Total
+	lastScanAt := int64(1000)
+
+	// 1. Stale sequence is ignored without clearing in-flight flags.
+	if m.applyUsageMsg(tuiUsageMsg{seq: 1, canceled: true}, 2, &lastScanAt) {
+		t.Fatal("stale sequence should be ignored")
+	}
+	if !m.refreshingUsage || !m.usagePending {
+		t.Fatal("stale sequence must not clear active refresh flags")
+	}
+
+	// 2. Current sequence timeout clears flags & notice while preserving valid data.
+	if !m.applyUsageMsg(tuiUsageMsg{seq: 2, canceled: true}, 2, &lastScanAt) {
+		t.Fatal("current sequence timeout should trigger redraw")
+	}
+	if m.refreshingUsage || m.usagePending {
+		t.Fatal("timeout completion must clear refreshingUsage and usagePending")
+	}
+	if m.notice != "" {
+		t.Fatalf("expected refreshing notice cleared, got %q", m.notice)
+	}
+	if len(m.snap.usage.Rows) != origRows || m.snap.usage.Totals.Total != origTotal {
+		t.Fatal("timeout completion must preserve existing valid usage snapshot")
+	}
+	if lastScanAt != 1000 {
+		t.Fatalf("timeout completion must not advance lastScanAt: got %d", lastScanAt)
+	}
+
+	// 3. Normal completion updates data, lastScanAt, and snapGen.
+	prevGen := m.snapGen
+	m.refreshingUsage = true
+	ok := m.applyUsageMsg(tuiUsageMsg{
+		seq:     3,
+		rep:     UsageReport{Totals: UsageRow{Key: "total", Total: 9999}},
+		scanned: true,
+		now:     2000,
+	}, 3, &lastScanAt)
+	if !ok || m.refreshingUsage || m.snap.usage.Totals.Total != 9999 || lastScanAt != 2000 || m.snapGen != prevGen+1 {
+		t.Fatalf("normal completion state unexpected: ok=%v refreshing=%v total=%d lastScan=%d gen=%d",
+			ok, m.refreshingUsage, m.snap.usage.Totals.Total, lastScanAt, m.snapGen)
+	}
+}
+
 func BenchmarkTUIRenderFrame(b *testing.B) {
 	now := time.Now().Unix()
 	m := sampleTuiModel(now)

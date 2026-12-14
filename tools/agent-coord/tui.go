@@ -290,6 +290,76 @@ func tuiSendOrCancel[T any](ctx context.Context, ch chan<- T, v T) bool {
 	}
 }
 
+type tuiUsageMsg struct {
+	seq        uint64
+	canceled   bool
+	rep        UsageReport
+	by         string
+	agent      string
+	sinceLbl   string
+	fleet      bool
+	linked     LinkedUsageReport
+	bds        *BedsideDataset
+	brows      []BedsideCompareRow
+	berr       string
+	allAnal    ProviderAnalyticsSummary
+	provAnal   map[string]ProviderAnalyticsSummary
+	fleetSnap  *FleetSnapshot
+	recentJobs []TuiJobSummary
+	scanned    bool
+	now        int64
+}
+
+func (m *tuiModel) applyUsageMsg(msg tuiUsageMsg, curSeq uint64, lastScanAt *int64) bool {
+	if msg.seq != curSeq {
+		return false
+	}
+	m.refreshingUsage = false
+	m.usagePending = false
+	if msg.canceled {
+		if m.notice == "refreshing..." {
+			m.notice = ""
+		}
+		return true
+	}
+	m.snap.loadedUsage = true
+	if msg.scanned && lastScanAt != nil {
+		*lastScanAt = msg.now
+	}
+	m.snap.usage = msg.rep
+	m.snap.usageBy = msg.by
+	m.snap.usageAgent = msg.agent
+	m.snap.usageSince = msg.sinceLbl
+	m.snap.usageFleet = msg.fleet
+	m.snap.linked = msg.linked
+	m.snap.bedsideDS = msg.bds
+	m.snap.bedsideRows = msg.brows
+	m.snap.bedsideErr = msg.berr
+	m.snap.allAnalytics = msg.allAnal
+	m.snap.provAnalytics = msg.provAnal
+	m.snap.fleet = msg.fleetSnap
+	m.snap.recentJobs = msg.recentJobs
+	if msg.fleetSnap != nil && len(msg.fleetSnap.Quotas) > 0 {
+		m.snap.quotas = msg.fleetSnap.Quotas
+		m.snap.loadedQuotas = true
+		var newest int64
+		for _, q := range msg.fleetSnap.Quotas {
+			if q.FetchedAt > newest {
+				newest = q.FetchedAt
+			}
+		}
+		if newest > 0 {
+			m.snap.quotaAt = newest
+		}
+	}
+	m.snap.now = msg.now
+	m.bumpSnapGen()
+	if m.notice == "refreshing..." {
+		m.notice = ""
+	}
+	return true
+}
+
 func newTuiModel(a *Args, cfg *ElasticConfig) *tuiModel {
 	peers := DiscoverFleetHosts(cfg, a.Hosts)
 	hasRemote := HasRemoteFleetHosts(peers)
@@ -3563,24 +3633,6 @@ func cmdTUI(a *Args) error {
 		}
 	}()
 
-	type usageMsg struct {
-		seq        uint64
-		rep        UsageReport
-		by         string
-		agent      string
-		sinceLbl   string
-		fleet      bool
-		linked     LinkedUsageReport
-		bds        *BedsideDataset
-		brows      []BedsideCompareRow
-		berr       string
-		allAnal    ProviderAnalyticsSummary
-		provAnal   map[string]ProviderAnalyticsSummary
-		fleetSnap  *FleetSnapshot
-		recentJobs []TuiJobSummary
-		scanned    bool
-		now        int64
-	}
 	type jobSeriesMsg struct {
 		jobID  string
 		series TuiJobSeries
@@ -3604,7 +3656,7 @@ func cmdTUI(a *Args) error {
 		rep AgentStorageReport
 	}
 
-	usageCh := make(chan usageMsg, 2)
+	usageCh := make(chan tuiUsageMsg, 2)
 	quotaCh := make(chan quotaMsg, 2)
 	provStatusCh := make(chan provStatusMsg, 2)
 	orgCreditsCh := make(chan orgCreditsMsg, 2)
@@ -3651,6 +3703,7 @@ func cmdTUI(a *Args) error {
 			t := time.Now().Unix()
 			rep, linked, bds, brows, berr := tuiFetchUsageData(tr, since, by, fa, m.jobsDir, m.bedsideDir, m.prCoordDirs, wantBed, needScan, t)
 			if ctx.Err() != nil {
+				tuiSendOrCancel(tuiCtx, usageCh, tuiUsageMsg{seq: seq, canceled: true})
 				return
 			}
 			allAnal := tr.BuildProviderAnalytics(fa, 0, 0, t)
@@ -3666,12 +3719,13 @@ func cmdTUI(a *Args) error {
 					LocalTracker:  tr,
 				})
 				if ctx.Err() != nil {
+					tuiSendOrCancel(tuiCtx, usageCh, tuiUsageMsg{seq: seq, canceled: true})
 					return
 				}
 				fSnap = &fs
 				rep, allAnal = tuiApplyFleetSnapshot(rep, allAnal, fs, t)
 			}
-			tuiSendOrCancel(ctx, usageCh, usageMsg{
+			tuiSendOrCancel(tuiCtx, usageCh, tuiUsageMsg{
 				seq: seq, rep: rep, by: by, agent: fa, sinceLbl: sinceLbl, fleet: useFleet,
 				linked: linked, bds: bds, brows: brows, berr: berr,
 				allAnal: allAnal, provAnal: provAnal, fleetSnap: fSnap, recentJobs: recJobs,
@@ -3854,47 +3908,9 @@ func cmdTUI(a *Args) error {
 				draw()
 			}
 		case msg := <-usageCh:
-			if msg.seq != usageReqSeq {
-				continue
+			if m.applyUsageMsg(msg, usageReqSeq, &lastScanAt) {
+				draw()
 			}
-			m.refreshingUsage = false
-			m.usagePending = false
-			m.snap.loadedUsage = true
-			if msg.scanned {
-				lastScanAt = msg.now
-			}
-			m.snap.usage = msg.rep
-			m.snap.usageBy = msg.by
-			m.snap.usageAgent = msg.agent
-			m.snap.usageSince = msg.sinceLbl
-			m.snap.usageFleet = msg.fleet
-			m.snap.linked = msg.linked
-			m.snap.bedsideDS = msg.bds
-			m.snap.bedsideRows = msg.brows
-			m.snap.bedsideErr = msg.berr
-			m.snap.allAnalytics = msg.allAnal
-			m.snap.provAnalytics = msg.provAnal
-			m.snap.fleet = msg.fleetSnap
-			m.snap.recentJobs = msg.recentJobs
-			if msg.fleetSnap != nil && len(msg.fleetSnap.Quotas) > 0 {
-				m.snap.quotas = msg.fleetSnap.Quotas
-				m.snap.loadedQuotas = true
-				var newest int64
-				for _, q := range msg.fleetSnap.Quotas {
-					if q.FetchedAt > newest {
-						newest = q.FetchedAt
-					}
-				}
-				if newest > 0 {
-					m.snap.quotaAt = newest
-				}
-			}
-			m.snap.now = msg.now
-			m.bumpSnapGen()
-			if m.notice == "refreshing..." {
-				m.notice = ""
-			}
-			draw()
 		case msg := <-quotaCh:
 			m.refreshingQuota = false
 			m.snap.loadedQuotas = true

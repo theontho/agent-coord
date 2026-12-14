@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -171,6 +172,65 @@ func TestAuthHTTPClientBlocksHTTPSDowngradeLive(t *testing.T) {
 	}
 	if err == nil || !strings.Contains(err.Error(), "downgrade") {
 		t.Fatalf("expected HTTPS->HTTP downgrade error, got %v", err)
+	}
+}
+
+func TestAuthHTTPClientRejectsCrossOriginRedirectWithBody(t *testing.T) {
+	var targetReached atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetReached.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+
+	for _, status := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, target.URL+"/steal", status)
+		}))
+		form := url.Values{}
+		form.Set("client_id", "cid-1")
+		form.Set("client_secret", "top-secret-client-secret")
+		form.Set("refresh_token", "top-secret-refresh-token")
+		form.Set("grant_type", "refresh_token")
+
+		req, err := http.NewRequest(http.MethodPost, origin.URL+"/token", bytes.NewReader([]byte(form.Encode())))
+		if err != nil {
+			origin.Close()
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		code, _, doErr := defaultGeminiHTTPDo(req)
+		origin.Close()
+		if doErr == nil || !strings.Contains(doErr.Error(), "request body") {
+			t.Fatalf("status %d: expected cross-origin request body rejection, got code=%d err=%v", status, code, doErr)
+		}
+	}
+	if targetReached.Load() != 0 {
+		t.Fatalf("cross-origin redirect target was reached %d times for POST with secrets", targetReached.Load())
+	}
+
+	// Same-origin 307 redirect with a request body remains permitted.
+	var sameOriginGotBody bool
+	sameOrigin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/token" {
+			http.Redirect(w, r, "/v2/token", http.StatusTemporaryRedirect)
+			return
+		}
+		if r.Method == http.MethodPost && r.ContentLength > 0 {
+			sameOriginGotBody = true
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"access_token":"ok"}`))
+	}))
+	defer sameOrigin.Close()
+
+	req, err := http.NewRequest(http.MethodPost, sameOrigin.URL+"/v1/token", bytes.NewReader([]byte("grant_type=refresh_token")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, _, err := defaultGeminiHTTPDo(req)
+	if err != nil || code != http.StatusOK || !sameOriginGotBody {
+		t.Fatalf("same-origin 307 POST failed: code=%d gotBody=%v err=%v", code, sameOriginGotBody, err)
 	}
 }
 
