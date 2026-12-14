@@ -1983,7 +1983,7 @@ func selectPeerQuotaForTarget(tgt quotaTarget, localAcct, localPlan string, peer
 	adopted := cloneAccountQuota(best.q)
 	adopted.Name = tgt.name
 	adopted.Source = tagQuotaSourceHost(adopted.Source, best.host)
-	if idx := strings.LastIndex(adopted.Source, "@"); idx >= 0 && IsLocalFleetHost(adopted.Source[idx+1:]) {
+	if idx := strings.LastIndex(adopted.Source, "@"); idx >= 0 && isLocalFleetTarget(adopted.Source[idx+1:]) {
 		base := adopted.Source[:idx]
 		if base == "" {
 			base = "cached"
@@ -2058,7 +2058,7 @@ func collectQuotas(cfg *ElasticConfig, providerFilter string, refresh, cachedOnl
 	// Pass 2: peer-first cache adoption (non-forced, non-cachedOnly, share_quotas enabled).
 	if !refresh && !cachedOnly && needPeerCheck && fleetShareQuotasEnabled(cfg) {
 		quotaHost := fleetQuotaHost(cfg)
-		isDesignatedPrimary := quotaHost != "" && IsLocalFleetHost(quotaHost)
+		isDesignatedPrimary := quotaHost != "" && isLocalFleetTarget(quotaHost)
 		if !isDesignatedPrimary {
 			peerQuotas := collectFleetPeerQuotas(cfg)
 			if len(peerQuotas) > 0 {

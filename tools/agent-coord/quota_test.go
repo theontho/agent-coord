@@ -789,15 +789,55 @@ func TestQuotaPeerFirstAdoption(t *testing.T) {
 	assertEq(t, peerPullCalls, 0)
 	assertEq(t, localProbes["claude"], 1)
 
-	// Case 8: Designated primary quota_host matching local host probes locally on expiry.
+	// Case 8: Designated primary quota_host matching local host (including user@host.ts.net)
+	// probes locally on expiry and never tries to SSH to itself.
 	resetProbes()
 	resetFleetPeerQuotaMemCache()
 	peerPullCalls = 0
 	saveQuotaCache(cachePath, &QuotaCache{Accounts: map[string]*AccountQuota{}})
 	cfgPrimary := DefaultElasticConfig()
 	cfgPrimary.Fleet.Hosts = []string{"mahyar-pro-14"}
-	cfgPrimary.Fleet.QuotaHost = "lin-omarchy"
+	cfgPrimary.Fleet.QuotaHost = "mac@lin-omarchy.taile584c3.ts.net"
 	_ = collectQuotas(cfgPrimary, "claude", false, false, nil, now)
 	assertEq(t, peerPullCalls, 0)
 	assertEq(t, localProbes["claude"], 1)
+
+	// Case 9: Short quota_host ("mahyar-pro-14") matching configured SSH spec
+	// ("mac@mahyar-pro-14.taile584c3.ts.net") prioritizes that configured spec
+	// without duplicating bare "mahyar-pro-14", and hits warm mem cache cleanly.
+	resetProbes()
+	resetFleetPeerQuotaMemCache()
+	var pulledPeers []string
+	peerPullCalls = 0
+	setConst(t, &fleetPeerQuotasFn, func(_ context.Context, peers []string, _ time.Duration) []fleetHostQuotas {
+		peerPullCalls++
+		pulledPeers = append([]string(nil), peers...)
+		return []fleetHostQuotas{{
+			host: "mac@mahyar-pro-14.taile584c3.ts.net", local: false,
+			quotas: []AccountQuota{
+				{Name: "claude", Provider: "claude", Account: "claude@hmmfn.com", Plan: "max_20x", Status: "ok", Source: "oauth-api", FetchedAt: now - 5,
+					Windows: []QuotaWindow{{Name: "5h", Remaining: 88, ResetsAt: now + 7200}}},
+			},
+		}}
+	})
+	saveQuotaCache(cachePath, &QuotaCache{Accounts: map[string]*AccountQuota{}})
+	cfgFQDN := DefaultElasticConfig()
+	cfgFQDN.Fleet.Hosts = []string{"lin-big-omarchy", "mac@mahyar-pro-14.taile584c3.ts.net", "mac@lin-omarchy.taile584c3.ts.net"}
+	cfgFQDN.Fleet.QuotaHost = "mahyar-pro-14"
+	repFQDN := collectQuotas(cfgFQDN, "claude", false, false, nil, now)
+	assertEq(t, peerPullCalls, 1)
+	assertEq(t, strings.Join(pulledPeers, ","), "mac@mahyar-pro-14.taile584c3.ts.net,lin-big-omarchy")
+	assertEq(t, repFQDN.Accounts[0].Source, "oauth-api@mahyar-pro-14")
+	assertEq(t, localProbes["claude"], 0)
+
+	// Second call after clearing disk cache still reuses warm mem cache for
+	// mac@mahyar-pro-14.taile584c3.ts.net (0 extra SSH pull for it).
+	peerPullCalls = 0
+	pulledPeers = nil
+	saveQuotaCache(cachePath, &QuotaCache{Accounts: map[string]*AccountQuota{}})
+	// Warm lin-big-omarchy too under short host to confirm fleetHostsMatch warm lookup.
+	recordFleetPeerQuotas([]fleetHostQuotas{{host: "lin-big-omarchy", local: false, quotas: nil}})
+	repFQDN2 := collectQuotas(cfgFQDN, "claude", false, false, nil, now)
+	assertEq(t, peerPullCalls, 0)
+	assertEq(t, repFQDN2.Accounts[0].Source, "oauth-api@mahyar-pro-14")
 }

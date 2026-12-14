@@ -1078,6 +1078,16 @@ func shortFleetHost(host string) string {
 	return h
 }
 
+// isLocalFleetTarget reports whether host (including SSH specs like
+// "user@host.tailnet.ts.net" or FQDNs) refers to the current machine.
+func isLocalFleetTarget(host string) bool {
+	if IsLocalFleetHost(host) {
+		return true
+	}
+	short := shortFleetHost(host)
+	return short != "" && IsLocalFleetHost(short)
+}
+
 // fleetHostsMatch reports whether two host specs refer to the same machine
 // (comparing full normalized name and short hostname).
 func fleetHostsMatch(a, b string) bool {
@@ -1538,23 +1548,33 @@ func collectFleetPeerQuotas(cfg *ElasticConfig) []fleetHostQuotas {
 
 	var remotePeers []string
 	seen := map[string]bool{}
-	addPeer := func(h string) {
+	for _, h := range hosts {
 		h = strings.TrimSpace(h)
-		if h == "" || IsLocalFleetHost(h) {
-			return
+		if h == "" || isLocalFleetTarget(h) {
+			continue
 		}
 		key := strings.ToLower(h)
 		if seen[key] {
-			return
+			continue
 		}
 		seen[key] = true
 		remotePeers = append(remotePeers, h)
 	}
-	if quotaHost != "" && !IsLocalFleetHost(quotaHost) {
-		addPeer(quotaHost)
-	}
-	for _, h := range hosts {
-		addPeer(h)
+	if quotaHost != "" && !isLocalFleetTarget(quotaHost) {
+		matchedIdx := -1
+		for i, h := range remotePeers {
+			if fleetHostsMatch(h, quotaHost) {
+				matchedIdx = i
+				break
+			}
+		}
+		if matchedIdx > 0 {
+			matched := remotePeers[matchedIdx]
+			copy(remotePeers[1:matchedIdx+1], remotePeers[0:matchedIdx])
+			remotePeers[0] = matched
+		} else if matchedIdx < 0 {
+			remotePeers = append([]string{quotaHost}, remotePeers...)
+		}
 	}
 	if len(remotePeers) == 0 {
 		return nil
@@ -1566,7 +1586,18 @@ func collectFleetPeerQuotas(cfg *ElasticConfig) []fleetHostQuotas {
 	fleetPeerQuotaMemMu.RLock()
 	for _, h := range remotePeers {
 		key := strings.ToLower(h)
-		if entry, ok := fleetPeerQuotaMem[key]; ok && nowWall.Sub(entry.fetchedAt) < DefaultFleetCacheTTL {
+		entry, ok := fleetPeerQuotaMem[key]
+		if !ok || nowWall.Sub(entry.fetchedAt) >= DefaultFleetCacheTTL {
+			ok = false
+			for _, cand := range fleetPeerQuotaMem {
+				if nowWall.Sub(cand.fetchedAt) < DefaultFleetCacheTTL && fleetHostsMatch(cand.host, h) {
+					entry = cand
+					ok = true
+					break
+				}
+			}
+		}
+		if ok {
 			cloned := make([]AccountQuota, len(entry.quotas))
 			for i, q := range entry.quotas {
 				cloned[i] = cloneAccountQuota(q)
