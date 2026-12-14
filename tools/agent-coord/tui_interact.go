@@ -530,6 +530,12 @@ func tuiRedactSnapshot(snap tuiSnapshot, level int, usageBy string) (tuiSnapshot
 				subs := make([]LinkedSubagent, len(s.Subagents))
 				for j, sub := range s.Subagents {
 					sub.Session = r.alias("sub", sub.Session)
+					if sub.Cwd != "" {
+						sub.Cwd = "~/" + r.alias("path", sub.Cwd)
+					}
+					if sub.Repo != "" {
+						sub.Repo = r.repo(sub.Repo)
+					}
 					subs[j] = sub
 				}
 				s.Subagents = subs

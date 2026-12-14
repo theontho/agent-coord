@@ -674,9 +674,9 @@ func TestTuiSessionView_InteractiveFlowMouseAndJobBreadcrumb(t *testing.T) {
 	}
 	m.sessionViewState.Cursor = l901Idx
 	m.handleKey(tuiKeyEvent{kind: keyEnter})
-	if !m.jobViewOpen || !m.returnToSessionView || m.jobViewJob.ID != "L901" {
-		t.Fatalf("expected Enter on L901 to open Job View with returnToSessionView, got jobOpen=%v ret=%v id=%q",
-			m.jobViewOpen, m.returnToSessionView, m.jobViewJob.ID)
+	if !m.jobViewOpen || m.navStackTopKind() != tuiNavSession || m.jobViewJob.ID != "L901" {
+		t.Fatalf("expected Enter on L901 to open Job View with session on navStack, got jobOpen=%v top=%v id=%q",
+			m.jobViewOpen, m.navStackTopKind(), m.jobViewJob.ID)
 	}
 	// Verify breadcrumb footer says "Esc back to session" and privacy=2 redacts cleanly.
 	m.privacy = 2
@@ -693,9 +693,9 @@ func TestTuiSessionView_InteractiveFlowMouseAndJobBreadcrumb(t *testing.T) {
 
 	// First Esc pops cleanly back to Session View (preserving filter/sort/series!).
 	m.handleKey(tuiKeyEvent{kind: keyEsc})
-	if m.jobViewOpen || m.returnToSessionView || !m.sessionViewOpen {
-		t.Fatalf("first Esc from drilled Job View should return to Session View, got jobOpen=%v ret=%v sessOpen=%v",
-			m.jobViewOpen, m.returnToSessionView, m.sessionViewOpen)
+	if m.jobViewOpen || len(m.navStack) != 0 || !m.sessionViewOpen {
+		t.Fatalf("first Esc from drilled Job View should return to Session View, got jobOpen=%v stack=%d sessOpen=%v",
+			m.jobViewOpen, len(m.navStack), m.sessionViewOpen)
 	}
 	assertEq(t, m.sessionViewState.FilterMode, "jobs")
 	assertEq(t, m.sessionViewState.SortMode, "tokens")
@@ -812,7 +812,7 @@ func TestTuiSessionView_CopilotReviewRegressions(t *testing.T) {
 	m.sessionViewNeedsFetch = false
 	tiedFrame := stripANSI(m.renderFrame(120, 30, false))
 	// Under RedactLinkedSession, L902 gets J-1 and L901 gets J-2; canonical unredacted sort puts L901 (J-2) first!
-	if !strings.Contains(tiedFrame, "▸•  J-2") {
+	if !strings.Contains(tiedFrame, "▸├─• J-2") {
 		t.Fatalf("expected canonical first tied job L901 (aliased J-2) selected at row 0:\n%s", tiedFrame)
 	}
 	m.handleKey(tuiKeyEvent{kind: keyEnter})

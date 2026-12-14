@@ -74,39 +74,57 @@ type TuiSessionSeries struct {
 }
 
 // TuiSessionTreeItem is one selectable row in the Full-Screen Session View's
-// unlimited scrollable Subagents & Linked Coord Jobs explorer.
+// unlimited scrollable hierarchical Subagents & Linked Coord Jobs tree.
 type TuiSessionTreeItem struct {
-	Kind     string // sessionTreeKindSubagent or sessionTreeKindJob
-	ID       string
-	Label    string
-	Model    string
-	StartTS  int64
-	EndTS    int64
-	DurSec   float64
-	Tokens   int64
-	Cost     *float64
-	CacheHit float64
-	Turns    int64
-	Cores    float64
-	MemBytes int64
-	CoreSec  float64
-	State    string // "DONE"/"OOM"/"FAIL" for jobs; "" for subagents
-	Subagent *LinkedSubagent
-	CoordJob *LinkedCoordJob
+	Kind          string // sessionTreeKindSubagent or sessionTreeKindJob
+	ID            string
+	Label         string
+	Model         string
+	StartTS       int64
+	EndTS         int64
+	DurSec        float64
+	Tokens        int64
+	Cost          *float64
+	CacheHit      float64
+	Turns         int64
+	Cores         float64
+	MemBytes      int64
+	CoreSec       float64
+	State         string // "DONE"/"OOM"/"FAIL" for jobs; "" for subagents
+	Depth         int    // 0 = root child (subagent or direct root job), 1 = job nested under subagent
+	ParentSubID   string // non-empty for Depth == 1 child jobs (or parent attribution in jobs filter)
+	ChildJobCount int    // number of CoordJobs attributed to this subagent
+	Collapsed     bool   // true when this subagent has ChildJobCount > 0 and its branch is collapsed
+	IsLastSibling bool   // true when this node is the last child at its level (└─ vs ├─)
+	ParentIsLast  bool   // true when parent subagent is the last root node ("   " vs "│  ")
+	Subagent      *LinkedSubagent
+	CoordJob      *LinkedCoordJob
 }
 
 // TuiSessionViewState holds interactive UI state for RenderFullScreenSessionView.
 type TuiSessionViewState struct {
-	Metric        string // "tokens" (default) or "spend"
-	HostExpanded  bool   // g key: compact single host graph vs expanded CPU/Mem/Power stack
-	FilterMode    string // "all", "subagents", or "jobs"
-	SortMode      string // "cost", "tokens", or "recent"
-	Cursor        int    // selected index in BuildSessionTreeItems
-	Scroll        int    // vertical scroll offset in the tree list
-	ExpandedSubID string // subagent Session ID whose inline inspector card is open
-	ScrubCol      int    // -1 = inactive; 0..plotWidth-1 = active timeline crosshair
-	ScrubPinned   bool   // true when pinned via [/] or left-click
-	Privacy       int    // 0 = off, 1 = names/ids/hosts/repos/branches/titles, 2 = also costs/jobIDs
+	Metric        string          // "tokens" (default) or "spend"
+	HostExpanded  bool            // g key: compact single host graph vs expanded CPU/Mem/Power stack
+	FilterMode    string          // "all", "subagents", or "jobs"
+	SortMode      string          // "cost", "tokens", or "recent"
+	Cursor        int             // selected index in BuildSessionTreeItemsWithCollapse
+	Scroll        int             // vertical scroll offset in the tree list
+	ExpandedSubID string          // subagent Session ID whose inline inspector card is open
+	CollapsedSubs map[string]bool // nil = auto-default (expanded when <=20 nested jobs); non-nil = explicit per-subagent state
+	ScrubCol      int             // -1 = inactive; 0..plotWidth-1 = active timeline crosshair
+	ScrubPinned   bool            // true when pinned via [/] or left-click
+	Privacy       int             // 0 = off, 1 = names/ids/hosts/repos/branches/titles, 2 = also costs/jobIDs
+}
+
+func cloneSessionViewState(st TuiSessionViewState) TuiSessionViewState {
+	if st.CollapsedSubs != nil {
+		cp := make(map[string]bool, len(st.CollapsedSubs))
+		for k, v := range st.CollapsedSubs {
+			cp[k] = v
+		}
+		st.CollapsedSubs = cp
+	}
+	return st
 }
 
 // DefaultSessionViewState returns a fresh interactive state for opening a session.
@@ -789,77 +807,65 @@ func BuildSessionTimeSeries(ctx context.Context, tr *UsageTracker, sess LinkedSe
 	return out
 }
 
-// BuildSessionTreeItems builds the complete, unlimited explorer list of EVERY
-// subagent and EVERY linked coord job in sess, filtered by filterMode
-// ("all" / "subagents" / "jobs") and sorted by sortMode ("cost" / "tokens" / "recent").
-func BuildSessionTreeItems(sess LinkedSession, filterMode string, sortMode string) []TuiSessionTreeItem {
-	filter := normalizeSessionFilterMode(filterMode)
-	sortBy := normalizeSessionSortMode(sortMode)
-
-	items := make([]TuiSessionTreeItem, 0, len(sess.Subagents)+len(sess.CoordJobs))
-	if filter == "all" || filter == "subagents" {
-		for i := range sess.Subagents {
-			sub := sess.Subagents[i]
-			subCopy := sub
-			subCopy.Usage = cloneTokenUsage(sub.Usage)
-			dur := 0.0
-			if sub.LastTS > sub.FirstTS && sub.FirstTS > 0 {
-				dur = float64(sub.LastTS - sub.FirstTS)
-			}
-			cacheDenom := sub.Usage.Input + sub.Usage.CacheRead + sub.Usage.CacheWrite
-			cacheHit := 0.0
-			if cacheDenom > 0 {
-				cacheHit = 100.0 * float64(sub.Usage.CacheRead) / float64(cacheDenom)
-			}
-			items = append(items, TuiSessionTreeItem{
-				Kind:     sessionTreeKindSubagent,
-				ID:       sub.Session,
-				Label:    firstNonEmpty(sub.Model, "subagent"),
-				Model:    sub.Model,
-				StartTS:  sub.FirstTS,
-				EndTS:    sub.LastTS,
-				DurSec:   dur,
-				Tokens:   sub.Usage.Total(),
-				Cost:     subCopy.Usage.Cost,
-				CacheHit: cacheHit,
-				Turns:    sub.Usage.Turns,
-				Subagent: &subCopy,
-			})
-		}
+func sessionViewMakeSubagentItem(sub LinkedSubagent, childJobCount int, collapsed bool) TuiSessionTreeItem {
+	subCopy := sub
+	subCopy.Usage = cloneTokenUsage(sub.Usage)
+	dur := 0.0
+	if sub.LastTS > sub.FirstTS && sub.FirstTS > 0 {
+		dur = float64(sub.LastTS - sub.FirstTS)
 	}
-	if filter == "all" || filter == "jobs" || filter == "oom" {
-		for i := range sess.CoordJobs {
-			jb := sess.CoordJobs[i]
-			state := sessionJobState(jb)
-			if filter == "oom" && state == "DONE" {
-				continue
-			}
-			jbCopy := jb
-			if jb.ExitCode != nil {
-				c := *jb.ExitCode
-				jbCopy.ExitCode = &c
-			}
-			startTS, endTS := sessionJobBounds(jb, sess.LastTS)
-			dur := sessionFiniteNonNeg(jb.RunSec)
-			if dur <= 0 && endTS > startTS {
-				dur = float64(endTS - startTS)
-			}
-			items = append(items, TuiSessionTreeItem{
-				Kind:     sessionTreeKindJob,
-				ID:       jb.ID,
-				Label:    firstNonEmpty(jb.Label, jb.ID),
-				StartTS:  startTS,
-				EndTS:    endTS,
-				DurSec:   dur,
-				Cores:    sessionFiniteNonNeg(jb.Cores),
-				MemBytes: max(int64(0), jb.Mem),
-				CoreSec:  sessionFiniteNonNeg(jb.Cores) * dur,
-				State:    state,
-				CoordJob: &jbCopy,
-			})
-		}
+	cacheDenom := sub.Usage.Input + sub.Usage.CacheRead + sub.Usage.CacheWrite
+	cacheHit := 0.0
+	if cacheDenom > 0 {
+		cacheHit = 100.0 * float64(sub.Usage.CacheRead) / float64(cacheDenom)
 	}
+	return TuiSessionTreeItem{
+		Kind:          sessionTreeKindSubagent,
+		ID:            sub.Session,
+		Label:         firstNonEmpty(sub.Model, "subagent"),
+		Model:         sub.Model,
+		StartTS:       sub.FirstTS,
+		EndTS:         sub.LastTS,
+		DurSec:        dur,
+		Tokens:        sub.Usage.Total(),
+		Cost:          subCopy.Usage.Cost,
+		CacheHit:      cacheHit,
+		Turns:         sub.Usage.Turns,
+		ChildJobCount: childJobCount,
+		Collapsed:     childJobCount > 0 && collapsed,
+		Subagent:      &subCopy,
+	}
+}
 
+func sessionViewMakeJobItem(jb LinkedCoordJob, fallbackEnd int64, depth int, parentSubID string) TuiSessionTreeItem {
+	jbCopy := jb
+	if jb.ExitCode != nil {
+		c := *jb.ExitCode
+		jbCopy.ExitCode = &c
+	}
+	startTS, endTS := sessionJobBounds(jb, fallbackEnd)
+	dur := sessionFiniteNonNeg(jb.RunSec)
+	if dur <= 0 && endTS > startTS {
+		dur = float64(endTS - startTS)
+	}
+	return TuiSessionTreeItem{
+		Kind:        sessionTreeKindJob,
+		ID:          jb.ID,
+		Label:       firstNonEmpty(jb.Label, jb.ID),
+		StartTS:     startTS,
+		EndTS:       endTS,
+		DurSec:      dur,
+		Cores:       sessionFiniteNonNeg(jb.Cores),
+		MemBytes:    max(int64(0), jb.Mem),
+		CoreSec:     sessionFiniteNonNeg(jb.Cores) * dur,
+		State:       sessionJobState(jb),
+		Depth:       depth,
+		ParentSubID: parentSubID,
+		CoordJob:    &jbCopy,
+	}
+}
+
+func sortSessionTreeItems(items []TuiSessionTreeItem, sortBy string) {
 	costVal := func(it TuiSessionTreeItem) float64 {
 		if it.Cost == nil {
 			return -1
@@ -872,7 +878,6 @@ func BuildSessionTreeItems(sess LinkedSession, filterMode string, sortMode strin
 		}
 		return it.StartTS
 	}
-
 	sort.SliceStable(items, func(i, j int) bool {
 		a, b := items[i], items[j]
 		switch sortBy {
@@ -908,7 +913,114 @@ func BuildSessionTreeItems(sess LinkedSession, filterMode string, sortMode strin
 		}
 		return a.ID < b.ID
 	})
+}
 
+const sessionTreeAutoCollapseThreshold = 20
+
+// sessionViewEffectiveCollapsed returns the effective subagent collapse map:
+// explicit user overrides if present, else expanded by default when total
+// nested jobs <= 20 and collapsed by default when > 20.
+func sessionViewEffectiveCollapsed(sess LinkedSession, st *TuiSessionViewState) map[string]bool {
+	if st != nil && st.CollapsedSubs != nil {
+		return st.CollapsedSubs
+	}
+	assoc := AssociateSessionJobsToSubagents(sess)
+	nestedJobs := len(sess.CoordJobs) - len(assoc.RootJobs)
+	if nestedJobs <= sessionTreeAutoCollapseThreshold {
+		return nil
+	}
+	m := make(map[string]bool, len(assoc.BySubagent))
+	for subID, jobs := range assoc.BySubagent {
+		if len(jobs) > 0 {
+			m[subID] = true
+		}
+	}
+	return m
+}
+
+// BuildSessionTreeItems builds the complete, unlimited hierarchical explorer
+// list of EVERY subagent and EVERY linked coord job in sess (all branches
+// expanded), filtered by filterMode ("all" / "subagents" / "jobs") and sorted
+// by sortMode ("cost" / "tokens" / "recent").
+func BuildSessionTreeItems(sess LinkedSession, filterMode string, sortMode string) []TuiSessionTreeItem {
+	return BuildSessionTreeItemsWithCollapse(sess, filterMode, sortMode, nil)
+}
+
+// BuildSessionTreeItemsWithCollapse builds the collapsible hierarchical tree
+// of root-session CoordJobs, Subagents, and nested Subagent CoordJobs.
+func BuildSessionTreeItemsWithCollapse(sess LinkedSession, filterMode string, sortMode string, collapsed map[string]bool) []TuiSessionTreeItem {
+	filter := normalizeSessionFilterMode(filterMode)
+	sortBy := normalizeSessionSortMode(sortMode)
+	assoc := AssociateSessionJobsToSubagents(sess)
+
+	// Subagents-only flat list (preserving child job count badges).
+	if filter == "subagents" {
+		items := make([]TuiSessionTreeItem, 0, len(sess.Subagents))
+		for _, sub := range sess.Subagents {
+			cJobs := assoc.BySubagent[sub.Session]
+			isCol := collapsed != nil && collapsed[sub.Session]
+			items = append(items, sessionViewMakeSubagentItem(sub, len(cJobs), isCol))
+		}
+		sortSessionTreeItems(items, sortBy)
+		if len(items) > 0 {
+			items[len(items)-1].IsLastSibling = true
+		}
+		return items
+	}
+
+	// Jobs-only or OOM-only flat list (never hides jobs behind collapsed subagents).
+	if filter == "jobs" || filter == "oom" {
+		items := make([]TuiSessionTreeItem, 0, len(sess.CoordJobs))
+		for i, jb := range sess.CoordJobs {
+			state := sessionJobState(jb)
+			if filter == "oom" && state == "DONE" {
+				continue
+			}
+			owner := assoc.JobOwner[linkedCoordJobKey(jb, i)]
+			items = append(items, sessionViewMakeJobItem(jb, sess.LastTS, 0, owner))
+		}
+		sortSessionTreeItems(items, sortBy)
+		if len(items) > 0 {
+			items[len(items)-1].IsLastSibling = true
+		}
+		return items
+	}
+
+	// Full hierarchical tree ("all"):
+	// Top-level nodes = all Subagents + direct root CoordJobs (unmatched to any subagent).
+	topNodes := make([]TuiSessionTreeItem, 0, len(sess.Subagents)+len(assoc.RootJobs))
+	for _, sub := range sess.Subagents {
+		cJobs := assoc.BySubagent[sub.Session]
+		isCol := collapsed != nil && collapsed[sub.Session]
+		topNodes = append(topNodes, sessionViewMakeSubagentItem(sub, len(cJobs), isCol))
+	}
+	for _, jb := range assoc.RootJobs {
+		topNodes = append(topNodes, sessionViewMakeJobItem(jb, sess.LastTS, 0, ""))
+	}
+	sortSessionTreeItems(topNodes, sortBy)
+
+	items := make([]TuiSessionTreeItem, 0, len(sess.Subagents)+len(sess.CoordJobs))
+	for i := range topNodes {
+		isLastTop := i == len(topNodes)-1
+		node := topNodes[i]
+		node.Depth = 0
+		node.IsLastSibling = isLastTop
+		items = append(items, node)
+
+		if node.Kind == sessionTreeKindSubagent && node.ChildJobCount > 0 && !node.Collapsed {
+			rawChildren := assoc.BySubagent[node.ID]
+			children := make([]TuiSessionTreeItem, 0, len(rawChildren))
+			for _, jb := range rawChildren {
+				children = append(children, sessionViewMakeJobItem(jb, sess.LastTS, 1, node.ID))
+			}
+			sortSessionTreeItems(children, sortBy)
+			for j := range children {
+				children[j].IsLastSibling = j == len(children)-1
+				children[j].ParentIsLast = isLastTop
+				items = append(items, children[j])
+			}
+		}
+	}
 	return items
 }
 
@@ -1085,6 +1197,12 @@ func RedactLinkedSession(sess LinkedSession, r *tuiPrivacyRedactor) LinkedSessio
 			if sub.Session != "" {
 				sub.Session = r.alias("sub", sub.Session)
 			}
+			if sub.Cwd != "" {
+				sub.Cwd = "~/" + r.alias("path", sub.Cwd)
+			}
+			if sub.Repo != "" {
+				sub.Repo = r.repo(sub.Repo)
+			}
 			subs[i] = sub
 		}
 		out.Subagents = subs
@@ -1163,7 +1281,13 @@ func RenderFullScreenSessionView(sess LinkedSession, series *TuiSessionSeries, h
 	// Build and sort tree items BEFORE display redaction so tied rows always
 	// preserve the exact canonical ordering used by activateSessionTreeItem(),
 	// even when privacy aliasing renames IDs (e.g. L902/L901 -> J-1/J-2).
-	treeItems := BuildSessionTreeItems(sess, st.FilterMode, st.SortMode)
+	effCollapsed := sessionViewEffectiveCollapsed(sess, &st)
+	treeItems := BuildSessionTreeItemsWithCollapse(sess, st.FilterMode, st.SortMode, effCollapsed)
+	var expandedChildJobs []LinkedCoordJob
+	if st.ExpandedSubID != "" {
+		assoc := AssociateSessionJobsToSubagents(sess)
+		expandedChildJobs = assoc.BySubagent[st.ExpandedSubID]
+	}
 
 	// Apply privacy redaction when requested directly via state.Privacy.
 	expandedID := st.ExpandedSubID
@@ -1176,6 +1300,9 @@ func RenderFullScreenSessionView(sess LinkedSession, series *TuiSessionSeries, h
 		sess = RedactLinkedSession(sess, r)
 		series = redactSessionSeries(series, r)
 		treeItems = redactSessionTreeItems(treeItems, r)
+		if len(expandedChildJobs) > 0 {
+			expandedChildJobs = redactLinkedCoordJobs(expandedChildJobs, r)
+		}
 		// Remap expanded subagent ID to match the redacted subagent list.
 		if expandedID != "" {
 			for i, origSub := range origSess.Subagents {
@@ -1234,9 +1361,13 @@ func RenderFullScreenSessionView(sess LinkedSession, series *TuiSessionSeries, h
 		treeMinH = max(8, remH*45/100)
 	}
 	if expandedID != "" {
-		cardNeed := 6 // 2 borders + 1 selected row + 3 card lines (compact)
+		cardLinesNeed := 3
+		if len(expandedChildJobs) > 0 {
+			cardLinesNeed = 4
+		}
+		cardNeed := 3 + cardLinesNeed // 2 borders + 1 selected row + card lines
 		if width >= 76 {
-			cardNeed = 7 // + 1 column header row
+			cardNeed++ // + 1 column header row
 		}
 		treeMinH = max(treeMinH, min(cardNeed, max(3, remH-2)))
 	}
@@ -1259,7 +1390,7 @@ func RenderFullScreenSessionView(sess LinkedSession, series *TuiSessionSeries, h
 	treeH := height - len(lines)
 	if treeH >= 3 {
 		treeBaseRow := len(lines)
-		treeLines, startIdx, visCount, rowMap, firstItemRel := sessionViewRenderTree(sess, treeItems, width, treeH, &st, expandedID, pal)
+		treeLines, startIdx, visCount, rowMap, firstItemRel := sessionViewRenderTree(sess, treeItems, expandedChildJobs, width, treeH, &st, expandedID, pal)
 		lines = append(lines, treeLines...)
 		if layout != nil {
 			layout.TreeStartRow = treeBaseRow + firstItemRel
@@ -1898,7 +2029,7 @@ func sessionViewFormatInspectLine(pt TuiSessionInspectPoint, pinned bool, privac
 	return pal.accent + "◆ " + clock + pal.reset + sep + strings.Join(segs, sep) + pinHint
 }
 
-func sessionViewRenderTree(sess LinkedSession, items []TuiSessionTreeItem, width, boxH int, st *TuiSessionViewState, expandedSubID string, pal tuiPalette) (lines []string, startIdx, visCount int, rowMap []int, firstItemRel int) {
+func sessionViewRenderTree(sess LinkedSession, items []TuiSessionTreeItem, expandedChildJobs []LinkedCoordJob, width, boxH int, st *TuiSessionViewState, expandedSubID string, pal tuiPalette) (lines []string, startIdx, visCount int, rowMap []int, firstItemRel int) {
 	compact := width < 76
 	innerW := max(10, width-2)
 	bodyCap := max(1, boxH-2) // inside top/bottom box borders
@@ -1918,7 +2049,7 @@ func sessionViewRenderTree(sess LinkedSession, items []TuiSessionTreeItem, width
 		for i, it := range items {
 			if it.Kind == sessionTreeKindSubagent && it.ID == expandedSubID && it.Subagent != nil {
 				expandedIdx = i
-				cardLines = sessionViewFormatSubagentCard(sess, *it.Subagent, innerW, st.Privacy, pal)
+				cardLines = sessionViewFormatSubagentCard(sess, *it.Subagent, expandedChildJobs, innerW, st.Privacy, pal)
 				break
 			}
 		}
@@ -2038,7 +2169,9 @@ func sessionViewRenderTree(sess LinkedSession, items []TuiSessionTreeItem, width
 	} else {
 		endShown := min(n, startIdx+max(1, visCount))
 		rangeStr := fmt.Sprintf("%d-%d/%d", startIdx+1, endShown, n)
-		if width >= 104 {
+		if width >= 122 {
+			rightNote = rangeStr + " · Space:fold · e:all · f:filter · s:sort · Enter:inspect"
+		} else if width >= 104 {
 			rightNote = rangeStr + " · f:filter · s:sort · Enter:inspect"
 		} else {
 			rightNote = rangeStr
@@ -2051,7 +2184,7 @@ func sessionViewRenderTree(sess LinkedSession, items []TuiSessionTreeItem, width
 
 func sessionViewTreeHeader(innerW int, pal tuiPalette) string {
 	// Columns scale cleanly for 76..160+ cols without clipping!
-	// Fixed widths: lead(1)+node(13)+1+tokens(8)+1+cost(8)+1+dur(7) = 40
+	// Fixed widths: lead(1)+node(15)+1+tokens(8)+1+cost(8)+1+dur(7) = 42
 	// Remaining split across LABEL/MODEL and optional STATUS/BAR.
 	showStatus := innerW >= 96
 	statusW := 0
@@ -2061,23 +2194,67 @@ func sessionViewTreeHeader(innerW int, pal tuiPalette) string {
 			statusW = 24
 		}
 	}
-	rem := max(16, innerW-41-statusW)
+	rem := max(16, innerW-43-statusW)
 	labelW := rem
 	specW := 0
 	if rem >= 34 {
-		specW = min(20, rem*2/5)
+		specW = min(22, rem*2/5)
 		labelW = rem - specW - 1
 	}
 	var hdr string
 	if specW > 0 {
-		hdr = fmt.Sprintf(" %-13s %-*s %-*s %8s %8s %7s", "NODE", labelW, "LABEL / MODEL", specW, "SPEC / INFO", "TOKENS", "COST", "DUR")
+		hdr = fmt.Sprintf(" %-15s %-*s %-*s %8s %8s %7s", "NODE", labelW, "LABEL / MODEL", specW, "SPEC / INFO", "TOKENS", "COST", "DUR")
 	} else {
-		hdr = fmt.Sprintf(" %-13s %-*s %8s %8s %7s", "NODE", labelW, "LABEL / MODEL", "TOKENS", "COST", "DUR")
+		hdr = fmt.Sprintf(" %-15s %-*s %8s %8s %7s", "NODE", labelW, "LABEL / MODEL", "TOKENS", "COST", "DUR")
 	}
 	if showStatus {
 		hdr += "  STATUS"
 	}
 	return pal.bold + hdr + pal.reset
+}
+
+func sessionViewTreePrefix(it TuiSessionTreeItem, expanded bool) (connector, icon string) {
+	if it.Depth > 0 {
+		guide := "│ "
+		if it.ParentIsLast {
+			guide = "  "
+		}
+		branch := "├─"
+		if it.IsLastSibling {
+			branch = "└─"
+		}
+		return guide + branch, "•"
+	}
+	branch := "├─"
+	if it.IsLastSibling {
+		branch = "└─"
+	}
+	if it.Kind == sessionTreeKindSubagent {
+		if it.ChildJobCount > 0 {
+			if it.Collapsed {
+				return branch, "▸"
+			}
+			return branch, "▾"
+		}
+		if expanded {
+			return branch, "▼"
+		}
+		return branch, " "
+	}
+	return branch, "•"
+}
+
+func sessionViewChildJobsTag(n int, compact bool) string {
+	if n <= 0 {
+		return ""
+	}
+	if compact {
+		return fmt.Sprintf("%dj", n)
+	}
+	if n == 1 {
+		return "1 job"
+	}
+	return fmt.Sprintf("%d jobs", n)
 }
 
 func sessionViewFormatTreeRow(it TuiSessionTreeItem, sel bool, expanded bool, maxSubTok int64, innerW int, privacy int, pal tuiPalette) string {
@@ -2087,37 +2264,52 @@ func sessionViewFormatTreeRow(it TuiSessionTreeItem, sel bool, expanded bool, ma
 		durStr = sessionViewFmtShortDur(it.DurSec)
 	}
 
+	conn, icon := sessionViewTreePrefix(it, expanded)
+
 	if compact {
 		var line string
 		if it.Kind == sessionTreeKindSubagent {
-			glyph := "└─"
-			if expanded {
-				glyph = "▼ "
+			prefix := conn + icon
+			if icon == " " {
+				prefix = conn
 			}
-			idW := max(8, min(14, innerW-22))
+			jobTag := ""
+			if it.ChildJobCount > 0 {
+				jobTag = " " + sessionViewChildJobsTag(it.ChildJobCount, true)
+			}
+			extraW := utf8.RuneCountInString(prefix) + utf8.RuneCountInString(jobTag)
+			idW := max(6, min(14, innerW-19-extraW))
 			tokStr := humanTokens(it.Tokens)
 			costStr := sessionViewFmtCost(it.Cost, privacy)
 			if pal.color {
-				line = fmt.Sprintf(" %s%s%-*s%s %7s %s%7s%s %s",
-					pal.cyan, glyph, idW, truncateRunes(it.ID, idW), pal.reset,
-					tokStr, pal.yellow, costStr, pal.reset, truncateRunes(durStr, 6))
+				glyphPart := ""
+				if icon != " " {
+					glyphPart = pal.accent + icon + pal.reset
+				}
+				line = fmt.Sprintf(" %s%s%s%s%s%-*s%s%s%s%s %6s %s%6s%s",
+					pal.dim, conn, pal.reset, glyphPart,
+					pal.cyan, idW, truncateRunes(it.ID, idW), pal.reset,
+					pal.green, jobTag, pal.reset,
+					tokStr, pal.yellow, costStr, pal.reset)
 			} else {
-				line = fmt.Sprintf(" %s%-*s %7s %7s %s",
-					glyph, idW, truncateRunes(it.ID, idW), tokStr, costStr, truncateRunes(durStr, 6))
+				line = fmt.Sprintf(" %s%-*s%s %6s %6s",
+					prefix, idW, truncateRunes(it.ID, idW), jobTag, tokStr, costStr)
 			}
 		} else {
 			stClr := pal.green
 			if it.State != "DONE" {
 				stClr = pal.red + pal.bold
 			}
-			lblW := max(6, innerW-25)
+			prefixW := utf8.RuneCountInString(conn) + 1
+			lblW := max(4, innerW-21-prefixW)
 			if pal.color {
-				line = fmt.Sprintf(" %s• %-6s %-4s%s %3.0fc %4s %s",
-					stClr, truncateRunes(it.ID, 6), it.State, pal.reset,
+				line = fmt.Sprintf(" %s%s%s%s%s%-6s %-4s%s %2.0fc %4s %s",
+					pal.dim, conn, pal.reset,
+					stClr, icon, truncateRunes(it.ID, 6), it.State, pal.reset,
 					it.Cores, jobViewFmtBytes(it.MemBytes), truncateRunes(it.Label, lblW))
 			} else {
-				line = fmt.Sprintf(" • %-6s %-4s %3.0fc %4s %s",
-					truncateRunes(it.ID, 6), it.State,
+				line = fmt.Sprintf(" %s%s%-6s %-4s %2.0fc %4s %s",
+					conn, icon, truncateRunes(it.ID, 6), it.State,
 					it.Cores, jobViewFmtBytes(it.MemBytes), truncateRunes(it.Label, lblW))
 			}
 		}
@@ -2133,30 +2325,50 @@ func sessionViewFormatTreeRow(it TuiSessionTreeItem, sel bool, expanded bool, ma
 			statusW = 24
 		}
 	}
-	rem := max(16, innerW-41-statusW)
+	rem := max(16, innerW-43-statusW)
 	labelW := rem
 	specW := 0
 	if rem >= 34 {
-		specW = min(20, rem*2/5)
+		specW = min(22, rem*2/5)
 		labelW = rem - specW - 1
 	}
 
+	const nodeColW = 15
 	var line string
 	if it.Kind == sessionTreeKindSubagent {
-		glyph := "└─ "
-		if expanded {
-			glyph = "▼  "
+		prefixPlain := conn + icon + " "
+		if icon == " " {
+			prefixPlain = conn + " "
 		}
-		nodeText := glyph + truncateRunes(it.ID, 10)
-		nodeStyled := fmt.Sprintf("%-13s", nodeText)
+		idCap := max(4, nodeColW-utf8.RuneCountInString(prefixPlain))
+		idClip := truncateRunes(it.ID, idCap)
+		padW := max(0, nodeColW-utf8.RuneCountInString(prefixPlain)-utf8.RuneCountInString(idClip))
+		var nodeStyled string
 		if pal.color {
-			nodeStyled = pal.cyan + nodeStyled + pal.reset
+			glyphPart := ""
+			if icon != " " {
+				glyphPart = pal.accent + icon + pal.reset
+			}
+			nodeStyled = pal.dim + conn + pal.reset + glyphPart + " " + pal.cyan + idClip + pal.reset + strings.Repeat(" ", padW)
+		} else {
+			nodeStyled = prefixPlain + idClip + strings.Repeat(" ", padW)
 		}
+
 		lbl := firstNonEmpty(it.Model, "subagent")
-		spec := fmt.Sprintf("%d turns", it.Turns)
-		if it.CacheHit > 0 {
-			spec = fmt.Sprintf("%dt · %.0f%% hit", it.Turns, it.CacheHit)
+		if it.ChildJobCount > 0 && specW == 0 {
+			lbl = fmt.Sprintf("%s (%s)", lbl, sessionViewChildJobsTag(it.ChildJobCount, false))
 		}
+		var specParts []string
+		if it.ChildJobCount > 0 {
+			specParts = append(specParts, sessionViewChildJobsTag(it.ChildJobCount, false))
+		}
+		if it.CacheHit > 0 {
+			specParts = append(specParts, fmt.Sprintf("%dt · %.0f%%", it.Turns, it.CacheHit))
+		} else {
+			specParts = append(specParts, fmt.Sprintf("%d turns", it.Turns))
+		}
+		spec := strings.Join(specParts, " · ")
+
 		costStr := sessionViewFmtCost(it.Cost, privacy)
 		costStyled := fmt.Sprintf("%8s", costStr)
 		if pal.color && costStr != "-" {
@@ -2187,12 +2399,21 @@ func sessionViewFormatTreeRow(it TuiSessionTreeItem, sel bool, expanded bool, ma
 		if it.State != "DONE" {
 			stClr = pal.red + pal.bold
 		}
-		nodeText := "•  " + truncateRunes(it.ID, 10)
-		nodeStyled := fmt.Sprintf("%-13s", nodeText)
+		prefixPlain := conn + icon + " "
+		idCap := max(4, nodeColW-utf8.RuneCountInString(prefixPlain))
+		idClip := truncateRunes(it.ID, idCap)
+		padW := max(0, nodeColW-utf8.RuneCountInString(prefixPlain)-utf8.RuneCountInString(idClip))
+		var nodeStyled string
 		if pal.color {
-			nodeStyled = stClr + nodeStyled + pal.reset
+			nodeStyled = pal.dim + conn + pal.reset + stClr + icon + " " + idClip + pal.reset + strings.Repeat(" ", padW)
+		} else {
+			nodeStyled = prefixPlain + idClip + strings.Repeat(" ", padW)
 		}
+
 		spec := fmt.Sprintf("%.1fc %s", it.Cores, jobViewFmtBytes(it.MemBytes))
+		if it.Depth == 0 && it.ParentSubID != "" {
+			spec = spec + " · " + truncateRunes(it.ParentSubID, 8)
+		}
 		if specW > 0 {
 			line = fmt.Sprintf(" %s %-*s %s%-*s%s %8s %8s %7s",
 				nodeStyled,
@@ -2220,7 +2441,7 @@ func sessionViewFormatTreeRow(it TuiSessionTreeItem, sel bool, expanded bool, ma
 	return tuiSelectRow(line, sel, pal)
 }
 
-func sessionViewFormatSubagentCard(sess LinkedSession, sub LinkedSubagent, innerW int, privacy int, pal tuiPalette) []string {
+func sessionViewFormatSubagentCard(sess LinkedSession, sub LinkedSubagent, childJobs []LinkedCoordJob, innerW int, privacy int, pal tuiPalette) []string {
 	bar := pal.accent + " ┃ " + pal.reset
 	if !pal.color {
 		bar = " | "
@@ -2258,14 +2479,26 @@ func sessionViewFormatSubagentCard(sess LinkedSession, sub LinkedSubagent, inner
 	}
 
 	if innerW < 74 {
-		// Compact 3-line mobile inspector card (zero clipping!).
+		// Compact 3-4 line mobile inspector card (zero clipping!).
 		l1 := fmt.Sprintf("%s%s%s %s", bar, pal.bold, truncateRunes(sub.Session, max(8, innerW-18)), pal.reset+truncateRunes(sub.Model, 12))
 		l2 := fmt.Sprintf("%sIn:%s Out:%s CR:%s CW:%s",
 			bar, humanTokens(sub.Usage.Input), humanTokens(sub.Usage.Output),
 			humanTokens(sub.Usage.CacheRead), humanTokens(sub.Usage.CacheWrite))
 		l3 := fmt.Sprintf("%s%dt · %.1f%% hit · %s (%.1f%%)",
 			bar, sub.Usage.Turns, cacheHit, costStr, sharePct)
-		return []string{l1, l2, l3}
+		out := []string{l1, l2, l3}
+		if len(childJobs) > 0 {
+			var ids []string
+			for i, cj := range childJobs {
+				if i >= 3 {
+					ids = append(ids, fmt.Sprintf("+%d", len(childJobs)-3))
+					break
+				}
+				ids = append(ids, firstNonEmpty(cj.ID, "job"))
+			}
+			out = append(out, fmt.Sprintf("%sJobs(%d): %s", bar, len(childJobs), strings.Join(ids, ",")))
+		}
+		return out
 	}
 
 	l1 := fmt.Sprintf("%s%sSubagent:%s %s  %sModel:%s %s  %sSpan:%s %s",
@@ -2285,7 +2518,27 @@ func sessionViewFormatSubagentCard(sess LinkedSession, sub LinkedSubagent, inner
 		pal.bold, pal.reset, cacheHit,
 		pal.bold, pal.reset, costStr, perM,
 		pal.dim, pal.reset)
-	return []string{l1, l2, l3}
+	out := []string{l1, l2, l3}
+	if len(childJobs) > 0 {
+		var jParts []string
+		for i, cj := range childJobs {
+			if i >= 4 {
+				jParts = append(jParts, fmt.Sprintf("+%d more", len(childJobs)-4))
+				break
+			}
+			st := sessionJobState(cj)
+			seg := fmt.Sprintf("%s [%s]", firstNonEmpty(cj.ID, "job"), st)
+			if cj.Label != "" {
+				seg += " " + truncateRunes(cj.Label, 18)
+			}
+			jParts = append(jParts, seg)
+		}
+		l4 := fmt.Sprintf("%s%sLinked Jobs (%d):%s %s  %s[Space:fold · Enter on job→Telemetry]%s",
+			bar, pal.bold, len(childJobs), pal.reset,
+			strings.Join(jParts, " · "), pal.dim, pal.reset)
+		out = append(out, l4)
+	}
+	return out
 }
 
 // ---------------------------------------------------------------- formatting helpers
@@ -2381,7 +2634,94 @@ func sessionViewFmtTokenAxis(top float64) string {
 // ---------------------------------------------------------------- tuiModel Session View wiring
 
 func (m *tuiModel) sessionViewTreeItems() []TuiSessionTreeItem {
-	return BuildSessionTreeItems(m.sessionViewSession, m.sessionViewState.FilterMode, m.sessionViewState.SortMode)
+	collapsed := sessionViewEffectiveCollapsed(m.sessionViewSession, &m.sessionViewState)
+	return BuildSessionTreeItemsWithCollapse(m.sessionViewSession, m.sessionViewState.FilterMode, m.sessionViewState.SortMode, collapsed)
+}
+
+func (m *tuiModel) ensureSessionCollapsedMap() map[string]bool {
+	if m.sessionViewState.CollapsedSubs == nil {
+		eff := sessionViewEffectiveCollapsed(m.sessionViewSession, &m.sessionViewState)
+		cp := make(map[string]bool, len(eff))
+		for k, v := range eff {
+			cp[k] = v
+		}
+		m.sessionViewState.CollapsedSubs = cp
+	}
+	return m.sessionViewState.CollapsedSubs
+}
+
+func (m *tuiModel) focusSessionTreeItemByKey(kind, id string) {
+	items := m.sessionViewTreeItems()
+	for i, it := range items {
+		if it.Kind == kind && it.ID == id {
+			m.sessionViewState.Cursor = i
+			return
+		}
+	}
+	if len(items) == 0 {
+		m.sessionViewState.Cursor = 0
+		m.sessionViewState.Scroll = 0
+	} else if m.sessionViewState.Cursor >= len(items) {
+		m.sessionViewState.Cursor = len(items) - 1
+	}
+}
+
+func (m *tuiModel) toggleSessionSubagentFold(subID string, forceCollapse *bool) {
+	if subID == "" {
+		return
+	}
+	cm := m.ensureSessionCollapsedMap()
+	if forceCollapse != nil {
+		cm[subID] = *forceCollapse
+	} else {
+		cm[subID] = !cm[subID]
+	}
+	m.focusSessionTreeItemByKey(sessionTreeKindSubagent, subID)
+}
+
+func (m *tuiModel) toggleSessionTreeExpandAll() {
+	assoc := AssociateSessionJobsToSubagents(m.sessionViewSession)
+	var withChildren []string
+	for _, sub := range m.sessionViewSession.Subagents {
+		if len(assoc.BySubagent[sub.Session]) > 0 {
+			withChildren = append(withChildren, sub.Session)
+		}
+	}
+	if len(withChildren) == 0 {
+		m.notice = "no subagent job branches to toggle"
+		return
+	}
+	items := m.sessionViewTreeItems()
+	var anchorKind, anchorID, anchorParent string
+	if len(items) > 0 {
+		cur := items[jobViewClampInt(m.sessionViewState.Cursor, 0, len(items)-1)]
+		anchorKind, anchorID, anchorParent = cur.Kind, cur.ID, cur.ParentSubID
+	}
+
+	cm := m.ensureSessionCollapsedMap()
+	anyCollapsed := false
+	for _, id := range withChildren {
+		if cm[id] {
+			anyCollapsed = true
+			break
+		}
+	}
+	collapseAll := !anyCollapsed
+	for _, id := range withChildren {
+		cm[id] = collapseAll
+	}
+	if collapseAll {
+		m.notice = "tree: collapsed all"
+		if anchorKind == sessionTreeKindJob && anchorParent != "" {
+			m.focusSessionTreeItemByKey(sessionTreeKindSubagent, anchorParent)
+			return
+		}
+	} else {
+		m.notice = "tree: expanded all"
+	}
+	if anchorID != "" {
+		m.focusSessionTreeItemByKey(anchorKind, anchorID)
+	}
 }
 
 func (m *tuiModel) moveSessionTreeCursor(delta int) {
@@ -2418,12 +2758,8 @@ func (m *tuiModel) activateSessionTreeItem() {
 		m.notice = ""
 	case sessionTreeKindJob:
 		if it.CoordJob != nil {
-			m.jobViewOpen = true
-			m.returnToSessionView = true
-			m.jobViewJob = JobSummaryFromLinkedCoordJob(*it.CoordJob, m.snap.recentJobs)
-			m.jobViewSeries = nil
-			m.jobViewNeedsFetch = true
-			m.notice = ""
+			job := JobSummaryFromLinkedCoordJob(*it.CoordJob, m.snap.recentJobs)
+			m.jumpSessionToJob(job)
 		}
 	}
 }
@@ -2441,10 +2777,50 @@ func (m *tuiModel) handleSessionViewKey(ev tuiKeyEvent) (requery bool, refresh b
 			m.notice = ""
 			return false, false, false
 		}
-		m.sessionViewOpen = false
-		m.sessionViewSeries = nil
-		m.sessionViewNeedsFetch = false
-		m.notice = ""
+		m.popNavFrame()
+		return false, false, false
+	case keyBackspace:
+		m.popNavFrame()
+		return false, false, false
+	case keyLeft:
+		items := m.sessionViewTreeItems()
+		if len(items) == 0 {
+			return false, false, false
+		}
+		idx := jobViewClampInt(m.sessionViewState.Cursor, 0, len(items)-1)
+		it := items[idx]
+		if it.Kind == sessionTreeKindSubagent && it.ChildJobCount > 0 && !it.Collapsed {
+			col := true
+			m.toggleSessionSubagentFold(it.ID, &col)
+			m.notice = ""
+		} else if it.Kind == sessionTreeKindJob && it.Depth > 0 && it.ParentSubID != "" {
+			m.focusSessionTreeItemByKey(sessionTreeKindSubagent, it.ParentSubID)
+			m.notice = ""
+		} else if it.Kind == sessionTreeKindSubagent && m.sessionViewState.ExpandedSubID == it.ID {
+			m.sessionViewState.ExpandedSubID = ""
+			m.notice = ""
+		}
+		return false, false, false
+	case keyRight:
+		items := m.sessionViewTreeItems()
+		if len(items) == 0 {
+			return false, false, false
+		}
+		idx := jobViewClampInt(m.sessionViewState.Cursor, 0, len(items)-1)
+		it := items[idx]
+		if it.Kind == sessionTreeKindSubagent && it.ChildJobCount > 0 {
+			if it.Collapsed {
+				col := false
+				m.toggleSessionSubagentFold(it.ID, &col)
+				m.notice = ""
+			} else if idx+1 < len(items) && items[idx+1].Depth > 0 && items[idx+1].ParentSubID == it.ID {
+				m.sessionViewState.Cursor = idx + 1
+				m.notice = ""
+			}
+		} else if it.Kind == sessionTreeKindSubagent && m.sessionViewState.ExpandedSubID != it.ID {
+			m.sessionViewState.ExpandedSubID = it.ID
+			m.notice = ""
+		}
 		return false, false, false
 	case keyMouse:
 		if ev.mouseRelease {
@@ -2475,10 +2851,7 @@ func (m *tuiModel) handleSessionViewKey(ev tuiKeyEvent) (requery bool, refresh b
 			return m.handleSessionViewKey(tuiKeyEvent{kind: keyEsc})
 		case 0:
 			if m.layout.lastHeight > 0 && ev.mouseRow == m.layout.lastHeight {
-				m.sessionViewOpen = false
-				m.sessionViewSeries = nil
-				m.sessionViewNeedsFetch = false
-				m.notice = ""
+				m.popNavFrame()
 				return false, false, false
 			}
 			if inGraph {
@@ -2536,7 +2909,19 @@ func (m *tuiModel) handleSessionViewKey(ev tuiKeyEvent) (requery bool, refresh b
 		case 'G':
 			m.moveSessionTreeCursor(100000)
 		case ' ':
-			m.activateSessionTreeItem()
+			items := m.sessionViewTreeItems()
+			if len(items) > 0 {
+				idx := jobViewClampInt(m.sessionViewState.Cursor, 0, len(items)-1)
+				it := items[idx]
+				if it.Kind == sessionTreeKindSubagent && it.ChildJobCount > 0 {
+					m.toggleSessionSubagentFold(it.ID, nil)
+					m.notice = ""
+				} else {
+					m.activateSessionTreeItem()
+				}
+			}
+		case 'e':
+			m.toggleSessionTreeExpandAll()
 		case 'c':
 			if m.sessionViewState.Metric == "spend" {
 				m.sessionViewState.Metric = "tokens"
@@ -2567,9 +2952,13 @@ func (m *tuiModel) handleSessionViewKey(ev tuiKeyEvent) (requery bool, refresh b
 			m.sessionViewState.Scroll = 0
 			m.notice = "sort: " + m.sessionViewState.SortMode
 		case '[', ',':
-			SessionViewStepScrub(&m.sessionViewState, plotW, -1)
+			if m.sessionViewSeries != nil && m.sessionViewSeries.Loaded {
+				SessionViewStepScrub(&m.sessionViewState, plotW, -1)
+			}
 		case ']', '.':
-			SessionViewStepScrub(&m.sessionViewState, plotW, 1)
+			if m.sessionViewSeries != nil && m.sessionViewSeries.Loaded {
+				SessionViewStepScrub(&m.sessionViewState, plotW, 1)
+			}
 		case 'p':
 			m.privacy = (m.privacy + 1) % 3
 			m.notice = "privacy: " + tuiPrivacyLabel(m.privacy)
@@ -2595,12 +2984,38 @@ func (m *tuiModel) refreshActiveSessionFromSnap() {
 	}
 }
 
+func redactLinkedCoordJobs(jobs []LinkedCoordJob, r *tuiPrivacyRedactor) []LinkedCoordJob {
+	if r == nil || r.level <= 0 || len(jobs) == 0 {
+		return jobs
+	}
+	out := make([]LinkedCoordJob, len(jobs))
+	for i, jb := range jobs {
+		if jb.ExitCode != nil {
+			c := *jb.ExitCode
+			jb.ExitCode = &c
+		}
+		jb.Agent = r.agentName(jb.Agent)
+		jb.Repo = r.repo(jb.Repo)
+		if jb.Label != "" {
+			jb.Label = r.alias("job", jb.Label)
+		}
+		if r.level >= 2 && jb.ID != "" {
+			jb.ID = strings.ToUpper(r.alias("j", jb.ID))
+		}
+		out[i] = jb
+	}
+	return out
+}
+
 func redactSessionTreeItems(items []TuiSessionTreeItem, r *tuiPrivacyRedactor) []TuiSessionTreeItem {
 	if r == nil || r.level <= 0 || len(items) == 0 {
 		return items
 	}
 	out := make([]TuiSessionTreeItem, len(items))
 	for i, it := range items {
+		if it.ParentSubID != "" {
+			it.ParentSubID = r.alias("sub", it.ParentSubID)
+		}
 		switch it.Kind {
 		case sessionTreeKindSubagent:
 			if it.ID != "" {
@@ -2611,6 +3026,12 @@ func redactSessionTreeItems(items []TuiSessionTreeItem, r *tuiPrivacyRedactor) [
 				sub.Usage = cloneTokenUsage(sub.Usage)
 				if sub.Session != "" {
 					sub.Session = r.alias("sub", sub.Session)
+				}
+				if sub.Cwd != "" {
+					sub.Cwd = "~/" + r.alias("path", sub.Cwd)
+				}
+				if sub.Repo != "" {
+					sub.Repo = r.repo(sub.Repo)
 				}
 				it.Subagent = &sub
 			}

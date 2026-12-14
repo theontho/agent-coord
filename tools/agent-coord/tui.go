@@ -73,6 +73,7 @@ const (
 	keyBacktab
 	keyEnter
 	keyEsc
+	keyBackspace
 	keyCtrlC
 	keyCtrlD
 	keyCtrlU
@@ -184,6 +185,26 @@ type tuiRedactCacheKey struct {
 	numUsageRows int
 }
 
+const tuiNavStackMax = 16
+
+type tuiNavKind int
+
+const (
+	tuiNavNone tuiNavKind = iota
+	tuiNavSession
+	tuiNavJob
+)
+
+type tuiNavFrame struct {
+	kind          tuiNavKind
+	session       LinkedSession
+	sessionSeries *TuiSessionSeries
+	sessionState  TuiSessionViewState
+	job           TuiJobSummary
+	jobSeries     *TuiJobSeries
+	jobState      TuiJobViewState
+}
+
 type tuiModel struct {
 	tab                     tuiTab
 	winIdx                  int // index into tuiWindows (default 1 = 7d)
@@ -204,7 +225,11 @@ type tuiModel struct {
 	jobViewJob              TuiJobSummary
 	jobViewSeries           *TuiJobSeries
 	jobViewNeedsFetch       bool
-	returnToSessionView     bool
+	jobViewState            TuiJobViewState
+	jobViewLayout           TuiJobViewLayout
+	jobViewTopRow           int
+	navStack                []tuiNavFrame
+	navOriginTab            tuiTab
 	sessionViewOpen         bool
 	sessionViewSession      LinkedSession
 	sessionViewSeries       *TuiSessionSeries
@@ -619,6 +644,8 @@ func newTuiModel(a *Args, cfg *ElasticConfig) *tuiModel {
 		chartByCost:          true,
 		trendDayIdx:          -1,
 		trendHoverCol:        -1,
+		jobViewState:         DefaultJobViewState(),
+		sessionViewState:     DefaultSessionViewState(),
 		hostsSpec:            a.Hosts,
 		fleetPeers:           peers,
 		cachedFleetPeers:     append([]string(nil), peers...),
@@ -855,38 +882,7 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 		return false, false, false
 	}
 	if m.jobViewOpen {
-		if ev.kind == keyEsc {
-			m.jobViewOpen = false
-			m.jobViewSeries = nil
-			m.jobViewNeedsFetch = false
-			m.returnToSessionView = false
-			m.notice = ""
-			return false, false, false
-		}
-		if ev.kind == keyMouse {
-			if !ev.mouseRelease && (ev.mouseBtn == 2 || (ev.mouseBtn == 0 && m.layout.lastHeight > 0 && ev.mouseRow == m.layout.lastHeight)) {
-				m.jobViewOpen = false
-				m.jobViewSeries = nil
-				m.jobViewNeedsFetch = false
-				m.returnToSessionView = false
-				m.notice = ""
-			}
-			return false, false, false
-		}
-		if ev.kind == keyChar {
-			switch ev.ch {
-			case 'q', 'Q':
-				m.quit = true
-			case 'p':
-				m.privacy = (m.privacy + 1) % 3
-				m.notice = "privacy: " + tuiPrivacyLabel(m.privacy)
-			case 'r':
-				m.jobViewSeries = nil
-				m.jobViewNeedsFetch = true
-				m.notice = "reloading job telemetry..."
-			}
-		}
-		return false, false, false
+		return m.handleJobViewKey(ev)
 	}
 	if m.sessionViewOpen {
 		return m.handleSessionViewKey(ev)
@@ -1186,12 +1182,7 @@ func (m *tuiModel) activateSelected() (requery bool, refresh bool, forceQuota bo
 	case tuiTabSessions:
 		if len(m.snap.linked.Sessions) > 0 {
 			idx := min(m.cursor[tuiTabSessions], len(m.snap.linked.Sessions)-1)
-			m.sessionViewOpen = true
-			m.sessionViewSession = m.snap.linked.Sessions[idx]
-			m.sessionViewSeries = nil
-			m.sessionViewNeedsFetch = true
-			m.sessionViewState = DefaultSessionViewState()
-			m.notice = ""
+			m.openSessionViewFromTab(m.snap.linked.Sessions[idx])
 		}
 	case tuiTabQuotas:
 		if m.rowCount(tuiTabQuotas) > 0 {
@@ -1203,11 +1194,7 @@ func (m *tuiModel) activateSelected() (requery bool, refresh bool, forceQuota bo
 		}
 	case tuiTabLeases:
 		if job, ok := m.selectedJobSummary(); ok {
-			m.jobViewOpen = true
-			m.jobViewJob = job
-			m.jobViewSeries = nil
-			m.jobViewNeedsFetch = true
-			m.notice = ""
+			m.openJobViewFromTab(job)
 		} else if m.rowCount(tuiTabLeases) > 0 {
 			m.detailOpen[tuiTabLeases] = !m.detailOpen[tuiTabLeases]
 			m.invalidateViewportBounds()
@@ -1239,6 +1226,253 @@ func (m *tuiModel) selectedJobSummary() (TuiJobSummary, bool) {
 		return m.snap.recentJobs[idx], true
 	}
 	return TuiJobSummary{}, false
+}
+
+// ---------------------------------------------------------------- Bidirectional Navigation Stack & Breadcrumbs
+
+func (m *tuiModel) navStackTopKind() tuiNavKind {
+	if len(m.navStack) == 0 {
+		return tuiNavNone
+	}
+	return m.navStack[len(m.navStack)-1].kind
+}
+
+func (m *tuiModel) pushNavFrame(frame tuiNavFrame) {
+	if len(m.navStack) >= tuiNavStackMax {
+		// Drop oldest frame so cyclic Session <-> Job <-> Session hops stay bounded.
+		copy(m.navStack, m.navStack[1:])
+		m.navStack[len(m.navStack)-1] = frame
+		return
+	}
+	m.navStack = append(m.navStack, frame)
+}
+
+func (m *tuiModel) openSessionViewFromTab(sess LinkedSession) {
+	m.navOriginTab = m.tab
+	m.navStack = nil
+	m.jobViewOpen = false
+	m.jobViewSeries = nil
+	m.jobViewNeedsFetch = false
+	m.sessionViewOpen = true
+	m.sessionViewSession = sess
+	m.sessionViewSeries = nil
+	m.sessionViewNeedsFetch = true
+	m.sessionViewState = DefaultSessionViewState()
+	m.notice = ""
+}
+
+func (m *tuiModel) openJobViewFromTab(job TuiJobSummary) {
+	m.navOriginTab = m.tab
+	m.navStack = nil
+	m.sessionViewOpen = false
+	m.sessionViewSeries = nil
+	m.sessionViewNeedsFetch = false
+	m.jobViewOpen = true
+	m.jobViewJob = job
+	m.jobViewSeries = nil
+	m.jobViewNeedsFetch = true
+	m.jobViewState = DefaultJobViewState()
+	m.notice = ""
+}
+
+func (m *tuiModel) jumpSessionToJob(job TuiJobSummary) {
+	if m.sessionViewOpen {
+		m.pushNavFrame(tuiNavFrame{
+			kind:          tuiNavSession,
+			session:       m.sessionViewSession,
+			sessionSeries: m.sessionViewSeries,
+			sessionState:  cloneSessionViewState(m.sessionViewState),
+		})
+	}
+	m.sessionViewOpen = false
+	m.sessionViewSeries = nil
+	m.sessionViewNeedsFetch = false
+	m.jobViewOpen = true
+	m.jobViewJob = job
+	m.jobViewSeries = nil
+	m.jobViewNeedsFetch = true
+	m.jobViewState = DefaultJobViewState()
+	m.notice = ""
+}
+
+func (m *tuiModel) jumpJobToSession(sess LinkedSession, focusSubID string) {
+	if m.jobViewOpen {
+		m.pushNavFrame(tuiNavFrame{
+			kind:      tuiNavJob,
+			job:       m.jobViewJob,
+			jobSeries: m.jobViewSeries,
+			jobState:  m.jobViewState,
+		})
+	}
+	m.jobViewOpen = false
+	m.jobViewSeries = nil
+	m.jobViewNeedsFetch = false
+	m.sessionViewOpen = true
+	m.sessionViewSession = sess
+	m.sessionViewSeries = nil
+	m.sessionViewNeedsFetch = true
+	m.sessionViewState = DefaultSessionViewState()
+	if focusSubID != "" {
+		m.sessionViewState.ExpandedSubID = focusSubID
+		m.focusSessionTreeItemByKey(sessionTreeKindSubagent, focusSubID)
+	}
+	m.notice = ""
+}
+
+func (m *tuiModel) popNavFrame() {
+	if len(m.navStack) > 0 {
+		top := m.navStack[len(m.navStack)-1]
+		m.navStack = m.navStack[:len(m.navStack)-1]
+		switch top.kind {
+		case tuiNavSession:
+			m.jobViewOpen = false
+			m.jobViewSeries = nil
+			m.jobViewNeedsFetch = false
+			m.sessionViewOpen = true
+			m.sessionViewSession = top.session
+			m.sessionViewSeries = top.sessionSeries
+			m.sessionViewNeedsFetch = top.sessionSeries == nil
+			m.sessionViewState = cloneSessionViewState(top.sessionState)
+		case tuiNavJob:
+			m.sessionViewOpen = false
+			m.sessionViewSeries = nil
+			m.sessionViewNeedsFetch = false
+			m.jobViewOpen = true
+			m.jobViewJob = top.job
+			m.jobViewSeries = top.jobSeries
+			m.jobViewNeedsFetch = top.jobSeries == nil
+			m.jobViewState = top.jobState
+		}
+		m.notice = ""
+		return
+	}
+	// Stack empty: exit full-screen view back to originating tab.
+	m.jobViewOpen = false
+	m.jobViewSeries = nil
+	m.jobViewNeedsFetch = false
+	m.sessionViewOpen = false
+	m.sessionViewSeries = nil
+	m.sessionViewNeedsFetch = false
+	if m.navOriginTab >= 0 && m.navOriginTab < tuiTabCount {
+		m.tab = m.navOriginTab
+	}
+	m.notice = ""
+}
+
+func navBreadcrumbSessionLabel(sess LinkedSession, r *tuiPrivacyRedactor) string {
+	id := strings.TrimSpace(sess.Session)
+	if r != nil && r.level > 0 {
+		if id != "" {
+			return r.alias("sess", id)
+		}
+		return r.repo(firstNonEmpty(sess.Repo, "session"))
+	}
+	if id == "" {
+		return firstNonEmpty(sess.Repo, "session")
+	}
+	return truncateRunes(id, 14)
+}
+
+func navBreadcrumbJobLabel(job TuiJobSummary, r *tuiPrivacyRedactor) string {
+	id := strings.TrimSpace(job.ID)
+	lbl := strings.TrimSpace(job.Label)
+	if r != nil && r.level > 0 {
+		if r.level >= 2 {
+			if id != "" {
+				return strings.ToUpper(r.alias("j", id))
+			}
+			return r.alias("job", firstNonEmpty(lbl, "job"))
+		}
+		if id != "" {
+			return truncateRunes(id, 14)
+		}
+		return r.alias("job", firstNonEmpty(lbl, "job"))
+	}
+	return truncateRunes(firstNonEmpty(id, firstNonEmpty(lbl, "job")), 14)
+}
+
+func (m *tuiModel) navBreadcrumbSegments(r *tuiPrivacyRedactor) []string {
+	if !m.sessionViewOpen && !m.jobViewOpen {
+		return nil
+	}
+	origin := m.navOriginTab
+	if origin < 0 || origin >= tuiTabCount {
+		origin = m.tab
+	}
+	segs := make([]string, 0, len(m.navStack)+2)
+	segs = append(segs, fmt.Sprintf("%d:%s", int(origin)+1, tuiTabNames[origin]))
+	for _, fr := range m.navStack {
+		switch fr.kind {
+		case tuiNavSession:
+			segs = append(segs, navBreadcrumbSessionLabel(fr.session, r))
+		case tuiNavJob:
+			segs = append(segs, navBreadcrumbJobLabel(fr.job, r))
+		}
+	}
+	if m.jobViewOpen {
+		segs = append(segs, navBreadcrumbJobLabel(m.jobViewJob, r))
+	} else if m.sessionViewOpen {
+		segs = append(segs, navBreadcrumbSessionLabel(m.sessionViewSession, r))
+	}
+	return segs
+}
+
+func (m *tuiModel) renderBreadcrumbBar(width int, pal tuiPalette, r *tuiPrivacyRedactor) string {
+	segs := m.navBreadcrumbSegments(r)
+	if len(segs) == 0 || width < 16 {
+		return ""
+	}
+	sep := " › "
+	sepW := utf8.RuneCountInString(sep)
+
+	// Elide oldest middle segments when the full trail exceeds width-2.
+	display := append([]string(nil), segs...)
+	calcW := func(parts []string) int {
+		tot := 1 // leading space
+		for i, p := range parts {
+			if i > 0 {
+				tot += sepW
+			}
+			tot += utf8.RuneCountInString(p)
+		}
+		return tot
+	}
+	if calcW(display) > width-1 && len(display) > 3 {
+		elided := []string{display[0], "…"}
+		tailStart := len(display) - 2
+		for tailStart > 1 && calcW(append(append([]string(nil), elided...), display[tailStart-1:]...)) <= width-1 {
+			tailStart--
+		}
+		display = append(elided, display[tailStart:]...)
+	}
+
+	var b strings.Builder
+	b.WriteByte(' ')
+	for i, seg := range display {
+		if i > 0 {
+			b.WriteString(pal.dim)
+			b.WriteString(sep)
+			b.WriteString(pal.reset)
+		}
+		if i == len(display)-1 {
+			b.WriteString(pal.accent)
+			b.WriteString(seg)
+			b.WriteString(pal.reset)
+		} else {
+			b.WriteString(pal.dim)
+			b.WriteString(seg)
+			b.WriteString(pal.reset)
+		}
+	}
+	if len(m.navStack) > 0 && width >= 60 {
+		depthNote := fmt.Sprintf("  (%d deep · Esc/Bksp:back)", len(m.navStack))
+		if tuiVisibleWidth(b.String())+utf8.RuneCountInString(depthNote) <= width {
+			b.WriteString(pal.dim)
+			b.WriteString(depthNote)
+			b.WriteString(pal.reset)
+		}
+	}
+	return tuiFit(b.String(), width)
 }
 
 func (m *tuiModel) rowCount(tab tuiTab) int {
@@ -1416,6 +1650,9 @@ func tuiDecodeKeys(s string) []tuiKeyEvent {
 			i++
 		case '\t':
 			out = append(out, tuiKeyEvent{kind: keyTab})
+			i++
+		case 0x7f, 0x08:
+			out = append(out, tuiKeyEvent{kind: keyBackspace})
 			i++
 		case 0x03:
 			out = append(out, tuiKeyEvent{kind: keyCtrlC})
@@ -2234,6 +2471,7 @@ func (m *tuiModel) renderFrame(width, height int, useColor bool) string {
 
 	var redactor *tuiPrivacyRedactor
 	origHost := m.snap.host
+	origLinkedSessions := m.snap.linked.Sessions
 	if m.privacy > 0 {
 		origSnap := m.snap
 		key := m.redactCacheKey()
@@ -2252,18 +2490,29 @@ func (m *tuiModel) renderFrame(width, height int, useColor bool) string {
 	pal := makeTuiPalette(useColor)
 	var lines []string
 
-	// Full-screen bedside-style job telemetry graph view (Esc returns to session view or tabs).
+	// Full-screen bedside-style job telemetry graph view (Esc pops nav stack back to session or tab).
 	if m.jobViewOpen {
 		jobH := height - 1 // footer (1)
 		if m.devBar != "" && height >= 6 {
 			lines = append(lines, m.renderDevBar(width, pal))
 			jobH--
 		}
-		job := m.jobViewJob
-		if redactor != nil {
-			job = redactor.redactJob(job)
+		if bc := m.renderBreadcrumbBar(width, pal, redactor); bc != "" && height >= 10 {
+			lines = append(lines, bc)
+			jobH--
 		}
-		jLines := RenderFullScreenJobView(job, m.jobViewSeries, m.snap.host, width, max(8, jobH), pal)
+		m.jobViewTopRow = len(lines) + 1
+		assocSessions := FindSessionsForJob(m.jobViewJob, origLinkedSessions)
+		st := m.jobViewState
+		st.Privacy = m.privacy
+		var lay TuiJobViewLayout
+		jLines := RenderFullScreenJobViewWithState(m.jobViewJob, m.jobViewSeries, assocSessions, origHost, width, max(8, jobH), &st, pal, &lay)
+		m.jobViewState.Cursor = st.Cursor
+		m.jobViewState.Scroll = st.Scroll
+		if m.jobViewState.ScrubCol >= width {
+			m.jobViewState.ScrubCol = width - 1
+		}
+		m.jobViewLayout = lay
 		if len(jLines) > jobH {
 			jLines = jLines[:jobH]
 		}
@@ -2286,11 +2535,15 @@ func (m *tuiModel) renderFrame(width, height int, useColor bool) string {
 		return sb.String()
 	}
 
-	// Full-screen bedside-style agent session telemetry deep dive (Esc returns to 4:Sessions).
+	// Full-screen bedside-style agent session telemetry deep dive (Esc pops nav stack back to job or tab).
 	if m.sessionViewOpen {
 		sessH := height - 1 // footer (1)
 		if m.devBar != "" && height >= 6 {
 			lines = append(lines, m.renderDevBar(width, pal))
+			sessH--
+		}
+		if bc := m.renderBreadcrumbBar(width, pal, redactor); bc != "" && height >= 10 {
+			lines = append(lines, bc)
 			sessH--
 		}
 		m.sessionViewTopRow = len(lines) + 1
@@ -2543,23 +2796,41 @@ func (m *tuiModel) renderFooter(width int, pal tuiPalette) string {
 		privHint = "  p:priv[" + tuiPrivacyLabel(m.privacy) + "]"
 	}
 	if m.jobViewOpen {
-		keys := "Esc back · r reload · p privacy · q quits"
-		if m.returnToSessionView {
-			keys = "Esc back to session · r reload · p privacy · q quits"
+		backHint := "Esc back"
+		switch m.navStackTopKind() {
+		case tuiNavSession:
+			backHint = "Esc back to session"
+		case tuiNavJob:
+			backHint = "Esc back to job"
 		}
-		left := pal.dim + tuiTrimKeyHints(keys, width) + pal.reset
+		keys := backHint + " · Enter:session · j/k:assoc · [/]:scrub · r:reload" + privHint + " · q:quit"
+		if width < 76 {
+			keys = "Esc:back ↵:sess j/k [/] p q"
+		}
 		if m.notice != "" {
 			note := pal.yellow + m.notice + pal.reset
-			if gap := width - tuiVisibleWidth(left) - tuiVisibleWidth(note); gap >= 2 {
-				return left + strings.Repeat(" ", gap) + note
+			nw := tuiVisibleWidth(note)
+			if maxLeft := width - nw - 2; maxLeft >= 8 {
+				lClip := pal.dim + tuiTrimKeyHints(keys, maxLeft) + pal.reset
+				if gap := width - tuiVisibleWidth(lClip) - nw; gap >= 1 {
+					return lClip + strings.Repeat(" ", gap) + note
+				}
 			}
+			return pal.yellow + truncateRunes(m.notice, width) + pal.reset
 		}
-		return left
+		return pal.dim + tuiTrimKeyHints(keys, width) + pal.reset
 	}
 	if m.sessionViewOpen {
-		keys := "Esc:back  Enter:inspect/job  j/k:tree  c:tok/spend  g:host  f:filter  s:sort  [/]:scrub" + privHint + "  r:reload  q:quit"
+		backHint := "Esc:back"
+		switch m.navStackTopKind() {
+		case tuiNavJob:
+			backHint = "Esc back to job"
+		case tuiNavSession:
+			backHint = "Esc back to session"
+		}
+		keys := backHint + "  Enter:inspect/job  Space/←/→:fold  e:all  j/k:tree  c:tok/spend  g:host  f:filter  s:sort  [/]:scrub" + privHint + "  r:reload  q:quit"
 		if width < 76 {
-			keys = "Esc:back ↵:open c f s j/k p q"
+			keys = "Esc:back ↵:open Spc:fold c f s p q"
 		}
 		if m.notice != "" {
 			note := pal.yellow + m.notice + pal.reset
@@ -5895,11 +6166,12 @@ func cmdTUI(a *Args) error {
 			prevTrendDay := m.trendDayIdx
 			prevTrendCol := m.trendHoverCol
 			prevScrubCol := m.sessionViewState.ScrubCol
+			prevJobScrubCol := m.jobViewState.ScrubCol
 			requery, refresh, forceQ := m.handleKey(ev)
 			if m.quit {
 				break
 			}
-			if isMotion && m.trendDayIdx == prevTrendDay && m.trendHoverCol == prevTrendCol && m.sessionViewState.ScrubCol == prevScrubCol {
+			if isMotion && m.trendDayIdx == prevTrendDay && m.trendHoverCol == prevTrendCol && m.sessionViewState.ScrubCol == prevScrubCol && m.jobViewState.ScrubCol == prevJobScrubCol {
 				continue
 			}
 			if requery {
