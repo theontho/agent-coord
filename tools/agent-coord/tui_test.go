@@ -461,3 +461,88 @@ func TestTuiFooterShowsFleetAndDropsBedsideParityAndJobViewOpens(t *testing.T) {
 		t.Fatal("Esc should close full-screen job graph view")
 	}
 }
+
+func TestTuiStaleQuotaWhileLoadingShowsLoadingNotLiveBars(t *testing.T) {
+	now := time.Now().Unix()
+	m := sampleTuiModel(now)
+	m.snap.quotaAt = now - (2*3600 + 25*60) // 2h25m old (stale > 5m TTL)
+	for i := range m.snap.quotas {
+		m.snap.quotas[i].FetchedAt = m.snap.quotaAt
+	}
+	m.refreshingQuota = true
+
+	// Tab 1 (Overview) wide + narrow: must show loading + cache age, never bright live quota bars.
+	m.tab = tuiTabOverview
+	for _, sz := range [][2]int{{130, 32}, {76, 28}, {44, 26}} {
+		frame := m.renderFrame(sz[0], sz[1], true)
+		plain := stripANSI(frame)
+		if !strings.Contains(plain, "Loading live quotas") {
+			t.Fatalf("Overview %dx%d missing 'Loading live quotas' while refreshing stale cache:\n%s", sz[0], sz[1], plain)
+		}
+		if !strings.Contains(plain, "2h25m") {
+			t.Fatalf("Overview %dx%d missing stale cache age '2h25m':\n%s", sz[0], sz[1], plain)
+		}
+		if strings.Contains(plain, "probing...") {
+			t.Fatalf("Overview %dx%d should not mask stale age with bare 'probing...':\n%s", sz[0], sz[1], plain)
+		}
+		// Ensure compact quota lines themselves contain no live solid bar blocks.
+		qLines := m.buildCompactQuotaLines(sz[0]/2-4, 6, makeTuiPalette(true))
+		for _, ql := range qLines {
+			if strings.Contains(ql, "█") {
+				t.Fatalf("Overview %dx%d quota box rendered live bar block while loading stale cache: %q", sz[0], sz[1], ql)
+			}
+		}
+	}
+
+	// Tab 4 (Quotas) wide + narrow: must show loading banner + age and dimmed stale bars (no █).
+	m.tab = tuiTabQuotas
+	for _, sz := range [][2]int{{130, 30}, {70, 24}} {
+		frame := m.renderFrame(sz[0], sz[1], true)
+		plain := stripANSI(frame)
+		if !strings.Contains(plain, "Loading live quotas") || !strings.Contains(plain, "2h25m") {
+			t.Fatalf("Quotas %dx%d missing loading banner or age:\n%s", sz[0], sz[1], plain)
+		}
+		if strings.Contains(plain, "█") {
+			t.Fatalf("Quotas %dx%d rendered bright live █ bars for stale cache while loading:\n%s", sz[0], sz[1], plain)
+		}
+	}
+
+	// Stale cache when NOT actively refreshing: still clearly marked stale without live █ bars.
+	m.refreshingQuota = false
+	m.tab = tuiTabOverview
+	staleOv := stripANSI(m.renderFrame(130, 32, true))
+	if !strings.Contains(staleOv, "Stale cache (2h25m old)") {
+		t.Fatalf("Overview missing stale cache warning:\n%s", staleOv)
+	}
+	m.tab = tuiTabQuotas
+	staleQ := stripANSI(m.renderFrame(130, 30, true))
+	if !strings.Contains(staleQ, "Stale quota cache (2h25m old)") || strings.Contains(staleQ, "█") {
+		t.Fatalf("Quotas tab should flag stale cache and avoid live █ bars:\n%s", staleQ)
+	}
+
+	// Once live refresh finishes (5s old), live bars return and stale/loading indicators disappear.
+	m.snap.quotaAt = now - 5
+	for i := range m.snap.quotas {
+		m.snap.quotas[i].FetchedAt = m.snap.quotaAt
+	}
+	m.tab = tuiTabOverview
+	freshOv := stripANSI(m.renderFrame(130, 32, true))
+	if strings.Contains(freshOv, "Loading live quotas") || strings.Contains(freshOv, "Stale") {
+		t.Fatalf("Overview should clear stale/loading notices once fresh:\n%s", freshOv)
+	}
+	if !strings.Contains(freshOv, "cached 5s ago") {
+		t.Fatalf("Overview should show fresh cache age 'cached 5s ago':\n%s", freshOv)
+	}
+	m.tab = tuiTabQuotas
+	freshQ := stripANSI(m.renderFrame(130, 30, true))
+	if !strings.Contains(freshQ, "█") || strings.Contains(freshQ, "Stale") {
+		t.Fatalf("Quotas tab should render live █ bars once fresh:\n%s", freshQ)
+	}
+
+	// Verify human age formatting.
+	assertEq(t, tuiFormatAge(45), "45s")
+	assertEq(t, tuiFormatAge(12*60), "12m")
+	assertEq(t, tuiFormatAge(2*3600), "2h")
+	assertEq(t, tuiFormatAge(2*3600+25*60), "2h25m")
+	assertEq(t, tuiFormatAge(27*3600), "1d3h")
+}

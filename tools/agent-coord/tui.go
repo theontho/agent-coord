@@ -774,6 +774,51 @@ func tuiMeter(frac float64, width int, pal tuiPalette, goodHigh bool) string {
 	return tuiGradMeter(frac, width, grad, pal.color)
 }
 
+// tuiStaleMeter renders a muted monochrome bar so cached-but-stale quotas can
+// never be mistaken for fresh live readings.
+func tuiStaleMeter(frac float64, width int, pal tuiPalette) string {
+	if width < 3 {
+		return ""
+	}
+	if frac < 0 {
+		frac = 0
+	}
+	if frac > 1 {
+		frac = 1
+	}
+	filled := int(math.Round(frac * float64(width)))
+	if filled > width {
+		filled = width
+	}
+	return pal.dim + strings.Repeat("▓", filled) + strings.Repeat("░", width-filled) + pal.reset
+}
+
+func tuiFormatAge(sec int64) string {
+	if sec < 0 {
+		sec = 0
+	}
+	if sec < 60 {
+		return fmt.Sprintf("%ds", sec)
+	}
+	if sec < 3600 {
+		return fmt.Sprintf("%dm", sec/60)
+	}
+	if sec < 86400 {
+		h := sec / 3600
+		mins := (sec % 3600) / 60
+		if mins == 0 {
+			return fmt.Sprintf("%dh", h)
+		}
+		return fmt.Sprintf("%dh%dm", h, mins)
+	}
+	d := sec / 86400
+	h := (sec % 86400) / 3600
+	if h == 0 {
+		return fmt.Sprintf("%dd", d)
+	}
+	return fmt.Sprintf("%dd%dh", d, h)
+}
+
 func tuiBox(title, rightNote string, body []string, width int, pal tuiPalette) []string {
 	if width < 10 {
 		width = 10
@@ -1171,7 +1216,7 @@ func (m *tuiModel) renderOverview(width, height int, pal tuiPalette) []string {
 		actMax = max(2, height-len(out)-2)
 	}
 	actTitle := "Active Leases & Live Sessions"
-	actNote := "3:Sessions │ 5:Leases"
+	actNote := "3:Sessions │ 5:Jobs"
 	if compact {
 		actTitle = "Active"
 		actNote = ""
@@ -1218,9 +1263,49 @@ func (m *tuiModel) hostRightNote(compact bool) string {
 	return note
 }
 
+func (m *tuiModel) quotaAgeSec() int64 {
+	if m.snap.now <= 0 {
+		return -1
+	}
+	at := m.snap.quotaAt
+	if at <= 0 {
+		for _, q := range m.snap.quotas {
+			if q.FetchedAt > at {
+				at = q.FetchedAt
+			}
+		}
+	}
+	if at <= 0 {
+		return -1
+	}
+	return max(int64(0), m.snap.now-at)
+}
+
+func (m *tuiModel) quotaIsStale() bool {
+	age := m.quotaAgeSec()
+	return age > DefaultQuotaCacheTTL
+}
+
 func (m *tuiModel) quotaRightNote(compact bool) string {
+	age := m.quotaAgeSec()
 	if m.refreshingQuota {
-		return "probing..."
+		if age >= 0 && len(m.snap.quotas) > 0 {
+			ageStr := tuiFormatAge(age)
+			if m.quotaIsStale() {
+				if compact {
+					return "loading… " + ageStr
+				}
+				return "loading… (cache " + ageStr + ")"
+			}
+			if compact {
+				return "refreshing…"
+			}
+			return "refreshing… (" + ageStr + ")"
+		}
+		if compact {
+			return "loading…"
+		}
+		return "loading..."
 	}
 	if !m.snap.loadedQuotas {
 		if compact {
@@ -1228,18 +1313,18 @@ func (m *tuiModel) quotaRightNote(compact bool) string {
 		}
 		return "loading..."
 	}
-	if m.snap.quotaAt > 0 && m.snap.now > 0 {
-		age := max(int64(0), m.snap.now-m.snap.quotaAt)
-		if compact {
-			if age < 60 {
-				return fmt.Sprintf("%ds", age)
+	if age >= 0 {
+		ageStr := tuiFormatAge(age)
+		if m.quotaIsStale() {
+			if compact {
+				return "stale " + ageStr
 			}
-			return fmt.Sprintf("%dm", age/60)
+			return "stale " + ageStr + " · R:refresh"
 		}
-		if age < 60 {
-			return fmt.Sprintf("cached %ds ago", age)
+		if compact {
+			return ageStr
 		}
-		return fmt.Sprintf("cached %dm ago", age/60)
+		return "cached " + ageStr + " ago"
 	}
 	if compact {
 		return "R:probe"
@@ -1319,10 +1404,43 @@ func (m *tuiModel) buildHostSummaryLines(innerW int, pal tuiPalette) []string {
 	return lines
 }
 
+func (m *tuiModel) buildStaleQuotaSummary() string {
+	var parts []string
+	for _, q := range m.snap.quotas {
+		label := q.Provider
+		if label == "" {
+			label = q.Name
+		}
+		if label == "" {
+			continue
+		}
+		if len(q.Windows) == 0 {
+			if q.Error != "" {
+				parts = append(parts, label+" err")
+			} else if q.Plan != "" {
+				parts = append(parts, label+" "+q.Plan)
+			}
+			continue
+		}
+		best := q.Windows[0]
+		for _, w := range q.Windows[1:] {
+			if !w.Unlimited && (best.Unlimited || w.Remaining < best.Remaining) {
+				best = w
+			}
+		}
+		if best.Unlimited {
+			parts = append(parts, label+" unlim")
+		} else {
+			parts = append(parts, fmt.Sprintf("%s %.0f%%", label, best.Remaining))
+		}
+	}
+	return strings.Join(parts, " · ")
+}
+
 func (m *tuiModel) buildCompactQuotaLines(innerW, maxRows int, pal tuiPalette) []string {
 	if len(m.snap.quotas) == 0 {
 		if !m.snap.loadedQuotas || m.refreshingQuota {
-			return []string{" " + pal.dim + "Loading quotas..." + pal.reset}
+			return []string{" " + pal.yellow + "Loading live quotas..." + pal.reset}
 		}
 		msg := "No cached quotas yet. Press R to probe."
 		if innerW < 38 {
@@ -1331,11 +1449,43 @@ func (m *tuiModel) buildCompactQuotaLines(innerW, maxRows int, pal tuiPalette) [
 		return []string{" " + pal.dim + msg + pal.reset}
 	}
 	compact := innerW < 48
+	stale := m.quotaIsStale()
+	ageStr := tuiFormatAge(m.quotaAgeSec())
+
+	// While live quotas are loading over a stale cache, do not render bright
+	// full-color bars that look live; show a clear loading state plus a dimmed,
+	// bar-less stale cache indicator with its exact age.
+	if m.refreshingQuota && stale {
+		var rows []string
+		if compact {
+			rows = append(rows, " "+pal.yellow+"Loading live quotas..."+pal.reset+" "+pal.dim+"(cache "+ageStr+" old)"+pal.reset)
+		} else {
+			rows = append(rows, " "+pal.yellow+"Loading live quotas..."+pal.reset+" "+pal.dim+"(last cache "+ageStr+" ago)"+pal.reset)
+		}
+		if maxRows >= 2 {
+			if sum := m.buildStaleQuotaSummary(); sum != "" {
+				prefix := "stale cache: "
+				if compact {
+					prefix = "old: "
+				}
+				rows = append(rows, " "+pal.dim+truncateRunes(prefix+sum, max(12, innerW-2))+pal.reset)
+			}
+		}
+		return rows
+	}
+
 	barW := min(18, max(6, innerW-38))
 	if compact {
 		barW = min(10, max(5, innerW-22))
 	}
 	var rows []string
+	if stale {
+		if compact {
+			rows = append(rows, " "+pal.yellow+"Stale ("+ageStr+" old)"+pal.reset+pal.dim+" · R"+pal.reset)
+		} else {
+			rows = append(rows, " "+pal.yellow+"Stale cache ("+ageStr+" old)"+pal.reset+pal.dim+" — press R to refresh"+pal.reset)
+		}
+	}
 	for _, q := range m.snap.quotas {
 		if len(rows) >= maxRows {
 			break
@@ -1349,7 +1499,11 @@ func (m *tuiModel) buildCompactQuotaLines(innerW, maxRows int, pal tuiPalette) [
 			nameW = 7
 		}
 		if q.Error != "" && len(q.Windows) == 0 {
-			rows = append(rows, fmt.Sprintf(" %-*s %s%s%s", nameW, truncateRunes(label, nameW), pal.red, truncateRunes(q.Error, max(8, innerW-nameW-3)), pal.reset))
+			errCol := pal.red
+			if stale {
+				errCol = pal.dim
+			}
+			rows = append(rows, fmt.Sprintf(" %-*s %s%s%s", nameW, truncateRunes(label, nameW), errCol, truncateRunes(q.Error, max(8, innerW-nameW-3)), pal.reset))
 			continue
 		}
 		if len(q.Windows) == 0 {
@@ -1374,22 +1528,43 @@ func (m *tuiModel) buildCompactQuotaLines(innerW, maxRows int, pal tuiPalette) [
 			}
 		}
 		if best.Unlimited {
+			bar := pal.green + strings.Repeat("█", barW) + pal.reset
+			if stale {
+				bar = tuiStaleMeter(1.0, barW, pal)
+			}
 			if compact {
-				rows = append(rows, fmt.Sprintf(" %-*s %s unlim", nameW, truncateRunes(label, nameW),
-					pal.green+strings.Repeat("█", barW)+pal.reset))
+				row := fmt.Sprintf(" %-*s %s unlim", nameW, truncateRunes(label, nameW), bar)
+				if stale {
+					row = pal.dim + stripANSI(row) + pal.reset
+				}
+				rows = append(rows, row)
 			} else {
 				winBudget := max(14, innerW-nameW-barW-11)
-				rows = append(rows, fmt.Sprintf(" %-*s %s  unlim  %s", nameW, truncateRunes(label, nameW),
-					pal.green+strings.Repeat("█", barW)+pal.reset, pal.dim+truncateRunes(best.Name, winBudget)+pal.reset))
+				if stale {
+					rows = append(rows, fmt.Sprintf(" %s%-*s %s  unlim  %s%s", pal.dim, nameW, truncateRunes(label, nameW),
+						bar, pal.dim+truncateRunes(best.Name, winBudget), pal.reset))
+				} else {
+					rows = append(rows, fmt.Sprintf(" %-*s %s  unlim  %s", nameW, truncateRunes(label, nameW),
+						bar, pal.dim+truncateRunes(best.Name, winBudget)+pal.reset))
+				}
 			}
 		} else {
+			meter := tuiMeter(best.Remaining/100.0, barW, pal, true)
+			if stale {
+				meter = tuiStaleMeter(best.Remaining/100.0, barW, pal)
+			}
 			if compact {
 				reset := ""
 				if best.ResetsAt > 0 && innerW >= 34 {
 					reset = " " + pal.dim + tuiShortCountdown(best.ResetsAt, m.snap.now) + pal.reset
 				}
-				rows = append(rows, fmt.Sprintf(" %-*s %s %3.0f%%%s", nameW, truncateRunes(label, nameW),
-					tuiMeter(best.Remaining/100.0, barW, pal, true), best.Remaining, reset))
+				if stale {
+					rows = append(rows, fmt.Sprintf(" %s%-*s %s %s%3.0f%%%s", pal.dim, nameW, truncateRunes(label, nameW),
+						meter, pal.dim, best.Remaining, reset))
+				} else {
+					rows = append(rows, fmt.Sprintf(" %-*s %s %3.0f%%%s", nameW, truncateRunes(label, nameW),
+						meter, best.Remaining, reset))
+				}
 			} else {
 				resetText := ""
 				if best.ResetsAt > 0 {
@@ -1400,9 +1575,15 @@ func (m *tuiModel) buildCompactQuotaLines(innerW, maxRows int, pal tuiPalette) [
 					reset = " " + pal.dim + resetText + pal.reset
 				}
 				winBudget := max(10, innerW-nameW-barW-len(resetText)-12)
-				rows = append(rows, fmt.Sprintf(" %-*s %s %5.1f%% %s%s",
-					nameW, truncateRunes(label, nameW), tuiMeter(best.Remaining/100.0, barW, pal, true),
-					best.Remaining, pal.dim+truncateRunes(best.Name, winBudget)+pal.reset, reset))
+				if stale {
+					rows = append(rows, fmt.Sprintf(" %s%-*s %s %s%5.1f%% %s%s",
+						pal.dim, nameW, truncateRunes(label, nameW), meter, pal.dim,
+						best.Remaining, truncateRunes(best.Name, winBudget)+pal.reset, reset))
+				} else {
+					rows = append(rows, fmt.Sprintf(" %-*s %s %5.1f%% %s%s",
+						nameW, truncateRunes(label, nameW), meter,
+						best.Remaining, pal.dim+truncateRunes(best.Name, winBudget)+pal.reset, reset))
+				}
 			}
 		}
 	}
@@ -2005,14 +2186,33 @@ func (m *tuiModel) renderQuotas(width, height int, pal tuiPalette) []string {
 	listH := height - detailH - creditsH
 
 	var body []string
+	stale := m.quotaIsStale()
+	ageStr := tuiFormatAge(m.quotaAgeSec())
 	if len(flat) == 0 {
 		if !m.snap.loadedQuotas || m.refreshingQuota {
-			body = append(body, " "+pal.dim+"Loading quotas..."+pal.reset)
+			body = append(body, " "+pal.yellow+"Loading live quotas..."+pal.reset)
 		} else {
 			body = append(body, " "+pal.dim+"No quota data cached yet. Press R to probe live accounts."+pal.reset)
 		}
 	} else {
-		visRows := max(1, listH-3)
+		bannerLines := 0
+		if stale {
+			bannerLines = 1
+			if m.refreshingQuota {
+				if compact {
+					body = append(body, " "+pal.yellow+"Loading live quotas..."+pal.reset+" "+pal.dim+"(stale "+ageStr+")"+pal.reset)
+				} else {
+					body = append(body, " "+pal.yellow+"Loading live quotas..."+pal.reset+" "+pal.dim+"(showing dimmed stale cache from "+ageStr+" ago)"+pal.reset)
+				}
+			} else {
+				if compact {
+					body = append(body, " "+pal.yellow+"Stale cache ("+ageStr+" old)"+pal.reset+pal.dim+" · R"+pal.reset)
+				} else {
+					body = append(body, " "+pal.yellow+"Stale quota cache ("+ageStr+" old)"+pal.reset+pal.dim+" — press R to probe live accounts"+pal.reset)
+				}
+			}
+		}
+		visRows := max(1, listH-3-bannerLines)
 		m.clampScroll(tuiTabQuotas, len(flat), visRows)
 		start := m.scroll[tuiTabQuotas]
 		end := min(len(flat), start+visRows)
@@ -2027,15 +2227,30 @@ func (m *tuiModel) renderQuotas(width, height int, pal tuiPalette) []string {
 				if !r.hasWin {
 					status := firstNonEmpty(r.acct.Plan, r.acct.Source)
 					if r.acct.Error != "" {
-						status = pal.red + r.acct.Error + pal.reset
+						if stale {
+							status = r.acct.Error
+						} else {
+							status = pal.red + r.acct.Error + pal.reset
+						}
 					}
 					line = fmt.Sprintf(" %-7s %s", truncateRunes(r.acct.Provider, 7), truncateRunes(status, max(8, innerW-10)))
 				} else if r.win.Unlimited {
+					bar := pal.green + strings.Repeat("█", barW) + pal.reset
+					if stale {
+						bar = tuiStaleMeter(1.0, barW, pal)
+					}
 					line = fmt.Sprintf(" %-7s %-*s %s unlim", truncateRunes(r.acct.Provider, 7),
-						winW, tuiCompactWindow(r.winLbl, winW), pal.green+strings.Repeat("█", barW)+pal.reset)
+						winW, tuiCompactWindow(r.winLbl, winW), bar)
 				} else {
+					meter := tuiMeter(r.win.Remaining/100.0, barW, pal, true)
+					if stale {
+						meter = tuiStaleMeter(r.win.Remaining/100.0, barW, pal)
+					}
 					line = fmt.Sprintf(" %-7s %-*s %s %4.0f%%", truncateRunes(r.acct.Provider, 7),
-						winW, tuiCompactWindow(r.winLbl, winW), tuiMeter(r.win.Remaining/100.0, barW, pal, true), r.win.Remaining)
+						winW, tuiCompactWindow(r.winLbl, winW), meter, r.win.Remaining)
+				}
+				if stale {
+					line = pal.dim + stripANSI(line) + pal.reset
 				}
 				line = tuiSelectRow(line, i == m.cursor[tuiTabQuotas], pal)
 				body = append(body, line)
@@ -2103,11 +2318,19 @@ func (m *tuiModel) renderQuotas(width, height int, pal tuiPalette) []string {
 				r := flat[i]
 				plan := firstNonEmpty(r.acct.Plan, "-")
 				acctName := firstNonEmpty(r.acct.Name, r.acct.Account)
+				srcLbl := r.acct.Source
+				if stale && srcLbl != "" && !strings.HasPrefix(srcLbl, "stale") {
+					srcLbl = "stale"
+				}
 				var line string
 				if !r.hasWin {
-					status := r.acct.Source
+					status := srcLbl
 					if r.acct.Error != "" {
-						status = pal.red + r.acct.Error + pal.reset
+						if stale {
+							status = r.acct.Error
+						} else {
+							status = pal.red + r.acct.Error + pal.reset
+						}
 					} else if r.acct.Note != "" {
 						status = pal.dim + r.acct.Note + pal.reset
 					}
@@ -2117,31 +2340,54 @@ func (m *tuiModel) renderQuotas(width, height int, pal tuiPalette) []string {
 						truncateRunes(status, max(20, innerW-provW-acctW-planW-5)))
 				} else if showPace {
 					paceCol := tuiFit(tuiPaceBadge(r.win, paceW, pal), paceW)
+					if stale {
+						paceTxt := firstNonEmpty(r.win.PaceText, "-")
+						paceCol = tuiFit(pal.dim+truncateRunes(paceTxt, paceW)+pal.reset, paceW)
+					}
 					if r.win.Unlimited {
+						bar := pal.green + strings.Repeat("█", barW) + pal.reset
+						if stale {
+							bar = tuiStaleMeter(1.0, barW, pal)
+						}
 						line = fmt.Sprintf(" %-*s %-*s %-*s %-*s %s %7s  %-*s %s %s",
 							provW, truncateRunes(r.acct.Provider, provW), acctW, truncateRunes(acctName, acctW),
 							planW, truncateRunes(plan, planW), winW, truncateRunes(r.winLbl, winW),
-							pal.green+strings.Repeat("█", barW)+pal.reset, "unlim",
-							resetW, tuiCountdown(r.win.ResetsAt, m.snap.now), paceCol, pal.dim+r.acct.Source+pal.reset)
+							bar, "unlim",
+							resetW, tuiCountdown(r.win.ResetsAt, m.snap.now), paceCol, pal.dim+srcLbl+pal.reset)
 					} else {
+						meter := tuiMeter(r.win.Remaining/100.0, barW, pal, true)
+						if stale {
+							meter = tuiStaleMeter(r.win.Remaining/100.0, barW, pal)
+						}
 						line = fmt.Sprintf(" %-*s %-*s %-*s %-*s %s %6.1f%%  %-*s %s %s",
 							provW, truncateRunes(r.acct.Provider, provW), acctW, truncateRunes(acctName, acctW),
 							planW, truncateRunes(plan, planW), winW, truncateRunes(r.winLbl, winW),
-							tuiMeter(r.win.Remaining/100.0, barW, pal, true), r.win.Remaining,
-							resetW, tuiCountdown(r.win.ResetsAt, m.snap.now), paceCol, pal.dim+r.acct.Source+pal.reset)
+							meter, r.win.Remaining,
+							resetW, tuiCountdown(r.win.ResetsAt, m.snap.now), paceCol, pal.dim+srcLbl+pal.reset)
 					}
 				} else if r.win.Unlimited {
+					bar := pal.green + strings.Repeat("█", barW) + pal.reset
+					if stale {
+						bar = tuiStaleMeter(1.0, barW, pal)
+					}
 					line = fmt.Sprintf(" %-*s %-*s %-*s %-*s %s %7s  %-*s %s",
 						provW, truncateRunes(r.acct.Provider, provW), acctW, truncateRunes(acctName, acctW),
 						planW, truncateRunes(plan, planW), winW, truncateRunes(r.winLbl, winW),
-						pal.green+strings.Repeat("█", barW)+pal.reset, "unlim",
-						resetW, tuiCountdown(r.win.ResetsAt, m.snap.now), pal.dim+r.acct.Source+pal.reset)
+						bar, "unlim",
+						resetW, tuiCountdown(r.win.ResetsAt, m.snap.now), pal.dim+srcLbl+pal.reset)
 				} else {
+					meter := tuiMeter(r.win.Remaining/100.0, barW, pal, true)
+					if stale {
+						meter = tuiStaleMeter(r.win.Remaining/100.0, barW, pal)
+					}
 					line = fmt.Sprintf(" %-*s %-*s %-*s %-*s %s %6.1f%%  %-*s %s",
 						provW, truncateRunes(r.acct.Provider, provW), acctW, truncateRunes(acctName, acctW),
 						planW, truncateRunes(plan, planW), winW, truncateRunes(r.winLbl, winW),
-						tuiMeter(r.win.Remaining/100.0, barW, pal, true), r.win.Remaining,
-						resetW, tuiCountdown(r.win.ResetsAt, m.snap.now), pal.dim+r.acct.Source+pal.reset)
+						meter, r.win.Remaining,
+						resetW, tuiCountdown(r.win.ResetsAt, m.snap.now), pal.dim+srcLbl+pal.reset)
+				}
+				if stale {
+					line = pal.dim + stripANSI(line) + pal.reset
 				}
 				line = tuiSelectRow(line, i == m.cursor[tuiTabQuotas], pal)
 				body = append(body, line)
@@ -2987,7 +3233,12 @@ func cmdTUI(a *Args) error {
 				startStatusRefresh()
 				startUsageRefresh()
 				startStorageScan()
-				m.snap.quotas, m.snap.quotaAt = tuiFetchCachedQuotas(cfg, time.Now().Unix())
+				nowRef := time.Now().Unix()
+				m.snap.quotas, m.snap.quotaAt = tuiFetchCachedQuotas(cfg, nowRef)
+				m.snap.now = nowRef
+				if len(m.snap.quotas) == 0 || m.quotaIsStale() {
+					startQuotaRefresh(false)
+				}
 			}
 			if forceQ {
 				startQuotaRefresh(true)
@@ -3021,6 +3272,15 @@ func cmdTUI(a *Args) error {
 			if msg.fleetSnap != nil && len(msg.fleetSnap.Quotas) > 0 {
 				m.snap.quotas = msg.fleetSnap.Quotas
 				m.snap.loadedQuotas = true
+				var newest int64
+				for _, q := range msg.fleetSnap.Quotas {
+					if q.FetchedAt > newest {
+						newest = q.FetchedAt
+					}
+				}
+				if newest > 0 {
+					m.snap.quotaAt = newest
+				}
 			}
 			m.snap.now = msg.now
 			if m.notice == "refreshing..." {
