@@ -373,10 +373,9 @@ func TestAgyMetadataEnrichment(t *testing.T) {
 	defer func() { sqlite3RunFn = savedSQL }()
 	sqlite3RunFn = func(gotDB, _ string) ([]byte, error) {
 		if gotDB == dbPath {
-			return []byte(fmt.Sprintf(`[
-				{"conversation_id":%q,"title":"Fix TUI","workspace_uris":"[\"file:///Users/dev/src/agent-coord\"]","parent_conversation_id":""},
-				{"conversation_id":%q,"title":"","workspace_uris":"[\"file:///Users/dev/.gemini/antigravity-cli/worktrees/%s/subagent-1\"]","parent_conversation_id":%q}
-			]`, parentID, childID, parentID, parentID)), nil
+			r1 := strings.Join([]string{parentID, "Fix TUI", `["file:///Users/dev/src/agent-coord"]`, ""}, "\x1f")
+			r2 := strings.Join([]string{childID, "", fmt.Sprintf(`["file:///Users/dev/.gemini/antigravity-cli/worktrees/%s/subagent-1"]`, parentID), parentID}, "\x1f")
+			return []byte(r1 + "\x1e" + r2 + "\x1e"), nil
 		}
 		return nil, fmt.Errorf("unexpected db %s", gotDB)
 	}

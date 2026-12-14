@@ -609,34 +609,38 @@ func (u *UsageTracker) loadAgyMetadataLocked() map[string]agyMetaEntry {
 	}
 
 	// 2. SQLite conversation_summaries.db (workspace_uris, title, parent_conversation_id).
+	//    sqlite3RunFn uses -ascii mode: columns separated by \x1f, rows by \x1e.
 	dbPath := filepath.Join(base, "conversation_summaries.db")
 	if _, err := os.Stat(dbPath); err == nil {
-		const sql = `SELECT conversation_id, title, workspace_uris, parent_conversation_id FROM conversation_summaries;`
+		const sql = `SELECT conversation_id, replace(replace(title, char(30), ' '), char(31), ' '), replace(replace(workspace_uris, char(30), ''), char(31), ''), parent_conversation_id FROM conversation_summaries;`
 		raw, err := sqlite3RunFn(dbPath, sql)
 		if err == nil && len(raw) > 0 {
-			var rows []struct {
-				ID     string `json:"conversation_id"`
-				Title  string `json:"title"`
-				URIs   string `json:"workspace_uris"`
-				Parent string `json:"parent_conversation_id"`
-			}
-			if json.Unmarshal(raw, &rows) == nil {
-				for _, r := range rows {
-					if r.ID == "" {
-						continue
-					}
-					e := out[r.ID]
-					if r.Title != "" && e.Title == "" {
-						e.Title = r.Title
-					}
-					if r.Parent != "" && e.Parent == "" {
-						e.Parent = r.Parent
-					}
-					if ws := firstAgyWorkspaceURI(r.URIs); ws != "" {
-						e.Cwd = ws
-					}
-					out[r.ID] = e
+			for _, rec := range strings.Split(string(raw), "\x1e") {
+				if rec == "" {
+					continue
 				}
+				cols := strings.Split(rec, "\x1f")
+				if len(cols) < 4 {
+					continue
+				}
+				id := strings.TrimSpace(cols[0])
+				if id == "" {
+					continue
+				}
+				title := strings.TrimSpace(cols[1])
+				uris := strings.TrimSpace(cols[2])
+				parent := strings.TrimSpace(cols[3])
+				e := out[id]
+				if title != "" && e.Title == "" {
+					e.Title = title
+				}
+				if parent != "" && e.Parent == "" {
+					e.Parent = parent
+				}
+				if ws := firstAgyWorkspaceURI(uris); ws != "" {
+					e.Cwd = ws
+				}
+				out[id] = e
 			}
 		}
 	}
