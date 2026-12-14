@@ -1982,7 +1982,7 @@ func (m *tuiModel) renderUsage(width, height, bodyStartRow int, pal tuiPalette) 
 	if !pending && m.detailOpen[tuiTabUsage] && len(rep.Rows) > 0 && height-extraH >= 12 {
 		extraH += 6
 	}
-	showTrend := (len(daily) > 0 || pending) && height-extraH >= 20 && !compact
+	showTrend := (len(daily) > 0 || pending) && height-extraH >= 15 && !compact
 	if showTrend {
 		if selDayIdx >= 0 {
 			extraH += 8
