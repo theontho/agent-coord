@@ -100,20 +100,30 @@ type QuotaWindow struct {
 	Detail         string  `json:"detail,omitempty"`
 }
 
+// QuotaResetCredits summarizes unused usage-limit reset coupons ("Reset for
+// free" in Claude's cedar_ember response). Grant identifiers are never decoded
+// or stored — only the count and soonest expiry.
+type QuotaResetCredits struct {
+	Available     int    `json:"available"`
+	NextExpiresAt int64  `json:"next_expires_at,omitempty"`
+	Summary       string `json:"summary,omitempty"`
+}
+
 // AccountQuota is the current quota snapshot for one provider account.
 type AccountQuota struct {
-	Name      string           `json:"name"`
-	Provider  string           `json:"provider"`
-	Account   string           `json:"account,omitempty"`
-	Plan      string           `json:"plan,omitempty"`
-	Status    string           `json:"status"` // ok, low, critical, unlimited, info, unavailable
-	Source    string           `json:"source"` // live, local-log, statusline, oauth-api, cached
-	FetchedAt int64            `json:"fetched_at"`
-	Windows   []QuotaWindow    `json:"windows,omitempty"`
-	Payable   *QuotaPayable    `json:"payable,omitempty"`
-	Breakdown []QuotaBreakdown `json:"breakdown,omitempty"`
-	Note      string           `json:"note,omitempty"`
-	Error     string           `json:"error,omitempty"`
+	Name         string             `json:"name"`
+	Provider     string             `json:"provider"`
+	Account      string             `json:"account,omitempty"`
+	Plan         string             `json:"plan,omitempty"`
+	Status       string             `json:"status"` // ok, low, critical, unlimited, info, unavailable
+	Source       string             `json:"source"` // live, local-log, statusline, oauth-api, cached
+	FetchedAt    int64              `json:"fetched_at"`
+	Windows      []QuotaWindow      `json:"windows,omitempty"`
+	Payable      *QuotaPayable      `json:"payable,omitempty"`
+	ResetCredits *QuotaResetCredits `json:"reset_credits,omitempty"`
+	Breakdown    []QuotaBreakdown   `json:"breakdown,omitempty"`
+	Note         string             `json:"note,omitempty"`
+	Error        string             `json:"error,omitempty"`
 }
 
 // QuotaCache is persisted at <stateDir>/quota-cache.json.
@@ -139,10 +149,11 @@ var (
 		out, err := cmd.Output()
 		return string(out), err
 	}
-	quotaCodexRPC            = fetchCodexRateLimitsRPC
-	quotaClaudeAPI           = fetchClaudeOAuthUsage
-	quotaCachePath           = func() string { return filepath.Join(filepath.Dir(StateFile), "quota-cache.json") }
-	quotaStdin     io.Reader = os.Stdin
+	quotaCodexRPC                = fetchCodexRateLimitsRPC
+	quotaCodexOAuthAPI           = fetchCodexOAuthUsage
+	quotaClaudeAPI               = fetchClaudeOAuthUsage
+	quotaCachePath               = func() string { return filepath.Join(filepath.Dir(StateFile), "quota-cache.json") }
+	quotaStdin         io.Reader = os.Stdin
 )
 
 // ---------------------------------------------------------------- config loading
@@ -569,13 +580,213 @@ func fetchCodexRateLimitsRPC(codexHome string) ([]byte, error) {
 	return nil, fmt.Errorf("codex app-server closed before returning rateLimits")
 }
 
-// fetchCodexQuota queries Codex live rate limits via app-server RPC, falling
-// back to the latest local ~/.codex/sessions rate_limits entry.
+// codexOAuthCreds reads an OAuth access token and optional account_id from
+// <codexHome>/auth.json (never printed, logged, or cached).
+func codexOAuthCreds(codexHome string) (token, accountID string) {
+	if codexHome == "" {
+		if v := strings.TrimSpace(os.Getenv("CODEX_HOME")); v != "" {
+			codexHome = expandUser(v)
+		} else {
+			codexHome = filepath.Join(homeDir(), ".codex")
+		}
+	}
+	data, err := os.ReadFile(filepath.Join(codexHome, "auth.json"))
+	if err != nil {
+		return "", ""
+	}
+	var doc struct {
+		AccessToken string `json:"access_token"`
+		AccountID   string `json:"account_id"`
+		Tokens      struct {
+			AccessToken string `json:"access_token"`
+			AccountID   string `json:"account_id"`
+		} `json:"tokens"`
+	}
+	if json.Unmarshal(data, &doc) != nil {
+		return "", ""
+	}
+	tok := strings.TrimSpace(doc.Tokens.AccessToken)
+	if tok == "" {
+		tok = strings.TrimSpace(doc.AccessToken)
+	}
+	aid := strings.TrimSpace(doc.Tokens.AccountID)
+	if aid == "" {
+		aid = strings.TrimSpace(doc.AccountID)
+	}
+	return tok, aid
+}
+
+func fetchCodexOAuthUsage(token, accountID string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), quotaProbeTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://chatgpt.com/backend-api/wham/usage", nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "agent-coord")
+	if accountID != "" {
+		req.Header.Set("ChatGPT-Account-Id", accountID)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	return body, nil
+}
+
+// parseCodexWhamUsageJSON decodes ChatGPT's /backend-api/wham/usage response
+// (primary/secondary windows, model-specific additional_rate_limits, reserve
+// credits, and Team/Business individual_limit / spend_control caps).
+func parseCodexWhamUsageJSON(raw []byte, q *AccountQuota) bool {
+	type winSnap struct {
+		UsedPercent        float64 `json:"used_percent"`
+		ResetAt            int64   `json:"reset_at"`
+		LimitWindowSeconds int64   `json:"limit_window_seconds"`
+	}
+	type spendLimit struct {
+		Limit    *float64 `json:"limit"`
+		Used     *float64 `json:"used"`
+		ResetsAt int64    `json:"resets_at"`
+		ResetAt  int64    `json:"reset_at"`
+	}
+	type rlDetails struct {
+		PrimaryWindow   *winSnap    `json:"primary_window"`
+		SecondaryWindow *winSnap    `json:"secondary_window"`
+		IndividualLimit *spendLimit `json:"individual_limit"`
+	}
+	var doc struct {
+		AccountID            string     `json:"account_id"`
+		PlanType             string     `json:"plan_type"`
+		RateLimit            *rlDetails `json:"rate_limit"`
+		AdditionalRateLimits []struct {
+			LimitName      string     `json:"limit_name"`
+			MeteredFeature string     `json:"metered_feature"`
+			RateLimit      *rlDetails `json:"rate_limit"`
+		} `json:"additional_rate_limits"`
+		Credits *struct {
+			HasCredits bool `json:"has_credits"`
+			Unlimited  bool `json:"unlimited"`
+			Balance    any  `json:"balance"`
+		} `json:"credits"`
+		IndividualLimit *spendLimit `json:"individual_limit"`
+		SpendControl    *struct {
+			IndividualLimit *spendLimit `json:"individual_limit"`
+		} `json:"spend_control"`
+	}
+	if json.Unmarshal(raw, &doc) != nil {
+		return false
+	}
+	if doc.AccountID != "" {
+		q.Account = doc.AccountID
+	}
+	if doc.PlanType != "" {
+		q.Plan = doc.PlanType
+	}
+	addRL := func(group string, rl *rlDetails) {
+		if rl == nil {
+			return
+		}
+		for _, w := range []*winSnap{rl.PrimaryWindow, rl.SecondaryWindow} {
+			if w == nil {
+				continue
+			}
+			wname := windowName(w.LimitWindowSeconds / 60)
+			if wname == "" {
+				wname = "window"
+			}
+			used := clamp(w.UsedPercent, 0, 100)
+			q.Windows = append(q.Windows, QuotaWindow{
+				Group:     group,
+				Name:      wname,
+				Remaining: round(100-used, 1),
+				Used:      round(used, 1),
+				WindowSec: w.LimitWindowSeconds,
+				ResetsAt:  w.ResetAt,
+			})
+		}
+	}
+	addRL("", doc.RateLimit)
+	for _, extra := range doc.AdditionalRateLimits {
+		grp := firstNonEmpty(extra.LimitName, extra.MeteredFeature)
+		addRL(grp, extra.RateLimit)
+	}
+
+	// Credits (reserve balance) & Team/Business spend control caps.
+	ind := doc.IndividualLimit
+	if ind == nil && doc.RateLimit != nil {
+		ind = doc.RateLimit.IndividualLimit
+	}
+	if ind == nil && doc.SpendControl != nil {
+		ind = doc.SpendControl.IndividualLimit
+	}
+	if (doc.Credits != nil && doc.Credits.HasCredits) || (ind != nil && ind.Limit != nil && *ind.Limit > 0) {
+		p := &QuotaPayable{Enabled: true, Currency: "Credits", Mode: "reserve"}
+		var parts []string
+		if ind != nil && ind.Limit != nil && *ind.Limit > 0 {
+			lim := round(*ind.Limit, 2)
+			p.LimitUSD = &lim
+			p.Mode = "capped"
+			if ind.Used != nil {
+				p.UsedUSD = round(*ind.Used, 2)
+			}
+			parts = append(parts, fmt.Sprintf("cap %.0f / %.0f credits", p.UsedUSD, lim))
+		}
+		if doc.Credits != nil && doc.Credits.HasCredits {
+			if doc.Credits.Unlimited {
+				p.Mode = "unlimited"
+				parts = append(parts, "credits unlimited")
+			} else if doc.Credits.Balance != nil {
+				var bal float64
+				var ok bool
+				switch v := doc.Credits.Balance.(type) {
+				case float64:
+					bal, ok = v, true
+				case string:
+					f, err := strconv.ParseFloat(strings.TrimPrefix(strings.TrimSpace(v), "$"), 64)
+					if err == nil {
+						bal, ok = f, true
+					}
+				}
+				if ok {
+					b := round(bal, 2)
+					p.ReserveUSD = &b
+					parts = append(parts, fmt.Sprintf("reserve %.2f credits", b))
+				}
+			}
+		}
+		p.Summary = strings.Join(parts, " · ")
+		q.Payable = p
+	}
+	return len(q.Windows) > 0 || q.Plan != "" || q.Account != ""
+}
+
+// fetchCodexQuota queries Codex live rate limits via app-server RPC (and direct
+// ChatGPT wham/usage OAuth API when available for extra model pools and reserve
+// credits), falling back to the latest local ~/.codex/sessions rate_limits.
 func fetchCodexQuota(name string, cfg *QuotaAccountConfig, localLimits map[string]LocalLimit, now int64) AccountQuota {
 	q := AccountQuota{Name: name, Provider: "codex", Source: "live", FetchedAt: now}
 	codexHome := ""
 	if cfg != nil {
 		codexHome = cfg.CodexHome
+	}
+	if tok, aid := codexOAuthCreds(codexHome); tok != "" && quotaCodexOAuthAPI != nil {
+		if body, oerr := quotaCodexOAuthAPI(tok, aid); oerr == nil {
+			if parseCodexWhamUsageJSON(body, &q) {
+				q.Source = "oauth-api"
+				classifyQuota(&q)
+				return q
+			}
+		}
 	}
 	raw, err := quotaCodexRPC(codexHome)
 	if err == nil {
@@ -930,27 +1141,36 @@ func claudeOAuthToken(claudeDir string) string {
 }
 
 func fetchClaudeOAuthUsage(token string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), quotaProbeTimeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.anthropic.com/api/oauth/usage", nil)
+	doReq := func(endpoint, ua string) (int, []byte, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), quotaProbeTimeout)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			return 0, nil, err
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("anthropic-beta", "oauth-2025-04-20")
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("User-Agent", ua)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return 0, nil, err
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+		return resp.StatusCode, body, err
+	}
+	// Request ?cedar_ember=1 first (includes free limit-reset credits inventory);
+	// fall back to the plain endpoint on 400/403 just like CodexBar.
+	code, body, err := doReq("https://api.anthropic.com/api/oauth/usage?cedar_ember=1", "claude-cli/2.1.0 (external, cli)")
+	if err == nil && (code == http.StatusBadRequest || code == http.StatusForbidden) {
+		code, body, err = doReq("https://api.anthropic.com/api/oauth/usage", "claude-code/2.1.0")
+	}
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("anthropic-beta", "oauth-2025-04-20")
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", "claude-code/2.0")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	if code != http.StatusOK {
+		return nil, fmt.Errorf("HTTP %d", code)
 	}
 	return body, nil
 }
@@ -1094,6 +1314,14 @@ func parseClaudeOAuthExtras(raw []byte, q *AccountQuota) {
 				PercentOfLimit float64 `json:"percent_of_limit"`
 			} `json:"rows"`
 		} `json:"seven_day_breakdown"`
+		CedarEmber *struct {
+			Eligible bool `json:"eligible"`
+			Grants   []struct {
+				ResetsLeft int `json:"resets_left"`
+				StartsAt   any `json:"starts_at"`
+				EndsAt     any `json:"ends_at"`
+			} `json:"grants"`
+		} `json:"cedar_ember"`
 	}
 	if json.Unmarshal(raw, &doc) != nil {
 		return
@@ -1188,6 +1416,43 @@ func parseClaudeOAuthExtras(raw []byte, q *AccountQuota) {
 				Percent:        round(r.Percent, 1),
 				PercentOfLimit: round(r.PercentOfLimit, 1),
 			})
+		}
+	}
+	// Display-safe Limit Reset Credits (never decodes grant redemption IDs).
+	if doc.CedarEmber != nil && doc.CedarEmber.Eligible {
+		now := q.FetchedAt
+		if now <= 0 {
+			now = time.Now().Unix()
+		}
+		avail := 0
+		var nextExp int64
+		for _, g := range doc.CedarEmber.Grants {
+			if g.ResetsLeft <= 0 || g.ResetsLeft > 50 {
+				continue
+			}
+			startsAt := parseUsageTime(g.StartsAt)
+			endsAt := parseUsageTime(g.EndsAt)
+			if startsAt > 0 && startsAt > now {
+				continue
+			}
+			if endsAt > 0 && endsAt <= now {
+				continue
+			}
+			avail += g.ResetsLeft
+			if endsAt > 0 && (nextExp == 0 || endsAt < nextExp) {
+				nextExp = endsAt
+			}
+		}
+		if avail > 0 {
+			sum := fmt.Sprintf("%d available", avail)
+			if nextExp > 0 {
+				sum += " (expires " + formatResetIn(nextExp, now) + ")"
+			}
+			q.ResetCredits = &QuotaResetCredits{
+				Available:     avail,
+				NextExpiresAt: nextExp,
+				Summary:       sum,
+			}
 		}
 	}
 }
@@ -1494,6 +1759,9 @@ func cmdQuota(a *Args) error {
 		}
 		if acc.Payable != nil && acc.Payable.Summary != "" {
 			out("  payable/reserve: %s", acc.Payable.Summary)
+		}
+		if acc.ResetCredits != nil && acc.ResetCredits.Summary != "" {
+			out("  reset credits: %s", acc.ResetCredits.Summary)
 		}
 		if len(acc.Breakdown) > 0 {
 			var bparts []string

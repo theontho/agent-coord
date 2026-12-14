@@ -14,6 +14,8 @@ import (
 
 func TestQuotaAllFiveProvidersAndCaching(t *testing.T) {
 	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("CODEX_HOME", filepath.Join(dir, ".codex"))
 	cachePath := filepath.Join(dir, "quota-cache.json")
 	setConst(t, &quotaCachePath, func() string { return cachePath })
 	t.Setenv("CLAUDE_CODE_OAUTH_TOKEN", "test-token-never-printed")
@@ -104,6 +106,8 @@ func TestQuotaAllFiveProvidersAndCaching(t *testing.T) {
 
 func TestQuotaFallbacksAndClaudeStatusLineIngest(t *testing.T) {
 	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("CODEX_HOME", filepath.Join(dir, ".codex"))
 	cachePath := filepath.Join(dir, "quota-cache.json")
 	setConst(t, &quotaCachePath, func() string { return cachePath })
 	setConst(t, &nowFn, func() float64 { return 1797200000 })
@@ -262,16 +266,19 @@ func TestQuotaPacePayableAndBreakdown(t *testing.T) {
 		t.Fatalf("expected on-track pace, got %+v", qTrack.Windows[0])
 	}
 
-	// Claude extras: extra_usage + spend + promo_credits + seven_day_breakdown.
+	// Claude extras: extra_usage + promo_credits + seven_day_breakdown + cedar_ember reset credits.
 	claudeRaw := []byte(`{
 		"extra_usage": {"is_enabled": true, "monthly_limit": 5000, "used_credits": 1240, "currency": "USD"},
 		"promo_credits": {"remaining": 25.0},
 		"seven_day_breakdown": {"rows": [
 			{"key": "claude_code", "display_name": "Claude Code", "percent": 92, "percent_of_limit": 92},
 			{"key": "chat", "display_name": "Chats", "percent": 8, "percent_of_limit": 8}
+		]},
+		"cedar_ember": {"eligible": true, "grants": [
+			{"id": "secret-redemption-handle-ignored", "resets_left": 2, "ends_at": "2026-12-20T00:00:00Z"}
 		]}
 	}`)
-	var cq AccountQuota
+	cq := AccountQuota{FetchedAt: now}
 	parseClaudeOAuthExtras(claudeRaw, &cq)
 	if cq.Payable == nil || !cq.Payable.Enabled || cq.Payable.UsedUSD != 12.40 || cq.Payable.ReserveUSD == nil || *cq.Payable.ReserveUSD != 25.0 {
 		t.Fatalf("unexpected claude payable: %+v", cq.Payable)
@@ -281,4 +288,34 @@ func TestQuotaPacePayableAndBreakdown(t *testing.T) {
 	}
 	assertEq(t, len(cq.Breakdown), 2)
 	assertEq(t, cq.Breakdown[0].Name, "Claude Code")
+	if cq.ResetCredits == nil || cq.ResetCredits.Available != 2 || !strings.Contains(cq.ResetCredits.Summary, "2 available") {
+		t.Fatalf("unexpected reset credits: %+v", cq.ResetCredits)
+	}
+
+	// Codex direct wham/usage: additional_rate_limits + credits reserve + spend_control cap.
+	codexRaw := []byte(`{
+		"account_id": "acc-1",
+		"plan_type": "team",
+		"rate_limit": {
+			"primary_window": {"used_percent": 35, "reset_at": 1797210000, "limit_window_seconds": 18000},
+			"secondary_window": {"used_percent": 50, "reset_at": 1797500000, "limit_window_seconds": 604800}
+		},
+		"additional_rate_limits": [{
+			"limit_name": "GPT-5.3-Codex-Spark",
+			"rate_limit": {"primary_window": {"used_percent": 20, "reset_at": 1797210000, "limit_window_seconds": 18000}}
+		}],
+		"credits": {"has_credits": true, "unlimited": false, "balance": "42.50"},
+		"spend_control": {"individual_limit": {"limit": 1000, "used": 250}}
+	}`)
+	var cx AccountQuota
+	if !parseCodexWhamUsageJSON(codexRaw, &cx) {
+		t.Fatal("parseCodexWhamUsageJSON returned false")
+	}
+	assertEq(t, cx.Plan, "team")
+	assertEq(t, len(cx.Windows), 3)
+	assertEq(t, cx.Windows[2].Group, "GPT-5.3-Codex-Spark")
+	assertEq(t, cx.Windows[2].Remaining, 80.0)
+	if cx.Payable == nil || cx.Payable.ReserveUSD == nil || *cx.Payable.ReserveUSD != 42.50 || !strings.Contains(cx.Payable.Summary, "250 / 1000") {
+		t.Fatalf("unexpected codex payable: %+v", cx.Payable)
+	}
 }

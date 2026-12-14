@@ -1812,6 +1812,9 @@ func (m *tuiModel) renderQuotas(width, height int, pal tuiPalette) []string {
 			if q.Payable != nil && q.Payable.Summary != "" {
 				dLines = append(dLines, fmt.Sprintf(" %sPayable / Reserve:%s %s", pal.bold, pal.reset, q.Payable.Summary))
 			}
+			if q.ResetCredits != nil && q.ResetCredits.Summary != "" {
+				dLines = append(dLines, fmt.Sprintf(" %sReset Credits:%s %s", pal.bold, pal.reset, q.ResetCredits.Summary))
+			}
 			if len(q.Breakdown) > 0 {
 				var parts []string
 				for _, b := range q.Breakdown {
