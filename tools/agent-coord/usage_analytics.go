@@ -693,6 +693,15 @@ func RenderDailyBarChart(points []DailyPoint, byCost bool, width, height int, pa
 // rendered lines along with the Y-axis prefix width and plot width in columns
 // for exact mouse hover/click hit-testing.
 func RenderDailyBarChartWithCursor(points []DailyPoint, byCost bool, width, height, selectedIdx int, pal tuiPalette) ([]string, int, int) {
+	return RenderDailyBarChartWithCursorCol(points, byCost, width, height, selectedIdx, -1, pal)
+}
+
+// RenderDailyBarChartWithCursorCol renders RenderDailyBarChart with an optional
+// vertical crosshair cursor. When hoverCol >= 0, the crosshair is placed at
+// exact plot column hoverCol (clamped to 0..plotW-1) so mouse hover glides 1
+// column at a time; otherwise when selectedIdx >= 0 it centers on
+// dayIdxToPlotCol(selectedIdx).
+func RenderDailyBarChartWithCursorCol(points []DailyPoint, byCost bool, width, height, selectedIdx, hoverCol int, pal tuiPalette) ([]string, int, int) {
 	if width <= 0 || height <= 0 {
 		return nil, 0, 0
 	}
@@ -716,7 +725,9 @@ func RenderDailyBarChartWithCursor(points []DailyPoint, byCost bool, width, heig
 			spark = pal.cyan + spark + pal.reset
 		}
 		selCol := -1
-		if selectedIdx >= 0 && selectedIdx < len(points) {
+		if hoverCol >= 0 {
+			selCol = min(hoverCol, width-1)
+		} else if selectedIdx >= 0 && selectedIdx < len(points) {
 			selCol = dayIdxToPlotCol(selectedIdx, len(points), width)
 		}
 		dateRow := buildDateAxisLineWithCursor(points, 0, width, selCol, pal)
@@ -749,7 +760,9 @@ func RenderDailyBarChartWithCursor(points []DailyPoint, byCost bool, width, heig
 	}
 
 	selCol := -1
-	if selectedIdx >= 0 && selectedIdx < len(points) {
+	if hoverCol >= 0 {
+		selCol = min(hoverCol, plotW-1)
+	} else if selectedIdx >= 0 && selectedIdx < len(points) {
 		selCol = dayIdxToPlotCol(selectedIdx, len(points), plotW)
 	}
 

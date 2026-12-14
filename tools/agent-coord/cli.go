@@ -278,7 +278,7 @@ MESSAGES
       bedside jobs/*.jsonl (deduped by lease ID); --bedside-compare compares
       agent-coord vs bedside totals; --overlay ID queries bedside Protocol 4
       history for that job's [start, end] window.
-  agent-coord usage [--since D] [--by agent|model|repo|day|pr] [--agent KIND] [--hosts H1,H2] [--live] [--sessions] [--storage] [--bedside] [--bedside-dir DIR] [--bedside-compare] [--local] [--json]
+  agent-coord usage [--since D] [--by agent|model|repo|day|pr] [--agent KIND] [--hosts H1,H2] [--live] [--sessions] [--storage] [--rollup] [--bedside] [--bedside-dir DIR] [--bedside-compare] [--local] [--json]
       Token usage and estimated cost across coding agents (claude, codex, agy,
       gemini, grok, copilot, vscode-copilot, cursor, cursor-agent, pi,
       opencode, amp, hermes) parsed incrementally from their local session
@@ -509,6 +509,7 @@ type Args struct {
 	Live, Local    bool   // usage --live, --local
 	Sessions       bool   // usage --sessions (linked session trees + subagents + coord jobs + PRs)
 	Storage        bool   // usage --storage (agent storage disk usage breakdown)
+	Rollup         bool   // usage --rollup (compact 365d + rolling 24h pre-aggregated rollup)
 	Bedside        bool   // usage/report/jobs --bedside (merge bedside dataset)
 	BedsideDir     string // usage/report/jobs --bedside-dir DIR
 	BedsideCompare bool   // usage/report/jobs --bedside-compare
@@ -847,6 +848,7 @@ func optionsFor(action string) ([]option, []string) {
 			flagOpt("--local", func(a *Args) *bool { return &a.Local }),
 			flagOpt("--sessions", func(a *Args) *bool { return &a.Sessions }),
 			flagOpt("--storage", func(a *Args) *bool { return &a.Storage }),
+			flagOpt("--rollup", func(a *Args) *bool { return &a.Rollup }),
 			flagOpt("--bedside", func(a *Args) *bool { return &a.Bedside }),
 			strOpt("--bedside-dir", func(a *Args) *string { return &a.BedsideDir }),
 			flagOpt("--bedside-compare", func(a *Args) *bool { return &a.BedsideCompare }),

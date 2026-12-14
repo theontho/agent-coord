@@ -147,6 +147,7 @@ type UsageTracker struct {
 	loaded        bool
 	dirty         bool
 	lastScan      int64
+	lastRollupAt  int64
 	schemas       map[string]*openCodeSchema
 	agyMetaCached bool
 	agyMetaKey    agyMetaCacheKey
@@ -263,6 +264,14 @@ func (u *UsageTracker) saveLocked() {
 		return
 	}
 	u.dirty = false
+	now := u.lastScan
+	if now <= 0 {
+		now = time.Now().Unix()
+	}
+	rollup := BuildUsageRollup(u.state.Buckets, LocalHostLabel(), now)
+	if err := SaveUsageRollup(usageRollupPathForState(u.opts.StatePath), rollup); err == nil {
+		u.lastRollupAt = now
+	}
 }
 
 // ---------------------------------------------------------------- discovery
@@ -1025,6 +1034,9 @@ func (u *UsageTracker) Scan(now int64) {
 	// agy metadata, prune expired entries, and marshal state if dirty.
 	var savePath string
 	var saveData []byte
+	var saveRollupPath string
+	var saveRollup UsageRollup
+	wantSaveRollup := false
 	u.mu.Lock()
 	u.mergeSurfaceStageLocked(stageVSCode)
 	u.mergeSurfaceStageLocked(stageGemini)
@@ -1042,6 +1054,7 @@ func (u *UsageTracker) Scan(now int64) {
 		}
 	}
 	u.lastScan = now
+	wasDirty := u.dirty
 	if u.dirty && u.opts.StatePath != "" {
 		if data, err := json.Marshal(u.state); err != nil {
 			fmt.Fprintf(os.Stderr, "agent-coord: usage state marshal failed: %v\n", err)
@@ -1051,14 +1064,27 @@ func (u *UsageTracker) Scan(now int64) {
 			u.dirty = false
 		}
 	}
+	if u.opts.StatePath != "" && (wasDirty || u.lastRollupAt == 0 || now-u.lastRollupAt >= 60) {
+		saveRollupPath = usageRollupPathForState(u.opts.StatePath)
+		saveRollup = BuildUsageRollup(u.state.Buckets, LocalHostLabel(), now)
+		wantSaveRollup = true
+		u.lastRollupAt = now
+	}
 	u.mu.Unlock()
 
-	// Phase 4 (outside u.mu): Atomic state write on disk.
+	// Phase 4 (outside u.mu): Atomic state and rollup writes on disk.
 	if len(saveData) > 0 {
 		if err := writeUsageStateAtomic(savePath, saveData); err != nil {
 			fmt.Fprintf(os.Stderr, "agent-coord: usage state save failed: %v\n", err)
 			u.mu.Lock()
 			u.dirty = true
+			u.mu.Unlock()
+		}
+	}
+	if wantSaveRollup {
+		if err := SaveUsageRollup(saveRollupPath, saveRollup); err != nil {
+			u.mu.Lock()
+			u.lastRollupAt = 0
 			u.mu.Unlock()
 		}
 	}
@@ -1483,6 +1509,33 @@ func (u *UsageTracker) LocalLimits() map[string]LocalLimit {
 	return out
 }
 
+// LiveSessions returns recently active coding-agent sessions matching
+// filterAgent ("" for all), safe for concurrent callers.
+func (u *UsageTracker) LiveSessions(now int64, filterAgent string) []LiveAgentSession {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.ensureLoaded()
+	if now <= 0 {
+		now = time.Now().Unix()
+	}
+	return u.liveSessionsLocked(now, strings.ToLower(strings.TrimSpace(filterAgent)))
+}
+
+// Rollup returns a compact 365-day + rolling-24h UsageRollup built from the
+// tracker's loaded buckets (safe for concurrent callers).
+func (u *UsageTracker) Rollup(host string, now int64) UsageRollup {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.ensureLoaded()
+	if now <= 0 {
+		now = time.Now().Unix()
+	}
+	if strings.TrimSpace(host) == "" {
+		host = LocalHostLabel()
+	}
+	return BuildUsageRollup(u.state.Buckets, host, now)
+}
+
 // Query aggregates tracked 15-minute UTC buckets for the given window and
 // grouping ("agent", "model", "repo", or "day").
 func (u *UsageTracker) Query(sinceSec float64, by, filterAgent string, includeLive bool, now int64) UsageReport {
@@ -1675,6 +1728,9 @@ func cmdUsage(a *Args) error {
 		if a.Storage {
 			return fail("agent-coord usage: --storage is not supported with --hosts")
 		}
+		if a.Rollup {
+			return fail("agent-coord usage: --rollup is not supported with --hosts")
+		}
 		if a.Bedside || a.BedsideCompare || a.BedsideDir != "" {
 			return fail("agent-coord usage: --bedside flags are not supported with --hosts")
 		}
@@ -1699,6 +1755,9 @@ func cmdUsage(a *Args) error {
 		}
 		out("%-18s %10s %8d%s", "TOTAL", rep.HumanBytes, rep.TotalFiles, trunc)
 		return nil
+	}
+	if a.Rollup {
+		return cmdUsageRollup(a)
 	}
 	since := 7 * 86400.0
 	if a.Since != nil {

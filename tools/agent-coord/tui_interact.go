@@ -107,25 +107,32 @@ func (l *tuiLayout) setChart(topRow, botRow, plotStartCol, plotWidth, dayCount i
 	l.chartDayCount = dayCount
 }
 
-func (l *tuiLayout) hitChartDay(col, row int) (int, bool) {
+func (l *tuiLayout) hitChartCol(col, row int) (int, int, bool) {
 	for _, r := range l.regions {
 		if r.ChartDayCount <= 0 || r.ChartPlotWidth <= 0 || r.ChartTopRow <= 0 {
 			continue
 		}
 		if row >= r.ChartTopRow && row <= r.ChartBotRow && col >= r.ChartPlotStartCol && col < r.ChartPlotStartCol+r.ChartPlotWidth {
-			return plotColToDayIdx(col-r.ChartPlotStartCol, r.ChartPlotWidth, r.ChartDayCount), true
+			colOff := col - r.ChartPlotStartCol
+			return plotColToDayIdx(colOff, r.ChartPlotWidth, r.ChartDayCount), colOff, true
 		}
 	}
 	if l.chartDayCount <= 0 || l.chartPlotWidth <= 0 || l.chartTopRow <= 0 {
-		return -1, false
+		return -1, -1, false
 	}
 	if row < l.chartTopRow || row > l.chartBotRow {
-		return -1, false
+		return -1, -1, false
 	}
 	if col < l.chartPlotStartCol || col >= l.chartPlotStartCol+l.chartPlotWidth {
-		return -1, false
+		return -1, -1, false
 	}
-	return plotColToDayIdx(col-l.chartPlotStartCol, l.chartPlotWidth, l.chartDayCount), true
+	colOff := col - l.chartPlotStartCol
+	return plotColToDayIdx(colOff, l.chartPlotWidth, l.chartDayCount), colOff, true
+}
+
+func (l *tuiLayout) hitChartDay(col, row int) (int, bool) {
+	idx, _, ok := l.hitChartCol(col, row)
+	return idx, ok
 }
 
 func (l *tuiLayout) hitTab(col, row int) (tuiTab, bool) {

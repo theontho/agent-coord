@@ -149,6 +149,8 @@ type tuiSnapshot struct {
 	usageSince     string
 	usageFleet     bool
 	linked         LinkedUsageReport
+	linkedSince    string
+	linkedAgent    string
 	bedsideDS      *BedsideDataset
 	bedsideRows    []BedsideCompareRow
 	bedsideErr     string
@@ -236,7 +238,12 @@ type tuiModel struct {
 	lastProvStatusRefreshAt int64
 	lastOrgCreditsRefreshAt int64
 	trendDayIdx             int
+	trendHoverCol           int
 	trendPinned             bool
+	localRollup             *UsageRollup
+	localLive               []LiveAgentSession
+	peerRollups             map[string]UsageRollup
+	usageNeedsResync        bool
 	notice                  string
 	devBar                  string
 	privacy                 int
@@ -402,23 +409,26 @@ func (m *tuiModel) applyStatusMsg(msg tuiStatusMsg) bool {
 }
 
 type tuiUsageMsg struct {
-	seq        uint64
-	canceled   bool
-	rep        UsageReport
-	by         string
-	agent      string
-	sinceLbl   string
-	fleet      bool
-	linked     LinkedUsageReport
-	bds        *BedsideDataset
-	brows      []BedsideCompareRow
-	berr       string
-	allAnal    ProviderAnalyticsSummary
-	provAnal   map[string]ProviderAnalyticsSummary
-	fleetSnap  *FleetSnapshot
-	recentJobs []TuiJobSummary
-	scanned    bool
-	now        int64
+	seq         uint64
+	canceled    bool
+	rep         UsageReport
+	by          string
+	agent       string
+	sinceLbl    string
+	fleet       bool
+	linked      LinkedUsageReport
+	bds         *BedsideDataset
+	brows       []BedsideCompareRow
+	berr        string
+	allAnal     ProviderAnalyticsSummary
+	provAnal    map[string]ProviderAnalyticsSummary
+	fleetSnap   *FleetSnapshot
+	recentJobs  []TuiJobSummary
+	localRollup *UsageRollup
+	localLive   []LiveAgentSession
+	peerRollups map[string]UsageRollup
+	scanned     bool
+	now         int64
 }
 
 func (m *tuiModel) applyUsageMsg(msg tuiUsageMsg, curSeq uint64, lastScanAt *int64) bool {
@@ -433,21 +443,30 @@ func (m *tuiModel) applyUsageMsg(msg tuiUsageMsg, curSeq uint64, lastScanAt *int
 		}
 		return true
 	}
+	if msg.localRollup != nil {
+		cp := *msg.localRollup
+		m.localRollup = &cp
+	}
+	m.localLive = append([]LiveAgentSession(nil), msg.localLive...)
+	if len(msg.peerRollups) > 0 {
+		if m.peerRollups == nil {
+			m.peerRollups = make(map[string]UsageRollup, len(msg.peerRollups))
+		}
+		for k, r := range msg.peerRollups {
+			m.peerRollups[k] = r
+		}
+	}
 	m.snap.loadedUsage = true
 	if msg.scanned && lastScanAt != nil {
 		*lastScanAt = msg.now
 	}
-	m.snap.usage = msg.rep
-	m.snap.usageBy = msg.by
-	m.snap.usageAgent = msg.agent
-	m.snap.usageSince = msg.sinceLbl
-	m.snap.usageFleet = msg.fleet
 	m.snap.linked = msg.linked
+	m.snap.linkedSince = msg.sinceLbl
+	m.snap.linkedAgent = msg.agent
 	m.refreshActiveSessionFromSnap()
 	m.snap.bedsideDS = msg.bds
 	m.snap.bedsideRows = msg.brows
 	m.snap.bedsideErr = msg.berr
-	m.snap.allAnalytics = msg.allAnal
 	m.snap.provAnalytics = msg.provAnal
 	m.snap.fleet = msg.fleetSnap
 	m.snap.recentJobs = msg.recentJobs
@@ -468,6 +487,34 @@ func (m *tuiModel) applyUsageMsg(msg tuiUsageMsg, curSeq uint64, lastScanAt *int
 			m.snap.quotaAt = newest
 		}
 	}
+	// If the user navigated (Enter/Esc/v/w/a/f) while this background sync was
+	// in flight, re-project the fresh rollups onto the CURRENT view when every
+	// active peer supports rollups; otherwise schedule a resync for the current
+	// selection so legacy peers or PR/bedside views are never dropped.
+	navChanged := (msg.by != "" && msg.by != m.usageBy()) ||
+		(msg.sinceLbl != "" && msg.sinceLbl != m.sinceLabel()) ||
+		((msg.by != "" || msg.sinceLbl != "") && (msg.agent != m.filterAgent() || msg.fleet != m.fleetEnabled))
+	if navChanged {
+		if m.usageBy() != "pr" && !m.showBedside && !m.hasLegacyOnlinePeer() && m.recomputeUsageFromRollups(msg.now) {
+			if m.notice == "refreshing..." {
+				m.notice = ""
+			}
+			return true
+		}
+		m.usageNeedsResync = true
+		m.snap.now = msg.now
+		m.bumpSnapGen()
+		if m.notice == "refreshing..." {
+			m.notice = ""
+		}
+		return true
+	}
+	m.snap.usage = msg.rep
+	m.snap.usageBy = msg.by
+	m.snap.usageAgent = msg.agent
+	m.snap.usageSince = msg.sinceLbl
+	m.snap.usageFleet = msg.fleet
+	m.snap.allAnalytics = msg.allAnal
 	m.snap.now = msg.now
 	m.bumpSnapGen()
 	if m.notice == "refreshing..." {
@@ -571,6 +618,7 @@ func newTuiModel(a *Args, cfg *ElasticConfig) *tuiModel {
 		winIdx:               1, // 7d
 		chartByCost:          true,
 		trendDayIdx:          -1,
+		trendHoverCol:        -1,
 		hostsSpec:            a.Hosts,
 		fleetPeers:           peers,
 		cachedFleetPeers:     append([]string(nil), peers...),
@@ -585,6 +633,7 @@ func newTuiModel(a *Args, cfg *ElasticConfig) *tuiModel {
 		prCoordDirs:          cfg.PRCoordDirs,
 		jobsDir:              filepath.Join(filepath.Dir(StateFile), "jobs"),
 	}
+	m.fleetCache.EnableRollupDiskCache("")
 	if a.Since != nil {
 		m.winIdx = nearestTuiWindow(*a.Since)
 	}
@@ -850,10 +899,12 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 		// SGR motion / hover events (bit 5 = 32): live-hover the 30-day trend chart.
 		if ev.mouseBtn&32 != 0 {
 			if m.tab == tuiTabUsage && !m.trendPinned && !m.usagePending {
-				if idx, ok := m.layout.hitChartDay(ev.mouseCol, ev.mouseRow); ok {
+				if idx, colOff, ok := m.layout.hitChartCol(ev.mouseCol, ev.mouseRow); ok {
 					m.trendDayIdx = idx
-				} else if m.trendDayIdx >= 0 {
+					m.trendHoverCol = colOff
+				} else if m.trendDayIdx >= 0 || m.trendHoverCol >= 0 {
 					m.trendDayIdx = -1
+					m.trendHoverCol = -1
 				}
 			}
 			return false, false, false
@@ -871,13 +922,15 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 				return false, false, false
 			}
 			if m.tab == tuiTabUsage && !m.usagePending {
-				if idx, ok := m.layout.hitChartDay(ev.mouseCol, ev.mouseRow); ok {
-					if m.trendPinned && m.trendDayIdx == idx {
+				if idx, colOff, ok := m.layout.hitChartCol(ev.mouseCol, ev.mouseRow); ok {
+					if m.trendPinned && m.trendDayIdx == idx && (m.trendHoverCol == colOff || m.trendHoverCol < 0) {
 						m.trendPinned = false
 						m.trendDayIdx = -1
+						m.trendHoverCol = -1
 					} else {
 						m.trendPinned = true
 						m.trendDayIdx = idx
+						m.trendHoverCol = colOff
 					}
 					return false, false, false
 				}
@@ -952,6 +1005,7 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 		if m.tab == tuiTabUsage && m.trendPinned {
 			m.trendPinned = false
 			m.trendDayIdx = -1
+			m.trendHoverCol = -1
 			m.notice = ""
 			return false, false, false
 		}
@@ -1335,6 +1389,7 @@ func (m *tuiModel) stepTrendDay(delta int) {
 			m.trendDayIdx = n - 1
 		}
 	}
+	m.trendHoverCol = -1
 	m.trendPinned = true
 }
 
@@ -1342,10 +1397,12 @@ func (m *tuiModel) toggleTrendInspect() {
 	if m.trendPinned && m.trendDayIdx >= 0 {
 		m.trendPinned = false
 		m.trendDayIdx = -1
+		m.trendHoverCol = -1
 		return
 	}
 	if idx := m.peakTrendDayIndex(); idx >= 0 {
 		m.trendDayIdx = idx
+		m.trendHoverCol = -1
 		m.trendPinned = true
 	}
 }
@@ -2893,8 +2950,132 @@ func orgCreditsCacheTTL() int64 {
 // tuiApplyFleetSnapshot replaces local usage and 30-day trend analytics with
 // the selected fleet snapshot unconditionally (even when empty, e.g. offline
 // remote-only peers), so local machine totals never leak into remote-only views.
+// loadInitialRollupCaches synchronously loads cached local and peer
+// UsageRollups from disk (< 5 ms) on TUI startup so Overview and 2:Usage
+// render immediately on frame 0 while background scanning & SSH sync run.
+func (m *tuiModel) loadInitialRollupCaches(now int64) bool {
+	if r, ok := LoadUsageRollup(""); ok {
+		cp := r
+		m.localRollup = &cp
+	}
+	if m.fleetCache != nil {
+		if peers := m.fleetCache.LoadRollupsFromDisk(); len(peers) > 0 {
+			m.peerRollups = peers
+		}
+	}
+	return m.recomputeUsageFromRollups(now)
+}
+
+func (m *tuiModel) hasLegacyOnlinePeer() bool {
+	if !m.fleetEnabled || m.snap.fleet == nil {
+		return false
+	}
+	for _, h := range m.snap.fleet.Hosts {
+		if h.Online && !h.Local {
+			if _, ok := lookupPeerRollup(m.peerRollups, h.Host); !ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// recomputeUsageFromRollups synchronously recomputes m.snap.usage and
+// m.snap.allAnalytics in memory (< 0.5 ms) from loaded local + peer rollups.
+func (m *tuiModel) recomputeUsageFromRollups(now int64) bool {
+	if m.usageBy() == "pr" || m.sinceSecs() < 86400 {
+		return false
+	}
+	rollups := RollupListForHosts(m.localRollup, m.peerRollups, m.fleetPeers, m.fleetEnabled)
+	if len(rollups) == 0 {
+		return false
+	}
+	if now <= 0 {
+		now = time.Now().Unix()
+	}
+	by := m.usageBy()
+	fa := m.filterAgent()
+	rep := QueryRollup(rollups, m.sinceSecs(), by, fa, now)
+	if m.fleetEnabled && m.snap.fleet != nil {
+		baseLive := m.snap.fleet.allLive
+		if len(baseLive) == 0 && strings.TrimSpace(m.snap.fleet.AgentFilter) == "" {
+			baseLive = m.snap.fleet.Live
+		}
+		if filtered := filterFleetLiveSessionsByAgent(baseLive, fa); len(filtered) > 0 {
+			plain := make([]LiveAgentSession, len(filtered))
+			for i, ls := range filtered {
+				plain[i] = ls.LiveAgentSession
+			}
+			rep.Live = plain
+		}
+	} else if !m.fleetEnabled && len(m.localLive) > 0 {
+		rep.Live = filterLiveSessionsByAgent(m.localLive, fa)
+	}
+	allAnal := BuildDailySeriesFromRollups(rollups, fa, defaultAnalyticsDays, now)
+	m.snap.usage = rep
+	m.snap.usageBy = by
+	m.snap.usageAgent = fa
+	m.snap.usageSince = m.sinceLabel()
+	m.snap.usageFleet = m.fleetEnabled
+	m.snap.allAnalytics = allAnal
+	m.snap.loadedUsage = true
+	m.usagePending = false
+	m.snap.now = now
+	m.bumpSnapGen()
+	return true
+}
+
+// tryInstantUsageRequery handles interactive navigation (Enter/Esc/v/w/a/f)
+// synchronously in memory in < 0.5 ms whenever pre-aggregated rollups can
+// answer the view. Returns (handled, needBgRefresh): when handled is true and
+// needBgRefresh is false, zero SSH calls and zero disk rescans occur.
+func (m *tuiModel) tryInstantUsageRequery(now int64) (handled bool, needBgRefresh bool) {
+	if m.usageBy() == "pr" || m.showBedside || m.hasLegacyOnlinePeer() {
+		return false, true
+	}
+	if !m.recomputeUsageFromRollups(now) {
+		return false, true
+	}
+	if m.tab == tuiTabSessions {
+		return true, true
+	}
+	if m.fleetEnabled && m.hasRemoteFleet() && (m.fleetCache == nil || !m.fleetCache.RollupsFresh(m.fleetPeers, m.localOnly)) {
+		return true, true
+	}
+	return true, false
+}
+
+// tuiApplyFleetSnapshot merges a FleetSnapshot into the TUI's active usage
+// report and 30-day analytics. When every online host supplied a UsageRollup,
+// it computes exact multi-host daily TopModel and 30-day totals directly via
+// BuildDailySeriesFromRollups; otherwise it falls back to fs.Daily rows so
+// legacy peers without --rollup support are never dropped.
 func tuiApplyFleetSnapshot(rep UsageReport, allAnal ProviderAnalyticsSummary, fs FleetSnapshot, now int64) (UsageReport, ProviderAnalyticsSummary) {
 	rep = fs.Usage
+	if len(fs.Rollups) > 0 {
+		onlineCount := 0
+		onlineRollups := make([]UsageRollup, 0, len(fs.Rollups))
+		for _, h := range fs.Hosts {
+			if !h.Online {
+				continue
+			}
+			onlineCount++
+			if r, ok := fs.Rollups[h.Host]; ok {
+				onlineRollups = append(onlineRollups, r)
+			}
+		}
+		if onlineCount > 0 && len(onlineRollups) == onlineCount {
+			rollupAnal := BuildDailySeriesFromRollups(onlineRollups, fs.AgentFilter, defaultAnalyticsDays, now)
+			allAnal.Daily = rollupAnal.Daily
+			allAnal.Today = rollupAnal.Today
+			allAnal.Window30dTokens = rollupAnal.Window30dTokens
+			allAnal.Window30dCost = rollupAnal.Window30dCost
+			allAnal.Window30dHasCost = rollupAnal.Window30dHasCost
+			allAnal.TopModel = rollupAnal.TopModel
+			allAnal.TopProjects = rollupAnal.TopProjects
+			return rep, allAnal
+		}
+	}
 	includesLocal := false
 	for _, h := range fs.Hosts {
 		if h.Local {
@@ -3639,7 +3820,11 @@ func (m *tuiModel) renderUsageBlocks(width, height int, pal tuiPalette) []tuiVBl
 			if compact {
 				chartW = max(20, boxInner)
 			}
-			chartLines, prefixW, plotW := RenderDailyBarChartWithCursor(daily, byCost, chartW, chartH, selDayIdx, pal)
+			hoverCol := -1
+			if selDayIdx >= 0 && m.trendHoverCol >= 0 {
+				hoverCol = m.trendHoverCol
+			}
+			chartLines, prefixW, plotW := RenderDailyBarChartWithCursorCol(daily, byCost, chartW, chartH, selDayIdx, hoverCol, pal)
 			plotLineCount := len(chartLines)
 			if selDayIdx >= 0 {
 				chartLines = append(chartLines, FormatDailyInspectLine(daily[selDayIdx], m.trendPinned, chartW, pal))
@@ -5053,7 +5238,12 @@ func cmdTUI(a *Args) error {
 		}
 		// Load initial usage before replaying keys so Enter drill-downs see rows.
 		rep, linked, bds, brows, berr := tuiFetchUsageData(tr, m.sinceSecs(), m.usageBy(), m.filterAgent(), m.jobsDir, m.bedsideDir, m.prCoordDirs, m.showBedside, true, now)
+		localRL := tr.Rollup(LocalHostLabel(), now)
+		m.localRollup = &localRL
+		m.localLive = tr.LiveSessions(now, "")
 		m.snap.usage, m.snap.linked, m.snap.bedsideDS, m.snap.bedsideRows, m.snap.bedsideErr = rep, linked, bds, brows, berr
+		m.snap.linkedSince = m.sinceLabel()
+		m.snap.linkedAgent = m.filterAgent()
 		m.snap.usageBy = m.usageBy()
 		m.snap.usageAgent = m.filterAgent()
 		m.snap.usageSince = m.sinceLabel()
@@ -5067,7 +5257,9 @@ func cmdTUI(a *Args) error {
 		for _, ev := range tuiDecodeKeys(a.Keys) {
 			req, _, _ := m.handleKey(ev)
 			if req {
-				needRequery = true
+				if handled, _ := m.tryInstantUsageRequery(now); !handled {
+					needRequery = true
+				}
 			}
 		}
 		if needRequery {
@@ -5181,15 +5373,16 @@ func cmdTUI(a *Args) error {
 	jobSeriesCh := make(chan jobSeriesMsg, 2)
 	sessionSeriesCh := make(chan sessionSeriesMsg, 2)
 
-	// Load fast local caches synchronously (0ms network) while marking status &
-	// usage as loading until their async workers complete — never showing fake
-	// empty states during startup.
+	// Load fast local caches synchronously (<5ms, 0ms network) so Overview and
+	// 2:Usage render immediately on frame 0 when cached rollups exist, while
+	// still showing honest loading placeholders if no cache exists yet.
 	m.snap.quotas, m.snap.quotaAt = tuiFetchCachedQuotas(cfg, now)
 	m.snap.providerStatus = LoadProviderStatusCache("")
 	m.snap.orgCredits = CachedOrgCreditsSummary("")
 	if len(m.snap.quotas) > 0 {
 		m.snap.loadedQuotas = true
 	}
+	hasCachedUsage := m.loadInitialRollupCaches(now)
 
 	var usageReqSeq uint64
 	var usageCancel context.CancelFunc
@@ -5223,9 +5416,12 @@ func cmdTUI(a *Args) error {
 				tuiSendOrCancel(tuiCtx, usageCh, tuiUsageMsg{seq: seq, canceled: true})
 				return
 			}
+			localRL := tr.Rollup(LocalHostLabel(), t)
+			localLive := tr.LiveSessions(t, "")
 			allAnal, provAnal := tuiBuildAllAndProviderAnalytics(tr, fa, curQuotas, t)
 			recJobs := LoadRecentJobsForTUI(since, 50, m.bedsideDir, t)
 			var fSnap *FleetSnapshot
+			var peerRLs map[string]UsageRollup
 			if useFleet && m.fleetCache != nil {
 				fs := m.fleetCache.Get(ctx, cfg, FleetOptions{
 					ExplicitHosts: hostsSpec,
@@ -5239,12 +5435,14 @@ func cmdTUI(a *Args) error {
 					return
 				}
 				fSnap = &fs
+				peerRLs = m.fleetCache.Rollups()
 				rep, allAnal = tuiApplyFleetSnapshot(rep, allAnal, fs, t)
 			}
 			tuiSendOrCancel(tuiCtx, usageCh, tuiUsageMsg{
 				seq: seq, rep: rep, by: by, agent: fa, sinceLbl: sinceLbl, fleet: useFleet,
 				linked: linked, bds: bds, brows: brows, berr: berr,
 				allAnal: allAnal, provAnal: provAnal, fleetSnap: fSnap, recentJobs: recJobs,
+				localRollup: &localRL, localLive: localLive, peerRollups: peerRLs,
 				scanned: needScan, now: t,
 			})
 		}()
@@ -5342,7 +5540,7 @@ func cmdTUI(a *Args) error {
 	}
 
 	startStatusRefresh()
-	startUsageRefresh(true, true)
+	startUsageRefresh(true, !hasCachedUsage)
 	startStorageScan()
 	// Auto-refresh live quotas, provider status, and org credits independently
 	// according to their own TTLs (never stalling frame 0).
@@ -5386,16 +5584,28 @@ func cmdTUI(a *Args) error {
 			}
 			isMotion := ev.kind == keyMouse && ev.mouseBtn&32 != 0
 			prevTrendDay := m.trendDayIdx
+			prevTrendCol := m.trendHoverCol
 			prevScrubCol := m.sessionViewState.ScrubCol
 			requery, refresh, forceQ := m.handleKey(ev)
 			if m.quit {
 				break
 			}
-			if isMotion && m.trendDayIdx == prevTrendDay && m.sessionViewState.ScrubCol == prevScrubCol {
+			if isMotion && m.trendDayIdx == prevTrendDay && m.trendHoverCol == prevTrendCol && m.sessionViewState.ScrubCol == prevScrubCol {
 				continue
 			}
 			if requery {
-				startUsageRefresh(false, true)
+				handled, needBg := m.tryInstantUsageRequery(time.Now().Unix())
+				if !handled {
+					startUsageRefresh(false, true)
+				} else if needBg && !m.refreshingUsage {
+					startUsageRefresh(false, false)
+				}
+			} else if m.tab == tuiTabSessions && m.snap.loadedUsage &&
+				(m.snap.linkedSince != m.sinceLabel() || m.snap.linkedAgent != m.filterAgent()) &&
+				!m.refreshingUsage {
+				// Window or agent filter changed via instant rollup while on another
+				// tab; refresh linked sessions immediately upon entering 3:Sessions.
+				startUsageRefresh(false, false)
 			}
 			if refresh {
 				if m.fleetCache != nil {
@@ -5465,6 +5675,10 @@ func cmdTUI(a *Args) error {
 			}
 		case msg := <-usageCh:
 			if m.applyUsageMsg(msg, usageReqSeq, &lastScanAt) {
+				if m.usageNeedsResync {
+					m.usageNeedsResync = false
+					startUsageRefresh(false, true)
+				}
 				draw()
 			}
 		case msg := <-quotaCh:
