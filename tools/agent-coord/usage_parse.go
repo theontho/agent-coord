@@ -101,22 +101,23 @@ type LocalLimit struct {
 // ParseCtx is the per-log-file state persisted alongside its byte offset so
 // incremental scans resume mid-file cleanly.
 type ParseCtx struct {
-	Session       string     `json:"session,omitempty"`
-	Cwd           string     `json:"cwd,omitempty"`
-	Branch        string     `json:"branch,omitempty"`
-	Model         string     `json:"model,omitempty"`
-	Title         string     `json:"title,omitempty"`
-	Sub           bool       `json:"sub,omitempty"`
-	ParentSession string     `json:"parent_session,omitempty"`
-	ChildSessions []string   `json:"child_sessions,omitempty"`
-	LastIDs       []string   `json:"last_ids,omitempty"`
-	Tot           [5]int64   `json:"tot,omitempty"` // Codex cumulative [in, cache_r, out, reason, cache_w]
-	Seq           int64      `json:"seq,omitempty"` // Copilot sequence, Agy step_index, Grok turnNumber
-	Sum           TokenUsage `json:"sum,omitempty"`
-	FirstTS       int64      `json:"first_ts,omitempty"`
-	LastTS        int64      `json:"last_ts,omitempty"`
-	TurnOpen      bool       `json:"turn_open,omitempty"`
-	BG            int        `json:"bg,omitempty"`
+	Session       string           `json:"session,omitempty"`
+	Cwd           string           `json:"cwd,omitempty"`
+	Branch        string           `json:"branch,omitempty"`
+	Model         string           `json:"model,omitempty"`
+	Title         string           `json:"title,omitempty"`
+	Sub           bool             `json:"sub,omitempty"`
+	ParentSession string           `json:"parent_session,omitempty"`
+	ChildSessions []string         `json:"child_sessions,omitempty"`
+	LastIDs       []string         `json:"last_ids,omitempty"`
+	Tot           [5]int64         `json:"tot,omitempty"`     // Codex cumulative [in, cache_r, out, reason, cache_w]
+	Seq           int64            `json:"seq,omitempty"`     // Copilot root sequence, Agy step_index, Grok turnNumber
+	SubSeq        map[string]int64 `json:"sub_seq,omitempty"` // Copilot per-sourceSessionId sequence (subagents have independent sequences)
+	Sum           TokenUsage       `json:"sum,omitempty"`
+	FirstTS       int64            `json:"first_ts,omitempty"`
+	LastTS        int64            `json:"last_ts,omitempty"`
+	TurnOpen      bool             `json:"turn_open,omitempty"`
+	BG            int              `json:"bg,omitempty"`
 }
 
 // ParseOut collects events and local limits parsed from a batch of lines.
@@ -869,10 +870,21 @@ func parseCopilotLine(line []byte, ctx *ParseCtx, prices *PriceTable, out *Parse
 		}
 		if seq, ok := floatAt(uObj, "accounting", "sequence"); ok {
 			s := int64(seq)
-			if s <= ctx.Seq {
-				return
+			srcSess := strAt(uObj, "accounting", "sourceSessionId")
+			if srcSess != "" && srcSess != ctx.Session {
+				if ctx.SubSeq == nil {
+					ctx.SubSeq = map[string]int64{}
+				}
+				if s <= ctx.SubSeq[srcSess] {
+					return
+				}
+				ctx.SubSeq[srcSess] = s
+			} else {
+				if s <= ctx.Seq {
+					return
+				}
+				ctx.Seq = s
 			}
-			ctx.Seq = s
 		}
 		rawIn := intAt(uObj, "inputTokens")
 		cacheR := intAt(uObj, "cacheReadTokens")

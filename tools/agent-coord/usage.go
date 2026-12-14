@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	usageStateVersion = 2
+	usageStateVersion = 3
 	usageBucketSec    = 900 // 15-minute UTC buckets
 	usageRetentionDay = 365
 	usageScanInterval = 30.0 // background service scan interval (seconds)
@@ -394,6 +394,12 @@ func cloneParseCtx(src ParseCtx) ParseCtx {
 	}
 	if len(src.ChildSessions) > 0 {
 		cp.ChildSessions = append([]string(nil), src.ChildSessions...)
+	}
+	if len(src.SubSeq) > 0 {
+		cp.SubSeq = make(map[string]int64, len(src.SubSeq))
+		for k, v := range src.SubSeq {
+			cp.SubSeq[k] = v
+		}
 	}
 	return cp
 }

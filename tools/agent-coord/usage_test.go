@@ -450,3 +450,37 @@ func TestAgyLegacyModelSelectionAndNewPricing(t *testing.T) {
 		t.Fatalf("expected priced gemini-3.8-flash-medium event, got %+v", out.Events)
 	}
 }
+
+func TestCopilotSubagentSequenceNotDropped(t *testing.T) {
+	pt := defaultPriceTable()
+	ctx := ParseCtx{Session: "root-sess"}
+	var out ParseOut
+
+	lines := []string{
+		// Root session hits sequence 10 (5.00 AIC = $0.05).
+		`{"type":"session.usage_record","timestamp":"2026-12-13T10:00:00Z","data":{"usage":{"model":"claude-opus-5.5","inputTokens":1000,"outputTokens":100,"accounting":{"sourceSessionId":"root-sess","sequence":10},"copilotUsage":{"totalNanoAiu":5000000000}}}}`,
+		// Subagent A starts at sequence 1 and 2 (must NOT be dropped because root is at 10).
+		`{"type":"session.usage_record","timestamp":"2026-12-13T10:00:05Z","data":{"usage":{"model":"claude-opus-5.5","inputTokens":2000,"outputTokens":200,"accounting":{"sourceSessionId":"sub-a","sequence":1},"copilotUsage":{"totalNanoAiu":4000000000}}}}`,
+		`{"type":"session.usage_record","timestamp":"2026-12-13T10:00:06Z","data":{"usage":{"model":"claude-opus-5.5","inputTokens":2000,"outputTokens":200,"accounting":{"sourceSessionId":"sub-a","sequence":2},"copilotUsage":{"totalNanoAiu":3000000000}}}}`,
+		// Replay of subagent A sequence 2 must be deduped.
+		`{"type":"session.usage_record","timestamp":"2026-12-13T10:00:06Z","data":{"usage":{"model":"claude-opus-5.5","inputTokens":2000,"outputTokens":200,"accounting":{"sourceSessionId":"sub-a","sequence":2},"copilotUsage":{"totalNanoAiu":3000000000}}}}`,
+		// Subagent B starts at sequence 1 independently.
+		`{"type":"session.usage_record","timestamp":"2026-12-13T10:00:10Z","data":{"usage":{"model":"gpt-6.2-sol","inputTokens":1500,"outputTokens":150,"accounting":{"sourceSessionId":"sub-b","sequence":1},"copilotUsage":{"totalNanoAiu":2000000000}}}}`,
+	}
+	for _, l := range lines {
+		parseCopilotLine([]byte(l), &ctx, pt, &out)
+	}
+	if len(out.Events) != 4 {
+		t.Fatalf("expected 4 unique copilot events (root + sub-a*2 + sub-b), got %d", len(out.Events))
+	}
+	var sumUSD float64
+	for _, ev := range out.Events {
+		if ev.Usage.Cost != nil {
+			sumUSD += *ev.Usage.Cost
+		}
+	}
+	// (5 + 4 + 3 + 2) AIC * $0.01 = $0.14.
+	if math.Abs(sumUSD-0.14) > 1e-6 {
+		t.Fatalf("sumUSD = %.6f, want 0.140000", sumUSD)
+	}
+}

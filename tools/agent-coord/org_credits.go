@@ -2282,7 +2282,7 @@ func FormatOrgCreditsTable(rep OrgCreditReport, now int64) string {
 		now = int64(nowFn())
 	}
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "%-14s %-8s %-18s %16s %20s %16s %-18s %-11s %s\n",
+	fmt.Fprintf(&sb, "%-14s %-8s %-18s %16s %26s %16s %-18s %-11s %s\n",
 		"ACCOUNT", "PROVIDER", "ORG / PLAN", "GRANT / LIMIT", "USED", "REMAINING", "EXPIRES", "STATUS", "SOURCE")
 	for _, a := range rep.Accounts {
 		orgPlan := firstNonEmpty(a.Org, a.Plan)
@@ -2296,12 +2296,12 @@ func FormatOrgCreditsTable(rep OrgCreditReport, now int64) string {
 		if expTS == 0 {
 			expTS = a.PlanExpiresAt
 		}
-		fmt.Fprintf(&sb, "%-14s %-8s %-18s %16s %20s %16s %-18s %-11s %s\n",
+		fmt.Fprintf(&sb, "%-14s %-8s %-18s %16s %26s %16s %-18s %-11s %s\n",
 			truncateRunes(a.Name, 14),
 			truncateRunes(a.Provider, 8),
 			truncateRunes(orgPlan, 18),
 			truncateRunes(formatOrgLimitCell(a), 16),
-			truncateRunes(formatOrgUsedCell(a), 20),
+			truncateRunes(formatOrgUsedCell(a), 26),
 			truncateRunes(formatOrgRemCell(a), 16),
 			truncateRunes(formatOrgDateOrCountdown(expTS, now), 18),
 			a.Status,
