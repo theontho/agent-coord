@@ -2216,8 +2216,11 @@ func (c *FleetCache) tryResliceFromRollupsLocked(hostsKey string, opts FleetOpti
 	if rTTL <= 0 {
 		rTTL = DefaultFleetRollupTTL
 	}
+	// Keep baseSnaps metadata (host status, live sessions, quotas) fresh within
+	// c.ttl so periodic refreshes never reuse stale activity past snapshot TTL.
+	// Per-host remote rollups remain cached in c.rollups for c.rollupTTL (5m).
 	base, ok := c.baseSnaps[hostsKey]
-	if !ok || now.Sub(base.fetchedAt) >= rTTL {
+	if !ok || now.Sub(base.fetchedAt) >= c.ttl {
 		return FleetSnapshot{}, false
 	}
 	// If base was captured with an AgentFilter and lacks unfiltered allLive,
@@ -2227,6 +2230,10 @@ func (c *FleetCache) tryResliceFromRollupsLocked(hostsKey string, opts FleetOpti
 	if baseAgent != "" && len(base.snap.allLive) == 0 && reqAgent != baseAgent {
 		return FleetSnapshot{}, false
 	}
+	nowUnix := opts.Now
+	if nowUnix <= 0 {
+		nowUnix = now.Unix()
+	}
 	onlineCount := 0
 	hostRollups := make(map[string]UsageRollup, len(base.snap.Hosts))
 	for _, h := range base.snap.Hosts {
@@ -2234,6 +2241,10 @@ func (c *FleetCache) tryResliceFromRollupsLocked(hostsKey string, opts FleetOpti
 			continue
 		}
 		onlineCount++
+		if h.Local && opts.LocalTracker != nil {
+			hostRollups[h.Host] = opts.LocalTracker.Rollup(h.Host, nowUnix)
+			continue
+		}
 		entry, found := c.lookupRollupEntryLocked(h.Host)
 		if !found || entry.stale || now.Sub(entry.fetchedAt) >= rTTL {
 			return FleetSnapshot{}, false
@@ -2242,10 +2253,6 @@ func (c *FleetCache) tryResliceFromRollupsLocked(hostsKey string, opts FleetOpti
 	}
 	if onlineCount == 0 {
 		return FleetSnapshot{}, false
-	}
-	nowUnix := opts.Now
-	if nowUnix <= 0 {
-		nowUnix = now.Unix()
 	}
 	return resliceFleetSnapshotFromRollups(base.snap, hostRollups, opts, nowUnix), true
 }

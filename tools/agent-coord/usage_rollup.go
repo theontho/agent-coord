@@ -166,9 +166,13 @@ func BuildUsageRollup(buckets map[string]*UsageBucket, host string, now int64) U
 	}
 }
 
-// QueryRollup computes an exact UsageReport across one or more host rollups
-// for any grouping ("agent", "model", "repo", "day"), optional agentFilter,
-// and window (24h uses exact rolling Last24h; 7d/30d/365d use Daily).
+// QueryRollup computes a UsageReport across one or more host rollups for any
+// grouping ("agent", "model", "repo", "day") and optional agentFilter.
+// For 24h windows (sinceSec == 86400), it uses the exact rolling-24h Last24h
+// slice; for multi-day windows (> 86400s), it aggregates local calendar-day
+// Daily rows covering ceil(sinceSec/86400) calendar days ending today (matching
+// BuildDailySeries/BuildProviderAnalytics). Callers needing sub-24h windows
+// (< 86400s) should query UsageTracker.Query directly.
 func QueryRollup(rollups []UsageRollup, sinceSec float64, by, agentFilter string, now int64) UsageReport {
 	if now <= 0 {
 		now = time.Now().Unix()

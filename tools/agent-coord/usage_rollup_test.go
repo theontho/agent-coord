@@ -1011,6 +1011,121 @@ func TestTUITrendSmoothPerColumnMouseHover(t *testing.T) {
 	}
 }
 
+func TestRollupFleetAndTUICopilotEdgeCases(t *testing.T) {
+	now := time.Date(2026, 6, 15, 14, 0, 0, 0, time.Local).Unix()
+	today := time.Unix(now, 0).Local().Format("2006-01-02")
+
+	// 1. tuiApplyFleetSnapshot with mixed modern local + online legacy peer
+	//    must NOT drop legacy peer from 30d daily analytics.
+	localRL := UsageRollup{
+		Version: usageRollupVersion, GeneratedAt: now, Host: "macbook",
+		Daily: []UsageRollupRow{{Day: today, Kind: "claude", Model: "claude-opus-4-6", Repo: "r1", Input: 1000, Turns: 1, Cost: 0.1, HasCost: true}},
+	}
+	fsMixed := FleetSnapshot{
+		Hosts: []FleetHostSummary{
+			{Host: "macbook", Local: true, Online: true},
+			{Host: "legacy-box", Local: false, Online: true},
+		},
+		Usage: UsageReport{
+			Rows:   []UsageRow{{Key: "claude", Input: 5000, Total: 5000, Turns: 5}},
+			Totals: UsageRow{Key: "total", Input: 5000, Total: 5000, Turns: 5},
+		},
+		Daily:   []UsageRow{{Key: today, Input: 5000, Total: 5000, Turns: 5}},
+		Rollups: map[string]UsageRollup{"macbook": localRL}, // legacy-box missing!
+	}
+	_, anal := tuiApplyFleetSnapshot(UsageReport{}, ProviderAnalyticsSummary{}, fsMixed, now)
+	if anal.Window30dTokens != 5000 {
+		t.Fatalf("mixed modern+legacy 30d tokens = %d, want 5000 (legacy peer must not be dropped)", anal.Window30dTokens)
+	}
+
+	// 2. applyUsageMsg with mid-flight nav change + online legacy peer sets usageNeedsResync.
+	m := newTuiModel(&Args{Tab: "usage", Hosts: "local,legacy-box"}, &ElasticConfig{})
+	m.groupIdx = 1 // user navigated to "model" while "agent" sync was in flight
+	var lastScan int64
+	m.applyUsageMsg(tuiUsageMsg{
+		seq: 1, by: "agent", agent: "", sinceLbl: "7d", fleet: true,
+		localRollup: &localRL,
+		fleetSnap:   &fsMixed,
+		scanned:     true, now: now,
+	}, 1, &lastScan)
+	if !m.usageNeedsResync {
+		t.Fatal("expected usageNeedsResync=true when mid-flight nav encounters online legacy peer")
+	}
+
+	// 3. Switching fleet -> local-only ('f') rebuilds Live from localLive (never leaking remote live sessions).
+	m2 := newTuiModel(&Args{Tab: "usage", Hosts: "local,peer-a"}, &ElasticConfig{})
+	m2.localRollup = &localRL
+	m2.localLive = []LiveAgentSession{
+		{Kind: "claude", Session: "local-1", State: "working", LastTS: now},
+		{Kind: "codex", Session: "local-2", State: "idle", LastTS: now},
+	}
+	m2.snap.fleet = &FleetSnapshot{
+		Live: []FleetLiveSession{
+			{LiveAgentSession: LiveAgentSession{Kind: "claude", Session: "local-1", State: "working", LastTS: now}, Host: "macbook"},
+			{LiveAgentSession: LiveAgentSession{Kind: "claude", Session: "remote-1", State: "working", LastTS: now}, Host: "peer-a"},
+		},
+		allLive: []FleetLiveSession{
+			{LiveAgentSession: LiveAgentSession{Kind: "claude", Session: "local-1", State: "working", LastTS: now}, Host: "macbook"},
+			{LiveAgentSession: LiveAgentSession{Kind: "claude", Session: "remote-1", State: "working", LastTS: now}, Host: "peer-a"},
+		},
+	}
+	m2.fleetEnabled = false
+	if !m2.recomputeUsageFromRollups(now) {
+		t.Fatal("expected local recompute to succeed")
+	}
+	if len(m2.snap.usage.Live) != 2 {
+		t.Fatalf("local-only Live count = %d, want 2: %+v", len(m2.snap.usage.Live), m2.snap.usage.Live)
+	}
+	for _, ls := range m2.snap.usage.Live {
+		if ls.Session == "remote-1" {
+			t.Fatal("remote live session leaked into local-only view after toggling fleet off")
+		}
+	}
+	// Narrow agent filter to codex, then widen back to all -> must restore both local sessions.
+	m2.setFilterAgent("codex")
+	m2.recomputeUsageFromRollups(now)
+	if len(m2.snap.usage.Live) != 1 || m2.snap.usage.Live[0].Session != "local-2" {
+		t.Fatalf("codex-filtered local Live = %+v, want [local-2]", m2.snap.usage.Live)
+	}
+	m2.setFilterAgent("")
+	m2.recomputeUsageFromRollups(now)
+	if len(m2.snap.usage.Live) != 2 {
+		t.Fatalf("widened local Live count = %d, want 2", len(m2.snap.usage.Live))
+	}
+
+	// 4. FleetCache.Get refreshes metadata once snapshot TTL expires (does not reuse stale baseSnaps for 5m).
+	savedSSH := fleetSSHRunFn
+	t.Cleanup(func() { fleetSSHRunFn = savedSSH })
+	var calls atomic.Int32
+	fleetSSHRunFn = func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+		calls.Add(1)
+		return json.Marshal(map[string]any{
+			"status": nil,
+			"rollup": UsageRollup{Version: usageRollupVersion, GeneratedAt: now, Host: "peer-ttl", Daily: localRL.Daily, Last24h: localRL.Daily},
+			"usage":  UsageReport{},
+		})
+	}
+	fc := NewFleetCache(30 * time.Second)
+	cur := time.Unix(now, 0)
+	fc.now = func() time.Time { return cur }
+	_ = fc.Get(context.Background(), nil, FleetOptions{ExplicitHosts: "peer-ttl", SinceSec: 7 * 86400, By: "agent", Now: now})
+	if calls.Load() != 1 {
+		t.Fatalf("initial calls = %d, want 1", calls.Load())
+	}
+	// Within 30s TTL: reslice to "model" -> 0 SSH calls.
+	cur = cur.Add(10 * time.Second)
+	_ = fc.Get(context.Background(), nil, FleetOptions{ExplicitHosts: "peer-ttl", SinceSec: 7 * 86400, By: "model", Now: now})
+	if calls.Load() != 1 {
+		t.Fatalf("within TTL reslice calls = %d, want 1", calls.Load())
+	}
+	// Past 30s TTL: dynamic metadata refreshes via SSH!
+	cur = cur.Add(35 * time.Second)
+	_ = fc.Get(context.Background(), nil, FleetOptions{ExplicitHosts: "peer-ttl", SinceSec: 7 * 86400, By: "repo", Now: now})
+	if calls.Load() != 2 {
+		t.Fatalf("past TTL calls = %d, want 2 (stale metadata must not be reused for 5m)", calls.Load())
+	}
+}
+
 func makeBenchFleetRollups(hosts, days int, now int64) []UsageRollup {
 	nowLocal := time.Unix(now, 0).Local()
 	today := time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day(), 0, 0, 0, 0, nowLocal.Location())
