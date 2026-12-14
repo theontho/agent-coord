@@ -583,3 +583,78 @@ func TestTuiLayout_AllViewportsGeometryAndBorders(t *testing.T) {
 		}
 	}
 }
+
+func TestTuiLayout_VerifierRegressions(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC).Unix()
+
+	// 1. G/End before first frame renders (e.g. --tab quotas --keys 'G' --dump 36x20)
+	// MUST scroll to bottom and reveal Org Credits / openai.
+	m := richLayoutTestModel(now)
+	m.tab = tuiTabQuotas
+	m.handleKey(tuiKeyEvent{kind: keyChar, ch: 'G'})
+	qBot := stripANSI(m.renderFrame(36, 20, false))
+	if !strings.Contains(qBot, "Org Credits") || !strings.Contains(qBot, "openai") {
+		t.Fatalf("G before first render failed to scroll to Org Credits:\n%s", qBot)
+	}
+
+	// Switching from a non-overflowing tab to an overflowing tab + pressing J/End
+	// must not clamp against stale viewTotalLines from the prior tab.
+	m.tab = tuiTabUsage
+	m.detailOpen[tuiTabUsage] = false
+	_ = m.renderFrame(160, 48, false) // non-overflowing
+	m.handleKey(tuiKeyEvent{kind: keyChar, ch: '4'})
+	m.handleKey(tuiKeyEvent{kind: keyChar, ch: 'G'})
+	qAfterSwitch := stripANSI(m.renderFrame(36, 20, false))
+	if !strings.Contains(qAfterSwitch, "openai") {
+		t.Fatalf("G right after tab switch clamped against stale layout:\n%s", qAfterSwitch)
+	}
+
+	// 2. Footer preserves scroll cue alongside m.notice, trims cleanly on token
+	// boundaries when rightBadge == "", and advertises b:bedside on Usage.
+	m2 := richLayoutTestModel(now)
+	m2.tab = tuiTabQuotas
+	m2.detailOpen[tuiTabQuotas] = true
+	m2.notice = "group by: model"
+	f44 := stripANSI(m2.renderFrame(44, 24, false))
+	lastLine44 := strings.Split(f44, "\n")[23]
+	if !strings.Contains(lastLine44, "group by") || (!strings.Contains(lastLine44, "↓") && !strings.Contains(lastLine44, "↕")) {
+		t.Fatalf("footer with notice dropped scroll cue: %q", lastLine44)
+	}
+
+	m2.tab = tuiTabUsage
+	m2.notice = ""
+	m2.detailOpen[tuiTabUsage] = false
+	m2.fleetPeers = []string{"local", "lin-big-omarchy"}
+	m2.fleetEnabled = true
+	u90 := stripANSI(m2.renderFrame(90, 26, false))
+	u90Footer := strings.TrimRight(strings.Split(u90, "\n")[25], " ")
+	if strings.HasSuffix(u90Footer, "  p") || strings.HasSuffix(u90Footer, " p") {
+		t.Fatalf("Usage 90x26 footer clipped mid-token: %q", u90Footer)
+	}
+	u140 := stripANSI(m2.renderFrame(140, 28, false))
+	if !strings.Contains(u140, "b:bedside") {
+		t.Fatalf("Usage 140x28 footer missing b:bedside:\n%s", u140)
+	}
+
+	// 3. 2:Usage with 8 model rows + Usage Details open at 44x24 keeps the full
+	// Usage Details box (including Cost dollar figure & bottom border) unclipped.
+	m3 := richLayoutTestModel(now)
+	m3.tab = tuiTabUsage
+	m3.groupIdx = 1 // model
+	cModel := 3212.84
+	m3.snap.usage.Rows = make([]UsageRow, 8)
+	for i := range m3.snap.usage.Rows {
+		c := cModel / float64(i+1)
+		m3.snap.usage.Rows[i] = UsageRow{
+			Key: fmt.Sprintf("claude-model-%d", i+1), Input: 91100, Output: 32500000,
+			CacheRead: 7960000000, CacheWrite: 184400000, Total: 8180000000, Turns: 43058, Cost: &c,
+		}
+	}
+	m3.detailOpen[tuiTabUsage] = true
+	u44 := stripANSI(m3.renderFrame(44, 24, false))
+	for _, want := range []string{"Usage by MODEL", "30-Day Trend", "Usage Details", "CacheW: 184.4M", "$3212.84"} {
+		if !strings.Contains(u44, want) {
+			t.Fatalf("Usage 44x24 with 8 models + details clipped %q:\n%s", want, u44)
+		}
+	}
+}

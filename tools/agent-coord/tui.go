@@ -564,6 +564,7 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 		case keyEsc:
 			m.showHelp = false
 			m.helpScroll = 0
+			m.invalidateViewportBounds()
 		case keyUp:
 			m.scrollHelp(-1)
 		case keyDown:
@@ -588,12 +589,14 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 			case 0, 2:
 				m.showHelp = false
 				m.helpScroll = 0
+				m.invalidateViewportBounds()
 			}
 		case keyChar:
 			switch ev.ch {
 			case '?', 'q', 'Q':
 				m.showHelp = false
 				m.helpScroll = 0
+				m.invalidateViewportBounds()
 			case 'j':
 				m.scrollHelp(1)
 			case 'k':
@@ -667,8 +670,7 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 			return m.handleKey(tuiKeyEvent{kind: keyEsc})
 		case 0: // left click
 			if tab, ok := m.layout.hitTab(ev.mouseCol, ev.mouseRow); ok {
-				m.tab = tab
-				m.notice = ""
+				m.switchTab(tab)
 				return false, false, false
 			}
 			if m.tab == tuiTabUsage && !m.usagePending {
@@ -694,66 +696,59 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 			if reg, ok := m.layout.hitRegion(ev.mouseCol, ev.mouseRow); ok {
 				switch reg.Kind {
 				case "overview_quotas":
-					m.tab = tuiTabQuotas
-					m.notice = ""
+					m.switchTab(tuiTabQuotas)
 				case "overview_usage":
-					m.tab = tuiTabUsage
-					m.notice = ""
+					m.switchTab(tuiTabUsage)
 				case "overview_active":
-					m.tab = tuiTabSessions
-					m.notice = ""
+					m.switchTab(tuiTabSessions)
 				case "overview_host":
-					m.tab = tuiTabLeases
-					m.notice = ""
+					m.switchTab(tuiTabLeases)
 				case "detail":
 					if ev.mouseRow == reg.TopRow && m.detailOpen[m.tab] {
 						m.detailOpen[m.tab] = false
 						m.notice = ""
+						m.invalidateViewportBounds()
 					}
 				}
 			}
 		}
 		return false, false, false
 	case keyTab, keyRight:
-		m.tab = (m.tab + 1) % tuiTabCount
-		m.notice = ""
+		m.switchTab((m.tab + 1) % tuiTabCount)
 	case keyBacktab, keyLeft:
-		m.tab = (m.tab + tuiTabCount - 1) % tuiTabCount
-		m.notice = ""
+		m.switchTab((m.tab + tuiTabCount - 1) % tuiTabCount)
 	case keyUp:
 		m.moveCursor(-1)
 	case keyDown:
 		m.moveCursor(1)
 	case keyPgUp:
-		if m.tab == tuiTabOverview || m.layout.viewTotalLines > m.layout.viewBodyH {
-			m.scrollViewport(-max(4, m.layout.viewBodyH-2))
+		if m.tab == tuiTabOverview || (m.layout.viewBodyH > 0 && m.layout.viewTotalLines > m.layout.viewBodyH) {
+			step := max(6, m.layout.viewBodyH-2)
+			m.scrollViewport(-step)
 		} else {
 			m.moveCursor(-10)
 		}
 	case keyPgDn:
-		if m.tab == tuiTabOverview || m.layout.viewTotalLines > m.layout.viewBodyH {
-			m.scrollViewport(max(4, m.layout.viewBodyH-2))
+		if m.tab == tuiTabOverview || (m.layout.viewBodyH > 0 && m.layout.viewTotalLines > m.layout.viewBodyH) {
+			step := max(6, m.layout.viewBodyH-2)
+			m.scrollViewport(step)
 		} else {
 			m.moveCursor(10)
 		}
 	case keyCtrlU:
-		m.scrollViewport(-max(4, m.layout.viewBodyH/2))
+		m.scrollViewport(-max(6, m.layout.viewBodyH/2))
 	case keyCtrlD:
-		m.scrollViewport(max(4, m.layout.viewBodyH/2))
+		m.scrollViewport(max(6, m.layout.viewBodyH/2))
 	case keyHome:
 		m.cursor[m.tab] = 0
 		m.scroll[m.tab] = 0
 		m.viewScroll[m.tab] = 0
 		m.autoReveal = false
 	case keyEnd:
-		if m.tab == tuiTabOverview {
-			m.scrollViewport(100000)
-		} else {
+		if m.tab != tuiTabOverview {
 			m.moveCursor(100000)
-			if m.layout.viewTotalLines > m.layout.viewBodyH {
-				m.scrollViewport(100000)
-			}
 		}
+		m.scrollViewport(100000)
 	case keyEnter:
 		return m.activateSelected()
 	case keyEsc:
@@ -766,6 +761,7 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 		if m.detailOpen[m.tab] {
 			m.detailOpen[m.tab] = false
 			m.notice = ""
+			m.invalidateViewportBounds()
 			return false, false, false
 		}
 		if m.tab == tuiTabUsage && m.drillFromAgent {
@@ -775,6 +771,7 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 			m.cursor[tuiTabUsage] = 0
 			m.scroll[tuiTabUsage] = 0
 			m.viewScroll[tuiTabUsage] = 0
+			m.invalidateViewportBounds()
 			m.notice = "back to all agents"
 			return true, false, false
 		}
@@ -785,20 +782,21 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 		case '?':
 			m.showHelp = true
 			m.helpScroll = 0
+			m.invalidateViewportBounds()
 		case '1':
-			m.tab = tuiTabOverview
+			m.switchTab(tuiTabOverview)
 		case '2':
-			m.tab = tuiTabUsage
+			m.switchTab(tuiTabUsage)
 		case '3':
-			m.tab = tuiTabSessions
+			m.switchTab(tuiTabSessions)
 		case '4':
-			m.tab = tuiTabQuotas
+			m.switchTab(tuiTabQuotas)
 		case '5':
-			m.tab = tuiTabLeases
+			m.switchTab(tuiTabLeases)
 		case 'h':
-			m.tab = (m.tab + tuiTabCount - 1) % tuiTabCount
+			m.switchTab((m.tab + tuiTabCount - 1) % tuiTabCount)
 		case 'l':
-			m.tab = (m.tab + 1) % tuiTabCount
+			m.switchTab((m.tab + 1) % tuiTabCount)
 		case 'j':
 			m.moveCursor(1)
 		case 'k':
@@ -813,17 +811,14 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 			m.viewScroll[m.tab] = 0
 			m.autoReveal = false
 		case 'G':
-			if m.tab == tuiTabOverview {
-				m.scrollViewport(100000)
-			} else {
+			if m.tab != tuiTabOverview {
 				m.moveCursor(100000)
-				if m.layout.viewTotalLines > m.layout.viewBodyH {
-					m.scrollViewport(100000)
-				}
 			}
+			m.scrollViewport(100000)
 		case 'i':
 			if m.rowCount(m.tab) > 0 {
 				m.detailOpen[m.tab] = !m.detailOpen[m.tab]
+				m.invalidateViewportBounds()
 				if m.detailOpen[m.tab] {
 					m.autoReveal = true
 				}
@@ -834,6 +829,7 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 			m.winIdx = (m.winIdx + 1) % len(tuiWindows)
 			m.cursor[tuiTabUsage] = 0
 			m.cursor[tuiTabSessions] = 0
+			m.invalidateViewportBounds()
 			m.notice = "window: " + m.sinceLabel()
 			return true, false, false
 		case 'v':
@@ -843,6 +839,7 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 			m.cursor[tuiTabUsage] = 0
 			m.scroll[tuiTabUsage] = 0
 			m.viewScroll[tuiTabUsage] = 0
+			m.invalidateViewportBounds()
 			m.notice = "group by: " + m.usageBy()
 			return true, false, false
 		case 'a':
@@ -850,6 +847,7 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 			m.agentIdx = (m.agentIdx + 1) % (len(AgentKinds) + 1)
 			m.cursor[tuiTabUsage] = 0
 			m.cursor[tuiTabSessions] = 0
+			m.invalidateViewportBounds()
 			lbl := m.filterAgent()
 			if lbl == "" {
 				lbl = "all"
@@ -858,6 +856,7 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 			return true, false, false
 		case 'b':
 			m.showBedside = !m.showBedside
+			m.invalidateViewportBounds()
 			if m.showBedside {
 				m.notice = "bedside comparison: on"
 				return true, false, false
@@ -928,6 +927,7 @@ func (m *tuiModel) activateSelected() (requery bool, refresh bool, forceQuota bo
 		}
 		if m.rowCount(tuiTabUsage) > 0 {
 			m.detailOpen[tuiTabUsage] = !m.detailOpen[tuiTabUsage]
+			m.invalidateViewportBounds()
 			if m.detailOpen[tuiTabUsage] {
 				m.autoReveal = true
 			}
@@ -935,6 +935,7 @@ func (m *tuiModel) activateSelected() (requery bool, refresh bool, forceQuota bo
 	case tuiTabSessions:
 		if len(m.snap.linked.Sessions) > 0 {
 			m.detailOpen[tuiTabSessions] = !m.detailOpen[tuiTabSessions]
+			m.invalidateViewportBounds()
 			if m.detailOpen[tuiTabSessions] {
 				m.autoReveal = true
 			}
@@ -942,6 +943,7 @@ func (m *tuiModel) activateSelected() (requery bool, refresh bool, forceQuota bo
 	case tuiTabQuotas:
 		if tuiCountQuotaRows(m.snap.quotas) > 0 {
 			m.detailOpen[tuiTabQuotas] = !m.detailOpen[tuiTabQuotas]
+			m.invalidateViewportBounds()
 			if m.detailOpen[tuiTabQuotas] {
 				m.autoReveal = true
 			}
@@ -955,6 +957,7 @@ func (m *tuiModel) activateSelected() (requery bool, refresh bool, forceQuota bo
 			m.notice = ""
 		} else if m.rowCount(tuiTabLeases) > 0 {
 			m.detailOpen[tuiTabLeases] = !m.detailOpen[tuiTabLeases]
+			m.invalidateViewportBounds()
 			if m.detailOpen[tuiTabLeases] {
 				m.autoReveal = true
 			}
@@ -1027,6 +1030,19 @@ func (m *tuiModel) moveCursor(delta int) {
 	}
 	m.cursor[m.tab] = c
 	m.autoReveal = true
+}
+
+func (m *tuiModel) invalidateViewportBounds() {
+	m.layout.viewBodyH = 0
+	m.layout.viewTotalLines = 0
+}
+
+func (m *tuiModel) switchTab(tab tuiTab) {
+	if m.tab != tab {
+		m.tab = tab
+		m.invalidateViewportBounds()
+	}
+	m.notice = ""
 }
 
 func (m *tuiModel) scrollViewport(delta int) {
@@ -2217,7 +2233,6 @@ func (m *tuiModel) renderFooter(width int, pal tuiPalette) string {
 		if width < 64 {
 			keys = "j/k scroll  ?/Esc close  q quit"
 		}
-		left := pal.dim + keys + pal.reset
 		if scrollCue != "" {
 			cueW := tuiVisibleWidth(scrollCue)
 			if maxLeft := width - cueW - 2; maxLeft >= 8 {
@@ -2228,7 +2243,7 @@ func (m *tuiModel) renderFooter(width int, pal tuiPalette) string {
 				}
 			}
 		}
-		return left
+		return pal.dim + tuiTrimKeyHints(keys, width) + pal.reset
 	}
 	compact := width < 76
 	hasRemote := m.hasRemoteFleet()
@@ -2255,9 +2270,9 @@ func (m *tuiModel) renderFooter(width int, pal tuiPalette) string {
 			keys = "1-5 j/k w" + fShort + pShort + " r R ? q"
 		case tuiTabUsage:
 			if m.usageBy() == "agent" {
-				keys = "↵:drill i:info v w a c" + fShort + pShort + " ? q"
+				keys = "↵:drill i:info v w a b c" + fShort + pShort + " ? q"
 			} else {
-				keys = "↵:info Esc v w a c" + pShort + " ? q"
+				keys = "↵:info Esc v w a b c" + pShort + " ? q"
 			}
 		case tuiTabSessions:
 			keys = "↵:info j/k a w" + pShort + " ? q"
@@ -2275,7 +2290,7 @@ func (m *tuiModel) renderFooter(width int, pal tuiPalette) string {
 			if m.usageBy() == "agent" {
 				act = "Enter:drill-models  i:info"
 			}
-			keys = act + "  v group:" + m.usageBy() + "  a agent  w:" + m.sinceLabel() + "  c:chart  [/]:day" + fleetHint + privHint + "  r refresh  ? help  q quit"
+			keys = act + "  v group:" + m.usageBy() + "  a agent  w:" + m.sinceLabel() + "  c:chart  [/]:day  b:bedside" + fleetHint + privHint + "  r refresh  ? help  q quit"
 		case tuiTabSessions:
 			keys = "Enter:details  j/k select  a agent  w:" + m.sinceLabel() + privHint + "  r refresh  ? help  q quit"
 		case tuiTabQuotas:
@@ -2299,6 +2314,17 @@ func (m *tuiModel) renderFooter(width int, pal tuiPalette) string {
 		if gap >= 2 {
 			return left + strings.Repeat(" ", gap) + rightBadge
 		}
+		// Keep scroll cue visible alongside truncated notice when both are present.
+		if m.notice != "" && scrollCue != "" {
+			cueW := tuiVisibleWidth(scrollCue)
+			if maxNote := width - cueW - 2; maxNote >= 6 {
+				noteClip := pal.yellow + truncateRunes(m.notice, maxNote) + pal.reset
+				gap = width - tuiVisibleWidth(noteClip) - cueW
+				if gap >= 1 {
+					return noteClip + strings.Repeat(" ", gap) + scrollCue
+				}
+			}
+		}
 		// Keep scroll cue visible by trimming left hints cleanly on token boundaries.
 		if m.notice == "" && width-rw-2 >= 8 {
 			lClip := pal.dim + tuiTrimKeyHints(keys, width-rw-2) + pal.reset
@@ -2308,11 +2334,11 @@ func (m *tuiModel) renderFooter(width int, pal tuiPalette) string {
 			}
 		}
 		if m.notice != "" {
-			return pal.yellow + m.notice + pal.reset
+			return pal.yellow + truncateRunes(m.notice, width) + pal.reset
 		}
 		return rightBadge
 	}
-	return left
+	return pal.dim + tuiTrimKeyHints(keys, width) + pal.reset
 }
 
 func (m *tuiModel) renderHelpBlocks(width, height int, pal tuiPalette) []tuiVBlock {
@@ -3113,13 +3139,17 @@ func (m *tuiModel) renderUsageBlocks(width, height int, pal tuiPalette) []tuiVBl
 		}
 	}
 	if showDetail {
-		sibH += 5
+		if compact {
+			sibH += 7
+		} else {
+			sibH += 5
+		}
 	}
 	if showBedside {
 		sibH += 5
 	}
-	maxVisRows := max(5, height-sibH-4)
-	if len(rep.Rows) > 0 && len(rep.Rows) <= max(10, maxVisRows) {
+	maxVisRows := max(4, height-sibH-4)
+	if !showDetail && !showBedside && len(rep.Rows) > 0 && len(rep.Rows) <= max(10, maxVisRows) {
 		maxVisRows = len(rep.Rows)
 	}
 
@@ -3439,11 +3469,11 @@ func (m *tuiModel) renderUsageByPRBlocks(width, height int, pal tuiPalette) []tu
 	boxInner := width - 2
 	compact := width < 96
 	showDetail := m.detailOpen[tuiTabUsage] && len(prs) > 0
-	maxVisRows := max(5, height-5)
+	maxVisRows := max(4, height-5)
 	if showDetail {
-		maxVisRows = max(5, height-10)
+		maxVisRows = max(4, height-10)
 	}
-	if len(prs) > 0 && len(prs) <= max(10, maxVisRows) {
+	if !showDetail && len(prs) > 0 && len(prs) <= max(10, maxVisRows) {
 		maxVisRows = len(prs)
 	}
 
@@ -3537,11 +3567,11 @@ func (m *tuiModel) renderSessionsBlocks(width, height int, pal tuiPalette) []tui
 	medium := width >= 84 && width < 104
 	showDetail := m.detailOpen[tuiTabSessions] && len(sessions) > 0
 
-	maxVisRows := max(5, height-4)
+	maxVisRows := max(4, height-4)
 	if showDetail {
-		maxVisRows = max(5, height-12)
+		maxVisRows = max(4, height-12)
 	}
-	if len(sessions) > 0 && len(sessions) <= max(10, maxVisRows) {
+	if !showDetail && len(sessions) > 0 && len(sessions) <= max(10, maxVisRows) {
 		maxVisRows = len(sessions)
 	}
 
@@ -4262,8 +4292,8 @@ func (m *tuiModel) renderLeasesBlocks(width, height int, pal tuiPalette) []tuiVB
 	if showLocks {
 		sibH += min(6, len(locks)+2)
 	}
-	maxVisRows := max(5, height-sibH-3)
-	if len(all) > 0 && len(all) <= max(10, maxVisRows) {
+	maxVisRows := max(4, height-sibH-3)
+	if !showDetail && !showLocks && len(all) > 0 && len(all) <= max(10, maxVisRows) {
 		maxVisRows = len(all)
 	}
 
