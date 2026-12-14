@@ -67,7 +67,7 @@ func (l *tuiLayout) addRegion(r tuiRegion) {
 		r.EndCol = max(1, l.lastWidth)
 	}
 	l.regions = append(l.regions, r)
-	if r.Kind == "list" && r.ListCount > 0 && l.listCount == 0 {
+	if r.ListCount > 0 && r.ListStartRow > 0 && l.listCount == 0 {
 		l.listTab = r.Tab
 		l.listStartRow = r.ListStartRow
 		l.listStartIdx = r.ListStartIdx
@@ -150,7 +150,7 @@ func (l *tuiLayout) hitTab(col, row int) (tuiTab, bool) {
 
 func (l *tuiLayout) hitListRow(tab tuiTab, row int) (int, bool) {
 	for _, r := range l.regions {
-		if r.Kind == "list" && r.Tab == tab && r.ListCount > 0 && r.ListStartRow > 0 {
+		if r.Tab == tab && r.ListCount > 0 && r.ListStartRow > 0 {
 			if row >= r.ListStartRow && row < r.ListStartRow+r.ListCount {
 				return r.ListStartIdx + (row - r.ListStartRow), true
 			}
@@ -275,7 +275,7 @@ var (
 	reHomePath  = regexp.MustCompile(`(/(?:Users|home)/[^\s,;:'"()]+|[A-Za-z]:\\Users\\[^\s,;:'"()]+)`)
 	rePrivHost  = regexp.MustCompile(`[A-Za-z0-9][A-Za-z0-9._\-]*\.(?:ts\.net|localdomain|local|lan|internal|corp|home\.arpa)\b`)
 	reDollarAmt = regexp.MustCompile(`\$\s?[0-9][0-9,]*(?:\.[0-9]+)?[kKmMbB]?`)
-	reAICAmt    = regexp.MustCompile(`\b[0-9][0-9,]*\s+AIC\b`)
+	reAICAmt    = regexp.MustCompile(`\b[0-9][0-9,]*(?:\.[0-9]+)?\s+AIC\b`)
 )
 
 func (r *tuiPrivacyRedactor) scrubText(s string) string {
@@ -597,7 +597,10 @@ func tuiRedactSnapshot(snap tuiSnapshot, level int, usageBy string) (tuiSnapshot
 			accts := make([]OrgCreditAccount, len(cp.Accounts))
 			for i, a := range cp.Accounts {
 				a.Name = r.account(a.Name, a.Provider)
+				a.Account = r.account(a.Account, a.Provider)
 				a.Org = r.org(a.Org)
+				a.Plan = r.scrubText(a.Plan)
+				a.Source = r.source(a.Source)
 				a.Note = r.scrubText(a.Note)
 				a.Error = r.scrubText(a.Error)
 				accts[i] = a

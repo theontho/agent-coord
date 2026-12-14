@@ -181,7 +181,7 @@ func TestTuiKeyNavigationAndToggles(t *testing.T) {
 	}
 
 	// Sessions tab: 'i' toggles quick inline Session Details drawer, Enter opens full-screen Session Telemetry View.
-	m.handleKey(tuiKeyEvent{kind: keyChar, ch: '3'})
+	m.handleKey(tuiKeyEvent{kind: keyChar, ch: '4'})
 	assertEq(t, m.tab, tuiTabSessions)
 	m.handleKey(tuiKeyEvent{kind: keyChar, ch: 'i'})
 	if !m.detailOpen[tuiTabSessions] {
@@ -199,11 +199,11 @@ func TestTuiKeyNavigationAndToggles(t *testing.T) {
 	}
 	m.handleKey(tuiKeyEvent{kind: keyEsc})
 	if m.sessionViewOpen {
-		t.Fatal("Esc should close full-screen Session View back to 3:Sessions")
+		t.Fatal("Esc should close full-screen Session View back to 4:Sessions")
 	}
 
 	// Quotas tab + Enter expands Quota Details; selected row shows ▸ and preserves bar ANSI colors.
-	m.handleKey(tuiKeyEvent{kind: keyChar, ch: '4'})
+	m.handleKey(tuiKeyEvent{kind: keyChar, ch: '3'})
 	assertEq(t, m.tab, tuiTabQuotas)
 	m.handleKey(tuiKeyEvent{kind: keyEnter})
 	if !m.detailOpen[tuiTabQuotas] {
@@ -270,7 +270,7 @@ func TestTuiDumpCLI(t *testing.T) {
 	}
 
 	outBuf, errBuf := captureOutput(t)
-	if code := run([]string{"tui", "--dump", "100x26", "--tab", "overview", "--keys", "4"}); code != 0 {
+	if code := run([]string{"tui", "--dump", "100x26", "--tab", "overview", "--keys", "3"}); code != 0 {
 		t.Fatalf("tui --dump failed code=%d stderr=%s", code, errBuf.String())
 	}
 	frame := strings.TrimRight(outBuf.String(), "\n")
@@ -279,7 +279,7 @@ func TestTuiDumpCLI(t *testing.T) {
 		t.Fatalf("got %d lines, want 26:\n%s", len(lines), frame)
 	}
 	if !strings.Contains(frame, "AI Account Quotas") {
-		t.Fatalf("expected Quotas tab after --keys 4:\n%s", frame)
+		t.Fatalf("expected Quotas tab after --keys 3:\n%s", frame)
 	}
 }
 
