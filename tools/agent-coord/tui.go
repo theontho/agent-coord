@@ -1940,6 +1940,20 @@ func tuiWrapLines(lines []string, maxW int, contIndent string) []string {
 	return out
 }
 
+// wrapDetailLines masks money/AIC figures before wrapping at privacy level 2 so
+// narrow wrapping can never separate a numeric value from its unit (e.g.
+// "1,000,000" / "AIC").
+func (m *tuiModel) wrapDetailLines(lines []string, maxW int, contIndent string) []string {
+	if m.privacy >= 2 {
+		masked := make([]string, len(lines))
+		for i, l := range lines {
+			masked[i] = tuiMaskMoneyCompact(l)
+		}
+		lines = masked
+	}
+	return tuiWrapLines(lines, maxW, contIndent)
+}
+
 func countDegradedProviders(rep ProviderStatusReport) int {
 	n := 0
 	for _, st := range rep.Statuses {
@@ -3871,7 +3885,7 @@ func (m *tuiModel) renderUsageBlocks(width, height int, pal tuiPalette) []tuiVBl
 		if r.Unpriced {
 			rawLines = append(rawLines, " "+pal.yellow+"Unpriced model: add rates in ~/.config/agent-coord/prices.toml"+pal.reset)
 		}
-		dLines := tuiWrapLines(rawLines, boxInner, " ")
+		dLines := m.wrapDetailLines(rawLines, boxInner, " ")
 		blocks = append(blocks, tuiVBlock{
 			kind:  "detail",
 			title: "Usage Details",
@@ -4007,7 +4021,7 @@ func (m *tuiModel) renderUsageByPRBlocks(width, height int, pal tuiPalette) []tu
 				p.SessionCount, p.SubagentCount, humanTokens(p.Usage.Total()), humanCost(p.Usage.Cost, false),
 				p.CoordJobCount, p.CoordCoreSec/3600, p.PRCoordCerts),
 		}
-		dLines := tuiWrapLines(rawLines, boxInner, " ")
+		dLines := m.wrapDetailLines(rawLines, boxInner, " ")
 		blocks = append(blocks, tuiVBlock{
 			kind:  "detail",
 			title: "PR Details",
@@ -4217,7 +4231,7 @@ func (m *tuiModel) renderSessionsBlocks(width, height int, pal tuiPalette) []tui
 					j.ID, j.Cores, humanBytesShort(float64(j.Mem)), j.RunSec, truncateRunes(j.Label, max(10, innerW-36))))
 			}
 		}
-		dLines = tuiWrapLines(dLines, boxInner, " ")
+		dLines = m.wrapDetailLines(dLines, boxInner, " ")
 		drawerRight := s.Kind + " │ " + s.Repo
 		if width >= 76 {
 			drawerRight += " │ Enter:deep-dive"
@@ -4728,7 +4742,7 @@ func (m *tuiModel) renderQuotasBlocks(width, height int, pal tuiPalette) []tuiVB
 				dLines = append(dLines, " "+pal.red+"Error: "+q.Error+pal.reset)
 			}
 		}
-		dLines = tuiWrapLines(dLines, boxInner, " ")
+		dLines = m.wrapDetailLines(dLines, boxInner, " ")
 		note := "Esc: close │ R: refresh"
 		if compact {
 			note = "Esc:close"
@@ -4777,7 +4791,7 @@ func (m *tuiModel) renderQuotasBlocks(width, height int, pal tuiPalette) []tuiVB
 	if showOrgDetail {
 		oc := m.snap.orgCredits.Accounts[selOrgIdx]
 		dLines := m.buildOrgCreditDetailLines(oc, innerW, boxInner, compact, pal)
-		dLines = tuiWrapLines(dLines, boxInner, " ")
+		dLines = m.wrapDetailLines(dLines, boxInner, " ")
 		note := "Esc: close │ R: refresh"
 		if compact {
 			note = "Esc:close"
@@ -5241,7 +5255,7 @@ func (m *tuiModel) renderLeasesBlocks(width, height int, pal tuiPalette) []tuiVB
 			}
 		}
 		if len(dLines) > 0 {
-			dLines = tuiWrapLines(dLines, boxInner, " ")
+			dLines = m.wrapDetailLines(dLines, boxInner, " ")
 			blocks = append(blocks, tuiVBlock{
 				kind:  "detail",
 				title: dTitle,
@@ -5264,7 +5278,7 @@ func (m *tuiModel) renderLeasesBlocks(width, height int, pal tuiPalette) []tuiVB
 					truncateRunes(str(lk["reason"]), max(8, innerW-36))))
 			}
 		}
-		lkLines = tuiWrapLines(lkLines, boxInner, " ")
+		lkLines = m.wrapDetailLines(lkLines, boxInner, " ")
 		blocks = append(blocks, tuiVBlock{
 			kind:  "locks",
 			title: "Named Locks",

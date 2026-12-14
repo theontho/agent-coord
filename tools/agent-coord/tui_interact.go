@@ -681,6 +681,20 @@ func redactProviderAnalytics(pa ProviderAnalyticsSummary, r *tuiPrivacyRedactor)
 	return pa
 }
 
+// tuiMaskMoneyCompact masks dollar amounts ($123.45 -> $***) and AI credits
+// (848,520 AIC -> *** AIC) without table-column space padding, for use on
+// free-form detail lines before line wrapping so wrapped amounts never split
+// a number from its unit.
+func tuiMaskMoneyCompact(line string) string {
+	if strings.IndexByte(line, '$') >= 0 {
+		line = reDollarAmt.ReplaceAllString(line, "$***")
+	}
+	if strings.Contains(line, "AIC") {
+		line = reAICAmt.ReplaceAllString(line, "*** AIC")
+	}
+	return line
+}
+
 // tuiMaskMoneyLine masks dollar amounts ($123.45 -> $***) and AI credits
 // (848,520 AIC -> *** AIC) in rendered text at privacy level 2 while preserving
 // exact visible width so box borders and table columns never shift.

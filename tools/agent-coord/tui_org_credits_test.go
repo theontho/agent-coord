@@ -393,7 +393,7 @@ func TestTuiQuotas_OrgCreditDetailsNarrowWrapAndPrivacyLevels(t *testing.T) {
 		}
 	}
 
-	// 3. Privacy level 2 (all): also zero leaks of $ amounts or AIC values AND exact aligned box borders!
+	// 3. Privacy level 2 (all): also zero leaks of $ amounts or bare/unit AIC values AND exact aligned box borders!
 	m.privacy = 2
 	for _, orgIdx := range []int{0, 1} {
 		m.cursor[tuiTabQuotas] = quotaRows + orgIdx
@@ -412,6 +412,12 @@ func TestTuiQuotas_OrgCreditDetailsNarrowWrapAndPrivacyLevels(t *testing.T) {
 				"$500.00",
 				"$24.50",
 				"$150.00",
+				"8485.20",
+				"1514.80",
+				"10000.00",
+				"848,520",
+				"151,480",
+				"1,000,000",
 				"848,520 AIC",
 				"151,480 AIC",
 				"1,000,000 AIC",
