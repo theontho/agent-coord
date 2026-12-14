@@ -21,6 +21,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -138,8 +139,25 @@ type QuotaCache struct {
 
 // QuotaReport is returned by "agent-coord quota --json".
 type QuotaReport struct {
-	FetchedAt int64          `json:"fetched_at"`
-	Accounts  []AccountQuota `json:"accounts"`
+	FetchedAt      int64                     `json:"fetched_at"`
+	Accounts       []AccountQuota            `json:"accounts"`
+	ProviderStatus map[string]ProviderStatus `json:"provider_status,omitempty"`
+}
+
+func quotaCmdErrDetail(err error) string {
+	if err == nil {
+		return ""
+	}
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		for _, line := range strings.Split(string(ee.Stderr), "\n") {
+			line = strings.TrimSpace(line)
+			if line != "" {
+				return strings.TrimPrefix(line, "Error: ")
+			}
+		}
+	}
+	return err.Error()
 }
 
 // Hooks replaceable in tests.
@@ -418,7 +436,13 @@ func fetchAgyQuota(name string, now int64) AccountQuota {
 	q := AccountQuota{Name: name, Provider: "agy", Source: "live", FetchedAt: now}
 	raw, err := quotaRunCmd(quotaProbeTimeout, nil, "agy", "usage", "--json")
 	if err != nil {
-		q.Error = fmt.Sprintf("agy usage failed: %v", err)
+		detail := quotaCmdErrDetail(err)
+		if strings.Contains(strings.ToLower(detail), "sign in") {
+			q.Note = detail
+			q.Error = "not signed in (run agy to sign in)"
+		} else {
+			q.Error = fmt.Sprintf("agy usage failed: %s", detail)
+		}
 		classifyQuota(&q)
 		return q
 	}
@@ -478,7 +502,15 @@ func fetchGrokQuota(name string, cfg *QuotaAccountConfig, now int64) AccountQuot
 	}
 	raw, err := quotaRunCmd(quotaProbeTimeout, env, "grok", "usage", "--json")
 	if err != nil {
-		q.Error = fmt.Sprintf("grok usage failed: %v", err)
+		detail := quotaCmdErrDetail(err)
+		low := strings.ToLower(detail)
+		if strings.Contains(low, "can't show your plan") || strings.Contains(low, "run /usage inside grok") {
+			// Grok CLI on Linux currently reports this for some plans; show as dim info instead of an error.
+			q.Note = "plan usage unavailable via CLI (run /usage in grok)"
+			q.Status = "info"
+			return q
+		}
+		q.Error = fmt.Sprintf("grok usage failed: %s", detail)
 		classifyQuota(&q)
 		return q
 	}
@@ -1521,7 +1553,7 @@ func fetchClaudeQuota(name string, cfg *QuotaAccountConfig, now int64) AccountQu
 				return q
 			}
 		} else if q.Error == "" {
-			q.Note = fmt.Sprintf("live OAuth usage query failed (%v); configure Claude statusLine with 'agent-coord quota --ingest-claude' for zero-API live limits", apiErr)
+			q.Note = fmt.Sprintf("OAuth failed (%v); run claude or --ingest-claude", apiErr)
 		}
 	} else if q.Error == "" {
 		q.Note = "account verified via claude auth status; add 'agent-coord quota --ingest-claude' as a Claude statusLine hook (or set CLAUDE_CODE_OAUTH_TOKEN) for live 5h/7d percentages"
@@ -1717,6 +1749,15 @@ func cmdQuota(a *Args) error {
 		localLimits = tr.LocalLimits()
 	}
 	rep := collectQuotas(cfg, a.Provider, a.Refresh, a.Cached, localLimits, now)
+	var statusRep ProviderStatusReport
+	if a.Cached {
+		statusRep = LoadProviderStatusCache("")
+	} else {
+		statusRep = CollectProviderStatus("", nil, a.Refresh, now)
+	}
+	if len(statusRep.Statuses) > 0 {
+		rep.ProviderStatus = statusRep.Statuses
+	}
 	if a.JSON {
 		out("%s", marshalIndent(rep))
 		return nil
@@ -1789,6 +1830,19 @@ func cmdQuota(a *Args) error {
 		}
 		if acc.Note != "" {
 			out("  note: %s", acc.Note)
+		}
+	}
+	if warn := FormatDegradedStatusSummary(statusRep); warn != "" {
+		out("provider status warning: %s", warn)
+	}
+	if credRep := CachedOrgCreditsSummary(""); credRep != nil {
+		for _, acct := range credRep.Accounts {
+			if acct.Status != "ok" && acct.Status != "info" {
+				continue
+			}
+			if line := FormatOrgCreditSummaryLine(acct, now); line != "" {
+				out("org/credits: %s", line)
+			}
 		}
 	}
 	return nil

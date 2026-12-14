@@ -14,8 +14,12 @@ func sampleTuiModel(now int64) *tuiModel {
 	delta := 0.0
 	m := newTuiModel(&Args{}, &ElasticConfig{})
 	m.snap = tuiSnapshot{
-		now:  now,
-		host: "test-host",
+		now:           now,
+		host:          "test-host",
+		loadedStatus:  true,
+		loadedUsage:   true,
+		loadedQuotas:  true,
+		loadedStorage: true,
 		status: map[string]any{
 			"capacity":  map[string]any{"cores": 12.0, "mem": float64(64 * GiB)},
 			"free":      map[string]any{"cores": 7.0, "mem": float64(42 * GiB)},
@@ -194,19 +198,23 @@ func TestTuiKeyNavigationAndToggles(t *testing.T) {
 	if !m.detailOpen[tuiTabQuotas] {
 		t.Fatal("Enter should toggle quota detail drawer")
 	}
-	if frame := m.renderFrame(120, 30, true); !strings.Contains(frame, "Quota Details") || !strings.Contains(frame, "▸") || !strings.Contains(frame, "\x1b[32m") {
-		t.Fatalf("quota detail / colored triangle selection missing:\n%s", frame)
+	if frame := m.renderFrame(120, 30, true); !strings.Contains(frame, "Quota Details") || !strings.Contains(frame, "▸") || !strings.Contains(frame, "\x1b[38;2;") {
+		t.Fatalf("quota detail / truecolor triangle selection missing:\n%s", frame)
 	}
 
-	// Leases tab + Enter expands Lease Details.
+	// Jobs/Leases tab + Enter opens full-screen Job Graph View (Esc closes it).
 	m.handleKey(tuiKeyEvent{kind: keyChar, ch: '5'})
 	assertEq(t, m.tab, tuiTabLeases)
 	m.handleKey(tuiKeyEvent{kind: keyEnter})
-	if !m.detailOpen[tuiTabLeases] {
-		t.Fatal("Enter should toggle lease detail drawer")
+	if !m.jobViewOpen {
+		t.Fatal("Enter on active lease should open full-screen job graph view")
 	}
-	if frame := m.renderFrame(120, 30, false); !strings.Contains(frame, "Lease Details") || !strings.Contains(frame, "L101") {
-		t.Fatalf("lease detail missing:\n%s", frame)
+	if frame := m.renderFrame(120, 30, false); !strings.Contains(frame, "L101") || !strings.Contains(frame, "Esc back") {
+		t.Fatalf("full-screen job view missing:\n%s", frame)
+	}
+	m.handleKey(tuiKeyEvent{kind: keyEsc})
+	if m.jobViewOpen {
+		t.Fatal("Esc should close full-screen job graph view")
 	}
 
 	// Help overlay + Esc closes it.
@@ -353,4 +361,284 @@ func TestTuiWideNoUnnecessaryTruncation(t *testing.T) {
 	if !strings.Contains(frame, "Claude and GPT models/weekly") {
 		t.Fatalf("expected full quota window label on 150-col terminal:\n%s", frame)
 	}
+}
+
+func TestTuiLoadingStatesNeverShowFakeEmpty(t *testing.T) {
+	m := newTuiModel(&Args{}, &ElasticConfig{})
+	m.snap.now = time.Now().Unix()
+	for tab := tuiTab(0); tab < tuiTabCount; tab++ {
+		m.tab = tab
+		frame := m.renderFrame(120, 30, false)
+		for _, bad := range []string{
+			"No active leases",
+			"No token usage",
+			"No cached quotas",
+			"No quota data cached",
+			"No linked sessions",
+			"service offline",
+		} {
+			if strings.Contains(frame, bad) {
+				t.Fatalf("tab %d showed fake empty/offline state %q before load completed:\n%s", tab, bad, frame)
+			}
+		}
+		if !strings.Contains(frame, "Loading") {
+			t.Fatalf("tab %d expected Loading indicator before first fetch:\n%s", tab, frame)
+		}
+	}
+}
+
+func TestTuiOrgCreditsAndSessionsNoUnneededTruncation(t *testing.T) {
+	now := time.Now().Unix()
+	m := sampleTuiModel(now)
+	m.snap.orgCredits = &OrgCreditReport{
+		FetchedAt:    now,
+		TotalUsedUSD: 8485.20,
+		Accounts: []OrgCreditAccount{
+			{
+				Name: "copilot", Provider: "copilot", Org: "github, microsoft, MicrosoftCopilot",
+				Status: "ok", Source: "live", CreditsUnit: "AIC", CreditsUsed: 848520, UsedUSD: 8485.20,
+				CreditExpiresAt: now + 86400*18, Note: "overage enabled",
+			},
+			{
+				Name: "claude", Provider: "claude", Org: "claude@hmmfn.com's Organization",
+				Status: "ok", Source: "live", Note: "extra usage off",
+			},
+		},
+	}
+	m.tab = tuiTabQuotas
+	qFrame := m.renderFrame(155, 34, false)
+	for _, want := range []string{"848,520 AIC ($8485.20)", "claude@hmmfn.com's Organization", "github, microsoft, MicrosoftCopilot"} {
+		if !strings.Contains(qFrame, want) {
+			t.Fatalf("expected untruncated %q on 155-col Quotas tab:\n%s", want, qFrame)
+		}
+	}
+
+	m.snap.linked.Sessions[0].Repo = "four-breasts-n-animation"
+	m.tab = tuiTabSessions
+	sFrame := m.renderFrame(155, 34, false)
+	if !strings.Contains(sFrame, "four-breasts-n-animation") {
+		t.Fatalf("expected untruncated repo name on 155-col Sessions tab:\n%s", sFrame)
+	}
+}
+
+func TestTuiFooterShowsFleetAndDropsBedsideParityAndJobViewOpens(t *testing.T) {
+	now := time.Now().Unix()
+	m := sampleTuiModel(now)
+	m.fleetPeers = []string{"local", "lin-big-omarchy"}
+	m.fleetEnabled = true
+	m.tab = tuiTabUsage
+	uFrame := m.renderFrame(140, 28, false)
+	if strings.Contains(uFrame, "b bedside") {
+		t.Fatalf("Usage footer should not advertise 'b bedside':\n%s", uFrame)
+	}
+	if !strings.Contains(uFrame, "f:fleet[on]") || !strings.Contains(uFrame, "c:chart") {
+		t.Fatalf("Usage footer should show f:fleet[on] and c:chart:\n%s", uFrame)
+	}
+
+	// Tab 5 (Jobs) lists completed jobs and Enter opens full-screen Job Graph View.
+	m.snap.recentJobs = []TuiJobSummary{
+		{
+			ID: "L51564", Unit: "agent-coord-L51564.scope", Label: "gate test",
+			Agent: "acc-1212-p", Repo: "primed-studio", State: "DONE",
+			StartTS: now - 374, EndTS: now, WallSec: 374,
+			ResCores: 4.0, ResMemBytes: 9 * GiB,
+			CoresAvg: 2.8, CoresP95: 4.0, CoresMax: 4.02,
+			MemAvgBytes: 2800 * MiB, MemPeakBytes: 4300 * MiB,
+			EnergyCPUWh: 3.32, EnergyTotalWh: 3.32, CostUSD: 0.0018, Currency: "USD",
+		},
+	}
+	m.tab = tuiTabLeases
+	m.handleKey(tuiKeyEvent{kind: keyEnter})
+	if !m.jobViewOpen {
+		t.Fatal("Enter on active lease / job should open full-screen job graph view")
+	}
+	jFrame := m.renderFrame(130, 32, true)
+	if !strings.Contains(stripANSI(jFrame), "L101") || !strings.Contains(stripANSI(jFrame), "Esc back") {
+		t.Fatalf("unexpected full-screen job view:\n%s", stripANSI(jFrame))
+	}
+	m.handleKey(tuiKeyEvent{kind: keyEsc})
+	if m.jobViewOpen {
+		t.Fatal("Esc should close full-screen job graph view")
+	}
+}
+
+func TestTuiStaleQuotaWhileLoadingShowsLoadingNotLiveBars(t *testing.T) {
+	now := time.Now().Unix()
+	m := sampleTuiModel(now)
+	m.snap.quotaAt = now - (2*3600 + 25*60) // 2h25m old (stale > 5m TTL)
+	for i := range m.snap.quotas {
+		m.snap.quotas[i].FetchedAt = m.snap.quotaAt
+	}
+	m.refreshingQuota = true
+
+	// Tab 1 (Overview) wide + narrow: must show loading + cache age, never bright live quota bars.
+	m.tab = tuiTabOverview
+	for _, sz := range [][2]int{{130, 32}, {76, 28}, {44, 26}} {
+		frame := m.renderFrame(sz[0], sz[1], true)
+		plain := stripANSI(frame)
+		if !strings.Contains(plain, "Loading live quotas") {
+			t.Fatalf("Overview %dx%d missing 'Loading live quotas' while refreshing stale cache:\n%s", sz[0], sz[1], plain)
+		}
+		if !strings.Contains(plain, "2h25m") {
+			t.Fatalf("Overview %dx%d missing stale cache age '2h25m':\n%s", sz[0], sz[1], plain)
+		}
+		if strings.Contains(plain, "probing...") {
+			t.Fatalf("Overview %dx%d should not mask stale age with bare 'probing...':\n%s", sz[0], sz[1], plain)
+		}
+		// Ensure compact quota lines themselves contain no live solid bar blocks.
+		qLines := m.buildCompactQuotaLines(sz[0]/2-4, 6, makeTuiPalette(true))
+		for _, ql := range qLines {
+			if strings.Contains(ql, "█") {
+				t.Fatalf("Overview %dx%d quota box rendered live bar block while loading stale cache: %q", sz[0], sz[1], ql)
+			}
+		}
+	}
+
+	// Tab 4 (Quotas) wide + narrow: must show loading banner + age and dimmed stale bars (no █).
+	m.tab = tuiTabQuotas
+	for _, sz := range [][2]int{{130, 30}, {70, 24}} {
+		frame := m.renderFrame(sz[0], sz[1], true)
+		plain := stripANSI(frame)
+		if !strings.Contains(plain, "Loading live quotas") || !strings.Contains(plain, "2h25m") {
+			t.Fatalf("Quotas %dx%d missing loading banner or age:\n%s", sz[0], sz[1], plain)
+		}
+		if strings.Contains(plain, "█") {
+			t.Fatalf("Quotas %dx%d rendered bright live █ bars for stale cache while loading:\n%s", sz[0], sz[1], plain)
+		}
+	}
+
+	// Stale cache when NOT actively refreshing: still clearly marked stale without live █ bars.
+	m.refreshingQuota = false
+	m.tab = tuiTabOverview
+	staleOv := stripANSI(m.renderFrame(130, 32, true))
+	if !strings.Contains(staleOv, "Stale cache (2h25m old)") {
+		t.Fatalf("Overview missing stale cache warning:\n%s", staleOv)
+	}
+	m.tab = tuiTabQuotas
+	staleQ := stripANSI(m.renderFrame(130, 30, true))
+	if !strings.Contains(staleQ, "Stale quota cache (2h25m old)") || strings.Contains(staleQ, "█") {
+		t.Fatalf("Quotas tab should flag stale cache and avoid live █ bars:\n%s", staleQ)
+	}
+
+	// Once live refresh finishes (5s old), live bars return and stale/loading indicators disappear.
+	m.snap.quotaAt = now - 5
+	for i := range m.snap.quotas {
+		m.snap.quotas[i].FetchedAt = m.snap.quotaAt
+	}
+	m.tab = tuiTabOverview
+	freshOv := stripANSI(m.renderFrame(130, 32, true))
+	if strings.Contains(freshOv, "Loading live quotas") || strings.Contains(freshOv, "Stale") {
+		t.Fatalf("Overview should clear stale/loading notices once fresh:\n%s", freshOv)
+	}
+	if !strings.Contains(freshOv, "cached 5s ago") {
+		t.Fatalf("Overview should show fresh cache age 'cached 5s ago':\n%s", freshOv)
+	}
+	m.tab = tuiTabQuotas
+	freshQ := stripANSI(m.renderFrame(130, 30, true))
+	if !strings.Contains(freshQ, "█") || strings.Contains(freshQ, "Stale") {
+		t.Fatalf("Quotas tab should render live █ bars once fresh:\n%s", freshQ)
+	}
+
+	// Verify human age formatting.
+	assertEq(t, tuiFormatAge(45), "45s")
+	assertEq(t, tuiFormatAge(12*60), "12m")
+	assertEq(t, tuiFormatAge(2*3600), "2h")
+	assertEq(t, tuiFormatAge(2*3600+25*60), "2h25m")
+	assertEq(t, tuiFormatAge(27*3600), "1d3h")
+}
+
+func TestTuiApplyFleetSnapshotEmptyAndRemotePriced(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC).Unix()
+	today := time.Unix(now, 0).Format("2006-01-02")
+	localCost := 99.50
+	localRep := UsageReport{
+		By:     "agent",
+		Rows:   []UsageRow{{Key: "claude", Total: 50000, Turns: 10, Cost: &localCost}},
+		Totals: UsageRow{Key: "total", Total: 50000, Turns: 10, Cost: &localCost},
+	}
+	localAnal := ProviderAnalyticsSummary{
+		Daily: []DailyPoint{
+			{Date: today, Tokens: 50000, Cost: 99.50, HasCost: true, TopModel: "claude-opus-4-6", TopModelTokens: 50000, TopModelCost: 99.50},
+		},
+		Window30dTokens:  50000,
+		Window30dCost:    99.50,
+		Window30dHasCost: true,
+	}
+
+	// Case 1: Remote-only selection where peer is offline / has no rows.
+	// Local rows and local 30d totals MUST be replaced with empty remote totals.
+	emptyFleet := FleetSnapshot{
+		Hosts: []FleetHostSummary{{Host: "lin-omarchy", Local: false, Online: false, Error: "offline"}},
+		Usage: UsageReport{By: "agent"},
+		Daily: nil,
+	}
+	gotRep, gotAnal := tuiApplyFleetSnapshot(localRep, localAnal, emptyFleet, now)
+	assertEq(t, len(gotRep.Rows), 0)
+	assertEq(t, gotRep.Totals.Total, int64(0))
+	assertEq(t, gotAnal.Window30dTokens, int64(0))
+	assertEq(t, gotAnal.Window30dCost, 0.0)
+	assertEq(t, gotAnal.Window30dHasCost, false)
+	for _, pt := range gotAnal.Daily {
+		if pt.TopModel != "" || pt.Tokens != 0 {
+			t.Fatalf("remote-only empty fleet leaked local point: %+v", pt)
+		}
+	}
+
+	// Case 2: Local has zero/unpriced usage; remote-only peer has priced usage.
+	remoteCost := 12.75
+	remoteFleet := FleetSnapshot{
+		Hosts: []FleetHostSummary{{Host: "lin-big-omarchy", Local: false, Online: true}},
+		Usage: UsageReport{
+			By:     "agent",
+			Rows:   []UsageRow{{Key: "codex", Total: 25000, Turns: 5, Cost: &remoteCost}},
+			Totals: UsageRow{Key: "total", Total: 25000, Turns: 5, Cost: &remoteCost},
+		},
+		Daily: []UsageRow{{Key: today, Total: 25000, Turns: 5, Cost: &remoteCost}},
+	}
+	emptyLocalAnal := ProviderAnalyticsSummary{}
+	gotRep2, gotAnal2 := tuiApplyFleetSnapshot(UsageReport{}, emptyLocalAnal, remoteFleet, now)
+	assertEq(t, len(gotRep2.Rows), 1)
+	assertEq(t, gotAnal2.Window30dTokens, int64(25000))
+	assertEq(t, gotAnal2.Window30dCost, 12.75)
+	assertEq(t, gotAnal2.Window30dHasCost, true)
+}
+
+func TestTuiIndependentRefreshScheduling(t *testing.T) {
+	now := int64(1797222000)
+	m := sampleTuiModel(now)
+	// Quotas are fresh (30s old), while provider status and org credits are missing.
+	m.snap.quotaAt = now - 30
+	m.snap.providerStatus = ProviderStatusReport{}
+	m.snap.orgCredits = nil
+
+	assertEq(t, m.shouldRefreshQuota(now), false)
+	assertEq(t, m.shouldRefreshProviderStatus(now), true)
+	assertEq(t, m.shouldRefreshOrgCredits(now, 60), true)
+
+	// Once provider status is fetched (e.g. showing an outage), it stays fresh until its TTL.
+	m.lastProvStatusRefreshAt = now
+	m.snap.providerStatus = ProviderStatusReport{
+		FetchedAt: now,
+		Statuses:  map[string]ProviderStatus{"claude": {Provider: "claude", Indicator: "major", FetchedAt: now}},
+	}
+	assertEq(t, m.shouldRefreshProviderStatus(now+60), false)
+	// After DefaultProviderStatusCacheTTL, ticker triggers refresh independently of quotas.
+	m.snap.quotaAt = now + DefaultProviderStatusCacheTTL - 10 // quotas still fresh
+	assertEq(t, m.shouldRefreshQuota(now+DefaultProviderStatusCacheTTL), false)
+	assertEq(t, m.shouldRefreshProviderStatus(now+DefaultProviderStatusCacheTTL), true)
+
+	// Org credits respects its own custom TTL (e.g. 60s) independently.
+	m.lastOrgCreditsRefreshAt = now
+	m.snap.orgCredits = &OrgCreditReport{
+		FetchedAt: now,
+		Accounts:  []OrgCreditAccount{{Name: "copilot", Provider: "copilot", Status: "ok", FetchedAt: now}},
+	}
+	assertEq(t, m.shouldRefreshOrgCredits(now+30, 60), false)
+	assertEq(t, m.shouldRefreshOrgCredits(now+60, 60), true)
+
+	// Guard against tight-loop retries when a source stays empty after an attempt.
+	m.snap.orgCredits = nil
+	m.lastOrgCreditsRefreshAt = now + 60
+	assertEq(t, m.shouldRefreshOrgCredits(now+62, 60), false)
+	assertEq(t, m.shouldRefreshOrgCredits(now+120, 60), true)
 }

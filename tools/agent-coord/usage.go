@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	usageStateVersion = 2
+	usageStateVersion = 3
 	usageBucketSec    = 900 // 15-minute UTC buckets
 	usageRetentionDay = 365
 	usageScanInterval = 30.0 // background service scan interval (seconds)
@@ -394,6 +394,12 @@ func cloneParseCtx(src ParseCtx) ParseCtx {
 	}
 	if len(src.ChildSessions) > 0 {
 		cp.ChildSessions = append([]string(nil), src.ChildSessions...)
+	}
+	if len(src.SubSeq) > 0 {
+		cp.SubSeq = make(map[string]int64, len(src.SubSeq))
+		for k, v := range src.SubSeq {
+			cp.SubSeq[k] = v
+		}
 	}
 	return cp
 }
@@ -1135,6 +1141,41 @@ func humanCost(c *float64, unpriced bool) string {
 }
 
 func cmdUsage(a *Args) error {
+	if strings.TrimSpace(a.Hosts) != "" {
+		if a.Sessions {
+			return fail("agent-coord usage: --sessions is not supported with --hosts")
+		}
+		if a.UsageBy == "pr" {
+			return fail("agent-coord usage: --by pr is not supported with --hosts (use agent, model, repo, or day)")
+		}
+		if a.Storage {
+			return fail("agent-coord usage: --storage is not supported with --hosts")
+		}
+		if a.Bedside || a.BedsideCompare || a.BedsideDir != "" {
+			return fail("agent-coord usage: --bedside flags are not supported with --hosts")
+		}
+		if a.Live {
+			return fail("agent-coord usage: --live is not supported with --hosts")
+		}
+		return cmdFleet(a)
+	}
+	if a.Storage {
+		rep := ScanAgentStorage("", 200000)
+		if a.JSON {
+			out("%s", marshalIndent(rep))
+			return nil
+		}
+		out("%-18s %10s %8s  %s", "AGENT", "SIZE", "FILES", "PATHS")
+		for _, e := range rep.Entries {
+			out("%-18s %10s %8d  %s", e.Agent, FormatStorageBytes(e.Bytes), e.Files, strings.Join(e.Paths, ", "))
+		}
+		trunc := ""
+		if rep.Truncated {
+			trunc = " (walk limit reached)"
+		}
+		out("%-18s %10s %8d%s", "TOTAL", rep.HumanBytes, rep.TotalFiles, trunc)
+		return nil
+	}
 	since := 7 * 86400.0
 	if a.Since != nil {
 		since = *a.Since

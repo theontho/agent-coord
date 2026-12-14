@@ -176,7 +176,7 @@ func loadConfig(path string) *ElasticConfig {
 	}
 	for _, key := range sortedKeys(data) {
 		value := data[key]
-		if key == "projects" || key == "ports" || key == "resources" || key == "quota" {
+		if key == "projects" || key == "ports" || key == "resources" || key == "quota" || key == "org" || key == "fleet" || key == "hosts" || key == "fleet_hosts" {
 			continue
 		}
 		if key == "disk_pool" {
