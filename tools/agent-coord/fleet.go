@@ -845,13 +845,19 @@ func shortFleetHost(host string) string {
 	return h
 }
 
-// MergeFleetQuotas deduplicates account quotas across hosts by (Provider, Account),
-// preferring non-error entries with quota windows and the freshest FetchedAt.
-// Remote winners have their Source annotated with "@<host>".
+// MergeFleetQuotas deduplicates account quotas across hosts by (Provider, Account)
+// when Account is known, preferring non-error entries with quota windows and the
+// freshest FetchedAt. When Account is empty (e.g. providers whose probe cannot
+// determine user identity), host and account name are retained so distinct hosts
+// or configured accounts never collapse into one entry. Remote winners have their
+// Source annotated with "@<host>".
 func MergeFleetQuotas(byHost []fleetHostQuotas) []AccountQuota {
 	type quotaKey struct {
 		provider string
 		account  string
+		host     string
+		name     string
+		local    bool
 	}
 	type winner struct {
 		quota   AccountQuota
@@ -866,9 +872,15 @@ func MergeFleetQuotas(byHost []fleetHostQuotas) []AccountQuota {
 			if prov == "" {
 				prov = strings.ToLower(strings.TrimSpace(q.Name))
 			}
+			acct := strings.ToLower(strings.TrimSpace(q.Account))
 			key := quotaKey{
 				provider: prov,
-				account:  strings.ToLower(strings.TrimSpace(q.Account)),
+				account:  acct,
+			}
+			if acct == "" {
+				key.host = strings.ToLower(strings.TrimSpace(entry.host))
+				key.name = strings.ToLower(strings.TrimSpace(q.Name))
+				key.local = entry.local
 			}
 			qual := fleetQuotaQuality(q)
 			cur, exists := best[key]
@@ -913,7 +925,10 @@ func MergeFleetQuotas(byHost []fleetHostQuotas) []AccountQuota {
 		if out[i].Name != out[j].Name {
 			return out[i].Name < out[j].Name
 		}
-		return out[i].Account < out[j].Account
+		if out[i].Account != out[j].Account {
+			return out[i].Account < out[j].Account
+		}
+		return out[i].Source < out[j].Source
 	})
 	return out
 }

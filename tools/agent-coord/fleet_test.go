@@ -201,7 +201,7 @@ func TestFleetCollectAndMerge(t *testing.T) {
 					Windows: []QuotaWindow{{Name: "weekly", Remaining: 72.0, Used: 28.0}},
 				},
 				{
-					Name: "agy", Provider: "agy", Status: "unavailable", Source: "cached",
+					Name: "agy", Provider: "agy", Account: "agy@hmmfn.com", Status: "unavailable", Source: "cached",
 					FetchedAt: ts - 10, Error: "agy usage failed",
 				},
 			},
@@ -262,7 +262,7 @@ func TestFleetCollectAndMerge(t *testing.T) {
 						},
 						// Healthy agy (older FetchedAt than local error) -> must STILL beat local error!
 						{
-							Name: "agy", Provider: "agy", Status: "ok", Source: "cached",
+							Name: "agy", Provider: "agy", Account: "agy@hmmfn.com", Status: "ok", Source: "cached",
 							FetchedAt: now - 200,
 							Windows:   []QuotaWindow{{Name: "weekly", Remaining: 88.0, Used: 12.0}},
 						},
@@ -406,6 +406,74 @@ func TestFleetQuotaDedupeLocalTieBreak(t *testing.T) {
 	// Exact FetchedAt tie prefers local and leaves Source unannotated.
 	if merged[0].Source != "cached" {
 		t.Fatalf("expected local winner with unannotated source, got %q", merged[0].Source)
+	}
+}
+
+func TestFleetQuotaDoesNotDeduplicateEmptyAccount(t *testing.T) {
+	now := int64(1797222000)
+	merged := MergeFleetQuotas([]fleetHostQuotas{
+		{
+			host: "mahyar-pro-14", local: true,
+			quotas: []AccountQuota{
+				{Name: "agy", Provider: "agy", Account: "", Status: "ok", Source: "agy usage", FetchedAt: now, Windows: []QuotaWindow{{Name: "weekly", Remaining: 80}}},
+				{Name: "grok-work", Provider: "grok", Account: "", Status: "ok", Source: "grok api", FetchedAt: now, Windows: []QuotaWindow{{Name: "daily", Remaining: 70}}},
+				{Name: "grok-personal", Provider: "grok", Account: "", Status: "ok", Source: "grok api", FetchedAt: now, Windows: []QuotaWindow{{Name: "daily", Remaining: 90}}},
+			},
+		},
+		{
+			host: "lin-big-omarchy", local: false,
+			quotas: []AccountQuota{
+				{Name: "agy", Provider: "agy", Account: "", Status: "ok", Source: "agy usage", FetchedAt: now - 10, Windows: []QuotaWindow{{Name: "weekly", Remaining: 50}}},
+				{Name: "grok-work", Provider: "grok", Account: "", Status: "ok", Source: "grok api", FetchedAt: now - 10, Windows: []QuotaWindow{{Name: "daily", Remaining: 40}}},
+			},
+		},
+	})
+	if len(merged) != 5 {
+		t.Fatalf("len(merged) = %d, want 5 (empty accounts must not collapse): %+v", len(merged), merged)
+	}
+	seenSources := map[string]int{}
+	for _, q := range merged {
+		seenSources[q.Provider+":"+q.Name+":"+q.Source]++
+	}
+	for _, want := range []string{
+		"agy:agy:agy usage",
+		"agy:agy:agy usage@lin-big-omarchy",
+		"grok:grok-work:grok api",
+		"grok:grok-work:grok api@lin-big-omarchy",
+		"grok:grok-personal:grok api",
+	} {
+		if seenSources[want] != 1 {
+			t.Fatalf("missing expected quota %q in %+v", want, seenSources)
+		}
+	}
+}
+
+func TestCmdUsageRejectsUnsupportedFleetCombinations(t *testing.T) {
+	cases := []struct {
+		name    string
+		argv    []string
+		wantSub string
+	}{
+		{"by pr", []string{"usage", "--hosts", "local", "--by", "pr"}, "--by pr"},
+		{"sessions", []string{"usage", "--hosts", "local", "--sessions"}, "--sessions"},
+		{"storage", []string{"usage", "--hosts", "local", "--storage"}, "--storage"},
+		{"bedside", []string{"usage", "--hosts", "local", "--bedside"}, "--bedside"},
+		{"live", []string{"usage", "--hosts", "local", "--live"}, "--live"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a, err := parseArgs(tc.argv)
+			if err != nil {
+				t.Fatalf("parseArgs(%v): %v", tc.argv, err)
+			}
+			err = cmdUsage(a)
+			if err == nil {
+				t.Fatalf("expected error for %v, got nil", tc.argv)
+			}
+			if !strings.Contains(err.Error(), tc.wantSub) || !strings.Contains(err.Error(), "--hosts") {
+				t.Fatalf("error %q missing %q or --hosts", err.Error(), tc.wantSub)
+			}
+		})
 	}
 }
 

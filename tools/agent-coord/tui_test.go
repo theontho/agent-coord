@@ -546,3 +546,99 @@ func TestTuiStaleQuotaWhileLoadingShowsLoadingNotLiveBars(t *testing.T) {
 	assertEq(t, tuiFormatAge(2*3600+25*60), "2h25m")
 	assertEq(t, tuiFormatAge(27*3600), "1d3h")
 }
+
+func TestTuiApplyFleetSnapshotEmptyAndRemotePriced(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC).Unix()
+	today := time.Unix(now, 0).Format("2006-01-02")
+	localCost := 99.50
+	localRep := UsageReport{
+		By:     "agent",
+		Rows:   []UsageRow{{Key: "claude", Total: 50000, Turns: 10, Cost: &localCost}},
+		Totals: UsageRow{Key: "total", Total: 50000, Turns: 10, Cost: &localCost},
+	}
+	localAnal := ProviderAnalyticsSummary{
+		Daily: []DailyPoint{
+			{Date: today, Tokens: 50000, Cost: 99.50, HasCost: true, TopModel: "claude-opus-4-6", TopModelTokens: 50000, TopModelCost: 99.50},
+		},
+		Window30dTokens:  50000,
+		Window30dCost:    99.50,
+		Window30dHasCost: true,
+	}
+
+	// Case 1: Remote-only selection where peer is offline / has no rows.
+	// Local rows and local 30d totals MUST be replaced with empty remote totals.
+	emptyFleet := FleetSnapshot{
+		Hosts: []FleetHostSummary{{Host: "lin-omarchy", Local: false, Online: false, Error: "offline"}},
+		Usage: UsageReport{By: "agent"},
+		Daily: nil,
+	}
+	gotRep, gotAnal := tuiApplyFleetSnapshot(localRep, localAnal, emptyFleet, now)
+	assertEq(t, len(gotRep.Rows), 0)
+	assertEq(t, gotRep.Totals.Total, int64(0))
+	assertEq(t, gotAnal.Window30dTokens, int64(0))
+	assertEq(t, gotAnal.Window30dCost, 0.0)
+	assertEq(t, gotAnal.Window30dHasCost, false)
+	for _, pt := range gotAnal.Daily {
+		if pt.TopModel != "" || pt.Tokens != 0 {
+			t.Fatalf("remote-only empty fleet leaked local point: %+v", pt)
+		}
+	}
+
+	// Case 2: Local has zero/unpriced usage; remote-only peer has priced usage.
+	remoteCost := 12.75
+	remoteFleet := FleetSnapshot{
+		Hosts: []FleetHostSummary{{Host: "lin-big-omarchy", Local: false, Online: true}},
+		Usage: UsageReport{
+			By:     "agent",
+			Rows:   []UsageRow{{Key: "codex", Total: 25000, Turns: 5, Cost: &remoteCost}},
+			Totals: UsageRow{Key: "total", Total: 25000, Turns: 5, Cost: &remoteCost},
+		},
+		Daily: []UsageRow{{Key: today, Total: 25000, Turns: 5, Cost: &remoteCost}},
+	}
+	emptyLocalAnal := ProviderAnalyticsSummary{}
+	gotRep2, gotAnal2 := tuiApplyFleetSnapshot(UsageReport{}, emptyLocalAnal, remoteFleet, now)
+	assertEq(t, len(gotRep2.Rows), 1)
+	assertEq(t, gotAnal2.Window30dTokens, int64(25000))
+	assertEq(t, gotAnal2.Window30dCost, 12.75)
+	assertEq(t, gotAnal2.Window30dHasCost, true)
+}
+
+func TestTuiIndependentRefreshScheduling(t *testing.T) {
+	now := int64(1797222000)
+	m := sampleTuiModel(now)
+	// Quotas are fresh (30s old), while provider status and org credits are missing.
+	m.snap.quotaAt = now - 30
+	m.snap.providerStatus = ProviderStatusReport{}
+	m.snap.orgCredits = nil
+
+	assertEq(t, m.shouldRefreshQuota(now), false)
+	assertEq(t, m.shouldRefreshProviderStatus(now), true)
+	assertEq(t, m.shouldRefreshOrgCredits(now, 60), true)
+
+	// Once provider status is fetched (e.g. showing an outage), it stays fresh until its TTL.
+	m.lastProvStatusRefreshAt = now
+	m.snap.providerStatus = ProviderStatusReport{
+		FetchedAt: now,
+		Statuses:  map[string]ProviderStatus{"claude": {Provider: "claude", Indicator: "major", FetchedAt: now}},
+	}
+	assertEq(t, m.shouldRefreshProviderStatus(now+60), false)
+	// After DefaultProviderStatusCacheTTL, ticker triggers refresh independently of quotas.
+	m.snap.quotaAt = now + DefaultProviderStatusCacheTTL - 10 // quotas still fresh
+	assertEq(t, m.shouldRefreshQuota(now+DefaultProviderStatusCacheTTL), false)
+	assertEq(t, m.shouldRefreshProviderStatus(now+DefaultProviderStatusCacheTTL), true)
+
+	// Org credits respects its own custom TTL (e.g. 60s) independently.
+	m.lastOrgCreditsRefreshAt = now
+	m.snap.orgCredits = &OrgCreditReport{
+		FetchedAt: now,
+		Accounts:  []OrgCreditAccount{{Name: "copilot", Provider: "copilot", Status: "ok", FetchedAt: now}},
+	}
+	assertEq(t, m.shouldRefreshOrgCredits(now+30, 60), false)
+	assertEq(t, m.shouldRefreshOrgCredits(now+60, 60), true)
+
+	// Guard against tight-loop retries when a source stays empty after an attempt.
+	m.snap.orgCredits = nil
+	m.lastOrgCreditsRefreshAt = now + 60
+	assertEq(t, m.shouldRefreshOrgCredits(now+62, 60), false)
+	assertEq(t, m.shouldRefreshOrgCredits(now+120, 60), true)
+}

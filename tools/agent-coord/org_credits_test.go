@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -409,13 +411,36 @@ func TestOrgCreditOpenAIAdminAPIAndCodexWhamAndGrants(t *testing.T) {
 	assertEq(t, accWham.Source, "oauth-api")
 	assertEq(t, accWham.Account, "dev@example.com")
 	assertEq(t, accWham.Plan, "team")
-	assertEq(t, accWham.CreditsUnit, "Credits")
+	assertEq(t, accWham.CreditsUnit, "credits")
 	assertEq(t, accWham.CreditsRemaining, 145.50)
-	assertEq(t, accWham.RemainingUSD, 145.50)
+	assertEq(t, accWham.CreditsLimit, 200.0)
+	assertEq(t, accWham.CreditsUsed, 54.5)
+	// WHAM values are Codex credits, never copied into USD totals without conversion.
+	assertEq(t, accWham.RemainingUSD, 0.0)
+	assertEq(t, accWham.UsedUSD, 0.0)
 	assertEq(t, accWham.OverageEnabled, true)
-	assertEq(t, accWham.OverageUsedUSD, 54.5)
-	assertEq(t, accWham.OverageLimitUSD, 200.0)
+	assertEq(t, accWham.OverageUsedUSD, 0.0)
+	assertEq(t, accWham.OverageLimitUSD, 0.0)
 	assertEq(t, accWham.ResetCreditsAvail, 3)
+
+	whamTable := FormatOrgCreditsTable(OrgCreditReport{FetchedAt: now, Accounts: []OrgCreditAccount{accWham}}, now)
+	for _, want := range []string{"200 credits", "54.5 credits", "145.5 credits"} {
+		if !strings.Contains(whamTable, want) {
+			t.Fatalf("WHAM table missing %q:\n%s", want, whamTable)
+		}
+	}
+	for _, bad := range []string{"$145.50", "$200.00", "$54.50", "TOTAL:"} {
+		if strings.Contains(whamTable, bad) {
+			t.Fatalf("WHAM table falsely reported credits as USD (%q):\n%s", bad, whamTable)
+		}
+	}
+	if sumLine := FormatOrgCreditSummaryLine(accWham, now); !strings.Contains(sumLine, "145.5 credits remaining") {
+		t.Fatalf("unexpected WHAM summary line: %q", sumLine)
+	}
+	whamDetails := strings.Join(FormatOrgCreditsDetailLines(accWham, now), "\n")
+	if !strings.Contains(whamDetails, "145.5 credits") || strings.Contains(whamDetails, "$200.00") {
+		t.Fatalf("unexpected WHAM detail lines:\n%s", whamDetails)
+	}
 
 	// Case 3: Configured grant deducting local codex spend.
 	setConst(t, &orgCreditsCodexCreds, func(string) (string, string) { return "", "" })
@@ -478,6 +503,7 @@ func TestOrgCreditCollectParallelCacheNoSecretsAndFormatting(t *testing.T) {
 	setTestHome(t, dir)
 	cacheFile := filepath.Join(dir, "org_credits_cache.json")
 	cfgFile := filepath.Join(dir, "config.toml")
+	t.Setenv("AGENT_COORD_CONFIG", cfgFile)
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC).Unix()
 
 	secrets := []string{
@@ -620,4 +646,263 @@ expires_at = "2027-06-30"
 			t.Fatalf("SECRET LEAKED (%s) in output/cache!", sec)
 		}
 	}
+}
+
+func TestOrgCreditSanitizesTOMLParseErrors(t *testing.T) {
+	dir := t.TempDir()
+	setTestHome(t, dir)
+	cfgFile := filepath.Join(dir, "config.toml")
+	t.Setenv("AGENT_COORD_CONFIG", cfgFile)
+
+	unquotedSecret := "sk-ant-UNQUOTED-SECRET-NEVER-LEAK-7777"
+	badTOML := "[org.credits.oops]\nprovider = \"claude\"\napi_key = " + unquotedSecret + "\n"
+	if err := os.WriteFile(cfgFile, []byte(badTOML), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg := loadOrgCreditConfig(cfgFile)
+	if !cfg.ParseFailed {
+		t.Fatalf("expected ParseFailed=true on syntax error")
+	}
+	if len(cfg.Errors) == 0 {
+		t.Fatalf("expected parse error warning")
+	}
+	joined := strings.Join(cfg.Errors, "\n")
+	if strings.Contains(joined, unquotedSecret) {
+		t.Fatalf("sanitized parse error leaked secret: %s", joined)
+	}
+	if !strings.Contains(joined, "line 3") {
+		t.Fatalf("expected line number in sanitized parse error, got: %s", joined)
+	}
+
+	// Ensure CollectOrgCredits JSON & table output never leak the offending secret.
+	rep := CollectOrgCredits(OrgCreditOptions{
+		ConfigPath: cfgFile,
+		CachePath:  filepath.Join(dir, "cache.json"),
+		CachedOnly: true,
+	}, 1797222000)
+	repJSON, _ := json.Marshal(rep)
+	table := FormatOrgCreditsTable(rep, 1797222000)
+	if strings.Contains(string(repJSON)+table, unquotedSecret) {
+		t.Fatalf("report output leaked unquoted secret")
+	}
+}
+
+func TestOrgCreditCachePeriodValidationPerEntryLocalSpendAndNoRace(t *testing.T) {
+	dir := t.TempDir()
+	setTestHome(t, dir)
+	cacheFile := filepath.Join(dir, "org_credits_cache.json")
+	cfgFile := filepath.Join(dir, "config.toml")
+	t.Setenv("AGENT_COORD_CONFIG", cfgFile)
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC).Unix()
+
+	toml := `
+[org]
+cache_ttl = 300
+period_days = 30
+
+[org.credits.google_weekly]
+provider = "google"
+grant_usd = 100
+period_days = 7
+
+[org.credits.claude_monthly]
+provider = "claude"
+grant_usd = 200
+`
+	if err := os.WriteFile(cfgFile, []byte(toml), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	setConst(t, &orgCreditsClaudeToken, func(string) string { return "" })
+	setConst(t, &orgCreditsCodexCreds, func(string) (string, string) { return "", "" })
+	setConst(t, &orgCreditsRunCmd, func(timeout time.Duration, env []string, name string, args ...string) (string, error) {
+		return "", errors.New("unavailable")
+	})
+
+	var spendMu sync.Mutex
+	spendCalls := map[int]int{}
+	setConst(t, &orgCreditsLocalSpend, func(periodDays int, ts int64) map[string]float64 {
+		spendMu.Lock()
+		spendCalls[periodDays]++
+		spendMu.Unlock()
+		switch periodDays {
+		case 7:
+			return map[string]float64{"gemini": 12.0, "claude": 25.0}
+		case 14:
+			return map[string]float64{"gemini": 20.0, "claude": 40.0}
+		default:
+			return map[string]float64{"gemini": 60.0, "claude": 80.0}
+		}
+	})
+
+	// First non-forced collection: exercises concurrent probes + per-period local spend.
+	rep := CollectOrgCredits(OrgCreditOptions{
+		ConfigPath: cfgFile,
+		CachePath:  cacheFile,
+	}, now)
+
+	byName := map[string]OrgCreditAccount{}
+	for _, a := range rep.Accounts {
+		byName[a.Name] = a
+	}
+	// google_weekly has period_days = 7 -> must deduct 7d gemini spend ($12), NOT 30d ($60).
+	assertEq(t, byName["google_weekly"].PeriodDays, 7)
+	assertEq(t, byName["google_weekly"].UsedUSD, 12.0)
+	assertEq(t, byName["google_weekly"].RemainingUSD, 88.0)
+	// claude_monthly inherits [org] period_days = 30 -> deducts 30d claude spend ($80).
+	assertEq(t, byName["claude_monthly"].PeriodDays, 30)
+	assertEq(t, byName["claude_monthly"].UsedUSD, 80.0)
+	assertEq(t, byName["claude_monthly"].RemainingUSD, 120.0)
+	assertEq(t, spendCalls[7], 1)
+	assertEq(t, spendCalls[30], 1)
+
+	// Re-running with PeriodDays=14 within TTL must NOT reuse 30d claude_monthly cache,
+	// while google_weekly (fixed period_days=7) hits cache without re-collecting 7d spend.
+	rep14 := CollectOrgCredits(OrgCreditOptions{
+		ConfigPath: cfgFile,
+		CachePath:  cacheFile,
+		PeriodDays: 14,
+	}, now+30)
+	byName14 := map[string]OrgCreditAccount{}
+	for _, a := range rep14.Accounts {
+		byName14[a.Name] = a
+	}
+	assertEq(t, byName14["claude_monthly"].PeriodDays, 14)
+	assertEq(t, byName14["claude_monthly"].UsedUSD, 40.0)
+	assertEq(t, byName14["claude_monthly"].RemainingUSD, 160.0)
+	assertEq(t, byName14["google_weekly"].PeriodDays, 7)
+	assertEq(t, byName14["google_weekly"].Source, "cached")
+	assertEq(t, spendCalls[14], 1)
+	assertEq(t, spendCalls[7], 1)
+}
+
+func TestOrgCreditPrunesAndFiltersObsoleteCachedAccounts(t *testing.T) {
+	dir := t.TempDir()
+	setTestHome(t, dir)
+	cacheFile := filepath.Join(dir, "org_credits_cache.json")
+	cfgFile := filepath.Join(dir, "config.toml")
+	t.Setenv("AGENT_COORD_CONFIG", cfgFile)
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC).Unix()
+
+	// Seed cache with default "claude" plus a newly-configured "claude_org",
+	// plus valid "copilot", "openai", "google".
+	seed := &OrgCreditCache{
+		Accounts: map[string]*OrgCreditAccount{
+			"claude":     {Name: "claude", Provider: "claude", Status: "ok", UsedUSD: 100, FetchedAt: now, PeriodDays: 30},
+			"claude_org": {Name: "claude_org", Provider: "claude", Status: "ok", UsedUSD: 50, FetchedAt: now, PeriodDays: 30},
+			"copilot":    {Name: "copilot", Provider: "copilot", Status: "ok", UsedUSD: 10, FetchedAt: now, PeriodDays: 30},
+			"openai":     {Name: "openai", Provider: "openai", Status: "ok", UsedUSD: 20, FetchedAt: now, PeriodDays: 30},
+			"google":     {Name: "google", Provider: "google", Status: "ok", UsedUSD: 5, FetchedAt: now, PeriodDays: 30},
+		},
+	}
+	saveOrgCreditCache(cacheFile, seed)
+
+	// Config replaces default "claude" with named "claude_org".
+	toml := "[org.accounts.claude_org]\nprovider = \"claude\"\n"
+	if err := os.WriteFile(cfgFile, []byte(toml), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	// CachedOrgCreditsSummary must filter out obsolete "claude" and not double-sum it.
+	sum := CachedOrgCreditsSummary(cacheFile)
+	if sum == nil {
+		t.Fatalf("expected non-nil summary")
+	}
+	assertEq(t, len(sum.Accounts), 4)
+	assertEq(t, sum.TotalUsedUSD, 85.0) // 50 + 10 + 20 + 5 (excludes obsolete 100)
+	for _, a := range sum.Accounts {
+		if a.Name == "claude" {
+			t.Fatalf("obsolete cached account 'claude' leaked into summary")
+		}
+	}
+
+	// Provider-filtered CollectOrgCredits("copilot") must prune obsolete "claude"
+	// using the full target set, while keeping valid "claude_org", "openai", "google".
+	setConst(t, &orgCreditsRunCmd, func(timeout time.Duration, env []string, name string, args ...string) (string, error) {
+		return "", errors.New("unavailable")
+	})
+	setConst(t, &orgCreditsLocalSpend, func(int, int64) map[string]float64 { return nil })
+	_ = CollectOrgCredits(OrgCreditOptions{
+		ConfigPath:     cfgFile,
+		CachePath:      cacheFile,
+		ProviderFilter: "copilot",
+	}, now+10)
+
+	reloaded := loadOrgCreditCache(cacheFile)
+	if _, exists := reloaded.Accounts["claude"]; exists {
+		t.Fatalf("obsolete 'claude' should have been pruned from cache")
+	}
+	for _, keep := range []string{"claude_org", "copilot", "openai", "google"} {
+		if _, exists := reloaded.Accounts[keep]; !exists {
+			t.Fatalf("provider-filtered collection wrongly pruned valid target %q", keep)
+		}
+	}
+}
+
+func TestCmdCreditsRespectsConfigPeriodDaysWhenFlagOmitted(t *testing.T) {
+	dir := t.TempDir()
+	setTestHome(t, dir)
+	cfgFile := filepath.Join(dir, "config.toml")
+	cacheFile := filepath.Join(dir, "org_credits_cache.json")
+	t.Setenv("AGENT_COORD_CONFIG", cfgFile)
+	setConst(t, &orgCreditsCachePath, func() string { return cacheFile })
+	setConst(t, &orgCreditsClaudeToken, func(string) string { return "" })
+	setConst(t, &orgCreditsCodexCreds, func(string) (string, string) { return "", "" })
+	setConst(t, &orgCreditsRunCmd, func(timeout time.Duration, env []string, name string, args ...string) (string, error) {
+		return "", errors.New("unavailable")
+	})
+
+	toml := `
+[org]
+period_days = 14
+
+[org.credits.google_grant]
+provider = "google"
+grant_usd = 100
+`
+	if err := os.WriteFile(cfgFile, []byte(toml), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	setConst(t, &orgCreditsLocalSpend, func(periodDays int, _ int64) map[string]float64 {
+		return map[string]float64{"gemini": float64(periodDays)}
+	})
+
+	// Omitted --days must honor [org] period_days = 14.
+	argsDefault, err := parseArgs([]string{"credits", "--provider", "google", "--json"})
+	if err != nil {
+		t.Fatalf("parseArgs: %v", err)
+	}
+	assertEq(t, argsDefault.DaysSet, false)
+	var buf bytes.Buffer
+	setConst(t, &stdout, io.Writer(&buf))
+	if err := cmdCredits(argsDefault); err != nil {
+		t.Fatalf("cmdCredits default: %v", err)
+	}
+	var repDefault OrgCreditReport
+	if err := json.Unmarshal(buf.Bytes(), &repDefault); err != nil {
+		t.Fatalf("unmarshal default: %v", err)
+	}
+	assertEq(t, len(repDefault.Accounts), 1)
+	assertEq(t, repDefault.Accounts[0].PeriodDays, 14)
+	assertEq(t, repDefault.Accounts[0].UsedUSD, 14.0)
+
+	// Explicit --days 7 must override [org] period_days = 14.
+	argsExplicit, err := parseArgs([]string{"credits", "--provider", "google", "--days", "7", "--json"})
+	if err != nil {
+		t.Fatalf("parseArgs explicit: %v", err)
+	}
+	assertEq(t, argsExplicit.DaysSet, true)
+	buf.Reset()
+	if err := cmdCredits(argsExplicit); err != nil {
+		t.Fatalf("cmdCredits explicit: %v", err)
+	}
+	var repExplicit OrgCreditReport
+	if err := json.Unmarshal(buf.Bytes(), &repExplicit); err != nil {
+		t.Fatalf("unmarshal explicit: %v", err)
+	}
+	assertEq(t, len(repExplicit.Accounts), 1)
+	assertEq(t, repExplicit.Accounts[0].PeriodDays, 7)
+	assertEq(t, repExplicit.Accounts[0].UsedUSD, 7.0)
 }

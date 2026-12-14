@@ -161,41 +161,46 @@ type tuiSnapshot struct {
 }
 
 type tuiModel struct {
-	tab               tuiTab
-	winIdx            int // index into tuiWindows (default 1 = 7d)
-	groupIdx          int // index into tuiUsageGroups (default 0 = agent)
-	agentIdx          int // 0 = all, 1..len(AgentKinds)
-	drillFromAgent    bool
-	showBedside       bool
-	chartByCost       bool
-	fleetEnabled      bool
-	hostsSpec         string
-	fleetPeers        []string
-	fleetCache        *FleetCache
-	showHelp          bool
-	detailOpen        [tuiTabCount]bool
-	jobViewOpen       bool
-	jobViewJob        TuiJobSummary
-	jobViewSeries     *TuiJobSeries
-	jobViewNeedsFetch bool
-	cursor            [tuiTabCount]int
-	scroll            [tuiTabCount]int
-	localOnly         bool
-	bedsideDir        string
-	prCoordDirs       []string
-	jobsDir           string
-	snap              tuiSnapshot
-	refreshingUsage   bool
-	usagePending      bool
-	refreshingQuota   bool
-	trendDayIdx       int
-	trendPinned       bool
-	notice            string
-	devBar            string
-	privacy           int
-	mouseEnabled      bool
-	layout            tuiLayout
-	quit              bool
+	tab                     tuiTab
+	winIdx                  int // index into tuiWindows (default 1 = 7d)
+	groupIdx                int // index into tuiUsageGroups (default 0 = agent)
+	agentIdx                int // 0 = all, 1..len(AgentKinds)
+	drillFromAgent          bool
+	showBedside             bool
+	chartByCost             bool
+	fleetEnabled            bool
+	hostsSpec               string
+	fleetPeers              []string
+	fleetCache              *FleetCache
+	showHelp                bool
+	detailOpen              [tuiTabCount]bool
+	jobViewOpen             bool
+	jobViewJob              TuiJobSummary
+	jobViewSeries           *TuiJobSeries
+	jobViewNeedsFetch       bool
+	cursor                  [tuiTabCount]int
+	scroll                  [tuiTabCount]int
+	localOnly               bool
+	bedsideDir              string
+	prCoordDirs             []string
+	jobsDir                 string
+	snap                    tuiSnapshot
+	refreshingUsage         bool
+	usagePending            bool
+	refreshingQuota         bool
+	refreshingProvStatus    bool
+	refreshingOrgCredits    bool
+	lastQuotaRefreshAt      int64
+	lastProvStatusRefreshAt int64
+	lastOrgCreditsRefreshAt int64
+	trendDayIdx             int
+	trendPinned             bool
+	notice                  string
+	devBar                  string
+	privacy                 int
+	mouseEnabled            bool
+	layout                  tuiLayout
+	quit                    bool
 }
 
 func newTuiModel(a *Args, cfg *ElasticConfig) *tuiModel {
@@ -1526,6 +1531,91 @@ func (m *tuiModel) quotaAgeSec() int64 {
 func (m *tuiModel) quotaIsStale() bool {
 	age := m.quotaAgeSec()
 	return age > DefaultQuotaCacheTTL
+}
+
+func (m *tuiModel) shouldRefreshQuota(now int64) bool {
+	if m.refreshingQuota {
+		return false
+	}
+	if m.lastQuotaRefreshAt > 0 && (now-m.lastQuotaRefreshAt) < DefaultQuotaCacheTTL {
+		return false
+	}
+	return len(m.snap.quotas) == 0 || m.snap.quotaAt <= 0 || (now-m.snap.quotaAt) >= DefaultQuotaCacheTTL
+}
+
+func (m *tuiModel) shouldRefreshProviderStatus(now int64) bool {
+	if m.refreshingProvStatus {
+		return false
+	}
+	if m.lastProvStatusRefreshAt > 0 && (now-m.lastProvStatusRefreshAt) < DefaultProviderStatusCacheTTL {
+		return false
+	}
+	return len(m.snap.providerStatus.Statuses) == 0 || m.snap.providerStatus.FetchedAt <= 0 || (now-m.snap.providerStatus.FetchedAt) >= DefaultProviderStatusCacheTTL
+}
+
+func (m *tuiModel) shouldRefreshOrgCredits(now, ttl int64) bool {
+	if m.refreshingOrgCredits {
+		return false
+	}
+	if ttl <= 0 {
+		ttl = DefaultOrgCreditsCacheTTL
+	}
+	if m.lastOrgCreditsRefreshAt > 0 && (now-m.lastOrgCreditsRefreshAt) < ttl {
+		return false
+	}
+	return m.snap.orgCredits == nil || len(m.snap.orgCredits.Accounts) == 0 || m.snap.orgCredits.FetchedAt <= 0 || (now-m.snap.orgCredits.FetchedAt) >= ttl
+}
+
+func orgCreditsCacheTTL() int64 {
+	cfg := loadOrgCreditConfig(orgCreditConfigPath())
+	if cfg != nil && cfg.CacheTTL > 0 {
+		return int64(cfg.CacheTTL)
+	}
+	return DefaultOrgCreditsCacheTTL
+}
+
+// tuiApplyFleetSnapshot replaces local usage and 30-day trend analytics with
+// the selected fleet snapshot unconditionally (even when empty, e.g. offline
+// remote-only peers), so local machine totals never leak into remote-only views.
+func tuiApplyFleetSnapshot(rep UsageReport, allAnal ProviderAnalyticsSummary, fs FleetSnapshot, now int64) (UsageReport, ProviderAnalyticsSummary) {
+	rep = fs.Usage
+	includesLocal := false
+	for _, h := range fs.Hosts {
+		if h.Local {
+			includesLocal = true
+			break
+		}
+	}
+	var localByDate map[string]DailyPoint
+	if includesLocal && len(allAnal.Daily) > 0 {
+		localByDate = make(map[string]DailyPoint, len(allAnal.Daily))
+		for _, lp := range allAnal.Daily {
+			localByDate[lp.Date] = lp
+		}
+	}
+	fleetDaily := BuildDailySeriesFromRows(fs.Daily, 30, now)
+	var totTok int64
+	var totCost float64
+	hasCost := false
+	for i := range fleetDaily {
+		if includesLocal {
+			if lp, ok := localByDate[fleetDaily[i].Date]; ok && fleetDaily[i].TopModel == "" && lp.TopModel != "" {
+				fleetDaily[i].TopModel = lp.TopModel
+				fleetDaily[i].TopModelTokens = lp.TopModelTokens
+				fleetDaily[i].TopModelCost = lp.TopModelCost
+			}
+		}
+		totTok += fleetDaily[i].Tokens
+		if fleetDaily[i].HasCost {
+			totCost += fleetDaily[i].Cost
+			hasCost = true
+		}
+	}
+	allAnal.Daily = fleetDaily
+	allAnal.Window30dTokens = totTok
+	allAnal.Window30dCost = totCost
+	allAnal.Window30dHasCost = hasCost
+	return rep, allAnal
 }
 
 func (m *tuiModel) quotaRightNote(compact bool) string {
@@ -3271,9 +3361,20 @@ func cmdTUI(a *Args) error {
 		m.snap.providerStatus = LoadProviderStatusCache("")
 		m.snap.orgCredits = CachedOrgCreditsSummary("")
 		m.snap.loadedQuotas = true
-		if len(m.snap.quotas) == 0 && a.Refresh {
-			m.snap.quotas, m.snap.quotaAt = tuiFetchLiveQuotas(cfg, tr, true, now)
-			m.snap.providerStatus = CollectProviderStatus("", nil, true, now)
+		if a.Refresh {
+			if len(m.snap.quotas) == 0 {
+				m.snap.quotas, m.snap.quotaAt = tuiFetchLiveQuotas(cfg, tr, true, now)
+			}
+			if len(m.snap.providerStatus.Statuses) == 0 {
+				m.snap.providerStatus = CollectProviderStatus("", nil, true, now)
+			}
+			if m.snap.orgCredits == nil || len(m.snap.orgCredits.Accounts) == 0 {
+				cr := CollectOrgCredits(OrgCreditOptions{
+					ConfigPath: orgCreditConfigPath(),
+					Refresh:    true,
+				}, now)
+				m.snap.orgCredits = &cr
+			}
 		}
 		// Load initial usage before replaying keys so Enter drill-downs see rows.
 		rep, linked, bds, brows, berr := tuiFetchUsageData(tr, m.sinceSecs(), m.usageBy(), m.filterAgent(), m.jobsDir, m.bedsideDir, m.prCoordDirs, m.showBedside, true, now)
@@ -3384,9 +3485,13 @@ func cmdTUI(a *Args) error {
 		series TuiJobSeries
 	}
 	type quotaMsg struct {
-		quotas  []AccountQuota
-		at      int64
+		quotas []AccountQuota
+		at     int64
+	}
+	type provStatusMsg struct {
 		pStatus ProviderStatusReport
+	}
+	type orgCreditsMsg struct {
 		credits *OrgCreditReport
 	}
 	type statusMsg struct {
@@ -3400,6 +3505,8 @@ func cmdTUI(a *Args) error {
 
 	usageCh := make(chan usageMsg, 2)
 	quotaCh := make(chan quotaMsg, 2)
+	provStatusCh := make(chan provStatusMsg, 2)
+	orgCreditsCh := make(chan orgCreditsMsg, 2)
 	statusCh := make(chan statusMsg, 2)
 	storageCh := make(chan storageMsg, 1)
 	jobSeriesCh := make(chan jobSeriesMsg, 2)
@@ -3458,35 +3565,7 @@ func cmdTUI(a *Args) error {
 					return
 				}
 				fSnap = &fs
-				if len(fs.Usage.Rows) > 0 {
-					rep = fs.Usage
-				}
-				if len(fs.Daily) > 0 {
-					localByDate := make(map[string]DailyPoint, len(allAnal.Daily))
-					for _, lp := range allAnal.Daily {
-						localByDate[lp.Date] = lp
-					}
-					fleetDaily := BuildDailySeriesFromRows(fs.Daily, 30, t)
-					var totTok int64
-					var totCost float64
-					hasCost := false
-					for i := range fleetDaily {
-						if lp, ok := localByDate[fleetDaily[i].Date]; ok && fleetDaily[i].TopModel == "" && lp.TopModel != "" {
-							fleetDaily[i].TopModel = lp.TopModel
-							fleetDaily[i].TopModelTokens = lp.TopModelTokens
-							fleetDaily[i].TopModelCost = lp.TopModelCost
-						}
-						totTok += fleetDaily[i].Tokens
-						if fleetDaily[i].HasCost {
-							totCost += fleetDaily[i].Cost
-							hasCost = true
-						}
-					}
-					allAnal.Daily = fleetDaily
-					allAnal.Window30dTokens = totTok
-					allAnal.Window30dCost = totCost
-					allAnal.Window30dHasCost = hasCost
-				}
+				rep, allAnal = tuiApplyFleetSnapshot(rep, allAnal, fs, t)
 			}
 			usageCh <- usageMsg{
 				seq: seq, rep: rep, by: by, agent: fa, sinceLbl: sinceLbl, fleet: useFleet,
@@ -3501,16 +3580,38 @@ func cmdTUI(a *Args) error {
 			return
 		}
 		m.refreshingQuota = true
+		m.lastQuotaRefreshAt = time.Now().Unix()
 		go func() {
 			t := time.Now().Unix()
 			q, at := tuiFetchLiveQuotas(cfg, tr, force, t)
+			quotaCh <- quotaMsg{quotas: q, at: at}
+		}()
+	}
+	startProviderStatusRefresh := func(force bool) {
+		if m.refreshingProvStatus {
+			return
+		}
+		m.refreshingProvStatus = true
+		m.lastProvStatusRefreshAt = time.Now().Unix()
+		go func() {
+			t := time.Now().Unix()
 			pSt := CollectProviderStatus("", nil, force, t)
+			provStatusCh <- provStatusMsg{pStatus: pSt}
+		}()
+	}
+	startOrgCreditsRefresh := func(force bool) {
+		if m.refreshingOrgCredits {
+			return
+		}
+		m.refreshingOrgCredits = true
+		m.lastOrgCreditsRefreshAt = time.Now().Unix()
+		go func() {
+			t := time.Now().Unix()
 			credRep := CollectOrgCredits(OrgCreditOptions{
-				ConfigPath:    ConfigFile,
-				Refresh:       force,
-				LocalSpendUSD: CollectLocalSpendUSD(DefaultOrgCreditsDays, t),
+				ConfigPath: orgCreditConfigPath(),
+				Refresh:    force,
 			}, t)
-			quotaCh <- quotaMsg{quotas: q, at: at, pStatus: pSt, credits: &credRep}
+			orgCreditsCh <- orgCreditsMsg{credits: &credRep}
 		}()
 	}
 	startStatusRefresh := func() {
@@ -3544,11 +3645,17 @@ func cmdTUI(a *Args) error {
 	startStatusRefresh()
 	startUsageRefresh(true, true)
 	startStorageScan()
-	// Auto-refresh live quotas, org credits, and provider status when cache is
-	// missing or older than the 5-minute TTL (never stalling frame 0).
-	staleQuota := m.snap.quotaAt == 0 || (now-m.snap.quotaAt) > DefaultQuotaCacheTTL
-	if len(m.snap.quotas) == 0 || a.Refresh || staleQuota {
+	// Auto-refresh live quotas, provider status, and org credits independently
+	// according to their own TTLs (never stalling frame 0).
+	orgCreditsTTL := orgCreditsCacheTTL()
+	if a.Refresh || m.shouldRefreshQuota(now) {
 		startQuotaRefresh(a.Refresh)
+	}
+	if a.Refresh || m.shouldRefreshProviderStatus(now) {
+		startProviderStatusRefresh(a.Refresh)
+	}
+	if a.Refresh || m.shouldRefreshOrgCredits(now, orgCreditsTTL) {
+		startOrgCreditsRefresh(a.Refresh)
 	}
 
 	interval := 2 * time.Second
@@ -3598,14 +3705,26 @@ func cmdTUI(a *Args) error {
 				startUsageRefresh(true, false)
 				startStorageScan()
 				nowRef := time.Now().Unix()
+				orgCreditsTTL = orgCreditsCacheTTL()
 				m.snap.quotas, m.snap.quotaAt = tuiFetchCachedQuotas(cfg, nowRef)
+				m.snap.providerStatus = LoadProviderStatusCache("")
+				m.snap.orgCredits = CachedOrgCreditsSummary("")
 				m.snap.now = nowRef
-				if len(m.snap.quotas) == 0 || m.quotaIsStale() {
+				if m.shouldRefreshQuota(nowRef) {
 					startQuotaRefresh(false)
+				}
+				if m.shouldRefreshProviderStatus(nowRef) {
+					startProviderStatusRefresh(false)
+				}
+				if m.shouldRefreshOrgCredits(nowRef, orgCreditsTTL) {
+					startOrgCreditsRefresh(false)
 				}
 			}
 			if forceQ {
+				orgCreditsTTL = orgCreditsCacheTTL()
 				startQuotaRefresh(true)
+				startProviderStatusRefresh(true)
+				startOrgCreditsRefresh(true)
 			}
 			if m.jobViewOpen && m.jobViewNeedsFetch {
 				startJobSeriesFetch()
@@ -3666,12 +3785,18 @@ func cmdTUI(a *Args) error {
 			m.snap.loadedQuotas = true
 			m.snap.quotas = msg.quotas
 			m.snap.quotaAt = msg.at
-			m.snap.providerStatus = msg.pStatus
-			if msg.credits != nil {
-				m.snap.orgCredits = msg.credits
-			}
 			if m.notice == "refreshing live quotas..." {
 				m.notice = ""
+			}
+			draw()
+		case msg := <-provStatusCh:
+			m.refreshingProvStatus = false
+			m.snap.providerStatus = msg.pStatus
+			draw()
+		case msg := <-orgCreditsCh:
+			m.refreshingOrgCredits = false
+			if msg.credits != nil {
+				m.snap.orgCredits = msg.credits
 			}
 			draw()
 		case msg := <-statusCh:
@@ -3690,6 +3815,19 @@ func cmdTUI(a *Args) error {
 			startStatusRefresh()
 			if tickCount%15 == 0 && !m.refreshingUsage {
 				startUsageRefresh(true, false)
+			}
+			nowTick := time.Now().Unix()
+			if tickCount%30 == 0 {
+				orgCreditsTTL = orgCreditsCacheTTL()
+			}
+			if m.shouldRefreshQuota(nowTick) {
+				startQuotaRefresh(false)
+			}
+			if m.shouldRefreshProviderStatus(nowTick) {
+				startProviderStatusRefresh(false)
+			}
+			if m.shouldRefreshOrgCredits(nowTick, orgCreditsTTL) {
+				startOrgCreditsRefresh(false)
 			}
 		}
 	}

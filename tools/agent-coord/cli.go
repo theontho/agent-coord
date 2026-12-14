@@ -483,6 +483,7 @@ type Args struct {
 	Peaks                  *string
 	Last                   int
 	Days                   float64
+	DaysSet                bool
 	By                     string
 	Top                    int
 	To                     string
@@ -754,7 +755,15 @@ func optionsFor(action string) ([]option, []string) {
 			flagOpt("--json", func(a *Args) *bool { return &a.JSON }))
 	case "report":
 		opts = append(opts,
-			valueOpt("--days", parseFloatArg, func(a *Args) *float64 { return &a.Days }),
+			option{name: "--days", set: func(a *Args, v string) error {
+				x, err := parseFloatArg(v)
+				if err != nil {
+					return err
+				}
+				a.Days = x
+				a.DaysSet = true
+				return nil
+			}},
 			choiceOpt("--by", []string{"label", "as", "repo"}, func(a *Args) *string { return &a.By }),
 			valueOpt("--top", parseIntArg, func(a *Args) *int { return &a.Top }),
 			flagOpt("--bedside", func(a *Args) *bool { return &a.Bedside }),
@@ -764,7 +773,15 @@ func optionsFor(action string) ([]option, []string) {
 	case "jobs":
 		opts = append(opts,
 			ptrOpt("--since", parseDuration, func(a *Args) **float64 { return &a.Since }),
-			valueOpt("--days", parseFloatArg, func(a *Args) *float64 { return &a.Days }),
+			option{name: "--days", set: func(a *Args, v string) error {
+				x, err := parseFloatArg(v)
+				if err != nil {
+					return err
+				}
+				a.Days = x
+				a.DaysSet = true
+				return nil
+			}},
 			option{name: "--by", set: func(a *Args, v string) error {
 				choices := []string{"label", "as", "repo"}
 				if !contains(choices, v) {
@@ -853,7 +870,15 @@ func optionsFor(action string) ([]option, []string) {
 	case "credits":
 		opts = append(opts,
 			strOpt("--provider", func(a *Args) *string { return &a.Provider }),
-			valueOpt("--days", parseFloatArg, func(a *Args) *float64 { return &a.Days }),
+			option{name: "--days", set: func(a *Args, v string) error {
+				x, err := parseFloatArg(v)
+				if err != nil {
+					return err
+				}
+				a.Days = x
+				a.DaysSet = true
+				return nil
+			}},
 			flagOpt("--refresh", func(a *Args) *bool { return &a.Refresh }),
 			flagOpt("--cached", func(a *Args) *bool { return &a.Cached }),
 			flagOpt("--json", func(a *Args) *bool { return &a.JSON }))

@@ -554,3 +554,37 @@ func TestStorageScanner(t *testing.T) {
 		}
 	}
 }
+
+func TestScanAgentStorageDeduplicatesOverlappingRoots(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	codexRoot := filepath.Join(home, ".codex")
+	codexWork := filepath.Join(codexRoot, "work")
+	codexSibling := filepath.Join(home, ".codex-extra")
+	t.Setenv("CODEX_HOME", codexWork)
+
+	writeSizedFile(t, filepath.Join(codexRoot, "top.jsonl"), 1000)
+	writeSizedFile(t, filepath.Join(codexWork, "nested.jsonl"), 2500)
+	writeSizedFile(t, filepath.Join(codexSibling, "other.jsonl"), 500)
+
+	// existingUniquePaths must drop descendant .codex/work covered by .codex,
+	// while keeping sibling .codex-extra whose name merely shares a string prefix.
+	uniq := existingUniquePaths([]string{codexWork, codexRoot, codexSibling})
+	if len(uniq) != 2 || uniq[0] != codexRoot || uniq[1] != codexSibling {
+		t.Fatalf("existingUniquePaths = %v, want [%s %s]", uniq, codexRoot, codexSibling)
+	}
+
+	// ScanAgentStorage must count nested.jsonl once (3500 bytes, 2 files, not 6000 / 3).
+	rep := ScanAgentStorage(home, 1000)
+	if len(rep.Entries) != 1 || rep.Entries[0].Agent != "codex" {
+		t.Fatalf("unexpected entries: %+v", rep.Entries)
+	}
+	if rep.Entries[0].Bytes != 3500 || rep.Entries[0].Files != 2 {
+		t.Fatalf("overlapping root double-counted: bytes=%d files=%d (want 3500, 2)", rep.Entries[0].Bytes, rep.Entries[0].Files)
+	}
+	if len(rep.Entries[0].Paths) != 1 || rep.Entries[0].Paths[0] != codexRoot {
+		t.Fatalf("codex paths = %v, want [%s]", rep.Entries[0].Paths, codexRoot)
+	}
+}

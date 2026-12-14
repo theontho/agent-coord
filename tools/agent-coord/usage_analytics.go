@@ -1133,9 +1133,29 @@ type storageAgentSpec struct {
 	paths []string
 }
 
+func isDescendantPath(ancestorDir, candidate string) bool {
+	a, err1 := filepath.Abs(ancestorDir)
+	c, err2 := filepath.Abs(candidate)
+	if err1 != nil || err2 != nil {
+		a, c = filepath.Clean(ancestorDir), filepath.Clean(candidate)
+	}
+	rel, err := filepath.Rel(a, c)
+	if err != nil {
+		return false
+	}
+	if rel == "" || rel == "." || rel == ".." {
+		return false
+	}
+	return !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
 func existingUniquePaths(candidates []string) []string {
+	type pathEntry struct {
+		path  string
+		isDir bool
+	}
 	seen := make(map[string]bool, len(candidates))
-	var out []string
+	var existing []pathEntry
 	for _, p := range candidates {
 		p = strings.TrimSpace(p)
 		if p == "" {
@@ -1150,7 +1170,32 @@ func existingUniquePaths(candidates []string) []string {
 		if err != nil || info.Mode()&os.ModeSymlink != 0 {
 			continue
 		}
-		out = append(out, clean)
+		existing = append(existing, pathEntry{path: clean, isDir: info.IsDir()})
+	}
+	// Sort shortest paths first so any ancestor directory precedes its descendants.
+	sort.Slice(existing, func(i, j int) bool {
+		if len(existing[i].path) != len(existing[j].path) {
+			return len(existing[i].path) < len(existing[j].path)
+		}
+		return existing[i].path < existing[j].path
+	})
+	var keptDirs []string
+	var out []string
+	for _, e := range existing {
+		covered := false
+		for _, anc := range keptDirs {
+			if isDescendantPath(anc, e.path) {
+				covered = true
+				break
+			}
+		}
+		if covered {
+			continue
+		}
+		out = append(out, e.path)
+		if e.isDir {
+			keptDirs = append(keptDirs, e.path)
+		}
 	}
 	sort.Strings(out)
 	return out

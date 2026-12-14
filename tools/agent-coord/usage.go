@@ -1141,7 +1141,22 @@ func humanCost(c *float64, unpriced bool) string {
 }
 
 func cmdUsage(a *Args) error {
-	if a.Hosts != "" {
+	if strings.TrimSpace(a.Hosts) != "" {
+		if a.Sessions {
+			return fail("agent-coord usage: --sessions is not supported with --hosts")
+		}
+		if a.UsageBy == "pr" {
+			return fail("agent-coord usage: --by pr is not supported with --hosts (use agent, model, repo, or day)")
+		}
+		if a.Storage {
+			return fail("agent-coord usage: --storage is not supported with --hosts")
+		}
+		if a.Bedside || a.BedsideCompare || a.BedsideDir != "" {
+			return fail("agent-coord usage: --bedside flags are not supported with --hosts")
+		}
+		if a.Live {
+			return fail("agent-coord usage: --live is not supported with --hosts")
+		}
 		return cmdFleet(a)
 	}
 	if a.Storage {

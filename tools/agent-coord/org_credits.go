@@ -44,7 +44,10 @@ const (
 // filtered out or overridden by [org.accounts.*] / [org.credits.*].
 var DefaultOrgCreditProviders = []string{"copilot", "claude", "openai", "google"}
 
-var orgEnvVarNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+var (
+	orgEnvVarNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	tomlLinePrefixRe     = regexp.MustCompile(`^line \d+:`)
+)
 
 // OrgCreditEntryConfig represents one [org.accounts.NAME] or [org.credits.NAME]
 // table from config.toml. Never stores plaintext secrets; APIKeyEnv holds only
@@ -68,11 +71,12 @@ type OrgCreditEntryConfig struct {
 // OrgCreditConfig holds [org], [org.accounts.NAME], and [org.credits.NAME]
 // entries parsed from ~/.config/agent-coord/config.toml.
 type OrgCreditConfig struct {
-	CacheTTL   float64                          // seconds; 0 -> DefaultOrgCreditsCacheTTL
-	PeriodDays int                              // lookback days; 0 -> DefaultOrgCreditsDays
-	Accounts   map[string]*OrgCreditEntryConfig // [org.accounts.NAME]
-	Credits    map[string]*OrgCreditEntryConfig // [org.credits.NAME]
-	Errors     []string
+	CacheTTL    float64                          // seconds; 0 -> DefaultOrgCreditsCacheTTL
+	PeriodDays  int                              // lookback days; 0 -> DefaultOrgCreditsDays
+	Accounts    map[string]*OrgCreditEntryConfig // [org.accounts.NAME]
+	Credits     map[string]*OrgCreditEntryConfig // [org.credits.NAME]
+	Errors      []string
+	ParseFailed bool // true when config.toml failed TOML parsing
 }
 
 // OrgCreditAccount is the credit/spend snapshot for one organization, API
@@ -125,14 +129,15 @@ type OrgCreditReport struct {
 // OrgCreditOptions controls how CollectOrgCredits discovers, probes, and caches
 // provider credit and org-spend data.
 type OrgCreditOptions struct {
-	ConfigPath     string             // path to config.toml; defaults to ConfigFile when Config == nil
-	Config         *OrgCreditConfig   // optional preloaded config (takes precedence over ConfigPath)
-	CachePath      string             // defaults to orgCreditsCachePath()
-	ProviderFilter string             // comma-separated provider or account names
-	Refresh        bool               // bypass cache and probe live
-	CachedOnly     bool               // read cache only (zero network/subprocess calls)
-	PeriodDays     int                // default 30
-	LocalSpendUSD  map[string]float64 // optional local usage USD spend keyed by agent kind
+	ConfigPath         string                     // path to config.toml; defaults to orgCreditConfigPath() when Config == nil
+	Config             *OrgCreditConfig           // optional preloaded config (takes precedence over ConfigPath)
+	CachePath          string                     // defaults to orgCreditsCachePath()
+	ProviderFilter     string                     // comma-separated provider or account names
+	Refresh            bool                       // bypass cache and probe live
+	CachedOnly         bool                       // read cache only (zero network/subprocess calls)
+	PeriodDays         int                        // explicit override; 0 -> [org] period_days or DefaultOrgCreditsDays
+	LocalSpendUSD      map[string]float64         // optional local usage USD spend for the base PeriodDays
+	LocalSpendByPeriod map[int]map[string]float64 // optional local usage USD spend keyed by effective period days
 }
 
 // Injectable hooks for deterministic unit tests (never touch live endpoints or
@@ -162,7 +167,28 @@ var (
 	}
 	orgCreditsClaudeToken = claudeOAuthToken
 	orgCreditsCodexCreds  = codexOAuthCreds
+	orgCreditsLocalSpend  = CollectLocalSpendUSD
 )
+
+func orgCreditConfigPath() string {
+	if ConfigFile != "" && ConfigFile != defaultFleetConfigFile {
+		return ConfigFile
+	}
+	if v := strings.TrimSpace(os.Getenv("AGENT_COORD_CONFIG")); v != "" {
+		return v
+	}
+	return configFile()
+}
+
+func sanitizeTOMLParseError(err error) string {
+	if err == nil {
+		return ""
+	}
+	if prefix := tomlLinePrefixRe.FindString(err.Error()); prefix != "" {
+		return fmt.Sprintf("invalid TOML syntax (%s)", strings.TrimSuffix(prefix, ":"))
+	}
+	return "invalid TOML syntax"
+}
 
 // ---------------------------------------------------------------- config loading
 
@@ -186,7 +212,8 @@ func loadOrgCreditConfig(configPath string) *OrgCreditConfig {
 	}
 	data, err := parseTOML(string(text))
 	if err != nil {
-		cfg.Errors = append(cfg.Errors, fmt.Sprintf("%s: %v", configPath, err))
+		cfg.ParseFailed = true
+		cfg.Errors = append(cfg.Errors, fmt.Sprintf("%s: %s", configPath, sanitizeTOMLParseError(err)))
 		return cfg
 	}
 	rawOrg, ok := data["org"]
@@ -1685,12 +1712,10 @@ func parseCodexWhamCreditsJSON(raw []byte, acc *OrgCreditAccount) bool {
 	}
 	if ind != nil && ind.Limit != nil && *ind.Limit > 0 {
 		acc.OverageEnabled = true
-		acc.OverageLimitUSD = round(*ind.Limit, 2)
+		acc.CreditsUnit = "credits"
+		acc.CreditsLimit = round(*ind.Limit, 2)
 		if ind.Used != nil && *ind.Used > 0 {
-			acc.OverageUsedUSD = round(*ind.Used, 2)
-			if acc.UsedUSD == 0 {
-				acc.UsedUSD = acc.OverageUsedUSD
-			}
+			acc.CreditsUsed = round(*ind.Used, 2)
 		}
 		if acc.CreditExpiresAt == 0 {
 			if ind.ResetsAt > 0 {
@@ -1704,14 +1729,11 @@ func parseCodexWhamCreditsJSON(raw []byte, acc *OrgCreditAccount) bool {
 		appendOrgNote(acc, "spend control limit reached")
 	}
 	if doc.Credits != nil && doc.Credits.HasCredits {
-		acc.CreditsUnit = "Credits"
+		acc.CreditsUnit = "credits"
 		if doc.Credits.Unlimited {
 			appendOrgNote(acc, "unlimited Codex credits")
 		} else if bal, ok := orgParseFloat(doc.Credits.Balance); ok && bal >= 0 {
 			acc.CreditsRemaining = round(bal, 2)
-			if acc.RemainingUSD == 0 {
-				acc.RemainingUSD = round(bal, 2)
-			}
 		}
 		if doc.Credits.OverageLimitReached {
 			appendOrgNote(acc, "overage limit reached")
@@ -1721,7 +1743,7 @@ func parseCodexWhamCreditsJSON(raw []byte, acc *OrgCreditAccount) bool {
 		acc.ResetCreditsAvail = doc.RateLimitResetCredits.Available
 		acc.ResetCreditsExpiry = parseOrgTimestamp(doc.RateLimitResetCredits.ExpiresAt)
 	}
-	return acc.Account != "" || acc.Plan != "" || acc.CreditsRemaining > 0 || acc.OverageLimitUSD > 0
+	return acc.Account != "" || acc.Plan != "" || acc.CreditsRemaining > 0 || acc.CreditsLimit > 0 || acc.CreditsUsed > 0
 }
 
 func probeOpenAIOrgCredits(name string, cfg *OrgCreditEntryConfig, localSpendUSD map[string]float64, periodDays int, now int64) OrgCreditAccount {
@@ -1808,7 +1830,7 @@ func probeOpenAIOrgCredits(name string, cfg *OrgCreditEntryConfig, localSpendUSD
 
 	if gotOAuth {
 		acc.Source = "oauth-api"
-		if acc.CreditsRemaining > 0 || acc.OverageEnabled || acc.ResetCreditsAvail > 0 {
+		if acc.CreditsRemaining > 0 || acc.CreditsLimit > 0 || acc.OverageEnabled || acc.ResetCreditsAvail > 0 {
 			acc.Status = "ok"
 		} else {
 			acc.Status = "info"
@@ -1986,6 +2008,22 @@ func resolveOrgCreditTargets(cfg *OrgCreditConfig, providerFilter string) []orgC
 	return targets
 }
 
+func validOrgCreditTargetProviders(cfg *OrgCreditConfig) map[string]string {
+	full := resolveOrgCreditTargets(cfg, "")
+	valid := make(map[string]string, len(full))
+	for _, t := range full {
+		valid[t.name] = t.provider
+	}
+	return valid
+}
+
+func effectiveOrgCreditPeriodDays(tgt orgCreditTarget, baseDays int) int {
+	if tgt.cfg != nil && tgt.cfg.PeriodDays > 0 {
+		return tgt.cfg.PeriodDays
+	}
+	return baseDays
+}
+
 // CollectOrgCredits probes configured and default org/credit providers in
 // parallel, caching non-secret results for 5 minutes in org_credits_cache.json.
 func CollectOrgCredits(opts OrgCreditOptions, now int64) OrgCreditReport {
@@ -1996,7 +2034,7 @@ func CollectOrgCredits(opts OrgCreditOptions, now int64) OrgCreditReport {
 	if cfg == nil {
 		cfgPath := opts.ConfigPath
 		if cfgPath == "" {
-			cfgPath = ConfigFile
+			cfgPath = orgCreditConfigPath()
 		}
 		cfg = loadOrgCreditConfig(cfgPath)
 	}
@@ -2023,10 +2061,41 @@ func CollectOrgCredits(opts OrgCreditOptions, now int64) OrgCreditReport {
 	var mu sync.Mutex
 	cacheChanged := false
 
+	// Prune obsolete cached entries using the full configured target set (never
+	// the provider-filtered subset) when config parsed cleanly.
+	if !opts.CachedOnly && (cfg == nil || !cfg.ParseFailed) {
+		validTargets := validOrgCreditTargetProviders(cfg)
+		mu.Lock()
+		for name, acc := range cache.Accounts {
+			wantProv, ok := validTargets[name]
+			if !ok || acc == nil || acc.Provider != wantProv {
+				delete(cache.Accounts, name)
+				cacheChanged = true
+			}
+		}
+		mu.Unlock()
+	}
+
+	type probeJob struct {
+		idx  int
+		tgt  orgCreditTarget
+		days int
+	}
+	var toProbe []probeJob
+	neededDays := map[int]bool{}
+
 	for i, tgt := range targets {
+		days := effectiveOrgCreditPeriodDays(tgt, periodDays)
 		if !opts.Refresh {
-			if prev := cache.Accounts[tgt.name]; prev != nil && (opts.CachedOnly || now-prev.FetchedAt < ttl) {
-				cp := cloneOrgCreditAccount(prev)
+			mu.Lock()
+			prev := cache.Accounts[tgt.name]
+			var cp OrgCreditAccount
+			hit := prev != nil && prev.Provider == tgt.provider && prev.PeriodDays == days && (opts.CachedOnly || now-prev.FetchedAt < ttl)
+			if hit {
+				cp = cloneOrgCreditAccount(prev)
+			}
+			mu.Unlock()
+			if hit {
 				if cp.Source != "cached" && now-cp.FetchedAt > 5 {
 					cp.Source = "cached"
 				}
@@ -2036,49 +2105,71 @@ func CollectOrgCredits(opts OrgCreditOptions, now int64) OrgCreditReport {
 		}
 		if opts.CachedOnly {
 			results[i] = OrgCreditAccount{
-				Name:      tgt.name,
-				Provider:  tgt.provider,
-				Status:    "unavailable",
-				Source:    "cached",
-				FetchedAt: 0,
-				Note:      "not cached yet; run 'agent-coord credits --refresh'",
+				Name:        tgt.name,
+				Provider:    tgt.provider,
+				Status:      "unavailable",
+				Source:      "cached",
+				FetchedAt:   0,
+				PeriodDays:  days,
+				PeriodLabel: fmt.Sprintf("%dd", days),
+				Note:        "not cached yet; run 'agent-coord credits --refresh'",
 			}
 			continue
 		}
-		wg.Add(1)
-		go func(idx int, t orgCreditTarget) {
-			defer wg.Done()
-			days := periodDays
-			if t.cfg != nil && t.cfg.PeriodDays > 0 {
-				days = t.cfg.PeriodDays
+		toProbe = append(toProbe, probeJob{idx: i, tgt: tgt, days: days})
+		neededDays[days] = true
+	}
+
+	// Collect local spend once per distinct effective period needed by probes.
+	localSpendByDays := make(map[int]map[string]float64, len(neededDays))
+	for d := range neededDays {
+		if opts.LocalSpendByPeriod != nil {
+			if m, ok := opts.LocalSpendByPeriod[d]; ok {
+				localSpendByDays[d] = m
+				continue
 			}
+		}
+		if opts.LocalSpendUSD != nil && d == periodDays {
+			localSpendByDays[d] = opts.LocalSpendUSD
+			continue
+		}
+		localSpendByDays[d] = orgCreditsLocalSpend(d, now)
+	}
+
+	for _, job := range toProbe {
+		wg.Add(1)
+		go func(j probeJob) {
+			defer wg.Done()
+			localSpend := localSpendByDays[j.days]
 			var acc OrgCreditAccount
-			switch t.provider {
+			switch j.tgt.provider {
 			case "copilot":
-				acc = probeCopilotOrgCredits(t.name, t.cfg, opts.LocalSpendUSD, days, now)
+				acc = probeCopilotOrgCredits(j.tgt.name, j.tgt.cfg, localSpend, j.days, now)
 			case "claude":
-				acc = probeClaudeOrgCredits(t.name, t.cfg, opts.LocalSpendUSD, days, now)
+				acc = probeClaudeOrgCredits(j.tgt.name, j.tgt.cfg, localSpend, j.days, now)
 			case "openai":
-				acc = probeOpenAIOrgCredits(t.name, t.cfg, opts.LocalSpendUSD, days, now)
+				acc = probeOpenAIOrgCredits(j.tgt.name, j.tgt.cfg, localSpend, j.days, now)
 			case "google":
-				acc = probeGoogleOrgCredits(t.name, t.cfg, opts.LocalSpendUSD, days, now)
+				acc = probeGoogleOrgCredits(j.tgt.name, j.tgt.cfg, localSpend, j.days, now)
 			default:
 				acc = OrgCreditAccount{
-					Name:      t.name,
-					Provider:  t.provider,
-					Status:    "unavailable",
-					Source:    "config",
-					FetchedAt: now,
-					Error:     "unsupported provider",
+					Name:        j.tgt.name,
+					Provider:    j.tgt.provider,
+					Status:      "unavailable",
+					Source:      "config",
+					FetchedAt:   now,
+					PeriodDays:  j.days,
+					PeriodLabel: fmt.Sprintf("%dd", j.days),
+					Error:       "unsupported provider",
 				}
 			}
-			results[idx] = acc
+			results[j.idx] = acc
 			mu.Lock()
 			cp := cloneOrgCreditAccount(&acc)
-			cache.Accounts[t.name] = &cp
+			cache.Accounts[j.tgt.name] = &cp
 			cacheChanged = true
 			mu.Unlock()
-		}(i, tgt)
+		}(job)
 	}
 	wg.Wait()
 
@@ -2106,9 +2197,16 @@ func CollectOrgCredits(opts OrgCreditOptions, now int64) OrgCreditReport {
 	return rep
 }
 
-// CachedOrgCreditsSummary loads cached org credit accounts without making any
-// network or subprocess calls (returns nil when cache is empty).
+// CachedOrgCreditsSummary loads cached org credit accounts matching the current
+// configured targets without making any network or subprocess calls (returns
+// nil when cache is empty or has no matching accounts).
 func CachedOrgCreditsSummary(cachePath string) *OrgCreditReport {
+	return CachedOrgCreditsSummaryWithConfig(cachePath, orgCreditConfigPath())
+}
+
+// CachedOrgCreditsSummaryWithConfig loads cached org credit accounts filtered
+// against the full configured target set from configPath.
+func CachedOrgCreditsSummaryWithConfig(cachePath, configPath string) *OrgCreditReport {
 	if cachePath == "" {
 		cachePath = orgCreditsCachePath()
 	}
@@ -2116,10 +2214,25 @@ func CachedOrgCreditsSummary(cachePath string) *OrgCreditReport {
 	if len(cache.Accounts) == 0 {
 		return nil
 	}
+	cfg := loadOrgCreditConfig(configPath)
+	var validTargets map[string]string
+	if cfg == nil || !cfg.ParseFailed {
+		validTargets = validOrgCreditTargetProviders(cfg)
+	}
 	rep := &OrgCreditReport{}
 	var used, rem float64
 	for _, name := range sortedKeys(cache.Accounts) {
-		cp := cloneOrgCreditAccount(cache.Accounts[name])
+		acc := cache.Accounts[name]
+		if acc == nil {
+			continue
+		}
+		if validTargets != nil {
+			wantProv, ok := validTargets[name]
+			if !ok || acc.Provider != wantProv {
+				continue
+			}
+		}
+		cp := cloneOrgCreditAccount(acc)
 		if cp.FetchedAt > rep.FetchedAt {
 			rep.FetchedAt = cp.FetchedAt
 		}
@@ -2128,6 +2241,9 @@ func CachedOrgCreditsSummary(cachePath string) *OrgCreditReport {
 			rem += cp.RemainingUSD
 		}
 		rep.Accounts = append(rep.Accounts, cp)
+	}
+	if len(rep.Accounts) == 0 {
+		return nil
 	}
 	rep.TotalUsedUSD = round(used, 2)
 	rep.TotalRemUSD = round(rem, 2)
@@ -2320,6 +2436,8 @@ func FormatOrgCreditsTable(rep OrgCreditReport, now int64) string {
 				ov += fmt.Sprintf(" (%s / %s)", formatOrgUSD(a.OverageUsedUSD), formatOrgUSD(a.OverageLimitUSD))
 			} else if a.OverageUsedUSD > 0 {
 				ov += fmt.Sprintf(" (%s used)", formatOrgUSD(a.OverageUsedUSD))
+			} else if a.CreditsLimit > 0 && a.CreditsUnit != "USD" && a.CreditsUnit != "AIC" {
+				ov += fmt.Sprintf(" (%s / %s %s)", formatOrgCommaFloat(a.CreditsUsed), formatOrgCommaFloat(a.CreditsLimit), firstNonEmpty(a.CreditsUnit, "credits"))
 			}
 			fmt.Fprintf(&sb, "  %s\n", ov)
 		}
@@ -2361,6 +2479,10 @@ func FormatOrgCreditSummaryLine(a OrgCreditAccount, now int64) string {
 		parts = append(parts, fmt.Sprintf("%s used (%s)", formatOrgUSD(a.UsedUSD), firstNonEmpty(a.PeriodLabel, "30d")))
 	} else if a.RemainingUSD > 0 {
 		parts = append(parts, fmt.Sprintf("%s remaining", formatOrgUSD(a.RemainingUSD)))
+	} else if a.CreditsRemaining > 0 {
+		parts = append(parts, fmt.Sprintf("%s %s remaining", formatOrgCommaFloat(a.CreditsRemaining), firstNonEmpty(a.CreditsUnit, "credits")))
+	} else if a.CreditsUsed > 0 {
+		parts = append(parts, fmt.Sprintf("%s %s used", formatOrgCommaFloat(a.CreditsUsed), firstNonEmpty(a.CreditsUnit, "credits")))
 	} else if a.Plan != "" {
 		parts = append(parts, a.Plan)
 	} else {
@@ -2512,13 +2634,20 @@ func FormatOrgCreditsDetailLines(a OrgCreditAccount, now int64) []string {
 		lines = append(lines, fmt.Sprintf(" Org: %s  Identity: %s  Plan: %s",
 			firstNonEmpty(a.Org, "-"), firstNonEmpty(a.Account, "-"), firstNonEmpty(a.Plan, "-")))
 	}
-	if a.GrantUSD > 0 || a.UsedUSD > 0 || a.RemainingUSD > 0 || a.CreditsUsed > 0 {
+	if a.GrantUSD > 0 || a.UsedUSD > 0 || a.RemainingUSD > 0 || a.CreditsUsed > 0 || a.CreditsLimit > 0 || a.CreditsRemaining > 0 {
 		lines = append(lines, fmt.Sprintf(" Grant/Limit: %s  Used: %s  Remaining: %s",
 			formatOrgLimitCell(a), formatOrgUsedCell(a), formatOrgRemCell(a)))
 	}
 	if a.OverageEnabled || a.OverageUsedUSD > 0 || a.OverageLimitUSD > 0 {
-		lines = append(lines, fmt.Sprintf(" Overage: enabled=%v  used=%s  limit=%s",
-			a.OverageEnabled, formatOrgUSD(a.OverageUsedUSD), formatOrgUSD(a.OverageLimitUSD)))
+		if a.OverageLimitUSD > 0 || a.OverageUsedUSD > 0 {
+			lines = append(lines, fmt.Sprintf(" Overage: enabled=%v  used=%s  limit=%s",
+				a.OverageEnabled, formatOrgUSD(a.OverageUsedUSD), formatOrgUSD(a.OverageLimitUSD)))
+		} else if a.CreditsLimit > 0 {
+			lines = append(lines, fmt.Sprintf(" Overage: enabled=%v  used=%s  limit=%s",
+				a.OverageEnabled, formatOrgUsedCell(a), formatOrgLimitCell(a)))
+		} else {
+			lines = append(lines, fmt.Sprintf(" Overage: enabled=%v", a.OverageEnabled))
+		}
 	}
 	if a.PlanExpiresAt > 0 || a.CreditExpiresAt > 0 {
 		lines = append(lines, fmt.Sprintf(" Plan expires: %s  Credit expires: %s",
@@ -2544,21 +2673,19 @@ func FormatOrgCreditsDetailLines(a OrgCreditAccount, now int64) []string {
 // [--refresh] [--cached] [--json]". Ready to be wired in cli.go.
 func cmdCredits(a *Args) error {
 	now := int64(nowFn())
-	days := int(a.Days)
-	if days <= 0 {
-		days = DefaultOrgCreditsDays
-	}
-	var localSpend map[string]float64
-	if !a.Cached {
-		localSpend = CollectLocalSpendUSD(days, now)
+	periodDays := 0
+	if a.DaysSet {
+		periodDays = int(a.Days)
+		if periodDays <= 0 {
+			periodDays = DefaultOrgCreditsDays
+		}
 	}
 	rep := CollectOrgCredits(OrgCreditOptions{
-		ConfigPath:     ConfigFile,
+		ConfigPath:     orgCreditConfigPath(),
 		ProviderFilter: a.Provider,
 		Refresh:        a.Refresh,
 		CachedOnly:     a.Cached,
-		PeriodDays:     days,
-		LocalSpendUSD:  localSpend,
+		PeriodDays:     periodDays,
 	}, now)
 	if a.JSON {
 		out("%s", marshalIndent(rep))
