@@ -1667,7 +1667,7 @@ func (m *tuiModel) renderQuotas(width, height int, pal tuiPalette) []string {
 
 	detailH := 0
 	if m.detailOpen[tuiTabQuotas] && len(flat) > 0 && height >= 14 {
-		detailH = 7
+		detailH = min(10, height/2)
 	}
 	listH := height - detailH
 
@@ -1704,9 +1704,16 @@ func (m *tuiModel) renderQuotas(width, height int, pal tuiPalette) []string {
 				body = append(body, line)
 			}
 		} else {
-			barW := min(24, max(10, innerW-76))
-			body = append(body, fmt.Sprintf(" %s%-9s %-10s %-11s %-26s %-*s %7s  %-12s %s%s",
-				pal.bold, "PROVIDER", "ACCOUNT", "PLAN", "WINDOW", barW, "REMAINING", "PCT", "RESETS", "SOURCE", pal.reset))
+			showPace := innerW >= 104
+			barW := min(20, max(10, innerW-76))
+			if showPace {
+				barW = min(18, max(10, innerW-96))
+				body = append(body, fmt.Sprintf(" %s%-9s %-9s %-10s %-24s %-*s %7s  %-10s %-20s %s%s",
+					pal.bold, "PROVIDER", "ACCOUNT", "PLAN", "WINDOW", barW, "REMAINING", "PCT", "RESETS", "PACE", "SOURCE", pal.reset))
+			} else {
+				body = append(body, fmt.Sprintf(" %s%-9s %-10s %-11s %-26s %-*s %7s  %-12s %s%s",
+					pal.bold, "PROVIDER", "ACCOUNT", "PLAN", "WINDOW", barW, "REMAINING", "PCT", "RESETS", "SOURCE", pal.reset))
+			}
 			for i := start; i < end; i++ {
 				r := flat[i]
 				plan := firstNonEmpty(r.acct.Plan, "-")
@@ -1722,6 +1729,21 @@ func (m *tuiModel) renderQuotas(width, height int, pal tuiPalette) []string {
 					line = fmt.Sprintf(" %-9s %-10s %-11s %s",
 						r.acct.Provider, truncateRunes(acctName, 10), truncateRunes(plan, 11),
 						truncateRunes(status, max(20, innerW-36)))
+				} else if showPace {
+					paceCol := tuiFit(tuiPaceBadge(r.win, 22, pal), 22)
+					if r.win.Unlimited {
+						line = fmt.Sprintf(" %-9s %-9s %-10s %-24s %s %7s  %-10s %s %s",
+							r.acct.Provider, truncateRunes(acctName, 9), truncateRunes(plan, 10),
+							truncateRunes(r.winLbl, 24),
+							pal.green+strings.Repeat("█", barW)+pal.reset, "unlim",
+							tuiCountdown(r.win.ResetsAt, m.snap.now), paceCol, pal.dim+r.acct.Source+pal.reset)
+					} else {
+						line = fmt.Sprintf(" %-9s %-9s %-10s %-24s %s %6.1f%%  %-10s %s %s",
+							r.acct.Provider, truncateRunes(acctName, 9), truncateRunes(plan, 10),
+							truncateRunes(r.winLbl, 24),
+							tuiMeter(r.win.Remaining/100.0, barW, pal, true), r.win.Remaining,
+							tuiCountdown(r.win.ResetsAt, m.snap.now), paceCol, pal.dim+r.acct.Source+pal.reset)
+					}
 				} else if r.win.Unlimited {
 					line = fmt.Sprintf(" %-9s %-10s %-11s %-26s %s %7s  %-12s %s",
 						r.acct.Provider, truncateRunes(acctName, 10), truncateRunes(plan, 11),
@@ -1753,6 +1775,12 @@ func (m *tuiModel) renderQuotas(width, height int, pal tuiPalette) []string {
 				dLines = append(dLines, " "+truncateRunes(r.winLbl, innerW-2))
 				resetStr := tuiCountdown(r.win.ResetsAt, m.snap.now)
 				dLines = append(dLines, fmt.Sprintf(" Rem:%.1f%% Used:%.1f%% (%s)", r.win.Remaining, r.win.Used, resetStr))
+				if r.win.PaceText != "" && r.win.PaceText != "unlimited" {
+					dLines = append(dLines, " Pace: "+r.win.PaceText)
+				}
+			}
+			if q.Payable != nil && q.Payable.Summary != "" {
+				dLines = append(dLines, " Pay: "+q.Payable.Summary)
 			}
 			if q.Error != "" {
 				dLines = append(dLines, " "+pal.red+q.Error+pal.reset)
@@ -1762,20 +1790,37 @@ func (m *tuiModel) renderQuotas(width, height int, pal tuiPalette) []string {
 				dLines = append(dLines, fmt.Sprintf(" %sSource:%s %s  %s", pal.dim, pal.reset, firstNonEmpty(q.Source, "-"), tuiFormatUnix(q.FetchedAt)))
 			}
 		} else {
-			dLines = append(dLines, fmt.Sprintf(" %sAccount:%s %s (%s)  %sPlan:%s %s  %sStatus:%s %s",
+			dLines = append(dLines, fmt.Sprintf(" %sAccount:%s %s (%s)  %sPlan:%s %s  %sStatus:%s %s  %sSource:%s %s (%s)",
 				pal.bold, pal.reset, acctLbl, q.Provider,
 				pal.bold, pal.reset, firstNonEmpty(q.Plan, "-"),
-				pal.bold, pal.reset, firstNonEmpty(q.Status, "-")))
+				pal.bold, pal.reset, firstNonEmpty(q.Status, "-"),
+				pal.bold, pal.reset, firstNonEmpty(q.Source, "-"), tuiFormatUnix(q.FetchedAt)))
 			if r.hasWin {
 				resetStr := "-"
 				if r.win.ResetsAt > 0 {
-					resetStr = fmt.Sprintf("%s (%s)", tuiCountdown(r.win.ResetsAt, m.snap.now), time.Unix(r.win.ResetsAt, 0).Format("Jan 02 15:04"))
+					resetStr = fmt.Sprintf("%s (%s)", tuiCountdown(r.win.ResetsAt, m.snap.now), time.Unix(r.win.ResetsAt, 0).Format("Mon Jan 02 15:04"))
 				}
-				dLines = append(dLines, fmt.Sprintf(" %sWindow:%s %s  Used: %.1f%%  Rem: %.1f%%  Resets: %s",
-					pal.bold, pal.reset, r.winLbl, r.win.Used, r.win.Remaining, resetStr))
-				if r.win.Detail != "" {
-					dLines = append(dLines, " "+pal.dim+r.win.Detail+pal.reset)
+				dLines = append(dLines, fmt.Sprintf(" %sWindow:%s %s  Used: %.1f%%  Rem: %.1f%%  Elapsed: %.0f%%  Resets: %s",
+					pal.bold, pal.reset, r.winLbl, r.win.Used, r.win.Remaining, r.win.ElapsedPct, resetStr))
+				if r.win.PaceText != "" {
+					dLines = append(dLines, fmt.Sprintf(" %sPace / Runway:%s %s", pal.bold, pal.reset, tuiPaceBadge(r.win, 0, pal)))
 				}
+				if r.win.Models != "" {
+					dLines = append(dLines, fmt.Sprintf(" %sPool Models:%s %s", pal.bold, pal.reset, r.win.Models))
+				}
+			}
+			if q.Payable != nil && q.Payable.Summary != "" {
+				dLines = append(dLines, fmt.Sprintf(" %sPayable / Reserve:%s %s", pal.bold, pal.reset, q.Payable.Summary))
+			}
+			if q.ResetCredits != nil && q.ResetCredits.Summary != "" {
+				dLines = append(dLines, fmt.Sprintf(" %sReset Credits:%s %s", pal.bold, pal.reset, q.ResetCredits.Summary))
+			}
+			if len(q.Breakdown) > 0 {
+				var parts []string
+				for _, b := range q.Breakdown {
+					parts = append(parts, fmt.Sprintf("%s %.0f%%", b.Name, b.Percent))
+				}
+				dLines = append(dLines, fmt.Sprintf(" %sBreakdown:%s %s", pal.bold, pal.reset, strings.Join(parts, " │ ")))
 			}
 			if q.Note != "" {
 				dLines = append(dLines, " "+pal.dim+"Note: "+q.Note+pal.reset)
@@ -1783,9 +1828,6 @@ func (m *tuiModel) renderQuotas(width, height int, pal tuiPalette) []string {
 			if q.Error != "" {
 				dLines = append(dLines, " "+pal.red+"Error: "+q.Error+pal.reset)
 			}
-			dLines = append(dLines, fmt.Sprintf(" %sSource:%s %s  Fetched: %s",
-				pal.bold, pal.reset, firstNonEmpty(q.Source, "-"),
-				tuiFormatUnix(q.FetchedAt)))
 		}
 		maxD := max(1, detailH-2)
 		if len(dLines) > maxD {
@@ -2042,6 +2084,39 @@ func tuiSelectRow(line string, selected bool, pal tuiPalette) string {
 		return pal.accent + "▸" + pal.reset + pal.bold + rest
 	}
 	return pal.accent + "▸" + rest[:cut] + pal.reset + rest[cut:]
+}
+
+func tuiPaceBadge(w QuotaWindow, maxW int, pal tuiPalette) string {
+	txt := w.PaceText
+	if txt == "" {
+		return pal.dim + "-" + pal.reset
+	}
+	if maxW > 0 && utf8.RuneCountInString(txt) > maxW {
+		// Compact form for table cells while preserving key pace/runway numbers.
+		switch {
+		case w.Remaining <= 0:
+			txt = "exhausted"
+		case w.PaceRatio > 1.05 && w.RunwaySec > 0:
+			txt = fmt.Sprintf("%.1fx (~%s left)", w.PaceRatio, formatCompactDuration(w.RunwaySec))
+		case w.PaceRatio > 0:
+			txt = fmt.Sprintf("%.1fx (~%.0f%% spare)", w.PaceRatio, w.ProjectedSpare)
+		}
+		txt = truncateRunes(txt, maxW)
+	}
+	clr := pal.dim
+	switch {
+	case w.Unlimited:
+		clr = pal.green
+	case w.Remaining <= 0:
+		clr = pal.red
+	case w.PaceRatio > 1.25:
+		clr = pal.red
+	case w.PaceRatio > 1.05:
+		clr = pal.yellow
+	case w.PaceRatio > 0:
+		clr = pal.green
+	}
+	return clr + txt + pal.reset
 }
 
 func tuiCompactWindow(label string, maxW int) string {
