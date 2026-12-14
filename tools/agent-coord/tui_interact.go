@@ -526,9 +526,29 @@ func tuiRedactSnapshot(snap tuiSnapshot, level int, usageBy string) (tuiSnapshot
 }
 
 // tuiMaskMoneyLine masks dollar amounts ($123.45 -> $***) and AI credits
-// (848,520 AIC -> *** AIC) in rendered text at privacy level 2.
+// (848,520 AIC -> *** AIC) in rendered text at privacy level 2 while preserving
+// exact visible width so box borders and table columns never shift.
 func tuiMaskMoneyLine(line string) string {
-	line = reDollarAmt.ReplaceAllString(line, "$***")
-	line = reAICAmt.ReplaceAllString(line, "*** AIC")
+	line = reDollarAmt.ReplaceAllStringFunc(line, func(m string) string {
+		n := len(m)
+		switch {
+		case n <= 2:
+			return "$*"[:n]
+		case n == 3:
+			return "$**"
+		case n == 4:
+			return "$***"
+		default:
+			return strings.Repeat(" ", n-4) + "$***"
+		}
+	})
+	line = reAICAmt.ReplaceAllStringFunc(line, func(m string) string {
+		n := len(m)
+		if n <= 7 {
+			stars := max(1, n-4)
+			return strings.Repeat("*", stars) + " AIC"
+		}
+		return strings.Repeat(" ", n-7) + "*** AIC"
+	})
 	return line
 }

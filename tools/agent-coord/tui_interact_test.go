@@ -178,6 +178,15 @@ func TestTuiPrivacyRedactionLevelsAndToggle(t *testing.T) {
 				t.Fatalf("tab %d privacy=2 leaked %q:\n%s", tab, leak, frame)
 			}
 		}
+		// Ensure money masking preserves exact box right-border alignment.
+		for _, ln := range strings.Split(frame, "\n") {
+			if strings.HasPrefix(ln, "╭") && !strings.HasSuffix(ln, "╮") {
+				t.Fatalf("tab %d privacy=2 shifted top box border: %q", tab, ln)
+			}
+			if strings.HasPrefix(ln, "│") && !strings.HasSuffix(ln, "│") {
+				t.Fatalf("tab %d privacy=2 shifted box side border: %q", tab, ln)
+			}
+		}
 	}
 	// Job Graph View also respects privacy level 2.
 	m.tab = tuiTabLeases
