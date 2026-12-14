@@ -187,15 +187,15 @@ func TestTuiKeyNavigationAndToggles(t *testing.T) {
 		t.Fatalf("session detail missing expected content:\n%s", frame)
 	}
 
-	// Quotas tab + Enter expands Quota Details.
+	// Quotas tab + Enter expands Quota Details; selected row shows ▸ and preserves bar ANSI colors.
 	m.handleKey(tuiKeyEvent{kind: keyChar, ch: '4'})
 	assertEq(t, m.tab, tuiTabQuotas)
 	m.handleKey(tuiKeyEvent{kind: keyEnter})
 	if !m.detailOpen[tuiTabQuotas] {
 		t.Fatal("Enter should toggle quota detail drawer")
 	}
-	if frame := m.renderFrame(120, 30, false); !strings.Contains(frame, "Quota Details") {
-		t.Fatalf("quota detail missing:\n%s", frame)
+	if frame := m.renderFrame(120, 30, true); !strings.Contains(frame, "Quota Details") || !strings.Contains(frame, "▸") || !strings.Contains(frame, "\x1b[32m") {
+		t.Fatalf("quota detail / colored triangle selection missing:\n%s", frame)
 	}
 
 	// Leases tab + Enter expands Lease Details.

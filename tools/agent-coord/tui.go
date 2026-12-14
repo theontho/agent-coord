@@ -1327,9 +1327,7 @@ func (m *tuiModel) renderUsage(width, height int, pal tuiPalette) []string {
 				} else {
 					line = fmt.Sprintf(" %-*s %8s %9s", keyW, truncateRunes(r.Key, keyW), humanTokens(r.Total), humanCost(r.Cost, r.Unpriced))
 				}
-				if i == m.cursor[tuiTabUsage] {
-					line = pal.sel + tuiFit(line, innerW) + pal.reset
-				}
+				line = tuiSelectRow(line, i == m.cursor[tuiTabUsage], pal)
 				body = append(body, line)
 			}
 			t := rep.Totals
@@ -1359,9 +1357,7 @@ func (m *tuiModel) renderUsage(width, height int, pal tuiPalette) []string {
 				if barW > 0 {
 					line += "  " + tuiMeter(float64(r.Total)/float64(totTok), barW, pal, false)
 				}
-				if i == m.cursor[tuiTabUsage] {
-					line = pal.sel + tuiFit(stripANSI(line), innerW) + pal.reset
-				}
+				line = tuiSelectRow(line, i == m.cursor[tuiTabUsage], pal)
 				body = append(body, line)
 			}
 			t := rep.Totals
@@ -1466,9 +1462,7 @@ func (m *tuiModel) renderUsageByPR(width, height int, pal tuiPalette) []string {
 				p := prs[i]
 				line := fmt.Sprintf(" %-*s %8s %9s", prW, truncateRunes(p.Key, prW),
 					humanTokens(p.Usage.Total()), humanCost(p.Usage.Cost, false))
-				if i == m.cursor[tuiTabUsage] {
-					line = pal.sel + tuiFit(line, innerW) + pal.reset
-				}
+				line = tuiSelectRow(line, i == m.cursor[tuiTabUsage], pal)
 				body = append(body, line)
 			}
 		} else {
@@ -1483,9 +1477,7 @@ func (m *tuiModel) renderUsageByPR(width, height int, pal tuiPalette) []string {
 					humanTokens(p.Usage.Total()), humanCost(p.Usage.Cost, false),
 					p.CoordJobCount, p.CoordCoreSec/3600, p.PRCoordCerts,
 					truncateRunes(p.Title, max(10, innerW-84)))
-				if i == m.cursor[tuiTabUsage] {
-					line = pal.sel + tuiFit(line, innerW) + pal.reset
-				}
+				line = tuiSelectRow(line, i == m.cursor[tuiTabUsage], pal)
 				body = append(body, line)
 			}
 		}
@@ -1538,9 +1530,7 @@ func (m *tuiModel) renderSessions(width, height int, pal tuiPalette) []string {
 				line := fmt.Sprintf(" %-6s %-*s %8s %8s",
 					truncateRunes(s.Kind, 6), repoW, truncateRunes(repo, repoW),
 					humanTokens(s.TotalUsage.Total()), humanCost(s.TotalUsage.Cost, false))
-				if i == m.cursor[tuiTabSessions] {
-					line = pal.sel + tuiFit(line, innerW) + pal.reset
-				}
+				line = tuiSelectRow(line, i == m.cursor[tuiTabSessions], pal)
 				body = append(body, line)
 			}
 		} else {
@@ -1568,9 +1558,7 @@ func (m *tuiModel) renderSessions(width, height int, pal tuiPalette) []string {
 					s.Kind, truncateRunes(s.Repo, 18), truncateRunes(s.Model, 20),
 					s.SubagentCount, humanTokens(s.TotalUsage.Total()), humanCost(s.TotalUsage.Cost, false),
 					jobsStr, coreStr, truncateRunes(extra, max(12, innerW-88)))
-				if i == m.cursor[tuiTabSessions] {
-					line = pal.sel + tuiFit(line, innerW) + pal.reset
-				}
+				line = tuiSelectRow(line, i == m.cursor[tuiTabSessions], pal)
 				body = append(body, line)
 			}
 		}
@@ -1712,9 +1700,7 @@ func (m *tuiModel) renderQuotas(width, height int, pal tuiPalette) []string {
 					line = fmt.Sprintf(" %-7s %-*s %s %4.0f%%", truncateRunes(r.acct.Provider, 7),
 						winW, tuiCompactWindow(r.winLbl, winW), tuiMeter(r.win.Remaining/100.0, barW, pal, true), r.win.Remaining)
 				}
-				if i == m.cursor[tuiTabQuotas] {
-					line = pal.sel + tuiFit(stripANSI(line), innerW) + pal.reset
-				}
+				line = tuiSelectRow(line, i == m.cursor[tuiTabQuotas], pal)
 				body = append(body, line)
 			}
 		} else {
@@ -1749,9 +1735,7 @@ func (m *tuiModel) renderQuotas(width, height int, pal tuiPalette) []string {
 						tuiMeter(r.win.Remaining/100.0, barW, pal, true), r.win.Remaining,
 						tuiCountdown(r.win.ResetsAt, m.snap.now), pal.dim+r.acct.Source+pal.reset)
 				}
-				if i == m.cursor[tuiTabQuotas] {
-					line = pal.sel + tuiFit(stripANSI(line), innerW) + pal.reset
-				}
+				line = tuiSelectRow(line, i == m.cursor[tuiTabQuotas], pal)
 				body = append(body, line)
 			}
 		}
@@ -1871,9 +1855,7 @@ func (m *tuiModel) renderLeases(width, height int, pal tuiPalette) []string {
 				line := fmt.Sprintf(" %s%-4s%s %-6s %3.0fc %5s %s",
 					stClr, item.state, pal.reset, truncateRunes(str(l["id"]), 6),
 					fv(l["cores"]), human(fv(l["mem"])), truncateRunes(str(l["label"]), lblW))
-				if i == m.cursor[tuiTabLeases] {
-					line = pal.sel + tuiFit(stripANSI(line), innerW) + pal.reset
-				}
+				line = tuiSelectRow(line, i == m.cursor[tuiTabLeases], pal)
 				rows = append(rows, line)
 			}
 		} else {
@@ -1896,9 +1878,7 @@ func (m *tuiModel) renderLeases(width, height int, pal tuiPalette) []string {
 					human(fv(l["mem"])), memUse,
 					truncateRunes(str(l["project"]), 14),
 					truncateRunes(str(l["label"]), max(10, innerW-74)))
-				if i == m.cursor[tuiTabLeases] {
-					line = pal.sel + tuiFit(stripANSI(line), innerW) + pal.reset
-				}
+				line = tuiSelectRow(line, i == m.cursor[tuiTabLeases], pal)
 				rows = append(rows, line)
 			}
 		}
@@ -2035,6 +2015,33 @@ func tuiShortCountdown(resetsAt, now int64) string {
 		return fmt.Sprintf("%dh", d/3600)
 	}
 	return fmt.Sprintf("%dd", d/86400)
+}
+
+// tuiSelectRow marks a selected table row with a leading bold-accent triangle
+// (▸) and highlights its leading label while preserving all inner ANSI colors
+// (quota/share bars, status badges, dim metadata).
+func tuiSelectRow(line string, selected bool, pal tuiPalette) string {
+	if !selected || len(line) == 0 {
+		return line
+	}
+	rest := line
+	if rest[0] == ' ' {
+		rest = rest[1:]
+	}
+	if !pal.color {
+		return "▸" + rest
+	}
+	cut := len(rest)
+	if idx := strings.IndexByte(rest, 0x1b); idx >= 0 && idx < cut {
+		cut = idx
+	}
+	if idx := strings.Index(rest[:cut], "  "); idx > 0 {
+		cut = idx
+	}
+	if cut == 0 {
+		return pal.accent + "▸" + pal.reset + pal.bold + rest
+	}
+	return pal.accent + "▸" + rest[:cut] + pal.reset + rest[cut:]
 }
 
 func tuiCompactWindow(label string, maxW int) string {
