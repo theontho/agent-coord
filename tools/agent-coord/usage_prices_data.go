@@ -1,4 +1,10 @@
-# Default list prices for estimating coding-agent call cost when an agent's
+package main
+
+// defaultPricesTOML holds the embedded default model pricing table as a Go
+// source constant rather than a //go:embed TOML file so scripts/release-tag
+// and skill-dump's source_hash (which hash *.go inputs) always detect price
+// updates without breaking older skill-dump installs.
+const defaultPricesTOML = `# Default list prices for estimating coding-agent call cost when an agent's
 # log does not record its own cost (Claude Code, Codex, Antigravity, OpenCode,
 # and Copilot calls logged without AI credits). Pi, Grok Build, OpenCode (when
 # recorded), and Copilot (AI credits) log their own cost, used instead.
@@ -66,3 +72,4 @@ fast = 2.0
 [long]
 # Models priced by prompt length: [threshold tokens, input, output, cache read, write 5m, write 1h]
 "claude-haiku-5-5" = [100000, 0.50, 2.50, 0.05, 0.625, 1.0]
+`

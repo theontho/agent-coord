@@ -47,7 +47,12 @@ jobs:
         run: go vet ./...
       - name: go test
         timeout-minutes: 10
-        run: go test -count=1 ./...
+        run: |
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            go test -count=1 ./...
+          else
+            go test -race -count=1 ./...
+          fi
 
   e2e-elastic:
     runs-on: ubuntu-latest

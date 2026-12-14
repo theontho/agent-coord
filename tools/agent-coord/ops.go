@@ -1059,6 +1059,14 @@ func (c *Coordinator) opStatus(_ map[string]any, _ string) reply {
 }
 
 func (c *Coordinator) opUsage(req map[string]any, _ string) reply {
+	return c.handleUsage(req)
+}
+
+// handleUsage serves agent token usage queries under c.usageMu (never blocking
+// c.mu, so a cold or incremental log scan never stalls lease admission).
+func (c *Coordinator) handleUsage(req map[string]any) reply {
+	c.usageMu.Lock()
+	defer c.usageMu.Unlock()
 	if c.usageTracker == nil {
 		c.usageTracker = newUsageTracker(UsageOptions{
 			StatePath: filepath.Join(filepath.Dir(c.stateFile), "usage.json"),

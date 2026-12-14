@@ -68,6 +68,7 @@ jobs:
           TOOL: ${{ matrix.tool }}
         run: |
           tag=$(scripts/release-tag "$TOOL")
+          commit=$(git rev-parse --short=12 HEAD)
           echo "TAG=$tag" >>"$GITHUB_ENV"
           out=$PWD/dist
           mkdir -p "$out"
@@ -81,7 +82,7 @@ jobs:
               asset=$name-$os-$arch
               [[ $os != windows ]] || asset+=.exe
               (cd "tools/$TOOL/$pkg" && CGO_ENABLED=0 GOOS=$os GOARCH=$arch \
-                go build -trimpath -ldflags "-s -w" -o "$out/$asset" .)
+                go build -trimpath -ldflags "-s -w -X main.buildTag=$tag -X main.buildCommit=$commit" -o "$out/$asset" .)
             done
           done
           (cd "$out" && sha256sum -- * >SHA256SUMS && cat SHA256SUMS)
