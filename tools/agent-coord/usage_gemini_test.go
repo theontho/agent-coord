@@ -302,6 +302,7 @@ func TestGeminiUsageSubagentLinkingAndEnvOverride(t *testing.T) {
 func TestGeminiQuotaFetchRefreshAndGrouping(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("HOME", dir)
+	t.Setenv("USERPROFILE", dir)
 	t.Setenv("GEMINI_CLI_HOME", "")
 
 	gDir := filepath.Join(dir, ".gemini")
@@ -406,6 +407,7 @@ func TestGeminiQuotaFetchRefreshAndGrouping(t *testing.T) {
 func TestGeminiQuotaConsumerDeprecationAndAuthModes(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("HOME", dir)
+	t.Setenv("USERPROFILE", dir)
 	t.Setenv("GEMINI_CLI_HOME", "")
 	now := int64(1797200000)
 
