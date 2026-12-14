@@ -215,6 +215,23 @@ func cancelStale(ctx context.Context) error {
 	return nil
 }
 
+// parsePSProcessTable parses `ps -eo pid=,ppid=,args=` output.
+func parsePSProcessTable(listing string) []osProc {
+	var table []osProc
+	for _, x := range splitLines(listing) {
+		parts := splitFieldsN(x, 2)
+		if len(parts) != 3 {
+			continue
+		}
+		pid, err1 := strconv.Atoi(parts[0])
+		parent, err2 := strconv.Atoi(parts[1])
+		if err1 == nil && err2 == nil {
+			table = append(table, osProc{pid, parent, parts[2]})
+		}
+	}
+	return table
+}
+
 // cancelStaleSignal delivers a signal to a matched stale worker process;
 // tests replace it to avoid signalling real OS PIDs.
 var cancelStaleSignal = signalProcess

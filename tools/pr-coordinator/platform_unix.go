@@ -90,19 +90,7 @@ func listProcesses(ctx context.Context) ([]osProc, error) {
 	if err != nil {
 		return nil, err
 	}
-	var table []osProc
-	for _, x := range splitLines(listing) {
-		parts := splitFieldsN(x, 2)
-		if len(parts) != 3 {
-			continue
-		}
-		pid, err1 := strconv.Atoi(parts[0])
-		parent, err2 := strconv.Atoi(parts[1])
-		if err1 == nil && err2 == nil {
-			table = append(table, osProc{pid, parent, parts[2]})
-		}
-	}
-	return table, nil
+	return parsePSProcessTable(listing), nil
 }
 
 // signalProcess sends sig to pid on Unix.

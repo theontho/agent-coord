@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strconv"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -143,17 +145,33 @@ type osProc struct {
 }
 
 // processCommandLine returns the command line of pid, or ("", false) when
-// unavailable. Local certification controllers run on Unix; Windows does not
-// invoke Unix-only `ps`.
+// unavailable. Local certification controllers run on Unix; on real Windows
+// (ExecRunner) do not invoke Unix-only `ps`, while still allowing in-process
+// FakeRunner tests to exercise the command path cross-platform.
 func processCommandLine(ctx context.Context, pid int) (string, bool) {
-	return "", false
+	if _, real := app.Runner.(ExecRunner); real {
+		return "", false
+	}
+	ps, err := runCapture(ctx, []string{"ps", "-p", strconv.Itoa(pid), "-o", "args="}, 10*time.Second)
+	if err != nil || ps.Code != 0 {
+		return "", false
+	}
+	return ps.Stdout, true
 }
 
 // listProcesses returns the local process table for stale-certification
-// cancellation. Local certification controllers run on Unix; Windows does not
-// invoke Unix-only `ps`.
+// cancellation. Local certification controllers run on Unix; on real Windows
+// (ExecRunner) do not invoke Unix-only `ps`, while still allowing in-process
+// FakeRunner tests to exercise the command path cross-platform.
 func listProcesses(ctx context.Context) ([]osProc, error) {
-	return nil, nil
+	if _, real := app.Runner.(ExecRunner); real {
+		return nil, nil
+	}
+	listing, err := cancelStaleRun(ctx, []string{"ps", "-eo", "pid=,ppid=,args="})
+	if err != nil {
+		return nil, err
+	}
+	return parsePSProcessTable(listing), nil
 }
 
 // signalProcess sends sig to pid when supported; Windows does not signal bare

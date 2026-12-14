@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"runtime"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -207,10 +206,8 @@ func TestCancelStaleHostedAndLocalCerts(t *testing.T) {
 	if len(cancelledRuns) != 1 || cancelledRuns[0] != "701" {
 		t.Fatalf("cancelledRuns = %v, want [701]", cancelledRuns)
 	}
-	if runtime.GOOS != "windows" {
-		if len(signalled) != 2 || signalled[0] != 501 || signalled[1] != 502 {
-			t.Fatalf("signalled PIDs = %v, want [501 502]", signalled)
-		}
+	if len(signalled) != 2 || signalled[0] != 501 || signalled[1] != 502 {
+		t.Fatalf("signalled PIDs = %v, want [501 502]", signalled)
 	}
 }
 
@@ -317,6 +314,38 @@ func TestEventsJournalCompactionPreservesCursorsAndSeenIDs(t *testing.T) {
 	batch2 := decodeJSON[[]Event](t, res2.Stdout)
 	if len(batch2) != 10 || batch2[0].ID != fmt.Sprintf("ev:%d", total-10) {
 		t.Fatalf("secondary batch: len=%d first=%+v", len(batch2), batch2)
+	}
+}
+
+func TestResolveDeliveredCursorSurvivesConcurrentCompaction(t *testing.T) {
+	// Simulate eventsDeliver reading cursor=1245, batch=[ev:1245..ev:1249],
+	// while a concurrent eventsCollect appends ev:1250 and compacts the journal.
+	const total = eventsMaxJournalEvents + 250
+	j := &Journal{
+		Events: make([]Event, total+1),
+		Consumers: map[string]Consumer{
+			eventsDefaultConsumer: {Cursor: total - 5, LastConsumed: "2026-01-02T09:00:00+00:00"},
+			"other":               {Cursor: total - 10, LastConsumed: "2026-01-02T08:50:00+00:00"},
+		},
+	}
+	for i := range total + 1 {
+		j.Events[i] = Event{ID: fmt.Sprintf("ev:%d", i), At: "2026-01-02T09:00:00+00:00", Message: fmt.Sprintf("msg %d", i)}
+	}
+	lastDeliveredID := fmt.Sprintf("ev:%d", total-1)
+	if !j.compact() {
+		t.Fatal("expected journal compaction to occur")
+	}
+	next := resolveDeliveredCursor(j, eventsDefaultConsumer, total, lastDeliveredID)
+	if next != len(j.Events)-1 {
+		t.Fatalf("resolved cursor = %d, want %d (len=%d)", next, len(j.Events)-1, len(j.Events))
+	}
+	if j.Events[next].ID != fmt.Sprintf("ev:%d", total) {
+		t.Fatalf("next event = %+v, want ev:%d", j.Events[next], total)
+	}
+	// If lastID is absent (already dropped), cursor stays safely clamped.
+	clamped := resolveDeliveredCursor(j, eventsDefaultConsumer, total+50, "ev:already-dropped")
+	if clamped > len(j.Events) || clamped != j.Consumers[eventsDefaultConsumer].Cursor {
+		t.Fatalf("clamped cursor = %d, want %d (len=%d)", clamped, j.Consumers[eventsDefaultConsumer].Cursor, len(j.Events))
 	}
 }
 

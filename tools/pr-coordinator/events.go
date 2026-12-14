@@ -956,17 +956,37 @@ func eventsDeliver(consumer string, asJSON bool) (bool, error) {
 		// A failed output never advances the cursor.
 		return false, err
 	}
+	lastID := batch[len(batch)-1].ID
 	// The waiter lock keeps reads for this consumer exclusive even while the
-	// producer appends to the journal.
+	// producer appends or compacts the journal. Resolve the cursor against
+	// the locked journal by the last delivered event ID so a concurrent
+	// compaction between read and commit never advances past len(j.Events).
 	err := updateJournal(func(j *Journal, _ bool) (bool, error) {
 		if j.Consumers == nil {
 			j.Consumers = map[string]Consumer{}
 		}
-		j.Consumers[consumer] = Consumer{Cursor: cursor + len(batch), LastConsumed: eventsTimestamp()}
+		nextCursor := resolveDeliveredCursor(j, consumer, cursor+len(batch), lastID)
+		j.Consumers[consumer] = Consumer{Cursor: nextCursor, LastConsumed: eventsTimestamp()}
 		j.compact()
 		return true, nil
 	})
 	return true, err
+}
+
+// resolveDeliveredCursor returns consumer's cursor immediately after lastID
+// in j.Events. If lastID is empty it clamps fallback; if lastID is no longer
+// in j.Events (e.g. already compacted out) it keeps consumer's current cursor
+// clamped to len(j.Events).
+func resolveDeliveredCursor(j *Journal, consumer string, fallback int, lastID string) int {
+	if lastID == "" {
+		return min(max(fallback, 0), len(j.Events))
+	}
+	for i := len(j.Events) - 1; i >= 0; i-- {
+		if j.Events[i].ID == lastID {
+			return i + 1
+		}
+	}
+	return min(max(j.Consumers[consumer].Cursor, 0), len(j.Events))
 }
 
 // eventsWaitForEvents blocks until the journal has events for consumer and
