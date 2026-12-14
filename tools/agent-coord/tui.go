@@ -202,6 +202,14 @@ type tuiModel struct {
 	jobViewJob              TuiJobSummary
 	jobViewSeries           *TuiJobSeries
 	jobViewNeedsFetch       bool
+	returnToSessionView     bool
+	sessionViewOpen         bool
+	sessionViewSession      LinkedSession
+	sessionViewSeries       *TuiSessionSeries
+	sessionViewNeedsFetch   bool
+	sessionViewState        TuiSessionViewState
+	sessionViewLayout       TuiSessionViewLayout
+	sessionViewTopRow       int
 	cursor                  [tuiTabCount]int
 	scroll                  [tuiTabCount]int
 	viewScroll              [tuiTabCount]int
@@ -337,6 +345,7 @@ func (m *tuiModel) applyUsageMsg(msg tuiUsageMsg, curSeq uint64, lastScanAt *int
 	m.snap.usageSince = msg.sinceLbl
 	m.snap.usageFleet = msg.fleet
 	m.snap.linked = msg.linked
+	m.refreshActiveSessionFromSnap()
 	m.snap.bedsideDS = msg.bds
 	m.snap.bedsideRows = msg.brows
 	m.snap.bedsideErr = msg.berr
@@ -618,6 +627,7 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 			m.jobViewOpen = false
 			m.jobViewSeries = nil
 			m.jobViewNeedsFetch = false
+			m.returnToSessionView = false
 			m.notice = ""
 			return false, false, false
 		}
@@ -626,6 +636,7 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 				m.jobViewOpen = false
 				m.jobViewSeries = nil
 				m.jobViewNeedsFetch = false
+				m.returnToSessionView = false
 				m.notice = ""
 			}
 			return false, false, false
@@ -644,6 +655,9 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 			}
 		}
 		return false, false, false
+	}
+	if m.sessionViewOpen {
+		return m.handleSessionViewKey(ev)
 	}
 	switch ev.kind {
 	case keyMouse:
@@ -934,11 +948,13 @@ func (m *tuiModel) activateSelected() (requery bool, refresh bool, forceQuota bo
 		}
 	case tuiTabSessions:
 		if len(m.snap.linked.Sessions) > 0 {
-			m.detailOpen[tuiTabSessions] = !m.detailOpen[tuiTabSessions]
-			m.invalidateViewportBounds()
-			if m.detailOpen[tuiTabSessions] {
-				m.autoReveal = true
-			}
+			idx := min(m.cursor[tuiTabSessions], len(m.snap.linked.Sessions)-1)
+			m.sessionViewOpen = true
+			m.sessionViewSession = m.snap.linked.Sessions[idx]
+			m.sessionViewSeries = nil
+			m.sessionViewNeedsFetch = true
+			m.sessionViewState = DefaultSessionViewState()
+			m.notice = ""
 		}
 	case tuiTabQuotas:
 		if tuiCountQuotaRows(m.snap.quotas) > 0 {
@@ -1963,6 +1979,7 @@ func (m *tuiModel) renderFrame(width, height int, useColor bool) string {
 	m.layout = tuiLayout{lastWidth: width, lastHeight: height, listTab: -1}
 
 	var redactor *tuiPrivacyRedactor
+	origHost := m.snap.host
 	if m.privacy > 0 {
 		origSnap := m.snap
 		key := m.redactCacheKey()
@@ -1979,7 +1996,7 @@ func (m *tuiModel) renderFrame(width, height int, useColor bool) string {
 	pal := makeTuiPalette(useColor)
 	var lines []string
 
-	// Full-screen bedside-style job telemetry graph view (Esc returns to tabs).
+	// Full-screen bedside-style job telemetry graph view (Esc returns to session view or tabs).
 	if m.jobViewOpen {
 		jobH := height - 1 // footer (1)
 		if m.devBar != "" && height >= 6 {
@@ -1998,6 +2015,46 @@ func (m *tuiModel) renderFrame(width, height int, useColor bool) string {
 			jLines = append(jLines, "")
 		}
 		lines = append(lines, jLines...)
+		lines = append(lines, m.renderFooter(width, pal))
+		var sb strings.Builder
+		sb.Grow(width * height)
+		for i, l := range lines {
+			if m.privacy >= 2 {
+				l = tuiMaskMoneyLine(l)
+			}
+			sb.WriteString(tuiFit(l, width))
+			if i < len(lines)-1 {
+				sb.WriteByte('\n')
+			}
+		}
+		return sb.String()
+	}
+
+	// Full-screen bedside-style agent session telemetry deep dive (Esc returns to 3:Sessions).
+	if m.sessionViewOpen {
+		sessH := height - 1 // footer (1)
+		if m.devBar != "" && height >= 6 {
+			lines = append(lines, m.renderDevBar(width, pal))
+			sessH--
+		}
+		m.sessionViewTopRow = len(lines) + 1
+		st := m.sessionViewState
+		st.Privacy = m.privacy
+		var lay TuiSessionViewLayout
+		sLines := RenderFullScreenSessionView(m.sessionViewSession, m.sessionViewSeries, origHost, width, max(8, sessH), &st, pal, &lay)
+		m.sessionViewState.Cursor = st.Cursor
+		m.sessionViewState.Scroll = st.Scroll
+		if m.sessionViewState.ScrubCol >= width {
+			m.sessionViewState.ScrubCol = width - 1
+		}
+		m.sessionViewLayout = lay
+		if len(sLines) > sessH {
+			sLines = sLines[:sessH]
+		}
+		for len(sLines) < sessH {
+			sLines = append(sLines, "")
+		}
+		lines = append(lines, sLines...)
 		lines = append(lines, m.renderFooter(width, pal))
 		var sb strings.Builder
 		sb.Grow(width * height)
@@ -2230,7 +2287,11 @@ func (m *tuiModel) renderFooter(width int, pal tuiPalette) string {
 		privHint = "  p:priv[" + tuiPrivacyLabel(m.privacy) + "]"
 	}
 	if m.jobViewOpen {
-		left := pal.dim + "Esc back · r reload · p privacy · q quits" + pal.reset
+		keys := "Esc back · r reload · p privacy · q quits"
+		if m.returnToSessionView {
+			keys = "Esc back to session · r reload · p privacy · q quits"
+		}
+		left := pal.dim + tuiTrimKeyHints(keys, width) + pal.reset
 		if m.notice != "" {
 			note := pal.yellow + m.notice + pal.reset
 			if gap := width - tuiVisibleWidth(left) - tuiVisibleWidth(note); gap >= 2 {
@@ -2238,6 +2299,24 @@ func (m *tuiModel) renderFooter(width int, pal tuiPalette) string {
 			}
 		}
 		return left
+	}
+	if m.sessionViewOpen {
+		keys := "Esc:back  Enter:inspect/job  j/k:tree  c:tok/spend  g:host  f:filter  s:sort  [/]:scrub" + privHint + "  r:reload  q:quit"
+		if width < 76 {
+			keys = "Esc:back ↵:open c f s j/k p q"
+		}
+		if m.notice != "" {
+			note := pal.yellow + m.notice + pal.reset
+			nw := tuiVisibleWidth(note)
+			if maxLeft := width - nw - 2; maxLeft >= 8 {
+				lClip := pal.dim + tuiTrimKeyHints(keys, maxLeft) + pal.reset
+				if gap := width - tuiVisibleWidth(lClip) - nw; gap >= 1 {
+					return lClip + strings.Repeat(" ", gap) + note
+				}
+			}
+			return pal.yellow + truncateRunes(m.notice, width) + pal.reset
+		}
+		return pal.dim + tuiTrimKeyHints(keys, width) + pal.reset
 	}
 	scrollCue := m.footerScrollCue(width, pal)
 	if m.showHelp {
@@ -2287,7 +2366,7 @@ func (m *tuiModel) renderFooter(width int, pal tuiPalette) string {
 				keys = "↵:info Esc v w a b c" + pShort + " ? q"
 			}
 		case tuiTabSessions:
-			keys = "↵:info j/k a w" + pShort + " ? q"
+			keys = "↵:deep-dive i:drawer j/k a w" + pShort + " ? q"
 		case tuiTabQuotas:
 			keys = "↵:info R:live" + fShort + pShort + " r ? q"
 		case tuiTabLeases:
@@ -2304,7 +2383,7 @@ func (m *tuiModel) renderFooter(width int, pal tuiPalette) string {
 			}
 			keys = act + "  v group:" + m.usageBy() + "  a agent  w:" + m.sinceLabel() + "  c:chart  [/]:day  b:bedside" + fleetHint + privHint + "  r refresh  ? help  q quit"
 		case tuiTabSessions:
-			keys = "Enter:details  j/k select  a agent  w:" + m.sinceLabel() + privHint + "  r refresh  ? help  q quit"
+			keys = "Enter:deep-dive  i:drawer  j/k select  a agent  w:" + m.sinceLabel() + privHint + "  r refresh  ? help  q quit"
 		case tuiTabQuotas:
 			keys = "Enter:details  R:live-refresh" + fleetHint + privHint + "  r:reload  j/k select  ? help  q quit"
 		case tuiTabLeases:
@@ -2369,13 +2448,13 @@ func (m *tuiModel) renderHelpBlocks(width, height int, pal tuiPalette) []tuiVBlo
 			{"? / q / ^C", "Toggle help / Quit"},
 		}
 		rightEntries := [][2]string{
-			{"Enter / Spc", "Usage(agent): drill models · Jobs: Braille graphs"},
-			{"", "Other tabs: toggle inline detail drawer"},
-			{"i", "Toggle inline details (even on agent / job rows)"},
-			{"Esc", "Close job view / drawer / back out of drill"},
+			{"Enter / Spc", "Sessions: deep-dive · Jobs: graphs · Usage: models"},
+			{"", "Session View: Enter subagent card / job graphs"},
+			{"i", "Toggle inline details drawer (Usage/Sessions/Jobs)"},
+			{"Esc", "Close session/job view / drawer / back out"},
 			{"w / v / a", "Cycle window (24h..365d) / group / agent filter"},
 			{"b", "Toggle Bedside parity comparison on Usage"},
-			{"c / [/] / d", "Chart cost↔tok · inspect 30-day trend days"},
+			{"c / [/] / s", "Chart cost↔tok · scrub timeline · Session sort/f"},
 			{"f / p", "Fleet multi-host toggle · privacy (off/names/all)"},
 			{"r / R", "Refresh data · force live quota/credits/status"},
 		}
@@ -2407,13 +2486,13 @@ func (m *tuiModel) renderHelpBlocks(width, height int, pal tuiPalette) []tuiVBlo
 			{"j/k, ↑/↓", "Move cursor / scroll Overview & Help"},
 			{"J/K, ^d/^u", "Scroll viewport down / up"},
 			{"PgUp/PgDn", "Page scroll   |   g / G  Top / bottom"},
-			{"Enter/Spc", "Drill models / job graphs / details"},
+			{"Enter/Spc", "Sessions deep-dive / Jobs graphs / Usage models"},
 			{"i", "Toggle inline details drawer"},
-			{"Esc/RClick", "Close job view / drawer / back"},
+			{"Esc/RClick", "Close session/job view / drawer / back"},
 			{"w / v / a", "Window (24h..365d) / group / agent"},
 			{"b", "Bedside parity comparison (Usage)"},
-			{"c / [/] / d", "Chart cost↔tok / inspect 30d days"},
-			{"f / p", "Fleet toggle / Privacy (off/names/all)"},
+			{"c / [/] / d", "Chart cost↔tok / scrub timeline / 30d peak"},
+			{"f / s / p", "Fleet (or Session filter/sort) / Privacy"},
 			{"r / R", "Refresh / force live quotas + credits"},
 			{"? / q", "Toggle help / Quit"},
 		}
@@ -3769,11 +3848,15 @@ func (m *tuiModel) renderSessionsBlocks(width, height int, pal tuiPalette) []tui
 			}
 		}
 		dLines = tuiWrapLines(dLines, boxInner, " ")
+		drawerRight := s.Kind + " │ " + s.Repo
+		if width >= 76 {
+			drawerRight += " │ Enter:deep-dive"
+		}
 		blocks = append(blocks, tuiVBlock{
 			kind:  "detail",
 			title: "Session Details",
 			tab:   tuiTabSessions,
-			lines: tuiBox("Session Details", s.Kind+" │ "+s.Repo, dLines, width, pal),
+			lines: tuiBox("Session Details", drawerRight, dLines, width, pal),
 		})
 	}
 	return blocks
@@ -4794,6 +4877,8 @@ func cmdTUI(a *Args) error {
 		m.snap.provAnalytics = tuiBuildProviderAnalyticsMap(tr, m.snap.quotas, now)
 		m.snap.recentJobs = LoadRecentJobsForTUI(m.sinceSecs(), 50, m.bedsideDir, now)
 		m.snap.loadedUsage = true
+		m.layout.lastWidth = w
+		m.layout.lastHeight = h
 		needRequery := false
 		for _, ev := range tuiDecodeKeys(a.Keys) {
 			req, _, _ := m.handleKey(ev)
@@ -4810,6 +4895,13 @@ func cmdTUI(a *Args) error {
 			m.snap.usageFleet = m.fleetEnabled
 			m.snap.allAnalytics = tr.BuildProviderAnalytics(m.filterAgent(), 0, 0, now)
 			m.snap.recentJobs = LoadRecentJobsForTUI(m.sinceSecs(), 50, m.bedsideDir, now)
+		}
+		if m.sessionViewOpen && m.sessionViewNeedsFetch {
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			s := BuildSessionTimeSeries(ctx, tr, m.sessionViewSession, w, fv(mapAt(m.snap.status, "capacity", "cores")), int64(fv(mapAt(m.snap.status, "capacity", "mem"))))
+			cancel()
+			m.sessionViewSeries = &s
+			m.sessionViewNeedsFetch = false
 		}
 		if m.jobViewOpen && m.jobViewNeedsFetch {
 			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
@@ -4878,6 +4970,10 @@ func cmdTUI(a *Args) error {
 		jobID  string
 		series TuiJobSeries
 	}
+	type sessionSeriesMsg struct {
+		sessionID string
+		series    TuiSessionSeries
+	}
 	type quotaMsg struct {
 		quotas []AccountQuota
 		at     int64
@@ -4904,6 +5000,7 @@ func cmdTUI(a *Args) error {
 	statusCh := make(chan statusMsg, 2)
 	storageCh := make(chan storageMsg, 1)
 	jobSeriesCh := make(chan jobSeriesMsg, 2)
+	sessionSeriesCh := make(chan sessionSeriesMsg, 2)
 
 	// Load fast local caches synchronously (0ms network) while marking status &
 	// usage as loading until their async workers complete — never showing fake
@@ -5049,6 +5146,22 @@ func cmdTUI(a *Args) error {
 			tuiSendOrCancel(tuiCtx, jobSeriesCh, jobSeriesMsg{jobID: job.ID, series: s})
 		}()
 	}
+	startSessionSeriesFetch := func() {
+		if !m.sessionViewOpen || !m.sessionViewNeedsFetch {
+			return
+		}
+		m.sessionViewNeedsFetch = false
+		sess := m.sessionViewSession
+		w, _ := tuiTermSize(os.Stdout)
+		hostCores := fv(mapAt(m.snap.status, "capacity", "cores"))
+		hostMem := int64(fv(mapAt(m.snap.status, "capacity", "mem")))
+		go func() {
+			ctx, cancel := context.WithTimeout(tuiCtx, 5*time.Second)
+			s := BuildSessionTimeSeries(ctx, tr, sess, w, hostCores, hostMem)
+			cancel()
+			tuiSendOrCancel(tuiCtx, sessionSeriesCh, sessionSeriesMsg{sessionID: sess.Session, series: s})
+		}()
+	}
 
 	startStatusRefresh()
 	startUsageRefresh(true, true)
@@ -5095,11 +5208,12 @@ func cmdTUI(a *Args) error {
 			}
 			isMotion := ev.kind == keyMouse && ev.mouseBtn&32 != 0
 			prevTrendDay := m.trendDayIdx
+			prevScrubCol := m.sessionViewState.ScrubCol
 			requery, refresh, forceQ := m.handleKey(ev)
 			if m.quit {
 				break
 			}
-			if isMotion && m.trendDayIdx == prevTrendDay {
+			if isMotion && m.trendDayIdx == prevTrendDay && m.sessionViewState.ScrubCol == prevScrubCol {
 				continue
 			}
 			if requery {
@@ -5135,10 +5249,22 @@ func cmdTUI(a *Args) error {
 				startProviderStatusRefresh(true)
 				startOrgCreditsRefresh(true)
 			}
+			if m.sessionViewOpen && m.sessionViewNeedsFetch {
+				startSessionSeriesFetch()
+			}
 			if m.jobViewOpen && m.jobViewNeedsFetch {
 				startJobSeriesFetch()
 			}
 			draw()
+		case msg := <-sessionSeriesCh:
+			if m.sessionViewOpen && m.sessionViewSession.Session == msg.sessionID {
+				cp := msg.series
+				m.sessionViewSeries = &cp
+				if m.notice == "reloading session telemetry..." {
+					m.notice = ""
+				}
+				draw()
+			}
 		case msg := <-jobSeriesCh:
 			if m.jobViewOpen && m.jobViewJob.ID == msg.jobID {
 				cp := msg.series

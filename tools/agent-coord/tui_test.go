@@ -180,15 +180,26 @@ func TestTuiKeyNavigationAndToggles(t *testing.T) {
 		t.Fatalf("expected bedside overlay on")
 	}
 
-	// Sessions tab + Enter expands details.
+	// Sessions tab: 'i' toggles quick inline Session Details drawer, Enter opens full-screen Session Telemetry View.
 	m.handleKey(tuiKeyEvent{kind: keyChar, ch: '3'})
 	assertEq(t, m.tab, tuiTabSessions)
-	m.handleKey(tuiKeyEvent{kind: keyEnter})
+	m.handleKey(tuiKeyEvent{kind: keyChar, ch: 'i'})
 	if !m.detailOpen[tuiTabSessions] {
-		t.Fatal("Enter should toggle session detail drawer")
+		t.Fatal("'i' should toggle quick inline session detail drawer")
 	}
 	if frame := m.renderFrame(120, 34, false); !strings.Contains(frame, "Session Details") || !strings.Contains(frame, "agent-coord#67") {
 		t.Fatalf("session detail missing expected content:\n%s", frame)
+	}
+	m.handleKey(tuiKeyEvent{kind: keyEnter})
+	if !m.sessionViewOpen || !m.sessionViewNeedsFetch {
+		t.Fatal("Enter on Sessions should open full-screen Session Telemetry View and queue fetch")
+	}
+	if frame := m.renderFrame(120, 34, false); !strings.Contains(frame, "Loading session telemetry...") || !strings.Contains(frame, "Subagents & Linked Coord Jobs") {
+		t.Fatalf("full-screen session view missing expected content:\n%s", frame)
+	}
+	m.handleKey(tuiKeyEvent{kind: keyEsc})
+	if m.sessionViewOpen {
+		t.Fatal("Esc should close full-screen Session View back to 3:Sessions")
 	}
 
 	// Quotas tab + Enter expands Quota Details; selected row shows ▸ and preserves bar ANSI colors.
