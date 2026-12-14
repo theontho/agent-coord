@@ -345,6 +345,7 @@ func (m *tuiModel) applyUsageMsg(msg tuiUsageMsg, curSeq uint64, lastScanAt *int
 	m.snap.usageSince = msg.sinceLbl
 	m.snap.usageFleet = msg.fleet
 	m.snap.linked = msg.linked
+	m.refreshActiveSessionFromSnap()
 	m.snap.bedsideDS = msg.bds
 	m.snap.bedsideRows = msg.brows
 	m.snap.bedsideErr = msg.berr

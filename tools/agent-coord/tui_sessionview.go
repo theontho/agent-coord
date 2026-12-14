@@ -364,129 +364,201 @@ func BuildSessionTimeSeries(ctx context.Context, tr *UsageTracker, sess LinkedSe
 		out.HasCost = true
 	}
 
-	// 1. Collect matching 15-minute buckets from UsageTracker if available.
+	// 1. Collect matching 15-minute buckets from UsageTracker if available,
+	// unless another root session in the same (kind, repo) overlaps [startTS, endTS]
+	// (since UsageBuckets aggregate by kind+model+repo without session IDs).
 	type bucketAgg struct {
 		tokens  int64
 		cost    float64
 		hasCost bool
 	}
 	var matchedBuckets map[int64]*bucketAgg
+	hasOverlappingSibling := false
 	if tr != nil {
 		tr.mu.Lock()
 		tr.ensureLoaded()
 		kindNorm := strings.ToLower(strings.TrimSpace(sess.Kind))
 		repoNorm := strings.TrimSpace(sess.Repo)
-		for _, b := range tr.state.Buckets {
-			if b == nil {
-				continue
+
+		// Detect overlapping sibling root sessions in the same (kind, repo).
+		if sess.Session != "" {
+			for path, tf := range tr.state.Files {
+				if tf == nil || tf.Ctx.Sub || tf.Ctx.ParentSession != "" {
+					continue
+				}
+				if kindNorm != "" && !strings.EqualFold(tf.Kind, kindNorm) {
+					continue
+				}
+				if repoNorm != "" && repoNorm != "unknown" && repoLabel(tf.Ctx.Cwd) != repoNorm {
+					continue
+				}
+				sid := tf.Ctx.Session
+				if sid == "" {
+					sid = strings.TrimSuffix(path, ".jsonl")
+				}
+				if sid == sess.Session {
+					continue
+				}
+				fLast := tf.Ctx.LastTS
+				if fLast == 0 {
+					fLast = tf.MtimeNS / 1e9
+				}
+				fFirst := tf.Ctx.FirstTS
+				if fFirst == 0 {
+					fFirst = fLast
+				}
+				if fLast >= startTS && fFirst <= endTS {
+					hasOverlappingSibling = true
+					break
+				}
 			}
-			if kindNorm != "" && !strings.EqualFold(b.Kind, kindNorm) {
-				continue
-			}
-			if repoNorm != "" && repoNorm != "unknown" && b.Repo != repoNorm {
-				continue
-			}
-			if b.TS+usageBucketSec <= startTS || b.TS > endTS {
-				continue
-			}
-			if matchedBuckets == nil {
-				matchedBuckets = make(map[int64]*bucketAgg)
-			}
-			ag := matchedBuckets[b.TS]
-			if ag == nil {
-				ag = &bucketAgg{}
-				matchedBuckets[b.TS] = ag
-			}
-			ag.tokens += b.Usage.Total()
-			if b.Usage.Cost != nil {
-				ag.cost += sessionFiniteNonNeg(*b.Usage.Cost)
-				ag.hasCost = true
+		}
+
+		if !hasOverlappingSibling {
+			for _, b := range tr.state.Buckets {
+				if b == nil {
+					continue
+				}
+				if kindNorm != "" && !strings.EqualFold(b.Kind, kindNorm) {
+					continue
+				}
+				if repoNorm != "" && repoNorm != "unknown" && b.Repo != repoNorm {
+					continue
+				}
+				if b.TS+usageBucketSec <= startTS || b.TS >= endTS && !(startTS == endTS && b.TS <= endTS) {
+					continue
+				}
+				if matchedBuckets == nil {
+					matchedBuckets = make(map[int64]*bucketAgg)
+				}
+				ag := matchedBuckets[b.TS]
+				if ag == nil {
+					ag = &bucketAgg{}
+					matchedBuckets[b.TS] = ag
+				}
+				ag.tokens += b.Usage.Total()
+				if b.Usage.Cost != nil {
+					ag.cost += sessionFiniteNonNeg(*b.Usage.Cost)
+					ag.hasCost = true
+				}
 			}
 		}
 		tr.mu.Unlock()
 	}
 
-	// Decide whether to build from tracker 15m buckets or synthesize from
-	// session + subagent intervals (finer resolution for short sessions or when
-	// UsageTracker has no matching buckets).
-	useTrackerBuckets := len(matchedBuckets) >= 2 || (len(matchedBuckets) == 1 && len(sess.Subagents) == 0)
+	// Build a uniform timestamp grid across [startTS, endTS] so Braille graph
+	// columns, crosshair scrubbing, job spans, and bedside host telemetry share
+	// the exact same linear time axis. Cap bins to whole minutes (>=1) so short
+	// sessions never understate per-minute rates.
+	spanSec := endTS - startTS
+	maxBins := min(96, max(24, width))
+	numBins := 1
+	if spanSec >= 120 {
+		numBins = jobViewClampInt(int(spanSec/60), 1, maxBins)
+	}
+	binWidthSec := float64(spanSec) / float64(numBins)
+	if binWidthSec < 60 {
+		binWidthSec = math.Max(60, float64(spanSec))
+	}
+
+	// Decide whether to project tracker 15m buckets onto the uniform [startTS, endTS]
+	// grid or synthesize from session + subagent intervals (finer resolution for
+	// short sessions, overlapping sibling sessions, or when no buckets match).
+	useTrackerBuckets := !hasOverlappingSibling && (len(matchedBuckets) >= 2 || (len(matchedBuckets) == 1 && len(sess.Subagents) == 0))
 	if useTrackerBuckets {
 		out.Source = "usage-buckets"
-		gridStart := (startTS / usageBucketSec) * usageBucketSec
-		lastBucket := (endTS / usageBucketSec) * usageBucketSec
-		if endTS > startTS && endTS == lastBucket {
-			lastBucket -= usageBucketSec
-		}
-		if lastBucket < gridStart {
-			lastBucket = gridStart
-		}
-		rawN := int((lastBucket-gridStart)/usageBucketSec) + 1
-		maxBins := max(64, width*2)
-		group := 1
-		if rawN > maxBins {
-			group = (rawN + maxBins - 1) / maxBins
-		}
-		binSec := int64(group) * usageBucketSec
-		numBins := (rawN + group - 1) / group
-		if numBins < 1 {
-			numBins = 1
-		}
-
-		tokBins := make([]int64, numBins)
+		tokBins := make([]float64, numBins)
 		costBins := make([]float64, numBins)
 		anyCost := out.HasCost
-		var sumTok int64
+		var sumTok float64
 		var sumCost float64
-		for ts, ag := range matchedBuckets {
-			idx := int((ts - gridStart) / binSec)
-			if idx < 0 {
-				idx = 0
-			} else if idx >= numBins {
-				idx = numBins - 1
+
+		// Project each 15-minute bucket onto overlapping uniform bins inside
+		// [startTS, endTS] using exact overlap fractions so boundary buckets
+		// exclude activity outside the session window.
+		for bTS, ag := range matchedBuckets {
+			bLo := float64(bTS)
+			bHi := float64(bTS + usageBucketSec)
+			if numBins == 1 || spanSec <= 0 {
+				// Single-bin session: attribute bucket rate across session duration.
+				ov := float64(usageBucketSec)
+				if spanSec > 0 {
+					ov = math.Min(bHi, float64(endTS)) - math.Max(bLo, float64(startTS))
+				}
+				if ov <= 0 {
+					continue
+				}
+				frac := ov / float64(usageBucketSec)
+				if spanSec <= 0 {
+					frac = 1.0
+				}
+				tokBins[0] += float64(ag.tokens) * frac
+				sumTok += float64(ag.tokens) * frac
+				if ag.hasCost {
+					costBins[0] += ag.cost * frac
+					sumCost += ag.cost * frac
+					anyCost = true
+				}
+				continue
 			}
-			tokBins[idx] += ag.tokens
-			sumTok += ag.tokens
-			if ag.hasCost {
-				costBins[idx] += ag.cost
-				sumCost += ag.cost
-				anyCost = true
+			for i := 0; i < numBins; i++ {
+				lo := float64(startTS) + float64(i)*binWidthSec
+				hi := lo + binWidthSec
+				ov := math.Min(bHi, hi) - math.Max(bLo, lo)
+				if ov <= 0 {
+					continue
+				}
+				frac := ov / float64(usageBucketSec)
+				tokBins[i] += float64(ag.tokens) * frac
+				sumTok += float64(ag.tokens) * frac
+				if ag.hasCost {
+					costBins[i] += ag.cost * frac
+					sumCost += ag.cost * frac
+					anyCost = true
+				}
 			}
 		}
 
-		out.BucketSec = binSec
+		// If the session's own known total is smaller than clipped repo buckets
+		// (e.g., concurrent short session whose file wasn't in Files), cap scale
+		// so we never overstate this session's spend/tokens.
+		if sess.TotalUsage.Total() > 0 && sumTok > float64(sess.TotalUsage.Total())*1.05 {
+			scale := float64(sess.TotalUsage.Total()) / sumTok
+			for i := range tokBins {
+				tokBins[i] *= scale
+			}
+			sumTok = float64(sess.TotalUsage.Total())
+		}
+		if sess.TotalUsage.Cost != nil && sumCost > *sess.TotalUsage.Cost*1.05 && sumCost > 0 {
+			scale := *sess.TotalUsage.Cost / sumCost
+			for i := range costBins {
+				costBins[i] *= scale
+			}
+			sumCost = *sess.TotalUsage.Cost
+		}
+
+		out.BucketSec = int64(math.Round(binWidthSec))
 		out.BucketTS = make([]int64, numBins)
 		out.TokensPerMin = make([]float64, numBins)
 		out.SpendPerHour = make([]float64, numBins)
 		out.SpendPerBucket = make([]float64, numBins)
 		out.HasCost = anyCost
 		if out.TotalTokens == 0 && sumTok > 0 {
-			out.TotalTokens = sumTok
+			out.TotalTokens = int64(math.Round(sumTok))
 		}
 		if out.TotalSpend == 0 && sumCost > 0 {
 			out.TotalSpend = sumCost
 		}
 
+		effMin := binWidthSec / 60.0
+		effHr := binWidthSec / 3600.0
 		for i := 0; i < numBins; i++ {
-			bLo := gridStart + int64(i)*binSec
-			bHi := bLo + binSec
-			mid := bLo + binSec/2
-			if mid < startTS {
-				mid = startTS
-			} else if mid > endTS {
-				mid = endTS
+			if numBins == 1 {
+				out.BucketTS[i] = startTS
+			} else {
+				out.BucketTS[i] = startTS + int64(math.Round((float64(i)+0.5)*binWidthSec))
 			}
-			out.BucketTS[i] = mid
-
-			effLo := max(startTS, bLo)
-			effHi := min(endTS, bHi)
-			effSec := effHi - effLo
-			if effSec < 60 {
-				effSec = 60
-			}
-			effMin := float64(effSec) / 60.0
-			effHr := float64(effSec) / 3600.0
-
-			tpm := sessionFiniteNonNeg(float64(tokBins[i]) / effMin)
+			tpm := sessionFiniteNonNeg(tokBins[i] / effMin)
 			sph := sessionFiniteNonNeg(costBins[i] / effHr)
 			spb := sessionFiniteNonNeg(costBins[i])
 			out.TokensPerMin[i] = tpm
@@ -502,16 +574,6 @@ func BuildSessionTimeSeries(ctx context.Context, tr *UsageTracker, sess LinkedSe
 	} else {
 		// Synthesize time-series from sess.OwnUsage + sess.Subagents intervals.
 		out.Source = "session-tree"
-		spanSec := endTS - startTS
-		numBins := 1
-		if spanSec > 60 {
-			numBins = jobViewClampInt(int(spanSec/60), 12, min(96, max(24, width)))
-		}
-		binSec := max(int64(60), (spanSec+int64(numBins)-1)/int64(numBins))
-		if spanSec <= 60 {
-			binSec = max(int64(60), spanSec)
-		}
-
 		tokBins := make([]float64, numBins)
 		costBins := make([]float64, numBins)
 		anyCost := out.HasCost
@@ -539,18 +601,17 @@ func BuildSessionTimeSeries(ctx context.Context, tr *UsageTracker, sess LinkedSe
 				return
 			}
 			if hi == lo {
-				idx := int(float64(lo-startTS) / float64(spanSec) * float64(numBins-1))
+				idx := int(float64(lo-startTS) / float64(spanSec) * float64(numBins))
 				idx = jobViewClampInt(idx, 0, numBins-1)
 				tokBins[idx] += float64(tokens)
 				costBins[idx] += cVal
 				return
 			}
-			// Distribute proportionally across overlapping bins.
-			binSpan := float64(spanSec) / float64(numBins)
+			// Distribute proportionally across overlapping uniform bins.
 			dur := float64(hi - lo)
 			for i := 0; i < numBins; i++ {
-				bLo := float64(startTS) + float64(i)*binSpan
-				bHi := bLo + binSpan
+				bLo := float64(startTS) + float64(i)*binWidthSec
+				bHi := bLo + binWidthSec
 				ov := math.Min(float64(hi), bHi) - math.Max(float64(lo), bLo)
 				if ov <= 0 {
 					continue
@@ -586,24 +647,20 @@ func BuildSessionTimeSeries(ctx context.Context, tr *UsageTracker, sess LinkedSe
 			anyCost = true
 		}
 
-		out.BucketSec = binSec
+		out.BucketSec = int64(math.Round(binWidthSec))
 		out.BucketTS = make([]int64, numBins)
 		out.TokensPerMin = make([]float64, numBins)
 		out.SpendPerHour = make([]float64, numBins)
 		out.SpendPerBucket = make([]float64, numBins)
 		out.HasCost = anyCost
 
-		effSec := float64(spanSec) / float64(numBins)
-		if effSec < 60 {
-			effSec = 60
-		}
-		effMin := effSec / 60.0
-		effHr := effSec / 3600.0
+		effMin := binWidthSec / 60.0
+		effHr := binWidthSec / 3600.0
 		for i := 0; i < numBins; i++ {
 			if numBins == 1 {
 				out.BucketTS[i] = startTS
 			} else {
-				out.BucketTS[i] = startTS + int64(math.Round((float64(i)+0.5)*float64(spanSec)/float64(numBins)))
+				out.BucketTS[i] = startTS + int64(math.Round((float64(i)+0.5)*binWidthSec))
 			}
 			tpm := sessionFiniteNonNeg(tokBins[i] / effMin)
 			sph := sessionFiniteNonNeg(costBins[i] / effHr)
@@ -893,6 +950,46 @@ func sampleSeriesAtCol(vals []float64, col, plotWidth int) (float64, bool) {
 	return sessionFiniteNonNeg(vals[idx]), true
 }
 
+func sampleSeriesAtTS(vals []float64, bucketTS []int64, ts int64, col, plotWidth int) (float64, bool) {
+	if len(vals) == 0 || plotWidth <= 0 || col < 0 || col >= plotWidth {
+		return 0, false
+	}
+	if len(vals) == 1 {
+		return sessionFiniteNonNeg(vals[0]), true
+	}
+	if len(bucketTS) == len(vals) {
+		bestIdx := 0
+		bestDist := int64(math.MaxInt64)
+		for i, bts := range bucketTS {
+			d := ts - bts
+			if d < 0 {
+				d = -d
+			}
+			if d < bestDist {
+				bestDist = d
+				bestIdx = i
+			}
+		}
+		return sessionFiniteNonNeg(vals[bestIdx]), true
+	}
+	return sampleSeriesAtCol(vals, col, plotWidth)
+}
+
+func sampleHostAtTS(vals []float64, hostStartTS int64, stepSec uint32, ts int64, col, plotWidth int) (float64, bool) {
+	if len(vals) == 0 || plotWidth <= 0 || col < 0 || col >= plotWidth {
+		return 0, false
+	}
+	if len(vals) == 1 {
+		return sessionFiniteNonNeg(vals[0]), true
+	}
+	if hostStartTS > 0 && stepSec > 0 {
+		idx := int((ts - hostStartTS) / int64(stepSec))
+		idx = jobViewClampInt(idx, 0, len(vals)-1)
+		return sessionFiniteNonNeg(vals[idx]), true
+	}
+	return sampleSeriesAtCol(vals, col, plotWidth)
+}
+
 // SessionInspectAtCol samples the synchronized session + host telemetry and
 // active coord job at 0-based timeline column col in [0, plotWidth-1].
 func SessionInspectAtCol(series *TuiSessionSeries, col, plotWidth int) TuiSessionInspectPoint {
@@ -906,25 +1003,25 @@ func SessionInspectAtCol(series *TuiSessionSeries, col, plotWidth int) TuiSessio
 	}
 	pt.Timestamp = series.StartTS + int64(math.Round(frac*float64(max(int64(0), series.EndTS-series.StartTS))))
 	pt.HasCost = series.HasCost
-	if v, ok := sampleSeriesAtCol(series.TokensPerMin, col, plotWidth); ok {
+	if v, ok := sampleSeriesAtTS(series.TokensPerMin, series.BucketTS, pt.Timestamp, col, plotWidth); ok {
 		pt.TokensPerMin = v
 	}
-	if v, ok := sampleSeriesAtCol(series.SpendPerHour, col, plotWidth); ok {
+	if v, ok := sampleSeriesAtTS(series.SpendPerHour, series.BucketTS, pt.Timestamp, col, plotWidth); ok {
 		pt.SpendPerHour = v
 	}
-	if v, ok := sampleSeriesAtCol(series.SpendPerBucket, col, plotWidth); ok {
+	if v, ok := sampleSeriesAtTS(series.SpendPerBucket, series.BucketTS, pt.Timestamp, col, plotWidth); ok {
 		pt.SpendBucket = v
 	}
-	if v, ok := sampleSeriesAtCol(series.HostCPUCores, col, plotWidth); ok {
+	if v, ok := sampleHostAtTS(series.HostCPUCores, series.HostStartTS, series.HostStepSec, pt.Timestamp, col, plotWidth); ok {
 		pt.HostCPU = v
 		pt.HostCPUIsPct = series.HostCPUIsPct
 		pt.HasHostCPU = true
 	}
-	if v, ok := sampleSeriesAtCol(series.HostMemBytes, col, plotWidth); ok {
+	if v, ok := sampleHostAtTS(series.HostMemBytes, series.HostStartTS, series.HostStepSec, pt.Timestamp, col, plotWidth); ok {
 		pt.HostMemBytes = v
 		pt.HasHostMem = true
 	}
-	if v, ok := sampleSeriesAtCol(series.HostPowerW, col, plotWidth); ok {
+	if v, ok := sampleHostAtTS(series.HostPowerW, series.HostStartTS, series.HostStepSec, pt.Timestamp, col, plotWidth); ok {
 		pt.HostPowerW = v
 		pt.HasHostPower = true
 	}
@@ -1063,6 +1160,11 @@ func RenderFullScreenSessionView(sess LinkedSession, series *TuiSessionSeries, h
 	st.FilterMode = normalizeSessionFilterMode(st.FilterMode)
 	st.SortMode = normalizeSessionSortMode(st.SortMode)
 
+	// Build and sort tree items BEFORE display redaction so tied rows always
+	// preserve the exact canonical ordering used by activateSessionTreeItem(),
+	// even when privacy aliasing renames IDs (e.g. L902/L901 -> J-1/J-2).
+	treeItems := BuildSessionTreeItems(sess, st.FilterMode, st.SortMode)
+
 	// Apply privacy redaction when requested directly via state.Privacy.
 	expandedID := st.ExpandedSubID
 	if st.Privacy > 0 {
@@ -1073,6 +1175,7 @@ func RenderFullScreenSessionView(sess LinkedSession, series *TuiSessionSeries, h
 		origSess := sess
 		sess = RedactLinkedSession(sess, r)
 		series = redactSessionSeries(series, r)
+		treeItems = redactSessionTreeItems(treeItems, r)
 		// Remap expanded subagent ID to match the redacted subagent list.
 		if expandedID != "" {
 			for i, origSub := range origSess.Subagents {
@@ -1119,8 +1222,9 @@ func RenderFullScreenSessionView(sess LinkedSession, series *TuiSessionSeries, h
 	remH := height - len(lines)
 
 	// Reserve budget for the lower interactive Subagents & Linked Coord Jobs tree.
-	// Always keep at least 5 rows for the tree when remH >= 9 so mobile/medium
-	// screens can browse subagents and jobs comfortably alongside the Braille graph.
+	// When an inline subagent inspector card is expanded, guarantee enough rows
+	// for the box borders, optional header, selected row, and complete 3-line card
+	// so small terminals (e.g. 36x16) never clip card details.
 	treeMinH := 5
 	if remH < 9 {
 		treeMinH = max(3, remH/2)
@@ -1128,6 +1232,13 @@ func RenderFullScreenSessionView(sess LinkedSession, series *TuiSessionSeries, h
 		treeMinH = max(12, remH/2)
 	} else if height >= 26 {
 		treeMinH = max(8, remH*45/100)
+	}
+	if expandedID != "" {
+		cardNeed := 6 // 2 borders + 1 selected row + 3 card lines (compact)
+		if width >= 76 {
+			cardNeed = 7 // + 1 column header row
+		}
+		treeMinH = max(treeMinH, min(cardNeed, max(3, remH-2)))
 	}
 
 	// Render the Braille Telemetry band into telemetryMaxH rows.
@@ -1147,9 +1258,8 @@ func RenderFullScreenSessionView(sess LinkedSession, series *TuiSessionSeries, h
 	// in all remaining vertical space.
 	treeH := height - len(lines)
 	if treeH >= 3 {
-		items := BuildSessionTreeItems(sess, st.FilterMode, st.SortMode)
 		treeBaseRow := len(lines)
-		treeLines, startIdx, visCount, rowMap, firstItemRel := sessionViewRenderTree(sess, items, width, treeH, &st, expandedID, pal)
+		treeLines, startIdx, visCount, rowMap, firstItemRel := sessionViewRenderTree(sess, treeItems, width, treeH, &st, expandedID, pal)
 		lines = append(lines, treeLines...)
 		if layout != nil {
 			layout.TreeStartRow = treeBaseRow + firstItemRel
@@ -2464,10 +2574,67 @@ func (m *tuiModel) handleSessionViewKey(ev tuiKeyEvent) (requery bool, refresh b
 			m.privacy = (m.privacy + 1) % 3
 			m.notice = "privacy: " + tuiPrivacyLabel(m.privacy)
 		case 'r':
+			m.refreshActiveSessionFromSnap()
 			m.sessionViewSeries = nil
 			m.sessionViewNeedsFetch = true
 			m.notice = "reloading session telemetry..."
 		}
 	}
 	return false, false, false
+}
+
+func (m *tuiModel) refreshActiveSessionFromSnap() {
+	if !m.sessionViewOpen || m.sessionViewSession.Session == "" {
+		return
+	}
+	for _, s := range m.snap.linked.Sessions {
+		if s.Session == m.sessionViewSession.Session && strings.EqualFold(s.Kind, m.sessionViewSession.Kind) {
+			m.sessionViewSession = s
+			return
+		}
+	}
+}
+
+func redactSessionTreeItems(items []TuiSessionTreeItem, r *tuiPrivacyRedactor) []TuiSessionTreeItem {
+	if r == nil || r.level <= 0 || len(items) == 0 {
+		return items
+	}
+	out := make([]TuiSessionTreeItem, len(items))
+	for i, it := range items {
+		switch it.Kind {
+		case sessionTreeKindSubagent:
+			if it.ID != "" {
+				it.ID = r.alias("sub", it.ID)
+			}
+			if it.Subagent != nil {
+				sub := *it.Subagent
+				sub.Usage = cloneTokenUsage(sub.Usage)
+				if sub.Session != "" {
+					sub.Session = r.alias("sub", sub.Session)
+				}
+				it.Subagent = &sub
+			}
+		case sessionTreeKindJob:
+			if it.Label != "" {
+				it.Label = r.alias("job", it.Label)
+			}
+			if r.level >= 2 && it.ID != "" {
+				it.ID = strings.ToUpper(r.alias("j", it.ID))
+			}
+			if it.CoordJob != nil {
+				jb := *it.CoordJob
+				jb.Agent = r.agentName(jb.Agent)
+				jb.Repo = r.repo(jb.Repo)
+				if jb.Label != "" {
+					jb.Label = r.alias("job", jb.Label)
+				}
+				if r.level >= 2 && jb.ID != "" {
+					jb.ID = strings.ToUpper(r.alias("j", jb.ID))
+				}
+				it.CoordJob = &jb
+			}
+		}
+		out[i] = it
+	}
+	return out
 }

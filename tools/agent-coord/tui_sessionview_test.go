@@ -709,3 +709,125 @@ func TestTuiSessionView_InteractiveFlowMouseAndJobBreadcrumb(t *testing.T) {
 		t.Fatalf("second Esc should return to 3:Sessions, got sessOpen=%v tab=%v", m.sessionViewOpen, m.tab)
 	}
 }
+
+func TestTuiSessionView_CopilotReviewRegressions(t *testing.T) {
+	origQuery := jobViewHistoryQueryFn
+	defer func() { jobViewHistoryQueryFn = origQuery }()
+	jobViewHistoryQueryFn = func(ctx context.Context, socketPath string, start, end int64, step uint32, metrics []string) (*BedsideHistory, error) {
+		return nil, errors.New("offline")
+	}
+
+	baseTS := time.Date(2026, 12, 14, 14, 0, 0, 0, time.UTC).Unix()
+
+	// 1. Overlapping sibling session in same (kind, repo) falls back to session-attributed synthesis.
+	tr := makeTestUsageTrackerWithBuckets(t, baseTS, "claude", "secret-monorepo")
+	tr.mu.Lock()
+	tr.state.Files["/tmp/sibling.jsonl"] = &TrackedFile{
+		Kind: "claude",
+		Ctx: ParseCtx{
+			Session: "other-root-session",
+			Cwd:     "/Users/alice/src/secret-monorepo",
+			FirstTS: baseTS + 600,
+			LastTS:  baseTS + 3600,
+		},
+	}
+	tr.mu.Unlock()
+	sessOverlap := makeRichTestSession(baseTS, 2, 1)
+	serOverlap := BuildSessionTimeSeries(context.Background(), tr, sessOverlap, 100, 10, 32*GiB)
+	if serOverlap.Source != "session-tree" {
+		t.Fatalf("expected session-tree fallback when sibling session overlaps, got %q", serOverlap.Source)
+	}
+
+	// 2. Short 120-second fallback session computes exact 6,000 tok/min & $36/h (never 6x understated).
+	shortCost := 1.20
+	shortSess := LinkedSession{
+		Kind:       "claude",
+		Session:    "short-120s",
+		Repo:       "agent-coord",
+		FirstTS:    baseTS,
+		LastTS:     baseTS + 120,
+		OwnUsage:   TokenUsage{Input: 8_000, Output: 4_000, Turns: 2, Cost: &shortCost},
+		TotalUsage: TokenUsage{Input: 8_000, Output: 4_000, Turns: 2, Cost: &shortCost},
+	}
+	serShort := BuildSessionTimeSeries(context.Background(), nil, shortSess, 100, 0, 0)
+	if len(serShort.TokensPerMin) != 2 {
+		t.Fatalf("expected 2 whole-minute bins for 120s session, got %d", len(serShort.TokensPerMin))
+	}
+	if !near(serShort.PeakTokensPerMin, 6_000.0) || !near(serShort.PeakSpendPerHour, 36.0) {
+		t.Fatalf("short-session rate mismatch: peakTok=%.1f (want 6000) peakSpend=%.2f (want 36)",
+			serShort.PeakTokensPerMin, serShort.PeakSpendPerHour)
+	}
+
+	// 3. Non-UTC-aligned session (14:14..14:31): scrubbing 14:17 inspects the 14:15 bucket, not 14:00.
+	tmp := t.TempDir()
+	t.Setenv("HOME", tmp)
+	t.Setenv("USERPROFILE", tmp)
+	trAlign := newUsageTracker(UsageOptions{StatePath: filepath.Join(tmp, "u.json"), HomeDir: tmp})
+	c1, c2, c3 := 1.50, 9.00, 3.00
+	trAlign.mu.Lock()
+	trAlign.loaded = true
+	trAlign.state = emptyUsageState()
+	trAlign.state.Buckets["b0"] = &UsageBucket{TS: baseTS, Kind: "claude", Model: "m", Repo: "r", Usage: TokenUsage{Input: 15_000, Cost: &c1}}
+	trAlign.state.Buckets["b1"] = &UsageBucket{TS: baseTS + 900, Kind: "claude", Model: "m", Repo: "r", Usage: TokenUsage{Input: 150_000, Cost: &c2}}
+	trAlign.state.Buckets["b2"] = &UsageBucket{TS: baseTS + 1800, Kind: "claude", Model: "m", Repo: "r", Usage: TokenUsage{Input: 30_000, Cost: &c3}}
+	trAlign.mu.Unlock()
+	alignSess := LinkedSession{
+		Kind: "claude", Session: "align-1", Repo: "r",
+		FirstTS: baseTS + 14*60, LastTS: baseTS + 31*60, // 14:14 -> 14:31 (17 min)
+	}
+	serAlign := BuildSessionTimeSeries(context.Background(), trAlign, alignSess, 100, 0, 0)
+	// Column corresponding to 14:17 = 3/17 of plotWidth=100 -> col ~18.
+	pt1417 := SessionInspectAtCol(&serAlign, 18, 100)
+	// 14:15 bucket rate is 150,000 / 15 min = 10,000 tok/min (vs 14:00 bucket = 1,000 tok/min).
+	if pt1417.TokensPerMin < 9_000 {
+		t.Fatalf("scrubbing 14:17 should inspect 14:15 bucket (~10000 tok/m), got %.1f tok/m at ts=%d", pt1417.TokensPerMin, pt1417.Timestamp)
+	}
+
+	// 4. Small 36x16 terminal with linked jobs & expanded subagent shows full 3-line card (including turns/hit/cost).
+	sessSmall := makeRichTestSession(baseTS, 3, 2)
+	serSmall := BuildSessionTimeSeries(context.Background(), nil, sessSmall, 36, 0, 0)
+	stSmall := DefaultSessionViewState()
+	stSmall.ExpandedSubID = sessSmall.Subagents[0].Session
+	smallLines := RenderFullScreenSessionView(sessSmall, &serSmall, "dev", 36, 16, &stSmall, makeTuiPalette(false), nil)
+	smallPlain := stripANSI(strings.Join(smallLines, "\n"))
+	if !strings.Contains(smallPlain, "hit") || !strings.Contains(smallPlain, "In:") {
+		t.Fatalf("36x16 expanded subagent card clipped final line:\n%s", smallPlain)
+	}
+
+	// 5. Tied coord jobs [L902, L901] at privacy=2 preserve unredacted order so displayed row 0 matches Enter activation.
+	tiedSess := LinkedSession{
+		Kind: "claude", Session: "tied-sess", Repo: "secret-repo", FirstTS: baseTS, LastTS: baseTS + 3600,
+		CoordJobCount: 2,
+		CoordJobs: []LinkedCoordJob{
+			{ID: "L902", Label: "job-b", Cores: 4, Mem: 4 * GiB, RunSec: 100, EndedAt: baseTS + 1000},
+			{ID: "L901", Label: "job-a", Cores: 4, Mem: 4 * GiB, RunSec: 100, EndedAt: baseTS + 1000},
+		},
+	}
+	m := sampleTuiModel(baseTS + 3600)
+	m.snap.linked.Sessions = []LinkedSession{tiedSess}
+	m.privacy = 2
+	m.tab = tuiTabSessions
+	m.handleKey(tuiKeyEvent{kind: keyEnter})
+	m.sessionViewSeries = &TuiSessionSeries{SessionID: tiedSess.Session, Loaded: true, StartTS: baseTS, EndTS: baseTS + 3600}
+	m.sessionViewNeedsFetch = false
+	tiedFrame := stripANSI(m.renderFrame(120, 30, false))
+	// Under RedactLinkedSession, L902 gets J-1 and L901 gets J-2; canonical unredacted sort puts L901 (J-2) first!
+	if !strings.Contains(tiedFrame, "▸•  J-2") {
+		t.Fatalf("expected canonical first tied job L901 (aliased J-2) selected at row 0:\n%s", tiedFrame)
+	}
+	m.handleKey(tuiKeyEvent{kind: keyEnter})
+	if !m.jobViewOpen || m.jobViewJob.ID != "L901" {
+		t.Fatalf("expected Enter on row 0 to open L901, got open=%v id=%q", m.jobViewOpen, m.jobViewJob.ID)
+	}
+	m.handleKey(tuiKeyEvent{kind: keyEsc})
+
+	// 6. Pressing 'r' reloads using latest matching LinkedSession from m.snap.linked.
+	updatedSess := tiedSess
+	updatedSess.SubagentCount = 5
+	updatedSess.Subagents = []LinkedSubagent{{Session: "new-sub-1", Model: "claude-opus-4-6", Usage: TokenUsage{Input: 1000}}}
+	m.snap.linked.Sessions = []LinkedSession{updatedSess}
+	m.handleKey(tuiKeyEvent{kind: keyChar, ch: 'r'})
+	if len(m.sessionViewSession.Subagents) != 1 || m.sessionViewSession.Subagents[0].Session != "new-sub-1" {
+		t.Fatalf("pressing 'r' should refresh m.sessionViewSession from m.snap.linked, got %+v", m.sessionViewSession.Subagents)
+	}
+}
