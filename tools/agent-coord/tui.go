@@ -452,10 +452,14 @@ func (m *tuiModel) applyUsageMsg(msg tuiUsageMsg, curSeq uint64, lastScanAt *int
 	m.snap.fleet = msg.fleetSnap
 	m.snap.recentJobs = msg.recentJobs
 	if msg.fleetSnap != nil && len(msg.fleetSnap.Quotas) > 0 {
-		m.snap.quotas = msg.fleetSnap.Quotas
+		mergedQuotas := msg.fleetSnap.Quotas
+		if m.snap.loadedQuotas && len(m.snap.quotas) > 0 {
+			mergedQuotas, _ = tuiMergeFleetAndLocalQuotas(msg.fleetSnap.Quotas, m.snap.quotas, m.snap.host, true)
+		}
+		m.snap.quotas = mergedQuotas
 		m.snap.loadedQuotas = true
 		var newest int64
-		for _, q := range msg.fleetSnap.Quotas {
+		for _, q := range mergedQuotas {
 			if q.FetchedAt > newest {
 				newest = q.FetchedAt
 			}
@@ -470,6 +474,87 @@ func (m *tuiModel) applyUsageMsg(msg tuiUsageMsg, curSeq uint64, lastScanAt *int
 		m.notice = ""
 	}
 	return true
+}
+
+// tuiMergeFleetAndLocalQuotas merges remote peer quotas from fleetQuotas with
+// localQuotas using MergeFleetQuotas so local refreshes never drop remote-only
+// accounts or overwrite a healthy/fresher peer quota with a local 429/error.
+// Both slices preserve any "@<peer>" provenance tags so fresher peer-adopted
+// local entries also keep their freshness over older FleetSnapshots.
+func tuiMergeFleetAndLocalQuotas(fleetQuotas, localQuotas []AccountQuota, localHost string, includeFleetLocal bool) ([]AccountQuota, int64) {
+	if localHost == "" {
+		localHost = LocalHostLabel()
+	}
+	var localSet []AccountQuota
+	remoteByHost := map[string][]AccountQuota{}
+	var remoteHosts []string
+	addRemote := func(q AccountQuota, h string) {
+		if _, seen := remoteByHost[h]; !seen {
+			remoteHosts = append(remoteHosts, h)
+		}
+		remoteByHost[h] = append(remoteByHost[h], q)
+	}
+	for _, q := range localQuotas {
+		if idx := strings.LastIndex(q.Source, "@"); idx >= 0 && idx+1 < len(q.Source) {
+			addRemote(q, q.Source[idx+1:])
+		} else {
+			localSet = append(localSet, q)
+		}
+	}
+	for _, q := range fleetQuotas {
+		if idx := strings.LastIndex(q.Source, "@"); idx >= 0 && idx+1 < len(q.Source) {
+			addRemote(q, q.Source[idx+1:])
+		} else if includeFleetLocal {
+			localSet = append(localSet, q)
+		}
+	}
+	var sets []fleetHostQuotas
+	if len(localSet) > 0 {
+		sets = append(sets, fleetHostQuotas{
+			host:   localHost,
+			local:  true,
+			quotas: localSet,
+		})
+	}
+	for _, h := range remoteHosts {
+		sets = append(sets, fleetHostQuotas{
+			host:   h,
+			local:  false,
+			quotas: remoteByHost[h],
+		})
+	}
+	if len(sets) == 0 {
+		return nil, 0
+	}
+	merged := MergeFleetQuotas(sets)
+	var newest int64
+	for _, q := range merged {
+		if q.FetchedAt > newest {
+			newest = q.FetchedAt
+		}
+	}
+	return merged, newest
+}
+
+func (m *tuiModel) applyQuotaMsg(quotas []AccountQuota, at int64) {
+	m.refreshingQuota = false
+	m.snap.loadedQuotas = true
+	if m.fleetEnabled && m.snap.fleet != nil && len(m.snap.fleet.Quotas) > 0 {
+		merged, newest := tuiMergeFleetAndLocalQuotas(m.snap.fleet.Quotas, quotas, m.snap.host, false)
+		m.snap.quotas = merged
+		if newest > 0 {
+			m.snap.quotaAt = newest
+		} else {
+			m.snap.quotaAt = at
+		}
+	} else {
+		m.snap.quotas = quotas
+		m.snap.quotaAt = at
+	}
+	m.bumpSnapGen()
+	if m.notice == "refreshing live quotas..." {
+		m.notice = ""
+	}
 }
 
 func newTuiModel(a *Args, cfg *ElasticConfig) *tuiModel {
@@ -5321,7 +5406,18 @@ func cmdTUI(a *Args) error {
 				startStorageScan()
 				nowRef := time.Now().Unix()
 				orgCreditsTTL = orgCreditsCacheTTL()
-				m.snap.quotas, m.snap.quotaAt = tuiFetchCachedQuotas(cfg, nowRef)
+				cachedQ, cachedAt := tuiFetchCachedQuotas(cfg, nowRef)
+				if m.fleetEnabled && m.snap.fleet != nil && len(m.snap.fleet.Quotas) > 0 {
+					merged, newest := tuiMergeFleetAndLocalQuotas(m.snap.fleet.Quotas, cachedQ, m.snap.host, false)
+					m.snap.quotas = merged
+					if newest > 0 {
+						m.snap.quotaAt = newest
+					} else {
+						m.snap.quotaAt = cachedAt
+					}
+				} else {
+					m.snap.quotas, m.snap.quotaAt = cachedQ, cachedAt
+				}
 				m.snap.providerStatus = LoadProviderStatusCache("")
 				m.snap.orgCredits = CachedOrgCreditsSummary("")
 				m.snap.now = nowRef
@@ -5372,14 +5468,7 @@ func cmdTUI(a *Args) error {
 				draw()
 			}
 		case msg := <-quotaCh:
-			m.refreshingQuota = false
-			m.snap.loadedQuotas = true
-			m.snap.quotas = msg.quotas
-			m.snap.quotaAt = msg.at
-			m.bumpSnapGen()
-			if m.notice == "refreshing live quotas..." {
-				m.notice = ""
-			}
+			m.applyQuotaMsg(msg.quotas, msg.at)
 			draw()
 		case msg := <-provStatusCh:
 			m.refreshingProvStatus = false

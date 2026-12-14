@@ -29,9 +29,22 @@ const (
 	DefaultFleetTimeout = 6 * time.Second
 	// DefaultFleetCacheTTL is the default in-memory TTL for FleetCache.
 	DefaultFleetCacheTTL = 30 * time.Second
+	// DefaultPeerQuotaPullTimeout bounds fast cached-only peer quota pulls.
+	DefaultPeerQuotaPullTimeout = 2500 * time.Millisecond
+	// fleetQuotaResetToleranceSec is the max difference in ResetsAt timestamps
+	// considered to represent the same shared subscription window across hosts.
+	fleetQuotaResetToleranceSec = 120
 	// fleetDailyWindowSec is the rolling window used for fleet daily sparklines.
 	fleetDailyWindowSec = 30 * 86400.0
 )
+
+// FleetConfig holds optional [fleet] settings from config.toml.
+type FleetConfig struct {
+	Hosts        []string
+	IncludeLocal bool
+	ShareQuotas  *bool  // nil -> default true when remote fleet hosts are configured
+	QuotaHost    string // optional preferred primary probe host (empty = auto)
+}
 
 var (
 	// defaultFleetConfigFile snapshots ConfigFile at init so fleetConfigPath
@@ -44,6 +57,11 @@ var (
 	fleetHostnameFn = defaultFleetHostname
 	// fleetLocalCollectFn collects the local host's fleet slice. Replaceable in tests.
 	fleetLocalCollectFn = collectLocalFleetHost
+	// fleetPeerQuotasFn pulls cached-only quotas from remote peers in parallel.
+	// Replaceable in tests.
+	fleetPeerQuotasFn = defaultPullFleetPeerQuotas
+	// fleetPeerMemNowFn returns current wall time for peer quota memory cache.
+	fleetPeerMemNowFn = time.Now
 
 	fleetHostnameCacheMu  sync.RWMutex
 	fleetHostnameCached   string
@@ -51,7 +69,16 @@ var (
 
 	fleetConfigHostsMu    sync.RWMutex
 	fleetConfigHostsCache fleetConfigHostsCacheEntry
+
+	fleetPeerQuotaMemMu sync.RWMutex
+	fleetPeerQuotaMem   = map[string]fleetPeerQuotaMemEntry{}
 )
+
+type fleetPeerQuotaMemEntry struct {
+	host      string
+	quotas    []AccountQuota
+	fetchedAt time.Time
+}
 
 type fleetConfigHostsCacheEntry struct {
 	path         string
@@ -60,6 +87,8 @@ type fleetConfigHostsCacheEntry struct {
 	size         int64
 	hosts        []string
 	includeLocal bool
+	shareQuotas  *bool
+	quotaHost    string
 }
 
 func defaultFleetHostname() (string, error) {
@@ -93,6 +122,85 @@ func resetFleetConfigHostsCache() {
 	fleetConfigHostsMu.Lock()
 	fleetConfigHostsCache = fleetConfigHostsCacheEntry{}
 	fleetConfigHostsMu.Unlock()
+}
+
+func resetFleetPeerQuotaMemCache() {
+	fleetPeerQuotaMemMu.Lock()
+	fleetPeerQuotaMem = map[string]fleetPeerQuotaMemEntry{}
+	fleetPeerQuotaMemMu.Unlock()
+}
+
+func recordFleetPeerQuotas(entries []fleetHostQuotas) {
+	if len(entries) == 0 {
+		return
+	}
+	now := fleetPeerMemNowFn()
+	fleetPeerQuotaMemMu.Lock()
+	if fleetPeerQuotaMem == nil {
+		fleetPeerQuotaMem = map[string]fleetPeerQuotaMemEntry{}
+	}
+	for _, e := range entries {
+		if e.local || strings.TrimSpace(e.host) == "" {
+			continue
+		}
+		cloned := make([]AccountQuota, len(e.quotas))
+		for i, q := range e.quotas {
+			cloned[i] = cloneAccountQuota(q)
+		}
+		key := strings.ToLower(strings.TrimSpace(e.host))
+		fleetPeerQuotaMem[key] = fleetPeerQuotaMemEntry{
+			host:      e.host,
+			quotas:    cloned,
+			fetchedAt: now,
+		}
+	}
+	fleetPeerQuotaMemMu.Unlock()
+}
+
+func loadFleetConfig(config *ElasticConfig, path string, raw any) {
+	table, ok := raw.(map[string]any)
+	if !ok {
+		config.Errors = append(config.Errors, fmt.Sprintf("%s: fleet must be a table ([fleet]); ignored", path))
+		return
+	}
+	fc := FleetConfig{IncludeLocal: true}
+	for _, key := range sortedKeys(table) {
+		val := table[key]
+		switch key {
+		case "hosts", "peers":
+			list, ok := stringList(val)
+			if !ok {
+				config.Errors = append(config.Errors, fmt.Sprintf("%s: fleet.%s must be a list of host strings; ignored", path, key))
+				continue
+			}
+			fc.Hosts = append(fc.Hosts, list...)
+		case "include_local":
+			b, ok := val.(bool)
+			if !ok {
+				config.Errors = append(config.Errors, fmt.Sprintf("%s: fleet.include_local must be true or false; ignored", path))
+				continue
+			}
+			fc.IncludeLocal = b
+		case "share_quotas", "quota_sharing":
+			b, ok := val.(bool)
+			if !ok {
+				config.Errors = append(config.Errors, fmt.Sprintf("%s: fleet.%s must be true or false; ignored", path, key))
+				continue
+			}
+			v := b
+			fc.ShareQuotas = &v
+		case "quota_host":
+			s, ok := val.(string)
+			if !ok {
+				config.Errors = append(config.Errors, fmt.Sprintf("%s: fleet.quota_host must be a host string; ignored", path))
+				continue
+			}
+			fc.QuotaHost = strings.TrimSpace(s)
+		default:
+			config.Errors = append(config.Errors, fmt.Sprintf("%s: unknown setting fleet.%s", path, key))
+		}
+	}
+	config.Fleet = fc
 }
 
 // FleetHostSummary summarizes reachability, capacity, sessions, and usage for
@@ -258,7 +366,7 @@ func normalizeFleetHostList(raw []string, ensureLocal bool) []string {
 // When reading peer hosts from config or env, "local" is prepended unless
 // already listed or explicitly disabled via [fleet] include_local = false.
 // When no hosts are configured, returns []string{"local"}.
-func DiscoverFleetHosts(_ *ElasticConfig, explicit string) []string {
+func DiscoverFleetHosts(cfg *ElasticConfig, explicit string) []string {
 	if strings.TrimSpace(explicit) != "" {
 		parts := strings.Split(explicit, ",")
 		return normalizeFleetHostList(parts, false)
@@ -268,6 +376,9 @@ func DiscoverFleetHosts(_ *ElasticConfig, explicit string) []string {
 		return normalizeFleetHostList(parts, true)
 	}
 	cfgHosts, includeLocal := readFleetHostsFromConfig(fleetConfigPath())
+	if len(cfgHosts) == 0 && cfg != nil && len(cfg.Fleet.Hosts) > 0 {
+		return normalizeFleetHostList(cfg.Fleet.Hosts, cfg.Fleet.IncludeLocal)
+	}
 	if len(cfgHosts) == 0 {
 		return []string{"local"}
 	}
@@ -275,13 +386,18 @@ func DiscoverFleetHosts(_ *ElasticConfig, explicit string) []string {
 }
 
 func readFleetHostsFromConfig(path string) ([]string, bool) {
+	hosts, includeLocal, _, _ := readFleetConfigSettings(path)
+	return hosts, includeLocal
+}
+
+func readFleetConfigSettings(path string) ([]string, bool, *bool, string) {
 	includeLocal := true
 	if path == "" {
-		return nil, includeLocal
+		return nil, includeLocal, nil, ""
 	}
 	fi, err := os.Stat(path)
 	if err != nil {
-		return nil, includeLocal
+		return nil, includeLocal, nil, ""
 	}
 	modNano := fi.ModTime().UnixNano()
 	size := fi.Size()
@@ -293,31 +409,45 @@ func readFleetHostsFromConfig(path string) ([]string, bool) {
 		fleetConfigHostsCache.size == size {
 		hosts := fleetConfigHostsCache.hosts
 		inc := fleetConfigHostsCache.includeLocal
+		sq := fleetConfigHostsCache.shareQuotas
+		qh := fleetConfigHostsCache.quotaHost
 		fleetConfigHostsMu.RUnlock()
-		return hosts, inc
+		return hosts, inc, sq, qh
 	}
 	fleetConfigHostsMu.RUnlock()
 
 	text, err := os.ReadFile(path)
 	if err != nil {
-		return nil, includeLocal
+		return nil, includeLocal, nil, ""
 	}
 	data, err := parseTOML(string(text))
 	if err != nil || data == nil {
-		return nil, includeLocal
+		return nil, includeLocal, nil, ""
 	}
 	var found []string
+	var shareQuotas *bool
+	var quotaHost string
 	appendList := func(v any) {
 		if list, ok := stringList(v); ok {
 			found = append(found, list...)
 		}
 	}
 
-	// [fleet] table: hosts / peers / include_local
+	// [fleet] table: hosts / peers / include_local / share_quotas / quota_sharing / quota_host
 	if raw, ok := data["fleet"]; ok {
 		if tbl, ok := raw.(map[string]any); ok {
 			if inc, ok := tbl["include_local"].(bool); ok {
 				includeLocal = inc
+			}
+			if sq, ok := tbl["share_quotas"].(bool); ok {
+				v := sq
+				shareQuotas = &v
+			} else if sq, ok := tbl["quota_sharing"].(bool); ok {
+				v := sq
+				shareQuotas = &v
+			}
+			if qh, ok := tbl["quota_host"].(string); ok {
+				quotaHost = strings.TrimSpace(qh)
 			}
 			appendList(tbl["hosts"])
 			appendList(tbl["peers"])
@@ -369,9 +499,33 @@ func readFleetHostsFromConfig(path string) ([]string, bool) {
 		size:         size,
 		hosts:        found,
 		includeLocal: includeLocal,
+		shareQuotas:  shareQuotas,
+		quotaHost:    quotaHost,
 	}
 	fleetConfigHostsMu.Unlock()
-	return found, includeLocal
+	return found, includeLocal, shareQuotas, quotaHost
+}
+
+// fleetShareQuotasEnabled reports whether peer-first quota cache sharing is enabled
+// (defaults to true whenever remote fleet peers are configured).
+func fleetShareQuotasEnabled(cfg *ElasticConfig) bool {
+	if cfg != nil && cfg.Fleet.ShareQuotas != nil {
+		return *cfg.Fleet.ShareQuotas
+	}
+	_, _, sq, _ := readFleetConfigSettings(fleetConfigPath())
+	if sq != nil {
+		return *sq
+	}
+	return true
+}
+
+// fleetQuotaHost returns the optional preferred primary probe host from [fleet] quota_host.
+func fleetQuotaHost(cfg *ElasticConfig) string {
+	if cfg != nil && strings.TrimSpace(cfg.Fleet.QuotaHost) != "" {
+		return strings.TrimSpace(cfg.Fleet.QuotaHost)
+	}
+	_, _, _, qh := readFleetConfigSettings(fleetConfigPath())
+	return strings.TrimSpace(qh)
 }
 
 // ---------------------------------------------------------------- SSH transport
@@ -924,27 +1078,218 @@ func shortFleetHost(host string) string {
 	return h
 }
 
-// MergeFleetQuotas deduplicates account quotas across hosts by (Provider, Account)
-// when Account is known, preferring non-error entries with quota windows and the
-// freshest FetchedAt. When Account is empty (e.g. providers whose probe cannot
-// determine user identity), host and account name are retained so distinct hosts
-// or configured accounts never collapse into one entry. Remote winners have their
-// Source annotated with "@<host>".
+// isLocalFleetTarget reports whether host (including SSH specs like
+// "user@host.tailnet.ts.net" or FQDNs) refers to the current machine.
+func isLocalFleetTarget(host string) bool {
+	if IsLocalFleetHost(host) {
+		return true
+	}
+	short := shortFleetHost(host)
+	return short != "" && IsLocalFleetHost(short)
+}
+
+// fleetHostsMatch reports whether two host specs refer to the same machine
+// (comparing full normalized name and short hostname).
+func fleetHostsMatch(a, b string) bool {
+	na := strings.ToLower(strings.TrimSpace(a))
+	nb := strings.ToLower(strings.TrimSpace(b))
+	if na == "" || nb == "" {
+		return false
+	}
+	if na == nb {
+		return true
+	}
+	sa := strings.ToLower(shortFleetHost(na))
+	sb := strings.ToLower(shortFleetHost(nb))
+	return sa != "" && sa == sb
+}
+
+// tagQuotaSourceHost annotates a quota Source with "@<shortHost>" unless it
+// already carries a peer host provenance tag.
+func tagQuotaSourceHost(src, host string) string {
+	short := shortFleetHost(host)
+	if short == "" {
+		return src
+	}
+	if idx := strings.LastIndex(src, "@"); idx >= 0 {
+		// Already tagged with an origin host.
+		return src
+	}
+	if src == "" {
+		return "@" + short
+	}
+	return src + "@" + short
+}
+
+// markQuotaSourceCached transitions a quota Source to "cached" while preserving
+// any "@<peer>" host suffix so peer provenance is never lost across cache reads.
+func markQuotaSourceCached(src string) string {
+	if idx := strings.LastIndex(src, "@"); idx >= 0 {
+		return "cached" + src[idx:]
+	}
+	return "cached"
+}
+
+type fleetQuotaWinner struct {
+	quota   AccountQuota
+	host    string
+	local   bool
+	quality int
+	prov    string
+	acct    string
+	name    string
+}
+
+func fleetQuotaWinnerBetter(cand, cur fleetQuotaWinner) bool {
+	if cand.quality != cur.quality {
+		return cand.quality > cur.quality
+	}
+	if cand.quota.FetchedAt != cur.quota.FetchedAt {
+		return cand.quota.FetchedAt > cur.quota.FetchedAt
+	}
+	candHasAcct := cand.acct != ""
+	curHasAcct := cur.acct != ""
+	if candHasAcct != curHasAcct {
+		return candHasAcct
+	}
+	if cand.local != cur.local {
+		return cand.local
+	}
+	candOrig := !strings.Contains(cand.quota.Source, "@")
+	curOrig := !strings.Contains(cur.quota.Source, "@")
+	if candOrig != curOrig {
+		return candOrig
+	}
+	return cand.host < cur.host
+}
+
+type quotaWindowFingerprint struct {
+	group     string
+	name      string
+	unlimited bool
+	resetsAt  int64
+}
+
+func normalizeQuotaWindowFingerprints(wins []QuotaWindow) []quotaWindowFingerprint {
+	out := make([]quotaWindowFingerprint, len(wins))
+	for i, w := range wins {
+		out[i] = quotaWindowFingerprint{
+			group:     strings.ToLower(strings.TrimSpace(w.Group)),
+			name:      strings.ToLower(strings.TrimSpace(w.Name)),
+			unlimited: w.Unlimited,
+			resetsAt:  w.ResetsAt,
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].group != out[j].group {
+			return out[i].group < out[j].group
+		}
+		if out[i].name != out[j].name {
+			return out[i].name < out[j].name
+		}
+		if out[i].unlimited != out[j].unlimited {
+			return out[i].unlimited
+		}
+		return out[i].resetsAt < out[j].resetsAt
+	})
+	return out
+}
+
+// sameQuotaSubscription reports whether two quotas for the same provider have
+// matching Plan and matching window fingerprints (same normalized window names
+// and ResetsAt timestamps within ±120s, or both unlimited), with at least one
+// window providing shared-subscription evidence (ResetsAt > 0 or Unlimited).
+func sameQuotaSubscription(a, b AccountQuota) bool {
+	pa := strings.ToLower(strings.TrimSpace(a.Provider))
+	if pa == "" {
+		pa = strings.ToLower(strings.TrimSpace(a.Name))
+	}
+	pb := strings.ToLower(strings.TrimSpace(b.Provider))
+	if pb == "" {
+		pb = strings.ToLower(strings.TrimSpace(b.Name))
+	}
+	if pa == "" || pa != pb {
+		return false
+	}
+	if strings.ToLower(strings.TrimSpace(a.Plan)) != strings.ToLower(strings.TrimSpace(b.Plan)) {
+		return false
+	}
+	if len(a.Windows) == 0 || len(a.Windows) != len(b.Windows) {
+		return false
+	}
+	fa := normalizeQuotaWindowFingerprints(a.Windows)
+	fb := normalizeQuotaWindowFingerprints(b.Windows)
+	hasEvidence := false
+	for i := range fa {
+		if fa[i].group != fb[i].group || fa[i].name != fb[i].name {
+			return false
+		}
+		if fa[i].unlimited && fb[i].unlimited {
+			hasEvidence = true
+			continue
+		}
+		if fa[i].unlimited != fb[i].unlimited {
+			return false
+		}
+		if fa[i].resetsAt > 0 && fb[i].resetsAt > 0 {
+			diff := fa[i].resetsAt - fb[i].resetsAt
+			if diff < 0 {
+				diff = -diff
+			}
+			if diff > fleetQuotaResetToleranceSec {
+				return false
+			}
+			hasEvidence = true
+			continue
+		}
+		if fa[i].resetsAt == 0 && fb[i].resetsAt == 0 {
+			continue
+		}
+		return false
+	}
+	return hasEvidence
+}
+
+func sameEmptyQuotaStub(a, b AccountQuota) bool {
+	if len(a.Windows) != 0 || len(b.Windows) != 0 {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(a.Plan), strings.TrimSpace(b.Plan)) &&
+		strings.EqualFold(strings.TrimSpace(a.Status), strings.TrimSpace(b.Status)) &&
+		strings.TrimSpace(a.Note) == strings.TrimSpace(b.Note) &&
+		strings.TrimSpace(a.Error) == strings.TrimSpace(b.Error)
+}
+
+// MergeFleetQuotas deduplicates account quotas across hosts:
+//   - Known non-empty Account: deduplicates by (Provider, Account), preferring
+//     highest quality (non-error with windows) and freshest FetchedAt.
+//   - Default unnamed empty-Account entries (Name == "" || Name == Provider):
+//     suppresses inferior wins==0 noise (info/unavailable/error) whenever any
+//     host has a healthy wins>0 quota for that provider, and deduplicates
+//     same-subscription entries whose Plan and window fingerprints match
+//     (normalized window names & ResetsAt within ±120s, or both unlimited).
+//   - Distinct plans, distinct ResetsAt timestamps, and explicitly named
+//     configured accounts (Name != Provider) remain separate.
+//
+// Remote winners have their Source annotated with "@<host>".
+func fleetQuotaOriginHost(w fleetQuotaWinner) string {
+	if idx := strings.LastIndex(w.quota.Source, "@"); idx >= 0 && idx+1 < len(w.quota.Source) {
+		if h := strings.ToLower(shortFleetHost(w.quota.Source[idx+1:])); h != "" {
+			return h
+		}
+	}
+	return strings.ToLower(shortFleetHost(w.host))
+}
+
 func MergeFleetQuotas(byHost []fleetHostQuotas) []AccountQuota {
-	type quotaKey struct {
-		provider string
-		account  string
-		host     string
-		name     string
-		local    bool
+	type candEntry struct {
+		winner        fleetQuotaWinner
+		isDefaultName bool
 	}
-	type winner struct {
-		quota   AccountQuota
-		host    string
-		local   bool
-		quality int
-	}
-	best := map[quotaKey]winner{}
+
+	providerHasHealthy := map[string]bool{}
+	var all []candEntry
+
 	for _, entry := range byHost {
 		for _, q := range entry.quotas {
 			prov := strings.ToLower(strings.TrimSpace(q.Provider))
@@ -952,47 +1297,182 @@ func MergeFleetQuotas(byHost []fleetHostQuotas) []AccountQuota {
 				prov = strings.ToLower(strings.TrimSpace(q.Name))
 			}
 			acct := strings.ToLower(strings.TrimSpace(q.Account))
-			key := quotaKey{
-				provider: prov,
-				account:  acct,
-			}
-			if acct == "" {
-				key.host = strings.ToLower(strings.TrimSpace(entry.host))
-				key.name = strings.ToLower(strings.TrimSpace(q.Name))
-				key.local = entry.local
-			}
+			name := strings.ToLower(strings.TrimSpace(q.Name))
 			qual := fleetQuotaQuality(q)
-			cur, exists := best[key]
-			better := !exists ||
-				qual > cur.quality ||
-				(qual == cur.quality && q.FetchedAt > cur.quota.FetchedAt) ||
-				(qual == cur.quality && q.FetchedAt == cur.quota.FetchedAt && entry.local && !cur.local)
-			if better {
-				best[key] = winner{
+			isDef := name == "" || name == prov
+			if qual == 3 {
+				providerHasHealthy[prov] = true
+			}
+			all = append(all, candEntry{
+				winner: fleetQuotaWinner{
 					quota:   cloneAccountQuota(q),
 					host:    entry.host,
 					local:   entry.local,
 					quality: qual,
-				}
-			}
+					prov:    prov,
+					acct:    acct,
+					name:    name,
+				},
+				isDefaultName: isDef,
+			})
 		}
 	}
-	if len(best) == 0 {
+	if len(all) == 0 {
 		return nil
 	}
-	out := make([]AccountQuota, 0, len(best))
-	for _, w := range best {
+
+	var acctPass, namedPass, unnamedPass []candEntry
+	for _, c := range all {
+		// Suppress inferior default unnamed empty-account wins==0 noise
+		// (info/unavailable/error) whenever any host has healthy wins>0 windows
+		// for that provider. Identified accounts (acct != "") are never suppressed
+		// provider-wide and instead reconcile by (Provider, Account) in Pass A.
+		if c.isDefaultName && c.winner.acct == "" && len(c.winner.quota.Windows) == 0 && providerHasHealthy[c.winner.prov] {
+			continue
+		}
+		switch {
+		case c.winner.acct != "":
+			acctPass = append(acctPass, c)
+		case !c.isDefaultName:
+			namedPass = append(namedPass, c)
+		default:
+			unnamedPass = append(unnamedPass, c)
+		}
+	}
+
+	// Pass A: known non-empty Account -> deduplicate by (provider, account).
+	type acctKey struct {
+		provider string
+		account  string
+	}
+	acctIdx := map[acctKey]int{}
+	var acctWinners []fleetQuotaWinner
+	for _, c := range acctPass {
+		k := acctKey{provider: c.winner.prov, account: c.winner.acct}
+		if idx, ok := acctIdx[k]; ok {
+			if fleetQuotaWinnerBetter(c.winner, acctWinners[idx]) {
+				acctWinners[idx] = c.winner
+			}
+		} else {
+			acctIdx[k] = len(acctWinners)
+			acctWinners = append(acctWinners, c.winner)
+		}
+	}
+
+	// Pass B: explicitly named configured accounts with empty Account stay separate
+	// per originating host (using @origin when forwarded/peer-adopted so a forwarded
+	// copy and its origin collapse cleanly while distinct host-local accounts stay separate).
+	type hostTargetKey struct {
+		provider   string
+		originHost string
+		name       string
+	}
+	namedIdx := map[hostTargetKey]int{}
+	var namedWinners []fleetQuotaWinner
+	for _, c := range namedPass {
+		k := hostTargetKey{
+			provider:   c.winner.prov,
+			originHost: fleetQuotaOriginHost(c.winner),
+			name:       c.winner.name,
+		}
+		if idx, ok := namedIdx[k]; ok {
+			if fleetQuotaWinnerBetter(c.winner, namedWinners[idx]) {
+				namedWinners[idx] = c.winner
+			}
+		} else {
+			namedIdx[k] = len(namedWinners)
+			namedWinners = append(namedWinners, c.winner)
+		}
+	}
+
+	// Pass C1: reconcile multiple observations of the same (provider, originHost, name)
+	// target by quality and freshness before cross-host subscription matching (so a
+	// rolled-over anonymous window on the same host never leaves stale duplicates).
+	unnamedHostIdx := map[hostTargetKey]int{}
+	var reconciledUnnamed []candEntry
+	for _, c := range unnamedPass {
+		k := hostTargetKey{
+			provider:   c.winner.prov,
+			originHost: fleetQuotaOriginHost(c.winner),
+			name:       c.winner.name,
+		}
+		if idx, ok := unnamedHostIdx[k]; ok {
+			if fleetQuotaWinnerBetter(c.winner, reconciledUnnamed[idx].winner) {
+				reconciledUnnamed[idx] = c
+			}
+		} else {
+			unnamedHostIdx[k] = len(reconciledUnnamed)
+			reconciledUnnamed = append(reconciledUnnamed, c)
+		}
+	}
+
+	// Pass C2: default unnamed empty-Account entries -> deduplicate same-subscription
+	// entries across hosts (first checking existing known-account winners for the
+	// same provider during rolling upgrades, then existing unnamed winners).
+	var unnamedWinners []fleetQuotaWinner
+	for _, c := range reconciledUnnamed {
+		matched := false
+		for i := range acctWinners {
+			if acctWinners[i].prov != c.winner.prov {
+				continue
+			}
+			if sameQuotaSubscription(c.winner.quota, acctWinners[i].quota) {
+				matched = true
+				if fleetQuotaWinnerBetter(c.winner, acctWinners[i]) {
+					prevAcct := acctWinners[i].quota.Account
+					w := c.winner
+					if strings.TrimSpace(w.quota.Account) == "" {
+						w.quota.Account = prevAcct
+						w.acct = acctWinners[i].acct
+					}
+					acctWinners[i] = w
+				}
+				break
+			}
+		}
+		if matched {
+			continue
+		}
+		for i := range unnamedWinners {
+			if unnamedWinners[i].prov != c.winner.prov {
+				continue
+			}
+			if sameQuotaSubscription(c.winner.quota, unnamedWinners[i].quota) ||
+				sameEmptyQuotaStub(c.winner.quota, unnamedWinners[i].quota) {
+				matched = true
+				if fleetQuotaWinnerBetter(c.winner, unnamedWinners[i]) {
+					unnamedWinners[i] = c.winner
+				}
+				break
+			}
+		}
+		if !matched {
+			unnamedWinners = append(unnamedWinners, c.winner)
+		}
+	}
+
+	total := len(acctWinners) + len(namedWinners) + len(unnamedWinners)
+	if total == 0 {
+		return nil
+	}
+	out := make([]AccountQuota, 0, total)
+	appendWinner := func(w fleetQuotaWinner) {
 		q := w.quota
 		if !w.local && w.host != "" {
-			short := shortFleetHost(w.host)
-			if q.Source == "" {
-				q.Source = "@" + short
-			} else if !strings.Contains(q.Source, "@") {
-				q.Source = q.Source + "@" + short
-			}
+			q.Source = tagQuotaSourceHost(q.Source, w.host)
 		}
 		out = append(out, q)
 	}
+	for _, w := range acctWinners {
+		appendWinner(w)
+	}
+	for _, w := range namedWinners {
+		appendWinner(w)
+	}
+	for _, w := range unnamedWinners {
+		appendWinner(w)
+	}
+
 	sort.Slice(out, func(i, j int) bool {
 		pi, pj := fleetProviderOrder(out[i].Provider), fleetProviderOrder(out[j].Provider)
 		if pi != pj {
@@ -1007,9 +1487,160 @@ func MergeFleetQuotas(byHost []fleetHostQuotas) []AccountQuota {
 		if out[i].Account != out[j].Account {
 			return out[i].Account < out[j].Account
 		}
+		if out[i].Plan != out[j].Plan {
+			return out[i].Plan < out[j].Plan
+		}
 		return out[i].Source < out[j].Source
 	})
 	return out
+}
+
+// ---------------------------------------------------------------- peer quota pull
+
+const fleetPeerQuotaScript = `PATH="$HOME/.local/bin:$PATH"; command -v agent-coord >/dev/null 2>&1 || exit 127; agent-coord quota --cached --json`
+
+func parsePeerQuotasOutput(raw []byte) []AccountQuota {
+	if qs := parseQuotasJSON(raw); len(qs) > 0 {
+		return qs
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil
+	}
+	// Tolerate noisy shell login banners by scanning for JSON object or array.
+	if start, end := bytes.IndexByte(trimmed, '{'), bytes.LastIndexByte(trimmed, '}'); start >= 0 && end > start {
+		if qs := parseQuotasJSON(trimmed[start : end+1]); len(qs) > 0 {
+			return qs
+		}
+	}
+	if start, end := bytes.IndexByte(trimmed, '['), bytes.LastIndexByte(trimmed, ']'); start >= 0 && end > start {
+		if qs := parseQuotasJSON(trimmed[start : end+1]); len(qs) > 0 {
+			return qs
+		}
+	}
+	return nil
+}
+
+func defaultPullFleetPeerQuotas(ctx context.Context, peers []string, timeout time.Duration) []fleetHostQuotas {
+	if len(peers) == 0 {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if timeout <= 0 {
+		timeout = DefaultPeerQuotaPullTimeout
+	}
+	results := make([]fleetHostQuotas, len(peers))
+	var wg sync.WaitGroup
+	for i, peer := range peers {
+		wg.Add(1)
+		go func(idx int, host string) {
+			defer wg.Done()
+			hostCtx, cancel := context.WithTimeout(ctx, timeout)
+			defer cancel()
+			raw, err := fleetSSHRunFn(hostCtx, host, fleetPeerQuotaScript)
+			if err != nil && len(bytes.TrimSpace(raw)) == 0 {
+				return
+			}
+			qs := parsePeerQuotasOutput(raw)
+			results[idx] = fleetHostQuotas{
+				host:   host,
+				local:  false,
+				quotas: qs,
+			}
+		}(i, peer)
+	}
+	wg.Wait()
+
+	var out []fleetHostQuotas
+	for _, r := range results {
+		if r.host != "" {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// collectFleetPeerQuotas returns cached quotas from configured remote fleet
+// peers, preferring warm in-memory FleetCache/peer-cache results before issuing
+// a bounded parallel cached-only SSH pull (zero upstream provider API calls).
+func collectFleetPeerQuotas(cfg *ElasticConfig) []fleetHostQuotas {
+	hosts := DiscoverFleetHosts(cfg, "")
+	quotaHost := fleetQuotaHost(cfg)
+
+	var remotePeers []string
+	seen := map[string]bool{}
+	for _, h := range hosts {
+		h = strings.TrimSpace(h)
+		if h == "" || isLocalFleetTarget(h) {
+			continue
+		}
+		key := strings.ToLower(h)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		remotePeers = append(remotePeers, h)
+	}
+	if quotaHost != "" && !isLocalFleetTarget(quotaHost) {
+		matchedIdx := -1
+		for i, h := range remotePeers {
+			if fleetHostsMatch(h, quotaHost) {
+				matchedIdx = i
+				break
+			}
+		}
+		if matchedIdx > 0 {
+			matched := remotePeers[matchedIdx]
+			copy(remotePeers[1:matchedIdx+1], remotePeers[0:matchedIdx])
+			remotePeers[0] = matched
+		} else if matchedIdx < 0 {
+			remotePeers = append([]string{quotaHost}, remotePeers...)
+		}
+	}
+	if len(remotePeers) == 0 {
+		return nil
+	}
+
+	nowWall := fleetPeerMemNowFn()
+	var warm []fleetHostQuotas
+	var missing []string
+	fleetPeerQuotaMemMu.RLock()
+	for _, h := range remotePeers {
+		key := strings.ToLower(h)
+		entry, ok := fleetPeerQuotaMem[key]
+		if !ok || nowWall.Sub(entry.fetchedAt) >= DefaultFleetCacheTTL {
+			ok = false
+			for _, cand := range fleetPeerQuotaMem {
+				if nowWall.Sub(cand.fetchedAt) < DefaultFleetCacheTTL && fleetHostsMatch(cand.host, h) {
+					entry = cand
+					ok = true
+					break
+				}
+			}
+		}
+		if ok {
+			cloned := make([]AccountQuota, len(entry.quotas))
+			for i, q := range entry.quotas {
+				cloned[i] = cloneAccountQuota(q)
+			}
+			warm = append(warm, fleetHostQuotas{host: entry.host, local: false, quotas: cloned})
+		} else {
+			missing = append(missing, h)
+		}
+	}
+	fleetPeerQuotaMemMu.RUnlock()
+
+	if len(missing) == 0 {
+		return warm
+	}
+	pulled := fleetPeerQuotasFn(context.Background(), missing, DefaultPeerQuotaPullTimeout)
+	if len(pulled) > 0 {
+		recordFleetPeerQuotas(pulled)
+		warm = append(warm, pulled...)
+	}
+	return warm
 }
 
 // ---------------------------------------------------------------- collector
@@ -1067,10 +1698,18 @@ func CollectFleet(ctx context.Context, cfg *ElasticConfig, opts FleetOptions) Fl
 	var repoSets [][]UsageRow
 	var allLive []FleetLiveSession
 	var quotaSets []fleetHostQuotas
+	var remotePeerQuotas []fleetHostQuotas
 
 	for _, r := range results {
 		snap.Hosts = append(snap.Hosts, r.summary)
 		if !r.summary.Online {
+			if !r.summary.Local && r.summary.Host != "" {
+				remotePeerQuotas = append(remotePeerQuotas, fleetHostQuotas{
+					host:   r.summary.Host,
+					local:  false,
+					quotas: nil,
+				})
+			}
 			continue
 		}
 		if r.usage != nil {
@@ -1085,6 +1724,13 @@ func CollectFleet(ctx context.Context, cfg *ElasticConfig, opts FleetOptions) Fl
 		if len(r.live) > 0 {
 			allLive = append(allLive, r.live...)
 		}
+		if !r.summary.Local && r.summary.Host != "" {
+			remotePeerQuotas = append(remotePeerQuotas, fleetHostQuotas{
+				host:   r.summary.Host,
+				local:  false,
+				quotas: r.quotas,
+			})
+		}
 		if len(r.quotas) > 0 {
 			quotaSets = append(quotaSets, fleetHostQuotas{
 				host:   r.summary.Host,
@@ -1092,6 +1738,9 @@ func CollectFleet(ctx context.Context, cfg *ElasticConfig, opts FleetOptions) Fl
 				quotas: r.quotas,
 			})
 		}
+	}
+	if len(remotePeerQuotas) > 0 {
+		recordFleetPeerQuotas(remotePeerQuotas)
 	}
 
 	snap.Usage = MergeFleetUsage(snap.PerHostUsage, sinceSec, queryBy, opts.AgentFilter, now)
@@ -1307,6 +1956,7 @@ func (c *FleetCache) Invalidate() {
 	c.entries = map[string]fleetCacheEntry{}
 	c.inflight = map[string]*fleetFlight{}
 	c.mu.Unlock()
+	resetFleetPeerQuotaMemCache()
 }
 
 // ---------------------------------------------------------------- formatting & CLI

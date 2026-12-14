@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -451,4 +452,415 @@ func TestSaveQuotaCacheConcurrentAtomic(t *testing.T) {
 			t.Fatalf("leftover temp file in quota cache dir: %s", e.Name())
 		}
 	}
+}
+
+func TestQuotaAccountIdentityExtractionNoSecrets(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("USERPROFILE", dir)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(dir, ".config"))
+	t.Setenv("GH_CONFIG_DIR", "")
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	t.Setenv("CODEX_HOME", filepath.Join(dir, ".codex"))
+	t.Setenv("GROK_HOME", filepath.Join(dir, ".grok"))
+
+	// Seed auth files containing BOTH non-secret IDs and fake secret tokens.
+	if err := os.MkdirAll(filepath.Join(dir, ".grok"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".grok", "auth.json"), []byte(`{
+		"cursor::session": {
+			"key": "SECRET-GROK-KEY-MUST-NEVER-LEAK",
+			"refresh_token": "SECRET-GROK-REFRESH-MUST-NEVER-LEAK",
+			"user_id": "grok-user-42",
+			"email": null
+		}
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.MkdirAll(filepath.Join(dir, ".codex"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".codex", "auth.json"), []byte(`{
+		"tokens": {
+			"access_token": "SECRET-CODEX-TOKEN",
+			"refresh_token": "SECRET-CODEX-REFRESH",
+			"account_id": "codex-acct-uuid-99"
+		}
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, ".claude.json"), []byte(`{
+		"oauthAccount": {"emailAddress": "claude-user@example.com"}
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ghDir := filepath.Join(dir, ".config", "gh")
+	if err := os.MkdirAll(ghDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ghDir, "hosts.yml"), []byte("github.com:\n    oauth_token: SECRET-GH-TOKEN\n    user: octocat\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	now := int64(1797280000)
+
+	// 1. Agy picks up optional email/account from CLI JSON.
+	setConst(t, &quotaRunCmd, func(_ time.Duration, _ []string, name string, args ...string) (string, error) {
+		switch name {
+		case "agy":
+			return `{"status":"SUCCESS","command":{"data":{"email":"agy-user@example.com","groups":[{"name":"Gemini","buckets":[{"id":"g-w","window":"weekly","remaining_fraction":0.8,"reset_time":"2026-12-20T00:00:00Z"}]}]}}}`, nil
+		case "grok":
+			return `{"status":"ok","plan":"Premium","period":"weekly","usedPercent":25,"resetsAt":"2026-12-20T00:00:00Z"}`, nil
+		default:
+			return "", errors.New("unexpected")
+		}
+	})
+	agyQ := fetchAgyQuota("agy", now)
+	assertEq(t, agyQ.Account, "agy-user@example.com")
+
+	// 2. Grok falls back to non-secret user_id from auth.json without leaking secrets.
+	grokQ := fetchGrokQuota("grok", nil, now)
+	assertEq(t, grokQ.Account, "grok-user-42")
+	rawGrok, _ := json.Marshal(grokQ)
+	if strings.Contains(string(rawGrok), "SECRET-") {
+		t.Fatalf("grok quota leaked secret: %s", string(rawGrok))
+	}
+
+	// 3. Grok Linux info branch also attaches non-secret account ID.
+	setConst(t, &quotaRunCmd, func(_ time.Duration, _ []string, name string, _ ...string) (string, error) {
+		return "", errors.New("can't show your plan; run /usage inside grok")
+	})
+	grokInfo := fetchGrokQuota("grok", nil, now)
+	assertEq(t, grokInfo.Status, "info")
+	assertEq(t, grokInfo.Account, "grok-user-42")
+
+	// 4. Codex local-log fallback populates Account from auth.json account_id without leaking secrets.
+	setConst(t, &quotaCodexOAuthAPI, func(string, string) ([]byte, error) { return nil, errors.New("offline") })
+	setConst(t, &quotaCodexRPC, func(string) ([]byte, error) { return nil, errors.New("rpc unavailable") })
+	codexQ := fetchCodexQuota("codex", nil, map[string]LocalLimit{
+		"codex|5h": {Provider: "codex", Plan: "prolite", Name: "5h", UsedPct: 20, RemPct: 80, ResetsAt: now + 3600},
+	}, now)
+	assertEq(t, codexQ.Source, "local-log")
+	assertEq(t, codexQ.Account, "codex-acct-uuid-99")
+	assertEq(t, codexQ.Plan, "prolite")
+	rawCodex, _ := json.Marshal(codexQ)
+	if strings.Contains(string(rawCodex), "SECRET-") {
+		t.Fatalf("codex quota leaked secret: %s", string(rawCodex))
+	}
+
+	// 5. Claude & GitHub local identity helpers read only non-secret identifiers.
+	assertEq(t, claudeAuthAccount(""), "claude-user@example.com")
+	assertEq(t, ghHostUser(""), "octocat")
+}
+
+func TestQuotaPeerFirstAdoption(t *testing.T) {
+	resetFleetHostnameCache()
+	resetFleetConfigHostsCache()
+	resetFleetPeerQuotaMemCache()
+	t.Cleanup(func() {
+		resetFleetHostnameCache()
+		resetFleetConfigHostsCache()
+		resetFleetPeerQuotaMemCache()
+	})
+
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("USERPROFILE", dir)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(dir, ".config"))
+	t.Setenv("AGENT_COORD_CONFIG", "")
+	t.Setenv("AGENT_COORD_FLEET_HOSTS", "")
+	t.Setenv("CODEX_HOME", filepath.Join(dir, ".codex"))
+	t.Setenv("GROK_HOME", filepath.Join(dir, ".grok"))
+	t.Setenv("CLAUDE_CODE_OAUTH_TOKEN", "test-token")
+
+	cachePath := filepath.Join(dir, "quota-cache.json")
+	setConst(t, &quotaCachePath, func() string { return cachePath })
+	setConst(t, &fleetHostnameFn, func() (string, error) { return "lin-omarchy", nil })
+
+	// Local machine has codex prolite (distinct from Mac's codex free!),
+	// while sharing claude@hmmfn.com, grok-user-1, copilot theontho, and agy.
+	if err := os.MkdirAll(filepath.Join(dir, ".codex"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".codex", "auth.json"), []byte(`{"tokens":{"account_id":"acct-prolite"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, ".grok"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".grok", "auth.json"), []byte(`{"cursor::session":{"user_id":"grok-user-1"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".claude.json"), []byte(`{"oauthAccount":{"emailAddress":"claude@hmmfn.com"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	now := int64(1797282000)
+	var probeMu sync.Mutex
+	localProbes := map[string]int{}
+	recordProbe := func(k string) {
+		probeMu.Lock()
+		localProbes[k]++
+		probeMu.Unlock()
+	}
+	resetProbes := func() {
+		probeMu.Lock()
+		localProbes = map[string]int{}
+		probeMu.Unlock()
+	}
+
+	setConst(t, &quotaRunCmd, func(_ time.Duration, _ []string, name string, _ ...string) (string, error) {
+		recordProbe(name)
+		switch name {
+		case "agy":
+			return `{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini","buckets":[{"id":"g-w","window":"weekly","remaining_fraction":0.9,"reset_time":"2026-12-20T00:00:00Z"}]}]}}}`, nil
+		case "grok":
+			return `{"status":"ok","plan":"Premium","period":"weekly","usedPercent":10,"resetsAt":"2026-12-20T00:00:00Z"}`, nil
+		case "gh":
+			return `{"login":"theontho","copilot_plan":"enterprise","quota_snapshots":{"chat":{"percent_remaining":100,"unlimited":true}}}`, nil
+		case "claude":
+			return `{"loggedIn":true,"email":"claude@hmmfn.com","planTier":"max_20x"}`, nil
+		default:
+			return "", errors.New("unexpected cmd: " + name)
+		}
+	})
+	setConst(t, &quotaClaudeAPI, func(string) ([]byte, error) {
+		recordProbe("claude-api")
+		return []byte(`{"five_hour":{"utilization":20,"resets_at":"2026-12-15T00:00:00Z"}}`), nil
+	})
+	setConst(t, &quotaCodexRPC, func(string) ([]byte, error) {
+		recordProbe("codex-rpc")
+		return []byte(`{"id":2,"result":{"accountId":"acct-prolite","rateLimitsByLimitId":{"codex":{"limitId":"codex","planType":"prolite","primary":{"usedPercent":15,"windowDurationMins":300,"resetsAt":1797290000}}}}}`), nil
+	})
+
+	peerPullCalls := 0
+	var peerPayload []fleetHostQuotas
+	setConst(t, &fleetPeerQuotasFn, func(_ context.Context, peers []string, _ time.Duration) []fleetHostQuotas {
+		peerPullCalls++
+		return peerPayload
+	})
+
+	cfg := DefaultElasticConfig()
+	cfg.Fleet.Hosts = []string{"mahyar-pro-14"}
+
+	// Case 1: Peer holds fresh healthy claude, agy, grok, copilot, and codex(free).
+	// Local has distinct codex(prolite) -> must adopt 4 from Mac (0 local probes!)
+	// and probe ONLY codex locally!
+	peerPayload = []fleetHostQuotas{
+		{
+			host: "mahyar-pro-14", local: false,
+			quotas: []AccountQuota{
+				{Name: "agy", Provider: "agy", Status: "ok", Source: "live", FetchedAt: now - 30,
+					Windows: []QuotaWindow{{Group: "Gemini", Name: "weekly", Remaining: 50, ResetsAt: now + 86400}}},
+				{Name: "claude", Provider: "claude", Account: "claude@hmmfn.com", Plan: "max_20x", Status: "ok", Source: "oauth-api", FetchedAt: now - 30,
+					Windows: []QuotaWindow{{Name: "5h", Remaining: 72, ResetsAt: now + 7200}}},
+				{Name: "grok", Provider: "grok", Account: "grok-user-1", Plan: "Premium", Status: "ok", Source: "live", FetchedAt: now - 30,
+					Windows: []QuotaWindow{{Name: "weekly", Remaining: 40, ResetsAt: now + 86400}}},
+				{Name: "copilot", Provider: "copilot", Account: "theontho", Plan: "enterprise", Status: "unlimited", Source: "live", FetchedAt: now - 30,
+					Windows: []QuotaWindow{{Name: "chat", Unlimited: true}}},
+				{Name: "codex", Provider: "codex", Account: "acct-free", Plan: "free", Status: "ok", Source: "oauth-api", FetchedAt: now - 30,
+					Windows: []QuotaWindow{{Name: "5h", Remaining: 95, ResetsAt: now + 7200}}},
+			},
+		},
+	}
+
+	localLimits := map[string]LocalLimit{
+		"codex|5h": {Provider: "codex", Plan: "prolite", Name: "5h", UsedPct: 15, RemPct: 85, ResetsAt: now + 7200},
+	}
+
+	rep := collectQuotas(cfg, "", false, false, localLimits, now)
+	assertEq(t, peerPullCalls, 1)
+	if localProbes["agy"] != 0 || localProbes["claude"] != 0 || localProbes["claude-api"] != 0 || localProbes["grok"] != 0 || localProbes["gh"] != 0 {
+		t.Fatalf("expected 0 local probes for adopted providers, got %v", localProbes)
+	}
+	if localProbes["codex-rpc"] != 1 {
+		t.Fatalf("expected local codex probe for distinct prolite account, got %v", localProbes)
+	}
+	byName := map[string]AccountQuota{}
+	for _, a := range rep.Accounts {
+		byName[a.Name] = a
+	}
+	assertEq(t, byName["agy"].Source, "live@mahyar-pro-14")
+	assertEq(t, byName["claude"].Source, "oauth-api@mahyar-pro-14")
+	assertEq(t, byName["grok"].Source, "live@mahyar-pro-14")
+	assertEq(t, byName["copilot"].Source, "live@mahyar-pro-14")
+	assertEq(t, byName["codex"].Plan, "prolite")
+	assertEq(t, byName["codex"].Account, "acct-prolite")
+	assertEq(t, byName["codex"].Source, "live")
+
+	// Case 2: Subsequent collectQuotas within TTL reuses local cache (including
+	// peer-adopted entries) with 0 peer SSH pulls and 0 local upstream probes,
+	// preserving "@mahyar-pro-14" provenance!
+	resetProbes()
+	peerPullCalls = 0
+	resetFleetPeerQuotaMemCache()
+	rep2 := collectQuotas(cfg, "", false, false, localLimits, now+60)
+	assertEq(t, peerPullCalls, 0)
+	assertEq(t, len(localProbes), 0)
+	byName2 := map[string]AccountQuota{}
+	for _, a := range rep2.Accounts {
+		byName2[a.Name] = a
+	}
+	assertEq(t, byName2["claude"].Source, "cached@mahyar-pro-14")
+	assertEq(t, byName2["agy"].Source, "cached@mahyar-pro-14")
+	assertEq(t, byName2["codex"].Source, "cached")
+
+	// Case 3: Warm in-memory peer cache avoids extra SSH pull even after local cache expires.
+	resetProbes()
+	peerPullCalls = 0
+	freshAt := now + 400
+	recordFleetPeerQuotas([]fleetHostQuotas{{
+		host: "mahyar-pro-14", local: false,
+		quotas: []AccountQuota{
+			{Name: "claude", Provider: "claude", Account: "claude@hmmfn.com", Plan: "max_20x", Status: "ok", Source: "oauth-api", FetchedAt: freshAt - 10,
+				Windows: []QuotaWindow{{Name: "5h", Remaining: 60, ResetsAt: freshAt + 7200}}},
+		},
+	}})
+	repWarm := collectQuotas(cfg, "claude", false, false, nil, freshAt)
+	assertEq(t, peerPullCalls, 0)
+	assertEq(t, localProbes["claude"], 0)
+	assertEq(t, localProbes["claude-api"], 0)
+	assertEq(t, repWarm.Accounts[0].Source, "oauth-api@mahyar-pro-14")
+	assertEq(t, repWarm.Accounts[0].Windows[0].Remaining, 60.0)
+
+	// Case 4: Fresh unhealthy local cache (wins==0, e.g. 429 error) upgrades from healthy peer.
+	resetProbes()
+	resetFleetPeerQuotaMemCache()
+	peerPullCalls = 0
+	saveQuotaCache(cachePath, &QuotaCache{Accounts: map[string]*AccountQuota{
+		"claude": {Name: "claude", Provider: "claude", Account: "claude@hmmfn.com", Status: "unavailable", Source: "live", FetchedAt: now - 10, Error: "HTTP 429"},
+	}})
+	repUpgrade := collectQuotas(cfg, "claude", false, false, nil, now)
+	assertEq(t, peerPullCalls, 1)
+	assertEq(t, localProbes["claude"], 0)
+	assertEq(t, localProbes["claude-api"], 0)
+	assertEq(t, repUpgrade.Accounts[0].Status, "ok")
+	assertEq(t, repUpgrade.Accounts[0].Source, "oauth-api@mahyar-pro-14")
+
+	// Case 5: Peer stale (> TTL) or offline -> transparently falls back to local probing.
+	resetProbes()
+	resetFleetPeerQuotaMemCache()
+	peerPullCalls = 0
+	peerPayload = []fleetHostQuotas{{
+		host: "mahyar-pro-14", local: false,
+		quotas: []AccountQuota{
+			{Name: "claude", Provider: "claude", Account: "claude@hmmfn.com", Status: "ok", Source: "oauth-api", FetchedAt: now - DefaultQuotaCacheTTL - 50,
+				Windows: []QuotaWindow{{Name: "5h", Remaining: 70}}},
+		},
+	}}
+	saveQuotaCache(cachePath, &QuotaCache{Accounts: map[string]*AccountQuota{}})
+	repStale := collectQuotas(cfg, "claude", false, false, nil, now)
+	assertEq(t, peerPullCalls, 1)
+	assertEq(t, localProbes["claude"], 1)
+	assertEq(t, localProbes["claude-api"], 1)
+	assertEq(t, repStale.Accounts[0].Source, "oauth-api")
+
+	// Case 6: force == true (--refresh) always probes locally directly (0 peer pulls).
+	resetProbes()
+	resetFleetPeerQuotaMemCache()
+	peerPullCalls = 0
+	peerPayload = []fleetHostQuotas{{
+		host: "mahyar-pro-14", local: false,
+		quotas: []AccountQuota{
+			{Name: "claude", Provider: "claude", Account: "claude@hmmfn.com", Status: "ok", Source: "oauth-api", FetchedAt: now - 5,
+				Windows: []QuotaWindow{{Name: "5h", Remaining: 99}}},
+		},
+	}}
+	repForce := collectQuotas(cfg, "claude", true, false, nil, now)
+	assertEq(t, peerPullCalls, 0)
+	assertEq(t, localProbes["claude"], 1)
+	assertEq(t, localProbes["claude-api"], 1)
+	assertEq(t, repForce.Accounts[0].Source, "oauth-api")
+
+	// Case 7: share_quotas = false skips peer pulls and probes locally.
+	resetProbes()
+	resetFleetPeerQuotaMemCache()
+	peerPullCalls = 0
+	saveQuotaCache(cachePath, &QuotaCache{Accounts: map[string]*AccountQuota{}})
+	falseVal := false
+	cfgNoShare := DefaultElasticConfig()
+	cfgNoShare.Fleet.Hosts = []string{"mahyar-pro-14"}
+	cfgNoShare.Fleet.ShareQuotas = &falseVal
+	_ = collectQuotas(cfgNoShare, "claude", false, false, nil, now)
+	assertEq(t, peerPullCalls, 0)
+	assertEq(t, localProbes["claude"], 1)
+
+	// Case 8: Designated primary quota_host matching local host (including user@host.ts.net)
+	// probes locally on expiry and never tries to SSH to itself.
+	resetProbes()
+	resetFleetPeerQuotaMemCache()
+	peerPullCalls = 0
+	saveQuotaCache(cachePath, &QuotaCache{Accounts: map[string]*AccountQuota{}})
+	cfgPrimary := DefaultElasticConfig()
+	cfgPrimary.Fleet.Hosts = []string{"mahyar-pro-14"}
+	cfgPrimary.Fleet.QuotaHost = "mac@lin-omarchy.taile584c3.ts.net"
+	_ = collectQuotas(cfgPrimary, "claude", false, false, nil, now)
+	assertEq(t, peerPullCalls, 0)
+	assertEq(t, localProbes["claude"], 1)
+
+	// Case 9: Short quota_host ("mahyar-pro-14") matching configured SSH spec
+	// ("mac@mahyar-pro-14.taile584c3.ts.net") prioritizes that configured spec
+	// without duplicating bare "mahyar-pro-14", and hits warm mem cache cleanly.
+	resetProbes()
+	resetFleetPeerQuotaMemCache()
+	var pulledPeers []string
+	peerPullCalls = 0
+	setConst(t, &fleetPeerQuotasFn, func(_ context.Context, peers []string, _ time.Duration) []fleetHostQuotas {
+		peerPullCalls++
+		pulledPeers = append([]string(nil), peers...)
+		return []fleetHostQuotas{{
+			host: "mac@mahyar-pro-14.taile584c3.ts.net", local: false,
+			quotas: []AccountQuota{
+				{Name: "claude", Provider: "claude", Account: "claude@hmmfn.com", Plan: "max_20x", Status: "ok", Source: "oauth-api", FetchedAt: now - 5,
+					Windows: []QuotaWindow{{Name: "5h", Remaining: 88, ResetsAt: now + 7200}}},
+			},
+		}}
+	})
+	saveQuotaCache(cachePath, &QuotaCache{Accounts: map[string]*AccountQuota{}})
+	cfgFQDN := DefaultElasticConfig()
+	cfgFQDN.Fleet.Hosts = []string{"lin-big-omarchy", "mac@mahyar-pro-14.taile584c3.ts.net", "mac@lin-omarchy.taile584c3.ts.net"}
+	cfgFQDN.Fleet.QuotaHost = "mahyar-pro-14"
+	repFQDN := collectQuotas(cfgFQDN, "claude", false, false, nil, now)
+	assertEq(t, peerPullCalls, 1)
+	assertEq(t, strings.Join(pulledPeers, ","), "mac@mahyar-pro-14.taile584c3.ts.net,lin-big-omarchy")
+	assertEq(t, repFQDN.Accounts[0].Source, "oauth-api@mahyar-pro-14")
+	assertEq(t, localProbes["claude"], 0)
+
+	// Second call after clearing disk cache still reuses warm mem cache for
+	// mac@mahyar-pro-14.taile584c3.ts.net (0 extra SSH pull for it).
+	peerPullCalls = 0
+	pulledPeers = nil
+	saveQuotaCache(cachePath, &QuotaCache{Accounts: map[string]*AccountQuota{}})
+	// Warm lin-big-omarchy too under short host to confirm fleetHostsMatch warm lookup.
+	recordFleetPeerQuotas([]fleetHostQuotas{{host: "lin-big-omarchy", local: false, quotas: nil}})
+	repFQDN2 := collectQuotas(cfgFQDN, "claude", false, false, nil, now)
+	assertEq(t, peerPullCalls, 0)
+	assertEq(t, repFQDN2.Accounts[0].Source, "oauth-api@mahyar-pro-14")
+
+	// Case 10: Local host knows its own Account ID ("claude@hmmfn.com"), but peer
+	// quota has empty Account "" -> must NOT adopt or relabel the unidentified peer;
+	// probes locally instead.
+	resetProbes()
+	resetFleetPeerQuotaMemCache()
+	peerPullCalls = 0
+	setConst(t, &fleetPeerQuotasFn, func(_ context.Context, _ []string, _ time.Duration) []fleetHostQuotas {
+		peerPullCalls++
+		return []fleetHostQuotas{{
+			host: "mahyar-pro-14", local: false,
+			quotas: []AccountQuota{
+				{Name: "claude", Provider: "claude", Account: "", Plan: "max_20x", Status: "ok", Source: "oauth-api", FetchedAt: now - 5,
+					Windows: []QuotaWindow{{Name: "5h", Remaining: 99, ResetsAt: now + 7200}}},
+			},
+		}}
+	})
+	saveQuotaCache(cachePath, &QuotaCache{Accounts: map[string]*AccountQuota{}})
+	repUnident := collectQuotas(cfg, "claude", false, false, nil, now)
+	assertEq(t, peerPullCalls, 1)
+	assertEq(t, localProbes["claude"], 1)
+	assertEq(t, localProbes["claude-api"], 1)
+	assertEq(t, repUnident.Accounts[0].Source, "oauth-api")
 }
