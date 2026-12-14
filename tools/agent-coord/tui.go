@@ -31,7 +31,7 @@ var tuiTabNames = [tuiTabCount]string{
 	"Usage",
 	"Sessions",
 	"Quotas",
-	"Leases",
+	"Jobs",
 }
 
 var tuiTabShort = [tuiTabCount]string{
@@ -39,7 +39,7 @@ var tuiTabShort = [tuiTabCount]string{
 	"Us",
 	"Se",
 	"Qu",
-	"Le",
+	"Jb",
 }
 
 var tuiWindows = []struct {
@@ -85,6 +85,8 @@ type tuiPalette struct {
 	reset      string
 	bold       string
 	dim        string
+	border     string
+	title      string
 	cyan       string
 	green      string
 	yellow     string
@@ -100,18 +102,22 @@ func makeTuiPalette(color bool) tuiPalette {
 	if !color {
 		return tuiPalette{}
 	}
+	// Bedside-inspired truecolor dark palette: muted slate chrome, warm amber
+	// highlights (#f6c453), mint/gold/coral status semantics, and crisp titles.
 	return tuiPalette{
 		color:      true,
 		reset:      "\x1b[0m",
 		bold:       "\x1b[1m",
-		dim:        "\x1b[2m",
-		cyan:       "\x1b[36m",
-		green:      "\x1b[32m",
-		yellow:     "\x1b[33m",
-		red:        "\x1b[31m",
-		magenta:    "\x1b[35m",
-		accent:     "\x1b[1;36m",
-		sel:        "\x1b[7m",
+		dim:        tuiColorMuted.FG(),
+		border:     tuiColorBorder.FG(),
+		title:      tuiColorTitle.BoldFG(),
+		cyan:       tuiRGB{0x5c, 0xc8, 0xf0}.FG(),
+		green:      tuiRGB{0x5f, 0xd3, 0xa0}.FG(),
+		yellow:     tuiColorAmber.FG(),
+		red:        tuiRGB{0xff, 0x5c, 0x5c}.FG(),
+		magenta:    tuiRGB{0xc4, 0xb5, 0xfd}.FG(),
+		accent:     tuiColorAmber.BoldFG(),
+		sel:        "\x1b[1;38;2;240;244;248;48;2;42;52;68m",
 		devBar:     "\x1b[38;2;64;43;8;48;2;246;196;83m",
 		devBarBold: "\x1b[1;38;2;64;43;8;48;2;246;196;83m",
 	}
@@ -143,34 +149,39 @@ type tuiSnapshot struct {
 	provAnalytics  map[string]ProviderAnalyticsSummary
 	storage        *AgentStorageReport
 	fleet          *FleetSnapshot
+	recentJobs     []TuiJobSummary
 }
 
 type tuiModel struct {
-	tab             tuiTab
-	winIdx          int // index into tuiWindows (default 1 = 7d)
-	groupIdx        int // index into tuiUsageGroups (default 0 = agent)
-	agentIdx        int // 0 = all, 1..len(AgentKinds)
-	drillFromAgent  bool
-	showBedside     bool
-	chartByCost     bool
-	fleetEnabled    bool
-	hostsSpec       string
-	fleetPeers      []string
-	fleetCache      *FleetCache
-	showHelp        bool
-	detailOpen      [tuiTabCount]bool
-	cursor          [tuiTabCount]int
-	scroll          [tuiTabCount]int
-	localOnly       bool
-	bedsideDir      string
-	prCoordDirs     []string
-	jobsDir         string
-	snap            tuiSnapshot
-	refreshingUsage bool
-	refreshingQuota bool
-	notice          string
-	devBar          string
-	quit            bool
+	tab               tuiTab
+	winIdx            int // index into tuiWindows (default 1 = 7d)
+	groupIdx          int // index into tuiUsageGroups (default 0 = agent)
+	agentIdx          int // 0 = all, 1..len(AgentKinds)
+	drillFromAgent    bool
+	showBedside       bool
+	chartByCost       bool
+	fleetEnabled      bool
+	hostsSpec         string
+	fleetPeers        []string
+	fleetCache        *FleetCache
+	showHelp          bool
+	detailOpen        [tuiTabCount]bool
+	jobViewOpen       bool
+	jobViewJob        TuiJobSummary
+	jobViewSeries     *TuiJobSeries
+	jobViewNeedsFetch bool
+	cursor            [tuiTabCount]int
+	scroll            [tuiTabCount]int
+	localOnly         bool
+	bedsideDir        string
+	prCoordDirs       []string
+	jobsDir           string
+	snap              tuiSnapshot
+	refreshingUsage   bool
+	refreshingQuota   bool
+	notice            string
+	devBar            string
+	quit              bool
 }
 
 func newTuiModel(a *Args, cfg *ElasticConfig) *tuiModel {
@@ -223,7 +234,7 @@ func parseTuiTab(s string) tuiTab {
 		return tuiTabSessions
 	case "quotas", "quota", "4":
 		return tuiTabQuotas
-	case "leases", "lease", "coord", "5":
+	case "leases", "lease", "jobs", "job", "coord", "5":
 		return tuiTabLeases
 	default:
 		return tuiTabOverview
@@ -356,6 +367,26 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 	if m.showHelp {
 		if ev.kind == keyEsc || (ev.kind == keyChar && (ev.ch == '?' || ev.ch == 'q')) {
 			m.showHelp = false
+		}
+		return false, false, false
+	}
+	if m.jobViewOpen {
+		if ev.kind == keyEsc {
+			m.jobViewOpen = false
+			m.jobViewSeries = nil
+			m.jobViewNeedsFetch = false
+			m.notice = ""
+			return false, false, false
+		}
+		if ev.kind == keyChar {
+			switch ev.ch {
+			case 'q', 'Q':
+				m.quit = true
+			case 'r':
+				m.jobViewSeries = nil
+				m.jobViewNeedsFetch = true
+				m.notice = "reloading job telemetry..."
+			}
 		}
 		return false, false, false
 	}
@@ -519,11 +550,39 @@ func (m *tuiModel) activateSelected() (requery bool, refresh bool, forceQuota bo
 			m.detailOpen[tuiTabQuotas] = !m.detailOpen[tuiTabQuotas]
 		}
 	case tuiTabLeases:
-		if m.rowCount(tuiTabLeases) > 0 {
+		if job, ok := m.selectedJobSummary(); ok {
+			m.jobViewOpen = true
+			m.jobViewJob = job
+			m.jobViewSeries = nil
+			m.jobViewNeedsFetch = true
+			m.notice = ""
+		} else if m.rowCount(tuiTabLeases) > 0 {
 			m.detailOpen[tuiTabLeases] = !m.detailOpen[tuiTabLeases]
 		}
 	}
 	return false, false, false
+}
+
+func (m *tuiModel) selectedJobSummary() (TuiJobSummary, bool) {
+	leases := tuiMapSlice(m.snap.status, "leases")
+	waiting := tuiMapSlice(m.snap.status, "queue")
+	idx := m.cursor[tuiTabLeases]
+	if idx < 0 {
+		return TuiJobSummary{}, false
+	}
+	if idx < len(leases) {
+		return JobSummaryFromActiveLease(leases[idx], m.snap.now), true
+	}
+	idx -= len(leases)
+	if idx < len(waiting) {
+		// Queued request hasn't started yet; fall back to inline detail drawer.
+		return TuiJobSummary{}, false
+	}
+	idx -= len(waiting)
+	if idx < len(m.snap.recentJobs) {
+		return m.snap.recentJobs[idx], true
+	}
+	return TuiJobSummary{}, false
 }
 
 func (m *tuiModel) rowCount(tab tuiTab) int {
@@ -540,7 +599,7 @@ func (m *tuiModel) rowCount(tab tuiTab) int {
 	case tuiTabQuotas:
 		return tuiCountQuotaRows(m.snap.quotas)
 	case tuiTabLeases:
-		return len(tuiMapSlice(m.snap.status, "leases")) + len(tuiMapSlice(m.snap.status, "queue"))
+		return len(tuiMapSlice(m.snap.status, "leases")) + len(tuiMapSlice(m.snap.status, "queue")) + len(m.snap.recentJobs)
 	default:
 		return 0
 	}
@@ -708,33 +767,11 @@ func tuiMeter(frac float64, width int, pal tuiPalette, goodHigh bool) string {
 	if width < 3 {
 		return ""
 	}
-	if frac < 0 {
-		frac = 0
-	}
-	if frac > 1 {
-		frac = 1
-	}
-	filled := int(math.Round(frac * float64(width)))
-	if filled > width {
-		filled = width
-	}
-	clr := pal.green
+	grad := tuiGradCPU
 	if goodHigh {
-		switch {
-		case frac < 0.20:
-			clr = pal.red
-		case frac < 0.50:
-			clr = pal.yellow
-		}
-	} else {
-		switch {
-		case frac >= 0.85:
-			clr = pal.red
-		case frac >= 0.60:
-			clr = pal.yellow
-		}
+		grad = tuiGradQuotaRem
 	}
-	return clr + strings.Repeat("█", filled) + pal.dim + strings.Repeat("░", width-filled) + pal.reset
+	return tuiGradMeter(frac, width, grad, pal.color)
 }
 
 func tuiBox(title, rightNote string, body []string, width int, pal tuiPalette) []string {
@@ -744,11 +781,19 @@ func tuiBox(title, rightNote string, body []string, width int, pal tuiPalette) [
 	inner := width - 2
 	maxTitle := max(4, inner-4)
 	tStr := truncateRunes(title, maxTitle)
+	bdr := pal.border
+	if bdr == "" {
+		bdr = pal.dim
+	}
+	tStyle := pal.title
+	if tStyle == "" {
+		tStyle = pal.bold + pal.cyan
+	}
 	var top strings.Builder
-	top.WriteString(pal.dim + "╭─" + pal.reset)
+	top.WriteString(bdr + "╭─" + pal.reset)
 	leftUsed := 2
 	if tStr != "" {
-		top.WriteString(" " + pal.bold + pal.cyan + tStr + pal.reset + " ")
+		top.WriteString(" " + tStyle + tStr + pal.reset + " ")
 		leftUsed += tuiVisibleWidth(tStr) + 2
 	}
 	rightStr := ""
@@ -764,16 +809,16 @@ func tuiBox(title, rightNote string, body []string, width int, pal tuiPalette) [
 		}
 	}
 	dashes := max(0, inner-leftUsed-rightUsed)
-	top.WriteString(pal.dim + strings.Repeat("─", dashes) + pal.reset)
+	top.WriteString(bdr + strings.Repeat("─", dashes) + pal.reset)
 	top.WriteString(rightStr)
-	top.WriteString(pal.dim + "─╮" + pal.reset)
+	top.WriteString(bdr + "─╮" + pal.reset)
 
 	lines := make([]string, 0, len(body)+2)
 	lines = append(lines, tuiFit(top.String(), width))
 	for _, row := range body {
-		lines = append(lines, pal.dim+"│"+pal.reset+tuiFit(row, inner)+pal.dim+"│"+pal.reset)
+		lines = append(lines, bdr+"│"+pal.reset+tuiFit(row, inner)+bdr+"│"+pal.reset)
 	}
-	lines = append(lines, pal.dim+"╰"+strings.Repeat("─", inner)+"╯"+pal.reset)
+	lines = append(lines, bdr+"╰"+strings.Repeat("─", inner)+"╯"+pal.reset)
 	return lines
 }
 
@@ -806,6 +851,33 @@ func (m *tuiModel) renderFrame(width, height int, useColor bool) string {
 	pal := makeTuiPalette(useColor)
 	var lines []string
 
+	// Full-screen bedside-style job telemetry graph view (Esc returns to tabs).
+	if m.jobViewOpen {
+		jobH := height - 1 // footer (1)
+		if m.devBar != "" && height >= 6 {
+			lines = append(lines, m.renderDevBar(width, pal))
+			jobH--
+		}
+		jLines := RenderFullScreenJobView(m.jobViewJob, m.jobViewSeries, m.snap.host, width, max(8, jobH), pal)
+		if len(jLines) > jobH {
+			jLines = jLines[:jobH]
+		}
+		for len(jLines) < jobH {
+			jLines = append(jLines, "")
+		}
+		lines = append(lines, jLines...)
+		lines = append(lines, m.renderFooter(width, pal))
+		var sb strings.Builder
+		sb.Grow(width * height)
+		for i, l := range lines {
+			sb.WriteString(tuiFit(l, width))
+			if i < len(lines)-1 {
+				sb.WriteByte('\n')
+			}
+		}
+		return sb.String()
+	}
+
 	// Optional amber development-build banner on row 0 (matches bedside).
 	bodyH := height - 3 // header (2) + footer (1)
 	if m.devBar != "" && height >= 6 {
@@ -815,7 +887,11 @@ func (m *tuiModel) renderFrame(width, height int, useColor bool) string {
 
 	// Header bar (2 lines: title/tabs + divider).
 	lines = append(lines, m.renderHeader(width, pal))
-	lines = append(lines, pal.dim+strings.Repeat("─", width)+pal.reset)
+	divClr := pal.border
+	if divClr == "" {
+		divClr = pal.dim
+	}
+	lines = append(lines, divClr+strings.Repeat("─", width)+pal.reset)
 
 	// Optional degraded provider status banner (silent when all operational).
 	if warn := FormatDegradedStatusSummary(m.snap.providerStatus); warn != "" && bodyH >= 8 {
@@ -938,41 +1014,63 @@ func (m *tuiModel) renderHeader(width int, pal tuiPalette) string {
 }
 
 func (m *tuiModel) renderFooter(width int, pal tuiPalette) string {
+	if m.jobViewOpen {
+		left := pal.dim + "Esc back · r reload telemetry · q quits" + pal.reset
+		if m.notice != "" {
+			note := pal.yellow + m.notice + pal.reset
+			if gap := width - tuiVisibleWidth(left) - tuiVisibleWidth(note); gap >= 2 {
+				return left + strings.Repeat(" ", gap) + note
+			}
+		}
+		return left
+	}
 	compact := width < 76
+	fleetHint := ""
+	if HasRemoteFleetHosts(m.fleetPeers) {
+		if m.fleetEnabled {
+			fleetHint = "  f:fleet[on]"
+		} else {
+			fleetHint = "  f:fleet[off]"
+		}
+	}
 	var keys string
 	if compact {
+		fShort := ""
+		if HasRemoteFleetHosts(m.fleetPeers) {
+			fShort = " f"
+		}
 		switch m.tab {
 		case tuiTabOverview:
-			keys = "1-5 j/k w r R ? q"
+			keys = "1-5 j/k w" + fShort + " r R ? q"
 		case tuiTabUsage:
 			if m.usageBy() == "agent" {
-				keys = "↵:drill v w a b ? q"
+				keys = "↵:drill v w a c" + fShort + " ? q"
 			} else {
-				keys = "↵:info Esc v w a ? q"
+				keys = "↵:info Esc v w a c ? q"
 			}
 		case tuiTabSessions:
 			keys = "↵:info j/k a w ? q"
 		case tuiTabQuotas:
-			keys = "↵:info R:live r ? q"
+			keys = "↵:info R:live" + fShort + " r ? q"
 		case tuiTabLeases:
-			keys = "↵:info j/k r ? q"
+			keys = "↵:graphs j/k w r ? q"
 		}
 	} else {
 		switch m.tab {
 		case tuiTabOverview:
-			keys = "1-5/Tab views  j/k scroll  w window  r refresh  R live-quota  ? help  q quit"
+			keys = "1-5/Tab views  j/k scroll  w window" + fleetHint + "  r refresh  R live-quota  ? help  q quit"
 		case tuiTabUsage:
 			act := "Enter:details"
 			if m.usageBy() == "agent" {
 				act = "Enter:drill-models"
 			}
-			keys = act + "  v group:" + m.usageBy() + "  a agent  w:" + m.sinceLabel() + "  b bedside  r refresh  ? help  q quit"
+			keys = act + "  v group:" + m.usageBy() + "  a agent  w:" + m.sinceLabel() + "  c:chart" + fleetHint + "  r refresh  ? help  q quit"
 		case tuiTabSessions:
 			keys = "Enter:details  j/k select  a agent  w:" + m.sinceLabel() + "  r refresh  ? help  q quit"
 		case tuiTabQuotas:
-			keys = "Enter:details  R:live-refresh  r:reload  j/k select  ? help  q quit"
+			keys = "Enter:details  R:live-refresh" + fleetHint + "  r:reload  j/k select  ? help  q quit"
 		case tuiTabLeases:
-			keys = "Enter:details  j/k select  r:refresh  1-5 views  ? help  q quit"
+			keys = "Enter:job-graphs  j/k select  w:" + m.sinceLabel() + "  r:refresh  1-5 views  ? help  q quit"
 		}
 	}
 	left := pal.dim + keys + pal.reset
@@ -993,12 +1091,11 @@ func (m *tuiModel) renderHelp(width, height int, pal tuiPalette) []string {
 		rows = []string{
 			" 1-5 / Tab  Switch views",
 			" j/k, ↑/↓   Scroll / select",
-			" Enter/Spc  Drill down / details",
+			" Enter/Spc  Drill / job graphs",
 			" Esc        Close details / back",
 			" w          Window (24h/7d/30d/365d)",
-			" v          Usage group",
-			" a          Filter agent",
-			" b          Bedside parity toggle",
+			" v / a      Usage group / agent",
+			" c / f      Chart cost/tok / Fleet",
 			" r / R      Refresh / live quotas",
 			" ? / q      Help / Quit",
 		}
@@ -1006,20 +1103,22 @@ func (m *tuiModel) renderHelp(width, height int, pal tuiPalette) []string {
 		rows = []string{
 			"",
 			"  " + pal.bold + "Navigation" + pal.reset,
-			"    1..5              Jump to Overview / Usage / Sessions / Quotas / Leases",
+			"    1..5              Jump to Overview / Usage / Sessions / Quotas / Jobs",
 			"    Tab / Shift-Tab   Next / previous tab (also h/l or Left/Right)",
 			"    j/k, Up/Down      Move selection (or scroll Overview on short screens)",
 			"    PgUp / PgDn       Scroll 10 rows   |   g / G   Top / bottom",
 			"",
 			"  " + pal.bold + "Selection & Actions" + pal.reset,
 			"    Enter / Space     Usage (agent): drill into that agent's models",
-			"                      Usage (other), Sessions, Quotas, Leases: toggle details",
-			"    Esc               Close detail drawer or back out of Usage drill-down",
+			"                      Jobs/Leases: open full-screen Braille CPU/Mem/Power graphs",
+			"                      Usage (other), Sessions, Quotas: toggle detail drawer",
+			"    Esc               Close full-screen job view / drawer / back",
 			"    w                 Cycle time window (24h -> 7d -> 30d -> 365d)",
 			"    v                 Cycle Usage grouping (agent -> model -> repo -> day -> pr)",
 			"    a                 Cycle agent filter (all -> claude -> codex -> ...)",
-			"    b                 Toggle bedside dataset parity comparison on Usage tab",
-			"    r / R             Refresh data / force live parallel quota probe",
+			"    c                 Toggle 30-day trend chart between Cost (USD) and Tokens",
+			"    f                 Toggle Fleet multi-machine aggregation (when peers configured)",
+			"    r / R             Refresh data / force live parallel quota + credits + status probe",
 			"    ? / q / Ctrl-C    Toggle help / Quit",
 			"",
 		}
@@ -2215,17 +2314,23 @@ func (m *tuiModel) renderLeases(width, height int, pal tuiPalette) []string {
 	leases := tuiMapSlice(m.snap.status, "leases")
 	waiting := tuiMapSlice(m.snap.status, "queue")
 	locks := tuiLocks(m.snap.status)
+	recent := m.snap.recentJobs
 
 	type lRow struct {
 		state string
 		m     map[string]any
+		job   *TuiJobSummary
 	}
 	var all []lRow
 	for _, l := range leases {
-		all = append(all, lRow{"HELD", l})
+		all = append(all, lRow{state: "HELD", m: l})
 	}
 	for _, w := range waiting {
-		all = append(all, lRow{"WAIT", w})
+		all = append(all, lRow{state: "WAIT", m: w})
+	}
+	for i := range recent {
+		j := recent[i]
+		all = append(all, lRow{state: j.State, job: &j})
 	}
 
 	detailH := 0
@@ -2240,10 +2345,10 @@ func (m *tuiModel) renderLeases(width, height int, pal tuiPalette) []string {
 
 	var rows []string
 	if len(all) == 0 {
-		if !m.snap.loadedStatus {
-			rows = append(rows, " "+pal.dim+"Loading leases, queue & locks..."+pal.reset)
+		if !m.snap.loadedStatus || !m.snap.loadedUsage {
+			rows = append(rows, " "+pal.dim+"Loading leases, queue & recent jobs..."+pal.reset)
 		} else {
-			rows = append(rows, " "+pal.dim+"No active leases or waiting requests."+pal.reset)
+			rows = append(rows, " "+pal.dim+"No active leases or recent completed jobs."+pal.reset)
 		}
 	} else {
 		visRows := max(1, rem-3)
@@ -2255,61 +2360,119 @@ func (m *tuiModel) renderLeases(width, height int, pal tuiPalette) []string {
 			rows = append(rows, fmt.Sprintf(" %s%-4s %-6s %4s %5s %s%s", pal.bold, "ST", "ID", "CPU", "MEM", "LABEL", pal.reset))
 			for i := start; i < end; i++ {
 				item := all[i]
-				l := item.m
+				var id, label, memStr string
+				var cores float64
 				stClr := pal.green
-				if item.state == "WAIT" {
-					stClr = pal.yellow
+				if item.job != nil {
+					id, label, cores = item.job.ID, item.job.Label, item.job.ResCores
+					if item.job.MemPeakBytes > 0 {
+						memStr = human(float64(item.job.MemPeakBytes))
+					} else {
+						memStr = human(float64(item.job.ResMemBytes))
+					}
+					switch item.state {
+					case "OOM", "FAIL":
+						stClr = pal.red
+					default:
+						stClr = pal.dim
+					}
+				} else {
+					l := item.m
+					id, label, cores, memStr = str(l["id"]), str(l["label"]), fv(l["cores"]), human(fv(l["mem"]))
+					if item.state == "WAIT" {
+						stClr = pal.yellow
+					}
 				}
 				line := fmt.Sprintf(" %s%-4s%s %-6s %3.0fc %5s %s",
-					stClr, item.state, pal.reset, truncateRunes(str(l["id"]), 6),
-					fv(l["cores"]), human(fv(l["mem"])), truncateRunes(str(l["label"]), lblW))
+					stClr, truncateRunes(item.state, 4), pal.reset, truncateRunes(id, 6),
+					cores, memStr, truncateRunes(label, lblW))
 				line = tuiSelectRow(line, i == m.cursor[tuiTabLeases], pal)
 				rows = append(rows, line)
 			}
 		} else {
-			rows = append(rows, fmt.Sprintf(" %s%-6s %-8s %-14s %6s %7s %7s %-14s %s%s",
-				pal.bold, "STATE", "ID", "AGENT", "CORES", "MEM_REQ", "MEM_USE", "PROJECT", "LABEL", pal.reset))
+			rows = append(rows, fmt.Sprintf(" %s%-5s %-8s %-14s %6s %7s %7s %7s %-16s %s%s",
+				pal.bold, "STATE", "ID", "AGENT", "CORES", "MEM_PK", "WALL", "ENERGY", "REPO / PROJECT", "LABEL", pal.reset))
 			for i := start; i < end; i++ {
 				item := all[i]
-				l := item.m
+				var id, agent, proj, label, memStr, wallStr, energyStr string
+				var cores float64
 				stClr := pal.green
-				if item.state == "WAIT" {
-					stClr = pal.yellow
+				if item.job != nil {
+					j := item.job
+					id, agent, proj, label = j.ID, j.Agent, j.Repo, j.Label
+					cores = j.CoresMax
+					if cores <= 0 {
+						cores = j.ResCores
+					}
+					if j.MemPeakBytes > 0 {
+						memStr = human(float64(j.MemPeakBytes))
+					} else if j.ResMemBytes > 0 {
+						memStr = human(float64(j.ResMemBytes))
+					} else {
+						memStr = "-"
+					}
+					wallStr = formatCompactDuration(int64(j.WallSec))
+					if j.EnergyTotalWh > 0 {
+						energyStr = fmt.Sprintf("%.2fWh", j.EnergyTotalWh)
+					} else {
+						energyStr = "-"
+					}
+					switch item.state {
+					case "OOM", "FAIL":
+						stClr = pal.red
+					default:
+						stClr = pal.dim
+					}
+				} else {
+					l := item.m
+					id, agent, proj, label = str(l["id"]), str(l["agent"]), str(l["project"]), str(l["label"])
+					cores = fv(l["cores"])
+					if u := fv(l["mem_used"]); u > 0 {
+						memStr = human(u)
+					} else {
+						memStr = human(fv(l["mem"]))
+					}
+					if item.state == "WAIT" {
+						stClr = pal.yellow
+						wallStr = "queued"
+					} else if gts := int64(fv(l["granted"])); gts > 0 && m.snap.now > gts {
+						wallStr = formatCompactDuration(m.snap.now - gts)
+					} else {
+						wallStr = "live"
+					}
+					energyStr = "-"
 				}
-				memUse := "-"
-				if u := fv(l["mem_used"]); u > 0 {
-					memUse = human(u)
-				}
-				line := fmt.Sprintf(" %s%-6s%s %-8s %-14s %5.1fc %7s %7s %-14s %s",
-					stClr, item.state, pal.reset, str(l["id"]),
-					truncateRunes(str(l["agent"]), 14), fv(l["cores"]),
-					human(fv(l["mem"])), memUse,
-					truncateRunes(str(l["project"]), 14),
-					truncateRunes(str(l["label"]), max(10, innerW-74)))
+				line := fmt.Sprintf(" %s%-5s%s %-8s %-14s %5.1fc %7s %7s %7s %-16s %s",
+					stClr, truncateRunes(item.state, 5), pal.reset, truncateRunes(id, 8),
+					truncateRunes(agent, 14), cores, memStr, wallStr, energyStr,
+					truncateRunes(firstNonEmpty(proj, "-"), 16),
+					truncateRunes(label, max(10, innerW-84)))
 				line = tuiSelectRow(line, i == m.cursor[tuiTabLeases], pal)
 				rows = append(rows, line)
 			}
 		}
 	}
-	out = append(out, tuiBox("Leases & Queue", fmt.Sprintf("%d held │ %d queued", len(leases), len(waiting)), rows, width, pal)...)
+	out = append(out, tuiBox("Active Leases & Recent Jobs", fmt.Sprintf("%d held · %d queued · %d recent (%s)", len(leases), len(waiting), len(recent), m.sinceLabel()), rows, width, pal)...)
 
 	if detailH > 0 && len(all) > 0 {
 		item := all[min(m.cursor[tuiTabLeases], len(all)-1)]
-		l := item.m
-		dLines := []string{
-			fmt.Sprintf(" %sID:%s %s (%s)  %sAgent:%s %s  %sProject:%s %s  %sPID:%s %.0f",
-				pal.bold, pal.reset, str(l["id"]), item.state,
-				pal.bold, pal.reset, str(l["agent"]),
-				pal.bold, pal.reset, firstNonEmpty(str(l["project"]), "-"),
-				pal.bold, pal.reset, fv(l["pid"])),
-			fmt.Sprintf(" %sLabel:%s %s", pal.bold, pal.reset, firstNonEmpty(str(l["label"]), "-")),
-			fmt.Sprintf(" Cores: %.1f  MemReq: %s  MemUse: %s  MemPeak: %s",
-				fv(l["cores"]), human(fv(l["mem"])), human(fv(l["mem_used"])), human(fv(l["mem_peak"]))),
+		if item.m != nil {
+			l := item.m
+			dLines := []string{
+				fmt.Sprintf(" %sID:%s %s (%s)  %sAgent:%s %s  %sProject:%s %s  %sPID:%s %.0f",
+					pal.bold, pal.reset, str(l["id"]), item.state,
+					pal.bold, pal.reset, str(l["agent"]),
+					pal.bold, pal.reset, firstNonEmpty(str(l["project"]), "-"),
+					pal.bold, pal.reset, fv(l["pid"])),
+				fmt.Sprintf(" %sLabel:%s %s", pal.bold, pal.reset, firstNonEmpty(str(l["label"]), "-")),
+				fmt.Sprintf(" Cores: %.1f  MemReq: %s  MemUse: %s  MemPeak: %s",
+					fv(l["cores"]), human(fv(l["mem"])), human(fv(l["mem_used"])), human(fv(l["mem_peak"]))),
+			}
+			if reason := str(l["why"]); reason != "" {
+				dLines = append(dLines, " "+pal.yellow+"Waiting: "+reason+pal.reset)
+			}
+			out = append(out, tuiBox("Lease Details", "Esc: close", dLines, width, pal)...)
 		}
-		if reason := str(l["why"]); reason != "" {
-			dLines = append(dLines, " "+pal.yellow+"Waiting: "+reason+pal.reset)
-		}
-		out = append(out, tuiBox("Lease Details", "Esc: close", dLines, width, pal)...)
 	}
 
 	if lockH > 0 && len(locks) > 0 {
@@ -2575,6 +2738,7 @@ func cmdTUI(a *Args) error {
 		m.snap.usageBy = m.usageBy()
 		m.snap.allAnalytics = tr.BuildProviderAnalytics(m.filterAgent(), 0, 0, now)
 		m.snap.provAnalytics = tuiBuildProviderAnalyticsMap(tr, m.snap.quotas, now)
+		m.snap.recentJobs = LoadRecentJobsForTUI(m.sinceSecs(), 50, m.bedsideDir, now)
 		m.snap.loadedUsage = true
 		needRequery := false
 		for _, ev := range tuiDecodeKeys(a.Keys) {
@@ -2588,6 +2752,14 @@ func cmdTUI(a *Args) error {
 			m.snap.usage, m.snap.linked, m.snap.bedsideDS, m.snap.bedsideRows, m.snap.bedsideErr = rep, linked, bds, brows, berr
 			m.snap.usageBy = m.usageBy()
 			m.snap.allAnalytics = tr.BuildProviderAnalytics(m.filterAgent(), 0, 0, now)
+			m.snap.recentJobs = LoadRecentJobsForTUI(m.sinceSecs(), 50, m.bedsideDir, now)
+		}
+		if m.jobViewOpen && m.jobViewNeedsFetch {
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			s := FetchJobTimeSeries(ctx, m.jobViewJob, w, fv(mapAt(m.snap.status, "capacity", "cores")), int64(fv(mapAt(m.snap.status, "capacity", "mem"))))
+			cancel()
+			m.jobViewSeries = &s
+			m.jobViewNeedsFetch = false
 		}
 		useColor := dumpANSI && !a.NoColor
 		fmt.Fprintln(stdout, m.renderFrame(w, h, useColor))
@@ -2634,16 +2806,21 @@ func cmdTUI(a *Args) error {
 	}()
 
 	type usageMsg struct {
-		rep       UsageReport
-		by        string
-		linked    LinkedUsageReport
-		bds       *BedsideDataset
-		brows     []BedsideCompareRow
-		berr      string
-		allAnal   ProviderAnalyticsSummary
-		provAnal  map[string]ProviderAnalyticsSummary
-		fleetSnap *FleetSnapshot
-		now       int64
+		rep        UsageReport
+		by         string
+		linked     LinkedUsageReport
+		bds        *BedsideDataset
+		brows      []BedsideCompareRow
+		berr       string
+		allAnal    ProviderAnalyticsSummary
+		provAnal   map[string]ProviderAnalyticsSummary
+		fleetSnap  *FleetSnapshot
+		recentJobs []TuiJobSummary
+		now        int64
+	}
+	type jobSeriesMsg struct {
+		jobID  string
+		series TuiJobSeries
 	}
 	type quotaMsg struct {
 		quotas  []AccountQuota
@@ -2664,6 +2841,7 @@ func cmdTUI(a *Args) error {
 	quotaCh := make(chan quotaMsg, 2)
 	statusCh := make(chan statusMsg, 2)
 	storageCh := make(chan storageMsg, 1)
+	jobSeriesCh := make(chan jobSeriesMsg, 2)
 
 	// Load fast local caches synchronously (0ms network) while marking status &
 	// usage as loading until their async workers complete — never showing fake
@@ -2687,6 +2865,7 @@ func cmdTUI(a *Args) error {
 			rep, linked, bds, brows, berr := tuiFetchUsageData(tr, since, by, fa, m.jobsDir, m.bedsideDir, m.prCoordDirs, wantBed, t)
 			allAnal := tr.BuildProviderAnalytics(fa, 0, 0, t)
 			provAnal := tuiBuildProviderAnalyticsMap(tr, curQuotas, t)
+			recJobs := LoadRecentJobsForTUI(since, 50, m.bedsideDir, t)
 			var fSnap *FleetSnapshot
 			if useFleet && m.fleetCache != nil {
 				ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
@@ -2708,7 +2887,7 @@ func cmdTUI(a *Args) error {
 			}
 			usageCh <- usageMsg{
 				rep: rep, by: by, linked: linked, bds: bds, brows: brows, berr: berr,
-				allAnal: allAnal, provAnal: provAnal, fleetSnap: fSnap, now: t,
+				allAnal: allAnal, provAnal: provAnal, fleetSnap: fSnap, recentJobs: recJobs, now: t,
 			}
 		}()
 	}
@@ -2738,6 +2917,22 @@ func cmdTUI(a *Args) error {
 	startStorageScan := func() {
 		go func() {
 			storageCh <- storageMsg{rep: ScanAgentStorage("", 50000)}
+		}()
+	}
+	startJobSeriesFetch := func() {
+		if !m.jobViewOpen || !m.jobViewNeedsFetch {
+			return
+		}
+		m.jobViewNeedsFetch = false
+		job := m.jobViewJob
+		w, _ := tuiTermSize(os.Stdout)
+		hostCores := fv(mapAt(m.snap.status, "capacity", "cores"))
+		hostMem := int64(fv(mapAt(m.snap.status, "capacity", "mem")))
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			s := FetchJobTimeSeries(ctx, job, w, hostCores, hostMem)
+			cancel()
+			jobSeriesCh <- jobSeriesMsg{jobID: job.ID, series: s}
 		}()
 	}
 
@@ -2797,7 +2992,19 @@ func cmdTUI(a *Args) error {
 			if forceQ {
 				startQuotaRefresh(true)
 			}
+			if m.jobViewOpen && m.jobViewNeedsFetch {
+				startJobSeriesFetch()
+			}
 			draw()
+		case msg := <-jobSeriesCh:
+			if m.jobViewOpen && m.jobViewJob.ID == msg.jobID {
+				cp := msg.series
+				m.jobViewSeries = &cp
+				if m.notice == "reloading job telemetry..." {
+					m.notice = ""
+				}
+				draw()
+			}
 		case msg := <-usageCh:
 			m.refreshingUsage = false
 			m.snap.loadedUsage = true
@@ -2810,6 +3017,7 @@ func cmdTUI(a *Args) error {
 			m.snap.allAnalytics = msg.allAnal
 			m.snap.provAnalytics = msg.provAnal
 			m.snap.fleet = msg.fleetSnap
+			m.snap.recentJobs = msg.recentJobs
 			if msg.fleetSnap != nil && len(msg.fleetSnap.Quotas) > 0 {
 				m.snap.quotas = msg.fleetSnap.Quotas
 				m.snap.loadedQuotas = true

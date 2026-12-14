@@ -198,19 +198,23 @@ func TestTuiKeyNavigationAndToggles(t *testing.T) {
 	if !m.detailOpen[tuiTabQuotas] {
 		t.Fatal("Enter should toggle quota detail drawer")
 	}
-	if frame := m.renderFrame(120, 30, true); !strings.Contains(frame, "Quota Details") || !strings.Contains(frame, "▸") || !strings.Contains(frame, "\x1b[32m") {
-		t.Fatalf("quota detail / colored triangle selection missing:\n%s", frame)
+	if frame := m.renderFrame(120, 30, true); !strings.Contains(frame, "Quota Details") || !strings.Contains(frame, "▸") || !strings.Contains(frame, "\x1b[38;2;") {
+		t.Fatalf("quota detail / truecolor triangle selection missing:\n%s", frame)
 	}
 
-	// Leases tab + Enter expands Lease Details.
+	// Jobs/Leases tab + Enter opens full-screen Job Graph View (Esc closes it).
 	m.handleKey(tuiKeyEvent{kind: keyChar, ch: '5'})
 	assertEq(t, m.tab, tuiTabLeases)
 	m.handleKey(tuiKeyEvent{kind: keyEnter})
-	if !m.detailOpen[tuiTabLeases] {
-		t.Fatal("Enter should toggle lease detail drawer")
+	if !m.jobViewOpen {
+		t.Fatal("Enter on active lease should open full-screen job graph view")
 	}
-	if frame := m.renderFrame(120, 30, false); !strings.Contains(frame, "Lease Details") || !strings.Contains(frame, "L101") {
-		t.Fatalf("lease detail missing:\n%s", frame)
+	if frame := m.renderFrame(120, 30, false); !strings.Contains(frame, "L101") || !strings.Contains(frame, "Esc back") {
+		t.Fatalf("full-screen job view missing:\n%s", frame)
+	}
+	m.handleKey(tuiKeyEvent{kind: keyEsc})
+	if m.jobViewOpen {
+		t.Fatal("Esc should close full-screen job graph view")
 	}
 
 	// Help overlay + Esc closes it.
@@ -414,5 +418,46 @@ func TestTuiOrgCreditsAndSessionsNoUnneededTruncation(t *testing.T) {
 	sFrame := m.renderFrame(155, 34, false)
 	if !strings.Contains(sFrame, "four-breasts-n-animation") {
 		t.Fatalf("expected untruncated repo name on 155-col Sessions tab:\n%s", sFrame)
+	}
+}
+
+func TestTuiFooterShowsFleetAndDropsBedsideParityAndJobViewOpens(t *testing.T) {
+	now := time.Now().Unix()
+	m := sampleTuiModel(now)
+	m.fleetPeers = []string{"local", "lin-big-omarchy"}
+	m.fleetEnabled = true
+	m.tab = tuiTabUsage
+	uFrame := m.renderFrame(140, 28, false)
+	if strings.Contains(uFrame, "b bedside") {
+		t.Fatalf("Usage footer should not advertise 'b bedside':\n%s", uFrame)
+	}
+	if !strings.Contains(uFrame, "f:fleet[on]") || !strings.Contains(uFrame, "c:chart") {
+		t.Fatalf("Usage footer should show f:fleet[on] and c:chart:\n%s", uFrame)
+	}
+
+	// Tab 5 (Jobs) lists completed jobs and Enter opens full-screen Job Graph View.
+	m.snap.recentJobs = []TuiJobSummary{
+		{
+			ID: "L51564", Unit: "agent-coord-L51564.scope", Label: "gate test",
+			Agent: "acc-1212-p", Repo: "primed-studio", State: "DONE",
+			StartTS: now - 374, EndTS: now, WallSec: 374,
+			ResCores: 4.0, ResMemBytes: 9 * GiB,
+			CoresAvg: 2.8, CoresP95: 4.0, CoresMax: 4.02,
+			MemAvgBytes: 2800 * MiB, MemPeakBytes: 4300 * MiB,
+			EnergyCPUWh: 3.32, EnergyTotalWh: 3.32, CostUSD: 0.0018, Currency: "USD",
+		},
+	}
+	m.tab = tuiTabLeases
+	m.handleKey(tuiKeyEvent{kind: keyEnter})
+	if !m.jobViewOpen {
+		t.Fatal("Enter on active lease / job should open full-screen job graph view")
+	}
+	jFrame := m.renderFrame(130, 32, true)
+	if !strings.Contains(stripANSI(jFrame), "L101") || !strings.Contains(stripANSI(jFrame), "Esc back") {
+		t.Fatalf("unexpected full-screen job view:\n%s", stripANSI(jFrame))
+	}
+	m.handleKey(tuiKeyEvent{kind: keyEsc})
+	if m.jobViewOpen {
+		t.Fatal("Esc should close full-screen job graph view")
 	}
 }

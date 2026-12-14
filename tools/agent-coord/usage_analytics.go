@@ -540,6 +540,35 @@ func RenderDailyBarChart(points []DailyPoint, byCost bool, width, height int, pa
 	midRow := plotH / 2
 	lines := make([]string, 0, height)
 
+	if pal.color {
+		// Bedside-style truecolor 2x4 Braille vertical-gradient trend chart!
+		rawVals := make([]float64, len(points))
+		for i, p := range points {
+			rawVals[i] = dailyMetricValue(p, byCost)
+		}
+		brailleRows := RenderBrailleGraph(rawVals, rawMax, plotW, plotH, tuiGradTrend, true)
+		bdr := pal.border
+		if bdr == "" {
+			bdr = pal.dim
+		}
+		for i := 0; i < plotH; i++ {
+			r := plotH - 1 - i
+			lbl := ""
+			switch {
+			case r == plotH-1 && rawMax > 0:
+				lbl = peakLbl
+			case r == 0:
+				lbl = zeroLbl
+			case plotH >= 3 && r == midRow && midLbl != "":
+				lbl = midLbl
+			}
+			line := fmt.Sprintf("%s%*s │%s %s", bdr, yLabelW, lbl, pal.reset, brailleRows[i])
+			lines = append(lines, tuiFit(line, width))
+		}
+		lines = append(lines, tuiFit(buildDateAxisLine(points, prefixW, plotW, pal), width))
+		return lines
+	}
+
 	for r := plotH - 1; r >= 0; r-- {
 		lbl := ""
 		switch {

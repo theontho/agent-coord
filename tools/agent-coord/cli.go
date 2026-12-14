@@ -854,7 +854,7 @@ func optionsFor(action string) ([]option, []string) {
 			flagOpt("--json", func(a *Args) *bool { return &a.JSON }))
 	case "tui", "top":
 		opts = append(opts,
-			choiceOpt("--tab", []string{"overview", "usage", "sessions", "quotas", "leases"}, func(a *Args) *string { return &a.Tab }),
+			choiceOpt("--tab", []string{"overview", "usage", "sessions", "quotas", "leases", "jobs"}, func(a *Args) *string { return &a.Tab }),
 			ptrOpt("--since", parseDuration, func(a *Args) **float64 { return &a.Since }),
 			choiceOpt("--by", []string{"agent", "model", "repo", "day", "pr"}, func(a *Args) *string { return &a.UsageBy }),
 			strOpt("--agent", func(a *Args) *string { return &a.FilterAgent }),
