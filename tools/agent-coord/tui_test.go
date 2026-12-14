@@ -382,3 +382,37 @@ func TestTuiLoadingStatesNeverShowFakeEmpty(t *testing.T) {
 		}
 	}
 }
+
+func TestTuiOrgCreditsAndSessionsNoUnneededTruncation(t *testing.T) {
+	now := time.Now().Unix()
+	m := sampleTuiModel(now)
+	m.snap.orgCredits = &OrgCreditReport{
+		FetchedAt:    now,
+		TotalUsedUSD: 8485.20,
+		Accounts: []OrgCreditAccount{
+			{
+				Name: "copilot", Provider: "copilot", Org: "github, microsoft, MicrosoftCopilot",
+				Status: "ok", Source: "live", CreditsUnit: "AIC", CreditsUsed: 848520, UsedUSD: 8485.20,
+				CreditExpiresAt: now + 86400*18, Note: "overage enabled",
+			},
+			{
+				Name: "claude", Provider: "claude", Org: "claude@hmmfn.com's Organization",
+				Status: "ok", Source: "live", Note: "extra usage off",
+			},
+		},
+	}
+	m.tab = tuiTabQuotas
+	qFrame := m.renderFrame(155, 34, false)
+	for _, want := range []string{"848,520 AIC ($8485.20)", "claude@hmmfn.com's Organization", "github, microsoft, MicrosoftCopilot"} {
+		if !strings.Contains(qFrame, want) {
+			t.Fatalf("expected untruncated %q on 155-col Quotas tab:\n%s", want, qFrame)
+		}
+	}
+
+	m.snap.linked.Sessions[0].Repo = "four-breasts-n-animation"
+	m.tab = tuiTabSessions
+	sFrame := m.renderFrame(155, 34, false)
+	if !strings.Contains(sFrame, "four-breasts-n-animation") {
+		t.Fatalf("expected untruncated repo name on 155-col Sessions tab:\n%s", sFrame)
+	}
+}

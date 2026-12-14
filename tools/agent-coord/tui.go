@@ -1254,13 +1254,16 @@ func (m *tuiModel) buildCompactQuotaLines(innerW, maxRows int, pal tuiPalette) [
 			continue
 		}
 		if len(q.Windows) == 0 {
-			info := firstNonEmpty(q.Plan, q.Source)
+			info := q.Plan
 			if q.Note != "" && !compact {
-				if info != "" && info != q.Note {
+				if info != "" {
 					info += " — " + q.Note
 				} else {
 					info = q.Note
 				}
+			}
+			if info == "" {
+				info = q.Source
 			}
 			rows = append(rows, fmt.Sprintf(" %-*s %s%s%s", nameW, truncateRunes(label, nameW), pal.dim, truncateRunes(info, max(8, innerW-nameW-3)), pal.reset))
 			continue
@@ -1493,20 +1496,28 @@ func (m *tuiModel) renderUsage(width, height int, pal tuiPalette) []string {
 				body = append(body, fmt.Sprintf(" %s%-*s %8s %9s%s", pal.bold, keyW, "TOTAL", humanTokens(t.Total), humanCost(t.Cost, t.Unpriced), pal.reset))
 			}
 		} else {
-			barW := 0
-			if innerW >= 100 {
-				barW = min(18, innerW-88)
+			keyNeed := 18
+			for i := start; i < end; i++ {
+				if l := utf8.RuneCountInString(rep.Rows[i].Key); l > keyNeed {
+					keyNeed = l
+				}
 			}
-			hdr := fmt.Sprintf(" %-26s %8s %8s %9s %9s %9s %7s %9s",
-				strings.ToUpper(by), "INPUT", "OUTPUT", "CACHE_R", "CACHE_W", "TOTAL", "TURNS", "EST_COST")
+			// Fixed numeric cols: 1 + 8 + 1 + 8 + 1 + 9 + 1 + 9 + 1 + 9 + 1 + 7 + 1 + 9 = 66
+			keyW := min(max(26, keyNeed), max(22, innerW-70))
+			barW := 0
+			if rem := innerW - keyW - 69; rem >= 8 {
+				barW = min(24, rem)
+			}
+			hdr := fmt.Sprintf(" %-*s %8s %8s %9s %9s %9s %7s %9s",
+				keyW, strings.ToUpper(by), "INPUT", "OUTPUT", "CACHE_R", "CACHE_W", "TOTAL", "TURNS", "EST_COST")
 			if barW > 0 {
 				hdr += "  SHARE"
 			}
 			body = append(body, pal.bold+hdr+pal.reset)
 			for i := start; i < end; i++ {
 				r := rep.Rows[i]
-				line := fmt.Sprintf(" %-26s %8s %8s %9s %9s %9s %7d %9s",
-					truncateRunes(r.Key, 26),
+				line := fmt.Sprintf(" %-*s %8s %8s %9s %9s %9s %7d %9s",
+					keyW, truncateRunes(r.Key, keyW),
 					humanTokens(r.Input), humanTokens(r.Output),
 					humanTokens(r.CacheRead), humanTokens(r.CacheWrite),
 					humanTokens(r.Total), r.Turns, humanCost(r.Cost, r.Unpriced))
@@ -1517,8 +1528,8 @@ func (m *tuiModel) renderUsage(width, height int, pal tuiPalette) []string {
 				body = append(body, line)
 			}
 			t := rep.Totals
-			body = append(body, fmt.Sprintf(" %s%-26s %8s %8s %9s %9s %9s %7d %9s%s",
-				pal.bold, "TOTAL",
+			body = append(body, fmt.Sprintf(" %s%-*s %8s %8s %9s %9s %9s %7d %9s%s",
+				pal.bold, keyW, "TOTAL",
 				humanTokens(t.Input), humanTokens(t.Output),
 				humanTokens(t.CacheRead), humanTokens(t.CacheWrite),
 				humanTokens(t.Total), t.Turns, humanCost(t.Cost, t.Unpriced), pal.reset))
@@ -1528,6 +1539,7 @@ func (m *tuiModel) renderUsage(width, height int, pal tuiPalette) []string {
 	out := tuiBox(title, right, body, width, pal)
 
 	if showTrend && height-len(out) >= 7 {
+		chartH := min(5, max(3, height-len(out)-2))
 		byCost := m.chartByCost && m.snap.allAnalytics.Window30dHasCost
 		mode := "cost"
 		if !byCost {
@@ -1545,7 +1557,7 @@ func (m *tuiModel) renderUsage(width, height int, pal tuiPalette) []string {
 		if m.snap.storage != nil && m.snap.storage.HumanBytes != "" {
 			chartRight += " │ disk " + m.snap.storage.HumanBytes
 		}
-		chartLines := RenderDailyBarChart(m.snap.allAnalytics.Daily, byCost, max(24, innerW), 5, pal)
+		chartLines := RenderDailyBarChart(m.snap.allAnalytics.Daily, byCost, max(24, innerW), chartH, pal)
 		out = append(out, tuiBox("30-Day Daily Trend", chartRight, chartLines, width, pal)...)
 	}
 
@@ -1720,16 +1732,41 @@ func (m *tuiModel) renderSessions(width, height int, pal tuiPalette) []string {
 				body = append(body, line)
 			}
 		} else {
-			body = append(body, fmt.Sprintf(" %s%-8s %-18s %-20s %4s %9s %9s %5s %7s  %s%s",
-				pal.bold, "AGENT", "REPO", "MODEL", "SUBS", "TOTAL", "EST_COST", "JOBS", "CORE_H", "PRS / SESSION", pal.reset))
+			kindW, repoNeed, modelNeed := 8, 18, 20
+			for i := start; i < end; i++ {
+				s := sessions[i]
+				if l := utf8.RuneCountInString(s.Kind); l > kindW {
+					kindW = l
+				}
+				if l := utf8.RuneCountInString(s.Repo); l > repoNeed {
+					repoNeed = l
+				}
+				if l := utf8.RuneCountInString(s.Model); l > modelNeed {
+					modelNeed = l
+				}
+			}
+			kindW = min(kindW, 14)
+			// Fixed numeric cols: lead(1)+kind+1+repo+1+model+1+subs(4)+1+tot(9)+1+cost(9)+1+jobs(6)+1+core(7)+2+extra
+			fixed := 1 + kindW + 1 + 1 + 1 + 4 + 1 + 9 + 1 + 9 + 1 + 6 + 1 + 7 + 2
+			avail := max(44, innerW-fixed)
+			repoW := min(max(18, repoNeed), min(34, max(18, avail/3)))
+			modelW := min(max(20, modelNeed), min(28, max(18, (avail-repoW)/2)))
+			extraW := max(12, avail-repoW-modelW)
+
+			body = append(body, fmt.Sprintf(" %s%-*s %-*s %-*s %4s %9s %9s %6s %7s  %s%s",
+				pal.bold, kindW, "AGENT", repoW, "REPO", modelW, "MODEL", "SUBS", "TOTAL", "EST_COST", "JOBS", "CORE_H", "PRS / SESSION", pal.reset))
 			for i := start; i < end; i++ {
 				s := sessions[i]
 				extra := s.Session
-				if len(extra) > 12 {
+				if extraW < 36 && len(extra) > 12 {
 					extra = extra[:12]
 				}
 				if len(s.LinkedPRs) > 0 {
-					extra = strings.Join(s.LinkedPRs, ",") + " (" + extra + ")"
+					shortID := s.Session
+					if len(shortID) > 12 {
+						shortID = shortID[:12]
+					}
+					extra = strings.Join(s.LinkedPRs, ",") + " (" + shortID + ")"
 				}
 				jobsStr := "-"
 				coreStr := "-"
@@ -1740,10 +1777,11 @@ func (m *tuiModel) renderSessions(width, height int, pal tuiPalette) []string {
 						jobsStr += fmt.Sprintf("(%do)", s.CoordOOMs)
 					}
 				}
-				line := fmt.Sprintf(" %-8s %-18s %-20s %4d %9s %9s %5s %7s  %s",
-					s.Kind, truncateRunes(s.Repo, 18), truncateRunes(s.Model, 20),
+				line := fmt.Sprintf(" %-*s %-*s %-*s %4d %9s %9s %6s %7s  %s",
+					kindW, truncateRunes(s.Kind, kindW), repoW, truncateRunes(s.Repo, repoW),
+					modelW, truncateRunes(s.Model, modelW),
 					s.SubagentCount, humanTokens(s.TotalUsage.Total()), humanCost(s.TotalUsage.Cost, false),
-					jobsStr, coreStr, truncateRunes(extra, max(12, innerW-88)))
+					jobsStr, coreStr, truncateRunes(extra, extraW))
 				line = tuiSelectRow(line, i == m.cursor[tuiTabSessions], pal)
 				body = append(body, line)
 			}
@@ -1856,8 +1894,14 @@ func (m *tuiModel) renderQuotas(width, height int, pal tuiPalette) []string {
 		detailH = min(13, height/2)
 	}
 	creditsH := 0
-	if m.snap.orgCredits != nil && len(m.snap.orgCredits.Accounts) > 0 && height-detailH >= 16 {
-		creditsH = min(7, len(m.snap.orgCredits.Accounts)+3)
+	if !m.detailOpen[tuiTabQuotas] && m.snap.orgCredits != nil && len(m.snap.orgCredits.Accounts) > 0 {
+		need := len(m.snap.orgCredits.Accounts) + 3 // border(2) + header(1) + rows
+		if compact {
+			need = len(m.snap.orgCredits.Accounts) + 2
+		}
+		if height-need >= 8 {
+			creditsH = min(need, max(5, height/3))
+		}
 	}
 	listH := height - detailH - creditsH
 
@@ -2147,7 +2191,7 @@ func (m *tuiModel) renderQuotas(width, height int, pal tuiPalette) []string {
 	}
 	if creditsH > 0 && m.snap.orgCredits != nil && height-len(out) >= 4 {
 		cLines := BuildOrgCreditsTUILines(*m.snap.orgCredits, innerW, pal, m.snap.now)
-		maxC := max(1, creditsH-2)
+		maxC := max(1, height-len(out)-2)
 		if len(cLines) > maxC {
 			cLines = cLines[:maxC]
 		}

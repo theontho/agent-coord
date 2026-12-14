@@ -28,6 +28,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -2387,9 +2388,67 @@ func BuildOrgCreditsTUILines(rep OrgCreditReport, innerW int, pal tuiPalette, no
 	}
 	compact := innerW < 78
 	var rows []string
-	if !compact {
-		rows = append(rows, fmt.Sprintf(" %s%-12s %-8s %-14s %15s %14s %-12s %s%s",
-			pal.bold, "ACCOUNT", "PROV", "ORG/PLAN", "USED", "REMAINING", "EXPIRES", "SOURCE", pal.reset))
+	if compact {
+		for _, a := range rep.Accounts {
+			stColor := pal.dim
+			switch a.Status {
+			case "ok":
+				stColor = pal.green
+			case "info":
+				stColor = pal.cyan
+			case "error":
+				stColor = pal.red
+			}
+			rows = append(rows, fmt.Sprintf(" %s%-8s%s %s",
+				stColor, truncateRunes(a.Name, 8), pal.reset,
+				truncateRunes(FormatOrgCreditSummaryLine(a, now), max(10, innerW-11))))
+		}
+		return rows
+	}
+
+	// Measure actual column widths so wide terminals never truncate AIC totals
+	// (e.g. "848,520 AIC ($8485.20)") or org names when space is available.
+	acctW, provW, orgNeed, usedNeed, remNeed, srcW := 7, 4, 8, 4, 9, 6
+	expW := 10
+	for _, a := range rep.Accounts {
+		if l := utf8.RuneCountInString(a.Name); l > acctW {
+			acctW = l
+		}
+		if l := utf8.RuneCountInString(a.Provider); l > provW {
+			provW = l
+		}
+		orgPlan := firstNonEmpty(a.Org, a.Plan)
+		if l := utf8.RuneCountInString(orgPlan); l > orgNeed {
+			orgNeed = l
+		}
+		if l := utf8.RuneCountInString(formatOrgUsedCell(a)); l > usedNeed {
+			usedNeed = l
+		}
+		if l := utf8.RuneCountInString(formatOrgRemCell(a)); l > remNeed {
+			remNeed = l
+		}
+		if l := utf8.RuneCountInString(a.Source); l > srcW {
+			srcW = l
+		}
+	}
+	acctW = min(acctW, 14)
+	provW = min(provW, 10)
+	srcW = min(srcW, 14)
+	usedW := min(max(12, usedNeed), 28)
+	remW := min(max(9, remNeed), 20)
+	fixed := 1 + acctW + 1 + provW + 1 + 1 + usedW + 1 + remW + 1 + expW + 1 + srcW
+	orgW := min(max(14, orgNeed), max(14, innerW-fixed))
+	noteW := innerW - (fixed + orgW + 2)
+	showNote := noteW >= 18
+
+	if showNote {
+		rows = append(rows, fmt.Sprintf(" %s%-*s %-*s %-*s %*s %*s %-*s %-*s  %s%s",
+			pal.bold, acctW, "ACCOUNT", provW, "PROV", orgW, "ORG/PLAN",
+			usedW, "USED", remW, "REMAINING", expW, "EXPIRES", srcW, "SOURCE", "NOTE", pal.reset))
+	} else {
+		rows = append(rows, fmt.Sprintf(" %s%-*s %-*s %-*s %*s %*s %-*s %s%s",
+			pal.bold, acctW, "ACCOUNT", provW, "PROV", orgW, "ORG/PLAN",
+			usedW, "USED", remW, "REMAINING", expW, "EXPIRES", "SOURCE", pal.reset))
 	}
 	for _, a := range rep.Accounts {
 		stColor := pal.dim
@@ -2400,12 +2459,6 @@ func BuildOrgCreditsTUILines(rep OrgCreditReport, innerW int, pal tuiPalette, no
 			stColor = pal.cyan
 		case "error":
 			stColor = pal.red
-		}
-		if compact {
-			rows = append(rows, fmt.Sprintf(" %s%-8s%s %s",
-				stColor, truncateRunes(a.Name, 8), pal.reset,
-				truncateRunes(FormatOrgCreditSummaryLine(a, now), max(10, innerW-11))))
-			continue
 		}
 		orgPlan := firstNonEmpty(a.Org, a.Plan)
 		if orgPlan == "" {
@@ -2419,15 +2472,32 @@ func BuildOrgCreditsTUILines(rep OrgCreditReport, innerW int, pal tuiPalette, no
 		if expTS > 0 {
 			expStr = time.Unix(expTS, 0).UTC().Format("2006-01-02")
 		}
-		rows = append(rows, fmt.Sprintf(" %s%-12s%s %-8s %-14s %15s %14s %-12s %s%s%s",
-			stColor, truncateRunes(a.Name, 12), pal.reset,
-			truncateRunes(a.Provider, 8),
-			truncateRunes(orgPlan, 14),
-			truncateRunes(formatOrgUsedCell(a), 15),
-			truncateRunes(formatOrgRemCell(a), 14),
-			expStr,
-			pal.dim, truncateRunes(a.Source, 12), pal.reset,
-		))
+		if showNote {
+			note := a.Error
+			if note == "" {
+				note = a.Note
+			}
+			rows = append(rows, fmt.Sprintf(" %s%-*s%s %-*s %-*s %*s %*s %-*s %s%-*s%s  %s%s%s",
+				stColor, acctW, truncateRunes(a.Name, acctW), pal.reset,
+				provW, truncateRunes(a.Provider, provW),
+				orgW, truncateRunes(orgPlan, orgW),
+				usedW, truncateRunes(formatOrgUsedCell(a), usedW),
+				remW, truncateRunes(formatOrgRemCell(a), remW),
+				expW, expStr,
+				pal.dim, srcW, truncateRunes(a.Source, srcW), pal.reset,
+				pal.dim, truncateRunes(note, noteW), pal.reset,
+			))
+		} else {
+			rows = append(rows, fmt.Sprintf(" %s%-*s%s %-*s %-*s %*s %*s %-*s %s%s%s",
+				stColor, acctW, truncateRunes(a.Name, acctW), pal.reset,
+				provW, truncateRunes(a.Provider, provW),
+				orgW, truncateRunes(orgPlan, orgW),
+				usedW, truncateRunes(formatOrgUsedCell(a), usedW),
+				remW, truncateRunes(formatOrgRemCell(a), remW),
+				expW, expStr,
+				pal.dim, truncateRunes(a.Source, srcW), pal.reset,
+			))
+		}
 	}
 	return rows
 }

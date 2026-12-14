@@ -832,6 +832,19 @@ func fleetProviderOrder(provider string) int {
 	return len(DefaultQuotaProviders)
 }
 
+// shortFleetHost normalizes SSH specs like "mac@lin-omarchy.taile584c3.ts.net"
+// to a crisp display label ("lin-omarchy") without mutating connection targets.
+func shortFleetHost(host string) string {
+	h := strings.TrimSpace(host)
+	if idx := strings.LastIndex(h, "@"); idx >= 0 && idx+1 < len(h) {
+		h = h[idx+1:]
+	}
+	if idx := strings.IndexByte(h, '.'); idx > 0 {
+		h = h[:idx]
+	}
+	return h
+}
+
 // MergeFleetQuotas deduplicates account quotas across hosts by (Provider, Account),
 // preferring non-error entries with quota windows and the freshest FetchedAt.
 // Remote winners have their Source annotated with "@<host>".
@@ -880,10 +893,11 @@ func MergeFleetQuotas(byHost []fleetHostQuotas) []AccountQuota {
 	for _, w := range best {
 		q := w.quota
 		if !w.local && w.host != "" {
+			short := shortFleetHost(w.host)
 			if q.Source == "" {
-				q.Source = "@" + w.host
+				q.Source = "@" + short
 			} else if !strings.Contains(q.Source, "@") {
-				q.Source = q.Source + "@" + w.host
+				q.Source = q.Source + "@" + short
 			}
 		}
 		out = append(out, q)
@@ -1121,10 +1135,11 @@ func FormatFleetHostStrip(snap FleetSnapshot, maxW int) string {
 	}
 	segs := make([]string, len(snap.Hosts))
 	for i, h := range snap.Hosts {
+		lbl := shortFleetHost(h.Host)
 		if h.Online {
-			segs[i] = fmt.Sprintf("%s — %d", h.Host, h.ActiveSessions)
+			segs[i] = fmt.Sprintf("%s — %d", lbl, h.ActiveSessions)
 		} else {
-			segs[i] = fmt.Sprintf("%s — off", h.Host)
+			segs[i] = fmt.Sprintf("%s — off", lbl)
 		}
 	}
 	const sep = " │ "
@@ -1179,7 +1194,7 @@ func FormatFleetUsageTable(snap FleetSnapshot) string {
 		fmt.Fprintf(&sb, "%-24s %-7s %4s %9s %7s %9s %9s %13s %7s\n",
 			"HOST", "STATUS", "SESS", "TOTAL", "TURNS", "EST_COST", "CORES", "MEM", "LATENCY")
 		for _, h := range snap.Hosts {
-			name := h.Host
+			name := shortFleetHost(h.Host)
 			if h.Local {
 				name += " *"
 			}
@@ -1195,7 +1210,7 @@ func FormatFleetUsageTable(snap FleetSnapshot) string {
 			}
 			coresStr := "-"
 			if h.CapacityCores > 0 {
-				coresStr = fmt.Sprintf("%.1f/%.0fc", h.FreeCores, h.CapacityCores)
+				coresStr = fmt.Sprintf("%.1f/%.0fc", max(0.0, h.FreeCores), h.CapacityCores)
 			}
 			memStr := "-"
 			if h.CapacityMem > 0 {

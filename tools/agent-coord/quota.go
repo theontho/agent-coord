@@ -1553,7 +1553,7 @@ func fetchClaudeQuota(name string, cfg *QuotaAccountConfig, now int64) AccountQu
 				return q
 			}
 		} else if q.Error == "" {
-			q.Note = fmt.Sprintf("live OAuth usage query failed (%v); configure Claude statusLine with 'agent-coord quota --ingest-claude' for zero-API live limits", apiErr)
+			q.Note = fmt.Sprintf("OAuth failed (%v); run claude or --ingest-claude", apiErr)
 		}
 	} else if q.Error == "" {
 		q.Note = "account verified via claude auth status; add 'agent-coord quota --ingest-claude' as a Claude statusLine hook (or set CLAUDE_CODE_OAUTH_TOKEN) for live 5h/7d percentages"
