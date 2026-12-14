@@ -309,6 +309,9 @@ func tuiRedactSnapshot(snap tuiSnapshot, level int, usageBy string) (tuiSnapshot
 	r := newTuiPrivacyRedactor(level)
 	out := snap
 	out.host = r.host(snap.host)
+	out.statusErr = r.scrubText(snap.statusErr)
+	out.bedsideErr = r.scrubText(snap.bedsideErr)
+	out.quotaErr = r.scrubText(snap.quotaErr)
 
 	// 1. Coordinator status (leases, queue, locks).
 	if snap.status != nil {
@@ -423,6 +426,9 @@ func tuiRedactSnapshot(snap tuiSnapshot, level int, usageBy string) (tuiSnapshot
 		for i, s := range snap.linked.Sessions {
 			s.Session = r.alias("sess", s.Session)
 			s.Repo = r.repo(s.Repo)
+			if s.Cwd != "" {
+				s.Cwd = "~/" + r.alias("path", s.Cwd)
+			}
 			if s.Branch != "" {
 				s.Branch = r.alias("branch", s.Branch)
 			}
@@ -463,8 +469,16 @@ func tuiRedactSnapshot(snap tuiSnapshot, level int, usageBy string) (tuiSnapshot
 		prs := make([]LinkedPR, len(snap.linked.PRs))
 		for i, p := range snap.linked.PRs {
 			p.Key = r.prKey(p.Key)
+			p.Project = r.repo(p.Project)
 			if p.Title != "" {
 				p.Title = "(redacted)"
+			}
+			if len(p.Agents) > 0 {
+				agents := make([]string, len(p.Agents))
+				for j, a := range p.Agents {
+					agents[j] = r.agentName(a)
+				}
+				p.Agents = agents
 			}
 			prs[i] = p
 		}
@@ -507,21 +521,36 @@ func tuiRedactSnapshot(snap tuiSnapshot, level int, usageBy string) (tuiSnapshot
 		out.orgCredits = &cp
 	}
 
-	// 6. Provider analytics (top projects).
+	// 6. Provider analytics (top projects — both aggregate allAnalytics and per-provider).
+	out.allAnalytics = redactProviderAnalytics(snap.allAnalytics, r)
 	if len(snap.provAnalytics) > 0 {
 		pm := make(map[string]ProviderAnalyticsSummary, len(snap.provAnalytics))
 		for k, pa := range snap.provAnalytics {
-			if len(pa.TopProjects) > 0 {
-				projs := make([]ProjectUsageRow, len(pa.TopProjects))
-				for i, p := range pa.TopProjects {
-					p.Repo = r.repo(p.Repo)
-					projs[i] = p
-				}
-				pa.TopProjects = projs
-			}
-			pm[k] = pa
+			pm[k] = redactProviderAnalytics(pa, r)
 		}
 		out.provAnalytics = pm
+	}
+
+	// 6b. Storage paths.
+	if snap.storage != nil {
+		scp := *snap.storage
+		if len(scp.Entries) > 0 {
+			entries := make([]AgentStorageEntry, len(scp.Entries))
+			for i, e := range scp.Entries {
+				if len(e.Paths) > 0 {
+					paths := make([]string, len(e.Paths))
+					for j, p := range e.Paths {
+						if strings.TrimSpace(p) != "" {
+							paths[j] = "~/" + r.alias("path", p)
+						}
+					}
+					e.Paths = paths
+				}
+				entries[i] = e
+			}
+			scp.Entries = entries
+		}
+		out.storage = &scp
 	}
 
 	// 7. Fleet strip.
@@ -551,30 +580,46 @@ func tuiRedactSnapshot(snap tuiSnapshot, level int, usageBy string) (tuiSnapshot
 	return out, r
 }
 
+func redactProviderAnalytics(pa ProviderAnalyticsSummary, r *tuiPrivacyRedactor) ProviderAnalyticsSummary {
+	if len(pa.TopProjects) > 0 {
+		projs := make([]ProjectUsageRow, len(pa.TopProjects))
+		for i, p := range pa.TopProjects {
+			p.Repo = r.repo(p.Repo)
+			projs[i] = p
+		}
+		pa.TopProjects = projs
+	}
+	return pa
+}
+
 // tuiMaskMoneyLine masks dollar amounts ($123.45 -> $***) and AI credits
 // (848,520 AIC -> *** AIC) in rendered text at privacy level 2 while preserving
 // exact visible width so box borders and table columns never shift.
 func tuiMaskMoneyLine(line string) string {
-	line = reDollarAmt.ReplaceAllStringFunc(line, func(m string) string {
-		n := len(m)
-		switch {
-		case n <= 2:
-			return "$*"[:n]
-		case n == 3:
-			return "$**"
-		case n == 4:
-			return "$***"
-		default:
-			return strings.Repeat(" ", n-4) + "$***"
-		}
-	})
-	line = reAICAmt.ReplaceAllStringFunc(line, func(m string) string {
-		n := len(m)
-		if n <= 7 {
-			stars := max(1, n-4)
-			return strings.Repeat("*", stars) + " AIC"
-		}
-		return strings.Repeat(" ", n-7) + "*** AIC"
-	})
+	if strings.IndexByte(line, '$') >= 0 {
+		line = reDollarAmt.ReplaceAllStringFunc(line, func(m string) string {
+			n := len(m)
+			switch {
+			case n <= 2:
+				return "$*"[:n]
+			case n == 3:
+				return "$**"
+			case n == 4:
+				return "$***"
+			default:
+				return strings.Repeat(" ", n-4) + "$***"
+			}
+		})
+	}
+	if strings.Contains(line, "AIC") {
+		line = reAICAmt.ReplaceAllStringFunc(line, func(m string) string {
+			n := len(m)
+			if n <= 7 {
+				stars := max(1, n-4)
+				return strings.Repeat("*", stars) + " AIC"
+			}
+			return strings.Repeat(" ", n-7) + "*** AIC"
+		})
+	}
 	return line
 }

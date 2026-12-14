@@ -103,29 +103,30 @@ type tuiPalette struct {
 	devBarBold string
 }
 
+// tuiColorPalette is precomputed once to avoid per-frame SGR string formatting.
+var tuiColorPalette = tuiPalette{
+	color:      true,
+	reset:      "\x1b[0m",
+	bold:       "\x1b[1m",
+	dim:        tuiSGRMuted,
+	border:     tuiSGRBorder,
+	title:      tuiSGRTitleBold,
+	cyan:       tuiRGB{0x5c, 0xc8, 0xf0}.FG(),
+	green:      tuiRGB{0x5f, 0xd3, 0xa0}.FG(),
+	yellow:     tuiSGRAmber,
+	red:        tuiRGB{0xff, 0x5c, 0x5c}.FG(),
+	magenta:    tuiRGB{0xc4, 0xb5, 0xfd}.FG(),
+	accent:     tuiSGRAmberBold,
+	sel:        "\x1b[1;38;2;240;244;248;48;2;42;52;68m",
+	devBar:     "\x1b[38;2;64;43;8;48;2;246;196;83m",
+	devBarBold: "\x1b[1;38;2;64;43;8;48;2;246;196;83m",
+}
+
 func makeTuiPalette(color bool) tuiPalette {
 	if !color {
 		return tuiPalette{}
 	}
-	// Bedside-inspired truecolor dark palette: muted slate chrome, warm amber
-	// highlights (#f6c453), mint/gold/coral status semantics, and crisp titles.
-	return tuiPalette{
-		color:      true,
-		reset:      "\x1b[0m",
-		bold:       "\x1b[1m",
-		dim:        tuiColorMuted.FG(),
-		border:     tuiColorBorder.FG(),
-		title:      tuiColorTitle.BoldFG(),
-		cyan:       tuiRGB{0x5c, 0xc8, 0xf0}.FG(),
-		green:      tuiRGB{0x5f, 0xd3, 0xa0}.FG(),
-		yellow:     tuiColorAmber.FG(),
-		red:        tuiRGB{0xff, 0x5c, 0x5c}.FG(),
-		magenta:    tuiRGB{0xc4, 0xb5, 0xfd}.FG(),
-		accent:     tuiColorAmber.BoldFG(),
-		sel:        "\x1b[1;38;2;240;244;248;48;2;42;52;68m",
-		devBar:     "\x1b[38;2;64;43;8;48;2;246;196;83m",
-		devBarBold: "\x1b[1;38;2;64;43;8;48;2;246;196;83m",
-	}
+	return tuiColorPalette
 }
 
 // tuiSnapshot holds all data rendered by a TUI frame (immutable once sent over
@@ -160,6 +161,25 @@ type tuiSnapshot struct {
 	recentJobs     []TuiJobSummary
 }
 
+type tuiRedactCacheKey struct {
+	snapGen      uint64
+	privacy      int
+	usageBy      string
+	now          int64
+	host         string
+	quotaAt      int64
+	statusErr    string
+	bedsideErr   string
+	quotaErr     string
+	orgCredits   *OrgCreditReport
+	fleet        *FleetSnapshot
+	storage      *AgentStorageReport
+	numQuotas    int
+	numSessions  int
+	numJobs      int
+	numUsageRows int
+}
+
 type tuiModel struct {
 	tab                     tuiTab
 	winIdx                  int // index into tuiWindows (default 1 = 7d)
@@ -171,6 +191,8 @@ type tuiModel struct {
 	fleetEnabled            bool
 	hostsSpec               string
 	fleetPeers              []string
+	cachedFleetPeers        []string
+	cachedHasRemoteFleet    bool
 	fleetCache              *FleetCache
 	showHelp                bool
 	detailOpen              [tuiTabCount]bool
@@ -185,8 +207,15 @@ type tuiModel struct {
 	prCoordDirs             []string
 	jobsDir                 string
 	snap                    tuiSnapshot
+	snapGen                 uint64
+	redactedCacheOK         bool
+	redactedKey             tuiRedactCacheKey
+	redactedSnap            tuiSnapshot
+	redactedRedactor        *tuiPrivacyRedactor
 	refreshingUsage         bool
 	usagePending            bool
+	refreshingStatus        bool
+	refreshingStorage       bool
 	refreshingQuota         bool
 	refreshingProvStatus    bool
 	refreshingOrgCredits    bool
@@ -203,8 +232,67 @@ type tuiModel struct {
 	quit                    bool
 }
 
+func (m *tuiModel) bumpSnapGen() {
+	m.snapGen++
+	m.redactedCacheOK = false
+}
+
+func (m *tuiModel) redactCacheKey() tuiRedactCacheKey {
+	return tuiRedactCacheKey{
+		snapGen:      m.snapGen,
+		privacy:      m.privacy,
+		usageBy:      m.usageBy(),
+		now:          m.snap.now,
+		host:         m.snap.host,
+		quotaAt:      m.snap.quotaAt,
+		statusErr:    m.snap.statusErr,
+		bedsideErr:   m.snap.bedsideErr,
+		quotaErr:     m.snap.quotaErr,
+		orgCredits:   m.snap.orgCredits,
+		fleet:        m.snap.fleet,
+		storage:      m.snap.storage,
+		numQuotas:    len(m.snap.quotas),
+		numSessions:  len(m.snap.linked.Sessions),
+		numJobs:      len(m.snap.recentJobs),
+		numUsageRows: len(m.snap.usage.Rows),
+	}
+}
+
+// hasRemoteFleet returns whether m.fleetPeers includes any non-local host,
+// caching the result so renderFooter never invokes os.Hostname() per frame.
+func (m *tuiModel) hasRemoteFleet() bool {
+	if len(m.fleetPeers) == 0 {
+		return false
+	}
+	if len(m.fleetPeers) == len(m.cachedFleetPeers) {
+		same := true
+		for i := range m.fleetPeers {
+			if m.fleetPeers[i] != m.cachedFleetPeers[i] {
+				same = false
+				break
+			}
+		}
+		if same {
+			return m.cachedHasRemoteFleet
+		}
+	}
+	m.cachedHasRemoteFleet = HasRemoteFleetHosts(m.fleetPeers)
+	m.cachedFleetPeers = append(m.cachedFleetPeers[:0], m.fleetPeers...)
+	return m.cachedHasRemoteFleet
+}
+
+func tuiSendOrCancel[T any](ctx context.Context, ch chan<- T, v T) bool {
+	select {
+	case ch <- v:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
 func newTuiModel(a *Args, cfg *ElasticConfig) *tuiModel {
 	peers := DiscoverFleetHosts(cfg, a.Hosts)
+	hasRemote := HasRemoteFleetHosts(peers)
 	priv := a.Privacy
 	if priv < 0 {
 		priv = 0
@@ -212,21 +300,23 @@ func newTuiModel(a *Args, cfg *ElasticConfig) *tuiModel {
 		priv = 2
 	}
 	m := &tuiModel{
-		tab:          parseTuiTab(a.Tab),
-		winIdx:       1, // 7d
-		chartByCost:  true,
-		trendDayIdx:  -1,
-		hostsSpec:    a.Hosts,
-		fleetPeers:   peers,
-		fleetEnabled: HasRemoteFleetHosts(peers),
-		fleetCache:   NewFleetCache(DefaultFleetCacheTTL),
-		localOnly:    a.Local,
-		bedsideDir:   firstNonEmpty(a.BedsideDir, cfg.BedsideDir),
-		devBar:       devBuildBarText(),
-		privacy:      priv,
-		mouseEnabled: !a.NoMouse,
-		prCoordDirs:  cfg.PRCoordDirs,
-		jobsDir:      filepath.Join(filepath.Dir(StateFile), "jobs"),
+		tab:                  parseTuiTab(a.Tab),
+		winIdx:               1, // 7d
+		chartByCost:          true,
+		trendDayIdx:          -1,
+		hostsSpec:            a.Hosts,
+		fleetPeers:           peers,
+		cachedFleetPeers:     append([]string(nil), peers...),
+		cachedHasRemoteFleet: hasRemote,
+		fleetEnabled:         hasRemote,
+		fleetCache:           NewFleetCache(DefaultFleetCacheTTL),
+		localOnly:            a.Local,
+		bedsideDir:           firstNonEmpty(a.BedsideDir, cfg.BedsideDir),
+		devBar:               devBuildBarText(),
+		privacy:              priv,
+		mouseEnabled:         !a.NoMouse,
+		prCoordDirs:          cfg.PRCoordDirs,
+		jobsDir:              filepath.Join(filepath.Dir(StateFile), "jobs"),
 	}
 	if a.Since != nil {
 		m.winIdx = nearestTuiWindow(*a.Since)
@@ -248,7 +338,7 @@ func newTuiModel(a *Args, cfg *ElasticConfig) *tuiModel {
 		}
 	}
 	m.showBedside = a.BedsideCompare
-	if h, err := os.Hostname(); err == nil {
+	if h, err := defaultFleetHostname(); err == nil {
 		m.snap.host = h
 	}
 	return m
@@ -615,7 +705,7 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 				m.notice = "trend chart: tokens"
 			}
 		case 'f':
-			if !HasRemoteFleetHosts(m.fleetPeers) {
+			if !m.hasRemoteFleet() {
 				m.notice = "no fleet peers configured (use --hosts H1,H2 or [fleet] in config.toml)"
 			} else {
 				m.fleetEnabled = !m.fleetEnabled
@@ -1076,9 +1166,14 @@ func (m *tuiModel) renderFrame(width, height int, useColor bool) string {
 	var redactor *tuiPrivacyRedactor
 	if m.privacy > 0 {
 		origSnap := m.snap
-		redactedSnap, r := tuiRedactSnapshot(m.snap, m.privacy, m.usageBy())
-		m.snap = redactedSnap
-		redactor = r
+		key := m.redactCacheKey()
+		if !m.redactedCacheOK || m.redactedKey != key {
+			m.redactedSnap, m.redactedRedactor = tuiRedactSnapshot(m.snap, m.privacy, key.usageBy)
+			m.redactedKey = key
+			m.redactedCacheOK = true
+		}
+		m.snap = m.redactedSnap
+		redactor = m.redactedRedactor
 		defer func() { m.snap = origSnap }()
 	}
 
@@ -1309,8 +1404,9 @@ func (m *tuiModel) renderFooter(width int, pal tuiPalette) string {
 		return left
 	}
 	compact := width < 76
+	hasRemote := m.hasRemoteFleet()
 	fleetHint := ""
-	if HasRemoteFleetHosts(m.fleetPeers) {
+	if hasRemote {
 		if m.fleetEnabled {
 			fleetHint = "  f:fleet[on]"
 		} else {
@@ -1320,7 +1416,7 @@ func (m *tuiModel) renderFooter(width int, pal tuiPalette) string {
 	var keys string
 	if compact {
 		fShort := ""
-		if HasRemoteFleetHosts(m.fleetPeers) {
+		if hasRemote {
 			fShort = " f"
 		}
 		pShort := " p"
@@ -3445,6 +3541,9 @@ func cmdTUI(a *Args) error {
 	resizeCh, stopResize := tuiWatchResize()
 	defer stopResize()
 
+	tuiCtx, tuiCancel := context.WithCancel(context.Background())
+	defer tuiCancel()
+
 	keyCh := make(chan tuiKeyEvent, 32)
 	go func() {
 		buf := make([]byte, 64)
@@ -3452,7 +3551,9 @@ func cmdTUI(a *Args) error {
 			n, err := os.Stdin.Read(buf)
 			if n > 0 {
 				for _, ev := range tuiDecodeKeys(string(buf[:n])) {
-					keyCh <- ev
+					if !tuiSendOrCancel(tuiCtx, keyCh, ev) {
+						return
+					}
 				}
 			}
 			if err != nil {
@@ -3534,7 +3635,7 @@ func cmdTUI(a *Args) error {
 		if usageCancel != nil {
 			usageCancel()
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		ctx, cancel := context.WithTimeout(tuiCtx, 8*time.Second)
 		usageCancel = cancel
 		usageReqSeq++
 		seq := usageReqSeq
@@ -3549,6 +3650,9 @@ func cmdTUI(a *Args) error {
 			defer cancel()
 			t := time.Now().Unix()
 			rep, linked, bds, brows, berr := tuiFetchUsageData(tr, since, by, fa, m.jobsDir, m.bedsideDir, m.prCoordDirs, wantBed, needScan, t)
+			if ctx.Err() != nil {
+				return
+			}
 			allAnal := tr.BuildProviderAnalytics(fa, 0, 0, t)
 			provAnal := tuiBuildProviderAnalyticsMap(tr, curQuotas, t)
 			recJobs := LoadRecentJobsForTUI(since, 50, m.bedsideDir, t)
@@ -3567,12 +3671,12 @@ func cmdTUI(a *Args) error {
 				fSnap = &fs
 				rep, allAnal = tuiApplyFleetSnapshot(rep, allAnal, fs, t)
 			}
-			usageCh <- usageMsg{
+			tuiSendOrCancel(ctx, usageCh, usageMsg{
 				seq: seq, rep: rep, by: by, agent: fa, sinceLbl: sinceLbl, fleet: useFleet,
 				linked: linked, bds: bds, brows: brows, berr: berr,
 				allAnal: allAnal, provAnal: provAnal, fleetSnap: fSnap, recentJobs: recJobs,
 				scanned: needScan, now: t,
-			}
+			})
 		}()
 	}
 	startQuotaRefresh := func(force bool) {
@@ -3584,7 +3688,7 @@ func cmdTUI(a *Args) error {
 		go func() {
 			t := time.Now().Unix()
 			q, at := tuiFetchLiveQuotas(cfg, tr, force, t)
-			quotaCh <- quotaMsg{quotas: q, at: at}
+			tuiSendOrCancel(tuiCtx, quotaCh, quotaMsg{quotas: q, at: at})
 		}()
 	}
 	startProviderStatusRefresh := func(force bool) {
@@ -3596,7 +3700,7 @@ func cmdTUI(a *Args) error {
 		go func() {
 			t := time.Now().Unix()
 			pSt := CollectProviderStatus("", nil, force, t)
-			provStatusCh <- provStatusMsg{pStatus: pSt}
+			tuiSendOrCancel(tuiCtx, provStatusCh, provStatusMsg{pStatus: pSt})
 		}()
 	}
 	startOrgCreditsRefresh := func(force bool) {
@@ -3611,18 +3715,27 @@ func cmdTUI(a *Args) error {
 				ConfigPath: orgCreditConfigPath(),
 				Refresh:    force,
 			}, t)
-			orgCreditsCh <- orgCreditsMsg{credits: &credRep}
+			tuiSendOrCancel(tuiCtx, orgCreditsCh, orgCreditsMsg{credits: &credRep})
 		}()
 	}
 	startStatusRefresh := func() {
+		if m.refreshingStatus {
+			return
+		}
+		m.refreshingStatus = true
 		go func() {
 			st, serr := tuiFetchStatus()
-			statusCh <- statusMsg{st: st, err: serr, now: time.Now().Unix()}
+			tuiSendOrCancel(tuiCtx, statusCh, statusMsg{st: st, err: serr, now: time.Now().Unix()})
 		}()
 	}
 	startStorageScan := func() {
+		if m.refreshingStorage {
+			return
+		}
+		m.refreshingStorage = true
 		go func() {
-			storageCh <- storageMsg{rep: ScanAgentStorage("", 50000)}
+			rep := ScanAgentStorage("", 50000)
+			tuiSendOrCancel(tuiCtx, storageCh, storageMsg{rep: rep})
 		}()
 	}
 	startJobSeriesFetch := func() {
@@ -3635,10 +3748,10 @@ func cmdTUI(a *Args) error {
 		hostCores := fv(mapAt(m.snap.status, "capacity", "cores"))
 		hostMem := int64(fv(mapAt(m.snap.status, "capacity", "mem")))
 		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(tuiCtx, 5*time.Second)
 			s := FetchJobTimeSeries(ctx, job, w, hostCores, hostMem)
 			cancel()
-			jobSeriesCh <- jobSeriesMsg{jobID: job.ID, series: s}
+			tuiSendOrCancel(tuiCtx, jobSeriesCh, jobSeriesMsg{jobID: job.ID, series: s})
 		}()
 	}
 
@@ -3710,6 +3823,7 @@ func cmdTUI(a *Args) error {
 				m.snap.providerStatus = LoadProviderStatusCache("")
 				m.snap.orgCredits = CachedOrgCreditsSummary("")
 				m.snap.now = nowRef
+				m.bumpSnapGen()
 				if m.shouldRefreshQuota(nowRef) {
 					startQuotaRefresh(false)
 				}
@@ -3776,6 +3890,7 @@ func cmdTUI(a *Args) error {
 				}
 			}
 			m.snap.now = msg.now
+			m.bumpSnapGen()
 			if m.notice == "refreshing..." {
 				m.notice = ""
 			}
@@ -3785,6 +3900,7 @@ func cmdTUI(a *Args) error {
 			m.snap.loadedQuotas = true
 			m.snap.quotas = msg.quotas
 			m.snap.quotaAt = msg.at
+			m.bumpSnapGen()
 			if m.notice == "refreshing live quotas..." {
 				m.notice = ""
 			}
@@ -3792,23 +3908,29 @@ func cmdTUI(a *Args) error {
 		case msg := <-provStatusCh:
 			m.refreshingProvStatus = false
 			m.snap.providerStatus = msg.pStatus
+			m.bumpSnapGen()
 			draw()
 		case msg := <-orgCreditsCh:
 			m.refreshingOrgCredits = false
 			if msg.credits != nil {
 				m.snap.orgCredits = msg.credits
 			}
+			m.bumpSnapGen()
 			draw()
 		case msg := <-statusCh:
+			m.refreshingStatus = false
 			m.snap.loadedStatus = true
 			m.snap.status = msg.st
 			m.snap.statusErr = msg.err
 			m.snap.now = msg.now
+			m.bumpSnapGen()
 			draw()
 		case msg := <-storageCh:
+			m.refreshingStorage = false
 			m.snap.loadedStorage = true
 			cp := msg.rep
 			m.snap.storage = &cp
+			m.bumpSnapGen()
 			draw()
 		case <-ticker.C:
 			tickCount++

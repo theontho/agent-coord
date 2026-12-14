@@ -154,7 +154,7 @@ var (
 		return string(out), err
 	}
 	orgCreditsHTTPDo = func(req *http.Request) (int, []byte, error) {
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := authHTTPClient.Do(req)
 		if err != nil {
 			return 0, nil, err
 		}
@@ -481,20 +481,11 @@ func saveOrgCreditCache(path string, c *OrgCreditCache) {
 	if path == "" || c == nil {
 		return
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return
-	}
 	data, err := json.MarshalIndent(c, "", "  ")
 	if err != nil {
 		return
 	}
-	tmp := fmt.Sprintf("%s.%d.tmp", path, os.Getpid())
-	if err := os.WriteFile(tmp, append(data, '\n'), 0o600); err != nil {
-		return
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-	}
+	_ = atomicWriteFile(path, append(data, '\n'), 0o600)
 }
 
 func cloneOrgCreditAccount(src *OrgCreditAccount) OrgCreditAccount {

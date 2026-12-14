@@ -906,3 +906,43 @@ grant_usd = 100
 	assertEq(t, repExplicit.Accounts[0].PeriodDays, 7)
 	assertEq(t, repExplicit.Accounts[0].UsedUSD, 7.0)
 }
+
+func TestSaveOrgCreditCacheConcurrentAtomic(t *testing.T) {
+	dir := t.TempDir()
+	cachePath := filepath.Join(dir, "org_credits_cache.json")
+
+	var wg sync.WaitGroup
+	for i := 0; i < 12; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			saveOrgCreditCache(cachePath, &OrgCreditCache{
+				Accounts: map[string]*OrgCreditAccount{
+					"claude": {
+						Name:       "claude",
+						Provider:   "claude",
+						Status:     "ok",
+						PeriodDays: 30,
+						UsedUSD:    float64(id),
+						FetchedAt:  1797222000 + int64(id),
+					},
+				},
+			})
+		}(i)
+	}
+	wg.Wait()
+
+	loaded := loadOrgCreditCache(cachePath)
+	if loaded == nil || loaded.Accounts["claude"] == nil || loaded.Accounts["claude"].Status != "ok" {
+		t.Fatalf("loaded cache after concurrent saves = %+v", loaded)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".tmp") {
+			t.Fatalf("leftover temp file in org credits dir: %s", e.Name())
+		}
+	}
+}

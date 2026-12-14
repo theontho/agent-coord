@@ -1,8 +1,8 @@
 package main
 
 import (
-	"fmt"
 	"math"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -14,12 +14,42 @@ type tuiRGB struct {
 
 // FG returns the truecolor foreground ANSI SGR sequence for c.
 func (c tuiRGB) FG() string {
-	return fmt.Sprintf("\x1b[38;2;%d;%d;%dm", c.R, c.G, c.B)
+	var tmp [24]byte
+	buf := append(tmp[:0], "\x1b[38;2;"...)
+	buf = strconv.AppendUint(buf, uint64(c.R), 10)
+	buf = append(buf, ';')
+	buf = strconv.AppendUint(buf, uint64(c.G), 10)
+	buf = append(buf, ';')
+	buf = strconv.AppendUint(buf, uint64(c.B), 10)
+	buf = append(buf, 'm')
+	return string(buf)
 }
 
 // BoldFG returns the bold truecolor foreground ANSI SGR sequence for c.
 func (c tuiRGB) BoldFG() string {
-	return fmt.Sprintf("\x1b[1;38;2;%d;%d;%dm", c.R, c.G, c.B)
+	var tmp [26]byte
+	buf := append(tmp[:0], "\x1b[1;38;2;"...)
+	buf = strconv.AppendUint(buf, uint64(c.R), 10)
+	buf = append(buf, ';')
+	buf = strconv.AppendUint(buf, uint64(c.G), 10)
+	buf = append(buf, ';')
+	buf = strconv.AppendUint(buf, uint64(c.B), 10)
+	buf = append(buf, 'm')
+	return string(buf)
+}
+
+// writeFG writes the truecolor foreground ANSI SGR sequence directly into b
+// without intermediate string allocations.
+func (c tuiRGB) writeFG(b *strings.Builder) {
+	var tmp [24]byte
+	buf := append(tmp[:0], "\x1b[38;2;"...)
+	buf = strconv.AppendUint(buf, uint64(c.R), 10)
+	buf = append(buf, ';')
+	buf = strconv.AppendUint(buf, uint64(c.G), 10)
+	buf = append(buf, ';')
+	buf = strconv.AppendUint(buf, uint64(c.B), 10)
+	buf = append(buf, 'm')
+	b.Write(buf)
 }
 
 // tuiGrad defines a 3-stop RGB color gradient (Start -> Mid -> End),
@@ -77,6 +107,14 @@ var (
 	tuiColorAmber  = tuiRGB{0xf6, 0xc4, 0x53} // bedside highlight / energy amber
 	tuiColorTrack  = tuiRGB{0x38, 0x3e, 0x4a} // unfilled meter track
 	tuiColorTitle  = tuiRGB{0xee, 0xf2, 0xf6} // bright bold section title
+
+	// Precomputed static SGR escape strings for chrome colors (zero allocs/frame).
+	tuiSGRBorder    = tuiColorBorder.FG()
+	tuiSGRMuted     = tuiColorMuted.FG()
+	tuiSGRAmber     = tuiColorAmber.FG()
+	tuiSGRAmberBold = tuiColorAmber.BoldFG()
+	tuiSGRTrack     = tuiColorTrack.FG()
+	tuiSGRTitleBold = tuiColorTitle.BoldFG()
 )
 
 // Unicode Braille 2x4 dot bit offsets from bottom row to top row.
@@ -329,9 +367,9 @@ func RenderBrailleGraphWithCursor(samples []float64, top float64, width, height 
 			}
 			frac := float64(height-1-row) / denom
 			rowClr := grad.At(frac).FG()
-			curClr := tuiColorAmber.BoldFG()
+			curClr := tuiSGRAmberBold
 			if rowBuf[cursorCol] == ' ' {
-				curClr = tuiColorAmber.FG()
+				curClr = tuiSGRAmber
 			}
 			lines[row] = rowClr + leftPart + curClr + string(mid) + rowClr + rightPart + "\x1b[0m"
 			continue
@@ -364,9 +402,9 @@ func tuiSectionRule(title, rightNote string, width int, useColor bool) string {
 		reset    string
 	)
 	if useColor {
-		borderFG = tuiColorBorder.FG()
-		titleFG = tuiColorTitle.BoldFG()
-		mutedFG = tuiColorMuted.FG()
+		borderFG = tuiSGRBorder
+		titleFG = tuiSGRTitleBold
+		mutedFG = tuiSGRMuted
 		reset = "\x1b[0m"
 	}
 
@@ -414,7 +452,9 @@ func tuiSectionRule(title, rightNote string, width int, useColor bool) string {
 	}
 	if midDashes > 0 {
 		b.WriteString(borderFG)
-		b.WriteString(strings.Repeat("─", midDashes))
+		for i := 0; i < midDashes; i++ {
+			b.WriteString("─")
+		}
 		b.WriteString(reset)
 	}
 	if rStr != "" {
@@ -466,15 +506,17 @@ func tuiGradMeter(frac float64, width int, grad tuiGrad, useColor bool) string {
 		}
 		c := grad.At(pos)
 		if !hasPrev || c != prev {
-			b.WriteString(c.FG())
+			c.writeFG(&b)
 			prev = c
 			hasPrev = true
 		}
 		b.WriteRune('█')
 	}
 	if unfilled > 0 {
-		b.WriteString(tuiColorTrack.FG())
-		b.WriteString(strings.Repeat("░", unfilled))
+		b.WriteString(tuiSGRTrack)
+		for i := 0; i < unfilled; i++ {
+			b.WriteString("░")
+		}
 	}
 	b.WriteString("\x1b[0m")
 	return b.String()

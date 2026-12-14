@@ -833,3 +833,294 @@ func TestFleetRealReadOnly(t *testing.T) {
 		}
 	}
 }
+
+func TestFleetCacheSingleflightConcurrentMiss(t *testing.T) {
+	savedSSH := fleetSSHRunFn
+	t.Cleanup(func() { fleetSSHRunFn = savedSSH })
+
+	var sshCalls atomic.Int32
+	started := make(chan struct{}, 4)
+	release := make(chan struct{})
+	fleetSSHRunFn = func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+		n := sshCalls.Add(1)
+		started <- struct{}{}
+		<-release
+		return json.Marshal(map[string]any{
+			"status": nil,
+			"usage": UsageReport{
+				SinceSec: 7 * 86400,
+				By:       "agent",
+				Rows:     []UsageRow{{Key: "claude", Input: int64(n * 100), Total: int64(n * 100), Turns: 1}},
+				Totals:   UsageRow{Key: "total", Input: int64(n * 100), Total: int64(n * 100), Turns: 1},
+			},
+			"daily": nil, "repos": nil, "quotas": nil,
+		})
+	}
+
+	fc := NewFleetCache(30 * time.Second)
+	opts := FleetOptions{ExplicitHosts: "peer-a,peer-b,peer-c", SinceSec: 7 * 86400, By: "agent", Now: 1797222000}
+
+	const callers = 4
+	results := make([]FleetSnapshot, callers)
+	var wg sync.WaitGroup
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			results[idx] = fc.Get(context.Background(), nil, opts)
+		}(i)
+	}
+
+	// Wait for the 3 hosts of the single shared CollectFleet flight to start.
+	for i := 0; i < 3; i++ {
+		<-started
+	}
+	close(release)
+	wg.Wait()
+
+	if got := sshCalls.Load(); got != 3 {
+		t.Fatalf("singleflight sshCalls = %d, want 3 (1 per host across 4 concurrent callers)", got)
+	}
+	for i := 0; i < callers; i++ {
+		if len(results[i].Hosts) != 3 {
+			t.Fatalf("caller %d got %d hosts, want 3", i, len(results[i].Hosts))
+		}
+	}
+}
+
+func TestFleetCacheSingleflightCallerCancellation(t *testing.T) {
+	savedSSH := fleetSSHRunFn
+	t.Cleanup(func() { fleetSSHRunFn = savedSSH })
+
+	var sshCalls atomic.Int32
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
+	flightCanceled := make(chan struct{}, 1)
+	fleetSSHRunFn = func(ctx context.Context, _ string, _ ...string) ([]byte, error) {
+		sshCalls.Add(1)
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-release:
+			return json.Marshal(map[string]any{
+				"status": nil,
+				"usage": UsageReport{
+					SinceSec: 7 * 86400,
+					By:       "agent",
+					Rows:     []UsageRow{{Key: "claude", Input: 500, Total: 500, Turns: 1}},
+					Totals:   UsageRow{Key: "total", Input: 500, Total: 500, Turns: 1},
+				},
+			})
+		case <-ctx.Done():
+			select {
+			case flightCanceled <- struct{}{}:
+			default:
+			}
+			return nil, ctx.Err()
+		}
+	}
+
+	fc := NewFleetCache(30 * time.Second)
+	opts := FleetOptions{ExplicitHosts: "peer-x", SinceSec: 7 * 86400, By: "agent", Now: 1797222000}
+
+	// 1. Caller A cancels while Caller B stays alive -> B still gets full result & caches it.
+	ctxA, cancelA := context.WithCancel(context.Background())
+	doneA := make(chan FleetSnapshot, 1)
+	doneB := make(chan FleetSnapshot, 1)
+	go func() { doneA <- fc.Get(ctxA, nil, opts) }()
+	<-started
+	go func() { doneB <- fc.Get(context.Background(), nil, opts) }()
+
+	// Wait until B has joined the in-flight flight before canceling A.
+	for {
+		fc.mu.Lock()
+		key := fleetCacheKey(nil, opts)
+		f := fc.inflight[key]
+		joined := f != nil && f.waiters >= 2
+		fc.mu.Unlock()
+		if joined {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cancelA()
+	if snapA := <-doneA; len(snapA.Hosts) != 0 {
+		t.Fatalf("canceled caller A got unexpected hosts: %+v", snapA.Hosts)
+	}
+	close(release)
+	snapB := <-doneB
+	if len(snapB.Hosts) != 1 || !snapB.Hosts[0].Online || snapB.Usage.Totals.Total != 500 {
+		t.Fatalf("caller B should receive full snapshot: %+v", snapB)
+	}
+	if _, ok := fc.Peek(nil, opts); !ok {
+		t.Fatal("expected completed flight to populate cache")
+	}
+
+	// 2. Sole caller cancels -> underlying flightCtx is canceled and nothing is cached.
+	fc.Invalidate()
+	release = make(chan struct{})
+	ctxSole, cancelSole := context.WithCancel(context.Background())
+	doneSole := make(chan FleetSnapshot, 1)
+	go func() { doneSole <- fc.Get(ctxSole, nil, opts) }()
+	<-started
+	cancelSole()
+	<-doneSole
+	select {
+	case <-flightCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected sole caller cancellation to cancel underlying flight context")
+	}
+	if _, ok := fc.Peek(nil, opts); ok {
+		t.Fatal("canceled sole flight must not populate cache")
+	}
+}
+
+func TestFleetCacheEvictsExpiredEntries(t *testing.T) {
+	savedSSH := fleetSSHRunFn
+	t.Cleanup(func() { fleetSSHRunFn = savedSSH })
+	fleetSSHRunFn = func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+		return []byte(`{"status":null,"usage":{"since_seconds":604800,"by":"agent","rows":[],"totals":{"key":"total"}}}`), nil
+	}
+
+	fc := NewFleetCache(10 * time.Second)
+	var mu sync.Mutex
+	cur := time.Date(2026, 12, 14, 4, 0, 0, 0, time.UTC)
+	fc.now = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return cur
+	}
+
+	opts1 := FleetOptions{ExplicitHosts: "peer-1", SinceSec: 7 * 86400, By: "agent"}
+	opts2 := FleetOptions{ExplicitHosts: "peer-2", SinceSec: 7 * 86400, By: "agent"}
+	opts3 := FleetOptions{ExplicitHosts: "peer-3", SinceSec: 7 * 86400, By: "agent"}
+
+	fc.Get(context.Background(), nil, opts1)
+	fc.Get(context.Background(), nil, opts2)
+
+	// Advance clock past TTL.
+	mu.Lock()
+	cur = cur.Add(15 * time.Second)
+	mu.Unlock()
+
+	// Peek on expired key evicts it.
+	if _, ok := fc.Peek(nil, opts1); ok {
+		t.Fatal("expected expired opts1 Peek miss")
+	}
+	fc.mu.Lock()
+	_, still1 := fc.entries[fleetCacheKey(nil, opts1)]
+	fc.mu.Unlock()
+	if still1 {
+		t.Fatal("Peek should have evicted expired opts1")
+	}
+
+	// Get on opts3 evicts expired opts2 during insertion.
+	fc.Get(context.Background(), nil, opts3)
+	fc.mu.Lock()
+	count := len(fc.entries)
+	_, still2 := fc.entries[fleetCacheKey(nil, opts2)]
+	fc.mu.Unlock()
+	if still2 || count != 1 {
+		t.Fatalf("expected only opts3 in cache after eviction, still2=%v len=%d", still2, count)
+	}
+}
+
+func TestFleetHostnameAndConfigHostsCaching(t *testing.T) {
+	resetFleetHostnameCache()
+	resetFleetConfigHostsCache()
+	t.Cleanup(func() {
+		resetFleetHostnameCache()
+		resetFleetConfigHostsCache()
+	})
+
+	h1, err1 := defaultFleetHostname()
+	h2, err2 := defaultFleetHostname()
+	if err1 != nil || err2 != nil || h1 != h2 {
+		t.Fatalf("defaultFleetHostname mismatch: (%q, %v) vs (%q, %v)", h1, err1, h2, err2)
+	}
+
+	tmp := t.TempDir()
+	t.Setenv("HOME", tmp)
+	t.Setenv("USERPROFILE", tmp)
+	cfgPath := filepath.Join(tmp, "config.toml")
+	if err := os.WriteFile(cfgPath, []byte("[fleet]\nhosts = [\"peer-a\"]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hosts1, inc1 := readFleetHostsFromConfig(cfgPath)
+	hosts2, inc2 := readFleetHostsFromConfig(cfgPath)
+	if !inc1 || !inc2 || strings.Join(hosts1, ",") != "peer-a" || strings.Join(hosts2, ",") != "peer-a" {
+		t.Fatalf("cached config hosts = %v/%v, want [peer-a]", hosts1, hosts2)
+	}
+
+	// Update config with different size -> cache invalidates automatically.
+	if err := os.WriteFile(cfgPath, []byte("[fleet]\ninclude_local = false\nhosts = [\"peer-a\", \"peer-b\"]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hosts3, inc3 := readFleetHostsFromConfig(cfgPath)
+	if inc3 || strings.Join(hosts3, ",") != "peer-a,peer-b" {
+		t.Fatalf("updated config hosts = %v inc=%v, want [peer-a peer-b] inc=false", hosts3, inc3)
+	}
+}
+
+func BenchmarkFleetCache(b *testing.B) {
+	savedSSH := fleetSSHRunFn
+	b.Cleanup(func() { fleetSSHRunFn = savedSSH })
+	payload := []byte(`{"status":null,"usage":{"since_seconds":604800,"by":"agent","rows":[{"key":"claude","input":1000,"total":1000,"turns":1}],"totals":{"key":"total","input":1000,"total":1000,"turns":1}}}`)
+	fleetSSHRunFn = func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+		return payload, nil
+	}
+
+	tmp := b.TempDir()
+	b.Setenv("HOME", tmp)
+	b.Setenv("USERPROFILE", tmp)
+	cfgPath := filepath.Join(tmp, "config.toml")
+	if err := os.WriteFile(cfgPath, []byte("[fleet]\nhosts = [\"peer-a\", \"peer-b\"]\n"), 0o600); err != nil {
+		b.Fatal(err)
+	}
+	b.Setenv("AGENT_COORD_CONFIG", cfgPath)
+	b.Setenv("AGENT_COORD_FLEET_HOSTS", "")
+	resetFleetConfigHostsCache()
+
+	b.Run("PeekHit_Explicit", func(b *testing.B) {
+		fc := NewFleetCache(time.Hour)
+		opts := FleetOptions{ExplicitHosts: "peer-a,peer-b", SinceSec: 7 * 86400, By: "agent"}
+		fc.Get(context.Background(), nil, opts)
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, ok := fc.Peek(nil, opts); !ok {
+				b.Fatal("expected hit")
+			}
+		}
+	})
+
+	b.Run("PeekHit_DiscoverFromConfig", func(b *testing.B) {
+		fc := NewFleetCache(time.Hour)
+		opts := FleetOptions{SinceSec: 7 * 86400, By: "agent"}
+		fc.Get(context.Background(), nil, opts)
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, ok := fc.Peek(nil, opts); !ok {
+				b.Fatal("expected hit")
+			}
+		}
+	})
+
+	b.Run("ConcurrentMiss_4Callers", func(b *testing.B) {
+		opts := FleetOptions{ExplicitHosts: "peer-a,peer-b,peer-c", SinceSec: 7 * 86400, By: "agent"}
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			fc := NewFleetCache(time.Hour)
+			var wg sync.WaitGroup
+			for c := 0; c < 4; c++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					fc.Get(context.Background(), nil, opts)
+				}()
+			}
+			wg.Wait()
+		}
+	})
+}

@@ -41,10 +41,59 @@ var (
 	// fleetSSHRunFn executes a command on a remote SSH host. Replaceable in tests.
 	fleetSSHRunFn = defaultFleetSSHRun
 	// fleetHostnameFn returns the local hostname. Replaceable in tests.
-	fleetHostnameFn = os.Hostname
+	fleetHostnameFn = defaultFleetHostname
 	// fleetLocalCollectFn collects the local host's fleet slice. Replaceable in tests.
 	fleetLocalCollectFn = collectLocalFleetHost
+
+	fleetHostnameCacheMu  sync.RWMutex
+	fleetHostnameCached   string
+	fleetHostnameCachedOK bool
+
+	fleetConfigHostsMu    sync.RWMutex
+	fleetConfigHostsCache fleetConfigHostsCacheEntry
 )
+
+type fleetConfigHostsCacheEntry struct {
+	path         string
+	valid        bool
+	modTimeNano  int64
+	size         int64
+	hosts        []string
+	includeLocal bool
+}
+
+func defaultFleetHostname() (string, error) {
+	fleetHostnameCacheMu.RLock()
+	if fleetHostnameCachedOK {
+		h := fleetHostnameCached
+		fleetHostnameCacheMu.RUnlock()
+		return h, nil
+	}
+	fleetHostnameCacheMu.RUnlock()
+
+	h, err := os.Hostname()
+	if err != nil {
+		return "", err
+	}
+	fleetHostnameCacheMu.Lock()
+	fleetHostnameCached = h
+	fleetHostnameCachedOK = true
+	fleetHostnameCacheMu.Unlock()
+	return h, nil
+}
+
+func resetFleetHostnameCache() {
+	fleetHostnameCacheMu.Lock()
+	fleetHostnameCached = ""
+	fleetHostnameCachedOK = false
+	fleetHostnameCacheMu.Unlock()
+}
+
+func resetFleetConfigHostsCache() {
+	fleetConfigHostsMu.Lock()
+	fleetConfigHostsCache = fleetConfigHostsCacheEntry{}
+	fleetConfigHostsMu.Unlock()
+}
 
 // FleetHostSummary summarizes reachability, capacity, sessions, and usage for
 // one machine in the fleet.
@@ -230,6 +279,25 @@ func readFleetHostsFromConfig(path string) ([]string, bool) {
 	if path == "" {
 		return nil, includeLocal
 	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		return nil, includeLocal
+	}
+	modNano := fi.ModTime().UnixNano()
+	size := fi.Size()
+
+	fleetConfigHostsMu.RLock()
+	if fleetConfigHostsCache.valid &&
+		fleetConfigHostsCache.path == path &&
+		fleetConfigHostsCache.modTimeNano == modNano &&
+		fleetConfigHostsCache.size == size {
+		hosts := fleetConfigHostsCache.hosts
+		inc := fleetConfigHostsCache.includeLocal
+		fleetConfigHostsMu.RUnlock()
+		return hosts, inc
+	}
+	fleetConfigHostsMu.RUnlock()
+
 	text, err := os.ReadFile(path)
 	if err != nil {
 		return nil, includeLocal
@@ -292,6 +360,17 @@ func readFleetHostsFromConfig(path string) ([]string, bool) {
 	if raw, ok := data["fleet_hosts"]; ok {
 		appendList(raw)
 	}
+
+	fleetConfigHostsMu.Lock()
+	fleetConfigHostsCache = fleetConfigHostsCacheEntry{
+		path:         path,
+		valid:        true,
+		modTimeNano:  modNano,
+		size:         size,
+		hosts:        found,
+		includeLocal: includeLocal,
+	}
+	fleetConfigHostsMu.Unlock()
 	return found, includeLocal
 }
 
@@ -1037,14 +1116,24 @@ type fleetCacheEntry struct {
 	fetchedAt time.Time
 }
 
-// FleetCache is a thread-safe in-memory TTL cache around CollectFleet so TUI
-// navigation and tab switching never re-run SSH probes unnecessarily.
-type FleetCache struct {
-	mu      sync.Mutex
-	ttl     time.Duration
-	now     func() time.Time
+type fleetFlight struct {
+	done    chan struct{}
+	snap    FleetSnapshot
 	gen     uint64
-	entries map[string]fleetCacheEntry
+	cancel  context.CancelFunc
+	waiters int
+}
+
+// FleetCache is a thread-safe in-memory TTL cache around CollectFleet with
+// per-key singleflight deduplication and expired-entry eviction so TUI
+// navigation and concurrent callers never stampede SSH probes.
+type FleetCache struct {
+	mu       sync.Mutex
+	ttl      time.Duration
+	now      func() time.Time
+	gen      uint64
+	entries  map[string]fleetCacheEntry
+	inflight map[string]*fleetFlight
 }
 
 // NewFleetCache constructs a FleetCache with the given TTL (default 30s).
@@ -1053,9 +1142,10 @@ func NewFleetCache(ttl time.Duration) *FleetCache {
 		ttl = DefaultFleetCacheTTL
 	}
 	return &FleetCache{
-		ttl:     ttl,
-		now:     time.Now,
-		entries: map[string]fleetCacheEntry{},
+		ttl:      ttl,
+		now:      time.Now,
+		entries:  map[string]fleetCacheEntry{},
+		inflight: map[string]*fleetFlight{},
 	}
 }
 
@@ -1064,7 +1154,7 @@ func (c *FleetCache) TTL() time.Duration {
 	return c.ttl
 }
 
-func fleetCacheKey(cfg *ElasticConfig, opts FleetOptions) string {
+func fleetCacheKeyAndHosts(cfg *ElasticConfig, opts FleetOptions) (string, []string) {
 	hosts := opts.Hosts
 	if len(hosts) == 0 {
 		hosts = DiscoverFleetHosts(cfg, opts.ExplicitHosts)
@@ -1075,13 +1165,27 @@ func fleetCacheKey(cfg *ElasticConfig, opts FleetOptions) string {
 	if sinceSec <= 0 {
 		sinceSec = 7 * 86400
 	}
-	return fmt.Sprintf("%s|%d|%s|%s|%v",
+	key := fmt.Sprintf("%s|%d|%s|%s|%v",
 		strings.Join(hosts, ","),
 		int64(math.Round(sinceSec)),
 		normalizeFleetBy(opts.By),
 		strings.ToLower(strings.TrimSpace(opts.AgentFilter)),
 		opts.LocalScan,
 	)
+	return key, hosts
+}
+
+func fleetCacheKey(cfg *ElasticConfig, opts FleetOptions) string {
+	key, _ := fleetCacheKeyAndHosts(cfg, opts)
+	return key
+}
+
+func (c *FleetCache) evictExpiredLocked(now time.Time) {
+	for k, e := range c.entries {
+		if now.Sub(e.fetchedAt) >= c.ttl {
+			delete(c.entries, k)
+		}
+	}
 }
 
 // Peek returns a cached snapshot if present and still fresh, without blocking
@@ -1094,35 +1198,103 @@ func (c *FleetCache) Peek(cfg *ElasticConfig, opts FleetOptions) (FleetSnapshot,
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	entry, ok := c.entries[key]
-	if !ok || c.now().Sub(entry.fetchedAt) >= c.ttl {
+	if !ok {
+		return FleetSnapshot{}, false
+	}
+	if c.now().Sub(entry.fetchedAt) >= c.ttl {
+		delete(c.entries, key)
 		return FleetSnapshot{}, false
 	}
 	return entry.snap, true
 }
 
-// Get returns a fresh cached FleetSnapshot or collects a new one on cache miss.
+// Get returns a fresh cached FleetSnapshot or collects a new one on cache miss,
+// deduplicating concurrent misses for the same key via singleflight.
 func (c *FleetCache) Get(ctx context.Context, cfg *ElasticConfig, opts FleetOptions) FleetSnapshot {
 	if c == nil {
 		return CollectFleet(ctx, cfg, opts)
 	}
-	key := fleetCacheKey(cfg, opts)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	key, hosts := fleetCacheKeyAndHosts(cfg, opts)
 	c.mu.Lock()
-	startGen := c.gen
-	if entry, ok := c.entries[key]; ok && c.now().Sub(entry.fetchedAt) < c.ttl {
-		snap := entry.snap
+	now := c.now()
+	if entry, ok := c.entries[key]; ok {
+		if now.Sub(entry.fetchedAt) < c.ttl {
+			snap := entry.snap
+			c.mu.Unlock()
+			return snap
+		}
+		delete(c.entries, key)
+	}
+	if ctx.Err() != nil {
 		c.mu.Unlock()
-		return snap
+		return FleetSnapshot{}
 	}
+	if c.inflight == nil {
+		c.inflight = map[string]*fleetFlight{}
+	}
+	if f, ok := c.inflight[key]; ok {
+		f.waiters++
+		c.mu.Unlock()
+		return c.waitFlight(ctx, key, f)
+	}
+
+	startGen := c.gen
+	timeout := opts.Timeout
+	if timeout <= 0 {
+		timeout = DefaultFleetTimeout
+	}
+	flightCtx, flightCancel := context.WithTimeout(context.Background(), timeout+2*time.Second)
+	f := &fleetFlight{
+		done:    make(chan struct{}),
+		gen:     startGen,
+		cancel:  flightCancel,
+		waiters: 1,
+	}
+	c.inflight[key] = f
 	c.mu.Unlock()
 
-	snap := CollectFleet(ctx, cfg, opts)
+	callOpts := opts
+	callOpts.Hosts = hosts
+	go func() {
+		defer flightCancel()
+		snap := CollectFleet(flightCtx, cfg, callOpts)
+		f.snap = snap
 
-	c.mu.Lock()
-	if c.gen == startGen {
-		c.entries[key] = fleetCacheEntry{snap: snap, fetchedAt: c.now()}
+		c.mu.Lock()
+		if cur, ok := c.inflight[key]; ok && cur == f {
+			delete(c.inflight, key)
+		}
+		if c.gen == startGen && flightCtx.Err() == nil {
+			nowDone := c.now()
+			c.evictExpiredLocked(nowDone)
+			c.entries[key] = fleetCacheEntry{snap: snap, fetchedAt: nowDone}
+		}
+		c.mu.Unlock()
+		close(f.done)
+	}()
+
+	return c.waitFlight(ctx, key, f)
+}
+
+func (c *FleetCache) waitFlight(ctx context.Context, key string, f *fleetFlight) FleetSnapshot {
+	select {
+	case <-f.done:
+		return f.snap
+	case <-ctx.Done():
+		c.mu.Lock()
+		f.waiters--
+		if f.waiters == 0 {
+			if cur, ok := c.inflight[key]; ok && cur == f {
+				delete(c.inflight, key)
+			}
+			f.cancel()
+		}
+		c.mu.Unlock()
+		return FleetSnapshot{}
 	}
-	c.mu.Unlock()
-	return snap
 }
 
 // Invalidate clears all cached snapshots (e.g. on manual 'r' refresh in TUI).
@@ -1133,6 +1305,7 @@ func (c *FleetCache) Invalidate() {
 	c.mu.Lock()
 	c.gen++
 	c.entries = map[string]fleetCacheEntry{}
+	c.inflight = map[string]*fleetFlight{}
 	c.mu.Unlock()
 }
 
