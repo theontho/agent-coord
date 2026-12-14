@@ -1064,6 +1064,343 @@ func TestFleetHostnameAndConfigHostsCaching(t *testing.T) {
 	}
 }
 
+func TestFleetConfigShareQuotasAndQuotaHost(t *testing.T) {
+	resetFleetConfigHostsCache()
+	t.Cleanup(resetFleetConfigHostsCache)
+
+	tmp := t.TempDir()
+	t.Setenv("HOME", tmp)
+	t.Setenv("USERPROFILE", tmp)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, ".config"))
+	t.Setenv("AGENT_COORD_FLEET_HOSTS", "")
+	cfgPath := filepath.Join(tmp, "config.toml")
+	t.Setenv("AGENT_COORD_CONFIG", cfgPath)
+
+	// Default config: share_quotas defaults to true, quota_host defaults to "".
+	if err := os.WriteFile(cfgPath, []byte("[fleet]\nhosts = [\"mahyar-pro-14\"]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := loadConfig(cfgPath)
+	if len(cfg.Errors) != 0 {
+		t.Fatalf("unexpected config errors: %v", cfg.Errors)
+	}
+	if !fleetShareQuotasEnabled(cfg) {
+		t.Fatal("expected share_quotas default true")
+	}
+	if got := fleetQuotaHost(cfg); got != "" {
+		t.Fatalf("quota_host default = %q, want empty", got)
+	}
+
+	// Explicit share_quotas = false and quota_host.
+	if err := os.WriteFile(cfgPath, []byte("[fleet]\nhosts = [\"mahyar-pro-14\"]\nshare_quotas = false\nquota_host = \"mahyar-pro-14\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg = loadConfig(cfgPath)
+	if len(cfg.Errors) != 0 {
+		t.Fatalf("unexpected config errors: %v", cfg.Errors)
+	}
+	if fleetShareQuotasEnabled(cfg) {
+		t.Fatal("expected share_quotas = false")
+	}
+	if got := fleetQuotaHost(cfg); got != "mahyar-pro-14" {
+		t.Fatalf("quota_host = %q, want mahyar-pro-14", got)
+	}
+	// Also works via file cache when cfg is nil.
+	if fleetShareQuotasEnabled(nil) {
+		t.Fatal("expected share_quotas = false when reading via file cache")
+	}
+	if got := fleetQuotaHost(nil); got != "mahyar-pro-14" {
+		t.Fatalf("file-cached quota_host = %q, want mahyar-pro-14", got)
+	}
+
+	// Compatible alias quota_sharing = false.
+	if err := os.WriteFile(cfgPath, []byte("[fleet]\nhosts = [\"peer-a\"]\nquota_sharing = false\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg = loadConfig(cfgPath)
+	if len(cfg.Errors) != 0 {
+		t.Fatalf("unexpected config errors for quota_sharing: %v", cfg.Errors)
+	}
+	if fleetShareQuotasEnabled(cfg) {
+		t.Fatal("expected quota_sharing = false to disable sharing")
+	}
+
+	// Invalid types report errors without panicking.
+	if err := os.WriteFile(cfgPath, []byte("[fleet]\nshare_quotas = \"yes\"\nquota_host = 42\nunknown_knob = true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg = loadConfig(cfgPath)
+	if len(cfg.Errors) != 3 {
+		t.Fatalf("expected 3 fleet config errors, got %d: %v", len(cfg.Errors), cfg.Errors)
+	}
+}
+
+func TestMergeFleetQuotasSmartDedupAndNoiseSuppression(t *testing.T) {
+	now := int64(1797281286)
+	resetWeeklyGem := now + 5*86400
+	reset5hGem := now + 3*3600
+	resetWeekly3p := now + 6*86400
+
+	// 1. 3 hosts with identical unnamed agy (4 windows, ResetsAt within ±120s,
+	//    one unused 5h window with ResetsAt==0) -> collapse to 1 cleanest/freshest agy.
+	// 2. 1 host with live grok Premium (wins=1) + 2 Linux hosts with grok status=info (wins=0)
+	//    -> collapse to 1 grok Premium.
+	// 3. 1 host with healthy claude + 1 host with unnamed claude 429 error (wins=0)
+	//    -> collapse to 1 healthy claude.
+	// 4. Distinct codex plans/accounts (prolite on lin-omarchy vs free on Mac) -> stay 2.
+	// 5. Distinct explicitly named accounts (grok-work vs grok-personal) -> stay separate.
+	merged := MergeFleetQuotas([]fleetHostQuotas{
+		{
+			host: "mahyar-pro-14", local: true,
+			quotas: []AccountQuota{
+				{
+					Name: "agy", Provider: "agy", Account: "", Plan: "", Status: "ok", Source: "live", FetchedAt: now - 30,
+					Windows: []QuotaWindow{
+						{Group: "Gemini Models", Name: "weekly", Remaining: 50, ResetsAt: resetWeeklyGem},
+						{Group: "Gemini Models", Name: "5h", Remaining: 87, ResetsAt: reset5hGem},
+						{Group: "Claude and GPT models", Name: "weekly", Remaining: 50, ResetsAt: resetWeekly3p},
+						{Group: "Claude and GPT models", Name: "5h", Remaining: 100, ResetsAt: 0},
+					},
+				},
+				{
+					Name: "grok", Provider: "grok", Account: "", Plan: "Premium", Status: "critical", Source: "live", FetchedAt: now - 20,
+					Windows: []QuotaWindow{{Name: "weekly", Remaining: 0, Used: 100, ResetsAt: now + 3600}},
+				},
+				{
+					Name: "claude", Provider: "claude", Account: "claude@hmmfn.com", Plan: "max_20x", Status: "ok", Source: "oauth-api", FetchedAt: now - 10,
+					Windows: []QuotaWindow{{Name: "5h", Remaining: 70, ResetsAt: now + 7200}},
+				},
+				{
+					Name: "codex", Provider: "codex", Account: "acct-free", Plan: "free", Status: "ok", Source: "oauth-api", FetchedAt: now - 15,
+					Windows: []QuotaWindow{{Name: "5h", Remaining: 90, ResetsAt: now + 7200}},
+				},
+				{
+					Name: "grok-work", Provider: "grok", Account: "", Plan: "Enterprise", Status: "ok", Source: "live", FetchedAt: now - 15,
+					Windows: []QuotaWindow{{Name: "weekly", Remaining: 80, ResetsAt: now + 7200}},
+				},
+				{
+					Name: "grok-personal", Provider: "grok", Account: "", Plan: "Premium", Status: "ok", Source: "live", FetchedAt: now - 15,
+					Windows: []QuotaWindow{{Name: "weekly", Remaining: 40, ResetsAt: now + 7200}},
+				},
+			},
+		},
+		{
+			host: "lin-big-omarchy", local: false,
+			quotas: []AccountQuota{
+				// Fresher agy with ResetsAt drifting by 45s (within ±120s) -> wins as single agy!
+				{
+					Name: "agy", Provider: "agy", Account: "", Plan: "", Status: "ok", Source: "live", FetchedAt: now - 5,
+					Windows: []QuotaWindow{
+						{Group: "Claude and GPT models", Name: "5h", Remaining: 100, ResetsAt: 0},
+						{Group: "Claude and GPT models", Name: "weekly", Remaining: 49, ResetsAt: resetWeekly3p + 30},
+						{Group: "Gemini Models", Name: "5h", Remaining: 85, ResetsAt: reset5hGem - 45},
+						{Group: "Gemini Models", Name: "weekly", Remaining: 49, ResetsAt: resetWeeklyGem + 15},
+					},
+				},
+				{
+					Name: "grok", Provider: "grok", Account: "", Status: "info", Source: "cached", FetchedAt: now - 5,
+					Note: "plan usage unavailable via CLI (run /usage in grok)",
+				},
+				{
+					Name: "claude", Provider: "claude", Account: "", Status: "unavailable", Source: "live", FetchedAt: now - 2,
+					Error: "HTTP 429",
+				},
+			},
+		},
+		{
+			host: "lin-omarchy", local: false,
+			quotas: []AccountQuota{
+				{
+					Name: "agy", Provider: "agy", Account: "", Plan: "", Status: "ok", Source: "cached", FetchedAt: now - 100,
+					Windows: []QuotaWindow{
+						{Group: "Gemini Models", Name: "weekly", Remaining: 52, ResetsAt: resetWeeklyGem - 10},
+						{Group: "Gemini Models", Name: "5h", Remaining: 90, ResetsAt: reset5hGem + 20},
+						{Group: "Claude and GPT models", Name: "weekly", Remaining: 52, ResetsAt: resetWeekly3p},
+						{Group: "Claude and GPT models", Name: "5h", Remaining: 100, ResetsAt: 0},
+					},
+				},
+				{
+					Name: "grok", Provider: "grok", Account: "", Status: "info", Source: "cached", FetchedAt: now - 5,
+					Note: "plan usage unavailable via CLI (run /usage in grok)",
+				},
+				{
+					Name: "codex", Provider: "codex", Account: "acct-prolite", Plan: "prolite", Status: "ok", Source: "oauth-api", FetchedAt: now - 10,
+					Windows: []QuotaWindow{{Name: "5h", Remaining: 65, ResetsAt: now + 9000}},
+				},
+			},
+		},
+	})
+
+	// Expect exactly 7 entries:
+	// 1 agy, 1 claude, 2 codex (free + prolite), 3 grok (default Premium + grok-personal + grok-work).
+	counts := map[string]int{}
+	for _, q := range merged {
+		counts[q.Provider]++
+	}
+	if len(merged) != 7 {
+		t.Fatalf("len(merged) = %d, want 7 (counts=%v): %+v", len(merged), counts, merged)
+	}
+	if counts["agy"] != 1 || counts["claude"] != 1 || counts["codex"] != 2 || counts["grok"] != 3 {
+		t.Fatalf("unexpected provider counts = %v", counts)
+	}
+	// Verify agy picked the freshest winner from lin-big-omarchy.
+	for _, q := range merged {
+		switch {
+		case q.Provider == "agy":
+			if q.Source != "live@lin-big-omarchy" || q.FetchedAt != now-5 {
+				t.Fatalf("expected freshest agy from lin-big-omarchy, got %+v", q)
+			}
+		case q.Provider == "grok" && q.Name == "grok":
+			if q.Plan != "Premium" || len(q.Windows) != 1 || q.Status == "info" {
+				t.Fatalf("expected live grok Premium (suppressing Linux info stubs), got %+v", q)
+			}
+		case q.Provider == "claude":
+			if q.Status != "ok" || q.Account != "claude@hmmfn.com" {
+				t.Fatalf("expected healthy claude (suppressing 429 error), got %+v", q)
+			}
+		}
+	}
+
+	// Distinct unnamed codex plans (prolite vs free with empty Account and identical ResetsAt)
+	// MUST stay separate.
+	planMerged := MergeFleetQuotas([]fleetHostQuotas{
+		{
+			host: "mahyar-pro-14", local: true,
+			quotas: []AccountQuota{
+				{Name: "codex", Provider: "codex", Account: "", Plan: "free", Status: "ok", Source: "local-log", FetchedAt: now,
+					Windows: []QuotaWindow{{Name: "5h", Remaining: 80, ResetsAt: now + 3600}}},
+			},
+		},
+		{
+			host: "lin-omarchy", local: false,
+			quotas: []AccountQuota{
+				{Name: "codex", Provider: "codex", Account: "", Plan: "prolite", Status: "ok", Source: "local-log", FetchedAt: now,
+					Windows: []QuotaWindow{{Name: "5h", Remaining: 80, ResetsAt: now + 3600}}},
+			},
+		},
+	})
+	if len(planMerged) != 2 {
+		t.Fatalf("distinct empty-account plans collapsed: got %d, want 2 (%+v)", len(planMerged), planMerged)
+	}
+
+	// Distinct ResetsAt (>120s apart) on unnamed agy MUST stay separate.
+	resetDiffMerged := MergeFleetQuotas([]fleetHostQuotas{
+		{
+			host: "mahyar-pro-14", local: true,
+			quotas: []AccountQuota{
+				{Name: "agy", Provider: "agy", Account: "", Status: "ok", Source: "live", FetchedAt: now,
+					Windows: []QuotaWindow{{Name: "weekly", Remaining: 50, ResetsAt: now + 10000}}},
+			},
+		},
+		{
+			host: "lin-omarchy", local: false,
+			quotas: []AccountQuota{
+				{Name: "agy", Provider: "agy", Account: "", Status: "ok", Source: "live", FetchedAt: now,
+					Windows: []QuotaWindow{{Name: "weekly", Remaining: 50, ResetsAt: now + 10500}}},
+			},
+		},
+	})
+	if len(resetDiffMerged) != 2 {
+		t.Fatalf("distinct ResetsAt (>120s) collapsed: got %d, want 2 (%+v)", len(resetDiffMerged), resetDiffMerged)
+	}
+
+	// Unlimited unnamed windows collapse to 1.
+	unlimMerged := MergeFleetQuotas([]fleetHostQuotas{
+		{
+			host: "mahyar-pro-14", local: true,
+			quotas: []AccountQuota{
+				{Name: "copilot", Provider: "copilot", Account: "", Plan: "enterprise", Status: "unlimited", Source: "live", FetchedAt: now - 10,
+					Windows: []QuotaWindow{{Name: "chat", Unlimited: true}, {Name: "premium_interactions", Unlimited: true}}},
+			},
+		},
+		{
+			host: "lin-omarchy", local: false,
+			quotas: []AccountQuota{
+				{Name: "copilot", Provider: "copilot", Account: "", Plan: "enterprise", Status: "unlimited", Source: "live", FetchedAt: now,
+					Windows: []QuotaWindow{{Name: "premium_interactions", Unlimited: true}, {Name: "chat", Unlimited: true}}},
+			},
+		},
+	})
+	if len(unlimMerged) != 1 || unlimMerged[0].Source != "live@lin-omarchy" {
+		t.Fatalf("expected unlimited unnamed entries to collapse to freshest, got %+v", unlimMerged)
+	}
+
+	// Rolling upgrade: known-account entry + empty-account entry with same subscription
+	// collapse to 1 and preserve known Account even when unnamed entry is fresher.
+	rollingMerged := MergeFleetQuotas([]fleetHostQuotas{
+		{
+			host: "mahyar-pro-14", local: true,
+			quotas: []AccountQuota{
+				{Name: "grok", Provider: "grok", Account: "user-123", Plan: "Premium", Status: "ok", Source: "live", FetchedAt: now - 30,
+					Windows: []QuotaWindow{{Name: "weekly", Remaining: 70, ResetsAt: now + 86400}}},
+			},
+		},
+		{
+			host: "lin-omarchy", local: false,
+			quotas: []AccountQuota{
+				{Name: "grok", Provider: "grok", Account: "", Plan: "Premium", Status: "ok", Source: "live", FetchedAt: now,
+					Windows: []QuotaWindow{{Name: "weekly", Remaining: 68, ResetsAt: now + 86405}}},
+			},
+		},
+	})
+	if len(rollingMerged) != 1 || rollingMerged[0].Account != "user-123" || rollingMerged[0].FetchedAt != now {
+		t.Fatalf("rolling upgrade dedup = %+v", rollingMerged)
+	}
+
+	// Identical unnamed wins==0 stubs when no host has healthy windows collapse to 1.
+	stubMerged := MergeFleetQuotas([]fleetHostQuotas{
+		{
+			host: "lin-big-omarchy", local: false,
+			quotas: []AccountQuota{{Name: "grok", Provider: "grok", Status: "info", Source: "cached", FetchedAt: now - 20, Note: "plan usage unavailable via CLI"}},
+		},
+		{
+			host: "lin-omarchy", local: false,
+			quotas: []AccountQuota{{Name: "grok", Provider: "grok", Status: "info", Source: "cached", FetchedAt: now - 5, Note: "plan usage unavailable via CLI"}},
+		},
+	})
+	if len(stubMerged) != 1 || stubMerged[0].Source != "cached@lin-omarchy" {
+		t.Fatalf("identical unnamed 0-window stubs = %+v", stubMerged)
+	}
+}
+
+func TestDefaultPullFleetPeerQuotas(t *testing.T) {
+	savedSSH := fleetSSHRunFn
+	t.Cleanup(func() { fleetSSHRunFn = savedSSH })
+
+	now := int64(1797282000)
+	fleetSSHRunFn = func(ctx context.Context, host string, args ...string) ([]byte, error) {
+		if len(args) == 0 || !strings.Contains(args[0], "agent-coord quota --cached --json") {
+			return nil, errors.New("expected cached-only quota command")
+		}
+		switch host {
+		case "mahyar-pro-14":
+			// Simulate noisy shell login banner before JSON.
+			payload, _ := json.Marshal(QuotaReport{
+				FetchedAt: now,
+				Accounts: []AccountQuota{
+					{Name: "claude", Provider: "claude", Account: "a@b.com", Status: "ok", Source: "oauth-api", FetchedAt: now - 10,
+						Windows: []QuotaWindow{{Name: "5h", Remaining: 80}}},
+				},
+			})
+			return append([]byte("Welcome to macOS\n"), payload...), nil
+		case "slow-peer":
+			<-ctx.Done()
+			return nil, ctx.Err()
+		default:
+			return nil, errors.New("connection refused")
+		}
+	}
+
+	start := time.Now()
+	got := defaultPullFleetPeerQuotas(context.Background(), []string{"mahyar-pro-14", "slow-peer", "offline-peer"}, 120*time.Millisecond)
+	if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
+		t.Fatalf("defaultPullFleetPeerQuotas took %v, expected bounded timeout", elapsed)
+	}
+	if len(got) != 1 || got[0].host != "mahyar-pro-14" || len(got[0].quotas) != 1 || got[0].quotas[0].Provider != "claude" {
+		t.Fatalf("defaultPullFleetPeerQuotas = %+v", got)
+	}
+}
+
 func BenchmarkFleetCache(b *testing.B) {
 	savedSSH := fleetSSHRunFn
 	b.Cleanup(func() { fleetSSHRunFn = savedSSH })

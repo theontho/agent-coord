@@ -844,3 +844,102 @@ func BenchmarkTUIRenderFrame(b *testing.B) {
 		}
 	})
 }
+
+func TestTuiFleetQuotaCooperation(t *testing.T) {
+	now := int64(1797282000)
+	m := sampleTuiModel(now)
+	m.fleetEnabled = true
+	m.snap.host = "lin-omarchy"
+	m.snap.fleet = &FleetSnapshot{
+		Quotas: []AccountQuota{
+			{
+				Name: "claude", Provider: "claude", Account: "claude@hmmfn.com", Plan: "max_20x",
+				Status: "ok", Source: "oauth-api@mahyar-pro-14", FetchedAt: now - 20,
+				Windows: []QuotaWindow{{Name: "5h", Remaining: 74, ResetsAt: now + 7200}},
+			},
+			{
+				Name: "grok", Provider: "grok", Account: "grok-1", Plan: "Premium",
+				Status: "ok", Source: "live@mahyar-pro-14", FetchedAt: now - 20,
+				Windows: []QuotaWindow{{Name: "weekly", Remaining: 55, ResetsAt: now + 86400}},
+			},
+			{
+				Name: "codex", Provider: "codex", Account: "acct-free", Plan: "free",
+				Status: "ok", Source: "oauth-api@mahyar-pro-14", FetchedAt: now - 20,
+				Windows: []QuotaWindow{{Name: "5h", Remaining: 95, ResetsAt: now + 7200}},
+			},
+		},
+	}
+	m.snap.quotas = m.snap.fleet.Quotas
+	m.snap.loadedQuotas = true
+	m.snap.quotaAt = now - 20
+
+	// 1. Local quota refresh returns a 429 error for claude, status=info for grok,
+	//    and a healthy local codex prolite. In fleet mode, healthy peer quotas for
+	//    claude & grok MUST NOT be overwritten, and peer codex free MUST be preserved!
+	m.applyQuotaMsg([]AccountQuota{
+		{Name: "claude", Provider: "claude", Account: "claude@hmmfn.com", Status: "unavailable", Source: "live", FetchedAt: now, Error: "HTTP 429"},
+		{Name: "grok", Provider: "grok", Account: "", Status: "info", Source: "live", FetchedAt: now, Note: "plan usage unavailable"},
+		{Name: "codex", Provider: "codex", Account: "acct-prolite", Plan: "prolite", Status: "ok", Source: "oauth-api", FetchedAt: now,
+			Windows: []QuotaWindow{{Name: "5h", Remaining: 62, ResetsAt: now + 9000}}},
+	}, now)
+
+	if len(m.snap.quotas) != 4 {
+		t.Fatalf("expected 4 merged fleet quotas (claude, 2x codex, grok), got %d: %+v", len(m.snap.quotas), m.snap.quotas)
+	}
+	var gotClaude, gotGrok AccountQuota
+	codexPlans := map[string]bool{}
+	for _, q := range m.snap.quotas {
+		switch q.Provider {
+		case "claude":
+			gotClaude = q
+		case "grok":
+			gotGrok = q
+		case "codex":
+			codexPlans[q.Plan] = true
+		}
+	}
+	if gotClaude.Status != "ok" || gotClaude.Source != "oauth-api@mahyar-pro-14" {
+		t.Fatalf("healthy peer claude was overwritten by local 429: %+v", gotClaude)
+	}
+	if gotGrok.Status != "ok" || gotGrok.Source != "live@mahyar-pro-14" {
+		t.Fatalf("healthy peer grok was overwritten by local info stub: %+v", gotGrok)
+	}
+	if !codexPlans["free"] || !codexPlans["prolite"] {
+		t.Fatalf("expected both codex free and prolite, got %v", codexPlans)
+	}
+
+	// 2. An older fleetSnap arriving via applyUsageMsg MUST NOT overwrite the
+	//    fresher local codex prolite (FetchedAt=now vs older now-100).
+	olderFleet := &FleetSnapshot{
+		Quotas: []AccountQuota{
+			{
+				Name: "claude", Provider: "claude", Account: "claude@hmmfn.com", Plan: "max_20x",
+				Status: "ok", Source: "oauth-api@mahyar-pro-14", FetchedAt: now - 10,
+				Windows: []QuotaWindow{{Name: "5h", Remaining: 70, ResetsAt: now + 7200}},
+			},
+			{
+				Name: "codex", Provider: "codex", Account: "acct-prolite", Plan: "prolite",
+				Status: "ok", Source: "cached", FetchedAt: now - 100,
+				Windows: []QuotaWindow{{Name: "5h", Remaining: 80, ResetsAt: now + 9000}},
+			},
+		},
+	}
+	m.applyUsageMsg(tuiUsageMsg{seq: 1, fleet: true, fleetSnap: olderFleet, now: now}, 1, nil)
+	for _, q := range m.snap.quotas {
+		if q.Provider == "codex" && q.Plan == "prolite" {
+			if q.FetchedAt != now || q.Windows[0].Remaining != 62 {
+				t.Fatalf("older fleetSnap overwrote fresher local codex prolite: %+v", q)
+			}
+		}
+	}
+
+	// 3. In local-only mode (fleetEnabled=false), applyQuotaMsg replaces quotas directly.
+	m.fleetEnabled = false
+	localOnly := []AccountQuota{
+		{Name: "codex", Provider: "codex", Account: "acct-prolite", Plan: "prolite", Status: "ok", Source: "live", FetchedAt: now + 5},
+	}
+	m.applyQuotaMsg(localOnly, now+5)
+	if len(m.snap.quotas) != 1 || m.snap.quotas[0].Plan != "prolite" {
+		t.Fatalf("local-only applyQuotaMsg = %+v", m.snap.quotas)
+	}
+}

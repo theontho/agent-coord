@@ -422,6 +422,15 @@ func envWithOverride(key, val string) []string {
 	return setEnv(os.Environ(), key, val)
 }
 
+func firstNonEmptyTrimmed(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
 // fetchAgyQuota parses "agy usage --json".
 func fetchAgyQuota(name string, now int64) AccountQuota {
 	q := AccountQuota{Name: name, Provider: "agy", Source: "live", FetchedAt: now}
@@ -439,9 +448,15 @@ func fetchAgyQuota(name string, now int64) AccountQuota {
 	}
 	var doc struct {
 		Status  string `json:"status"`
+		Account string `json:"account"`
+		Email   string `json:"email"`
+		UserID  string `json:"user_id"`
 		Command struct {
 			Data struct {
-				Groups []struct {
+				Account string `json:"account"`
+				Email   string `json:"email"`
+				UserID  string `json:"user_id"`
+				Groups  []struct {
 					Name        string `json:"name"`
 					Description string `json:"description"`
 					Buckets     []struct {
@@ -460,6 +475,10 @@ func fetchAgyQuota(name string, now int64) AccountQuota {
 		classifyQuota(&q)
 		return q
 	}
+	q.Account = firstNonEmptyTrimmed(
+		doc.Command.Data.Email, doc.Command.Data.Account, doc.Command.Data.UserID,
+		doc.Email, doc.Account, doc.UserID,
+	)
 	for _, g := range doc.Command.Data.Groups {
 		models := strings.TrimSpace(strings.TrimPrefix(g.Description, "Models within this group:"))
 		for _, b := range g.Buckets {
@@ -484,15 +503,66 @@ func fetchAgyQuota(name string, now int64) AccountQuota {
 	return q
 }
 
+// grokAuthAccount reads a non-secret account identifier (email or user_id)
+// from <grokHome>/auth.json. Secrets/tokens (key, refresh_token, etc.) are
+// never decoded, logged, or returned.
+func grokAuthAccount(grokHome string) string {
+	if grokHome == "" {
+		if v := strings.TrimSpace(os.Getenv("GROK_HOME")); v != "" {
+			grokHome = expandUser(v)
+		} else {
+			grokHome = filepath.Join(homeDir(), ".grok")
+		}
+	}
+	data, err := os.ReadFile(filepath.Join(grokHome, "auth.json"))
+	if err != nil {
+		return ""
+	}
+	type grokIdentity struct {
+		Email    string `json:"email"`
+		Account  string `json:"account"`
+		Username string `json:"username"`
+		UserID   string `json:"user_id"`
+		UserIDCC string `json:"userId"`
+	}
+	var top grokIdentity
+	if json.Unmarshal(data, &top) == nil {
+		if id := firstNonEmptyTrimmed(top.Email, top.Account, top.Username, top.UserID, top.UserIDCC); id != "" {
+			return id
+		}
+	}
+	var raw map[string]json.RawMessage
+	if json.Unmarshal(data, &raw) != nil {
+		return ""
+	}
+	var fallbackUserID string
+	for _, k := range sortedKeys(raw) {
+		var sub grokIdentity
+		if json.Unmarshal(raw[k], &sub) != nil {
+			continue
+		}
+		if em := firstNonEmptyTrimmed(sub.Email, sub.Account, sub.Username); em != "" {
+			return em
+		}
+		if fallbackUserID == "" {
+			fallbackUserID = firstNonEmptyTrimmed(sub.UserID, sub.UserIDCC)
+		}
+	}
+	return fallbackUserID
+}
+
 // fetchGrokQuota parses "grok usage --json".
 func fetchGrokQuota(name string, cfg *QuotaAccountConfig, now int64) AccountQuota {
 	q := AccountQuota{Name: name, Provider: "grok", Source: "live", FetchedAt: now}
+	grokHome := ""
 	var env []string
 	if cfg != nil && cfg.GrokHome != "" {
+		grokHome = cfg.GrokHome
 		env = envWithOverride("GROK_HOME", cfg.GrokHome)
 	}
 	raw, err := quotaRunCmd(quotaProbeTimeout, env, "grok", "usage", "--json")
 	if err != nil {
+		q.Account = grokAuthAccount(grokHome)
 		detail := quotaCmdErrDetail(err)
 		low := strings.ToLower(detail)
 		if strings.Contains(low, "can't show your plan") || strings.Contains(low, "run /usage inside grok") {
@@ -507,6 +577,10 @@ func fetchGrokQuota(name string, cfg *QuotaAccountConfig, now int64) AccountQuot
 	}
 	var doc struct {
 		Status      string  `json:"status"`
+		Account     string  `json:"account"`
+		Email       string  `json:"email"`
+		UserID      string  `json:"user_id"`
+		UserIDCC    string  `json:"userId"`
 		Plan        string  `json:"plan"`
 		Period      string  `json:"period"`
 		UsedPercent float64 `json:"usedPercent"`
@@ -518,9 +592,14 @@ func fetchGrokQuota(name string, cfg *QuotaAccountConfig, now int64) AccountQuot
 		} `json:"payAsYouGo"`
 	}
 	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
+		q.Account = grokAuthAccount(grokHome)
 		q.Error = fmt.Sprintf("could not parse grok usage JSON: %v", err)
 		classifyQuota(&q)
 		return q
+	}
+	q.Account = firstNonEmptyTrimmed(doc.Email, doc.Account, doc.UserID, doc.UserIDCC)
+	if q.Account == "" {
+		q.Account = grokAuthAccount(grokHome)
 	}
 	q.Plan = doc.Plan
 	used := clamp(doc.UsedPercent, 0, 100)
@@ -800,6 +879,31 @@ func parseCodexWhamUsageJSON(raw []byte, q *AccountQuota) bool {
 	return len(q.Windows) > 0 || q.Plan != "" || q.Account != ""
 }
 
+// codexAuthAccount reads only the non-secret account_id from <codexHome>/auth.json.
+func codexAuthAccount(codexHome string) string {
+	if codexHome == "" {
+		if v := strings.TrimSpace(os.Getenv("CODEX_HOME")); v != "" {
+			codexHome = expandUser(v)
+		} else {
+			codexHome = filepath.Join(homeDir(), ".codex")
+		}
+	}
+	data, err := os.ReadFile(filepath.Join(codexHome, "auth.json"))
+	if err != nil {
+		return ""
+	}
+	var doc struct {
+		AccountID string `json:"account_id"`
+		Tokens    struct {
+			AccountID string `json:"account_id"`
+		} `json:"tokens"`
+	}
+	if json.Unmarshal(data, &doc) != nil {
+		return ""
+	}
+	return strings.TrimSpace(firstNonEmpty(doc.Tokens.AccountID, doc.AccountID))
+}
+
 // fetchCodexQuota queries Codex live rate limits via app-server RPC (and direct
 // ChatGPT wham/usage OAuth API when available for extra model pools and reserve
 // credits), falling back to the latest local ~/.codex/sessions rate_limits.
@@ -809,9 +913,13 @@ func fetchCodexQuota(name string, cfg *QuotaAccountConfig, localLimits map[strin
 	if cfg != nil {
 		codexHome = cfg.CodexHome
 	}
-	if tok, aid := codexOAuthCreds(codexHome); tok != "" && quotaCodexOAuthAPI != nil {
+	tok, aid := codexOAuthCreds(codexHome)
+	if tok != "" && quotaCodexOAuthAPI != nil {
 		if body, oerr := quotaCodexOAuthAPI(tok, aid); oerr == nil {
 			if parseCodexWhamUsageJSON(body, &q) {
+				if q.Account == "" && aid != "" {
+					q.Account = aid
+				}
 				q.Source = "oauth-api"
 				classifyQuota(&q)
 				return q
@@ -821,6 +929,9 @@ func fetchCodexQuota(name string, cfg *QuotaAccountConfig, localLimits map[strin
 	raw, err := quotaCodexRPC(codexHome)
 	if err == nil {
 		if parseCodexRPCResponse(raw, &q) {
+			if q.Account == "" && aid != "" {
+				q.Account = aid
+			}
 			classifyQuota(&q)
 			return q
 		}
@@ -836,6 +947,9 @@ func fetchCodexQuota(name string, cfg *QuotaAccountConfig, localLimits map[strin
 		sort.Slice(fallback, func(i, j int) bool { return fallback[i].Name < fallback[j].Name })
 		q.Source = "local-log"
 		q.Plan = fallback[0].Plan
+		if q.Account == "" && aid != "" {
+			q.Account = aid
+		}
 		for _, lim := range fallback {
 			q.Windows = append(q.Windows, QuotaWindow{
 				Name:      lim.Name,
@@ -849,6 +963,9 @@ func fetchCodexQuota(name string, cfg *QuotaAccountConfig, localLimits map[strin
 		}
 		classifyQuota(&q)
 		return q
+	}
+	if q.Account == "" && aid != "" {
+		q.Account = aid
 	}
 	q.Error = fmt.Sprintf("codex rateLimits unavailable: %v", err)
 	classifyQuota(&q)
@@ -1631,7 +1748,258 @@ func resolveQuotaTargets(cfg *ElasticConfig, providerFilter string) []quotaTarge
 	return targets
 }
 
+// claudeAuthAccount reads a non-secret email identifier from Claude Code's
+// local .claude.json metadata without touching credentials or tokens.
+func claudeAuthAccount(claudeDir string) string {
+	defaultDir := filepath.Join(homeDir(), ".claude")
+	explicitDir := claudeDir != ""
+	if claudeDir == "" {
+		if v := strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR")); v != "" {
+			claudeDir = expandUser(v)
+			explicitDir = true
+		} else {
+			claudeDir = defaultDir
+		}
+	}
+	candidates := []string{filepath.Join(claudeDir, ".claude.json")}
+	if !explicitDir || filepath.Clean(claudeDir) == filepath.Clean(defaultDir) {
+		candidates = append(candidates, filepath.Join(homeDir(), ".claude.json"))
+	}
+	for _, p := range candidates {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		var doc struct {
+			Email        string `json:"email"`
+			OAuthAccount *struct {
+				EmailAddress string `json:"emailAddress"`
+			} `json:"oauthAccount"`
+		}
+		if json.Unmarshal(data, &doc) != nil {
+			continue
+		}
+		if doc.OAuthAccount != nil && strings.TrimSpace(doc.OAuthAccount.EmailAddress) != "" {
+			return strings.TrimSpace(doc.OAuthAccount.EmailAddress)
+		}
+		if strings.TrimSpace(doc.Email) != "" {
+			return strings.TrimSpace(doc.Email)
+		}
+	}
+	return ""
+}
+
+// ghHostUser reads the non-secret GitHub login ("user:") for ghHost from
+// gh CLI's hosts.yml without ever reading oauth_token.
+func ghHostUser(ghHost string) string {
+	target := strings.ToLower(strings.TrimSpace(ghHost))
+	if target == "" {
+		target = "github.com"
+	}
+	var cfgDir string
+	if v := strings.TrimSpace(os.Getenv("GH_CONFIG_DIR")); v != "" {
+		cfgDir = expandUser(v)
+	} else if v := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); v != "" {
+		cfgDir = filepath.Join(expandUser(v), "gh")
+	} else {
+		cfgDir = filepath.Join(homeDir(), ".config", "gh")
+	}
+	data, err := os.ReadFile(filepath.Join(cfgDir, "hosts.yml"))
+	if err != nil {
+		return ""
+	}
+	inHost := false
+	for _, rawLine := range strings.Split(string(data), "\n") {
+		line := strings.TrimRight(rawLine, "\r")
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if line[0] != ' ' && line[0] != '\t' {
+			key := strings.TrimSuffix(trimmed, ":")
+			key = strings.Trim(key, `"'`)
+			inHost = strings.EqualFold(key, target)
+			continue
+		}
+		if !inHost {
+			continue
+		}
+		k, v, ok := strings.Cut(trimmed, ":")
+		if !ok {
+			continue
+		}
+		if strings.TrimSpace(k) == "user" {
+			u := strings.Trim(strings.TrimSpace(v), `"'`)
+			if u != "" {
+				return u
+			}
+		}
+	}
+	return ""
+}
+
+// localQuotaIdentity inspects cheap local metadata (auth files, non-peer-adopted
+// previous cache, and local session log limits — zero network or subprocess calls)
+// to determine this host's local account/plan identity for peer-cache matching.
+func localQuotaIdentity(tgt quotaTarget, prev *AccountQuota, localLimits map[string]LocalLimit) (account, plan string) {
+	switch tgt.provider {
+	case "codex":
+		codexHome := ""
+		if tgt.cfg != nil {
+			codexHome = tgt.cfg.CodexHome
+		}
+		account = codexAuthAccount(codexHome)
+		for _, k := range sortedKeys(localLimits) {
+			lim := localLimits[k]
+			if lim.Provider == "codex" && strings.TrimSpace(lim.Plan) != "" {
+				plan = strings.TrimSpace(lim.Plan)
+				break
+			}
+		}
+	case "grok":
+		grokHome := ""
+		if tgt.cfg != nil {
+			grokHome = tgt.cfg.GrokHome
+		}
+		account = grokAuthAccount(grokHome)
+	case "claude":
+		claudeDir := ""
+		if tgt.cfg != nil {
+			claudeDir = tgt.cfg.ConfigDir
+		}
+		account = claudeAuthAccount(claudeDir)
+	case "copilot":
+		ghHost := ""
+		if tgt.cfg != nil {
+			ghHost = tgt.cfg.GHHost
+		}
+		account = ghHostUser(ghHost)
+	case "gemini":
+		override := ""
+		if tgt.cfg != nil {
+			override = tgt.cfg.ConfigDir
+		}
+		account = readGeminiActiveAccount(geminiDirWithOverride(homeDir(), override))
+	}
+	if prev != nil && !strings.Contains(prev.Source, "@") {
+		if account == "" {
+			account = strings.TrimSpace(prev.Account)
+		}
+		if plan == "" {
+			plan = strings.TrimSpace(prev.Plan)
+		}
+	}
+	return account, plan
+}
+
+// peerQuotaMatchesLocal reports whether a peer's fresh healthy quota is safe to
+// adopt for this host's target without masking a distinct local account or plan.
+func peerQuotaMatchesLocal(tgt quotaTarget, localAcct, localPlan string, peer AccountQuota) bool {
+	peerAcct := strings.TrimSpace(peer.Account)
+	peerPlan := strings.TrimSpace(peer.Plan)
+	peerName := strings.TrimSpace(peer.Name)
+	localAcct = strings.TrimSpace(localAcct)
+	localPlan = strings.TrimSpace(localPlan)
+
+	isCustomTarget := tgt.cfg != nil && !strings.EqualFold(tgt.name, tgt.provider)
+	if isCustomTarget {
+		if localAcct != "" && peerAcct != "" {
+			return strings.EqualFold(localAcct, peerAcct)
+		}
+		if !strings.EqualFold(peerName, tgt.name) {
+			return false
+		}
+		if localPlan != "" && peerPlan != "" && !strings.EqualFold(localPlan, peerPlan) {
+			return false
+		}
+		return true
+	}
+
+	// Default target: do not adopt a peer's explicitly named custom account
+	// unless both share the exact same non-empty Account identity.
+	if peerName != "" && !strings.EqualFold(peerName, tgt.provider) {
+		if localAcct == "" || peerAcct == "" || !strings.EqualFold(localAcct, peerAcct) {
+			return false
+		}
+	}
+	if localAcct != "" && peerAcct != "" && !strings.EqualFold(localAcct, peerAcct) {
+		return false
+	}
+	if localPlan != "" && peerPlan != "" && !strings.EqualFold(localPlan, peerPlan) {
+		return false
+	}
+	return true
+}
+
+func selectPeerQuotaForTarget(tgt quotaTarget, localAcct, localPlan string, peers []fleetHostQuotas, quotaHost string, ttl, now int64) (AccountQuota, bool) {
+	type peerMatch struct {
+		q           AccountQuota
+		host        string
+		isQuotaHost bool
+		origDirect  bool
+	}
+	var best peerMatch
+	found := false
+
+	for _, ph := range peers {
+		if ph.local || strings.TrimSpace(ph.host) == "" {
+			continue
+		}
+		isQH := quotaHost != "" && fleetHostsMatch(ph.host, quotaHost)
+		for _, pq := range ph.quotas {
+			if !strings.EqualFold(strings.TrimSpace(pq.Provider), tgt.provider) {
+				continue
+			}
+			if pq.FetchedAt <= 0 || now-pq.FetchedAt > ttl {
+				continue
+			}
+			if fleetQuotaQuality(pq) != 3 {
+				continue
+			}
+			if !peerQuotaMatchesLocal(tgt, localAcct, localPlan, pq) {
+				continue
+			}
+			origDirect := !strings.Contains(pq.Source, "@")
+			cand := peerMatch{
+				q:           pq,
+				host:        ph.host,
+				isQuotaHost: isQH,
+				origDirect:  origDirect,
+			}
+			better := !found ||
+				cand.q.FetchedAt > best.q.FetchedAt ||
+				(cand.q.FetchedAt == best.q.FetchedAt && cand.isQuotaHost && !best.isQuotaHost) ||
+				(cand.q.FetchedAt == best.q.FetchedAt && cand.isQuotaHost == best.isQuotaHost && cand.origDirect && !best.origDirect) ||
+				(cand.q.FetchedAt == best.q.FetchedAt && cand.isQuotaHost == best.isQuotaHost && cand.origDirect == best.origDirect && cand.host < best.host)
+			if better {
+				best = cand
+				found = true
+			}
+		}
+	}
+	if !found {
+		return AccountQuota{}, false
+	}
+	adopted := cloneAccountQuota(best.q)
+	adopted.Name = tgt.name
+	adopted.Source = tagQuotaSourceHost(adopted.Source, best.host)
+	if idx := strings.LastIndex(adopted.Source, "@"); idx >= 0 && IsLocalFleetHost(adopted.Source[idx+1:]) {
+		base := adopted.Source[:idx]
+		if base == "" {
+			base = "cached"
+		}
+		adopted.Source = base
+	}
+	if adopted.Account == "" && localAcct != "" {
+		adopted.Account = localAcct
+	}
+	return adopted, true
+}
+
 // collectQuotas fetches (or reads from cache) account quotas in parallel.
+// On non-forced refreshes with fleet quota sharing enabled, fresh healthy peer
+// caches are checked first (zero upstream API calls) and adopted when they
+// match this host's local identity, avoiding redundant provider probes.
 func collectQuotas(cfg *ElasticConfig, providerFilter string, refresh, cachedOnly bool, localLimits map[string]LocalLimit, now int64) QuotaReport {
 	ttl := int64(DefaultQuotaCacheTTL)
 	if cfg != nil && cfg.Quota.CacheTTL > 0 {
@@ -1642,22 +2010,32 @@ func collectQuotas(cfg *ElasticConfig, providerFilter string, refresh, cachedOnl
 	targets := resolveQuotaTargets(cfg, providerFilter)
 
 	results := make([]AccountQuota, len(targets))
-	var wg sync.WaitGroup
-	var mu sync.Mutex
-	cacheChanged := false
+	done := make([]bool, len(targets))
+	canFallbackToCached := make([]bool, len(targets))
 
+	cachedCopy := func(prev *AccountQuota) AccountQuota {
+		cp := cloneAccountQuota(*prev)
+		if now-cp.FetchedAt > 5 {
+			cp.Source = markQuotaSourceCached(cp.Source)
+		}
+		enrichQuotaMetrics(&cp, now)
+		return cp
+	}
+
+	// Pass 1: serve from local cache when valid.
+	needPeerCheck := false
 	for i, t := range targets {
 		if !refresh {
 			if prev := cache.Accounts[t.name]; prev != nil && (cachedOnly || now-prev.FetchedAt < ttl) {
-				cp := *prev
-				if len(prev.Windows) > 0 {
-					cp.Windows = append([]QuotaWindow(nil), prev.Windows...)
+				if cachedOnly || fleetQuotaQuality(*prev) == 3 {
+					results[i] = cachedCopy(prev)
+					done[i] = true
+					continue
 				}
-				if cp.Source != "cached" && now-cp.FetchedAt > 5 {
-					cp.Source = "cached"
-				}
-				enrichQuotaMetrics(&cp, now)
-				results[i] = cp
+				// Fresh but unhealthy (wins==0): allow a healthy peer upgrade
+				// if available, otherwise return cached entry without re-probing.
+				canFallbackToCached[i] = true
+				needPeerCheck = true
 				continue
 			}
 		}
@@ -1666,6 +2044,56 @@ func collectQuotas(cfg *ElasticConfig, providerFilter string, refresh, cachedOnl
 				Name: t.name, Provider: t.provider, Status: "unavailable",
 				Source: "cached", Note: "not cached yet; run 'agent-coord quota --refresh'",
 			}
+			done[i] = true
+			continue
+		}
+		if !refresh {
+			needPeerCheck = true
+		}
+	}
+
+	var mu sync.Mutex
+	cacheChanged := false
+
+	// Pass 2: peer-first cache adoption (non-forced, non-cachedOnly, share_quotas enabled).
+	if !refresh && !cachedOnly && needPeerCheck && fleetShareQuotasEnabled(cfg) {
+		quotaHost := fleetQuotaHost(cfg)
+		isDesignatedPrimary := quotaHost != "" && IsLocalFleetHost(quotaHost)
+		if !isDesignatedPrimary {
+			peerQuotas := collectFleetPeerQuotas(cfg)
+			if len(peerQuotas) > 0 {
+				for i, t := range targets {
+					if done[i] {
+						continue
+					}
+					localAcct, localPlan := localQuotaIdentity(t, cache.Accounts[t.name], localLimits)
+					if adopted, ok := selectPeerQuotaForTarget(t, localAcct, localPlan, peerQuotas, quotaHost, ttl, now); ok {
+						enrichQuotaMetrics(&adopted, now)
+						results[i] = adopted
+						done[i] = true
+						cp := cloneAccountQuota(adopted)
+						cache.Accounts[t.name] = &cp
+						cacheChanged = true
+					}
+				}
+			}
+		}
+	}
+
+	// Pass 3: fall back to fresh cached unhealthy entries without re-probing upstream.
+	for i, t := range targets {
+		if !done[i] && canFallbackToCached[i] {
+			if prev := cache.Accounts[t.name]; prev != nil {
+				results[i] = cachedCopy(prev)
+				done[i] = true
+			}
+		}
+	}
+
+	// Pass 4: probe any remaining targets locally in parallel.
+	var wg sync.WaitGroup
+	for i, t := range targets {
+		if done[i] {
 			continue
 		}
 		wg.Add(1)
@@ -1692,7 +2120,7 @@ func collectQuotas(cfg *ElasticConfig, providerFilter string, refresh, cachedOnl
 			}
 			results[idx] = q
 			mu.Lock()
-			cp := q
+			cp := cloneAccountQuota(q)
 			cache.Accounts[tgt.name] = &cp
 			cacheChanged = true
 			mu.Unlock()

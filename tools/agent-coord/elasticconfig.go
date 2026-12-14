@@ -67,6 +67,7 @@ type ElasticConfig struct {
 	BedsideDir  string             // bedside_dir: optional override for bedside agents/ dataset (usage_bedside.go)
 	PRCoordDirs []string           // pr_coord_dirs: optional extra pr-coord state directories (usage_link.go)
 	Quota       QuotaConfig        // [quota] and [quota.accounts.NAME] (quota.go)
+	Fleet       FleetConfig        // [fleet] (fleet.go)
 
 	// Named resources (locks.go): seconds a lock stays cooling after its
 	// holder died, its TTL lapsed or it was forced, and per-name settings.
@@ -92,7 +93,8 @@ func DefaultElasticConfig() *ElasticConfig {
 		LeaseIOWeight: DefaultLeaseIOWeight, AgentsIOLatencyMS: DefaultAgentsIOLatencyMS,
 		Projects: map[string]float64{}, LockDelay: DefaultLockDelay, Resources: map[string]*ResourceConfig{},
 		ReservationDepth: 1, BackfillWindow: 86400, UsageHalfLife: 7200,
-		Pressure: DefaultPressureConfig(), Penalty: DefaultPenaltyConfig()}
+		Pressure: DefaultPressureConfig(), Penalty: DefaultPenaltyConfig(),
+		Fleet: FleetConfig{IncludeLocal: true}}
 }
 
 // configSetting is one setting's allowed range (low exclusive when openLow).
@@ -245,6 +247,9 @@ func loadConfig(path string) *ElasticConfig {
 	}
 	if raw, ok := data["quota"]; ok {
 		loadQuotaConfig(config, path, raw)
+	}
+	if raw, ok := data["fleet"]; ok {
+		loadFleetConfig(config, path, raw)
 	}
 	loadResources(config, path, data["resources"])
 	return config
