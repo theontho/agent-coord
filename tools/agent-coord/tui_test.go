@@ -1,0 +1,225 @@
+package main
+
+import (
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func sampleTuiModel(now int64) *tuiModel {
+	cost1 := 142.50
+	cost2 := 48.20
+	costTot := cost1 + cost2
+	delta := 0.0
+	m := newTuiModel(&Args{}, &ElasticConfig{})
+	m.snap = tuiSnapshot{
+		now:  now,
+		host: "test-host",
+		status: map[string]any{
+			"capacity":  map[string]any{"cores": 12.0, "mem": float64(64 * GiB)},
+			"free":      map[string]any{"cores": 7.0, "mem": float64(42 * GiB)},
+			"available": float64(44 * GiB),
+			"load":      []any{3.2, 4.1, 3.8},
+			"pressure": map[string]any{
+				"host": map[string]any{
+					"cpu":    map[string]any{"some": 12.5},
+					"memory": map[string]any{"some": 0.4},
+					"io":     map[string]any{"some": 1.2},
+				},
+			},
+			"leases": []any{
+				map[string]any{
+					"id": "L101", "agent": "claude-1", "cores": 4.0,
+					"mem": float64(8 * GiB), "mem_used": float64(3 * GiB),
+					"project": "agent-coord", "label": "go test -race",
+				},
+			},
+			"queue": []any{
+				map[string]any{
+					"id": "L102", "agent": "codex-2", "cores": 8.0,
+					"mem": float64(16 * GiB), "project": "bedside", "label": "cargo test",
+				},
+			},
+			"locks": map[string]any{
+				"gpu": map[string]any{"agent": "claude-1", "reason": "bench run"},
+			},
+		},
+		usage: UsageReport{
+			By: "agent",
+			Rows: []UsageRow{
+				{Key: "claude", Input: 100000, Output: 500000, CacheRead: 120000000, CacheWrite: 4000000, Total: 124600000, Turns: 420, Cost: &cost1},
+				{Key: "codex", Input: 80000, Output: 220000, CacheRead: 40000000, CacheWrite: 0, Total: 40300000, Turns: 140, Cost: &cost2},
+			},
+			Totals: UsageRow{Key: "total", Input: 180000, Output: 720000, CacheRead: 160000000, CacheWrite: 4000000, Total: 164900000, Turns: 560, Cost: &costTot},
+			Live: []LiveAgentSession{
+				{Kind: "claude", State: "working", Repo: "agent-coord", Model: "claude-opus-4-6", Usage: TokenUsage{Input: 1000, Output: 2000, Cost: &cost2}},
+			},
+		},
+		linked: LinkedUsageReport{
+			Sessions: []LinkedSession{
+				{
+					Kind: "claude", Session: "sess-alpha-1234", Repo: "agent-coord", Branch: "feat/pr-67",
+					Model: "claude-opus-4-6", FirstTS: now - 3600, LastTS: now - 60,
+					OwnUsage:      TokenUsage{Input: 100000, Output: 50000, Cost: &cost2},
+					SubagentCount: 2,
+					SubagentUsage: TokenUsage{Input: 40000, Output: 20000},
+					TotalUsage:    TokenUsage{Input: 140000, Output: 70000, Cost: &cost1},
+					Subagents: []LinkedSubagent{
+						{Session: "sub-1", Model: "claude-sonnet-4", Usage: TokenUsage{Input: 25000, Output: 12000}},
+					},
+					CoordJobCount: 1, CoordCoreSec: 1800,
+					CoordJobs: []LinkedCoordJob{
+						{ID: "L101", Label: "go test -race", Cores: 4, Mem: 8 * GiB, RunSec: 450},
+					},
+					LinkedPRs: []string{"agent-coord#67"},
+				},
+			},
+			PRs: []LinkedPR{
+				{Key: "agent-coord#67", Stage: "ready", SessionCount: 1, SubagentCount: 2, Usage: TokenUsage{Input: 140000, Output: 70000, Cost: &cost1}, CoordJobCount: 1, CoordCoreSec: 1800, PRCoordCerts: 2, Title: "Add interactive TUI"},
+			},
+		},
+		bedsideDS: &BedsideDataset{BucketCount: 100, FilesRead: []string{"days", "state", "journal"}},
+		bedsideRows: []BedsideCompareRow{
+			{Agent: "claude", CoordTotal: 124600000, BedsideTotal: 124600000, DeltaPct: &delta, CoordCost: &cost1, BedsideCost: &cost1},
+		},
+		quotas: []AccountQuota{
+			{
+				Name: "agy", Provider: "agy", Account: "default", Plan: "pro", Source: "agy usage", FetchedAt: now - 30,
+				Windows: []QuotaWindow{
+					{Group: "Gemini", Name: "weekly", Used: 12, Remaining: 88, ResetsAt: now + 86400},
+					{Group: "Gemini", Name: "5h", Used: 45, Remaining: 55, ResetsAt: now + 7200},
+				},
+			},
+			{
+				Name: "copilot", Provider: "copilot", Account: "default", Plan: "enterprise", Source: "gh api", FetchedAt: now - 30,
+				Windows: []QuotaWindow{{Name: "premium", Unlimited: true}},
+			},
+			{
+				Name: "claude", Provider: "claude", Account: "default", Plan: "max_20x", Source: "claude auth", FetchedAt: now - 30,
+			},
+		},
+		quotaAt: now - 30,
+	}
+	return m
+}
+
+func TestTuiRenderAllTabsWideAndNarrow(t *testing.T) {
+	now := time.Now().Unix()
+	sizes := [][2]int{{140, 38}, {80, 24}}
+	for _, sz := range sizes {
+		w, h := sz[0], sz[1]
+		for tab := tuiTab(0); tab < tuiTabCount; tab++ {
+			m := sampleTuiModel(now)
+			m.tab = tab
+			if tab == tuiTabSessions {
+				m.sessionDetail = true
+			}
+			if tab == tuiTabUsage {
+				m.showBedside = true
+			}
+			for _, useColor := range []bool{false, true} {
+				frame := m.renderFrame(w, h, useColor)
+				lines := strings.Split(frame, "\n")
+				if len(lines) != h {
+					t.Fatalf("tab=%d size=%dx%d color=%v: got %d lines, want %d", tab, w, h, useColor, len(lines), h)
+				}
+				for i, l := range lines {
+					if vw := tuiVisibleWidth(l); vw != w {
+						t.Fatalf("tab=%d size=%dx%d color=%v line %d: visible width %d != %d (%q)", tab, w, h, useColor, i, vw, w, l)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestTuiKeyNavigationAndToggles(t *testing.T) {
+	m := sampleTuiModel(time.Now().Unix())
+
+	// Tab switching.
+	m.handleKey(tuiKeyEvent{kind: keyChar, ch: '2'})
+	assertEq(t, m.tab, tuiTabUsage)
+	req, _, _ := m.handleKey(tuiKeyEvent{kind: keyChar, ch: 'v'})
+	if !req || m.usageBy() != "model" {
+		t.Fatalf("expected group=model, got %q (req=%v)", m.usageBy(), req)
+	}
+	req, _, _ = m.handleKey(tuiKeyEvent{kind: keyChar, ch: 'w'})
+	if !req || m.sinceLabel() != "30d" {
+		t.Fatalf("expected window=30d, got %q (req=%v)", m.sinceLabel(), req)
+	}
+	req, _, _ = m.handleKey(tuiKeyEvent{kind: keyChar, ch: 'a'})
+	if !req || m.filterAgent() != "claude" {
+		t.Fatalf("expected filter=claude, got %q", m.filterAgent())
+	}
+	req, _, _ = m.handleKey(tuiKeyEvent{kind: keyChar, ch: 'b'})
+	if !req || !m.showBedside {
+		t.Fatalf("expected bedside overlay on")
+	}
+
+	// Sessions tab + Enter expands details.
+	m.handleKey(tuiKeyEvent{kind: keyChar, ch: '3'})
+	assertEq(t, m.tab, tuiTabSessions)
+	m.handleKey(tuiKeyEvent{kind: keyEnter})
+	if !m.sessionDetail {
+		t.Fatal("Enter should toggle session detail drawer")
+	}
+	frame := m.renderFrame(120, 34, false)
+	if !strings.Contains(frame, "Session Details") || !strings.Contains(frame, "agent-coord#67") {
+		t.Fatalf("session detail missing expected content:\n%s", frame)
+	}
+
+	// Help overlay + Esc closes it.
+	m.handleKey(tuiKeyEvent{kind: keyChar, ch: '?'})
+	if !m.showHelp {
+		t.Fatal("? should open help")
+	}
+	m.handleKey(tuiKeyEvent{kind: keyEsc})
+	if m.showHelp {
+		t.Fatal("Esc should close help")
+	}
+
+	// Live quota refresh key.
+	_, _, forceQ := m.handleKey(tuiKeyEvent{kind: keyChar, ch: 'R'})
+	if !forceQ {
+		t.Fatal("R should trigger force quota refresh")
+	}
+
+	// Quit key.
+	m.handleKey(tuiKeyEvent{kind: keyChar, ch: 'q'})
+	if !m.quit {
+		t.Fatal("q should quit")
+	}
+}
+
+func TestTuiDumpCLI(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+	t.Setenv("USERPROFILE", root)
+	t.Setenv("XDG_DATA_HOME", filepath.Join(root, "xdg"))
+	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(root, ".claude"))
+	t.Setenv("CODEX_HOME", filepath.Join(root, ".codex"))
+	setConst(t, &StateFile, filepath.Join(root, "state.json"))
+	setConst(t, &ConfigFile, filepath.Join(root, "config.toml"))
+	savedCall := callFn
+	defer func() { callFn = savedCall }()
+	callFn = func(req map[string]any, _ string, _ float64, _ bool) (map[string]any, error) {
+		return map[string]any{
+			"capacity": map[string]any{"cores": 8.0, "mem": float64(32 * GiB)},
+			"free":     map[string]any{"cores": 6.0, "mem": float64(24 * GiB)},
+		}, nil
+	}
+
+	outBuf, errBuf := captureOutput(t)
+	if code := run([]string{"tui", "--dump", "100x26", "--tab", "overview", "--keys", "4"}); code != 0 {
+		t.Fatalf("tui --dump failed code=%d stderr=%s", code, errBuf.String())
+	}
+	frame := strings.TrimRight(outBuf.String(), "\n")
+	lines := strings.Split(frame, "\n")
+	if len(lines) != 26 {
+		t.Fatalf("got %d lines, want 26:\n%s", len(lines), frame)
+	}
+	if !strings.Contains(frame, "AI Account Quotas") {
+		t.Fatalf("expected Quotas tab after --keys 4:\n%s", frame)
+	}
+}

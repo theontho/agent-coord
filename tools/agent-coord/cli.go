@@ -290,6 +290,13 @@ MESSAGES
       and copilot (plus custom [quota.accounts.NAME] entries in config.toml),
       cached for 5 min. --ingest-claude reads Claude Code statusLine JSON from
       stdin to record live 5h/7d percentages with zero API calls.
+  agent-coord tui|top [--tab overview|usage|sessions|quotas|leases] [--since D]
+                      [--by agent|model|repo|day|pr] [--agent KIND] [--refresh]
+                      [--interval D] [--dump WxH | --dump-ansi WxH] [--keys STR] [--no-color]
+      Interactive terminal UI for browsing host capacity, leases, AI account
+      quotas, token usage, linked sessions/subagents/jobs/PRs, and bedside
+      parity comparisons. Keys: 1-5/Tab views, j/k scroll, Enter details,
+      w window, v group, a agent, b bedside, r refresh, R live quotas, ? help, q quit.
 
 PROJECTS
   Use MIN:MAX for everything except timing runs. Fairness between projects
@@ -492,9 +499,16 @@ type Args struct {
 	Overlay        string // jobs --overlay ID (query bedside Protocol 4 history for job window)
 	JobsGrouped    bool   // jobs --by set explicitly
 	Provider       string // quota --provider LIST
-	Refresh        bool   // quota --refresh
+	Refresh        bool   // quota --refresh, tui --refresh
 	Cached         bool   // quota --cached
 	IngestClaude   bool   // quota --ingest-claude
+
+	Tab      string   // tui --tab overview|usage|sessions|quotas|leases
+	Dump     string   // tui --dump WxH
+	DumpANSI string   // tui --dump-ansi WxH
+	Keys     string   // tui --keys STR
+	Interval *float64 // tui --interval D
+	NoColor  bool     // tui --no-color
 
 	Explain bool // check --explain
 }
@@ -600,7 +614,7 @@ func flagOpt(name string, dest func(a *Args) *bool) option {
 }
 
 var subcommands = []string{"run", "hold", "check", "status", "poll", "phase", "history", "alerts", "report", "jobs",
-	"send", "inbox", "agents", "lock", "unlock", "release", "demote", "session", "serve", "service", "ports", "why", "delegate", "disk-pool", "usage", "quota"}
+	"send", "inbox", "agents", "lock", "unlock", "release", "demote", "session", "serve", "service", "ports", "why", "delegate", "disk-pool", "usage", "quota", "tui", "top"}
 
 // optionsFor lists a subcommand's options and its required ones.
 func optionsFor(action string) ([]option, []string) {
@@ -809,6 +823,21 @@ func optionsFor(action string) ([]option, []string) {
 			flagOpt("--cached", func(a *Args) *bool { return &a.Cached }),
 			flagOpt("--ingest-claude", func(a *Args) *bool { return &a.IngestClaude }),
 			flagOpt("--json", func(a *Args) *bool { return &a.JSON }))
+	case "tui", "top":
+		opts = append(opts,
+			choiceOpt("--tab", []string{"overview", "usage", "sessions", "quotas", "leases"}, func(a *Args) *string { return &a.Tab }),
+			ptrOpt("--since", parseDuration, func(a *Args) **float64 { return &a.Since }),
+			choiceOpt("--by", []string{"agent", "model", "repo", "day", "pr"}, func(a *Args) *string { return &a.UsageBy }),
+			strOpt("--agent", func(a *Args) *string { return &a.FilterAgent }),
+			strOpt("--bedside-dir", func(a *Args) *string { return &a.BedsideDir }),
+			flagOpt("--bedside-compare", func(a *Args) *bool { return &a.BedsideCompare }),
+			flagOpt("--local", func(a *Args) *bool { return &a.Local }),
+			flagOpt("--refresh", func(a *Args) *bool { return &a.Refresh }),
+			ptrOpt("--interval", parseDuration, func(a *Args) **float64 { return &a.Interval }),
+			strOpt("--dump", func(a *Args) *string { return &a.Dump }),
+			strOpt("--dump-ansi", func(a *Args) *string { return &a.DumpANSI }),
+			strOpt("--keys", func(a *Args) *string { return &a.Keys }),
+			flagOpt("--no-color", func(a *Args) *bool { return &a.NoColor }))
 	}
 	return opts, required
 }
@@ -1186,6 +1215,8 @@ func dispatch(a *Args) error {
 		err = cmdUsage(a)
 	case "quota":
 		err = cmdQuota(a)
+	case "tui", "top":
+		err = cmdTUI(a)
 	}
 	if err != nil {
 		return err
