@@ -280,16 +280,18 @@ MESSAGES
       history for that job's [start, end] window.
   agent-coord usage [--since D] [--by agent|model|repo|day|pr] [--agent KIND] [--live] [--sessions] [--bedside] [--bedside-dir DIR] [--bedside-compare] [--local] [--json]
       Token usage and estimated cost across coding agents (claude, codex, agy,
-      grok, copilot, pi, opencode) parsed incrementally from their local
-      session logs into 15-minute UTC buckets (default last 7d). --sessions
-      and --by pr link root sessions, subagents, agent-coord jobs and pr-coord
-      PRs. --bedside merges historical buckets from bedside's dataset without
+      gemini, grok, copilot, vscode-copilot, cursor, cursor-agent, pi,
+      opencode, amp, hermes) parsed incrementally from their local session
+      logs into 15-minute UTC buckets (default last 7d). --sessions and --by
+      pr link root sessions, subagents, agent-coord jobs and pr-coord PRs.
+      --bedside merges historical buckets from bedside's dataset without
       double-counting; --bedside-compare compares totals side by side.
   agent-coord quota [--provider LIST] [--refresh] [--cached] [--json]
       Remaining account quota and reset times across agy, claude, codex, grok
-      and copilot (plus custom [quota.accounts.NAME] entries in config.toml),
-      cached for 5 min. --ingest-claude reads Claude Code statusLine JSON from
-      stdin to record live 5h/7d percentages with zero API calls.
+      and copilot by default (plus gemini/cursor via --provider or custom
+      [quota.accounts.NAME] entries in config.toml), cached for 5 min.
+      --ingest-claude reads Claude Code statusLine JSON from stdin to record
+      live 5h/7d percentages with zero API calls.
   agent-coord [tui|top] [--tab overview|usage|sessions|quotas|leases] [--since D]
                       [--by agent|model|repo|day|pr] [--agent KIND] [--refresh]
                       [--interval D] [--dump WxH | --dump-ansi WxH] [--keys STR] [--no-color]

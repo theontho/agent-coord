@@ -1,0 +1,2059 @@
+package main
+
+// Cursor IDE and cursor-agent CLI local usage & quota tracking.
+//
+// Supported local history sources (all read-only, strictly incremental, never
+// fabricating token counts when local records omit them):
+//   1. Cursor IDE SQLite state database (`state.vscdb`, kind="cursor"):
+//      - macOS:   ~/Library/Application Support/Cursor/User/globalStorage/state.vscdb
+//      - Linux:   $XDG_CONFIG_HOME/Cursor/User/globalStorage/state.vscdb
+//                 (default ~/.config/Cursor/User/globalStorage/state.vscdb)
+//      - Windows: %APPDATA%\Cursor\User\globalStorage\state.vscdb
+//      Reads `cursorDiskKV` (`bubbleId:<composerId>:<bubbleId>` tokenCount /
+//      tokenUsage / usage fields, plus `composerData:<composerId>` usageData
+//      fallback when bubble-level usage is absent) and `composerHeaders` +
+//      sibling `workspaceStorage/*/workspace.json` for repo attribution.
+//   2. Local Cursor dashboard / Tokscale cache (kind="cursor"):
+//      - ~/.config/tokscale/cursor-cache/usage.json (authoritative when present)
+//      - ~/.config/tokscale/cursor-cache/usage*.csv (Cursor dashboard CSV exports)
+//   3. Cursor Agent CLI (`cursor-agent`, kind="cursor-agent"):
+//      - ~/.cursor/projects/*/agent-transcripts/*.jsonl and */*.jsonl
+//      - ~/.cursor/chats/*/*/store.db (read-only SQLite blobs when JSON usage exists)
+//
+// Optional quota probe (`fetchCursorQuota`):
+//   - Reads local plaintext JWT from ~/.config/cursor/auth.json (cursor-agent
+//     login) or state.vscdb ItemTable `cursorAuth/accessToken` (never prompting
+//     OS keychain for `cursor-safe-storage:` entries, never reading browser
+//     cookies, and never printing/logging/caching tokens).
+//   - Calls GET https://cursor.com/api/usage-summary via `quotaCursorAPI` when a
+//     valid plaintext JWT is present; otherwise falls back to non-secret local
+//     account metadata (`cursorAuth/cachedEmail`, `cursorAuth/stripeMembershipType`,
+//     `molten/account-plan.json`).
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/csv"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+// Test hook matching quotaClaudeAPI / quotaCodexOAuthAPI conventions.
+var quotaCursorAPI = fetchCursorUsageSummary
+
+// ---------------------------------------------------------------- discovery
+
+func cursorStateDBPaths(home string) []string {
+	if home == "" {
+		home = homeDir()
+	}
+	useHostEnv := filepath.Clean(home) == filepath.Clean(homeDir())
+	var cands []string
+	// macOS
+	cands = append(cands, filepath.Join(home, "Library", "Application Support", "Cursor", "User", "globalStorage", "state.vscdb"))
+	// Linux / XDG
+	if useHostEnv {
+		if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" {
+			cands = append(cands, filepath.Join(expandUser(xdg), "Cursor", "User", "globalStorage", "state.vscdb"))
+		}
+	}
+	cands = append(cands, filepath.Join(home, ".config", "Cursor", "User", "globalStorage", "state.vscdb"))
+	// Windows
+	if useHostEnv {
+		if appData := strings.TrimSpace(os.Getenv("APPDATA")); appData != "" {
+			cands = append(cands, filepath.Join(appData, "Cursor", "User", "globalStorage", "state.vscdb"))
+		}
+	}
+	cands = append(cands, filepath.Join(home, "AppData", "Roaming", "Cursor", "User", "globalStorage", "state.vscdb"))
+
+	seen := map[string]bool{}
+	var out []string
+	for _, p := range cands {
+		clean := filepath.Clean(p)
+		if seen[clean] {
+			continue
+		}
+		seen[clean] = true
+		if info, err := os.Stat(clean); err == nil && !info.IsDir() {
+			out = append(out, clean)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func cursorTokscaleCacheDir(home string) string {
+	if home == "" {
+		home = homeDir()
+	}
+	if filepath.Clean(home) == filepath.Clean(homeDir()) {
+		if dir := strings.TrimSpace(os.Getenv("TOKSCALE_CONFIG_DIR")); dir != "" {
+			return filepath.Join(expandUser(dir), "cursor-cache")
+		}
+	}
+	return filepath.Join(home, ".config", "tokscale", "cursor-cache")
+}
+
+func cursorAgentAuthPath(home string) string {
+	if home == "" {
+		home = homeDir()
+	}
+	if filepath.Clean(home) == filepath.Clean(homeDir()) {
+		if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" {
+			return filepath.Join(expandUser(xdg), "cursor", "auth.json")
+		}
+	}
+	return filepath.Join(home, ".config", "cursor", "auth.json")
+}
+
+func cursorTranscriptFiles(home string) []string {
+	if home == "" {
+		home = homeDir()
+	}
+	pats := []string{
+		filepath.Join(home, ".cursor", "projects", "*", "agent-transcripts", "*.jsonl"),
+		filepath.Join(home, ".cursor", "projects", "*", "agent-transcripts", "*", "*.jsonl"),
+	}
+	seen := map[string]bool{}
+	var files []string
+	for _, pat := range pats {
+		matches, _ := filepath.Glob(pat)
+		for _, m := range matches {
+			if !seen[m] {
+				seen[m] = true
+				files = append(files, m)
+			}
+		}
+	}
+	sort.Strings(files)
+	return files
+}
+
+func cursorChatStoreDBs(home string) []string {
+	if home == "" {
+		home = homeDir()
+	}
+	matches, _ := filepath.Glob(filepath.Join(home, ".cursor", "chats", "*", "*", "store.db"))
+	sort.Strings(matches)
+	return matches
+}
+
+// ---------------------------------------------------------------- SQLite helpers
+
+func cursorPathExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+// sqliteImmutableURI constructs a read-only SQLite URI with immutable=1 for
+// WAL-mode databases whose -wal/-shm sidecars are absent.
+func sqliteImmutableURI(dbPath string) string {
+	abs, err := filepath.Abs(dbPath)
+	if err != nil {
+		abs = dbPath
+	}
+	slashed := filepath.ToSlash(abs)
+	if !strings.HasPrefix(slashed, "/") {
+		slashed = "/" + slashed
+	}
+	slashed = strings.ReplaceAll(slashed, "%", "%25")
+	slashed = strings.ReplaceAll(slashed, "?", "%3F")
+	slashed = strings.ReplaceAll(slashed, "#", "%23")
+	return "file:" + slashed + "?mode=ro&immutable=1"
+}
+
+// runCursorSQLite runs sql read-only against dbPath via sqlite3RunFn. If the
+// initial read fails and neither -wal nor -shm sidecars exist (an idle WAL DB
+// whose sidecars were removed), it retries once with immutable=1 so live WAL
+// writes are never bypassed.
+func runCursorSQLite(dbPath, sql string) ([]byte, error) {
+	out, err := sqlite3RunFn(dbPath, sql)
+	if err == nil {
+		return out, nil
+	}
+	if !cursorPathExists(dbPath+"-wal") && !cursorPathExists(dbPath+"-shm") {
+		if out2, err2 := sqlite3RunFn(sqliteImmutableURI(dbPath), sql); err2 == nil {
+			return out2, nil
+		}
+	}
+	return nil, err
+}
+
+// ---------------------------------------------------------------- model pricing helper
+
+// cursorAliasModel rewrites Cursor's dotted Claude aliases such as
+// "claude-4.5-sonnet" or "claude-4.6-opus-thinking" into the canonical
+// "claude-sonnet-4-5" / "claude-opus-4-6-thinking" form used by PriceTable.
+func cursorAliasModel(model string) string {
+	s := strings.ToLower(strings.TrimSpace(model))
+	if !strings.HasPrefix(s, "claude-") {
+		return model
+	}
+	rest := strings.TrimPrefix(s, "claude-")
+	// Expect <major>[.<minor>|-<minor>]-<family>[-suffix]
+	for _, fam := range []string{"-sonnet", "-opus", "-haiku", "-fable", "-mythos"} {
+		idx := strings.Index(rest, fam)
+		if idx <= 0 {
+			continue
+		}
+		ver := rest[:idx]
+		after := rest[idx+len(fam):]
+		if after != "" && !strings.HasPrefix(after, "-") {
+			continue
+		}
+		validVer := true
+		hasDigit := false
+		for i := 0; i < len(ver); i++ {
+			c := ver[i]
+			if c >= '0' && c <= '9' {
+				hasDigit = true
+			} else if c != '.' && c != '-' {
+				validVer = false
+				break
+			}
+		}
+		if !validVer || !hasDigit {
+			continue
+		}
+		ver = strings.ReplaceAll(ver, ".", "-")
+		return "claude" + fam + "-" + ver + after
+	}
+	return model
+}
+
+func estimateCursorCost(prices *PriceTable, model string, us TokenUsage) (float64, bool) {
+	if prices == nil || model == "" {
+		return 0, false
+	}
+	if c, ok := prices.Estimate(model, us, PriceExtra{}); ok {
+		return c, true
+	}
+	if alt := cursorAliasModel(model); alt != model {
+		if c, ok := prices.Estimate(alt, us, PriceExtra{}); ok {
+			return c, true
+		}
+	}
+	return 0, false
+}
+
+// ---------------------------------------------------------------- workspace & repo helpers
+
+func cursorWorkspaceFolders(stateDBPath string) map[string]string {
+	out := map[string]string{}
+	userDir := filepath.Dir(filepath.Dir(stateDBPath)) // .../Cursor/User
+	wsRoot := filepath.Join(userDir, "workspaceStorage")
+	entries, err := os.ReadDir(wsRoot)
+	if err != nil {
+		return out
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(wsRoot, e.Name(), "workspace.json"))
+		if err != nil {
+			continue
+		}
+		var doc struct {
+			Folder string `json:"folder"`
+		}
+		if json.Unmarshal(data, &doc) != nil {
+			continue
+		}
+		folder := strings.TrimSpace(doc.Folder)
+		if strings.HasPrefix(folder, "file://") {
+			p := percentDecodePath(strings.TrimPrefix(folder, "file://"))
+			if runtime.GOOS == "windows" && len(p) >= 3 && p[0] == '/' && p[2] == ':' {
+				p = p[1:]
+			}
+			out[e.Name()] = p
+		}
+	}
+	return out
+}
+
+func cursorProjectSlugRepo(slug string) string {
+	slug = strings.TrimSpace(slug)
+	if slug == "" || slug == "empty-window" {
+		return "unknown"
+	}
+	// Cursor encodes project paths like "Users-mac-src-myrepo" or URL-encoded paths.
+	if strings.Contains(slug, "%") {
+		if dec := percentDecodePath(slug); dec != slug {
+			return repoLabel(dec)
+		}
+	}
+	return repoLabel(slug)
+}
+
+const cursorOverlapSlackSec = 300 // 5-minute clock/RPC slack when reconciling IDE DB vs dashboard cache
+
+type cursorTimeSpan struct {
+	minTS int64
+	maxTS int64
+}
+
+// cursorSourceCoverage tracks time periods and conversations already accounted
+// for by one Cursor source (IDE state.vscdb or dashboard/Tokscale cache) so
+// overlapping requests across sources are never double-counted.
+type cursorSourceCoverage struct {
+	spans      []cursorTimeSpan
+	convMinTS  map[string]int64
+	convMaxTS  map[string]int64
+	timestamps []int64 // sorted individual event timestamps
+}
+
+func (c *cursorSourceCoverage) addConvTS(convID string, ts int64) {
+	if convID == "" || ts <= 0 {
+		return
+	}
+	if c.convMinTS == nil {
+		c.convMinTS = map[string]int64{}
+		c.convMaxTS = map[string]int64{}
+	}
+	if prev, ok := c.convMinTS[convID]; !ok || ts < prev {
+		c.convMinTS[convID] = ts
+	}
+	if prev, ok := c.convMaxTS[convID]; !ok || ts > prev {
+		c.convMaxTS[convID] = ts
+	}
+}
+
+func (c *cursorSourceCoverage) addSpan(minTS, maxTS int64) {
+	if minTS <= 0 || maxTS <= 0 {
+		return
+	}
+	if maxTS < minTS {
+		minTS, maxTS = maxTS, minTS
+	}
+	c.spans = append(c.spans, cursorTimeSpan{minTS: minTS, maxTS: maxTS})
+}
+
+func (c *cursorSourceCoverage) covers(convID string, ts int64) bool {
+	if c == nil || ts <= 0 {
+		return false
+	}
+	if convID != "" {
+		if maxTS, ok := c.convMaxTS[convID]; ok {
+			minTS := c.convMinTS[convID]
+			if minTS <= 0 {
+				minTS = maxTS
+			}
+			if ts >= minTS-cursorOverlapSlackSec && ts <= maxTS+cursorOverlapSlackSec {
+				return true
+			}
+		}
+	}
+	for _, sp := range c.spans {
+		if ts >= sp.minTS-cursorOverlapSlackSec && ts <= sp.maxTS+cursorOverlapSlackSec {
+			return true
+		}
+	}
+	if len(c.timestamps) > 0 {
+		lo := ts - cursorOverlapSlackSec
+		hi := ts + cursorOverlapSlackSec
+		idx := sort.Search(len(c.timestamps), func(i int) bool { return c.timestamps[i] >= lo })
+		if idx < len(c.timestamps) && c.timestamps[idx] <= hi {
+			return true
+		}
+	}
+	return false
+}
+
+func (u *UsageTracker) buildCursorDBCoverageLocked(dbPaths []string) *cursorSourceCoverage {
+	cov := &cursorSourceCoverage{}
+	for _, dbPath := range dbPaths {
+		st := u.state.OpenCode["cursor:"+dbPath]
+		if st == nil || len(st.RecentIDs) == 0 {
+			continue
+		}
+		for k, ts := range st.RecentIDs {
+			if ts <= 0 {
+				continue
+			}
+			switch {
+			case strings.HasPrefix(k, "b:"):
+				rest := strings.TrimPrefix(k, "b:")
+				cid, _, _ := strings.Cut(rest, ":")
+				cov.addConvTS(cid, ts)
+				cov.timestamps = append(cov.timestamps, ts)
+			case strings.HasPrefix(k, "c:"):
+				cid := strings.TrimPrefix(k, "c:")
+				cov.addConvTS(cid, ts)
+				cov.timestamps = append(cov.timestamps, ts)
+			case strings.HasPrefix(k, "cs:"):
+				cid := strings.TrimPrefix(k, "cs:")
+				cov.addConvTS(cid, ts)
+			}
+		}
+	}
+	sort.Slice(cov.timestamps, func(i, j int) bool { return cov.timestamps[i] < cov.timestamps[j] })
+	return cov
+}
+
+// ---------------------------------------------------------------- main entry point
+
+// scanCursorLocked incrementally scans all local Cursor IDE and cursor-agent
+// history sources under u.opts.HomeDir and records buckets in u.state.
+// Caller must hold u.mu and have called u.ensureLoaded().
+func (u *UsageTracker) scanCursorLocked(cutoff int64) {
+	home := u.opts.HomeDir
+	if home == "" {
+		home = homeDir()
+	}
+
+	stateDBs := cursorStateDBPaths(home)
+	dbCov := u.buildCursorDBCoverageLocked(stateDBs)
+
+	// 1. Local Cursor dashboard / Tokscale cache (kind = "cursor").
+	//    Scanned before state.vscdb so the dashboard export is authoritative for
+	//    its covered period when both sources exist, while skipping rows that
+	//    overlap events already counted from state.vscdb on an earlier scan.
+	cacheCov := u.scanCursorTokscaleCacheLocked(cursorTokscaleCacheDir(home), cutoff, dbCov)
+
+	// 2. Cursor IDE state.vscdb databases (kind = "cursor").
+	//    Skips events covered by the dashboard/Tokscale cache while counting
+	//    IDE activity outside the cache's covered period.
+	for _, dbPath := range stateDBs {
+		u.scanCursorStateDBLocked(dbPath, cutoff, cacheCov)
+	}
+
+	// 3. Cursor Agent CLI JSONL transcripts (kind = "cursor-agent").
+	for _, path := range cursorTranscriptFiles(home) {
+		u.scanCursorTranscriptFileLocked(path, cutoff)
+	}
+
+	// 4. Cursor Agent CLI SQLite chat stores (~/.cursor/chats/*/*/store.db).
+	for _, dbPath := range cursorChatStoreDBs(home) {
+		u.scanCursorChatStoreLocked(dbPath, cutoff)
+	}
+}
+
+// ---------------------------------------------------------------- 1. Cursor state.vscdb
+
+const (
+	cursorProbeTablesSQL = "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('cursorDiskKV','composerHeaders');"
+	cursorHeadersSQL     = "SELECT 'H', composerId, coalesce(workspaceId,''), coalesce(createdAt,0), coalesce(lastUpdatedAt,0) FROM composerHeaders;"
+	cursorComposersSQL   = `SELECT 'C',
+		substr(key, 14),
+		replace(replace(coalesce(json_extract(CAST(value AS TEXT), '$.modelConfig.modelName'), ''), char(30), ' '), char(31), ' '),
+		coalesce(json_extract(CAST(value AS TEXT), '$.createdAt'), 0),
+		coalesce(json_extract(CAST(value AS TEXT), '$.lastUpdatedAt'), 0),
+		replace(replace(coalesce(json_extract(CAST(value AS TEXT), '$.name'), ''), char(30), ' '), char(31), ' '),
+		replace(replace(coalesce(json_extract(CAST(value AS TEXT), '$.usageData'), ''), char(30), ' '), char(31), ' '),
+		replace(replace(coalesce(json_extract(CAST(value AS TEXT), '$.trackedGitRepos[0]'), json_extract(CAST(value AS TEXT), '$.context.folderSelections[0].uri.fsPath'), ''), char(30), ' '), char(31), ' ')
+	FROM cursorDiskKV
+	WHERE key >= 'composerData:' AND key < 'composerData;' AND json_valid(CAST(value AS TEXT));`
+	cursorBubblesSQL = `WITH b AS (
+		SELECT key, CAST(value AS TEXT) AS v
+		FROM cursorDiskKV
+		WHERE key >= 'bubbleId:' AND key < 'bubbleId;' AND json_valid(CAST(value AS TEXT))
+	)
+	SELECT 'B',
+		b.key,
+		coalesce(json_extract(b.v, '$.type'), 0),
+		replace(replace(coalesce(json_extract(b.v, '$.modelInfo.modelName'), json_extract(b.v, '$.model'), ''), char(30), ' '), char(31), ' '),
+		coalesce(json_extract(b.v, '$.createdAt'), json_extract(b.v, '$.timingInfo.clientEndTime'), json_extract(b.v, '$.timingInfo.clientRpcSendTime'), json_extract(b.v, '$.timingInfo.clientStartTime'), ''),
+		coalesce(json_extract(b.v, '$.tokenCount.inputTokens'), json_extract(b.v, '$.tokenUsage.inputTokens'), json_extract(b.v, '$.usage.input_tokens'), 0),
+		coalesce(json_extract(b.v, '$.tokenCount.outputTokens'), json_extract(b.v, '$.tokenUsage.outputTokens'), json_extract(b.v, '$.usage.output_tokens'), 0),
+		coalesce(json_extract(b.v, '$.tokenCount.cacheReadTokens'), json_extract(b.v, '$.tokenUsage.cacheReadTokens'), json_extract(b.v, '$.usage.cache_read_input_tokens'), 0),
+		coalesce(json_extract(b.v, '$.tokenCount.cacheWriteTokens'), json_extract(b.v, '$.tokenCount.cacheCreationTokens'), json_extract(b.v, '$.tokenUsage.cacheWriteTokens'), json_extract(b.v, '$.usage.cache_creation_input_tokens'), 0),
+		coalesce(json_extract(b.v, '$.tokenCount.reasoningTokens'), json_extract(b.v, '$.tokenUsage.reasoningTokens'), 0),
+		coalesce(json_extract(b.v, '$.tokenUsage.totalCents'), json_extract(b.v, '$.costInCents'), '')
+	FROM b
+	WHERE (
+		coalesce(json_extract(b.v, '$.tokenCount.inputTokens'), 0) > 0 OR
+		coalesce(json_extract(b.v, '$.tokenCount.outputTokens'), 0) > 0 OR
+		coalesce(json_extract(b.v, '$.tokenCount.cacheReadTokens'), 0) > 0 OR
+		coalesce(json_extract(b.v, '$.tokenCount.cacheWriteTokens'), 0) > 0 OR
+		coalesce(json_extract(b.v, '$.tokenCount.cacheCreationTokens'), 0) > 0 OR
+		coalesce(json_extract(b.v, '$.tokenUsage.inputTokens'), 0) > 0 OR
+		coalesce(json_extract(b.v, '$.tokenUsage.outputTokens'), 0) > 0 OR
+		coalesce(json_extract(b.v, '$.tokenUsage.cacheReadTokens'), 0) > 0 OR
+		coalesce(json_extract(b.v, '$.tokenUsage.cacheWriteTokens'), 0) > 0 OR
+		coalesce(json_extract(b.v, '$.tokenUsage.totalCents'), 0) > 0 OR
+		coalesce(json_extract(b.v, '$.usage.input_tokens'), 0) > 0 OR
+		coalesce(json_extract(b.v, '$.usage.output_tokens'), 0) > 0 OR
+		coalesce(json_extract(b.v, '$.usage.cache_read_input_tokens'), 0) > 0 OR
+		coalesce(json_extract(b.v, '$.usage.cache_creation_input_tokens'), 0) > 0 OR
+		coalesce(json_extract(b.v, '$.costInCents'), 0) > 0
+	);`
+)
+
+type cursorComposerMeta struct {
+	ID            string
+	WorkspaceID   string
+	Model         string
+	Cwd           string
+	Title         string
+	CreatedTS     int64
+	LastUpdatedTS int64
+	UsageDataJSON string
+}
+
+type cursorUsageDataEntry struct {
+	CostInCents      float64 `json:"costInCents"`
+	Amount           int64   `json:"amount"`
+	InputTokens      int64   `json:"inputTokens"`
+	OutputTokens     int64   `json:"outputTokens"`
+	CacheReadTokens  int64   `json:"cacheReadTokens"`
+	CacheWriteTokens int64   `json:"cacheWriteTokens"`
+}
+
+func parseSQLiteInt64(s string) int64 {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0
+	}
+	if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+		return max(0, min(n, 1_000_000_000_000_000))
+	}
+	if f, err := strconv.ParseFloat(s, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && f > 0 {
+		return min(int64(f), 1_000_000_000_000_000)
+	}
+	return 0
+}
+
+func parseSQLiteOptFloat(s string) (float64, bool) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, false
+	}
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f < 0 {
+		return 0, false
+	}
+	return f, true
+}
+
+func (u *UsageTracker) scanCursorStateDBLocked(dbPath string, cutoff int64, cacheCov *cursorSourceCoverage) {
+	info, err := os.Stat(dbPath)
+	if err != nil || info.IsDir() {
+		return
+	}
+	var walSize, walMtime int64
+	if wi, err := os.Stat(dbPath + "-wal"); err == nil {
+		walSize, walMtime = wi.Size(), wi.ModTime().UnixNano()
+	}
+	stateKey := "cursor:" + dbPath
+	st := u.state.OpenCode[stateKey]
+	if st != nil && st.DBSize == info.Size() && st.DBMtime == info.ModTime().UnixNano() &&
+		st.WALSize == walSize && st.WALMtime == walMtime {
+		return
+	}
+
+	probeRaw, err := runCursorSQLite(dbPath, cursorProbeTablesSQL)
+	if err != nil {
+		return
+	}
+	hasKV, hasHeaders := false, false
+	for _, r := range splitSQLiteASCII(probeRaw) {
+		if len(r) == 0 {
+			continue
+		}
+		switch strings.TrimSpace(r[0]) {
+		case "cursorDiskKV":
+			hasKV = true
+		case "composerHeaders":
+			hasHeaders = true
+		}
+	}
+	if !hasKV {
+		return
+	}
+
+	if st == nil {
+		st = &OpenCodeState{RecentIDs: map[string]int64{}}
+		u.state.OpenCode[stateKey] = st
+	}
+	if st.RecentIDs == nil {
+		st.RecentIDs = map[string]int64{}
+	}
+
+	wsFolders := cursorWorkspaceFolders(dbPath)
+	composers := map[string]*cursorComposerMeta{}
+	getComposer := func(id string) *cursorComposerMeta {
+		c := composers[id]
+		if c == nil {
+			c = &cursorComposerMeta{ID: id}
+			composers[id] = c
+		}
+		return c
+	}
+
+	if hasHeaders {
+		if raw, err := runCursorSQLite(dbPath, cursorHeadersSQL); err == nil {
+			for _, r := range splitSQLiteASCII(raw) {
+				if len(r) < 5 || r[0] != "H" {
+					continue
+				}
+				id := strings.TrimSpace(r[1])
+				if id == "" {
+					continue
+				}
+				c := getComposer(id)
+				c.WorkspaceID = strings.TrimSpace(r[2])
+				if ts := parseUsageTime(r[3]); ts > 0 {
+					c.CreatedTS = ts
+				}
+				if ts := parseUsageTime(r[4]); ts > 0 {
+					c.LastUpdatedTS = ts
+				}
+			}
+		}
+	}
+
+	if raw, err := runCursorSQLite(dbPath, cursorComposersSQL); err == nil {
+		for _, r := range splitSQLiteASCII(raw) {
+			if len(r) < 8 || r[0] != "C" {
+				continue
+			}
+			id := strings.TrimSpace(r[1])
+			if id == "" {
+				continue
+			}
+			c := getComposer(id)
+			if m := strings.TrimSpace(r[2]); m != "" && m != "default" {
+				c.Model = m
+			}
+			if ts := parseUsageTime(r[3]); ts > 0 && c.CreatedTS == 0 {
+				c.CreatedTS = ts
+			}
+			if ts := parseUsageTime(r[4]); ts > 0 && ts > c.LastUpdatedTS {
+				c.LastUpdatedTS = ts
+			}
+			if title := strings.TrimSpace(r[5]); title != "" {
+				c.Title = title
+			}
+			if ud := strings.TrimSpace(r[6]); ud != "" && ud != "{}" {
+				c.UsageDataJSON = ud
+			}
+			if cwd := strings.TrimSpace(r[7]); cwd != "" {
+				c.Cwd = cwd
+			}
+		}
+	}
+
+	composerRepo := func(cid string) string {
+		c := composers[cid]
+		if c == nil {
+			return "unknown"
+		}
+		if c.Cwd != "" {
+			return repoLabel(c.Cwd)
+		}
+		if c.WorkspaceID != "" {
+			if folder, ok := wsFolders[c.WorkspaceID]; ok && folder != "" {
+				return repoLabel(folder)
+			}
+		}
+		return "unknown"
+	}
+
+	// Track composers that have bubble-level token/cost records so we never
+	// double-count composerData.usageData for those same composers.
+	composerHasBubbleUsage := map[string]bool{}
+
+	if raw, err := runCursorSQLite(dbPath, cursorBubblesSQL); err == nil {
+		for _, r := range splitSQLiteASCII(raw) {
+			if len(r) < 11 || r[0] != "B" {
+				continue
+			}
+			key := strings.TrimSpace(r[1])
+			if !strings.HasPrefix(key, "bubbleId:") {
+				continue
+			}
+			rest := strings.TrimPrefix(key, "bubbleId:")
+			composerID, _, _ := strings.Cut(rest, ":")
+			if composerID == "" {
+				continue
+			}
+			// type=1 is user prompt; skip unless it unexpectedly carries cost/output.
+			btype := parseSQLiteInt64(r[2])
+			inTok := parseSQLiteInt64(r[5])
+			outTok := parseSQLiteInt64(r[6])
+			cacheR := parseSQLiteInt64(r[7])
+			cacheW := parseSQLiteInt64(r[8])
+			reason := parseSQLiteInt64(r[9])
+			cents, hasCents := parseSQLiteOptFloat(r[10])
+			if btype == 1 && outTok == 0 && (!hasCents || cents == 0) {
+				continue
+			}
+			us := TokenUsage{
+				Input:      inTok,
+				Output:     outTok,
+				CacheRead:  cacheR,
+				CacheWrite: cacheW,
+				Reasoning:  reason,
+				Turns:      1,
+			}
+			if hasCents && cents > 0 {
+				us.Cost = optCost(cents/100.0, true)
+			}
+			if us.Total() == 0 && (us.Cost == nil || *us.Cost == 0) {
+				continue
+			}
+			composerHasBubbleUsage[composerID] = true
+
+			dedupeKey := "b:" + rest
+			suppKey := "s:" + rest
+			if _, done := st.RecentIDs[dedupeKey]; done {
+				continue
+			}
+			if _, supp := st.RecentIDs[suppKey]; supp {
+				continue
+			}
+			model := strings.TrimSpace(r[3])
+			if model == "" || model == "default" {
+				if c := composers[composerID]; c != nil && c.Model != "" {
+					model = c.Model
+				}
+			}
+			if us.Cost == nil {
+				if est, ok := estimateCursorCost(u.prices, model, us); ok {
+					us.Cost = &est
+				}
+			}
+			ts := parseUsageTime(r[4])
+			if ts == 0 {
+				if c := composers[composerID]; c != nil {
+					if c.LastUpdatedTS > 0 {
+						ts = c.LastUpdatedTS
+					} else {
+						ts = c.CreatedTS
+					}
+				}
+			}
+			if ts == 0 {
+				ts = info.ModTime().Unix()
+			}
+			if cacheCov != nil && cacheCov.covers(composerID, ts) {
+				st.RecentIDs[suppKey] = ts
+				continue
+			}
+			st.RecentIDs[dedupeKey] = ts
+			if ts*1000 > st.CursorMS {
+				st.CursorMS = ts * 1000
+			}
+			if ts >= cutoff {
+				u.addBucketLocked(ts, "cursor", model, composerRepo(composerID), us)
+			}
+		}
+	}
+
+	// Fallback: composerData.usageData for composers whose bubbles did not log
+	// token counts. usageData is cumulative per (composer, model), so we track
+	// last-seen totals in st.RecentIDs under "u:" keys and emit only deltas.
+	activeUsageKeys := map[string]bool{}
+	composerIDs := make([]string, 0, len(composers))
+	for cid := range composers {
+		composerIDs = append(composerIDs, cid)
+	}
+	sort.Strings(composerIDs)
+	for _, cid := range composerIDs {
+		c := composers[cid]
+		if c.UsageDataJSON == "" || composerHasBubbleUsage[cid] {
+			continue
+		}
+		var ud map[string]cursorUsageDataEntry
+		if json.Unmarshal([]byte(c.UsageDataJSON), &ud) != nil || len(ud) == 0 {
+			continue
+		}
+		ts := c.LastUpdatedTS
+		if ts == 0 {
+			ts = c.CreatedTS
+		}
+		if ts == 0 {
+			ts = info.ModTime().Unix()
+		}
+		models := make([]string, 0, len(ud))
+		for m := range ud {
+			models = append(models, m)
+		}
+		sort.Strings(models)
+		for _, model := range models {
+			entry := ud[model]
+			pfx := "u:" + cid + "|" + model + "|"
+			curCostMC := int64(0)
+			if entry.CostInCents > 0 && !math.IsNaN(entry.CostInCents) && !math.IsInf(entry.CostInCents, 0) {
+				curCostMC = int64(math.Round(entry.CostInCents * 1000)) // millicents ($0.00001)
+			}
+			delta := func(suffix string, cur int64) int64 {
+				k := pfx + suffix
+				activeUsageKeys[k] = true
+				prev := st.RecentIDs[k]
+				if cur <= prev {
+					return 0
+				}
+				st.RecentIDs[k] = cur
+				return cur - prev
+			}
+			dIn := delta("in", max(0, entry.InputTokens))
+			dOut := delta("out", max(0, entry.OutputTokens))
+			dCR := delta("cr", max(0, entry.CacheReadTokens))
+			dCW := delta("cw", max(0, entry.CacheWriteTokens))
+			dTurns := delta("turns", max(0, entry.Amount))
+			dCostMC := delta("cost", curCostMC)
+
+			us := TokenUsage{
+				Input:      dIn,
+				Output:     dOut,
+				CacheRead:  dCR,
+				CacheWrite: dCW,
+				Turns:      dTurns,
+			}
+			if dCostMC > 0 {
+				us.Cost = optCost(float64(dCostMC)/100000.0, true)
+			}
+			if us.Total() == 0 && (us.Cost == nil || *us.Cost == 0) {
+				continue
+			}
+			if us.Turns == 0 {
+				us.Turns = 1
+			}
+			if us.Cost == nil {
+				if est, ok := estimateCursorCost(u.prices, model, us); ok {
+					us.Cost = &est
+				}
+			}
+			if cacheCov != nil && cacheCov.covers(cid, ts) {
+				continue
+			}
+			if prev := st.RecentIDs["c:"+cid]; ts > prev {
+				st.RecentIDs["c:"+cid] = ts
+			}
+			if c.CreatedTS > 0 {
+				if prev := st.RecentIDs["cs:"+cid]; prev == 0 || c.CreatedTS < prev {
+					st.RecentIDs["cs:"+cid] = c.CreatedTS
+				}
+			}
+			if ts >= cutoff {
+				u.addBucketLocked(ts, "cursor", model, composerRepo(cid), us)
+			}
+		}
+	}
+
+	// Prune expired bubble keys and stale composer usageData keys.
+	for k, v := range st.RecentIDs {
+		if (strings.HasPrefix(k, "b:") || strings.HasPrefix(k, "s:") || strings.HasPrefix(k, "c:")) && v > 0 && v < cutoff {
+			delete(st.RecentIDs, k)
+		} else if strings.HasPrefix(k, "u:") && !activeUsageKeys[k] {
+			delete(st.RecentIDs, k)
+		}
+	}
+	for k := range st.RecentIDs {
+		if strings.HasPrefix(k, "cs:") {
+			cid := strings.TrimPrefix(k, "cs:")
+			if _, ok := st.RecentIDs["c:"+cid]; !ok {
+				delete(st.RecentIDs, k)
+			}
+		}
+	}
+	st.DBSize = info.Size()
+	st.DBMtime = info.ModTime().UnixNano()
+	st.WALSize = walSize
+	st.WALMtime = walMtime
+	u.dirty = true
+}
+
+// ---------------------------------------------------------------- 2. Local Tokscale / CSV cache
+
+type cursorCacheRow struct {
+	DedupeKey string
+	ConvID    string
+	TS        int64
+	Model     string
+	Usage     TokenUsage
+}
+
+func (u *UsageTracker) scanCursorTokscaleCacheLocked(cacheDir string, cutoff int64, dbCov *cursorSourceCoverage) *cursorSourceCoverage {
+	if cacheDir == "" {
+		return nil
+	}
+	cov := &cursorSourceCoverage{}
+	jsonPath := filepath.Join(cacheDir, "usage.json")
+	if info, err := os.Stat(jsonPath); err == nil && !info.IsDir() {
+		// Authoritative JSON cache present: scan only usage.json (never combine with CSVs).
+		u.scanCursorCacheFileLocked(jsonPath, "cursor-cache:"+jsonPath, info, cutoff, dbCov, cov, parseCursorUsageJSONFile)
+		return cov
+	}
+	entries, err := os.ReadDir(cacheDir)
+	if err != nil {
+		return cov
+	}
+	var csvPaths []string
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if strings.HasPrefix(name, "usage") && strings.HasSuffix(name, ".csv") && !strings.HasPrefix(name, "usage.backup") {
+			csvPaths = append(csvPaths, filepath.Join(cacheDir, name))
+		}
+	}
+	sort.Strings(csvPaths)
+	// Share counted-event dedup state across all usage*.csv exports in cacheDir
+	// while keeping each file's size/mtime fingerprint separate.
+	sharedCSVKey := "cursor-cache-csv:" + filepath.Clean(cacheDir)
+	for _, p := range csvPaths {
+		if info, err := os.Stat(p); err == nil && !info.IsDir() {
+			u.scanCursorCacheFileLocked(p, sharedCSVKey, info, cutoff, dbCov, cov, parseCursorUsageCSVFile)
+		}
+	}
+	return cov
+}
+
+func collectCursorCacheFileCoverage(st *OpenCodeState, cov *cursorSourceCoverage) {
+	if st == nil || cov == nil || len(st.RecentIDs) == 0 {
+		return
+	}
+	spanMin := st.RecentIDs["span_min"]
+	spanMax := st.RecentIDs["span_max"]
+	if spanMin > 0 && spanMax > 0 {
+		cov.addSpan(spanMin, spanMax)
+	}
+	for k, ts := range st.RecentIDs {
+		if ts <= 0 {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(k, "conv:"):
+			cov.addConvTS(strings.TrimPrefix(k, "conv:"), ts)
+		case strings.HasPrefix(k, "cmin:"):
+			cov.addConvTS(strings.TrimPrefix(k, "cmin:"), ts)
+		}
+	}
+}
+
+func (u *UsageTracker) scanCursorCacheFileLocked(
+	path, dedupeStateKey string,
+	info os.FileInfo,
+	cutoff int64,
+	dbCov, cacheCov *cursorSourceCoverage,
+	parser func([]byte, *PriceTable) []cursorCacheRow,
+) {
+	stateKey := "cursor-cache:" + path
+	st := u.state.OpenCode[stateKey]
+	if st != nil && st.DBSize == info.Size() && st.DBMtime == info.ModTime().UnixNano() {
+		// Unchanged file: still surface its persisted covered time span / conversations
+		// so state.vscdb scanning knows this period is covered by the cache.
+		collectCursorCacheFileCoverage(st, cacheCov)
+		return
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	if st == nil {
+		st = &OpenCodeState{RecentIDs: map[string]int64{}}
+		u.state.OpenCode[stateKey] = st
+	}
+	if st.RecentIDs == nil {
+		st.RecentIDs = map[string]int64{}
+	}
+	dedupeSt := st
+	if dedupeStateKey != "" && dedupeStateKey != stateKey {
+		dedupeSt = u.state.OpenCode[dedupeStateKey]
+		if dedupeSt == nil {
+			dedupeSt = &OpenCodeState{RecentIDs: map[string]int64{}}
+			u.state.OpenCode[dedupeStateKey] = dedupeSt
+		}
+		if dedupeSt.RecentIDs == nil {
+			dedupeSt.RecentIDs = map[string]int64{}
+		}
+		// Migrate any legacy per-file CSV dedup keys into the shared CSV dedup map.
+		for k, ts := range st.RecentIDs {
+			if strings.HasPrefix(k, "csv:") {
+				if _, exists := dedupeSt.RecentIDs[k]; !exists {
+					dedupeSt.RecentIDs[k] = ts
+				}
+				delete(st.RecentIDs, k)
+			}
+		}
+	}
+
+	rows := parser(data, u.prices)
+	var spanMin, spanMax int64
+	for _, r := range rows {
+		if r.TS > 0 {
+			if spanMin == 0 || r.TS < spanMin {
+				spanMin = r.TS
+			}
+			if r.TS > spanMax {
+				spanMax = r.TS
+			}
+		}
+		if r.ConvID != "" && r.TS > 0 {
+			if prev := st.RecentIDs["conv:"+r.ConvID]; r.TS > prev {
+				st.RecentIDs["conv:"+r.ConvID] = r.TS
+			}
+			if prev := st.RecentIDs["cmin:"+r.ConvID]; prev == 0 || r.TS < prev {
+				st.RecentIDs["cmin:"+r.ConvID] = r.TS
+			}
+		}
+		if _, done := dedupeSt.RecentIDs[r.DedupeKey]; done {
+			continue
+		}
+		dedupeSt.RecentIDs[r.DedupeKey] = r.TS
+		if r.TS*1000 > dedupeSt.CursorMS {
+			dedupeSt.CursorMS = r.TS * 1000
+		}
+		if dbCov != nil && dbCov.covers(r.ConvID, r.TS) {
+			continue
+		}
+		if r.TS >= cutoff {
+			u.addBucketLocked(r.TS, "cursor", r.Model, "unknown", r.Usage)
+		}
+	}
+	if spanMin > 0 && spanMax > 0 {
+		st.RecentIDs["span_min"] = spanMin
+		st.RecentIDs["span_max"] = spanMax
+	} else {
+		delete(st.RecentIDs, "span_min")
+		delete(st.RecentIDs, "span_max")
+	}
+	for k, ts := range dedupeSt.RecentIDs {
+		if k == "span_min" || k == "span_max" || strings.HasPrefix(k, "conv:") || strings.HasPrefix(k, "cmin:") {
+			continue
+		}
+		if ts > 0 && ts < cutoff {
+			delete(dedupeSt.RecentIDs, k)
+		}
+	}
+	for k, ts := range st.RecentIDs {
+		if strings.HasPrefix(k, "conv:") && ts > 0 && ts < cutoff {
+			cid := strings.TrimPrefix(k, "conv:")
+			delete(st.RecentIDs, k)
+			delete(st.RecentIDs, "cmin:"+cid)
+		}
+	}
+	collectCursorCacheFileCoverage(st, cacheCov)
+	st.DBSize = info.Size()
+	st.DBMtime = info.ModTime().UnixNano()
+	u.dirty = true
+}
+
+func parseFlexibleInt(v any) int64 {
+	switch x := v.(type) {
+	case float64:
+		if math.IsNaN(x) || math.IsInf(x, 0) || x <= 0 {
+			return 0
+		}
+		return min(int64(x), 1_000_000_000_000_000)
+	case string:
+		return parseSQLiteInt64(x)
+	}
+	return 0
+}
+
+func parseFlexibleFloat(v any) (float64, bool) {
+	switch x := v.(type) {
+	case float64:
+		if math.IsNaN(x) || math.IsInf(x, 0) || x < 0 {
+			return 0, false
+		}
+		return x, true
+	case string:
+		s := strings.TrimPrefix(strings.TrimSpace(x), "$")
+		return parseSQLiteOptFloat(s)
+	}
+	return 0, false
+}
+
+// parseCursorUsageJSONFile decodes Tokscale / Cursor dashboard usage.json files
+// (`{"usageEventsDisplay": [...]}` in either object or compact tuple form).
+func parseCursorUsageJSONFile(data []byte, prices *PriceTable) []cursorCacheRow {
+	var doc struct {
+		Rows []json.RawMessage `json:"usageEventsDisplay"`
+	}
+	if json.Unmarshal(data, &doc) != nil || len(doc.Rows) == 0 {
+		return nil
+	}
+	type parsedRow struct {
+		id     string
+		convID string
+		ts     int64
+		model  string
+		usage  TokenUsage
+		rank   float64
+	}
+	var parsed []parsedRow
+	for _, raw := range doc.Rows {
+		raw = bytes.TrimSpace(raw)
+		if len(raw) == 0 {
+			continue
+		}
+		var pr parsedRow
+		var chargedCents float64
+		var hasCharged bool
+		if raw[0] == '{' {
+			var obj map[string]any
+			if json.Unmarshal(raw, &obj) != nil {
+				continue
+			}
+			pr.id = strings.TrimSpace(strAt(obj, "usageEventId"))
+			pr.convID = strings.TrimSpace(strAt(obj, "conversationId"))
+			pr.ts = parseUsageTime(obj["timestamp"])
+			pr.model = strings.TrimSpace(strAt(obj, "model"))
+			chargedCents, hasCharged = parseFlexibleFloat(obj["chargedCents"])
+			if tu, ok := obj["tokenUsage"].(map[string]any); ok {
+				pr.usage = TokenUsage{
+					Input:      parseFlexibleInt(tu["inputTokens"]),
+					Output:     parseFlexibleInt(tu["outputTokens"]),
+					CacheRead:  parseFlexibleInt(tu["cacheReadTokens"]),
+					CacheWrite: parseFlexibleInt(tu["cacheWriteTokens"]),
+					Turns:      1,
+				}
+				if tc, ok := parseFlexibleFloat(tu["totalCents"]); ok {
+					pr.usage.Cost = optCost(tc/100.0, true)
+					pr.rank = tc
+				}
+			}
+		} else if raw[0] == '[' {
+			// Compact tuple: [conversationId, timestamp, model, chargedCents, [in, out, read, write, totalCents]]
+			var arr []any
+			if json.Unmarshal(raw, &arr) != nil || len(arr) < 3 {
+				continue
+			}
+			if s, ok := arr[0].(string); ok {
+				pr.convID = strings.TrimSpace(s)
+			}
+			pr.ts = parseUsageTime(arr[1])
+			if s, ok := arr[2].(string); ok {
+				pr.model = strings.TrimSpace(s)
+			}
+			if len(arr) >= 4 {
+				chargedCents, hasCharged = parseFlexibleFloat(arr[3])
+			}
+			if len(arr) >= 5 {
+				switch tu := arr[4].(type) {
+				case map[string]any:
+					pr.usage = TokenUsage{
+						Input:      parseFlexibleInt(tu["inputTokens"]),
+						Output:     parseFlexibleInt(tu["outputTokens"]),
+						CacheRead:  parseFlexibleInt(tu["cacheReadTokens"]),
+						CacheWrite: parseFlexibleInt(tu["cacheWriteTokens"]),
+						Turns:      1,
+					}
+					if tc, ok := parseFlexibleFloat(tu["totalCents"]); ok {
+						pr.usage.Cost = optCost(tc/100.0, true)
+						pr.rank = tc
+					}
+				case []any:
+					if len(tu) >= 4 {
+						pr.usage = TokenUsage{
+							Input:      parseFlexibleInt(tu[0]),
+							Output:     parseFlexibleInt(tu[1]),
+							CacheRead:  parseFlexibleInt(tu[2]),
+							CacheWrite: parseFlexibleInt(tu[3]),
+							Turns:      1,
+						}
+					}
+					if len(tu) >= 5 {
+						if tc, ok := parseFlexibleFloat(tu[4]); ok {
+							pr.usage.Cost = optCost(tc/100.0, true)
+							pr.rank = tc
+						}
+					}
+				}
+			}
+		}
+		if pr.ts <= 0 || pr.model == "" {
+			continue
+		}
+		if pr.usage.Cost == nil {
+			if hasCharged && chargedCents > 0 {
+				pr.usage.Cost = optCost(chargedCents/100.0, true)
+			} else if pr.usage.Total() > 0 {
+				if est, ok := estimateCursorCost(prices, pr.model, pr.usage); ok {
+					pr.usage.Cost = &est
+				}
+			}
+		}
+		if pr.rank == 0 && hasCharged {
+			pr.rank = chargedCents
+		}
+		if pr.usage.Total() == 0 && (pr.usage.Cost == nil || *pr.usage.Cost == 0) {
+			continue
+		}
+		if pr.usage.Turns == 0 {
+			pr.usage.Turns = 1
+		}
+		parsed = append(parsed, pr)
+	}
+
+	// Deduplicate rows with the same usageEventId (keeping highest tokens/cost),
+	// mirroring CodexBar's CursorLocalJSONReader.
+	byID := map[string]int{}
+	keep := make([]bool, len(parsed))
+	for i := range parsed {
+		keep[i] = true
+		id := parsed[i].id
+		if id == "" {
+			continue
+		}
+		if prev, exists := byID[id]; exists {
+			curTot := parsed[i].usage.Total()
+			prevTot := parsed[prev].usage.Total()
+			if curTot > prevTot || (curTot == prevTot && parsed[i].rank > parsed[prev].rank) {
+				keep[prev] = false
+				byID[id] = i
+			} else {
+				keep[i] = false
+			}
+		} else {
+			byID[id] = i
+		}
+	}
+
+	occ := map[string]int{}
+	var out []cursorCacheRow
+	for i, pr := range parsed {
+		if !keep[i] {
+			continue
+		}
+		var key string
+		if pr.id != "" {
+			key = "id:" + pr.id
+		} else {
+			costMC := int64(0)
+			if pr.usage.Cost != nil {
+				costMC = int64(math.Round(*pr.usage.Cost * 100000))
+			}
+			sig := fmt.Sprintf("%s|%d|%s|%d|%d|%d|%d|%d",
+				pr.convID, pr.ts, pr.model,
+				pr.usage.Input, pr.usage.Output, pr.usage.CacheRead, pr.usage.CacheWrite, costMC)
+			occ[sig]++
+			key = "h:" + fnvKey(fmt.Sprintf("%s#%d", sig, occ[sig]))
+		}
+		out = append(out, cursorCacheRow{
+			DedupeKey: key,
+			ConvID:    pr.convID,
+			TS:        pr.ts,
+			Model:     pr.model,
+			Usage:     pr.usage,
+		})
+	}
+	return out
+}
+
+// parseCursorUsageCSVFile decodes Cursor dashboard CSV exports (standard,
+// cloud-agent, and legacy layouts).
+func parseCursorUsageCSVFile(data []byte, prices *PriceTable) []cursorCacheRow {
+	r := csv.NewReader(bytes.NewReader(data))
+	r.FieldsPerRecord = -1
+	r.LazyQuotes = true
+	header, err := r.Read()
+	if err != nil || len(header) < 6 {
+		return nil
+	}
+	colDate, colModel, colInW, colInWo, colRead, colOut, colCost := -1, -1, -1, -1, -1, -1, -1
+	for i, raw := range header {
+		h := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(raw, "\ufeff")))
+		switch {
+		case h == "date":
+			colDate = i
+		case h == "model":
+			colModel = i
+		case strings.Contains(h, "w/ cache write") || strings.Contains(h, "with cache write"):
+			colInW = i
+		case strings.Contains(h, "w/o cache write") || strings.Contains(h, "without cache write"):
+			colInWo = i
+		case h == "cache read":
+			colRead = i
+		case h == "output tokens" || h == "output":
+			colOut = i
+		case h == "cost" || strings.HasPrefix(h, "cost ("):
+			colCost = i
+		}
+	}
+	if colDate < 0 || colModel < 0 || colInWo < 0 || colOut < 0 {
+		return nil
+	}
+	colAt := func(rec []string, idx int) string {
+		if idx < 0 || idx >= len(rec) {
+			return ""
+		}
+		return strings.TrimSpace(rec[idx])
+	}
+	occ := map[string]int{}
+	var out []cursorCacheRow
+	for {
+		rec, err := r.Read()
+		if err == io.EOF {
+			break
+		}
+		if err != nil || len(rec) == 0 {
+			continue
+		}
+		ts := parseUsageTime(colAt(rec, colDate))
+		model := colAt(rec, colModel)
+		if ts <= 0 || model == "" {
+			continue
+		}
+		inW := parseSQLiteInt64(strings.ReplaceAll(colAt(rec, colInW), ",", ""))
+		inWo := parseSQLiteInt64(strings.ReplaceAll(colAt(rec, colInWo), ",", ""))
+		cacheR := parseSQLiteInt64(strings.ReplaceAll(colAt(rec, colRead), ",", ""))
+		outTok := parseSQLiteInt64(strings.ReplaceAll(colAt(rec, colOut), ",", ""))
+		cacheW := int64(0)
+		if inW > inWo {
+			cacheW = inW - inWo
+		}
+		us := TokenUsage{
+			Input:      inWo,
+			Output:     outTok,
+			CacheRead:  cacheR,
+			CacheWrite: cacheW,
+			Turns:      1,
+		}
+		if colCost >= 0 {
+			cs := strings.TrimPrefix(colAt(rec, colCost), "$")
+			if c, ok := parseSQLiteOptFloat(cs); ok {
+				us.Cost = optCost(c, true)
+			}
+		}
+		if us.Total() == 0 && (us.Cost == nil || *us.Cost == 0) {
+			continue
+		}
+		if us.Cost == nil {
+			if est, ok := estimateCursorCost(prices, model, us); ok {
+				us.Cost = &est
+			}
+		}
+		sig := fmt.Sprintf("%d|%s|%d|%d|%d|%d", ts, model, us.Input, us.Output, us.CacheRead, us.CacheWrite)
+		occ[sig]++
+		out = append(out, cursorCacheRow{
+			DedupeKey: "csv:" + fnvKey(fmt.Sprintf("%s#%d", sig, occ[sig])),
+			TS:        ts,
+			Model:     model,
+			Usage:     us,
+		})
+	}
+	return out
+}
+
+// ---------------------------------------------------------------- 3. cursor-agent JSONL transcripts
+
+func (u *UsageTracker) scanCursorTranscriptFileLocked(path string, cutoff int64) {
+	task, ok := u.prepareFileTaskLocked("cursor-agent", path, cutoff)
+	if !ok {
+		return
+	}
+	ctx := task.ctx
+	offset := task.offset
+	if task.size < offset {
+		offset = 0
+		ctx = ParseCtx{}
+	}
+	// Infer session ID and project slug from path:
+	// ~/.cursor/projects/<project>/agent-transcripts/<session>.jsonl
+	// or ~/.cursor/projects/<project>/agent-transcripts/<session>/<session>.jsonl
+	if ctx.Session == "" {
+		base := strings.TrimSuffix(filepath.Base(path), ".jsonl")
+		if base != "" {
+			ctx.Session = base
+		}
+	}
+	if ctx.Cwd == "" {
+		dir := filepath.Dir(path)
+		if filepath.Base(dir) != "agent-transcripts" {
+			dir = filepath.Dir(dir)
+		}
+		if filepath.Base(dir) == "agent-transcripts" {
+			proj := filepath.Base(filepath.Dir(dir))
+			if slug := cursorProjectSlugRepo(proj); slug != "" && slug != "unknown" {
+				ctx.Cwd = slug
+			}
+		}
+	}
+
+	var out ParseOut
+	if task.size > offset {
+		f, err := os.Open(task.path)
+		if err == nil {
+			if _, err := f.Seek(offset, io.SeekStart); err == nil {
+				br := bufio.NewReaderSize(f, scanBufSize)
+				var scratch []byte
+				consumed := offset
+				for {
+					line, complete, rerr := readLineReuse(br, &scratch)
+					if complete {
+						consumed += int64(len(line))
+						parseCursorAgentLine(line, &ctx, &u.state.Seen, u.prices, &out)
+					} else if rerr == io.EOF {
+						break
+					}
+					if rerr != nil {
+						break
+					}
+				}
+				offset = consumed
+			}
+			_ = f.Close()
+		}
+	}
+	u.applyFileScanResultLocked(fileScanResult{task: task, offset: offset, ctx: ctx, out: out}, cutoff)
+}
+
+// parseCursorAgentLine parses one JSONL line from a Cursor Agent transcript.
+// Never fabricates token counts: only emits a UsageEvent when real token counts
+// or cost fields are present on the line.
+func parseCursorAgentLine(line []byte, ctx *ParseCtx, seen *SeenResponses, prices *PriceTable, out *ParseOut) {
+	line = bytes.TrimSpace(line)
+	if len(line) < 2 || line[0] != '{' {
+		return
+	}
+	var v map[string]any
+	if json.Unmarshal(line, &v) != nil {
+		return
+	}
+	setNonEmpty(&ctx.Session, firstNonEmpty(strAt(v, "sessionId"), firstNonEmpty(strAt(v, "conversation_id"), strAt(v, "conversationId"))))
+	setNonEmpty(&ctx.Cwd, firstNonEmpty(strAt(v, "cwd"), strAt(v, "workspace")))
+	setNonEmpty(&ctx.Title, strAt(v, "title"))
+
+	role := strings.ToLower(strings.TrimSpace(strAt(v, "role")))
+	if role == "" {
+		role = strings.ToLower(strings.TrimSpace(strAt(v, "type")))
+	}
+	switch role {
+	case "user":
+		ctx.TurnOpen = true
+	case "assistant":
+		stop := strAt(v, "stop_reason")
+		if stop == "" {
+			stop = strAt(v, "message", "stop_reason")
+		}
+		if stop == "tool_use" || stop == "tool_calls" {
+			ctx.TurnOpen = true
+		} else if stop != "" {
+			ctx.TurnOpen = false
+		}
+	}
+
+	ts := parseUsageTime(v["timestamp"])
+	if ts == 0 {
+		ts = parseUsageTime(v["createdAt"])
+	}
+	if ts == 0 {
+		ts = parseUsageTime(v["created_at"])
+	}
+	updateSpan(ctx, ts)
+
+	model := firstNonEmpty(strAt(v, "model"), firstNonEmpty(strAt(v, "message", "model"), strAt(v, "modelInfo", "modelName")))
+	setNonEmpty(&ctx.Model, model)
+
+	// Locate usage map if present (top-level usage / tokenUsage / token_usage /
+	// tokenCount, message.usage, or top-level snake_case token fields).
+	uObj := extractCursorUsageMap(v)
+	if uObj == nil {
+		return
+	}
+	us := parseCursorUsageObj(uObj)
+	if us.Total() == 0 && (us.Cost == nil || *us.Cost == 0) {
+		return
+	}
+
+	dedupeID := firstNonEmpty(
+		strAt(v, "generation_id"),
+		firstNonEmpty(strAt(v, "generationId"), firstNonEmpty(strAt(v, "requestId"), strAt(v, "message", "id"))),
+	)
+	if dedupeID != "" {
+		key := "cursor-agent:" + ctx.Session + "/" + dedupeID
+		if contains(ctx.LastIDs, key) {
+			return
+		}
+		ctx.LastIDs = append(ctx.LastIDs, key)
+		if len(ctx.LastIDs) > 8 {
+			ctx.LastIDs = ctx.LastIDs[len(ctx.LastIDs)-8:]
+		}
+		if seen != nil && !seen.First(key, ts) {
+			return
+		}
+	}
+
+	if us.Cost == nil {
+		if est, ok := estimateCursorCost(prices, firstNonEmpty(model, ctx.Model), us); ok {
+			us.Cost = &est
+		}
+	}
+	emitUsage(ctx, out, ts, model, us)
+}
+
+func extractCursorUsageMap(v map[string]any) map[string]any {
+	for _, path := range [][]string{
+		{"tokenUsage"},
+		{"token_usage"},
+		{"tokenCount"},
+		{"usage"},
+		{"message", "usage"},
+		{"message", "tokenUsage"},
+	} {
+		if m, ok := mapAt(v, path...).(map[string]any); ok {
+			return m
+		}
+	}
+	if v["input_tokens"] != nil || v["output_tokens"] != nil || v["inputTokens"] != nil || v["outputTokens"] != nil {
+		return v
+	}
+	return nil
+}
+
+func parseCursorUsageObj(uObj map[string]any) TokenUsage {
+	firstInt := func(keys ...string) int64 {
+		for _, k := range keys {
+			if n := parseFlexibleInt(uObj[k]); n > 0 {
+				return n
+			}
+		}
+		return 0
+	}
+	us := TokenUsage{
+		Input:      firstInt("inputTokens", "input_tokens"),
+		Output:     firstInt("outputTokens", "output_tokens"),
+		CacheRead:  firstInt("cacheReadTokens", "cache_read_tokens", "cache_read_input_tokens"),
+		CacheWrite: firstInt("cacheWriteTokens", "cache_write_tokens", "cacheCreationTokens", "cache_creation_input_tokens"),
+		Reasoning:  firstInt("reasoningTokens", "reasoning_tokens", "thoughtTokens", "thinking_tokens"),
+		Turns:      1,
+	}
+	if c, ok := parseFlexibleFloat(uObj["totalCents"]); ok && c > 0 {
+		us.Cost = optCost(c/100.0, true)
+	} else if c, ok := parseFlexibleFloat(uObj["costInCents"]); ok && c > 0 {
+		us.Cost = optCost(c/100.0, true)
+	} else if c, ok := parseFlexibleFloat(uObj["costUsd"]); ok && c > 0 {
+		us.Cost = optCost(c, true)
+	} else if c, ok := parseFlexibleFloat(uObj["cost"]); ok && c > 0 {
+		us.Cost = optCost(c, true)
+	}
+	return us
+}
+
+// ---------------------------------------------------------------- 4. cursor-agent store.db
+
+const (
+	cursorStoreProbeSQL = "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('meta','blobs');"
+	cursorStoreMetaSQL  = "SELECT value FROM meta WHERE key = '0' LIMIT 1;"
+	cursorStoreBlobsSQL = `SELECT id, replace(replace(CAST(data AS TEXT), char(30), ' '), char(31), ' ') FROM blobs
+		WHERE json_valid(CAST(data AS TEXT)) AND (
+			instr(CAST(data AS TEXT), 'inputTokens') > 0 OR
+			instr(CAST(data AS TEXT), 'input_tokens') > 0 OR
+			instr(CAST(data AS TEXT), 'outputTokens') > 0 OR
+			instr(CAST(data AS TEXT), 'output_tokens') > 0 OR
+			instr(CAST(data AS TEXT), 'totalCents') > 0
+		);`
+)
+
+func (u *UsageTracker) scanCursorChatStoreLocked(dbPath string, cutoff int64) {
+	info, err := os.Stat(dbPath)
+	if err != nil || info.IsDir() {
+		return
+	}
+	var walSize, walMtime int64
+	if wi, err := os.Stat(dbPath + "-wal"); err == nil {
+		walSize, walMtime = wi.Size(), wi.ModTime().UnixNano()
+	}
+	stateKey := "cursor-agent:" + dbPath
+	st := u.state.OpenCode[stateKey]
+	if st != nil && st.DBSize == info.Size() && st.DBMtime == info.ModTime().UnixNano() &&
+		st.WALSize == walSize && st.WALMtime == walMtime {
+		return
+	}
+	probeRaw, err := runCursorSQLite(dbPath, cursorStoreProbeSQL)
+	if err != nil {
+		return
+	}
+	hasMeta, hasBlobs := false, false
+	for _, r := range splitSQLiteASCII(probeRaw) {
+		if len(r) == 0 {
+			continue
+		}
+		switch strings.TrimSpace(r[0]) {
+		case "meta":
+			hasMeta = true
+		case "blobs":
+			hasBlobs = true
+		}
+	}
+	if !hasBlobs {
+		return
+	}
+	if st == nil {
+		st = &OpenCodeState{RecentIDs: map[string]int64{}}
+		u.state.OpenCode[stateKey] = st
+	}
+	if st.RecentIDs == nil {
+		st.RecentIDs = map[string]int64{}
+	}
+
+	var defaultModel, defaultCwd string
+	var defaultTS int64
+	if hasMeta {
+		if raw, err := runCursorSQLite(dbPath, cursorStoreMetaSQL); err == nil {
+			for _, r := range splitSQLiteASCII(raw) {
+				if len(r) == 0 {
+					continue
+				}
+				metaText := strings.TrimSpace(r[0])
+				var metaBytes []byte
+				if strings.HasPrefix(metaText, "{") {
+					metaBytes = []byte(metaText)
+				} else if decoded, derr := hex.DecodeString(metaText); derr == nil {
+					metaBytes = decoded
+				}
+				var m map[string]any
+				if len(metaBytes) > 0 && json.Unmarshal(metaBytes, &m) == nil {
+					defaultModel = firstNonEmpty(strAt(m, "lastUsedModel"), strAt(m, "model"))
+					defaultCwd = firstNonEmpty(strAt(m, "cwd"), strAt(m, "workspacePath"))
+					defaultTS = parseUsageTime(m["createdAt"])
+				}
+			}
+		}
+	}
+
+	if raw, err := runCursorSQLite(dbPath, cursorStoreBlobsSQL); err == nil {
+		for _, r := range splitSQLiteASCII(raw) {
+			if len(r) < 2 {
+				continue
+			}
+			blobID := strings.TrimSpace(r[0])
+			if blobID == "" {
+				continue
+			}
+			if _, done := st.RecentIDs[blobID]; done {
+				continue
+			}
+			var v map[string]any
+			if json.Unmarshal([]byte(r[1]), &v) != nil {
+				continue
+			}
+			uObj := extractCursorUsageMap(v)
+			if uObj == nil {
+				continue
+			}
+			us := parseCursorUsageObj(uObj)
+			if us.Total() == 0 && (us.Cost == nil || *us.Cost == 0) {
+				continue
+			}
+			model := firstNonEmpty(strAt(v, "model"), firstNonEmpty(strAt(v, "message", "model"), defaultModel))
+			if us.Cost == nil {
+				if est, ok := estimateCursorCost(u.prices, model, us); ok {
+					us.Cost = &est
+				}
+			}
+			ts := parseUsageTime(v["timestamp"])
+			if ts == 0 {
+				ts = parseUsageTime(v["createdAt"])
+			}
+			if ts == 0 {
+				ts = defaultTS
+			}
+			if ts == 0 {
+				ts = info.ModTime().Unix()
+			}
+			st.RecentIDs[blobID] = ts
+			if ts >= cutoff {
+				u.addBucketLocked(ts, "cursor-agent", model, repoLabel(defaultCwd), us)
+			}
+		}
+	}
+
+	for k, ts := range st.RecentIDs {
+		if ts > 0 && ts < cutoff {
+			delete(st.RecentIDs, k)
+		}
+	}
+	st.DBSize = info.Size()
+	st.DBMtime = info.ModTime().UnixNano()
+	st.WALSize = walSize
+	st.WALMtime = walMtime
+	u.dirty = true
+}
+
+// ---------------------------------------------------------------- optional quota
+
+type cursorLocalAuthInfo struct {
+	Email              string
+	Plan               string
+	SubscriptionStatus string
+	UserID             string
+	AccessToken        string // NEVER printed, logged, or persisted
+	TokenEncrypted     bool
+	TokenExpired       bool
+}
+
+func parseCursorJWTPayload(token string) (userID, email string, exp int64, ok bool) {
+	parts := strings.Split(strings.TrimSpace(token), ".")
+	if len(parts) < 2 {
+		return "", "", 0, false
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return "", "", 0, false
+	}
+	var payload struct {
+		Sub   string  `json:"sub"`
+		Email string  `json:"email"`
+		Exp   float64 `json:"exp"`
+	}
+	if json.Unmarshal(raw, &payload) != nil {
+		return "", "", 0, false
+	}
+	sub := strings.TrimSpace(payload.Sub)
+	if i := strings.LastIndexByte(sub, '|'); i >= 0 {
+		sub = sub[i+1:]
+	}
+	if sub == "" {
+		return "", "", 0, false
+	}
+	for i := 0; i < len(sub); i++ {
+		c := sub[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') {
+			return "", "", 0, false
+		}
+	}
+	return sub, strings.TrimSpace(payload.Email), int64(payload.Exp), true
+}
+
+// readCursorLocalAuth reads non-secret local account metadata and any local
+// plaintext JWT (never triggering OS Keychain prompts or reading browser
+// cookies, and never logging/printing tokens).
+func readCursorLocalAuth(home string, now int64) cursorLocalAuthInfo {
+	if home == "" {
+		home = homeDir()
+	}
+	var info cursorLocalAuthInfo
+
+	tryToken := func(tok string) {
+		tok = strings.TrimSpace(tok)
+		if tok == "" {
+			return
+		}
+		if strings.HasPrefix(tok, "cursor-safe-storage:") {
+			info.TokenEncrypted = true
+			return
+		}
+		uid, email, exp, ok := parseCursorJWTPayload(tok)
+		if !ok {
+			return
+		}
+		if info.Email == "" && email != "" {
+			info.Email = email
+		}
+		if exp > 0 && exp <= now+60 {
+			info.TokenExpired = true
+			return
+		}
+		if info.AccessToken == "" {
+			info.UserID = uid
+			info.AccessToken = tok
+		}
+	}
+
+	// 1. cursor-agent CLI auth file (~/.config/cursor/auth.json).
+	if data, err := os.ReadFile(cursorAgentAuthPath(home)); err == nil {
+		var doc struct {
+			AccessToken string `json:"accessToken"`
+		}
+		if json.Unmarshal(data, &doc) == nil {
+			tryToken(doc.AccessToken)
+		}
+	}
+
+	// 2. Cursor IDE state.vscdb ItemTable metadata + optional plaintext token.
+	const authSQL = "SELECT key, CAST(value AS TEXT) FROM ItemTable WHERE key IN (" +
+		"'cursorAuth/cachedEmail','cursorAuth/stripeMembershipType','cursorAuth/stripeSubscriptionStatus','cursorAuth/accessToken');"
+	for _, dbPath := range cursorStateDBPaths(home) {
+		raw, err := runCursorSQLite(dbPath, authSQL)
+		if err != nil {
+			continue
+		}
+		for _, r := range splitSQLiteASCII(raw) {
+			if len(r) < 2 {
+				continue
+			}
+			k := strings.TrimSpace(r[0])
+			v := strings.TrimSpace(r[1])
+			switch k {
+			case "cursorAuth/cachedEmail":
+				if info.Email == "" {
+					info.Email = v
+				}
+			case "cursorAuth/stripeMembershipType":
+				if info.Plan == "" {
+					info.Plan = v
+				}
+			case "cursorAuth/stripeSubscriptionStatus":
+				if info.SubscriptionStatus == "" {
+					info.SubscriptionStatus = v
+				}
+			case "cursorAuth/accessToken":
+				tryToken(v)
+			}
+		}
+		// Optional fallback for plan from sibling molten/account-plan.json.
+		if info.Plan == "" {
+			cursorRoot := filepath.Dir(filepath.Dir(filepath.Dir(dbPath)))
+			if pdata, err := os.ReadFile(filepath.Join(cursorRoot, "molten", "account-plan.json")); err == nil {
+				var mp struct {
+					Type string `json:"type"`
+				}
+				if json.Unmarshal(pdata, &mp) == nil && strings.TrimSpace(mp.Type) != "" {
+					info.Plan = strings.TrimSpace(mp.Type)
+				}
+			}
+		}
+	}
+	return info
+}
+
+func fetchCursorUsageSummary(userID, token string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), quotaProbeTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://cursor.com/api/usage-summary", nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Cookie", fmt.Sprintf("WorkosCursorSessionToken=%s%%3A%%3A%s", userID, token))
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "agent-coord")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	return body, nil
+}
+
+// parseCursorUsageSummaryJSON decodes Cursor's /api/usage-summary payload into
+// AccountQuota windows and payable/on-demand metadata.
+func parseCursorUsageSummaryJSON(raw []byte, q *AccountQuota) bool {
+	type centsBlock struct {
+		Enabled          *bool    `json:"enabled"`
+		Used             *float64 `json:"used"`
+		Limit            *float64 `json:"limit"`
+		Remaining        *float64 `json:"remaining"`
+		AutoPercentUsed  *float64 `json:"autoPercentUsed"`
+		APIPercentUsed   *float64 `json:"apiPercentUsed"`
+		TotalPercentUsed *float64 `json:"totalPercentUsed"`
+	}
+	var doc struct {
+		BillingCycleStart string `json:"billingCycleStart"`
+		BillingCycleEnd   string `json:"billingCycleEnd"`
+		MembershipType    string `json:"membershipType"`
+		IndividualUsage   *struct {
+			Plan     *centsBlock `json:"plan"`
+			OnDemand *centsBlock `json:"onDemand"`
+			Overall  *centsBlock `json:"overall"`
+		} `json:"individualUsage"`
+		TeamUsage *struct {
+			OnDemand *centsBlock `json:"onDemand"`
+			Pooled   *centsBlock `json:"pooled"`
+		} `json:"teamUsage"`
+	}
+	if json.Unmarshal(raw, &doc) != nil {
+		return false
+	}
+	if doc.MembershipType != "" {
+		q.Plan = doc.MembershipType
+	}
+	startTS := parseUsageTime(doc.BillingCycleStart)
+	endTS := parseUsageTime(doc.BillingCycleEnd)
+	winSec := int64(30 * 86400)
+	if startTS > 0 && endTS > startTS {
+		winSec = endTS - startTS
+	}
+
+	var planPct *float64
+	var planDetail string
+	var autoPct, apiPct *float64
+
+	if doc.IndividualUsage != nil && doc.IndividualUsage.Plan != nil {
+		p := doc.IndividualUsage.Plan
+		if p.AutoPercentUsed != nil {
+			v := clamp(*p.AutoPercentUsed, 0, 100)
+			autoPct = &v
+		}
+		if p.APIPercentUsed != nil {
+			v := clamp(*p.APIPercentUsed, 0, 100)
+			apiPct = &v
+		}
+		switch {
+		case p.TotalPercentUsed != nil:
+			v := clamp(*p.TotalPercentUsed, 0, 100)
+			planPct = &v
+		case p.Used != nil && p.Limit != nil && *p.Limit > 0:
+			v := clamp((*p.Used / *p.Limit)*100.0, 0, 100)
+			planPct = &v
+		case autoPct != nil && apiPct != nil:
+			v := clamp((*autoPct+*apiPct)/2.0, 0, 100)
+			planPct = &v
+		case apiPct != nil:
+			planPct = apiPct
+		case autoPct != nil:
+			planPct = autoPct
+		}
+		if p.Used != nil && p.Limit != nil && *p.Limit > 0 {
+			planDetail = fmt.Sprintf("$%.2f / $%.2f", *p.Used/100.0, *p.Limit/100.0)
+		}
+	}
+	if planPct == nil && doc.IndividualUsage != nil && doc.IndividualUsage.Overall != nil {
+		o := doc.IndividualUsage.Overall
+		if o.Used != nil && o.Limit != nil && *o.Limit > 0 {
+			v := clamp((*o.Used / *o.Limit)*100.0, 0, 100)
+			planPct = &v
+			planDetail = fmt.Sprintf("$%.2f / $%.2f", *o.Used/100.0, *o.Limit/100.0)
+		}
+	}
+	if planPct == nil && doc.TeamUsage != nil && doc.TeamUsage.Pooled != nil {
+		t := doc.TeamUsage.Pooled
+		if t.Used != nil && t.Limit != nil && *t.Limit > 0 {
+			v := clamp((*t.Used / *t.Limit)*100.0, 0, 100)
+			planPct = &v
+			planDetail = fmt.Sprintf("team pool $%.2f / $%.2f", *t.Used/100.0, *t.Limit/100.0)
+		}
+	}
+
+	if planPct != nil {
+		used := round(*planPct, 1)
+		q.Windows = append(q.Windows, QuotaWindow{
+			Name:      "monthly",
+			Remaining: round(100-used, 1),
+			Used:      used,
+			WindowSec: winSec,
+			ResetsAt:  endTS,
+			ResetText: doc.BillingCycleEnd,
+			Detail:    planDetail,
+		})
+	}
+	if autoPct != nil {
+		used := round(*autoPct, 1)
+		q.Windows = append(q.Windows, QuotaWindow{
+			Group:     "auto",
+			Name:      "monthly",
+			Remaining: round(100-used, 1),
+			Used:      used,
+			WindowSec: winSec,
+			ResetsAt:  endTS,
+			ResetText: doc.BillingCycleEnd,
+		})
+	}
+	if apiPct != nil {
+		used := round(*apiPct, 1)
+		q.Windows = append(q.Windows, QuotaWindow{
+			Group:     "api",
+			Name:      "monthly",
+			Remaining: round(100-used, 1),
+			Used:      used,
+			WindowSec: winSec,
+			ResetsAt:  endTS,
+			ResetText: doc.BillingCycleEnd,
+		})
+	}
+
+	var od *centsBlock
+	if doc.IndividualUsage != nil && doc.IndividualUsage.OnDemand != nil {
+		od = doc.IndividualUsage.OnDemand
+	} else if doc.TeamUsage != nil && doc.TeamUsage.OnDemand != nil {
+		od = doc.TeamUsage.OnDemand
+	}
+	if od != nil && (od.Enabled != nil || od.Used != nil || od.Limit != nil) {
+		enabled := od.Enabled == nil || *od.Enabled
+		usedUSD := 0.0
+		if od.Used != nil && *od.Used > 0 {
+			usedUSD = round(*od.Used/100.0, 2)
+		}
+		p := &QuotaPayable{
+			Enabled:  enabled,
+			Mode:     "off",
+			Currency: "USD",
+			UsedUSD:  usedUSD,
+		}
+		if enabled {
+			if od.Limit != nil && *od.Limit > 0 {
+				lim := round(*od.Limit/100.0, 2)
+				p.LimitUSD = &lim
+				p.Mode = "capped"
+				p.SpendLimitReached = usedUSD >= lim
+				p.Summary = fmt.Sprintf("on-demand $%.2f / $%.2f", usedUSD, lim)
+			} else {
+				p.Mode = "unlimited"
+				p.Summary = fmt.Sprintf("on-demand $%.2f used", usedUSD)
+			}
+		} else {
+			p.Summary = "on-demand off"
+		}
+		q.Payable = p
+	}
+	return len(q.Windows) > 0 || q.Plan != ""
+}
+
+// fetchCursorQuota probes Cursor's subscription quota using local non-browser
+// credentials (plaintext JWT from cursor-agent auth.json or state.vscdb), and
+// falls back cleanly to local non-secret state.vscdb metadata when the desktop
+// token is OS-encrypted or live API access is unavailable.
+func fetchCursorQuota(name string, cfg *QuotaAccountConfig, now int64) AccountQuota {
+	q := AccountQuota{Name: name, Provider: "cursor", Source: "local-auth", FetchedAt: now}
+	home := homeDir()
+	if cfg != nil && cfg.ConfigDir != "" {
+		home = cfg.ConfigDir
+	}
+	auth := readCursorLocalAuth(home, now)
+	if auth.Email != "" {
+		q.Account = auth.Email
+	}
+	if auth.Plan != "" {
+		q.Plan = auth.Plan
+	}
+
+	if auth.AccessToken != "" && auth.UserID != "" && quotaCursorAPI != nil {
+		body, err := quotaCursorAPI(auth.UserID, auth.AccessToken)
+		if err == nil && parseCursorUsageSummaryJSON(body, &q) {
+			classifyQuota(&q)
+			return q
+		}
+		if err != nil {
+			q.Note = fmt.Sprintf("live cursor usage-summary failed: %v", err)
+		}
+	}
+
+	if auth.Email != "" || auth.Plan != "" {
+		q.Source = "local-state"
+		if q.Note == "" {
+			switch {
+			case auth.TokenEncrypted:
+				q.Note = "local Cursor token is OS-encrypted; live quota requires plaintext cursor-agent auth"
+			case auth.TokenExpired:
+				q.Note = "local Cursor access token expired"
+			default:
+				q.Note = "local Cursor account metadata only (no plaintext access token)"
+			}
+		}
+		if auth.SubscriptionStatus != "" {
+			q.Note += " (subscription: " + auth.SubscriptionStatus + ")"
+		}
+		classifyQuota(&q)
+		return q
+	}
+
+	q.Error = "cursor auth not found"
+	classifyQuota(&q)
+	return q
+}

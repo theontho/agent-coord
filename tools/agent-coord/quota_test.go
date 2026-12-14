@@ -319,3 +319,98 @@ func TestQuotaPacePayableAndBreakdown(t *testing.T) {
 		t.Fatalf("unexpected codex payable: %+v", cx.Payable)
 	}
 }
+
+func TestQuotaOptionalProvidersExplicitFilterAndConfig(t *testing.T) {
+	// DefaultQuotaProviders must remain the 5 core providers (excluding optional gemini/cursor).
+	if contains(DefaultQuotaProviders, "gemini") || contains(DefaultQuotaProviders, "cursor") {
+		t.Fatalf("DefaultQuotaProviders should exclude optional gemini/cursor, got %v", DefaultQuotaProviders)
+	}
+	for _, p := range []string{"gemini", "cursor"} {
+		if !contains(SupportedQuotaProviders, p) {
+			t.Fatalf("SupportedQuotaProviders missing %q: %v", p, SupportedQuotaProviders)
+		}
+	}
+
+	// Without filter or config, only DefaultQuotaProviders are targeted.
+	defTargets := resolveQuotaTargets(nil, "")
+	assertEq(t, len(defTargets), len(DefaultQuotaProviders))
+	for _, tgt := range defTargets {
+		if tgt.provider == "gemini" || tgt.provider == "cursor" {
+			t.Fatalf("unexpected optional provider %q in default targets", tgt.provider)
+		}
+	}
+
+	// Explicit --provider filters must reach gemini and cursor.
+	gemTargets := resolveQuotaTargets(nil, "gemini")
+	assertEq(t, len(gemTargets), 1)
+	assertEq(t, gemTargets[0].name, "gemini")
+	assertEq(t, gemTargets[0].provider, "gemini")
+
+	curTargets := resolveQuotaTargets(nil, "cursor")
+	assertEq(t, len(curTargets), 1)
+	assertEq(t, curTargets[0].name, "cursor")
+	assertEq(t, curTargets[0].provider, "cursor")
+
+	bothTargets := resolveQuotaTargets(nil, "gemini,cursor")
+	assertEq(t, len(bothTargets), 2)
+
+	// Configured [quota.accounts.*] for gemini and cursor must pass loadConfig validation
+	// without errors and be included in resolveQuotaTargets, while invalid providers fail.
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("USERPROFILE", dir)
+	cfgPath := filepath.Join(dir, "config.toml")
+	cfgBody := `
+[quota.accounts.gem-work]
+provider = "gemini"
+config_dir = "` + filepath.ToSlash(filepath.Join(dir, "gem-home")) + `"
+
+[quota.accounts.cur-pro]
+provider = "cursor"
+config_dir = "` + filepath.ToSlash(filepath.Join(dir, "cur-home")) + `"
+
+[quota.accounts.bad]
+provider = "unknown-prov"
+`
+	if err := os.WriteFile(cfgPath, []byte(cfgBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := loadConfig(cfgPath)
+	assertEq(t, len(cfg.Errors), 1) // only "bad" should error
+	if !strings.Contains(cfg.Errors[0], "quota.accounts.bad.provider") {
+		t.Fatalf("unexpected config error: %v", cfg.Errors)
+	}
+	if cfg.Quota.Accounts["gem-work"] == nil || cfg.Quota.Accounts["gem-work"].Provider != "gemini" {
+		t.Fatalf("expected gem-work gemini account, got %+v", cfg.Quota.Accounts)
+	}
+	if cfg.Quota.Accounts["cur-pro"] == nil || cfg.Quota.Accounts["cur-pro"].Provider != "cursor" {
+		t.Fatalf("expected cur-pro cursor account, got %+v", cfg.Quota.Accounts)
+	}
+
+	// End-to-end collectQuotas with explicit --provider cursor on configured account.
+	now := int64(1797200000)
+	curHome := filepath.Join(dir, "cur-home")
+	authPath := filepath.Join(curHome, ".config", "cursor", "auth.json")
+	if err := os.MkdirAll(filepath.Dir(authPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	jwt := makeFakeCursorJWT(t, "auth0|user_cfg1", "cfg@example.com", now+3600)
+	if err := os.WriteFile(authPath, []byte(`{"accessToken":"`+jwt+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	setConst(t, &quotaCachePath, func() string { return filepath.Join(dir, "quota-cache.json") })
+	setConst(t, &quotaCursorAPI, func(uid, tok string) ([]byte, error) {
+		return []byte(`{
+			"billingCycleEnd": "2027-01-01T00:00:00Z",
+			"membershipType": "pro",
+			"individualUsage": {"plan": {"enabled": true, "used": 200, "limit": 1000, "totalPercentUsed": 20.0}}
+		}`), nil
+	})
+
+	rep := collectQuotas(cfg, "cursor", true, false, nil, now)
+	assertEq(t, len(rep.Accounts), 1)
+	assertEq(t, rep.Accounts[0].Name, "cur-pro")
+	assertEq(t, rep.Accounts[0].Provider, "cursor")
+	assertEq(t, rep.Accounts[0].Account, "cfg@example.com")
+	assertEq(t, rep.Accounts[0].Status, "ok")
+}

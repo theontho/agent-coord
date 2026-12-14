@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -22,7 +23,7 @@ import (
 )
 
 const (
-	usageStateVersion = 1
+	usageStateVersion = 2
 	usageBucketSec    = 900 // 15-minute UTC buckets
 	usageRetentionDay = 365
 	usageScanInterval = 30.0 // background service scan interval (seconds)
@@ -472,6 +473,11 @@ func (u *UsageTracker) Scan(now int64) {
 	}
 	cutoff := now - int64(u.opts.Retention)*86400
 
+	// 0. Load agy conversation workspace/title/parent metadata so agy sessions
+	//    resolve real repo names instead of "unknown" (both pre- and post-scan).
+	agyMeta := u.loadAgyMetadataLocked()
+	u.applyAgyMetadataLocked(agyMeta)
+
 	// 1. Discover changed JSONL / JSON log files in deterministic order.
 	ompSessions := filepath.Join(u.opts.HomeDir, ".omp", "agent", "sessions")
 	seenFiles := map[string]bool{}
@@ -483,7 +489,16 @@ func (u *UsageTracker) Scan(now int64) {
 				continue
 			}
 			seenFiles[path] = true
+			switch pat.kind {
+			case "agy":
+				u.transferAgyConversationLocked(path)
+			case "grok":
+				u.transferGrokSessionLocked(path)
+			}
 			if task, ok := u.prepareFileTaskLocked(pat.kind, path, cutoff); ok {
+				if pat.kind == "agy" {
+					applyAgyMetaToTask(agyMeta, path, &task.ctx)
+				}
 				tasks = append(tasks, task)
 			}
 		}
@@ -534,6 +549,17 @@ func (u *UsageTracker) Scan(now int64) {
 		}
 	}
 
+	// 2b. Scan additional coding-agent surfaces (VS Code Copilot Chat, Gemini CLI,
+	//     Cursor IDE/CLI, Grok Build Desktop, Amp, Hermes, and Desktop IDE apps).
+	u.scanVSCodeCopilotLocked(cutoff)
+	u.scanGeminiCLILocked(cutoff)
+	u.scanCursorLocked(cutoff)
+	u.scanExtraAgentsLocked(cutoff)
+	u.scanDesktopAppsLocked(cutoff)
+
+	// 2c. Apply agy workspace/title/parent metadata to any newly discovered agy sessions.
+	u.applyAgyMetadataLocked(agyMeta)
+
 	// 3. Prune expired dedup keys and buckets.
 	u.state.Seen.Prune(now - seenRetentionSec)
 	for k, b := range u.state.Buckets {
@@ -544,6 +570,212 @@ func (u *UsageTracker) Scan(now int64) {
 	}
 	u.lastScan = now
 	u.saveLocked()
+}
+
+type agyMetaEntry struct {
+	Cwd    string
+	Title  string
+	Parent string
+}
+
+// loadAgyMetadataLocked reads workspace paths, titles, and parent conversation
+// IDs for agy sessions from ~/.gemini/antigravity-cli/history.jsonl and
+// ~/.gemini/antigravity-cli/conversation_summaries.db (read-only).
+func (u *UsageTracker) loadAgyMetadataLocked() map[string]agyMetaEntry {
+	out := map[string]agyMetaEntry{}
+	if u.opts.HomeDir == "" {
+		return out
+	}
+	base := filepath.Join(u.opts.HomeDir, ".gemini", "antigravity-cli")
+
+	// 1. Plaintext history.jsonl (conversationId + workspace).
+	histPath := filepath.Join(base, "history.jsonl")
+	if f, err := os.Open(histPath); err == nil {
+		br := bufio.NewReaderSize(f, 64*1024)
+		for {
+			line, rerr := br.ReadBytes('\n')
+			if len(line) > 0 {
+				var row struct {
+					ConversationID string `json:"conversationId"`
+					Workspace      string `json:"workspace"`
+				}
+				if json.Unmarshal(line, &row) == nil && row.ConversationID != "" && row.Workspace != "" {
+					e := out[row.ConversationID]
+					if e.Cwd == "" {
+						e.Cwd = row.Workspace
+					}
+					out[row.ConversationID] = e
+				}
+			}
+			if rerr != nil {
+				break
+			}
+		}
+		f.Close()
+	}
+
+	// 2. SQLite conversation_summaries.db (workspace_uris, title, parent_conversation_id).
+	//    sqlite3RunFn uses -ascii mode: columns separated by \x1f, rows by \x1e.
+	dbPath := filepath.Join(base, "conversation_summaries.db")
+	if _, err := os.Stat(dbPath); err == nil {
+		const sql = `SELECT conversation_id, replace(replace(title, char(30), ' '), char(31), ' '), replace(replace(workspace_uris, char(30), ''), char(31), ''), parent_conversation_id FROM conversation_summaries;`
+		raw, err := sqlite3RunFn(dbPath, sql)
+		if err == nil && len(raw) > 0 {
+			for _, rec := range strings.Split(string(raw), "\x1e") {
+				if rec == "" {
+					continue
+				}
+				cols := strings.Split(rec, "\x1f")
+				if len(cols) < 4 {
+					continue
+				}
+				id := strings.TrimSpace(cols[0])
+				if id == "" {
+					continue
+				}
+				title := strings.TrimSpace(cols[1])
+				uris := strings.TrimSpace(cols[2])
+				parent := strings.TrimSpace(cols[3])
+				e := out[id]
+				if title != "" && e.Title == "" {
+					e.Title = title
+				}
+				if parent != "" && e.Parent == "" {
+					e.Parent = parent
+				}
+				if ws := firstAgyWorkspaceURI(uris); ws != "" {
+					e.Cwd = ws
+				}
+				out[id] = e
+			}
+		}
+	}
+
+	// 3. For subagents whose workspace is a temporary antigravity-cli worktree,
+	//    inherit the root parent's workspace path so they group under the real repo.
+	for id, e := range out {
+		if e.Parent == "" {
+			continue
+		}
+		if e.Cwd != "" && !strings.Contains(filepath.ToSlash(e.Cwd), "/antigravity-cli/worktrees/") {
+			continue
+		}
+		cur := e.Parent
+		for depth := 0; depth < 8 && cur != ""; depth++ {
+			p, ok := out[cur]
+			if !ok {
+				break
+			}
+			if p.Cwd != "" && !strings.Contains(filepath.ToSlash(p.Cwd), "/antigravity-cli/worktrees/") {
+				e.Cwd = p.Cwd
+				out[id] = e
+				break
+			}
+			cur = p.Parent
+		}
+	}
+	return out
+}
+
+func firstAgyWorkspaceURI(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	var uris []string
+	if err := json.Unmarshal([]byte(raw), &uris); err != nil || len(uris) == 0 {
+		return ""
+	}
+	for _, u := range uris {
+		if p := decodeAgyFileURI(u); p != "" {
+			return p
+		}
+	}
+	return ""
+}
+
+func decodeAgyFileURI(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if !strings.Contains(raw, "://") {
+		return raw
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Scheme != "file" {
+		return ""
+	}
+	p, err := url.PathUnescape(parsed.Path)
+	if err != nil {
+		p = parsed.Path
+	}
+	// Strip leading "/" before Windows drive letters like "/C:/Users/...".
+	if len(p) >= 3 && p[0] == '/' && p[2] == ':' {
+		p = p[1:]
+	}
+	return p
+}
+
+func agySessionFromPath(path string) string {
+	// .../.gemini/antigravity-cli/brain/<session>/.system_generated/logs/transcript_full.jsonl
+	return filepath.Base(filepath.Dir(filepath.Dir(filepath.Dir(path))))
+}
+
+func applyAgyMetaToTask(meta map[string]agyMetaEntry, path string, ctx *ParseCtx) {
+	if len(meta) == 0 {
+		return
+	}
+	sess := ctx.Session
+	if sess == "" {
+		sess = agySessionFromPath(path)
+	}
+	e, ok := meta[sess]
+	if !ok {
+		return
+	}
+	if e.Cwd != "" && (ctx.Cwd == "" || strings.Contains(filepath.ToSlash(ctx.Cwd), "/antigravity-cli/worktrees/")) {
+		ctx.Cwd = e.Cwd
+	}
+	if e.Title != "" && ctx.Title == "" {
+		ctx.Title = e.Title
+	}
+	if e.Parent != "" && ctx.ParentSession == "" {
+		ctx.ParentSession = e.Parent
+		ctx.Sub = true
+	}
+}
+
+func (u *UsageTracker) applyAgyMetadataLocked(meta map[string]agyMetaEntry) {
+	if len(meta) == 0 {
+		return
+	}
+	for path, tf := range u.state.Files {
+		if tf == nil || tf.Kind != "agy" {
+			continue
+		}
+		sess := tf.Ctx.Session
+		if sess == "" {
+			sess = agySessionFromPath(path)
+		}
+		e, ok := meta[sess]
+		if !ok {
+			continue
+		}
+		if e.Cwd != "" && (tf.Ctx.Cwd == "" || strings.Contains(filepath.ToSlash(tf.Ctx.Cwd), "/antigravity-cli/worktrees/")) && tf.Ctx.Cwd != e.Cwd {
+			tf.Ctx.Cwd = e.Cwd
+			u.dirty = true
+		}
+		if e.Title != "" && tf.Ctx.Title == "" {
+			tf.Ctx.Title = e.Title
+			u.dirty = true
+		}
+		if e.Parent != "" && tf.Ctx.ParentSession == "" {
+			tf.Ctx.ParentSession = e.Parent
+			tf.Ctx.Sub = true
+			u.dirty = true
+		}
+	}
 }
 
 func (u *UsageTracker) prepareFileTaskLocked(kind, path string, cutoff int64) (fileScanTask, bool) {

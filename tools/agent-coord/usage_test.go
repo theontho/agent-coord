@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -127,7 +128,7 @@ func TestAllSevenAgentParsersAndIncrementalTracking(t *testing.T) {
 	for _, r := range rep.Rows {
 		byKey[r.Key] = r
 	}
-	for _, kind := range AgentKinds {
+	for _, kind := range []string{"claude", "codex", "agy", "grok", "copilot", "pi", "opencode"} {
 		if _, ok := byKey[kind]; !ok {
 			t.Fatalf("missing agent %q in report rows: %+v", kind, rep.Rows)
 		}
@@ -337,5 +338,115 @@ func TestNoUnhashedGoEmbeds(t *testing.T) {
 				t.Fatalf("%s uses //go:embed (scripts/release-tag only hashes *.go, go.mod, go.sum)", path)
 			}
 		}
+	}
+}
+
+func TestAgyMetadataEnrichment(t *testing.T) {
+	root := t.TempDir()
+	now := time.Now().Unix()
+	ts := time.Unix(now-20, 0).UTC().Format(time.RFC3339)
+	writeF := func(p, body string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Parent and subagent agy transcripts (neither has cwd inside the JSONL).
+	parentID := "parent-conv-1111"
+	childID := "child-conv-2222"
+	for _, id := range []string{parentID, childID} {
+		p := filepath.Join(root, ".gemini", "antigravity-cli", "brain", id, ".system_generated", "logs", "transcript_full.jsonl")
+		writeF(p, fmt.Sprintf(`{"step_index":1,"source":"MODEL","model":"gemini-4-neon-high","created_at":%q,"input_tokens":500,"output_tokens":100}`+"\n", ts))
+	}
+
+	// Plaintext history.jsonl gives parent workspace; mocked conversation_summaries.db gives title + child parent link.
+	writeF(filepath.Join(root, ".gemini", "antigravity-cli", "history.jsonl"),
+		fmt.Sprintf(`{"conversationId":%q,"workspace":"/Users/dev/src/agent-coord"}`+"\n", parentID))
+	dbPath := filepath.Join(root, ".gemini", "antigravity-cli", "conversation_summaries.db")
+	writeF(dbPath, "stub")
+
+	savedSQL := sqlite3RunFn
+	defer func() { sqlite3RunFn = savedSQL }()
+	sqlite3RunFn = func(gotDB, _ string) ([]byte, error) {
+		if gotDB == dbPath {
+			r1 := strings.Join([]string{parentID, "Fix TUI", `["file:///Users/dev/src/agent-coord"]`, ""}, "\x1f")
+			r2 := strings.Join([]string{childID, "", fmt.Sprintf(`["file:///Users/dev/.gemini/antigravity-cli/worktrees/%s/subagent-1"]`, parentID), parentID}, "\x1f")
+			return []byte(r1 + "\x1e" + r2 + "\x1e"), nil
+		}
+		return nil, fmt.Errorf("unexpected db %s", gotDB)
+	}
+
+	tr := newUsageTracker(UsageOptions{
+		StatePath: filepath.Join(root, "state", "usage.json"),
+		HomeDir:   root,
+	})
+	tr.Scan(now)
+
+	rep := tr.Query(86400, "repo", "agy", true, now)
+	if len(rep.Live) != 2 {
+		t.Fatalf("expected 2 live agy sessions, got %d: %+v", len(rep.Live), rep.Live)
+	}
+	for _, ls := range rep.Live {
+		if ls.Repo != "agent-coord" {
+			t.Fatalf("expected agy live session %s repo=agent-coord, got %q", ls.Session, ls.Repo)
+		}
+	}
+	// Verify repo bucket is populated (not "unknown") and child inherited parent link.
+	foundRepo := false
+	for _, row := range rep.Rows {
+		if row.Key == "agent-coord" && row.Total == 1200 {
+			foundRepo = true
+		}
+	}
+	if !foundRepo {
+		t.Fatalf("expected agy repo bucket agent-coord=1200, got rows: %+v", rep.Rows)
+	}
+	childFile := filepath.Join(root, ".gemini", "antigravity-cli", "brain", childID, ".system_generated", "logs", "transcript_full.jsonl")
+	tf := tr.state.Files[childFile]
+	if tf == nil || tf.Ctx.ParentSession != parentID || !tf.Ctx.Sub {
+		t.Fatalf("expected child agy session to link to parent %s, got %+v", parentID, tf)
+	}
+}
+
+func TestAgyLegacyModelSelectionAndNewPricing(t *testing.T) {
+	pt := defaultPriceTable()
+	// Verify newly added historical models price cleanly (including grok-4.7 exact rate & long tier).
+	for _, tc := range []struct {
+		model string
+		u     TokenUsage
+		want  float64
+	}{
+		{"gpt-6-sol", TokenUsage{Input: 100_000, Output: 10_000, CacheRead: 50_000}, 0.20 + 0.10 + 0.01},
+		{"gpt-6-sol", TokenUsage{Input: 300_000, Output: 100_000, CacheRead: 500_000}, 1.20 + 1.50 + 0.20}, // >=272K long-context tier
+		{"gemini-4-argon-medium", TokenUsage{Input: 1_000_000, Output: 100_000, CacheRead: 500_000}, 4.0 + 2.0 + 0.10},
+		{"gemini-3.8-flash-medium", TokenUsage{Input: 1_000_000, Output: 100_000, CacheRead: 500_000}, 0.75 + 0.375 + 0.0375},
+		{"grok-4.7", TokenUsage{Input: 21489, CacheRead: 1664, Output: 129}, 0.044584},
+		{"grok-4.7", TokenUsage{Input: 250_000, Output: 10_000}, 1.0 + 0.12}, // >=200K long-context tier
+	} {
+		got, ok := pt.Estimate(tc.model, tc.u, PriceExtra{})
+		if !ok {
+			t.Fatalf("expected price for %q", tc.model)
+		}
+		if math.Abs(got-tc.want) > 1e-6 {
+			t.Fatalf("price(%q) = %.6f, want %.6f", tc.model, got, tc.want)
+		}
+	}
+
+	// Verify older agy transcripts without per-line "model" inherit Model Selection from <USER_SETTINGS_CHANGE>.
+	var ctx ParseCtx
+	var out ParseOut
+	settingsLine := []byte(`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_SETTINGS_CHANGE>\nThe user changed setting ` + "`Model Selection`" + ` from None to Gemini 3.8 Flash (Medium). No need to comment.\n</USER_SETTINGS_CHANGE>"}`)
+	parseAgyLine(settingsLine, &ctx, pt, &out)
+	if ctx.Model != "gemini-3.8-flash-medium" {
+		t.Fatalf("ctx.Model = %q, want gemini-3.8-flash-medium", ctx.Model)
+	}
+	turnLine := []byte(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-10-16T08:53:17Z","input_tokens":10000,"cache_read_tokens":20000,"output_tokens":1000}`)
+	parseAgyLine(turnLine, &ctx, pt, &out)
+	if len(out.Events) != 1 || out.Events[0].Model != "gemini-3.8-flash-medium" || out.Events[0].Usage.Cost == nil {
+		t.Fatalf("expected priced gemini-3.8-flash-medium event, got %+v", out.Events)
 	}
 }
