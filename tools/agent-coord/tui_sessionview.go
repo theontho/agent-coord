@@ -2436,15 +2436,15 @@ func (m *tuiModel) handleSessionViewKey(ev tuiKeyEvent) (requery bool, refresh b
 				m.notice = "session graph: spend ($/h)"
 			}
 		case 'g':
-			if m.sessionViewSeries != nil && m.sessionViewSeries.HasHostTelemetry {
+			if m.sessionViewSeries != nil && m.sessionViewSeries.Loaded && !m.sessionViewSeries.HasHostTelemetry {
+				m.notice = "host telemetry unavailable (bedside offline)"
+			} else {
 				m.sessionViewState.HostExpanded = !m.sessionViewState.HostExpanded
 				if m.sessionViewState.HostExpanded {
 					m.notice = "host telemetry: expanded"
 				} else {
 					m.notice = "host telemetry: compact"
 				}
-			} else {
-				m.notice = "host telemetry unavailable (bedside offline)"
 			}
 		case 'f':
 			m.sessionViewState.FilterMode = NextSessionFilterMode(m.sessionViewState.FilterMode)

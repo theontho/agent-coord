@@ -4876,6 +4876,8 @@ func cmdTUI(a *Args) error {
 		m.snap.provAnalytics = tuiBuildProviderAnalyticsMap(tr, m.snap.quotas, now)
 		m.snap.recentJobs = LoadRecentJobsForTUI(m.sinceSecs(), 50, m.bedsideDir, now)
 		m.snap.loadedUsage = true
+		m.layout.lastWidth = w
+		m.layout.lastHeight = h
 		needRequery := false
 		for _, ev := range tuiDecodeKeys(a.Keys) {
 			req, _, _ := m.handleKey(ev)

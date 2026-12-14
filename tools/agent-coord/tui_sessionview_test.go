@@ -585,6 +585,21 @@ func TestTuiSessionView_InteractiveFlowMouseAndJobBreadcrumb(t *testing.T) {
 		t.Fatalf("expected immediate loading state:\n%s", loadFrame)
 	}
 
+	// Regression: pressing 'g' BEFORE async series finishes must still toggle HostExpanded
+	// (so --dump --keys $'\ng' and eager keypresses work once bedside loads).
+	m.handleKey(tuiKeyEvent{kind: keyChar, ch: 'g'})
+	assertEq(t, m.sessionViewState.HostExpanded, true)
+	m.handleKey(tuiKeyEvent{kind: keyChar, ch: 'g'})
+	assertEq(t, m.sessionViewState.HostExpanded, false)
+
+	// When loaded with offline bedside (!HasHostTelemetry), 'g' reports unavailability cleanly.
+	m.sessionViewSeries = &TuiSessionSeries{SessionID: sess.Session, Loaded: true, HasHostTelemetry: false}
+	m.handleKey(tuiKeyEvent{kind: keyChar, ch: 'g'})
+	assertEq(t, m.sessionViewState.HostExpanded, false)
+	if !strings.Contains(m.notice, "bedside offline") {
+		t.Fatalf("expected offline bedside notice, got %q", m.notice)
+	}
+
 	// Simulate async completion of BuildSessionTimeSeries.
 	ser := BuildSessionTimeSeries(context.Background(), tr, sess, 132, 10.0, 32*GiB)
 	m.sessionViewSeries = &ser
