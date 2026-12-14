@@ -1817,17 +1817,19 @@ func readCursorLocalAuth(home string, now int64) cursorLocalAuthInfo {
 	return info
 }
 
+var cursorUsageSummaryEndpoint = "https://cursor.com/api/usage-summary"
+
 func fetchCursorUsageSummary(userID, token string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), quotaProbeTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://cursor.com/api/usage-summary", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, cursorUsageSummaryEndpoint, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Cookie", fmt.Sprintf("WorkosCursorSessionToken=%s%%3A%%3A%s", userID, token))
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", "agent-coord")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := authHTTPClient.Do(req)
 	if err != nil {
 		return nil, err
 	}

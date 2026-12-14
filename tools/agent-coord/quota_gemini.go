@@ -54,7 +54,7 @@ var (
 )
 
 func defaultGeminiHTTPDo(req *http.Request) (int, []byte, error) {
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := authHTTPClient.Do(req)
 	if err != nil {
 		return 0, nil, err
 	}

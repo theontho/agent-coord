@@ -267,20 +267,11 @@ func saveQuotaCache(path string, c *QuotaCache) {
 	if path == "" || c == nil {
 		return
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return
-	}
 	data, err := json.MarshalIndent(c, "", "  ")
 	if err != nil {
 		return
 	}
-	tmp := fmt.Sprintf("%s.%d.tmp", path, os.Getpid())
-	if err := os.WriteFile(tmp, append(data, '\n'), 0o600); err != nil {
-		return
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-	}
+	_ = atomicWriteFile(path, append(data, '\n'), 0o600)
 }
 
 func classifyQuota(q *AccountQuota) {
@@ -653,10 +644,12 @@ func codexOAuthCreds(codexHome string) (token, accountID string) {
 	return tok, aid
 }
 
+var codexOAuthUsageEndpoint = "https://chatgpt.com/backend-api/wham/usage"
+
 func fetchCodexOAuthUsage(token, accountID string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), quotaProbeTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://chatgpt.com/backend-api/wham/usage", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, codexOAuthUsageEndpoint, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -666,7 +659,7 @@ func fetchCodexOAuthUsage(token, accountID string) ([]byte, error) {
 	if accountID != "" {
 		req.Header.Set("ChatGPT-Account-Id", accountID)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := authHTTPClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -1177,6 +1170,11 @@ func claudeOAuthToken(claudeDir string) string {
 	return ""
 }
 
+var (
+	claudeOAuthUsageCedarEndpoint = "https://api.anthropic.com/api/oauth/usage?cedar_ember=1"
+	claudeOAuthUsageEndpoint      = "https://api.anthropic.com/api/oauth/usage"
+)
+
 func fetchClaudeOAuthUsage(token string) ([]byte, error) {
 	doReq := func(endpoint, ua string) (int, []byte, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), quotaProbeTimeout)
@@ -1189,7 +1187,7 @@ func fetchClaudeOAuthUsage(token string) ([]byte, error) {
 		req.Header.Set("anthropic-beta", "oauth-2025-04-20")
 		req.Header.Set("Accept", "application/json")
 		req.Header.Set("User-Agent", ua)
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := authHTTPClient.Do(req)
 		if err != nil {
 			return 0, nil, err
 		}
@@ -1199,9 +1197,9 @@ func fetchClaudeOAuthUsage(token string) ([]byte, error) {
 	}
 	// Request ?cedar_ember=1 first (includes free limit-reset credits inventory);
 	// fall back to the plain endpoint on 400/403 just like CodexBar.
-	code, body, err := doReq("https://api.anthropic.com/api/oauth/usage?cedar_ember=1", "claude-cli/2.1.0 (external, cli)")
+	code, body, err := doReq(claudeOAuthUsageCedarEndpoint, "claude-cli/2.1.0 (external, cli)")
 	if err == nil && (code == http.StatusBadRequest || code == http.StatusForbidden) {
-		code, body, err = doReq("https://api.anthropic.com/api/oauth/usage", "claude-code/2.1.0")
+		code, body, err = doReq(claudeOAuthUsageEndpoint, "claude-code/2.1.0")
 	}
 	if err != nil {
 		return nil, err
@@ -1578,23 +1576,15 @@ func ingestClaudeQuota(name string) error {
 		return nil // statusLine payload before first response may omit rate_limits
 	}
 	path := claudeStatusLinePath(name)
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
 	snap := map[string]any{
 		"fetched_at": int64(nowFn()),
 		"windows":    windows,
 	}
-	encoded, _ := json.MarshalIndent(snap, "", "  ")
-	tmp := fmt.Sprintf("%s.%d.tmp", path, os.Getpid())
-	if err := os.WriteFile(tmp, append(encoded, '\n'), 0o600); err != nil {
+	encoded, err := json.MarshalIndent(snap, "", "  ")
+	if err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
+	return atomicWriteFile(path, append(encoded, '\n'), 0o600)
 }
 
 // ---------------------------------------------------------------- orchestration & CLI

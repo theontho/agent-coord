@@ -414,3 +414,41 @@ provider = "unknown-prov"
 	assertEq(t, rep.Accounts[0].Account, "cfg@example.com")
 	assertEq(t, rep.Accounts[0].Status, "ok")
 }
+
+func TestSaveQuotaCacheConcurrentAtomic(t *testing.T) {
+	dir := t.TempDir()
+	cachePath := filepath.Join(dir, "quota-cache.json")
+
+	var wg sync.WaitGroup
+	for i := 0; i < 12; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			saveQuotaCache(cachePath, &QuotaCache{
+				Accounts: map[string]*AccountQuota{
+					"claude": {
+						Name:      "claude",
+						Provider:  "claude",
+						Status:    "ok",
+						FetchedAt: 1797200000 + int64(id),
+					},
+				},
+			})
+		}(i)
+	}
+	wg.Wait()
+
+	loaded := loadQuotaCache(cachePath)
+	if loaded == nil || loaded.Accounts["claude"] == nil || loaded.Accounts["claude"].Status != "ok" {
+		t.Fatalf("loaded quota cache after concurrent saves = %+v", loaded)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".tmp") {
+			t.Fatalf("leftover temp file in quota cache dir: %s", e.Name())
+		}
+	}
+}

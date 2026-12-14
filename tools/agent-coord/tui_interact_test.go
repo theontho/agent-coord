@@ -1,8 +1,10 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -360,4 +362,323 @@ func TestTui30DayTrendHoverClickAndKeyboardInspect(t *testing.T) {
 	m.handleKey(tuiKeyEvent{kind: keyChar, ch: 'd'})
 	assertEq(t, m.trendDayIdx, -1)
 	assertEq(t, m.trendPinned, false)
+}
+
+func TestTuiPrivacyRedactionClosesAllLeakGaps(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("HOME", tmp)
+	t.Setenv("USERPROFILE", tmp)
+
+	now := time.Now().Unix()
+	m := sampleTuiModel(now)
+	m.showBedside = true
+	m.snap.statusErr = `dial unix /Users/alice/.local/state/agent-coord/sock: connect refused on MacBookPro.localdomain (fallback C:\Users\alice\AppData\Local\agent-coord\pipe)`
+	m.snap.bedsideErr = `open /home/bob/bedside/metrics.db failed for bob@secretcorp.com on lin-secret.ts.net`
+	m.snap.quotaErr = `read /Users/alice/.claude/creds.json failed`
+	m.snap.allAnalytics = ProviderAnalyticsSummary{
+		Provider:         "all",
+		Window30dTokens:  500_000,
+		Window30dCost:    12.34,
+		Window30dHasCost: true,
+		TopProjects: []ProjectUsageRow{
+			{Repo: "top-secret-monorepo", Tokens: 400_000, Cost: 10.0, HasCost: true, SharePct: 80},
+			{Repo: "client-private-app", Tokens: 100_000, Cost: 2.34, HasCost: true, SharePct: 20},
+		},
+	}
+	m.snap.linked.Sessions[0].Cwd = "/Users/alice/src/top-secret-monorepo"
+	m.snap.linked.PRs = []LinkedPR{
+		{
+			Key:     "top-secret-monorepo#77",
+			Project: "top-secret-monorepo",
+			Number:  77,
+			Title:   "Secret PR title",
+			Agents:  []string{"claude", "secret-worker-agent"},
+		},
+	}
+	m.snap.storage = &AgentStorageReport{
+		TotalBytes: 2048,
+		HumanBytes: "2.0 KB",
+		TotalFiles: 5,
+		Entries: []AgentStorageEntry{
+			{
+				Agent:      "claude",
+				Bytes:      2048,
+				HumanBytes: "2.0 KB",
+				Files:      5,
+				Paths: []string{
+					"/Users/alice/.claude/projects/top-secret-monorepo",
+					`C:\Users\alice\.codex\sessions`,
+				},
+			},
+		},
+	}
+
+	leaks := []string{
+		"/Users/alice",
+		"/home/bob",
+		`C:\Users\alice`,
+		"bob@secretcorp.com",
+		"MacBookPro.localdomain",
+		"lin-secret.ts.net",
+		"top-secret-monorepo",
+		"client-private-app",
+		"secret-worker-agent",
+		"Secret PR title",
+	}
+
+	for _, level := range []int{1, 2} {
+		red, _ := tuiRedactSnapshot(m.snap, level, "agent")
+		inspected := strings.Join([]string{
+			red.statusErr,
+			red.bedsideErr,
+			red.quotaErr,
+			red.allAnalytics.TopProjects[0].Repo,
+			red.allAnalytics.TopProjects[1].Repo,
+			red.linked.Sessions[0].Cwd,
+			red.linked.PRs[0].Key,
+			red.linked.PRs[0].Project,
+			red.linked.PRs[0].Title,
+			strings.Join(red.linked.PRs[0].Agents, ","),
+			strings.Join(red.storage.Entries[0].Paths, ","),
+		}, "\n")
+		for _, leak := range leaks {
+			if strings.Contains(inspected, leak) {
+				t.Fatalf("privacy=%d snapshot leaked %q in:\n%s", level, leak, inspected)
+			}
+		}
+		if !strings.HasPrefix(red.linked.Sessions[0].Cwd, "~/path-") {
+			t.Fatalf("privacy=%d expected redacted Cwd ~/path-*, got %q", level, red.linked.Sessions[0].Cwd)
+		}
+		for _, p := range red.storage.Entries[0].Paths {
+			if !strings.HasPrefix(p, "~/path-") {
+				t.Fatalf("privacy=%d expected redacted storage path ~/path-*, got %q", level, p)
+			}
+		}
+
+		// Rendered frames across all tabs must also contain zero leaks.
+		m.privacy = level
+		for tab := tuiTab(0); tab < tuiTabCount; tab++ {
+			m.tab = tab
+			m.detailOpen[tab] = true
+			frame := stripANSI(m.renderFrame(150, 36, false))
+			for _, leak := range leaks {
+				if strings.Contains(frame, leak) {
+					t.Fatalf("tab %d privacy=%d frame leaked %q:\n%s", tab, level, leak, frame)
+				}
+			}
+		}
+	}
+
+	// Verify live snapshot was never mutated.
+	if !strings.Contains(m.snap.statusErr, "/Users/alice") ||
+		!strings.Contains(m.snap.bedsideErr, "/home/bob") ||
+		m.snap.allAnalytics.TopProjects[0].Repo != "top-secret-monorepo" ||
+		m.snap.linked.Sessions[0].Cwd != "/Users/alice/src/top-secret-monorepo" ||
+		!strings.Contains(m.snap.storage.Entries[0].Paths[0], "/Users/alice") {
+		t.Fatal("tuiRedactSnapshot mutated live m.snap")
+	}
+}
+
+func TestTuiPrivacyRedactedSnapshotCachingAndInvalidation(t *testing.T) {
+	now := time.Now().Unix()
+	m := sampleTuiModel(now)
+	m.privacy = 2
+	m.snap.host = "secret-box.local"
+
+	f1 := stripANSI(m.renderFrame(130, 32, false))
+	if !m.redactedCacheOK || m.redactedRedactor == nil {
+		t.Fatal("expected redacted snapshot cache to be populated")
+	}
+	firstRedactor := m.redactedRedactor
+
+	// Second render with identical state must reuse cached redactor/snapshot.
+	f2 := stripANSI(m.renderFrame(130, 32, false))
+	if m.redactedRedactor != firstRedactor || f1 != f2 {
+		t.Fatal("expected repeated renderFrame to hit redacted snapshot cache")
+	}
+
+	// Bumping snapGen invalidates cache.
+	m.bumpSnapGen()
+	if m.redactedCacheOK {
+		t.Fatal("bumpSnapGen should mark redactedCacheOK=false")
+	}
+	_ = m.renderFrame(130, 32, false)
+	if m.redactedRedactor == firstRedactor {
+		t.Fatal("expected new redactor after bumpSnapGen")
+	}
+	secondRedactor := m.redactedRedactor
+
+	// Changing usageBy invalidates cache.
+	m.groupIdx = 2 // repo
+	_ = m.renderFrame(130, 32, false)
+	if m.redactedRedactor == secondRedactor {
+		t.Fatal("expected new redactor after usageBy change")
+	}
+	thirdRedactor := m.redactedRedactor
+
+	// Changing privacy level invalidates cache.
+	m.privacy = 1
+	_ = m.renderFrame(130, 32, false)
+	if m.redactedRedactor == thirdRedactor {
+		t.Fatal("expected new redactor after privacy level change")
+	}
+}
+
+func TestTuiMaskMoneyLineFastPathAndMasking(t *testing.T) {
+	plain := "claude-opus-4-6   12.3M tokens   42 turns"
+	if got := tuiMaskMoneyLine(plain); got != plain {
+		t.Fatalf("fast-path line mutated: %q -> %q", plain, got)
+	}
+	money := "│ Total $142.50 · 848,520 AIC │"
+	masked := tuiMaskMoneyLine(money)
+	if strings.Contains(masked, "$142.50") || strings.Contains(masked, "848,520") {
+		t.Fatalf("money/AIC not masked: %q", masked)
+	}
+	if len(masked) != len(money) {
+		t.Fatalf("masked length = %d, want %d: %q", len(masked), len(money), masked)
+	}
+}
+
+func TestTuiHasRemoteFleetCaching(t *testing.T) {
+	savedHost := fleetHostnameFn
+	t.Cleanup(func() { fleetHostnameFn = savedHost })
+
+	var hostCalls atomic.Int32
+	fleetHostnameFn = func() (string, error) {
+		hostCalls.Add(1)
+		return "my-macbook.local", nil
+	}
+
+	m := newTuiModel(&Args{}, &ElasticConfig{})
+	m.fleetPeers = []string{"local", "lin-big-omarchy"}
+	if !m.hasRemoteFleet() {
+		t.Fatal("expected remote fleet to be true")
+	}
+	callsAfterFirst := hostCalls.Load()
+	for i := 0; i < 20; i++ {
+		if !m.hasRemoteFleet() {
+			t.Fatal("cached hasRemoteFleet unexpectedly false")
+		}
+	}
+	if hostCalls.Load() != callsAfterFirst {
+		t.Fatalf("hasRemoteFleet invoked hostname %d extra times on cached calls", hostCalls.Load()-callsAfterFirst)
+	}
+
+	// Mutating fleetPeers to local-only invalidates cache.
+	m.fleetPeers = []string{"local"}
+	if m.hasRemoteFleet() {
+		t.Fatal("expected local-only fleetPeers to return false")
+	}
+}
+
+func TestTuiSendOrCancelNonBlockingOnQuit(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	ch := make(chan int, 1)
+
+	if !tuiSendOrCancel(ctx, ch, 1) {
+		t.Fatal("expected send to buffered channel to succeed")
+	}
+	// Channel is now full; canceling ctx must unblock tuiSendOrCancel immediately.
+	done := make(chan bool, 1)
+	go func() {
+		done <- tuiSendOrCancel(ctx, ch, 2)
+	}()
+	cancel()
+	select {
+	case sent := <-done:
+		if sent {
+			t.Fatal("expected canceled send on full channel to return false")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("tuiSendOrCancel blocked after context cancellation")
+	}
+}
+
+func TestTuiApplyUsageMsgTimeoutClearsFlagsPreservesData(t *testing.T) {
+	now := time.Now().Unix()
+	m := sampleTuiModel(now)
+	m.refreshingUsage = true
+	m.usagePending = true
+	m.notice = "refreshing..."
+	origRows := len(m.snap.usage.Rows)
+	origTotal := m.snap.usage.Totals.Total
+	lastScanAt := int64(1000)
+
+	// 1. Stale sequence is ignored without clearing in-flight flags.
+	if m.applyUsageMsg(tuiUsageMsg{seq: 1, canceled: true}, 2, &lastScanAt) {
+		t.Fatal("stale sequence should be ignored")
+	}
+	if !m.refreshingUsage || !m.usagePending {
+		t.Fatal("stale sequence must not clear active refresh flags")
+	}
+
+	// 2. Current sequence timeout clears flags & notice while preserving valid data.
+	if !m.applyUsageMsg(tuiUsageMsg{seq: 2, canceled: true}, 2, &lastScanAt) {
+		t.Fatal("current sequence timeout should trigger redraw")
+	}
+	if m.refreshingUsage || m.usagePending {
+		t.Fatal("timeout completion must clear refreshingUsage and usagePending")
+	}
+	if m.notice != "" {
+		t.Fatalf("expected refreshing notice cleared, got %q", m.notice)
+	}
+	if len(m.snap.usage.Rows) != origRows || m.snap.usage.Totals.Total != origTotal {
+		t.Fatal("timeout completion must preserve existing valid usage snapshot")
+	}
+	if lastScanAt != 1000 {
+		t.Fatalf("timeout completion must not advance lastScanAt: got %d", lastScanAt)
+	}
+
+	// 3. Normal completion updates data, lastScanAt, and snapGen.
+	prevGen := m.snapGen
+	m.refreshingUsage = true
+	ok := m.applyUsageMsg(tuiUsageMsg{
+		seq:     3,
+		rep:     UsageReport{Totals: UsageRow{Key: "total", Total: 9999}},
+		scanned: true,
+		now:     2000,
+	}, 3, &lastScanAt)
+	if !ok || m.refreshingUsage || m.snap.usage.Totals.Total != 9999 || lastScanAt != 2000 || m.snapGen != prevGen+1 {
+		t.Fatalf("normal completion state unexpected: ok=%v refreshing=%v total=%d lastScan=%d gen=%d",
+			ok, m.refreshingUsage, m.snap.usage.Totals.Total, lastScanAt, m.snapGen)
+	}
+}
+
+func BenchmarkTUIRenderFrame(b *testing.B) {
+	now := time.Now().Unix()
+	m := sampleTuiModel(now)
+	m.fleetPeers = []string{"local", "lin-big-omarchy"}
+	m.snap.fleet = &FleetSnapshot{
+		Hosts: []FleetHostSummary{
+			{Host: "MacBookPro.localdomain", Local: true, Online: true, ActiveSessions: 2},
+			{Host: "lin-big-omarchy", Online: true, ActiveSessions: 1},
+		},
+	}
+
+	b.Run("Overview_130x32_Privacy0", func(b *testing.B) {
+		m.tab = tuiTabOverview
+		m.privacy = 0
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			_ = m.renderFrame(130, 32, true)
+		}
+	})
+
+	b.Run("Overview_130x32_Privacy2", func(b *testing.B) {
+		m.tab = tuiTabOverview
+		m.privacy = 2
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			_ = m.renderFrame(130, 32, true)
+		}
+	})
+
+	b.Run("Quotas_130x32_Privacy2", func(b *testing.B) {
+		m.tab = tuiTabQuotas
+		m.privacy = 2
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			_ = m.renderFrame(130, 32, true)
+		}
+	})
 }
