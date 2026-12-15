@@ -808,3 +808,87 @@ func TestQuotaHistoryAutoRecordAndWindowSwitch(t *testing.T) {
 			m.cursor[tuiTabQuotas], m.quotaHistScrubCol, m.quotaHistPinned, m.quotaHistNeedsFetch)
 	}
 }
+
+func TestQuotaHistoryMultiAccountIsolationStaleReplayAndFileLock(t *testing.T) {
+	tmp := t.TempDir()
+	setTestHomeDir(t, tmp)
+
+	base := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC).Unix()
+	resetAt := base + 18000
+
+	// 1. Two distinct accounts sharing default Name="claude": Alice (direct) and Bob (peer within 60s).
+	// Alice's direct sample MUST NOT suppress Bob's peer sample!
+	n1, err := RecordQuotaHistory(tmp, []AccountQuota{
+		{
+			Name: "claude", Provider: "claude", Account: "alice@example.com", Plan: "max",
+			Status: "ok", Source: "oauth-api", FetchedAt: base,
+			Windows: []QuotaWindow{{Name: "5h", Remaining: 20.0, Used: 80.0, ResetsAt: resetAt}},
+		},
+		{
+			Name: "claude", Provider: "claude", Account: "bob@example.com", Plan: "pro",
+			Status: "ok", Source: "oauth-api@peer-linux", FetchedAt: base + 15,
+			Windows: []QuotaWindow{{Name: "5h", Remaining: 90.0, Used: 10.0, ResetsAt: resetAt}},
+		},
+	}, "mac-dev", base+15)
+	if err != nil || n1 != 2 {
+		t.Fatalf("expected both Alice (direct) and Bob (peer) recorded, got (%d, %v)", n1, err)
+	}
+
+	// 2. Replaying an older stale sample (ts < prev.TS) with a different remaining %
+	// MUST be rejected so repeated daemon passes never duplicate stale peer snapshots.
+	nStale, err := RecordQuotaHistory(tmp, []AccountQuota{
+		{
+			Name: "claude", Provider: "claude", Account: "alice@example.com", Plan: "max",
+			Status: "ok", Source: "oauth-api@peer-linux", FetchedAt: base - 300,
+			Windows: []QuotaWindow{{Name: "5h", Remaining: 55.0, Used: 45.0, ResetsAt: resetAt}},
+		},
+	}, "mac-dev", base+30)
+	if err != nil || nStale != 0 {
+		t.Fatalf("older stale replay should be skipped, got (%d, %v)", nStale, err)
+	}
+
+	// 3. DetectQuotaEvents & BuildQuotaHistoryReport keep Alice (20%) and Bob (90%) in
+	// separate series (ZERO false +70% rebound across accounts!).
+	allPts, err := LoadQuotaHistory(tmp, QuotaHistoryQuery{Provider: "claude"})
+	if err != nil {
+		t.Fatalf("LoadQuotaHistory: %v", err)
+	}
+	if len(allPts) != 2 {
+		t.Fatalf("expected 2 points (Alice + Bob), got %d: %+v", len(allPts), allPts)
+	}
+	if evs := DetectQuotaEvents(allPts); len(evs) != 0 {
+		t.Fatalf("distinct accounts sharing Name='claude' caused false events: %+v", evs)
+	}
+	rep := BuildQuotaHistoryReport(allPts, base-3600, "7d", base+60)
+	if len(rep.Series) != 2 {
+		t.Fatalf("expected 2 separate series for Alice and Bob, got %d: %+v", len(rep.Series), rep.Series)
+	}
+
+	// 4. MergeQuotaHistoryPoints keeps Alice and Bob separate inside the same minute bucket.
+	merged := MergeQuotaHistoryPoints(allPts[:1], allPts[1:])
+	if len(merged) != 2 {
+		t.Fatalf("MergeQuotaHistoryPoints collapsed distinct accounts in same minute bucket: %+v", merged)
+	}
+
+	// 5. filterQuotaHistoryForRow rejects conflicting non-empty Account IDs even when Name matches.
+	aliceOnly := filterQuotaHistoryForRow(allPts, "claude", "claude", "alice@example.com", "5h")
+	if len(aliceOnly) != 1 || aliceOnly[0].Account != "alice@example.com" {
+		t.Fatalf("filterQuotaHistoryForRow mixed Bob into Alice: %+v", aliceOnly)
+	}
+
+	// 6. Cross-process sidecar lock recovers stale lock files (>30s old) cleanly.
+	lockPath := quotaHistoryPath(tmp) + ".lock"
+	if err := os.WriteFile(lockPath, []byte("99999 0\n"), 0o600); err != nil {
+		t.Fatalf("write stale lock: %v", err)
+	}
+	staleTime := time.Now().Add(-2 * time.Minute)
+	if err := os.Chtimes(lockPath, staleTime, staleTime); err != nil {
+		t.Fatalf("chtimes stale lock: %v", err)
+	}
+	if err := PruneQuotaHistory(tmp, base+60); err != nil {
+		t.Fatalf("PruneQuotaHistory should recover stale lock, got: %v", err)
+	}
+	if _, err := os.Stat(lockPath); !os.IsNotExist(err) {
+		t.Fatalf("expected sidecar lock file cleaned up after PruneQuotaHistory, err=%v", err)
+	}
+}

@@ -201,6 +201,10 @@ func sanitizeQuotaHistorySource(src string) string {
 	return src
 }
 
+func quotaHistoryAccountIdent(account, name string) string {
+	return firstNonEmpty(strings.TrimSpace(account), strings.TrimSpace(name))
+}
+
 func quotaHistorySeriesKey(provider, name, account, plan, window string) string {
 	return strings.ToLower(strings.TrimSpace(provider)) + "\x00" +
 		strings.ToLower(strings.TrimSpace(name)) + "\x00" +
@@ -210,15 +214,48 @@ func quotaHistorySeriesKey(provider, name, account, plan, window string) string 
 }
 
 func quotaHistoryEventSeriesKey(p QuotaHistoryPoint) string {
-	ident := firstNonEmpty(strings.TrimSpace(p.Name), strings.TrimSpace(p.Account))
+	ident := quotaHistoryAccountIdent(p.Account, p.Name)
 	return strings.ToLower(strings.TrimSpace(p.Provider)) + "\x00" +
 		strings.ToLower(ident) + "\x00" +
 		strings.ToLower(strings.TrimSpace(p.Window))
 }
 
-func quotaHistoryDirectKey(provider, window string) string {
+func quotaHistoryDirectKey(provider, account, name, plan, window string) string {
+	ident := quotaHistoryAccountIdent(account, name)
 	return strings.ToLower(strings.TrimSpace(provider)) + "\x00" +
+		strings.ToLower(ident) + "\x00" +
+		strings.ToLower(strings.TrimSpace(plan)) + "\x00" +
 		strings.ToLower(strings.TrimSpace(window))
+}
+
+// acquireQuotaHistoryFileLock serializes cross-process read/append/prune
+// transactions on quota-history.jsonl using an exclusive sidecar lock file
+// (portable across darwin, linux, and windows with zero CGO).
+func acquireQuotaHistoryFileLock(path string) (func(), error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, err
+	}
+	lockPath := path + ".lock"
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err == nil {
+			_, _ = fmt.Fprintf(f, "%d %d\n", os.Getpid(), time.Now().Unix())
+			_ = f.Close()
+			return func() { _ = os.Remove(lockPath) }, nil
+		}
+		if !os.IsExist(err) {
+			return nil, err
+		}
+		if info, statErr := os.Stat(lockPath); statErr == nil && time.Since(info.ModTime()) > 30*time.Second {
+			_ = os.Remove(lockPath)
+			continue
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("timeout acquiring quota history lock %s", lockPath)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }
 
 func loadQuotaHistoryTailLocked(path string) *quotaHistoryTailState {
@@ -267,7 +304,7 @@ func loadQuotaHistoryTailLocked(path string) *quotaHistoryTailState {
 			st.lastBySeries[sKey] = pt
 		}
 		if !strings.Contains(pt.Source, "@") {
-			dKey := quotaHistoryDirectKey(pt.Provider, pt.Window)
+			dKey := quotaHistoryDirectKey(pt.Provider, pt.Account, pt.Name, pt.Plan, pt.Window)
 			if pt.TS > st.lastDirectTS[dKey] {
 				st.lastDirectTS[dKey] = pt.TS
 			}
@@ -292,6 +329,12 @@ func RecordQuotaHistory(stateDir string, accounts []AccountQuota, host string, n
 
 	quotaHistoryMu.Lock()
 	defer quotaHistoryMu.Unlock()
+
+	unlock, lockErr := acquireQuotaHistoryFileLock(path)
+	if lockErr != nil {
+		return 0, lockErr
+	}
+	defer unlock()
 
 	st := loadQuotaHistoryTailLocked(path)
 	var batch []QuotaHistoryPoint
@@ -370,8 +413,8 @@ func RecordQuotaHistory(stateDir string, accounts []AccountQuota, host string, n
 			}
 
 			// Skip peer-borrowed boomerang duplicates if a direct sample for the
-			// same window was recorded within 60s.
-			dKey := quotaHistoryDirectKey(pt.Provider, pt.Window)
+			// same account/subscription window was recorded within 60s.
+			dKey := quotaHistoryDirectKey(pt.Provider, pt.Account, pt.Name, pt.Plan, pt.Window)
 			if isPeer {
 				if lastDirect := st.lastDirectTS[dKey]; lastDirect > 0 && abs64(pt.TS-lastDirect) <= quotaHistoryPeerDupWindowSec {
 					continue
@@ -380,14 +423,16 @@ func RecordQuotaHistory(stateDir string, accounts []AccountQuota, host string, n
 
 			sKey := quotaHistorySeriesKey(pt.Provider, pt.Name, pt.Account, pt.Plan, pt.Window)
 			if prev, ok := st.lastBySeries[sKey]; ok {
+				// Reject older timestamps so replaying stale cached peer snapshots
+				// on subsequent daemon passes never duplicates historical rows.
+				if pt.TS < prev.TS {
+					continue
+				}
 				remChanged := math.Abs(pt.RemainingPct-prev.RemainingPct) >= quotaHistoryMinDeltaPct
 				resetChanged := abs64(pt.ResetsAt-prev.ResetsAt) > quotaHistoryResetAdvanceSec
 				statusChanged := pt.Status != prev.Status || pt.Unlimited != prev.Unlimited
 				heartbeat := pt.TS-prev.TS >= quotaHistoryHeartbeatSec
 				if !remChanged && !resetChanged && !statusChanged && !heartbeat {
-					continue
-				}
-				if pt.TS < prev.TS && !remChanged && !resetChanged && !statusChanged {
 					continue
 				}
 			}
@@ -463,6 +508,11 @@ func PruneQuotaHistory(stateDir string, now int64) error {
 	path := quotaHistoryPath(stateDir)
 	quotaHistoryMu.Lock()
 	defer quotaHistoryMu.Unlock()
+	unlock, err := acquireQuotaHistoryFileLock(path)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	return pruneQuotaHistoryLocked(path, now, quotaHistoryRetentionSec, quotaHistoryMaxBytes)
 }
 
@@ -532,7 +582,7 @@ func pruneQuotaHistoryLocked(path string, now, retentionSec, maxBytes int64) err
 			st.lastBySeries[sKey] = pt
 		}
 		if !strings.Contains(pt.Source, "@") {
-			dKey := quotaHistoryDirectKey(pt.Provider, pt.Window)
+			dKey := quotaHistoryDirectKey(pt.Provider, pt.Account, pt.Name, pt.Plan, pt.Window)
 			if pt.TS > st.lastDirectTS[dKey] {
 				st.lastDirectTS[dKey] = pt.TS
 			}
@@ -666,16 +716,20 @@ func filterQuotaHistoryForRow(pts []QuotaHistoryPoint, provider, name, account, 
 		}
 		ptName := strings.ToLower(strings.TrimSpace(pt.Name))
 		ptAcct := strings.ToLower(strings.TrimSpace(pt.Account))
+		// Reject conflicting non-empty account IDs before falling back to Name
+		// so two accounts sharing the default Name (e.g. "claude") never mix.
+		if wantAcct != "" && ptAcct != "" && ptAcct != wantAcct {
+			continue
+		}
 		matched := false
 		if wantName == "" && wantAcct == "" {
 			matched = true
-		} else {
-			if wantAcct != "" && (ptAcct == wantAcct || ptName == wantAcct) {
-				matched = true
-			}
-			if wantName != "" && (ptName == wantName || ptAcct == wantName) {
-				matched = true
-			}
+		} else if wantAcct != "" && ptAcct == wantAcct {
+			matched = true
+		} else if wantAcct != "" && ptAcct == "" && ptName == wantAcct {
+			matched = true
+		} else if wantName != "" && (ptName == wantName || ptAcct == wantName) {
+			matched = true
 		}
 		if matched {
 			exact = append(exact, pt)
@@ -813,7 +867,7 @@ func MergeQuotaHistoryPoints(sets ...[]QuotaHistoryPoint) []QuotaHistoryPoint {
 			if pt.TS <= 0 || pt.Provider == "" || pt.Window == "" {
 				continue
 			}
-			ident := strings.ToLower(strings.TrimSpace(firstNonEmpty(pt.Name, pt.Account)))
+			ident := strings.ToLower(quotaHistoryAccountIdent(pt.Account, pt.Name))
 			k := bucketKey{
 				minBucket: pt.TS / 60,
 				provider:  strings.ToLower(strings.TrimSpace(pt.Provider)),
