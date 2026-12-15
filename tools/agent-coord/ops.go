@@ -47,14 +47,17 @@ func (c *Coordinator) handle(req map[string]any) (out reply, staged int64) {
 		}
 	}()
 	op := getStr(req, "op", "None")
+	isPeekInbox := op == "inbox" && (truthy(req["peek"]) || truthy(req["everyone"]))
 	agent := "unknown"
 	if truthy(req["agent"]) {
 		agent = valueText(req["agent"])
-		cwd := ""
-		if truthy(req["cwd"]) {
-			cwd = valueText(req["cwd"])
+		if !isPeekInbox {
+			cwd := ""
+			if truthy(req["cwd"]) {
+				cwd = valueText(req["cwd"])
+			}
+			c.seen(agent, cwd)
 		}
-		c.seen(agent, cwd)
 	}
 	handlers := map[string]func(map[string]any, string) reply{
 		"acquire": c.opAcquire, "watch": c.opWatch, "poll": c.opPoll, "phase": c.opPhase,
@@ -68,7 +71,7 @@ func (c *Coordinator) handle(req map[string]any) (out reply, staged int64) {
 		return errorReply("unknown op %s", quoteText(op)), 0
 	}
 	warning := ""
-	if contains(sessionOps, op) && !(op == "release" && c.ownRunRelease(req)) {
+	if contains(sessionOps, op) && !(op == "release" && c.ownRunRelease(req)) && !isPeekInbox {
 		var refuse string
 		if refuse, warning = c.checkSession(agent, req); refuse != "" {
 			return errorReply("%s", refuse), 0
@@ -86,7 +89,7 @@ func (c *Coordinator) handle(req map[string]any) (out reply, staged int64) {
 	c.admit()
 	c.save()
 	c.syncExitWatches()
-	readOnly := contains(readOnlyOps, op) && !(op == "poll" && truthy(req["scope_ready"]))
+	readOnly := (contains(readOnlyOps, op) && !(op == "poll" && truthy(req["scope_ready"]))) || isPeekInbox
 	if c.coalesce && (!readOnly || c.mustFlush) {
 		staged = c.stage()
 	}
@@ -883,20 +886,36 @@ func (c *Coordinator) opSend(req map[string]any, agent string) reply {
 }
 
 func (c *Coordinator) opInbox(req map[string]any, agent string) reply {
+	peek := truthy(req["peek"])
+	everyone := truthy(req["everyone"])
 	cursor := c.State.Read[agent]
-	if truthy(req["all"]) {
+	if truthy(req["all"]) || everyone {
 		cursor = 0
 	}
 	mine := []*Message{}
 	for _, m := range c.State.Messages {
+		if everyone {
+			if m.ID > cursor {
+				mine = append(mine, m)
+			}
+			continue
+		}
 		if m.ID > cursor && (m.To == agent || m.To == "all") && m.From != agent {
 			mine = append(mine, m)
 		}
 	}
-	if len(mine) > 0 {
+	if !peek && !everyone && len(mine) > 0 {
 		c.State.Read[agent] = max(c.State.Read[agent], mine[len(mine)-1].ID)
 	}
-	return reply{"messages": mine}
+	out := reply{"messages": mine}
+	if peek || everyone {
+		readCopy := make(map[string]int, len(c.State.Read))
+		for k, v := range c.State.Read {
+			readCopy[k] = v
+		}
+		out["read"] = readCopy
+	}
+	return out
 }
 
 // opPing answers with the service's PID. With an agent and a pid

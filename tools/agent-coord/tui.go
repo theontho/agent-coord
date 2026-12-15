@@ -26,6 +26,7 @@ const (
 	tuiTabQuotas
 	tuiTabSessions
 	tuiTabLeases
+	tuiTabInbox
 	tuiTabCount
 )
 
@@ -35,6 +36,7 @@ var tuiTabNames = [tuiTabCount]string{
 	"Quotas",
 	"Sessions",
 	"Jobs",
+	"Inbox",
 }
 
 var tuiTabShort = [tuiTabCount]string{
@@ -43,6 +45,7 @@ var tuiTabShort = [tuiTabCount]string{
 	"Qu",
 	"Se",
 	"Jb",
+	"In",
 }
 
 var tuiWindows = []struct {
@@ -202,6 +205,14 @@ type tuiSnapshot struct {
 	fleet               *FleetSnapshot
 	recentJobs          []TuiJobSummary
 	jobsPower           *TuiPowerTotals
+	loadedInbox         bool
+	inboxFleet          bool
+	inboxErr            string
+	inboxMessages       []TuiInboxMessage
+	loadedAlerts        bool
+	alertsFleet         bool
+	alertsErr           string
+	alerts              []TuiAlertItem
 }
 
 type tuiRedactCacheKey struct {
@@ -221,6 +232,8 @@ type tuiRedactCacheKey struct {
 	orgCreditsErr string
 	storageErr    string
 	fleetErr      string
+	inboxErr      string
+	alertsErr     string
 	orgCredits    *OrgCreditReport
 	fleet         *FleetSnapshot
 	storage       *AgentStorageReport
@@ -228,6 +241,9 @@ type tuiRedactCacheKey struct {
 	numSessions   int
 	numJobs       int
 	numUsageRows  int
+	numInbox      int
+	numAlerts     int
+	numUnread     int
 }
 
 const tuiNavStackMax = 16
@@ -303,10 +319,12 @@ type tuiModel struct {
 	redactedKey             tuiRedactCacheKey
 	redactedSnap            tuiSnapshot
 	redactedRedactor        *tuiPrivacyRedactor
+	snapRedacted            bool
 	refreshingUsage         bool
 	usagePending            bool
 	refreshingFleet         bool
 	refreshingStatus        bool
+	refreshingInbox         bool
 	refreshingStorage       bool
 	refreshingQuota         bool
 	refreshingProvStatus    bool
@@ -320,6 +338,18 @@ type tuiModel struct {
 	trendMouse              tuiGraphMouseState
 	trendChartCache         *tuiDailyTrendCache
 	usageBoxCache           *tuiUsageBoxCache
+	senderAgent             string
+	inboxFilterMode         string // "", "unread", or "to:<agent>"
+	inboxComposeOpen        bool
+	inboxComposeField       int // 0 = To, 1 = Message
+	inboxComposeTo          string
+	inboxComposeBody        string
+	inboxComposeErr         string
+	inboxComposeHost        string
+	lastSentTo              string
+	lastSentHost            string
+	inboxNeedsRefresh       bool
+	inboxNeedsFleetRefresh  bool
 	localRollup             *UsageRollup
 	localLive               []LiveAgentSession
 	localLinked             LinkedUsageReport
@@ -331,11 +361,17 @@ type tuiModel struct {
 	localQuotas             []AccountQuota
 	localQuotaAt            int64
 	localOrgCredits         *OrgCreditReport
+	localInbox              []TuiInboxMessage
+	localInboxErr           string
+	localAlerts             []TuiAlertItem
+	localAlertsErr          string
 	localLoadedLive         bool
 	localLoadedLinked       bool
 	localLoadedJobs         bool
 	localLoadedQuotas       bool
 	localLoadedOrgCredits   bool
+	localLoadedInbox        bool
+	localLoadedAlerts       bool
 	localOrgCreditsErr      string
 	peerRollups             map[string]UsageRollup
 	usageNeedsResync        bool
@@ -356,6 +392,12 @@ func (m *tuiModel) bumpSnapGen() {
 }
 
 func (m *tuiModel) redactCacheKey() tuiRedactCacheKey {
+	unread := 0
+	for _, im := range m.snap.inboxMessages {
+		if !im.Read {
+			unread++
+		}
+	}
 	return tuiRedactCacheKey{
 		snapGen:       m.snapGen,
 		privacy:       m.privacy,
@@ -373,6 +415,8 @@ func (m *tuiModel) redactCacheKey() tuiRedactCacheKey {
 		orgCreditsErr: m.snap.orgCreditsErr,
 		storageErr:    m.snap.storageErr,
 		fleetErr:      m.snap.fleetErr,
+		inboxErr:      m.snap.inboxErr,
+		alertsErr:     m.snap.alertsErr,
 		orgCredits:    m.snap.orgCredits,
 		fleet:         m.snap.fleet,
 		storage:       m.snap.storage,
@@ -380,6 +424,9 @@ func (m *tuiModel) redactCacheKey() tuiRedactCacheKey {
 		numSessions:   len(m.snap.linked.Sessions),
 		numJobs:       len(m.snap.recentJobs),
 		numUsageRows:  len(m.snap.usage.Rows),
+		numInbox:      len(m.snap.inboxMessages),
+		numAlerts:     len(m.snap.alerts),
+		numUnread:     unread,
 	}
 }
 
@@ -1139,6 +1186,8 @@ func (m *tuiModel) applyUsageMsg(msg tuiUsageMsg, curSeq uint64, lastScanAt *int
 			m.snap.usageErr = fleetErr
 			m.snap.linkedErr = fleetErr
 			m.snap.jobsErr = fleetErr
+			m.snap.inboxErr = fleetErr
+			m.snap.alertsErr = fleetErr
 			if !incLocal {
 				m.snap.quotaErr = fleetErr
 				m.snap.orgCreditsErr = fleetErr
@@ -1147,6 +1196,8 @@ func (m *tuiModel) applyUsageMsg(msg tuiUsageMsg, curSeq uint64, lastScanAt *int
 			m.snap.usageErr = ""
 			m.snap.linkedErr = ""
 			m.snap.jobsErr = ""
+			m.snap.inboxErr = ""
+			m.snap.alertsErr = ""
 			m.snap.quotaErr = ""
 			if m.localOrgCreditsErr == "" {
 				m.snap.orgCreditsErr = ""
@@ -1169,6 +1220,20 @@ func (m *tuiModel) applyUsageMsg(msg tuiUsageMsg, curSeq uint64, lastScanAt *int
 			m.snap.recentJobs = msg.recentJobs
 			m.snap.jobsPower = msg.jobsPower
 		}
+		if len(msg.fleetSnap.InboxMessages) > 0 || !incLocal {
+			m.snap.inboxMessages = msg.fleetSnap.InboxMessages
+		} else if !allOffline && m.localLoadedInbox {
+			m.snap.inboxMessages = append([]TuiInboxMessage(nil), m.localInbox...)
+		}
+		m.snap.loadedInbox = true
+		m.snap.inboxFleet = true
+		if len(msg.fleetSnap.Alerts) > 0 || !incLocal {
+			m.snap.alerts = msg.fleetSnap.Alerts
+		} else if !allOffline && m.localLoadedAlerts {
+			m.snap.alerts = append([]TuiAlertItem(nil), m.localAlerts...)
+		}
+		m.snap.loadedAlerts = true
+		m.snap.alertsFleet = true
 		m.snap.loadedLinked = true
 		m.snap.linkedFleet = true
 		m.snap.loadedJobs = true
@@ -1507,6 +1572,7 @@ func newTuiModel(a *Args, cfg *ElasticConfig) *tuiModel {
 		mouseEnabled:         !a.NoMouse,
 		prCoordDirs:          cfg.PRCoordDirs,
 		jobsDir:              filepath.Join(filepath.Dir(StateFile), "jobs"),
+		senderAgent:          a.Agent,
 	}
 	m.fleetCache.EnableRollupDiskCache("")
 	if a.Since != nil {
@@ -1549,6 +1615,8 @@ func parseTuiTab(s string) tuiTab {
 		return tuiTabSessions
 	case "leases", "lease", "jobs", "job", "coord", "5":
 		return tuiTabLeases
+	case "inbox", "messages", "msg", "alerts", "6":
+		return tuiTabInbox
 	default:
 		return tuiTabOverview
 	}
@@ -1725,6 +1793,9 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 		m.quit = true
 		return false, false, false
 	}
+	if m.inboxComposeOpen {
+		return m.handleInboxComposeKey(ev)
+	}
 	if m.showHelp {
 		switch ev.kind {
 		case keyEsc:
@@ -1838,6 +1909,8 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 					m.switchTab(tuiTabSessions)
 				case "overview_host":
 					m.switchTab(tuiTabLeases)
+				case "overview_inbox":
+					m.switchTab(tuiTabInbox)
 				case "detail":
 					if reg.HeaderRow > 0 && ev.mouseRow == reg.HeaderRow && m.detailOpen[m.tab] {
 						m.detailOpen[m.tab] = false
@@ -1945,6 +2018,8 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 			m.switchTab(tuiTabSessions)
 		case '5':
 			m.switchTab(tuiTabLeases)
+		case '6':
+			m.switchTab(tuiTabInbox)
 		case 'h':
 			m.switchTab((m.tab + tuiTabCount - 1) % tuiTabCount)
 		case 'l':
@@ -2000,6 +2075,10 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 			m.notice = "group by: " + m.usageBy()
 			return true, false, false
 		case 'a':
+			if m.tab == tuiTabInbox {
+				m.cycleInboxFilter()
+				return false, false, false
+			}
 			m.drillFromAgent = false
 			m.agentIdx = (m.agentIdx + 1) % (len(AgentKinds) + 1)
 			m.cursor[tuiTabUsage] = 0
@@ -2011,6 +2090,16 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 			}
 			m.notice = "agent filter: " + lbl
 			return true, false, false
+		case 'u':
+			if m.tab == tuiTabInbox {
+				m.toggleInboxUnreadFilter()
+				return false, false, false
+			}
+		case 'm', 'n':
+			if m.tab == tuiTabInbox {
+				m.openInboxComposer()
+				return false, false, false
+			}
 		case 'b':
 			m.showBedside = !m.showBedside
 			m.invalidateViewportBounds()
@@ -2076,18 +2165,32 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 						} else if !incLocal {
 							m.snap.orgCredits = nil
 						}
+						if len(m.snap.fleet.InboxMessages) > 0 || !incLocal {
+							m.snap.inboxMessages = m.snap.fleet.InboxMessages
+						}
+						m.snap.inboxFleet = true
+						if len(m.snap.fleet.Alerts) > 0 || !incLocal {
+							m.snap.alerts = m.snap.fleet.Alerts
+						}
+						m.snap.alertsFleet = true
 						m.bumpSnapGen()
 					} else {
 						m.snap.linkedFleet = false
 						m.snap.jobsFleet = false
+						m.snap.inboxFleet = false
+						m.snap.alertsFleet = false
 						if !m.fleetIncludesLocal() {
 							m.snap.quotas = nil
 							m.snap.orgCredits = nil
 							m.snap.linked = LinkedUsageReport{}
 							m.snap.recentJobs = nil
 							m.snap.jobsPower = nil
+							m.snap.inboxMessages = nil
+							m.snap.alerts = nil
 							m.snap.loadedQuotas = false
 							m.snap.loadedOrgCredits = false
+							m.snap.loadedInbox = false
+							m.snap.loadedAlerts = false
 						}
 						m.bumpSnapGen()
 					}
@@ -2112,6 +2215,14 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 					if m.localJobsSince != "" {
 						m.snap.jobsSince = m.localJobsSince
 					}
+					m.snap.inboxMessages = append([]TuiInboxMessage(nil), m.localInbox...)
+					m.snap.loadedInbox = m.localLoadedInbox
+					m.snap.inboxFleet = false
+					m.snap.inboxErr = m.localInboxErr
+					m.snap.alerts = append([]TuiAlertItem(nil), m.localAlerts...)
+					m.snap.loadedAlerts = m.localLoadedAlerts
+					m.snap.alertsFleet = false
+					m.snap.alertsErr = m.localAlertsErr
 					m.snap.quotas = append([]AccountQuota(nil), m.localQuotas...)
 					if m.localQuotaAt > 0 {
 						m.snap.quotaAt = m.localQuotaAt
@@ -2203,6 +2314,14 @@ func (m *tuiModel) activateSelected() (requery bool, refresh bool, forceQuota bo
 			m.detailOpen[tuiTabLeases] = !m.detailOpen[tuiTabLeases]
 			m.invalidateViewportBounds()
 			if m.detailOpen[tuiTabLeases] {
+				m.autoReveal = true
+			}
+		}
+	case tuiTabInbox:
+		if m.rowCount(tuiTabInbox) > 0 {
+			m.detailOpen[tuiTabInbox] = !m.detailOpen[tuiTabInbox]
+			m.invalidateViewportBounds()
+			if m.detailOpen[tuiTabInbox] {
 				m.autoReveal = true
 			}
 		}
@@ -2588,6 +2707,11 @@ func (m *tuiModel) rowCount(tab tuiTab) int {
 		waiting := m.activeQueue()
 		recent := m.visibleRecentJobs()
 		return len(leases) + len(waiting) + len(recent)
+	case tuiTabInbox:
+		if m.inboxIsLoading() {
+			return 0
+		}
+		return len(m.filteredInboxMessages())
 	default:
 		return 0
 	}
@@ -3874,8 +3998,12 @@ func (m *tuiModel) renderFrame(width, height int, useColor bool) string {
 		redacted := m.redactedSnap
 		redacted.now = origSnap.now
 		m.snap = redacted
+		m.snapRedacted = true
 		redactor = m.redactedRedactor
-		defer func() { m.snap = origSnap }()
+		defer func() {
+			m.snap = origSnap
+			m.snapRedacted = false
+		}()
 	}
 
 	pal := makeTuiPalette(useColor)
@@ -4022,6 +4150,8 @@ func (m *tuiModel) renderFrame(width, height int, useColor bool) string {
 			blocks = m.renderQuotasBlocks(width, bodyH, pal)
 		case tuiTabLeases:
 			blocks = m.renderLeasesBlocks(width, bodyH, pal)
+		case tuiTabInbox:
+			blocks = m.renderInboxBlocks(width, bodyH, pal)
 		}
 		selIdx := -1
 		if m.tab != tuiTabOverview {
@@ -4114,9 +4244,10 @@ func (m *tuiModel) renderHeader(width int, pal tuiPalette) string {
 	if badgeStyle == "" {
 		badgeStyle = pal.bold + pal.cyan
 	}
+	unreadInbox := m.unreadInboxCount()
 	switch {
 	case width < 52:
-		// Mobile ultra-compact header: optional `FLEET(N)` badge + `1:Ov 2 3 4 5`.
+		// Mobile ultra-compact header: optional `FLEET(N)` badge + `1:Ov 2 3 4 5 6`.
 		if m.fleetEnabled {
 			b := m.fleetBadgeText(true)
 			if width < 40 {
@@ -4129,19 +4260,28 @@ func (m *tuiModel) renderHeader(width int, pal tuiPalette) string {
 		for i := tuiTab(0); i < tuiTabCount; i++ {
 			startCol := col
 			if i == m.tab {
-				vis := fmt.Sprintf(" %d:%s ", i+1, tuiTabShort[i])
+				lbl := fmt.Sprintf("%d:%s", i+1, tuiTabShort[i])
+				if i == tuiTabInbox && unreadInbox > 0 && width >= 40 {
+					lbl += fmt.Sprintf("(%d)", unreadInbox)
+				}
+				vis := " " + lbl + " "
 				writeSeg(vis, pal.sel+vis+pal.reset)
 				m.layout.tabZones[i] = tuiColSpan{start: startCol, end: col - 1}
 				writeSeg(" ", " ")
 			} else {
 				vis := fmt.Sprintf("%d", i+1)
-				writeSeg(vis, pal.dim+vis+pal.reset)
+				if i == tuiTabInbox && unreadInbox > 0 {
+					vis += "*"
+					writeSeg(vis, pal.accent+vis+pal.reset)
+				} else {
+					writeSeg(vis, pal.dim+vis+pal.reset)
+				}
 				m.layout.tabZones[i] = tuiColSpan{start: startCol, end: col - 1}
 				writeSeg(" ", " ")
 			}
 		}
 	case width < 96:
-		// Compact header: `ac [FLEET(N)] 1:Ov 2:Us 3:Qu 4:Se 5:Jb`
+		// Compact header: `ac [FLEET(N)] 1:Ov 2:Us 3:Qu 4:Se 5:Jb 6:In(N)`
 		writeSeg("ac ", pal.bold+pal.cyan+"ac"+pal.reset+" ")
 		if m.fleetEnabled {
 			b := m.fleetBadgeText(true)
@@ -4150,6 +4290,9 @@ func (m *tuiModel) renderHeader(width int, pal tuiPalette) string {
 		}
 		for i := tuiTab(0); i < tuiTabCount; i++ {
 			lbl := fmt.Sprintf("%d:%s", i+1, tuiTabShort[i])
+			if i == tuiTabInbox && unreadInbox > 0 {
+				lbl += fmt.Sprintf("(%d)", unreadInbox)
+			}
 			startCol := col
 			if i == m.tab {
 				vis := " " + lbl + " "
@@ -4157,7 +4300,11 @@ func (m *tuiModel) renderHeader(width int, pal tuiPalette) string {
 				m.layout.tabZones[i] = tuiColSpan{start: startCol, end: col - 1}
 				writeSeg(" ", " ")
 			} else {
-				writeSeg(lbl, pal.dim+lbl+pal.reset)
+				style := pal.dim
+				if i == tuiTabInbox && unreadInbox > 0 {
+					style = pal.accent
+				}
+				writeSeg(lbl, style+lbl+pal.reset)
 				m.layout.tabZones[i] = tuiColSpan{start: startCol, end: col - 1}
 				writeSeg(" ", " ")
 			}
@@ -4169,18 +4316,24 @@ func (m *tuiModel) renderHeader(width int, pal tuiPalette) string {
 			writeSeg(" ", " ")
 			writeSeg(b, badgeStyle+b+pal.reset)
 		} else if m.snap.host != "" && width >= 100 {
-			// Reserve space for app name, tabs (~58 cols), and right status (~24 cols),
-			// giving the hostname whatever room remains instead of a fixed 20-char cap.
-			hostBudget := max(12, width-94)
+			// Reserve space for app name, 6 tabs (~68 cols), and right status (~20 cols),
+			// giving the hostname whatever room remains while keeping @host visible at w>=100.
+			hostBudget := max(10, width-98)
 			hvis := "@" + truncateRunes(m.snap.host, hostBudget)
 			writeSeg(hvis, pal.dim+hvis+pal.reset)
 		}
 		writeSeg("  ", "  ")
 		for i := tuiTab(0); i < tuiTabCount; i++ {
-			vis := fmt.Sprintf(" %d:%s ", i+1, tuiTabNames[i])
+			lbl := fmt.Sprintf("%d:%s", i+1, tuiTabNames[i])
+			if i == tuiTabInbox && unreadInbox > 0 {
+				lbl += fmt.Sprintf("(%d)", unreadInbox)
+			}
+			vis := " " + lbl + " "
 			startCol := col
 			if i == m.tab {
 				writeSeg(vis, pal.sel+vis+pal.reset)
+			} else if i == tuiTabInbox && unreadInbox > 0 {
+				writeSeg(vis, pal.accent+vis+pal.reset)
 			} else {
 				writeSeg(vis, pal.dim+vis+pal.reset)
 			}
@@ -4197,7 +4350,7 @@ func (m *tuiModel) renderHeader(width int, pal tuiPalette) string {
 	if fa := m.filterAgent(); fa != "" {
 		rightParts = append(rightParts, fa)
 	}
-	if m.refreshingUsage || m.refreshingQuota || m.refreshingStatus || m.refreshingOrgCredits || m.refreshingStorage || m.refreshingProvStatus || m.refreshingFleet {
+	if m.refreshingUsage || m.refreshingQuota || m.refreshingStatus || m.refreshingInbox || m.refreshingOrgCredits || m.refreshingStorage || m.refreshingProvStatus || m.refreshingFleet {
 		rightParts = append(rightParts, "sync")
 	} else if m.snap.now > 0 && width >= 68 {
 		rightParts = append(rightParts, time.Unix(m.snap.now, 0).Format("15:04:05"))
@@ -4281,6 +4434,17 @@ func (m *tuiModel) displayFooterNotice() string {
 		reps = appendHostReplacements(reps, target, alias, r)
 		reps = appendHostReplacements(reps, m.sessionViewSession.Host, alias, r)
 	}
+	if m.lastSentHost != "" {
+		reps = appendHostReplacements(reps, m.lastSentHost, r.host(m.lastSentHost), r)
+	}
+	if m.lastSentTo != "" && m.lastSentTo != "all" {
+		reps = append(reps, hostReplacement{raw: m.lastSentTo, alias: r.agentName(m.lastSentTo)})
+	}
+	if strings.HasPrefix(m.inboxFilterMode, "to:") {
+		if target := strings.TrimPrefix(m.inboxFilterMode, "to:"); target != "" && target != "all" {
+			reps = append(reps, hostReplacement{raw: target, alias: r.agentName(target)})
+		}
+	}
 	return r.scrubText(applyHostReplacementsLongestFirst(notice, reps))
 }
 
@@ -4356,6 +4520,13 @@ func (m *tuiModel) renderFooter(width int, pal tuiPalette) string {
 		}
 		return pal.dim + tuiTrimKeyHints(keys, width) + pal.reset
 	}
+	if m.inboxComposeOpen {
+		keys := "Tab:switch field  Enter:send  Backspace/Ctrl+U:edit  Esc:cancel  Ctrl+C:quit"
+		if width < 76 {
+			keys = "Tab:field Enter:send ^U:clr Esc:cancel"
+		}
+		return pal.dim + tuiTrimKeyHints(keys, width) + pal.reset
+	}
 	scrollCue := m.footerScrollCue(width, pal)
 	if m.showHelp {
 		keys := "j/k scroll  PgUp/PgDn page  g/G top/end  ?/Esc close  q quit"
@@ -4400,7 +4571,7 @@ func (m *tuiModel) renderFooter(width int, pal tuiPalette) string {
 		}
 		switch m.tab {
 		case tuiTabOverview:
-			keys = "1-5 j/k w" + fShort + pShort + " r R ? q"
+			keys = "1-6 j/k w" + fShort + pShort + " r R ? q"
 		case tuiTabUsage:
 			if m.usageBy() == "agent" || m.usageBy() == "host" {
 				keys = "↵:drill i:info v w a b c" + fShort + pShort + " ? q"
@@ -4413,11 +4584,13 @@ func (m *tuiModel) renderFooter(width int, pal tuiPalette) string {
 			keys = "↵:info R:live" + fShort + pShort + " r ? q"
 		case tuiTabLeases:
 			keys = "↵:graphs i:info j/k w" + fShort + pShort + " ? q"
+		case tuiTabInbox:
+			keys = "↵:msg m:send u:unrd a:flt" + fShort + pShort + " r ? q"
 		}
 	} else {
 		switch m.tab {
 		case tuiTabOverview:
-			keys = "1-5/Tab views  j/k scroll  w window" + fleetHint + privHint + "  r refresh  R live-quota  ? help  q quit"
+			keys = "1-6/Tab views  j/k scroll  w window" + fleetHint + privHint + "  r refresh  R live-quota  ? help  q quit"
 		case tuiTabUsage:
 			act := "Enter:details"
 			if m.usageBy() == "agent" {
@@ -4431,7 +4604,9 @@ func (m *tuiModel) renderFooter(width int, pal tuiPalette) string {
 		case tuiTabQuotas:
 			keys = "Enter:details  R:live-refresh" + fleetHint + privHint + "  r:reload  j/k select  ? help  q quit"
 		case tuiTabLeases:
-			keys = "Enter:job-graphs  i:info  j/k select  w:" + m.sinceLabel() + fleetHint + privHint + "  r:refresh  1-5 views  ? help  q quit"
+			keys = "Enter:job-graphs  i:info  j/k select  w:" + m.sinceLabel() + fleetHint + privHint + "  r:refresh  1-6 views  ? help  q quit"
+		case tuiTabInbox:
+			keys = "Enter:details  m:send/reply  u:unread  a:filter(" + m.displayInboxFilterLabel() + ")  j/k select" + fleetHint + privHint + "  r:refresh  ? help  q quit"
 		}
 	}
 	styleKeys := func(k string) string {
@@ -4493,7 +4668,7 @@ func (m *tuiModel) renderHelpBlocks(width, height int, pal tuiPalette) []tuiVBlo
 	if width >= 100 {
 		// Concise 2-column layout so all keybindings & borders fit cleanly on 132x24.
 		leftEntries := [][2]string{
-			{"1..5", "Jump to Overview/Usage/Quotas/Sessions/Jobs"},
+			{"1..6", "Overview/Usage/Quotas/Sessions/Jobs/Inbox"},
 			{"Tab / h / l", "Next / previous tab (Shift-Tab, Left/Right)"},
 			{"j/k, ↑/↓", "Select row (or scroll Overview / Help)"},
 			{"J/K, ^d/^u", "Scroll stacked viewport down / up"},
@@ -4503,13 +4678,13 @@ func (m *tuiModel) renderHelpBlocks(width, height int, pal tuiPalette) []tuiVBlo
 			{"? / q / ^C", "Toggle help / Quit"},
 		}
 		rightEntries := [][2]string{
-			{"Enter / Spc", "Sessions: deep-dive · Jobs: graphs · Usage: models"},
+			{"Enter / Spc", "Sessions: deep-dive · Jobs: graphs · Inbox: msg"},
 			{"", "Session View: Enter subagent card / job graphs"},
-			{"i", "Toggle inline details (Usage/Quotas/Sessions/Jobs)"},
-			{"Esc", "Close session/job view / drawer / back out"},
-			{"w / v / a", "Cycle window (24h..365d) / group / agent filter"},
-			{"b", "Toggle Bedside parity comparison on Usage"},
-			{"c / [/] / s", "Chart tok$↔tok · scrub timeline · Session sort/f"},
+			{"i", "Toggle inline details (Usage/Quotas/Jobs/Inbox)"},
+			{"m / u", "Inbox: compose/reply message · toggle unread"},
+			{"Esc", "Close composer / view / drawer / back out"},
+			{"w / v / a", "Window (24h..365d) / group / agent or inbox filter"},
+			{"b / c / [/]", "Bedside · chart tok$↔tok · scrub timeline"},
 			{"f / p", "Fleet multi-host toggle · privacy (off/names/all)"},
 			{"r / R", "Refresh data · force live quota/credits/status"},
 		}
@@ -4537,14 +4712,15 @@ func (m *tuiModel) renderHelpBlocks(width, height int, pal tuiPalette) []tuiVBlo
 		}
 	} else {
 		entries := [][2]string{
-			{"1-5 / Tab", "Switch views (or click tabs)"},
+			{"1-6 / Tab", "Switch views (or click tabs)"},
 			{"j/k, ↑/↓", "Move cursor / scroll Overview & Help"},
 			{"J/K, ^d/^u", "Scroll viewport down / up"},
 			{"PgUp/PgDn", "Page scroll   |   g / G  Top / bottom"},
-			{"Enter/Spc", "Sessions deep-dive / Jobs graphs / Usage models"},
+			{"Enter/Spc", "Deep-dive / Jobs graphs / Inbox message details"},
+			{"m / u", "Inbox: send/reply message · toggle unread filter"},
 			{"i", "Toggle inline details drawer"},
-			{"Esc/RClick", "Close session/job view / drawer / back"},
-			{"w / v / a", "Window (24h..365d) / group / agent"},
+			{"Esc/RClick", "Close composer / view / drawer / back"},
+			{"w / v / a", "Window (24h..365d) / group / agent or inbox filter"},
 			{"b", "Bedside parity comparison (Usage)"},
 			{"c / [/] / d", "Chart tok$↔tok / scrub timeline / 30d peak"},
 			{"f / s / p", "Fleet (or Session filter/sort) / Privacy"},
@@ -4737,6 +4913,32 @@ func (m *tuiModel) renderOverviewBlocks(width, height int, pal tuiPalette) []tui
 		tab:   tuiTabSessions,
 		lines: tuiBox(actTitle, actNote, actLines, width, pal),
 	})
+
+	// 4. Subtle clickable Inbox & Alerts indicator when unread messages or active alerts exist.
+	if unread, actAlerts := m.unreadInboxCount(), m.activeAlertsCount(); unread > 0 || actAlerts > 0 {
+		var parts []string
+		if unread > 0 {
+			parts = append(parts, fmt.Sprintf("%sInbox: %d unread%s", pal.accent, unread, pal.reset))
+		}
+		if actAlerts > 0 {
+			parts = append(parts, fmt.Sprintf("%sAlerts: %d active%s", pal.red, actAlerts, pal.reset))
+		}
+		hint := ""
+		if !compact {
+			hint = pal.dim + "   (press 6 or click to open)" + pal.reset
+		}
+		inTitle := "Inbox & Alerts" + fleetTag
+		if compact {
+			inTitle = "Inbox" + fleetTag
+		}
+		inBox := tuiBox(inTitle, "6:Inbox", []string{" " + strings.Join(parts, pal.dim+"  │  "+pal.reset) + hint}, width, pal)
+		blocks = append(blocks, tuiVBlock{
+			kind:  "overview_inbox",
+			title: inTitle,
+			tab:   tuiTabInbox,
+			lines: inBox,
+		})
+	}
 	return blocks
 }
 
@@ -8715,6 +8917,21 @@ func cmdTUI(a *Args) error {
 		m.snap.status, m.snap.statusErr = tuiFetchStatus()
 		m.snap.loadedStatus = true
 		incLocalDump := !m.fleetEnabled || m.fleetIncludesLocal()
+		localMsgs, localInboxErr, localAlerts, localAlertsErr := tuiFetchInboxFn(m.sinceSecs(), m.snap.status, now)
+		m.localInbox = localMsgs
+		m.localLoadedInbox = true
+		m.localInboxErr = localInboxErr
+		m.localAlerts = localAlerts
+		m.localLoadedAlerts = true
+		m.localAlertsErr = localAlertsErr
+		if incLocalDump {
+			m.snap.inboxMessages = append([]TuiInboxMessage(nil), localMsgs...)
+			m.snap.loadedInbox = true
+			m.snap.inboxErr = localInboxErr
+			m.snap.alerts = append([]TuiAlertItem(nil), localAlerts...)
+			m.snap.loadedAlerts = true
+			m.snap.alertsErr = localAlertsErr
+		}
 		localQ, localQAt := tuiFetchCachedQuotas(cfg, now)
 		m.localQuotas = append([]AccountQuota(nil), localQ...)
 		m.localQuotaAt = localQAt
@@ -8812,6 +9029,8 @@ func cmdTUI(a *Args) error {
 				m.snap.usageErr = fleetErr
 				m.snap.linkedErr = fleetErr
 				m.snap.jobsErr = fleetErr
+				m.snap.inboxErr = fleetErr
+				m.snap.alertsErr = fleetErr
 				if !incLocal {
 					m.snap.quotaErr = fleetErr
 					m.snap.orgCreditsErr = fleetErr
@@ -8826,6 +9045,16 @@ func cmdTUI(a *Args) error {
 				m.snap.jobsPower = fs.JobsPower
 			}
 			m.snap.jobsFleet = true
+			if len(fs.InboxMessages) > 0 || !incLocal {
+				m.snap.inboxMessages = fs.InboxMessages
+			}
+			m.snap.loadedInbox = true
+			m.snap.inboxFleet = true
+			if len(fs.Alerts) > 0 || !incLocal {
+				m.snap.alerts = fs.Alerts
+			}
+			m.snap.loadedAlerts = true
+			m.snap.alertsFleet = true
 			if len(fs.Quotas) > 0 {
 				var localQ []AccountQuota
 				if incLocal {
@@ -8884,6 +9113,11 @@ func cmdTUI(a *Args) error {
 				m.snap.linkedFleet = false
 				m.snap.jobsFleet = false
 			}
+		}
+		if m.inboxNeedsRefresh {
+			m.inboxNeedsRefresh = false
+			msgs, ierr, als, aerr := tuiFetchInboxFn(m.sinceSecs(), m.snap.status, now)
+			m.applyInboxMsg(tuiInboxMsg{messages: msgs, inboxErr: ierr, alerts: als, alertsErr: aerr, now: now})
 		}
 		if m.sessionViewOpen && m.sessionViewNeedsFetch {
 			timeout := 4 * time.Second
@@ -9072,6 +9306,7 @@ func cmdTUI(a *Args) error {
 	provStatusCh := make(chan provStatusMsg, 2)
 	orgCreditsCh := make(chan orgCreditsMsg, 2)
 	statusCh := make(chan tuiStatusMsg, 2)
+	inboxCh := make(chan tuiInboxMsg, 2)
 	storageCh := make(chan storageMsg, 1)
 	jobSeriesCh := make(chan jobSeriesMsg, 2)
 	sessionSeriesCh := make(chan sessionSeriesMsg, 2)
@@ -9254,6 +9489,25 @@ func cmdTUI(a *Args) error {
 			tuiSendOrCancel(tuiCtx, statusCh, tuiStatusMsg{st: st, err: serr, now: time.Now().Unix()})
 		}()
 	}
+	startInboxRefresh := func() {
+		if m.refreshingInbox {
+			return
+		}
+		m.refreshingInbox = true
+		since := m.sinceSecs()
+		stSnap := m.snap.status
+		go func() {
+			t := time.Now().Unix()
+			msgs, ierr, als, aerr := tuiFetchInboxFn(since, stSnap, t)
+			tuiSendOrCancel(tuiCtx, inboxCh, tuiInboxMsg{
+				messages:  msgs,
+				inboxErr:  ierr,
+				alerts:    als,
+				alertsErr: aerr,
+				now:       t,
+			})
+		}()
+	}
 	startStorageScan := func() {
 		if m.refreshingStorage {
 			return
@@ -9333,6 +9587,7 @@ func cmdTUI(a *Args) error {
 	}
 
 	startStatusRefresh()
+	startInboxRefresh()
 	startUsageRefresh(true, !hasCachedUsage)
 	startStorageScan()
 	// Auto-refresh live quotas, provider status, and org credits independently
@@ -9398,6 +9653,7 @@ func cmdTUI(a *Args) error {
 			}
 			clearRemoteBedsideCache()
 			startStatusRefresh()
+			startInboxRefresh()
 			startUsageRefresh(true, false)
 			startStorageScan()
 			nowRef := time.Now().Unix()
@@ -9453,6 +9709,19 @@ func cmdTUI(a *Args) error {
 			startQuotaRefresh(true)
 			startProviderStatusRefresh(true)
 			startOrgCreditsRefresh(true)
+		}
+		if m.inboxNeedsRefresh {
+			m.inboxNeedsRefresh = false
+			startInboxRefresh()
+		}
+		if m.inboxNeedsFleetRefresh {
+			m.inboxNeedsFleetRefresh = false
+			if m.fleetCache != nil {
+				m.fleetCache.Invalidate()
+			}
+			if m.fleetEnabled && !m.refreshingUsage {
+				startUsageRefresh(false, false)
+			}
 		}
 		if m.sessionViewOpen && m.sessionViewNeedsFetch {
 			startSessionSeriesFetch()
@@ -9528,6 +9797,10 @@ func cmdTUI(a *Args) error {
 			if m.applyStatusMsg(msg) {
 				draw()
 			}
+		case msg := <-inboxCh:
+			if m.applyInboxMsg(msg) {
+				draw()
+			}
 		case msg := <-storageCh:
 			m.refreshingStorage = false
 			m.snap.loadedStorage = true
@@ -9538,6 +9811,7 @@ func cmdTUI(a *Args) error {
 		case <-ticker.C:
 			tickCount++
 			startStatusRefresh()
+			startInboxRefresh()
 			if tickCount%30 == 0 && !m.refreshingUsage {
 				startUsageRefresh(true, false)
 			}

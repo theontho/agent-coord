@@ -711,6 +711,8 @@ func tuiRedactSnapshotWithPeers(snap tuiSnapshot, level int, usageBy string, ext
 	out.orgCreditsErr = r.scrubText(snap.orgCreditsErr)
 	out.storageErr = r.scrubText(snap.storageErr)
 	out.fleetErr = r.scrubText(snap.fleetErr)
+	out.inboxErr = r.scrubText(snap.inboxErr)
+	out.alertsErr = r.scrubText(snap.alertsErr)
 
 	// 1. Coordinator status (leases, queue, locks).
 	if snap.status != nil {
@@ -801,6 +803,72 @@ func tuiRedactSnapshotWithPeers(snap tuiSnapshot, level int, usageBy string, ext
 				}
 			}
 			st["locks"] = lcp
+		}
+		if rawAlerts, hasAlerts := snap.status["alerts"]; hasAlerts && rawAlerts != nil {
+			switch als := rawAlerts.(type) {
+			case []*Alert:
+				if len(als) > 0 {
+					cp := make([]*Alert, len(als))
+					for i, a := range als {
+						if a == nil {
+							continue
+						}
+						red := redactAlertItem(TuiAlertItem{
+							Kind:    a.Kind,
+							Subject: a.Subject,
+							Detail:  a.Detail,
+							Agent:   a.Agent,
+							Lease:   a.Lease,
+						}, r, level)
+						ac := *a
+						ac.Agent = red.Agent
+						ac.Subject = red.Subject
+						ac.Lease = red.Lease
+						ac.Detail = red.Detail
+						cp[i] = &ac
+					}
+					st["alerts"] = cp
+				}
+			case []any:
+				if len(als) > 0 {
+					cp := make([]any, len(als))
+					for i, entry := range als {
+						if am, ok := entry.(map[string]any); ok {
+							m := make(map[string]any, len(am))
+							for k, v := range am {
+								m[k] = v
+							}
+							red := redactAlertItem(TuiAlertItem{
+								Host:    str(m["host"]),
+								Kind:    str(m["kind"]),
+								Subject: str(m["subject"]),
+								Detail:  str(m["detail"]),
+								Agent:   str(m["agent"]),
+								Lease:   str(m["lease"]),
+							}, r, level)
+							if str(m["host"]) != "" {
+								m["host"] = red.Host
+							}
+							if str(m["agent"]) != "" {
+								m["agent"] = red.Agent
+							}
+							if str(m["subject"]) != "" {
+								m["subject"] = red.Subject
+							}
+							if str(m["lease"]) != "" {
+								m["lease"] = red.Lease
+							}
+							if str(m["detail"]) != "" {
+								m["detail"] = red.Detail
+							}
+							cp[i] = m
+						} else {
+							cp[i] = entry
+						}
+					}
+					st["alerts"] = cp
+				}
+			}
 		}
 		if level >= 2 {
 			if bm, ok := st["bedside"].(map[string]any); ok {
@@ -1041,6 +1109,8 @@ func tuiRedactSnapshotWithPeers(snap tuiSnapshot, level int, usageBy string, ext
 			for i, h := range fcp.Hosts {
 				h.Host = r.host(h.Host)
 				h.Error = r.scrubText(h.Error)
+				h.InboxErr = r.scrubText(h.InboxErr)
+				h.AlertsErr = r.scrubText(h.AlertsErr)
 				hosts[i] = h
 			}
 			fcp.Hosts = hosts
@@ -1181,6 +1251,22 @@ func tuiRedactSnapshotWithPeers(snap tuiSnapshot, level int, usageBy string, ext
 			jp.LocalUnpricedWh = 0
 			fcp.JobsPower = jp
 		}
+		if len(fcp.InboxMessages) > 0 {
+			fmsgs := make([]TuiInboxMessage, len(fcp.InboxMessages))
+			for i, msg := range fcp.InboxMessages {
+				fmsgs[i] = redactInboxMessage(msg, r, level)
+			}
+			fcp.InboxMessages = fmsgs
+		}
+		if len(fcp.Alerts) > 0 {
+			fals := make([]TuiAlertItem, len(fcp.Alerts))
+			for i, al := range fcp.Alerts {
+				fals[i] = redactAlertItem(al, r, level)
+			}
+			fcp.Alerts = fals
+		}
+		fcp.InboxErr = r.scrubText(fcp.InboxErr)
+		fcp.AlertsErr = r.scrubText(fcp.AlertsErr)
 		out.fleet = &fcp
 	}
 
@@ -1197,6 +1283,22 @@ func tuiRedactSnapshotWithPeers(snap tuiSnapshot, level int, usageBy string, ext
 		jp.ByCurrency = nil
 		jp.LocalUnpricedWh = 0
 		out.jobsPower = jp
+	}
+
+	// 9. Inbox messages & alerts.
+	if len(snap.inboxMessages) > 0 {
+		msgs := make([]TuiInboxMessage, len(snap.inboxMessages))
+		for i, msg := range snap.inboxMessages {
+			msgs[i] = redactInboxMessage(msg, r, level)
+		}
+		out.inboxMessages = msgs
+	}
+	if len(snap.alerts) > 0 {
+		als := make([]TuiAlertItem, len(snap.alerts))
+		for i, al := range snap.alerts {
+			als[i] = redactAlertItem(al, r, level)
+		}
+		out.alerts = als
 	}
 
 	return out, r
