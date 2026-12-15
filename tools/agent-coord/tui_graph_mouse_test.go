@@ -381,6 +381,41 @@ func TestTuiCoalesceKeyBatch_DrainsMotionsAndNavWithoutDroppingActions(t *testin
 	}
 }
 
+func TestTuiDispatchKeyBatch_DeferredDirtyPreservedAcrossNoOpPending(t *testing.T) {
+	m, _, _ := makeHeavySessionFixture(4, 6)
+	gRow := m.sessionViewTopRow + m.sessionViewLayout.GraphTopRow
+
+	ch := make(chan tuiKeyEvent, 8)
+	// Queue a no-op horizontal wheel (btn=66) right behind a dirty hover motion.
+	ch <- tuiKeyEvent{kind: keyMouse, mouseBtn: 66, mouseCol: 30, mouseRow: gRow}
+
+	var deferredDirty bool
+	shouldDraw1, _, _, _, pending := tuiDispatchKeyBatch(m, tuiKeyEvent{kind: keyMouse, mouseBtn: 35, mouseCol: 30, mouseRow: gRow}, ch, &deferredDirty)
+	assertEq(t, shouldDraw1, false)
+	assertEq(t, deferredDirty, true)
+	assertEq(t, m.sessionViewState.ScrubCol, 29)
+	if pending == nil || pending.mouseBtn != 66 {
+		t.Fatalf("expected horizontal wheel pending, got %+v", pending)
+	}
+
+	// Next dispatch processes the no-op pending event, MUST carry deferredDirty -> shouldDraw=true!
+	shouldDraw2, _, _, _, pending2 := tuiDispatchKeyBatch(m, *pending, ch, &deferredDirty)
+	assertEq(t, shouldDraw2, true)
+	assertEq(t, deferredDirty, false)
+	if pending2 != nil {
+		t.Fatalf("expected nil pending2, got %+v", pending2)
+	}
+
+	// Same check for a stray mouseRelease when not dragging (also dirty=false).
+	ch <- tuiKeyEvent{kind: keyMouse, mouseBtn: 0, mouseCol: 40, mouseRow: gRow, mouseRelease: true}
+	shouldDraw3, _, _, _, pending3 := tuiDispatchKeyBatch(m, tuiKeyEvent{kind: keyMouse, mouseBtn: 35, mouseCol: 40, mouseRow: gRow}, ch, &deferredDirty)
+	assertEq(t, shouldDraw3, true) // hover + release paired in one batch -> draws immediately!
+	assertEq(t, deferredDirty, false)
+	if pending3 != nil {
+		t.Fatalf("expected nil pending3, got %+v", pending3)
+	}
+}
+
 // ---------------------------------------------------------------- Graph Drag / Edge-Slam / Pin Tests (ALL 3 Graphs!)
 
 func TestAllThreeGraphs_DragEdgeSlamLostReleasePinAndDirtyFalse(t *testing.T) {

@@ -2999,6 +2999,39 @@ func tuiCoalesceKeyBatch(first tuiKeyEvent, keyCh <-chan tuiKeyEvent) ([]tuiKeyE
 	return batch, nil
 }
 
+// tuiDispatchKeyBatch coalesces and applies a batch of queued key/mouse events,
+// carrying deferredDirty forward whenever a dirty pure-motion batch defers its
+// paint for an already-queued non-batchable event (so a subsequent no-op pending
+// event never drops the prior hover redraw).
+func tuiDispatchKeyBatch(m *tuiModel, first tuiKeyEvent, keyCh <-chan tuiKeyEvent, deferredDirty *bool) (shouldDraw, requery, refresh, forceQ bool, nextPending *tuiKeyEvent) {
+	batch, nextPending := tuiCoalesceKeyBatch(first, keyCh)
+	anyDirty := false
+	if deferredDirty != nil && *deferredDirty {
+		anyDirty = true
+		*deferredDirty = false
+	}
+	for _, ev := range batch {
+		d, req, ref, fq := m.handleKeyDirty(ev)
+		anyDirty = anyDirty || d
+		requery = requery || req
+		refresh = refresh || ref
+		forceQ = forceQ || fq
+		if m.quit {
+			return false, requery, refresh, forceQ, nextPending
+		}
+	}
+	if !anyDirty && !requery && !refresh && !forceQ {
+		return false, false, false, false, nextPending
+	}
+	if nextPending != nil && len(batch) == 1 && tuiIsPureMouseMotion(batch[0]) && !requery && !refresh && !forceQ {
+		if deferredDirty != nil {
+			*deferredDirty = true
+		}
+		return false, false, false, false, nextPending
+	}
+	return true, requery, refresh, forceQ, nextPending
+}
+
 // tuiFrameFlusher emits minimal line-diff terminal updates wrapped in DEC Mode
 // 2026 Synchronized Output (\x1b[?2026h ... \x1b[?2026l) so rapid mouse scrubs
 // and arrow-key navigation write only changed rows instead of the whole screen.
@@ -8967,21 +9000,14 @@ func cmdTUI(a *Args) error {
 	draw()
 
 	var pendingEv *tuiKeyEvent
+	var deferredDirty bool
 	processKeyEvent := func(first tuiKeyEvent) {
-		batch, nextPending := tuiCoalesceKeyBatch(first, keyCh)
+		shouldDraw, requery, refresh, forceQ, nextPending := tuiDispatchKeyBatch(m, first, keyCh, &deferredDirty)
 		pendingEv = nextPending
-		var anyDirty, requery, refresh, forceQ bool
-		for _, ev := range batch {
-			d, req, ref, fq := m.handleKeyDirty(ev)
-			anyDirty = anyDirty || d
-			requery = requery || req
-			refresh = refresh || ref
-			forceQ = forceQ || fq
-			if m.quit {
-				return
-			}
+		if m.quit {
+			return
 		}
-		if !anyDirty && !requery && !refresh && !forceQ {
+		if !shouldDraw && !requery && !refresh && !forceQ {
 			return
 		}
 		if requery {
@@ -9067,12 +9093,9 @@ func cmdTUI(a *Args) error {
 		if m.jobViewOpen && m.jobViewNeedsFetch {
 			startJobSeriesFetch()
 		}
-		// If another non-batchable event is already waiting, handle it before painting
-		// when this batch was pure motion so we never paint a stale intermediate frame.
-		if pendingEv != nil && len(batch) == 1 && tuiIsPureMouseMotion(batch[0]) && !requery && !refresh && !forceQ {
-			return
+		if shouldDraw {
+			draw()
 		}
-		draw()
 	}
 
 	tickCount := 0
