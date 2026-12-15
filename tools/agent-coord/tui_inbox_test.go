@@ -2,9 +2,11 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -828,5 +830,157 @@ func TestTuiInboxVerifierReviewRegressions(t *testing.T) {
 	}
 	if msgs, _ := rep["messages"].([]*Message); len(msgs) != 1 || msgs[0].Text != "hello ghost" {
 		t.Fatalf("single-agent peek returned unexpected messages: %v", rep["messages"])
+	}
+}
+
+func TestTuiInboxCopilotReviewRegressions(t *testing.T) {
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC).Unix()
+
+	// 1. Per-section InboxErr / AlertsErr when remote peer returns null inbox/alerts (legacy or failing command).
+	savedSSH := fleetSSHRunFn
+	t.Cleanup(func() { fleetSSHRunFn = savedSSH })
+	fleetSSHRunFn = func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+		return []byte(`{"status":{"capacity":{"cores":8,"mem":17179869184},"free":{"cores":8,"mem":17179869184}},"inbox":null,"alerts":null}`), nil
+	}
+	r := collectRemoteFleetHost(context.Background(), "mac@legacy-box.ts.net", FleetOptions{SinceSec: 7 * 86400}, now)
+	if !r.summary.Online {
+		t.Fatalf("expected legacy peer to remain online, err=%q", r.summary.Error)
+	}
+	if r.summary.InboxErr == "" || r.summary.AlertsErr == "" {
+		t.Fatalf("expected per-section InboxErr/AlertsErr for null sections, got inbox=%q alerts=%q",
+			r.summary.InboxErr, r.summary.AlertsErr)
+	}
+
+	// 2. Alert history file-stat cache hits when unchanged and invalidates when HistoryFile grows.
+	histDir := t.TempDir()
+	histPath := filepath.Join(histDir, "history.jsonl")
+	savedHistPath := HistoryFile
+	t.Cleanup(func() {
+		HistoryFile = savedHistPath
+		alertHistoryCache.mu.Lock()
+		alertHistoryCache.loaded = false
+		alertHistoryCache.mu.Unlock()
+	})
+	HistoryFile = histPath
+	alertHistoryCache.mu.Lock()
+	alertHistoryCache.loaded = false
+	alertHistoryCache.mu.Unlock()
+
+	line1 := fmt.Sprintf(`{"time":%d,"since":%d,"event":"alert","kind":"stalled-lease","subject":"L10","detail":"first alert"}`+"\n", now-100, now-500)
+	if err := os.WriteFile(histPath, []byte(line1), 0o600); err != nil {
+		t.Fatalf("write history.jsonl: %v", err)
+	}
+	first := loadLocalAlertHistoryCached(float64(now-3600), "mac-work")
+	if len(first) != 1 || first[0].Detail != "first alert" {
+		t.Fatalf("first cached load got %+v", first)
+	}
+	// Calling again with unchanged file stats serves from cache.
+	second := loadLocalAlertHistoryCached(float64(now-1800), "mac-work")
+	if len(second) != 1 || second[0].Detail != "first alert" {
+		t.Fatalf("second cached load got %+v", second)
+	}
+	// Appending a second alert changes size -> invalidates cache immediately.
+	line2 := fmt.Sprintf(`{"time":%d,"since":%d,"event":"alert-cleared","kind":"stalled-lease","subject":"L10","detail":"second cleared"}`+"\n", now-20, now-500)
+	if err := os.WriteFile(histPath, []byte(line1+line2), 0o600); err != nil {
+		t.Fatalf("append history.jsonl: %v", err)
+	}
+	third := loadLocalAlertHistoryCached(float64(now-3600), "mac-work")
+	if len(third) != 2 {
+		t.Fatalf("expected cache invalidation after HistoryFile append, got %d items: %+v", len(third), third)
+	}
+
+	// 3. Partial fleet peer failures propagate into effectiveInboxErr/effectiveAlertsErr & render Warning / Error.
+	mPart := buildInboxTestModel(now, true)
+	mPart.tab = tuiTabInbox
+	mPart.snap.fleetErr = "1/3 peers offline (lin-box-b: connection timed out)"
+	mPart.snap.fleet.InboxErr = "legacy-box: inbox unavailable"
+	mPart.snap.fleet.AlertsErr = "legacy-box: alert history unavailable"
+	if got := mPart.effectiveInboxErr(); !strings.Contains(got, "1/3 peers offline") || !strings.Contains(got, "legacy-box: inbox unavailable") {
+		t.Fatalf("effectiveInboxErr missed partial fleet/section errors: %q", got)
+	}
+	if got := mPart.effectiveAlertsErr(); !strings.Contains(got, "1/3 peers offline") || !strings.Contains(got, "legacy-box: alert history unavailable") {
+		t.Fatalf("effectiveAlertsErr missed partial fleet/section errors: %q", got)
+	}
+	partFrame := stripANSI(mPart.renderFrame(150, 42, false))
+	assertTuiBoxBordersAligned(t, "inbox-partial-fleet-err", partFrame, 150, 42)
+	if !strings.Contains(partFrame, "partial · err") || !strings.Contains(partFrame, "Warning:") {
+		t.Fatalf("expected partial · err and Warning: banner on partial fleet failure:\n%s", partFrame)
+	}
+	// Privacy level 1 scrubs peer hostnames inside FleetSnapshot InboxErr/AlertsErr too.
+	mPart.privacy = 1
+	partPriv := stripANSI(mPart.renderFrame(150, 42, false))
+	if strings.Contains(partPriv, "lin-box-b") {
+		t.Fatalf("privacy 1 leaked peer hostname in partial error:\n%s", partPriv)
+	}
+
+	// 4. Remote Fleet reply routing via fleetSSHRunFn + redacted host in composer & footer notice.
+	mRem := buildInboxTestModel(now, true)
+	mRem.tab = tuiTabInbox
+	mRem.fleetPeers = []string{"local", "mac@lin-box-a.ts.net", "mac@lin-box-b.ts.net"}
+	// Cursor 0 in Fleet mode is newest message (from gpu-runner on lin-box-a).
+	mRem.cursor[tuiTabInbox] = 0
+	var sshTarget, sshScript string
+	fleetSSHRunFn = func(_ context.Context, target string, args ...string) ([]byte, error) {
+		sshTarget = target
+		sshScript = strings.Join(args, " ")
+		return []byte(""), nil
+	}
+	savedLocalSend := tuiSendInboxFn
+	t.Cleanup(func() { tuiSendInboxFn = savedLocalSend })
+	localCalled := false
+	tuiSendInboxFn = func(_, _, _ string) error {
+		localCalled = true
+		return nil
+	}
+
+	mRem.handleKey(tuiKeyEvent{kind: keyChar, ch: 'm'})
+	assertEq(t, mRem.inboxComposeOpen, true)
+	assertEq(t, mRem.inboxComposeTo, "gpu-runner")
+	assertEq(t, mRem.inboxComposeHost, "mac@lin-box-a.ts.net")
+
+	// Composer displays remote host cleanly and redacts it under --privacy 1.
+	compPlain := stripANSI(mRem.renderFrame(110, 32, false))
+	if !strings.Contains(compPlain, "Send Message (@lin-box-a)") {
+		t.Fatalf("composer missing remote host indicator:\n%s", compPlain)
+	}
+	mRem.privacy = 1
+	compPriv := stripANSI(mRem.renderFrame(110, 32, false))
+	if strings.Contains(compPriv, "lin-box-a") || strings.Contains(compPriv, "gpu-runner") {
+		t.Fatalf("privacy 1 leaked remote host or recipient in composer:\n%s", compPriv)
+	}
+	mRem.privacy = 0
+
+	for _, ch := range "checkpoint verified" {
+		mRem.handleKey(tuiKeyEvent{kind: keyChar, ch: ch})
+	}
+	mRem.handleKey(tuiKeyEvent{kind: keyEnter})
+	if localCalled {
+		t.Fatal("remote reply must NOT send to local daemon")
+	}
+	assertEq(t, mRem.inboxComposeOpen, false)
+	assertEq(t, mRem.inboxNeedsFleetRefresh, true)
+	assertEq(t, sshTarget, "mac@lin-box-a.ts.net")
+	if !strings.Contains(sshScript, `agent-coord --as 'tui-operator' send --to 'gpu-runner' -- 'checkpoint verified'`) {
+		t.Fatalf("unexpected remote send SSH script: %s", sshScript)
+	}
+	if !strings.Contains(mRem.notice, "Sent message to gpu-runner@lin-box-a") {
+		t.Fatalf("expected remote confirmation notice, got %q", mRem.notice)
+	}
+	mRem.privacy = 1
+	redNotice := mRem.displayFooterNotice()
+	if strings.Contains(redNotice, "gpu-runner") || strings.Contains(redNotice, "lin-box-a") {
+		t.Fatalf("privacy 1 leaked remote recipient/host in footer notice: %q", redNotice)
+	}
+
+	// 5. Privacy level 2 redacts lease IDs (L401) inside BOTH message bodies AND alert details!
+	mPriv2 := buildInboxTestModel(now, false)
+	mPriv2.tab = tuiTabInbox
+	mPriv2.privacy = 2
+	mPriv2.cursor[tuiTabInbox] = 1 // message containing "L401 (pytest) has used 0 CPU seconds..."
+	mPriv2.detailOpen[tuiTabInbox] = true
+	priv2Frame := stripANSI(mPriv2.renderFrame(150, 42, false))
+	assertTuiBoxBordersAligned(t, "inbox-priv2-lease-id", priv2Frame, 150, 42)
+	if strings.Contains(priv2Frame, "L401") {
+		t.Fatalf("privacy 2 leaked lease ID L401 in message body or alert detail:\n%s", priv2Frame)
 	}
 }

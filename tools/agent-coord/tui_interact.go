@@ -1109,6 +1109,8 @@ func tuiRedactSnapshotWithPeers(snap tuiSnapshot, level int, usageBy string, ext
 			for i, h := range fcp.Hosts {
 				h.Host = r.host(h.Host)
 				h.Error = r.scrubText(h.Error)
+				h.InboxErr = r.scrubText(h.InboxErr)
+				h.AlertsErr = r.scrubText(h.AlertsErr)
 				hosts[i] = h
 			}
 			fcp.Hosts = hosts
@@ -1263,6 +1265,8 @@ func tuiRedactSnapshotWithPeers(snap tuiSnapshot, level int, usageBy string, ext
 			}
 			fcp.Alerts = fals
 		}
+		fcp.InboxErr = r.scrubText(fcp.InboxErr)
+		fcp.AlertsErr = r.scrubText(fcp.AlertsErr)
 		out.fleet = &fcp
 	}
 

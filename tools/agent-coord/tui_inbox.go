@@ -2,10 +2,17 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
+	"reflect"
+	"regexp"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 	"unicode/utf8"
 )
 
@@ -44,9 +51,99 @@ type tuiInboxMsg struct {
 
 // Injectable hooks for tests (default to live local daemon IPC + history reader).
 var (
-	tuiFetchInboxFn = defaultTuiFetchInbox
-	tuiSendInboxFn  = defaultTuiSendInbox
+	tuiFetchInboxFn      = defaultTuiFetchInbox
+	tuiSendInboxFn       = defaultTuiSendInbox
+	tuiSendInboxToHostFn = defaultTuiSendInboxToHost
 )
+
+var reLeaseIDToken = regexp.MustCompile(`\bL[0-9]+\b`)
+
+type alertHistoryFileStamp struct {
+	path  string
+	size  int64
+	mtime int64
+}
+
+var alertHistoryCache struct {
+	mu        sync.Mutex
+	histPath  string
+	stamps    []alertHistoryFileStamp
+	minCutoff float64
+	loaded    bool
+	events    []TuiAlertItem
+}
+
+func currentHistoryFileStamps(histPath string) []alertHistoryFileStamp {
+	files := historyFiles(histPath)
+	stamps := make([]alertHistoryFileStamp, 0, len(files))
+	for _, f := range files {
+		if fi, err := os.Stat(f); err == nil {
+			stamps = append(stamps, alertHistoryFileStamp{
+				path:  f,
+				size:  fi.Size(),
+				mtime: fi.ModTime().UnixNano(),
+			})
+		}
+	}
+	return stamps
+}
+
+func sameHistoryFileStamps(a, b []alertHistoryFileStamp) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func loadLocalAlertHistoryCached(cutoff float64, shortLocal string) []TuiAlertItem {
+	// If a test replaced readHistoryFn, bypass disk stat caching and invoke it directly.
+	if reflect.ValueOf(readHistoryFn).Pointer() != reflect.ValueOf(readHistory).Pointer() {
+		var hist []TuiAlertItem
+		for _, e := range readHistoryFn(cutoff, "") {
+			if item, ok := alertHistoryItemFromMap(e, shortLocal); ok {
+				hist = append(hist, item)
+			}
+		}
+		return hist
+	}
+	histPath := HistoryFile
+	stamps := currentHistoryFileStamps(histPath)
+	alertHistoryCache.mu.Lock()
+	defer alertHistoryCache.mu.Unlock()
+	if alertHistoryCache.loaded && alertHistoryCache.histPath == histPath &&
+		sameHistoryFileStamps(alertHistoryCache.stamps, stamps) &&
+		cutoff >= alertHistoryCache.minCutoff {
+		var out []TuiAlertItem
+		for _, ev := range alertHistoryCache.events {
+			if ev.Time >= cutoff {
+				if ev.Host == "" {
+					ev.Host = shortLocal
+				}
+				out = append(out, ev)
+			}
+		}
+		return out
+	}
+	var all []TuiAlertItem
+	for _, e := range readHistoryFn(cutoff, "") {
+		if item, ok := alertHistoryItemFromMap(e, shortLocal); ok {
+			all = append(all, item)
+		}
+	}
+	alertHistoryCache.histPath = histPath
+	alertHistoryCache.stamps = stamps
+	alertHistoryCache.minCutoff = cutoff
+	alertHistoryCache.loaded = true
+	alertHistoryCache.events = all
+	out := make([]TuiAlertItem, len(all))
+	copy(out, all)
+	return out
+}
 
 // inboxMessageIsRead determines whether m has been read according to the
 // coordinator's per-agent Read cursors (map[agent]lastReadMessageID).
@@ -177,9 +274,17 @@ func parseInboxReply(rep map[string]any, hostLabel string) []TuiInboxMessage {
 
 // parseFleetInboxJSON parses the "inbox" section of a fleet remote payload.
 func parseFleetInboxJSON(raw json.RawMessage, host string) []TuiInboxMessage {
+	msgs, _ := parseFleetInboxJSONWithErr(raw, host)
+	return msgs
+}
+
+// parseFleetInboxJSONWithErr parses the "inbox" section of a fleet remote
+// payload and reports a non-empty error string when the section was missing,
+// null (e.g. legacy peer or failed command), or returned a coordinator error.
+func parseFleetInboxJSONWithErr(raw json.RawMessage, host string) ([]TuiInboxMessage, string) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return nil
+		return nil, "inbox unavailable"
 	}
 	shortH := shortFleetHost(host)
 	if trimmed[0] == '[' {
@@ -191,18 +296,18 @@ func parseFleetInboxJSON(raw json.RawMessage, host string) []TuiInboxMessage {
 				}
 			}
 			sortInboxMessagesNewestFirst(msgs)
-			return msgs
+			return msgs, ""
 		}
-		return nil
+		return nil, "invalid inbox JSON"
 	}
 	var obj map[string]any
 	if json.Unmarshal(trimmed, &obj) != nil {
-		return nil
+		return nil, "invalid inbox JSON"
 	}
 	if obj["error"] != nil {
-		return nil
+		return nil, str(obj["error"])
 	}
-	return parseInboxReply(obj, shortH)
+	return parseInboxReply(obj, shortH), ""
 }
 
 // extractActiveAlertsFromStatus extracts active alerts from a coordinator status map.
@@ -320,36 +425,51 @@ func combineActiveAndHistoryAlerts(active []TuiAlertItem, history []TuiAlertItem
 // parseFleetAlertsJSON parses the "alerts" section (JSON array or NDJSON) plus
 // active alerts from payload.Status for one fleet host.
 func parseFleetAlertsJSON(raw json.RawMessage, status map[string]any, host string) []TuiAlertItem {
+	als, _ := parseFleetAlertsJSONWithErr(raw, status, host)
+	return als
+}
+
+// parseFleetAlertsJSONWithErr parses the "alerts" section plus active alerts
+// from payload.Status, returning an error string when alert history (or both
+// status and alert history) could not be collected on the remote host.
+func parseFleetAlertsJSONWithErr(raw json.RawMessage, status map[string]any, host string) ([]TuiAlertItem, string) {
 	shortH := shortFleetHost(host)
 	active := extractActiveAlertsFromStatus(status, shortH)
 	var hist []TuiAlertItem
+	var sectionErr string
 	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
-		if trimmed[0] == '[' {
-			var arr []map[string]any
-			if json.Unmarshal(trimmed, &arr) == nil {
-				for _, e := range arr {
-					if item, ok := alertHistoryItemFromMap(e, shortH); ok {
-						hist = append(hist, item)
-					}
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		if status == nil {
+			sectionErr = "alerts unavailable"
+		} else {
+			sectionErr = "alert history unavailable"
+		}
+	} else if trimmed[0] == '[' {
+		var arr []map[string]any
+		if json.Unmarshal(trimmed, &arr) == nil {
+			for _, e := range arr {
+				if item, ok := alertHistoryItemFromMap(e, shortH); ok {
+					hist = append(hist, item)
 				}
 			}
 		} else {
-			for _, line := range bytes.Split(trimmed, []byte("\n")) {
-				line = bytes.TrimSpace(line)
-				if len(line) == 0 || line[0] != '{' {
-					continue
-				}
-				var e map[string]any
-				if json.Unmarshal(line, &e) == nil {
-					if item, ok := alertHistoryItemFromMap(e, shortH); ok {
-						hist = append(hist, item)
-					}
+			sectionErr = "invalid alerts JSON"
+		}
+	} else {
+		for _, line := range bytes.Split(trimmed, []byte("\n")) {
+			line = bytes.TrimSpace(line)
+			if len(line) == 0 || line[0] != '{' {
+				continue
+			}
+			var e map[string]any
+			if json.Unmarshal(line, &e) == nil {
+				if item, ok := alertHistoryItemFromMap(e, shortH); ok {
+					hist = append(hist, item)
 				}
 			}
 		}
 	}
-	return combineActiveAndHistoryAlerts(active, hist)
+	return combineActiveAndHistoryAlerts(active, hist), sectionErr
 }
 
 // collectLocalInboxAndAlerts reads local inbox messages via non-destructive
@@ -388,12 +508,7 @@ func collectLocalInboxAndAlerts(sinceSec float64, status map[string]any, now int
 	if now <= 0 {
 		cutoff = nowFn() - sinceSec
 	}
-	var hist []TuiAlertItem
-	for _, e := range readHistoryFn(cutoff, "") {
-		if item, ok := alertHistoryItemFromMap(e, shortLocal); ok {
-			hist = append(hist, item)
-		}
-	}
+	hist := loadLocalAlertHistoryCached(cutoff, shortLocal)
 	alerts := combineActiveAndHistoryAlerts(active, hist)
 	return msgs, inboxErr, alerts, alertsErr
 }
@@ -414,6 +529,26 @@ func defaultTuiSendInbox(sender, to, text string) error {
 		"to":    to,
 		"text":  text,
 	}, "", 2, false)
+	return err
+}
+
+func defaultTuiSendInboxToHost(targetHost, sender, to, text string) error {
+	targetHost = strings.TrimSpace(targetHost)
+	if targetHost == "" || isLocalFleetTarget(targetHost) {
+		return tuiSendInboxFn(sender, to, text)
+	}
+	if strings.HasPrefix(targetHost, "-") || strings.ContainsAny(targetHost, " \t\r\n") {
+		return errors.New("invalid remote host target")
+	}
+	sender = strings.TrimSpace(sender)
+	if sender == "" {
+		sender = defaultAgent()
+	}
+	script := fmt.Sprintf(`PATH="$HOME/.local/bin:$PATH"; agent-coord --as %s send --to %s -- %s`,
+		sshQuote(sender), sshQuote(to), sshQuote(text))
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	_, err := fleetSSHRunFn(ctx, targetHost, script)
 	return err
 }
 
@@ -511,24 +646,41 @@ func (m *tuiModel) applyInboxMsg(msg tuiInboxMsg) bool {
 	return true
 }
 
+func appendUniqueErr(parts []string, s string) []string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return parts
+	}
+	for _, p := range parts {
+		if p == s || strings.Contains(p, s) {
+			return parts
+		}
+	}
+	return append(parts, s)
+}
+
 func (m *tuiModel) effectiveInboxErr() string {
-	if s := strings.TrimSpace(m.snap.inboxErr); s != "" {
-		return s
+	var parts []string
+	parts = appendUniqueErr(parts, m.snap.inboxErr)
+	if m.fleetEnabled {
+		parts = appendUniqueErr(parts, m.snap.fleetErr)
+		if m.snap.fleet != nil {
+			parts = appendUniqueErr(parts, m.snap.fleet.InboxErr)
+		}
 	}
-	if m.fleetEnabled && m.fleetAllOffline() && m.snap.fleetErr != "" {
-		return m.snap.fleetErr
-	}
-	return ""
+	return strings.Join(parts, "; ")
 }
 
 func (m *tuiModel) effectiveAlertsErr() string {
-	if s := strings.TrimSpace(m.snap.alertsErr); s != "" {
-		return s
+	var parts []string
+	parts = appendUniqueErr(parts, m.snap.alertsErr)
+	if m.fleetEnabled {
+		parts = appendUniqueErr(parts, m.snap.fleetErr)
+		if m.snap.fleet != nil {
+			parts = appendUniqueErr(parts, m.snap.fleet.AlertsErr)
+		}
 	}
-	if m.fleetEnabled && m.fleetAllOffline() && m.snap.fleetErr != "" {
-		return m.snap.fleetErr
-	}
-	return ""
+	return strings.Join(parts, "; ")
 }
 
 func (m *tuiModel) inboxIsLoading() bool {
@@ -737,8 +889,30 @@ func (m *tuiModel) toggleInboxUnreadFilter() {
 
 // ---------------------------------------------------------------- Inline Send Composer Modal
 
+func (m *tuiModel) resolveInboxRemoteHostTarget(host string) string {
+	host = strings.TrimSpace(host)
+	if host == "" || isLocalFleetTarget(host) || fleetHostsMatch(host, m.snap.host) {
+		return ""
+	}
+	for _, peer := range m.fleetPeers {
+		p := strings.TrimSpace(peer)
+		if p != "" && !isLocalFleetTarget(p) && fleetHostsMatch(p, host) {
+			return p
+		}
+	}
+	if m.snap.fleet != nil {
+		for _, h := range m.snap.fleet.Hosts {
+			if !h.Local && strings.TrimSpace(h.Host) != "" && fleetHostsMatch(h.Host, host) {
+				return strings.TrimSpace(h.Host)
+			}
+		}
+	}
+	return host
+}
+
 func (m *tuiModel) openInboxComposer() {
 	defaultTo := "all"
+	targetHost := ""
 	msgs := m.filteredInboxMessages()
 	if len(msgs) > 0 {
 		idx := min(max(0, m.cursor[tuiTabInbox]), len(msgs)-1)
@@ -746,11 +920,15 @@ func (m *tuiModel) openInboxComposer() {
 		if from != "" && from != "agent-coord" {
 			defaultTo = from
 		}
+		if m.fleetEnabled {
+			targetHost = m.resolveInboxRemoteHostTarget(msgs[idx].Host)
+		}
 	}
 	m.inboxComposeOpen = true
 	m.inboxComposeTo = defaultTo
 	m.inboxComposeBody = ""
 	m.inboxComposeErr = ""
+	m.inboxComposeHost = targetHost
 	// Start cursor in Message body so quick reply / broadcast is type + Enter,
 	// while Tab switches immediately to To: for editing recipient.
 	m.inboxComposeField = 1
@@ -822,15 +1000,23 @@ func (m *tuiModel) handleInboxComposeKey(ev tuiKeyEvent) (requery bool, refresh 
 			m.inboxComposeField = 1
 			return false, false, false
 		}
-		if err := tuiSendInboxFn(m.senderAgent, to, body); err != nil {
+		if err := tuiSendInboxToHostFn(m.inboxComposeHost, m.senderAgent, to, body); err != nil {
 			m.inboxComposeErr = "send failed: " + err.Error()
 			return false, false, false
 		}
+		sentHost := m.inboxComposeHost
 		m.inboxComposeOpen = false
 		m.inboxComposeErr = ""
 		m.inboxComposeBody = ""
+		m.inboxComposeHost = ""
 		m.lastSentTo = to
-		m.notice = fmt.Sprintf("Sent message to %s", to)
+		m.lastSentHost = sentHost
+		if sentHost != "" {
+			m.notice = fmt.Sprintf("Sent message to %s@%s", to, firstNonEmpty(shortFleetHost(sentHost), sentHost))
+			m.inboxNeedsFleetRefresh = true
+		} else {
+			m.notice = fmt.Sprintf("Sent message to %s", to)
+		}
 		m.inboxNeedsRefresh = true
 		m.invalidateViewportBounds()
 		return false, false, false
@@ -863,6 +1049,15 @@ func (m *tuiModel) handleInboxComposeKey(ev tuiKeyEvent) (requery bool, refresh 
 
 // ---------------------------------------------------------------- Privacy redaction helpers
 
+func redactLeaseIDTokens(s string, r *tuiPrivacyRedactor) string {
+	if s == "" || r == nil || !strings.ContainsRune(s, 'L') {
+		return s
+	}
+	return reLeaseIDToken.ReplaceAllStringFunc(s, func(tok string) string {
+		return strings.ToUpper(r.alias("j", tok))
+	})
+}
+
 func redactInboxMessage(msg TuiInboxMessage, r *tuiPrivacyRedactor, level int) TuiInboxMessage {
 	if r == nil || level <= 0 {
 		return msg
@@ -870,14 +1065,23 @@ func redactInboxMessage(msg TuiInboxMessage, r *tuiPrivacyRedactor, level int) T
 	if msg.Host != "" {
 		msg.Host = r.host(msg.Host)
 	}
+	origFrom := msg.From
 	if msg.From != "" && msg.From != "agent-coord" {
 		msg.From = r.agentName(msg.From)
 	}
+	origTo := msg.To
 	if msg.To != "" && msg.To != "all" {
 		msg.To = r.agentName(msg.To)
 	}
 	msg.Text = r.scrubText(msg.Text)
+	if origFrom != "" && origFrom != "agent-coord" && msg.From != "" {
+		msg.Text = strings.ReplaceAll(msg.Text, origFrom, msg.From)
+	}
+	if origTo != "" && origTo != "all" && msg.To != "" {
+		msg.Text = strings.ReplaceAll(msg.Text, origTo, msg.To)
+	}
 	if level >= 2 {
+		msg.Text = redactLeaseIDTokens(msg.Text, r)
 		msg.Text = tuiMaskMoneyCompact(msg.Text)
 	}
 	return msg
@@ -911,6 +1115,9 @@ func redactAlertItem(al TuiAlertItem, r *tuiPrivacyRedactor, level int) TuiAlert
 			if leaseAlias != "" {
 				al.Subject = strings.ReplaceAll(al.Subject, origLease, leaseAlias)
 			}
+			if level >= 2 {
+				al.Subject = redactLeaseIDTokens(al.Subject, r)
+			}
 		}
 	}
 	al.Detail = r.scrubText(al.Detail)
@@ -921,6 +1128,7 @@ func redactAlertItem(al TuiAlertItem, r *tuiPrivacyRedactor, level int) TuiAlert
 		al.Detail = strings.ReplaceAll(al.Detail, origLease, leaseAlias)
 	}
 	if level >= 2 {
+		al.Detail = redactLeaseIDTokens(al.Detail, r)
 		al.Detail = tuiMaskMoneyCompact(al.Detail)
 	}
 	return al
@@ -979,6 +1187,7 @@ func (m *tuiModel) renderInboxComposerBlock(width int, pal tuiPalette) tuiVBlock
 	toVal := m.inboxComposeTo
 	bodyVal := m.inboxComposeBody
 	errVal := m.inboxComposeErr
+	hostVal := firstNonEmpty(shortFleetHost(m.inboxComposeHost), m.inboxComposeHost)
 	if m.privacy > 0 {
 		r := m.redactedRedactor
 		if r == nil {
@@ -986,6 +1195,9 @@ func (m *tuiModel) renderInboxComposerBlock(width int, pal tuiPalette) tuiVBlock
 		}
 		if toVal != "" && toVal != "all" {
 			toVal = r.agentName(toVal)
+		}
+		if m.inboxComposeHost != "" {
+			hostVal = r.host(m.inboxComposeHost)
 		}
 		bodyVal = r.scrubText(bodyVal)
 		errVal = r.scrubText(errVal)
@@ -1061,10 +1273,14 @@ func (m *tuiModel) renderInboxComposerBlock(width int, pal tuiPalette) tuiVBlock
 	if width < 52 {
 		note = "Esc:cancel"
 	}
-	box := tuiBox("Send Message", note, rows, width, pal)
+	title := "Send Message"
+	if hostVal != "" {
+		title = fmt.Sprintf("Send Message (@%s)", hostVal)
+	}
+	box := tuiBox(title, note, rows, width, pal)
 	return tuiVBlock{
 		kind:  "compose",
-		title: "Send Message",
+		title: title,
 		tab:   tuiTabInbox,
 		lines: box,
 	}

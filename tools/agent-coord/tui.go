@@ -345,8 +345,11 @@ type tuiModel struct {
 	inboxComposeTo          string
 	inboxComposeBody        string
 	inboxComposeErr         string
+	inboxComposeHost        string
 	lastSentTo              string
+	lastSentHost            string
 	inboxNeedsRefresh       bool
+	inboxNeedsFleetRefresh  bool
 	localRollup             *UsageRollup
 	localLive               []LiveAgentSession
 	localLinked             LinkedUsageReport
@@ -4430,6 +4433,9 @@ func (m *tuiModel) displayFooterNotice() string {
 		alias := r.host(firstNonEmpty(m.sessionViewSession.Host, target))
 		reps = appendHostReplacements(reps, target, alias, r)
 		reps = appendHostReplacements(reps, m.sessionViewSession.Host, alias, r)
+	}
+	if m.lastSentHost != "" {
+		reps = appendHostReplacements(reps, m.lastSentHost, r.host(m.lastSentHost), r)
 	}
 	if m.lastSentTo != "" && m.lastSentTo != "all" {
 		reps = append(reps, hostReplacement{raw: m.lastSentTo, alias: r.agentName(m.lastSentTo)})
@@ -9707,6 +9713,15 @@ func cmdTUI(a *Args) error {
 		if m.inboxNeedsRefresh {
 			m.inboxNeedsRefresh = false
 			startInboxRefresh()
+		}
+		if m.inboxNeedsFleetRefresh {
+			m.inboxNeedsFleetRefresh = false
+			if m.fleetCache != nil {
+				m.fleetCache.Invalidate()
+			}
+			if m.fleetEnabled && !m.refreshingUsage {
+				startUsageRefresh(false, false)
+			}
 		}
 		if m.sessionViewOpen && m.sessionViewNeedsFetch {
 			startSessionSeriesFetch()
