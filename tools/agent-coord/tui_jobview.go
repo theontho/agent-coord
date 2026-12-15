@@ -965,6 +965,9 @@ func RenderFullScreenJobViewWithState(job TuiJobSummary, series *TuiJobSeries, l
 				maxAssoc = max(0, remAfterHeader-5)
 			}
 			want := len(assocRows) + 2 // borders + rows
+			if st.LinkedLoading || st.LinkedErr != "" {
+				want++ // refreshing or stale-error banner row
+			}
 			if width >= 76 && want >= 4 {
 				want++ // column header row
 			}
@@ -1425,9 +1428,18 @@ func jobViewRenderAssocPanel(rows []TuiJobAssocRow, width, boxH int, st *TuiJobV
 
 	var body []string
 	firstItemRel = 1
-	if !compact && n > 0 && bodyCap >= 3 {
+	if n > 0 && bodyCap >= 2 {
+		if st.LinkedLoading {
+			body = append(body, " "+pal.yellow+"Refreshing associated sessions..."+pal.reset)
+			firstItemRel++
+		} else if st.LinkedErr != "" {
+			body = append(body, " "+pal.red+"Stale · error: "+truncateRunes(st.LinkedErr, max(12, innerW-17))+pal.reset)
+			firstItemRel++
+		}
+	}
+	if !compact && n > 0 && bodyCap-len(body) >= 2 {
 		body = append(body, jobViewAssocHeader(innerW, pal))
-		firstItemRel = 2
+		firstItemRel++
 	}
 	itemCap := max(1, bodyCap-len(body))
 
@@ -1487,10 +1499,16 @@ func jobViewRenderAssocPanel(rows []TuiJobAssocRow, width, boxH int, st *TuiJobV
 	} else {
 		endShown := min(n, startIdx+max(1, visCount))
 		rangeStr := fmt.Sprintf("%d-%d/%d", startIdx+1, endShown, n)
+		statusPrefix := ""
+		if st.LinkedLoading {
+			statusPrefix = "cached · loading… · "
+		} else if st.LinkedErr != "" {
+			statusPrefix = "stale · err · "
+		}
 		if width >= 100 {
-			rightNote = rangeStr + " · j/k:select · Enter→Session"
+			rightNote = statusPrefix + rangeStr + " · j/k:select · Enter→Session"
 		} else {
-			rightNote = rangeStr
+			rightNote = statusPrefix + rangeStr
 		}
 	}
 

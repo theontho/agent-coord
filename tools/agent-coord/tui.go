@@ -442,7 +442,7 @@ func (m *tuiModel) effectiveUsageErr() string {
 	if m.snap.usageErr != "" {
 		return m.snap.usageErr
 	}
-	if m.fleetEnabled && m.fleetAllOffline() && m.snap.fleetErr != "" {
+	if m.fleetEnabled && m.snap.fleetErr != "" {
 		return m.snap.fleetErr
 	}
 	return ""
@@ -452,7 +452,7 @@ func (m *tuiModel) effectiveLinkedErr() string {
 	if m.snap.linkedErr != "" {
 		return m.snap.linkedErr
 	}
-	if m.fleetEnabled && m.fleetAllOffline() && m.snap.fleetErr != "" {
+	if m.fleetEnabled && m.snap.fleetErr != "" {
 		return m.snap.fleetErr
 	}
 	return ""
@@ -462,7 +462,7 @@ func (m *tuiModel) effectiveJobsErr() string {
 	if m.snap.jobsErr != "" {
 		return m.snap.jobsErr
 	}
-	if m.fleetEnabled && m.fleetAllOffline() && m.snap.fleetErr != "" {
+	if m.fleetEnabled && m.snap.fleetErr != "" {
 		return m.snap.fleetErr
 	}
 	if !m.fleetEnabled || m.fleetIncludesLocal() {
@@ -477,7 +477,7 @@ func (m *tuiModel) effectiveQuotaErr() string {
 	if m.snap.quotaErr != "" {
 		return m.snap.quotaErr
 	}
-	if m.fleetEnabled && m.fleetAllOffline() && m.snap.fleetErr != "" {
+	if m.fleetEnabled && m.snap.fleetErr != "" {
 		return m.snap.fleetErr
 	}
 	return ""
@@ -490,7 +490,7 @@ func (m *tuiModel) effectiveOrgCreditsErr() string {
 	if m.snap.orgCredits != nil && len(m.snap.orgCredits.Warnings) > 0 {
 		return strings.Join(m.snap.orgCredits.Warnings, "; ")
 	}
-	if m.fleetEnabled && m.fleetAllOffline() && m.snap.fleetErr != "" {
+	if m.fleetEnabled && m.snap.fleetErr != "" {
 		return m.snap.fleetErr
 	}
 	return ""
@@ -4287,11 +4287,11 @@ func (m *tuiModel) renderOverviewBlocks(width, height int, pal tuiPalette) []tui
 	actLiveLoading := incLocal && !m.snap.loadedLive
 	actFleetLoading := m.fleetEnabled && !m.snap.loadedFleet
 	actJobsLoading := m.fleetEnabled && !m.snap.loadedJobs
-	actFleetAllDown := m.fleetEnabled && m.fleetAllOffline() && m.snap.fleetErr != ""
+	actFleetErr := m.fleetEnabled && m.snap.fleetErr != ""
 	actLocalStatusFailed := incLocal && m.snap.loadedStatus && m.snap.status == nil && m.snap.statusErr != ""
 	actHasRows := len(m.activeLeases()) > 0 || len(m.activeFleetLive()) > 0 || (m.fleetEnabled && len(m.visibleRecentJobs()) > 0)
 	if !actHasRows {
-		if actFleetAllDown || m.snap.jobsErr != "" {
+		if actFleetErr || m.snap.jobsErr != "" {
 			actNote = "error"
 		} else if actStatusLoading || actLiveLoading || actFleetLoading || actJobsLoading {
 			if compact {
@@ -4308,8 +4308,10 @@ func (m *tuiModel) renderOverviewBlocks(width, height int, pal tuiPalette) []tui
 		} else {
 			actNote = "local · loading fleet..."
 		}
-	} else if (actStatusLoading || actLiveLoading || actJobsLoading) && !compact && !actFleetAllDown && m.snap.jobsErr == "" {
+	} else if (actStatusLoading || actLiveLoading || actJobsLoading) && !compact && !actFleetErr && m.snap.jobsErr == "" {
 		actNote = "loading... │ " + actNote
+	} else if actFleetErr && !compact {
+		actNote = "partial · err │ " + actNote
 	}
 	actLines := m.buildActiveActivityLines(width-4, actMax, pal)
 	blocks = append(blocks, tuiVBlock{
@@ -4535,7 +4537,6 @@ func (m *tuiModel) recomputeUsageFromRollupsWithSource(now int64, fromDiskCache 
 	m.snap.usageFromCache = fromDiskCache || (m.fleetEnabled && !m.snap.loadedFleet)
 	m.snap.usageCacheAt = newestGen
 	m.snap.usagePartialFleet = partialFleet
-	m.snap.usageErr = ""
 	m.usagePending = false
 	m.snap.now = now
 	m.bumpSnapGen()
@@ -5096,7 +5097,7 @@ func (m *tuiModel) buildActiveActivityLines(innerW, maxRows int, pal tuiPalette)
 	var rows []string
 	leases := m.activeLeases()
 	fleetLive := m.activeFleetLive()
-	recentJobs := m.activeRecentJobs()
+	recentJobs := m.visibleRecentJobs()
 	defHost := m.displayLocalHost()
 
 	hostW := 0
@@ -5255,9 +5256,9 @@ func (m *tuiModel) buildActiveActivityLines(innerW, maxRows int, pal tuiPalette)
 		liveLoading := incLocal && !m.snap.loadedLive
 		fleetLoading := m.fleetEnabled && !m.snap.loadedFleet
 		jobsLoading := m.fleetEnabled && !m.snap.loadedJobs
-		fleetAllDown := m.fleetEnabled && m.fleetAllOffline() && m.snap.fleetErr != ""
+		fleetErr := m.fleetEnabled && m.snap.fleetErr != ""
 		localStatusFailed := incLocal && m.snap.loadedStatus && m.snap.status == nil && m.snap.statusErr != ""
-		if fleetAllDown {
+		if fleetErr {
 			rows = append(rows, " "+pal.red+"Error: "+truncateRunes(m.snap.fleetErr, max(12, innerW-9))+pal.reset)
 		} else if m.snap.jobsErr != "" {
 			rows = append(rows, " "+pal.red+"Error: "+truncateRunes(m.snap.jobsErr, max(12, innerW-9))+pal.reset)
@@ -5837,7 +5838,7 @@ func (m *tuiModel) renderUsageByPRBlocks(width, height int, pal tuiPalette) []tu
 	}
 
 	var body []string
-	var listStartIdx, listCount int
+	var listStartIdx, listCount, prBannerRows int
 	var rightNote string
 	fleetScope := ""
 	if m.fleetEnabled {
@@ -5858,8 +5859,12 @@ func (m *tuiModel) renderUsageByPRBlocks(width, height int, pal tuiPalette) []tu
 			body = append(body, " "+pal.dim+"No linked PRs in "+m.sinceLabel()+"."+pal.reset)
 		}
 	} else {
+		if prErr != "" {
+			body = append(body, " "+pal.red+"Stale · error: "+truncateRunes(prErr, max(12, boxInner-17))+pal.reset)
+			prBannerRows = 1
+		}
 		rightNote = fmt.Sprintf("%d PRs", len(prs))
-		visRows := max(1, maxVisRows)
+		visRows := max(1, maxVisRows-prBannerRows)
 		m.clampScroll(tuiTabUsage, len(prs), visRows)
 		start := m.scroll[tuiTabUsage]
 		end := min(len(prs), start+visRows)
@@ -5867,6 +5872,15 @@ func (m *tuiModel) renderUsageByPRBlocks(width, height int, pal tuiPalette) []tu
 		listCount = end - start
 		if end-start < len(prs) {
 			rightNote = tuiPageRange(start, end, len(prs))
+		}
+		if m.refreshingUsage {
+			rightNote = "refreshing… · " + rightNote
+		} else if prErr != "" {
+			if m.fleetEnabled && !m.fleetAllOffline() && m.snap.linkedErr == "" && m.snap.fleetErr != "" {
+				rightNote = "partial · err · " + rightNote
+			} else {
+				rightNote = "stale · err · " + rightNote
+			}
 		}
 		if compact {
 			prW := max(10, boxInner-20)
@@ -5905,7 +5919,7 @@ func (m *tuiModel) renderUsageByPRBlocks(width, height int, pal tuiPalette) []tu
 		tab:          tuiTabUsage,
 		lines:        tuiBox(prTitle, rightNote, body, width, pal),
 		hasList:      listCount > 0,
-		listRowOff:   2,
+		listRowOff:   2 + prBannerRows,
 		listStartIdx: listStartIdx,
 		listCount:    listCount,
 		listTotal:    len(prs),
@@ -5955,7 +5969,7 @@ func (m *tuiModel) renderSessionsBlocks(width, height int, pal tuiPalette) []tui
 		fleetScope = " · fleet"
 	}
 	var body []string
-	var listStartIdx, listCount int
+	var listStartIdx, listCount, sessBannerRows int
 	var rightNote string
 	if pending {
 		rightNote = "loading..."
@@ -5972,11 +5986,12 @@ func (m *tuiModel) renderSessionsBlocks(width, height int, pal tuiPalette) []tui
 			body = append(body, " "+pal.dim+"No linked sessions in "+m.sinceLabel()+"."+pal.reset)
 		}
 	} else {
-		rightNote = fmt.Sprintf("%d sessions", len(sessions))
-		if m.refreshingUsage {
-			rightNote = "refreshing… · " + rightNote
+		if sessErr != "" {
+			body = append(body, " "+pal.red+"Stale · error: "+truncateRunes(sessErr, max(12, boxInner-17))+pal.reset)
+			sessBannerRows = 1
 		}
-		visRows := max(1, maxVisRows)
+		rightNote = fmt.Sprintf("%d sessions", len(sessions))
+		visRows := max(1, maxVisRows-sessBannerRows)
 		m.clampScroll(tuiTabSessions, len(sessions), visRows)
 		start := m.scroll[tuiTabSessions]
 		end := min(len(sessions), start+visRows)
@@ -5984,6 +5999,15 @@ func (m *tuiModel) renderSessionsBlocks(width, height int, pal tuiPalette) []tui
 		listCount = end - start
 		if end-start < len(sessions) {
 			rightNote = tuiPageRange(start, end, len(sessions))
+		}
+		if m.refreshingUsage {
+			rightNote = "refreshing… · " + rightNote
+		} else if sessErr != "" {
+			if m.fleetEnabled && !m.fleetAllOffline() && m.snap.linkedErr == "" && m.snap.fleetErr != "" {
+				rightNote = "partial · err · " + rightNote
+			} else {
+				rightNote = "stale · err · " + rightNote
+			}
 		}
 
 		defHost := m.displayLocalHost()
@@ -6172,7 +6196,7 @@ func (m *tuiModel) renderSessionsBlocks(width, height int, pal tuiPalette) []tui
 		tab:          tuiTabSessions,
 		lines:        tuiBox(title, rightNote, body, width, pal),
 		hasList:      listCount > 0,
-		listRowOff:   2,
+		listRowOff:   2 + sessBannerRows,
 		listStartIdx: listStartIdx,
 		listCount:    listCount,
 		listTotal:    len(sessions),

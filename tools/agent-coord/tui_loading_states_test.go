@@ -814,3 +814,129 @@ func TestTuiVerifier7Regressions(t *testing.T) {
 		}
 	})
 }
+
+func TestTuiCopilotReviewRegressions(t *testing.T) {
+	now := time.Date(2026, 12, 14, 15, 0, 0, 0, time.UTC).Unix()
+	today := time.Unix(now, 0).Format("2006-01-02")
+
+	t.Run("partial-fleet-error-propagates-to-empty-panels-and-labels-nonempty", func(t *testing.T) {
+		m := newColdTestModel(now, true, []string{"local", "peer-a"})
+		m.refreshingFleet = false
+		m.refreshingUsage = false
+		m.refreshingStatus = false
+		m.refreshingQuota = false
+		m.refreshingOrgCredits = false
+		m.snap.loadedFleet = true
+		m.snap.loadedStatus = true
+		m.snap.loadedUsage = true
+		m.snap.loadedLive = true
+		m.snap.loadedLinked = true
+		m.snap.linkedSince = "7d"
+		m.snap.linkedFleet = true
+		m.snap.loadedJobs = true
+		m.snap.jobsSince = "7d"
+		m.snap.jobsFleet = true
+		m.snap.fleet = &FleetSnapshot{
+			Hosts: []FleetHostSummary{
+				{Host: "local-dev", Local: true, Online: true},
+				{Host: "peer-a", Online: false, Error: "ssh refused"},
+			},
+		}
+		_, m.snap.fleetErr = summarizeFleetErrors(m.snap.fleet)
+
+		// Empty Sessions and Usage by PR MUST show fleet error, NEVER true empty!
+		m.tab = tuiTabSessions
+		sessPlain := stripANSI(m.renderFrame(150, 42, false))
+		if !strings.Contains(sessPlain, "ssh refused") || strings.Contains(sessPlain, "No linked sessions") {
+			t.Errorf("partial fleet error with 0 sessions must show error, not empty:\n%s", sessPlain)
+		}
+		m.tab = tuiTabUsage
+		m.groupIdx = 5 // pr
+		prPlain := stripANSI(m.renderFrame(150, 42, false))
+		if !strings.Contains(prPlain, "ssh refused") || strings.Contains(prPlain, "No linked PRs") {
+			t.Errorf("partial fleet error with 0 PRs must show error, not empty:\n%s", prPlain)
+		}
+
+		// With an online session present, keep the row AND label partial · err!
+		m.snap.linked.Sessions = []LinkedSession{{Kind: "claude", Session: "s1", Repo: "agent-coord", Host: "local-dev", LastTS: now - 30}}
+		m.tab = tuiTabSessions
+		sessNonEmpty := stripANSI(m.renderFrame(150, 42, false))
+		if !strings.Contains(sessNonEmpty, "agent-coord") || !strings.Contains(sessNonEmpty, "partial · err") {
+			t.Errorf("partial fleet error with online session must keep row and show partial · err:\n%s", sessNonEmpty)
+		}
+	})
+
+	t.Run("rollup-recompute-preserves-prior-timeout-usageErr", func(t *testing.T) {
+		m := sampleTuiModel(now)
+		m.localRollup = &UsageRollup{
+			Version:     usageRollupVersion,
+			GeneratedAt: now - 60,
+			Host:        "test-host",
+			Daily: []UsageRollupRow{
+				{Day: today, Kind: "claude", Model: "claude-opus-4-6", Repo: "agent-coord", Input: 5000, Output: 2000, Turns: 4, Cost: 0.50, HasCost: true},
+			},
+		}
+		m.snap.usageErr = "refresh timed out after 8s"
+		m.groupIdx = 1 // model
+		if !m.recomputeUsageFromRollups(now) {
+			t.Fatal("expected recomputeUsageFromRollups to succeed")
+		}
+		if m.snap.usageErr != "refresh timed out after 8s" {
+			t.Fatalf("recomputeUsageFromRollups cleared usageErr: got %q", m.snap.usageErr)
+		}
+	})
+
+	t.Run("nonempty-sessions-and-usage-by-pr-show-stale-err-even-when-paginated", func(t *testing.T) {
+		m := sampleTuiModel(now)
+		m.snap.linkedErr = "refresh timed out after 8s"
+		// Populate enough rows to force pagination at height=24.
+		m.snap.linked.Sessions = nil
+		m.snap.linked.PRs = nil
+		for i := 0; i < 30; i++ {
+			m.snap.linked.Sessions = append(m.snap.linked.Sessions, LinkedSession{
+				Kind: "claude", Session: fmt.Sprintf("sess-%02d", i), Repo: "agent-coord", LastTS: now - int64(i*60),
+			})
+			m.snap.linked.PRs = append(m.snap.linked.PRs, LinkedPR{
+				Key: fmt.Sprintf("agent-coord#%d", i+1), Stage: "ready", SessionCount: 1, Title: "PR title",
+			})
+		}
+
+		m.tab = tuiTabSessions
+		sessFrame := m.renderFrame(130, 24, false)
+		assertAgentCoordFrameGeometry(t, sessFrame, 130, 24, "paginated-stale-sessions")
+		sessPlain := stripANSI(sessFrame)
+		if !strings.Contains(sessPlain, "stale · err") || !strings.Contains(sessPlain, "refresh timed out") {
+			t.Errorf("paginated stale Sessions should show stale · err and error banner:\n%s", sessPlain)
+		}
+
+		m.tab = tuiTabUsage
+		m.groupIdx = 5 // pr
+		prFrame := m.renderFrame(130, 24, false)
+		assertAgentCoordFrameGeometry(t, prFrame, 130, 24, "paginated-stale-pr")
+		prPlain := stripANSI(prFrame)
+		if !strings.Contains(prPlain, "stale · err") || !strings.Contains(prPlain, "refresh timed out") {
+			t.Errorf("paginated stale Usage by PR should show stale · err and error banner:\n%s", prPlain)
+		}
+	})
+
+	t.Run("jobview-nonempty-assoc-labels-loading-and-stale-err", func(t *testing.T) {
+		pal := makeTuiPalette(false)
+		job := TuiJobSummary{ID: "L900", Agent: "claude-1", Repo: "agent-coord", Label: "go test", ResCores: 4, ResMemBytes: 8 * GiB, StartTS: now - 300}
+		series := &TuiJobSeries{Loaded: true}
+		linked := []TuiJobLinkedSession{
+			{Session: LinkedSession{Kind: "claude", Session: "sess-1", Repo: "agent-coord", Model: "claude-opus-4-6"}, MatchKind: "direct"},
+		}
+
+		loadLines := RenderFullScreenJobViewWithState(job, series, linked, "dev-box", 130, 34, &TuiJobViewState{LinkedLoading: true}, pal, nil)
+		loadPlain := stripANSI(strings.Join(loadLines, "\n"))
+		if !strings.Contains(loadPlain, "cached · loading") || !strings.Contains(loadPlain, "sess-1") {
+			t.Errorf("JobView nonempty assoc while LinkedLoading should keep row and label cached · loading:\n%s", loadPlain)
+		}
+
+		errLines := RenderFullScreenJobViewWithState(job, series, linked, "dev-box", 130, 34, &TuiJobViewState{LinkedErr: "refresh timed out after 8s"}, pal, nil)
+		errPlain := stripANSI(strings.Join(errLines, "\n"))
+		if !strings.Contains(errPlain, "stale · err") || !strings.Contains(errPlain, "refresh timed out") || !strings.Contains(errPlain, "sess-1") {
+			t.Errorf("JobView nonempty assoc with LinkedErr should keep row and show stale · err:\n%s", errPlain)
+		}
+	})
+}
