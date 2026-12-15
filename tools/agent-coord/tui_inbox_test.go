@@ -661,3 +661,172 @@ func TestTuiInboxTriStateLoadingErrorEmptyAndPrivacyGeometry(t *testing.T) {
 		t.Fatalf("CLI dump missing expected inbox content:\n%s", dumpStr)
 	}
 }
+
+func TestTuiInboxVerifierReviewRegressions(t *testing.T) {
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC).Unix()
+
+	// 1. Privacy redaction of to:<agent> filter in footer + box header AND keeping matching rows visible!
+	for _, priv := range []int{1, 2} {
+		m := buildInboxTestModel(now, false)
+		m.tab = tuiTabInbox
+		m.inboxFilterMode = "to:worker-beta"
+		m.privacy = priv
+		frame := stripANSI(m.renderFrame(150, 42, false))
+		assertTuiBoxBordersAligned(t, fmt.Sprintf("filter-priv-%d", priv), frame, 150, 42)
+		if strings.Contains(frame, "worker-beta") {
+			t.Fatalf("privacy %d leaked worker-beta in footer or header:\n%s", priv, frame)
+		}
+		if strings.Contains(frame, "No messages matching") {
+			t.Fatalf("privacy %d broke to:worker-beta filtering (hid matching rows):\n%s", priv, frame)
+		}
+		if !strings.Contains(frame, "Build finished on") {
+			t.Fatalf("privacy %d expected matching message preview to stay visible:\n%s", priv, frame)
+		}
+		footer := strings.Split(frame, "\n")[41]
+		if !strings.Contains(footer, "a:filter(to:agent-") {
+			t.Fatalf("privacy %d footer missing redacted filter label: %q", priv, footer)
+		}
+	}
+
+	// 2. Unredacted status["alerts"] fallback under --privacy 1|2 (both []*Alert and []any forms).
+	for _, tc := range []struct {
+		name   string
+		alerts any
+	}{
+		{
+			name: "typed-slice",
+			alerts: []*Alert{{
+				Kind:    alertStalled,
+				Subject: "L999",
+				Detail:  "L999 stalled on mac-work.ts.net at /Users/bob/secret cost $99.99",
+				Since:   float64(now - 1800),
+				Raised:  float64(now - 60),
+				Agent:   "secret-worker",
+				Lease:   "L999",
+			}},
+		},
+		{
+			name: "map-slice",
+			alerts: []any{map[string]any{
+				"kind":    alertStalled,
+				"subject": "L999",
+				"detail":  "L999 stalled on mac-work.ts.net at /Users/bob/secret cost $99.99",
+				"since":   float64(now - 1800),
+				"raised":  float64(now - 60),
+				"agent":   "secret-worker",
+				"lease":   "L999",
+				"host":    "mac-work.ts.net",
+			}},
+		},
+	} {
+		for _, priv := range []int{1, 2} {
+			m := &tuiModel{
+				tab:     tuiTabInbox,
+				privacy: priv,
+				snap: tuiSnapshot{
+					now:          now,
+					host:         "mac-work",
+					loadedStatus: true,
+					loadedInbox:  true,
+					loadedAlerts: true,
+					status:       map[string]any{"alerts": tc.alerts},
+				},
+			}
+			frame := stripANSI(m.renderFrame(150, 42, false))
+			assertTuiBoxBordersAligned(t, fmt.Sprintf("status-alerts-%s-priv%d", tc.name, priv), frame, 150, 42)
+			for _, secret := range []string{"secret-worker", "mac-work", "/Users/bob"} {
+				if strings.Contains(frame, secret) {
+					t.Fatalf("%s priv=%d leaked %q from status[\"alerts\"] fallback:\n%s", tc.name, priv, secret, frame)
+				}
+			}
+			if priv >= 2 {
+				for _, secret2 := range []string{"$99.99", "L999"} {
+					if strings.Contains(frame, secret2) {
+						t.Fatalf("%s priv=2 leaked %q from status[\"alerts\"] fallback:\n%s", tc.name, secret2, frame)
+					}
+				}
+			}
+		}
+	}
+
+	// 3. UTF-8 column alignment on "• new" vs "read" in 6:Inbox wide table (Local & Fleet).
+	for _, fleetOn := range []bool{false, true} {
+		m := buildInboxTestModel(now, fleetOn)
+		m.tab = tuiTabInbox
+		frame := stripANSI(m.renderFrame(150, 42, false))
+		var hdrCol, unreadCol, readCol int = -1, -1, -1
+		for _, line := range strings.Split(frame, "\n") {
+			if idx := strings.Index(line, "MESSAGE"); idx >= 0 && strings.Contains(line, "STATUS") {
+				hdrCol = len([]rune(line[:idx]))
+			}
+			if idx := strings.Index(line, "Build finished"); idx >= 0 {
+				unreadCol = len([]rune(line[:idx]))
+			}
+			if idx := strings.Index(line, "L401 (pytest)"); idx >= 0 && strings.Contains(line, "read") {
+				readCol = len([]rune(line[:idx]))
+			}
+		}
+		if hdrCol <= 0 || unreadCol != hdrCol || readCol != hdrCol {
+			t.Fatalf("fleet=%v UTF-8 column misalignment: hdrCol=%d unreadCol=%d readCol=%d\n%s",
+				fleetOn, hdrCol, unreadCol, readCol, frame)
+		}
+	}
+
+	// 4. Daemon status error propagated into alertsErr in collectLocalInboxAndAlerts.
+	savedCall := callFn
+	savedHist := readHistoryFn
+	t.Cleanup(func() {
+		callFn = savedCall
+		readHistoryFn = savedHist
+	})
+	readHistoryFn = func(float64, string) []map[string]any { return nil }
+	callFn = func(req map[string]any, _ string, _ float64, _ bool) (map[string]any, error) {
+		return nil, errors.New("daemon unreachable")
+	}
+	_, ierr, _, aerr := collectLocalInboxAndAlerts(7*86400, nil, now)
+	if !strings.Contains(ierr, "daemon unreachable") || !strings.Contains(aerr, "daemon unreachable") {
+		t.Fatalf("expected daemon error in both inboxErr (%q) and alertsErr (%q)", ierr, aerr)
+	}
+	// Also when inbox peek succeeds but fallback status fails.
+	callFn = func(req map[string]any, _ string, _ float64, _ bool) (map[string]any, error) {
+		if req["op"] == "inbox" {
+			return map[string]any{"messages": []any{}, "read": map[string]any{}}, nil
+		}
+		return nil, errors.New("status timeout")
+	}
+	_, ierr2, _, aerr2 := collectLocalInboxAndAlerts(7*86400, nil, now)
+	if ierr2 != "" || !strings.Contains(aerr2, "status timeout") {
+		t.Fatalf("expected status error in alertsErr: inboxErr=%q alertsErr=%q", ierr2, aerr2)
+	}
+	mErrAl := &tuiModel{
+		tab: tuiTabInbox,
+		snap: tuiSnapshot{
+			now:          now,
+			host:         "mac-work",
+			loadedInbox:  true,
+			loadedAlerts: true,
+			alertsErr:    aerr2,
+		},
+	}
+	errAlFrame := stripANSI(mErrAl.renderFrame(110, 32, false))
+	if !strings.Contains(errAlFrame, "Error: status timeout") || strings.Contains(errAlFrame, "No active or recent stall alerts.") {
+		t.Fatalf("Alerts panel should show error instead of empty:\n%s", errAlFrame)
+	}
+
+	// 5. Single-agent `inbox --peek` must NOT mutate c.State.Agents / agents.json.
+	f := newFixture(t)
+	f.c.Handle(map[string]any{"op": "send", "agent": "alpha", "to": "ghost-observer", "text": "hello ghost"})
+	rep := f.c.Handle(map[string]any{"op": "inbox", "agent": "ghost-observer", "cwd": "/tmp/ghost", "peek": true})
+	if rep["error"] != nil {
+		t.Fatalf("single-agent peek failed: %v", rep["error"])
+	}
+	if _, recorded := f.c.State.Agents["ghost-observer"]; recorded {
+		t.Fatalf("single-agent inbox --peek MUST NOT record agent in c.State.Agents")
+	}
+	if f.c.State.Read["ghost-observer"] != 0 {
+		t.Fatalf("single-agent inbox --peek MUST NOT advance Read cursor, got %d", f.c.State.Read["ghost-observer"])
+	}
+	if msgs, _ := rep["messages"].([]*Message); len(msgs) != 1 || msgs[0].Text != "hello ghost" {
+		t.Fatalf("single-agent peek returned unexpected messages: %v", rep["messages"])
+	}
+}

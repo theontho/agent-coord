@@ -373,10 +373,14 @@ func collectLocalInboxAndAlerts(sinceSec float64, status map[string]any, now int
 		msgs = parseInboxReply(rep, shortLocal)
 	}
 
+	var alertsErr string
 	active := extractActiveAlertsFromStatus(status, shortLocal)
-	if status == nil && inboxErr == "" {
-		// Try fetching status only if caller didn't pass one and daemon is reachable.
-		if st, serr := callFn(map[string]any{"op": "status"}, "", 2, false); serr == nil && st != nil {
+	if status == nil {
+		if inboxErr != "" {
+			alertsErr = inboxErr
+		} else if st, serr := callFn(map[string]any{"op": "status"}, "", 2, false); serr != nil {
+			alertsErr = serr.Error()
+		} else if st != nil {
 			active = extractActiveAlertsFromStatus(st, shortLocal)
 		}
 	}
@@ -391,7 +395,7 @@ func collectLocalInboxAndAlerts(sinceSec float64, status map[string]any, now int
 		}
 	}
 	alerts := combineActiveAndHistoryAlerts(active, hist)
-	return msgs, inboxErr, alerts, ""
+	return msgs, inboxErr, alerts, alertsErr
 }
 
 func defaultTuiFetchInbox(sinceSec float64, status map[string]any, now int64) ([]TuiInboxMessage, string, []TuiAlertItem, string) {
@@ -595,8 +599,12 @@ func (m *tuiModel) filteredInboxMessages() []TuiInboxMessage {
 		return out
 	}
 	if recipient, ok := strings.CutPrefix(filter, "to:"); ok {
+		matchTarget := recipient
+		if m.snapRedacted && m.privacy > 0 && !strings.EqualFold(recipient, "all") && m.redactedRedactor != nil {
+			matchTarget = m.redactedRedactor.agentName(recipient)
+		}
 		for _, msg := range all {
-			if strings.EqualFold(msg.To, recipient) {
+			if strings.EqualFold(msg.To, matchTarget) {
 				out = append(out, msg)
 			}
 		}
@@ -658,6 +666,21 @@ func (m *tuiModel) inboxFilterLabel() string {
 	default:
 		return "all"
 	}
+}
+
+func (m *tuiModel) displayInboxFilterLabel() string {
+	lbl := m.inboxFilterLabel()
+	if m.privacy > 0 && strings.HasPrefix(lbl, "to:") {
+		target := strings.TrimPrefix(lbl, "to:")
+		if target != "" && !strings.EqualFold(target, "all") {
+			r := m.redactedRedactor
+			if r == nil {
+				r = newTuiPrivacyRedactor(m.privacy)
+			}
+			return "to:" + r.agentName(target)
+		}
+	}
+	return lbl
 }
 
 func (m *tuiModel) inboxRecipients() []string {
@@ -867,20 +890,36 @@ func redactAlertItem(al TuiAlertItem, r *tuiPrivacyRedactor, level int) TuiAlert
 	if al.Host != "" {
 		al.Host = r.host(al.Host)
 	}
+	origAgent := al.Agent
 	if al.Agent != "" {
 		al.Agent = r.agentName(al.Agent)
 	}
+	origLease := al.Lease
+	var leaseAlias string
+	if level >= 2 && origLease != "" {
+		leaseAlias = strings.ToUpper(r.alias("j", origLease))
+		al.Lease = leaseAlias
+	}
 	if al.Subject != "" && al.Subject != "host" {
-		if level >= 2 && al.Lease != "" && al.Subject == al.Lease {
-			al.Subject = strings.ToUpper(r.alias("j", al.Subject))
+		if leaseAlias != "" && al.Subject == origLease {
+			al.Subject = leaseAlias
 		} else {
 			al.Subject = r.scrubText(al.Subject)
+			if origAgent != "" && al.Agent != "" {
+				al.Subject = strings.ReplaceAll(al.Subject, origAgent, al.Agent)
+			}
+			if leaseAlias != "" {
+				al.Subject = strings.ReplaceAll(al.Subject, origLease, leaseAlias)
+			}
 		}
 	}
-	if level >= 2 && al.Lease != "" {
-		al.Lease = strings.ToUpper(r.alias("j", al.Lease))
-	}
 	al.Detail = r.scrubText(al.Detail)
+	if origAgent != "" && al.Agent != "" {
+		al.Detail = strings.ReplaceAll(al.Detail, origAgent, al.Agent)
+	}
+	if leaseAlias != "" {
+		al.Detail = strings.ReplaceAll(al.Detail, origLease, leaseAlias)
+	}
 	if level >= 2 {
 		al.Detail = tuiMaskMoneyCompact(al.Detail)
 	}
@@ -888,6 +927,14 @@ func redactAlertItem(al TuiAlertItem, r *tuiPrivacyRedactor, level int) TuiAlert
 }
 
 // ---------------------------------------------------------------- Rendering 6:Inbox
+
+func padRightRunes(s string, width int) string {
+	n := utf8.RuneCountInString(s)
+	if n >= width {
+		return s
+	}
+	return s + strings.Repeat(" ", width-n)
+}
 
 func sanitizeInboxControl(s string) string {
 	s = stripANSI(s)
@@ -1053,17 +1100,7 @@ func (m *tuiModel) renderInboxBlocks(width, height int, pal tuiPalette) []tuiVBl
 	if compact {
 		inboxTitle = "Inbox" + fleetTag
 	}
-	filterTag := m.inboxFilterLabel()
-	if m.privacy > 0 && strings.HasPrefix(filterTag, "to:") {
-		r := m.redactedRedactor
-		if r == nil {
-			r = newTuiPrivacyRedactor(m.privacy)
-		}
-		target := strings.TrimPrefix(filterTag, "to:")
-		if target != "all" {
-			filterTag = "to:" + r.agentName(target)
-		}
-	}
+	filterTag := m.displayInboxFilterLabel()
 
 	var inboxNote string
 	switch {
@@ -1180,20 +1217,20 @@ func (m *tuiModel) renderInboxBlocks(width, height int, pal tuiPalette) []tuiVBl
 				preview := truncateRunes(sanitizeInboxOneLine(msg.Text), msgW)
 				var line string
 				if hostW > 0 {
-					hostCell := truncateRunes(firstNonEmpty(msg.Host, "-"), hostW)
-					line = fmt.Sprintf(" %s%-*s%s %s%-*s%s %-*s %-*s %s%-*s%s %s",
-						pal.cyan, hostW, hostCell, pal.reset,
-						pal.dim, timeW, timeCell, pal.reset,
-						fromW, fromCell,
-						toW, toCell,
-						stStyle, stW, stText, pal.reset,
+					hostCell := padRightRunes(truncateRunes(firstNonEmpty(msg.Host, "-"), hostW), hostW)
+					line = fmt.Sprintf(" %s%s%s %s%s%s %s %s %s%s%s %s",
+						pal.cyan, hostCell, pal.reset,
+						pal.dim, padRightRunes(timeCell, timeW), pal.reset,
+						padRightRunes(fromCell, fromW),
+						padRightRunes(toCell, toW),
+						stStyle, padRightRunes(stText, stW), pal.reset,
 						preview)
 				} else {
-					line = fmt.Sprintf(" %s%-*s%s %-*s %-*s %s%-*s%s %s",
-						pal.dim, timeW, timeCell, pal.reset,
-						fromW, fromCell,
-						toW, toCell,
-						stStyle, stW, stText, pal.reset,
+					line = fmt.Sprintf(" %s%s%s %s %s %s%s%s %s",
+						pal.dim, padRightRunes(timeCell, timeW), pal.reset,
+						padRightRunes(fromCell, fromW),
+						padRightRunes(toCell, toW),
+						stStyle, padRightRunes(stText, stW), pal.reset,
 						preview)
 				}
 				body = append(body, tuiSelectRow(line, i == m.cursor[tuiTabInbox], pal))
@@ -1379,20 +1416,20 @@ func (m *tuiModel) renderInboxBlocks(width, height int, pal tuiPalette) []tuiVBl
 				detail := truncateRunes(sanitizeInboxOneLine(al.Detail), detW)
 				var line string
 				if hostW > 0 {
-					hostCell := truncateRunes(firstNonEmpty(al.Host, "-"), hostW)
-					line = fmt.Sprintf(" %s%-*s%s %s%-*s%s %s%-*s%s %-*s %-*s %s",
-						pal.cyan, hostW, hostCell, pal.reset,
-						pal.dim, timeW, truncateRunes(tmStr, timeW), pal.reset,
-						stClr, stateW, stLbl, pal.reset,
-						kindW, truncateRunes(al.Kind, kindW),
-						subjW, truncateRunes(who, subjW),
+					hostCell := padRightRunes(truncateRunes(firstNonEmpty(al.Host, "-"), hostW), hostW)
+					line = fmt.Sprintf(" %s%s%s %s%s%s %s%s%s %s %s %s",
+						pal.cyan, hostCell, pal.reset,
+						pal.dim, padRightRunes(truncateRunes(tmStr, timeW), timeW), pal.reset,
+						stClr, padRightRunes(stLbl, stateW), pal.reset,
+						padRightRunes(truncateRunes(al.Kind, kindW), kindW),
+						padRightRunes(truncateRunes(who, subjW), subjW),
 						detail)
 				} else {
-					line = fmt.Sprintf(" %s%-*s%s %s%-*s%s %-*s %-*s %s",
-						pal.dim, timeW, truncateRunes(tmStr, timeW), pal.reset,
-						stClr, stateW, stLbl, pal.reset,
-						kindW, truncateRunes(al.Kind, kindW),
-						subjW, truncateRunes(who, subjW),
+					line = fmt.Sprintf(" %s%s%s %s%s%s %s %s %s",
+						pal.dim, padRightRunes(truncateRunes(tmStr, timeW), timeW), pal.reset,
+						stClr, padRightRunes(stLbl, stateW), pal.reset,
+						padRightRunes(truncateRunes(al.Kind, kindW), kindW),
+						padRightRunes(truncateRunes(who, subjW), subjW),
 						detail)
 				}
 				alBody = append(alBody, line)

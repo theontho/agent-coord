@@ -319,6 +319,7 @@ type tuiModel struct {
 	redactedKey             tuiRedactCacheKey
 	redactedSnap            tuiSnapshot
 	redactedRedactor        *tuiPrivacyRedactor
+	snapRedacted            bool
 	refreshingUsage         bool
 	usagePending            bool
 	refreshingFleet         bool
@@ -3994,8 +3995,12 @@ func (m *tuiModel) renderFrame(width, height int, useColor bool) string {
 		redacted := m.redactedSnap
 		redacted.now = origSnap.now
 		m.snap = redacted
+		m.snapRedacted = true
 		redactor = m.redactedRedactor
-		defer func() { m.snap = origSnap }()
+		defer func() {
+			m.snap = origSnap
+			m.snapRedacted = false
+		}()
 	}
 
 	pal := makeTuiPalette(useColor)
@@ -4595,7 +4600,7 @@ func (m *tuiModel) renderFooter(width int, pal tuiPalette) string {
 		case tuiTabLeases:
 			keys = "Enter:job-graphs  i:info  j/k select  w:" + m.sinceLabel() + fleetHint + privHint + "  r:refresh  1-6 views  ? help  q quit"
 		case tuiTabInbox:
-			keys = "Enter:details  m:send/reply  u:unread  a:filter(" + m.inboxFilterLabel() + ")  j/k select" + fleetHint + privHint + "  r:refresh  ? help  q quit"
+			keys = "Enter:details  m:send/reply  u:unread  a:filter(" + m.displayInboxFilterLabel() + ")  j/k select" + fleetHint + privHint + "  r:refresh  ? help  q quit"
 		}
 	}
 	styleKeys := func(k string) string {

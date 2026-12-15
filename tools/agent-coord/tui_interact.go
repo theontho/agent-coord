@@ -804,6 +804,72 @@ func tuiRedactSnapshotWithPeers(snap tuiSnapshot, level int, usageBy string, ext
 			}
 			st["locks"] = lcp
 		}
+		if rawAlerts, hasAlerts := snap.status["alerts"]; hasAlerts && rawAlerts != nil {
+			switch als := rawAlerts.(type) {
+			case []*Alert:
+				if len(als) > 0 {
+					cp := make([]*Alert, len(als))
+					for i, a := range als {
+						if a == nil {
+							continue
+						}
+						red := redactAlertItem(TuiAlertItem{
+							Kind:    a.Kind,
+							Subject: a.Subject,
+							Detail:  a.Detail,
+							Agent:   a.Agent,
+							Lease:   a.Lease,
+						}, r, level)
+						ac := *a
+						ac.Agent = red.Agent
+						ac.Subject = red.Subject
+						ac.Lease = red.Lease
+						ac.Detail = red.Detail
+						cp[i] = &ac
+					}
+					st["alerts"] = cp
+				}
+			case []any:
+				if len(als) > 0 {
+					cp := make([]any, len(als))
+					for i, entry := range als {
+						if am, ok := entry.(map[string]any); ok {
+							m := make(map[string]any, len(am))
+							for k, v := range am {
+								m[k] = v
+							}
+							red := redactAlertItem(TuiAlertItem{
+								Host:    str(m["host"]),
+								Kind:    str(m["kind"]),
+								Subject: str(m["subject"]),
+								Detail:  str(m["detail"]),
+								Agent:   str(m["agent"]),
+								Lease:   str(m["lease"]),
+							}, r, level)
+							if str(m["host"]) != "" {
+								m["host"] = red.Host
+							}
+							if str(m["agent"]) != "" {
+								m["agent"] = red.Agent
+							}
+							if str(m["subject"]) != "" {
+								m["subject"] = red.Subject
+							}
+							if str(m["lease"]) != "" {
+								m["lease"] = red.Lease
+							}
+							if str(m["detail"]) != "" {
+								m["detail"] = red.Detail
+							}
+							cp[i] = m
+						} else {
+							cp[i] = entry
+						}
+					}
+					st["alerts"] = cp
+				}
+			}
+		}
 		if level >= 2 {
 			if bm, ok := st["bedside"].(map[string]any); ok {
 				bcp := make(map[string]any, len(bm))

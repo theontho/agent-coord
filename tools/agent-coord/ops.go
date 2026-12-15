@@ -47,14 +47,17 @@ func (c *Coordinator) handle(req map[string]any) (out reply, staged int64) {
 		}
 	}()
 	op := getStr(req, "op", "None")
+	isPeekInbox := op == "inbox" && (truthy(req["peek"]) || truthy(req["everyone"]))
 	agent := "unknown"
 	if truthy(req["agent"]) {
 		agent = valueText(req["agent"])
-		cwd := ""
-		if truthy(req["cwd"]) {
-			cwd = valueText(req["cwd"])
+		if !isPeekInbox {
+			cwd := ""
+			if truthy(req["cwd"]) {
+				cwd = valueText(req["cwd"])
+			}
+			c.seen(agent, cwd)
 		}
-		c.seen(agent, cwd)
 	}
 	handlers := map[string]func(map[string]any, string) reply{
 		"acquire": c.opAcquire, "watch": c.opWatch, "poll": c.opPoll, "phase": c.opPhase,
@@ -68,7 +71,6 @@ func (c *Coordinator) handle(req map[string]any) (out reply, staged int64) {
 		return errorReply("unknown op %s", quoteText(op)), 0
 	}
 	warning := ""
-	isPeekInbox := op == "inbox" && (truthy(req["peek"]) || truthy(req["everyone"]))
 	if contains(sessionOps, op) && !(op == "release" && c.ownRunRelease(req)) && !isPeekInbox {
 		var refuse string
 		if refuse, warning = c.checkSession(agent, req); refuse != "" {
