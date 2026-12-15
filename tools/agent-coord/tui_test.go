@@ -341,21 +341,213 @@ func TestDevBuildBarTextHelper(t *testing.T) {
 		buildTag, buildCommit, buildDev, buildBranch, buildTime = savedTag, savedCommit, savedDev, savedBranch, savedTime
 	}()
 
+	pst := time.FixedZone("PST", -8*3600)
+	now := time.Date(2026, 12, 15, 7, 30, 7, 0, time.UTC)
+
 	// Release tag disables dev bar.
 	buildTag, buildCommit, buildDev, buildBranch, buildTime = "agent-coord-abc123", "1234567890ab", "", "", ""
-	if isDevBuild() || devBuildBarText() != "" {
-		t.Fatalf("expected release build to suppress dev bar, got %q", devBuildBarText())
+	if isDevBuild() || devBuildBarText() != "" || devBuildBarSpec() != "" {
+		t.Fatalf("expected release build to suppress dev bar, got text=%q spec=%q", devBuildBarText(), devBuildBarSpec())
 	}
 
 	// Explicit buildDev=true enables dev bar even when buildTag is populated.
 	buildDev = "true"
-	buildBranch = "feat/tui"
-	buildTime = "2026-12-13 18:55 UTC"
+	buildBranch = "main"
+	buildCommit = "fb6b09a12345"
+	buildTime = "2026-12-15T05:55:07Z"
 	if !isDevBuild() {
 		t.Fatal("expected buildDev=true to enable dev build")
 	}
-	if got, want := devBuildBarText(), "feat/tui - 1234567 - 2026-12-13 18:55 UTC"; got != want {
-		t.Fatalf("devBuildBarText() = %q, want %q", got, want)
+	if got, want := devBuildBarTextAt(now, pst, 0), "main - fb6b09a - 2026-12-14 21:55 PST (1h35m ago)"; got != want {
+		t.Fatalf("devBuildBarTextAt(RFC3339) = %q, want %q", got, want)
+	}
+
+	// Legacy "YYYY-MM-DD HH:MM UTC" format converts to local time + age.
+	buildBranch = "feat/tui"
+	buildCommit = "1234567890ab"
+	buildTime = "2026-12-15 05:55 UTC"
+	if got, want := devBuildBarTextAt(now, pst, 0), "feat/tui - 1234567 - 2026-12-14 21:55 PST (1h35m ago)"; got != want {
+		t.Fatalf("devBuildBarTextAt(legacy UTC) = %q, want %q", got, want)
+	}
+
+	// Unparseable buildTime degrades gracefully (keeps raw string, no panic/bogus date).
+	buildTime = "not-a-timestamp"
+	if got, want := devBuildBarTextAt(now, pst, 0), "feat/tui - 1234567 - not-a-timestamp"; got != want {
+		t.Fatalf("devBuildBarTextAt(unparseable) = %q, want %q", got, want)
+	}
+
+	// Empty buildTime omits timestamp and age (no bogus zero date).
+	buildTime = ""
+	if got := devBuildBarTextAt(now, pst, 0); !strings.HasPrefix(got, "feat/tui - 1234567") || strings.Contains(got, "0001-01-01") {
+		t.Fatalf("devBuildBarTextAt(empty) = %q, unexpected output", got)
+	}
+}
+
+func TestDevBannerParseAndAgeFormatting(t *testing.T) {
+	pst := time.FixedZone("PST", -8*3600)
+	wantUTC := time.Date(2026, 12, 15, 5, 55, 7, 0, time.UTC)
+	wantMinUTC := time.Date(2026, 12, 15, 5, 55, 0, 0, time.UTC)
+
+	parseCases := []struct {
+		raw  string
+		ok   bool
+		want time.Time
+	}{
+		{"2026-12-15T05:55:07Z", true, wantUTC},
+		{"2026-12-15T05:55:07.123456Z", true, wantUTC.Add(123456 * time.Microsecond)},
+		{"2026-12-15T07:55:07+02:00", true, wantUTC},
+		{"2026-12-15 05:55:07 UTC", true, wantUTC},
+		{"2026-12-15 05:55 UTC", true, wantMinUTC},
+		{"2026-12-15 05:55:07", true, wantUTC},
+		{"2026-12-15 05:55", true, wantMinUTC},
+		{"", false, time.Time{}},
+		{"   ", false, time.Time{}},
+		{"not-a-date", false, time.Time{}},
+	}
+	for _, tc := range parseCases {
+		got, ok := parseBuildTime(tc.raw)
+		if ok != tc.ok {
+			t.Fatalf("parseBuildTime(%q) ok=%v, want %v", tc.raw, ok, tc.ok)
+		}
+		if ok && !got.Equal(tc.want) {
+			t.Fatalf("parseBuildTime(%q) = %v, want %v", tc.raw, got, tc.want)
+		}
+		if ok {
+			if local := got.In(pst).Format("2006-01-02 15:04 MST"); local != "2026-12-14 21:55 PST" {
+				t.Fatalf("parseBuildTime(%q).In(PST) = %q, want %q", tc.raw, local, "2026-12-14 21:55 PST")
+			}
+		}
+	}
+
+	built := time.Date(2026, 12, 15, 5, 55, 7, 0, time.UTC)
+	ageCases := []struct {
+		delta time.Duration
+		want  string
+	}{
+		{-5 * time.Minute, "just now"},
+		{-3 * time.Second, "just now"},
+		{0, "just now"},
+		{500 * time.Millisecond, "just now"},
+		{1 * time.Second, "1s ago"},
+		{42 * time.Second, "42s ago"},
+		{59 * time.Second, "59s ago"},
+		{60 * time.Second, "1m ago"},
+		{15*time.Minute + 40*time.Second, "15m ago"},
+		{59*time.Minute + 59*time.Second, "59m ago"},
+		{time.Hour, "1h ago"},
+		{time.Hour + 35*time.Minute, "1h35m ago"},
+		{23*time.Hour + 59*time.Minute, "23h59m ago"},
+		{24 * time.Hour, "1d ago"},
+		{26*time.Hour + 15*time.Minute, "1d2h ago"},
+		{48 * time.Hour, "2d ago"},
+		{51*time.Hour + 30*time.Minute, "2d3h ago"},
+	}
+	for _, tc := range ageCases {
+		if got := formatBuildAge(built, built.Add(tc.delta)); got != tc.want {
+			t.Fatalf("formatBuildAge(delta=%v) = %q, want %q", tc.delta, got, tc.want)
+		}
+	}
+
+	// Empty and unparseable devBuildInfo degrade cleanly.
+	if got := formatDevBuildBar(devBuildInfo{branch: "main", commit: "fb6b09a"}, built.Add(time.Hour), pst, 0); got != "main - fb6b09a" {
+		t.Fatalf("empty buildTime format = %q, want %q", got, "main - fb6b09a")
+	}
+	if got := formatDevBuildBar(devBuildInfo{branch: "main", commit: "fb6b09a", rawTime: "bad-time"}, built.Add(time.Hour), pst, 0); got != "main - fb6b09a - bad-time" {
+		t.Fatalf("unparseable buildTime format = %q, want %q", got, "main - fb6b09a - bad-time")
+	}
+}
+
+func TestTuiDevBannerLocalTimeAndLiveAge(t *testing.T) {
+	pst := time.FixedZone("PST", -8*3600)
+	built := time.Date(2026, 12, 15, 5, 55, 7, 0, time.UTC)
+	now1 := built.Add(time.Hour + 35*time.Minute) // 2026-12-15T07:30:07Z
+
+	m := sampleTuiModel(now1.Unix())
+	m.devBar = "main - fb6b09a - 2026-12-15T05:55:07Z"
+	m.devBarLoc = pst
+
+	// Wide (150x42): full local datetime + build age, exact width on every line.
+	wide1 := m.renderFrame(150, 42, true)
+	wLines1 := strings.Split(wide1, "\n")
+	if len(wLines1) != 42 {
+		t.Fatalf("wide frame got %d lines, want 42", len(wLines1))
+	}
+	for i, line := range wLines1 {
+		if vis := tuiVisibleWidth(line); vis != 150 {
+			t.Fatalf("wide line %d visible width = %d, want 150: %q", i, vis, stripANSI(line))
+		}
+	}
+	wideBar1 := stripANSI(wLines1[0])
+	wantWide1 := "DEV  main - fb6b09a - 2026-12-14 21:55 PST (1h35m ago)"
+	if !strings.Contains(wideBar1, wantWide1) {
+		t.Fatalf("wide dev bar = %q, want substring %q", wideBar1, wantWide1)
+	}
+	if strings.Contains(wideBar1, "UTC") {
+		t.Fatalf("wide dev bar should show local time (PST), not UTC: %q", wideBar1)
+	}
+
+	// Narrow (44x24): compact fallback keeps commit/branch + local HH:MM + live age at exact width.
+	narrow1 := m.renderFrame(44, 24, true)
+	nLines1 := strings.Split(narrow1, "\n")
+	if len(nLines1) != 24 {
+		t.Fatalf("narrow frame got %d lines, want 24", len(nLines1))
+	}
+	for i, line := range nLines1 {
+		if vis := tuiVisibleWidth(line); vis != 44 {
+			t.Fatalf("narrow line %d visible width = %d, want 44: %q", i, vis, stripANSI(line))
+		}
+	}
+	narrowBar1 := stripANSI(nLines1[0])
+	if !strings.Contains(narrowBar1, "fb6b09a") || !strings.Contains(narrowBar1, "21:55") || !strings.Contains(narrowBar1, "(1h35m ago)") {
+		t.Fatalf("narrow dev bar should keep commit + local time + age: %q", narrowBar1)
+	}
+
+	// Long branch on narrow (44x24) still keeps commit + local time + age without clipping age.
+	m.devBar = "feat-dev-banner-local-age - fb6b09a - 2026-12-15T05:55:07Z"
+	narrowLong := strings.Split(m.renderFrame(44, 24, false), "\n")
+	if vis := tuiVisibleWidth(narrowLong[0]); vis != 44 {
+		t.Fatalf("narrow long-branch dev bar width = %d, want 44", vis)
+	}
+	if !strings.Contains(narrowLong[0], "fb6b09a · 21:55 (1h35m ago)") {
+		t.Fatalf("narrow long-branch dev bar = %q, want commit · HH:MM (age)", narrowLong[0])
+	}
+
+	// Advancing snap.now updates the rendered build age live (wide + narrow).
+	m.devBar = "main - fb6b09a - 2026-12-15T05:55:07Z"
+	m.snap.now = built.Add(2*time.Hour + 5*time.Minute).Unix()
+	wideBar2 := stripANSI(strings.Split(m.renderFrame(150, 42, false), "\n")[0])
+	if !strings.Contains(wideBar2, "2026-12-14 21:55 PST (2h5m ago)") {
+		t.Fatalf("wide dev bar after tick = %q, want (2h5m ago)", wideBar2)
+	}
+	narrowBar2 := stripANSI(strings.Split(m.renderFrame(44, 24, false), "\n")[0])
+	if !strings.Contains(narrowBar2, "21:55 (2h5m ago)") {
+		t.Fatalf("narrow dev bar after tick = %q, want 21:55 (2h5m ago)", narrowBar2)
+	}
+
+	// applyStatusMsg redraws on idle same-minute ticks only when the displayed
+	// build age actually changes (clearing leases so the lease path does not mask it).
+	m.snap.status["leases"] = nil
+	m.snap.loadedStatus = true
+	m.snap.now = built.Add(10 * time.Second).Unix() // 05:55:17
+	if m.applyStatusMsg(tuiStatusMsg{st: m.snap.status, now: built.Add(10 * time.Second).Unix()}) {
+		t.Fatal("expected idle same-second poll not to trigger redraw")
+	}
+	if !m.applyStatusMsg(tuiStatusMsg{st: m.snap.status, now: built.Add(11 * time.Second).Unix()}) {
+		t.Fatal("expected applyStatusMsg to trigger redraw when <60s build age advances")
+	}
+	secBar := stripANSI(strings.Split(m.renderFrame(150, 42, false), "\n")[0])
+	if !strings.Contains(secBar, "(11s ago)") {
+		t.Fatalf("expected live second-level build age in dev bar, got %q", secBar)
+	}
+	// After 60s, same-minute polls with unchanged minute age must not trigger idle redraws.
+	m.snap.now = built.Add(2*time.Minute + 10*time.Second).Unix() // 05:57:17 ("2m ago")
+	if m.applyStatusMsg(tuiStatusMsg{st: m.snap.status, now: built.Add(2*time.Minute + 11*time.Second).Unix()}) {
+		t.Fatal("expected idle poll with unchanged >60s build age not to trigger redraw")
+	}
+	// Crossing the build's own minute boundary within the same wall-clock minute triggers redraw.
+	m.snap.now = built.Add(2*time.Minute - time.Second).Unix() // 05:57:06 ("1m ago")
+	if !m.applyStatusMsg(tuiStatusMsg{st: m.snap.status, now: built.Add(2 * time.Minute).Unix()}) {
+		t.Fatal("expected idle poll crossing build age minute boundary (1m -> 2m) to trigger redraw")
 	}
 }
 

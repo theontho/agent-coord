@@ -5,6 +5,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestVersionFlag(t *testing.T) {
@@ -47,19 +48,111 @@ func TestVersionDevBuildMetadata(t *testing.T) {
 		t.Fatalf("unexpected versionString: %q", got)
 	}
 
+	pst := time.FixedZone("PST", -8*3600)
+	now := time.Date(2026, 12, 15, 7, 30, 7, 0, time.UTC)
+
 	buildDev = "true"
 	buildBranch = "prcoord-tui"
-	buildTime = "2026-12-14 07:00 UTC"
+	buildTime = "2026-12-15T05:55:07Z"
 	if !isDevBuild() {
 		t.Fatal("explicit buildDev=true should force dev build")
 	}
-	if got, want := devBuildBarText(), "prcoord-tui - 1234567 - 2026-12-14 07:00 UTC"; got != want {
-		t.Fatalf("devBuildBarText() = %q, want %q", got, want)
+	if got, want := devBuildBarTextAt(now, pst, 0), "prcoord-tui - 1234567 - 2026-12-14 21:55 PST (1h35m ago)"; got != want {
+		t.Fatalf("devBuildBarTextAt(RFC3339) = %q, want %q", got, want)
+	}
+
+	buildTime = "2026-12-15 05:55 UTC"
+	if got, want := devBuildBarTextAt(now, pst, 0), "prcoord-tui - 1234567 - 2026-12-14 21:55 PST (1h35m ago)"; got != want {
+		t.Fatalf("devBuildBarTextAt(legacy UTC) = %q, want %q", got, want)
+	}
+
+	buildTime = "not-a-timestamp"
+	if got, want := devBuildBarTextAt(now, pst, 0), "prcoord-tui - 1234567 - not-a-timestamp"; got != want {
+		t.Fatalf("devBuildBarTextAt(unparseable) = %q, want %q", got, want)
+	}
+
+	buildTime = ""
+	if got := devBuildBarTextAt(now, pst, 0); !strings.HasPrefix(got, "prcoord-tui - 1234567") || strings.Contains(got, "0001-01-01") {
+		t.Fatalf("devBuildBarTextAt(empty) = %q, unexpected output", got)
 	}
 
 	buildDev = "false"
 	buildTag = "dev"
 	if isDevBuild() {
 		t.Fatal("explicit buildDev=false should override dev tag")
+	}
+}
+
+func TestDevBannerParseAndAgeFormatting(t *testing.T) {
+	pst := time.FixedZone("PST", -8*3600)
+	wantUTC := time.Date(2026, 12, 15, 5, 55, 7, 0, time.UTC)
+	wantMinUTC := time.Date(2026, 12, 15, 5, 55, 0, 0, time.UTC)
+
+	parseCases := []struct {
+		raw  string
+		ok   bool
+		want time.Time
+	}{
+		{"2026-12-15T05:55:07Z", true, wantUTC},
+		{"2026-12-15T05:55:07.123456Z", true, wantUTC.Add(123456 * time.Microsecond)},
+		{"2026-12-15T07:55:07+02:00", true, wantUTC},
+		{"2026-12-15 05:55:07 UTC", true, wantUTC},
+		{"2026-12-15 05:55 UTC", true, wantMinUTC},
+		{"2026-12-15 05:55:07", true, wantUTC},
+		{"2026-12-15 05:55", true, wantMinUTC},
+		{"", false, time.Time{}},
+		{"   ", false, time.Time{}},
+		{"not-a-date", false, time.Time{}},
+	}
+	for _, tc := range parseCases {
+		got, ok := parseBuildTime(tc.raw)
+		if ok != tc.ok {
+			t.Fatalf("parseBuildTime(%q) ok=%v, want %v", tc.raw, ok, tc.ok)
+		}
+		if ok && !got.Equal(tc.want) {
+			t.Fatalf("parseBuildTime(%q) = %v, want %v", tc.raw, got, tc.want)
+		}
+		if ok {
+			if local := got.In(pst).Format("2006-01-02 15:04 MST"); local != "2026-12-14 21:55 PST" {
+				t.Fatalf("parseBuildTime(%q).In(PST) = %q, want %q", tc.raw, local, "2026-12-14 21:55 PST")
+			}
+		}
+	}
+
+	built := time.Date(2026, 12, 15, 5, 55, 7, 0, time.UTC)
+	ageCases := []struct {
+		delta time.Duration
+		want  string
+	}{
+		{-5 * time.Minute, "just now"},
+		{-3 * time.Second, "just now"},
+		{0, "just now"},
+		{500 * time.Millisecond, "just now"},
+		{1 * time.Second, "1s ago"},
+		{42 * time.Second, "42s ago"},
+		{59 * time.Second, "59s ago"},
+		{60 * time.Second, "1m ago"},
+		{15*time.Minute + 40*time.Second, "15m ago"},
+		{59*time.Minute + 59*time.Second, "59m ago"},
+		{time.Hour, "1h ago"},
+		{time.Hour + 35*time.Minute, "1h35m ago"},
+		{23*time.Hour + 59*time.Minute, "23h59m ago"},
+		{24 * time.Hour, "1d ago"},
+		{26*time.Hour + 15*time.Minute, "1d2h ago"},
+		{48 * time.Hour, "2d ago"},
+		{51*time.Hour + 30*time.Minute, "2d3h ago"},
+	}
+	for _, tc := range ageCases {
+		if got := formatBuildAge(built, built.Add(tc.delta)); got != tc.want {
+			t.Fatalf("formatBuildAge(delta=%v) = %q, want %q", tc.delta, got, tc.want)
+		}
+	}
+
+	// Empty and unparseable devBuildInfo degrade cleanly.
+	if got := formatDevBuildBar(devBuildInfo{branch: "main", commit: "fb6b09a"}, built.Add(time.Hour), pst, 0); got != "main - fb6b09a" {
+		t.Fatalf("empty buildTime format = %q, want %q", got, "main - fb6b09a")
+	}
+	if got := formatDevBuildBar(devBuildInfo{branch: "main", commit: "fb6b09a", rawTime: "bad-time"}, built.Add(time.Hour), pst, 0); got != "main - fb6b09a - bad-time" {
+		t.Fatalf("unparseable buildTime format = %q, want %q", got, "main - fb6b09a - bad-time")
 	}
 }

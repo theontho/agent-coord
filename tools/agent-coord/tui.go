@@ -291,6 +291,7 @@ type tuiModel struct {
 	usageNeedsResync        bool
 	notice                  string
 	devBar                  string
+	devBarLoc               *time.Location
 	privacy                 int
 	mouseEnabled            bool
 	layout                  tuiLayout
@@ -658,11 +659,26 @@ func (m *tuiModel) applyStatusMsg(msg tuiStatusMsg) bool {
 		m.bumpSnapGen()
 		return true
 	}
-	if len(tuiMapSlice(m.snap.status, "leases")) > 0 || msg.now/60 != prevNow/60 {
+	if len(tuiMapSlice(m.snap.status, "leases")) > 0 || msg.now/60 != prevNow/60 || m.devBarAgeChanged(prevNow, msg.now) {
 		m.snap.now = msg.now
 		return true
 	}
 	return false
+}
+
+func (m *tuiModel) devBarAgeChanged(prevNow, now int64) bool {
+	if m.devBar == "" || m.privacy > 0 || prevNow == now || now <= 0 {
+		return false
+	}
+	info, ok := parseDevBarSpec(m.devBar)
+	if !ok || !info.hasTime {
+		return false
+	}
+	var prevAge string
+	if prevNow > 0 {
+		prevAge = formatBuildAge(info.builtAt, time.Unix(prevNow, 0))
+	}
+	return prevAge != formatBuildAge(info.builtAt, time.Unix(now, 0))
 }
 
 type tuiUsageMsg struct {
@@ -1003,7 +1019,7 @@ func newTuiModel(a *Args, cfg *ElasticConfig) *tuiModel {
 		fleetCache:           NewFleetCache(DefaultFleetCacheTTL),
 		localOnly:            a.Local,
 		bedsideDir:           firstNonEmpty(a.BedsideDir, cfg.BedsideDir),
-		devBar:               devBuildBarText(),
+		devBar:               devBuildBarSpec(),
 		privacy:              priv,
 		mouseEnabled:         !a.NoMouse,
 		prCoordDirs:          cfg.PRCoordDirs,
@@ -3132,9 +3148,16 @@ func (m *tuiModel) renderFrame(width, height int, useColor bool) string {
 	return sb.String()
 }
 
+func (m *tuiModel) frameNow() time.Time {
+	if m.snap.now > 0 {
+		return time.Unix(m.snap.now, 0)
+	}
+	return time.Now()
+}
+
 func (m *tuiModel) renderDevBar(width int, pal tuiPalette) string {
 	// Matches bedside's amber dev strip (#f6c453 bg, #402b08 fg):
-	// " DEV  <branch - commit - time>" padded edge-to-edge.
+	// " DEV  <branch - commit - local time (age)>" padded edge-to-edge.
 	// At privacy >= 1 hide branch/commit info just like bedside.
 	const badge = "DEV"
 	if width <= 6 {
@@ -3143,11 +3166,12 @@ func (m *tuiModel) renderDevBar(width int, pal tuiPalette) string {
 		return pal.devBarBold + text + strings.Repeat(" ", pad) + pal.reset
 	}
 	avail := width - (1 + len(badge) + 2) // leading space + "DEV" + two spaces
-	rawInfo := m.devBar
+	var info string
 	if m.privacy > 0 {
-		rawInfo = "development build"
+		info = truncateRunes("development build", avail)
+	} else {
+		info = formatDevBarSpec(m.devBar, m.frameNow(), m.devBarLoc, avail)
 	}
-	info := truncateRunes(rawInfo, avail)
 	used := 1 + len(badge) + 2 + utf8.RuneCountInString(info)
 	pad := max(0, width-used)
 	return pal.devBar + " " + pal.devBarBold + badge + pal.reset + pal.devBar + "  " + info + strings.Repeat(" ", pad) + pal.reset
