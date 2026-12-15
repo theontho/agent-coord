@@ -146,13 +146,19 @@ func abs64(v int64) int64 {
 }
 
 func looksLikeSecretToken(s string) bool {
-	low := strings.ToLower(strings.TrimSpace(s))
+	trimmed := strings.TrimSpace(s)
+	low := strings.ToLower(trimmed)
 	if low == "" {
 		return false
 	}
+	// Detect standard base64url JWTs ("eyJ<header>.<payload>.<sig>") without
+	// false-matching ordinary handles/hosts like "heyjoe@example.com" or "greyjoy".
+	if idx := strings.Index(trimmed, "eyJ"); idx >= 0 && strings.Count(trimmed[idx:], ".") >= 2 {
+		return true
+	}
 	for _, prefix := range []string{
 		"bearer ", "sk-", "sk_", "ghp_", "gho_", "ghu_", "ghs_", "github_pat_",
-		"xoxb-", "xoxp-", "ya29.", "eyj", "ak-", "token=", "authorization:",
+		"xoxb-", "xoxp-", "ya29.", "ak-", "token=", "authorization:",
 	} {
 		if strings.Contains(low, prefix) {
 			return true
@@ -737,7 +743,7 @@ func DetectQuotaEvents(points []QuotaHistoryPoint) []QuotaHistoryEvent {
 			resetAdvanced := prev.ResetsAt > 0 && cur.ResetsAt > 0 && (cur.ResetsAt-prev.ResetsAt) > quotaHistoryResetAdvanceSec
 			crossedReset := prev.ResetsAt > 0 && prev.TS <= prev.ResetsAt && cur.TS >= prev.ResetsAt
 
-			isReset := (resetAdvanced && (delta >= 1.0 || (prev.RemainingPct < 99.5 && cur.RemainingPct >= 95.0))) ||
+			isReset := (resetAdvanced && (delta >= 1.0 || (prev.RemainingPct < 99.5 && cur.RemainingPct >= 95.0 && (delta >= 0 || cur.ResetsAt-prev.ResetsAt >= 3600)))) ||
 				(crossedReset && cur.RemainingPct >= 95.0 && delta >= 5.0)
 
 			var kind, summary string

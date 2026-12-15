@@ -1932,6 +1932,10 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 				}
 				m.cursor[m.tab] = idx
 				m.autoReveal = true
+				if m.tab == tuiTabQuotas && m.detailOpen[tuiTabQuotas] {
+					m.resetQuotaHistScrub()
+					m.quotaHistNeedsFetch = true
+				}
 				return false, false, false
 			}
 			if reg, ok := m.layout.hitRegion(ev.mouseCol, ev.mouseRow); ok {
@@ -1949,6 +1953,9 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 				case "detail":
 					if reg.HeaderRow > 0 && ev.mouseRow == reg.HeaderRow && m.detailOpen[m.tab] {
 						m.detailOpen[m.tab] = false
+						if m.tab == tuiTabQuotas {
+							m.resetQuotaHistScrub()
+						}
 						m.notice = ""
 						m.invalidateViewportBounds()
 					}
@@ -1983,10 +1990,15 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 	case keyCtrlD:
 		m.scrollViewport(max(6, m.layout.viewBodyH/2))
 	case keyHome:
+		prev := m.cursor[m.tab]
 		m.cursor[m.tab] = 0
 		m.scroll[m.tab] = 0
 		m.viewScroll[m.tab] = 0
 		m.autoReveal = false
+		if m.tab == tuiTabQuotas && m.detailOpen[tuiTabQuotas] && prev != 0 {
+			m.resetQuotaHistScrub()
+			m.quotaHistNeedsFetch = true
+		}
 	case keyEnd:
 		if m.tab != tuiTabOverview {
 			m.moveCursor(100000)
@@ -2075,10 +2087,15 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 		case 'K':
 			m.scrollViewport(-3)
 		case 'g':
+			prev := m.cursor[m.tab]
 			m.cursor[m.tab] = 0
 			m.scroll[m.tab] = 0
 			m.viewScroll[m.tab] = 0
 			m.autoReveal = false
+			if m.tab == tuiTabQuotas && m.detailOpen[tuiTabQuotas] && prev != 0 {
+				m.resetQuotaHistScrub()
+				m.quotaHistNeedsFetch = true
+			}
 		case 'G':
 			if m.tab != tuiTabOverview {
 				m.moveCursor(100000)
@@ -9912,6 +9929,9 @@ func cmdTUI(a *Args) error {
 		frame := m.renderFrame(w, h, useColor)
 		if payload := flusher.FormatFlush(frame, w, h); payload != "" {
 			_, _ = io.WriteString(os.Stdout, payload)
+		}
+		if m.detailOpen[tuiTabQuotas] && m.quotaHistNeedsFetch {
+			startQuotaHistoryFetch()
 		}
 	}
 	draw()

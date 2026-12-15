@@ -83,7 +83,8 @@ func TestQuotaHistoryRecordDedupAndSecrets(t *testing.T) {
 		t.Fatalf("15m heartbeat RecordQuotaHistory = (%d, %v), want (1, nil)", n, err)
 	}
 
-	// 8. Error / unavailable accounts are skipped, and secret-like strings are never persisted.
+	// 8. Error / unavailable accounts are skipped, and secret-like strings are never persisted,
+	// while ordinary strings containing "eyj" (e.g. heyjoe@example.com, greyjoy) ARE preserved.
 	badAccts := []AccountQuota{
 		{Name: "claude", Provider: "claude", Status: "unavailable", Error: "Bearer sk-secret-12345 failed", FetchedAt: base + 1500},
 		{
@@ -94,10 +95,17 @@ func TestQuotaHistoryRecordDedupAndSecrets(t *testing.T) {
 				{Name: "5h", Remaining: 91.0, Used: 9.0, ResetsAt: base + 18000},
 			},
 		},
+		{
+			Name: "gemini", Provider: "gemini", Account: "heyjoe@example.com", Plan: "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig",
+			Host: "greyjoy", Status: "ok", Source: "live", FetchedAt: base + 1500,
+			Windows: []QuotaWindow{
+				{Name: "daily", Remaining: 84.0, Used: 16.0, ResetsAt: base + 86400},
+			},
+		},
 	}
 	n, err = RecordQuotaHistory(tmp, badAccts, "mac-dev", base+1500)
-	if err != nil || n != 1 {
-		t.Fatalf("secret-sanitized RecordQuotaHistory = (%d, %v), want (1, nil)", n, err)
+	if err != nil || n != 2 {
+		t.Fatalf("secret-sanitized RecordQuotaHistory = (%d, %v), want (2, nil)", n, err)
 	}
 
 	rawBytes, err := os.ReadFile(quotaHistoryPath(tmp))
@@ -105,9 +113,14 @@ func TestQuotaHistoryRecordDedupAndSecrets(t *testing.T) {
 		t.Fatalf("read quota-history.jsonl: %v", err)
 	}
 	raw := string(rawBytes)
-	for _, secret := range []string{"sk-secret", "sk-ant-secret", "ghp_supersecret", "Bearer", "tok_leak"} {
+	for _, secret := range []string{"sk-secret", "sk-ant-secret", "ghp_supersecret", "Bearer", "tok_leak", "eyJhbGci"} {
 		if strings.Contains(raw, secret) {
 			t.Fatalf("quota-history.jsonl leaked secret %q:\n%s", secret, raw)
+		}
+	}
+	for _, benign := range []string{"heyjoe@example.com", "greyjoy"} {
+		if !strings.Contains(raw, benign) {
+			t.Fatalf("quota-history.jsonl over-redacted benign %q:\n%s", benign, raw)
 		}
 	}
 
@@ -254,6 +267,16 @@ func TestDetectQuotaEventsAgyCurves(t *testing.T) {
 	}
 	if !strings.Contains(evs[3].Summary, "↺ reset") {
 		t.Fatalf("reset event summary mismatch: %+v", evs[3])
+	}
+
+	// Regression: normal burn near 95-99.5% (98% -> 96%) with small +180s ResetsAt
+	// jitter must NOT trigger a false-positive reset event.
+	jitterPts := []QuotaHistoryPoint{
+		{TS: base, Host: "mac-pro", Provider: "agy", Name: "agy", Window: "Gemini Models/weekly", RemainingPct: 98.0, UsedPct: 2.0, ResetsAt: week1Reset, Source: "live", Status: "ok"},
+		{TS: base + 600, Host: "mac-pro", Provider: "agy", Name: "agy", Window: "Gemini Models/weekly", RemainingPct: 96.0, UsedPct: 4.0, ResetsAt: week1Reset + 180, Source: "live", Status: "ok"},
+	}
+	if jitterEvs := DetectQuotaEvents(jitterPts); len(jitterEvs) != 0 {
+		t.Fatalf("98%% -> 96%% burn with +180s ResetsAt jitter emitted false-positive events: %+v", jitterEvs)
 	}
 }
 
@@ -743,5 +766,45 @@ func TestQuotaHistoryAutoRecordAndWindowSwitch(t *testing.T) {
 	assertTuiBoxBordersAligned(t, "disk-quota-hist-24h", frame24h, 140, 40)
 	if !strings.Contains(stripANSI(frame24h), "2 samples") || !strings.Contains(stripANSI(frame24h), "Quota History (24h):") {
 		t.Fatalf("expected 2 samples in 24h window:\n%s", stripANSI(frame24h))
+	}
+
+	// Regression: mouse row-click, 'g', and Home on 3:Quotas with Quota Details open
+	// must reset scrub state and mark quotaHistNeedsFetch = true.
+	m.snap.quotas = append(m.snap.quotas, AccountQuota{
+		Name: "claude", Provider: "claude", Account: "alice@secret.test", Plan: "max",
+		Host: "secret-host", Status: "ok", Source: "oauth-api", FetchedAt: now - 300,
+		Windows: []QuotaWindow{{Name: "5h", Remaining: 80.0, Used: 20.0, ResetsAt: now + 7200}},
+	})
+	_ = m.renderFrame(140, 40, true)
+	m.quotaHistScrubCol = 3
+	m.quotaHistPinned = true
+	m.quotaHistNeedsFetch = false
+	// Click row 1 (claude) in list.
+	if m.layout.listStartRow <= 0 {
+		t.Fatalf("expected valid listStartRow, got %d", m.layout.listStartRow)
+	}
+	m.handleKey(tuiKeyEvent{kind: keyMouse, mouseBtn: 0, mouseCol: 5, mouseRow: m.layout.listStartRow + 1})
+	if m.cursor[tuiTabQuotas] != 1 || m.quotaHistScrubCol != -1 || m.quotaHistPinned || !m.quotaHistNeedsFetch {
+		t.Fatalf("mouse row-click failed to reset scrub/arm fetch: cur=%d col=%d pinned=%v needsFetch=%v",
+			m.cursor[tuiTabQuotas], m.quotaHistScrubCol, m.quotaHistPinned, m.quotaHistNeedsFetch)
+	}
+	// Press 'g' back to row 0.
+	m.quotaHistScrubCol = 2
+	m.quotaHistPinned = true
+	m.quotaHistNeedsFetch = false
+	m.handleKey(tuiKeyEvent{kind: keyChar, ch: 'g'})
+	if m.cursor[tuiTabQuotas] != 0 || m.quotaHistScrubCol != -1 || m.quotaHistPinned || !m.quotaHistNeedsFetch {
+		t.Fatalf("'g' failed to reset scrub/arm fetch: cur=%d col=%d pinned=%v needsFetch=%v",
+			m.cursor[tuiTabQuotas], m.quotaHistScrubCol, m.quotaHistPinned, m.quotaHistNeedsFetch)
+	}
+	// Move to row 1, then press Home back to row 0.
+	m.cursor[tuiTabQuotas] = 1
+	m.quotaHistScrubCol = 4
+	m.quotaHistPinned = true
+	m.quotaHistNeedsFetch = false
+	m.handleKey(tuiKeyEvent{kind: keyHome})
+	if m.cursor[tuiTabQuotas] != 0 || m.quotaHistScrubCol != -1 || m.quotaHistPinned || !m.quotaHistNeedsFetch {
+		t.Fatalf("Home failed to reset scrub/arm fetch: cur=%d col=%d pinned=%v needsFetch=%v",
+			m.cursor[tuiTabQuotas], m.quotaHistScrubCol, m.quotaHistPinned, m.quotaHistNeedsFetch)
 	}
 }
