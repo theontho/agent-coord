@@ -636,7 +636,7 @@ func buildDateAxisLine(points []DailyPoint, prefixW, plotW int, pal tuiPalette) 
 }
 
 // FormatDailyInspectLine builds a compact CodexBar-style single-day readout
-// (e.g. "▸ Dec 13 (Sat): $371.67 · 877.4M tok · 4,120 turns · top: claude-opus-4-6 ($298.40)").
+// (e.g. "▸ Dec 13 (Sat): tok $371.67 · 877.4M tok · 4,120 turns · top: claude-opus-4-6 (tok $298.40)").
 func FormatDailyInspectLine(p DailyPoint, pinned bool, width int, pal tuiPalette) string {
 	dateStr := formatShortDate(p.Date)
 	if t, err := time.Parse("2006-01-02", strings.TrimSpace(p.Date)); err == nil {
@@ -656,7 +656,7 @@ func FormatDailyInspectLine(p DailyPoint, pinned bool, width int, pal tuiPalette
 	}
 	var stats []string
 	if p.HasCost {
-		stats = append(stats, fmt.Sprintf("$%.2f", p.Cost))
+		stats = append(stats, fmt.Sprintf("tok $%.2f", p.Cost))
 	}
 	stats = append(stats, humanTokens(p.Tokens)+" tok")
 	if p.Turns > 0 {
@@ -666,7 +666,7 @@ func FormatDailyInspectLine(p DailyPoint, pinned bool, width int, pal tuiPalette
 	if p.TopModel != "" {
 		topPart := "top: " + p.TopModel
 		if p.TopModelCost > 0 {
-			topPart += fmt.Sprintf(" ($%.2f)", p.TopModelCost)
+			topPart += fmt.Sprintf(" (tok $%.2f)", p.TopModelCost)
 		} else if p.TopModelTokens > 0 {
 			topPart += " (" + humanTokens(p.TopModelTokens) + ")"
 		}

@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const helpText = `agent-coord - share this computer's CPU and RAM between agents, and message them
@@ -274,12 +275,12 @@ MESSAGES
       records without double-counting; --bedside-compare compares side by side.
   agent-coord jobs [--since D] [--days N] [--by label|as|repo] [--top N] [--bedside] [--bedside-dir DIR] [--bedside-compare] [--overlay ID] [--json]
       Completed job telemetry (CPU, memory, disk I/O, PSI, per-PID GPU/VRAM,
-      apportioned watts, energy Wh, and cost). --bedside imports/merges
+      apportioned watts, energy Wh, and power cost). --bedside imports/merges
       bedside jobs/*.jsonl (deduped by lease ID); --bedside-compare compares
       agent-coord vs bedside totals; --overlay ID queries bedside Protocol 4
       history for that job's [start, end] window.
   agent-coord usage [--since D] [--by agent|model|repo|day|pr] [--agent KIND] [--hosts H1,H2] [--live] [--sessions] [--storage] [--rollup] [--bedside] [--bedside-dir DIR] [--bedside-compare] [--local] [--json]
-      Token usage and estimated cost across coding agents (claude, codex, agy,
+      Token usage and estimated token cost across coding agents (claude, codex, agy,
       gemini, grok, copilot, vscode-copilot, cursor, cursor-agent, pi,
       opencode, amp, hermes) parsed incrementally from their local session
       logs into 15-minute UTC buckets (default last 7d). --hosts merges across
@@ -309,7 +310,7 @@ MESSAGES
       wide terminals. Supports mouse clicks/scroll wheel (--no-mouse disables)
       and --privacy 1|2 screenshot redaction (p cycles off/names/all).
       Keys: 1-5/Tab views, j/k scroll, Enter drill-down/job graphs, Esc back,
-      w window, v group, a agent, c chart cost/tok, f fleet toggle, p privacy,
+      w window, v group, a agent, c chart tok$/tok, f fleet toggle, p privacy,
       r refresh, R live quotas/credits/status, ? help, q quit.
 
 PROJECTS
@@ -2279,6 +2280,36 @@ func formatEnergyCost(cost float64, cur string) string {
 	return fmt.Sprintf("%s%.4f", cur, cost)
 }
 
+// padLeftRunes right-aligns s to width visible runes (not UTF-8 bytes) so
+// multi-byte currency symbols like €, £, ¥ keep tabular columns aligned.
+func padLeftRunes(s string, width int) string {
+	n := utf8.RuneCountInString(s)
+	if n >= width {
+		return s
+	}
+	return strings.Repeat(" ", width-n) + s
+}
+
+func formatEnergyWhShort(wh float64) string {
+	if wh >= 1000 {
+		return fmt.Sprintf("%.2fkWh", wh/1000.0)
+	}
+	if wh >= 10 {
+		return fmt.Sprintf("%.1fWh", wh)
+	}
+	return fmt.Sprintf("%.2fWh", wh)
+}
+
+func formatEnergyPowerLabel(wh float64) string {
+	if wh >= 100 {
+		return fmt.Sprintf("%.2f kWh", wh/1000.0)
+	}
+	if wh >= 10 {
+		return fmt.Sprintf("%.1fWh", wh)
+	}
+	return fmt.Sprintf("%.2fWh", wh)
+}
+
 func formatLeaseTelemetryTag(x map[string]any) string {
 	var parts []string
 	w := fv(x["watts"])
@@ -2294,13 +2325,13 @@ func formatLeaseTelemetryTag(x map[string]any) string {
 			if p != "" {
 				p += fmt.Sprintf(" (%.2fWh", wh)
 				if cost > 0 {
-					p += " " + formatEnergyCost(cost, cur)
+					p += " pwr " + formatEnergyCost(cost, cur)
 				}
 				p += ")"
 			} else {
 				p = fmt.Sprintf("%.2fWh", wh)
 				if cost > 0 {
-					p += " " + formatEnergyCost(cost, cur)
+					p += " pwr " + formatEnergyCost(cost, cur)
 				}
 			}
 		}
@@ -2344,7 +2375,7 @@ func formatHistoryTelemetryParts(e map[string]any) []string {
 			sub = append(sub, fmt.Sprintf("%.1fW", wa))
 		}
 		if cost > 0 {
-			sub = append(sub, formatEnergyCost(cost, cur))
+			sub = append(sub, "pwr "+formatEnergyCost(cost, cur))
 		}
 		if wh > 0 {
 			s := fmt.Sprintf("%.2fWh", wh)
@@ -2462,7 +2493,7 @@ func cmdReport(a *Args) error {
 	if totalWh > 0 {
 		headerLine += fmt.Sprintf(", %.2f Wh", totalWh)
 		if totalCost > 0 {
-			headerLine += " (" + formatEnergyCost(totalCost, costCur) + ")"
+			headerLine += " (power cost " + formatEnergyCost(totalCost, costCur) + ")"
 		}
 	}
 	out("%s", headerLine)
@@ -2491,7 +2522,7 @@ func cmdReport(a *Args) error {
 		if wh := fv(row["energy_wh_total"]); wh > 0 {
 			eTag := fmt.Sprintf("%.2fWh", wh)
 			if c := fv(row["cost_total"]); c > 0 {
-				eTag += "/" + formatEnergyCost(c, str(row["currency"]))
+				eTag += "/pwr " + formatEnergyCost(c, str(row["currency"]))
 			}
 			suggest = append(suggest, eTag)
 		}
@@ -2636,7 +2667,7 @@ func cmdJobs(a *Args) error {
 			return nil
 		}
 		out("%-24s %5s %7s %7s %8s %8s %7s %7s",
-			strings.ToUpper(a.By), "JOBS", "RUN_M", "WATTS", "WH", "COST", "GPU%", "VRAM")
+			strings.ToUpper(a.By), "JOBS", "RUN_M", "WATTS", "WH", "PWR_COST", "GPU%", "VRAM")
 		for _, row := range rows {
 			watts := "-"
 			if v := fv(row["watts_avg"]); v > 0 {
@@ -2658,9 +2689,9 @@ func cmdJobs(a *Args) error {
 			if v := fv(row["vram_peak_max"]); v > 0 {
 				vram = humanBytesShort(v)
 			}
-			out("%-24s %5s %7.1f %7s %8s %8s %7s %7s",
+			out("%-24s %5s %7.1f %7s %8s %s %7s %7s",
 				truncateRunes(str(row["group"]), 24), gv(row["jobs"]), fv(row["run_total_s"])/60,
-				watts, wh, cost, gpu, vram)
+				watts, wh, padLeftRunes(cost, 8), gpu, vram)
 		}
 		if bedsideDS != nil {
 			out("merged bedside jobs (%s): %d added, %d enriched (%d bedside total)", bedsideDS.Dir, bedsideAdded, bedsideEnriched, bedsideDS.JobCount)
@@ -2677,7 +2708,32 @@ func cmdJobs(a *Args) error {
 		shown = shown[:a.Top]
 	}
 	if a.JSON {
-		payload := map[string]any{"since_seconds": sinceSec, "jobs": shown}
+		windowWh := 0.0
+		windowCostByCur := map[string]float64{}
+		for _, r := range records {
+			if v, ok := num(r["ew"]); ok && v > 0 {
+				windowWh += v
+			}
+			pc := fv(r["power_cost_usd"])
+			if pc <= 0 {
+				pc = fv(r["cost"])
+			}
+			if pc > 0 {
+				cur := firstNonEmpty(strings.TrimSpace(str(r["cur"])), "$")
+				windowCostByCur[cur] += pc
+			}
+		}
+		payload := map[string]any{"since_seconds": sinceSec, "jobs": shown, "window_jobs_total": len(records)}
+		if windowWh > 0 {
+			payload["window_energy_wh"] = round(windowWh, 3)
+		}
+		if len(windowCostByCur) > 0 {
+			rounded := make(map[string]float64, len(windowCostByCur))
+			for cur, v := range windowCostByCur {
+				rounded[cur] = round(v, 4)
+			}
+			payload["window_power_cost_by_currency"] = rounded
+		}
 		if bedsideDS != nil {
 			payload["bedside"] = bedsideDS
 			payload["bedside_added"] = bedsideAdded
@@ -2690,8 +2746,8 @@ func cmdJobs(a *Args) error {
 		out("no jobs in that time")
 		return nil
 	}
-	out("%-7s %-20s %6s %5s %6s %11s %6s %6s %6s %7s %7s",
-		"ID", "LABEL", "RUN", "CPU", "MEM", "IO(R/W)", "GPU%", "VRAM", "WATTS", "WH", "COST")
+	out("%-7s %-20s %6s %5s %6s %11s %6s %6s %6s %7s %8s",
+		"ID", "LABEL", "RUN", "CPU", "MEM", "IO(R/W)", "GPU%", "VRAM", "WATTS", "WH", "PWR_COST")
 	for _, r := range shown {
 		runStr := fmt.Sprintf("%.0fs", numOr(r, "r", 0))
 		if run := numOr(r, "r", 0); run >= 60 {
@@ -2732,9 +2788,9 @@ func cmdJobs(a *Args) error {
 		if v, ok := num(r["cost"]); ok && v > 0 {
 			costStr = formatEnergyCost(v, str(r["cur"]))
 		}
-		out("%-7s %-20s %6s %5s %6s %11s %6s %6s %6s %7s %7s",
+		out("%-7s %-20s %6s %5s %6s %11s %6s %6s %6s %7s %s",
 			truncateRunes(str(r["id"]), 7), truncateRunes(str(r["lb"]), 20),
-			runStr, cpuStr, memStr, ioStr, gpuStr, vramStr, wStr, whStr, costStr)
+			runStr, cpuStr, memStr, ioStr, gpuStr, vramStr, wStr, whStr, padLeftRunes(costStr, 8))
 	}
 	if bedsideDS != nil {
 		out("merged bedside jobs (%s): %d added, %d enriched (%d bedside total)", bedsideDS.Dir, bedsideAdded, bedsideEnriched, bedsideDS.JobCount)

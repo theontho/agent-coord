@@ -28,42 +28,48 @@ type LinkedSubagent struct {
 
 // LinkedCoordJob is an agent-coord job linked to a session or PR.
 type LinkedCoordJob struct {
-	ID       string  `json:"id"`
-	Host     string  `json:"host,omitempty"`
-	Agent    string  `json:"agent"`
-	Label    string  `json:"label"`
-	Repo     string  `json:"repo,omitempty"`
-	Cores    float64 `json:"cores"`
-	Mem      int64   `json:"mem"`
-	RunSec   float64 `json:"run_sec"`
-	EndedAt  int64   `json:"ended_at"`
-	Why      string  `json:"why,omitempty"`
-	ExitCode *int    `json:"code,omitempty"`
+	ID           string  `json:"id"`
+	Host         string  `json:"host,omitempty"`
+	Agent        string  `json:"agent"`
+	Label        string  `json:"label"`
+	Repo         string  `json:"repo,omitempty"`
+	Cores        float64 `json:"cores"`
+	Mem          int64   `json:"mem"`
+	RunSec       float64 `json:"run_sec"`
+	EndedAt      int64   `json:"ended_at"`
+	Why          string  `json:"why,omitempty"`
+	ExitCode     *int    `json:"code,omitempty"`
+	EnergyWh     float64 `json:"energy_wh,omitempty"`
+	PowerCostUSD float64 `json:"power_cost_usd,omitempty"`
+	Currency     string  `json:"currency,omitempty"`
 }
 
 // LinkedSession is a root coding-agent session enriched with its subagent tree,
 // overlapping agent-coord compute jobs, and matched pr-coord PR keys.
 type LinkedSession struct {
-	Host          string           `json:"host,omitempty"`
-	Kind          string           `json:"kind"`
-	Session       string           `json:"session"`
-	Repo          string           `json:"repo"`
-	Cwd           string           `json:"cwd,omitempty"`
-	Branch        string           `json:"branch,omitempty"`
-	Model         string           `json:"model,omitempty"`
-	Title         string           `json:"title,omitempty"`
-	FirstTS       int64            `json:"first_ts"`
-	LastTS        int64            `json:"last_ts"`
-	OwnUsage      TokenUsage       `json:"own_usage"`
-	SubagentCount int              `json:"subagent_count"`
-	SubagentUsage TokenUsage       `json:"subagent_usage"`
-	TotalUsage    TokenUsage       `json:"total_usage"`
-	Subagents     []LinkedSubagent `json:"subagents,omitempty"`
-	CoordJobCount int              `json:"coord_job_count"`
-	CoordCoreSec  float64          `json:"coord_core_sec,omitempty"`
-	CoordOOMs     int              `json:"coord_ooms,omitempty"`
-	CoordJobs     []LinkedCoordJob `json:"coord_jobs,omitempty"`
-	LinkedPRs     []string         `json:"linked_prs,omitempty"` // e.g. "agent-coord#64"
+	Host           string           `json:"host,omitempty"`
+	Kind           string           `json:"kind"`
+	Session        string           `json:"session"`
+	Repo           string           `json:"repo"`
+	Cwd            string           `json:"cwd,omitempty"`
+	Branch         string           `json:"branch,omitempty"`
+	Model          string           `json:"model,omitempty"`
+	Title          string           `json:"title,omitempty"`
+	FirstTS        int64            `json:"first_ts"`
+	LastTS         int64            `json:"last_ts"`
+	OwnUsage       TokenUsage       `json:"own_usage"`
+	SubagentCount  int              `json:"subagent_count"`
+	SubagentUsage  TokenUsage       `json:"subagent_usage"`
+	TotalUsage     TokenUsage       `json:"total_usage"`
+	Subagents      []LinkedSubagent `json:"subagents,omitempty"`
+	CoordJobCount  int              `json:"coord_job_count"`
+	CoordCoreSec   float64          `json:"coord_core_sec,omitempty"`
+	CoordOOMs      int              `json:"coord_ooms,omitempty"`
+	CoordEnergyWh  float64          `json:"coord_energy_wh,omitempty"`
+	CoordPowerCost float64          `json:"coord_power_cost,omitempty"`
+	CoordCurrency  string           `json:"coord_currency,omitempty"`
+	CoordJobs      []LinkedCoordJob `json:"coord_jobs,omitempty"`
+	LinkedPRs      []string         `json:"linked_prs,omitempty"` // e.g. "agent-coord#64"
 }
 
 // LinkedPR aggregates token usage, subagents, agent-coord compute jobs, and
@@ -81,6 +87,9 @@ type LinkedPR struct {
 	CoordJobCount  int        `json:"coord_job_count"`
 	CoordCoreSec   float64    `json:"coord_core_sec,omitempty"`
 	CoordOOMs      int        `json:"coord_ooms,omitempty"`
+	CoordEnergyWh  float64    `json:"coord_energy_wh,omitempty"`
+	CoordPowerCost float64    `json:"coord_power_cost,omitempty"`
+	CoordCurrency  string     `json:"coord_currency,omitempty"`
 	PRCoordCerts   int        `json:"pr_coord_certs,omitempty"`
 	PRCoordRuns    int        `json:"pr_coord_runs,omitempty"`
 	LinkedSessions []string   `json:"linked_sessions,omitempty"`
@@ -238,15 +247,21 @@ func loadLinkedCoordJobs(sinceTS float64, jobsDir string) []LinkedCoordJob {
 	out := make([]LinkedCoordJob, 0, len(records))
 	for _, r := range records {
 		j := LinkedCoordJob{
-			ID:      str(r["id"]),
-			Agent:   str(r["as"]),
-			Label:   str(r["lb"]),
-			Repo:    str(r["repo"]),
-			Cores:   fv(r["c"]),
-			Mem:     int64(fv(r["m"])),
-			RunSec:  fv(r["r"]),
-			EndedAt: int64(fv(r["t"])),
-			Why:     str(r["why"]),
+			ID:           str(r["id"]),
+			Agent:        str(r["as"]),
+			Label:        str(r["lb"]),
+			Repo:         str(r["repo"]),
+			Cores:        fv(r["c"]),
+			Mem:          int64(fv(r["m"])),
+			RunSec:       fv(r["r"]),
+			EndedAt:      int64(fv(r["t"])),
+			Why:          str(r["why"]),
+			EnergyWh:     fv(r["ew"]),
+			PowerCostUSD: fv(r["cost"]),
+			Currency:     str(r["cur"]),
+		}
+		if j.PowerCostUSD > 0 && j.Currency == "" {
+			j.Currency = "$"
 		}
 		if v, ok := num(r["code"]); ok {
 			code := int(v)
@@ -502,6 +517,15 @@ func linkCoordJobsToSessions(sessions []*LinkedSession, jobs []LinkedCoordJob) {
 			if job.Why == "oom" || job.Why == "memory-cap" {
 				best.CoordOOMs++
 			}
+			if job.EnergyWh > 0 {
+				best.CoordEnergyWh += job.EnergyWh
+			}
+			if job.PowerCostUSD > 0 {
+				best.CoordPowerCost += job.PowerCostUSD
+				if best.CoordCurrency == "" && job.Currency != "" {
+					best.CoordCurrency = job.Currency
+				}
+			}
 			best.CoordJobs = append(best.CoordJobs, job)
 		}
 	}
@@ -599,6 +623,15 @@ func linkPRsToSessionsAndJobs(sessions []*LinkedSession, jobs []LinkedCoordJob, 
 			p.CoordJobCount += ls.CoordJobCount
 			p.CoordCoreSec += ls.CoordCoreSec
 			p.CoordOOMs += ls.CoordOOMs
+			if ls.CoordEnergyWh > 0 {
+				p.CoordEnergyWh += ls.CoordEnergyWh
+			}
+			if ls.CoordPowerCost > 0 {
+				p.CoordPowerCost += ls.CoordPowerCost
+				if p.CoordCurrency == "" && ls.CoordCurrency != "" {
+					p.CoordCurrency = ls.CoordCurrency
+				}
+			}
 			p.LinkedSessions = append(p.LinkedSessions, ls.Kind+":"+ls.Session)
 			ls.LinkedPRs = append(ls.LinkedPRs, prKey)
 		}
@@ -642,6 +675,15 @@ func linkPRsToSessionsAndJobs(sessions []*LinkedSession, jobs []LinkedCoordJob, 
 				p.CoordCoreSec += job.Cores * job.RunSec
 				if job.Why == "oom" || job.Why == "memory-cap" {
 					p.CoordOOMs++
+				}
+				if job.EnergyWh > 0 {
+					p.CoordEnergyWh += job.EnergyWh
+				}
+				if job.PowerCostUSD > 0 {
+					p.CoordPowerCost += job.PowerCostUSD
+					if p.CoordCurrency == "" && job.Currency != "" {
+						p.CoordCurrency = job.Currency
+					}
 				}
 			}
 		}

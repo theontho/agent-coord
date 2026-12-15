@@ -951,7 +951,9 @@ func (c *Coordinator) opStatus(_ map[string]any, _ string) reply {
 				m["energy_wh"] = round(tel.EnergyWh, 3)
 			}
 			if tel.HasCost && tel.CostUSD > 0 {
-				m["cost_usd"] = round(tel.CostUSD, 4)
+				rounded := round(tel.CostUSD, 4)
+				m["cost_usd"] = rounded
+				m["power_cost_usd"] = rounded
 				if tel.Currency != "" {
 					m["currency"] = tel.Currency
 				}

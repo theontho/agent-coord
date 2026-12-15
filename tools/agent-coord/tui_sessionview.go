@@ -73,6 +73,10 @@ type TuiSessionSeries struct {
 	HostPowerMaxW    float64
 	HostPowerMetric  string
 	HostEnergyWh     float64
+	HostPricePerKWh  float64
+	HostHasPrice     bool
+	HostCurrency     string
+	HostPowerCost    float64
 }
 
 // TuiSessionTreeItem is one selectable row in the Full-Screen Session View's
@@ -92,6 +96,9 @@ type TuiSessionTreeItem struct {
 	Cores         float64
 	MemBytes      int64
 	CoreSec       float64
+	EnergyWh      float64
+	PowerCostUSD  float64
+	Currency      string
 	State         string // "DONE"/"OOM"/"FAIL" for jobs; "" for subagents
 	Depth         int    // 0 = root child (subagent or direct root job), 1 = job nested under subagent
 	ParentSubID   string // non-empty for Depth == 1 child jobs (or parent attribution in jobs filter)
@@ -157,20 +164,23 @@ type TuiSessionViewLayout struct {
 
 // TuiSessionInspectPoint describes the telemetry values at a scrubbed timeline column.
 type TuiSessionInspectPoint struct {
-	Col          int
-	Timestamp    int64
-	TokensPerMin float64
-	SpendPerHour float64
-	SpendBucket  float64
-	HasCost      bool
-	HostCPU      float64
-	HostCPUIsPct bool
-	HasHostCPU   bool
-	HostMemBytes float64
-	HasHostMem   bool
-	HostPowerW   float64
-	HasHostPower bool
-	ActiveJob    *TuiSessionJobSpan
+	Col                  int
+	Timestamp            int64
+	TokensPerMin         float64
+	SpendPerHour         float64
+	SpendBucket          float64
+	HasCost              bool
+	HostCPU              float64
+	HostCPUIsPct         bool
+	HasHostCPU           bool
+	HostMemBytes         float64
+	HasHostMem           bool
+	HostPowerW           float64
+	HasHostPower         bool
+	HostPowerCostPerHour float64
+	HasHostPowerCost     bool
+	HostCurrency         string
+	ActiveJob            *TuiSessionJobSpan
 }
 
 // NextSessionFilterMode cycles the tree filter: all -> subagents -> jobs -> all.
@@ -355,19 +365,27 @@ func JobSummaryFromLinkedCoordJob(j LinkedCoordJob, recentJobs []TuiJobSummary) 
 	if wall <= 0 && endTS > startTS {
 		wall = float64(endTS - startTS)
 	}
+	cur := j.Currency
+	if j.PowerCostUSD > 0 && cur == "" {
+		cur = "$"
+	}
 	return TuiJobSummary{
-		ID:          j.ID,
-		Host:        shortFleetHost(j.Host),
-		Label:       j.Label,
-		Agent:       j.Agent,
-		Repo:        j.Repo,
-		State:       sessionJobState(j),
-		Active:      false,
-		StartTS:     startTS,
-		EndTS:       endTS,
-		WallSec:     wall,
-		ResCores:    sessionFiniteNonNeg(j.Cores),
-		ResMemBytes: max(int64(0), j.Mem),
+		ID:            j.ID,
+		Host:          shortFleetHost(j.Host),
+		Label:         j.Label,
+		Agent:         j.Agent,
+		Repo:          j.Repo,
+		State:         sessionJobState(j),
+		Active:        false,
+		StartTS:       startTS,
+		EndTS:         endTS,
+		WallSec:       wall,
+		ResCores:      sessionFiniteNonNeg(j.Cores),
+		ResMemBytes:   max(int64(0), j.Mem),
+		EnergyTotalWh: sessionFiniteNonNeg(j.EnergyWh),
+		CostUSD:       sessionFiniteNonNeg(j.PowerCostUSD),
+		PowerCostUSD:  sessionFiniteNonNeg(j.PowerCostUSD),
+		Currency:      cur,
 	}
 }
 
@@ -904,6 +922,9 @@ func buildSessionTimeSeriesInternal(ctx context.Context, tr *UsageTracker, sess 
 	}
 
 	out.HasHostTelemetry = len(out.HostCPUCores) > 0 || len(out.HostMemBytes) > 0 || len(out.HostPowerW) > 0
+	if isRemote && remoteInfo.HasPrice && remoteInfo.PricePerKWh > 0 {
+		ApplyBedsidePricingToSessionSeries(&out, remoteInfo.PricePerKWh, remoteInfo.Currency)
+	}
 	return out, true
 }
 
@@ -948,20 +969,27 @@ func sessionViewMakeJobItem(jb LinkedCoordJob, fallbackEnd int64, depth int, par
 	if dur <= 0 && endTS > startTS {
 		dur = float64(endTS - startTS)
 	}
+	cur := jb.Currency
+	if jb.PowerCostUSD > 0 && cur == "" {
+		cur = "$"
+	}
 	return TuiSessionTreeItem{
-		Kind:        sessionTreeKindJob,
-		ID:          jb.ID,
-		Label:       firstNonEmpty(jb.Label, jb.ID),
-		StartTS:     startTS,
-		EndTS:       endTS,
-		DurSec:      dur,
-		Cores:       sessionFiniteNonNeg(jb.Cores),
-		MemBytes:    max(int64(0), jb.Mem),
-		CoreSec:     sessionFiniteNonNeg(jb.Cores) * dur,
-		State:       sessionJobState(jb),
-		Depth:       depth,
-		ParentSubID: parentSubID,
-		CoordJob:    &jbCopy,
+		Kind:         sessionTreeKindJob,
+		ID:           jb.ID,
+		Label:        firstNonEmpty(jb.Label, jb.ID),
+		StartTS:      startTS,
+		EndTS:        endTS,
+		DurSec:       dur,
+		Cores:        sessionFiniteNonNeg(jb.Cores),
+		MemBytes:     max(int64(0), jb.Mem),
+		CoreSec:      sessionFiniteNonNeg(jb.Cores) * dur,
+		EnergyWh:     sessionFiniteNonNeg(jb.EnergyWh),
+		PowerCostUSD: sessionFiniteNonNeg(jb.PowerCostUSD),
+		Currency:     cur,
+		State:        sessionJobState(jb),
+		Depth:        depth,
+		ParentSubID:  parentSubID,
+		CoordJob:     &jbCopy,
 	}
 }
 
@@ -1275,6 +1303,11 @@ func sessionInspectAtColBase(series *TuiSessionSeries, col, plotWidth int) TuiSe
 	if v, ok := sampleHostAtTS(series.HostPowerW, series.HostStartTS, series.HostStepSec, pt.Timestamp, col, plotWidth); ok {
 		pt.HostPowerW = v
 		pt.HasHostPower = true
+		if series.HostHasPrice && series.HostPricePerKWh > 0 && v > 0 {
+			pt.HostPowerCostPerHour = sessionFiniteNonNeg((v / 1000.0) * series.HostPricePerKWh)
+			pt.HasHostPowerCost = pt.HostPowerCostPerHour > 0
+			pt.HostCurrency = firstNonEmpty(series.HostCurrency, "$")
+		}
 	}
 	return pt
 }
@@ -1344,12 +1377,18 @@ func RedactLinkedSession(sess LinkedSession, r *tuiPrivacyRedactor) LinkedSessio
 			if jb.Label != "" {
 				jb.Label = r.alias("job", jb.Label)
 			}
-			if r.level >= 2 && jb.ID != "" {
-				jb.ID = strings.ToUpper(r.alias("j", jb.ID))
+			if r.level >= 2 {
+				if jb.ID != "" {
+					jb.ID = strings.ToUpper(r.alias("j", jb.ID))
+				}
+				jb.PowerCostUSD = 0
 			}
 			jobs[i] = jb
 		}
 		out.CoordJobs = jobs
+	}
+	if r.level >= 2 {
+		out.CoordPowerCost = 0
 	}
 	return out
 }
@@ -1395,54 +1434,60 @@ func redactSessionSeries(series *TuiSessionSeries, r *tuiPrivacyRedactor) *TuiSe
 }
 
 type sessionDataKey struct {
-	session      string
-	kind         string
-	host         string
-	repo         string
-	branch       string
-	model        string
-	title        string
-	firstTS      int64
-	lastTS       int64
-	ownTotal     int64
-	subTotal     int64
-	totTotal     int64
-	ownCost      float64
-	hasOwnCost   bool
-	subCost      float64
-	hasSubCost   bool
-	totCost      float64
-	hasTotCost   bool
-	coordCoreSec float64
-	subCount     int
-	jobCount     int
-	ooms         int
-	prCount      int
-	firstSubID   string
-	lastSubID    string
-	firstJobID   string
-	lastJobID    string
+	session        string
+	kind           string
+	host           string
+	repo           string
+	branch         string
+	model          string
+	title          string
+	firstTS        int64
+	lastTS         int64
+	ownTotal       int64
+	subTotal       int64
+	totTotal       int64
+	ownCost        float64
+	hasOwnCost     bool
+	subCost        float64
+	hasSubCost     bool
+	totCost        float64
+	hasTotCost     bool
+	coordCoreSec   float64
+	coordEnergyWh  float64
+	coordPowerCost float64
+	coordCurrency  string
+	subCount       int
+	jobCount       int
+	ooms           int
+	prCount        int
+	firstSubID     string
+	lastSubID      string
+	firstJobID     string
+	lastJobID      string
 }
 
 func makeSessionDataKey(sess LinkedSession) sessionDataKey {
 	k := sessionDataKey{
-		session:      sess.Session,
-		kind:         sess.Kind,
-		host:         sess.Host,
-		repo:         sess.Repo,
-		branch:       sess.Branch,
-		model:        sess.Model,
-		title:        sess.Title,
-		firstTS:      sess.FirstTS,
-		lastTS:       sess.LastTS,
-		ownTotal:     sess.OwnUsage.Total(),
-		subTotal:     sess.SubagentUsage.Total(),
-		totTotal:     sess.TotalUsage.Total(),
-		coordCoreSec: sess.CoordCoreSec,
-		subCount:     len(sess.Subagents),
-		jobCount:     len(sess.CoordJobs),
-		ooms:         sess.CoordOOMs,
-		prCount:      len(sess.LinkedPRs),
+		session:        sess.Session,
+		kind:           sess.Kind,
+		host:           sess.Host,
+		repo:           sess.Repo,
+		branch:         sess.Branch,
+		model:          sess.Model,
+		title:          sess.Title,
+		firstTS:        sess.FirstTS,
+		lastTS:         sess.LastTS,
+		ownTotal:       sess.OwnUsage.Total(),
+		subTotal:       sess.SubagentUsage.Total(),
+		totTotal:       sess.TotalUsage.Total(),
+		coordCoreSec:   sess.CoordCoreSec,
+		coordEnergyWh:  sess.CoordEnergyWh,
+		coordPowerCost: sess.CoordPowerCost,
+		coordCurrency:  sess.CoordCurrency,
+		subCount:       len(sess.Subagents),
+		jobCount:       len(sess.CoordJobs),
+		ooms:           sess.CoordOOMs,
+		prCount:        len(sess.LinkedPRs),
 	}
 	if sess.OwnUsage.Cost != nil {
 		k.hasOwnCost = true
@@ -1468,20 +1513,24 @@ func makeSessionDataKey(sess LinkedSession) sessionDataKey {
 }
 
 type sessionSeriesKey struct {
-	ptr        *TuiSessionSeries
-	loaded     bool
-	hasHost    bool
-	hasCost    bool
-	hostErr    string
-	startTS    int64
-	endTS      int64
-	tokLen     int
-	spendLen   int
-	cpuLen     int
-	memLen     int
-	pwrLen     int
-	spanLen    int
-	hostEnergy float64
+	ptr             *TuiSessionSeries
+	loaded          bool
+	hasHost         bool
+	hasCost         bool
+	hostErr         string
+	startTS         int64
+	endTS           int64
+	tokLen          int
+	spendLen        int
+	cpuLen          int
+	memLen          int
+	pwrLen          int
+	spanLen         int
+	hostEnergy      float64
+	hostHasPrice    bool
+	hostPricePerKWh float64
+	hostCurrency    string
+	hostPowerCost   float64
 }
 
 func makeSessionSeriesKey(series *TuiSessionSeries) sessionSeriesKey {
@@ -1489,20 +1538,24 @@ func makeSessionSeriesKey(series *TuiSessionSeries) sessionSeriesKey {
 		return sessionSeriesKey{}
 	}
 	return sessionSeriesKey{
-		ptr:        series,
-		loaded:     series.Loaded,
-		hasHost:    series.HasHostTelemetry,
-		hasCost:    series.HasCost,
-		hostErr:    series.HostErr,
-		startTS:    series.StartTS,
-		endTS:      series.EndTS,
-		tokLen:     len(series.TokensPerMin),
-		spendLen:   len(series.SpendPerHour),
-		cpuLen:     len(series.HostCPUCores),
-		memLen:     len(series.HostMemBytes),
-		pwrLen:     len(series.HostPowerW),
-		spanLen:    len(series.JobSpans),
-		hostEnergy: series.HostEnergyWh,
+		ptr:             series,
+		loaded:          series.Loaded,
+		hasHost:         series.HasHostTelemetry,
+		hasCost:         series.HasCost,
+		hostErr:         series.HostErr,
+		startTS:         series.StartTS,
+		endTS:           series.EndTS,
+		tokLen:          len(series.TokensPerMin),
+		spendLen:        len(series.SpendPerHour),
+		cpuLen:          len(series.HostCPUCores),
+		memLen:          len(series.HostMemBytes),
+		pwrLen:          len(series.HostPowerW),
+		spanLen:         len(series.JobSpans),
+		hostEnergy:      series.HostEnergyWh,
+		hostHasPrice:    series.HostHasPrice,
+		hostPricePerKWh: series.HostPricePerKWh,
+		hostCurrency:    series.HostCurrency,
+		hostPowerCost:   series.HostPowerCost,
 	}
 }
 
@@ -2049,10 +2102,10 @@ func (c *tuiSessionViewCache) rebuildTelemetryCache(sess LinkedSession, series *
 		primaryVals = series.SpendPerHour
 		primaryTop = tuiNiceTop(math.Max(series.PeakSpendPerHour, 0.01))
 		if !series.HasCost {
-			primaryTitle = "spend rate (unpriced)"
+			primaryTitle = "token spend (unpriced)"
 			primaryRight = "c:tokens"
 		} else {
-			primaryTitle = "spend rate ($/h)"
+			primaryTitle = "token spend ($/h)"
 			pkStr := sessionViewFmtRateCost(series.PeakSpendPerHour, st.Privacy)
 			topStr := sessionViewFmtAxisCost(primaryTop, st.Privacy)
 			if compact {
@@ -2069,9 +2122,9 @@ func (c *tuiSessionViewCache) rebuildTelemetryCache(sess LinkedSession, series *
 		pkStr := sessionViewFmtTokenRate(series.PeakTokensPerMin)
 		topStr := sessionViewFmtTokenAxis(primaryTop)
 		if compact {
-			primaryRight = fmt.Sprintf("pk %s · c:spend", pkStr)
+			primaryRight = fmt.Sprintf("pk %s · c:tok$", pkStr)
 		} else {
-			primaryRight = fmt.Sprintf("peak %s · c:spend · [/] scrub · top %s", pkStr, topStr)
+			primaryRight = fmt.Sprintf("peak %s · c:tok$ · [/] scrub · top %s", pkStr, topStr)
 		}
 	}
 
@@ -2081,7 +2134,7 @@ func (c *tuiSessionViewCache) rebuildTelemetryCache(sess LinkedSession, series *
 	}
 	rowCount++ // rule
 	if st.Metric == "spend" && !series.HasCost {
-		msg := pal.dim + "No cost data for this session (unpriced model) — press c for tokens/min" + pal.reset
+		msg := pal.dim + "No token cost data for this session (unpriced model) — press c for tokens/min" + pal.reset
 		if compact {
 			msg = pal.dim + "Unpriced session (c:tokens)" + pal.reset
 		}
@@ -2173,7 +2226,11 @@ func (c *tuiSessionViewCache) rebuildTelemetryCache(sess LinkedSession, series *
 			topW := tuiNiceTop(math.Max(series.HostPowerMaxW, 1))
 			rNote := fmt.Sprintf("max %.1fW · top %sW", series.HostPowerMaxW, jobViewFmtAxisNum(topW))
 			if series.HostEnergyWh > 0 {
-				rNote = fmt.Sprintf("max %.1fW · %.1fWh · top %sW", series.HostPowerMaxW, series.HostEnergyWh, jobViewFmtAxisNum(topW))
+				if pwrCost, pwrCur, ok := sessionSeriesHostPowerCost(series); ok {
+					rNote = fmt.Sprintf("max %.1fW · %.1fWh · pwr %s · top %sW", series.HostPowerMaxW, series.HostEnergyWh, sessionViewFmtPowerCost(pwrCost, pwrCur, st.Privacy), jobViewFmtAxisNum(topW))
+				} else {
+					rNote = fmt.Sprintf("max %.1fW · %.1fWh · top %sW", series.HostPowerMaxW, series.HostEnergyWh, jobViewFmtAxisNum(topW))
+				}
 			}
 			specs = append(specs, hSpec{
 				title: "host power W (bedside)",
@@ -2387,6 +2444,46 @@ func RenderFullScreenSessionView(sess LinkedSession, series *TuiSessionSeries, h
 	return padHeight(lines)
 }
 
+// ApplyBedsidePricingToSessionSeries populates host electricity pricing on a
+// TuiSessionSeries from bedside price_per_kwh + currency metadata. When price
+// is <= 0 or unconfigured, HostHasPrice remains false (never fabricating $0.00).
+func ApplyBedsidePricingToSessionSeries(series *TuiSessionSeries, pricePerKWh float64, currency string) {
+	if series == nil || math.IsNaN(pricePerKWh) || math.IsInf(pricePerKWh, 0) || pricePerKWh <= 0 {
+		return
+	}
+	series.HostPricePerKWh = pricePerKWh
+	series.HostHasPrice = true
+	series.HostCurrency = firstNonEmpty(strings.TrimSpace(currency), "$")
+	if series.HostEnergyWh > 0 {
+		series.HostPowerCost = sessionFiniteNonNeg((series.HostEnergyWh / 1000.0) * pricePerKWh)
+	}
+}
+
+func sessionSeriesHostPowerCost(series *TuiSessionSeries) (cost float64, currency string, ok bool) {
+	if series == nil || !series.HasHostTelemetry || series.HostEnergyWh <= 0 {
+		return 0, "", false
+	}
+	cur := firstNonEmpty(strings.TrimSpace(series.HostCurrency), "$")
+	if series.HostPowerCost > 0 {
+		return series.HostPowerCost, cur, true
+	}
+	if series.HostHasPrice && series.HostPricePerKWh > 0 {
+		c := sessionFiniteNonNeg((series.HostEnergyWh / 1000.0) * series.HostPricePerKWh)
+		if c > 0 {
+			return c, cur, true
+		}
+	}
+	return 0, "", false
+}
+
+func sessionViewFmtPowerCost(cost float64, currency string, privacy int) string {
+	cur := firstNonEmpty(strings.TrimSpace(currency), "$")
+	if privacy >= 2 {
+		return cur + "***"
+	}
+	return formatEnergyCost(cost, cur)
+}
+
 func sessionViewRenderHeader(sess LinkedSession, series *TuiSessionSeries, host string, width int, privacy int, pal tuiPalette) []string {
 	compact := width < 76
 	hostName := strings.TrimSpace(firstNonEmpty(sess.Host, host))
@@ -2401,11 +2498,20 @@ func sessionViewRenderHeader(sess LinkedSession, series *TuiSessionSeries, host 
 	costStr := sessionViewFmtCost(sess.TotalUsage.Cost, privacy)
 	totTokStr := humanTokens(sess.TotalUsage.Total())
 
+	hostPowerSeg := ""
+	if series != nil && series.HasHostTelemetry && series.HostEnergyWh > 0 {
+		if pwrCost, pwrCur, ok := sessionSeriesHostPowerCost(series); ok {
+			hostPowerSeg = fmt.Sprintf("pwr %s (%.1fWh)", sessionViewFmtPowerCost(pwrCost, pwrCur, privacy), series.HostEnergyWh)
+		} else {
+			hostPowerSeg = fmt.Sprintf("host %.1fWh", series.HostEnergyWh)
+		}
+	}
+
 	if compact {
 		// Compact 2-line mobile header.
-		rightPlain := costStr
-		if rightPlain == "-" {
-			rightPlain = totTokStr
+		rightPlain := totTokStr
+		if costStr != "-" {
+			rightPlain = "tok " + costStr
 		}
 		rightStyled := pal.accent + rightPlain + pal.reset
 		rightW := utf8.RuneCountInString(rightPlain)
@@ -2425,6 +2531,9 @@ func sessionViewRenderHeader(sess LinkedSession, series *TuiSessionSeries, host 
 		}
 		meta = append(meta, shortID)
 		meta = append(meta, totTokStr)
+		if hostPowerSeg != "" {
+			meta = append(meta, hostPowerSeg)
+		}
 		if sess.SubagentCount > 0 {
 			meta = append(meta, fmt.Sprintf("%ds", sess.SubagentCount))
 		}
@@ -2440,7 +2549,19 @@ func sessionViewRenderHeader(sess LinkedSession, series *TuiSessionSeries, host 
 	var rParts []string
 	rParts = append(rParts, totTokStr+" tok")
 	if costStr != "-" {
-		rParts = append(rParts, costStr)
+		rParts = append(rParts, "tok "+costStr)
+	}
+	hostPowerOnLine1 := false
+	prefixPlain := hostName + " · sessions · " + kind + " · "
+	prefixW := utf8.RuneCountInString(prefixPlain)
+	if hostPowerSeg != "" {
+		candParts := append(append([]string{}, rParts...), hostPowerSeg,
+			fmt.Sprintf("%d subs", sess.SubagentCount), fmt.Sprintf("%d jobs", sess.CoordJobCount))
+		candW := utf8.RuneCountInString(strings.Join(candParts, " · "))
+		if candW+prefixW+10 < width {
+			rParts = append(rParts, hostPowerSeg)
+			hostPowerOnLine1 = true
+		}
 	}
 	rParts = append(rParts, fmt.Sprintf("%d subs", sess.SubagentCount))
 	rParts = append(rParts, fmt.Sprintf("%d jobs", sess.CoordJobCount))
@@ -2454,8 +2575,6 @@ func sessionViewRenderHeader(sess LinkedSession, series *TuiSessionSeries, host 
 	}
 
 	var line1 string
-	prefixPlain := hostName + " · sessions · " + kind + " · "
-	prefixW := utf8.RuneCountInString(prefixPlain)
 	if rightW+8 < width && width-rightW-2-prefixW >= 8 {
 		availRepo := width - rightW - 2 - prefixW
 		clipRepo := truncateRunes(repoWithBranch, availRepo)
@@ -2495,11 +2614,21 @@ func sessionViewRenderHeader(sess LinkedSession, series *TuiSessionSeries, host 
 	}
 	line2 := pal.dim + strings.Join(meta2, " · ") + pal.reset
 
-	// Line 3: own vs subagents, cache-hit %, coord core-h, OOMs, host energy.
+	// Line 3: own vs subagents (token cost), cache-hit %, coord core-h, OOMs, host/jobs power.
 	var meta3 []string
-	meta3 = append(meta3, fmt.Sprintf("own %s (%s)", humanTokens(sess.OwnUsage.Total()), sessionViewFmtCost(sess.OwnUsage.Cost, privacy)))
+	ownCostStr := sessionViewFmtCost(sess.OwnUsage.Cost, privacy)
+	if ownCostStr != "-" {
+		meta3 = append(meta3, fmt.Sprintf("own %s (tok %s)", humanTokens(sess.OwnUsage.Total()), ownCostStr))
+	} else {
+		meta3 = append(meta3, fmt.Sprintf("own %s (-)", humanTokens(sess.OwnUsage.Total())))
+	}
 	if sess.SubagentCount > 0 || sess.SubagentUsage.Total() > 0 {
-		meta3 = append(meta3, fmt.Sprintf("subagents %s (%s)", humanTokens(sess.SubagentUsage.Total()), sessionViewFmtCost(sess.SubagentUsage.Cost, privacy)))
+		subCostStr := sessionViewFmtCost(sess.SubagentUsage.Cost, privacy)
+		if subCostStr != "-" {
+			meta3 = append(meta3, fmt.Sprintf("subagents %s (tok %s)", humanTokens(sess.SubagentUsage.Total()), subCostStr))
+		} else {
+			meta3 = append(meta3, fmt.Sprintf("subagents %s (-)", humanTokens(sess.SubagentUsage.Total())))
+		}
 	}
 	cacheDenom := sess.TotalUsage.Input + sess.TotalUsage.CacheRead + sess.TotalUsage.CacheWrite
 	if cacheDenom > 0 {
@@ -2512,8 +2641,16 @@ func sessionViewRenderHeader(sess LinkedSession, series *TuiSessionSeries, host 
 	if sess.CoordOOMs > 0 {
 		meta3 = append(meta3, fmt.Sprintf("%d OOM", sess.CoordOOMs))
 	}
-	if series != nil && series.HasHostTelemetry && series.HostEnergyWh > 0 {
-		meta3 = append(meta3, fmt.Sprintf("host %.1fWh", series.HostEnergyWh))
+	if hostPowerSeg != "" && !hostPowerOnLine1 {
+		meta3 = append(meta3, hostPowerSeg)
+	} else if hostPowerSeg == "" && (sess.CoordPowerCost > 0 || sess.CoordEnergyWh > 0) {
+		if sess.CoordPowerCost > 0 && sess.CoordEnergyWh > 0 {
+			meta3 = append(meta3, fmt.Sprintf("jobs pwr %s (%.2fWh)", sessionViewFmtPowerCost(sess.CoordPowerCost, sess.CoordCurrency, privacy), sess.CoordEnergyWh))
+		} else if sess.CoordPowerCost > 0 {
+			meta3 = append(meta3, fmt.Sprintf("jobs pwr %s", sessionViewFmtPowerCost(sess.CoordPowerCost, sess.CoordCurrency, privacy)))
+		} else {
+			meta3 = append(meta3, fmt.Sprintf("jobs %.2fWh", sess.CoordEnergyWh))
+		}
 	}
 	line3 := pal.dim + strings.Join(meta3, " · ") + pal.reset
 
@@ -2713,9 +2850,9 @@ func sessionViewFormatInspectLine(pt TuiSessionInspectPoint, pinned bool, privac
 	if pt.HasCost {
 		var costVal string
 		if pt.SpendBucket > 0 {
-			costVal = sessionViewFmtBucketCost(pt.SpendBucket, privacy)
+			costVal = "tok " + sessionViewFmtBucketCost(pt.SpendBucket, privacy)
 		} else {
-			costVal = sessionViewFmtRateCost(pt.SpendPerHour, privacy)
+			costVal = "tok " + sessionViewFmtRateCost(pt.SpendPerHour, privacy)
 		}
 		if pal.color {
 			segs = append(segs, pal.yellow+costVal+pal.reset)
@@ -2747,7 +2884,10 @@ func sessionViewFormatInspectLine(pt TuiSessionInspectPoint, pinned bool, privac
 		}
 	}
 	if !compact && pt.HasHostPower && pt.HostPowerW > 0 {
-		pStr := fmt.Sprintf("%.1fW", pt.HostPowerW)
+		pStr := fmt.Sprintf("pwr %.1fW", pt.HostPowerW)
+		if pt.HasHostPowerCost && pt.HostPowerCostPerHour > 0 {
+			pStr = fmt.Sprintf("pwr %.1fW (%s/h)", pt.HostPowerW, sessionViewFmtPowerCost(pt.HostPowerCostPerHour, pt.HostCurrency, privacy))
+		}
 		segs = append(segs, pStr)
 	}
 	if pt.ActiveJob != nil {
@@ -2944,14 +3084,14 @@ func sessionViewTreeHeader(innerW int, pal tuiPalette) string {
 	labelW := rem
 	specW := 0
 	if rem >= 34 {
-		specW = min(22, rem*2/5)
+		specW = min(28, rem*2/5)
 		labelW = rem - specW - 1
 	}
 	var hdr string
 	if specW > 0 {
-		hdr = fmt.Sprintf(" %-15s %-*s %-*s %8s %8s %7s", "NODE", labelW, "LABEL / MODEL", specW, "SPEC / INFO", "TOKENS", "COST", "DUR")
+		hdr = fmt.Sprintf(" %-15s %-*s %-*s %8s %8s %7s", "NODE", labelW, "LABEL / MODEL", specW, "SPEC / INFO", "TOKENS", "TOK_COST", "DUR")
 	} else {
-		hdr = fmt.Sprintf(" %-15s %-*s %8s %8s %7s", "NODE", labelW, "LABEL / MODEL", "TOKENS", "COST", "DUR")
+		hdr = fmt.Sprintf(" %-15s %-*s %8s %8s %7s", "NODE", labelW, "LABEL / MODEL", "TOKENS", "TOK_COST", "DUR")
 	}
 	if showStatus {
 		hdr += "  STATUS"
@@ -3075,7 +3215,7 @@ func sessionViewFormatTreeRow(it TuiSessionTreeItem, sel bool, expanded bool, ma
 	labelW := rem
 	specW := 0
 	if rem >= 34 {
-		specW = min(22, rem*2/5)
+		specW = min(28, rem*2/5)
 		labelW = rem - specW - 1
 	}
 
@@ -3157,7 +3297,20 @@ func sessionViewFormatTreeRow(it TuiSessionTreeItem, sel bool, expanded bool, ma
 		}
 
 		spec := fmt.Sprintf("%.1fc %s", it.Cores, jobViewFmtBytes(it.MemBytes))
-		if it.Depth == 0 && it.ParentSubID != "" {
+		pwrTag := ""
+		if it.PowerCostUSD > 0 && it.EnergyWh > 0 {
+			pwrTag = fmt.Sprintf("pwr %s (%.2fWh)", sessionViewFmtPowerCost(it.PowerCostUSD, it.Currency, privacy), it.EnergyWh)
+			if specW > 0 && utf8.RuneCountInString(spec)+3+utf8.RuneCountInString(pwrTag) > specW {
+				pwrTag = fmt.Sprintf("pwr %s", sessionViewFmtPowerCost(it.PowerCostUSD, it.Currency, privacy))
+			}
+		} else if it.PowerCostUSD > 0 {
+			pwrTag = fmt.Sprintf("pwr %s", sessionViewFmtPowerCost(it.PowerCostUSD, it.Currency, privacy))
+		} else if it.EnergyWh > 0 {
+			pwrTag = fmt.Sprintf("%.2fWh", it.EnergyWh)
+		}
+		if pwrTag != "" {
+			spec = spec + " · " + pwrTag
+		} else if it.Depth == 0 && it.ParentSubID != "" {
 			spec = spec + " · " + truncateRunes(it.ParentSubID, 8)
 		}
 		if specW > 0 {
@@ -3177,7 +3330,9 @@ func sessionViewFormatTreeRow(it TuiSessionTreeItem, sel bool, expanded bool, ma
 			if pal.color {
 				badge = stClr + badge + pal.reset
 			}
-			if statusW >= 24 {
+			if specW == 0 && pwrTag != "" {
+				line += "  " + badge + " " + pal.dim + pwrTag + pal.reset
+			} else if statusW >= 24 {
 				line += "  " + badge + " " + pal.dim + "Enter→Job" + pal.reset
 			} else {
 				line += "  " + badge
@@ -3230,7 +3385,7 @@ func sessionViewFormatSubagentCard(sess LinkedSession, sub LinkedSubagent, child
 		l2 := fmt.Sprintf("%sIn:%s Out:%s CR:%s CW:%s",
 			bar, humanTokens(sub.Usage.Input), humanTokens(sub.Usage.Output),
 			humanTokens(sub.Usage.CacheRead), humanTokens(sub.Usage.CacheWrite))
-		l3 := fmt.Sprintf("%s%dt · %.1f%% hit · %s (%.1f%%)",
+		l3 := fmt.Sprintf("%s%dt · %.1f%% hit · tok %s (%.1f%%)",
 			bar, sub.Usage.Turns, cacheHit, costStr, sharePct)
 		out := []string{l1, l2, l3}
 		if len(childJobs) > 0 {
@@ -3259,7 +3414,7 @@ func sessionViewFormatSubagentCard(sess LinkedSession, sub LinkedSubagent, child
 		bar, pal.bold, pal.reset, humanTokens(tot), sharePct,
 		humanTokens(sub.Usage.Input), humanTokens(sub.Usage.Output),
 		humanTokens(sub.Usage.CacheRead), humanTokens(sub.Usage.CacheWrite), reasPart)
-	l3 := fmt.Sprintf("%s%sTurns:%s %d  %sCacheHit:%s %.1f%%  %sCost:%s %s (%s)  %s[Enter:collapse]%s",
+	l3 := fmt.Sprintf("%s%sTurns:%s %d  %sCacheHit:%s %.1f%%  %sToken cost:%s %s (%s)  %s[Enter:collapse]%s",
 		bar, pal.bold, pal.reset, sub.Usage.Turns,
 		pal.bold, pal.reset, cacheHit,
 		pal.bold, pal.reset, costStr, perM,
@@ -3677,7 +3832,7 @@ func (m *tuiModel) handleSessionViewKey(ev tuiKeyEvent) (requery bool, refresh b
 				m.notice = "session graph: tokens/min"
 			} else {
 				m.sessionViewState.Metric = "spend"
-				m.notice = "session graph: spend ($/h)"
+				m.notice = "session graph: token spend ($/h)"
 			}
 		case 'g':
 			if m.sessionViewSeries != nil && m.sessionViewSeries.Loaded && !m.sessionViewSeries.HasHostTelemetry {

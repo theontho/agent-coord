@@ -42,6 +42,7 @@ type TuiJobSummary struct {
 	EnergyTotalWh float64 `json:"energy_total_wh,omitempty"`
 	WattsAvg      float64 `json:"watts_avg,omitempty"`
 	CostUSD       float64 `json:"cost_usd,omitempty"`
+	PowerCostUSD  float64 `json:"power_cost_usd,omitempty"`
 	Currency      string  `json:"currency,omitempty"`
 	GPUSMAvg      float64 `json:"gpu_sm_avg,omitempty"`
 	VRAMPeakBytes int64   `json:"vram_peak_bytes,omitempty"`
@@ -127,7 +128,118 @@ var (
 // store over the last sinceSec seconds, optionally enriches them read-only
 // with bedside's monthly jobs/*.jsonl files (silently ignoring missing dirs),
 // sorts newest-first by EndTS, and caps the result at limit (if limit > 0).
+// TuiPowerTotals holds untruncated window-wide job electricity totals computed
+// before capping recentJobs for display (50 local / 100 fleet).
+type TuiPowerTotals struct {
+	TotalWh         float64            `json:"total_wh,omitempty"`
+	ByCurrency      map[string]float64 `json:"by_currency,omitempty"`
+	LocalUnpricedWh float64            `json:"local_unpriced_wh,omitempty"`
+	SeenJobKeys     map[string]bool    `json:"-"` // normalized host\x00id for lease dedup
+}
+
+func normalizeJobHostKey(host, localHost string) string {
+	h := strings.TrimSpace(host)
+	if h == "" || isLocalFleetTarget(h) {
+		return "__local__"
+	}
+	if localHost != "" && strings.EqualFold(shortFleetHost(h), shortFleetHost(localHost)) {
+		return "__local__"
+	}
+	return strings.ToLower(shortFleetHost(h))
+}
+
+func normalizeJobSeenKey(host, id, localHost string) string {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return ""
+	}
+	return normalizeJobHostKey(host, localHost) + "\x00" + id
+}
+
+func summarizeJobsPowerTotals(jobs []TuiJobSummary, localHost string) TuiPowerTotals {
+	var tot TuiPowerTotals
+	for _, j := range jobs {
+		if k := normalizeJobSeenKey(j.Host, j.ID, localHost); k != "" {
+			if tot.SeenJobKeys == nil {
+				tot.SeenJobKeys = map[string]bool{}
+			}
+			tot.SeenJobKeys[k] = true
+		}
+		if j.EnergyTotalWh > 0 {
+			tot.TotalWh += j.EnergyTotalWh
+		}
+		if pc := jobViewPowerCost(j); pc > 0 {
+			cur := firstNonEmpty(strings.TrimSpace(j.Currency), "$")
+			if tot.ByCurrency == nil {
+				tot.ByCurrency = map[string]float64{}
+			}
+			tot.ByCurrency[cur] += pc
+		} else if j.EnergyTotalWh > 0 && normalizeJobHostKey(j.Host, localHost) == "__local__" {
+			tot.LocalUnpricedWh += j.EnergyTotalWh
+		}
+	}
+	return tot
+}
+
+func cloneTuiPowerTotals(src *TuiPowerTotals) *TuiPowerTotals {
+	if src == nil {
+		return nil
+	}
+	cp := TuiPowerTotals{
+		TotalWh:         src.TotalWh,
+		LocalUnpricedWh: src.LocalUnpricedWh,
+	}
+	if len(src.ByCurrency) > 0 {
+		cp.ByCurrency = make(map[string]float64, len(src.ByCurrency))
+		for k, v := range src.ByCurrency {
+			cp.ByCurrency[k] = v
+		}
+	}
+	if len(src.SeenJobKeys) > 0 {
+		cp.SeenJobKeys = make(map[string]bool, len(src.SeenJobKeys))
+		for k, v := range src.SeenJobKeys {
+			cp.SeenJobKeys[k] = v
+		}
+	}
+	return &cp
+}
+
+func mergeTuiPowerTotals(dst *TuiPowerTotals, src TuiPowerTotals, includeLocalUnpriced bool) {
+	if dst == nil {
+		return
+	}
+	dst.TotalWh += src.TotalWh
+	if includeLocalUnpriced {
+		dst.LocalUnpricedWh += src.LocalUnpricedWh
+	}
+	if len(src.ByCurrency) > 0 {
+		if dst.ByCurrency == nil {
+			dst.ByCurrency = map[string]float64{}
+		}
+		for k, v := range src.ByCurrency {
+			if v > 0 {
+				dst.ByCurrency[k] += v
+			}
+		}
+	}
+	if len(src.SeenJobKeys) > 0 {
+		if dst.SeenJobKeys == nil {
+			dst.SeenJobKeys = map[string]bool{}
+		}
+		for k, v := range src.SeenJobKeys {
+			if v {
+				dst.SeenJobKeys[k] = true
+			}
+		}
+	}
+}
+
 func LoadRecentJobsForTUI(sinceSec float64, limit int, bedsideDir string, now int64) []TuiJobSummary {
+	jobs, _ := LoadRecentJobsForTUIWithTotals(sinceSec, limit, bedsideDir, now)
+	return jobs
+}
+
+func LoadRecentJobsForTUIWithTotals(sinceSec float64, limit int, bedsideDir string, now int64) ([]TuiJobSummary, TuiPowerTotals) {
 	if now <= 0 {
 		now = int64(nowFn())
 	}
@@ -172,6 +284,9 @@ func LoadRecentJobsForTUI(sinceSec float64, limit int, bedsideDir string, now in
 		out = append(out, summary)
 	}
 
+	// Compute full-window power totals BEFORE truncating recentJobs for display.
+	totals := summarizeJobsPowerTotals(out, localHost)
+
 	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].EndTS != out[j].EndTS {
 			return out[i].EndTS > out[j].EndTS
@@ -185,7 +300,7 @@ func LoadRecentJobsForTUI(sinceSec float64, limit int, bedsideDir string, now in
 	if limit > 0 && len(out) > limit {
 		out = out[:limit]
 	}
-	return out
+	return out, totals
 }
 
 func jobViewSummaryFromRecord(r map[string]any, b *BedsideJobRecord) TuiJobSummary {
@@ -334,6 +449,9 @@ func jobViewSummaryFromRecord(r map[string]any, b *BedsideJobRecord) TuiJobSumma
 	}
 	if s.CostUSD > 0 && s.Currency == "" {
 		s.Currency = "$"
+	}
+	if s.CostUSD > 0 {
+		s.PowerCostUSD = s.CostUSD
 	}
 	if s.CoresMax > 0 && s.CoresP95 > s.CoresMax {
 		s.CoresP95 = s.CoresMax
@@ -495,10 +613,14 @@ func JobSummaryFromActiveLease(lease map[string]any, now int64) TuiJobSummary {
 		EnergyTotalWh: numOr(lease, "energy_wh", 0),
 		WattsAvg:      jobViewFirstPositive(numOr(lease, "watts_avg", 0), numOr(lease, "watts", 0)),
 		CostUSD:       numOr(lease, "cost_usd", 0),
+		PowerCostUSD:  jobViewFirstPositive(numOr(lease, "power_cost_usd", 0), numOr(lease, "cost_usd", 0)),
 		Currency:      str(lease["currency"]),
 		GPUSMAvg:      gpuAvg,
 		VRAMPeakBytes: vramBytes,
 		HasGPU:        gpuAvg > 0 || gpuPeak > 0 || vramBytes > 0,
+	}
+	if s.CostUSD <= 0 && s.PowerCostUSD > 0 {
+		s.CostUSD = s.PowerCostUSD
 	}
 	if s.CostUSD > 0 && s.Currency == "" {
 		s.Currency = "$"
@@ -967,6 +1089,7 @@ type jobDataKey struct {
 	memPeak       int64
 	energyTotalWh float64
 	costUSD       float64
+	powerCostUSD  float64
 	currency      string
 	hasPSI        bool
 	hasGPU        bool
@@ -992,6 +1115,7 @@ func makeJobDataKey(job TuiJobSummary) jobDataKey {
 		memPeak:       job.MemPeakBytes,
 		energyTotalWh: job.EnergyTotalWh,
 		costUSD:       job.CostUSD,
+		powerCostUSD:  job.PowerCostUSD,
 		currency:      job.Currency,
 		hasPSI:        job.HasPSI,
 		hasGPU:        job.HasGPU,
@@ -2055,7 +2179,7 @@ func jobViewAssocHeader(innerW int, pal tuiPalette) string {
 	rem := max(20, innerW-30-actW)
 	nodeW := min(32, max(16, rem*45/100))
 	modelW := max(8, rem-nodeW-1)
-	hdr := fmt.Sprintf(" %-*s %-*s %-9s %8s %8s", nodeW, "SESSION / SUBAGENT", modelW, "REPO / MODEL", "MATCH", "TOKENS", "COST")
+	hdr := fmt.Sprintf(" %-*s %-*s %-9s %8s %8s", nodeW, "SESSION / SUBAGENT", modelW, "REPO / MODEL", "MATCH", "TOKENS", "TOK_COST")
 	if showAction {
 		hdr += "  ACTION"
 	}
@@ -2451,7 +2575,8 @@ func jobViewRenderFallbackPanel(job TuiJobSummary, errMsg string, displayHost st
 	}
 
 	// Energy / power summary if measured.
-	if job.EnergyTotalWh > 0 || job.WattsAvg > 0 {
+	pwrCost := jobViewPowerCost(job)
+	if job.EnergyTotalWh > 0 || job.WattsAvg > 0 || pwrCost > 0 {
 		amber := jobViewAmberColor(pal)
 		var eParts []string
 		if job.WattsAvg > 0 {
@@ -2460,8 +2585,8 @@ func jobViewRenderFallbackPanel(job TuiJobSummary, errMsg string, displayHost st
 		if job.EnergyTotalWh > 0 {
 			eParts = append(eParts, fmt.Sprintf("total %.2fWh", job.EnergyTotalWh))
 		}
-		if job.CostUSD > 0 {
-			eParts = append(eParts, "cost "+formatEnergyCost(job.CostUSD, job.Currency))
+		if pwrCost > 0 {
+			eParts = append(eParts, "power cost "+formatEnergyCost(pwrCost, job.Currency))
 		}
 		rows = append(rows, fmt.Sprintf(" %sPWR%s  %s%s%s", pal.bold, pal.reset, amber, strings.Join(eParts, " · "), pal.reset))
 	}
@@ -2594,10 +2719,11 @@ func jobViewRenderFooter(job TuiJobSummary, width, maxLines int, pal tuiPalette)
 		memParts = append(memParts, "written "+jobViewFmtBytes(job.IOWriteBytes))
 	}
 
-	// Line 3 (warm amber #f6c453): energy cpu 3.32Wh · gpu 0.00Wh · total 3.32Wh · cost $0.0018
+	// Line 3 (warm amber #f6c453): energy cpu 3.32Wh · gpu 0.00Wh · total 3.32Wh · power cost $0.0018
 	var energyParts []string
 	energyStyle := pal.dim
-	if job.EnergyTotalWh > 0 || job.EnergyCPUWh > 0 || job.EnergyGPUWh > 0 || job.CostUSD > 0 {
+	pwrCost := jobViewPowerCost(job)
+	if job.EnergyTotalWh > 0 || job.EnergyCPUWh > 0 || job.EnergyGPUWh > 0 || pwrCost > 0 {
 		eCPU := job.EnergyCPUWh
 		if eCPU == 0 && job.EnergyGPUWh == 0 && job.EnergyTotalWh > 0 {
 			eCPU = job.EnergyTotalWh
@@ -2607,8 +2733,8 @@ func jobViewRenderFooter(job TuiJobSummary, width, maxLines int, pal tuiPalette)
 			fmt.Sprintf("gpu %.2fWh", job.EnergyGPUWh),
 			fmt.Sprintf("total %.2fWh", job.EnergyTotalWh),
 		)
-		if job.CostUSD > 0 {
-			energyParts = append(energyParts, "cost "+formatEnergyCost(job.CostUSD, job.Currency))
+		if pwrCost > 0 {
+			energyParts = append(energyParts, "power cost "+formatEnergyCost(pwrCost, job.Currency))
 		}
 		energyStyle = jobViewAmberColor(pal)
 	} else if job.WattsAvg > 0 {
@@ -2962,6 +3088,16 @@ func jobViewFmtAxisNum(v float64) string {
 		return fmt.Sprintf("%d", int64(v))
 	}
 	return fmt.Sprintf("%.1f", v)
+}
+
+func jobViewPowerCost(job TuiJobSummary) float64 {
+	if job.PowerCostUSD > 0 {
+		return job.PowerCostUSD
+	}
+	if job.CostUSD > 0 {
+		return job.CostUSD
+	}
+	return 0
 }
 
 func jobViewFirstPositive(a, b float64) float64 {

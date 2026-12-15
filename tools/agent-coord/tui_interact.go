@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // ---------------------------------------------------------------- mouse layout & hit-testing
@@ -520,7 +521,7 @@ var (
 	reEmail     = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
 	reHomePath  = regexp.MustCompile(`(/(?:Users|home)/[^\s,;:'"()]+|[A-Za-z]:\\Users\\[^\s,;:'"()]+)`)
 	rePrivHost  = regexp.MustCompile(`[A-Za-z0-9][A-Za-z0-9._\-]*\.(?:ts\.net|localdomain|local|lan|internal|corp|home\.arpa)\b`)
-	reDollarAmt = regexp.MustCompile(`\$\s?[0-9][0-9,]*(?:\.[0-9]+)?[kKmMbB]?`)
+	reDollarAmt = regexp.MustCompile(`[$€£¥₹]\s?[0-9][0-9,]*(?:\.[0-9]+)?[kKmMbB]?`)
 	reAICAmt    = regexp.MustCompile(`\b[0-9][0-9,]*(?:\.[0-9]+)?\s+AIC\b`)
 )
 
@@ -668,6 +669,7 @@ func (r *tuiPrivacyRedactor) redactJob(j TuiJobSummary) TuiJobSummary {
 			j.ID = strings.ToUpper(r.alias("j", j.ID))
 		}
 		j.CostUSD = 0
+		j.PowerCostUSD = 0
 	}
 	return j
 }
@@ -739,6 +741,8 @@ func tuiRedactSnapshotWithPeers(snap tuiSnapshot, level int, usageBy string, ext
 					if s := str(m["id"]); s != "" {
 						m["id"] = strings.ToUpper(r.alias("j", s))
 					}
+					delete(m, "cost_usd")
+					delete(m, "power_cost_usd")
 				}
 				cp[i] = m
 			}
@@ -767,6 +771,8 @@ func tuiRedactSnapshotWithPeers(snap tuiSnapshot, level int, usageBy string, ext
 					if s := str(m["id"]); s != "" {
 						m["id"] = strings.ToUpper(r.alias("j", s))
 					}
+					delete(m, "cost_usd")
+					delete(m, "power_cost_usd")
 				}
 				cp[i] = m
 			}
@@ -795,6 +801,18 @@ func tuiRedactSnapshotWithPeers(snap tuiSnapshot, level int, usageBy string, ext
 				}
 			}
 			st["locks"] = lcp
+		}
+		if level >= 2 {
+			if bm, ok := st["bedside"].(map[string]any); ok {
+				bcp := make(map[string]any, len(bm))
+				for k, v := range bm {
+					if k == "price_per_kwh" {
+						continue
+					}
+					bcp[k] = v
+				}
+				st["bedside"] = bcp
+			}
 		}
 		out.status = st
 	}
@@ -891,12 +909,18 @@ func tuiRedactSnapshotWithPeers(snap tuiSnapshot, level int, usageBy string, ext
 					jb.Agent = r.agentName(jb.Agent)
 					jb.Repo = r.repo(jb.Repo)
 					jb.Label = r.alias("job", jb.Label)
-					if level >= 2 && jb.ID != "" {
-						jb.ID = strings.ToUpper(r.alias("j", jb.ID))
+					if level >= 2 {
+						if jb.ID != "" {
+							jb.ID = strings.ToUpper(r.alias("j", jb.ID))
+						}
+						jb.PowerCostUSD = 0
 					}
 					jobs[j] = jb
 				}
 				s.CoordJobs = jobs
+			}
+			if level >= 2 {
+				s.CoordPowerCost = 0
 			}
 			sess[i] = s
 		}
@@ -916,6 +940,9 @@ func tuiRedactSnapshotWithPeers(snap tuiSnapshot, level int, usageBy string, ext
 					agents[j] = r.agentName(a)
 				}
 				p.Agents = agents
+			}
+			if level >= 2 {
+				p.CoordPowerCost = 0
 			}
 			prs[i] = p
 		}
@@ -1065,6 +1092,8 @@ func tuiRedactSnapshotWithPeers(snap tuiSnapshot, level int, usageBy string, ext
 						if s := str(m["id"]); s != "" {
 							m["id"] = strings.ToUpper(r.alias("j", s))
 						}
+						delete(m, "cost_usd")
+						delete(m, "power_cost_usd")
 					}
 				}
 				dst[i] = m
@@ -1131,16 +1160,43 @@ func tuiRedactSnapshotWithPeers(snap tuiSnapshot, level int, usageBy string, ext
 			}
 			fcp.Linked.Sessions = fsess
 		}
+		if len(fcp.Linked.PRs) > 0 {
+			fprs := make([]LinkedPR, len(fcp.Linked.PRs))
+			for i, p := range fcp.Linked.PRs {
+				p.Key = r.prKey(p.Key)
+				p.Project = r.repo(p.Project)
+				if p.Title != "" {
+					p.Title = "(redacted)"
+				}
+				if level >= 2 {
+					p.CoordPowerCost = 0
+				}
+				fprs[i] = p
+			}
+			fcp.Linked.PRs = fprs
+		}
+		if fcp.JobsPower != nil && level >= 2 {
+			jp := cloneTuiPowerTotals(fcp.JobsPower)
+			jp.ByCurrency = nil
+			jp.LocalUnpricedWh = 0
+			fcp.JobsPower = jp
+		}
 		out.fleet = &fcp
 	}
 
-	// 8. Recent jobs.
+	// 8. Recent jobs & window power totals.
 	if len(snap.recentJobs) > 0 {
 		jobs := make([]TuiJobSummary, len(snap.recentJobs))
 		for i, j := range snap.recentJobs {
 			jobs[i] = r.redactJob(j)
 		}
 		out.recentJobs = jobs
+	}
+	if snap.jobsPower != nil && level >= 2 {
+		jp := cloneTuiPowerTotals(snap.jobsPower)
+		jp.ByCurrency = nil
+		jp.LocalUnpricedWh = 0
+		out.jobsPower = jp
 	}
 
 	return out, r
@@ -1158,13 +1214,16 @@ func redactProviderAnalytics(pa ProviderAnalyticsSummary, r *tuiPrivacyRedactor)
 	return pa
 }
 
-// tuiMaskMoneyCompact masks dollar amounts ($123.45 -> $***) and AI credits
-// (848,520 AIC -> *** AIC) without table-column space padding, for use on
-// free-form detail lines before line wrapping so wrapped amounts never split
-// a number from its unit.
+// tuiMaskMoneyCompact masks currency amounts ($123.45 -> $***, $0.0018 -> $***,
+// €0.0018 -> €***) and AI credits (848,520 AIC -> *** AIC) without table-column
+// space padding, for use on free-form detail lines before line wrapping so
+// wrapped amounts never split a number from its unit.
 func tuiMaskMoneyCompact(line string) string {
-	if strings.IndexByte(line, '$') >= 0 {
-		line = reDollarAmt.ReplaceAllString(line, "$***")
+	if strings.ContainsAny(line, "$€£¥₹") {
+		line = reDollarAmt.ReplaceAllStringFunc(line, func(m string) string {
+			sym, _ := utf8.DecodeRuneInString(m)
+			return string(sym) + "***"
+		})
 	}
 	if strings.Contains(line, "AIC") {
 		line = reAICAmt.ReplaceAllString(line, "*** AIC")
@@ -1172,22 +1231,27 @@ func tuiMaskMoneyCompact(line string) string {
 	return line
 }
 
-// tuiMaskMoneyLine masks dollar amounts ($123.45 -> $***) and AI credits
-// (848,520 AIC -> *** AIC) in rendered text at privacy level 2 while preserving
-// exact visible width so box borders and table columns never shift.
+// tuiMaskMoneyLine masks currency amounts ($123.45 -> $***, $0.0018 ->    $***,
+// €0.0018 ->    €***) and AI credits (848,520 AIC -> *** AIC) in rendered text
+// at privacy level 2 while preserving exact visible width so box borders and
+// table columns never shift.
 func tuiMaskMoneyLine(line string) string {
-	if strings.IndexByte(line, '$') >= 0 {
+	if strings.ContainsAny(line, "$€£¥₹") {
 		line = reDollarAmt.ReplaceAllStringFunc(line, func(m string) string {
-			n := len(m)
+			sym, _ := utf8.DecodeRuneInString(m)
+			symStr := string(sym)
+			n := utf8.RuneCountInString(m)
 			switch {
-			case n <= 2:
-				return "$*"[:n]
+			case n <= 1:
+				return symStr
+			case n == 2:
+				return symStr + "*"
 			case n == 3:
-				return "$**"
+				return symStr + "**"
 			case n == 4:
-				return "$***"
+				return symStr + "***"
 			default:
-				return strings.Repeat(" ", n-4) + "$***"
+				return strings.Repeat(" ", n-4) + symStr + "***"
 			}
 		})
 	}

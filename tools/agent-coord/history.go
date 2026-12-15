@@ -615,7 +615,9 @@ func summarizeJobs(records []map[string]any, by string) []map[string]any {
 			row["watts_avg"] = round(wattsSum/float64(wattsN), 1)
 		}
 		if totalCost > 0 {
-			row["cost_total"] = round(totalCost, 4)
+			rounded := round(totalCost, 4)
+			row["cost_total"] = rounded
+			row["power_cost_total"] = rounded
 			if currency != "" {
 				row["currency"] = currency
 			}
