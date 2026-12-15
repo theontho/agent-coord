@@ -40,6 +40,7 @@ type TuiSessionJobSpan struct {
 type TuiSessionSeries struct {
 	SessionID        string
 	Host             string
+	SSHTarget        string
 	Loaded           bool
 	StartTS          int64
 	EndTS            int64
@@ -371,6 +372,13 @@ func JobSummaryFromLinkedCoordJob(j LinkedCoordJob, recentJobs []TuiJobSummary) 
 // across [sess.FirstTS, sess.LastTS], overlays linked CoordJobs onto timeline
 // columns, and optionally queries correlated bedside host CPU/Mem/Power.
 func BuildSessionTimeSeries(ctx context.Context, tr *UsageTracker, sess LinkedSession, width int, hostCores float64, hostMem int64) TuiSessionSeries {
+	return BuildSessionTimeSeriesWithPeers(ctx, tr, sess, width, hostCores, hostMem, nil)
+}
+
+// BuildSessionTimeSeriesWithPeers is BuildSessionTimeSeries with known fleet
+// SSH peers for resolving remote host names to encrypted `bedside connect --stdio`
+// targets over OpenSSH.
+func BuildSessionTimeSeriesWithPeers(ctx context.Context, tr *UsageTracker, sess LinkedSession, width int, hostCores float64, hostMem int64, knownPeers []string) TuiSessionSeries {
 	_ = hostMem // reserved for future memory-ceiling scaling
 	if width <= 0 {
 		width = 80
@@ -709,20 +717,6 @@ func BuildSessionTimeSeries(ctx context.Context, tr *UsageTracker, sess LinkedSe
 	out.JobSpans = mapSessionJobSpans(sess.CoordJobs, startTS, endTS, width)
 
 	// 3. Optionally query correlated bedside host CPU / Mem / Power over [startTS, endTS+1].
-	if isRemote {
-		out.HostErr = fmt.Sprintf("remote host (%s) — host telemetry is local-only", shortFleetHost(sess.Host))
-		return out
-	}
-	if ctx == nil {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(context.Background(), 4*time.Second)
-		defer cancel()
-	} else if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, 4*time.Second)
-		defer cancel()
-	}
-
 	runSec := max(int64(1), endTS-startTS)
 	targetBuckets := max(16, width*2)
 	step := uint32(max(int64(1), runSec/int64(targetBuckets)))
@@ -731,10 +725,61 @@ func BuildSessionTimeSeries(ctx context.Context, tr *UsageTracker, sess LinkedSe
 	out.HostStepSec = step
 
 	metrics := []string{"cpu", "mem.used", "p.wall", "p.pkg", "p.cpu", "g0.pw"}
-	hist, err := jobViewHistoryQueryFn(ctx, "", startTS, endTS+1, step, metrics)
-	if err != nil {
-		out.HostErr = err.Error()
-		return out
+	var hist *BedsideHistory
+	var remoteInfo BedsideInfo
+	var err error
+	if isRemote {
+		sshTarget, rerr := resolveRemoteBedsideSSHTarget(sess.Host, knownPeers)
+		if rerr != nil {
+			out.HostErr = rerr.Error()
+			return out
+		}
+		out.SSHTarget = sshTarget
+
+		isActive := endTS > 0 && int64(nowFn())-endTS <= 300
+		if cachedHist, cachedInfo, cachedTarget, ok := remoteBedsideCacheGet(sess.Host, "session", sess.Session, startTS, endTS, isActive); ok {
+			hist = cachedHist
+			remoteInfo = cachedInfo
+			if cachedTarget != "" {
+				out.SSHTarget = cachedTarget
+			}
+		} else {
+			if ctx == nil {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(context.Background(), remoteBedsideFetchTimeout)
+				defer cancel()
+			} else if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, remoteBedsideFetchTimeout)
+				defer cancel()
+			}
+			hist, remoteInfo, err = remoteBedsideHistoryQueryFn(ctx, sshTarget, startTS, endTS+1, step, metrics)
+			if err != nil {
+				out.HostErr = err.Error()
+				return out
+			}
+			if hist != nil {
+				remoteBedsideCachePut(sess.Host, "session", sess.Session, startTS, endTS, isActive, hist, remoteInfo, sshTarget)
+			}
+		}
+		if remoteInfo.Cores > 0 {
+			hostCores = float64(remoteInfo.Cores)
+		}
+	} else {
+		if ctx == nil {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(context.Background(), 4*time.Second)
+			defer cancel()
+		} else if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, 4*time.Second)
+			defer cancel()
+		}
+		hist, err = jobViewHistoryQueryFn(ctx, "", startTS, endTS+1, step, metrics)
+		if err != nil {
+			out.HostErr = err.Error()
+			return out
+		}
 	}
 	if hist == nil {
 		out.HostErr = "empty history response"
@@ -791,9 +836,15 @@ func BuildSessionTimeSeries(ctx context.Context, tr *UsageTracker, sess LinkedSe
 		out.HostMemMaxBytes = mx
 	}
 
+	powerCandidates := []string{"p.wall", "p.pkg", "p.cpu", "g0.pw"}
+	for _, pw := range remoteInfo.GPUPowerSeries {
+		if pw != "" && !contains(powerCandidates, pw) {
+			powerCandidates = append(powerCandidates, pw)
+		}
+	}
 	var fallbackPower []float64
 	var fallbackPowerMetric string
-	for _, metric := range []string{"p.wall", "p.pkg", "p.cpu", "g0.pw"} {
+	for _, metric := range powerCandidates {
 		vals, mx, sumW, _, ok := extract(metric, func(w float64) float64 { return w })
 		if !ok {
 			continue
@@ -1255,17 +1306,18 @@ func redactSessionSeries(series *TuiSessionSeries, r *tuiPrivacyRedactor) *TuiSe
 	}
 	cp := *series
 	rawHost := cp.Host
+	rawTarget := cp.SSHTarget
 	if cp.Host != "" {
 		cp.Host = r.host(cp.Host)
+	}
+	if cp.SSHTarget != "" {
+		cp.SSHTarget = r.host(cp.SSHTarget)
 	}
 	if cp.SessionID != "" {
 		cp.SessionID = r.alias("sess", cp.SessionID)
 	}
 	if cp.HostErr != "" {
-		if rawHost != "" {
-			cp.HostErr = strings.ReplaceAll(cp.HostErr, rawHost, cp.Host)
-		}
-		cp.HostErr = r.scrubText(cp.HostErr)
+		cp.HostErr = scrubRemoteHostInError(cp.HostErr, rawHost, rawTarget, cp.Host, r)
 	}
 	if len(series.JobSpans) > 0 {
 		spans := make([]TuiSessionJobSpan, len(series.JobSpans))
@@ -1319,6 +1371,11 @@ func RenderFullScreenSessionView(sess LinkedSession, series *TuiSessionSeries, h
 		expandedChildJobs = assoc.BySubagent[st.ExpandedSubID]
 	}
 
+	// Determine remote status BEFORE privacy redaction so host-1 aliases
+	// never confuse local vs remote loading/error messaging.
+	// Only sess.Host marks a remote fleet session; the host arg is the local display label.
+	isRemote := sess.Host != "" && !isLocalFleetTarget(sess.Host)
+
 	// Apply privacy redaction when requested directly via state.Privacy.
 	expandedID := st.ExpandedSubID
 	if st.Privacy > 0 {
@@ -1346,6 +1403,7 @@ func RenderFullScreenSessionView(sess LinkedSession, series *TuiSessionSeries, h
 			}
 		}
 	}
+	displayHost := firstNonEmpty(sess.Host, host)
 
 	if layout != nil {
 		*layout = TuiSessionViewLayout{
@@ -1408,7 +1466,7 @@ func RenderFullScreenSessionView(sess LinkedSession, series *TuiSessionSeries, h
 	// Render the Braille Telemetry band into telemetryMaxH rows.
 	telemetryMaxH := max(0, remH-treeMinH)
 	if telemetryMaxH >= 2 {
-		tLines, gTopRel, gBotRel := sessionViewRenderTelemetry(sess, series, width, telemetryMaxH, &st, pal)
+		tLines, gTopRel, gBotRel := sessionViewRenderTelemetry(sess, series, displayHost, isRemote, width, telemetryMaxH, &st, pal)
 		baseRow := len(lines)
 		lines = append(lines, tLines...)
 		if layout != nil && gTopRel >= 0 && gBotRel >= gTopRel {
@@ -1576,14 +1634,24 @@ func sessionViewRenderHeader(sess LinkedSession, series *TuiSessionSeries, host 
 	return []string{line1, line2, line3}
 }
 
-func sessionViewRenderTelemetry(sess LinkedSession, series *TuiSessionSeries, width, maxH int, st *TuiSessionViewState, pal tuiPalette) (lines []string, graphTopRel, graphBotRel int) {
+func sessionViewRenderTelemetry(sess LinkedSession, series *TuiSessionSeries, displayHost string, isRemote bool, width, maxH int, st *TuiSessionViewState, pal tuiPalette) (lines []string, graphTopRel, graphBotRel int) {
 	if maxH < 2 {
 		return nil, -1, -1
 	}
 	if series == nil || !series.Loaded {
 		out := make([]string, 0, min(3, maxH))
-		out = append(out, tuiSectionRule("session telemetry", "loading...", width, pal.color))
-		msg := pal.dim + "Loading session telemetry..." + pal.reset
+		ruleRight := "loading..."
+		loadingText := "Loading session telemetry..."
+		if isRemote {
+			h := strings.TrimSpace(displayHost)
+			if h == "" {
+				h = "remote host"
+			}
+			ruleRight = "fetching remote bedside..."
+			loadingText = fmt.Sprintf("Loading remote bedside telemetry from %s...", h)
+		}
+		out = append(out, tuiSectionRule("session telemetry", ruleRight, width, pal.color))
+		msg := pal.dim + loadingText + pal.reset
 		pad := max(0, (width-tuiVisibleWidth(msg))/2)
 		out = append(out, strings.Repeat(" ", pad)+msg)
 		return out, -1, -1
@@ -1598,6 +1666,7 @@ func sessionViewRenderTelemetry(sess LinkedSession, series *TuiSessionSeries, wi
 	spans := mapSessionJobSpans(sess.CoordJobs, series.StartTS, series.EndTS, width)
 	hasJobs := len(spans) > 0
 	hasHost := series.HasHostTelemetry
+	showRemoteHostErr := isRemote && !hasHost && strings.TrimSpace(series.HostErr) != ""
 
 	// Plan vertical height allocation across:
 	//   1) Primary Tokens/min or Spend $/h graph (1 rule + g1H rows)
@@ -1615,8 +1684,17 @@ func sessionViewRenderTelemetry(sess LinkedSession, series *TuiSessionSeries, wi
 		extraRows++
 	}
 	showHostErr := !hasHost && strings.TrimSpace(series.HostErr) != "" && maxH-extraRows >= 4
+	remoteHostErrRows := 0
 	if showHostErr {
-		extraRows++
+		if showRemoteHostErr && maxH-extraRows >= 6 {
+			remoteHostErrRows = 2
+			extraRows += 2
+		} else {
+			if showRemoteHostErr {
+				remoteHostErrRows = 1
+			}
+			extraRows++
+		}
 	}
 
 	// Determine whether expanded 3-graph host telemetry or compact 1-graph host fits.
@@ -1819,13 +1897,21 @@ func sessionViewRenderTelemetry(sess LinkedSession, series *TuiSessionSeries, wi
 				graphBotRel = len(lines) - 1
 			}
 		}
+	} else if showRemoteHostErr && len(lines) < maxH {
+		h := strings.TrimSpace(displayHost)
+		if h == "" {
+			h = "remote host"
+		}
+		errMsg := strings.TrimSpace(series.HostErr)
+		if remoteHostErrRows >= 2 && len(lines)+2 <= maxH {
+			lines = append(lines, tuiSectionRule("host telemetry ("+h+")", "unavailable", width, pal.color))
+			lines = append(lines, tuiFit(" "+pal.red+errMsg+pal.reset, width))
+		} else {
+			lines = append(lines, tuiSectionRule("host telemetry ("+h+")", "unavailable: "+errMsg, width, pal.color))
+		}
 	} else if showHostErr && len(lines) < maxH {
 		errTxt := strings.TrimSpace(series.HostErr)
-		if strings.Contains(strings.ToLower(errTxt), "remote host") {
-			lines = append(lines, " "+pal.dim+"host telemetry: "+truncateRunes(errTxt, max(12, width-18))+pal.reset)
-		} else {
-			lines = append(lines, " "+pal.red+"host telemetry error: "+truncateRunes(errTxt, max(12, width-24))+pal.reset)
-		}
+		lines = append(lines, " "+pal.red+"host telemetry error: "+truncateRunes(errTxt, max(12, width-24))+pal.reset)
 	}
 
 	if len(lines) > maxH {
@@ -3036,6 +3122,7 @@ func (m *tuiModel) handleSessionViewKey(ev tuiKeyEvent) (requery bool, refresh b
 			m.notice = "privacy: " + tuiPrivacyLabel(m.privacy)
 		case 'r':
 			m.refreshActiveSessionFromSnap()
+			invalidateRemoteBedsideCache(m.sessionViewSession.Host, "session", m.sessionViewSession.Session)
 			m.sessionViewSeries = nil
 			m.sessionViewNeedsFetch = true
 			m.notice = "reloading session telemetry..."

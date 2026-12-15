@@ -755,9 +755,13 @@ func TestFleetCollectRemoteScriptAndMergeAllTabs(t *testing.T) {
 func TestFleetSessionAndJobDeepDiveHostCorrelationAndRemoteFallback(t *testing.T) {
 	savedHost := fleetHostnameFn
 	savedHist := jobViewHistoryQueryFn
+	savedRemote := remoteBedsideHistoryQueryFn
+	clearRemoteBedsideCache()
 	t.Cleanup(func() {
 		fleetHostnameFn = savedHost
 		jobViewHistoryQueryFn = savedHist
+		remoteBedsideHistoryQueryFn = savedRemote
+		clearRemoteBedsideCache()
 		resetFleetHostnameCache()
 	})
 	fleetHostnameFn = func() (string, error) { return "mac-work.local", nil }
@@ -767,6 +771,11 @@ func TestFleetSessionAndJobDeepDiveHostCorrelationAndRemoteFallback(t *testing.T
 	jobViewHistoryQueryFn = func(_ context.Context, _ string, _, _ int64, _ uint32, _ []string) (*BedsideHistory, error) {
 		bedsideCalled = true
 		return nil, fmt.Errorf("should not query local bedside for remote host")
+	}
+	var remoteTargets []string
+	remoteBedsideHistoryQueryFn = func(_ context.Context, sshTarget string, _, _ int64, _ uint32, _ []string) (*BedsideHistory, BedsideInfo, error) {
+		remoteTargets = append(remoteTargets, sshTarget)
+		return nil, BedsideInfo{}, fmt.Errorf("ssh %s: bedside: command not found", sshTarget)
 	}
 
 	now := time.Date(2026, 12, 14, 15, 0, 0, 0, time.UTC).Unix()
@@ -795,23 +804,26 @@ func TestFleetSessionAndJobDeepDiveHostCorrelationAndRemoteFallback(t *testing.T
 		t.Fatalf("JobSummaryFromLinkedCoordJob matched wrong host: %+v", picked)
 	}
 
-	// 3. Remote job FetchJobTimeSeries skips local bedside and returns clean remote fallback.
+	// 3. Remote job FetchJobTimeSeries skips local bedside and queries remote bedside via SSH.
 	jSeries := FetchJobTimeSeries(context.Background(), remoteJob, 100, 12, 64*GiB)
 	if bedsideCalled {
 		t.Fatal("FetchJobTimeSeries must not query local bedside for a remote host job")
 	}
-	if !jSeries.Loaded || !strings.Contains(jSeries.Err, "remote host") || !strings.Contains(jSeries.Err, "lin-box-a") {
-		t.Fatalf("expected graceful remote-host fallback in TuiJobSeries, got %+v", jSeries)
+	if !jSeries.Loaded || !strings.Contains(jSeries.Err, "bedside: command not found") || !strings.Contains(jSeries.Err, "lin-box-a") {
+		t.Fatalf("expected honest remote bedside error in TuiJobSeries, got %+v", jSeries)
 	}
 
-	// 4. Remote session BuildSessionTimeSeries skips local bedside and sets remote host HostErr.
+	// 4. Remote session BuildSessionTimeSeries skips local bedside and queries remote bedside via SSH.
 	remoteSess := m.snap.linked.Sessions[0] // sess-lina-2002 on lin-box-a
 	sSeries := BuildSessionTimeSeries(context.Background(), nil, remoteSess, 100, 12, 64*GiB)
 	if bedsideCalled {
 		t.Fatal("BuildSessionTimeSeries must not query local bedside for a remote host session")
 	}
-	if !sSeries.Loaded || !strings.Contains(sSeries.HostErr, "remote host") || !strings.Contains(sSeries.HostErr, "lin-box-a") {
-		t.Fatalf("expected remote-host HostErr in TuiSessionSeries, got %+v", sSeries)
+	if !sSeries.Loaded || !strings.Contains(sSeries.HostErr, "bedside: command not found") || !strings.Contains(sSeries.HostErr, "lin-box-a") {
+		t.Fatalf("expected honest remote bedside HostErr in TuiSessionSeries, got %+v", sSeries)
+	}
+	if len(remoteTargets) != 2 || remoteTargets[0] != "lin-box-a" || remoteTargets[1] != "lin-box-a" {
+		t.Fatalf("expected 2 remote bedside queries targeting lin-box-a, got %+v", remoteTargets)
 	}
 
 	// 5. Full-screen Session View renders remote Host in header AND breadcrumb.

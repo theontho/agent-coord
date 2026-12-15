@@ -3882,13 +3882,44 @@ func (m *tuiModel) displayFooterNotice() string {
 	}
 	for _, peer := range m.fleetPeers {
 		if peer = strings.TrimSpace(peer); peer != "" && !isLocalFleetTarget(peer) {
-			notice = strings.ReplaceAll(notice, peer, r.host(peer))
-			if sh := shortFleetHost(peer); sh != "" && sh != peer {
-				notice = strings.ReplaceAll(notice, sh, r.host(sh))
-			}
+			notice = scrubRemoteHostInError(notice, peer, peer, r.host(peer), r)
+		}
+	}
+	if m.jobViewOpen {
+		var target string
+		if m.jobViewSeries != nil {
+			target = m.jobViewSeries.SSHTarget
+		}
+		if m.jobViewJob.Host != "" || target != "" {
+			notice = scrubRemoteHostInError(notice, m.jobViewJob.Host, target, r.host(firstNonEmpty(m.jobViewJob.Host, target)), r)
+		}
+	}
+	if m.sessionViewOpen {
+		var target string
+		if m.sessionViewSeries != nil {
+			target = m.sessionViewSeries.SSHTarget
+		}
+		if m.sessionViewSession.Host != "" || target != "" {
+			notice = scrubRemoteHostInError(notice, m.sessionViewSession.Host, target, r.host(firstNonEmpty(m.sessionViewSession.Host, target)), r)
 		}
 	}
 	return r.scrubText(notice)
+}
+
+func (m *tuiModel) hostCapacityFor(host string) (float64, int64) {
+	if host != "" && !isLocalFleetTarget(host) {
+		if m.snap.fleet != nil {
+			for _, h := range m.snap.fleet.Hosts {
+				if fleetHostsMatch(h.Host, host) {
+					return h.CapacityCores, h.CapacityMem
+				}
+			}
+		}
+		// Never apply local host core count to a remote host; remote bedside
+		// Info.Cores (or % fallback) will supply the authoritative count.
+		return 0, 0
+	}
+	return fv(mapAt(m.snap.status, "capacity", "cores")), int64(fv(mapAt(m.snap.status, "capacity", "mem")))
 }
 
 func (m *tuiModel) renderFooter(width int, pal tuiPalette) string {
@@ -8063,15 +8094,25 @@ func cmdTUI(a *Args) error {
 			}
 		}
 		if m.sessionViewOpen && m.sessionViewNeedsFetch {
-			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-			s := BuildSessionTimeSeries(ctx, tr, m.sessionViewSession, w, fv(mapAt(m.snap.status, "capacity", "cores")), int64(fv(mapAt(m.snap.status, "capacity", "mem"))))
+			timeout := 4 * time.Second
+			if m.sessionViewSession.Host != "" && !isLocalFleetTarget(m.sessionViewSession.Host) {
+				timeout = remoteBedsideFetchTimeout
+			}
+			hostCores, hostMem := m.hostCapacityFor(m.sessionViewSession.Host)
+			ctx, cancel := context.WithTimeout(context.Background(), timeout)
+			s := BuildSessionTimeSeriesWithPeers(ctx, tr, m.sessionViewSession, w, hostCores, hostMem, m.fleetPeers)
 			cancel()
 			m.sessionViewSeries = &s
 			m.sessionViewNeedsFetch = false
 		}
 		if m.jobViewOpen && m.jobViewNeedsFetch {
-			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-			s := FetchJobTimeSeries(ctx, m.jobViewJob, w, fv(mapAt(m.snap.status, "capacity", "cores")), int64(fv(mapAt(m.snap.status, "capacity", "mem"))))
+			timeout := 4 * time.Second
+			if m.jobViewJob.Host != "" && !isLocalFleetTarget(m.jobViewJob.Host) {
+				timeout = remoteBedsideFetchTimeout
+			}
+			hostCores, hostMem := m.hostCapacityFor(m.jobViewJob.Host)
+			ctx, cancel := context.WithTimeout(context.Background(), timeout)
+			s := FetchJobTimeSeriesWithPeers(ctx, m.jobViewJob, w, hostCores, hostMem, m.fleetPeers)
 			cancel()
 			m.jobViewSeries = &s
 			m.jobViewNeedsFetch = false
@@ -8134,10 +8175,12 @@ func cmdTUI(a *Args) error {
 
 	type jobSeriesMsg struct {
 		jobID  string
+		host   string
 		series TuiJobSeries
 	}
 	type sessionSeriesMsg struct {
 		sessionID string
+		host      string
 		series    TuiSessionSeries
 	}
 	type quotaMsg struct {
@@ -8357,13 +8400,40 @@ func cmdTUI(a *Args) error {
 		m.jobViewNeedsFetch = false
 		job := m.jobViewJob
 		w, _ := tuiTermSize(os.Stdout)
-		hostCores := fv(mapAt(m.snap.status, "capacity", "cores"))
-		hostMem := int64(fv(mapAt(m.snap.status, "capacity", "mem")))
+		hostCores, hostMem := m.hostCapacityFor(job.Host)
+		peers := append([]string(nil), m.fleetPeers...)
+		isRemote := job.Host != "" && !isLocalFleetTarget(job.Host)
+		if isRemote {
+			endTS := job.EndTS
+			if endTS <= 0 {
+				endTS = int64(nowFn())
+			}
+			startTS := job.StartTS
+			if startTS <= 0 {
+				if job.WallSec > 0 {
+					startTS = endTS - int64(math.Ceil(job.WallSec))
+				} else {
+					startTS = endTS - 60
+				}
+			}
+			if _, _, _, hit := remoteBedsideCacheGet(job.Host, "job", job.ID, startTS, endTS, job.Active); hit {
+				s := FetchJobTimeSeriesWithPeers(tuiCtx, job, w, hostCores, hostMem, peers)
+				m.jobViewSeries = &s
+				if m.notice == "reloading job telemetry..." {
+					m.notice = ""
+				}
+				return
+			}
+		}
+		timeout := 5 * time.Second
+		if isRemote {
+			timeout = remoteBedsideFetchTimeout
+		}
 		go func() {
-			ctx, cancel := context.WithTimeout(tuiCtx, 5*time.Second)
-			s := FetchJobTimeSeries(ctx, job, w, hostCores, hostMem)
+			ctx, cancel := context.WithTimeout(tuiCtx, timeout)
+			s := FetchJobTimeSeriesWithPeers(ctx, job, w, hostCores, hostMem, peers)
 			cancel()
-			tuiSendOrCancel(tuiCtx, jobSeriesCh, jobSeriesMsg{jobID: job.ID, series: s})
+			tuiSendOrCancel(tuiCtx, jobSeriesCh, jobSeriesMsg{jobID: job.ID, host: job.Host, series: s})
 		}()
 	}
 	startSessionSeriesFetch := func() {
@@ -8373,13 +8443,30 @@ func cmdTUI(a *Args) error {
 		m.sessionViewNeedsFetch = false
 		sess := m.sessionViewSession
 		w, _ := tuiTermSize(os.Stdout)
-		hostCores := fv(mapAt(m.snap.status, "capacity", "cores"))
-		hostMem := int64(fv(mapAt(m.snap.status, "capacity", "mem")))
+		hostCores, hostMem := m.hostCapacityFor(sess.Host)
+		peers := append([]string(nil), m.fleetPeers...)
+		isRemote := sess.Host != "" && !isLocalFleetTarget(sess.Host)
+		if isRemote {
+			startTS, endTS := sessionTimeBounds(sess)
+			isActive := endTS > 0 && int64(nowFn())-endTS <= 300
+			if _, _, _, hit := remoteBedsideCacheGet(sess.Host, "session", sess.Session, startTS, endTS, isActive); hit {
+				s := BuildSessionTimeSeriesWithPeers(tuiCtx, tr, sess, w, hostCores, hostMem, peers)
+				m.sessionViewSeries = &s
+				if m.notice == "reloading session telemetry..." {
+					m.notice = ""
+				}
+				return
+			}
+		}
+		timeout := 5 * time.Second
+		if isRemote {
+			timeout = remoteBedsideFetchTimeout
+		}
 		go func() {
-			ctx, cancel := context.WithTimeout(tuiCtx, 5*time.Second)
-			s := BuildSessionTimeSeries(ctx, tr, sess, w, hostCores, hostMem)
+			ctx, cancel := context.WithTimeout(tuiCtx, timeout)
+			s := BuildSessionTimeSeriesWithPeers(ctx, tr, sess, w, hostCores, hostMem, peers)
 			cancel()
-			tuiSendOrCancel(tuiCtx, sessionSeriesCh, sessionSeriesMsg{sessionID: sess.Session, series: s})
+			tuiSendOrCancel(tuiCtx, sessionSeriesCh, sessionSeriesMsg{sessionID: sess.Session, host: sess.Host, series: s})
 		}()
 	}
 
@@ -8456,6 +8543,7 @@ func cmdTUI(a *Args) error {
 				if m.fleetCache != nil {
 					m.fleetCache.Invalidate()
 				}
+				clearRemoteBedsideCache()
 				startStatusRefresh()
 				startUsageRefresh(true, false)
 				startStorageScan()
@@ -8521,7 +8609,8 @@ func cmdTUI(a *Args) error {
 			}
 			draw()
 		case msg := <-sessionSeriesCh:
-			if m.sessionViewOpen && m.sessionViewSession.Session == msg.sessionID {
+			if m.sessionViewOpen && m.sessionViewSession.Session == msg.sessionID &&
+				(msg.host == "" || m.sessionViewSession.Host == "" || fleetHostsMatch(m.sessionViewSession.Host, msg.host)) {
 				cp := msg.series
 				m.sessionViewSeries = &cp
 				if m.notice == "reloading session telemetry..." {
@@ -8530,7 +8619,8 @@ func cmdTUI(a *Args) error {
 				draw()
 			}
 		case msg := <-jobSeriesCh:
-			if m.jobViewOpen && m.jobViewJob.ID == msg.jobID {
+			if m.jobViewOpen && m.jobViewJob.ID == msg.jobID &&
+				(msg.host == "" || m.jobViewJob.Host == "" || fleetHostsMatch(m.jobViewJob.Host, msg.host)) {
 				cp := msg.series
 				m.jobViewSeries = &cp
 				if m.notice == "reloading job telemetry..." {
