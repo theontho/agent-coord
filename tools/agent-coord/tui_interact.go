@@ -108,32 +108,262 @@ func (l *tuiLayout) setChart(topRow, botRow, plotStartCol, plotWidth, dayCount i
 	l.chartDayCount = dayCount
 }
 
-func (l *tuiLayout) hitChartCol(col, row int) (int, int, bool) {
+func (l *tuiLayout) chartBounds() (tuiGraphBounds, int, bool) {
 	for _, r := range l.regions {
 		if r.ChartDayCount <= 0 || r.ChartPlotWidth <= 0 || r.ChartTopRow <= 0 {
 			continue
 		}
-		if row >= r.ChartTopRow && row <= r.ChartBotRow && col >= r.ChartPlotStartCol && col < r.ChartPlotStartCol+r.ChartPlotWidth {
-			colOff := col - r.ChartPlotStartCol
-			return plotColToDayIdx(colOff, r.ChartPlotWidth, r.ChartDayCount), colOff, true
-		}
+		return tuiGraphBounds{
+			topRow:       r.ChartTopRow,
+			botRow:       r.ChartBotRow,
+			plotStartCol: r.ChartPlotStartCol,
+			plotWidth:    r.ChartPlotWidth,
+		}, r.ChartDayCount, true
 	}
 	if l.chartDayCount <= 0 || l.chartPlotWidth <= 0 || l.chartTopRow <= 0 {
+		return tuiGraphBounds{}, 0, false
+	}
+	return tuiGraphBounds{
+		topRow:       l.chartTopRow,
+		botRow:       l.chartBotRow,
+		plotStartCol: l.chartPlotStartCol,
+		plotWidth:    l.chartPlotWidth,
+	}, l.chartDayCount, true
+}
+
+func (l *tuiLayout) hitChartCol(col, row int) (int, int, bool) {
+	b, dayCount, ok := l.chartBounds()
+	if !ok || !b.contains(col, row) {
 		return -1, -1, false
 	}
-	if row < l.chartTopRow || row > l.chartBotRow {
-		return -1, -1, false
-	}
-	if col < l.chartPlotStartCol || col >= l.chartPlotStartCol+l.chartPlotWidth {
-		return -1, -1, false
-	}
-	colOff := col - l.chartPlotStartCol
-	return plotColToDayIdx(colOff, l.chartPlotWidth, l.chartDayCount), colOff, true
+	colOff := col - b.plotStartCol
+	return plotColToDayIdx(colOff, b.plotWidth, dayCount), colOff, true
 }
 
 func (l *tuiLayout) hitChartDay(col, row int) (int, bool) {
 	idx, _, ok := l.hitChartCol(col, row)
 	return idx, ok
+}
+
+// tuiGraphBounds describes the 1-based inclusive screen-row and plot-column
+// hit rectangle for an interactive TUI graph.
+type tuiGraphBounds struct {
+	topRow       int
+	botRow       int
+	plotStartCol int
+	plotWidth    int
+}
+
+func (b tuiGraphBounds) valid() bool {
+	return b.topRow > 0 && b.botRow >= b.topRow && b.plotStartCol > 0 && b.plotWidth > 0
+}
+
+func (b tuiGraphBounds) contains(col, row int) bool {
+	return b.valid() && row >= b.topRow && row <= b.botRow && col >= b.plotStartCol && col < b.plotStartCol+b.plotWidth
+}
+
+func (b tuiGraphBounds) clampPlotCol(col int) int {
+	if b.plotWidth <= 0 {
+		return 0
+	}
+	c := col - b.plotStartCol
+	if c < 0 {
+		return 0
+	}
+	if c >= b.plotWidth {
+		return b.plotWidth - 1
+	}
+	return c
+}
+
+// tuiIsPureMouseMotion reports whether ev is an SGR/X10 pointer motion event
+// (hover or drag, bit 5 = 32) and not a release or scroll wheel event.
+func tuiIsPureMouseMotion(ev tuiKeyEvent) bool {
+	return ev.kind == keyMouse && !ev.mouseRelease && (ev.mouseBtn&32) != 0 && (ev.mouseBtn&64) == 0
+}
+
+// tuiMouseWheelDir decodes an SGR mouse wheel button code (bit 6 = 64, with or
+// without shift/alt/ctrl modifiers). Returns (-1, true) for wheel up, (+1, true)
+// for wheel down, (0, true) for horizontal wheel (66/67, no-op), or (0, false)
+// when btn is not a wheel event.
+func tuiMouseWheelDir(btn int) (int, bool) {
+	if btn&64 == 0 {
+		return 0, false
+	}
+	switch btn & 3 {
+	case 0:
+		return -1, true
+	case 1:
+		return 1, true
+	default:
+		// Horizontal wheel (66/67) must never trigger tab switching.
+		return 0, true
+	}
+}
+
+// tuiGraphMouseState manages consistent hover, left-drag, edge-slam clamping,
+// lost-release recovery, and click-to-toggle-pin behavior across all three
+// interactive TUI graphs (SessionView, JobView, and 2:Usage 30-day trend).
+type tuiGraphMouseState struct {
+	dragging      bool
+	dragStartCol  int
+	dragStartRow  int
+	dragMoved     bool
+	preDragPinned bool
+	preDragCol    int
+	preDragDayIdx int
+}
+
+func (s *tuiGraphMouseState) reset() {
+	s.dragging = false
+	s.dragMoved = false
+}
+
+func (s *tuiGraphMouseState) handleMouse(ev tuiKeyEvent, b tuiGraphBounds, scrubCol *int, pinned *bool) bool {
+	return s.handle(ev, b, 0, scrubCol, nil, pinned)
+}
+
+func (s *tuiGraphMouseState) handleTrendMouse(ev tuiKeyEvent, b tuiGraphBounds, dayCount int, dayIdx, hoverCol *int, pinned *bool) bool {
+	return s.handle(ev, b, dayCount, hoverCol, dayIdx, pinned)
+}
+
+func (s *tuiGraphMouseState) handle(ev tuiKeyEvent, b tuiGraphBounds, dayCount int, scrubCol, dayIdx *int, pinned *bool) bool {
+	if ev.kind != keyMouse {
+		return false
+	}
+	if _, isWheel := tuiMouseWheelDir(ev.mouseBtn); isWheel {
+		return false
+	}
+	setCol := func(c int) {
+		*scrubCol = c
+		if dayIdx != nil && dayCount > 0 {
+			*dayIdx = plotColToDayIdx(c, b.plotWidth, dayCount)
+		}
+	}
+	clearCol := func() {
+		*scrubCol = -1
+		if dayIdx != nil {
+			*dayIdx = -1
+		}
+	}
+	if !b.valid() {
+		if ev.mouseRelease || tuiIsPureMouseMotion(ev) {
+			s.reset()
+			return false
+		}
+		if (ev.mouseBtn&3) == 0 && (ev.mouseBtn&32) == 0 {
+			s.reset()
+			if *pinned {
+				*pinned = false
+				clearCol()
+			}
+		}
+		return false
+	}
+
+	if ev.mouseRelease {
+		if !s.dragging {
+			return false
+		}
+		wasMoved := s.dragMoved || ev.mouseCol != s.dragStartCol || ev.mouseRow != s.dragStartRow
+		s.dragging = false
+		s.dragMoved = false
+		if wasMoved {
+			// Finished a drag: never trap the crosshair in pinned state.
+			*pinned = false
+			if b.contains(ev.mouseCol, ev.mouseRow) {
+				setCol(b.clampPlotCol(ev.mouseCol))
+			} else {
+				clearCol()
+			}
+			return true
+		}
+		// Clean single click without drag: toggle pin at clicked column.
+		col := b.clampPlotCol(ev.mouseCol)
+		samePinned := s.preDragPinned && (s.preDragCol == col ||
+			(s.preDragCol < 0 && dayIdx != nil && dayCount > 0 && s.preDragDayIdx == plotColToDayIdx(col, b.plotWidth, dayCount)))
+		if samePinned {
+			*pinned = false
+			clearCol()
+		} else {
+			*pinned = true
+			setCol(col)
+		}
+		return true
+	}
+
+	if tuiIsPureMouseMotion(ev) {
+		switch ev.mouseBtn & 3 {
+		case 0: // Left-button drag motion (e.g. btn=32)
+			if s.dragging {
+				// Any active left-drag motion marks this gesture as a drag (even if
+				// motion coalescing collapsed an out-and-back sweep to the start cell).
+				s.dragMoved = true
+				*pinned = false
+				setCol(b.clampPlotCol(ev.mouseCol))
+				return true
+			}
+			// Not an active drag from this graph (e.g. drag entered from outside or synthetic btn=32 hover).
+			if !*pinned {
+				if b.contains(ev.mouseCol, ev.mouseRow) {
+					setCol(ev.mouseCol - b.plotStartCol)
+				} else if *scrubCol >= 0 || (dayIdx != nil && *dayIdx >= 0) {
+					clearCol()
+				}
+			}
+			return true
+		case 3: // Normal hover motion with no button held (e.g. btn=35)
+			if s.dragging {
+				// Terminal lost the button-release event (e.g. slammed past window edge):
+				// recover immediately so the crosshair never stays stuck!
+				s.dragging = false
+				s.dragMoved = false
+				*pinned = false
+			}
+			if !*pinned {
+				if b.contains(ev.mouseCol, ev.mouseRow) {
+					setCol(ev.mouseCol - b.plotStartCol)
+				} else if *scrubCol >= 0 || (dayIdx != nil && *dayIdx >= 0) {
+					clearCol()
+				}
+			}
+			return true
+		default: // Middle/right drag motion
+			if s.dragging {
+				s.dragging = false
+				s.dragMoved = false
+			}
+			return true
+		}
+	}
+
+	// Left button press (btn=0, with or without modifier bits).
+	if (ev.mouseBtn&3) == 0 && (ev.mouseBtn&32) == 0 {
+		if b.contains(ev.mouseCol, ev.mouseRow) {
+			s.dragging = true
+			s.dragStartCol = ev.mouseCol
+			s.dragStartRow = ev.mouseRow
+			s.dragMoved = false
+			s.preDragPinned = *pinned
+			s.preDragCol = *scrubCol
+			if dayIdx != nil {
+				s.preDragDayIdx = *dayIdx
+			} else {
+				s.preDragDayIdx = -1
+			}
+			setCol(ev.mouseCol - b.plotStartCol)
+			return true
+		}
+		// Left click outside the graph unpins cleanly without requiring Esc/right-click.
+		s.reset()
+		if *pinned {
+			*pinned = false
+			clearCol()
+		}
+		return false
+	}
+
+	return false
 }
 
 func (l *tuiLayout) hitTab(col, row int) (tuiTab, bool) {
