@@ -12,8 +12,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"os/exec"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -121,6 +123,37 @@ func readFleetHostSSHAliases(path string) map[string]string {
 	return out
 }
 
+// stripSSHUser returns the host portion of an SSH spec (e.g. "user@host.ts.net"
+// -> "host.ts.net", "alice@100.64.0.2" -> "100.64.0.2").
+func stripSSHUser(target string) string {
+	t := strings.TrimSpace(target)
+	if idx := strings.LastIndex(t, "@"); idx >= 0 && idx+1 < len(t) {
+		t = t[idx+1:]
+	}
+	return strings.TrimSpace(t)
+}
+
+// isIPLiteral reports whether host (with optional IPv6 brackets) is a literal IP address.
+func isIPLiteral(host string) bool {
+	h := strings.TrimSpace(host)
+	if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") && len(h) >= 2 {
+		h = h[1 : len(h)-1]
+	}
+	_, err := netip.ParseAddr(h)
+	return err == nil
+}
+
+// remoteBedsideCacheHostKey returns an unambiguous normalized host identity for
+// cache lookup/storage/invalidation. Strips only an optional "user@" prefix and
+// IPv6 brackets, never shortening IP addresses or distinct FQDNs.
+func remoteBedsideCacheHostKey(host string) string {
+	h := strings.ToLower(stripSSHUser(host))
+	if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") && len(h) >= 2 {
+		h = h[1 : len(h)-1]
+	}
+	return h
+}
+
 // resolveRemoteBedsideSSHTarget maps a short fleet host name (e.g. "lin-omarchy")
 // to its configured SSH target using knownPeers and agent-coord's fleet/hosts
 // configuration, falling back to host itself when already a valid SSH target.
@@ -140,41 +173,80 @@ func resolveRemoteBedsideSSHTarget(host string, knownPeers []string) (string, er
 				return target, nil
 			}
 		}
-		if sh := strings.ToLower(shortFleetHost(h)); sh != "" {
-			if target, ok := aliases[sh]; ok {
-				if err := validateRemoteBedsideSSHTarget(target); err == nil {
-					return target, nil
+		hPart := stripSSHUser(h)
+		if !isIPLiteral(hPart) {
+			if sh := strings.ToLower(shortFleetHost(hPart)); sh != "" {
+				if target, ok := aliases[sh]; ok {
+					if err := validateRemoteBedsideSSHTarget(target); err == nil {
+						return target, nil
+					}
 				}
 			}
 		}
 	}
 
-	// 2. Match against knownPeers (e.g. TUI --hosts / fleetPeers) then discovered fleet hosts.
-	candidates := make([]string, 0, len(knownPeers)+8)
-	candidates = append(candidates, knownPeers...)
-	candidates = append(candidates, DiscoverFleetHosts(nil, "")...)
-
-	var shortMatch string
-	for _, peer := range candidates {
-		p := strings.TrimSpace(peer)
-		if p == "" || isLocalFleetTarget(p) {
-			continue
-		}
-		if strings.EqualFold(p, h) {
-			if err := validateRemoteBedsideSSHTarget(p); err != nil {
-				return "", err
-			}
-			return p, nil
-		}
-		if shortMatch == "" && fleetHostsMatch(p, h) {
-			shortMatch = p
-		}
+	// 2. Match against knownPeers first (explicit CLI/TUI peers), then fall back
+	// to discovered fleet hosts from env/config.toml. Within each tier:
+	//   a) exact string match
+	//   b) exact full host-part match (ignoring only username, e.g. 100.64.0.3 == alice@100.64.0.3)
+	//   c) unambiguous short-hostname match for non-IP hostnames only (never shorten IPs!)
+	hPart := stripSSHUser(h)
+	hIsIP := isIPLiteral(hPart)
+	hShort := ""
+	if !hIsIP {
+		hShort = strings.ToLower(shortFleetHost(hPart))
 	}
-	if shortMatch != "" {
-		if err := validateRemoteBedsideSSHTarget(shortMatch); err != nil {
-			return "", err
+
+	matchTier := func(peers []string) (string, bool, error) {
+		var hostPartMatch string
+		var shortMatches []string
+		seenShortTargets := map[string]bool{}
+		for _, peer := range peers {
+			p := strings.TrimSpace(peer)
+			if p == "" || isLocalFleetTarget(p) {
+				continue
+			}
+			if strings.EqualFold(p, h) {
+				if err := validateRemoteBedsideSSHTarget(p); err != nil {
+					return "", false, err
+				}
+				return p, true, nil
+			}
+			pPart := stripSSHUser(p)
+			if hostPartMatch == "" && strings.EqualFold(pPart, hPart) {
+				hostPartMatch = p
+				continue
+			}
+			if !hIsIP && hShort != "" && !isIPLiteral(pPart) {
+				if pShort := strings.ToLower(shortFleetHost(pPart)); pShort == hShort {
+					key := strings.ToLower(p)
+					if !seenShortTargets[key] {
+						seenShortTargets[key] = true
+						shortMatches = append(shortMatches, p)
+					}
+				}
+			}
 		}
-		return shortMatch, nil
+		if hostPartMatch != "" {
+			if err := validateRemoteBedsideSSHTarget(hostPartMatch); err != nil {
+				return "", false, err
+			}
+			return hostPartMatch, true, nil
+		}
+		if len(shortMatches) == 1 {
+			if err := validateRemoteBedsideSSHTarget(shortMatches[0]); err != nil {
+				return "", false, err
+			}
+			return shortMatches[0], true, nil
+		}
+		return "", false, nil
+	}
+
+	if target, ok, err := matchTier(knownPeers); err != nil || ok {
+		return target, err
+	}
+	if target, ok, err := matchTier(DiscoverFleetHosts(nil, "")); err != nil || ok {
+		return target, err
 	}
 	return h, nil
 }
@@ -605,10 +677,7 @@ type remoteBedsideCacheEntry struct {
 }
 
 func makeRemoteBedsideCacheKey(host, kind, id string, start, end int64, active bool) remoteBedsideCacheKey {
-	normHost := strings.ToLower(strings.TrimSpace(shortFleetHost(host)))
-	if normHost == "" {
-		normHost = strings.ToLower(strings.TrimSpace(host))
-	}
+	normHost := remoteBedsideCacheHostKey(host)
 	keyEnd := end
 	if active {
 		// Active jobs/sessions advance EndTS every second; ignore EndTS drift within the 5s TTL.
@@ -687,10 +756,7 @@ func remoteBedsideCachePut(host, kind, id string, start, end int64, active bool,
 // invalidateRemoteBedsideCache removes cached remote telemetry entries for one
 // (host, kind, id), called on `r` reload in Job View or Session View.
 func invalidateRemoteBedsideCache(host, kind, id string) {
-	normHost := strings.ToLower(strings.TrimSpace(shortFleetHost(host)))
-	if normHost == "" {
-		normHost = strings.ToLower(strings.TrimSpace(host))
-	}
+	normHost := remoteBedsideCacheHostKey(host)
 	normID := strings.TrimSpace(id)
 	remoteBedsideCacheMu.Lock()
 	defer remoteBedsideCacheMu.Unlock()
@@ -708,41 +774,75 @@ func clearRemoteBedsideCache() {
 	remoteBedsideCacheMu.Unlock()
 }
 
+type hostReplacement struct {
+	raw   string
+	alias string
+}
+
+func appendHostReplacements(dst []hostReplacement, raw, aliasHost string, r *tuiPrivacyRedactor) []hostReplacement {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return dst
+	}
+	repl := aliasHost
+	if repl == "" && r != nil {
+		repl = r.host(raw)
+	}
+	if repl == "" {
+		return dst
+	}
+	add := func(s string) {
+		s = strings.TrimSpace(s)
+		if s == "" || s == repl {
+			return
+		}
+		dst = append(dst, hostReplacement{raw: s, alias: repl})
+	}
+	add(raw)
+	hostPart := stripSSHUser(raw)
+	if hostPart != "" && hostPart != raw {
+		add(hostPart)
+	}
+	// Only add shortened label for non-IP hostnames so IPv4 octets (e.g. "100")
+	// never corrupt percentages or numeric text.
+	if hostPart != "" && !isIPLiteral(hostPart) {
+		if sh := shortFleetHost(hostPart); sh != "" && sh != hostPart && sh != raw {
+			add(sh)
+		}
+	}
+	return dst
+}
+
+func applyHostReplacementsLongestFirst(text string, reps []hostReplacement) string {
+	if text == "" || len(reps) == 0 {
+		return text
+	}
+	sort.Slice(reps, func(i, j int) bool {
+		if len(reps[i].raw) != len(reps[j].raw) {
+			return len(reps[i].raw) > len(reps[j].raw)
+		}
+		return reps[i].raw < reps[j].raw
+	})
+	out := text
+	seen := make(map[string]bool, len(reps))
+	for _, rep := range reps {
+		if rep.raw == "" || seen[rep.raw] {
+			continue
+		}
+		seen[rep.raw] = true
+		out = strings.ReplaceAll(out, rep.raw, rep.alias)
+	}
+	return out
+}
+
 // scrubRemoteHostInError replaces any occurrences of rawSSHTarget, rawHost, or
-// shortHost with aliasHost before applying generic privacy text scrubbing.
+// non-IP shortHost longest-first with aliasHost before generic privacy scrubbing.
 func scrubRemoteHostInError(errText, rawHost, rawSSHTarget, aliasHost string, r *tuiPrivacyRedactor) string {
 	if errText == "" || r == nil || r.level <= 0 {
 		return errText
 	}
-	out := errText
-	replaceTarget := func(raw string) {
-		raw = strings.TrimSpace(raw)
-		if raw == "" || raw == aliasHost {
-			return
-		}
-		repl := aliasHost
-		if repl == "" {
-			repl = r.host(raw)
-		}
-		if repl != "" {
-			out = strings.ReplaceAll(out, raw, repl)
-		}
-	}
-	// Replace longest/most-specific forms first (e.g. user@host.ts.net before host).
-	if rawSSHTarget != "" {
-		replaceTarget(rawSSHTarget)
-		if _, after, ok := strings.Cut(rawSSHTarget, "@"); ok && after != "" {
-			replaceTarget(after)
-		}
-		if sh := shortFleetHost(rawSSHTarget); sh != "" {
-			replaceTarget(sh)
-		}
-	}
-	if rawHost != "" {
-		replaceTarget(rawHost)
-		if sh := shortFleetHost(rawHost); sh != "" {
-			replaceTarget(sh)
-		}
-	}
-	return r.scrubText(out)
+	var reps []hostReplacement
+	reps = appendHostReplacements(reps, rawSSHTarget, aliasHost, r)
+	reps = appendHostReplacements(reps, rawHost, aliasHost, r)
+	return r.scrubText(applyHostReplacementsLongestFirst(errText, reps))
 }

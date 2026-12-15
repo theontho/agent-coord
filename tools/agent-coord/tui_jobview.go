@@ -2059,18 +2059,23 @@ func jobViewRenderFallbackPanel(job TuiJobSummary, errMsg string, displayHost st
 		noteLines = []string{styledNote}
 	}
 
-	if len(rows) >= midH {
-		rows = rows[:max(0, midH-1)]
+	// Reserve room for all wrapped diagnostic lines before truncating summary rows
+	// (keeping at least the top summary rule when midH >= 2).
+	maxNoteRows := midH
+	if midH >= 2 {
+		maxNoteRows = midH - 1
 	}
-	if midH >= 2 && len(rows) < midH-len(noteLines) {
+	if len(noteLines) > maxNoteRows {
+		noteLines = noteLines[:maxNoteRows]
+	}
+	maxSummaryRows := midH - len(noteLines)
+	if len(rows) > maxSummaryRows {
+		rows = rows[:max(0, maxSummaryRows)]
+	}
+	if len(rows) > 0 && len(rows)+len(noteLines) < midH {
 		rows = append(rows, "")
 	}
-	for _, nl := range noteLines {
-		if len(rows) >= midH {
-			break
-		}
-		rows = append(rows, nl)
-	}
+	rows = append(rows, noteLines...)
 
 	out := make([]string, 0, midH)
 	for _, r := range rows {

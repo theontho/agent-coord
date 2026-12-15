@@ -859,3 +859,99 @@ func TestRemoteBedsideCachedFastPathNeverDials(t *testing.T) {
 		t.Fatal("expected expired session cache miss")
 	}
 }
+
+func TestRemoteBedsideCopilotReviewRegressions(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("AGENT_COORD_CONFIG", filepath.Join(home, "nonexistent.toml"))
+	t.Setenv("AGENT_COORD_FLEET_HOSTS", "")
+
+	savedHost := fleetHostnameFn
+	clearRemoteBedsideCache()
+	resetFleetHostnameCache()
+	resetFleetConfigHostsCache()
+	t.Cleanup(func() {
+		fleetHostnameFn = savedHost
+		clearRemoteBedsideCache()
+		resetFleetHostnameCache()
+		resetFleetConfigHostsCache()
+	})
+	fleetHostnameFn = func() (string, error) { return "mac-work.local", nil }
+
+	// 1. IPv4 peers must match full host part and NEVER shorten 100.64.0.x -> "100".
+	ipPeers := []string{"alice@100.64.0.2", "alice@100.64.0.3"}
+	got, err := resolveRemoteBedsideSSHTarget("100.64.0.3", ipPeers)
+	if err != nil || got != "alice@100.64.0.3" {
+		t.Fatalf("resolve 100.64.0.3 = (%q, %v), want alice@100.64.0.3", got, err)
+	}
+	got, err = resolveRemoteBedsideSSHTarget("100.64.0.4", ipPeers)
+	if err != nil || got != "100.64.0.4" {
+		t.Fatalf("resolve unknown IP 100.64.0.4 = (%q, %v), want 100.64.0.4", got, err)
+	}
+	// Ambiguous short hostname across two distinct FQDNs must not arbitrarily pick the first.
+	ambigPeers := []string{"alice@compute.lab.internal", "bob@compute.prod.internal"}
+	got, err = resolveRemoteBedsideSSHTarget("compute", ambigPeers)
+	if err != nil || got != "compute" {
+		t.Fatalf("resolve ambiguous short name = (%q, %v), want compute", got, err)
+	}
+
+	// 2. Cache keys & invalidation must isolate distinct IPv4 hosts (100.64.0.2 vs 100.64.0.3).
+	hist2 := &BedsideHistory{Start: 1000, Step: 1, NB: 1, Tier: "1s", Series: []BedsideHistorySeries{{Name: "cpu", Scale: 10, Buckets: []BedsideHistoryBucket{{Valid: true, Avg: 20}}}}}
+	hist3 := &BedsideHistory{Start: 1000, Step: 1, NB: 1, Tier: "1s", Series: []BedsideHistorySeries{{Name: "cpu", Scale: 10, Buckets: []BedsideHistoryBucket{{Valid: true, Avg: 80}}}}}
+	remoteBedsideCachePut("user@100.64.0.2", "job", "L1", 1000, 1100, false, hist2, BedsideInfo{Host: "box2", Cores: 8}, "user@100.64.0.2")
+	remoteBedsideCachePut("user@100.64.0.3", "job", "L1", 1000, 1100, false, hist3, BedsideInfo{Host: "box3", Cores: 16}, "user@100.64.0.3")
+
+	gotH2, gotI2, gotT2, ok2 := remoteBedsideCacheGet("100.64.0.2", "job", "L1", 1000, 1100, false)
+	gotH3, gotI3, gotT3, ok3 := remoteBedsideCacheGet("100.64.0.3", "job", "L1", 1000, 1100, false)
+	if !ok2 || !ok3 || gotI2.Host != "box2" || gotI3.Host != "box3" || gotT2 != "user@100.64.0.2" || gotT3 != "user@100.64.0.3" || gotH2 == gotH3 {
+		t.Fatalf("IPv4 cache entries collided: (%+v, %q, %v) vs (%+v, %q, %v)", gotI2, gotT2, ok2, gotI3, gotT3, ok3)
+	}
+	invalidateRemoteBedsideCache("100.64.0.2", "job", "L1")
+	if _, _, _, still2 := remoteBedsideCacheGet("100.64.0.2", "job", "L1", 1000, 1100, false); still2 {
+		t.Fatal("expected 100.64.0.2 cache entry to be invalidated")
+	}
+	if _, _, _, still3 := remoteBedsideCacheGet("100.64.0.3", "job", "L1", 1000, 1100, false); !still3 {
+		t.Fatal("invalidating 100.64.0.2 must not evict 100.64.0.3")
+	}
+
+	// 3. Longest-first notice redaction prevents short peer "compute" from breaking
+	// full target "compute.private.example.com" scrubbing, and IP targets never touch "100%".
+	for _, level := range []int{1, 2} {
+		m := newTuiModel(&Args{Privacy: level}, &ElasticConfig{})
+		m.snap.host = "mac-work"
+		m.fleetPeers = []string{"compute", "alice@100.64.0.2"}
+		m.openSessionViewFromTab(LinkedSession{Host: "compute", Kind: "codex", Session: "s1", FirstTS: 1000, LastTS: 1100})
+		m.sessionViewSeries = &TuiSessionSeries{
+			SessionID: "s1", Host: "compute", SSHTarget: "mac@compute.private.example.com",
+			Loaded:  true,
+			HostErr: "ssh mac@compute.private.example.com: connection refused (100% packet loss)",
+		}
+		m.sessionViewNeedsFetch = false
+		m.handleSessionViewKey(tuiKeyEvent{kind: keyChar, ch: 'g'})
+		scrubbed := m.displayFooterNotice()
+		if strings.Contains(scrubbed, "private.example.com") || strings.Contains(scrubbed, "compute") {
+			t.Fatalf("privacy=%d leaked domain or host in notice: %q", level, scrubbed)
+		}
+		if !strings.Contains(scrubbed, "100% packet loss") {
+			t.Fatalf("privacy=%d corrupted numeric text with IPv4 octet: %q", level, scrubbed)
+		}
+	}
+
+	// 4. Tight Job View fallback panel reserves enough rows for multi-line wrapped errors.
+	tightJob := TuiJobSummary{
+		ID: "L99", Host: "lin-omarchy", State: "DONE",
+		CoresAvg: 4.0, ResCores: 8.0, MemPeakBytes: 4 * GiB, ResMemBytes: 8 * GiB,
+		HasGPU: true, GPUSMAvg: 50, EnergyTotalWh: 2.5, WattsAvg: 80,
+		WaitSec: 5, IOReadBytes: 10 * MiB, HasPSI: true, PSICPUS: 1.2,
+	}
+	longErr := "ssh mac@lin-omarchy.taile584c3.ts.net: /home/mac/.local/bin/bedside: command not found"
+	fbLines := jobViewRenderFallbackPanel(tightJob, longErr, "lin-omarchy", true, 56, 6, makeTuiPalette(false))
+	fbOut := stripANSI(strings.Join(fbLines, "\n"))
+	if len(fbLines) != 6 {
+		t.Fatalf("expected exact midH=6 lines, got %d", len(fbLines))
+	}
+	if !strings.Contains(fbOut, "command not found") {
+		t.Fatalf("tight fallback panel dropped wrapped error tail:\n%s", fbOut)
+	}
+}

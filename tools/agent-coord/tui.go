@@ -3874,15 +3874,13 @@ func (m *tuiModel) displayFooterNotice() string {
 	if r == nil {
 		r = newTuiPrivacyRedactor(m.privacy)
 	}
+	var reps []hostReplacement
 	if m.hostFilter != "" {
-		notice = strings.ReplaceAll(notice, m.hostFilter, r.host(m.hostFilter))
-		if sh := shortFleetHost(m.hostFilter); sh != "" && sh != m.hostFilter {
-			notice = strings.ReplaceAll(notice, sh, r.host(sh))
-		}
+		reps = appendHostReplacements(reps, m.hostFilter, r.host(m.hostFilter), r)
 	}
 	for _, peer := range m.fleetPeers {
 		if peer = strings.TrimSpace(peer); peer != "" && !isLocalFleetTarget(peer) {
-			notice = scrubRemoteHostInError(notice, peer, peer, r.host(peer), r)
+			reps = appendHostReplacements(reps, peer, r.host(peer), r)
 		}
 	}
 	if m.jobViewOpen {
@@ -3890,20 +3888,20 @@ func (m *tuiModel) displayFooterNotice() string {
 		if m.jobViewSeries != nil {
 			target = m.jobViewSeries.SSHTarget
 		}
-		if m.jobViewJob.Host != "" || target != "" {
-			notice = scrubRemoteHostInError(notice, m.jobViewJob.Host, target, r.host(firstNonEmpty(m.jobViewJob.Host, target)), r)
-		}
+		alias := r.host(firstNonEmpty(m.jobViewJob.Host, target))
+		reps = appendHostReplacements(reps, target, alias, r)
+		reps = appendHostReplacements(reps, m.jobViewJob.Host, alias, r)
 	}
 	if m.sessionViewOpen {
 		var target string
 		if m.sessionViewSeries != nil {
 			target = m.sessionViewSeries.SSHTarget
 		}
-		if m.sessionViewSession.Host != "" || target != "" {
-			notice = scrubRemoteHostInError(notice, m.sessionViewSession.Host, target, r.host(firstNonEmpty(m.sessionViewSession.Host, target)), r)
-		}
+		alias := r.host(firstNonEmpty(m.sessionViewSession.Host, target))
+		reps = appendHostReplacements(reps, target, alias, r)
+		reps = appendHostReplacements(reps, m.sessionViewSession.Host, alias, r)
 	}
-	return r.scrubText(notice)
+	return r.scrubText(applyHostReplacementsLongestFirst(notice, reps))
 }
 
 func (m *tuiModel) hostCapacityFor(host string) (float64, int64) {
