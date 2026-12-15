@@ -524,15 +524,30 @@ func TestTuiDevBannerLocalTimeAndLiveAge(t *testing.T) {
 		t.Fatalf("narrow dev bar after tick = %q, want 21:55 (2h5m ago)", narrowBar2)
 	}
 
-	// applyStatusMsg redraws during the first minute when build age ticks per-second.
+	// applyStatusMsg redraws on idle same-minute ticks only when the displayed
+	// build age actually changes (clearing leases so the lease path does not mask it).
+	m.snap.status["leases"] = nil
 	m.snap.loadedStatus = true
-	m.snap.now = built.Add(10 * time.Second).Unix()
+	m.snap.now = built.Add(10 * time.Second).Unix() // 05:55:17
+	if m.applyStatusMsg(tuiStatusMsg{st: m.snap.status, now: built.Add(10 * time.Second).Unix()}) {
+		t.Fatal("expected idle same-second poll not to trigger redraw")
+	}
 	if !m.applyStatusMsg(tuiStatusMsg{st: m.snap.status, now: built.Add(11 * time.Second).Unix()}) {
 		t.Fatal("expected applyStatusMsg to trigger redraw when <60s build age advances")
 	}
 	secBar := stripANSI(strings.Split(m.renderFrame(150, 42, false), "\n")[0])
 	if !strings.Contains(secBar, "(11s ago)") {
 		t.Fatalf("expected live second-level build age in dev bar, got %q", secBar)
+	}
+	// After 60s, same-minute polls with unchanged minute age must not trigger idle redraws.
+	m.snap.now = built.Add(2*time.Minute + 10*time.Second).Unix() // 05:57:17 ("2m ago")
+	if m.applyStatusMsg(tuiStatusMsg{st: m.snap.status, now: built.Add(2*time.Minute + 11*time.Second).Unix()}) {
+		t.Fatal("expected idle poll with unchanged >60s build age not to trigger redraw")
+	}
+	// Crossing the build's own minute boundary within the same wall-clock minute triggers redraw.
+	m.snap.now = built.Add(2*time.Minute - time.Second).Unix() // 05:57:06 ("1m ago")
+	if !m.applyStatusMsg(tuiStatusMsg{st: m.snap.status, now: built.Add(2 * time.Minute).Unix()}) {
+		t.Fatal("expected idle poll crossing build age minute boundary (1m -> 2m) to trigger redraw")
 	}
 }
 
