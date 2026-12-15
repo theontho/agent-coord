@@ -1002,6 +1002,10 @@ func TestFleetReviewRegressions(t *testing.T) {
 			Version: usageRollupVersion, GeneratedAt: now, Host: "lin-box-a",
 			Daily: []UsageRollupRow{{Day: today, Kind: "codex", Model: "gpt-5.4", Repo: "beta-engine", Input: 4000, Output: 1000, Turns: 5}},
 		},
+		"lin-box-b": {
+			Version: usageRollupVersion, GeneratedAt: now, Host: "lin-box-b",
+			Daily: []UsageRollupRow{{Day: today, Kind: "grok", Model: "grok-4", Repo: "gamma-ml", Input: 500, Output: 200, Turns: 1}},
+		},
 	}
 	staleMsg := tuiUsageMsg{
 		seq:        1,
@@ -1049,5 +1053,124 @@ func TestFleetReviewRegressions(t *testing.T) {
 	localM := newTuiModel(&Args{UsageBy: "host"}, &ElasticConfig{})
 	if localM.usageBy() != "agent" {
 		t.Fatalf("expected --by host without remote fleet to fall back to agent, got %q", localM.usageBy())
+	}
+
+	// 4. Copilot Thread 1: MergeFleetLinkedReports derives filtered PR membership & totals from sessions
+	// rather than comparing pr-coord worktree names in LinkedPR.Agents against agent kinds.
+	c10 := 10.0
+	c20 := 20.0
+	prRep := LinkedUsageReport{
+		SinceSec: 7 * 86400,
+		Sessions: []LinkedSession{
+			{Host: "lin-box-a", Kind: "claude", Session: "s-c1", Repo: "demo", LastTS: now - 10, TotalUsage: TokenUsage{Input: 1000, Cost: &c10}, LinkedPRs: []string{"demo#7"}},
+			{Host: "lin-box-a", Kind: "codex", Session: "s-x1", Repo: "demo", LastTS: now - 20, TotalUsage: TokenUsage{Input: 2000, Cost: &c20}, LinkedPRs: []string{"demo#7", "demo#8"}},
+		},
+		PRs: []LinkedPR{
+			{Key: "demo#7", Project: "demo", Number: 7, Title: "Shared PR", Stage: "ready", Agents: []string{"worktree-slot-1"}, SessionCount: 2, Usage: TokenUsage{Input: 3000}},
+			{Key: "demo#8", Project: "demo", Number: 8, Title: "Codex Only PR", Stage: "open", Agents: nil, SessionCount: 1, Usage: TokenUsage{Input: 2000}},
+		},
+	}
+	claudePRs := MergeFleetLinkedReports([]LinkedUsageReport{prRep}, 7*86400, "claude")
+	if len(claudePRs.PRs) != 1 || claudePRs.PRs[0].Key != "demo#7" || claudePRs.PRs[0].SessionCount != 1 || claudePRs.PRs[0].Usage.Total() != 1000 {
+		t.Fatalf("expected only claude's contribution to demo#7 (and demo#8 excluded), got %+v", claudePRs.PRs)
+	}
+
+	// 5. Copilot Thread 2: untruncated allLinked preserves sessions beyond 150 cutoff before AgentFilter.
+	many := make([]LinkedSession, 0, 170)
+	for i := 0; i < 160; i++ {
+		many = append(many, LinkedSession{Host: "lin-box-a", Kind: "claude", Session: fmt.Sprintf("c-%03d", i), LastTS: now - int64(i)})
+	}
+	for i := 0; i < 5; i++ {
+		many = append(many, LinkedSession{Host: "lin-box-b", Kind: "grok", Session: fmt.Sprintf("g-%02d", i), LastTS: now - 500 - int64(i)})
+	}
+	untruncated := mergeFleetLinkedReports([]LinkedUsageReport{{SinceSec: 7 * 86400, Sessions: many}}, 7*86400, "", 0)
+	if len(untruncated.Sessions) != 165 {
+		t.Fatalf("expected untruncated allLinked to keep 165 sessions, got %d", len(untruncated.Sessions))
+	}
+	grokFiltered := mergeFleetLinkedReports([]LinkedUsageReport{untruncated}, 7*86400, "grok", maxFleetLinkedSessions)
+	if len(grokFiltered.Sessions) != 5 {
+		t.Fatalf("expected all 5 grok sessions after filtering untruncated allLinked, got %d", len(grokFiltered.Sessions))
+	}
+
+	// 6. Copilot Thread 3: resliceFleetSnapshotFromRollups narrows linked sessions/jobs and clears on widening.
+	baseSnap := FleetSnapshot{
+		FetchedAt: now,
+		SinceSec:  7 * 86400,
+		Hosts:     []FleetHostSummary{{Host: "lin-box-a", Online: true}},
+		allLinked: LinkedUsageReport{
+			SinceSec: 7 * 86400,
+			Sessions: []LinkedSession{
+				{Host: "lin-box-a", Kind: "claude", Session: "recent-12h", LastTS: now - 12*3600},
+				{Host: "lin-box-a", Kind: "claude", Session: "old-4d", LastTS: now - 4*86400},
+			},
+		},
+		RecentJobs: []TuiJobSummary{
+			{ID: "J-12h", Host: "lin-box-a", EndTS: now - 12*3600},
+			{ID: "J-4d", Host: "lin-box-a", EndTS: now - 4*86400},
+		},
+	}
+	narrowed := resliceFleetSnapshotFromRollups(baseSnap, map[string]UsageRollup{}, FleetOptions{SinceSec: 86400, By: "agent"}, now)
+	if len(narrowed.Linked.Sessions) != 1 || narrowed.Linked.Sessions[0].Session != "recent-12h" {
+		t.Fatalf("narrowed 24h reslice retained out-of-window session: %+v", narrowed.Linked.Sessions)
+	}
+	if len(narrowed.RecentJobs) != 1 || narrowed.RecentJobs[0].ID != "J-12h" {
+		t.Fatalf("narrowed 24h reslice retained out-of-window job: %+v", narrowed.RecentJobs)
+	}
+	widened := resliceFleetSnapshotFromRollups(baseSnap, map[string]UsageRollup{}, FleetOptions{SinceSec: 30 * 86400, By: "agent"}, now)
+	if len(widened.Linked.Sessions) != 0 || len(widened.RecentJobs) != 0 || widened.Linked.SinceSec != 7*86400 {
+		t.Fatalf("widened 30d reslice should not claim 7d linked/jobs cover 30d: linked=%+v jobs=%+v", widened.Linked, widened.RecentJobs)
+	}
+
+	// 7. Copilot Thread 4: stale Fleet applyUsageMsg arriving after user toggled to Local mode
+	// must NOT install remote sessions, jobs, quotas, or org credits into Local view.
+	mStaleMode := buildFleetAllTabsTestModel(now, false)
+	mStaleMode.localQuotas = []AccountQuota{{Name: "local-only", Provider: "claude", Host: "mac-work"}}
+	mStaleMode.snap.quotas = append([]AccountQuota(nil), mStaleMode.localQuotas...)
+	mStaleMode.localOrgCredits = nil
+	mStaleMode.snap.orgCredits = nil
+	fleetLateMsg := tuiUsageMsg{
+		seq:        2,
+		by:         "agent",
+		sinceLbl:   "7d",
+		fleet:      true,
+		linked:     mStaleMode.localLinked,
+		recentJobs: mStaleMode.localRecentJobs,
+		fleetSnap:  buildFleetAllTabsTestModel(now, true).snap.fleet,
+		now:        now,
+	}
+	mStaleMode.applyUsageMsg(fleetLateMsg, 2, &lastScan)
+	if len(mStaleMode.snap.linked.Sessions) != 1 || mStaleMode.snap.linked.Sessions[0].Host != "mac-work" {
+		t.Fatalf("late fleet refresh installed remote sessions into Local mode: %+v", mStaleMode.snap.linked.Sessions)
+	}
+	if len(mStaleMode.snap.quotas) != 1 || mStaleMode.snap.quotas[0].Name != "local-only" || mStaleMode.snap.orgCredits != nil {
+		t.Fatalf("late fleet refresh installed remote quotas/credits into Local mode: q=%+v oc=%+v", mStaleMode.snap.quotas, mStaleMode.snap.orgCredits)
+	}
+
+	// 8. Copilot Thread 5: remote-only fleet excludes local org credits when includeLocal=false.
+	remoteCredits := &OrgCreditReport{
+		FetchedAt: now,
+		Accounts: []OrgCreditAccount{
+			{Name: "peer-org", Provider: "copilot", Org: "PeerCo", Host: "lin-box-a", Status: "ok", UsedUSD: 50},
+		},
+	}
+	localOnlyCredits := &OrgCreditReport{
+		FetchedAt: now,
+		Accounts: []OrgCreditAccount{
+			{Name: "local-org", Provider: "claude", Org: "LocalCo", Host: "mac-work", Status: "ok", UsedUSD: 99},
+		},
+	}
+	mergedRemoteOnly := tuiMergeFleetAndLocalOrgCredits(remoteCredits, localOnlyCredits, "mac-work", false)
+	if mergedRemoteOnly == nil || len(mergedRemoteOnly.Accounts) != 1 || mergedRemoteOnly.Accounts[0].Name != "peer-org" || mergedRemoteOnly.TotalUsedUSD != 50 {
+		t.Fatalf("remote-only fleet included unselected local org credits: %+v", mergedRemoteOnly)
+	}
+
+	// 9. Copilot Thread 6: toggling Fleet OFF unconditionally clears fleet-only quotas & org credits
+	// even when local quotas are empty and local orgCredits is nil.
+	mClear := buildFleetAllTabsTestModel(now, true)
+	mClear.localQuotas = nil
+	mClear.localOrgCredits = nil
+	mClear.handleKey(tuiKeyEvent{kind: keyChar, ch: 'f'})
+	if len(mClear.snap.quotas) != 0 || mClear.snap.orgCredits != nil {
+		t.Fatalf("toggling Fleet OFF left remote-only quotas/credits when local was empty: q=%+v oc=%+v", mClear.snap.quotas, mClear.snap.orgCredits)
 	}
 }

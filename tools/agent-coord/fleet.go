@@ -267,15 +267,16 @@ type FleetSnapshot struct {
 
 // FleetOptions configures CollectFleet and FleetCache lookups.
 type FleetOptions struct {
-	Hosts         []string      // optional pre-resolved host list
-	ExplicitHosts string        // raw comma-separated --hosts value
-	SinceSec      float64       // usage window in seconds (default 7d)
-	By            string        // grouping: agent, model, repo, day (default agent)
-	AgentFilter   string        // optional agent kind filter
-	Timeout       time.Duration // per-host timeout (default DefaultFleetTimeout)
-	LocalScan     bool          // pass --local to remote agent-coord usage calls
-	LocalTracker  *UsageTracker // optional tracker to reuse for local collection
-	Now           int64         // unix timestamp; 0 uses int64(nowFn())
+	Hosts             []string      // optional pre-resolved host list
+	ExplicitHosts     string        // raw comma-separated --hosts value
+	SinceSec          float64       // usage window in seconds (default 7d)
+	By                string        // grouping: agent, model, repo, day, host (default agent)
+	AgentFilter       string        // optional agent kind filter
+	Timeout           time.Duration // per-host timeout (default DefaultFleetTimeout)
+	LocalScan         bool          // pass --local to remote agent-coord usage calls
+	LocalTracker      *UsageTracker // optional tracker to reuse for local collection
+	RequireWindowSync bool          // require linked sessions/jobs window to match SinceSec (bypass rollup reslice when window differs)
+	Now               int64         // unix timestamp; 0 uses int64(nowFn())
 }
 
 // ---------------------------------------------------------------- host discovery
@@ -2200,16 +2201,52 @@ func MergeFleetOrgCredits(byHost []fleetHostOrgCredits) *OrgCreditReport {
 	return rep
 }
 
+const maxFleetLinkedSessions = 150
+
 // MergeFleetLinkedReports merges LinkedUsageReports from multiple hosts,
 // preserving each session's Host, optionally filtering by agentFilter, and
 // combining PR metrics across hosts.
 func MergeFleetLinkedReports(reports []LinkedUsageReport, sinceSec float64, agentFilter string) LinkedUsageReport {
+	return mergeFleetLinkedReports(reports, sinceSec, agentFilter, maxFleetLinkedSessions)
+}
+
+func mergeFleetLinkedReports(reports []LinkedUsageReport, sinceSec float64, agentFilter string, maxSessions int) LinkedUsageReport {
 	fa := strings.ToLower(strings.TrimSpace(agentFilter))
 	if fa == "all" {
 		fa = ""
 	}
 	var sessions []LinkedSession
 	prMap := map[string]*LinkedPR{}
+	prMeta := map[string]*LinkedPR{}
+
+	mergePRMeta := func(dst *LinkedPR, p LinkedPR) {
+		if dst.Project == "" {
+			dst.Project = p.Project
+		}
+		if dst.Number == 0 {
+			dst.Number = p.Number
+		}
+		if dst.Title == "" {
+			dst.Title = p.Title
+		}
+		if dst.Stage == "" {
+			dst.Stage = p.Stage
+		}
+		dst.PRCoordCerts += p.PRCoordCerts
+		dst.PRCoordRuns += p.PRCoordRuns
+		agentSeen := map[string]bool{}
+		for _, ag := range dst.Agents {
+			agentSeen[ag] = true
+		}
+		for _, ag := range p.Agents {
+			if !agentSeen[ag] {
+				agentSeen[ag] = true
+				dst.Agents = append(dst.Agents, ag)
+			}
+		}
+		sort.Strings(dst.Agents)
+	}
+
 	for _, rep := range reports {
 		for _, s := range rep.Sessions {
 			if fa != "" && !strings.EqualFold(s.Kind, fa) {
@@ -2218,17 +2255,27 @@ func MergeFleetLinkedReports(reports []LinkedUsageReport, sinceSec float64, agen
 			sessions = append(sessions, s)
 		}
 		for _, p := range rep.PRs {
-			if fa != "" && len(p.Agents) > 0 {
-				matched := false
-				for _, ag := range p.Agents {
-					if strings.EqualFold(ag, fa) {
-						matched = true
-						break
+			if fa != "" {
+				// Record PR metadata only; filtered PR membership & totals are derived
+				// directly from matching coding-agent sessions below (since LinkedPR.Agents
+				// stores pr-coord worktree names, not coding-agent kinds).
+				meta := prMeta[p.Key]
+				if meta == nil {
+					cp := LinkedPR{
+						Key:          p.Key,
+						Project:      p.Project,
+						Number:       p.Number,
+						Title:        p.Title,
+						Stage:        p.Stage,
+						PRCoordCerts: p.PRCoordCerts,
+						PRCoordRuns:  p.PRCoordRuns,
+						Agents:       append([]string(nil), p.Agents...),
 					}
+					prMeta[p.Key] = &cp
+				} else {
+					mergePRMeta(meta, p)
 				}
-				if !matched {
-					continue
-				}
+				continue
 			}
 			acc := prMap[p.Key]
 			if acc == nil {
@@ -2239,12 +2286,7 @@ func MergeFleetLinkedReports(reports []LinkedUsageReport, sinceSec float64, agen
 				prMap[p.Key] = &cp
 				continue
 			}
-			if acc.Title == "" {
-				acc.Title = p.Title
-			}
-			if acc.Stage == "" {
-				acc.Stage = p.Stage
-			}
+			mergePRMeta(acc, p)
 			acc.SessionCount += p.SessionCount
 			acc.SubagentCount += p.SubagentCount
 			acc.Usage.Input += p.Usage.Input
@@ -2257,19 +2299,6 @@ func MergeFleetLinkedReports(reports []LinkedUsageReport, sinceSec float64, agen
 			acc.CoordJobCount += p.CoordJobCount
 			acc.CoordCoreSec += p.CoordCoreSec
 			acc.CoordOOMs += p.CoordOOMs
-			acc.PRCoordCerts += p.PRCoordCerts
-			acc.PRCoordRuns += p.PRCoordRuns
-			agentSeen := map[string]bool{}
-			for _, ag := range acc.Agents {
-				agentSeen[ag] = true
-			}
-			for _, ag := range p.Agents {
-				if !agentSeen[ag] {
-					agentSeen[ag] = true
-					acc.Agents = append(acc.Agents, ag)
-				}
-			}
-			sort.Strings(acc.Agents)
 			sessSeen := map[string]bool{}
 			for _, sid := range acc.LinkedSessions {
 				sessSeen[sid] = true
@@ -2283,6 +2312,56 @@ func MergeFleetLinkedReports(reports []LinkedUsageReport, sinceSec float64, agen
 			sort.Strings(acc.LinkedSessions)
 		}
 	}
+
+	if fa != "" {
+		// Derive PR membership, usage, subagent, and job metrics from the
+		// filtered sessions matching agentFilter.
+		for _, s := range sessions {
+			if len(s.LinkedPRs) == 0 {
+				continue
+			}
+			sid := s.Kind + ":" + s.Session
+			for _, prKey := range s.LinkedPRs {
+				acc := prMap[prKey]
+				if acc == nil {
+					if meta, ok := prMeta[prKey]; ok {
+						cp := *meta
+						cp.Agents = append([]string(nil), meta.Agents...)
+						acc = &cp
+					} else {
+						acc = &LinkedPR{Key: prKey}
+					}
+					prMap[prKey] = acc
+				}
+				acc.SessionCount++
+				acc.SubagentCount += s.SubagentCount
+				acc.Usage.Input += s.TotalUsage.Input
+				acc.Usage.Output += s.TotalUsage.Output
+				acc.Usage.CacheRead += s.TotalUsage.CacheRead
+				acc.Usage.CacheWrite += s.TotalUsage.CacheWrite
+				acc.Usage.Reasoning += s.TotalUsage.Reasoning
+				acc.Usage.Turns += s.TotalUsage.Turns
+				addCostPtr(&acc.Usage.Cost, s.TotalUsage.Cost)
+				acc.CoordJobCount += s.CoordJobCount
+				acc.CoordCoreSec += s.CoordCoreSec
+				acc.CoordOOMs += s.CoordOOMs
+				found := false
+				for _, existing := range acc.LinkedSessions {
+					if existing == sid {
+						found = true
+						break
+					}
+				}
+				if !found {
+					acc.LinkedSessions = append(acc.LinkedSessions, sid)
+				}
+			}
+		}
+		for _, acc := range prMap {
+			sort.Strings(acc.LinkedSessions)
+		}
+	}
+
 	sort.SliceStable(sessions, func(i, j int) bool {
 		if sessions[i].LastTS != sessions[j].LastTS {
 			return sessions[i].LastTS > sessions[j].LastTS
@@ -2296,9 +2375,8 @@ func MergeFleetLinkedReports(reports []LinkedUsageReport, sinceSec float64, agen
 		}
 		return sessions[i].Session < sessions[j].Session
 	})
-	const maxFleetSessions = 150
-	if len(sessions) > maxFleetSessions {
-		sessions = sessions[:maxFleetSessions]
+	if maxSessions > 0 && len(sessions) > maxSessions {
+		sessions = sessions[:maxSessions]
 	}
 	prs := make([]LinkedPR, 0, len(prMap))
 	for _, p := range prMap {
@@ -2652,8 +2730,10 @@ func CollectFleet(ctx context.Context, cfg *ElasticConfig, opts FleetOptions) Fl
 	}
 	snap.Quotas = MergeFleetQuotas(quotaSets)
 	snap.OrgCredits = MergeFleetOrgCredits(orgCreditSets)
-	snap.allLinked = MergeFleetLinkedReports(linkedSets, sinceSec, "")
-	snap.Linked = MergeFleetLinkedReports([]LinkedUsageReport{snap.allLinked}, sinceSec, opts.AgentFilter)
+	// Preserve untruncated allLinked for agent filtering & cache reslicing;
+	// apply the display session cap only after selecting the requested agent.
+	snap.allLinked = mergeFleetLinkedReports(linkedSets, sinceSec, "", 0)
+	snap.Linked = mergeFleetLinkedReports([]LinkedUsageReport{snap.allLinked}, sinceSec, opts.AgentFilter, maxFleetLinkedSessions)
 	snap.Leases = allLeases
 	snap.Queue = allQueue
 	snap.Locks = allLocks
@@ -2922,7 +3002,42 @@ func resliceFleetSnapshotFromRollups(base FleetSnapshot, hostRollups map[string]
 	if len(baseLinked.Sessions) == 0 && len(baseLinked.PRs) == 0 && strings.TrimSpace(base.AgentFilter) == "" {
 		baseLinked = base.Linked
 	}
-	filteredLinked := MergeFleetLinkedReports([]LinkedUsageReport{baseLinked}, sinceSec, opts.AgentFilter)
+	baseWin := int64(math.Round(base.SinceSec))
+	reqWin := int64(math.Round(sinceSec))
+	var filteredLinked LinkedUsageReport
+	var reslicedJobs []TuiJobSummary
+	switch {
+	case baseWin == reqWin || baseWin <= 0:
+		filteredLinked = mergeFleetLinkedReports([]LinkedUsageReport{baseLinked}, sinceSec, opts.AgentFilter, maxFleetLinkedSessions)
+		reslicedJobs = append([]TuiJobSummary(nil), base.RecentJobs...)
+	case reqWin < baseWin:
+		// Narrowing window: filter cached sessions and jobs to [now-sinceSec, now]
+		// so out-of-window entries never leak.
+		cutoff := now - reqWin
+		var keptSess []LinkedSession
+		for _, s := range baseLinked.Sessions {
+			if s.LastTS >= cutoff {
+				keptSess = append(keptSess, s)
+			}
+		}
+		narrowed := LinkedUsageReport{SinceSec: sinceSec, Sessions: keptSess, PRs: baseLinked.PRs}
+		if opts.AgentFilter != "" {
+			filteredLinked = mergeFleetLinkedReports([]LinkedUsageReport{narrowed}, sinceSec, opts.AgentFilter, maxFleetLinkedSessions)
+		} else {
+			// Rebuild PR totals from kept sessions only so narrowed windows don't retain stale PRs.
+			narrowedNoPR := LinkedUsageReport{SinceSec: sinceSec, Sessions: keptSess}
+			filteredLinked = mergeFleetLinkedReports([]LinkedUsageReport{narrowedNoPR}, sinceSec, "", maxFleetLinkedSessions)
+		}
+		for _, j := range base.RecentJobs {
+			if j.EndTS >= cutoff || j.StartTS >= cutoff {
+				reslicedJobs = append(reslicedJobs, j)
+			}
+		}
+	default:
+		// Widening window: base snapshot did not collect older linked sessions/jobs.
+		filteredLinked = LinkedUsageReport{SinceSec: base.SinceSec}
+		reslicedJobs = nil
+	}
 
 	snap := FleetSnapshot{
 		FetchedAt:    base.FetchedAt,
@@ -2939,7 +3054,7 @@ func resliceFleetSnapshotFromRollups(base FleetSnapshot, hostRollups map[string]
 		Leases:       append([]map[string]any(nil), base.Leases...),
 		Queue:        append([]map[string]any(nil), base.Queue...),
 		Locks:        append([]map[string]any(nil), base.Locks...),
-		RecentJobs:   append([]TuiJobSummary(nil), base.RecentJobs...),
+		RecentJobs:   reslicedJobs,
 		PerHostUsage: make(map[string]UsageReport, len(base.Hosts)),
 		Rollups:      make(map[string]UsageRollup, len(hostRollups)),
 	}
@@ -3014,6 +3129,9 @@ func (c *FleetCache) tryResliceFromRollupsLocked(hostsKey string, opts FleetOpti
 	if !ok || now.Sub(base.fetchedAt) >= c.ttl {
 		return FleetSnapshot{}, false
 	}
+	if opts.RequireWindowSync && int64(math.Round(base.snap.SinceSec)) != int64(math.Round(sinceSec)) {
+		return FleetSnapshot{}, false
+	}
 	// If base was captured with an AgentFilter and lacks unfiltered allLive,
 	// avoid reslicing to a different AgentFilter that could miss other agents' live sessions.
 	reqAgent := strings.ToLower(strings.TrimSpace(opts.AgentFilter))
@@ -3061,9 +3179,13 @@ func (c *FleetCache) Peek(cfg *ElasticConfig, opts FleetOptions) (FleetSnapshot,
 	now := c.now()
 	if entry, ok := c.entries[key]; ok {
 		if now.Sub(entry.fetchedAt) < c.ttl {
-			return entry.snap, true
+			if !opts.RequireWindowSync || entry.snap.Linked.SinceSec == 0 ||
+				int64(math.Round(entry.snap.Linked.SinceSec)) == int64(math.Round(entry.snap.SinceSec)) {
+				return entry.snap, true
+			}
+		} else {
+			delete(c.entries, key)
 		}
-		delete(c.entries, key)
 	}
 	if snap, ok := c.tryResliceFromRollupsLocked(hostsKey, opts, now); ok {
 		return snap, true
@@ -3088,11 +3210,15 @@ func (c *FleetCache) Get(ctx context.Context, cfg *ElasticConfig, opts FleetOpti
 	now := c.now()
 	if entry, ok := c.entries[key]; ok {
 		if now.Sub(entry.fetchedAt) < c.ttl {
-			snap := entry.snap
-			c.mu.Unlock()
-			return snap
+			if !opts.RequireWindowSync || entry.snap.Linked.SinceSec == 0 ||
+				int64(math.Round(entry.snap.Linked.SinceSec)) == int64(math.Round(entry.snap.SinceSec)) {
+				snap := entry.snap
+				c.mu.Unlock()
+				return snap
+			}
+		} else {
+			delete(c.entries, key)
 		}
-		delete(c.entries, key)
 	}
 	if snap, ok := c.tryResliceFromRollupsLocked(hostsKey, opts, now); ok {
 		c.entries[key] = fleetCacheEntry{snap: snap, fetchedAt: now}
@@ -3168,7 +3294,9 @@ func (c *FleetCache) Get(ctx context.Context, cfg *ElasticConfig, opts FleetOpti
 					}
 				}
 				if len(baseSnap.allLinked.Sessions) == 0 && len(baseSnap.allLinked.PRs) == 0 {
-					if prev, ok := c.baseSnaps[hostsKey]; ok && (len(prev.snap.allLinked.Sessions) > 0 || len(prev.snap.allLinked.PRs) > 0) {
+					if prev, ok := c.baseSnaps[hostsKey]; ok &&
+						int64(math.Round(prev.snap.SinceSec)) == int64(math.Round(baseSnap.SinceSec)) &&
+						(len(prev.snap.allLinked.Sessions) > 0 || len(prev.snap.allLinked.PRs) > 0) {
 						baseSnap.allLinked = prev.snap.allLinked
 					}
 				}
