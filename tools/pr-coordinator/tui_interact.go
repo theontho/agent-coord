@@ -18,17 +18,20 @@ type tuiColSpan struct {
 }
 
 type tuiLayout struct {
-	lastWidth     int
-	lastHeight    int
-	tabRow        int // 1-based screen row of the tab header bar
-	tabZones      [tuiTabCount]tuiColSpan
-	bodyTopRow    int // 1-based inclusive top row of scrollable body
-	bodyBotRow    int // 1-based inclusive bottom row of scrollable body
-	listTab       tuiTab
-	listStartRow  int // 1-based screen row of the first visible selectable item
-	listStartIdx  int // model index of the first visible item (scroll offset)
-	listCount     int // number of visible selectable items
-	listRowStride int // rows per list item (default 1)
+	lastWidth        int
+	lastHeight       int
+	tabRow           int // 1-based screen row of the tab header bar
+	tabZones         [tuiTabCount]tuiColSpan
+	bodyTopRow       int // 1-based inclusive top row of scrollable body
+	bodyBotRow       int // 1-based inclusive bottom row of scrollable body
+	listTab          tuiTab
+	listStartRow     int // 1-based screen row of the first visible selectable item
+	listStartIdx     int // model index of the first visible item (scroll offset)
+	listCount        int // number of visible selectable items
+	listRowStride    int // rows per list item (default 1)
+	overviewAsks     []tuiAskHitZone
+	detailAnswerRow  int        // 1-based screen row of clickable [a:answer] in Events detail drawer
+	detailAnswerSpan tuiColSpan // 1-based column span of clickable [a:answer]
 }
 
 func (l *tuiLayout) setList(tab tuiTab, startRow, startIdx, count int) {
@@ -71,6 +74,19 @@ func (l *tuiLayout) inBody(row int) bool {
 		return true
 	}
 	return row >= l.bodyTopRow && row <= l.bodyBotRow
+}
+
+func (l *tuiLayout) hitOverviewAsk(col, row int) (tuiAskTarget, bool) {
+	for _, z := range l.overviewAsks {
+		if z.row == row && col >= z.col.start && col <= z.col.end {
+			return z.target, true
+		}
+	}
+	return tuiAskTarget{}, false
+}
+
+func (l *tuiLayout) hitDetailAnswer(col, row int) bool {
+	return l.detailAnswerRow > 0 && row == l.detailAnswerRow && col >= l.detailAnswerSpan.start && col <= l.detailAnswerSpan.end
 }
 
 // parseSGRMouse decodes an SGR mouse report starting at s[i] == 0x1b:
@@ -699,6 +715,7 @@ func tuiRedactSnapshot(snap tuiSnapshot, level int) (tuiSnapshot, *tuiPrivacyRed
 		dst := make([]state.Question, len(src))
 		for i, q := range src {
 			q.Agent = r.agent(q.Agent)
+			q.PR = r.scrubText(q.PR)
 			q.Question = r.redactFreeText(q.Question)
 			q.Default = r.redactFreeText(q.Default)
 			q.Blocks = r.redactFreeText(q.Blocks)
@@ -715,6 +732,7 @@ func tuiRedactSnapshot(snap tuiSnapshot, level int) (tuiSnapshot, *tuiPrivacyRed
 		evs := make([]tuiEventRow, len(snap.events))
 		for i, ev := range snap.events {
 			ev.Agent = r.agent(ev.Agent)
+			ev.PR = r.scrubText(ev.PR)
 			ev.Title = r.redactFreeText(ev.Title)
 			ev.Default = r.redactFreeText(ev.Default)
 			ev.Blocks = r.redactFreeText(ev.Blocks)

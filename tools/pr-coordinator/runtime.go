@@ -298,18 +298,26 @@ var errLockHeld = errors.New("lock is held by another process")
 
 // questionsPath is the owner's question queue, or the coordinator's queue
 // of agents' questions.
-func questionsPath(agent bool) string {
+func questionsPath(agent bool) string { return questionsPathInDir(P.Data, agent) }
+
+func questionsPathInDir(dataDir string, agent bool) string {
 	if agent {
-		return filepath.Join(P.Data, "agent_questions.json")
+		return filepath.Join(dataDir, "agent_questions.json")
 	}
-	return filepath.Join(P.Data, "questions.json")
+	return filepath.Join(dataDir, "questions.json")
 }
 
 // updateQuestions updates a question queue under its lock; update returns
 // the new rows and whether to save them.
 func updateQuestions(agent bool, update func(rows []state.Question) ([]state.Question, bool)) error {
-	path := questionsPath(agent)
-	release, err := lockFile(filepath.Join(P.Data, "locks", filepath.Base(path)+".lock"), true)
+	return updateQuestionsInDir(P.Data, agent, update)
+}
+
+// updateQuestionsInDir updates a question queue in dataDir under its lock;
+// update returns the new rows and whether to save them.
+func updateQuestionsInDir(dataDir string, agent bool, update func(rows []state.Question) ([]state.Question, bool)) error {
+	path := questionsPathInDir(dataDir, agent)
+	release, err := lockFile(filepath.Join(dataDir, "locks", filepath.Base(path)+".lock"), true)
 	if err != nil {
 		return err
 	}
