@@ -9,6 +9,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"regexp"
 	"slices"
@@ -98,6 +99,7 @@ type Paths struct {
 type Dashboard struct {
 	Host               string  `toml:"host"`
 	Port               int     `toml:"port"`
+	URL                string  `toml:"url"`
 	AllowAnswers       bool    `toml:"allow_answers"`
 	ShowAgentQuestions bool    `toml:"show_agent_questions"`
 	HeadlineHours      float64 `toml:"headline_hours"`
@@ -808,6 +810,21 @@ func (c *Config) Validate() error {
 		}
 		if _, err := regexp.Compile(p.re); err != nil {
 			errs = append(errs, fmt.Errorf("invalid %s pattern: %w", p.key, err))
+		}
+	}
+	if raw := strings.TrimSpace(c.Dashboard.URL); raw != "" {
+		u, err := url.Parse(raw)
+		bad := err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == ""
+		if !bad {
+			for i := 0; i < len(raw); i++ {
+				if raw[i] <= 0x20 || raw[i] >= 0x7f {
+					bad = true
+					break
+				}
+			}
+		}
+		if bad {
+			errs = append(errs, errors.New("dashboard.url must be an http:// or https:// URL"))
 		}
 	}
 	if c.AzureBudget.Subscription != "" {

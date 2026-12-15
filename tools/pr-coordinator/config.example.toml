@@ -17,6 +17,7 @@ cert_pattern = "cert-pr-{pr}"
 [dashboard]
 host = "127.0.0.1"
 port = 8787
+# url = "https://coord.example.ts.net"
 allow_answers = false
 show_agent_questions = false
 headline_hours = 24
