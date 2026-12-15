@@ -78,6 +78,13 @@ const (
 	keyBacktab
 	keyEnter
 	keyEsc
+	keyBackspace
+	keyDelete
+	keyCtrlA
+	keyCtrlE
+	keyCtrlK
+	keyCtrlU
+	keyCtrlW
 	keyCtrlC
 	keyMouse
 )
@@ -224,6 +231,7 @@ type tuiHostRow struct {
 type tuiEventRow struct {
 	Kind       string // owner_ask, agent_ask, event, log
 	ID         string
+	QuestionID string // raw state.Question.ID.String() for owner_ask / agent_ask
 	At         string
 	Severity   string // critical, warn, info, ok, dim
 	Badge      string
@@ -1100,6 +1108,7 @@ func tuiBuildEvents(snap *tuiSnapshot) {
 		r := tuiEventRow{
 			Kind:       "owner_ask",
 			ID:         "Q" + q.ID.String(),
+			QuestionID: q.ID.String(),
 			At:         q.Asked,
 			PR:         q.PR,
 			Title:      q.Question,
@@ -1124,6 +1133,7 @@ func tuiBuildEvents(snap *tuiSnapshot) {
 		r := tuiEventRow{
 			Kind:       "agent_ask",
 			ID:         q.ID.String(),
+			QuestionID: q.ID.String(),
 			At:         q.Asked,
 			PR:         q.PR,
 			Agent:      q.Agent,
@@ -1509,6 +1519,7 @@ type tuiModel struct {
 	prViewTail     *tuiLogTail
 	prViewFollow   bool
 	prViewScroll   int
+	answer         tuiAnswerModal
 	offline        bool
 	liveGH         bool
 	privacy        int
@@ -1854,6 +1865,9 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) tuiKeyAction {
 	if ev.kind == keyMouse {
 		return m.handleMouse(ev)
 	}
+	if m.answer.open {
+		return m.handleAnswerKey(ev)
+	}
 	m.notice = ""
 
 	if ev.kind == keyChar && ev.ch == 'q' {
@@ -2001,11 +2015,21 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) tuiKeyAction {
 				idx := min(m.cursor[tuiTabPRs], len(prs)-1)
 				m.openPRView(prs[idx])
 			}
+		} else if m.tab == tuiTabEvents {
+			if evRow, ok := m.selectedOpenAsk(); ok {
+				m.openAskByTarget(tuiAskTarget{isAgent: evRow.Kind == "agent_ask", questionID: evRow.QuestionID})
+			} else {
+				m.detailOpen[tuiTabEvents] = !m.detailOpen[tuiTabEvents]
+			}
 		} else if m.tab != tuiTabOverview {
 			m.detailOpen[m.tab] = !m.detailOpen[m.tab]
 		}
 	case keyChar:
 		switch ev.ch {
+		case 'a':
+			if m.tab == tuiTabOverview || m.tab == tuiTabEvents {
+				m.triggerAnswerKey()
+			}
 		case '1':
 			m.tab = tuiTabOverview
 		case '2':
@@ -2104,6 +2128,9 @@ func (m *tuiModel) moveUp(delta int) {
 
 func (m *tuiModel) handleMouse(ev tuiKeyEvent) tuiKeyAction {
 	var act tuiKeyAction
+	if m.answer.open {
+		return m.handleAnswerMouse(ev)
+	}
 	if ev.mouseRelease {
 		return act
 	}
@@ -2167,6 +2194,18 @@ func (m *tuiModel) handleMouse(ev tuiKeyEvent) tuiKeyAction {
 		m.tab = tab
 		return act
 	}
+	if m.tab == tuiTabOverview {
+		if target, ok := m.layout.hitOverviewAsk(ev.mouseCol, ev.mouseRow); ok {
+			m.openAskByTarget(target)
+			return act
+		}
+	}
+	if m.tab == tuiTabEvents && m.layout.hitDetailAnswer(ev.mouseCol, ev.mouseRow) {
+		if evRow, ok := m.selectedOpenAsk(); ok {
+			m.openAskByTarget(tuiAskTarget{isAgent: evRow.Kind == "agent_ask", questionID: evRow.QuestionID})
+			return act
+		}
+	}
 	if idx, ok := m.layout.hitListRow(m.tab, ev.mouseRow); ok {
 		n := m.tabItemCount(m.tab)
 		if idx >= 0 && idx < n {
@@ -2176,6 +2215,13 @@ func (m *tuiModel) handleMouse(ev tuiKeyEvent) tuiKeyAction {
 					prs := m.filteredPRs()
 					if idx < len(prs) {
 						m.openPRView(prs[idx])
+					}
+				} else if m.tab == tuiTabEvents {
+					evs := m.filteredEvents()
+					if idx < len(evs) && evs[idx].isOpenAsk() {
+						m.openAskByTarget(tuiAskTarget{isAgent: evs[idx].Kind == "agent_ask", questionID: evs[idx].QuestionID})
+					} else {
+						m.detailOpen[m.tab] = !m.detailOpen[m.tab]
 					}
 				} else {
 					m.detailOpen[m.tab] = !m.detailOpen[m.tab]
@@ -2213,8 +2259,26 @@ func tuiDecodeKeysStream(buf []byte, flush bool) ([]tuiKeyEvent, []byte) {
 		case '\t':
 			out = append(out, tuiKeyEvent{kind: keyTab})
 			i++
+		case 0x7f, 0x08:
+			out = append(out, tuiKeyEvent{kind: keyBackspace})
+			i++
+		case 0x01:
+			out = append(out, tuiKeyEvent{kind: keyCtrlA})
+			i++
 		case 0x03:
 			out = append(out, tuiKeyEvent{kind: keyCtrlC})
+			i++
+		case 0x05:
+			out = append(out, tuiKeyEvent{kind: keyCtrlE})
+			i++
+		case 0x0b:
+			out = append(out, tuiKeyEvent{kind: keyCtrlK})
+			i++
+		case 0x15:
+			out = append(out, tuiKeyEvent{kind: keyCtrlU})
+			i++
+		case 0x17:
+			out = append(out, tuiKeyEvent{kind: keyCtrlW})
 			i++
 		case 0x1b:
 			if !flush && tuiIncompleteEscape(s[i:]) {
@@ -2229,6 +2293,40 @@ func tuiDecodeKeysStream(buf []byte, flush bool) ([]tuiKeyEvent, []byte) {
 				out = append(out, ev)
 				i += n
 				continue
+			}
+			if i+2 < len(s) && s[i+1] == 'O' {
+				switch s[i+2] {
+				case 'A':
+					out = append(out, tuiKeyEvent{kind: keyUp})
+					i += 3
+					continue
+				case 'B':
+					out = append(out, tuiKeyEvent{kind: keyDown})
+					i += 3
+					continue
+				case 'C':
+					out = append(out, tuiKeyEvent{kind: keyRight})
+					i += 3
+					continue
+				case 'D':
+					out = append(out, tuiKeyEvent{kind: keyLeft})
+					i += 3
+					continue
+				case 'H':
+					out = append(out, tuiKeyEvent{kind: keyHome})
+					i += 3
+					continue
+				case 'F':
+					out = append(out, tuiKeyEvent{kind: keyEnd})
+					i += 3
+					continue
+				}
+				// Consume any other complete SS3 sequence (e.g. F1-F4: ESC O P/Q/R/S)
+				// so it never splits into Esc + literal text.
+				if s[i+2] >= 0x20 && s[i+2] <= 0x7e {
+					i += 3
+					continue
+				}
 			}
 			if i+2 < len(s) && s[i+1] == '[' {
 				switch s[i+2] {
@@ -2260,6 +2358,24 @@ func tuiDecodeKeysStream(buf []byte, flush bool) ([]tuiKeyEvent, []byte) {
 					out = append(out, tuiKeyEvent{kind: keyEnd})
 					i += 3
 					continue
+				case '1', '7':
+					if i+3 < len(s) && s[i+3] == '~' {
+						out = append(out, tuiKeyEvent{kind: keyHome})
+						i += 4
+						continue
+					}
+				case '3':
+					if i+3 < len(s) && s[i+3] == '~' {
+						out = append(out, tuiKeyEvent{kind: keyDelete})
+						i += 4
+						continue
+					}
+				case '4', '8':
+					if i+3 < len(s) && s[i+3] == '~' {
+						out = append(out, tuiKeyEvent{kind: keyEnd})
+						i += 4
+						continue
+					}
 				case '5':
 					if i+3 < len(s) && s[i+3] == '~' {
 						out = append(out, tuiKeyEvent{kind: keyPgUp})
@@ -2272,6 +2388,16 @@ func tuiDecodeKeysStream(buf []byte, flush bool) ([]tuiKeyEvent, []byte) {
 						i += 4
 						continue
 					}
+				}
+				// Consume any other complete CSI sequence (e.g. modified arrows
+				// or function keys) so it never splits into Esc + literal text.
+				j := i + 2
+				for j < len(s) && ((s[j] >= '0' && s[j] <= '?') || (s[j] >= ' ' && s[j] <= '/')) {
+					j++
+				}
+				if j < len(s) && s[j] >= 0x40 && s[j] <= 0x7e {
+					i = j + 1
+					continue
 				}
 			}
 			out = append(out, tuiKeyEvent{kind: keyEsc})
@@ -2292,7 +2418,10 @@ func tuiDecodeKeysStream(buf []byte, flush bool) ([]tuiKeyEvent, []byte) {
 // prefix of an incomplete CSI/SGR/X10 terminal escape sequence.
 func tuiIncompleteEscape(tail string) bool {
 	if len(tail) == 1 {
-		return true // lone ESC; wait briefly for '['
+		return true // lone ESC; wait briefly for '[' or 'O'
+	}
+	if tail[1] == 'O' {
+		return len(tail) < 3 // SS3 sequence (ESC O H/F/A..D)
 	}
 	if tail[1] != '[' {
 		return false
@@ -2896,7 +3025,7 @@ func (m *tuiModel) alertStripText() (string, string) {
 		sev = "crit"
 	}
 	if m.snap.openOwnerAsks > 0 {
-		parts = append(parts, fmt.Sprintf("%d unanswered owner ask(s)", m.snap.openOwnerAsks))
+		parts = append(parts, fmt.Sprintf("%d unanswered owner ask(s) (a:answer)", m.snap.openOwnerAsks))
 	}
 	if m.snap.supHeartbeatStale {
 		parts = append(parts, fmt.Sprintf("supervisor heartbeat stale (%dm)", m.snap.supHeartbeatAgeMin))
@@ -2919,6 +3048,20 @@ func (m *tuiModel) renderFooter(width int, scrollHint string, pal tuiPalette) st
 
 	var keys string
 	switch {
+	case m.answer.open:
+		if width < 76 {
+			if m.answer.defVal != "" {
+				keys = "↵:send Tab:def ^U:clr Esc:cancel"
+			} else {
+				keys = "↵:send ^U:clr Esc:cancel"
+			}
+		} else {
+			defHint := ""
+			if m.answer.defVal != "" {
+				defHint = "  Tab:fill default"
+			}
+			keys = "Enter:submit" + defHint + "  ←/→:move  Ctrl+U:clear  ↑/↓:scroll  Esc:cancel"
+		}
 	case m.showHelp:
 		keys = "Esc/?:close  j/k:scroll  q:quit"
 	case m.prViewOpen:
@@ -2934,7 +3077,11 @@ func (m *tuiModel) renderFooter(width int, scrollHint string, pal tuiPalette) st
 		}
 		switch m.tab {
 		case tuiTabOverview:
-			keys = "1-5 j/k" + pShort + " r R ? q"
+			if m.hasOpenAsks() {
+				keys = "1-5 a:ans j/k" + pShort + " r ? q"
+			} else {
+				keys = "1-5 j/k" + pShort + " r R ? q"
+			}
 		case tuiTabPRs:
 			keys = "↵:log Spc f:" + m.prFilter() + " s" + pShort + " ? q"
 		case tuiTabIssues:
@@ -2942,12 +3089,20 @@ func (m *tuiModel) renderFooter(width int, scrollHint string, pal tuiPalette) st
 		case tuiTabHosts:
 			keys = "↵:info j/k r" + pShort + " ? q"
 		case tuiTabEvents:
-			keys = "↵:info f:" + m.eventFilter() + " r" + pShort + " ? q"
+			if _, ok := m.selectedOpenAsk(); ok || m.hasOpenAsks() {
+				keys = "a:ans ↵:info f:" + m.eventFilter() + " r" + pShort + " ? q"
+			} else {
+				keys = "↵:info f:" + m.eventFilter() + " r" + pShort + " ? q"
+			}
 		}
 	default:
 		switch m.tab {
 		case tuiTabOverview:
-			keys = "1-5/Tab:views  j/k:scroll" + projHint + privHint + "  r:reload  R:gh-issues  ?:help  q:quit"
+			askHint := ""
+			if m.hasOpenAsks() {
+				askHint = "  a:answer"
+			}
+			keys = "1-5/Tab:views" + askHint + "  j/k:scroll" + projHint + privHint + "  r:reload  R:gh-issues  ?:help  q:quit"
 		case tuiTabPRs:
 			keys = "Enter:PR+log  Space:preview  f:" + m.prFilter() + "  s:" + m.prSort() + projHint + privHint + "  r:reload  ?:help  q:quit"
 		case tuiTabIssues:
@@ -2955,7 +3110,13 @@ func (m *tuiModel) renderFooter(width int, scrollHint string, pal tuiPalette) st
 		case tuiTabHosts:
 			keys = "Enter/Space:details  j/k:select" + projHint + privHint + "  r:reload  ?:help  q:quit"
 		case tuiTabEvents:
-			keys = "Enter:details  f:" + m.eventFilter() + "  j/k:select" + projHint + privHint + "  r:reload  ?:help  q:quit"
+			if _, ok := m.selectedOpenAsk(); ok {
+				keys = "a/Enter:answer  Space:details  f:" + m.eventFilter() + "  j/k:select" + projHint + privHint + "  r:reload  ?:help  q:quit"
+			} else if m.hasOpenAsks() {
+				keys = "Enter:details  a:answer  f:" + m.eventFilter() + "  j/k:select" + projHint + privHint + "  r:reload  ?:help  q:quit"
+			} else {
+				keys = "Enter:details  f:" + m.eventFilter() + "  j/k:select" + projHint + privHint + "  r:reload  ?:help  q:quit"
+			}
 		}
 	}
 
@@ -3009,8 +3170,8 @@ func (m *tuiModel) renderFrame(width, height int, useColor bool) string {
 	pal := makeTuiPalette(useColor)
 	var lines []string
 
-	// Full-screen PR & Certification Detail + Log Tail View (Help takes precedence).
-	if m.prViewOpen && !m.showHelp {
+	// Full-screen PR & Certification Detail + Log Tail View (Help & Answer modal take precedence).
+	if m.prViewOpen && !m.showHelp && !m.answer.open {
 		viewH := height - 1 // footer
 		if m.devBar != "" && height >= 6 {
 			lines = append(lines, m.renderDevBar(width, pal))
@@ -3082,12 +3243,14 @@ func (m *tuiModel) renderFrame(width, height int, useColor bool) string {
 
 	var body []string
 	var scrollHint string
-	if m.showHelp {
+	if m.answer.open {
+		body, scrollHint = m.renderAnswerModal(width, bodyH, redactor, pal)
+	} else if m.showHelp {
 		body, scrollHint = m.renderHelp(width, bodyH, pal)
 	} else {
 		switch m.tab {
 		case tuiTabOverview:
-			body, scrollHint = m.renderOverview(width, bodyH, pal)
+			body, scrollHint = m.renderOverview(width, bodyH, bodyStartRow, pal)
 		case tuiTabPRs:
 			body, scrollHint = m.renderPRsTab(width, bodyH, bodyStartRow, pal)
 		case tuiTabIssues:
@@ -3160,7 +3323,7 @@ func tuiJoinNonEmpty(sep string, parts ...string) string {
 	return strings.Join(out, sep)
 }
 
-func (m *tuiModel) renderOverview(width, bodyH int, pal tuiPalette) ([]string, string) {
+func (m *tuiModel) renderOverview(width, bodyH, bodyStartRow int, pal tuiPalette) ([]string, string) {
 	var all []string
 	compact := width < 68
 
@@ -3247,8 +3410,13 @@ func (m *tuiModel) renderOverview(width, bodyH int, pal tuiPalette) ([]string, s
 	}
 	all = append(all, tuiBox("Project Status", m.snap.projectName, strip, width, pal)...)
 
+	type overviewAskLine struct {
+		idx    int
+		target tuiAskTarget
+	}
+
 	// ---- Left Column: PR Pipeline & Pending Asks ----
-	buildLeft := func(colW int) []string {
+	buildLeft := func(colW int) ([]string, []overviewAskLine) {
 		innerW := colW - 4
 		counts := map[string]int{}
 		for _, p := range m.snap.prs {
@@ -3342,16 +3510,20 @@ func (m *tuiModel) renderOverview(width, bodyH int, pal tuiPalette) ([]string, s
 		leftOut := tuiBox("PR Pipeline", pipeRight, pipeLines, colW, pal)
 
 		// Pending Owner Asks & Agent Questions.
+		askBoxStart := len(leftOut)
 		var askLines []string
+		var askZones []overviewAskLine
 		for _, q := range m.snap.questions {
 			if q.Answer != "" {
 				continue
 			}
+			target := tuiAskTarget{isAgent: false, questionID: q.ID.String()}
 			age := tuiAgeFromString(q.Asked, m.snap.now)
 			prRef := ""
 			if q.PR != "" {
 				prRef = " " + pal.cyan + q.PR + pal.reset
 			}
+			askZones = append(askZones, overviewAskLine{idx: askBoxStart + 1 + len(askLines), target: target})
 			askLines = append(askLines, fmt.Sprintf(" %sQ%s%s %s%s%s%s %s",
 				pal.yellow+pal.bold, q.ID.String(), pal.reset, pal.dim, age, pal.reset, prRef,
 				truncateRunes(q.Question, max(12, innerW-18))))
@@ -3366,6 +3538,7 @@ func (m *tuiModel) renderOverview(width, bodyH int, pal tuiPalette) ([]string, s
 					}
 					sub += "default:" + q.Default
 				}
+				askZones = append(askZones, overviewAskLine{idx: askBoxStart + 1 + len(askLines), target: target})
 				askLines = append(askLines, "   "+pal.dim+truncateRunes(sub, max(12, innerW-4))+pal.reset)
 			}
 		}
@@ -3373,7 +3546,9 @@ func (m *tuiModel) renderOverview(width, bodyH int, pal tuiPalette) ([]string, s
 			if q.Answer != "" {
 				continue
 			}
+			target := tuiAskTarget{isAgent: true, questionID: q.ID.String()}
 			age := tuiAgeFromString(q.Asked, m.snap.now)
+			askZones = append(askZones, overviewAskLine{idx: askBoxStart + 1 + len(askLines), target: target})
 			askLines = append(askLines, fmt.Sprintf(" %s[%s]%s %s%s%s %s",
 				pal.cyan, truncateRunes(cmp.Or(q.Agent, "agent"), 10), pal.reset,
 				pal.dim, age, pal.reset, truncateRunes(q.Question, max(12, innerW-20))))
@@ -3386,11 +3561,23 @@ func (m *tuiModel) renderOverview(width, bodyH int, pal tuiPalette) ([]string, s
 			} else {
 				askLines = append(askLines, " "+pal.green+"✓"+pal.reset+" "+pal.dim+"No unanswered owner or agent questions."+pal.reset)
 			}
-		} else if m.snap.questionsErr != "" {
-			askLines = append([]string{" " + pal.red + "Partial error: " + truncateRunes(m.snap.questionsErr, max(12, innerW-17)) + pal.reset}, askLines...)
+		} else {
+			if m.snap.questionsErr != "" {
+				askLines = append([]string{" " + pal.red + "Partial error: " + truncateRunes(m.snap.questionsErr, max(12, innerW-17)) + pal.reset}, askLines...)
+				for i := range askZones {
+					askZones[i].idx++
+				}
+			}
+			if m.snap.openOwnerAsks > 0 || m.snap.openAgentAsks > 0 {
+				if colW < 48 {
+					askRight = "a:answer"
+				} else {
+					askRight = "a:answer · " + askRight
+				}
+			}
 		}
 		leftOut = append(leftOut, tuiBox("Pending Asks", askRight, askLines, colW, pal)...)
-		return leftOut
+		return leftOut, askZones
 	}
 
 	// ---- Right Column: Fleet Hosts & Hosted Runners ----
@@ -3532,16 +3719,37 @@ func (m *tuiModel) renderOverview(width, bodyH int, pal tuiPalette) ([]string, s
 		return rightOut
 	}
 
+	topOffset := len(all)
+	var leftAsks []overviewAskLine
+	var askColSpan tuiColSpan
 	if width >= 100 {
 		leftW := (width - 1) / 2
 		rightW := width - 1 - leftW
-		all = append(all, tuiSideBySide(buildLeft(leftW), buildRight(rightW), leftW, rightW)...)
+		leftLines, asks := buildLeft(leftW)
+		leftAsks = asks
+		askColSpan = tuiColSpan{start: 1, end: leftW}
+		all = append(all, tuiSideBySide(leftLines, buildRight(rightW), leftW, rightW)...)
 	} else {
-		all = append(all, buildLeft(width)...)
+		leftLines, asks := buildLeft(width)
+		leftAsks = asks
+		askColSpan = tuiColSpan{start: 1, end: width}
+		all = append(all, leftLines...)
 		all = append(all, buildRight(width)...)
 	}
 
-	return tuiSliceScrollable(all, &m.scroll[tuiTabOverview], bodyH)
+	sliced, hint := tuiSliceScrollable(all, &m.scroll[tuiTabOverview], bodyH)
+	sc := m.scroll[tuiTabOverview]
+	for _, al := range leftAsks {
+		lineInAll := topOffset + al.idx
+		if lineInAll >= sc && lineInAll < sc+len(sliced) {
+			m.layout.overviewAsks = append(m.layout.overviewAsks, tuiAskHitZone{
+				row:    bodyStartRow + (lineInAll - sc),
+				col:    askColSpan,
+				target: al.target,
+			})
+		}
+	}
+	return sliced, hint
 }
 
 // ---------------------------------------------------------------- Tab 2: PRs
@@ -4290,8 +4498,12 @@ func (m *tuiModel) renderEventsTab(width, bodyH, bodyStartRow int, pal tuiPalett
 			pal.yellow, m.snap.unseenEvents, pal.reset,
 			hbDisp, m.snap.ownerResumeCount))
 	}
-	if m.snap.openOwnerAsks > 0 {
-		hdrLines = append(hdrLines, " "+pal.dim+`Answer hint: pr-coord answer <ID> "<answer>"`+pal.reset)
+	if m.snap.openOwnerAsks > 0 || m.snap.openAgentAsks > 0 {
+		if width < 76 {
+			hdrLines = append(hdrLines, " "+pal.yellow+"Press a on an open ask to answer"+pal.reset)
+		} else {
+			hdrLines = append(hdrLines, " "+pal.yellow+"Press a or Enter on an open ask to answer interactively"+pal.reset+pal.dim+" (Space: details)"+pal.reset)
+		}
 	}
 	hdrBox := tuiBox("Events & Asks Status", fmt.Sprintf("filter:%s", m.eventFilter()), hdrLines, width, pal)
 
@@ -4386,10 +4598,26 @@ func (m *tuiModel) renderEventsTab(width, bodyH, bodyStartRow int, pal tuiPalett
 			dLines = append(dLines, " "+pal.dim+"URL:"+pal.reset+" "+ev.URL)
 		}
 		maxD := max(1, drawerH-2)
-		if len(dLines) > maxD {
+		drawerRight := "Esc: close"
+		if ev.isOpenAsk() {
+			drawerRight = "a/Enter: answer · Esc: close"
+			maxContent := max(0, maxD-1)
+			if len(dLines) > maxContent {
+				dLines = dLines[:maxContent]
+			}
+			var actionLine string
+			if innerW < 38 {
+				actionLine = " " + pal.accent + "[a: answer]" + pal.reset
+			} else {
+				actionLine = " " + pal.accent + "[a: answer]" + pal.reset + " " + pal.dim + "Press a or Enter to reply" + pal.reset
+			}
+			dLines = append(dLines, actionLine)
+			m.layout.detailAnswerRow = bodyStartRow + len(out) + 1 + len(dLines) - 1
+			m.layout.detailAnswerSpan = tuiColSpan{start: 2, end: max(2, width-1)}
+		} else if len(dLines) > maxD {
 			dLines = dLines[:maxD]
 		}
-		out = append(out, tuiBox("Entry Details", "Esc: close", dLines, width, pal)...)
+		out = append(out, tuiBox("Entry Details", drawerRight, dLines, width, pal)...)
 	}
 
 	return out, scrollHint
@@ -4421,9 +4649,10 @@ func (m *tuiModel) renderHelp(width, bodyH int, pal tuiPalette) ([]string, strin
 		" " + pal.bold + "Navigation" + pal.reset,
 		"   1-5, Tab/Shift+Tab, h/l, ←/→   Switch tabs (Overview, PRs, Issues, Hosts, Events)",
 		"   j/k, ↑/↓, PgUp/PgDn, g/G       Move selection or scroll vertically",
-		"   Enter                          Open full-screen PR/Cert Log View (2:PRs) or Details",
+		"   Enter                          Open full-screen PR/Cert Log View (2:PRs), Answer open ask (5:Events), or Details",
+		"   a                              Answer open owner/agent question (1:Overview & 5:Events)",
 		"   Space / d                      Toggle stacked inline detail drawer",
-		"   Esc / Right-click              Close help, PR log view, or detail drawer",
+		"   Esc / Right-click              Close help, answer modal, PR log view, or detail drawer",
 		"",
 		" " + pal.bold + "Filters, Refresh & Views" + pal.reset,
 		"   f                              Cycle tab filter (or toggle log follow in PR view)",
@@ -4441,8 +4670,9 @@ func (m *tuiModel) renderHelp(width, bodyH int, pal tuiPalette) ([]string, strin
 		"   Wheel                          Scroll active list, overview, or log tail",
 		"   Right-click                    Back / close overlay",
 		"",
-		" " + pal.bold + "Read-Only Guarantee" + pal.reset,
-		"   The TUI never mutates state.json, questions, locks, format.json, or event cursors.",
+		" " + pal.bold + "State Safety" + pal.reset,
+		"   Read-only for state.json, locks, format.json, and event cursors; answering a question",
+		"   atomically updates questions.json or agent_questions.json under its per-file lock.",
 	}
 	wrapped := make([]string, 0, len(rows))
 	for _, r := range rows {

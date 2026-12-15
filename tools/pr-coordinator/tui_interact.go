@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
@@ -18,17 +19,20 @@ type tuiColSpan struct {
 }
 
 type tuiLayout struct {
-	lastWidth     int
-	lastHeight    int
-	tabRow        int // 1-based screen row of the tab header bar
-	tabZones      [tuiTabCount]tuiColSpan
-	bodyTopRow    int // 1-based inclusive top row of scrollable body
-	bodyBotRow    int // 1-based inclusive bottom row of scrollable body
-	listTab       tuiTab
-	listStartRow  int // 1-based screen row of the first visible selectable item
-	listStartIdx  int // model index of the first visible item (scroll offset)
-	listCount     int // number of visible selectable items
-	listRowStride int // rows per list item (default 1)
+	lastWidth        int
+	lastHeight       int
+	tabRow           int // 1-based screen row of the tab header bar
+	tabZones         [tuiTabCount]tuiColSpan
+	bodyTopRow       int // 1-based inclusive top row of scrollable body
+	bodyBotRow       int // 1-based inclusive bottom row of scrollable body
+	listTab          tuiTab
+	listStartRow     int // 1-based screen row of the first visible selectable item
+	listStartIdx     int // model index of the first visible item (scroll offset)
+	listCount        int // number of visible selectable items
+	listRowStride    int // rows per list item (default 1)
+	overviewAsks     []tuiAskHitZone
+	detailAnswerRow  int        // 1-based screen row of clickable [a:answer] in Events detail drawer
+	detailAnswerSpan tuiColSpan // 1-based column span of clickable [a:answer]
 }
 
 func (l *tuiLayout) setList(tab tuiTab, startRow, startIdx, count int) {
@@ -71,6 +75,19 @@ func (l *tuiLayout) inBody(row int) bool {
 		return true
 	}
 	return row >= l.bodyTopRow && row <= l.bodyBotRow
+}
+
+func (l *tuiLayout) hitOverviewAsk(col, row int) (tuiAskTarget, bool) {
+	for _, z := range l.overviewAsks {
+		if z.row == row && col >= z.col.start && col <= z.col.end {
+			return z.target, true
+		}
+	}
+	return tuiAskTarget{}, false
+}
+
+func (l *tuiLayout) hitDetailAnswer(col, row int) bool {
+	return l.detailAnswerRow > 0 && row == l.detailAnswerRow && col >= l.detailAnswerSpan.start && col <= l.detailAnswerSpan.end
 }
 
 // parseSGRMouse decodes an SGR mouse report starting at s[i] == 0x1b:
@@ -306,23 +323,115 @@ var (
 )
 
 func (r *tuiPrivacyRedactor) scrubText(s string) string {
-	if s == "" || r.level <= 0 {
-		return s
+	out, _ := r.scrubTextWithCursor(s, 0)
+	return out
+}
+
+// scrubTextWithCursor applies scrubText to s while mapping cursorRune (a rune
+// offset in s) to the matching rune offset in the redacted string so interactive
+// editing under --privacy 1 keeps the displayed cursor aligned with real edits.
+func (r *tuiPrivacyRedactor) scrubTextWithCursor(s string, cursorRune int) (string, int) {
+	if s == "" || r == nil || r.level <= 0 {
+		return s, min(max(0, cursorRune), utf8.RuneCountInString(s))
 	}
-	out := reGitHubURL.ReplaceAllStringFunc(s, func(m string) string {
+	byteCur := len(s)
+	if cursorRune <= 0 {
+		byteCur = 0
+	} else {
+		ri := 0
+		for bi := range s {
+			if ri == cursorRune {
+				byteCur = bi
+				break
+			}
+			ri++
+		}
+	}
+
+	applyRegex := func(cur string, curPos int, re *regexp.Regexp, repl func(string) string) (string, int) {
+		locs := re.FindAllStringIndex(cur, -1)
+		if len(locs) == 0 {
+			return cur, curPos
+		}
+		var b strings.Builder
+		b.Grow(len(cur))
+		last := 0
+		newPos := curPos
+		posMapped := false
+		for _, loc := range locs {
+			start, end := loc[0], loc[1]
+			b.WriteString(cur[last:start])
+			rep := repl(cur[start:end])
+			repStart := b.Len()
+			b.WriteString(rep)
+			if !posMapped && curPos <= end {
+				if curPos <= start {
+					newPos = repStart - (start - curPos)
+				} else {
+					newPos = repStart + len(rep)
+				}
+				posMapped = true
+			}
+			last = end
+		}
+		b.WriteString(cur[last:])
+		if !posMapped {
+			newPos = b.Len() - (len(cur) - curPos)
+		}
+		return b.String(), newPos
+	}
+
+	applyLiteral := func(cur string, curPos int, needle, rep string) (string, int) {
+		if needle == "" || !strings.Contains(cur, needle) {
+			return cur, curPos
+		}
+		var b strings.Builder
+		b.Grow(len(cur))
+		last := 0
+		newPos := curPos
+		posMapped := false
+		for {
+			rel := strings.Index(cur[last:], needle)
+			if rel < 0 {
+				break
+			}
+			start := last + rel
+			end := start + len(needle)
+			b.WriteString(cur[last:start])
+			repStart := b.Len()
+			b.WriteString(rep)
+			if !posMapped && curPos <= end {
+				if curPos <= start {
+					newPos = repStart - (start - curPos)
+				} else {
+					newPos = repStart + len(rep)
+				}
+				posMapped = true
+			}
+			last = end
+		}
+		b.WriteString(cur[last:])
+		if !posMapped {
+			newPos = b.Len() - (len(cur) - curPos)
+		}
+		return b.String(), newPos
+	}
+
+	out := s
+	out, byteCur = applyRegex(out, byteCur, reGitHubURL, func(m string) string {
 		sub := reGitHubURL.FindStringSubmatch(m)
 		if len(sub) == 3 {
 			return "https://github.com/" + r.repo(sub[1]+"/"+sub[2])
 		}
 		return m
 	})
-	out = reEmail.ReplaceAllStringFunc(out, func(m string) string {
+	out, byteCur = applyRegex(out, byteCur, reEmail, func(m string) string {
 		return r.alias("user", m) + "@example"
 	})
-	out = reHomePath.ReplaceAllStringFunc(out, func(m string) string {
+	out, byteCur = applyRegex(out, byteCur, reHomePath, func(m string) string {
 		return "~/" + r.alias("path", m)
 	})
-	out = rePrivHost.ReplaceAllStringFunc(out, func(m string) string {
+	out, byteCur = applyRegex(out, byteCur, rePrivHost, func(m string) string {
 		return r.alias("host", m)
 	})
 	// Replace any remembered project/repo/host/branch/user/agent identifiers
@@ -342,17 +451,20 @@ func (r *tuiPrivacyRedactor) scrubText(s string) string {
 			r.repDirty = false
 		}
 		for _, k := range r.repKeys {
-			if strings.Contains(out, k) {
-				out = strings.ReplaceAll(out, k, r.replacements[k])
-			}
+			out, byteCur = applyLiteral(out, byteCur, k, r.replacements[k])
 		}
 	}
 	if r.level >= 2 {
-		out = reHexSHA.ReplaceAllStringFunc(out, func(m string) string {
+		out, byteCur = applyRegex(out, byteCur, reHexSHA, func(m string) string {
 			return r.alias("sha", m)
 		})
 	}
-	return out
+	if byteCur < 0 {
+		byteCur = 0
+	} else if byteCur > len(out) {
+		byteCur = len(out)
+	}
+	return out, utf8.RuneCountInString(out[:byteCur])
 }
 
 func (r *tuiPrivacyRedactor) redactFreeText(s string) string {
@@ -699,6 +811,7 @@ func tuiRedactSnapshot(snap tuiSnapshot, level int) (tuiSnapshot, *tuiPrivacyRed
 		dst := make([]state.Question, len(src))
 		for i, q := range src {
 			q.Agent = r.agent(q.Agent)
+			q.PR = r.scrubText(q.PR)
 			q.Question = r.redactFreeText(q.Question)
 			q.Default = r.redactFreeText(q.Default)
 			q.Blocks = r.redactFreeText(q.Blocks)
@@ -715,6 +828,7 @@ func tuiRedactSnapshot(snap tuiSnapshot, level int) (tuiSnapshot, *tuiPrivacyRed
 		evs := make([]tuiEventRow, len(snap.events))
 		for i, ev := range snap.events {
 			ev.Agent = r.agent(ev.Agent)
+			ev.PR = r.scrubText(ev.PR)
 			ev.Title = r.redactFreeText(ev.Title)
 			ev.Default = r.redactFreeText(ev.Default)
 			ev.Blocks = r.redactFreeText(ev.Blocks)
