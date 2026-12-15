@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -15,9 +16,13 @@ import (
 
 const tuiDashProbeTimeout = 150 * time.Millisecond
 
-// tuiOpenURLFn is the default browser opener used by newTuiModel. Tests may
-// replace it or set tuiModel.openURL directly.
+// tuiOpenURLFn is the default synchronous browser opener used by headless mode.
+// Tests may replace it or set tuiModel.openURL directly.
 var tuiOpenURLFn = tuiDefaultOpenURL
+
+// tuiOpenURLAsyncFn launches the browser opener and reports asynchronous exit
+// failures via onExit without blocking the TUI event loop.
+var tuiOpenURLAsyncFn = tuiStartOpenURL
 
 // tuiDashProbeFn is the default TCP reachability probe used by newTuiModel.
 // Tests may replace it or set tuiModel.dashProbe directly.
@@ -201,21 +206,62 @@ func tuiBrowserCommand(goos, rawURL string) ([]string, error) {
 	}
 }
 
+type tuiLimitedBuf struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (w *tuiLimitedBuf) Write(p []byte) (int, error) {
+	origLen := len(p)
+	rem := w.max - w.buf.Len()
+	if rem > 0 {
+		if len(p) > rem {
+			p = p[:rem]
+		}
+		_, _ = w.buf.Write(p)
+	}
+	return origLen, nil
+}
+
 // tuiDefaultOpenURL launches the OS default browser asynchronously so the TUI
 // event loop is never blocked.
 func tuiDefaultOpenURL(rawURL string) error {
+	return tuiStartOpenURL(rawURL, nil)
+}
+
+// tuiStartOpenURL starts the OS browser opener for rawURL without blocking and,
+// when onExit is non-nil, invokes it with any non-zero exit error (including
+// bounded stderr output) once the opener process terminates.
+func tuiStartOpenURL(rawURL string, onExit func(error)) error {
 	argv, err := tuiBrowserCommand(runtime.GOOS, rawURL)
 	if err != nil {
 		return err
 	}
+	return tuiStartOpenCommand(argv, onExit)
+}
+
+func tuiStartOpenCommand(argv []string, onExit func(error)) error {
+	if len(argv) == 0 {
+		return fmt.Errorf("empty browser command")
+	}
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Stdin = nil
 	cmd.Stdout = io.Discard
-	cmd.Stderr = io.Discard
+	stderr := &tuiLimitedBuf{max: 256}
+	cmd.Stderr = stderr
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	go func() { _ = cmd.Wait() }()
+	go func() {
+		err := cmd.Wait()
+		if err != nil && onExit != nil {
+			if msg := strings.TrimSpace(tuiSanitizeText(stderr.buf.String())); msg != "" {
+				onExit(fmt.Errorf("%s (%w)", msg, err))
+				return
+			}
+			onExit(err)
+		}
+	}()
 	return nil
 }
 

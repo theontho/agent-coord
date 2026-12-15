@@ -579,12 +579,6 @@ func tuiRedactSnapshot(snap tuiSnapshot, level int) (tuiSnapshot, *tuiPrivacyRed
 	for _, h := range snap.hosts {
 		r.registerHostAliases(h.Key, h.Display, h.SSH)
 	}
-	if snap.dashURL != "" {
-		out.dashURL = r.redactDashURL(snap.dashURL)
-	}
-	if snap.dashDialAddr != "" {
-		out.dashDialAddr = r.scrubText(snap.dashDialAddr)
-	}
 	for _, p := range snap.prs {
 		r.user(p.Author)
 		r.branch(p.Branch)
@@ -606,6 +600,12 @@ func tuiRedactSnapshot(snap tuiSnapshot, level int) (tuiSnapshot, *tuiPrivacyRed
 	}
 	for _, q := range snap.agentQuestions {
 		r.agent(q.Agent)
+	}
+	if snap.dashURL != "" {
+		out.dashURL = r.redactDashURL(snap.dashURL)
+	}
+	if snap.dashDialAddr != "" {
+		out.dashDialAddr = r.scrubText(snap.dashDialAddr)
 	}
 
 	if snap.formatBanner != "" {

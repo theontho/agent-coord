@@ -1537,6 +1537,7 @@ type tuiModel struct {
 	dashStatus     string // "", "checking", "online", "offline", "configured"
 	dashProbedAddr string
 	openURL        func(string) error
+	openURLDone    func(error)
 	dashProbe      func(context.Context, string) bool
 	refreshingGH   bool
 	viewerCache    string
@@ -1602,7 +1603,6 @@ func newTuiModel(proj *Project, noConfig bool, projects []string, fl tuiFlags) *
 		interval:     fl.interval,
 		devBar:       devBuildBarSpec(),
 		prViewFollow: true,
-		openURL:      tuiOpenURLFn,
 		dashProbe:    tuiDashProbeFn,
 	}
 }
@@ -1872,15 +1872,28 @@ func (m *tuiModel) openDashboard() {
 		m.notice = "no dashboard URL configured"
 		return
 	}
-	fn := m.openURL
-	if fn == nil {
-		fn = tuiOpenURLFn
+	var err error
+	switch {
+	case m.openURL != nil:
+		err = m.openURL(m.snap.dashURL)
+	case m.openURLDone != nil:
+		err = tuiOpenURLAsyncFn(m.snap.dashURL, m.openURLDone)
+	default:
+		err = tuiOpenURLFn(m.snap.dashURL)
 	}
-	if err := fn(m.snap.dashURL); err != nil {
+	if err != nil {
 		m.notice = "open failed: " + tuiSanitizeText(err.Error())
 		return
 	}
 	m.notice = "opened " + m.snap.dashURL
+}
+
+func (m *tuiModel) applyOpenURLResult(err error) bool {
+	if err == nil {
+		return false
+	}
+	m.notice = "open failed: " + tuiSanitizeText(err.Error())
+	return true
 }
 
 func (m *tuiModel) applyDashProbeResult(res tuiDashProbeResult, activeSeq int) bool {
@@ -5084,6 +5097,19 @@ func tuiLaunch(ctx context.Context, cmd string, opts tuiLaunchOpts, args []strin
 		issueWG.Wait()
 	}()
 
+	// Async browser opener exit error channel so post-Start failures (e.g.
+	// xdg-open exiting non-zero without a graphical session) update the footer.
+	openErrCh := make(chan error, 4)
+	m.openURLDone = func(err error) {
+		if err == nil {
+			return
+		}
+		select {
+		case openErrCh <- err:
+		default:
+		}
+	}
+
 	// Async non-blocking Web Dashboard TCP reachability probe.
 	dashCh := make(chan tuiDashProbeResult, 4)
 	var dashWG sync.WaitGroup
@@ -5176,6 +5202,10 @@ func tuiLaunch(ctx context.Context, cmd string, opts tuiLaunchOpts, args []strin
 			draw()
 		case dres := <-dashCh:
 			if m.applyDashProbeResult(dres, dashSeq) {
+				draw()
+			}
+		case openErr := <-openErrCh:
+			if m.applyOpenURLResult(openErr) {
 				draw()
 			}
 		case res := <-issueCh:

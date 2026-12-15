@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -545,5 +546,66 @@ func TestTuiDashLinkReachabilityStatesAndProbe(t *testing.T) {
 	<-doneAccept
 	if tuiDefaultDashProbe(context.Background(), addr) {
 		t.Fatalf("expected tuiDefaultDashProbe(%q) = false after listener closed", addr)
+	}
+}
+
+func TestTuiOpenCommandHelperProcess(t *testing.T) {
+	if os.Getenv("PR_COORD_TEST_OPEN_HELPER") != "1" {
+		return
+	}
+	fmt.Fprintln(os.Stderr, "no graphical session available")
+	os.Exit(3)
+}
+
+func TestTuiDashLinkCopilotReviewRegressions(t *testing.T) {
+	// 1. Privacy level 1 redacts PR author/branch/agent identifiers embedded in dashboard.url path.
+	_, proj := buildRichTuiFixture(t)
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	snap := tuiLoadLocalSnapshot(proj, false, now)
+	if len(snap.prs) == 0 {
+		t.Fatal("expected PRs in rich fixture")
+	}
+	author := snap.prs[0].Author
+	branch := snap.prs[0].Branch
+	if author == "" || branch == "" {
+		t.Fatalf("expected author and branch in fixture PR, got author=%q branch=%q", author, branch)
+	}
+	proj.Cfg.Dashboard.URL = fmt.Sprintf("https://coord-box.tail9876.ts.net:8765/%s/%s", author, branch)
+
+	m := newTuiModel(proj, false, []string{proj.Name}, tuiFlags{tab: "overview", privacy: 1})
+	m.snap = tuiLoadLocalSnapshot(proj, false, now)
+	m.dashStatus = "online"
+	m.openURL = func(u string) error { return nil }
+	m.handleKey(tuiKeyEvent{kind: keyChar, ch: 'o'})
+
+	frame := m.renderFrame(140, 36, true)
+	assertPRCoordFrameGeometry(t, frame, 140, 36, "privacy1-url-path")
+	for _, secret := range []string{"coord-box", "tail9876", author, branch} {
+		if strings.Contains(frame, secret) {
+			t.Errorf("privacy=1 leaked %q from dashboard URL path:\n%s", secret, stripANSI(frame))
+		}
+	}
+
+	// 2. Async opener post-Start exit failure reports stderr + exit error via onExit without blocking.
+	t.Setenv("PR_COORD_TEST_OPEN_HELPER", "1")
+	errCh := make(chan error, 1)
+	if err := tuiStartOpenCommand([]string{os.Args[0], "-test.run=^TestTuiOpenCommandHelperProcess$"}, func(err error) {
+		errCh <- err
+	}); err != nil {
+		t.Fatalf("tuiStartOpenCommand Start failed: %v", err)
+	}
+	select {
+	case err := <-errCh:
+		if err == nil || !strings.Contains(err.Error(), "no graphical session available") {
+			t.Fatalf("expected stderr detail in async exit error, got %v", err)
+		}
+		if !m.applyOpenURLResult(err) {
+			t.Fatal("applyOpenURLResult should return true for non-nil error")
+		}
+		if !strings.Contains(m.notice, "open failed: no graphical session available") {
+			t.Fatalf("unexpected footer notice: %q", m.notice)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for async opener exit callback")
 	}
 }
