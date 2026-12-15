@@ -711,6 +711,8 @@ func tuiRedactSnapshotWithPeers(snap tuiSnapshot, level int, usageBy string, ext
 	out.orgCreditsErr = r.scrubText(snap.orgCreditsErr)
 	out.storageErr = r.scrubText(snap.storageErr)
 	out.fleetErr = r.scrubText(snap.fleetErr)
+	out.inboxErr = r.scrubText(snap.inboxErr)
+	out.alertsErr = r.scrubText(snap.alertsErr)
 
 	// 1. Coordinator status (leases, queue, locks).
 	if snap.status != nil {
@@ -1181,6 +1183,20 @@ func tuiRedactSnapshotWithPeers(snap tuiSnapshot, level int, usageBy string, ext
 			jp.LocalUnpricedWh = 0
 			fcp.JobsPower = jp
 		}
+		if len(fcp.InboxMessages) > 0 {
+			fmsgs := make([]TuiInboxMessage, len(fcp.InboxMessages))
+			for i, msg := range fcp.InboxMessages {
+				fmsgs[i] = redactInboxMessage(msg, r, level)
+			}
+			fcp.InboxMessages = fmsgs
+		}
+		if len(fcp.Alerts) > 0 {
+			fals := make([]TuiAlertItem, len(fcp.Alerts))
+			for i, al := range fcp.Alerts {
+				fals[i] = redactAlertItem(al, r, level)
+			}
+			fcp.Alerts = fals
+		}
 		out.fleet = &fcp
 	}
 
@@ -1197,6 +1213,22 @@ func tuiRedactSnapshotWithPeers(snap tuiSnapshot, level int, usageBy string, ext
 		jp.ByCurrency = nil
 		jp.LocalUnpricedWh = 0
 		out.jobsPower = jp
+	}
+
+	// 9. Inbox messages & alerts.
+	if len(snap.inboxMessages) > 0 {
+		msgs := make([]TuiInboxMessage, len(snap.inboxMessages))
+		for i, msg := range snap.inboxMessages {
+			msgs[i] = redactInboxMessage(msg, r, level)
+		}
+		out.inboxMessages = msgs
+	}
+	if len(snap.alerts) > 0 {
+		als := make([]TuiAlertItem, len(snap.alerts))
+		for i, al := range snap.alerts {
+			als[i] = redactAlertItem(al, r, level)
+		}
+		out.alerts = als
 	}
 
 	return out, r

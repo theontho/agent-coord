@@ -490,6 +490,8 @@ type Args struct {
 	To                     string
 	Text                   []string
 	Wait                   *float64
+	Peek                   bool
+	Everyone               bool
 	Name, Reason           string
 	TTL                    *float64
 	Gen                    *int
@@ -522,7 +524,7 @@ type Args struct {
 	Cached         bool   // quota --cached
 	IngestClaude   bool   // quota --ingest-claude
 
-	Tab      string   // tui --tab overview|usage|quotas|sessions|leases
+	Tab      string   // tui --tab overview|usage|quotas|sessions|leases|inbox
 	Dump     string   // tui --dump WxH
 	DumpANSI string   // tui --dump-ansi WxH
 	Keys     string   // tui --keys STR
@@ -806,7 +808,10 @@ func optionsFor(action string) ([]option, []string) {
 	case "inbox":
 		opts = append(opts,
 			ptrOpt("--wait", parseDuration, func(a *Args) **float64 { return &a.Wait }),
-			flagOpt("--all", func(a *Args) *bool { return &a.All }))
+			flagOpt("--all", func(a *Args) *bool { return &a.All }),
+			flagOpt("--peek", func(a *Args) *bool { return &a.Peek }),
+			flagOpt("--everyone", func(a *Args) *bool { return &a.Everyone }),
+			flagOpt("--json", func(a *Args) *bool { return &a.JSON }))
 	case "lock":
 		opts = append(opts,
 			strOpt("--reason", func(a *Args) *string { return &a.Reason }),
@@ -889,7 +894,7 @@ func optionsFor(action string) ([]option, []string) {
 			flagOpt("--json", func(a *Args) *bool { return &a.JSON }))
 	case "tui", "top":
 		opts = append(opts,
-			choiceOpt("--tab", []string{"overview", "usage", "quotas", "sessions", "leases", "jobs"}, func(a *Args) *string { return &a.Tab }),
+			choiceOpt("--tab", []string{"overview", "usage", "quotas", "sessions", "leases", "jobs", "inbox", "messages", "1", "2", "3", "4", "5", "6"}, func(a *Args) *string { return &a.Tab }),
 			ptrOpt("--since", parseDuration, func(a *Args) **float64 { return &a.Since }),
 			choiceOpt("--by", []string{"agent", "model", "repo", "day", "host", "pr"}, func(a *Args) *string { return &a.UsageBy }),
 			strOpt("--agent", func(a *Args) *string { return &a.FilterAgent }),
@@ -1624,10 +1629,23 @@ func cmdInbox(a *Args) error {
 		wait = *a.Wait
 	}
 	deadline := time.Now().Add(time.Duration(wait * float64(time.Second)))
+	var reply map[string]any
 	var messages []any
 	warned := false
 	for {
-		reply, err := request(map[string]any{"op": "inbox", "agent": a.Agent, "cwd": cwd(), "all": a.All})
+		req := map[string]any{"op": "inbox", "all": a.All}
+		if a.Peek {
+			req["peek"] = true
+		}
+		if a.Everyone {
+			req["everyone"] = true
+			req["peek"] = true
+		} else {
+			req["agent"] = a.Agent
+			req["cwd"] = cwd()
+		}
+		var err error
+		reply, err = request(req)
 		if err != nil {
 			return err
 		}
@@ -1640,6 +1658,11 @@ func cmdInbox(a *Args) error {
 			break
 		}
 		sleepFn(Poll)
+	}
+	if a.JSON {
+		data, _ := marshal(reply)
+		out("%s", data)
+		return nil
 	}
 	for _, item := range messages {
 		m, _ := item.(map[string]any)

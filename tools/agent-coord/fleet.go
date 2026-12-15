@@ -232,6 +232,10 @@ type FleetHostSummary struct {
 	OrgCredits      []OrgCreditAccount `json:"org_credits,omitempty"`
 	LinkedSessions  []LinkedSession    `json:"linked_sessions,omitempty"`
 	RecentJobs      []TuiJobSummary    `json:"recent_jobs,omitempty"`
+	UnreadMessages  int                `json:"unread_messages,omitempty"`
+	ActiveAlerts    int                `json:"active_alerts,omitempty"`
+	InboxMessages   []TuiInboxMessage  `json:"inbox_messages,omitempty"`
+	Alerts          []TuiAlertItem     `json:"alerts,omitempty"`
 	FetchedAt       int64              `json:"fetched_at"`
 }
 
@@ -243,27 +247,29 @@ type FleetLiveSession struct {
 
 // FleetSnapshot is the merged multi-machine view across all discovered hosts.
 type FleetSnapshot struct {
-	FetchedAt    int64                  `json:"fetched_at"`
-	SinceSec     float64                `json:"since_seconds"`
-	By           string                 `json:"by"`
-	AgentFilter  string                 `json:"agent_filter,omitempty"`
-	Hosts        []FleetHostSummary     `json:"hosts"`
-	Usage        UsageReport            `json:"usage"`
-	Daily        []UsageRow             `json:"daily,omitempty"`
-	ByRepo       []UsageRow             `json:"by_repo,omitempty"`
-	Live         []FleetLiveSession     `json:"live,omitempty"`
-	Quotas       []AccountQuota         `json:"quotas,omitempty"`
-	OrgCredits   *OrgCreditReport       `json:"org_credits,omitempty"`
-	Linked       LinkedUsageReport      `json:"linked,omitempty"`
-	Leases       []map[string]any       `json:"leases,omitempty"`
-	Queue        []map[string]any       `json:"queue,omitempty"`
-	Locks        []map[string]any       `json:"locks,omitempty"`
-	RecentJobs   []TuiJobSummary        `json:"recent_jobs,omitempty"`
-	JobsPower    *TuiPowerTotals        `json:"jobs_power,omitempty"`
-	PerHostUsage map[string]UsageReport `json:"per_host_usage,omitempty"`
-	Rollups      map[string]UsageRollup `json:"rollups,omitempty"`
-	allLive      []FleetLiveSession     // unfiltered live sessions across hosts for rollup reslicing
-	allLinked    LinkedUsageReport      // unfiltered linked sessions/PRs across hosts for in-memory filtering
+	FetchedAt     int64                  `json:"fetched_at"`
+	SinceSec      float64                `json:"since_seconds"`
+	By            string                 `json:"by"`
+	AgentFilter   string                 `json:"agent_filter,omitempty"`
+	Hosts         []FleetHostSummary     `json:"hosts"`
+	Usage         UsageReport            `json:"usage"`
+	Daily         []UsageRow             `json:"daily,omitempty"`
+	ByRepo        []UsageRow             `json:"by_repo,omitempty"`
+	Live          []FleetLiveSession     `json:"live,omitempty"`
+	Quotas        []AccountQuota         `json:"quotas,omitempty"`
+	OrgCredits    *OrgCreditReport       `json:"org_credits,omitempty"`
+	Linked        LinkedUsageReport      `json:"linked,omitempty"`
+	Leases        []map[string]any       `json:"leases,omitempty"`
+	Queue         []map[string]any       `json:"queue,omitempty"`
+	Locks         []map[string]any       `json:"locks,omitempty"`
+	RecentJobs    []TuiJobSummary        `json:"recent_jobs,omitempty"`
+	JobsPower     *TuiPowerTotals        `json:"jobs_power,omitempty"`
+	InboxMessages []TuiInboxMessage      `json:"inbox_messages,omitempty"`
+	Alerts        []TuiAlertItem         `json:"alerts,omitempty"`
+	PerHostUsage  map[string]UsageReport `json:"per_host_usage,omitempty"`
+	Rollups       map[string]UsageRollup `json:"rollups,omitempty"`
+	allLive       []FleetLiveSession     // unfiltered live sessions across hosts for rollup reslicing
+	allLinked     LinkedUsageReport      // unfiltered linked sessions/PRs across hosts for in-memory filtering
 }
 
 // FleetOptions configures CollectFleet and FleetCache lookups.
@@ -625,6 +631,7 @@ func buildFleetRemoteScript(sinceSec float64, by, agentFilter string, localScan 
 	sb.WriteString(`PATH="$HOME/.local/bin:$PATH"; `)
 	sb.WriteString(`command -v agent-coord >/dev/null 2>&1 || { echo "agent-coord not found" >&2; exit 127; }; `)
 	sb.WriteString(`_ac_j() { _o=$("$@" 2>/dev/null); case "$_o" in \{*|\[*) printf '%s' "$_o" ;; *) printf 'null' ;; esac; }; `)
+	sb.WriteString(`_ac_ndj() { _o=$("$@" 2>/dev/null); case "$_o" in \[*) printf '%s' "$_o"; return ;; esac; [ -z "$_o" ] && { printf '[]'; return; }; printf '['; _f=1; printf '%s\n' "$_o" | while IFS= read -r _l; do case "$_l" in \{*) [ "$_f" = 0 ] && printf ','; printf '%s' "$_l"; _f=0 ;; esac; done; printf ']'; }; `)
 	sb.WriteString(`st=$(_ac_j agent-coord status --json); `)
 	fmt.Fprintf(&sb, `rl=$(_ac_j agent-coord usage%s --rollup --json); `, localArg)
 	sb.WriteString(`if [ "$rl" != "null" ]; then `)
@@ -661,7 +668,9 @@ func buildFleetRemoteScript(sinceSec float64, by, agentFilter string, localScan 
 	fmt.Fprintf(&sb, `ls=$(_ac_j agent-coord usage%s --sessions --since %s --limit 60 --json); [ "$ls" = "null" ] && ls=$(_ac_j agent-coord usage%s --sessions --since %s --json); `,
 		localArg, sshQuote(sinceArg), localArg, sshQuote(sinceArg))
 	fmt.Fprintf(&sb, `jb=$(_ac_j agent-coord jobs --since %s --top 40 --json); `, sshQuote(sinceArg))
-	sb.WriteString(`printf '{"status":%s,"rollup":%s,"usage":%s,"daily":%s,"repos":%s,"quotas":%s,"credits":%s,"linked":%s,"jobs":%s}\n' "$st" "$rl" "$us" "$dy" "$rp" "$qt" "$cr" "$ls" "$jb"`)
+	sb.WriteString(`ib=$(_ac_j agent-coord inbox --peek --everyone --all --json); `)
+	fmt.Fprintf(&sb, `al=$(_ac_ndj agent-coord alerts --since %s --json); `, sshQuote(sinceArg))
+	sb.WriteString(`printf '{"status":%s,"rollup":%s,"usage":%s,"daily":%s,"repos":%s,"quotas":%s,"credits":%s,"linked":%s,"jobs":%s,"inbox":%s,"alerts":%s}\n' "$st" "$rl" "$us" "$dy" "$rp" "$qt" "$cr" "$ls" "$jb" "$ib" "$al"`)
 	return sb.String()
 }
 
@@ -677,6 +686,8 @@ type fleetRemotePayload struct {
 	Credits json.RawMessage `json:"credits,omitempty"`
 	Linked  json.RawMessage `json:"linked,omitempty"`
 	Jobs    json.RawMessage `json:"jobs,omitempty"`
+	Inbox   json.RawMessage `json:"inbox,omitempty"`
+	Alerts  json.RawMessage `json:"alerts,omitempty"`
 }
 
 type fleetHostQuotas struct {
@@ -692,21 +703,23 @@ type fleetHostOrgCredits struct {
 }
 
 type fleetHostResult struct {
-	summary    FleetHostSummary
-	usage      *UsageReport
-	rollup     *UsageRollup
-	daily      []UsageRow
-	repos      []UsageRow
-	live       []FleetLiveSession
-	allLive    []FleetLiveSession
-	quotas     []AccountQuota
-	orgCredits []OrgCreditAccount
-	linked     LinkedUsageReport
-	leases     []map[string]any
-	queue      []map[string]any
-	locks      []map[string]any
-	recentJobs []TuiJobSummary
-	jobsPower  TuiPowerTotals
+	summary       FleetHostSummary
+	usage         *UsageReport
+	rollup        *UsageRollup
+	daily         []UsageRow
+	repos         []UsageRow
+	live          []FleetLiveSession
+	allLive       []FleetLiveSession
+	quotas        []AccountQuota
+	orgCredits    []OrgCreditAccount
+	linked        LinkedUsageReport
+	leases        []map[string]any
+	queue         []map[string]any
+	locks         []map[string]any
+	recentJobs    []TuiJobSummary
+	jobsPower     TuiPowerTotals
+	inboxMessages []TuiInboxMessage
+	alerts        []TuiAlertItem
 }
 
 func parseFleetRemotePayload(raw []byte) (*fleetRemotePayload, error) {
@@ -1038,7 +1051,9 @@ func collectLocalFleetHost(_ context.Context, cfg *ElasticConfig, opts FleetOpti
 		},
 	}
 
+	var localSt map[string]any
 	if st, err := callFn(map[string]any{"op": "status"}, "", 2, false); err == nil && st != nil && st["error"] == nil {
+		localSt = st
 		populateSummaryFromStatus(&res.summary, st)
 		res.leases, res.queue, res.locks = extractHostStatusItems(st, hostLabel)
 		res.summary.LeasesCount = len(res.leases)
@@ -1119,6 +1134,22 @@ func collectLocalFleetHost(_ context.Context, cfg *ElasticConfig, opts FleetOpti
 		res.summary.OrgCredits = accts
 	}
 
+	localMsgs, _, localAlerts, _ := collectLocalInboxAndAlerts(sinceSec, localSt, now)
+	res.inboxMessages = localMsgs
+	res.summary.InboxMessages = localMsgs
+	for _, msg := range localMsgs {
+		if !msg.Read {
+			res.summary.UnreadMessages++
+		}
+	}
+	res.alerts = localAlerts
+	res.summary.Alerts = localAlerts
+	for _, al := range localAlerts {
+		if al.Active {
+			res.summary.ActiveAlerts++
+		}
+	}
+
 	res.summary.LatencyMS = time.Since(start).Milliseconds()
 	return res
 }
@@ -1166,9 +1197,11 @@ func collectRemoteFleetHost(ctx context.Context, host string, opts FleetOptions,
 	orgCredits := parseOrgCreditsJSON(payload.Credits, host)
 	linkedRep := parseLinkedUsageJSON(payload.Linked, host)
 	recentJobs, jobsPower := parseFleetJobsJSONWithTotals(payload.Jobs, host)
+	inboxMsgs := parseFleetInboxJSON(payload.Inbox, host)
+	alertItems := parseFleetAlertsJSON(payload.Alerts, payload.Status, host)
 	hasRollup := payload.Rollup != nil && payload.Rollup.Version == usageRollupVersion
 
-	hasAny := payload.Status != nil || hasRollup || payload.Usage != nil || len(dailyRows) > 0 || len(repoRows) > 0 || len(rawQuotas) > 0 || len(orgCredits) > 0 || len(linkedRep.Sessions) > 0 || len(recentJobs) > 0
+	hasAny := payload.Status != nil || hasRollup || payload.Usage != nil || len(dailyRows) > 0 || len(repoRows) > 0 || len(rawQuotas) > 0 || len(orgCredits) > 0 || len(linkedRep.Sessions) > 0 || len(recentJobs) > 0 || len(inboxMsgs) > 0 || len(alertItems) > 0
 	if !hasAny {
 		if err != nil {
 			res.summary.Error = err.Error()
@@ -1230,6 +1263,20 @@ func collectRemoteFleetHost(ctx context.Context, host string, opts FleetOptions,
 	res.recentJobs = recentJobs
 	res.jobsPower = jobsPower
 	res.summary.RecentJobs = recentJobs
+	res.inboxMessages = inboxMsgs
+	res.summary.InboxMessages = inboxMsgs
+	for _, msg := range inboxMsgs {
+		if !msg.Read {
+			res.summary.UnreadMessages++
+		}
+	}
+	res.alerts = alertItems
+	res.summary.Alerts = alertItems
+	for _, al := range alertItems {
+		if al.Active {
+			res.summary.ActiveAlerts++
+		}
+	}
 	return res
 }
 
@@ -2713,6 +2760,8 @@ func CollectFleet(ctx context.Context, cfg *ElasticConfig, opts FleetOptions) Fl
 	var recentJobSets [][]TuiJobSummary
 	var fleetJobsPower TuiPowerTotals
 	hasFleetJobsPower := false
+	var inboxSets [][]TuiInboxMessage
+	var alertSets [][]TuiAlertItem
 	var allLeases []map[string]any
 	var allQueue []map[string]any
 	var allLocks []map[string]any
@@ -2792,6 +2841,12 @@ func CollectFleet(ctx context.Context, cfg *ElasticConfig, opts FleetOptions) Fl
 			mergeTuiPowerTotals(&fleetJobsPower, r.jobsPower, r.summary.Local)
 			hasFleetJobsPower = true
 		}
+		if len(r.inboxMessages) > 0 {
+			inboxSets = append(inboxSets, r.inboxMessages)
+		}
+		if len(r.alerts) > 0 {
+			alertSets = append(alertSets, r.alerts)
+		}
 	}
 	if len(remotePeerQuotas) > 0 {
 		recordFleetPeerQuotas(remotePeerQuotas)
@@ -2826,6 +2881,8 @@ func CollectFleet(ctx context.Context, cfg *ElasticConfig, opts FleetOptions) Fl
 	if hasFleetJobsPower {
 		snap.JobsPower = &fleetJobsPower
 	}
+	snap.InboxMessages = MergeFleetInboxMessages(inboxSets, 200)
+	snap.Alerts = MergeFleetAlerts(alertSets, 200)
 	return snap
 }
 
@@ -3128,23 +3185,25 @@ func resliceFleetSnapshotFromRollups(base FleetSnapshot, hostRollups map[string]
 	}
 
 	snap := FleetSnapshot{
-		FetchedAt:    base.FetchedAt,
-		SinceSec:     sinceSec,
-		By:           queryBy,
-		AgentFilter:  strings.TrimSpace(opts.AgentFilter),
-		Hosts:        make([]FleetHostSummary, len(base.Hosts)),
-		Live:         filteredLive,
-		allLive:      baseLive,
-		Quotas:       append([]AccountQuota(nil), base.Quotas...),
-		OrgCredits:   base.OrgCredits,
-		Linked:       filteredLinked,
-		allLinked:    baseLinked,
-		Leases:       append([]map[string]any(nil), base.Leases...),
-		Queue:        append([]map[string]any(nil), base.Queue...),
-		Locks:        append([]map[string]any(nil), base.Locks...),
-		RecentJobs:   reslicedJobs,
-		PerHostUsage: make(map[string]UsageReport, len(base.Hosts)),
-		Rollups:      make(map[string]UsageRollup, len(hostRollups)),
+		FetchedAt:     base.FetchedAt,
+		SinceSec:      sinceSec,
+		By:            queryBy,
+		AgentFilter:   strings.TrimSpace(opts.AgentFilter),
+		Hosts:         make([]FleetHostSummary, len(base.Hosts)),
+		Live:          filteredLive,
+		allLive:       baseLive,
+		Quotas:        append([]AccountQuota(nil), base.Quotas...),
+		OrgCredits:    base.OrgCredits,
+		Linked:        filteredLinked,
+		allLinked:     baseLinked,
+		Leases:        append([]map[string]any(nil), base.Leases...),
+		Queue:         append([]map[string]any(nil), base.Queue...),
+		Locks:         append([]map[string]any(nil), base.Locks...),
+		RecentJobs:    reslicedJobs,
+		InboxMessages: append([]TuiInboxMessage(nil), base.InboxMessages...),
+		Alerts:        append([]TuiAlertItem(nil), base.Alerts...),
+		PerHostUsage:  make(map[string]UsageReport, len(base.Hosts)),
+		Rollups:       make(map[string]UsageRollup, len(hostRollups)),
 	}
 	for k, r := range hostRollups {
 		snap.Rollups[k] = r

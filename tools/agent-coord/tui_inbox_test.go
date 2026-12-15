@@ -1,0 +1,663 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func buildInboxTestModel(now int64, fleetOn bool) *tuiModel {
+	localMsgs := []TuiInboxMessage{
+		{
+			ID:   12,
+			Time: float64(now - 90),
+			From: "worker-alpha",
+			To:   "worker-beta",
+			Text: "Build finished on mac-work.ts.net; logs at /Users/alice/out.log cost $42.50 (150 AIC). Contact alice@corp.example.com.",
+			Host: "mac-work",
+			Read: false,
+		},
+		{
+			ID:   10,
+			Time: float64(now - 600),
+			From: "agent-coord",
+			To:   "worker-beta",
+			Text: "L401 (pytest) has used 0 CPU seconds in 30 min held. Release it if stuck.",
+			Host: "mac-work",
+			Read: true,
+		},
+	}
+	remoteMsgs := []TuiInboxMessage{
+		{
+			ID:   25,
+			Time: float64(now - 30),
+			From: "gpu-runner",
+			To:   "all",
+			Text: "GPU training checkpoint saved on lin-box-a.ts.net",
+			Host: "lin-box-a",
+			Read: false,
+		},
+	}
+	localAlerts := []TuiAlertItem{
+		{
+			Time:    float64(now - 120),
+			Since:   float64(now - 1900),
+			Event:   "active",
+			Kind:    alertStalled,
+			Subject: "L401",
+			Detail:  "L401 (pytest) has used 0 CPU seconds in 30 min held on mac-work.ts.net ($12.34)",
+			Agent:   "worker-beta",
+			Lease:   "L401",
+			Host:    "mac-work",
+			Active:  true,
+		},
+		{
+			Time:    float64(now - 3600),
+			Since:   float64(now - 5400),
+			Event:   "alert-cleared",
+			Kind:    alertLongWait,
+			Subject: "L399",
+			Detail:  "condition ended",
+			Agent:   "worker-alpha",
+			Lease:   "L399",
+			Host:    "mac-work",
+			Active:  false,
+		},
+	}
+	remoteAlerts := []TuiAlertItem{
+		{
+			Time:    float64(now - 60),
+			Since:   float64(now - 1800),
+			Event:   "active",
+			Kind:    alertIdleQueue,
+			Subject: "host",
+			Detail:  "2 request(s) waiting on lin-box-a.ts.net",
+			Host:    "lin-box-a",
+			Active:  true,
+		},
+	}
+
+	m := buildFleetAllTabsTestModel(now, fleetOn)
+	m.senderAgent = "tui-operator"
+	m.localInbox = append([]TuiInboxMessage(nil), localMsgs...)
+	m.localLoadedInbox = true
+	m.localAlerts = append([]TuiAlertItem(nil), localAlerts...)
+	m.localLoadedAlerts = true
+
+	if m.snap.fleet != nil {
+		m.snap.fleet.InboxMessages = MergeFleetInboxMessages([][]TuiInboxMessage{localMsgs, remoteMsgs}, 200)
+		m.snap.fleet.Alerts = MergeFleetAlerts([][]TuiAlertItem{localAlerts, remoteAlerts}, 200)
+	}
+	if fleetOn && m.snap.fleet != nil {
+		m.snap.inboxMessages = append([]TuiInboxMessage(nil), m.snap.fleet.InboxMessages...)
+		m.snap.loadedInbox = true
+		m.snap.inboxFleet = true
+		m.snap.alerts = append([]TuiAlertItem(nil), m.snap.fleet.Alerts...)
+		m.snap.loadedAlerts = true
+		m.snap.alertsFleet = true
+	} else {
+		m.snap.inboxMessages = append([]TuiInboxMessage(nil), localMsgs...)
+		m.snap.loadedInbox = true
+		m.snap.inboxFleet = false
+		m.snap.alerts = append([]TuiAlertItem(nil), localAlerts...)
+		m.snap.loadedAlerts = true
+		m.snap.alertsFleet = false
+	}
+	m.bumpSnapGen()
+	return m
+}
+
+func TestTuiInboxTabSwitchingAndOverviewIndicator(t *testing.T) {
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC).Unix()
+
+	// 1. parseTuiTab accepts inbox/messages/6.
+	assertEq(t, tuiTabInbox, tuiTab(5))
+	assertEq(t, tuiTabNames[tuiTabInbox], "Inbox")
+	assertEq(t, tuiTabShort[tuiTabInbox], "In")
+	assertEq(t, parseTuiTab("inbox"), tuiTabInbox)
+	assertEq(t, parseTuiTab("messages"), tuiTabInbox)
+	assertEq(t, parseTuiTab("6"), tuiTabInbox)
+
+	// 2. Key '6' switches to 6:Inbox; unread badge appears in header; Overview shows Inbox & Alerts shortcut.
+	m := buildInboxTestModel(now, false)
+	m.tab = tuiTabOverview
+	ov := stripANSI(m.renderFrame(150, 42, false))
+	assertTuiBoxBordersAligned(t, "overview-with-unread", ov, 150, 42)
+	for _, want := range []string{"6:Inbox(1)", "Inbox: 1 unread", "Alerts: 1 active"} {
+		if !strings.Contains(ov, want) {
+			t.Fatalf("Overview missing %q:\n%s", want, ov)
+		}
+	}
+
+	// Clicking Overview's Inbox & Alerts region jumps to 6:Inbox.
+	var foundInboxRegion bool
+	for _, reg := range m.layout.regions {
+		if reg.Kind == "overview_inbox" {
+			foundInboxRegion = true
+			m.handleKey(tuiKeyEvent{kind: keyMouse, mouseBtn: 0, mouseCol: reg.StartCol + 2, mouseRow: reg.TopRow})
+			break
+		}
+	}
+	if !foundInboxRegion {
+		t.Fatal("expected overview_inbox clickable region when unread messages or active alerts exist")
+	}
+	assertEq(t, m.tab, tuiTabInbox)
+
+	// Switch back to Overview and test key '6'.
+	m.handleKey(tuiKeyEvent{kind: keyChar, ch: '1'})
+	assertEq(t, m.tab, tuiTabOverview)
+	m.handleKey(tuiKeyEvent{kind: keyChar, ch: '6'})
+	assertEq(t, m.tab, tuiTabInbox)
+
+	// 3. Mouse click on 6:Inbox tab zone works across 150x42, 110x32, 44x24.
+	for _, sz := range [][2]int{{150, 42}, {110, 32}, {44, 24}} {
+		m.tab = tuiTabOverview
+		frame := stripANSI(m.renderFrame(sz[0], sz[1], false))
+		assertTuiBoxBordersAligned(t, fmt.Sprintf("tabclick-%dx%d", sz[0], sz[1]), frame, sz[0], sz[1])
+		z := m.layout.tabZones[tuiTabInbox]
+		if z.start <= 0 || z.end < z.start {
+			t.Fatalf("%dx%d: invalid 6:Inbox tab zone %+v", sz[0], sz[1], z)
+		}
+		m.handleKey(tuiKeyEvent{kind: keyMouse, mouseBtn: 0, mouseCol: (z.start + z.end) / 2, mouseRow: m.layout.tabRow})
+		assertEq(t, m.tab, tuiTabInbox)
+	}
+
+	// Narrow screen renders short name `In`.
+	m.tab = tuiTabInbox
+	narrow := stripANSI(m.renderFrame(44, 24, false))
+	if !strings.Contains(strings.Split(narrow, "\n")[0], "6:In(1)") {
+		t.Fatalf("narrow 44x24 header should show 6:In(1): %q", strings.Split(narrow, "\n")[0])
+	}
+}
+
+func TestCoordinatorInboxNonDestructivePeekAndCLI(t *testing.T) {
+	f := newFixture(t)
+
+	// Register a session token for beta so we verify peek works even with sessions enabled.
+	sessRep := f.c.Handle(map[string]any{"op": "session", "agent": "beta"})
+	tokBeta := str(sessRep["session"])
+	if tokBeta == "" {
+		t.Fatalf("expected session token for beta, got %v", sessRep)
+	}
+
+	// alpha sends a direct message to beta and a broadcast to all.
+	f.c.Handle(map[string]any{"op": "send", "agent": "alpha", "to": "beta", "text": "direct note for beta"})
+	f.c.Handle(map[string]any{"op": "send", "agent": "alpha", "to": "all", "text": "broadcast to everyone"})
+
+	// Non-destructive peek (as TUI / Fleet observer does) MUST return all messages
+	// without requiring beta's session token and MUST NOT advance Read cursors!
+	peekRep := f.c.Handle(map[string]any{"op": "inbox", "peek": true, "everyone": true, "all": true})
+	if peekRep["error"] != nil {
+		t.Fatalf("peek failed: %v", peekRep["error"])
+	}
+	if f.c.State.Read["beta"] != 0 {
+		t.Fatalf("peek MUST NOT advance beta Read cursor, got %d", f.c.State.Read["beta"])
+	}
+	parsed := parseInboxReply(peekRep, "mac-work")
+	if len(parsed) != 2 {
+		t.Fatalf("expected 2 messages from peek, got %d", len(parsed))
+	}
+	for _, msg := range parsed {
+		if msg.Read {
+			t.Fatalf("expected message %+v to remain unread after peek", msg)
+		}
+	}
+
+	// beta now checks its own inbox normally -> MUST still receive BOTH unread messages!
+	betaRep := f.c.Handle(map[string]any{"op": "inbox", "agent": "beta", "session": tokBeta})
+	betaMsgs, _ := betaRep["messages"].([]*Message)
+	if len(betaMsgs) != 2 {
+		t.Fatalf("beta should still receive both unread messages after TUI peek, got %d", len(betaMsgs))
+	}
+
+	// Subsequent peek now shows both messages as Read == true!
+	peekAfter := parseInboxReply(f.c.Handle(map[string]any{"op": "inbox", "peek": true, "everyone": true, "all": true}), "mac-work")
+	for _, msg := range peekAfter {
+		if !msg.Read {
+			t.Fatalf("expected message %+v to be marked read after beta consumed inbox", msg)
+		}
+	}
+
+	// Verify CLI `inbox --peek --everyone --all --json` outputs valid JSON and does not consume unread messages.
+	f.c.Handle(map[string]any{"op": "send", "agent": "gamma", "to": "beta", "text": "third unread msg"})
+	savedCall := callFn
+	savedStdout := stdout
+	t.Cleanup(func() {
+		callFn = savedCall
+		stdout = savedStdout
+	})
+	callFn = func(req map[string]any, _ string, _ float64, _ bool) (map[string]any, error) {
+		raw, err := json.Marshal(f.c.Handle(req))
+		if err != nil {
+			return nil, err
+		}
+		var out map[string]any
+		if err := json.Unmarshal(raw, &out); err != nil {
+			return nil, err
+		}
+		return out, nil
+	}
+	var buf bytes.Buffer
+	stdout = &buf
+	a, err := parseArgs([]string{"inbox", "--peek", "--everyone", "--all", "--json"})
+	if err != nil {
+		t.Fatalf("parseArgs inbox --peek --everyone --all --json: %v", err)
+	}
+	if err := cmdInbox(a); err != nil {
+		t.Fatalf("cmdInbox: %v", err)
+	}
+	cliMsgs := parseFleetInboxJSON(buf.Bytes(), "mac-work")
+	if len(cliMsgs) != 3 {
+		t.Fatalf("expected 3 messages from CLI JSON peek, got %d (%s)", len(cliMsgs), buf.String())
+	}
+	// Newest message (third unread msg) MUST still be unread!
+	if cliMsgs[0].Text != "third unread msg" || cliMsgs[0].Read {
+		t.Fatalf("newest message should be unread 'third unread msg', got %+v", cliMsgs[0])
+	}
+	// Confirm beta still receives it on normal inbox call.
+	betaRep2 := f.c.Handle(map[string]any{"op": "inbox", "agent": "beta", "session": tokBeta})
+	betaMsgs2, _ := betaRep2["messages"].([]*Message)
+	if len(betaMsgs2) != 1 || betaMsgs2[0].Text != "third unread msg" {
+		t.Fatalf("beta lost unread message after CLI peek: %v", betaMsgs2)
+	}
+}
+
+func TestTuiInboxListDrawerFiltersAndAlerts(t *testing.T) {
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC).Unix()
+	m := buildInboxTestModel(now, false)
+	m.tab = tuiTabInbox
+
+	// 1. Default view renders newest-first list AND Alerts & Stall History panel.
+	frame := stripANSI(m.renderFrame(150, 42, false))
+	assertTuiBoxBordersAligned(t, "inbox-local-list", frame, 150, 42)
+	for _, want := range []string{
+		"Agent Inbox",
+		"worker-alpha",
+		"worker-beta",
+		"• new",
+		"read",
+		"Alerts & Stall History",
+		"ACTIVE",
+		"CLEARED",
+		"stalled-lease",
+		"long-wait",
+	} {
+		if !strings.Contains(frame, want) {
+			t.Fatalf("6:Inbox missing %q:\n%s", want, frame)
+		}
+	}
+	// Local mode must NOT show HOST column or remote host.
+	if strings.Contains(frame, "lin-box-a") {
+		t.Fatalf("Local mode leaked remote host:\n%s", frame)
+	}
+
+	// 2. Pressing Enter opens stacked Message Details drawer WITHOUT hiding the list!
+	m.handleKey(tuiKeyEvent{kind: keyEnter})
+	assertEq(t, m.detailOpen[tuiTabInbox], true)
+	withDrawer := stripANSI(m.renderFrame(150, 42, false))
+	assertTuiBoxBordersAligned(t, "inbox-local-drawer", withDrawer, 150, 42)
+	for _, want := range []string{
+		"Agent Inbox",
+		"Message Details",
+		"From: worker-alpha",
+		"To: worker-beta",
+		"Status: unread",
+		"Build finished on mac-work.ts.net",
+		"Contact alice@corp.example.com.",
+		"Alerts & Stall History",
+	} {
+		if !strings.Contains(withDrawer, want) {
+			t.Fatalf("6:Inbox with drawer missing %q:\n%s", want, withDrawer)
+		}
+	}
+
+	// Esc closes the drawer cleanly.
+	m.handleKey(tuiKeyEvent{kind: keyEsc})
+	assertEq(t, m.detailOpen[tuiTabInbox], false)
+
+	// 3. Filter toggle: 'u' toggles unread-only; 'a' cycles all -> unread -> recipients -> all.
+	m.handleKey(tuiKeyEvent{kind: keyChar, ch: 'u'})
+	assertEq(t, m.inboxFilterMode, "unread")
+	assertEq(t, m.rowCount(tuiTabInbox), 1)
+	unrdFrame := stripANSI(m.renderFrame(150, 42, false))
+	if strings.Contains(unrdFrame, "Release it if stuck.") {
+		t.Fatalf("unread filter should hide read messages:\n%s", unrdFrame)
+	}
+	m.handleKey(tuiKeyEvent{kind: keyChar, ch: 'u'})
+	assertEq(t, m.inboxFilterMode, "")
+	assertEq(t, m.rowCount(tuiTabInbox), 2)
+
+	// 'a' cycles: "" -> "unread" -> "to:worker-beta" -> "".
+	m.handleKey(tuiKeyEvent{kind: keyChar, ch: 'a'})
+	assertEq(t, m.inboxFilterMode, "unread")
+	m.handleKey(tuiKeyEvent{kind: keyChar, ch: 'a'})
+	assertEq(t, m.inboxFilterMode, "to:worker-beta")
+	assertEq(t, m.rowCount(tuiTabInbox), 2)
+	m.handleKey(tuiKeyEvent{kind: keyChar, ch: 'a'})
+	assertEq(t, m.inboxFilterMode, "")
+}
+
+func TestTuiInboxFleetModeAndRemoteScriptParsing(t *testing.T) {
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC).Unix()
+
+	// 1. Remote script includes non-destructive inbox peek and NDJSON alerts converter.
+	script := buildFleetRemoteScript(7*86400, "agent", "", false)
+	for _, want := range []string{
+		`agent-coord inbox --peek --everyone --all --json`,
+		`agent-coord alerts --since '7d' --json`,
+		`_ac_ndj()`,
+		`"inbox":%s,"alerts":%s`,
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("buildFleetRemoteScript missing %q:\n%s", want, script)
+		}
+	}
+
+	// 2. Parse remote payload with inbox + alerts AND backwards-compatible legacy null payload.
+	payloadJSON := `{
+		"status": {"alerts": [{"kind": "stalled-lease", "subject": "L9", "detail": "stalled 40m", "since": 1000, "raised": 2000, "agent": "w1", "lease": "L9"}]},
+		"inbox": {"messages": [{"id": 5, "time": 2500, "from": "w1", "to": "all", "text": "hello fleet"}], "read": {"w2": 4}},
+		"alerts": [
+			{"time": 2000, "since": 1000, "event": "alert", "kind": "stalled-lease", "subject": "L9", "detail": "stalled 40m", "agent": "w1", "id": "L9"},
+			{"time": 1500, "since": 900, "event": "alert-cleared", "kind": "long-wait", "subject": "L8", "detail": "condition ended", "agent": "w2", "id": "L8"}
+		]
+	}`
+	p, err := parseFleetRemotePayload([]byte(payloadJSON))
+	if err != nil {
+		t.Fatalf("parseFleetRemotePayload: %v", err)
+	}
+	msgs := parseFleetInboxJSON(p.Inbox, "mac@lin-box-a.ts.net")
+	if len(msgs) != 1 || msgs[0].Host != "lin-box-a" || msgs[0].Read {
+		t.Fatalf("unexpected parsed fleet inbox: %+v", msgs)
+	}
+	als := parseFleetAlertsJSON(p.Alerts, p.Status, "mac@lin-box-a.ts.net")
+	// Active L9 deduplicates against matching raised history entry -> 2 alerts total (1 active + 1 cleared).
+	if len(als) != 2 || !als[0].Active || als[0].Host != "lin-box-a" || als[1].Event != "alert-cleared" {
+		t.Fatalf("unexpected parsed fleet alerts: %+v", als)
+	}
+
+	// Legacy peer with null inbox/alerts parses cleanly with zero error.
+	legacy, err := parseFleetRemotePayload([]byte(`{"status":null,"inbox":null,"alerts":null}`))
+	if err != nil {
+		t.Fatalf("legacy payload failed: %v", err)
+	}
+	if len(parseFleetInboxJSON(legacy.Inbox, "old-host")) != 0 {
+		t.Fatal("expected 0 messages for legacy null inbox")
+	}
+
+	// 3. Fleet mode renders HOST column & multi-host messages/alerts; toggling 'f' restores local-only.
+	m := buildInboxTestModel(now, true)
+	m.tab = tuiTabInbox
+	fleetFrame := stripANSI(m.renderFrame(150, 42, false))
+	assertTuiBoxBordersAligned(t, "inbox-fleet-150x42", fleetFrame, 150, 42)
+	for _, want := range []string{
+		"Agent Inbox (fleet)",
+		"Alerts & Stall History (fleet)",
+		"HOST",
+		"lin-box-a",
+		"mac-work",
+		"gpu-runner",
+		"idle-with-queue",
+	} {
+		if !strings.Contains(fleetFrame, want) {
+			t.Fatalf("Fleet 6:Inbox missing %q:\n%s", want, fleetFrame)
+		}
+	}
+
+	// Toggle Fleet OFF ('f') -> strictly local messages/alerts only!
+	m.handleKey(tuiKeyEvent{kind: keyChar, ch: 'f'})
+	assertEq(t, m.fleetEnabled, false)
+	localFrame := stripANSI(m.renderFrame(150, 42, false))
+	if strings.Contains(localFrame, "gpu-runner") || strings.Contains(localFrame, "idle-with-queue") {
+		t.Fatalf("Local mode after toggling Fleet OFF leaked remote items:\n%s", localFrame)
+	}
+}
+
+func TestTuiInboxSendComposerModalAndIsolation(t *testing.T) {
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC).Unix()
+	m := buildInboxTestModel(now, false)
+	m.tab = tuiTabInbox
+
+	type sentCall struct{ sender, to, text string }
+	var sent []sentCall
+	var nextErr error
+	savedSend := tuiSendInboxFn
+	t.Cleanup(func() { tuiSendInboxFn = savedSend })
+	tuiSendInboxFn = func(sender, to, text string) error {
+		if nextErr != nil {
+			return nextErr
+		}
+		sent = append(sent, sentCall{sender, to, text})
+		return nil
+	}
+
+	// 1. Pressing 'm' opens composer with reply prefill (selected msg's From = "worker-alpha").
+	m.handleKey(tuiKeyEvent{kind: keyChar, ch: 'm'})
+	assertEq(t, m.inboxComposeOpen, true)
+	assertEq(t, m.inboxComposeTo, "worker-alpha")
+	assertEq(t, m.inboxComposeField, 1) // Message field focused
+
+	// 2. Pressing Enter on blank message rejects with inline error and does NOT send.
+	m.handleKey(tuiKeyEvent{kind: keyEnter})
+	assertEq(t, m.inboxComposeOpen, true)
+	assertEq(t, len(sent), 0)
+	if !strings.Contains(m.inboxComposeErr, "cannot be empty") {
+		t.Fatalf("expected blank validation error, got %q", m.inboxComposeErr)
+	}
+
+	// 3. Strict modal key isolation: typing global hotkeys q/1/6/p/f/r/? types into message field!
+	for _, ch := range "q16pfr? hello" {
+		m.handleKey(tuiKeyEvent{kind: keyChar, ch: ch})
+	}
+	assertEq(t, m.quit, false)
+	assertEq(t, m.tab, tuiTabInbox)
+	assertEq(t, m.privacy, 0)
+	assertEq(t, m.showHelp, false)
+	assertEq(t, m.inboxComposeBody, "q16pfr? hello")
+
+	// Backspace removes one rune; Ctrl+U clears field.
+	m.handleKey(tuiKeyEvent{kind: keyBackspace})
+	assertEq(t, m.inboxComposeBody, "q16pfr? hell")
+	m.handleKey(tuiKeyEvent{kind: keyCtrlU})
+	assertEq(t, m.inboxComposeBody, "")
+
+	// Tab switches to To: field; Ctrl+U + type custom recipient + Tab back to Message:.
+	m.handleKey(tuiKeyEvent{kind: keyTab})
+	assertEq(t, m.inboxComposeField, 0)
+	m.handleKey(tuiKeyEvent{kind: keyCtrlU})
+	for _, ch := range "worker-q6" {
+		m.handleKey(tuiKeyEvent{kind: keyChar, ch: ch})
+	}
+	assertEq(t, m.inboxComposeTo, "worker-q6")
+	m.handleKey(tuiKeyEvent{kind: keyTab})
+	assertEq(t, m.inboxComposeField, 1)
+	for _, ch := range "please rebase now" {
+		m.handleKey(tuiKeyEvent{kind: keyChar, ch: ch})
+	}
+
+	// Render composer across viewports and verify exact box borders.
+	for _, sz := range [][2]int{{150, 42}, {110, 32}, {44, 24}} {
+		f := stripANSI(m.renderFrame(sz[0], sz[1], false))
+		assertTuiBoxBordersAligned(t, fmt.Sprintf("compose-%dx%d", sz[0], sz[1]), f, sz[0], sz[1])
+		if !strings.Contains(f, "Send Message") {
+			t.Fatalf("%dx%d composer missing title:\n%s", sz[0], sz[1], f)
+		}
+	}
+
+	// 4. Send error keeps modal open, preserves input, and displays error.
+	nextErr = errors.New("daemon offline")
+	m.handleKey(tuiKeyEvent{kind: keyEnter})
+	assertEq(t, m.inboxComposeOpen, true)
+	assertEq(t, m.inboxComposeBody, "please rebase now")
+	if !strings.Contains(m.inboxComposeErr, "daemon offline") {
+		t.Fatalf("expected send error, got %q", m.inboxComposeErr)
+	}
+
+	// 5. Esc cancels without sending.
+	m.handleKey(tuiKeyEvent{kind: keyEsc})
+	assertEq(t, m.inboxComposeOpen, false)
+	assertEq(t, len(sent), 0)
+
+	// 6. Successful Enter sends via daemon IPC, closes modal, shows confirmation, and triggers refresh!
+	nextErr = nil
+	m.handleKey(tuiKeyEvent{kind: keyChar, ch: 'n'})
+	assertEq(t, m.inboxComposeOpen, true)
+	for _, ch := range "ready to merge" {
+		m.handleKey(tuiKeyEvent{kind: keyChar, ch: ch})
+	}
+	m.handleKey(tuiKeyEvent{kind: keyEnter})
+	assertEq(t, m.inboxComposeOpen, false)
+	assertEq(t, m.inboxNeedsRefresh, true)
+	assertEq(t, len(sent), 1)
+	assertEq(t, sent[0].sender, "tui-operator")
+	assertEq(t, sent[0].to, "worker-alpha")
+	assertEq(t, sent[0].text, "ready to merge")
+	if !strings.Contains(m.notice, "Sent message to worker-alpha") {
+		t.Fatalf("expected confirmation notice, got %q", m.notice)
+	}
+
+	// 7. Ctrl+C still exits even when modal is open.
+	m.handleKey(tuiKeyEvent{kind: keyChar, ch: 'm'})
+	assertEq(t, m.inboxComposeOpen, true)
+	m.handleKey(tuiKeyEvent{kind: keyCtrlC})
+	assertEq(t, m.quit, true)
+}
+
+func TestTuiInboxTriStateLoadingErrorEmptyAndPrivacyGeometry(t *testing.T) {
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC).Unix()
+
+	// 1. Loading state: NEVER disguised as empty!
+	mLoad := &tuiModel{
+		tab: tuiTabInbox,
+		snap: tuiSnapshot{
+			now:  now,
+			host: "mac-work",
+		},
+	}
+	loadFrame := stripANSI(mLoad.renderFrame(110, 32, false))
+	assertTuiBoxBordersAligned(t, "inbox-loading", loadFrame, 110, 32)
+	if !strings.Contains(loadFrame, "Loading inbox...") || !strings.Contains(loadFrame, "Loading alerts...") {
+		t.Fatalf("expected Loading inbox... & Loading alerts...:\n%s", loadFrame)
+	}
+	if strings.Contains(loadFrame, "No messages in inbox.") {
+		t.Fatalf("loading state must never display empty marker:\n%s", loadFrame)
+	}
+
+	// 2. Error state: scrubbed error in red, NEVER disguised as empty!
+	mErr := &tuiModel{
+		tab:     tuiTabInbox,
+		privacy: 1,
+		snap: tuiSnapshot{
+			now:          now,
+			host:         "mac-work",
+			loadedInbox:  true,
+			loadedAlerts: true,
+			inboxErr:     "dial unix /Users/alice/.local/state/agent-coord/sock: connection refused",
+			alertsErr:    "read /Users/alice/history.jsonl: permission denied",
+		},
+	}
+	errFrame := stripANSI(mErr.renderFrame(110, 32, true))
+	assertTuiBoxBordersAligned(t, "inbox-error", errFrame, 110, 32)
+	if !strings.Contains(errFrame, "Error:") {
+		t.Fatalf("error state missing Error: line:\n%s", errFrame)
+	}
+	if strings.Contains(errFrame, "No messages in inbox.") {
+		t.Fatalf("error state must never be disguised as empty:\n%s", errFrame)
+	}
+	if strings.Contains(errFrame, "/Users/alice") {
+		t.Fatalf("privacy level 1 leaked home path in error:\n%s", errFrame)
+	}
+
+	// 3. True Empty state: honest empty copy.
+	mEmpty := &tuiModel{
+		tab: tuiTabInbox,
+		snap: tuiSnapshot{
+			now:          now,
+			host:         "mac-work",
+			loadedInbox:  true,
+			loadedAlerts: true,
+		},
+	}
+	emptyFrame := stripANSI(mEmpty.renderFrame(110, 32, false))
+	assertTuiBoxBordersAligned(t, "inbox-empty", emptyFrame, 110, 32)
+	if !strings.Contains(emptyFrame, "No messages in inbox.") || !strings.Contains(emptyFrame, "No active or recent stall alerts.") {
+		t.Fatalf("true empty state missing honest copy:\n%s", emptyFrame)
+	}
+
+	// 4. Privacy levels 1 & 2 redaction + exact border geometry across 150x42, 110x32, 44x24 in Local & Fleet.
+	for _, fleetOn := range []bool{false, true} {
+		for _, priv := range []int{1, 2} {
+			for _, sz := range [][2]int{{150, 42}, {110, 32}, {44, 24}} {
+				m := buildInboxTestModel(now, fleetOn)
+				m.tab = tuiTabInbox
+				m.privacy = priv
+				m.detailOpen[tuiTabInbox] = true
+				for _, useColor := range []bool{false, true} {
+					frame := stripANSI(m.renderFrame(sz[0], sz[1], useColor))
+					tag := fmt.Sprintf("fleet=%v priv=%d color=%v %dx%d", fleetOn, priv, useColor, sz[0], sz[1])
+					assertTuiBoxBordersAligned(t, tag, frame, sz[0], sz[1])
+					for _, secret := range []string{"worker-alpha", "worker-beta", "gpu-runner", "mac-work", "lin-box-a", "/Users/alice", "alice@corp.example.com"} {
+						if strings.Contains(frame, secret) {
+							t.Fatalf("%s: leaked %q under privacy %d:\n%s", tag, secret, priv, frame)
+						}
+					}
+					if priv >= 2 {
+						for _, money := range []string{"$42.50", "$12.34", "150 AIC", "#12"} {
+							if strings.Contains(frame, money) {
+								t.Fatalf("%s: leaked %q under privacy 2:\n%s", tag, money, frame)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// 5. CLI `--tab inbox --dump 110x32` end-to-end smoke check with isolated HOME + USERPROFILE.
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+	t.Setenv("USERPROFILE", root)
+	t.Setenv("XDG_DATA_HOME", filepath.Join(root, "xdg"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(root, "state"))
+	savedFetch := tuiFetchInboxFn
+	savedCall := callFn
+	savedStdout := stdout
+	t.Cleanup(func() {
+		tuiFetchInboxFn = savedFetch
+		callFn = savedCall
+		stdout = savedStdout
+	})
+	callFn = func(req map[string]any, _ string, _ float64, _ bool) (map[string]any, error) {
+		return map[string]any{"capacity": map[string]any{"cores": 8.0, "mem": float64(16 * GiB)}, "free": map[string]any{"cores": 8.0, "mem": float64(16 * GiB)}}, nil
+	}
+	tuiFetchInboxFn = func(_ float64, _ map[string]any, ts int64) ([]TuiInboxMessage, string, []TuiAlertItem, string) {
+		return []TuiInboxMessage{
+			{ID: 1, Time: float64(ts - 10), From: "smoke-a", To: "smoke-b", Text: "hello dump inbox", Host: "local", Read: false},
+		}, "", nil, ""
+	}
+	var outBuf bytes.Buffer
+	stdout = &outBuf
+	for _, tabArg := range []string{"inbox", "messages", "6"} {
+		ta, err := parseArgs([]string{"tui", "--tab", tabArg})
+		if err != nil || parseTuiTab(ta.Tab) != tuiTabInbox {
+			t.Fatalf("parseArgs tui --tab %s: err=%v tab=%v", tabArg, err, ta)
+		}
+	}
+	a, err := parseArgs([]string{"tui", "--tab", "inbox", "--dump", "110x32", "--no-color", "--local"})
+	if err != nil {
+		t.Fatalf("parseArgs tui --tab inbox: %v", err)
+	}
+	if err := cmdTUI(a); err != nil {
+		t.Fatalf("cmdTUI: %v", err)
+	}
+	dumpStr := strings.TrimSuffix(outBuf.String(), "\n")
+	assertTuiBoxBordersAligned(t, "cli-dump-inbox", dumpStr, 110, 32)
+	if !strings.Contains(dumpStr, "hello dump inbox") || !strings.Contains(dumpStr, "6:Inbox(1)") {
+		t.Fatalf("CLI dump missing expected inbox content:\n%s", dumpStr)
+	}
+}
