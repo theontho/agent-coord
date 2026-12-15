@@ -348,6 +348,8 @@ type tuiModel struct {
 func (m *tuiModel) bumpSnapGen() {
 	m.snapGen++
 	m.redactedCacheOK = false
+	m.sessionViewCache = nil
+	m.jobViewCache = nil
 }
 
 func (m *tuiModel) redactCacheKey() tuiRedactCacheKey {
@@ -2252,6 +2254,8 @@ func (m *tuiModel) openSessionViewFromTab(sess LinkedSession) {
 	m.trendMouse.reset()
 	m.jobGraphMouse.reset()
 	m.sessionGraphMouse.reset()
+	m.jobViewCache = nil
+	m.sessionViewCache = nil
 	m.jobViewOpen = false
 	m.jobViewSeries = nil
 	m.jobViewNeedsFetch = false
@@ -2269,6 +2273,8 @@ func (m *tuiModel) openJobViewFromTab(job TuiJobSummary) {
 	m.trendMouse.reset()
 	m.jobGraphMouse.reset()
 	m.sessionGraphMouse.reset()
+	m.jobViewCache = nil
+	m.sessionViewCache = nil
 	m.sessionViewOpen = false
 	m.sessionViewSeries = nil
 	m.sessionViewNeedsFetch = false
@@ -2283,6 +2289,7 @@ func (m *tuiModel) openJobViewFromTab(job TuiJobSummary) {
 func (m *tuiModel) jumpSessionToJob(job TuiJobSummary) {
 	m.sessionGraphMouse.reset()
 	m.jobGraphMouse.reset()
+	m.jobViewCache = nil
 	if m.sessionViewOpen {
 		m.pushNavFrame(tuiNavFrame{
 			kind:          tuiNavSession,
@@ -2305,6 +2312,7 @@ func (m *tuiModel) jumpSessionToJob(job TuiJobSummary) {
 func (m *tuiModel) jumpJobToSession(sess LinkedSession, focusSubID string) {
 	m.sessionGraphMouse.reset()
 	m.jobGraphMouse.reset()
+	m.sessionViewCache = nil
 	if m.jobViewOpen {
 		m.pushNavFrame(tuiNavFrame{
 			kind:      tuiNavJob,
@@ -2332,6 +2340,8 @@ func (m *tuiModel) popNavFrame() {
 	m.sessionGraphMouse.reset()
 	m.jobGraphMouse.reset()
 	m.trendMouse.reset()
+	m.sessionViewCache = nil
+	m.jobViewCache = nil
 	if len(m.navStack) > 0 {
 		top := m.navStack[len(m.navStack)-1]
 		m.navStack = m.navStack[:len(m.navStack)-1]
@@ -2723,6 +2733,14 @@ func (m *tuiModel) toggleTrendInspect() {
 
 const tuiEscFlushDelay = 30 * time.Millisecond
 
+// tuiShouldArmEscFlushTimer reports whether pending holds a lone Escape byte
+// that needs the 30ms disambiguation timeout. Multi-byte incomplete CSI/SGR/SS3/
+// X10/UTF-8 sequences stay buffered until their continuation bytes arrive so
+// slow SSH packets never tear an SGR mouse report into Esc + digit tab switches.
+func tuiShouldArmEscFlushTimer(pending []byte) bool {
+	return len(pending) == 1 && pending[0] == 0x1b
+}
+
 func tuiDecodeKeys(s string) []tuiKeyEvent {
 	evs, _ := tuiDecodeKeysStream([]byte(s), true)
 	return evs
@@ -3080,9 +3098,8 @@ func (f *tuiFrameFlusher) FormatFlush(frame string, width, height int) string {
 		}
 		b.WriteString("\x1b[")
 		b.WriteString(strconv.Itoa(i + 1))
-		b.WriteString(";1H")
+		b.WriteString(";1H\x1b[2K")
 		b.WriteString(ln)
-		b.WriteString("\x1b[K")
 		f.prevLines[i] = ln
 	}
 	if !changed {
@@ -8663,7 +8680,7 @@ func cmdTUI(a *Args) error {
 						return
 					}
 				}
-				if len(pending) > 0 {
+				if tuiShouldArmEscFlushTimer(pending) {
 					armTimer()
 				} else {
 					stopTimer()

@@ -697,15 +697,12 @@ func RenderDailyBarChartWithCursor(points []DailyPoint, byCost bool, width, heig
 }
 
 type dailyTrendCacheKey struct {
-	width     int
-	height    int
-	byCost    bool
-	palColor  bool
-	n         int
-	firstDate string
-	lastDate  string
-	totalVal  float64
-	maxVal    float64
+	width      int
+	height     int
+	byCost     bool
+	palColor   bool
+	n          int
+	seriesHash uint64
 }
 
 // tuiDailyTrendCache caches the precomputed Braille grid and Y-axis prefixes
@@ -714,6 +711,8 @@ type dailyTrendCacheKey struct {
 type tuiDailyTrendCache struct {
 	ok        bool
 	key       dailyTrendCacheKey
+	datesSnap []string
+	valsSnap  []float64
 	prefixW   int
 	plotW     int
 	yPrefixes []string
@@ -725,29 +724,53 @@ type tuiDailyTrendCache struct {
 
 func makeDailyTrendCacheKey(points []DailyPoint, byCost bool, width, height int, palColor bool) (dailyTrendCacheKey, []float64, float64) {
 	rawVals := make([]float64, len(points))
-	var sum, mx float64
+	var mx float64
+	// Ordered 64-bit FNV-1a hash over (index, date, value) so distinct curves
+	// with identical sum/max never collide.
+	const (
+		fnvOffset64 uint64 = 14695981039346656037
+		fnvPrime64  uint64 = 1099511628211
+	)
+	h := fnvOffset64
 	for i, p := range points {
 		v := dailyMetricValue(p, byCost)
 		rawVals[i] = v
-		sum += v
 		if v > mx {
 			mx = v
 		}
+		for j := 0; j < len(p.Date); j++ {
+			h ^= uint64(p.Date[j])
+			h *= fnvPrime64
+		}
+		h ^= 0xff
+		h *= fnvPrime64
+		bits := math.Float64bits(v)
+		for shift := uint(0); shift < 64; shift += 8 {
+			h ^= (bits >> shift) & 0xff
+			h *= fnvPrime64
+		}
 	}
 	k := dailyTrendCacheKey{
-		width:    width,
-		height:   height,
-		byCost:   byCost,
-		palColor: palColor,
-		n:        len(points),
-		totalVal: sum,
-		maxVal:   mx,
-	}
-	if len(points) > 0 {
-		k.firstDate = points[0].Date
-		k.lastDate = points[len(points)-1].Date
+		width:      width,
+		height:     height,
+		byCost:     byCost,
+		palColor:   palColor,
+		n:          len(points),
+		seriesHash: h,
 	}
 	return k, rawVals, mx
+}
+
+func (c *tuiDailyTrendCache) matchesSeries(points []DailyPoint, rawVals []float64) bool {
+	if len(c.valsSnap) != len(rawVals) || len(c.datesSnap) != len(points) {
+		return false
+	}
+	for i := range points {
+		if c.datesSnap[i] != points[i].Date || math.Float64bits(c.valsSnap[i]) != math.Float64bits(rawVals[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 func (c *tuiDailyTrendCache) Render(points []DailyPoint, byCost bool, width, height, selectedIdx, hoverCol int, pal tuiPalette) ([]string, int, int) {
@@ -755,7 +778,7 @@ func (c *tuiDailyTrendCache) Render(points []DailyPoint, byCost bool, width, hei
 		return RenderDailyBarChartWithCursorCol(points, byCost, width, height, selectedIdx, hoverCol, pal)
 	}
 	k, rawVals, rawMax := makeDailyTrendCacheKey(points, byCost, width, height, pal.color)
-	if !c.ok || c.key != k {
+	if !c.ok || c.key != k || !c.matchesSeries(points, rawVals) {
 		plotH := height - 1
 		peakLbl := formatAxisValue(rawMax, byCost)
 		midLbl := ""
@@ -792,8 +815,14 @@ func (c *tuiDailyTrendCache) Render(points []DailyPoint, byCost bool, width, hei
 			}
 			yPrefixes[i] = fmt.Sprintf("%s%*s │%s ", bdr, yLabelW, lbl, pal.reset)
 		}
+		datesSnap := make([]string, len(points))
+		for i, p := range points {
+			datesSnap[i] = p.Date
+		}
 		c.ok = true
 		c.key = k
+		c.datesSnap = datesSnap
+		c.valsSnap = rawVals
 		c.prefixW = prefixW
 		c.plotW = plotW
 		c.yPrefixes = yPrefixes

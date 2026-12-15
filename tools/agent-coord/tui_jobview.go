@@ -1077,6 +1077,7 @@ type jobRedactedCacheKey struct {
 	job       jobDataKey
 	series    jobSeriesKey
 	linked    jobLinkedSliceKey
+	lookupVer uint64
 	host      string
 	linkedErr string
 	privacy   int
@@ -1128,6 +1129,7 @@ type tuiJobViewCache struct {
 	// Sub-cache A: FindSessionsForJob + BuildJobAssocRows (O(1) on Up/Down & scrub).
 	lookupOK     bool
 	lookupKey    jobAssocLookupKey
+	lookupVer    uint64
 	lookupLinked []TuiJobLinkedSession
 	lookupRows   []TuiJobAssocRow
 
@@ -1203,16 +1205,19 @@ func (c *tuiJobViewCache) getAssocForModel(job TuiJobSummary, sessions []LinkedS
 	rows := BuildJobAssocRows(linked)
 	c.lookupOK = true
 	c.lookupKey = k
+	c.lookupVer++
 	c.lookupLinked = linked
 	c.lookupRows = rows
+	c.redactedOK = false
 	return linked, rows
 }
 
-func (c *tuiJobViewCache) getRedacted(job TuiJobSummary, series *TuiJobSeries, linked []TuiJobLinkedSession, prebuiltRows []TuiJobAssocRow, host string, linkedErr string, privacy int, redactor *tuiPrivacyRedactor) (string, TuiJobSummary, *TuiJobSeries, []TuiJobAssocRow, string, uint64) {
+func (c *tuiJobViewCache) getRedacted(job TuiJobSummary, series *TuiJobSeries, linked []TuiJobLinkedSession, prebuiltRows []TuiJobAssocRow, lookupVer uint64, host string, linkedErr string, privacy int, redactor *tuiPrivacyRedactor) (string, TuiJobSummary, *TuiJobSeries, []TuiJobAssocRow, string, uint64) {
 	rk := jobRedactedCacheKey{
 		job:       makeJobDataKey(job),
 		series:    makeJobSeriesKey(series),
 		linked:    makeJobLinkedSliceKey(linked),
+		lookupVer: lookupVer,
 		host:      host,
 		linkedErr: linkedErr,
 		privacy:   privacy,
@@ -1665,14 +1670,16 @@ func RenderFullScreenJobViewWithState(job TuiJobSummary, series *TuiJobSeries, l
 	isRemote := job.Host != "" && !isLocalFleetTarget(job.Host)
 
 	var prebuiltRows []TuiJobAssocRow
+	var lookupVer uint64
 	if cache.lookupOK && len(linkedSessions) == len(cache.lookupLinked) {
 		if len(linkedSessions) == 0 || (linkedSessions[0].Session.Session == cache.lookupLinked[0].Session.Session &&
 			linkedSessions[len(linkedSessions)-1].Session.Session == cache.lookupLinked[len(cache.lookupLinked)-1].Session.Session) {
 			prebuiltRows = cache.lookupRows
+			lookupVer = cache.lookupVer
 		}
 	}
 
-	rHost, rJob, rSeries, assocRows, rLinkedErr, redactedVer := cache.getRedacted(job, series, linkedSessions, prebuiltRows, host, st.LinkedErr, st.Privacy, st.redactor)
+	rHost, rJob, rSeries, assocRows, rLinkedErr, redactedVer := cache.getRedacted(job, series, linkedSessions, prebuiltRows, lookupVer, host, st.LinkedErr, st.Privacy, st.redactor)
 	st.LinkedErr = rLinkedErr
 	displayHost := firstNonEmpty(rJob.Host, rHost)
 	showAssoc := hasState || len(assocRows) > 0

@@ -557,12 +557,12 @@ func applyLineDiffToScreen(screen []string, payload string) []string {
 		body := strings.TrimPrefix(payload, "\x1b[H")
 		return strings.Split(body, "\r\n")
 	}
-	// Parse \x1b[<row>;1H<line>\x1b[K segments.
+	// Parse \x1b[<row>;1H\x1b[2K<line> segments (clear-before-write preserves rightmost column!).
 	for len(payload) > 0 {
 		if !strings.HasPrefix(payload, "\x1b[") {
 			break
 		}
-		semi := strings.Index(payload, ";1H")
+		semi := strings.Index(payload, ";1H\x1b[2K")
 		if semi < 0 {
 			break
 		}
@@ -570,13 +570,28 @@ func applyLineDiffToScreen(screen []string, payload string) []string {
 		if err != nil || rowNum < 1 || rowNum > len(out) {
 			break
 		}
-		rest := payload[semi+3:]
-		endIdx := strings.Index(rest, "\x1b[K")
-		if endIdx < 0 {
-			break
+		rest := payload[semi+len(";1H\x1b[2K"):]
+		nextIdx := strings.Index(rest, "\x1b[")
+		// Advance past any SGR escape codes inside the line until the next cursor move \x1b[<digits>;1H\x1b[2K.
+		endIdx := len(rest)
+		searchFrom := 0
+		for nextIdx >= 0 {
+			pos := searchFrom + nextIdx
+			if pos+2 < len(rest) {
+				j := pos + 2
+				for j < len(rest) && rest[j] >= '0' && rest[j] <= '9' {
+					j++
+				}
+				if j > pos+2 && strings.HasPrefix(rest[j:], ";1H\x1b[2K") {
+					endIdx = pos
+					break
+				}
+			}
+			searchFrom = pos + 2
+			nextIdx = strings.Index(rest[searchFrom:], "\x1b[")
 		}
 		out[rowNum-1] = rest[:endIdx]
-		payload = rest[endIdx+3:]
+		payload = rest[endIdx:]
 	}
 	return out
 }
@@ -598,12 +613,19 @@ func TestTuiFrameFlusher_LineDiffMatchesFullRenderAndResetsCleanly(t *testing.T)
 		t.Fatalf("expected empty flush for unchanged frame, got %d bytes", len(pSame))
 	}
 
-	// Arrow Down by 1 row -> emits ONLY changed rows (< 2 KB vs full frame)!
+	// Arrow Down by 1 row -> emits ONLY changed rows (< 2 KB vs full frame),
+	// clearing each row BEFORE writing (\x1b[2K) and never emitting trailing \x1b[K!
 	m.handleKey(tuiKeyEvent{kind: keyDown})
 	frame2 := m.renderFrame(w, h, true)
 	p2 := flusher.FormatFlush(frame2, w, h)
 	if !strings.HasPrefix(p2, "\x1b[?2026h") || !strings.HasSuffix(p2, "\x1b[?2026l") || strings.Contains(p2, "\x1b[H") {
 		t.Fatalf("expected incremental line-diff flush, got full or unwrapped payload")
+	}
+	if strings.Contains(p2, "\x1b[K") {
+		t.Fatalf("incremental flush must not emit trailing ESC[K (would erase rightmost column at pending wrap)")
+	}
+	if !strings.Contains(p2, ";1H\x1b[2K") {
+		t.Fatalf("expected clear-before-write ESC[<row>;1H ESC[2K sequence")
 	}
 	if len(p2) >= len(p1)/4 {
 		t.Fatalf("expected tiny line-diff payload on single arrow down, got %d bytes vs full %d bytes", len(p2), len(p1))
@@ -687,6 +709,90 @@ func TestSessionAndJobCaches_InvalidateOnStateAndDataChanges(t *testing.T) {
 				t.Fatalf("col=%d row=%d mismatch:\ngot:  %q\nwant: %q", col, r, got[r], want[r])
 			}
 		}
+	}
+}
+
+func TestTuiGraphMouseCopilotReviewRegressions(t *testing.T) {
+	// 1. Escape flush timer only arms for lone 0x1b, NEVER for partial SGR/CSI/SS3/X10/UTF-8.
+	assertEq(t, tuiShouldArmEscFlushTimer([]byte{0x1b}), true)
+	for _, partial := range [][]byte{
+		nil,
+		[]byte("\x1b["),
+		[]byte("\x1b[<65;10"),
+		[]byte("\x1b[M "),
+		[]byte("\x1bO"),
+		[]byte{0xe2, 0x80},
+	} {
+		if tuiShouldArmEscFlushTimer(partial) {
+			t.Fatalf("tuiShouldArmEscFlushTimer(%q) = true, want false", partial)
+		}
+	}
+
+	// 2. Coalesced out-and-back drag (press@col -> drag@col -> release@col) must NOT pin!
+	m, _, _ := makeHeavySessionFixture(4, 6)
+	gRow := m.sessionViewTopRow + m.sessionViewLayout.GraphTopRow
+	// Decode-time coalesced burst: press@20, drag@40, drag@20, release@20.
+	burst := "\x1b[<0;20;" + strconv.Itoa(gRow) + "M" +
+		"\x1b[<32;40;" + strconv.Itoa(gRow) + "M" +
+		"\x1b[<32;20;" + strconv.Itoa(gRow) + "M" +
+		"\x1b[<0;20;" + strconv.Itoa(gRow) + "m"
+	for _, ev := range tuiDecodeKeys(burst) {
+		m.handleKey(ev)
+	}
+	assertEq(t, m.sessionViewState.ScrubPinned, false)
+
+	// 3. JobView cache invalidates on interior associated-session change (same len, same first/last ID).
+	jm, jw, jh := makeHeavyJobFixture(4)
+	// Make all 4 sessions match the job directly (without subagents) so all 4 fit on page 1.
+	for i := range jm.snap.linked.Sessions {
+		jm.snap.linked.Sessions[i].Subagents = nil
+		jm.snap.linked.Sessions[i].CoordJobs[0].ID = jm.jobViewJob.ID
+	}
+	jm.bumpSnapGen()
+	jfBefore := stripANSI(jm.renderFrame(jw, jh, true))
+	if !strings.Contains(jfBefore, "sess-001") {
+		t.Fatalf("expected interior session sess-001 in JobView:\n%s", jfBefore)
+	}
+	// Replace interior session ID while keeping slice len & first/last IDs identical
+	// AND keeping the same tuiJobViewCache instance to prove lookupVer invalidates redacted cache!
+	jm.snap.linked.Sessions[1].Session = "sess-interior-renamed"
+	jm.snapGen++
+	jfAfter := stripANSI(jm.renderFrame(jw, jh, true))
+	if !strings.Contains(jfAfter, "sess-interior-renamed") {
+		t.Fatalf("JobView cache failed to invalidate on interior session change:\n%s", jfAfter)
+	}
+
+	// 4. SessionView cache invalidates when refreshActiveSessionFromSnap updates session cost/metadata.
+	sm, sw, sh := makeHeavySessionFixture(4, 6)
+	sm.snap.linked.Sessions = []LinkedSession{sm.sessionViewSession}
+	sfBefore := stripANSI(sm.renderFrame(sw, sh, true))
+	updated := sm.sessionViewSession
+	newCost := 999.99
+	updated.TotalUsage.Cost = &newCost
+	sm.snap.linked.Sessions[0] = updated
+	sm.refreshActiveSessionFromSnap()
+	sfAfter := stripANSI(sm.renderFrame(sw, sh, true))
+	if sfBefore == sfAfter || !strings.Contains(sfAfter, "$999.99") {
+		t.Fatalf("SessionView cache failed to invalidate on refreshActiveSessionFromSnap cost change")
+	}
+
+	// 5. Daily trend cache never collides on distinct ordered curves with identical sum/max/dates!
+	pal := makeTuiPalette(true)
+	cache := &tuiDailyTrendCache{}
+	ptsA := []DailyPoint{
+		{Date: "2026-12-01", Tokens: 100},
+		{Date: "2026-12-02", Tokens: 200},
+		{Date: "2026-12-03", Tokens: 300},
+	}
+	ptsB := []DailyPoint{
+		{Date: "2026-12-01", Tokens: 200},
+		{Date: "2026-12-02", Tokens: 100},
+		{Date: "2026-12-03", Tokens: 300},
+	}
+	linesA, _, _ := cache.Render(ptsA, false, 60, 5, -1, -1, pal)
+	linesB, _, _ := cache.Render(ptsB, false, 60, 5, -1, -1, pal)
+	if strings.Join(linesA, "\n") == strings.Join(linesB, "\n") {
+		t.Fatalf("tuiDailyTrendCache collided on distinct series with same sum/max/dates!")
 	}
 }
 

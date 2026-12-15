@@ -296,10 +296,10 @@ func (s *tuiGraphMouseState) handle(ev tuiKeyEvent, b tuiGraphBounds, dayCount i
 		switch ev.mouseBtn & 3 {
 		case 0: // Left-button drag motion (e.g. btn=32)
 			if s.dragging {
-				if ev.mouseCol != s.dragStartCol || ev.mouseRow != s.dragStartRow {
-					s.dragMoved = true
-					*pinned = false
-				}
+				// Any active left-drag motion marks this gesture as a drag (even if
+				// motion coalescing collapsed an out-and-back sweep to the start cell).
+				s.dragMoved = true
+				*pinned = false
 				setCol(b.clampPlotCol(ev.mouseCol))
 				return true
 			}

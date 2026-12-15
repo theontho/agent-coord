@@ -1395,46 +1395,66 @@ func redactSessionSeries(series *TuiSessionSeries, r *tuiPrivacyRedactor) *TuiSe
 }
 
 type sessionDataKey struct {
-	session    string
-	kind       string
-	host       string
-	repo       string
-	branch     string
-	model      string
-	title      string
-	firstTS    int64
-	lastTS     int64
-	ownTotal   int64
-	subTotal   int64
-	totTotal   int64
-	subCount   int
-	jobCount   int
-	ooms       int
-	prCount    int
-	firstSubID string
-	lastSubID  string
-	firstJobID string
-	lastJobID  string
+	session      string
+	kind         string
+	host         string
+	repo         string
+	branch       string
+	model        string
+	title        string
+	firstTS      int64
+	lastTS       int64
+	ownTotal     int64
+	subTotal     int64
+	totTotal     int64
+	ownCost      float64
+	hasOwnCost   bool
+	subCost      float64
+	hasSubCost   bool
+	totCost      float64
+	hasTotCost   bool
+	coordCoreSec float64
+	subCount     int
+	jobCount     int
+	ooms         int
+	prCount      int
+	firstSubID   string
+	lastSubID    string
+	firstJobID   string
+	lastJobID    string
 }
 
 func makeSessionDataKey(sess LinkedSession) sessionDataKey {
 	k := sessionDataKey{
-		session:  sess.Session,
-		kind:     sess.Kind,
-		host:     sess.Host,
-		repo:     sess.Repo,
-		branch:   sess.Branch,
-		model:    sess.Model,
-		title:    sess.Title,
-		firstTS:  sess.FirstTS,
-		lastTS:   sess.LastTS,
-		ownTotal: sess.OwnUsage.Total(),
-		subTotal: sess.SubagentUsage.Total(),
-		totTotal: sess.TotalUsage.Total(),
-		subCount: len(sess.Subagents),
-		jobCount: len(sess.CoordJobs),
-		ooms:     sess.CoordOOMs,
-		prCount:  len(sess.LinkedPRs),
+		session:      sess.Session,
+		kind:         sess.Kind,
+		host:         sess.Host,
+		repo:         sess.Repo,
+		branch:       sess.Branch,
+		model:        sess.Model,
+		title:        sess.Title,
+		firstTS:      sess.FirstTS,
+		lastTS:       sess.LastTS,
+		ownTotal:     sess.OwnUsage.Total(),
+		subTotal:     sess.SubagentUsage.Total(),
+		totTotal:     sess.TotalUsage.Total(),
+		coordCoreSec: sess.CoordCoreSec,
+		subCount:     len(sess.Subagents),
+		jobCount:     len(sess.CoordJobs),
+		ooms:         sess.CoordOOMs,
+		prCount:      len(sess.LinkedPRs),
+	}
+	if sess.OwnUsage.Cost != nil {
+		k.hasOwnCost = true
+		k.ownCost = *sess.OwnUsage.Cost
+	}
+	if sess.SubagentUsage.Cost != nil {
+		k.hasSubCost = true
+		k.subCost = *sess.SubagentUsage.Cost
+	}
+	if sess.TotalUsage.Cost != nil {
+		k.hasTotCost = true
+		k.totCost = *sess.TotalUsage.Cost
 	}
 	if n := len(sess.Subagents); n > 0 {
 		k.firstSubID = sess.Subagents[0].Session
@@ -3718,6 +3738,7 @@ func (m *tuiModel) refreshActiveSessionFromSnap() {
 		if s.Session == m.sessionViewSession.Session && strings.EqualFold(s.Kind, m.sessionViewSession.Kind) &&
 			(m.sessionViewSession.Host == "" || s.Host == "" || fleetHostsMatch(m.sessionViewSession.Host, s.Host)) {
 			m.sessionViewSession = s
+			m.sessionViewCache = nil
 			return
 		}
 	}
