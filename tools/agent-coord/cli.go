@@ -291,10 +291,12 @@ MESSAGES
   agent-coord fleet [--hosts H1,H2,local] [--since D] [--by agent|model|repo|day] [--agent KIND] [--json]
       Aggregate token usage, daily history, top repos, live sessions, and
       deduplicated quotas in parallel across this host and SSH peers.
-  agent-coord quota [--provider LIST] [--refresh] [--cached] [--json]
+  agent-coord quota [--provider LIST] [--refresh] [--cached] [--history] [--events] [--since D] [--json]
       Remaining account quota, reset times, and provider status across agy,
       claude, codex, grok and copilot by default (plus gemini/cursor via
       --provider or [quota.accounts.NAME] in config.toml), cached for 5 min.
+      --history and --events inspect recorded quota history and detected
+      chunk-back/reset/spike events (default --since 7d).
       --ingest-claude reads Claude Code statusLine JSON from stdin to record
       live 5h/7d percentages with zero API calls.
   agent-coord credits [--provider LIST] [--days N] [--refresh] [--cached] [--json]
@@ -523,6 +525,8 @@ type Args struct {
 	Refresh        bool   // quota --refresh, tui --refresh
 	Cached         bool   // quota --cached
 	IngestClaude   bool   // quota --ingest-claude
+	History        bool   // quota --history
+	Events         bool   // quota --events
 
 	Tab      string   // tui --tab overview|usage|quotas|sessions|leases|inbox
 	Dump     string   // tui --dump WxH
@@ -876,6 +880,9 @@ func optionsFor(action string) ([]option, []string) {
 			flagOpt("--refresh", func(a *Args) *bool { return &a.Refresh }),
 			flagOpt("--cached", func(a *Args) *bool { return &a.Cached }),
 			flagOpt("--ingest-claude", func(a *Args) *bool { return &a.IngestClaude }),
+			flagOpt("--history", func(a *Args) *bool { return &a.History }),
+			flagOpt("--events", func(a *Args) *bool { return &a.Events }),
+			ptrOpt("--since", parseDuration, func(a *Args) **float64 { return &a.Since }),
 			flagOpt("--json", func(a *Args) *bool { return &a.JSON }))
 	case "credits":
 		opts = append(opts,

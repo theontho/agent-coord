@@ -338,6 +338,18 @@ type tuiModel struct {
 	trendMouse              tuiGraphMouseState
 	trendChartCache         *tuiDailyTrendCache
 	usageBoxCache           *tuiUsageBoxCache
+	quotaHistoryDir         string
+	quotaHistKey            string
+	quotaHistPoints         []QuotaHistoryPoint
+	quotaHistEvents         []QuotaHistoryEvent
+	quotaHistLoading        bool
+	quotaHistLoaded         bool
+	quotaHistErr            string
+	quotaHistNeedsFetch     bool
+	quotaHistScrubCol       int
+	quotaHistPinned         bool
+	quotaHistMouse          tuiGraphMouseState
+	quotaHistCache          *tuiQuotaHistoryChartCache
 	senderAgent             string
 	inboxFilterMode         string // "", "unread", or "to:<agent>"
 	inboxComposeOpen        bool
@@ -1502,6 +1514,12 @@ func (m *tuiModel) applyQuotaMsg(quotas []AccountQuota, at int64) {
 		m.snap.quotaAt = at
 	}
 	m.bumpSnapGen()
+	if m.quotaHistoryDir != "" && len(quotas) > 0 {
+		_, _ = RecordQuotaHistory(m.quotaHistoryDir, quotas, firstNonEmpty(m.snap.host, LocalHostLabel()), at)
+	}
+	if m.detailOpen[tuiTabQuotas] {
+		m.quotaHistNeedsFetch = true
+	}
 	if m.notice == "refreshing live quotas..." {
 		m.notice = ""
 	}
@@ -1557,6 +1575,8 @@ func newTuiModel(a *Args, cfg *ElasticConfig) *tuiModel {
 		chartByCost:          true,
 		trendDayIdx:          -1,
 		trendHoverCol:        -1,
+		quotaHistoryDir:      filepath.Dir(quotaCachePath()),
+		quotaHistScrubCol:    -1,
 		jobViewState:         DefaultJobViewState(),
 		sessionViewState:     DefaultSessionViewState(),
 		hostsSpec:            a.Hosts,
@@ -1744,6 +1764,8 @@ type tuiGraphVisualState struct {
 	trendDayIdx        int
 	trendHoverCol      int
 	trendPinned        bool
+	quotaHistScrubCol  int
+	quotaHistPinned    bool
 	sessionScrubCol    int
 	sessionScrubPinned bool
 	jobScrubCol        int
@@ -1757,6 +1779,8 @@ func (m *tuiModel) graphMouseVisualState() tuiGraphVisualState {
 		trendDayIdx:        m.trendDayIdx,
 		trendHoverCol:      m.trendHoverCol,
 		trendPinned:        m.trendPinned,
+		quotaHistScrubCol:  m.quotaHistScrubCol,
+		quotaHistPinned:    m.quotaHistPinned,
 		sessionScrubCol:    m.sessionViewState.ScrubCol,
 		sessionScrubPinned: m.sessionViewState.ScrubPinned,
 		jobScrubCol:        m.jobViewState.ScrubCol,
@@ -1880,6 +1904,17 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 		} else {
 			m.trendMouse.reset()
 		}
+		if m.tab == tuiTabQuotas && m.detailOpen[tuiTabQuotas] {
+			b, _, ok := m.layout.chartBounds()
+			if !ok {
+				b = tuiGraphBounds{}
+			}
+			if m.quotaHistMouse.handleMouse(ev, b, &m.quotaHistScrubCol, &m.quotaHistPinned) {
+				return false, false, false
+			}
+		} else {
+			m.quotaHistMouse.reset()
+		}
 		if ev.mouseRelease || tuiIsPureMouseMotion(ev) {
 			return false, false, false
 		}
@@ -1961,10 +1996,17 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 		return m.activateSelected()
 	case keyEsc:
 		m.trendMouse.reset()
+		m.quotaHistMouse.reset()
 		if m.tab == tuiTabUsage && m.trendPinned {
 			m.trendPinned = false
 			m.trendDayIdx = -1
 			m.trendHoverCol = -1
+			m.notice = ""
+			return false, false, false
+		}
+		if m.tab == tuiTabQuotas && m.detailOpen[tuiTabQuotas] && (m.quotaHistPinned || m.quotaHistScrubCol >= 0) {
+			m.quotaHistPinned = false
+			m.quotaHistScrubCol = -1
 			m.notice = ""
 			return false, false, false
 		}
@@ -2048,6 +2090,12 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 				m.invalidateViewportBounds()
 				if m.detailOpen[m.tab] {
 					m.autoReveal = true
+					if m.tab == tuiTabQuotas {
+						m.resetQuotaHistScrub()
+						m.quotaHistNeedsFetch = true
+					}
+				} else if m.tab == tuiTabQuotas {
+					m.resetQuotaHistScrub()
 				}
 			}
 		case ' ':
@@ -2056,6 +2104,11 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 			m.winIdx = (m.winIdx + 1) % len(tuiWindows)
 			m.cursor[tuiTabUsage] = 0
 			m.cursor[tuiTabSessions] = 0
+			m.resetQuotaHistScrub()
+			m.quotaHistCache = nil
+			if m.detailOpen[tuiTabQuotas] {
+				m.quotaHistNeedsFetch = true
+			}
 			m.invalidateViewportBounds()
 			m.notice = "window: " + m.sinceLabel()
 			return true, false, false
@@ -2111,10 +2164,14 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 		case '[', ',':
 			if m.tab == tuiTabUsage {
 				m.stepTrendDay(-1)
+			} else if m.tab == tuiTabQuotas && m.detailOpen[tuiTabQuotas] {
+				m.stepQuotaHistScrub(-1)
 			}
 		case ']', '.':
 			if m.tab == tuiTabUsage {
 				m.stepTrendDay(1)
+			} else if m.tab == tuiTabQuotas && m.detailOpen[tuiTabQuotas] {
+				m.stepQuotaHistScrub(1)
 			}
 		case 'd':
 			if m.tab == tuiTabUsage {
@@ -2134,6 +2191,11 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 				m.fleetEnabled = !m.fleetEnabled
 				m.hostFilter = ""
 				m.drillFromHost = false
+				m.resetQuotaHistScrub()
+				m.quotaHistCache = nil
+				if m.detailOpen[tuiTabQuotas] {
+					m.quotaHistNeedsFetch = true
+				}
 				if m.fleetEnabled {
 					m.notice = "fleet mode: on"
 					if m.snap.fleet != nil {
@@ -2303,8 +2365,10 @@ func (m *tuiModel) activateSelected() (requery bool, refresh bool, forceQuota bo
 		if m.rowCount(tuiTabQuotas) > 0 {
 			m.detailOpen[tuiTabQuotas] = !m.detailOpen[tuiTabQuotas]
 			m.invalidateViewportBounds()
+			m.resetQuotaHistScrub()
 			if m.detailOpen[tuiTabQuotas] {
 				m.autoReveal = true
+				m.quotaHistNeedsFetch = true
 			}
 		}
 	case tuiTabLeases:
@@ -2739,6 +2803,10 @@ func (m *tuiModel) moveCursor(delta int) {
 	}
 	m.cursor[m.tab] = c
 	m.autoReveal = true
+	if m.tab == tuiTabQuotas && m.detailOpen[tuiTabQuotas] {
+		m.resetQuotaHistScrub()
+		m.quotaHistNeedsFetch = true
+	}
 }
 
 func (m *tuiModel) invalidateViewportBounds() {
@@ -2750,6 +2818,7 @@ func (m *tuiModel) switchTab(tab tuiTab) {
 	if m.tab != tab {
 		m.tab = tab
 		m.trendMouse.reset()
+		m.quotaHistMouse.reset()
 		m.invalidateViewportBounds()
 	}
 	m.notice = ""
@@ -2864,6 +2933,40 @@ func (m *tuiModel) toggleTrendInspect() {
 		m.trendHoverCol = -1
 		m.trendPinned = true
 	}
+}
+
+func (m *tuiModel) resetQuotaHistScrub() {
+	m.quotaHistMouse.reset()
+	m.quotaHistScrubCol = -1
+	m.quotaHistPinned = false
+}
+
+func (m *tuiModel) stepQuotaHistScrub(delta int) {
+	m.quotaHistMouse.reset()
+	b, _, ok := m.layout.chartBounds()
+	plotW := b.plotWidth
+	if !ok || plotW <= 0 {
+		if m.quotaHistCache != nil && m.quotaHistCache.plotW > 0 {
+			plotW = m.quotaHistCache.plotW
+		} else {
+			return
+		}
+	}
+	if m.quotaHistScrubCol < 0 || m.quotaHistScrubCol >= plotW {
+		if delta < 0 {
+			m.quotaHistScrubCol = plotW - 1
+		} else {
+			m.quotaHistScrubCol = 0
+		}
+	} else {
+		m.quotaHistScrubCol += delta
+		if m.quotaHistScrubCol < 0 {
+			m.quotaHistScrubCol = 0
+		} else if m.quotaHistScrubCol >= plotW {
+			m.quotaHistScrubCol = plotW - 1
+		}
+	}
+	m.quotaHistPinned = true
 }
 
 const tuiEscFlushDelay = 30 * time.Millisecond
@@ -3987,6 +4090,7 @@ func (m *tuiModel) renderFrame(width, height int, useColor bool) string {
 	var redactor *tuiPrivacyRedactor
 	origHost := m.snap.host
 	origLinkedSessions := m.snap.linked.Sessions
+	origQuotas := m.snap.quotas
 	if m.privacy > 0 {
 		origSnap := m.snap
 		key := m.redactCacheKey()
@@ -4147,7 +4251,7 @@ func (m *tuiModel) renderFrame(width, height int, useColor bool) string {
 		case tuiTabSessions:
 			blocks = m.renderSessionsBlocks(width, bodyH, pal)
 		case tuiTabQuotas:
-			blocks = m.renderQuotasBlocks(width, bodyH, pal)
+			blocks = m.renderQuotasBlocks(width, bodyH, pal, origQuotas, redactor)
 		case tuiTabLeases:
 			blocks = m.renderLeasesBlocks(width, bodyH, pal)
 		case tuiTabInbox:
@@ -7271,7 +7375,53 @@ func lookupOrgProviderAnalytics(paMap map[string]ProviderAnalyticsSummary, provi
 	return ProviderAnalyticsSummary{}, false
 }
 
-func (m *tuiModel) renderQuotasBlocks(width, height int, pal tuiPalette) []tuiVBlock {
+type tuiQuotaHistTarget struct {
+	provider string
+	name     string
+	account  string
+	window   string
+	key      string
+}
+
+func (m *tuiModel) selectedQuotaHistoryTarget(quotas []AccountQuota) (tuiQuotaHistTarget, bool) {
+	idx := m.cursor[tuiTabQuotas]
+	if idx < 0 {
+		return tuiQuotaHistTarget{}, false
+	}
+	pos := 0
+	for _, q := range quotas {
+		if len(q.Windows) == 0 {
+			if pos == idx {
+				return tuiQuotaHistTarget{}, false
+			}
+			pos++
+			continue
+		}
+		for _, w := range q.Windows {
+			if pos == idx {
+				winLbl := quotaHistoryWindowName(w)
+				key := fmt.Sprintf("%s|%s|%s|%s|%s|%v",
+					strings.ToLower(strings.TrimSpace(q.Provider)),
+					strings.ToLower(strings.TrimSpace(q.Name)),
+					strings.ToLower(strings.TrimSpace(q.Account)),
+					strings.ToLower(strings.TrimSpace(winLbl)),
+					m.sinceLabel(),
+					m.fleetEnabled)
+				return tuiQuotaHistTarget{
+					provider: q.Provider,
+					name:     q.Name,
+					account:  q.Account,
+					window:   winLbl,
+					key:      key,
+				}, true
+			}
+			pos++
+		}
+	}
+	return tuiQuotaHistTarget{}, false
+}
+
+func (m *tuiModel) renderQuotasBlocks(width, height int, pal tuiPalette, origQuotas []AccountQuota, redactor *tuiPrivacyRedactor) []tuiVBlock {
 	boxInner := width - 2
 	innerW := width - 4
 	compact := width < 86
@@ -7848,16 +7998,93 @@ func (m *tuiModel) renderQuotasBlocks(width, height int, pal tuiPalette) []tuiVB
 			}
 		}
 		dLines = m.wrapDetailLines(dLines, boxInner, " ")
-		note := "Esc: close │ R: refresh"
-		if compact {
-			note = "Esc:close"
+
+		var chartPrefixW, chartPlotW, chartTopOff, chartBotOff int
+		chartTopOff, chartBotOff = -1, -1
+		if r.hasWin {
+			rawQuotas := origQuotas
+			if len(rawQuotas) == 0 {
+				rawQuotas = m.snap.quotas
+			}
+			target, hasTarget := m.selectedQuotaHistoryTarget(rawQuotas)
+			if hasTarget {
+				manualData := m.quotaHistKey == "" && (m.quotaHistLoading || m.quotaHistErr != "" || m.quotaHistLoaded || len(m.quotaHistPoints) > 0)
+				if !manualData && m.quotaHistKey != target.key {
+					m.resetQuotaHistScrub()
+					m.quotaHistCache = nil
+					m.quotaHistKey = target.key
+					m.quotaHistPoints = nil
+					m.quotaHistEvents = nil
+					m.quotaHistErr = ""
+					m.quotaHistLoaded = false
+					if m.quotaHistoryDir != "" {
+						nowTS := m.snap.now
+						if nowTS <= 0 {
+							nowTS = int64(nowFn())
+						}
+						sinceTS := nowTS - int64(m.sinceSecs())
+						pts, err := loadQuotaHistoryForRow(m.quotaHistoryDir, target.provider, target.name, target.account, target.window, sinceTS)
+						if err != nil {
+							m.quotaHistErr = err.Error()
+						} else {
+							m.quotaHistPoints = pts
+							m.quotaHistEvents = DetectQuotaEvents(pts)
+						}
+						m.quotaHistLoaded = true
+						if m.fleetEnabled {
+							m.quotaHistNeedsFetch = true
+						}
+					}
+				}
+				histPts := m.quotaHistPoints
+				histEvs := m.quotaHistEvents
+				if histEvs == nil && len(histPts) >= 2 {
+					histEvs = DetectQuotaEvents(histPts)
+				}
+				plotH := 5
+				if compact || height < 34 {
+					plotH = 3
+				}
+				baseLineCount := len(dLines)
+				hLines, pfxW, pltW, gTop, gBot := RenderQuotaHistorySection(
+					histPts, histEvs, m.sinceLabel(), boxInner, plotH,
+					m.quotaHistScrubCol, m.quotaHistPinned, compact,
+					m.quotaHistLoading, m.quotaHistErr, pal, redactor, &m.quotaHistCache,
+				)
+				if len(hLines) > 0 {
+					dLines = append(dLines, hLines...)
+					if pltW > 0 && gTop >= 0 && gBot >= gTop {
+						chartPrefixW = pfxW
+						chartPlotW = pltW
+						chartTopOff = 1 + baseLineCount + gTop
+						chartBotOff = 1 + baseLineCount + gBot
+					}
+				}
+			}
 		}
-		blocks = append(blocks, tuiVBlock{
+
+		note := "w: window │ Esc: close │ R: refresh"
+		if chartPlotW > 0 {
+			note = "w: window │ [/] scrub │ Esc: close │ R: refresh"
+		}
+		if compact {
+			note = "w:win │ Esc:close"
+		}
+		dBlk := tuiVBlock{
 			kind:  "detail",
 			title: "Quota Details",
 			tab:   tuiTabQuotas,
 			lines: tuiBox("Quota Details", note, dLines, width, pal),
-		})
+		}
+		if chartPlotW > 0 && chartTopOff > 0 && chartBotOff >= chartTopOff {
+			dBlk.hasChart = true
+			dBlk.chartTopOff = chartTopOff
+			dBlk.chartBotOff = chartBotOff
+			dBlk.chartPlotCol = 2 + chartPrefixW
+			dBlk.chartPlotW = chartPlotW
+			dBlk.chartDayCount = chartPlotW
+		}
+		blocks = append(blocks, dBlk)
 	}
 
 	// Non-replacing stacked box (P0-1): ALWAYS render Org & Extra Credits when
@@ -9300,9 +9527,16 @@ func cmdTUI(a *Args) error {
 	type storageMsg struct {
 		rep AgentStorageReport
 	}
+	type quotaHistoryMsg struct {
+		key    string
+		points []QuotaHistoryPoint
+		events []QuotaHistoryEvent
+		err    string
+	}
 
 	usageCh := make(chan tuiUsageMsg, 2)
 	quotaCh := make(chan quotaMsg, 2)
+	quotaHistoryCh := make(chan quotaHistoryMsg, 2)
 	provStatusCh := make(chan provStatusMsg, 2)
 	orgCreditsCh := make(chan orgCreditsMsg, 2)
 	statusCh := make(chan tuiStatusMsg, 2)
@@ -9586,6 +9820,67 @@ func cmdTUI(a *Args) error {
 		}()
 	}
 
+	startQuotaHistoryFetch := func() {
+		if !m.detailOpen[tuiTabQuotas] || !m.quotaHistNeedsFetch {
+			return
+		}
+		m.quotaHistNeedsFetch = false
+		target, ok := m.selectedQuotaHistoryTarget(m.snap.quotas)
+		if !ok {
+			return
+		}
+		stateDir := m.quotaHistoryDir
+		sinceSec := m.sinceSecs()
+		sinceLbl := m.sinceLabel()
+		useFleet := m.fleetEnabled
+		incLocal := !useFleet || m.fleetIncludesLocal()
+		hostsSpec := m.hostsSpec
+		if m.quotaHistKey != target.key {
+			m.resetQuotaHistScrub()
+			m.quotaHistCache = nil
+			m.quotaHistKey = target.key
+			m.quotaHistPoints = nil
+			m.quotaHistEvents = nil
+			m.quotaHistErr = ""
+			m.quotaHistLoaded = false
+			m.quotaHistLoading = true
+		}
+		go func() {
+			nowTS := time.Now().Unix()
+			sinceTS := nowTS - int64(sinceSec)
+			var pts []QuotaHistoryPoint
+			var err error
+			if useFleet {
+				ctx, cancel := context.WithTimeout(tuiCtx, quotaHistoryFetchTimeout)
+				pts, err = FetchFleetQuotaHistory(ctx, cfg, hostsSpec, stateDir, QuotaHistoryQuery{
+					Provider: target.provider,
+					Window:   target.window,
+					SinceTS:  sinceTS,
+				}, sinceLbl, incLocal)
+				cancel()
+				if err == nil {
+					pts = filterQuotaHistoryForRow(pts, target.provider, target.name, target.account, target.window)
+				}
+			} else {
+				pts, err = loadQuotaHistoryForRow(stateDir, target.provider, target.name, target.account, target.window, sinceTS)
+			}
+			errStr := ""
+			if err != nil {
+				errStr = err.Error()
+			}
+			var evs []QuotaHistoryEvent
+			if len(pts) >= 2 {
+				evs = DetectQuotaEvents(pts)
+			}
+			tuiSendOrCancel(tuiCtx, quotaHistoryCh, quotaHistoryMsg{
+				key:    target.key,
+				points: pts,
+				events: evs,
+				err:    errStr,
+			})
+		}()
+	}
+
 	startStatusRefresh()
 	startInboxRefresh()
 	startUsageRefresh(true, !hasCachedUsage)
@@ -9653,6 +9948,9 @@ func cmdTUI(a *Args) error {
 			}
 			clearRemoteBedsideCache()
 			startStatusRefresh()
+			if m.detailOpen[tuiTabQuotas] {
+				m.quotaHistNeedsFetch = true
+			}
 			startInboxRefresh()
 			startUsageRefresh(true, false)
 			startStorageScan()
@@ -9729,6 +10027,9 @@ func cmdTUI(a *Args) error {
 		if m.jobViewOpen && m.jobViewNeedsFetch {
 			startJobSeriesFetch()
 		}
+		if m.detailOpen[tuiTabQuotas] && m.quotaHistNeedsFetch {
+			startQuotaHistoryFetch()
+		}
 		if shouldDraw {
 			draw()
 		}
@@ -9784,7 +10085,20 @@ func cmdTUI(a *Args) error {
 			}
 		case msg := <-quotaCh:
 			m.applyQuotaMsg(msg.quotas, msg.at)
+			if m.detailOpen[tuiTabQuotas] && m.quotaHistNeedsFetch {
+				startQuotaHistoryFetch()
+			}
 			draw()
+		case msg := <-quotaHistoryCh:
+			if m.quotaHistKey == msg.key {
+				m.quotaHistLoading = false
+				m.quotaHistLoaded = true
+				m.quotaHistPoints = msg.points
+				m.quotaHistEvents = msg.events
+				m.quotaHistErr = msg.err
+				m.quotaHistCache = nil
+				draw()
+			}
 		case msg := <-provStatusCh:
 			m.refreshingProvStatus = false
 			m.snap.providerStatus = msg.pStatus
