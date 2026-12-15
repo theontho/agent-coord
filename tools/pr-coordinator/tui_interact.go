@@ -2,6 +2,8 @@ package main
 
 import (
 	"fmt"
+	"net"
+	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
@@ -33,6 +35,8 @@ type tuiLayout struct {
 	overviewAsks     []tuiAskHitZone
 	detailAnswerRow  int        // 1-based screen row of clickable [a:answer] in Events detail drawer
 	detailAnswerSpan tuiColSpan // 1-based column span of clickable [a:answer]
+	dashLinkRow      int        // 1-based screen row of Web Dash line in 1:Overview
+	dashLinkCols     tuiColSpan
 }
 
 func (l *tuiLayout) setList(tab tuiTab, startRow, startIdx, count int) {
@@ -88,6 +92,11 @@ func (l *tuiLayout) hitOverviewAsk(col, row int) (tuiAskTarget, bool) {
 
 func (l *tuiLayout) hitDetailAnswer(col, row int) bool {
 	return l.detailAnswerRow > 0 && row == l.detailAnswerRow && col >= l.detailAnswerSpan.start && col <= l.detailAnswerSpan.end
+}
+
+func (l *tuiLayout) hitDashLink(col, row int) bool {
+	return l.dashLinkRow > 0 && row == l.dashLinkRow &&
+		l.dashLinkCols.start > 0 && col >= l.dashLinkCols.start && col <= l.dashLinkCols.end
 }
 
 // parseSGRMouse decodes an SGR mouse report starting at s[i] == 0x1b:
@@ -166,18 +175,20 @@ func tuiPrivacyLabel(level int) string {
 }
 
 type tuiPrivacyRedactor struct {
-	level        int
-	maps         map[string]map[string]string
-	replacements map[string]string
-	repKeys      []string
-	repDirty     bool
+	level           int
+	maps            map[string]map[string]string
+	replacements    map[string]string
+	urlReplacements map[string]string
+	repKeys         []string
+	repDirty        bool
 }
 
 func newTuiPrivacyRedactor(level int) *tuiPrivacyRedactor {
 	return &tuiPrivacyRedactor{
-		level:        level,
-		maps:         make(map[string]map[string]string),
-		replacements: make(map[string]string),
+		level:           level,
+		maps:            make(map[string]map[string]string),
+		replacements:    make(map[string]string),
+		urlReplacements: make(map[string]string),
 	}
 }
 
@@ -418,6 +429,23 @@ func (r *tuiPrivacyRedactor) scrubTextWithCursor(s string, cursorRune int) (stri
 	}
 
 	out := s
+	// Replace full remembered URLs before host/path regexes so scheme, host,
+	// path, query, and fragment are redacted atomically without leaking query params.
+	if len(r.urlReplacements) > 0 {
+		urlKeys := make([]string, 0, len(r.urlReplacements))
+		for k := range r.urlReplacements {
+			urlKeys = append(urlKeys, k)
+		}
+		sort.Slice(urlKeys, func(i, j int) bool {
+			if len(urlKeys[i]) != len(urlKeys[j]) {
+				return len(urlKeys[i]) > len(urlKeys[j])
+			}
+			return urlKeys[i] < urlKeys[j]
+		})
+		for _, k := range urlKeys {
+			out, byteCur = applyLiteral(out, byteCur, k, r.urlReplacements[k])
+		}
+	}
 	out, byteCur = applyRegex(out, byteCur, reGitHubURL, func(m string) string {
 		sub := reGitHubURL.FindStringSubmatch(m)
 		if len(sub) == 3 {
@@ -477,6 +505,47 @@ func (r *tuiPrivacyRedactor) redactFreeText(s string) string {
 	return r.scrubText(s)
 }
 
+func (r *tuiPrivacyRedactor) redactDashURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || r.level <= 0 {
+		return raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return r.scrubText(raw)
+	}
+	host := u.Hostname()
+	port := u.Port()
+	lowerHost := strings.ToLower(host)
+	isLoopback := lowerHost == "localhost" || lowerHost == "127.0.0.1" || lowerHost == "::1"
+	redactedHost := host
+	if !isLoopback && host != "" {
+		redactedHost = r.host(host)
+	}
+	if port != "" {
+		u.Host = net.JoinHostPort(redactedHost, port)
+	} else if strings.Contains(redactedHost, ":") {
+		u.Host = "[" + redactedHost + "]"
+	} else {
+		u.Host = redactedHost
+	}
+	u.User = nil
+	if u.Path != "" && u.Path != "/" {
+		if r.level >= 2 {
+			u.Path = "/redacted"
+		} else {
+			u.Path = r.scrubText(u.Path)
+		}
+	}
+	u.RawQuery = ""
+	u.Fragment = ""
+	redacted := u.String()
+	if raw != redacted {
+		r.urlReplacements[raw] = redacted
+	}
+	return redacted
+}
+
 // tuiRedactSnapshot produces a redacted display copy of snap for the given
 // privacy level (1 or 2) without mutating snap or any slice/map it owns.
 func tuiRedactSnapshot(snap tuiSnapshot, level int) (tuiSnapshot, *tuiPrivacyRedactor) {
@@ -531,6 +600,12 @@ func tuiRedactSnapshot(snap tuiSnapshot, level int) (tuiSnapshot, *tuiPrivacyRed
 	}
 	for _, q := range snap.agentQuestions {
 		r.agent(q.Agent)
+	}
+	if snap.dashURL != "" {
+		out.dashURL = r.redactDashURL(snap.dashURL)
+	}
+	if snap.dashDialAddr != "" {
+		out.dashDialAddr = r.scrubText(snap.dashDialAddr)
 	}
 
 	if snap.formatBanner != "" {

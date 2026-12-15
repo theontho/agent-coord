@@ -252,6 +252,8 @@ type tuiSnapshot struct {
 	repo                string
 	baseBranch          string
 	webURL              string
+	dashURL             string
+	dashDialAddr        string
 	dataDir             string
 	configFile          string
 	noConfig            bool
@@ -403,6 +405,7 @@ func tuiLoadLocalSnapshot(proj *Project, noConfig bool, now time.Time) tuiSnapsh
 	snap.repo = proj.Repo
 	snap.baseBranch = proj.Base
 	snap.webURL = proj.Web
+	snap.dashURL, snap.dashDialAddr = tuiDeriveDashboardURL(proj, noConfig)
 	snap.dataDir = proj.Data
 	snap.configFile = proj.ConfigFile
 	if proj.Cfg != nil {
@@ -591,6 +594,8 @@ func tuiSanitizeSnapshot(snap *tuiSnapshot) {
 	snap.projectName = tuiSanitizeText(snap.projectName)
 	snap.repo = tuiSanitizeText(snap.repo)
 	snap.baseBranch = tuiSanitizeText(snap.baseBranch)
+	snap.dashURL = tuiSanitizeText(snap.dashURL)
+	snap.dashDialAddr = tuiSanitizeText(snap.dashDialAddr)
 	if snap.state != nil {
 		snap.state.Headline = tuiSanitizeText(snap.state.Headline)
 		for i := range snap.state.Agents {
@@ -1529,6 +1534,11 @@ type tuiModel struct {
 	devBar         string
 	devBarLoc      *time.Location
 	notice         string
+	dashStatus     string // "", "checking", "online", "offline", "configured"
+	dashProbedAddr string
+	openURL        func(string) error
+	openURLDone    func(error)
+	dashProbe      func(context.Context, string) bool
 	refreshingGH   bool
 	viewerCache    string
 	layout         tuiLayout
@@ -1593,6 +1603,7 @@ func newTuiModel(proj *Project, noConfig bool, projects []string, fl tuiFlags) *
 		interval:     fl.interval,
 		devBar:       devBuildBarSpec(),
 		prViewFollow: true,
+		dashProbe:    tuiDashProbeFn,
 	}
 }
 
@@ -1856,6 +1867,48 @@ func (m *tuiModel) tabItemCount(tab tuiTab) int {
 	}
 }
 
+func (m *tuiModel) openDashboard() {
+	if m.snap.dashURL == "" {
+		m.notice = "no dashboard URL configured"
+		return
+	}
+	var err error
+	switch {
+	case m.openURL != nil:
+		err = m.openURL(m.snap.dashURL)
+	case m.openURLDone != nil:
+		err = tuiOpenURLAsyncFn(m.snap.dashURL, m.openURLDone)
+	default:
+		err = tuiOpenURLFn(m.snap.dashURL)
+	}
+	if err != nil {
+		m.notice = "open failed: " + tuiSanitizeText(err.Error())
+		return
+	}
+	m.notice = "opened " + m.snap.dashURL
+}
+
+func (m *tuiModel) applyOpenURLResult(err error) bool {
+	if err == nil {
+		return false
+	}
+	m.notice = "open failed: " + tuiSanitizeText(err.Error())
+	return true
+}
+
+func (m *tuiModel) applyDashProbeResult(res tuiDashProbeResult, activeSeq int) bool {
+	if res.seq != activeSeq || res.addr == "" || res.addr != m.snap.dashDialAddr {
+		return false
+	}
+	m.dashProbedAddr = res.addr
+	if res.online {
+		m.dashStatus = "online"
+	} else {
+		m.dashStatus = "offline"
+	}
+	return true
+}
+
 func (m *tuiModel) handleKey(ev tuiKeyEvent) tuiKeyAction {
 	var act tuiKeyAction
 	if ev.kind == keyCtrlC {
@@ -2094,6 +2147,10 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) tuiKeyAction {
 			} else {
 				m.notice = "only 1 project configured"
 			}
+		case 'o':
+			if m.tab == tuiTabOverview {
+				m.openDashboard()
+			}
 		case 'r':
 			act.reloadLocal = true
 			m.notice = "reloaded local state"
@@ -2195,6 +2252,10 @@ func (m *tuiModel) handleMouse(ev tuiKeyEvent) tuiKeyAction {
 		return act
 	}
 	if m.tab == tuiTabOverview {
+		if m.layout.hitDashLink(ev.mouseCol, ev.mouseRow) {
+			m.openDashboard()
+			return act
+		}
 		if target, ok := m.layout.hitOverviewAsk(ev.mouseCol, ev.mouseRow); ok {
 			m.openAskByTarget(target)
 			return act
@@ -2620,6 +2681,7 @@ func tuiFit(s string, width int) string {
 	b.Grow(len(s) + 8)
 	vis := 0
 	hadANSI := false
+	inOSC8 := false
 	for i := 0; i < len(s); {
 		if s[i] == 0x1b {
 			if next, ok := tuiScanSGR(s, i); ok {
@@ -2628,7 +2690,20 @@ func tuiFit(s string, width int) string {
 				i = next
 				continue
 			}
-			// Drop any non-SGR escape sequence (e.g. ESC[2J, OSC).
+			if next, isOpen, ok := tuiScanOSC8(s, i); ok {
+				if isOpen {
+					if vis < width {
+						b.WriteString(s[i:next])
+						inOSC8 = true
+					}
+				} else if inOSC8 {
+					b.WriteString(s[i:next])
+					inOSC8 = false
+				}
+				i = next
+				continue
+			}
+			// Drop any non-SGR/non-OSC8 escape sequence (e.g. ESC[2J, OSC 52).
 			i = tuiSkipEscape(s, i)
 			continue
 		}
@@ -2654,6 +2729,9 @@ func tuiFit(s string, width int) string {
 		b.WriteRune(r)
 		vis += rw
 		i += sz
+	}
+	if inOSC8 {
+		b.WriteString("\x1b]8;;\x1b\\")
 	}
 	if hadANSI {
 		b.WriteString("\x1b[0m")
@@ -3077,10 +3155,14 @@ func (m *tuiModel) renderFooter(width int, scrollHint string, pal tuiPalette) st
 		}
 		switch m.tab {
 		case tuiTabOverview:
+			webHint := ""
+			if m.snap.dashURL != "" {
+				webHint = " o:web"
+			}
 			if m.hasOpenAsks() {
-				keys = "1-5 a:ans j/k" + pShort + " r ? q"
+				keys = "1-5 a:ans" + webHint + " j/k" + pShort + " r ? q"
 			} else {
-				keys = "1-5 j/k" + pShort + " r R ? q"
+				keys = "1-5 j/k" + webHint + pShort + " r R ? q"
 			}
 		case tuiTabPRs:
 			keys = "↵:log Spc f:" + m.prFilter() + " s" + pShort + " ? q"
@@ -3102,7 +3184,11 @@ func (m *tuiModel) renderFooter(width int, scrollHint string, pal tuiPalette) st
 			if m.hasOpenAsks() {
 				askHint = "  a:answer"
 			}
-			keys = "1-5/Tab:views" + askHint + "  j/k:scroll" + projHint + privHint + "  r:reload  R:gh-issues  ?:help  q:quit"
+			webHint := ""
+			if m.snap.dashURL != "" {
+				webHint = "  o:web"
+			}
+			keys = "1-5/Tab:views" + askHint + webHint + "  j/k:scroll" + projHint + privHint + "  r:reload  R:gh-issues  ?:help  q:quit"
 		case tuiTabPRs:
 			keys = "Enter:PR+log  Space:preview  f:" + m.prFilter() + "  s:" + m.prSort() + projHint + privHint + "  r:reload  ?:help  q:quit"
 		case tuiTabIssues:
@@ -3407,6 +3493,12 @@ func (m *tuiModel) renderOverview(width, bodyH, bodyStartRow int, pal tuiPalette
 		} else {
 			strip = append(strip, fmt.Sprintf(" %sAzure:%s %s", pal.dim, pal.reset, m.snap.azure.Status))
 		}
+	}
+	dashAllIdx := -1
+	if m.snap.dashURL != "" {
+		dashAllIdx = 1 + len(strip)
+		emitOSC8 := pal.color && m.privacy == 0
+		strip = append(strip, tuiFormatDashLine(m.snap.dashURL, m.dashStatus, width, compact, emitOSC8, pal))
 	}
 	all = append(all, tuiBox("Project Status", m.snap.projectName, strip, width, pal)...)
 
@@ -3739,6 +3831,10 @@ func (m *tuiModel) renderOverview(width, bodyH, bodyStartRow int, pal tuiPalette
 
 	sliced, hint := tuiSliceScrollable(all, &m.scroll[tuiTabOverview], bodyH)
 	sc := m.scroll[tuiTabOverview]
+	if dashAllIdx >= 0 && dashAllIdx >= sc && dashAllIdx < sc+len(sliced) {
+		m.layout.dashLinkRow = bodyStartRow + (dashAllIdx - sc)
+		m.layout.dashLinkCols = tuiColSpan{start: 2, end: max(2, width-1)}
+	}
 	for _, al := range leftAsks {
 		lineInAll := topOffset + al.idx
 		if lineInAll >= sc && lineInAll < sc+len(sliced) {
@@ -4661,12 +4757,13 @@ func (m *tuiModel) renderHelp(width, bodyH int, pal tuiPalette) ([]string, strin
 		"   r                              Reload local state files (and current PR log)",
 		"   R                              Refresh live GitHub issue queue in background",
 		"   P                              Switch configured project (~/.config/pr-coordinator)",
+		"   o                              Open Web Dashboard in browser (1:Overview)",
 		"   p                              Cycle privacy redaction: off → names → all",
 		"   ?                              Toggle this help overlay",
 		"   q / Ctrl+C                     Quit",
 		"",
 		" " + pal.bold + "Mouse" + pal.reset,
-		"   Left-click                     Select header tab; select row (click again to open)",
+		"   Left-click                     Select header tab; open Web Dash (1:Overview); select row",
 		"   Wheel                          Scroll active list, overview, or log tail",
 		"   Right-click                    Back / close overlay",
 		"",
@@ -4770,6 +4867,9 @@ func tuiLaunch(ctx context.Context, cmd string, opts tuiLaunchOpts, args []strin
 		if err != nil {
 			return fail(fmt.Errorf("pr-coord %s: %v", cmd, err))
 		}
+		if m.snap.dashURL != "" {
+			m.dashStatus = "configured"
+		}
 		if fl.liveGH && !fl.offline && !noConfig && proj.Repo != "" {
 			issues, viewer, err := tuiFetchGitHubIssues(ctx, app.Runner, app.Environ, proj, m.snap.triage, m.snap.state.Agents, m.viewerCache)
 			m.viewerCache = viewer
@@ -4796,6 +4896,11 @@ func tuiLaunch(ctx context.Context, cmd string, opts tuiLaunchOpts, args []strin
 						m.proj = np
 						m.noConfig = !Exists(np.ConfigFile)
 						m.snap = tuiLoadLocalSnapshot(np, m.noConfig, app.Clock.Now())
+						if m.snap.dashURL != "" {
+							m.dashStatus = "configured"
+						} else {
+							m.dashStatus = ""
+						}
 					}
 				} else if act.reloadLocal {
 					m.snap = tuiLoadLocalSnapshot(m.proj, m.noConfig, app.Clock.Now())
@@ -4992,10 +5097,71 @@ func tuiLaunch(ctx context.Context, cmd string, opts tuiLaunchOpts, args []strin
 		issueWG.Wait()
 	}()
 
+	// Async browser opener exit error channel so post-Start failures (e.g.
+	// xdg-open exiting non-zero without a graphical session) update the footer.
+	openErrCh := make(chan error, 4)
+	m.openURLDone = func(err error) {
+		if err == nil {
+			return
+		}
+		select {
+		case openErrCh <- err:
+		default:
+		}
+	}
+
+	// Async non-blocking Web Dashboard TCP reachability probe.
+	dashCh := make(chan tuiDashProbeResult, 4)
+	var dashWG sync.WaitGroup
+	var dashCancel context.CancelFunc
+	dashSeq := 0
+	startDashProbe := func(addr string) {
+		if dashCancel != nil {
+			dashCancel()
+			dashCancel = nil
+		}
+		if addr == "" {
+			m.dashStatus = ""
+			m.dashProbedAddr = ""
+			return
+		}
+		if m.offline {
+			m.dashStatus = "configured"
+			return
+		}
+		if m.dashProbedAddr != addr || m.dashStatus == "" || m.dashStatus == "configured" {
+			m.dashStatus = "checking"
+		}
+		dashSeq++
+		mySeq := dashSeq
+		var pctx context.Context
+		pctx, dashCancel = context.WithCancel(ctx)
+		probeFn := m.dashProbe
+		if probeFn == nil {
+			probeFn = tuiDashProbeFn
+		}
+		dashWG.Add(1)
+		go func() {
+			defer dashWG.Done()
+			online := probeFn(pctx, addr)
+			select {
+			case dashCh <- tuiDashProbeResult{seq: mySeq, addr: addr, online: online}:
+			case <-pctx.Done():
+			}
+		}()
+	}
+	defer func() {
+		if dashCancel != nil {
+			dashCancel()
+		}
+		dashWG.Wait()
+	}()
+
 	// Trigger initial background GitHub issue fetch so frame 0 shows honest "Loading...".
 	if !m.offline && !m.noConfig && m.proj != nil && m.proj.Repo != "" {
 		startIssueFetch(m.proj, m.snap.triage, m.snap.state.Agents, m.viewerCache)
 	}
+	startDashProbe(m.snap.dashDialAddr)
 
 	draw := func() {
 		w, h := tuiTermSize(outFile)
@@ -5032,7 +5198,16 @@ func tuiLaunch(ctx context.Context, cmd string, opts tuiLaunchOpts, args []strin
 					m.reloadPRViewLogs(pr)
 				}
 			}
+			startDashProbe(m.snap.dashDialAddr)
 			draw()
+		case dres := <-dashCh:
+			if m.applyDashProbeResult(dres, dashSeq) {
+				draw()
+			}
+		case openErr := <-openErrCh:
+			if m.applyOpenURLResult(openErr) {
+				draw()
+			}
 		case res := <-issueCh:
 			if res.seq != reqSeq || m.proj == nil || res.proj != m.proj.Name {
 				continue // discard stale response
@@ -5077,6 +5252,7 @@ func tuiLaunch(ctx context.Context, cmd string, opts tuiLaunchOpts, args []strin
 					if !m.offline && !m.noConfig && np.Repo != "" {
 						startIssueFetch(np, m.snap.triage, m.snap.state.Agents, m.viewerCache)
 					}
+					startDashProbe(m.snap.dashDialAddr)
 				} else {
 					m.notice = "switch failed: " + err.Error()
 				}
@@ -5094,6 +5270,7 @@ func tuiLaunch(ctx context.Context, cmd string, opts tuiLaunchOpts, args []strin
 					m.snap.issuesLoaded = prevLoaded
 					m.snap.issuesViewer = prevViewer
 				}
+				startDashProbe(m.snap.dashDialAddr)
 			}
 			if act.refreshGitHub {
 				m.offline = false

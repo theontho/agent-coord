@@ -96,7 +96,10 @@ func TestInvalidConfigurations(t *testing.T) {
 		"[certification]\nlinux_args = [\"--x\"]\ntypo = 1\n": "unknown configuration keys: certification.typo",
 		"[azure_budget]\nsubscription = \"nope\"\n":           "azure_budget.subscription must be an Azure subscription UUID",
 		"[azure_budget]\nsubscription = \"00000000-0000-0000-0000-000000000001\"\nmonthly_credit_usd = 0\nexpected_burn_usd_per_day = 1\n": "azure_budget.monthly_credit_usd must be at least $0.01",
-		"[githbu]\nrepo = \"a/b\"\n": "unknown configuration keys: githbu",
+		"[githbu]\nrepo = \"a/b\"\n":                    "unknown configuration keys: githbu",
+		"[dashboard]\nurl = \"ftp://example.com\"\n":    "dashboard.url must be an http:// or https:// URL",
+		"[dashboard]\nurl = \"http://bad host:8787\"\n": "dashboard.url must be an http:// or https:// URL",
+		"[dashboard]\nurl = \"https://\"\n":             "dashboard.url must be an http:// or https:// URL",
 	} {
 		_, err := Parse(text)
 		if err == nil || !strings.Contains(err.Error(), want) {
