@@ -2321,6 +2321,12 @@ func tuiDecodeKeysStream(buf []byte, flush bool) ([]tuiKeyEvent, []byte) {
 					i += 3
 					continue
 				}
+				// Consume any other complete SS3 sequence (e.g. F1-F4: ESC O P/Q/R/S)
+				// so it never splits into Esc + literal text.
+				if s[i+2] >= 0x20 && s[i+2] <= 0x7e {
+					i += 3
+					continue
+				}
 			}
 			if i+2 < len(s) && s[i+1] == '[' {
 				switch s[i+2] {

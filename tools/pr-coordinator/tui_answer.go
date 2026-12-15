@@ -178,16 +178,34 @@ func (m *tuiModel) triggerAnswerKey() {
 	m.openTopAsk()
 }
 
+// tuiValidateDataFormatForWrite enforces the same format compatibility gate as
+// checkDataFormat without stamping format.json on read-only/empty directories.
+func tuiValidateDataFormatForWrite(projectName, dataDir string) error {
+	version, hasData, err := readDataFormat(dataDir)
+	switch {
+	case err != nil:
+		return err
+	case hasData && version < dataFormatVersion:
+		return fmt.Errorf("%s holds data in format %d; run `pr-coord --project %s migrate-data` first", dataDir, version, cmp.Or(projectName, "default"))
+	case hasData && version > dataFormatVersion:
+		return fmt.Errorf("%s holds data in format %d, newer than this pr-coord (%d); update pr-coord", dataDir, version, dataFormatVersion)
+	}
+	return nil
+}
+
 // tuiSaveQuestionAnswer atomically records answer for qid in dataDir's
 // questions.json (isAgent=false) or agent_questions.json (isAgent=true) under
 // the same per-file lock used by `pr-coord answer` and the web dashboard.
-func tuiSaveQuestionAnswer(dataDir string, isAgent bool, qid, answer string, now time.Time) error {
+func tuiSaveQuestionAnswer(projectName, dataDir string, isAgent bool, qid, answer string, now time.Time) error {
 	answer = strings.TrimSpace(answer)
 	if answer == "" {
 		return errors.New("answer cannot be blank")
 	}
 	if strings.TrimSpace(dataDir) == "" {
 		return errors.New("no project data directory configured")
+	}
+	if err := tuiValidateDataFormatForWrite(projectName, dataDir); err != nil {
+		return err
 	}
 	if err := os.MkdirAll(filepath.Join(dataDir, "locks"), 0o700); err != nil {
 		return err
@@ -254,7 +272,7 @@ func (m *tuiModel) submitAnswer() {
 		return
 	}
 	now := m.currentClockNow()
-	if err := tuiSaveQuestionAnswer(m.proj.Data, m.answer.isAgent, m.answer.questionID, trimmed, now); err != nil {
+	if err := tuiSaveQuestionAnswer(m.proj.Name, m.proj.Data, m.answer.isAgent, m.answer.questionID, trimmed, now); err != nil {
 		m.answer.errMsg = "Save failed: " + err.Error()
 		return
 	}
@@ -410,8 +428,9 @@ func (m *tuiModel) renderAnswerModal(width, bodyH int, redactor *tuiPrivacyRedac
 			}
 			dispInput = masked
 		} else if len(dispInput) > 0 {
-			dispInput = []rune(redactor.scrubText(string(dispInput)))
-			dispCursor = min(max(0, dispCursor), len(dispInput))
+			scrubbed, mappedCur := redactor.scrubTextWithCursor(string(dispInput), dispCursor)
+			dispInput = []rune(scrubbed)
+			dispCursor = mappedCur
 		}
 	}
 

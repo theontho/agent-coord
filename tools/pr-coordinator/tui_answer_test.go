@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -305,7 +306,7 @@ func TestTuiAnswerBlankRejectedAndErrorPreservesInput(t *testing.T) {
 	}
 
 	// Concurrent answer on disk: save failure must show error honestly WITHOUT losing user's typed text.
-	if err := tuiSaveQuestionAnswer(c.Data, false, "1", "answered via web", now); err != nil {
+	if err := tuiSaveQuestionAnswer(proj.Name, c.Data, false, "1", "answered via web", now); err != nil {
 		t.Fatal(err)
 	}
 	m.handleKey(tuiKeyEvent{kind: keyCtrlU})
@@ -473,7 +474,7 @@ func TestTuiAnswerModalGeometryPrivacyAndLongScroll(t *testing.T) {
 }
 
 func TestTuiDecodeEditingKeysAndUnknownCSI(t *testing.T) {
-	evs := tuiDecodeKeys("\x7f\x08\x15\x01\x05\x0b\x17\x1b[3~\x1b[1~\x1b[4~\x1bOH\x1bOF\x1b[1;5Cok")
+	evs := tuiDecodeKeys("\x7f\x08\x15\x01\x05\x0b\x17\x1b[3~\x1b[1~\x1b[4~\x1bOH\x1bOF\x1b[1;5C\x1bOP\x1bOQok")
 	want := []tuiKey{
 		keyBackspace, keyBackspace, keyCtrlU, keyCtrlA, keyCtrlE, keyCtrlK, keyCtrlW,
 		keyDelete, keyHome, keyEnd, keyHome, keyEnd,
@@ -488,6 +489,105 @@ func TestTuiDecodeEditingKeysAndUnknownCSI(t *testing.T) {
 		}
 	}
 	if evs[len(evs)-2].ch != 'o' || evs[len(evs)-1].ch != 'k' {
-		t.Fatalf("expected trailing 'ok' after ignored CSI, got %+v", evs[len(evs)-2:])
+		t.Fatalf("expected trailing 'ok' after ignored CSI/SS3, got %+v", evs[len(evs)-2:])
 	}
+}
+
+func TestTuiAnswerCopilotReviewRegressions(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+
+	t.Run("FormatGateBlocksIncompatibleDataDirWithoutCreatingLocks", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			formatJSON string // empty means omit format.json (format 0)
+			wantSub    string
+		}{
+			{"format0", "", "migrate-data"},
+			{"newer", fmt.Sprintf(`{"version": %d}`, dataFormatVersion+1), "newer than this pr-coord"},
+			{"corrupt", "{not-json", formatFile},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				qPath := filepath.Join(dir, "questions.json")
+				orig := `[{"id":1,"pr":"#101","question":"Proceed?","asked":"2026-12-14T11:30:00Z"}]`
+				if err := os.WriteFile(qPath, []byte(orig), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if tc.formatJSON != "" {
+					if err := os.WriteFile(filepath.Join(dir, formatFile), []byte(tc.formatJSON), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+				proj, err := NewProject("legacy", ProjectOpts{DataDir: dir, ReadConfig: false})
+				if err != nil {
+					t.Fatal(err)
+				}
+				m := newTuiModel(proj, false, []string{proj.Name}, tuiFlags{tab: "events", offline: true})
+				m.snap = tuiLoadLocalSnapshot(proj, false, now)
+				m.handleKey(tuiKeyEvent{kind: keyChar, ch: 'a'})
+				for _, ev := range tuiDecodeKeys("my reply\r") {
+					m.handleKey(ev)
+				}
+				if !m.answer.open {
+					t.Fatalf("modal should stay open when format gate blocks save")
+				}
+				if !strings.Contains(m.answer.errMsg, tc.wantSub) {
+					t.Fatalf("errMsg = %q, want substring %q", m.answer.errMsg, tc.wantSub)
+				}
+				if got := string(m.answer.input); got != "my reply" {
+					t.Fatalf("typed text lost on format error: got %q", got)
+				}
+				if Exists(filepath.Join(dir, "locks")) {
+					t.Fatal("format gate must reject write before creating locks/")
+				}
+				after, err := os.ReadFile(qPath)
+				if err != nil || string(after) != orig {
+					t.Fatalf("questions.json was modified despite incompatible format: %q", string(after))
+				}
+			})
+		}
+	})
+
+	t.Run("SS3FunctionKeyDoesNotCancelModalOrSwitchProject", func(t *testing.T) {
+		_, proj := buildRichTuiFixture(t)
+		m := newTuiModel(proj, false, []string{proj.Name, "other"}, tuiFlags{tab: "events", offline: true})
+		m.snap = tuiLoadLocalSnapshot(proj, false, now)
+		m.handleKey(tuiKeyEvent{kind: keyChar, ch: 'a'})
+		for _, ev := range tuiDecodeKeys("draft\x1bOP!") {
+			act := m.handleKey(ev)
+			if act.switchProject {
+				t.Fatal("F1 (ESC O P) must not trigger project switching while composing")
+			}
+		}
+		if !m.answer.open {
+			t.Fatal("F1 (ESC O P) must not cancel answer modal")
+		}
+		if got := string(m.answer.input); got != "draft!" {
+			t.Fatalf("input after F1 = %q, want %q", got, "draft!")
+		}
+	})
+
+	t.Run("Privacy1MapsCursorOffsetAcrossRedactedToken", func(t *testing.T) {
+		_, proj := buildRichTuiFixture(t)
+		m := newTuiModel(proj, false, []string{proj.Name}, tuiFlags{tab: "events", offline: true, privacy: 1})
+		m.snap = tuiLoadLocalSnapshot(proj, false, now)
+		m.handleKey(tuiKeyEvent{kind: keyChar, ch: 'a'})
+		for _, ev := range tuiDecodeKeys("alice@acme-corp.com yes") {
+			m.handleKey(ev)
+		}
+		// Move cursor left 3 times so it sits directly before "yes".
+		for range 3 {
+			m.handleKey(tuiKeyEvent{kind: keyLeft})
+		}
+		frame := stripANSI(m.renderFrame(120, 36, false))
+		assertFrameGeometry(t, "privacy1 mapped cursor", frame, 120, 36)
+		if strings.Contains(frame, "alice@acme-corp.com") {
+			t.Fatalf("privacy=1 leaked email:\n%s", frame)
+		}
+		// Plain mode renders '|' directly before the rune at the mapped cursor position.
+		if !strings.Contains(frame, "@example |yes") {
+			t.Fatalf("expected mapped cursor right before 'yes' ('@example |yes'), got:\n%s", frame)
+		}
+	})
 }

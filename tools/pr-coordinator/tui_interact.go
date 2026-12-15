@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
@@ -322,23 +323,115 @@ var (
 )
 
 func (r *tuiPrivacyRedactor) scrubText(s string) string {
-	if s == "" || r.level <= 0 {
-		return s
+	out, _ := r.scrubTextWithCursor(s, 0)
+	return out
+}
+
+// scrubTextWithCursor applies scrubText to s while mapping cursorRune (a rune
+// offset in s) to the matching rune offset in the redacted string so interactive
+// editing under --privacy 1 keeps the displayed cursor aligned with real edits.
+func (r *tuiPrivacyRedactor) scrubTextWithCursor(s string, cursorRune int) (string, int) {
+	if s == "" || r == nil || r.level <= 0 {
+		return s, min(max(0, cursorRune), utf8.RuneCountInString(s))
 	}
-	out := reGitHubURL.ReplaceAllStringFunc(s, func(m string) string {
+	byteCur := len(s)
+	if cursorRune <= 0 {
+		byteCur = 0
+	} else {
+		ri := 0
+		for bi := range s {
+			if ri == cursorRune {
+				byteCur = bi
+				break
+			}
+			ri++
+		}
+	}
+
+	applyRegex := func(cur string, curPos int, re *regexp.Regexp, repl func(string) string) (string, int) {
+		locs := re.FindAllStringIndex(cur, -1)
+		if len(locs) == 0 {
+			return cur, curPos
+		}
+		var b strings.Builder
+		b.Grow(len(cur))
+		last := 0
+		newPos := curPos
+		posMapped := false
+		for _, loc := range locs {
+			start, end := loc[0], loc[1]
+			b.WriteString(cur[last:start])
+			rep := repl(cur[start:end])
+			repStart := b.Len()
+			b.WriteString(rep)
+			if !posMapped && curPos <= end {
+				if curPos <= start {
+					newPos = repStart - (start - curPos)
+				} else {
+					newPos = repStart + len(rep)
+				}
+				posMapped = true
+			}
+			last = end
+		}
+		b.WriteString(cur[last:])
+		if !posMapped {
+			newPos = b.Len() - (len(cur) - curPos)
+		}
+		return b.String(), newPos
+	}
+
+	applyLiteral := func(cur string, curPos int, needle, rep string) (string, int) {
+		if needle == "" || !strings.Contains(cur, needle) {
+			return cur, curPos
+		}
+		var b strings.Builder
+		b.Grow(len(cur))
+		last := 0
+		newPos := curPos
+		posMapped := false
+		for {
+			rel := strings.Index(cur[last:], needle)
+			if rel < 0 {
+				break
+			}
+			start := last + rel
+			end := start + len(needle)
+			b.WriteString(cur[last:start])
+			repStart := b.Len()
+			b.WriteString(rep)
+			if !posMapped && curPos <= end {
+				if curPos <= start {
+					newPos = repStart - (start - curPos)
+				} else {
+					newPos = repStart + len(rep)
+				}
+				posMapped = true
+			}
+			last = end
+		}
+		b.WriteString(cur[last:])
+		if !posMapped {
+			newPos = b.Len() - (len(cur) - curPos)
+		}
+		return b.String(), newPos
+	}
+
+	out := s
+	out, byteCur = applyRegex(out, byteCur, reGitHubURL, func(m string) string {
 		sub := reGitHubURL.FindStringSubmatch(m)
 		if len(sub) == 3 {
 			return "https://github.com/" + r.repo(sub[1]+"/"+sub[2])
 		}
 		return m
 	})
-	out = reEmail.ReplaceAllStringFunc(out, func(m string) string {
+	out, byteCur = applyRegex(out, byteCur, reEmail, func(m string) string {
 		return r.alias("user", m) + "@example"
 	})
-	out = reHomePath.ReplaceAllStringFunc(out, func(m string) string {
+	out, byteCur = applyRegex(out, byteCur, reHomePath, func(m string) string {
 		return "~/" + r.alias("path", m)
 	})
-	out = rePrivHost.ReplaceAllStringFunc(out, func(m string) string {
+	out, byteCur = applyRegex(out, byteCur, rePrivHost, func(m string) string {
 		return r.alias("host", m)
 	})
 	// Replace any remembered project/repo/host/branch/user/agent identifiers
@@ -358,17 +451,20 @@ func (r *tuiPrivacyRedactor) scrubText(s string) string {
 			r.repDirty = false
 		}
 		for _, k := range r.repKeys {
-			if strings.Contains(out, k) {
-				out = strings.ReplaceAll(out, k, r.replacements[k])
-			}
+			out, byteCur = applyLiteral(out, byteCur, k, r.replacements[k])
 		}
 	}
 	if r.level >= 2 {
-		out = reHexSHA.ReplaceAllStringFunc(out, func(m string) string {
+		out, byteCur = applyRegex(out, byteCur, reHexSHA, func(m string) string {
 			return r.alias("sha", m)
 		})
 	}
-	return out
+	if byteCur < 0 {
+		byteCur = 0
+	} else if byteCur > len(out) {
+		byteCur = len(out)
+	}
+	return out, utf8.RuneCountInString(out[:byteCur])
 }
 
 func (r *tuiPrivacyRedactor) redactFreeText(s string) string {
