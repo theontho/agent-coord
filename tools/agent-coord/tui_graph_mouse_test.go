@@ -659,7 +659,7 @@ func TestSessionAndJobCaches_InvalidateOnStateAndDataChanges(t *testing.T) {
 	}
 	m.handleKey(tuiKeyEvent{kind: keyChar, ch: 'c'})
 	fSpend := stripANSI(m.renderFrame(w, h, true))
-	if !strings.Contains(fSpend, "spend rate ($/h)") {
+	if !strings.Contains(fSpend, "token spend ($/h)") {
 		t.Fatalf("cache failed to invalidate on metric toggle 'c'")
 	}
 	m.handleKey(tuiKeyEvent{kind: keyChar, ch: 'g'})

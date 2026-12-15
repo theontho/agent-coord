@@ -410,7 +410,7 @@ func TestJobViewRenderFullScreen_AllStatesAndSizes(t *testing.T) {
 		"max 56.3W · 3.32Wh · top 100",
 		"cores avg 2.80 · p95 4.00 · max 4.02 · cpu user 860.4s · sys 186.4s",
 		"mem avg 2.8G · peak 4.3G · io read 0B · written 0B",
-		"energy cpu 3.32Wh · gpu 0.00Wh · total 3.32Wh · cost $0.0018",
+		"energy cpu 3.32Wh · gpu 0.00Wh · total 3.32Wh · power cost $0.0018",
 		"pressure stalls cpu 10.8s · mem 0.9s · io 3.8s",
 	} {
 		if !strings.Contains(wide, want) {

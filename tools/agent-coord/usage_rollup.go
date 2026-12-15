@@ -308,10 +308,12 @@ func QueryRollup(rollups []UsageRollup, sinceSec float64, by, agentFilter string
 	}
 
 	toRow := func(key string, a *acc) UsageRow {
-		var costPtr *float64
+		var costPtr, tokCostPtr *float64
 		if a.hasCost {
 			c := a.cost
+			c2 := a.cost
 			costPtr = &c
+			tokCostPtr = &c2
 		}
 		var hosts []string
 		if len(a.hosts) > 0 {
@@ -322,17 +324,18 @@ func QueryRollup(rollups []UsageRollup, sinceSec float64, by, agentFilter string
 			sort.Strings(hosts)
 		}
 		return UsageRow{
-			Key:        key,
-			Input:      a.input,
-			Output:     a.output,
-			CacheRead:  a.cacheRead,
-			CacheWrite: a.cacheWrite,
-			Reasoning:  a.reasoning,
-			Total:      a.input + a.output + a.cacheRead + a.cacheWrite,
-			Turns:      a.turns,
-			Cost:       costPtr,
-			Unpriced:   a.unpriced,
-			Hosts:      hosts,
+			Key:          key,
+			Input:        a.input,
+			Output:       a.output,
+			CacheRead:    a.cacheRead,
+			CacheWrite:   a.cacheWrite,
+			Reasoning:    a.reasoning,
+			Total:        a.input + a.output + a.cacheRead + a.cacheWrite,
+			Turns:        a.turns,
+			Cost:         costPtr,
+			TokenCostUSD: tokCostPtr,
+			Unpriced:     a.unpriced,
+			Hosts:        hosts,
 		}
 	}
 

@@ -1275,6 +1275,10 @@ func MergeFleetUsageRows(rowSets [][]UsageRow, sortByKey bool) []UsageRow {
 	}
 	out := make([]UsageRow, 0, len(merged))
 	for _, r := range merged {
+		if r.Cost != nil {
+			c := *r.Cost
+			r.TokenCostUSD = &c
+		}
 		out = append(out, *r)
 	}
 	if sortByKey {
@@ -1367,6 +1371,10 @@ func MergeFleetUsage(perHost map[string]UsageReport, sinceSec float64, by, agent
 		if len(r.Hosts) > 0 {
 			totals.Hosts = mergeUniqueHosts(totals.Hosts, r.Hosts)
 		}
+	}
+	if totals.Cost != nil {
+		c := *totals.Cost
+		totals.TokenCostUSD = &c
 	}
 
 	unpricedModels := make([]string, 0, len(unpricedModelSet))
@@ -3434,7 +3442,7 @@ func FormatFleetUsageTable(snap FleetSnapshot) string {
 	}
 	if len(snap.Hosts) > 0 {
 		fmt.Fprintf(&sb, "%-24s %-7s %4s %9s %7s %9s %9s %13s %7s\n",
-			"HOST", "STATUS", "SESS", "TOTAL", "TURNS", "EST_COST", "CORES", "MEM", "LATENCY")
+			"HOST", "STATUS", "SESS", "TOTAL", "TURNS", "TOK_COST", "CORES", "MEM", "LATENCY")
 		for _, h := range snap.Hosts {
 			name := shortFleetHost(h.Host)
 			if h.Local {
@@ -3472,7 +3480,7 @@ func FormatFleetUsageTable(snap FleetSnapshot) string {
 		return sb.String()
 	}
 	fmt.Fprintf(&sb, "%-28s %8s %8s %9s %9s %9s %7s %9s\n",
-		strings.ToUpper(rep.By), "INPUT", "OUTPUT", "CACHE_R", "CACHE_W", "TOTAL", "TURNS", "EST_COST")
+		strings.ToUpper(rep.By), "INPUT", "OUTPUT", "CACHE_R", "CACHE_W", "TOTAL", "TURNS", "TOK_COST")
 	for _, r := range rep.Rows {
 		fmt.Fprintf(&sb, "%-28s %8s %8s %9s %9s %9s %7d %9s\n",
 			truncateRunes(r.Key, 28),

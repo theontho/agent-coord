@@ -781,7 +781,9 @@ func (c *Coordinator) logEnd(x *Lease, held bool, extra map[string]any) map[stri
 				e["watts_avg"] = round(wa, 1)
 			}
 			if tel.HasCost && tel.CostUSD > 0 {
-				e["cost_usd"] = round(tel.CostUSD, 4)
+				rounded := round(tel.CostUSD, 4)
+				e["cost_usd"] = rounded
+				e["power_cost_usd"] = rounded
 				if tel.Currency != "" {
 					e["currency"] = tel.Currency
 				}

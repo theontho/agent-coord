@@ -2026,7 +2026,7 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 		case 'c':
 			m.chartByCost = !m.chartByCost
 			if m.chartByCost {
-				m.notice = "trend chart: cost (USD)"
+				m.notice = "trend chart: token spend (USD)"
 			} else {
 				m.notice = "trend chart: tokens"
 			}
@@ -3260,7 +3260,7 @@ func humanCostPtrCompact(c *float64, unpriced bool) string {
 }
 
 func tuiIsNumericRune(r rune) bool {
-	return (r >= '0' && r <= '9') || r == '.' || r == ',' || r == '%' || r == '$'
+	return (r >= '0' && r <= '9') || r == '.' || r == ',' || r == '%' || r == '$' || r == '€' || r == '£' || r == '¥'
 }
 
 // tuiSafeRightNote fits rightNote into maxRight cells without ever slicing
@@ -3284,7 +3284,7 @@ func tuiSafeRightNote(note string, maxRight int) string {
 	cut := runes[:maxRight]
 	next := runes[maxRight]
 	last := cut[len(cut)-1]
-	if tuiIsNumericRune(next) || last == '$' ||
+	if tuiIsNumericRune(next) || last == '$' || last == '€' || last == '£' || last == '¥' ||
 		(tuiIsNumericRune(last) && (next == 'k' || next == 'K' || next == 'M' || next == 'B' || next == 'G' || next == '%')) {
 		return ""
 	}
@@ -4070,11 +4070,15 @@ func (m *tuiModel) renderDevBar(width int, pal tuiPalette) string {
 
 func (m *tuiModel) fleetBadgeText(compact bool) string {
 	online, total := m.fleetHostCount()
+	hostWord := "hosts"
+	if total == 1 {
+		hostWord = "host"
+	}
 	if !m.snap.loadedFleet && m.snap.fleet == nil && m.snap.fleetErr == "" {
 		if compact {
 			return fmt.Sprintf("FLEET(…/%d)", total)
 		}
-		return fmt.Sprintf("[FLEET · …/%dh]", total)
+		return fmt.Sprintf("[FLEET · …/%d %s]", total, hostWord)
 	}
 	if compact {
 		if m.snap.fleet != nil && len(m.snap.fleet.Hosts) > 0 && online < total {
@@ -4083,9 +4087,9 @@ func (m *tuiModel) fleetBadgeText(compact bool) string {
 		return fmt.Sprintf("FLEET(%d)", total)
 	}
 	if m.snap.fleet != nil && len(m.snap.fleet.Hosts) > 0 && online < total {
-		return fmt.Sprintf("[FLEET · %d/%dh]", online, total)
+		return fmt.Sprintf("[FLEET · %d/%d %s]", online, total, hostWord)
 	}
-	return fmt.Sprintf("[FLEET · %dh]", total)
+	return fmt.Sprintf("[FLEET · %d %s]", total, hostWord)
 }
 
 func (m *tuiModel) renderHeader(width int, pal tuiPalette) string {
@@ -4324,7 +4328,7 @@ func (m *tuiModel) renderFooter(width int, pal tuiPalette) string {
 		case tuiNavSession:
 			backHint = "Esc back to session"
 		}
-		keys := backHint + "  Enter:inspect/job  Space/←/→:fold  e:all  j/k:tree  c:tok/spend  g:host  f:filter  s:sort  [/]:scrub" + privHint + "  r:reload  q:quit"
+		keys := backHint + "  Enter:inspect/job  Space/←/→:fold  e:all  j/k:tree  c:tok$  g:host  f:filter  s:sort  [/]:scrub" + privHint + "  r:reload  q:quit"
 		if width < 76 {
 			keys = "Esc:back ↵:open Spc:fold c f s p q"
 		}
@@ -4494,7 +4498,7 @@ func (m *tuiModel) renderHelpBlocks(width, height int, pal tuiPalette) []tuiVBlo
 			{"Esc", "Close session/job view / drawer / back out"},
 			{"w / v / a", "Cycle window (24h..365d) / group / agent filter"},
 			{"b", "Toggle Bedside parity comparison on Usage"},
-			{"c / [/] / s", "Chart cost↔tok · scrub timeline · Session sort/f"},
+			{"c / [/] / s", "Chart tok$↔tok · scrub timeline · Session sort/f"},
 			{"f / p", "Fleet multi-host toggle · privacy (off/names/all)"},
 			{"r / R", "Refresh data · force live quota/credits/status"},
 		}
@@ -4531,7 +4535,7 @@ func (m *tuiModel) renderHelpBlocks(width, height int, pal tuiPalette) []tuiVBlo
 			{"Esc/RClick", "Close session/job view / drawer / back"},
 			{"w / v / a", "Window (24h..365d) / group / agent"},
 			{"b", "Bedside parity comparison (Usage)"},
-			{"c / [/] / d", "Chart cost↔tok / scrub timeline / 30d peak"},
+			{"c / [/] / d", "Chart tok$↔tok / scrub timeline / 30d peak"},
 			{"f / s / p", "Fleet (or Session filter/sort) / Privacy"},
 			{"r / R", "Refresh / force live quotas + credits"},
 			{"? / q", "Toggle help / Quit"},
@@ -4597,9 +4601,13 @@ func (m *tuiModel) renderOverviewBlocks(width, height int, pal tuiPalette) []tui
 	case len(m.snap.usage.Rows) == 0 && m.effectiveUsageErr() != "":
 		usageCostNote = "error"
 	default:
-		usageCostNote = humanCost(m.snap.usage.Totals.Cost, m.snap.usage.Totals.Unpriced)
+		rawUsageCost := humanCost(m.snap.usage.Totals.Cost, m.snap.usage.Totals.Unpriced)
 		if width < 48 {
-			usageCostNote = humanCostPtrCompact(m.snap.usage.Totals.Cost, m.snap.usage.Totals.Unpriced)
+			rawUsageCost = humanCostPtrCompact(m.snap.usage.Totals.Cost, m.snap.usage.Totals.Unpriced)
+		}
+		usageCostNote = rawUsageCost
+		if rawUsageCost != "" && rawUsageCost != "-" {
+			usageCostNote = "tok " + rawUsageCost
 		}
 		if tag := m.usageCacheStatusTag(width < 60); tag != "" {
 			if usageCostNote != "" && usageCostNote != "-" {
@@ -4655,7 +4663,11 @@ func (m *tuiModel) renderOverviewBlocks(width, height int, pal tuiPalette) []tui
 			lines: qBox,
 		})
 		uLines := m.buildCompactUsageLines(width-4, 5, pal)
-		uBox := tuiBox("Usage ("+m.sinceLabel()+fleetScope+")", usageCostNote, uLines, width, pal)
+		uTitle := "Token Usage (" + m.sinceLabel() + fleetScope + ")"
+		if width < 48 {
+			uTitle = "Tok Usage (" + m.sinceLabel() + fleetScope + ")"
+		}
+		uBox := tuiBox(uTitle, usageCostNote, uLines, width, pal)
 		blocks = append(blocks, tuiVBlock{
 			kind:  "overview_usage",
 			title: "Usage",
@@ -5095,6 +5107,127 @@ func (m *tuiModel) quotaRightNote(compact bool) string {
 	return "press R to probe"
 }
 
+func bedsidePricingFromStatus(status map[string]any) (pricePerKWh float64, currency string, ok bool) {
+	if status == nil {
+		return 0, "", false
+	}
+	p := fv(mapAt(status, "bedside", "price_per_kwh"))
+	if p <= 0 || math.IsNaN(p) || math.IsInf(p, 0) {
+		return 0, "", false
+	}
+	cur := strings.TrimSpace(str(mapAt(status, "bedside", "currency")))
+	if cur == "" {
+		cur = "$"
+	}
+	return p, cur, true
+}
+
+func bedsideLiveWattsFromStatus(status map[string]any) (float64, bool) {
+	if status == nil {
+		return 0, false
+	}
+	if w := fv(mapAt(status, "bedside", "wall_w")); w > 0 {
+		return w, true
+	}
+	pkg := fv(mapAt(status, "bedside", "pkg_w"))
+	gpu := fv(mapAt(status, "bedside", "gpu_w"))
+	if pkg+gpu > 0 {
+		return pkg + gpu, true
+	}
+	return 0, false
+}
+
+// recentJobsPowerSummary aggregates host electricity energy (Wh) and power cost
+// across recent jobs and active leases without ever blending in LLM token cost.
+func (m *tuiModel) recentJobsPowerSummary() (totalWh float64, totalPowerCost float64, currency string, hasPowerCost bool) {
+	seen := map[string]bool{}
+	for _, j := range m.visibleRecentJobs() {
+		if j.ID != "" {
+			seen[j.ID] = true
+		}
+		if j.EnergyTotalWh > 0 {
+			totalWh += j.EnergyTotalWh
+		}
+		if pc := jobViewPowerCost(j); pc > 0 {
+			totalPowerCost += pc
+			hasPowerCost = true
+			if currency == "" && j.Currency != "" {
+				currency = j.Currency
+			}
+		}
+	}
+	for _, l := range m.activeLeases() {
+		id := str(l["id"])
+		if id != "" && seen[id] {
+			continue
+		}
+		if wh := fv(l["energy_wh"]); wh > 0 {
+			totalWh += wh
+		}
+		pc := fv(l["power_cost_usd"])
+		if pc <= 0 {
+			pc = fv(l["cost_usd"])
+		}
+		if pc > 0 {
+			totalPowerCost += pc
+			hasPowerCost = true
+			if currency == "" && str(l["currency"]) != "" {
+				currency = str(l["currency"])
+			}
+		}
+	}
+	if !hasPowerCost && totalWh > 0 && (!m.fleetEnabled || m.fleetIncludesLocal()) {
+		if price, cur, ok := bedsidePricingFromStatus(m.snap.status); ok {
+			totalPowerCost = (totalWh / 1000.0) * price
+			currency = cur
+			hasPowerCost = totalPowerCost > 0
+		}
+	}
+	if hasPowerCost && currency == "" {
+		currency = "$"
+	}
+	return totalWh, totalPowerCost, currency, hasPowerCost
+}
+
+func (m *tuiModel) formatOverviewPowerLine(compact bool, pal tuiPalette) string {
+	liveW, hasLiveW := bedsideLiveWattsFromStatus(m.snap.status)
+	totalWh, pwrCost, pwrCur, hasPwrCost := m.recentJobsPowerSummary()
+	if !hasLiveW && totalWh <= 0 && !hasPwrCost {
+		return ""
+	}
+	amber := jobViewAmberColor(pal)
+	if compact {
+		var parts []string
+		if hasLiveW {
+			parts = append(parts, fmt.Sprintf("%.1fW", liveW))
+		}
+		if hasPwrCost {
+			if totalWh > 0 {
+				parts = append(parts, fmt.Sprintf("pwr %s (%s)", formatEnergyCost(pwrCost, pwrCur), formatEnergyPowerLabel(totalWh)))
+			} else {
+				parts = append(parts, "pwr "+formatEnergyCost(pwrCost, pwrCur))
+			}
+		} else if totalWh > 0 {
+			parts = append(parts, formatEnergyPowerLabel(totalWh))
+		}
+		return fmt.Sprintf(" %sPower:%s %s%s%s", pal.bold, pal.reset, amber, strings.Join(parts, " · "), pal.reset)
+	}
+	var parts []string
+	if hasLiveW {
+		parts = append(parts, fmt.Sprintf("%.1fW live", liveW))
+	}
+	if hasPwrCost {
+		if totalWh > 0 {
+			parts = append(parts, fmt.Sprintf("Power cost (%s): pwr %s (%s)", m.sinceLabel(), formatEnergyCost(pwrCost, pwrCur), formatEnergyPowerLabel(totalWh)))
+		} else {
+			parts = append(parts, fmt.Sprintf("Power cost (%s): pwr %s", m.sinceLabel(), formatEnergyCost(pwrCost, pwrCur)))
+		}
+	} else if totalWh > 0 {
+		parts = append(parts, fmt.Sprintf("Power (%s): %s", m.sinceLabel(), formatEnergyPowerLabel(totalWh)))
+	}
+	return fmt.Sprintf(" %sPower:%s %s%s%s", pal.bold, pal.reset, amber, strings.Join(parts, "  "), pal.reset)
+}
+
 func (m *tuiModel) buildHostSummaryLines(innerW int, pal tuiPalette) []string {
 	incLocal := !m.fleetEnabled || m.fleetIncludesLocal()
 	if m.fleetEnabled && !incLocal {
@@ -5136,6 +5269,9 @@ func (m *tuiModel) buildHostSummaryLines(innerW int, pal tuiPalette) []string {
 				msg = "daemon offline"
 			}
 			lines = append(lines, " "+pal.dim+msg+pal.reset)
+		}
+		if pwrLine := m.formatOverviewPowerLine(innerW < 72, pal); pwrLine != "" {
+			lines = append(lines, pwrLine)
 		}
 		if m.fleetEnabled {
 			if !m.snap.loadedFleet && m.snap.fleet == nil && m.snap.fleetErr == "" {
@@ -5196,7 +5332,11 @@ func (m *tuiModel) buildHostSummaryLines(innerW int, pal tuiPalette) []string {
 		if avail := fv(st["available"]); avail > 0 && innerW >= 40 {
 			l2 += fmt.Sprintf(" %sav %s%s", pal.dim, human(avail), pal.reset)
 		}
-		return appendFleetStatus([]string{l1, l2}, max(16, innerW-8))
+		lines := []string{l1, l2}
+		if pwrLine := m.formatOverviewPowerLine(true, pal); pwrLine != "" {
+			lines = append(lines, pwrLine)
+		}
+		return appendFleetStatus(lines, max(16, innerW-8))
 	}
 
 	barW := min(22, max(10, (innerW-64)/2))
@@ -5222,6 +5362,9 @@ func (m *tuiModel) buildHostSummaryLines(innerW int, pal tuiPalette) []string {
 		cpuSome := fv(mapAt(hostPR, "cpu", "some"))
 		lines = append(lines, fmt.Sprintf(" %sPSI avg10: cpu %4.1f%%  mem %4.1f%%  io %4.1f%%%s",
 			pal.dim, cpuSome, memSome, ioSome, pal.reset))
+	}
+	if pwrLine := m.formatOverviewPowerLine(false, pal); pwrLine != "" {
+		lines = append(lines, pwrLine)
 	}
 	return appendFleetStatus(lines, max(20, innerW-9))
 }
@@ -5697,6 +5840,10 @@ type tuiUsageBoxCacheKey struct {
 	numRows         int
 	totalTokens     int64
 	firstRowKey     string
+	powerWh         float64
+	powerCost       float64
+	powerCur        string
+	hasPowerCost    bool
 }
 
 type tuiUsageBoxCache struct {
@@ -5758,12 +5905,26 @@ func (m *tuiModel) renderUsageBlocks(width, height int, pal tuiPalette) []tuiVBl
 		if len(rep.Rows) == 0 && usageErr != "" {
 			right = "error"
 		} else {
+			costCompact := humanCostPtrCompact(rep.Totals.Cost, rep.Totals.Unpriced)
+			costFull := humanCost(rep.Totals.Cost, rep.Totals.Unpriced)
 			if width < 52 {
-				right = fmt.Sprintf("%s · %s", humanTokens(rep.Totals.Total), humanCostPtrCompact(rep.Totals.Cost, rep.Totals.Unpriced))
+				if costCompact != "-" {
+					right = fmt.Sprintf("%s · tok %s", humanTokens(rep.Totals.Total), costCompact)
+				} else {
+					right = fmt.Sprintf("%s · -", humanTokens(rep.Totals.Total))
+				}
 			} else if compact {
-				right = fmt.Sprintf("%s │ %s", humanTokens(rep.Totals.Total), humanCost(rep.Totals.Cost, rep.Totals.Unpriced))
+				if costFull != "-" {
+					right = fmt.Sprintf("%s │ tok %s", humanTokens(rep.Totals.Total), costFull)
+				} else {
+					right = fmt.Sprintf("%s │ -", humanTokens(rep.Totals.Total))
+				}
 			} else {
-				right = fmt.Sprintf("%s tok │ %d turns │ %s", humanTokens(rep.Totals.Total), rep.Totals.Turns, humanCost(rep.Totals.Cost, rep.Totals.Unpriced))
+				if costFull != "-" {
+					right = fmt.Sprintf("%s tok │ %d turns │ tok %s", humanTokens(rep.Totals.Total), rep.Totals.Turns, costFull)
+				} else {
+					right = fmt.Sprintf("%s tok │ %d turns │ -", humanTokens(rep.Totals.Total), rep.Totals.Turns)
+				}
 			}
 			if usageErr != "" {
 				right = "stale · err │ " + right
@@ -5812,6 +5973,7 @@ func (m *tuiModel) renderUsageBlocks(width, height int, pal tuiPalette) []tuiVBl
 	}
 
 	var blocks []tuiVBlock
+	totalWh, pwrCost, pwrCur, hasPwrCost := m.recentJobsPowerSummary()
 	uCacheKey := tuiUsageBoxCacheKey{
 		snapGen:         m.snapGen,
 		title:           title,
@@ -5831,6 +5993,10 @@ func (m *tuiModel) renderUsageBlocks(width, height int, pal tuiPalette) []tuiVBl
 		usageErr:        usageErr,
 		numRows:         len(rep.Rows),
 		totalTokens:     rep.Totals.Total,
+		powerWh:         totalWh,
+		powerCost:       pwrCost,
+		powerCur:        pwrCur,
+		hasPowerCost:    hasPwrCost,
 	}
 	if len(rep.Rows) > 0 {
 		uCacheKey.firstRowKey = rep.Rows[0].Key
@@ -5899,7 +6065,7 @@ func (m *tuiModel) renderUsageBlocks(width, height int, pal tuiPalette) []tuiVBl
 						// 1 + keyW + 1 + hostsW(9) + 1 + 8 + 1 + 6 + 1 + 9 = keyW + 37
 						hostsW := 9
 						keyW := max(8, boxInner-37)
-						body = append(body, pal.bold+fmt.Sprintf(" %-*s %-*s %8s %6s %9s", keyW, strings.ToUpper(by), hostsW, "HOSTS", "TOTAL", "TURNS", "COST")+pal.reset)
+						body = append(body, pal.bold+fmt.Sprintf(" %-*s %-*s %8s %6s %9s", keyW, strings.ToUpper(by), hostsW, "HOSTS", "TOTAL", "TURNS", "TOK_COST")+pal.reset)
 						for i := start; i < end; i++ {
 							r := rep.Rows[i]
 							hStr := formatUsageHostsCell(r.Hosts, totalFleetHosts, hostsW)
@@ -5912,7 +6078,7 @@ func (m *tuiModel) renderUsageBlocks(width, height int, pal tuiPalette) []tuiVBl
 					} else {
 						// 1 + keyW + 1 + 8 + 1 + 6 + 1 + 9 = keyW + 27
 						keyW := max(8, boxInner-27)
-						body = append(body, pal.bold+fmt.Sprintf(" %-*s %8s %6s %9s", keyW, strings.ToUpper(by), "TOTAL", "TURNS", "COST")+pal.reset)
+						body = append(body, pal.bold+fmt.Sprintf(" %-*s %8s %6s %9s", keyW, strings.ToUpper(by), "TOTAL", "TURNS", "TOK_COST")+pal.reset)
 						for i := start; i < end; i++ {
 							r := rep.Rows[i]
 							line := fmt.Sprintf(" %-*s %8s %6d %9s", keyW, truncateRunes(r.Key, keyW), humanTokens(r.Total), r.Turns, humanCost(r.Cost, r.Unpriced))
@@ -5926,7 +6092,7 @@ func (m *tuiModel) renderUsageBlocks(width, height int, pal tuiPalette) []tuiVBl
 						// 1 + keyW + 1 + hostsW(7) + 1 + 8 + 1 + 9 = keyW + 28
 						hostsW := 7
 						keyW := max(8, boxInner-28)
-						body = append(body, pal.bold+fmt.Sprintf(" %-*s %-*s %8s %9s", keyW, strings.ToUpper(by), hostsW, "HOST", "TOTAL", "COST")+pal.reset)
+						body = append(body, pal.bold+fmt.Sprintf(" %-*s %-*s %8s %9s", keyW, strings.ToUpper(by), hostsW, "HOST", "TOTAL", "TOK_COST")+pal.reset)
 						for i := start; i < end; i++ {
 							r := rep.Rows[i]
 							hStr := formatUsageHostsCell(r.Hosts, totalFleetHosts, hostsW)
@@ -5939,7 +6105,7 @@ func (m *tuiModel) renderUsageBlocks(width, height int, pal tuiPalette) []tuiVBl
 					} else {
 						// 1 + keyW + 1 + 8 + 1 + 9 = keyW + 20
 						keyW := max(8, boxInner-20)
-						body = append(body, pal.bold+fmt.Sprintf(" %-*s %8s %9s", keyW, strings.ToUpper(by), "TOTAL", "COST")+pal.reset)
+						body = append(body, pal.bold+fmt.Sprintf(" %-*s %8s %9s", keyW, strings.ToUpper(by), "TOTAL", "TOK_COST")+pal.reset)
 						for i := start; i < end; i++ {
 							r := rep.Rows[i]
 							line := fmt.Sprintf(" %-*s %8s %9s", keyW, truncateRunes(r.Key, keyW), humanTokens(r.Total), humanCost(r.Cost, r.Unpriced))
@@ -5950,8 +6116,8 @@ func (m *tuiModel) renderUsageBlocks(width, height int, pal tuiPalette) []tuiVBl
 					}
 				}
 			case medium:
-				// Medium 6-column layout (76..99 cols) so EST_COST NEVER clips at 90x26 (P1-1).
-				// Fixed numeric cols: lead(1)+1+8(IN+OUT)+1+9(CACHE_R)+1+9(TOTAL)+1+7(TURNS)+1+10(EST_COST) = 49
+				// Medium 6-column layout (76..99 cols) so TOK_COST NEVER clips at 90x26 (P1-1).
+				// Fixed numeric cols: lead(1)+1+8(IN+OUT)+1+9(CACHE_R)+1+9(TOTAL)+1+7(TURNS)+1+10(TOK_COST) = 49
 				hostsW := 0
 				fixed := 49
 				if showHosts {
@@ -5973,10 +6139,10 @@ func (m *tuiModel) renderUsageBlocks(width, height int, pal tuiPalette) []tuiVBl
 				var hdr string
 				if showHosts {
 					hdr = fmt.Sprintf(" %-*s %-*s %8s %9s %9s %7s %10s",
-						keyW, strings.ToUpper(by), hostsW, "HOSTS", "IN+OUT", "CACHE_R", "TOTAL", "TURNS", "EST_COST")
+						keyW, strings.ToUpper(by), hostsW, "HOSTS", "IN+OUT", "CACHE_R", "TOTAL", "TURNS", "TOK_COST")
 				} else {
 					hdr = fmt.Sprintf(" %-*s %8s %9s %9s %7s %10s",
-						keyW, strings.ToUpper(by), "IN+OUT", "CACHE_R", "TOTAL", "TURNS", "EST_COST")
+						keyW, strings.ToUpper(by), "IN+OUT", "CACHE_R", "TOTAL", "TURNS", "TOK_COST")
 				}
 				if barW > 0 {
 					hdr += "  SHARE"
@@ -6047,10 +6213,10 @@ func (m *tuiModel) renderUsageBlocks(width, height int, pal tuiPalette) []tuiVBl
 				var hdr string
 				if showHosts {
 					hdr = fmt.Sprintf(" %-*s %-*s %8s %8s %9s %9s %9s %7s %10s",
-						keyW, strings.ToUpper(by), hostsW, "HOSTS", "INPUT", "OUTPUT", "CACHE_R", "CACHE_W", "TOTAL", "TURNS", "EST_COST")
+						keyW, strings.ToUpper(by), hostsW, "HOSTS", "INPUT", "OUTPUT", "CACHE_R", "CACHE_W", "TOTAL", "TURNS", "TOK_COST")
 				} else {
 					hdr = fmt.Sprintf(" %-*s %8s %8s %9s %9s %9s %7s %10s",
-						keyW, strings.ToUpper(by), "INPUT", "OUTPUT", "CACHE_R", "CACHE_W", "TOTAL", "TURNS", "EST_COST")
+						keyW, strings.ToUpper(by), "INPUT", "OUTPUT", "CACHE_R", "CACHE_W", "TOTAL", "TURNS", "TOK_COST")
 				}
 				if barW > 0 {
 					hdr += "  SHARE"
@@ -6094,6 +6260,17 @@ func (m *tuiModel) renderUsageBlocks(width, height int, pal tuiPalette) []tuiVBl
 						humanTokens(t.Total), t.Turns, humanCost(t.Cost, t.Unpriced), pal.reset))
 				}
 			}
+			// Keep host electricity/power summary strictly separate from Token TOTAL.
+			if totalWh > 0 || hasPwrCost {
+				amber := jobViewAmberColor(pal)
+				if hasPwrCost && totalWh > 0 {
+					body = append(body, fmt.Sprintf(" %sPower: %s (%s)%s", amber, formatEnergyPowerLabel(totalWh), formatEnergyCost(pwrCost, pwrCur), pal.reset))
+				} else if hasPwrCost {
+					body = append(body, fmt.Sprintf(" %sPower: %s%s", amber, formatEnergyCost(pwrCost, pwrCur), pal.reset))
+				} else {
+					body = append(body, fmt.Sprintf(" %sPower: %s%s", amber, formatEnergyPowerLabel(totalWh), pal.reset))
+				}
+			}
 		}
 
 		usageBox := tuiBox(title, right, body, width, pal)
@@ -6123,9 +6300,17 @@ func (m *tuiModel) renderUsageBlocks(width, height int, pal tuiPalette) []tuiVBl
 
 	if showTrend {
 		trendPending := pending && (len(daily) == 0 || m.snap.usageAgent != m.filterAgent() || m.snap.usageFleet != m.fleetEnabled)
-		trendTitle := "30-Day Daily Trend" + fleetTag
+		byCost := m.chartByCost && m.snap.allAnalytics.Window30dHasCost
+		trendTitle := "30-Day Daily Trend — Token Spend" + fleetTag
+		if !byCost {
+			trendTitle = "30-Day Daily Trend — Tokens" + fleetTag
+		}
 		if compact {
-			trendTitle = "30-Day Trend" + fleetTag
+			if byCost {
+				trendTitle = "30-Day Trend (tok$)" + fleetTag
+			} else {
+				trendTitle = "30-Day Trend (tok)" + fleetTag
+			}
 		}
 		if trendPending {
 			tLines := []string{" " + pal.yellow + "Loading 30-day daily trend..." + pal.reset}
@@ -6154,28 +6339,31 @@ func (m *tuiModel) renderUsageBlocks(width, height int, pal tuiPalette) []tuiVBl
 			} else if height < 28 {
 				chartH = 4
 			}
-			byCost := m.chartByCost && m.snap.allAnalytics.Window30dHasCost
-			mode := "cost"
+			mode := "tok spend"
 			if !byCost {
 				mode = "tokens"
 			}
 			var chartRight string
 			if compact {
 				if byCost {
-					chartRight = fmt.Sprintf("%s (c)", humanCostCompact(m.snap.allAnalytics.Window30dCost))
+					chartRight = fmt.Sprintf("tok %s (c)", humanCostCompact(m.snap.allAnalytics.Window30dCost))
 				} else {
 					chartRight = fmt.Sprintf("%s (c)", humanTokens(m.snap.allAnalytics.Window30dTokens))
 				}
 			} else {
+				winCostStr := humanCost(func() *float64 {
+					if !m.snap.allAnalytics.Window30dHasCost {
+						return nil
+					}
+					c := m.snap.allAnalytics.Window30dCost
+					return &c
+				}(), false)
+				costPart := winCostStr
+				if winCostStr != "-" {
+					costPart = "tok " + winCostStr
+				}
 				chartRight = fmt.Sprintf("%s (c:toggle) │ 30d: %s %s",
-					mode, humanTokens(m.snap.allAnalytics.Window30dTokens),
-					humanCost(func() *float64 {
-						if !m.snap.allAnalytics.Window30dHasCost {
-							return nil
-						}
-						c := m.snap.allAnalytics.Window30dCost
-						return &c
-					}(), false))
+					mode, humanTokens(m.snap.allAnalytics.Window30dTokens), costPart)
 				if m.snap.storage != nil && m.snap.storage.HumanBytes != "" {
 					chartRight += " │ disk " + m.snap.storage.HumanBytes
 				} else if m.snap.storageErr != "" {
@@ -6242,7 +6430,7 @@ func (m *tuiModel) renderUsageBlocks(width, height int, pal tuiPalette) []tuiVBl
 			fmt.Sprintf(" %sKey:%s %s  (%s%.1f%% of window%s)", pal.bold, pal.reset, r.Key, pal.dim, share, pal.reset),
 			fmt.Sprintf(" In: %s  Out: %s  CacheR: %s  CacheW: %s",
 				humanTokens(r.Input), humanTokens(r.Output), humanTokens(r.CacheRead), humanTokens(r.CacheWrite)),
-			fmt.Sprintf(" Turns: %d  CacheHit: %.1f%%  Cost: %s (%s)",
+			fmt.Sprintf(" Turns: %d  CacheHit: %.1f%%  Token cost: %s (%s)",
 				r.Turns, cacheHit, humanCost(r.Cost, r.Unpriced), perM),
 		}
 		if m.fleetEnabled && len(r.Hosts) > 0 {
@@ -6287,7 +6475,7 @@ func (m *tuiModel) renderUsageBlocks(width, height int, pal tuiPalette) []tuiVBl
 				}
 			} else {
 				bLines = append(bLines, fmt.Sprintf(" %s%-12s %11s %11s %8s %10s %10s%s",
-					pal.bold, "AGENT", "AGENT_COORD", "BEDSIDE", "DELTA%", "AC_COST", "BS_COST", pal.reset))
+					pal.bold, "AGENT", "AGENT_COORD", "BEDSIDE", "DELTA%", "AC_TOK$", "BS_TOK$", pal.reset))
 				for _, r := range m.snap.bedsideRows {
 					delta := "-"
 					if r.DeltaPct != nil {
@@ -6371,7 +6559,7 @@ func (m *tuiModel) renderUsageByPRBlocks(width, height int, pal tuiPalette) []tu
 		}
 		if compact {
 			prW := max(10, boxInner-20)
-			body = append(body, fmt.Sprintf(" %s%-*s %8s %9s%s", pal.bold, prW, "PR", "TOKENS", "COST", pal.reset))
+			body = append(body, fmt.Sprintf(" %s%-*s %8s %9s%s", pal.bold, prW, "PR", "TOKENS", "TOK_COST", pal.reset))
 			for i := start; i < end; i++ {
 				p := prs[i]
 				line := fmt.Sprintf(" %-*s %8s %9s", prW, truncateRunes(p.Key, prW),
@@ -6381,7 +6569,7 @@ func (m *tuiModel) renderUsageByPRBlocks(width, height int, pal tuiPalette) []tu
 		} else {
 			titleW := max(10, boxInner-84)
 			body = append(body, fmt.Sprintf(" %s%-22s %-10s %4s %4s %9s %9s %5s %6s %5s  %s%s",
-				pal.bold, "PR", "STAGE", "SES", "SUB", "TOKENS", "EST_COST", "JOBS", "CORE_H", "CERTS", "TITLE", pal.reset))
+				pal.bold, "PR", "STAGE", "SES", "SUB", "TOKENS", "TOK_COST", "JOBS", "CORE_H", "CERTS", "TITLE", pal.reset))
 			for i := start; i < end; i++ {
 				p := prs[i]
 				stage := firstNonEmpty(p.Stage, "-")
@@ -6416,9 +6604,18 @@ func (m *tuiModel) renderUsageByPRBlocks(width, height int, pal tuiPalette) []tu
 		rawLines := []string{
 			fmt.Sprintf(" %sPR:%s %s  %sStage:%s %s", pal.bold, pal.reset, p.Key, pal.bold, pal.reset, firstNonEmpty(p.Stage, "-")),
 			fmt.Sprintf(" %sTitle:%s %s", pal.bold, pal.reset, firstNonEmpty(p.Title, "-")),
-			fmt.Sprintf(" Sessions: %d (+%d sub)  Tokens: %s (%s)  Jobs: %d (%.2f core-h)  Certs: %d",
+			fmt.Sprintf(" Sessions: %d (+%d sub)  Tokens: %s (tok %s)  Jobs: %d (%.2f core-h)  Certs: %d",
 				p.SessionCount, p.SubagentCount, humanTokens(p.Usage.Total()), humanCost(p.Usage.Cost, false),
 				p.CoordJobCount, p.CoordCoreSec/3600, p.PRCoordCerts),
+		}
+		if p.CoordEnergyWh > 0 || p.CoordPowerCost > 0 {
+			if p.CoordPowerCost > 0 && p.CoordEnergyWh > 0 {
+				rawLines = append(rawLines, fmt.Sprintf(" Power (linked jobs): pwr %s (%.2fWh)", formatEnergyCost(p.CoordPowerCost, p.CoordCurrency), p.CoordEnergyWh))
+			} else if p.CoordPowerCost > 0 {
+				rawLines = append(rawLines, fmt.Sprintf(" Power (linked jobs): pwr %s", formatEnergyCost(p.CoordPowerCost, p.CoordCurrency)))
+			} else {
+				rawLines = append(rawLines, fmt.Sprintf(" Power (linked jobs): %.2fWh", p.CoordEnergyWh))
+			}
 		}
 		dLines := m.wrapDetailLines(rawLines, boxInner, " ")
 		blocks = append(blocks, tuiVBlock{
@@ -6507,10 +6704,10 @@ func (m *tuiModel) renderSessionsBlocks(width, height int, pal tuiPalette) []tui
 		switch {
 		case compact:
 			if m.fleetEnabled {
-				// Exact fixed width: lead(1)+HOST(7)+1+AGT(6)+1+repoW+1+TOT(7)+1+COST(8) = repoW + 33 <= boxInner.
+				// Exact fixed width: lead(1)+HOST(7)+1+AGT(6)+1+repoW+1+TOT(7)+1+TOK_COST(8) = repoW + 33 <= boxInner.
 				hostW := 7
 				repoW := max(8, boxInner-33)
-				body = append(body, fmt.Sprintf(" %s%-*s %-6s %-*s %7s %8s%s", pal.bold, hostW, "HOST", "AGT", repoW, "REPO", "TOTAL", "COST", pal.reset))
+				body = append(body, fmt.Sprintf(" %s%-*s %-6s %-*s %7s %8s%s", pal.bold, hostW, "HOST", "AGT", repoW, "REPO", "TOTAL", "TOK_COST", pal.reset))
 				for i := start; i < end; i++ {
 					s := sessions[i]
 					repoStr := tuiFormatRepoWithSubs(s.Repo, s.SubagentCount, repoW)
@@ -6521,9 +6718,9 @@ func (m *tuiModel) renderSessionsBlocks(width, height int, pal tuiPalette) []tui
 					body = append(body, tuiSelectRow(line, i == m.cursor[tuiTabSessions], pal))
 				}
 			} else {
-				// Exact fixed width: lead(1)+AGT(6)+1+repoW+1+TOT(7)+1+COST(8) = repoW + 25 <= boxInner.
+				// Exact fixed width: lead(1)+AGT(6)+1+repoW+1+TOT(7)+1+TOK_COST(8) = repoW + 25 <= boxInner.
 				repoW := max(8, boxInner-25)
-				body = append(body, fmt.Sprintf(" %s%-6s %-*s %7s %8s%s", pal.bold, "AGT", repoW, "REPO", "TOTAL", "COST", pal.reset))
+				body = append(body, fmt.Sprintf(" %s%-6s %-*s %7s %8s%s", pal.bold, "AGT", repoW, "REPO", "TOTAL", "TOK_COST", pal.reset))
 				for i := start; i < end; i++ {
 					s := sessions[i]
 					// Truncate repo FIRST, then append +N intact so +108 never becomes +1 (P1-2).
@@ -6554,10 +6751,10 @@ func (m *tuiModel) renderSessionsBlocks(width, height int, pal tuiPalette) []tui
 			modelW := max(10, avail-repoW)
 			if m.fleetEnabled {
 				body = append(body, fmt.Sprintf(" %s%-*s %-7s %-*s %-*s %4s %8s %9s %6s %6s%s",
-					pal.bold, hostW, "HOST", "AGENT", repoW, "REPO", modelW, "MODEL", "SUBS", "TOTAL", "EST_COST", "JOBS", "CORE_H", pal.reset))
+					pal.bold, hostW, "HOST", "AGENT", repoW, "REPO", modelW, "MODEL", "SUBS", "TOTAL", "TOK_COST", "JOBS", "CORE_H", pal.reset))
 			} else {
 				body = append(body, fmt.Sprintf(" %s%-7s %-*s %-*s %4s %8s %9s %6s %6s%s",
-					pal.bold, "AGENT", repoW, "REPO", modelW, "MODEL", "SUBS", "TOTAL", "EST_COST", "JOBS", "CORE_H", pal.reset))
+					pal.bold, "AGENT", repoW, "REPO", modelW, "MODEL", "SUBS", "TOTAL", "TOK_COST", "JOBS", "CORE_H", pal.reset))
 			}
 			for i := start; i < end; i++ {
 				s := sessions[i]
@@ -6607,8 +6804,20 @@ func (m *tuiModel) renderSessionsBlocks(width, height int, pal tuiPalette) []tui
 					modelNeed = l
 				}
 			}
+			showPwrCol := false
+			if innerW >= 112 {
+				for i := start; i < end; i++ {
+					if sessions[i].CoordPowerCost > 0 || sessions[i].CoordEnergyWh > 0 {
+						showPwrCol = true
+						break
+					}
+				}
+			}
 			kindW = min(kindW, 14)
 			fixed := 1 + kindW + 1 + 1 + 1 + 4 + 1 + 9 + 1 + 9 + 1 + 6 + 1 + 7 + 2
+			if showPwrCol {
+				fixed += 9
+			}
 			if m.fleetEnabled {
 				hostW = min(max(8, hostW), 14)
 				fixed += hostW + 1
@@ -6618,12 +6827,16 @@ func (m *tuiModel) renderSessionsBlocks(width, height int, pal tuiPalette) []tui
 			modelW := min(max(16, modelNeed), min(28, max(14, (avail-repoW)/2)))
 			extraW := max(10, avail-repoW-modelW)
 
+			pwrHdr := ""
+			if showPwrCol {
+				pwrHdr = fmt.Sprintf(" %8s", "PWR_COST")
+			}
 			if m.fleetEnabled {
-				body = append(body, fmt.Sprintf(" %s%-*s %-*s %-*s %-*s %4s %9s %9s %6s %7s  %s%s",
-					pal.bold, hostW, "HOST", kindW, "AGENT", repoW, "REPO", modelW, "MODEL", "SUBS", "TOTAL", "EST_COST", "JOBS", "CORE_H", "PRS / SESSION", pal.reset))
+				body = append(body, fmt.Sprintf(" %s%-*s %-*s %-*s %-*s %4s %9s %9s %6s %7s%s  %s%s",
+					pal.bold, hostW, "HOST", kindW, "AGENT", repoW, "REPO", modelW, "MODEL", "SUBS", "TOTAL", "TOK_COST", "JOBS", "CORE_H", pwrHdr, "PRS / SESSION", pal.reset))
 			} else {
-				body = append(body, fmt.Sprintf(" %s%-*s %-*s %-*s %4s %9s %9s %6s %7s  %s%s",
-					pal.bold, kindW, "AGENT", repoW, "REPO", modelW, "MODEL", "SUBS", "TOTAL", "EST_COST", "JOBS", "CORE_H", "PRS / SESSION", pal.reset))
+				body = append(body, fmt.Sprintf(" %s%-*s %-*s %-*s %4s %9s %9s %6s %7s%s  %s%s",
+					pal.bold, kindW, "AGENT", repoW, "REPO", modelW, "MODEL", "SUBS", "TOTAL", "TOK_COST", "JOBS", "CORE_H", pwrHdr, "PRS / SESSION", pal.reset))
 			}
 			for i := start; i < end; i++ {
 				s := sessions[i]
@@ -6647,20 +6860,30 @@ func (m *tuiModel) renderSessionsBlocks(width, height int, pal tuiPalette) []tui
 						jobsStr += fmt.Sprintf("(%do)", s.CoordOOMs)
 					}
 				}
+				pwrCol := ""
+				if showPwrCol {
+					pVal := "-"
+					if s.CoordPowerCost > 0 {
+						pVal = formatEnergyCost(s.CoordPowerCost, s.CoordCurrency)
+					} else if s.CoordEnergyWh > 0 {
+						pVal = formatEnergyWhShort(s.CoordEnergyWh)
+					}
+					pwrCol = fmt.Sprintf(" %8s", pVal)
+				}
 				var line string
 				if m.fleetEnabled {
-					line = fmt.Sprintf(" %s%-*s%s %-*s %-*s %-*s %4d %9s %9s %6s %7s  %s",
+					line = fmt.Sprintf(" %s%-*s%s %-*s %-*s %-*s %4d %9s %9s %6s %7s%s  %s",
 						pal.cyan, hostW, truncateRunes(sessHost(s), hostW), pal.reset,
 						kindW, truncateRunes(s.Kind, kindW), repoW, truncateRunes(s.Repo, repoW),
 						modelW, truncateRunes(s.Model, modelW),
 						s.SubagentCount, humanTokens(s.TotalUsage.Total()), humanCost(s.TotalUsage.Cost, false),
-						jobsStr, coreStr, truncateRunes(extra, extraW))
+						jobsStr, coreStr, pwrCol, truncateRunes(extra, extraW))
 				} else {
-					line = fmt.Sprintf(" %-*s %-*s %-*s %4d %9s %9s %6s %7s  %s",
+					line = fmt.Sprintf(" %-*s %-*s %-*s %4d %9s %9s %6s %7s%s  %s",
 						kindW, truncateRunes(s.Kind, kindW), repoW, truncateRunes(s.Repo, repoW),
 						modelW, truncateRunes(s.Model, modelW),
 						s.SubagentCount, humanTokens(s.TotalUsage.Total()), humanCost(s.TotalUsage.Cost, false),
-						jobsStr, coreStr, truncateRunes(extra, extraW))
+						jobsStr, coreStr, pwrCol, truncateRunes(extra, extraW))
 				}
 				body = append(body, tuiSelectRow(line, i == m.cursor[tuiTabSessions], pal))
 			}
@@ -6706,8 +6929,17 @@ func (m *tuiModel) renderSessionsBlocks(width, height int, pal tuiPalette) []tui
 			dLines = append(dLines, fmt.Sprintf(" %s%s %s  br:%s", hostTag, s.Kind, s.Model, firstNonEmpty(s.Branch, "-")))
 			dLines = append(dLines, fmt.Sprintf(" Own:%s  Sub(%d):%s  Tot:%s",
 				humanTokens(s.OwnUsage.Total()), s.SubagentCount, humanTokens(s.SubagentUsage.Total()), humanTokens(s.TotalUsage.Total())))
-			dLines = append(dLines, fmt.Sprintf(" Cost:%s  Jobs:%d (%.1fh)  %s",
+			dLines = append(dLines, fmt.Sprintf(" TokCost:%s  Jobs:%d (%.1fh)  %s",
 				humanCost(s.TotalUsage.Cost, false), s.CoordJobCount, s.CoordCoreSec/3600, span))
+			if s.CoordEnergyWh > 0 || s.CoordPowerCost > 0 {
+				if s.CoordPowerCost > 0 && s.CoordEnergyWh > 0 {
+					dLines = append(dLines, fmt.Sprintf(" Power: pwr %s (%.2fWh)", formatEnergyCost(s.CoordPowerCost, s.CoordCurrency), s.CoordEnergyWh))
+				} else if s.CoordPowerCost > 0 {
+					dLines = append(dLines, fmt.Sprintf(" Power: pwr %s", formatEnergyCost(s.CoordPowerCost, s.CoordCurrency)))
+				} else {
+					dLines = append(dLines, fmt.Sprintf(" Power: %.2fWh", s.CoordEnergyWh))
+				}
+			}
 		} else {
 			hostPart := ""
 			if m.fleetEnabled || s.Host != "" {
@@ -6715,10 +6947,19 @@ func (m *tuiModel) renderSessionsBlocks(width, height int, pal tuiPalette) []tui
 			}
 			dLines = append(dLines, fmt.Sprintf(" %s%sSession:%s %s  %sBranch:%s %s  %sSpan:%s %s",
 				hostPart, pal.bold, pal.reset, s.Session, pal.bold, pal.reset, firstNonEmpty(s.Branch, "-"), pal.bold, pal.reset, firstNonEmpty(span, "-")))
-			dLines = append(dLines, fmt.Sprintf(" %sOwn:%s %s (%s)   %sSubagents (%d):%s %s (%s)   %sTotal:%s %s (%s)",
+			dLines = append(dLines, fmt.Sprintf(" %sOwn:%s %s (tok %s)   %sSubagents (%d):%s %s (tok %s)   %sTotal:%s %s (tok %s)",
 				pal.bold, pal.reset, humanTokens(s.OwnUsage.Total()), humanCost(s.OwnUsage.Cost, false),
 				pal.bold, s.SubagentCount, pal.reset, humanTokens(s.SubagentUsage.Total()), humanCost(s.SubagentUsage.Cost, false),
 				pal.bold, pal.reset, humanTokens(s.TotalUsage.Total()), humanCost(s.TotalUsage.Cost, false)))
+			if s.CoordEnergyWh > 0 || s.CoordPowerCost > 0 {
+				if s.CoordPowerCost > 0 && s.CoordEnergyWh > 0 {
+					dLines = append(dLines, fmt.Sprintf(" %sPower (linked jobs):%s pwr %s (%.2fWh)", pal.bold, pal.reset, formatEnergyCost(s.CoordPowerCost, s.CoordCurrency), s.CoordEnergyWh))
+				} else if s.CoordPowerCost > 0 {
+					dLines = append(dLines, fmt.Sprintf(" %sPower (linked jobs):%s pwr %s", pal.bold, pal.reset, formatEnergyCost(s.CoordPowerCost, s.CoordCurrency)))
+				} else {
+					dLines = append(dLines, fmt.Sprintf(" %sPower (linked jobs):%s %.2fWh", pal.bold, pal.reset, s.CoordEnergyWh))
+				}
+			}
 		}
 		if len(s.LinkedPRs) > 0 {
 			dLines = append(dLines, " "+pal.bold+"PRs:"+pal.reset+" "+strings.Join(s.LinkedPRs, ", "))
@@ -6742,8 +6983,16 @@ func (m *tuiModel) renderSessionsBlocks(width, height int, pal tuiPalette) []tui
 					dLines = append(dLines, fmt.Sprintf("   %s... +%d more%s", pal.dim, len(s.CoordJobs)-4, pal.reset))
 					break
 				}
-				dLines = append(dLines, fmt.Sprintf("   • %-7s %4.1fc %5s %5.0fs  %s",
-					j.ID, j.Cores, humanBytesShort(float64(j.Mem)), j.RunSec, truncateRunes(j.Label, max(10, innerW-36))))
+				pwrSeg := ""
+				if j.PowerCostUSD > 0 && j.EnergyWh > 0 {
+					pwrSeg = fmt.Sprintf("  pwr %s (%.2fWh)", formatEnergyCost(j.PowerCostUSD, j.Currency), j.EnergyWh)
+				} else if j.PowerCostUSD > 0 {
+					pwrSeg = "  pwr " + formatEnergyCost(j.PowerCostUSD, j.Currency)
+				} else if j.EnergyWh > 0 {
+					pwrSeg = fmt.Sprintf("  %.2fWh", j.EnergyWh)
+				}
+				dLines = append(dLines, fmt.Sprintf("   • %-7s %4.1fc %5s %5.0fs%s  %s",
+					j.ID, j.Cores, humanBytesShort(float64(j.Mem)), j.RunSec, pwrSeg, truncateRunes(j.Label, max(10, innerW-36-utf8.RuneCountInString(pwrSeg)))))
 			}
 		}
 		dLines = m.wrapDetailLines(dLines, boxInner, " ")
@@ -7251,7 +7500,7 @@ func (m *tuiModel) renderQuotasBlocks(width, height int, pal tuiPalette) []tuiVB
 					c := pa.Window30dCost
 					return &c
 				}(), false)
-				dLines = append(dLines, fmt.Sprintf(" 30d: %s (%s) %s▕%s%s%s%s▏%s",
+				dLines = append(dLines, fmt.Sprintf(" 30d tok: %s (tok %s) %s▕%s%s%s%s▏%s",
 					humanTokens(pa.Window30dTokens), costStr,
 					bdr, pal.reset, pal.cyan, spark, bdr, pal.reset))
 			} else if !m.snap.loadedProvAnalytics && m.refreshingUsage {
@@ -7319,7 +7568,7 @@ func (m *tuiModel) renderQuotasBlocks(width, height int, pal tuiPalette) []tuiVB
 				spark := RenderSparkline(pa.Daily, m.chartByCost && pa.Window30dHasCost, min(30, max(12, innerW-50)))
 				// Frame 30d sparkline cleanly with ▕...▏ to avoid floating blank gaps (P2-1).
 				framedSpark := bdr + "▕" + pal.reset + pal.cyan + spark + pal.reset + bdr + "▏" + pal.reset
-				dLines = append(dLines, fmt.Sprintf(" %s30d:%s %s (%s)  Today: %s  %s",
+				dLines = append(dLines, fmt.Sprintf(" %s30d Token Spend:%s %s (tok %s)  Today: %s  %s",
 					pal.bold, pal.reset, humanTokens(pa.Window30dTokens),
 					humanCost(func() *float64 {
 						if !pa.Window30dHasCost {
@@ -7438,9 +7687,9 @@ func (m *tuiModel) renderQuotasBlocks(width, height int, pal tuiPalette) []tuiVB
 						cRight = fmt.Sprintf("%s used", humanCostCompact(m.snap.orgCredits.TotalUsedUSD))
 					}
 				} else if compact {
-					cRight = fmt.Sprintf("used %s │ rem %s", humanCostCompact(m.snap.orgCredits.TotalUsedUSD), humanCostCompact(m.snap.orgCredits.TotalRemUSD))
+					cRight = fmt.Sprintf("credits used %s │ rem %s", humanCostCompact(m.snap.orgCredits.TotalUsedUSD), humanCostCompact(m.snap.orgCredits.TotalRemUSD))
 				} else {
-					cRight = fmt.Sprintf("used $%.2f │ rem $%.2f", m.snap.orgCredits.TotalUsedUSD, m.snap.orgCredits.TotalRemUSD)
+					cRight = fmt.Sprintf("credits used $%.2f │ rem $%.2f", m.snap.orgCredits.TotalUsedUSD, m.snap.orgCredits.TotalRemUSD)
 				}
 			}
 			statusPrefix := ""
@@ -7595,7 +7844,7 @@ func (m *tuiModel) buildOrgCreditDetailLines(oc OrgCreditAccount, innerW, boxInn
 			}
 			dLines = append(dLines, " "+strings.Join(cParts, "  "))
 		} else {
-			line := fmt.Sprintf(" %sUsed:%s %s  %sRemaining:%s %s  %sLimit:%s %s",
+			line := fmt.Sprintf(" %sCredits Used:%s %s  %sRemaining:%s %s  %sLimit:%s %s",
 				pal.bold, pal.reset, usedStr,
 				pal.bold, pal.reset, remStr,
 				pal.bold, pal.reset, limStr)
@@ -7675,7 +7924,7 @@ func (m *tuiModel) buildOrgCreditDetailLines(oc OrgCreditAccount, innerW, boxInn
 				c := pa.Window30dCost
 				return &c
 			}(), false)
-			dLines = append(dLines, fmt.Sprintf(" 30d: %s (%s) %s▕%s%s%s%s▏%s",
+			dLines = append(dLines, fmt.Sprintf(" 30d tok: %s (tok %s) %s▕%s%s%s%s▏%s",
 				humanTokens(pa.Window30dTokens), costStr,
 				bdr, pal.reset, pal.cyan, spark, bdr, pal.reset))
 			if len(pa.TopProjects) > 0 {
@@ -7691,7 +7940,7 @@ func (m *tuiModel) buildOrgCreditDetailLines(oc OrgCreditAccount, innerW, boxInn
 		} else {
 			spark := RenderSparkline(pa.Daily, m.chartByCost && pa.Window30dHasCost, min(30, max(12, innerW-50)))
 			framedSpark := bdr + "▕" + pal.reset + pal.cyan + spark + pal.reset + bdr + "▏" + pal.reset
-			dLines = append(dLines, fmt.Sprintf(" %s30d:%s %s (%s)  Today: %s  %s",
+			dLines = append(dLines, fmt.Sprintf(" %s30d Token Spend:%s %s (tok %s)  Today: %s  %s",
 				pal.bold, pal.reset, humanTokens(pa.Window30dTokens),
 				humanCost(func() *float64 {
 					if !pa.Window30dHasCost {
@@ -7929,6 +8178,7 @@ func (m *tuiModel) renderLeasesBlocks(width, height int, pal tuiPalette) []tuiVB
 				}
 			}
 			showEnergy := !medium || !m.fleetEnabled
+			showPwrCost := showEnergy && !medium
 			agentW := 14
 			projW := 16
 			if m.fleetEnabled && medium {
@@ -7939,7 +8189,10 @@ func (m *tuiModel) renderLeasesBlocks(width, height int, pal tuiPalette) []tuiVB
 			if m.fleetEnabled {
 				hostHdr = fmt.Sprintf("%-*s ", hostW, "HOST")
 			}
-			if showEnergy {
+			if showPwrCost {
+				rows = append(rows, fmt.Sprintf(" %s%s%-5s %-8s %-*s %6s %7s %7s %7s %8s %-*s %s%s",
+					pal.bold, hostHdr, "STATE", "ID", agentW, "AGENT", "CORES", "MEM_PK", "WALL", "ENERGY", "PWR_COST", projW, "REPO / PROJECT", "LABEL", pal.reset))
+			} else if showEnergy {
 				rows = append(rows, fmt.Sprintf(" %s%s%-5s %-8s %-*s %6s %7s %7s %7s %-*s %s%s",
 					pal.bold, hostHdr, "STATE", "ID", agentW, "AGENT", "CORES", "MEM_PK", "WALL", "ENERGY", projW, "REPO / PROJECT", "LABEL", pal.reset))
 			} else {
@@ -7950,13 +8203,16 @@ func (m *tuiModel) renderLeasesBlocks(width, height int, pal tuiPalette) []tuiVB
 			if showEnergy {
 				fixedCols += 8
 			}
+			if showPwrCost {
+				fixedCols += 9
+			}
 			if m.fleetEnabled {
 				fixedCols += hostW + 1
 			}
 			lblW := max(8, innerW-fixedCols)
 			for i := start; i < end; i++ {
 				item := all[i]
-				var id, agent, proj, label, memStr, wallStr, energyStr string
+				var id, agent, proj, label, memStr, wallStr, energyStr, pwrCostStr string
 				var cores float64
 				stClr := pal.green
 				if item.job != nil {
@@ -7978,6 +8234,11 @@ func (m *tuiModel) renderLeasesBlocks(width, height int, pal tuiPalette) []tuiVB
 						energyStr = fmt.Sprintf("%.2fWh", j.EnergyTotalWh)
 					} else {
 						energyStr = "-"
+					}
+					if pc := jobViewPowerCost(*j); pc > 0 {
+						pwrCostStr = formatEnergyCost(pc, j.Currency)
+					} else {
+						pwrCostStr = "-"
 					}
 					switch item.state {
 					case "OOM", "FAIL":
@@ -8002,14 +8263,34 @@ func (m *tuiModel) renderLeasesBlocks(width, height int, pal tuiPalette) []tuiVB
 					} else {
 						wallStr = "live"
 					}
-					energyStr = "-"
+					if wh := fv(l["energy_wh"]); wh > 0 {
+						energyStr = fmt.Sprintf("%.2fWh", wh)
+					} else {
+						energyStr = "-"
+					}
+					pc := fv(l["power_cost_usd"])
+					if pc <= 0 {
+						pc = fv(l["cost_usd"])
+					}
+					if pc > 0 {
+						pwrCostStr = formatEnergyCost(pc, str(l["currency"]))
+					} else {
+						pwrCostStr = "-"
+					}
 				}
 				hostCol := ""
 				if m.fleetEnabled {
 					hostCol = fmt.Sprintf("%s%-*s%s ", pal.cyan, hostW, truncateRunes(item.host, hostW), pal.reset)
 				}
 				var line string
-				if showEnergy {
+				if showPwrCost {
+					line = fmt.Sprintf(" %s%s%-5s%s %-8s %-*s %5.1fc %7s %7s %7s %8s %-*s %s",
+						hostCol,
+						stClr, truncateRunes(item.state, 5), pal.reset, truncateRunes(id, 8),
+						agentW, truncateRunes(agent, agentW), cores, memStr, wallStr, energyStr, pwrCostStr,
+						projW, truncateRunes(firstNonEmpty(proj, "-"), projW),
+						truncateRunes(label, lblW))
+				} else if showEnergy {
 					line = fmt.Sprintf(" %s%s%-5s%s %-8s %-*s %5.1fc %7s %7s %7s %-*s %s",
 						hostCol,
 						stClr, truncateRunes(item.state, 5), pal.reset, truncateRunes(id, 8),
@@ -8070,6 +8351,24 @@ func (m *tuiModel) renderLeasesBlocks(width, height int, pal tuiPalette) []tuiVB
 			if reason := str(l["why"]); reason != "" {
 				dLines = append(dLines, " "+pal.yellow+"Waiting: "+reason+pal.reset)
 			}
+			lWh, lW := fv(l["energy_wh"]), fv(l["watts"])
+			lPC := fv(l["power_cost_usd"])
+			if lPC <= 0 {
+				lPC = fv(l["cost_usd"])
+			}
+			if lWh > 0 || lW > 0 || lPC > 0 {
+				var pParts []string
+				if lWh > 0 {
+					pParts = append(pParts, fmt.Sprintf("Energy: %.2fWh", lWh))
+				}
+				if lW > 0 {
+					pParts = append(pParts, fmt.Sprintf("Power: %.1fW", lW))
+				}
+				if lPC > 0 {
+					pParts = append(pParts, "Power cost: "+formatEnergyCost(lPC, str(l["currency"])))
+				}
+				dLines = append(dLines, " "+strings.Join(pParts, "  "))
+			}
 		} else if item.job != nil {
 			j := item.job
 			dTitle = "Job Details"
@@ -8084,8 +8383,19 @@ func (m *tuiModel) renderLeasesBlocks(width, height int, pal tuiPalette) []tuiVB
 					formatCompactDuration(int64(j.WallSec)), j.CoresAvg, j.CoresMax, j.ResCores,
 					humanBytesShort(float64(j.MemPeakBytes)), humanBytesShort(float64(j.ResMemBytes))),
 			}
-			if j.EnergyTotalWh > 0 {
-				dLines = append(dLines, fmt.Sprintf(" Energy: %.2fWh  AvgPower: %.1fW", j.EnergyTotalWh, j.WattsAvg))
+			jPC := jobViewPowerCost(*j)
+			if j.EnergyTotalWh > 0 || j.WattsAvg > 0 || jPC > 0 {
+				var pParts []string
+				if j.EnergyTotalWh > 0 {
+					pParts = append(pParts, fmt.Sprintf("Energy: %.2fWh", j.EnergyTotalWh))
+				}
+				if j.WattsAvg > 0 {
+					pParts = append(pParts, fmt.Sprintf("AvgPower: %.1fW", j.WattsAvg))
+				}
+				if jPC > 0 {
+					pParts = append(pParts, "Power cost: "+formatEnergyCost(jPC, j.Currency))
+				}
+				dLines = append(dLines, " "+strings.Join(pParts, "  "))
 			}
 		}
 		if len(dLines) > 0 {
@@ -8551,13 +8861,19 @@ func cmdTUI(a *Args) error {
 		}
 		if m.sessionViewOpen && m.sessionViewNeedsFetch {
 			timeout := 4 * time.Second
-			if m.sessionViewSession.Host != "" && !isLocalFleetTarget(m.sessionViewSession.Host) {
+			isRemote := m.sessionViewSession.Host != "" && !isLocalFleetTarget(m.sessionViewSession.Host)
+			if isRemote {
 				timeout = remoteBedsideFetchTimeout
 			}
 			hostCores, hostMem := m.hostCapacityFor(m.sessionViewSession.Host)
 			ctx, cancel := context.WithTimeout(context.Background(), timeout)
 			s := BuildSessionTimeSeriesWithPeers(ctx, tr, m.sessionViewSession, w, hostCores, hostMem, m.fleetPeers)
 			cancel()
+			if !isRemote {
+				if price, cur, ok := bedsidePricingFromStatus(m.snap.status); ok {
+					ApplyBedsidePricingToSessionSeries(&s, price, cur)
+				}
+			}
 			m.sessionViewSeries = &s
 			m.sessionViewNeedsFetch = false
 		}
@@ -8974,10 +9290,17 @@ func cmdTUI(a *Args) error {
 		if isRemote {
 			timeout = remoteBedsideFetchTimeout
 		}
+		bedsidePrice, bedsideCur, hasBedsidePrice := 0.0, "", false
+		if !isRemote {
+			bedsidePrice, bedsideCur, hasBedsidePrice = bedsidePricingFromStatus(m.snap.status)
+		}
 		go func() {
 			ctx, cancel := context.WithTimeout(tuiCtx, timeout)
 			s := BuildSessionTimeSeriesWithPeers(ctx, tr, sess, w, hostCores, hostMem, peers)
 			cancel()
+			if !isRemote && hasBedsidePrice {
+				ApplyBedsidePricingToSessionSeries(&s, bedsidePrice, bedsideCur)
+			}
 			tuiSendOrCancel(tuiCtx, sessionSeriesCh, sessionSeriesMsg{sessionID: sess.Session, host: sess.Host, series: s})
 		}()
 	}

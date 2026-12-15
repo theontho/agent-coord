@@ -310,8 +310,8 @@ func TestFleetAllTabsVisualIndicatorAndHostColumns(t *testing.T) {
 				// 1. Global Header Fleet vs Local badge.
 				if fleetOn {
 					if w >= 96 {
-						if !strings.Contains(header, "[FLEET · 3h]") {
-							t.Fatalf("%s: wide fleet header missing [FLEET · 3h]: %q", tag, header)
+						if !strings.Contains(header, "[FLEET · 3 hosts]") {
+							t.Fatalf("%s: wide fleet header missing [FLEET · 3 hosts]: %q", tag, header)
 						}
 						if strings.Contains(header, "@mac-work") {
 							t.Fatalf("%s: wide fleet header should replace @host with fleet badge: %q", tag, header)

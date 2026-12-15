@@ -85,17 +85,18 @@ type UsageState struct {
 
 // UsageRow is one grouped summary row returned by UsageTracker.Query.
 type UsageRow struct {
-	Key        string   `json:"key"`
-	Input      int64    `json:"input"`
-	Output     int64    `json:"output"`
-	CacheRead  int64    `json:"cache_read"`
-	CacheWrite int64    `json:"cache_write"`
-	Reasoning  int64    `json:"reasoning,omitempty"`
-	Total      int64    `json:"total"`
-	Turns      int64    `json:"turns"`
-	Cost       *float64 `json:"cost,omitempty"`
-	Unpriced   bool     `json:"unpriced,omitempty"`
-	Hosts      []string `json:"hosts,omitempty"`
+	Key          string   `json:"key"`
+	Input        int64    `json:"input"`
+	Output       int64    `json:"output"`
+	CacheRead    int64    `json:"cache_read"`
+	CacheWrite   int64    `json:"cache_write"`
+	Reasoning    int64    `json:"reasoning,omitempty"`
+	Total        int64    `json:"total"`
+	Turns        int64    `json:"turns"`
+	Cost         *float64 `json:"cost,omitempty"`
+	TokenCostUSD *float64 `json:"token_cost_usd,omitempty"`
+	Unpriced     bool     `json:"unpriced,omitempty"`
+	Hosts        []string `json:"hosts,omitempty"`
 }
 
 // LiveAgentSession describes a recently active coding-agent session.
@@ -1598,17 +1599,23 @@ func (u *UsageTracker) Query(sinceSec float64, by, filterAgent string, includeLi
 	}
 
 	toRow := func(key string, a *acc) UsageRow {
+		var tokCost *float64
+		if a.usage.Cost != nil {
+			c := *a.usage.Cost
+			tokCost = &c
+		}
 		return UsageRow{
-			Key:        key,
-			Input:      a.usage.Input,
-			Output:     a.usage.Output,
-			CacheRead:  a.usage.CacheRead,
-			CacheWrite: a.usage.CacheWrite,
-			Reasoning:  a.usage.Reasoning,
-			Total:      a.usage.Total(),
-			Turns:      a.usage.Turns,
-			Cost:       a.usage.Cost,
-			Unpriced:   a.unpriced,
+			Key:          key,
+			Input:        a.usage.Input,
+			Output:       a.usage.Output,
+			CacheRead:    a.usage.CacheRead,
+			CacheWrite:   a.usage.CacheWrite,
+			Reasoning:    a.usage.Reasoning,
+			Total:        a.usage.Total(),
+			Turns:        a.usage.Turns,
+			Cost:         a.usage.Cost,
+			TokenCostUSD: tokCost,
+			Unpriced:     a.unpriced,
 		}
 	}
 	rows := make([]UsageRow, 0, len(groups))
@@ -1867,8 +1874,20 @@ func printLinkedSessions(sessions []LinkedSession) {
 		out("no linked agent sessions in that window")
 		return
 	}
-	out("%-8s %-18s %-20s %5s %9s %9s %5s %8s  %s",
-		"AGENT", "REPO", "MODEL", "SUBS", "TOTAL", "EST_COST", "JOBS", "CORE_H", "PRS / SESSION")
+	hasPower := false
+	for _, s := range sessions {
+		if s.CoordPowerCost > 0 || s.CoordEnergyWh > 0 {
+			hasPower = true
+			break
+		}
+	}
+	if hasPower {
+		out("%-8s %-18s %-20s %5s %9s %9s %9s %5s %8s  %s",
+			"AGENT", "REPO", "MODEL", "SUBS", "TOTAL", "TOK_COST", "PWR_COST", "JOBS", "CORE_H", "PRS / SESSION")
+	} else {
+		out("%-8s %-18s %-20s %5s %9s %9s %5s %8s  %s",
+			"AGENT", "REPO", "MODEL", "SUBS", "TOTAL", "TOK_COST", "JOBS", "CORE_H", "PRS / SESSION")
+	}
 	limit := min(len(sessions), 40)
 	for _, s := range sessions[:limit] {
 		extra := s.Session
@@ -1887,10 +1906,23 @@ func printLinkedSessions(sessions []LinkedSession) {
 				jobsStr += fmt.Sprintf("(%do)", s.CoordOOMs)
 			}
 		}
-		out("%-8s %-18s %-20s %5d %9s %9s %5s %8s  %s",
-			s.Kind, truncateRunes(s.Repo, 18), truncateRunes(s.Model, 20),
-			s.SubagentCount, humanTokens(s.TotalUsage.Total()), humanCost(s.TotalUsage.Cost, false),
-			jobsStr, coreStr, extra)
+		if hasPower {
+			pwrStr := "-"
+			if s.CoordPowerCost > 0 {
+				pwrStr = formatEnergyCost(s.CoordPowerCost, s.CoordCurrency)
+			} else if s.CoordEnergyWh > 0 {
+				pwrStr = formatEnergyWhShort(s.CoordEnergyWh)
+			}
+			out("%-8s %-18s %-20s %5d %9s %9s %9s %5s %8s  %s",
+				s.Kind, truncateRunes(s.Repo, 18), truncateRunes(s.Model, 20),
+				s.SubagentCount, humanTokens(s.TotalUsage.Total()), humanCost(s.TotalUsage.Cost, false),
+				pwrStr, jobsStr, coreStr, extra)
+		} else {
+			out("%-8s %-18s %-20s %5d %9s %9s %5s %8s  %s",
+				s.Kind, truncateRunes(s.Repo, 18), truncateRunes(s.Model, 20),
+				s.SubagentCount, humanTokens(s.TotalUsage.Total()), humanCost(s.TotalUsage.Cost, false),
+				jobsStr, coreStr, extra)
+		}
 	}
 	if len(sessions) > limit {
 		out("... showing top %d of %d sessions (use --json for all)", limit, len(sessions))
@@ -1903,7 +1935,7 @@ func printLinkedPRs(prs []LinkedPR) {
 		return
 	}
 	out("%-24s %-10s %4s %4s %9s %9s %5s %7s %5s  %s",
-		"PR", "STAGE", "SES", "SUB", "TOKENS", "EST_COST", "JOBS", "CORE_H", "CERTS", "TITLE")
+		"PR", "STAGE", "SES", "SUB", "TOKENS", "TOK_COST", "JOBS", "CORE_H", "CERTS", "TITLE")
 	for _, p := range prs {
 		stage := p.Stage
 		if stage == "" {
@@ -1920,7 +1952,7 @@ func printLinkedPRs(prs []LinkedPR) {
 func printBedsideCompare(ds *BedsideDataset, rows []BedsideCompareRow) {
 	out("bedside dataset: %s (files: %s, %d buckets, %d approx)",
 		ds.Dir, strings.Join(ds.FilesRead, ","), ds.BucketCount, ds.ApproxBuckets)
-	out("%-12s %11s %11s %8s %10s %10s", "AGENT", "AGENT_COORD", "BEDSIDE", "DELTA%", "AC_COST", "BS_COST")
+	out("%-12s %11s %11s %8s %10s %10s", "AGENT", "AGENT_COORD", "BEDSIDE", "DELTA%", "AC_TOK$", "BS_TOK$")
 	for _, r := range rows {
 		delta := "-"
 		if r.DeltaPct != nil {
@@ -1942,7 +1974,7 @@ func printUsageReport(rep *UsageReport, asJSON, liveOnly bool) {
 			out("no recent agent sessions (last 1h)")
 			return
 		}
-		out("%-10s %-8s %-20s %-24s %9s %9s %8s", "AGENT", "STATE", "REPO", "MODEL", "TOTAL", "OUTPUT", "COST")
+		out("%-10s %-8s %-20s %-24s %9s %9s %8s", "AGENT", "STATE", "REPO", "MODEL", "TOTAL", "OUTPUT", "TOK_COST")
 		for _, s := range rep.Live {
 			out("%-10s %-8s %-20s %-24s %9s %9s %8s",
 				s.Kind, s.State, truncateRunes(s.Repo, 20), truncateRunes(s.Model, 24),
@@ -1955,7 +1987,7 @@ func printUsageReport(rep *UsageReport, asJSON, liveOnly bool) {
 		return
 	}
 	out("%-28s %8s %8s %9s %9s %9s %7s %9s",
-		strings.ToUpper(rep.By), "INPUT", "OUTPUT", "CACHE_R", "CACHE_W", "TOTAL", "TURNS", "EST_COST")
+		strings.ToUpper(rep.By), "INPUT", "OUTPUT", "CACHE_R", "CACHE_W", "TOTAL", "TURNS", "TOK_COST")
 	for _, r := range rep.Rows {
 		out("%-28s %8s %8s %9s %9s %9s %7d %9s",
 			truncateRunes(r.Key, 28),

@@ -42,6 +42,7 @@ type TuiJobSummary struct {
 	EnergyTotalWh float64 `json:"energy_total_wh,omitempty"`
 	WattsAvg      float64 `json:"watts_avg,omitempty"`
 	CostUSD       float64 `json:"cost_usd,omitempty"`
+	PowerCostUSD  float64 `json:"power_cost_usd,omitempty"`
 	Currency      string  `json:"currency,omitempty"`
 	GPUSMAvg      float64 `json:"gpu_sm_avg,omitempty"`
 	VRAMPeakBytes int64   `json:"vram_peak_bytes,omitempty"`
@@ -335,6 +336,9 @@ func jobViewSummaryFromRecord(r map[string]any, b *BedsideJobRecord) TuiJobSumma
 	if s.CostUSD > 0 && s.Currency == "" {
 		s.Currency = "$"
 	}
+	if s.CostUSD > 0 {
+		s.PowerCostUSD = s.CostUSD
+	}
 	if s.CoresMax > 0 && s.CoresP95 > s.CoresMax {
 		s.CoresP95 = s.CoresMax
 	}
@@ -495,10 +499,14 @@ func JobSummaryFromActiveLease(lease map[string]any, now int64) TuiJobSummary {
 		EnergyTotalWh: numOr(lease, "energy_wh", 0),
 		WattsAvg:      jobViewFirstPositive(numOr(lease, "watts_avg", 0), numOr(lease, "watts", 0)),
 		CostUSD:       numOr(lease, "cost_usd", 0),
+		PowerCostUSD:  jobViewFirstPositive(numOr(lease, "power_cost_usd", 0), numOr(lease, "cost_usd", 0)),
 		Currency:      str(lease["currency"]),
 		GPUSMAvg:      gpuAvg,
 		VRAMPeakBytes: vramBytes,
 		HasGPU:        gpuAvg > 0 || gpuPeak > 0 || vramBytes > 0,
+	}
+	if s.CostUSD <= 0 && s.PowerCostUSD > 0 {
+		s.CostUSD = s.PowerCostUSD
 	}
 	if s.CostUSD > 0 && s.Currency == "" {
 		s.Currency = "$"
@@ -967,6 +975,7 @@ type jobDataKey struct {
 	memPeak       int64
 	energyTotalWh float64
 	costUSD       float64
+	powerCostUSD  float64
 	currency      string
 	hasPSI        bool
 	hasGPU        bool
@@ -992,6 +1001,7 @@ func makeJobDataKey(job TuiJobSummary) jobDataKey {
 		memPeak:       job.MemPeakBytes,
 		energyTotalWh: job.EnergyTotalWh,
 		costUSD:       job.CostUSD,
+		powerCostUSD:  job.PowerCostUSD,
 		currency:      job.Currency,
 		hasPSI:        job.HasPSI,
 		hasGPU:        job.HasGPU,
@@ -2055,7 +2065,7 @@ func jobViewAssocHeader(innerW int, pal tuiPalette) string {
 	rem := max(20, innerW-30-actW)
 	nodeW := min(32, max(16, rem*45/100))
 	modelW := max(8, rem-nodeW-1)
-	hdr := fmt.Sprintf(" %-*s %-*s %-9s %8s %8s", nodeW, "SESSION / SUBAGENT", modelW, "REPO / MODEL", "MATCH", "TOKENS", "COST")
+	hdr := fmt.Sprintf(" %-*s %-*s %-9s %8s %8s", nodeW, "SESSION / SUBAGENT", modelW, "REPO / MODEL", "MATCH", "TOKENS", "TOK_COST")
 	if showAction {
 		hdr += "  ACTION"
 	}
@@ -2451,7 +2461,8 @@ func jobViewRenderFallbackPanel(job TuiJobSummary, errMsg string, displayHost st
 	}
 
 	// Energy / power summary if measured.
-	if job.EnergyTotalWh > 0 || job.WattsAvg > 0 {
+	pwrCost := jobViewPowerCost(job)
+	if job.EnergyTotalWh > 0 || job.WattsAvg > 0 || pwrCost > 0 {
 		amber := jobViewAmberColor(pal)
 		var eParts []string
 		if job.WattsAvg > 0 {
@@ -2460,8 +2471,8 @@ func jobViewRenderFallbackPanel(job TuiJobSummary, errMsg string, displayHost st
 		if job.EnergyTotalWh > 0 {
 			eParts = append(eParts, fmt.Sprintf("total %.2fWh", job.EnergyTotalWh))
 		}
-		if job.CostUSD > 0 {
-			eParts = append(eParts, "cost "+formatEnergyCost(job.CostUSD, job.Currency))
+		if pwrCost > 0 {
+			eParts = append(eParts, "power cost "+formatEnergyCost(pwrCost, job.Currency))
 		}
 		rows = append(rows, fmt.Sprintf(" %sPWR%s  %s%s%s", pal.bold, pal.reset, amber, strings.Join(eParts, " · "), pal.reset))
 	}
@@ -2594,10 +2605,11 @@ func jobViewRenderFooter(job TuiJobSummary, width, maxLines int, pal tuiPalette)
 		memParts = append(memParts, "written "+jobViewFmtBytes(job.IOWriteBytes))
 	}
 
-	// Line 3 (warm amber #f6c453): energy cpu 3.32Wh · gpu 0.00Wh · total 3.32Wh · cost $0.0018
+	// Line 3 (warm amber #f6c453): energy cpu 3.32Wh · gpu 0.00Wh · total 3.32Wh · power cost $0.0018
 	var energyParts []string
 	energyStyle := pal.dim
-	if job.EnergyTotalWh > 0 || job.EnergyCPUWh > 0 || job.EnergyGPUWh > 0 || job.CostUSD > 0 {
+	pwrCost := jobViewPowerCost(job)
+	if job.EnergyTotalWh > 0 || job.EnergyCPUWh > 0 || job.EnergyGPUWh > 0 || pwrCost > 0 {
 		eCPU := job.EnergyCPUWh
 		if eCPU == 0 && job.EnergyGPUWh == 0 && job.EnergyTotalWh > 0 {
 			eCPU = job.EnergyTotalWh
@@ -2607,8 +2619,8 @@ func jobViewRenderFooter(job TuiJobSummary, width, maxLines int, pal tuiPalette)
 			fmt.Sprintf("gpu %.2fWh", job.EnergyGPUWh),
 			fmt.Sprintf("total %.2fWh", job.EnergyTotalWh),
 		)
-		if job.CostUSD > 0 {
-			energyParts = append(energyParts, "cost "+formatEnergyCost(job.CostUSD, job.Currency))
+		if pwrCost > 0 {
+			energyParts = append(energyParts, "power cost "+formatEnergyCost(pwrCost, job.Currency))
 		}
 		energyStyle = jobViewAmberColor(pal)
 	} else if job.WattsAvg > 0 {
@@ -2962,6 +2974,16 @@ func jobViewFmtAxisNum(v float64) string {
 		return fmt.Sprintf("%d", int64(v))
 	}
 	return fmt.Sprintf("%.1f", v)
+}
+
+func jobViewPowerCost(job TuiJobSummary) float64 {
+	if job.PowerCostUSD > 0 {
+		return job.PowerCostUSD
+	}
+	if job.CostUSD > 0 {
+		return job.CostUSD
+	}
+	return 0
 }
 
 func jobViewFirstPositive(a, b float64) float64 {

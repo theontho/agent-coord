@@ -292,14 +292,14 @@ func TestTuiLayout_P0_2_And_P2_4_UnifiedScrollAndMultiRegionMouse(t *testing.T) 
 	assertEq(t, m.showHelp, false)
 }
 
-// P1-1: 2:Usage EST_COST never clips at 76..100 cols (especially 90x26).
+// P1-1: 2:Usage TOK_COST never clips at 76..100 cols (especially 90x26).
 func TestTuiLayout_P1_1_UsageEstCostNoClip(t *testing.T) {
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC).Unix()
 	m := richLayoutTestModel(now)
 	m.tab = tuiTabUsage
 	for _, w := range []int{76, 84, 90, 96, 100, 132, 160} {
 		frame := stripANSI(m.renderFrame(w, 26, false))
-		for _, want := range []string{"EST_COST", "$3212.84", "$3577.61"} {
+		for _, want := range []string{"TOK_COST", "$3212.84", "$3577.61"} {
 			if !strings.Contains(frame, want) {
 				t.Fatalf("Usage width=%d clipped %q:\n%s", w, want, frame)
 			}
@@ -409,7 +409,7 @@ func TestTuiLayout_P1_5_SafeNumericHeaderAndWrappedDrawers(t *testing.T) {
 	ser := sampleSeriesForViewTest()
 	jLines := RenderFullScreenJobView(job, ser, "lin-omarchy", 44, 24, makeTuiPalette(false))
 	jPlain := stripANSI(strings.Join(jLines, "\n"))
-	for _, want := range []string{"sys 186.4s", "io 0B/0B", "cost $0.0018", "io 3.8s"} {
+	for _, want := range []string{"sys 186.4s", "io 0B/0B", "power cost $0.0018", "io 3.8s"} {
 		if !strings.Contains(jPlain, want) {
 			t.Fatalf("JobView 44x24 clipped footer metric %q:\n%s", want, jPlain)
 		}

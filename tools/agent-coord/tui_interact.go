@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // ---------------------------------------------------------------- mouse layout & hit-testing
@@ -520,7 +521,7 @@ var (
 	reEmail     = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
 	reHomePath  = regexp.MustCompile(`(/(?:Users|home)/[^\s,;:'"()]+|[A-Za-z]:\\Users\\[^\s,;:'"()]+)`)
 	rePrivHost  = regexp.MustCompile(`[A-Za-z0-9][A-Za-z0-9._\-]*\.(?:ts\.net|localdomain|local|lan|internal|corp|home\.arpa)\b`)
-	reDollarAmt = regexp.MustCompile(`\$\s?[0-9][0-9,]*(?:\.[0-9]+)?[kKmMbB]?`)
+	reDollarAmt = regexp.MustCompile(`[$€£¥]\s?[0-9][0-9,]*(?:\.[0-9]+)?[kKmMbB]?`)
 	reAICAmt    = regexp.MustCompile(`\b[0-9][0-9,]*(?:\.[0-9]+)?\s+AIC\b`)
 )
 
@@ -1158,13 +1159,16 @@ func redactProviderAnalytics(pa ProviderAnalyticsSummary, r *tuiPrivacyRedactor)
 	return pa
 }
 
-// tuiMaskMoneyCompact masks dollar amounts ($123.45 -> $***) and AI credits
-// (848,520 AIC -> *** AIC) without table-column space padding, for use on
-// free-form detail lines before line wrapping so wrapped amounts never split
-// a number from its unit.
+// tuiMaskMoneyCompact masks currency amounts ($123.45 -> $***, $0.0018 -> $***,
+// €0.0018 -> €***) and AI credits (848,520 AIC -> *** AIC) without table-column
+// space padding, for use on free-form detail lines before line wrapping so
+// wrapped amounts never split a number from its unit.
 func tuiMaskMoneyCompact(line string) string {
-	if strings.IndexByte(line, '$') >= 0 {
-		line = reDollarAmt.ReplaceAllString(line, "$***")
+	if strings.ContainsAny(line, "$€£¥") {
+		line = reDollarAmt.ReplaceAllStringFunc(line, func(m string) string {
+			sym, _ := utf8.DecodeRuneInString(m)
+			return string(sym) + "***"
+		})
 	}
 	if strings.Contains(line, "AIC") {
 		line = reAICAmt.ReplaceAllString(line, "*** AIC")
@@ -1172,22 +1176,27 @@ func tuiMaskMoneyCompact(line string) string {
 	return line
 }
 
-// tuiMaskMoneyLine masks dollar amounts ($123.45 -> $***) and AI credits
-// (848,520 AIC -> *** AIC) in rendered text at privacy level 2 while preserving
-// exact visible width so box borders and table columns never shift.
+// tuiMaskMoneyLine masks currency amounts ($123.45 -> $***, $0.0018 ->    $***,
+// €0.0018 ->    €***) and AI credits (848,520 AIC -> *** AIC) in rendered text
+// at privacy level 2 while preserving exact visible width so box borders and
+// table columns never shift.
 func tuiMaskMoneyLine(line string) string {
-	if strings.IndexByte(line, '$') >= 0 {
+	if strings.ContainsAny(line, "$€£¥") {
 		line = reDollarAmt.ReplaceAllStringFunc(line, func(m string) string {
-			n := len(m)
+			sym, _ := utf8.DecodeRuneInString(m)
+			symStr := string(sym)
+			n := utf8.RuneCountInString(m)
 			switch {
-			case n <= 2:
-				return "$*"[:n]
+			case n <= 1:
+				return symStr
+			case n == 2:
+				return symStr + "*"
 			case n == 3:
-				return "$**"
+				return symStr + "**"
 			case n == 4:
-				return "$***"
+				return symStr + "***"
 			default:
-				return strings.Repeat(" ", n-4) + "$***"
+				return strings.Repeat(" ", n-4) + symStr + "***"
 			}
 		})
 	}

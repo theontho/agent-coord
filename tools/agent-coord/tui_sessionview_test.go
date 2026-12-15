@@ -402,7 +402,7 @@ func TestRenderFullScreenSessionView_AllViewportsExactWidthAndScrub(t *testing.T
 	lines := RenderFullScreenSessionView(sess, &ser, "dev-box", 160, 48, &st, makeTuiPalette(true), &lay)
 	plain := stripANSI(strings.Join(lines, "\n"))
 	for _, want := range []string{
-		"spend rate ($/h)",
+		"token spend ($/h)",
 		"host cpu cores (bedside)",
 		"host memory (bedside)",
 		"host power W (bedside)",
