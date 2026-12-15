@@ -289,23 +289,33 @@ func brailleLevel(v, top float64, height int) int {
 	return lv
 }
 
-// RenderBrailleGraph renders a full-width 2x4 Unicode Braille area graph with
-// vertical height-based truecolor gradient shading (bottom = grad.Start,
-// peak = grad.End). It always returns exactly height lines (nil when height <= 0),
-// each with visible width equal to width.
-func RenderBrailleGraph(samples []float64, top float64, width, height int, grad tuiGrad, useColor bool) []string {
-	return RenderBrailleGraphWithCursor(samples, top, width, height, grad, useColor, -1)
+// tuiBrailleGrid caches the pre-resampled, pre-rasterized Unicode Braille rows
+// and per-row ANSI colors so moving a vertical crosshair cursor is O(height)
+// string slicing with zero resampling, level calculation, or gradient math.
+type tuiBrailleGrid struct {
+	width     int
+	height    int
+	useColor  bool
+	utf8Rows  []string // height rows of plain UTF-8 Braille/space characters
+	byteOff   [][]int  // [row][col] byte offset into utf8Rows[row] (len width+1)
+	rowClrs   []string // precomputed per-row truecolor FG SGR string
+	baseLines []string // precomputed cursorless lines (returned directly when cursorCol < 0)
 }
 
-// RenderBrailleGraphWithCursor renders RenderBrailleGraph and, when cursorCol
-// is in [0, width), draws a highlighted vertical crosshair at that column.
-func RenderBrailleGraphWithCursor(samples []float64, top float64, width, height int, grad tuiGrad, useColor bool, cursorCol int) []string {
+// buildBrailleGrid resamples samples once and precomputes the Braille character
+// grid, UTF-8 column byte offsets, per-row gradient colors, and idle lines.
+func buildBrailleGrid(samples []float64, top float64, width, height int, grad tuiGrad, useColor bool) *tuiBrailleGrid {
 	if height <= 0 {
 		return nil
 	}
-	lines := make([]string, height)
+	g := &tuiBrailleGrid{
+		width:     width,
+		height:    height,
+		useColor:  useColor,
+		baseLines: make([]string, height),
+	}
 	if width <= 0 {
-		return lines
+		return g
 	}
 
 	series := ResampleSeries(samples, width*2)
@@ -328,13 +338,22 @@ func RenderBrailleGraphWithCursor(samples []float64, top float64, width, height 
 		levels[i] = brailleLevel(v, top, height)
 	}
 
+	g.utf8Rows = make([]string, height)
+	g.byteOff = make([][]int, height)
+	if useColor {
+		g.rowClrs = make([]string, height)
+	}
 	denom := float64(max(1, height-1))
-	rowBuf := make([]rune, width)
-	hasCursor := cursorCol >= 0 && cursorCol < width
+	var rowBytes []byte
 
 	for row := 0; row < height; row++ {
 		base := (height - 1 - row) * 4
 		hasInk := false
+		rowBytes = rowBytes[:0]
+		if cap(rowBytes) < width*3 {
+			rowBytes = make([]byte, 0, width*3)
+		}
+		offs := make([]int, width+1)
 		for cx := 0; cx < width; cx++ {
 			fl := levels[2*cx] - base
 			if fl < 0 {
@@ -352,37 +371,91 @@ func RenderBrailleGraphWithCursor(samples []float64, top float64, width, height 
 			if ch != ' ' {
 				hasInk = true
 			}
-			rowBuf[cx] = ch
+			offs[cx] = len(rowBytes)
+			rowBytes = utf8.AppendRune(rowBytes, ch)
 		}
-		if hasCursor {
-			mid := rowBuf[cursorCol]
-			if mid == ' ' {
-				mid = '┆'
-			}
-			leftPart := string(rowBuf[:cursorCol])
-			rightPart := string(rowBuf[cursorCol+1:])
-			if !useColor {
-				lines[row] = leftPart + string(mid) + rightPart
-				continue
-			}
+		offs[width] = len(rowBytes)
+		rowStr := string(rowBytes)
+		g.utf8Rows[row] = rowStr
+		g.byteOff[row] = offs
+		if useColor {
 			frac := float64(height-1-row) / denom
-			rowClr := grad.At(frac).FG()
-			curClr := tuiSGRAmberBold
-			if rowBuf[cursorCol] == ' ' {
-				curClr = tuiSGRAmber
+			clr := grad.At(frac).FG()
+			g.rowClrs[row] = clr
+			if hasInk {
+				g.baseLines[row] = clr + rowStr + "\x1b[0m"
+			} else {
+				g.baseLines[row] = rowStr
 			}
-			lines[row] = rowClr + leftPart + curClr + string(mid) + rowClr + rightPart + "\x1b[0m"
+		} else {
+			g.baseLines[row] = rowStr
+		}
+	}
+	return g
+}
+
+// RenderWithCursor returns height rendered lines with an optional highlighted
+// vertical crosshair at cursorCol in [0, width). When cursorCol is out of range,
+// it returns the precomputed baseLines slice directly with zero allocations.
+func (g *tuiBrailleGrid) RenderWithCursor(cursorCol int) []string {
+	if g == nil || g.height <= 0 {
+		return nil
+	}
+	if g.width <= 0 || cursorCol < 0 || cursorCol >= g.width {
+		return g.baseLines
+	}
+	lines := make([]string, g.height)
+	for row := 0; row < g.height; row++ {
+		raw := g.utf8Rows[row]
+		offs := g.byteOff[row]
+		bStart := offs[cursorCol]
+		bEnd := offs[cursorCol+1]
+		cell := raw[bStart:bEnd]
+		isSpace := cell == " "
+		mid := cell
+		if isSpace {
+			mid = "┆"
+		}
+		var b strings.Builder
+		if !g.useColor {
+			b.Grow(len(raw) + 4)
+			b.WriteString(raw[:bStart])
+			b.WriteString(mid)
+			b.WriteString(raw[bEnd:])
+			lines[row] = b.String()
 			continue
 		}
-		rowStr := string(rowBuf)
-		if !useColor || !hasInk {
-			lines[row] = rowStr
-			continue
+		rowClr := g.rowClrs[row]
+		curClr := tuiSGRAmberBold
+		if isSpace {
+			curClr = tuiSGRAmber
 		}
-		frac := float64(height-1-row) / denom
-		lines[row] = grad.At(frac).FG() + rowStr + "\x1b[0m"
+		b.Grow(len(raw) + len(rowClr)*2 + len(curClr) + 12)
+		b.WriteString(rowClr)
+		b.WriteString(raw[:bStart])
+		b.WriteString(curClr)
+		b.WriteString(mid)
+		b.WriteString(rowClr)
+		b.WriteString(raw[bEnd:])
+		b.WriteString("\x1b[0m")
+		lines[row] = b.String()
 	}
 	return lines
+}
+
+// RenderBrailleGraph renders a full-width 2x4 Unicode Braille area graph with
+// vertical height-based truecolor gradient shading (bottom = grad.Start,
+// peak = grad.End). It always returns exactly height lines (nil when height <= 0),
+// each with visible width equal to width.
+func RenderBrailleGraph(samples []float64, top float64, width, height int, grad tuiGrad, useColor bool) []string {
+	return RenderBrailleGraphWithCursor(samples, top, width, height, grad, useColor, -1)
+}
+
+// RenderBrailleGraphWithCursor renders RenderBrailleGraph and, when cursorCol
+// is in [0, width), draws a highlighted vertical crosshair at that column.
+func RenderBrailleGraphWithCursor(samples []float64, top float64, width, height int, grad tuiGrad, useColor bool, cursorCol int) []string {
+	g := buildBrailleGrid(samples, top, width, height, grad, useColor)
+	return g.RenderWithCursor(cursorCol)
 }
 
 // tuiSectionRule renders a bedside-style horizontal section rule:

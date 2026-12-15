@@ -749,6 +749,7 @@ type TuiJobViewState struct {
 	LinkedLoading bool // true while linked sessions are still loading
 	LinkedErr     string
 	redactor      *tuiPrivacyRedactor
+	cache         *tuiJobViewCache
 }
 
 // DefaultJobViewState returns a fresh interactive state for opening a job view.
@@ -947,6 +948,689 @@ func redactJobSeries(series *TuiJobSeries, r *tuiPrivacyRedactor) *TuiJobSeries 
 	return &cp
 }
 
+type jobDataKey struct {
+	id            string
+	host          string
+	label         string
+	unit          string
+	agent         string
+	repo          string
+	state         string
+	active        bool
+	startTS       int64
+	endTS         int64
+	wallSec       float64
+	resCores      float64
+	resMem        int64
+	coresAvg      float64
+	coresMax      float64
+	memPeak       int64
+	energyTotalWh float64
+	costUSD       float64
+	currency      string
+	hasPSI        bool
+	hasGPU        bool
+}
+
+func makeJobDataKey(job TuiJobSummary) jobDataKey {
+	return jobDataKey{
+		id:            job.ID,
+		host:          job.Host,
+		label:         job.Label,
+		unit:          job.Unit,
+		agent:         job.Agent,
+		repo:          job.Repo,
+		state:         job.State,
+		active:        job.Active,
+		startTS:       job.StartTS,
+		endTS:         job.EndTS,
+		wallSec:       job.WallSec,
+		resCores:      job.ResCores,
+		resMem:        job.ResMemBytes,
+		coresAvg:      job.CoresAvg,
+		coresMax:      job.CoresMax,
+		memPeak:       job.MemPeakBytes,
+		energyTotalWh: job.EnergyTotalWh,
+		costUSD:       job.CostUSD,
+		currency:      job.Currency,
+		hasPSI:        job.HasPSI,
+		hasGPU:        job.HasGPU,
+	}
+}
+
+type jobSeriesKey struct {
+	ptr     *TuiJobSeries
+	loaded  bool
+	errStr  string
+	startTS int64
+	endTS   int64
+	cpuLen  int
+	memLen  int
+	pwrLen  int
+	gpuLen  int
+	cpuMax  float64
+	memMax  float64
+	pwrMax  float64
+	gpuMax  float64
+	cpuPct  bool
+}
+
+func makeJobSeriesKey(series *TuiJobSeries) jobSeriesKey {
+	if series == nil {
+		return jobSeriesKey{}
+	}
+	return jobSeriesKey{
+		ptr:     series,
+		loaded:  series.Loaded,
+		errStr:  series.Err,
+		startTS: series.StartTS,
+		endTS:   series.EndTS,
+		cpuLen:  len(series.CPUCores),
+		memLen:  len(series.MemBytes),
+		pwrLen:  len(series.PowerW),
+		gpuLen:  len(series.GPUPct),
+		cpuMax:  series.CPUMax,
+		memMax:  series.MemMaxBytes,
+		pwrMax:  series.PowerMaxW,
+		gpuMax:  series.GPUMaxPct,
+		cpuPct:  series.CPUIsPct,
+	}
+}
+
+type jobAssocLookupKey struct {
+	jobID       string
+	jobHost     string
+	jobRepo     string
+	jobAgent    string
+	startTS     int64
+	endTS       int64
+	snapGen     uint64
+	sessCount   int
+	firstSessID string
+	lastSessID  string
+}
+
+type jobLinkedSliceKey struct {
+	count      int
+	firstSess  string
+	lastSess   string
+	firstMatch string
+	lastMatch  string
+	totalSubs  int
+}
+
+func makeJobLinkedSliceKey(linked []TuiJobLinkedSession) jobLinkedSliceKey {
+	k := jobLinkedSliceKey{count: len(linked)}
+	if len(linked) > 0 {
+		k.firstSess = linked[0].Session.Session
+		k.firstMatch = linked[0].MatchKind
+		k.lastSess = linked[len(linked)-1].Session.Session
+		k.lastMatch = linked[len(linked)-1].MatchKind
+		for _, ls := range linked {
+			k.totalSubs += len(ls.Subagents)
+		}
+	}
+	return k
+}
+
+type jobRedactedCacheKey struct {
+	job       jobDataKey
+	series    jobSeriesKey
+	linked    jobLinkedSliceKey
+	host      string
+	linkedErr string
+	privacy   int
+	redactor  *tuiPrivacyRedactor
+}
+
+type jobMidCacheKey struct {
+	redactedVer     uint64
+	width           int
+	midH            int
+	palColor        bool
+	privacy         int
+	showReadoutSlot bool
+	displayHost     string
+	isRemote        bool
+}
+
+type jobHeaderFooterKey struct {
+	redactedVer   uint64
+	width         int
+	height        int
+	showAssoc     bool
+	linkedLoading bool
+	linkedErr     string
+	palColor      bool
+	privacy       int
+}
+
+type jobAssocPanelKey struct {
+	redactedVer   uint64
+	width         int
+	assocH        int
+	palColor      bool
+	privacy       int
+	linkedLoading bool
+	linkedErr     string
+	cursor        int
+	scroll        int
+}
+
+type jobCachedPanel struct {
+	ruleLine  string
+	grid      *tuiBrailleGrid
+	idleLines []string
+	gH        int
+}
+
+type tuiJobViewCache struct {
+	// Sub-cache A: FindSessionsForJob + BuildJobAssocRows (O(1) on Up/Down & scrub).
+	lookupOK     bool
+	lookupKey    jobAssocLookupKey
+	lookupLinked []TuiJobLinkedSession
+	lookupRows   []TuiJobAssocRow
+
+	// Sub-cache A2: redacted job/series/assocRows.
+	redactedOK  bool
+	redactedKey jobRedactedCacheKey
+	rHost       string
+	rJob        TuiJobSummary
+	rSeries     *TuiJobSeries
+	rAssocRows  []TuiJobAssocRow
+	rLinkedErr  string
+	redactedVer uint64
+
+	// Sub-cache B0: pre-fitted header & footer + budget calculations.
+	hfOK        bool
+	hfKey       jobHeaderFooterKey
+	headerLines []string
+	footerLines []string
+	assocH      int
+	midH        int
+	shortFooter bool
+
+	// Sub-cache B1: precomputed Braille grids for CPU/Mem/Power/GPU panels.
+	midOK          bool
+	midKey         jobMidCacheKey
+	midVer         uint64
+	midStatic      bool
+	midStaticLines []string
+	midPanels      []jobCachedPanel
+	midHintLine    string
+	midGraphTopRel int
+	midGraphBotRel int
+	midShowReadout bool
+
+	// Sub-cache B2: last stamped middle lines (reused in 0 us on Up/Down).
+	lastMidOK     bool
+	lastMidVer    uint64
+	lastMidCol    int
+	lastMidPinned bool
+	lastMidLines  []string
+
+	// Sub-cache C: pre-fitted Associated Sessions panel (reused in 0 us on scrub).
+	assocPanelOK     bool
+	assocPanelKey    jobAssocPanelKey
+	assocPanelLines  []string
+	assocPanelStart  int
+	assocPanelVis    int
+	assocPanelRowMap []int
+	assocPanelFirst  int
+	assocPanelCursor int
+	assocPanelScroll int
+}
+
+func (c *tuiJobViewCache) getAssocForModel(job TuiJobSummary, sessions []LinkedSession, snapGen uint64) ([]TuiJobLinkedSession, []TuiJobAssocRow) {
+	k := jobAssocLookupKey{
+		jobID:     job.ID,
+		jobHost:   job.Host,
+		jobRepo:   job.Repo,
+		jobAgent:  job.Agent,
+		startTS:   job.StartTS,
+		endTS:     job.EndTS,
+		snapGen:   snapGen,
+		sessCount: len(sessions),
+	}
+	if n := len(sessions); n > 0 {
+		k.firstSessID = sessions[0].Session
+		k.lastSessID = sessions[n-1].Session
+	}
+	if c.lookupOK && c.lookupKey == k {
+		return c.lookupLinked, c.lookupRows
+	}
+	linked := FindSessionsForJob(job, sessions)
+	rows := BuildJobAssocRows(linked)
+	c.lookupOK = true
+	c.lookupKey = k
+	c.lookupLinked = linked
+	c.lookupRows = rows
+	return linked, rows
+}
+
+func (c *tuiJobViewCache) getRedacted(job TuiJobSummary, series *TuiJobSeries, linked []TuiJobLinkedSession, prebuiltRows []TuiJobAssocRow, host string, linkedErr string, privacy int, redactor *tuiPrivacyRedactor) (string, TuiJobSummary, *TuiJobSeries, []TuiJobAssocRow, string, uint64) {
+	rk := jobRedactedCacheKey{
+		job:       makeJobDataKey(job),
+		series:    makeJobSeriesKey(series),
+		linked:    makeJobLinkedSliceKey(linked),
+		host:      host,
+		linkedErr: linkedErr,
+		privacy:   privacy,
+		redactor:  redactor,
+	}
+	if c.redactedOK && c.redactedKey == rk {
+		return c.rHost, c.rJob, c.rSeries, c.rAssocRows, c.rLinkedErr, c.redactedVer
+	}
+	assocRows := prebuiltRows
+	if assocRows == nil && len(linked) > 0 {
+		assocRows = BuildJobAssocRows(linked)
+	}
+	outHost := host
+	outJob := job
+	outSeries := series
+	outRows := assocRows
+	outLinkedErr := linkedErr
+	if privacy > 0 {
+		r := redactor
+		if r == nil {
+			r = newTuiPrivacyRedactor(privacy)
+		}
+		if outHost != "" {
+			outHost = r.host(outHost)
+		}
+		outJob = r.redactJob(outJob)
+		outSeries = redactJobSeries(outSeries, r)
+		outRows = redactJobAssocRows(outRows, r)
+		if outLinkedErr != "" {
+			outLinkedErr = r.scrubText(outLinkedErr)
+		}
+	}
+	c.redactedOK = true
+	c.redactedKey = rk
+	c.rHost = outHost
+	c.rJob = outJob
+	c.rSeries = outSeries
+	c.rAssocRows = outRows
+	c.rLinkedErr = outLinkedErr
+	c.redactedVer++
+	return outHost, outJob, outSeries, outRows, outLinkedErr, c.redactedVer
+}
+
+func (c *tuiJobViewCache) getHeaderFooter(job TuiJobSummary, assocCount int, host string, width, height int, showAssoc, linkedLoading bool, linkedErr string, pal tuiPalette, privacy int, redactedVer uint64) (header, footer []string, assocH, midH int, shortFooter bool) {
+	hfk := jobHeaderFooterKey{
+		redactedVer:   redactedVer,
+		width:         width,
+		height:        height,
+		showAssoc:     showAssoc,
+		linkedLoading: linkedLoading,
+		linkedErr:     linkedErr,
+		palColor:      pal.color,
+		privacy:       privacy,
+	}
+	if c.hfOK && c.hfKey == hfk {
+		return c.headerLines, c.footerLines, c.assocH, c.midH, c.shortFooter
+	}
+	rawHeader := jobViewRenderHeader(job, host, width, pal)
+	hdr := make([]string, len(rawHeader))
+	for i, l := range rawHeader {
+		hdr[i] = sessionFitFinalizeLine(l, width, privacy)
+	}
+	if height <= len(hdr) {
+		c.hfOK = true
+		c.hfKey = hfk
+		c.headerLines = hdr
+		c.footerLines = nil
+		c.assocH = 0
+		c.midH = 0
+		c.shortFooter = true
+		return hdr, nil, 0, 0, true
+	}
+	remAfterHeader := height - len(hdr)
+	aH := 0
+	if showAssoc {
+		if assocCount > 0 {
+			maxAssoc := remAfterHeader - 9
+			if remAfterHeader < 14 {
+				maxAssoc = max(0, remAfterHeader-5)
+			}
+			want := assocCount + 2
+			if linkedLoading || linkedErr != "" {
+				want++
+			}
+			if width >= 76 && want >= 4 {
+				want++
+			}
+			capH := max(5, remAfterHeader*32/100)
+			if height < 26 {
+				capH = max(4, remAfterHeader*28/100)
+			}
+			aH = min(want, min(capH, maxAssoc))
+			if aH < 3 {
+				aH = 0
+			}
+		} else if remAfterHeader >= 13 {
+			aH = 1
+		}
+	}
+	availForGraphAndFooter := remAfterHeader - aH
+	maxFooter := availForGraphAndFooter - 6
+	if maxFooter < 3 {
+		maxFooter = max(1, availForGraphAndFooter-2)
+	}
+	rawFooter := jobViewRenderFooter(job, width, maxFooter, pal)
+	ftr := make([]string, len(rawFooter))
+	for i, l := range rawFooter {
+		ftr[i] = sessionFitFinalizeLine(l, width, privacy)
+	}
+	short := availForGraphAndFooter < len(ftr)+1
+	mH := 0
+	if !short {
+		mH = availForGraphAndFooter - len(ftr)
+	}
+	c.hfOK = true
+	c.hfKey = hfk
+	c.headerLines = hdr
+	c.footerLines = ftr
+	c.assocH = aH
+	c.midH = mH
+	c.shortFooter = short
+	return hdr, ftr, aH, mH, short
+}
+
+func (c *tuiJobViewCache) renderMiddle(job TuiJobSummary, series *TuiJobSeries, displayHost string, isRemote bool, width, midH int, cursorCol int, scrubPinned, reserveReadout bool, pal tuiPalette, privacy int, redactedVer uint64) ([]string, int, int) {
+	if midH <= 0 {
+		return nil, -1, -1
+	}
+	showReadoutSlot := (reserveReadout || (cursorCol >= 0 && cursorCol < width)) && midH >= 3
+	mk := jobMidCacheKey{
+		redactedVer:     redactedVer,
+		width:           width,
+		midH:            midH,
+		palColor:        pal.color,
+		privacy:         privacy,
+		showReadoutSlot: showReadoutSlot,
+		displayHost:     displayHost,
+		isRemote:        isRemote,
+	}
+	if !c.midOK || c.midKey != mk {
+		c.rebuildMidCache(job, series, displayHost, isRemote, width, midH, showReadoutSlot, pal, privacy, mk)
+	}
+	if c.midStatic {
+		return c.midStaticLines, -1, -1
+	}
+	if c.lastMidOK && c.lastMidVer == c.midVer && c.lastMidCol == cursorCol && c.lastMidPinned == scrubPinned {
+		return c.lastMidLines, c.midGraphTopRel, c.midGraphBotRel
+	}
+
+	out := make([]string, 0, midH)
+	for _, p := range c.midPanels {
+		out = append(out, p.ruleLine)
+		var graphLines []string
+		if cursorCol >= 0 && cursorCol < width {
+			graphLines = p.grid.RenderWithCursor(cursorCol)
+		} else {
+			graphLines = p.idleLines
+		}
+		out = append(out, graphLines...)
+	}
+	if c.midShowReadout {
+		if cursorCol >= 0 && cursorCol < width {
+			pt := JobInspectAtCol(job, series, cursorCol, width)
+			out = append(out, sessionFitFinalizeLine(jobViewFormatInspectLine(pt, scrubPinned, width < 76, pal), width, privacy))
+		} else {
+			out = append(out, c.midHintLine)
+		}
+	}
+	if len(out) < midH {
+		blank := strings.Repeat(" ", width)
+		for len(out) < midH {
+			out = append(out, blank)
+		}
+	}
+	if len(out) > midH {
+		out = out[:midH]
+	}
+
+	c.lastMidOK = true
+	c.lastMidVer = c.midVer
+	c.lastMidCol = cursorCol
+	c.lastMidPinned = scrubPinned
+	c.lastMidLines = out
+	return out, c.midGraphTopRel, c.midGraphBotRel
+}
+
+func (c *tuiJobViewCache) rebuildMidCache(job TuiJobSummary, series *TuiJobSeries, displayHost string, isRemote bool, width, midH int, showReadoutSlot bool, pal tuiPalette, privacy int, mk jobMidCacheKey) {
+	c.midOK = true
+	c.midKey = mk
+	c.midVer++
+	c.lastMidOK = false
+	c.midPanels = nil
+	c.midStaticLines = nil
+	c.midHintLine = ""
+	c.midGraphTopRel = -1
+	c.midGraphBotRel = -1
+	c.midShowReadout = showReadoutSlot
+
+	if series == nil || !series.Loaded {
+		c.midStatic = true
+		lines := make([]string, midH)
+		msgRow := midH / 2
+		loadingText := "Loading time-series telemetry from bedside..."
+		if isRemote {
+			h := strings.TrimSpace(displayHost)
+			if h == "" {
+				h = "remote host"
+			}
+			loadingText = fmt.Sprintf("Loading remote bedside telemetry from %s...", h)
+		}
+		msg := pal.dim + loadingText + pal.reset
+		pad := max(0, (width-tuiVisibleWidth(msg))/2)
+		blank := strings.Repeat(" ", width)
+		for i := 0; i < midH; i++ {
+			if i == msgRow {
+				lines[i] = sessionFitFinalizeLine(strings.Repeat(" ", pad)+msg, width, privacy)
+			} else {
+				lines[i] = blank
+			}
+		}
+		c.midStaticLines = lines
+		return
+	}
+
+	var specs []jobViewGraphSpec
+	if series.Err == "" {
+		if len(series.CPUCores) > 0 {
+			if series.CPUIsPct {
+				top := jobNiceTopFn(math.Max(series.CPUMax, 1))
+				if series.CPUMax <= 100 && top > 100 {
+					top = 100
+				}
+				specs = append(specs, jobViewGraphSpec{
+					title:   "cpu %",
+					right:   fmt.Sprintf("max %.1f%% · top %s%%", series.CPUMax, jobViewFmtAxisNum(top)),
+					values:  series.CPUCores,
+					top:     top,
+					grad:    jobViewGradCPU,
+					tuiGrad: tuiGradCPU,
+				})
+			} else {
+				rawMax := math.Max(series.CPUMax, job.ResCores)
+				top := jobNiceTopFn(math.Max(rawMax, 0.5))
+				right := fmt.Sprintf("max %.2f · top %s", series.CPUMax, jobViewFmtAxisNum(top))
+				if job.ResCores > 0 {
+					right = fmt.Sprintf("max %.2f · reserved %.1f · top %s", series.CPUMax, job.ResCores, jobViewFmtAxisNum(top))
+				}
+				specs = append(specs, jobViewGraphSpec{
+					title:   "cpu cores",
+					right:   right,
+					values:  series.CPUCores,
+					top:     top,
+					grad:    jobViewGradCPU,
+					tuiGrad: tuiGradCPU,
+				})
+			}
+		}
+		if len(series.MemBytes) > 0 {
+			topBytes := jobViewNiceTopBytes(series.MemMaxBytes)
+			specs = append(specs, jobViewGraphSpec{
+				title:   "memory",
+				right:   fmt.Sprintf("peak %s · top %s", jobViewFmtBytesFloat(series.MemMaxBytes), jobViewFmtBytesFloat(topBytes)),
+				values:  series.MemBytes,
+				top:     topBytes,
+				grad:    jobViewGradMem,
+				tuiGrad: tuiGradMem,
+			})
+		}
+		if len(series.PowerW) > 0 {
+			topW := jobNiceTopFn(math.Max(series.PowerMaxW, 1))
+			right := fmt.Sprintf("max %.1fW · top %s", series.PowerMaxW, jobViewFmtAxisNum(topW))
+			if job.EnergyTotalWh > 0 {
+				right = fmt.Sprintf("max %.1fW · %.2fWh · top %s", series.PowerMaxW, job.EnergyTotalWh, jobViewFmtAxisNum(topW))
+			}
+			specs = append(specs, jobViewGraphSpec{
+				title:   "power W",
+				right:   right,
+				values:  series.PowerW,
+				top:     topW,
+				grad:    jobViewGradPower,
+				tuiGrad: tuiGradPower,
+			})
+		}
+		if len(series.GPUPct) > 0 && (len(series.PowerW) == 0 || midH >= 16) {
+			topG := jobNiceTopFn(math.Max(series.GPUMaxPct, 1))
+			if series.GPUMaxPct <= 100 && topG > 100 {
+				topG = 100
+			}
+			specs = append(specs, jobViewGraphSpec{
+				title:   "gpu %",
+				right:   fmt.Sprintf("max %.1f%% · top %s%%", series.GPUMaxPct, jobViewFmtAxisNum(topG)),
+				values:  series.GPUPct,
+				top:     topG,
+				grad:    jobViewGradGPU,
+				tuiGrad: tuiGradGPU,
+			})
+		}
+	}
+
+	if len(specs) == 0 {
+		c.midStatic = true
+		raw := jobViewRenderFallbackPanel(job, series.Err, displayHost, isRemote, width, midH, pal)
+		fitted := make([]string, len(raw))
+		for i, l := range raw {
+			fitted[i] = sessionFitFinalizeLine(l, width, privacy)
+		}
+		c.midStaticLines = fitted
+		return
+	}
+
+	c.midStatic = false
+	availGraphH := midH
+	if showReadoutSlot {
+		availGraphH--
+	}
+	maxPanels := max(1, availGraphH/2)
+	if len(specs) > maxPanels {
+		specs = specs[:maxPanels]
+	}
+	n := len(specs)
+	graphRowsTotal := availGraphH - n
+	if graphRowsTotal < n {
+		graphRowsTotal = n
+	}
+	baseH := graphRowsTotal / n
+	extra := graphRowsTotal % n
+
+	rowCount := 0
+	for i, sp := range specs {
+		gH := baseH
+		if i < extra {
+			gH++
+		}
+		ruleLine := sessionFitFinalizeLine(jobSectionRuleFn(sp.title, sp.right, width, pal), width, privacy)
+		rowCount++
+		if c.midGraphTopRel < 0 {
+			c.midGraphTopRel = rowCount
+		}
+		grid := buildBrailleGrid(sp.values, sp.top, width, gH, sp.tuiGrad, pal.color)
+		rawIdle := jobBrailleRenderFn(sp.values, sp.top, width, gH, sp.grad, pal)
+		idleFitted := make([]string, gH)
+		blank := strings.Repeat(" ", width)
+		for r := 0; r < gH; r++ {
+			if r < len(rawIdle) {
+				idleFitted[r] = tuiFit(rawIdle[r], width)
+			} else {
+				idleFitted[r] = blank
+			}
+		}
+		c.midPanels = append(c.midPanels, jobCachedPanel{
+			ruleLine:  ruleLine,
+			grid:      grid,
+			idleLines: idleFitted,
+			gH:        gH,
+		})
+		rowCount += gH
+		c.midGraphBotRel = rowCount - 1
+	}
+	if showReadoutSlot {
+		hint := " hover graph or press [/] to scrub cpu · mem · power"
+		if width < 76 {
+			hint = " hover or [/] scrub"
+		}
+		c.midHintLine = sessionFitFinalizeLine(pal.dim+hint+pal.reset, width, privacy)
+	}
+	if c.midGraphBotRel >= midH {
+		c.midGraphBotRel = midH - 1
+	}
+}
+
+func (c *tuiJobViewCache) renderAssocPanel(rows []TuiJobAssocRow, width, assocH int, st *TuiJobViewState, pal tuiPalette, redactedVer uint64) ([]string, int, int, []int, int) {
+	ak := jobAssocPanelKey{
+		redactedVer:   redactedVer,
+		width:         width,
+		assocH:        assocH,
+		palColor:      pal.color,
+		privacy:       st.Privacy,
+		linkedLoading: st.LinkedLoading,
+		linkedErr:     st.LinkedErr,
+		cursor:        st.Cursor,
+		scroll:        st.Scroll,
+	}
+	if c.assocPanelOK && c.assocPanelKey == ak {
+		st.Cursor = c.assocPanelCursor
+		st.Scroll = c.assocPanelScroll
+		return c.assocPanelLines, c.assocPanelStart, c.assocPanelVis, c.assocPanelRowMap, c.assocPanelFirst
+	}
+	var rawLines []string
+	var startIdx, visCount, firstRel int
+	var rowMap []int
+	if assocH == 1 && len(rows) == 0 {
+		switch {
+		case st.LinkedLoading:
+			rawLines = []string{tuiSectionRule("associated sessions", "loading linked sessions...", width, pal.color)}
+		case st.LinkedErr != "":
+			rawLines = []string{tuiSectionRule("associated sessions", "error: "+truncateRunes(st.LinkedErr, max(12, width-32)), width, pal.color)}
+		default:
+			rawLines = []string{tuiSectionRule("associated sessions", "none matched in window", width, pal.color)}
+		}
+	} else {
+		rawLines, startIdx, visCount, rowMap, firstRel = jobViewRenderAssocPanel(rows, width, assocH, st, pal)
+	}
+	fitted := make([]string, len(rawLines))
+	for i, l := range rawLines {
+		fitted[i] = sessionFitFinalizeLine(l, width, st.Privacy)
+	}
+	c.assocPanelOK = true
+	c.assocPanelKey = ak
+	c.assocPanelLines = fitted
+	c.assocPanelStart = startIdx
+	c.assocPanelVis = visCount
+	c.assocPanelRowMap = rowMap
+	c.assocPanelFirst = firstRel
+	c.assocPanelCursor = st.Cursor
+	c.assocPanelScroll = st.Scroll
+	return fitted, startIdx, visCount, rowMap, firstRel
+}
+
 // RenderFullScreenJobView renders a bedside-style full-screen job detail and
 // stacked Braille telemetry graph view, returning exact height lines each
 // fitted to exact width visible cells.
@@ -970,33 +1654,28 @@ func RenderFullScreenJobViewWithState(job TuiJobSummary, series *TuiJobSeries, l
 	if hasState {
 		st = *state
 	}
-
-	// Build canonical unredacted associated rows BEFORE privacy redaction so
-	// cursor indices always match activateJobAssocRow().
-	assocRows := BuildJobAssocRows(linkedSessions)
-	showAssoc := hasState || len(assocRows) > 0
+	cache := st.cache
+	if cache == nil {
+		cache = &tuiJobViewCache{}
+	}
 
 	// Determine remote status BEFORE privacy redaction so host-1 aliases
 	// never confuse local vs remote loading/error messaging.
 	// Only job.Host marks a remote fleet job; the host arg is the local display label.
 	isRemote := job.Host != "" && !isLocalFleetTarget(job.Host)
 
-	if st.Privacy > 0 {
-		r := st.redactor
-		if r == nil {
-			r = newTuiPrivacyRedactor(st.Privacy)
-		}
-		if host != "" {
-			host = r.host(host)
-		}
-		job = r.redactJob(job)
-		series = redactJobSeries(series, r)
-		assocRows = redactJobAssocRows(assocRows, r)
-		if st.LinkedErr != "" {
-			st.LinkedErr = r.scrubText(st.LinkedErr)
+	var prebuiltRows []TuiJobAssocRow
+	if cache.lookupOK && len(linkedSessions) == len(cache.lookupLinked) {
+		if len(linkedSessions) == 0 || (linkedSessions[0].Session.Session == cache.lookupLinked[0].Session.Session &&
+			linkedSessions[len(linkedSessions)-1].Session.Session == cache.lookupLinked[len(cache.lookupLinked)-1].Session.Session) {
+			prebuiltRows = cache.lookupRows
 		}
 	}
-	displayHost := firstNonEmpty(job.Host, host)
+
+	rHost, rJob, rSeries, assocRows, rLinkedErr, redactedVer := cache.getRedacted(job, series, linkedSessions, prebuiltRows, host, st.LinkedErr, st.Privacy, st.redactor)
+	st.LinkedErr = rLinkedErr
+	displayHost := firstNonEmpty(rJob.Host, rHost)
+	showAssoc := hasState || len(assocRows) > 0
 
 	if layout != nil {
 		*layout = TuiJobViewLayout{
@@ -1007,83 +1686,40 @@ func RenderFullScreenJobViewWithState(job TuiJobSummary, series *TuiJobSeries, l
 		}
 	}
 
-	finalize := func(lines []string) []string {
-		for len(lines) < height {
-			lines = append(lines, "")
-		}
+	padHeight := func(lines []string) []string {
 		if len(lines) > height {
-			lines = lines[:height]
+			return lines[:height]
 		}
-		for i := range lines {
-			if st.Privacy >= 2 {
-				lines[i] = tuiMaskMoneyLine(lines[i])
+		if len(lines) < height {
+			blank := strings.Repeat(" ", width)
+			for len(lines) < height {
+				lines = append(lines, blank)
 			}
-			lines[i] = tuiFit(lines[i], width)
 		}
 		return lines
 	}
 
-	header := jobViewRenderHeader(job, host, width, pal)
-
-	// Guard tiny terminals gracefully so we always return exact height lines.
+	header, footer, assocH, midH, shortFooter := cache.getHeaderFooter(rJob, len(assocRows), rHost, width, height, showAssoc, st.LinkedLoading, st.LinkedErr, pal, st.Privacy, redactedVer)
 	if height <= len(header) {
-		return finalize(header[:height])
+		out := make([]string, height)
+		copy(out, header[:height])
+		return out
 	}
-
-	// Compute Associated Sessions vertical budget cleanly while keeping Braille graphs prominent.
-	remAfterHeader := height - len(header)
-	assocH := 0
-	if showAssoc {
-		if len(assocRows) > 0 {
-			// Reserve space for at least 6 graph rows + 3 footer rows when height allows.
-			maxAssoc := remAfterHeader - 9
-			if remAfterHeader < 14 {
-				maxAssoc = max(0, remAfterHeader-5)
-			}
-			want := len(assocRows) + 2 // borders + rows
-			if st.LinkedLoading || st.LinkedErr != "" {
-				want++ // refreshing or stale-error banner row
-			}
-			if width >= 76 && want >= 4 {
-				want++ // column header row
-			}
-			capH := max(5, remAfterHeader*32/100)
-			if height < 26 {
-				capH = max(4, remAfterHeader*28/100)
-			}
-			assocH = min(want, min(capH, maxAssoc))
-			if assocH < 3 {
-				assocH = 0
-			}
-		} else if remAfterHeader >= 13 {
-			// Compact 1-line rule when no sessions matched in window.
-			assocH = 1
-		}
-	}
-
-	availForGraphAndFooter := remAfterHeader - assocH
-	maxFooter := availForGraphAndFooter - 6
-	if maxFooter < 3 {
-		maxFooter = max(1, availForGraphAndFooter-2)
-	}
-	footer := jobViewRenderFooter(job, width, maxFooter, pal)
-
-	if availForGraphAndFooter < len(footer)+1 {
+	if shortFooter {
 		out := make([]string, 0, height)
 		out = append(out, header...)
 		rem := height - len(out)
 		for i := 0; i < rem && i < len(footer); i++ {
 			out = append(out, footer[i])
 		}
-		return finalize(out)
+		return padHeight(out)
 	}
 
-	midH := availForGraphAndFooter - len(footer)
 	cursorCol := -1
 	if hasState && st.ScrubCol >= 0 && st.ScrubCol < width {
 		cursorCol = st.ScrubCol
 	}
-	mid, gTopRel, gBotRel := jobViewRenderMiddleWithCursor(job, series, displayHost, isRemote, width, midH, cursorCol, st.ScrubPinned, hasState, pal)
+	mid, gTopRel, gBotRel := cache.renderMiddle(rJob, rSeries, displayHost, isRemote, width, midH, cursorCol, st.ScrubPinned, hasState, pal, st.Privacy, redactedVer)
 
 	lines := make([]string, 0, height)
 	lines = append(lines, header...)
@@ -1097,18 +1733,9 @@ func RenderFullScreenJobViewWithState(job TuiJobSummary, series *TuiJobSeries, l
 
 	if assocH > 0 {
 		assocBaseRow := len(lines)
-		if assocH == 1 && len(assocRows) == 0 {
-			switch {
-			case st.LinkedLoading:
-				lines = append(lines, tuiSectionRule("associated sessions", "loading linked sessions...", width, pal.color))
-			case st.LinkedErr != "":
-				lines = append(lines, tuiSectionRule("associated sessions", "error: "+truncateRunes(st.LinkedErr, max(12, width-32)), width, pal.color))
-			default:
-				lines = append(lines, tuiSectionRule("associated sessions", "none matched in window", width, pal.color))
-			}
-		} else {
-			aLines, startIdx, visCount, rowMap, firstRel := jobViewRenderAssocPanel(assocRows, width, assocH, &st, pal)
-			lines = append(lines, aLines...)
+		aLines, startIdx, visCount, rowMap, firstRel := cache.renderAssocPanel(assocRows, width, assocH, &st, pal, redactedVer)
+		lines = append(lines, aLines...)
+		if !(assocH == 1 && len(assocRows) == 0) {
 			if layout != nil {
 				layout.AssocStartRow = assocBaseRow + firstRel
 				layout.AssocStartIdx = startIdx
@@ -1125,7 +1752,7 @@ func RenderFullScreenJobViewWithState(job TuiJobSummary, series *TuiJobSeries, l
 		state.ScrubCol = width - 1
 	}
 
-	return finalize(lines)
+	return padHeight(lines)
 }
 
 func jobViewRenderHeader(job TuiJobSummary, host string, width int, pal tuiPalette) []string {
@@ -1241,197 +1868,6 @@ type jobViewGraphSpec struct {
 	top     float64
 	grad    []jobViewGradStop
 	tuiGrad tuiGrad
-}
-
-func jobViewRenderMiddle(job TuiJobSummary, series *TuiJobSeries, width, midH int, pal tuiPalette) []string {
-	isRemote := job.Host != "" && !isLocalFleetTarget(job.Host)
-	lines, _, _ := jobViewRenderMiddleWithCursor(job, series, job.Host, isRemote, width, midH, -1, false, false, pal)
-	return lines
-}
-
-func jobViewRenderMiddleWithCursor(job TuiJobSummary, series *TuiJobSeries, displayHost string, isRemote bool, width, midH int, cursorCol int, scrubPinned bool, reserveReadout bool, pal tuiPalette) (lines []string, graphTopRel, graphBotRel int) {
-	graphTopRel, graphBotRel = -1, -1
-	if midH <= 0 {
-		return nil, -1, -1
-	}
-
-	// Loading state: never show fake empty graphs.
-	if series == nil || !series.Loaded {
-		lines = make([]string, midH)
-		msgRow := midH / 2
-		loadingText := "Loading time-series telemetry from bedside..."
-		if isRemote {
-			h := strings.TrimSpace(displayHost)
-			if h == "" {
-				h = "remote host"
-			}
-			loadingText = fmt.Sprintf("Loading remote bedside telemetry from %s...", h)
-		}
-		msg := pal.dim + loadingText + pal.reset
-		pad := max(0, (width-tuiVisibleWidth(msg))/2)
-		for i := 0; i < midH; i++ {
-			if i == msgRow {
-				lines[i] = tuiFit(strings.Repeat(" ", pad)+msg, width)
-			} else {
-				lines[i] = tuiFit("", width)
-			}
-		}
-		return lines, -1, -1
-	}
-
-	// Build available stacked graph panels when bedside returned buckets.
-	var specs []jobViewGraphSpec
-	if series.Err == "" {
-		if len(series.CPUCores) > 0 {
-			if series.CPUIsPct {
-				top := jobNiceTopFn(math.Max(series.CPUMax, 1))
-				if series.CPUMax <= 100 && top > 100 {
-					top = 100
-				}
-				specs = append(specs, jobViewGraphSpec{
-					title:   "cpu %",
-					right:   fmt.Sprintf("max %.1f%% · top %s%%", series.CPUMax, jobViewFmtAxisNum(top)),
-					values:  series.CPUCores,
-					top:     top,
-					grad:    jobViewGradCPU,
-					tuiGrad: tuiGradCPU,
-				})
-			} else {
-				rawMax := math.Max(series.CPUMax, job.ResCores)
-				top := jobNiceTopFn(math.Max(rawMax, 0.5))
-				right := fmt.Sprintf("max %.2f · top %s", series.CPUMax, jobViewFmtAxisNum(top))
-				if job.ResCores > 0 {
-					right = fmt.Sprintf("max %.2f · reserved %.1f · top %s", series.CPUMax, job.ResCores, jobViewFmtAxisNum(top))
-				}
-				specs = append(specs, jobViewGraphSpec{
-					title:   "cpu cores",
-					right:   right,
-					values:  series.CPUCores,
-					top:     top,
-					grad:    jobViewGradCPU,
-					tuiGrad: tuiGradCPU,
-				})
-			}
-		}
-		if len(series.MemBytes) > 0 {
-			topBytes := jobViewNiceTopBytes(series.MemMaxBytes)
-			specs = append(specs, jobViewGraphSpec{
-				title:   "memory",
-				right:   fmt.Sprintf("peak %s · top %s", jobViewFmtBytesFloat(series.MemMaxBytes), jobViewFmtBytesFloat(topBytes)),
-				values:  series.MemBytes,
-				top:     topBytes,
-				grad:    jobViewGradMem,
-				tuiGrad: tuiGradMem,
-			})
-		}
-		if len(series.PowerW) > 0 {
-			topW := jobNiceTopFn(math.Max(series.PowerMaxW, 1))
-			right := fmt.Sprintf("max %.1fW · top %s", series.PowerMaxW, jobViewFmtAxisNum(topW))
-			if job.EnergyTotalWh > 0 {
-				right = fmt.Sprintf("max %.1fW · %.2fWh · top %s", series.PowerMaxW, job.EnergyTotalWh, jobViewFmtAxisNum(topW))
-			}
-			specs = append(specs, jobViewGraphSpec{
-				title:   "power W",
-				right:   right,
-				values:  series.PowerW,
-				top:     topW,
-				grad:    jobViewGradPower,
-				tuiGrad: tuiGradPower,
-			})
-		}
-		if len(series.GPUPct) > 0 && (len(series.PowerW) == 0 || midH >= 16) {
-			topG := jobNiceTopFn(math.Max(series.GPUMaxPct, 1))
-			if series.GPUMaxPct <= 100 && topG > 100 {
-				topG = 100
-			}
-			specs = append(specs, jobViewGraphSpec{
-				title:   "gpu %",
-				right:   fmt.Sprintf("max %.1f%% · top %s%%", series.GPUMaxPct, jobViewFmtAxisNum(topG)),
-				values:  series.GPUPct,
-				top:     topG,
-				grad:    jobViewGradGPU,
-				tuiGrad: tuiGradGPU,
-			})
-		}
-	}
-
-	// Fallback summary meter panel when bedside daemon is unavailable or returned 0 buckets.
-	if len(specs) == 0 {
-		return jobViewRenderFallbackPanel(job, series.Err, displayHost, isRemote, width, midH, pal), -1, -1
-	}
-
-	// Reserve a stable 1-line readout/hint row at the bottom of the graph band
-	// whenever interactive scrubbing is enabled (or active) so hovering along
-	// the bottom graph row never shrinks GraphBotRow or flickers.
-	showReadoutSlot := (reserveReadout || (cursorCol >= 0 && cursorCol < width)) && midH >= 3
-	availGraphH := midH
-	if showReadoutSlot {
-		availGraphH--
-	}
-
-	// Ensure each rendered graph gets at least 1 rule line + 1 Braille row.
-	maxPanels := max(1, availGraphH/2)
-	if len(specs) > maxPanels {
-		specs = specs[:maxPanels]
-	}
-
-	n := len(specs)
-	graphRowsTotal := availGraphH - n // 1 rule line per graph
-	if graphRowsTotal < n {
-		graphRowsTotal = n
-	}
-	baseH := graphRowsTotal / n
-	extra := graphRowsTotal % n
-
-	lines = make([]string, 0, midH)
-	for i, sp := range specs {
-		gH := baseH
-		if i < extra {
-			gH++
-		}
-		lines = append(lines, jobSectionRuleFn(sp.title, sp.right, width, pal))
-		if graphTopRel < 0 {
-			graphTopRel = len(lines)
-		}
-		var graphLines []string
-		if cursorCol >= 0 && cursorCol < width {
-			graphLines = RenderBrailleGraphWithCursor(sp.values, sp.top, width, gH, sp.tuiGrad, pal.color, cursorCol)
-		} else {
-			graphLines = jobBrailleRenderFn(sp.values, sp.top, width, gH, sp.grad, pal)
-		}
-		for len(graphLines) < gH {
-			graphLines = append(graphLines, "")
-		}
-		if len(graphLines) > gH {
-			graphLines = graphLines[:gH]
-		}
-		for _, gl := range graphLines {
-			lines = append(lines, tuiFit(gl, width))
-		}
-		graphBotRel = len(lines) - 1
-	}
-	if showReadoutSlot {
-		if cursorCol >= 0 && cursorCol < width {
-			pt := JobInspectAtCol(job, series, cursorCol, width)
-			lines = append(lines, tuiFit(jobViewFormatInspectLine(pt, scrubPinned, width < 76, pal), width))
-		} else {
-			hint := " hover graph or press [/] to scrub cpu · mem · power"
-			if width < 76 {
-				hint = " hover or [/] scrub"
-			}
-			lines = append(lines, tuiFit(pal.dim+hint+pal.reset, width))
-		}
-	}
-	for len(lines) < midH {
-		lines = append(lines, tuiFit("", width))
-	}
-	if len(lines) > midH {
-		lines = lines[:midH]
-		if graphBotRel >= len(lines) {
-			graphBotRel = len(lines) - 1
-		}
-	}
-	return lines, graphTopRel, graphBotRel
 }
 
 func jobViewFormatInspectLine(pt TuiJobInspectPoint, pinned bool, compact bool, pal tuiPalette) string {
@@ -1764,12 +2200,25 @@ func jobViewFormatAssocRow(row TuiJobAssocRow, sel bool, innerW int, privacy int
 
 // ---------------------------------------------------------------- tuiModel Job View wiring
 
+func (m *tuiModel) ensureJobViewCache() *tuiJobViewCache {
+	if m.jobViewCache == nil {
+		m.jobViewCache = &tuiJobViewCache{}
+	}
+	return m.jobViewCache
+}
+
 func (m *tuiModel) jobViewAssocSessions() []TuiJobLinkedSession {
-	return FindSessionsForJob(m.jobViewJob, m.snap.linked.Sessions)
+	linked, _ := m.ensureJobViewCache().getAssocForModel(m.jobViewJob, m.snap.linked.Sessions, m.snapGen)
+	return linked
+}
+
+func (m *tuiModel) jobViewAssocRows() []TuiJobAssocRow {
+	_, rows := m.ensureJobViewCache().getAssocForModel(m.jobViewJob, m.snap.linked.Sessions, m.snapGen)
+	return rows
 }
 
 func (m *tuiModel) moveJobAssocCursor(delta int) {
-	rows := BuildJobAssocRows(m.jobViewAssocSessions())
+	rows := m.jobViewAssocRows()
 	if len(rows) == 0 {
 		m.jobViewState.Cursor = 0
 		m.jobViewState.Scroll = 0
@@ -1786,7 +2235,7 @@ func (m *tuiModel) moveJobAssocCursor(delta int) {
 }
 
 func (m *tuiModel) activateJobAssocRow() {
-	rows := BuildJobAssocRows(m.jobViewAssocSessions())
+	rows := m.jobViewAssocRows()
 	if len(rows) == 0 {
 		return
 	}
@@ -1806,6 +2255,7 @@ func (m *tuiModel) handleJobViewKey(ev tuiKeyEvent) (requery bool, refresh bool,
 	}
 	switch ev.kind {
 	case keyEsc:
+		m.jobGraphMouse.reset()
 		if m.jobViewState.ScrubPinned || m.jobViewState.ScrubCol >= 0 {
 			m.jobViewState.ScrubPinned = false
 			m.jobViewState.ScrubCol = -1
@@ -1815,49 +2265,38 @@ func (m *tuiModel) handleJobViewKey(ev tuiKeyEvent) (requery bool, refresh bool,
 		m.popNavFrame()
 		return false, false, false
 	case keyBackspace:
+		m.jobGraphMouse.reset()
 		m.popNavFrame()
 		return false, false, false
 	case keyMouse:
-		if ev.mouseRelease {
-			return false, false, false
-		}
-		gTop := m.jobViewTopRow + m.jobViewLayout.GraphTopRow
-		gBot := m.jobViewTopRow + m.jobViewLayout.GraphBotRow
-		inGraph := m.jobViewSeries != nil && m.jobViewSeries.Loaded && m.jobViewSeries.Err == "" &&
-			m.jobViewLayout.GraphTopRow >= 0 &&
-			ev.mouseRow >= gTop && ev.mouseRow <= gBot &&
-			ev.mouseCol >= 1 && ev.mouseCol <= m.jobViewLayout.GraphWidth
-		if ev.mouseBtn&32 != 0 {
-			if !m.jobViewState.ScrubPinned {
-				if inGraph {
-					m.jobViewState.ScrubCol = ev.mouseCol - 1
-				} else if m.jobViewState.ScrubCol >= 0 {
-					m.jobViewState.ScrubCol = -1
-				}
+		if dir, isWheel := tuiMouseWheelDir(ev.mouseBtn); isWheel {
+			if dir != 0 {
+				m.moveJobAssocCursor(dir)
 			}
 			return false, false, false
 		}
-		switch ev.mouseBtn {
-		case 64:
-			m.moveJobAssocCursor(-1)
-		case 65:
-			m.moveJobAssocCursor(1)
-		case 2:
+		var gBounds tuiGraphBounds
+		if m.jobViewSeries != nil && m.jobViewSeries.Loaded && m.jobViewSeries.Err == "" &&
+			m.jobViewLayout.GraphTopRow >= 0 && m.jobViewLayout.GraphWidth > 0 {
+			gBounds = tuiGraphBounds{
+				topRow:       m.jobViewTopRow + m.jobViewLayout.GraphTopRow,
+				botRow:       m.jobViewTopRow + m.jobViewLayout.GraphBotRow,
+				plotStartCol: 1,
+				plotWidth:    m.jobViewLayout.GraphWidth,
+			}
+		}
+		if m.jobGraphMouse.handleMouse(ev, gBounds, &m.jobViewState.ScrubCol, &m.jobViewState.ScrubPinned) {
+			return false, false, false
+		}
+		if ev.mouseRelease || tuiIsPureMouseMotion(ev) {
+			return false, false, false
+		}
+		switch ev.mouseBtn & 3 {
+		case 2: // right click
 			return m.handleJobViewKey(tuiKeyEvent{kind: keyEsc})
-		case 0:
+		case 0: // left click outside graph
 			if m.layout.lastHeight > 0 && ev.mouseRow == m.layout.lastHeight {
 				m.popNavFrame()
-				return false, false, false
-			}
-			if inGraph {
-				col := ev.mouseCol - 1
-				if m.jobViewState.ScrubPinned && m.jobViewState.ScrubCol == col {
-					m.jobViewState.ScrubPinned = false
-					m.jobViewState.ScrubCol = -1
-				} else {
-					m.jobViewState.ScrubPinned = true
-					m.jobViewState.ScrubCol = col
-				}
 				return false, false, false
 			}
 			if m.jobViewLayout.AssocStartRow >= 0 {
@@ -1907,10 +2346,12 @@ func (m *tuiModel) handleJobViewKey(ev tuiKeyEvent) (requery bool, refresh bool,
 			m.activateJobAssocRow()
 		case '[', ',':
 			if m.jobViewSeries != nil && m.jobViewSeries.Loaded && m.jobViewSeries.Err == "" {
+				m.jobGraphMouse.reset()
 				JobViewStepScrub(&m.jobViewState, plotW, -1)
 			}
 		case ']', '.':
 			if m.jobViewSeries != nil && m.jobViewSeries.Loaded && m.jobViewSeries.Err == "" {
+				m.jobGraphMouse.reset()
 				JobViewStepScrub(&m.jobViewState, plotW, 1)
 			}
 		case 'p':
@@ -1918,6 +2359,7 @@ func (m *tuiModel) handleJobViewKey(ev tuiKeyEvent) (requery bool, refresh bool,
 			m.notice = "privacy: " + tuiPrivacyLabel(m.privacy)
 		case 'r':
 			invalidateRemoteBedsideCache(m.jobViewJob.Host, "job", m.jobViewJob.ID)
+			m.jobGraphMouse.reset()
 			m.jobViewSeries = nil
 			m.jobViewNeedsFetch = true
 			m.notice = "reloading job telemetry..."

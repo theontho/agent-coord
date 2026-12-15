@@ -327,8 +327,9 @@ func TestTui30DayTrendHoverClickAndKeyboardInspect(t *testing.T) {
 	m.handleKey(tuiKeyEvent{kind: keyMouse, mouseBtn: 35, mouseCol: 1, mouseRow: 1})
 	assertEq(t, m.trendDayIdx, -1)
 
-	// 3. Left-click on rightmost column -> pins Dec 13; hovering away keeps it pinned.
+	// 3. Left-click (press + release) on rightmost column -> pins Dec 13; hovering away keeps it pinned.
 	m.handleKey(tuiKeyEvent{kind: keyMouse, mouseBtn: 0, mouseCol: rightCol, mouseRow: midRow})
+	m.handleKey(tuiKeyEvent{kind: keyMouse, mouseBtn: 0, mouseCol: rightCol, mouseRow: midRow, mouseRelease: true})
 	assertEq(t, m.trendDayIdx, 29)
 	assertEq(t, m.trendPinned, true)
 	m.handleKey(tuiKeyEvent{kind: keyMouse, mouseBtn: 35, mouseCol: 1, mouseRow: 1})

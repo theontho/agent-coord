@@ -696,6 +696,132 @@ func RenderDailyBarChartWithCursor(points []DailyPoint, byCost bool, width, heig
 	return RenderDailyBarChartWithCursorCol(points, byCost, width, height, selectedIdx, -1, pal)
 }
 
+type dailyTrendCacheKey struct {
+	width     int
+	height    int
+	byCost    bool
+	palColor  bool
+	n         int
+	firstDate string
+	lastDate  string
+	totalVal  float64
+	maxVal    float64
+}
+
+// tuiDailyTrendCache caches the precomputed Braille grid and Y-axis prefixes
+// for the 2:Usage 30-day trend chart so hovering/dragging across columns only
+// stamps the crosshair and date-axis caret in O(height).
+type tuiDailyTrendCache struct {
+	ok        bool
+	key       dailyTrendCacheKey
+	prefixW   int
+	plotW     int
+	yPrefixes []string
+	grid      *tuiBrailleGrid
+	lastOK    bool
+	lastSel   int
+	lastLines []string
+}
+
+func makeDailyTrendCacheKey(points []DailyPoint, byCost bool, width, height int, palColor bool) (dailyTrendCacheKey, []float64, float64) {
+	rawVals := make([]float64, len(points))
+	var sum, mx float64
+	for i, p := range points {
+		v := dailyMetricValue(p, byCost)
+		rawVals[i] = v
+		sum += v
+		if v > mx {
+			mx = v
+		}
+	}
+	k := dailyTrendCacheKey{
+		width:    width,
+		height:   height,
+		byCost:   byCost,
+		palColor: palColor,
+		n:        len(points),
+		totalVal: sum,
+		maxVal:   mx,
+	}
+	if len(points) > 0 {
+		k.firstDate = points[0].Date
+		k.lastDate = points[len(points)-1].Date
+	}
+	return k, rawVals, mx
+}
+
+func (c *tuiDailyTrendCache) Render(points []DailyPoint, byCost bool, width, height, selectedIdx, hoverCol int, pal tuiPalette) ([]string, int, int) {
+	if c == nil || !pal.color || height < 3 || width < 24 || len(points) == 0 {
+		return RenderDailyBarChartWithCursorCol(points, byCost, width, height, selectedIdx, hoverCol, pal)
+	}
+	k, rawVals, rawMax := makeDailyTrendCacheKey(points, byCost, width, height, pal.color)
+	if !c.ok || c.key != k {
+		plotH := height - 1
+		peakLbl := formatAxisValue(rawMax, byCost)
+		midLbl := ""
+		if plotH >= 3 && rawMax > 0 {
+			midLbl = formatAxisValue(rawMax/2.0, byCost)
+			if midLbl == peakLbl {
+				midLbl = ""
+			}
+		}
+		zeroLbl := formatAxisValue(0, byCost)
+		yLabelW := max(3, max(utf8.RuneCountInString(peakLbl), max(utf8.RuneCountInString(midLbl), utf8.RuneCountInString(zeroLbl))))
+		prefixW := yLabelW + 3
+		plotW := width - prefixW
+		if plotW < 8 {
+			c.ok = false
+			return RenderDailyBarChartWithCursorCol(points, byCost, width, height, selectedIdx, hoverCol, pal)
+		}
+		bdr := pal.border
+		if bdr == "" {
+			bdr = pal.dim
+		}
+		midRow := plotH / 2
+		yPrefixes := make([]string, plotH)
+		for i := 0; i < plotH; i++ {
+			r := plotH - 1 - i
+			lbl := ""
+			switch {
+			case r == plotH-1 && rawMax > 0:
+				lbl = peakLbl
+			case r == 0:
+				lbl = zeroLbl
+			case plotH >= 3 && r == midRow && midLbl != "":
+				lbl = midLbl
+			}
+			yPrefixes[i] = fmt.Sprintf("%s%*s │%s ", bdr, yLabelW, lbl, pal.reset)
+		}
+		c.ok = true
+		c.key = k
+		c.prefixW = prefixW
+		c.plotW = plotW
+		c.yPrefixes = yPrefixes
+		c.grid = buildBrailleGrid(rawVals, rawMax, plotW, plotH, tuiGradTrend, true)
+		c.lastOK = false
+	}
+
+	selCol := -1
+	if hoverCol >= 0 {
+		selCol = min(hoverCol, c.plotW-1)
+	} else if selectedIdx >= 0 && selectedIdx < len(points) {
+		selCol = dayIdxToPlotCol(selectedIdx, len(points), c.plotW)
+	}
+	if c.lastOK && c.lastSel == selCol {
+		return c.lastLines, c.prefixW, c.plotW
+	}
+	brailleRows := c.grid.RenderWithCursor(selCol)
+	lines := make([]string, 0, height)
+	for i := range c.yPrefixes {
+		lines = append(lines, c.yPrefixes[i]+brailleRows[i])
+	}
+	lines = append(lines, tuiFit(buildDateAxisLineWithCursor(points, c.prefixW, c.plotW, selCol, pal), width))
+	c.lastOK = true
+	c.lastSel = selCol
+	c.lastLines = lines
+	return lines, c.prefixW, c.plotW
+}
+
 // RenderDailyBarChartWithCursorCol renders RenderDailyBarChart with an optional
 // vertical crosshair cursor. When hoverCol >= 0, the crosshair is placed at
 // exact plot column hoverCol (clamped to 0..plotW-1) so mouse hover glides 1
@@ -736,7 +862,15 @@ func RenderDailyBarChartWithCursorCol(points []DailyPoint, byCost bool, width, h
 
 	// Full multi-row bar chart: (height-1) plot rows + 1 bottom X-axis date row.
 	plotH := height - 1
-	_, rawMax := resampleDailyValues(points, byCost, len(points))
+	rawVals := make([]float64, len(points))
+	rawMax := 0.0
+	for i, p := range points {
+		v := dailyMetricValue(p, byCost)
+		rawVals[i] = v
+		if v > rawMax {
+			rawMax = v
+		}
+	}
 
 	peakLbl := formatAxisValue(rawMax, byCost)
 	midLbl := ""
@@ -766,16 +900,11 @@ func RenderDailyBarChartWithCursorCol(points []DailyPoint, byCost bool, width, h
 		selCol = dayIdxToPlotCol(selectedIdx, len(points), plotW)
 	}
 
-	vals, maxVal := resampleDailyValues(points, byCost, plotW)
 	midRow := plotH / 2
 	lines := make([]string, 0, height)
 
 	if pal.color {
 		// Bedside-style truecolor 2x4 Braille vertical-gradient trend chart!
-		rawVals := make([]float64, len(points))
-		for i, p := range points {
-			rawVals[i] = dailyMetricValue(p, byCost)
-		}
 		brailleRows := RenderBrailleGraphWithCursor(rawVals, rawMax, plotW, plotH, tuiGradTrend, true, selCol)
 		bdr := pal.border
 		if bdr == "" {
@@ -798,6 +927,8 @@ func RenderDailyBarChartWithCursorCol(points []DailyPoint, byCost bool, width, h
 		lines = append(lines, tuiFit(buildDateAxisLineWithCursor(points, prefixW, plotW, selCol, pal), width))
 		return lines, prefixW, plotW
 	}
+
+	vals, maxVal := resampleDailyValues(points, byCost, plotW)
 
 	for r := plotH - 1; r >= 0; r-- {
 		lbl := ""

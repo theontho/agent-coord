@@ -273,6 +273,8 @@ type tuiModel struct {
 	jobViewState            TuiJobViewState
 	jobViewLayout           TuiJobViewLayout
 	jobViewTopRow           int
+	jobViewCache            *tuiJobViewCache
+	jobGraphMouse           tuiGraphMouseState
 	navStack                []tuiNavFrame
 	navOriginTab            tuiTab
 	sessionViewOpen         bool
@@ -282,6 +284,8 @@ type tuiModel struct {
 	sessionViewState        TuiSessionViewState
 	sessionViewLayout       TuiSessionViewLayout
 	sessionViewTopRow       int
+	sessionViewCache        *tuiSessionViewCache
+	sessionGraphMouse       tuiGraphMouseState
 	cursor                  [tuiTabCount]int
 	scroll                  [tuiTabCount]int
 	viewScroll              [tuiTabCount]int
@@ -311,6 +315,9 @@ type tuiModel struct {
 	trendDayIdx             int
 	trendHoverCol           int
 	trendPinned             bool
+	trendMouse              tuiGraphMouseState
+	trendChartCache         *tuiDailyTrendCache
+	usageBoxCache           *tuiUsageBoxCache
 	localRollup             *UsageRollup
 	localLive               []LiveAgentSession
 	localLinked             LinkedUsageReport
@@ -1655,6 +1662,52 @@ func tuiFetchLiveQuotas(cfg *ElasticConfig, tr *UsageTracker, force bool, now in
 
 // ---------------------------------------------------------------- key handling
 
+type tuiGraphVisualState struct {
+	trendDayIdx        int
+	trendHoverCol      int
+	trendPinned        bool
+	sessionScrubCol    int
+	sessionScrubPinned bool
+	jobScrubCol        int
+	jobScrubPinned     bool
+	quit               bool
+	notice             string
+}
+
+func (m *tuiModel) graphMouseVisualState() tuiGraphVisualState {
+	return tuiGraphVisualState{
+		trendDayIdx:        m.trendDayIdx,
+		trendHoverCol:      m.trendHoverCol,
+		trendPinned:        m.trendPinned,
+		sessionScrubCol:    m.sessionViewState.ScrubCol,
+		sessionScrubPinned: m.sessionViewState.ScrubPinned,
+		jobScrubCol:        m.jobViewState.ScrubCol,
+		jobScrubPinned:     m.jobViewState.ScrubPinned,
+		quit:               m.quit,
+		notice:             m.notice,
+	}
+}
+
+// handleKeyDirty runs handleKey and reports whether a frame redraw is actually
+// needed. Pure mouse motion events and mouse release events that do not change
+// any visible graph/hover/pin state return dirty=false to avoid redundant redraws.
+func (m *tuiModel) handleKeyDirty(ev tuiKeyEvent) (dirty, requery, refresh, forceQuota bool) {
+	if ev.kind == keyMouse {
+		if dir, isWheel := tuiMouseWheelDir(ev.mouseBtn); isWheel && dir == 0 {
+			return false, false, false, false
+		}
+		if tuiIsPureMouseMotion(ev) || ev.mouseRelease {
+			before := m.graphMouseVisualState()
+			requery, refresh, forceQuota = m.handleKey(ev)
+			after := m.graphMouseVisualState()
+			dirty = before != after || requery || refresh || forceQuota || m.quit
+			return dirty, requery, refresh, forceQuota
+		}
+	}
+	requery, refresh, forceQuota = m.handleKey(ev)
+	return true, requery, refresh, forceQuota
+}
+
 // handleKey updates model state for one keypress. Returns needUsageRequery,
 // needRefreshAll, needForceQuota.
 func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQuota bool) {
@@ -1684,11 +1737,16 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 			if ev.mouseRelease {
 				return false, false, false
 			}
-			switch ev.mouseBtn {
-			case 64:
-				m.scrollHelp(-3)
-			case 65:
-				m.scrollHelp(3)
+			if dir, isWheel := tuiMouseWheelDir(ev.mouseBtn); isWheel {
+				if dir != 0 {
+					m.scrollHelp(dir * 3)
+				}
+				return false, false, false
+			}
+			if tuiIsPureMouseMotion(ev) {
+				return false, false, false
+			}
+			switch ev.mouseBtn & 3 {
 			case 0, 2:
 				m.showHelp = false
 				m.helpScroll = 0
@@ -1724,47 +1782,33 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 	}
 	switch ev.kind {
 	case keyMouse:
-		if ev.mouseRelease {
-			return false, false, false
-		}
-		// SGR motion / hover events (bit 5 = 32): live-hover the 30-day trend chart.
-		if ev.mouseBtn&32 != 0 {
-			if m.tab == tuiTabUsage && !m.trendPinned && !m.usagePending {
-				if idx, colOff, ok := m.layout.hitChartCol(ev.mouseCol, ev.mouseRow); ok {
-					m.trendDayIdx = idx
-					m.trendHoverCol = colOff
-				} else if m.trendDayIdx >= 0 || m.trendHoverCol >= 0 {
-					m.trendDayIdx = -1
-					m.trendHoverCol = -1
-				}
+		if dir, isWheel := tuiMouseWheelDir(ev.mouseBtn); isWheel {
+			if dir != 0 {
+				m.handleMouseWheel(dir, ev.mouseCol, ev.mouseRow)
 			}
 			return false, false, false
 		}
-		switch ev.mouseBtn {
-		case 64: // scroll wheel up
-			m.handleMouseWheel(-1, ev.mouseCol, ev.mouseRow)
-		case 65: // scroll wheel down
-			m.handleMouseWheel(1, ev.mouseCol, ev.mouseRow)
+		if m.tab == tuiTabUsage && !m.usagePending {
+			b, dayCount, ok := m.layout.chartBounds()
+			if !ok {
+				b = tuiGraphBounds{}
+			}
+			if m.trendMouse.handleTrendMouse(ev, b, dayCount, &m.trendDayIdx, &m.trendHoverCol, &m.trendPinned) {
+				return false, false, false
+			}
+		} else {
+			m.trendMouse.reset()
+		}
+		if ev.mouseRelease || tuiIsPureMouseMotion(ev) {
+			return false, false, false
+		}
+		switch ev.mouseBtn & 3 {
 		case 2: // right click = back / close drawer
 			return m.handleKey(tuiKeyEvent{kind: keyEsc})
 		case 0: // left click
 			if tab, ok := m.layout.hitTab(ev.mouseCol, ev.mouseRow); ok {
 				m.switchTab(tab)
 				return false, false, false
-			}
-			if m.tab == tuiTabUsage && !m.usagePending {
-				if idx, colOff, ok := m.layout.hitChartCol(ev.mouseCol, ev.mouseRow); ok {
-					if m.trendPinned && m.trendDayIdx == idx && (m.trendHoverCol == colOff || m.trendHoverCol < 0) {
-						m.trendPinned = false
-						m.trendDayIdx = -1
-						m.trendHoverCol = -1
-					} else {
-						m.trendPinned = true
-						m.trendDayIdx = idx
-						m.trendHoverCol = colOff
-					}
-					return false, false, false
-				}
 			}
 			if idx, ok := m.layout.hitListRow(m.tab, ev.mouseRow); ok {
 				if idx == m.cursor[m.tab] {
@@ -1833,6 +1877,7 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 	case keyEnter:
 		return m.activateSelected()
 	case keyEsc:
+		m.trendMouse.reset()
 		if m.tab == tuiTabUsage && m.trendPinned {
 			m.trendPinned = false
 			m.trendDayIdx = -1
@@ -2204,6 +2249,9 @@ func (m *tuiModel) pushNavFrame(frame tuiNavFrame) {
 func (m *tuiModel) openSessionViewFromTab(sess LinkedSession) {
 	m.navOriginTab = m.tab
 	m.navStack = nil
+	m.trendMouse.reset()
+	m.jobGraphMouse.reset()
+	m.sessionGraphMouse.reset()
 	m.jobViewOpen = false
 	m.jobViewSeries = nil
 	m.jobViewNeedsFetch = false
@@ -2218,6 +2266,9 @@ func (m *tuiModel) openSessionViewFromTab(sess LinkedSession) {
 func (m *tuiModel) openJobViewFromTab(job TuiJobSummary) {
 	m.navOriginTab = m.tab
 	m.navStack = nil
+	m.trendMouse.reset()
+	m.jobGraphMouse.reset()
+	m.sessionGraphMouse.reset()
 	m.sessionViewOpen = false
 	m.sessionViewSeries = nil
 	m.sessionViewNeedsFetch = false
@@ -2230,6 +2281,8 @@ func (m *tuiModel) openJobViewFromTab(job TuiJobSummary) {
 }
 
 func (m *tuiModel) jumpSessionToJob(job TuiJobSummary) {
+	m.sessionGraphMouse.reset()
+	m.jobGraphMouse.reset()
 	if m.sessionViewOpen {
 		m.pushNavFrame(tuiNavFrame{
 			kind:          tuiNavSession,
@@ -2250,6 +2303,8 @@ func (m *tuiModel) jumpSessionToJob(job TuiJobSummary) {
 }
 
 func (m *tuiModel) jumpJobToSession(sess LinkedSession, focusSubID string) {
+	m.sessionGraphMouse.reset()
+	m.jobGraphMouse.reset()
 	if m.jobViewOpen {
 		m.pushNavFrame(tuiNavFrame{
 			kind:      tuiNavJob,
@@ -2274,6 +2329,9 @@ func (m *tuiModel) jumpJobToSession(sess LinkedSession, focusSubID string) {
 }
 
 func (m *tuiModel) popNavFrame() {
+	m.sessionGraphMouse.reset()
+	m.jobGraphMouse.reset()
+	m.trendMouse.reset()
 	if len(m.navStack) > 0 {
 		top := m.navStack[len(m.navStack)-1]
 		m.navStack = m.navStack[:len(m.navStack)-1]
@@ -2546,6 +2604,7 @@ func (m *tuiModel) invalidateViewportBounds() {
 func (m *tuiModel) switchTab(tab tuiTab) {
 	if m.tab != tab {
 		m.tab = tab
+		m.trendMouse.reset()
 		m.invalidateViewportBounds()
 	}
 	m.notice = ""
@@ -2628,6 +2687,7 @@ func (m *tuiModel) peakTrendDayIndex() int {
 }
 
 func (m *tuiModel) stepTrendDay(delta int) {
+	m.trendMouse.reset()
 	n := len(m.snap.allAnalytics.Daily)
 	if n == 0 {
 		return
@@ -2647,6 +2707,7 @@ func (m *tuiModel) stepTrendDay(delta int) {
 }
 
 func (m *tuiModel) toggleTrendInspect() {
+	m.trendMouse.reset()
 	if m.trendPinned && m.trendDayIdx >= 0 {
 		m.trendPinned = false
 		m.trendDayIdx = -1
@@ -2660,92 +2721,342 @@ func (m *tuiModel) toggleTrendInspect() {
 	}
 }
 
+const tuiEscFlushDelay = 30 * time.Millisecond
+
 func tuiDecodeKeys(s string) []tuiKeyEvent {
+	evs, _ := tuiDecodeKeysStream([]byte(s), true)
+	return evs
+}
+
+// tuiAppendKeyEvent appends ev to out while coalescing consecutive pure mouse
+// motion events that share the same button mask (e.g. rapid hover btn=35 or
+// left-drag btn=32 bursts) so only the latest pointer coordinates are kept.
+// Clicks, releases, wheel events, button-mask transitions, and keys are never dropped.
+func tuiAppendKeyEvent(out []tuiKeyEvent, ev tuiKeyEvent) []tuiKeyEvent {
+	if len(out) > 0 && tuiIsPureMouseMotion(ev) && tuiIsPureMouseMotion(out[len(out)-1]) && out[len(out)-1].mouseBtn == ev.mouseBtn {
+		out[len(out)-1] = ev
+		return out
+	}
+	return append(out, ev)
+}
+
+// tuiIncompleteEscape reports whether tail (starting with 0x1b) is a valid
+// prefix of an incomplete CSI, SGR mouse, or X10 mouse terminal sequence.
+func tuiIncompleteEscape(tail string) bool {
+	if len(tail) == 1 {
+		return true // lone ESC; wait briefly for '[' or 'O'
+	}
+	if tail[1] == 'O' {
+		return len(tail) < 3 // SS3 sequence: ESC O <final>
+	}
+	if tail[1] != '[' {
+		return false
+	}
+	if len(tail) == 2 {
+		return true // ESC [
+	}
+	// X10 mouse: ESC [ M <cb> <cx> <cy> (6 bytes total)
+	if tail[2] == 'M' {
+		return len(tail) < 6
+	}
+	// SGR mouse: ESC [ < digits/semicolons M/m
+	if tail[2] == '<' {
+		if len(tail) >= 48 {
+			return false
+		}
+		for j := 3; j < len(tail); j++ {
+			c := tail[j]
+			if c == 'M' || c == 'm' {
+				return false
+			}
+			if (c < '0' || c > '9') && c != ';' {
+				return false
+			}
+		}
+		return true
+	}
+	// Parameterized CSI sequence (e.g. ESC [ 5 ~, ESC [ 1 ; 5 C, ESC [ 200 ~):
+	// wait until final byte in 0x40..0x7e.
+	if len(tail) >= 48 {
+		return false
+	}
+	for j := 2; j < len(tail); j++ {
+		c := tail[j]
+		if c >= 0x40 && c <= 0x7e {
+			return false
+		}
+		if c < 0x20 || c > 0x3f {
+			return false
+		}
+	}
+	return true
+}
+
+// tuiConsumeUnknownCSI consumes a complete unrecognized CSI sequence starting
+// at s[i] == 0x1b, s[i+1] == '[' (parameter bytes 0x30..0x3f, intermediate
+// bytes 0x20..0x2f, final byte 0x40..0x7e) so parameter digits like '1'..'5'
+// never leak out as spurious tab-switching keyChar events.
+func tuiConsumeUnknownCSI(s string, i int) (int, bool) {
+	if i+2 >= len(s) || s[i] != 0x1b || s[i+1] != '[' {
+		return 0, false
+	}
+	j := i + 2
+	for j < len(s) && s[j] >= 0x30 && s[j] <= 0x3f {
+		j++
+	}
+	for j < len(s) && s[j] >= 0x20 && s[j] <= 0x2f {
+		j++
+	}
+	if j < len(s) && s[j] >= 0x40 && s[j] <= 0x7e {
+		return (j - i) + 1, true
+	}
+	return 0, false
+}
+
+// tuiDecodeKeysStream decodes complete key and mouse events from buf. When
+// flush is false, an incomplete trailing escape sequence (split SGR/X10 mouse
+// report, CSI arrow/PgUp/PgDn, or incomplete UTF-8 rune) is returned as rest so
+// the next terminal read completes it without tearing into Esc + digit runes.
+func tuiDecodeKeysStream(buf []byte, flush bool) ([]tuiKeyEvent, []byte) {
+	s := string(buf)
 	var out []tuiKeyEvent
 	for i := 0; i < len(s); {
 		switch s[i] {
 		case '\r', '\n':
-			out = append(out, tuiKeyEvent{kind: keyEnter})
+			out = tuiAppendKeyEvent(out, tuiKeyEvent{kind: keyEnter})
 			i++
 		case '\t':
-			out = append(out, tuiKeyEvent{kind: keyTab})
+			out = tuiAppendKeyEvent(out, tuiKeyEvent{kind: keyTab})
 			i++
 		case 0x7f, 0x08:
-			out = append(out, tuiKeyEvent{kind: keyBackspace})
+			out = tuiAppendKeyEvent(out, tuiKeyEvent{kind: keyBackspace})
 			i++
 		case 0x03:
-			out = append(out, tuiKeyEvent{kind: keyCtrlC})
+			out = tuiAppendKeyEvent(out, tuiKeyEvent{kind: keyCtrlC})
 			i++
 		case 0x04:
-			out = append(out, tuiKeyEvent{kind: keyCtrlD})
+			out = tuiAppendKeyEvent(out, tuiKeyEvent{kind: keyCtrlD})
 			i++
 		case 0x15:
-			out = append(out, tuiKeyEvent{kind: keyCtrlU})
+			out = tuiAppendKeyEvent(out, tuiKeyEvent{kind: keyCtrlU})
 			i++
 		case 0x1b:
+			if !flush && tuiIncompleteEscape(s[i:]) {
+				return out, append([]byte(nil), buf[i:]...)
+			}
 			if ev, n, ok := parseSGRMouse(s, i); ok {
-				out = append(out, ev)
+				out = tuiAppendKeyEvent(out, ev)
 				i += n
 				continue
 			}
 			if ev, n, ok := parseX10Mouse(s, i); ok {
-				out = append(out, ev)
+				out = tuiAppendKeyEvent(out, ev)
 				i += n
 				continue
 			}
 			if i+2 < len(s) && s[i+1] == '[' {
 				switch s[i+2] {
 				case 'A':
-					out = append(out, tuiKeyEvent{kind: keyUp})
+					out = tuiAppendKeyEvent(out, tuiKeyEvent{kind: keyUp})
 					i += 3
 					continue
 				case 'B':
-					out = append(out, tuiKeyEvent{kind: keyDown})
+					out = tuiAppendKeyEvent(out, tuiKeyEvent{kind: keyDown})
 					i += 3
 					continue
 				case 'C':
-					out = append(out, tuiKeyEvent{kind: keyRight})
+					out = tuiAppendKeyEvent(out, tuiKeyEvent{kind: keyRight})
 					i += 3
 					continue
 				case 'D':
-					out = append(out, tuiKeyEvent{kind: keyLeft})
+					out = tuiAppendKeyEvent(out, tuiKeyEvent{kind: keyLeft})
 					i += 3
 					continue
 				case 'Z':
-					out = append(out, tuiKeyEvent{kind: keyBacktab})
+					out = tuiAppendKeyEvent(out, tuiKeyEvent{kind: keyBacktab})
 					i += 3
 					continue
 				case 'H':
-					out = append(out, tuiKeyEvent{kind: keyHome})
+					out = tuiAppendKeyEvent(out, tuiKeyEvent{kind: keyHome})
 					i += 3
 					continue
 				case 'F':
-					out = append(out, tuiKeyEvent{kind: keyEnd})
+					out = tuiAppendKeyEvent(out, tuiKeyEvent{kind: keyEnd})
 					i += 3
 					continue
 				case '5':
 					if i+3 < len(s) && s[i+3] == '~' {
-						out = append(out, tuiKeyEvent{kind: keyPgUp})
+						out = tuiAppendKeyEvent(out, tuiKeyEvent{kind: keyPgUp})
 						i += 4
 						continue
 					}
 				case '6':
 					if i+3 < len(s) && s[i+3] == '~' {
-						out = append(out, tuiKeyEvent{kind: keyPgDn})
+						out = tuiAppendKeyEvent(out, tuiKeyEvent{kind: keyPgDn})
 						i += 4
 						continue
 					}
 				}
+				if n, ok := tuiConsumeUnknownCSI(s, i); ok {
+					i += n
+					continue
+				}
 			}
-			out = append(out, tuiKeyEvent{kind: keyEsc})
+			if i+2 < len(s) && s[i+1] == 'O' {
+				switch s[i+2] {
+				case 'A':
+					out = tuiAppendKeyEvent(out, tuiKeyEvent{kind: keyUp})
+					i += 3
+					continue
+				case 'B':
+					out = tuiAppendKeyEvent(out, tuiKeyEvent{kind: keyDown})
+					i += 3
+					continue
+				case 'C':
+					out = tuiAppendKeyEvent(out, tuiKeyEvent{kind: keyRight})
+					i += 3
+					continue
+				case 'D':
+					out = tuiAppendKeyEvent(out, tuiKeyEvent{kind: keyLeft})
+					i += 3
+					continue
+				case 'H':
+					out = tuiAppendKeyEvent(out, tuiKeyEvent{kind: keyHome})
+					i += 3
+					continue
+				case 'F':
+					out = tuiAppendKeyEvent(out, tuiKeyEvent{kind: keyEnd})
+					i += 3
+					continue
+				default:
+					if s[i+2] >= 0x40 && s[i+2] <= 0x7e {
+						// Unrecognized complete SS3 sequence (e.g. F1-F4 ESC O P/Q/R/S): consume cleanly.
+						i += 3
+						continue
+					}
+				}
+			}
+			out = tuiAppendKeyEvent(out, tuiKeyEvent{kind: keyEsc})
 			i++
 		default:
+			if !flush && !utf8.FullRuneInString(s[i:]) {
+				return out, append([]byte(nil), buf[i:]...)
+			}
 			r, sz := utf8.DecodeRuneInString(s[i:])
-			out = append(out, tuiKeyEvent{kind: keyChar, ch: r})
+			out = tuiAppendKeyEvent(out, tuiKeyEvent{kind: keyChar, ch: r})
 			i += sz
 		}
 	}
-	return out
+	return out, nil
+}
+
+func tuiIsBatchableNav(ev tuiKeyEvent) bool {
+	switch ev.kind {
+	case keyUp, keyDown, keyPgUp, keyPgDn, keyCtrlU, keyCtrlD:
+		return true
+	case keyChar:
+		return ev.ch == 'j' || ev.ch == 'k' || ev.ch == 'J' || ev.ch == 'K'
+	case keyMouse:
+		_, isWheel := tuiMouseWheelDir(ev.mouseBtn)
+		return isWheel
+	}
+	return false
+}
+
+// tuiCoalesceKeyBatch drains any immediately queued redundant mouse motion or
+// repeatable cursor/wheel navigation events from keyCh before rendering the
+// next frame. Non-batchable events (clicks, releases, Enter, Esc, tabs, quit)
+// are never dropped: they are either appended when pairing a release to a drag
+// or returned in pending to be processed immediately next.
+func tuiCoalesceKeyBatch(first tuiKeyEvent, keyCh <-chan tuiKeyEvent) ([]tuiKeyEvent, *tuiKeyEvent) {
+	batch := []tuiKeyEvent{first}
+	const maxDrain = 64
+	for drained := 0; drained < maxDrain; drained++ {
+		select {
+		case next, ok := <-keyCh:
+			if !ok {
+				return batch, nil
+			}
+			last := batch[len(batch)-1]
+			if tuiIsPureMouseMotion(next) && tuiIsPureMouseMotion(last) && next.mouseBtn == last.mouseBtn {
+				batch[len(batch)-1] = next
+				continue
+			}
+			if tuiIsPureMouseMotion(last) && next.kind == keyMouse && next.mouseRelease {
+				batch = append(batch, next)
+				continue
+			}
+			if tuiIsBatchableNav(next) && tuiIsBatchableNav(last) {
+				batch = append(batch, next)
+				continue
+			}
+			cp := next
+			return batch, &cp
+		default:
+			return batch, nil
+		}
+	}
+	return batch, nil
+}
+
+// tuiFrameFlusher emits minimal line-diff terminal updates wrapped in DEC Mode
+// 2026 Synchronized Output (\x1b[?2026h ... \x1b[?2026l) so rapid mouse scrubs
+// and arrow-key navigation write only changed rows instead of the whole screen.
+type tuiFrameFlusher struct {
+	prevLines  []string
+	prevWidth  int
+	prevHeight int
+}
+
+func (f *tuiFrameFlusher) Reset() {
+	f.prevLines = nil
+	f.prevWidth = 0
+	f.prevHeight = 0
+}
+
+func (f *tuiFrameFlusher) FormatFlush(frame string, width, height int) string {
+	newLines := strings.Split(frame, "\n")
+	full := len(f.prevLines) != len(newLines) || f.prevWidth != width || f.prevHeight != height
+	if full {
+		var b strings.Builder
+		b.Grow(len(frame) + len(newLines)*2 + 32)
+		b.WriteString("\x1b[?2026h\x1b[H")
+		for i, ln := range newLines {
+			b.WriteString(ln)
+			if i < len(newLines)-1 {
+				b.WriteString("\r\n")
+			}
+		}
+		b.WriteString("\x1b[?2026l")
+		f.prevLines = newLines
+		f.prevWidth = width
+		f.prevHeight = height
+		return b.String()
+	}
+
+	var b strings.Builder
+	changed := false
+	for i, ln := range newLines {
+		if ln == f.prevLines[i] {
+			continue
+		}
+		if !changed {
+			b.Grow(len(ln)*4 + 64)
+			b.WriteString("\x1b[?2026h")
+			changed = true
+		}
+		b.WriteString("\x1b[")
+		b.WriteString(strconv.Itoa(i + 1))
+		b.WriteString(";1H")
+		b.WriteString(ln)
+		b.WriteString("\x1b[K")
+		f.prevLines[i] = ln
+	}
+	if !changed {
+		return ""
+	}
+	b.WriteString("\x1b[?2026l")
+	return b.String()
 }
 
 // ---------------------------------------------------------------- rendering primitives
@@ -3513,20 +3824,22 @@ func (m *tuiModel) renderFrame(width, height int, useColor bool) string {
 	if m.jobViewOpen {
 		jobH := height - 1 // footer (1)
 		if m.devBar != "" && height >= 6 {
-			lines = append(lines, m.renderDevBar(width, pal))
+			lines = append(lines, sessionFitFinalizeLine(m.renderDevBar(width, pal), width, m.privacy))
 			jobH--
 		}
 		if bc := m.renderBreadcrumbBar(width, pal, redactor); bc != "" && height >= 10 {
-			lines = append(lines, bc)
+			lines = append(lines, sessionFitFinalizeLine(bc, width, m.privacy))
 			jobH--
 		}
 		m.jobViewTopRow = len(lines) + 1
-		assocSessions := FindSessionsForJob(m.jobViewJob, origLinkedSessions)
+		jc := m.ensureJobViewCache()
+		assocSessions, _ := jc.getAssocForModel(m.jobViewJob, origLinkedSessions, m.snapGen)
 		st := m.jobViewState
 		st.Privacy = m.privacy
 		st.LinkedLoading = m.linkedIsLoading()
 		st.LinkedErr = m.effectiveLinkedErr()
 		st.redactor = redactor
+		st.cache = jc
 		var lay TuiJobViewLayout
 		jobHost := firstNonEmpty(m.jobViewJob.Host, origHost)
 		jLines := RenderFullScreenJobViewWithState(m.jobViewJob, m.jobViewSeries, assocSessions, jobHost, width, max(8, jobH), &st, pal, &lay)
@@ -3539,18 +3852,18 @@ func (m *tuiModel) renderFrame(width, height int, useColor bool) string {
 		if len(jLines) > jobH {
 			jLines = jLines[:jobH]
 		}
-		for len(jLines) < jobH {
-			jLines = append(jLines, "")
+		if len(jLines) < jobH {
+			blank := strings.Repeat(" ", width)
+			for len(jLines) < jobH {
+				jLines = append(jLines, blank)
+			}
 		}
 		lines = append(lines, jLines...)
-		lines = append(lines, m.renderFooter(width, pal))
+		lines = append(lines, sessionFitFinalizeLine(m.renderFooter(width, pal), width, m.privacy))
 		var sb strings.Builder
-		sb.Grow(width * height)
+		sb.Grow(width * height * 2)
 		for i, l := range lines {
-			if m.privacy >= 2 {
-				l = tuiMaskMoneyLine(l)
-			}
-			sb.WriteString(tuiFit(l, width))
+			sb.WriteString(l)
 			if i < len(lines)-1 {
 				sb.WriteByte('\n')
 			}
@@ -3562,17 +3875,19 @@ func (m *tuiModel) renderFrame(width, height int, useColor bool) string {
 	if m.sessionViewOpen {
 		sessH := height - 1 // footer (1)
 		if m.devBar != "" && height >= 6 {
-			lines = append(lines, m.renderDevBar(width, pal))
+			lines = append(lines, sessionFitFinalizeLine(m.renderDevBar(width, pal), width, m.privacy))
 			sessH--
 		}
 		if bc := m.renderBreadcrumbBar(width, pal, redactor); bc != "" && height >= 10 {
-			lines = append(lines, bc)
+			lines = append(lines, sessionFitFinalizeLine(bc, width, m.privacy))
 			sessH--
 		}
 		m.sessionViewTopRow = len(lines) + 1
+		sc := m.ensureSessionViewCache()
 		st := m.sessionViewState
 		st.Privacy = m.privacy
 		st.redactor = redactor
+		st.cache = sc
 		var lay TuiSessionViewLayout
 		sessHost := firstNonEmpty(m.sessionViewSession.Host, origHost)
 		sLines := RenderFullScreenSessionView(m.sessionViewSession, m.sessionViewSeries, sessHost, width, max(8, sessH), &st, pal, &lay)
@@ -3585,18 +3900,18 @@ func (m *tuiModel) renderFrame(width, height int, useColor bool) string {
 		if len(sLines) > sessH {
 			sLines = sLines[:sessH]
 		}
-		for len(sLines) < sessH {
-			sLines = append(sLines, "")
+		if len(sLines) < sessH {
+			blank := strings.Repeat(" ", width)
+			for len(sLines) < sessH {
+				sLines = append(sLines, blank)
+			}
 		}
 		lines = append(lines, sLines...)
-		lines = append(lines, m.renderFooter(width, pal))
+		lines = append(lines, sessionFitFinalizeLine(m.renderFooter(width, pal), width, m.privacy))
 		var sb strings.Builder
-		sb.Grow(width * height)
+		sb.Grow(width * height * 2)
 		for i, l := range lines {
-			if m.privacy >= 2 {
-				l = tuiMaskMoneyLine(l)
-			}
-			sb.WriteString(tuiFit(l, width))
+			sb.WriteString(l)
 			if i < len(lines)-1 {
 				sb.WriteByte('\n')
 			}
@@ -5312,6 +5627,46 @@ func (m *tuiModel) buildActiveActivityLines(innerW, maxRows int, pal tuiPalette)
 	return rows
 }
 
+type tuiUsageBoxCacheKey struct {
+	snapGen         uint64
+	title           string
+	right           string
+	by              string
+	fleetEnabled    bool
+	loadedFleet     bool
+	totalFleetHosts int
+	privacy         int
+	cursor          int
+	scroll          int
+	maxVisRows      int
+	width           int
+	palColor        bool
+	pending         bool
+	refreshingUsage bool
+	usageErr        string
+	numRows         int
+	totalTokens     int64
+	firstRowKey     string
+}
+
+type tuiUsageBoxCache struct {
+	ok              bool
+	key             tuiUsageBoxCacheKey
+	lines           []string
+	listStartIdx    int
+	listCount       int
+	usageBannerRows int
+	clampedCur      int
+	clampedScr      int
+}
+
+func (m *tuiModel) ensureTrendChartCache() *tuiDailyTrendCache {
+	if m.trendChartCache == nil {
+		m.trendChartCache = &tuiDailyTrendCache{}
+	}
+	return m.trendChartCache
+}
+
 // ---------------------------------------------------------------- Usage tab
 
 func (m *tuiModel) renderUsageBlocks(width, height int, pal tuiPalette) []tuiVBlock {
@@ -5406,265 +5761,315 @@ func (m *tuiModel) renderUsageBlocks(width, height int, pal tuiPalette) []tuiVBl
 		maxVisRows = len(rep.Rows)
 	}
 
-	var body []string
-	var listStartIdx, listCount int
-	usageBannerRows := 0
-	if pending {
-		scope := fmt.Sprintf("usage by %s (%s)", strings.ToUpper(by), m.sinceLabel())
-		if fa := m.filterAgent(); fa != "" {
-			if by == "model" {
-				scope = fmt.Sprintf("%s models (%s)", fa, m.sinceLabel())
-			} else {
-				scope = fmt.Sprintf("%s %s (%s)", fa, by, m.sinceLabel())
-			}
-		}
-		if m.fleetEnabled {
-			scope += " · fleet"
-		}
-		body = append(body, " "+pal.yellow+"Loading "+scope+"..."+pal.reset)
-	} else if len(rep.Rows) == 0 {
-		if usageErr != "" {
-			body = append(body, tuiWrapLine(" "+pal.red+"Error: "+usageErr+pal.reset, boxInner, " ")...)
-		} else if m.refreshingUsage || (m.fleetEnabled && !m.snap.loadedFleet) {
-			body = append(body, " "+pal.yellow+"Loading token usage..."+pal.reset)
-		} else {
-			body = append(body, " "+pal.dim+"No token usage found in this window."+pal.reset)
-		}
-	} else {
-		if usageErr != "" {
-			body = append(body, " "+pal.red+"Stale data · refresh error: "+truncateRunes(usageErr, max(12, boxInner-30))+pal.reset)
-			usageBannerRows = 1
-		}
-		visRows := max(1, maxVisRows)
-		m.clampScroll(tuiTabUsage, len(rep.Rows), visRows)
-		start := m.scroll[tuiTabUsage]
-		end := min(len(rep.Rows), start+visRows)
-		listStartIdx = start
-		listCount = end - start
-		if end-start < len(rep.Rows) {
-			if pr := tuiPageRange(start, end, len(rep.Rows)); pr != "" {
-				right = pr + " · " + right
-			}
-		}
-		totTok := max(int64(1), rep.Totals.Total)
-
-		switch {
-		case compact:
-			if boxInner >= 48 {
-				if showHosts {
-					// 1 + keyW + 1 + hostsW(9) + 1 + 8 + 1 + 6 + 1 + 9 = keyW + 37
-					hostsW := 9
-					keyW := max(8, boxInner-37)
-					body = append(body, pal.bold+fmt.Sprintf(" %-*s %-*s %8s %6s %9s", keyW, strings.ToUpper(by), hostsW, "HOSTS", "TOTAL", "TURNS", "COST")+pal.reset)
-					for i := start; i < end; i++ {
-						r := rep.Rows[i]
-						hStr := formatUsageHostsCell(r.Hosts, totalFleetHosts, hostsW)
-						line := fmt.Sprintf(" %-*s %s%-*s%s %8s %6d %9s", keyW, truncateRunes(r.Key, keyW), pal.cyan, hostsW, hStr, pal.reset, humanTokens(r.Total), r.Turns, humanCost(r.Cost, r.Unpriced))
-						body = append(body, tuiSelectRow(line, i == m.cursor[tuiTabUsage], pal))
-					}
-					t := rep.Totals
-					tHost := formatUsageHostsCell(t.Hosts, totalFleetHosts, hostsW)
-					body = append(body, fmt.Sprintf(" %s%-*s %-*s %8s %6d %9s%s", pal.bold, keyW, "TOTAL", hostsW, tHost, humanTokens(t.Total), t.Turns, humanCost(t.Cost, t.Unpriced), pal.reset))
-				} else {
-					// 1 + keyW + 1 + 8 + 1 + 6 + 1 + 9 = keyW + 27
-					keyW := max(8, boxInner-27)
-					body = append(body, pal.bold+fmt.Sprintf(" %-*s %8s %6s %9s", keyW, strings.ToUpper(by), "TOTAL", "TURNS", "COST")+pal.reset)
-					for i := start; i < end; i++ {
-						r := rep.Rows[i]
-						line := fmt.Sprintf(" %-*s %8s %6d %9s", keyW, truncateRunes(r.Key, keyW), humanTokens(r.Total), r.Turns, humanCost(r.Cost, r.Unpriced))
-						body = append(body, tuiSelectRow(line, i == m.cursor[tuiTabUsage], pal))
-					}
-					t := rep.Totals
-					body = append(body, fmt.Sprintf(" %s%-*s %8s %6d %9s%s", pal.bold, keyW, "TOTAL", humanTokens(t.Total), t.Turns, humanCost(t.Cost, t.Unpriced), pal.reset))
-				}
-			} else {
-				if showHosts {
-					// 1 + keyW + 1 + hostsW(7) + 1 + 8 + 1 + 9 = keyW + 28
-					hostsW := 7
-					keyW := max(8, boxInner-28)
-					body = append(body, pal.bold+fmt.Sprintf(" %-*s %-*s %8s %9s", keyW, strings.ToUpper(by), hostsW, "HOST", "TOTAL", "COST")+pal.reset)
-					for i := start; i < end; i++ {
-						r := rep.Rows[i]
-						hStr := formatUsageHostsCell(r.Hosts, totalFleetHosts, hostsW)
-						line := fmt.Sprintf(" %-*s %s%-*s%s %8s %9s", keyW, truncateRunes(r.Key, keyW), pal.cyan, hostsW, hStr, pal.reset, humanTokens(r.Total), humanCost(r.Cost, r.Unpriced))
-						body = append(body, tuiSelectRow(line, i == m.cursor[tuiTabUsage], pal))
-					}
-					t := rep.Totals
-					tHost := formatUsageHostsCell(t.Hosts, totalFleetHosts, hostsW)
-					body = append(body, fmt.Sprintf(" %s%-*s %-*s %8s %9s%s", pal.bold, keyW, "TOTAL", hostsW, tHost, humanTokens(t.Total), humanCost(t.Cost, t.Unpriced), pal.reset))
-				} else {
-					// 1 + keyW + 1 + 8 + 1 + 9 = keyW + 20
-					keyW := max(8, boxInner-20)
-					body = append(body, pal.bold+fmt.Sprintf(" %-*s %8s %9s", keyW, strings.ToUpper(by), "TOTAL", "COST")+pal.reset)
-					for i := start; i < end; i++ {
-						r := rep.Rows[i]
-						line := fmt.Sprintf(" %-*s %8s %9s", keyW, truncateRunes(r.Key, keyW), humanTokens(r.Total), humanCost(r.Cost, r.Unpriced))
-						body = append(body, tuiSelectRow(line, i == m.cursor[tuiTabUsage], pal))
-					}
-					t := rep.Totals
-					body = append(body, fmt.Sprintf(" %s%-*s %8s %9s%s", pal.bold, keyW, "TOTAL", humanTokens(t.Total), humanCost(t.Cost, t.Unpriced), pal.reset))
-				}
-			}
-		case medium:
-			// Medium 6-column layout (76..99 cols) so EST_COST NEVER clips at 90x26 (P1-1).
-			// Fixed numeric cols: lead(1)+1+8(IN+OUT)+1+9(CACHE_R)+1+9(TOTAL)+1+7(TURNS)+1+10(EST_COST) = 49
-			hostsW := 0
-			fixed := 49
-			if showHosts {
-				hostsW = 10
-				fixed += hostsW + 1
-			}
-			keyNeed := 12
-			for i := start; i < end; i++ {
-				if l := utf8.RuneCountInString(rep.Rows[i].Key); l > keyNeed {
-					keyNeed = l
-				}
-			}
-			maxKey := max(10, boxInner-fixed-1)
-			keyW := min(max(12, keyNeed), maxKey)
-			barW := 0
-			if rem := boxInner - (keyW + fixed) - 2; rem >= 8 {
-				barW = min(16, rem)
-			}
-			var hdr string
-			if showHosts {
-				hdr = fmt.Sprintf(" %-*s %-*s %8s %9s %9s %7s %10s",
-					keyW, strings.ToUpper(by), hostsW, "HOSTS", "IN+OUT", "CACHE_R", "TOTAL", "TURNS", "EST_COST")
-			} else {
-				hdr = fmt.Sprintf(" %-*s %8s %9s %9s %7s %10s",
-					keyW, strings.ToUpper(by), "IN+OUT", "CACHE_R", "TOTAL", "TURNS", "EST_COST")
-			}
-			if barW > 0 {
-				hdr += "  SHARE"
-			}
-			body = append(body, pal.bold+hdr+pal.reset)
-			for i := start; i < end; i++ {
-				r := rep.Rows[i]
-				var line string
-				if showHosts {
-					hStr := formatUsageHostsCell(r.Hosts, totalFleetHosts, hostsW)
-					line = fmt.Sprintf(" %-*s %s%-*s%s %8s %9s %9s %7d %10s",
-						keyW, truncateRunes(r.Key, keyW), pal.cyan, hostsW, hStr, pal.reset,
-						humanTokens(r.Input+r.Output), humanTokens(r.CacheRead),
-						humanTokens(r.Total), r.Turns, humanCost(r.Cost, r.Unpriced))
-				} else {
-					line = fmt.Sprintf(" %-*s %8s %9s %9s %7d %10s",
-						keyW, truncateRunes(r.Key, keyW),
-						humanTokens(r.Input+r.Output), humanTokens(r.CacheRead),
-						humanTokens(r.Total), r.Turns, humanCost(r.Cost, r.Unpriced))
-				}
-				if barW > 0 {
-					line += "  " + tuiMeter(float64(r.Total)/float64(totTok), barW, pal, false)
-				}
-				body = append(body, tuiSelectRow(line, i == m.cursor[tuiTabUsage], pal))
-			}
-			t := rep.Totals
-			if showHosts {
-				tHost := formatUsageHostsCell(t.Hosts, totalFleetHosts, hostsW)
-				body = append(body, fmt.Sprintf(" %s%-*s %-*s %8s %9s %9s %7d %10s%s",
-					pal.bold, keyW, "TOTAL", hostsW, tHost,
-					humanTokens(t.Input+t.Output), humanTokens(t.CacheRead),
-					humanTokens(t.Total), t.Turns, humanCost(t.Cost, t.Unpriced), pal.reset))
-			} else {
-				body = append(body, fmt.Sprintf(" %s%-*s %8s %9s %9s %7d %10s%s",
-					pal.bold, keyW, "TOTAL",
-					humanTokens(t.Input+t.Output), humanTokens(t.CacheRead),
-					humanTokens(t.Total), t.Turns, humanCost(t.Cost, t.Unpriced), pal.reset))
-			}
-		default:
-			// Wide layout (>=100 cols): exact fixed width = keyW + fixed <= boxInner-1.
-			hostsW := 0
-			fixed := 68
-			if showHosts {
-				hostsW = 10
-				for i := start; i < end; i++ {
-					if l := utf8.RuneCountInString(formatUsageHostsCell(rep.Rows[i].Hosts, totalFleetHosts, 14)); l > hostsW {
-						hostsW = l
-					}
-				}
-				hostsW = min(hostsW, 14)
-				if boxInner < 110 {
-					hostsW = min(hostsW, 10)
-				}
-				fixed += hostsW + 1
-			}
-			keyNeed := 18
-			for i := start; i < end; i++ {
-				if l := utf8.RuneCountInString(rep.Rows[i].Key); l > keyNeed {
-					keyNeed = l
-				}
-			}
-			maxKey := max(12, boxInner-fixed-1)
-			keyW := min(max(20, keyNeed), maxKey)
-			barW := 0
-			if rem := boxInner - (keyW + fixed) - 2; rem >= 8 {
-				barW = min(24, rem)
-			}
-			var hdr string
-			if showHosts {
-				hdr = fmt.Sprintf(" %-*s %-*s %8s %8s %9s %9s %9s %7s %10s",
-					keyW, strings.ToUpper(by), hostsW, "HOSTS", "INPUT", "OUTPUT", "CACHE_R", "CACHE_W", "TOTAL", "TURNS", "EST_COST")
-			} else {
-				hdr = fmt.Sprintf(" %-*s %8s %8s %9s %9s %9s %7s %10s",
-					keyW, strings.ToUpper(by), "INPUT", "OUTPUT", "CACHE_R", "CACHE_W", "TOTAL", "TURNS", "EST_COST")
-			}
-			if barW > 0 {
-				hdr += "  SHARE"
-			}
-			body = append(body, pal.bold+hdr+pal.reset)
-			for i := start; i < end; i++ {
-				r := rep.Rows[i]
-				var line string
-				if showHosts {
-					hStr := formatUsageHostsCell(r.Hosts, totalFleetHosts, hostsW)
-					line = fmt.Sprintf(" %-*s %s%-*s%s %8s %8s %9s %9s %9s %7d %10s",
-						keyW, truncateRunes(r.Key, keyW), pal.cyan, hostsW, hStr, pal.reset,
-						humanTokens(r.Input), humanTokens(r.Output),
-						humanTokens(r.CacheRead), humanTokens(r.CacheWrite),
-						humanTokens(r.Total), r.Turns, humanCost(r.Cost, r.Unpriced))
-				} else {
-					line = fmt.Sprintf(" %-*s %8s %8s %9s %9s %9s %7d %10s",
-						keyW, truncateRunes(r.Key, keyW),
-						humanTokens(r.Input), humanTokens(r.Output),
-						humanTokens(r.CacheRead), humanTokens(r.CacheWrite),
-						humanTokens(r.Total), r.Turns, humanCost(r.Cost, r.Unpriced))
-				}
-				if barW > 0 {
-					line += "  " + tuiMeter(float64(r.Total)/float64(totTok), barW, pal, false)
-				}
-				body = append(body, tuiSelectRow(line, i == m.cursor[tuiTabUsage], pal))
-			}
-			t := rep.Totals
-			if showHosts {
-				tHost := formatUsageHostsCell(t.Hosts, totalFleetHosts, hostsW)
-				body = append(body, fmt.Sprintf(" %s%-*s %-*s %8s %8s %9s %9s %9s %7d %10s%s",
-					pal.bold, keyW, "TOTAL", hostsW, tHost,
-					humanTokens(t.Input), humanTokens(t.Output),
-					humanTokens(t.CacheRead), humanTokens(t.CacheWrite),
-					humanTokens(t.Total), t.Turns, humanCost(t.Cost, t.Unpriced), pal.reset))
-			} else {
-				body = append(body, fmt.Sprintf(" %s%-*s %8s %8s %9s %9s %9s %7d %10s%s",
-					pal.bold, keyW, "TOTAL",
-					humanTokens(t.Input), humanTokens(t.Output),
-					humanTokens(t.CacheRead), humanTokens(t.CacheWrite),
-					humanTokens(t.Total), t.Turns, humanCost(t.Cost, t.Unpriced), pal.reset))
-			}
-		}
-	}
-
 	var blocks []tuiVBlock
-	usageBox := tuiBox(title, right, body, width, pal)
-	blocks = append(blocks, tuiVBlock{
-		kind:         "list",
-		title:        title,
-		tab:          tuiTabUsage,
-		lines:        usageBox,
-		hasList:      listCount > 0,
-		listRowOff:   2 + usageBannerRows, // border(1) + optional banner + table header(1)
-		listStartIdx: listStartIdx,
-		listCount:    listCount,
-		listTotal:    len(rep.Rows),
-	})
+	uCacheKey := tuiUsageBoxCacheKey{
+		snapGen:         m.snapGen,
+		title:           title,
+		right:           right,
+		by:              by,
+		fleetEnabled:    m.fleetEnabled,
+		loadedFleet:     m.snap.loadedFleet,
+		totalFleetHosts: totalFleetHosts,
+		privacy:         m.privacy,
+		cursor:          m.cursor[tuiTabUsage],
+		scroll:          m.scroll[tuiTabUsage],
+		maxVisRows:      maxVisRows,
+		width:           width,
+		palColor:        pal.color,
+		pending:         pending,
+		refreshingUsage: m.refreshingUsage,
+		usageErr:        usageErr,
+		numRows:         len(rep.Rows),
+		totalTokens:     rep.Totals.Total,
+	}
+	if len(rep.Rows) > 0 {
+		uCacheKey.firstRowKey = rep.Rows[0].Key
+	}
+	if m.usageBoxCache != nil && m.usageBoxCache.ok && m.usageBoxCache.key == uCacheKey {
+		m.cursor[tuiTabUsage] = m.usageBoxCache.clampedCur
+		m.scroll[tuiTabUsage] = m.usageBoxCache.clampedScr
+		blocks = append(blocks, tuiVBlock{
+			kind:         "list",
+			title:        title,
+			tab:          tuiTabUsage,
+			lines:        m.usageBoxCache.lines,
+			hasList:      m.usageBoxCache.listCount > 0,
+			listRowOff:   2 + m.usageBoxCache.usageBannerRows, // border(1) + optional banner + table header(1)
+			listStartIdx: m.usageBoxCache.listStartIdx,
+			listCount:    m.usageBoxCache.listCount,
+			listTotal:    len(rep.Rows),
+		})
+	} else {
+		var body []string
+		var listStartIdx, listCount int
+		usageBannerRows := 0
+		if pending {
+			scope := fmt.Sprintf("usage by %s (%s)", strings.ToUpper(by), m.sinceLabel())
+			if fa := m.filterAgent(); fa != "" {
+				if by == "model" {
+					scope = fmt.Sprintf("%s models (%s)", fa, m.sinceLabel())
+				} else {
+					scope = fmt.Sprintf("%s %s (%s)", fa, by, m.sinceLabel())
+				}
+			}
+			if m.fleetEnabled {
+				scope += " · fleet"
+			}
+			body = append(body, " "+pal.yellow+"Loading "+scope+"..."+pal.reset)
+		} else if len(rep.Rows) == 0 {
+			if usageErr != "" {
+				body = append(body, tuiWrapLine(" "+pal.red+"Error: "+usageErr+pal.reset, boxInner, " ")...)
+			} else if m.refreshingUsage || (m.fleetEnabled && !m.snap.loadedFleet) {
+				body = append(body, " "+pal.yellow+"Loading token usage..."+pal.reset)
+			} else {
+				body = append(body, " "+pal.dim+"No token usage found in this window."+pal.reset)
+			}
+		} else {
+			if usageErr != "" {
+				body = append(body, " "+pal.red+"Stale data · refresh error: "+truncateRunes(usageErr, max(12, boxInner-30))+pal.reset)
+				usageBannerRows = 1
+			}
+			visRows := max(1, maxVisRows)
+			m.clampScroll(tuiTabUsage, len(rep.Rows), visRows)
+			start := m.scroll[tuiTabUsage]
+			end := min(len(rep.Rows), start+visRows)
+			listStartIdx = start
+			listCount = end - start
+			if end-start < len(rep.Rows) {
+				if pr := tuiPageRange(start, end, len(rep.Rows)); pr != "" {
+					right = pr + " · " + right
+				}
+			}
+			totTok := max(int64(1), rep.Totals.Total)
+
+			switch {
+			case compact:
+				if boxInner >= 48 {
+					if showHosts {
+						// 1 + keyW + 1 + hostsW(9) + 1 + 8 + 1 + 6 + 1 + 9 = keyW + 37
+						hostsW := 9
+						keyW := max(8, boxInner-37)
+						body = append(body, pal.bold+fmt.Sprintf(" %-*s %-*s %8s %6s %9s", keyW, strings.ToUpper(by), hostsW, "HOSTS", "TOTAL", "TURNS", "COST")+pal.reset)
+						for i := start; i < end; i++ {
+							r := rep.Rows[i]
+							hStr := formatUsageHostsCell(r.Hosts, totalFleetHosts, hostsW)
+							line := fmt.Sprintf(" %-*s %s%-*s%s %8s %6d %9s", keyW, truncateRunes(r.Key, keyW), pal.cyan, hostsW, hStr, pal.reset, humanTokens(r.Total), r.Turns, humanCost(r.Cost, r.Unpriced))
+							body = append(body, tuiSelectRow(line, i == m.cursor[tuiTabUsage], pal))
+						}
+						t := rep.Totals
+						tHost := formatUsageHostsCell(t.Hosts, totalFleetHosts, hostsW)
+						body = append(body, fmt.Sprintf(" %s%-*s %-*s %8s %6d %9s%s", pal.bold, keyW, "TOTAL", hostsW, tHost, humanTokens(t.Total), t.Turns, humanCost(t.Cost, t.Unpriced), pal.reset))
+					} else {
+						// 1 + keyW + 1 + 8 + 1 + 6 + 1 + 9 = keyW + 27
+						keyW := max(8, boxInner-27)
+						body = append(body, pal.bold+fmt.Sprintf(" %-*s %8s %6s %9s", keyW, strings.ToUpper(by), "TOTAL", "TURNS", "COST")+pal.reset)
+						for i := start; i < end; i++ {
+							r := rep.Rows[i]
+							line := fmt.Sprintf(" %-*s %8s %6d %9s", keyW, truncateRunes(r.Key, keyW), humanTokens(r.Total), r.Turns, humanCost(r.Cost, r.Unpriced))
+							body = append(body, tuiSelectRow(line, i == m.cursor[tuiTabUsage], pal))
+						}
+						t := rep.Totals
+						body = append(body, fmt.Sprintf(" %s%-*s %8s %6d %9s%s", pal.bold, keyW, "TOTAL", humanTokens(t.Total), t.Turns, humanCost(t.Cost, t.Unpriced), pal.reset))
+					}
+				} else {
+					if showHosts {
+						// 1 + keyW + 1 + hostsW(7) + 1 + 8 + 1 + 9 = keyW + 28
+						hostsW := 7
+						keyW := max(8, boxInner-28)
+						body = append(body, pal.bold+fmt.Sprintf(" %-*s %-*s %8s %9s", keyW, strings.ToUpper(by), hostsW, "HOST", "TOTAL", "COST")+pal.reset)
+						for i := start; i < end; i++ {
+							r := rep.Rows[i]
+							hStr := formatUsageHostsCell(r.Hosts, totalFleetHosts, hostsW)
+							line := fmt.Sprintf(" %-*s %s%-*s%s %8s %9s", keyW, truncateRunes(r.Key, keyW), pal.cyan, hostsW, hStr, pal.reset, humanTokens(r.Total), humanCost(r.Cost, r.Unpriced))
+							body = append(body, tuiSelectRow(line, i == m.cursor[tuiTabUsage], pal))
+						}
+						t := rep.Totals
+						tHost := formatUsageHostsCell(t.Hosts, totalFleetHosts, hostsW)
+						body = append(body, fmt.Sprintf(" %s%-*s %-*s %8s %9s%s", pal.bold, keyW, "TOTAL", hostsW, tHost, humanTokens(t.Total), humanCost(t.Cost, t.Unpriced), pal.reset))
+					} else {
+						// 1 + keyW + 1 + 8 + 1 + 9 = keyW + 20
+						keyW := max(8, boxInner-20)
+						body = append(body, pal.bold+fmt.Sprintf(" %-*s %8s %9s", keyW, strings.ToUpper(by), "TOTAL", "COST")+pal.reset)
+						for i := start; i < end; i++ {
+							r := rep.Rows[i]
+							line := fmt.Sprintf(" %-*s %8s %9s", keyW, truncateRunes(r.Key, keyW), humanTokens(r.Total), humanCost(r.Cost, r.Unpriced))
+							body = append(body, tuiSelectRow(line, i == m.cursor[tuiTabUsage], pal))
+						}
+						t := rep.Totals
+						body = append(body, fmt.Sprintf(" %s%-*s %8s %9s%s", pal.bold, keyW, "TOTAL", humanTokens(t.Total), humanCost(t.Cost, t.Unpriced), pal.reset))
+					}
+				}
+			case medium:
+				// Medium 6-column layout (76..99 cols) so EST_COST NEVER clips at 90x26 (P1-1).
+				// Fixed numeric cols: lead(1)+1+8(IN+OUT)+1+9(CACHE_R)+1+9(TOTAL)+1+7(TURNS)+1+10(EST_COST) = 49
+				hostsW := 0
+				fixed := 49
+				if showHosts {
+					hostsW = 10
+					fixed += hostsW + 1
+				}
+				keyNeed := 12
+				for i := start; i < end; i++ {
+					if l := utf8.RuneCountInString(rep.Rows[i].Key); l > keyNeed {
+						keyNeed = l
+					}
+				}
+				maxKey := max(10, boxInner-fixed-1)
+				keyW := min(max(12, keyNeed), maxKey)
+				barW := 0
+				if rem := boxInner - (keyW + fixed) - 2; rem >= 8 {
+					barW = min(16, rem)
+				}
+				var hdr string
+				if showHosts {
+					hdr = fmt.Sprintf(" %-*s %-*s %8s %9s %9s %7s %10s",
+						keyW, strings.ToUpper(by), hostsW, "HOSTS", "IN+OUT", "CACHE_R", "TOTAL", "TURNS", "EST_COST")
+				} else {
+					hdr = fmt.Sprintf(" %-*s %8s %9s %9s %7s %10s",
+						keyW, strings.ToUpper(by), "IN+OUT", "CACHE_R", "TOTAL", "TURNS", "EST_COST")
+				}
+				if barW > 0 {
+					hdr += "  SHARE"
+				}
+				body = append(body, pal.bold+hdr+pal.reset)
+				for i := start; i < end; i++ {
+					r := rep.Rows[i]
+					var line string
+					if showHosts {
+						hStr := formatUsageHostsCell(r.Hosts, totalFleetHosts, hostsW)
+						line = fmt.Sprintf(" %-*s %s%-*s%s %8s %9s %9s %7d %10s",
+							keyW, truncateRunes(r.Key, keyW), pal.cyan, hostsW, hStr, pal.reset,
+							humanTokens(r.Input+r.Output), humanTokens(r.CacheRead),
+							humanTokens(r.Total), r.Turns, humanCost(r.Cost, r.Unpriced))
+					} else {
+						line = fmt.Sprintf(" %-*s %8s %9s %9s %7d %10s",
+							keyW, truncateRunes(r.Key, keyW),
+							humanTokens(r.Input+r.Output), humanTokens(r.CacheRead),
+							humanTokens(r.Total), r.Turns, humanCost(r.Cost, r.Unpriced))
+					}
+					if barW > 0 {
+						line += "  " + tuiMeter(float64(r.Total)/float64(totTok), barW, pal, false)
+					}
+					body = append(body, tuiSelectRow(line, i == m.cursor[tuiTabUsage], pal))
+				}
+				t := rep.Totals
+				if showHosts {
+					tHost := formatUsageHostsCell(t.Hosts, totalFleetHosts, hostsW)
+					body = append(body, fmt.Sprintf(" %s%-*s %-*s %8s %9s %9s %7d %10s%s",
+						pal.bold, keyW, "TOTAL", hostsW, tHost,
+						humanTokens(t.Input+t.Output), humanTokens(t.CacheRead),
+						humanTokens(t.Total), t.Turns, humanCost(t.Cost, t.Unpriced), pal.reset))
+				} else {
+					body = append(body, fmt.Sprintf(" %s%-*s %8s %9s %9s %7d %10s%s",
+						pal.bold, keyW, "TOTAL",
+						humanTokens(t.Input+t.Output), humanTokens(t.CacheRead),
+						humanTokens(t.Total), t.Turns, humanCost(t.Cost, t.Unpriced), pal.reset))
+				}
+			default:
+				// Wide layout (>=100 cols): exact fixed width = keyW + fixed <= boxInner-1.
+				hostsW := 0
+				fixed := 68
+				if showHosts {
+					hostsW = 10
+					for i := start; i < end; i++ {
+						if l := utf8.RuneCountInString(formatUsageHostsCell(rep.Rows[i].Hosts, totalFleetHosts, 14)); l > hostsW {
+							hostsW = l
+						}
+					}
+					hostsW = min(hostsW, 14)
+					if boxInner < 110 {
+						hostsW = min(hostsW, 10)
+					}
+					fixed += hostsW + 1
+				}
+				keyNeed := 18
+				for i := start; i < end; i++ {
+					if l := utf8.RuneCountInString(rep.Rows[i].Key); l > keyNeed {
+						keyNeed = l
+					}
+				}
+				maxKey := max(12, boxInner-fixed-1)
+				keyW := min(max(20, keyNeed), maxKey)
+				barW := 0
+				if rem := boxInner - (keyW + fixed) - 2; rem >= 8 {
+					barW = min(24, rem)
+				}
+				var hdr string
+				if showHosts {
+					hdr = fmt.Sprintf(" %-*s %-*s %8s %8s %9s %9s %9s %7s %10s",
+						keyW, strings.ToUpper(by), hostsW, "HOSTS", "INPUT", "OUTPUT", "CACHE_R", "CACHE_W", "TOTAL", "TURNS", "EST_COST")
+				} else {
+					hdr = fmt.Sprintf(" %-*s %8s %8s %9s %9s %9s %7s %10s",
+						keyW, strings.ToUpper(by), "INPUT", "OUTPUT", "CACHE_R", "CACHE_W", "TOTAL", "TURNS", "EST_COST")
+				}
+				if barW > 0 {
+					hdr += "  SHARE"
+				}
+				body = append(body, pal.bold+hdr+pal.reset)
+				for i := start; i < end; i++ {
+					r := rep.Rows[i]
+					var line string
+					if showHosts {
+						hStr := formatUsageHostsCell(r.Hosts, totalFleetHosts, hostsW)
+						line = fmt.Sprintf(" %-*s %s%-*s%s %8s %8s %9s %9s %9s %7d %10s",
+							keyW, truncateRunes(r.Key, keyW), pal.cyan, hostsW, hStr, pal.reset,
+							humanTokens(r.Input), humanTokens(r.Output),
+							humanTokens(r.CacheRead), humanTokens(r.CacheWrite),
+							humanTokens(r.Total), r.Turns, humanCost(r.Cost, r.Unpriced))
+					} else {
+						line = fmt.Sprintf(" %-*s %8s %8s %9s %9s %9s %7d %10s",
+							keyW, truncateRunes(r.Key, keyW),
+							humanTokens(r.Input), humanTokens(r.Output),
+							humanTokens(r.CacheRead), humanTokens(r.CacheWrite),
+							humanTokens(r.Total), r.Turns, humanCost(r.Cost, r.Unpriced))
+					}
+					if barW > 0 {
+						line += "  " + tuiMeter(float64(r.Total)/float64(totTok), barW, pal, false)
+					}
+					body = append(body, tuiSelectRow(line, i == m.cursor[tuiTabUsage], pal))
+				}
+				t := rep.Totals
+				if showHosts {
+					tHost := formatUsageHostsCell(t.Hosts, totalFleetHosts, hostsW)
+					body = append(body, fmt.Sprintf(" %s%-*s %-*s %8s %8s %9s %9s %9s %7d %10s%s",
+						pal.bold, keyW, "TOTAL", hostsW, tHost,
+						humanTokens(t.Input), humanTokens(t.Output),
+						humanTokens(t.CacheRead), humanTokens(t.CacheWrite),
+						humanTokens(t.Total), t.Turns, humanCost(t.Cost, t.Unpriced), pal.reset))
+				} else {
+					body = append(body, fmt.Sprintf(" %s%-*s %8s %8s %9s %9s %9s %7d %10s%s",
+						pal.bold, keyW, "TOTAL",
+						humanTokens(t.Input), humanTokens(t.Output),
+						humanTokens(t.CacheRead), humanTokens(t.CacheWrite),
+						humanTokens(t.Total), t.Turns, humanCost(t.Cost, t.Unpriced), pal.reset))
+				}
+			}
+		}
+
+		usageBox := tuiBox(title, right, body, width, pal)
+		if m.usageBoxCache == nil {
+			m.usageBoxCache = &tuiUsageBoxCache{}
+		}
+		m.usageBoxCache.ok = true
+		m.usageBoxCache.key = uCacheKey
+		m.usageBoxCache.lines = usageBox
+		m.usageBoxCache.listStartIdx = listStartIdx
+		m.usageBoxCache.listCount = listCount
+		m.usageBoxCache.usageBannerRows = usageBannerRows
+		m.usageBoxCache.clampedCur = m.cursor[tuiTabUsage]
+		m.usageBoxCache.clampedScr = m.scroll[tuiTabUsage]
+		blocks = append(blocks, tuiVBlock{
+			kind:         "list",
+			title:        title,
+			tab:          tuiTabUsage,
+			lines:        usageBox,
+			hasList:      listCount > 0,
+			listRowOff:   2 + usageBannerRows, // border(1) + optional banner + table header(1)
+			listStartIdx: listStartIdx,
+			listCount:    listCount,
+			listTotal:    len(rep.Rows),
+		})
+	}
 
 	if showTrend {
 		trendPending := pending && (len(daily) == 0 || m.snap.usageAgent != m.filterAgent() || m.snap.usageFleet != m.fleetEnabled)
@@ -5743,10 +6148,13 @@ func (m *tuiModel) renderUsageBlocks(width, height int, pal tuiPalette) []tuiVBl
 			if selDayIdx >= 0 && m.trendHoverCol >= 0 {
 				hoverCol = m.trendHoverCol
 			}
-			chartLines, prefixW, plotW := RenderDailyBarChartWithCursorCol(daily, byCost, chartW, chartH, selDayIdx, hoverCol, pal)
+			chartLines, prefixW, plotW := m.ensureTrendChartCache().Render(daily, byCost, chartW, chartH, selDayIdx, hoverCol, pal)
 			plotLineCount := len(chartLines)
 			if selDayIdx >= 0 {
-				chartLines = append(chartLines, FormatDailyInspectLine(daily[selDayIdx], m.trendPinned, chartW, pal))
+				withInspect := make([]string, len(chartLines)+1)
+				copy(withInspect, chartLines)
+				withInspect[len(chartLines)] = FormatDailyInspectLine(daily[selDayIdx], m.trendPinned, chartW, pal)
+				chartLines = withInspect
 			}
 			trendBox := tuiBox(trendTitle, chartRight, chartLines, width, pal)
 			blk := tuiVBlock{
@@ -8152,21 +8560,93 @@ func cmdTUI(a *Args) error {
 	tuiCtx, tuiCancel := context.WithCancel(context.Background())
 	defer tuiCancel()
 
-	keyCh := make(chan tuiKeyEvent, 32)
+	rawCh := make(chan []byte, 64)
 	go func() {
-		buf := make([]byte, 64)
+		defer close(rawCh)
+		buf := make([]byte, 4096)
 		for {
 			n, err := os.Stdin.Read(buf)
 			if n > 0 {
-				for _, ev := range tuiDecodeKeys(string(buf[:n])) {
+				chunk := make([]byte, n)
+				copy(chunk, buf[:n])
+				select {
+				case rawCh <- chunk:
+				case <-tuiCtx.Done():
+					return
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	keyCh := make(chan tuiKeyEvent, 256)
+	go func() {
+		defer close(keyCh)
+		var pending []byte
+		var flushTimer *time.Timer
+		var flushC <-chan time.Time
+		stopTimer := func() {
+			if flushTimer != nil {
+				if !flushTimer.Stop() {
+					select {
+					case <-flushTimer.C:
+					default:
+					}
+				}
+				flushTimer = nil
+				flushC = nil
+			}
+		}
+		armTimer := func() {
+			stopTimer()
+			flushTimer = time.NewTimer(tuiEscFlushDelay)
+			flushC = flushTimer.C
+		}
+		defer stopTimer()
+		for {
+			select {
+			case <-tuiCtx.Done():
+				return
+			case chunk, ok := <-rawCh:
+				if !ok {
+					stopTimer()
+					if len(pending) > 0 {
+						evs, _ := tuiDecodeKeysStream(pending, true)
+						for _, ev := range evs {
+							if !tuiSendOrCancel(tuiCtx, keyCh, ev) {
+								return
+							}
+						}
+					}
+					return
+				}
+				pending = append(pending, chunk...)
+				evs, rest := tuiDecodeKeysStream(pending, false)
+				pending = rest
+				for _, ev := range evs {
 					if !tuiSendOrCancel(tuiCtx, keyCh, ev) {
 						return
 					}
 				}
-			}
-			if err != nil {
-				close(keyCh)
-				return
+				if len(pending) > 0 {
+					armTimer()
+				} else {
+					stopTimer()
+				}
+			case <-flushC:
+				flushTimer = nil
+				flushC = nil
+				if len(pending) > 0 {
+					evs, _ := tuiDecodeKeysStream(pending, true)
+					pending = nil
+					for _, ev := range evs {
+						if !tuiSendOrCancel(tuiCtx, keyCh, ev) {
+							return
+						}
+					}
+				}
 			}
 		}
 	}()
@@ -8476,120 +8956,145 @@ func cmdTUI(a *Args) error {
 	defer ticker.Stop()
 
 	useColor := !a.NoColor && os.Getenv("NO_COLOR") == ""
+	flusher := &tuiFrameFlusher{}
 	draw := func() {
 		w, h := tuiTermSize(os.Stdout)
 		frame := m.renderFrame(w, h, useColor)
-		_, _ = io.WriteString(os.Stdout, "\x1b[H"+strings.ReplaceAll(frame, "\n", "\r\n"))
+		if payload := flusher.FormatFlush(frame, w, h); payload != "" {
+			_, _ = io.WriteString(os.Stdout, payload)
+		}
 	}
 	draw()
 
+	var pendingEv *tuiKeyEvent
+	processKeyEvent := func(first tuiKeyEvent) {
+		batch, nextPending := tuiCoalesceKeyBatch(first, keyCh)
+		pendingEv = nextPending
+		var anyDirty, requery, refresh, forceQ bool
+		for _, ev := range batch {
+			d, req, ref, fq := m.handleKeyDirty(ev)
+			anyDirty = anyDirty || d
+			requery = requery || req
+			refresh = refresh || ref
+			forceQ = forceQ || fq
+			if m.quit {
+				return
+			}
+		}
+		if !anyDirty && !requery && !refresh && !forceQ {
+			return
+		}
+		if requery {
+			handled, needBg := m.tryInstantUsageRequery(time.Now().Unix())
+			if !handled {
+				startUsageRefresh(false, true)
+			} else if needBg && !m.refreshingUsage {
+				startUsageRefresh(false, false)
+			}
+		} else if ((m.tab == tuiTabSessions && !m.linkedScopeMatches()) ||
+			(m.tab == tuiTabLeases && !m.jobsScopeMatches())) &&
+			m.snap.loadedUsage && !m.refreshingUsage {
+			// Window, agent, or fleet scope changed via instant rollup while on another
+			// tab; refresh linked sessions/jobs immediately upon entering 4:Sessions or 5:Jobs.
+			startUsageRefresh(false, false)
+		}
+		if refresh {
+			flusher.Reset()
+			if m.fleetCache != nil {
+				m.fleetCache.Invalidate()
+			}
+			clearRemoteBedsideCache()
+			startStatusRefresh()
+			startUsageRefresh(true, false)
+			startStorageScan()
+			nowRef := time.Now().Unix()
+			orgCreditsTTL = orgCreditsCacheTTL()
+			cachedQ, cachedAt := tuiFetchCachedQuotas(cfg, nowRef)
+			if m.fleetEnabled && m.snap.fleet != nil {
+				if !m.fleetIncludesLocal() {
+					m.snap.quotas = append([]AccountQuota(nil), m.snap.fleet.Quotas...)
+				} else if len(m.snap.fleet.Quotas) > 0 {
+					merged, newest := tuiMergeFleetAndLocalQuotas(m.snap.fleet.Quotas, cachedQ, m.snap.host, false)
+					m.snap.quotas = merged
+					if newest > 0 {
+						m.snap.quotaAt = newest
+					} else {
+						m.snap.quotaAt = cachedAt
+					}
+				} else {
+					m.snap.quotas, m.snap.quotaAt = cachedQ, cachedAt
+				}
+			} else if !m.fleetEnabled || m.fleetIncludesLocal() {
+				m.snap.quotas, m.snap.quotaAt = cachedQ, cachedAt
+			}
+			m.localQuotas = append([]AccountQuota(nil), cachedQ...)
+			m.snap.providerStatus = LoadProviderStatusCache("")
+			cachedCredits := CachedOrgCreditsSummary("")
+			m.localOrgCredits = cachedCredits
+			if m.fleetEnabled && m.snap.fleet != nil {
+				incLocal := m.fleetIncludesLocal()
+				if m.snap.fleet.OrgCredits != nil && len(m.snap.fleet.OrgCredits.Accounts) > 0 {
+					m.snap.orgCredits = tuiMergeFleetAndLocalOrgCredits(m.snap.fleet.OrgCredits, cachedCredits, m.snap.host, incLocal)
+				} else if !incLocal {
+					m.snap.orgCredits = nil
+				} else {
+					m.snap.orgCredits = cachedCredits
+				}
+			} else if !m.fleetEnabled || m.fleetIncludesLocal() {
+				m.snap.orgCredits = cachedCredits
+			}
+			m.snap.now = nowRef
+			m.bumpSnapGen()
+			if m.shouldRefreshQuota(nowRef) {
+				startQuotaRefresh(false)
+			}
+			if m.shouldRefreshProviderStatus(nowRef) {
+				startProviderStatusRefresh(false)
+			}
+			if m.shouldRefreshOrgCredits(nowRef, orgCreditsTTL) {
+				startOrgCreditsRefresh(false)
+			}
+		}
+		if forceQ {
+			orgCreditsTTL = orgCreditsCacheTTL()
+			startQuotaRefresh(true)
+			startProviderStatusRefresh(true)
+			startOrgCreditsRefresh(true)
+		}
+		if m.sessionViewOpen && m.sessionViewNeedsFetch {
+			startSessionSeriesFetch()
+		}
+		if m.jobViewOpen && m.jobViewNeedsFetch {
+			startJobSeriesFetch()
+		}
+		// If another non-batchable event is already waiting, handle it before painting
+		// when this batch was pure motion so we never paint a stale intermediate frame.
+		if pendingEv != nil && len(batch) == 1 && tuiIsPureMouseMotion(batch[0]) && !requery && !refresh && !forceQ {
+			return
+		}
+		draw()
+	}
+
 	tickCount := 0
 	for !m.quit {
+		if pendingEv != nil {
+			ev := *pendingEv
+			pendingEv = nil
+			processKeyEvent(ev)
+			continue
+		}
 		select {
 		case <-sigCh:
 			m.quit = true
 		case <-resizeCh:
+			flusher.Reset()
 			draw()
 		case ev, ok := <-keyCh:
 			if !ok {
 				m.quit = true
 				break
 			}
-			isMotion := ev.kind == keyMouse && ev.mouseBtn&32 != 0
-			prevTrendDay := m.trendDayIdx
-			prevTrendCol := m.trendHoverCol
-			prevScrubCol := m.sessionViewState.ScrubCol
-			prevJobScrubCol := m.jobViewState.ScrubCol
-			requery, refresh, forceQ := m.handleKey(ev)
-			if m.quit {
-				break
-			}
-			if isMotion && m.trendDayIdx == prevTrendDay && m.trendHoverCol == prevTrendCol && m.sessionViewState.ScrubCol == prevScrubCol && m.jobViewState.ScrubCol == prevJobScrubCol {
-				continue
-			}
-			if requery {
-				handled, needBg := m.tryInstantUsageRequery(time.Now().Unix())
-				if !handled {
-					startUsageRefresh(false, true)
-				} else if needBg && !m.refreshingUsage {
-					startUsageRefresh(false, false)
-				}
-			} else if ((m.tab == tuiTabSessions && !m.linkedScopeMatches()) ||
-				(m.tab == tuiTabLeases && !m.jobsScopeMatches())) &&
-				m.snap.loadedUsage && !m.refreshingUsage {
-				// Window, agent, or fleet scope changed via instant rollup while on another
-				// tab; refresh linked sessions/jobs immediately upon entering 4:Sessions or 5:Jobs.
-				startUsageRefresh(false, false)
-			}
-			if refresh {
-				if m.fleetCache != nil {
-					m.fleetCache.Invalidate()
-				}
-				clearRemoteBedsideCache()
-				startStatusRefresh()
-				startUsageRefresh(true, false)
-				startStorageScan()
-				nowRef := time.Now().Unix()
-				orgCreditsTTL = orgCreditsCacheTTL()
-				cachedQ, cachedAt := tuiFetchCachedQuotas(cfg, nowRef)
-				if m.fleetEnabled && m.snap.fleet != nil {
-					if !m.fleetIncludesLocal() {
-						m.snap.quotas = append([]AccountQuota(nil), m.snap.fleet.Quotas...)
-					} else if len(m.snap.fleet.Quotas) > 0 {
-						merged, newest := tuiMergeFleetAndLocalQuotas(m.snap.fleet.Quotas, cachedQ, m.snap.host, false)
-						m.snap.quotas = merged
-						if newest > 0 {
-							m.snap.quotaAt = newest
-						} else {
-							m.snap.quotaAt = cachedAt
-						}
-					} else {
-						m.snap.quotas, m.snap.quotaAt = cachedQ, cachedAt
-					}
-				} else if !m.fleetEnabled || m.fleetIncludesLocal() {
-					m.snap.quotas, m.snap.quotaAt = cachedQ, cachedAt
-				}
-				m.localQuotas = append([]AccountQuota(nil), cachedQ...)
-				m.snap.providerStatus = LoadProviderStatusCache("")
-				cachedCredits := CachedOrgCreditsSummary("")
-				m.localOrgCredits = cachedCredits
-				if m.fleetEnabled && m.snap.fleet != nil {
-					incLocal := m.fleetIncludesLocal()
-					if m.snap.fleet.OrgCredits != nil && len(m.snap.fleet.OrgCredits.Accounts) > 0 {
-						m.snap.orgCredits = tuiMergeFleetAndLocalOrgCredits(m.snap.fleet.OrgCredits, cachedCredits, m.snap.host, incLocal)
-					} else if !incLocal {
-						m.snap.orgCredits = nil
-					} else {
-						m.snap.orgCredits = cachedCredits
-					}
-				} else if !m.fleetEnabled || m.fleetIncludesLocal() {
-					m.snap.orgCredits = cachedCredits
-				}
-				m.snap.now = nowRef
-				m.bumpSnapGen()
-				if m.shouldRefreshQuota(nowRef) {
-					startQuotaRefresh(false)
-				}
-				if m.shouldRefreshProviderStatus(nowRef) {
-					startProviderStatusRefresh(false)
-				}
-				if m.shouldRefreshOrgCredits(nowRef, orgCreditsTTL) {
-					startOrgCreditsRefresh(false)
-				}
-			}
-			if forceQ {
-				orgCreditsTTL = orgCreditsCacheTTL()
-				startQuotaRefresh(true)
-				startProviderStatusRefresh(true)
-				startOrgCreditsRefresh(true)
-			}
-			if m.sessionViewOpen && m.sessionViewNeedsFetch {
-				startSessionSeriesFetch()
-			}
-			if m.jobViewOpen && m.jobViewNeedsFetch {
-				startJobSeriesFetch()
-			}
-			draw()
+			processKeyEvent(ev)
 		case msg := <-sessionSeriesCh:
 			if m.sessionViewOpen && m.sessionViewSession.Session == msg.sessionID &&
 				(msg.host == "" || m.sessionViewSession.Host == "" || fleetHostsMatch(m.sessionViewSession.Host, msg.host)) {

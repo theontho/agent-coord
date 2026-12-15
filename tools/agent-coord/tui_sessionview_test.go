@@ -627,6 +627,7 @@ func TestTuiSessionView_InteractiveFlowMouseAndJobBreadcrumb(t *testing.T) {
 	assertEq(t, m.sessionViewState.ScrubCol, 39)
 	assertEq(t, m.sessionViewState.ScrubPinned, false)
 	m.handleKey(tuiKeyEvent{kind: keyMouse, mouseBtn: 0, mouseCol: 40, mouseRow: gRow})
+	m.handleKey(tuiKeyEvent{kind: keyMouse, mouseBtn: 0, mouseCol: 40, mouseRow: gRow, mouseRelease: true})
 	assertEq(t, m.sessionViewState.ScrubPinned, true)
 	// First Esc clears pinned scrub crosshair while staying in Session View.
 	m.handleKey(tuiKeyEvent{kind: keyEsc})

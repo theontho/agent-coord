@@ -117,6 +117,8 @@ type TuiSessionViewState struct {
 	ScrubPinned   bool            // true when pinned via [/] or left-click
 	Privacy       int             // 0 = off, 1 = names/ids/hosts/repos/branches/titles, 2 = also costs/jobIDs
 	redactor      *tuiPrivacyRedactor
+	collapseGen   uint64
+	cache         *tuiSessionViewCache
 }
 
 func cloneSessionViewState(st TuiSessionViewState) TuiSessionViewState {
@@ -127,6 +129,7 @@ func cloneSessionViewState(st TuiSessionViewState) TuiSessionViewState {
 		}
 		st.CollapsedSubs = cp
 	}
+	st.cache = nil
 	return st
 }
 
@@ -1046,9 +1049,13 @@ func BuildSessionTreeItems(sess LinkedSession, filterMode string, sortMode strin
 // BuildSessionTreeItemsWithCollapse builds the collapsible hierarchical tree
 // of root-session CoordJobs, Subagents, and nested Subagent CoordJobs.
 func BuildSessionTreeItemsWithCollapse(sess LinkedSession, filterMode string, sortMode string, collapsed map[string]bool) []TuiSessionTreeItem {
+	assoc := AssociateSessionJobsToSubagents(sess)
+	return buildSessionTreeItemsWithAssoc(sess, assoc, filterMode, sortMode, collapsed)
+}
+
+func buildSessionTreeItemsWithAssoc(sess LinkedSession, assoc TuiSubagentJobMap, filterMode string, sortMode string, collapsed map[string]bool) []TuiSessionTreeItem {
 	filter := normalizeSessionFilterMode(filterMode)
 	sortBy := normalizeSessionSortMode(sortMode)
-	assoc := AssociateSessionJobsToSubagents(sess)
 
 	// Subagents-only flat list (preserving child job count badges).
 	if filter == "subagents" {
@@ -1167,16 +1174,23 @@ func sampleSeriesAtTS(vals []float64, bucketTS []int64, ts int64, col, plotWidth
 		return sessionFiniteNonNeg(vals[0]), true
 	}
 	if len(bucketTS) == len(vals) {
-		bestIdx := 0
-		bestDist := int64(math.MaxInt64)
-		for i, bts := range bucketTS {
-			d := ts - bts
-			if d < 0 {
-				d = -d
+		// Binary search monotonically ordered bucketTS in O(log N).
+		idx := sort.Search(len(bucketTS), func(i int) bool { return bucketTS[i] >= ts })
+		bestIdx := idx
+		if bestIdx >= len(bucketTS) {
+			bestIdx = len(bucketTS) - 1
+		}
+		if idx > 0 {
+			dCur := bucketTS[bestIdx] - ts
+			if dCur < 0 {
+				dCur = -dCur
 			}
-			if d < bestDist {
-				bestDist = d
-				bestIdx = i
+			dPrev := ts - bucketTS[idx-1]
+			if dPrev < 0 {
+				dPrev = -dPrev
+			}
+			if dPrev <= dCur {
+				bestIdx = idx - 1
 			}
 		}
 		return sessionFiniteNonNeg(vals[bestIdx]), true
@@ -1202,6 +1216,34 @@ func sampleHostAtTS(vals []float64, hostStartTS int64, stepSec uint32, ts int64,
 // SessionInspectAtCol samples the synchronized session + host telemetry and
 // active coord job at 0-based timeline column col in [0, plotWidth-1].
 func SessionInspectAtCol(series *TuiSessionSeries, col, plotWidth int) TuiSessionInspectPoint {
+	pt := sessionInspectAtColBase(series, col, plotWidth)
+	if series == nil || plotWidth <= 0 || col < 0 || col >= plotWidth {
+		return pt
+	}
+	spans := series.JobSpans
+	if len(spans) > 0 {
+		// Re-project to current plotWidth if spans were computed at another width.
+		rawJobs := make([]LinkedCoordJob, len(spans))
+		for i, sp := range spans {
+			rawJobs[i] = sp.Job
+		}
+		spans = mapSessionJobSpans(rawJobs, series.StartTS, series.EndTS, plotWidth)
+		var best *TuiSessionJobSpan
+		for i := range spans {
+			sp := &spans[i]
+			if col >= sp.StartCol && col <= sp.EndCol {
+				if best == nil || (best.State == "DONE" && sp.State != "DONE") {
+					cp := *sp
+					best = &cp
+				}
+			}
+		}
+		pt.ActiveJob = best
+	}
+	return pt
+}
+
+func sessionInspectAtColBase(series *TuiSessionSeries, col, plotWidth int) TuiSessionInspectPoint {
 	pt := TuiSessionInspectPoint{Col: col}
 	if series == nil || plotWidth <= 0 || col < 0 || col >= plotWidth {
 		return pt
@@ -1233,26 +1275,6 @@ func SessionInspectAtCol(series *TuiSessionSeries, col, plotWidth int) TuiSessio
 	if v, ok := sampleHostAtTS(series.HostPowerW, series.HostStartTS, series.HostStepSec, pt.Timestamp, col, plotWidth); ok {
 		pt.HostPowerW = v
 		pt.HasHostPower = true
-	}
-	spans := series.JobSpans
-	if len(spans) > 0 {
-		// Re-project to current plotWidth if spans were computed at another width.
-		var rawJobs []LinkedCoordJob
-		for _, sp := range spans {
-			rawJobs = append(rawJobs, sp.Job)
-		}
-		spans = mapSessionJobSpans(rawJobs, series.StartTS, series.EndTS, plotWidth)
-		var best *TuiSessionJobSpan
-		for i := range spans {
-			sp := &spans[i]
-			if col >= sp.StartCol && col <= sp.EndCol {
-				if best == nil || (best.State == "DONE" && sp.State != "DONE") {
-					cp := *sp
-					best = &cp
-				}
-			}
-		}
-		pt.ActiveJob = best
 	}
 	return pt
 }
@@ -1372,6 +1394,851 @@ func redactSessionSeries(series *TuiSessionSeries, r *tuiPrivacyRedactor) *TuiSe
 	return &cp
 }
 
+type sessionDataKey struct {
+	session    string
+	kind       string
+	host       string
+	repo       string
+	branch     string
+	model      string
+	title      string
+	firstTS    int64
+	lastTS     int64
+	ownTotal   int64
+	subTotal   int64
+	totTotal   int64
+	subCount   int
+	jobCount   int
+	ooms       int
+	prCount    int
+	firstSubID string
+	lastSubID  string
+	firstJobID string
+	lastJobID  string
+}
+
+func makeSessionDataKey(sess LinkedSession) sessionDataKey {
+	k := sessionDataKey{
+		session:  sess.Session,
+		kind:     sess.Kind,
+		host:     sess.Host,
+		repo:     sess.Repo,
+		branch:   sess.Branch,
+		model:    sess.Model,
+		title:    sess.Title,
+		firstTS:  sess.FirstTS,
+		lastTS:   sess.LastTS,
+		ownTotal: sess.OwnUsage.Total(),
+		subTotal: sess.SubagentUsage.Total(),
+		totTotal: sess.TotalUsage.Total(),
+		subCount: len(sess.Subagents),
+		jobCount: len(sess.CoordJobs),
+		ooms:     sess.CoordOOMs,
+		prCount:  len(sess.LinkedPRs),
+	}
+	if n := len(sess.Subagents); n > 0 {
+		k.firstSubID = sess.Subagents[0].Session
+		k.lastSubID = sess.Subagents[n-1].Session
+	}
+	if n := len(sess.CoordJobs); n > 0 {
+		k.firstJobID = sess.CoordJobs[0].ID
+		k.lastJobID = sess.CoordJobs[n-1].ID
+	}
+	return k
+}
+
+type sessionSeriesKey struct {
+	ptr        *TuiSessionSeries
+	loaded     bool
+	hasHost    bool
+	hasCost    bool
+	hostErr    string
+	startTS    int64
+	endTS      int64
+	tokLen     int
+	spendLen   int
+	cpuLen     int
+	memLen     int
+	pwrLen     int
+	spanLen    int
+	hostEnergy float64
+}
+
+func makeSessionSeriesKey(series *TuiSessionSeries) sessionSeriesKey {
+	if series == nil {
+		return sessionSeriesKey{}
+	}
+	return sessionSeriesKey{
+		ptr:        series,
+		loaded:     series.Loaded,
+		hasHost:    series.HasHostTelemetry,
+		hasCost:    series.HasCost,
+		hostErr:    series.HostErr,
+		startTS:    series.StartTS,
+		endTS:      series.EndTS,
+		tokLen:     len(series.TokensPerMin),
+		spendLen:   len(series.SpendPerHour),
+		cpuLen:     len(series.HostCPUCores),
+		memLen:     len(series.HostMemBytes),
+		pwrLen:     len(series.HostPowerW),
+		spanLen:    len(series.JobSpans),
+		hostEnergy: series.HostEnergyWh,
+	}
+}
+
+type sessionJobTrackCell struct {
+	ch    rune
+	state string // "", "DONE", "OOM", "FAIL"
+}
+
+type sessionCachedPanel struct {
+	ruleLine string
+	grid     *tuiBrailleGrid
+}
+
+type sessionTreeCacheKey struct {
+	data           sessionDataKey
+	filterMode     string
+	sortMode       string
+	collapsedIsNil bool
+	collapsedGen   uint64
+	collapsedLen   int
+}
+
+type sessionRedactedCacheKey struct {
+	treeVer       uint64
+	series        sessionSeriesKey
+	host          string
+	privacy       int
+	redactor      *tuiPrivacyRedactor
+	expandedSubID string
+}
+
+type sessionHeaderCacheKey struct {
+	redactedVer uint64
+	width       int
+	palColor    bool
+	privacy     int
+}
+
+type sessionTelCacheKey struct {
+	redactedVer  uint64
+	displayHost  string
+	isRemote     bool
+	width        int
+	maxH         int
+	palColor     bool
+	metric       string
+	hostExpanded bool
+	showInspect  bool
+	privacy      int
+}
+
+type sessionTreePanelCacheKey struct {
+	redactedVer uint64
+	width       int
+	treeH       int
+	palColor    bool
+	privacy     int
+	cursor      int
+	scroll      int
+	expandedID  string
+}
+
+type tuiSessionViewCache struct {
+	// Sub-cache A1: O(N*M) job-to-subagent attribution.
+	assocOK       bool
+	assocKey      sessionDataKey
+	assoc         TuiSubagentJobMap
+	autoCollapsed map[string]bool
+
+	// Sub-cache A2: sorted tree items (unredacted).
+	treeOK        bool
+	treeKey       sessionTreeCacheKey
+	collapsedSnap map[string]bool
+	treeItems     []TuiSessionTreeItem
+	maxSubTok     int64
+	treeVer       uint64
+
+	// Sub-cache A3: privacy-redacted copies (pass-through when privacy==0).
+	redactedOK        bool
+	redactedKey       sessionRedactedCacheKey
+	rHost             string
+	rSess             LinkedSession
+	rSeries           *TuiSessionSeries
+	rTreeItems        []TuiSessionTreeItem
+	rExpandedID       string
+	rExpandedChildren []LinkedCoordJob
+	redactedVer       uint64
+
+	// Sub-cache B0: pre-fitted header lines.
+	headerOK    bool
+	headerKey   sessionHeaderCacheKey
+	headerLines []string
+
+	// Sub-cache B1: pre-computed telemetry Braille grids, job span track, and O(1) span lookup.
+	telOK            bool
+	telKey           sessionTelCacheKey
+	telVer           uint64
+	telLoading       bool
+	telStaticLines   []string // used when loading
+	telCompact       bool
+	telShowJobTrk    bool
+	telShowInspect   bool
+	telGraphTopRel   int
+	telGraphBotRel   int
+	telPrimary       sessionCachedPanel
+	telPrimaryStatic []string // used when spend metric has no cost data
+	telHostPanels    []sessionCachedPanel
+	telHostErrLines  []string // used when host telemetry unavailable/errored
+	telTrackCells    []sessionJobTrackCell
+	telTrackIdle     string
+	telJobLegend     string
+	telSpanAtCol     []*TuiSessionJobSpan
+
+	// Sub-cache B2: last stamped telemetry band (reused in 0 us on Up/Down cursor movement!).
+	lastTelOK     bool
+	lastTelVer    uint64
+	lastTelCol    int
+	lastTelPinned bool
+	lastTelLines  []string
+
+	// Sub-cache C: pre-fitted visible tree box (reused in 0 us on mouse scrub!).
+	treePanelOK     bool
+	treePanelKey    sessionTreePanelCacheKey
+	treePanelLines  []string
+	treePanelStart  int
+	treePanelVis    int
+	treePanelRowMap []int
+	treePanelFirst  int
+	treePanelCursor int
+	treePanelScroll int
+}
+
+func mapsEqualBool(a, b map[string]bool) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if bv, ok := b[k]; !ok || bv != v {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *tuiSessionViewCache) getAssoc(sess LinkedSession) (TuiSubagentJobMap, map[string]bool) {
+	dk := makeSessionDataKey(sess)
+	if c.assocOK && c.assocKey == dk {
+		return c.assoc, c.autoCollapsed
+	}
+	assoc := AssociateSessionJobsToSubagents(sess)
+	var autoCol map[string]bool
+	nestedJobs := len(sess.CoordJobs) - len(assoc.RootJobs)
+	if nestedJobs > sessionTreeAutoCollapseThreshold {
+		autoCol = make(map[string]bool, len(assoc.BySubagent))
+		for subID, jobs := range assoc.BySubagent {
+			if len(jobs) > 0 {
+				autoCol[subID] = true
+			}
+		}
+	}
+	c.assocOK = true
+	c.assocKey = dk
+	c.assoc = assoc
+	c.autoCollapsed = autoCol
+	return assoc, autoCol
+}
+
+func (c *tuiSessionViewCache) getTree(sess LinkedSession, st *TuiSessionViewState) ([]TuiSessionTreeItem, int64, TuiSubagentJobMap, uint64) {
+	assoc, autoCol := c.getAssoc(sess)
+	filterMode := "all"
+	sortMode := "cost"
+	var effCollapsed map[string]bool
+	var collapsedGen uint64
+	collapsedIsNil := true
+	if st != nil {
+		filterMode = normalizeSessionFilterMode(st.FilterMode)
+		sortMode = normalizeSessionSortMode(st.SortMode)
+		if st.CollapsedSubs != nil {
+			effCollapsed = st.CollapsedSubs
+			collapsedIsNil = false
+			collapsedGen = st.collapseGen
+		} else {
+			effCollapsed = autoCol
+		}
+	} else {
+		effCollapsed = autoCol
+	}
+
+	key := sessionTreeCacheKey{
+		data:           c.assocKey,
+		filterMode:     filterMode,
+		sortMode:       sortMode,
+		collapsedIsNil: collapsedIsNil,
+		collapsedGen:   collapsedGen,
+		collapsedLen:   len(effCollapsed),
+	}
+	if c.treeOK && c.treeKey == key {
+		if collapsedIsNil || (collapsedGen > 0) || mapsEqualBool(c.collapsedSnap, effCollapsed) {
+			return c.treeItems, c.maxSubTok, assoc, c.treeVer
+		}
+	}
+
+	items := buildSessionTreeItemsWithAssoc(sess, assoc, filterMode, sortMode, effCollapsed)
+	maxSubTok := int64(1)
+	for _, it := range items {
+		if it.Kind == sessionTreeKindSubagent && it.Tokens > maxSubTok {
+			maxSubTok = it.Tokens
+		}
+	}
+	var snap map[string]bool
+	if !collapsedIsNil && collapsedGen == 0 {
+		snap = make(map[string]bool, len(effCollapsed))
+		for k, v := range effCollapsed {
+			snap[k] = v
+		}
+	}
+	c.treeOK = true
+	c.treeKey = key
+	c.collapsedSnap = snap
+	c.treeItems = items
+	c.maxSubTok = maxSubTok
+	c.treeVer++
+	return items, maxSubTok, assoc, c.treeVer
+}
+
+func (c *tuiSessionViewCache) getRedacted(sess LinkedSession, series *TuiSessionSeries, host string, st *TuiSessionViewState) (rHost string, rSess LinkedSession, rSeries *TuiSessionSeries, rItems []TuiSessionTreeItem, maxSubTok int64, rExpandedID string, rExpandedChildren []LinkedCoordJob, redactedVer uint64) {
+	items, maxTok, assoc, treeVer := c.getTree(sess, st)
+	expandedID := ""
+	privacy := 0
+	var redactor *tuiPrivacyRedactor
+	if st != nil {
+		expandedID = st.ExpandedSubID
+		privacy = st.Privacy
+		redactor = st.redactor
+	}
+	rKey := sessionRedactedCacheKey{
+		treeVer:       treeVer,
+		series:        makeSessionSeriesKey(series),
+		host:          host,
+		privacy:       privacy,
+		redactor:      redactor,
+		expandedSubID: expandedID,
+	}
+	if c.redactedOK && c.redactedKey == rKey {
+		return c.rHost, c.rSess, c.rSeries, c.rTreeItems, maxTok, c.rExpandedID, c.rExpandedChildren, c.redactedVer
+	}
+
+	var expandedChildJobs []LinkedCoordJob
+	if expandedID != "" {
+		expandedChildJobs = assoc.BySubagent[expandedID]
+	}
+	outHost := host
+	outSess := sess
+	outSeries := series
+	outItems := items
+	outExpandedID := expandedID
+	outExpandedChildren := expandedChildJobs
+
+	if privacy > 0 {
+		r := redactor
+		if r == nil {
+			r = newTuiPrivacyRedactor(privacy)
+		}
+		if outHost != "" {
+			outHost = r.host(outHost)
+		}
+		origSess := outSess
+		outSess = RedactLinkedSession(outSess, r)
+		outSeries = redactSessionSeries(outSeries, r)
+		outItems = redactSessionTreeItems(outItems, r)
+		if len(outExpandedChildren) > 0 {
+			outExpandedChildren = redactLinkedCoordJobs(outExpandedChildren, r)
+		}
+		if outExpandedID != "" {
+			for i, origSub := range origSess.Subagents {
+				if origSub.Session == outExpandedID && i < len(outSess.Subagents) {
+					outExpandedID = outSess.Subagents[i].Session
+					break
+				}
+			}
+		}
+	}
+
+	c.redactedOK = true
+	c.redactedKey = rKey
+	c.rHost = outHost
+	c.rSess = outSess
+	c.rSeries = outSeries
+	c.rTreeItems = outItems
+	c.rExpandedID = outExpandedID
+	c.rExpandedChildren = outExpandedChildren
+	c.redactedVer++
+	return outHost, outSess, outSeries, outItems, maxTok, outExpandedID, outExpandedChildren, c.redactedVer
+}
+
+func sessionFitFinalizeLine(line string, width, privacy int) string {
+	if privacy >= 2 {
+		line = tuiMaskMoneyLine(line)
+	}
+	return tuiFit(line, width)
+}
+
+func (c *tuiSessionViewCache) getHeader(sess LinkedSession, series *TuiSessionSeries, host string, width, privacy int, pal tuiPalette, redactedVer uint64) []string {
+	hk := sessionHeaderCacheKey{
+		redactedVer: redactedVer,
+		width:       width,
+		palColor:    pal.color,
+		privacy:     privacy,
+	}
+	if c.headerOK && c.headerKey == hk {
+		return c.headerLines
+	}
+	raw := sessionViewRenderHeader(sess, series, host, width, privacy, pal)
+	fitted := make([]string, len(raw))
+	for i, l := range raw {
+		fitted[i] = sessionFitFinalizeLine(l, width, privacy)
+	}
+	c.headerOK = true
+	c.headerKey = hk
+	c.headerLines = fitted
+	return fitted
+}
+
+func (c *tuiSessionViewCache) renderTelemetry(sess LinkedSession, series *TuiSessionSeries, displayHost string, isRemote bool, width, maxH int, st *TuiSessionViewState, pal tuiPalette, redactedVer uint64) ([]string, int, int) {
+	if maxH < 2 {
+		return nil, -1, -1
+	}
+	compact := width < 76
+	cursorCol := -1
+	if st.ScrubCol >= 0 && st.ScrubCol < width {
+		cursorCol = st.ScrubCol
+	}
+	hasJobs := len(sess.CoordJobs) > 0
+	showInspect := (cursorCol >= 0 && maxH >= 4) || (!compact && hasJobs && maxH >= 10)
+
+	tk := sessionTelCacheKey{
+		redactedVer:  redactedVer,
+		displayHost:  displayHost,
+		isRemote:     isRemote,
+		width:        width,
+		maxH:         maxH,
+		palColor:     pal.color,
+		metric:       st.Metric,
+		hostExpanded: st.HostExpanded,
+		showInspect:  showInspect,
+		privacy:      st.Privacy,
+	}
+	if !c.telOK || c.telKey != tk {
+		c.rebuildTelemetryCache(sess, series, displayHost, isRemote, width, maxH, st, pal, tk)
+	}
+	if c.telLoading {
+		return c.telStaticLines, -1, -1
+	}
+
+	if c.lastTelOK && c.lastTelVer == c.telVer && c.lastTelCol == cursorCol && c.lastTelPinned == st.ScrubPinned {
+		return c.lastTelLines, c.telGraphTopRel, c.telGraphBotRel
+	}
+
+	out := make([]string, 0, maxH)
+	out = append(out, c.telPrimary.ruleLine)
+	if len(c.telPrimaryStatic) > 0 {
+		out = append(out, c.telPrimaryStatic...)
+	} else if c.telPrimary.grid != nil {
+		out = append(out, c.telPrimary.grid.RenderWithCursor(cursorCol)...)
+	}
+	if c.telShowJobTrk {
+		if cursorCol < 0 {
+			out = append(out, c.telTrackIdle)
+		} else {
+			out = append(out, renderSessionJobTrackCells(c.telTrackCells, cursorCol, pal))
+		}
+	}
+	if c.telShowInspect {
+		if cursorCol >= 0 {
+			pt := sessionInspectAtColBase(series, cursorCol, width)
+			if cursorCol < len(c.telSpanAtCol) && c.telSpanAtCol[cursorCol] != nil {
+				cp := *c.telSpanAtCol[cursorCol]
+				pt.ActiveJob = &cp
+			}
+			line := sessionViewFormatInspectLine(pt, st.ScrubPinned, st.Privacy, c.telCompact, pal)
+			out = append(out, sessionFitFinalizeLine(line, width, st.Privacy))
+		} else {
+			out = append(out, c.telJobLegend)
+		}
+	}
+	for _, hp := range c.telHostPanels {
+		out = append(out, hp.ruleLine)
+		if hp.grid != nil {
+			out = append(out, hp.grid.RenderWithCursor(cursorCol)...)
+		}
+	}
+	if len(c.telHostErrLines) > 0 {
+		out = append(out, c.telHostErrLines...)
+	}
+	if len(out) > maxH {
+		out = out[:maxH]
+	}
+
+	c.lastTelOK = true
+	c.lastTelVer = c.telVer
+	c.lastTelCol = cursorCol
+	c.lastTelPinned = st.ScrubPinned
+	c.lastTelLines = out
+	return out, c.telGraphTopRel, c.telGraphBotRel
+}
+
+func (c *tuiSessionViewCache) rebuildTelemetryCache(sess LinkedSession, series *TuiSessionSeries, displayHost string, isRemote bool, width, maxH int, st *TuiSessionViewState, pal tuiPalette, tk sessionTelCacheKey) {
+	c.telOK = true
+	c.telKey = tk
+	c.telVer++
+	c.lastTelOK = false
+	c.telPrimaryStatic = nil
+	c.telHostPanels = nil
+	c.telHostErrLines = nil
+	c.telTrackCells = nil
+	c.telTrackIdle = ""
+	c.telJobLegend = ""
+	c.telSpanAtCol = nil
+	c.telGraphTopRel = -1
+	c.telGraphBotRel = -1
+
+	if series == nil || !series.Loaded {
+		c.telLoading = true
+		out := make([]string, 0, min(3, maxH))
+		ruleRight := "loading..."
+		loadingText := "Loading session telemetry..."
+		if isRemote {
+			h := strings.TrimSpace(displayHost)
+			if h == "" {
+				h = "remote host"
+			}
+			ruleRight = "fetching remote bedside..."
+			loadingText = fmt.Sprintf("Loading remote bedside telemetry from %s...", h)
+		}
+		out = append(out, sessionFitFinalizeLine(tuiSectionRule("session telemetry", ruleRight, width, pal.color), width, st.Privacy))
+		msg := pal.dim + loadingText + pal.reset
+		pad := max(0, (width-tuiVisibleWidth(msg))/2)
+		out = append(out, sessionFitFinalizeLine(strings.Repeat(" ", pad)+msg, width, st.Privacy))
+		c.telStaticLines = out
+		return
+	}
+	c.telLoading = false
+	c.telStaticLines = nil
+
+	compact := width < 76
+	c.telCompact = compact
+
+	spans := mapSessionJobSpans(sess.CoordJobs, series.StartTS, series.EndTS, width)
+	hasJobs := len(spans) > 0
+	hasHost := series.HasHostTelemetry
+	showRemoteHostErr := isRemote && !hasHost && strings.TrimSpace(series.HostErr) != ""
+
+	// Precompute O(1) active-job lookup by column (prefers series.JobSpans when present, else spans).
+	spanAtCol := make([]*TuiSessionJobSpan, width)
+	fillSpanLookup := func(src []TuiSessionJobSpan) {
+		for i := range src {
+			sp := src[i]
+			c1 := jobViewClampInt(sp.StartCol, 0, width-1)
+			c2 := jobViewClampInt(sp.EndCol, c1, width-1)
+			for x := c1; x <= c2; x++ {
+				if spanAtCol[x] == nil || (spanAtCol[x].State == "DONE" && sp.State != "DONE") {
+					cp := sp
+					spanAtCol[x] = &cp
+				}
+			}
+		}
+	}
+	if len(series.JobSpans) > 0 {
+		rawJobs := make([]LinkedCoordJob, len(series.JobSpans))
+		for i, sp := range series.JobSpans {
+			rawJobs[i] = sp.Job
+		}
+		fillSpanLookup(mapSessionJobSpans(rawJobs, series.StartTS, series.EndTS, width))
+	}
+	if len(spans) > 0 {
+		fillSpanLookup(spans)
+	}
+	c.telSpanAtCol = spanAtCol
+
+	showJobTrack := hasJobs && maxH >= 5
+	showInspect := tk.showInspect
+	c.telShowJobTrk = showJobTrack
+	c.telShowInspect = showInspect
+
+	extraRows := 0
+	if showJobTrack {
+		extraRows++
+	}
+	if showInspect {
+		extraRows++
+	}
+	showHostErr := !hasHost && strings.TrimSpace(series.HostErr) != "" && maxH-extraRows >= 4
+	remoteHostErrRows := 0
+	if showHostErr {
+		if showRemoteHostErr && maxH-extraRows >= 6 {
+			remoteHostErrRows = 2
+			extraRows += 2
+		} else {
+			if showRemoteHostErr {
+				remoteHostErrRows = 1
+			}
+			extraRows++
+		}
+	}
+
+	hostMode := 0
+	if hasHost {
+		hostPanels := 0
+		if len(series.HostCPUCores) > 0 {
+			hostPanels++
+		}
+		if len(series.HostMemBytes) > 0 {
+			hostPanels++
+		}
+		if len(series.HostPowerW) > 0 {
+			hostPanels++
+		}
+		if st.HostExpanded && !compact && hostPanels >= 2 && maxH-extraRows >= 4+hostPanels*3 {
+			hostMode = 2
+		} else if maxH-extraRows >= 6 {
+			hostMode = 1
+		}
+	}
+
+	availGraphs := maxH - extraRows
+	var g1H, hostSingleH int
+	switch hostMode {
+	case 2:
+		g1H = jobViewClampInt(availGraphs/3-1, 2, 5)
+	case 1:
+		hostSingleH = jobViewClampInt((availGraphs-2)/3, 2, 4)
+		g1H = jobViewClampInt(availGraphs-hostSingleH-2, 2, 6)
+	default:
+		g1H = jobViewClampInt(availGraphs-1, 1, 6)
+	}
+
+	var primaryVals []float64
+	var primaryTop float64
+	var primaryTitle, primaryRight string
+	var primaryGrad tuiGrad
+
+	if st.Metric == "spend" {
+		primaryGrad = tuiGradSpend
+		primaryVals = series.SpendPerHour
+		primaryTop = tuiNiceTop(math.Max(series.PeakSpendPerHour, 0.01))
+		if !series.HasCost {
+			primaryTitle = "spend rate (unpriced)"
+			primaryRight = "c:tokens"
+		} else {
+			primaryTitle = "spend rate ($/h)"
+			pkStr := sessionViewFmtRateCost(series.PeakSpendPerHour, st.Privacy)
+			topStr := sessionViewFmtAxisCost(primaryTop, st.Privacy)
+			if compact {
+				primaryRight = fmt.Sprintf("pk %s · c:tok", pkStr)
+			} else {
+				primaryRight = fmt.Sprintf("peak %s · c:tokens · [/] scrub · top %s", pkStr, topStr)
+			}
+		}
+	} else {
+		primaryGrad = tuiGradTrend
+		primaryVals = series.TokensPerMin
+		primaryTop = tuiNiceTop(math.Max(series.PeakTokensPerMin, 1))
+		primaryTitle = "tokens / min"
+		pkStr := sessionViewFmtTokenRate(series.PeakTokensPerMin)
+		topStr := sessionViewFmtTokenAxis(primaryTop)
+		if compact {
+			primaryRight = fmt.Sprintf("pk %s · c:spend", pkStr)
+		} else {
+			primaryRight = fmt.Sprintf("peak %s · c:spend · [/] scrub · top %s", pkStr, topStr)
+		}
+	}
+
+	rowCount := 0
+	c.telPrimary = sessionCachedPanel{
+		ruleLine: sessionFitFinalizeLine(tuiSectionRule(primaryTitle, primaryRight, width, pal.color), width, st.Privacy),
+	}
+	rowCount++ // rule
+	if st.Metric == "spend" && !series.HasCost {
+		msg := pal.dim + "No cost data for this session (unpriced model) — press c for tokens/min" + pal.reset
+		if compact {
+			msg = pal.dim + "Unpriced session (c:tokens)" + pal.reset
+		}
+		blank := strings.Repeat(" ", width)
+		c.telPrimaryStatic = make([]string, g1H)
+		for i := 0; i < g1H; i++ {
+			if i == g1H/2 {
+				c.telPrimaryStatic[i] = sessionFitFinalizeLine(" "+msg, width, st.Privacy)
+			} else {
+				c.telPrimaryStatic[i] = blank
+			}
+		}
+		rowCount += g1H
+		c.telGraphTopRel, c.telGraphBotRel = -1, -1
+	} else {
+		c.telPrimary.grid = buildBrailleGrid(primaryVals, primaryTop, width, g1H, primaryGrad, pal.color)
+		c.telGraphTopRel = rowCount
+		rowCount += g1H
+		c.telGraphBotRel = rowCount - 1
+	}
+
+	if showJobTrack {
+		c.telTrackCells = buildSessionJobTrackCells(spans, width)
+		c.telTrackIdle = renderSessionJobTrackCells(c.telTrackCells, -1, pal)
+		rowCount++
+		c.telGraphBotRel = rowCount - 1
+	}
+	if showInspect {
+		c.telJobLegend = sessionFitFinalizeLine(sessionViewRenderJobLegend(spans, width, pal), width, st.Privacy)
+		rowCount++
+	}
+
+	if hostMode == 1 {
+		hostVals, hostTop, hostGrad, hostTitle, hostRight := sessionViewPrimaryHostSpec(series, compact)
+		if len(hostVals) > 0 && rowCount+2 <= maxH {
+			rem := maxH - rowCount
+			hH := min(hostSingleH, max(1, rem-1))
+			c.telHostPanels = append(c.telHostPanels, sessionCachedPanel{
+				ruleLine: sessionFitFinalizeLine(tuiSectionRule(hostTitle, hostRight, width, pal.color), width, st.Privacy),
+				grid:     buildBrailleGrid(hostVals, hostTop, width, hH, hostGrad, pal.color),
+			})
+			rowCount += 1 + hH
+			c.telGraphBotRel = rowCount - 1
+		}
+	} else if hostMode == 2 {
+		type hSpec struct {
+			title string
+			right string
+			vals  []float64
+			top   float64
+			grad  tuiGrad
+		}
+		var specs []hSpec
+		if len(series.HostCPUCores) > 0 {
+			if series.HostCPUIsPct {
+				top := tuiNiceTop(math.Max(series.HostCPUMax, 1))
+				if series.HostCPUMax <= 100 && top > 100 {
+					top = 100
+				}
+				specs = append(specs, hSpec{
+					title: "host cpu % (bedside)",
+					right: fmt.Sprintf("max %.1f%% · top %s%% · g:compact", series.HostCPUMax, jobViewFmtAxisNum(top)),
+					vals:  series.HostCPUCores,
+					top:   top,
+					grad:  tuiGradCPU,
+				})
+			} else {
+				top := tuiNiceTop(math.Max(series.HostCPUMax, 0.5))
+				specs = append(specs, hSpec{
+					title: "host cpu cores (bedside)",
+					right: fmt.Sprintf("max %.2fc · top %sc · g:compact", series.HostCPUMax, jobViewFmtAxisNum(top)),
+					vals:  series.HostCPUCores,
+					top:   top,
+					grad:  tuiGradCPU,
+				})
+			}
+		}
+		if len(series.HostMemBytes) > 0 {
+			topB := jobViewNiceTopBytes(series.HostMemMaxBytes)
+			specs = append(specs, hSpec{
+				title: "host memory (bedside)",
+				right: fmt.Sprintf("peak %s · top %s", jobViewFmtBytesFloat(series.HostMemMaxBytes), jobViewFmtBytesFloat(topB)),
+				vals:  series.HostMemBytes,
+				top:   topB,
+				grad:  tuiGradMem,
+			})
+		}
+		if len(series.HostPowerW) > 0 {
+			topW := tuiNiceTop(math.Max(series.HostPowerMaxW, 1))
+			rNote := fmt.Sprintf("max %.1fW · top %sW", series.HostPowerMaxW, jobViewFmtAxisNum(topW))
+			if series.HostEnergyWh > 0 {
+				rNote = fmt.Sprintf("max %.1fW · %.1fWh · top %sW", series.HostPowerMaxW, series.HostEnergyWh, jobViewFmtAxisNum(topW))
+			}
+			specs = append(specs, hSpec{
+				title: "host power W (bedside)",
+				right: rNote,
+				vals:  series.HostPowerW,
+				top:   topW,
+				grad:  tuiGradPower,
+			})
+		}
+		rem := maxH - rowCount
+		if len(specs) > 0 && rem >= len(specs)*2 {
+			eachH := max(1, (rem-len(specs))/len(specs))
+			for _, sp := range specs {
+				if rowCount+2 > maxH {
+					break
+				}
+				hH := min(eachH, maxH-rowCount-1)
+				c.telHostPanels = append(c.telHostPanels, sessionCachedPanel{
+					ruleLine: sessionFitFinalizeLine(tuiSectionRule(sp.title, sp.right, width, pal.color), width, st.Privacy),
+					grid:     buildBrailleGrid(sp.vals, sp.top, width, hH, sp.grad, pal.color),
+				})
+				rowCount += 1 + hH
+				c.telGraphBotRel = rowCount - 1
+			}
+		}
+	} else if showRemoteHostErr && rowCount < maxH {
+		h := strings.TrimSpace(displayHost)
+		if h == "" {
+			h = "remote host"
+		}
+		errMsg := strings.TrimSpace(series.HostErr)
+		if remoteHostErrRows >= 2 && rowCount+2 <= maxH {
+			c.telHostErrLines = []string{
+				sessionFitFinalizeLine(tuiSectionRule("host telemetry ("+h+")", "unavailable", width, pal.color), width, st.Privacy),
+				sessionFitFinalizeLine(" "+pal.red+errMsg+pal.reset, width, st.Privacy),
+			}
+		} else {
+			c.telHostErrLines = []string{
+				sessionFitFinalizeLine(tuiSectionRule("host telemetry ("+h+")", "unavailable: "+errMsg, width, pal.color), width, st.Privacy),
+			}
+		}
+	} else if showHostErr && rowCount < maxH {
+		errTxt := strings.TrimSpace(series.HostErr)
+		c.telHostErrLines = []string{
+			sessionFitFinalizeLine(" "+pal.red+"host telemetry error: "+truncateRunes(errTxt, max(12, width-24))+pal.reset, width, st.Privacy),
+		}
+	}
+	if c.telGraphBotRel >= maxH {
+		c.telGraphBotRel = maxH - 1
+	}
+}
+
+func (c *tuiSessionViewCache) renderTreePanel(sess LinkedSession, items []TuiSessionTreeItem, expandedChildJobs []LinkedCoordJob, maxSubTok int64, width, treeH int, st *TuiSessionViewState, expandedID string, pal tuiPalette, redactedVer uint64) ([]string, int, int, []int, int) {
+	pk := sessionTreePanelCacheKey{
+		redactedVer: redactedVer,
+		width:       width,
+		treeH:       treeH,
+		palColor:    pal.color,
+		privacy:     st.Privacy,
+		cursor:      st.Cursor,
+		scroll:      st.Scroll,
+		expandedID:  expandedID,
+	}
+	if c.treePanelOK && c.treePanelKey == pk {
+		st.Cursor = c.treePanelCursor
+		st.Scroll = c.treePanelScroll
+		return c.treePanelLines, c.treePanelStart, c.treePanelVis, c.treePanelRowMap, c.treePanelFirst
+	}
+	rawLines, startIdx, visCount, rowMap, firstItemRel := sessionViewRenderTreeWithMaxTok(sess, items, expandedChildJobs, maxSubTok, width, treeH, st, expandedID, pal)
+	fitted := make([]string, len(rawLines))
+	for i, l := range rawLines {
+		fitted[i] = sessionFitFinalizeLine(l, width, st.Privacy)
+	}
+	c.treePanelOK = true
+	c.treePanelKey = pk
+	c.treePanelLines = fitted
+	c.treePanelStart = startIdx
+	c.treePanelVis = visCount
+	c.treePanelRowMap = rowMap
+	c.treePanelFirst = firstItemRel
+	c.treePanelCursor = st.Cursor
+	c.treePanelScroll = st.Scroll
+	return fitted, startIdx, visCount, rowMap, firstItemRel
+}
+
 // RenderFullScreenSessionView renders the bedside-style full-screen Agent
 // Session Telemetry Deep Dive & Interactive Subagent/Job Explorer, returning
 // exact height lines each fitted to exact width visible cells.
@@ -1392,15 +2259,9 @@ func RenderFullScreenSessionView(sess LinkedSession, series *TuiSessionSeries, h
 	st.FilterMode = normalizeSessionFilterMode(st.FilterMode)
 	st.SortMode = normalizeSessionSortMode(st.SortMode)
 
-	// Build and sort tree items BEFORE display redaction so tied rows always
-	// preserve the exact canonical ordering used by activateSessionTreeItem(),
-	// even when privacy aliasing renames IDs (e.g. L902/L901 -> J-1/J-2).
-	effCollapsed := sessionViewEffectiveCollapsed(sess, &st)
-	treeItems := BuildSessionTreeItemsWithCollapse(sess, st.FilterMode, st.SortMode, effCollapsed)
-	var expandedChildJobs []LinkedCoordJob
-	if st.ExpandedSubID != "" {
-		assoc := AssociateSessionJobsToSubagents(sess)
-		expandedChildJobs = assoc.BySubagent[st.ExpandedSubID]
+	cache := st.cache
+	if cache == nil {
+		cache = &tuiSessionViewCache{}
 	}
 
 	// Determine remote status BEFORE privacy redaction so host-1 aliases
@@ -1408,34 +2269,8 @@ func RenderFullScreenSessionView(sess LinkedSession, series *TuiSessionSeries, h
 	// Only sess.Host marks a remote fleet session; the host arg is the local display label.
 	isRemote := sess.Host != "" && !isLocalFleetTarget(sess.Host)
 
-	// Apply privacy redaction when requested directly via state.Privacy.
-	expandedID := st.ExpandedSubID
-	if st.Privacy > 0 {
-		r := st.redactor
-		if r == nil {
-			r = newTuiPrivacyRedactor(st.Privacy)
-		}
-		if host != "" {
-			host = r.host(host)
-		}
-		origSess := sess
-		sess = RedactLinkedSession(sess, r)
-		series = redactSessionSeries(series, r)
-		treeItems = redactSessionTreeItems(treeItems, r)
-		if len(expandedChildJobs) > 0 {
-			expandedChildJobs = redactLinkedCoordJobs(expandedChildJobs, r)
-		}
-		// Remap expanded subagent ID to match the redacted subagent list.
-		if expandedID != "" {
-			for i, origSub := range origSess.Subagents {
-				if origSub.Session == expandedID && i < len(sess.Subagents) {
-					expandedID = sess.Subagents[i].Session
-					break
-				}
-			}
-		}
-	}
-	displayHost := firstNonEmpty(sess.Host, host)
+	rHost, rSess, rSeries, treeItems, maxSubTok, expandedID, expandedChildJobs, redactedVer := cache.getRedacted(sess, series, host, &st)
+	displayHost := firstNonEmpty(rSess.Host, rHost)
 
 	if layout != nil {
 		*layout = TuiSessionViewLayout{
@@ -1446,25 +2281,24 @@ func RenderFullScreenSessionView(sess LinkedSession, series *TuiSessionSeries, h
 		}
 	}
 
-	finalize := func(lines []string) []string {
-		for len(lines) < height {
-			lines = append(lines, "")
-		}
+	padHeight := func(lines []string) []string {
 		if len(lines) > height {
-			lines = lines[:height]
+			return lines[:height]
 		}
-		for i := range lines {
-			if st.Privacy >= 2 {
-				lines[i] = tuiMaskMoneyLine(lines[i])
+		if len(lines) < height {
+			blank := strings.Repeat(" ", width)
+			for len(lines) < height {
+				lines = append(lines, blank)
 			}
-			lines[i] = tuiFit(lines[i], width)
 		}
 		return lines
 	}
 
-	header := sessionViewRenderHeader(sess, series, host, width, st.Privacy, pal)
+	header := cache.getHeader(rSess, rSeries, rHost, width, st.Privacy, pal, redactedVer)
 	if height <= len(header) {
-		return finalize(header[:height])
+		out := make([]string, height)
+		copy(out, header[:height])
+		return out
 	}
 
 	lines := make([]string, 0, height)
@@ -1498,7 +2332,7 @@ func RenderFullScreenSessionView(sess LinkedSession, series *TuiSessionSeries, h
 	// Render the Braille Telemetry band into telemetryMaxH rows.
 	telemetryMaxH := max(0, remH-treeMinH)
 	if telemetryMaxH >= 2 {
-		tLines, gTopRel, gBotRel := sessionViewRenderTelemetry(sess, series, displayHost, isRemote, width, telemetryMaxH, &st, pal)
+		tLines, gTopRel, gBotRel := cache.renderTelemetry(rSess, rSeries, displayHost, isRemote, width, telemetryMaxH, &st, pal, redactedVer)
 		baseRow := len(lines)
 		lines = append(lines, tLines...)
 		if layout != nil && gTopRel >= 0 && gBotRel >= gTopRel {
@@ -1513,7 +2347,7 @@ func RenderFullScreenSessionView(sess LinkedSession, series *TuiSessionSeries, h
 	treeH := height - len(lines)
 	if treeH >= 3 {
 		treeBaseRow := len(lines)
-		treeLines, startIdx, visCount, rowMap, firstItemRel := sessionViewRenderTree(sess, treeItems, expandedChildJobs, width, treeH, &st, expandedID, pal)
+		treeLines, startIdx, visCount, rowMap, firstItemRel := cache.renderTreePanel(rSess, treeItems, expandedChildJobs, maxSubTok, width, treeH, &st, expandedID, pal, redactedVer)
 		lines = append(lines, treeLines...)
 		if layout != nil {
 			layout.TreeStartRow = treeBaseRow + firstItemRel
@@ -1530,7 +2364,7 @@ func RenderFullScreenSessionView(sess LinkedSession, series *TuiSessionSeries, h
 		state.ScrubCol = width - 1
 	}
 
-	return finalize(lines)
+	return padHeight(lines)
 }
 
 func sessionViewRenderHeader(sess LinkedSession, series *TuiSessionSeries, host string, width int, privacy int, pal tuiPalette) []string {
@@ -1666,295 +2500,6 @@ func sessionViewRenderHeader(sess LinkedSession, series *TuiSessionSeries, host 
 	return []string{line1, line2, line3}
 }
 
-func sessionViewRenderTelemetry(sess LinkedSession, series *TuiSessionSeries, displayHost string, isRemote bool, width, maxH int, st *TuiSessionViewState, pal tuiPalette) (lines []string, graphTopRel, graphBotRel int) {
-	if maxH < 2 {
-		return nil, -1, -1
-	}
-	if series == nil || !series.Loaded {
-		out := make([]string, 0, min(3, maxH))
-		ruleRight := "loading..."
-		loadingText := "Loading session telemetry..."
-		if isRemote {
-			h := strings.TrimSpace(displayHost)
-			if h == "" {
-				h = "remote host"
-			}
-			ruleRight = "fetching remote bedside..."
-			loadingText = fmt.Sprintf("Loading remote bedside telemetry from %s...", h)
-		}
-		out = append(out, tuiSectionRule("session telemetry", ruleRight, width, pal.color))
-		msg := pal.dim + loadingText + pal.reset
-		pad := max(0, (width-tuiVisibleWidth(msg))/2)
-		out = append(out, strings.Repeat(" ", pad)+msg)
-		return out, -1, -1
-	}
-
-	compact := width < 76
-	cursorCol := -1
-	if st.ScrubCol >= 0 && st.ScrubCol < width {
-		cursorCol = st.ScrubCol
-	}
-
-	spans := mapSessionJobSpans(sess.CoordJobs, series.StartTS, series.EndTS, width)
-	hasJobs := len(spans) > 0
-	hasHost := series.HasHostTelemetry
-	showRemoteHostErr := isRemote && !hasHost && strings.TrimSpace(series.HostErr) != ""
-
-	// Plan vertical height allocation across:
-	//   1) Primary Tokens/min or Spend $/h graph (1 rule + g1H rows)
-	//   2) Optional Coord Job overlay track (1 row when hasJobs)
-	//   3) Optional Crosshair inspector or compact legend (1 row)
-	//   4) Optional Correlated Host CPU/Mem/Power graph(s) when hasHost & room permits,
-	//      or a 1-line honest host error / remote-host note when HostErr != "".
-	showJobTrack := hasJobs && maxH >= 5
-	showInspect := (cursorCol >= 0 && maxH >= 4) || (!compact && hasJobs && maxH >= 10)
-	extraRows := 0
-	if showJobTrack {
-		extraRows++
-	}
-	if showInspect {
-		extraRows++
-	}
-	showHostErr := !hasHost && strings.TrimSpace(series.HostErr) != "" && maxH-extraRows >= 4
-	remoteHostErrRows := 0
-	if showHostErr {
-		if showRemoteHostErr && maxH-extraRows >= 6 {
-			remoteHostErrRows = 2
-			extraRows += 2
-		} else {
-			if showRemoteHostErr {
-				remoteHostErrRows = 1
-			}
-			extraRows++
-		}
-	}
-
-	// Determine whether expanded 3-graph host telemetry or compact 1-graph host fits.
-	hostMode := 0 // 0=omit, 1=compact single graph, 2=expanded CPU+Mem+Power
-	if hasHost {
-		hostPanels := 0
-		if len(series.HostCPUCores) > 0 {
-			hostPanels++
-		}
-		if len(series.HostMemBytes) > 0 {
-			hostPanels++
-		}
-		if len(series.HostPowerW) > 0 {
-			hostPanels++
-		}
-		if st.HostExpanded && !compact && hostPanels >= 2 && maxH-extraRows >= 4+hostPanels*3 {
-			hostMode = 2
-		} else if maxH-extraRows >= 6 {
-			hostMode = 1
-		}
-	}
-
-	// Allocate graph heights cleanly inside maxH.
-	availGraphs := maxH - extraRows
-	var g1H, hostSingleH int
-	switch hostMode {
-	case 2:
-		g1H = jobViewClampInt(availGraphs/3-1, 2, 5)
-	case 1:
-		hostSingleH = jobViewClampInt((availGraphs-2)/3, 2, 4)
-		g1H = jobViewClampInt(availGraphs-hostSingleH-2, 2, 6)
-	default:
-		g1H = jobViewClampInt(availGraphs-1, 1, 6)
-	}
-
-	// Primary graph (Tokens/min or Spend $/h).
-	var primaryVals []float64
-	var primaryTop float64
-	var primaryTitle, primaryRight string
-	var primaryGrad tuiGrad
-
-	if st.Metric == "spend" {
-		primaryGrad = tuiGradSpend
-		primaryVals = series.SpendPerHour
-		primaryTop = tuiNiceTop(math.Max(series.PeakSpendPerHour, 0.01))
-		if !series.HasCost {
-			primaryTitle = "spend rate (unpriced)"
-			primaryRight = "c:tokens"
-		} else {
-			primaryTitle = "spend rate ($/h)"
-			pkStr := sessionViewFmtRateCost(series.PeakSpendPerHour, st.Privacy)
-			topStr := sessionViewFmtAxisCost(primaryTop, st.Privacy)
-			if compact {
-				primaryRight = fmt.Sprintf("pk %s · c:tok", pkStr)
-			} else {
-				primaryRight = fmt.Sprintf("peak %s · c:tokens · [/] scrub · top %s", pkStr, topStr)
-			}
-		}
-	} else {
-		primaryGrad = tuiGradTrend
-		primaryVals = series.TokensPerMin
-		primaryTop = tuiNiceTop(math.Max(series.PeakTokensPerMin, 1))
-		primaryTitle = "tokens / min"
-		pkStr := sessionViewFmtTokenRate(series.PeakTokensPerMin)
-		topStr := sessionViewFmtTokenAxis(primaryTop)
-		if compact {
-			primaryRight = fmt.Sprintf("pk %s · c:spend", pkStr)
-		} else {
-			primaryRight = fmt.Sprintf("peak %s · c:spend · [/] scrub · top %s", pkStr, topStr)
-		}
-	}
-
-	lines = append(lines, tuiSectionRule(primaryTitle, primaryRight, width, pal.color))
-	if st.Metric == "spend" && !series.HasCost {
-		msg := pal.dim + "No cost data for this session (unpriced model) — press c for tokens/min" + pal.reset
-		if compact {
-			msg = pal.dim + "Unpriced session (c:tokens)" + pal.reset
-		}
-		for i := 0; i < g1H; i++ {
-			if i == g1H/2 {
-				lines = append(lines, " "+msg)
-			} else {
-				lines = append(lines, "")
-			}
-		}
-		graphTopRel, graphBotRel = -1, -1
-	} else {
-		graphTopRel = len(lines)
-		g1Lines := RenderBrailleGraphWithCursor(primaryVals, primaryTop, width, g1H, primaryGrad, pal.color, cursorCol)
-		lines = append(lines, g1Lines...)
-		graphBotRel = len(lines) - 1
-	}
-
-	// Overlaid Coord Job Spans track aligned on the exact same timeline columns.
-	if showJobTrack {
-		lines = append(lines, sessionViewRenderJobSpanTrack(spans, width, cursorCol, pal))
-		graphBotRel = len(lines) - 1
-	}
-
-	// Crosshair inspector strip (or compact job overlay legend when not scrubbing).
-	if showInspect {
-		if cursorCol >= 0 {
-			pt := SessionInspectAtCol(series, cursorCol, width)
-			if pt.ActiveJob == nil && len(spans) > 0 {
-				var best *TuiSessionJobSpan
-				for i := range spans {
-					sp := &spans[i]
-					if cursorCol >= sp.StartCol && cursorCol <= sp.EndCol {
-						if best == nil || (best.State == "DONE" && sp.State != "DONE") {
-							cp := *sp
-							best = &cp
-						}
-					}
-				}
-				pt.ActiveJob = best
-			}
-			lines = append(lines, sessionViewFormatInspectLine(pt, st.ScrubPinned, st.Privacy, compact, pal))
-		} else {
-			lines = append(lines, sessionViewRenderJobLegend(spans, width, pal))
-		}
-	}
-
-	// Secondary correlated Host Telemetry graph(s) when bedside data is present.
-	if hostMode == 1 {
-		hostVals, hostTop, hostGrad, hostTitle, hostRight := sessionViewPrimaryHostSpec(series, compact)
-		if len(hostVals) > 0 && len(lines)+2 <= maxH {
-			rem := maxH - len(lines)
-			hH := min(hostSingleH, max(1, rem-1))
-			lines = append(lines, tuiSectionRule(hostTitle, hostRight, width, pal.color))
-			lines = append(lines, RenderBrailleGraphWithCursor(hostVals, hostTop, width, hH, hostGrad, pal.color, cursorCol)...)
-			graphBotRel = len(lines) - 1
-		}
-	} else if hostMode == 2 {
-		type hSpec struct {
-			title string
-			right string
-			vals  []float64
-			top   float64
-			grad  tuiGrad
-		}
-		var specs []hSpec
-		if len(series.HostCPUCores) > 0 {
-			if series.HostCPUIsPct {
-				top := tuiNiceTop(math.Max(series.HostCPUMax, 1))
-				if series.HostCPUMax <= 100 && top > 100 {
-					top = 100
-				}
-				specs = append(specs, hSpec{
-					title: "host cpu % (bedside)",
-					right: fmt.Sprintf("max %.1f%% · top %s%% · g:compact", series.HostCPUMax, jobViewFmtAxisNum(top)),
-					vals:  series.HostCPUCores,
-					top:   top,
-					grad:  tuiGradCPU,
-				})
-			} else {
-				top := tuiNiceTop(math.Max(series.HostCPUMax, 0.5))
-				specs = append(specs, hSpec{
-					title: "host cpu cores (bedside)",
-					right: fmt.Sprintf("max %.2fc · top %sc · g:compact", series.HostCPUMax, jobViewFmtAxisNum(top)),
-					vals:  series.HostCPUCores,
-					top:   top,
-					grad:  tuiGradCPU,
-				})
-			}
-		}
-		if len(series.HostMemBytes) > 0 {
-			topB := jobViewNiceTopBytes(series.HostMemMaxBytes)
-			specs = append(specs, hSpec{
-				title: "host memory (bedside)",
-				right: fmt.Sprintf("peak %s · top %s", jobViewFmtBytesFloat(series.HostMemMaxBytes), jobViewFmtBytesFloat(topB)),
-				vals:  series.HostMemBytes,
-				top:   topB,
-				grad:  tuiGradMem,
-			})
-		}
-		if len(series.HostPowerW) > 0 {
-			topW := tuiNiceTop(math.Max(series.HostPowerMaxW, 1))
-			rNote := fmt.Sprintf("max %.1fW · top %sW", series.HostPowerMaxW, jobViewFmtAxisNum(topW))
-			if series.HostEnergyWh > 0 {
-				rNote = fmt.Sprintf("max %.1fW · %.1fWh · top %sW", series.HostPowerMaxW, series.HostEnergyWh, jobViewFmtAxisNum(topW))
-			}
-			specs = append(specs, hSpec{
-				title: "host power W (bedside)",
-				right: rNote,
-				vals:  series.HostPowerW,
-				top:   topW,
-				grad:  tuiGradPower,
-			})
-		}
-		rem := maxH - len(lines)
-		if len(specs) > 0 && rem >= len(specs)*2 {
-			eachH := max(1, (rem-len(specs))/len(specs))
-			for _, sp := range specs {
-				if len(lines)+2 > maxH {
-					break
-				}
-				hH := min(eachH, maxH-len(lines)-1)
-				lines = append(lines, tuiSectionRule(sp.title, sp.right, width, pal.color))
-				lines = append(lines, RenderBrailleGraphWithCursor(sp.vals, sp.top, width, hH, sp.grad, pal.color, cursorCol)...)
-				graphBotRel = len(lines) - 1
-			}
-		}
-	} else if showRemoteHostErr && len(lines) < maxH {
-		h := strings.TrimSpace(displayHost)
-		if h == "" {
-			h = "remote host"
-		}
-		errMsg := strings.TrimSpace(series.HostErr)
-		if remoteHostErrRows >= 2 && len(lines)+2 <= maxH {
-			lines = append(lines, tuiSectionRule("host telemetry ("+h+")", "unavailable", width, pal.color))
-			lines = append(lines, tuiFit(" "+pal.red+errMsg+pal.reset, width))
-		} else {
-			lines = append(lines, tuiSectionRule("host telemetry ("+h+")", "unavailable: "+errMsg, width, pal.color))
-		}
-	} else if showHostErr && len(lines) < maxH {
-		errTxt := strings.TrimSpace(series.HostErr)
-		lines = append(lines, " "+pal.red+"host telemetry error: "+truncateRunes(errTxt, max(12, width-24))+pal.reset)
-	}
-
-	if len(lines) > maxH {
-		lines = lines[:maxH]
-		if graphBotRel >= len(lines) {
-			graphBotRel = len(lines) - 1
-		}
-	}
-	return lines, graphTopRel, graphBotRel
-}
-
 func sessionViewPrimaryHostSpec(series *TuiSessionSeries, compact bool) (vals []float64, top float64, grad tuiGrad, title, right string) {
 	var summary []string
 	if len(series.HostCPUCores) > 0 {
@@ -2024,30 +2569,23 @@ func sessionViewPrimaryHostSpec(series *TuiSessionSeries, compact bool) (vals []
 	return nil, 1, tuiGradCPU, "", ""
 }
 
-func sessionViewRenderJobSpanTrack(spans []TuiSessionJobSpan, width int, cursorCol int, pal tuiPalette) string {
-	type cell struct {
-		ch    rune
-		state string // "", "DONE", "OOM", "FAIL"
-	}
-	cells := make([]cell, width)
+func buildSessionJobTrackCells(spans []TuiSessionJobSpan, width int) []sessionJobTrackCell {
+	cells := make([]sessionJobTrackCell, width)
 	for i := range cells {
-		cells[i] = cell{ch: '·'}
+		cells[i] = sessionJobTrackCell{ch: '·'}
 	}
-
-	// Paint DONE spans first, then FAIL/OOM spans on top so failures stay visible.
 	paint := func(sp TuiSessionJobSpan) {
 		c1 := jobViewClampInt(sp.StartCol, 0, width-1)
 		c2 := jobViewClampInt(sp.EndCol, c1, width-1)
 		if c1 == c2 {
-			cells[c1] = cell{ch: '┃', state: sp.State}
+			cells[c1] = sessionJobTrackCell{ch: '┃', state: sp.State}
 			return
 		}
-		cells[c1] = cell{ch: '┣', state: sp.State}
-		cells[c2] = cell{ch: '┫', state: sp.State}
+		cells[c1] = sessionJobTrackCell{ch: '┣', state: sp.State}
+		cells[c2] = sessionJobTrackCell{ch: '┫', state: sp.State}
 		for x := c1 + 1; x < c2; x++ {
-			cells[x] = cell{ch: '━', state: sp.State}
+			cells[x] = sessionJobTrackCell{ch: '━', state: sp.State}
 		}
-		// Embed job ID inside wider spans for immediate visual correlation.
 		lbl := sp.Job.ID
 		if sp.State != "DONE" && lbl != "" {
 			lbl += " " + sp.State
@@ -2057,7 +2595,7 @@ func sessionViewRenderJobSpanTrack(spans []TuiSessionJobSpan, width int, cursorC
 		if lbl != "" && innerLen >= len(lblRunes) {
 			off := c1 + 1 + (innerLen-len(lblRunes))/2
 			for k, r := range lblRunes {
-				cells[off+k] = cell{ch: r, state: sp.State}
+				cells[off+k] = sessionJobTrackCell{ch: r, state: sp.State}
 			}
 		}
 	}
@@ -2071,42 +2609,53 @@ func sessionViewRenderJobSpanTrack(spans []TuiSessionJobSpan, width int, cursorC
 			paint(sp)
 		}
 	}
+	return cells
+}
 
+func renderSessionJobTrackCells(cells []sessionJobTrackCell, cursorCol int, pal tuiPalette) string {
 	var b strings.Builder
-	b.Grow(width * 6)
-	for x, c := range cells {
-		if x == cursorCol {
+	b.Grow(len(cells)*3 + 48)
+	if !pal.color {
+		for x, c := range cells {
 			ch := c.ch
+			if x == cursorCol && ch == '·' {
+				ch = '┆'
+			}
+			b.WriteRune(ch)
+		}
+		return b.String()
+	}
+	// Run-length-encode adjacent cells with identical color state to minimize ANSI output.
+	curColor := ""
+	for x, c := range cells {
+		ch := c.ch
+		var wantColor string
+		if x == cursorCol {
 			if ch == '·' {
 				ch = '┆'
 			}
-			if pal.color {
-				b.WriteString(tuiSGRAmberBold)
-				b.WriteRune(ch)
-				b.WriteString(pal.reset)
-			} else {
-				b.WriteRune(ch)
+			wantColor = tuiSGRAmberBold
+		} else {
+			switch c.state {
+			case "":
+				wantColor = tuiSGRTrack
+			case "DONE":
+				wantColor = pal.green
+			default:
+				wantColor = pal.red + pal.bold
 			}
-			continue
 		}
-		if !pal.color {
-			b.WriteRune(c.ch)
-			continue
+		if wantColor != curColor {
+			if curColor != "" {
+				b.WriteString(pal.reset)
+			}
+			b.WriteString(wantColor)
+			curColor = wantColor
 		}
-		switch c.state {
-		case "":
-			b.WriteString(tuiSGRTrack)
-			b.WriteRune(c.ch)
-			b.WriteString(pal.reset)
-		case "DONE":
-			b.WriteString(pal.green)
-			b.WriteRune(c.ch)
-			b.WriteString(pal.reset)
-		default:
-			b.WriteString(pal.red + pal.bold)
-			b.WriteRune(c.ch)
-			b.WriteString(pal.reset)
-		}
+		b.WriteRune(ch)
+	}
+	if curColor != "" {
+		b.WriteString(pal.reset)
 	}
 	return b.String()
 }
@@ -2210,7 +2759,7 @@ func sessionViewFormatInspectLine(pt TuiSessionInspectPoint, pinned bool, privac
 	return pal.accent + "◆ " + clock + pal.reset + sep + strings.Join(segs, sep) + pinHint
 }
 
-func sessionViewRenderTree(sess LinkedSession, items []TuiSessionTreeItem, expandedChildJobs []LinkedCoordJob, width, boxH int, st *TuiSessionViewState, expandedSubID string, pal tuiPalette) (lines []string, startIdx, visCount int, rowMap []int, firstItemRel int) {
+func sessionViewRenderTreeWithMaxTok(sess LinkedSession, items []TuiSessionTreeItem, expandedChildJobs []LinkedCoordJob, maxSubTok int64, width, boxH int, st *TuiSessionViewState, expandedSubID string, pal tuiPalette) (lines []string, startIdx, visCount int, rowMap []int, firstItemRel int) {
 	compact := width < 76
 	innerW := max(10, width-2)
 	bodyCap := max(1, boxH-2) // inside top/bottom box borders
@@ -2289,12 +2838,8 @@ func sessionViewRenderTree(sess LinkedSession, items []TuiSessionTreeItem, expan
 			}
 		}
 
-		// Compute max token count among subagents for proportional mini-bar.
-		maxSubTok := int64(1)
-		for _, it := range items {
-			if it.Kind == sessionTreeKindSubagent && it.Tokens > maxSubTok {
-				maxSubTok = it.Tokens
-			}
+		if maxSubTok < 1 {
+			maxSubTok = 1
 		}
 
 		startIdx = st.Scroll
@@ -2814,19 +3359,27 @@ func sessionViewFmtTokenAxis(top float64) string {
 
 // ---------------------------------------------------------------- tuiModel Session View wiring
 
+func (m *tuiModel) ensureSessionViewCache() *tuiSessionViewCache {
+	if m.sessionViewCache == nil {
+		m.sessionViewCache = &tuiSessionViewCache{}
+	}
+	return m.sessionViewCache
+}
+
 func (m *tuiModel) sessionViewTreeItems() []TuiSessionTreeItem {
-	collapsed := sessionViewEffectiveCollapsed(m.sessionViewSession, &m.sessionViewState)
-	return BuildSessionTreeItemsWithCollapse(m.sessionViewSession, m.sessionViewState.FilterMode, m.sessionViewState.SortMode, collapsed)
+	items, _, _, _ := m.ensureSessionViewCache().getTree(m.sessionViewSession, &m.sessionViewState)
+	return items
 }
 
 func (m *tuiModel) ensureSessionCollapsedMap() map[string]bool {
 	if m.sessionViewState.CollapsedSubs == nil {
-		eff := sessionViewEffectiveCollapsed(m.sessionViewSession, &m.sessionViewState)
+		_, eff := m.ensureSessionViewCache().getAssoc(m.sessionViewSession)
 		cp := make(map[string]bool, len(eff))
 		for k, v := range eff {
 			cp[k] = v
 		}
 		m.sessionViewState.CollapsedSubs = cp
+		m.sessionViewState.collapseGen++
 	}
 	return m.sessionViewState.CollapsedSubs
 }
@@ -2857,11 +3410,12 @@ func (m *tuiModel) toggleSessionSubagentFold(subID string, forceCollapse *bool) 
 	} else {
 		cm[subID] = !cm[subID]
 	}
+	m.sessionViewState.collapseGen++
 	m.focusSessionTreeItemByKey(sessionTreeKindSubagent, subID)
 }
 
 func (m *tuiModel) toggleSessionTreeExpandAll() {
-	assoc := AssociateSessionJobsToSubagents(m.sessionViewSession)
+	assoc, _ := m.ensureSessionViewCache().getAssoc(m.sessionViewSession)
 	var withChildren []string
 	for _, sub := range m.sessionViewSession.Subagents {
 		if len(assoc.BySubagent[sub.Session]) > 0 {
@@ -2891,6 +3445,7 @@ func (m *tuiModel) toggleSessionTreeExpandAll() {
 	for _, id := range withChildren {
 		cm[id] = collapseAll
 	}
+	m.sessionViewState.collapseGen++
 	if collapseAll {
 		m.notice = "tree: collapsed all"
 		if anchorKind == sessionTreeKindJob && anchorParent != "" {
@@ -2956,6 +3511,7 @@ func (m *tuiModel) handleSessionViewKey(ev tuiKeyEvent) (requery bool, refresh b
 	}
 	switch ev.kind {
 	case keyEsc:
+		m.sessionGraphMouse.reset()
 		if m.sessionViewState.ScrubPinned || m.sessionViewState.ScrubCol >= 0 {
 			m.sessionViewState.ScrubPinned = false
 			m.sessionViewState.ScrubCol = -1
@@ -2965,6 +3521,7 @@ func (m *tuiModel) handleSessionViewKey(ev tuiKeyEvent) (requery bool, refresh b
 		m.popNavFrame()
 		return false, false, false
 	case keyBackspace:
+		m.sessionGraphMouse.reset()
 		m.popNavFrame()
 		return false, false, false
 	case keyLeft:
@@ -3008,46 +3565,33 @@ func (m *tuiModel) handleSessionViewKey(ev tuiKeyEvent) (requery bool, refresh b
 		}
 		return false, false, false
 	case keyMouse:
-		if ev.mouseRelease {
-			return false, false, false
-		}
-		gTop := m.sessionViewTopRow + m.sessionViewLayout.GraphTopRow
-		gBot := m.sessionViewTopRow + m.sessionViewLayout.GraphBotRow
-		inGraph := m.sessionViewSeries != nil && m.sessionViewSeries.Loaded &&
-			m.sessionViewLayout.GraphTopRow >= 0 &&
-			ev.mouseRow >= gTop && ev.mouseRow <= gBot &&
-			ev.mouseCol >= 1 && ev.mouseCol <= m.sessionViewLayout.GraphWidth
-		if ev.mouseBtn&32 != 0 {
-			if !m.sessionViewState.ScrubPinned {
-				if inGraph {
-					m.sessionViewState.ScrubCol = ev.mouseCol - 1
-				} else if m.sessionViewState.ScrubCol >= 0 {
-					m.sessionViewState.ScrubCol = -1
-				}
+		if dir, isWheel := tuiMouseWheelDir(ev.mouseBtn); isWheel {
+			if dir != 0 {
+				m.moveSessionTreeCursor(dir)
 			}
 			return false, false, false
 		}
-		switch ev.mouseBtn {
-		case 64:
-			m.moveSessionTreeCursor(-1)
-		case 65:
-			m.moveSessionTreeCursor(1)
-		case 2:
+		var gBounds tuiGraphBounds
+		if m.sessionViewSeries != nil && m.sessionViewSeries.Loaded && m.sessionViewLayout.GraphTopRow >= 0 && m.sessionViewLayout.GraphWidth > 0 {
+			gBounds = tuiGraphBounds{
+				topRow:       m.sessionViewTopRow + m.sessionViewLayout.GraphTopRow,
+				botRow:       m.sessionViewTopRow + m.sessionViewLayout.GraphBotRow,
+				plotStartCol: 1,
+				plotWidth:    m.sessionViewLayout.GraphWidth,
+			}
+		}
+		if m.sessionGraphMouse.handleMouse(ev, gBounds, &m.sessionViewState.ScrubCol, &m.sessionViewState.ScrubPinned) {
+			return false, false, false
+		}
+		if ev.mouseRelease || tuiIsPureMouseMotion(ev) {
+			return false, false, false
+		}
+		switch ev.mouseBtn & 3 {
+		case 2: // right click
 			return m.handleSessionViewKey(tuiKeyEvent{kind: keyEsc})
-		case 0:
+		case 0: // left click outside graph
 			if m.layout.lastHeight > 0 && ev.mouseRow == m.layout.lastHeight {
 				m.popNavFrame()
-				return false, false, false
-			}
-			if inGraph {
-				col := ev.mouseCol - 1
-				if m.sessionViewState.ScrubPinned && m.sessionViewState.ScrubCol == col {
-					m.sessionViewState.ScrubPinned = false
-					m.sessionViewState.ScrubCol = -1
-				} else {
-					m.sessionViewState.ScrubPinned = true
-					m.sessionViewState.ScrubCol = col
-				}
 				return false, false, false
 			}
 			if m.sessionViewLayout.TreeStartRow >= 0 {
@@ -3143,16 +3687,19 @@ func (m *tuiModel) handleSessionViewKey(ev tuiKeyEvent) (requery bool, refresh b
 			m.notice = "sort: " + m.sessionViewState.SortMode
 		case '[', ',':
 			if m.sessionViewSeries != nil && m.sessionViewSeries.Loaded {
+				m.sessionGraphMouse.reset()
 				SessionViewStepScrub(&m.sessionViewState, plotW, -1)
 			}
 		case ']', '.':
 			if m.sessionViewSeries != nil && m.sessionViewSeries.Loaded {
+				m.sessionGraphMouse.reset()
 				SessionViewStepScrub(&m.sessionViewState, plotW, 1)
 			}
 		case 'p':
 			m.privacy = (m.privacy + 1) % 3
 			m.notice = "privacy: " + tuiPrivacyLabel(m.privacy)
 		case 'r':
+			m.sessionGraphMouse.reset()
 			m.refreshActiveSessionFromSnap()
 			invalidateRemoteBedsideCache(m.sessionViewSession.Host, "session", m.sessionViewSession.Session)
 			m.sessionViewSeries = nil

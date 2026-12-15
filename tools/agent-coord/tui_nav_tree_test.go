@@ -580,8 +580,9 @@ func TestSeamlessBidirectionalNavStack_RoundTripAndCap16(t *testing.T) {
 	assertEq(t, m.jobViewState.ScrubPinned, false)
 	m.handleKey(tuiKeyEvent{kind: keyMouse, mouseBtn: 35, mouseCol: 21, mouseRow: gRow})
 	assertEq(t, m.jobViewState.ScrubCol, 20) // smooth 1-col step!
-	// Left click pins; Esc clears scrub without leaving Job View!
+	// Left click (press + release) pins; Esc clears scrub without leaving Job View!
 	m.handleKey(tuiKeyEvent{kind: keyMouse, mouseBtn: 0, mouseCol: 21, mouseRow: gRow})
+	m.handleKey(tuiKeyEvent{kind: keyMouse, mouseBtn: 0, mouseCol: 21, mouseRow: gRow, mouseRelease: true})
 	assertEq(t, m.jobViewState.ScrubPinned, true)
 	m.handleKey(tuiKeyEvent{kind: keyEsc})
 	assertEq(t, m.jobViewOpen, true)
