@@ -87,6 +87,7 @@ type OrgCreditAccount struct {
 	Org                string             `json:"org,omitempty"`
 	Account            string             `json:"account,omitempty"`
 	Plan               string             `json:"plan,omitempty"`
+	Host               string             `json:"host,omitempty"`
 	Status             string             `json:"status"` // ok, info, unavailable, error
 	Source             string             `json:"source"` // live, oauth-api, admin-api, billing-api, local-log, config, cached
 	FetchedAt          int64              `json:"fetched_at"`
@@ -2523,11 +2524,27 @@ func BuildOrgCreditsTUILines(rep OrgCreditReport, innerW int, pal tuiPalette, no
 // boxes and highlights row selectedIdx (0-based into rep.Accounts) using
 // tuiSelectRow when selectedIdx >= 0.
 func BuildOrgCreditsTUILinesSelected(rep OrgCreditReport, innerW int, pal tuiPalette, now int64, selectedIdx int) []string {
+	return BuildOrgCreditsTUILinesWithHost(rep, innerW, pal, now, selectedIdx, false, "")
+}
+
+// BuildOrgCreditsTUILinesWithHost builds styled body lines for TUI Quotas/Overview
+// boxes, optionally including a HOST column in Fleet mode.
+func BuildOrgCreditsTUILinesWithHost(rep OrgCreditReport, innerW int, pal tuiPalette, now int64, selectedIdx int, showHost bool, defaultHost string) []string {
 	if now <= 0 {
 		now = rep.FetchedAt
 	}
 	if len(rep.Accounts) == 0 {
 		return []string{" " + pal.dim + "No org credit accounts cached yet." + pal.reset}
+	}
+	defHost := shortFleetHost(defaultHost)
+	if defHost == "" {
+		defHost = "local"
+	}
+	hostOf := func(a OrgCreditAccount) string {
+		if h := shortFleetHost(a.Host); h != "" {
+			return h
+		}
+		return defHost
 	}
 	compact := innerW < 78
 	var rows []string
@@ -2542,9 +2559,17 @@ func BuildOrgCreditsTUILinesSelected(rep OrgCreditReport, innerW int, pal tuiPal
 			case "error":
 				stColor = pal.red
 			}
-			line := fmt.Sprintf(" %s%-8s%s %s",
-				stColor, truncateRunes(a.Name, 8), pal.reset,
-				truncateRunes(FormatOrgCreditSummaryLine(a, now), max(10, innerW-11)))
+			var line string
+			if showHost {
+				line = fmt.Sprintf(" %s%-6s%s %s%-7s%s %s",
+					pal.cyan, truncateRunes(hostOf(a), 6), pal.reset,
+					stColor, truncateRunes(a.Name, 7), pal.reset,
+					truncateRunes(FormatOrgCreditSummaryLine(a, now), max(8, innerW-17)))
+			} else {
+				line = fmt.Sprintf(" %s%-8s%s %s",
+					stColor, truncateRunes(a.Name, 8), pal.reset,
+					truncateRunes(FormatOrgCreditSummaryLine(a, now), max(10, innerW-11)))
+			}
 			rows = append(rows, tuiSelectRow(line, i == selectedIdx, pal))
 		}
 		return rows
@@ -2552,9 +2577,18 @@ func BuildOrgCreditsTUILinesSelected(rep OrgCreditReport, innerW int, pal tuiPal
 
 	// Measure actual column widths so wide terminals never truncate AIC totals
 	// (e.g. "848,520 AIC ($8485.20)") or org names when space is available.
+	hostW := 0
+	if showHost {
+		hostW = 6
+	}
 	acctW, provW, orgNeed, usedNeed, remNeed, srcW := 7, 4, 8, 4, 9, 6
 	expW := 10
 	for _, a := range rep.Accounts {
+		if showHost {
+			if l := utf8.RuneCountInString(hostOf(a)); l > hostW {
+				hostW = l
+			}
+		}
 		if l := utf8.RuneCountInString(a.Name); l > acctW {
 			acctW = l
 		}
@@ -2575,23 +2609,33 @@ func BuildOrgCreditsTUILinesSelected(rep OrgCreditReport, innerW int, pal tuiPal
 			srcW = l
 		}
 	}
+	if showHost {
+		hostW = min(hostW, 14)
+	}
 	acctW = min(acctW, 14)
 	provW = min(provW, 10)
 	srcW = min(srcW, 14)
 	usedW := min(max(12, usedNeed), 28)
 	remW := min(max(9, remNeed), 20)
 	fixed := 1 + acctW + 1 + provW + 1 + 1 + usedW + 1 + remW + 1 + expW + 1 + srcW
-	orgW := min(max(14, orgNeed), max(14, innerW-fixed))
+	if showHost {
+		fixed += hostW + 1
+	}
+	orgW := min(max(12, orgNeed), max(10, innerW-fixed))
 	noteW := innerW - (fixed + orgW + 2)
 	showNote := noteW >= 18
 
+	hostHdr := ""
+	if showHost {
+		hostHdr = fmt.Sprintf("%-*s ", hostW, "HOST")
+	}
 	if showNote {
-		rows = append(rows, fmt.Sprintf(" %s%-*s %-*s %-*s %*s %*s %-*s %-*s  %s%s",
-			pal.bold, acctW, "ACCOUNT", provW, "PROV", orgW, "ORG/PLAN",
+		rows = append(rows, fmt.Sprintf(" %s%s%-*s %-*s %-*s %*s %*s %-*s %-*s  %s%s",
+			pal.bold, hostHdr, acctW, "ACCOUNT", provW, "PROV", orgW, "ORG/PLAN",
 			usedW, "USED", remW, "REMAINING", expW, "EXPIRES", srcW, "SOURCE", "NOTE", pal.reset))
 	} else {
-		rows = append(rows, fmt.Sprintf(" %s%-*s %-*s %-*s %*s %*s %-*s %s%s",
-			pal.bold, acctW, "ACCOUNT", provW, "PROV", orgW, "ORG/PLAN",
+		rows = append(rows, fmt.Sprintf(" %s%s%-*s %-*s %-*s %*s %*s %-*s %s%s",
+			pal.bold, hostHdr, acctW, "ACCOUNT", provW, "PROV", orgW, "ORG/PLAN",
 			usedW, "USED", remW, "REMAINING", expW, "EXPIRES", "SOURCE", pal.reset))
 	}
 	for i, a := range rep.Accounts {
@@ -2616,13 +2660,18 @@ func BuildOrgCreditsTUILinesSelected(rep OrgCreditReport, innerW int, pal tuiPal
 		if expTS > 0 {
 			expStr = time.Unix(expTS, 0).UTC().Format("2006-01-02")
 		}
+		hostCol := ""
+		if showHost {
+			hostCol = fmt.Sprintf("%s%-*s%s ", pal.cyan, hostW, truncateRunes(hostOf(a), hostW), pal.reset)
+		}
 		var line string
 		if showNote {
 			note := a.Error
 			if note == "" {
 				note = a.Note
 			}
-			line = fmt.Sprintf(" %s%-*s%s %-*s %-*s %*s %*s %-*s %s%-*s%s  %s%s%s",
+			line = fmt.Sprintf(" %s%s%-*s%s %-*s %-*s %*s %*s %-*s %s%-*s%s  %s%s%s",
+				hostCol,
 				stColor, acctW, truncateRunes(a.Name, acctW), pal.reset,
 				provW, truncateRunes(a.Provider, provW),
 				orgW, truncateRunes(orgPlan, orgW),
@@ -2633,7 +2682,8 @@ func BuildOrgCreditsTUILinesSelected(rep OrgCreditReport, innerW int, pal tuiPal
 				pal.dim, truncateRunes(note, noteW), pal.reset,
 			)
 		} else {
-			line = fmt.Sprintf(" %s%-*s%s %-*s %-*s %*s %*s %-*s %s%s%s",
+			line = fmt.Sprintf(" %s%s%-*s%s %-*s %-*s %*s %*s %-*s %s%s%s",
+				hostCol,
 				stColor, acctW, truncateRunes(a.Name, acctW), pal.reset,
 				provW, truncateRunes(a.Provider, provW),
 				orgW, truncateRunes(orgPlan, orgW),

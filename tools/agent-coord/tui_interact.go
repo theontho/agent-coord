@@ -295,8 +295,12 @@ func (r *tuiPrivacyRedactor) scrubText(s string) string {
 }
 
 func (r *tuiPrivacyRedactor) host(h string) string {
-	if strings.TrimSpace(h) == "" {
+	h = strings.TrimSpace(h)
+	if h == "" {
 		return ""
+	}
+	if short := shortFleetHost(h); short != "" {
+		return r.alias("host", short)
 	}
 	return r.alias("host", h)
 }
@@ -366,6 +370,9 @@ func (r *tuiPrivacyRedactor) redactJob(j TuiJobSummary) TuiJobSummary {
 	if r.level <= 0 {
 		return j
 	}
+	if j.Host != "" {
+		j.Host = r.host(j.Host)
+	}
 	j.Repo = r.repo(j.Repo)
 	j.Agent = r.agentName(j.Agent)
 	if j.Label != "" {
@@ -410,6 +417,9 @@ func tuiRedactSnapshot(snap tuiSnapshot, level int, usageBy string) (tuiSnapshot
 				for k, v := range l {
 					m[k] = v
 				}
+				if s := str(m["host"]); s != "" {
+					m["host"] = r.host(s)
+				}
 				if s := str(m["agent"]); s != "" {
 					m["agent"] = r.agentName(s)
 				}
@@ -434,6 +444,9 @@ func tuiRedactSnapshot(snap tuiSnapshot, level int, usageBy string) (tuiSnapshot
 				m := make(map[string]any, len(q))
 				for k, v := range q {
 					m[k] = v
+				}
+				if s := str(m["host"]); s != "" {
+					m["host"] = r.host(s)
 				}
 				if s := str(m["agent"]); s != "" {
 					m["agent"] = r.agentName(s)
@@ -461,6 +474,9 @@ func tuiRedactSnapshot(snap tuiSnapshot, level int, usageBy string) (tuiSnapshot
 					for k, lv := range lm {
 						m[k] = lv
 					}
+					if s := str(m["host"]); s != "" {
+						m["host"] = r.host(s)
+					}
 					if s := str(m["agent"]); s != "" {
 						m["agent"] = r.agentName(s)
 					}
@@ -481,12 +497,29 @@ func tuiRedactSnapshot(snap tuiSnapshot, level int, usageBy string) (tuiSnapshot
 	if len(snap.usage.Rows) > 0 {
 		rows := make([]UsageRow, len(snap.usage.Rows))
 		copy(rows, snap.usage.Rows)
+		rowBy := firstNonEmpty(snap.usage.By, usageBy)
 		for i := range rows {
-			if usageBy == "repo" {
+			if rowBy == "repo" || usageBy == "repo" {
 				rows[i].Key = r.repo(rows[i].Key)
+			} else if rowBy == "host" || usageBy == "host" {
+				rows[i].Key = r.host(rows[i].Key)
+			}
+			if len(rows[i].Hosts) > 0 {
+				hs := make([]string, len(rows[i].Hosts))
+				for j, h := range rows[i].Hosts {
+					hs[j] = r.host(h)
+				}
+				rows[i].Hosts = hs
 			}
 		}
 		out.usage.Rows = rows
+	}
+	if len(out.usage.Totals.Hosts) > 0 {
+		hs := make([]string, len(out.usage.Totals.Hosts))
+		for j, h := range out.usage.Totals.Hosts {
+			hs[j] = r.host(h)
+		}
+		out.usage.Totals.Hosts = hs
 	}
 	if len(snap.usage.Live) > 0 {
 		live := make([]LiveAgentSession, len(snap.usage.Live))
@@ -508,6 +541,9 @@ func tuiRedactSnapshot(snap tuiSnapshot, level int, usageBy string) (tuiSnapshot
 	if len(snap.linked.Sessions) > 0 {
 		sess := make([]LinkedSession, len(snap.linked.Sessions))
 		for i, s := range snap.linked.Sessions {
+			if s.Host != "" {
+				s.Host = r.host(s.Host)
+			}
 			s.Session = r.alias("sess", s.Session)
 			s.Repo = r.repo(s.Repo)
 			if s.Cwd != "" {
@@ -543,6 +579,9 @@ func tuiRedactSnapshot(snap tuiSnapshot, level int, usageBy string) (tuiSnapshot
 			if len(s.CoordJobs) > 0 {
 				jobs := make([]LinkedCoordJob, len(s.CoordJobs))
 				for j, jb := range s.CoordJobs {
+					if jb.Host != "" {
+						jb.Host = r.host(jb.Host)
+					}
 					jb.Agent = r.agentName(jb.Agent)
 					jb.Repo = r.repo(jb.Repo)
 					jb.Label = r.alias("job", jb.Label)
@@ -581,6 +620,9 @@ func tuiRedactSnapshot(snap tuiSnapshot, level int, usageBy string) (tuiSnapshot
 	if len(snap.quotas) > 0 {
 		qs := make([]AccountQuota, len(snap.quotas))
 		for i, q := range snap.quotas {
+			if q.Host != "" {
+				q.Host = r.host(q.Host)
+			}
 			q.Name = r.account(q.Name, q.Provider)
 			q.Account = r.account(q.Account, q.Provider)
 			q.Source = r.source(q.Source)
@@ -602,6 +644,9 @@ func tuiRedactSnapshot(snap tuiSnapshot, level int, usageBy string) (tuiSnapshot
 		if len(cp.Accounts) > 0 {
 			accts := make([]OrgCreditAccount, len(cp.Accounts))
 			for i, a := range cp.Accounts {
+				if a.Host != "" {
+					a.Host = r.host(a.Host)
+				}
 				a.Name = r.account(a.Name, a.Provider)
 				a.Account = r.account(a.Account, a.Provider)
 				a.Org = r.org(a.Org)
@@ -648,7 +693,7 @@ func tuiRedactSnapshot(snap tuiSnapshot, level int, usageBy string) (tuiSnapshot
 		out.storage = &scp
 	}
 
-	// 7. Fleet strip.
+	// 7. Fleet snapshot (hosts, live sessions, leases, queue, locks, jobs, quotas, credits, linked).
 	if snap.fleet != nil {
 		fcp := *snap.fleet
 		if len(fcp.Hosts) > 0 {
@@ -659,6 +704,112 @@ func tuiRedactSnapshot(snap tuiSnapshot, level int, usageBy string) (tuiSnapshot
 				hosts[i] = h
 			}
 			fcp.Hosts = hosts
+		}
+		if len(fcp.Live) > 0 {
+			flive := make([]FleetLiveSession, len(fcp.Live))
+			for i, s := range fcp.Live {
+				s.Host = r.host(s.Host)
+				s.Repo = r.repo(s.Repo)
+				s.Branch = r.alias("branch", s.Branch)
+				if s.Title != "" {
+					s.Title = "(redacted)"
+				}
+				if s.Session != "" {
+					s.Session = r.alias("sess", s.Session)
+				}
+				flive[i] = s
+			}
+			fcp.Live = flive
+		}
+		redactMapList := func(src []map[string]any, isLock bool) []map[string]any {
+			if len(src) == 0 {
+				return nil
+			}
+			dst := make([]map[string]any, len(src))
+			for i, item := range src {
+				m := make(map[string]any, len(item))
+				for k, v := range item {
+					m[k] = v
+				}
+				if s := str(m["host"]); s != "" {
+					m["host"] = r.host(s)
+				}
+				if s := str(m["agent"]); s != "" {
+					m["agent"] = r.agentName(s)
+				}
+				if isLock {
+					if s := str(m["reason"]); s != "" {
+						m["reason"] = r.alias("reason", s)
+					}
+				} else {
+					if s := str(m["project"]); s != "" {
+						m["project"] = r.repo(s)
+					}
+					if s := str(m["label"]); s != "" {
+						m["label"] = r.alias("job", s)
+					}
+					if level >= 2 {
+						if s := str(m["id"]); s != "" {
+							m["id"] = strings.ToUpper(r.alias("j", s))
+						}
+					}
+				}
+				dst[i] = m
+			}
+			return dst
+		}
+		fcp.Leases = redactMapList(fcp.Leases, false)
+		fcp.Queue = redactMapList(fcp.Queue, false)
+		fcp.Locks = redactMapList(fcp.Locks, true)
+		if len(fcp.RecentJobs) > 0 {
+			fjobs := make([]TuiJobSummary, len(fcp.RecentJobs))
+			for i, j := range fcp.RecentJobs {
+				fjobs[i] = r.redactJob(j)
+			}
+			fcp.RecentJobs = fjobs
+		}
+		if len(fcp.Quotas) > 0 {
+			fqs := make([]AccountQuota, len(fcp.Quotas))
+			for i, q := range fcp.Quotas {
+				if q.Host != "" {
+					q.Host = r.host(q.Host)
+				}
+				q.Name = r.account(q.Name, q.Provider)
+				q.Account = r.account(q.Account, q.Provider)
+				q.Source = r.source(q.Source)
+				q.Note = r.scrubText(q.Note)
+				q.Error = r.scrubText(q.Error)
+				fqs[i] = q
+			}
+			fcp.Quotas = fqs
+		}
+		if fcp.OrgCredits != nil {
+			ocp := *fcp.OrgCredits
+			if len(ocp.Accounts) > 0 {
+				accts := make([]OrgCreditAccount, len(ocp.Accounts))
+				for i, a := range ocp.Accounts {
+					if a.Host != "" {
+						a.Host = r.host(a.Host)
+					}
+					a.Name = r.account(a.Name, a.Provider)
+					a.Account = r.account(a.Account, a.Provider)
+					a.Org = r.org(a.Org)
+					a.Plan = r.scrubText(a.Plan)
+					a.Source = r.source(a.Source)
+					a.Note = r.scrubText(a.Note)
+					a.Error = r.scrubText(a.Error)
+					accts[i] = a
+				}
+				ocp.Accounts = accts
+			}
+			fcp.OrgCredits = &ocp
+		}
+		if len(fcp.Linked.Sessions) > 0 {
+			fsess := make([]LinkedSession, len(fcp.Linked.Sessions))
+			for i, s := range fcp.Linked.Sessions {
+				fsess[i] = RedactLinkedSession(s, r)
+			}
+			fcp.Linked.Sessions = fsess
 		}
 		out.fleet = &fcp
 	}

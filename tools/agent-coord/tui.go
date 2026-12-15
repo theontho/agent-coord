@@ -53,7 +53,16 @@ var tuiWindows = []struct {
 	{"365d", 365 * 86400},
 }
 
-var tuiUsageGroups = []string{"agent", "model", "repo", "day", "pr"}
+var tuiUsageGroups = []string{"agent", "model", "repo", "day", "host", "pr"}
+
+func tuiUsageGroupIndex(name string) int {
+	for i, g := range tuiUsageGroups {
+		if g == name {
+			return i
+		}
+	}
+	return 0
+}
 
 // tuiKey represents a decoded user keypress.
 type tuiKey int
@@ -103,6 +112,7 @@ type tuiPalette struct {
 	magenta    string
 	accent     string
 	sel        string
+	fleetBadge string
 	devBar     string
 	devBarBold string
 }
@@ -122,6 +132,7 @@ var tuiColorPalette = tuiPalette{
 	magenta:    tuiRGB{0xc4, 0xb5, 0xfd}.FG(),
 	accent:     tuiSGRAmberBold,
 	sel:        "\x1b[1;38;2;240;244;248;48;2;42;52;68m",
+	fleetBadge: "\x1b[1;38;2;12;20;32;48;2;92;200;240m",
 	devBar:     "\x1b[38;2;64;43;8;48;2;246;196;83m",
 	devBarBold: "\x1b[1;38;2;64;43;8;48;2;246;196;83m",
 }
@@ -152,6 +163,7 @@ type tuiSnapshot struct {
 	linked         LinkedUsageReport
 	linkedSince    string
 	linkedAgent    string
+	jobsSince      string
 	bedsideDS      *BedsideDataset
 	bedsideRows    []BedsideCompareRow
 	bedsideErr     string
@@ -171,6 +183,8 @@ type tuiRedactCacheKey struct {
 	snapGen      uint64
 	privacy      int
 	usageBy      string
+	fleetEnabled bool
+	hostFilter   string
 	host         string
 	quotaAt      int64
 	statusErr    string
@@ -211,6 +225,8 @@ type tuiModel struct {
 	groupIdx                int // index into tuiUsageGroups (default 0 = agent)
 	agentIdx                int // 0 = all, 1..len(AgentKinds)
 	drillFromAgent          bool
+	hostFilter              string
+	drillFromHost           bool
 	showBedside             bool
 	chartByCost             bool
 	fleetEnabled            bool
@@ -267,6 +283,10 @@ type tuiModel struct {
 	trendPinned             bool
 	localRollup             *UsageRollup
 	localLive               []LiveAgentSession
+	localLinked             LinkedUsageReport
+	localRecentJobs         []TuiJobSummary
+	localQuotas             []AccountQuota
+	localOrgCredits         *OrgCreditReport
 	peerRollups             map[string]UsageRollup
 	usageNeedsResync        bool
 	notice                  string
@@ -287,6 +307,8 @@ func (m *tuiModel) redactCacheKey() tuiRedactCacheKey {
 		snapGen:      m.snapGen,
 		privacy:      m.privacy,
 		usageBy:      m.usageBy(),
+		fleetEnabled: m.fleetEnabled,
+		hostFilter:   m.hostFilter,
 		host:         m.snap.host,
 		quotaAt:      m.snap.quotaAt,
 		statusErr:    m.snap.statusErr,
@@ -300,6 +322,216 @@ func (m *tuiModel) redactCacheKey() tuiRedactCacheKey {
 		numJobs:      len(m.snap.recentJobs),
 		numUsageRows: len(m.snap.usage.Rows),
 	}
+}
+
+// displayLocalHost returns a concise host label for rendering using only the
+// currently active snapshot (already redacted when privacy > 0) so rendering
+// never reads os.Hostname() or leaks an unredacted hostname.
+func (m *tuiModel) displayLocalHost() string {
+	if h := shortFleetHost(m.snap.host); h != "" {
+		return h
+	}
+	return "local"
+}
+
+// fleetHostCount returns (online, total) hosts in the current fleet view.
+func (m *tuiModel) fleetHostCount() (online, total int) {
+	if m.snap.fleet != nil && len(m.snap.fleet.Hosts) > 0 {
+		for _, h := range m.snap.fleet.Hosts {
+			if h.Online {
+				online++
+			}
+		}
+		return online, len(m.snap.fleet.Hosts)
+	}
+	if len(m.fleetPeers) > 0 {
+		return len(m.fleetPeers), len(m.fleetPeers)
+	}
+	return 1, 1
+}
+
+// fleetIncludesLocal reports whether the active fleet scope includes this machine.
+func (m *tuiModel) fleetIncludesLocal() bool {
+	if m.snap.fleet != nil && len(m.snap.fleet.Hosts) > 0 {
+		localHost := m.displayLocalHost()
+		for _, h := range m.snap.fleet.Hosts {
+			if h.Local || (localHost != "" && localHost != "local" && fleetHostsMatch(h.Host, localHost)) {
+				return true
+			}
+		}
+		return false
+	}
+	if len(m.fleetPeers) == 0 {
+		return true
+	}
+	for _, h := range m.fleetPeers {
+		if isLocalFleetTarget(h) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *tuiModel) fleetMergeStatusItems(localItems, fleetItems []map[string]any) []map[string]any {
+	if !m.fleetEnabled {
+		return localItems
+	}
+	localHost := m.displayLocalHost()
+	incLocal := m.fleetIncludesLocal()
+	if m.snap.fleet == nil {
+		if !incLocal {
+			return nil
+		}
+		out := make([]map[string]any, len(localItems))
+		for i, item := range localItems {
+			out[i] = cloneStatusItemWithHost(item, localHost)
+		}
+		return out
+	}
+	var out []map[string]any
+	if incLocal && m.snap.status != nil {
+		for _, item := range localItems {
+			out = append(out, cloneStatusItemWithHost(item, localHost))
+		}
+		// Append remote peers' items from FleetSnapshot, skipping stale local copies.
+		for _, item := range fleetItems {
+			h := shortFleetHost(str(item["host"]))
+			if h != "" && strings.EqualFold(h, localHost) {
+				continue
+			}
+			out = append(out, item)
+		}
+		return out
+	}
+	for _, item := range fleetItems {
+		out = append(out, cloneStatusItemWithHost(item, localHost))
+	}
+	return out
+}
+
+func (m *tuiModel) activeLeases() []map[string]any {
+	local := tuiMapSlice(m.snap.status, "leases")
+	var fl []map[string]any
+	if m.snap.fleet != nil {
+		fl = m.snap.fleet.Leases
+	}
+	return m.fleetMergeStatusItems(local, fl)
+}
+
+func (m *tuiModel) activeQueue() []map[string]any {
+	local := tuiMapSlice(m.snap.status, "queue")
+	var fq []map[string]any
+	if m.snap.fleet != nil {
+		fq = m.snap.fleet.Queue
+	}
+	return m.fleetMergeStatusItems(local, fq)
+}
+
+func (m *tuiModel) activeLocks() []map[string]any {
+	local := tuiLocks(m.snap.status)
+	var fk []map[string]any
+	if m.snap.fleet != nil {
+		fk = m.snap.fleet.Locks
+	}
+	return m.fleetMergeStatusItems(local, fk)
+}
+
+func (m *tuiModel) activeRecentJobs() []TuiJobSummary {
+	if m.fleetEnabled && m.snap.fleet != nil && len(m.snap.fleet.RecentJobs) > 0 {
+		return m.snap.fleet.RecentJobs
+	}
+	return m.snap.recentJobs
+}
+
+func (m *tuiModel) activeFleetLive() []FleetLiveSession {
+	if m.fleetEnabled && m.snap.fleet != nil && len(m.snap.fleet.Live) > 0 {
+		return m.snap.fleet.Live
+	}
+	if len(m.snap.usage.Live) == 0 {
+		return nil
+	}
+	lh := m.displayLocalHost()
+	out := make([]FleetLiveSession, len(m.snap.usage.Live))
+	for i, s := range m.snap.usage.Live {
+		out[i] = FleetLiveSession{LiveAgentSession: s, Host: lh}
+	}
+	return out
+}
+
+func quotaHostLabel(q AccountQuota, localHost string) string {
+	if h := shortFleetHost(q.Host); h != "" {
+		return h
+	}
+	if idx := strings.LastIndex(q.Source, "@"); idx >= 0 && idx+1 < len(q.Source) {
+		if h := shortFleetHost(q.Source[idx+1:]); h != "" {
+			return h
+		}
+	}
+	if h := shortFleetHost(localHost); h != "" {
+		return h
+	}
+	return "local"
+}
+
+func stripQuotaSourceHost(src string) string {
+	src = strings.TrimSpace(src)
+	if idx := strings.LastIndex(src, "@"); idx >= 0 {
+		base := strings.TrimSpace(src[:idx])
+		if base == "" {
+			return "cached"
+		}
+		return base
+	}
+	return src
+}
+
+func formatUsageHostsCell(hosts []string, totalFleetHosts int, maxW int) string {
+	if len(hosts) == 0 {
+		return "-"
+	}
+	if maxW <= 0 {
+		maxW = 10
+	}
+	clean := make([]string, 0, len(hosts))
+	seen := map[string]bool{}
+	for _, h := range hosts {
+		h = shortFleetHost(h)
+		if h == "" || seen[h] {
+			continue
+		}
+		seen[h] = true
+		clean = append(clean, h)
+	}
+	if len(clean) == 0 {
+		return "-"
+	}
+	if len(clean) == 1 {
+		return truncateRunes(clean[0], maxW)
+	}
+	if totalFleetHosts >= 3 && len(clean) >= totalFleetHosts {
+		lbl := fmt.Sprintf("all (%d)", len(clean))
+		if utf8.RuneCountInString(lbl) <= maxW {
+			return lbl
+		}
+		return truncateRunes(fmt.Sprintf("all(%d)", len(clean)), maxW)
+	}
+	joined := strings.Join(clean, ",")
+	if utf8.RuneCountInString(joined) <= maxW {
+		return joined
+	}
+	if totalFleetHosts > 1 && len(clean) >= totalFleetHosts {
+		lbl := fmt.Sprintf("all (%d)", len(clean))
+		if utf8.RuneCountInString(lbl) <= maxW {
+			return lbl
+		}
+		return truncateRunes(fmt.Sprintf("all(%d)", len(clean)), maxW)
+	}
+	suffix := fmt.Sprintf(",+%d", len(clean)-1)
+	sw := utf8.RuneCountInString(suffix)
+	if maxW > sw+2 {
+		return truncateRunes(clean[0], maxW-sw) + suffix
+	}
+	return truncateRunes(joined, maxW)
 }
 
 // hasRemoteFleet returns whether m.fleetPeers includes any non-local host,
@@ -439,6 +671,7 @@ type tuiUsageMsg struct {
 	rep         UsageReport
 	by          string
 	agent       string
+	hostFilter  string
 	sinceLbl    string
 	fleet       bool
 	linked      LinkedUsageReport
@@ -485,40 +718,75 @@ func (m *tuiModel) applyUsageMsg(msg tuiUsageMsg, curSeq uint64, lastScanAt *int
 	if msg.scanned && lastScanAt != nil {
 		*lastScanAt = msg.now
 	}
-	m.snap.linked = msg.linked
-	m.snap.linkedSince = msg.sinceLbl
+	m.localLinked = msg.linked
+	m.localRecentJobs = msg.recentJobs
+	if msg.fleetSnap != nil {
+		m.snap.fleet = msg.fleetSnap
+	}
+	// Project active datasets according to the CURRENT mode (m.fleetEnabled),
+	// never installing remote sessions/jobs/quotas/credits into Local mode if
+	// an in-flight Fleet refresh finished after the user toggled Fleet OFF.
+	if m.fleetEnabled && msg.fleet && msg.fleetSnap != nil {
+		incLocal := m.fleetIncludesLocal()
+		if len(msg.fleetSnap.Linked.Sessions) > 0 || len(msg.fleetSnap.Linked.PRs) > 0 || !incLocal {
+			m.snap.linked = msg.fleetSnap.Linked
+		} else {
+			m.snap.linked = msg.linked
+		}
+		if len(msg.fleetSnap.RecentJobs) > 0 || !incLocal {
+			m.snap.recentJobs = msg.fleetSnap.RecentJobs
+		} else {
+			m.snap.recentJobs = msg.recentJobs
+		}
+		if len(msg.fleetSnap.Quotas) > 0 {
+			var localQ []AccountQuota
+			if incLocal && m.snap.loadedQuotas {
+				localQ = m.localQuotas
+			}
+			mergedQuotas, newest := tuiMergeFleetAndLocalQuotas(msg.fleetSnap.Quotas, localQ, m.snap.host, true)
+			m.snap.quotas = mergedQuotas
+			m.snap.loadedQuotas = true
+			if newest > 0 {
+				m.snap.quotaAt = newest
+			}
+		} else if !incLocal {
+			m.snap.quotas = nil
+		}
+		if msg.fleetSnap.OrgCredits != nil && len(msg.fleetSnap.OrgCredits.Accounts) > 0 {
+			m.snap.orgCredits = tuiMergeFleetAndLocalOrgCredits(msg.fleetSnap.OrgCredits, m.localOrgCredits, m.snap.host, incLocal)
+		} else if !incLocal {
+			m.snap.orgCredits = nil
+		}
+		// Record the actual window covered by Linked/RecentJobs (if a widened
+		// rollup reslice didn't fetch older sessions/jobs, leave linkedSince/jobsSince
+		// reflecting the older window so switching to 4:Sessions/5:Jobs fetches fresh).
+		if msg.fleetSnap.Linked.SinceSec > 0 &&
+			int64(math.Round(msg.fleetSnap.Linked.SinceSec)) != int64(math.Round(msg.fleetSnap.SinceSec)) {
+			m.snap.linkedSince = formatFleetDurationArg(msg.fleetSnap.Linked.SinceSec)
+			m.snap.jobsSince = formatFleetDurationArg(msg.fleetSnap.Linked.SinceSec)
+		} else {
+			m.snap.linkedSince = msg.sinceLbl
+			m.snap.jobsSince = msg.sinceLbl
+		}
+	} else if !m.fleetEnabled {
+		m.snap.linked = msg.linked
+		m.snap.recentJobs = msg.recentJobs
+		m.snap.linkedSince = msg.sinceLbl
+		m.snap.jobsSince = msg.sinceLbl
+	}
 	m.snap.linkedAgent = msg.agent
 	m.refreshActiveSessionFromSnap()
 	m.snap.bedsideDS = msg.bds
 	m.snap.bedsideRows = msg.brows
 	m.snap.bedsideErr = msg.berr
 	m.snap.provAnalytics = msg.provAnal
-	m.snap.fleet = msg.fleetSnap
-	m.snap.recentJobs = msg.recentJobs
-	if msg.fleetSnap != nil && len(msg.fleetSnap.Quotas) > 0 {
-		mergedQuotas := msg.fleetSnap.Quotas
-		if m.snap.loadedQuotas && len(m.snap.quotas) > 0 {
-			mergedQuotas, _ = tuiMergeFleetAndLocalQuotas(msg.fleetSnap.Quotas, m.snap.quotas, m.snap.host, true)
-		}
-		m.snap.quotas = mergedQuotas
-		m.snap.loadedQuotas = true
-		var newest int64
-		for _, q := range mergedQuotas {
-			if q.FetchedAt > newest {
-				newest = q.FetchedAt
-			}
-		}
-		if newest > 0 {
-			m.snap.quotaAt = newest
-		}
-	}
 	// If the user navigated (Enter/Esc/v/w/a/f) while this background sync was
 	// in flight, re-project the fresh rollups onto the CURRENT view when every
 	// active peer supports rollups; otherwise schedule a resync for the current
 	// selection so legacy peers or PR/bedside views are never dropped.
 	navChanged := (msg.by != "" && msg.by != m.usageBy()) ||
 		(msg.sinceLbl != "" && msg.sinceLbl != m.sinceLabel()) ||
-		((msg.by != "" || msg.sinceLbl != "") && (msg.agent != m.filterAgent() || msg.fleet != m.fleetEnabled))
+		((msg.by != "" || msg.sinceLbl != "") && (msg.agent != m.filterAgent() || msg.fleet != m.fleetEnabled || msg.hostFilter != m.hostFilter))
 	if navChanged {
 		if m.usageBy() != "pr" && !m.showBedside && !m.hasLegacyOnlinePeer() && m.recomputeUsageFromRollups(msg.now) {
 			if m.notice == "refreshing..." {
@@ -638,15 +906,66 @@ func tuiMergeFleetAndLocalQuotas(fleetQuotas, localQuotas []AccountQuota, localH
 	return merged, newest
 }
 
+func tuiMergeFleetAndLocalOrgCredits(fleetCredits, localCredits *OrgCreditReport, localHost string, includeLocal bool) *OrgCreditReport {
+	if localHost == "" {
+		localHost = LocalHostLabel()
+	}
+	shortLocal := shortFleetHost(localHost)
+	var sets []fleetHostOrgCredits
+	if includeLocal && localCredits != nil && len(localCredits.Accounts) > 0 {
+		sets = append(sets, fleetHostOrgCredits{
+			host:    shortLocal,
+			local:   true,
+			credits: localCredits.Accounts,
+		})
+	}
+	if fleetCredits != nil && len(fleetCredits.Accounts) > 0 {
+		byHost := map[string][]OrgCreditAccount{}
+		var hosts []string
+		for _, a := range fleetCredits.Accounts {
+			h := shortFleetHost(a.Host)
+			if h == "" {
+				h = shortLocal
+			}
+			if _, ok := byHost[h]; !ok {
+				hosts = append(hosts, h)
+			}
+			byHost[h] = append(byHost[h], a)
+		}
+		for _, h := range hosts {
+			sets = append(sets, fleetHostOrgCredits{
+				host:    h,
+				local:   strings.EqualFold(h, shortLocal),
+				credits: byHost[h],
+			})
+		}
+	}
+	if len(sets) == 0 {
+		if includeLocal {
+			return localCredits
+		}
+		return nil
+	}
+	return MergeFleetOrgCredits(sets)
+}
+
 func (m *tuiModel) applyQuotaMsg(quotas []AccountQuota, at int64) {
 	m.refreshingQuota = false
 	m.snap.loadedQuotas = true
-	if m.fleetEnabled && m.snap.fleet != nil && len(m.snap.fleet.Quotas) > 0 {
-		merged, newest := tuiMergeFleetAndLocalQuotas(m.snap.fleet.Quotas, quotas, m.snap.host, false)
-		m.snap.quotas = merged
-		if newest > 0 {
-			m.snap.quotaAt = newest
+	m.localQuotas = append([]AccountQuota(nil), quotas...)
+	if m.fleetEnabled && m.snap.fleet != nil {
+		if !m.fleetIncludesLocal() {
+			m.snap.quotas = append([]AccountQuota(nil), m.snap.fleet.Quotas...)
+		} else if len(m.snap.fleet.Quotas) > 0 {
+			merged, newest := tuiMergeFleetAndLocalQuotas(m.snap.fleet.Quotas, quotas, m.snap.host, false)
+			m.snap.quotas = merged
+			if newest > 0 {
+				m.snap.quotaAt = newest
+			} else {
+				m.snap.quotaAt = at
+			}
 		} else {
+			m.snap.quotas = quotas
 			m.snap.quotaAt = at
 		}
 	} else {
@@ -695,10 +1014,14 @@ func newTuiModel(a *Args, cfg *ElasticConfig) *tuiModel {
 		m.winIdx = nearestTuiWindow(*a.Since)
 	}
 	if a.UsageBy != "" {
-		for i, g := range tuiUsageGroups {
-			if g == a.UsageBy {
-				m.groupIdx = i
-				break
+		if a.UsageBy == "host" && !hasRemote {
+			m.groupIdx = 0
+		} else {
+			for i, g := range tuiUsageGroups {
+				if g == a.UsageBy {
+					m.groupIdx = i
+					break
+				}
 			}
 		}
 	}
@@ -789,11 +1112,11 @@ func tuiFetchUsageData(tr *UsageTracker, since float64, by, filterAgent, jobsDir
 		tr.Scan(now)
 	}
 	qBy := by
-	if qBy == "pr" {
+	if qBy == "pr" || qBy == "host" {
 		qBy = "agent"
 	}
 	rep := tr.Query(since, qBy, filterAgent, true, now)
-	linked := tr.BuildLinkedReport(since, filterAgent, jobsDir, prDirs, now)
+	linked := tagLinkedUsageHost(tr.BuildLinkedReport(since, filterAgent, jobsDir, prDirs, now), LocalHostLabel())
 	var bds *BedsideDataset
 	var brows []BedsideCompareRow
 	var berr string
@@ -1052,6 +1375,21 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 			m.notice = "back to all agents"
 			return true, false, false
 		}
+		if m.tab == tuiTabUsage && m.drillFromHost {
+			m.drillFromHost = false
+			m.hostFilter = ""
+			if m.fleetEnabled {
+				m.groupIdx = tuiUsageGroupIndex("host")
+			} else {
+				m.groupIdx = 0
+			}
+			m.cursor[tuiTabUsage] = 0
+			m.scroll[tuiTabUsage] = 0
+			m.viewScroll[tuiTabUsage] = 0
+			m.invalidateViewportBounds()
+			m.notice = "back to all hosts"
+			return true, false, false
+		}
 	case keyChar:
 		switch ev.ch {
 		case 'q', 'Q':
@@ -1111,8 +1449,13 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 			return true, false, false
 		case 'v':
 			m.drillFromAgent = false
+			m.drillFromHost = false
+			m.hostFilter = ""
 			m.detailOpen[tuiTabUsage] = false
 			m.groupIdx = (m.groupIdx + 1) % len(tuiUsageGroups)
+			if !m.fleetEnabled && tuiUsageGroups[m.groupIdx] == "host" {
+				m.groupIdx = (m.groupIdx + 1) % len(tuiUsageGroups)
+			}
 			m.cursor[tuiTabUsage] = 0
 			m.scroll[tuiTabUsage] = 0
 			m.viewScroll[tuiTabUsage] = 0
@@ -1163,10 +1506,50 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 				m.notice = "no fleet peers configured (use --hosts H1,H2 or [fleet] in config.toml)"
 			} else {
 				m.fleetEnabled = !m.fleetEnabled
+				m.hostFilter = ""
+				m.drillFromHost = false
 				if m.fleetEnabled {
 					m.notice = "fleet mode: on"
+					if m.snap.fleet != nil {
+						incLocal := m.fleetIncludesLocal()
+						baseLinked := m.snap.fleet.allLinked
+						if len(baseLinked.Sessions) == 0 && len(baseLinked.PRs) == 0 {
+							baseLinked = m.snap.fleet.Linked
+						}
+						if len(baseLinked.Sessions) > 0 || len(baseLinked.PRs) > 0 || !incLocal {
+							m.snap.linked = MergeFleetLinkedReports([]LinkedUsageReport{baseLinked}, m.sinceSecs(), m.filterAgent())
+						}
+						if len(m.snap.fleet.RecentJobs) > 0 || !incLocal {
+							m.snap.recentJobs = m.snap.fleet.RecentJobs
+						}
+						if len(m.snap.fleet.Quotas) > 0 {
+							var localQ []AccountQuota
+							if incLocal {
+								localQ = m.localQuotas
+							}
+							m.snap.quotas, _ = tuiMergeFleetAndLocalQuotas(m.snap.fleet.Quotas, localQ, m.snap.host, true)
+						} else if !incLocal {
+							m.snap.quotas = nil
+						}
+						if m.snap.fleet.OrgCredits != nil && len(m.snap.fleet.OrgCredits.Accounts) > 0 {
+							m.snap.orgCredits = tuiMergeFleetAndLocalOrgCredits(m.snap.fleet.OrgCredits, m.localOrgCredits, m.snap.host, incLocal)
+						} else if !incLocal {
+							m.snap.orgCredits = nil
+						}
+						m.bumpSnapGen()
+					}
 				} else {
 					m.notice = "fleet mode: local only"
+					if m.usageBy() == "host" {
+						m.groupIdx = 0
+					}
+					// Unconditionally restore strictly local datasets (even when empty/nil)
+					// so remote-only fleet accounts never linger in Local mode.
+					m.snap.linked = m.localLinked
+					m.snap.recentJobs = m.localRecentJobs
+					m.snap.quotas = append([]AccountQuota(nil), m.localQuotas...)
+					m.snap.orgCredits = m.localOrgCredits
+					m.bumpSnapGen()
 				}
 				return true, false, false
 			}
@@ -1190,6 +1573,18 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 func (m *tuiModel) activateSelected() (requery bool, refresh bool, forceQuota bool) {
 	switch m.tab {
 	case tuiTabUsage:
+		if m.usageBy() == "host" && len(m.snap.usage.Rows) > 0 {
+			idx := min(m.cursor[tuiTabUsage], len(m.snap.usage.Rows)-1)
+			hostKey := m.snap.usage.Rows[idx].Key
+			m.hostFilter = hostKey
+			m.drillFromHost = true
+			m.groupIdx = 0 // agent
+			m.detailOpen[tuiTabUsage] = false
+			m.cursor[tuiTabUsage] = 0
+			m.scroll[tuiTabUsage] = 0
+			m.notice = hostKey + " usage (Esc: back)"
+			return true, false, false
+		}
 		if m.usageBy() == "agent" && len(m.snap.usage.Rows) > 0 {
 			idx := min(m.cursor[tuiTabUsage], len(m.snap.usage.Rows)-1)
 			agent := m.snap.usage.Rows[idx].Key
@@ -1237,8 +1632,9 @@ func (m *tuiModel) activateSelected() (requery bool, refresh bool, forceQuota bo
 }
 
 func (m *tuiModel) selectedJobSummary() (TuiJobSummary, bool) {
-	leases := tuiMapSlice(m.snap.status, "leases")
-	waiting := tuiMapSlice(m.snap.status, "queue")
+	leases := m.activeLeases()
+	waiting := m.activeQueue()
+	recent := m.activeRecentJobs()
 	idx := m.cursor[tuiTabLeases]
 	if idx < 0 {
 		return TuiJobSummary{}, false
@@ -1252,8 +1648,8 @@ func (m *tuiModel) selectedJobSummary() (TuiJobSummary, bool) {
 		return TuiJobSummary{}, false
 	}
 	idx -= len(waiting)
-	if idx < len(m.snap.recentJobs) {
-		return m.snap.recentJobs[idx], true
+	if idx < len(recent) {
+		return recent[idx], true
 	}
 	return TuiJobSummary{}, false
 }
@@ -1390,35 +1786,68 @@ func (m *tuiModel) popNavFrame() {
 }
 
 func navBreadcrumbSessionLabel(sess LinkedSession, r *tuiPrivacyRedactor) string {
+	return navBreadcrumbSessionLabelWithHost(sess, r, false)
+}
+
+func navBreadcrumbSessionLabelWithHost(sess LinkedSession, r *tuiPrivacyRedactor, showHost bool) string {
 	id := strings.TrimSpace(sess.Session)
+	var base string
 	if r != nil && r.level > 0 {
 		if id != "" {
-			return r.alias("sess", id)
+			base = r.alias("sess", id)
+		} else {
+			base = r.repo(firstNonEmpty(sess.Repo, "session"))
 		}
-		return r.repo(firstNonEmpty(sess.Repo, "session"))
+	} else if id == "" {
+		base = firstNonEmpty(sess.Repo, "session")
+	} else {
+		base = truncateRunes(id, 14)
 	}
-	if id == "" {
-		return firstNonEmpty(sess.Repo, "session")
+	if showHost && strings.TrimSpace(sess.Host) != "" {
+		h := shortFleetHost(sess.Host)
+		if r != nil && r.level > 0 {
+			h = r.host(h)
+		}
+		if h != "" {
+			return base + "@" + h
+		}
 	}
-	return truncateRunes(id, 14)
+	return base
 }
 
 func navBreadcrumbJobLabel(job TuiJobSummary, r *tuiPrivacyRedactor) string {
+	return navBreadcrumbJobLabelWithHost(job, r, false)
+}
+
+func navBreadcrumbJobLabelWithHost(job TuiJobSummary, r *tuiPrivacyRedactor, showHost bool) string {
 	id := strings.TrimSpace(job.ID)
 	lbl := strings.TrimSpace(job.Label)
+	var base string
 	if r != nil && r.level > 0 {
 		if r.level >= 2 {
 			if id != "" {
-				return strings.ToUpper(r.alias("j", id))
+				base = strings.ToUpper(r.alias("j", id))
+			} else {
+				base = r.alias("job", firstNonEmpty(lbl, "job"))
 			}
-			return r.alias("job", firstNonEmpty(lbl, "job"))
+		} else if id != "" {
+			base = truncateRunes(id, 14)
+		} else {
+			base = r.alias("job", firstNonEmpty(lbl, "job"))
 		}
-		if id != "" {
-			return truncateRunes(id, 14)
-		}
-		return r.alias("job", firstNonEmpty(lbl, "job"))
+	} else {
+		base = truncateRunes(firstNonEmpty(id, firstNonEmpty(lbl, "job")), 14)
 	}
-	return truncateRunes(firstNonEmpty(id, firstNonEmpty(lbl, "job")), 14)
+	if showHost && strings.TrimSpace(job.Host) != "" {
+		h := shortFleetHost(job.Host)
+		if r != nil && r.level > 0 {
+			h = r.host(h)
+		}
+		if h != "" {
+			return base + "@" + h
+		}
+	}
+	return base
 }
 
 func (m *tuiModel) navBreadcrumbSegments(r *tuiPrivacyRedactor) []string {
@@ -1434,15 +1863,15 @@ func (m *tuiModel) navBreadcrumbSegments(r *tuiPrivacyRedactor) []string {
 	for _, fr := range m.navStack {
 		switch fr.kind {
 		case tuiNavSession:
-			segs = append(segs, navBreadcrumbSessionLabel(fr.session, r))
+			segs = append(segs, navBreadcrumbSessionLabelWithHost(fr.session, r, m.fleetEnabled))
 		case tuiNavJob:
-			segs = append(segs, navBreadcrumbJobLabel(fr.job, r))
+			segs = append(segs, navBreadcrumbJobLabelWithHost(fr.job, r, m.fleetEnabled))
 		}
 	}
 	if m.jobViewOpen {
-		segs = append(segs, navBreadcrumbJobLabel(m.jobViewJob, r))
+		segs = append(segs, navBreadcrumbJobLabelWithHost(m.jobViewJob, r, m.fleetEnabled))
 	} else if m.sessionViewOpen {
-		segs = append(segs, navBreadcrumbSessionLabel(m.sessionViewSession, r))
+		segs = append(segs, navBreadcrumbSessionLabelWithHost(m.sessionViewSession, r, m.fleetEnabled))
 	}
 	return segs
 }
@@ -1539,7 +1968,7 @@ func (m *tuiModel) rowCount(tab tuiTab) int {
 	case tuiTabQuotas:
 		return tuiCountQuotaRows(m.snap.quotas) + tuiCountOrgCreditRows(m.snap.orgCredits)
 	case tuiTabLeases:
-		return len(tuiMapSlice(m.snap.status, "leases")) + len(tuiMapSlice(m.snap.status, "queue")) + len(m.snap.recentJobs)
+		return len(m.activeLeases()) + len(m.activeQueue()) + len(m.activeRecentJobs())
 	default:
 		return 0
 	}
@@ -2557,7 +2986,8 @@ func (m *tuiModel) renderFrame(width, height int, useColor bool) string {
 		st.Privacy = m.privacy
 		st.redactor = redactor
 		var lay TuiJobViewLayout
-		jLines := RenderFullScreenJobViewWithState(m.jobViewJob, m.jobViewSeries, assocSessions, origHost, width, max(8, jobH), &st, pal, &lay)
+		jobHost := firstNonEmpty(m.jobViewJob.Host, origHost)
+		jLines := RenderFullScreenJobViewWithState(m.jobViewJob, m.jobViewSeries, assocSessions, jobHost, width, max(8, jobH), &st, pal, &lay)
 		m.jobViewState.Cursor = st.Cursor
 		m.jobViewState.Scroll = st.Scroll
 		if m.jobViewState.ScrubCol >= width {
@@ -2602,7 +3032,8 @@ func (m *tuiModel) renderFrame(width, height int, useColor bool) string {
 		st.Privacy = m.privacy
 		st.redactor = redactor
 		var lay TuiSessionViewLayout
-		sLines := RenderFullScreenSessionView(m.sessionViewSession, m.sessionViewSeries, origHost, width, max(8, sessH), &st, pal, &lay)
+		sessHost := firstNonEmpty(m.sessionViewSession.Host, origHost)
+		sLines := RenderFullScreenSessionView(m.sessionViewSession, m.sessionViewSeries, sessHost, width, max(8, sessH), &st, pal, &lay)
 		m.sessionViewState.Cursor = st.Cursor
 		m.sessionViewState.Scroll = st.Scroll
 		if m.sessionViewState.ScrubCol >= width {
@@ -2722,6 +3153,20 @@ func (m *tuiModel) renderDevBar(width int, pal tuiPalette) string {
 	return pal.devBar + " " + pal.devBarBold + badge + pal.reset + pal.devBar + "  " + info + strings.Repeat(" ", pad) + pal.reset
 }
 
+func (m *tuiModel) fleetBadgeText(compact bool) string {
+	online, total := m.fleetHostCount()
+	if compact {
+		if m.snap.fleet != nil && len(m.snap.fleet.Hosts) > 0 && online < total {
+			return fmt.Sprintf("FLEET(%d/%d)", online, total)
+		}
+		return fmt.Sprintf("FLEET(%d)", total)
+	}
+	if m.snap.fleet != nil && len(m.snap.fleet.Hosts) > 0 && online < total {
+		return fmt.Sprintf("[FLEET · %d/%dh]", online, total)
+	}
+	return fmt.Sprintf("[FLEET · %dh]", total)
+}
+
 func (m *tuiModel) renderHeader(width int, pal tuiPalette) string {
 	var left strings.Builder
 	col := 1 // 1-based visible terminal column
@@ -2729,9 +3174,22 @@ func (m *tuiModel) renderHeader(width int, pal tuiPalette) string {
 		left.WriteString(styled)
 		col += utf8.RuneCountInString(vis)
 	}
+	badgeStyle := pal.fleetBadge
+	if badgeStyle == "" {
+		badgeStyle = pal.bold + pal.cyan
+	}
 	switch {
 	case width < 52:
-		// Mobile ultra-compact header: `1 2 3 4 5` with active tab name.
+		// Mobile ultra-compact header: optional `FLEET(N)` badge + `1:Ov 2 3 4 5`.
+		if m.fleetEnabled {
+			b := m.fleetBadgeText(true)
+			if width < 40 {
+				_, tot := m.fleetHostCount()
+				b = fmt.Sprintf("F:%d", tot)
+			}
+			writeSeg(b, badgeStyle+b+pal.reset)
+			writeSeg(" ", " ")
+		}
 		for i := tuiTab(0); i < tuiTabCount; i++ {
 			startCol := col
 			if i == m.tab {
@@ -2747,8 +3205,13 @@ func (m *tuiModel) renderHeader(width int, pal tuiPalette) string {
 			}
 		}
 	case width < 96:
-		// Compact header: `ac  1:Ov 2:Us 3:Se 4:Qu 5:Jb`
+		// Compact header: `ac [FLEET(N)] 1:Ov 2:Us 3:Qu 4:Se 5:Jb`
 		writeSeg("ac ", pal.bold+pal.cyan+"ac"+pal.reset+" ")
+		if m.fleetEnabled {
+			b := m.fleetBadgeText(true)
+			writeSeg(b, badgeStyle+b+pal.reset)
+			writeSeg(" ", " ")
+		}
 		for i := tuiTab(0); i < tuiTabCount; i++ {
 			lbl := fmt.Sprintf("%d:%s", i+1, tuiTabShort[i])
 			startCol := col
@@ -2765,10 +3228,14 @@ func (m *tuiModel) renderHeader(width int, pal tuiPalette) string {
 		}
 	default:
 		writeSeg("agent-coord", pal.bold+pal.cyan+"agent-coord"+pal.reset)
-		if m.snap.host != "" && width >= 112 {
+		if m.fleetEnabled {
+			b := m.fleetBadgeText(false)
+			writeSeg(" ", " ")
+			writeSeg(b, badgeStyle+b+pal.reset)
+		} else if m.snap.host != "" && width >= 100 {
 			// Reserve space for app name, tabs (~58 cols), and right status (~24 cols),
 			// giving the hostname whatever room remains instead of a fixed 20-char cap.
-			hostBudget := max(14, width-96)
+			hostBudget := max(12, width-94)
 			hvis := "@" + truncateRunes(m.snap.host, hostBudget)
 			writeSeg(hvis, pal.dim+hvis+pal.reset)
 		}
@@ -2842,11 +3309,38 @@ func (m *tuiModel) footerScrollCue(width int, pal tuiPalette) string {
 	return pal.accent + text + pal.reset
 }
 
+func (m *tuiModel) displayFooterNotice() string {
+	notice := m.notice
+	if notice == "" || m.privacy <= 0 {
+		return notice
+	}
+	r := m.redactedRedactor
+	if r == nil {
+		r = newTuiPrivacyRedactor(m.privacy)
+	}
+	if m.hostFilter != "" {
+		notice = strings.ReplaceAll(notice, m.hostFilter, r.host(m.hostFilter))
+		if sh := shortFleetHost(m.hostFilter); sh != "" && sh != m.hostFilter {
+			notice = strings.ReplaceAll(notice, sh, r.host(sh))
+		}
+	}
+	for _, peer := range m.fleetPeers {
+		if peer = strings.TrimSpace(peer); peer != "" && !isLocalFleetTarget(peer) {
+			notice = strings.ReplaceAll(notice, peer, r.host(peer))
+			if sh := shortFleetHost(peer); sh != "" && sh != peer {
+				notice = strings.ReplaceAll(notice, sh, r.host(sh))
+			}
+		}
+	}
+	return r.scrubText(notice)
+}
+
 func (m *tuiModel) renderFooter(width int, pal tuiPalette) string {
 	privHint := "  p:priv"
 	if m.privacy > 0 {
 		privHint = "  p:priv[" + tuiPrivacyLabel(m.privacy) + "]"
 	}
+	noticeText := m.displayFooterNotice()
 	if m.jobViewOpen {
 		backHint := "Esc back"
 		switch m.navStackTopKind() {
@@ -2859,8 +3353,8 @@ func (m *tuiModel) renderFooter(width int, pal tuiPalette) string {
 		if width < 76 {
 			keys = "Esc:back ↵:sess j/k [/] p q"
 		}
-		if m.notice != "" {
-			note := pal.yellow + m.notice + pal.reset
+		if noticeText != "" {
+			note := pal.yellow + noticeText + pal.reset
 			nw := tuiVisibleWidth(note)
 			if maxLeft := width - nw - 2; maxLeft >= 8 {
 				lClip := pal.dim + tuiTrimKeyHints(keys, maxLeft) + pal.reset
@@ -2868,7 +3362,7 @@ func (m *tuiModel) renderFooter(width int, pal tuiPalette) string {
 					return lClip + strings.Repeat(" ", gap) + note
 				}
 			}
-			return pal.yellow + truncateRunes(m.notice, width) + pal.reset
+			return pal.yellow + truncateRunes(noticeText, width) + pal.reset
 		}
 		return pal.dim + tuiTrimKeyHints(keys, width) + pal.reset
 	}
@@ -2884,8 +3378,8 @@ func (m *tuiModel) renderFooter(width int, pal tuiPalette) string {
 		if width < 76 {
 			keys = "Esc:back ↵:open Spc:fold c f s p q"
 		}
-		if m.notice != "" {
-			note := pal.yellow + m.notice + pal.reset
+		if noticeText != "" {
+			note := pal.yellow + noticeText + pal.reset
 			nw := tuiVisibleWidth(note)
 			if maxLeft := width - nw - 2; maxLeft >= 8 {
 				lClip := pal.dim + tuiTrimKeyHints(keys, maxLeft) + pal.reset
@@ -2893,7 +3387,7 @@ func (m *tuiModel) renderFooter(width int, pal tuiPalette) string {
 					return lClip + strings.Repeat(" ", gap) + note
 				}
 			}
-			return pal.yellow + truncateRunes(m.notice, width) + pal.reset
+			return pal.yellow + truncateRunes(noticeText, width) + pal.reset
 		}
 		return pal.dim + tuiTrimKeyHints(keys, width) + pal.reset
 	}
@@ -2929,7 +3423,11 @@ func (m *tuiModel) renderFooter(width int, pal tuiPalette) string {
 	if compact {
 		fShort := ""
 		if hasRemote {
-			fShort = " f"
+			if m.fleetEnabled {
+				fShort = " f[on]"
+			} else {
+				fShort = " f"
+			}
 		}
 		pShort := " p"
 		if m.privacy > 0 {
@@ -2939,17 +3437,17 @@ func (m *tuiModel) renderFooter(width int, pal tuiPalette) string {
 		case tuiTabOverview:
 			keys = "1-5 j/k w" + fShort + pShort + " r R ? q"
 		case tuiTabUsage:
-			if m.usageBy() == "agent" {
+			if m.usageBy() == "agent" || m.usageBy() == "host" {
 				keys = "↵:drill i:info v w a b c" + fShort + pShort + " ? q"
 			} else {
-				keys = "↵:info Esc v w a b c" + pShort + " ? q"
+				keys = "↵:info Esc v w a b c" + fShort + pShort + " ? q"
 			}
 		case tuiTabSessions:
-			keys = "↵:deep-dive i:drawer j/k a w" + pShort + " ? q"
+			keys = "↵:deep-dive i:drawer j/k a w" + fShort + pShort + " ? q"
 		case tuiTabQuotas:
 			keys = "↵:info R:live" + fShort + pShort + " r ? q"
 		case tuiTabLeases:
-			keys = "↵:graphs i:info j/k w" + pShort + " ? q"
+			keys = "↵:graphs i:info j/k w" + fShort + pShort + " ? q"
 		}
 	} else {
 		switch m.tab {
@@ -2959,22 +3457,35 @@ func (m *tuiModel) renderFooter(width int, pal tuiPalette) string {
 			act := "Enter:details"
 			if m.usageBy() == "agent" {
 				act = "Enter:drill-models  i:info"
+			} else if m.usageBy() == "host" {
+				act = "Enter:drill-host  i:info"
 			}
 			keys = act + "  v group:" + m.usageBy() + "  a agent  w:" + m.sinceLabel() + "  c:chart  [/]:day  b:bedside" + fleetHint + privHint + "  r refresh  ? help  q quit"
 		case tuiTabSessions:
-			keys = "Enter:deep-dive  i:drawer  j/k select  a agent  w:" + m.sinceLabel() + privHint + "  r refresh  ? help  q quit"
+			keys = "Enter:deep-dive  i:drawer  j/k select  a agent  w:" + m.sinceLabel() + fleetHint + privHint + "  r refresh  ? help  q quit"
 		case tuiTabQuotas:
 			keys = "Enter:details  R:live-refresh" + fleetHint + privHint + "  r:reload  j/k select  ? help  q quit"
 		case tuiTabLeases:
-			keys = "Enter:job-graphs  i:info  j/k select  w:" + m.sinceLabel() + privHint + "  r:refresh  1-5 views  ? help  q quit"
+			keys = "Enter:job-graphs  i:info  j/k select  w:" + m.sinceLabel() + fleetHint + privHint + "  r:refresh  1-5 views  ? help  q quit"
 		}
 	}
-	left := pal.dim + keys + pal.reset
+	styleKeys := func(k string) string {
+		s := pal.dim + k + pal.reset
+		if pal.color && m.fleetEnabled {
+			if strings.Contains(k, "f:fleet[on]") {
+				s = strings.Replace(s, "f:fleet[on]", pal.reset+pal.bold+pal.cyan+"f:fleet[on]"+pal.reset+pal.dim, 1)
+			} else if strings.Contains(k, "f[on]") {
+				s = strings.Replace(s, "f[on]", pal.reset+pal.bold+pal.cyan+"f[on]"+pal.reset+pal.dim, 1)
+			}
+		}
+		return s
+	}
+	left := styleKeys(keys)
 	rightBadge := ""
-	if m.notice != "" && scrollCue != "" {
-		rightBadge = pal.yellow + m.notice + pal.reset + " " + scrollCue
-	} else if m.notice != "" {
-		rightBadge = pal.yellow + m.notice + pal.reset
+	if noticeText != "" && scrollCue != "" {
+		rightBadge = pal.yellow + noticeText + pal.reset + " " + scrollCue
+	} else if noticeText != "" {
+		rightBadge = pal.yellow + noticeText + pal.reset
 	} else if scrollCue != "" {
 		rightBadge = scrollCue
 	}
@@ -2985,10 +3496,10 @@ func (m *tuiModel) renderFooter(width int, pal tuiPalette) string {
 			return left + strings.Repeat(" ", gap) + rightBadge
 		}
 		// Keep scroll cue visible alongside truncated notice when both are present.
-		if m.notice != "" && scrollCue != "" {
+		if noticeText != "" && scrollCue != "" {
 			cueW := tuiVisibleWidth(scrollCue)
 			if maxNote := width - cueW - 2; maxNote >= 6 {
-				noteClip := pal.yellow + truncateRunes(m.notice, maxNote) + pal.reset
+				noteClip := pal.yellow + truncateRunes(noticeText, maxNote) + pal.reset
 				gap = width - tuiVisibleWidth(noteClip) - cueW
 				if gap >= 1 {
 					return noteClip + strings.Repeat(" ", gap) + scrollCue
@@ -2996,19 +3507,19 @@ func (m *tuiModel) renderFooter(width int, pal tuiPalette) string {
 			}
 		}
 		// Keep scroll cue visible by trimming left hints cleanly on token boundaries.
-		if m.notice == "" && width-rw-2 >= 8 {
-			lClip := pal.dim + tuiTrimKeyHints(keys, width-rw-2) + pal.reset
+		if noticeText == "" && width-rw-2 >= 8 {
+			lClip := styleKeys(tuiTrimKeyHints(keys, width-rw-2))
 			gap = width - tuiVisibleWidth(lClip) - rw
 			if gap >= 1 {
 				return lClip + strings.Repeat(" ", gap) + rightBadge
 			}
 		}
-		if m.notice != "" {
-			return pal.yellow + truncateRunes(m.notice, width) + pal.reset
+		if noticeText != "" {
+			return pal.yellow + truncateRunes(noticeText, width) + pal.reset
 		}
 		return rightBadge
 	}
-	return pal.dim + tuiTrimKeyHints(keys, width) + pal.reset
+	return styleKeys(tuiTrimKeyHints(keys, width))
 }
 
 func (m *tuiModel) renderHelpBlocks(width, height int, pal tuiPalette) []tuiVBlock {
@@ -3108,7 +3619,12 @@ func (m *tuiModel) renderOverviewBlocks(width, height int, pal tuiPalette) []tui
 	// 1. Host & Leases summary strip.
 	hostLines := m.buildHostSummaryLines(width-4, pal)
 	hostTitle := "Host & Coordinator"
-	if compact {
+	if m.fleetEnabled {
+		hostTitle = "Fleet Hosts & Coordinator"
+		if compact {
+			hostTitle = "Fleet Hosts"
+		}
+	} else if compact {
 		hostTitle = "Host"
 	}
 	hostBox := tuiBox(hostTitle, m.hostRightNote(compact), hostLines, width, pal)
@@ -3125,6 +3641,12 @@ func (m *tuiModel) renderOverviewBlocks(width, height int, pal tuiPalette) []tui
 	if width < 48 {
 		usageCostNote = humanCostPtrCompact(m.snap.usage.Totals.Cost, m.snap.usage.Totals.Unpriced)
 	}
+	fleetScope := ""
+	fleetTag := ""
+	if m.fleetEnabled {
+		fleetScope = " · fleet"
+		fleetTag = " (fleet)"
+	}
 	if width >= 110 {
 		rem := max(6, height-usedH)
 		leftW := (width - 1) / 2
@@ -3139,8 +3661,8 @@ func (m *tuiModel) renderOverviewBlocks(width, height int, pal tuiPalette) []tui
 		for len(uLines) < boxRows {
 			uLines = append(uLines, "")
 		}
-		qBox := tuiBox("AI Account Quotas", m.quotaRightNote(false), qLines, leftW, pal)
-		uBox := tuiBox("Token Usage ("+m.sinceLabel()+")", usageCostNote, uLines, rightW, pal)
+		qBox := tuiBox("AI Account Quotas"+fleetTag, m.quotaRightNote(false), qLines, leftW, pal)
+		uBox := tuiBox("Token Usage ("+m.sinceLabel()+fleetScope+")", usageCostNote, uLines, rightW, pal)
 		split := tuiSideBySide(qBox, uBox, leftW, rightW)
 		blocks = append(blocks, tuiVBlock{
 			kind:  "overview_split",
@@ -3155,7 +3677,7 @@ func (m *tuiModel) renderOverviewBlocks(width, height int, pal tuiPalette) []tui
 		usedH += len(split)
 	} else {
 		qLines := m.buildCompactQuotaLines(width-4, 5, pal)
-		qBox := tuiBox("Quotas", m.quotaRightNote(compact), qLines, width, pal)
+		qBox := tuiBox("Quotas"+fleetTag, m.quotaRightNote(compact), qLines, width, pal)
 		blocks = append(blocks, tuiVBlock{
 			kind:  "overview_quotas",
 			title: "Quotas",
@@ -3163,7 +3685,7 @@ func (m *tuiModel) renderOverviewBlocks(width, height int, pal tuiPalette) []tui
 			lines: qBox,
 		})
 		uLines := m.buildCompactUsageLines(width-4, 5, pal)
-		uBox := tuiBox("Usage ("+m.sinceLabel()+")", usageCostNote, uLines, width, pal)
+		uBox := tuiBox("Usage ("+m.sinceLabel()+fleetScope+")", usageCostNote, uLines, width, pal)
 		blocks = append(blocks, tuiVBlock{
 			kind:  "overview_usage",
 			title: "Usage",
@@ -3178,10 +3700,10 @@ func (m *tuiModel) renderOverviewBlocks(width, height int, pal tuiPalette) []tui
 	if width >= 110 && height-usedH >= 4 {
 		actMax = max(2, height-usedH-2)
 	}
-	actTitle := "Active Leases & Live Sessions"
+	actTitle := "Active Leases & Live Sessions" + fleetTag
 	actNote := "4:Sessions │ 5:Jobs"
 	if compact {
-		actTitle = "Active"
+		actTitle = "Active" + fleetTag
 		actNote = ""
 	}
 	actLines := m.buildActiveActivityLines(width-4, actMax, pal)
@@ -3195,21 +3717,21 @@ func (m *tuiModel) renderOverviewBlocks(width, height int, pal tuiPalette) []tui
 }
 
 func (m *tuiModel) hostRightNote(compact bool) string {
-	if !m.snap.loadedStatus {
+	if !m.snap.loadedStatus && (!m.fleetEnabled || m.snap.fleet == nil) {
 		if compact {
 			return "..."
 		}
 		return "loading..."
 	}
-	if m.snap.status == nil {
+	if m.snap.status == nil && (!m.fleetEnabled || m.snap.fleet == nil) {
 		if m.snap.statusErr != "" {
 			return "offline"
 		}
 		return ""
 	}
-	leases := len(tuiMapSlice(m.snap.status, "leases"))
-	waiting := len(tuiMapSlice(m.snap.status, "queue"))
-	locks := len(tuiLocks(m.snap.status))
+	leases := len(m.activeLeases())
+	waiting := len(m.activeQueue())
+	locks := len(m.activeLocks())
 	if compact {
 		return fmt.Sprintf("%dL %dQ", leases, waiting)
 	}
@@ -3324,6 +3846,15 @@ func (m *tuiModel) recomputeUsageFromRollups(now int64) bool {
 		return false
 	}
 	rollups := RollupListForHosts(m.localRollup, m.peerRollups, m.fleetPeers, m.fleetEnabled)
+	if m.fleetEnabled && strings.TrimSpace(m.hostFilter) != "" {
+		var filtered []UsageRollup
+		for _, r := range rollups {
+			if fleetHostsMatch(r.Host, m.hostFilter) {
+				filtered = append(filtered, r)
+			}
+		}
+		rollups = filtered
+	}
 	if len(rollups) == 0 {
 		return false
 	}
@@ -3373,7 +3904,7 @@ func (m *tuiModel) tryInstantUsageRequery(now int64) (handled bool, needBgRefres
 	if !m.recomputeUsageFromRollups(now) {
 		return false, true
 	}
-	if m.tab == tuiTabSessions {
+	if m.tab == tuiTabSessions || m.tab == tuiTabLeases {
 		return true, true
 	}
 	if m.fleetEnabled && m.hasRemoteFleet() && (m.fleetCache == nil || !m.fleetCache.RollupsFresh(m.fleetPeers, m.localOnly)) {
@@ -3535,7 +4066,13 @@ func (m *tuiModel) buildHostSummaryLines(innerW int, pal tuiPalette) []string {
 		if avail := fv(st["available"]); avail > 0 && innerW >= 40 {
 			l2 += fmt.Sprintf(" %sav %s%s", pal.dim, human(avail), pal.reset)
 		}
-		return []string{l1, l2}
+		lines := []string{l1, l2}
+		if m.fleetEnabled && m.snap.fleet != nil && len(m.snap.fleet.Hosts) > 0 {
+			if strip := FormatFleetHostStrip(*m.snap.fleet, max(16, innerW-8)); strip != "" {
+				lines = append(lines, " "+pal.cyan+"Fleet:"+pal.reset+" "+strip)
+			}
+		}
+		return lines
 	}
 
 	barW := min(22, max(10, (innerW-64)/2))
@@ -3562,7 +4099,7 @@ func (m *tuiModel) buildHostSummaryLines(innerW int, pal tuiPalette) []string {
 		lines = append(lines, fmt.Sprintf(" %sPSI avg10: cpu %4.1f%%  mem %4.1f%%  io %4.1f%%%s",
 			pal.dim, cpuSome, memSome, ioSome, pal.reset))
 	}
-	if m.snap.fleet != nil && len(m.snap.fleet.Hosts) > 1 {
+	if m.fleetEnabled && m.snap.fleet != nil && len(m.snap.fleet.Hosts) > 0 {
 		if strip := FormatFleetHostStrip(*m.snap.fleet, max(20, innerW-9)); strip != "" {
 			lines = append(lines, " "+pal.cyan+"Fleet:"+pal.reset+" "+strip)
 		}
@@ -3814,11 +4351,61 @@ func (m *tuiModel) buildCompactUsageLines(innerW, maxRows int, pal tuiPalette) [
 func (m *tuiModel) buildActiveActivityLines(innerW, maxRows int, pal tuiPalette) []string {
 	compact := innerW < 58
 	var rows []string
-	for _, l := range tuiMapSlice(m.snap.status, "leases") {
+	leases := m.activeLeases()
+	fleetLive := m.activeFleetLive()
+	recentJobs := m.activeRecentJobs()
+	defHost := m.displayLocalHost()
+
+	hostW := 0
+	if m.fleetEnabled {
+		if compact {
+			hostW = 6
+		} else {
+			hostW = 10
+			for _, l := range leases {
+				if ln := utf8.RuneCountInString(shortFleetHost(firstNonEmpty(str(l["host"]), defHost))); ln > hostW {
+					hostW = ln
+				}
+			}
+			for _, s := range fleetLive {
+				if ln := utf8.RuneCountInString(shortFleetHost(firstNonEmpty(s.Host, defHost))); ln > hostW {
+					hostW = ln
+				}
+			}
+			for _, j := range recentJobs {
+				if ln := utf8.RuneCountInString(shortFleetHost(firstNonEmpty(j.Host, defHost))); ln > hostW {
+					hostW = ln
+				}
+			}
+			hostW = min(hostW, 14)
+		}
+		if (len(leases) > 0 || len(fleetLive) > 0 || len(recentJobs) > 0) && maxRows >= 2 {
+			if compact {
+				rows = append(rows, fmt.Sprintf(" %s%-*s %-3s %s%s", pal.bold, hostW, "HOST", "ST", "ACTIVITY", pal.reset))
+			} else {
+				rows = append(rows, fmt.Sprintf(" %s%-*s %-7s %s%s", pal.bold, hostW, "HOST", "STATE", "ACTIVITY", pal.reset))
+			}
+		}
+	}
+
+	for _, l := range leases {
 		if len(rows) >= maxRows {
 			break
 		}
-		if compact {
+		hostLbl := shortFleetHost(firstNonEmpty(str(l["host"]), defHost))
+		if m.fleetEnabled {
+			if compact {
+				rows = append(rows, fmt.Sprintf(" %s%-*s%s %sL%s   %-5s %.0fc %s",
+					pal.cyan, hostW, truncateRunes(hostLbl, hostW), pal.reset,
+					pal.green, pal.reset, str(l["id"]), fv(l["cores"]),
+					truncateRunes(str(l["label"]), max(6, innerW-hostW-18))))
+			} else {
+				rows = append(rows, fmt.Sprintf(" %s%-*s%s %s%-7s%s %-7s %-12s %4.1fc %5s  %s",
+					pal.cyan, hostW, truncateRunes(hostLbl, hostW), pal.reset,
+					pal.green, "LEASE", pal.reset, str(l["id"]), truncateRunes(str(l["agent"]), 12),
+					fv(l["cores"]), human(fv(l["mem"])), truncateRunes(str(l["label"]), max(10, innerW-hostW-44))))
+			}
+		} else if compact {
 			rows = append(rows, fmt.Sprintf(" %sL%s %-5s %.0fc %4s %s",
 				pal.green, pal.reset, str(l["id"]), fv(l["cores"]), human(fv(l["mem"])),
 				truncateRunes(str(l["label"]), max(6, innerW-20))))
@@ -3828,17 +4415,43 @@ func (m *tuiModel) buildActiveActivityLines(innerW, maxRows int, pal tuiPalette)
 				fv(l["cores"]), human(fv(l["mem"])), truncateRunes(str(l["label"]), max(10, innerW-42))))
 		}
 	}
-	for _, s := range m.snap.usage.Live {
+	for _, fl := range fleetLive {
 		if len(rows) >= maxRows {
 			break
 		}
+		s := fl.LiveAgentSession
+		hostLbl := shortFleetHost(firstNonEmpty(fl.Host, defHost))
 		stColor := pal.dim
 		if s.State == "working" {
 			stColor = pal.green
 		} else if s.State == "active" {
 			stColor = pal.yellow
 		}
-		if compact {
+		if m.fleetEnabled {
+			if compact {
+				st := "REC"
+				if s.State == "working" {
+					st = "WRK"
+				} else if s.State == "active" {
+					st = "ACT"
+				}
+				rows = append(rows, fmt.Sprintf(" %s%-*s%s %s%-3s%s %-6s %7s %8s",
+					pal.cyan, hostW, truncateRunes(hostLbl, hostW), pal.reset,
+					stColor, st, pal.reset, truncateRunes(s.Kind, 6),
+					humanTokens(s.Usage.Total()), humanCost(s.Usage.Cost, false)))
+			} else {
+				avail := max(30, innerW-hostW-38)
+				repoW := min(24, max(12, avail/2))
+				modelW := min(26, max(14, avail-repoW))
+				kindW := 8
+				line := fmt.Sprintf(" %s%-*s%s %s%-7s%s %-*s %-*s %-*s %8s %8s",
+					pal.cyan, hostW, truncateRunes(hostLbl, hostW), pal.reset,
+					stColor, strings.ToUpper(s.State), pal.reset, kindW, truncateRunes(s.Kind, kindW),
+					repoW, truncateRunes(s.Repo, repoW), modelW, truncateRunes(s.Model, modelW),
+					humanTokens(s.Usage.Total()), humanCost(s.Usage.Cost, false))
+				rows = append(rows, line)
+			}
+		} else if compact {
 			st := "REC"
 			if s.State == "working" {
 				st = "WRK"
@@ -3869,6 +4482,30 @@ func (m *tuiModel) buildActiveActivityLines(innerW, maxRows int, pal tuiPalette)
 			rows = append(rows, line)
 		}
 	}
+	if m.fleetEnabled {
+		for _, j := range recentJobs {
+			if len(rows) >= maxRows {
+				break
+			}
+			hostLbl := shortFleetHost(firstNonEmpty(j.Host, defHost))
+			stColor := pal.dim
+			if j.State == "OOM" || j.State == "FAIL" {
+				stColor = pal.red
+			}
+			if compact {
+				rows = append(rows, fmt.Sprintf(" %s%-*s%s %s%-3s%s %-5s %s",
+					pal.cyan, hostW, truncateRunes(hostLbl, hostW), pal.reset,
+					stColor, truncateRunes(j.State, 3), pal.reset, truncateRunes(j.ID, 5),
+					truncateRunes(j.Label, max(6, innerW-hostW-18))))
+			} else {
+				rows = append(rows, fmt.Sprintf(" %s%-*s%s %s%-7s%s %-7s %-12s %4.1fc %5s  %s",
+					pal.cyan, hostW, truncateRunes(hostLbl, hostW), pal.reset,
+					stColor, truncateRunes(j.State, 7), pal.reset, truncateRunes(j.ID, 7),
+					truncateRunes(j.Agent, 12), j.ResCores, humanBytesShort(float64(max(j.MemPeakBytes, j.ResMemBytes))),
+					truncateRunes(j.Label, max(10, innerW-hostW-44))))
+			}
+		}
+	}
 	if len(rows) == 0 {
 		if !m.snap.loadedStatus || !m.snap.loadedUsage {
 			rows = append(rows, " "+pal.dim+"Loading leases & live sessions..."+pal.reset)
@@ -3893,10 +4530,25 @@ func (m *tuiModel) renderUsageBlocks(width, height int, pal tuiPalette) []tuiVBl
 	}
 
 	rep := m.snap.usage
-	title := fmt.Sprintf("Usage by %s (%s)", strings.ToUpper(by), m.sinceLabel())
+	fleetScope := ""
+	fleetTag := ""
+	if m.fleetEnabled {
+		fleetScope = " · fleet"
+		fleetTag = " (fleet)"
+	}
+	title := fmt.Sprintf("Usage by %s (%s%s)", strings.ToUpper(by), m.sinceLabel(), fleetScope)
+	if m.fleetEnabled && m.hostFilter != "" {
+		hf := m.hostFilter
+		if m.privacy > 0 && m.redactedRedactor != nil {
+			hf = m.redactedRedactor.host(hf)
+		}
+		title += " @" + hf
+	}
 	if fa := m.filterAgent(); fa != "" {
 		title += " [" + fa + "]"
 	}
+	showHosts := m.fleetEnabled && by != "host"
+	_, totalFleetHosts := m.fleetHostCount()
 	pending := !m.snap.loadedUsage || m.usagePending
 	right := "loading..."
 	if !pending {
@@ -3985,103 +4637,204 @@ func (m *tuiModel) renderUsageBlocks(width, height int, pal tuiPalette) []tuiVBl
 		switch {
 		case compact:
 			if boxInner >= 48 {
-				// 1 + keyW + 1 + 8 + 1 + 6 + 1 + 9 = keyW + 27
-				keyW := max(8, boxInner-27)
-				body = append(body, pal.bold+fmt.Sprintf(" %-*s %8s %6s %9s", keyW, strings.ToUpper(by), "TOTAL", "TURNS", "COST")+pal.reset)
-				for i := start; i < end; i++ {
-					r := rep.Rows[i]
-					line := fmt.Sprintf(" %-*s %8s %6d %9s", keyW, truncateRunes(r.Key, keyW), humanTokens(r.Total), r.Turns, humanCost(r.Cost, r.Unpriced))
-					body = append(body, tuiSelectRow(line, i == m.cursor[tuiTabUsage], pal))
+				if showHosts {
+					// 1 + keyW + 1 + hostsW(9) + 1 + 8 + 1 + 6 + 1 + 9 = keyW + 37
+					hostsW := 9
+					keyW := max(8, boxInner-37)
+					body = append(body, pal.bold+fmt.Sprintf(" %-*s %-*s %8s %6s %9s", keyW, strings.ToUpper(by), hostsW, "HOSTS", "TOTAL", "TURNS", "COST")+pal.reset)
+					for i := start; i < end; i++ {
+						r := rep.Rows[i]
+						hStr := formatUsageHostsCell(r.Hosts, totalFleetHosts, hostsW)
+						line := fmt.Sprintf(" %-*s %s%-*s%s %8s %6d %9s", keyW, truncateRunes(r.Key, keyW), pal.cyan, hostsW, hStr, pal.reset, humanTokens(r.Total), r.Turns, humanCost(r.Cost, r.Unpriced))
+						body = append(body, tuiSelectRow(line, i == m.cursor[tuiTabUsage], pal))
+					}
+					t := rep.Totals
+					tHost := formatUsageHostsCell(t.Hosts, totalFleetHosts, hostsW)
+					body = append(body, fmt.Sprintf(" %s%-*s %-*s %8s %6d %9s%s", pal.bold, keyW, "TOTAL", hostsW, tHost, humanTokens(t.Total), t.Turns, humanCost(t.Cost, t.Unpriced), pal.reset))
+				} else {
+					// 1 + keyW + 1 + 8 + 1 + 6 + 1 + 9 = keyW + 27
+					keyW := max(8, boxInner-27)
+					body = append(body, pal.bold+fmt.Sprintf(" %-*s %8s %6s %9s", keyW, strings.ToUpper(by), "TOTAL", "TURNS", "COST")+pal.reset)
+					for i := start; i < end; i++ {
+						r := rep.Rows[i]
+						line := fmt.Sprintf(" %-*s %8s %6d %9s", keyW, truncateRunes(r.Key, keyW), humanTokens(r.Total), r.Turns, humanCost(r.Cost, r.Unpriced))
+						body = append(body, tuiSelectRow(line, i == m.cursor[tuiTabUsage], pal))
+					}
+					t := rep.Totals
+					body = append(body, fmt.Sprintf(" %s%-*s %8s %6d %9s%s", pal.bold, keyW, "TOTAL", humanTokens(t.Total), t.Turns, humanCost(t.Cost, t.Unpriced), pal.reset))
 				}
-				t := rep.Totals
-				body = append(body, fmt.Sprintf(" %s%-*s %8s %6d %9s%s", pal.bold, keyW, "TOTAL", humanTokens(t.Total), t.Turns, humanCost(t.Cost, t.Unpriced), pal.reset))
 			} else {
-				// 1 + keyW + 1 + 8 + 1 + 9 = keyW + 20
-				keyW := max(8, boxInner-20)
-				body = append(body, pal.bold+fmt.Sprintf(" %-*s %8s %9s", keyW, strings.ToUpper(by), "TOTAL", "COST")+pal.reset)
-				for i := start; i < end; i++ {
-					r := rep.Rows[i]
-					line := fmt.Sprintf(" %-*s %8s %9s", keyW, truncateRunes(r.Key, keyW), humanTokens(r.Total), humanCost(r.Cost, r.Unpriced))
-					body = append(body, tuiSelectRow(line, i == m.cursor[tuiTabUsage], pal))
+				if showHosts {
+					// 1 + keyW + 1 + hostsW(7) + 1 + 8 + 1 + 9 = keyW + 28
+					hostsW := 7
+					keyW := max(8, boxInner-28)
+					body = append(body, pal.bold+fmt.Sprintf(" %-*s %-*s %8s %9s", keyW, strings.ToUpper(by), hostsW, "HOST", "TOTAL", "COST")+pal.reset)
+					for i := start; i < end; i++ {
+						r := rep.Rows[i]
+						hStr := formatUsageHostsCell(r.Hosts, totalFleetHosts, hostsW)
+						line := fmt.Sprintf(" %-*s %s%-*s%s %8s %9s", keyW, truncateRunes(r.Key, keyW), pal.cyan, hostsW, hStr, pal.reset, humanTokens(r.Total), humanCost(r.Cost, r.Unpriced))
+						body = append(body, tuiSelectRow(line, i == m.cursor[tuiTabUsage], pal))
+					}
+					t := rep.Totals
+					tHost := formatUsageHostsCell(t.Hosts, totalFleetHosts, hostsW)
+					body = append(body, fmt.Sprintf(" %s%-*s %-*s %8s %9s%s", pal.bold, keyW, "TOTAL", hostsW, tHost, humanTokens(t.Total), humanCost(t.Cost, t.Unpriced), pal.reset))
+				} else {
+					// 1 + keyW + 1 + 8 + 1 + 9 = keyW + 20
+					keyW := max(8, boxInner-20)
+					body = append(body, pal.bold+fmt.Sprintf(" %-*s %8s %9s", keyW, strings.ToUpper(by), "TOTAL", "COST")+pal.reset)
+					for i := start; i < end; i++ {
+						r := rep.Rows[i]
+						line := fmt.Sprintf(" %-*s %8s %9s", keyW, truncateRunes(r.Key, keyW), humanTokens(r.Total), humanCost(r.Cost, r.Unpriced))
+						body = append(body, tuiSelectRow(line, i == m.cursor[tuiTabUsage], pal))
+					}
+					t := rep.Totals
+					body = append(body, fmt.Sprintf(" %s%-*s %8s %9s%s", pal.bold, keyW, "TOTAL", humanTokens(t.Total), humanCost(t.Cost, t.Unpriced), pal.reset))
 				}
-				t := rep.Totals
-				body = append(body, fmt.Sprintf(" %s%-*s %8s %9s%s", pal.bold, keyW, "TOTAL", humanTokens(t.Total), humanCost(t.Cost, t.Unpriced), pal.reset))
 			}
 		case medium:
 			// Medium 6-column layout (76..99 cols) so EST_COST NEVER clips at 90x26 (P1-1).
 			// Fixed numeric cols: lead(1)+1+8(IN+OUT)+1+9(CACHE_R)+1+9(TOTAL)+1+7(TURNS)+1+10(EST_COST) = 49
+			hostsW := 0
+			fixed := 49
+			if showHosts {
+				hostsW = 10
+				fixed += hostsW + 1
+			}
 			keyNeed := 12
 			for i := start; i < end; i++ {
 				if l := utf8.RuneCountInString(rep.Rows[i].Key); l > keyNeed {
 					keyNeed = l
 				}
 			}
-			maxKey := max(10, boxInner-50)
-			keyW := min(max(14, keyNeed), maxKey)
+			maxKey := max(10, boxInner-fixed-1)
+			keyW := min(max(12, keyNeed), maxKey)
 			barW := 0
-			if rem := boxInner - (keyW + 49) - 2; rem >= 8 {
+			if rem := boxInner - (keyW + fixed) - 2; rem >= 8 {
 				barW = min(16, rem)
 			}
-			hdr := fmt.Sprintf(" %-*s %8s %9s %9s %7s %10s",
-				keyW, strings.ToUpper(by), "IN+OUT", "CACHE_R", "TOTAL", "TURNS", "EST_COST")
+			var hdr string
+			if showHosts {
+				hdr = fmt.Sprintf(" %-*s %-*s %8s %9s %9s %7s %10s",
+					keyW, strings.ToUpper(by), hostsW, "HOSTS", "IN+OUT", "CACHE_R", "TOTAL", "TURNS", "EST_COST")
+			} else {
+				hdr = fmt.Sprintf(" %-*s %8s %9s %9s %7s %10s",
+					keyW, strings.ToUpper(by), "IN+OUT", "CACHE_R", "TOTAL", "TURNS", "EST_COST")
+			}
 			if barW > 0 {
 				hdr += "  SHARE"
 			}
 			body = append(body, pal.bold+hdr+pal.reset)
 			for i := start; i < end; i++ {
 				r := rep.Rows[i]
-				line := fmt.Sprintf(" %-*s %8s %9s %9s %7d %10s",
-					keyW, truncateRunes(r.Key, keyW),
-					humanTokens(r.Input+r.Output), humanTokens(r.CacheRead),
-					humanTokens(r.Total), r.Turns, humanCost(r.Cost, r.Unpriced))
+				var line string
+				if showHosts {
+					hStr := formatUsageHostsCell(r.Hosts, totalFleetHosts, hostsW)
+					line = fmt.Sprintf(" %-*s %s%-*s%s %8s %9s %9s %7d %10s",
+						keyW, truncateRunes(r.Key, keyW), pal.cyan, hostsW, hStr, pal.reset,
+						humanTokens(r.Input+r.Output), humanTokens(r.CacheRead),
+						humanTokens(r.Total), r.Turns, humanCost(r.Cost, r.Unpriced))
+				} else {
+					line = fmt.Sprintf(" %-*s %8s %9s %9s %7d %10s",
+						keyW, truncateRunes(r.Key, keyW),
+						humanTokens(r.Input+r.Output), humanTokens(r.CacheRead),
+						humanTokens(r.Total), r.Turns, humanCost(r.Cost, r.Unpriced))
+				}
 				if barW > 0 {
 					line += "  " + tuiMeter(float64(r.Total)/float64(totTok), barW, pal, false)
 				}
 				body = append(body, tuiSelectRow(line, i == m.cursor[tuiTabUsage], pal))
 			}
 			t := rep.Totals
-			body = append(body, fmt.Sprintf(" %s%-*s %8s %9s %9s %7d %10s%s",
-				pal.bold, keyW, "TOTAL",
-				humanTokens(t.Input+t.Output), humanTokens(t.CacheRead),
-				humanTokens(t.Total), t.Turns, humanCost(t.Cost, t.Unpriced), pal.reset))
+			if showHosts {
+				tHost := formatUsageHostsCell(t.Hosts, totalFleetHosts, hostsW)
+				body = append(body, fmt.Sprintf(" %s%-*s %-*s %8s %9s %9s %7d %10s%s",
+					pal.bold, keyW, "TOTAL", hostsW, tHost,
+					humanTokens(t.Input+t.Output), humanTokens(t.CacheRead),
+					humanTokens(t.Total), t.Turns, humanCost(t.Cost, t.Unpriced), pal.reset))
+			} else {
+				body = append(body, fmt.Sprintf(" %s%-*s %8s %9s %9s %7d %10s%s",
+					pal.bold, keyW, "TOTAL",
+					humanTokens(t.Input+t.Output), humanTokens(t.CacheRead),
+					humanTokens(t.Total), t.Turns, humanCost(t.Cost, t.Unpriced), pal.reset))
+			}
 		default:
-			// Wide layout (>=100 cols): exact fixed width = keyW + 68 <= boxInner-1.
+			// Wide layout (>=100 cols): exact fixed width = keyW + fixed <= boxInner-1.
+			hostsW := 0
+			fixed := 68
+			if showHosts {
+				hostsW = 10
+				for i := start; i < end; i++ {
+					if l := utf8.RuneCountInString(formatUsageHostsCell(rep.Rows[i].Hosts, totalFleetHosts, 14)); l > hostsW {
+						hostsW = l
+					}
+				}
+				hostsW = min(hostsW, 14)
+				if boxInner < 110 {
+					hostsW = min(hostsW, 10)
+				}
+				fixed += hostsW + 1
+			}
 			keyNeed := 18
 			for i := start; i < end; i++ {
 				if l := utf8.RuneCountInString(rep.Rows[i].Key); l > keyNeed {
 					keyNeed = l
 				}
 			}
-			maxKey := max(12, boxInner-69)
-			keyW := min(max(22, keyNeed), maxKey)
+			maxKey := max(12, boxInner-fixed-1)
+			keyW := min(max(20, keyNeed), maxKey)
 			barW := 0
-			if rem := boxInner - (keyW + 68) - 2; rem >= 8 {
+			if rem := boxInner - (keyW + fixed) - 2; rem >= 8 {
 				barW = min(24, rem)
 			}
-			hdr := fmt.Sprintf(" %-*s %8s %8s %9s %9s %9s %7s %10s",
-				keyW, strings.ToUpper(by), "INPUT", "OUTPUT", "CACHE_R", "CACHE_W", "TOTAL", "TURNS", "EST_COST")
+			var hdr string
+			if showHosts {
+				hdr = fmt.Sprintf(" %-*s %-*s %8s %8s %9s %9s %9s %7s %10s",
+					keyW, strings.ToUpper(by), hostsW, "HOSTS", "INPUT", "OUTPUT", "CACHE_R", "CACHE_W", "TOTAL", "TURNS", "EST_COST")
+			} else {
+				hdr = fmt.Sprintf(" %-*s %8s %8s %9s %9s %9s %7s %10s",
+					keyW, strings.ToUpper(by), "INPUT", "OUTPUT", "CACHE_R", "CACHE_W", "TOTAL", "TURNS", "EST_COST")
+			}
 			if barW > 0 {
 				hdr += "  SHARE"
 			}
 			body = append(body, pal.bold+hdr+pal.reset)
 			for i := start; i < end; i++ {
 				r := rep.Rows[i]
-				line := fmt.Sprintf(" %-*s %8s %8s %9s %9s %9s %7d %10s",
-					keyW, truncateRunes(r.Key, keyW),
-					humanTokens(r.Input), humanTokens(r.Output),
-					humanTokens(r.CacheRead), humanTokens(r.CacheWrite),
-					humanTokens(r.Total), r.Turns, humanCost(r.Cost, r.Unpriced))
+				var line string
+				if showHosts {
+					hStr := formatUsageHostsCell(r.Hosts, totalFleetHosts, hostsW)
+					line = fmt.Sprintf(" %-*s %s%-*s%s %8s %8s %9s %9s %9s %7d %10s",
+						keyW, truncateRunes(r.Key, keyW), pal.cyan, hostsW, hStr, pal.reset,
+						humanTokens(r.Input), humanTokens(r.Output),
+						humanTokens(r.CacheRead), humanTokens(r.CacheWrite),
+						humanTokens(r.Total), r.Turns, humanCost(r.Cost, r.Unpriced))
+				} else {
+					line = fmt.Sprintf(" %-*s %8s %8s %9s %9s %9s %7d %10s",
+						keyW, truncateRunes(r.Key, keyW),
+						humanTokens(r.Input), humanTokens(r.Output),
+						humanTokens(r.CacheRead), humanTokens(r.CacheWrite),
+						humanTokens(r.Total), r.Turns, humanCost(r.Cost, r.Unpriced))
+				}
 				if barW > 0 {
 					line += "  " + tuiMeter(float64(r.Total)/float64(totTok), barW, pal, false)
 				}
 				body = append(body, tuiSelectRow(line, i == m.cursor[tuiTabUsage], pal))
 			}
 			t := rep.Totals
-			body = append(body, fmt.Sprintf(" %s%-*s %8s %8s %9s %9s %9s %7d %10s%s",
-				pal.bold, keyW, "TOTAL",
-				humanTokens(t.Input), humanTokens(t.Output),
-				humanTokens(t.CacheRead), humanTokens(t.CacheWrite),
-				humanTokens(t.Total), t.Turns, humanCost(t.Cost, t.Unpriced), pal.reset))
+			if showHosts {
+				tHost := formatUsageHostsCell(t.Hosts, totalFleetHosts, hostsW)
+				body = append(body, fmt.Sprintf(" %s%-*s %-*s %8s %8s %9s %9s %9s %7d %10s%s",
+					pal.bold, keyW, "TOTAL", hostsW, tHost,
+					humanTokens(t.Input), humanTokens(t.Output),
+					humanTokens(t.CacheRead), humanTokens(t.CacheWrite),
+					humanTokens(t.Total), t.Turns, humanCost(t.Cost, t.Unpriced), pal.reset))
+			} else {
+				body = append(body, fmt.Sprintf(" %s%-*s %8s %8s %9s %9s %9s %7d %10s%s",
+					pal.bold, keyW, "TOTAL",
+					humanTokens(t.Input), humanTokens(t.Output),
+					humanTokens(t.CacheRead), humanTokens(t.CacheWrite),
+					humanTokens(t.Total), t.Turns, humanCost(t.Cost, t.Unpriced), pal.reset))
+			}
 		}
 	}
 
@@ -4101,9 +4854,9 @@ func (m *tuiModel) renderUsageBlocks(width, height int, pal tuiPalette) []tuiVBl
 
 	if showTrend {
 		trendPending := pending && (len(daily) == 0 || m.snap.usageAgent != m.filterAgent() || m.snap.usageFleet != m.fleetEnabled)
-		trendTitle := "30-Day Daily Trend"
+		trendTitle := "30-Day Daily Trend" + fleetTag
 		if compact {
-			trendTitle = "30-Day Trend"
+			trendTitle = "30-Day Trend" + fleetTag
 		}
 		if trendPending {
 			tLines := []string{" " + pal.yellow + "Loading 30-day daily trend..." + pal.reset}
@@ -4204,6 +4957,9 @@ func (m *tuiModel) renderUsageBlocks(width, height int, pal tuiPalette) []tuiVBl
 				humanTokens(r.Input), humanTokens(r.Output), humanTokens(r.CacheRead), humanTokens(r.CacheWrite)),
 			fmt.Sprintf(" Turns: %d  CacheHit: %.1f%%  Cost: %s (%s)",
 				r.Turns, cacheHit, humanCost(r.Cost, r.Unpriced), perM),
+		}
+		if m.fleetEnabled && len(r.Hosts) > 0 {
+			rawLines = append(rawLines, fmt.Sprintf(" %sHosts:%s %s", pal.bold, pal.reset, strings.Join(r.Hosts, ", ")))
 		}
 		if r.Unpriced {
 			rawLines = append(rawLines, " "+pal.yellow+"Unpriced model: add rates in ~/.config/agent-coord/prices.toml"+pal.reset)
@@ -4323,12 +5079,16 @@ func (m *tuiModel) renderUsageByPRBlocks(width, height int, pal tuiPalette) []tu
 			}
 		}
 	}
+	prTitle := "Usage by PR (" + m.sinceLabel() + ")"
+	if m.fleetEnabled {
+		prTitle = "Usage by PR (" + m.sinceLabel() + " · fleet)"
+	}
 	var blocks []tuiVBlock
 	blocks = append(blocks, tuiVBlock{
 		kind:         "list",
 		title:        "Usage by PR",
 		tab:          tuiTabUsage,
-		lines:        tuiBox("Usage by PR ("+m.sinceLabel()+")", rightNote, body, width, pal),
+		lines:        tuiBox(prTitle, rightNote, body, width, pal),
 		hasList:      listCount > 0,
 		listRowOff:   2,
 		listStartIdx: listStartIdx,
@@ -4393,28 +5153,68 @@ func (m *tuiModel) renderSessionsBlocks(width, height int, pal tuiPalette) []tui
 			rightNote = tuiPageRange(start, end, len(sessions))
 		}
 
+		defHost := m.displayLocalHost()
+		sessHost := func(s LinkedSession) string {
+			if h := shortFleetHost(s.Host); h != "" {
+				return h
+			}
+			return defHost
+		}
 		switch {
 		case compact:
-			// Exact fixed width: lead(1)+AGT(6)+1+repoW+1+TOT(7)+1+COST(8) = repoW + 25 <= boxInner.
-			repoW := max(8, boxInner-25)
-			body = append(body, fmt.Sprintf(" %s%-6s %-*s %7s %8s%s", pal.bold, "AGT", repoW, "REPO", "TOTAL", "COST", pal.reset))
-			for i := start; i < end; i++ {
-				s := sessions[i]
-				// Truncate repo FIRST, then append +N intact so +108 never becomes +1 (P1-2).
-				repoStr := tuiFormatRepoWithSubs(s.Repo, s.SubagentCount, repoW)
-				line := fmt.Sprintf(" %-6s %-*s %7s %8s",
-					truncateRunes(s.Kind, 6), repoW, repoStr,
-					humanTokens(s.TotalUsage.Total()), humanCost(s.TotalUsage.Cost, false))
-				body = append(body, tuiSelectRow(line, i == m.cursor[tuiTabSessions], pal))
+			if m.fleetEnabled {
+				// Exact fixed width: lead(1)+HOST(7)+1+AGT(6)+1+repoW+1+TOT(7)+1+COST(8) = repoW + 33 <= boxInner.
+				hostW := 7
+				repoW := max(8, boxInner-33)
+				body = append(body, fmt.Sprintf(" %s%-*s %-6s %-*s %7s %8s%s", pal.bold, hostW, "HOST", "AGT", repoW, "REPO", "TOTAL", "COST", pal.reset))
+				for i := start; i < end; i++ {
+					s := sessions[i]
+					repoStr := tuiFormatRepoWithSubs(s.Repo, s.SubagentCount, repoW)
+					line := fmt.Sprintf(" %s%-*s%s %-6s %-*s %7s %8s",
+						pal.cyan, hostW, truncateRunes(sessHost(s), hostW), pal.reset,
+						truncateRunes(s.Kind, 6), repoW, repoStr,
+						humanTokens(s.TotalUsage.Total()), humanCost(s.TotalUsage.Cost, false))
+					body = append(body, tuiSelectRow(line, i == m.cursor[tuiTabSessions], pal))
+				}
+			} else {
+				// Exact fixed width: lead(1)+AGT(6)+1+repoW+1+TOT(7)+1+COST(8) = repoW + 25 <= boxInner.
+				repoW := max(8, boxInner-25)
+				body = append(body, fmt.Sprintf(" %s%-6s %-*s %7s %8s%s", pal.bold, "AGT", repoW, "REPO", "TOTAL", "COST", pal.reset))
+				for i := start; i < end; i++ {
+					s := sessions[i]
+					// Truncate repo FIRST, then append +N intact so +108 never becomes +1 (P1-2).
+					repoStr := tuiFormatRepoWithSubs(s.Repo, s.SubagentCount, repoW)
+					line := fmt.Sprintf(" %-6s %-*s %7s %8s",
+						truncateRunes(s.Kind, 6), repoW, repoStr,
+						humanTokens(s.TotalUsage.Total()), humanCost(s.TotalUsage.Cost, false))
+					body = append(body, tuiSelectRow(line, i == m.cursor[tuiTabSessions], pal))
+				}
 			}
 		case medium:
 			// Medium layout (84..103 cols): keeps SUBS, TOTAL, EST_COST, JOBS, CORE_H unclipped.
 			// Fixed: 1+kind(7)+1+repoW+1+modelW+1+subs(4)+1+tot(8)+1+cost(9)+1+jobs(6)+1+core(6) = 48+repoW+modelW
-			avail := max(24, boxInner-49)
-			repoW := max(12, avail/2)
-			modelW := max(12, avail-repoW)
-			body = append(body, fmt.Sprintf(" %s%-7s %-*s %-*s %4s %8s %9s %6s %6s%s",
-				pal.bold, "AGENT", repoW, "REPO", modelW, "MODEL", "SUBS", "TOTAL", "EST_COST", "JOBS", "CORE_H", pal.reset))
+			hostW := 0
+			fixed := 49
+			if m.fleetEnabled {
+				hostW = 7
+				for i := start; i < end; i++ {
+					if l := utf8.RuneCountInString(sessHost(sessions[i])); l > hostW {
+						hostW = l
+					}
+				}
+				hostW = min(hostW, 11)
+				fixed += hostW + 1
+			}
+			avail := max(20, boxInner-fixed)
+			repoW := max(10, avail/2)
+			modelW := max(10, avail-repoW)
+			if m.fleetEnabled {
+				body = append(body, fmt.Sprintf(" %s%-*s %-7s %-*s %-*s %4s %8s %9s %6s %6s%s",
+					pal.bold, hostW, "HOST", "AGENT", repoW, "REPO", modelW, "MODEL", "SUBS", "TOTAL", "EST_COST", "JOBS", "CORE_H", pal.reset))
+			} else {
+				body = append(body, fmt.Sprintf(" %s%-7s %-*s %-*s %4s %8s %9s %6s %6s%s",
+					pal.bold, "AGENT", repoW, "REPO", modelW, "MODEL", "SUBS", "TOTAL", "EST_COST", "JOBS", "CORE_H", pal.reset))
+			}
 			for i := start; i < end; i++ {
 				s := sessions[i]
 				jobsStr := "-"
@@ -4426,17 +5226,33 @@ func (m *tuiModel) renderSessionsBlocks(width, height int, pal tuiPalette) []tui
 						jobsStr += fmt.Sprintf("(%do)", s.CoordOOMs)
 					}
 				}
-				line := fmt.Sprintf(" %-7s %-*s %-*s %4d %8s %9s %6s %6s",
-					truncateRunes(s.Kind, 7), repoW, truncateRunes(s.Repo, repoW),
-					modelW, truncateRunes(s.Model, modelW),
-					s.SubagentCount, humanTokens(s.TotalUsage.Total()), humanCost(s.TotalUsage.Cost, false),
-					jobsStr, coreStr)
+				var line string
+				if m.fleetEnabled {
+					line = fmt.Sprintf(" %s%-*s%s %-7s %-*s %-*s %4d %8s %9s %6s %6s",
+						pal.cyan, hostW, truncateRunes(sessHost(s), hostW), pal.reset,
+						truncateRunes(s.Kind, 7), repoW, truncateRunes(s.Repo, repoW),
+						modelW, truncateRunes(s.Model, modelW),
+						s.SubagentCount, humanTokens(s.TotalUsage.Total()), humanCost(s.TotalUsage.Cost, false),
+						jobsStr, coreStr)
+				} else {
+					line = fmt.Sprintf(" %-7s %-*s %-*s %4d %8s %9s %6s %6s",
+						truncateRunes(s.Kind, 7), repoW, truncateRunes(s.Repo, repoW),
+						modelW, truncateRunes(s.Model, modelW),
+						s.SubagentCount, humanTokens(s.TotalUsage.Total()), humanCost(s.TotalUsage.Cost, false),
+						jobsStr, coreStr)
+				}
 				body = append(body, tuiSelectRow(line, i == m.cursor[tuiTabSessions], pal))
 			}
 		default:
+			hostW := 0
 			kindW, repoNeed, modelNeed := 8, 18, 20
 			for i := start; i < end; i++ {
 				s := sessions[i]
+				if m.fleetEnabled {
+					if l := utf8.RuneCountInString(sessHost(s)); l > hostW {
+						hostW = l
+					}
+				}
 				if l := utf8.RuneCountInString(s.Kind); l > kindW {
 					kindW = l
 				}
@@ -4449,13 +5265,22 @@ func (m *tuiModel) renderSessionsBlocks(width, height int, pal tuiPalette) []tui
 			}
 			kindW = min(kindW, 14)
 			fixed := 1 + kindW + 1 + 1 + 1 + 4 + 1 + 9 + 1 + 9 + 1 + 6 + 1 + 7 + 2
-			avail := max(44, innerW-fixed)
-			repoW := min(max(18, repoNeed), min(34, max(18, avail/3)))
-			modelW := min(max(20, modelNeed), min(28, max(18, (avail-repoW)/2)))
-			extraW := max(12, avail-repoW-modelW)
+			if m.fleetEnabled {
+				hostW = min(max(8, hostW), 14)
+				fixed += hostW + 1
+			}
+			avail := max(36, innerW-fixed)
+			repoW := min(max(14, repoNeed), min(34, max(14, avail/3)))
+			modelW := min(max(16, modelNeed), min(28, max(14, (avail-repoW)/2)))
+			extraW := max(10, avail-repoW-modelW)
 
-			body = append(body, fmt.Sprintf(" %s%-*s %-*s %-*s %4s %9s %9s %6s %7s  %s%s",
-				pal.bold, kindW, "AGENT", repoW, "REPO", modelW, "MODEL", "SUBS", "TOTAL", "EST_COST", "JOBS", "CORE_H", "PRS / SESSION", pal.reset))
+			if m.fleetEnabled {
+				body = append(body, fmt.Sprintf(" %s%-*s %-*s %-*s %-*s %4s %9s %9s %6s %7s  %s%s",
+					pal.bold, hostW, "HOST", kindW, "AGENT", repoW, "REPO", modelW, "MODEL", "SUBS", "TOTAL", "EST_COST", "JOBS", "CORE_H", "PRS / SESSION", pal.reset))
+			} else {
+				body = append(body, fmt.Sprintf(" %s%-*s %-*s %-*s %4s %9s %9s %6s %7s  %s%s",
+					pal.bold, kindW, "AGENT", repoW, "REPO", modelW, "MODEL", "SUBS", "TOTAL", "EST_COST", "JOBS", "CORE_H", "PRS / SESSION", pal.reset))
+			}
 			for i := start; i < end; i++ {
 				s := sessions[i]
 				extra := s.Session
@@ -4478,20 +5303,38 @@ func (m *tuiModel) renderSessionsBlocks(width, height int, pal tuiPalette) []tui
 						jobsStr += fmt.Sprintf("(%do)", s.CoordOOMs)
 					}
 				}
-				line := fmt.Sprintf(" %-*s %-*s %-*s %4d %9s %9s %6s %7s  %s",
-					kindW, truncateRunes(s.Kind, kindW), repoW, truncateRunes(s.Repo, repoW),
-					modelW, truncateRunes(s.Model, modelW),
-					s.SubagentCount, humanTokens(s.TotalUsage.Total()), humanCost(s.TotalUsage.Cost, false),
-					jobsStr, coreStr, truncateRunes(extra, extraW))
+				var line string
+				if m.fleetEnabled {
+					line = fmt.Sprintf(" %s%-*s%s %-*s %-*s %-*s %4d %9s %9s %6s %7s  %s",
+						pal.cyan, hostW, truncateRunes(sessHost(s), hostW), pal.reset,
+						kindW, truncateRunes(s.Kind, kindW), repoW, truncateRunes(s.Repo, repoW),
+						modelW, truncateRunes(s.Model, modelW),
+						s.SubagentCount, humanTokens(s.TotalUsage.Total()), humanCost(s.TotalUsage.Cost, false),
+						jobsStr, coreStr, truncateRunes(extra, extraW))
+				} else {
+					line = fmt.Sprintf(" %-*s %-*s %-*s %4d %9s %9s %6s %7s  %s",
+						kindW, truncateRunes(s.Kind, kindW), repoW, truncateRunes(s.Repo, repoW),
+						modelW, truncateRunes(s.Model, modelW),
+						s.SubagentCount, humanTokens(s.TotalUsage.Total()), humanCost(s.TotalUsage.Cost, false),
+						jobsStr, coreStr, truncateRunes(extra, extraW))
+				}
 				body = append(body, tuiSelectRow(line, i == m.cursor[tuiTabSessions], pal))
 			}
 		}
 	}
-	title := "Linked Sessions (" + m.sinceLabel() + ")"
+	fleetScope := ""
+	if m.fleetEnabled {
+		fleetScope = " · fleet"
+	}
+	title := "Linked Sessions (" + m.sinceLabel() + fleetScope + ")"
 	if width < 44 {
-		title = "Sessions (" + m.sinceLabel() + ")"
+		if m.fleetEnabled {
+			title = "Sessions (" + m.sinceLabel() + "·fleet)"
+		} else {
+			title = "Sessions (" + m.sinceLabel() + ")"
+		}
 	} else if !compact {
-		title = "Linked Sessions, Subagents, Jobs & PRs (" + m.sinceLabel() + ")"
+		title = "Linked Sessions, Subagents, Jobs & PRs (" + m.sinceLabel() + fleetScope + ")"
 	}
 	var blocks []tuiVBlock
 	blocks = append(blocks, tuiVBlock{
@@ -4514,15 +5357,24 @@ func (m *tuiModel) renderSessionsBlocks(width, height int, pal tuiPalette) []tui
 		if s.FirstTS > 0 {
 			span = fmt.Sprintf("%s -> %s", time.Unix(s.FirstTS, 0).Format("01-02 15:04"), time.Unix(s.LastTS, 0).Format("15:04"))
 		}
+		sHost := shortFleetHost(firstNonEmpty(s.Host, m.displayLocalHost()))
 		if compact {
-			dLines = append(dLines, fmt.Sprintf(" %s %s  br:%s", s.Kind, s.Model, firstNonEmpty(s.Branch, "-")))
+			hostTag := ""
+			if m.fleetEnabled || s.Host != "" {
+				hostTag = "@" + sHost + " "
+			}
+			dLines = append(dLines, fmt.Sprintf(" %s%s %s  br:%s", hostTag, s.Kind, s.Model, firstNonEmpty(s.Branch, "-")))
 			dLines = append(dLines, fmt.Sprintf(" Own:%s  Sub(%d):%s  Tot:%s",
 				humanTokens(s.OwnUsage.Total()), s.SubagentCount, humanTokens(s.SubagentUsage.Total()), humanTokens(s.TotalUsage.Total())))
 			dLines = append(dLines, fmt.Sprintf(" Cost:%s  Jobs:%d (%.1fh)  %s",
 				humanCost(s.TotalUsage.Cost, false), s.CoordJobCount, s.CoordCoreSec/3600, span))
 		} else {
-			dLines = append(dLines, fmt.Sprintf(" %sSession:%s %s  %sBranch:%s %s  %sSpan:%s %s",
-				pal.bold, pal.reset, s.Session, pal.bold, pal.reset, firstNonEmpty(s.Branch, "-"), pal.bold, pal.reset, firstNonEmpty(span, "-")))
+			hostPart := ""
+			if m.fleetEnabled || s.Host != "" {
+				hostPart = fmt.Sprintf("%sHost:%s %s  ", pal.bold, pal.reset, sHost)
+			}
+			dLines = append(dLines, fmt.Sprintf(" %s%sSession:%s %s  %sBranch:%s %s  %sSpan:%s %s",
+				hostPart, pal.bold, pal.reset, s.Session, pal.bold, pal.reset, firstNonEmpty(s.Branch, "-"), pal.bold, pal.reset, firstNonEmpty(span, "-")))
 			dLines = append(dLines, fmt.Sprintf(" %sOwn:%s %s (%s)   %sSubagents (%d):%s %s (%s)   %sTotal:%s %s (%s)",
 				pal.bold, pal.reset, humanTokens(s.OwnUsage.Total()), humanCost(s.OwnUsage.Cost, false),
 				pal.bold, s.SubagentCount, pal.reset, humanTokens(s.SubagentUsage.Total()), humanCost(s.SubagentUsage.Cost, false),
@@ -4722,45 +5574,90 @@ func (m *tuiModel) renderQuotasBlocks(width, height int, pal tuiPalette) []tuiVB
 			}
 		}
 
+		defHost := m.displayLocalHost()
 		if compact {
-			barW := min(10, max(5, innerW-28))
-			winW := max(8, innerW-barW-16)
-			body = append(body, fmt.Sprintf(" %s%-7s %-*s %-*s %5s%s", pal.bold, "PROV", winW, "WINDOW", barW, "REM", "PCT", pal.reset))
-			for i := start; i < end; i++ {
-				r := flat[i]
-				var line string
-				if !r.hasWin {
-					status := firstNonEmpty(r.acct.Plan, r.acct.Source)
-					if r.acct.Error != "" {
-						if stale {
-							status = r.acct.Error
-						} else {
-							status = pal.red + r.acct.Error + pal.reset
+			if m.fleetEnabled {
+				hostW := 6
+				barW := min(8, max(5, innerW-33))
+				winW := max(7, innerW-barW-22)
+				body = append(body, fmt.Sprintf(" %s%-*s %-6s %-*s %-*s %5s%s", pal.bold, hostW, "HOST", "PROV", winW, "WINDOW", barW, "REM", "PCT", pal.reset))
+				for i := start; i < end; i++ {
+					r := flat[i]
+					hLbl := quotaHostLabel(r.acct, defHost)
+					var line string
+					if !r.hasWin {
+						status := firstNonEmpty(r.acct.Plan, stripQuotaSourceHost(r.acct.Source))
+						if r.acct.Error != "" {
+							if stale {
+								status = r.acct.Error
+							} else {
+								status = pal.red + r.acct.Error + pal.reset
+							}
 						}
+						line = fmt.Sprintf(" %s%-*s%s %-6s %s", pal.cyan, hostW, truncateRunes(hLbl, hostW), pal.reset, truncateRunes(r.acct.Provider, 6), truncateRunes(status, max(8, innerW-hostW-10)))
+					} else if r.win.Unlimited {
+						bar := pal.green + strings.Repeat("█", barW) + pal.reset
+						if stale {
+							bar = tuiStaleMeter(1.0, barW, pal)
+						}
+						line = fmt.Sprintf(" %s%-*s%s %-6s %-*s %s unlim", pal.cyan, hostW, truncateRunes(hLbl, hostW), pal.reset,
+							truncateRunes(r.acct.Provider, 6), winW, tuiCompactWindow(r.winLbl, winW), bar)
+					} else {
+						meter := tuiMeter(r.win.Remaining/100.0, barW, pal, true)
+						if stale {
+							meter = tuiStaleMeter(r.win.Remaining/100.0, barW, pal)
+						}
+						line = fmt.Sprintf(" %s%-*s%s %-6s %-*s %s %4.0f%%", pal.cyan, hostW, truncateRunes(hLbl, hostW), pal.reset,
+							truncateRunes(r.acct.Provider, 6), winW, tuiCompactWindow(r.winLbl, winW), meter, r.win.Remaining)
 					}
-					line = fmt.Sprintf(" %-7s %s", truncateRunes(r.acct.Provider, 7), truncateRunes(status, max(8, innerW-10)))
-				} else if r.win.Unlimited {
-					bar := pal.green + strings.Repeat("█", barW) + pal.reset
 					if stale {
-						bar = tuiStaleMeter(1.0, barW, pal)
+						line = pal.dim + stripANSI(line) + pal.reset
 					}
-					line = fmt.Sprintf(" %-7s %-*s %s unlim", truncateRunes(r.acct.Provider, 7),
-						winW, tuiCompactWindow(r.winLbl, winW), bar)
-				} else {
-					meter := tuiMeter(r.win.Remaining/100.0, barW, pal, true)
+					body = append(body, tuiSelectRow(line, i == m.cursor[tuiTabQuotas], pal))
+				}
+			} else {
+				barW := min(10, max(5, innerW-28))
+				winW := max(8, innerW-barW-16)
+				body = append(body, fmt.Sprintf(" %s%-7s %-*s %-*s %5s%s", pal.bold, "PROV", winW, "WINDOW", barW, "REM", "PCT", pal.reset))
+				for i := start; i < end; i++ {
+					r := flat[i]
+					var line string
+					if !r.hasWin {
+						status := firstNonEmpty(r.acct.Plan, r.acct.Source)
+						if r.acct.Error != "" {
+							if stale {
+								status = r.acct.Error
+							} else {
+								status = pal.red + r.acct.Error + pal.reset
+							}
+						}
+						line = fmt.Sprintf(" %-7s %s", truncateRunes(r.acct.Provider, 7), truncateRunes(status, max(8, innerW-10)))
+					} else if r.win.Unlimited {
+						bar := pal.green + strings.Repeat("█", barW) + pal.reset
+						if stale {
+							bar = tuiStaleMeter(1.0, barW, pal)
+						}
+						line = fmt.Sprintf(" %-7s %-*s %s unlim", truncateRunes(r.acct.Provider, 7),
+							winW, tuiCompactWindow(r.winLbl, winW), bar)
+					} else {
+						meter := tuiMeter(r.win.Remaining/100.0, barW, pal, true)
+						if stale {
+							meter = tuiStaleMeter(r.win.Remaining/100.0, barW, pal)
+						}
+						line = fmt.Sprintf(" %-7s %-*s %s %4.0f%%", truncateRunes(r.acct.Provider, 7),
+							winW, tuiCompactWindow(r.winLbl, winW), meter, r.win.Remaining)
+					}
 					if stale {
-						meter = tuiStaleMeter(r.win.Remaining/100.0, barW, pal)
+						line = pal.dim + stripANSI(line) + pal.reset
 					}
-					line = fmt.Sprintf(" %-7s %-*s %s %4.0f%%", truncateRunes(r.acct.Provider, 7),
-						winW, tuiCompactWindow(r.winLbl, winW), meter, r.win.Remaining)
+					body = append(body, tuiSelectRow(line, i == m.cursor[tuiTabQuotas], pal))
 				}
-				if stale {
-					line = pal.dim + stripANSI(line) + pal.reset
-				}
-				body = append(body, tuiSelectRow(line, i == m.cursor[tuiTabQuotas], pal))
 			}
 		} else {
 			formatQuotaSrc := func(src string) string {
+				if m.fleetEnabled {
+					src = stripQuotaSourceHost(src)
+				}
 				if src == "" {
 					if stale {
 						return "cached·" + ageStr
@@ -4772,8 +5669,17 @@ func (m *tuiModel) renderQuotasBlocks(width, height int, pal tuiPalette) []tuiVB
 				}
 				return src
 			}
+			hostW := 0
+			if m.fleetEnabled {
+				hostW = 6
+			}
 			provW, acctW, planW, winNeed, srcW := 8, 7, 4, 18, 6
 			for _, r := range flat {
+				if m.fleetEnabled {
+					if l := utf8.RuneCountInString(quotaHostLabel(r.acct, defHost)); l > hostW {
+						hostW = l
+					}
+				}
 				if l := utf8.RuneCountInString(r.acct.Provider); l > provW {
 					provW = l
 				}
@@ -4792,12 +5698,21 @@ func (m *tuiModel) renderQuotasBlocks(width, height int, pal tuiPalette) []tuiVB
 					srcW = l
 				}
 			}
+			if m.fleetEnabled {
+				hostW = min(hostW, 14)
+			}
 			provW = min(provW, 12)
 			acctW = min(acctW, 16)
 			planW = min(planW, 14)
 			srcW = min(srcW, 20)
+			if m.fleetEnabled {
+				srcW = min(srcW, 14)
+			}
 
 			showPace := innerW >= 104
+			if m.fleetEnabled {
+				showPace = innerW >= 114
+			}
 			paceW := 0
 			resetW := 12
 			if showPace {
@@ -4805,26 +5720,33 @@ func (m *tuiModel) renderQuotasBlocks(width, height int, pal tuiPalette) []tuiVB
 				resetW = 10
 			}
 			fixed := 1 + provW + 1 + acctW + 1 + planW + 1 + 1 + 7 + 2 + resetW + 1 + srcW
+			if m.fleetEnabled {
+				fixed += hostW + 1
+			}
 			if showPace {
 				fixed += paceW + 1
 			}
-			avail := max(26, innerW-fixed)
+			avail := max(22, innerW-fixed)
 			barW := min(20, max(10, avail/3))
-			winW := min(max(24, winNeed), max(16, avail-barW))
+			winW := min(max(22, winNeed), max(12, avail-barW))
 			if barW = min(22, max(10, avail-winW)); barW < 10 {
 				barW = 10
-				winW = max(16, avail-barW)
+				winW = max(12, avail-barW)
+			}
+			hostHdr := ""
+			if m.fleetEnabled {
+				hostHdr = fmt.Sprintf("%-*s ", hostW, "HOST")
 			}
 			if showPace {
 				if spare := avail - winW - barW; spare > 0 {
 					paceW = min(30, paceW+spare)
 				}
-				body = append(body, fmt.Sprintf(" %s%-*s %-*s %-*s %-*s %-*s %7s  %-*s %-*s %s%s",
-					pal.bold, provW, "PROVIDER", acctW, "ACCOUNT", planW, "PLAN", winW, "WINDOW",
+				body = append(body, fmt.Sprintf(" %s%s%-*s %-*s %-*s %-*s %-*s %7s  %-*s %-*s %s%s",
+					pal.bold, hostHdr, provW, "PROVIDER", acctW, "ACCOUNT", planW, "PLAN", winW, "WINDOW",
 					barW, "REMAINING", "PCT", resetW, "RESETS", paceW, "PACE", "SOURCE", pal.reset))
 			} else {
-				body = append(body, fmt.Sprintf(" %s%-*s %-*s %-*s %-*s %-*s %7s  %-*s %s%s",
-					pal.bold, provW, "PROVIDER", acctW, "ACCOUNT", planW, "PLAN", winW, "WINDOW",
+				body = append(body, fmt.Sprintf(" %s%s%-*s %-*s %-*s %-*s %-*s %7s  %-*s %s%s",
+					pal.bold, hostHdr, provW, "PROVIDER", acctW, "ACCOUNT", planW, "PLAN", winW, "WINDOW",
 					barW, "REMAINING", "PCT", resetW, "RESETS", "SOURCE", pal.reset))
 			}
 			for i := start; i < end; i++ {
@@ -4833,6 +5755,11 @@ func (m *tuiModel) renderQuotasBlocks(width, height int, pal tuiPalette) []tuiVB
 				acctName := firstNonEmpty(r.acct.Name, r.acct.Account)
 				// Preserve dimmed real SOURCE (e.g. oauth·6m) instead of overwriting with "stale" (P2-1).
 				srcLbl := truncateRunes(formatQuotaSrc(r.acct.Source), srcW)
+				hostCol := ""
+				if m.fleetEnabled {
+					hLbl := quotaHostLabel(r.acct, defHost)
+					hostCol = fmt.Sprintf("%s%-*s%s ", pal.cyan, hostW, truncateRunes(hLbl, hostW), pal.reset)
+				}
 				var line string
 				if !r.hasWin {
 					status := srcLbl
@@ -4845,10 +5772,15 @@ func (m *tuiModel) renderQuotasBlocks(width, height int, pal tuiPalette) []tuiVB
 					} else if r.acct.Note != "" {
 						status = pal.dim + r.acct.Note + pal.reset
 					}
-					line = fmt.Sprintf(" %-*s %-*s %-*s %s",
+					statusBudget := max(16, innerW-provW-acctW-planW-5)
+					if m.fleetEnabled {
+						statusBudget = max(12, statusBudget-hostW-1)
+					}
+					line = fmt.Sprintf(" %s%-*s %-*s %-*s %s",
+						hostCol,
 						provW, truncateRunes(r.acct.Provider, provW), acctW, truncateRunes(acctName, acctW),
 						planW, truncateRunes(plan, planW),
-						truncateRunes(status, max(20, innerW-provW-acctW-planW-5)))
+						truncateRunes(status, statusBudget))
 				} else if showPace {
 					paceCol := tuiFit(tuiPaceBadge(r.win, paceW, pal), paceW)
 					if stale {
@@ -4860,7 +5792,8 @@ func (m *tuiModel) renderQuotasBlocks(width, height int, pal tuiPalette) []tuiVB
 						if stale {
 							bar = tuiStaleMeter(1.0, barW, pal)
 						}
-						line = fmt.Sprintf(" %-*s %-*s %-*s %-*s %s %7s  %-*s %s %s",
+						line = fmt.Sprintf(" %s%-*s %-*s %-*s %-*s %s %7s  %-*s %s %s",
+							hostCol,
 							provW, truncateRunes(r.acct.Provider, provW), acctW, truncateRunes(acctName, acctW),
 							planW, truncateRunes(plan, planW), winW, truncateRunes(r.winLbl, winW),
 							bar, "unlim",
@@ -4870,7 +5803,8 @@ func (m *tuiModel) renderQuotasBlocks(width, height int, pal tuiPalette) []tuiVB
 						if stale {
 							meter = tuiStaleMeter(r.win.Remaining/100.0, barW, pal)
 						}
-						line = fmt.Sprintf(" %-*s %-*s %-*s %-*s %s %6.1f%%  %-*s %s %s",
+						line = fmt.Sprintf(" %s%-*s %-*s %-*s %-*s %s %6.1f%%  %-*s %s %s",
+							hostCol,
 							provW, truncateRunes(r.acct.Provider, provW), acctW, truncateRunes(acctName, acctW),
 							planW, truncateRunes(plan, planW), winW, truncateRunes(r.winLbl, winW),
 							meter, r.win.Remaining,
@@ -4881,7 +5815,8 @@ func (m *tuiModel) renderQuotasBlocks(width, height int, pal tuiPalette) []tuiVB
 					if stale {
 						bar = tuiStaleMeter(1.0, barW, pal)
 					}
-					line = fmt.Sprintf(" %-*s %-*s %-*s %-*s %s %7s  %-*s %s",
+					line = fmt.Sprintf(" %s%-*s %-*s %-*s %-*s %s %7s  %-*s %s",
+						hostCol,
 						provW, truncateRunes(r.acct.Provider, provW), acctW, truncateRunes(acctName, acctW),
 						planW, truncateRunes(plan, planW), winW, truncateRunes(r.winLbl, winW),
 						bar, "unlim",
@@ -4891,7 +5826,8 @@ func (m *tuiModel) renderQuotasBlocks(width, height int, pal tuiPalette) []tuiVB
 					if stale {
 						meter = tuiStaleMeter(r.win.Remaining/100.0, barW, pal)
 					}
-					line = fmt.Sprintf(" %-*s %-*s %-*s %-*s %s %6.1f%%  %-*s %s",
+					line = fmt.Sprintf(" %s%-*s %-*s %-*s %-*s %s %6.1f%%  %-*s %s",
+						hostCol,
 						provW, truncateRunes(r.acct.Provider, provW), acctW, truncateRunes(acctName, acctW),
 						planW, truncateRunes(plan, planW), winW, truncateRunes(r.winLbl, winW),
 						meter, r.win.Remaining,
@@ -4905,12 +5841,16 @@ func (m *tuiModel) renderQuotasBlocks(width, height int, pal tuiPalette) []tuiVB
 		}
 	}
 
+	fleetTag := ""
+	if m.fleetEnabled {
+		fleetTag = " (fleet)"
+	}
 	var blocks []tuiVBlock
 	blocks = append(blocks, tuiVBlock{
 		kind:         "list",
 		title:        "AI Account Quotas",
 		tab:          tuiTabQuotas,
-		lines:        tuiBox("AI Account Quotas", rightNote, body, width, pal),
+		lines:        tuiBox("AI Account Quotas"+fleetTag, rightNote, body, width, pal),
 		hasList:      listCount > 0,
 		listRowOff:   2 + bannerLines, // top border(1) + optional stale banner + table header(1)
 		listStartIdx: listStartIdx,
@@ -4927,8 +5867,13 @@ func (m *tuiModel) renderQuotasBlocks(width, height int, pal tuiPalette) []tuiVB
 		q := r.acct
 		var dLines []string
 		acctLbl := firstNonEmpty(firstNonEmpty(q.Name, q.Account), "default")
+		qHost := quotaHostLabel(q, m.displayLocalHost())
 		if compact {
-			dLines = append(dLines, fmt.Sprintf(" %s (%s)  plan:%s  %s", acctLbl, q.Provider, firstNonEmpty(q.Plan, "-"), firstNonEmpty(q.Status, "-")))
+			hostTag := ""
+			if m.fleetEnabled || q.Host != "" {
+				hostTag = " @" + qHost
+			}
+			dLines = append(dLines, fmt.Sprintf(" %s (%s)%s  plan:%s  %s", acctLbl, q.Provider, hostTag, firstNonEmpty(q.Plan, "-"), firstNonEmpty(q.Status, "-")))
 			if r.hasWin {
 				dLines = append(dLines, " "+r.winLbl)
 				resetStr := tuiCountdown(r.win.ResetsAt, m.snap.now)
@@ -4961,11 +5906,15 @@ func (m *tuiModel) renderQuotasBlocks(width, height int, pal tuiPalette) []tuiVB
 				dLines = append(dLines, fmt.Sprintf(" %sSource:%s %s  %s", pal.dim, pal.reset, firstNonEmpty(q.Source, "-"), tuiFormatUnix(q.FetchedAt)))
 			}
 		} else {
-			dLines = append(dLines, fmt.Sprintf(" %sAccount:%s %s (%s)  %sPlan:%s %s  %sStatus:%s %s  %sSource:%s %s (%s)",
-				pal.bold, pal.reset, acctLbl, q.Provider,
+			hostPart := ""
+			if m.fleetEnabled || q.Host != "" {
+				hostPart = fmt.Sprintf("  %sHost:%s %s", pal.bold, pal.reset, qHost)
+			}
+			dLines = append(dLines, fmt.Sprintf(" %sAccount:%s %s (%s)%s  %sPlan:%s %s  %sStatus:%s %s  %sSource:%s %s (%s)",
+				pal.bold, pal.reset, acctLbl, q.Provider, hostPart,
 				pal.bold, pal.reset, firstNonEmpty(q.Plan, "-"),
 				pal.bold, pal.reset, firstNonEmpty(q.Status, "-"),
-				pal.bold, pal.reset, firstNonEmpty(q.Source, "-"), tuiFormatUnix(q.FetchedAt)))
+				pal.bold, pal.reset, firstNonEmpty(stripQuotaSourceHost(q.Source), "-"), tuiFormatUnix(q.FetchedAt)))
 			if r.hasWin {
 				resetStr := "-"
 				if r.win.ResetsAt > 0 {
@@ -5081,12 +6030,20 @@ func (m *tuiModel) renderQuotasBlocks(width, height int, pal tuiPalette) []tuiVB
 	// Non-replacing stacked box (P0-1): ALWAYS render Org & Extra Credits when available,
 	// even when Quota Details is open, and never slice off trailing org accounts!
 	if showCredits {
-		cLines := BuildOrgCreditsTUILinesSelected(*m.snap.orgCredits, innerW, pal, m.snap.now, selOrgIdx)
-		cTitle := "Org & Extra Credits"
+		cLines := BuildOrgCreditsTUILinesWithHost(*m.snap.orgCredits, innerW, pal, m.snap.now, selOrgIdx, m.fleetEnabled, m.displayLocalHost())
+		cTitle := "Org & Extra Credits" + fleetTag
 		cRight := ""
 		if m.snap.orgCredits.TotalUsedUSD > 0 || m.snap.orgCredits.TotalRemUSD > 0 {
 			if width < 52 {
-				cTitle = "Org Credits"
+				if m.fleetEnabled {
+					if width < 44 {
+						cTitle = "Org Credits·F"
+					} else {
+						cTitle = "Org Credits (flt)"
+					}
+				} else {
+					cTitle = "Org Credits"
+				}
 				if m.snap.orgCredits.TotalRemUSD > 0 {
 					cRight = fmt.Sprintf("%s/%s", humanCostCompact(m.snap.orgCredits.TotalUsedUSD), humanCostCompact(m.snap.orgCredits.TotalRemUSD))
 				} else {
@@ -5155,9 +6112,14 @@ func (m *tuiModel) buildOrgCreditDetailLines(oc OrgCreditAccount, innerW, boxInn
 	}
 
 	var dLines []string
+	ocHost := shortFleetHost(firstNonEmpty(oc.Host, m.displayLocalHost()))
 	if compact {
-		dLines = append(dLines, fmt.Sprintf(" %s (%s)  %s%s%s  %s",
-			acctLbl, oc.Provider, stColor, firstNonEmpty(oc.Status, "-"), pal.reset, srcStr))
+		hostTag := ""
+		if m.fleetEnabled || oc.Host != "" {
+			hostTag = " @" + ocHost
+		}
+		dLines = append(dLines, fmt.Sprintf(" %s (%s)%s  %s%s%s  %s",
+			acctLbl, oc.Provider, hostTag, stColor, firstNonEmpty(oc.Status, "-"), pal.reset, srcStr))
 		var metaParts []string
 		if oc.Org != "" && oc.Org != "-" {
 			metaParts = append(metaParts, "Org: "+oc.Org)
@@ -5172,8 +6134,12 @@ func (m *tuiModel) buildOrgCreditDetailLines(oc OrgCreditAccount, innerW, boxInn
 			dLines = append(dLines, " "+strings.Join(metaParts, "  "))
 		}
 	} else {
-		dLines = append(dLines, fmt.Sprintf(" %sAccount:%s %s (%s)  %sStatus:%s %s%s%s  %sSource:%s %s",
-			pal.bold, pal.reset, acctLbl, oc.Provider,
+		hostPart := ""
+		if m.fleetEnabled || oc.Host != "" {
+			hostPart = fmt.Sprintf("  %sHost:%s %s", pal.bold, pal.reset, ocHost)
+		}
+		dLines = append(dLines, fmt.Sprintf(" %sAccount:%s %s (%s)%s  %sStatus:%s %s%s%s  %sSource:%s %s",
+			pal.bold, pal.reset, acctLbl, oc.Provider, hostPart,
 			pal.bold, pal.reset, stColor, firstNonEmpty(oc.Status, "-"), pal.reset,
 			pal.bold, pal.reset, srcStr))
 		var metaParts []string
@@ -5349,36 +6315,47 @@ func (m *tuiModel) renderLeasesBlocks(width, height int, pal tuiPalette) []tuiVB
 	boxInner := width - 2
 	innerW := width - 4
 	compact := width < 80
+	medium := width >= 80 && width < 104
+	fleetTag := ""
+	if m.fleetEnabled {
+		fleetTag = " (fleet)"
+	}
 
 	var blocks []tuiVBlock
-	hostBox := tuiBox("Host Capacity", m.hostRightNote(compact), m.buildHostSummaryLines(innerW, pal), width, pal)
+	capTitle := "Host Capacity"
+	if m.fleetEnabled {
+		capTitle = "Fleet Capacity"
+	}
+	hostBox := tuiBox(capTitle, m.hostRightNote(compact), m.buildHostSummaryLines(innerW, pal), width, pal)
 	blocks = append(blocks, tuiVBlock{
 		kind:  "host",
-		title: "Host Capacity",
+		title: capTitle,
 		tab:   tuiTabLeases,
 		lines: hostBox,
 	})
 
-	leases := tuiMapSlice(m.snap.status, "leases")
-	waiting := tuiMapSlice(m.snap.status, "queue")
-	locks := tuiLocks(m.snap.status)
-	recent := m.snap.recentJobs
+	leases := m.activeLeases()
+	waiting := m.activeQueue()
+	locks := m.activeLocks()
+	recent := m.activeRecentJobs()
+	defHost := m.displayLocalHost()
 
 	type lRow struct {
 		state string
+		host  string
 		m     map[string]any
 		job   *TuiJobSummary
 	}
 	var all []lRow
 	for _, l := range leases {
-		all = append(all, lRow{state: "HELD", m: l})
+		all = append(all, lRow{state: "HELD", host: shortFleetHost(firstNonEmpty(str(l["host"]), defHost)), m: l})
 	}
 	for _, w := range waiting {
-		all = append(all, lRow{state: "WAIT", m: w})
+		all = append(all, lRow{state: "WAIT", host: shortFleetHost(firstNonEmpty(str(w["host"]), defHost)), m: w})
 	}
 	for i := range recent {
 		j := recent[i]
-		all = append(all, lRow{state: j.State, job: &j})
+		all = append(all, lRow{state: j.State, host: shortFleetHost(firstNonEmpty(j.Host, defHost)), job: &j})
 	}
 
 	showDetail := m.detailOpen[tuiTabLeases] && len(all) > 0
@@ -5422,8 +6399,17 @@ func (m *tuiModel) renderLeasesBlocks(width, height int, pal tuiPalette) []tuiVB
 			}
 		}
 		if compact {
+			hostW := 0
+			if m.fleetEnabled {
+				hostW = 6
+			}
 			lblW := max(8, boxInner-23)
-			rows = append(rows, fmt.Sprintf(" %s%-4s %-6s %4s %5s %s%s", pal.bold, "ST", "ID", "CPU", "MEM", "LABEL", pal.reset))
+			if m.fleetEnabled {
+				lblW = max(6, boxInner-23-hostW-1)
+				rows = append(rows, fmt.Sprintf(" %s%-*s %-4s %-6s %4s %5s %s%s", pal.bold, hostW, "HOST", "ST", "ID", "CPU", "MEM", "LABEL", pal.reset))
+			} else {
+				rows = append(rows, fmt.Sprintf(" %s%-4s %-6s %4s %5s %s%s", pal.bold, "ST", "ID", "CPU", "MEM", "LABEL", pal.reset))
+			}
 			for i := start; i < end; i++ {
 				item := all[i]
 				var id, label, memStr string
@@ -5456,14 +6442,60 @@ func (m *tuiModel) renderLeasesBlocks(width, height int, pal tuiPalette) []tuiVB
 						stClr = pal.yellow
 					}
 				}
-				line := fmt.Sprintf(" %s%-4s%s %-6s %3.0fc %5s %s",
-					stClr, truncateRunes(item.state, 4), pal.reset, truncateRunes(id, 6),
-					cores, memStr, truncateRunes(label, lblW))
+				var line string
+				if m.fleetEnabled {
+					line = fmt.Sprintf(" %s%-*s%s %s%-4s%s %-6s %3.0fc %5s %s",
+						pal.cyan, hostW, truncateRunes(item.host, hostW), pal.reset,
+						stClr, truncateRunes(item.state, 4), pal.reset, truncateRunes(id, 6),
+						cores, memStr, truncateRunes(label, lblW))
+				} else {
+					line = fmt.Sprintf(" %s%-4s%s %-6s %3.0fc %5s %s",
+						stClr, truncateRunes(item.state, 4), pal.reset, truncateRunes(id, 6),
+						cores, memStr, truncateRunes(label, lblW))
+				}
 				rows = append(rows, tuiSelectRow(line, i == m.cursor[tuiTabLeases], pal))
 			}
 		} else {
-			rows = append(rows, fmt.Sprintf(" %s%-5s %-8s %-14s %6s %7s %7s %7s %-16s %s%s",
-				pal.bold, "STATE", "ID", "AGENT", "CORES", "MEM_PK", "WALL", "ENERGY", "REPO / PROJECT", "LABEL", pal.reset))
+			hostW := 0
+			if m.fleetEnabled {
+				hostW = 8
+				for i := start; i < end; i++ {
+					if l := utf8.RuneCountInString(all[i].host); l > hostW {
+						hostW = l
+					}
+				}
+				if medium {
+					hostW = min(hostW, 10)
+				} else {
+					hostW = min(hostW, 14)
+				}
+			}
+			showEnergy := !medium || !m.fleetEnabled
+			agentW := 14
+			projW := 16
+			if m.fleetEnabled && medium {
+				agentW = 10
+				projW = 12
+			}
+			hostHdr := ""
+			if m.fleetEnabled {
+				hostHdr = fmt.Sprintf("%-*s ", hostW, "HOST")
+			}
+			if showEnergy {
+				rows = append(rows, fmt.Sprintf(" %s%s%-5s %-8s %-*s %6s %7s %7s %7s %-*s %s%s",
+					pal.bold, hostHdr, "STATE", "ID", agentW, "AGENT", "CORES", "MEM_PK", "WALL", "ENERGY", projW, "REPO / PROJECT", "LABEL", pal.reset))
+			} else {
+				rows = append(rows, fmt.Sprintf(" %s%s%-5s %-8s %-*s %6s %7s %7s %-*s %s%s",
+					pal.bold, hostHdr, "STATE", "ID", agentW, "AGENT", "CORES", "MEM_PK", "WALL", projW, "REPO", "LABEL", pal.reset))
+			}
+			fixedCols := 1 + 5 + 1 + 8 + 1 + agentW + 1 + 6 + 1 + 7 + 1 + 7 + 1 + projW + 1
+			if showEnergy {
+				fixedCols += 8
+			}
+			if m.fleetEnabled {
+				fixedCols += hostW + 1
+			}
+			lblW := max(8, innerW-fixedCols)
 			for i := start; i < end; i++ {
 				item := all[i]
 				var id, agent, proj, label, memStr, wallStr, energyStr string
@@ -5514,20 +6546,35 @@ func (m *tuiModel) renderLeasesBlocks(width, height int, pal tuiPalette) []tuiVB
 					}
 					energyStr = "-"
 				}
-				line := fmt.Sprintf(" %s%-5s%s %-8s %-14s %5.1fc %7s %7s %7s %-16s %s",
-					stClr, truncateRunes(item.state, 5), pal.reset, truncateRunes(id, 8),
-					truncateRunes(agent, 14), cores, memStr, wallStr, energyStr,
-					truncateRunes(firstNonEmpty(proj, "-"), 16),
-					truncateRunes(label, max(10, innerW-84)))
+				hostCol := ""
+				if m.fleetEnabled {
+					hostCol = fmt.Sprintf("%s%-*s%s ", pal.cyan, hostW, truncateRunes(item.host, hostW), pal.reset)
+				}
+				var line string
+				if showEnergy {
+					line = fmt.Sprintf(" %s%s%-5s%s %-8s %-*s %5.1fc %7s %7s %7s %-*s %s",
+						hostCol,
+						stClr, truncateRunes(item.state, 5), pal.reset, truncateRunes(id, 8),
+						agentW, truncateRunes(agent, agentW), cores, memStr, wallStr, energyStr,
+						projW, truncateRunes(firstNonEmpty(proj, "-"), projW),
+						truncateRunes(label, lblW))
+				} else {
+					line = fmt.Sprintf(" %s%s%-5s%s %-8s %-*s %5.1fc %7s %7s %-*s %s",
+						hostCol,
+						stClr, truncateRunes(item.state, 5), pal.reset, truncateRunes(id, 8),
+						agentW, truncateRunes(agent, agentW), cores, memStr, wallStr,
+						projW, truncateRunes(firstNonEmpty(proj, "-"), projW),
+						truncateRunes(label, lblW))
+				}
 				rows = append(rows, tuiSelectRow(line, i == m.cursor[tuiTabLeases], pal))
 			}
 		}
 	}
-	jobsTitle := "Active Leases & Recent Jobs"
+	jobsTitle := "Active Leases & Recent Jobs" + fleetTag
 	if width < 44 {
-		jobsTitle = "Jobs"
+		jobsTitle = "Jobs" + fleetTag
 	} else if compact {
-		jobsTitle = "Jobs & Leases"
+		jobsTitle = "Jobs & Leases" + fleetTag
 	}
 	blocks = append(blocks, tuiVBlock{
 		kind:         "list",
@@ -5545,10 +6592,15 @@ func (m *tuiModel) renderLeasesBlocks(width, height int, pal tuiPalette) []tuiVB
 		item := all[min(m.cursor[tuiTabLeases], len(all)-1)]
 		var dLines []string
 		dTitle := "Lease Details"
+		hostPart := ""
+		if m.fleetEnabled || item.host != "" {
+			hostPart = fmt.Sprintf("%sHost:%s %s  ", pal.bold, pal.reset, item.host)
+		}
 		if item.m != nil {
 			l := item.m
 			dLines = []string{
-				fmt.Sprintf(" %sID:%s %s (%s)  %sAgent:%s %s  %sProject:%s %s  %sPID:%s %.0f",
+				fmt.Sprintf(" %s%sID:%s %s (%s)  %sAgent:%s %s  %sProject:%s %s  %sPID:%s %.0f",
+					hostPart,
 					pal.bold, pal.reset, str(l["id"]), item.state,
 					pal.bold, pal.reset, str(l["agent"]),
 					pal.bold, pal.reset, firstNonEmpty(str(l["project"]), "-"),
@@ -5564,7 +6616,8 @@ func (m *tuiModel) renderLeasesBlocks(width, height int, pal tuiPalette) []tuiVB
 			j := item.job
 			dTitle = "Job Details"
 			dLines = []string{
-				fmt.Sprintf(" %sID:%s %s (%s)  %sAgent:%s %s  %sRepo:%s %s",
+				fmt.Sprintf(" %s%sID:%s %s (%s)  %sAgent:%s %s  %sRepo:%s %s",
+					hostPart,
 					pal.bold, pal.reset, j.ID, j.State,
 					pal.bold, pal.reset, firstNonEmpty(j.Agent, "-"),
 					pal.bold, pal.reset, firstNonEmpty(j.Repo, "-")),
@@ -5591,10 +6644,36 @@ func (m *tuiModel) renderLeasesBlocks(width, height int, pal tuiPalette) []tuiVB
 	// Non-replacing stacked box (P0-1): ALWAYS stack Named Locks when held!
 	if showLocks {
 		var lkLines []string
+		lkHostW := 0
+		if m.fleetEnabled {
+			lkHostW = 8
+			for _, lk := range locks {
+				if l := utf8.RuneCountInString(shortFleetHost(firstNonEmpty(str(lk["host"]), defHost))); l > lkHostW {
+					lkHostW = l
+				}
+			}
+			lkHostW = min(lkHostW, 14)
+			if !compact {
+				lkLines = append(lkLines, fmt.Sprintf(" %s%-*s %-14s %-19s %s%s",
+					pal.bold, lkHostW, "HOST", "LOCK", "HOLDER", "REASON", pal.reset))
+			}
+		}
 		for _, lk := range locks {
+			hLbl := shortFleetHost(firstNonEmpty(str(lk["host"]), defHost))
 			if compact {
-				lkLines = append(lkLines, fmt.Sprintf(" %s%s%s holder=%s %s",
-					pal.yellow, str(lk["name"]), pal.reset, str(lk["agent"]), str(lk["reason"])))
+				if m.fleetEnabled {
+					lkLines = append(lkLines, fmt.Sprintf(" %s%-6s%s %s%s%s holder=%s %s",
+						pal.cyan, truncateRunes(hLbl, 6), pal.reset,
+						pal.yellow, str(lk["name"]), pal.reset, str(lk["agent"]), str(lk["reason"])))
+				} else {
+					lkLines = append(lkLines, fmt.Sprintf(" %s%s%s holder=%s %s",
+						pal.yellow, str(lk["name"]), pal.reset, str(lk["agent"]), str(lk["reason"])))
+				}
+			} else if m.fleetEnabled {
+				lkLines = append(lkLines, fmt.Sprintf(" %s%-*s%s %-14s holder=%-12s %s",
+					pal.cyan, lkHostW, truncateRunes(hLbl, lkHostW), pal.reset,
+					truncateRunes(str(lk["name"]), 14), truncateRunes(str(lk["agent"]), 12),
+					truncateRunes(str(lk["reason"]), max(8, innerW-lkHostW-37))))
 			} else {
 				lkLines = append(lkLines, fmt.Sprintf(" %-14s holder=%-12s %s",
 					truncateRunes(str(lk["name"]), 14), truncateRunes(str(lk["agent"]), 12),
@@ -5606,7 +6685,7 @@ func (m *tuiModel) renderLeasesBlocks(width, height int, pal tuiPalette) []tuiVB
 			kind:  "locks",
 			title: "Named Locks",
 			tab:   tuiTabLeases,
-			lines: tuiBox("Named Locks", fmt.Sprintf("%d held", len(locks)), lkLines, width, pal),
+			lines: tuiBox("Named Locks"+fleetTag, fmt.Sprintf("%d held", len(locks)), lkLines, width, pal),
 		})
 	}
 	return blocks
@@ -5850,12 +6929,15 @@ func cmdTUI(a *Args) error {
 		m.snap.status, m.snap.statusErr = tuiFetchStatus()
 		m.snap.loadedStatus = true
 		m.snap.quotas, m.snap.quotaAt = tuiFetchCachedQuotas(cfg, now)
+		m.localQuotas = append([]AccountQuota(nil), m.snap.quotas...)
 		m.snap.providerStatus = LoadProviderStatusCache("")
 		m.snap.orgCredits = CachedOrgCreditsSummary("")
+		m.localOrgCredits = m.snap.orgCredits
 		m.snap.loadedQuotas = true
 		if a.Refresh {
 			if len(m.snap.quotas) == 0 {
 				m.snap.quotas, m.snap.quotaAt = tuiFetchLiveQuotas(cfg, tr, true, now)
+				m.localQuotas = append([]AccountQuota(nil), m.snap.quotas...)
 			}
 			if len(m.snap.providerStatus.Statuses) == 0 {
 				m.snap.providerStatus = CollectProviderStatus("", nil, true, now)
@@ -5866,6 +6948,7 @@ func cmdTUI(a *Args) error {
 					Refresh:    true,
 				}, now)
 				m.snap.orgCredits = &cr
+				m.localOrgCredits = m.snap.orgCredits
 			}
 		}
 		// Load initial usage before replaying keys so Enter drill-downs see rows.
@@ -5873,15 +6956,54 @@ func cmdTUI(a *Args) error {
 		localRL := tr.Rollup(LocalHostLabel(), now)
 		m.localRollup = &localRL
 		m.localLive = tr.LiveSessions(now, "")
+		m.localLinked = linked
 		m.snap.usage, m.snap.linked, m.snap.bedsideDS, m.snap.bedsideRows, m.snap.bedsideErr = rep, linked, bds, brows, berr
 		m.snap.linkedSince = m.sinceLabel()
 		m.snap.linkedAgent = m.filterAgent()
+		m.snap.jobsSince = m.sinceLabel()
 		m.snap.usageBy = m.usageBy()
 		m.snap.usageAgent = m.filterAgent()
 		m.snap.usageSince = m.sinceLabel()
 		m.snap.usageFleet = m.fleetEnabled
 		m.snap.allAnalytics, m.snap.provAnalytics = tuiBuildAllAndProviderAnalytics(tr, m.filterAgent(), m.snap.quotas, now)
 		m.snap.recentJobs = LoadRecentJobsForTUI(m.sinceSecs(), 50, m.bedsideDir, now)
+		m.localRecentJobs = m.snap.recentJobs
+		if m.fleetEnabled && m.hasRemoteFleet() && m.fleetCache != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), DefaultFleetTimeout)
+			fs := m.fleetCache.Get(ctx, cfg, FleetOptions{
+				ExplicitHosts: m.hostsSpec,
+				SinceSec:      m.sinceSecs(),
+				By:            m.usageBy(),
+				AgentFilter:   m.filterAgent(),
+				LocalTracker:  tr,
+				Now:           now,
+			})
+			cancel()
+			m.snap.fleet = &fs
+			m.peerRollups = m.fleetCache.Rollups()
+			m.snap.usage, m.snap.allAnalytics = tuiApplyFleetSnapshot(m.snap.usage, m.snap.allAnalytics, fs, now)
+			incLocal := m.fleetIncludesLocal()
+			if len(fs.Linked.Sessions) > 0 || len(fs.Linked.PRs) > 0 || !incLocal {
+				m.snap.linked = fs.Linked
+			}
+			if len(fs.RecentJobs) > 0 || !incLocal {
+				m.snap.recentJobs = fs.RecentJobs
+			}
+			if len(fs.Quotas) > 0 {
+				var localQ []AccountQuota
+				if incLocal {
+					localQ = m.localQuotas
+				}
+				m.snap.quotas, _ = tuiMergeFleetAndLocalQuotas(fs.Quotas, localQ, m.snap.host, true)
+			} else if !incLocal {
+				m.snap.quotas = nil
+			}
+			if fs.OrgCredits != nil && len(fs.OrgCredits.Accounts) > 0 {
+				m.snap.orgCredits = tuiMergeFleetAndLocalOrgCredits(fs.OrgCredits, m.localOrgCredits, m.snap.host, incLocal)
+			} else if !incLocal {
+				m.snap.orgCredits = nil
+			}
+		}
 		m.snap.loadedUsage = true
 		m.layout.lastWidth = w
 		m.layout.lastHeight = h
@@ -6009,8 +7131,10 @@ func cmdTUI(a *Args) error {
 	// 2:Usage render immediately on frame 0 when cached rollups exist, while
 	// still showing honest loading placeholders if no cache exists yet.
 	m.snap.quotas, m.snap.quotaAt = tuiFetchCachedQuotas(cfg, now)
+	m.localQuotas = append([]AccountQuota(nil), m.snap.quotas...)
 	m.snap.providerStatus = LoadProviderStatusCache("")
 	m.snap.orgCredits = CachedOrgCreditsSummary("")
+	m.localOrgCredits = m.snap.orgCredits
 	if len(m.snap.quotas) > 0 {
 		m.snap.loadedQuotas = true
 	}
@@ -6037,7 +7161,8 @@ func cmdTUI(a *Args) error {
 		if showLoading {
 			m.usagePending = true
 		}
-		since, sinceLbl, by, fa, wantBed, useFleet, hostsSpec := m.sinceSecs(), m.sinceLabel(), m.usageBy(), m.filterAgent(), m.showBedside, m.fleetEnabled, m.hostsSpec
+		since, sinceLbl, by, fa, wantBed, useFleet, hostsSpec, hostFilter := m.sinceSecs(), m.sinceLabel(), m.usageBy(), m.filterAgent(), m.showBedside, m.fleetEnabled, m.hostsSpec, m.hostFilter
+		wantWindowSync := m.tab == tuiTabSessions || m.tab == tuiTabLeases || by == "pr"
 		curQuotas := append([]AccountQuota(nil), m.snap.quotas...)
 		needScan := forceScan || lastScanAt == 0 || (time.Now().Unix()-lastScanAt) >= 15
 		go func() {
@@ -6056,11 +7181,12 @@ func cmdTUI(a *Args) error {
 			var peerRLs map[string]UsageRollup
 			if useFleet && m.fleetCache != nil {
 				fs := m.fleetCache.Get(ctx, cfg, FleetOptions{
-					ExplicitHosts: hostsSpec,
-					SinceSec:      since,
-					By:            by,
-					AgentFilter:   fa,
-					LocalTracker:  tr,
+					ExplicitHosts:     hostsSpec,
+					SinceSec:          since,
+					By:                by,
+					AgentFilter:       fa,
+					LocalTracker:      tr,
+					RequireWindowSync: wantWindowSync,
 				})
 				if ctx.Err() != nil {
 					tuiSendOrCancel(tuiCtx, usageCh, tuiUsageMsg{seq: seq, canceled: true})
@@ -6068,10 +7194,31 @@ func cmdTUI(a *Args) error {
 				}
 				fSnap = &fs
 				peerRLs = m.fleetCache.Rollups()
-				rep, allAnal = tuiApplyFleetSnapshot(rep, allAnal, fs, t)
+				if hostFilter != "" {
+					// Project single-host drill-down from the fleet snapshot.
+					var matchedRollups []UsageRollup
+					for h, r := range fs.Rollups {
+						if fleetHostsMatch(h, hostFilter) {
+							matchedRollups = append(matchedRollups, r)
+						}
+					}
+					if len(matchedRollups) > 0 && since >= 86400 {
+						rep = QueryRollup(matchedRollups, since, by, fa, t)
+						allAnal = BuildDailySeriesFromRollups(matchedRollups, fa, defaultAnalyticsDays, t)
+					} else {
+						for h, perRep := range fs.PerHostUsage {
+							if fleetHostsMatch(h, hostFilter) {
+								rep = perRep
+								break
+							}
+						}
+					}
+				} else {
+					rep, allAnal = tuiApplyFleetSnapshot(rep, allAnal, fs, t)
+				}
 			}
 			tuiSendOrCancel(tuiCtx, usageCh, tuiUsageMsg{
-				seq: seq, rep: rep, by: by, agent: fa, sinceLbl: sinceLbl, fleet: useFleet,
+				seq: seq, rep: rep, by: by, agent: fa, hostFilter: hostFilter, sinceLbl: sinceLbl, fleet: useFleet,
 				linked: linked, bds: bds, brows: brows, berr: berr,
 				allAnal: allAnal, provAnal: provAnal, fleetSnap: fSnap, recentJobs: recJobs,
 				localRollup: &localRL, localLive: localLive, peerRollups: peerRLs,
@@ -6233,11 +7380,11 @@ func cmdTUI(a *Args) error {
 				} else if needBg && !m.refreshingUsage {
 					startUsageRefresh(false, false)
 				}
-			} else if m.tab == tuiTabSessions && m.snap.loadedUsage &&
-				(m.snap.linkedSince != m.sinceLabel() || m.snap.linkedAgent != m.filterAgent()) &&
-				!m.refreshingUsage {
+			} else if ((m.tab == tuiTabSessions && (m.snap.linkedSince != m.sinceLabel() || m.snap.linkedAgent != m.filterAgent())) ||
+				(m.tab == tuiTabLeases && m.snap.jobsSince != m.sinceLabel())) &&
+				m.snap.loadedUsage && !m.refreshingUsage {
 				// Window or agent filter changed via instant rollup while on another
-				// tab; refresh linked sessions immediately upon entering 4:Sessions.
+				// tab; refresh linked sessions/jobs immediately upon entering 4:Sessions or 5:Jobs.
 				startUsageRefresh(false, false)
 			}
 			if refresh {
@@ -6250,19 +7397,39 @@ func cmdTUI(a *Args) error {
 				nowRef := time.Now().Unix()
 				orgCreditsTTL = orgCreditsCacheTTL()
 				cachedQ, cachedAt := tuiFetchCachedQuotas(cfg, nowRef)
-				if m.fleetEnabled && m.snap.fleet != nil && len(m.snap.fleet.Quotas) > 0 {
-					merged, newest := tuiMergeFleetAndLocalQuotas(m.snap.fleet.Quotas, cachedQ, m.snap.host, false)
-					m.snap.quotas = merged
-					if newest > 0 {
-						m.snap.quotaAt = newest
+				if m.fleetEnabled && m.snap.fleet != nil {
+					if !m.fleetIncludesLocal() {
+						m.snap.quotas = append([]AccountQuota(nil), m.snap.fleet.Quotas...)
+					} else if len(m.snap.fleet.Quotas) > 0 {
+						merged, newest := tuiMergeFleetAndLocalQuotas(m.snap.fleet.Quotas, cachedQ, m.snap.host, false)
+						m.snap.quotas = merged
+						if newest > 0 {
+							m.snap.quotaAt = newest
+						} else {
+							m.snap.quotaAt = cachedAt
+						}
 					} else {
-						m.snap.quotaAt = cachedAt
+						m.snap.quotas, m.snap.quotaAt = cachedQ, cachedAt
 					}
 				} else {
 					m.snap.quotas, m.snap.quotaAt = cachedQ, cachedAt
 				}
+				m.localQuotas = append([]AccountQuota(nil), cachedQ...)
 				m.snap.providerStatus = LoadProviderStatusCache("")
-				m.snap.orgCredits = CachedOrgCreditsSummary("")
+				cachedCredits := CachedOrgCreditsSummary("")
+				m.localOrgCredits = cachedCredits
+				if m.fleetEnabled && m.snap.fleet != nil {
+					incLocal := m.fleetIncludesLocal()
+					if m.snap.fleet.OrgCredits != nil && len(m.snap.fleet.OrgCredits.Accounts) > 0 {
+						m.snap.orgCredits = tuiMergeFleetAndLocalOrgCredits(m.snap.fleet.OrgCredits, cachedCredits, m.snap.host, incLocal)
+					} else if !incLocal {
+						m.snap.orgCredits = nil
+					} else {
+						m.snap.orgCredits = cachedCredits
+					}
+				} else {
+					m.snap.orgCredits = cachedCredits
+				}
 				m.snap.now = nowRef
 				m.bumpSnapGen()
 				if m.shouldRefreshQuota(nowRef) {
@@ -6325,7 +7492,19 @@ func cmdTUI(a *Args) error {
 		case msg := <-orgCreditsCh:
 			m.refreshingOrgCredits = false
 			if msg.credits != nil {
-				m.snap.orgCredits = msg.credits
+				m.localOrgCredits = msg.credits
+				if m.fleetEnabled && m.snap.fleet != nil {
+					incLocal := m.fleetIncludesLocal()
+					if m.snap.fleet.OrgCredits != nil && len(m.snap.fleet.OrgCredits.Accounts) > 0 {
+						m.snap.orgCredits = tuiMergeFleetAndLocalOrgCredits(m.snap.fleet.OrgCredits, msg.credits, m.snap.host, incLocal)
+					} else if !incLocal {
+						m.snap.orgCredits = nil
+					} else {
+						m.snap.orgCredits = msg.credits
+					}
+				} else {
+					m.snap.orgCredits = msg.credits
+				}
 			}
 			m.bumpSnapGen()
 			draw()

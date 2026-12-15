@@ -95,6 +95,7 @@ type UsageRow struct {
 	Turns      int64    `json:"turns"`
 	Cost       *float64 `json:"cost,omitempty"`
 	Unpriced   bool     `json:"unpriced,omitempty"`
+	Hosts      []string `json:"hosts,omitempty"`
 }
 
 // LiveAgentSession describes a recently active coding-agent session.
@@ -1776,6 +1777,9 @@ func cmdUsage(a *Args) error {
 		tr.Scan(now)
 		jobsDir := filepath.Join(filepath.Dir(StateFile), "jobs")
 		linked := tr.BuildLinkedReport(since, a.FilterAgent, jobsDir, cfg.PRCoordDirs, now)
+		if a.Limit > 0 && len(linked.Sessions) > a.Limit {
+			linked.Sessions = linked.Sessions[:a.Limit]
+		}
 		if a.JSON {
 			out("%s", marshalIndent(linked))
 			return nil

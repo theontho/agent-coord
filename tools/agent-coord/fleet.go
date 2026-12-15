@@ -17,6 +17,7 @@ import (
 	"math"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -211,21 +212,27 @@ func loadFleetConfig(config *ElasticConfig, path string, raw any) {
 // FleetHostSummary summarizes reachability, capacity, sessions, and usage for
 // one machine in the fleet.
 type FleetHostSummary struct {
-	Host            string   `json:"host"`
-	Local           bool     `json:"local,omitempty"`
-	Online          bool     `json:"online"`
-	Error           string   `json:"error,omitempty"`
-	LatencyMS       int64    `json:"latency_ms"`
-	ActiveSessions  int      `json:"active_sessions"`
-	WorkingSessions int      `json:"working_sessions"`
-	TotalTokens     int64    `json:"total_tokens"`
-	TotalTurns      int64    `json:"total_turns"`
-	TotalCost       *float64 `json:"total_cost,omitempty"`
-	CapacityCores   float64  `json:"capacity_cores,omitempty"`
-	FreeCores       float64  `json:"free_cores,omitempty"`
-	CapacityMem     int64    `json:"capacity_mem,omitempty"`
-	FreeMem         int64    `json:"free_mem,omitempty"`
-	FetchedAt       int64    `json:"fetched_at"`
+	Host            string             `json:"host"`
+	Local           bool               `json:"local,omitempty"`
+	Online          bool               `json:"online"`
+	Error           string             `json:"error,omitempty"`
+	LatencyMS       int64              `json:"latency_ms"`
+	ActiveSessions  int                `json:"active_sessions"`
+	WorkingSessions int                `json:"working_sessions"`
+	TotalTokens     int64              `json:"total_tokens"`
+	TotalTurns      int64              `json:"total_turns"`
+	TotalCost       *float64           `json:"total_cost,omitempty"`
+	CapacityCores   float64            `json:"capacity_cores,omitempty"`
+	FreeCores       float64            `json:"free_cores,omitempty"`
+	CapacityMem     int64              `json:"capacity_mem,omitempty"`
+	FreeMem         int64              `json:"free_mem,omitempty"`
+	LeasesCount     int                `json:"leases_count,omitempty"`
+	QueueCount      int                `json:"queue_count,omitempty"`
+	LocksCount      int                `json:"locks_count,omitempty"`
+	OrgCredits      []OrgCreditAccount `json:"org_credits,omitempty"`
+	LinkedSessions  []LinkedSession    `json:"linked_sessions,omitempty"`
+	RecentJobs      []TuiJobSummary    `json:"recent_jobs,omitempty"`
+	FetchedAt       int64              `json:"fetched_at"`
 }
 
 // FleetLiveSession associates a live coding-agent session with its host.
@@ -246,22 +253,30 @@ type FleetSnapshot struct {
 	ByRepo       []UsageRow             `json:"by_repo,omitempty"`
 	Live         []FleetLiveSession     `json:"live,omitempty"`
 	Quotas       []AccountQuota         `json:"quotas,omitempty"`
+	OrgCredits   *OrgCreditReport       `json:"org_credits,omitempty"`
+	Linked       LinkedUsageReport      `json:"linked,omitempty"`
+	Leases       []map[string]any       `json:"leases,omitempty"`
+	Queue        []map[string]any       `json:"queue,omitempty"`
+	Locks        []map[string]any       `json:"locks,omitempty"`
+	RecentJobs   []TuiJobSummary        `json:"recent_jobs,omitempty"`
 	PerHostUsage map[string]UsageReport `json:"per_host_usage,omitempty"`
 	Rollups      map[string]UsageRollup `json:"rollups,omitempty"`
 	allLive      []FleetLiveSession     // unfiltered live sessions across hosts for rollup reslicing
+	allLinked    LinkedUsageReport      // unfiltered linked sessions/PRs across hosts for in-memory filtering
 }
 
 // FleetOptions configures CollectFleet and FleetCache lookups.
 type FleetOptions struct {
-	Hosts         []string      // optional pre-resolved host list
-	ExplicitHosts string        // raw comma-separated --hosts value
-	SinceSec      float64       // usage window in seconds (default 7d)
-	By            string        // grouping: agent, model, repo, day (default agent)
-	AgentFilter   string        // optional agent kind filter
-	Timeout       time.Duration // per-host timeout (default DefaultFleetTimeout)
-	LocalScan     bool          // pass --local to remote agent-coord usage calls
-	LocalTracker  *UsageTracker // optional tracker to reuse for local collection
-	Now           int64         // unix timestamp; 0 uses int64(nowFn())
+	Hosts             []string      // optional pre-resolved host list
+	ExplicitHosts     string        // raw comma-separated --hosts value
+	SinceSec          float64       // usage window in seconds (default 7d)
+	By                string        // grouping: agent, model, repo, day, host (default agent)
+	AgentFilter       string        // optional agent kind filter
+	Timeout           time.Duration // per-host timeout (default DefaultFleetTimeout)
+	LocalScan         bool          // pass --local to remote agent-coord usage calls
+	LocalTracker      *UsageTracker // optional tracker to reuse for local collection
+	RequireWindowSync bool          // require linked sessions/jobs window to match SinceSec (bypass rollup reslice when window differs)
+	Now               int64         // unix timestamp; 0 uses int64(nowFn())
 }
 
 // ---------------------------------------------------------------- host discovery
@@ -578,7 +593,7 @@ func formatFleetDurationArg(sinceSec float64) string {
 
 func normalizeFleetBy(by string) string {
 	switch strings.ToLower(strings.TrimSpace(by)) {
-	case "model", "repo", "day":
+	case "model", "repo", "day", "host":
 		return strings.ToLower(strings.TrimSpace(by))
 	default:
 		return "agent"
@@ -587,6 +602,10 @@ func normalizeFleetBy(by string) string {
 
 func buildFleetRemoteScript(sinceSec float64, by, agentFilter string, localScan bool) string {
 	queryBy := normalizeFleetBy(by)
+	remoteBy := queryBy
+	if remoteBy == "host" {
+		remoteBy = "agent"
+	}
 	sinceArg := formatFleetDurationArg(sinceSec)
 	dailyArg := formatFleetDurationArg(fleetDailyWindowSec)
 
@@ -610,8 +629,8 @@ func buildFleetRemoteScript(sinceSec float64, by, agentFilter string, localScan 
 	sb.WriteString(`if [ "$rl" != "null" ]; then `)
 	if subDayWindow {
 		fmt.Fprintf(&sb, `us=$(_ac_j agent-coord usage%s --live --since %s --by %s --json); dy=null; `,
-			extraArgs, sshQuote(sinceArg), sshQuote(queryBy))
-		if queryBy == "repo" {
+			extraArgs, sshQuote(sinceArg), sshQuote(remoteBy))
+		if remoteBy == "repo" {
 			sb.WriteString(`rp="$us"; `)
 		} else {
 			fmt.Fprintf(&sb, `rp=$(_ac_j agent-coord usage%s --since %s --by repo --json); `,
@@ -622,14 +641,14 @@ func buildFleetRemoteScript(sinceSec float64, by, agentFilter string, localScan 
 	}
 	sb.WriteString(`else `)
 	fmt.Fprintf(&sb, `us=$(_ac_j agent-coord usage%s --live --since %s --by %s --json); `,
-		extraArgs, sshQuote(sinceArg), sshQuote(queryBy))
-	if queryBy == "day" && int64(math.Round(sinceSec)) == int64(fleetDailyWindowSec) {
+		extraArgs, sshQuote(sinceArg), sshQuote(remoteBy))
+	if remoteBy == "day" && int64(math.Round(sinceSec)) == int64(fleetDailyWindowSec) {
 		sb.WriteString(`dy="$us"; `)
 	} else {
 		fmt.Fprintf(&sb, `dy=$(_ac_j agent-coord usage%s --since %s --by day --json); `,
 			extraArgs, sshQuote(dailyArg))
 	}
-	if queryBy == "repo" {
+	if remoteBy == "repo" {
 		sb.WriteString(`rp="$us"; `)
 	} else {
 		fmt.Fprintf(&sb, `rp=$(_ac_j agent-coord usage%s --since %s --by repo --json); `,
@@ -637,19 +656,26 @@ func buildFleetRemoteScript(sinceSec float64, by, agentFilter string, localScan 
 	}
 	sb.WriteString(`fi; `)
 	sb.WriteString(`qt=$(_ac_j agent-coord quota --cached --json); `)
-	sb.WriteString(`printf '{"status":%s,"rollup":%s,"usage":%s,"daily":%s,"repos":%s,"quotas":%s}\n' "$st" "$rl" "$us" "$dy" "$rp" "$qt"`)
+	sb.WriteString(`cr=$(_ac_j agent-coord credits --cached --json); `)
+	fmt.Fprintf(&sb, `ls=$(_ac_j agent-coord usage%s --sessions --since %s --limit 60 --json); [ "$ls" = "null" ] && ls=$(_ac_j agent-coord usage%s --sessions --since %s --json); `,
+		localArg, sshQuote(sinceArg), localArg, sshQuote(sinceArg))
+	fmt.Fprintf(&sb, `jb=$(_ac_j agent-coord jobs --since %s --top 40 --json); `, sshQuote(sinceArg))
+	sb.WriteString(`printf '{"status":%s,"rollup":%s,"usage":%s,"daily":%s,"repos":%s,"quotas":%s,"credits":%s,"linked":%s,"jobs":%s}\n' "$st" "$rl" "$us" "$dy" "$rp" "$qt" "$cr" "$ls" "$jb"`)
 	return sb.String()
 }
 
 // ---------------------------------------------------------------- per-host collection
 
 type fleetRemotePayload struct {
-	Status map[string]any  `json:"status"`
-	Rollup *UsageRollup    `json:"rollup,omitempty"`
-	Usage  *UsageReport    `json:"usage"`
-	Daily  json.RawMessage `json:"daily"`
-	Repos  json.RawMessage `json:"repos"`
-	Quotas json.RawMessage `json:"quotas"`
+	Status  map[string]any  `json:"status"`
+	Rollup  *UsageRollup    `json:"rollup,omitempty"`
+	Usage   *UsageReport    `json:"usage"`
+	Daily   json.RawMessage `json:"daily"`
+	Repos   json.RawMessage `json:"repos"`
+	Quotas  json.RawMessage `json:"quotas"`
+	Credits json.RawMessage `json:"credits,omitempty"`
+	Linked  json.RawMessage `json:"linked,omitempty"`
+	Jobs    json.RawMessage `json:"jobs,omitempty"`
 }
 
 type fleetHostQuotas struct {
@@ -658,15 +684,27 @@ type fleetHostQuotas struct {
 	quotas []AccountQuota
 }
 
+type fleetHostOrgCredits struct {
+	host    string
+	local   bool
+	credits []OrgCreditAccount
+}
+
 type fleetHostResult struct {
-	summary FleetHostSummary
-	usage   *UsageReport
-	rollup  *UsageRollup
-	daily   []UsageRow
-	repos   []UsageRow
-	live    []FleetLiveSession
-	allLive []FleetLiveSession
-	quotas  []AccountQuota
+	summary    FleetHostSummary
+	usage      *UsageReport
+	rollup     *UsageRollup
+	daily      []UsageRow
+	repos      []UsageRow
+	live       []FleetLiveSession
+	allLive    []FleetLiveSession
+	quotas     []AccountQuota
+	orgCredits []OrgCreditAccount
+	linked     LinkedUsageReport
+	leases     []map[string]any
+	queue      []map[string]any
+	locks      []map[string]any
+	recentJobs []TuiJobSummary
 }
 
 func parseFleetRemotePayload(raw []byte) (*fleetRemotePayload, error) {
@@ -728,6 +766,146 @@ func parseQuotasJSON(raw json.RawMessage) []AccountQuota {
 		return rep.Accounts
 	}
 	return nil
+}
+
+func parseOrgCreditsJSON(raw json.RawMessage, hostLabel string) []OrgCreditAccount {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	short := shortFleetHost(hostLabel)
+	var accounts []OrgCreditAccount
+	if trimmed[0] == '[' {
+		if json.Unmarshal(trimmed, &accounts) != nil {
+			return nil
+		}
+	} else {
+		var rep OrgCreditReport
+		if json.Unmarshal(trimmed, &rep) != nil {
+			return nil
+		}
+		accounts = rep.Accounts
+	}
+	for i := range accounts {
+		if strings.TrimSpace(accounts[i].Host) == "" {
+			accounts[i].Host = short
+		} else {
+			accounts[i].Host = shortFleetHost(accounts[i].Host)
+		}
+	}
+	return accounts
+}
+
+func tagLinkedUsageHost(rep LinkedUsageReport, hostLabel string) LinkedUsageReport {
+	short := shortFleetHost(hostLabel)
+	if len(rep.Sessions) > 0 {
+		out := make([]LinkedSession, len(rep.Sessions))
+		for i, s := range rep.Sessions {
+			if strings.TrimSpace(s.Host) == "" {
+				s.Host = short
+			} else {
+				s.Host = shortFleetHost(s.Host)
+			}
+			if len(s.CoordJobs) > 0 {
+				jobs := make([]LinkedCoordJob, len(s.CoordJobs))
+				for j, cj := range s.CoordJobs {
+					if strings.TrimSpace(cj.Host) == "" {
+						cj.Host = s.Host
+					} else {
+						cj.Host = shortFleetHost(cj.Host)
+					}
+					jobs[j] = cj
+				}
+				s.CoordJobs = jobs
+			}
+			out[i] = s
+		}
+		rep.Sessions = out
+	}
+	return rep
+}
+
+func parseLinkedUsageJSON(raw json.RawMessage, hostLabel string) LinkedUsageReport {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return LinkedUsageReport{}
+	}
+	var rep LinkedUsageReport
+	if trimmed[0] == '[' {
+		var sessions []LinkedSession
+		if json.Unmarshal(trimmed, &sessions) == nil {
+			rep.Sessions = sessions
+		}
+	} else if json.Unmarshal(trimmed, &rep) != nil {
+		return LinkedUsageReport{}
+	}
+	return tagLinkedUsageHost(rep, hostLabel)
+}
+
+func parseFleetJobsJSON(raw json.RawMessage, hostLabel string) []TuiJobSummary {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	short := shortFleetHost(hostLabel)
+	var records []map[string]any
+	if trimmed[0] == '[' {
+		if json.Unmarshal(trimmed, &records) != nil {
+			return nil
+		}
+	} else {
+		var wrapper struct {
+			Jobs []map[string]any `json:"jobs"`
+		}
+		if json.Unmarshal(trimmed, &wrapper) != nil {
+			return nil
+		}
+		records = wrapper.Jobs
+	}
+	if len(records) == 0 {
+		return nil
+	}
+	out := make([]TuiJobSummary, 0, len(records))
+	for _, rec := range records {
+		if rec == nil {
+			continue
+		}
+		summary := jobViewSummaryFromRecord(rec, nil)
+		if summary.Host == "" {
+			summary.Host = short
+		}
+		out = append(out, summary)
+	}
+	return out
+}
+
+func cloneStatusItemWithHost(src map[string]any, hostLabel string) map[string]any {
+	cp := make(map[string]any, len(src)+1)
+	for k, v := range src {
+		cp[k] = v
+	}
+	if strings.TrimSpace(str(cp["host"])) == "" {
+		cp["host"] = shortFleetHost(hostLabel)
+	} else {
+		cp["host"] = shortFleetHost(str(cp["host"]))
+	}
+	return cp
+}
+
+func extractHostStatusItems(status map[string]any, hostLabel string) (leases, queue, locks []map[string]any) {
+	if status == nil {
+		return nil, nil, nil
+	}
+	for _, l := range tuiMapSlice(status, "leases") {
+		leases = append(leases, cloneStatusItemWithHost(l, hostLabel))
+	}
+	for _, q := range tuiMapSlice(status, "queue") {
+		queue = append(queue, cloneStatusItemWithHost(q, hostLabel))
+	}
+	for _, lk := range tuiLocks(status) {
+		locks = append(locks, cloneStatusItemWithHost(lk, hostLabel))
+	}
+	return leases, queue, locks
 }
 
 func populateSummaryFromStatus(s *FleetHostSummary, status map[string]any) {
@@ -830,6 +1008,10 @@ func collectLocalFleetHost(_ context.Context, cfg *ElasticConfig, opts FleetOpti
 
 	if st, err := callFn(map[string]any{"op": "status"}, "", 2, false); err == nil && st != nil && st["error"] == nil {
 		populateSummaryFromStatus(&res.summary, st)
+		res.leases, res.queue, res.locks = extractHostStatusItems(st, hostLabel)
+		res.summary.LeasesCount = len(res.leases)
+		res.summary.QueueCount = len(res.queue)
+		res.summary.LocksCount = len(res.locks)
 	}
 
 	tr := opts.LocalTracker
@@ -839,7 +1021,11 @@ func collectLocalFleetHost(_ context.Context, cfg *ElasticConfig, opts FleetOpti
 	tr.Scan(now)
 	rl := tr.Rollup(hostLabel, now)
 	res.rollup = &rl
-	rep := tr.Query(sinceSec, queryBy, opts.AgentFilter, true, now)
+	localQueryBy := queryBy
+	if localQueryBy == "host" {
+		localQueryBy = "agent"
+	}
+	rep := tr.Query(sinceSec, localQueryBy, opts.AgentFilter, true, now)
 	res.usage = &rep
 	res.live = populateSummaryFromUsage(&res.summary, hostLabel, &rep)
 	if strings.TrimSpace(opts.AgentFilter) == "" {
@@ -848,23 +1034,57 @@ func collectLocalFleetHost(_ context.Context, cfg *ElasticConfig, opts FleetOpti
 		res.allLive = tagHostLiveSessions(hostLabel, tr.LiveSessions(now, ""))
 	}
 
-	if queryBy == "day" && int64(math.Round(sinceSec)) == int64(fleetDailyWindowSec) {
+	if localQueryBy == "day" && int64(math.Round(sinceSec)) == int64(fleetDailyWindowSec) {
 		res.daily = append([]UsageRow(nil), rep.Rows...)
 	} else {
 		res.daily = tr.Query(fleetDailyWindowSec, "day", opts.AgentFilter, false, now).Rows
 	}
-	if queryBy == "repo" {
+	if localQueryBy == "repo" {
 		res.repos = append([]UsageRow(nil), rep.Rows...)
 	} else {
 		res.repos = tr.Query(sinceSec, "repo", opts.AgentFilter, false, now).Rows
 	}
+
+	jobsDir := filepath.Join(filepath.Dir(StateFile), "jobs")
+	var prDirs []string
+	var bedsideDir string
+	if cfg != nil {
+		prDirs = cfg.PRCoordDirs
+		bedsideDir = cfg.BedsideDir
+	}
+	res.linked = tagLinkedUsageHost(tr.BuildLinkedReport(sinceSec, "", jobsDir, prDirs, now), hostLabel)
+	res.summary.LinkedSessions = res.linked.Sessions
+
+	res.recentJobs = LoadRecentJobsForTUI(sinceSec, 50, bedsideDir, now)
+	shortLocal := shortFleetHost(hostLabel)
+	for i := range res.recentJobs {
+		if res.recentJobs[i].Host == "" {
+			res.recentJobs[i].Host = shortLocal
+		}
+	}
+	res.summary.RecentJobs = res.recentJobs
 
 	qRep := collectQuotas(cfg, "", false, true, nil, now)
 	for _, q := range qRep.Accounts {
 		if q.FetchedAt == 0 && q.Status == "unavailable" {
 			continue
 		}
+		if q.Host == "" && !strings.Contains(q.Source, "@") {
+			q.Host = shortLocal
+		}
 		res.quotas = append(res.quotas, q)
+	}
+
+	if credRep := CachedOrgCreditsSummary(""); credRep != nil && len(credRep.Accounts) > 0 {
+		accts := make([]OrgCreditAccount, len(credRep.Accounts))
+		for i, a := range credRep.Accounts {
+			if a.Host == "" {
+				a.Host = shortLocal
+			}
+			accts[i] = a
+		}
+		res.orgCredits = accts
+		res.summary.OrgCredits = accts
 	}
 
 	res.summary.LatencyMS = time.Since(start).Milliseconds()
@@ -911,9 +1131,12 @@ func collectRemoteFleetHost(ctx context.Context, host string, opts FleetOptions,
 	repoRows := parseUsageRowsJSON(payload.Repos)
 	rawQuotas := parseQuotasJSON(payload.Quotas)
 	quotas := filterDirectQuotas(rawQuotas)
+	orgCredits := parseOrgCreditsJSON(payload.Credits, host)
+	linkedRep := parseLinkedUsageJSON(payload.Linked, host)
+	recentJobs := parseFleetJobsJSON(payload.Jobs, host)
 	hasRollup := payload.Rollup != nil && payload.Rollup.Version == usageRollupVersion
 
-	hasAny := payload.Status != nil || hasRollup || payload.Usage != nil || len(dailyRows) > 0 || len(repoRows) > 0 || len(rawQuotas) > 0
+	hasAny := payload.Status != nil || hasRollup || payload.Usage != nil || len(dailyRows) > 0 || len(repoRows) > 0 || len(rawQuotas) > 0 || len(orgCredits) > 0 || len(linkedRep.Sessions) > 0 || len(recentJobs) > 0
 	if !hasAny {
 		if err != nil {
 			res.summary.Error = err.Error()
@@ -925,6 +1148,10 @@ func collectRemoteFleetHost(ctx context.Context, host string, opts FleetOptions,
 
 	res.summary.Online = true
 	populateSummaryFromStatus(&res.summary, payload.Status)
+	res.leases, res.queue, res.locks = extractHostStatusItems(payload.Status, host)
+	res.summary.LeasesCount = len(res.leases)
+	res.summary.QueueCount = len(res.queue)
+	res.summary.LocksCount = len(res.locks)
 	if hasRollup {
 		rl := *payload.Rollup
 		if strings.TrimSpace(rl.Host) == "" {
@@ -964,6 +1191,12 @@ func collectRemoteFleetHost(ctx context.Context, host string, opts FleetOptions,
 		res.repos = repoRows
 	}
 	res.quotas = quotas
+	res.orgCredits = orgCredits
+	res.summary.OrgCredits = orgCredits
+	res.linked = linkedRep
+	res.summary.LinkedSessions = linkedRep.Sessions
+	res.recentJobs = recentJobs
+	res.summary.RecentJobs = recentJobs
 	return res
 }
 
@@ -981,8 +1214,34 @@ func addCostPtr(dst **float64, src *float64) {
 	**dst += *src
 }
 
+func mergeUniqueHosts(dst []string, src []string) []string {
+	if len(src) == 0 {
+		return dst
+	}
+	seen := make(map[string]struct{}, len(dst)+len(src))
+	out := make([]string, 0, len(dst)+len(src))
+	for _, h := range dst {
+		if h = shortFleetHost(h); h != "" {
+			if _, ok := seen[h]; !ok {
+				seen[h] = struct{}{}
+				out = append(out, h)
+			}
+		}
+	}
+	for _, h := range src {
+		if h = shortFleetHost(h); h != "" {
+			if _, ok := seen[h]; !ok {
+				seen[h] = struct{}{}
+				out = append(out, h)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
 // MergeFleetUsageRows combines usage rows across hosts by Key, summing all
-// token, turn, and cost counters and preserving Unpriced flags.
+// token, turn, and cost counters and preserving Unpriced flags and contributing Hosts.
 // When sortByKey is true (e.g. daily sparklines), rows sort chronologically by
 // Key ascending; otherwise rows sort by Total descending, then Key ascending.
 func MergeFleetUsageRows(rowSets [][]UsageRow, sortByKey bool) []UsageRow {
@@ -1008,6 +1267,9 @@ func MergeFleetUsageRows(rowSets [][]UsageRow, sortByKey bool) []UsageRow {
 			addCostPtr(&acc.Cost, r.Cost)
 			if r.Unpriced || (r.Cost == nil && rowTotal > 0) {
 				acc.Unpriced = true
+			}
+			if len(r.Hosts) > 0 {
+				acc.Hosts = mergeUniqueHosts(acc.Hosts, r.Hosts)
 			}
 		}
 	}
@@ -1038,7 +1300,46 @@ func MergeFleetUsage(perHost map[string]UsageReport, sinceSec float64, by, agent
 	anyTotalsUnpriced := false
 	for _, h := range hosts {
 		rep := perHost[h]
-		rowSets = append(rowSets, rep.Rows)
+		shortH := shortFleetHost(h)
+		if queryBy == "host" {
+			t := rep.Totals
+			if t.Total == 0 && t.Turns == 0 {
+				for _, r := range rep.Rows {
+					rt := r.Total
+					if rt == 0 {
+						rt = r.Input + r.Output + r.CacheRead + r.CacheWrite
+					}
+					t.Input += r.Input
+					t.Output += r.Output
+					t.CacheRead += r.CacheRead
+					t.CacheWrite += r.CacheWrite
+					t.Reasoning += r.Reasoning
+					t.Total += rt
+					t.Turns += r.Turns
+					addCostPtr(&t.Cost, r.Cost)
+					if r.Unpriced || (r.Cost == nil && rt > 0) {
+						t.Unpriced = true
+					}
+				}
+			}
+			if t.Total > 0 || t.Turns > 0 {
+				t.Key = shortH
+				if t.Key == "" {
+					t.Key = "local"
+				}
+				t.Hosts = []string{t.Key}
+				rowSets = append(rowSets, []UsageRow{t})
+			}
+		} else {
+			tagged := make([]UsageRow, len(rep.Rows))
+			for i, r := range rep.Rows {
+				if shortH != "" {
+					r.Hosts = mergeUniqueHosts(r.Hosts, []string{shortH})
+				}
+				tagged[i] = r
+			}
+			rowSets = append(rowSets, tagged)
+		}
 		if rep.Totals.Unpriced {
 			anyTotalsUnpriced = true
 		}
@@ -1062,6 +1363,9 @@ func MergeFleetUsage(perHost map[string]UsageReport, sinceSec float64, by, agent
 		addCostPtr(&totals.Cost, r.Cost)
 		if r.Unpriced {
 			totals.Unpriced = true
+		}
+		if len(r.Hosts) > 0 {
+			totals.Hosts = mergeUniqueHosts(totals.Hosts, r.Hosts)
 		}
 	}
 
@@ -1552,13 +1856,20 @@ func sameEmptyQuotaStub(a, b AccountQuota) bool {
 //     remain separate.
 //
 // Remote winners have their Source annotated with "@<host>".
-func fleetQuotaOriginHost(w fleetQuotaWinner) string {
+func fleetQuotaOriginHostRaw(w fleetQuotaWinner) string {
 	if orig := quotaSourceHost(w.quota.Source); orig != "" {
-		if h := strings.ToLower(shortFleetHost(orig)); h != "" {
+		if h := shortFleetHost(orig); h != "" {
 			return h
 		}
 	}
-	return strings.ToLower(shortFleetHost(w.host))
+	if h := shortFleetHost(w.quota.Host); h != "" {
+		return h
+	}
+	return shortFleetHost(w.host)
+}
+
+func fleetQuotaOriginHost(w fleetQuotaWinner) string {
+	return strings.ToLower(fleetQuotaOriginHostRaw(w))
 }
 
 func MergeFleetQuotas(byHost []fleetHostQuotas) []AccountQuota {
@@ -1747,6 +2058,7 @@ func MergeFleetQuotas(byHost []fleetHostQuotas) []AccountQuota {
 	out := make([]AccountQuota, 0, total)
 	appendWinner := func(w fleetQuotaWinner) {
 		q := w.quota
+		q.Host = fleetQuotaOriginHostRaw(w)
 		if !w.local && w.host != "" {
 			q.Source = tagQuotaSourceHost(q.Source, w.host)
 		}
@@ -1781,6 +2093,333 @@ func MergeFleetQuotas(byHost []fleetHostQuotas) []AccountQuota {
 		}
 		return out[i].Source < out[j].Source
 	})
+	return out
+}
+
+func fleetOrgCreditQuality(a OrgCreditAccount) int {
+	switch strings.ToLower(strings.TrimSpace(a.Status)) {
+	case "ok":
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(a.Source)), "cached") {
+			return 4
+		}
+		return 5
+	case "info":
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(a.Source)), "cached") {
+			return 2
+		}
+		return 3
+	default:
+		if a.FetchedAt > 0 {
+			return 1
+		}
+		return 0
+	}
+}
+
+// MergeFleetOrgCredits deduplicates org credit accounts across fleet hosts by
+// (Provider, Name, Org), preferring higher-quality / live / fresher readings
+// and preserving each winner's originating Host.
+func MergeFleetOrgCredits(byHost []fleetHostOrgCredits) *OrgCreditReport {
+	type creditKey struct {
+		provider string
+		name     string
+		org      string
+	}
+	type creditWinner struct {
+		acct    OrgCreditAccount
+		host    string
+		local   bool
+		quality int
+	}
+	winners := map[creditKey]creditWinner{}
+	for _, entry := range byHost {
+		for _, a := range entry.credits {
+			cp := cloneOrgCreditAccount(&a)
+			origin := shortFleetHost(firstNonEmpty(cp.Host, entry.host))
+			cp.Host = origin
+			k := creditKey{
+				provider: strings.ToLower(strings.TrimSpace(cp.Provider)),
+				name:     strings.ToLower(strings.TrimSpace(cp.Name)),
+				org:      strings.ToLower(strings.TrimSpace(cp.Org)),
+			}
+			cand := creditWinner{
+				acct:    cp,
+				host:    origin,
+				local:   entry.local,
+				quality: fleetOrgCreditQuality(cp),
+			}
+			if cur, ok := winners[k]; ok {
+				better := false
+				switch {
+				case cand.quality != cur.quality:
+					better = cand.quality > cur.quality
+				case cand.acct.FetchedAt != cur.acct.FetchedAt:
+					better = cand.acct.FetchedAt > cur.acct.FetchedAt
+				case cand.local != cur.local:
+					better = cand.local
+				default:
+					better = cand.host < cur.host
+				}
+				if better {
+					winners[k] = cand
+				}
+			} else {
+				winners[k] = cand
+			}
+		}
+	}
+	if len(winners) == 0 {
+		return nil
+	}
+	rep := &OrgCreditReport{
+		Accounts: make([]OrgCreditAccount, 0, len(winners)),
+	}
+	for _, w := range winners {
+		rep.Accounts = append(rep.Accounts, w.acct)
+		if w.acct.FetchedAt > rep.FetchedAt {
+			rep.FetchedAt = w.acct.FetchedAt
+		}
+		rep.TotalUsedUSD += w.acct.UsedUSD
+		rep.TotalRemUSD += w.acct.RemainingUSD
+	}
+	sort.Slice(rep.Accounts, func(i, j int) bool {
+		pi, pj := fleetProviderOrder(rep.Accounts[i].Provider), fleetProviderOrder(rep.Accounts[j].Provider)
+		if pi != pj {
+			return pi < pj
+		}
+		if rep.Accounts[i].Provider != rep.Accounts[j].Provider {
+			return rep.Accounts[i].Provider < rep.Accounts[j].Provider
+		}
+		if rep.Accounts[i].Name != rep.Accounts[j].Name {
+			return rep.Accounts[i].Name < rep.Accounts[j].Name
+		}
+		if rep.Accounts[i].Org != rep.Accounts[j].Org {
+			return rep.Accounts[i].Org < rep.Accounts[j].Org
+		}
+		return rep.Accounts[i].Host < rep.Accounts[j].Host
+	})
+	return rep
+}
+
+const maxFleetLinkedSessions = 150
+
+// MergeFleetLinkedReports merges LinkedUsageReports from multiple hosts,
+// preserving each session's Host, optionally filtering by agentFilter, and
+// combining PR metrics across hosts.
+func MergeFleetLinkedReports(reports []LinkedUsageReport, sinceSec float64, agentFilter string) LinkedUsageReport {
+	return mergeFleetLinkedReports(reports, sinceSec, agentFilter, maxFleetLinkedSessions)
+}
+
+func mergeFleetLinkedReports(reports []LinkedUsageReport, sinceSec float64, agentFilter string, maxSessions int) LinkedUsageReport {
+	fa := strings.ToLower(strings.TrimSpace(agentFilter))
+	if fa == "all" {
+		fa = ""
+	}
+	var sessions []LinkedSession
+	prMap := map[string]*LinkedPR{}
+	prMeta := map[string]*LinkedPR{}
+
+	mergePRMeta := func(dst *LinkedPR, p LinkedPR) {
+		if dst.Project == "" {
+			dst.Project = p.Project
+		}
+		if dst.Number == 0 {
+			dst.Number = p.Number
+		}
+		if dst.Title == "" {
+			dst.Title = p.Title
+		}
+		if dst.Stage == "" {
+			dst.Stage = p.Stage
+		}
+		dst.PRCoordCerts += p.PRCoordCerts
+		dst.PRCoordRuns += p.PRCoordRuns
+		agentSeen := map[string]bool{}
+		for _, ag := range dst.Agents {
+			agentSeen[ag] = true
+		}
+		for _, ag := range p.Agents {
+			if !agentSeen[ag] {
+				agentSeen[ag] = true
+				dst.Agents = append(dst.Agents, ag)
+			}
+		}
+		sort.Strings(dst.Agents)
+	}
+
+	for _, rep := range reports {
+		for _, s := range rep.Sessions {
+			if fa != "" && !strings.EqualFold(s.Kind, fa) {
+				continue
+			}
+			sessions = append(sessions, s)
+		}
+		for _, p := range rep.PRs {
+			if fa != "" {
+				// Record PR metadata only; filtered PR membership & totals are derived
+				// directly from matching coding-agent sessions below (since LinkedPR.Agents
+				// stores pr-coord worktree names, not coding-agent kinds).
+				meta := prMeta[p.Key]
+				if meta == nil {
+					cp := LinkedPR{
+						Key:          p.Key,
+						Project:      p.Project,
+						Number:       p.Number,
+						Title:        p.Title,
+						Stage:        p.Stage,
+						PRCoordCerts: p.PRCoordCerts,
+						PRCoordRuns:  p.PRCoordRuns,
+						Agents:       append([]string(nil), p.Agents...),
+					}
+					prMeta[p.Key] = &cp
+				} else {
+					mergePRMeta(meta, p)
+				}
+				continue
+			}
+			acc := prMap[p.Key]
+			if acc == nil {
+				cp := p
+				cp.Usage = cloneTokenUsage(p.Usage)
+				cp.Agents = append([]string(nil), p.Agents...)
+				cp.LinkedSessions = append([]string(nil), p.LinkedSessions...)
+				prMap[p.Key] = &cp
+				continue
+			}
+			mergePRMeta(acc, p)
+			acc.SessionCount += p.SessionCount
+			acc.SubagentCount += p.SubagentCount
+			acc.Usage.Input += p.Usage.Input
+			acc.Usage.Output += p.Usage.Output
+			acc.Usage.CacheRead += p.Usage.CacheRead
+			acc.Usage.CacheWrite += p.Usage.CacheWrite
+			acc.Usage.Reasoning += p.Usage.Reasoning
+			acc.Usage.Turns += p.Usage.Turns
+			addCostPtr(&acc.Usage.Cost, p.Usage.Cost)
+			acc.CoordJobCount += p.CoordJobCount
+			acc.CoordCoreSec += p.CoordCoreSec
+			acc.CoordOOMs += p.CoordOOMs
+			sessSeen := map[string]bool{}
+			for _, sid := range acc.LinkedSessions {
+				sessSeen[sid] = true
+			}
+			for _, sid := range p.LinkedSessions {
+				if !sessSeen[sid] {
+					sessSeen[sid] = true
+					acc.LinkedSessions = append(acc.LinkedSessions, sid)
+				}
+			}
+			sort.Strings(acc.LinkedSessions)
+		}
+	}
+
+	if fa != "" {
+		// Derive PR membership, usage, subagent, and job metrics from the
+		// filtered sessions matching agentFilter.
+		for _, s := range sessions {
+			if len(s.LinkedPRs) == 0 {
+				continue
+			}
+			sid := s.Kind + ":" + s.Session
+			for _, prKey := range s.LinkedPRs {
+				acc := prMap[prKey]
+				if acc == nil {
+					if meta, ok := prMeta[prKey]; ok {
+						cp := *meta
+						cp.Agents = append([]string(nil), meta.Agents...)
+						acc = &cp
+					} else {
+						acc = &LinkedPR{Key: prKey}
+					}
+					prMap[prKey] = acc
+				}
+				acc.SessionCount++
+				acc.SubagentCount += s.SubagentCount
+				acc.Usage.Input += s.TotalUsage.Input
+				acc.Usage.Output += s.TotalUsage.Output
+				acc.Usage.CacheRead += s.TotalUsage.CacheRead
+				acc.Usage.CacheWrite += s.TotalUsage.CacheWrite
+				acc.Usage.Reasoning += s.TotalUsage.Reasoning
+				acc.Usage.Turns += s.TotalUsage.Turns
+				addCostPtr(&acc.Usage.Cost, s.TotalUsage.Cost)
+				acc.CoordJobCount += s.CoordJobCount
+				acc.CoordCoreSec += s.CoordCoreSec
+				acc.CoordOOMs += s.CoordOOMs
+				found := false
+				for _, existing := range acc.LinkedSessions {
+					if existing == sid {
+						found = true
+						break
+					}
+				}
+				if !found {
+					acc.LinkedSessions = append(acc.LinkedSessions, sid)
+				}
+			}
+		}
+		for _, acc := range prMap {
+			sort.Strings(acc.LinkedSessions)
+		}
+	}
+
+	sort.SliceStable(sessions, func(i, j int) bool {
+		if sessions[i].LastTS != sessions[j].LastTS {
+			return sessions[i].LastTS > sessions[j].LastTS
+		}
+		ti, tj := sessions[i].TotalUsage.Total(), sessions[j].TotalUsage.Total()
+		if ti != tj {
+			return ti > tj
+		}
+		if sessions[i].Host != sessions[j].Host {
+			return sessions[i].Host < sessions[j].Host
+		}
+		return sessions[i].Session < sessions[j].Session
+	})
+	if maxSessions > 0 && len(sessions) > maxSessions {
+		sessions = sessions[:maxSessions]
+	}
+	prs := make([]LinkedPR, 0, len(prMap))
+	for _, p := range prMap {
+		prs = append(prs, *p)
+	}
+	sort.SliceStable(prs, func(i, j int) bool {
+		ti, tj := prs[i].Usage.Total(), prs[j].Usage.Total()
+		if ti != tj {
+			return ti > tj
+		}
+		return prs[i].Key < prs[j].Key
+	})
+	return LinkedUsageReport{
+		SinceSec: sinceSec,
+		Sessions: sessions,
+		PRs:      prs,
+	}
+}
+
+// MergeFleetRecentJobs merges and sorts recent jobs from all fleet hosts newest-first.
+func MergeFleetRecentJobs(jobSets [][]TuiJobSummary, limit int) []TuiJobSummary {
+	var out []TuiJobSummary
+	for _, set := range jobSets {
+		out = append(out, set...)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].EndTS != out[j].EndTS {
+			return out[i].EndTS > out[j].EndTS
+		}
+		if out[i].StartTS != out[j].StartTS {
+			return out[i].StartTS > out[j].StartTS
+		}
+		if out[i].Host != out[j].Host {
+			return out[i].Host < out[j].Host
+		}
+		return out[i].ID > out[j].ID
+	})
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
 	return out
 }
 
@@ -1990,6 +2629,12 @@ func CollectFleet(ctx context.Context, cfg *ElasticConfig, opts FleetOptions) Fl
 	hasUnfilteredLive := true
 	var quotaSets []fleetHostQuotas
 	var remotePeerQuotas []fleetHostQuotas
+	var orgCreditSets []fleetHostOrgCredits
+	var linkedSets []LinkedUsageReport
+	var recentJobSets [][]TuiJobSummary
+	var allLeases []map[string]any
+	var allQueue []map[string]any
+	var allLocks []map[string]any
 
 	for _, r := range results {
 		snap.Hosts = append(snap.Hosts, r.summary)
@@ -2040,6 +2685,28 @@ func CollectFleet(ctx context.Context, cfg *ElasticConfig, opts FleetOptions) Fl
 				quotas: r.quotas,
 			})
 		}
+		if len(r.orgCredits) > 0 {
+			orgCreditSets = append(orgCreditSets, fleetHostOrgCredits{
+				host:    r.summary.Host,
+				local:   r.summary.Local,
+				credits: r.orgCredits,
+			})
+		}
+		if len(r.linked.Sessions) > 0 || len(r.linked.PRs) > 0 {
+			linkedSets = append(linkedSets, r.linked)
+		}
+		if len(r.leases) > 0 {
+			allLeases = append(allLeases, r.leases...)
+		}
+		if len(r.queue) > 0 {
+			allQueue = append(allQueue, r.queue...)
+		}
+		if len(r.locks) > 0 {
+			allLocks = append(allLocks, r.locks...)
+		}
+		if len(r.recentJobs) > 0 {
+			recentJobSets = append(recentJobSets, r.recentJobs)
+		}
 	}
 	if len(remotePeerQuotas) > 0 {
 		recordFleetPeerQuotas(remotePeerQuotas)
@@ -2062,6 +2729,15 @@ func CollectFleet(ctx context.Context, cfg *ElasticConfig, opts FleetOptions) Fl
 		snap.Usage.Live = plain
 	}
 	snap.Quotas = MergeFleetQuotas(quotaSets)
+	snap.OrgCredits = MergeFleetOrgCredits(orgCreditSets)
+	// Preserve untruncated allLinked for agent filtering & cache reslicing;
+	// apply the display session cap only after selecting the requested agent.
+	snap.allLinked = mergeFleetLinkedReports(linkedSets, sinceSec, "", 0)
+	snap.Linked = mergeFleetLinkedReports([]LinkedUsageReport{snap.allLinked}, sinceSec, opts.AgentFilter, maxFleetLinkedSessions)
+	snap.Leases = allLeases
+	snap.Queue = allQueue
+	snap.Locks = allLocks
+	snap.RecentJobs = MergeFleetRecentJobs(recentJobSets, 100)
 	return snap
 }
 
@@ -2322,6 +2998,47 @@ func resliceFleetSnapshotFromRollups(base FleetSnapshot, hostRollups map[string]
 	}
 	filteredLive := filterFleetLiveSessionsByAgent(baseLive, opts.AgentFilter)
 
+	baseLinked := base.allLinked
+	if len(baseLinked.Sessions) == 0 && len(baseLinked.PRs) == 0 && strings.TrimSpace(base.AgentFilter) == "" {
+		baseLinked = base.Linked
+	}
+	baseWin := int64(math.Round(base.SinceSec))
+	reqWin := int64(math.Round(sinceSec))
+	var filteredLinked LinkedUsageReport
+	var reslicedJobs []TuiJobSummary
+	switch {
+	case baseWin == reqWin || baseWin <= 0:
+		filteredLinked = mergeFleetLinkedReports([]LinkedUsageReport{baseLinked}, sinceSec, opts.AgentFilter, maxFleetLinkedSessions)
+		reslicedJobs = append([]TuiJobSummary(nil), base.RecentJobs...)
+	case reqWin < baseWin:
+		// Narrowing window: filter cached sessions and jobs to [now-sinceSec, now]
+		// so out-of-window entries never leak.
+		cutoff := now - reqWin
+		var keptSess []LinkedSession
+		for _, s := range baseLinked.Sessions {
+			if s.LastTS >= cutoff {
+				keptSess = append(keptSess, s)
+			}
+		}
+		narrowed := LinkedUsageReport{SinceSec: sinceSec, Sessions: keptSess, PRs: baseLinked.PRs}
+		if opts.AgentFilter != "" {
+			filteredLinked = mergeFleetLinkedReports([]LinkedUsageReport{narrowed}, sinceSec, opts.AgentFilter, maxFleetLinkedSessions)
+		} else {
+			// Rebuild PR totals from kept sessions only so narrowed windows don't retain stale PRs.
+			narrowedNoPR := LinkedUsageReport{SinceSec: sinceSec, Sessions: keptSess}
+			filteredLinked = mergeFleetLinkedReports([]LinkedUsageReport{narrowedNoPR}, sinceSec, "", maxFleetLinkedSessions)
+		}
+		for _, j := range base.RecentJobs {
+			if j.EndTS >= cutoff || j.StartTS >= cutoff {
+				reslicedJobs = append(reslicedJobs, j)
+			}
+		}
+	default:
+		// Widening window: base snapshot did not collect older linked sessions/jobs.
+		filteredLinked = LinkedUsageReport{SinceSec: base.SinceSec}
+		reslicedJobs = nil
+	}
+
 	snap := FleetSnapshot{
 		FetchedAt:    base.FetchedAt,
 		SinceSec:     sinceSec,
@@ -2331,6 +3048,13 @@ func resliceFleetSnapshotFromRollups(base FleetSnapshot, hostRollups map[string]
 		Live:         filteredLive,
 		allLive:      baseLive,
 		Quotas:       append([]AccountQuota(nil), base.Quotas...),
+		OrgCredits:   base.OrgCredits,
+		Linked:       filteredLinked,
+		allLinked:    baseLinked,
+		Leases:       append([]map[string]any(nil), base.Leases...),
+		Queue:        append([]map[string]any(nil), base.Queue...),
+		Locks:        append([]map[string]any(nil), base.Locks...),
+		RecentJobs:   reslicedJobs,
 		PerHostUsage: make(map[string]UsageReport, len(base.Hosts)),
 		Rollups:      make(map[string]UsageRollup, len(hostRollups)),
 	}
@@ -2405,6 +3129,9 @@ func (c *FleetCache) tryResliceFromRollupsLocked(hostsKey string, opts FleetOpti
 	if !ok || now.Sub(base.fetchedAt) >= c.ttl {
 		return FleetSnapshot{}, false
 	}
+	if opts.RequireWindowSync && int64(math.Round(base.snap.SinceSec)) != int64(math.Round(sinceSec)) {
+		return FleetSnapshot{}, false
+	}
 	// If base was captured with an AgentFilter and lacks unfiltered allLive,
 	// avoid reslicing to a different AgentFilter that could miss other agents' live sessions.
 	reqAgent := strings.ToLower(strings.TrimSpace(opts.AgentFilter))
@@ -2452,9 +3179,13 @@ func (c *FleetCache) Peek(cfg *ElasticConfig, opts FleetOptions) (FleetSnapshot,
 	now := c.now()
 	if entry, ok := c.entries[key]; ok {
 		if now.Sub(entry.fetchedAt) < c.ttl {
-			return entry.snap, true
+			if !opts.RequireWindowSync || entry.snap.Linked.SinceSec == 0 ||
+				int64(math.Round(entry.snap.Linked.SinceSec)) == int64(math.Round(entry.snap.SinceSec)) {
+				return entry.snap, true
+			}
+		} else {
+			delete(c.entries, key)
 		}
-		delete(c.entries, key)
 	}
 	if snap, ok := c.tryResliceFromRollupsLocked(hostsKey, opts, now); ok {
 		return snap, true
@@ -2479,11 +3210,15 @@ func (c *FleetCache) Get(ctx context.Context, cfg *ElasticConfig, opts FleetOpti
 	now := c.now()
 	if entry, ok := c.entries[key]; ok {
 		if now.Sub(entry.fetchedAt) < c.ttl {
-			snap := entry.snap
-			c.mu.Unlock()
-			return snap
+			if !opts.RequireWindowSync || entry.snap.Linked.SinceSec == 0 ||
+				int64(math.Round(entry.snap.Linked.SinceSec)) == int64(math.Round(entry.snap.SinceSec)) {
+				snap := entry.snap
+				c.mu.Unlock()
+				return snap
+			}
+		} else {
+			delete(c.entries, key)
 		}
-		delete(c.entries, key)
 	}
 	if snap, ok := c.tryResliceFromRollupsLocked(hostsKey, opts, now); ok {
 		c.entries[key] = fleetCacheEntry{snap: snap, fetchedAt: now}
@@ -2556,6 +3291,13 @@ func (c *FleetCache) Get(ctx context.Context, cfg *ElasticConfig, opts FleetOpti
 				if len(baseSnap.allLive) == 0 && strings.TrimSpace(baseSnap.AgentFilter) != "" {
 					if prev, ok := c.baseSnaps[hostsKey]; ok && len(prev.snap.allLive) > 0 {
 						baseSnap.allLive = prev.snap.allLive
+					}
+				}
+				if len(baseSnap.allLinked.Sessions) == 0 && len(baseSnap.allLinked.PRs) == 0 {
+					if prev, ok := c.baseSnaps[hostsKey]; ok &&
+						int64(math.Round(prev.snap.SinceSec)) == int64(math.Round(baseSnap.SinceSec)) &&
+						(len(prev.snap.allLinked.Sessions) > 0 || len(prev.snap.allLinked.PRs) > 0) {
+						baseSnap.allLinked = prev.snap.allLinked
 					}
 				}
 				c.baseSnaps[hostsKey] = fleetCacheEntry{snap: baseSnap, fetchedAt: nowDone}

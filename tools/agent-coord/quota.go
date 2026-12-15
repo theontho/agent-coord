@@ -121,6 +121,7 @@ type AccountQuota struct {
 	Provider     string             `json:"provider"`
 	Account      string             `json:"account,omitempty"`
 	Plan         string             `json:"plan,omitempty"`
+	Host         string             `json:"host,omitempty"`
 	Status       string             `json:"status"` // ok, low, critical, unlimited, info, unavailable
 	Source       string             `json:"source"` // live, local-log, statusline, oauth-api, cached
 	FetchedAt    int64              `json:"fetched_at"`
