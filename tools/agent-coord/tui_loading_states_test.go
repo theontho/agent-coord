@@ -672,3 +672,145 @@ func TestTuiLoadingAndErrorPrivacyRedaction(t *testing.T) {
 		}
 	}
 }
+
+func TestTuiVerifier7Regressions(t *testing.T) {
+	now := time.Date(2026, 12, 14, 15, 0, 0, 0, time.UTC).Unix()
+	today := time.Unix(now, 0).Format("2006-01-02")
+	localRL := UsageRollup{
+		Version:     usageRollupVersion,
+		GeneratedAt: now - 30,
+		Host:        "local-dev",
+		Daily: []UsageRollupRow{
+			{Day: today, Kind: "claude", Model: "claude-opus-4-6", Repo: "agent-coord", Input: 1000, Output: 500, Turns: 2, Cost: 0.2, HasCost: true},
+		},
+		Last24h: []UsageRollupRow{
+			{Day: today, Kind: "claude", Model: "claude-opus-4-6", Repo: "agent-coord", Input: 1000, Output: 500, Turns: 2, Cost: 0.2, HasCost: true},
+		},
+	}
+
+	t.Run("navChanged-fastpath-schedules-resync-for-unloaded-fleet-sessions-jobs", func(t *testing.T) {
+		// Case A: User toggled Local -> Fleet while a local usage refresh was in flight.
+		m := newColdTestModel(now, true, []string{"local", "peer-a"})
+		m.tab = tuiTabUsage
+		m.localRollup = &localRL
+		m.snap.loadedFleet = false
+		var lastScan int64
+		m.applyUsageMsg(tuiUsageMsg{
+			seq:         1,
+			by:          "agent",
+			sinceLbl:    "7d",
+			fleet:       false, // in-flight refresh was for Local; user toggled to Fleet
+			localRollup: &localRL,
+			now:         now,
+		}, 1, &lastScan)
+		if !m.usageNeedsResync {
+			t.Fatal("expected usageNeedsResync=true when navChanged hits rollup fast-path with fleetEnabled && !loadedFleet")
+		}
+
+		// Case B: User changed window on 4:Sessions while a 7d refresh was in flight.
+		mSess := newColdTestModel(now, false, []string{"local"})
+		mSess.tab = tuiTabSessions
+		mSess.winIdx = 2 // 30d
+		mSess.localRollup = &localRL
+		mSess.applyUsageMsg(tuiUsageMsg{
+			seq:         1,
+			by:          "agent",
+			sinceLbl:    "7d",
+			fleet:       false,
+			localRollup: &localRL,
+			now:         now,
+		}, 1, &lastScan)
+		if !mSess.usageNeedsResync {
+			t.Fatal("expected usageNeedsResync=true when navChanged hits rollup fast-path on 4:Sessions with mismatched linkedSince")
+		}
+
+		// Case C: User changed window on 5:Jobs while a 7d refresh was in flight.
+		mJobs := newColdTestModel(now, false, []string{"local"})
+		mJobs.tab = tuiTabLeases
+		mJobs.winIdx = 2 // 30d
+		mJobs.localRollup = &localRL
+		mJobs.applyUsageMsg(tuiUsageMsg{
+			seq:         1,
+			by:          "agent",
+			sinceLbl:    "7d",
+			fleet:       false,
+			localRollup: &localRL,
+			now:         now,
+		}, 1, &lastScan)
+		if !mJobs.usageNeedsResync {
+			t.Fatal("expected usageNeedsResync=true when navChanged hits rollup fast-path on 5:Jobs with mismatched jobsSince")
+		}
+	})
+
+	t.Run("overview-active-header-shows-error-not-loading-after-timeout", func(t *testing.T) {
+		m := newColdTestModel(now, false, []string{"local"})
+		m.snap.loadedStatus = true
+		m.snap.status = map[string]any{
+			"capacity": map[string]any{"cores": 12.0, "mem": float64(64 * GiB)},
+			"free":     map[string]any{"cores": 12.0, "mem": float64(64 * GiB)},
+			"leases":   []any{},
+		}
+		var lastScan int64
+		m.applyUsageMsg(tuiUsageMsg{
+			seq:      1,
+			sinceLbl: "7d",
+			timedOut: true,
+			errMsg:   "refresh timed out after 8s",
+			fleet:    false,
+		}, 1, &lastScan)
+
+		m.tab = tuiTabOverview
+		plain := stripANSI(m.renderFrame(150, 42, false))
+		var activeHeader string
+		for _, ln := range strings.Split(plain, "\n") {
+			if strings.Contains(ln, "Active Leases & Live Sessions") {
+				activeHeader = ln
+				break
+			}
+		}
+		if activeHeader == "" {
+			t.Fatalf("could not find Active Leases & Live Sessions header in:\n%s", plain)
+		}
+		if strings.Contains(activeHeader, "loading") {
+			t.Errorf("Active header must NOT show 'loading' above timeout error body: %q", activeHeader)
+		}
+		if !strings.Contains(activeHeader, "error") {
+			t.Errorf("Active header should show 'error' on timeout: %q", activeHeader)
+		}
+		if !strings.Contains(plain, "refresh timed out after 8s") {
+			t.Errorf("Active body should show timeout error:\n%s", plain)
+		}
+	})
+
+	t.Run("jobs-tab-excludes-stale-recent-jobs-when-leases-active-and-jobs-pending", func(t *testing.T) {
+		m := sampleTuiModel(now)
+		m.tab = tuiTabLeases
+		m.snap.status = map[string]any{
+			"capacity": map[string]any{"cores": 12.0, "mem": float64(64 * GiB)},
+			"free":     map[string]any{"cores": 8.0, "mem": float64(56 * GiB)},
+			"leases": []any{
+				map[string]any{"id": "L101", "agent": "claude-1", "cores": 4.0, "mem": float64(8 * GiB), "label": "active job"},
+			},
+		}
+		m.snap.recentJobs = []TuiJobSummary{
+			{ID: "J-old-1", Agent: "claude-1", State: "DONE", Label: "stale 7d job"},
+			{ID: "J-old-2", Agent: "codex-1", State: "DONE", Label: "stale 7d job 2"},
+		}
+		m.snap.loadedJobs = true
+		m.snap.jobsSince = "7d"
+		// Switch window to 30d -> jobsSince ("7d") no longer matches current scope ("30d"), so recentJobs are unrendered.
+		m.winIdx = 2 // 30d
+		if rc := m.rowCount(tuiTabLeases); rc != 1 {
+			t.Fatalf("rowCount(tuiTabLeases) with 1 active lease and out-of-scope recentJobs = %d, want 1", rc)
+		}
+		m.cursor[tuiTabLeases] = 1 // index that used to point at stale J-old-1
+		if _, ok := m.selectedJobSummary(); ok {
+			t.Fatal("selectedJobSummary() must NOT return an unrendered out-of-scope recent job")
+		}
+		m.cursor[tuiTabLeases] = 0
+		got, ok := m.selectedJobSummary()
+		if !ok || got.ID != "L101" {
+			t.Fatalf("selectedJobSummary() at index 0 = (%+v, %v), want active lease L101", got, ok)
+		}
+	})
+}

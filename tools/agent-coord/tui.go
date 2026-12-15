@@ -1222,6 +1222,11 @@ func (m *tuiModel) applyUsageMsg(msg tuiUsageMsg, curSeq uint64, lastScanAt *int
 		((msg.by != "" || msg.sinceLbl != "") && (msg.agent != m.filterAgent() || msg.fleet != m.fleetEnabled || msg.hostFilter != m.hostFilter))
 	if navChanged {
 		if m.usageBy() != "pr" && !m.showBedside && !m.hasLegacyOnlinePeer() && m.recomputeUsageFromRollups(msg.now) {
+			if (m.fleetEnabled && !m.snap.loadedFleet) ||
+				(m.tab == tuiTabSessions && !m.linkedScopeMatches()) ||
+				(m.tab == tuiTabLeases && !m.jobsScopeMatches()) {
+				m.usageNeedsResync = true
+			}
 			if m.notice == "refreshing..." {
 				m.notice = ""
 			}
@@ -2147,10 +2152,17 @@ func (m *tuiModel) activateSelected() (requery bool, refresh bool, forceQuota bo
 	return false, false, false
 }
 
+func (m *tuiModel) visibleRecentJobs() []TuiJobSummary {
+	if !m.snap.loadedJobs || !m.jobsScopeMatches() || (m.fleetEnabled && !m.snap.loadedFleet) {
+		return nil
+	}
+	return m.activeRecentJobs()
+}
+
 func (m *tuiModel) selectedJobSummary() (TuiJobSummary, bool) {
 	leases := m.activeLeases()
 	waiting := m.activeQueue()
-	recent := m.activeRecentJobs()
+	recent := m.visibleRecentJobs()
 	idx := m.cursor[tuiTabLeases]
 	if idx < 0 {
 		return TuiJobSummary{}, false
@@ -2495,13 +2507,7 @@ func (m *tuiModel) rowCount(tab tuiTab) int {
 	case tuiTabLeases:
 		leases := m.activeLeases()
 		waiting := m.activeQueue()
-		recent := m.activeRecentJobs()
-		if len(leases) == 0 && len(waiting) == 0 && len(recent) == 0 {
-			return 0
-		}
-		if len(leases) == 0 && len(waiting) == 0 && (!m.snap.loadedJobs || !m.jobsScopeMatches() || (m.fleetEnabled && !m.snap.loadedFleet)) {
-			return 0
-		}
+		recent := m.visibleRecentJobs()
 		return len(leases) + len(waiting) + len(recent)
 	default:
 		return 0
@@ -4276,30 +4282,34 @@ func (m *tuiModel) renderOverviewBlocks(width, height int, pal tuiPalette) []tui
 		actTitle = "Active" + fleetTag
 		actNote = ""
 	}
-	actStatusLoading := !m.snap.loadedStatus && (!m.fleetEnabled || m.fleetIncludesLocal())
-	actLiveLoading := !m.snap.loadedLive && (!m.fleetEnabled || m.fleetIncludesLocal())
+	incLocal := !m.fleetEnabled || m.fleetIncludesLocal()
+	actStatusLoading := incLocal && !m.snap.loadedStatus
+	actLiveLoading := incLocal && !m.snap.loadedLive
 	actFleetLoading := m.fleetEnabled && !m.snap.loadedFleet
 	actJobsLoading := m.fleetEnabled && !m.snap.loadedJobs
-	if actStatusLoading || actLiveLoading || actFleetLoading || actJobsLoading {
-		if len(m.activeLeases()) == 0 && len(m.activeFleetLive()) == 0 && (!m.fleetEnabled || len(m.activeRecentJobs()) == 0) {
+	actFleetAllDown := m.fleetEnabled && m.fleetAllOffline() && m.snap.fleetErr != ""
+	actLocalStatusFailed := incLocal && m.snap.loadedStatus && m.snap.status == nil && m.snap.statusErr != ""
+	actHasRows := len(m.activeLeases()) > 0 || len(m.activeFleetLive()) > 0 || (m.fleetEnabled && len(m.visibleRecentJobs()) > 0)
+	if !actHasRows {
+		if actFleetAllDown || m.snap.jobsErr != "" {
+			actNote = "error"
+		} else if actStatusLoading || actLiveLoading || actFleetLoading || actJobsLoading {
 			if compact {
 				actNote = "..."
 			} else {
 				actNote = "loading..."
 			}
-		} else if actFleetLoading {
-			if compact {
-				actNote = "fleet…"
-			} else {
-				actNote = "local · loading fleet..."
-			}
-		} else if !compact {
-			actNote = "loading... │ " + actNote
-		}
-	} else if len(m.activeLeases()) == 0 && len(m.activeFleetLive()) == 0 && (!m.fleetEnabled || len(m.activeRecentJobs()) == 0) {
-		if (m.snap.status == nil && m.snap.statusErr != "" && (!m.fleetEnabled || m.fleetIncludesLocal())) || (m.fleetEnabled && m.fleetAllOffline() && m.snap.fleetErr != "") {
+		} else if actLocalStatusFailed {
 			actNote = "error"
 		}
+	} else if actFleetLoading && m.snap.fleetErr == "" {
+		if compact {
+			actNote = "fleet…"
+		} else {
+			actNote = "local · loading fleet..."
+		}
+	} else if (actStatusLoading || actLiveLoading || actJobsLoading) && !compact && !actFleetAllDown && m.snap.jobsErr == "" {
+		actNote = "loading... │ " + actNote
 	}
 	actLines := m.buildActiveActivityLines(width-4, actMax, pal)
 	blocks = append(blocks, tuiVBlock{
@@ -5247,18 +5257,18 @@ func (m *tuiModel) buildActiveActivityLines(innerW, maxRows int, pal tuiPalette)
 		jobsLoading := m.fleetEnabled && !m.snap.loadedJobs
 		fleetAllDown := m.fleetEnabled && m.fleetAllOffline() && m.snap.fleetErr != ""
 		localStatusFailed := incLocal && m.snap.loadedStatus && m.snap.status == nil && m.snap.statusErr != ""
-		if (statusLoading || liveLoading || fleetLoading || jobsLoading) && !fleetAllDown && m.snap.jobsErr == "" {
+		if fleetAllDown {
+			rows = append(rows, " "+pal.red+"Error: "+truncateRunes(m.snap.fleetErr, max(12, innerW-9))+pal.reset)
+		} else if m.snap.jobsErr != "" {
+			rows = append(rows, " "+pal.red+"Error: "+truncateRunes(m.snap.jobsErr, max(12, innerW-9))+pal.reset)
+		} else if statusLoading || liveLoading || fleetLoading || jobsLoading {
 			if fleetLoading {
 				rows = append(rows, " "+pal.yellow+"Loading fleet leases & live sessions..."+pal.reset)
 			} else {
 				rows = append(rows, " "+pal.yellow+"Loading leases & live sessions..."+pal.reset)
 			}
-		} else if fleetAllDown {
-			rows = append(rows, " "+pal.red+"Error: "+truncateRunes(m.snap.fleetErr, max(12, innerW-9))+pal.reset)
 		} else if localStatusFailed {
 			rows = append(rows, " "+pal.red+"Coordinator error: "+truncateRunes(m.snap.statusErr, max(12, innerW-21))+pal.reset)
-		} else if m.snap.jobsErr != "" {
-			rows = append(rows, " "+pal.red+"Error: "+truncateRunes(m.snap.jobsErr, max(12, innerW-9))+pal.reset)
 		} else {
 			rows = append(rows, " "+pal.dim+"No active leases or recent sessions."+pal.reset)
 		}
@@ -7234,10 +7244,7 @@ func (m *tuiModel) renderLeasesBlocks(width, height int, pal tuiPalette) []tuiVB
 	locks := m.activeLocks()
 	jobsPending := !m.snap.loadedJobs || !m.jobsScopeMatches() || (m.fleetEnabled && !m.snap.loadedFleet)
 	statusPending := !m.snap.loadedStatus && (!m.fleetEnabled || m.fleetIncludesLocal())
-	var recent []TuiJobSummary
-	if !jobsPending {
-		recent = m.activeRecentJobs()
-	}
+	recent := m.visibleRecentJobs()
 	defHost := m.displayLocalHost()
 
 	type lRow struct {

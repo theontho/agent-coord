@@ -98,6 +98,8 @@ func tuiDiscoverPRLogsWithErr(dataDir string, prNum int, notes ...string) ([]tui
 				addPath(filepath.Join(logsDir, name))
 			}
 		}
+	} else if fi, serr := os.Stat(logsDir); serr == nil && !fi.IsDir() {
+		dirErr = fmt.Sprintf("read %s: not a directory", logsDir)
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		dirErr = err.Error()
 	}
