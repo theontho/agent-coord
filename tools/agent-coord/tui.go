@@ -8404,20 +8404,7 @@ func cmdTUI(a *Args) error {
 		peers := append([]string(nil), m.fleetPeers...)
 		isRemote := job.Host != "" && !isLocalFleetTarget(job.Host)
 		if isRemote {
-			endTS := job.EndTS
-			if endTS <= 0 {
-				endTS = int64(nowFn())
-			}
-			startTS := job.StartTS
-			if startTS <= 0 {
-				if job.WallSec > 0 {
-					startTS = endTS - int64(math.Ceil(job.WallSec))
-				} else {
-					startTS = endTS - 60
-				}
-			}
-			if _, _, _, hit := remoteBedsideCacheGet(job.Host, "job", job.ID, startTS, endTS, job.Active); hit {
-				s := FetchJobTimeSeriesWithPeers(tuiCtx, job, w, hostCores, hostMem, peers)
+			if s, hit := tryCachedRemoteJobTimeSeries(job, w, hostCores, hostMem); hit {
 				m.jobViewSeries = &s
 				if m.notice == "reloading job telemetry..." {
 					m.notice = ""
@@ -8447,10 +8434,7 @@ func cmdTUI(a *Args) error {
 		peers := append([]string(nil), m.fleetPeers...)
 		isRemote := sess.Host != "" && !isLocalFleetTarget(sess.Host)
 		if isRemote {
-			startTS, endTS := sessionTimeBounds(sess)
-			isActive := endTS > 0 && int64(nowFn())-endTS <= 300
-			if _, _, _, hit := remoteBedsideCacheGet(sess.Host, "session", sess.Session, startTS, endTS, isActive); hit {
-				s := BuildSessionTimeSeriesWithPeers(tuiCtx, tr, sess, w, hostCores, hostMem, peers)
+			if s, hit := tryCachedRemoteSessionTimeSeries(sess, w, hostCores, hostMem); hit {
 				m.sessionViewSeries = &s
 				if m.notice == "reloading session telemetry..." {
 					m.notice = ""

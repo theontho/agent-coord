@@ -779,3 +779,83 @@ func TestBedsideStdioConnSubprocessLifecycleAndErrors(t *testing.T) {
 		t.Fatal("hung stdio subprocess was not reaped promptly")
 	}
 }
+
+func TestRemoteBedsideCachedFastPathNeverDials(t *testing.T) {
+	savedHost := fleetHostnameFn
+	savedRemoteQuery := remoteBedsideHistoryQueryFn
+	savedLocalHist := jobViewHistoryQueryFn
+	savedNow := remoteBedsideNowFn
+	savedCoreNow := nowFn
+	clearRemoteBedsideCache()
+	resetFleetHostnameCache()
+	t.Cleanup(func() {
+		fleetHostnameFn = savedHost
+		remoteBedsideHistoryQueryFn = savedRemoteQuery
+		jobViewHistoryQueryFn = savedLocalHist
+		remoteBedsideNowFn = savedNow
+		nowFn = savedCoreNow
+		clearRemoteBedsideCache()
+		resetFleetHostnameCache()
+	})
+	fleetHostnameFn = func() (string, error) { return "mac-work.local", nil }
+
+	curTime := time.Date(2026, 12, 14, 15, 0, 0, 0, time.UTC)
+	remoteBedsideNowFn = func() time.Time { return curTime }
+	nowFn = func() float64 { return float64(curTime.Unix()) }
+
+	remoteBedsideHistoryQueryFn = func(_ context.Context, _ string, _, _ int64, _ uint32, _ []string) (*BedsideHistory, BedsideInfo, error) {
+		t.Fatal("cache-only synchronous fast path must NEVER dial remote bedside")
+		return nil, BedsideInfo{}, errors.New("unexpected remote dial")
+	}
+	jobViewHistoryQueryFn = func(_ context.Context, _ string, _, _ int64, _ uint32, _ []string) (*BedsideHistory, error) {
+		t.Fatal("cache-only synchronous fast path must NEVER dial local bedside")
+		return nil, errors.New("unexpected local dial")
+	}
+
+	job := TuiJobSummary{
+		ID: "L555", Host: "lin-omarchy", State: "DONE",
+		StartTS: curTime.Unix() - 300, EndTS: curTime.Unix() - 60, WallSec: 240,
+	}
+	sess := LinkedSession{
+		Host: "lin-omarchy", Kind: "codex", Session: "sess-fast-1",
+		FirstTS: curTime.Unix() - 600, LastTS: curTime.Unix() - 120,
+		TotalUsage: TokenUsage{Input: 2000, Output: 500, Turns: 3},
+	}
+
+	// 1. Cold cache misses cleanly with zero dials.
+	if _, hit := tryCachedRemoteJobTimeSeries(job, 100, 0, 0); hit {
+		t.Fatal("expected cold job cache miss")
+	}
+	if _, hit := tryCachedRemoteSessionTimeSeries(sess, 100, 0, 0); hit {
+		t.Fatal("expected cold session cache miss")
+	}
+
+	// 2. Populated cache serves directly in-memory with zero dials.
+	hist := &BedsideHistory{
+		Start: job.StartTS, Step: 10, NB: 2, Tier: "1s",
+		Series: []BedsideHistorySeries{
+			{Name: "cpu", Scale: 10, Buckets: []BedsideHistoryBucket{{Valid: true, Avg: 50.0}, {Valid: true, Avg: 25.0}}},
+		},
+	}
+	info := BedsideInfo{Host: "lin-omarchy", Cores: 16}
+	remoteBedsideCachePut(job.Host, "job", job.ID, job.StartTS, job.EndTS, false, hist, info, "mac@lin-omarchy.ts.net")
+	remoteBedsideCachePut(sess.Host, "session", sess.Session, sess.FirstTS, sess.LastTS, true, hist, info, "mac@lin-omarchy.ts.net")
+
+	jSer, hit := tryCachedRemoteJobTimeSeries(job, 100, 0, 0)
+	if !hit || !jSer.Loaded || jSer.Err != "" || !near(jSer.CPUMax, 8.0) || jSer.SSHTarget != "mac@lin-omarchy.ts.net" {
+		t.Fatalf("unexpected cached job series: hit=%v %+v", hit, jSer)
+	}
+	sSer, hit := tryCachedRemoteSessionTimeSeries(sess, 100, 0, 0)
+	if !hit || !sSer.Loaded || !sSer.HasHostTelemetry || !near(sSer.HostCPUMax, 8.0) || sSer.SSHTarget != "mac@lin-omarchy.ts.net" {
+		t.Fatalf("unexpected cached session series: hit=%v %+v", hit, sSer)
+	}
+
+	// 3. Expired cache misses cleanly without dialing.
+	curTime = curTime.Add(61 * time.Second)
+	if _, hit := tryCachedRemoteJobTimeSeries(job, 100, 0, 0); hit {
+		t.Fatal("expected expired job cache miss")
+	}
+	if _, hit := tryCachedRemoteSessionTimeSeries(sess, 100, 0, 0); hit {
+		t.Fatal("expected expired session cache miss")
+	}
+}

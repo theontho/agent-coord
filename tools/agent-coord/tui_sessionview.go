@@ -379,11 +379,42 @@ func BuildSessionTimeSeries(ctx context.Context, tr *UsageTracker, sess LinkedSe
 // SSH peers for resolving remote host names to encrypted `bedside connect --stdio`
 // targets over OpenSSH.
 func BuildSessionTimeSeriesWithPeers(ctx context.Context, tr *UsageTracker, sess LinkedSession, width int, hostCores float64, hostMem int64, knownPeers []string) TuiSessionSeries {
+	s, _ := buildSessionTimeSeriesInternal(ctx, tr, sess, width, hostCores, hostMem, knownPeers, false)
+	return s
+}
+
+// tryCachedRemoteSessionTimeSeries serves a remote session's telemetry strictly
+// from the in-memory cache with a single lookup and is guaranteed never to dial SSH.
+func tryCachedRemoteSessionTimeSeries(sess LinkedSession, width int, hostCores float64, hostMem int64) (TuiSessionSeries, bool) {
+	if sess.Host == "" || isLocalFleetTarget(sess.Host) {
+		return TuiSessionSeries{}, false
+	}
+	return buildSessionTimeSeriesInternal(nil, nil, sess, width, hostCores, hostMem, nil, true)
+}
+
+func buildSessionTimeSeriesInternal(ctx context.Context, tr *UsageTracker, sess LinkedSession, width int, hostCores float64, hostMem int64, knownPeers []string, cacheOnly bool) (TuiSessionSeries, bool) {
 	_ = hostMem // reserved for future memory-ceiling scaling
 	if width <= 0 {
 		width = 80
 	}
 	startTS, endTS := sessionTimeBounds(sess)
+	isRemote := sess.Host != "" && !isLocalFleetTarget(sess.Host)
+
+	var preCachedHist *BedsideHistory
+	var preCachedInfo BedsideInfo
+	var preCachedTarget string
+	var preCachedOK bool
+	if cacheOnly {
+		if !isRemote {
+			return TuiSessionSeries{}, false
+		}
+		isActive := endTS > 0 && int64(nowFn())-endTS <= 300
+		preCachedHist, preCachedInfo, preCachedTarget, preCachedOK = remoteBedsideCacheGet(sess.Host, "session", sess.Session, startTS, endTS, isActive)
+		if !preCachedOK {
+			return TuiSessionSeries{}, false
+		}
+	}
+
 	out := TuiSessionSeries{
 		SessionID:   sess.Session,
 		Host:        shortFleetHost(sess.Host),
@@ -396,8 +427,6 @@ func BuildSessionTimeSeriesWithPeers(ctx context.Context, tr *UsageTracker, sess
 		out.TotalSpend = sessionFiniteNonNeg(*sess.TotalUsage.Cost)
 		out.HasCost = true
 	}
-
-	isRemote := sess.Host != "" && !isLocalFleetTarget(sess.Host)
 
 	// 1. Collect matching 15-minute buckets from UsageTracker if available,
 	// unless this session is from a remote host or another root session in the
@@ -729,37 +758,40 @@ func BuildSessionTimeSeriesWithPeers(ctx context.Context, tr *UsageTracker, sess
 	var remoteInfo BedsideInfo
 	var err error
 	if isRemote {
-		sshTarget, rerr := resolveRemoteBedsideSSHTarget(sess.Host, knownPeers)
-		if rerr != nil {
-			out.HostErr = rerr.Error()
-			return out
-		}
-		out.SSHTarget = sshTarget
-
-		isActive := endTS > 0 && int64(nowFn())-endTS <= 300
-		if cachedHist, cachedInfo, cachedTarget, ok := remoteBedsideCacheGet(sess.Host, "session", sess.Session, startTS, endTS, isActive); ok {
-			hist = cachedHist
-			remoteInfo = cachedInfo
-			if cachedTarget != "" {
-				out.SSHTarget = cachedTarget
-			}
+		if preCachedOK {
+			hist = preCachedHist
+			remoteInfo = preCachedInfo
+			out.SSHTarget = preCachedTarget
 		} else {
-			if ctx == nil {
-				var cancel context.CancelFunc
-				ctx, cancel = context.WithTimeout(context.Background(), remoteBedsideFetchTimeout)
-				defer cancel()
-			} else if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-				var cancel context.CancelFunc
-				ctx, cancel = context.WithTimeout(ctx, remoteBedsideFetchTimeout)
-				defer cancel()
-			}
-			hist, remoteInfo, err = remoteBedsideHistoryQueryFn(ctx, sshTarget, startTS, endTS+1, step, metrics)
-			if err != nil {
-				out.HostErr = err.Error()
-				return out
-			}
-			if hist != nil {
-				remoteBedsideCachePut(sess.Host, "session", sess.Session, startTS, endTS, isActive, hist, remoteInfo, sshTarget)
+			isActive := endTS > 0 && int64(nowFn())-endTS <= 300
+			if cachedHist, cachedInfo, cachedTarget, ok := remoteBedsideCacheGet(sess.Host, "session", sess.Session, startTS, endTS, isActive); ok {
+				hist = cachedHist
+				remoteInfo = cachedInfo
+				out.SSHTarget = cachedTarget
+			} else {
+				sshTarget, rerr := resolveRemoteBedsideSSHTarget(sess.Host, knownPeers)
+				if rerr != nil {
+					out.HostErr = rerr.Error()
+					return out, false
+				}
+				out.SSHTarget = sshTarget
+				if ctx == nil {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(context.Background(), remoteBedsideFetchTimeout)
+					defer cancel()
+				} else if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, remoteBedsideFetchTimeout)
+					defer cancel()
+				}
+				hist, remoteInfo, err = remoteBedsideHistoryQueryFn(ctx, sshTarget, startTS, endTS+1, step, metrics)
+				if err != nil {
+					out.HostErr = err.Error()
+					return out, false
+				}
+				if hist != nil {
+					remoteBedsideCachePut(sess.Host, "session", sess.Session, startTS, endTS, isActive, hist, remoteInfo, sshTarget)
+				}
 			}
 		}
 		if remoteInfo.Cores > 0 {
@@ -778,12 +810,12 @@ func BuildSessionTimeSeriesWithPeers(ctx context.Context, tr *UsageTracker, sess
 		hist, err = jobViewHistoryQueryFn(ctx, "", startTS, endTS+1, step, metrics)
 		if err != nil {
 			out.HostErr = err.Error()
-			return out
+			return out, false
 		}
 	}
 	if hist == nil {
 		out.HostErr = "empty history response"
-		return out
+		return out, false
 	}
 
 	out.HostTier = hist.Tier
@@ -869,7 +901,7 @@ func BuildSessionTimeSeriesWithPeers(ctx context.Context, tr *UsageTracker, sess
 	}
 
 	out.HasHostTelemetry = len(out.HostCPUCores) > 0 || len(out.HostMemBytes) > 0 || len(out.HostPowerW) > 0
-	return out
+	return out, true
 }
 
 func sessionViewMakeSubagentItem(sub LinkedSubagent, childJobCount int, collapsed bool) TuiSessionTreeItem {

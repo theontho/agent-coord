@@ -530,6 +530,20 @@ func FetchJobTimeSeries(ctx context.Context, job TuiJobSummary, targetCols int, 
 // [job.StartTS, job.EndTS+1], using knownPeers for short-host -> SSH target
 // resolution and an in-memory TTL cache for instant round-trip navigation.
 func FetchJobTimeSeriesWithPeers(ctx context.Context, job TuiJobSummary, targetCols int, hostCores float64, hostMemBytes int64, knownPeers []string) TuiJobSeries {
+	s, _ := fetchJobTimeSeriesInternal(ctx, job, targetCols, hostCores, hostMemBytes, knownPeers, false)
+	return s
+}
+
+// tryCachedRemoteJobTimeSeries serves a remote job's telemetry strictly from
+// the in-memory cache with a single lookup and is guaranteed never to dial SSH.
+func tryCachedRemoteJobTimeSeries(job TuiJobSummary, targetCols int, hostCores float64, hostMemBytes int64) (TuiJobSeries, bool) {
+	if job.Host == "" || isLocalFleetTarget(job.Host) {
+		return TuiJobSeries{}, false
+	}
+	return fetchJobTimeSeriesInternal(nil, job, targetCols, hostCores, hostMemBytes, nil, true)
+}
+
+func fetchJobTimeSeriesInternal(ctx context.Context, job TuiJobSummary, targetCols int, hostCores float64, hostMemBytes int64, knownPeers []string, cacheOnly bool) (TuiJobSeries, bool) {
 	_ = hostMemBytes // reserved for future host-memory ceiling normalization
 	out := TuiJobSeries{
 		JobID:  job.ID,
@@ -570,20 +584,20 @@ func FetchJobTimeSeriesWithPeers(ctx context.Context, job TuiJobSummary, targetC
 	var err error
 	isRemote := job.Host != "" && !isLocalFleetTarget(job.Host)
 	if isRemote {
-		sshTarget, rerr := resolveRemoteBedsideSSHTarget(job.Host, knownPeers)
-		if rerr != nil {
-			out.Err = rerr.Error()
-			return out
-		}
-		out.SSHTarget = sshTarget
-
 		if cachedHist, cachedInfo, cachedTarget, ok := remoteBedsideCacheGet(job.Host, "job", job.ID, startTS, endTS, job.Active); ok {
 			hist = cachedHist
 			remoteInfo = cachedInfo
-			if cachedTarget != "" {
-				out.SSHTarget = cachedTarget
-			}
+			out.SSHTarget = cachedTarget
 		} else {
+			if cacheOnly {
+				return TuiJobSeries{}, false
+			}
+			sshTarget, rerr := resolveRemoteBedsideSSHTarget(job.Host, knownPeers)
+			if rerr != nil {
+				out.Err = rerr.Error()
+				return out, false
+			}
+			out.SSHTarget = sshTarget
 			if ctx == nil {
 				ctx = context.Background()
 			}
@@ -595,7 +609,7 @@ func FetchJobTimeSeriesWithPeers(ctx context.Context, job TuiJobSummary, targetC
 			hist, remoteInfo, err = remoteBedsideHistoryQueryFn(ctx, sshTarget, startTS, endTS+1, step, metrics)
 			if err != nil {
 				out.Err = err.Error()
-				return out
+				return out, false
 			}
 			if hist != nil {
 				remoteBedsideCachePut(job.Host, "job", job.ID, startTS, endTS, job.Active, hist, remoteInfo, sshTarget)
@@ -606,6 +620,9 @@ func FetchJobTimeSeriesWithPeers(ctx context.Context, job TuiJobSummary, targetC
 			hostCores = float64(remoteInfo.Cores)
 		}
 	} else {
+		if cacheOnly {
+			return TuiJobSeries{}, false
+		}
 		if ctx == nil {
 			ctx = context.Background()
 		}
@@ -617,12 +634,12 @@ func FetchJobTimeSeriesWithPeers(ctx context.Context, job TuiJobSummary, targetC
 		hist, err = jobViewHistoryQueryFn(ctx, "", startTS, endTS+1, step, metrics)
 		if err != nil {
 			out.Err = err.Error()
-			return out
+			return out, false
 		}
 	}
 	if hist == nil {
 		out.Err = "empty history response"
-		return out
+		return out, false
 	}
 
 	out.Tier = hist.Tier
@@ -719,7 +736,7 @@ func FetchJobTimeSeriesWithPeers(ctx context.Context, job TuiJobSummary, targetC
 		out.GPUMaxPct = mx
 	}
 
-	return out
+	return out, true
 }
 
 // TuiJobViewState holds interactive UI state for RenderFullScreenJobViewWithState.
