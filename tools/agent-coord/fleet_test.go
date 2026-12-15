@@ -1362,7 +1362,9 @@ func TestMergeFleetQuotasSmartDedupAndNoiseSuppression(t *testing.T) {
 		t.Fatalf("identical unnamed 0-window stubs = %+v", stubMerged)
 	}
 
-	// Identified info row (Account != "") is NOT suppressed by an unidentified healthy quota.
+	// Default-named wins==0 info row (even with non-empty Account) IS suppressed
+	// when any host has a healthy wins>0 quota for that provider, while an
+	// explicitly configured custom account (Name != Provider) is preserved.
 	identifiedMerged := MergeFleetQuotas([]fleetHostQuotas{
 		{
 			host: "mahyar-pro-14", local: true,
@@ -1371,11 +1373,19 @@ func TestMergeFleetQuotasSmartDedupAndNoiseSuppression(t *testing.T) {
 		},
 		{
 			host: "lin-omarchy", local: false,
-			quotas: []AccountQuota{{Name: "grok", Provider: "grok", Account: "personal-id", Status: "info", Source: "live", FetchedAt: now, Note: "plan usage unavailable"}},
+			quotas: []AccountQuota{
+				{Name: "grok", Provider: "grok", Account: "personal-id", Status: "info", Source: "live", FetchedAt: now, Note: "plan usage unavailable"},
+				{Name: "grok-work", Provider: "grok", Account: "work-id", Status: "info", Source: "live", FetchedAt: now, Note: "plan usage unavailable"},
+			},
 		},
 	})
 	if len(identifiedMerged) != 2 {
-		t.Fatalf("identified info row must not be suppressed by unnamed quota: got %d (%+v)", len(identifiedMerged), identifiedMerged)
+		t.Fatalf("expected healthy grok + custom grok-work (suppressing default-named info row), got %d (%+v)", len(identifiedMerged), identifiedMerged)
+	}
+	for _, q := range identifiedMerged {
+		if q.Name == "grok" && len(q.Windows) == 0 {
+			t.Fatalf("default-named wins==0 info row with Account should have been suppressed: %+v", identifiedMerged)
+		}
 	}
 
 	// Forwarded/peer-adopted named quota collapses with its origin while host-local
@@ -1436,6 +1446,9 @@ func TestDefaultPullFleetPeerQuotas(t *testing.T) {
 				Accounts: []AccountQuota{
 					{Name: "claude", Provider: "claude", Account: "a@b.com", Status: "ok", Source: "oauth-api", FetchedAt: now - 10,
 						Windows: []QuotaWindow{{Name: "5h", Remaining: 80}}},
+					// Peer-borrowed entry must be filtered out on pull so it never boomerangs.
+					{Name: "agy", Provider: "agy", Status: "ok", Source: "cached@other-peer", FetchedAt: now - 100,
+						Windows: []QuotaWindow{{Group: "Gemini Models", Name: "weekly", Remaining: 50, ResetsAt: now + 86400}}},
 				},
 			})
 			return append([]byte("Welcome to macOS\n"), payload...), nil
@@ -1454,6 +1467,330 @@ func TestDefaultPullFleetPeerQuotas(t *testing.T) {
 	}
 	if len(got) != 1 || got[0].host != "mahyar-pro-14" || len(got[0].quotas) != 1 || got[0].quotas[0].Provider != "claude" {
 		t.Fatalf("defaultPullFleetPeerQuotas = %+v", got)
+	}
+}
+
+func TestMergeFleetQuotasLiveScreenshotScenariosAndAnchorMatching(t *testing.T) {
+	now := int64(1797310987)
+	resetGemWeekly := int64(1797789889)
+	resetClaudeWeekly := int64(1797849709)
+	resetGem5hOld := int64(1797293089) // expired / prior 5h rolling window
+	resetGem5hNew := int64(1797311089) // rolled over +18000s (5h)
+
+	// 1. Live screenshot bug 1a: Two direct agy snapshots from different hosts where
+	//    the short 5h window rolled over (+5h) while both weekly anchor windows match
+	//    -> collapses to the single fresher direct snapshot.
+	agyRollover := MergeFleetQuotas([]fleetHostQuotas{
+		{
+			host: "MacBookPro", local: true,
+			quotas: []AccountQuota{{
+				Name: "agy", Provider: "agy", Status: "ok", Source: "live", FetchedAt: now,
+				Windows: []QuotaWindow{
+					{Group: "Gemini Models", Name: "weekly", Remaining: 32.1, WindowSec: 604800, ResetsAt: resetGemWeekly},
+					{Group: "Gemini Models", Name: "5h", Remaining: 55.6, WindowSec: 18000, ResetsAt: resetGem5hNew},
+					{Group: "Claude and GPT models", Name: "weekly", Remaining: 50, WindowSec: 604800, ResetsAt: resetClaudeWeekly},
+					{Group: "Claude and GPT models", Name: "5h", Remaining: 100, WindowSec: 18000, ResetsAt: 0},
+				},
+			}},
+		},
+		{
+			host: "lin-omarchy", local: false,
+			quotas: []AccountQuota{{
+				Name: "agy", Provider: "agy", Status: "ok", Source: "cached", FetchedAt: now - 21001,
+				Windows: []QuotaWindow{
+					{Group: "Gemini Models", Name: "weekly", Remaining: 44.8, WindowSec: 604800, ResetsAt: resetGemWeekly + 15},
+					{Group: "Gemini Models", Name: "5h", Remaining: 65.1, WindowSec: 18000, ResetsAt: resetGem5hOld},
+					{Group: "Claude and GPT models", Name: "weekly", Remaining: 50, WindowSec: 604800, ResetsAt: resetClaudeWeekly - 10},
+					{Group: "Claude and GPT models", Name: "5h", Remaining: 100, WindowSec: 18000, ResetsAt: 0},
+				},
+			}},
+		},
+	})
+	if len(agyRollover) != 1 || agyRollover[0].Source != "live" || agyRollover[0].FetchedAt != now {
+		t.Fatalf("5h rollover with matching weekly anchors should collapse to 1 freshest agy, got %+v", agyRollover)
+	}
+
+	// 1b. Unused 5h window (ResetsAt==0) becoming active (ResetsAt>0) while weekly anchors match -> collapses to 1.
+	agy5hActivated := MergeFleetQuotas([]fleetHostQuotas{
+		{
+			host: "MacBookPro", local: true,
+			quotas: []AccountQuota{{
+				Name: "agy", Provider: "agy", Status: "ok", Source: "live", FetchedAt: now,
+				Windows: []QuotaWindow{
+					{Group: "Gemini Models", Name: "weekly", Remaining: 32.1, ResetsAt: resetGemWeekly},
+					{Group: "Gemini Models", Name: "5h", Remaining: 55.6, ResetsAt: resetGem5hNew},
+					{Group: "Claude and GPT models", Name: "weekly", Remaining: 45, ResetsAt: resetClaudeWeekly},
+					{Group: "Claude and GPT models", Name: "5h", Remaining: 90, ResetsAt: now + 17000},
+				},
+			}},
+		},
+		{
+			host: "lin-big-omarchy", local: false,
+			quotas: []AccountQuota{{
+				Name: "agy", Provider: "agy", Status: "ok", Source: "cached", FetchedAt: now - 1000,
+				Windows: []QuotaWindow{
+					{Group: "Gemini Models", Name: "weekly", Remaining: 35, ResetsAt: resetGemWeekly},
+					{Group: "Gemini Models", Name: "5h", Remaining: 60, ResetsAt: resetGem5hOld},
+					{Group: "Claude and GPT models", Name: "weekly", Remaining: 50, ResetsAt: resetClaudeWeekly},
+					{Group: "Claude and GPT models", Name: "5h", Remaining: 100, ResetsAt: 0},
+				},
+			}},
+		},
+	})
+	if len(agy5hActivated) != 1 || agy5hActivated[0].Source != "live" {
+		t.Fatalf("5h transitioning 0->active with matching weekly anchors should collapse to 1, got %+v", agy5hActivated)
+	}
+
+	// 1c. Live screenshot bug 1b: Remote peer echoes peer-borrowed cached@mahyar-pro-14
+	//     back to MacBookPro (OS hostname != Tailscale alias mahyar-pro-14) -> dropped as
+	//     cross-host echo and never duplicated even if only a short window existed!
+	agyBoomerang := MergeFleetQuotas([]fleetHostQuotas{
+		{
+			host: "MacBookPro", local: true,
+			quotas: []AccountQuota{{
+				Name: "agy", Provider: "agy", Status: "ok", Source: "live", FetchedAt: now,
+				Windows: []QuotaWindow{
+					{Group: "Gemini Models", Name: "5h", Remaining: 55.6, WindowSec: 18000, ResetsAt: resetGem5hNew},
+				},
+			}},
+		},
+		{
+			host: "lin-omarchy", local: false,
+			quotas: []AccountQuota{{
+				Name: "agy", Provider: "agy", Status: "ok", Source: "cached@mahyar-pro-14", FetchedAt: now - 21001,
+				Windows: []QuotaWindow{
+					{Group: "Gemini Models", Name: "5h", Remaining: 65.1, WindowSec: 18000, ResetsAt: resetGem5hOld},
+				},
+			}},
+		},
+	})
+	if len(agyBoomerang) != 1 || agyBoomerang[0].Source != "live" {
+		t.Fatalf("peer-borrowed boomerang echo should be dropped, got %+v", agyBoomerang)
+	}
+
+	// 1d. Direct observation beats peer-borrowed snapshot on exact FetchedAt tie.
+	directTie := MergeFleetQuotas([]fleetHostQuotas{
+		{
+			host: "lin-omarchy", local: true,
+			quotas: []AccountQuota{{
+				Name: "agy", Provider: "agy", Status: "ok", Source: "cached@mahyar-pro-14", FetchedAt: now,
+				Windows: []QuotaWindow{{Group: "Gemini Models", Name: "weekly", Remaining: 50, ResetsAt: resetGemWeekly}},
+			}},
+		},
+		{
+			host: "mahyar-pro-14", local: false,
+			quotas: []AccountQuota{{
+				Name: "agy", Provider: "agy", Status: "ok", Source: "live", FetchedAt: now,
+				Windows: []QuotaWindow{{Group: "Gemini Models", Name: "weekly", Remaining: 50, ResetsAt: resetGemWeekly}},
+			}},
+		},
+	})
+	if len(directTie) != 1 || directTie[0].Source != "live@mahyar-pro-14" {
+		t.Fatalf("expected direct live@mahyar-pro-14 to beat borrowed cached@mahyar-pro-14 on tie, got %+v", directTie)
+	}
+
+	// 2. Live screenshot bug 2: grok Premium (wins=1) on Mac + grok status=info (wins=0)
+	//    with non-empty local auth Account on lin-omarchy -> collapses to 1 grok Premium.
+	grokMerged := MergeFleetQuotas([]fleetHostQuotas{
+		{
+			host: "MacBookPro", local: true,
+			quotas: []AccountQuota{{
+				Name: "grok", Provider: "grok", Account: "grok|user_01TESTEXAMPLE",
+				Plan: "Premium", Status: "ok", Source: "live", FetchedAt: now,
+				Windows: []QuotaWindow{{Name: "weekly", Remaining: 100, WindowSec: 604800, ResetsAt: now + 593336}},
+			}},
+		},
+		{
+			host: "lin-omarchy", local: false,
+			quotas: []AccountQuota{{
+				Name: "grok", Provider: "grok", Account: "grok-user@example.com",
+				Status: "info", Source: "cached", FetchedAt: now - 20980,
+				Note: "plan usage unavailable via CLI (run /usage in grok)",
+			}},
+		},
+	})
+	if len(grokMerged) != 1 || grokMerged[0].Plan != "Premium" || len(grokMerged[0].Windows) != 1 {
+		t.Fatalf("live grok screenshot scenario should collapse to 1 Premium row, got %+v", grokMerged)
+	}
+
+	// 3. Distinct accounts MUST stay separate:
+	//    - two agy accounts with different weekly resets (even if one weekly group matches!)
+	//    - two 5h-only accounts with different 5h resets (no long anchor)
+	//    - two healthy wins>0 grok accounts with distinct Account IDs
+	//    - codex prolite vs codex free
+	//    - explicitly configured custom [quota.accounts.work] (Name != Provider) even with wins==0
+	distinctAgy := MergeFleetQuotas([]fleetHostQuotas{
+		{
+			host: "MacBookPro", local: true,
+			quotas: []AccountQuota{{
+				Name: "agy", Provider: "agy", Status: "ok", Source: "live", FetchedAt: now,
+				Windows: []QuotaWindow{
+					{Group: "Gemini Models", Name: "weekly", Remaining: 50, WindowSec: 604800, ResetsAt: resetGemWeekly},
+					{Group: "Gemini Models", Name: "5h", Remaining: 80, WindowSec: 18000, ResetsAt: resetGem5hNew},
+					{Group: "Claude and GPT models", Name: "weekly", Remaining: 50, WindowSec: 604800, ResetsAt: resetClaudeWeekly},
+				},
+			}},
+		},
+		{
+			host: "lin-omarchy", local: false,
+			quotas: []AccountQuota{{
+				Name: "agy", Provider: "agy", Status: "ok", Source: "live", FetchedAt: now,
+				Windows: []QuotaWindow{
+					{Group: "Gemini Models", Name: "weekly", Remaining: 50, WindowSec: 604800, ResetsAt: resetGemWeekly},
+					{Group: "Gemini Models", Name: "5h", Remaining: 80, WindowSec: 18000, ResetsAt: resetGem5hNew},
+					// Conflicting long anchor window -> must NOT collapse!
+					{Group: "Claude and GPT models", Name: "weekly", Remaining: 50, WindowSec: 604800, ResetsAt: resetClaudeWeekly + 3600},
+				},
+			}},
+		},
+	})
+	if len(distinctAgy) != 2 {
+		t.Fatalf("two agy accounts with conflicting weekly anchor collapsed: got %d (%+v)", len(distinctAgy), distinctAgy)
+	}
+
+	distinct5hOnly := MergeFleetQuotas([]fleetHostQuotas{
+		{
+			host: "MacBookPro", local: true,
+			quotas: []AccountQuota{{
+				Name: "agy", Provider: "agy", Status: "ok", Source: "live", FetchedAt: now,
+				Windows: []QuotaWindow{{Name: "5h", Remaining: 80, WindowSec: 18000, ResetsAt: resetGem5hNew}},
+			}},
+		},
+		{
+			host: "lin-omarchy", local: false,
+			quotas: []AccountQuota{{
+				Name: "agy", Provider: "agy", Status: "ok", Source: "live", FetchedAt: now,
+				Windows: []QuotaWindow{{Name: "5h", Remaining: 80, WindowSec: 18000, ResetsAt: resetGem5hOld}},
+			}},
+		},
+	})
+	if len(distinct5hOnly) != 2 {
+		t.Fatalf("two 5h-only accounts with diverging resets collapsed: got %d (%+v)", len(distinct5hOnly), distinct5hOnly)
+	}
+
+	distinctHealthyAndCustom := MergeFleetQuotas([]fleetHostQuotas{
+		{
+			host: "MacBookPro", local: true,
+			quotas: []AccountQuota{
+				{Name: "codex", Provider: "codex", Account: "acct-free", Plan: "free", Status: "ok", Source: "oauth-api", FetchedAt: now,
+					Windows: []QuotaWindow{{Name: "monthly", Remaining: 100, ResetsAt: now + 864000}}},
+				{Name: "grok", Provider: "grok", Account: "grok-acct-1", Plan: "Premium", Status: "ok", Source: "live", FetchedAt: now,
+					Windows: []QuotaWindow{{Name: "weekly", Remaining: 90, ResetsAt: now + 500000}}},
+				{Name: "work", Provider: "grok", Account: "work@example.com", Status: "info", Source: "live", FetchedAt: now,
+					Note: "plan usage unavailable via CLI"},
+			},
+		},
+		{
+			host: "lin-omarchy", local: false,
+			quotas: []AccountQuota{
+				{Name: "codex", Provider: "codex", Account: "acct-prolite", Plan: "prolite", Status: "ok", Source: "oauth-api", FetchedAt: now,
+					Windows: []QuotaWindow{{Name: "5h", Remaining: 65, ResetsAt: now + 9000}}},
+				{Name: "grok", Provider: "grok", Account: "grok-acct-2", Plan: "Premium", Status: "ok", Source: "live", FetchedAt: now,
+					Windows: []QuotaWindow{{Name: "weekly", Remaining: 85, ResetsAt: now + 500000}}},
+			},
+		},
+	})
+	if len(distinctHealthyAndCustom) != 5 {
+		t.Fatalf("expected 5 distinct entries (2 codex + 2 healthy grok + 1 custom work), got %d: %+v", len(distinctHealthyAndCustom), distinctHealthyAndCustom)
+	}
+}
+
+func TestCollectFleetFiltersPeerBorrowedBoomerangQuotas(t *testing.T) {
+	resetFleetHostnameCache()
+	resetFleetConfigHostsCache()
+	resetFleetPeerQuotaMemCache()
+	t.Cleanup(func() {
+		resetFleetHostnameCache()
+		resetFleetConfigHostsCache()
+		resetFleetPeerQuotaMemCache()
+	})
+
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("USERPROFILE", dir)
+
+	now := int64(1797310987)
+	setConst(t, &fleetHostnameFn, func() (string, error) { return "MacBookPro.localdomain", nil })
+	setConst(t, &fleetLocalCollectFn, func(_ context.Context, _ *ElasticConfig, _ FleetOptions, n int64) fleetHostResult {
+		return fleetHostResult{
+			summary: FleetHostSummary{Host: "MacBookPro", Local: true, Online: true, FetchedAt: n},
+			quotas: []AccountQuota{
+				{
+					Name: "agy", Provider: "agy", Status: "ok", Source: "live", FetchedAt: now,
+					Windows: []QuotaWindow{
+						{Group: "Gemini Models", Name: "weekly", Remaining: 32.1, WindowSec: 604800, ResetsAt: 1797789889},
+						{Group: "Gemini Models", Name: "5h", Remaining: 55.6, WindowSec: 18000, ResetsAt: 1797311089},
+					},
+				},
+				{
+					Name: "grok", Provider: "grok", Account: "grok|user_01", Plan: "Premium", Status: "ok", Source: "live", FetchedAt: now,
+					Windows: []QuotaWindow{{Name: "weekly", Remaining: 100, WindowSec: 604800, ResetsAt: 1797904323}},
+				},
+			},
+		}
+	})
+	setConst(t, &fleetSSHRunFn, func(_ context.Context, host string, _ ...string) ([]byte, error) {
+		payload := map[string]any{
+			"status": nil,
+			"usage":  UsageReport{SinceSec: 604800, By: "agent"},
+			"daily":  []UsageRow{},
+			"repos":  []UsageRow{},
+			"quotas": QuotaReport{
+				FetchedAt: now - 10,
+				Accounts: []AccountQuota{
+					// Stale peer-borrowed echo of MacBookPro's Tailscale alias mahyar-pro-14!
+					{
+						Name: "agy", Provider: "agy", Status: "ok", Source: "cached@mahyar-pro-14", FetchedAt: now - 21001,
+						Windows: []QuotaWindow{
+							{Group: "Gemini Models", Name: "weekly", Remaining: 44.8, WindowSec: 604800, ResetsAt: 1797789889},
+							{Group: "Gemini Models", Name: "5h", Remaining: 65.1, WindowSec: 18000, ResetsAt: 1797293089},
+						},
+					},
+					// Linux's own grok info row with non-empty Account
+					{
+						Name: "grok", Provider: "grok", Account: "grok-user@example.com", Status: "info", Source: "cached", FetchedAt: now - 20980,
+						Note: "plan usage unavailable via CLI (run /usage in grok)",
+					},
+					// Linux's own direct codex prolite quota (MUST survive!)
+					{
+						Name: "codex", Provider: "codex", Account: "acct-prolite", Plan: "prolite", Status: "ok", Source: "cached", FetchedAt: now - 30,
+						Windows: []QuotaWindow{{Name: "5h", Remaining: 75, WindowSec: 18000, ResetsAt: now + 9000}},
+					},
+				},
+			},
+		}
+		return json.Marshal(payload)
+	})
+
+	snap := CollectFleet(context.Background(), nil, FleetOptions{
+		Hosts: []string{"local", "mac@lin-omarchy.taile584c3.ts.net"},
+		Now:   now,
+	})
+	if len(snap.Quotas) != 3 {
+		t.Fatalf("expected 3 clean quotas (1 agy, 1 codex prolite, 1 grok Premium), got %d: %+v", len(snap.Quotas), snap.Quotas)
+	}
+	byProv := map[string]AccountQuota{}
+	for _, q := range snap.Quotas {
+		byProv[q.Provider] = q
+	}
+	if byProv["agy"].Source != "live" || byProv["agy"].FetchedAt != now {
+		t.Fatalf("expected MacBookPro live agy, got %+v", byProv["agy"])
+	}
+	if byProv["grok"].Plan != "Premium" || len(byProv["grok"].Windows) != 1 {
+		t.Fatalf("expected MacBookPro grok Premium, got %+v", byProv["grok"])
+	}
+	if byProv["codex"].Plan != "prolite" || byProv["codex"].Source != "cached@lin-omarchy" {
+		t.Fatalf("expected lin-omarchy direct codex prolite, got %+v", byProv["codex"])
+	}
+
+	// Verify fleetPeerQuotaMem did NOT record lin-omarchy's peer-borrowed agy echo.
+	fleetPeerQuotaMemMu.RLock()
+	entry := fleetPeerQuotaMem["mac@lin-omarchy.taile584c3.ts.net"]
+	fleetPeerQuotaMemMu.RUnlock()
+	for _, q := range entry.quotas {
+		if isPeerBorrowedQuota(q) {
+			t.Fatalf("fleetPeerQuotaMem recorded peer-borrowed echo: %+v", q)
+		}
 	}
 }
 

@@ -147,8 +147,9 @@ func recordFleetPeerQuotas(entries []fleetHostQuotas) {
 		if e.local || strings.TrimSpace(e.host) == "" {
 			continue
 		}
-		cloned := make([]AccountQuota, len(e.quotas))
-		for i, q := range e.quotas {
+		direct := filterDirectQuotas(e.quotas)
+		cloned := make([]AccountQuota, len(direct))
+		for i, q := range direct {
 			cloned[i] = cloneAccountQuota(q)
 		}
 		key := strings.ToLower(strings.TrimSpace(e.host))
@@ -908,10 +909,11 @@ func collectRemoteFleetHost(ctx context.Context, host string, opts FleetOptions,
 
 	dailyRows := parseUsageRowsJSON(payload.Daily)
 	repoRows := parseUsageRowsJSON(payload.Repos)
-	quotas := parseQuotasJSON(payload.Quotas)
+	rawQuotas := parseQuotasJSON(payload.Quotas)
+	quotas := filterDirectQuotas(rawQuotas)
 	hasRollup := payload.Rollup != nil && payload.Rollup.Version == usageRollupVersion
 
-	hasAny := payload.Status != nil || hasRollup || payload.Usage != nil || len(dailyRows) > 0 || len(repoRows) > 0 || len(quotas) > 0
+	hasAny := payload.Status != nil || hasRollup || payload.Usage != nil || len(dailyRows) > 0 || len(repoRows) > 0 || len(rawQuotas) > 0
 	if !hasAny {
 		if err != nil {
 			res.summary.Error = err.Error()
@@ -1228,6 +1230,39 @@ func tagQuotaSourceHost(src, host string) string {
 	return src + "@" + short
 }
 
+// quotaSourceHost returns the peer host suffix after the last "@" in src,
+// or "" if src does not carry a peer host provenance tag.
+func quotaSourceHost(src string) string {
+	idx := strings.LastIndex(src, "@")
+	if idx < 0 || idx+1 >= len(src) {
+		return ""
+	}
+	return strings.TrimSpace(src[idx+1:])
+}
+
+// isPeerBorrowedQuota reports whether a quota snapshot was adopted from another
+// peer (its Source carries an "@<host>" provenance suffix) rather than directly
+// observed by the host reporting it.
+func isPeerBorrowedQuota(q AccountQuota) bool {
+	return quotaSourceHost(q.Source) != ""
+}
+
+// filterDirectQuotas removes peer-borrowed quota entries (Source containing
+// "@<peer>") so a host never re-exports borrowed snapshots as its own quotas.
+func filterDirectQuotas(quotas []AccountQuota) []AccountQuota {
+	if len(quotas) == 0 {
+		return nil
+	}
+	out := make([]AccountQuota, 0, len(quotas))
+	for _, q := range quotas {
+		if isPeerBorrowedQuota(q) {
+			continue
+		}
+		out = append(out, q)
+	}
+	return out
+}
+
 // markQuotaSourceCached transitions a quota Source to "cached" while preserving
 // any "@<peer>" host suffix so peer provenance is never lost across cache reads.
 func markQuotaSourceCached(src string) string {
@@ -1254,6 +1289,11 @@ func fleetQuotaWinnerBetter(cand, cur fleetQuotaWinner) bool {
 	if cand.quota.FetchedAt != cur.quota.FetchedAt {
 		return cand.quota.FetchedAt > cur.quota.FetchedAt
 	}
+	candDirect := !isPeerBorrowedQuota(cand.quota)
+	curDirect := !isPeerBorrowedQuota(cur.quota)
+	if candDirect != curDirect {
+		return candDirect
+	}
 	candHasAcct := cand.acct != ""
 	curHasAcct := cur.acct != ""
 	if candHasAcct != curHasAcct {
@@ -1262,19 +1302,42 @@ func fleetQuotaWinnerBetter(cand, cur fleetQuotaWinner) bool {
 	if cand.local != cur.local {
 		return cand.local
 	}
-	candOrig := !strings.Contains(cand.quota.Source, "@")
-	curOrig := !strings.Contains(cur.quota.Source, "@")
-	if candOrig != curOrig {
-		return candOrig
-	}
 	return cand.host < cur.host
+}
+
+type quotaWindowKey struct {
+	group string
+	name  string
 }
 
 type quotaWindowFingerprint struct {
 	group     string
 	name      string
 	unlimited bool
+	windowSec int64
 	resetsAt  int64
+}
+
+func effectiveQuotaWindowSec(w QuotaWindow) int64 {
+	if w.WindowSec > 0 {
+		return w.WindowSec
+	}
+	return inferQuotaWindowSec(w.Name)
+}
+
+func isShortRollingQuotaWindow(name string, winSec int64) bool {
+	if winSec > 0 {
+		return winSec < 86400
+	}
+	s := strings.ToLower(strings.TrimSpace(name))
+	if i := strings.IndexByte(s, ' '); i > 0 {
+		s = s[:i]
+	}
+	return s == "session" || strings.HasSuffix(s, "/session")
+}
+
+func isLongAnchorQuotaWindow(winSec int64) bool {
+	return winSec >= 86400
 }
 
 func normalizeQuotaWindowFingerprints(wins []QuotaWindow) []quotaWindowFingerprint {
@@ -1284,6 +1347,7 @@ func normalizeQuotaWindowFingerprints(wins []QuotaWindow) []quotaWindowFingerpri
 			group:     strings.ToLower(strings.TrimSpace(w.Group)),
 			name:      strings.ToLower(strings.TrimSpace(w.Name)),
 			unlimited: w.Unlimited,
+			windowSec: effectiveQuotaWindowSec(w),
 			resetsAt:  w.ResetsAt,
 		}
 	}
@@ -1302,10 +1366,51 @@ func normalizeQuotaWindowFingerprints(wins []QuotaWindow) []quotaWindowFingerpri
 	return out
 }
 
+func sameQuotaWindowPair(wa, wb quotaWindowFingerprint) (matchedEvidence, matchedLong, shortMismatch, ok bool) {
+	if wa.unlimited != wb.unlimited {
+		return false, false, false, false
+	}
+	if wa.unlimited && wb.unlimited {
+		return true, false, false, true
+	}
+	winSec := wa.windowSec
+	if wb.windowSec > winSec {
+		winSec = wb.windowSec
+	}
+	isShort := isShortRollingQuotaWindow(wa.name, winSec)
+	isLong := isLongAnchorQuotaWindow(winSec)
+	if wa.resetsAt > 0 && wb.resetsAt > 0 {
+		diff := wa.resetsAt - wb.resetsAt
+		if diff < 0 {
+			diff = -diff
+		}
+		if diff <= fleetQuotaResetToleranceSec {
+			return true, isLong, false, true
+		}
+		if isShort {
+			return false, false, true, true
+		}
+		return false, false, false, false
+	}
+	if wa.resetsAt == 0 && wb.resetsAt == 0 {
+		return false, false, false, true
+	}
+	if isShort {
+		return false, false, true, true
+	}
+	return false, false, false, false
+}
+
 // sameQuotaSubscription reports whether two quotas for the same provider have
-// matching Plan and matching window fingerprints (same normalized window names
-// and ResetsAt timestamps within ±120s, or both unlimited), with at least one
-// window providing shared-subscription evidence (ResetsAt > 0 or Unlimited).
+// matching Plan and matching window fingerprints:
+//   - All long anchor / non-short windows (duration >= 24h or unknown duration)
+//     must exist on both snapshots and match (same unlimited flag, and ResetsAt
+//     within ±120s or both 0). Any conflicting long anchor window rejects a match.
+//   - Short rolling windows (< 24h such as 5h or session) may roll over, expire,
+//     transition between unused (0) and active (>0), or be omitted on one
+//     snapshot when at least one long anchor window matches within ±120s.
+//   - Snapshots with only short windows still match when all short windows
+//     match within ±120s, and remain separate when their resets diverge.
 func sameQuotaSubscription(a, b AccountQuota) bool {
 	pa := strings.ToLower(strings.TrimSpace(a.Provider))
 	if pa == "" {
@@ -1321,38 +1426,100 @@ func sameQuotaSubscription(a, b AccountQuota) bool {
 	if strings.ToLower(strings.TrimSpace(a.Plan)) != strings.ToLower(strings.TrimSpace(b.Plan)) {
 		return false
 	}
-	if len(a.Windows) == 0 || len(a.Windows) != len(b.Windows) {
+	if len(a.Windows) == 0 || len(b.Windows) == 0 {
 		return false
 	}
 	fa := normalizeQuotaWindowFingerprints(a.Windows)
 	fb := normalizeQuotaWindowFingerprints(b.Windows)
-	hasEvidence := false
-	for i := range fa {
-		if fa[i].group != fb[i].group || fa[i].name != fb[i].name {
-			return false
+
+	// Index by normalized (group, name); fall back to strict positional comparison
+	// if either snapshot contains duplicate (group, name) entries.
+	mapA := make(map[quotaWindowKey]quotaWindowFingerprint, len(fa))
+	dupKey := false
+	for _, w := range fa {
+		k := quotaWindowKey{group: w.group, name: w.name}
+		if _, exists := mapA[k]; exists {
+			dupKey = true
+			break
 		}
-		if fa[i].unlimited && fb[i].unlimited {
-			hasEvidence = true
-			continue
-		}
-		if fa[i].unlimited != fb[i].unlimited {
-			return false
-		}
-		if fa[i].resetsAt > 0 && fb[i].resetsAt > 0 {
-			diff := fa[i].resetsAt - fb[i].resetsAt
-			if diff < 0 {
-				diff = -diff
+		mapA[k] = w
+	}
+	mapB := make(map[quotaWindowKey]quotaWindowFingerprint, len(fb))
+	if !dupKey {
+		for _, w := range fb {
+			k := quotaWindowKey{group: w.group, name: w.name}
+			if _, exists := mapB[k]; exists {
+				dupKey = true
+				break
 			}
-			if diff > fleetQuotaResetToleranceSec {
+			mapB[k] = w
+		}
+	}
+
+	hasEvidence := false
+	longMatched := 0
+	shortMismatch := false
+
+	if dupKey {
+		if len(fa) != len(fb) {
+			return false
+		}
+		for i := range fa {
+			if fa[i].group != fb[i].group || fa[i].name != fb[i].name {
 				return false
 			}
-			hasEvidence = true
-			continue
+			ev, lm, sm, ok := sameQuotaWindowPair(fa[i], fb[i])
+			if !ok {
+				return false
+			}
+			if ev {
+				hasEvidence = true
+			}
+			if lm {
+				longMatched++
+			}
+			if sm {
+				shortMismatch = true
+			}
 		}
-		if fa[i].resetsAt == 0 && fb[i].resetsAt == 0 {
-			continue
+	} else {
+		for k, wa := range mapA {
+			wb, okB := mapB[k]
+			if !okB {
+				if isShortRollingQuotaWindow(wa.name, wa.windowSec) && !wa.unlimited {
+					shortMismatch = true
+					continue
+				}
+				return false
+			}
+			ev, lm, sm, ok := sameQuotaWindowPair(wa, wb)
+			if !ok {
+				return false
+			}
+			if ev {
+				hasEvidence = true
+			}
+			if lm {
+				longMatched++
+			}
+			if sm {
+				shortMismatch = true
+			}
 		}
-		return false
+		for k, wb := range mapB {
+			if _, okA := mapA[k]; okA {
+				continue
+			}
+			if isShortRollingQuotaWindow(wb.name, wb.windowSec) && !wb.unlimited {
+				shortMismatch = true
+				continue
+			}
+			return false
+		}
+	}
+
+	if shortMismatch {
+		return longMatched > 0
 	}
 	return hasEvidence
 }
@@ -1368,20 +1535,26 @@ func sameEmptyQuotaStub(a, b AccountQuota) bool {
 }
 
 // MergeFleetQuotas deduplicates account quotas across hosts:
+//   - Drops remote cross-host peer-borrowed echoes (e.g. a remote peer returning
+//     "cached@<other-host>" that it adopted from elsewhere).
+//   - Default-named entries (Name == "" || Name == Provider) with wins==0
+//     non-healthy status (info/unavailable/error) are suppressed whenever ANY
+//     host has a healthy wins>0 quota for that provider, even if the wins==0
+//     entry has a non-empty Account.
 //   - Known non-empty Account: deduplicates by (Provider, Account), preferring
-//     highest quality (non-error with windows) and freshest FetchedAt.
-//   - Default unnamed empty-Account entries (Name == "" || Name == Provider):
-//     suppresses inferior wins==0 noise (info/unavailable/error) whenever any
-//     host has a healthy wins>0 quota for that provider, and deduplicates
-//     same-subscription entries whose Plan and window fingerprints match
-//     (normalized window names & ResetsAt within ±120s, or both unlimited).
-//   - Distinct plans, distinct ResetsAt timestamps, and explicitly named
-//     configured accounts (Name != Provider) remain separate.
+//     highest quality (non-error with windows), freshest FetchedAt, and direct
+//     observations over peer-borrowed snapshots.
+//   - Default unnamed empty-Account entries deduplicate same-subscription entries
+//     whose Plan and window fingerprints match (including across short rolling
+//     window rollovers when long anchor windows match within ±120s).
+//   - Distinct plans, distinct long anchor ResetsAt timestamps, distinct healthy
+//     known accounts, and explicitly named configured accounts (Name != Provider)
+//     remain separate.
 //
 // Remote winners have their Source annotated with "@<host>".
 func fleetQuotaOriginHost(w fleetQuotaWinner) string {
-	if idx := strings.LastIndex(w.quota.Source, "@"); idx >= 0 && idx+1 < len(w.quota.Source) {
-		if h := strings.ToLower(shortFleetHost(w.quota.Source[idx+1:])); h != "" {
+	if orig := quotaSourceHost(w.quota.Source); orig != "" {
+		if h := strings.ToLower(shortFleetHost(orig)); h != "" {
 			return h
 		}
 	}
@@ -1399,6 +1572,15 @@ func MergeFleetQuotas(byHost []fleetHostQuotas) []AccountQuota {
 
 	for _, entry := range byHost {
 		for _, q := range entry.quotas {
+			// Drop remote peer-borrowed echoes (e.g. a peer re-exporting
+			// "cached@<other-host>" adopted earlier from another machine).
+			// Preserves already-tagged entries grouped under their own origin host
+			// (such as from tuiMergeFleetAndLocalQuotas).
+			if !entry.local && isPeerBorrowedQuota(q) {
+				if orig := quotaSourceHost(q.Source); orig != "" && !fleetHostsMatch(orig, entry.host) {
+					continue
+				}
+			}
 			prov := strings.ToLower(strings.TrimSpace(q.Provider))
 			if prov == "" {
 				prov = strings.ToLower(strings.TrimSpace(q.Name))
@@ -1430,11 +1612,11 @@ func MergeFleetQuotas(byHost []fleetHostQuotas) []AccountQuota {
 
 	var acctPass, namedPass, unnamedPass []candEntry
 	for _, c := range all {
-		// Suppress inferior default unnamed empty-account wins==0 noise
-		// (info/unavailable/error) whenever any host has healthy wins>0 windows
-		// for that provider. Identified accounts (acct != "") are never suppressed
-		// provider-wide and instead reconcile by (Provider, Account) in Pass A.
-		if c.isDefaultName && c.winner.acct == "" && len(c.winner.quota.Windows) == 0 && providerHasHealthy[c.winner.prov] {
+		// Suppress inferior default-named wins==0 noise (info/unavailable/error)
+		// whenever any host has a healthy wins>0 quota for that provider, even
+		// when the wins==0 entry carries a local Account identifier. Explicitly
+		// configured custom accounts (Name != Provider) are preserved.
+		if c.isDefaultName && len(c.winner.quota.Windows) == 0 && c.winner.quality < 3 && providerHasHealthy[c.winner.prov] {
 			continue
 		}
 		switch {
@@ -1650,7 +1832,7 @@ func defaultPullFleetPeerQuotas(ctx context.Context, peers []string, timeout tim
 			if err != nil && len(bytes.TrimSpace(raw)) == 0 {
 				return
 			}
-			qs := parsePeerQuotasOutput(raw)
+			qs := filterDirectQuotas(parsePeerQuotasOutput(raw))
 			results[idx] = fleetHostQuotas{
 				host:   host,
 				local:  false,

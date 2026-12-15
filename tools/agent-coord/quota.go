@@ -324,6 +324,10 @@ func inferQuotaWindowSec(name string) int64 {
 		return 7 * 86400
 	case s == "monthly" || s == "month" || s == "premium_interactions" || s == "chat" || s == "completions":
 		return 30 * 86400
+	case strings.HasSuffix(s, "d"):
+		if n, err := strconv.ParseInt(strings.TrimSuffix(s, "d"), 10, 64); err == nil && n > 0 {
+			return n * 86400
+		}
 	case strings.HasSuffix(s, "h"):
 		if n, err := strconv.ParseInt(strings.TrimSuffix(s, "h"), 10, 64); err == nil && n > 0 {
 			return n * 3600
@@ -1881,7 +1885,7 @@ func localQuotaIdentity(tgt quotaTarget, prev *AccountQuota, localLimits map[str
 		}
 		account = readGeminiActiveAccount(geminiDirWithOverride(homeDir(), override))
 	}
-	if prev != nil && !strings.Contains(prev.Source, "@") {
+	if prev != nil && !isPeerBorrowedQuota(*prev) {
 		if account == "" {
 			account = strings.TrimSpace(prev.Account)
 		}
@@ -1938,7 +1942,6 @@ func selectPeerQuotaForTarget(tgt quotaTarget, localAcct, localPlan string, peer
 		q           AccountQuota
 		host        string
 		isQuotaHost bool
-		origDirect  bool
 	}
 	var best peerMatch
 	found := false
@@ -1949,6 +1952,12 @@ func selectPeerQuotaForTarget(tgt quotaTarget, localAcct, localPlan string, peer
 		}
 		isQH := quotaHost != "" && fleetHostsMatch(ph.host, quotaHost)
 		for _, pq := range ph.quotas {
+			// Never adopt a peer-borrowed snapshot ("...@<other-host>"); only adopt
+			// direct observations from the host that fetched them to prevent stale
+			// boomerang echoes across the fleet.
+			if isPeerBorrowedQuota(pq) {
+				continue
+			}
 			if !strings.EqualFold(strings.TrimSpace(pq.Provider), tgt.provider) {
 				continue
 			}
@@ -1961,18 +1970,15 @@ func selectPeerQuotaForTarget(tgt quotaTarget, localAcct, localPlan string, peer
 			if !peerQuotaMatchesLocal(tgt, localAcct, localPlan, pq) {
 				continue
 			}
-			origDirect := !strings.Contains(pq.Source, "@")
 			cand := peerMatch{
 				q:           pq,
 				host:        ph.host,
 				isQuotaHost: isQH,
-				origDirect:  origDirect,
 			}
 			better := !found ||
 				cand.q.FetchedAt > best.q.FetchedAt ||
 				(cand.q.FetchedAt == best.q.FetchedAt && cand.isQuotaHost && !best.isQuotaHost) ||
-				(cand.q.FetchedAt == best.q.FetchedAt && cand.isQuotaHost == best.isQuotaHost && cand.origDirect && !best.origDirect) ||
-				(cand.q.FetchedAt == best.q.FetchedAt && cand.isQuotaHost == best.isQuotaHost && cand.origDirect == best.origDirect && cand.host < best.host)
+				(cand.q.FetchedAt == best.q.FetchedAt && cand.isQuotaHost == best.isQuotaHost && cand.host < best.host)
 			if better {
 				best = cand
 				found = true
