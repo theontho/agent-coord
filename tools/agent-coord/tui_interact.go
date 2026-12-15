@@ -497,10 +497,11 @@ func tuiRedactSnapshot(snap tuiSnapshot, level int, usageBy string) (tuiSnapshot
 	if len(snap.usage.Rows) > 0 {
 		rows := make([]UsageRow, len(snap.usage.Rows))
 		copy(rows, snap.usage.Rows)
+		rowBy := firstNonEmpty(snap.usage.By, usageBy)
 		for i := range rows {
-			if usageBy == "repo" {
+			if rowBy == "repo" || usageBy == "repo" {
 				rows[i].Key = r.repo(rows[i].Key)
-			} else if usageBy == "host" {
+			} else if rowBy == "host" || usageBy == "host" {
 				rows[i].Key = r.host(rows[i].Key)
 			}
 			if len(rows[i].Hosts) > 0 {

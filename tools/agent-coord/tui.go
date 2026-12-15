@@ -671,6 +671,7 @@ type tuiUsageMsg struct {
 	rep         UsageReport
 	by          string
 	agent       string
+	hostFilter  string
 	sinceLbl    string
 	fleet       bool
 	linked      LinkedUsageReport
@@ -769,7 +770,7 @@ func (m *tuiModel) applyUsageMsg(msg tuiUsageMsg, curSeq uint64, lastScanAt *int
 	// selection so legacy peers or PR/bedside views are never dropped.
 	navChanged := (msg.by != "" && msg.by != m.usageBy()) ||
 		(msg.sinceLbl != "" && msg.sinceLbl != m.sinceLabel()) ||
-		((msg.by != "" || msg.sinceLbl != "") && (msg.agent != m.filterAgent() || msg.fleet != m.fleetEnabled))
+		((msg.by != "" || msg.sinceLbl != "") && (msg.agent != m.filterAgent() || msg.fleet != m.fleetEnabled || msg.hostFilter != m.hostFilter))
 	if navChanged {
 		if m.usageBy() != "pr" && !m.showBedside && !m.hasLegacyOnlinePeer() && m.recomputeUsageFromRollups(msg.now) {
 			if m.notice == "refreshing..." {
@@ -987,10 +988,14 @@ func newTuiModel(a *Args, cfg *ElasticConfig) *tuiModel {
 		m.winIdx = nearestTuiWindow(*a.Since)
 	}
 	if a.UsageBy != "" {
-		for i, g := range tuiUsageGroups {
-			if g == a.UsageBy {
-				m.groupIdx = i
-				break
+		if a.UsageBy == "host" && !hasRemote {
+			m.groupIdx = 0
+		} else {
+			for i, g := range tuiUsageGroups {
+				if g == a.UsageBy {
+					m.groupIdx = i
+					break
+				}
 			}
 		}
 	}
@@ -1480,8 +1485,12 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 				if m.fleetEnabled {
 					m.notice = "fleet mode: on"
 					if m.snap.fleet != nil {
-						if len(m.snap.fleet.Linked.Sessions) > 0 || len(m.snap.fleet.Linked.PRs) > 0 || !m.fleetIncludesLocal() {
-							m.snap.linked = MergeFleetLinkedReports([]LinkedUsageReport{m.snap.fleet.Linked}, m.sinceSecs(), m.filterAgent())
+						baseLinked := m.snap.fleet.allLinked
+						if len(baseLinked.Sessions) == 0 && len(baseLinked.PRs) == 0 {
+							baseLinked = m.snap.fleet.Linked
+						}
+						if len(baseLinked.Sessions) > 0 || len(baseLinked.PRs) > 0 || !m.fleetIncludesLocal() {
+							m.snap.linked = MergeFleetLinkedReports([]LinkedUsageReport{baseLinked}, m.sinceSecs(), m.filterAgent())
 						}
 						if len(m.snap.fleet.RecentJobs) > 0 || !m.fleetIncludesLocal() {
 							m.snap.recentJobs = m.snap.fleet.RecentJobs
@@ -3271,11 +3280,38 @@ func (m *tuiModel) footerScrollCue(width int, pal tuiPalette) string {
 	return pal.accent + text + pal.reset
 }
 
+func (m *tuiModel) displayFooterNotice() string {
+	notice := m.notice
+	if notice == "" || m.privacy <= 0 {
+		return notice
+	}
+	r := m.redactedRedactor
+	if r == nil {
+		r = newTuiPrivacyRedactor(m.privacy)
+	}
+	if m.hostFilter != "" {
+		notice = strings.ReplaceAll(notice, m.hostFilter, r.host(m.hostFilter))
+		if sh := shortFleetHost(m.hostFilter); sh != "" && sh != m.hostFilter {
+			notice = strings.ReplaceAll(notice, sh, r.host(sh))
+		}
+	}
+	for _, peer := range m.fleetPeers {
+		if peer = strings.TrimSpace(peer); peer != "" && !isLocalFleetTarget(peer) {
+			notice = strings.ReplaceAll(notice, peer, r.host(peer))
+			if sh := shortFleetHost(peer); sh != "" && sh != peer {
+				notice = strings.ReplaceAll(notice, sh, r.host(sh))
+			}
+		}
+	}
+	return r.scrubText(notice)
+}
+
 func (m *tuiModel) renderFooter(width int, pal tuiPalette) string {
 	privHint := "  p:priv"
 	if m.privacy > 0 {
 		privHint = "  p:priv[" + tuiPrivacyLabel(m.privacy) + "]"
 	}
+	noticeText := m.displayFooterNotice()
 	if m.jobViewOpen {
 		backHint := "Esc back"
 		switch m.navStackTopKind() {
@@ -3288,8 +3324,8 @@ func (m *tuiModel) renderFooter(width int, pal tuiPalette) string {
 		if width < 76 {
 			keys = "Esc:back ↵:sess j/k [/] p q"
 		}
-		if m.notice != "" {
-			note := pal.yellow + m.notice + pal.reset
+		if noticeText != "" {
+			note := pal.yellow + noticeText + pal.reset
 			nw := tuiVisibleWidth(note)
 			if maxLeft := width - nw - 2; maxLeft >= 8 {
 				lClip := pal.dim + tuiTrimKeyHints(keys, maxLeft) + pal.reset
@@ -3297,7 +3333,7 @@ func (m *tuiModel) renderFooter(width int, pal tuiPalette) string {
 					return lClip + strings.Repeat(" ", gap) + note
 				}
 			}
-			return pal.yellow + truncateRunes(m.notice, width) + pal.reset
+			return pal.yellow + truncateRunes(noticeText, width) + pal.reset
 		}
 		return pal.dim + tuiTrimKeyHints(keys, width) + pal.reset
 	}
@@ -3313,8 +3349,8 @@ func (m *tuiModel) renderFooter(width int, pal tuiPalette) string {
 		if width < 76 {
 			keys = "Esc:back ↵:open Spc:fold c f s p q"
 		}
-		if m.notice != "" {
-			note := pal.yellow + m.notice + pal.reset
+		if noticeText != "" {
+			note := pal.yellow + noticeText + pal.reset
 			nw := tuiVisibleWidth(note)
 			if maxLeft := width - nw - 2; maxLeft >= 8 {
 				lClip := pal.dim + tuiTrimKeyHints(keys, maxLeft) + pal.reset
@@ -3322,7 +3358,7 @@ func (m *tuiModel) renderFooter(width int, pal tuiPalette) string {
 					return lClip + strings.Repeat(" ", gap) + note
 				}
 			}
-			return pal.yellow + truncateRunes(m.notice, width) + pal.reset
+			return pal.yellow + truncateRunes(noticeText, width) + pal.reset
 		}
 		return pal.dim + tuiTrimKeyHints(keys, width) + pal.reset
 	}
@@ -3417,10 +3453,10 @@ func (m *tuiModel) renderFooter(width int, pal tuiPalette) string {
 	}
 	left := styleKeys(keys)
 	rightBadge := ""
-	if m.notice != "" && scrollCue != "" {
-		rightBadge = pal.yellow + m.notice + pal.reset + " " + scrollCue
-	} else if m.notice != "" {
-		rightBadge = pal.yellow + m.notice + pal.reset
+	if noticeText != "" && scrollCue != "" {
+		rightBadge = pal.yellow + noticeText + pal.reset + " " + scrollCue
+	} else if noticeText != "" {
+		rightBadge = pal.yellow + noticeText + pal.reset
 	} else if scrollCue != "" {
 		rightBadge = scrollCue
 	}
@@ -3431,10 +3467,10 @@ func (m *tuiModel) renderFooter(width int, pal tuiPalette) string {
 			return left + strings.Repeat(" ", gap) + rightBadge
 		}
 		// Keep scroll cue visible alongside truncated notice when both are present.
-		if m.notice != "" && scrollCue != "" {
+		if noticeText != "" && scrollCue != "" {
 			cueW := tuiVisibleWidth(scrollCue)
 			if maxNote := width - cueW - 2; maxNote >= 6 {
-				noteClip := pal.yellow + truncateRunes(m.notice, maxNote) + pal.reset
+				noteClip := pal.yellow + truncateRunes(noticeText, maxNote) + pal.reset
 				gap = width - tuiVisibleWidth(noteClip) - cueW
 				if gap >= 1 {
 					return noteClip + strings.Repeat(" ", gap) + scrollCue
@@ -3442,15 +3478,15 @@ func (m *tuiModel) renderFooter(width int, pal tuiPalette) string {
 			}
 		}
 		// Keep scroll cue visible by trimming left hints cleanly on token boundaries.
-		if m.notice == "" && width-rw-2 >= 8 {
+		if noticeText == "" && width-rw-2 >= 8 {
 			lClip := styleKeys(tuiTrimKeyHints(keys, width-rw-2))
 			gap = width - tuiVisibleWidth(lClip) - rw
 			if gap >= 1 {
 				return lClip + strings.Repeat(" ", gap) + rightBadge
 			}
 		}
-		if m.notice != "" {
-			return pal.yellow + truncateRunes(m.notice, width) + pal.reset
+		if noticeText != "" {
+			return pal.yellow + truncateRunes(noticeText, width) + pal.reset
 		}
 		return rightBadge
 	}
@@ -7142,7 +7178,7 @@ func cmdTUI(a *Args) error {
 				}
 			}
 			tuiSendOrCancel(tuiCtx, usageCh, tuiUsageMsg{
-				seq: seq, rep: rep, by: by, agent: fa, sinceLbl: sinceLbl, fleet: useFleet,
+				seq: seq, rep: rep, by: by, agent: fa, hostFilter: hostFilter, sinceLbl: sinceLbl, fleet: useFleet,
 				linked: linked, bds: bds, brows: brows, berr: berr,
 				allAnal: allAnal, provAnal: provAnal, fleetSnap: fSnap, recentJobs: recJobs,
 				localRollup: &localRL, localLive: localLive, peerRollups: peerRLs,

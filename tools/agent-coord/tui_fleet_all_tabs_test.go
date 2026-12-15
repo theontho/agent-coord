@@ -862,7 +862,8 @@ func TestFleetAllTabsPrivacyRedactionLevel1And2(t *testing.T) {
 			}
 		}
 
-		// Usage by HOST + drilled hostFilter must redact hostnames too!
+		// Usage by HOST + pressing Enter to drill into lin-box-a (sets footer notice with raw hostname)
+		// must redact hostnames in table, title, AND footer notice!
 		m.tab = tuiTabUsage
 		m.groupIdx = tuiUsageGroupIndex("host")
 		m.snap.usage.By = "host"
@@ -870,13 +871,25 @@ func TestFleetAllTabsPrivacyRedactionLevel1And2(t *testing.T) {
 			{Key: "lin-box-a", Total: 40300000, Turns: 140, Hosts: []string{"lin-box-a"}},
 			{Key: "mac-work", Total: 124600000, Turns: 420, Hosts: []string{"mac-work"}},
 		}
-		m.hostFilter = "lin-box-a"
+		m.cursor[tuiTabUsage] = 0
 		m.bumpSnapGen()
 		uHostFrame := stripANSI(m.renderFrame(140, 34, false))
 		assertTuiBoxBordersAligned(t, fmt.Sprintf("usage host privacy=%d", level), uHostFrame, 140, 34)
 		for _, leak := range sensitiveHosts {
 			if strings.Contains(uHostFrame, leak) {
 				t.Fatalf("usage by host privacy=%d leaked %q:\n%s", level, leak, uHostFrame)
+			}
+		}
+		// Drill into lin-box-a via Enter so m.notice = "lin-box-a usage (Esc: back)" is rendered in footer.
+		m.handleKey(tuiKeyEvent{kind: keyEnter})
+		if m.hostFilter != "lin-box-a" || !strings.Contains(m.notice, "lin-box-a") {
+			t.Fatalf("expected Enter to set hostFilter & notice with lin-box-a, got hostFilter=%q notice=%q", m.hostFilter, m.notice)
+		}
+		uDrilledFrame := stripANSI(m.renderFrame(140, 34, false))
+		assertTuiBoxBordersAligned(t, fmt.Sprintf("usage drilled privacy=%d", level), uDrilledFrame, 140, 34)
+		for _, leak := range sensitiveHosts {
+			if strings.Contains(uDrilledFrame, leak) {
+				t.Fatalf("usage drilled privacy=%d leaked %q (title or footer notice):\n%s", level, leak, uDrilledFrame)
 			}
 		}
 
@@ -967,5 +980,74 @@ func TestFleetToggleRestoresStrictlyLocalData(t *testing.T) {
 	sFleetAgain := stripANSI(m.renderFrame(140, 34, false))
 	if !strings.Contains(sFleetAgain, "beta-engine") || !strings.Contains(sFleetAgain, "lin-box-a") {
 		t.Fatalf("toggling fleet back ON did not restore fleet sessions:\n%s", sFleetAgain)
+	}
+}
+
+func TestFleetReviewRegressions(t *testing.T) {
+	now := time.Date(2026, 12, 14, 15, 0, 0, 0, time.UTC).Unix()
+	today := time.Unix(now, 0).Local().Format("2006-01-02")
+
+	// 1. Stale unfiltered applyUsageMsg (hostFilter == "") must NOT overwrite a host-drilled view.
+	m := buildFleetAllTabsTestModel(now, true)
+	m.tab = tuiTabUsage
+	m.groupIdx = 0 // agent
+	m.hostFilter = "lin-box-a"
+	m.drillFromHost = true
+	m.localRollup = &UsageRollup{
+		Version: usageRollupVersion, GeneratedAt: now, Host: "mac-work",
+		Daily: []UsageRollupRow{{Day: today, Kind: "claude", Model: "claude-opus-4-6", Repo: "alpha-app", Input: 1000, Output: 500, Turns: 2}},
+	}
+	m.peerRollups = map[string]UsageRollup{
+		"lin-box-a": {
+			Version: usageRollupVersion, GeneratedAt: now, Host: "lin-box-a",
+			Daily: []UsageRollupRow{{Day: today, Kind: "codex", Model: "gpt-5.4", Repo: "beta-engine", Input: 4000, Output: 1000, Turns: 5}},
+		},
+	}
+	staleMsg := tuiUsageMsg{
+		seq:        1,
+		by:         "agent",
+		agent:      "",
+		hostFilter: "",
+		sinceLbl:   m.sinceLabel(),
+		fleet:      true,
+		rep: UsageReport{
+			By: "agent",
+			Rows: []UsageRow{
+				{Key: "claude", Total: 999999},
+				{Key: "codex", Total: 5000},
+			},
+		},
+		now: now,
+	}
+	var lastScan int64
+	m.applyUsageMsg(staleMsg, 1, &lastScan)
+	if len(m.snap.usage.Rows) != 1 || m.snap.usage.Rows[0].Key != "codex" {
+		t.Fatalf("stale unfiltered applyUsageMsg overwrote host-drilled view: got %+v", m.snap.usage.Rows)
+	}
+
+	// 2. Toggling 'f' ON after changing agent filter while local re-filters from allLinked.
+	m2 := buildFleetAllTabsTestModel(now, true)
+	m2.snap.fleet.allLinked = m2.snap.fleet.Linked // contains claude, codex, grok sessions
+	// Simulate previously filtered Linked containing only codex.
+	m2.snap.fleet.Linked = MergeFleetLinkedReports([]LinkedUsageReport{m2.snap.fleet.allLinked}, 7*86400, "codex")
+	m2.handleKey(tuiKeyEvent{kind: keyChar, ch: 'f'}) // OFF -> local
+	m2.setFilterAgent("grok")
+	m2.handleKey(tuiKeyEvent{kind: keyChar, ch: 'f'}) // ON -> fleet should re-filter from allLinked
+	if len(m2.snap.linked.Sessions) != 1 || m2.snap.linked.Sessions[0].Kind != "grok" || m2.snap.linked.Sessions[0].Host != "lin-box-b" {
+		t.Fatalf("expected fleet ON to re-filter from allLinked for grok, got %+v", m2.snap.linked.Sessions)
+	}
+
+	// 3. newTuiModel with --by host and no remote peers falls back to agent.
+	tmp := t.TempDir()
+	t.Setenv("HOME", tmp)
+	t.Setenv("USERPROFILE", tmp)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, ".config"))
+	t.Setenv("AGENT_COORD_CONFIG", "")
+	t.Setenv("AGENT_COORD_FLEET_HOSTS", "")
+	resetFleetConfigHostsCache()
+	t.Cleanup(resetFleetConfigHostsCache)
+	localM := newTuiModel(&Args{UsageBy: "host"}, &ElasticConfig{})
+	if localM.usageBy() != "agent" {
+		t.Fatalf("expected --by host without remote fleet to fall back to agent, got %q", localM.usageBy())
 	}
 }
