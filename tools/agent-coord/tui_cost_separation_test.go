@@ -829,7 +829,7 @@ func TestCostSeparation_RemoteBedsidePricingAppliedWithoutLocalLeakage(t *testin
 	// 1. Remote host WITH configured EUR electricity price: remote bedside pricing
 	// populates HostPowerCost and HostCurrency on the remote session series.
 	remoteBedsideHistoryQueryFn = func(ctx context.Context, sshTarget string, fromSec, toSec int64, step uint32, metrics []string) (*BedsideHistory, BedsideInfo, error) {
-		return &BedsideHistory{
+		hist := &BedsideHistory{
 			Tier: "1m",
 			Step: 60,
 			Series: []BedsideHistorySeries{
@@ -841,13 +841,15 @@ func TestCostSeparation_RemoteBedsidePricingAppliedWithoutLocalLeakage(t *testin
 					},
 				},
 			},
-		}, BedsideInfo{
+		}
+		info := BedsideInfo{
 			Host:        "remote-eu",
 			Cores:       16,
 			PricePerKWh: 0.30,
 			HasPrice:    true,
 			Currency:    "€",
-		}, nil
+		}
+		return hist, info, nil
 	}
 
 	sess := LinkedSession{
@@ -877,7 +879,7 @@ func TestCostSeparation_RemoteBedsidePricingAppliedWithoutLocalLeakage(t *testin
 	// 2. Remote host WITHOUT configured electricity price: must show Wh without fabricating $0.00.
 	clearRemoteBedsideCache()
 	remoteBedsideHistoryQueryFn = func(ctx context.Context, sshTarget string, fromSec, toSec int64, step uint32, metrics []string) (*BedsideHistory, BedsideInfo, error) {
-		return &BedsideHistory{
+		hist := &BedsideHistory{
 			Tier: "1m",
 			Step: 60,
 			Series: []BedsideHistorySeries{
@@ -886,11 +888,13 @@ func TestCostSeparation_RemoteBedsidePricingAppliedWithoutLocalLeakage(t *testin
 					Buckets: []BedsideHistoryBucket{{Avg: 90.0, Valid: true}},
 				},
 			},
-		}, BedsideInfo{
+		}
+		info := BedsideInfo{
 			Host:     "remote-unpriced",
 			Cores:    8,
 			HasPrice: false,
-		}, nil
+		}
+		return hist, info, nil
 	}
 	sess2 := sess
 	sess2.Host = "remote-unpriced"
