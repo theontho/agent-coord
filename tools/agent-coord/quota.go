@@ -273,6 +273,17 @@ func saveQuotaCache(path string, c *QuotaCache) {
 		return
 	}
 	_ = atomicWriteFile(path, append(data, '\n'), 0o600)
+	if len(c.Accounts) > 0 {
+		accts := make([]AccountQuota, 0, len(c.Accounts))
+		for _, q := range c.Accounts {
+			if q != nil && len(q.Windows) > 0 {
+				accts = append(accts, *q)
+			}
+		}
+		if len(accts) > 0 {
+			_, _ = RecordQuotaHistory(filepath.Dir(path), accts, LocalHostLabel(), int64(nowFn()))
+		}
+	}
 }
 
 func classifyQuota(q *AccountQuota) {
@@ -1698,15 +1709,28 @@ func ingestClaudeQuota(name string) error {
 		return nil // statusLine payload before first response may omit rate_limits
 	}
 	path := claudeStatusLinePath(name)
+	now := int64(nowFn())
 	snap := map[string]any{
-		"fetched_at": int64(nowFn()),
+		"fetched_at": now,
 		"windows":    windows,
 	}
 	encoded, err := json.MarshalIndent(snap, "", "  ")
 	if err != nil {
 		return err
 	}
-	return atomicWriteFile(path, append(encoded, '\n'), 0o600)
+	if err := atomicWriteFile(path, append(encoded, '\n'), 0o600); err != nil {
+		return err
+	}
+	q := AccountQuota{
+		Name:      name,
+		Provider:  "claude",
+		Source:    "statusline",
+		FetchedAt: now,
+		Windows:   windows,
+	}
+	classifyQuota(&q)
+	_, _ = RecordQuotaHistory(filepath.Dir(quotaCachePath()), []AccountQuota{q}, LocalHostLabel(), now)
+	return nil
 }
 
 // ---------------------------------------------------------------- orchestration & CLI
@@ -2136,6 +2160,9 @@ func collectQuotas(cfg *ElasticConfig, providerFilter string, refresh, cachedOnl
 	if cacheChanged {
 		saveQuotaCache(cacheFile, cache)
 	}
+	if !cachedOnly && len(results) > 0 {
+		_, _ = RecordQuotaHistory(filepath.Dir(cacheFile), results, LocalHostLabel(), now)
+	}
 	return QuotaReport{FetchedAt: now, Accounts: results}
 }
 
@@ -2163,6 +2190,9 @@ func formatResetIn(resetsAt, now int64) string {
 func cmdQuota(a *Args) error {
 	if a.IngestClaude {
 		return ingestClaudeQuota(a.Name)
+	}
+	if a.History || a.Events {
+		return cmdQuotaHistory(a)
 	}
 	cfg := loadConfig(ConfigFile)
 	now := int64(nowFn())
