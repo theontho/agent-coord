@@ -962,3 +962,94 @@ func TestTuiFleetQuotaCooperation(t *testing.T) {
 		t.Fatalf("local-only applyQuotaMsg = %+v", m.snap.quotas)
 	}
 }
+
+func TestTuiMergeFleetAndLocalQuotasDedupAndBoomerang(t *testing.T) {
+	now := int64(1797310987)
+	resetGemWeekly := int64(1797789889)
+	resetClaudeWeekly := int64(1797849709)
+
+	// Reproduces both live TUI 3:Quotas duplication bugs:
+	// 1. Stale agy echo ("cached@mahyar-pro-14", expired 5h window) in fleet snapshot
+	//    + fresh direct agy ("live", rolled-over 5h window) on MacBookPro -> collapses to 1 live agy.
+	// 2. Linux grok info (wins==0, non-empty Account) in fleet snapshot
+	//    + fresh live grok Premium (wins==1) on MacBookPro -> collapses to 1 grok Premium.
+	// 3. Distinct codex prolite + custom-named grok-work remain preserved.
+	fleetQ := []AccountQuota{
+		{
+			Name: "agy", Provider: "agy", Status: "ok", Source: "cached@mahyar-pro-14", FetchedAt: now - 21001,
+			Windows: []QuotaWindow{
+				{Group: "Gemini Models", Name: "weekly", Remaining: 44.8, WindowSec: 604800, ResetsAt: resetGemWeekly},
+				{Group: "Gemini Models", Name: "5h", Remaining: 65.1, WindowSec: 18000, ResetsAt: 1797293089},
+				{Group: "Claude and GPT models", Name: "weekly", Remaining: 50, WindowSec: 604800, ResetsAt: resetClaudeWeekly},
+				{Group: "Claude and GPT models", Name: "5h", Remaining: 100, WindowSec: 18000, ResetsAt: 0},
+			},
+		},
+		{
+			Name: "grok", Provider: "grok", Account: "grok-user@example.com", Status: "info", Source: "cached@lin-omarchy",
+			FetchedAt: now - 20980, Note: "plan usage unavailable via CLI (run /usage in grok)",
+		},
+		{
+			Name: "codex", Provider: "codex", Account: "acct-prolite", Plan: "prolite", Status: "ok", Source: "cached@lin-omarchy",
+			FetchedAt: now - 60, Windows: []QuotaWindow{{Name: "5h", Remaining: 70, WindowSec: 18000, ResetsAt: now + 9000}},
+		},
+		{
+			Name: "grok-work", Provider: "grok", Account: "work@example.com", Status: "info", Source: "cached@lin-omarchy",
+			FetchedAt: now - 60, Note: "plan usage unavailable via CLI",
+		},
+		// Self-host tagged entry from an older fleet snapshot must be treated as local (dropped when includeFleetLocal=false).
+		{
+			Name: "agy", Provider: "agy", Status: "ok", Source: "cached@MacBookPro", FetchedAt: now - 30000,
+			Windows: []QuotaWindow{{Group: "Gemini Models", Name: "5h", Remaining: 10, WindowSec: 18000, ResetsAt: 1797200000}},
+		},
+	}
+	localQ := []AccountQuota{
+		{
+			Name: "agy", Provider: "agy", Status: "ok", Source: "live", FetchedAt: now,
+			Windows: []QuotaWindow{
+				{Group: "Gemini Models", Name: "weekly", Remaining: 32.1, WindowSec: 604800, ResetsAt: resetGemWeekly},
+				{Group: "Gemini Models", Name: "5h", Remaining: 55.6, WindowSec: 18000, ResetsAt: 1797311089},
+				{Group: "Claude and GPT models", Name: "weekly", Remaining: 50, WindowSec: 604800, ResetsAt: resetClaudeWeekly},
+				{Group: "Claude and GPT models", Name: "5h", Remaining: 100, WindowSec: 18000, ResetsAt: 0},
+			},
+		},
+		{
+			Name: "grok", Provider: "grok", Account: "grok|user_01TESTEXAMPLE", Plan: "Premium", Status: "ok", Source: "live",
+			FetchedAt: now, Windows: []QuotaWindow{{Name: "weekly", Remaining: 100, WindowSec: 604800, ResetsAt: now + 593336}},
+		},
+		{
+			Name: "codex", Provider: "codex", Account: "acct-free", Plan: "free", Status: "ok", Source: "live",
+			FetchedAt: now, Windows: []QuotaWindow{{Name: "monthly", Remaining: 100, WindowSec: 2592000, ResetsAt: now + 900000}},
+		},
+	}
+
+	merged, newest := tuiMergeFleetAndLocalQuotas(fleetQ, localQ, "MacBookPro", false)
+	if newest != now {
+		t.Fatalf("newest = %d, want %d", newest, now)
+	}
+	if len(merged) != 5 {
+		t.Fatalf("expected 5 quotas (1 agy, 2 codex, 1 grok Premium, 1 grok-work), got %d: %+v", len(merged), merged)
+	}
+	agyCount, defaultGrokCount, customGrokCount, codexCount := 0, 0, 0, 0
+	for _, q := range merged {
+		switch {
+		case q.Provider == "agy":
+			agyCount++
+			if q.Source != "live" || q.FetchedAt != now {
+				t.Fatalf("expected fresh direct agy, got %+v", q)
+			}
+		case q.Provider == "grok" && q.Name == "grok":
+			defaultGrokCount++
+			if q.Plan != "Premium" || len(q.Windows) != 1 {
+				t.Fatalf("expected live grok Premium, got %+v", q)
+			}
+		case q.Provider == "grok" && q.Name == "grok-work":
+			customGrokCount++
+		case q.Provider == "codex":
+			codexCount++
+		}
+	}
+	if agyCount != 1 || defaultGrokCount != 1 || customGrokCount != 1 || codexCount != 2 {
+		t.Fatalf("unexpected counts agy=%d grok=%d grok-work=%d codex=%d: %+v",
+			agyCount, defaultGrokCount, customGrokCount, codexCount, merged)
+	}
+}

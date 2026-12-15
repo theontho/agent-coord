@@ -558,27 +558,56 @@ func tuiMergeFleetAndLocalQuotas(fleetQuotas, localQuotas []AccountQuota, localH
 		localHost = LocalHostLabel()
 	}
 	var localSet []AccountQuota
-	remoteByHost := map[string][]AccountQuota{}
-	var remoteHosts []string
+	type remoteBucket struct {
+		host   string
+		quotas []AccountQuota
+	}
+	remoteByHost := map[string]*remoteBucket{}
+	var remoteKeys []string
 	addRemote := func(q AccountQuota, h string) {
-		if _, seen := remoteByHost[h]; !seen {
-			remoteHosts = append(remoteHosts, h)
+		short := shortFleetHost(h)
+		if short == "" {
+			short = strings.TrimSpace(h)
 		}
-		remoteByHost[h] = append(remoteByHost[h], q)
+		key := strings.ToLower(short)
+		b, seen := remoteByHost[key]
+		if !seen {
+			b = &remoteBucket{host: short}
+			remoteByHost[key] = b
+			remoteKeys = append(remoteKeys, key)
+		}
+		b.quotas = append(b.quotas, q)
+	}
+	stripSelfTag := func(q AccountQuota) AccountQuota {
+		if idx := strings.LastIndex(q.Source, "@"); idx >= 0 {
+			base := strings.TrimSpace(q.Source[:idx])
+			if base == "" {
+				base = "cached"
+			}
+			q.Source = base
+		}
+		return q
+	}
+	addQuota := func(q AccountQuota, allowLocal bool) {
+		if h := quotaSourceHost(q.Source); h != "" {
+			if fleetHostsMatch(h, localHost) || isLocalFleetTarget(h) {
+				if allowLocal {
+					localSet = append(localSet, stripSelfTag(q))
+				}
+				return
+			}
+			addRemote(q, h)
+			return
+		}
+		if allowLocal {
+			localSet = append(localSet, q)
+		}
 	}
 	for _, q := range localQuotas {
-		if idx := strings.LastIndex(q.Source, "@"); idx >= 0 && idx+1 < len(q.Source) {
-			addRemote(q, q.Source[idx+1:])
-		} else {
-			localSet = append(localSet, q)
-		}
+		addQuota(q, true)
 	}
 	for _, q := range fleetQuotas {
-		if idx := strings.LastIndex(q.Source, "@"); idx >= 0 && idx+1 < len(q.Source) {
-			addRemote(q, q.Source[idx+1:])
-		} else if includeFleetLocal {
-			localSet = append(localSet, q)
-		}
+		addQuota(q, includeFleetLocal)
 	}
 	var sets []fleetHostQuotas
 	if len(localSet) > 0 {
@@ -588,11 +617,12 @@ func tuiMergeFleetAndLocalQuotas(fleetQuotas, localQuotas []AccountQuota, localH
 			quotas: localSet,
 		})
 	}
-	for _, h := range remoteHosts {
+	for _, k := range remoteKeys {
+		b := remoteByHost[k]
 		sets = append(sets, fleetHostQuotas{
-			host:   h,
+			host:   b.host,
 			local:  false,
-			quotas: remoteByHost[h],
+			quotas: b.quotas,
 		})
 	}
 	if len(sets) == 0 {

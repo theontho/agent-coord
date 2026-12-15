@@ -863,4 +863,30 @@ func TestQuotaPeerFirstAdoption(t *testing.T) {
 	assertEq(t, localProbes["claude"], 1)
 	assertEq(t, localProbes["claude-api"], 1)
 	assertEq(t, repUnident.Accounts[0].Source, "oauth-api")
+
+	// Case 11: Peer holds ONLY a peer-borrowed boomerang entry ("cached@mahyar-pro-14")
+	// while local hostname is a different OS alias ("MacBookPro.localdomain").
+	// Must NEVER boomerang-adopt any "@peer" entry; must probe locally instead.
+	resetProbes()
+	resetFleetPeerQuotaMemCache()
+	resetFleetHostnameCache()
+	setConst(t, &fleetHostnameFn, func() (string, error) { return "MacBookPro.localdomain", nil })
+	peerPullCalls = 0
+	setConst(t, &fleetPeerQuotasFn, func(_ context.Context, _ []string, _ time.Duration) []fleetHostQuotas {
+		peerPullCalls++
+		return []fleetHostQuotas{{
+			host: "lin-omarchy", local: false,
+			quotas: []AccountQuota{
+				{Name: "agy", Provider: "agy", Status: "ok", Source: "cached@mahyar-pro-14", FetchedAt: now - 30,
+					Windows: []QuotaWindow{{Group: "Gemini", Name: "weekly", Remaining: 45, ResetsAt: now + 86400}}},
+			},
+		}}
+	})
+	saveQuotaCache(cachePath, &QuotaCache{Accounts: map[string]*AccountQuota{}})
+	cfgMac := DefaultElasticConfig()
+	cfgMac.Fleet.Hosts = []string{"lin-omarchy"}
+	repNoBoomerang := collectQuotas(cfgMac, "agy", false, false, nil, now)
+	assertEq(t, peerPullCalls, 1)
+	assertEq(t, localProbes["agy"], 1)
+	assertEq(t, repNoBoomerang.Accounts[0].Source, "live")
 }
