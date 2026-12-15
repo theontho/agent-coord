@@ -13,6 +13,11 @@ func sampleTuiModel(now int64) *tuiModel {
 	costTot := cost1 + cost2
 	delta := 0.0
 	m := newTuiModel(&Args{}, &ElasticConfig{})
+	// Isolate unit test fixtures from the host's personal [fleet] config.toml.
+	m.fleetPeers = []string{"local"}
+	m.cachedFleetPeers = []string{"local"}
+	m.cachedHasRemoteFleet = false
+	m.fleetEnabled = false
 	m.snap = tuiSnapshot{
 		now:           now,
 		host:          "test-host",
@@ -376,6 +381,11 @@ func TestTuiWideNoUnnecessaryTruncation(t *testing.T) {
 
 func TestTuiLoadingStatesNeverShowFakeEmpty(t *testing.T) {
 	m := newTuiModel(&Args{}, &ElasticConfig{})
+	// Isolate unit test fixtures from the host's personal [fleet] config.toml.
+	m.fleetPeers = []string{"local"}
+	m.cachedFleetPeers = []string{"local"}
+	m.cachedHasRemoteFleet = false
+	m.fleetEnabled = false
 	m.snap.now = time.Now().Unix()
 	for tab := tuiTab(0); tab < tuiTabCount; tab++ {
 		m.tab = tab

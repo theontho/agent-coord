@@ -29,6 +29,7 @@ type LinkedSubagent struct {
 // LinkedCoordJob is an agent-coord job linked to a session or PR.
 type LinkedCoordJob struct {
 	ID       string  `json:"id"`
+	Host     string  `json:"host,omitempty"`
 	Agent    string  `json:"agent"`
 	Label    string  `json:"label"`
 	Repo     string  `json:"repo,omitempty"`
@@ -43,6 +44,7 @@ type LinkedCoordJob struct {
 // LinkedSession is a root coding-agent session enriched with its subagent tree,
 // overlapping agent-coord compute jobs, and matched pr-coord PR keys.
 type LinkedSession struct {
+	Host          string           `json:"host,omitempty"`
 	Kind          string           `json:"kind"`
 	Session       string           `json:"session"`
 	Repo          string           `json:"repo"`
@@ -1076,6 +1078,9 @@ func FindSessionsForJob(job TuiJobSummary, sessions []LinkedSession) []TuiJobLin
 
 	var out []TuiJobLinkedSession
 	for _, sess := range sessions {
+		if job.Host != "" && sess.Host != "" && !fleetHostsMatch(job.Host, sess.Host) {
+			continue
+		}
 		sFirst, sLast := sess.FirstTS, sess.LastTS
 		for _, sub := range sess.Subagents {
 			if sub.FirstTS > 0 && (sFirst == 0 || sub.FirstTS < sFirst) {

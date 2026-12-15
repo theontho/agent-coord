@@ -504,8 +504,9 @@ type Args struct {
 	BaseProjID             int
 	DryRun                 bool
 
-	UsageBy        string // usage --by agent|model|repo|day|pr
+	UsageBy        string // usage --by agent|model|repo|day|host|pr
 	FilterAgent    string // usage --agent KIND
+	Limit          int    // usage --sessions --limit N
 	Live, Local    bool   // usage --live, --local
 	Sessions       bool   // usage --sessions (linked session trees + subagents + coord jobs + PRs)
 	Storage        bool   // usage --storage (agent storage disk usage breakdown)
@@ -844,6 +845,7 @@ func optionsFor(action string) ([]option, []string) {
 			choiceOpt("--by", []string{"agent", "model", "repo", "day", "pr"}, func(a *Args) *string { return &a.UsageBy }),
 			strOpt("--agent", func(a *Args) *string { return &a.FilterAgent }),
 			strOpt("--hosts", func(a *Args) *string { return &a.Hosts }),
+			valueOpt("--limit", parseIntArg, func(a *Args) *int { return &a.Limit }),
 			flagOpt("--live", func(a *Args) *bool { return &a.Live }),
 			flagOpt("--local", func(a *Args) *bool { return &a.Local }),
 			flagOpt("--sessions", func(a *Args) *bool { return &a.Sessions }),
@@ -857,7 +859,7 @@ func optionsFor(action string) ([]option, []string) {
 		opts = append(opts,
 			strOpt("--hosts", func(a *Args) *string { return &a.Hosts }),
 			ptrOpt("--since", parseDuration, func(a *Args) **float64 { return &a.Since }),
-			choiceOpt("--by", []string{"agent", "model", "repo", "day"}, func(a *Args) *string { return &a.UsageBy }),
+			choiceOpt("--by", []string{"agent", "model", "repo", "day", "host"}, func(a *Args) *string { return &a.UsageBy }),
 			strOpt("--agent", func(a *Args) *string { return &a.FilterAgent }),
 			flagOpt("--local", func(a *Args) *bool { return &a.Local }),
 			flagOpt("--json", func(a *Args) *bool { return &a.JSON }))
@@ -888,7 +890,7 @@ func optionsFor(action string) ([]option, []string) {
 		opts = append(opts,
 			choiceOpt("--tab", []string{"overview", "usage", "quotas", "sessions", "leases", "jobs"}, func(a *Args) *string { return &a.Tab }),
 			ptrOpt("--since", parseDuration, func(a *Args) **float64 { return &a.Since }),
-			choiceOpt("--by", []string{"agent", "model", "repo", "day", "pr"}, func(a *Args) *string { return &a.UsageBy }),
+			choiceOpt("--by", []string{"agent", "model", "repo", "day", "host", "pr"}, func(a *Args) *string { return &a.UsageBy }),
 			strOpt("--agent", func(a *Args) *string { return &a.FilterAgent }),
 			strOpt("--hosts", func(a *Args) *string { return &a.Hosts }),
 			strOpt("--bedside-dir", func(a *Args) *string { return &a.BedsideDir }),

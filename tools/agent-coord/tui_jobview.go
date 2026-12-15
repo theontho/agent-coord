@@ -14,47 +14,49 @@ import (
 // jobs and currently active leases shown in the TUI job list & full-screen
 // telemetry graph view.
 type TuiJobSummary struct {
-	ID            string
-	Unit          string
-	Label         string
-	Agent         string
-	Repo          string
-	State         string // "HELD" / "DONE" / "OOM" / "FAIL"
-	Active        bool
-	StartTS       int64
-	EndTS         int64
-	WallSec       float64
-	WaitSec       float64
-	ResCores      float64
-	ResMemBytes   int64
-	CoresAvg      float64
-	CoresP95      float64
-	CoresMax      float64
-	CPUUserS      float64
-	CPUSysS       float64
-	MemAvgBytes   int64
-	MemPeakBytes  int64
-	IOReadBytes   int64
-	IOWriteBytes  int64
-	EnergyCPUWh   float64
-	EnergyGPUWh   float64
-	EnergyTotalWh float64
-	WattsAvg      float64
-	CostUSD       float64
-	Currency      string
-	GPUSMAvg      float64
-	VRAMPeakBytes int64
-	HasGPU        bool
-	PSICPUS       float64
-	PSIMemS       float64
-	PSIIOS        float64
-	HasPSI        bool
+	ID            string  `json:"id,omitempty"`
+	Host          string  `json:"host,omitempty"`
+	Unit          string  `json:"unit,omitempty"`
+	Label         string  `json:"label,omitempty"`
+	Agent         string  `json:"agent,omitempty"`
+	Repo          string  `json:"repo,omitempty"`
+	State         string  `json:"state,omitempty"` // "HELD" / "DONE" / "OOM" / "FAIL"
+	Active        bool    `json:"active,omitempty"`
+	StartTS       int64   `json:"start_ts,omitempty"`
+	EndTS         int64   `json:"end_ts,omitempty"`
+	WallSec       float64 `json:"wall_sec,omitempty"`
+	WaitSec       float64 `json:"wait_sec,omitempty"`
+	ResCores      float64 `json:"res_cores,omitempty"`
+	ResMemBytes   int64   `json:"res_mem_bytes,omitempty"`
+	CoresAvg      float64 `json:"cores_avg,omitempty"`
+	CoresP95      float64 `json:"cores_p95,omitempty"`
+	CoresMax      float64 `json:"cores_max,omitempty"`
+	CPUUserS      float64 `json:"cpu_user_s,omitempty"`
+	CPUSysS       float64 `json:"cpu_sys_s,omitempty"`
+	MemAvgBytes   int64   `json:"mem_avg_bytes,omitempty"`
+	MemPeakBytes  int64   `json:"mem_peak_bytes,omitempty"`
+	IOReadBytes   int64   `json:"io_read_bytes,omitempty"`
+	IOWriteBytes  int64   `json:"io_write_bytes,omitempty"`
+	EnergyCPUWh   float64 `json:"energy_cpu_wh,omitempty"`
+	EnergyGPUWh   float64 `json:"energy_gpu_wh,omitempty"`
+	EnergyTotalWh float64 `json:"energy_total_wh,omitempty"`
+	WattsAvg      float64 `json:"watts_avg,omitempty"`
+	CostUSD       float64 `json:"cost_usd,omitempty"`
+	Currency      string  `json:"currency,omitempty"`
+	GPUSMAvg      float64 `json:"gpu_sm_avg,omitempty"`
+	VRAMPeakBytes int64   `json:"vram_peak_bytes,omitempty"`
+	HasGPU        bool    `json:"has_gpu,omitempty"`
+	PSICPUS       float64 `json:"psi_cpu_s,omitempty"`
+	PSIMemS       float64 `json:"psi_mem_s,omitempty"`
+	PSIIOS        float64 `json:"psi_io_s,omitempty"`
+	HasPSI        bool    `json:"has_psi,omitempty"`
 }
 
 // TuiJobSeries holds decoded time-series telemetry fetched from bedside
 // Protocol 4 for one job's [StartTS, EndTS] execution window.
 type TuiJobSeries struct {
 	JobID       string
+	Host        string
 	CPUCores    []float64
 	CPUMax      float64
 	CPUIsPct    bool // true when hostCores <= 0 and CPU values remain in %
@@ -152,6 +154,7 @@ func LoadRecentJobsForTUI(sinceSec float64, limit int, bedsideDir string, now in
 		}
 	}
 
+	localHost := shortFleetHost(LocalHostLabel())
 	out := make([]TuiJobSummary, 0, len(records))
 	for _, r := range records {
 		var bPtr *BedsideJobRecord
@@ -161,7 +164,11 @@ func LoadRecentJobsForTUI(sinceSec float64, limit int, bedsideDir string, now in
 				bPtr = &bCopy
 			}
 		}
-		out = append(out, jobViewSummaryFromRecord(r, bPtr))
+		summary := jobViewSummaryFromRecord(r, bPtr)
+		if summary.Host == "" {
+			summary.Host = localHost
+		}
+		out = append(out, summary)
 	}
 
 	sort.SliceStable(out, func(i, j int) bool {
@@ -183,6 +190,7 @@ func LoadRecentJobsForTUI(sinceSec float64, limit int, bedsideDir string, now in
 func jobViewSummaryFromRecord(r map[string]any, b *BedsideJobRecord) TuiJobSummary {
 	s := TuiJobSummary{
 		ID:            str(r["id"]),
+		Host:          shortFleetHost(str(r["host"])),
 		Unit:          firstNonEmpty(str(r["unit"]), str(r["scope"])),
 		Label:         str(r["lb"]),
 		Agent:         str(r["as"]),
@@ -464,6 +472,7 @@ func JobSummaryFromActiveLease(lease map[string]any, now int64) TuiJobSummary {
 
 	s := TuiJobSummary{
 		ID:            str(lease["id"]),
+		Host:          shortFleetHost(str(lease["host"])),
 		Unit:          unit,
 		Label:         str(lease["label"]),
 		Agent:         str(lease["agent"]),
@@ -515,6 +524,7 @@ func FetchJobTimeSeries(ctx context.Context, job TuiJobSummary, targetCols int, 
 	_ = hostMemBytes // reserved for future host-memory ceiling normalization
 	out := TuiJobSeries{
 		JobID:  job.ID,
+		Host:   shortFleetHost(job.Host),
 		Loaded: true,
 	}
 
@@ -543,6 +553,11 @@ func FetchJobTimeSeries(ctx context.Context, job TuiJobSummary, targetCols int, 
 	out.StartTS = startTS
 	out.EndTS = endTS + 1
 	out.StepSec = step
+
+	if job.Host != "" && !isLocalFleetTarget(job.Host) {
+		out.Err = fmt.Sprintf("remote host (%s) — live bedside telemetry is local-only", shortFleetHost(job.Host))
+		return out
+	}
 
 	if ctx == nil {
 		ctx = context.Background()
@@ -844,7 +859,14 @@ func redactJobSeries(series *TuiJobSeries, r *tuiPrivacyRedactor) *TuiJobSeries 
 		return series
 	}
 	cp := *series
+	rawHost := cp.Host
+	if cp.Host != "" {
+		cp.Host = r.host(cp.Host)
+	}
 	if cp.Err != "" {
+		if rawHost != "" {
+			cp.Err = strings.ReplaceAll(cp.Err, rawHost, cp.Host)
+		}
 		cp.Err = r.scrubText(cp.Err)
 	}
 	if r.level >= 2 && cp.JobID != "" {
@@ -1016,7 +1038,7 @@ func RenderFullScreenJobViewWithState(job TuiJobSummary, series *TuiJobSeries, l
 }
 
 func jobViewRenderHeader(job TuiJobSummary, host string, width int, pal tuiPalette) []string {
-	hostName := strings.TrimSpace(host)
+	hostName := strings.TrimSpace(firstNonEmpty(job.Host, host))
 	if hostName == "" {
 		hostName = "local"
 	}
@@ -1070,8 +1092,11 @@ func jobViewRenderHeader(job TuiJobSummary, host string, width int, pal tuiPalet
 		line1 = pal.bold + hostName + pal.reset + pal.dim + " · jobs · " + pal.reset + pal.bold + lbl + pal.reset
 	}
 
-	// Line 2 (muted): <id> · <unit> · agent <agent> · repo <repo>
+	// Line 2 (muted): [host · ] <id> · <unit> · agent <agent> · repo <repo>
 	var meta2 []string
+	if job.Host != "" && width < 72 {
+		meta2 = append(meta2, "host "+hostName)
+	}
 	if job.ID != "" {
 		meta2 = append(meta2, job.ID)
 	}

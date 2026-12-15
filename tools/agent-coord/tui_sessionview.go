@@ -39,6 +39,7 @@ type TuiSessionJobSpan struct {
 // spans, and optional correlated bedside host telemetry for one LinkedSession.
 type TuiSessionSeries struct {
 	SessionID        string
+	Host             string
 	Loaded           bool
 	StartTS          int64
 	EndTS            int64
@@ -337,7 +338,10 @@ func mapSessionJobSpans(jobs []LinkedCoordJob, startTS, endTS int64, plotWidth i
 func JobSummaryFromLinkedCoordJob(j LinkedCoordJob, recentJobs []TuiJobSummary) TuiJobSummary {
 	if j.ID != "" {
 		for _, rj := range recentJobs {
-			if rj.ID == j.ID {
+			if rj.ID == j.ID && (j.Host == "" || rj.Host == "" || fleetHostsMatch(j.Host, rj.Host)) {
+				if rj.Host == "" && j.Host != "" {
+					rj.Host = shortFleetHost(j.Host)
+				}
 				return rj
 			}
 		}
@@ -349,6 +353,7 @@ func JobSummaryFromLinkedCoordJob(j LinkedCoordJob, recentJobs []TuiJobSummary) 
 	}
 	return TuiJobSummary{
 		ID:          j.ID,
+		Host:        shortFleetHost(j.Host),
 		Label:       j.Label,
 		Agent:       j.Agent,
 		Repo:        j.Repo,
@@ -373,6 +378,7 @@ func BuildSessionTimeSeries(ctx context.Context, tr *UsageTracker, sess LinkedSe
 	startTS, endTS := sessionTimeBounds(sess)
 	out := TuiSessionSeries{
 		SessionID:   sess.Session,
+		Host:        shortFleetHost(sess.Host),
 		Loaded:      true,
 		StartTS:     startTS,
 		EndTS:       endTS,
@@ -383,8 +389,11 @@ func BuildSessionTimeSeries(ctx context.Context, tr *UsageTracker, sess LinkedSe
 		out.HasCost = true
 	}
 
+	isRemote := sess.Host != "" && !isLocalFleetTarget(sess.Host)
+
 	// 1. Collect matching 15-minute buckets from UsageTracker if available,
-	// unless another root session in the same (kind, repo) overlaps [startTS, endTS]
+	// unless this session is from a remote host or another root session in the
+	// same (kind, repo) overlaps [startTS, endTS]
 	// (since UsageBuckets aggregate by kind+model+repo without session IDs).
 	type bucketAgg struct {
 		tokens  int64
@@ -393,7 +402,7 @@ func BuildSessionTimeSeries(ctx context.Context, tr *UsageTracker, sess LinkedSe
 	}
 	var matchedBuckets map[int64]*bucketAgg
 	hasOverlappingSibling := false
-	if tr != nil {
+	if tr != nil && !isRemote {
 		tr.mu.Lock()
 		tr.ensureLoaded()
 		kindNorm := strings.ToLower(strings.TrimSpace(sess.Kind))
@@ -700,6 +709,10 @@ func BuildSessionTimeSeries(ctx context.Context, tr *UsageTracker, sess LinkedSe
 	out.JobSpans = mapSessionJobSpans(sess.CoordJobs, startTS, endTS, width)
 
 	// 3. Optionally query correlated bedside host CPU / Mem / Power over [startTS, endTS+1].
+	if isRemote {
+		out.HostErr = fmt.Sprintf("remote host (%s) — host telemetry is local-only", shortFleetHost(sess.Host))
+		return out
+	}
 	if ctx == nil {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(context.Background(), 4*time.Second)
@@ -1168,6 +1181,9 @@ func RedactLinkedSession(sess LinkedSession, r *tuiPrivacyRedactor) LinkedSessio
 		return sess
 	}
 	out := sess
+	if out.Host != "" {
+		out.Host = r.host(out.Host)
+	}
 	out.OwnUsage = cloneTokenUsage(sess.OwnUsage)
 	out.SubagentUsage = cloneTokenUsage(sess.SubagentUsage)
 	out.TotalUsage = cloneTokenUsage(sess.TotalUsage)
@@ -1215,6 +1231,9 @@ func RedactLinkedSession(sess LinkedSession, r *tuiPrivacyRedactor) LinkedSessio
 				c := *jb.ExitCode
 				jb.ExitCode = &c
 			}
+			if jb.Host != "" {
+				jb.Host = r.host(jb.Host)
+			}
 			jb.Agent = r.agentName(jb.Agent)
 			jb.Repo = r.repo(jb.Repo)
 			if jb.Label != "" {
@@ -1235,15 +1254,25 @@ func redactSessionSeries(series *TuiSessionSeries, r *tuiPrivacyRedactor) *TuiSe
 		return series
 	}
 	cp := *series
+	rawHost := cp.Host
+	if cp.Host != "" {
+		cp.Host = r.host(cp.Host)
+	}
 	if cp.SessionID != "" {
 		cp.SessionID = r.alias("sess", cp.SessionID)
 	}
 	if cp.HostErr != "" {
+		if rawHost != "" {
+			cp.HostErr = strings.ReplaceAll(cp.HostErr, rawHost, cp.Host)
+		}
 		cp.HostErr = r.scrubText(cp.HostErr)
 	}
 	if len(series.JobSpans) > 0 {
 		spans := make([]TuiSessionJobSpan, len(series.JobSpans))
 		for i, sp := range series.JobSpans {
+			if sp.Job.Host != "" {
+				sp.Job.Host = r.host(sp.Job.Host)
+			}
 			sp.Job.Agent = r.agentName(sp.Job.Agent)
 			sp.Job.Repo = r.repo(sp.Job.Repo)
 			if sp.Job.Label != "" {
@@ -1416,7 +1445,7 @@ func RenderFullScreenSessionView(sess LinkedSession, series *TuiSessionSeries, h
 
 func sessionViewRenderHeader(sess LinkedSession, series *TuiSessionSeries, host string, width int, privacy int, pal tuiPalette) []string {
 	compact := width < 76
-	hostName := strings.TrimSpace(host)
+	hostName := strings.TrimSpace(firstNonEmpty(sess.Host, host))
 	if hostName == "" {
 		hostName = "local"
 	}
@@ -1447,6 +1476,9 @@ func sessionViewRenderHeader(sess LinkedSession, series *TuiSessionSeries, host 
 			shortID = shortID[:10]
 		}
 		var meta []string
+		if sess.Host != "" {
+			meta = append(meta, hostName)
+		}
 		meta = append(meta, shortID)
 		meta = append(meta, totTokStr)
 		if sess.SubagentCount > 0 {
@@ -2762,7 +2794,11 @@ func (m *tuiModel) activateSessionTreeItem() {
 		m.notice = ""
 	case sessionTreeKindJob:
 		if it.CoordJob != nil {
-			job := JobSummaryFromLinkedCoordJob(*it.CoordJob, m.snap.recentJobs)
+			jb := *it.CoordJob
+			if jb.Host == "" {
+				jb.Host = m.sessionViewSession.Host
+			}
+			job := JobSummaryFromLinkedCoordJob(jb, m.activeRecentJobs())
 			m.jumpSessionToJob(job)
 		}
 	}
@@ -2981,7 +3017,8 @@ func (m *tuiModel) refreshActiveSessionFromSnap() {
 		return
 	}
 	for _, s := range m.snap.linked.Sessions {
-		if s.Session == m.sessionViewSession.Session && strings.EqualFold(s.Kind, m.sessionViewSession.Kind) {
+		if s.Session == m.sessionViewSession.Session && strings.EqualFold(s.Kind, m.sessionViewSession.Kind) &&
+			(m.sessionViewSession.Host == "" || s.Host == "" || fleetHostsMatch(m.sessionViewSession.Host, s.Host)) {
 			m.sessionViewSession = s
 			return
 		}
@@ -2997,6 +3034,9 @@ func redactLinkedCoordJobs(jobs []LinkedCoordJob, r *tuiPrivacyRedactor) []Linke
 		if jb.ExitCode != nil {
 			c := *jb.ExitCode
 			jb.ExitCode = &c
+		}
+		if jb.Host != "" {
+			jb.Host = r.host(jb.Host)
 		}
 		jb.Agent = r.agentName(jb.Agent)
 		jb.Repo = r.repo(jb.Repo)

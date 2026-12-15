@@ -212,13 +212,14 @@ func QueryRollup(rollups []UsageRollup, sinceSec float64, by, agentFilter string
 		cost       float64
 		hasCost    bool
 		unpriced   bool
+		hosts      map[string]struct{}
 	}
 	groups := make(map[string]*acc, 16)
 	var totals acc
 	unpricedModels := map[string]bool{}
 	var scannedAt int64
 
-	addRow := func(row UsageRollupRow) {
+	addRow := func(hostLabel string, row UsageRollupRow) {
 		if filterAgent != "" && !strings.EqualFold(row.Kind, filterAgent) {
 			return
 		}
@@ -233,6 +234,11 @@ func QueryRollup(rollups []UsageRollup, sinceSec float64, by, agentFilter string
 			if key == "" {
 				key = todayStr
 			}
+		case "host":
+			key = hostLabel
+			if key == "" {
+				key = "local"
+			}
 		default:
 			key = row.Kind
 		}
@@ -240,6 +246,16 @@ func QueryRollup(rollups []UsageRollup, sinceSec float64, by, agentFilter string
 		if g == nil {
 			g = &acc{}
 			groups[key] = g
+		}
+		if hostLabel != "" {
+			if g.hosts == nil {
+				g.hosts = map[string]struct{}{}
+			}
+			g.hosts[hostLabel] = struct{}{}
+			if totals.hosts == nil {
+				totals.hosts = map[string]struct{}{}
+			}
+			totals.hosts[hostLabel] = struct{}{}
 		}
 		g.input += row.Input
 		g.output += row.Output
@@ -275,9 +291,10 @@ func QueryRollup(rollups []UsageRollup, sinceSec float64, by, agentFilter string
 		if r.GeneratedAt > scannedAt {
 			scannedAt = r.GeneratedAt
 		}
+		hostLabel := shortFleetHost(r.Host)
 		if use24h {
 			for j := range r.Last24h {
-				addRow(r.Last24h[j])
+				addRow(hostLabel, r.Last24h[j])
 			}
 		} else {
 			for j := range r.Daily {
@@ -285,7 +302,7 @@ func QueryRollup(rollups []UsageRollup, sinceSec float64, by, agentFilter string
 				if row.Day < startDate {
 					continue
 				}
-				addRow(row)
+				addRow(hostLabel, row)
 			}
 		}
 	}
@@ -295,6 +312,14 @@ func QueryRollup(rollups []UsageRollup, sinceSec float64, by, agentFilter string
 		if a.hasCost {
 			c := a.cost
 			costPtr = &c
+		}
+		var hosts []string
+		if len(a.hosts) > 0 {
+			hosts = make([]string, 0, len(a.hosts))
+			for h := range a.hosts {
+				hosts = append(hosts, h)
+			}
+			sort.Strings(hosts)
 		}
 		return UsageRow{
 			Key:        key,
@@ -307,6 +332,7 @@ func QueryRollup(rollups []UsageRollup, sinceSec float64, by, agentFilter string
 			Turns:      a.turns,
 			Cost:       costPtr,
 			Unpriced:   a.unpriced,
+			Hosts:      hosts,
 		}
 	}
 
