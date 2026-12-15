@@ -335,18 +335,24 @@ func (r *tuiPrivacyRedactor) host(h string) string {
 	if h == "" {
 		return ""
 	}
-	short := shortFleetHost(h)
+	hostPart := stripSSHUser(h)
 	key := h
-	if short != "" {
-		key = short
+	var short string
+	if isIPLiteral(hostPart) {
+		key = hostPart
+	} else {
+		short = shortFleetHost(hostPart)
+		if short != "" {
+			key = short
+		}
 	}
 	a := r.alias("host", key)
 	r.rememberHost(h, a)
 	if short != "" && short != h {
 		r.rememberHost(short, a)
 	}
-	if _, after, ok := strings.Cut(h, "@"); ok && after != "" {
-		r.rememberHost(after, a)
+	if hostPart != "" && hostPart != h {
+		r.rememberHost(hostPart, a)
 	}
 	return a
 }

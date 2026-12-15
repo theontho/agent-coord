@@ -57,6 +57,7 @@ type TuiJobSummary struct {
 type TuiJobSeries struct {
 	JobID       string
 	Host        string
+	SSHTarget   string
 	CPUCores    []float64
 	CPUMax      float64
 	CPUIsPct    bool // true when hostCores <= 0 and CPU values remain in %
@@ -521,6 +522,28 @@ func JobSummaryFromActiveLease(lease map[string]any, now int64) TuiJobSummary {
 // FetchJobTimeSeries queries bedside Protocol 4 history over [job.StartTS, job.EndTS+1]
 // and decodes CPU, memory, power, and optional GPU series for full-screen graphing.
 func FetchJobTimeSeries(ctx context.Context, job TuiJobSummary, targetCols int, hostCores float64, hostMemBytes int64) TuiJobSeries {
+	return FetchJobTimeSeriesWithPeers(ctx, job, targetCols, hostCores, hostMemBytes, nil)
+}
+
+// FetchJobTimeSeriesWithPeers queries local or remote (encrypted+authenticated
+// `ssh ... bedside connect --stdio`) bedside Protocol 4 history over
+// [job.StartTS, job.EndTS+1], using knownPeers for short-host -> SSH target
+// resolution and an in-memory TTL cache for instant round-trip navigation.
+func FetchJobTimeSeriesWithPeers(ctx context.Context, job TuiJobSummary, targetCols int, hostCores float64, hostMemBytes int64, knownPeers []string) TuiJobSeries {
+	s, _ := fetchJobTimeSeriesInternal(ctx, job, targetCols, hostCores, hostMemBytes, knownPeers, false)
+	return s
+}
+
+// tryCachedRemoteJobTimeSeries serves a remote job's telemetry strictly from
+// the in-memory cache with a single lookup and is guaranteed never to dial SSH.
+func tryCachedRemoteJobTimeSeries(job TuiJobSummary, targetCols int, hostCores float64, hostMemBytes int64) (TuiJobSeries, bool) {
+	if job.Host == "" || isLocalFleetTarget(job.Host) {
+		return TuiJobSeries{}, false
+	}
+	return fetchJobTimeSeriesInternal(nil, job, targetCols, hostCores, hostMemBytes, nil, true)
+}
+
+func fetchJobTimeSeriesInternal(ctx context.Context, job TuiJobSummary, targetCols int, hostCores float64, hostMemBytes int64, knownPeers []string, cacheOnly bool) (TuiJobSeries, bool) {
 	_ = hostMemBytes // reserved for future host-memory ceiling normalization
 	out := TuiJobSeries{
 		JobID:  job.ID,
@@ -554,29 +577,69 @@ func FetchJobTimeSeries(ctx context.Context, job TuiJobSummary, targetCols int, 
 	out.EndTS = endTS + 1
 	out.StepSec = step
 
-	if job.Host != "" && !isLocalFleetTarget(job.Host) {
-		out.Err = fmt.Sprintf("remote host (%s) — live bedside telemetry is local-only", shortFleetHost(job.Host))
-		return out
-	}
-
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-	}
-
 	metrics := []string{"cpu", "mem.used", "p.wall", "p.pkg", "p.cpu", "g0.u", "g0.pw", "g0.mem"}
-	hist, err := jobViewHistoryQueryFn(ctx, "", startTS, endTS+1, step, metrics)
-	if err != nil {
-		out.Err = err.Error()
-		return out
+
+	var hist *BedsideHistory
+	var remoteInfo BedsideInfo
+	var err error
+	isRemote := job.Host != "" && !isLocalFleetTarget(job.Host)
+	if isRemote {
+		if cachedHist, cachedInfo, cachedTarget, ok := remoteBedsideCacheGet(job.Host, "job", job.ID, startTS, endTS, job.Active); ok {
+			hist = cachedHist
+			remoteInfo = cachedInfo
+			out.SSHTarget = cachedTarget
+		} else {
+			if cacheOnly {
+				return TuiJobSeries{}, false
+			}
+			sshTarget, rerr := resolveRemoteBedsideSSHTarget(job.Host, knownPeers)
+			if rerr != nil {
+				out.Err = rerr.Error()
+				return out, false
+			}
+			out.SSHTarget = sshTarget
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, remoteBedsideFetchTimeout)
+				defer cancel()
+			}
+			hist, remoteInfo, err = remoteBedsideHistoryQueryFn(ctx, sshTarget, startTS, endTS+1, step, metrics)
+			if err != nil {
+				out.Err = err.Error()
+				return out, false
+			}
+			if hist != nil {
+				remoteBedsideCachePut(job.Host, "job", job.ID, startTS, endTS, job.Active, hist, remoteInfo, sshTarget)
+			}
+		}
+		// Prefer authoritative core count announced by the remote bedside daemon.
+		if remoteInfo.Cores > 0 {
+			hostCores = float64(remoteInfo.Cores)
+		}
+	} else {
+		if cacheOnly {
+			return TuiJobSeries{}, false
+		}
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+		}
+		hist, err = jobViewHistoryQueryFn(ctx, "", startTS, endTS+1, step, metrics)
+		if err != nil {
+			out.Err = err.Error()
+			return out, false
+		}
 	}
 	if hist == nil {
 		out.Err = "empty history response"
-		return out
+		return out, false
 	}
 
 	out.Tier = hist.Tier
@@ -635,12 +698,18 @@ func FetchJobTimeSeries(ctx context.Context, job TuiJobSummary, targetCols int, 
 		out.MemMaxBytes = mx
 	}
 
-	// Power: prefer p.wall -> p.pkg -> p.cpu -> g0.pw.
+	// Power: prefer p.wall -> p.pkg -> p.cpu -> g0.pw -> any remote GPU power series.
 	// Prefer the first metric in priority order with positive readings, falling
 	// back to the first valid metric if all readings are zero.
+	powerCandidates := []string{"p.wall", "p.pkg", "p.cpu", "g0.pw"}
+	for _, pw := range remoteInfo.GPUPowerSeries {
+		if pw != "" && !contains(powerCandidates, pw) {
+			powerCandidates = append(powerCandidates, pw)
+		}
+	}
 	var fallbackPower []float64
 	var fallbackPowerMetric string
-	for _, metric := range []string{"p.wall", "p.pkg", "p.cpu", "g0.pw"} {
+	for _, metric := range powerCandidates {
 		vals, mx, ok := extract(metric, func(w float64) float64 { return w })
 		if !ok {
 			continue
@@ -667,7 +736,7 @@ func FetchJobTimeSeries(ctx context.Context, job TuiJobSummary, targetCols int, 
 		out.GPUMaxPct = mx
 	}
 
-	return out
+	return out, true
 }
 
 // TuiJobViewState holds interactive UI state for RenderFullScreenJobViewWithState.
@@ -862,14 +931,15 @@ func redactJobSeries(series *TuiJobSeries, r *tuiPrivacyRedactor) *TuiJobSeries 
 	}
 	cp := *series
 	rawHost := cp.Host
+	rawTarget := cp.SSHTarget
 	if cp.Host != "" {
 		cp.Host = r.host(cp.Host)
 	}
+	if cp.SSHTarget != "" {
+		cp.SSHTarget = r.host(cp.SSHTarget)
+	}
 	if cp.Err != "" {
-		if rawHost != "" {
-			cp.Err = strings.ReplaceAll(cp.Err, rawHost, cp.Host)
-		}
-		cp.Err = r.scrubText(cp.Err)
+		cp.Err = scrubRemoteHostInError(cp.Err, rawHost, rawTarget, cp.Host, r)
 	}
 	if r.level >= 2 && cp.JobID != "" {
 		cp.JobID = strings.ToUpper(r.alias("j", cp.JobID))
@@ -906,6 +976,11 @@ func RenderFullScreenJobViewWithState(job TuiJobSummary, series *TuiJobSeries, l
 	assocRows := BuildJobAssocRows(linkedSessions)
 	showAssoc := hasState || len(assocRows) > 0
 
+	// Determine remote status BEFORE privacy redaction so host-1 aliases
+	// never confuse local vs remote loading/error messaging.
+	// Only job.Host marks a remote fleet job; the host arg is the local display label.
+	isRemote := job.Host != "" && !isLocalFleetTarget(job.Host)
+
 	if st.Privacy > 0 {
 		r := st.redactor
 		if r == nil {
@@ -921,6 +996,7 @@ func RenderFullScreenJobViewWithState(job TuiJobSummary, series *TuiJobSeries, l
 			st.LinkedErr = r.scrubText(st.LinkedErr)
 		}
 	}
+	displayHost := firstNonEmpty(job.Host, host)
 
 	if layout != nil {
 		*layout = TuiJobViewLayout{
@@ -1007,7 +1083,7 @@ func RenderFullScreenJobViewWithState(job TuiJobSummary, series *TuiJobSeries, l
 	if hasState && st.ScrubCol >= 0 && st.ScrubCol < width {
 		cursorCol = st.ScrubCol
 	}
-	mid, gTopRel, gBotRel := jobViewRenderMiddleWithCursor(job, series, width, midH, cursorCol, st.ScrubPinned, hasState, pal)
+	mid, gTopRel, gBotRel := jobViewRenderMiddleWithCursor(job, series, displayHost, isRemote, width, midH, cursorCol, st.ScrubPinned, hasState, pal)
 
 	lines := make([]string, 0, height)
 	lines = append(lines, header...)
@@ -1168,11 +1244,12 @@ type jobViewGraphSpec struct {
 }
 
 func jobViewRenderMiddle(job TuiJobSummary, series *TuiJobSeries, width, midH int, pal tuiPalette) []string {
-	lines, _, _ := jobViewRenderMiddleWithCursor(job, series, width, midH, -1, false, false, pal)
+	isRemote := job.Host != "" && !isLocalFleetTarget(job.Host)
+	lines, _, _ := jobViewRenderMiddleWithCursor(job, series, job.Host, isRemote, width, midH, -1, false, false, pal)
 	return lines
 }
 
-func jobViewRenderMiddleWithCursor(job TuiJobSummary, series *TuiJobSeries, width, midH int, cursorCol int, scrubPinned bool, reserveReadout bool, pal tuiPalette) (lines []string, graphTopRel, graphBotRel int) {
+func jobViewRenderMiddleWithCursor(job TuiJobSummary, series *TuiJobSeries, displayHost string, isRemote bool, width, midH int, cursorCol int, scrubPinned bool, reserveReadout bool, pal tuiPalette) (lines []string, graphTopRel, graphBotRel int) {
 	graphTopRel, graphBotRel = -1, -1
 	if midH <= 0 {
 		return nil, -1, -1
@@ -1182,7 +1259,15 @@ func jobViewRenderMiddleWithCursor(job TuiJobSummary, series *TuiJobSeries, widt
 	if series == nil || !series.Loaded {
 		lines = make([]string, midH)
 		msgRow := midH / 2
-		msg := pal.dim + "Loading time-series telemetry from bedside..." + pal.reset
+		loadingText := "Loading time-series telemetry from bedside..."
+		if isRemote {
+			h := strings.TrimSpace(displayHost)
+			if h == "" {
+				h = "remote host"
+			}
+			loadingText = fmt.Sprintf("Loading remote bedside telemetry from %s...", h)
+		}
+		msg := pal.dim + loadingText + pal.reset
 		pad := max(0, (width-tuiVisibleWidth(msg))/2)
 		for i := 0; i < midH; i++ {
 			if i == msgRow {
@@ -1253,7 +1338,8 @@ func jobViewRenderMiddleWithCursor(job TuiJobSummary, series *TuiJobSeries, widt
 				grad:    jobViewGradPower,
 				tuiGrad: tuiGradPower,
 			})
-		} else if len(series.GPUPct) > 0 {
+		}
+		if len(series.GPUPct) > 0 && (len(series.PowerW) == 0 || midH >= 16) {
 			topG := jobNiceTopFn(math.Max(series.GPUMaxPct, 1))
 			if series.GPUMaxPct <= 100 && topG > 100 {
 				topG = 100
@@ -1271,7 +1357,7 @@ func jobViewRenderMiddleWithCursor(job TuiJobSummary, series *TuiJobSeries, widt
 
 	// Fallback summary meter panel when bedside daemon is unavailable or returned 0 buckets.
 	if len(specs) == 0 {
-		return jobViewRenderFallbackPanel(job, series.Err, width, midH, pal), -1, -1
+		return jobViewRenderFallbackPanel(job, series.Err, displayHost, isRemote, width, midH, pal), -1, -1
 	}
 
 	// Reserve a stable 1-line readout/hint row at the bottom of the graph band
@@ -1831,6 +1917,7 @@ func (m *tuiModel) handleJobViewKey(ev tuiKeyEvent) (requery bool, refresh bool,
 			m.privacy = (m.privacy + 1) % 3
 			m.notice = "privacy: " + tuiPrivacyLabel(m.privacy)
 		case 'r':
+			invalidateRemoteBedsideCache(m.jobViewJob.Host, "job", m.jobViewJob.ID)
 			m.jobViewSeries = nil
 			m.jobViewNeedsFetch = true
 			m.notice = "reloading job telemetry..."
@@ -1839,7 +1926,7 @@ func (m *tuiModel) handleJobViewKey(ev tuiKeyEvent) (requery bool, refresh bool,
 	return false, false, false
 }
 
-func jobViewRenderFallbackPanel(job TuiJobSummary, errMsg string, width, midH int, pal tuiPalette) []string {
+func jobViewRenderFallbackPanel(job TuiJobSummary, errMsg string, displayHost string, isRemote bool, width, midH int, pal tuiPalette) []string {
 	meterW := jobViewClampInt(width/4, 8, 24)
 	if width < 52 {
 		meterW = 8
@@ -1948,23 +2035,47 @@ func jobViewRenderFallbackPanel(job TuiJobSummary, errMsg string, width, midH in
 	// Honest explanation note at bottom of fallback panel: distinguish
 	// remote-host local-only info, real bedside errors (red), and true empty.
 	noteReason := strings.TrimSpace(errMsg)
-	var note string
+	var styledNote string
 	switch {
-	case noteReason != "" && strings.Contains(strings.ToLower(noteReason), "remote host"):
-		note = " " + pal.dim + noteReason + pal.reset
+	case isRemote && noteReason != "":
+		h := strings.TrimSpace(displayHost)
+		if h == "" {
+			h = "remote host"
+		}
+		styledNote = " " + pal.red + fmt.Sprintf("remote bedside telemetry unavailable on %s (%s)", h, noteReason) + pal.reset
+	case isRemote:
+		h := strings.TrimSpace(displayHost)
+		if h == "" {
+			h = "remote host"
+		}
+		styledNote = " " + pal.dim + fmt.Sprintf("no remote bedside time-series buckets in window on %s", h) + pal.reset
 	case noteReason != "":
-		note = " " + pal.red + "bedside error: " + noteReason + pal.reset
+		styledNote = " " + pal.red + "bedside error: " + noteReason + pal.reset
 	default:
-		note = " " + pal.dim + "no bedside time-series buckets in window" + pal.reset
+		styledNote = " " + pal.dim + "no bedside time-series buckets in window" + pal.reset
+	}
+	noteLines := tuiWrapLine(styledNote, max(10, width), " ")
+	if len(noteLines) == 0 {
+		noteLines = []string{styledNote}
 	}
 
-	if len(rows) >= midH {
-		rows = rows[:max(0, midH-1)]
+	// Reserve room for all wrapped diagnostic lines before truncating summary rows
+	// (keeping at least the top summary rule when midH >= 2).
+	maxNoteRows := midH
+	if midH >= 2 {
+		maxNoteRows = midH - 1
 	}
-	if midH >= 2 && len(rows) < midH-1 {
+	if len(noteLines) > maxNoteRows {
+		noteLines = noteLines[:maxNoteRows]
+	}
+	maxSummaryRows := midH - len(noteLines)
+	if len(rows) > maxSummaryRows {
+		rows = rows[:max(0, maxSummaryRows)]
+	}
+	if len(rows) > 0 && len(rows)+len(noteLines) < midH {
 		rows = append(rows, "")
 	}
-	rows = append(rows, note)
+	rows = append(rows, noteLines...)
 
 	out := make([]string, 0, midH)
 	for _, r := range rows {
