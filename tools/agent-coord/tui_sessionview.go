@@ -1377,12 +1377,18 @@ func RedactLinkedSession(sess LinkedSession, r *tuiPrivacyRedactor) LinkedSessio
 			if jb.Label != "" {
 				jb.Label = r.alias("job", jb.Label)
 			}
-			if r.level >= 2 && jb.ID != "" {
-				jb.ID = strings.ToUpper(r.alias("j", jb.ID))
+			if r.level >= 2 {
+				if jb.ID != "" {
+					jb.ID = strings.ToUpper(r.alias("j", jb.ID))
+				}
+				jb.PowerCostUSD = 0
 			}
 			jobs[i] = jb
 		}
 		out.CoordJobs = jobs
+	}
+	if r.level >= 2 {
+		out.CoordPowerCost = 0
 	}
 	return out
 }

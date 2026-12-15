@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const helpText = `agent-coord - share this computer's CPU and RAM between agents, and message them
@@ -2279,6 +2280,16 @@ func formatEnergyCost(cost float64, cur string) string {
 	return fmt.Sprintf("%s%.4f", cur, cost)
 }
 
+// padLeftRunes right-aligns s to width visible runes (not UTF-8 bytes) so
+// multi-byte currency symbols like €, £, ¥ keep tabular columns aligned.
+func padLeftRunes(s string, width int) string {
+	n := utf8.RuneCountInString(s)
+	if n >= width {
+		return s
+	}
+	return strings.Repeat(" ", width-n) + s
+}
+
 func formatEnergyWhShort(wh float64) string {
 	if wh >= 1000 {
 		return fmt.Sprintf("%.2fkWh", wh/1000.0)
@@ -2678,9 +2689,9 @@ func cmdJobs(a *Args) error {
 			if v := fv(row["vram_peak_max"]); v > 0 {
 				vram = humanBytesShort(v)
 			}
-			out("%-24s %5s %7.1f %7s %8s %8s %7s %7s",
+			out("%-24s %5s %7.1f %7s %8s %s %7s %7s",
 				truncateRunes(str(row["group"]), 24), gv(row["jobs"]), fv(row["run_total_s"])/60,
-				watts, wh, cost, gpu, vram)
+				watts, wh, padLeftRunes(cost, 8), gpu, vram)
 		}
 		if bedsideDS != nil {
 			out("merged bedside jobs (%s): %d added, %d enriched (%d bedside total)", bedsideDS.Dir, bedsideAdded, bedsideEnriched, bedsideDS.JobCount)
@@ -2697,7 +2708,32 @@ func cmdJobs(a *Args) error {
 		shown = shown[:a.Top]
 	}
 	if a.JSON {
-		payload := map[string]any{"since_seconds": sinceSec, "jobs": shown}
+		windowWh := 0.0
+		windowCostByCur := map[string]float64{}
+		for _, r := range records {
+			if v, ok := num(r["ew"]); ok && v > 0 {
+				windowWh += v
+			}
+			pc := fv(r["power_cost_usd"])
+			if pc <= 0 {
+				pc = fv(r["cost"])
+			}
+			if pc > 0 {
+				cur := firstNonEmpty(strings.TrimSpace(str(r["cur"])), "$")
+				windowCostByCur[cur] += pc
+			}
+		}
+		payload := map[string]any{"since_seconds": sinceSec, "jobs": shown, "window_jobs_total": len(records)}
+		if windowWh > 0 {
+			payload["window_energy_wh"] = round(windowWh, 3)
+		}
+		if len(windowCostByCur) > 0 {
+			rounded := make(map[string]float64, len(windowCostByCur))
+			for cur, v := range windowCostByCur {
+				rounded[cur] = round(v, 4)
+			}
+			payload["window_power_cost_by_currency"] = rounded
+		}
 		if bedsideDS != nil {
 			payload["bedside"] = bedsideDS
 			payload["bedside_added"] = bedsideAdded
@@ -2752,9 +2788,9 @@ func cmdJobs(a *Args) error {
 		if v, ok := num(r["cost"]); ok && v > 0 {
 			costStr = formatEnergyCost(v, str(r["cur"]))
 		}
-		out("%-7s %-20s %6s %5s %6s %11s %6s %6s %6s %7s %8s",
+		out("%-7s %-20s %6s %5s %6s %11s %6s %6s %6s %7s %s",
 			truncateRunes(str(r["id"]), 7), truncateRunes(str(r["lb"]), 20),
-			runStr, cpuStr, memStr, ioStr, gpuStr, vramStr, wStr, whStr, costStr)
+			runStr, cpuStr, memStr, ioStr, gpuStr, vramStr, wStr, whStr, padLeftRunes(costStr, 8))
 	}
 	if bedsideDS != nil {
 		out("merged bedside jobs (%s): %d added, %d enriched (%d bedside total)", bedsideDS.Dir, bedsideAdded, bedsideEnriched, bedsideDS.JobCount)

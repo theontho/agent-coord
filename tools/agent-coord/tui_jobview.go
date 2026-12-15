@@ -128,7 +128,118 @@ var (
 // store over the last sinceSec seconds, optionally enriches them read-only
 // with bedside's monthly jobs/*.jsonl files (silently ignoring missing dirs),
 // sorts newest-first by EndTS, and caps the result at limit (if limit > 0).
+// TuiPowerTotals holds untruncated window-wide job electricity totals computed
+// before capping recentJobs for display (50 local / 100 fleet).
+type TuiPowerTotals struct {
+	TotalWh         float64            `json:"total_wh,omitempty"`
+	ByCurrency      map[string]float64 `json:"by_currency,omitempty"`
+	LocalUnpricedWh float64            `json:"local_unpriced_wh,omitempty"`
+	SeenJobKeys     map[string]bool    `json:"-"` // normalized host\x00id for lease dedup
+}
+
+func normalizeJobHostKey(host, localHost string) string {
+	h := strings.TrimSpace(host)
+	if h == "" || isLocalFleetTarget(h) {
+		return "__local__"
+	}
+	if localHost != "" && strings.EqualFold(shortFleetHost(h), shortFleetHost(localHost)) {
+		return "__local__"
+	}
+	return strings.ToLower(shortFleetHost(h))
+}
+
+func normalizeJobSeenKey(host, id, localHost string) string {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return ""
+	}
+	return normalizeJobHostKey(host, localHost) + "\x00" + id
+}
+
+func summarizeJobsPowerTotals(jobs []TuiJobSummary, localHost string) TuiPowerTotals {
+	var tot TuiPowerTotals
+	for _, j := range jobs {
+		if k := normalizeJobSeenKey(j.Host, j.ID, localHost); k != "" {
+			if tot.SeenJobKeys == nil {
+				tot.SeenJobKeys = map[string]bool{}
+			}
+			tot.SeenJobKeys[k] = true
+		}
+		if j.EnergyTotalWh > 0 {
+			tot.TotalWh += j.EnergyTotalWh
+		}
+		if pc := jobViewPowerCost(j); pc > 0 {
+			cur := firstNonEmpty(strings.TrimSpace(j.Currency), "$")
+			if tot.ByCurrency == nil {
+				tot.ByCurrency = map[string]float64{}
+			}
+			tot.ByCurrency[cur] += pc
+		} else if j.EnergyTotalWh > 0 && normalizeJobHostKey(j.Host, localHost) == "__local__" {
+			tot.LocalUnpricedWh += j.EnergyTotalWh
+		}
+	}
+	return tot
+}
+
+func cloneTuiPowerTotals(src *TuiPowerTotals) *TuiPowerTotals {
+	if src == nil {
+		return nil
+	}
+	cp := TuiPowerTotals{
+		TotalWh:         src.TotalWh,
+		LocalUnpricedWh: src.LocalUnpricedWh,
+	}
+	if len(src.ByCurrency) > 0 {
+		cp.ByCurrency = make(map[string]float64, len(src.ByCurrency))
+		for k, v := range src.ByCurrency {
+			cp.ByCurrency[k] = v
+		}
+	}
+	if len(src.SeenJobKeys) > 0 {
+		cp.SeenJobKeys = make(map[string]bool, len(src.SeenJobKeys))
+		for k, v := range src.SeenJobKeys {
+			cp.SeenJobKeys[k] = v
+		}
+	}
+	return &cp
+}
+
+func mergeTuiPowerTotals(dst *TuiPowerTotals, src TuiPowerTotals, includeLocalUnpriced bool) {
+	if dst == nil {
+		return
+	}
+	dst.TotalWh += src.TotalWh
+	if includeLocalUnpriced {
+		dst.LocalUnpricedWh += src.LocalUnpricedWh
+	}
+	if len(src.ByCurrency) > 0 {
+		if dst.ByCurrency == nil {
+			dst.ByCurrency = map[string]float64{}
+		}
+		for k, v := range src.ByCurrency {
+			if v > 0 {
+				dst.ByCurrency[k] += v
+			}
+		}
+	}
+	if len(src.SeenJobKeys) > 0 {
+		if dst.SeenJobKeys == nil {
+			dst.SeenJobKeys = map[string]bool{}
+		}
+		for k, v := range src.SeenJobKeys {
+			if v {
+				dst.SeenJobKeys[k] = true
+			}
+		}
+	}
+}
+
 func LoadRecentJobsForTUI(sinceSec float64, limit int, bedsideDir string, now int64) []TuiJobSummary {
+	jobs, _ := LoadRecentJobsForTUIWithTotals(sinceSec, limit, bedsideDir, now)
+	return jobs
+}
+
+func LoadRecentJobsForTUIWithTotals(sinceSec float64, limit int, bedsideDir string, now int64) ([]TuiJobSummary, TuiPowerTotals) {
 	if now <= 0 {
 		now = int64(nowFn())
 	}
@@ -173,6 +284,9 @@ func LoadRecentJobsForTUI(sinceSec float64, limit int, bedsideDir string, now in
 		out = append(out, summary)
 	}
 
+	// Compute full-window power totals BEFORE truncating recentJobs for display.
+	totals := summarizeJobsPowerTotals(out, localHost)
+
 	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].EndTS != out[j].EndTS {
 			return out[i].EndTS > out[j].EndTS
@@ -186,7 +300,7 @@ func LoadRecentJobsForTUI(sinceSec float64, limit int, bedsideDir string, now in
 	if limit > 0 && len(out) > limit {
 		out = out[:limit]
 	}
-	return out
+	return out, totals
 }
 
 func jobViewSummaryFromRecord(r map[string]any, b *BedsideJobRecord) TuiJobSummary {

@@ -1913,10 +1913,10 @@ func printLinkedSessions(sessions []LinkedSession) {
 			} else if s.CoordEnergyWh > 0 {
 				pwrStr = formatEnergyWhShort(s.CoordEnergyWh)
 			}
-			out("%-8s %-18s %-20s %5d %9s %9s %9s %5s %8s  %s",
+			out("%-8s %-18s %-20s %5d %9s %9s %s %5s %8s  %s",
 				s.Kind, truncateRunes(s.Repo, 18), truncateRunes(s.Model, 20),
 				s.SubagentCount, humanTokens(s.TotalUsage.Total()), humanCost(s.TotalUsage.Cost, false),
-				pwrStr, jobsStr, coreStr, extra)
+				padLeftRunes(pwrStr, 9), jobsStr, coreStr, extra)
 		} else {
 			out("%-8s %-18s %-20s %5d %9s %9s %5s %8s  %s",
 				s.Kind, truncateRunes(s.Repo, 18), truncateRunes(s.Model, 20),

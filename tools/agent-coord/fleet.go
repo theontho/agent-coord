@@ -259,6 +259,7 @@ type FleetSnapshot struct {
 	Queue        []map[string]any       `json:"queue,omitempty"`
 	Locks        []map[string]any       `json:"locks,omitempty"`
 	RecentJobs   []TuiJobSummary        `json:"recent_jobs,omitempty"`
+	JobsPower    *TuiPowerTotals        `json:"jobs_power,omitempty"`
 	PerHostUsage map[string]UsageReport `json:"per_host_usage,omitempty"`
 	Rollups      map[string]UsageRollup `json:"rollups,omitempty"`
 	allLive      []FleetLiveSession     // unfiltered live sessions across hosts for rollup reslicing
@@ -705,6 +706,7 @@ type fleetHostResult struct {
 	queue      []map[string]any
 	locks      []map[string]any
 	recentJobs []TuiJobSummary
+	jobsPower  TuiPowerTotals
 }
 
 func parseFleetRemotePayload(raw []byte) (*fleetRemotePayload, error) {
@@ -843,27 +845,43 @@ func parseLinkedUsageJSON(raw json.RawMessage, hostLabel string) LinkedUsageRepo
 }
 
 func parseFleetJobsJSON(raw json.RawMessage, hostLabel string) []TuiJobSummary {
+	jobs, _ := parseFleetJobsJSONWithTotals(raw, hostLabel)
+	return jobs
+}
+
+func parseFleetJobsJSONWithTotals(raw json.RawMessage, hostLabel string) ([]TuiJobSummary, TuiPowerTotals) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return nil
+		return nil, TuiPowerTotals{}
 	}
 	short := shortFleetHost(hostLabel)
 	var records []map[string]any
+	var winWh float64
+	var winCostByCur map[string]float64
+	hasWinTotals := false
 	if trimmed[0] == '[' {
 		if json.Unmarshal(trimmed, &records) != nil {
-			return nil
+			return nil, TuiPowerTotals{}
 		}
 	} else {
 		var wrapper struct {
-			Jobs []map[string]any `json:"jobs"`
+			Jobs             []map[string]any   `json:"jobs"`
+			WindowEnergyWh   float64            `json:"window_energy_wh"`
+			WindowPowerByCur map[string]float64 `json:"window_power_cost_by_currency"`
+			WindowJobsTotal  int                `json:"window_jobs_total"`
 		}
 		if json.Unmarshal(trimmed, &wrapper) != nil {
-			return nil
+			return nil, TuiPowerTotals{}
 		}
 		records = wrapper.Jobs
+		if wrapper.WindowJobsTotal > 0 || wrapper.WindowEnergyWh > 0 || len(wrapper.WindowPowerByCur) > 0 {
+			hasWinTotals = true
+			winWh = wrapper.WindowEnergyWh
+			winCostByCur = wrapper.WindowPowerByCur
+		}
 	}
-	if len(records) == 0 {
-		return nil
+	if len(records) == 0 && !hasWinTotals {
+		return nil, TuiPowerTotals{}
 	}
 	out := make([]TuiJobSummary, 0, len(records))
 	for _, rec := range records {
@@ -876,7 +894,21 @@ func parseFleetJobsJSON(raw json.RawMessage, hostLabel string) []TuiJobSummary {
 		}
 		out = append(out, summary)
 	}
-	return out
+	totals := summarizeJobsPowerTotals(out, "")
+	if hasWinTotals {
+		totals.TotalWh = winWh
+		totals.ByCurrency = nil
+		if len(winCostByCur) > 0 {
+			totals.ByCurrency = make(map[string]float64, len(winCostByCur))
+			for cur, v := range winCostByCur {
+				if v > 0 {
+					totals.ByCurrency[firstNonEmpty(strings.TrimSpace(cur), "$")] += v
+				}
+			}
+		}
+		totals.LocalUnpricedWh = 0
+	}
+	return out, totals
 }
 
 func cloneStatusItemWithHost(src map[string]any, hostLabel string) map[string]any {
@@ -1055,7 +1087,7 @@ func collectLocalFleetHost(_ context.Context, cfg *ElasticConfig, opts FleetOpti
 	res.linked = tagLinkedUsageHost(tr.BuildLinkedReport(sinceSec, "", jobsDir, prDirs, now), hostLabel)
 	res.summary.LinkedSessions = res.linked.Sessions
 
-	res.recentJobs = LoadRecentJobsForTUI(sinceSec, 50, bedsideDir, now)
+	res.recentJobs, res.jobsPower = LoadRecentJobsForTUIWithTotals(sinceSec, 50, bedsideDir, now)
 	shortLocal := shortFleetHost(hostLabel)
 	for i := range res.recentJobs {
 		if res.recentJobs[i].Host == "" {
@@ -1133,7 +1165,7 @@ func collectRemoteFleetHost(ctx context.Context, host string, opts FleetOptions,
 	quotas := filterDirectQuotas(rawQuotas)
 	orgCredits := parseOrgCreditsJSON(payload.Credits, host)
 	linkedRep := parseLinkedUsageJSON(payload.Linked, host)
-	recentJobs := parseFleetJobsJSON(payload.Jobs, host)
+	recentJobs, jobsPower := parseFleetJobsJSONWithTotals(payload.Jobs, host)
 	hasRollup := payload.Rollup != nil && payload.Rollup.Version == usageRollupVersion
 
 	hasAny := payload.Status != nil || hasRollup || payload.Usage != nil || len(dailyRows) > 0 || len(repoRows) > 0 || len(rawQuotas) > 0 || len(orgCredits) > 0 || len(linkedRep.Sessions) > 0 || len(recentJobs) > 0
@@ -1196,6 +1228,7 @@ func collectRemoteFleetHost(ctx context.Context, host string, opts FleetOptions,
 	res.linked = linkedRep
 	res.summary.LinkedSessions = linkedRep.Sessions
 	res.recentJobs = recentJobs
+	res.jobsPower = jobsPower
 	res.summary.RecentJobs = recentJobs
 	return res
 }
@@ -2226,6 +2259,7 @@ func mergeFleetLinkedReports(reports []LinkedUsageReport, sinceSec float64, agen
 	var sessions []LinkedSession
 	prMap := map[string]*LinkedPR{}
 	prMeta := map[string]*LinkedPR{}
+	prMixedCur := map[string]bool{}
 
 	mergePRMeta := func(dst *LinkedPR, p LinkedPR) {
 		if dst.Project == "" {
@@ -2307,6 +2341,25 @@ func mergeFleetLinkedReports(reports []LinkedUsageReport, sinceSec float64, agen
 			acc.CoordJobCount += p.CoordJobCount
 			acc.CoordCoreSec += p.CoordCoreSec
 			acc.CoordOOMs += p.CoordOOMs
+			if p.CoordEnergyWh > 0 {
+				acc.CoordEnergyWh += p.CoordEnergyWh
+			}
+			if p.CoordPowerCost > 0 {
+				pCur := firstNonEmpty(strings.TrimSpace(p.CoordCurrency), "$")
+				if !prMixedCur[p.Key] {
+					if acc.CoordPowerCost == 0 && acc.CoordCurrency == "" {
+						acc.CoordPowerCost = p.CoordPowerCost
+						acc.CoordCurrency = pCur
+					} else if acc.CoordCurrency == pCur {
+						acc.CoordPowerCost += p.CoordPowerCost
+					} else {
+						// Mixed currencies across fleet hosts: never sum incompatible currencies.
+						prMixedCur[p.Key] = true
+						acc.CoordPowerCost = 0
+						acc.CoordCurrency = ""
+					}
+				}
+			}
 			sessSeen := map[string]bool{}
 			for _, sid := range acc.LinkedSessions {
 				sessSeen[sid] = true
@@ -2353,6 +2406,24 @@ func mergeFleetLinkedReports(reports []LinkedUsageReport, sinceSec float64, agen
 				acc.CoordJobCount += s.CoordJobCount
 				acc.CoordCoreSec += s.CoordCoreSec
 				acc.CoordOOMs += s.CoordOOMs
+				if s.CoordEnergyWh > 0 {
+					acc.CoordEnergyWh += s.CoordEnergyWh
+				}
+				if s.CoordPowerCost > 0 {
+					sCur := firstNonEmpty(strings.TrimSpace(s.CoordCurrency), "$")
+					if !prMixedCur[prKey] {
+						if acc.CoordPowerCost == 0 && acc.CoordCurrency == "" {
+							acc.CoordPowerCost = s.CoordPowerCost
+							acc.CoordCurrency = sCur
+						} else if acc.CoordCurrency == sCur {
+							acc.CoordPowerCost += s.CoordPowerCost
+						} else {
+							prMixedCur[prKey] = true
+							acc.CoordPowerCost = 0
+							acc.CoordCurrency = ""
+						}
+					}
+				}
 				found := false
 				for _, existing := range acc.LinkedSessions {
 					if existing == sid {
@@ -2640,6 +2711,8 @@ func CollectFleet(ctx context.Context, cfg *ElasticConfig, opts FleetOptions) Fl
 	var orgCreditSets []fleetHostOrgCredits
 	var linkedSets []LinkedUsageReport
 	var recentJobSets [][]TuiJobSummary
+	var fleetJobsPower TuiPowerTotals
+	hasFleetJobsPower := false
 	var allLeases []map[string]any
 	var allQueue []map[string]any
 	var allLocks []map[string]any
@@ -2715,6 +2788,10 @@ func CollectFleet(ctx context.Context, cfg *ElasticConfig, opts FleetOptions) Fl
 		if len(r.recentJobs) > 0 {
 			recentJobSets = append(recentJobSets, r.recentJobs)
 		}
+		if r.jobsPower.TotalWh > 0 || len(r.jobsPower.ByCurrency) > 0 || len(r.jobsPower.SeenJobKeys) > 0 {
+			mergeTuiPowerTotals(&fleetJobsPower, r.jobsPower, r.summary.Local)
+			hasFleetJobsPower = true
+		}
 	}
 	if len(remotePeerQuotas) > 0 {
 		recordFleetPeerQuotas(remotePeerQuotas)
@@ -2746,6 +2823,9 @@ func CollectFleet(ctx context.Context, cfg *ElasticConfig, opts FleetOptions) Fl
 	snap.Queue = allQueue
 	snap.Locks = allLocks
 	snap.RecentJobs = MergeFleetRecentJobs(recentJobSets, 100)
+	if hasFleetJobsPower {
+		snap.JobsPower = &fleetJobsPower
+	}
 	return snap
 }
 

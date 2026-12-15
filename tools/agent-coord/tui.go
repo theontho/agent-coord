@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -200,6 +201,7 @@ type tuiSnapshot struct {
 	storage             *AgentStorageReport
 	fleet               *FleetSnapshot
 	recentJobs          []TuiJobSummary
+	jobsPower           *TuiPowerTotals
 }
 
 type tuiRedactCacheKey struct {
@@ -324,6 +326,7 @@ type tuiModel struct {
 	localLinkedSince        string
 	localLinkedAgent        string
 	localRecentJobs         []TuiJobSummary
+	localJobsPower          *TuiPowerTotals
 	localJobsSince          string
 	localQuotas             []AccountQuota
 	localQuotaAt            int64
@@ -1049,6 +1052,7 @@ type tuiUsageMsg struct {
 	provAnal    map[string]ProviderAnalyticsSummary
 	fleetSnap   *FleetSnapshot
 	recentJobs  []TuiJobSummary
+	jobsPower   *TuiPowerTotals
 	localRollup *UsageRollup
 	localLive   []LiveAgentSession
 	peerRollups map[string]UsageRollup
@@ -1117,6 +1121,7 @@ func (m *tuiModel) applyUsageMsg(msg tuiUsageMsg, curSeq uint64, lastScanAt *int
 	m.localLinkedSince = msg.sinceLbl
 	m.localLinkedAgent = msg.agent
 	m.localRecentJobs = msg.recentJobs
+	m.localJobsPower = msg.jobsPower
 	m.localLoadedJobs = true
 	m.localJobsSince = msg.sinceLbl
 	if msg.fleetSnap != nil {
@@ -1159,8 +1164,10 @@ func (m *tuiModel) applyUsageMsg(msg tuiUsageMsg, curSeq uint64, lastScanAt *int
 		}
 		if len(msg.fleetSnap.RecentJobs) > 0 || !incLocal {
 			m.snap.recentJobs = msg.fleetSnap.RecentJobs
+			m.snap.jobsPower = msg.fleetSnap.JobsPower
 		} else if !allOffline {
 			m.snap.recentJobs = msg.recentJobs
+			m.snap.jobsPower = msg.jobsPower
 		}
 		m.snap.loadedLinked = true
 		m.snap.linkedFleet = true
@@ -1202,6 +1209,7 @@ func (m *tuiModel) applyUsageMsg(msg tuiUsageMsg, curSeq uint64, lastScanAt *int
 	} else if !m.fleetEnabled {
 		m.snap.linked = msg.linked
 		m.snap.recentJobs = msg.recentJobs
+		m.snap.jobsPower = msg.jobsPower
 		m.snap.linkedSince = msg.sinceLbl
 		m.snap.jobsSince = msg.sinceLbl
 		m.snap.loadedLinked = true
@@ -2051,6 +2059,7 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 						m.snap.linkedFleet = true
 						if len(m.snap.fleet.RecentJobs) > 0 || !incLocal {
 							m.snap.recentJobs = m.snap.fleet.RecentJobs
+							m.snap.jobsPower = m.snap.fleet.JobsPower
 						}
 						m.snap.jobsFleet = true
 						if len(m.snap.fleet.Quotas) > 0 {
@@ -2076,6 +2085,7 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 							m.snap.orgCredits = nil
 							m.snap.linked = LinkedUsageReport{}
 							m.snap.recentJobs = nil
+							m.snap.jobsPower = nil
 							m.snap.loadedQuotas = false
 							m.snap.loadedOrgCredits = false
 						}
@@ -2096,6 +2106,7 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 					}
 					m.snap.linkedAgent = m.localLinkedAgent
 					m.snap.recentJobs = m.localRecentJobs
+					m.snap.jobsPower = m.localJobsPower
 					m.snap.loadedJobs = m.localLoadedJobs
 					m.snap.jobsFleet = false
 					if m.localJobsSince != "" {
@@ -5138,60 +5149,69 @@ func bedsideLiveWattsFromStatus(status map[string]any) (float64, bool) {
 }
 
 // recentJobsPowerSummary aggregates host electricity energy (Wh) and power cost
-// across recent jobs and active leases without ever blending in LLM token cost.
-func (m *tuiModel) recentJobsPowerSummary() (totalWh float64, totalPowerCost float64, currency string, hasPowerCost bool) {
-	seen := map[string]bool{}
-	for _, j := range m.visibleRecentJobs() {
-		if j.ID != "" {
-			seen[j.ID] = true
-		}
-		if j.EnergyTotalWh > 0 {
-			totalWh += j.EnergyTotalWh
-		}
-		if pc := jobViewPowerCost(j); pc > 0 {
-			totalPowerCost += pc
-			hasPowerCost = true
-			if currency == "" && j.Currency != "" {
-				currency = j.Currency
-			}
-		}
+// across the full selected window (using untruncated jobsPower totals when
+// available) plus active leases without ever blending in LLM token cost,
+// without leaking local electricity pricing onto remote peers, without
+// colliding host-local lease IDs across fleet hosts, and without summing mixed
+// currencies into a single ambiguous figure.
+func (m *tuiModel) recentJobsPowerSummary() (totalWh float64, costText string, hasPowerCost bool) {
+	var tot TuiPowerTotals
+	usePreAgg := m.snap.jobsPower != nil && m.snap.loadedJobs && m.hostFilter == "" &&
+		(!m.fleetEnabled || m.snap.jobsFleet)
+	if usePreAgg {
+		tot = *cloneTuiPowerTotals(m.snap.jobsPower)
+	} else {
+		tot = summarizeJobsPowerTotals(m.visibleRecentJobs(), m.snap.host)
+	}
+	if tot.ByCurrency == nil {
+		tot.ByCurrency = map[string]float64{}
 	}
 	for _, l := range m.activeLeases() {
 		id := str(l["id"])
-		if id != "" && seen[id] {
+		lHost := str(l["host"])
+		if k := normalizeJobSeenKey(lHost, id, m.snap.host); k != "" && tot.SeenJobKeys[k] {
 			continue
 		}
-		if wh := fv(l["energy_wh"]); wh > 0 {
-			totalWh += wh
+		wh := fv(l["energy_wh"])
+		if wh > 0 {
+			tot.TotalWh += wh
 		}
 		pc := fv(l["power_cost_usd"])
 		if pc <= 0 {
 			pc = fv(l["cost_usd"])
 		}
 		if pc > 0 {
-			totalPowerCost += pc
-			hasPowerCost = true
-			if currency == "" && str(l["currency"]) != "" {
-				currency = str(l["currency"])
+			cur := firstNonEmpty(strings.TrimSpace(str(l["currency"])), "$")
+			tot.ByCurrency[cur] += pc
+		} else if wh > 0 && normalizeJobHostKey(lHost, m.snap.host) == "__local__" {
+			tot.LocalUnpricedWh += wh
+		}
+	}
+	if tot.LocalUnpricedWh > 0 && (!m.fleetEnabled || m.fleetIncludesLocal()) {
+		if price, cur, ok := bedsidePricingFromStatus(m.snap.status); ok {
+			if c := (tot.LocalUnpricedWh / 1000.0) * price; c > 0 {
+				tot.ByCurrency[firstNonEmpty(strings.TrimSpace(cur), "$")] += c
 			}
 		}
 	}
-	if !hasPowerCost && totalWh > 0 && (!m.fleetEnabled || m.fleetIncludesLocal()) {
-		if price, cur, ok := bedsidePricingFromStatus(m.snap.status); ok {
-			totalPowerCost = (totalWh / 1000.0) * price
-			currency = cur
-			hasPowerCost = totalPowerCost > 0
-		}
+	if len(tot.ByCurrency) == 0 {
+		return tot.TotalWh, "", false
 	}
-	if hasPowerCost && currency == "" {
-		currency = "$"
+	curs := make([]string, 0, len(tot.ByCurrency))
+	for cur := range tot.ByCurrency {
+		curs = append(curs, cur)
 	}
-	return totalWh, totalPowerCost, currency, hasPowerCost
+	sort.Strings(curs)
+	parts := make([]string, 0, len(curs))
+	for _, cur := range curs {
+		parts = append(parts, formatEnergyCost(tot.ByCurrency[cur], cur))
+	}
+	return tot.TotalWh, strings.Join(parts, " + "), true
 }
 
 func (m *tuiModel) formatOverviewPowerLine(compact bool, pal tuiPalette) string {
 	liveW, hasLiveW := bedsideLiveWattsFromStatus(m.snap.status)
-	totalWh, pwrCost, pwrCur, hasPwrCost := m.recentJobsPowerSummary()
+	totalWh, pwrCostText, hasPwrCost := m.recentJobsPowerSummary()
 	if !hasLiveW && totalWh <= 0 && !hasPwrCost {
 		return ""
 	}
@@ -5203,9 +5223,9 @@ func (m *tuiModel) formatOverviewPowerLine(compact bool, pal tuiPalette) string 
 		}
 		if hasPwrCost {
 			if totalWh > 0 {
-				parts = append(parts, fmt.Sprintf("pwr %s (%s)", formatEnergyCost(pwrCost, pwrCur), formatEnergyPowerLabel(totalWh)))
+				parts = append(parts, fmt.Sprintf("pwr %s (%s)", pwrCostText, formatEnergyPowerLabel(totalWh)))
 			} else {
-				parts = append(parts, "pwr "+formatEnergyCost(pwrCost, pwrCur))
+				parts = append(parts, "pwr "+pwrCostText)
 			}
 		} else if totalWh > 0 {
 			parts = append(parts, formatEnergyPowerLabel(totalWh))
@@ -5218,9 +5238,9 @@ func (m *tuiModel) formatOverviewPowerLine(compact bool, pal tuiPalette) string 
 	}
 	if hasPwrCost {
 		if totalWh > 0 {
-			parts = append(parts, fmt.Sprintf("Power cost (%s): pwr %s (%s)", m.sinceLabel(), formatEnergyCost(pwrCost, pwrCur), formatEnergyPowerLabel(totalWh)))
+			parts = append(parts, fmt.Sprintf("Power cost (%s): pwr %s (%s)", m.sinceLabel(), pwrCostText, formatEnergyPowerLabel(totalWh)))
 		} else {
-			parts = append(parts, fmt.Sprintf("Power cost (%s): pwr %s", m.sinceLabel(), formatEnergyCost(pwrCost, pwrCur)))
+			parts = append(parts, fmt.Sprintf("Power cost (%s): pwr %s", m.sinceLabel(), pwrCostText))
 		}
 	} else if totalWh > 0 {
 		parts = append(parts, fmt.Sprintf("Power (%s): %s", m.sinceLabel(), formatEnergyPowerLabel(totalWh)))
@@ -5841,8 +5861,7 @@ type tuiUsageBoxCacheKey struct {
 	totalTokens     int64
 	firstRowKey     string
 	powerWh         float64
-	powerCost       float64
-	powerCur        string
+	powerCostText   string
 	hasPowerCost    bool
 }
 
@@ -5973,7 +5992,7 @@ func (m *tuiModel) renderUsageBlocks(width, height int, pal tuiPalette) []tuiVBl
 	}
 
 	var blocks []tuiVBlock
-	totalWh, pwrCost, pwrCur, hasPwrCost := m.recentJobsPowerSummary()
+	totalWh, pwrCostText, hasPwrCost := m.recentJobsPowerSummary()
 	uCacheKey := tuiUsageBoxCacheKey{
 		snapGen:         m.snapGen,
 		title:           title,
@@ -5994,8 +6013,7 @@ func (m *tuiModel) renderUsageBlocks(width, height int, pal tuiPalette) []tuiVBl
 		numRows:         len(rep.Rows),
 		totalTokens:     rep.Totals.Total,
 		powerWh:         totalWh,
-		powerCost:       pwrCost,
-		powerCur:        pwrCur,
+		powerCostText:   pwrCostText,
 		hasPowerCost:    hasPwrCost,
 	}
 	if len(rep.Rows) > 0 {
@@ -6264,9 +6282,9 @@ func (m *tuiModel) renderUsageBlocks(width, height int, pal tuiPalette) []tuiVBl
 			if totalWh > 0 || hasPwrCost {
 				amber := jobViewAmberColor(pal)
 				if hasPwrCost && totalWh > 0 {
-					body = append(body, fmt.Sprintf(" %sPower: %s (%s)%s", amber, formatEnergyPowerLabel(totalWh), formatEnergyCost(pwrCost, pwrCur), pal.reset))
+					body = append(body, fmt.Sprintf(" %sPower: %s (%s)%s", amber, formatEnergyPowerLabel(totalWh), pwrCostText, pal.reset))
 				} else if hasPwrCost {
-					body = append(body, fmt.Sprintf(" %sPower: %s%s", amber, formatEnergyCost(pwrCost, pwrCur), pal.reset))
+					body = append(body, fmt.Sprintf(" %sPower: %s%s", amber, pwrCostText, pal.reset))
 				} else {
 					body = append(body, fmt.Sprintf(" %sPower: %s%s", amber, formatEnergyPowerLabel(totalWh), pal.reset))
 				}
@@ -6868,7 +6886,7 @@ func (m *tuiModel) renderSessionsBlocks(width, height int, pal tuiPalette) []tui
 					} else if s.CoordEnergyWh > 0 {
 						pVal = formatEnergyWhShort(s.CoordEnergyWh)
 					}
-					pwrCol = fmt.Sprintf(" %8s", pVal)
+					pwrCol = " " + padLeftRunes(pVal, 8)
 				}
 				var line string
 				if m.fleetEnabled {
@@ -8284,10 +8302,10 @@ func (m *tuiModel) renderLeasesBlocks(width, height int, pal tuiPalette) []tuiVB
 				}
 				var line string
 				if showPwrCost {
-					line = fmt.Sprintf(" %s%s%-5s%s %-8s %-*s %5.1fc %7s %7s %7s %8s %-*s %s",
+					line = fmt.Sprintf(" %s%s%-5s%s %-8s %-*s %5.1fc %7s %7s %7s %s %-*s %s",
 						hostCol,
 						stClr, truncateRunes(item.state, 5), pal.reset, truncateRunes(id, 8),
-						agentW, truncateRunes(agent, agentW), cores, memStr, wallStr, energyStr, pwrCostStr,
+						agentW, truncateRunes(agent, agentW), cores, memStr, wallStr, energyStr, padLeftRunes(pwrCostStr, 8),
 						projW, truncateRunes(firstNonEmpty(proj, "-"), projW),
 						truncateRunes(label, lblW))
 				} else if showEnergy {
@@ -8761,8 +8779,11 @@ func cmdTUI(a *Args) error {
 		m.snap.usageSince = m.sinceLabel()
 		m.snap.usageFleet = m.fleetEnabled
 		m.snap.allAnalytics, m.snap.provAnalytics = tuiBuildAllAndProviderAnalytics(tr, m.filterAgent(), m.snap.quotas, now)
-		m.snap.recentJobs = LoadRecentJobsForTUI(m.sinceSecs(), 50, m.bedsideDir, now)
+		recJobs, recPower := LoadRecentJobsForTUIWithTotals(m.sinceSecs(), 50, m.bedsideDir, now)
+		m.snap.recentJobs = recJobs
+		m.snap.jobsPower = &recPower
 		m.localRecentJobs = m.snap.recentJobs
+		m.localJobsPower = m.snap.jobsPower
 		m.localLoadedJobs = true
 		m.localJobsSince = m.sinceLabel()
 		applyDumpFleet := func(reqSync bool) {
@@ -8802,6 +8823,7 @@ func cmdTUI(a *Args) error {
 			m.snap.linkedFleet = true
 			if len(fs.RecentJobs) > 0 || !incLocal {
 				m.snap.recentJobs = fs.RecentJobs
+				m.snap.jobsPower = fs.JobsPower
 			}
 			m.snap.jobsFleet = true
 			if len(fs.Quotas) > 0 {
@@ -8851,7 +8873,11 @@ func cmdTUI(a *Args) error {
 				m.snap.bedsideAgent = m.filterAgent()
 			}
 			m.snap.allAnalytics = tr.BuildProviderAnalytics(m.filterAgent(), 0, 0, now)
-			m.snap.recentJobs = LoadRecentJobsForTUI(m.sinceSecs(), 50, m.bedsideDir, now)
+			recJobs2, recPower2 := LoadRecentJobsForTUIWithTotals(m.sinceSecs(), 50, m.bedsideDir, now)
+			m.snap.recentJobs = recJobs2
+			m.snap.jobsPower = &recPower2
+			m.localRecentJobs = recJobs2
+			m.localJobsPower = &recPower2
 			if m.fleetEnabled {
 				applyDumpFleet(true)
 			} else {
@@ -9128,7 +9154,8 @@ func cmdTUI(a *Args) error {
 			localRL := tr.Rollup(LocalHostLabel(), t)
 			localLive := tr.LiveSessions(t, "")
 			allAnal, provAnal := tuiBuildAllAndProviderAnalytics(tr, fa, curQuotas, t)
-			recJobs := LoadRecentJobsForTUI(since, 50, m.bedsideDir, t)
+			recJobs, recPower := LoadRecentJobsForTUIWithTotals(since, 50, m.bedsideDir, t)
+			recPowerCopy := recPower
 			var fSnap *FleetSnapshot
 			var peerRLs map[string]UsageRollup
 			if useFleet && m.fleetCache != nil {
@@ -9172,7 +9199,7 @@ func cmdTUI(a *Args) error {
 			tuiSendOrCancel(tuiCtx, usageCh, tuiUsageMsg{
 				seq: seq, rep: rep, by: by, agent: fa, hostFilter: hostFilter, sinceLbl: sinceLbl, fleet: useFleet, wantBedside: wantBed,
 				linked: linked, bds: bds, brows: brows, berr: berr,
-				allAnal: allAnal, provAnal: provAnal, fleetSnap: fSnap, recentJobs: recJobs,
+				allAnal: allAnal, provAnal: provAnal, fleetSnap: fSnap, recentJobs: recJobs, jobsPower: &recPowerCopy,
 				localRollup: &localRL, localLive: localLive, peerRollups: peerRLs,
 				scanned: needScan, now: t,
 			})

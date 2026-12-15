@@ -598,15 +598,30 @@ func TestCostSeparation_PrivacyLevel2RedactionAndBorders(t *testing.T) {
 	// Full-screen SessionView and JobView at privacy=2 with EUR and USD power costs.
 	sess := m.snap.linked.Sessions[0]
 	ser := &TuiSessionSeries{
-		SessionID: sess.Session, Host: "dev-box", Loaded: true,
-		StartTS: sess.FirstTS, EndTS: sess.LastTS, BucketSec: 300,
-		BucketTS:     []int64{sess.FirstTS + 150, sess.LastTS - 150},
-		TokensPerMin: []float64{50000, 120000}, PeakTokensPerMin: 120000, TotalTokens: sess.TotalUsage.Total(),
-		SpendPerHour: []float64{12.0, 28.0}, PeakSpendPerHour: 28.0, SpendPerBucket: []float64{5.67, 3.10},
-		TotalSpend: 273.66, HasCost: true,
-		HasHostTelemetry: true, HostStartTS: sess.FirstTS, HostEndTS: sess.LastTS + 1, HostStepSec: 1200,
-		HostCPUCores: []float64{2.0, 4.0}, HostCPUMax: 4.0,
-		HostPowerW: []float64{17.6, 42.0}, HostPowerMaxW: 42.0, HostEnergyWh: 248.0,
+		SessionID:        sess.Session,
+		Host:             "dev-box",
+		Loaded:           true,
+		StartTS:          sess.FirstTS,
+		EndTS:            sess.LastTS,
+		BucketSec:        300,
+		BucketTS:         []int64{sess.FirstTS + 150, sess.LastTS - 150},
+		TokensPerMin:     []float64{50000, 120000},
+		PeakTokensPerMin: 120000,
+		TotalTokens:      sess.TotalUsage.Total(),
+		SpendPerHour:     []float64{12.0, 28.0},
+		PeakSpendPerHour: 28.0,
+		SpendPerBucket:   []float64{5.67, 3.10},
+		TotalSpend:       273.66,
+		HasCost:          true,
+		HasHostTelemetry: true,
+		HostStartTS:      sess.FirstTS,
+		HostEndTS:        sess.LastTS + 1,
+		HostStepSec:      1200,
+		HostCPUCores:     []float64{2.0, 4.0},
+		HostCPUMax:       4.0,
+		HostPowerW:       []float64{17.6, 42.0},
+		HostPowerMaxW:    42.0,
+		HostEnergyWh:     248.0,
 	}
 	ApplyBedsidePricingToSessionSeries(ser, 0.5645, "€")
 
@@ -883,5 +898,364 @@ func TestCostSeparation_RemoteBedsidePricingAppliedWithoutLocalLeakage(t *testin
 	s2 := BuildSessionTimeSeriesWithPeers(context.Background(), nil, sess2, 80, 0, 0, []string{"remote-unpriced"})
 	if s2.HostHasPrice || s2.HostPowerCost != 0 {
 		t.Fatalf("unpriced remote host must not fabricate HostPowerCost, got %+v", s2)
+	}
+}
+
+func TestCostSeparation_UTF8CurrencyColumnAlignment(t *testing.T) {
+	// Verify rune-aware right-alignment for multi-byte currency symbols (€, £, ¥).
+	for _, tc := range []struct {
+		s    string
+		w    int
+		want int
+	}{
+		{"€0.30", 8, 8},
+		{"€0.0018", 8, 8},
+		{"£0.14", 9, 9},
+		{"¥25", 8, 8},
+		{"$0.30", 8, 8},
+	} {
+		got := padLeftRunes(tc.s, tc.w)
+		if n := tuiVisibleWidth(got); n != tc.want {
+			t.Fatalf("padLeftRunes(%q, %d) = %q visible width %d, want %d", tc.s, tc.w, got, n, tc.want)
+		}
+	}
+
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC).Unix()
+	m := buildCostSeparationModel(now, true, "€")
+
+	// 4:Sessions PWR_COST column alignment with €
+	m.tab = tuiTabSessions
+	sessFrame := stripANSI(m.renderFrame(150, 42, false))
+	assertTuiBoxBordersAligned(t, "sessions EUR 150x42", sessFrame, 150, 42)
+	var hdrIdx, rowIdx int
+	for _, ln := range strings.Split(sessFrame, "\n") {
+		if strings.Contains(ln, "PWR_COST") && strings.Contains(ln, "PRS / SESSION") {
+			hdrIdx = tuiVisibleWidth(ln[:strings.Index(ln, "PRS / SESSION")])
+		}
+		if strings.Contains(ln, "€0.0018") && strings.Contains(ln, "agent-coord#99") {
+			rowIdx = tuiVisibleWidth(ln[:strings.Index(ln, "agent-coord#99")])
+		}
+	}
+	if hdrIdx == 0 || hdrIdx != rowIdx {
+		t.Fatalf("4:Sessions EUR column misaligned: header PRS col=%d, row PRS col=%d\n%s", hdrIdx, rowIdx, sessFrame)
+	}
+
+	// 5:Jobs PWR_COST column alignment with €
+	m.tab = tuiTabLeases
+	jobsFrame := stripANSI(m.renderFrame(150, 42, false))
+	assertTuiBoxBordersAligned(t, "jobs EUR 150x42", jobsFrame, 150, 42)
+	var jHdrIdx, jRowIdx int
+	for _, ln := range strings.Split(jobsFrame, "\n") {
+		if strings.Contains(ln, "PWR_COST") && strings.Contains(ln, "REPO / PROJECT") {
+			jHdrIdx = tuiVisibleWidth(ln[:strings.Index(ln, "REPO / PROJECT")])
+		}
+		if strings.Contains(ln, "L102") && strings.Contains(ln, "€0.0018") {
+			jRowIdx = tuiVisibleWidth(ln[:strings.Index(ln, "agent-coord")])
+		}
+	}
+	if jHdrIdx == 0 || jHdrIdx != jRowIdx {
+		t.Fatalf("5:Jobs EUR column misaligned: header REPO col=%d, row REPO col=%d\n%s", jHdrIdx, jRowIdx, jobsFrame)
+	}
+
+	// CLI printLinkedSessions PWR_COST column alignment with €
+	var buf bytes.Buffer
+	oldOut := stdout
+	stdout = &buf
+	printLinkedSessions(m.snap.linked.Sessions)
+	stdout = oldOut
+	cliOut := buf.String()
+	var cHdrIdx, cRowIdx int
+	for _, ln := range strings.Split(cliOut, "\n") {
+		if strings.Contains(ln, "PWR_COST") && strings.Contains(ln, "JOBS") {
+			cHdrIdx = tuiVisibleWidth(ln[:strings.Index(ln, "JOBS")])
+		}
+		if strings.Contains(ln, "€0.0018") && strings.Contains(ln, "agent-coord#99") {
+			idx := strings.Index(ln, "€0.0018") + len("€0.0018")
+			rest := ln[idx:]
+			if pos := strings.Index(rest, "1"); pos >= 0 {
+				cRowIdx = tuiVisibleWidth(ln[:idx+pos])
+			}
+		}
+	}
+	if cHdrIdx == 0 || cRowIdx < cHdrIdx {
+		t.Fatalf("CLI printLinkedSessions EUR column misaligned: hdr JOBS col=%d, row JOBS col=%d\n%s", cHdrIdx, cRowIdx, cliOut)
+	}
+}
+
+func TestCostSeparation_FleetPowerSummaryNoLocalLeakAndMixedCurrencies(t *testing.T) {
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC).Unix()
+
+	// Case 1: Fleet mode with local host included and local bedside price configured,
+	// but ONLY an unpriced remote job has energy Wh. Local price must NOT leak onto remote Wh.
+	m := buildCostSeparationModel(now, true, "$")
+	m.fleetEnabled = true
+	m.fleetPeers = []string{"local", "remote-unpriced"}
+	m.snap.loadedFleet = true
+	m.snap.jobsFleet = true
+	m.snap.status["leases"] = []any{}
+	m.snap.recentJobs = []TuiJobSummary{
+		{
+			ID:            "R1",
+			Host:          "remote-unpriced",
+			Label:         "remote-build",
+			State:         "DONE",
+			EnergyTotalWh: 500.0,
+		},
+	}
+	wh, costTxt, hasCost := m.recentJobsPowerSummary()
+	if !near(wh, 500.0) || hasCost || costTxt != "" {
+		t.Fatalf("remote unpriced job must not inherit local bedside price: wh=%v cost=%q has=%v", wh, costTxt, hasCost)
+	}
+
+	// Case 2: Fleet mode with local unpriced job (100Wh) + remote unpriced job (500Wh).
+	// Local fallback price ($0.24/kWh) applies ONLY to local 100Wh ($0.024 -> $0.02), not 600Wh ($0.14).
+	m.snap.recentJobs = append(m.snap.recentJobs, TuiJobSummary{
+		ID:            "L1",
+		Host:          "dev-box",
+		Label:         "local-build",
+		State:         "DONE",
+		EnergyTotalWh: 100.0,
+	})
+	wh, costTxt, hasCost = m.recentJobsPowerSummary()
+	if !near(wh, 600.0) || !hasCost || costTxt != "$0.02" {
+		t.Fatalf("local fallback must apply only to local 100Wh ($0.02), not remote 500Wh: wh=%v cost=%q has=%v", wh, costTxt, hasCost)
+	}
+
+	// Case 3: Fleet mode with mixed currencies ($ on local + € on remote).
+	// Must NEVER silently sum $ + € into one $ figure; keep currencies distinct.
+	m.snap.recentJobs = []TuiJobSummary{
+		{
+			ID:            "L-US",
+			Host:          "dev-box",
+			Label:         "us-job",
+			State:         "DONE",
+			EnergyTotalWh: 1000.0,
+			CostUSD:       0.30,
+			PowerCostUSD:  0.30,
+			Currency:      "$",
+		},
+		{
+			ID:            "R-EU",
+			Host:          "remote-eu",
+			Label:         "eu-job",
+			State:         "DONE",
+			EnergyTotalWh: 500.0,
+			CostUSD:       0.15,
+			PowerCostUSD:  0.15,
+			Currency:      "€",
+		},
+	}
+	wh, costTxt, hasCost = m.recentJobsPowerSummary()
+	if !near(wh, 1500.0) || !hasCost || costTxt != "$0.30 + €0.15" {
+		t.Fatalf("mixed fleet currencies must remain separated as '$0.30 + €0.15', got wh=%v cost=%q has=%v", wh, costTxt, hasCost)
+	}
+	if strings.Contains(costTxt, "0.45") {
+		t.Fatalf("mixed currencies must never be summed to 0.45: %q", costTxt)
+	}
+
+	// Verify privacy=2 masks BOTH $0.30 and €0.15 cleanly without shifting borders.
+	m.privacy = 2
+	m.tab = tuiTabUsage
+	m.snap.usageFleet = true
+	m.snap.fleet = &FleetSnapshot{
+		Hosts: []FleetHostSummary{
+			{Host: "dev-box", Local: true, Online: true},
+			{Host: "remote-eu", Online: true},
+		},
+	}
+	frame := stripANSI(m.renderFrame(150, 42, false))
+	assertTuiBoxBordersAligned(t, "fleet mixed-currency priv2 150x42", frame, 150, 42)
+	if strings.Contains(frame, "0.30") || strings.Contains(frame, "0.15") {
+		t.Fatalf("privacy=2 leaked mixed-currency power cost:\n%s", frame)
+	}
+}
+
+func TestCostSeparation_CopilotReviewRegressions(t *testing.T) {
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC).Unix()
+
+	// 1. Privacy level 2 must NOT leak power costs for non-whitelisted currencies
+	// like "CHF " or "₹" across Jobs table, JobView, Overview, Usage, Sessions, and SessionView.
+	for _, cur := range []string{"CHF ", "₹"} {
+		m := buildCostSeparationModel(now, true, cur)
+		m.privacy = 2
+		leaks := []string{"0.0018", "0.2995", "0.0120", "0.31", "273.66"}
+		for _, tab := range []tuiTab{tuiTabOverview, tuiTabUsage, tuiTabSessions, tuiTabLeases} {
+			m.tab = tab
+			m.detailOpen[tab] = true
+			frame := stripANSI(m.renderFrame(150, 42, false))
+			assertTuiBoxBordersAligned(t, fmt.Sprintf("priv2 %q tab=%d", cur, tab), frame, 150, 42)
+			for _, bad := range leaks {
+				if strings.Contains(frame, bad) {
+					t.Fatalf("privacy=2 (%q) tab=%d leaked %q:\n%s", cur, tab, bad, frame)
+				}
+			}
+		}
+		job := m.snap.recentJobs[1]
+		jSt := DefaultJobViewState()
+		jSt.Privacy = 2
+		jLines := RenderFullScreenJobViewWithState(
+			job,
+			&TuiJobSeries{JobID: job.ID, Loaded: true, PowerW: []float64{30, 40}, PowerMaxW: 40},
+			FindSessionsForJob(job, m.snap.linked.Sessions),
+			"dev-box", 150, 42, &jSt, makeTuiPalette(false), nil,
+		)
+		jPlain := stripANSI(strings.Join(jLines, "\n"))
+		for _, bad := range leaks {
+			if strings.Contains(jPlain, bad) {
+				t.Fatalf("JobView privacy=2 (%q) leaked %q:\n%s", cur, bad, jPlain)
+			}
+		}
+	}
+
+	// 2. Host-scoped lease ID deduplication: Host A completed L1 must NOT drop Host B active L1,
+	// while a duplicate same-host active L1 IS deduplicated.
+	m := buildCostSeparationModel(now, true, "$")
+	m.fleetEnabled = true
+	m.fleetPeers = []string{"local", "remote-b"}
+	m.snap.loadedFleet = true
+	m.snap.jobsFleet = true
+	m.snap.status["leases"] = []any{}
+	m.snap.fleet = &FleetSnapshot{
+		Hosts: []FleetHostSummary{
+			{Host: "dev-box", Local: true, Online: true},
+			{Host: "remote-b", Online: true},
+		},
+		Leases: []map[string]any{
+			{
+				"id":             "L1",
+				"host":           "dev-box",
+				"energy_wh":      100.0,
+				"cost_usd":       0.10,
+				"power_cost_usd": 0.10,
+				"currency":       "$",
+			},
+			{
+				"id":             "L1",
+				"host":           "remote-b",
+				"energy_wh":      200.0,
+				"cost_usd":       0.20,
+				"power_cost_usd": 0.20,
+				"currency":       "$",
+			},
+		},
+	}
+	m.snap.recentJobs = []TuiJobSummary{
+		{
+			ID:            "L1",
+			Host:          "dev-box",
+			State:         "DONE",
+			EnergyTotalWh: 100.0,
+			CostUSD:       0.10,
+			PowerCostUSD:  0.10,
+			Currency:      "$",
+		},
+	}
+	wh, costTxt, hasCost := m.recentJobsPowerSummary()
+	if !near(wh, 300.0) || !hasCost || costTxt != "$0.30" {
+		t.Fatalf("host-scoped lease dedup failed: expected 300Wh / $0.30, got wh=%v cost=%q has=%v", wh, costTxt, hasCost)
+	}
+
+	// 3. Untruncated window totals (jobsPower) take precedence over truncated display slice.
+	m2 := buildCostSeparationModel(now, true, "$")
+	m2.snap.status["leases"] = []any{}
+	m2.snap.jobsPower = &TuiPowerTotals{
+		TotalWh:    3500.0,
+		ByCurrency: map[string]float64{"$": 0.84},
+		SeenJobKeys: map[string]bool{
+			normalizeJobSeenKey("dev-box", "L101", "dev-box"): true,
+		},
+	}
+	wh2, costTxt2, hasCost2 := m2.recentJobsPowerSummary()
+	if !near(wh2, 3500.0) || !hasCost2 || costTxt2 != "$0.84" {
+		t.Fatalf("expected untruncated jobsPower totals (3500Wh / $0.84), got wh=%v cost=%q has=%v", wh2, costTxt2, hasCost2)
+	}
+
+	// 4. parseFleetJobsJSONWithTotals preserves untruncated remote window totals.
+	rawRemoteJobs := []byte(`{
+		"jobs": [{"id": "L1", "ew": 10.0, "cost": 0.01, "cur": "$"}],
+		"window_jobs_total": 85,
+		"window_energy_wh": 2400.0,
+		"window_power_cost_by_currency": {"$": 0.60}
+	}`)
+	rJobs, rTot := parseFleetJobsJSONWithTotals(rawRemoteJobs, "remote-box")
+	if len(rJobs) != 1 || !near(rTot.TotalWh, 2400.0) || !near(rTot.ByCurrency["$"], 0.60) {
+		t.Fatalf("parseFleetJobsJSONWithTotals lost window totals: jobs=%d tot=%+v", len(rJobs), rTot)
+	}
+
+	// 5. MergeFleetLinkedReports aggregates PR power across hosts on BOTH unfiltered
+	// and agent-filtered paths without mixing incompatible currencies.
+	repA := LinkedUsageReport{
+		SinceSec: 7 * 86400,
+		Sessions: []LinkedSession{
+			{
+				Host:           "box-a",
+				Kind:           "claude",
+				Session:        "s-a",
+				TotalUsage:     TokenUsage{Input: 1000, Cost: costSepFloatPtr(1.0)},
+				CoordJobCount:  1,
+				CoordEnergyWh:  100.0,
+				CoordPowerCost: 0.10,
+				CoordCurrency:  "$",
+				LinkedPRs:      []string{"repo#1"},
+			},
+		},
+		PRs: []LinkedPR{
+			{
+				Key:            "repo#1",
+				Project:        "repo",
+				Number:         1,
+				Usage:          TokenUsage{Input: 1000, Cost: costSepFloatPtr(1.0)},
+				CoordJobCount:  1,
+				CoordEnergyWh:  100.0,
+				CoordPowerCost: 0.10,
+				CoordCurrency:  "$",
+				LinkedSessions: []string{"claude:s-a"},
+			},
+		},
+	}
+	repB := LinkedUsageReport{
+		SinceSec: 7 * 86400,
+		Sessions: []LinkedSession{
+			{
+				Host:           "box-b",
+				Kind:           "claude",
+				Session:        "s-b",
+				TotalUsage:     TokenUsage{Input: 2000, Cost: costSepFloatPtr(2.0)},
+				CoordJobCount:  2,
+				CoordEnergyWh:  250.0,
+				CoordPowerCost: 0.25,
+				CoordCurrency:  "$",
+				LinkedPRs:      []string{"repo#1"},
+			},
+		},
+		PRs: []LinkedPR{
+			{
+				Key:            "repo#1",
+				Project:        "repo",
+				Number:         1,
+				Usage:          TokenUsage{Input: 2000, Cost: costSepFloatPtr(2.0)},
+				CoordJobCount:  2,
+				CoordEnergyWh:  250.0,
+				CoordPowerCost: 0.25,
+				CoordCurrency:  "$",
+				LinkedSessions: []string{"claude:s-b"},
+			},
+		},
+	}
+	for _, af := range []string{"", "claude"} {
+		merged := MergeFleetLinkedReports([]LinkedUsageReport{repA, repB}, 7*86400, af)
+		if len(merged.PRs) != 1 || !near(merged.PRs[0].CoordEnergyWh, 350.0) || !near(merged.PRs[0].CoordPowerCost, 0.35) || merged.PRs[0].CoordCurrency != "$" {
+			t.Fatalf("MergeFleetLinkedReports(agent=%q) same-currency PR power mismatch: %+v", af, merged.PRs)
+		}
+	}
+
+	// Mixed currency PR merge must sum Wh but never blend $ + €.
+	repB.Sessions[0].CoordCurrency = "€"
+	repB.PRs[0].CoordCurrency = "€"
+	for _, af := range []string{"", "claude"} {
+		merged := MergeFleetLinkedReports([]LinkedUsageReport{repA, repB}, 7*86400, af)
+		if len(merged.PRs) != 1 || !near(merged.PRs[0].CoordEnergyWh, 350.0) || merged.PRs[0].CoordPowerCost != 0 || merged.PRs[0].CoordCurrency != "" {
+			t.Fatalf("MergeFleetLinkedReports(agent=%q) mixed-currency PR power must suppress blended cost: %+v", af, merged.PRs)
+		}
 	}
 }
