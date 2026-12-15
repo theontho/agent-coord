@@ -388,22 +388,13 @@ func tuiRedactSnapshot(snap tuiSnapshot, level int) (tuiSnapshot, *tuiPrivacyRed
 	if snap.configFile != "" {
 		out.configFile = "~/" + r.alias("path", snap.configFile)
 	}
-	if snap.formatBanner != "" {
-		out.formatBanner = r.scrubText(snap.formatBanner)
-	}
-	if snap.loadErr != "" {
-		out.loadErr = r.scrubText(snap.loadErr)
-	}
-	if snap.issuesErr != "" {
-		out.issuesErr = r.scrubText(snap.issuesErr)
-	}
 	if snap.issuesViewer != "" {
 		out.issuesViewer = r.user(snap.issuesViewer)
 	}
 
 	// Pre-register hosts, authors, branches, and agents so scrubText catches
-	// them anywhere in headlines, notes, questions, events, or logs regardless
-	// of field iteration order.
+	// them anywhere in headlines, notes, questions, events, errors, or logs
+	// regardless of field iteration order.
 	for _, h := range snap.hosts {
 		r.registerHostAliases(h.Key, h.Display, h.SSH)
 	}
@@ -428,6 +419,40 @@ func tuiRedactSnapshot(snap tuiSnapshot, level int) (tuiSnapshot, *tuiPrivacyRed
 	}
 	for _, q := range snap.agentQuestions {
 		r.agent(q.Agent)
+	}
+
+	if snap.formatBanner != "" {
+		out.formatBanner = r.scrubText(snap.formatBanner)
+	}
+	if snap.loadErr != "" {
+		out.loadErr = r.scrubText(snap.loadErr)
+	}
+	if snap.stateErr != "" {
+		out.stateErr = r.scrubText(snap.stateErr)
+	}
+	if snap.triageErr != "" {
+		out.triageErr = r.scrubText(snap.triageErr)
+	}
+	if snap.questionsErr != "" {
+		out.questionsErr = r.scrubText(snap.questionsErr)
+	}
+	if snap.trainErr != "" {
+		out.trainErr = r.scrubText(snap.trainErr)
+	}
+	if snap.journalErr != "" {
+		out.journalErr = r.scrubText(snap.journalErr)
+	}
+	if snap.lifecycleErr != "" {
+		out.lifecycleErr = r.scrubText(snap.lifecycleErr)
+	}
+	if snap.graphErr != "" {
+		out.graphErr = r.scrubText(snap.graphErr)
+	}
+	if snap.locksErr != "" {
+		out.locksErr = r.scrubText(snap.locksErr)
+	}
+	if snap.issuesErr != "" {
+		out.issuesErr = r.scrubText(snap.issuesErr)
 	}
 
 	// Clone and redact state.State.

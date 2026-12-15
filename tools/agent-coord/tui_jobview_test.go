@@ -433,12 +433,15 @@ func TestJobViewRenderFullScreen_AllStatesAndSizes(t *testing.T) {
 		}
 	}
 
-	// 3. Bedside unavailable fallback panel (error & empty buckets).
-	for _, errSer := range []*TuiJobSeries{
-		{JobID: "L42", Loaded: true, Err: "socket not found"},
-		{JobID: "L42", Loaded: true},
+	// 3. Bedside unavailable fallback panel (error vs empty buckets).
+	for _, tc := range []struct {
+		ser  *TuiJobSeries
+		want string
+	}{
+		{&TuiJobSeries{JobID: "L42", Loaded: true, Err: "socket not found"}, "bedside error: socket not found"},
+		{&TuiJobSeries{JobID: "L42", Loaded: true}, "no bedside time-series buckets in window"},
 	} {
-		lines := RenderFullScreenJobView(job, errSer, "lin-omarchy", 90, 26, makeTuiPalette(false))
+		lines := RenderFullScreenJobView(job, tc.ser, "lin-omarchy", 90, 26, makeTuiPalette(false))
 		if len(lines) != 26 {
 			t.Fatalf("fallback lines=%d want 26", len(lines))
 		}
@@ -448,8 +451,8 @@ func TestJobViewRenderFullScreen_AllStatesAndSizes(t *testing.T) {
 			}
 		}
 		plain := stripANSI(strings.Join(lines, "\n"))
-		if !strings.Contains(plain, "time-series graphs need local bedside daemon") {
-			t.Fatalf("missing bedside unavailable note:\n%s", plain)
+		if !strings.Contains(plain, tc.want) {
+			t.Fatalf("missing expected note %q:\n%s", tc.want, plain)
 		}
 		if !strings.Contains(plain, "CPU") || !strings.Contains(plain, "MEM") {
 			t.Fatalf("missing summary meters in fallback:\n%s", plain)

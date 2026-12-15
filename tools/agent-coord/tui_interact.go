@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -241,14 +242,29 @@ func tuiPrivacyLabel(level int) string {
 }
 
 type tuiPrivacyRedactor struct {
-	level int
-	maps  map[string]map[string]string
+	level       int
+	maps        map[string]map[string]string
+	hostAliases map[string]string
+	hostKeys    []string
+	hostDirty   bool
 }
 
 func newTuiPrivacyRedactor(level int) *tuiPrivacyRedactor {
 	return &tuiPrivacyRedactor{
-		level: level,
-		maps:  make(map[string]map[string]string),
+		level:       level,
+		maps:        make(map[string]map[string]string),
+		hostAliases: make(map[string]string),
+	}
+}
+
+func (r *tuiPrivacyRedactor) rememberHost(raw, alias string) {
+	raw = strings.TrimSpace(raw)
+	if len(raw) < 2 || raw == alias || raw == "-" || raw == "unknown" || raw == "local" {
+		return
+	}
+	if _, ok := r.hostAliases[raw]; !ok {
+		r.hostAliases[raw] = alias
+		r.hostDirty = true
 	}
 }
 
@@ -289,8 +305,28 @@ func (r *tuiPrivacyRedactor) scrubText(s string) string {
 		return "~/" + r.alias("path", m)
 	})
 	out = rePrivHost.ReplaceAllStringFunc(out, func(m string) string {
-		return r.alias("host", m)
+		return r.host(m)
 	})
+	if len(r.hostAliases) > 0 {
+		if r.hostDirty {
+			r.hostKeys = make([]string, 0, len(r.hostAliases))
+			for k := range r.hostAliases {
+				r.hostKeys = append(r.hostKeys, k)
+			}
+			sort.Slice(r.hostKeys, func(i, j int) bool {
+				if len(r.hostKeys[i]) != len(r.hostKeys[j]) {
+					return len(r.hostKeys[i]) > len(r.hostKeys[j])
+				}
+				return r.hostKeys[i] < r.hostKeys[j]
+			})
+			r.hostDirty = false
+		}
+		for _, k := range r.hostKeys {
+			if strings.Contains(out, k) {
+				out = strings.ReplaceAll(out, k, r.hostAliases[k])
+			}
+		}
+	}
 	return out
 }
 
@@ -299,10 +335,20 @@ func (r *tuiPrivacyRedactor) host(h string) string {
 	if h == "" {
 		return ""
 	}
-	if short := shortFleetHost(h); short != "" {
-		return r.alias("host", short)
+	short := shortFleetHost(h)
+	key := h
+	if short != "" {
+		key = short
 	}
-	return r.alias("host", h)
+	a := r.alias("host", key)
+	r.rememberHost(h, a)
+	if short != "" && short != h {
+		r.rememberHost(short, a)
+	}
+	if _, after, ok := strings.Cut(h, "@"); ok && after != "" {
+		r.rememberHost(after, a)
+	}
+	return a
 }
 
 func (r *tuiPrivacyRedactor) repo(name string) string {
@@ -394,15 +440,39 @@ func (r *tuiPrivacyRedactor) redactJob(j TuiJobSummary) TuiJobSummary {
 // requested privacy level (1 = names/hosts/repos/emails, 2 = also costs/IDs).
 // The live snapshot stored on tuiModel is never mutated.
 func tuiRedactSnapshot(snap tuiSnapshot, level int, usageBy string) (tuiSnapshot, *tuiPrivacyRedactor) {
+	return tuiRedactSnapshotWithPeers(snap, level, usageBy, nil)
+}
+
+func tuiRedactSnapshotWithPeers(snap tuiSnapshot, level int, usageBy string, extraPeers []string) (tuiSnapshot, *tuiPrivacyRedactor) {
 	if level <= 0 {
 		return snap, nil
 	}
 	r := newTuiPrivacyRedactor(level)
 	out := snap
+	// Pre-register local host and fleet peer hostnames so scrubText catches
+	// short and full hostnames inside all error messages.
 	out.host = r.host(snap.host)
+	for _, peer := range extraPeers {
+		if p := strings.TrimSpace(peer); p != "" && !isLocalFleetTarget(p) {
+			r.host(p)
+		}
+	}
+	if snap.fleet != nil {
+		for _, h := range snap.fleet.Hosts {
+			if strings.TrimSpace(h.Host) != "" {
+				r.host(h.Host)
+			}
+		}
+	}
 	out.statusErr = r.scrubText(snap.statusErr)
+	out.usageErr = r.scrubText(snap.usageErr)
+	out.linkedErr = r.scrubText(snap.linkedErr)
+	out.jobsErr = r.scrubText(snap.jobsErr)
 	out.bedsideErr = r.scrubText(snap.bedsideErr)
 	out.quotaErr = r.scrubText(snap.quotaErr)
+	out.orgCreditsErr = r.scrubText(snap.orgCreditsErr)
+	out.storageErr = r.scrubText(snap.storageErr)
+	out.fleetErr = r.scrubText(snap.fleetErr)
 
 	// 1. Coordinator status (leases, queue, locks).
 	if snap.status != nil {
@@ -641,6 +711,13 @@ func tuiRedactSnapshot(snap tuiSnapshot, level int, usageBy string) (tuiSnapshot
 	// 5. Org credits.
 	if snap.orgCredits != nil {
 		cp := *snap.orgCredits
+		if len(cp.Warnings) > 0 {
+			ws := make([]string, len(cp.Warnings))
+			for i, w := range cp.Warnings {
+				ws[i] = r.scrubText(w)
+			}
+			cp.Warnings = ws
+		}
 		if len(cp.Accounts) > 0 {
 			accts := make([]OrgCreditAccount, len(cp.Accounts))
 			for i, a := range cp.Accounts {
@@ -785,6 +862,13 @@ func tuiRedactSnapshot(snap tuiSnapshot, level int, usageBy string) (tuiSnapshot
 		}
 		if fcp.OrgCredits != nil {
 			ocp := *fcp.OrgCredits
+			if len(ocp.Warnings) > 0 {
+				ws := make([]string, len(ocp.Warnings))
+				for i, w := range ocp.Warnings {
+					ws[i] = r.scrubText(w)
+				}
+				ocp.Warnings = ws
+			}
 			if len(ocp.Accounts) > 0 {
 				accts := make([]OrgCreditAccount, len(ocp.Accounts))
 				for i, a := range ocp.Accounts {

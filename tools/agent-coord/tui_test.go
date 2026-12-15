@@ -19,12 +19,21 @@ func sampleTuiModel(now int64) *tuiModel {
 	m.cachedHasRemoteFleet = false
 	m.fleetEnabled = false
 	m.snap = tuiSnapshot{
-		now:           now,
-		host:          "test-host",
-		loadedStatus:  true,
-		loadedUsage:   true,
-		loadedQuotas:  true,
-		loadedStorage: true,
+		now:                 now,
+		host:                "test-host",
+		loadedStatus:        true,
+		loadedUsage:         true,
+		loadedLive:          true,
+		loadedLinked:        true,
+		linkedSince:         "7d",
+		loadedJobs:          true,
+		jobsSince:           "7d",
+		loadedQuotas:        true,
+		loadedOrgCredits:    true,
+		loadedProvAnalytics: true,
+		loadedBedside:       true,
+		bedsideSince:        "7d",
+		loadedStorage:       true,
 		status: map[string]any{
 			"capacity":  map[string]any{"cores": 12.0, "mem": float64(64 * GiB)},
 			"free":      map[string]any{"cores": 7.0, "mem": float64(42 * GiB)},
@@ -184,6 +193,11 @@ func TestTuiKeyNavigationAndToggles(t *testing.T) {
 	if !req || !m.showBedside {
 		t.Fatalf("expected bedside overlay on")
 	}
+
+	// Simulate async refresh completing for the newly selected window/agent scope before testing Sessions interactions.
+	m.snap.linkedSince = m.sinceLabel()
+	m.snap.linkedAgent = m.filterAgent()
+	m.snap.jobsSince = m.sinceLabel()
 
 	// Sessions tab: 'i' toggles quick inline Session Details drawer, Enter opens full-screen Session Telemetry View.
 	m.handleKey(tuiKeyEvent{kind: keyChar, ch: '4'})

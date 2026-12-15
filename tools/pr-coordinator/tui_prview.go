@@ -2,8 +2,10 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -43,12 +45,21 @@ var reRetryLogRef = regexp.MustCompile(`(?:[^\s,;:'"()]*[/\\])?(retry-[A-Za-z0-9
 // tuiDiscoverPRLogs finds all certification, retry, and stack-merge logs in
 // <dataDir>/logs/ associated with prNum, sorted newest-first by mtime.
 func tuiDiscoverPRLogs(dataDir string, prNum int, notes ...string) []tuiLogFile {
+	logs, _ := tuiDiscoverPRLogsWithErr(dataDir, prNum, notes...)
+	return logs
+}
+
+// tuiDiscoverPRLogsWithErr discovers PR logs and also returns any non-ErrNotExist
+// error encountered while reading <dataDir>/logs/ so callers never disguise a
+// permission/IO error as "No log found".
+func tuiDiscoverPRLogsWithErr(dataDir string, prNum int, notes ...string) ([]tuiLogFile, string) {
 	if dataDir == "" || prNum <= 0 {
-		return nil
+		return nil, ""
 	}
 	logsDir := filepath.Join(dataDir, "logs")
 	seen := map[string]bool{}
 	var out []tuiLogFile
+	var dirErr string
 
 	addPath := func(p string) {
 		if p == "" {
@@ -87,6 +98,8 @@ func tuiDiscoverPRLogs(dataDir string, prNum int, notes ...string) []tuiLogFile 
 				addPath(filepath.Join(logsDir, name))
 			}
 		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		dirErr = err.Error()
 	}
 
 	// Discover retry-*.log files referenced in train.Note / pr.Note.
@@ -114,7 +127,7 @@ func tuiDiscoverPRLogs(dataDir string, prNum int, notes ...string) []tuiLogFile 
 		}
 		return out[i].Name < out[j].Name
 	})
-	return out
+	return out, dirErr
 }
 
 // tuiReadLogTail reads at most maxBytes from the end of path and keeps at most
@@ -241,6 +254,23 @@ func RenderFullScreenPRView(
 	logs []tuiLogFile,
 	logIdx int,
 	tail *tuiLogTail,
+	follow bool,
+	logScroll *int,
+	width, height int,
+	pal tuiPalette,
+) []string {
+	return RenderFullScreenPRViewWithLogErr(pr, dataDir, logs, logIdx, tail, "", follow, logScroll, width, height, pal)
+}
+
+// RenderFullScreenPRViewWithLogErr renders the full-screen PR view, surfacing
+// any non-ErrNotExist error from reading <dataDir>/logs/ instead of a fake empty state.
+func RenderFullScreenPRViewWithLogErr(
+	pr tuiPRRow,
+	dataDir string,
+	logs []tuiLogFile,
+	logIdx int,
+	tail *tuiLogTail,
+	logDirErr string,
 	follow bool,
 	logScroll *int,
 	width, height int,
@@ -556,6 +586,9 @@ func RenderFullScreenPRView(
 		bodyRows := remH - 1
 		var logBody []string
 		switch {
+		case len(logs) == 0 && logDirErr != "":
+			logRight = "error"
+			logBody = append(logBody, fmt.Sprintf(" %sError reading logs dir: %s%s", pal.red, logDirErr, pal.reset))
 		case len(logs) == 0 || tail == nil:
 			dirDisp := filepath.Join(dataDir, "logs")
 			if dataDir == "" {
