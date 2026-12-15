@@ -1459,6 +1459,7 @@ type tuiModel struct {
 	noColor        bool
 	interval       time.Duration
 	devBar         string
+	devBarLoc      *time.Location
 	notice         string
 	refreshingGH   bool
 	viewerCache    string
@@ -1522,7 +1523,7 @@ func newTuiModel(proj *Project, noConfig bool, projects []string, fl tuiFlags) *
 		mouseEnabled: !fl.noMouse,
 		noColor:      fl.noColor,
 		interval:     fl.interval,
-		devBar:       devBuildBarText(),
+		devBar:       devBuildBarSpec(),
 		prViewFollow: true,
 	}
 }
@@ -2691,6 +2692,13 @@ func tuiWrapText(s string, width int, maxLines int) []string {
 
 // ---------------------------------------------------------------- frame rendering
 
+func (m *tuiModel) frameNow() time.Time {
+	if !m.snap.now.IsZero() {
+		return m.snap.now
+	}
+	return time.Now()
+}
+
 func (m *tuiModel) renderDevBar(width int, pal tuiPalette) string {
 	const badge = "DEV"
 	if width <= 6 {
@@ -2699,11 +2707,12 @@ func (m *tuiModel) renderDevBar(width int, pal tuiPalette) string {
 		return pal.devBarBold + text + strings.Repeat(" ", pad) + pal.reset
 	}
 	avail := width - (1 + len(badge) + 2)
-	rawInfo := tuiSanitizeText(m.devBar)
+	var info string
 	if m.privacy > 0 {
-		rawInfo = "development build"
+		info = truncateRunes("development build", avail)
+	} else {
+		info = formatDevBarSpec(tuiSanitizeText(m.devBar), m.frameNow(), m.devBarLoc, avail)
 	}
-	info := truncateRunes(rawInfo, avail)
 	used := 1 + len(badge) + 2 + tuiStringWidth(info)
 	pad := max(0, width-used)
 	return pal.devBar + " " + pal.devBarBold + badge + pal.reset + pal.devBar + "  " + info + strings.Repeat(" ", pad) + pal.reset

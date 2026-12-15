@@ -1139,3 +1139,73 @@ func TestTuiReviewFindingsFixes(t *testing.T) {
 		}
 	})
 }
+
+func TestTuiDevBannerLocalTimeAndLiveAge(t *testing.T) {
+	_, proj := buildRichTuiFixture(t)
+	pst := time.FixedZone("PST", -8*3600)
+	built := time.Date(2026, 12, 15, 5, 55, 7, 0, time.UTC)
+	now1 := built.Add(time.Hour + 35*time.Minute) // 2026-12-15T07:30:07Z
+
+	m := newTuiModel(proj, false, []string{proj.Name}, tuiFlags{tab: "overview"})
+	m.devBar = "main - fb6b09a - 2026-12-15T05:55:07Z"
+	m.devBarLoc = pst
+	m.snap = tuiLoadLocalSnapshot(proj, false, now1)
+
+	// Wide (150x42): full local datetime + build age, exact width on every line.
+	wide1 := m.renderFrame(150, 42, true)
+	wLines1 := strings.Split(wide1, "\n")
+	if len(wLines1) != 42 {
+		t.Fatalf("wide frame got %d lines, want 42", len(wLines1))
+	}
+	for i, line := range wLines1 {
+		if vis := tuiVisibleWidth(line); vis != 150 {
+			t.Fatalf("wide line %d visible width = %d, want 150: %q", i, vis, stripANSI(line))
+		}
+	}
+	wideBar1 := stripANSI(wLines1[0])
+	wantWide1 := "DEV  main - fb6b09a - 2026-12-14 21:55 PST (1h35m ago)"
+	if !strings.Contains(wideBar1, wantWide1) {
+		t.Fatalf("wide dev bar = %q, want substring %q", wideBar1, wantWide1)
+	}
+	if strings.Contains(wideBar1, "UTC") {
+		t.Fatalf("wide dev bar should show local time (PST), not UTC: %q", wideBar1)
+	}
+
+	// Narrow (44x24): compact fallback keeps commit/branch + local HH:MM + live age at exact width.
+	narrow1 := m.renderFrame(44, 24, true)
+	nLines1 := strings.Split(narrow1, "\n")
+	if len(nLines1) != 24 {
+		t.Fatalf("narrow frame got %d lines, want 24", len(nLines1))
+	}
+	for i, line := range nLines1 {
+		if vis := tuiVisibleWidth(line); vis != 44 {
+			t.Fatalf("narrow line %d visible width = %d, want 44: %q", i, vis, stripANSI(line))
+		}
+	}
+	narrowBar1 := stripANSI(nLines1[0])
+	if !strings.Contains(narrowBar1, "fb6b09a") || !strings.Contains(narrowBar1, "21:55") || !strings.Contains(narrowBar1, "(1h35m ago)") {
+		t.Fatalf("narrow dev bar should keep commit + local time + age: %q", narrowBar1)
+	}
+
+	// Long branch on narrow (44x24) still keeps commit + local time + age without clipping age.
+	m.devBar = "feat-dev-banner-local-age - fb6b09a - 2026-12-15T05:55:07Z"
+	narrowLong := strings.Split(m.renderFrame(44, 24, false), "\n")
+	if vis := tuiVisibleWidth(narrowLong[0]); vis != 44 {
+		t.Fatalf("narrow long-branch dev bar width = %d, want 44", vis)
+	}
+	if !strings.Contains(narrowLong[0], "fb6b09a · 21:55 (1h35m ago)") {
+		t.Fatalf("narrow long-branch dev bar = %q, want commit · HH:MM (age)", narrowLong[0])
+	}
+
+	// Advancing snap.now updates the rendered build age live (wide + narrow).
+	m.devBar = "main - fb6b09a - 2026-12-15T05:55:07Z"
+	m.snap.now = built.Add(2*time.Hour + 5*time.Minute)
+	wideBar2 := stripANSI(strings.Split(m.renderFrame(150, 42, false), "\n")[0])
+	if !strings.Contains(wideBar2, "2026-12-14 21:55 PST (2h5m ago)") {
+		t.Fatalf("wide dev bar after tick = %q, want (2h5m ago)", wideBar2)
+	}
+	narrowBar2 := stripANSI(strings.Split(m.renderFrame(44, 24, false), "\n")[0])
+	if !strings.Contains(narrowBar2, "21:55 (2h5m ago)") {
+		t.Fatalf("narrow dev bar after tick = %q, want 21:55 (2h5m ago)", narrowBar2)
+	}
+}
