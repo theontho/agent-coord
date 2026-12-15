@@ -261,12 +261,16 @@ func TestBuildSessionTimeSeries_SingleTurnShortAndOfflineBedside(t *testing.T) {
 		t.Fatalf("single-turn produced invalid SpendPerHour: %+v", ser.SpendPerHour)
 	}
 
-	// Render with offline bedside -> host telemetry band must be gracefully omitted.
+	// Render with offline bedside -> correlated host graph band is omitted and
+	// the bedside error is honestly surfaced instead of silently dropped.
 	st := DefaultSessionViewState()
 	lines := RenderFullScreenSessionView(single, &ser, "macbook", 120, 30, &st, makeTuiPalette(false), nil)
 	joined := strings.Join(lines, "\n")
-	if strings.Contains(joined, "correlated host") || strings.Contains(joined, "bedside socket offline") {
-		t.Fatalf("offline bedside should omit host band cleanly:\n%s", joined)
+	if strings.Contains(joined, "correlated host") {
+		t.Fatalf("offline bedside should omit correlated host graph cleanly:\n%s", joined)
+	}
+	if !strings.Contains(joined, "bedside socket offline") {
+		t.Fatalf("offline bedside should surface host telemetry error honestly:\n%s", joined)
 	}
 }
 

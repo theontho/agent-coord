@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -147,56 +148,84 @@ func makeTuiPalette(color bool) tuiPalette {
 // tuiSnapshot holds all data rendered by a TUI frame (immutable once sent over
 // channels from background refresh goroutines).
 type tuiSnapshot struct {
-	now            int64
-	host           string
-	loadedStatus   bool
-	loadedUsage    bool
-	loadedQuotas   bool
-	loadedStorage  bool
-	status         map[string]any
-	statusErr      string
-	usage          UsageReport
-	usageBy        string
-	usageAgent     string
-	usageSince     string
-	usageFleet     bool
-	linked         LinkedUsageReport
-	linkedSince    string
-	linkedAgent    string
-	jobsSince      string
-	bedsideDS      *BedsideDataset
-	bedsideRows    []BedsideCompareRow
-	bedsideErr     string
-	quotas         []AccountQuota
-	quotaAt        int64
-	quotaErr       string
-	providerStatus ProviderStatusReport
-	orgCredits     *OrgCreditReport
-	allAnalytics   ProviderAnalyticsSummary
-	provAnalytics  map[string]ProviderAnalyticsSummary
-	storage        *AgentStorageReport
-	fleet          *FleetSnapshot
-	recentJobs     []TuiJobSummary
+	now                 int64
+	host                string
+	loadedStatus        bool
+	loadedUsage         bool
+	usageFromCache      bool
+	usageCacheAt        int64
+	usagePartialFleet   bool
+	usageErr            string
+	loadedLive          bool
+	loadedLinked        bool
+	linkedFleet         bool
+	linkedErr           string
+	loadedJobs          bool
+	jobsFleet           bool
+	jobsErr             string
+	loadedQuotas        bool
+	quotasFromCache     bool
+	loadedOrgCredits    bool
+	orgCreditsFromCache bool
+	orgCreditsErr       string
+	loadedProvAnalytics bool
+	loadedBedside       bool
+	bedsideSince        string
+	bedsideAgent        string
+	loadedStorage       bool
+	storageErr          string
+	loadedFleet         bool
+	fleetErr            string
+	status              map[string]any
+	statusErr           string
+	usage               UsageReport
+	usageBy             string
+	usageAgent          string
+	usageSince          string
+	usageFleet          bool
+	linked              LinkedUsageReport
+	linkedSince         string
+	linkedAgent         string
+	jobsSince           string
+	bedsideDS           *BedsideDataset
+	bedsideRows         []BedsideCompareRow
+	bedsideErr          string
+	quotas              []AccountQuota
+	quotaAt             int64
+	quotaErr            string
+	providerStatus      ProviderStatusReport
+	orgCredits          *OrgCreditReport
+	allAnalytics        ProviderAnalyticsSummary
+	provAnalytics       map[string]ProviderAnalyticsSummary
+	storage             *AgentStorageReport
+	fleet               *FleetSnapshot
+	recentJobs          []TuiJobSummary
 }
 
 type tuiRedactCacheKey struct {
-	snapGen      uint64
-	privacy      int
-	usageBy      string
-	fleetEnabled bool
-	hostFilter   string
-	host         string
-	quotaAt      int64
-	statusErr    string
-	bedsideErr   string
-	quotaErr     string
-	orgCredits   *OrgCreditReport
-	fleet        *FleetSnapshot
-	storage      *AgentStorageReport
-	numQuotas    int
-	numSessions  int
-	numJobs      int
-	numUsageRows int
+	snapGen       uint64
+	privacy       int
+	usageBy       string
+	fleetEnabled  bool
+	hostFilter    string
+	host          string
+	quotaAt       int64
+	statusErr     string
+	usageErr      string
+	linkedErr     string
+	jobsErr       string
+	bedsideErr    string
+	quotaErr      string
+	orgCreditsErr string
+	storageErr    string
+	fleetErr      string
+	orgCredits    *OrgCreditReport
+	fleet         *FleetSnapshot
+	storage       *AgentStorageReport
+	numQuotas     int
+	numSessions   int
+	numJobs       int
+	numUsageRows  int
 }
 
 const tuiNavStackMax = 16
@@ -270,6 +299,7 @@ type tuiModel struct {
 	redactedRedactor        *tuiPrivacyRedactor
 	refreshingUsage         bool
 	usagePending            bool
+	refreshingFleet         bool
 	refreshingStatus        bool
 	refreshingStorage       bool
 	refreshingQuota         bool
@@ -284,9 +314,19 @@ type tuiModel struct {
 	localRollup             *UsageRollup
 	localLive               []LiveAgentSession
 	localLinked             LinkedUsageReport
+	localLinkedSince        string
+	localLinkedAgent        string
 	localRecentJobs         []TuiJobSummary
+	localJobsSince          string
 	localQuotas             []AccountQuota
+	localQuotaAt            int64
 	localOrgCredits         *OrgCreditReport
+	localLoadedLive         bool
+	localLoadedLinked       bool
+	localLoadedJobs         bool
+	localLoadedQuotas       bool
+	localLoadedOrgCredits   bool
+	localOrgCreditsErr      string
 	peerRollups             map[string]UsageRollup
 	usageNeedsResync        bool
 	notice                  string
@@ -305,24 +345,311 @@ func (m *tuiModel) bumpSnapGen() {
 
 func (m *tuiModel) redactCacheKey() tuiRedactCacheKey {
 	return tuiRedactCacheKey{
-		snapGen:      m.snapGen,
-		privacy:      m.privacy,
-		usageBy:      m.usageBy(),
-		fleetEnabled: m.fleetEnabled,
-		hostFilter:   m.hostFilter,
-		host:         m.snap.host,
-		quotaAt:      m.snap.quotaAt,
-		statusErr:    m.snap.statusErr,
-		bedsideErr:   m.snap.bedsideErr,
-		quotaErr:     m.snap.quotaErr,
-		orgCredits:   m.snap.orgCredits,
-		fleet:        m.snap.fleet,
-		storage:      m.snap.storage,
-		numQuotas:    len(m.snap.quotas),
-		numSessions:  len(m.snap.linked.Sessions),
-		numJobs:      len(m.snap.recentJobs),
-		numUsageRows: len(m.snap.usage.Rows),
+		snapGen:       m.snapGen,
+		privacy:       m.privacy,
+		usageBy:       m.usageBy(),
+		fleetEnabled:  m.fleetEnabled,
+		hostFilter:    m.hostFilter,
+		host:          m.snap.host,
+		quotaAt:       m.snap.quotaAt,
+		statusErr:     m.snap.statusErr,
+		usageErr:      m.snap.usageErr,
+		linkedErr:     m.snap.linkedErr,
+		jobsErr:       m.snap.jobsErr,
+		bedsideErr:    m.snap.bedsideErr,
+		quotaErr:      m.snap.quotaErr,
+		orgCreditsErr: m.snap.orgCreditsErr,
+		storageErr:    m.snap.storageErr,
+		fleetErr:      m.snap.fleetErr,
+		orgCredits:    m.snap.orgCredits,
+		fleet:         m.snap.fleet,
+		storage:       m.snap.storage,
+		numQuotas:     len(m.snap.quotas),
+		numSessions:   len(m.snap.linked.Sessions),
+		numJobs:       len(m.snap.recentJobs),
+		numUsageRows:  len(m.snap.usage.Rows),
 	}
+}
+
+// summarizeFleetErrors inspects a FleetSnapshot's host results and returns
+// (allOffline, summary). When all hosts failed, allOffline is true.
+func summarizeFleetErrors(fs *FleetSnapshot) (bool, string) {
+	if fs == nil || len(fs.Hosts) == 0 {
+		return false, ""
+	}
+	online := 0
+	var errs []string
+	seen := map[string]bool{}
+	for _, h := range fs.Hosts {
+		if h.Online {
+			online++
+			continue
+		}
+		hl := shortFleetHost(h.Host)
+		if hl == "" {
+			hl = h.Host
+		}
+		detail := strings.TrimSpace(h.Error)
+		if detail == "" {
+			detail = "offline"
+		}
+		entry := hl + ": " + detail
+		if !seen[entry] {
+			seen[entry] = true
+			errs = append(errs, entry)
+		}
+	}
+	offline := len(fs.Hosts) - online
+	if offline == 0 {
+		return false, ""
+	}
+	if online == 0 {
+		if len(errs) > 0 {
+			return true, "fleet unreachable (" + strings.Join(errs, "; ") + ")"
+		}
+		return true, fmt.Sprintf("all %d fleet hosts offline", len(fs.Hosts))
+	}
+	if len(errs) > 0 {
+		return false, fmt.Sprintf("%d/%d peers offline (%s)", offline, len(fs.Hosts), strings.Join(errs, "; "))
+	}
+	return false, fmt.Sprintf("%d/%d peers offline", offline, len(fs.Hosts))
+}
+
+func (m *tuiModel) fleetOnlineCount() int {
+	if m.snap.fleet == nil {
+		return 0
+	}
+	online := 0
+	for _, h := range m.snap.fleet.Hosts {
+		if h.Online {
+			online++
+		}
+	}
+	return online
+}
+
+func (m *tuiModel) fleetAllOffline() bool {
+	if !m.fleetEnabled {
+		return false
+	}
+	if m.snap.fleet != nil && len(m.snap.fleet.Hosts) > 0 {
+		return m.fleetOnlineCount() == 0
+	}
+	return m.snap.fleetErr != ""
+}
+
+func (m *tuiModel) effectiveUsageErr() string {
+	if m.snap.usageErr != "" {
+		return m.snap.usageErr
+	}
+	if m.fleetEnabled && m.snap.fleetErr != "" {
+		return m.snap.fleetErr
+	}
+	return ""
+}
+
+func (m *tuiModel) effectiveLinkedErr() string {
+	if m.snap.linkedErr != "" {
+		return m.snap.linkedErr
+	}
+	if m.fleetEnabled && m.snap.fleetErr != "" {
+		return m.snap.fleetErr
+	}
+	return ""
+}
+
+func (m *tuiModel) effectiveJobsErr() string {
+	if m.snap.jobsErr != "" {
+		return m.snap.jobsErr
+	}
+	if m.fleetEnabled && m.snap.fleetErr != "" {
+		return m.snap.fleetErr
+	}
+	if !m.fleetEnabled || m.fleetIncludesLocal() {
+		if m.snap.status == nil && m.snap.statusErr != "" {
+			return m.snap.statusErr
+		}
+	}
+	return ""
+}
+
+func (m *tuiModel) effectiveQuotaErr() string {
+	if m.snap.quotaErr != "" {
+		return m.snap.quotaErr
+	}
+	if m.fleetEnabled && m.snap.fleetErr != "" {
+		return m.snap.fleetErr
+	}
+	return ""
+}
+
+func (m *tuiModel) effectiveOrgCreditsErr() string {
+	if m.snap.orgCreditsErr != "" {
+		return m.snap.orgCreditsErr
+	}
+	if m.snap.orgCredits != nil && len(m.snap.orgCredits.Warnings) > 0 {
+		return strings.Join(m.snap.orgCredits.Warnings, "; ")
+	}
+	if m.fleetEnabled && m.snap.fleetErr != "" {
+		return m.snap.fleetErr
+	}
+	return ""
+}
+
+func (m *tuiModel) usageIsLoading() bool {
+	if m.effectiveUsageErr() != "" && len(m.snap.usage.Rows) == 0 && !m.refreshingUsage && !m.usagePending {
+		return false
+	}
+	if !m.snap.loadedUsage || m.usagePending {
+		return true
+	}
+	if m.fleetEnabled && !m.fleetIncludesLocal() && !m.snap.loadedFleet && !m.snap.usageFromCache && len(m.snap.usage.Rows) == 0 {
+		return true
+	}
+	return false
+}
+
+// usageCacheStatusTag returns an explicit cached/partial/refreshing status label
+// when showing cached disk data or partial local data while live refresh or
+// fleet peer collection is still in flight.
+func (m *tuiModel) usageCacheStatusTag(compact bool) string {
+	if m.fleetEnabled && !m.snap.loadedFleet && m.effectiveUsageErr() == "" {
+		if m.snap.usagePartialFleet || !m.snap.usageFromCache {
+			if compact {
+				return "loading fleet…"
+			}
+			return "local · loading fleet..."
+		}
+		if m.snap.usageCacheAt > 0 && m.snap.now > m.snap.usageCacheAt {
+			age := tuiFormatAge(m.snap.now - m.snap.usageCacheAt)
+			if compact {
+				return "cached " + age + "…"
+			}
+			return "cached " + age + " · loading fleet..."
+		}
+		if compact {
+			return "cached·fleet…"
+		}
+		return "cached · loading fleet..."
+	}
+	if m.snap.usageFromCache && (m.refreshingUsage || m.refreshingFleet) {
+		if m.snap.usageCacheAt > 0 && m.snap.now > m.snap.usageCacheAt {
+			age := tuiFormatAge(m.snap.now - m.snap.usageCacheAt)
+			if compact {
+				return "cached " + age + "…"
+			}
+			return "cached " + age + " ago · refreshing..."
+		}
+		if compact {
+			return "cached…"
+		}
+		return "cached · refreshing..."
+	}
+	if m.snap.usageFromCache && m.snap.usagePartialFleet {
+		if compact {
+			return "partial cache"
+		}
+		return "partial fleet cache"
+	}
+	if m.snap.usageFromCache {
+		if m.snap.usageCacheAt > 0 && m.snap.now > m.snap.usageCacheAt {
+			age := tuiFormatAge(m.snap.now - m.snap.usageCacheAt)
+			if compact {
+				return "cached " + age
+			}
+			return "cached " + age + " ago"
+		}
+		return "cached"
+	}
+	return ""
+}
+
+func (m *tuiModel) linkedScopeMatches() bool {
+	if m.snap.linkedSince != "" && m.snap.linkedSince != m.sinceLabel() {
+		return false
+	}
+	if m.snap.linkedAgent != m.filterAgent() {
+		return false
+	}
+	if m.fleetEnabled && !m.snap.linkedFleet {
+		return false
+	}
+	return true
+}
+
+func (m *tuiModel) linkedIsLoading() bool {
+	if m.effectiveLinkedErr() != "" && !m.refreshingUsage && !m.usagePending {
+		return false
+	}
+	if !m.snap.loadedLinked || m.usagePending || !m.linkedScopeMatches() {
+		return true
+	}
+	if m.fleetEnabled && !m.snap.loadedFleet {
+		return true
+	}
+	return false
+}
+
+func (m *tuiModel) jobsScopeMatches() bool {
+	if m.snap.jobsSince != "" && m.snap.jobsSince != m.sinceLabel() {
+		return false
+	}
+	if m.fleetEnabled && !m.snap.jobsFleet {
+		return false
+	}
+	return true
+}
+
+func (m *tuiModel) jobsIsLoading() bool {
+	if m.effectiveJobsErr() != "" && !m.refreshingUsage && !m.refreshingStatus && !m.usagePending {
+		return false
+	}
+	statusLoading := !m.snap.loadedStatus && (!m.fleetEnabled || m.fleetIncludesLocal())
+	jobsLoading := !m.snap.loadedJobs || !m.jobsScopeMatches() || (m.fleetEnabled && !m.snap.loadedFleet)
+	return statusLoading || jobsLoading
+}
+
+func (m *tuiModel) bedsideScopeMatches() bool {
+	if m.snap.bedsideSince != "" && m.snap.bedsideSince != m.sinceLabel() {
+		return false
+	}
+	if m.snap.bedsideAgent != m.filterAgent() {
+		return false
+	}
+	return true
+}
+
+func (m *tuiModel) bedsideIsLoading() bool {
+	if m.snap.bedsideErr != "" && !m.refreshingUsage && !m.usagePending {
+		return false
+	}
+	if !m.snap.loadedBedside || m.usagePending {
+		return true
+	}
+	if m.refreshingUsage && !m.bedsideScopeMatches() {
+		return true
+	}
+	return false
+}
+
+func (m *tuiModel) quotasIsLoading() bool {
+	if len(m.snap.quotas) > 0 {
+		return false
+	}
+	if m.effectiveQuotaErr() != "" && !m.refreshingQuota && !m.refreshingFleet {
+		return false
+	}
+	return !m.snap.loadedQuotas || m.refreshingQuota || (m.fleetEnabled && !m.snap.loadedFleet)
+}
+
+func (m *tuiModel) orgCreditsIsLoading() bool {
+	if tuiCountOrgCreditRows(m.snap.orgCredits) > 0 {
+		return false
+	}
+	if m.effectiveOrgCreditsErr() != "" && !m.refreshingOrgCredits && !m.refreshingFleet {
+		return false
+	}
+	return !m.snap.loadedOrgCredits || m.refreshingOrgCredits || (m.fleetEnabled && !m.snap.loadedFleet)
 }
 
 // displayLocalHost returns a concise host label for rendering using only the
@@ -438,15 +765,27 @@ func (m *tuiModel) activeLocks() []map[string]any {
 }
 
 func (m *tuiModel) activeRecentJobs() []TuiJobSummary {
-	if m.fleetEnabled && m.snap.fleet != nil && len(m.snap.fleet.RecentJobs) > 0 {
-		return m.snap.fleet.RecentJobs
+	if m.fleetEnabled {
+		if m.snap.fleet != nil {
+			if len(m.snap.fleet.RecentJobs) > 0 || !m.fleetIncludesLocal() {
+				return m.snap.fleet.RecentJobs
+			}
+		} else if !m.fleetIncludesLocal() {
+			return nil
+		}
 	}
 	return m.snap.recentJobs
 }
 
 func (m *tuiModel) activeFleetLive() []FleetLiveSession {
-	if m.fleetEnabled && m.snap.fleet != nil && len(m.snap.fleet.Live) > 0 {
-		return m.snap.fleet.Live
+	if m.fleetEnabled {
+		if m.snap.fleet != nil {
+			if len(m.snap.fleet.Live) > 0 || !m.fleetIncludesLocal() {
+				return m.snap.fleet.Live
+			}
+		} else if !m.fleetIncludesLocal() {
+			return nil
+		}
 	}
 	if len(m.snap.usage.Live) == 0 {
 		return nil
@@ -684,6 +1023,9 @@ func (m *tuiModel) devBarAgeChanged(prevNow, now int64) bool {
 type tuiUsageMsg struct {
 	seq         uint64
 	canceled    bool
+	timedOut    bool
+	errMsg      string
+	wantBedside bool
 	rep         UsageReport
 	by          string
 	agent       string
@@ -711,6 +1053,27 @@ func (m *tuiModel) applyUsageMsg(msg tuiUsageMsg, curSeq uint64, lastScanAt *int
 	}
 	m.refreshingUsage = false
 	m.usagePending = false
+	m.refreshingFleet = false
+	if msg.timedOut || msg.errMsg != "" {
+		errTxt := firstNonEmpty(strings.TrimSpace(msg.errMsg), "refresh timed out")
+		m.snap.usageErr = errTxt
+		m.snap.linkedErr = errTxt
+		m.snap.jobsErr = errTxt
+		if msg.fleet {
+			m.snap.fleetErr = errTxt
+		}
+		if msg.wantBedside {
+			m.snap.bedsideErr = errTxt
+		}
+		if msg.now > 0 {
+			m.snap.now = msg.now
+		}
+		m.bumpSnapGen()
+		if m.notice == "refreshing..." {
+			m.notice = ""
+		}
+		return true
+	}
 	if msg.canceled {
 		if m.notice == "refreshing..." {
 			m.notice = ""
@@ -722,6 +1085,7 @@ func (m *tuiModel) applyUsageMsg(msg tuiUsageMsg, curSeq uint64, lastScanAt *int
 		m.localRollup = &cp
 	}
 	m.localLive = append([]LiveAgentSession(nil), msg.localLive...)
+	m.localLoadedLive = true
 	if len(msg.peerRollups) > 0 {
 		if m.peerRollups == nil {
 			m.peerRollups = make(map[string]UsageRollup, len(msg.peerRollups))
@@ -731,53 +1095,95 @@ func (m *tuiModel) applyUsageMsg(msg tuiUsageMsg, curSeq uint64, lastScanAt *int
 		}
 	}
 	m.snap.loadedUsage = true
+	m.snap.usageFromCache = false
+	m.snap.usagePartialFleet = false
+	m.snap.usageErr = ""
+	m.snap.loadedLive = true
+	m.snap.loadedProvAnalytics = true
 	if msg.scanned && lastScanAt != nil {
 		*lastScanAt = msg.now
 	}
 	m.localLinked = msg.linked
+	m.localLoadedLinked = true
+	m.localLinkedSince = msg.sinceLbl
+	m.localLinkedAgent = msg.agent
 	m.localRecentJobs = msg.recentJobs
+	m.localLoadedJobs = true
+	m.localJobsSince = msg.sinceLbl
 	if msg.fleetSnap != nil {
 		m.snap.fleet = msg.fleetSnap
+		m.snap.loadedFleet = true
 	}
 	// Project active datasets according to the CURRENT mode (m.fleetEnabled),
 	// never installing remote sessions/jobs/quotas/credits into Local mode if
 	// an in-flight Fleet refresh finished after the user toggled Fleet OFF.
 	if m.fleetEnabled && msg.fleet && msg.fleetSnap != nil {
 		incLocal := m.fleetIncludesLocal()
+		allOffline, fleetErr := summarizeFleetErrors(msg.fleetSnap)
+		m.snap.fleetErr = fleetErr
+		if allOffline {
+			m.snap.usageErr = fleetErr
+			m.snap.linkedErr = fleetErr
+			m.snap.jobsErr = fleetErr
+			if !incLocal {
+				m.snap.quotaErr = fleetErr
+				m.snap.orgCreditsErr = fleetErr
+			}
+		} else {
+			m.snap.usageErr = ""
+			m.snap.linkedErr = ""
+			m.snap.jobsErr = ""
+			m.snap.quotaErr = ""
+			if m.localOrgCreditsErr == "" {
+				m.snap.orgCreditsErr = ""
+			}
+		}
+		// Record the actual window covered by Linked/RecentJobs (if a widened
+		// rollup reslice didn't fetch older sessions/jobs, leave linkedSince/jobsSince
+		// reflecting the older window so switching to 4:Sessions/5:Jobs fetches fresh).
+		windowMismatch := msg.fleetSnap.Linked.SinceSec > 0 &&
+			int64(math.Round(msg.fleetSnap.Linked.SinceSec)) != int64(math.Round(msg.fleetSnap.SinceSec))
 		if len(msg.fleetSnap.Linked.Sessions) > 0 || len(msg.fleetSnap.Linked.PRs) > 0 || !incLocal {
 			m.snap.linked = msg.fleetSnap.Linked
-		} else {
+		} else if !allOffline {
 			m.snap.linked = msg.linked
 		}
 		if len(msg.fleetSnap.RecentJobs) > 0 || !incLocal {
 			m.snap.recentJobs = msg.fleetSnap.RecentJobs
-		} else {
+		} else if !allOffline {
 			m.snap.recentJobs = msg.recentJobs
 		}
+		m.snap.loadedLinked = true
+		m.snap.linkedFleet = true
+		m.snap.loadedJobs = true
+		m.snap.jobsFleet = true
 		if len(msg.fleetSnap.Quotas) > 0 {
 			var localQ []AccountQuota
-			if incLocal && m.snap.loadedQuotas {
+			if incLocal && m.localLoadedQuotas {
 				localQ = m.localQuotas
 			}
 			mergedQuotas, newest := tuiMergeFleetAndLocalQuotas(msg.fleetSnap.Quotas, localQ, m.snap.host, true)
 			m.snap.quotas = mergedQuotas
 			m.snap.loadedQuotas = true
+			m.snap.quotasFromCache = false
 			if newest > 0 {
 				m.snap.quotaAt = newest
 			}
 		} else if !incLocal {
 			m.snap.quotas = nil
+			m.snap.loadedQuotas = true
+			m.snap.quotasFromCache = false
 		}
 		if msg.fleetSnap.OrgCredits != nil && len(msg.fleetSnap.OrgCredits.Accounts) > 0 {
 			m.snap.orgCredits = tuiMergeFleetAndLocalOrgCredits(msg.fleetSnap.OrgCredits, m.localOrgCredits, m.snap.host, incLocal)
+			m.snap.loadedOrgCredits = true
+			m.snap.orgCreditsFromCache = false
 		} else if !incLocal {
 			m.snap.orgCredits = nil
+			m.snap.loadedOrgCredits = true
+			m.snap.orgCreditsFromCache = false
 		}
-		// Record the actual window covered by Linked/RecentJobs (if a widened
-		// rollup reslice didn't fetch older sessions/jobs, leave linkedSince/jobsSince
-		// reflecting the older window so switching to 4:Sessions/5:Jobs fetches fresh).
-		if msg.fleetSnap.Linked.SinceSec > 0 &&
-			int64(math.Round(msg.fleetSnap.Linked.SinceSec)) != int64(math.Round(msg.fleetSnap.SinceSec)) {
+		if windowMismatch {
 			m.snap.linkedSince = formatFleetDurationArg(msg.fleetSnap.Linked.SinceSec)
 			m.snap.jobsSince = formatFleetDurationArg(msg.fleetSnap.Linked.SinceSec)
 		} else {
@@ -789,12 +1195,23 @@ func (m *tuiModel) applyUsageMsg(msg tuiUsageMsg, curSeq uint64, lastScanAt *int
 		m.snap.recentJobs = msg.recentJobs
 		m.snap.linkedSince = msg.sinceLbl
 		m.snap.jobsSince = msg.sinceLbl
+		m.snap.loadedLinked = true
+		m.snap.linkedFleet = false
+		m.snap.linkedErr = ""
+		m.snap.loadedJobs = true
+		m.snap.jobsFleet = false
+		m.snap.jobsErr = ""
 	}
 	m.snap.linkedAgent = msg.agent
 	m.refreshActiveSessionFromSnap()
-	m.snap.bedsideDS = msg.bds
-	m.snap.bedsideRows = msg.brows
-	m.snap.bedsideErr = msg.berr
+	if msg.wantBedside {
+		m.snap.bedsideDS = msg.bds
+		m.snap.bedsideRows = msg.brows
+		m.snap.bedsideErr = msg.berr
+		m.snap.loadedBedside = true
+		m.snap.bedsideSince = msg.sinceLbl
+		m.snap.bedsideAgent = msg.agent
+	}
 	m.snap.provAnalytics = msg.provAnal
 	// If the user navigated (Enter/Esc/v/w/a/f) while this background sync was
 	// in flight, re-project the fresh rollups onto the CURRENT view when every
@@ -805,6 +1222,11 @@ func (m *tuiModel) applyUsageMsg(msg tuiUsageMsg, curSeq uint64, lastScanAt *int
 		((msg.by != "" || msg.sinceLbl != "") && (msg.agent != m.filterAgent() || msg.fleet != m.fleetEnabled || msg.hostFilter != m.hostFilter))
 	if navChanged {
 		if m.usageBy() != "pr" && !m.showBedside && !m.hasLegacyOnlinePeer() && m.recomputeUsageFromRollups(msg.now) {
+			if (m.fleetEnabled && !m.snap.loadedFleet) ||
+				(m.tab == tuiTabSessions && !m.linkedScopeMatches()) ||
+				(m.tab == tuiTabLeases && !m.jobsScopeMatches()) {
+				m.usageNeedsResync = true
+			}
 			if m.notice == "refreshing..." {
 				m.notice = ""
 			}
@@ -967,11 +1389,20 @@ func tuiMergeFleetAndLocalOrgCredits(fleetCredits, localCredits *OrgCreditReport
 
 func (m *tuiModel) applyQuotaMsg(quotas []AccountQuota, at int64) {
 	m.refreshingQuota = false
-	m.snap.loadedQuotas = true
+	m.localLoadedQuotas = true
 	m.localQuotas = append([]AccountQuota(nil), quotas...)
+	m.localQuotaAt = at
+	incLocal := !m.fleetEnabled || m.fleetIncludesLocal()
+	if incLocal {
+		m.snap.loadedQuotas = true
+		m.snap.quotasFromCache = false
+		m.snap.quotaErr = ""
+	}
 	if m.fleetEnabled && m.snap.fleet != nil {
 		if !m.fleetIncludesLocal() {
 			m.snap.quotas = append([]AccountQuota(nil), m.snap.fleet.Quotas...)
+			m.snap.loadedQuotas = true
+			m.snap.quotasFromCache = false
 		} else if len(m.snap.fleet.Quotas) > 0 {
 			merged, newest := tuiMergeFleetAndLocalQuotas(m.snap.fleet.Quotas, quotas, m.snap.host, false)
 			m.snap.quotas = merged
@@ -984,7 +1415,7 @@ func (m *tuiModel) applyQuotaMsg(quotas []AccountQuota, at int64) {
 			m.snap.quotas = quotas
 			m.snap.quotaAt = at
 		}
-	} else {
+	} else if incLocal {
 		m.snap.quotas = quotas
 		m.snap.quotaAt = at
 	}
@@ -992,6 +1423,41 @@ func (m *tuiModel) applyQuotaMsg(quotas []AccountQuota, at int64) {
 	if m.notice == "refreshing live quotas..." {
 		m.notice = ""
 	}
+}
+
+func (m *tuiModel) applyOrgCreditsMsg(credits *OrgCreditReport, errStr string) {
+	m.refreshingOrgCredits = false
+	m.localLoadedOrgCredits = true
+	m.localOrgCreditsErr = strings.TrimSpace(errStr)
+	if credits != nil {
+		m.localOrgCredits = credits
+		if m.localOrgCreditsErr == "" && len(credits.Accounts) == 0 && len(credits.Warnings) > 0 {
+			m.localOrgCreditsErr = strings.Join(credits.Warnings, "; ")
+		}
+	}
+	incLocal := !m.fleetEnabled || m.fleetIncludesLocal()
+	if m.fleetEnabled && m.snap.fleet != nil {
+		if m.snap.fleet.OrgCredits != nil && len(m.snap.fleet.OrgCredits.Accounts) > 0 {
+			m.snap.orgCredits = tuiMergeFleetAndLocalOrgCredits(m.snap.fleet.OrgCredits, m.localOrgCredits, m.snap.host, incLocal)
+		} else if !incLocal {
+			m.snap.orgCredits = nil
+		} else {
+			m.snap.orgCredits = m.localOrgCredits
+		}
+		m.snap.loadedOrgCredits = true
+		m.snap.orgCreditsFromCache = false
+		if incLocal {
+			m.snap.orgCreditsErr = m.localOrgCreditsErr
+		}
+	} else if incLocal {
+		if credits != nil {
+			m.snap.orgCredits = credits
+		}
+		m.snap.loadedOrgCredits = true
+		m.snap.orgCreditsFromCache = false
+		m.snap.orgCreditsErr = m.localOrgCreditsErr
+	}
+	m.bumpSnapGen()
 }
 
 func newTuiModel(a *Args, cfg *ElasticConfig) *tuiModel {
@@ -1535,9 +2001,11 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 						if len(baseLinked.Sessions) > 0 || len(baseLinked.PRs) > 0 || !incLocal {
 							m.snap.linked = MergeFleetLinkedReports([]LinkedUsageReport{baseLinked}, m.sinceSecs(), m.filterAgent())
 						}
+						m.snap.linkedFleet = true
 						if len(m.snap.fleet.RecentJobs) > 0 || !incLocal {
 							m.snap.recentJobs = m.snap.fleet.RecentJobs
 						}
+						m.snap.jobsFleet = true
 						if len(m.snap.fleet.Quotas) > 0 {
 							var localQ []AccountQuota
 							if incLocal {
@@ -1553,6 +2021,18 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 							m.snap.orgCredits = nil
 						}
 						m.bumpSnapGen()
+					} else {
+						m.snap.linkedFleet = false
+						m.snap.jobsFleet = false
+						if !m.fleetIncludesLocal() {
+							m.snap.quotas = nil
+							m.snap.orgCredits = nil
+							m.snap.linked = LinkedUsageReport{}
+							m.snap.recentJobs = nil
+							m.snap.loadedQuotas = false
+							m.snap.loadedOrgCredits = false
+						}
+						m.bumpSnapGen()
 					}
 				} else {
 					m.notice = "fleet mode: local only"
@@ -1562,9 +2042,30 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 					// Unconditionally restore strictly local datasets (even when empty/nil)
 					// so remote-only fleet accounts never linger in Local mode.
 					m.snap.linked = m.localLinked
+					m.snap.loadedLinked = m.localLoadedLinked
+					m.snap.linkedFleet = false
+					if m.localLinkedSince != "" {
+						m.snap.linkedSince = m.localLinkedSince
+					}
+					m.snap.linkedAgent = m.localLinkedAgent
 					m.snap.recentJobs = m.localRecentJobs
+					m.snap.loadedJobs = m.localLoadedJobs
+					m.snap.jobsFleet = false
+					if m.localJobsSince != "" {
+						m.snap.jobsSince = m.localJobsSince
+					}
 					m.snap.quotas = append([]AccountQuota(nil), m.localQuotas...)
+					if m.localQuotaAt > 0 {
+						m.snap.quotaAt = m.localQuotaAt
+					}
+					m.snap.loadedQuotas = m.localLoadedQuotas
 					m.snap.orgCredits = m.localOrgCredits
+					m.snap.loadedOrgCredits = m.localLoadedOrgCredits
+					m.snap.orgCreditsErr = m.localOrgCreditsErr
+					m.snap.usageErr = ""
+					m.snap.linkedErr = ""
+					m.snap.jobsErr = ""
+					m.snap.quotaErr = ""
 					m.bumpSnapGen()
 				}
 				return true, false, false
@@ -1586,10 +2087,14 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 // activateSelected handles Enter/Space on the currently selected item in any
 // selectable tab: drills down on Usage by agent, or toggles the detail drawer
 // on Usage (model/repo/day/pr), Sessions, Quotas, and Leases.
+// Never activates Loading or Error placeholder rows.
 func (m *tuiModel) activateSelected() (requery bool, refresh bool, forceQuota bool) {
+	if m.rowCount(m.tab) <= 0 {
+		return false, false, false
+	}
 	switch m.tab {
 	case tuiTabUsage:
-		if m.usageBy() == "host" && len(m.snap.usage.Rows) > 0 {
+		if m.usageBy() == "host" && !m.usageIsLoading() && len(m.snap.usage.Rows) > 0 {
 			idx := min(m.cursor[tuiTabUsage], len(m.snap.usage.Rows)-1)
 			hostKey := m.snap.usage.Rows[idx].Key
 			m.hostFilter = hostKey
@@ -1601,7 +2106,7 @@ func (m *tuiModel) activateSelected() (requery bool, refresh bool, forceQuota bo
 			m.notice = hostKey + " usage (Esc: back)"
 			return true, false, false
 		}
-		if m.usageBy() == "agent" && len(m.snap.usage.Rows) > 0 {
+		if m.usageBy() == "agent" && !m.usageIsLoading() && len(m.snap.usage.Rows) > 0 {
 			idx := min(m.cursor[tuiTabUsage], len(m.snap.usage.Rows)-1)
 			agent := m.snap.usage.Rows[idx].Key
 			m.setFilterAgent(agent)
@@ -1621,7 +2126,7 @@ func (m *tuiModel) activateSelected() (requery bool, refresh bool, forceQuota bo
 			}
 		}
 	case tuiTabSessions:
-		if len(m.snap.linked.Sessions) > 0 {
+		if !m.linkedIsLoading() && len(m.snap.linked.Sessions) > 0 {
 			idx := min(m.cursor[tuiTabSessions], len(m.snap.linked.Sessions)-1)
 			m.openSessionViewFromTab(m.snap.linked.Sessions[idx])
 		}
@@ -1647,10 +2152,17 @@ func (m *tuiModel) activateSelected() (requery bool, refresh bool, forceQuota bo
 	return false, false, false
 }
 
+func (m *tuiModel) visibleRecentJobs() []TuiJobSummary {
+	if !m.snap.loadedJobs || !m.jobsScopeMatches() || (m.fleetEnabled && !m.snap.loadedFleet) {
+		return nil
+	}
+	return m.activeRecentJobs()
+}
+
 func (m *tuiModel) selectedJobSummary() (TuiJobSummary, bool) {
 	leases := m.activeLeases()
 	waiting := m.activeQueue()
-	recent := m.activeRecentJobs()
+	recent := m.visibleRecentJobs()
 	idx := m.cursor[tuiTabLeases]
 	if idx < 0 {
 		return TuiJobSummary{}, false
@@ -1976,15 +2488,27 @@ func (m *tuiModel) rowCount(tab tuiTab) int {
 		return 0
 	case tuiTabUsage:
 		if m.usageBy() == "pr" {
+			if m.linkedIsLoading() {
+				return 0
+			}
 			return len(m.snap.linked.PRs)
+		}
+		if m.usageIsLoading() {
+			return 0
 		}
 		return len(m.snap.usage.Rows)
 	case tuiTabSessions:
+		if m.linkedIsLoading() {
+			return 0
+		}
 		return len(m.snap.linked.Sessions)
 	case tuiTabQuotas:
 		return tuiCountQuotaRows(m.snap.quotas) + tuiCountOrgCreditRows(m.snap.orgCredits)
 	case tuiTabLeases:
-		return len(m.activeLeases()) + len(m.activeQueue()) + len(m.activeRecentJobs())
+		leases := m.activeLeases()
+		waiting := m.activeQueue()
+		recent := m.visibleRecentJobs()
+		return len(leases) + len(waiting) + len(recent)
 	default:
 		return 0
 	}
@@ -2971,7 +3495,7 @@ func (m *tuiModel) renderFrame(width, height int, useColor bool) string {
 		origSnap := m.snap
 		key := m.redactCacheKey()
 		if !m.redactedCacheOK || m.redactedKey != key {
-			m.redactedSnap, m.redactedRedactor = tuiRedactSnapshot(m.snap, m.privacy, key.usageBy)
+			m.redactedSnap, m.redactedRedactor = tuiRedactSnapshotWithPeers(m.snap, m.privacy, key.usageBy, m.fleetPeers)
 			m.redactedKey = key
 			m.redactedCacheOK = true
 		}
@@ -3000,6 +3524,8 @@ func (m *tuiModel) renderFrame(width, height int, useColor bool) string {
 		assocSessions := FindSessionsForJob(m.jobViewJob, origLinkedSessions)
 		st := m.jobViewState
 		st.Privacy = m.privacy
+		st.LinkedLoading = m.linkedIsLoading()
+		st.LinkedErr = m.effectiveLinkedErr()
 		st.redactor = redactor
 		var lay TuiJobViewLayout
 		jobHost := firstNonEmpty(m.jobViewJob.Host, origHost)
@@ -3179,6 +3705,12 @@ func (m *tuiModel) renderDevBar(width int, pal tuiPalette) string {
 
 func (m *tuiModel) fleetBadgeText(compact bool) string {
 	online, total := m.fleetHostCount()
+	if !m.snap.loadedFleet && m.snap.fleet == nil && m.snap.fleetErr == "" {
+		if compact {
+			return fmt.Sprintf("FLEET(…/%d)", total)
+		}
+		return fmt.Sprintf("[FLEET · …/%dh]", total)
+	}
 	if compact {
 		if m.snap.fleet != nil && len(m.snap.fleet.Hosts) > 0 && online < total {
 			return fmt.Sprintf("FLEET(%d/%d)", online, total)
@@ -3285,7 +3817,7 @@ func (m *tuiModel) renderHeader(width int, pal tuiPalette) string {
 	if fa := m.filterAgent(); fa != "" {
 		rightParts = append(rightParts, fa)
 	}
-	if m.refreshingUsage || m.refreshingQuota {
+	if m.refreshingUsage || m.refreshingQuota || m.refreshingStatus || m.refreshingOrgCredits || m.refreshingStorage || m.refreshingProvStatus || m.refreshingFleet {
 		rightParts = append(rightParts, "sync")
 	} else if m.snap.now > 0 && width >= 68 {
 		rightParts = append(rightParts, time.Unix(m.snap.now, 0).Format("15:04:05"))
@@ -3661,9 +4193,29 @@ func (m *tuiModel) renderOverviewBlocks(width, height int, pal tuiPalette) []tui
 	usedH := len(hostBox)
 
 	// 2. Quotas + Usage: side-by-side when wide (>=110), stacked on narrower/mobile.
-	usageCostNote := humanCost(m.snap.usage.Totals.Cost, m.snap.usage.Totals.Unpriced)
-	if width < 48 {
-		usageCostNote = humanCostPtrCompact(m.snap.usage.Totals.Cost, m.snap.usage.Totals.Unpriced)
+	var usageCostNote string
+	switch {
+	case m.usageIsLoading():
+		usageCostNote = "loading..."
+		if width < 48 {
+			usageCostNote = "..."
+		}
+	case len(m.snap.usage.Rows) == 0 && m.effectiveUsageErr() != "":
+		usageCostNote = "error"
+	default:
+		usageCostNote = humanCost(m.snap.usage.Totals.Cost, m.snap.usage.Totals.Unpriced)
+		if width < 48 {
+			usageCostNote = humanCostPtrCompact(m.snap.usage.Totals.Cost, m.snap.usage.Totals.Unpriced)
+		}
+		if tag := m.usageCacheStatusTag(width < 60); tag != "" {
+			if usageCostNote != "" && usageCostNote != "-" {
+				usageCostNote = tag + " │ " + usageCostNote
+			} else {
+				usageCostNote = tag
+			}
+		} else if m.effectiveUsageErr() != "" {
+			usageCostNote = "stale · error │ " + usageCostNote
+		}
 	}
 	fleetScope := ""
 	fleetTag := ""
@@ -3730,6 +4282,37 @@ func (m *tuiModel) renderOverviewBlocks(width, height int, pal tuiPalette) []tui
 		actTitle = "Active" + fleetTag
 		actNote = ""
 	}
+	incLocal := !m.fleetEnabled || m.fleetIncludesLocal()
+	actStatusLoading := incLocal && !m.snap.loadedStatus
+	actLiveLoading := incLocal && !m.snap.loadedLive
+	actFleetLoading := m.fleetEnabled && !m.snap.loadedFleet
+	actJobsLoading := m.fleetEnabled && !m.snap.loadedJobs
+	actFleetErr := m.fleetEnabled && m.snap.fleetErr != ""
+	actLocalStatusFailed := incLocal && m.snap.loadedStatus && m.snap.status == nil && m.snap.statusErr != ""
+	actHasRows := len(m.activeLeases()) > 0 || len(m.activeFleetLive()) > 0 || (m.fleetEnabled && len(m.visibleRecentJobs()) > 0)
+	if !actHasRows {
+		if actFleetErr || m.snap.jobsErr != "" {
+			actNote = "error"
+		} else if actStatusLoading || actLiveLoading || actFleetLoading || actJobsLoading {
+			if compact {
+				actNote = "..."
+			} else {
+				actNote = "loading..."
+			}
+		} else if actLocalStatusFailed {
+			actNote = "error"
+		}
+	} else if actFleetLoading && m.snap.fleetErr == "" {
+		if compact {
+			actNote = "fleet…"
+		} else {
+			actNote = "local · loading fleet..."
+		}
+	} else if (actStatusLoading || actLiveLoading || actJobsLoading) && !compact && !actFleetErr && m.snap.jobsErr == "" {
+		actNote = "loading... │ " + actNote
+	} else if actFleetErr && !compact {
+		actNote = "partial · err │ " + actNote
+	}
 	actLines := m.buildActiveActivityLines(width-4, actMax, pal)
 	blocks = append(blocks, tuiVBlock{
 		kind:  "overview_active",
@@ -3741,21 +4324,42 @@ func (m *tuiModel) renderOverviewBlocks(width, height int, pal tuiPalette) []tui
 }
 
 func (m *tuiModel) hostRightNote(compact bool) string {
-	if !m.snap.loadedStatus && (!m.fleetEnabled || m.snap.fleet == nil) {
+	incLocal := !m.fleetEnabled || m.fleetIncludesLocal()
+	if m.fleetEnabled && !incLocal {
+		if !m.snap.loadedFleet && m.snap.fleet == nil && m.snap.fleetErr == "" {
+			if compact {
+				return "fleet…"
+			}
+			return "loading fleet..."
+		}
+		if m.fleetAllOffline() && m.snap.fleetErr != "" {
+			return "fleet error"
+		}
+	}
+	if incLocal && !m.snap.loadedStatus && (!m.fleetEnabled || m.snap.fleet == nil) {
 		if compact {
 			return "..."
 		}
 		return "loading..."
 	}
-	if m.snap.status == nil && (!m.fleetEnabled || m.snap.fleet == nil) {
+	if incLocal && m.snap.status == nil && (!m.fleetEnabled || m.snap.fleet == nil) {
 		if m.snap.statusErr != "" {
-			return "offline"
+			if compact {
+				return "error"
+			}
+			return "offline · error"
 		}
 		return ""
 	}
 	leases := len(m.activeLeases())
 	waiting := len(m.activeQueue())
 	locks := len(m.activeLocks())
+	if m.fleetEnabled && !m.snap.loadedFleet && m.snap.fleet == nil {
+		if compact {
+			return fmt.Sprintf("%dL %dQ · fleet…", leases, waiting)
+		}
+		return fmt.Sprintf("%d leases │ %d queued │ local · loading fleet...", leases, waiting)
+	}
 	if compact {
 		return fmt.Sprintf("%dL %dQ", leases, waiting)
 	}
@@ -3836,6 +4440,8 @@ func orgCreditsCacheTTL() int64 {
 // loadInitialRollupCaches synchronously loads cached local and peer
 // UsageRollups from disk (< 5 ms) on TUI startup so Overview and 2:Usage
 // render immediately on frame 0 while background scanning & SSH sync run.
+// It marks ONLY usage rollups as loaded-from-cache — NEVER live sessions,
+// linked sessions, recent jobs, provider analytics, or fleet snapshots.
 func (m *tuiModel) loadInitialRollupCaches(now int64) bool {
 	if r, ok := LoadUsageRollup(""); ok {
 		cp := r
@@ -3846,7 +4452,7 @@ func (m *tuiModel) loadInitialRollupCaches(now int64) bool {
 			m.peerRollups = peers
 		}
 	}
-	return m.recomputeUsageFromRollups(now)
+	return m.recomputeUsageFromRollupsWithSource(now, true)
 }
 
 func (m *tuiModel) hasLegacyOnlinePeer() bool {
@@ -3866,6 +4472,10 @@ func (m *tuiModel) hasLegacyOnlinePeer() bool {
 // recomputeUsageFromRollups synchronously recomputes m.snap.usage and
 // m.snap.allAnalytics in memory (< 0.5 ms) from loaded local + peer rollups.
 func (m *tuiModel) recomputeUsageFromRollups(now int64) bool {
+	return m.recomputeUsageFromRollupsWithSource(now, m.snap.usageFromCache)
+}
+
+func (m *tuiModel) recomputeUsageFromRollupsWithSource(now int64, fromDiskCache bool) bool {
 	if m.usageBy() == "pr" || m.sinceSecs() < 86400 {
 		return false
 	}
@@ -3904,6 +4514,19 @@ func (m *tuiModel) recomputeUsageFromRollups(now int64) bool {
 		rep.Live = filterLiveSessionsByAgent(m.localLive, fa)
 	}
 	allAnal := BuildDailySeriesFromRollups(rollups, fa, defaultAnalyticsDays, now)
+	var newestGen int64
+	for _, r := range rollups {
+		if r.GeneratedAt > newestGen {
+			newestGen = r.GeneratedAt
+		}
+	}
+	partialFleet := false
+	if m.fleetEnabled && strings.TrimSpace(m.hostFilter) == "" {
+		expected := len(m.fleetPeers)
+		if expected > 0 && len(rollups) < expected {
+			partialFleet = true
+		}
+	}
 	m.snap.usage = rep
 	m.snap.usageBy = by
 	m.snap.usageAgent = fa
@@ -3911,6 +4534,9 @@ func (m *tuiModel) recomputeUsageFromRollups(now int64) bool {
 	m.snap.usageFleet = m.fleetEnabled
 	m.snap.allAnalytics = allAnal
 	m.snap.loadedUsage = true
+	m.snap.usageFromCache = fromDiskCache || (m.fleetEnabled && !m.snap.loadedFleet)
+	m.snap.usageCacheAt = newestGen
+	m.snap.usagePartialFleet = partialFleet
 	m.usagePending = false
 	m.snap.now = now
 	m.bumpSnapGen()
@@ -4008,7 +4634,20 @@ func tuiApplyFleetSnapshot(rep UsageReport, allAnal ProviderAnalyticsSummary, fs
 }
 
 func (m *tuiModel) quotaRightNote(compact bool) string {
+	if m.quotasIsLoading() {
+		if compact {
+			return "loading…"
+		}
+		if m.fleetEnabled && !m.snap.loadedFleet {
+			return "loading fleet..."
+		}
+		return "loading..."
+	}
+	if len(m.snap.quotas) == 0 && m.effectiveQuotaErr() != "" {
+		return "error"
+	}
 	age := m.quotaAgeSec()
+	fleetLoading := m.fleetEnabled && !m.snap.loadedFleet
 	if m.refreshingQuota {
 		if age >= 0 && len(m.snap.quotas) > 0 {
 			ageStr := tuiFormatAge(age)
@@ -4017,6 +4656,12 @@ func (m *tuiModel) quotaRightNote(compact bool) string {
 					return "loading… " + ageStr
 				}
 				return "loading… (cache " + ageStr + ")"
+			}
+			if fleetLoading {
+				if compact {
+					return "fleet…"
+				}
+				return "local · loading fleet..."
 			}
 			if compact {
 				return "refreshing…"
@@ -4028,11 +4673,14 @@ func (m *tuiModel) quotaRightNote(compact bool) string {
 		}
 		return "loading..."
 	}
-	if !m.snap.loadedQuotas {
+	if fleetLoading && len(m.snap.quotas) > 0 {
 		if compact {
-			return "..."
+			return "local·fleet…"
 		}
-		return "loading..."
+		if age >= 0 {
+			return "local " + tuiFormatAge(age) + " · loading fleet..."
+		}
+		return "local · loading fleet..."
 	}
 	if age >= 0 {
 		ageStr := tuiFormatAge(age)
@@ -4054,16 +4702,62 @@ func (m *tuiModel) quotaRightNote(compact bool) string {
 }
 
 func (m *tuiModel) buildHostSummaryLines(innerW int, pal tuiPalette) []string {
+	incLocal := !m.fleetEnabled || m.fleetIncludesLocal()
+	if m.fleetEnabled && !incLocal {
+		if !m.snap.loadedFleet && m.snap.fleet == nil && m.snap.fleetErr == "" {
+			return []string{" " + pal.yellow + fmt.Sprintf("Loading fleet hosts (%d peers)...", len(m.fleetPeers)) + pal.reset}
+		}
+		if m.fleetAllOffline() && m.snap.fleetErr != "" {
+			return []string{" " + pal.red + "Error: " + truncateRunes(m.snap.fleetErr, max(12, innerW-9)) + pal.reset}
+		}
+		var lines []string
+		if m.snap.fleet != nil && len(m.snap.fleet.Hosts) > 0 {
+			if strip := FormatFleetHostStrip(*m.snap.fleet, max(16, innerW-9)); strip != "" {
+				lines = append(lines, " "+pal.cyan+"Fleet:"+pal.reset+" "+strip)
+			}
+		}
+		if m.snap.fleetErr != "" {
+			lines = append(lines, " "+pal.red+"Fleet error: "+truncateRunes(m.snap.fleetErr, max(12, innerW-15))+pal.reset)
+		}
+		if len(lines) == 0 {
+			return []string{" " + pal.dim + "No fleet hosts configured." + pal.reset}
+		}
+		return lines
+	}
 	if !m.snap.loadedStatus {
-		return []string{" " + pal.dim + "Loading coordinator status..." + pal.reset}
+		return []string{" " + pal.yellow + "Loading coordinator status..." + pal.reset}
 	}
 	st := m.snap.status
 	if st == nil {
-		msg := "service offline (local usage & cached quotas)"
-		if innerW < 42 {
-			msg = "daemon offline"
+		var lines []string
+		if m.snap.statusErr != "" {
+			prefix := "Coordinator error: "
+			if innerW < 42 {
+				prefix = "Error: "
+			}
+			lines = append(lines, " "+pal.red+prefix+truncateRunes(m.snap.statusErr, max(10, innerW-len(prefix)-2))+pal.reset)
+		} else {
+			msg := "service offline (local usage & cached quotas)"
+			if innerW < 42 {
+				msg = "daemon offline"
+			}
+			lines = append(lines, " "+pal.dim+msg+pal.reset)
 		}
-		return []string{" " + pal.dim + msg + pal.reset}
+		if m.fleetEnabled {
+			if !m.snap.loadedFleet && m.snap.fleet == nil && m.snap.fleetErr == "" {
+				lines = append(lines, " "+pal.yellow+fmt.Sprintf("Fleet: loading %d peers...", len(m.fleetPeers))+pal.reset)
+			} else if m.snap.fleet != nil && len(m.snap.fleet.Hosts) > 0 {
+				if strip := FormatFleetHostStrip(*m.snap.fleet, max(16, innerW-9)); strip != "" {
+					lines = append(lines, " "+pal.cyan+"Fleet:"+pal.reset+" "+strip)
+				}
+				if m.snap.fleetErr != "" {
+					lines = append(lines, " "+pal.red+"Fleet error: "+truncateRunes(m.snap.fleetErr, max(12, innerW-15))+pal.reset)
+				}
+			} else if m.snap.fleetErr != "" {
+				lines = append(lines, " "+pal.red+"Fleet error: "+truncateRunes(m.snap.fleetErr, max(12, innerW-15))+pal.reset)
+			}
+		}
+		return lines
 	}
 	totalCores := fv(mapAt(st, "capacity", "cores"))
 	freeCores := fv(mapAt(st, "free", "cores"))
@@ -4080,6 +4774,24 @@ func (m *tuiModel) buildHostSummaryLines(innerW int, pal tuiPalette) []string {
 		memFrac = usedMem / totalMem
 	}
 
+	appendFleetStatus := func(lines []string, maxStripW int) []string {
+		if !m.fleetEnabled {
+			return lines
+		}
+		if !m.snap.loadedFleet && m.snap.fleet == nil && m.snap.fleetErr == "" {
+			return append(lines, " "+pal.yellow+fmt.Sprintf("Fleet: loading %d peers...", len(m.fleetPeers))+pal.reset)
+		}
+		if m.snap.fleet != nil && len(m.snap.fleet.Hosts) > 0 {
+			if strip := FormatFleetHostStrip(*m.snap.fleet, maxStripW); strip != "" {
+				lines = append(lines, " "+pal.cyan+"Fleet:"+pal.reset+" "+strip)
+			}
+		}
+		if m.snap.fleetErr != "" {
+			lines = append(lines, " "+pal.red+"Fleet error: "+truncateRunes(m.snap.fleetErr, max(12, innerW-15))+pal.reset)
+		}
+		return lines
+	}
+
 	if innerW < 72 {
 		barW := min(16, max(6, innerW-22))
 		l1 := fmt.Sprintf(" CPU %s %4.1f/%.0fc", tuiMeter(cpuFrac, barW, pal, false), usedCores, totalCores)
@@ -4090,13 +4802,7 @@ func (m *tuiModel) buildHostSummaryLines(innerW int, pal tuiPalette) []string {
 		if avail := fv(st["available"]); avail > 0 && innerW >= 40 {
 			l2 += fmt.Sprintf(" %sav %s%s", pal.dim, human(avail), pal.reset)
 		}
-		lines := []string{l1, l2}
-		if m.fleetEnabled && m.snap.fleet != nil && len(m.snap.fleet.Hosts) > 0 {
-			if strip := FormatFleetHostStrip(*m.snap.fleet, max(16, innerW-8)); strip != "" {
-				lines = append(lines, " "+pal.cyan+"Fleet:"+pal.reset+" "+strip)
-			}
-		}
-		return lines
+		return appendFleetStatus([]string{l1, l2}, max(16, innerW-8))
 	}
 
 	barW := min(22, max(10, (innerW-64)/2))
@@ -4123,12 +4829,7 @@ func (m *tuiModel) buildHostSummaryLines(innerW int, pal tuiPalette) []string {
 		lines = append(lines, fmt.Sprintf(" %sPSI avg10: cpu %4.1f%%  mem %4.1f%%  io %4.1f%%%s",
 			pal.dim, cpuSome, memSome, ioSome, pal.reset))
 	}
-	if m.fleetEnabled && m.snap.fleet != nil && len(m.snap.fleet.Hosts) > 0 {
-		if strip := FormatFleetHostStrip(*m.snap.fleet, max(20, innerW-9)); strip != "" {
-			lines = append(lines, " "+pal.cyan+"Fleet:"+pal.reset+" "+strip)
-		}
-	}
-	return lines
+	return appendFleetStatus(lines, max(20, innerW-9))
 }
 
 func (m *tuiModel) buildStaleQuotaSummary() string {
@@ -4166,8 +4867,14 @@ func (m *tuiModel) buildStaleQuotaSummary() string {
 
 func (m *tuiModel) buildCompactQuotaLines(innerW, maxRows int, pal tuiPalette) []string {
 	if len(m.snap.quotas) == 0 {
-		if !m.snap.loadedQuotas || m.refreshingQuota {
+		if m.quotasIsLoading() {
+			if m.fleetEnabled && !m.snap.loadedFleet {
+				return []string{" " + pal.yellow + "Loading fleet quotas..." + pal.reset}
+			}
 			return []string{" " + pal.yellow + "Loading live quotas..." + pal.reset}
+		}
+		if errTxt := m.effectiveQuotaErr(); errTxt != "" {
+			return []string{" " + pal.red + "Error: " + truncateRunes(errTxt, max(12, innerW-9)) + pal.reset}
 		}
 		msg := "No cached quotas yet. Press R to probe."
 		if innerW < 38 {
@@ -4320,9 +5027,9 @@ func (m *tuiModel) buildCompactQuotaLines(innerW, maxRows int, pal tuiPalette) [
 	}
 	if hidden := len(m.snap.quotas) - provShown; hidden > 0 {
 		if compact {
-			rows = append(rows, fmt.Sprintf(" %s+%d more (4:Qu)%s", pal.dim, hidden, pal.reset))
+			rows = append(rows, fmt.Sprintf(" %s+%d more (3:Qu)%s", pal.dim, hidden, pal.reset))
 		} else {
-			rows = append(rows, fmt.Sprintf(" %s+%d more (press 4 for all quotas)%s", pal.dim, hidden, pal.reset))
+			rows = append(rows, fmt.Sprintf(" %s+%d more (press 3 for all quotas)%s", pal.dim, hidden, pal.reset))
 		}
 	}
 	return rows
@@ -4330,15 +5037,29 @@ func (m *tuiModel) buildCompactQuotaLines(innerW, maxRows int, pal tuiPalette) [
 
 func (m *tuiModel) buildCompactUsageLines(innerW, maxRows int, pal tuiPalette) []string {
 	rep := m.snap.usage
+	if m.usageIsLoading() {
+		if m.fleetEnabled {
+			return []string{" " + pal.yellow + "Loading fleet token usage..." + pal.reset}
+		}
+		return []string{" " + pal.yellow + "Loading token usage..." + pal.reset}
+	}
 	if len(rep.Rows) == 0 {
-		if !m.snap.loadedUsage || m.refreshingUsage {
-			return []string{" " + pal.dim + "Loading token usage..." + pal.reset}
+		if errTxt := m.effectiveUsageErr(); errTxt != "" {
+			return []string{" " + pal.red + "Error: " + truncateRunes(errTxt, max(12, innerW-9)) + pal.reset}
+		}
+		if m.refreshingUsage || (m.fleetEnabled && !m.snap.loadedFleet) {
+			return []string{" " + pal.yellow + "Loading token usage..." + pal.reset}
 		}
 		return []string{" " + pal.dim + "No token usage in " + m.sinceLabel() + "." + pal.reset}
 	}
 	totTok := max(int64(1), rep.Totals.Total)
 	compact := innerW < 48
-	limit := min(len(rep.Rows), max(1, maxRows-1))
+	var rows []string
+	if errTxt := m.effectiveUsageErr(); errTxt != "" {
+		rows = append(rows, " "+pal.red+"Stale · "+truncateRunes(errTxt, max(10, innerW-10))+pal.reset)
+	}
+	remRows := max(2, maxRows-len(rows))
+	limit := min(len(rep.Rows), max(1, remRows-1))
 	keyW := 10
 	if !compact {
 		for _, r := range rep.Rows[:limit] {
@@ -4349,7 +5070,6 @@ func (m *tuiModel) buildCompactUsageLines(innerW, maxRows int, pal tuiPalette) [
 		keyW = min(keyW, max(10, innerW-38))
 	}
 	barW := min(16, max(6, innerW-keyW-32))
-	var rows []string
 	for _, r := range rep.Rows[:limit] {
 		if compact {
 			rows = append(rows, fmt.Sprintf(" %-8s %8s %9s",
@@ -4377,7 +5097,7 @@ func (m *tuiModel) buildActiveActivityLines(innerW, maxRows int, pal tuiPalette)
 	var rows []string
 	leases := m.activeLeases()
 	fleetLive := m.activeFleetLive()
-	recentJobs := m.activeRecentJobs()
+	recentJobs := m.visibleRecentJobs()
 	defHost := m.displayLocalHost()
 
 	hostW := 0
@@ -4531,10 +5251,33 @@ func (m *tuiModel) buildActiveActivityLines(innerW, maxRows int, pal tuiPalette)
 		}
 	}
 	if len(rows) == 0 {
-		if !m.snap.loadedStatus || !m.snap.loadedUsage {
-			rows = append(rows, " "+pal.dim+"Loading leases & live sessions..."+pal.reset)
+		incLocal := !m.fleetEnabled || m.fleetIncludesLocal()
+		statusLoading := incLocal && !m.snap.loadedStatus
+		liveLoading := incLocal && !m.snap.loadedLive
+		fleetLoading := m.fleetEnabled && !m.snap.loadedFleet
+		jobsLoading := m.fleetEnabled && !m.snap.loadedJobs
+		fleetErr := m.fleetEnabled && m.snap.fleetErr != ""
+		localStatusFailed := incLocal && m.snap.loadedStatus && m.snap.status == nil && m.snap.statusErr != ""
+		if fleetErr {
+			rows = append(rows, " "+pal.red+"Error: "+truncateRunes(m.snap.fleetErr, max(12, innerW-9))+pal.reset)
+		} else if m.snap.jobsErr != "" {
+			rows = append(rows, " "+pal.red+"Error: "+truncateRunes(m.snap.jobsErr, max(12, innerW-9))+pal.reset)
+		} else if statusLoading || liveLoading || fleetLoading || jobsLoading {
+			if fleetLoading {
+				rows = append(rows, " "+pal.yellow+"Loading fleet leases & live sessions..."+pal.reset)
+			} else {
+				rows = append(rows, " "+pal.yellow+"Loading leases & live sessions..."+pal.reset)
+			}
+		} else if localStatusFailed {
+			rows = append(rows, " "+pal.red+"Coordinator error: "+truncateRunes(m.snap.statusErr, max(12, innerW-21))+pal.reset)
 		} else {
 			rows = append(rows, " "+pal.dim+"No active leases or recent sessions."+pal.reset)
+		}
+	} else if len(rows) < maxRows {
+		if m.fleetEnabled && !m.snap.loadedFleet && m.snap.fleetErr == "" {
+			rows = append(rows, " "+pal.yellow+"Loading fleet peers..."+pal.reset)
+		} else if (!m.fleetEnabled || m.fleetIncludesLocal()) && !m.snap.loadedLive && m.snap.usageErr == "" {
+			rows = append(rows, " "+pal.yellow+"Loading live sessions..."+pal.reset)
 		}
 	}
 	return rows
@@ -4573,15 +5316,26 @@ func (m *tuiModel) renderUsageBlocks(width, height int, pal tuiPalette) []tuiVBl
 	}
 	showHosts := m.fleetEnabled && by != "host"
 	_, totalFleetHosts := m.fleetHostCount()
-	pending := !m.snap.loadedUsage || m.usagePending
+	pending := m.usageIsLoading()
+	usageErr := m.effectiveUsageErr()
+	cacheTag := m.usageCacheStatusTag(compact)
 	right := "loading..."
 	if !pending {
-		if width < 52 {
-			right = fmt.Sprintf("%s · %s", humanTokens(rep.Totals.Total), humanCostPtrCompact(rep.Totals.Cost, rep.Totals.Unpriced))
-		} else if compact {
-			right = fmt.Sprintf("%s │ %s", humanTokens(rep.Totals.Total), humanCost(rep.Totals.Cost, rep.Totals.Unpriced))
+		if len(rep.Rows) == 0 && usageErr != "" {
+			right = "error"
 		} else {
-			right = fmt.Sprintf("%s tok │ %d turns │ %s", humanTokens(rep.Totals.Total), rep.Totals.Turns, humanCost(rep.Totals.Cost, rep.Totals.Unpriced))
+			if width < 52 {
+				right = fmt.Sprintf("%s · %s", humanTokens(rep.Totals.Total), humanCostPtrCompact(rep.Totals.Cost, rep.Totals.Unpriced))
+			} else if compact {
+				right = fmt.Sprintf("%s │ %s", humanTokens(rep.Totals.Total), humanCost(rep.Totals.Cost, rep.Totals.Unpriced))
+			} else {
+				right = fmt.Sprintf("%s tok │ %d turns │ %s", humanTokens(rep.Totals.Total), rep.Totals.Turns, humanCost(rep.Totals.Cost, rep.Totals.Unpriced))
+			}
+			if usageErr != "" {
+				right = "stale · err │ " + right
+			} else if cacheTag != "" {
+				right = cacheTag + " │ " + right
+			}
 		}
 	}
 
@@ -4590,7 +5344,7 @@ func (m *tuiModel) renderUsageBlocks(width, height int, pal tuiPalette) []tuiVBl
 	if !pending && m.trendDayIdx >= 0 && len(daily) > 0 {
 		selDayIdx = min(m.trendDayIdx, len(daily)-1)
 	}
-	showTrend := len(daily) > 0 || pending
+	showTrend := len(daily) > 0 || pending || usageErr != ""
 	showDetail := !pending && m.detailOpen[tuiTabUsage] && len(rep.Rows) > 0
 	showBedside := m.showBedside
 
@@ -4625,6 +5379,7 @@ func (m *tuiModel) renderUsageBlocks(width, height int, pal tuiPalette) []tuiVBl
 
 	var body []string
 	var listStartIdx, listCount int
+	usageBannerRows := 0
 	if pending {
 		scope := fmt.Sprintf("usage by %s (%s)", strings.ToUpper(by), m.sinceLabel())
 		if fa := m.filterAgent(); fa != "" {
@@ -4639,12 +5394,18 @@ func (m *tuiModel) renderUsageBlocks(width, height int, pal tuiPalette) []tuiVBl
 		}
 		body = append(body, " "+pal.yellow+"Loading "+scope+"..."+pal.reset)
 	} else if len(rep.Rows) == 0 {
-		if m.refreshingUsage {
+		if usageErr != "" {
+			body = append(body, tuiWrapLine(" "+pal.red+"Error: "+usageErr+pal.reset, boxInner, " ")...)
+		} else if m.refreshingUsage || (m.fleetEnabled && !m.snap.loadedFleet) {
 			body = append(body, " "+pal.yellow+"Loading token usage..."+pal.reset)
 		} else {
 			body = append(body, " "+pal.dim+"No token usage found in this window."+pal.reset)
 		}
 	} else {
+		if usageErr != "" {
+			body = append(body, " "+pal.red+"Stale data · refresh error: "+truncateRunes(usageErr, max(12, boxInner-30))+pal.reset)
+			usageBannerRows = 1
+		}
 		visRows := max(1, maxVisRows)
 		m.clampScroll(tuiTabUsage, len(rep.Rows), visRows)
 		start := m.scroll[tuiTabUsage]
@@ -4870,7 +5631,7 @@ func (m *tuiModel) renderUsageBlocks(width, height int, pal tuiPalette) []tuiVBl
 		tab:          tuiTabUsage,
 		lines:        usageBox,
 		hasList:      listCount > 0,
-		listRowOff:   2, // border(1) + table header(1)
+		listRowOff:   2 + usageBannerRows, // border(1) + optional banner + table header(1)
 		listStartIdx: listStartIdx,
 		listCount:    listCount,
 		listTotal:    len(rep.Rows),
@@ -4889,6 +5650,14 @@ func (m *tuiModel) renderUsageBlocks(width, height int, pal tuiPalette) []tuiVBl
 				title: trendTitle,
 				tab:   tuiTabUsage,
 				lines: tuiBox(trendTitle, "loading...", tLines, width, pal),
+			})
+		} else if len(daily) == 0 && usageErr != "" {
+			tLines := tuiWrapLine(" "+pal.red+"Error: "+usageErr+pal.reset, boxInner, " ")
+			blocks = append(blocks, tuiVBlock{
+				kind:  "trend",
+				title: trendTitle,
+				tab:   tuiTabUsage,
+				lines: tuiBox(trendTitle, "error", tLines, width, pal),
 			})
 		} else if len(daily) > 0 {
 			chartH := 5
@@ -4925,6 +5694,13 @@ func (m *tuiModel) renderUsageBlocks(width, height int, pal tuiPalette) []tuiVBl
 					}(), false))
 				if m.snap.storage != nil && m.snap.storage.HumanBytes != "" {
 					chartRight += " │ disk " + m.snap.storage.HumanBytes
+				} else if m.snap.storageErr != "" {
+					chartRight += " │ disk err"
+				}
+				if cacheTag != "" {
+					chartRight = cacheTag + " │ " + chartRight
+				} else if usageErr != "" {
+					chartRight = "stale · err │ " + chartRight
 				}
 				if selDayIdx < 0 && innerW >= 90 {
 					chartRight = "hover/click or [/] day │ " + chartRight
@@ -5000,10 +5776,14 @@ func (m *tuiModel) renderUsageBlocks(width, height int, pal tuiPalette) []tuiVBl
 	if showBedside {
 		var bLines []string
 		bRight := ""
-		if m.snap.bedsideErr != "" {
-			bLines = append(bLines, tuiWrapLine(" "+pal.red+m.snap.bedsideErr+pal.reset, boxInner, " ")...)
+		if m.bedsideIsLoading() {
+			bRight = "loading..."
+			bLines = append(bLines, " "+pal.yellow+"Loading bedside comparison ("+m.sinceLabel()+")..."+pal.reset)
+		} else if m.snap.bedsideErr != "" {
+			bRight = "error"
+			bLines = append(bLines, tuiWrapLine(" "+pal.red+"Error: "+m.snap.bedsideErr+pal.reset, boxInner, " ")...)
 		} else if len(m.snap.bedsideRows) == 0 {
-			bLines = append(bLines, " "+pal.dim+"No bedside data loaded."+pal.reset)
+			bLines = append(bLines, " "+pal.dim+"No bedside data found in "+m.sinceLabel()+"."+pal.reset)
 		} else {
 			if m.snap.bedsideDS != nil {
 				bRight = fmt.Sprintf("%d buckets", m.snap.bedsideDS.BucketCount)
@@ -5046,7 +5826,9 @@ func (m *tuiModel) renderUsageByPRBlocks(width, height int, pal tuiPalette) []tu
 	prs := m.snap.linked.PRs
 	boxInner := width - 2
 	compact := width < 96
-	showDetail := m.detailOpen[tuiTabUsage] && len(prs) > 0
+	pending := m.linkedIsLoading()
+	prErr := m.effectiveLinkedErr()
+	showDetail := !pending && m.detailOpen[tuiTabUsage] && len(prs) > 0
 	maxVisRows := max(4, height-5)
 	if showDetail {
 		maxVisRows = max(4, height-10)
@@ -5056,19 +5838,33 @@ func (m *tuiModel) renderUsageByPRBlocks(width, height int, pal tuiPalette) []tu
 	}
 
 	var body []string
-	var listStartIdx, listCount int
-	rightNote := fmt.Sprintf("%d PRs", len(prs))
-	pending := !m.snap.loadedUsage || m.usagePending
+	var listStartIdx, listCount, prBannerRows int
+	var rightNote string
+	fleetScope := ""
+	if m.fleetEnabled {
+		fleetScope = " · fleet"
+	}
 	if pending {
-		body = append(body, " "+pal.yellow+"Loading linked PRs ("+m.sinceLabel()+")..."+pal.reset)
+		rightNote = "loading..."
+		body = append(body, " "+pal.yellow+"Loading linked PRs ("+m.sinceLabel()+fleetScope+")..."+pal.reset)
 	} else if len(prs) == 0 {
-		if m.refreshingUsage {
-			body = append(body, " "+pal.yellow+"Loading linked PRs..."+pal.reset)
+		if prErr != "" {
+			rightNote = "error"
+			body = append(body, tuiWrapLine(" "+pal.red+"Error: "+prErr+pal.reset, boxInner, " ")...)
+		} else if m.refreshingUsage || (m.fleetEnabled && !m.snap.loadedFleet) {
+			rightNote = "loading..."
+			body = append(body, " "+pal.yellow+"Loading linked PRs ("+m.sinceLabel()+fleetScope+")..."+pal.reset)
 		} else {
+			rightNote = "0 PRs"
 			body = append(body, " "+pal.dim+"No linked PRs in "+m.sinceLabel()+"."+pal.reset)
 		}
 	} else {
-		visRows := max(1, maxVisRows)
+		if prErr != "" {
+			body = append(body, " "+pal.red+"Stale · error: "+truncateRunes(prErr, max(12, boxInner-17))+pal.reset)
+			prBannerRows = 1
+		}
+		rightNote = fmt.Sprintf("%d PRs", len(prs))
+		visRows := max(1, maxVisRows-prBannerRows)
 		m.clampScroll(tuiTabUsage, len(prs), visRows)
 		start := m.scroll[tuiTabUsage]
 		end := min(len(prs), start+visRows)
@@ -5076,6 +5872,15 @@ func (m *tuiModel) renderUsageByPRBlocks(width, height int, pal tuiPalette) []tu
 		listCount = end - start
 		if end-start < len(prs) {
 			rightNote = tuiPageRange(start, end, len(prs))
+		}
+		if m.refreshingUsage {
+			rightNote = "refreshing… · " + rightNote
+		} else if prErr != "" {
+			if m.fleetEnabled && !m.fleetAllOffline() && m.snap.linkedErr == "" && m.snap.fleetErr != "" {
+				rightNote = "partial · err · " + rightNote
+			} else {
+				rightNote = "stale · err · " + rightNote
+			}
 		}
 		if compact {
 			prW := max(10, boxInner-20)
@@ -5114,7 +5919,7 @@ func (m *tuiModel) renderUsageByPRBlocks(width, height int, pal tuiPalette) []tu
 		tab:          tuiTabUsage,
 		lines:        tuiBox(prTitle, rightNote, body, width, pal),
 		hasList:      listCount > 0,
-		listRowOff:   2,
+		listRowOff:   2 + prBannerRows,
 		listStartIdx: listStartIdx,
 		listCount:    listCount,
 		listTotal:    len(prs),
@@ -5147,7 +5952,9 @@ func (m *tuiModel) renderSessionsBlocks(width, height int, pal tuiPalette) []tui
 	innerW := width - 4
 	compact := width < 84
 	medium := width >= 84 && width < 104
-	showDetail := m.detailOpen[tuiTabSessions] && len(sessions) > 0
+	pending := m.linkedIsLoading()
+	sessErr := m.effectiveLinkedErr()
+	showDetail := !pending && m.detailOpen[tuiTabSessions] && len(sessions) > 0
 
 	maxVisRows := max(4, height-4)
 	if showDetail {
@@ -5157,17 +5964,34 @@ func (m *tuiModel) renderSessionsBlocks(width, height int, pal tuiPalette) []tui
 		maxVisRows = len(sessions)
 	}
 
+	fleetScope := ""
+	if m.fleetEnabled {
+		fleetScope = " · fleet"
+	}
 	var body []string
-	var listStartIdx, listCount int
-	rightNote := fmt.Sprintf("%d sessions", len(sessions))
-	if len(sessions) == 0 {
-		if !m.snap.loadedUsage || m.refreshingUsage {
-			body = append(body, " "+pal.dim+"Loading linked sessions..."+pal.reset)
+	var listStartIdx, listCount, sessBannerRows int
+	var rightNote string
+	if pending {
+		rightNote = "loading..."
+		body = append(body, " "+pal.yellow+"Loading linked sessions ("+m.sinceLabel()+fleetScope+")..."+pal.reset)
+	} else if len(sessions) == 0 {
+		if sessErr != "" {
+			rightNote = "error"
+			body = append(body, tuiWrapLine(" "+pal.red+"Error: "+sessErr+pal.reset, boxInner, " ")...)
+		} else if m.refreshingUsage || (m.fleetEnabled && !m.snap.loadedFleet) {
+			rightNote = "loading..."
+			body = append(body, " "+pal.yellow+"Loading linked sessions ("+m.sinceLabel()+fleetScope+")..."+pal.reset)
 		} else {
+			rightNote = "0 sessions"
 			body = append(body, " "+pal.dim+"No linked sessions in "+m.sinceLabel()+"."+pal.reset)
 		}
 	} else {
-		visRows := max(1, maxVisRows)
+		if sessErr != "" {
+			body = append(body, " "+pal.red+"Stale · error: "+truncateRunes(sessErr, max(12, boxInner-17))+pal.reset)
+			sessBannerRows = 1
+		}
+		rightNote = fmt.Sprintf("%d sessions", len(sessions))
+		visRows := max(1, maxVisRows-sessBannerRows)
 		m.clampScroll(tuiTabSessions, len(sessions), visRows)
 		start := m.scroll[tuiTabSessions]
 		end := min(len(sessions), start+visRows)
@@ -5175,6 +5999,15 @@ func (m *tuiModel) renderSessionsBlocks(width, height int, pal tuiPalette) []tui
 		listCount = end - start
 		if end-start < len(sessions) {
 			rightNote = tuiPageRange(start, end, len(sessions))
+		}
+		if m.refreshingUsage {
+			rightNote = "refreshing… · " + rightNote
+		} else if sessErr != "" {
+			if m.fleetEnabled && !m.fleetAllOffline() && m.snap.linkedErr == "" && m.snap.fleetErr != "" {
+				rightNote = "partial · err · " + rightNote
+			} else {
+				rightNote = "stale · err · " + rightNote
+			}
 		}
 
 		defHost := m.displayLocalHost()
@@ -5346,10 +6179,6 @@ func (m *tuiModel) renderSessionsBlocks(width, height int, pal tuiPalette) []tui
 			}
 		}
 	}
-	fleetScope := ""
-	if m.fleetEnabled {
-		fleetScope = " · fleet"
-	}
 	title := "Linked Sessions (" + m.sinceLabel() + fleetScope + ")"
 	if width < 44 {
 		if m.fleetEnabled {
@@ -5367,7 +6196,7 @@ func (m *tuiModel) renderSessionsBlocks(width, height int, pal tuiPalette) []tui
 		tab:          tuiTabSessions,
 		lines:        tuiBox(title, rightNote, body, width, pal),
 		hasList:      listCount > 0,
-		listRowOff:   2,
+		listRowOff:   2 + sessBannerRows,
 		listStartIdx: listStartIdx,
 		listCount:    listCount,
 		listTotal:    len(sessions),
@@ -5513,7 +6342,9 @@ func (m *tuiModel) renderQuotasBlocks(width, height int, pal tuiPalette) []tuiVB
 	}
 
 	orgCount := tuiCountOrgCreditRows(m.snap.orgCredits)
-	showCredits := orgCount > 0
+	orgLoading := m.orgCreditsIsLoading()
+	orgErr := m.effectiveOrgCreditsErr()
+	showCredits := orgCount > 0 || orgLoading || orgErr != ""
 	totalRows := len(flat) + orgCount
 	if totalRows <= 0 {
 		m.cursor[tuiTabQuotas] = 0
@@ -5526,7 +6357,7 @@ func (m *tuiModel) renderQuotasBlocks(width, height int, pal tuiPalette) []tuiVB
 			m.cursor[tuiTabQuotas] = 0
 		}
 	}
-	inOrgCredits := showCredits && m.cursor[tuiTabQuotas] >= len(flat) && m.cursor[tuiTabQuotas] < totalRows
+	inOrgCredits := orgCount > 0 && m.cursor[tuiTabQuotas] >= len(flat) && m.cursor[tuiTabQuotas] < totalRows
 	selOrgIdx := -1
 	if inOrgCredits {
 		selOrgIdx = m.cursor[tuiTabQuotas] - len(flat)
@@ -5540,15 +6371,33 @@ func (m *tuiModel) renderQuotasBlocks(width, height int, pal tuiPalette) []tuiVB
 	ageStr := tuiFormatAge(m.quotaAgeSec())
 	bannerLines := 0
 	rightNote := m.quotaRightNote(compact)
+	quotaErr := m.effectiveQuotaErr()
 	if len(flat) == 0 {
-		if !m.snap.loadedQuotas || m.refreshingQuota {
-			body = append(body, " "+pal.yellow+"Loading live quotas..."+pal.reset)
+		if m.quotasIsLoading() {
+			if m.fleetEnabled && !m.snap.loadedFleet {
+				body = append(body, " "+pal.yellow+"Loading fleet quotas..."+pal.reset)
+			} else {
+				body = append(body, " "+pal.yellow+"Loading live quotas..."+pal.reset)
+			}
+		} else if quotaErr != "" {
+			body = append(body, tuiWrapLine(" "+pal.red+"Error: "+quotaErr+pal.reset, boxInner, " ")...)
 		} else {
 			body = append(body, " "+pal.dim+"No quota data cached yet. Press R to probe live accounts."+pal.reset)
 		}
 	} else {
+		if quotaErr != "" {
+			bannerLines++
+			body = append(body, " "+pal.red+"Refresh error: "+truncateRunes(quotaErr, max(12, boxInner-18))+pal.reset)
+		} else if m.fleetEnabled && !m.snap.loadedFleet {
+			bannerLines++
+			if compact {
+				body = append(body, " "+pal.yellow+"Local cache · loading fleet..."+pal.reset)
+			} else {
+				body = append(body, " "+pal.yellow+"Showing local quotas · loading fleet peers..."+pal.reset)
+			}
+		}
 		if stale {
-			bannerLines = 1
+			bannerLines++
 			if m.refreshingQuota {
 				if compact {
 					body = append(body, " "+pal.yellow+"Loading live quotas..."+pal.reset+" "+pal.dim+"(stale "+ageStr+")"+pal.reset)
@@ -5918,6 +6767,8 @@ func (m *tuiModel) renderQuotasBlocks(width, height int, pal tuiPalette) []tuiVB
 				dLines = append(dLines, fmt.Sprintf(" 30d: %s (%s) %s▕%s%s%s%s▏%s",
 					humanTokens(pa.Window30dTokens), costStr,
 					bdr, pal.reset, pal.cyan, spark, bdr, pal.reset))
+			} else if !m.snap.loadedProvAnalytics && m.refreshingUsage {
+				dLines = append(dLines, " "+pal.dim+"30d analytics: loading..."+pal.reset)
 			}
 			if q.Payable != nil && q.Payable.Summary != "" {
 				dLines = append(dLines, " Pay: "+q.Payable.Summary)
@@ -6023,6 +6874,8 @@ func (m *tuiModel) renderQuotasBlocks(width, height int, pal tuiPalette) []tuiVB
 					}
 					dLines = append(dLines, fmt.Sprintf(" %sTop Projects:%s %s", pal.bold, pal.reset, strings.Join(pparts, " │ ")))
 				}
+			} else if !m.snap.loadedProvAnalytics && m.refreshingUsage {
+				dLines = append(dLines, " "+pal.dim+"30d analytics: loading..."+pal.reset)
 			}
 			if len(q.Breakdown) > 0 {
 				var parts []string
@@ -6051,32 +6904,82 @@ func (m *tuiModel) renderQuotasBlocks(width, height int, pal tuiPalette) []tuiVB
 		})
 	}
 
-	// Non-replacing stacked box (P0-1): ALWAYS render Org & Extra Credits when available,
-	// even when Quota Details is open, and never slice off trailing org accounts!
+	// Non-replacing stacked box (P0-1): ALWAYS render Org & Extra Credits when
+	// accounts exist, while loading, or when an error/warning occurred — never
+	// hide an active loading state or error behind an invisible box!
 	if showCredits {
-		cLines := BuildOrgCreditsTUILinesWithHost(*m.snap.orgCredits, innerW, pal, m.snap.now, selOrgIdx, m.fleetEnabled, m.displayLocalHost())
 		cTitle := "Org & Extra Credits" + fleetTag
+		if width < 52 {
+			if m.fleetEnabled {
+				if width < 44 {
+					cTitle = "Org Credits·F"
+				} else {
+					cTitle = "Org Credits (flt)"
+				}
+			} else {
+				cTitle = "Org Credits"
+			}
+		}
+		var cLines []string
 		cRight := ""
-		if m.snap.orgCredits.TotalUsedUSD > 0 || m.snap.orgCredits.TotalRemUSD > 0 {
-			if width < 52 {
-				if m.fleetEnabled {
-					if width < 44 {
-						cTitle = "Org Credits·F"
+		cHasList := false
+		cBannerRows := 0
+		if orgCount == 0 {
+			if orgLoading {
+				cRight = "loading..."
+				if m.fleetEnabled && !m.snap.loadedFleet {
+					cLines = []string{" " + pal.yellow + "Loading fleet org & extra credits..." + pal.reset}
+				} else {
+					cLines = []string{" " + pal.yellow + "Loading org & extra credits..." + pal.reset}
+				}
+			} else if orgErr != "" {
+				cRight = "error"
+				cLines = tuiWrapLine(" "+pal.red+"Error: "+orgErr+pal.reset, boxInner, " ")
+			}
+		} else {
+			cHasList = true
+			if orgErr != "" {
+				cLines = append(cLines, " "+pal.red+"Warning: "+truncateRunes(orgErr, max(12, boxInner-12))+pal.reset)
+				cBannerRows++
+			}
+			cLines = append(cLines, BuildOrgCreditsTUILinesWithHost(*m.snap.orgCredits, innerW, pal, m.snap.now, selOrgIdx, m.fleetEnabled, m.displayLocalHost())...)
+			if m.snap.orgCredits.TotalUsedUSD > 0 || m.snap.orgCredits.TotalRemUSD > 0 {
+				if width < 52 {
+					if m.snap.orgCredits.TotalRemUSD > 0 {
+						cRight = fmt.Sprintf("%s/%s", humanCostCompact(m.snap.orgCredits.TotalUsedUSD), humanCostCompact(m.snap.orgCredits.TotalRemUSD))
 					} else {
-						cTitle = "Org Credits (flt)"
+						cRight = fmt.Sprintf("%s used", humanCostCompact(m.snap.orgCredits.TotalUsedUSD))
+					}
+				} else if compact {
+					cRight = fmt.Sprintf("used %s │ rem %s", humanCostCompact(m.snap.orgCredits.TotalUsedUSD), humanCostCompact(m.snap.orgCredits.TotalRemUSD))
+				} else {
+					cRight = fmt.Sprintf("used $%.2f │ rem $%.2f", m.snap.orgCredits.TotalUsedUSD, m.snap.orgCredits.TotalRemUSD)
+				}
+			}
+			statusPrefix := ""
+			if m.fleetEnabled && !m.snap.loadedFleet {
+				if compact {
+					statusPrefix = "local·fleet…"
+				} else {
+					statusPrefix = "local · loading fleet..."
+				}
+			} else if m.refreshingOrgCredits {
+				if m.snap.orgCreditsFromCache {
+					if compact {
+						statusPrefix = "cached…"
+					} else {
+						statusPrefix = "cached · refreshing..."
 					}
 				} else {
-					cTitle = "Org Credits"
+					statusPrefix = "refreshing..."
 				}
-				if m.snap.orgCredits.TotalRemUSD > 0 {
-					cRight = fmt.Sprintf("%s/%s", humanCostCompact(m.snap.orgCredits.TotalUsedUSD), humanCostCompact(m.snap.orgCredits.TotalRemUSD))
+			}
+			if statusPrefix != "" {
+				if cRight != "" {
+					cRight = statusPrefix + " │ " + cRight
 				} else {
-					cRight = fmt.Sprintf("%s used", humanCostCompact(m.snap.orgCredits.TotalUsedUSD))
+					cRight = statusPrefix
 				}
-			} else if compact {
-				cRight = fmt.Sprintf("used %s │ rem %s", humanCostCompact(m.snap.orgCredits.TotalUsedUSD), humanCostCompact(m.snap.orgCredits.TotalRemUSD))
-			} else {
-				cRight = fmt.Sprintf("used $%.2f │ rem $%.2f", m.snap.orgCredits.TotalUsedUSD, m.snap.orgCredits.TotalRemUSD)
 			}
 		}
 		blocks = append(blocks, tuiVBlock{
@@ -6084,8 +6987,8 @@ func (m *tuiModel) renderQuotasBlocks(width, height int, pal tuiPalette) []tuiVB
 			title:        "Org Credits",
 			tab:          tuiTabQuotas,
 			lines:        tuiBox(cTitle, cRight, cLines, width, pal),
-			hasList:      true,
-			listRowOff:   1 + orgCreditsHeaderRows(innerW),
+			hasList:      cHasList,
+			listRowOff:   1 + cBannerRows + orgCreditsHeaderRows(innerW),
 			listStartIdx: len(flat),
 			listCount:    orgCount,
 			listTotal:    orgCount,
@@ -6322,6 +7225,8 @@ func (m *tuiModel) buildOrgCreditDetailLines(oc OrgCreditAccount, innerW, boxInn
 				dLines = append(dLines, fmt.Sprintf(" %sTop Projects:%s %s", pal.bold, pal.reset, strings.Join(pparts, " │ ")))
 			}
 		}
+	} else if !m.snap.loadedProvAnalytics && m.refreshingUsage {
+		dLines = append(dLines, " "+pal.dim+"30d analytics: loading..."+pal.reset)
 	}
 
 	if oc.Error != "" {
@@ -6361,7 +7266,9 @@ func (m *tuiModel) renderLeasesBlocks(width, height int, pal tuiPalette) []tuiVB
 	leases := m.activeLeases()
 	waiting := m.activeQueue()
 	locks := m.activeLocks()
-	recent := m.activeRecentJobs()
+	jobsPending := !m.snap.loadedJobs || !m.jobsScopeMatches() || (m.fleetEnabled && !m.snap.loadedFleet)
+	statusPending := !m.snap.loadedStatus && (!m.fleetEnabled || m.fleetIncludesLocal())
+	recent := m.visibleRecentJobs()
 	defHost := m.displayLocalHost()
 
 	type lRow struct {
@@ -6400,17 +7307,57 @@ func (m *tuiModel) renderLeasesBlocks(width, height int, pal tuiPalette) []tuiVB
 
 	var rows []string
 	var listStartIdx, listCount int
-	rightNote := fmt.Sprintf("%d held · %d queued · %d recent (%s)", len(leases), len(waiting), len(recent), m.sinceLabel())
-	if compact {
-		rightNote = fmt.Sprintf("%dH %dQ %dR", len(leases), len(waiting), len(recent))
-	}
+	jobsBannerRows := 0
+	jobsErr := m.effectiveJobsErr()
+	var rightNote string
 	if len(all) == 0 {
-		if !m.snap.loadedStatus || !m.snap.loadedUsage {
-			rows = append(rows, " "+pal.dim+"Loading leases, queue & recent jobs..."+pal.reset)
+		if (statusPending || jobsPending) && jobsErr == "" {
+			rightNote = "loading..."
+			if m.fleetEnabled && !m.snap.loadedFleet {
+				rows = append(rows, " "+pal.yellow+"Loading fleet leases, queue & recent jobs ("+m.sinceLabel()+")..."+pal.reset)
+			} else {
+				rows = append(rows, " "+pal.yellow+"Loading leases, queue & recent jobs ("+m.sinceLabel()+")..."+pal.reset)
+			}
+		} else if jobsErr != "" {
+			rightNote = "error"
+			rows = append(rows, tuiWrapLine(" "+pal.red+"Error: "+jobsErr+pal.reset, boxInner, " ")...)
 		} else {
+			rightNote = fmt.Sprintf("0 held · 0 queued · 0 recent (%s)", m.sinceLabel())
+			if compact {
+				rightNote = "0H 0Q 0R"
+			}
 			rows = append(rows, " "+pal.dim+"No active leases or recent completed jobs."+pal.reset)
 		}
 	} else {
+		switch {
+		case m.fleetEnabled && !m.snap.loadedFleet && jobsErr == "":
+			if compact {
+				rightNote = fmt.Sprintf("%dH %dQ · fleet…", len(leases), len(waiting))
+			} else {
+				rightNote = fmt.Sprintf("%d held · %d queued · loading fleet (%s)...", len(leases), len(waiting), m.sinceLabel())
+			}
+		case jobsPending && jobsErr == "":
+			if compact {
+				rightNote = fmt.Sprintf("%dH %dQ · loading…", len(leases), len(waiting))
+			} else {
+				rightNote = fmt.Sprintf("%d held · %d queued · loading recent (%s)...", len(leases), len(waiting), m.sinceLabel())
+			}
+		case statusPending && jobsErr == "":
+			if compact {
+				rightNote = fmt.Sprintf("loading… %dR", len(recent))
+			} else {
+				rightNote = fmt.Sprintf("loading leases... · %d recent (%s)", len(recent), m.sinceLabel())
+			}
+		default:
+			rightNote = fmt.Sprintf("%d held · %d queued · %d recent (%s)", len(leases), len(waiting), len(recent), m.sinceLabel())
+			if compact {
+				rightNote = fmt.Sprintf("%dH %dQ %dR", len(leases), len(waiting), len(recent))
+			}
+		}
+		if jobsErr != "" {
+			rows = append(rows, " "+pal.red+"Partial error: "+truncateRunes(jobsErr, max(12, boxInner-18))+pal.reset)
+			jobsBannerRows = 1
+		}
 		visRows := max(1, maxVisRows)
 		m.clampScroll(tuiTabLeases, len(all), visRows)
 		start := m.scroll[tuiTabLeases]
@@ -6606,7 +7553,7 @@ func (m *tuiModel) renderLeasesBlocks(width, height int, pal tuiPalette) []tuiVB
 		tab:          tuiTabLeases,
 		lines:        tuiBox(jobsTitle, rightNote, rows, width, pal),
 		hasList:      listCount > 0,
-		listRowOff:   2,
+		listRowOff:   2 + jobsBannerRows,
 		listStartIdx: listStartIdx,
 		listCount:    listCount,
 		listTotal:    len(all),
@@ -6952,27 +7899,41 @@ func cmdTUI(a *Args) error {
 		}
 		m.snap.status, m.snap.statusErr = tuiFetchStatus()
 		m.snap.loadedStatus = true
-		m.snap.quotas, m.snap.quotaAt = tuiFetchCachedQuotas(cfg, now)
-		m.localQuotas = append([]AccountQuota(nil), m.snap.quotas...)
+		incLocalDump := !m.fleetEnabled || m.fleetIncludesLocal()
+		localQ, localQAt := tuiFetchCachedQuotas(cfg, now)
+		m.localQuotas = append([]AccountQuota(nil), localQ...)
+		m.localQuotaAt = localQAt
+		m.localLoadedQuotas = true
 		m.snap.providerStatus = LoadProviderStatusCache("")
-		m.snap.orgCredits = CachedOrgCreditsSummary("")
-		m.localOrgCredits = m.snap.orgCredits
-		m.snap.loadedQuotas = true
+		m.localOrgCredits = CachedOrgCreditsSummary("")
+		m.localLoadedOrgCredits = true
+		if incLocalDump {
+			m.snap.quotas, m.snap.quotaAt = append([]AccountQuota(nil), localQ...), localQAt
+			m.snap.orgCredits = m.localOrgCredits
+			m.snap.loadedQuotas = true
+			m.snap.loadedOrgCredits = true
+		}
 		if a.Refresh {
-			if len(m.snap.quotas) == 0 {
-				m.snap.quotas, m.snap.quotaAt = tuiFetchLiveQuotas(cfg, tr, true, now)
-				m.localQuotas = append([]AccountQuota(nil), m.snap.quotas...)
+			if len(m.localQuotas) == 0 {
+				localQ, localQAt = tuiFetchLiveQuotas(cfg, tr, true, now)
+				m.localQuotas = append([]AccountQuota(nil), localQ...)
+				m.localQuotaAt = localQAt
+				if incLocalDump {
+					m.snap.quotas, m.snap.quotaAt = append([]AccountQuota(nil), localQ...), localQAt
+				}
 			}
 			if len(m.snap.providerStatus.Statuses) == 0 {
 				m.snap.providerStatus = CollectProviderStatus("", nil, true, now)
 			}
-			if m.snap.orgCredits == nil || len(m.snap.orgCredits.Accounts) == 0 {
+			if m.localOrgCredits == nil || len(m.localOrgCredits.Accounts) == 0 {
 				cr := CollectOrgCredits(OrgCreditOptions{
 					ConfigPath: orgCreditConfigPath(),
 					Refresh:    true,
 				}, now)
-				m.snap.orgCredits = &cr
-				m.localOrgCredits = m.snap.orgCredits
+				m.localOrgCredits = &cr
+				if incLocalDump {
+					m.snap.orgCredits = m.localOrgCredits
+				}
 			}
 		}
 		// Load initial usage before replaying keys so Enter drill-downs see rows.
@@ -6980,8 +7941,21 @@ func cmdTUI(a *Args) error {
 		localRL := tr.Rollup(LocalHostLabel(), now)
 		m.localRollup = &localRL
 		m.localLive = tr.LiveSessions(now, "")
+		m.localLoadedLive = true
 		m.localLinked = linked
+		m.localLoadedLinked = true
+		m.localLinkedSince = m.sinceLabel()
+		m.localLinkedAgent = m.filterAgent()
 		m.snap.usage, m.snap.linked, m.snap.bedsideDS, m.snap.bedsideRows, m.snap.bedsideErr = rep, linked, bds, brows, berr
+		m.snap.loadedLive = true
+		m.snap.loadedLinked = true
+		m.snap.loadedJobs = true
+		m.snap.loadedProvAnalytics = true
+		if m.showBedside {
+			m.snap.loadedBedside = true
+			m.snap.bedsideSince = m.sinceLabel()
+			m.snap.bedsideAgent = m.filterAgent()
+		}
 		m.snap.linkedSince = m.sinceLabel()
 		m.snap.linkedAgent = m.filterAgent()
 		m.snap.jobsSince = m.sinceLabel()
@@ -6992,27 +7966,47 @@ func cmdTUI(a *Args) error {
 		m.snap.allAnalytics, m.snap.provAnalytics = tuiBuildAllAndProviderAnalytics(tr, m.filterAgent(), m.snap.quotas, now)
 		m.snap.recentJobs = LoadRecentJobsForTUI(m.sinceSecs(), 50, m.bedsideDir, now)
 		m.localRecentJobs = m.snap.recentJobs
-		if m.fleetEnabled && m.hasRemoteFleet() && m.fleetCache != nil {
+		m.localLoadedJobs = true
+		m.localJobsSince = m.sinceLabel()
+		applyDumpFleet := func(reqSync bool) {
+			if !m.fleetEnabled || !m.hasRemoteFleet() || m.fleetCache == nil {
+				return
+			}
 			ctx, cancel := context.WithTimeout(context.Background(), DefaultFleetTimeout)
 			fs := m.fleetCache.Get(ctx, cfg, FleetOptions{
-				ExplicitHosts: m.hostsSpec,
-				SinceSec:      m.sinceSecs(),
-				By:            m.usageBy(),
-				AgentFilter:   m.filterAgent(),
-				LocalTracker:  tr,
-				Now:           now,
+				ExplicitHosts:     m.hostsSpec,
+				SinceSec:          m.sinceSecs(),
+				By:                m.usageBy(),
+				AgentFilter:       m.filterAgent(),
+				LocalTracker:      tr,
+				RequireWindowSync: reqSync,
+				Now:               now,
 			})
 			cancel()
 			m.snap.fleet = &fs
+			m.snap.loadedFleet = true
+			allOffline, fleetErr := summarizeFleetErrors(&fs)
+			m.snap.fleetErr = fleetErr
 			m.peerRollups = m.fleetCache.Rollups()
 			m.snap.usage, m.snap.allAnalytics = tuiApplyFleetSnapshot(m.snap.usage, m.snap.allAnalytics, fs, now)
 			incLocal := m.fleetIncludesLocal()
+			if allOffline {
+				m.snap.usageErr = fleetErr
+				m.snap.linkedErr = fleetErr
+				m.snap.jobsErr = fleetErr
+				if !incLocal {
+					m.snap.quotaErr = fleetErr
+					m.snap.orgCreditsErr = fleetErr
+				}
+			}
 			if len(fs.Linked.Sessions) > 0 || len(fs.Linked.PRs) > 0 || !incLocal {
 				m.snap.linked = fs.Linked
 			}
+			m.snap.linkedFleet = true
 			if len(fs.RecentJobs) > 0 || !incLocal {
 				m.snap.recentJobs = fs.RecentJobs
 			}
+			m.snap.jobsFleet = true
 			if len(fs.Quotas) > 0 {
 				var localQ []AccountQuota
 				if incLocal {
@@ -7022,13 +8016,17 @@ func cmdTUI(a *Args) error {
 			} else if !incLocal {
 				m.snap.quotas = nil
 			}
+			m.snap.loadedQuotas = true
 			if fs.OrgCredits != nil && len(fs.OrgCredits.Accounts) > 0 {
 				m.snap.orgCredits = tuiMergeFleetAndLocalOrgCredits(fs.OrgCredits, m.localOrgCredits, m.snap.host, incLocal)
 			} else if !incLocal {
 				m.snap.orgCredits = nil
 			}
+			m.snap.loadedOrgCredits = true
 		}
+		applyDumpFleet(true)
 		m.snap.loadedUsage = true
+		m.snap.usageFromCache = false
 		m.layout.lastWidth = w
 		m.layout.lastHeight = h
 		needRequery := false
@@ -7047,8 +8045,22 @@ func cmdTUI(a *Args) error {
 			m.snap.usageAgent = m.filterAgent()
 			m.snap.usageSince = m.sinceLabel()
 			m.snap.usageFleet = m.fleetEnabled
+			m.snap.linkedSince = m.sinceLabel()
+			m.snap.linkedAgent = m.filterAgent()
+			m.snap.jobsSince = m.sinceLabel()
+			if m.showBedside {
+				m.snap.loadedBedside = true
+				m.snap.bedsideSince = m.sinceLabel()
+				m.snap.bedsideAgent = m.filterAgent()
+			}
 			m.snap.allAnalytics = tr.BuildProviderAnalytics(m.filterAgent(), 0, 0, now)
 			m.snap.recentJobs = LoadRecentJobsForTUI(m.sinceSecs(), 50, m.bedsideDir, now)
+			if m.fleetEnabled {
+				applyDumpFleet(true)
+			} else {
+				m.snap.linkedFleet = false
+				m.snap.jobsFleet = false
+			}
 		}
 		if m.sessionViewOpen && m.sessionViewNeedsFetch {
 			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
@@ -7153,14 +8165,32 @@ func cmdTUI(a *Args) error {
 
 	// Load fast local caches synchronously (<5ms, 0ms network) so Overview and
 	// 2:Usage render immediately on frame 0 when cached rollups exist, while
-	// still showing honest loading placeholders if no cache exists yet.
-	m.snap.quotas, m.snap.quotaAt = tuiFetchCachedQuotas(cfg, now)
-	m.localQuotas = append([]AccountQuota(nil), m.snap.quotas...)
+	// still showing honest loading placeholders for every unloaded source
+	// (and never leaking local quotas/credits into remote-only fleet views).
+	incLocalStart := !m.fleetEnabled || m.fleetIncludesLocal()
+	cachedQ, cachedQAt := tuiFetchCachedQuotas(cfg, now)
+	m.localQuotas = append([]AccountQuota(nil), cachedQ...)
+	m.localQuotaAt = cachedQAt
+	if len(cachedQ) > 0 {
+		m.localLoadedQuotas = true
+	}
 	m.snap.providerStatus = LoadProviderStatusCache("")
-	m.snap.orgCredits = CachedOrgCreditsSummary("")
-	m.localOrgCredits = m.snap.orgCredits
-	if len(m.snap.quotas) > 0 {
-		m.snap.loadedQuotas = true
+	cachedOC := CachedOrgCreditsSummary("")
+	m.localOrgCredits = cachedOC
+	if cachedOC != nil && len(cachedOC.Accounts) > 0 {
+		m.localLoadedOrgCredits = true
+	}
+	if incLocalStart {
+		m.snap.quotas, m.snap.quotaAt = append([]AccountQuota(nil), cachedQ...), cachedQAt
+		if len(m.snap.quotas) > 0 {
+			m.snap.loadedQuotas = true
+			m.snap.quotasFromCache = true
+		}
+		m.snap.orgCredits = cachedOC
+		if cachedOC != nil && len(cachedOC.Accounts) > 0 {
+			m.snap.loadedOrgCredits = true
+			m.snap.orgCreditsFromCache = true
+		}
 	}
 	hasCachedUsage := m.loadInitialRollupCaches(now)
 
@@ -7186,15 +8216,26 @@ func cmdTUI(a *Args) error {
 			m.usagePending = true
 		}
 		since, sinceLbl, by, fa, wantBed, useFleet, hostsSpec, hostFilter := m.sinceSecs(), m.sinceLabel(), m.usageBy(), m.filterAgent(), m.showBedside, m.fleetEnabled, m.hostsSpec, m.hostFilter
+		m.refreshingFleet = useFleet
 		wantWindowSync := m.tab == tuiTabSessions || m.tab == tuiTabLeases || by == "pr"
 		curQuotas := append([]AccountQuota(nil), m.snap.quotas...)
 		needScan := forceScan || lastScanAt == 0 || (time.Now().Unix()-lastScanAt) >= 15
+		sendCtxCancelOrTimeout := func(err error, ts int64) {
+			if errors.Is(err, context.DeadlineExceeded) {
+				tuiSendOrCancel(tuiCtx, usageCh, tuiUsageMsg{
+					seq: seq, timedOut: true, errMsg: "refresh timed out after 8s",
+					by: by, agent: fa, hostFilter: hostFilter, sinceLbl: sinceLbl, fleet: useFleet, wantBedside: wantBed, now: ts,
+				})
+				return
+			}
+			tuiSendOrCancel(tuiCtx, usageCh, tuiUsageMsg{seq: seq, canceled: true})
+		}
 		go func() {
 			defer cancel()
 			t := time.Now().Unix()
 			rep, linked, bds, brows, berr := tuiFetchUsageData(tr, since, by, fa, m.jobsDir, m.bedsideDir, m.prCoordDirs, wantBed, needScan, t)
 			if ctx.Err() != nil {
-				tuiSendOrCancel(tuiCtx, usageCh, tuiUsageMsg{seq: seq, canceled: true})
+				sendCtxCancelOrTimeout(ctx.Err(), time.Now().Unix())
 				return
 			}
 			localRL := tr.Rollup(LocalHostLabel(), t)
@@ -7213,7 +8254,7 @@ func cmdTUI(a *Args) error {
 					RequireWindowSync: wantWindowSync,
 				})
 				if ctx.Err() != nil {
-					tuiSendOrCancel(tuiCtx, usageCh, tuiUsageMsg{seq: seq, canceled: true})
+					sendCtxCancelOrTimeout(ctx.Err(), time.Now().Unix())
 					return
 				}
 				fSnap = &fs
@@ -7242,7 +8283,7 @@ func cmdTUI(a *Args) error {
 				}
 			}
 			tuiSendOrCancel(tuiCtx, usageCh, tuiUsageMsg{
-				seq: seq, rep: rep, by: by, agent: fa, hostFilter: hostFilter, sinceLbl: sinceLbl, fleet: useFleet,
+				seq: seq, rep: rep, by: by, agent: fa, hostFilter: hostFilter, sinceLbl: sinceLbl, fleet: useFleet, wantBedside: wantBed,
 				linked: linked, bds: bds, brows: brows, berr: berr,
 				allAnal: allAnal, provAnal: provAnal, fleetSnap: fSnap, recentJobs: recJobs,
 				localRollup: &localRL, localLive: localLive, peerRollups: peerRLs,
@@ -7404,10 +8445,10 @@ func cmdTUI(a *Args) error {
 				} else if needBg && !m.refreshingUsage {
 					startUsageRefresh(false, false)
 				}
-			} else if ((m.tab == tuiTabSessions && (m.snap.linkedSince != m.sinceLabel() || m.snap.linkedAgent != m.filterAgent())) ||
-				(m.tab == tuiTabLeases && m.snap.jobsSince != m.sinceLabel())) &&
+			} else if ((m.tab == tuiTabSessions && !m.linkedScopeMatches()) ||
+				(m.tab == tuiTabLeases && !m.jobsScopeMatches())) &&
 				m.snap.loadedUsage && !m.refreshingUsage {
-				// Window or agent filter changed via instant rollup while on another
+				// Window, agent, or fleet scope changed via instant rollup while on another
 				// tab; refresh linked sessions/jobs immediately upon entering 4:Sessions or 5:Jobs.
 				startUsageRefresh(false, false)
 			}
@@ -7435,7 +8476,7 @@ func cmdTUI(a *Args) error {
 					} else {
 						m.snap.quotas, m.snap.quotaAt = cachedQ, cachedAt
 					}
-				} else {
+				} else if !m.fleetEnabled || m.fleetIncludesLocal() {
 					m.snap.quotas, m.snap.quotaAt = cachedQ, cachedAt
 				}
 				m.localQuotas = append([]AccountQuota(nil), cachedQ...)
@@ -7451,7 +8492,7 @@ func cmdTUI(a *Args) error {
 					} else {
 						m.snap.orgCredits = cachedCredits
 					}
-				} else {
+				} else if !m.fleetEnabled || m.fleetIncludesLocal() {
 					m.snap.orgCredits = cachedCredits
 				}
 				m.snap.now = nowRef
@@ -7514,23 +8555,7 @@ func cmdTUI(a *Args) error {
 			m.bumpSnapGen()
 			draw()
 		case msg := <-orgCreditsCh:
-			m.refreshingOrgCredits = false
-			if msg.credits != nil {
-				m.localOrgCredits = msg.credits
-				if m.fleetEnabled && m.snap.fleet != nil {
-					incLocal := m.fleetIncludesLocal()
-					if m.snap.fleet.OrgCredits != nil && len(m.snap.fleet.OrgCredits.Accounts) > 0 {
-						m.snap.orgCredits = tuiMergeFleetAndLocalOrgCredits(m.snap.fleet.OrgCredits, msg.credits, m.snap.host, incLocal)
-					} else if !incLocal {
-						m.snap.orgCredits = nil
-					} else {
-						m.snap.orgCredits = msg.credits
-					}
-				} else {
-					m.snap.orgCredits = msg.credits
-				}
-			}
-			m.bumpSnapGen()
+			m.applyOrgCreditsMsg(msg.credits, "")
 			draw()
 		case msg := <-statusCh:
 			if m.applyStatusMsg(msg) {

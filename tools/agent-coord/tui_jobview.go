@@ -672,12 +672,14 @@ func FetchJobTimeSeries(ctx context.Context, job TuiJobSummary, targetCols int, 
 
 // TuiJobViewState holds interactive UI state for RenderFullScreenJobViewWithState.
 type TuiJobViewState struct {
-	Cursor      int  // selected index in BuildJobAssocRows
-	Scroll      int  // vertical scroll offset in Associated Sessions panel
-	ScrubCol    int  // -1 = inactive; 0..plotWidth-1 = active synchronized timeline crosshair
-	ScrubPinned bool // true when pinned via [/] or left-click
-	Privacy     int  // 0 = off, 1 = names/ids/hosts/repos, 2 = also costs/jobIDs
-	redactor    *tuiPrivacyRedactor
+	Cursor        int  // selected index in BuildJobAssocRows
+	Scroll        int  // vertical scroll offset in Associated Sessions panel
+	ScrubCol      int  // -1 = inactive; 0..plotWidth-1 = active synchronized timeline crosshair
+	ScrubPinned   bool // true when pinned via [/] or left-click
+	Privacy       int  // 0 = off, 1 = names/ids/hosts/repos, 2 = also costs/jobIDs
+	LinkedLoading bool // true while linked sessions are still loading
+	LinkedErr     string
+	redactor      *tuiPrivacyRedactor
 }
 
 // DefaultJobViewState returns a fresh interactive state for opening a job view.
@@ -915,6 +917,9 @@ func RenderFullScreenJobViewWithState(job TuiJobSummary, series *TuiJobSeries, l
 		job = r.redactJob(job)
 		series = redactJobSeries(series, r)
 		assocRows = redactJobAssocRows(assocRows, r)
+		if st.LinkedErr != "" {
+			st.LinkedErr = r.scrubText(st.LinkedErr)
+		}
 	}
 
 	if layout != nil {
@@ -960,6 +965,9 @@ func RenderFullScreenJobViewWithState(job TuiJobSummary, series *TuiJobSeries, l
 				maxAssoc = max(0, remAfterHeader-5)
 			}
 			want := len(assocRows) + 2 // borders + rows
+			if st.LinkedLoading || st.LinkedErr != "" {
+				want++ // refreshing or stale-error banner row
+			}
 			if width >= 76 && want >= 4 {
 				want++ // column header row
 			}
@@ -1014,7 +1022,14 @@ func RenderFullScreenJobViewWithState(job TuiJobSummary, series *TuiJobSeries, l
 	if assocH > 0 {
 		assocBaseRow := len(lines)
 		if assocH == 1 && len(assocRows) == 0 {
-			lines = append(lines, tuiSectionRule("associated sessions", "none matched in window", width, pal.color))
+			switch {
+			case st.LinkedLoading:
+				lines = append(lines, tuiSectionRule("associated sessions", "loading linked sessions...", width, pal.color))
+			case st.LinkedErr != "":
+				lines = append(lines, tuiSectionRule("associated sessions", "error: "+truncateRunes(st.LinkedErr, max(12, width-32)), width, pal.color))
+			default:
+				lines = append(lines, tuiSectionRule("associated sessions", "none matched in window", width, pal.color))
+			}
 		} else {
 			aLines, startIdx, visCount, rowMap, firstRel := jobViewRenderAssocPanel(assocRows, width, assocH, &st, pal)
 			lines = append(lines, aLines...)
@@ -1413,14 +1428,30 @@ func jobViewRenderAssocPanel(rows []TuiJobAssocRow, width, boxH int, st *TuiJobV
 
 	var body []string
 	firstItemRel = 1
-	if !compact && n > 0 && bodyCap >= 3 {
+	if n > 0 && bodyCap >= 2 {
+		if st.LinkedLoading {
+			body = append(body, " "+pal.yellow+"Refreshing associated sessions..."+pal.reset)
+			firstItemRel++
+		} else if st.LinkedErr != "" {
+			body = append(body, " "+pal.red+"Stale · error: "+truncateRunes(st.LinkedErr, max(12, innerW-17))+pal.reset)
+			firstItemRel++
+		}
+	}
+	if !compact && n > 0 && bodyCap-len(body) >= 2 {
 		body = append(body, jobViewAssocHeader(innerW, pal))
-		firstItemRel = 2
+		firstItemRel++
 	}
 	itemCap := max(1, bodyCap-len(body))
 
 	if n == 0 {
-		body = append(body, " "+pal.dim+"No associated sessions matched in window."+pal.reset)
+		switch {
+		case st.LinkedLoading:
+			body = append(body, " "+pal.yellow+"Loading associated sessions..."+pal.reset)
+		case st.LinkedErr != "":
+			body = append(body, " "+pal.red+"Error: "+truncateRunes(st.LinkedErr, max(12, innerW-9))+pal.reset)
+		default:
+			body = append(body, " "+pal.dim+"No associated sessions matched in window."+pal.reset)
+		}
 	} else {
 		if st.Scroll < 0 {
 			st.Scroll = 0
@@ -1457,14 +1488,27 @@ func jobViewRenderAssocPanel(rows []TuiJobAssocRow, width, boxH int, st *TuiJobV
 	}
 	var rightNote string
 	if n == 0 {
-		rightNote = "0 matched"
+		switch {
+		case st.LinkedLoading:
+			rightNote = "loading..."
+		case st.LinkedErr != "":
+			rightNote = "error"
+		default:
+			rightNote = "0 matched"
+		}
 	} else {
 		endShown := min(n, startIdx+max(1, visCount))
 		rangeStr := fmt.Sprintf("%d-%d/%d", startIdx+1, endShown, n)
+		statusPrefix := ""
+		if st.LinkedLoading {
+			statusPrefix = "cached · loading… · "
+		} else if st.LinkedErr != "" {
+			statusPrefix = "stale · err · "
+		}
 		if width >= 100 {
-			rightNote = rangeStr + " · j/k:select · Enter→Session"
+			rightNote = statusPrefix + rangeStr + " · j/k:select · Enter→Session"
 		} else {
-			rightNote = rangeStr
+			rightNote = statusPrefix + rangeStr
 		}
 	}
 
@@ -1901,12 +1945,18 @@ func jobViewRenderFallbackPanel(job TuiJobSummary, errMsg string, width, midH in
 		rows = append(rows, " "+pal.dim+strings.Join(misc, " · ")+pal.reset)
 	}
 
-	// Dim explanation note at bottom of fallback panel.
+	// Honest explanation note at bottom of fallback panel: distinguish
+	// remote-host local-only info, real bedside errors (red), and true empty.
 	noteReason := strings.TrimSpace(errMsg)
-	if noteReason == "" {
-		noteReason = "no time-series buckets in window"
+	var note string
+	switch {
+	case noteReason != "" && strings.Contains(strings.ToLower(noteReason), "remote host"):
+		note = " " + pal.dim + noteReason + pal.reset
+	case noteReason != "":
+		note = " " + pal.red + "bedside error: " + noteReason + pal.reset
+	default:
+		note = " " + pal.dim + "no bedside time-series buckets in window" + pal.reset
 	}
-	note := " " + pal.dim + fmt.Sprintf("time-series graphs need local bedside daemon (%s)", noteReason) + pal.reset
 
 	if len(rows) >= midH {
 		rows = rows[:max(0, midH-1)]

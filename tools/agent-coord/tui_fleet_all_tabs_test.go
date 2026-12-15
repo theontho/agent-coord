@@ -191,9 +191,16 @@ func buildFleetAllTabsTestModel(now int64, fleetEnabled bool) *tuiModel {
 	}
 
 	m.localLinked = LinkedUsageReport{SinceSec: 7 * 86400, Sessions: localSessions}
+	m.localLoadedLinked = true
+	m.localLinkedSince = "7d"
 	m.localRecentJobs = localRecentJobs
+	m.localLoadedJobs = true
+	m.localJobsSince = "7d"
 	m.localQuotas = localQuotas
+	m.localLoadedQuotas = true
 	m.localOrgCredits = localCredits
+	m.localLoadedOrgCredits = true
+	m.localLoadedLive = true
 
 	m.snap.status = map[string]any{
 		"capacity":  map[string]any{"cores": 12.0, "mem": float64(64 * GiB)},
@@ -213,6 +220,7 @@ func buildFleetAllTabsTestModel(now int64, fleetEnabled bool) *tuiModel {
 
 	if fleetEnabled {
 		m.snap.fleet = fleetSnap
+		m.snap.loadedFleet = true
 		m.snap.usage = UsageReport{
 			By: "agent",
 			Rows: []UsageRow{
@@ -224,11 +232,14 @@ func buildFleetAllTabsTestModel(now int64, fleetEnabled bool) *tuiModel {
 			Live:   []LiveAgentSession{fleetLive[0].LiveAgentSession, fleetLive[1].LiveAgentSession},
 		}
 		m.snap.linked = fleetSnap.Linked
+		m.snap.linkedFleet = true
 		m.snap.recentJobs = fleetRecentJobs
+		m.snap.jobsFleet = true
 		m.snap.quotas = fleetQuotas
 		m.snap.orgCredits = fleetCredits
 	} else {
 		m.snap.fleet = fleetSnap
+		m.snap.loadedFleet = true
 		m.snap.usage = UsageReport{
 			By: "agent",
 			Rows: []UsageRow{
@@ -238,7 +249,9 @@ func buildFleetAllTabsTestModel(now int64, fleetEnabled bool) *tuiModel {
 			Live:   []LiveAgentSession{fleetLive[0].LiveAgentSession},
 		}
 		m.snap.linked = m.localLinked
+		m.snap.linkedFleet = false
 		m.snap.recentJobs = localRecentJobs
+		m.snap.jobsFleet = false
 		m.snap.quotas = localQuotas
 		m.snap.orgCredits = localCredits
 	}

@@ -249,6 +249,14 @@ type tuiSnapshot struct {
 	noConfig            bool
 	formatBanner        string
 	loadErr             string
+	stateErr            string
+	triageErr           string
+	questionsErr        string
+	trainErr            string
+	journalErr          string
+	lifecycleErr        string
+	graphErr            string
+	locksErr            string
 	loadedLocal         bool
 	state               *state.State
 	questions           []state.Question
@@ -410,44 +418,63 @@ func tuiLoadLocalSnapshot(proj *Project, noConfig bool, now time.Time) tuiSnapsh
 	}
 
 	var errs []string
-	recordErr := func(label string, err error) {
+	recordErr := func(label string, err error) string {
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			errs = append(errs, label+": "+err.Error())
+			msg := label + ": " + err.Error()
+			errs = append(errs, msg)
+			return msg
 		}
+		return ""
 	}
 
 	if st, err := state.Load(filepath.Join(proj.Data, "state.json")); err == nil && st != nil {
 		snap.state = st
 	} else {
-		recordErr("state.json", err)
+		snap.stateErr = recordErr("state.json", err)
 	}
 
+	var qErrs []string
 	if qs, err := state.LoadQuestions(filepath.Join(proj.Data, "questions.json")); err == nil {
 		snap.questions = qs
-	} else {
-		recordErr("questions.json", err)
+	} else if m := recordErr("questions.json", err); m != "" {
+		qErrs = append(qErrs, m)
 	}
 	if aqs, err := state.LoadQuestions(filepath.Join(proj.Data, "agent_questions.json")); err == nil {
 		snap.agentQuestions = aqs
-	} else {
-		recordErr("agent_questions.json", err)
+	} else if m := recordErr("agent_questions.json", err); m != "" {
+		qErrs = append(qErrs, m)
+	}
+	if len(qErrs) > 0 {
+		snap.questionsErr = strings.Join(qErrs, "; ")
 	}
 	if tr, err := state.LoadTrain(filepath.Join(proj.Data, "train.json")); err == nil {
 		snap.train = tr
 	} else {
-		recordErr("train.json", err)
+		snap.trainErr = recordErr("train.json", err)
 	}
 
-	// triage.jsonl (tolerates partial last line just like loadTriageRows).
+	// triage.jsonl (tolerates partial last line just like loadTriageRows,
+	// but surfaces read errors or completely corrupt files).
 	if raw, err := os.ReadFile(filepath.Join(proj.Data, "triage.jsonl")); err == nil {
+		var firstParseErr error
+		nonEmptyLines := 0
 		for _, line := range splitLines(string(raw)) {
+			if strings.TrimSpace(line) == "" {
+				continue
+			}
+			nonEmptyLines++
 			row := &TriageRow{}
-			if json.Unmarshal([]byte(line), row) == nil && row.N > 0 {
+			if uerr := json.Unmarshal([]byte(line), row); uerr == nil && row.N > 0 {
 				snap.triage[row.N] = row
+			} else if uerr != nil && firstParseErr == nil {
+				firstParseErr = uerr
 			}
 		}
+		if len(snap.triage) == 0 && nonEmptyLines > 0 && firstParseErr != nil {
+			snap.triageErr = recordErr("triage.jsonl", firstParseErr)
+		}
 	} else {
-		recordErr("triage.jsonl", err)
+		snap.triageErr = recordErr("triage.jsonl", err)
 	}
 
 	// events_journal.json (strictly read-only).
@@ -455,15 +482,19 @@ func tuiLoadLocalSnapshot(proj *Project, noConfig bool, now time.Time) tuiSnapsh
 	if err := state.ReadJSON(filepath.Join(proj.Data, eventsJournal), j); err == nil {
 		snap.journal = j
 	} else {
-		recordErr(eventsJournal, err)
+		snap.journalErr = recordErr(eventsJournal, err)
 	}
 
-	// lifecycle.json (best-effort).
+	// lifecycle.json (read-only; surface non-ErrNotExist read or parse errors).
 	if raw, err := os.ReadFile(filepath.Join(proj.Data, "lifecycle.json")); err == nil {
 		var lc lcSnapshot
-		if json.Unmarshal(raw, &lc) == nil {
+		if uerr := json.Unmarshal(raw, &lc); uerr == nil {
 			snap.lifecycle = lc
+		} else {
+			snap.lifecycleErr = recordErr("lifecycle.json", uerr)
 		}
+	} else {
+		snap.lifecycleErr = recordErr("lifecycle.json", err)
 	}
 
 	// azure-budget.json (read-only).
@@ -475,20 +506,36 @@ func tuiLoadLocalSnapshot(proj *Project, noConfig bool, now time.Time) tuiSnapsh
 	snap.holdActive = Exists(filepath.Join(proj.Data, "locks", "hold"))
 	snap.yieldActive = Exists(filepath.Join(proj.Data, "locks", "yield"))
 	if raw, err := os.ReadFile(filepath.Join(proj.Data, "locks", "lane.holders")); err == nil {
+		nonEmpty := 0
+		var firstParseErr error
 		for _, line := range splitLines(string(raw)) {
 			if fields := strings.Fields(line); len(fields) > 0 {
-				if n, err := strconv.Atoi(fields[0]); err == nil && n > 0 {
+				nonEmpty++
+				if n, aerr := strconv.Atoi(fields[0]); aerr == nil && n > 0 {
 					snap.laneHolders = append(snap.laneHolders, n)
+				} else if firstParseErr == nil {
+					if aerr != nil {
+						firstParseErr = aerr
+					} else {
+						firstParseErr = fmt.Errorf("invalid lane holder %q", fields[0])
+					}
 				}
 			}
 		}
+		if len(snap.laneHolders) == 0 && nonEmpty > 0 && firstParseErr != nil {
+			snap.locksErr = recordErr("locks/lane.holders", firstParseErr)
+		}
+	} else {
+		snap.locksErr = recordErr("locks/lane.holders", err)
 	}
 
 	// Decode graph from state.Graph.
 	if len(snap.state.Graph) > 0 {
 		var g Graph
-		if json.Unmarshal(snap.state.Graph, &g) == nil {
+		if uerr := json.Unmarshal(snap.state.Graph, &g); uerr == nil {
 			snap.graph = &g
+		} else {
+			snap.graphErr = recordErr("state.graph", uerr)
 		}
 	}
 
@@ -524,6 +571,15 @@ func tuiSanitizeSnapshot(snap *tuiSnapshot) {
 	}
 	snap.formatBanner = tuiSanitizeText(snap.formatBanner)
 	snap.loadErr = tuiSanitizeText(snap.loadErr)
+	snap.stateErr = tuiSanitizeText(snap.stateErr)
+	snap.triageErr = tuiSanitizeText(snap.triageErr)
+	snap.questionsErr = tuiSanitizeText(snap.questionsErr)
+	snap.trainErr = tuiSanitizeText(snap.trainErr)
+	snap.journalErr = tuiSanitizeText(snap.journalErr)
+	snap.lifecycleErr = tuiSanitizeText(snap.lifecycleErr)
+	snap.graphErr = tuiSanitizeText(snap.graphErr)
+	snap.locksErr = tuiSanitizeText(snap.locksErr)
+	snap.issuesErr = tuiSanitizeText(snap.issuesErr)
 	snap.projectName = tuiSanitizeText(snap.projectName)
 	snap.repo = tuiSanitizeText(snap.repo)
 	snap.baseBranch = tuiSanitizeText(snap.baseBranch)
@@ -1447,6 +1503,7 @@ type tuiModel struct {
 	prViewOpen     bool
 	prViewNum      int
 	prViewLogs     []tuiLogFile
+	prViewLogErr   string
 	prViewLogIdx   int
 	prViewLogPath  string
 	prViewTail     *tuiLogTail
@@ -1686,7 +1743,8 @@ func (m *tuiModel) reloadPRViewLogs(pr tuiPRRow) {
 	if pr.Train != nil && pr.Train.Note != "" {
 		notes = append(notes, pr.Train.Note)
 	}
-	m.prViewLogs = tuiDiscoverPRLogs(m.snap.dataDir, pr.Number, notes...)
+	m.prViewLogs, m.prViewLogErr = tuiDiscoverPRLogsWithErr(m.snap.dataDir, pr.Number, notes...)
+	m.prViewLogErr = tuiSanitizeText(m.prViewLogErr)
 	if len(m.prViewLogs) == 0 {
 		m.prViewLogIdx = 0
 		m.prViewLogPath = ""
@@ -1770,6 +1828,9 @@ func (m *tuiModel) clampScroll(tab tuiTab, n, vis int) {
 }
 
 func (m *tuiModel) tabItemCount(tab tuiTab) int {
+	if !m.snap.loadedLocal {
+		return 0
+	}
 	switch tab {
 	case tuiTabPRs:
 		return len(m.filteredPRs())
@@ -1931,6 +1992,9 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) tuiKeyAction {
 			m.cursor[m.tab] = n - 1
 		}
 	case keyEnter:
+		if m.tabItemCount(m.tab) <= 0 {
+			break
+		}
 		if m.tab == tuiTabPRs {
 			prs := m.filteredPRs()
 			if len(prs) > 0 {
@@ -1970,7 +2034,7 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) tuiKeyAction {
 				m.cursor[m.tab] = n - 1
 			}
 		case ' ', 'd':
-			if m.tab != tuiTabOverview {
+			if m.tab != tuiTabOverview && m.tabItemCount(m.tab) > 0 {
 				m.detailOpen[m.tab] = !m.detailOpen[m.tab]
 			}
 		case 'f':
@@ -2978,7 +3042,11 @@ func (m *tuiModel) renderFrame(width, height int, useColor bool) string {
 			}
 			logsView = lv
 		}
-		vLines := RenderFullScreenPRView(pr, m.snap.dataDir, logsView, m.prViewLogIdx, tailCopy, m.prViewFollow, &m.prViewScroll, width, max(8, viewH), pal)
+		logDirErr := m.prViewLogErr
+		if redactor != nil && logDirErr != "" {
+			logDirErr = redactor.scrubText(logDirErr)
+		}
+		vLines := RenderFullScreenPRViewWithLogErr(pr, m.snap.dataDir, logsView, m.prViewLogIdx, tailCopy, logDirErr, m.prViewFollow, &m.prViewScroll, width, max(8, viewH), pal)
 		lines = append(lines, vLines...)
 		lines = append(lines, m.renderFooter(width, "", pal))
 		return m.finalizeLines(lines, width, height)
@@ -3082,9 +3150,43 @@ func tuiSliceScrollable(all []string, scroll *int, bodyH int) ([]string, string)
 
 // ---------------------------------------------------------------- Tab 1: Overview
 
+func tuiJoinNonEmpty(sep string, parts ...string) string {
+	var out []string
+	for _, p := range parts {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return strings.Join(out, sep)
+}
+
 func (m *tuiModel) renderOverview(width, bodyH int, pal tuiPalette) ([]string, string) {
 	var all []string
 	compact := width < 68
+
+	if !m.snap.loadedLocal {
+		projTitle := cmp.Or(m.snap.projectName, "loading...")
+		all = append(all, tuiBox("Project Status", projTitle, []string{" " + pal.yellow + "Loading local coordinator state..." + pal.reset}, width, pal)...)
+		buildLoadingLeft := func(colW int) []string {
+			leftOut := tuiBox("PR Pipeline", "loading...", []string{" " + pal.yellow + "Loading tracked PRs..." + pal.reset}, colW, pal)
+			leftOut = append(leftOut, tuiBox("Pending Asks", "loading...", []string{" " + pal.yellow + "Loading pending asks..." + pal.reset}, colW, pal)...)
+			return leftOut
+		}
+		buildLoadingRight := func(colW int) []string {
+			rightOut := tuiBox("Fleet Hosts", "loading...", []string{" " + pal.yellow + "Loading hosts..." + pal.reset}, colW, pal)
+			rightOut = append(rightOut, tuiBox("Recent Activity", "loading...", []string{" " + pal.yellow + "Loading activity..." + pal.reset}, colW, pal)...)
+			return rightOut
+		}
+		if width >= 100 {
+			leftW := (width - 1) / 2
+			rightW := width - 1 - leftW
+			all = append(all, tuiSideBySide(buildLoadingLeft(leftW), buildLoadingRight(rightW), leftW, rightW)...)
+		} else {
+			all = append(all, buildLoadingLeft(width)...)
+			all = append(all, buildLoadingRight(width)...)
+		}
+		return tuiSliceScrollable(all, &m.scroll[tuiTabOverview], bodyH)
+	}
 
 	// ---- Project Status Strip ----
 	var strip []string
@@ -3105,7 +3207,13 @@ func (m *tuiModel) renderOverview(width, bodyH int, pal tuiPalette) ([]string, s
 	if m.snap.baseBranch != "" && !compact {
 		repoLabel += " [" + m.snap.baseBranch + "]"
 	}
-	updAge := tuiAgeFromString(m.snap.state.Updated, m.snap.now)
+	stateUpdated := ""
+	stateHeadline := ""
+	if m.snap.state != nil {
+		stateUpdated = m.snap.state.Updated
+		stateHeadline = m.snap.state.Headline
+	}
+	updAge := tuiAgeFromString(stateUpdated, m.snap.now)
 	hbStr := pal.dim + "hb:never" + pal.reset
 	if m.snap.supHeartbeatAgeMin >= 0 {
 		hbClr := pal.green
@@ -3121,7 +3229,7 @@ func (m *tuiModel) renderOverview(width, bodyH int, pal tuiPalette) ([]string, s
 		strip = append(strip, fmt.Sprintf(" %s%s%s  %sMode:%s %s  %sUpdated:%s %s  %s",
 			pal.bold, repoLabel, pal.reset, pal.dim, pal.reset, modeStr, pal.dim, pal.reset, updAge, hbStr))
 	}
-	if hl := strings.TrimSpace(m.snap.state.Headline); hl != "" {
+	if hl := strings.TrimSpace(stateHeadline); hl != "" {
 		strip = append(strip, " "+pal.dim+"Headline:"+pal.reset+" "+truncateRunes(hl, max(12, width-15)))
 	}
 	if m.snap.azure.Status != "" && m.snap.azure.Status != "disabled" {
@@ -3161,11 +3269,21 @@ func (m *tuiModel) renderOverview(width, bodyH int, pal tuiPalette) ([]string, s
 			{"unknown", "Other", pal.dim},
 			{"done", "Merged/Cls", pal.magenta},
 		}
+		prDataErr := tuiJoinNonEmpty("; ", m.snap.stateErr, m.snap.triageErr)
 		totForBar := max(1, len(m.snap.prs))
 		barW := min(18, max(6, innerW-24))
+		pipeRight := fmt.Sprintf("%d open / %d total", openCount, len(m.snap.prs))
 		if len(m.snap.prs) == 0 {
-			pipeLines = append(pipeLines, " "+pal.dim+"No tracked PRs in state.json or triage.jsonl."+pal.reset)
+			if prDataErr != "" {
+				pipeRight = "error"
+				pipeLines = append(pipeLines, " "+pal.red+"Error: "+truncateRunes(prDataErr, max(12, innerW-9))+pal.reset)
+			} else {
+				pipeLines = append(pipeLines, " "+pal.dim+"No tracked PRs in state.json or triage.jsonl."+pal.reset)
+			}
 		} else {
+			if prDataErr != "" {
+				pipeLines = append(pipeLines, " "+pal.red+"Partial error: "+truncateRunes(prDataErr, max(12, innerW-17))+pal.reset)
+			}
 			for _, b := range buckets {
 				c := counts[b.key]
 				if c == 0 && (b.key == "unknown" || b.key == "waiting-capacity") {
@@ -3221,7 +3339,7 @@ func (m *tuiModel) renderOverview(width, bodyH int, pal tuiPalette) ([]string, s
 			pipeLines = append(pipeLines, " "+tuiSectionRule("Urgent PRs", fmt.Sprintf("%d flagged", len(urgent)), max(12, innerW-1), pal.color))
 			pipeLines = append(pipeLines, urgent...)
 		}
-		leftOut := tuiBox("PR Pipeline", fmt.Sprintf("%d open / %d total", openCount, len(m.snap.prs)), pipeLines, colW, pal)
+		leftOut := tuiBox("PR Pipeline", pipeRight, pipeLines, colW, pal)
 
 		// Pending Owner Asks & Agent Questions.
 		var askLines []string
@@ -3260,10 +3378,17 @@ func (m *tuiModel) renderOverview(width, bodyH int, pal tuiPalette) ([]string, s
 				pal.cyan, truncateRunes(cmp.Or(q.Agent, "agent"), 10), pal.reset,
 				pal.dim, age, pal.reset, truncateRunes(q.Question, max(12, innerW-20))))
 		}
-		if len(askLines) == 0 {
-			askLines = append(askLines, " "+pal.green+"✓"+pal.reset+" "+pal.dim+"No unanswered owner or agent questions."+pal.reset)
-		}
 		askRight := fmt.Sprintf("%d owner · %d agent", m.snap.openOwnerAsks, m.snap.openAgentAsks)
+		if len(askLines) == 0 {
+			if m.snap.questionsErr != "" {
+				askRight = "error"
+				askLines = append(askLines, " "+pal.red+"Error: "+truncateRunes(m.snap.questionsErr, max(12, innerW-9))+pal.reset)
+			} else {
+				askLines = append(askLines, " "+pal.green+"✓"+pal.reset+" "+pal.dim+"No unanswered owner or agent questions."+pal.reset)
+			}
+		} else if m.snap.questionsErr != "" {
+			askLines = append([]string{" " + pal.red + "Partial error: " + truncateRunes(m.snap.questionsErr, max(12, innerW-17)) + pal.reset}, askLines...)
+		}
 		leftOut = append(leftOut, tuiBox("Pending Asks", askRight, askLines, colW, pal)...)
 		return leftOut
 	}
@@ -3308,41 +3433,55 @@ func (m *tuiModel) renderOverview(width, bodyH int, pal tuiPalette) ([]string, s
 					truncateRunes(info, max(8, innerW-nameW-5)), pal.reset))
 			}
 		}
+		hostRight := fmt.Sprintf("%d● %d○ %d✕", busyCnt, idleCnt, offCnt)
 		if len(hostLines) == 0 {
-			hostLines = append(hostLines, " "+pal.dim+"No hosts configured or probed yet."+pal.reset)
+			if m.snap.stateErr != "" {
+				hostRight = "error"
+				hostLines = append(hostLines, " "+pal.red+"Error: "+truncateRunes(m.snap.stateErr, max(12, innerW-9))+pal.reset)
+			} else {
+				hostLines = append(hostLines, " "+pal.dim+"No hosts configured or probed yet."+pal.reset)
+			}
+		} else if m.snap.stateErr != "" {
+			hostLines = append([]string{" " + pal.red + "State error: " + truncateRunes(m.snap.stateErr, max(12, innerW-15)) + pal.reset}, hostLines...)
 		}
 
 		// Active workers, certs, runs.
 		var actLines []string
-		for _, a := range m.snap.state.Agents {
-			if a.Status == "working" || a.Status == "waiting" {
-				actLines = append(actLines, fmt.Sprintf(" %sagent%s %-10s %s %s",
-					pal.cyan, pal.reset, truncateRunes(a.Name, 10), a.Status,
-					truncateRunes(cmp.Or(a.PR+" "+a.Task, a.Machine), max(8, innerW-26))))
+		if m.snap.state != nil {
+			for _, a := range m.snap.state.Agents {
+				if a.Status == "working" || a.Status == "waiting" {
+					actLines = append(actLines, fmt.Sprintf(" %sagent%s %-10s %s %s",
+						pal.cyan, pal.reset, truncateRunes(a.Name, 10), a.Status,
+						truncateRunes(cmp.Or(a.PR+" "+a.Task, a.Machine), max(8, innerW-26))))
+				}
 			}
-		}
-		for _, c := range m.snap.state.Certs {
-			if c.Status == "running" || c.Status == "queued" {
-				actLines = append(actLines, fmt.Sprintf(" %scert%s  #%-4d %-10s %s on %s",
-					pal.magenta, pal.reset, c.PR, truncateRunes(c.Target, 10), c.Status, c.Host))
+			for _, c := range m.snap.state.Certs {
+				if c.Status == "running" || c.Status == "queued" {
+					actLines = append(actLines, fmt.Sprintf(" %scert%s  #%-4d %-10s %s on %s",
+						pal.magenta, pal.reset, c.PR, truncateRunes(c.Target, 10), c.Status, c.Host))
+				}
 			}
-		}
-		for _, r := range m.snap.state.Runs {
-			if r.Status == "running" {
-				actLines = append(actLines, fmt.Sprintf(" %srun%s   %-10s on %s",
-					pal.yellow, pal.reset, truncateRunes(cmp.Or(r.Label, r.ID), 10), r.Host))
+			for _, r := range m.snap.state.Runs {
+				if r.Status == "running" {
+					actLines = append(actLines, fmt.Sprintf(" %srun%s   %-10s on %s",
+						pal.yellow, pal.reset, truncateRunes(cmp.Or(r.Label, r.ID), 10), r.Host))
+				}
 			}
 		}
 		if len(actLines) > 0 {
 			hostLines = append(hostLines, " "+tuiSectionRule("Active Work", fmt.Sprintf("%d active", len(actLines)), max(12, innerW-1), pal.color))
 			hostLines = append(hostLines, actLines[:min(5, len(actLines))]...)
 		}
-		hostRight := fmt.Sprintf("%d● %d○ %d✕", busyCnt, idleCnt, offCnt)
 		rightOut := tuiBox("Fleet Hosts", hostRight, hostLines, colW, pal)
 
 		// Hosted Runners Braille area graph (or fallback to recent state.Log).
 		var runLines []string
-		hist := m.snap.state.RunnerHistory
+		var hist []state.RunnerSample
+		var lg []state.LogEntry
+		if m.snap.state != nil {
+			hist = m.snap.state.RunnerHistory
+			lg = m.snap.state.Log
+		}
 		if len(hist) > 0 {
 			graphW := max(12, innerW-2)
 			graphH := 4
@@ -3372,9 +3511,14 @@ func (m *tuiModel) renderOverview(width, bodyH int, pal tuiPalette) ([]string, s
 			rightOut = append(rightOut, tuiBox("Hosted Runners", fmt.Sprintf("%.0f run · %.0f wait", last.Running, last.Waiting), runLines, colW, pal)...)
 		} else {
 			// Fallback to recent coordinator log activity.
-			lg := m.snap.state.Log
+			actRight := fmt.Sprintf("%d log", len(lg))
 			if len(lg) == 0 {
-				runLines = append(runLines, " "+pal.dim+"No runner history or coordinator log yet."+pal.reset)
+				if m.snap.stateErr != "" {
+					actRight = "error"
+					runLines = append(runLines, " "+pal.red+"Error: "+truncateRunes(m.snap.stateErr, max(12, innerW-9))+pal.reset)
+				} else {
+					runLines = append(runLines, " "+pal.dim+"No runner history or coordinator log yet."+pal.reset)
+				}
 			} else {
 				start := max(0, len(lg)-5)
 				for i := len(lg) - 1; i >= start; i-- {
@@ -3383,7 +3527,7 @@ func (m *tuiModel) renderOverview(width, bodyH int, pal tuiPalette) ([]string, s
 						pal.dim, truncateRunes(e.At, 16), pal.reset, truncateRunes(e.Text, max(8, innerW-19))))
 				}
 			}
-			rightOut = append(rightOut, tuiBox("Recent Activity", fmt.Sprintf("%d log", len(lg)), runLines, colW, pal)...)
+			rightOut = append(rightOut, tuiBox("Recent Activity", actRight, runLines, colW, pal)...)
 		}
 		return rightOut
 	}
@@ -3403,6 +3547,10 @@ func (m *tuiModel) renderOverview(width, bodyH int, pal tuiPalette) ([]string, s
 // ---------------------------------------------------------------- Tab 2: PRs
 
 func (m *tuiModel) renderPRsTab(width, bodyH, bodyStartRow int, pal tuiPalette) ([]string, string) {
+	if !m.snap.loadedLocal {
+		body := []string{" " + pal.yellow + "Loading pull requests..." + pal.reset}
+		return tuiBox("Pull Requests", "loading...", body, width, pal), ""
+	}
 	prs := m.filteredPRs()
 	innerW := width - 4
 
@@ -3414,14 +3562,27 @@ func (m *tuiModel) renderPRsTab(width, bodyH, bodyStartRow int, pal tuiPalette) 
 
 	var body []string
 	var scrollHint string
+	prErr := tuiJoinNonEmpty("; ", m.snap.stateErr, m.snap.triageErr)
+	partialErr := tuiJoinNonEmpty("; ", m.snap.stateErr, m.snap.triageErr, m.snap.trainErr)
+	rightNote := fmt.Sprintf("%d PRs · filter:%s · sort:%s", len(prs), m.prFilter(), m.prSort())
 	if len(prs) == 0 {
-		body = append(body, fmt.Sprintf(" %sNo PRs match filter %q (press f to cycle filters).%s", pal.dim, m.prFilter(), pal.reset))
+		if prErr != "" {
+			rightNote = fmt.Sprintf("error · filter:%s · sort:%s", m.prFilter(), m.prSort())
+			body = append(body, " "+pal.red+"Error loading PR data: "+truncateRunes(prErr, max(12, innerW-25))+pal.reset)
+		} else {
+			body = append(body, fmt.Sprintf(" %sNo PRs match filter %q (press f to cycle filters).%s", pal.dim, m.prFilter(), pal.reset))
+		}
 	} else {
-		visRows := max(1, listBoxH-3) // box top + header + box bottom
+		extraRows := 0
+		if partialErr != "" {
+			body = append(body, " "+pal.red+"Partial load error: "+truncateRunes(partialErr, max(12, innerW-22))+pal.reset)
+			extraRows = 1
+		}
+		visRows := max(1, listBoxH-3-extraRows) // box top + header + box bottom + optional error banner
 		m.clampScroll(tuiTabPRs, len(prs), visRows)
 		start := m.scroll[tuiTabPRs]
 		end := min(len(prs), start+visRows)
-		m.layout.setList(tuiTabPRs, bodyStartRow+2, start, end-start)
+		m.layout.setList(tuiTabPRs, bodyStartRow+2+extraRows, start, end-start)
 		if len(prs) > visRows {
 			scrollHint = fmt.Sprintf("↕ %d-%d/%d", start+1, end, len(prs))
 		}
@@ -3486,7 +3647,6 @@ func (m *tuiModel) renderPRsTab(width, bodyH, bodyStartRow int, pal tuiPalette) 
 		}
 	}
 
-	rightNote := fmt.Sprintf("%d PRs · filter:%s · sort:%s", len(prs), m.prFilter(), m.prSort())
 	if scrollHint != "" {
 		rightNote = scrollHint + " · " + rightNote
 	}
@@ -3639,6 +3799,10 @@ func tuiPRCertCell(p tuiPRRow, pal tuiPalette) string {
 // ---------------------------------------------------------------- Tab 3: Issues
 
 func (m *tuiModel) renderIssuesTab(width, bodyH, bodyStartRow int, pal tuiPalette) ([]string, string) {
+	if !m.snap.loadedLocal {
+		body := []string{" " + pal.yellow + "Loading issue queue..." + pal.reset}
+		return tuiBox("Issue Queue", "loading...", body, width, pal), ""
+	}
 	issues := m.filteredIssues()
 	innerW := width - 4
 
@@ -3652,24 +3816,45 @@ func (m *tuiModel) renderIssuesTab(width, bodyH, bodyStartRow int, pal tuiPalett
 	var scrollHint string
 	extraHeaderRows := 0
 
-	// Honest loading / source notice row.
-	switch m.snap.issuesSource {
-	case "loading":
-		body = append(body, " "+pal.yellow+"Loading issue queue from GitHub..."+pal.reset)
+	// Honest loading / refreshing / source / error notice row.
+	issuesLoading := m.snap.issuesSource == "loading" || (m.refreshingGH && !m.snap.issuesLoaded)
+	issuesErrored := m.snap.issuesSource == "error" || (m.snap.issuesErr != "" && !m.refreshingGH)
+	switch {
+	case issuesLoading:
+		if len(issues) > 0 {
+			body = append(body, " "+pal.yellow+"Loading issue queue from GitHub..."+pal.reset+pal.dim+" (showing local/triage)"+pal.reset)
+		} else {
+			body = append(body, " "+pal.yellow+"Loading issue queue from GitHub..."+pal.reset)
+		}
 		extraHeaderRows = 1
-	case "local/triage":
+	case issuesErrored:
+		msg := cmp.Or(m.snap.issuesErr, "GitHub fetch failed")
+		suffix := ""
+		if m.snap.issuesLoaded && len(m.snap.issues) > 0 {
+			suffix = pal.dim + " (showing cached github)" + pal.reset
+		} else if len(issues) > 0 {
+			suffix = pal.dim + " (showing local/triage)" + pal.reset
+		}
+		body = append(body, " "+pal.red+"gh error: "+truncateRunes(msg, max(12, innerW-12))+pal.reset+suffix)
+		extraHeaderRows = 1
+	case m.snap.issuesSource == "local/triage":
 		body = append(body, " "+pal.dim+"source: local/triage — press R to fetch GitHub issues"+pal.reset)
 		extraHeaderRows = 1
-	case "error":
-		msg := cmp.Or(m.snap.issuesErr, "GitHub fetch failed")
-		body = append(body, " "+pal.red+"gh error: "+truncateRunes(msg, max(12, innerW-12))+pal.reset+pal.dim+" (showing local/triage)"+pal.reset)
+	case m.snap.issuesSource == "github" && m.refreshingGH:
+		body = append(body, " "+pal.yellow+"Refreshing GitHub issues..."+pal.reset+pal.dim+" (showing cached)"+pal.reset)
 		extraHeaderRows = 1
 	}
 
-	if m.snap.issuesSource == "loading" && len(issues) == 0 {
+	if issuesLoading && len(issues) == 0 {
 		// Keep honest loading message without fake empty state.
+	} else if issuesErrored && len(issues) == 0 && !(m.snap.issuesLoaded && len(m.snap.issues) > 0) {
+		// Keep honest error message without fake "No issues match filter" empty state.
 	} else if len(issues) == 0 {
-		body = append(body, fmt.Sprintf(" %sNo issues match filter %q (press f to cycle filters).%s", pal.dim, m.issueFilter(), pal.reset))
+		if m.snap.triageErr != "" && m.snap.issuesSource == "local/triage" {
+			body = append(body, " "+pal.red+"Error reading local triage: "+truncateRunes(m.snap.triageErr, max(12, innerW-30))+pal.reset)
+		} else {
+			body = append(body, fmt.Sprintf(" %sNo issues match filter %q (press f to cycle filters).%s", pal.dim, m.issueFilter(), pal.reset))
+		}
 	} else {
 		visRows := max(1, listBoxH-3-extraHeaderRows)
 		m.clampScroll(tuiTabIssues, len(issues), visRows)
@@ -3720,7 +3905,21 @@ func (m *tuiModel) renderIssuesTab(width, bodyH, bodyStartRow int, pal tuiPalett
 		}
 	}
 
-	rightNote := fmt.Sprintf("%d issues · filter:%s · %s", len(issues), m.issueFilter(), m.snap.issuesSource)
+	var rightNote string
+	switch {
+	case issuesLoading && len(issues) == 0:
+		rightNote = fmt.Sprintf("loading · filter:%s", m.issueFilter())
+	case issuesLoading:
+		rightNote = fmt.Sprintf("%d local · filter:%s · loading", len(issues), m.issueFilter())
+	case issuesErrored && len(issues) == 0 && !(m.snap.issuesLoaded && len(m.snap.issues) > 0):
+		rightNote = fmt.Sprintf("error · filter:%s", m.issueFilter())
+	case issuesErrored:
+		rightNote = fmt.Sprintf("%d cached · filter:%s · error", len(issues), m.issueFilter())
+	case m.refreshingGH && m.snap.issuesSource == "github":
+		rightNote = fmt.Sprintf("%d issues · filter:%s · refreshing", len(issues), m.issueFilter())
+	default:
+		rightNote = fmt.Sprintf("%d issues · filter:%s · %s", len(issues), m.issueFilter(), m.snap.issuesSource)
+	}
 	if scrollHint != "" {
 		rightNote = scrollHint + " · " + rightNote
 	}
@@ -3805,6 +4004,11 @@ func tuiIssueEligBadge(is tuiIssueRow, pal tuiPalette) string {
 // ---------------------------------------------------------------- Tab 4: Hosts
 
 func (m *tuiModel) renderHostsTab(width, bodyH, bodyStartRow int, pal tuiPalette) ([]string, string) {
+	if !m.snap.loadedLocal {
+		topBox := tuiBox("Fleet Summary", "loading...", []string{" " + pal.yellow + "Loading local coordinator state..." + pal.reset}, width, pal)
+		hostBox := tuiBox("Managed Hosts", "loading...", []string{" " + pal.yellow + "Loading managed hosts..." + pal.reset}, width, pal)
+		return append(topBox, hostBox...), ""
+	}
 	hosts := m.snap.hosts
 	innerW := width - 4
 
@@ -3832,7 +4036,11 @@ func (m *tuiModel) renderHostsTab(width, bodyH, bodyStartRow int, pal tuiPalette
 		frac := totalBusyCores / float64(totalCfgCores)
 		coreBar = fmt.Sprintf("  %s %4.1f/%dc", tuiGradMeter(frac, barW, tuiGradCPU, pal.color), totalBusyCores, totalCfgCores)
 	}
-	probeAge := tuiAgeFromString(m.snap.state.HostsAt, m.snap.now)
+	hostsAt := ""
+	if m.snap.state != nil {
+		hostsAt = m.snap.state.HostsAt
+	}
+	probeAge := tuiAgeFromString(hostsAt, m.snap.now)
 	hbStr := "hb:never"
 	if m.snap.supHeartbeatAgeMin >= 0 {
 		hbStr = fmt.Sprintf("hb:%dm", m.snap.supHeartbeatAgeMin)
@@ -3843,10 +4051,14 @@ func (m *tuiModel) renderHostsTab(width, bodyH, bodyStartRow int, pal tuiPalette
 		pal.red, offCnt, pal.reset,
 		pal.dim, unkCnt, pal.reset,
 		coreBar, pal.dim, probeAge, hbStr, pal.reset))
-	if len(m.snap.state.ControllerLocks) > 0 {
+	if m.snap.stateErr != "" {
+		topLines = append(topLines, " "+pal.red+"Error loading state: "+truncateRunes(m.snap.stateErr, max(12, innerW-22))+pal.reset)
+	}
+	if m.snap.state != nil && len(m.snap.state.ControllerLocks) > 0 {
 		topLines = append(topLines, " "+pal.yellow+"Controller locks:"+pal.reset+" "+strings.Join(m.snap.state.ControllerLocks, ", "))
 	}
-	if hist := m.snap.state.RunnerHistory; len(hist) > 0 && innerW >= 30 {
+	if m.snap.state != nil && len(m.snap.state.RunnerHistory) > 0 && innerW >= 30 {
+		hist := m.snap.state.RunnerHistory
 		vals := make([]float64, len(hist))
 		mx := m.snap.runnerLimit
 		for i, pt := range hist {
@@ -3863,11 +4075,15 @@ func (m *tuiModel) renderHostsTab(width, bodyH, bodyStartRow int, pal tuiPalette
 				pal.dim, pal.reset, spark[0], last.Running, last.Waiting))
 		}
 	}
-	topBox := tuiBox("Fleet Summary", fmt.Sprintf("%d hosts", len(hosts)), topLines, width, pal)
+	topRight := fmt.Sprintf("%d hosts", len(hosts))
+	if m.snap.stateErr != "" {
+		topRight = "state error"
+	}
+	topBox := tuiBox("Fleet Summary", topRight, topLines, width, pal)
 
 	remH := max(4, bodyH-len(topBox))
 	showDetail := len(hosts) > 0 && ((m.detailOpen[tuiTabHosts] && remH >= 9) || remH >= 14)
-	showWorkers := (len(m.snap.state.Agents) > 0 || len(m.snap.state.Runs) > 0) && remH >= 20
+	showWorkers := m.snap.state != nil && (len(m.snap.state.Agents) > 0 || len(m.snap.state.Runs) > 0) && remH >= 20
 
 	detailH := 0
 	if showDetail {
@@ -3881,8 +4097,14 @@ func (m *tuiModel) renderHostsTab(width, bodyH, bodyStartRow int, pal tuiPalette
 
 	var hostBody []string
 	var scrollHint string
+	listRight := fmt.Sprintf("%d hosts", len(hosts))
 	if len(hosts) == 0 {
-		hostBody = append(hostBody, " "+pal.dim+"No hosts configured or probed."+pal.reset)
+		if m.snap.stateErr != "" {
+			listRight = "error"
+			hostBody = append(hostBody, " "+pal.red+"Error loading host state: "+truncateRunes(m.snap.stateErr, max(12, innerW-28))+pal.reset)
+		} else {
+			hostBody = append(hostBody, " "+pal.dim+"No hosts configured or probed."+pal.reset)
+		}
 	} else {
 		visRows := max(1, listBoxH-3)
 		m.clampScroll(tuiTabHosts, len(hosts), visRows)
@@ -3934,7 +4156,6 @@ func (m *tuiModel) renderHostsTab(width, bodyH, bodyStartRow int, pal tuiPalette
 	}
 
 	out := append([]string{}, topBox...)
-	listRight := fmt.Sprintf("%d hosts", len(hosts))
 	if scrollHint != "" {
 		listRight = scrollHint + " · " + listRight
 	}
@@ -4043,6 +4264,11 @@ func tuiHostCoresCell(h tuiHostRow, barW int, pal tuiPalette) string {
 // ---------------------------------------------------------------- Tab 5: Events
 
 func (m *tuiModel) renderEventsTab(width, bodyH, bodyStartRow int, pal tuiPalette) ([]string, string) {
+	if !m.snap.loadedLocal {
+		hdrBox := tuiBox("Events & Asks Status", "loading...", []string{" " + pal.yellow + "Loading local coordinator state..." + pal.reset}, width, pal)
+		bodyBox := tuiBox("Stream & Queue", "loading...", []string{" " + pal.yellow + "Loading events & asks..." + pal.reset}, width, pal)
+		return append(hdrBox, bodyBox...), ""
+	}
 	evs := m.filteredEvents()
 	innerW := width - 4
 
@@ -4078,14 +4304,26 @@ func (m *tuiModel) renderEventsTab(width, bodyH, bodyStartRow int, pal tuiPalett
 
 	var body []string
 	var scrollHint string
+	evErr := tuiJoinNonEmpty("; ", m.snap.journalErr, m.snap.questionsErr, m.snap.stateErr)
+	listRight := fmt.Sprintf("%d items", len(evs))
 	if len(evs) == 0 {
-		body = append(body, fmt.Sprintf(" %sNo items match filter %q.%s", pal.dim, m.eventFilter(), pal.reset))
+		if evErr != "" {
+			listRight = "error"
+			body = append(body, " "+pal.red+"Error loading events: "+truncateRunes(evErr, max(12, innerW-24))+pal.reset)
+		} else {
+			body = append(body, fmt.Sprintf(" %sNo items match filter %q.%s", pal.dim, m.eventFilter(), pal.reset))
+		}
 	} else {
-		visRows := max(1, listBoxH-2)
+		extraRows := 0
+		if evErr != "" {
+			body = append(body, " "+pal.red+"Partial load error: "+truncateRunes(evErr, max(12, innerW-22))+pal.reset)
+			extraRows = 1
+		}
+		visRows := max(1, listBoxH-2-extraRows)
 		m.clampScroll(tuiTabEvents, len(evs), visRows)
 		start := m.scroll[tuiTabEvents]
 		end := min(len(evs), start+visRows)
-		m.layout.setList(tuiTabEvents, bodyStartRow+len(hdrBox)+1, start, end-start)
+		m.layout.setList(tuiTabEvents, bodyStartRow+len(hdrBox)+1+extraRows, start, end-start)
 		if len(evs) > visRows {
 			scrollHint = fmt.Sprintf("↕ %d-%d/%d", start+1, end, len(evs))
 		}
@@ -4118,7 +4356,6 @@ func (m *tuiModel) renderEventsTab(width, bodyH, bodyStartRow int, pal tuiPalett
 	}
 
 	out := append([]string{}, hdrBox...)
-	listRight := fmt.Sprintf("%d items", len(evs))
 	if scrollHint != "" {
 		listRight = scrollHint + " · " + listRight
 	}
@@ -4495,6 +4732,10 @@ func tuiLaunch(ctx context.Context, cmd string, opts tuiLaunchOpts, args []strin
 		m.refreshingGH = true
 		if !m.snap.issuesLoaded {
 			m.snap.issuesSource = "loading"
+			m.snap.issuesErr = ""
+		} else {
+			m.snap.issuesSource = "github"
+			m.snap.issuesErr = ""
 		}
 		// Copy triage/agents references safely (immutable after load).
 		tCopy := triage
@@ -4572,8 +4813,10 @@ func tuiLaunch(ctx context.Context, cmd string, opts tuiLaunchOpts, args []strin
 			}
 			if res.err != "" {
 				m.snap.issuesSource = "error"
-				m.snap.issuesErr = res.err
-				m.snap.issues = tuiBuildTriageFallbackIssues(&m.snap)
+				m.snap.issuesErr = tuiSanitizeText(res.err)
+				if !m.snap.issuesLoaded {
+					m.snap.issues = tuiBuildTriageFallbackIssues(&m.snap)
+				}
 			} else {
 				m.snap.issues = res.issues
 				m.snap.issuesSource = "github"
@@ -4614,7 +4857,7 @@ func tuiLaunch(ctx context.Context, cmd string, opts tuiLaunchOpts, args []strin
 				prevLoaded := m.snap.issuesLoaded
 				prevViewer := m.snap.issuesViewer
 				m.snap = tuiLoadLocalSnapshot(m.proj, m.noConfig, time.Now())
-				if !act.refreshGitHub && (prevLoaded || prevSource == "loading" || prevSource == "github" || prevSource == "error") {
+				if prevLoaded || (!act.refreshGitHub && (prevSource == "loading" || prevSource == "github" || prevSource == "error")) {
 					m.snap.issues = prevIssues
 					m.snap.issuesSource = prevSource
 					m.snap.issuesErr = prevErr

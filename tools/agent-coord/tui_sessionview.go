@@ -1603,7 +1603,8 @@ func sessionViewRenderTelemetry(sess LinkedSession, series *TuiSessionSeries, wi
 	//   1) Primary Tokens/min or Spend $/h graph (1 rule + g1H rows)
 	//   2) Optional Coord Job overlay track (1 row when hasJobs)
 	//   3) Optional Crosshair inspector or compact legend (1 row)
-	//   4) Optional Correlated Host CPU/Mem/Power graph(s) when hasHost & room permits
+	//   4) Optional Correlated Host CPU/Mem/Power graph(s) when hasHost & room permits,
+	//      or a 1-line honest host error / remote-host note when HostErr != "".
 	showJobTrack := hasJobs && maxH >= 5
 	showInspect := (cursorCol >= 0 && maxH >= 4) || (!compact && hasJobs && maxH >= 10)
 	extraRows := 0
@@ -1611,6 +1612,10 @@ func sessionViewRenderTelemetry(sess LinkedSession, series *TuiSessionSeries, wi
 		extraRows++
 	}
 	if showInspect {
+		extraRows++
+	}
+	showHostErr := !hasHost && strings.TrimSpace(series.HostErr) != "" && maxH-extraRows >= 4
+	if showHostErr {
 		extraRows++
 	}
 
@@ -1685,10 +1690,25 @@ func sessionViewRenderTelemetry(sess LinkedSession, series *TuiSessionSeries, wi
 	}
 
 	lines = append(lines, tuiSectionRule(primaryTitle, primaryRight, width, pal.color))
-	graphTopRel = len(lines)
-	g1Lines := RenderBrailleGraphWithCursor(primaryVals, primaryTop, width, g1H, primaryGrad, pal.color, cursorCol)
-	lines = append(lines, g1Lines...)
-	graphBotRel = len(lines) - 1
+	if st.Metric == "spend" && !series.HasCost {
+		msg := pal.dim + "No cost data for this session (unpriced model) — press c for tokens/min" + pal.reset
+		if compact {
+			msg = pal.dim + "Unpriced session (c:tokens)" + pal.reset
+		}
+		for i := 0; i < g1H; i++ {
+			if i == g1H/2 {
+				lines = append(lines, " "+msg)
+			} else {
+				lines = append(lines, "")
+			}
+		}
+		graphTopRel, graphBotRel = -1, -1
+	} else {
+		graphTopRel = len(lines)
+		g1Lines := RenderBrailleGraphWithCursor(primaryVals, primaryTop, width, g1H, primaryGrad, pal.color, cursorCol)
+		lines = append(lines, g1Lines...)
+		graphBotRel = len(lines) - 1
+	}
 
 	// Overlaid Coord Job Spans track aligned on the exact same timeline columns.
 	if showJobTrack {
@@ -1798,6 +1818,13 @@ func sessionViewRenderTelemetry(sess LinkedSession, series *TuiSessionSeries, wi
 				lines = append(lines, RenderBrailleGraphWithCursor(sp.vals, sp.top, width, hH, sp.grad, pal.color, cursorCol)...)
 				graphBotRel = len(lines) - 1
 			}
+		}
+	} else if showHostErr && len(lines) < maxH {
+		errTxt := strings.TrimSpace(series.HostErr)
+		if strings.Contains(strings.ToLower(errTxt), "remote host") {
+			lines = append(lines, " "+pal.dim+"host telemetry: "+truncateRunes(errTxt, max(12, width-18))+pal.reset)
+		} else {
+			lines = append(lines, " "+pal.red+"host telemetry error: "+truncateRunes(errTxt, max(12, width-24))+pal.reset)
 		}
 	}
 
@@ -2972,13 +2999,18 @@ func (m *tuiModel) handleSessionViewKey(ev tuiKeyEvent) (requery bool, refresh b
 			}
 		case 'g':
 			if m.sessionViewSeries != nil && m.sessionViewSeries.Loaded && !m.sessionViewSeries.HasHostTelemetry {
-				m.notice = "host telemetry unavailable (bedside offline)"
+				reason := firstNonEmpty(strings.TrimSpace(m.sessionViewSeries.HostErr), "bedside offline")
+				m.notice = "host telemetry unavailable (" + reason + ")"
 			} else {
 				m.sessionViewState.HostExpanded = !m.sessionViewState.HostExpanded
+				loadingSuffix := ""
+				if m.sessionViewSeries == nil || !m.sessionViewSeries.Loaded {
+					loadingSuffix = " (loading...)"
+				}
 				if m.sessionViewState.HostExpanded {
-					m.notice = "host telemetry: expanded"
+					m.notice = "host telemetry: expanded" + loadingSuffix
 				} else {
-					m.notice = "host telemetry: compact"
+					m.notice = "host telemetry: compact" + loadingSuffix
 				}
 			}
 		case 'f':
