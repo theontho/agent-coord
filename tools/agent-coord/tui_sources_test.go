@@ -1,7 +1,10 @@
 package main
 
 import (
+	"errors"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -99,5 +102,31 @@ func TestTuiProjectsLinkedSessionsForSelectedAgent(t *testing.T) {
 	m.applyUsageMsg(sourcesTestMsg(now), 1, nil)
 	if got := m.snap.linked.Sessions; len(got) != 1 || got[0].Kind != "codex" || !m.linkedScopeMatches() {
 		t.Fatalf("sessions = %+v (agent %q), want the codex one", got, m.snap.linkedAgent)
+	}
+}
+
+// Keys replayed by --dump regroup usage from the rollup, which has to include
+// the scan that --dump itself does.
+func TestTuiDumpRegroupsFreshUsage(t *testing.T) {
+	setConst(t, &nowFn, func() float64 { return storeTestNow })
+	setConst(t, &callFn, func(map[string]any, string, float64, bool) (map[string]any, error) {
+		return nil, errors.New("no service")
+	})
+	for keys, row := range map[string]string{"": "claude ", "v": "claude-sonnet-4-5 "} {
+		t.Run("keys "+keys, func(t *testing.T) {
+			home := t.TempDir() // with no usage.json yet
+			t.Setenv("HOME", home)
+			setConst(t, &StateFile, filepath.Join(home, "state", "state.json"))
+			logTurn(t, UsageOptions{ClaudeDir: filepath.Join(home, ".claude")}, "s1", 1)
+			out, _ := captureOutput(t)
+			code := run([]string{"tui", "--dump", "100x26", "--tab", "usage", "--keys", keys})
+			found := false
+			for line := range strings.Lines(out.String()) {
+				found = found || strings.Contains(line, row) && strings.Contains(line, " 110 ")
+			}
+			if code != 0 || !found {
+				t.Errorf("exit %d, no %srow with the 110 tokens logged:\n%s", code, row, out.String())
+			}
+		})
 	}
 }

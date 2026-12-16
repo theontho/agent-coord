@@ -8973,12 +8973,6 @@ func cmdTUI(a *Args) error {
 			}
 		}
 		// Load initial usage before replaying keys so Enter drill-downs see rows.
-		localRL := tr.Rollup(LocalHostLabel(), now)
-		m.localRollup = &localRL
-		m.localLive = tr.LiveSessions(now, "")
-		m.localLoadedLive = true
-		m.snap.loadedLive = true
-		m.snap.loadedProvAnalytics = true
 		loadUsage := func(scan bool) {
 			rep, linked, bds, brows, berr := tuiFetchUsageData(tr, m.sinceSecs(), m.usageBy(), m.filterAgent(), m.jobsDir, m.bedsideDir, m.prCoordDirs, m.showBedside, scan, now)
 			m.snap.usage, m.snap.bedsideDS, m.snap.bedsideRows, m.snap.bedsideErr = rep, bds, brows, berr
@@ -9003,6 +8997,12 @@ func cmdTUI(a *Args) error {
 			m.projectSources()
 		}
 		loadUsage(true)
+		localRL := tr.Rollup(LocalHostLabel(), now)
+		m.localRollup = &localRL
+		m.localLive = tr.LiveSessions(now, "")
+		m.localLoadedLive = true
+		m.snap.loadedLive = true
+		m.snap.loadedProvAnalytics = true
 		m.projectErrors()
 		m.snap.allAnalytics, m.snap.provAnalytics = tuiBuildAllAndProviderAnalytics(tr, m.filterAgent(), m.snap.quotas, now)
 		applyDumpFleet := func(reqSync bool) {
