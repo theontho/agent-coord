@@ -57,7 +57,9 @@ type PR struct {
 	Stage   string `json:"stage,omitempty"`
 	Machine string `json:"machine,omitempty"`
 	Note    string `json:"note,omitempty"`
-	Extra   Extra  `json:"-"`
+	// ClosedAt is when prune first saw the PR merged or closed.
+	ClosedAt string `json:"closed_at,omitempty"`
+	Extra    Extra  `json:"-"`
 }
 
 // Machine is a host card on the dashboard, derived from the hosts' probes
@@ -91,7 +93,12 @@ type Agent struct {
 	PR      string `json:"pr,omitempty"`
 	Task    string `json:"task,omitempty"`
 	Machine string `json:"machine,omitempty"`
-	Extra   Extra  `json:"-"`
+	// LaunchHost is the host remote-agent started the agent on, at LaunchedAt;
+	// the host collector last saw it running there at SeenAt (Unix times).
+	LaunchHost string   `json:"launch_host,omitempty"`
+	LaunchedAt *float64 `json:"launched_at,omitempty"`
+	SeenAt     *float64 `json:"seen_at,omitempty"`
+	Extra      Extra    `json:"-"`
 }
 
 // Run is a remote test run's latest record.
@@ -309,7 +316,7 @@ func appendOptStringField(dst []byte, key, val string) []byte {
 
 func (p *PR) UnmarshalJSON(b []byte) error { return decodeKeep(b, (*plainPR)(p), &p.Extra) }
 func (p PR) MarshalJSON() ([]byte, error) {
-	if len(p.Extra) > 0 {
+	if len(p.Extra) > 0 || p.ClosedAt != "" {
 		return encodeKeep(plainPR(p), p.Extra)
 	}
 	dst := make([]byte, 0, 64+len(p.Title)+len(p.Stage)+len(p.Machine)+len(p.Note))
@@ -362,7 +369,7 @@ func (c Cert) MarshalJSON() ([]byte, error) {
 }
 func (a *Agent) UnmarshalJSON(b []byte) error { return decodeKeep(b, (*plainAgent)(a), &a.Extra) }
 func (a Agent) MarshalJSON() ([]byte, error) {
-	if len(a.Extra) > 0 {
+	if len(a.Extra) > 0 || a.LaunchHost != "" || a.LaunchedAt != nil || a.SeenAt != nil {
 		return encodeKeep(plainAgent(a), a.Extra)
 	}
 	dst := make([]byte, 0, 80+len(a.Name)+len(a.Status)+len(a.Started)+len(a.At)+len(a.PR)+len(a.Task)+len(a.Machine))

@@ -124,36 +124,97 @@ func hostCommand(host string, argv []string, dir string) ([]string, string, erro
 	return append(slices.Clone(ssh), spec.ShellPrefix+command+ShlexJoin(argv)), "", nil
 }
 
+// sshLost is ssh's exit status when it cannot connect or loses the
+// connection.
+const sshLost = 255
+
+// sshLostError reports that host's connection failed. A remote command that
+// itself exits 255 looks the same.
+func sshLostError(host string) error {
+	return &unavailableError{"ssh-connection", fmt.Errorf("%s: ssh could not connect or lost the connection (exit status %d)", host, sshLost)}
+}
+
 // onHost runs argv on host in dir with its output to stdout and stderr
 // (nil discards) and returns its exit status; a nonzero exit is not an
-// error.
+// error, but a failed ssh connection is.
 func onHost(ctx context.Context, host string, argv []string, dir string, o CmdOpts, stdout, stderr io.Writer) (int, error) {
 	cmd, wd, err := hostCommand(host, argv, dir)
 	if err != nil {
 		return -1, err
 	}
 	o.Dir = wd
-	return runCmdOpts(ctx, cmd, o, stdout, stderr)
+	code, err := runCmdOpts(ctx, cmd, o, stdout, stderr)
+	if err == nil && code == sshLost && P.SSH(host) != nil {
+		err = sshLostError(host)
+	}
+	return code, err
 }
 
-// onHostChecked is onHost failing with an *ExitError on a nonzero exit.
-func onHostChecked(ctx context.Context, host string, argv []string, dir string, o CmdOpts, stdout, stderr io.Writer) error {
-	cmd, wd, err := hostCommand(host, argv, dir)
-	if err != nil {
-		return err
+// remoteJobStart records, under an ID, the process group of the shell sshd
+// started for a command: sshd gives each command its own session, which no
+// signal reaches when the client dies. It records nothing when the shell does
+// not lead its group, and drops records older than a week.
+const remoteJobStart = `d="${TMPDIR:-/tmp}"; find "$d" -maxdepth 1 -name "pr-coord-job-*" -mtime +7 -exec rm -f {} + 2>/dev/null
+g=$(ps -o pgid= -p $$ | tr -d " "); [ "$g" = "$PPID" ] && echo "$g" >"$d/pr-coord-job-$1"; exit 0`
+
+// remoteJobStop ends a recorded process group: SIGTERM, then SIGKILL after
+// five seconds. It exits 3 when no group was recorded.
+const remoteJobStop = `f="${TMPDIR:-/tmp}/pr-coord-job-$1"; [ -s "$f" ] || exit 3; read -r g <"$f"; rm -f "$f"
+kill -s TERM -- "-$g" 2>/dev/null; i=0
+while [ $i -lt 25 ] && kill -s 0 -- "-$g" 2>/dev/null; do sleep 0.2; i=$((i+1)); done
+kill -s KILL -- "-$g" 2>/dev/null; exit 0`
+
+// onHostJob is onHost for a long command: when it times out, is cancelled or
+// loses its connection, its process group is ended before onHostJob returns,
+// so the caller's lock and cleanup do not race a command still running. On a
+// Windows host over ssh only the local ssh is ended.
+func onHostJob(ctx context.Context, host string, argv []string, dir string, o CmdOpts, stdout, stderr io.Writer) (int, error) {
+	ssh := P.SSH(host)
+	spec, _ := P.Host(host)
+	if ssh == nil || spec.Windows {
+		o.Group = true
+		return onHost(ctx, host, argv, dir, o, stdout, stderr)
 	}
-	o.Dir = wd
+	cmd, _, err := hostCommand(host, argv, dir)
+	if err != nil {
+		return -1, err
+	}
+	id := UUID4Hex()
+	last := len(cmd) - 1
+	cmd[last] = ShlexJoin([]string{"sh", "-c", remoteJobStart, "pr-coord", id}) + " && " + cmd[last]
 	code, err := runCmdOpts(ctx, cmd, o, stdout, stderr)
+	if err == nil && code == sshLost {
+		err = sshLostError(host)
+	}
+	if err == nil {
+		return code, nil
+	}
+	stop, serr := runCapture(context.WithoutCancel(ctx), append(ssh, ShlexJoin([]string{"sh", "-c", remoteJobStop, "pr-coord", id})), 30*time.Second)
+	if serr == nil {
+		serr = checkExit(stop)
+	}
+	// Without a connection there may never have been a remote command.
+	if serr != nil && !unavailable(err) && stderr != nil {
+		fmt.Fprintf(stderr, "%s: could not confirm that the interrupted command stopped (%s); check the host\n", host, commandLine(argv))
+	}
+	return code, err
+}
+
+// onHostChecked is onHostJob failing with an *ExitError on a nonzero exit.
+func onHostChecked(ctx context.Context, host string, argv []string, dir string, o CmdOpts, stdout, stderr io.Writer) error {
+	code, err := onHostJob(ctx, host, argv, dir, o, stdout, stderr)
 	if err == nil && code != 0 {
+		cmd, _, _ := hostCommand(host, argv, dir)
 		err = &ExitError{Argv: cmd, Code: code}
 	}
 	return err
 }
 
-// runLogged runs argv locally in dir with stdout and stderr to w (nil
-// discards), failing with an *ExitError on a nonzero exit.
+// runLogged runs argv locally in dir, in its own process group, with stdout
+// and stderr to w (nil discards), failing with an *ExitError on a nonzero
+// exit.
 func runLogged(ctx context.Context, argv []string, dir string, timeout time.Duration, w io.Writer) error {
-	code, err := runCmdOpts(ctx, argv, CmdOpts{Dir: dir, Timeout: timeout}, w, w)
+	code, err := runCmdOpts(ctx, argv, CmdOpts{Dir: dir, Timeout: timeout, Group: true}, w, w)
 	if err == nil && code != 0 {
 		err = &ExitError{Argv: argv, Code: code}
 	}
@@ -184,10 +245,10 @@ func remoteGit(ctx context.Context, wt string, args ...string) (string, error) {
 }
 
 // recordFailure records err's failure class, after prefix, as a failed
-// attempt of r (unless ctx ended: an interrupted attempt did not fail) and
-// returns err.
+// attempt of r and returns err. An interrupted attempt did not fail, nor did
+// one that could not reach GitHub or the host.
 func recordFailure(ctx context.Context, r *Retry, prefix string, err error) error {
-	if ctx.Err() != nil {
+	if ctx.Err() != nil || unavailable(err) {
 		return err
 	}
 	if _, rerr := r.Record(prefix+failureClass(err), err.Error()); rerr != nil {
@@ -424,7 +485,7 @@ func remoteRt(ctx context.Context, host, wt string, gate []string, envs string, 
 		applyRun(s, runUpdate{ID: rid, Status: "running", Host: &host, Cmd: &task, Label: &name})
 	})
 	defer recordState(func(s *state.State) { applyRun(s, runUpdate{ID: rid, Status: "done"}) })
-	result, err := onHost(ctx, host, commandLine, dest, CmdOpts{Timeout: 5400 * time.Second}, app.Stdout, app.Stderr)
+	result, err := onHostJob(ctx, host, commandLine, dest, CmdOpts{Timeout: 5400 * time.Second}, app.Stdout, app.Stderr)
 	if err != nil {
 		return 1, recordFailure(ctx, retry, "test-", err)
 	}
@@ -505,14 +566,15 @@ func certHostCommand(host, hook string, v certValues) []string {
 }
 
 // certCapacity runs the host's admission hook (output to w; nil discards)
-// and reports whether it admits a certification now.
-func certCapacity(ctx context.Context, host string, v certValues, w io.Writer) bool {
+// and reports whether it admits a certification now, and whether the host
+// could not be reached.
+func certCapacity(ctx context.Context, host string, v certValues, w io.Writer) (admitted, offline bool) {
 	admission := certHostCommand(host, "admission", v)
 	if len(admission) == 0 {
-		return true
+		return true, false
 	}
 	code, err := onHost(ctx, host, admission, "", CmdOpts{Timeout: 30 * time.Second}, w, w)
-	return err == nil && code == 0
+	return err == nil && code == 0, unavailable(err)
 }
 
 // checkCertHosts fails when a certification slot names an unconfigured
@@ -931,7 +993,7 @@ func certifyAttempt(ctx context.Context, wt string, pr int, target, sha, base st
 	// taken outside these slots): wait for it instead of reporting an error.
 	busy := run.code != 0 && contains(cert.BusyMarkers)
 	failure := contains(cert.TestFailureMarkers)
-	if run.code != 0 {
+	if run.code != 0 && (!run.lost || busy || failure) {
 		kind := run.failureClass
 		switch {
 		case busy:
@@ -987,6 +1049,7 @@ type certRunResult struct {
 	code         int
 	failureClass string // why preparation, the run or cleanup failed
 	declined     bool   // the host's admission declined the run
+	lost         bool   // it failed because the connection did
 }
 
 // certRun prepares the host, runs the certification command and cleans up,
@@ -1022,8 +1085,8 @@ func certRun(ctx context.Context, r certRunSpec) (res certRunResult, err error) 
 					if res.code == 0 {
 						res.code = 1
 					}
-					if res.failureClass == "" {
-						res.failureClass = "cleanup-" + failureClass(cerr)
+					if res.failureClass == "" && !res.lost {
+						res.failureClass, res.lost = "cleanup-"+failureClass(cerr), unavailable(cerr)
 					}
 				}
 			}
@@ -1056,14 +1119,18 @@ func certRun(ctx context.Context, r certRunSpec) (res certRunResult, err error) 
 				return err
 			}
 		}
-		if r.admitted && !certCapacity(ctx, r.host, *r.values, file) {
-			res.declined, res.code = true, 0
-			fmt.Fprintf(file, "%s cannot admit this certification now\n", r.host)
-			return nil
+		if r.admitted {
+			if admitted, _ := certCapacity(ctx, r.host, *r.values, file); !admitted {
+				res.declined, res.code = true, 0
+				fmt.Fprintf(file, "%s cannot admit this certification now\n", r.host)
+				return nil
+			}
 		}
-		code, err := runCmdOpts(ctx, r.command, CmdOpts{Dir: r.wt, Timeout: 6 * time.Hour}, file, file)
+		code, err := runCmdOpts(ctx, r.command, CmdOpts{Dir: r.wt, Timeout: 6 * time.Hour, Group: true}, file, file)
 		if err == nil {
 			res.code = code
+			// The controller passes on the status of the ssh it runs.
+			res.lost = r.remote && code == sshLost
 		}
 		return err
 	}()
@@ -1071,7 +1138,7 @@ func certRun(ctx context.Context, r certRunSpec) (res certRunResult, err error) 
 		if ctx.Err() != nil {
 			return res, runErr
 		}
-		res.failureClass = failureClass(runErr)
+		res.failureClass, res.lost = failureClass(runErr), unavailable(runErr)
 		fmt.Fprintf(file, "%s\n", runErr)
 	}
 	return res, nil
@@ -1274,7 +1341,7 @@ func remoteCertPR(ctx context.Context, number int, wantHead string, requested, t
 		}
 		prep := P.Expand(P.Cfg.Certification.ControllerPrepare, map[string]string{"pr": strconv.Itoa(number), "sha": sha, "worktree": wt})
 		if len(prep) > 0 {
-			if err := runChecked(ctx, prep, CmdOpts{Dir: wt, Timeout: 1800 * time.Second}); err != nil {
+			if err := runChecked(ctx, prep, CmdOpts{Dir: wt, Timeout: 1800 * time.Second, Group: true}); err != nil {
 				return "", err
 			}
 		}
@@ -1393,9 +1460,15 @@ func remoteTryAdmitCertHostImpl(ctx context.Context, pr int, target, sha, base s
 				break
 			}
 		}
-		if !acquired || !certCapacity(ctx, host, values, nil) {
+		admitted, offline := false, false
+		if acquired {
+			admitted, offline = certCapacity(ctx, host, values, nil)
+		}
+		if !admitted {
 			slot.Close()
-			busy = append(busy, host)
+			if !offline {
+				busy = append(busy, host)
+			}
 			continue
 		}
 		stack.Push(slot.Close)

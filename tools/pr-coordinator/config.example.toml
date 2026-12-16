@@ -59,6 +59,9 @@ yield_grace_minutes = 3
 # One check per attempt: exit 0 admits, exit 3 asks the train to try later.
 # ci_capacity = ["python3", "scripts/ci_capacity.py"]
 enqueue_retry_seconds = 15
+# Hours a submitted PR may wait outside the merge queue (auto-merge armed)
+# before the train turns auto-merge off and parks it (0: forever).
+auto_merge_hours = 24
 # First-parent main commits searched for a failing check's history before
 # refreshing a PR built on a red main that is green again.
 # main_history_commits = 10
@@ -87,6 +90,11 @@ required_statuses = ["local-ci/generic", "local-ci/linux-x64"]
 interval = 90
 idle_minutes = 45
 supervisor_idle_minutes = 30
+# Hours after its last report a working agent still makes its host busy,
+# unless remote-agent started it and it still runs (0: always).
+agent_stale_hours = 6
+# Minutes landing may be paused by locks/hold or locks/yield before an event.
+paused_minutes = 60
 # Optional additional GitHub issue search, e.g. 'label:efficiency'.
 queue_search = ""
 ignored_check_prefixes = ["local-ci/", "rerun"]
@@ -94,6 +102,18 @@ ignored_check_prefixes = ["local-ci/", "rerun"]
 [loops]
 supervise_seconds = 300
 collect_seconds = 60
+
+[retries]
+# A command refused after two identical failures may run again this many days
+# after the latest one (0: never). `pr-coord retry-reset PR` clears them now.
+expire_days = 7
+
+[retention]
+# collect drops the records of finished work once a day: the rows of PRs closed
+# this many days ago, and older logs, retry records, plans, markers and idle
+# event consumers (0: keep).
+closed_pr_days = 14
+file_days = 30
 
 [hosts.controller]
 display = "Controller"

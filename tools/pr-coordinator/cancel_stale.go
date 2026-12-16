@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 )
 
 func init() { registerCommand("cancel-stale", cancelStaleMain) }
@@ -106,11 +107,25 @@ func cancelStaleMain(args []string) int {
 
 func cancelStale(ctx context.Context) error {
 	repo := P.Repo
+	// Runs are listed before the PRs: a push in between then only makes an
+	// old run look current, never the new head's run look old.
+	var runs []workflowRun
+	for _, status := range []string{"queued", "in_progress"} {
+		var page struct {
+			WorkflowRuns []workflowRun `json:"workflow_runs"`
+		}
+		if err := cancelStaleDecode(ctx, &page, GhArgv("api",
+			fmt.Sprintf("repos/%s/actions/runs?event=pull_request&status=%s&per_page=100", repo, status))); err != nil {
+			return err
+		}
+		runs = append(runs, page.WorkflowRuns...)
+	}
 	var prs []openPR
-	if err := cancelStaleDecode(ctx, &prs, GhArgv("pr", "list", "--state", "open", "--limit", "100", "--json",
-		"number,headRefName,headRefOid,labels,author,isCrossRepository")); err != nil {
+	if err := cancelStaleDecode(ctx, &prs, GhArgv(openPRListing(
+		"number,headRefName,headRefOid,labels,author,isCrossRepository")...)); err != nil {
 		return err
 	}
+	openPRsComplete(len(prs))
 	heads := map[string]openPR{}
 	for _, p := range prs {
 		labels := p.labels()
@@ -121,28 +136,19 @@ func cancelStale(ctx context.Context) error {
 		heads[p.HeadRefName] = p
 	}
 	// 1. hosted pull_request runs on an old head of the same branch
-	for _, status := range []string{"queued", "in_progress"} {
-		var page struct {
-			WorkflowRuns []workflowRun `json:"workflow_runs"`
+	for _, r := range runs {
+		p, ok := heads[r.HeadBranch]
+		if !ok || strings.ToLower(r.repo()) != strings.ToLower(repo) || r.HeadSHA == p.HeadRefOid {
+			continue
 		}
-		if err := cancelStaleDecode(ctx, &page, GhArgv("api",
-			fmt.Sprintf("repos/%s/actions/runs?event=pull_request&status=%s&per_page=100", repo, status))); err != nil {
+		cancel, err := runCapture(ctx, GhArgv("run", "cancel", r.id()), ghTimeout)
+		if err != nil {
 			return err
 		}
-		for _, r := range page.WorkflowRuns {
-			p, ok := heads[r.HeadBranch]
-			if !ok || strings.ToLower(r.repo()) != strings.ToLower(repo) || r.HeadSHA == p.HeadRefOid {
-				continue
-			}
-			cancel, err := runCaptureIn(ctx, GhArgv("run", "cancel", r.id()), CmdOpts{})
-			if err != nil {
+		if cancel.Code == 0 {
+			if err := cancelStaleLog(ctx, fmt.Sprintf("stale: cancelled run %s (%s) for #%d old head %s",
+				r.id(), r.Name, p.Number, r.HeadSHA[:min(9, len(r.HeadSHA))])); err != nil {
 				return err
-			}
-			if cancel.Code == 0 {
-				if err := cancelStaleLog(ctx, fmt.Sprintf("stale: cancelled run %s (%s) for #%d old head %s",
-					r.id(), r.Name, p.Number, r.HeadSHA[:min(9, len(r.HeadSHA))])); err != nil {
-					return err
-				}
 			}
 		}
 	}
@@ -171,7 +177,7 @@ func cancelStale(ctx context.Context) error {
 		}
 		// only cancel when the certified commit is an ancestor of the new head (the head moved on)
 		main := P.Checkout
-		if _, err := runCaptureIn(ctx, []string{"git", "-C", main, "fetch", "-q", P.Remote, fmt.Sprintf("pull/%d/head", c.PR)}, CmdOpts{}); err != nil {
+		if _, err := runCaptureIn(ctx, []string{"git", "-C", main, "fetch", "-q", P.Remote, fmt.Sprintf("pull/%d/head", c.PR)}, CmdOpts{Timeout: 180 * time.Second}); err != nil {
 			return err
 		}
 		ancestor, err := runCaptureIn(ctx, []string{"git", "-C", main, "merge-base", "--is-ancestor", c.SHA, p.HeadRefOid}, CmdOpts{})

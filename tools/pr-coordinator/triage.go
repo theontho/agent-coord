@@ -15,9 +15,12 @@ import (
 	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
 
-func triageQ() string {
-	q := `
-query($n:Int!){repository(owner:"__OWNER__",name:"__REPO__"){pullRequest(number:$n){
+// triageBatch is how many PRs one GraphQL query asks for.
+const triageBatch = 10
+
+// triageQ is the query for PRs, each under the alias pN.
+func triageQ(numbers []int) string {
+	const fields = `
  number title isDraft author{login} mergeable mergeStateStatus headRefName headRefOid baseRefOid
  autoMergeRequest{enabledAt} mergeQueueEntry{state position}
  reviewThreads(first:100){nodes{isResolved}}
@@ -27,8 +30,12 @@ query($n:Int!){repository(owner:"__OWNER__",name:"__REPO__"){pullRequest(number:
  commits(last:1){nodes{commit{statusCheckRollup{state contexts(first:100){nodes{
    ... on StatusContext{context state}
    ... on CheckRun{name conclusion status}}}}}}}
-}}}`
-	return strings.ReplaceAll(strings.ReplaceAll(q, "__OWNER__", P.RepoOwner), "__REPO__", P.RepoName)
+`
+	var q strings.Builder
+	for _, n := range numbers {
+		fmt.Fprintf(&q, "p%d:pullRequest(number:%d){%s}", n, n, fields)
+	}
+	return P.GraphQL(q.String())
 }
 
 // triageGh runs gh and returns its standard output; a failed call is an
@@ -177,32 +184,38 @@ func triageStack(ctx context.Context, n int) *TriageStack {
 	return &TriageStack{Number: found.Number, Position: found.Position, Size: len(found.Members)}
 }
 
-func triageInfo(n int) (*TriageRow, error) {
-	return triageInfoContext(context.Background(), n)
+// triageRows reads the PRs' landing state, triageBatch per query.
+func triageRows(ctx context.Context, numbers []int) ([]*TriageRow, error) {
+	var rows []*TriageRow
+	for chunk := range slices.Chunk(numbers, triageBatch) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		out, err := triageGh("api", "graphql", "-f", "query="+triageQ(chunk))
+		if err != nil {
+			return nil, err
+		}
+		var resp struct {
+			Data struct {
+				Repository map[string]*triagePR `json:"repository"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(out), &resp); err != nil {
+			return nil, fmt.Errorf("PRs %v: %w", chunk, err)
+		}
+		for _, n := range chunk {
+			d := resp.Data.Repository[fmt.Sprintf("p%d", n)]
+			if d == nil {
+				return nil, fmt.Errorf("PR #%d not found", n)
+			}
+			rows = append(rows, triageRow(ctx, n, d))
+		}
+	}
+	return rows, nil
 }
 
-func triageInfoContext(ctx context.Context, n int) (*TriageRow, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	out, err := triageGh("api", "graphql", "-f", "query="+triageQ(), "-F", fmt.Sprintf("n=%d", n))
-	if err != nil {
-		return nil, err
-	}
-	var resp struct {
-		Data struct {
-			Repository struct {
-				PullRequest *triagePR `json:"pullRequest"`
-			} `json:"repository"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal([]byte(out), &resp); err != nil {
-		return nil, fmt.Errorf("PR #%d: %w", n, err)
-	}
-	d := resp.Data.Repository.PullRequest
-	if d == nil {
-		return nil, fmt.Errorf("PR #%d not found", n)
-	}
+// triageRow is the row of one PR of a query's reply.
+func triageRow(ctx context.Context, n int, d *triagePR) *TriageRow {
 	row := &TriageRow{
 		N:         n,
 		Title:     runePrefix(d.Title, 60),
@@ -265,13 +278,13 @@ func triageInfoContext(ctx context.Context, n int) (*TriageRow, error) {
 	if d.MergeQueueEntry != nil {
 		row.Queue = &d.MergeQueueEntry.State
 	}
-	return row, nil
+	return row
 }
 
 // triageTracked lists the open PRs by tracked authors or with a priority
 // label.
 func triageTracked() ([]int, error) {
-	out, err := triageGh("pr", "list", "--state", "open", "--limit", "100", "--json", "number,author,labels")
+	out, err := triageGh(openPRListing("number,author,labels")...)
 	if err != nil {
 		return nil, err
 	}
@@ -283,6 +296,7 @@ func triageTracked() ([]int, error) {
 	if err := json.Unmarshal([]byte(out), &prs); err != nil {
 		return nil, fmt.Errorf("pr list: %w", err)
 	}
+	openPRsComplete(len(prs))
 	var nums []int
 	for _, p := range prs {
 		tracked := p.Author != nil && P.Authors[p.Author.Login]
@@ -314,11 +328,11 @@ func triageMain(args []string) int {
 		}
 	}
 	slices.Sort(nums)
-	for _, n := range nums {
-		row, err := triageInfoContext(ctx, n)
-		if err != nil {
-			return commandFailed(ctx, err)
-		}
+	rows, err := triageRows(ctx, slices.Compact(nums))
+	if err != nil {
+		return commandFailed(ctx, err)
+	}
+	for _, row := range rows {
 		raw, err := state.Marshal(row)
 		if err != nil {
 			return commandFailed(ctx, err)

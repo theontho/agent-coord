@@ -952,7 +952,7 @@ func TestCertRemotePowerShellQuoting(t *testing.T) {
 func TestHostCommandOnPosixAndLocalHosts(t *testing.T) {
 	p := WithProject(t, "[hosts.p]\nssh = \"p\"\nshell_prefix = \"source ~/.env; \"\n[hosts.l]\n", "")
 	cmd, wd, err := hostCommand("p", []string{"make", "it's"}, "~/src dir")
-	if err != nil || wd != "" || strings.Join(cmd, " ") != `ssh -o BatchMode=yes -o ConnectTimeout=8 p source ~/.env; cd "$HOME"/'src dir' && make 'it'"'"'s'` {
+	if err != nil || wd != "" || strings.Join(cmd, " ") != `ssh -o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 p source ~/.env; cd "$HOME"/'src dir' && make 'it'"'"'s'` {
 		t.Fatal(cmd, wd, err)
 	}
 	cmd, wd, err = hostCommand("l", []string{"make"}, "")

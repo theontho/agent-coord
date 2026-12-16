@@ -203,6 +203,14 @@ func coordMain(argv []string) int {
 	case "answers":
 		return fail(coordAnswers())
 	}
+	var synced *coordSynced
+	if cmd == "sync" {
+		ctx, stop := signalContext()
+		defer stop()
+		if synced, err = coordFetch(ctx); err != nil {
+			return fail(err)
+		}
+	}
 	return fail(updateState(func(s *state.State) error {
 		switch cmd {
 		case "pr":
@@ -234,11 +242,7 @@ func coordMain(argv []string) int {
 		case "headline":
 			s.Headline = text
 		case "sync":
-			ctx, stop := signalContext()
-			defer stop()
-			if err := coordSync(ctx, s); err != nil {
-				return err
-			}
+			synced.apply(s)
 		}
 		coordRefresh(s)
 		return nil
@@ -302,7 +306,7 @@ func applyAgent(s *state.State, u agentUpdate) {
 	setIf(&g.Task, u.Task)
 	setIf(&g.Machine, u.Machine)
 	today := now[:10]
-	s.Agents = slices.DeleteFunc(s.Agents, func(g state.Agent) bool { return g.Status == "done" && g.At < today })
+	s.Agents = slices.DeleteFunc(s.Agents, func(g state.Agent) bool { return (g.Status == "done" || g.Status == "lost") && g.At < today })
 	s.Agents = lastN(s.Agents, maxAgents)
 }
 
@@ -380,8 +384,17 @@ func coordAnswers() error {
 	return nil
 }
 
-// coordSync refreshes the tracked PRs' titles and stages from GitHub.
-func coordSync(ctx context.Context, s *state.State) error {
+// coordSynced is what sync read from GitHub, before it takes the state lock.
+type coordSynced struct {
+	open  map[int]string // the tracked open PRs' titles
+	order []int
+	// stages are the stages of the recorded PRs that are no longer open,
+	// with the stage each had when it was looked up.
+	stages map[int]struct{ from, to string }
+}
+
+// coordFetch reads the tracked PRs' titles and stages from GitHub.
+func coordFetch(ctx context.Context) (*coordSynced, error) {
 	var listed []struct {
 		Number int    `json:"number"`
 		Title  string `json:"title"`
@@ -392,11 +405,10 @@ func coordSync(ctx context.Context, s *state.State) error {
 			Name string `json:"name"`
 		} `json:"labels"`
 	}
-	if err := ghJSON(ctx, &listed, "pr", "list", "--state", "open", "--limit", "100", "--json", "number,title,author,labels"); err != nil {
-		return err
+	if err := ghJSON(ctx, &listed, openPRListing("number,title,author,labels")...); err != nil {
+		return nil, err
 	}
-	open := map[int]string{}
-	var order []int
+	c := &coordSynced{open: map[int]string{}, stages: map[int]struct{ from, to string }{}}
 	for _, pr := range listed {
 		tracked := pr.Author.Login != "" && P.Authors[pr.Author.Login]
 		for _, l := range pr.Labels {
@@ -405,24 +417,30 @@ func coordSync(ctx context.Context, s *state.State) error {
 			}
 		}
 		if tracked {
-			if _, seen := open[pr.Number]; !seen {
-				order = append(order, pr.Number)
+			if _, seen := c.open[pr.Number]; !seen {
+				c.order = append(c.order, pr.Number)
 			}
-			open[pr.Number] = pr.Title
+			c.open[pr.Number] = pr.Title
 		}
 	}
-	var missing []int
-	for i := range s.PRs {
-		pr := &s.PRs[i]
-		if _, ok := open[pr.Number]; ok || pr.Stage == "merged" || pr.Stage == "closed" {
+	if !openPRsComplete(len(listed)) {
+		return c, nil // a PR that is not listed may still be open
+	}
+	s, err := loadState()
+	if err != nil {
+		return nil, err
+	}
+	var missing []state.PR
+	for _, pr := range s.PRs {
+		if _, ok := c.open[pr.Number]; ok || pr.Stage == "merged" || pr.Stage == "closed" {
 			continue
 		}
-		missing = append(missing, i)
+		missing = append(missing, pr)
 	}
+	stages := make([]string, len(missing))
 	if len(missing) > 0 {
-		stages := make([]string, len(missing))
 		if err := parallel(len(missing), 6, func(k int) error {
-			pr := &s.PRs[missing[k]]
+			pr := missing[k]
 			res, err := runCapture(ctx, GhArgv("pr", "view", strconv.Itoa(pr.Number), "--json", "state", "--jq", ".state"), ghTimeout)
 			if err != nil {
 				return err
@@ -430,20 +448,31 @@ func coordSync(ctx context.Context, s *state.State) error {
 			stages[k] = strings.ToLower(strings.TrimSpace(res.Stdout))
 			return nil
 		}); err != nil {
-			return err
-		}
-		for k, idx := range missing {
-			if stages[k] != "" {
-				s.PRs[idx].Stage = stages[k]
-			}
+			return nil, err
 		}
 	}
-	for _, n := range order {
+	for k, pr := range missing {
+		if stages[k] != "" {
+			c.stages[pr.Number] = struct{ from, to string }{pr.Stage, stages[k]}
+		}
+	}
+	return c, nil
+}
+
+// apply records what was read. A stage another command changed meanwhile
+// stays.
+func (c *coordSynced) apply(s *state.State) {
+	for i := range s.PRs {
+		pr := &s.PRs[i]
+		if stage, ok := c.stages[pr.Number]; ok && pr.Stage == stage.from {
+			pr.Stage = stage.to
+		}
+	}
+	for _, n := range c.order {
 		pr := find(&s.PRs, func(p *state.PR) bool { return p.Number == n }, func() state.PR { return state.PR{Number: n, Stage: "todo"} })
-		pr.Title = open[n]
+		pr.Title = c.open[n]
 	}
 	sortPRs(s.PRs)
-	return nil
 }
 
 func sortPRs(prs []state.PR) {

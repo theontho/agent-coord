@@ -7,7 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
+	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -24,16 +27,36 @@ const ghTimeout = 90 * time.Second
 var landingGh = ghCall
 
 func ghCall(ctx context.Context, timeout time.Duration, args ...string) (*Proc, error) {
-	return runCapture(ctx, GhArgv(args...), timeout)
+	r, err := runCapture(ctx, GhArgv(args...), timeout)
+	if err != nil && ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+		err = &unavailableError{"github-unavailable", err}
+	}
+	return r, err
 }
 
 // ghFailed is the error of a failed gh call: its standard error, or
 // fallback.
 func ghFailed(r *Proc, fallback string) error {
 	if msg := strings.TrimSpace(r.Stderr); msg != "" {
-		return errors.New(msg)
+		return ghError(errors.New(msg), msg)
 	}
 	return errors.New(fallback)
+}
+
+// outageRe matches what gh and git print when GitHub or the network, not
+// the request, is at fault.
+var outageRe = regexp.MustCompile(`(?i)rate limit|HTTP (?:429|5\d\d)|returned error: (?:429|5\d\d)|error connecting to|` +
+	`could not resolve host|no such host|temporary failure in name resolution|network is unreachable|` +
+	`connection (?:refused|reset|timed out|closed)|i/o timeout|handshake timeout|timed out|unexpected EOF|early EOF|` +
+	`could not read from remote repository|something went wrong while executing your query`)
+
+// ghError is err, marked unavailable when text (the command's output)
+// reports an outage.
+func ghError(err error, text string) error {
+	if outageRe.MatchString(text) {
+		return &unavailableError{"github-unavailable", err}
+	}
+	return err
 }
 
 // ghJSON runs gh and decodes its JSON output into v. A failed call and a
@@ -47,12 +70,31 @@ func ghJSON(ctx context.Context, v any, args ...string) error {
 		return ghFailed(r, "gh "+args[0]+" failed")
 	}
 	if msg := graphQLErrors(r.Stdout); msg != "" {
-		return errors.New(msg)
+		return ghError(errors.New(msg), msg)
 	}
 	if err := json.Unmarshal([]byte(r.Stdout), v); err != nil {
 		return fmt.Errorf("gh %s: %w", args[0], err)
 	}
 	return nil
+}
+
+// openPRLimit is how many open PRs the repository-wide listings ask for; gh
+// fetches them 100 at a time, so a higher limit costs nothing until needed.
+const openPRLimit = 1000
+
+// openPRListing is the argv of a listing of the open PRs with fields.
+func openPRListing(fields string) []string {
+	return []string{"pr", "list", "--state", "open", "--limit", strconv.Itoa(openPRLimit), "--json", fields}
+}
+
+// openPRsComplete reports whether a listing of n PRs is all of them, and
+// warns when it is not.
+func openPRsComplete(n int) bool {
+	if n < openPRLimit {
+		return true
+	}
+	fmt.Fprintf(app.Stderr, "pr-coord: there are more open PRs than the %d listed; the others are not seen\n", openPRLimit)
+	return false
 }
 
 // ghDo runs a gh command that changes something, showing its output, and
@@ -233,8 +275,29 @@ type CheckRow struct {
 	Link     string `json:"link"`
 }
 
+// checkInputs identifies the runs behind rows, so a rerun (a new job, with a
+// new link) is a changed input for the retry limit: the rows that neither
+// passed nor were skipped, or all of them when only the gate objects.
+func checkInputs(rows []CheckRow) []string {
+	var bad, all []string
+	for _, r := range rows {
+		id := strings.Join([]string{r.Workflow, r.Name, r.Bucket, r.Link}, " ")
+		all = append(all, id)
+		if r.Bucket != "pass" && r.Bucket != "skipping" {
+			bad = append(bad, id)
+		}
+	}
+	if len(bad) == 0 {
+		bad = all
+	}
+	slices.Sort(bad)
+	return bad
+}
+
 // landingChecks returns whether the PR's checks are ready, whether any is
-// pending, and the rows of gh pr checks.
+// pending, and the rows of gh pr checks. Output that is not a list of
+// checks (a rate limit, a gateway error, no checks reported yet) is an
+// error: it says nothing about the checks.
 func landingChecks(ctx context.Context, number int) (ready, pending bool, rows []CheckRow, err error) {
 	result, err := landingGh(ctx, ghTimeout, "pr", "checks", strconv.Itoa(number), "--json", "bucket,name,workflow,link")
 	if err != nil {
@@ -242,7 +305,11 @@ func landingChecks(ctx context.Context, number int) (ready, pending bool, rows [
 	}
 	var parsed []*CheckRow
 	if json.Unmarshal([]byte(result.Stdout), &parsed) != nil || parsed == nil || slices.Contains(parsed, nil) {
-		return false, false, nil, nil
+		msg := strings.TrimSpace(result.Stderr)
+		if msg == "" {
+			msg = fmt.Sprintf("exit status %d without a list of checks", result.Code)
+		}
+		return false, false, nil, &unavailableError{"github-unavailable", fmt.Errorf("gh pr checks %d: %s", number, msg)}
 	}
 	for _, r := range parsed {
 		rows = append(rows, *r)
@@ -311,28 +378,52 @@ func landingOwnerAuthored(pr *PullRequest) bool {
 	return pr.Author.Login == P.Owner && !pr.IsCrossRepository
 }
 
-// botAdmission is DATA/bot-admissions/PR.json: the exact head and branch a
-// bot PR was admitted to readiness at.
-type botAdmission struct {
+// headAdmission is DATA/bot-admissions/PR.json: the exact head and branch a
+// PR was admitted to readiness at. Every PR has one; the directory keeps the
+// name it had when only bot PRs did.
+type headAdmission struct {
 	Head   string `json:"head"`
 	Branch string `json:"branch"`
 }
 
-func landingBotAdmission(pr int) string {
+func landingAdmissionPath(pr int) string {
 	return filepath.Join(P.Data, "bot-admissions", fmt.Sprintf("%d.json", pr))
 }
 
-// landingBotAdmitted: only allowlisted bots need a local record of exact-head
-// readiness admission.
-func landingBotAdmitted(number int, pr *PullRequest) bool {
-	if !landingAllowedBot(pr) {
+// landingRecordAdmission records that the PR's review and certification
+// evidence was accepted at head.
+func landingRecordAdmission(pr int, head, branch string) error {
+	path := landingAdmissionPath(pr)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	return state.WriteJSON(path, headAdmission{Head: head, Branch: branch})
+}
+
+// landingDropAdmission forgets the PR's admission.
+func landingDropAdmission(pr int) error {
+	if err := os.Remove(landingAdmissionPath(pr)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// landingAdmitted reports whether the PR's current head was admitted.
+func landingAdmitted(number int, pr *PullRequest) bool {
+	var admitted headAdmission
+	if state.ReadJSON(landingAdmissionPath(number), &admitted) == nil &&
+		admitted == (headAdmission{Head: pr.HeadRefOid, Branch: pr.HeadRefName}) {
 		return true
 	}
-	var admitted botAdmission
-	if state.ReadJSON(landingBotAdmission(number), &admitted) != nil {
+	if !landingOwnerAuthored(pr) {
 		return false
 	}
-	return admitted == botAdmission{Head: pr.HeadRefOid, Branch: pr.HeadRefName}
+	// Owner PRs registered before they needed a record were handed to the
+	// train at an exact head; registering now requires the admission.
+	rows, err := trainRead()
+	return err == nil && pr.HeadRefOid != "" && hasTrainRow(rows, func(r *state.TrainEntry) bool {
+		return r.PR == number && r.Head == pr.HeadRefOid && !trainParked(r.Stage)
+	})
 }
 
 // EligibleOpts are landingEligible's options.
@@ -467,14 +558,18 @@ func landingMergeable(ctx context.Context, pr *PullRequest, readinessPassed bool
 	return landingOnlyFailedCertifications(ctx, pr.HeadRefOid)
 }
 
-// landingPaused reports a yield or hold marker.
-func landingPaused() bool {
-	for _, name := range []string{"yield", "hold"} {
-		if Exists(filepath.Join(P.Data, "locks", name)) {
-			return true
-		}
+// landingPaused reports a hold or a live yield marker.
+func landingPaused() bool { return landingPause() != "" }
+
+// landingPause is the name of the marker that pauses landing, if any.
+func landingPause() string {
+	if Exists(filepath.Join(P.Data, "locks", "hold")) {
+		return "hold"
 	}
-	return false
+	if fi, err := os.Stat(yieldRunnersYield()); err == nil && !yieldRunnersStale(fi) {
+		return "yield"
+	}
+	return ""
 }
 
 // EnqueueResult is the outcome of an enqueue attempt.
@@ -581,7 +676,7 @@ func landingStackEnqueue(ctx context.Context, pr int, head string, stack *Stack,
 		o := DefaultEligible()
 		o.Stack = fresh
 		if !landingEligible(current, o) ||
-			!landingBotAdmitted(pr, current) ||
+			!landingAdmitted(pr, current) ||
 			!landingReviewed(current) ||
 			current.MergeQueueEntry != nil ||
 			current.AutoMergeRequest != nil ||
@@ -671,7 +766,7 @@ func landingEnqueueResult(ctx context.Context, number int, head string, priority
 	if err != nil {
 		return 0, "", "", err
 	}
-	if !landingEligible(before, o) || (!priority && !landingBotAdmitted(number, before)) || before.HeadRefOid != head {
+	if !landingEligible(before, o) || (!priority && !landingAdmitted(number, before)) || before.HeadRefOid != head {
 		return EnqueueStopped, "", "PR head or eligibility changed", nil
 	}
 	if !priority && landingPaused() {
@@ -684,7 +779,7 @@ func landingEnqueueResult(ctx context.Context, number int, head string, priority
 	if !ready {
 		var parts []string
 		for _, row := range rows {
-			parts = append(parts, row.Name+": "+row.Bucket)
+			parts = append(parts, strings.TrimSpace(row.Name+": "+row.Bucket+" "+row.Link))
 		}
 		summary := strings.Join(parts, ", ")
 		if summary == "" {
@@ -696,7 +791,7 @@ func landingEnqueueResult(ctx context.Context, number int, head string, priority
 	if err != nil {
 		return 0, "", "", err
 	}
-	if !landingEligible(info, o) || (!priority && !landingBotAdmitted(number, info)) || !landingReviewed(info) || info.HeadRefOid != head {
+	if !landingEligible(info, o) || (!priority && !landingAdmitted(number, info)) || !landingReviewed(info) || info.HeadRefOid != head {
 		return EnqueueStopped, "", "PR head, eligibility or review changed", nil
 	}
 	if info.MergeQueueEntry != nil {
@@ -708,11 +803,10 @@ func landingEnqueueResult(ctx context.Context, number int, head string, priority
 	}
 	if !mergeable {
 		// GitHub can still be computing mergeability just after a head update.
-		outcome := EnqueueStopped
 		if info.Mergeable == "UNKNOWN" {
-			outcome = EnqueueRecheck
+			return 0, "", "", &unavailableError{"github-unavailable", errors.New("GitHub has not computed the PR's mergeability yet")}
 		}
-		return outcome, "mergeability", fmt.Sprintf("PR mergeability: %s (%s)", info.Mergeable, info.MergeStateStatus), nil
+		return EnqueueStopped, "mergeability", fmt.Sprintf("PR mergeability: %s (%s)", info.Mergeable, info.MergeStateStatus), nil
 	}
 	if stack != nil {
 		if info.AutoMergeRequest != nil {

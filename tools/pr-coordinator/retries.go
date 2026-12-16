@@ -3,12 +3,16 @@ package main
 // Persistent, per-project limit on repeating a failed action unchanged.
 // An action's key hashes the command and all its inputs; DATA/retries/KEY.json
 // records the logs of its failures by class, and a third attempt is refused
-// once any class has failed twice.
+// once any class has failed twice. Records expire some days after their
+// latest failure (the file's modification time), and `retry-reset` clears a
+// PR's. Failures to reach GitHub or a host are not recorded at all.
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -16,8 +20,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
@@ -73,6 +79,9 @@ func (r *Retry) read() (RetryRecord, error) {
 	var record RetryRecord
 	if err := state.ReadJSON(r.Path, &record); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
+	}
+	if fi, err := os.Stat(r.Path); err == nil && retryExpired(fi.ModTime()) {
+		record = nil
 	}
 	if record == nil {
 		record = RetryRecord{}
@@ -141,6 +150,126 @@ func (r *Retry) Record(kind, detail string) (string, error) {
 		}
 	}
 	return logs[len(logs)-1], nil
+}
+
+// retryExpired reports a record whose latest failure is older than
+// retries.expire_days (0: never).
+func retryExpired(latest time.Time) bool {
+	days := P.Cfg.Retries.ExpireDays
+	return days > 0 && app.Clock.Now().Sub(latest) > time.Duration(days*24*float64(time.Hour))
+}
+
+// unavailableError reports that GitHub or a host could not be reached or
+// did not answer. It says nothing about the action attempted, so it is
+// retried and never counted as one of the action's failures.
+type unavailableError struct {
+	class string
+	err   error
+}
+
+func (e *unavailableError) Error() string        { return e.err.Error() }
+func (e *unavailableError) Unwrap() error        { return e.err }
+func (e *unavailableError) FailureClass() string { return e.class }
+
+// unavailable reports an error that is an *unavailableError.
+func unavailable(err error) bool {
+	var u *unavailableError
+	return errors.As(err, &u)
+}
+
+// retryLogRe matches the first line of a failure's log: its time, the
+// command and the inputs the record is named by.
+var retryLogRe = regexp.MustCompile(`\A\S+ (\S+) (\{.*\})\n`)
+
+// retryRecordOf reads the command and PR a record is about from its logs
+// (0 when they do not say: rt records have no PR).
+func retryRecordOf(record RetryRecord) (command string, pr int) {
+	for _, logs := range record {
+		for _, log := range logs {
+			text, err := os.ReadFile(log)
+			if err != nil {
+				continue
+			}
+			m := retryLogRe.FindSubmatch(text)
+			var inputs struct {
+				PR int `json:"pr"`
+			}
+			if m != nil && json.Unmarshal(m[2], &inputs) == nil {
+				return string(m[1]), inputs.PR
+			}
+		}
+	}
+	return "", 0
+}
+
+// retryReset deletes the PR's retry records, keeping their logs, and
+// returns the commands they limited.
+func retryReset(pr int) ([]string, error) {
+	paths, err := filepath.Glob(filepath.Join(P.Data, "retries", "*.json"))
+	if err != nil {
+		return nil, err
+	}
+	var commands []string
+	for _, path := range paths {
+		key := strings.TrimSuffix(filepath.Base(path), ".json")
+		err := func() error {
+			release, err := lockFile(filepath.Join(P.Data, "locks", "retry-"+key+".lock"), true)
+			if err != nil {
+				return err
+			}
+			defer release()
+			var record RetryRecord
+			if err := readOptionalJSON(path, &record); err != nil {
+				return err
+			}
+			command, of := retryRecordOf(record)
+			if of != pr {
+				return nil
+			}
+			commands = append(commands, command)
+			return os.Remove(path)
+		}()
+		if err != nil {
+			return commands, err
+		}
+	}
+	slices.Sort(commands)
+	return commands, nil
+}
+
+func init() { registerCommand("retry-reset", retryResetMain) }
+
+// retryResetMain is the retry-reset command.
+func retryResetMain(args []string) int {
+	cl := newCommandLine("retry-reset", "PR", localDesc("retry-reset"))
+	by := cl.String("by", cmp.Or(app.Getenv("USER"), app.Getenv("USERNAME"), "unknown"), "`who` resets the records, for the log")
+	rest, err := cl.Parse(args)
+	if err == nil {
+		err = wantArgs(rest, 1, 1, "PR")
+	}
+	var pr int
+	if err == nil {
+		pr, err = positionalInt("PR", rest[0])
+	}
+	if err == nil && pr < 1 {
+		err = usagef("provide a positive PR number")
+	}
+	if err != nil {
+		return cl.Fail(err)
+	}
+	commands, err := retryReset(pr)
+	if len(commands) > 0 {
+		records := "records"
+		if len(commands) == 1 {
+			records = "record"
+		}
+		text := fmt.Sprintf("#%d: %s cleared %d retry %s (%s)", pr, *by, len(commands), records, strings.Join(slices.Compact(slices.Clone(commands)), ", "))
+		recordState(func(s *state.State) { applyLog(s, text) })
+		fmt.Fprintln(app.Stdout, text)
+	} else if err == nil {
+		fmt.Fprintf(app.Stdout, "#%d has no retry records\n", pr)
+	}
+	return fail(err)
 }
 
 // failureClass names an error's failure class for Record: the class an

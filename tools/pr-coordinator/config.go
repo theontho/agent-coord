@@ -238,7 +238,14 @@ func (p *Project) SSH(key string) []string {
 	if host.SSH == "" {
 		return nil
 	}
-	return []string{"ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", host.SSH}
+	return sshArgv(host.SSH)
+}
+
+// sshArgv is the ssh argv prefix for an alias. The keepalives end a
+// connection whose host went away (a sleeping laptop) after about a minute.
+func sshArgv(alias string) []string {
+	return []string{"ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
+		"-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4", alias}
 }
 
 // Reachable is true for local hosts and SSH hosts that answer in time.

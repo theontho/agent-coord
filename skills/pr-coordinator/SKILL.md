@@ -10,7 +10,8 @@ metadata:
 # PR coordinator
 
 Use when the owner asks to coordinate work across machines. Keep one
-coordinator per project. An implementer handles one existing PR; don't open new
+coordinator per project (`run --landing` refuses to start while another
+machine's does this). An implementer handles one existing PR; don't open new
 issues or PRs as part of a landing assignment.
 
 ## Two phases: land the backlog, then work the issue queue
@@ -43,7 +44,10 @@ every machine staffed with implementer or long-run work suited to its hardware.
   `app/<login>` and same-repository head branch targeting the configured
   base). Start with `finish-draft PR`; it converts an unadmitted ready bot PR
   to draft and applies the same review, certification, readiness and merge
-  gates. Use `finish-draft` again if the head changes.
+  gates.
+- A PR lands only at the head whose review and certification were accepted. A
+  commit pushed after readiness or handoff parks the train entry: get the new
+  head reviewed, then use `finish-draft` again.
 
 ## Coordinator setup
 
@@ -97,6 +101,8 @@ every machine staffed with implementer or long-run work suited to its hardware.
   it unchanged again. Diagnose or change approach (partial repair, another
   source or host, smaller repro), or escalate with both logs. `pr-coord`
   enforces this for `cert`, `rt` and train actions, pointing to both logs.
+  After a fix its inputs do not show (a repaired host, a changed secret), run
+  `pr-coord retry-reset --by NAME PR`.
   Rerun CI only for confirmed infrastructure loss; file a flake issue for any
   rerun-only pass.
 - Before every push, run the nearest tests for all changed files (`pr-coord

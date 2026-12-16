@@ -260,7 +260,9 @@ func collectHostsMain(args []string) int {
 	if controller == nil && len(hosts) > 0 {
 		controller = collectHostsLeases(nil)
 	}
+	agents := collectHostsAgents(hosts)
 	return fail(updateState(func(s *state.State) error {
+		agents.apply(s)
 		s.Hosts = hosts
 		s.ControllerLocks = nil
 		if controller != nil {

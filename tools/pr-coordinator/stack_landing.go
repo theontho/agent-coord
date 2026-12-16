@@ -77,7 +77,7 @@ func stackAPI(ctx context.Context, path string, timeout time.Duration, args ...s
 		if diagnostic == "" {
 			diagnostic = "invalid HTTP response"
 		}
-		return 0, nil, nil, &StackError{msg: path + ": " + diagnostic}
+		return 0, nil, nil, &StackError{msg: path + ": " + diagnostic, err: ghError(nil, diagnostic)}
 	}
 	return status, headers, body, nil
 }
@@ -157,7 +157,8 @@ func stackRead(ctx context.Context, path string) (json.RawMessage, error) {
 		return nil, err
 	}
 	if status != 200 {
-		return nil, stackErrorf("%s: HTTP %d: %s", path, status, stackMessage(body))
+		msg := fmt.Sprintf("%s: HTTP %d: %s", path, status, stackMessage(body))
+		return nil, &StackError{msg: msg, err: ghError(nil, msg)}
 	}
 	return body, nil
 }

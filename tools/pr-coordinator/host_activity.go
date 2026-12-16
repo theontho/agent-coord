@@ -16,13 +16,17 @@ func hostActivityProbeWindow(project *Project) float64 {
 }
 
 // hostActivityBusyHosts returns the set of busy host keys.
-func hostActivityBusyHosts(s *state.State, hosts []*config.Host) map[string]bool {
+func hostActivityBusyHosts(s *state.State, cfg *config.Config) map[string]bool {
+	var hosts []*config.Host
+	if cfg != nil {
+		hosts = cfg.Hosts
+	}
 	active := map[string]bool{}
 	for _, name := range s.ControllerLocks {
 		active[casefold(name)] = true
 	}
-	for _, g := range s.Agents {
-		if g.Machine != "" && (g.Status == "working" || g.Status == "waiting") {
+	for i := range s.Agents {
+		if g := &s.Agents[i]; g.Machine != "" && agentWorking(g) && !agentStale(g, cfg) {
 			active[casefold(strings.TrimSpace(g.Machine))] = true
 		}
 	}
@@ -64,7 +68,7 @@ func hostActivityBusyHosts(s *state.State, hosts []*config.Host) map[string]bool
 // busy hosts; it is called under the state lock. Only a fresh host probe
 // (observedAt != nil) can start an episode's clock.
 func hostActivityUpdateIdle(s *state.State, project *Project, observedAt *float64) map[string]bool {
-	busy := hostActivityBusyHosts(s, project.Cfg.Hosts)
+	busy := hostActivityBusyHosts(s, project.Cfg)
 	if s.HostIdle == nil {
 		s.HostIdle = map[string]*state.IdleEpisode{}
 	}

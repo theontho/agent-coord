@@ -45,7 +45,8 @@ pr-coord --project project run --landing        # also supervise, train, yield, 
 ```
 
 Use one foreground `run` per project in a managed terminal or service. It stops
-the other children if any exits, and stops its children on Ctrl-C or SIGTERM.
+the other children if any exits, and stops its children on Ctrl-C, SIGTERM or a
+closed terminal; if it is killed outright they notice and stop themselves.
 Alternatively run `dashboard`, `collect`, `event-collect`, `supervise`, and `train run`
 separately. `collect --mutate` explicitly enables yield/stale cancellation;
 `collect --once` and `supervise --once` run one cycle. Monitor foreground errors
@@ -172,6 +173,33 @@ Spot, honor the approved spending cap, and verify resource deletion afterwards.
   The selector returns a JSON list of test paths or `"all"` when narrowing
   is unsafe. A missing or failing selector is not a passing local gate.
 
+- **One coordinator per repository:** `run --landing` holds a 15-minute lease in
+  the repository itself, the ref `refs/coord/leader/BASE`, and renews it every 5
+  minutes. A second machine's `run --landing` for the same base branch refuses
+  to start while the lease is live, and a coordinator that finds it taken (after
+  a long sleep, say) stops. The ref names its holder by a hash, not the host. A
+  clean stop removes it; after a crash the same machine can restart at once and
+  another within 15 minutes. If the ref cannot be read or pushed, landing goes on
+  with a warning. `supervise`, `train run` and `collect --mutate` started by
+  themselves, and versions without the lease, do not check it.
+- **Retention:** once a day `collect` runs `prune`. It drops the dashboard and
+  train rows of PRs that have been merged or closed for
+  `[retention] closed_pr_days` (default `14`), the `refs/coord` refs of closed
+  PRs, and whatever is older than `file_days` (default `30`) among certification
+  and retry logs, retry records, certification plans, admissions, per-PR markers
+  and locks, and event consumers other than `supervisor`. Files of open PRs and
+  logs that a retry record names stay; `archive/` and other files are never
+  touched. `0` keeps everything. A weekly report for an older week then lacks
+  its certification logs.
+- **Rate limits:** when GitHub limits the rate, `supervise` waits and `collect`
+  only probes hosts for 5 minutes, or twice as long as the last time (up to 20
+  minutes) if the limit persists.
+- **Pauses:** `locks/hold` (manual, never expires) and `locks/yield` in the
+  data directory pause landing. `yield-runners` writes `locks/yield` while a
+  priority PR waits for runners and refreshes it on every pass; a marker it
+  has not refreshed for 30 minutes no longer pauses anything, and one event
+  says so. Another event reports a pause that has lasted
+  `[events] paused_minutes` (default `60`).
 - **Idle hosts:** `[events] idle_minutes` (default `45`) is the minimum time a
   host must be observed reachable without working or waiting dashboard agents,
   held `agent-coord` leases (including PID-file or unit holds during a restart),
@@ -181,7 +209,11 @@ Spot, honor the approved spending cap, and verify resource deletion afterwards.
   its name matches the host key, display, SSH/process probe alias, or an entry in
   `[hosts.HOST] aliases`. The worker does not need its own `agent-coord`.
   Report agents with `pr-coord agent --machine HOST NAME STATUS` using the host key, display name,
-  or SSH alias. The host collector supplies the observations; `event-collect` does
+  or SSH alias. The collector asks tmux or the Windows agent folders about the
+  agents `remote-agent` started and marks one that is gone without having
+  reported an end `lost`. Any other agent stops counting as work, and is shown
+  as stale, `[events] agent_stale_hours` (default `6`, `0` never) after its last
+  report; a long-running agent should report now and then. The host collector supplies the observations; `event-collect` does
   not probe the hosts itself. Enable `agent_coord = true` on hosts whose leases
   should be collected; hosts without a workload probe get a reachability check.
   An offline host is not idle. If a configured `agent-coord` probe fails,
@@ -213,7 +245,8 @@ Spot, honor the approved spending cap, and verify resource deletion afterwards.
   unadmitted non-draft PR to draft unless it is paused, enqueued, or has
   auto-merge enabled. It then uses the normal exact-head review, certification,
   and readiness gates. `handoff`, `train add`, and `train retry` can resume an
-  already admitted bot head; a new head needs `finish-draft` again. The
+  already admitted bot head; a new head needs `finish-draft` again (see
+  **Exact-head admission**). The
   supervisor does not automatically adopt bot PRs. Required checks, any
   GitHub workflow-run approvals, and merge-queue requirements still apply.
 - **Landing:** `lane.generated` is a list of full-path regexes, with ordered
@@ -243,6 +276,11 @@ Spot, honor the approved spending cap, and verify resource deletion afterwards.
   transient enqueue rejection once after `landing.enqueue_retry_seconds`
   (default 15), using the same head and fresh review and CI evidence. A launch
   hold, head change or known failed merge-group check is not a reason to retry.
+  After submitting a PR the train keeps watching it. If its head changes before
+  it merges, the train turns auto-merge off and parks the entry. A PR that
+  stays outside the merge queue for `landing.auto_merge_hours` (default 24; 0
+  waits forever) is parked the same way, and a closed PR ends the wait. If a PR
+  merged at another head than the reviewed one, the train asks about it.
 - **Hosts:** entries have a key, display text, SSH alias (omitted for local),
   platform, core count, roles, checkout, `windows` and `agent_coord`. Use
   `cert_priority` for a host's preferred layer and `slots` for its concurrency.
@@ -337,7 +375,21 @@ Spot, honor the approved spending cap, and verify resource deletion afterwards.
   ready run with `drafts.ready_run_suffix` (default `/ ready`). Drafted,
   closed, merged, changed-head, or conflicting PRs no longer hold that slot
   (GitHub starts no `pull_request` run for a PR without a merge ref).
-  If interrupted after readiness, rerun `finish-draft PR` to recover train
+- **Exact-head admission:** the train and the supervisor enqueue a PR only at a
+  head recorded in `bot-admissions/PR.json` (named for the bot PRs that first
+  had one). `finish-draft` writes the record when review and certification of
+  that head have settled, just before it marks the PR ready. An owner PR that
+  was made ready some other way is admitted by `handoff`, `train add`,
+  `train retry` or the supervisor when its current head has a settled
+  exact-head review, no failed or pending certification, and (without a ready
+  router) its `drafts.required_statuses`. Otherwise those commands refuse it,
+  the supervisor notes it on the dashboard, and `finish-draft PR` requests the
+  review and waits for it without returning the PR to draft. A commit pushed
+  after the handoff parks the train entry; review the new head and run
+  `finish-draft` again. `land-asap` PRs are the exception: the label itself
+  authorizes the enqueue. Train entries that were active at a recorded head
+  before owner PRs had records stay admitted at that head.
+- **Recovery:** if interrupted after readiness, rerun `finish-draft PR` to recover train
   registration, or use `handoff PR` for an already-ready PR. After fixing the
   cause of a blocked entry, rerun any of those commands or use `train add PR`
   or `train retry PR`. `retry` requires a blocked entry; `add` can also
@@ -368,7 +420,17 @@ Spot, honor the approved spending cap, and verify resource deletion afterwards.
   (for example the head, test command, or cert host) after diagnosing the logs.
   A cert controller's busy response can trigger at most one automatic retry
   on the same inputs. Optional hosts that are offline or reserved and
-  `rt --admit-now` capacity declines are not failed executions.
+  `rt --admit-now` capacity declines are not failed executions. Nor are
+  failures to reach GitHub (rate limits, HTTP 429 and 5xx, timeouts, no checks
+  reported yet, mergeability not computed yet) or a host (`ssh` exit status
+  255): the train keeps retrying those for an hour, then parks the entry
+  without counting a failure. Failed and timed-out PR checks are identified by
+  their job links, so checks that were rerun count as a changed input. Records
+  expire `retries.expire_days` (default 7) after their latest failure.
+  `pr-coord retry-reset [--by NAME] PR` clears a PR's records after a fix the
+  inputs do not show, such as a repaired host; it keeps the logs and notes who
+  did it in the coordinator log. Remote test (`rt`) records name no PR: change
+  their command or let them expire.
 - **Remote implementers:** opt a host in with `remote_agents = true` and
   configure `[remote_agents]` with `command` (agent argv before `-p PROMPT`),
   `report` (reporter argv, run on the host), and an optional `runbook` file.
@@ -485,6 +547,15 @@ Spot, honor the approved spending cap, and verify resource deletion afterwards.
     from another machine; the holder refuses such clients. A runtime that
     keeps its own sign-in (e.g. Claude Code's credentials file in the
     user's profile) needs no `agent-env`.
+- **Interrupted work:** when a remote test, a certification or one of their
+  preparation hooks times out, is interrupted or loses its connection, the
+  coordinator ends the command and the programs it started (SIGTERM, then
+  SIGKILL) before it releases the host's lock or runs cleanup hooks. On a
+  POSIX host this takes a second `ssh`, which signals the process group the
+  command recorded in `${TMPDIR:-/tmp}/pr-coord-job-*`; if that fails, a
+  message names the host to check. Two cases are not covered: a command on a
+  Windows host, and a program that `certification.remote_command` itself
+  starts on the worker, which that command or a cleanup hook must stop.
 - **Remote tests:** `rt HOST WORKTREE -- COMMAND ...` sends the current
   worktree, including uncommitted changes, to the configured SSH worker. Only
   point this at trusted machines. `remote_tests.prepare` must provision the

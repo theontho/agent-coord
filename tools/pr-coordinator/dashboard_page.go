@@ -699,13 +699,17 @@ func boolInt(b bool) int {
 	return 0
 }
 
-var dashboardAgentColors = map[string]string{"working": "#1565c0", "waiting": "#455a64", "done": "#2e7d32", "blocked": "#c62828"}
+var dashboardAgentColors = map[string]string{"working": "#1565c0", "waiting": "#455a64", "done": "#2e7d32", "blocked": "#c62828", "lost": "#c62828"}
 
 // agentTables is the agents at work by status and the finished ones.
 func (d *dashboardData) agentTables() (active, finished string, finishedCount int) {
 	row := func(g state.Agent) string {
+		status, color := g.Status, colorOr(dashboardAgentColors, g.Status)
+		if agentStale(&g, P.Cfg) {
+			status, color = status+" (stale)", "#757575"
+		}
 		return fmt.Sprintf("<tr><td>%s</td><td><span class=tag style='background:%s'>%s</span></td>",
-			esc(g.Name), colorOr(dashboardAgentColors, g.Status), esc(g.Status)) +
+			esc(g.Name), color, esc(status)) +
 			fmt.Sprintf("<td>%s</td><td>%s</td><td>%s</td><td><small>%s</small></td></tr>",
 				esc(g.PR), esc(g.Task), esc(g.Machine), esc(g.At))
 	}
@@ -716,6 +720,7 @@ func (d *dashboardData) agentTables() (active, finished string, finishedCount in
 		{"working", "Working"},
 		{"waiting", "Waiting (CI, review, lane, certification)"},
 		{"blocked", "Blocked"},
+		{"lost", "Lost (stopped without a report)"},
 	} {
 		var gs []state.Agent
 		for _, g := range agents {

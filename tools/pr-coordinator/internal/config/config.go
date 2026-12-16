@@ -60,6 +60,8 @@ type Config struct {
 	RemoteAgents  RemoteAgents  `toml:"remote_agents"`
 	Events        Events        `toml:"events"`
 	Loops         Loops         `toml:"loops"`
+	Retries       Retries       `toml:"retries"`
+	Retention     Retention     `toml:"retention"`
 	Efficiency    Efficiency    `toml:"efficiency"`
 	Certification Certification `toml:"certification"`
 	RemoteTests   RemoteTests   `toml:"remote_tests"`
@@ -145,13 +147,17 @@ type Landing struct {
 	PRChecksReady       Command             `toml:"pr_checks_ready"`
 	CICapacity          Command             `toml:"ci_capacity"`
 	EnqueueRetrySeconds float64             `toml:"enqueue_retry_seconds"`
-	MainHistoryCommits  int                 `toml:"main_history_commits"`
-	QuickTests          []string            `toml:"quick_tests"`
-	QuickGate           Command             `toml:"quick_gate"`
-	QuickHost           string              `toml:"quick_host"`
-	QuickLocalPrefix    Command             `toml:"quick_local_prefix"`
-	Provision           Command             `toml:"provision"`
-	Regenerate          Command             `toml:"regenerate"`
+	// AutoMergeHours is how long a submitted PR may wait outside the merge
+	// queue (0: forever). It is no input of a landing attempt, so it stays
+	// out of the retry fingerprints.
+	AutoMergeHours     float64  `toml:"auto_merge_hours" json:"-"`
+	MainHistoryCommits int      `toml:"main_history_commits"`
+	QuickTests         []string `toml:"quick_tests"`
+	QuickGate          Command  `toml:"quick_gate"`
+	QuickHost          string   `toml:"quick_host"`
+	QuickLocalPrefix   Command  `toml:"quick_local_prefix"`
+	Provision          Command  `toml:"provision"`
+	Regenerate         Command  `toml:"regenerate"`
 }
 
 // Drafts is [drafts].
@@ -178,10 +184,15 @@ type RemoteAgents struct {
 
 // Events is [events].
 type Events struct {
-	Interval              int    `toml:"interval"`
-	IdleMinutes           int    `toml:"idle_minutes"`
-	SupervisorIdleMinutes int    `toml:"supervisor_idle_minutes"`
-	QueueSearch           string `toml:"queue_search"`
+	Interval              int `toml:"interval"`
+	IdleMinutes           int `toml:"idle_minutes"`
+	SupervisorIdleMinutes int `toml:"supervisor_idle_minutes"`
+	// AgentStaleHours is how long after its last report a working agent still
+	// makes its host busy, unless its launcher confirms it runs (0: always).
+	AgentStaleHours float64 `toml:"agent_stale_hours"`
+	// PausedMinutes is how long landing may be paused before an event says so.
+	PausedMinutes int    `toml:"paused_minutes"`
+	QueueSearch   string `toml:"queue_search"`
 	// IgnoredCheckPrefixes defaults (nil) to the certification status prefix.
 	IgnoredCheckPrefixes []string `toml:"ignored_check_prefixes"`
 	KnownChecks          []string `toml:"known_checks"`
@@ -191,6 +202,20 @@ type Events struct {
 type Loops struct {
 	SuperviseSeconds float64 `toml:"supervise_seconds"`
 	CollectSeconds   float64 `toml:"collect_seconds"`
+}
+
+// Retries is [retries].
+type Retries struct {
+	// ExpireDays is how long after its latest failure a retry record still
+	// refuses an unchanged attempt (0: always).
+	ExpireDays float64 `toml:"expire_days"`
+}
+
+// Retention is [retention]: how many days prune keeps the records of
+// finished work (0: forever).
+type Retention struct {
+	ClosedPRDays float64 `toml:"closed_pr_days"`
+	FileDays     float64 `toml:"file_days"`
 }
 
 // Efficiency is [efficiency].
@@ -509,6 +534,7 @@ func Default() *Config {
 			AggregateChecks:     []string{"required"},
 			YieldGraceMinutes:   3,
 			EnqueueRetrySeconds: 15,
+			AutoMergeHours:      24,
 			MainHistoryCommits:  10,
 		},
 		Drafts: Drafts{
@@ -520,8 +546,10 @@ func Default() *Config {
 			IdleSeconds:        480,
 			WatchTimeout:       21600,
 		},
-		Events:     Events{Interval: 90, IdleMinutes: 45, SupervisorIdleMinutes: 30},
+		Events:     Events{Interval: 90, IdleMinutes: 45, SupervisorIdleMinutes: 30, PausedMinutes: 60, AgentStaleHours: 6},
 		Loops:      Loops{SuperviseSeconds: 300, CollectSeconds: 60},
+		Retries:    Retries{ExpireDays: 7},
+		Retention:  Retention{ClosedPRDays: 14, FileDays: 30},
 		Efficiency: Efficiency{IdleGapMinutes: 30, CopilotDir: "~/.copilot"},
 		Certification: Certification{
 			ReadyRouterFormat: "json",
@@ -766,7 +794,7 @@ func (c *Config) Validate() error {
 	for _, e := range []struct {
 		key string
 		n   int
-	}{{"idle_minutes", c.Events.IdleMinutes}, {"supervisor_idle_minutes", c.Events.SupervisorIdleMinutes}, {"interval", c.Events.Interval}} {
+	}{{"idle_minutes", c.Events.IdleMinutes}, {"supervisor_idle_minutes", c.Events.SupervisorIdleMinutes}, {"paused_minutes", c.Events.PausedMinutes}, {"interval", c.Events.Interval}} {
 		if e.n < 1 {
 			errs = append(errs, fmt.Errorf("events.%s must be a positive integer", e.key))
 		}

@@ -138,7 +138,8 @@ type Cmd struct {
 	Stdin          io.Reader
 	Stdout, Stderr io.Writer
 	// NewSession starts the program in its own session (process group), so
-	// Signal reaches its children too.
+	// Signal reaches its children too, and cancelling the start context ends
+	// the whole group: SIGTERM, then SIGKILL after groupGrace.
 	NewSession bool
 }
 
@@ -173,6 +174,9 @@ func RunCmd(ctx context.Context, r Runner, c *Cmd) (int, error) {
 // ExecRunner runs real programs with os/exec.
 type ExecRunner struct{}
 
+// groupGrace is how long a cancelled process group may take to stop.
+const groupGrace = 10 * time.Second
+
 // Start implements Runner.
 func (ExecRunner) Start(ctx context.Context, c *Cmd) (Process, error) {
 	if len(c.Args) == 0 {
@@ -191,23 +195,35 @@ func (ExecRunner) Start(ctx context.Context, c *Cmd) (Process, error) {
 	cmd.WaitDelay = 2 * time.Second
 	cmd.Dir, cmd.Env = c.Dir, env
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = c.Stdin, c.Stdout, c.Stderr
+	started := make(chan struct{}) // p.group is set
+	p := &execProcess{ctx: ctx, cmd: cmd}
 	if c.NewSession {
 		setNewSession(cmd)
+		cmd.WaitDelay = groupGrace
+		cmd.Cancel = func() error {
+			<-started
+			p.cancelled = time.Now()
+			if p.group.signal(sigTERM) {
+				return nil
+			}
+			return cmd.Process.Kill()
+		}
 	}
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
-	var pg *processGroup
 	if c.NewSession {
-		pg = startProcessGroup(cmd)
+		p.group = startProcessGroup(cmd)
 	}
-	return &execProcess{ctx: ctx, cmd: cmd, group: pg}, nil
+	close(started)
+	return p, nil
 }
 
 type execProcess struct {
-	ctx   context.Context
-	cmd   *exec.Cmd
-	group *processGroup
+	ctx       context.Context
+	cmd       *exec.Cmd
+	group     *processGroup
+	cancelled time.Time // when the group was told to stop
 }
 
 func (p *execProcess) Pid() int { return p.cmd.Process.Pid }
@@ -216,6 +232,7 @@ func (p *execProcess) Wait() (int, error) {
 	defer p.group.close()
 	err := p.cmd.Wait()
 	if ctxErr := p.ctx.Err(); ctxErr != nil {
+		p.group.finish(p.cancelled.Add(groupGrace))
 		return exitCode(p.cmd.ProcessState), fmt.Errorf("%s: %w", p.cmd.Args[0], ctxErr)
 	}
 	var exitErr *exec.ExitError
