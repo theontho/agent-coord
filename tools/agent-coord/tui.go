@@ -8831,7 +8831,7 @@ func (m *tuiModel) renderLeasesBlocks(width, height int, pal tuiPalette) []tuiVB
 				fmt.Sprintf(" Cores: %.1f  MemReq: %s  MemUse: %s  MemPeak: %s",
 					fv(l["cores"]), humanBytesShort(fv(l["mem"])), humanBytesShort(fv(l["mem_used"])), humanBytesShort(fv(l["mem_peak"]))),
 			}
-			if reason := str(l["why"]); reason != "" {
+			if reason := str(l["reason"]); reason != "" && item.state == "WAIT" {
 				dLines = append(dLines, " "+pal.yellow+"Waiting: "+reason+pal.reset)
 			}
 			lWh, lW := fv(l["energy_wh"]), fv(l["watts"])

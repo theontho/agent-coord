@@ -303,7 +303,7 @@ MESSAGES
       Organization / API spend and extra credit tracking across Copilot AI
       Credits (1 AIC = $0.01), Anthropic/Claude, OpenAI/Codex, and Google
       Cloud/Gemini (plus [org.credits.NAME] grants in config.toml).
-  agent-coord [tui|top] [--tab overview|usage|quotas|sessions|leases] [--since D]
+  agent-coord [tui|top] [--tab overview|usage|quotas|sessions|jobs|inbox] [--since D]
                       [--by agent|model|repo|day|pr] [--agent KIND] [--hosts H1,H2]
                       [--privacy 0|1|2] [--no-mouse] [--refresh] [--interval D]
                       [--dump WxH | --dump-ansi WxH] [--keys STR] [--no-color]

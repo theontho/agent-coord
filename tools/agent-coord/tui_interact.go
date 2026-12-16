@@ -561,6 +561,48 @@ func (r *tuiPrivacyRedactor) scrubText(s string) string {
 	return out
 }
 
+// queueReason redacts the coordinator's free-text reason for a wait, which
+// names other holders, locks, projects and lease IDs. Holders must have been
+// redacted before, so that their aliases are known.
+func (r *tuiPrivacyRedactor) queueReason(s string) string {
+	type known struct{ raw, alias string }
+	var names []known
+	for _, kind := range []string{"agent", "lock", "repo", "job"} {
+		for raw, alias := range r.maps[kind] {
+			names = append(names, known{raw, alias})
+		}
+	}
+	sort.Slice(names, func(i, j int) bool {
+		if len(names[i].raw) != len(names[j].raw) {
+			return len(names[i].raw) > len(names[j].raw)
+		}
+		return names[i].raw < names[j].raw
+	})
+	partOfName := func(c byte) bool {
+		return c == '_' || c == '-' || c >= utf8.RuneSelf || (c|0x20 >= 'a' && c|0x20 <= 'z') || (c >= '0' && c <= '9')
+	}
+	var b strings.Builder
+next:
+	for i := 0; i < len(s); {
+		if i == 0 || !partOfName(s[i-1]) {
+			for _, n := range names {
+				if end := i + len(n.raw); strings.HasPrefix(s[i:], n.raw) && (end == len(s) || !partOfName(s[end])) {
+					b.WriteString(n.alias)
+					i = end
+					continue next
+				}
+			}
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	out := r.scrubText(b.String())
+	if r.level >= 2 {
+		out = redactLeaseIDTokens(out, r)
+	}
+	return out
+}
+
 func (r *tuiPrivacyRedactor) host(h string) string {
 	h = strings.TrimSpace(h)
 	if h == "" {
@@ -750,36 +792,6 @@ func tuiRedactSnapshotWithPeers(snap tuiSnapshot, level int, usageBy string, ext
 			}
 			st["leases"] = cp
 		}
-		if queue := tuiMapSlice(snap.status, "queue"); len(queue) > 0 {
-			cp := make([]any, len(queue))
-			for i, q := range queue {
-				m := make(map[string]any, len(q))
-				for k, v := range q {
-					m[k] = v
-				}
-				if s := str(m["host"]); s != "" {
-					m["host"] = r.host(s)
-				}
-				if s := str(m["agent"]); s != "" {
-					m["agent"] = r.agentName(s)
-				}
-				if s := str(m["project"]); s != "" {
-					m["project"] = r.repo(s)
-				}
-				if s := str(m["label"]); s != "" {
-					m["label"] = r.alias("job", s)
-				}
-				if level >= 2 {
-					if s := str(m["id"]); s != "" {
-						m["id"] = strings.ToUpper(r.alias("j", s))
-					}
-					delete(m, "cost_usd")
-					delete(m, "power_cost_usd")
-				}
-				cp[i] = m
-			}
-			st["queue"] = cp
-		}
 		if rawLocks, ok := snap.status["locks"].(map[string]any); ok && len(rawLocks) > 0 {
 			lcp := make(map[string]any, len(rawLocks))
 			for name, v := range rawLocks {
@@ -803,6 +815,39 @@ func tuiRedactSnapshotWithPeers(snap tuiSnapshot, level int, usageBy string, ext
 				}
 			}
 			st["locks"] = lcp
+		}
+		if queue := tuiMapSlice(snap.status, "queue"); len(queue) > 0 {
+			cp := make([]any, len(queue))
+			for i, q := range queue {
+				m := make(map[string]any, len(q))
+				for k, v := range q {
+					m[k] = v
+				}
+				if s := str(m["host"]); s != "" {
+					m["host"] = r.host(s)
+				}
+				if s := str(m["agent"]); s != "" {
+					m["agent"] = r.agentName(s)
+				}
+				if s := str(m["project"]); s != "" {
+					m["project"] = r.repo(s)
+				}
+				if s := str(m["label"]); s != "" {
+					m["label"] = r.alias("job", s)
+				}
+				if s := str(m["reason"]); s != "" {
+					m["reason"] = r.queueReason(s)
+				}
+				if level >= 2 {
+					if s := str(m["id"]); s != "" {
+						m["id"] = strings.ToUpper(r.alias("j", s))
+					}
+					delete(m, "cost_usd")
+					delete(m, "power_cost_usd")
+				}
+				cp[i] = m
+			}
+			st["queue"] = cp
 		}
 		if rawAlerts, hasAlerts := snap.status["alerts"]; hasAlerts && rawAlerts != nil {
 			switch als := rawAlerts.(type) {
@@ -1158,6 +1203,9 @@ func tuiRedactSnapshotWithPeers(snap tuiSnapshot, level int, usageBy string, ext
 					if s := str(m["label"]); s != "" {
 						m["label"] = r.alias("job", s)
 					}
+					if s := str(m["reason"]); s != "" {
+						m["reason"] = r.queueReason(s)
+					}
 					if level >= 2 {
 						if s := str(m["id"]); s != "" {
 							m["id"] = strings.ToUpper(r.alias("j", s))
@@ -1171,8 +1219,8 @@ func tuiRedactSnapshotWithPeers(snap tuiSnapshot, level int, usageBy string, ext
 			return dst
 		}
 		fcp.Leases = redactMapList(fcp.Leases, false)
-		fcp.Queue = redactMapList(fcp.Queue, false)
 		fcp.Locks = redactMapList(fcp.Locks, true)
+		fcp.Queue = redactMapList(fcp.Queue, false) // last: reasons name the holders
 		if len(fcp.RecentJobs) > 0 {
 			fjobs := make([]TuiJobSummary, len(fcp.RecentJobs))
 			for i, j := range fcp.RecentJobs {

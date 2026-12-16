@@ -1669,14 +1669,18 @@ agent-coord tui --dump 44x28               # mobile-width plain-text snapshot
 agent-coord tui --dump-ansi 120x35 --keys 4 # colored frame after keypresses
 ```
 
-Keybindings: `1`–`5` / `Tab` switch views (`Overview`, `Usage`, `Sessions`,
-`Quotas`, `Leases`), `j`/`k` or arrows scroll, `Enter`/`Space` drills down
-(`Usage` by agent → models for that agent) or toggles the detail drawer on
-`Usage`, `Sessions`, `Quotas`, and `Leases`, `Esc` closes details or backs out
-of a drill-down, `w` cycles time window (`24h`/`7d`/`30d`/`365d`), `v` cycles
-Usage grouping (`agent`/`model`/`repo`/`day`/`pr`), `a` cycles agent filter,
-`b` toggles `bedside` parity comparison, `r` refreshes, `R` forces live quota
-refresh, `?` opens help, `q` quits.
+Keybindings: `1`–`6` / `Tab` switch views (`Overview`, `Usage`, `Quotas`,
+`Sessions`, `Jobs`, `Inbox`), `j`/`k` or arrows scroll, `Enter`/`Space` drills
+down (`Usage` by agent → models for that agent), opens the full-screen view of
+a session or job, or opens the details of a quota or message, `i` toggles the
+detail drawer (for a queued request it says what the request waits for), `Esc`
+closes details or backs out of a drill-down, `w` cycles time window
+(`24h`/`7d`/`30d`/`365d`), `v` cycles Usage grouping
+(`agent`/`model`/`repo`/`day`/`host`/`pr`), `a` cycles agent filter (on `Inbox`,
+the message filter), `m` writes a message and `u` shows unread ones on `Inbox`, `f`
+toggles fleet mode, `p` cycles privacy, `b` toggles `bedside` parity
+comparison, `r` refreshes, `R` forces live quota refresh, `?` opens help, `q`
+quits.
 
 ## Job telemetry and report
 
