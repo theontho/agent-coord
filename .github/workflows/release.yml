@@ -10,7 +10,7 @@ name: Release tools
 on:
   push:
     branches: [main]
-    paths: ["tools/**", "scripts/release-tag", ".github/workflows/release.yml"]
+    paths: ["tools/**", "scripts/**", ".github/workflows/release.yml"]
   workflow_dispatch:
 
 permissions:
@@ -26,7 +26,7 @@ jobs:
     outputs:
       tools: ${{ steps.plan.outputs.tools }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - id: plan
         env:
           GH_TOKEN: ${{ github.token }}
@@ -45,9 +45,29 @@ jobs:
           done
           printf 'tools=%s\n' "$(printf '%s\n' "${tools[@]}" | jq -R . | jq -sc 'map(select(length > 0))')" >>"$GITHUB_OUTPUT"
 
-  release:
+  # A release reaches every machine at its next update, so the tests must pass
+  # on each platform for this very commit first.
+  test:
     needs: plan
     if: needs.plan.outputs.tools != '[]'
+    strategy:
+      matrix:
+        tool: ${{ fromJSON(needs.plan.outputs.tools) }}
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: stable # the newest: its library fixes ship in our binaries
+          check-latest: true
+          cache-dependency-path: tools/${{ matrix.tool }}/go.sum
+      - working-directory: tools/${{ matrix.tool }}
+        run: go test -count=1 ./...
+
+  release:
+    needs: [plan, test]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -55,14 +75,12 @@ jobs:
       matrix:
         tool: ${{ fromJSON(needs.plan.outputs.tools) }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version-file: tools/${{ matrix.tool }}/go.mod
-          cache-dependency-path: tools/${{ matrix.tool }}/go.mod
-      - name: Test
-        working-directory: tools/${{ matrix.tool }}
-        run: go vet ./... && go test ./...
+          go-version: stable # the newest: its library fixes ship in our binaries
+          check-latest: true
+          cache-dependency-path: tools/${{ matrix.tool }}/go.sum
       - name: Build
         env:
           TOOL: ${{ matrix.tool }}
@@ -71,20 +89,7 @@ jobs:
           commit=$(git rev-parse --short=12 HEAD)
           echo "TAG=$tag" >>"$GITHUB_ENV"
           out=$PWD/dist
-          mkdir -p "$out"
-          # shellcheck source=/dev/null
-          RELEASE_BINS=$(. "tools/$TOOL/tool.conf" && echo "$RELEASE_BINS")
-          for pair in $RELEASE_BINS; do
-            name=${pair%%=*} pkg=${pair#*=}
-            [[ $pair == *=* ]] || pkg=.
-            for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64; do
-              os=${target%/*} arch=${target#*/}
-              asset=$name-$os-$arch
-              [[ $os != windows ]] || asset+=.exe
-              (cd "tools/$TOOL/$pkg" && CGO_ENABLED=0 GOOS=$os GOARCH=$arch \
-                go build -trimpath -ldflags "-s -w -X main.buildTag=$tag -X main.buildCommit=$commit" -o "$out/$asset" .)
-            done
-          done
+          scripts/build-release "$TOOL" "$out" "$tag" "$commit"
           (cd "$out" && sha256sum -- * >SHA256SUMS && cat SHA256SUMS)
       - name: Tag
         # GitHub refuses GITHUB_TOKEN creating a ref (by the refs API, the

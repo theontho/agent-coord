@@ -10,6 +10,7 @@
   <dict><key>PATH</key><string>{{HOME}}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string></dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
+  <key>StandardErrorPath</key><string>{{HOME}}/Library/Logs/agent-coord.log</string>
   <key>Umask</key><integer>63</integer>
   <!-- Interactive: launchd's default (Standard) clamps the job to utility
        QoS with throughput tier 2 (11-28% of a shell's CPU throughput under

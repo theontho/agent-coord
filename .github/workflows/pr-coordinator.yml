@@ -7,9 +7,9 @@ name: pr-coordinator
 on:
   push:
     branches: [main]
-    paths: ["tools/pr-coordinator/**", "skills/pr-coordinator/**", ".github/workflows/pr-coordinator.yml"]
+    paths: ["tools/pr-coordinator/**", "skills/pr-coordinator/**", "scripts/**", ".github/workflows/pr-coordinator.yml"]
   pull_request:
-    paths: ["tools/pr-coordinator/**", "skills/pr-coordinator/**", ".github/workflows/pr-coordinator.yml"]
+    paths: ["tools/pr-coordinator/**", "skills/pr-coordinator/**", "scripts/**", ".github/workflows/pr-coordinator.yml"]
 
 permissions:
   contents: read
@@ -24,7 +24,58 @@ defaults:
     working-directory: tools/pr-coordinator
 
 jobs:
+  # Seconds, and first: a format or lint error should not cost a full matrix.
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable # the newest: its library fixes ship in our binaries
+          check-latest: true
+          cache-dependency-path: tools/pr-coordinator/go.sum
+      - name: gofmt
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then echo "gofmt needed:"; echo "$unformatted"; exit 1; fi
+      - name: staticcheck
+        run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
+      - name: Workflows and scripts
+        working-directory: .
+        run: |
+          shellcheck -S warning scripts/* tools/*/*.sh
+          go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+
+  # Not waited for: a newly published advisory should not stop other work.
+  vulnerabilities:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          check-latest: true
+          cache-dependency-path: tools/pr-coordinator/go.sum
+      - run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+
+  release-build:
+    needs: lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable # the newest: its library fixes ship in our binaries
+          check-latest: true
+          cache-dependency-path: tools/pr-coordinator/go.sum
+      - working-directory: .
+        run: scripts/build-release pr-coordinator "$RUNNER_TEMP/dist"
+
   go:
+    needs: lint
     strategy:
       fail-fast: false
       matrix:
@@ -35,12 +86,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version-file: tools/pr-coordinator/go.mod
+          go-version: stable # the newest: its library fixes ship in our binaries
+          check-latest: true
           cache-dependency-path: tools/pr-coordinator/go.sum
-      - name: gofmt
-        run: |
-          unformatted=$(gofmt -l .)
-          if [ -n "$unformatted" ]; then echo "gofmt needed:"; echo "$unformatted"; exit 1; fi
       - name: go vet
         run: go vet ./... && go vet -tags integration ./...
       - name: go test
@@ -51,6 +99,7 @@ jobs:
         run: go test -count=1 -tags integration ./...
 
   windows:
+    needs: lint
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
@@ -60,7 +109,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version-file: tools/pr-coordinator/go.mod
+          go-version: stable # the newest: its library fixes ship in our binaries
+          check-latest: true
           cache-dependency-path: tools/pr-coordinator/go.sum
       - name: go vet
         run: go vet ./...
