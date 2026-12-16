@@ -563,11 +563,12 @@ func fleetQuotaHost(cfg *ElasticConfig) string {
 
 // ---------------------------------------------------------------- SSH transport
 
+func fleetSSHArgs(host string, args ...string) []string {
+	return append([]string{"-o", "BatchMode=yes", "-o", "ConnectTimeout=3", "--", host}, args...)
+}
+
 func defaultFleetSSHRun(ctx context.Context, host string, args ...string) ([]byte, error) {
-	sshArgs := make([]string, 0, 5+len(args))
-	sshArgs = append(sshArgs, "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", host)
-	sshArgs = append(sshArgs, args...)
-	cmd := exec.CommandContext(ctx, "ssh", sshArgs...)
+	cmd := exec.CommandContext(ctx, "ssh", fleetSSHArgs(host, args...)...)
 	var stdoutBuf, stderrBuf bytes.Buffer
 	cmd.Stdout = &stdoutBuf
 	cmd.Stderr = &stderrBuf
