@@ -30,19 +30,6 @@ func bedsideSocketCandidates(override string) []string {
 	return out
 }
 
-func defaultBedsideSocketPath() string {
-	cands := bedsideSocketCandidates("")
-	for _, p := range cands {
-		if _, err := os.Stat(p); err == nil {
-			return p
-		}
-	}
-	if len(cands) > 0 {
-		return cands[0]
-	}
-	return ""
-}
-
 func dialBedsideLocal(ctx context.Context, addr string) (bedsideConn, error) {
 	cands := bedsideSocketCandidates(addr)
 	var lastErr error

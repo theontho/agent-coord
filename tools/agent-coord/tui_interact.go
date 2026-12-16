@@ -95,21 +95,6 @@ func (l *tuiLayout) hitRegion(col, row int) (tuiRegion, bool) {
 	return tuiRegion{}, false
 }
 
-func (l *tuiLayout) setList(tab tuiTab, startRow, startIdx, count int) {
-	l.listTab = tab
-	l.listStartRow = startRow
-	l.listStartIdx = startIdx
-	l.listCount = count
-}
-
-func (l *tuiLayout) setChart(topRow, botRow, plotStartCol, plotWidth, dayCount int) {
-	l.chartTopRow = topRow
-	l.chartBotRow = botRow
-	l.chartPlotStartCol = plotStartCol
-	l.chartPlotWidth = plotWidth
-	l.chartDayCount = dayCount
-}
-
 func (l *tuiLayout) chartBounds() (tuiGraphBounds, int, bool) {
 	for _, r := range l.regions {
 		if r.ChartDayCount <= 0 || r.ChartPlotWidth <= 0 || r.ChartTopRow <= 0 {
@@ -131,20 +116,6 @@ func (l *tuiLayout) chartBounds() (tuiGraphBounds, int, bool) {
 		plotStartCol: l.chartPlotStartCol,
 		plotWidth:    l.chartPlotWidth,
 	}, l.chartDayCount, true
-}
-
-func (l *tuiLayout) hitChartCol(col, row int) (int, int, bool) {
-	b, dayCount, ok := l.chartBounds()
-	if !ok || !b.contains(col, row) {
-		return -1, -1, false
-	}
-	colOff := col - b.plotStartCol
-	return plotColToDayIdx(colOff, b.plotWidth, dayCount), colOff, true
-}
-
-func (l *tuiLayout) hitChartDay(col, row int) (int, bool) {
-	idx, _, ok := l.hitChartCol(col, row)
-	return idx, ok
 }
 
 // tuiGraphBounds describes the 1-based inclusive screen-row and plot-column

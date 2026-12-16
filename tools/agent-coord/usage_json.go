@@ -157,59 +157,6 @@ func (s *jsonFilterScanner) readStringBytes() (raw []byte, escaped bool, isStr b
 	return r, false, true
 }
 
-// readString decodes a JSON string value. Non-string values are skipped and
-// return "".
-func (s *jsonFilterScanner) readString() string {
-	s.skipWS()
-	if s.i >= len(s.b) {
-		s.failed = true
-		return ""
-	}
-	if s.b[s.i] != '"' {
-		if !s.skipValue(0) {
-			s.failed = true
-		}
-		return ""
-	}
-	str, ok := s.decodeString()
-	if !ok {
-		s.failed = true
-		return ""
-	}
-	return str
-}
-
-// readStringInto sets *dst if the JSON string is non-empty and differs from
-// *dst, avoiding string allocation when the value matches *dst (e.g. repeated
-// sessionId/cwd/model across JSONL lines).
-func (s *jsonFilterScanner) readStringInto(dst *string) {
-	raw, escaped, isStr := s.readStringBytes()
-	if !isStr || len(raw) == 0 {
-		return
-	}
-	if !escaped {
-		if len(raw) > 512 {
-			raw = raw[:512]
-		}
-		if len(*dst) == len(raw) && *dst == string(raw) {
-			return
-		}
-		*dst = string(raw)
-		return
-	}
-	var out string
-	if err := json.Unmarshal(raw, &out); err != nil {
-		s.failed = true
-		return
-	}
-	if out != "" {
-		if len(out) > 512 {
-			out = out[:512]
-		}
-		*dst = out
-	}
-}
-
 // readStringEquals reports whether the next JSON value is a string equal to want,
 // without allocating when unescaped.
 func (s *jsonFilterScanner) readStringEquals(want []byte) bool {

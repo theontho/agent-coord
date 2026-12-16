@@ -138,7 +138,7 @@ func cancelStale(ctx context.Context) error {
 	// 1. hosted pull_request runs on an old head of the same branch
 	for _, r := range runs {
 		p, ok := heads[r.HeadBranch]
-		if !ok || strings.ToLower(r.repo()) != strings.ToLower(repo) || r.HeadSHA == p.HeadRefOid {
+		if !ok || !strings.EqualFold(r.repo(), repo) || r.HeadSHA == p.HeadRefOid {
 			continue
 		}
 		cancel, err := runCapture(ctx, GhArgv("run", "cancel", r.id()), ghTimeout)

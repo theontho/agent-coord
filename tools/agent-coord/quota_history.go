@@ -1788,7 +1788,6 @@ func RenderQuotaHistorySection(
 		}
 	}
 	lines = append(lines, tuiFit(strip.String(), width))
-	graphBotOff = len(lines) - 1
 
 	// 4. Live 1-line scrub readout (when hovering/scrubbing) OR X-axis time labels
 	if scrubCol >= 0 && scrubCol < len(c.cols) {

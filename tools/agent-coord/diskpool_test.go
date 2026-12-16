@@ -113,7 +113,7 @@ func TestDiskPoolSetupXFSBtrfsZFSIdempotent(t *testing.T) {
 
 	// Root apply.
 	setConst(t, &diskPoolEuid, func() int { return 0 })
-	outBuf, errBuf = captureOutput(t)
+	_, errBuf = captureOutput(t)
 	code = run([]string{"disk-pool", "setup", "--fs", "xfs", "--path", xfsDir, "--slots", "2x50G,1x200G", "--owner", "mac"})
 	if code != 0 {
 		t.Fatalf("xfs setup failed: code=%d err=%s", code, errBuf.String())

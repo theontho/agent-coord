@@ -673,15 +673,6 @@ func (m *tuiModel) jobsScopeMatches() bool {
 	return true
 }
 
-func (m *tuiModel) jobsIsLoading() bool {
-	if m.effectiveJobsErr() != "" && !m.refreshingUsage && !m.refreshingStatus && !m.usagePending {
-		return false
-	}
-	statusLoading := !m.snap.loadedStatus && (!m.fleetEnabled || m.fleetIncludesLocal())
-	jobsLoading := !m.snap.loadedJobs || !m.jobsScopeMatches() || (m.fleetEnabled && !m.snap.loadedFleet)
-	return statusLoading || jobsLoading
-}
-
 func (m *tuiModel) bedsideScopeMatches() bool {
 	if m.snap.bedsideSince != "" && m.snap.bedsideSince != m.sinceLabel() {
 		return false
@@ -2374,10 +2365,6 @@ func (m *tuiModel) popNavFrame() {
 	m.notice = ""
 }
 
-func navBreadcrumbSessionLabel(sess LinkedSession, r *tuiPrivacyRedactor) string {
-	return navBreadcrumbSessionLabelWithHost(sess, r, false)
-}
-
 func navBreadcrumbSessionLabelWithHost(sess LinkedSession, r *tuiPrivacyRedactor, showHost bool) string {
 	id := strings.TrimSpace(sess.Session)
 	var base string
@@ -2402,10 +2389,6 @@ func navBreadcrumbSessionLabelWithHost(sess LinkedSession, r *tuiPrivacyRedactor
 		}
 	}
 	return base
-}
-
-func navBreadcrumbJobLabel(job TuiJobSummary, r *tuiPrivacyRedactor) string {
-	return navBreadcrumbJobLabelWithHost(job, r, false)
 }
 
 func navBreadcrumbJobLabelWithHost(job TuiJobSummary, r *tuiPrivacyRedactor, showHost bool) string {
@@ -5109,8 +5092,8 @@ func (m *tuiModel) tryInstantUsageRequery(now int64) (handled bool, needBgRefres
 // it computes exact multi-host daily TopModel and 30-day totals directly via
 // BuildDailySeriesFromRollups; otherwise it falls back to fs.Daily rows so
 // legacy peers without --rollup support are never dropped.
-func tuiApplyFleetSnapshot(rep UsageReport, allAnal ProviderAnalyticsSummary, fs FleetSnapshot, now int64) (UsageReport, ProviderAnalyticsSummary) {
-	rep = fs.Usage
+func tuiApplyFleetSnapshot(_ UsageReport, allAnal ProviderAnalyticsSummary, fs FleetSnapshot, now int64) (UsageReport, ProviderAnalyticsSummary) {
+	rep := fs.Usage
 	if len(fs.Rollups) > 0 {
 		onlineCount := 0
 		onlineRollups := make([]UsageRollup, 0, len(fs.Rollups))

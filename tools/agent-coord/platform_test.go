@@ -43,6 +43,7 @@ func TestMain(m *testing.M) {
 		time.Sleep(60 * time.Second)
 		os.Exit(0)
 	case "spin-forever":
+		//lint:ignore SA5002 it is to use a whole core
 		for {
 		}
 	case "spin": // 0.15 s of CPU, then wait for stdin

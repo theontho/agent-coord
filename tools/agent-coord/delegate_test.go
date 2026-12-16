@@ -315,7 +315,7 @@ func TestDelegateCLISetupUndoStatus(t *testing.T) {
 
 	// 3. Root setup writes drop-in and runs systemctl daemon-reload.
 	setConst(t, &delegateEuid, func() int { return 0 })
-	outBuf, errBuf = captureOutput(t)
+	captureOutput(t)
 	code = run([]string{"delegate", "setup"})
 	assertEq(t, code, 0)
 	data, err := os.ReadFile(dropIn)
@@ -348,7 +348,7 @@ func TestDelegateCLISetupUndoStatus(t *testing.T) {
 	assertEq(t, st["cpus"], any("0-3"))
 
 	// 6. Undo removes drop-in and empty dir and runs daemon-reload; repeat is idempotent.
-	outBuf, _ = captureOutput(t)
+	captureOutput(t)
 	code = run([]string{"delegate", "undo"})
 	assertEq(t, code, 0)
 	if _, err := os.Stat(dropIn); !os.IsNotExist(err) {

@@ -1110,22 +1110,6 @@ func statAgyMetaKey(homeDir string) agyMetaCacheKey {
 	return key
 }
 
-// loadAgyMetadataLocked reads workspace paths, titles, and parent conversation
-// IDs for agy sessions from ~/.gemini/antigravity-cli/history.jsonl and
-// ~/.gemini/antigravity-cli/conversation_summaries.db (read-only), caching by
-// (mtime, size) across repeated calls.
-func (u *UsageTracker) loadAgyMetadataLocked() map[string]agyMetaEntry {
-	key := statAgyMetaKey(u.opts.HomeDir)
-	if u.agyMetaCached && key == u.agyMetaKey {
-		return u.agyMetaData
-	}
-	out := loadAgyMetadata(u.opts.HomeDir)
-	u.agyMetaCached = true
-	u.agyMetaKey = key
-	u.agyMetaData = out
-	return out
-}
-
 func loadAgyMetadata(homeDir string) map[string]agyMetaEntry {
 	out := map[string]agyMetaEntry{}
 	if homeDir == "" {
@@ -1404,83 +1388,6 @@ func (u *UsageTracker) applyFileScanResultLocked(res fileScanResult, cutoff int6
 	for _, lim := range res.out.Limits {
 		u.recordLimitLocked(lim)
 	}
-}
-
-func (u *UsageTracker) scanOpenCodeLocked(dbPath string, cutoff int64) {
-	info, err := os.Stat(dbPath)
-	if err != nil || info.IsDir() {
-		return
-	}
-	var walSize, walMtime int64
-	if wi, err := os.Stat(dbPath + "-wal"); err == nil {
-		walSize, walMtime = wi.Size(), wi.ModTime().UnixNano()
-	}
-	st := u.state.OpenCode[dbPath]
-	if st != nil && st.DBSize == info.Size() && st.DBMtime == info.ModTime().UnixNano() &&
-		st.WALSize == walSize && st.WALMtime == walMtime {
-		return
-	}
-	schema := u.schemas[dbPath]
-	if schema == nil {
-		raw, err := sqlite3RunFn(dbPath, openCodeProbeSQL)
-		if err != nil {
-			return
-		}
-		schema = probeOpenCodeSchema(splitSQLiteASCII(raw))
-		if schema == nil {
-			return
-		}
-		u.schemas[dbPath] = schema
-	}
-	if st == nil {
-		st = &OpenCodeState{RecentIDs: map[string]int64{}}
-		u.state.OpenCode[dbPath] = st
-	}
-	if st.RecentIDs == nil {
-		st.RecentIDs = map[string]int64{}
-	}
-	loMS := max(cutoff*1000, st.CursorMS-openCodeLookbackMS)
-	if st.CursorMS == 0 {
-		loMS = cutoff * 1000
-	}
-	for page := 0; page < 20; page++ {
-		raw, err := sqlite3RunFn(dbPath, buildOpenCodeQuerySQL(schema, loMS))
-		if err != nil {
-			return
-		}
-		msgs := parseOpenCodeRows(splitSQLiteASCII(raw), u.prices)
-		added := 0
-		for _, m := range msgs {
-			if _, done := st.RecentIDs[m.ID]; done {
-				continue
-			}
-			st.RecentIDs[m.ID] = m.CompletedMS
-			if m.CompletedMS > st.CursorMS {
-				st.CursorMS = m.CompletedMS
-			}
-			ts := m.CompletedMS / 1000
-			if ts >= cutoff {
-				u.addBucketLocked(ts, "opencode", m.Model, repoLabel(m.Cwd), m.Usage)
-			}
-			added++
-		}
-		if len(msgs) < openCodeBatch || added == 0 {
-			break
-		}
-		loMS = st.CursorMS
-	}
-	// Prune recent IDs older than cursor - 2*lookback.
-	pruneBefore := st.CursorMS - 2*openCodeLookbackMS
-	for id, ts := range st.RecentIDs {
-		if ts < pruneBefore {
-			delete(st.RecentIDs, id)
-		}
-	}
-	st.DBSize = info.Size()
-	st.DBMtime = info.ModTime().UnixNano()
-	st.WALSize = walSize
-	st.WALMtime = walMtime
-	u.dirty = true
 }
 
 // LocalLimits returns a copy of the latest locally observed plan limits (e.g.

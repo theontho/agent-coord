@@ -410,7 +410,7 @@ func tryCachedRemoteSessionTimeSeries(sess LinkedSession, width int, hostCores f
 	if sess.Host == "" || isLocalFleetTarget(sess.Host) {
 		return TuiSessionSeries{}, false
 	}
-	return buildSessionTimeSeriesInternal(nil, nil, sess, width, hostCores, hostMem, nil, true)
+	return buildSessionTimeSeriesInternal(context.Background(), nil, sess, width, hostCores, hostMem, nil, true)
 }
 
 func buildSessionTimeSeriesInternal(ctx context.Context, tr *UsageTracker, sess LinkedSession, width int, hostCores float64, hostMem int64, knownPeers []string, cacheOnly bool) (TuiSessionSeries, bool) {

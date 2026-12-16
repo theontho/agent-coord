@@ -142,25 +142,7 @@ func matchProviderKind(normProv, kind string) bool {
 	}
 }
 
-func providerKindSet(provider string) map[string]bool {
-	list := ProviderAgentKinds(provider)
-	if len(list) == 0 {
-		return nil
-	}
-	set := make(map[string]bool, len(list))
-	for _, k := range list {
-		set[k] = true
-	}
-	return set
-}
-
 // ---------------------------------------------------------------- daily series
-
-type modelAccum struct {
-	tokens  int64
-	cost    float64
-	hasCost bool
-}
 
 type modelEntry struct {
 	name    string
@@ -218,40 +200,6 @@ func (ms modelSlice) pickTop() (name string, tokens int64, cost float64) {
 		return "", 0, 0
 	}
 	return ms[bestIdx].name, ms[bestIdx].tokens, ms[bestIdx].cost
-}
-
-func pickTopModel(models map[string]modelAccum) (name string, tokens int64, cost float64) {
-	if len(models) == 0 {
-		return "", 0, 0
-	}
-	bestName := ""
-	var best modelAccum
-	hasBest := false
-	// Prefer any known model over "unknown" when both exist.
-	hasKnown := false
-	for m, a := range models {
-		if m != "" && m != "unknown" && a.tokens > 0 {
-			hasKnown = true
-			break
-		}
-	}
-	for m, a := range models {
-		if m == "" || (hasKnown && m == "unknown") {
-			continue
-		}
-		if !hasBest ||
-			a.tokens > best.tokens ||
-			(a.tokens == best.tokens && a.cost > best.cost) ||
-			(a.tokens == best.tokens && a.cost == best.cost && m < bestName) {
-			bestName = m
-			best = a
-			hasBest = true
-		}
-	}
-	if !hasBest {
-		return "", 0, 0
-	}
-	return bestName, best.tokens, best.cost
 }
 
 // makeContiguousDayWindow returns days contiguous local-calendar DailyPoints
@@ -629,10 +577,6 @@ func buildDateAxisLineWithCursor(points []DailyPoint, prefixW, plotW, selCol int
 		return strings.Repeat(" ", prefixW) + pal.dim + leftStr + pal.reset + curClr + "▲" + pal.reset + pal.dim + rightStr + pal.reset
 	}
 	return strings.Repeat(" ", prefixW) + pal.dim + string(buf) + pal.reset
-}
-
-func buildDateAxisLine(points []DailyPoint, prefixW, plotW int, pal tuiPalette) string {
-	return buildDateAxisLineWithCursor(points, prefixW, plotW, -1, pal)
 }
 
 // FormatDailyInspectLine builds a compact CodexBar-style single-day readout

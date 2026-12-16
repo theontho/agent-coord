@@ -22,9 +22,6 @@ func (e *usageError) Error() string { return e.msg }
 // usagef returns a usageError.
 func usagef(format string, a ...any) error { return &usageError{fmt.Sprintf(format, a...)} }
 
-// errExit2 carries an exit status 2 that has already been reported.
-var errExit2 = errors.New("exit status 2")
-
 // A CommandLine parses one command's flags and positional arguments.
 type CommandLine struct {
 	*flag.FlagSet

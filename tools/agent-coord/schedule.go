@@ -785,10 +785,6 @@ func (c *Coordinator) projectedFitCached(head *Lease, ending []*Lease, req *Leas
 	return true
 }
 
-func (c *Coordinator) projection(head *Lease) (*float64, []*Lease) {
-	return c.projectionCached(head, nil)
-}
-
 func (c *Coordinator) projectionCached(head *Lease, cache *admitCache) (*float64, []*Lease) {
 	if c.hooks.projection != nil {
 		if start, ending, ok := c.hooks.projection(head); ok {
@@ -861,10 +857,6 @@ func (c *Coordinator) projectionCached(head *Lease, cache *admitCache) (*float64
 	return head.ProjectedStart, out
 }
 
-func (c *Coordinator) overruns(head *Lease) []*Lease {
-	return c.overrunsCached(head, nil)
-}
-
 func (c *Coordinator) overrunsCached(head *Lease, cache *admitCache) []*Lease {
 	if cache != nil && cache.overruns != nil {
 		if ov, ok := cache.overruns[head]; ok {
@@ -896,10 +888,6 @@ func expectOf(x *Lease) float64 {
 		return DefaultExpect
 	}
 	return x.Expect
-}
-
-func (c *Coordinator) easy(req, head *Lease) (bool, string) {
-	return c.easyCached(req, head, nil)
 }
 
 func (c *Coordinator) easyCached(req, head *Lease, cache *admitCache) (bool, string) {
@@ -954,11 +942,6 @@ func (c *Coordinator) easyCached(req, head *Lease, cache *admitCache) (bool, str
 		return true, fmt.Sprintf("backfilled: leaves capacity for %s projected start", head.ID)
 	}
 	return false, fmt.Sprintf("backfill held: would delay %s projected start", head.ID)
-}
-
-// backfill starts the requests behind a blocked head that fit and may pass.
-func (c *Coordinator) backfill(head *Lease) bool {
-	return c.backfillCached(head, newAdmitCache())
 }
 
 func (c *Coordinator) backfillCached(head *Lease, cache *admitCache) bool {
@@ -1153,16 +1136,6 @@ func (c *Coordinator) mayPassCached(req *Lease, cache *admitCache) bool {
 	return allowed
 }
 
-// sparesDepth says whether req, which passes the head by the EASY rule, also
-// spares the projected starts of the first reservation_depth requests waiting
-// ahead of it (Flux's "hybrid" policy): checked, as for priority requests,
-// against each prefix of them in line (the first two together, the first
-// three, ...). Exclusive requests wait for every lease anyway and are left
-// out. Depth 1 is plain EASY.
-func (c *Coordinator) sparesDepth(req *Lease, ahead []*Lease) (bool, string) {
-	return c.sparesDepthCached(req, ahead, nil)
-}
-
 func prefixProbeKey(prefix []*Lease) string {
 	var b strings.Builder
 	for i, x := range prefix {
@@ -1261,18 +1234,6 @@ func (c *Coordinator) priorityIndex() int {
 		}
 	}
 	return at
-}
-
-// sparesPriority says whether a non-priority req may start ahead of the
-// priority requests waiting in ahead, by the EASY rule against each prefix
-// of them in line (the first, the first two together, ...), so it delays
-// neither the first nor the later ones; a prefix too big for the machine at
-// once is checked as its last request alone. A tiny job (BackfillCores,
-// BackfillMem, expected within PriorityTinyExpect) still passes a request
-// with no projected start. When it passes, the first priority request is its
-// backfill head (overrun tracking).
-func (c *Coordinator) sparesPriority(req *Lease, ahead []*Lease) (bool, string) {
-	return c.sparesPriorityCached(req, ahead, nil)
 }
 
 func (c *Coordinator) sparesPriorityCached(req *Lease, ahead []*Lease, cache *admitCache) (bool, string) {

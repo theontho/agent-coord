@@ -953,11 +953,6 @@ func parseLinkedUsageJSON(raw json.RawMessage, hostLabel string) LinkedUsageRepo
 	return tagLinkedUsageHost(rep, hostLabel)
 }
 
-func parseFleetJobsJSON(raw json.RawMessage, hostLabel string) []TuiJobSummary {
-	jobs, _ := parseFleetJobsJSONWithTotals(raw, hostLabel)
-	return jobs
-}
-
 func parseFleetJobsJSONWithTotals(raw json.RawMessage, hostLabel string) ([]TuiJobSummary, TuiPowerTotals) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
@@ -1921,7 +1916,7 @@ func sameQuotaSubscription(a, b AccountQuota) bool {
 	if pa == "" || pa != pb {
 		return false
 	}
-	if strings.ToLower(strings.TrimSpace(a.Plan)) != strings.ToLower(strings.TrimSpace(b.Plan)) {
+	if !strings.EqualFold(strings.TrimSpace(a.Plan), strings.TrimSpace(b.Plan)) {
 		return false
 	}
 	if len(a.Windows) == 0 || len(b.Windows) == 0 {

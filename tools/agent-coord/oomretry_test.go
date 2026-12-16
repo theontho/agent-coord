@@ -85,7 +85,7 @@ func TestOOMRetryRunsOnceMoreAtALargerMemAfterALinuxMemoryKill(t *testing.T) {
 		retried["mem_from"] != float64(2*GiB) {
 		t.Fatalf("retried event %v", retried)
 	}
-	if f.c.State.Leases != nil && len(f.c.State.Leases) > 0 {
+	if len(f.c.State.Leases) > 0 {
 		t.Fatalf("leases left %v", f.c.State.Leases)
 	}
 }

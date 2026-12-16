@@ -89,12 +89,6 @@ type diskPoolPointer struct {
 	Path string `json:"path"`
 }
 
-// diskPoolSpec describes one setup request parsed from --slots.
-type diskPoolSpec struct {
-	count int
-	size  int64
-}
-
 // parseDiskSlotSpec parses "4x50G,4x200G" into an expanded list of slot sizes.
 func parseDiskSlotSpec(spec string) ([]int64, error) {
 	spec = strings.TrimSpace(spec)
