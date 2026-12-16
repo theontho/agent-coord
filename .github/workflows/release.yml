@@ -46,7 +46,7 @@ jobs:
           printf 'tools=%s\n' "$(printf '%s\n' "${tools[@]}" | jq -R . | jq -sc 'map(select(length > 0))')" >>"$GITHUB_OUTPUT"
 
   # A release reaches every machine at its next update, so the tests must pass
-  # on each platform for this very commit first.
+  # for this very commit first, on each platform that GitHub has machines for.
   test:
     needs: plan
     if: needs.plan.outputs.tools != '[]'
@@ -71,13 +71,30 @@ jobs:
 
   release:
     needs: [plan, test]
+    # Also when a test job did not succeed: the first step looks at why.
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.tools != '[]' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: read
     strategy:
       matrix:
         tool: ${{ fromJSON(needs.plan.outputs.tools) }}
     steps:
+      # GitHub often has no macOS machine for hours; a macOS job that never
+      # got one (no steps) is let through. Any test that ran must have passed.
+      - name: Every test that could run passed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" |
+            jq '[.jobs[] | select(.name | startswith("test ("))]')
+          jq -r '.[] | "\(.name): \(.conclusion), \(.steps | length) steps"' <<<"$jobs"
+          jq -r '.[] | select(.conclusion != "success") | "::warning::\(.name) did not pass"' <<<"$jobs"
+          jq -e 'length > 0 and all(.[]; .conclusion == "success" or
+            (.conclusion == "cancelled" and (.steps | length) == 0 and (.name | contains("macos"))))' <<<"$jobs" >/dev/null ||
+            { echo "::error::not releasing: a test failed"; exit 1; }
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
@@ -134,5 +151,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "$TAG is published" # this is a rerun
+            exit 0
+          fi
           gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "$TAG" --notes "Built from $GITHUB_SHA by ${{ github.workflow }}." --latest=false
