@@ -1187,116 +1187,12 @@ func (m *tuiModel) applyUsageMsg(msg tuiUsageMsg, curSeq uint64, lastScanAt *int
 		m.snap.fleet = msg.fleetSnap
 		m.snap.loadedFleet = true
 	}
-	// Project active datasets according to the CURRENT mode (m.fleetEnabled),
-	// never installing remote sessions/jobs/quotas/credits into Local mode if
-	// an in-flight Fleet refresh finished after the user toggled Fleet OFF.
-	if m.fleetEnabled && msg.fleet && msg.fleetSnap != nil {
-		incLocal := m.fleetIncludesLocal()
-		allOffline, fleetErr := summarizeFleetErrors(msg.fleetSnap)
-		m.snap.fleetErr = fleetErr
-		if allOffline {
-			m.snap.usageErr = fleetErr
-			m.snap.linkedErr = fleetErr
-			m.snap.jobsErr = fleetErr
-			m.snap.inboxErr = fleetErr
-			m.snap.alertsErr = fleetErr
-			if !incLocal {
-				m.snap.quotaErr = fleetErr
-				m.snap.orgCreditsErr = fleetErr
-			}
-		} else {
-			m.snap.usageErr = ""
-			m.snap.linkedErr = ""
-			m.snap.jobsErr = ""
-			m.snap.inboxErr = ""
-			m.snap.alertsErr = ""
-			m.snap.quotaErr = ""
-			if m.localOrgCreditsErr == "" {
-				m.snap.orgCreditsErr = ""
-			}
-		}
-		// Record the actual window covered by Linked/RecentJobs (if a widened
-		// rollup reslice didn't fetch older sessions/jobs, leave linkedSince/jobsSince
-		// reflecting the older window so switching to 4:Sessions/5:Jobs fetches fresh).
-		windowMismatch := msg.fleetSnap.Linked.SinceSec > 0 &&
-			int64(math.Round(msg.fleetSnap.Linked.SinceSec)) != int64(math.Round(msg.fleetSnap.SinceSec))
-		if len(msg.fleetSnap.Linked.Sessions) > 0 || len(msg.fleetSnap.Linked.PRs) > 0 || !incLocal {
-			m.snap.linked = msg.fleetSnap.Linked
-		} else if !allOffline {
-			m.snap.linked = msg.linked
-		}
-		if len(msg.fleetSnap.RecentJobs) > 0 || !incLocal {
-			m.snap.recentJobs = msg.fleetSnap.RecentJobs
-			m.snap.jobsPower = msg.fleetSnap.JobsPower
-		} else if !allOffline {
-			m.snap.recentJobs = msg.recentJobs
-			m.snap.jobsPower = msg.jobsPower
-		}
-		if len(msg.fleetSnap.InboxMessages) > 0 || !incLocal {
-			m.snap.inboxMessages = msg.fleetSnap.InboxMessages
-		} else if !allOffline && m.localLoadedInbox {
-			m.snap.inboxMessages = append([]TuiInboxMessage(nil), m.localInbox...)
-		}
-		m.snap.loadedInbox = true
-		m.snap.inboxFleet = true
-		if len(msg.fleetSnap.Alerts) > 0 || !incLocal {
-			m.snap.alerts = msg.fleetSnap.Alerts
-		} else if !allOffline && m.localLoadedAlerts {
-			m.snap.alerts = append([]TuiAlertItem(nil), m.localAlerts...)
-		}
-		m.snap.loadedAlerts = true
-		m.snap.alertsFleet = true
-		m.snap.loadedLinked = true
-		m.snap.linkedFleet = true
-		m.snap.loadedJobs = true
-		m.snap.jobsFleet = true
-		if len(msg.fleetSnap.Quotas) > 0 {
-			var localQ []AccountQuota
-			if incLocal && m.localLoadedQuotas {
-				localQ = m.localQuotas
-			}
-			mergedQuotas, newest := tuiMergeFleetAndLocalQuotas(msg.fleetSnap.Quotas, localQ, m.snap.host, true)
-			m.snap.quotas = mergedQuotas
-			m.snap.loadedQuotas = true
-			m.snap.quotasFromCache = false
-			if newest > 0 {
-				m.snap.quotaAt = newest
-			}
-		} else if !incLocal {
-			m.snap.quotas = nil
-			m.snap.loadedQuotas = true
-			m.snap.quotasFromCache = false
-		}
-		if msg.fleetSnap.OrgCredits != nil && len(msg.fleetSnap.OrgCredits.Accounts) > 0 {
-			m.snap.orgCredits = tuiMergeFleetAndLocalOrgCredits(msg.fleetSnap.OrgCredits, m.localOrgCredits, m.snap.host, incLocal)
-			m.snap.loadedOrgCredits = true
-			m.snap.orgCreditsFromCache = false
-		} else if !incLocal {
-			m.snap.orgCredits = nil
-			m.snap.loadedOrgCredits = true
-			m.snap.orgCreditsFromCache = false
-		}
-		if windowMismatch {
-			m.snap.linkedSince = formatFleetDurationArg(msg.fleetSnap.Linked.SinceSec)
-			m.snap.jobsSince = formatFleetDurationArg(msg.fleetSnap.Linked.SinceSec)
-		} else {
-			m.snap.linkedSince = msg.sinceLbl
-			m.snap.jobsSince = msg.sinceLbl
-		}
-	} else if !m.fleetEnabled {
-		m.snap.linked = msg.linked
-		m.snap.recentJobs = msg.recentJobs
-		m.snap.jobsPower = msg.jobsPower
-		m.snap.linkedSince = msg.sinceLbl
-		m.snap.jobsSince = msg.sinceLbl
-		m.snap.loadedLinked = true
-		m.snap.linkedFleet = false
-		m.snap.linkedErr = ""
-		m.snap.loadedJobs = true
-		m.snap.jobsFleet = false
-		m.snap.jobsErr = ""
+	// Show what the CURRENT mode calls for: a fleet refresh may finish after
+	// the user switched fleet mode off.
+	m.projectSources()
+	if !m.fleetEnabled || msg.fleetSnap != nil {
+		m.projectErrors()
 	}
-	m.snap.linkedAgent = msg.agent
 	m.refreshActiveSessionFromSnap()
 	if msg.wantBedside {
 		m.snap.bedsideDS = msg.bds
@@ -1486,33 +1382,11 @@ func (m *tuiModel) applyQuotaMsg(quotas []AccountQuota, at int64) {
 	m.localLoadedQuotas = true
 	m.localQuotas = append([]AccountQuota(nil), quotas...)
 	m.localQuotaAt = at
-	incLocal := !m.fleetEnabled || m.fleetIncludesLocal()
-	if incLocal {
-		m.snap.loadedQuotas = true
+	if m.showsLocal() {
 		m.snap.quotasFromCache = false
 		m.snap.quotaErr = ""
 	}
-	if m.fleetEnabled && m.snap.fleet != nil {
-		if !m.fleetIncludesLocal() {
-			m.snap.quotas = append([]AccountQuota(nil), m.snap.fleet.Quotas...)
-			m.snap.loadedQuotas = true
-			m.snap.quotasFromCache = false
-		} else if len(m.snap.fleet.Quotas) > 0 {
-			merged, newest := tuiMergeFleetAndLocalQuotas(m.snap.fleet.Quotas, quotas, m.snap.host, false)
-			m.snap.quotas = merged
-			if newest > 0 {
-				m.snap.quotaAt = newest
-			} else {
-				m.snap.quotaAt = at
-			}
-		} else {
-			m.snap.quotas = quotas
-			m.snap.quotaAt = at
-		}
-	} else if incLocal {
-		m.snap.quotas = quotas
-		m.snap.quotaAt = at
-	}
+	m.projectQuotas()
 	m.bumpSnapGen()
 	if m.quotaHistoryDir != "" && len(quotas) > 0 {
 		_, _ = RecordQuotaHistory(m.quotaHistoryDir, quotas, firstNonEmpty(m.snap.host, LocalHostLabel()), at)
@@ -1535,28 +1409,11 @@ func (m *tuiModel) applyOrgCreditsMsg(credits *OrgCreditReport, errStr string) {
 			m.localOrgCreditsErr = strings.Join(credits.Warnings, "; ")
 		}
 	}
-	incLocal := !m.fleetEnabled || m.fleetIncludesLocal()
-	if m.fleetEnabled && m.snap.fleet != nil {
-		if m.snap.fleet.OrgCredits != nil && len(m.snap.fleet.OrgCredits.Accounts) > 0 {
-			m.snap.orgCredits = tuiMergeFleetAndLocalOrgCredits(m.snap.fleet.OrgCredits, m.localOrgCredits, m.snap.host, incLocal)
-		} else if !incLocal {
-			m.snap.orgCredits = nil
-		} else {
-			m.snap.orgCredits = m.localOrgCredits
-		}
-		m.snap.loadedOrgCredits = true
-		m.snap.orgCreditsFromCache = false
-		if incLocal {
-			m.snap.orgCreditsErr = m.localOrgCreditsErr
-		}
-	} else if incLocal {
-		if credits != nil {
-			m.snap.orgCredits = credits
-		}
-		m.snap.loadedOrgCredits = true
+	if m.showsLocal() {
 		m.snap.orgCreditsFromCache = false
 		m.snap.orgCreditsErr = m.localOrgCreditsErr
 	}
+	m.projectOrgCredits()
 	m.bumpSnapGen()
 }
 
@@ -2228,107 +2085,17 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 				}
 				if m.fleetEnabled {
 					m.notice = "fleet mode: on"
-					if m.snap.fleet != nil {
-						incLocal := m.fleetIncludesLocal()
-						baseLinked := m.snap.fleet.allLinked
-						if len(baseLinked.Sessions) == 0 && len(baseLinked.PRs) == 0 {
-							baseLinked = m.snap.fleet.Linked
-						}
-						if len(baseLinked.Sessions) > 0 || len(baseLinked.PRs) > 0 || !incLocal {
-							m.snap.linked = MergeFleetLinkedReports([]LinkedUsageReport{baseLinked}, m.sinceSecs(), m.filterAgent())
-						}
-						m.snap.linkedFleet = true
-						if len(m.snap.fleet.RecentJobs) > 0 || !incLocal {
-							m.snap.recentJobs = m.snap.fleet.RecentJobs
-							m.snap.jobsPower = m.snap.fleet.JobsPower
-						}
-						m.snap.jobsFleet = true
-						if len(m.snap.fleet.Quotas) > 0 {
-							var localQ []AccountQuota
-							if incLocal {
-								localQ = m.localQuotas
-							}
-							m.snap.quotas, _ = tuiMergeFleetAndLocalQuotas(m.snap.fleet.Quotas, localQ, m.snap.host, true)
-						} else if !incLocal {
-							m.snap.quotas = nil
-						}
-						if m.snap.fleet.OrgCredits != nil && len(m.snap.fleet.OrgCredits.Accounts) > 0 {
-							m.snap.orgCredits = tuiMergeFleetAndLocalOrgCredits(m.snap.fleet.OrgCredits, m.localOrgCredits, m.snap.host, incLocal)
-						} else if !incLocal {
-							m.snap.orgCredits = nil
-						}
-						if len(m.snap.fleet.InboxMessages) > 0 || !incLocal {
-							m.snap.inboxMessages = m.snap.fleet.InboxMessages
-						}
-						m.snap.inboxFleet = true
-						if len(m.snap.fleet.Alerts) > 0 || !incLocal {
-							m.snap.alerts = m.snap.fleet.Alerts
-						}
-						m.snap.alertsFleet = true
-						m.bumpSnapGen()
-					} else {
-						m.snap.linkedFleet = false
-						m.snap.jobsFleet = false
-						m.snap.inboxFleet = false
-						m.snap.alertsFleet = false
-						if !m.fleetIncludesLocal() {
-							m.snap.quotas = nil
-							m.snap.orgCredits = nil
-							m.snap.linked = LinkedUsageReport{}
-							m.snap.recentJobs = nil
-							m.snap.jobsPower = nil
-							m.snap.inboxMessages = nil
-							m.snap.alerts = nil
-							m.snap.loadedQuotas = false
-							m.snap.loadedOrgCredits = false
-							m.snap.loadedInbox = false
-							m.snap.loadedAlerts = false
-						}
-						m.bumpSnapGen()
-					}
 				} else {
 					m.notice = "fleet mode: local only"
 					if m.usageBy() == "host" {
 						m.groupIdx = 0
 					}
-					// Unconditionally restore strictly local datasets (even when empty/nil)
-					// so remote-only fleet accounts never linger in Local mode.
-					m.snap.linked = m.localLinked
-					m.snap.loadedLinked = m.localLoadedLinked
-					m.snap.linkedFleet = false
-					if m.localLinkedSince != "" {
-						m.snap.linkedSince = m.localLinkedSince
-					}
-					m.snap.linkedAgent = m.localLinkedAgent
-					m.snap.recentJobs = m.localRecentJobs
-					m.snap.jobsPower = m.localJobsPower
-					m.snap.loadedJobs = m.localLoadedJobs
-					m.snap.jobsFleet = false
-					if m.localJobsSince != "" {
-						m.snap.jobsSince = m.localJobsSince
-					}
-					m.snap.inboxMessages = append([]TuiInboxMessage(nil), m.localInbox...)
-					m.snap.loadedInbox = m.localLoadedInbox
-					m.snap.inboxFleet = false
-					m.snap.inboxErr = m.localInboxErr
-					m.snap.alerts = append([]TuiAlertItem(nil), m.localAlerts...)
-					m.snap.loadedAlerts = m.localLoadedAlerts
-					m.snap.alertsFleet = false
-					m.snap.alertsErr = m.localAlertsErr
-					m.snap.quotas = append([]AccountQuota(nil), m.localQuotas...)
-					if m.localQuotaAt > 0 {
-						m.snap.quotaAt = m.localQuotaAt
-					}
-					m.snap.loadedQuotas = m.localLoadedQuotas
-					m.snap.orgCredits = m.localOrgCredits
-					m.snap.loadedOrgCredits = m.localLoadedOrgCredits
-					m.snap.orgCreditsErr = m.localOrgCreditsErr
-					m.snap.usageErr = ""
-					m.snap.linkedErr = ""
-					m.snap.jobsErr = ""
-					m.snap.quotaErr = ""
-					m.bumpSnapGen()
 				}
+				m.projectSources()
+				if !m.fleetEnabled || m.snap.fleet != nil {
+					m.projectErrors()
+				}
+				m.bumpSnapGen()
 				return true, false, false
 			}
 		case 'p':
@@ -9176,7 +8943,6 @@ func cmdTUI(a *Args) error {
 		}
 		m.snap.status, m.snap.statusErr = tuiFetchStatus()
 		m.snap.loadedStatus = true
-		incLocalDump := !m.fleetEnabled || m.fleetIncludesLocal()
 		localMsgs, localInboxErr, localAlerts, localAlertsErr := tuiFetchInboxFn(m.sinceSecs(), m.snap.status, now)
 		m.localInbox = localMsgs
 		m.localLoadedInbox = true
@@ -9184,35 +8950,14 @@ func cmdTUI(a *Args) error {
 		m.localAlerts = localAlerts
 		m.localLoadedAlerts = true
 		m.localAlertsErr = localAlertsErr
-		if incLocalDump {
-			m.snap.inboxMessages = append([]TuiInboxMessage(nil), localMsgs...)
-			m.snap.loadedInbox = true
-			m.snap.inboxErr = localInboxErr
-			m.snap.alerts = append([]TuiAlertItem(nil), localAlerts...)
-			m.snap.loadedAlerts = true
-			m.snap.alertsErr = localAlertsErr
-		}
-		localQ, localQAt := tuiFetchCachedQuotas(cfg, now)
-		m.localQuotas = append([]AccountQuota(nil), localQ...)
-		m.localQuotaAt = localQAt
+		m.localQuotas, m.localQuotaAt = tuiFetchCachedQuotas(cfg, now)
 		m.localLoadedQuotas = true
 		m.snap.providerStatus = LoadProviderStatusCache("")
 		m.localOrgCredits = CachedOrgCreditsSummary("")
 		m.localLoadedOrgCredits = true
-		if incLocalDump {
-			m.snap.quotas, m.snap.quotaAt = append([]AccountQuota(nil), localQ...), localQAt
-			m.snap.orgCredits = m.localOrgCredits
-			m.snap.loadedQuotas = true
-			m.snap.loadedOrgCredits = true
-		}
 		if a.Refresh {
 			if len(m.localQuotas) == 0 {
-				localQ, localQAt = tuiFetchLiveQuotas(cfg, tr, true, now)
-				m.localQuotas = append([]AccountQuota(nil), localQ...)
-				m.localQuotaAt = localQAt
-				if incLocalDump {
-					m.snap.quotas, m.snap.quotaAt = append([]AccountQuota(nil), localQ...), localQAt
-				}
+				m.localQuotas, m.localQuotaAt = tuiFetchLiveQuotas(cfg, tr, true, now)
 			}
 			if len(m.snap.providerStatus.Statuses) == 0 {
 				m.snap.providerStatus = CollectProviderStatus("", nil, true, now)
@@ -9223,46 +8968,41 @@ func cmdTUI(a *Args) error {
 					Refresh:    true,
 				}, now)
 				m.localOrgCredits = &cr
-				if incLocalDump {
-					m.snap.orgCredits = m.localOrgCredits
-				}
 			}
 		}
 		// Load initial usage before replaying keys so Enter drill-downs see rows.
-		rep, linked, bds, brows, berr := tuiFetchUsageData(tr, m.sinceSecs(), m.usageBy(), m.filterAgent(), m.jobsDir, m.bedsideDir, m.prCoordDirs, m.showBedside, true, now)
 		localRL := tr.Rollup(LocalHostLabel(), now)
 		m.localRollup = &localRL
 		m.localLive = tr.LiveSessions(now, "")
 		m.localLoadedLive = true
-		m.localLinked = linked
-		m.localLoadedLinked = true
-		m.localLinkedSince = m.sinceLabel()
-		m.localLinkedAgent = m.filterAgent()
-		m.snap.usage, m.snap.linked, m.snap.bedsideDS, m.snap.bedsideRows, m.snap.bedsideErr = rep, linked, bds, brows, berr
 		m.snap.loadedLive = true
-		m.snap.loadedLinked = true
-		m.snap.loadedJobs = true
 		m.snap.loadedProvAnalytics = true
-		if m.showBedside {
-			m.snap.loadedBedside = true
-			m.snap.bedsideSince = m.sinceLabel()
-			m.snap.bedsideAgent = m.filterAgent()
+		loadUsage := func(scan bool) {
+			rep, linked, bds, brows, berr := tuiFetchUsageData(tr, m.sinceSecs(), m.usageBy(), m.filterAgent(), m.jobsDir, m.bedsideDir, m.prCoordDirs, m.showBedside, scan, now)
+			m.snap.usage, m.snap.bedsideDS, m.snap.bedsideRows, m.snap.bedsideErr = rep, bds, brows, berr
+			if m.showBedside {
+				m.snap.loadedBedside = true
+				m.snap.bedsideSince = m.sinceLabel()
+				m.snap.bedsideAgent = m.filterAgent()
+			}
+			m.snap.usageBy = m.usageBy()
+			m.snap.usageAgent = m.filterAgent()
+			m.snap.usageSince = m.sinceLabel()
+			m.snap.usageFleet = m.fleetEnabled
+			m.localLinked = linked
+			m.localLoadedLinked = true
+			m.localLinkedSince = m.sinceLabel()
+			m.localLinkedAgent = m.filterAgent()
+			recJobs, recPower := LoadRecentJobsForTUIWithTotals(m.sinceSecs(), 50, m.bedsideDir, now)
+			m.localRecentJobs = recJobs
+			m.localJobsPower = &recPower
+			m.localLoadedJobs = true
+			m.localJobsSince = m.sinceLabel()
+			m.projectSources()
 		}
-		m.snap.linkedSince = m.sinceLabel()
-		m.snap.linkedAgent = m.filterAgent()
-		m.snap.jobsSince = m.sinceLabel()
-		m.snap.usageBy = m.usageBy()
-		m.snap.usageAgent = m.filterAgent()
-		m.snap.usageSince = m.sinceLabel()
-		m.snap.usageFleet = m.fleetEnabled
+		loadUsage(true)
+		m.projectErrors()
 		m.snap.allAnalytics, m.snap.provAnalytics = tuiBuildAllAndProviderAnalytics(tr, m.filterAgent(), m.snap.quotas, now)
-		recJobs, recPower := LoadRecentJobsForTUIWithTotals(m.sinceSecs(), 50, m.bedsideDir, now)
-		m.snap.recentJobs = recJobs
-		m.snap.jobsPower = &recPower
-		m.localRecentJobs = m.snap.recentJobs
-		m.localJobsPower = m.snap.jobsPower
-		m.localLoadedJobs = true
-		m.localJobsSince = m.sinceLabel()
 		applyDumpFleet := func(reqSync bool) {
 			if !m.fleetEnabled || !m.hasRemoteFleet() || m.fleetCache == nil {
 				return
@@ -9280,57 +9020,10 @@ func cmdTUI(a *Args) error {
 			cancel()
 			m.snap.fleet = &fs
 			m.snap.loadedFleet = true
-			allOffline, fleetErr := summarizeFleetErrors(&fs)
-			m.snap.fleetErr = fleetErr
 			m.peerRollups = m.fleetCache.Rollups()
 			m.snap.usage, m.snap.allAnalytics = tuiApplyFleetSnapshot(m.snap.usage, m.snap.allAnalytics, fs, now)
-			incLocal := m.fleetIncludesLocal()
-			if allOffline {
-				m.snap.usageErr = fleetErr
-				m.snap.linkedErr = fleetErr
-				m.snap.jobsErr = fleetErr
-				m.snap.inboxErr = fleetErr
-				m.snap.alertsErr = fleetErr
-				if !incLocal {
-					m.snap.quotaErr = fleetErr
-					m.snap.orgCreditsErr = fleetErr
-				}
-			}
-			if len(fs.Linked.Sessions) > 0 || len(fs.Linked.PRs) > 0 || !incLocal {
-				m.snap.linked = fs.Linked
-			}
-			m.snap.linkedFleet = true
-			if len(fs.RecentJobs) > 0 || !incLocal {
-				m.snap.recentJobs = fs.RecentJobs
-				m.snap.jobsPower = fs.JobsPower
-			}
-			m.snap.jobsFleet = true
-			if len(fs.InboxMessages) > 0 || !incLocal {
-				m.snap.inboxMessages = fs.InboxMessages
-			}
-			m.snap.loadedInbox = true
-			m.snap.inboxFleet = true
-			if len(fs.Alerts) > 0 || !incLocal {
-				m.snap.alerts = fs.Alerts
-			}
-			m.snap.loadedAlerts = true
-			m.snap.alertsFleet = true
-			if len(fs.Quotas) > 0 {
-				var localQ []AccountQuota
-				if incLocal {
-					localQ = m.localQuotas
-				}
-				m.snap.quotas, _ = tuiMergeFleetAndLocalQuotas(fs.Quotas, localQ, m.snap.host, true)
-			} else if !incLocal {
-				m.snap.quotas = nil
-			}
-			m.snap.loadedQuotas = true
-			if fs.OrgCredits != nil && len(fs.OrgCredits.Accounts) > 0 {
-				m.snap.orgCredits = tuiMergeFleetAndLocalOrgCredits(fs.OrgCredits, m.localOrgCredits, m.snap.host, incLocal)
-			} else if !incLocal {
-				m.snap.orgCredits = nil
-			}
-			m.snap.loadedOrgCredits = true
+			m.projectSources()
+			m.projectErrors()
 		}
 		applyDumpFleet(true)
 		m.snap.loadedUsage = true
@@ -9347,32 +9040,9 @@ func cmdTUI(a *Args) error {
 			}
 		}
 		if needRequery {
-			rep, linked, bds, brows, berr = tuiFetchUsageData(tr, m.sinceSecs(), m.usageBy(), m.filterAgent(), m.jobsDir, m.bedsideDir, m.prCoordDirs, m.showBedside, false, now)
-			m.snap.usage, m.snap.linked, m.snap.bedsideDS, m.snap.bedsideRows, m.snap.bedsideErr = rep, linked, bds, brows, berr
-			m.snap.usageBy = m.usageBy()
-			m.snap.usageAgent = m.filterAgent()
-			m.snap.usageSince = m.sinceLabel()
-			m.snap.usageFleet = m.fleetEnabled
-			m.snap.linkedSince = m.sinceLabel()
-			m.snap.linkedAgent = m.filterAgent()
-			m.snap.jobsSince = m.sinceLabel()
-			if m.showBedside {
-				m.snap.loadedBedside = true
-				m.snap.bedsideSince = m.sinceLabel()
-				m.snap.bedsideAgent = m.filterAgent()
-			}
+			loadUsage(false)
 			m.snap.allAnalytics = tr.BuildProviderAnalytics(m.filterAgent(), 0, 0, now)
-			recJobs2, recPower2 := LoadRecentJobsForTUIWithTotals(m.sinceSecs(), 50, m.bedsideDir, now)
-			m.snap.recentJobs = recJobs2
-			m.snap.jobsPower = &recPower2
-			m.localRecentJobs = recJobs2
-			m.localJobsPower = &recPower2
-			if m.fleetEnabled {
-				applyDumpFleet(true)
-			} else {
-				m.snap.linkedFleet = false
-				m.snap.jobsFleet = false
-			}
+			applyDumpFleet(true)
 		}
 		if m.inboxNeedsRefresh {
 			m.inboxNeedsRefresh = false
@@ -9581,31 +9251,15 @@ func cmdTUI(a *Args) error {
 	// 2:Usage render immediately on frame 0 when cached rollups exist, while
 	// still showing honest loading placeholders for every unloaded source
 	// (and never leaking local quotas/credits into remote-only fleet views).
-	incLocalStart := !m.fleetEnabled || m.fleetIncludesLocal()
-	cachedQ, cachedQAt := tuiFetchCachedQuotas(cfg, now)
-	m.localQuotas = append([]AccountQuota(nil), cachedQ...)
-	m.localQuotaAt = cachedQAt
-	if len(cachedQ) > 0 {
-		m.localLoadedQuotas = true
-	}
+	m.localQuotas, m.localQuotaAt = tuiFetchCachedQuotas(cfg, now)
+	m.localLoadedQuotas = len(m.localQuotas) > 0
 	m.snap.providerStatus = LoadProviderStatusCache("")
-	cachedOC := CachedOrgCreditsSummary("")
-	m.localOrgCredits = cachedOC
-	if cachedOC != nil && len(cachedOC.Accounts) > 0 {
-		m.localLoadedOrgCredits = true
-	}
-	if incLocalStart {
-		m.snap.quotas, m.snap.quotaAt = append([]AccountQuota(nil), cachedQ...), cachedQAt
-		if len(m.snap.quotas) > 0 {
-			m.snap.loadedQuotas = true
-			m.snap.quotasFromCache = true
-		}
-		m.snap.orgCredits = cachedOC
-		if cachedOC != nil && len(cachedOC.Accounts) > 0 {
-			m.snap.loadedOrgCredits = true
-			m.snap.orgCreditsFromCache = true
-		}
-	}
+	m.localOrgCredits = CachedOrgCreditsSummary("")
+	m.localLoadedOrgCredits = m.localOrgCredits != nil && len(m.localOrgCredits.Accounts) > 0
+	m.projectQuotas()
+	m.projectOrgCredits()
+	m.snap.quotasFromCache = m.snap.loadedQuotas
+	m.snap.orgCreditsFromCache = m.snap.loadedOrgCredits
 	hasCachedUsage := m.loadInitialRollupCaches(now)
 
 	var usageReqSeq uint64
@@ -10001,40 +9655,12 @@ func cmdTUI(a *Args) error {
 			startStorageScan()
 			nowRef := time.Now().Unix()
 			orgCreditsTTL = orgCreditsCacheTTL()
-			cachedQ, cachedAt := tuiFetchCachedQuotas(cfg, nowRef)
-			if m.fleetEnabled && m.snap.fleet != nil {
-				if !m.fleetIncludesLocal() {
-					m.snap.quotas = append([]AccountQuota(nil), m.snap.fleet.Quotas...)
-				} else if len(m.snap.fleet.Quotas) > 0 {
-					merged, newest := tuiMergeFleetAndLocalQuotas(m.snap.fleet.Quotas, cachedQ, m.snap.host, false)
-					m.snap.quotas = merged
-					if newest > 0 {
-						m.snap.quotaAt = newest
-					} else {
-						m.snap.quotaAt = cachedAt
-					}
-				} else {
-					m.snap.quotas, m.snap.quotaAt = cachedQ, cachedAt
-				}
-			} else if !m.fleetEnabled || m.fleetIncludesLocal() {
-				m.snap.quotas, m.snap.quotaAt = cachedQ, cachedAt
-			}
-			m.localQuotas = append([]AccountQuota(nil), cachedQ...)
+			m.localQuotas, m.localQuotaAt = tuiFetchCachedQuotas(cfg, nowRef)
+			m.localLoadedQuotas = m.localLoadedQuotas || len(m.localQuotas) > 0
 			m.snap.providerStatus = LoadProviderStatusCache("")
-			cachedCredits := CachedOrgCreditsSummary("")
-			m.localOrgCredits = cachedCredits
-			if m.fleetEnabled && m.snap.fleet != nil {
-				incLocal := m.fleetIncludesLocal()
-				if m.snap.fleet.OrgCredits != nil && len(m.snap.fleet.OrgCredits.Accounts) > 0 {
-					m.snap.orgCredits = tuiMergeFleetAndLocalOrgCredits(m.snap.fleet.OrgCredits, cachedCredits, m.snap.host, incLocal)
-				} else if !incLocal {
-					m.snap.orgCredits = nil
-				} else {
-					m.snap.orgCredits = cachedCredits
-				}
-			} else if !m.fleetEnabled || m.fleetIncludesLocal() {
-				m.snap.orgCredits = cachedCredits
-			}
+			m.localOrgCredits = CachedOrgCreditsSummary("")
+			m.projectQuotas()
+			m.projectOrgCredits()
 			m.snap.now = nowRef
 			m.bumpSnapGen()
 			if m.shouldRefreshQuota(nowRef) {
