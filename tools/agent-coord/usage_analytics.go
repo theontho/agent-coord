@@ -1983,6 +1983,7 @@ func (st *dirWalkState) runRound(budget int64, sem chan struct{}) int64 {
 				case sem <- struct{}{}:
 					wg.Add(1)
 					go func(sub string) {
+						defer restoreTerminalOnPanic()
 						defer func() {
 							<-sem
 							wg.Done()
@@ -2005,6 +2006,7 @@ func (st *dirWalkState) runRound(budget int64, sem chan struct{}) int64 {
 		case sem <- struct{}{}:
 			wg.Add(1)
 			go func(sub string) {
+				defer restoreTerminalOnPanic()
 				defer func() {
 					<-sem
 					wg.Done()
@@ -2078,6 +2080,7 @@ func ScanAgentStorage(home string, maxWalkFiles int) AgentStorageReport {
 				share++
 			}
 			go func(idx int, s *dirWalkState, b int64) {
+				defer restoreTerminalOnPanic()
 				defer wg.Done()
 				counts[idx] = s.runRound(b, sem)
 			}(i, st, share)

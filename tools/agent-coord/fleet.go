@@ -2599,6 +2599,7 @@ func defaultPullFleetPeerQuotas(ctx context.Context, peers []string, timeout tim
 	for i, peer := range peers {
 		wg.Add(1)
 		go func(idx int, host string) {
+			defer restoreTerminalOnPanic()
 			defer wg.Done()
 			hostCtx, cancel := context.WithTimeout(ctx, timeout)
 			defer cancel()
@@ -2738,6 +2739,7 @@ func CollectFleet(ctx context.Context, cfg *ElasticConfig, opts FleetOptions) Fl
 	for i, host := range hosts {
 		wg.Add(1)
 		go func(idx int, h string) {
+			defer restoreTerminalOnPanic()
 			defer wg.Done()
 			if IsLocalFleetHost(h) {
 				results[idx] = fleetLocalCollectFn(ctx, cfg, opts, now)
@@ -3430,6 +3432,7 @@ func (c *FleetCache) Get(ctx context.Context, cfg *ElasticConfig, opts FleetOpti
 	callOpts := opts
 	callOpts.Hosts = hosts
 	go func() {
+		defer restoreTerminalOnPanic()
 		defer flightCancel()
 		snap := CollectFleet(flightCtx, cfg, callOpts)
 		f.snap = snap

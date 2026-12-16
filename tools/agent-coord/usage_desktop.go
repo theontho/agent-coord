@@ -138,6 +138,7 @@ func (u *UsageTracker) scanDesktopAppsLocked(cutoff int64) {
 		wg.Add(workers)
 		for w := 0; w < workers; w++ {
 			go func() {
+				defer restoreTerminalOnPanic()
 				defer wg.Done()
 				br := bufio.NewReaderSize(nil, scanBufSize)
 				var scratch []byte

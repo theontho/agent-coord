@@ -206,7 +206,10 @@ func newBedsideClientWithConfig(addr string, dial func(ctx context.Context, addr
 		backoffMin: backoffMin,
 		backoffMax: backoffMax,
 	}
-	go c.runLive()
+	go func() {
+		defer restoreTerminalOnPanic()
+		c.runLive()
+	}()
 	return c
 }
 

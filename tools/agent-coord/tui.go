@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"os"
 	"os/signal"
@@ -9406,7 +9405,6 @@ func cmdTUI(a *Args) error {
 	if err != nil {
 		return fail("agent-coord tui: raw terminal mode failed: %v", err)
 	}
-	defer restore()
 
 	enterSeq := "\x1b[?1049h\x1b[?25l"
 	leaveSeq := "\x1b[?25h\x1b[?1049l"
@@ -9415,13 +9413,11 @@ func cmdTUI(a *Args) error {
 		enterSeq += "\x1b[?1000h\x1b[?1003h\x1b[?1006h"
 		leaveSeq = "\x1b[?1006l\x1b[?1003l\x1b[?1000l" + leaveSeq
 	}
-	_, _ = io.WriteString(os.Stdout, enterSeq)
-	defer func() {
-		_, _ = io.WriteString(os.Stdout, leaveSeq)
-	}()
+	term := openTuiTerminal(os.Stdout, enterSeq, leaveSeq, restore)
+	defer term.close()
 
 	sigCh := make(chan os.Signal, 2)
-	signal.Notify(sigCh, syscall.SIGTERM, os.Interrupt)
+	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT, os.Interrupt)
 	defer signal.Stop(sigCh)
 
 	resizeCh, stopResize := tuiWatchResize()
@@ -9432,6 +9428,7 @@ func cmdTUI(a *Args) error {
 
 	rawCh := make(chan []byte, 64)
 	go func() {
+		defer restoreTerminalOnPanic()
 		defer close(rawCh)
 		buf := make([]byte, 4096)
 		for {
@@ -9453,6 +9450,7 @@ func cmdTUI(a *Args) error {
 
 	keyCh := make(chan tuiKeyEvent, 256)
 	go func() {
+		defer restoreTerminalOnPanic()
 		defer close(keyCh)
 		var pending []byte
 		var flushTimer *time.Timer
@@ -9630,6 +9628,7 @@ func cmdTUI(a *Args) error {
 			tuiSendOrCancel(tuiCtx, usageCh, tuiUsageMsg{seq: seq, canceled: true})
 		}
 		go func() {
+			defer restoreTerminalOnPanic()
 			defer cancel()
 			t := time.Now().Unix()
 			rep, linked, bds, brows, berr := tuiFetchUsageData(tr, since, by, fa, m.jobsDir, m.bedsideDir, m.prCoordDirs, wantBed, needScan, t)
@@ -9698,6 +9697,7 @@ func cmdTUI(a *Args) error {
 		m.refreshingQuota = true
 		m.lastQuotaRefreshAt = time.Now().Unix()
 		go func() {
+			defer restoreTerminalOnPanic()
 			t := time.Now().Unix()
 			q, at := tuiFetchLiveQuotas(cfg, tr, force, t)
 			tuiSendOrCancel(tuiCtx, quotaCh, quotaMsg{quotas: q, at: at})
@@ -9710,6 +9710,7 @@ func cmdTUI(a *Args) error {
 		m.refreshingProvStatus = true
 		m.lastProvStatusRefreshAt = time.Now().Unix()
 		go func() {
+			defer restoreTerminalOnPanic()
 			t := time.Now().Unix()
 			pSt := CollectProviderStatus("", nil, force, t)
 			tuiSendOrCancel(tuiCtx, provStatusCh, provStatusMsg{pStatus: pSt})
@@ -9722,6 +9723,7 @@ func cmdTUI(a *Args) error {
 		m.refreshingOrgCredits = true
 		m.lastOrgCreditsRefreshAt = time.Now().Unix()
 		go func() {
+			defer restoreTerminalOnPanic()
 			t := time.Now().Unix()
 			credRep := CollectOrgCredits(OrgCreditOptions{
 				ConfigPath: orgCreditConfigPath(),
@@ -9736,6 +9738,7 @@ func cmdTUI(a *Args) error {
 		}
 		m.refreshingStatus = true
 		go func() {
+			defer restoreTerminalOnPanic()
 			st, serr := tuiFetchStatus()
 			tuiSendOrCancel(tuiCtx, statusCh, tuiStatusMsg{st: st, err: serr, now: time.Now().Unix()})
 		}()
@@ -9748,6 +9751,7 @@ func cmdTUI(a *Args) error {
 		since := m.sinceSecs()
 		stSnap := m.snap.status
 		go func() {
+			defer restoreTerminalOnPanic()
 			t := time.Now().Unix()
 			msgs, ierr, als, aerr := tuiFetchInboxFn(since, stSnap, t)
 			tuiSendOrCancel(tuiCtx, inboxCh, tuiInboxMsg{
@@ -9765,6 +9769,7 @@ func cmdTUI(a *Args) error {
 		}
 		m.refreshingStorage = true
 		go func() {
+			defer restoreTerminalOnPanic()
 			rep := ScanAgentStorage("", 50000)
 			tuiSendOrCancel(tuiCtx, storageCh, storageMsg{rep: rep})
 		}()
@@ -9793,6 +9798,7 @@ func cmdTUI(a *Args) error {
 			timeout = remoteBedsideFetchTimeout
 		}
 		go func() {
+			defer restoreTerminalOnPanic()
 			ctx, cancel := context.WithTimeout(tuiCtx, timeout)
 			s := FetchJobTimeSeriesWithPeers(ctx, job, w, hostCores, hostMem, peers)
 			cancel()
@@ -9827,6 +9833,7 @@ func cmdTUI(a *Args) error {
 			bedsidePrice, bedsideCur, hasBedsidePrice = bedsidePricingFromStatus(m.snap.status)
 		}
 		go func() {
+			defer restoreTerminalOnPanic()
 			ctx, cancel := context.WithTimeout(tuiCtx, timeout)
 			s := BuildSessionTimeSeriesWithPeers(ctx, tr, sess, w, hostCores, hostMem, peers)
 			cancel()
@@ -9863,6 +9870,7 @@ func cmdTUI(a *Args) error {
 			m.quotaHistLoading = true
 		}
 		go func() {
+			defer restoreTerminalOnPanic()
 			nowTS := time.Now().Unix()
 			sinceTS := nowTS - int64(sinceSec)
 			var pts []QuotaHistoryPoint
@@ -9928,7 +9936,7 @@ func cmdTUI(a *Args) error {
 		w, h := tuiTermSize(os.Stdout)
 		frame := m.renderFrame(w, h, useColor)
 		if payload := flusher.FormatFlush(frame, w, h); payload != "" {
-			_, _ = io.WriteString(os.Stdout, payload)
+			term.write(payload)
 		}
 		if m.detailOpen[tuiTabQuotas] && m.quotaHistNeedsFetch {
 			startQuotaHistoryFetch()

@@ -258,11 +258,11 @@ func (u *UsageTracker) saveLocked() {
 	}
 	data, err := json.Marshal(u.state)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "agent-coord: usage state marshal failed: %v\n", err)
+		warnf("usage state marshal failed: %v", err)
 		return
 	}
 	if err := writeUsageStateAtomic(u.opts.StatePath, data); err != nil {
-		fmt.Fprintf(os.Stderr, "agent-coord: usage state save failed: %v\n", err)
+		warnf("usage state save failed: %v", err)
 		return
 	}
 	u.dirty = false
@@ -964,6 +964,7 @@ func (u *UsageTracker) Scan(now int64) {
 		wg.Add(workers)
 		for w := 0; w < workers; w++ {
 			go func() {
+				defer restoreTerminalOnPanic()
 				defer wg.Done()
 				br := getScanBufReader()
 				defer putScanBufReader(br)
@@ -1017,14 +1018,17 @@ func (u *UsageTracker) Scan(now int64) {
 	var swg sync.WaitGroup
 	swg.Add(3)
 	go func() {
+		defer restoreTerminalOnPanic()
 		defer swg.Done()
 		stageVSCode.tracker.scanVSCodeCopilotLocked(cutoff)
 	}()
 	go func() {
+		defer restoreTerminalOnPanic()
 		defer swg.Done()
 		stageGemini.tracker.scanGeminiCLILocked(cutoff)
 	}()
 	go func() {
+		defer restoreTerminalOnPanic()
 		defer swg.Done()
 		stageDesktop.tracker.scanDesktopAppsLocked(cutoff)
 	}()
@@ -1059,7 +1063,7 @@ func (u *UsageTracker) Scan(now int64) {
 	wasDirty := u.dirty
 	if u.dirty && u.opts.StatePath != "" {
 		if data, err := json.Marshal(u.state); err != nil {
-			fmt.Fprintf(os.Stderr, "agent-coord: usage state marshal failed: %v\n", err)
+			warnf("usage state marshal failed: %v", err)
 		} else {
 			savePath = u.opts.StatePath
 			saveData = data
@@ -1077,7 +1081,7 @@ func (u *UsageTracker) Scan(now int64) {
 	// Phase 4 (outside u.mu): Atomic state and rollup writes on disk.
 	if len(saveData) > 0 {
 		if err := writeUsageStateAtomic(savePath, saveData); err != nil {
-			fmt.Fprintf(os.Stderr, "agent-coord: usage state save failed: %v\n", err)
+			warnf("usage state save failed: %v", err)
 			u.mu.Lock()
 			u.dirty = true
 			u.mu.Unlock()

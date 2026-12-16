@@ -979,6 +979,7 @@ func defaultPullFleetQuotaHistory(ctx context.Context, peers []string, opts Quot
 	for i, peer := range peers {
 		wg.Add(1)
 		go func(idx int, host string) {
+			defer restoreTerminalOnPanic()
 			defer wg.Done()
 			hCtx, cancel := context.WithTimeout(ctx, timeout)
 			defer cancel()
