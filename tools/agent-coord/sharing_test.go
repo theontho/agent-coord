@@ -78,6 +78,7 @@ func TestSharedCPUHoldsOnlyLongJobsAndBriefly(t *testing.T) {
 func TestSharedLeasesGetTheirQuotaBackDuringTimingRuns(t *testing.T) {
 	f := newFixture(t)
 	f.clock.freeze(1e6)
+	f.c.born = 1e6
 	f.c.config.ShareCPU = 1
 	var calls []string
 	f.c.setProperty = func(unit, assignment string) bool { calls = append(calls, unit+" "+assignment); return true }
@@ -96,6 +97,19 @@ func TestSharedLeasesGetTheirQuotaBackDuringTimingRuns(t *testing.T) {
 	calls = nil
 	f.c.Tick()
 	assertContains(t, strings.Join(calls, "\n"), unit+" CPUQuota=")
+
+	// A quota left from before the service restarted goes too, once.
+	f.clock.advance(1)
+	f.c.save()
+	f.c = f.make(Options{})
+	f.c.config.ShareCPU = 1
+	f.c.setProperty = func(unit, assignment string) bool { calls = append(calls, unit+" "+assignment); return true }
+	calls = nil
+	f.c.Tick()
+	f.c.Tick()
+	if n := strings.Count(strings.Join(calls, "\n"), unit+" CPUQuota="); n != 1 {
+		t.Fatalf("quota cleared %d times after a restart: %v", n, calls)
+	}
 }
 
 func TestSharedScopesHaveAWeightAndNoQuota(t *testing.T) {

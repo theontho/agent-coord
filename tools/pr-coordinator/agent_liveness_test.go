@@ -127,3 +127,17 @@ func TestStaleAgentsDoNotKeepTheirHostBusy(t *testing.T) {
 		t.Error("agent_stale_hours = 0 expired a report")
 	}
 }
+
+// An agent may report its machine by any of the host's names.
+func TestLaunchedAgentsMatchHostNames(t *testing.T) {
+	newAgentsEnv(t)
+	spec, _ := P.Host("posix")
+	spec.Display, spec.Aliases = "Big Box", []string{"bb"}
+	at := 1.0
+	for machine, want := range map[string]bool{"posix": true, "big box": true, "BB": true, "other": false, "": false} {
+		g := &state.Agent{Name: "a", Status: "working", Machine: machine, LaunchHost: "posix", LaunchedAt: &at}
+		if agentLaunched(g) != want {
+			t.Errorf("machine %q: launched %v", machine, !want)
+		}
+	}
+}

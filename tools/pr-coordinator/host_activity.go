@@ -15,6 +15,11 @@ func hostActivityProbeWindow(project *Project) float64 {
 	return float64(40*len(project.Cfg.Hosts)) + 3*project.Cfg.Loops.CollectSeconds
 }
 
+// hostNames are the names an agent may report its machine by ("" for some).
+func hostNames(spec *config.Host) []string {
+	return append([]string{spec.Key, spec.Display, spec.SSH, spec.ProcessProbeSSH}, spec.Aliases...)
+}
+
 // hostActivityBusyHosts returns the set of busy host keys.
 func hostActivityBusyHosts(s *state.State, cfg *config.Config) map[string]bool {
 	var hosts []*config.Host
@@ -48,7 +53,7 @@ func hostActivityBusyHosts(s *state.State, cfg *config.Config) map[string]bool {
 			busy[key] = true
 			continue
 		}
-		for _, alias := range append([]string{key, spec.Display, spec.SSH, spec.ProcessProbeSSH}, spec.Aliases...) {
+		for _, alias := range hostNames(spec) {
 			if alias != "" && active[casefold(strings.TrimSpace(alias))] {
 				busy[key] = true
 			}

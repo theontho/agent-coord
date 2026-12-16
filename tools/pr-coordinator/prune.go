@@ -12,7 +12,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -23,7 +22,9 @@ import (
 
 // pruneFiles are the files to prune by age, by directory under DATA. A first
 // group is the PR a file belongs to: files of open PRs stay. Anything else in
-// these directories (daemon locks, a manual hold, other logs) stays too.
+// these directories (a manual hold, other logs) stays too, and so does every
+// lock file: one that waits for a deleted file's lock and one that creates
+// the file anew would both hold it.
 var pruneFiles = []struct {
 	dir  string
 	name *regexp.Regexp
@@ -37,8 +38,6 @@ var pruneFiles = []struct {
 	{".", regexp.MustCompile(`\Adraft-prerequisites-(\d+)\b.*\.json\z`)},
 	{"locks", regexp.MustCompile(`\Arerun-\d+\z`)},
 	{"locks", regexp.MustCompile(`\A(?:jumped-(\d+)-.*|lane-sim-\d+\.txt)\z`)},
-	{"locks", regexp.MustCompile(`\A(?:land-pr|finish-draft|worktree-pr|cert-pr|draft-prerequisites|stack-merge)-(\d+)\b.*\.lock\z`)},
-	{"locks", regexp.MustCompile(`\Aretry-[0-9a-f]{64}\.lock\z`)},
 }
 
 func prunedPath() string { return filepath.Join(P.Data, "locks", "pruned") }
@@ -107,11 +106,12 @@ func pruneOpen() (map[int]bool, error) {
 	for n := range triage {
 		open[n] = true
 	}
+	// One source may lag behind another, as after a PR is reopened.
 	for _, r := range rows {
-		open[r.PR] = !closedStage(r.Stage)
+		open[r.PR] = open[r.PR] || !closedStage(r.Stage)
 	}
 	for _, pr := range s.PRs {
-		open[pr.Number] = !closedStage(pr.Stage)
+		open[pr.Number] = open[pr.Number] || !closedStage(pr.Stage)
 	}
 	return open, nil
 }
@@ -148,26 +148,13 @@ func pruneOldFiles(open map[int]bool, keep time.Duration) (int, error) {
 				}
 			}
 			fi, err := e.Info()
-			if err != nil || now.Sub(fi.ModTime()) <= keep {
+			if err != nil || now.Sub(fi.ModTime()) <= keep || f.dir == "retries" && !retryExpired(fi.ModTime()) {
 				continue
 			}
 			path := filepath.Join(dir, e.Name())
-			release := func() {}
-			if strings.HasSuffix(path, ".lock") {
-				if release, err = lockFile(path, false); err != nil {
-					continue // in use
-				}
-				if runtime.GOOS == "windows" {
-					// An open file cannot be deleted there, so one that
-					// another process opens meanwhile is kept.
-					release()
-					release = func() {}
-				}
-			}
 			if os.Remove(path) == nil {
 				n++
 			}
-			release()
 		}
 	}
 	return n, nil

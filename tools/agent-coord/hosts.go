@@ -40,7 +40,13 @@ func checkArgv(a *Args) []string {
 	if a.Agent != "" {
 		argv = append(argv, "--as="+a.Agent)
 	}
-	argv = append(argv, "check", "--json", "--cores="+floatArg(a.cores()), fmt.Sprintf("--mem=%d", a.mem()))
+	argv = append(argv, "check", "--json")
+	if !a.AutoCores {
+		argv = append(argv, "--cores="+floatArg(a.cores()))
+	}
+	if !a.AutoMem {
+		argv = append(argv, fmt.Sprintf("--mem=%d", a.mem()))
+	}
 	for _, f := range []struct {
 		on   bool
 		name string
@@ -98,7 +104,12 @@ func (h *hostCheck) fill(reply map[string]any) {
 func checkHost(a *Args, host string) *hostCheck {
 	h := &hostCheck{Host: host}
 	if host == "local" {
-		reply, err := request(checkRequest(a))
+		sized := *a
+		err := autoSize(&sized)
+		var reply map[string]any
+		if err == nil {
+			reply, err = request(checkRequest(&sized))
+		}
 		if err != nil {
 			h.Error = err.Error()
 		} else {

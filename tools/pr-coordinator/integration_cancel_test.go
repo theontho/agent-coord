@@ -36,6 +36,20 @@ func jobPid(t *testing.T, c *Fixture, path string) int {
 
 func alive(pid int) bool { return syscall.Kill(pid, 0) == nil }
 
+// ended waits for pid to be gone. A killed process whose parent has died
+// still counts as alive until init reaps it, which a busy host does late.
+func ended(t *testing.T, pid int) bool {
+	t.Helper()
+	for end := time.Now().Add(5 * time.Second); alive(pid); time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(end) {
+			out, _ := exec.Command("ps", "-o", "pid,ppid,pgid,stat,command", "-p", fmt.Sprint(pid)).CombinedOutput()
+			t.Logf("%s", out)
+			return false
+		}
+	}
+	return true
+}
+
 // An interrupted `rt` ends the remote command, with its children, before it
 // releases the host's lock. The fake ssh behaves like sshd without a
 // terminal: the remote shell leads its own session and survives the client.
@@ -78,7 +92,7 @@ prepare = ["mkdir", "-p", "{remote_worktree}", "src/scratch/rt-checkout"]
 			if !ok || code != 130 {
 				t.Fatalf("exit %d (%v): %s", code, ok, errOut)
 			}
-			if alive(pid) {
+			if !ended(t, pid) {
 				t.Fatal("the remote command is still running")
 			}
 		})
@@ -112,7 +126,7 @@ func TestLongLocalCommandsEndWithTheirChildren(t *testing.T) {
 			if want := map[bool]error{false: context.DeadlineExceeded, true: context.Canceled}[cancelled]; !errors.Is(err, want) {
 				t.Fatal(err)
 			}
-			if alive(pid) {
+			if !ended(t, pid) {
 				t.Fatal("the child is still running")
 			}
 		})

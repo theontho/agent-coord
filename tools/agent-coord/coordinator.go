@@ -278,6 +278,7 @@ type Coordinator struct {
 	// could not read it, why the last write failed, and when the last good
 	// copy was made.
 	recovered     *recoveredState
+	born          float64     // when this process started
 	slotsToClean  atomic.Bool // a slot was just left to cleanDiskSlots
 	cleaningSlots atomic.Bool // cleanDiskSlots is at work
 	stateErr      atomic.Pointer[string]
@@ -456,7 +457,11 @@ func newCoordinator(stateFile string, o Options) *Coordinator {
 	if c.mono == nil {
 		c.mono = monoClock
 	}
+	c.born = c.now()
 	c.loadState()
+	if c.recovered != nil {
+		c.keepTmpAfterRecovery()
+	}
 	c.loadSideFiles()
 	for _, x := range c.State.Leases {
 		for _, usage := range x.ExclusiveUsage {
@@ -882,7 +887,7 @@ func (c *Coordinator) logEnd(x *Lease, held bool, extra map[string]any) map[stri
 // at once, so nothing new lands in it) for FinishJobs.
 func (c *Coordinator) endTmp(leaseID string, rec map[string]any) {
 	path := ""
-	if leaseIDPattern.MatchString(leaseID) {
+	if _, keep := c.State.KeepTmp[leaseID]; !keep && leaseIDPattern.MatchString(leaseID) {
 		candidate := filepath.Join(c.tmpRoot, leaseID)
 		if _, err := os.Lstat(candidate); err == nil {
 			path = candidate
@@ -905,6 +910,13 @@ func (c *Coordinator) sweepTmp() {
 	live := map[string]bool{}
 	for _, x := range append(append([]*Lease{}, c.State.Leases...), c.State.Queue...) {
 		live[x.ID] = true
+	}
+	for id, until := range c.State.KeepTmp {
+		if c.now() < until {
+			live[id] = true
+		} else {
+			delete(c.State.KeepTmp, id)
+		}
 	}
 	entries, err := os.ReadDir(c.tmpRoot)
 	if err != nil {

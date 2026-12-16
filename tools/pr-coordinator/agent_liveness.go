@@ -7,6 +7,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -55,8 +56,15 @@ func recordAgentLaunch(name, host string) {
 // agentLaunched reports an agent whose launcher can tell whether it runs: one
 // that remote-agent started on the machine it last reported.
 func agentLaunched(g *state.Agent) bool {
-	return (agentWorking(g) || g.Status == "starting") && g.LaunchHost != "" && g.LaunchedAt != nil &&
-		casefold(strings.TrimSpace(g.Machine)) == casefold(g.LaunchHost)
+	if !agentWorking(g) && g.Status != "starting" || g.LaunchHost == "" || g.LaunchedAt == nil {
+		return false
+	}
+	names := []string{g.LaunchHost}
+	if spec, ok := P.Host(g.LaunchHost); ok {
+		names = append(names, hostNames(spec)...)
+	}
+	machine := casefold(strings.TrimSpace(g.Machine))
+	return slices.ContainsFunc(names, func(name string) bool { return name != "" && casefold(strings.TrimSpace(name)) == machine })
 }
 
 // agentProbe is what the launchers said at a time: for each host that

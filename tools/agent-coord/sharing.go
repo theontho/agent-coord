@@ -120,7 +120,8 @@ func (c *Coordinator) shareQuotas() []sliceProp {
 		}
 		if guaranteed {
 			out = append(out, sliceProp{unit, "CPUQuota", cpuQuota(x.Cores)})
-		} else if _, set := c.sliceSet[unit+"\x00CPUQuota"]; set {
+		} else if _, set := c.sliceSet[unit+"\x00CPUQuota"]; set || granted(x, c.now()) < c.born {
+			// A quota set before this service started is not in sliceSet.
 			out = append(out, sliceProp{unit, "CPUQuota", "CPUQuota="})
 		}
 	}

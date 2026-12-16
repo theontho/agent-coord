@@ -18,8 +18,9 @@ import (
 // its jobs anyway.
 //
 // A recovered (or empty) state does not know every running job, so that start
-// deletes nothing: no lease's temp directory, and disk slots it would count
-// as free are kept until released by hand.
+// deletes nothing: the temp directories it finds are kept for a week, even
+// those of leases that seem to have ended, and disk slots it would count as
+// free are kept until released by hand.
 
 const (
 	// stateVersion is raised when an older service would misread the file.
@@ -30,6 +31,9 @@ const (
 	StateRecoveredShow = 86400.0
 	// recoveredIDGap clears lease IDs given out after the last history event.
 	recoveredIDGap = 100
+	// RecoveredTmpKeep is how long the temp directories found at a recovery
+	// are kept; the first start after that deletes them.
+	RecoveredTmpKeep = 7 * 86400.0
 )
 
 const (
@@ -140,6 +144,25 @@ func (c *Coordinator) refreshPrev(data []byte) {
 		go c.writePrev(data)
 	} else {
 		c.writePrev(data)
+	}
+}
+
+// keepTmpAfterRecovery protects every lease temp directory there is.
+func (c *Coordinator) keepTmpAfterRecovery() {
+	if !ownedDir(c.tmpRoot) {
+		return
+	}
+	entries, err := os.ReadDir(c.tmpRoot)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if leaseIDPattern.MatchString(e.Name()) {
+			if c.State.KeepTmp == nil {
+				c.State.KeepTmp = map[string]float64{}
+			}
+			c.State.KeepTmp[e.Name()] = c.now() + RecoveredTmpKeep
+		}
 	}
 }
 

@@ -209,7 +209,10 @@ type State struct {
 	Failures map[string][]float64  `json:"failures,omitempty"` // unattended runs' recent failures in a row
 	Ports    []*PortBlock          `json:"ports,omitempty"`    // held port blocks (ports.go)
 
-	LockGen  map[string]int64    `json:"lock_gen,omitempty"`  // each lock name's last generation (never reused)
+	LockGen map[string]int64 `json:"lock_gen,omitempty"` // each lock name's last generation (never reused)
+	// KeepTmp: temp directories found at a recovery, and until when (Unix
+	// time) nothing deletes them: their jobs may run unknown to the state.
+	KeepTmp  map[string]float64  `json:"keep_tmp,omitempty"`
 	GenFloor int64               `json:"gen_floor,omitempty"` // generations start above it (set when LockGen was lost)
 	Cooling  map[string]*Cooling `json:"cooling,omitempty"`   // locks freed uncleanly, held back for the lock delay
 	Sessions map[string]*Session `json:"sessions,omitempty"`  // opt-in per-name session tokens (sessions.go)

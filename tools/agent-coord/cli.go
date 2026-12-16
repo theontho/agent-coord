@@ -1541,14 +1541,14 @@ func checkRequest(a *Args) map[string]any {
 }
 
 func cmdCheck(a *Args) (int, error) {
-	if err := autoSize(a); err != nil {
-		return 0, err
-	}
 	if a.Hosts != "" {
 		if a.Explain {
 			return 0, &usageError{"agent-coord check", "--explain is for this machine; drop --hosts"}
 		}
-		return checkHosts(a)
+		return checkHosts(a) // each host chooses the sizes not given
+	}
+	if err := autoSize(a); err != nil {
+		return 0, err
 	}
 	req := checkRequest(a)
 	if a.Explain {

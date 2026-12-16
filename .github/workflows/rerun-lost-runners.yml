@@ -23,6 +23,8 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
           RUN: ${{ github.event.workflow_run.id }}
+          WORKFLOW: ${{ github.event.workflow_run.workflow_id }}
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
         run: |
           set -euo pipefail
           jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/jobs?per_page=100")
@@ -30,7 +32,11 @@ jobs:
           lost=$(jq '[.jobs[] | select((.conclusion == "failure" or .conclusion == "cancelled") and (.steps | length) == 0)] | length' <<<"$jobs")
           ran=$(jq '[.jobs[] | select((.conclusion == "failure" or .conclusion == "cancelled") and (.steps | length) > 0)] | length' <<<"$jobs")
           echo "$lost job(s) without a runner, $ran that ran and failed"
-          # A run cancelled for a newer push, or with a real failure, stays as it is.
-          if [[ $lost -gt 0 && $ran -eq 0 ]]; then
+          # Rerunning a run that a newer push replaced would cancel the newer one.
+          newest=$(gh api -X GET "repos/$GITHUB_REPOSITORY/actions/workflows/$WORKFLOW/runs" \
+            -f branch="$BRANCH" -f per_page=1 -q '.workflow_runs[0].id')
+          if [[ $newest != "$RUN" ]]; then
+            echo "run $newest is newer"
+          elif [[ $lost -gt 0 && $ran -eq 0 ]]; then
             gh run rerun "$RUN" --repo "$GITHUB_REPOSITORY" --failed
           fi

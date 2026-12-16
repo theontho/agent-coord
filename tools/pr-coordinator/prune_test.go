@@ -51,12 +51,13 @@ func TestPruneDropsOldRecordsOfClosedWork(t *testing.T) {
 	// PR 7 is open, PR 8 closed.
 	gone := []string{
 		"logs/cert-8-linux-abc.log", "logs/cert-pr-8-abc-auto.log", "logs/retry-train-land-1.log", "logs/stack-merge-8-abc.json",
-		"retries/" + key + ".json", "locks/retry-" + key + ".lock", "cert-plans/8-a-b.json", "bot-admissions/8.json",
-		"locks/rerun-123", "locks/jumped-8-abc", "locks/lane-sim-8.txt", "locks/land-pr-8.lock", "locks/cert-pr-8-abc.lock",
+		"retries/" + key + ".json", "cert-plans/8-a-b.json", "bot-admissions/8.json",
+		"locks/rerun-123", "locks/jumped-8-abc", "locks/lane-sim-8.txt",
 	}
 	kept := []string{
 		"logs/cert-7-linux-abc.log", "logs/retry-rt-kept.log", "logs/stack-merge-7-abc.json", "cert-plans/7-a-b.json",
 		"bot-admissions/7.json", "locks/hold", "locks/train.lock", "locks/stack.lock", "locks/lane.top", "locks/land-pr-7.lock",
+		"locks/land-pr-8.lock", "locks/cert-pr-8-abc.lock", "locks/retry-" + key + ".lock",
 		"logs/notes.log", "archive/wt/notes.md", "events_known.json",
 	}
 	for _, name := range slices.Concat(gone, kept) {
@@ -208,5 +209,43 @@ func TestCollectPrunesDaily(t *testing.T) {
 	}
 	if runs != 3 {
 		t.Fatalf("pruned %d times", runs)
+	}
+}
+
+// A PR that any source has as open keeps its records.
+func TestPruneKeepsWorkThatOneSourceHasAsClosed(t *testing.T) {
+	c := NewFixture(t)
+	landingInProcess(c)
+	c.WriteFile(c.DataPath("triage.jsonl"), `{"n":7}`+"\n")
+	if err := updateState(func(s *state.State) error {
+		s.PRs = []state.PR{{Number: 7, Stage: "closed"}, {Number: 8, Stage: "closed"}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.SaveTrain(trainPath(), []state.TrainEntry{{PR: 8, Stage: "queued"}, {PR: 9, Stage: "merged"}}); err != nil {
+		t.Fatal(err)
+	}
+	open, err := pruneOpen()
+	if err != nil || !open[7] || !open[8] || open[9] {
+		t.Fatalf("open %v: %v", open, err)
+	}
+}
+
+// A retry limit that is still in force outlives the file retention.
+func TestPruneKeepsRetryLimitsInForce(t *testing.T) {
+	c := NewFixture(t)
+	landingInProcess(c)
+	P.Cfg.Retries.ExpireDays = 90
+	path := c.DataPath("retries", strings.Repeat("ab", 32)+".json")
+	c.WriteFile(path, "{}")
+	for _, days := range []int{40, 100} {
+		at := c.Clock.Now().Add(-time.Duration(days) * 24 * time.Hour)
+		if err := os.Chtimes(path, at, at); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pruneOldFiles(nil, 30*24*time.Hour); err != nil || Exists(path) != (days == 40) {
+			t.Fatalf("at %d days: kept %v, %v", days, Exists(path), err)
+		}
 	}
 }

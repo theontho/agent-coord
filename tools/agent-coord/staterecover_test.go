@@ -61,6 +61,21 @@ func TestABadStateFileDoesNotDeleteRunningJobsFiles(t *testing.T) {
 			if again := f.ask(1); again["id"] == r["id"] {
 				t.Fatal("lease ID reused")
 			}
+			// Its lease seeming to end does not delete the directory, nor
+			// does the next start; a start after a week does.
+			f.c.endTmp(str(r["id"]), nil)
+			f.c.FinishJobs()
+			f.c.State.Leases = nil
+			f.c.save()
+			f.c = f.make(Options{})
+			if _, err := os.Stat(kept); err != nil {
+				t.Fatalf("a running job lost its temp directory later: %v", err)
+			}
+			f.clock.advance(RecoveredTmpKeep + 1)
+			f.c = f.make(Options{})
+			if _, err := os.Stat(kept); err == nil {
+				t.Fatal("the temp directory is never deleted")
+			}
 		})
 	}
 }
