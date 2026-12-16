@@ -128,6 +128,10 @@ func (pg *processGroup) close() {
 	}
 }
 
+// signalOwnGroup ends this process; Windows has no signals, and closing the
+// parent's job object already ends the programs it started.
+func signalOwnGroup(syscall.Signal) { os.Exit(1) }
+
 var (
 	sigTERM = syscall.SIGTERM
 	sigKILL = syscall.SIGKILL

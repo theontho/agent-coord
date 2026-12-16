@@ -8,6 +8,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/signal"
@@ -257,15 +258,17 @@ func runStack(ctx context.Context, args []string) int {
 	if P.Cfg.Efficiency.Weekly {
 		commands = append(commands, []string{"report", "--weekly"})
 	}
+	// The children have their own sessions: only this process hears the
+	// terminal, so it must stop them however it is told to stop.
+	ctx, stop := signal.NotifyContext(ctx, stopSignals()...)
+	defer stop()
 	if *landing {
-		if err := assertOwner(context.Background()); err != nil {
+		if err := assertOwner(ctx); err != nil {
 			return fail(err)
 		}
 		commands[1] = append(commands[1], "--mutate")
 		commands = append(commands, []string{"supervise"}, []string{"train", "run"})
 	}
-	ctx, stop := context.WithCancel(ctx)
-	defer stop()
 	type child struct {
 		name string
 		proc Process
@@ -273,9 +276,6 @@ func runStack(ctx context.Context, args []string) int {
 		done chan struct{}
 	}
 	var children []*child
-	terms := make(chan os.Signal, 1)
-	signal.Notify(terms, syscall.SIGTERM)
-	defer signal.Stop(terms)
 	defer func() {
 		for _, c := range children {
 			c.proc.Signal(sigTERM)
@@ -294,9 +294,21 @@ func runStack(ctx context.Context, args []string) int {
 		return fail(err)
 	}
 	defer release()
+	// This process alone holds the pipe's write end, so the children also see
+	// it end when this process is killed.
+	lifeline, held, err := os.Pipe()
+	if err != nil {
+		return fail(err)
+	}
+	defer lifeline.Close()
+	defer held.Close()
 	for _, command := range commands {
+		if ctx.Err() != nil {
+			return 0
+		}
 		argv := CLI(command...)
-		proc, err := app.Runner.Start(context.WithoutCancel(ctx), &Cmd{Args: argv, Stdin: app.Stdin, Stdout: app.Stdout, Stderr: app.Stderr, NewSession: true})
+		argv = append([]string{argv[0], "--exit-with-stdin"}, argv[1:]...)
+		proc, err := app.Runner.Start(context.WithoutCancel(ctx), &Cmd{Args: argv, Stdin: lifeline, Stdout: app.Stdout, Stderr: app.Stderr, NewSession: true})
 		if err != nil {
 			return fail(fmt.Errorf("%s: %w", command[0], err))
 		}
@@ -313,13 +325,32 @@ func runStack(ctx context.Context, args []string) int {
 			}
 		}
 		select {
-		case <-terms:
-			return 0
 		case <-ctx.Done():
 			return 0
 		case <-time.After(time.Second):
 		}
 	}
+}
+
+// stopSignals are the signals that stop `run`: an interrupt, SIGTERM and a
+// hang-up, except those the process was started to ignore (nohup).
+func stopSignals() []os.Signal {
+	signals := []os.Signal{syscall.SIGTERM}
+	for _, sig := range []os.Signal{os.Interrupt, syscall.SIGHUP} {
+		if !signal.Ignored(sig) {
+			signals = append(signals, sig)
+		}
+	}
+	return signals
+}
+
+// exitWithStdin stops this process when its standard input ends: like the
+// parent does, SIGTERM to its process group, then SIGKILL.
+func exitWithStdin(stdin io.Reader) {
+	_, _ = io.Copy(io.Discard, stdin)
+	signalOwnGroup(sigTERM)
+	time.Sleep(10 * time.Second)
+	signalOwnGroup(sigKILL)
 }
 
 func extraCommand(command string, args []string) int {
@@ -574,6 +605,7 @@ func runMain(ctx context.Context, argv []string) (code int) {
 	top.StringVar(&project, "project", project, "project `name` (default $PR_COORD_PROJECT or \"default\")")
 	configFile := top.String("config", "", "override project TOML `path`")
 	dataDir := top.String("data-dir", "", "override project data `directory`")
+	withStdin := top.Bool("exit-with-stdin", false, "stop when standard input ends (`run` starts its children with it)")
 	showVersion := top.Bool("version", false, "print build version and exit")
 	top.Usage = func() {
 		top.printUsage()
@@ -595,6 +627,9 @@ func runMain(ctx context.Context, argv []string) (code int) {
 			projectFlagSet = true
 		}
 	})
+	if _, real := app.Runner.(ExecRunner); *withStdin && real {
+		go exitWithStdin(app.Stdin)
+	}
 	if *showVersion || (top.NArg() > 0 && top.Arg(0) == "version") {
 		fmt.Fprintln(app.Stdout, versionString())
 		return 0

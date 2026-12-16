@@ -61,6 +61,16 @@ func (pg *processGroup) signal(sig syscall.Signal) bool {
 
 func (pg *processGroup) close() {}
 
+// signalOwnGroup signals this process and, when it leads its process
+// group, the programs it started in it.
+func signalOwnGroup(sig syscall.Signal) {
+	pid := syscall.Getpid()
+	if syscall.Getpgrp() == pid {
+		pid = -pid
+	}
+	_ = syscall.Kill(pid, sig)
+}
+
 var (
 	sigTERM = syscall.SIGTERM
 	sigKILL = syscall.SIGKILL

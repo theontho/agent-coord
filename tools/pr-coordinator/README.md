@@ -45,7 +45,8 @@ pr-coord --project project run --landing        # also supervise, train, yield, 
 ```
 
 Use one foreground `run` per project in a managed terminal or service. It stops
-the other children if any exits, and stops its children on Ctrl-C or SIGTERM.
+the other children if any exits, and stops its children on Ctrl-C, SIGTERM or a
+closed terminal; if it is killed outright they notice and stop themselves.
 Alternatively run `dashboard`, `collect`, `event-collect`, `supervise`, and `train run`
 separately. `collect --mutate` explicitly enables yield/stale cancellation;
 `collect --once` and `supervise --once` run one cycle. Monitor foreground errors
