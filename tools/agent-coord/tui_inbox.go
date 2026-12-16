@@ -1120,7 +1120,7 @@ func redactAlertItem(al TuiAlertItem, r *tuiPrivacyRedactor, level int) TuiAlert
 			}
 		}
 	}
-	al.Detail = r.scrubText(al.Detail)
+	al.Detail = r.scrubText(r.knownNames(al.Detail)) // a long wait's detail is its reason
 	if origAgent != "" && al.Agent != "" {
 		al.Detail = strings.ReplaceAll(al.Detail, origAgent, al.Agent)
 	}

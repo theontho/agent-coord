@@ -75,8 +75,8 @@ func TestJobsDrawerSaysWhyARequestWaits(t *testing.T) {
 			if privacy == 0 && !strings.Contains(frame, "Waiting: "+want) {
 				t.Fatalf("%s: want %q in:\n%s", tag, want, frame)
 			}
-			if privacy > 0 && strings.Contains(frame, "alpha-worktree") {
-				t.Fatalf("%s: the reason names an agent:\n%s", tag, frame)
+			if privacy > 0 && (strings.Contains(frame, "alpha-worktree") || strings.Contains(frame, "studio-vm")) {
+				t.Fatalf("%s: the reason names an agent or lock:\n%s", tag, frame)
 			}
 		}
 	}
