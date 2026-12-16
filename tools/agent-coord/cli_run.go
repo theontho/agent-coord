@@ -265,6 +265,7 @@ func runLeased(a *Args, command []string, retry map[string]any, outcome *runOutc
 		return 0, err
 	}
 	warnSize(reply)
+	warnProtocol(reply)
 	leaseID := str(reply["id"])
 	outcome.leaseID = leaseID
 

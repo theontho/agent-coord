@@ -101,7 +101,8 @@ QUOTA
   --ports N     A block of N free TCP ports for the lease, freed when it
                 ends: AGENT_COORD_PORT_BASE, AGENT_COORD_PORTS (and PORT when
                 N is 1). For ports that stay put across runs use
-                agent-coord ports.
+                agent-coord serve                Run the service (its service manager does).
+  agent-coord ports.
   --project NAME   Fair-share group: counts on its own only if NAME is listed
                 under [projects.NAME] in the config; otherwise the project is
                 the git repository (its main checkout's folder, worktrees
@@ -230,7 +231,7 @@ AGENT SESSIONS (Linux RAM ceiling)
       delegates io and cpuset to user managers (run setup/undo through
       sudo-session run --). status shows the delegated controllers and the
       root block scheduler.
-  agent-coord disk-pool setup --fs xfs|btrfs|zfs --path DIR --slots "4x50G,4x200G" [--owner USER] [--dataset POOL/DS] [--dry-run]
+  agent-coord disk-pool setup --fs xfs|btrfs|zfs --path DIR --slots "4x50G,4x200G" [--owner USER] [--dataset POOL/DS] [--base-projid N] [--dry-run]
       One-time root setup (via sudo-session run --) of a pre-provisioned pool
       of quota'd directories on Linux (refuses ext4 because project IDs are
       bypassable). Prints every command it runs.
@@ -240,7 +241,9 @@ AGENT SESSIONS (Linux RAM ceiling)
 
 MESSAGES
   agent-coord send --to AGENT|all TEXT
-  agent-coord inbox [--wait D] [--all]     Unread messages (then marked read).
+  agent-coord inbox [--wait D] [--all] [--peek] [--everyone] [--json]
+      Unread messages (then marked read; --peek leaves them unread,
+      --everyone shows all agents').
   agent-coord agents                       Agents seen, newest first.
   eval "$(agent-coord [--as NAME] session [--pid PID])"
       Opt-in session token for your agent name: prints AGENT_COORD_AS and
@@ -262,6 +265,9 @@ MESSAGES
                                            ended, cancelled, penalty) with
                                            wait/run times and measured peaks
                                            (memory, cores); default last 24h.
+  agent-coord history --host [--since D] [--json]
+      The whole machine each minute: cores busy, used by leases and by agent
+      CLIs, and claimed; requests waiting; CPU, memory and io pressure.
   agent-coord history --peaks [PREFIX] [--last N] [--since D] [--json]
       Per label starting with PREFIX: measured memory and CPU peaks of its
       last N (40) runs in D (30 days), and the --mem, --cores and --disk the
@@ -290,7 +296,7 @@ MESSAGES
       bedside jobs/*.jsonl (deduped by lease ID); --bedside-compare compares
       agent-coord vs bedside totals; --overlay ID queries bedside Protocol 4
       history for that job's [start, end] window.
-  agent-coord usage [--since D] [--by agent|model|repo|day|pr] [--agent KIND] [--hosts H1,H2] [--live] [--sessions] [--storage] [--rollup] [--bedside] [--bedside-dir DIR] [--bedside-compare] [--local] [--json]
+  agent-coord usage [--since D] [--by agent|model|repo|day|pr] [--agent KIND] [--hosts H1,H2] [--live] [--sessions [--limit N]] [--storage] [--rollup] [--bedside] [--bedside-dir DIR] [--bedside-compare] [--local] [--json]
       Token usage and estimated token cost across coding agents (claude, codex, agy,
       gemini, grok, copilot, vscode-copilot, cursor, cursor-agent, pi,
       opencode, amp, hermes) parsed incrementally from their local session
@@ -302,7 +308,7 @@ MESSAGES
   agent-coord fleet [--hosts H1,H2,local] [--since D] [--by agent|model|repo|day] [--agent KIND] [--json]
       Aggregate token usage, daily history, top repos, live sessions, and
       deduplicated quotas in parallel across this host and SSH peers.
-  agent-coord quota [--provider LIST] [--refresh] [--cached] [--history] [--events] [--since D] [--json]
+  agent-coord quota [--provider LIST] [--account NAME] [--refresh] [--cached] [--history] [--events] [--since D] [--json]
       Remaining account quota, reset times, and provider status across agy,
       claude, codex, grok and copilot by default (plus gemini/cursor via
       --provider or [quota.accounts.NAME] in config.toml), cached for 5 min.
@@ -1443,6 +1449,20 @@ func warnSize(reply map[string]any) {
 		for _, part := range strings.Split(w, "\n") {
 			errln("agent-coord: warning: %s", part)
 		}
+	}
+}
+
+// warnProtocol says when the service speaks another protocol version: one of
+// the two was not restarted after an update. Services from before versions
+// give none.
+func warnProtocol(reply map[string]any) {
+	v, ok := num(reply["protocol"])
+	switch {
+	case !ok || int(v) == ProtocolVersion:
+	case int(v) < ProtocolVersion:
+		errln("agent-coord: the running service is older than this client; restart it to get everything this version does")
+	default:
+		errln("agent-coord: the running service is newer than this client; run skill-dump update")
 	}
 }
 

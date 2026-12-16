@@ -101,7 +101,12 @@ func TestMain(m *testing.M) {
 		os.Unsetenv(name)
 	}
 	BedsideEnabled = false
+	leaks := stopLeaks(runtime)
 	code := m.Run()
+	if text, err := os.ReadFile(leaks); err == nil {
+		fmt.Fprintf(os.Stderr, "tests reached outside this machine (install a fake instead):\n%s", text)
+		code = 1
+	}
 	os.RemoveAll(runtime)
 	os.Exit(code)
 }

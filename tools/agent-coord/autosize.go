@@ -71,7 +71,7 @@ func autoSize(a *Args) error {
 	r, err := request(map[string]any{"op": "size", "agent": a.Agent, "label": a.Label, "repo": nilIfEmpty(a.Repo),
 		"project": nilIfEmpty(a.Project)})
 	if err != nil {
-		return fail("%v\nagent-coord: could not choose sizes; give --cores and --mem", err)
+		return fail("%v\nagent-coord: could not choose sizes (a service from before this version cannot: restart it); give --cores and --mem", err)
 	}
 	var said string
 	from := map[string]string{"label": "its earlier runs", "similar": "runs of similar labels",

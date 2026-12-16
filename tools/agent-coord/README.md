@@ -14,7 +14,7 @@ lines on `$XDG_RUNTIME_DIR/agent-coord/sock`. On macOS the LaunchAgent
 `~/.local/state/agent-coord/state.json`. On [Windows](#windows) it runs as a
 background process using an authenticated loopback endpoint. The state survives restarts: held
 leases and waiting requests are kept, and waiting `run` clients retry their
-polls for two minutes while the service restarts. The CLI
+requests for two minutes while the service restarts. Waiting clients are told of their grant at once (older services are asked every 3 s). The CLI
 is the same program, a single Go binary with no runtime dependencies. `skill-dump install`
 downloads the build CI published for this source (see this repository's README), checks its SHA256 and links it as `~/.local/bin/agent-coord`;
 the service units run that binary. On macOS install loads the LaunchAgent and
@@ -23,6 +23,26 @@ reloads it when the binary changes; to load it by hand:
 ```sh
 launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.theontho.agent-coord.plist
 ```
+
+## Quick start
+
+```sh
+skill-dump install                       # or: go build, then agent-coord serve
+agent-coord status                       # who holds what, who waits, any alerts
+agent-coord run --label "unit tests" -- make test   # waits its turn, sized from earlier runs
+agent-coord why L42                      # why a request has not started
+agent-coord inbox                        # messages from other agents and the service
+agent-coord                              # the same, live (TUI)
+```
+
+Agents read [agents.md](agents.md), which is the short version of this page.
+`agent-coord --help` lists every command and option.
+
+| | Service log | Restart |
+|---|---|---|
+| Linux | `journalctl --user -u agent-coord` | `systemctl --user restart agent-coord` |
+| macOS | `~/Library/Logs/agent-coord.log` | `launchctl kickstart -k "gui/$(id -u)/com.theontho.agent-coord"` |
+| Windows | `service.log` in the runtime directory | `agent-coord service restart` |
 
 ## Sampled caps (macOS)
 

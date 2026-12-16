@@ -422,6 +422,7 @@ func (c *Coordinator) opAcquire(req map[string]any, agent string) reply {
 	c.logRetry(lease, req)
 	c.admit()
 	out := c.withID(lease.ID)
+	out["protocol"] = ProtocolVersion
 	if warning := c.sizeWarning(lease); warning != "" {
 		out["warning"] = warning
 	}
@@ -1009,7 +1010,7 @@ func (c *Coordinator) opPing(req map[string]any, agent string) reply {
 			}
 		}
 	}
-	return reply{"pid": os.Getpid()}
+	return reply{"pid": os.Getpid(), "protocol": ProtocolVersion, "version": versionString()}
 }
 
 func (c *Coordinator) opAgents(_ map[string]any, _ string) reply {

@@ -281,6 +281,11 @@ var (
 // project they derived ("repo"); requests without it come from older clients.
 const ClientVersion = 2
 
+// ProtocolVersion is raised when the service and its clients must both be new
+// for something to work. The service gives its own in the replies to ping and
+// acquire, and a client that finds another says so once.
+const ProtocolVersion = 1
+
 // configFile is the optional elastic-lease configuration (TOML):
 // $AGENT_COORD_CONFIG (tests and trial instances), else
 // $XDG_CONFIG_HOME/agent-coord/config.toml (~/.config on Linux and macOS,
