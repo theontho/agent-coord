@@ -1663,6 +1663,19 @@ func (m *tuiModel) sinceLabel() string {
 	return tuiWindows[m.winIdx].label
 }
 
+// sinceDayNote names the first day of a window of whole days (" since Jun 9").
+func (m *tuiModel) sinceDayNote() string {
+	days := usageWindowDays(m.sinceSecs())
+	if days == 0 {
+		return ""
+	}
+	layout := " since Jan 2"
+	if days > 180 {
+		layout += " 2006"
+	}
+	return localDayStart(m.frameNow().Unix(), 1-days).Format(layout)
+}
+
 func (m *tuiModel) usageBy() string {
 	return tuiUsageGroups[m.groupIdx]
 }
@@ -2127,7 +2140,7 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 				m.quotaHistNeedsFetch = true
 			}
 			m.invalidateViewportBounds()
-			m.notice = "window: " + m.sinceLabel()
+			m.notice = "window: " + m.sinceLabel() + m.sinceDayNote()
 			return true, false, false
 		case 'v':
 			m.drillFromAgent = false
@@ -6245,7 +6258,11 @@ func (m *tuiModel) renderUsageBlocks(width, height int, pal tuiPalette) []tuiVBl
 		fleetScope = " · fleet"
 		fleetTag = " (fleet)"
 	}
-	title := fmt.Sprintf("Usage by %s (%s%s)", strings.ToUpper(by), m.sinceLabel(), fleetScope)
+	dayNote := ""
+	if width >= 100 {
+		dayNote = m.sinceDayNote()
+	}
+	title := fmt.Sprintf("Usage by %s (%s%s)%s", strings.ToUpper(by), m.sinceLabel(), fleetScope, dayNote)
 	if m.fleetEnabled && m.hostFilter != "" {
 		hf := m.hostFilter
 		if m.privacy > 0 && m.redactedRedactor != nil {

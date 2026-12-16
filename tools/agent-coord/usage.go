@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -1542,8 +1543,35 @@ func (u *UsageTracker) Rollup(host string, now int64) UsageRollup {
 	return BuildUsageRollup(u.state.Buckets, host, now)
 }
 
+// usageWindowDays is how many local calendar days, ending today, a usage
+// window covers. Windows up to 24 h are 0: they roll with the clock. Longer
+// ones are whole days everywhere, because rollups and the daily chart keep
+// nothing finer, so a total does not depend on which of them supplied it.
+func usageWindowDays(sinceSec float64) int {
+	if sinceSec <= 86400 {
+		return 0
+	}
+	return int(math.Ceil(sinceSec / 86400))
+}
+
+// localDayStart is local midnight at the start of now's day, offset by days.
+func localDayStart(now int64, days int) time.Time {
+	t := time.Unix(now, 0).Local()
+	return time.Date(t.Year(), t.Month(), t.Day()+days, 0, 0, 0, 0, t.Location())
+}
+
+// usageWindow returns the bucket start times a window covers, from inclusive,
+// to exclusive.
+func usageWindow(sinceSec float64, now int64) (from, to int64) {
+	if days := usageWindowDays(sinceSec); days > 0 {
+		return localDayStart(now, 1-days).Unix(), localDayStart(now, 1).Unix()
+	}
+	return now - int64(sinceSec) - usageBucketSec + 1, math.MaxInt64
+}
+
 // Query aggregates tracked 15-minute UTC buckets for the given window and
-// grouping ("agent", "model", "repo", or "day").
+// grouping ("agent", "model", "repo", or "day"). Windows over 24 h are whole
+// local days, as in QueryRollup (see usageWindowDays).
 func (u *UsageTracker) Query(sinceSec float64, by, filterAgent string, includeLive bool, now int64) UsageReport {
 	u.mu.Lock()
 	defer u.mu.Unlock()
@@ -1557,7 +1585,7 @@ func (u *UsageTracker) Query(sinceSec float64, by, filterAgent string, includeLi
 	if by == "" {
 		by = "agent"
 	}
-	fromTS := now - int64(sinceSec)
+	fromTS, toTS := usageWindow(sinceSec, now)
 	filterAgent = strings.ToLower(strings.TrimSpace(filterAgent))
 
 	type acc struct {
@@ -1569,7 +1597,7 @@ func (u *UsageTracker) Query(sinceSec float64, by, filterAgent string, includeLi
 	unpricedModels := map[string]bool{}
 
 	for _, b := range u.state.Buckets {
-		if b.TS+usageBucketSec <= fromTS {
+		if b.TS < fromTS || b.TS >= toTS {
 			continue
 		}
 		if filterAgent != "" && b.Kind != filterAgent {

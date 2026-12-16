@@ -1625,6 +1625,11 @@ agent-coord usage --json                   # machine-readable report
   preserve historical buckets whose raw logs were rotated (`--bedside`) or to
   verify parity before migrating off bedside (`--bedside-compare`).
 
+A window of 24 hours or less (`--since 6h`) counts back from now. A longer one
+is whole local days ending today, so `7d` is today and the six days before it
+and `36h` is yesterday and today; `usage`, the TUI and fleet totals all count
+that way.
+
 Costs use logged figures where recorded (`pi`, `grok`, `opencode`, `copilot` AI
 credits) and list-price estimates otherwise (embedded defaults in
 `usage_prices.toml`, overridable in `~/.config/agent-coord/prices.toml`).

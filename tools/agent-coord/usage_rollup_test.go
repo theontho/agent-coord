@@ -189,6 +189,46 @@ func TestQueryRollupMatchesTrackerQuery(t *testing.T) {
 	}
 }
 
+// "7d" is today and the six days before it, whichever code path answers: the
+// TUI shows the rollup's number first and a background refresh's after it.
+func TestUsageWindowsMeanTheSameDaysInQueryAndRollup(t *testing.T) {
+	now := time.Date(2026, 6, 15, 15, 0, 0, 0, time.Local).Unix()
+	buckets := map[string]*UsageBucket{}
+	add := func(day, hour int, tokens int64) {
+		ts := time.Date(2026, 6, day, hour, 0, 0, 0, time.Local).Unix()
+		buckets[bucketKey(ts, "claude", "claude-opus-4-6", "repo")] = &UsageBucket{
+			TS: ts, Kind: "claude", Model: "claude-opus-4-6", Repo: "repo",
+			Usage: TokenUsage{Input: tokens, Turns: 1, Cost: f64ptr(0.1)},
+		}
+	}
+	add(15, 9, 1)      // today
+	add(9, 2, 10)      // the first of the seven days, over 6 x 24 h ago
+	add(8, 20, 100)    // 6 d 19 h ago, but on the day before them
+	add(8, 2, 1000)    // over 7 x 24 h ago
+	add(14, 10, 10000) // yesterday, over 24 h ago
+	tr := newUsageTracker(UsageOptions{HomeDir: t.TempDir(), StatePath: filepath.Join(t.TempDir(), "usage.json")})
+	tr.loaded, tr.state = true, emptyUsageState()
+	tr.state.Buckets = buckets
+	rollups := []UsageRollup{BuildUsageRollup(buckets, "", now)}
+	for _, c := range []struct {
+		since float64
+		want  int64
+	}{
+		{86400, 1},
+		{36 * 3600, 10001}, // part of a day counts as a day
+		{7 * 86400, 10011},
+		{8 * 86400, 11111},
+	} {
+		for _, by := range []string{"agent", "day"} {
+			q, r := tr.Query(c.since, by, "", false, now), QueryRollup(rollups, c.since, by, "", now)
+			if q.Totals.Total != c.want || r.Totals.Total != c.want || len(q.Rows) != len(r.Rows) {
+				t.Errorf("since %.0f by %s: Query %d (%d rows), QueryRollup %d (%d rows), want %d",
+					c.since, by, q.Totals.Total, len(q.Rows), r.Totals.Total, len(r.Rows), c.want)
+			}
+		}
+	}
+}
+
 func TestQueryRollupRolling24hExact(t *testing.T) {
 	// Local time 15:00 on 2026-06-15.
 	// Yesterday 14:00 is 25h ago (OUTSIDE rolling 24h).
