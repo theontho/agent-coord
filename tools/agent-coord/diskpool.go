@@ -52,7 +52,7 @@ var (
 	diskPoolEuid         = os.Geteuid
 	diskPoolEtcProjects  = "/etc/projects"
 	diskPoolEtcProjID    = "/etc/projid"
-	diskPoolChown        = os.Chown
+	diskPoolChown        = func(f *os.File, uid, gid int) error { return f.Chown(uid, gid) }
 	diskPoolLookupUser   = user.Lookup
 	diskPoolStatePointer = func() string { return filepath.Join(filepath.Dir(StateFile), "disk-pool.json") }
 	diskSlotQuotaHitFn   = diskSlotQuotaHit
@@ -412,16 +412,9 @@ func diskPoolSetup(a *Args) (int, error) {
 	}
 	var steps []setupStep
 	steps = append(steps, setupStep{
-		desc: fmt.Sprintf("mkdir -p %s && chown %s %s && chmod 0755 %s", poolPath, ownerName, poolPath, poolPath),
-		run: func() error {
-			if err := os.MkdirAll(poolPath, 0o755); err != nil {
-				return err
-			}
-			if err := diskPoolChown(poolPath, uid, gid); err != nil {
-				return err
-			}
-			return os.Chmod(poolPath, 0o755)
-		},
+		// The pool directory stays root's: only the slots are the owner's.
+		desc: fmt.Sprintf("mkdir -p -m 0755 %s", poolPath),
+		run:  func() error { return os.MkdirAll(poolPath, 0o755) },
 	})
 
 	if fsChoice == "btrfs" {
@@ -458,7 +451,7 @@ func diskPoolSetup(a *Args) (int, error) {
 			steps = append(steps,
 				setupStep{
 					desc: fmt.Sprintf("mkdir -p %s", slotPath),
-					run:  func() error { return os.MkdirAll(slotPath, 0o700) },
+					run:  func() error { return makeSlotDir(poolPath, name) },
 				},
 				setupStep{
 					desc: fmt.Sprintf("ensure %s has %d:%s and %s has %s:%d",
@@ -490,7 +483,7 @@ func diskPoolSetup(a *Args) (int, error) {
 				setupStep{
 					desc: fmt.Sprintf("btrfs subvolume create %s (if absent)", slotPath),
 					run: func() error {
-						if info, err := os.Stat(slotPath); err == nil && info.IsDir() {
+						if info, err := os.Lstat(slotPath); err == nil && info.IsDir() {
 							return nil
 						}
 						_, err := diskPoolRun("btrfs", "subvolume", "create", slotPath)
@@ -531,12 +524,7 @@ func diskPoolSetup(a *Args) (int, error) {
 
 		steps = append(steps, setupStep{
 			desc: fmt.Sprintf("chown %s %s && chmod 0700 %s", ownerName, slotPath, slotPath),
-			run: func() error {
-				if err := diskPoolChown(slotPath, uid, gid); err != nil {
-					return err
-				}
-				return os.Chmod(slotPath, 0o700)
-			},
+			run:  func() error { return giveSlot(poolPath, name, uid, gid) },
 		})
 		pool.Slots = append(pool.Slots, slot)
 	}
@@ -551,21 +539,16 @@ func diskPoolSetup(a *Args) (int, error) {
 				return err
 			}
 			data = append(data, '\n')
-			if err := os.WriteFile(manifestPath, data, 0o644); err != nil {
+			root, err := os.OpenRoot(poolPath)
+			if err != nil {
 				return err
 			}
-			_ = diskPoolChown(manifestPath, uid, gid)
-
-			if err := os.MkdirAll(filepath.Dir(pointerPath), 0o700); err != nil {
+			defer root.Close()
+			if err := replaceInRoot(root, "pool.json", data, nil); err != nil {
 				return err
 			}
-			_ = diskPoolChown(filepath.Dir(pointerPath), uid, gid)
 			ptrData, _ := json.MarshalIndent(diskPoolPointer{Path: poolPath}, "", "  ")
-			if err := os.WriteFile(pointerPath, append(ptrData, '\n'), 0o644); err != nil {
-				return err
-			}
-			_ = diskPoolChown(pointerPath, uid, gid)
-			return nil
+			return writeOwned(ownerHome, pointerPath, append(ptrData, '\n'), uid, gid)
 		},
 	})
 

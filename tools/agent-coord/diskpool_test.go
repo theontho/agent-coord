@@ -73,7 +73,7 @@ func TestDiskPoolSetupXFSBtrfsZFSIdempotent(t *testing.T) {
 	useGOOS(t, "linux")
 	setConst(t, &mountInfoPath, mountInfo)
 	setConst(t, &diskPoolStatePointer, func() string { return filepath.Join(stateDir, "disk-pool.json") })
-	setConst(t, &diskPoolChown, func(string, int, int) error { return nil })
+	setConst(t, &diskPoolChown, func(*os.File, int, int) error { return nil })
 	setConst(t, &diskPoolLookupUser, func(name string) (*user.User, error) {
 		return &user.User{Username: name, Uid: "1000", Gid: "1000", HomeDir: dir}, nil
 	})
