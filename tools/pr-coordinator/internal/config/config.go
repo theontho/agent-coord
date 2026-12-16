@@ -146,13 +146,17 @@ type Landing struct {
 	PRChecksReady       Command             `toml:"pr_checks_ready"`
 	CICapacity          Command             `toml:"ci_capacity"`
 	EnqueueRetrySeconds float64             `toml:"enqueue_retry_seconds"`
-	MainHistoryCommits  int                 `toml:"main_history_commits"`
-	QuickTests          []string            `toml:"quick_tests"`
-	QuickGate           Command             `toml:"quick_gate"`
-	QuickHost           string              `toml:"quick_host"`
-	QuickLocalPrefix    Command             `toml:"quick_local_prefix"`
-	Provision           Command             `toml:"provision"`
-	Regenerate          Command             `toml:"regenerate"`
+	// AutoMergeHours is how long a submitted PR may wait outside the merge
+	// queue (0: forever). It is no input of a landing attempt, so it stays
+	// out of the retry fingerprints.
+	AutoMergeHours     float64  `toml:"auto_merge_hours" json:"-"`
+	MainHistoryCommits int      `toml:"main_history_commits"`
+	QuickTests         []string `toml:"quick_tests"`
+	QuickGate          Command  `toml:"quick_gate"`
+	QuickHost          string   `toml:"quick_host"`
+	QuickLocalPrefix   Command  `toml:"quick_local_prefix"`
+	Provision          Command  `toml:"provision"`
+	Regenerate         Command  `toml:"regenerate"`
 }
 
 // Drafts is [drafts].
@@ -517,6 +521,7 @@ func Default() *Config {
 			AggregateChecks:     []string{"required"},
 			YieldGraceMinutes:   3,
 			EnqueueRetrySeconds: 15,
+			AutoMergeHours:      24,
 			MainHistoryCommits:  10,
 		},
 		Drafts: Drafts{

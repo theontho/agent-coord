@@ -245,6 +245,11 @@ Spot, honor the approved spending cap, and verify resource deletion afterwards.
   transient enqueue rejection once after `landing.enqueue_retry_seconds`
   (default 15), using the same head and fresh review and CI evidence. A launch
   hold, head change or known failed merge-group check is not a reason to retry.
+  After submitting a PR the train keeps watching it. If its head changes before
+  it merges, the train turns auto-merge off and parks the entry. A PR that
+  stays outside the merge queue for `landing.auto_merge_hours` (default 24; 0
+  waits forever) is parked the same way, and a closed PR ends the wait. If a PR
+  merged at another head than the reviewed one, the train asks about it.
 - **Hosts:** entries have a key, display text, SSH alias (omitted for local),
   platform, core count, roles, checkout, `windows` and `agent_coord`. Use
   `cert_priority` for a host's preferred layer and `slots` for its concurrency.

@@ -465,7 +465,7 @@ func TestQueueRebuildRetryWaitsForHoldAndNeverUsesADifferentHead(t *testing.T) {
 				t.Fatalf("result %v", result)
 			}
 			rows := landingQuestions(c)
-			if len(rows) == 0 || !strings.Contains(rows[0].Question, "could not safely enqueue") {
+			if len(rows) == 0 || !strings.Contains(rows[0].Question, "head changed") {
 				t.Fatalf("questions %s", mustJSON(t, rows))
 			}
 		}

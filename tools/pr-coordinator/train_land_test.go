@@ -237,6 +237,22 @@ func TestTrainLandOutcomes(t *testing.T) {
 			w.onSleep[1] = func() { w.leaveQueue("failed_checks") }
 			w.onSleep[2] = w.merged
 		}, "merged", "", 2, 1},
+		{"closed while queued", func(w *trainWorld) {
+			w.onSleep[1] = func() { w.pr.State, w.pr.MergeQueueEntry = "CLOSED", nil }
+		}, "closed", "closed without merging", 1, 0},
+		{"armed, then merged", func(w *trainWorld) {
+			w.armOnly = true
+			w.onSleep[5] = w.merged
+		}, "merged", "landed by the train", 1, 0},
+		{"head changed while armed", func(w *trainWorld) {
+			w.armOnly = true
+			w.onSleep[1] = func() { w.pr.HeadRefOid = pushed }
+			w.onSleep[2] = func() { w.t.Error("kept waiting") }
+		}, "blocked", "head changed from aaaaaaaaa to bbbbbbbbb", 1, 0},
+		{"merged at another head", func(w *trainWorld) {
+			w.armOnly = true
+			w.onSleep[1] = func() { w.pr.HeadRefOid = pushed; w.merged() }
+		}, "merged", "merged at bbbbbbbbb", 1, 0},
 		{"withdrawn while queued", func(w *trainWorld) {
 			w.onSleep[1] = func() { state.SaveTrain(trainPath(), nil) }
 		}, "", "", 1, 0},
@@ -258,6 +274,50 @@ func TestTrainLandOutcomes(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A PR whose auto-merge stays armed without reaching the queue is given up
+// after landing.auto_merge_hours, and auto-merge is turned off.
+func TestTrainDisarmsAutoMerge(t *testing.T) {
+	t.Run("after the time limit", func(t *testing.T) {
+		w := newTrainWorld(t)
+		w.armOnly = true
+		P.Cfg.Landing.AutoMergeHours = 3
+		started := w.c.Clock.Now()
+		got := w.land()
+		if got.Stage != "blocked" || !strings.Contains(got.Note, "not reached the merge queue") || w.undone != 1 {
+			t.Fatalf("%q %q, disarmed %d", got.Stage, got.Note, w.undone)
+		}
+		if waited := w.c.Clock.Now().Sub(started); waited < 3*time.Hour || waited > 4*time.Hour {
+			t.Fatalf("waited %s", waited)
+		}
+	})
+	t.Run("when the head changes", func(t *testing.T) {
+		w := newTrainWorld(t)
+		w.armOnly = true
+		w.onSleep[1] = func() { w.pr.HeadRefOid = strings.Repeat("b", 40) }
+		if got := w.land(); got.Stage != "blocked" || w.undone != 1 {
+			t.Fatalf("%q %q, disarmed %d", got.Stage, got.Note, w.undone)
+		}
+	})
+	// The train was down when the push arrived.
+	t.Run("after a restart", func(t *testing.T) {
+		w := newTrainWorld(t)
+		w.armOnly = true
+		w.gh(&Invocation{Args: []string{"gh", "pr", "merge", "--match-head-commit", w.head}})
+		w.pr.HeadRefOid = strings.Repeat("b", 40)
+		if got := w.land(); got.Stage != "blocked" || w.undone != 1 {
+			t.Fatalf("%q %q, disarmed %d", got.Stage, got.Note, w.undone)
+		}
+	})
+	t.Run("merged at another head while the train was down", func(t *testing.T) {
+		w := newTrainWorld(t)
+		w.pr.HeadRefOid = strings.Repeat("b", 40)
+		w.merged()
+		if got := w.land(); got.Stage != "merged" || len(landingQuestions(w.c)) != 1 {
+			t.Fatalf("%q %q, questions %v", got.Stage, got.Note, landingQuestions(w.c))
+		}
+	})
 }
 
 // A stack member waits for its lower members: the train never submits it

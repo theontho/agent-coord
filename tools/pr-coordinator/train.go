@@ -503,26 +503,80 @@ func trainOnlyCancelled(ctx context.Context, n int) (bool, error) {
 
 func trainUTCStamp() string { return Strftime("%Y-%m-%dT%H:%M:%SZ", app.Clock.Now().UTC()) }
 
-// trainWaitMergedOrRemoved returns true once merged, false when parked or
-// withdrawn.
+// trainMerged records that the PR, handed to GitHub at head, merged at
+// mergedHead. GitHub checks the expected head when auto-merge is armed, not
+// when it merges, so another head can have merged unreviewed.
+func trainMerged(ctx context.Context, n int, head, mergedHead string) error {
+	if head == "" || mergedHead == "" || mergedHead == head {
+		return trainStatus(ctx, n, "merged", "landed by the train")
+	}
+	note := fmt.Sprintf("merged at %s, not at the reviewed head %s", runePrefix(mergedHead, 9), runePrefix(head, 9))
+	if err := trainNeedAgent(ctx, n, fmt.Sprintf("#%d %s; review the difference on %s.", n, note, P.Base)); err != nil {
+		return err
+	}
+	return trainStatus(ctx, n, "merged", note)
+}
+
+// trainDisarm turns off the PR's auto-merge, if it is armed, so that GitHub
+// does not merge it behind a parked entry. It returns what to tell the agent
+// if that failed.
+func trainDisarm(ctx context.Context, n int) (problem string, err error) {
+	pr, err := landingPull(ctx, n, "autoMergeRequest{enabledAt}")
+	if err != nil || pr.AutoMergeRequest == nil {
+		return "", err
+	}
+	r, err := landingGh(ctx, ghTimeout, "pr", "merge", strconv.Itoa(n), "--disable-auto")
+	if err == nil && r.Code != 0 {
+		err = ghFailed(r, "gh pr merge --disable-auto failed")
+	}
+	if err != nil && (ctx.Err() != nil || unavailable(err)) {
+		return "", err
+	}
+	if err != nil {
+		return fmt.Sprintf(" Auto-merge is still armed (%s): turn it off first.", err), nil
+	}
+	return "", trainLog(ctx, fmt.Sprintf("train #%d: turned off auto-merge", n))
+}
+
+// trainWaitMergedOrRemoved returns true once merged, false when parked,
+// closed or withdrawn.
 func trainWaitMergedOrRemoved(ctx context.Context, n int, head, since string, active func() bool) (bool, error) {
 	if active == nil {
 		active = trainAlways
 	}
 	action := trainRetry(n, head, "merge-group")
+	limit := time.Duration(P.Cfg.Landing.AutoMergeHours * float64(time.Hour))
+	var outside time.Time // since when the PR has not been in the merge queue
 	for active() {
 		info, err := trainPrInfo(ctx, n)
 		if err != nil {
 			return false, err
 		}
 		if info != nil && info.State == "MERGED" {
-			return true, trainStatus(ctx, n, "merged", "landed by the train")
+			return true, trainMerged(ctx, n, head, info.HeadRefOid)
 		}
-		queued, err := landingQueued(ctx, n)
+		if info != nil && info.State == "CLOSED" {
+			return false, trainStatus(ctx, n, "closed", "closed without merging")
+		}
+		pr, err := landingPull(ctx, n, "headRefOid mergeQueueEntry{position}")
 		if err != nil {
 			return false, err
 		}
-		if !queued {
+		// Both reads must agree: either can lag behind our own push.
+		if info != nil && info.HeadRefOid != head && pr.HeadRefOid != "" && pr.HeadRefOid != head {
+			problem, err := trainDisarm(ctx, n)
+			if err != nil {
+				return false, err
+			}
+			return false, trainNeedAgent(ctx, n, fmt.Sprintf("#%d: head changed from %s to %s while waiting to merge; review the new head, then use finish-draft.%s",
+				n, runePrefix(head, 9), runePrefix(pr.HeadRefOid, 9), problem))
+		}
+		if pr.MergeQueueEntry != nil {
+			outside = time.Time{}
+		} else {
+			if outside.IsZero() {
+				outside = app.Clock.Now()
+			}
 			reason, at, err := trainLastRemoval(ctx, n)
 			if err != nil {
 				return false, err
@@ -565,7 +619,7 @@ func trainWaitMergedOrRemoved(ctx context.Context, n int, head, since string, ac
 					if err := trainStatus(ctx, n, "queued", "merge-group run was cancelled (queue rebuilt); re-enqueued"); err != nil {
 						return false, err
 					}
-					since = trainUTCStamp()
+					since, outside = trainUTCStamp(), time.Time{}
 					if err := trainSleep(ctx, 120*time.Second); err != nil {
 						return false, err
 					}
@@ -577,6 +631,14 @@ func trainWaitMergedOrRemoved(ctx context.Context, n int, head, since string, ac
 					return false, err
 				}
 				return false, trainNeedAgent(ctx, n, why+" Log: "+log)
+			}
+			if limit > 0 && app.Clock.Now().Sub(outside) >= limit {
+				problem, err := trainDisarm(ctx, n)
+				if err != nil {
+					return false, err
+				}
+				return false, trainNeedAgent(ctx, n, fmt.Sprintf("#%d has not reached the merge queue %s after it was submitted; check what its merge waits for, then use train retry %d.%s",
+					n, limit, n, problem))
 			}
 		}
 		if err := trainSleep(ctx, 180*time.Second); err != nil {
@@ -1378,6 +1440,9 @@ func trainLandAttempt(ctx context.Context, l *trainLanding, waiting bool) error 
 	if info == nil {
 		return errTrainPrState
 	}
+	if info.State == "MERGED" {
+		return trainMerged(ctx, l.PR, l.Head, info.HeadRefOid)
+	}
 	if err := trainAtHandedOffHead(ctx, l, info); err != nil {
 		return err
 	}
@@ -1400,8 +1465,12 @@ func trainAtHandedOffHead(ctx context.Context, l *trainLanding, info *prView) er
 		return err
 	}
 	if head != l.Head {
-		return &trainParkError{msg: fmt.Sprintf("#%d: head changed from %s to %s after the handoff; review the new head, then use finish-draft.",
-			l.PR, runePrefix(l.Head, 9), runePrefix(head, 9))}
+		problem, err := trainDisarm(ctx, l.PR) // submitted before a restart
+		if err != nil {
+			return err
+		}
+		return &trainParkError{msg: fmt.Sprintf("#%d: head changed from %s to %s after the handoff; review the new head, then use finish-draft.%s",
+			l.PR, runePrefix(l.Head, 9), runePrefix(head, 9), problem)}
 	}
 	info.HeadRefOid = head
 	return nil
@@ -1463,6 +1532,9 @@ func trainLandOnce(ctx context.Context, l *trainLanding, wt string, active func(
 	}
 	if info == nil {
 		return true, errTrainPrState
+	}
+	if info.State == "MERGED" {
+		return true, trainMerged(ctx, n, l.Head, info.HeadRefOid)
 	}
 	if info.State != "OPEN" {
 		return true, trainStatus(ctx, n, strings.ToLower(info.State), "no longer open")

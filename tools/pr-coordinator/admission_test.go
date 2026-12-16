@@ -116,6 +116,10 @@ func TestTrainParksAnActiveEntryWhoseHeadChanged(t *testing.T) {
 	landingInProcess(c)
 	reviewed, pushed := strings.Repeat("a", 40), strings.Repeat("b", 40)
 	entry := state.TrainEntry{PR: 7, Head: reviewed, Worktree: "wt", Stage: "waiting", Added: "x", Token: "t"}
+	c.Handle("gh", func(inv *Invocation) int { // auto-merge is not armed
+		inv.Printf("%s", landingPullResponse(t, landingOpenPR(pushed)))
+		return 0
+	})
 	for _, tc := range []struct {
 		name  string
 		reads []string
