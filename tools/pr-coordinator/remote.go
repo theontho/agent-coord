@@ -150,9 +150,59 @@ func onHost(ctx context.Context, host string, argv []string, dir string, o CmdOp
 	return code, err
 }
 
-// onHostChecked is onHost failing with an *ExitError on a nonzero exit.
+// remoteJobStart records, under an ID, the process group of the shell sshd
+// started for a command: sshd gives each command its own session, which no
+// signal reaches when the client dies. It records nothing when the shell does
+// not lead its group, and drops records older than a week.
+const remoteJobStart = `d="${TMPDIR:-/tmp}"; find "$d" -maxdepth 1 -name "pr-coord-job-*" -mtime +7 -exec rm -f {} + 2>/dev/null
+g=$(ps -o pgid= -p $$ | tr -d " "); [ "$g" = "$PPID" ] && echo "$g" >"$d/pr-coord-job-$1"; exit 0`
+
+// remoteJobStop ends a recorded process group: SIGTERM, then SIGKILL after
+// five seconds. It exits 3 when no group was recorded.
+const remoteJobStop = `f="${TMPDIR:-/tmp}/pr-coord-job-$1"; [ -s "$f" ] || exit 3; read -r g <"$f"; rm -f "$f"
+kill -s TERM -- "-$g" 2>/dev/null; i=0
+while [ $i -lt 25 ] && kill -s 0 -- "-$g" 2>/dev/null; do sleep 0.2; i=$((i+1)); done
+kill -s KILL -- "-$g" 2>/dev/null; exit 0`
+
+// onHostJob is onHost for a long command: when it times out, is cancelled or
+// loses its connection, its process group is ended before onHostJob returns,
+// so the caller's lock and cleanup do not race a command still running. On a
+// Windows host over ssh only the local ssh is ended.
+func onHostJob(ctx context.Context, host string, argv []string, dir string, o CmdOpts, stdout, stderr io.Writer) (int, error) {
+	ssh := P.SSH(host)
+	spec, _ := P.Host(host)
+	if ssh == nil || spec.Windows {
+		o.Group = true
+		return onHost(ctx, host, argv, dir, o, stdout, stderr)
+	}
+	cmd, _, err := hostCommand(host, argv, dir)
+	if err != nil {
+		return -1, err
+	}
+	id := UUID4Hex()
+	last := len(cmd) - 1
+	cmd[last] = ShlexJoin([]string{"sh", "-c", remoteJobStart, "pr-coord", id}) + " && " + cmd[last]
+	code, err := runCmdOpts(ctx, cmd, o, stdout, stderr)
+	if err == nil && code == sshLost {
+		err = sshLostError(host)
+	}
+	if err == nil {
+		return code, nil
+	}
+	stop, serr := runCapture(context.WithoutCancel(ctx), append(ssh, ShlexJoin([]string{"sh", "-c", remoteJobStop, "pr-coord", id})), 30*time.Second)
+	if serr == nil {
+		serr = checkExit(stop)
+	}
+	// Without a connection there may never have been a remote command.
+	if serr != nil && !unavailable(err) && stderr != nil {
+		fmt.Fprintf(stderr, "%s: could not confirm that the interrupted command stopped (%s); check the host\n", host, commandLine(argv))
+	}
+	return code, err
+}
+
+// onHostChecked is onHostJob failing with an *ExitError on a nonzero exit.
 func onHostChecked(ctx context.Context, host string, argv []string, dir string, o CmdOpts, stdout, stderr io.Writer) error {
-	code, err := onHost(ctx, host, argv, dir, o, stdout, stderr)
+	code, err := onHostJob(ctx, host, argv, dir, o, stdout, stderr)
 	if err == nil && code != 0 {
 		cmd, _, _ := hostCommand(host, argv, dir)
 		err = &ExitError{Argv: cmd, Code: code}
@@ -160,10 +210,11 @@ func onHostChecked(ctx context.Context, host string, argv []string, dir string, 
 	return err
 }
 
-// runLogged runs argv locally in dir with stdout and stderr to w (nil
-// discards), failing with an *ExitError on a nonzero exit.
+// runLogged runs argv locally in dir, in its own process group, with stdout
+// and stderr to w (nil discards), failing with an *ExitError on a nonzero
+// exit.
 func runLogged(ctx context.Context, argv []string, dir string, timeout time.Duration, w io.Writer) error {
-	code, err := runCmdOpts(ctx, argv, CmdOpts{Dir: dir, Timeout: timeout}, w, w)
+	code, err := runCmdOpts(ctx, argv, CmdOpts{Dir: dir, Timeout: timeout, Group: true}, w, w)
 	if err == nil && code != 0 {
 		err = &ExitError{Argv: argv, Code: code}
 	}
@@ -434,7 +485,7 @@ func remoteRt(ctx context.Context, host, wt string, gate []string, envs string, 
 		applyRun(s, runUpdate{ID: rid, Status: "running", Host: &host, Cmd: &task, Label: &name})
 	})
 	defer recordState(func(s *state.State) { applyRun(s, runUpdate{ID: rid, Status: "done"}) })
-	result, err := onHost(ctx, host, commandLine, dest, CmdOpts{Timeout: 5400 * time.Second}, app.Stdout, app.Stderr)
+	result, err := onHostJob(ctx, host, commandLine, dest, CmdOpts{Timeout: 5400 * time.Second}, app.Stdout, app.Stderr)
 	if err != nil {
 		return 1, recordFailure(ctx, retry, "test-", err)
 	}
@@ -1075,7 +1126,7 @@ func certRun(ctx context.Context, r certRunSpec) (res certRunResult, err error) 
 				return nil
 			}
 		}
-		code, err := runCmdOpts(ctx, r.command, CmdOpts{Dir: r.wt, Timeout: 6 * time.Hour}, file, file)
+		code, err := runCmdOpts(ctx, r.command, CmdOpts{Dir: r.wt, Timeout: 6 * time.Hour, Group: true}, file, file)
 		if err == nil {
 			res.code = code
 			// The controller passes on the status of the ssh it runs.
@@ -1290,7 +1341,7 @@ func remoteCertPR(ctx context.Context, number int, wantHead string, requested, t
 		}
 		prep := P.Expand(P.Cfg.Certification.ControllerPrepare, map[string]string{"pr": strconv.Itoa(number), "sha": sha, "worktree": wt})
 		if len(prep) > 0 {
-			if err := runChecked(ctx, prep, CmdOpts{Dir: wt, Timeout: 1800 * time.Second}); err != nil {
+			if err := runChecked(ctx, prep, CmdOpts{Dir: wt, Timeout: 1800 * time.Second, Group: true}); err != nil {
 				return "", err
 			}
 		}

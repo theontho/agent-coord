@@ -511,6 +511,15 @@ Spot, honor the approved spending cap, and verify resource deletion afterwards.
     from another machine; the holder refuses such clients. A runtime that
     keeps its own sign-in (e.g. Claude Code's credentials file in the
     user's profile) needs no `agent-env`.
+- **Interrupted work:** when a remote test, a certification or one of their
+  preparation hooks times out, is interrupted or loses its connection, the
+  coordinator ends the command and the programs it started (SIGTERM, then
+  SIGKILL) before it releases the host's lock or runs cleanup hooks. On a
+  POSIX host this takes a second `ssh`, which signals the process group the
+  command recorded in `${TMPDIR:-/tmp}/pr-coord-job-*`; if that fails, a
+  message names the host to check. Two cases are not covered: a command on a
+  Windows host, and a program that `certification.remote_command` itself
+  starts on the worker, which that command or a cleanup hook must stop.
 - **Remote tests:** `rt HOST WORKTREE -- COMMAND ...` sends the current
   worktree, including uncommitted changes, to the configured SSH worker. Only
   point this at trusted machines. `remote_tests.prepare` must provision the

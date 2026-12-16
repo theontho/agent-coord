@@ -112,6 +112,9 @@ func (pg *processGroup) signal(sig syscall.Signal) bool {
 	return windows.TerminateProcess(pg.proc, 1) == nil
 }
 
+// finish ends what is left of a cancelled group.
+func (pg *processGroup) finish(time.Time) { pg.signal(sigKILL) }
+
 func (pg *processGroup) close() {
 	if pg == nil {
 		return

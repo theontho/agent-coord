@@ -59,6 +59,21 @@ func (pg *processGroup) signal(sig syscall.Signal) bool {
 	return syscall.Kill(-pg.pid, sig) == nil
 }
 
+// finish waits for a group that was told to stop, and kills what is left of
+// it at the deadline.
+func (pg *processGroup) finish(deadline time.Time) {
+	for pg.signal(0) && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !pg.signal(syscall.SIGKILL) {
+		return
+	}
+	// The kill takes effect a moment later.
+	for end := time.Now().Add(time.Second); pg.signal(0) && time.Now().Before(end); {
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func (pg *processGroup) close() {}
 
 // signalOwnGroup signals this process and, when it leads its process
