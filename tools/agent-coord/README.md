@@ -1636,6 +1636,13 @@ credits) and list-price estimates otherwise (embedded defaults in
 Offsets and 15-minute UTC buckets persist in `usage.json` in the state
 directory so rescans read only appended bytes.
 
+The service, the TUI and the command line share `usage.json`; a scan holds
+`usage.json.lock`, and the others wait for it (up to 30 s) and continue from
+its result. A damaged file is kept as `usage.json.bad-<time>`, one in an older
+format as `usage.json.v<N>`, and the logs still on disk are counted again. One
+that can't be read, or that a newer version wrote, is left alone with a
+warning, and nothing is saved until it can be read.
+
 `agent-coord quota` tracks remaining quota and reset times across accounts for
 **`agy`**, **`claude`**, **`codex`**, **`grok`**, and **`copilot`**:
 

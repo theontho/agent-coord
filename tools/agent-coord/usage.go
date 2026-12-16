@@ -149,6 +149,8 @@ type UsageTracker struct {
 	state         *UsageState
 	loaded        bool
 	dirty         bool
+	fileInfo      os.FileInfo // usage.json as last read or written; nil if missing
+	readOnly      bool        // usage.json can't be read and must not be replaced
 	lastScan      int64
 	lastRollupAt  int64
 	schemas       map[string]*openCodeSchema
@@ -183,38 +185,6 @@ func emptyUsageState() *UsageState {
 		Buckets:  map[string]*UsageBucket{},
 		Limits:   map[string]*LocalLimit{},
 	}
-}
-
-func (u *UsageTracker) ensureLoaded() {
-	if u.loaded {
-		return
-	}
-	u.loaded = true
-	u.state = emptyUsageState()
-	data, err := os.ReadFile(u.opts.StatePath)
-	if err != nil {
-		return
-	}
-	var loaded UsageState
-	if err := json.Unmarshal(data, &loaded); err != nil || loaded.Version != usageStateVersion {
-		return
-	}
-	if loaded.Files == nil {
-		loaded.Files = map[string]*TrackedFile{}
-	}
-	if loaded.Seen.Keys == nil {
-		loaded.Seen.Keys = map[string]int64{}
-	}
-	if loaded.OpenCode == nil {
-		loaded.OpenCode = map[string]*OpenCodeState{}
-	}
-	if loaded.Buckets == nil {
-		loaded.Buckets = map[string]*UsageBucket{}
-	}
-	if loaded.Limits == nil {
-		loaded.Limits = map[string]*LocalLimit{}
-	}
-	u.state = &loaded
 }
 
 func writeUsageStateAtomic(path string, data []byte) error {
@@ -254,7 +224,7 @@ func writeUsageStateAtomic(path string, data []byte) error {
 }
 
 func (u *UsageTracker) saveLocked() {
-	if !u.dirty || u.opts.StatePath == "" {
+	if !u.dirty || u.opts.StatePath == "" || u.readOnly {
 		return
 	}
 	data, err := json.Marshal(u.state)
@@ -267,6 +237,7 @@ func (u *UsageTracker) saveLocked() {
 		return
 	}
 	u.dirty = false
+	u.fileInfo, _ = os.Stat(u.opts.StatePath)
 	now := u.lastScan
 	if now <= 0 {
 		now = time.Now().Unix()
@@ -855,6 +826,12 @@ func (u *UsageTracker) Scan(now int64) {
 		now = time.Now().Unix()
 	}
 
+	unlock, locked := lockUsageFile(u.opts.StatePath)
+	defer unlock()
+	if locked {
+		u.syncWithFile()
+	}
+
 	// Phase 0: Snapshot scan configuration under a brief lock.
 	u.mu.Lock()
 	u.ensureLoaded()
@@ -1062,7 +1039,8 @@ func (u *UsageTracker) Scan(now int64) {
 	}
 	u.lastScan = now
 	wasDirty := u.dirty
-	if u.dirty && u.opts.StatePath != "" {
+	mayWrite := u.opts.StatePath != "" && locked && !u.readOnly
+	if u.dirty && mayWrite {
 		if data, err := json.Marshal(u.state); err != nil {
 			warnf("usage state marshal failed: %v", err)
 		} else {
@@ -1071,7 +1049,7 @@ func (u *UsageTracker) Scan(now int64) {
 			u.dirty = false
 		}
 	}
-	if u.opts.StatePath != "" && (wasDirty || u.lastRollupAt == 0 || now-u.lastRollupAt >= 60) {
+	if mayWrite && (wasDirty || u.lastRollupAt == 0 || now-u.lastRollupAt >= 60) {
 		saveRollupPath = usageRollupPathForState(u.opts.StatePath)
 		saveRollup = BuildUsageRollup(u.state.Buckets, LocalHostLabel(), now)
 		wantSaveRollup = true
@@ -1081,7 +1059,7 @@ func (u *UsageTracker) Scan(now int64) {
 
 	// Phase 4 (outside u.mu): Atomic state and rollup writes on disk.
 	if len(saveData) > 0 {
-		if err := writeUsageStateAtomic(savePath, saveData); err != nil {
+		if err := u.saveState(savePath, saveData); err != nil {
 			warnf("usage state save failed: %v", err)
 			u.mu.Lock()
 			u.dirty = true
