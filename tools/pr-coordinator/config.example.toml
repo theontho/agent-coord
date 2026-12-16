@@ -90,6 +90,8 @@ required_statuses = ["local-ci/generic", "local-ci/linux-x64"]
 interval = 90
 idle_minutes = 45
 supervisor_idle_minutes = 30
+# Minutes landing may be paused by locks/hold or locks/yield before an event.
+paused_minutes = 60
 # Optional additional GitHub issue search, e.g. 'label:efficiency'.
 queue_search = ""
 ignored_check_prefixes = ["local-ci/", "rerun"]

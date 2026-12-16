@@ -173,6 +173,12 @@ Spot, honor the approved spending cap, and verify resource deletion afterwards.
   The selector returns a JSON list of test paths or `"all"` when narrowing
   is unsafe. A missing or failing selector is not a passing local gate.
 
+- **Pauses:** `locks/hold` (manual, never expires) and `locks/yield` in the
+  data directory pause landing. `yield-runners` writes `locks/yield` while a
+  priority PR waits for runners and refreshes it on every pass; a marker it
+  has not refreshed for 30 minutes no longer pauses anything, and one event
+  says so. Another event reports a pause that has lasted
+  `[events] paused_minutes` (default `60`).
 - **Idle hosts:** `[events] idle_minutes` (default `45`) is the minimum time a
   host must be observed reachable without working or waiting dashboard agents,
   held `agent-coord` leases (including PID-file or unit holds during a restart),

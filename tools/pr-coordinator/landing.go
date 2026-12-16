@@ -539,14 +539,18 @@ func landingMergeable(ctx context.Context, pr *PullRequest, readinessPassed bool
 	return landingOnlyFailedCertifications(ctx, pr.HeadRefOid)
 }
 
-// landingPaused reports a yield or hold marker.
-func landingPaused() bool {
-	for _, name := range []string{"yield", "hold"} {
-		if Exists(filepath.Join(P.Data, "locks", name)) {
-			return true
-		}
+// landingPaused reports a hold or a live yield marker.
+func landingPaused() bool { return landingPause() != "" }
+
+// landingPause is the name of the marker that pauses landing, if any.
+func landingPause() string {
+	if Exists(filepath.Join(P.Data, "locks", "hold")) {
+		return "hold"
 	}
-	return false
+	if fi, err := os.Stat(yieldRunnersYield()); err == nil && !yieldRunnersStale(fi) {
+		return "yield"
+	}
+	return ""
 }
 
 // EnqueueResult is the outcome of an enqueue attempt.

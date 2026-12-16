@@ -515,7 +515,9 @@ func tuiLoadLocalSnapshot(proj *Project, noConfig bool, now time.Time) tuiSnapsh
 
 	// Live lock markers (read-only).
 	snap.holdActive = Exists(filepath.Join(proj.Data, "locks", "hold"))
-	snap.yieldActive = Exists(filepath.Join(proj.Data, "locks", "yield"))
+	if fi, err := os.Stat(filepath.Join(proj.Data, "locks", "yield")); err == nil {
+		snap.yieldActive = !yieldRunnersStale(fi)
+	}
 	if raw, err := os.ReadFile(filepath.Join(proj.Data, "locks", "lane.holders")); err == nil {
 		nonEmpty := 0
 		var firstParseErr error

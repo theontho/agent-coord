@@ -183,10 +183,12 @@ type RemoteAgents struct {
 
 // Events is [events].
 type Events struct {
-	Interval              int    `toml:"interval"`
-	IdleMinutes           int    `toml:"idle_minutes"`
-	SupervisorIdleMinutes int    `toml:"supervisor_idle_minutes"`
-	QueueSearch           string `toml:"queue_search"`
+	Interval              int `toml:"interval"`
+	IdleMinutes           int `toml:"idle_minutes"`
+	SupervisorIdleMinutes int `toml:"supervisor_idle_minutes"`
+	// PausedMinutes is how long landing may be paused before an event says so.
+	PausedMinutes int    `toml:"paused_minutes"`
+	QueueSearch   string `toml:"queue_search"`
 	// IgnoredCheckPrefixes defaults (nil) to the certification status prefix.
 	IgnoredCheckPrefixes []string `toml:"ignored_check_prefixes"`
 	KnownChecks          []string `toml:"known_checks"`
@@ -533,7 +535,7 @@ func Default() *Config {
 			IdleSeconds:        480,
 			WatchTimeout:       21600,
 		},
-		Events:     Events{Interval: 90, IdleMinutes: 45, SupervisorIdleMinutes: 30},
+		Events:     Events{Interval: 90, IdleMinutes: 45, SupervisorIdleMinutes: 30, PausedMinutes: 60},
 		Loops:      Loops{SuperviseSeconds: 300, CollectSeconds: 60},
 		Retries:    Retries{ExpireDays: 7},
 		Efficiency: Efficiency{IdleGapMinutes: 30, CopilotDir: "~/.copilot"},
@@ -780,7 +782,7 @@ func (c *Config) Validate() error {
 	for _, e := range []struct {
 		key string
 		n   int
-	}{{"idle_minutes", c.Events.IdleMinutes}, {"supervisor_idle_minutes", c.Events.SupervisorIdleMinutes}, {"interval", c.Events.Interval}} {
+	}{{"idle_minutes", c.Events.IdleMinutes}, {"supervisor_idle_minutes", c.Events.SupervisorIdleMinutes}, {"paused_minutes", c.Events.PausedMinutes}, {"interval", c.Events.Interval}} {
 		if e.n < 1 {
 			errs = append(errs, fmt.Errorf("events.%s must be a positive integer", e.key))
 		}

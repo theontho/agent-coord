@@ -34,7 +34,19 @@ func init() {
 	})
 }
 
-func yieldRunnersYield() string     { return filepath.Join(P.Data, "locks", "yield") }
+func yieldRunnersYield() string { return filepath.Join(P.Data, "locks", "yield") }
+
+// yieldRunnersExpiry is how long after its last refresh the yield marker
+// still pauses landing. yield-runners runs about once a minute, or after a
+// slower collection cycle, and refreshes it each time it finds a priority PR
+// waiting; only a later pass removes it, so a marker left by a collector that
+// stopped or keeps failing must not count.
+const yieldRunnersExpiry = 30 * time.Minute
+
+func yieldRunnersStale(marker os.FileInfo) bool {
+	return app.Clock.Now().Sub(marker.ModTime()) > yieldRunnersExpiry
+}
+
 func yieldRunnersCancelled() string { return filepath.Join(P.Data, "yield_cancelled.json") }
 
 // yieldCancelled is a row of yield_cancelled.json: an agent run cancelled
