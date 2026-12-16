@@ -91,7 +91,12 @@ type Agent struct {
 	PR      string `json:"pr,omitempty"`
 	Task    string `json:"task,omitempty"`
 	Machine string `json:"machine,omitempty"`
-	Extra   Extra  `json:"-"`
+	// LaunchHost is the host remote-agent started the agent on, at LaunchedAt;
+	// the host collector last saw it running there at SeenAt (Unix times).
+	LaunchHost string   `json:"launch_host,omitempty"`
+	LaunchedAt *float64 `json:"launched_at,omitempty"`
+	SeenAt     *float64 `json:"seen_at,omitempty"`
+	Extra      Extra    `json:"-"`
 }
 
 // Run is a remote test run's latest record.
@@ -362,7 +367,7 @@ func (c Cert) MarshalJSON() ([]byte, error) {
 }
 func (a *Agent) UnmarshalJSON(b []byte) error { return decodeKeep(b, (*plainAgent)(a), &a.Extra) }
 func (a Agent) MarshalJSON() ([]byte, error) {
-	if len(a.Extra) > 0 {
+	if len(a.Extra) > 0 || a.LaunchHost != "" || a.LaunchedAt != nil || a.SeenAt != nil {
 		return encodeKeep(plainAgent(a), a.Extra)
 	}
 	dst := make([]byte, 0, 80+len(a.Name)+len(a.Status)+len(a.Started)+len(a.At)+len(a.PR)+len(a.Task)+len(a.Machine))

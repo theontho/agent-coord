@@ -908,7 +908,11 @@ func tuiBuildHostRows(proj *Project, snap *tuiSnapshot) []tuiHostRow {
 	if proj != nil && proj.Cfg != nil {
 		specs = proj.Cfg.Hosts
 	}
-	busy := hostActivityBusyHosts(snap.state, specs)
+	var cfg *config.Config
+	if proj != nil {
+		cfg = proj.Cfg
+	}
+	busy := hostActivityBusyHosts(snap.state, cfg)
 	nowUnix := float64(snap.now.Unix())
 	idleWarnMin := 0
 	if snap.idleThresholdMin > 0 {
@@ -965,7 +969,7 @@ func tuiBuildHostRows(proj *Project, snap *tuiSnapshot) []tuiHostRow {
 		for _, a := range snap.state.Agents {
 			if matchHost(a.Machine) {
 				row.Agents = append(row.Agents, a)
-				if a.Status == "working" || a.Status == "waiting" {
+				if agentWorking(&a) && !agentStale(&a, cfg) {
 					task := a.Name
 					if a.PR != "" {
 						task += " (" + a.PR + ")"
@@ -3730,9 +3734,13 @@ func (m *tuiModel) renderOverview(width, bodyH, bodyStartRow int, pal tuiPalette
 		var actLines []string
 		if m.snap.state != nil {
 			for _, a := range m.snap.state.Agents {
-				if a.Status == "working" || a.Status == "waiting" {
+				if agentWorking(&a) || a.Status == "lost" {
+					status := a.Status
+					if m.proj != nil && agentStale(&a, m.proj.Cfg) {
+						status += " (stale)"
+					}
 					actLines = append(actLines, fmt.Sprintf(" %sagent%s %-10s %s %s",
-						pal.cyan, pal.reset, truncateRunes(a.Name, 10), a.Status,
+						pal.cyan, pal.reset, truncateRunes(a.Name, 10), status,
 						truncateRunes(cmp.Or(a.PR+" "+a.Task, a.Machine), max(8, innerW-26))))
 				}
 			}

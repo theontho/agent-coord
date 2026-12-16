@@ -186,6 +186,9 @@ type Events struct {
 	Interval              int `toml:"interval"`
 	IdleMinutes           int `toml:"idle_minutes"`
 	SupervisorIdleMinutes int `toml:"supervisor_idle_minutes"`
+	// AgentStaleHours is how long after its last report a working agent still
+	// makes its host busy, unless its launcher confirms it runs (0: always).
+	AgentStaleHours float64 `toml:"agent_stale_hours"`
 	// PausedMinutes is how long landing may be paused before an event says so.
 	PausedMinutes int    `toml:"paused_minutes"`
 	QueueSearch   string `toml:"queue_search"`
@@ -535,7 +538,7 @@ func Default() *Config {
 			IdleSeconds:        480,
 			WatchTimeout:       21600,
 		},
-		Events:     Events{Interval: 90, IdleMinutes: 45, SupervisorIdleMinutes: 30, PausedMinutes: 60},
+		Events:     Events{Interval: 90, IdleMinutes: 45, SupervisorIdleMinutes: 30, PausedMinutes: 60, AgentStaleHours: 6},
 		Loops:      Loops{SuperviseSeconds: 300, CollectSeconds: 60},
 		Retries:    Retries{ExpireDays: 7},
 		Efficiency: Efficiency{IdleGapMinutes: 30, CopilotDir: "~/.copilot"},

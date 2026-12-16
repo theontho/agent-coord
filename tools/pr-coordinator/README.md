@@ -188,7 +188,11 @@ Spot, honor the approved spending cap, and verify resource deletion afterwards.
   its name matches the host key, display, SSH/process probe alias, or an entry in
   `[hosts.HOST] aliases`. The worker does not need its own `agent-coord`.
   Report agents with `pr-coord agent --machine HOST NAME STATUS` using the host key, display name,
-  or SSH alias. The host collector supplies the observations; `event-collect` does
+  or SSH alias. The collector asks tmux or the Windows agent folders about the
+  agents `remote-agent` started and marks one that is gone without having
+  reported an end `lost`. Any other agent stops counting as work, and is shown
+  as stale, `[events] agent_stale_hours` (default `6`, `0` never) after its last
+  report; a long-running agent should report now and then. The host collector supplies the observations; `event-collect` does
   not probe the hosts itself. Enable `agent_coord = true` on hosts whose leases
   should be collected; hosts without a workload probe get a reachability check.
   An offline host is not idle. If a configured `agent-coord` probe fails,

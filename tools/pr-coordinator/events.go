@@ -463,7 +463,7 @@ func eventsReachableIdleHosts(s *state.State, project *Project, now float64) []s
 	if d := now - *s.HostsObservedAt; !(0 <= d && d <= hostActivityProbeWindow(project)) {
 		return nil
 	}
-	busy := hostActivityBusyHosts(s, project.Cfg.Hosts)
+	busy := hostActivityBusyHosts(s, project.Cfg)
 	var out []string
 	for _, spec := range project.Cfg.Hosts {
 		obs := s.Hosts[spec.Key]

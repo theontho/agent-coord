@@ -302,7 +302,7 @@ func applyAgent(s *state.State, u agentUpdate) {
 	setIf(&g.Task, u.Task)
 	setIf(&g.Machine, u.Machine)
 	today := now[:10]
-	s.Agents = slices.DeleteFunc(s.Agents, func(g state.Agent) bool { return g.Status == "done" && g.At < today })
+	s.Agents = slices.DeleteFunc(s.Agents, func(g state.Agent) bool { return (g.Status == "done" || g.Status == "lost") && g.At < today })
 	s.Agents = lastN(s.Agents, maxAgents)
 }
 
