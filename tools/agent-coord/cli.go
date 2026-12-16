@@ -641,7 +641,7 @@ func flagOpt(name string, dest func(a *Args) *bool) option {
 }
 
 var subcommands = []string{"run", "hold", "check", "status", "poll", "phase", "history", "alerts", "report", "jobs",
-	"send", "inbox", "agents", "lock", "unlock", "release", "demote", "session", "serve", "service", "ports", "why", "delegate", "disk-pool", "usage", "fleet", "quota", "credits", "tui", "top"}
+	"send", "inbox", "agents", "lock", "unlock", "release", "demote", "session", "serve", "service", "ports", "why", "delegate", "disk-pool", "usage", "fleet", "fleet-export", "quota", "credits", "tui", "top"}
 
 // optionsFor lists a subcommand's options and its required ones.
 func optionsFor(action string) ([]option, []string) {
@@ -873,6 +873,12 @@ func optionsFor(action string) ([]option, []string) {
 			strOpt("--agent", func(a *Args) *string { return &a.FilterAgent }),
 			flagOpt("--local", func(a *Args) *bool { return &a.Local }),
 			flagOpt("--json", func(a *Args) *bool { return &a.JSON }))
+	case "fleet-export":
+		opts = append(opts,
+			ptrOpt("--since", parseDuration, func(a *Args) **float64 { return &a.Since }),
+			choiceOpt("--by", []string{"agent", "model", "repo", "day"}, func(a *Args) *string { return &a.UsageBy }),
+			strOpt("--agent", func(a *Args) *string { return &a.FilterAgent }),
+			flagOpt("--local", func(a *Args) *bool { return &a.Local }))
 	case "quota":
 		opts = append(opts,
 			strOpt("--provider", func(a *Args) *string { return &a.Provider }),
@@ -1307,6 +1313,8 @@ func dispatch(a *Args) error {
 		err = cmdUsage(a)
 	case "fleet":
 		err = cmdFleet(a)
+	case "fleet-export":
+		err = cmdFleetExport(a)
 	case "quota":
 		err = cmdQuota(a)
 	case "credits":

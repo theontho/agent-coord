@@ -531,7 +531,6 @@ func TestFleetCollectRemoteScriptAndMergeAllTabs(t *testing.T) {
 		`agent-coord credits --cached --json`,
 		`agent-coord usage --sessions --since '7d' --limit 60 --json`,
 		`agent-coord jobs --since '7d' --top 40 --json`,
-		`"credits":%s,"linked":%s,"jobs":%s`,
 	} {
 		if !strings.Contains(script, want) {
 			t.Fatalf("buildFleetRemoteScript missing %q:\n%s", want, script)

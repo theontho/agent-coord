@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -449,16 +448,19 @@ func summarizeFleetErrors(fs *FleetSnapshot) (bool, string) {
 		return false, ""
 	}
 	online := 0
-	var errs []string
+	var errs, partial []string
 	seen := map[string]bool{}
 	for _, h := range fs.Hosts {
-		if h.Online {
-			online++
-			continue
-		}
 		hl := shortFleetHost(h.Host)
 		if hl == "" {
 			hl = h.Host
+		}
+		if h.Online {
+			online++
+			if h.Error != "" {
+				partial = append(partial, hl+": "+h.Error)
+			}
+			continue
 		}
 		detail := strings.TrimSpace(h.Error)
 		if detail == "" {
@@ -472,7 +474,7 @@ func summarizeFleetErrors(fs *FleetSnapshot) (bool, string) {
 	}
 	offline := len(fs.Hosts) - online
 	if offline == 0 {
-		return false, ""
+		return false, strings.Join(partial, "; ")
 	}
 	if online == 0 {
 		if len(errs) > 0 {
@@ -481,7 +483,7 @@ func summarizeFleetErrors(fs *FleetSnapshot) (bool, string) {
 		return true, fmt.Sprintf("all %d fleet hosts offline", len(fs.Hosts))
 	}
 	if len(errs) > 0 {
-		return false, fmt.Sprintf("%d/%d peers offline (%s)", offline, len(fs.Hosts), strings.Join(errs, "; "))
+		return false, fmt.Sprintf("%d/%d peers offline (%s)", offline, len(fs.Hosts), strings.Join(append(errs, partial...), "; "))
 	}
 	return false, fmt.Sprintf("%d/%d peers offline", offline, len(fs.Hosts))
 }
@@ -9007,7 +9009,7 @@ func cmdTUI(a *Args) error {
 			if !m.fleetEnabled || !m.hasRemoteFleet() || m.fleetCache == nil {
 				return
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), DefaultFleetTimeout)
+			ctx, cancel := context.WithTimeout(context.Background(), fleetWaitTimeout)
 			fs := m.fleetCache.Get(ctx, cfg, FleetOptions{
 				ExplicitHosts:     m.hostsSpec,
 				SinceSec:          m.sinceSecs(),
@@ -9275,7 +9277,7 @@ func cmdTUI(a *Args) error {
 		if usageCancel != nil {
 			usageCancel()
 		}
-		ctx, cancel := context.WithTimeout(tuiCtx, 8*time.Second)
+		ctx, cancel := context.WithCancel(tuiCtx)
 		usageCancel = cancel
 		usageReqSeq++
 		seq := usageReqSeq
@@ -9288,23 +9290,13 @@ func cmdTUI(a *Args) error {
 		wantWindowSync := m.tab == tuiTabSessions || m.tab == tuiTabLeases || by == "pr"
 		curQuotas := append([]AccountQuota(nil), m.snap.quotas...)
 		needScan := forceScan || lastScanAt == 0 || (time.Now().Unix()-lastScanAt) >= 15
-		sendCtxCancelOrTimeout := func(err error, ts int64) {
-			if errors.Is(err, context.DeadlineExceeded) {
-				tuiSendOrCancel(tuiCtx, usageCh, tuiUsageMsg{
-					seq: seq, timedOut: true, errMsg: "refresh timed out after 8s",
-					by: by, agent: fa, hostFilter: hostFilter, sinceLbl: sinceLbl, fleet: useFleet, wantBedside: wantBed, now: ts,
-				})
-				return
-			}
-			tuiSendOrCancel(tuiCtx, usageCh, tuiUsageMsg{seq: seq, canceled: true})
-		}
 		go func() {
 			defer restoreTerminalOnPanic()
 			defer cancel()
 			t := time.Now().Unix()
 			rep, linked, bds, brows, berr := tuiFetchUsageData(tr, since, by, fa, m.jobsDir, m.bedsideDir, m.prCoordDirs, wantBed, needScan, t)
 			if ctx.Err() != nil {
-				sendCtxCancelOrTimeout(ctx.Err(), time.Now().Unix())
+				tuiSendOrCancel(tuiCtx, usageCh, tuiUsageMsg{seq: seq, canceled: true})
 				return
 			}
 			localRL := tr.Rollup(LocalHostLabel(), t)
@@ -9315,7 +9307,10 @@ func cmdTUI(a *Args) error {
 			var fSnap *FleetSnapshot
 			var peerRLs map[string]UsageRollup
 			if useFleet && m.fleetCache != nil {
-				fs := m.fleetCache.Get(ctx, cfg, FleetOptions{
+				// The peers' time starts here: reading this machine's logs, which
+				// takes long the first time, must not use it up.
+				fleetCtx, fleetCancel := context.WithTimeout(ctx, fleetWaitTimeout)
+				fs := m.fleetCache.Get(fleetCtx, cfg, FleetOptions{
 					ExplicitHosts:     hostsSpec,
 					SinceSec:          since,
 					By:                by,
@@ -9323,8 +9318,17 @@ func cmdTUI(a *Args) error {
 					LocalTracker:      tr,
 					RequireWindowSync: wantWindowSync,
 				})
+				fleetErr := fleetCtx.Err()
+				fleetCancel()
 				if ctx.Err() != nil {
-					sendCtxCancelOrTimeout(ctx.Err(), time.Now().Unix())
+					tuiSendOrCancel(tuiCtx, usageCh, tuiUsageMsg{seq: seq, canceled: true})
+					return
+				}
+				if fleetErr != nil {
+					tuiSendOrCancel(tuiCtx, usageCh, tuiUsageMsg{
+						seq: seq, timedOut: true, errMsg: "fleet refresh timed out",
+						by: by, agent: fa, hostFilter: hostFilter, sinceLbl: sinceLbl, fleet: useFleet, wantBedside: wantBed, now: time.Now().Unix(),
+					})
 					return
 				}
 				fSnap = &fs

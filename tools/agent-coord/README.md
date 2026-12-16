@@ -1699,6 +1699,12 @@ toggles fleet mode, `p` cycles privacy, `b` toggles `bedside` parity
 comparison, `r` refreshes, `R` forces live quota refresh, `?` opens help, `q`
 quits.
 
+Fleet mode runs one command per peer and refresh over SSH (`fleet-export`;
+peers with an older version are asked through their separate subcommands). A
+peer has 6 seconds; what arrived by then is shown, marked as partial. The
+connection stays open for a minute for the next refresh, through a socket in
+`ssh/` in the state directory (not on Windows).
+
 ## Job telemetry and report
 
 When a lease ends, the service appends one compact record to
