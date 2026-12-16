@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -155,6 +156,12 @@ func pruneOldFiles(open map[int]bool, keep time.Duration) (int, error) {
 			if strings.HasSuffix(path, ".lock") {
 				if release, err = lockFile(path, false); err != nil {
 					continue // in use
+				}
+				if runtime.GOOS == "windows" {
+					// An open file cannot be deleted there, so one that
+					// another process opens meanwhile is kept.
+					release()
+					release = func() {}
 				}
 			}
 			if os.Remove(path) == nil {

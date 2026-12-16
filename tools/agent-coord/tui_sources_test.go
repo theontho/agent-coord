@@ -116,6 +116,7 @@ func TestTuiDumpRegroupsFreshUsage(t *testing.T) {
 		t.Run("keys "+keys, func(t *testing.T) {
 			home := t.TempDir() // with no usage.json yet
 			t.Setenv("HOME", home)
+			t.Setenv("USERPROFILE", home) // Windows
 			setConst(t, &StateFile, filepath.Join(home, "state", "state.json"))
 			logTurn(t, UsageOptions{ClaudeDir: filepath.Join(home, ".claude")}, "s1", 1)
 			out, _ := captureOutput(t)

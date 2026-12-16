@@ -62,8 +62,10 @@ func TestWindowsServiceAnswersClientsWithTheToken(t *testing.T) {
 	if err := os.WriteFile(other, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	got, _ = rawCall(m("op", "ping"), other)
-	assertContains(t, str(got["error"]), "bad token")
+	if _, err = rawCall(m("op", "ping"), other); err == nil {
+		t.Fatal("a wrong token was accepted")
+	}
+	assertContains(t, err.Error(), "bad token")
 
 	cancel()
 	if err := <-done; err != nil {
