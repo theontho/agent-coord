@@ -5,6 +5,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -31,7 +32,18 @@ type child interface {
 // never signals a reaped, reused PID) and checked by checkSignal.
 type procChild struct {
 	p     *os.Process
-	start string // processIdentity at spawn
+	start string   // processIdentity at spawn
+	cpu   *float64 // set by Wait: see CPUSeconds
+}
+
+// CPUSeconds is the CPU time of the finished job and every descendant it
+// waited for, however short it ran; false when unknown. Windows counts only
+// the job's first process, so it reports none there.
+func (c procChild) CPUSeconds() (float64, bool) {
+	if windows || c.cpu == nil || *c.cpu < 0 {
+		return 0, false
+	}
+	return *c.cpu, true
 }
 
 func (c procChild) Pid() int { return c.p.Pid }
@@ -51,6 +63,9 @@ func (c procChild) Wait() int {
 	state, err := c.p.Wait()
 	if err != nil || state == nil {
 		return 1
+	}
+	if c.cpu != nil {
+		*c.cpu = (state.UserTime() + state.SystemTime()).Seconds()
 	}
 	if ws, ok := state.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
 		return -int(ws.Signal())
@@ -73,7 +88,7 @@ var spawnFn = func(cmd []string, cores float64, mem int64, env []string, opts Sp
 	if p == nil {
 		return nil, closer, errors.New("no process started")
 	}
-	return procChild{p, processIdentity(p.Pid)}, closer, nil
+	return procChild{p: p, start: processIdentity(p.Pid), cpu: ptr(-1.0)}, closer, nil
 }
 
 // Commands of detached runs, replaceable in tests.
@@ -106,6 +121,7 @@ func waitFor(leaseID string, reply map[string]any, maxWait *float64, interrupted
 		deadline = time.Now().Add(time.Duration(*maxWait * float64(time.Second)))
 	}
 	said, saidAt, first := "", time.Time{}, true
+	longPoll, polled := false, false
 	var told *float64 // the expected start last printed, as seconds from then
 	var toldAt time.Time
 	for reply["state"] == "waiting" {
@@ -130,14 +146,36 @@ func waitFor(leaseID string, reply map[string]any, maxWait *float64, interrupted
 			errln("agent-coord: gave up waiting")
 			return nil, &exitError{code: 75}
 		}
+		// The service answers a poll as soon as the request starts, and says
+		// so; one from before that answers at once, so sleep in between.
+		pause := time.Duration(0)
+		if polled && !longPoll {
+			pause = time.Duration(Poll * float64(time.Second))
+		}
+		polled = true
+		wait := MaxPollWait
+		if maxWait != nil {
+			wait = math.Min(wait, math.Max(0.1, time.Until(deadline).Seconds()))
+		}
+		type answer struct {
+			reply map[string]any
+			err   error
+		}
+		answered := make(chan answer, 1)
+		go func() {
+			time.Sleep(pause)
+			r, err := callFn(map[string]any{"op": "poll", "id": leaseID, "wait": wait}, "", 120, true)
+			answered <- answer{r, err}
+		}()
 		select {
 		case <-interrupted:
 			return nil, errInterrupted
-		case <-time.After(time.Duration(Poll * float64(time.Second))):
-		}
-		var err error
-		if reply, err = callFn(map[string]any{"op": "poll", "id": leaseID}, "", 120, true); err != nil {
-			return nil, err
+		case a := <-answered:
+			if a.err != nil {
+				return nil, a.err
+			}
+			reply = a.reply
+			longPoll = truthy(reply["long_poll"])
 		}
 	}
 	if reply["state"] != "granted" {
@@ -188,6 +226,9 @@ func cmdRun(a *Args) (int, error) {
 				"fine. Override with --allow-archive (e.g. archiving a finished result).")
 		}
 	}
+	if err := autoSize(a); err != nil {
+		return 0, err
+	}
 	if a.Detach {
 		return 0, detachedRun(a, command)
 	}
@@ -224,6 +265,7 @@ func runLeased(a *Args, command []string, retry map[string]any, outcome *runOutc
 		return 0, err
 	}
 	warnSize(reply)
+	warnProtocol(reply)
 	leaseID := str(reply["id"])
 	outcome.leaseID = leaseID
 
@@ -307,6 +349,7 @@ func runLeased(a *Args, command []string, retry map[string]any, outcome *runOutc
 	}
 	defer removeLeaseFile(leaseFile)
 	env := setEnv(os.Environ(), "COMPUTE_LEASE_CORES", strconv.Itoa(max(int(cores), 1)))
+	env = threadEnv(env, cores)
 	env = setEnv(env, "COMPUTE_LEASE_MIN", g(low))
 	env = setEnv(env, "COMPUTE_LEASE_MAX", g(high))
 	env = setEnv(env, "COMPUTE_LEASE_FILE", leaseFile)
@@ -377,6 +420,7 @@ func runLeased(a *Args, command []string, retry map[string]any, outcome *runOutc
 	if cpus := str(granted["allowed_cpus"]); cpus != "" && anyCPUSet.MatchString(cpus) {
 		opts.AllowedCPUs = cpus
 	}
+	opts.Share = int(clamp(fv(granted["cpu_share"]), 0, 10000))
 	opts.Idle = a.Idle
 	if a.MaxCores != nil && !elastic {
 		errln("agent-coord: %s cannot be resized (no systemd scope); it keeps %s cores", leaseID, g(cores))
@@ -408,6 +452,12 @@ func runLeased(a *Args, command []string, retry map[string]any, outcome *runOutc
 		caps = startCaps(job.Pid(), cores, a.mem(), capsNotice(a, leaseID))
 	}
 	mu.Unlock()
+	if pid := job.Pid(); pid > 1 && a.ManagedUnit == "" && !windows { // Windows ends the job with its client
+		go func() {
+			// So the lease outlives this process if it is killed (best effort).
+			_, _ = callFn(map[string]any{"op": "poll", "id": leaseID, "pid": getpid(), "job_pid": pid}, "", 0, true)
+		}()
+	}
 	stopFollowing := make(chan struct{})
 	var oom *oomWatch
 	if goos == "linux" && !opts.NoScope && opts.Unit != "" && hasScopesFn() {
@@ -431,6 +481,11 @@ func runLeased(a *Args, command []string, retry map[string]any, outcome *runOutc
 		}()
 	}
 	code := job.Wait()
+	if timed, ok := job.(interface{ CPUSeconds() (float64, bool) }); ok {
+		if secs, ok := timed.CPUSeconds(); ok {
+			end["cpu_s"] = round(secs, 2)
+		}
+	}
 	close(stopFollowing)
 	following.Wait()
 	oomKills, oomPeak := oom.result()

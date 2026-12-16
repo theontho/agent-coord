@@ -19,17 +19,68 @@ func errorReply(format string, args ...any) reply {
 
 // readOnlyOps change nothing that must survive a crash: their state writes
 // (reasons, projections, prunes) may wait for the next coalesced flush.
-var readOnlyOps = []string{"poll", "status", "ping", "check", "why", "agents", "usage"}
+var readOnlyOps = []string{"poll", "status", "ping", "check", "why", "agents", "usage", "size"}
 
 // Handle answers one request. In the service, a request that changed what
 // must survive a crash (a mutating op, or a grant not yet written) replies
 // only once the state is on disk.
 func (c *Coordinator) Handle(req map[string]any) reply {
 	out, staged := c.handle(req)
+	if wait := numOr(req, "wait", 0); wait > 0 && req["op"] == "poll" && c.coalesce && out["state"] == "waiting" {
+		if c.awaitChange(getStr(req, "id", ""), math.Min(wait, MaxPollWait)) {
+			out, staged = c.handle(req)
+		}
+		out["long_poll"] = true // the client need not sleep before it asks again
+	}
 	if staged != 0 {
 		c.writer.flush(staged, c.writeState)
 	}
+	if c.slotsToClean.Load() {
+		c.cleanDiskSlots()
+	}
 	return out
+}
+
+// MaxPollWait is how long a poll may wait for its request to start: less
+// than the client's socket timeout.
+const MaxPollWait = 20.0
+
+// awaitChange waits up to seconds for queued request id to start or go
+// away; false when the service is stopping.
+func (c *Coordinator) awaitChange(id string, seconds float64) bool {
+	c.mu.Lock()
+	queued := false
+	for _, x := range c.State.Queue {
+		queued = queued || x.ID == id
+	}
+	if !queued {
+		c.mu.Unlock()
+		return true
+	}
+	woken := c.waking[id]
+	if woken == nil {
+		woken = make(chan struct{})
+		c.waking[id] = woken
+	}
+	stopping := c.stopping
+	c.mu.Unlock()
+	timer := time.NewTimer(time.Duration(seconds * float64(time.Second)))
+	defer timer.Stop()
+	select {
+	case <-woken:
+	case <-timer.C:
+	case <-stopping:
+		return false
+	}
+	return true
+}
+
+// wake answers the polls waiting for request id (caller holds c.mu).
+func (c *Coordinator) wake(id string) {
+	if woken := c.waking[id]; woken != nil {
+		close(woken)
+		delete(c.waking, id)
+	}
 }
 
 // handle answers under the lock, and stages the state when the reply must
@@ -64,7 +115,7 @@ func (c *Coordinator) handle(req map[string]any) (out reply, staged int64) {
 		"release": c.opRelease, "demote": c.opDemote, "notice": c.opNotice, "check": c.opCheck, "lock": c.opLock,
 		"unlock": c.opUnlock, "send": c.opSend, "inbox": c.opInbox, "ping": c.opPing,
 		"agents": c.opAgents, "status": c.opStatus, "ports": c.opPorts, "session": c.opSession, "why": c.opWhy,
-		"disk_pool": c.opDiskPool, "usage": c.opUsage,
+		"disk_pool": c.opDiskPool, "usage": c.opUsage, "size": c.opSize,
 	}
 	handler, ok := handlers[op]
 	if !ok {
@@ -89,7 +140,7 @@ func (c *Coordinator) handle(req map[string]any) (out reply, staged int64) {
 	c.admit()
 	c.save()
 	c.syncExitWatches()
-	readOnly := (contains(readOnlyOps, op) && !(op == "poll" && truthy(req["scope_ready"]))) || isPeekInbox
+	readOnly := (contains(readOnlyOps, op) && !(op == "poll" && (truthy(req["scope_ready"]) || truthy(req["job_pid"])))) || isPeekInbox
 	if c.coalesce && (!readOnly || c.mustFlush) {
 		staged = c.stage()
 	}
@@ -182,7 +233,11 @@ func (c *Coordinator) opAcquire(req map[string]any, agent string) reply {
 	}
 	disk := map[string]int64{}
 	for path, size := range sizeMap(req["disk"]) {
-		disk[c.mountOf(path)] = size
+		mount := c.mountOf(path)
+		if mount == "" {
+			return errorReply("--disk %s: the path does not respond (a hung mount?)", path)
+		}
+		disk[mount] = size
 	}
 	var diskSlotSize int64
 	if truthy(req["disk_slot_size"]) {
@@ -254,6 +309,7 @@ func (c *Coordinator) opAcquire(req map[string]any, agent string) reply {
 		lease.Priority = valueText(req["priority"])
 	}
 	lease.Headroom = headroom
+	lease.Shared = c.shareable(lease)
 	if isInt(req["attempt"]) && !running {
 		v, _ := num(req["attempt"])
 		lease.Attempt = max(0, int(v))
@@ -366,6 +422,7 @@ func (c *Coordinator) opAcquire(req map[string]any, agent string) reply {
 	c.logRetry(lease, req)
 	c.admit()
 	out := c.withID(lease.ID)
+	out["protocol"] = ProtocolVersion
 	if warning := c.sizeWarning(lease); warning != "" {
 		out["warning"] = warning
 	}
@@ -474,6 +531,9 @@ func (c *Coordinator) ticket(id string) reply {
 		if x.AllowedCPUs != "" {
 			out["allowed_cpus"] = x.AllowedCPUs
 		}
+		if x.Shared && !c.guaranteed() {
+			out["cpu_share"] = shareWeight(x.Cores) // a weight in place of the quota
+		}
 		if x.DiskSlot != "" {
 			out["disk_slot"] = x.DiskSlot
 			out["disk_slot_path"] = x.DiskSlotPath
@@ -519,6 +579,14 @@ func (c *Coordinator) opPoll(req map[string]any, _ string) reply {
 		pid, _ := num(req["pid"])
 		if x := c.heldLease(id); x != nil && int(pid) == x.PID && x.PID > 0 {
 			x.ScopeReady = true
+		}
+	}
+	if job, ok := num(req["job_pid"]); ok && job > 1 && isInt(req["job_pid"]) {
+		pid, _ := num(req["pid"])
+		if x := c.heldLease(id); x != nil && int(pid) == x.PID && x.PID > 0 && x.RunUnit == "" {
+			if start := c.processStart(int(job)); start != "" {
+				x.JobPID, x.JobStart = int(job), start
+			}
 		}
 	}
 	return c.ticket(id)
@@ -623,6 +691,9 @@ func (c *Coordinator) opRelease(req map[string]any, agent string) reply {
 		if v, ok := req[k]; ok && v != nil {
 			extra[k] = v
 		}
+	}
+	if v, ok := num(req["cpu_s"]); ok && v >= 0 && !math.IsInf(v, 0) && !math.IsNaN(v) {
+		extra["cpu_s"] = v
 	}
 	var target *Lease
 	for _, x := range append(append([]*Lease{}, c.State.Leases...), c.State.Queue...) {
@@ -827,6 +898,15 @@ func (c *Coordinator) opLock(req map[string]any, agent string) reply {
 	if c.lockCount(name) > 1 {
 		return c.lockSlot(req, agent, name)
 	}
+	if lock := c.State.Locks[name]; (lock == nil || lock.Agent != agent) && !truthy(req["ttl"]) && !truthy(req["force"]) {
+		// Without a TTL it could hold off a request already in line for good.
+		for _, x := range c.State.Queue {
+			if contains(x.Locks, name) {
+				return errorReply("%s is next for %s's queued %s (%s); give a --ttl, or --force to take it first",
+					name, x.Agent, x.ID, x.Label)
+			}
+		}
+	}
 	lock, held := c.State.Locks[name]
 	if held && lock.Agent != agent {
 		return errorReply("%s is held by %s", name, c.lockOwner(name, ""))
@@ -930,7 +1010,7 @@ func (c *Coordinator) opPing(req map[string]any, agent string) reply {
 			}
 		}
 	}
-	return reply{"pid": os.Getpid()}
+	return reply{"pid": os.Getpid(), "protocol": ProtocolVersion, "version": versionString()}
 }
 
 func (c *Coordinator) opAgents(_ map[string]any, _ string) reply {

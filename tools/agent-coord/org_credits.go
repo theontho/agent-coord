@@ -2131,6 +2131,7 @@ func CollectOrgCredits(opts OrgCreditOptions, now int64) OrgCreditReport {
 	for _, job := range toProbe {
 		wg.Add(1)
 		go func(j probeJob) {
+			defer restoreTerminalOnPanic()
 			defer wg.Done()
 			localSpend := localSpendByDays[j.days]
 			var acc OrgCreditAccount

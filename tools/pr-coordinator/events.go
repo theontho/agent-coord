@@ -408,6 +408,41 @@ func eventsReviewEscalations() []eventItem {
 	return out
 }
 
+// eventsPaused reports a pause of landing that has lasted
+// events.paused_minutes, and a yield marker too old to pause it.
+// locks/paused-since holds the time the pause was first seen.
+func eventsPaused() ([]eventItem, error) {
+	now := app.Clock.Now()
+	since := filepath.Join(P.Data, "locks", "paused-since")
+	marker := landingPause()
+	if marker == "" {
+		if err := os.Remove(since); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return nil, err
+		}
+		fi, err := os.Stat(yieldRunnersYield())
+		if err != nil {
+			return nil, nil
+		}
+		at := Strftime("%Y-%m-%dT%H:%M:%SZ", fi.ModTime().UTC())
+		return []eventItem{{"yield-stale:" + at, fmt.Sprintf(
+			"STALE: ignoring locks/yield, last refreshed at %s; check that the collector runs with --mutate and that yield-runners succeeds", at)}}, nil
+	}
+	text, err := os.ReadFile(since)
+	start, perr := time.Parse(time.RFC3339, strings.TrimSpace(string(text)))
+	if err != nil || perr != nil {
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return nil, err
+		}
+		return nil, state.WriteFileAtomic(since, []byte(now.UTC().Format(time.RFC3339)+"\n"))
+	}
+	paused := now.Sub(start)
+	if paused < time.Duration(P.Cfg.Events.PausedMinutes)*time.Minute {
+		return nil, nil
+	}
+	return []eventItem{{"paused:" + start.Format(time.RFC3339), fmt.Sprintf("PAUSED: landing has been paused for %d min by locks/%s",
+		int(paused.Minutes()), marker)}}, nil
+}
+
 // eventsLoadState reads state.json for the idle checks; an unreadable file
 // is reported and read as an empty state.
 func eventsLoadState() *state.State {
@@ -428,7 +463,7 @@ func eventsReachableIdleHosts(s *state.State, project *Project, now float64) []s
 	if d := now - *s.HostsObservedAt; !(0 <= d && d <= hostActivityProbeWindow(project)) {
 		return nil
 	}
-	busy := hostActivityBusyHosts(s, project.Cfg.Hosts)
+	busy := hostActivityBusyHosts(s, project.Cfg)
 	var out []string
 	for _, spec := range project.Cfg.Hosts {
 		obs := s.Hosts[spec.Key]
@@ -602,7 +637,7 @@ func eventsLegacySeen(events []eventItem, legacyBaseline bool) ([]string, error)
 	keys := []string{}
 	if legacyBaseline {
 		for _, e := range events {
-			if !strings.HasPrefix(e.Key, "idle:") && !strings.HasPrefix(e.Key, "review-rounds:") {
+			if !strings.HasPrefix(e.Key, "idle:") && !strings.HasPrefix(e.Key, "paused:") && !strings.HasPrefix(e.Key, "review-rounds:") {
 				keys = append(keys, e.Key)
 			}
 		}
@@ -616,7 +651,7 @@ func eventsLegacySeen(events []eventItem, legacyBaseline bool) ([]string, error)
 // the journal. A source that fails is reported and skipped.
 func eventsCollect(ctx context.Context, legacyBaseline bool) error {
 	var events []eventItem
-	for _, source := range []func() ([]eventItem, error){eventsAnswers, eventsAgentQuestions} {
+	for _, source := range []func() ([]eventItem, error){eventsAnswers, eventsAgentQuestions, eventsPaused} {
 		found, err := source()
 		if err != nil {
 			fmt.Fprintf(app.Stderr, "events: %v\n", err)
@@ -630,6 +665,9 @@ func eventsCollect(ctx context.Context, legacyBaseline bool) error {
 		err   error
 	}
 	ghSources := []func(context.Context) ([]eventItem, []string, error){eventsMainFailures, eventsQueueRemovals}
+	if githubPause() > 0 {
+		ghSources = nil
+	}
 	ghResults := make([]ghResult, len(ghSources))
 	var wg sync.WaitGroup
 	for i, src := range ghSources {

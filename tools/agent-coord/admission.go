@@ -77,22 +77,26 @@ func (c *Coordinator) learnedCores(x *Lease) (float64, bool) {
 }
 
 // learnedClaim is cpuEstimate (sizing.go) over the samples of x's label:
-// this agent's, else any agent's, else (a new label) its project's.
+// this agent's, else any agent's, else its kind's, else its project's.
 func (c *Coordinator) learnedClaim(x *Lease) (float64, bool) {
-	c.runs(x.Agent, x.Label) // loads the history once
-	samples := c.coresSamples[agentKey(x.Agent, x.Label)]
-	if len(samples) < CPULearnRuns {
-		samples = c.coresSamples[anyKey(x.Label)]
-	}
+	samples, _ := c.coresHistory(x)
+	return cpuEstimate(samples, CPULearnRuns)
+}
+
+// coresHistory is the CPU samples to size x by, and where they are from:
+// "label", "similar" (its kind, labels.go), "project", or "" without any.
+func (c *Coordinator) coresHistory(x *Lease) ([]sizeSample, string) {
+	c.loadSamples()
+	samples, from := learnedFrom(c.coresSamples, x.Agent, x.Label, CPULearnRuns)
 	if len(samples) < CPULearnRuns {
 		// A new label: its project's recent runs, given more of them.
 		if project := c.project(x); project != "default" {
 			if all := c.coresSamples[projectKey(project)]; len(all) >= CPULearnProjectRuns {
-				samples = all
+				return all, "project"
 			}
 		}
 	}
-	return cpuEstimate(samples, CPULearnRuns)
+	return samples, from
 }
 
 // cpuNeed is the cores a lease is admitted and warmed up at: its claim, or
@@ -661,7 +665,11 @@ func (c *Coordinator) why(req *Lease) (string, string) {
 		}
 	}
 	for _, mount := range sortedKeys(req.Disk) {
-		free := c.diskFree(mount) - c.reservedDisk(mount) - DiskMargin
+		read := c.diskFree(mount)
+		free := read - c.reservedDisk(mount) - DiskMargin
+		if read <= 0 && req.Disk[mount] > 0 {
+			return "disk", fmt.Sprintf("free space on %s cannot be read (is the mount responding?)", mount)
+		}
 		if req.Disk[mount] > free {
 			return "disk", fmt.Sprintf("%s of disk free on %s after reservations and a %s margin",
 				human(float64(max(free, 0))), mount, human(float64(DiskMargin)))
@@ -699,7 +707,11 @@ func (c *Coordinator) why(req *Lease) (string, string) {
 	// IO leases (downloads, uploads, disk streams) don't wait for free cores:
 	// they barely use CPU, and their measured use still counts against
 	// everyone else (and the io hint still catches misuse).
-	if !req.IO && usedCores+c.cpuNeed(req) > c.cpuLimit(req)+c.eps() {
+	if req.Shared && !c.guaranteed() {
+		if reason := c.shareHold(req, usedCores); reason != "" {
+			return "cores", reason
+		}
+	} else if !req.IO && usedCores+c.cpuNeed(req) > c.cpuLimit(req)+c.eps() {
 		return "cores", fmt.Sprintf("%.1f of %s cores free", math.Max(cores-usedCores, 0), g(cores)) + c.fixedHint(req)
 	}
 	// Memory: by reservation (every lease at its size, as always), or by

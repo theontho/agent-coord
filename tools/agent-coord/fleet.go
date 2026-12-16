@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -28,6 +29,9 @@ import (
 const (
 	// DefaultFleetTimeout bounds each remote host's batched SSH probe.
 	DefaultFleetTimeout = 6 * time.Second
+	// fleetWaitTimeout is how long to wait for a whole snapshot, which takes up
+	// to DefaultFleetTimeout plus the two seconds a FleetCache flight adds.
+	fleetWaitTimeout = DefaultFleetTimeout + 4*time.Second
 	// DefaultFleetCacheTTL is the default in-memory TTL for FleetCache.
 	DefaultFleetCacheTTL = 30 * time.Second
 	// DefaultFleetRollupTTL is the in-memory TTL for per-host UsageRollups
@@ -55,6 +59,9 @@ var (
 	// defaultFleetConfigFile snapshots ConfigFile at init so fleetConfigPath
 	// can detect test overrides via setConst(t, &ConfigFile, ...).
 	defaultFleetConfigFile = ConfigFile
+
+	// fleetStragglerGrace is what a host gets after its probe was told to stop.
+	fleetStragglerGrace = time.Second
 
 	// fleetSSHRunFn executes a command on a remote SSH host. Replaceable in tests.
 	fleetSSHRunFn = defaultFleetSSHRun
@@ -563,15 +570,40 @@ func fleetQuotaHost(cfg *ElasticConfig) string {
 
 // ---------------------------------------------------------------- SSH transport
 
+func fleetSSHArgs(host string, args ...string) []string {
+	opts := append([]string{"-o", "BatchMode=yes", "-o", "ConnectTimeout=3"}, fleetSSHShareArgs()...)
+	return append(append(opts, "--", host), args...)
+}
+
+// maxControlDir leaves room for the socket's name within the 104 bytes macOS
+// allows for a socket path: "/", 40 hex digits and ssh's temporary suffix.
+const maxControlDir = 104 - 1 - 40 - 18
+
+// fleetSSHShareArgs make ssh keep the connection to a peer open for a minute
+// and send the next command over it, so a refresh does not log in again.
+func fleetSSHShareArgs() []string {
+	dir := filepath.Join(filepath.Dir(StateFile), "ssh")
+	if windows || len(dir) > maxControlDir || strings.ContainsAny(dir, " %\"") {
+		return nil
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil
+	}
+	return []string{"-o", "ControlMaster=auto", "-o", "ControlPersist=60", "-o", "ControlPath=" + dir + "/%C",
+		"-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2"}
+}
+
 func defaultFleetSSHRun(ctx context.Context, host string, args ...string) ([]byte, error) {
-	sshArgs := make([]string, 0, 5+len(args))
-	sshArgs = append(sshArgs, "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", host)
-	sshArgs = append(sshArgs, args...)
-	cmd := exec.CommandContext(ctx, "ssh", sshArgs...)
+	cmd := exec.CommandContext(ctx, "ssh", fleetSSHArgs(host, args...)...)
 	var stdoutBuf, stderrBuf bytes.Buffer
 	cmd.Stdout = &stdoutBuf
 	cmd.Stderr = &stderrBuf
+	// A process ssh started can keep the output open after ssh itself ended.
+	cmd.WaitDelay = 500 * time.Millisecond
 	err := cmd.Run()
+	if errors.Is(err, exec.ErrWaitDelay) {
+		err = nil
+	}
 	if err != nil {
 		if ctx.Err() != nil {
 			return stdoutBuf.Bytes(), ctx.Err()
@@ -611,71 +643,95 @@ func normalizeFleetBy(by string) string {
 	}
 }
 
+// buildFleetRemoteScript is the one command a refresh runs on a peer. Peers
+// without "fleet-export" get the same from their separate subcommands. Either
+// way every section is written as soon as it is known, so that a peer cut off
+// by the timeout has delivered something.
 func buildFleetRemoteScript(sinceSec float64, by, agentFilter string, localScan bool) string {
-	queryBy := normalizeFleetBy(by)
-	remoteBy := queryBy
-	if remoteBy == "host" {
-		remoteBy = "agent"
-	}
-	sinceArg := formatFleetDurationArg(sinceSec)
-	dailyArg := formatFleetDurationArg(fleetDailyWindowSec)
-
-	localArg := ""
-	extraArgs := ""
-	if localScan {
-		localArg = " --local"
-		extraArgs += " --local"
-	}
-	if fa := strings.TrimSpace(agentFilter); fa != "" {
-		extraArgs += " --agent " + sshQuote(fa)
-	}
-
-	subDayWindow := sinceSec > 0 && sinceSec < 86400
+	q := newFleetQuery(sinceSec, by, agentFilter, localScan)
 	var sb strings.Builder
 	sb.WriteString(`PATH="$HOME/.local/bin:$PATH"; `)
 	sb.WriteString(`command -v agent-coord >/dev/null 2>&1 || { echo "agent-coord not found" >&2; exit 127; }; `)
+	fmt.Fprintf(&sb, `agent-coord fleet-export%s --since %s --by %s 2>/dev/null && exit 0; `, q.filterArgs, sshQuote(q.since), sshQuote(q.by))
 	sb.WriteString(`_ac_j() { _o=$("$@" 2>/dev/null); case "$_o" in \{*|\[*) printf '%s' "$_o" ;; *) printf 'null' ;; esac; }; `)
 	sb.WriteString(`_ac_ndj() { _o=$("$@" 2>/dev/null) || { printf 'null'; return; }; case "$_o" in \[*) printf '%s' "$_o"; return ;; esac; [ -z "$_o" ] && { printf '[]'; return; }; printf '['; _f=1; printf '%s\n' "$_o" | while IFS= read -r _l; do case "$_l" in \{*) [ "$_f" = 0 ] && printf ','; printf '%s' "$_l"; _f=0 ;; esac; done; printf ']'; }; `)
-	sb.WriteString(`st=$(_ac_j agent-coord status --json); `)
-	fmt.Fprintf(&sb, `rl=$(_ac_j agent-coord usage%s --rollup --json); `, localArg)
-	sb.WriteString(`if [ "$rl" != "null" ]; then `)
-	if subDayWindow {
-		fmt.Fprintf(&sb, `us=$(_ac_j agent-coord usage%s --live --since %s --by %s --json); dy=null; `,
-			extraArgs, sshQuote(sinceArg), sshQuote(remoteBy))
-		if remoteBy == "repo" {
-			sb.WriteString(`rp="$us"; `)
-		} else {
-			fmt.Fprintf(&sb, `rp=$(_ac_j agent-coord usage%s --since %s --by repo --json); `,
-				extraArgs, sshQuote(sinceArg))
+	section := func(key, cmd string) {
+		fmt.Fprintf(&sb, `printf ',"%s":'; %s; `, key, cmd)
+	}
+	sb.WriteString(`printf '{"status":'; _ac_j agent-coord status --json; `)
+	section("inbox", `_ac_j agent-coord inbox --peek --everyone --all --json`)
+	section("alerts", `_ac_ndj agent-coord alerts --since `+sshQuote(q.since)+` --json`)
+	section("quotas", `_ac_j agent-coord quota --cached --json`)
+	section("credits", `_ac_j agent-coord credits --cached --json`)
+	fmt.Fprintf(&sb, `rl=$(_ac_j agent-coord usage%s --rollup --json); `, q.localArg)
+	section("rollup", `printf '%s' "$rl"`)
+	usage := func(sections []fleetUsageSection) {
+		had := map[string]string{} // report -> variable holding it
+		for _, u := range sections {
+			v := map[string]string{"usage": "us", "daily": "dy", "repos": "rp"}[u.key]
+			report := strings.Replace(u.args, " --live", "", 1)
+			if have := had[report]; have != "" {
+				fmt.Fprintf(&sb, `%s="$%s"; `, v, have)
+			} else {
+				fmt.Fprintf(&sb, `%s=$(_ac_j agent-coord %s --json); `, v, u.args)
+				had[report] = v
+			}
+			section(u.key, `printf '%s' "$`+v+`"`)
 		}
-	} else {
-		fmt.Fprintf(&sb, `us=$(_ac_j agent-coord usage%s --live --since 24h --by agent --json); dy=null; rp=null; `, localArg)
 	}
+	sb.WriteString(`if [ "$rl" != "null" ]; then `)
+	usage(q.usageSections(true))
 	sb.WriteString(`else `)
-	fmt.Fprintf(&sb, `us=$(_ac_j agent-coord usage%s --live --since %s --by %s --json); `,
-		extraArgs, sshQuote(sinceArg), sshQuote(remoteBy))
-	if remoteBy == "day" && int64(math.Round(sinceSec)) == int64(fleetDailyWindowSec) {
-		sb.WriteString(`dy="$us"; `)
-	} else {
-		fmt.Fprintf(&sb, `dy=$(_ac_j agent-coord usage%s --since %s --by day --json); `,
-			extraArgs, sshQuote(dailyArg))
-	}
-	if remoteBy == "repo" {
-		sb.WriteString(`rp="$us"; `)
-	} else {
-		fmt.Fprintf(&sb, `rp=$(_ac_j agent-coord usage%s --since %s --by repo --json); `,
-			extraArgs, sshQuote(sinceArg))
-	}
+	usage(q.usageSections(false))
 	sb.WriteString(`fi; `)
-	sb.WriteString(`qt=$(_ac_j agent-coord quota --cached --json); `)
-	sb.WriteString(`cr=$(_ac_j agent-coord credits --cached --json); `)
+	section("jobs", `_ac_j agent-coord jobs --since `+sshQuote(q.since)+` --top 40 --json`)
 	fmt.Fprintf(&sb, `ls=$(_ac_j agent-coord usage%s --sessions --since %s --limit 60 --json); [ "$ls" = "null" ] && ls=$(_ac_j agent-coord usage%s --sessions --since %s --json); `,
-		localArg, sshQuote(sinceArg), localArg, sshQuote(sinceArg))
-	fmt.Fprintf(&sb, `jb=$(_ac_j agent-coord jobs --since %s --top 40 --json); `, sshQuote(sinceArg))
-	sb.WriteString(`ib=$(_ac_j agent-coord inbox --peek --everyone --all --json); `)
-	fmt.Fprintf(&sb, `al=$(_ac_ndj agent-coord alerts --since %s --json); `, sshQuote(sinceArg))
-	sb.WriteString(`printf '{"status":%s,"rollup":%s,"usage":%s,"daily":%s,"repos":%s,"quotas":%s,"credits":%s,"linked":%s,"jobs":%s,"inbox":%s,"alerts":%s}\n' "$st" "$rl" "$us" "$dy" "$rp" "$qt" "$cr" "$ls" "$jb" "$ib" "$al"`)
+		q.localArg, sshQuote(q.since), q.localArg, sshQuote(q.since))
+	section("linked", `printf '%s' "$ls"`)
+	sb.WriteString(`printf '}\n'`)
 	return sb.String()
+}
+
+// fleetQuery is what one host is asked for.
+type fleetQuery struct {
+	sinceSec   float64
+	since, by  string
+	agent      string
+	localArg   string // " --local" to scan without the peer's service
+	filterArgs string // localArg and the agent filter, quoted for a shell
+}
+
+func newFleetQuery(sinceSec float64, by, agentFilter string, localScan bool) fleetQuery {
+	q := fleetQuery{sinceSec: sinceSec, since: formatFleetDurationArg(sinceSec), by: normalizeFleetBy(by), agent: strings.TrimSpace(agentFilter)}
+	if q.by == "host" {
+		q.by = "agent"
+	}
+	if localScan {
+		q.localArg = " --local"
+	}
+	q.filterArgs = q.localArg
+	if q.agent != "" {
+		q.filterArgs += " --agent " + sshQuote(q.agent)
+	}
+	return q
+}
+
+type fleetUsageSection struct{ key, args string }
+
+// usageSections lists the usage reports a host has to add to its rollup, which
+// answers everything from a day up, or to send instead of one.
+func (q fleetQuery) usageSections(hasRollup bool) []fleetUsageSection {
+	if hasRollup && (q.sinceSec <= 0 || q.sinceSec >= 86400) {
+		return []fleetUsageSection{{"usage", "usage" + q.localArg + " --live --since 24h --by agent"}}
+	}
+	report := func(live, since, by string) string {
+		return "usage" + q.filterArgs + live + " --since " + sshQuote(since) + " --by " + sshQuote(by)
+	}
+	out := []fleetUsageSection{{"usage", report(" --live", q.since, q.by)}}
+	if !hasRollup {
+		out = append(out, fleetUsageSection{"daily", report("", formatFleetDurationArg(fleetDailyWindowSec), "day")})
+	}
+	return append(out, fleetUsageSection{"repos", report("", q.since, "repo")})
 }
 
 // ---------------------------------------------------------------- per-host collection
@@ -692,6 +748,8 @@ type fleetRemotePayload struct {
 	Jobs    json.RawMessage `json:"jobs,omitempty"`
 	Inbox   json.RawMessage `json:"inbox,omitempty"`
 	Alerts  json.RawMessage `json:"alerts,omitempty"`
+
+	partial bool // cut off before the end
 }
 
 type fleetHostQuotas struct {
@@ -736,7 +794,8 @@ func parseFleetRemotePayload(raw []byte) (*fleetRemotePayload, error) {
 		return &payload, nil
 	}
 	// Tolerate noisy shell login banners by scanning for the JSON payload.
-	if idx := bytes.Index(trimmed, []byte(`{"status":`)); idx >= 0 {
+	idx := bytes.Index(trimmed, []byte(`{"status":`))
+	if idx >= 0 {
 		if err := json.Unmarshal(trimmed[idx:], &payload); err == nil {
 			return &payload, nil
 		}
@@ -746,7 +805,40 @@ func parseFleetRemotePayload(raw []byte) (*fleetRemotePayload, error) {
 			return &payload, nil
 		}
 	}
+	if idx >= 0 {
+		if cut := completeSections(trimmed[idx:]); cut != nil {
+			payload = fleetRemotePayload{}
+			if err := json.Unmarshal(cut, &payload); err == nil {
+				payload.partial = true
+				return &payload, nil
+			}
+		}
+	}
 	return nil, errors.New("invalid JSON payload from remote host")
+}
+
+// completeSections returns the JSON object raw starts with, up to the last
+// member that arrived whole, or nil if none did.
+func completeSections(raw []byte) []byte {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if _, err := dec.Token(); err != nil {
+		return nil
+	}
+	end := int64(0)
+	for dec.More() {
+		if _, err := dec.Token(); err != nil {
+			break
+		}
+		var v json.RawMessage
+		if dec.Decode(&v) != nil {
+			break
+		}
+		end = dec.InputOffset()
+	}
+	if end == 0 {
+		return nil
+	}
+	return append(slices.Clone(raw[:end]), '}')
 }
 
 func parseUsageRowsJSON(raw json.RawMessage) []UsageRow {
@@ -859,11 +951,6 @@ func parseLinkedUsageJSON(raw json.RawMessage, hostLabel string) LinkedUsageRepo
 		return LinkedUsageReport{}
 	}
 	return tagLinkedUsageHost(rep, hostLabel)
-}
-
-func parseFleetJobsJSON(raw json.RawMessage, hostLabel string) []TuiJobSummary {
-	jobs, _ := parseFleetJobsJSONWithTotals(raw, hostLabel)
-	return jobs
 }
 
 func parseFleetJobsJSONWithTotals(raw json.RawMessage, hostLabel string) ([]TuiJobSummary, TuiPowerTotals) {
@@ -1218,6 +1305,12 @@ func collectRemoteFleetHost(ctx context.Context, host string, opts FleetOptions,
 	}
 
 	res.summary.Online = true
+	if payload.partial {
+		res.summary.Error = "partial data"
+		if err != nil {
+			res.summary.Error += " (" + err.Error() + ")"
+		}
+	}
 	populateSummaryFromStatus(&res.summary, payload.Status)
 	res.leases, res.queue, res.locks = extractHostStatusItems(payload.Status, host)
 	res.summary.LeasesCount = len(res.leases)
@@ -1823,7 +1916,7 @@ func sameQuotaSubscription(a, b AccountQuota) bool {
 	if pa == "" || pa != pb {
 		return false
 	}
-	if strings.ToLower(strings.TrimSpace(a.Plan)) != strings.ToLower(strings.TrimSpace(b.Plan)) {
+	if !strings.EqualFold(strings.TrimSpace(a.Plan), strings.TrimSpace(b.Plan)) {
 		return false
 	}
 	if len(a.Windows) == 0 || len(b.Windows) == 0 {
@@ -2598,6 +2691,7 @@ func defaultPullFleetPeerQuotas(ctx context.Context, peers []string, timeout tim
 	for i, peer := range peers {
 		wg.Add(1)
 		go func(idx int, host string) {
+			defer restoreTerminalOnPanic()
 			defer wg.Done()
 			hostCtx, cancel := context.WithTimeout(ctx, timeout)
 			defer cancel()
@@ -2732,20 +2826,36 @@ func CollectFleet(ctx context.Context, cfg *ElasticConfig, opts FleetOptions) Fl
 		hosts = normalizeFleetHostList(hosts, false)
 	}
 
-	results := make([]fleetHostResult, len(hosts))
-	var wg sync.WaitGroup
+	collectLocal := fleetLocalCollectFn
+	pending := make([]chan fleetHostResult, len(hosts))
 	for i, host := range hosts {
-		wg.Add(1)
-		go func(idx int, h string) {
-			defer wg.Done()
+		pending[i] = make(chan fleetHostResult, 1)
+		go func(ch chan<- fleetHostResult, h string) {
+			defer restoreTerminalOnPanic()
 			if IsLocalFleetHost(h) {
-				results[idx] = fleetLocalCollectFn(ctx, cfg, opts, now)
+				ch <- collectLocal(ctx, cfg, opts, now)
 			} else {
-				results[idx] = collectRemoteFleetHost(ctx, h, opts, now)
+				ch <- collectRemoteFleetHost(ctx, h, opts, now)
 			}
-		}(i, host)
+		}(pending[i], host)
 	}
-	wg.Wait()
+	results := make([]fleetHostResult, len(hosts))
+	for i, ch := range pending {
+		select {
+		case results[i] = <-ch:
+			continue
+		case <-ctx.Done():
+		}
+		// Remote probes end with ctx; reading this machine's logs may not.
+		select {
+		case results[i] = <-ch:
+		case <-time.After(fleetStragglerGrace):
+			results[i].summary = FleetHostSummary{Host: hosts[i], FetchedAt: now, Error: "timed out"}
+			if IsLocalFleetHost(hosts[i]) {
+				results[i].summary.Host, results[i].summary.Local = LocalHostLabel(), true
+			}
+		}
+	}
 
 	snap := FleetSnapshot{
 		FetchedAt:    now,
@@ -2929,6 +3039,7 @@ type fleetFlight struct {
 	gen     uint64
 	cancel  context.CancelFunc
 	waiters int
+	hosts   string
 }
 
 // FleetCache is a thread-safe in-memory TTL cache around CollectFleet with
@@ -3408,7 +3519,7 @@ func (c *FleetCache) Get(ctx context.Context, cfg *ElasticConfig, opts FleetOpti
 	if f, ok := c.inflight[key]; ok {
 		f.waiters++
 		c.mu.Unlock()
-		return c.waitFlight(ctx, key, f)
+		return c.waitFlight(ctx, f)
 	}
 
 	startGen := c.gen
@@ -3422,6 +3533,14 @@ func (c *FleetCache) Get(ctx context.Context, cfg *ElasticConfig, opts FleetOpti
 		gen:     startGen,
 		cancel:  flightCancel,
 		waiters: 1,
+		hosts:   hostsKey,
+	}
+	// One flight nobody waits for may run on; the next one replaces it.
+	for k, old := range c.inflight {
+		if old.hosts == hostsKey && old.waiters == 0 {
+			old.cancel()
+			delete(c.inflight, k)
+		}
 	}
 	c.inflight[key] = f
 	c.mu.Unlock()
@@ -3429,6 +3548,7 @@ func (c *FleetCache) Get(ctx context.Context, cfg *ElasticConfig, opts FleetOpti
 	callOpts := opts
 	callOpts.Hosts = hosts
 	go func() {
+		defer restoreTerminalOnPanic()
 		defer flightCancel()
 		snap := CollectFleet(flightCtx, cfg, callOpts)
 		f.snap = snap
@@ -3440,7 +3560,7 @@ func (c *FleetCache) Get(ctx context.Context, cfg *ElasticConfig, opts FleetOpti
 		if cur, ok := c.inflight[key]; ok && cur == f {
 			delete(c.inflight, key)
 		}
-		if c.gen == startGen && flightCtx.Err() == nil {
+		if c.gen == startGen && !errors.Is(flightCtx.Err(), context.Canceled) {
 			nowDone := c.now()
 			c.evictExpiredLocked(nowDone)
 			c.entries[key] = fleetCacheEntry{snap: snap, fetchedAt: nowDone}
@@ -3495,22 +3615,19 @@ func (c *FleetCache) Get(ctx context.Context, cfg *ElasticConfig, opts FleetOpti
 		close(f.done)
 	}()
 
-	return c.waitFlight(ctx, key, f)
+	return c.waitFlight(ctx, f)
 }
 
-func (c *FleetCache) waitFlight(ctx context.Context, key string, f *fleetFlight) FleetSnapshot {
+// waitFlight returns f's snapshot, or an empty one when ctx ends first. The
+// flight has its own deadline and goes on without waiters: its answer is
+// cached, and a repeated request joins it.
+func (c *FleetCache) waitFlight(ctx context.Context, f *fleetFlight) FleetSnapshot {
 	select {
 	case <-f.done:
 		return f.snap
 	case <-ctx.Done():
 		c.mu.Lock()
 		f.waiters--
-		if f.waiters == 0 {
-			if cur, ok := c.inflight[key]; ok && cur == f {
-				delete(c.inflight, key)
-			}
-			f.cancel()
-		}
 		c.mu.Unlock()
 		return FleetSnapshot{}
 	}

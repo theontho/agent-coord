@@ -143,6 +143,22 @@ func TestDecodeKeepEdgeCases(t *testing.T) {
 	}
 }
 
+// The hand-written Agent encoder keeps the fields it does not know.
+func TestAgentLaunchRoundTrips(t *testing.T) {
+	at := 12.5
+	raw, err := json.Marshal(Agent{Name: "a", LaunchHost: "h", LaunchedAt: &at, SeenAt: &at})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got Agent
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.LaunchHost != "h" || got.LaunchedAt == nil || *got.LaunchedAt != at || got.SeenAt == nil || *got.SeenAt != at {
+		t.Fatalf("%s", raw)
+	}
+}
+
 func TestFastPathMarshalMatchesPlainEncoding(t *testing.T) {
 	cases := []struct {
 		name  string

@@ -211,6 +211,119 @@ func TestCancelStaleHostedAndLocalCerts(t *testing.T) {
 	}
 }
 
+// Only a pass of yield-runners removes its marker, so a marker that none has
+// refreshed pauses nothing; a manual hold never expires.
+func TestStaleYieldMarkerDoesNotPauseLanding(t *testing.T) {
+	c := NewFixture(t)
+	landingInProcess(c)
+	for _, tc := range []struct {
+		marker string
+		age    time.Duration
+		paused bool
+	}{
+		{"yield", 5 * time.Minute, true},
+		{"yield", 2 * time.Hour, false},
+		{"hold", 72 * time.Hour, true},
+	} {
+		path := c.DataPath("locks", tc.marker)
+		c.WriteFile(path, "")
+		at := c.Clock.Now().Add(-tc.age)
+		if err := os.Chtimes(path, at, at); err != nil {
+			t.Fatal(err)
+		}
+		if landingPaused() != tc.paused {
+			t.Errorf("%s %s old: paused %v", tc.marker, tc.age, !tc.paused)
+		}
+		os.Remove(path)
+	}
+}
+
+// A long pause and a stale marker each raise one event.
+func TestPauseEvents(t *testing.T) {
+	c := NewFixture(t)
+	landingInProcess(c)
+	yield := c.DataPath("locks", "yield")
+	step := func(refresh bool, d time.Duration) []eventItem {
+		t.Helper()
+		c.Clock.Sleep(d)
+		if refresh {
+			c.WriteFile(yield, "prio-br: build waiting 12 min\n")
+			os.Chtimes(yield, c.Clock.Now(), c.Clock.Now())
+		}
+		found, err := eventsPaused()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return found
+	}
+	for minute := 0; minute < 60; minute += 10 {
+		if found := step(true, 10*time.Minute); len(found) != 0 {
+			t.Fatalf("minute %d: %v", minute, found)
+		}
+	}
+	long := step(true, 10*time.Minute)
+	if len(long) != 1 || !strings.Contains(long[0].Message, "PAUSED: landing has been paused for 60 min by locks/yield") {
+		t.Fatal(long)
+	}
+	if again := step(true, 10*time.Minute); len(again) != 1 || again[0].Key != long[0].Key {
+		t.Fatal(again)
+	}
+	stale := step(false, 45*time.Minute)
+	if len(stale) != 1 || stale[0].Key == long[0].Key || !strings.Contains(stale[0].Message, "ignoring locks/yield") {
+		t.Fatal(stale)
+	}
+	if again := step(false, time.Hour); len(again) != 1 || again[0].Key != stale[0].Key {
+		t.Fatal(again)
+	}
+	// The next pause counts from its own start.
+	if found := step(true, time.Minute); len(found) != 0 {
+		t.Fatal(found)
+	}
+}
+
+// A push between the two listings starts a run at a head the first one did
+// not show; that run is the current one, whichever is read first.
+func TestCancelStaleKeepsTheRunOfAPushItRacesWith(t *testing.T) {
+	c := NewFixture(t)
+	head, reads := "oldsha", 0
+	c.Handle("gh", func(inv *Invocation) int {
+		listed := head
+		run := func(id int, sha string) string {
+			return fmt.Sprintf(`{"id":%d,"name":"CI","head_branch":"feat-7","head_sha":%q,"head_repository":{"full_name":"example/gadgets"}}`, id, sha)
+		}
+		runs := run(701, "oldsha")
+		if listed == "newsha" {
+			runs += "," + run(702, "newsha")
+		}
+		switch {
+		case inv.Prefix("pr", "list"):
+			inv.Printf(`[{"number":7,"headRefName":"feat-7","headRefOid":%q,"labels":[],"author":{"login":"owner"}}]`, listed)
+		case inv.Prefix("api") && strings.Contains(inv.Args[2], "status=queued"):
+			inv.Printf(`{"workflow_runs":[%s]}`, runs)
+		case inv.Prefix("api") && strings.Contains(inv.Args[2], "actions/runs"):
+			inv.Printf(`{"workflow_runs":[]}`)
+			return 0
+		case inv.Prefix("run", "cancel"):
+			if inv.Args[3] != "701" {
+				t.Errorf("cancelled %s, the current head's run", inv.Args[3])
+			}
+			return 0
+		default:
+			inv.Printf(`{"login":"owner"}`)
+			return 0
+		}
+		if reads++; reads == 1 {
+			head = "newsha" // pushed just after the first listing
+		}
+		return 0
+	})
+	c.Handle("ps", Reply("", 0))
+	c.Command("cancel-stale")
+	if reads != 2 {
+		t.Fatalf("%d listings", reads)
+	}
+}
+
 func TestReconcileDeduplicatesSHAAndUpdatesInProcess(t *testing.T) {
 	c := NewFixture(t)
 	c.AppendConfig(`

@@ -176,6 +176,23 @@ func treePIDs(pid int) []int {
 	return append([]int{pid}, descendantsOf(pid, childrenMap(processTable()))...)
 }
 
+// tableWalk walks many trees over one reading of the process table, at most
+// WalkReuse old, instead of reading it again for each (walkCache).
+func tableWalk() func(pid int) []int {
+	var mu sync.Mutex
+	var at time.Time
+	var children map[int][]int
+	return func(pid int) []int {
+		mu.Lock()
+		if children == nil || time.Since(at).Seconds() >= WalkReuse {
+			children, at = childrenMap(processTable()), time.Now()
+		}
+		table := children // never changed once read
+		mu.Unlock()
+		return append([]int{pid}, descendantsOf(pid, table)...)
+	}
+}
+
 func treeFootprint(pid int) int64 { return footprintPIDs(treePIDs(pid)) }
 
 // footprintPIDs is the memory footprint of pids (a walked tree).

@@ -703,8 +703,8 @@ func TestFleetBuildRemoteScript(t *testing.T) {
 		`PATH="$HOME/.local/bin:$PATH"`,
 		`agent-coord status --json`,
 		`agent-coord usage --local --agent 'claude' --live --since '7d' --by 'agent' --json`,
-		`agent-coord usage --local --agent 'claude' --since '30d' --by day --json`,
-		`agent-coord usage --local --agent 'claude' --since '7d' --by repo --json`,
+		`agent-coord usage --local --agent 'claude' --since '30d' --by 'day' --json`,
+		`agent-coord usage --local --agent 'claude' --since '7d' --by 'repo' --json`,
 		`agent-coord quota --cached --json`,
 	} {
 		if !strings.Contains(s, want) {
@@ -958,7 +958,8 @@ func TestFleetCacheSingleflightCallerCancellation(t *testing.T) {
 		t.Fatal("expected completed flight to populate cache")
 	}
 
-	// 2. Sole caller cancels -> underlying flightCtx is canceled and nothing is cached.
+	// 2. Sole caller cancels -> the flight goes on, a repeated request joins it
+	// and its answer is cached. A request for another view replaces it.
 	fc.Invalidate()
 	release = make(chan struct{})
 	ctxSole, cancelSole := context.WithCancel(context.Background())
@@ -967,14 +968,34 @@ func TestFleetCacheSingleflightCallerCancellation(t *testing.T) {
 	<-started
 	cancelSole()
 	<-doneSole
+	calls := sshCalls.Load()
+	close(release)
+	if snap := fc.Get(context.Background(), nil, opts); snap.Usage.Totals.Total != 500 {
+		t.Fatalf("repeated request got %+v", snap)
+	}
+	if _, ok := fc.Peek(nil, opts); !ok || sshCalls.Load() != calls {
+		t.Fatalf("abandoned flight: cached %v, %d more ssh calls; want it cached and joined", ok, sshCalls.Load()-calls)
+	}
+
+	fc.Invalidate()
+	release = make(chan struct{})
+	ctxOld, cancelOld := context.WithCancel(context.Background())
+	doneOld := make(chan FleetSnapshot, 1)
+	go func() { doneOld <- fc.Get(ctxOld, nil, opts) }()
+	<-started
+	cancelOld()
+	<-doneOld
+	other := opts
+	other.SinceSec = 30 * 86400
+	doneOther := make(chan FleetSnapshot, 1)
+	go func() { doneOther <- fc.Get(context.Background(), nil, other) }()
 	select {
 	case <-flightCanceled:
 	case <-time.After(2 * time.Second):
-		t.Fatal("expected sole caller cancellation to cancel underlying flight context")
+		t.Fatal("a flight without waiters kept running next to its replacement")
 	}
-	if _, ok := fc.Peek(nil, opts); ok {
-		t.Fatal("canceled sole flight must not populate cache")
-	}
+	close(release)
+	<-doneOther
 }
 
 func TestFleetCacheEvictsExpiredEntries(t *testing.T) {

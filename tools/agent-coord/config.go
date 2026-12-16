@@ -153,6 +153,8 @@ var (
 	LivenessReuse = 2.0
 	// Holders hear about a request that has waited this long (once per request).
 	NudgeAfter = 60.0
+	// ... but each holder at most this often, however many requests wait.
+	NudgeEvery = 30 * 60.0
 	// A new lease counts at its full size this long, until its use is measured.
 	Warmup       = 60.0
 	IOHintAfter  = 10 * 60.0
@@ -160,6 +162,7 @@ var (
 	// Estimate until this agent/label has completed a run.
 	DefaultExpect      = 30 * 60.0
 	BackfillPassWindow = 10 * 60.0
+	TinyPassWindows    = 3.0 // tiny jobs pass a waiting head freely for this many windows
 	// Preserve the original ordering behind a skipped stuck request.
 	BackfillCores = 1.0
 	BackfillMem   = GiB
@@ -228,7 +231,7 @@ var (
 	CPULearnKeep        = 20
 	CPULearnProjectRuns = 10 // a project's runs needed to stand in for a new label
 	CPULearnFloor       = 1.0
-	CPULearnMinRun      = 30.0 // runs shorter than this never reach a smoothed peak
+	CPULearnMinRun      = 30.0 // runs shorter than this never reach a smoothed peak: they count their mean use
 	PeakWindow          = 4.0  // peak cores are the largest use over windows at least this long
 	GPUSample           = 30.0 // GPU use of leases holding the gpu lock is sampled this often
 	BedsideProcSample   = 8.0  // per-PID GPU/VRAM query cadence via bedside p <pids> (6-10 s)
@@ -277,6 +280,11 @@ var (
 // ClientVersion is the protocol version clients send ("client"), with the
 // project they derived ("repo"); requests without it come from older clients.
 const ClientVersion = 2
+
+// ProtocolVersion is raised when the service and its clients must both be new
+// for something to work. The service gives its own in the replies to ping and
+// acquire, and a client that finds another says so once.
+const ProtocolVersion = 1
 
 // configFile is the optional elastic-lease configuration (TOML):
 // $AGENT_COORD_CONFIG (tests and trial instances), else

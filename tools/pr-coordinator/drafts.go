@@ -72,10 +72,49 @@ func draftsReadyPr(ctx context.Context, pr int) (*PullRequest, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !landingBotAdmitted(pr, row) {
-		return nil, errors.New("bot PR head needs readiness admission via finish-draft")
+	if admitted, err := draftsEnsureAdmitted(ctx, pr, row); err != nil {
+		return nil, err
+	} else if !admitted {
+		return nil, errors.New("PR head needs readiness admission via finish-draft")
 	}
 	return row, nil
+}
+
+// draftsEnsureAdmitted reports whether the ready PR's head is admitted. An
+// owner PR made ready outside finish-draft is admitted here when its exact
+// head has the review and certification finish-draft asks for; a bot PR is
+// admitted only by finish-draft.
+func draftsEnsureAdmitted(ctx context.Context, pr int, row *PullRequest) (bool, error) {
+	if landingAdmitted(pr, row) {
+		return true, nil
+	}
+	if !landingOwnerAuthored(row) || row.HeadRefOid == "" {
+		return false, nil
+	}
+	head := row.HeadRefOid
+	review, err := draftsReviewState(ctx, pr, head, row)
+	if err != nil || !review.Settled() {
+		return false, err
+	}
+	evidence, err := draftsEvidence(ctx, pr, head, review)
+	if err != nil || !draftsReadyComplete(evidence) {
+		return false, err
+	}
+	if err := draftsNoteStartTimeout(ctx, pr, head, review); err != nil {
+		return false, err
+	}
+	return true, landingRecordAdmission(pr, head, row.HeadRefName)
+}
+
+// draftsNoteStartTimeout comments on a PR admitted with an independent
+// review because the configured reviewer never started.
+func draftsNoteStartTimeout(ctx context.Context, pr int, head string, review ReviewState) error {
+	if review != ReviewStateStartTimeout {
+		return nil
+	}
+	return ghDo(ctx, "pr", "comment", strconv.Itoa(pr), "--body",
+		fmt.Sprintf("(AI): Copilot review couldn't start before the timeout on `%s`. "+
+			"Clean independent review was recorded for this head.", head))
 }
 
 // draftsHandoff submits a ready PR at head ("" means its current head).
@@ -256,6 +295,18 @@ func draftsComplete(result DraftsEvidence, planned *bool) bool {
 	return len(draftsBlocking(statuses)) == 0 && !result.Running
 }
 
+// draftsReadyComplete is draftsComplete for a PR that is already ready. Its
+// required statuses must pass, but a routed plan (made for one base) or a
+// project without certification asks for no more than no bad status: the
+// landing gate still checks the head.
+func draftsReadyComplete(result DraftsEvidence) bool {
+	if !certPolicyRouted() && len(draftsRequired()) > 0 {
+		return draftsComplete(result, nil)
+	}
+	planned := true
+	return draftsComplete(result, &planned)
+}
+
 // draftsRequestCertificationImpl starts cert-pr in the background and
 // returns its process ID.
 func draftsRequestCertificationImpl(ctx context.Context, pr int, head string, targets []string) (int, error) {
@@ -295,13 +346,13 @@ func draftsLock(pr int) (func(), error) {
 
 // draftsAwaitReview requests the head's review once and fails when it has
 // not started (or finished) in time.
-func draftsAwaitReview(ctx context.Context, pr int, head string) error {
+func draftsAwaitReview(ctx context.Context, pr int, head string, draft bool) error {
 	release, err := draftsLock(pr)
 	if err != nil {
 		return err
 	}
 	defer release()
-	row, err := draftsLandingPr(ctx, pr, true)
+	row, err := draftsLandingPr(ctx, pr, draft)
 	if err != nil || row.HeadRefOid != head {
 		return err
 	}
@@ -341,14 +392,14 @@ func draftsAwaitReview(ctx context.Context, pr int, head string) error {
 	return nil
 }
 
-func draftsRecordIndependentReview(ctx context.Context, pr int, head string) error {
+func draftsRecordIndependentReview(ctx context.Context, pr int, head string, draft bool) error {
 	err := func() error {
 		release, err := draftsLock(pr)
 		if err != nil {
 			return err
 		}
 		defer release()
-		row, err := draftsLandingPr(ctx, pr, true)
+		row, err := draftsLandingPr(ctx, pr, draft)
 		if err != nil {
 			return err
 		}
@@ -369,7 +420,7 @@ func draftsRecordIndependentReview(ctx context.Context, pr int, head string) err
 // draftsRequestMissing requests certification of missing targets once per
 // head (or, with a ready router's base, a planned certification at most
 // twice) and reports whether it did.
-func draftsRequestMissing(ctx context.Context, pr int, head string, result DraftsEvidence, base *string) (bool, error) {
+func draftsRequestMissing(ctx context.Context, pr int, head string, result DraftsEvidence, base *string, draft bool) (bool, error) {
 	accepted, statuses, running := result.Accepted, result.Statuses, result.Running
 	mapping := P.Cfg.Drafts.StatusTargets
 	missing := map[string]bool{}
@@ -407,7 +458,7 @@ func draftsRequestMissing(ctx context.Context, pr int, head string, result Draft
 	}
 	defer release()
 	path, marker := draftsMarker(pr, head)
-	row, err := draftsLandingPr(ctx, pr, true)
+	row, err := draftsLandingPr(ctx, pr, draft)
 	if err != nil || row.HeadRefOid != head {
 		return false, err
 	}
@@ -476,9 +527,9 @@ func draftsRequestMissing(ctx context.Context, pr int, head string, result Draft
 	return true, state.WriteJSON(path, marker)
 }
 
-// draftsWatch waits for settled exact-head review and certification and
-// returns the head.
-func draftsWatch(ctx context.Context, pr int) (string, error) {
+// draftsWatch waits for settled exact-head review and certification of a
+// draft, or of a PR that is already ready, and returns the head.
+func draftsWatch(ctx context.Context, pr int, draft bool) (string, error) {
 	interval := seconds(P.Cfg.Drafts.PollSeconds)
 	grace := seconds(P.Cfg.Drafts.IdleSeconds)
 	var idleSince time.Time
@@ -491,7 +542,7 @@ func draftsWatch(ctx context.Context, pr int) (string, error) {
 		if !app.Clock.Now().Before(deadline) {
 			return "", errors.New("timed out waiting for settled review and certification")
 		}
-		row, err := draftsLandingPr(ctx, pr, true)
+		row, err := draftsLandingPr(ctx, pr, draft)
 		if err != nil {
 			return "", err
 		}
@@ -501,7 +552,7 @@ func draftsWatch(ctx context.Context, pr int) (string, error) {
 			return "", err
 		}
 		if !review.Settled() {
-			if err := draftsAwaitReview(ctx, pr, head); err != nil {
+			if err := draftsAwaitReview(ctx, pr, head, draft); err != nil {
 				return "", err
 			}
 			idleSince = time.Time{}
@@ -509,7 +560,7 @@ func draftsWatch(ctx context.Context, pr int) (string, error) {
 		}
 		var base *string
 		outcome := ""
-		if certPolicyRouted() {
+		if draft && certPolicyRouted() {
 			b, err := draftsBaseHead(ctx, pr, head)
 			if err != nil {
 				return "", err
@@ -533,8 +584,12 @@ func draftsWatch(ctx context.Context, pr int) (string, error) {
 			idleSince = time.Time{}
 		}
 		previousHead = head
-		if draftsComplete(result, planned) {
-			again, err := draftsLandingPr(ctx, pr, true)
+		complete := draftsReadyComplete(result)
+		if draft {
+			complete = draftsComplete(result, planned)
+		}
+		if complete {
+			again, err := draftsLandingPr(ctx, pr, draft)
 			if err != nil {
 				return "", err
 			}
@@ -546,7 +601,7 @@ func draftsWatch(ctx context.Context, pr int) (string, error) {
 		if !result.Running && len(draftsBlocking(result.Statuses)) > 0 {
 			return "", fmt.Errorf("certification failed on %s: %s", runePrefix(head, 9), result.Statuses)
 		}
-		requested, err := draftsRequestMissing(ctx, pr, head, result, base)
+		requested, err := draftsRequestMissing(ctx, pr, head, result, base, draft)
 		if err != nil {
 			return "", err
 		}
@@ -719,12 +774,8 @@ func draftsAdmitLocked(ctx context.Context, pr int, head, branch string, active 
 	if !draftsComplete(evidence, planned) {
 		return "", errors.New("exact-head review or certification changed")
 	}
-	if review == ReviewStateStartTimeout {
-		if err := ghDo(ctx, "pr", "comment", strconv.Itoa(pr), "--body",
-			fmt.Sprintf("(AI): Copilot review couldn't start before the timeout on `%s`. "+
-				"Clean independent review was recorded for this head.", head)); err != nil {
-			return "", err
-		}
+	if err := draftsNoteStartTimeout(ctx, pr, head, review); err != nil {
+		return "", err
 	}
 	if row, err = draftsStillSettled(ctx, pr, head, base); err != nil {
 		return "", err
@@ -732,19 +783,13 @@ func draftsAdmitLocked(ctx context.Context, pr int, head, branch string, active 
 	if landingPaused() || !active() {
 		return "PR readiness admission is paused or withdrawn", nil
 	}
-	admission := ""
-	if landingAllowedBot(row) {
-		admission = landingBotAdmission(pr)
-		if row.HeadRefName != branch {
-			return "", errors.New("bot PR branch changed before readiness")
-		}
-		// Never reuse an earlier admission when re-admitting the same head.
-		if err := os.MkdirAll(filepath.Dir(admission), 0o700); err != nil {
-			return "", err
-		}
-		if err := os.Remove(admission); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return "", err
-		}
+	if row.HeadRefName != branch {
+		return "", errors.New("PR branch changed before readiness")
+	}
+	// Recorded first, so an interruption after readiness keeps the evidence;
+	// it admits only this head and branch, whatever is pushed meanwhile.
+	if err := landingRecordAdmission(pr, head, branch); err != nil {
+		return "", err
 	}
 	since := trainUTCStamp()
 	if err := ghDo(ctx, "pr", "ready", strconv.Itoa(pr)); err != nil {
@@ -753,18 +798,6 @@ func draftsAdmitLocked(ctx context.Context, pr int, head, branch string, active 
 	if workflow := P.Cfg.Drafts.ReadyWorkflow; workflow != "" {
 		if err := state.WriteJSON(readyAdmissionPath(), readyAdmission{PR: pr, Head: head, Branch: branch,
 			Workflow: workflow, Since: since, Suffix: P.Cfg.Drafts.ReadyRunSuffix}); err != nil {
-			return "", err
-		}
-	}
-	if admission != "" {
-		ready, err := draftsLandingPr(ctx, pr, false)
-		if err != nil {
-			return "", err
-		}
-		if !landingAllowedBot(ready) || ready.HeadRefOid != head || ready.HeadRefName != branch {
-			return "", errors.New("bot PR head or eligibility changed at readiness")
-		}
-		if err := state.WriteJSON(admission, botAdmission{Head: head, Branch: branch}); err != nil {
 			return "", err
 		}
 	}
@@ -801,7 +834,7 @@ func draftsStillSettled(ctx context.Context, pr int, head string, base *string) 
 	return row, nil
 }
 
-// draftsFinish adopts a draft (or a ready bot PR) after review and
+// draftsFinish adopts a draft (or a ready PR) after review and
 // certification; independentReview "" records none.
 func draftsFinish(ctx context.Context, pr int, independentReview string) error {
 	release, err := lockFile(filepath.Join(P.Data, "locks", fmt.Sprintf("finish-draft-%d.lock", pr)), false)
@@ -813,7 +846,7 @@ func draftsFinish(ctx context.Context, pr int, independentReview string) error {
 	if err != nil {
 		return err
 	}
-	if !row.IsDraft && landingAllowedBot(row) && !landingBotAdmitted(pr, row) {
+	if !row.IsDraft && landingAllowedBot(row) && !landingAdmitted(pr, row) {
 		if !landingEligible(row, DefaultEligible()) {
 			return errors.New("bot PR is not eligible for readiness admission")
 		}
@@ -838,19 +871,21 @@ func draftsFinish(ctx context.Context, pr int, independentReview string) error {
 		row = &converted
 	}
 	if independentReview != "" {
-		if err := draftsRecordIndependentReview(ctx, pr, independentReview); err != nil {
+		if err := draftsRecordIndependentReview(ctx, pr, independentReview, row.IsDraft); err != nil {
 			return err
 		}
 	}
 	if !row.IsDraft {
-		var marker readyAdmission
-		head := ""
-		if state.ReadJSON(readyAdmissionPath(), &marker) == nil && marker.PR == pr {
-			head = marker.Head
+		if landingOwnerAuthored(row) && !landingAdmitted(pr, row) {
+			head, err := draftsWatch(ctx, pr, false)
+			if err != nil {
+				return err
+			}
+			return draftsHandoff(ctx, pr, head)
 		}
-		return draftsHandoff(ctx, pr, head)
+		return draftsHandoff(ctx, pr, row.HeadRefOid)
 	}
-	head, err := draftsWatch(ctx, pr)
+	head, err := draftsWatch(ctx, pr, true)
 	if err != nil {
 		return err
 	}
@@ -895,10 +930,10 @@ func draftsMain(command string, args []string) int {
 			err = draftsFinish(ctx, pr, independentReview)
 		case "watch-draft":
 			if independentReview != "" {
-				err = draftsRecordIndependentReview(ctx, pr, independentReview)
+				err = draftsRecordIndependentReview(ctx, pr, independentReview, true)
 			}
 			if err == nil {
-				_, err = draftsWatch(ctx, pr)
+				_, err = draftsWatch(ctx, pr, true)
 			}
 		default:
 			err = draftsHandoff(ctx, pr, "")

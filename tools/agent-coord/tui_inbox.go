@@ -595,50 +595,14 @@ func (m *tuiModel) applyInboxMsg(msg tuiInboxMsg) bool {
 	m.localLoadedAlerts = true
 	m.localAlertsErr = strings.TrimSpace(msg.alertsErr)
 
-	incLocal := !m.fleetEnabled || m.fleetIncludesLocal()
-	if m.fleetEnabled && m.snap.fleet != nil {
-		// In Fleet mode, merge fresh local messages/alerts with remote fleet items
-		// so sending a message or receiving a local alert shows immediately without
-		// waiting for the next remote SSH poll!
-		if incLocal {
-			shortLocal := shortFleetHost(m.snap.host)
-			if shortLocal == "" {
-				shortLocal = shortFleetHost(LocalHostLabel())
-			}
-			var remoteMsgs []TuiInboxMessage
-			for _, im := range m.snap.fleet.InboxMessages {
-				if !fleetHostsMatch(im.Host, shortLocal) {
-					remoteMsgs = append(remoteMsgs, im)
-				}
-			}
-			m.snap.inboxMessages = MergeFleetInboxMessages([][]TuiInboxMessage{m.localInbox, remoteMsgs}, 200)
-			var remoteAlerts []TuiAlertItem
-			for _, al := range m.snap.fleet.Alerts {
-				if !fleetHostsMatch(al.Host, shortLocal) {
-					remoteAlerts = append(remoteAlerts, al)
-				}
-			}
-			m.snap.alerts = MergeFleetAlerts([][]TuiAlertItem{m.localAlerts, remoteAlerts}, 200)
-			m.snap.loadedInbox = true
-			m.snap.loadedAlerts = true
-			m.snap.inboxFleet = true
-			m.snap.alertsFleet = true
-			if len(m.snap.inboxMessages) == 0 && m.localInboxErr != "" && m.snap.fleetErr == "" {
-				m.snap.inboxErr = m.localInboxErr
-			} else if len(m.snap.inboxMessages) > 0 && m.snap.fleetErr == "" {
-				m.snap.inboxErr = ""
-			}
+	m.projectInbox()
+	fleetErr := ""
+	if fs := m.activeFleet(); fs != nil {
+		if allOffline, errTxt := summarizeFleetErrors(fs); allOffline {
+			fleetErr = errTxt
 		}
-	} else if incLocal {
-		m.snap.inboxMessages = append([]TuiInboxMessage(nil), m.localInbox...)
-		m.snap.loadedInbox = true
-		m.snap.inboxFleet = false
-		m.snap.inboxErr = m.localInboxErr
-		m.snap.alerts = append([]TuiAlertItem(nil), m.localAlerts...)
-		m.snap.loadedAlerts = true
-		m.snap.alertsFleet = false
-		m.snap.alertsErr = m.localAlertsErr
 	}
+	m.projectInboxErrors(fleetErr)
 	if msg.now > 0 {
 		m.snap.now = msg.now
 	}
@@ -1120,7 +1084,7 @@ func redactAlertItem(al TuiAlertItem, r *tuiPrivacyRedactor, level int) TuiAlert
 			}
 		}
 	}
-	al.Detail = r.scrubText(al.Detail)
+	al.Detail = r.scrubText(r.knownNames(al.Detail)) // a long wait's detail is its reason
 	if origAgent != "" && al.Agent != "" {
 		al.Detail = strings.ReplaceAll(al.Detail, origAgent, al.Agent)
 	}

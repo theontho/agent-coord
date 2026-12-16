@@ -189,17 +189,12 @@ func QueryRollup(rollups []UsageRollup, sinceSec float64, by, agentFilter string
 		filterAgent = ""
 	}
 
-	use24h := sinceSec <= 86400
-	nowLocal := time.Unix(now, 0).Local()
-	today := time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day(), 0, 0, 0, 0, nowLocal.Location())
-	todayStr := today.Format("2006-01-02")
+	days := usageWindowDays(sinceSec)
+	use24h := days == 0
+	todayStr := localDayStart(now, 0).Format("2006-01-02")
 	var startDate string
 	if !use24h {
-		days := int(math.Ceil(sinceSec / 86400.0))
-		if days < 1 {
-			days = 1
-		}
-		startDate = today.AddDate(0, 0, -(days - 1)).Format("2006-01-02")
+		startDate = localDayStart(now, 1-days).Format("2006-01-02")
 	}
 
 	type acc struct {

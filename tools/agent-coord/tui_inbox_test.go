@@ -353,7 +353,6 @@ func TestTuiInboxFleetModeAndRemoteScriptParsing(t *testing.T) {
 		`agent-coord inbox --peek --everyone --all --json`,
 		`agent-coord alerts --since '7d' --json`,
 		`_ac_ndj()`,
-		`"inbox":%s,"alerts":%s`,
 	} {
 		if !strings.Contains(script, want) {
 			t.Fatalf("buildFleetRemoteScript missing %q:\n%s", want, script)

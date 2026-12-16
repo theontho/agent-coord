@@ -605,10 +605,8 @@ func extractVSCodeRequestUsage(req *vscodeRequestDoc, prices *PriceTable) (model
 		us.Cost = explicitCost
 	case hasCredits && prices != nil:
 		us.Cost = optCost(credits*prices.CopilotUSDPerCredit, true)
-	case prices != nil:
-		if c, ok := prices.Estimate(model, us, PriceExtra{}); ok {
-			us.Cost = &c
-		}
+	default:
+		prices.setEstimate(&us, model, PriceExtra{})
 	}
 
 	if us.Total() == 0 && (us.Cost == nil || *us.Cost == 0) {

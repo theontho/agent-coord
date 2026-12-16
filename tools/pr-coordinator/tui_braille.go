@@ -65,10 +65,6 @@ func (g tuiGrad) At(frac float64) tuiRGB {
 var (
 	// Bedside-inspired 3-stop truecolor gradients.
 	tuiGradCPU      = tuiGrad{Start: tuiRGB{0x5f, 0xd3, 0xa0}, Mid: tuiRGB{0xf0, 0xd2, 0x64}, End: tuiRGB{0xff, 0x5c, 0x5c}} // mint green -> warm gold -> coral red
-	tuiGradMem      = tuiGrad{Start: tuiRGB{0x7b, 0x2d, 0x42}, Mid: tuiRGB{0xd9, 0x5a, 0x82}, End: tuiRGB{0xff, 0x66, 0xa8}} // deep rose -> hot pink
-	tuiGradPower    = tuiGrad{Start: tuiRGB{0x56, 0xa8, 0xf5}, Mid: tuiRGB{0x8a, 0x7c, 0xf0}, End: tuiRGB{0xc4, 0xb5, 0xfd}} // sky blue -> indigo -> lavender
-	tuiGradGPU      = tuiGrad{Start: tuiRGB{0x38, 0xbd, 0xf8}, Mid: tuiRGB{0x81, 0x8c, 0xf8}, End: tuiRGB{0xe8, 0x79, 0xf9}} // cyan -> periwinkle -> fuchsia
-	tuiGradTrend    = tuiGrad{Start: tuiRGB{0x5f, 0xd3, 0xa0}, Mid: tuiRGB{0x5c, 0xc8, 0xf0}, End: tuiRGB{0x8a, 0x7c, 0xf0}} // emerald -> cyan -> lavender
 	tuiGradQuotaRem = tuiGrad{Start: tuiRGB{0xff, 0x5c, 0x5c}, Mid: tuiRGB{0xf0, 0xd2, 0x64}, End: tuiRGB{0x5f, 0xd3, 0xa0}} // red -> gold -> mint green
 
 	// Muted bedside chrome colors.

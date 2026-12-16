@@ -74,13 +74,6 @@ func (l *tuiLayout) hitListRow(tab tuiTab, row int) (int, bool) {
 	return l.listStartIdx + (row-l.listStartRow)/stride, true
 }
 
-func (l *tuiLayout) inBody(row int) bool {
-	if l.bodyTopRow <= 0 || l.bodyBotRow < l.bodyTopRow {
-		return true
-	}
-	return row >= l.bodyTopRow && row <= l.bodyBotRow
-}
-
 func (l *tuiLayout) hitOverviewAsk(col, row int) (tuiAskTarget, bool) {
 	for _, z := range l.overviewAsks {
 		if z.row == row && col >= z.col.start && col <= z.col.end {

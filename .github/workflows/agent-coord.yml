@@ -6,9 +6,9 @@ name: agent-coord
 on:
   push:
     branches: [main]
-    paths: ["tools/agent-coord/**", ".github/workflows/agent-coord.yml"]
+    paths: ["tools/agent-coord/**", "scripts/**", ".github/workflows/agent-coord.yml"]
   pull_request:
-    paths: ["tools/agent-coord/**", ".github/workflows/agent-coord.yml"]
+    paths: ["tools/agent-coord/**", "scripts/**", ".github/workflows/agent-coord.yml"]
 
 permissions:
   contents: read
@@ -23,7 +23,58 @@ defaults:
     working-directory: tools/agent-coord
 
 jobs:
+  # Seconds, and first: a format or lint error should not cost a full matrix.
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable # the newest: its library fixes ship in our binaries
+          check-latest: true
+          cache-dependency-path: tools/agent-coord/go.sum
+      - name: gofmt
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then echo "gofmt needed:"; echo "$unformatted"; exit 1; fi
+      - name: staticcheck
+        run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
+      - name: Workflows and scripts
+        working-directory: .
+        run: |
+          shellcheck -S warning scripts/* tools/*/*.sh
+          go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+
+  # Not waited for: a newly published advisory should not stop other work.
+  vulnerabilities:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          check-latest: true
+          cache-dependency-path: tools/agent-coord/go.sum
+      - run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+
+  release-build:
+    needs: lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable # the newest: its library fixes ship in our binaries
+          check-latest: true
+          cache-dependency-path: tools/agent-coord/go.sum
+      - working-directory: .
+        run: scripts/build-release agent-coord "$RUNNER_TEMP/dist"
+
   go:
+    needs: lint
     strategy:
       fail-fast: false
       matrix:
@@ -37,12 +88,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version-file: tools/agent-coord/go.mod
+          go-version: stable # the newest: its library fixes ship in our binaries
+          check-latest: true
           cache-dependency-path: tools/agent-coord/go.sum
-      - name: gofmt
-        run: |
-          unformatted=$(gofmt -l .)
-          if [ -n "$unformatted" ]; then echo "gofmt needed:"; echo "$unformatted"; exit 1; fi
       - name: go vet
         run: go vet ./...
       - name: go test
@@ -55,13 +103,15 @@ jobs:
           fi
 
   e2e-elastic:
+    needs: lint
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version-file: tools/agent-coord/go.mod
+          go-version: stable # the newest: its library fixes ship in our binaries
+          check-latest: true
           cache-dependency-path: tools/agent-coord/go.sum
       - name: Start a systemd user session
         run: |

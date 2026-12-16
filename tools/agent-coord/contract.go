@@ -90,6 +90,7 @@ type SpawnOptions struct {
 	Slice          string   // its slice (Linux; "" for the manager's default)
 	Idle           bool     // CPUWeight=idle (Linux); CPU weight 1 (Windows)
 	AllowedCPUs    string   // AllowedCPUs= cpuset pin when cpuset is delegated (Linux)
+	Share          int      // CPUWeight in place of the quota (Linux, share_cpu); 0: the quota
 	Lease          string   // the lease ID (Windows: to find timing runs among the others)
 	Stdout, Stderr *os.File // nil: inherit
 	NoScope        bool     // already inside a managed systemd service: low priority only

@@ -914,7 +914,7 @@ func hostScanArgv(host *config.Host, after time.Time) (argv []string, script str
 	limit := []string{strconv.FormatInt(after.Unix(), 10), strconv.Itoa(P.Cfg.Tests.MaxLocalReportsPerHost), strconv.Itoa(maxJUnitXML)}
 	var ssh []string
 	if host.SSH != "" {
-		ssh = []string{"ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", host.SSH}
+		ssh = sshArgv(host.SSH)
 	}
 	opts := *host.JUnit
 	if !host.Windows {

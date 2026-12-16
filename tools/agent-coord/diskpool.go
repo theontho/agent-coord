@@ -52,7 +52,7 @@ var (
 	diskPoolEuid         = os.Geteuid
 	diskPoolEtcProjects  = "/etc/projects"
 	diskPoolEtcProjID    = "/etc/projid"
-	diskPoolChown        = os.Chown
+	diskPoolChown        = func(f *os.File, uid, gid int) error { return f.Chown(uid, gid) }
 	diskPoolLookupUser   = user.Lookup
 	diskPoolStatePointer = func() string { return filepath.Join(filepath.Dir(StateFile), "disk-pool.json") }
 	diskSlotQuotaHitFn   = diskSlotQuotaHit
@@ -65,7 +65,7 @@ type DiskSlot struct {
 	Size    int64   `json:"size"`
 	ProjID  int     `json:"projid,omitempty"`  // XFS project ID
 	Dataset string  `json:"dataset,omitempty"` // ZFS dataset name
-	State   string  `json:"state"`             // "free", "held", or "kept"
+	State   string  `json:"state"`             // "free", "held", "kept", or "cleaning" (being emptied)
 	Lease   string  `json:"lease,omitempty"`   // holding lease ID when State == "held"
 	Agent   string  `json:"agent,omitempty"`   // holding or keeping agent
 	Since   float64 `json:"since,omitempty"`   // when granted
@@ -87,12 +87,6 @@ type DiskPoolState struct {
 // the pool manifest automatically after setup.
 type diskPoolPointer struct {
 	Path string `json:"path"`
-}
-
-// diskPoolSpec describes one setup request parsed from --slots.
-type diskPoolSpec struct {
-	count int
-	size  int64
 }
 
 // parseDiskSlotSpec parses "4x50G,4x200G" into an expanded list of slot sizes.
@@ -412,16 +406,9 @@ func diskPoolSetup(a *Args) (int, error) {
 	}
 	var steps []setupStep
 	steps = append(steps, setupStep{
-		desc: fmt.Sprintf("mkdir -p %s && chown %s %s && chmod 0755 %s", poolPath, ownerName, poolPath, poolPath),
-		run: func() error {
-			if err := os.MkdirAll(poolPath, 0o755); err != nil {
-				return err
-			}
-			if err := diskPoolChown(poolPath, uid, gid); err != nil {
-				return err
-			}
-			return os.Chmod(poolPath, 0o755)
-		},
+		// The pool directory stays root's: only the slots are the owner's.
+		desc: fmt.Sprintf("mkdir -p -m 0755 %s", poolPath),
+		run:  func() error { return os.MkdirAll(poolPath, 0o755) },
 	})
 
 	if fsChoice == "btrfs" {
@@ -458,7 +445,7 @@ func diskPoolSetup(a *Args) (int, error) {
 			steps = append(steps,
 				setupStep{
 					desc: fmt.Sprintf("mkdir -p %s", slotPath),
-					run:  func() error { return os.MkdirAll(slotPath, 0o700) },
+					run:  func() error { return makeSlotDir(poolPath, name) },
 				},
 				setupStep{
 					desc: fmt.Sprintf("ensure %s has %d:%s and %s has %s:%d",
@@ -490,7 +477,7 @@ func diskPoolSetup(a *Args) (int, error) {
 				setupStep{
 					desc: fmt.Sprintf("btrfs subvolume create %s (if absent)", slotPath),
 					run: func() error {
-						if info, err := os.Stat(slotPath); err == nil && info.IsDir() {
+						if info, err := os.Lstat(slotPath); err == nil && info.IsDir() {
 							return nil
 						}
 						_, err := diskPoolRun("btrfs", "subvolume", "create", slotPath)
@@ -531,12 +518,7 @@ func diskPoolSetup(a *Args) (int, error) {
 
 		steps = append(steps, setupStep{
 			desc: fmt.Sprintf("chown %s %s && chmod 0700 %s", ownerName, slotPath, slotPath),
-			run: func() error {
-				if err := diskPoolChown(slotPath, uid, gid); err != nil {
-					return err
-				}
-				return os.Chmod(slotPath, 0o700)
-			},
+			run:  func() error { return giveSlot(poolPath, name, uid, gid) },
 		})
 		pool.Slots = append(pool.Slots, slot)
 	}
@@ -551,21 +533,16 @@ func diskPoolSetup(a *Args) (int, error) {
 				return err
 			}
 			data = append(data, '\n')
-			if err := os.WriteFile(manifestPath, data, 0o644); err != nil {
+			root, err := os.OpenRoot(poolPath)
+			if err != nil {
 				return err
 			}
-			_ = diskPoolChown(manifestPath, uid, gid)
-
-			if err := os.MkdirAll(filepath.Dir(pointerPath), 0o700); err != nil {
+			defer root.Close()
+			if err := replaceInRoot(root, "pool.json", data, nil); err != nil {
 				return err
 			}
-			_ = diskPoolChown(filepath.Dir(pointerPath), uid, gid)
 			ptrData, _ := json.MarshalIndent(diskPoolPointer{Path: poolPath}, "", "  ")
-			if err := os.WriteFile(pointerPath, append(ptrData, '\n'), 0o644); err != nil {
-				return err
-			}
-			_ = diskPoolChown(pointerPath, uid, gid)
-			return nil
+			return writeOwned(ownerHome, pointerPath, append(ptrData, '\n'), uid, gid)
 		},
 	})
 
@@ -706,7 +683,7 @@ func (c *Coordinator) reloadDiskPool() {
 		}
 	}
 	for _, s := range loaded.Slots {
-		if old, ok := prev[s.Name]; ok && old.Path == s.Path && (old.State == "held" || old.State == "kept") {
+		if old, ok := prev[s.Name]; ok && old.Path == s.Path && old.State != "free" {
 			s.State, s.Lease, s.Agent, s.Since, s.KeptAt = old.State, old.Lease, old.Agent, old.Since, old.KeptAt
 		} else {
 			s.State, s.Lease, s.Agent, s.Since, s.KeptAt = "free", "", "", 0, 0
@@ -744,25 +721,96 @@ func (c *Coordinator) sweepDiskSlots() bool {
 	changed := false
 	for _, s := range c.State.DiskPool.Slots {
 		if s.State == "held" && (s.Lease == "" || !live[s.Lease]) {
-			s.State, s.Lease, s.Agent, s.Since, s.KeptAt = "free", "", "", 0, 0
-			c.cleanDiskSlot(s)
+			s.State, s.Lease, s.Agent, s.Since, s.KeptAt = "cleaning", "", "", 0, 0
+			c.slotsToClean.Store(true)
 			changed = true
 		}
 	}
 	return changed
 }
 
-func (c *Coordinator) cleanDiskSlot(s *DiskSlot) {
-	if c.State.DiskPool == nil || s == nil {
+// cleanDiskSlots empties the slots being cleaned and frees them. A slot can
+// hold a huge tree, so it is emptied without the lock, and in the service on
+// a goroutine of its own, one at a time.
+func (c *Coordinator) cleanDiskSlots() {
+	c.slotsToClean.Store(false)
+	if !c.cleaningSlots.CompareAndSwap(false, true) {
 		return
 	}
-	if !safeSlotPath(c.State.DiskPool.Path, s.Name, s.Path) {
+	work := func() {
+		defer c.cleaningSlots.Store(false)
+		for {
+			c.mu.Lock()
+			name, path := "", ""
+			if pool := c.State.DiskPool; pool != nil {
+				for _, s := range pool.Slots {
+					if s.State == "cleaning" {
+						name, path = s.Name, s.Path
+						break
+					}
+				}
+				if path != "" && !safeSlotPath(pool.Path, name, path) {
+					path = ""
+				}
+			}
+			c.mu.Unlock()
+			if name == "" {
+				return
+			}
+			if path != "" && c.emptySlot != nil {
+				if err := c.emptySlot(path); err != nil {
+					c.stderr("agent-coord: disk-pool clean %s: %v", path, err)
+				}
+			}
+			c.mu.Lock()
+			if pool := c.State.DiskPool; pool != nil {
+				for _, s := range pool.Slots {
+					if s.Name == name && s.State == "cleaning" {
+						s.State = "free"
+					}
+				}
+			}
+			c.admit()
+			c.save()
+			c.mu.Unlock()
+		}
+	}
+	if c.resizeAsync {
+		go work()
+	} else {
+		work()
+	}
+}
+
+// slotTrash starts the names of directories in a slot that hold what was
+// there before its lease, until it is deleted.
+const slotTrash = ".agent-coord-trash-"
+
+// setSlotAside moves whatever a free slot holds (nothing, unless someone
+// wrote there by hand) out of the new lease's way, and deletes it outside
+// the lock.
+func (c *Coordinator) setSlotAside(s *DiskSlot, leaseID string) {
+	if c.State.DiskPool == nil || !safeSlotPath(c.State.DiskPool.Path, s.Name, s.Path) {
 		return
 	}
-	if c.emptySlot != nil {
-		if err := c.emptySlot(s.Path); err != nil {
+	entries, err := os.ReadDir(s.Path)
+	if err != nil || len(entries) == 0 {
+		return
+	}
+	trash := filepath.Join(s.Path, slotTrash+leaseID)
+	if err := os.Mkdir(trash, 0o700); err != nil {
+		c.stderr("agent-coord: disk-pool clean %s: %v", s.Path, err)
+		return
+	}
+	for _, e := range entries {
+		if err := os.Rename(filepath.Join(s.Path, e.Name()), filepath.Join(trash, e.Name())); err != nil {
 			c.stderr("agent-coord: disk-pool clean %s: %v", s.Path, err)
 		}
+	}
+	if c.resizeAsync {
+		go removeTree(trash)
+	} else {
+		removeTree(trash)
 	}
 }
 
@@ -813,13 +861,16 @@ func (c *Coordinator) pickDiskSlot(req *Lease) (*DiskSlot, string) {
 				if s.State == "free" || s.State == "kept" {
 					return s, ""
 				}
+				if s.State == "cleaning" {
+					return nil, fmt.Sprintf("disk slot %s is being emptied", s.Name)
+				}
 				return nil, fmt.Sprintf("disk slot %s is held by %s (%s)", s.Name, s.Lease, s.Agent)
 			}
 		}
 		return nil, fmt.Sprintf("unknown disk slot %s", req.DiskSlotReq)
 	}
 	var best *DiskSlot
-	qualifying, held, kept := 0, 0, 0
+	qualifying, held, kept, cleaning := 0, 0, 0, 0
 	for _, s := range pool.Slots {
 		if s.Size < req.DiskSlotSize {
 			continue
@@ -834,6 +885,8 @@ func (c *Coordinator) pickDiskSlot(req *Lease) (*DiskSlot, string) {
 			held++
 		case "kept":
 			kept++
+		case "cleaning":
+			cleaning++
 		}
 	}
 	if best != nil {
@@ -842,8 +895,12 @@ func (c *Coordinator) pickDiskSlot(req *Lease) (*DiskSlot, string) {
 	if qualifying == 0 {
 		return nil, fmt.Sprintf("no disk slot >= %s in pool", human(float64(req.DiskSlotSize)))
 	}
-	return nil, fmt.Sprintf("no free disk slot >= %s (%d held, %d kept of %d)",
-		human(float64(req.DiskSlotSize)), held, kept, qualifying)
+	emptying := ""
+	if cleaning > 0 {
+		emptying = fmt.Sprintf("%d being emptied, ", cleaning)
+	}
+	return nil, fmt.Sprintf("no free disk slot >= %s (%s%d held, %d kept of %d)",
+		human(float64(req.DiskSlotSize)), emptying, held, kept, qualifying)
 }
 
 // claimDiskSlot assigns a slot to req at grant time, emptying it unless it was
@@ -855,7 +912,7 @@ func (c *Coordinator) claimDiskSlot(req *Lease) {
 	}
 	wasKept := slot.State == "kept" && req.DiskSlotReq == slot.Name
 	if !wasKept {
-		c.cleanDiskSlot(slot)
+		c.setSlotAside(slot, req.ID)
 	}
 	slot.State = "held"
 	slot.Lease = req.ID
@@ -867,7 +924,7 @@ func (c *Coordinator) claimDiskSlot(req *Lease) {
 }
 
 // releaseDiskSlot transitions x's slot to "kept" (when x.DiskSlotKeep &&
-// granted) or empties it and returns it to "free".
+// granted) or has it emptied (cleanDiskSlots) and then freed.
 func (c *Coordinator) releaseDiskSlot(x *Lease, wasGranted bool) {
 	if x.DiskSlot == "" || c.State.DiskPool == nil {
 		return
@@ -880,8 +937,8 @@ func (c *Coordinator) releaseDiskSlot(x *Lease, wasGranted bool) {
 				s.Agent = x.Agent
 				s.KeptAt = c.now()
 			} else {
-				s.State, s.Lease, s.Agent, s.Since, s.KeptAt = "free", "", "", 0, 0
-				c.cleanDiskSlot(s)
+				s.State, s.Lease, s.Agent, s.Since, s.KeptAt = "cleaning", "", "", 0, 0
+				c.slotsToClean.Store(true)
 			}
 			return
 		}
@@ -948,8 +1005,8 @@ func (c *Coordinator) opDiskPool(req map[string]any, agent string) reply {
 				}
 				continue
 			}
-			s.State, s.Lease, s.Agent, s.Since, s.KeptAt = "free", "", "", 0, 0
-			c.cleanDiskSlot(s)
+			s.State, s.Lease, s.Agent, s.Since, s.KeptAt = "cleaning", "", "", 0, 0
+			c.slotsToClean.Store(true)
 			released = append(released, s.Name)
 		}
 		if !all && !matched {

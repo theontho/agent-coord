@@ -56,14 +56,6 @@ func bedsideSocketCandidates(override string) []string {
 	return out
 }
 
-func defaultBedsideSocketPath() string {
-	cands := bedsideSocketCandidates("")
-	if len(cands) > 0 {
-		return cands[0]
-	}
-	return bedsidePipePrefix + "bedside"
-}
-
 type winPipeConn struct {
 	f *os.File
 }

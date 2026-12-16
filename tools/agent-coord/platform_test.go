@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -42,6 +43,7 @@ func TestMain(m *testing.M) {
 		time.Sleep(60 * time.Second)
 		os.Exit(0)
 	case "spin-forever":
+		//lint:ignore SA5002 it is to use a whole core
 		for {
 		}
 	case "spin": // 0.15 s of CPU, then wait for stdin
@@ -65,7 +67,47 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 	RuntimeDir = runtime
+	// Likewise every other path worked out from the home directory when the
+	// process started: a test must never read this machine's config.toml
+	// (its fleet hosts would be reached over SSH), talk to the live
+	// service's socket, or touch its state and history. The defaults move
+	// with them so "is this the default path?" checks keep their meaning.
+	SocketPath = filepath.Join(runtime, filepath.Base(SocketPath))
+	ServiceLog = filepath.Join(runtime, "service.log")
+	StateFile = filepath.Join(runtime, "state", "state.json")
+	HistoryFile = filepath.Join(runtime, "state", "history.jsonl")
+	ConfigFile = filepath.Join(runtime, "config", "agent-coord", "config.toml")
+	defaultSocket, defaultStateFile, defaultFleetConfigFile = SocketPath, StateFile, ConfigFile
+	// The same for everything read through the home directory or a tool's
+	// own variable (other agents' logs and credentials, pr-coord datasets,
+	// the bedside daemon): tests set what they need under t.TempDir().
+	home := filepath.Join(runtime, "home")
+	for name, value := range map[string]string{
+		"HOME": home, "USERPROFILE": home,
+		"XDG_CONFIG_HOME":     filepath.Join(runtime, "config"),
+		"XDG_STATE_HOME":      filepath.Join(home, ".local", "state"),
+		"XDG_DATA_HOME":       filepath.Join(home, ".local", "share"),
+		"AGENT_COORD_BEDSIDE": "0",
+	} {
+		os.Setenv(name, value)
+	}
+	for _, name := range []string{
+		"AGENT_COORD_CONFIG", "AGENT_COORD_FLEET_HOSTS",
+		"CLAUDE_CONFIG_DIR", "CODEX_HOME", "GROK_HOME", "GEMINI_CLI_HOME",
+		"GEMINI_OAUTH_CLIENT_ID", "GEMINI_OAUTH_CLIENT_SECRET", "AMP_DATA_DIR",
+		"HERMES_HOME", "GH_CONFIG_DIR", "PR_COORD_DATA", "BEDSIDE_SOCKET",
+		"BEDSIDE_DATA_DIR", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_ADMIN_API_KEY",
+		"OPENAI_ADMIN_KEY", "GEMINI_API_KEY",
+	} {
+		os.Unsetenv(name)
+	}
+	BedsideEnabled = false
+	leaks := stopLeaks(runtime)
 	code := m.Run()
+	if text, err := os.ReadFile(leaks); err == nil {
+		fmt.Fprintf(os.Stderr, "tests reached outside this machine (install a fake instead):\n%s", text)
+		code = 1
+	}
 	os.RemoveAll(runtime)
 	os.Exit(code)
 }

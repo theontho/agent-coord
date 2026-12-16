@@ -54,6 +54,22 @@ func TestCheckHostsRanksMachinesThatCanStartTheJobFirst(t *testing.T) {
 	}
 }
 
+// Each host chooses the sizes not given, from its own history.
+func TestCheckHostsLeavesOmittedSizesToTheHosts(t *testing.T) {
+	for argv, want := range map[string]string{"check --label=x --hosts a": "agent-coord check --json --label=x",
+		"check --label=x --cores=3 --hosts a": "agent-coord check --json --cores=3 --label=x"} {
+		a, err := parseArgs(strings.Fields(argv))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := validate(a); err != nil {
+			t.Fatal(err)
+		}
+		a.Agent = ""
+		assertEq(t, strings.Join(checkArgv(a), " "), want)
+	}
+}
+
 func TestCheckRepliesCarryFreeCapacity(t *testing.T) {
 	f := newFixture(t)
 	f.ask(3)

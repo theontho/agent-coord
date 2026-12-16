@@ -101,7 +101,8 @@ QUOTA
   --ports N     A block of N free TCP ports for the lease, freed when it
                 ends: AGENT_COORD_PORT_BASE, AGENT_COORD_PORTS (and PORT when
                 N is 1). For ports that stay put across runs use
-                agent-coord ports.
+                agent-coord serve                Run the service (its service manager does).
+  agent-coord ports.
   --project NAME   Fair-share group: counts on its own only if NAME is listed
                 under [projects.NAME] in the config; otherwise the project is
                 the git repository (its main checkout's folder, worktrees
@@ -125,9 +126,14 @@ QUOTA
   --io          For downloads, uploads and disk streaming: start without
                 waiting for free cores (memory, disk, locks, headroom and a
                 whole-machine --exclusive still apply) and count measured CPU
-                use, even during warmup. Defaults to 1 core and 512M; both
-                sizes are required without --io. Memory counts at least the
-                requested size, or more if the process tree uses more.
+                use, even during warmup. Defaults to 1 core and 512M.
+                Memory counts at least the requested size, or more if the
+                process tree uses more.
+  --cores, --mem
+                Optional: left out, they are chosen from what the label's
+                earlier runs used, else similar labels' (the same but for
+                numbers and hashes), else the project's, else a small default,
+                and printed. --reserve needs both.
   --peak SIZE   The job's measured peak memory (e.g. from another host or a
                 cloud run). Admission counts it plus 15% instead of --mem,
                 which stays the hard cap. Without it, a --mem over twice the
@@ -225,7 +231,7 @@ AGENT SESSIONS (Linux RAM ceiling)
       delegates io and cpuset to user managers (run setup/undo through
       sudo-session run --). status shows the delegated controllers and the
       root block scheduler.
-  agent-coord disk-pool setup --fs xfs|btrfs|zfs --path DIR --slots "4x50G,4x200G" [--owner USER] [--dataset POOL/DS] [--dry-run]
+  agent-coord disk-pool setup --fs xfs|btrfs|zfs --path DIR --slots "4x50G,4x200G" [--owner USER] [--dataset POOL/DS] [--base-projid N] [--dry-run]
       One-time root setup (via sudo-session run --) of a pre-provisioned pool
       of quota'd directories on Linux (refuses ext4 because project IDs are
       bypassable). Prints every command it runs.
@@ -235,7 +241,9 @@ AGENT SESSIONS (Linux RAM ceiling)
 
 MESSAGES
   agent-coord send --to AGENT|all TEXT
-  agent-coord inbox [--wait D] [--all]     Unread messages (then marked read).
+  agent-coord inbox [--wait D] [--all] [--peek] [--everyone] [--json]
+      Unread messages (then marked read; --peek leaves them unread,
+      --everyone shows all agents').
   agent-coord agents                       Agents seen, newest first.
   eval "$(agent-coord [--as NAME] session [--pid PID])"
       Opt-in session token for your agent name: prints AGENT_COORD_AS and
@@ -257,6 +265,9 @@ MESSAGES
                                            ended, cancelled, penalty) with
                                            wait/run times and measured peaks
                                            (memory, cores); default last 24h.
+  agent-coord history --host [--since D] [--json]
+      The whole machine each minute: cores busy, used by leases and by agent
+      CLIs, and claimed; requests waiting; CPU, memory and io pressure.
   agent-coord history --peaks [PREFIX] [--last N] [--since D] [--json]
       Per label starting with PREFIX: measured memory and CPU peaks of its
       last N (40) runs in D (30 days), and the --mem, --cores and --disk the
@@ -266,6 +277,12 @@ MESSAGES
                                            24h): idle-with-queue, long-wait,
                                            failing-unattended, stalled-lease,
                                            disk-low, pressure.
+  agent-coord replay FILE [--policy NAME] [--cores N] [--mem SIZE] [--outside N] [--since D] [--json]
+      Run the jobs in a history file through admission again on a simulated
+      clock and compare the delay by run length with what was recorded.
+      Policies: current, short-pass, shortest-first, shared (share_cpu).
+      Give --cores and --mem for a file from another machine, and --outside
+      for the cores used outside leases when there is no host.jsonl beside it.
   agent-coord report [--days N] [--by label|as|repo] [--top N] [--bedside] [--bedside-dir DIR] [--bedside-compare] [--json]
       Per label (or agent, or repo) over the last N (30) days: jobs, queue
       wait, run time, reserved vs used cores and memory, OOM kills and crash
@@ -279,7 +296,7 @@ MESSAGES
       bedside jobs/*.jsonl (deduped by lease ID); --bedside-compare compares
       agent-coord vs bedside totals; --overlay ID queries bedside Protocol 4
       history for that job's [start, end] window.
-  agent-coord usage [--since D] [--by agent|model|repo|day|pr] [--agent KIND] [--hosts H1,H2] [--live] [--sessions] [--storage] [--rollup] [--bedside] [--bedside-dir DIR] [--bedside-compare] [--local] [--json]
+  agent-coord usage [--since D] [--by agent|model|repo|day|pr] [--agent KIND] [--hosts H1,H2] [--live] [--sessions [--limit N]] [--storage] [--rollup] [--bedside] [--bedside-dir DIR] [--bedside-compare] [--local] [--json]
       Token usage and estimated token cost across coding agents (claude, codex, agy,
       gemini, grok, copilot, vscode-copilot, cursor, cursor-agent, pi,
       opencode, amp, hermes) parsed incrementally from their local session
@@ -291,7 +308,7 @@ MESSAGES
   agent-coord fleet [--hosts H1,H2,local] [--since D] [--by agent|model|repo|day] [--agent KIND] [--json]
       Aggregate token usage, daily history, top repos, live sessions, and
       deduplicated quotas in parallel across this host and SSH peers.
-  agent-coord quota [--provider LIST] [--refresh] [--cached] [--history] [--events] [--since D] [--json]
+  agent-coord quota [--provider LIST] [--account NAME] [--refresh] [--cached] [--history] [--events] [--since D] [--json]
       Remaining account quota, reset times, and provider status across agy,
       claude, codex, grok and copilot by default (plus gemini/cursor via
       --provider or [quota.accounts.NAME] in config.toml), cached for 5 min.
@@ -303,7 +320,7 @@ MESSAGES
       Organization / API spend and extra credit tracking across Copilot AI
       Credits (1 AIC = $0.01), Anthropic/Claude, OpenAI/Codex, and Google
       Cloud/Gemini (plus [org.credits.NAME] grants in config.toml).
-  agent-coord [tui|top] [--tab overview|usage|quotas|sessions|leases] [--since D]
+  agent-coord [tui|top] [--tab overview|usage|quotas|sessions|jobs|inbox] [--since D]
                       [--by agent|model|repo|day|pr] [--agent KIND] [--hosts H1,H2]
                       [--privacy 0|1|2] [--no-mouse] [--refresh] [--interval D]
                       [--dump WxH | --dump-ansi WxH] [--keys STR] [--no-color]
@@ -442,6 +459,12 @@ type Args struct {
 	Agent, Action string
 
 	Idle bool // run --idle: CPUWeight=idle (Linux)
+	Host bool // history --host: the per-minute host samples
+
+	File, Policy string  // replay
+	Outside      float64 // replay: cores used outside leases
+
+	AutoCores, AutoMem bool // not given: the service picks them (autosize.go)
 
 	IO, Exclusive, Reserve, AllowArchive, Detach, SharedTmp, CoreDumps bool
 	NotifyOnFail                                                       string
@@ -641,7 +664,7 @@ func flagOpt(name string, dest func(a *Args) *bool) option {
 }
 
 var subcommands = []string{"run", "hold", "check", "status", "poll", "phase", "history", "alerts", "report", "jobs",
-	"send", "inbox", "agents", "lock", "unlock", "release", "demote", "session", "serve", "service", "ports", "why", "delegate", "disk-pool", "usage", "fleet", "quota", "credits", "tui", "top"}
+	"send", "inbox", "agents", "lock", "unlock", "release", "demote", "session", "serve", "service", "ports", "why", "delegate", "disk-pool", "usage", "fleet", "fleet-export", "quota", "credits", "tui", "top", "replay"}
 
 // optionsFor lists a subcommand's options and its required ones.
 func optionsFor(action string) ([]option, []string) {
@@ -746,6 +769,14 @@ func optionsFor(action string) ([]option, []string) {
 			flagOpt("--release", func(a *Args) *bool { return &a.ReleasePorts }),
 			flagOpt("--list", func(a *Args) *bool { return &a.ListPorts }),
 			flagOpt("--json", func(a *Args) *bool { return &a.JSON }))
+	case "replay":
+		opts = append(opts,
+			valueOpt("--outside", parseFloatArg, func(a *Args) *float64 { return &a.Outside }),
+			strOpt("--policy", func(a *Args) *string { return &a.Policy }),
+			ptrOpt("--cores", parseFloatArg, func(a *Args) **float64 { return &a.Cores }),
+			ptrOpt("--mem", parseSize, func(a *Args) **int64 { return &a.Mem }),
+			ptrOpt("--since", parseDuration, func(a *Args) **float64 { return &a.Since }),
+			flagOpt("--json", func(a *Args) *bool { return &a.JSON }))
 	case "demote":
 		opts = append(opts, valueOpt("--headroom", parseFloatArg, func(a *Args) *float64 { return &a.Headroom }))
 	case "phase":
@@ -757,6 +788,7 @@ func optionsFor(action string) ([]option, []string) {
 			ptrOpt("--since", parseDuration, func(a *Args) **float64 { return &a.Since }),
 			flagOpt("--json", func(a *Args) *bool { return &a.JSON }),
 			option{name: "--peaks", optional: true, set: func(a *Args, v string) error { a.Peaks = &v; return nil }},
+			flagOpt("--host", func(a *Args) *bool { return &a.Host }),
 			valueOpt("--last", parseIntArg, func(a *Args) *int { return &a.Last }))
 	case "alerts":
 		opts = append(opts,
@@ -822,6 +854,7 @@ func optionsFor(action string) ([]option, []string) {
 			ptrOpt("--pid", parseIntArg, func(a *Args) **int { return &a.PID }),
 			ptrOpt("--ttl", parseDuration, func(a *Args) **float64 { return &a.TTL }),
 			flagOpt("--extend", func(a *Args) *bool { return &a.Extend }),
+			flagOpt("--force", func(a *Args) *bool { return &a.Force }),
 			ptrOpt("--gen", parseIntArg, func(a *Args) **int { return &a.Gen }),
 			flagOpt("--json", func(a *Args) *bool { return &a.JSON }))
 	case "unlock":
@@ -873,6 +906,12 @@ func optionsFor(action string) ([]option, []string) {
 			strOpt("--agent", func(a *Args) *string { return &a.FilterAgent }),
 			flagOpt("--local", func(a *Args) *bool { return &a.Local }),
 			flagOpt("--json", func(a *Args) *bool { return &a.JSON }))
+	case "fleet-export":
+		opts = append(opts,
+			ptrOpt("--since", parseDuration, func(a *Args) **float64 { return &a.Since }),
+			choiceOpt("--by", []string{"agent", "model", "repo", "day"}, func(a *Args) *string { return &a.UsageBy }),
+			strOpt("--agent", func(a *Args) *string { return &a.FilterAgent }),
+			flagOpt("--local", func(a *Args) *bool { return &a.Local }))
 	case "quota":
 		opts = append(opts,
 			strOpt("--provider", func(a *Args) *string { return &a.Provider }),
@@ -1041,6 +1080,8 @@ func parseArgs(argv []string) (*Args, error) {
 		take(&a.ID, "id", true)
 	case "phase":
 		take(&a.ID, "id", false)
+	case "replay":
+		take(&a.File, "file", true)
 	case "lock", "unlock":
 		take(&a.Name, "name", true)
 	case "service":
@@ -1108,6 +1149,9 @@ func parseArgs(argv []string) (*Args, error) {
 func validate(a *Args) error {
 	perr := func(msg string) error { return &usageError{"agent-coord", msg} }
 	isLease := a.Action == "run" || a.Action == "hold" || a.Action == "check"
+	if a.Reserve && !a.IO && isLease && (a.Cores == nil || a.Mem == nil) {
+		return perr("--reserve needs --cores and --mem")
+	}
 	if a.Action == "hold" && a.OwnerPID != nil {
 		if a.PID == nil || a.Pidfile != nil || a.Unit != "" {
 			return perr("watchers require --pid and cannot follow --pidfile or --unit")
@@ -1117,8 +1161,8 @@ func validate(a *Args) error {
 			return perr("watchers do not take compute lease options")
 		}
 	} else if isLease {
-		if !a.IO && (a.Cores == nil || a.Mem == nil) {
-			return perr("--cores and --mem are required without --io")
+		if !a.IO {
+			a.AutoCores, a.AutoMem = a.Cores == nil, a.Mem == nil
 		}
 		if a.Cores == nil {
 			a.Cores = ptr(1.0)
@@ -1178,7 +1222,7 @@ func validate(a *Args) error {
 		if a.SharedTmp {
 			return perr("--tmpfs cannot be used with --shared-tmp")
 		}
-		if *a.Tmpfs > a.mem() {
+		if *a.Tmpfs > a.mem() && !a.AutoMem {
 			return perr(fmt.Sprintf("--tmpfs %s exceeds --mem %s (tmpfs pages count against --mem)",
 				human(float64(*a.Tmpfs)), human(float64(a.mem()))))
 		}
@@ -1261,6 +1305,8 @@ func dispatch(a *Args) error {
 		err = cmdAlerts(a)
 	case "report":
 		err = cmdReport(a)
+	case "replay":
+		err = cmdReplay(a)
 	case "jobs":
 		err = cmdJobs(a)
 	case "poll":
@@ -1307,6 +1353,8 @@ func dispatch(a *Args) error {
 		err = cmdUsage(a)
 	case "fleet":
 		err = cmdFleet(a)
+	case "fleet-export":
+		err = cmdFleetExport(a)
 	case "quota":
 		err = cmdQuota(a)
 	case "credits":
@@ -1404,6 +1452,20 @@ func warnSize(reply map[string]any) {
 	}
 }
 
+// warnProtocol says when the service speaks another protocol version: one of
+// the two was not restarted after an update. Services from before versions
+// give none.
+func warnProtocol(reply map[string]any) {
+	v, ok := num(reply["protocol"])
+	switch {
+	case !ok || int(v) == ProtocolVersion:
+	case int(v) < ProtocolVersion:
+		errln("agent-coord: the running service is older than this client; restart it to get everything this version does")
+	default:
+		errln("agent-coord: the running service is newer than this client; run skill-dump update")
+	}
+}
+
 // gv formats a decoded number like g.
 func gv(v any) string {
 	f, ok := num(v)
@@ -1483,7 +1545,10 @@ func cmdCheck(a *Args) (int, error) {
 		if a.Explain {
 			return 0, &usageError{"agent-coord check", "--explain is for this machine; drop --hosts"}
 		}
-		return checkHosts(a)
+		return checkHosts(a) // each host chooses the sizes not given
+	}
+	if err := autoSize(a); err != nil {
+		return 0, err
 	}
 	req := checkRequest(a)
 	if a.Explain {
@@ -1541,6 +1606,9 @@ func cmdHold(a *Args) error {
 		}
 		out("%s", str(reply["id"]))
 		return nil
+	}
+	if err := autoSize(a); err != nil {
+		return err
 	}
 	unit := ""
 	if a.Unit != "" {
@@ -1706,6 +1774,9 @@ func cmdLock(a *Args) error {
 	}
 	req := map[string]any{"op": "lock", "agent": a.Agent, "cwd": cwd(), "name": a.Name,
 		"reason": a.Reason, "pid": pid, "ttl": nilOr(a.TTL)}
+	if a.Force {
+		req["force"] = true
+	}
 	if a.Extend {
 		req["extend"], req["gen"] = true, nilOr(a.Gen)
 	}
@@ -2102,6 +2173,9 @@ func cmdHistory(a *Args) error {
 	if a.Since != nil {
 		since = *a.Since
 	}
+	if a.Host {
+		return printHostSamples(a, now-since)
+	}
 	events := readHistoryFn(now-since, "")
 	if a.JSON {
 		for _, e := range events {
@@ -2483,7 +2557,9 @@ func cmdReport(a *Args) error {
 		if rows == nil {
 			rows = []map[string]any{}
 		}
-		payload := map[string]any{"days": a.Days, "by": a.By, "jobs": len(records), "groups": rows}
+		bands, blocked := blockedTime(records)
+		payload := map[string]any{"days": a.Days, "by": a.By, "jobs": len(records), "groups": rows,
+			"bands": bands, "blocked": blocked}
 		if bedsideDS != nil {
 			payload["bedside"] = bedsideDS
 			payload["bedside_added"] = bedsideAdded
@@ -2575,6 +2651,7 @@ func cmdReport(a *Args) error {
 	if bedsideDS != nil {
 		out("merged bedside jobs (%s): %d added, %d enriched (%d bedside total)", bedsideDS.Dir, bedsideAdded, bedsideEnriched, bedsideDS.JobCount)
 	}
+	printBlockedTime(records)
 	mostUnused(rows, 5)
 	longestWaits(records, 5)
 	return nil

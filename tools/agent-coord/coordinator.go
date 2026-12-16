@@ -264,8 +264,31 @@ type Coordinator struct {
 	freeze      func(unit string, freeze bool) bool
 	agentScopes func() []AgentScopeUse
 	pressure    *HostPressure
+	sliceCPU    func() map[string]float64 // CPU seconds used by agents.slice and leases.slice
+	findOutside func() []outsideAgent     // agent CLIs outside agents.slice (outside.go)
+	outsideAt   float64
+	outsideSeen []outsideAgent
+	outside     []outsideAgent
+	hostMark    *hostMark      // the last host sample (hostsample.go)
+	thawFailed  map[string]int // lease ID -> failed attempts to resume it
 	press       pressureState
 	pen         penaltyState
+
+	// Reading and saving the state (staterecover.go): set when this start
+	// could not read it, why the last write failed, and when the last good
+	// copy was made.
+	recovered     *recoveredState
+	born          float64     // when this process started
+	slotsToClean  atomic.Bool // a slot was just left to cleanDiskSlots
+	cleaningSlots atomic.Bool // cleanDiskSlots is at work
+	stateErr      atomic.Pointer[string]
+	prevAt        atomic.Int64
+
+	// Long polls (awaitChange): closed when the request starts or ends, and
+	// when the service stops (nil: never).
+	nudgedAt map[string]float64 // agent -> when it was last told that others wait
+	waking   map[string]chan struct{}
+	stopping <-chan struct{}
 
 	// Holder-death detection (exitwatch.go): the watcher and the PIDs it
 	// watches (PID -> recorded start time); nil until watchExits.
@@ -329,6 +352,10 @@ func newCoordinator(stateFile string, o Options) *Coordinator {
 	c.emptySlot = emptyDirContents
 	c.refreshDelegation()
 	c.freeze, c.agentScopes = o.Freeze, o.AgentScopes
+	c.thawFailed = map[string]int{}
+	c.sliceCPU = sliceCPUSeconds
+	c.findOutside = agentsOutside
+	c.waking, c.nudgedAt = map[string]chan struct{}{}, map[string]float64{}
 	if c.resize == nil {
 		c.resize = func(string, float64) bool { return false } // no scope can be resized
 	}
@@ -373,7 +400,7 @@ func newCoordinator(stateFile string, o Options) *Coordinator {
 	// One tick reads each lease's tree for CPU, memory, its run scopes and
 	// nested leases: walk it once and share the walk (a walk reads every
 	// thread's children file, and on macOS the whole process table).
-	c.walks = &walkCache{walk: treePIDs}
+	c.walks = &walkCache{walk: tableWalk()}
 	if c.footprint == nil {
 		c.measured = map[int]stampedFootprint{}
 		c.footprint = func(pid int) int64 {
@@ -420,20 +447,20 @@ func newCoordinator(stateFile string, o Options) *Coordinator {
 	if c.diskFree == nil {
 		c.diskFree = diskFree
 	}
+	if c.resizeAsync {
+		// The service never waits for a mount with its lock held.
+		c.diskFree, c.mountOf = newMountProbe(c.diskFree).free, boundedMountOf(c.mountOf)
+	}
 	if c.now == nil {
 		c.now = wallClock
 	}
 	if c.mono == nil {
 		c.mono = monoClock
 	}
-	c.State = newState()
-	if data, err := os.ReadFile(stateFile); err == nil {
-		loaded := newState()
-		if json.Unmarshal(data, loaded) == nil {
-			c.State = loaded
-			c.normalize()
-			c.restorePeaks()
-		}
+	c.born = c.now()
+	c.loadState()
+	if c.recovered != nil {
+		c.keepTmpAfterRecovery()
 	}
 	c.loadSideFiles()
 	for _, x := range c.State.Leases {
@@ -444,6 +471,10 @@ func newCoordinator(stateFile string, o Options) *Coordinator {
 	c.prune()
 	c.sweepPorts()
 	c.reloadDiskPool()
+	if c.recovered != nil {
+		c.keepSlotsAfterRecovery()
+		return c
+	}
 	c.sweepDiskSlots()
 	c.sweepTmp()
 	return c
@@ -590,24 +621,31 @@ func (w *stateWriter) flush(seq int64, write func([]byte) bool) {
 }
 
 // writeState replaces the state file with data (a temp file, then rename).
+// A failure is kept for an alert (stateAlerts) until a write succeeds.
 func (c *Coordinator) writeState(data []byte) bool {
-	if err := os.MkdirAll(filepath.Dir(c.stateFile), 0o700); err != nil {
+	err := c.replaceState(data)
+	if err != nil {
 		c.stderr("agent-coord: state: %v", err)
+		c.stateErr.Store(ptr(err.Error()))
 		return false
+	}
+	c.stateErr.Store(nil)
+	stateWrites.Add(1)
+	c.refreshPrev(data)
+	return true
+}
+
+func (c *Coordinator) replaceState(data []byte) error {
+	if err := os.MkdirAll(filepath.Dir(c.stateFile), 0o700); err != nil {
+		return err
 	}
 	tmp := strings.TrimSuffix(c.stateFile, filepath.Ext(c.stateFile)) + ".tmp"
 	// Inbox messages may include command arguments.
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		c.stderr("agent-coord: state: %v", err)
-		return false
+		return err
 	}
 	_ = os.Chmod(tmp, 0o600)
-	if err := os.Rename(tmp, c.stateFile); err != nil {
-		c.stderr("agent-coord: state: %v", err)
-		return false
-	}
-	stateWrites.Add(1)
-	return true
+	return os.Rename(tmp, c.stateFile)
 }
 
 // entry is one history event's common fields for a lease.
@@ -643,6 +681,12 @@ func (c *Coordinator) entry(event string, x *Lease) map[string]any {
 	}
 	if x.BackfillHead != "" {
 		e["backfill_head"] = x.BackfillHead
+	}
+	if x.ShortPass {
+		e["short_pass"] = true
+	}
+	if x.Shared {
+		e["shared"] = true
 	}
 	if x.Reserve {
 		e["reserve"] = true
@@ -697,39 +741,40 @@ func (c *Coordinator) logWatcher(event string, w *Watcher, extra map[string]any)
 }
 
 func (c *Coordinator) appendHistory(e map[string]any) {
-	path := c.historyFile
-	err := func() error {
-		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-			return err
-		}
-		if st, err := os.Stat(path); err == nil && st.Size() >= HistoryMaxBytes {
-			for n := HistoryKeep; n >= 1; n-- {
-				older := path
-				if n > 1 {
-					older = fmt.Sprintf("%s.%d", path, n-1)
-				}
-				if _, err := os.Stat(older); err == nil {
-					if err := os.Rename(older, fmt.Sprintf("%s.%d", path, n)); err != nil {
-						return err
-					}
-				}
-			}
-		}
-		line, err := json.Marshal(e)
-		if err != nil {
-			return err
-		}
-		f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-		if err != nil {
-			return err
-		}
-		defer f.Close()
-		_, err = f.Write(append(line, '\n'))
-		return err
-	}()
+	line, err := json.Marshal(e)
+	if err == nil {
+		err = appendRotated(c.historyFile, line)
+	}
 	if err != nil {
 		c.stderr("agent-coord: history: %v", err)
 	}
+}
+
+// appendRotated appends a line to path, rotating it at HistoryMaxBytes.
+func appendRotated(path string, line []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	if st, err := os.Stat(path); err == nil && st.Size() >= HistoryMaxBytes {
+		for n := HistoryKeep; n >= 1; n-- {
+			older := path
+			if n > 1 {
+				older = fmt.Sprintf("%s.%d", path, n-1)
+			}
+			if _, err := os.Stat(older); err == nil {
+				if err := os.Rename(older, fmt.Sprintf("%s.%d", path, n)); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = f.Write(append(line, '\n'))
+	return err
 }
 
 // logEnd records a lease's end and returns its "ended" event (nil when it
@@ -737,6 +782,7 @@ func (c *Coordinator) appendHistory(e map[string]any) {
 func (c *Coordinator) logEnd(x *Lease, held bool, extra map[string]any) map[string]any {
 	now := c.now()
 	var rec, ended map[string]any
+	c.wake(x.ID)
 	c.thaw(x, "")
 	if held {
 		c.closeExclusive(x, c.exclusiveResources(x), now)
@@ -800,6 +846,19 @@ func (c *Coordinator) logEnd(x *Lease, held bool, extra map[string]any) map[stri
 		for k, v := range extra {
 			e[k] = v
 		}
+		// CPU seconds used: the largest of what the client's kernel counted,
+		// the scope's counters and the sampled tree, since each can miss some
+		// (processes nobody waited for; a run shorter than a sample).
+		used, known := num(extra["cpu_s"])
+		if usec := finalCG["usage_usec"]; usec > 0 {
+			used, known = math.Max(used, float64(usec)/1e6), true
+		}
+		if tel := c.tel[x.ID]; tel != nil && tel.CPU != nil {
+			used, known = math.Max(used, *tel.CPU), true
+		}
+		if known {
+			e["cpu_s"] = round(used, 2)
+		}
 		ended = c.log("ended", x, e)
 		c.noteEnd(x, extra)
 		c.returnToReservation(x)
@@ -828,7 +887,7 @@ func (c *Coordinator) logEnd(x *Lease, held bool, extra map[string]any) map[stri
 // at once, so nothing new lands in it) for FinishJobs.
 func (c *Coordinator) endTmp(leaseID string, rec map[string]any) {
 	path := ""
-	if leaseIDPattern.MatchString(leaseID) {
+	if _, keep := c.State.KeepTmp[leaseID]; !keep && leaseIDPattern.MatchString(leaseID) {
 		candidate := filepath.Join(c.tmpRoot, leaseID)
 		if _, err := os.Lstat(candidate); err == nil {
 			path = candidate
@@ -851,6 +910,13 @@ func (c *Coordinator) sweepTmp() {
 	live := map[string]bool{}
 	for _, x := range append(append([]*Lease{}, c.State.Leases...), c.State.Queue...) {
 		live[x.ID] = true
+	}
+	for id, until := range c.State.KeepTmp {
+		if c.now() < until {
+			live[id] = true
+		} else {
+			delete(c.State.KeepTmp, id)
+		}
 	}
 	entries, err := os.ReadDir(c.tmpRoot)
 	if err != nil {
@@ -1207,6 +1273,9 @@ func (c *Coordinator) prune() bool {
 				live = append(live, x)
 			} else if !tracked && c.holderAlive(x.PID, x.PIDStart) {
 				live = append(live, x)
+			} else if !tracked && c.orphan(x, now) {
+				live = append(live, x)
+				changed = true
 			} else {
 				why := "process exited"
 				if tracked {
@@ -1254,6 +1323,33 @@ func (c *Coordinator) prune() bool {
 		changed = c.forgetStale(now) || changed
 	}
 	return changed
+}
+
+// resumeOrphanFn continues a stopped process, replaceable in tests.
+var resumeOrphanFn = func(pid int, start string) error { return safeSignal(pid, start, sigCont) }
+
+// orphan keeps a lease whose run client died without ending it (kill -9, a
+// crash) while its command is still running: the command becomes the holder,
+// so the lease's capacity, locks, temp directory and disk slot stay its own
+// until it ends. False when there is no such command.
+func (c *Coordinator) orphan(x *Lease, now float64) bool {
+	if x.JobPID <= 1 || x.JobPID == x.PID || !c.alive(x.JobPID) || c.processStart(x.JobPID) != x.JobStart {
+		return false
+	}
+	x.PID, x.PIDStart, x.Orphaned = x.JobPID, x.JobStart, ptr(now)
+	if darwin {
+		// Its client may have stopped it for using too much CPU (caps.go).
+		for _, pid := range c.treePIDs(x.PID) {
+			if start := c.processStart(pid); start != "" {
+				_ = resumeOrphanFn(pid, start)
+			}
+		}
+	}
+	c.log("orphaned", x, map[string]any{"pid": x.JobPID})
+	c.post("agent-coord", x.Agent, fmt.Sprintf("%s (%s): its agent-coord run process died but the command is still "+
+		"running (PID %d), so the lease lasts until it ends. Stop the command to free it; "+
+		"agent-coord release %s frees the lease without stopping it.", x.ID, x.Label, x.JobPID, x.ID))
+	return true
 }
 
 // forgetStale drops what nobody will need again, so the state stays bounded
@@ -1660,7 +1756,7 @@ func (c *Coordinator) Flush() {
 // agents live in their own files (sidefiles.go).
 func (c *Coordinator) encodeState() ([]byte, error) {
 	core := *c.State
-	core.Messages, core.Agents = nil, nil
+	core.Version, core.Messages, core.Agents = stateVersion, nil, nil
 	core.Peaks = c.savedPeaks()
 	return json.Marshal(&core)
 }

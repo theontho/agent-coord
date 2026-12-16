@@ -80,7 +80,7 @@ func TestSafeSignalChecksTheRecordedIdentityAndSignalsAChild(t *testing.T) {
 
 func TestProcChildIsCheckedBeforeSignalling(t *testing.T) {
 	cmd := startSleep(t)
-	c := procChild{cmd.Process, processIdentity(cmd.Process.Pid) + "0"}
+	c := procChild{p: cmd.Process, start: processIdentity(cmd.Process.Pid) + "0"}
 	if err := c.Signal(syscall.SIGTERM); !errors.Is(err, errSignalRefused) {
 		t.Fatalf("signal: %v", err)
 	}

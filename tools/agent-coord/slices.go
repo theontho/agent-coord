@@ -116,16 +116,21 @@ type limitOptions struct {
 	scope       bool   // a scope (else a service)
 	idle        bool   // run --idle: CPU only when the project's other leases leave it
 	allowedCPUs string // cpuset pin when cpuset is delegated (e.g. "0-3")
+	share       int    // a CPUWeight in place of the quota (sharing.go); 0: the quota
 }
 
 // systemdLimits are a lease unit's properties: its CPU and memory caps
-// (MemoryHigh at 90% of --mem reclaims and throttles before MemoryMax
-// kills), no swap, the whole unit killed together on OOM (OOMPolicy=kill:
+// (MemoryHigh at 90% of --mem, memory_high in the config, reclaims and
+// throttles before MemoryMax kills), no swap, the whole unit killed together on OOM (OOMPolicy=kill:
 // memory.oom.group; on scopes from systemd 253, else the run client writes
 // memory.oom.group itself), --idle's CPUWeight, and AllowedCPUs when pinned.
 func systemdLimits(cores float64, mem int64, o limitOptions) []string {
 	out := []string{"-p", cpuQuota(cores), "-p", fmt.Sprintf("MemoryMax=%d", mem)}
-	if high := mem / 10 * 9; high > 0 {
+	if o.share > 0 {
+		out = out[2:]
+	}
+	// memory_high in the config: the share of --mem where reclaim starts.
+	if high := int64(float64(mem/10) * 10 * loadConfig(ConfigFile).MemoryHigh); high > 0 && high < mem {
 		out = append(out, "-p", fmt.Sprintf("MemoryHigh=%d", high))
 	}
 	out = append(out, "-p", "MemorySwapMax=0")
@@ -139,6 +144,8 @@ func systemdLimits(cores float64, mem int64, o limitOptions) []string {
 			weight = "1"
 		}
 		out = append(out, "-p", "CPUWeight="+weight)
+	} else if o.share > 0 {
+		out = append(out, "-p", fmt.Sprintf("CPUWeight=%d", o.share))
 	}
 	if o.allowedCPUs != "" && anyCPUSet.MatchString(o.allowedCPUs) {
 		out = append(out, "-p", "AllowedCPUs="+o.allowedCPUs)
@@ -201,7 +208,7 @@ func (c *Coordinator) syncSlices() {
 			}
 		}
 	}
-	for _, p := range c.ioSliceProps() {
+	for _, p := range append(c.ioSliceProps(), c.shareQuotas()...) {
 		add(p)
 	}
 	for unit, assignment := range c.assignCPUPins() {

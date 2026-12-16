@@ -407,7 +407,7 @@ func (c *Coordinator) preempt(req *Lease, allowed func() bool) bool {
 				failed = true
 				continue
 			}
-			if s.x.ShrinkTold != req.ID {
+			if s.x.ShrinkTold == "" { // once per lease: later resizes are in its file
 				s.x.ShrinkTold = req.ID
 				c.post("agent-coord", s.x.Agent, fmt.Sprintf(
 					"FYI: lease %s (%s) was shrunk to %s cores so %s (%s: %s) can start; it grows back toward "+

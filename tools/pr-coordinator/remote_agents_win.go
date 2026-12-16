@@ -611,6 +611,7 @@ func remoteAgentsWindowsStartAgent(ctx context.Context, host, name, prompt, sess
 		recordAgent(name, "error", "remote launch failed", "")
 		return err
 	}
+	recordAgentLaunch(name, host)
 	fmt.Fprintf(app.Stdout, "started agent %s on %s (pid %s)\n", name, host, cmpOr(string(started.PID), "unknown"))
 	return nil
 }

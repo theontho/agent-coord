@@ -179,7 +179,10 @@ func loopsPriorityPr(ctx context.Context, n int, current *PullRequest) error {
 	if entry.Position <= 1 || Exists(marker) {
 		return nil
 	}
-	if ready, _, _, err := landingChecks(ctx, n); err != nil || !ready {
+	if ready, _, _, err := landingChecks(ctx, n); !ready {
+		if unavailable(err) {
+			return nil // the next pass looks again
+		}
 		return err
 	}
 	// Re-read before moving an entry; do not touch anyone's branch.
@@ -332,8 +335,17 @@ func loopsSuperviseOne(ctx context.Context, n int, train map[int]bool) error {
 	if ok, err := landingMergeable(ctx, current, false); err != nil || !ok {
 		return err
 	}
-	if ready, _, _, err := landingChecks(ctx, n); err != nil || !ready {
+	if ready, _, _, err := landingChecks(ctx, n); !ready {
+		if unavailable(err) {
+			return nil // the next pass looks again
+		}
 		return err
+	}
+	if admitted, err := draftsEnsureAdmitted(ctx, n, current); err != nil {
+		return err
+	} else if !admitted {
+		return loopsRecord(ctx, "pr", "--note", fmt.Sprintf("Ready, but head %s has no settled exact-head review; run finish-draft %d",
+			runePrefix(current.HeadRefOid, 9), n), pr, "waiting")
 	}
 	touches, err := laneTouches(ctx, n)
 	if err != nil {
@@ -372,10 +384,11 @@ func loopsSuperviseOne(ctx context.Context, n int, train map[int]bool) error {
 
 func loopsCollectCycle(ctx context.Context, tick int, mutate bool) error {
 	jobs := []string{"hosts"}
-	if mutate {
+	limited := githubPause() > 0 // probe the hosts only
+	if mutate && !limited {
 		jobs = append(jobs, "yield-runners", "cancel-stale")
 	}
-	if tick%5 == 0 {
+	if tick%5 == 0 && !limited {
 		if !mutate {
 			if _, err := loopsRefreshTriage(ctx); err != nil {
 				return err
@@ -385,6 +398,9 @@ func loopsCollectCycle(ctx context.Context, tick int, mutate bool) error {
 			}
 		}
 		jobs = append(jobs, "lifecycle", "graph")
+	}
+	if pruneDue() {
+		jobs = append(jobs, "prune")
 	}
 	for _, command := range jobs {
 		if err := runChecked(ctx, CLI(command), CmdOpts{Timeout: 1200 * time.Second}); err != nil {
@@ -425,6 +441,11 @@ func loopsLoop(kind string, args []string) int {
 	}
 	for tick := 0; ; tick++ {
 		var err error
+		if kind == "supervise" && !*once {
+			if err := sleepContext(ctx, githubPause()); err != nil {
+				return 130
+			}
+		}
 		if kind == "supervise" {
 			err = loopsSuperviseCycle(ctx)
 		} else {

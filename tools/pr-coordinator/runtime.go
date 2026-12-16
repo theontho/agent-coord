@@ -70,6 +70,9 @@ type CmdOpts struct {
 	Input   string        // standard input (none when empty)
 	Stdin   io.Reader     // standard input when Input is empty (none when nil)
 	Timeout time.Duration // none when zero
+	// Group runs the program in its own process group, which a timeout or
+	// cancellation ends as a whole: for long commands that start others.
+	Group bool
 }
 
 // runCaptureIn is runCapture with a directory and standard input.
@@ -78,6 +81,9 @@ func runCaptureIn(ctx context.Context, argv []string, o CmdOpts) (*Proc, error) 
 	code, err := runCmdOpts(ctx, argv, o, &stdout, &stderr)
 	if err != nil {
 		return nil, err
+	}
+	if code != 0 && argv[0] == "gh" && strings.Contains(strings.ToLower(stderr.String()), "rate limit") {
+		githubLimited()
 	}
 	return &Proc{Args: argv, Code: code, Stdout: stdout.String(), Stderr: stderr.String()}, nil
 }
@@ -104,7 +110,7 @@ func runCmdOpts(ctx context.Context, argv []string, o CmdOpts, stdout, stderr io
 		ctx, cancel = context.WithTimeout(ctx, o.Timeout)
 		defer cancel()
 	}
-	c := &Cmd{Args: argv, Dir: o.Dir, Stdout: stdout, Stderr: stderr}
+	c := &Cmd{Args: argv, Dir: o.Dir, Stdout: stdout, Stderr: stderr, NewSession: o.Group}
 	if o.Input != "" {
 		c.Stdin = strings.NewReader(o.Input)
 	} else if o.Stdin != nil {
@@ -173,10 +179,15 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 // seconds converts a configured number of seconds.
 func seconds(s float64) time.Duration { return time.Duration(s * float64(time.Second)) }
 
-// signalContext returns a context that an interrupt or SIGTERM cancels,
-// for long-running commands; they then stop and exit with status 130.
+// signalContext returns a context that an interrupt, SIGTERM or a hang-up
+// (unless ignored, as under nohup) cancels, for long-running commands; they
+// then stop and exit with status 130.
 func signalContext() (context.Context, context.CancelFunc) {
-	return signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	signals := []os.Signal{os.Interrupt, syscall.SIGTERM}
+	if !signal.Ignored(syscall.SIGHUP) {
+		signals = append(signals, syscall.SIGHUP)
+	}
+	return signal.NotifyContext(context.Background(), signals...)
 }
 
 // commandFailed reports a command's error and returns its exit status:

@@ -31,6 +31,12 @@ type ElasticConfig struct {
 	// CPUWeight of leases.slice, the parent of every lease's scope (Linux);
 	// agent CLIs in agents.slice have 100.
 	LeaseCPUWeight float64
+	// ShareCPU (0 or 1): weights instead of quotas for leases without
+	// guaranteed cores (sharing.go). MemoryHigh: the fraction of --mem at
+	// which a lease's scope is throttled and reclaimed (0 or 1: never).
+	ShareCPU   float64
+	ShortPass  float64 // 0 or 1: short jobs may pass a waiting head (sharing.go)
+	MemoryHigh float64
 	// AgentsMemoryLow is the fraction of physical RAM protected for
 	// agents.slice via MemoryLow (Linux; default 0.20, capped at 0.50 so
 	// protection stays well under RAM; 0 disables).
@@ -89,7 +95,7 @@ const MaxResourceCount = 1000
 
 func DefaultElasticConfig() *ElasticConfig {
 	return &ElasticConfig{DefaultWeight: 1, ResizeInterval: 60, IdleFraction: 0.5, IdleAfter: 120,
-		IdleTargetUse: 0.7, GrowDemand: 0.75, GrowMargin: 1, LeaseCPUWeight: 20, AgentsMemoryLow: 0.20,
+		IdleTargetUse: 0.7, GrowDemand: 0.75, GrowMargin: 1, LeaseCPUWeight: 20, AgentsMemoryLow: 0.20, MemoryHigh: 0.9,
 		LeaseIOWeight: DefaultLeaseIOWeight, AgentsIOLatencyMS: DefaultAgentsIOLatencyMS,
 		Projects: map[string]float64{}, LockDelay: DefaultLockDelay, Resources: map[string]*ResourceConfig{},
 		ReservationDepth: 1, BackfillWindow: 86400, UsageHalfLife: 7200,

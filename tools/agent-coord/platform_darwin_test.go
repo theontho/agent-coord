@@ -159,3 +159,15 @@ func TestDarwinCapsResumeATreeWhenTheThrottleLifts(t *testing.T) {
 		t.Fatalf("still stopped: %s", state)
 	}
 }
+
+func TestTableWalkFindsDescendants(t *testing.T) {
+	child := startHelper(t, "alloc")
+	defer child.stop()
+	walk := tableWalk()
+	if tree := walk(os.Getpid()); !contains(tree, child.cmd.Process.Pid) || tree[0] != os.Getpid() {
+		t.Fatalf("%v lacks %d", tree, child.cmd.Process.Pid)
+	}
+	if tree := walk(child.cmd.Process.Pid); tree[0] != child.cmd.Process.Pid || contains(tree, os.Getpid()) {
+		t.Fatalf("child's tree: %v", tree)
+	}
+}

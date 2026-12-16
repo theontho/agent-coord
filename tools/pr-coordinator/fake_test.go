@@ -324,6 +324,9 @@ func shellWords(inv *Invocation) []string {
 	if err != nil {
 		inv.Errorf("fake ssh: %v\n", err)
 	}
+	if len(words) > 6 && words[0] == "sh" && words[2] == remoteJobStart {
+		words = words[6:] // after `sh -c SCRIPT pr-coord ID &&`
+	}
 	return words
 }
 

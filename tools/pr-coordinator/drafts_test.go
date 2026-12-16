@@ -62,13 +62,13 @@ func TestFinishDraftRequestsMissingCertificationOncePerHead(t *testing.T) {
 	landingInProcess(c)
 	head := strings.Repeat("a", 40)
 	calls := landingPatchWatch(t, head, DraftsEvidence{true, nil, false})
-	_, err := draftsWatch(context.Background(), 7)
+	_, err := draftsWatch(context.Background(), 7, true)
 	landingAssertErr(t, err, "no running certification")
 	if want := [][]any{{7, head, []string{}}}; !reflect.DeepEqual(*calls, want) {
 		t.Fatalf("requests %v", *calls)
 	}
 	*calls = nil
-	_, err = draftsWatch(context.Background(), 7)
+	_, err = draftsWatch(context.Background(), 7, true)
 	landingAssertErr(t, err, "no running certification")
 	if len(*calls) != 0 {
 		t.Fatalf("requested again: %v", *calls)
@@ -102,7 +102,7 @@ func TestWatchDraftRequestsOnlyTheMissingRequiredCertificationTarget(t *testing.
 	landingInProcess(c)
 	head := strings.Repeat("a", 40)
 	calls := landingPatchWatch(t, head, DraftsEvidence{true, CertStatuses{{"local-ci/generic", "success"}}, false})
-	_, err := draftsWatch(context.Background(), 7)
+	_, err := draftsWatch(context.Background(), 7, true)
 	landingAssertErr(t, err, "local-ci/generic")
 	if want := [][]any{{7, head, []string{"macos"}}}; !reflect.DeepEqual(*calls, want) {
 		t.Fatalf("requests %v", *calls)

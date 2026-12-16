@@ -38,7 +38,7 @@ func (c *Coordinator) nextGen(name string) int64 {
 	if c.State.LockGen == nil {
 		c.State.LockGen = map[string]int64{}
 	}
-	c.State.LockGen[name]++
+	c.State.LockGen[name] = max(c.State.LockGen[name], c.State.GenFloor) + 1
 	return c.State.LockGen[name]
 }
 

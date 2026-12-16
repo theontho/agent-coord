@@ -662,7 +662,7 @@ func tryCachedRemoteJobTimeSeries(job TuiJobSummary, targetCols int, hostCores f
 	if job.Host == "" || isLocalFleetTarget(job.Host) {
 		return TuiJobSeries{}, false
 	}
-	return fetchJobTimeSeriesInternal(nil, job, targetCols, hostCores, hostMemBytes, nil, true)
+	return fetchJobTimeSeriesInternal(context.Background(), job, targetCols, hostCores, hostMemBytes, nil, true)
 }
 
 func fetchJobTimeSeriesInternal(ctx context.Context, job TuiJobSummary, targetCols int, hostCores float64, hostMemBytes int64, knownPeers []string, cacheOnly bool) (TuiJobSeries, bool) {

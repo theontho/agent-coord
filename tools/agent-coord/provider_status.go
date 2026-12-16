@@ -742,6 +742,7 @@ func CollectProviderStatus(cacheFile string, providers []string, refresh bool, n
 		for _, p := range toFetch {
 			wg.Add(1)
 			go func(prov string) {
+				defer restoreTerminalOnPanic()
 				defer wg.Done()
 				st := fetchOneProviderStatus(prov, fetcher, now)
 				mu.Lock()

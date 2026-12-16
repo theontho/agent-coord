@@ -486,8 +486,9 @@ func tuiSectionRule(title, rightNote string, width int, useColor bool) string {
 	if title != "" {
 		maxT := width - 4 // "── " + title + " "
 		if maxT >= 1 {
-			tStr = truncateRunes(title, maxT)
-			leftUsed = 2 + utf8.RuneCountInString(tStr) + 2
+			if tStr = tuiTruncateCells(title, maxT); tStr != "" {
+				leftUsed = 2 + tuiVisibleWidth(tStr) + 2
+			}
 		}
 	}
 
@@ -501,8 +502,9 @@ func tuiSectionRule(title, rightNote string, width int, useColor bool) string {
 		}
 		availRight := width - leftUsed - minGap - 4 // " " + rightNote + " ──"
 		if availRight >= 1 {
-			rStr = truncateRunes(rightNote, availRight)
-			rightUsed = utf8.RuneCountInString(rStr) + 4
+			if rStr = tuiTruncateCells(rightNote, availRight); rStr != "" {
+				rightUsed = tuiVisibleWidth(rStr) + 4
+			}
 		}
 	}
 

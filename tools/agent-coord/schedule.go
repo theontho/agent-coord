@@ -56,17 +56,25 @@ func (c *Coordinator) admitPass() bool {
 		}
 		if !head.Nudged && c.now()-head.Asked > NudgeAfter {
 			head.Nudged = true
+			more := ""
+			if n := len(c.State.Queue) - 1; n > 0 {
+				more = fmt.Sprintf(" %d more wait behind it.", n)
+			}
 			for _, holder := range c.State.Leases {
+				if last, told := c.nudgedAt[holder.Agent]; told && c.now()-last < NudgeEvery {
+					continue // it knows others wait; status shows who
+				}
 				if holder.IO && c.cpuClaim(holder) < holder.Cores/2 {
 					continue
 				}
 				if holder.Elastic {
 					continue // told when it is shrunk instead
 				}
+				c.nudgedAt[holder.Agent] = c.now()
 				c.post("agent-coord", holder.Agent, fmt.Sprintf(
-					"%s has waited %.0f min for %s cores/%s (%s); you hold lease %s (%s).",
+					"%s has waited %.0f min for %s cores/%s (%s); you hold lease %s (%s).%s",
 					head.Agent, (c.now()-head.Asked)/60, g(head.Cores), human(float64(head.Mem)),
-					head.Label, holder.ID, holder.Label))
+					head.Label, holder.ID, holder.Label, more))
 			}
 			changed = true
 		}
@@ -155,6 +163,7 @@ func (c *Coordinator) grant(req *Lease, cores float64) {
 	req.Reason, req.ReasonKind = "", ""
 	req.HeadSince, req.ProjectedStart, req.ProjectedEnding = nil, nil, nil
 	c.State.Leases = append(c.State.Leases, req)
+	c.wake(req.ID)
 	c.assignCPUPins()
 	c.mustFlush = true // its holder starts on the reply: write it first
 	c.log("started", req, map[string]any{"wait": round(now-req.Asked, 1)})
@@ -253,7 +262,7 @@ func (c *Coordinator) remember(e map[string]any) {
 	at := numOr(e, "time", 0)
 	if sample, ok := endedMemSample(e); ok && sample.Bump {
 		c.learnedDirty = true
-		for _, key := range []runKey{agentKey(agent, label), anyKey(label)} {
+		for _, key := range learnKeys(agent, label) {
 			c.lastRun[key] = math.Max(c.lastRun[key], at)
 			c.peakSamples[key] = lastN(append(c.peakSamples[key], sample), MemHistoryKeep)
 		}
@@ -267,7 +276,7 @@ func (c *Coordinator) remember(e map[string]any) {
 	memSample, hasMem := endedMemSample(e)
 	cpuSample, hasCPU := endedCPUSample(e)
 	disk := endedDiskSamples(e)
-	for _, key := range []runKey{agentKey(agent, label), anyKey(label)} {
+	for _, key := range learnKeys(agent, label) {
 		c.lastRun[key] = math.Max(c.lastRun[key], at)
 		c.samples[key] = lastN(append(c.samples[key], run), RunsKept)
 		if hasMem {
@@ -283,9 +292,15 @@ func (c *Coordinator) remember(e map[string]any) {
 			c.diskSamples[key][mount] = lastN(append(c.diskSamples[key][mount], sample), MemHistoryKeep)
 		}
 	}
+	project, _ := e["project"].(string)
+	if project != "" && project != "default" && hasMem {
+		key := projectKey(project) // sizes a label that gave none (autosize.go)
+		c.lastRun[key] = math.Max(c.lastRun[key], at)
+		c.peakSamples[key] = lastN(append(c.peakSamples[key], memSample), MemHistoryKeep)
+	}
 	// The project's CPU across all its labels: a fallback for labels with
 	// too few runs of their own (most labels are new; see learnedCores).
-	if project, _ := e["project"].(string); project != "" && project != "default" && hasCPU &&
+	if project != "" && project != "default" && hasCPU &&
 		!truthy(e["elastic"]) && run >= CPULearnMinRun {
 		key := projectKey(project)
 		c.lastRun[key] = math.Max(c.lastRun[key], at)
@@ -298,7 +313,10 @@ func (c *Coordinator) runs(agent, label string) []float64 {
 	if r := c.samples[agentKey(agent, label)]; len(r) > 0 {
 		return r
 	}
-	return c.samples[anyKey(label)]
+	if r := c.samples[anyKey(label)]; len(r) > 0 {
+		return r
+	}
+	return c.samples[anyKey(labelKind(label))]
 }
 
 // estimate is a candidate's run time when it gives no --expect, and its
@@ -767,10 +785,6 @@ func (c *Coordinator) projectedFitCached(head *Lease, ending []*Lease, req *Leas
 	return true
 }
 
-func (c *Coordinator) projection(head *Lease) (*float64, []*Lease) {
-	return c.projectionCached(head, nil)
-}
-
 func (c *Coordinator) projectionCached(head *Lease, cache *admitCache) (*float64, []*Lease) {
 	if c.hooks.projection != nil {
 		if start, ending, ok := c.hooks.projection(head); ok {
@@ -843,10 +857,6 @@ func (c *Coordinator) projectionCached(head *Lease, cache *admitCache) (*float64
 	return head.ProjectedStart, out
 }
 
-func (c *Coordinator) overruns(head *Lease) []*Lease {
-	return c.overrunsCached(head, nil)
-}
-
 func (c *Coordinator) overrunsCached(head *Lease, cache *admitCache) []*Lease {
 	if cache != nil && cache.overruns != nil {
 		if ov, ok := cache.overruns[head]; ok {
@@ -878,10 +888,6 @@ func expectOf(x *Lease) float64 {
 		return DefaultExpect
 	}
 	return x.Expect
-}
-
-func (c *Coordinator) easy(req, head *Lease) (bool, string) {
-	return c.easyCached(req, head, nil)
 }
 
 func (c *Coordinator) easyCached(req, head *Lease, cache *admitCache) (bool, string) {
@@ -938,11 +944,6 @@ func (c *Coordinator) easyCached(req, head *Lease, cache *admitCache) (bool, str
 	return false, fmt.Sprintf("backfill held: would delay %s projected start", head.ID)
 }
 
-// backfill starts the requests behind a blocked head that fit and may pass.
-func (c *Coordinator) backfill(head *Lease) bool {
-	return c.backfillCached(head, newAdmitCache())
-}
-
 func (c *Coordinator) backfillCached(head *Lease, cache *admitCache) bool {
 	started := false
 	for _, holder := range c.overrunsCached(head, cache) {
@@ -963,7 +964,7 @@ func (c *Coordinator) backfillCached(head *Lease, cache *admitCache) bool {
 		sort.SliceStable(candidates, func(i, j int) bool { return expectOf(candidates[i]) < expectOf(candidates[j]) })
 	}
 	for _, req := range candidates {
-		req.BackfillReason, req.BackfillHead = "", ""
+		req.BackfillReason, req.BackfillHead, req.ShortPass = "", "", false
 		kind, reason := c.why(req)
 		// A backfilled request starts at its MIN: shrink others only for that.
 		req.atMin = true
@@ -1005,9 +1006,12 @@ func (c *Coordinator) backfillCached(head *Lease, cache *admitCache) bool {
 //     waited ExclusivePassWindow.
 //   - When the head waits only for a named lock, any request that doesn't
 //     need that lock may start if it leaves room for the head.
-//   - Capacity waits keep the tiny pass rule alongside EASY backfill: finish
-//     before the pinned head start or leave its capacity free. Larger jobs
+//   - Capacity waits keep the tiny pass rule (for TinyPassWindows windows)
+//     alongside EASY backfill: finish before the pinned head start or leave
+//     its capacity free. Larger jobs
 //     stop passing BackfillPassWindow after head arrival, except --io ones.
+//   - With short_pass, a request whose label's runs are short passes like a tiny one, within
+//     a share of the machine (shortPass).
 //   - A stuck request (see stuck) doesn't count as being ahead.
 func (c *Coordinator) mayPass(req *Lease) bool {
 	return c.mayPassCached(req, nil)
@@ -1098,16 +1102,22 @@ func (c *Coordinator) mayPassCached(req *Lease, cache *admitCache) bool {
 	if skippedStuck {
 		return tiny || hold("ordering behind a stuck head")
 	}
-	if tiny {
-		return true
-	}
 	// The window bounds how long passing jobs can postpone the head's cores;
-	// IO doesn't wait for cores, so only memory (easy) holds it.
+	// IO doesn't wait for cores, so only memory (easy) holds it. Tiny jobs
+	// pass freely for TinyPassWindows of them, then (a steady stream of them
+	// would hold the head's cores for good) only where they don't delay it.
 	headSince := now
 	if head.HeadSince != nil {
 		headSince = *head.HeadSince
 	}
-	if now-headSince >= BackfillPassWindow && !req.IO {
+	if tiny && now-headSince < TinyPassWindows*BackfillPassWindow {
+		return true
+	}
+	if now-headSince < TinyPassWindows*BackfillPassWindow && c.shortPass(req) {
+		req.ShortPass = true
+		return true
+	}
+	if now-headSince >= BackfillPassWindow && !req.IO && !tiny {
 		return hold("capacity pass window expired")
 	}
 	if len(c.overrunsCached(head, cache)) > 0 {
@@ -1124,16 +1134,6 @@ func (c *Coordinator) mayPassCached(req *Lease, cache *admitCache) bool {
 		req.BackfillHead = head.ID
 	}
 	return allowed
-}
-
-// sparesDepth says whether req, which passes the head by the EASY rule, also
-// spares the projected starts of the first reservation_depth requests waiting
-// ahead of it (Flux's "hybrid" policy): checked, as for priority requests,
-// against each prefix of them in line (the first two together, the first
-// three, ...). Exclusive requests wait for every lease anyway and are left
-// out. Depth 1 is plain EASY.
-func (c *Coordinator) sparesDepth(req *Lease, ahead []*Lease) (bool, string) {
-	return c.sparesDepthCached(req, ahead, nil)
 }
 
 func prefixProbeKey(prefix []*Lease) string {
@@ -1234,18 +1234,6 @@ func (c *Coordinator) priorityIndex() int {
 		}
 	}
 	return at
-}
-
-// sparesPriority says whether a non-priority req may start ahead of the
-// priority requests waiting in ahead, by the EASY rule against each prefix
-// of them in line (the first, the first two together, ...), so it delays
-// neither the first nor the later ones; a prefix too big for the machine at
-// once is checked as its last request alone. A tiny job (BackfillCores,
-// BackfillMem, expected within PriorityTinyExpect) still passes a request
-// with no projected start. When it passes, the first priority request is its
-// backfill head (overrun tracking).
-func (c *Coordinator) sparesPriority(req *Lease, ahead []*Lease) (bool, string) {
-	return c.sparesPriorityCached(req, ahead, nil)
 }
 
 func (c *Coordinator) sparesPriorityCached(req *Lease, ahead []*Lease, cache *admitCache) (bool, string) {

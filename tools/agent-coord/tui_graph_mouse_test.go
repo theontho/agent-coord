@@ -420,11 +420,10 @@ func TestTuiDispatchKeyBatch_DeferredDirtyPreservedAcrossNoOpPending(t *testing.
 
 func TestAllThreeGraphs_DragEdgeSlamLostReleasePinAndDirtyFalse(t *testing.T) {
 	type graphHarness struct {
-		name       string
-		setup      func() (*tuiModel, int, int, int, int) // m, gRow, plotStart, plotEnd, outsideRow
-		getCol     func(*tuiModel) int
-		getPinned  func(*tuiModel) bool
-		resetState func(*tuiModel)
+		name      string
+		setup     func() (*tuiModel, int, int, int, int) // m, gRow, plotStart, plotEnd, outsideRow
+		getCol    func(*tuiModel) int
+		getPinned func(*tuiModel) bool
 	}
 
 	harnesses := []graphHarness{

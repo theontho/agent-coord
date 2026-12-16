@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# build-release TOOL OUT [TAG COMMIT]: cross-compile the tool's RELEASE_BINS
+# for every platform into OUT, as released. The release workflow publishes the
+# result; pull requests run it to see that every platform still compiles.
+set -euo pipefail
+tool=${1:?usage: scripts/build-release TOOL OUT [TAG COMMIT]}
+out=${2:?usage: scripts/build-release TOOL OUT [TAG COMMIT]}
+tag=${3:-} commit=${4:-}
+root=$(cd "$(dirname "$0")/.." && pwd)
+mkdir -p "$out"
+out=$(cd "$out" && pwd)
+# shellcheck source=/dev/null
+RELEASE_BINS=$(. "$root/tools/$tool/tool.conf" && echo "$RELEASE_BINS")
+for pair in $RELEASE_BINS; do
+  name=${pair%%=*} pkg=${pair#*=}
+  [[ $pair == *=* ]] || pkg=.
+  for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64; do
+    os=${target%/*} arch=${target#*/}
+    asset=$name-$os-$arch
+    [[ $os != windows ]] || asset+=.exe
+    echo "building $asset"
+    (cd "$root/tools/$tool/$pkg" && CGO_ENABLED=0 GOOS=$os GOARCH=$arch \
+      go build -trimpath -ldflags "-s -w -X main.buildTag=$tag -X main.buildCommit=$commit" -o "$out/$asset" .)
+  done
+done

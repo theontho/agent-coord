@@ -233,19 +233,34 @@ func cursorAliasModel(model string) string {
 	return model
 }
 
-func estimateCursorCost(prices *PriceTable, model string, us TokenUsage) (float64, bool) {
-	if prices == nil || model == "" {
-		return 0, false
+// oldCursorEstimate is the estimate versions up to usage.json's first "est"
+// fields made, when a model took the price of any listed prefix of its name.
+func oldCursorEstimate(prices *PriceTable, model string, us TokenUsage) *float64 {
+	if prices == nil {
+		return nil
 	}
-	if c, ok := prices.Estimate(model, us, PriceExtra{}); ok {
-		return c, true
-	}
-	if alt := cursorAliasModel(model); alt != model {
-		if c, ok := prices.Estimate(alt, us, PriceExtra{}); ok {
-			return c, true
+	for _, m := range []string{model, cursorAliasModel(model)} {
+		nm := normModelKey(m)
+		var best *priceEntry
+		for i, e := range prices.Models {
+			if strings.HasPrefix(nm, e.model) && (best == nil || len(e.model) > len(best.model)) {
+				best = &prices.Models[i]
+			}
+		}
+		if best != nil {
+			if c, ok := prices.Estimate(best.model, us, PriceExtra{}); ok {
+				return &c
+			}
 		}
 	}
-	return 0, false
+	return nil
+}
+
+func setCursorEstimate(prices *PriceTable, model string, us *TokenUsage) {
+	if _, ok := prices.entry(model); !ok {
+		model = cursorAliasModel(model)
+	}
+	prices.setEstimate(us, model, PriceExtra{})
 }
 
 // ---------------------------------------------------------------- workspace & repo helpers
@@ -722,9 +737,7 @@ func (u *UsageTracker) scanCursorStateDBLocked(dbPath string, cutoff int64, cach
 				}
 			}
 			if us.Cost == nil {
-				if est, ok := estimateCursorCost(u.prices, model, us); ok {
-					us.Cost = &est
-				}
+				setCursorEstimate(u.prices, model, &us)
 			}
 			ts := parseUsageTime(r[4])
 			if ts == 0 {
@@ -824,9 +837,7 @@ func (u *UsageTracker) scanCursorStateDBLocked(dbPath string, cutoff int64, cach
 				us.Turns = 1
 			}
 			if us.Cost == nil {
-				if est, ok := estimateCursorCost(u.prices, model, us); ok {
-					us.Cost = &est
-				}
+				setCursorEstimate(u.prices, model, &us)
 			}
 			if cacheCov != nil && cacheCov.covers(cid, ts) {
 				continue
@@ -872,6 +883,7 @@ func (u *UsageTracker) scanCursorStateDBLocked(dbPath string, cutoff int64, cach
 
 type cursorCacheRow struct {
 	DedupeKey string
+	OldKey    string // key of the same row in older usage.json files
 	ConvID    string
 	TS        int64
 	Model     string
@@ -1003,10 +1015,14 @@ func (u *UsageTracker) scanCursorCacheFileLocked(
 				st.RecentIDs["cmin:"+r.ConvID] = r.TS
 			}
 		}
-		if _, done := dedupeSt.RecentIDs[r.DedupeKey]; done {
-			continue
+		_, done := dedupeSt.RecentIDs[r.DedupeKey]
+		if !done && r.OldKey != "" {
+			_, done = dedupeSt.RecentIDs[r.OldKey]
 		}
 		dedupeSt.RecentIDs[r.DedupeKey] = r.TS
+		if done {
+			continue
+		}
 		if r.TS*1000 > dedupeSt.CursorMS {
 			dedupeSt.CursorMS = r.TS * 1000
 		}
@@ -1177,9 +1193,7 @@ func parseCursorUsageJSONFile(data []byte, prices *PriceTable) []cursorCacheRow 
 			if hasCharged && chargedCents > 0 {
 				pr.usage.Cost = optCost(chargedCents/100.0, true)
 			} else if pr.usage.Total() > 0 {
-				if est, ok := estimateCursorCost(prices, pr.model, pr.usage); ok {
-					pr.usage.Cost = &est
-				}
+				setCursorEstimate(prices, pr.model, &pr.usage)
 			}
 		}
 		if pr.rank == 0 && hasCharged {
@@ -1224,22 +1238,33 @@ func parseCursorUsageJSONFile(data []byte, prices *PriceTable) []cursorCacheRow 
 		if !keep[i] {
 			continue
 		}
-		var key string
+		var key, oldKey string
 		if pr.id != "" {
 			key = "id:" + pr.id
 		} else {
-			costMC := int64(0)
-			if pr.usage.Cost != nil {
-				costMC = int64(math.Round(*pr.usage.Cost * 100000))
+			rowKey := func(prefix string, cost *float64) string {
+				costMC := int64(0)
+				if cost != nil {
+					costMC = int64(math.Round(*cost * 100000))
+				}
+				sig := fmt.Sprintf("%s%s|%d|%s|%d|%d|%d|%d|%d", prefix,
+					pr.convID, pr.ts, pr.model,
+					pr.usage.Input, pr.usage.Output, pr.usage.CacheRead, pr.usage.CacheWrite, costMC)
+				occ[sig]++
+				return fnvKey(fmt.Sprintf("%s#%d", strings.TrimPrefix(sig, prefix), occ[sig]))
 			}
-			sig := fmt.Sprintf("%s|%d|%s|%d|%d|%d|%d|%d",
-				pr.convID, pr.ts, pr.model,
-				pr.usage.Input, pr.usage.Output, pr.usage.CacheRead, pr.usage.CacheWrite, costMC)
-			occ[sig]++
-			key = "h:" + fnvKey(fmt.Sprintf("%s#%d", sig, occ[sig]))
+			// An estimate changes with the price table, so it is not part of the
+			// key. Rows counted before that have one with the family's price.
+			if pr.usage.Est == nil {
+				key = "h:" + rowKey("", pr.usage.Cost)
+			} else {
+				key = "r:" + rowKey("r:", nil)
+				oldKey = "h:" + rowKey("", oldCursorEstimate(prices, pr.model, pr.usage))
+			}
 		}
 		out = append(out, cursorCacheRow{
 			DedupeKey: key,
+			OldKey:    oldKey,
 			ConvID:    pr.convID,
 			TS:        pr.ts,
 			Model:     pr.model,
@@ -1328,9 +1353,7 @@ func parseCursorUsageCSVFile(data []byte, prices *PriceTable) []cursorCacheRow {
 			continue
 		}
 		if us.Cost == nil {
-			if est, ok := estimateCursorCost(prices, model, us); ok {
-				us.Cost = &est
-			}
+			setCursorEstimate(prices, model, &us)
 		}
 		sig := fmt.Sprintf("%d|%s|%d|%d|%d|%d", ts, model, us.Input, us.Output, us.CacheRead, us.CacheWrite)
 		occ[sig]++
@@ -1484,9 +1507,7 @@ func parseCursorAgentLine(line []byte, ctx *ParseCtx, seen *SeenResponses, price
 	}
 
 	if us.Cost == nil {
-		if est, ok := estimateCursorCost(prices, firstNonEmpty(model, ctx.Model), us); ok {
-			us.Cost = &est
-		}
+		setCursorEstimate(prices, firstNonEmpty(model, ctx.Model), &us)
 	}
 	emitUsage(ctx, out, ts, model, us)
 }
@@ -1647,9 +1668,7 @@ func (u *UsageTracker) scanCursorChatStoreLocked(dbPath string, cutoff int64) {
 			}
 			model := firstNonEmpty(strAt(v, "model"), firstNonEmpty(strAt(v, "message", "model"), defaultModel))
 			if us.Cost == nil {
-				if est, ok := estimateCursorCost(u.prices, model, us); ok {
-					us.Cost = &est
-				}
+				setCursorEstimate(u.prices, model, &us)
 			}
 			ts := parseUsageTime(v["timestamp"])
 			if ts == 0 {

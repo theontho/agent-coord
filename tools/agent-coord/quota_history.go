@@ -979,6 +979,7 @@ func defaultPullFleetQuotaHistory(ctx context.Context, peers []string, opts Quot
 	for i, peer := range peers {
 		wg.Add(1)
 		go func(idx int, host string) {
+			defer restoreTerminalOnPanic()
 			defer wg.Done()
 			hCtx, cancel := context.WithTimeout(ctx, timeout)
 			defer cancel()
@@ -1787,7 +1788,6 @@ func RenderQuotaHistorySection(
 		}
 	}
 	lines = append(lines, tuiFit(strip.String(), width))
-	graphBotOff = len(lines) - 1
 
 	// 4. Live 1-line scrub readout (when hovering/scrubbing) OR X-axis time labels
 	if scrubCol >= 0 && scrubCol < len(c.cols) {

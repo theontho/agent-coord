@@ -302,3 +302,46 @@ func TestPausedLeasesSurviveARestart(t *testing.T) {
 	f.c = f.make(Options{Measure: f.c.measure, Freeze: f.c.freeze})
 	assertEq(t, f.lease(r).FrozenHow, "unit "+scopeFor(f.lease(r)))
 }
+
+func TestAFailedThawIsRetriedAndAlerted(t *testing.T) {
+	f := newPfix(t)
+	r := f.ask(2, m("scoped", true))
+	f.mem.Full10 = 40
+	f.tick(2)
+	f.tick(30)
+	if f.lease(r).Frozen == nil {
+		t.Fatal("not paused")
+	}
+	f.freezeOK = false
+	f.mem.Full10 = 0
+	f.tick(2)
+	for range ThawAlertAfter {
+		f.tick(60)
+		if f.lease(r).Frozen == nil {
+			t.Fatal("counted as resumed although the thaw failed")
+		}
+	}
+	f.tick(2)
+	if f.c.findAlert(alertThawFailed, str(r["id"])) < 0 {
+		t.Fatalf("no alert after %d failures", f.c.thawFailed[str(r["id"])])
+	}
+	assertEq(t, len(f.events("thawed")), 0)
+	f.freezeOK = true
+	f.tick(60)
+	assertEq(t, f.lease(r).Frozen == nil, true)
+	assertEq(t, len(f.events("thawed")), 1)
+	f.tick(2)
+	assertEq(t, f.c.findAlert(alertThawFailed, str(r["id"])), -1)
+}
+
+func TestAStoppingServiceResumesPausedLeases(t *testing.T) {
+	f := newPfix(t)
+	r := f.ask(2, m("scoped", true))
+	f.mem.Full10 = 40
+	f.tick(2)
+	f.tick(30)
+	f.c.resizeAsync = true
+	f.c.thawAll()
+	assertEq(t, f.lease(r).Frozen == nil, true)
+	assertEq(t, f.froze[len(f.froze)-1], "thaw "+scopeFor(f.lease(r)))
+}

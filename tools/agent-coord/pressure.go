@@ -442,23 +442,59 @@ func (c *Coordinator) thaw(x *Lease, reason string) {
 		reason = "the lease ended"
 	}
 	paused := c.now() - *x.Frozen
-	how, pids := x.FrozenHow, x.FrozenPIDs
+	at, resource, how, pids := *x.Frozen, x.FrozenFor, x.FrozenHow, x.FrozenPIDs
 	x.Frozen, x.FrozenFor, x.FrozenHow, x.FrozenPIDs = nil, "", "", nil
-	if unit, ok := strings.CutPrefix(how, "unit "); ok && c.freeze != nil {
-		c.unitOp(func() bool { return c.freeze(unit, false) }, func(ok bool) {
-			if !ok {
-				c.stderr("agent-coord: could not thaw %s", unit)
-			}
-		})
+	resumed := func() {
+		c.log("thawed", x, map[string]any{"reason": reason, "paused": round(paused, 1)})
+		if tell {
+			c.post("agent-coord", x.Agent, fmt.Sprintf("%s (%s) resumed after %.0f s paused: %s.",
+				x.ID, x.Label, paused, reason))
+		}
 	}
-	for _, pid := range sortedKeys(pids) {
-		c.signalProcess(pid, pids[pid], sigCont, "")
-	}
-	c.log("thawed", x, map[string]any{"reason": reason, "paused": round(paused, 1)})
-	if !tell {
+	unit, isUnit := strings.CutPrefix(how, "unit ")
+	if !isUnit || c.freeze == nil {
+		for _, pid := range sortedKeys(pids) {
+			c.signalProcess(pid, pids[pid], sigCont, "")
+		}
+		resumed()
 		return
 	}
-	c.post("agent-coord", x.Agent, fmt.Sprintf("%s (%s) resumed after %.0f s paused: %s.", x.ID, x.Label, paused, reason))
+	if !tell {
+		resumed() // before the lease's "ended"
+	}
+	c.unitOp(func() bool { return c.freeze(unit, false) }, func(ok bool) {
+		if ok {
+			delete(c.thawFailed, x.ID)
+			if tell {
+				resumed()
+				c.save()
+			}
+			return
+		}
+		c.stderr("agent-coord: could not thaw %s", unit)
+		if y := c.heldLease(x.ID); y == x && y.Frozen == nil && tell {
+			// Still paused: say so, and let relievePressure try again.
+			y.Frozen, y.FrozenFor, y.FrozenHow = ptr(at), resource, how
+			c.thawFailed[y.ID]++
+			c.save()
+		}
+	})
+}
+
+// thawAll resumes every paused lease as the service stops, with nothing left
+// to do it later. One that fails stays recorded as paused for the next start.
+func (c *Coordinator) thawAll() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	async := c.resizeAsync
+	c.resizeAsync = false // wait for each
+	defer func() { c.resizeAsync = async }()
+	for _, x := range c.State.Leases {
+		if x.Frozen != nil {
+			c.thaw(x, "the service is stopping")
+			c.dirty = true
+		}
+	}
 }
 
 // unitOp runs a systemctl call: on its own goroutine for the service (never
@@ -476,8 +512,21 @@ func (c *Coordinator) unitOp(call func() bool, done func(ok bool)) {
 	}()
 }
 
-// pressureAlerts keeps a pressure alert up while leases are paused.
+// pressureAlerts keeps a pressure alert up while leases are paused, and one
+// for each that could not be resumed after ThawAlertAfter tries.
 func (c *Coordinator) pressureAlerts(raise func(*Alert, string), still func(kind, subject string) bool) {
+	for _, id := range sortedKeys(c.thawFailed) {
+		x := c.heldLease(id)
+		if x == nil {
+			delete(c.thawFailed, id)
+			continue
+		}
+		if n := c.thawFailed[id]; n >= ThawAlertAfter && !still(alertThawFailed, id) {
+			detail := fmt.Sprintf("%s (%s) is paused and could not be resumed in %d tries (%s)", id, x.Label, n, x.FrozenHow)
+			raise(&Alert{Kind: alertThawFailed, Subject: id, Since: c.now(), Agent: x.Agent, Lease: id, Detail: detail},
+				detail+". Resume it by hand: systemctl --user thaw "+strings.TrimPrefix(x.FrozenHow, "unit "))
+		}
+	}
 	var paused []string
 	since := 0.0
 	for _, x := range c.State.Leases {
@@ -497,7 +546,11 @@ func (c *Coordinator) pressureAlerts(raise func(*Alert, string), still func(kind
 		strings.Join(paused, ", "), mem.Full10, io.Full10)}, "")
 }
 
-const alertPressure = "pressure"
+const (
+	alertPressure   = "pressure"
+	alertThawFailed = "thaw-failed"
+	ThawAlertAfter  = 3
+)
 
 // pressureStatus is status's "pressure" entry, or nil without PSI.
 func (c *Coordinator) pressureStatus() any {

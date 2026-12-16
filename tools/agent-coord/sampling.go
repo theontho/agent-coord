@@ -723,6 +723,7 @@ func (c *Coordinator) Tick() {
 		}
 	}
 	c.FinishJobs()
+	c.cleanDiskSlots()
 	penalized := c.samplePenalties(now)
 	if c.jobTelemetry {
 		c.sampleTelemetry(now, every)
@@ -730,8 +731,17 @@ func (c *Coordinator) Tick() {
 		c.sampleBedsideEnergy(now)
 		c.sampleGPU(now)
 	}
+	slices := c.sliceCPU()
+	look := now-c.outsideAt >= OutsideEvery || now < c.outsideAt
+	var outside []outsideAgent
+	if look {
+		outside = c.findOutside()
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if look {
+		c.noteOutside(now, outside)
+	}
 	c.trees = map[string]map[int]bool{}
 	for _, l := range targets {
 		if tree, ok := trees[l.pid]; ok && byPID[l.pid].ok {
@@ -748,6 +758,7 @@ func (c *Coordinator) Tick() {
 	c.pressure = sample.Pressure
 	// Smoothed over ~10 s: a moment's burst shouldn't hold the line.
 	c.busy += BusySmoothing * (sample.Busy - c.busy)
+	c.sampleHost(now, sample, slices)
 	c.reloadConfig()
 	c.reloadDiskPool()
 	changed := c.prune() || c.sweepDiskSlots() || penalized

@@ -275,6 +275,7 @@ exit "$rc"
 		recordAgent(name, "error", "remote launch failed", "")
 		return 1, err
 	}
+	recordAgentLaunch(name, hostKey)
 	fmt.Fprintf(app.Stdout, "started agent-%s on %s\n", name, hostKey)
 	return 0, nil
 }

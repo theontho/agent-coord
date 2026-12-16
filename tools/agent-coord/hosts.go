@@ -40,7 +40,13 @@ func checkArgv(a *Args) []string {
 	if a.Agent != "" {
 		argv = append(argv, "--as="+a.Agent)
 	}
-	argv = append(argv, "check", "--json", "--cores="+floatArg(a.cores()), fmt.Sprintf("--mem=%d", a.mem()))
+	argv = append(argv, "check", "--json")
+	if !a.AutoCores {
+		argv = append(argv, "--cores="+floatArg(a.cores()))
+	}
+	if !a.AutoMem {
+		argv = append(argv, fmt.Sprintf("--mem=%d", a.mem()))
+	}
 	for _, f := range []struct {
 		on   bool
 		name string
@@ -98,7 +104,12 @@ func (h *hostCheck) fill(reply map[string]any) {
 func checkHost(a *Args, host string) *hostCheck {
 	h := &hostCheck{Host: host}
 	if host == "local" {
-		reply, err := request(checkRequest(a))
+		sized := *a
+		err := autoSize(&sized)
+		var reply map[string]any
+		if err == nil {
+			reply, err = request(checkRequest(&sized))
+		}
 		if err != nil {
 			h.Error = err.Error()
 		} else {
@@ -112,7 +123,7 @@ func checkHost(a *Args, host string) *hostCheck {
 	}
 	// Non-interactive shells often lack ~/.local/bin on PATH.
 	remote := `PATH="$HOME/.local/bin:$PATH" ` + strings.Join(quoted, " ")
-	output, err := commandOutput([]string{"ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host, remote},
+	output, err := commandOutput([]string{"ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "--", host, remote},
 		hostCheckTimeout)
 	// check exits 1 when the job could not start: the JSON still says why.
 	var reply map[string]any
@@ -135,6 +146,11 @@ func checkHosts(a *Args) (int, error) {
 	for _, h := range strings.Split(a.Hosts, ",") {
 		if h = strings.TrimSpace(h); h != "" && !contains(hosts, h) {
 			hosts = append(hosts, h)
+		}
+	}
+	for _, h := range hosts {
+		if strings.HasPrefix(h, "-") {
+			return 0, fail("agent-coord check: bad host name %s", quoteText(h))
 		}
 	}
 	results := make([]*hostCheck, len(hosts))

@@ -15,14 +15,23 @@ func hostActivityProbeWindow(project *Project) float64 {
 	return float64(40*len(project.Cfg.Hosts)) + 3*project.Cfg.Loops.CollectSeconds
 }
 
+// hostNames are the names an agent may report its machine by ("" for some).
+func hostNames(spec *config.Host) []string {
+	return append([]string{spec.Key, spec.Display, spec.SSH, spec.ProcessProbeSSH}, spec.Aliases...)
+}
+
 // hostActivityBusyHosts returns the set of busy host keys.
-func hostActivityBusyHosts(s *state.State, hosts []*config.Host) map[string]bool {
+func hostActivityBusyHosts(s *state.State, cfg *config.Config) map[string]bool {
+	var hosts []*config.Host
+	if cfg != nil {
+		hosts = cfg.Hosts
+	}
 	active := map[string]bool{}
 	for _, name := range s.ControllerLocks {
 		active[casefold(name)] = true
 	}
-	for _, g := range s.Agents {
-		if g.Machine != "" && (g.Status == "working" || g.Status == "waiting") {
+	for i := range s.Agents {
+		if g := &s.Agents[i]; g.Machine != "" && agentWorking(g) && !agentStale(g, cfg) {
 			active[casefold(strings.TrimSpace(g.Machine))] = true
 		}
 	}
@@ -44,7 +53,7 @@ func hostActivityBusyHosts(s *state.State, hosts []*config.Host) map[string]bool
 			busy[key] = true
 			continue
 		}
-		for _, alias := range append([]string{key, spec.Display, spec.SSH, spec.ProcessProbeSSH}, spec.Aliases...) {
+		for _, alias := range hostNames(spec) {
 			if alias != "" && active[casefold(strings.TrimSpace(alias))] {
 				busy[key] = true
 			}
@@ -64,7 +73,7 @@ func hostActivityBusyHosts(s *state.State, hosts []*config.Host) map[string]bool
 // busy hosts; it is called under the state lock. Only a fresh host probe
 // (observedAt != nil) can start an episode's clock.
 func hostActivityUpdateIdle(s *state.State, project *Project, observedAt *float64) map[string]bool {
-	busy := hostActivityBusyHosts(s, project.Cfg.Hosts)
+	busy := hostActivityBusyHosts(s, project.Cfg)
 	if s.HostIdle == nil {
 		s.HostIdle = map[string]*state.IdleEpisode{}
 	}

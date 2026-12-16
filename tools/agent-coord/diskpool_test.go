@@ -73,7 +73,7 @@ func TestDiskPoolSetupXFSBtrfsZFSIdempotent(t *testing.T) {
 	useGOOS(t, "linux")
 	setConst(t, &mountInfoPath, mountInfo)
 	setConst(t, &diskPoolStatePointer, func() string { return filepath.Join(stateDir, "disk-pool.json") })
-	setConst(t, &diskPoolChown, func(string, int, int) error { return nil })
+	setConst(t, &diskPoolChown, func(*os.File, int, int) error { return nil })
 	setConst(t, &diskPoolLookupUser, func(name string) (*user.User, error) {
 		return &user.User{Username: name, Uid: "1000", Gid: "1000", HomeDir: dir}, nil
 	})
@@ -113,7 +113,7 @@ func TestDiskPoolSetupXFSBtrfsZFSIdempotent(t *testing.T) {
 
 	// Root apply.
 	setConst(t, &diskPoolEuid, func() int { return 0 })
-	outBuf, errBuf = captureOutput(t)
+	_, errBuf = captureOutput(t)
 	code = run([]string{"disk-pool", "setup", "--fs", "xfs", "--path", xfsDir, "--slots", "2x50G,1x200G", "--owner", "mac"})
 	if code != 0 {
 		t.Fatalf("xfs setup failed: code=%d err=%s", code, errBuf.String())
@@ -254,6 +254,17 @@ func TestDiskPoolLeaseWaitCleanKeepRestartAndStatus(t *testing.T) {
 	assertEq(t, chk["ok"], any(false))
 	if !strings.Contains(str(chk["reason"]), "no free disk slot") {
 		t.Fatalf("check reason: %v", chk)
+	}
+
+	// A slot is emptied without the service's lock.
+	empty := f.c.emptySlot
+	f.c.emptySlot = func(path string) error {
+		if !f.c.mu.TryLock() {
+			t.Error("emptied a slot with the lock held")
+		} else {
+			f.c.mu.Unlock()
+		}
+		return empty(path)
 	}
 
 	// Lease 1 writes a file and ends (without --keep): slot1 is emptied and immediately handed to L3.

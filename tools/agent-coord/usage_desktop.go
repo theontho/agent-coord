@@ -138,6 +138,7 @@ func (u *UsageTracker) scanDesktopAppsLocked(cutoff int64) {
 		wg.Add(workers)
 		for w := 0; w < workers; w++ {
 			go func() {
+				defer restoreTerminalOnPanic()
 				defer wg.Done()
 				br := bufio.NewReaderSize(nil, scanBufSize)
 				var scratch []byte
@@ -587,9 +588,7 @@ func parseClaudeCoworkAuditLine(line []byte, ctx *ParseCtx, seen *SeenResponses,
 		USOnly:       strAt(uObj, "inference_geo") == "us",
 		Fast:         strAt(uObj, "speed") == "fast",
 	}
-	if cost, ok := prices.Estimate(model, us, extra); ok {
-		us.Cost = &cost
-	}
+	prices.setEstimate(&us, model, extra)
 	if deferredKey != "" {
 		if us.Total() == 0 && (us.Cost == nil || *us.Cost == 0) {
 			return

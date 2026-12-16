@@ -59,6 +59,8 @@ type Lease struct {
 
 	BackfillReason  string             `json:"backfill_reason,omitempty"`
 	BackfillHead    string             `json:"backfill_head,omitempty"`
+	ShortPass       bool               `json:"short_pass,omitempty"` // passed the head for being short (sharing.go)
+	Shared          bool               `json:"shared,omitempty"`     // a CPU weight, no quota (sharing.go)
 	Reason          string             `json:"reason,omitempty"`
 	ReasonKind      string             `json:"reason_kind,omitempty"`
 	HeadSince       *float64           `json:"head_since,omitempty"`
@@ -99,6 +101,13 @@ type Lease struct {
 	// recorded (a reused PID is not the holder), and each lock's generation.
 	PIDStart string           `json:"pid_start,omitempty"`
 	LockGens map[string]int64 `json:"lock_gens,omitempty"`
+
+	// The command "run" started, as its client reported it: if the client
+	// dies first, the lease goes on with this process as its holder
+	// (Orphaned: since when).
+	JobPID   int      `json:"job_pid,omitempty"`
+	JobStart string   `json:"job_start,omitempty"`
+	Orphaned *float64 `json:"orphaned,omitempty"`
 
 	// Paused for host pressure (pressure.go): since when, for which
 	// resource (mem or io), how ("unit NAME" frozen, or "signal": the job's
@@ -187,6 +196,7 @@ type AgentSeen struct {
 // State is everything the service keeps: state.json, plus messages.jsonl
 // and agents.json for its two bulky parts (sidefiles.go).
 type State struct {
+	Version  int                   `json:"version,omitempty"` // stateVersion (staterecover.go)
 	Leases   []*Lease              `json:"leases"`
 	Queue    []*Lease              `json:"queue"`
 	Messages []*Message            `json:"messages,omitempty"` // messages.jsonl (read from older state files)
@@ -199,9 +209,13 @@ type State struct {
 	Failures map[string][]float64  `json:"failures,omitempty"` // unattended runs' recent failures in a row
 	Ports    []*PortBlock          `json:"ports,omitempty"`    // held port blocks (ports.go)
 
-	LockGen  map[string]int64    `json:"lock_gen,omitempty"` // each lock name's last generation (never reused)
-	Cooling  map[string]*Cooling `json:"cooling,omitempty"`  // locks freed uncleanly, held back for the lock delay
-	Sessions map[string]*Session `json:"sessions,omitempty"` // opt-in per-name session tokens (sessions.go)
+	LockGen map[string]int64 `json:"lock_gen,omitempty"` // each lock name's last generation (never reused)
+	// KeepTmp: temp directories found at a recovery, and until when (Unix
+	// time) nothing deletes them: their jobs may run unknown to the state.
+	KeepTmp  map[string]float64  `json:"keep_tmp,omitempty"`
+	GenFloor int64               `json:"gen_floor,omitempty"` // generations start above it (set when LockGen was lost)
+	Cooling  map[string]*Cooling `json:"cooling,omitempty"`   // locks freed uncleanly, held back for the lock delay
+	Sessions map[string]*Session `json:"sessions,omitempty"`  // opt-in per-name session tokens (sessions.go)
 
 	// Counted resources ([resources.NAME] count = N, locks.go): Locks holds
 	// a name's first plain holder, as for any lock, and LockSlots the others;
