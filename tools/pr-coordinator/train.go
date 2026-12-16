@@ -1385,7 +1385,7 @@ func trainLandSafely(ctx context.Context, entry state.TrainEntry, attempts int, 
 					now.Sub(outage).Round(time.Minute), n, err)))
 				return
 			}
-			if trainSleep(ctx, pause) != nil {
+			if trainSleep(ctx, max(pause, githubPause())) != nil {
 				return
 			}
 			continue

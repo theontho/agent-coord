@@ -474,7 +474,7 @@ func jsonObjectKeys(t *testing.T, text string) []string {
 func TestIssue35DashboardShowsDraftStackPosition(t *testing.T) {
 	s := newStackFixture(t)
 	d := s.review(s.upper)
-	body := fmt.Sprintf(`{"data": {"repository": {"pullRequest": {
+	body := fmt.Sprintf(`{"data": {"repository": {"p102": {
 		"title": "Add user API", "isDraft": %t, "author": {"login": "octocat"},
 		"mergeable": %q, "mergeStateStatus": %q, "headRefName": %q, "headRefOid": %q,
 		"autoMergeRequest": null, "mergeQueueEntry": null,
@@ -483,10 +483,11 @@ func TestIssue35DashboardShowsDraftStackPosition(t *testing.T) {
 		"commits": {"nodes": [{"commit": {"statusCheckRollup": null}}]}}}}}`,
 		d.IsDraft, d.Mergeable, d.MergeStateStatus, d.HeadRefName, d.HeadRefOid)
 	Patch(t, &triageGh, func(args ...string) (string, error) { return body, nil })
-	row, err := triageInfo(102)
+	rows, err := triageRows(context.Background(), []int{102})
 	if err != nil {
 		t.Fatal(err)
 	}
+	row := rows[0]
 	if row.Stack == nil || row.Stack.Number != 42 || row.Stack.Size != 2 {
 		t.Fatalf("%+v", row.Stack)
 	}

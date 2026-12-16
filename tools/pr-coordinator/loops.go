@@ -384,10 +384,11 @@ func loopsSuperviseOne(ctx context.Context, n int, train map[int]bool) error {
 
 func loopsCollectCycle(ctx context.Context, tick int, mutate bool) error {
 	jobs := []string{"hosts"}
-	if mutate {
+	limited := githubPause() > 0 // probe the hosts only
+	if mutate && !limited {
 		jobs = append(jobs, "yield-runners", "cancel-stale")
 	}
-	if tick%5 == 0 {
+	if tick%5 == 0 && !limited {
 		if !mutate {
 			if _, err := loopsRefreshTriage(ctx); err != nil {
 				return err
@@ -437,6 +438,11 @@ func loopsLoop(kind string, args []string) int {
 	}
 	for tick := 0; ; tick++ {
 		var err error
+		if kind == "supervise" && !*once {
+			if err := sleepContext(ctx, githubPause()); err != nil {
+				return 130
+			}
+		}
 		if kind == "supervise" {
 			err = loopsSuperviseCycle(ctx)
 		} else {

@@ -121,10 +121,11 @@ func cancelStale(ctx context.Context) error {
 		runs = append(runs, page.WorkflowRuns...)
 	}
 	var prs []openPR
-	if err := cancelStaleDecode(ctx, &prs, GhArgv("pr", "list", "--state", "open", "--limit", "100", "--json",
-		"number,headRefName,headRefOid,labels,author,isCrossRepository")); err != nil {
+	if err := cancelStaleDecode(ctx, &prs, GhArgv(openPRListing(
+		"number,headRefName,headRefOid,labels,author,isCrossRepository")...)); err != nil {
 		return err
 	}
+	openPRsComplete(len(prs))
 	heads := map[string]openPR{}
 	for _, p := range prs {
 		labels := p.labels()

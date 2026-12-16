@@ -82,6 +82,9 @@ func runCaptureIn(ctx context.Context, argv []string, o CmdOpts) (*Proc, error) 
 	if err != nil {
 		return nil, err
 	}
+	if code != 0 && argv[0] == "gh" && strings.Contains(strings.ToLower(stderr.String()), "rate limit") {
+		githubLimited()
+	}
 	return &Proc{Args: argv, Code: code, Stdout: stdout.String(), Stderr: stderr.String()}, nil
 }
 

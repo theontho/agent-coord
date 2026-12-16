@@ -78,6 +78,25 @@ func ghJSON(ctx context.Context, v any, args ...string) error {
 	return nil
 }
 
+// openPRLimit is how many open PRs the repository-wide listings ask for; gh
+// fetches them 100 at a time, so a higher limit costs nothing until needed.
+const openPRLimit = 1000
+
+// openPRListing is the argv of a listing of the open PRs with fields.
+func openPRListing(fields string) []string {
+	return []string{"pr", "list", "--state", "open", "--limit", strconv.Itoa(openPRLimit), "--json", fields}
+}
+
+// openPRsComplete reports whether a listing of n PRs is all of them, and
+// warns when it is not.
+func openPRsComplete(n int) bool {
+	if n < openPRLimit {
+		return true
+	}
+	fmt.Fprintf(app.Stderr, "pr-coord: there are more open PRs than the %d listed; the others are not seen\n", openPRLimit)
+	return false
+}
+
 // ghDo runs a gh command that changes something, showing its output, and
 // fails with an *ExitError when gh does.
 func ghDo(ctx context.Context, args ...string) error {

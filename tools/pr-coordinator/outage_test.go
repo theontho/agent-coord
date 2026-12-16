@@ -23,8 +23,8 @@ func TestTrainOutlastsAGitHubOutageWithoutStrikes(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			w := newTrainWorld(t)
 			w.checks = outage
-			w.onSleep[6] = func() { w.checks = func() (string, string, int) { return passingChecks, "", 0 } }
-			w.onSleep[7] = w.merged
+			w.onSleep[4] = func() { w.checks = func() (string, string, int) { return passingChecks, "", 0 } }
+			w.onSleep[5] = w.merged
 			got := w.land()
 			if got.Stage != "merged" || len(w.merges) != 1 || w.strikes() != 0 {
 				t.Fatalf("entry %q %q, merges %v, strikes %d", got.Stage, got.Note, w.merges, w.strikes())

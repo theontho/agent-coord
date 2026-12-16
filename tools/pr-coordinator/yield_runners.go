@@ -157,10 +157,10 @@ func yieldRunnersAPI(ctx context.Context, v any, path string) error {
 
 func yieldRunners(ctx context.Context) error {
 	var prs []openPR
-	if err := ghJSON(ctx, &prs, "pr", "list", "--state", "open", "--limit", "100", "--json",
-		"headRefName,headRefOid,labels,author,isCrossRepository"); err != nil {
+	if err := ghJSON(ctx, &prs, openPRListing("headRefName,headRefOid,labels,author,isCrossRepository")...); err != nil {
 		return err
 	}
+	openPRsComplete(len(prs))
 	labels := P.Cfg.Labels
 	priorityBranches := map[string]bool{}
 	ours := map[[2]string]bool{}

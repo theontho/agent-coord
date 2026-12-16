@@ -665,6 +665,9 @@ func eventsCollect(ctx context.Context, legacyBaseline bool) error {
 		err   error
 	}
 	ghSources := []func(context.Context) ([]eventItem, []string, error){eventsMainFailures, eventsQueueRemovals}
+	if githubPause() > 0 {
+		ghSources = nil
+	}
 	ghResults := make([]ghResult, len(ghSources))
 	var wg sync.WaitGroup
 	for i, src := range ghSources {

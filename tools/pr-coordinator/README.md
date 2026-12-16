@@ -173,6 +173,9 @@ Spot, honor the approved spending cap, and verify resource deletion afterwards.
   The selector returns a JSON list of test paths or `"all"` when narrowing
   is unsafe. A missing or failing selector is not a passing local gate.
 
+- **Rate limits:** when GitHub limits the rate, `supervise` waits and `collect`
+  only probes hosts for 5 minutes, or twice as long as the last time (up to 20
+  minutes) if the limit persists.
 - **Pauses:** `locks/hold` (manual, never expires) and `locks/yield` in the
   data directory pause landing. `yield-runners` writes `locks/yield` while a
   priority PR waits for runners and refreshes it on every pass; a marker it
