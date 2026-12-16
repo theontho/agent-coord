@@ -255,10 +255,8 @@ func parseGeminiTokens(rawInput, rawOutput, cached, thoughts, tool, total int64,
 	if us.Total() == 0 && total > 0 {
 		us.Input = total
 	}
-	if us.Total() > 0 && prices != nil {
-		if c, ok := prices.Estimate(model, us, PriceExtra{}); ok {
-			us.Cost = &c
-		}
+	if us.Total() > 0 {
+		prices.setEstimate(&us, model, PriceExtra{})
 	}
 	return us
 }

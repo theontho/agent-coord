@@ -314,7 +314,7 @@ MESSAGES
       Organization / API spend and extra credit tracking across Copilot AI
       Credits (1 AIC = $0.01), Anthropic/Claude, OpenAI/Codex, and Google
       Cloud/Gemini (plus [org.credits.NAME] grants in config.toml).
-  agent-coord [tui|top] [--tab overview|usage|quotas|sessions|leases] [--since D]
+  agent-coord [tui|top] [--tab overview|usage|quotas|sessions|jobs|inbox] [--since D]
                       [--by agent|model|repo|day|pr] [--agent KIND] [--hosts H1,H2]
                       [--privacy 0|1|2] [--no-mouse] [--refresh] [--interval D]
                       [--dump WxH | --dump-ansi WxH] [--keys STR] [--no-color]
@@ -658,7 +658,7 @@ func flagOpt(name string, dest func(a *Args) *bool) option {
 }
 
 var subcommands = []string{"run", "hold", "check", "status", "poll", "phase", "history", "alerts", "report", "jobs",
-	"send", "inbox", "agents", "lock", "unlock", "release", "demote", "session", "serve", "service", "ports", "why", "delegate", "disk-pool", "usage", "fleet", "quota", "credits", "tui", "top", "replay"}
+	"send", "inbox", "agents", "lock", "unlock", "release", "demote", "session", "serve", "service", "ports", "why", "delegate", "disk-pool", "usage", "fleet", "fleet-export", "quota", "credits", "tui", "top", "replay"}
 
 // optionsFor lists a subcommand's options and its required ones.
 func optionsFor(action string) ([]option, []string) {
@@ -900,6 +900,12 @@ func optionsFor(action string) ([]option, []string) {
 			strOpt("--agent", func(a *Args) *string { return &a.FilterAgent }),
 			flagOpt("--local", func(a *Args) *bool { return &a.Local }),
 			flagOpt("--json", func(a *Args) *bool { return &a.JSON }))
+	case "fleet-export":
+		opts = append(opts,
+			ptrOpt("--since", parseDuration, func(a *Args) **float64 { return &a.Since }),
+			choiceOpt("--by", []string{"agent", "model", "repo", "day"}, func(a *Args) *string { return &a.UsageBy }),
+			strOpt("--agent", func(a *Args) *string { return &a.FilterAgent }),
+			flagOpt("--local", func(a *Args) *bool { return &a.Local }))
 	case "quota":
 		opts = append(opts,
 			strOpt("--provider", func(a *Args) *string { return &a.Provider }),
@@ -1341,6 +1347,8 @@ func dispatch(a *Args) error {
 		err = cmdUsage(a)
 	case "fleet":
 		err = cmdFleet(a)
+	case "fleet-export":
+		err = cmdFleetExport(a)
 	case "quota":
 		err = cmdQuota(a)
 	case "credits":

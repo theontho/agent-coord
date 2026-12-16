@@ -379,6 +379,7 @@ func dialBedsideSSH(ctx context.Context, sshTarget string) (bedsideConn, error) 
 	}
 
 	go func() {
+		defer restoreTerminalOnPanic()
 		werr := cmd.Wait()
 		c.mu.Lock()
 		c.waitErr = werr

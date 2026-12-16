@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -81,6 +82,7 @@ type UsageState struct {
 	OpenCode map[string]*OpenCodeState `json:"opencode,omitempty"`
 	Buckets  map[string]*UsageBucket   `json:"buckets"`
 	Limits   map[string]*LocalLimit    `json:"limits,omitempty"`
+	Prices   string                    `json:"prices,omitempty"` // id of the table the estimates were made with
 }
 
 // UsageRow is one grouped summary row returned by UsageTracker.Query.
@@ -145,9 +147,13 @@ type UsageTracker struct {
 	mu            sync.Mutex // guards state, loaded, dirty, lastScan, schemas, agyMeta*
 	opts          UsageOptions
 	prices        *PriceTable
+	pricesInfo    os.FileInfo // prices.toml as last read
+	pricesID      string
 	state         *UsageState
 	loaded        bool
 	dirty         bool
+	fileInfo      os.FileInfo // usage.json as last read or written; nil if missing
+	readOnly      bool        // usage.json can't be read and must not be replaced
 	lastScan      int64
 	lastRollupAt  int64
 	schemas       map[string]*openCodeSchema
@@ -182,38 +188,6 @@ func emptyUsageState() *UsageState {
 		Buckets:  map[string]*UsageBucket{},
 		Limits:   map[string]*LocalLimit{},
 	}
-}
-
-func (u *UsageTracker) ensureLoaded() {
-	if u.loaded {
-		return
-	}
-	u.loaded = true
-	u.state = emptyUsageState()
-	data, err := os.ReadFile(u.opts.StatePath)
-	if err != nil {
-		return
-	}
-	var loaded UsageState
-	if err := json.Unmarshal(data, &loaded); err != nil || loaded.Version != usageStateVersion {
-		return
-	}
-	if loaded.Files == nil {
-		loaded.Files = map[string]*TrackedFile{}
-	}
-	if loaded.Seen.Keys == nil {
-		loaded.Seen.Keys = map[string]int64{}
-	}
-	if loaded.OpenCode == nil {
-		loaded.OpenCode = map[string]*OpenCodeState{}
-	}
-	if loaded.Buckets == nil {
-		loaded.Buckets = map[string]*UsageBucket{}
-	}
-	if loaded.Limits == nil {
-		loaded.Limits = map[string]*LocalLimit{}
-	}
-	u.state = &loaded
 }
 
 func writeUsageStateAtomic(path string, data []byte) error {
@@ -253,19 +227,20 @@ func writeUsageStateAtomic(path string, data []byte) error {
 }
 
 func (u *UsageTracker) saveLocked() {
-	if !u.dirty || u.opts.StatePath == "" {
+	if !u.dirty || u.opts.StatePath == "" || u.readOnly {
 		return
 	}
 	data, err := json.Marshal(u.state)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "agent-coord: usage state marshal failed: %v\n", err)
+		warnf("usage state marshal failed: %v", err)
 		return
 	}
 	if err := writeUsageStateAtomic(u.opts.StatePath, data); err != nil {
-		fmt.Fprintf(os.Stderr, "agent-coord: usage state save failed: %v\n", err)
+		warnf("usage state save failed: %v", err)
 		return
 	}
 	u.dirty = false
+	u.fileInfo, _ = os.Stat(u.opts.StatePath)
 	now := u.lastScan
 	if now <= 0 {
 		now = time.Now().Unix()
@@ -854,9 +829,16 @@ func (u *UsageTracker) Scan(now int64) {
 		now = time.Now().Unix()
 	}
 
+	unlock, locked := lockUsageFile(u.opts.StatePath)
+	defer unlock()
+	if locked {
+		u.syncWithFile()
+	}
+
 	// Phase 0: Snapshot scan configuration under a brief lock.
 	u.mu.Lock()
 	u.ensureLoaded()
+	u.refreshPricesLocked()
 	homeDir := u.opts.HomeDir
 	retention := u.opts.Retention
 	prices := u.prices
@@ -964,6 +946,7 @@ func (u *UsageTracker) Scan(now int64) {
 		wg.Add(workers)
 		for w := 0; w < workers; w++ {
 			go func() {
+				defer restoreTerminalOnPanic()
 				defer wg.Done()
 				br := getScanBufReader()
 				defer putScanBufReader(br)
@@ -1017,14 +1000,17 @@ func (u *UsageTracker) Scan(now int64) {
 	var swg sync.WaitGroup
 	swg.Add(3)
 	go func() {
+		defer restoreTerminalOnPanic()
 		defer swg.Done()
 		stageVSCode.tracker.scanVSCodeCopilotLocked(cutoff)
 	}()
 	go func() {
+		defer restoreTerminalOnPanic()
 		defer swg.Done()
 		stageGemini.tracker.scanGeminiCLILocked(cutoff)
 	}()
 	go func() {
+		defer restoreTerminalOnPanic()
 		defer swg.Done()
 		stageDesktop.tracker.scanDesktopAppsLocked(cutoff)
 	}()
@@ -1057,16 +1043,17 @@ func (u *UsageTracker) Scan(now int64) {
 	}
 	u.lastScan = now
 	wasDirty := u.dirty
-	if u.dirty && u.opts.StatePath != "" {
+	mayWrite := u.opts.StatePath != "" && locked && !u.readOnly
+	if u.dirty && mayWrite {
 		if data, err := json.Marshal(u.state); err != nil {
-			fmt.Fprintf(os.Stderr, "agent-coord: usage state marshal failed: %v\n", err)
+			warnf("usage state marshal failed: %v", err)
 		} else {
 			savePath = u.opts.StatePath
 			saveData = data
 			u.dirty = false
 		}
 	}
-	if u.opts.StatePath != "" && (wasDirty || u.lastRollupAt == 0 || now-u.lastRollupAt >= 60) {
+	if mayWrite && (wasDirty || u.lastRollupAt == 0 || now-u.lastRollupAt >= 60) {
 		saveRollupPath = usageRollupPathForState(u.opts.StatePath)
 		saveRollup = BuildUsageRollup(u.state.Buckets, LocalHostLabel(), now)
 		wantSaveRollup = true
@@ -1076,8 +1063,8 @@ func (u *UsageTracker) Scan(now int64) {
 
 	// Phase 4 (outside u.mu): Atomic state and rollup writes on disk.
 	if len(saveData) > 0 {
-		if err := writeUsageStateAtomic(savePath, saveData); err != nil {
-			fmt.Fprintf(os.Stderr, "agent-coord: usage state save failed: %v\n", err)
+		if err := u.saveState(savePath, saveData); err != nil {
+			warnf("usage state save failed: %v", err)
 			u.mu.Lock()
 			u.dirty = true
 			u.mu.Unlock()
@@ -1538,8 +1525,35 @@ func (u *UsageTracker) Rollup(host string, now int64) UsageRollup {
 	return BuildUsageRollup(u.state.Buckets, host, now)
 }
 
+// usageWindowDays is how many local calendar days, ending today, a usage
+// window covers. Windows up to 24 h are 0: they roll with the clock. Longer
+// ones are whole days everywhere, because rollups and the daily chart keep
+// nothing finer, so a total does not depend on which of them supplied it.
+func usageWindowDays(sinceSec float64) int {
+	if sinceSec <= 86400 {
+		return 0
+	}
+	return int(math.Ceil(sinceSec / 86400))
+}
+
+// localDayStart is local midnight at the start of now's day, offset by days.
+func localDayStart(now int64, days int) time.Time {
+	t := time.Unix(now, 0).Local()
+	return time.Date(t.Year(), t.Month(), t.Day()+days, 0, 0, 0, 0, t.Location())
+}
+
+// usageWindow returns the bucket start times a window covers, from inclusive,
+// to exclusive.
+func usageWindow(sinceSec float64, now int64) (from, to int64) {
+	if days := usageWindowDays(sinceSec); days > 0 {
+		return localDayStart(now, 1-days).Unix(), localDayStart(now, 1).Unix()
+	}
+	return now - int64(sinceSec) - usageBucketSec + 1, math.MaxInt64
+}
+
 // Query aggregates tracked 15-minute UTC buckets for the given window and
-// grouping ("agent", "model", "repo", or "day").
+// grouping ("agent", "model", "repo", or "day"). Windows over 24 h are whole
+// local days, as in QueryRollup (see usageWindowDays).
 func (u *UsageTracker) Query(sinceSec float64, by, filterAgent string, includeLive bool, now int64) UsageReport {
 	u.mu.Lock()
 	defer u.mu.Unlock()
@@ -1553,7 +1567,7 @@ func (u *UsageTracker) Query(sinceSec float64, by, filterAgent string, includeLi
 	if by == "" {
 		by = "agent"
 	}
-	fromTS := now - int64(sinceSec)
+	fromTS, toTS := usageWindow(sinceSec, now)
 	filterAgent = strings.ToLower(strings.TrimSpace(filterAgent))
 
 	type acc struct {
@@ -1565,7 +1579,7 @@ func (u *UsageTracker) Query(sinceSec float64, by, filterAgent string, includeLi
 	unpricedModels := map[string]bool{}
 
 	for _, b := range u.state.Buckets {
-		if b.TS+usageBucketSec <= fromTS {
+		if b.TS < fromTS || b.TS >= toTS {
 			continue
 		}
 		if filterAgent != "" && b.Kind != filterAgent {
@@ -1587,8 +1601,10 @@ func (u *UsageTracker) Query(sinceSec float64, by, filterAgent string, includeLi
 			g = &acc{}
 			groups[key] = g
 		}
-		g.usage.Add(b.Usage)
-		totals.usage.Add(b.Usage)
+		us := b.Usage
+		us.Est = nil // only the sum of the costs is wanted
+		g.usage.Add(us)
+		totals.usage.Add(us)
 		if b.Usage.Cost == nil && b.Usage.Total() > 0 {
 			g.unpriced = true
 			totals.unpriced = true
@@ -1689,7 +1705,7 @@ func (u *UsageTracker) liveSessionsLocked(now int64, filterAgent string) []LiveA
 			LastTS:  last,
 			Sub:     tf.Ctx.Sub,
 			BG:      tf.Ctx.BG,
-			Usage:   tf.Ctx.Sum,
+			Usage:   cloneTokenUsage(tf.Ctx.Sum),
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].LastTS > out[j].LastTS })

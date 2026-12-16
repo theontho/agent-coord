@@ -2128,6 +2128,7 @@ func collectQuotas(cfg *ElasticConfig, providerFilter string, refresh, cachedOnl
 		}
 		wg.Add(1)
 		go func(idx int, tgt quotaTarget) {
+			defer restoreTerminalOnPanic()
 			defer wg.Done()
 			var q AccountQuota
 			switch tgt.provider {

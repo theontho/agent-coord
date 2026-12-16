@@ -11,9 +11,11 @@ const defaultPricesTOML = `# Default list prices for estimating coding-agent cal
 #
 # Override entries in ~/.config/agent-coord/prices.toml using the same format.
 #
-# A model matches the longest name here that its own starts with, after
-# dropping a "[...]" suffix and a provider prefix ("anthropic.", "openai/",
-# ...), with "." and "-" treated as the same.
+# A model matches its own name here, after dropping a "[...]" suffix and a
+# provider prefix ("anthropic.", "openai/", ...), with "." and "-" treated as
+# the same. A date, "latest", "preview" or a reasoning effort may follow the
+# name. Any other model, such as a "-mini", is reported as unpriced; a name
+# ending in "*" prices every model that starts with it.
 
 [settings]
 copilot_usd_per_credit = 0.01
@@ -37,9 +39,14 @@ fast = 2.0
 "claude-opus-4-7" = [5.0, 25.0, 0.50, 6.25, 10.0]
 "claude-opus-4-6" = [5.0, 25.0, 0.50, 6.25, 10.0]
 "claude-opus-4-5" = [5.0, 25.0, 0.50, 6.25, 10.0]
+"claude-opus-4-1" = [15.0, 75.0, 1.50, 18.75, 30.0]
+"claude-opus-4-0" = [15.0, 75.0, 1.50, 18.75, 30.0]
 "claude-opus-4" = [15.0, 75.0, 1.50, 18.75, 30.0]
 "claude-sonnet-5-5" = [2.0, 10.0, 0.10, 2.5, 4.0]
 "claude-sonnet-5" = [2.0, 10.0, 0.20, 2.5, 4.0]
+"claude-sonnet-4-6" = [3.0, 15.0, 0.30, 3.75, 6.0]
+"claude-sonnet-4-5" = [3.0, 15.0, 0.30, 3.75, 6.0]
+"claude-sonnet-4-0" = [3.0, 15.0, 0.30, 3.75, 6.0]
 "claude-sonnet-4" = [3.0, 15.0, 0.30, 3.75, 6.0]
 "claude-haiku-5-5" = [0.10, 0.50, 0.01, 0.125, 0.20]
 "claude-haiku-4-5" = [1.0, 5.0, 0.10, 1.25, 2.0]
@@ -56,6 +63,10 @@ fast = 2.0
 "gpt-5-4" = [2.5, 15.0, 0.25, 3.125]
 "gpt-5-3-codex" = [1.75, 14.0, 0.175, 2.1875]
 "gpt-5-2-codex" = [1.75, 14.0, 0.175, 2.1875]
+"gpt-5-1-codex-max" = [1.25, 10.0, 0.125, 1.5625]
+"gpt-5-1-codex" = [1.25, 10.0, 0.125, 1.5625]
+"gpt-5-1" = [1.25, 10.0, 0.125, 1.5625]
+"gpt-5-codex" = [1.25, 10.0, 0.125, 1.5625]
 "gpt-5" = [1.25, 10.0, 0.125, 1.5625]
 "gpt-4-1" = [2.0, 8.0, 0.50, 2.0]
 "o3" = [2.0, 8.0, 0.50, 2.5]

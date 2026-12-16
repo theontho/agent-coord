@@ -64,11 +64,11 @@ func TestCursorAliasModelPricing(t *testing.T) {
 
 	pt := defaultPriceTable()
 	u := TokenUsage{Input: 1_000_000, Output: 100_000, CacheRead: 500_000}
-	// claude-4.5-sonnet -> claude-sonnet-4-5 -> matches claude-sonnet-4 [3.0, 15.0, 0.30]
+	// claude-4.5-sonnet -> claude-sonnet-4-5 -> [3.0, 15.0, 0.30]
 	// 3.0 + 1.5 + 0.15 = 4.65
-	cost, ok := estimateCursorCost(pt, "claude-4.5-sonnet", u)
-	if !ok || math.Abs(cost-4.65) > 1e-6 {
-		t.Fatalf("estimateCursorCost(claude-4.5-sonnet) = (%v, %v), want (4.65, true)", cost, ok)
+	setCursorEstimate(pt, "claude-4.5-sonnet", &u)
+	if u.Cost == nil || math.Abs(*u.Cost-4.65) > 1e-6 {
+		t.Fatalf("estimate for claude-4.5-sonnet = %v, want 4.65", u.Cost)
 	}
 }
 

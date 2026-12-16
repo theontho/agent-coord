@@ -1707,11 +1707,28 @@ agent-coord usage --json                   # machine-readable report
   preserve historical buckets whose raw logs were rotated (`--bedside`) or to
   verify parity before migrating off bedside (`--bedside-compare`).
 
+A window of 24 hours or less (`--since 6h`) counts back from now. A longer one
+is whole local days ending today, so `7d` is today and the six days before it
+and `36h` is yesterday and today; `usage`, the TUI and fleet totals all count
+that way.
+
 Costs use logged figures where recorded (`pi`, `grok`, `opencode`, `copilot` AI
 credits) and list-price estimates otherwise (embedded defaults in
 `usage_prices.toml`, overridable in `~/.config/agent-coord/prices.toml`).
+A price applies to the model it names and its dated or reasoning-effort
+variants. Other relatives, such as a `-mini`, are listed as unpriced until they
+have a price; `"name*"` prices a whole family. Estimates follow the current
+prices, also for calls already counted. Calls counted by a version that kept
+only the resulting cost stay at that cost, as logged costs do.
 Offsets and 15-minute UTC buckets persist in `usage.json` in the state
 directory so rescans read only appended bytes.
+
+The service, the TUI and the command line share `usage.json`; a scan holds
+`usage.json.lock`, and the others wait for it (up to 30 s) and continue from
+its result. A damaged file is kept as `usage.json.bad-<time>`, one in an older
+format as `usage.json.v<N>`, and the logs still on disk are counted again. One
+that can't be read, or that a newer version wrote, is left alone with a
+warning, and nothing is saved until it can be read.
 
 `agent-coord quota` tracks remaining quota and reset times across accounts for
 **`agy`**, **`claude`**, **`codex`**, **`grok`**, and **`copilot`**:
@@ -1751,14 +1768,24 @@ agent-coord tui --dump 44x28               # mobile-width plain-text snapshot
 agent-coord tui --dump-ansi 120x35 --keys 4 # colored frame after keypresses
 ```
 
-Keybindings: `1`–`5` / `Tab` switch views (`Overview`, `Usage`, `Sessions`,
-`Quotas`, `Leases`), `j`/`k` or arrows scroll, `Enter`/`Space` drills down
-(`Usage` by agent → models for that agent) or toggles the detail drawer on
-`Usage`, `Sessions`, `Quotas`, and `Leases`, `Esc` closes details or backs out
-of a drill-down, `w` cycles time window (`24h`/`7d`/`30d`/`365d`), `v` cycles
-Usage grouping (`agent`/`model`/`repo`/`day`/`pr`), `a` cycles agent filter,
-`b` toggles `bedside` parity comparison, `r` refreshes, `R` forces live quota
-refresh, `?` opens help, `q` quits.
+Keybindings: `1`–`6` / `Tab` switch views (`Overview`, `Usage`, `Quotas`,
+`Sessions`, `Jobs`, `Inbox`), `j`/`k` or arrows scroll, `Enter`/`Space` drills
+down (`Usage` by agent → models for that agent), opens the full-screen view of
+a session or job, or opens the details of a quota or message, `i` toggles the
+detail drawer (for a queued request it says what the request waits for), `Esc`
+closes details or backs out of a drill-down, `w` cycles time window
+(`24h`/`7d`/`30d`/`365d`), `v` cycles Usage grouping
+(`agent`/`model`/`repo`/`day`/`host`/`pr`), `a` cycles agent filter (on `Inbox`,
+the message filter), `m` writes a message and `u` shows unread ones on `Inbox`, `f`
+toggles fleet mode, `p` cycles privacy, `b` toggles `bedside` parity
+comparison, `r` refreshes, `R` forces live quota refresh, `?` opens help, `q`
+quits.
+
+Fleet mode runs one command per peer and refresh over SSH (`fleet-export`;
+peers with an older version are asked through their separate subcommands). A
+peer has 6 seconds; what arrived by then is shown, marked as partial. The
+connection stays open for a minute for the next refresh, through a socket in
+`ssh/` in the state directory (not on Windows).
 
 ## Job telemetry and report
 

@@ -286,7 +286,9 @@ type linkedFileNode struct {
 	lastTS    int64
 }
 
+// cloneTokenUsage copies src for a report, without the estimate's record.
 func cloneTokenUsage(src TokenUsage) TokenUsage {
+	src.Est = nil
 	if src.Cost != nil {
 		c := *src.Cost
 		src.Cost = &c

@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"maps"
 	"regexp"
 	"sort"
 	"strconv"
@@ -561,6 +562,53 @@ func (r *tuiPrivacyRedactor) scrubText(s string) string {
 	return out
 }
 
+// queueReason redacts the coordinator's free-text reason for a wait, which
+// names other holders, locks, projects and lease IDs.
+func (r *tuiPrivacyRedactor) queueReason(s string) string {
+	s = r.scrubText(r.knownNames(s))
+	if r.level >= 2 {
+		s = redactLeaseIDTokens(s, r)
+	}
+	return s
+}
+
+// knownNames replaces the agents, locks, projects and labels redacted so far
+// wherever they stand as a whole word in s.
+func (r *tuiPrivacyRedactor) knownNames(s string) string {
+	type known struct{ raw, alias string }
+	var names []known
+	for _, kind := range []string{"agent", "lock", "repo", "job"} {
+		for raw, alias := range r.maps[kind] {
+			names = append(names, known{raw, alias})
+		}
+	}
+	sort.Slice(names, func(i, j int) bool {
+		if len(names[i].raw) != len(names[j].raw) {
+			return len(names[i].raw) > len(names[j].raw)
+		}
+		return names[i].raw < names[j].raw
+	})
+	partOfName := func(c byte) bool {
+		return c == '_' || c == '-' || c >= utf8.RuneSelf || (c|0x20 >= 'a' && c|0x20 <= 'z') || (c >= '0' && c <= '9')
+	}
+	var b strings.Builder
+next:
+	for i := 0; i < len(s); {
+		if i == 0 || !partOfName(s[i-1]) {
+			for _, n := range names {
+				if end := i + len(n.raw); strings.HasPrefix(s[i:], n.raw) && (end == len(s) || !partOfName(s[end])) {
+					b.WriteString(n.alias)
+					i = end
+					continue next
+				}
+			}
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return b.String()
+}
+
 func (r *tuiPrivacyRedactor) host(h string) string {
 	h = strings.TrimSpace(h)
 	if h == "" {
@@ -674,6 +722,250 @@ func (r *tuiPrivacyRedactor) redactJob(j TuiJobSummary) TuiJobSummary {
 	return j
 }
 
+// redactEach returns a copy of in with f applied to each element, or in itself
+// when it is empty.
+func redactEach[T any](in []T, f func(T) T) []T {
+	if len(in) == 0 {
+		return in
+	}
+	out := make([]T, len(in))
+	for i, v := range in {
+		out[i] = f(v)
+	}
+	return out
+}
+
+func (r *tuiPrivacyRedactor) path(p string) string {
+	if strings.TrimSpace(p) == "" {
+		return ""
+	}
+	return "~/" + r.alias("path", p)
+}
+
+// redactStatus redacts a status reply of this machine's coordinator.
+func (r *tuiPrivacyRedactor) redactStatus(status map[string]any) map[string]any {
+	st := maps.Clone(status)
+	items := func(key string) {
+		if list := tuiMapSlice(status, key); len(list) > 0 {
+			cp := make([]any, len(list))
+			for i, item := range list {
+				cp[i] = r.redactStatusItem(item)
+			}
+			st[key] = cp
+		}
+	}
+	items("leases")
+	if locks, ok := status["locks"].(map[string]any); ok && len(locks) > 0 {
+		cp := make(map[string]any, len(locks))
+		for name, v := range locks {
+			if lock, ok := v.(map[string]any); ok {
+				v = r.redactLock(lock)
+			}
+			cp[r.alias("lock", name)] = v
+		}
+		st["locks"] = cp
+	}
+	items("queue") // last: reasons name the holders
+	switch als := status["alerts"].(type) {
+	case []*Alert:
+		st["alerts"] = redactEach(als, func(a *Alert) *Alert {
+			if a == nil {
+				return nil
+			}
+			red := r.redactAlert(TuiAlertItem{Kind: a.Kind, Subject: a.Subject, Detail: a.Detail, Agent: a.Agent, Lease: a.Lease})
+			ac := *a
+			ac.Agent, ac.Subject, ac.Lease, ac.Detail = red.Agent, red.Subject, red.Lease, red.Detail
+			return &ac
+		})
+	case []any:
+		st["alerts"] = redactEach(als, func(entry any) any {
+			am, ok := entry.(map[string]any)
+			if !ok {
+				return entry
+			}
+			red := r.redactAlert(TuiAlertItem{Host: str(am["host"]), Kind: str(am["kind"]), Subject: str(am["subject"]),
+				Detail: str(am["detail"]), Agent: str(am["agent"]), Lease: str(am["lease"])})
+			cp := maps.Clone(am)
+			for key, v := range map[string]string{"host": red.Host, "agent": red.Agent, "subject": red.Subject,
+				"lease": red.Lease, "detail": red.Detail} {
+				if str(cp[key]) != "" {
+					cp[key] = v
+				}
+			}
+			return cp
+		})
+	}
+	if bm, ok := st["bedside"].(map[string]any); ok && r.level >= 2 {
+		bcp := maps.Clone(bm)
+		delete(bcp, "price_per_kwh")
+		st["bedside"] = bcp
+	}
+	return st
+}
+
+// redactStatusItem redacts a lease or queued request, from this machine's
+// status or a fleet peer's.
+func (r *tuiPrivacyRedactor) redactStatusItem(item map[string]any) map[string]any {
+	m := maps.Clone(item)
+	set := func(key string, f func(string) string) {
+		if s := str(m[key]); s != "" {
+			m[key] = f(s)
+		}
+	}
+	set("host", r.host)
+	set("agent", r.agentName)
+	set("project", r.repo)
+	set("label", func(s string) string { return r.alias("job", s) })
+	if locks, ok := m["locks"].([]any); ok {
+		m["locks"] = redactEach(locks, func(v any) any { return r.alias("lock", str(v)) })
+	}
+	set("reason", r.queueReason)
+	if r.level >= 2 {
+		set("id", func(s string) string { return strings.ToUpper(r.alias("j", s)) })
+		delete(m, "cost_usd")
+		delete(m, "power_cost_usd")
+	}
+	return m
+}
+
+// redactLock redacts a named lock. Its name is a "name" field in fleet data
+// and the map key, which redactStatus handles, in a status reply.
+func (r *tuiPrivacyRedactor) redactLock(lock map[string]any) map[string]any {
+	m := maps.Clone(lock)
+	for key, f := range map[string]func(string) string{
+		"host":   r.host,
+		"agent":  r.agentName,
+		"name":   func(s string) string { return r.alias("lock", s) },
+		"reason": func(s string) string { return r.alias("reason", s) },
+	} {
+		if s := str(m[key]); s != "" {
+			m[key] = f(s)
+		}
+	}
+	return m
+}
+
+func (r *tuiPrivacyRedactor) redactLiveSession(s LiveAgentSession) LiveAgentSession {
+	s.Repo = r.repo(s.Repo)
+	s.Branch = r.alias("branch", s.Branch)
+	if s.Title != "" {
+		s.Title = "(redacted)"
+	}
+	if s.Session != "" {
+		s.Session = r.alias("sess", s.Session)
+	}
+	return s
+}
+
+func (r *tuiPrivacyRedactor) redactLinked(rep LinkedUsageReport) LinkedUsageReport {
+	rep.Sessions = redactEach(rep.Sessions, func(s LinkedSession) LinkedSession { return RedactLinkedSession(s, r) })
+	rep.PRs = redactEach(rep.PRs, func(p LinkedPR) LinkedPR {
+		p.Key = r.prKey(p.Key)
+		p.Project = r.repo(p.Project)
+		if p.Title != "" {
+			p.Title = "(redacted)"
+		}
+		p.Agents = redactEach(p.Agents, r.agentName)
+		p.LinkedSessions = redactEach(p.LinkedSessions, func(s string) string { return r.alias("sess", s) })
+		if r.level >= 2 {
+			p.CoordPowerCost = 0
+		}
+		return p
+	})
+	return rep
+}
+
+func (r *tuiPrivacyRedactor) redactQuota(q AccountQuota) AccountQuota {
+	if q.Host != "" {
+		q.Host = r.host(q.Host)
+	}
+	q.Name = r.account(q.Name, q.Provider)
+	q.Account = r.account(q.Account, q.Provider)
+	q.Source = r.source(q.Source)
+	q.Note = r.scrubText(q.Note)
+	q.Error = r.scrubText(q.Error)
+	if q.Payable != nil {
+		cp := *q.Payable
+		cp.Summary = r.scrubText(cp.Summary)
+		q.Payable = &cp
+	}
+	return q
+}
+
+func (r *tuiPrivacyRedactor) redactOrgAccount(a OrgCreditAccount) OrgCreditAccount {
+	if a.Host != "" {
+		a.Host = r.host(a.Host)
+	}
+	a.Name = r.account(a.Name, a.Provider)
+	a.Account = r.account(a.Account, a.Provider)
+	a.Org = r.org(a.Org)
+	a.Plan = r.scrubText(a.Plan)
+	a.Source = r.source(a.Source)
+	a.Note = r.scrubText(a.Note)
+	a.Error = r.scrubText(a.Error)
+	return a
+}
+
+func (r *tuiPrivacyRedactor) redactOrgCredits(rep *OrgCreditReport) *OrgCreditReport {
+	if rep == nil {
+		return nil
+	}
+	cp := *rep
+	cp.Warnings = redactEach(cp.Warnings, r.scrubText)
+	cp.Accounts = redactEach(cp.Accounts, r.redactOrgAccount)
+	return &cp
+}
+
+func (r *tuiPrivacyRedactor) redactPower(p *TuiPowerTotals) *TuiPowerTotals {
+	if p == nil || r.level < 2 {
+		return p
+	}
+	cp := cloneTuiPowerTotals(p)
+	cp.ByCurrency = nil
+	cp.LocalUnpricedWh = 0
+	return cp
+}
+
+func (r *tuiPrivacyRedactor) redactMessage(msg TuiInboxMessage) TuiInboxMessage {
+	return redactInboxMessage(msg, r, r.level)
+}
+
+func (r *tuiPrivacyRedactor) redactAlert(al TuiAlertItem) TuiAlertItem {
+	return redactAlertItem(al, r, r.level)
+}
+
+func (r *tuiPrivacyRedactor) redactFleet(fs FleetSnapshot) *FleetSnapshot {
+	fs.Hosts = redactEach(fs.Hosts, func(h FleetHostSummary) FleetHostSummary {
+		h.Host = r.host(h.Host)
+		h.Error = r.scrubText(h.Error)
+		h.InboxErr = r.scrubText(h.InboxErr)
+		h.AlertsErr = r.scrubText(h.AlertsErr)
+		// Merged below; tabs never read them per host.
+		h.OrgCredits, h.LinkedSessions, h.RecentJobs, h.InboxMessages, h.Alerts = nil, nil, nil, nil, nil
+		return h
+	})
+	fs.Live = redactEach(fs.Live, func(s FleetLiveSession) FleetLiveSession {
+		s.Host = r.host(s.Host)
+		s.LiveAgentSession = r.redactLiveSession(s.LiveAgentSession)
+		return s
+	})
+	fs.Leases = redactEach(fs.Leases, r.redactStatusItem)
+	fs.Locks = redactEach(fs.Locks, r.redactLock)
+	fs.Queue = redactEach(fs.Queue, r.redactStatusItem) // after the holders its reasons name
+	fs.RecentJobs = redactEach(fs.RecentJobs, r.redactJob)
+	fs.JobsPower = r.redactPower(fs.JobsPower)
+	fs.Quotas = redactEach(fs.Quotas, r.redactQuota)
+	fs.OrgCredits = r.redactOrgCredits(fs.OrgCredits)
+	fs.Linked = r.redactLinked(fs.Linked)
+	fs.InboxMessages = redactEach(fs.InboxMessages, r.redactMessage)
+	fs.Alerts = redactEach(fs.Alerts, r.redactAlert)
+	fs.InboxErr = r.scrubText(fs.InboxErr)
+	fs.AlertsErr = r.scrubText(fs.AlertsErr)
+	// Raw per-host data behind the merged views; no tab draws it.
+	fs.PerHostUsage, fs.Rollups, fs.ByRepo, fs.allLive, fs.allLinked = nil, nil, nil, nil, LinkedUsageReport{}
+	return &fs
+}
+
 // tuiRedactSnapshot returns a redacted shallow/display copy of snap at the
 // requested privacy level (1 = names/hosts/repos/emails, 2 = also costs/IDs).
 // The live snapshot stored on tuiModel is never mutated.
@@ -714,362 +1006,30 @@ func tuiRedactSnapshotWithPeers(snap tuiSnapshot, level int, usageBy string, ext
 	out.inboxErr = r.scrubText(snap.inboxErr)
 	out.alertsErr = r.scrubText(snap.alertsErr)
 
-	// 1. Coordinator status (leases, queue, locks).
+	// Coordinator status.
 	if snap.status != nil {
-		st := make(map[string]any, len(snap.status))
-		for k, v := range snap.status {
-			st[k] = v
-		}
-		if leases := tuiMapSlice(snap.status, "leases"); len(leases) > 0 {
-			cp := make([]any, len(leases))
-			for i, l := range leases {
-				m := make(map[string]any, len(l))
-				for k, v := range l {
-					m[k] = v
-				}
-				if s := str(m["host"]); s != "" {
-					m["host"] = r.host(s)
-				}
-				if s := str(m["agent"]); s != "" {
-					m["agent"] = r.agentName(s)
-				}
-				if s := str(m["project"]); s != "" {
-					m["project"] = r.repo(s)
-				}
-				if s := str(m["label"]); s != "" {
-					m["label"] = r.alias("job", s)
-				}
-				if level >= 2 {
-					if s := str(m["id"]); s != "" {
-						m["id"] = strings.ToUpper(r.alias("j", s))
-					}
-					delete(m, "cost_usd")
-					delete(m, "power_cost_usd")
-				}
-				cp[i] = m
-			}
-			st["leases"] = cp
-		}
-		if queue := tuiMapSlice(snap.status, "queue"); len(queue) > 0 {
-			cp := make([]any, len(queue))
-			for i, q := range queue {
-				m := make(map[string]any, len(q))
-				for k, v := range q {
-					m[k] = v
-				}
-				if s := str(m["host"]); s != "" {
-					m["host"] = r.host(s)
-				}
-				if s := str(m["agent"]); s != "" {
-					m["agent"] = r.agentName(s)
-				}
-				if s := str(m["project"]); s != "" {
-					m["project"] = r.repo(s)
-				}
-				if s := str(m["label"]); s != "" {
-					m["label"] = r.alias("job", s)
-				}
-				if level >= 2 {
-					if s := str(m["id"]); s != "" {
-						m["id"] = strings.ToUpper(r.alias("j", s))
-					}
-					delete(m, "cost_usd")
-					delete(m, "power_cost_usd")
-				}
-				cp[i] = m
-			}
-			st["queue"] = cp
-		}
-		if rawLocks, ok := snap.status["locks"].(map[string]any); ok && len(rawLocks) > 0 {
-			lcp := make(map[string]any, len(rawLocks))
-			for name, v := range rawLocks {
-				if lm, ok := v.(map[string]any); ok {
-					m := make(map[string]any, len(lm))
-					for k, lv := range lm {
-						m[k] = lv
-					}
-					if s := str(m["host"]); s != "" {
-						m["host"] = r.host(s)
-					}
-					if s := str(m["agent"]); s != "" {
-						m["agent"] = r.agentName(s)
-					}
-					if s := str(m["reason"]); s != "" {
-						m["reason"] = r.alias("reason", s)
-					}
-					lcp[name] = m
-				} else {
-					lcp[name] = v
-				}
-			}
-			st["locks"] = lcp
-		}
-		if rawAlerts, hasAlerts := snap.status["alerts"]; hasAlerts && rawAlerts != nil {
-			switch als := rawAlerts.(type) {
-			case []*Alert:
-				if len(als) > 0 {
-					cp := make([]*Alert, len(als))
-					for i, a := range als {
-						if a == nil {
-							continue
-						}
-						red := redactAlertItem(TuiAlertItem{
-							Kind:    a.Kind,
-							Subject: a.Subject,
-							Detail:  a.Detail,
-							Agent:   a.Agent,
-							Lease:   a.Lease,
-						}, r, level)
-						ac := *a
-						ac.Agent = red.Agent
-						ac.Subject = red.Subject
-						ac.Lease = red.Lease
-						ac.Detail = red.Detail
-						cp[i] = &ac
-					}
-					st["alerts"] = cp
-				}
-			case []any:
-				if len(als) > 0 {
-					cp := make([]any, len(als))
-					for i, entry := range als {
-						if am, ok := entry.(map[string]any); ok {
-							m := make(map[string]any, len(am))
-							for k, v := range am {
-								m[k] = v
-							}
-							red := redactAlertItem(TuiAlertItem{
-								Host:    str(m["host"]),
-								Kind:    str(m["kind"]),
-								Subject: str(m["subject"]),
-								Detail:  str(m["detail"]),
-								Agent:   str(m["agent"]),
-								Lease:   str(m["lease"]),
-							}, r, level)
-							if str(m["host"]) != "" {
-								m["host"] = red.Host
-							}
-							if str(m["agent"]) != "" {
-								m["agent"] = red.Agent
-							}
-							if str(m["subject"]) != "" {
-								m["subject"] = red.Subject
-							}
-							if str(m["lease"]) != "" {
-								m["lease"] = red.Lease
-							}
-							if str(m["detail"]) != "" {
-								m["detail"] = red.Detail
-							}
-							cp[i] = m
-						} else {
-							cp[i] = entry
-						}
-					}
-					st["alerts"] = cp
-				}
-			}
-		}
-		if level >= 2 {
-			if bm, ok := st["bedside"].(map[string]any); ok {
-				bcp := make(map[string]any, len(bm))
-				for k, v := range bm {
-					if k == "price_per_kwh" {
-						continue
-					}
-					bcp[k] = v
-				}
-				st["bedside"] = bcp
-			}
-		}
-		out.status = st
+		out.status = r.redactStatus(snap.status)
 	}
 
-	// 2. Usage rows & live sessions.
-	if len(snap.usage.Rows) > 0 {
-		rows := make([]UsageRow, len(snap.usage.Rows))
-		copy(rows, snap.usage.Rows)
-		rowBy := firstNonEmpty(snap.usage.By, usageBy)
-		for i := range rows {
-			if rowBy == "repo" || usageBy == "repo" {
-				rows[i].Key = r.repo(rows[i].Key)
-			} else if rowBy == "host" || usageBy == "host" {
-				rows[i].Key = r.host(rows[i].Key)
-			}
-			if len(rows[i].Hosts) > 0 {
-				hs := make([]string, len(rows[i].Hosts))
-				for j, h := range rows[i].Hosts {
-					hs[j] = r.host(h)
-				}
-				rows[i].Hosts = hs
-			}
+	// Usage rows & live sessions.
+	rowBy := firstNonEmpty(snap.usage.By, usageBy)
+	out.usage.Rows = redactEach(snap.usage.Rows, func(row UsageRow) UsageRow {
+		if rowBy == "repo" || usageBy == "repo" {
+			row.Key = r.repo(row.Key)
+		} else if rowBy == "host" || usageBy == "host" {
+			row.Key = r.host(row.Key)
 		}
-		out.usage.Rows = rows
-	}
-	if len(out.usage.Totals.Hosts) > 0 {
-		hs := make([]string, len(out.usage.Totals.Hosts))
-		for j, h := range out.usage.Totals.Hosts {
-			hs[j] = r.host(h)
-		}
-		out.usage.Totals.Hosts = hs
-	}
-	if len(snap.usage.Live) > 0 {
-		live := make([]LiveAgentSession, len(snap.usage.Live))
-		for i, s := range snap.usage.Live {
-			s.Repo = r.repo(s.Repo)
-			s.Branch = r.alias("branch", s.Branch)
-			if s.Title != "" {
-				s.Title = "(redacted)"
-			}
-			if s.Session != "" {
-				s.Session = r.alias("sess", s.Session)
-			}
-			live[i] = s
-		}
-		out.usage.Live = live
-	}
+		row.Hosts = redactEach(row.Hosts, r.host)
+		return row
+	})
+	out.usage.Totals.Hosts = redactEach(snap.usage.Totals.Hosts, r.host)
+	out.usage.Live = redactEach(snap.usage.Live, r.redactLiveSession)
 
-	// 3. Linked sessions & PRs.
-	if len(snap.linked.Sessions) > 0 {
-		sess := make([]LinkedSession, len(snap.linked.Sessions))
-		for i, s := range snap.linked.Sessions {
-			if s.Host != "" {
-				s.Host = r.host(s.Host)
-			}
-			s.Session = r.alias("sess", s.Session)
-			s.Repo = r.repo(s.Repo)
-			if s.Cwd != "" {
-				s.Cwd = "~/" + r.alias("path", s.Cwd)
-			}
-			if s.Branch != "" {
-				s.Branch = r.alias("branch", s.Branch)
-			}
-			if s.Title != "" {
-				s.Title = "(redacted)"
-			}
-			if len(s.LinkedPRs) > 0 {
-				prs := make([]string, len(s.LinkedPRs))
-				for j, pr := range s.LinkedPRs {
-					prs[j] = r.prKey(pr)
-				}
-				s.LinkedPRs = prs
-			}
-			if len(s.Subagents) > 0 {
-				subs := make([]LinkedSubagent, len(s.Subagents))
-				for j, sub := range s.Subagents {
-					sub.Session = r.alias("sub", sub.Session)
-					if sub.Cwd != "" {
-						sub.Cwd = "~/" + r.alias("path", sub.Cwd)
-					}
-					if sub.Repo != "" {
-						sub.Repo = r.repo(sub.Repo)
-					}
-					subs[j] = sub
-				}
-				s.Subagents = subs
-			}
-			if len(s.CoordJobs) > 0 {
-				jobs := make([]LinkedCoordJob, len(s.CoordJobs))
-				for j, jb := range s.CoordJobs {
-					if jb.Host != "" {
-						jb.Host = r.host(jb.Host)
-					}
-					jb.Agent = r.agentName(jb.Agent)
-					jb.Repo = r.repo(jb.Repo)
-					jb.Label = r.alias("job", jb.Label)
-					if level >= 2 {
-						if jb.ID != "" {
-							jb.ID = strings.ToUpper(r.alias("j", jb.ID))
-						}
-						jb.PowerCostUSD = 0
-					}
-					jobs[j] = jb
-				}
-				s.CoordJobs = jobs
-			}
-			if level >= 2 {
-				s.CoordPowerCost = 0
-			}
-			sess[i] = s
-		}
-		out.linked.Sessions = sess
-	}
-	if len(snap.linked.PRs) > 0 {
-		prs := make([]LinkedPR, len(snap.linked.PRs))
-		for i, p := range snap.linked.PRs {
-			p.Key = r.prKey(p.Key)
-			p.Project = r.repo(p.Project)
-			if p.Title != "" {
-				p.Title = "(redacted)"
-			}
-			if len(p.Agents) > 0 {
-				agents := make([]string, len(p.Agents))
-				for j, a := range p.Agents {
-					agents[j] = r.agentName(a)
-				}
-				p.Agents = agents
-			}
-			if level >= 2 {
-				p.CoordPowerCost = 0
-			}
-			prs[i] = p
-		}
-		out.linked.PRs = prs
-	}
+	out.linked = r.redactLinked(snap.linked)
+	out.quotas = redactEach(snap.quotas, r.redactQuota)
+	out.orgCredits = r.redactOrgCredits(snap.orgCredits)
 
-	// 4. Quotas.
-	if len(snap.quotas) > 0 {
-		qs := make([]AccountQuota, len(snap.quotas))
-		for i, q := range snap.quotas {
-			if q.Host != "" {
-				q.Host = r.host(q.Host)
-			}
-			q.Name = r.account(q.Name, q.Provider)
-			q.Account = r.account(q.Account, q.Provider)
-			q.Source = r.source(q.Source)
-			q.Note = r.scrubText(q.Note)
-			q.Error = r.scrubText(q.Error)
-			if q.Payable != nil {
-				cp := *q.Payable
-				cp.Summary = r.scrubText(cp.Summary)
-				q.Payable = &cp
-			}
-			qs[i] = q
-		}
-		out.quotas = qs
-	}
-
-	// 5. Org credits.
-	if snap.orgCredits != nil {
-		cp := *snap.orgCredits
-		if len(cp.Warnings) > 0 {
-			ws := make([]string, len(cp.Warnings))
-			for i, w := range cp.Warnings {
-				ws[i] = r.scrubText(w)
-			}
-			cp.Warnings = ws
-		}
-		if len(cp.Accounts) > 0 {
-			accts := make([]OrgCreditAccount, len(cp.Accounts))
-			for i, a := range cp.Accounts {
-				if a.Host != "" {
-					a.Host = r.host(a.Host)
-				}
-				a.Name = r.account(a.Name, a.Provider)
-				a.Account = r.account(a.Account, a.Provider)
-				a.Org = r.org(a.Org)
-				a.Plan = r.scrubText(a.Plan)
-				a.Source = r.source(a.Source)
-				a.Note = r.scrubText(a.Note)
-				a.Error = r.scrubText(a.Error)
-				accts[i] = a
-			}
-			cp.Accounts = accts
-		}
-		out.orgCredits = &cp
-	}
-
-	// 6. Provider analytics (top projects — both aggregate allAnalytics and per-provider).
+	// Provider analytics (top projects, both aggregate and per provider).
 	out.allAnalytics = redactProviderAnalytics(snap.allAnalytics, r)
 	if len(snap.provAnalytics) > 0 {
 		pm := make(map[string]ProviderAnalyticsSummary, len(snap.provAnalytics))
@@ -1079,228 +1039,22 @@ func tuiRedactSnapshotWithPeers(snap tuiSnapshot, level int, usageBy string, ext
 		out.provAnalytics = pm
 	}
 
-	// 6b. Storage paths.
 	if snap.storage != nil {
 		scp := *snap.storage
-		if len(scp.Entries) > 0 {
-			entries := make([]AgentStorageEntry, len(scp.Entries))
-			for i, e := range scp.Entries {
-				if len(e.Paths) > 0 {
-					paths := make([]string, len(e.Paths))
-					for j, p := range e.Paths {
-						if strings.TrimSpace(p) != "" {
-							paths[j] = "~/" + r.alias("path", p)
-						}
-					}
-					e.Paths = paths
-				}
-				entries[i] = e
-			}
-			scp.Entries = entries
-		}
+		scp.Entries = redactEach(scp.Entries, func(e AgentStorageEntry) AgentStorageEntry {
+			e.Paths = redactEach(e.Paths, r.path)
+			return e
+		})
 		out.storage = &scp
 	}
 
-	// 7. Fleet snapshot (hosts, live sessions, leases, queue, locks, jobs, quotas, credits, linked).
+	out.recentJobs = redactEach(snap.recentJobs, r.redactJob)
+	out.jobsPower = r.redactPower(snap.jobsPower)
+	out.inboxMessages = redactEach(snap.inboxMessages, r.redactMessage)
+	out.alerts = redactEach(snap.alerts, r.redactAlert)
 	if snap.fleet != nil {
-		fcp := *snap.fleet
-		if len(fcp.Hosts) > 0 {
-			hosts := make([]FleetHostSummary, len(fcp.Hosts))
-			for i, h := range fcp.Hosts {
-				h.Host = r.host(h.Host)
-				h.Error = r.scrubText(h.Error)
-				h.InboxErr = r.scrubText(h.InboxErr)
-				h.AlertsErr = r.scrubText(h.AlertsErr)
-				hosts[i] = h
-			}
-			fcp.Hosts = hosts
-		}
-		if len(fcp.Live) > 0 {
-			flive := make([]FleetLiveSession, len(fcp.Live))
-			for i, s := range fcp.Live {
-				s.Host = r.host(s.Host)
-				s.Repo = r.repo(s.Repo)
-				s.Branch = r.alias("branch", s.Branch)
-				if s.Title != "" {
-					s.Title = "(redacted)"
-				}
-				if s.Session != "" {
-					s.Session = r.alias("sess", s.Session)
-				}
-				flive[i] = s
-			}
-			fcp.Live = flive
-		}
-		redactMapList := func(src []map[string]any, isLock bool) []map[string]any {
-			if len(src) == 0 {
-				return nil
-			}
-			dst := make([]map[string]any, len(src))
-			for i, item := range src {
-				m := make(map[string]any, len(item))
-				for k, v := range item {
-					m[k] = v
-				}
-				if s := str(m["host"]); s != "" {
-					m["host"] = r.host(s)
-				}
-				if s := str(m["agent"]); s != "" {
-					m["agent"] = r.agentName(s)
-				}
-				if isLock {
-					if s := str(m["reason"]); s != "" {
-						m["reason"] = r.alias("reason", s)
-					}
-				} else {
-					if s := str(m["project"]); s != "" {
-						m["project"] = r.repo(s)
-					}
-					if s := str(m["label"]); s != "" {
-						m["label"] = r.alias("job", s)
-					}
-					if level >= 2 {
-						if s := str(m["id"]); s != "" {
-							m["id"] = strings.ToUpper(r.alias("j", s))
-						}
-						delete(m, "cost_usd")
-						delete(m, "power_cost_usd")
-					}
-				}
-				dst[i] = m
-			}
-			return dst
-		}
-		fcp.Leases = redactMapList(fcp.Leases, false)
-		fcp.Queue = redactMapList(fcp.Queue, false)
-		fcp.Locks = redactMapList(fcp.Locks, true)
-		if len(fcp.RecentJobs) > 0 {
-			fjobs := make([]TuiJobSummary, len(fcp.RecentJobs))
-			for i, j := range fcp.RecentJobs {
-				fjobs[i] = r.redactJob(j)
-			}
-			fcp.RecentJobs = fjobs
-		}
-		if len(fcp.Quotas) > 0 {
-			fqs := make([]AccountQuota, len(fcp.Quotas))
-			for i, q := range fcp.Quotas {
-				if q.Host != "" {
-					q.Host = r.host(q.Host)
-				}
-				q.Name = r.account(q.Name, q.Provider)
-				q.Account = r.account(q.Account, q.Provider)
-				q.Source = r.source(q.Source)
-				q.Note = r.scrubText(q.Note)
-				q.Error = r.scrubText(q.Error)
-				fqs[i] = q
-			}
-			fcp.Quotas = fqs
-		}
-		if fcp.OrgCredits != nil {
-			ocp := *fcp.OrgCredits
-			if len(ocp.Warnings) > 0 {
-				ws := make([]string, len(ocp.Warnings))
-				for i, w := range ocp.Warnings {
-					ws[i] = r.scrubText(w)
-				}
-				ocp.Warnings = ws
-			}
-			if len(ocp.Accounts) > 0 {
-				accts := make([]OrgCreditAccount, len(ocp.Accounts))
-				for i, a := range ocp.Accounts {
-					if a.Host != "" {
-						a.Host = r.host(a.Host)
-					}
-					a.Name = r.account(a.Name, a.Provider)
-					a.Account = r.account(a.Account, a.Provider)
-					a.Org = r.org(a.Org)
-					a.Plan = r.scrubText(a.Plan)
-					a.Source = r.source(a.Source)
-					a.Note = r.scrubText(a.Note)
-					a.Error = r.scrubText(a.Error)
-					accts[i] = a
-				}
-				ocp.Accounts = accts
-			}
-			fcp.OrgCredits = &ocp
-		}
-		if len(fcp.Linked.Sessions) > 0 {
-			fsess := make([]LinkedSession, len(fcp.Linked.Sessions))
-			for i, s := range fcp.Linked.Sessions {
-				fsess[i] = RedactLinkedSession(s, r)
-			}
-			fcp.Linked.Sessions = fsess
-		}
-		if len(fcp.Linked.PRs) > 0 {
-			fprs := make([]LinkedPR, len(fcp.Linked.PRs))
-			for i, p := range fcp.Linked.PRs {
-				p.Key = r.prKey(p.Key)
-				p.Project = r.repo(p.Project)
-				if p.Title != "" {
-					p.Title = "(redacted)"
-				}
-				if level >= 2 {
-					p.CoordPowerCost = 0
-				}
-				fprs[i] = p
-			}
-			fcp.Linked.PRs = fprs
-		}
-		if fcp.JobsPower != nil && level >= 2 {
-			jp := cloneTuiPowerTotals(fcp.JobsPower)
-			jp.ByCurrency = nil
-			jp.LocalUnpricedWh = 0
-			fcp.JobsPower = jp
-		}
-		if len(fcp.InboxMessages) > 0 {
-			fmsgs := make([]TuiInboxMessage, len(fcp.InboxMessages))
-			for i, msg := range fcp.InboxMessages {
-				fmsgs[i] = redactInboxMessage(msg, r, level)
-			}
-			fcp.InboxMessages = fmsgs
-		}
-		if len(fcp.Alerts) > 0 {
-			fals := make([]TuiAlertItem, len(fcp.Alerts))
-			for i, al := range fcp.Alerts {
-				fals[i] = redactAlertItem(al, r, level)
-			}
-			fcp.Alerts = fals
-		}
-		fcp.InboxErr = r.scrubText(fcp.InboxErr)
-		fcp.AlertsErr = r.scrubText(fcp.AlertsErr)
-		out.fleet = &fcp
+		out.fleet = r.redactFleet(*snap.fleet)
 	}
-
-	// 8. Recent jobs & window power totals.
-	if len(snap.recentJobs) > 0 {
-		jobs := make([]TuiJobSummary, len(snap.recentJobs))
-		for i, j := range snap.recentJobs {
-			jobs[i] = r.redactJob(j)
-		}
-		out.recentJobs = jobs
-	}
-	if snap.jobsPower != nil && level >= 2 {
-		jp := cloneTuiPowerTotals(snap.jobsPower)
-		jp.ByCurrency = nil
-		jp.LocalUnpricedWh = 0
-		out.jobsPower = jp
-	}
-
-	// 9. Inbox messages & alerts.
-	if len(snap.inboxMessages) > 0 {
-		msgs := make([]TuiInboxMessage, len(snap.inboxMessages))
-		for i, msg := range snap.inboxMessages {
-			msgs[i] = redactInboxMessage(msg, r, level)
-		}
-		out.inboxMessages = msgs
-	}
-	if len(snap.alerts) > 0 {
-		als := make([]TuiAlertItem, len(snap.alerts))
-		for i, al := range snap.alerts {
-			als[i] = redactAlertItem(al, r, level)
-		}
-		out.alerts = als
-	}
-
 	return out, r
 }
 

@@ -1,10 +1,14 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"math"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -197,61 +201,227 @@ func (t *PriceTable) Apply(text, from string) error {
 	return nil
 }
 
-// Match returns the longest matching rates for model (applying long-prompt tier
-// when prompt > threshold).
-func (t *PriceTable) Match(model string, prompt int64) (PriceRates, bool) {
+// snapshotSuffix is what may follow a listed model's name without making it a
+// different model: a release date, a build tag or a reasoning effort.
+var snapshotSuffix = regexp.MustCompile(`^(?:[-@:](?:20\d\d-\d\d-\d\d|\d{4,8}|v\d+(?::\d+)?|latest|preview(?:-\d\d-\d\d(?:\d\d)?)?|exp|experimental|none|minimal|low|medium|high|xhigh|max|thinking|reasoning))+$`)
+
+// entry finds the rates for model: its own entry or that of the snapshot it
+// names, else the longest "name*" entry. A sibling such as gpt-5-mini does not
+// get gpt-5's price.
+func (t *PriceTable) entry(model string) (priceEntry, bool) {
 	nm := normModelKey(model)
-	if nm == "" {
-		return PriceRates{}, false
+	if t == nil || nm == "" {
+		return priceEntry{}, false
 	}
-	bestLen := -1
-	var best PriceRates
-	bestKey := ""
+	var best priceEntry
+	bestRank := -1
 	for _, e := range t.Models {
-		if strings.HasPrefix(nm, e.model) && len(e.model) > bestLen {
-			bestLen = len(e.model)
-			best = e.rates
-			bestKey = e.model
+		family, wild := strings.CutSuffix(e.model, "*")
+		rest, ok := strings.CutPrefix(nm, family)
+		if !ok {
+			continue
+		}
+		rank := len(family)
+		if !wild {
+			if rest != "" && !snapshotSuffix.MatchString(rest) {
+				continue
+			}
+			rank += 1 << 20
+		}
+		if rank > bestRank {
+			best, bestRank = e, rank
 		}
 	}
-	if bestLen < 0 {
-		return PriceRates{}, false
-	}
-	if tier, ok := t.Long[bestKey]; ok && prompt > tier.threshold {
-		return tier.rates, true
-	}
-	return best, true
+	return best, bestRank >= 0
 }
 
-// Estimate computes the estimated USD cost of u for model. Returns (0, false)
+// Match returns the rates for model, those of the long-prompt tier when prompt
+// is over its threshold.
+func (t *PriceTable) Match(model string, prompt int64) (PriceRates, bool) {
+	e, ok := t.entry(model)
+	if !ok {
+		return PriceRates{}, false
+	}
+	if tier, ok := t.Long[e.model]; ok && prompt > tier.threshold {
+		return tier.rates, true
+	}
+	return e.rates, true
+}
+
+// Estimate computes the estimated USD cost of one call. Returns (0, false)
 // when model is not in the price table.
 func (t *PriceTable) Estimate(model string, u TokenUsage, extra PriceExtra) (float64, bool) {
-	if t == nil {
-		return 0, false
+	return t.partCost(t.part(model, u, extra))
+}
+
+// EstimatePart is the calls of one model that are charged at the same rates.
+// Whether a call was over the long-prompt threshold is settled when it is
+// read, since only sums are kept.
+type EstimatePart struct {
+	Model        string `json:"m"`
+	Long         bool   `json:"long,omitempty"`
+	USOnly       bool   `json:"us,omitempty"`
+	Fast         bool   `json:"fast,omitempty"`
+	Input        int64  `json:"in,omitempty"`
+	Output       int64  `json:"out,omitempty"`
+	CacheRead    int64  `json:"cr,omitempty"`
+	CacheWrite5m int64  `json:"cw5m,omitempty"`
+	CacheWrite1h int64  `json:"cw1h,omitempty"`
+	WebSearches  int64  `json:"web,omitempty"`
+}
+
+// EstimatedCost records how the estimated part of a cost came about.
+type EstimatedCost struct {
+	Parts []EstimatePart `json:"parts"`
+	// Fixed is the rest of the cost: logged by the agent, or read by a version
+	// that did not record parts. A new price table does not change it.
+	Fixed *float64 `json:"fixed,omitempty"`
+}
+
+func (t *PriceTable) part(model string, u TokenUsage, extra PriceExtra) EstimatePart {
+	cw1h := min(max(extra.CacheWrite1h, 0), u.CacheWrite)
+	p := EstimatePart{Model: model, USOnly: extra.USOnly, Fast: extra.Fast, Input: u.Input, Output: u.Output,
+		CacheRead: u.CacheRead, CacheWrite5m: u.CacheWrite - cw1h, CacheWrite1h: cw1h, WebSearches: max(extra.WebSearches, 0)}
+	if e, ok := t.entry(model); ok {
+		tier, ok := t.Long[e.model]
+		p.Long = ok && u.Input+u.CacheRead+u.CacheWrite > tier.threshold
 	}
-	prompt := u.Input + u.CacheRead + u.CacheWrite
-	r, ok := t.Match(model, prompt)
+	return p
+}
+
+func (t *PriceTable) partCost(p EstimatePart) (float64, bool) {
+	e, ok := t.entry(p.Model)
 	if !ok {
 		return 0, false
 	}
-	cw1h := min(max(extra.CacheWrite1h, 0), u.CacheWrite)
-	cw5m := u.CacheWrite - cw1h
-	usd := (float64(u.Input)*r[0] +
-		float64(u.Output)*r[1] +
-		float64(u.CacheRead)*r[2] +
-		float64(cw5m)*r[3] +
-		float64(cw1h)*r[4]) / 1e6
-	if extra.USOnly {
+	r := e.rates
+	if tier, ok := t.Long[e.model]; ok && p.Long {
+		r = tier.rates
+	}
+	usd := (float64(p.Input)*r[0] +
+		float64(p.Output)*r[1] +
+		float64(p.CacheRead)*r[2] +
+		float64(p.CacheWrite5m)*r[3] +
+		float64(p.CacheWrite1h)*r[4]) / 1e6
+	if p.USOnly {
 		usd *= t.USOnly
 	}
-	if extra.Fast {
+	if p.Fast {
 		usd *= t.Fast
 	}
-	if extra.WebSearches > 0 {
-		usd += float64(extra.WebSearches) * t.WebSearchUSD
-	}
+	usd += float64(p.WebSearches) * t.WebSearchUSD
 	if math.IsNaN(usd) || math.IsInf(usd, 0) || usd < 0 {
 		return 0, false
 	}
 	return usd, true
+}
+
+// setEstimate sets the cost of one call whose log has none. The call is
+// recorded also when the table lacks the model, so that a price added later
+// applies to it.
+func (t *PriceTable) setEstimate(us *TokenUsage, model string, extra PriceExtra) {
+	if t == nil || normModelKey(model) == "" {
+		return
+	}
+	p := t.part(model, *us, extra)
+	us.Est = &EstimatedCost{Parts: []EstimatePart{p}}
+	if c, ok := t.partCost(p); ok {
+		us.Cost = &c
+	}
+}
+
+func addCosts(a, b *float64) *float64 {
+	if a == nil {
+		a, b = b, a
+	}
+	if a == nil {
+		return nil
+	}
+	sum := *a
+	if b != nil {
+		sum += *b
+	}
+	return &sum
+}
+
+// addEstimates returns the record for a and b together.
+func addEstimates(a, b TokenUsage) *EstimatedCost {
+	out := &EstimatedCost{}
+	for _, u := range []TokenUsage{a, b} {
+		if u.Est == nil {
+			out.Fixed = addCosts(out.Fixed, u.Cost)
+			continue
+		}
+		out.Fixed = addCosts(out.Fixed, u.Est.Fixed)
+	parts:
+		for _, p := range u.Est.Parts {
+			for i := range out.Parts {
+				q := &out.Parts[i]
+				if q.Model == p.Model && q.Long == p.Long && q.USOnly == p.USOnly && q.Fast == p.Fast {
+					q.Input += p.Input
+					q.Output += p.Output
+					q.CacheRead += p.CacheRead
+					q.CacheWrite5m += p.CacheWrite5m
+					q.CacheWrite1h += p.CacheWrite1h
+					q.WebSearches += p.WebSearches
+					continue parts
+				}
+			}
+			out.Parts = append(out.Parts, p)
+		}
+	}
+	return out
+}
+
+// reprice sets us.Cost from the table. Usage without a record keeps its cost.
+func (t *PriceTable) reprice(us *TokenUsage) {
+	if us.Est == nil {
+		return
+	}
+	cost := addCosts(us.Est.Fixed, nil)
+	for _, p := range us.Est.Parts {
+		if c, ok := t.partCost(p); ok {
+			cost = addCosts(cost, &c)
+		}
+	}
+	us.Cost = cost
+}
+
+// id identifies the table's contents.
+func (t *PriceTable) id() string {
+	models := slices.Clone(t.Models)
+	for i := range models {
+		models[i].from = ""
+	}
+	slices.SortFunc(models, func(a, b priceEntry) int { return strings.Compare(a.model, b.model) })
+	sum := sha256.Sum256(fmt.Append(nil, models, t.Long, t.WebSearchUSD, t.USOnly, t.Fast))
+	return hex.EncodeToString(sum[:8])
+}
+
+// refreshPricesLocked rereads prices.toml if it changed and brings every
+// estimate made with another table up to date.
+func (u *UsageTracker) refreshPricesLocked() {
+	if u.prices == nil {
+		return
+	}
+	dir := u.opts.ConfigDir
+	if dir == "" {
+		dir = filepath.Dir(ConfigFile)
+	}
+	info, _ := os.Stat(filepath.Join(dir, "prices.toml"))
+	if u.pricesID == "" || !sameUsageFile(info, u.pricesInfo) {
+		u.prices, u.pricesInfo = loadPriceTable(u.opts.ConfigDir), info
+		u.pricesID = u.prices.id()
+	}
+	if u.state.Prices == u.pricesID {
+		return
+	}
+	for _, b := range u.state.Buckets {
+		u.prices.reprice(&b.Usage)
+	}
+	for _, tf := range u.state.Files {
+		u.prices.reprice(&tf.Ctx.Sum)
+	}
+	u.state.Prices = u.pricesID
+	u.dirty = true
 }

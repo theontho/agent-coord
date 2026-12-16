@@ -181,7 +181,7 @@ func buildFleetAllTabsTestModel(now int64, fleetEnabled bool) *tuiModel {
 			{"id": "L401", "host": "lin-box-a", "agent": "codex-a", "cores": 8.0, "mem": float64(16 * GiB), "mem_used": float64(10 * GiB), "project": "beta-engine", "label": "lina-rust-check", "granted": float64(now - 45)},
 		},
 		Queue: []map[string]any{
-			{"id": "L402", "host": "lin-box-b", "agent": "grok-b", "cores": 6.0, "mem": float64(12 * GiB), "project": "gamma-ml", "label": "linb-eval-queue", "why": "waiting for gpu"},
+			{"id": "L402", "host": "lin-box-b", "agent": "grok-b", "cores": 6.0, "mem": float64(12 * GiB), "project": "gamma-ml", "label": "linb-eval-queue", "reason": "waiting for gpu"},
 		},
 		Locks: []map[string]any{
 			{"name": "gpu", "host": "mac-work", "agent": "claude-1", "reason": "local bench"},
@@ -531,7 +531,6 @@ func TestFleetCollectRemoteScriptAndMergeAllTabs(t *testing.T) {
 		`agent-coord credits --cached --json`,
 		`agent-coord usage --sessions --since '7d' --limit 60 --json`,
 		`agent-coord jobs --since '7d' --top 40 --json`,
-		`"credits":%s,"linked":%s,"jobs":%s`,
 	} {
 		if !strings.Contains(script, want) {
 			t.Fatalf("buildFleetRemoteScript missing %q:\n%s", want, script)
