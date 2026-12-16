@@ -335,6 +335,12 @@ func loopsSuperviseOne(ctx context.Context, n int, train map[int]bool) error {
 	if ready, _, _, err := landingChecks(ctx, n); err != nil || !ready {
 		return err
 	}
+	if admitted, err := draftsEnsureAdmitted(ctx, n, current); err != nil {
+		return err
+	} else if !admitted {
+		return loopsRecord(ctx, "pr", "--note", fmt.Sprintf("Ready, but head %s has no settled exact-head review; run finish-draft %d",
+			runePrefix(current.HeadRefOid, 9), n), pr, "waiting")
+	}
 	touches, err := laneTouches(ctx, n)
 	if err != nil {
 		return err

@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -311,28 +313,52 @@ func landingOwnerAuthored(pr *PullRequest) bool {
 	return pr.Author.Login == P.Owner && !pr.IsCrossRepository
 }
 
-// botAdmission is DATA/bot-admissions/PR.json: the exact head and branch a
-// bot PR was admitted to readiness at.
-type botAdmission struct {
+// headAdmission is DATA/bot-admissions/PR.json: the exact head and branch a
+// PR was admitted to readiness at. Every PR has one; the directory keeps the
+// name it had when only bot PRs did.
+type headAdmission struct {
 	Head   string `json:"head"`
 	Branch string `json:"branch"`
 }
 
-func landingBotAdmission(pr int) string {
+func landingAdmissionPath(pr int) string {
 	return filepath.Join(P.Data, "bot-admissions", fmt.Sprintf("%d.json", pr))
 }
 
-// landingBotAdmitted: only allowlisted bots need a local record of exact-head
-// readiness admission.
-func landingBotAdmitted(number int, pr *PullRequest) bool {
-	if !landingAllowedBot(pr) {
+// landingRecordAdmission records that the PR's review and certification
+// evidence was accepted at head.
+func landingRecordAdmission(pr int, head, branch string) error {
+	path := landingAdmissionPath(pr)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	return state.WriteJSON(path, headAdmission{Head: head, Branch: branch})
+}
+
+// landingDropAdmission forgets the PR's admission.
+func landingDropAdmission(pr int) error {
+	if err := os.Remove(landingAdmissionPath(pr)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// landingAdmitted reports whether the PR's current head was admitted.
+func landingAdmitted(number int, pr *PullRequest) bool {
+	var admitted headAdmission
+	if state.ReadJSON(landingAdmissionPath(number), &admitted) == nil &&
+		admitted == (headAdmission{Head: pr.HeadRefOid, Branch: pr.HeadRefName}) {
 		return true
 	}
-	var admitted botAdmission
-	if state.ReadJSON(landingBotAdmission(number), &admitted) != nil {
+	if !landingOwnerAuthored(pr) {
 		return false
 	}
-	return admitted == botAdmission{Head: pr.HeadRefOid, Branch: pr.HeadRefName}
+	// Owner PRs registered before they needed a record were handed to the
+	// train at an exact head; registering now requires the admission.
+	rows, err := trainRead()
+	return err == nil && pr.HeadRefOid != "" && hasTrainRow(rows, func(r *state.TrainEntry) bool {
+		return r.PR == number && r.Head == pr.HeadRefOid && !trainParked(r.Stage)
+	})
 }
 
 // EligibleOpts are landingEligible's options.
@@ -581,7 +607,7 @@ func landingStackEnqueue(ctx context.Context, pr int, head string, stack *Stack,
 		o := DefaultEligible()
 		o.Stack = fresh
 		if !landingEligible(current, o) ||
-			!landingBotAdmitted(pr, current) ||
+			!landingAdmitted(pr, current) ||
 			!landingReviewed(current) ||
 			current.MergeQueueEntry != nil ||
 			current.AutoMergeRequest != nil ||
@@ -671,7 +697,7 @@ func landingEnqueueResult(ctx context.Context, number int, head string, priority
 	if err != nil {
 		return 0, "", "", err
 	}
-	if !landingEligible(before, o) || (!priority && !landingBotAdmitted(number, before)) || before.HeadRefOid != head {
+	if !landingEligible(before, o) || (!priority && !landingAdmitted(number, before)) || before.HeadRefOid != head {
 		return EnqueueStopped, "", "PR head or eligibility changed", nil
 	}
 	if !priority && landingPaused() {
@@ -696,7 +722,7 @@ func landingEnqueueResult(ctx context.Context, number int, head string, priority
 	if err != nil {
 		return 0, "", "", err
 	}
-	if !landingEligible(info, o) || (!priority && !landingBotAdmitted(number, info)) || !landingReviewed(info) || info.HeadRefOid != head {
+	if !landingEligible(info, o) || (!priority && !landingAdmitted(number, info)) || !landingReviewed(info) || info.HeadRefOid != head {
 		return EnqueueStopped, "", "PR head, eligibility or review changed", nil
 	}
 	if info.MergeQueueEntry != nil {

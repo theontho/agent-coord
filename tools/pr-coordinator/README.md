@@ -213,7 +213,8 @@ Spot, honor the approved spending cap, and verify resource deletion afterwards.
   unadmitted non-draft PR to draft unless it is paused, enqueued, or has
   auto-merge enabled. It then uses the normal exact-head review, certification,
   and readiness gates. `handoff`, `train add`, and `train retry` can resume an
-  already admitted bot head; a new head needs `finish-draft` again. The
+  already admitted bot head; a new head needs `finish-draft` again (see
+  **Exact-head admission**). The
   supervisor does not automatically adopt bot PRs. Required checks, any
   GitHub workflow-run approvals, and merge-queue requirements still apply.
 - **Landing:** `lane.generated` is a list of full-path regexes, with ordered
@@ -337,7 +338,21 @@ Spot, honor the approved spending cap, and verify resource deletion afterwards.
   ready run with `drafts.ready_run_suffix` (default `/ ready`). Drafted,
   closed, merged, changed-head, or conflicting PRs no longer hold that slot
   (GitHub starts no `pull_request` run for a PR without a merge ref).
-  If interrupted after readiness, rerun `finish-draft PR` to recover train
+- **Exact-head admission:** the train and the supervisor enqueue a PR only at a
+  head recorded in `bot-admissions/PR.json` (named for the bot PRs that first
+  had one). `finish-draft` writes the record when review and certification of
+  that head have settled, just before it marks the PR ready. An owner PR that
+  was made ready some other way is admitted by `handoff`, `train add`,
+  `train retry` or the supervisor when its current head has a settled
+  exact-head review, no failed or pending certification, and (without a ready
+  router) its `drafts.required_statuses`. Otherwise those commands refuse it,
+  the supervisor notes it on the dashboard, and `finish-draft PR` requests the
+  review and waits for it without returning the PR to draft. A commit pushed
+  after the handoff parks the train entry; review the new head and run
+  `finish-draft` again. `land-asap` PRs are the exception: the label itself
+  authorizes the enqueue. Train entries that were active at a recorded head
+  before owner PRs had records stay admitted at that head.
+- **Recovery:** if interrupted after readiness, rerun `finish-draft PR` to recover train
   registration, or use `handoff PR` for an already-ready PR. After fixing the
   cause of a blocked entry, rerun any of those commands or use `train add PR`
   or `train retry PR`. `retry` requires a blocked entry; `add` can also

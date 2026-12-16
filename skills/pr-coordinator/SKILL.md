@@ -43,7 +43,10 @@ every machine staffed with implementer or long-run work suited to its hardware.
   `app/<login>` and same-repository head branch targeting the configured
   base). Start with `finish-draft PR`; it converts an unadmitted ready bot PR
   to draft and applies the same review, certification, readiness and merge
-  gates. Use `finish-draft` again if the head changes.
+  gates.
+- A PR lands only at the head whose review and certification were accepted. A
+  commit pushed after readiness or handoff parks the train entry: get the new
+  head reviewed, then use `finish-draft` again.
 
 ## Coordinator setup
 

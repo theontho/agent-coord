@@ -142,6 +142,9 @@ func newStackFixture(t *testing.T) *stackFixture {
 	Patch(t, &trainSleep, s.sleep)
 	Patch(t, &stackTime, func() float64 { return 1_795_804_200 + s.seconds })
 	Patch(t, &stackMonotonic, func() float64 { return s.seconds })
+	for _, pr := range []*nativeStackPR{s.pr, s.upper} {
+		landingAdmit(t, pr.Number, s.review(pr))
+	}
 	return s
 }
 

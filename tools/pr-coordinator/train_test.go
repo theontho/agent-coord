@@ -124,6 +124,9 @@ func TestTrainRechecksTransientEnqueueRejectionAndParksAfterTwo(t *testing.T) {
 	landingInProcess(c)
 	head := strings.Repeat("a", 40)
 	row := landingOpenPR(head)
+	for n := 7; n <= 9; n++ {
+		landingAdmit(t, n, row)
+	}
 	var reads []PullRequest // landing.review side effects; empty means return row
 	var checks []bool
 	checksReturn := false
@@ -272,6 +275,7 @@ func TestIssue37UnstableHeadNeedsAPassingGateAndOnlyLocalFailures(t *testing.T) 
 		return 0
 	})
 	landingInProcess(c)
+	landingAdmit(t, 7, pr)
 	for _, tc := range cases {
 		name := tc.Name
 		os.Remove(merge)
@@ -442,6 +446,7 @@ func TestQueueRebuildRetryWaitsForHoldAndNeverUsesADifferentHead(t *testing.T) {
 	})
 	for _, head = range []string{"expected", "changed"} {
 		landingInProcess(c)
+		landingAdmit(t, 7, landingOpenPR("expected"))
 		hold := filepath.Join(P.Data, "locks/hold")
 		os.WriteFile(hold, nil, 0o644)
 		Patch(t, &trainSleep, func(context.Context, time.Duration) error { os.Remove(hold); return nil })

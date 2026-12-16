@@ -7,8 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
-	"os"
 	"path/filepath"
 	"runtime/debug"
 	"slices"
@@ -1012,7 +1010,7 @@ func trainRefreshToDraftImpl(ctx context.Context, n int, wt, branch, head string
 		return nil
 	}
 	bot := landingAllowedBot(current)
-	if bot && (!landingBotAdmitted(n, current) || current.HeadRefName != branch) {
+	if bot && (!landingAdmitted(n, current) || current.HeadRefName != branch) {
 		return trainNeedAgent(ctx, n, fmt.Sprintf("#%d: bot PR branch or admission changed; no refresh made.", n))
 	}
 	if current.MergeQueueEntry != nil || current.AutoMergeRequest != nil {
@@ -1021,10 +1019,8 @@ func trainRefreshToDraftImpl(ctx context.Context, n int, wt, branch, head string
 	if err := ghDo(ctx, "pr", "ready", strconv.Itoa(n), "--undo"); err != nil {
 		return err
 	}
-	if bot {
-		if err := os.Remove(landingBotAdmission(n)); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return err
-		}
+	if err := landingDropAdmission(n); err != nil {
+		return err
 	}
 	result, err := trainRefresh(ctx, n, wt, branch, active, head)
 	switch {
@@ -1341,11 +1337,33 @@ func trainLandAttempt(ctx context.Context, l *trainLanding, waiting bool) error 
 	if info == nil {
 		return errors.New("could not read PR state")
 	}
+	if err := trainAtHandedOffHead(ctx, l, info); err != nil {
+		return err
+	}
 	l.Head, l.Base = info.HeadRefOid, info.BaseRefOid
 	if err := trainRetry(l.PR, l.Head, "land", "base", optional(l.Base)).Check(); err != nil {
 		return err
 	}
 	return trainLand(ctx, l)
+}
+
+// trainAtHandedOffHead parks an open PR whose head is no longer the one
+// handed to the train: the new head has not been reviewed. Rows that
+// predate heads take the head they are first read at.
+func trainAtHandedOffHead(ctx context.Context, l *trainLanding, info *prView) error {
+	if info.State != "OPEN" || l.Head == "" || info.HeadRefOid == l.Head {
+		return nil
+	}
+	head, err := trainSettledHead(ctx, l.PR, l.Head, 5, 30*time.Second)
+	if err != nil {
+		return err
+	}
+	if head != l.Head {
+		return &trainParkError{msg: fmt.Sprintf("#%d: head changed from %s to %s after the handoff; review the new head, then use finish-draft.",
+			l.PR, runePrefix(l.Head, 9), runePrefix(head, 9))}
+	}
+	info.HeadRefOid = head
+	return nil
 }
 
 func trainLandImpl(ctx context.Context, l *trainLanding) error {
@@ -1408,6 +1426,9 @@ func trainLandOnce(ctx context.Context, l *trainLanding, wt string, active func(
 	if info.State != "OPEN" {
 		return true, trainStatus(ctx, n, strings.ToLower(info.State), "no longer open")
 	}
+	if err := trainAtHandedOffHead(ctx, l, info); err != nil {
+		return true, err
+	}
 	l.Head, l.Base = info.HeadRefOid, info.BaseRefOid
 	if err := trainRetry(n, l.Head, "land", "base", optional(l.Base)).Check(); err != nil {
 		return true, err
@@ -1428,8 +1449,10 @@ func trainLandOnce(ctx context.Context, l *trainLanding, wt string, active func(
 	if !landingEligible(current, o) {
 		return ask(fmt.Sprintf("#%d is not an eligible ready owner or allowlisted bot PR targeting the configured base.", n))
 	}
-	if !landingBotAdmitted(n, current) {
-		return ask(fmt.Sprintf("#%d: bot PR head needs readiness admission via finish-draft.", n))
+	if admitted, err := draftsEnsureAdmitted(ctx, n, current); err != nil {
+		return true, err
+	} else if !admitted {
+		return ask(fmt.Sprintf("#%d: PR head needs readiness admission via finish-draft.", n))
 	}
 	queued, err := landingQueued(ctx, n)
 	if err != nil {
