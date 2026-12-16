@@ -173,6 +173,15 @@ Spot, honor the approved spending cap, and verify resource deletion afterwards.
   The selector returns a JSON list of test paths or `"all"` when narrowing
   is unsafe. A missing or failing selector is not a passing local gate.
 
+- **Retention:** once a day `collect` runs `prune`. It drops the dashboard and
+  train rows of PRs that have been merged or closed for
+  `[retention] closed_pr_days` (default `14`), the `refs/coord` refs of closed
+  PRs, and whatever is older than `file_days` (default `30`) among certification
+  and retry logs, retry records, certification plans, admissions, per-PR markers
+  and locks, and event consumers other than `supervisor`. Files of open PRs and
+  logs that a retry record names stay; `archive/` and other files are never
+  touched. `0` keeps everything. A weekly report for an older week then lacks
+  its certification logs.
 - **Rate limits:** when GitHub limits the rate, `supervise` waits and `collect`
   only probes hosts for 5 minutes, or twice as long as the last time (up to 20
   minutes) if the limit persists.

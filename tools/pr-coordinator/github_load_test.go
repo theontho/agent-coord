@@ -176,7 +176,7 @@ func TestLoopsPauseWhenGitHubLimitsTheRate(t *testing.T) {
 	var ran []string
 	c.Handle("pr-coord", func(inv *Invocation) int { ran = append(ran, inv.Args[len(inv.Args)-1]); return 0 })
 	calls = 0
-	if err := loopsCollectCycle(context.Background(), 0, true); err != nil || calls != 0 || strings.Join(ran, " ") != "hosts" {
+	if err := loopsCollectCycle(context.Background(), 0, true); err != nil || calls != 0 || strings.Join(ran, " ") != "hosts prune" {
 		t.Fatalf("ran %v, %d gh calls: %v", ran, calls, err)
 	}
 	limited = false

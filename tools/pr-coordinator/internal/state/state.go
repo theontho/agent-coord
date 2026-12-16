@@ -57,7 +57,9 @@ type PR struct {
 	Stage   string `json:"stage,omitempty"`
 	Machine string `json:"machine,omitempty"`
 	Note    string `json:"note,omitempty"`
-	Extra   Extra  `json:"-"`
+	// ClosedAt is when prune first saw the PR merged or closed.
+	ClosedAt string `json:"closed_at,omitempty"`
+	Extra    Extra  `json:"-"`
 }
 
 // Machine is a host card on the dashboard, derived from the hosts' probes
@@ -314,7 +316,7 @@ func appendOptStringField(dst []byte, key, val string) []byte {
 
 func (p *PR) UnmarshalJSON(b []byte) error { return decodeKeep(b, (*plainPR)(p), &p.Extra) }
 func (p PR) MarshalJSON() ([]byte, error) {
-	if len(p.Extra) > 0 {
+	if len(p.Extra) > 0 || p.ClosedAt != "" {
 		return encodeKeep(plainPR(p), p.Extra)
 	}
 	dst := make([]byte, 0, 64+len(p.Title)+len(p.Stage)+len(p.Machine)+len(p.Note))

@@ -399,6 +399,9 @@ func loopsCollectCycle(ctx context.Context, tick int, mutate bool) error {
 		}
 		jobs = append(jobs, "lifecycle", "graph")
 	}
+	if pruneDue() {
+		jobs = append(jobs, "prune")
+	}
 	for _, command := range jobs {
 		if err := runChecked(ctx, CLI(command), CmdOpts{Timeout: 1200 * time.Second}); err != nil {
 			if ctx.Err() != nil {

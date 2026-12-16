@@ -108,6 +108,13 @@ collect_seconds = 60
 # after the latest one (0: never). `pr-coord retry-reset PR` clears them now.
 expire_days = 7
 
+[retention]
+# collect drops the records of finished work once a day: the rows of PRs closed
+# this many days ago, and older logs, retry records, plans, markers and idle
+# event consumers (0: keep).
+closed_pr_days = 14
+file_days = 30
+
 [hosts.controller]
 display = "Controller"
 description = "POSIX controller"

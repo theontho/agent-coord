@@ -61,6 +61,7 @@ var localCommands = []commandSpec{
 	{"status", "show local data locations and status"},
 	{"run", "run dashboard and read-only collectors (or opt into landing)"},
 	{"collect", "refresh host, PR lifecycle and dependency datasets"},
+	{"prune", "drop old records of closed PRs and finished work (collect runs it daily)"},
 	{"supervise", "run the auto-enqueue loop"},
 	{"capacity", "wait for priority holds and run the project's CI capacity gate"},
 	{"release-hold", "wait for a PR to merge, then remove the manual hold"},
@@ -725,7 +726,7 @@ func runMain(ctx context.Context, argv []string) (code int) {
 		return migrateDataMain(args)
 	case "run":
 		return runStack(ctx, args)
-	case "supervise", "collect", "handoff", "watch-draft", "finish-draft", "retry-reset", "remote-agent", "agent-env":
+	case "supervise", "collect", "handoff", "watch-draft", "finish-draft", "retry-reset", "prune", "remote-agent", "agent-env":
 		return dispatch(cmd, args)
 	}
 	return extraCommand(cmd, args)
