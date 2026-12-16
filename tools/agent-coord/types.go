@@ -187,6 +187,7 @@ type AgentSeen struct {
 // State is everything the service keeps: state.json, plus messages.jsonl
 // and agents.json for its two bulky parts (sidefiles.go).
 type State struct {
+	Version  int                   `json:"version,omitempty"` // stateVersion (staterecover.go)
 	Leases   []*Lease              `json:"leases"`
 	Queue    []*Lease              `json:"queue"`
 	Messages []*Message            `json:"messages,omitempty"` // messages.jsonl (read from older state files)
@@ -199,9 +200,10 @@ type State struct {
 	Failures map[string][]float64  `json:"failures,omitempty"` // unattended runs' recent failures in a row
 	Ports    []*PortBlock          `json:"ports,omitempty"`    // held port blocks (ports.go)
 
-	LockGen  map[string]int64    `json:"lock_gen,omitempty"` // each lock name's last generation (never reused)
-	Cooling  map[string]*Cooling `json:"cooling,omitempty"`  // locks freed uncleanly, held back for the lock delay
-	Sessions map[string]*Session `json:"sessions,omitempty"` // opt-in per-name session tokens (sessions.go)
+	LockGen  map[string]int64    `json:"lock_gen,omitempty"`  // each lock name's last generation (never reused)
+	GenFloor int64               `json:"gen_floor,omitempty"` // generations start above it (set when LockGen was lost)
+	Cooling  map[string]*Cooling `json:"cooling,omitempty"`   // locks freed uncleanly, held back for the lock delay
+	Sessions map[string]*Session `json:"sessions,omitempty"`  // opt-in per-name session tokens (sessions.go)
 
 	// Counted resources ([resources.NAME] count = N, locks.go): Locks holds
 	// a name's first plain holder, as for any lock, and LockSlots the others;

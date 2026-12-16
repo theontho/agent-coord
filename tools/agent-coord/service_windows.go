@@ -162,6 +162,10 @@ func cmdService(action string) (int, error) {
 	return 0, nil
 }
 
+// claimState: the endpoint's lock (claimInstance) already keeps a second
+// service out.
+func claimState(string, time.Duration) (func(), bool) { return func() {}, true }
+
 // claimInstance locks the endpoint's lock file; it fails while another
 // server holds it.
 func claimInstance(endpoint string) (func(), bool) {

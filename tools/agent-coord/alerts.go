@@ -24,6 +24,8 @@ import (
 //     leases paused for pressure).
 //   - disk-low: a mount with running --disk leases has less than DiskMargin
 //     free (sizing.go).
+//   - state-recovered, state-unsaved: state.json could not be read at the
+//     last start, or cannot be written (staterecover.go).
 //   - pressure: leases are paused for host memory or io pressure
 //     (pressure.go).
 
@@ -180,6 +182,7 @@ func (c *Coordinator) checkAlerts(cpu map[string]float64) bool {
 
 	c.diskLow(raise, still)
 	c.pressureAlerts(raise, still)
+	c.stateAlerts(raise, still)
 
 	// failing-unattended: raised as runs end (noteEnd); cleared a day after
 	// the last failure.

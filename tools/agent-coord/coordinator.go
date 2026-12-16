@@ -267,6 +267,13 @@ type Coordinator struct {
 	press       pressureState
 	pen         penaltyState
 
+	// Reading and saving the state (staterecover.go): set when this start
+	// could not read it, why the last write failed, and when the last good
+	// copy was made.
+	recovered *recoveredState
+	stateErr  atomic.Pointer[string]
+	prevAt    atomic.Int64
+
 	// Holder-death detection (exitwatch.go): the watcher and the PIDs it
 	// watches (PID -> recorded start time); nil until watchExits.
 	exits       exitWatcher
@@ -426,15 +433,7 @@ func newCoordinator(stateFile string, o Options) *Coordinator {
 	if c.mono == nil {
 		c.mono = monoClock
 	}
-	c.State = newState()
-	if data, err := os.ReadFile(stateFile); err == nil {
-		loaded := newState()
-		if json.Unmarshal(data, loaded) == nil {
-			c.State = loaded
-			c.normalize()
-			c.restorePeaks()
-		}
-	}
+	c.loadState()
 	c.loadSideFiles()
 	for _, x := range c.State.Leases {
 		for _, usage := range x.ExclusiveUsage {
@@ -444,6 +443,10 @@ func newCoordinator(stateFile string, o Options) *Coordinator {
 	c.prune()
 	c.sweepPorts()
 	c.reloadDiskPool()
+	if c.recovered != nil {
+		c.keepSlotsAfterRecovery()
+		return c
+	}
 	c.sweepDiskSlots()
 	c.sweepTmp()
 	return c
@@ -590,24 +593,31 @@ func (w *stateWriter) flush(seq int64, write func([]byte) bool) {
 }
 
 // writeState replaces the state file with data (a temp file, then rename).
+// A failure is kept for an alert (stateAlerts) until a write succeeds.
 func (c *Coordinator) writeState(data []byte) bool {
-	if err := os.MkdirAll(filepath.Dir(c.stateFile), 0o700); err != nil {
+	err := c.replaceState(data)
+	if err != nil {
 		c.stderr("agent-coord: state: %v", err)
+		c.stateErr.Store(ptr(err.Error()))
 		return false
+	}
+	c.stateErr.Store(nil)
+	stateWrites.Add(1)
+	c.refreshPrev(data)
+	return true
+}
+
+func (c *Coordinator) replaceState(data []byte) error {
+	if err := os.MkdirAll(filepath.Dir(c.stateFile), 0o700); err != nil {
+		return err
 	}
 	tmp := strings.TrimSuffix(c.stateFile, filepath.Ext(c.stateFile)) + ".tmp"
 	// Inbox messages may include command arguments.
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		c.stderr("agent-coord: state: %v", err)
-		return false
+		return err
 	}
 	_ = os.Chmod(tmp, 0o600)
-	if err := os.Rename(tmp, c.stateFile); err != nil {
-		c.stderr("agent-coord: state: %v", err)
-		return false
-	}
-	stateWrites.Add(1)
-	return true
+	return os.Rename(tmp, c.stateFile)
 }
 
 // entry is one history event's common fields for a lease.
@@ -1673,7 +1683,7 @@ func (c *Coordinator) Flush() {
 // agents live in their own files (sidefiles.go).
 func (c *Coordinator) encodeState() ([]byte, error) {
 	core := *c.State
-	core.Messages, core.Agents = nil, nil
+	core.Version, core.Messages, core.Agents = stateVersion, nil, nil
 	core.Peaks = c.savedPeaks()
 	return json.Marshal(&core)
 }

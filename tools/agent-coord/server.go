@@ -27,6 +27,9 @@ import (
 // runaway or malformed client without '\n' cannot allocate unbounded memory.
 var maxIPCRequestBytes int64 = 4 << 20
 
+// StateLockWait is how long a starting service waits for a stopping one.
+var StateLockWait = 10 * time.Second
+
 // serve answers requests until SIGTERM or SIGINT. On Windows socketPath is
 // the endpoint file, and a second server for the same endpoint exits at once.
 func serve(socketPath, stateFile string, opts Options) error {
@@ -78,6 +81,12 @@ func serveContext(ctx context.Context, socketPath, stateFile string, opts Option
 		}
 		defer releaseInstance()
 	} else {
+		// Before touching the socket: a second service must not take it over.
+		release, ok := claimState(stateFile, StateLockWait)
+		if !ok {
+			return fail("agent-coord: another service is using %s", filepath.Dir(stateFile))
+		}
+		defer release()
 		_ = os.Remove(socketPath)
 	}
 	shared := linux && socketPath == SocketPath && stateFile == StateFile &&

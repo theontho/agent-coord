@@ -20,8 +20,8 @@ import (
 // the full record that history, report and --peaks read.
 //
 // The summary is rebuilt from the history (one event at a time) only when it
-// is missing, unreadable or behind the history (a crash before its last
-// save). Keys with no run in the LearnedForget before the newest run are dropped, so what is learned stays
+// is missing or unreadable; one behind the history (a crash before its last
+// save) has the newer events added. Keys with no run in the LearnedForget before the newest run are dropped, so what is learned stays
 // bounded however long the service runs, and outlives rotated history files.
 
 const (
@@ -31,7 +31,7 @@ const (
 	learnedVersion = 2
 	// LearnedSaveEvery bounds how often the ~1 MB summary is rewritten. A
 	// crash before a save loses nothing: the summary is then behind the
-	// history, and startup rebuilds it (well under a second). Shutdown saves.
+	// history, and startup adds the newer events. Shutdown saves.
 	LearnedSaveEvery = 15 * time.Minute
 	LearnedForget    = 90 * 86400.0 // seconds without a run before a key is dropped
 )
@@ -76,8 +76,8 @@ func (c *Coordinator) resetLearned() {
 	c.used, c.usedAt = map[string]float64{}, 0
 }
 
-// loadSamples loads the learned summary once: from learned.json when it is
-// current, else by replaying the history.
+// loadSamples loads the learned summary once: from learned.json, else by
+// replaying the history.
 func (c *Coordinator) loadSamples() {
 	if c.samples != nil {
 		return
@@ -97,8 +97,8 @@ func (c *Coordinator) loadSamples() {
 	c.saveLearned(true)
 }
 
-// loadLearned reads learned.json; false if it is missing, unreadable, of
-// another version, or behind the history's newest event.
+// loadLearned reads learned.json and adds the history's newer events; false
+// if it is missing, unreadable or of another version.
 func (c *Coordinator) loadLearned() bool {
 	data, err := os.ReadFile(c.learnedPath())
 	if err != nil {
@@ -106,9 +106,6 @@ func (c *Coordinator) loadLearned() bool {
 	}
 	var disk learnedOnDisk
 	if json.Unmarshal(data, &disk) != nil || (disk.Version != learnedVersion && disk.Version != 1) {
-		return false
-	}
-	if newest, ok := newestHistoryTime(c.historyFile); ok && newest > disk.Through {
 		return false
 	}
 	for _, k := range disk.Keys {
@@ -139,6 +136,17 @@ func (c *Coordinator) loadLearned() bool {
 		c.used[project] = used
 	}
 	c.usedAt = disk.UsageAt
+	if newest, ok := newestHistoryTime(c.historyFile); ok && newest > disk.Through {
+		// Behind the history (a crash before its last save): add what came
+		// after, keeping what was learned from history files since rotated away.
+		eachHistory(disk.Through, c.historyFile, func(e map[string]any) {
+			if at := numOr(e, "time", 0); at > disk.Through {
+				c.remember(e)
+				c.learnedTo = math.Max(c.learnedTo, at)
+			}
+		})
+		c.learnedDirty = true
+	}
 	return true
 }
 
