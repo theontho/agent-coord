@@ -67,7 +67,7 @@ const (
 	// shorter half-life, never above the largest of the last CPURecentRuns
 	// samples (so a label that now uses less follows within that many runs),
 	// and never below the --cores of a run in the last CPUCapHold that used
-	// all of them (at least CPUCapped of them for at least CPULearnMinRun).
+	// all of them (at least CPUCapped of them).
 	CPUHalfLife   = 5.0
 	CPURecentRuns = 5
 	CPUCapHold    = 3
@@ -224,17 +224,25 @@ func endedMemSample(e map[string]any) (sizeSample, bool) {
 }
 
 // endedCPUSample is the CPU sample of a successful ended event: its peak
-// cores, at most its --cores; a run shorter than CPULearnMinRun counts at
-// its size, and one that used all its cores is marked capped.
+// cores, at most its --cores, marked capped when it used them all. A run
+// shorter than CPULearnMinRun never reaches its smoothed peak: it counts its
+// mean use (CPU seconds over run time), and teaches nothing when that was
+// not measured (its --cores are what it asked for, not what it used).
 func endedCPUSample(e map[string]any) (sizeSample, bool) {
-	if !isNumber(e["cores_peak"]) || !isNumber(e["cores"]) || truthy(e["io"]) || truthy(e["exclusive"]) {
+	if !isNumber(e["cores"]) || truthy(e["io"]) || truthy(e["exclusive"]) {
 		return sizeSample{}, false
 	}
-	peak, _ := num(e["cores_peak"])
+	peak, hasPeak := num(e["cores_peak"])
 	cores, _ := num(e["cores"])
 	at := numOr(e, "time", 0)
-	if numOr(e, "run", 0) < CPULearnMinRun {
-		return sizeSample{V: cores, T: at}, true // a short run never reaches its smoothed peak
+	if run := numOr(e, "run", 0); run < CPULearnMinRun {
+		used, ok := num(e["cpu_s"])
+		if !ok || run <= 0 {
+			return sizeSample{}, false
+		}
+		peak = math.Max(peak, used/run)
+	} else if !hasPeak {
+		return sizeSample{}, false
 	}
 	if peak >= CPUCapped*cores {
 		return sizeSample{V: cores, T: at, Cap: true}, true

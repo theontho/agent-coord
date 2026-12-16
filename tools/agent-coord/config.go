@@ -228,7 +228,7 @@ var (
 	CPULearnKeep        = 20
 	CPULearnProjectRuns = 10 // a project's runs needed to stand in for a new label
 	CPULearnFloor       = 1.0
-	CPULearnMinRun      = 30.0 // runs shorter than this never reach a smoothed peak
+	CPULearnMinRun      = 30.0 // runs shorter than this never reach a smoothed peak: they count their mean use
 	PeakWindow          = 4.0  // peak cores are the largest use over windows at least this long
 	GPUSample           = 30.0 // GPU use of leases holding the gpu lock is sampled this often
 	BedsideProcSample   = 8.0  // per-PID GPU/VRAM query cadence via bedside p <pids> (6-10 s)

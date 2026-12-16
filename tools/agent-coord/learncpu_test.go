@@ -42,3 +42,37 @@ func TestHistoryAcceptsDays(t *testing.T) {
 		t.Fatalf("7d: %v %v", v, err)
 	}
 }
+
+func TestShortRunsTeachTheirMeanCPU(t *testing.T) {
+	f := newFixture(t)
+	f.clock.freeze(1e6)
+	x := &Lease{Agent: "a", Label: "quick", Cores: 4, Client: ClientVersion}
+	for i := 0; i < CPULearnRuns; i++ {
+		r := f.ask(4, m("label", "quick"))
+		f.clock.advance(10)
+		f.release(r, m("code", 0.0, "cpu_s", 2.0)) // 0.2 cores over 10 s
+	}
+	if got, ok := f.c.learnedCores(x); !ok || got != CPULearnFloor {
+		t.Fatalf("learned %v %v, want the floor", got, ok)
+	}
+	// A short run that used everything it asked for still counts in full.
+	for i := 0; i < CPULearnRuns; i++ {
+		r := f.ask(4, m("label", "burst"))
+		f.clock.advance(10)
+		f.release(r, m("code", 0.0, "cpu_s", 39.5))
+	}
+	x.Label = "burst"
+	if got, ok := f.c.learnedCores(x); !ok || f.c.cpuNeed(x) != 4 {
+		t.Fatalf("learned %v %v, need %v, want 4", got, ok, f.c.cpuNeed(x))
+	}
+	// Unmeasured short runs teach nothing.
+	for i := 0; i < CPULearnRuns; i++ {
+		r := f.ask(4, m("label", "unmeasured"))
+		f.clock.advance(10)
+		f.release(r, m("code", 0.0))
+	}
+	x.Label = "unmeasured"
+	if got, ok := f.c.learnedCores(x); ok {
+		t.Fatalf("learned %v from runs that were not measured", got)
+	}
+}

@@ -31,7 +31,18 @@ type child interface {
 // never signals a reaped, reused PID) and checked by checkSignal.
 type procChild struct {
 	p     *os.Process
-	start string // processIdentity at spawn
+	start string   // processIdentity at spawn
+	cpu   *float64 // set by Wait: see CPUSeconds
+}
+
+// CPUSeconds is the CPU time of the finished job and every descendant it
+// waited for, however short it ran; false when unknown. Windows counts only
+// the job's first process, so it reports none there.
+func (c procChild) CPUSeconds() (float64, bool) {
+	if windows || c.cpu == nil || *c.cpu < 0 {
+		return 0, false
+	}
+	return *c.cpu, true
 }
 
 func (c procChild) Pid() int { return c.p.Pid }
@@ -51,6 +62,9 @@ func (c procChild) Wait() int {
 	state, err := c.p.Wait()
 	if err != nil || state == nil {
 		return 1
+	}
+	if c.cpu != nil {
+		*c.cpu = (state.UserTime() + state.SystemTime()).Seconds()
 	}
 	if ws, ok := state.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
 		return -int(ws.Signal())
@@ -73,7 +87,7 @@ var spawnFn = func(cmd []string, cores float64, mem int64, env []string, opts Sp
 	if p == nil {
 		return nil, closer, errors.New("no process started")
 	}
-	return procChild{p, processIdentity(p.Pid)}, closer, nil
+	return procChild{p: p, start: processIdentity(p.Pid), cpu: ptr(-1.0)}, closer, nil
 }
 
 // Commands of detached runs, replaceable in tests.
@@ -431,6 +445,11 @@ func runLeased(a *Args, command []string, retry map[string]any, outcome *runOutc
 		}()
 	}
 	code := job.Wait()
+	if timed, ok := job.(interface{ CPUSeconds() (float64, bool) }); ok {
+		if secs, ok := timed.CPUSeconds(); ok {
+			end["cpu_s"] = round(secs, 2)
+		}
+	}
 	close(stopFollowing)
 	following.Wait()
 	oomKills, oomPeak := oom.result()

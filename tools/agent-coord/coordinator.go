@@ -800,6 +800,19 @@ func (c *Coordinator) logEnd(x *Lease, held bool, extra map[string]any) map[stri
 		for k, v := range extra {
 			e[k] = v
 		}
+		// CPU seconds used: the largest of what the client's kernel counted,
+		// the scope's counters and the sampled tree, since each can miss some
+		// (processes nobody waited for; a run shorter than a sample).
+		used, known := num(extra["cpu_s"])
+		if usec := finalCG["usage_usec"]; usec > 0 {
+			used, known = math.Max(used, float64(usec)/1e6), true
+		}
+		if tel := c.tel[x.ID]; tel != nil && tel.CPU != nil {
+			used, known = math.Max(used, *tel.CPU), true
+		}
+		if known {
+			e["cpu_s"] = round(used, 2)
+		}
 		ended = c.log("ended", x, e)
 		c.noteEnd(x, extra)
 		c.returnToReservation(x)

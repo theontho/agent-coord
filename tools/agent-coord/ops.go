@@ -624,6 +624,9 @@ func (c *Coordinator) opRelease(req map[string]any, agent string) reply {
 			extra[k] = v
 		}
 	}
+	if v, ok := num(req["cpu_s"]); ok && v >= 0 && !math.IsInf(v, 0) && !math.IsNaN(v) {
+		extra["cpu_s"] = v
+	}
 	var target *Lease
 	for _, x := range append(append([]*Lease{}, c.State.Leases...), c.State.Queue...) {
 		if x.ID == id {
