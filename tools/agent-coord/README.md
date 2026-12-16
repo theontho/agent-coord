@@ -350,6 +350,28 @@ enables each feature only when delegated:
   non-timing leases off those cores until the timing run finishes, then
   restores their `AllowedCPUs=`.
 
+### Sharing CPU by weight (`share_cpu`, off by default)
+
+With `share_cpu = true`, a `run` that was promised nothing about its cores
+(not `--exclusive`, `--exclusive-lock`, `--headroom`, `--reserve`, `--io` or
+MIN:MAX) gets `CPUWeight` 100 x `--cores` instead of a `CPUQuota`. Alone it may
+use idle cores; in a crowd each gets CPU in proportion to what it asked for.
+Its CPU admission becomes a gate that holds only jobs not known to be short
+(label history within 2 minutes), and for 2 minutes at most: memory, disk,
+locks and the line work as before. While a lease with guaranteed cores runs,
+the others get their quota back. Detached runs keep their quota.
+
+Try it on a host's own history first: `agent-coord replay
+~/.local/state/agent-coord/history.jsonl --policy shared`, next to `--policy
+current`. Replaying a week of two Linux hosts, it left the delay about the same
+on a 12-core host and cut it by a third on a crowded 8-core one; a tighter gate
+(0.7 of the cores) made both worse.
+
+`memory_high` (default 0.9) is the share of `--mem` at which a lease is
+throttled and reclaimed; 0 leaves only the hard limit. The kernel's
+documentation advises `memory.high` only where something watches the cgroup, so
+compare kills and stalled jobs with it off on one host before changing others.
+
 ## Pressure: holding and pausing leases (Linux)
 
 Pressure stall information (PSI, `/proc/pressure/*`, Linux 4.20 and later)
@@ -520,6 +542,18 @@ Agents are named after their git worktree's folder (`worktree-ultima`), or
 give each its own with `--as`, and see [Sessions](#sessions) to have the
 service catch a clash.
 
+`run` also sets the variables that build and test tools size their worker pools
+from (`GOMAXPROCS`, `CARGO_BUILD_JOBS`, `RUST_TEST_THREADS`,
+`RAYON_NUM_THREADS`, `TOKIO_WORKER_THREADS`, `PYTHON_CPU_COUNT`,
+`PYTEST_XDIST_AUTO_NUM_WORKERS`, `LOKY_MAX_CPU_COUNT`, `OMP_NUM_THREADS`,
+`OPENBLAS_NUM_THREADS`, `CMAKE_BUILD_PARALLEL_LEVEL`) to the lease's cores,
+except those already set. Jest, Vitest, Playwright, Bazel and Gradle read only
+their own flags: pass them `$COMPUTE_LEASE_CORES`.
+
+`examples/lease-heavy-hook.py` is a sample Claude Code hook that runs matching
+heavy commands under a lease, so that leasing does not rest on the agent
+remembering.
+
 ### Named resources
 
 `lock NAME` and `run --lock NAME` (or `--exclusive-lock NAME`, or a `phase`
@@ -541,6 +575,9 @@ lease's locks end with the lease.
   again, your leftover `unlock` fails instead of freeing their lock.
   `lock NAME --extend --ttl D [--gen N]` pushes your lock's expiry to D from
   now and keeps its generation. `unlock` without `--gen` works as before.
+- **Taking turns with queued runs.** A plain `lock NAME` that a queued
+  request is already next for is refused, unless it has a `--ttl` (so its end
+  is bounded) or `--force`.
 - **Lock delay.** A lock freed uncleanly (its holder's PID died, a lease
   holding it ended because its process exited, its TTL lapsed, or it was
   forced with `unlock --force` or `release --force`) *cools* for
@@ -697,6 +734,16 @@ Whole-machine `--exclusive` stops every other job, so it is kept short:
   both are still caps for `run`. Use `--lock wan` if large transfers should
   take turns; `--io` does not take a lock on its own. `status --json` shows
   `io`, `measured_cores`, and `claimed_mem` for running IO leases.
+- **Sizes are optional.** `run`, `hold` and `check` without `--cores` or
+  `--mem` choose them and say so on stderr: from the label's earlier runs, else
+  from similar labels', else from the project's, else 2 cores and 4G. A label
+  whose last runs used all the cores they had gets twice as many. The chosen
+  `--mem` is twice the estimate, as a cap, with the estimate itself passed as
+  `--peak`, so admission counts what the job needs. `--reserve` needs both.
+- **Similar labels.** What labels teach is also kept under the label with its
+  numbers and hashes replaced (`PR 2750 cert` and `PR 2751 cert` are both
+  `PR # cert`). A label with too few runs of its own uses that before its
+  project's.
 - **CPU tuning** (each set by the service's environment, read at start):
   - *Learned CPU claims* (`AGENT_COORD_LEARNED_CPU`, default on). Once a
     label has 5 successful runs with measured peaks (this agent's, else any
@@ -707,7 +754,8 @@ Whole-machine `--exclusive` stops every other job, so it is kept short:
     labels instead, once the project has 10. The claim goes up fast and comes
     down within a few runs:
     - each of the last 20 samples (peak cores, at most the run's `--cores`;
-      a run shorter than 30 s counts at its size) weighs 0.5^(age / 5),
+      a run shorter than 30 s counts at its mean CPU, and not at all
+      when that was not measured) weighs 0.5^(age / 5),
       age in runs, newest 0, and the claim is the weighted 90th percentile,
       so one new higher run raises it at once;
     - never above the largest of the last 5 samples, so a label that now
@@ -913,7 +961,11 @@ Whole-machine `--exclusive` stops every other job, so it is kept short:
     Predictions are for planning only: nothing is ever stopped for running
     past one.
     Tiny jobs (at most 1 core/1 GiB, no disk) retain their pass rule even
-    without a projection. After a capacity head waits 10 minutes, no new
+    without a projection, for the head's first 30 minutes at the front; after
+    that they too may only fill gaps that do not delay it. With `short_pass =
+    true`, jobs whose label always ended within 2 minutes pass the same way,
+    while together they hold at most half the cores and a quarter of the
+    memory. After a capacity head waits 10 minutes, no new
     capacity backfill passes it. Jobs reserving disk do not pass capacity waits,
     nor do jobs pass a capacity-waiting head with named locks. Queued lock
     users keep their order, except for the existing stuck-head exception.
@@ -1239,6 +1291,9 @@ idle_after = 120         # 0..86400 s ...
 idle_target_use = 0.7    # (0..1]: ... down to ceil(peak / this)
 grow_demand = 0.75       # (0..1]: grow while using at least this share of the grant
 grow_margin = 1          # 0..64 cores kept free beyond a project's share when growing
+share_cpu = false        # true: weights instead of quotas (see "Sharing CPU by weight", Linux)
+memory_high = 0.9        # 0..1: share of --mem where a lease is throttled (0 or 1: never; Linux)
+short_pass = false       # true: jobs whose label always ends within 2 min may pass a waiting head
 lease_cpu_weight = 20    # 1..10000: CPUWeight of leases.slice (Linux); agent CLIs have 100
 agents_memory_low = 0.20 # 0..0.50: fraction of RAM protected on agents.slice via MemoryLow (0 disables)
 lease_io_weight = 20     # 1..10000: IOWeight of leases.slice when io is delegated (Linux)
@@ -1477,6 +1532,23 @@ seconds with usable samples, and approximate active seconds within those
 samples. A zero observed duration means there was no utilization evidence.
 `agent-coord history [--since 6h] [--json]` prints it (default: last 24 h).
 
+`orphaned` marks a lease whose `run` process was killed while its command
+went on: the command holds the lease, with its locks, temp directory and disk
+slot, until it ends.
+
+Once a minute the service also adds a line about the whole machine to
+`host.jsonl` beside the history (rotated the same way): busy cores, cores used
+by leases, by `agents.slice` and `leases.slice` (Linux), claimed cores,
+available memory, requests waiting by reason, and CPU, memory and io pressure.
+`agent-coord history --host [--since 6h] [--json]` prints it. Nothing is
+learned from it; it shows whether cores were free while requests waited.
+
+`agent-coord replay FILE --policy NAME` runs the jobs in a history file through
+admission again on a simulated clock and compares the delay by run length with
+what was recorded (`--cores`, `--mem` and `--outside` describe the machine when
+the file is from another one). It leaves out disk and VMs, so use it to compare
+policies, not to predict a wait.
+
 `ended` events also carry the lease's measured peaks: `mem_peak` (bytes, the
 largest sampled use as admission measures it), `mem_peak_scope` (the scope's
 kernel `memory.peak`, which includes page cache, when `run` made the scope)
@@ -1524,6 +1596,9 @@ is affected, once in its inbox. Nothing is pushed or leaves the machine.
 | `idle-with-queue` | requests wait, under a quarter of the cores are busy (measured) and nothing has started for 15 min | nobody (subject `host`) |
 | `long-wait` | a request has waited 30 min | the waiting agent |
 | `failing-unattended` | an unattended run (`run --unit`, `hold --unit` or `--pidfile`) ended with a non-zero exit or a signal twice in a row within a day (subject `unit NAME`, or `label LABEL` for PID files) | the lease's agent |
+| `agents-outside` | agent CLIs (claude, codex, gemini, ...) have run outside `agents.slice` for 2 min or more (Linux), so no RAM ceiling or penalty reaches what they start | nobody; `status` shows it |
+| `thaw-failed` | a paused lease could not be resumed 3 times in a row (it is retried) | the lease's agent |
+| `state-recovered`, `state-unsaved` | `state.json` was unreadable at the last start and the previous copy was used, or it cannot be written | nobody; `status` shows it |
 | `stalled-lease` | a lease's process tree used under 30 CPU seconds in 30 min held (not `--reserve`, `--io` or exclusive leases, which have their own warnings, nor leases paused for pressure) | the lease's agent |
 | `pressure` | leases are paused for host memory or io pressure (subject `host`; see "Pressure") | nobody (each paused lease's agent is told when it is paused) |
 | `disk-low` | a mount with running `--disk` leases has under the 20 GB margin free; the detail names the three leases whose measured growth there is largest (subject: the mount) | the agent of the lease that grew it most |
@@ -1546,12 +1621,19 @@ What the service learns from finished runs (run times and memory and CPU peaks
 per agent and label, for `--expect` estimates and memory admission) is saved as
 a small summary, `~/.local/state/agent-coord/learned.json` (written every 15
 minutes and at shutdown), and loaded at startup. It is rebuilt from the history, one event at a time, only when it is
-missing, unreadable or behind the history (a crash before its last save), so
+missing, unreadable or behind the history (a crash before its last save; then only the newer events are added), so
 learning outlives rotated history files. Version 2 keeps each sample's
 flags: a memory-kill bump or a capped CPU run is stored as
 `{"v": ..., "t": time, "bump"|"cap": true}`, a plain sample as its value;
 disk growth is kept per mount. Version 1 files are read and converted. Labels with no run in the 90 days
-before the newest run are dropped.
+before the newest run are dropped (7 days for labels with numbers or hashes,
+whose kind is kept).
+
+`state.json.prev` is a copy of the state at most a minute old. When
+`state.json` cannot be read at startup, the service keeps it as
+`state.json.corrupt-TIME`, starts from the copy, and raises the
+`state-recovered` alert. One service at a time owns a state directory
+(`service.lock`).
 
 `state.json` holds only the leases, the line, locks (with counted slots, each name's last
 generation and any cooling), sessions (token hashes), watchers, inbox
@@ -1679,6 +1761,10 @@ Usage grouping (`agent`/`model`/`repo`/`day`/`pr`), `a` cycles agent filter,
 refresh, `?` opens help, `q` quits.
 
 ## Job telemetry and report
+
+`agent-coord report` ends with what jobs cost their agents: queue wait, run
+time and the mean stretch ((wait + run) / run) by run length, and the agents
+blocked longest.
 
 When a lease ends, the service appends one compact record to
 `~/.local/state/agent-coord/jobs/YYYY-MM.jsonl` (UTC month of its end). At

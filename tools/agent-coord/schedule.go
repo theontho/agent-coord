@@ -56,17 +56,25 @@ func (c *Coordinator) admitPass() bool {
 		}
 		if !head.Nudged && c.now()-head.Asked > NudgeAfter {
 			head.Nudged = true
+			more := ""
+			if n := len(c.State.Queue) - 1; n > 0 {
+				more = fmt.Sprintf(" %d more wait behind it.", n)
+			}
 			for _, holder := range c.State.Leases {
+				if last, told := c.nudgedAt[holder.Agent]; told && c.now()-last < NudgeEvery {
+					continue // it knows others wait; status shows who
+				}
 				if holder.IO && c.cpuClaim(holder) < holder.Cores/2 {
 					continue
 				}
 				if holder.Elastic {
 					continue // told when it is shrunk instead
 				}
+				c.nudgedAt[holder.Agent] = c.now()
 				c.post("agent-coord", holder.Agent, fmt.Sprintf(
-					"%s has waited %.0f min for %s cores/%s (%s); you hold lease %s (%s).",
+					"%s has waited %.0f min for %s cores/%s (%s); you hold lease %s (%s).%s",
 					head.Agent, (c.now()-head.Asked)/60, g(head.Cores), human(float64(head.Mem)),
-					head.Label, holder.ID, holder.Label))
+					head.Label, holder.ID, holder.Label, more))
 			}
 			changed = true
 		}
@@ -254,7 +262,7 @@ func (c *Coordinator) remember(e map[string]any) {
 	at := numOr(e, "time", 0)
 	if sample, ok := endedMemSample(e); ok && sample.Bump {
 		c.learnedDirty = true
-		for _, key := range []runKey{agentKey(agent, label), anyKey(label)} {
+		for _, key := range learnKeys(agent, label) {
 			c.lastRun[key] = math.Max(c.lastRun[key], at)
 			c.peakSamples[key] = lastN(append(c.peakSamples[key], sample), MemHistoryKeep)
 		}
@@ -268,7 +276,7 @@ func (c *Coordinator) remember(e map[string]any) {
 	memSample, hasMem := endedMemSample(e)
 	cpuSample, hasCPU := endedCPUSample(e)
 	disk := endedDiskSamples(e)
-	for _, key := range []runKey{agentKey(agent, label), anyKey(label)} {
+	for _, key := range learnKeys(agent, label) {
 		c.lastRun[key] = math.Max(c.lastRun[key], at)
 		c.samples[key] = lastN(append(c.samples[key], run), RunsKept)
 		if hasMem {
@@ -284,9 +292,15 @@ func (c *Coordinator) remember(e map[string]any) {
 			c.diskSamples[key][mount] = lastN(append(c.diskSamples[key][mount], sample), MemHistoryKeep)
 		}
 	}
+	project, _ := e["project"].(string)
+	if project != "" && project != "default" && hasMem {
+		key := projectKey(project) // sizes a label that gave none (autosize.go)
+		c.lastRun[key] = math.Max(c.lastRun[key], at)
+		c.peakSamples[key] = lastN(append(c.peakSamples[key], memSample), MemHistoryKeep)
+	}
 	// The project's CPU across all its labels: a fallback for labels with
 	// too few runs of their own (most labels are new; see learnedCores).
-	if project, _ := e["project"].(string); project != "" && project != "default" && hasCPU &&
+	if project != "" && project != "default" && hasCPU &&
 		!truthy(e["elastic"]) && run >= CPULearnMinRun {
 		key := projectKey(project)
 		c.lastRun[key] = math.Max(c.lastRun[key], at)
@@ -299,7 +313,10 @@ func (c *Coordinator) runs(agent, label string) []float64 {
 	if r := c.samples[agentKey(agent, label)]; len(r) > 0 {
 		return r
 	}
-	return c.samples[anyKey(label)]
+	if r := c.samples[anyKey(label)]; len(r) > 0 {
+		return r
+	}
+	return c.samples[anyKey(labelKind(label))]
 }
 
 // estimate is a candidate's run time when it gives no --expect, and its
@@ -964,7 +981,7 @@ func (c *Coordinator) backfillCached(head *Lease, cache *admitCache) bool {
 		sort.SliceStable(candidates, func(i, j int) bool { return expectOf(candidates[i]) < expectOf(candidates[j]) })
 	}
 	for _, req := range candidates {
-		req.BackfillReason, req.BackfillHead = "", ""
+		req.BackfillReason, req.BackfillHead, req.ShortPass = "", "", false
 		kind, reason := c.why(req)
 		// A backfilled request starts at its MIN: shrink others only for that.
 		req.atMin = true
@@ -1010,6 +1027,8 @@ func (c *Coordinator) backfillCached(head *Lease, cache *admitCache) bool {
 //     alongside EASY backfill: finish before the pinned head start or leave
 //     its capacity free. Larger jobs
 //     stop passing BackfillPassWindow after head arrival, except --io ones.
+//   - With short_pass, a request whose label's runs are short passes like a tiny one, within
+//     a share of the machine (shortPass).
 //   - A stuck request (see stuck) doesn't count as being ahead.
 func (c *Coordinator) mayPass(req *Lease) bool {
 	return c.mayPassCached(req, nil)
@@ -1109,6 +1128,10 @@ func (c *Coordinator) mayPassCached(req *Lease, cache *admitCache) bool {
 		headSince = *head.HeadSince
 	}
 	if tiny && now-headSince < TinyPassWindows*BackfillPassWindow {
+		return true
+	}
+	if now-headSince < TinyPassWindows*BackfillPassWindow && c.shortPass(req) {
+		req.ShortPass = true
 		return true
 	}
 	if now-headSince >= BackfillPassWindow && !req.IO && !tiny {

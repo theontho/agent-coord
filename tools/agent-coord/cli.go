@@ -125,9 +125,14 @@ QUOTA
   --io          For downloads, uploads and disk streaming: start without
                 waiting for free cores (memory, disk, locks, headroom and a
                 whole-machine --exclusive still apply) and count measured CPU
-                use, even during warmup. Defaults to 1 core and 512M; both
-                sizes are required without --io. Memory counts at least the
-                requested size, or more if the process tree uses more.
+                use, even during warmup. Defaults to 1 core and 512M.
+                Memory counts at least the requested size, or more if the
+                process tree uses more.
+  --cores, --mem
+                Optional: left out, they are chosen from what the label's
+                earlier runs used, else similar labels' (the same but for
+                numbers and hashes), else the project's, else a small default,
+                and printed. --reserve needs both.
   --peak SIZE   The job's measured peak memory (e.g. from another host or a
                 cloud run). Admission counts it plus 15% instead of --mem,
                 which stays the hard cap. Without it, a --mem over twice the
@@ -266,6 +271,12 @@ MESSAGES
                                            24h): idle-with-queue, long-wait,
                                            failing-unattended, stalled-lease,
                                            disk-low, pressure.
+  agent-coord replay FILE [--policy NAME] [--cores N] [--mem SIZE] [--outside N] [--since D] [--json]
+      Run the jobs in a history file through admission again on a simulated
+      clock and compare the delay by run length with what was recorded.
+      Policies: current, short-pass, shortest-first, shared (share_cpu).
+      Give --cores and --mem for a file from another machine, and --outside
+      for the cores used outside leases when there is no host.jsonl beside it.
   agent-coord report [--days N] [--by label|as|repo] [--top N] [--bedside] [--bedside-dir DIR] [--bedside-compare] [--json]
       Per label (or agent, or repo) over the last N (30) days: jobs, queue
       wait, run time, reserved vs used cores and memory, OOM kills and crash
@@ -442,6 +453,12 @@ type Args struct {
 	Agent, Action string
 
 	Idle bool // run --idle: CPUWeight=idle (Linux)
+	Host bool // history --host: the per-minute host samples
+
+	File, Policy string  // replay
+	Outside      float64 // replay: cores used outside leases
+
+	AutoCores, AutoMem bool // not given: the service picks them (autosize.go)
 
 	IO, Exclusive, Reserve, AllowArchive, Detach, SharedTmp, CoreDumps bool
 	NotifyOnFail                                                       string
@@ -641,7 +658,7 @@ func flagOpt(name string, dest func(a *Args) *bool) option {
 }
 
 var subcommands = []string{"run", "hold", "check", "status", "poll", "phase", "history", "alerts", "report", "jobs",
-	"send", "inbox", "agents", "lock", "unlock", "release", "demote", "session", "serve", "service", "ports", "why", "delegate", "disk-pool", "usage", "fleet", "quota", "credits", "tui", "top"}
+	"send", "inbox", "agents", "lock", "unlock", "release", "demote", "session", "serve", "service", "ports", "why", "delegate", "disk-pool", "usage", "fleet", "quota", "credits", "tui", "top", "replay"}
 
 // optionsFor lists a subcommand's options and its required ones.
 func optionsFor(action string) ([]option, []string) {
@@ -746,6 +763,14 @@ func optionsFor(action string) ([]option, []string) {
 			flagOpt("--release", func(a *Args) *bool { return &a.ReleasePorts }),
 			flagOpt("--list", func(a *Args) *bool { return &a.ListPorts }),
 			flagOpt("--json", func(a *Args) *bool { return &a.JSON }))
+	case "replay":
+		opts = append(opts,
+			valueOpt("--outside", parseFloatArg, func(a *Args) *float64 { return &a.Outside }),
+			strOpt("--policy", func(a *Args) *string { return &a.Policy }),
+			ptrOpt("--cores", parseFloatArg, func(a *Args) **float64 { return &a.Cores }),
+			ptrOpt("--mem", parseSize, func(a *Args) **int64 { return &a.Mem }),
+			ptrOpt("--since", parseDuration, func(a *Args) **float64 { return &a.Since }),
+			flagOpt("--json", func(a *Args) *bool { return &a.JSON }))
 	case "demote":
 		opts = append(opts, valueOpt("--headroom", parseFloatArg, func(a *Args) *float64 { return &a.Headroom }))
 	case "phase":
@@ -757,6 +782,7 @@ func optionsFor(action string) ([]option, []string) {
 			ptrOpt("--since", parseDuration, func(a *Args) **float64 { return &a.Since }),
 			flagOpt("--json", func(a *Args) *bool { return &a.JSON }),
 			option{name: "--peaks", optional: true, set: func(a *Args, v string) error { a.Peaks = &v; return nil }},
+			flagOpt("--host", func(a *Args) *bool { return &a.Host }),
 			valueOpt("--last", parseIntArg, func(a *Args) *int { return &a.Last }))
 	case "alerts":
 		opts = append(opts,
@@ -1042,6 +1068,8 @@ func parseArgs(argv []string) (*Args, error) {
 		take(&a.ID, "id", true)
 	case "phase":
 		take(&a.ID, "id", false)
+	case "replay":
+		take(&a.File, "file", true)
 	case "lock", "unlock":
 		take(&a.Name, "name", true)
 	case "service":
@@ -1109,6 +1137,9 @@ func parseArgs(argv []string) (*Args, error) {
 func validate(a *Args) error {
 	perr := func(msg string) error { return &usageError{"agent-coord", msg} }
 	isLease := a.Action == "run" || a.Action == "hold" || a.Action == "check"
+	if a.Reserve && !a.IO && isLease && (a.Cores == nil || a.Mem == nil) {
+		return perr("--reserve needs --cores and --mem")
+	}
 	if a.Action == "hold" && a.OwnerPID != nil {
 		if a.PID == nil || a.Pidfile != nil || a.Unit != "" {
 			return perr("watchers require --pid and cannot follow --pidfile or --unit")
@@ -1118,8 +1149,8 @@ func validate(a *Args) error {
 			return perr("watchers do not take compute lease options")
 		}
 	} else if isLease {
-		if !a.IO && (a.Cores == nil || a.Mem == nil) {
-			return perr("--cores and --mem are required without --io")
+		if !a.IO {
+			a.AutoCores, a.AutoMem = a.Cores == nil, a.Mem == nil
 		}
 		if a.Cores == nil {
 			a.Cores = ptr(1.0)
@@ -1179,7 +1210,7 @@ func validate(a *Args) error {
 		if a.SharedTmp {
 			return perr("--tmpfs cannot be used with --shared-tmp")
 		}
-		if *a.Tmpfs > a.mem() {
+		if *a.Tmpfs > a.mem() && !a.AutoMem {
 			return perr(fmt.Sprintf("--tmpfs %s exceeds --mem %s (tmpfs pages count against --mem)",
 				human(float64(*a.Tmpfs)), human(float64(a.mem()))))
 		}
@@ -1262,6 +1293,8 @@ func dispatch(a *Args) error {
 		err = cmdAlerts(a)
 	case "report":
 		err = cmdReport(a)
+	case "replay":
+		err = cmdReplay(a)
 	case "jobs":
 		err = cmdJobs(a)
 	case "poll":
@@ -1480,6 +1513,9 @@ func checkRequest(a *Args) map[string]any {
 }
 
 func cmdCheck(a *Args) (int, error) {
+	if err := autoSize(a); err != nil {
+		return 0, err
+	}
 	if a.Hosts != "" {
 		if a.Explain {
 			return 0, &usageError{"agent-coord check", "--explain is for this machine; drop --hosts"}
@@ -1542,6 +1578,9 @@ func cmdHold(a *Args) error {
 		}
 		out("%s", str(reply["id"]))
 		return nil
+	}
+	if err := autoSize(a); err != nil {
+		return err
 	}
 	unit := ""
 	if a.Unit != "" {
@@ -2106,6 +2145,9 @@ func cmdHistory(a *Args) error {
 	if a.Since != nil {
 		since = *a.Since
 	}
+	if a.Host {
+		return printHostSamples(a, now-since)
+	}
 	events := readHistoryFn(now-since, "")
 	if a.JSON {
 		for _, e := range events {
@@ -2487,7 +2529,9 @@ func cmdReport(a *Args) error {
 		if rows == nil {
 			rows = []map[string]any{}
 		}
-		payload := map[string]any{"days": a.Days, "by": a.By, "jobs": len(records), "groups": rows}
+		bands, blocked := blockedTime(records)
+		payload := map[string]any{"days": a.Days, "by": a.By, "jobs": len(records), "groups": rows,
+			"bands": bands, "blocked": blocked}
 		if bedsideDS != nil {
 			payload["bedside"] = bedsideDS
 			payload["bedside_added"] = bedsideAdded
@@ -2579,6 +2623,7 @@ func cmdReport(a *Args) error {
 	if bedsideDS != nil {
 		out("merged bedside jobs (%s): %d added, %d enriched (%d bedside total)", bedsideDS.Dir, bedsideAdded, bedsideEnriched, bedsideDS.JobCount)
 	}
+	printBlockedTime(records)
 	mostUnused(rows, 5)
 	longestWaits(records, 5)
 	return nil

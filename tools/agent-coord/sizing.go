@@ -270,14 +270,24 @@ func endedDiskSamples(e map[string]any) map[string]sizeSample {
 }
 
 // memSamples are the learned memory samples for x's label: this agent's
-// once it has MemHistoryRuns, else any agent's.
+// once it has MemHistoryRuns, else any agent's, else its kind's (labels.go).
 func (c *Coordinator) memSamples(x *Lease) []sizeSample {
-	c.runs(x.Agent, x.Label) // loads the history once
-	samples := c.peakSamples[agentKey(x.Agent, x.Label)]
-	if len(samples) < MemHistoryRuns {
-		samples = c.peakSamples[anyKey(x.Label)]
-	}
+	c.loadSamples()
+	samples, _ := learnedFrom(c.peakSamples, x.Agent, x.Label, MemHistoryRuns)
 	return samples
+}
+
+// memHistory is memSamples, else the project's samples, and where they are
+// from ("" without any).
+func (c *Coordinator) memHistory(x *Lease) ([]sizeSample, string) {
+	c.loadSamples()
+	samples, from := learnedFrom(c.peakSamples, x.Agent, x.Label, MemHistoryRuns)
+	if len(samples) == 0 {
+		if samples = c.peakSamples[projectKey(c.project(x))]; len(samples) > 0 {
+			from = "project"
+		}
+	}
+	return samples, from
 }
 
 // memEstimate is x's label's learned memory estimate.

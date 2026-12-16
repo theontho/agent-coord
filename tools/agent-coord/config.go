@@ -153,6 +153,8 @@ var (
 	LivenessReuse = 2.0
 	// Holders hear about a request that has waited this long (once per request).
 	NudgeAfter = 60.0
+	// ... but each holder at most this often, however many requests wait.
+	NudgeEvery = 30 * 60.0
 	// A new lease counts at its full size this long, until its use is measured.
 	Warmup       = 60.0
 	IOHintAfter  = 10 * 60.0

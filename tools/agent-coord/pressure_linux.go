@@ -123,3 +123,53 @@ func agentScopeUsage() []AgentScopeUse {
 	scopeOwners.Unlock()
 	return out
 }
+
+// sliceCPUSeconds is the CPU time agents.slice and leases.slice have used.
+func sliceCPUSeconds() map[string]float64 {
+	manager := userManagerCgroup()
+	if manager == "" {
+		return nil
+	}
+	out := map[string]float64{}
+	for _, slice := range []string{AgentsSlice, LeasesSlice} {
+		rel, err := filepath.Rel(CgroupRoot, filepath.Join(manager, slice))
+		if err != nil {
+			continue
+		}
+		if stats := cgroupStats("/" + filepath.ToSlash(rel)); stats["usage_usec"] > 0 {
+			out[slice] = float64(stats["usage_usec"]) / 1e6
+		}
+	}
+	return out
+}
+
+// agentsOutside are this user's agent CLIs outside agents.slice.
+func agentsOutside() []outsideAgent {
+	if userManagerCgroup() == "" {
+		return nil
+	}
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return nil
+	}
+	var out []outsideAgent
+	for _, entry := range entries {
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		if st, ok := info.Sys().(*syscall.Stat_t); !ok || int(st.Uid) != os.Getuid() {
+			continue
+		}
+		comm, err := os.ReadFile(filepath.Join("/proc", entry.Name(), "comm"))
+		name := strings.TrimSpace(string(comm))
+		if err == nil && agentCLIs[name] && outsideSlices(cgroupOf(pid)) {
+			out = append(out, outsideAgent{pid, name})
+		}
+	}
+	return out
+}

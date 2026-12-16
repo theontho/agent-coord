@@ -34,12 +34,14 @@ const (
 	// history, and startup adds the newer events. Shutdown saves.
 	LearnedSaveEvery = 15 * time.Minute
 	LearnedForget    = 90 * 86400.0 // seconds without a run before a key is dropped
+	VariantForget    = 7 * 86400.0  // the same for a label whose kind is learned too (labels.go)
 )
 
 type learnedOnDisk struct {
 	Version int          `json:"version"`
 	Through float64      `json:"through"` // newest history event folded in
 	Keys    []learnedKey `json:"keys"`
+	Kinds   bool         `json:"kinds,omitempty"` // label kinds (labels.go) are among the keys
 	// Decayed CPU use per project (fairshare.go), as of UsageAt.
 	Usage   map[string]float64 `json:"usage,omitempty"`
 	UsageAt float64            `json:"usage_at,omitempty"`
@@ -130,6 +132,10 @@ func (c *Coordinator) loadLearned() bool {
 			c.diskSamples[key] = k.Disk
 		}
 	}
+	if !disk.Kinds {
+		c.addKinds(disk.Keys)
+		c.learnedDirty = true
+	}
 	c.learnedTo = disk.Through
 	c.learnedDirty = c.learnedDirty || disk.Version != learnedVersion // save it converted
 	for project, used := range disk.Usage {
@@ -150,6 +156,25 @@ func (c *Coordinator) loadLearned() bool {
 	return true
 }
 
+// addKinds fills in the label kinds for a summary from before them, from
+// its labels' samples, the labels run longest ago first.
+func (c *Coordinator) addKinds(keys []learnedKey) {
+	labels := []learnedKey{}
+	for _, k := range keys {
+		if k.Any && k.Repo == "" && labelKind(k.Label) != k.Label {
+			labels = append(labels, k)
+		}
+	}
+	sort.SliceStable(labels, func(i, j int) bool { return labels[i].Last < labels[j].Last })
+	for _, k := range labels {
+		from, to := anyKey(k.Label), anyKey(labelKind(k.Label))
+		c.lastRun[to] = math.Max(c.lastRun[to], k.Last)
+		c.samples[to] = lastN(append(c.samples[to], c.samples[from]...), RunsKept)
+		c.peakSamples[to] = lastN(append(c.peakSamples[to], c.peakSamples[from]...), MemHistoryKeep)
+		c.coresSamples[to] = lastN(append(c.coresSamples[to], c.coresSamples[from]...), CPULearnKeep)
+	}
+}
+
 // forgetLearned drops keys whose newest run is LearnedForget older than the
 // newest run of all: an idle host forgets nothing just because time passed.
 func (c *Coordinator) forgetLearned() {
@@ -159,7 +184,9 @@ func (c *Coordinator) forgetLearned() {
 	}
 	cutoff := newest - LearnedForget
 	for key, last := range c.lastRun {
-		if last < cutoff {
+		// What one variant of a label taught is also kept under its kind.
+		variant := key.Repo == "" && labelKind(key.Label) != key.Label
+		if last < cutoff || (variant && last < newest-VariantForget) {
 			delete(c.lastRun, key)
 			delete(c.samples, key)
 			delete(c.peakSamples, key)
@@ -177,7 +204,7 @@ func (c *Coordinator) saveLearned(now bool) {
 		return
 	}
 	c.forgetLearned()
-	disk := learnedOnDisk{Version: learnedVersion, Through: c.learnedTo, Keys: []learnedKey{},
+	disk := learnedOnDisk{Version: learnedVersion, Kinds: true, Through: c.learnedTo, Keys: []learnedKey{},
 		Usage: c.usageSaved(), UsageAt: c.usedAt}
 	keys := make([]runKey, 0, len(c.lastRun))
 	for key := range c.lastRun {

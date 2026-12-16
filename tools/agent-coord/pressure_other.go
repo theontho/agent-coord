@@ -8,3 +8,5 @@ package main
 func slicePressure() map[string]map[string]*PSI { return nil }
 func agentScopeUsage() []AgentScopeUse          { return nil }
 func freezeUnit(unit string, freeze bool) bool  { return false }
+func sliceCPUSeconds() map[string]float64       { return nil }
+func agentsOutside() []outsideAgent             { return nil }

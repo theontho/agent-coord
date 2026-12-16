@@ -264,6 +264,12 @@ type Coordinator struct {
 	freeze      func(unit string, freeze bool) bool
 	agentScopes func() []AgentScopeUse
 	pressure    *HostPressure
+	sliceCPU    func() map[string]float64 // CPU seconds used by agents.slice and leases.slice
+	findOutside func() []outsideAgent     // agent CLIs outside agents.slice (outside.go)
+	outsideAt   float64
+	outsideSeen []outsideAgent
+	outside     []outsideAgent
+	hostMark    *hostMark      // the last host sample (hostsample.go)
 	thawFailed  map[string]int // lease ID -> failed attempts to resume it
 	press       pressureState
 	pen         penaltyState
@@ -279,6 +285,7 @@ type Coordinator struct {
 
 	// Long polls (awaitChange): closed when the request starts or ends, and
 	// when the service stops (nil: never).
+	nudgedAt map[string]float64 // agent -> when it was last told that others wait
 	waking   map[string]chan struct{}
 	stopping <-chan struct{}
 
@@ -345,7 +352,9 @@ func newCoordinator(stateFile string, o Options) *Coordinator {
 	c.refreshDelegation()
 	c.freeze, c.agentScopes = o.Freeze, o.AgentScopes
 	c.thawFailed = map[string]int{}
-	c.waking = map[string]chan struct{}{}
+	c.sliceCPU = sliceCPUSeconds
+	c.findOutside = agentsOutside
+	c.waking, c.nudgedAt = map[string]chan struct{}{}, map[string]float64{}
 	if c.resize == nil {
 		c.resize = func(string, float64) bool { return false } // no scope can be resized
 	}
@@ -668,6 +677,12 @@ func (c *Coordinator) entry(event string, x *Lease) map[string]any {
 	if x.BackfillHead != "" {
 		e["backfill_head"] = x.BackfillHead
 	}
+	if x.ShortPass {
+		e["short_pass"] = true
+	}
+	if x.Shared {
+		e["shared"] = true
+	}
 	if x.Reserve {
 		e["reserve"] = true
 	}
@@ -721,39 +736,40 @@ func (c *Coordinator) logWatcher(event string, w *Watcher, extra map[string]any)
 }
 
 func (c *Coordinator) appendHistory(e map[string]any) {
-	path := c.historyFile
-	err := func() error {
-		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-			return err
-		}
-		if st, err := os.Stat(path); err == nil && st.Size() >= HistoryMaxBytes {
-			for n := HistoryKeep; n >= 1; n-- {
-				older := path
-				if n > 1 {
-					older = fmt.Sprintf("%s.%d", path, n-1)
-				}
-				if _, err := os.Stat(older); err == nil {
-					if err := os.Rename(older, fmt.Sprintf("%s.%d", path, n)); err != nil {
-						return err
-					}
-				}
-			}
-		}
-		line, err := json.Marshal(e)
-		if err != nil {
-			return err
-		}
-		f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-		if err != nil {
-			return err
-		}
-		defer f.Close()
-		_, err = f.Write(append(line, '\n'))
-		return err
-	}()
+	line, err := json.Marshal(e)
+	if err == nil {
+		err = appendRotated(c.historyFile, line)
+	}
 	if err != nil {
 		c.stderr("agent-coord: history: %v", err)
 	}
+}
+
+// appendRotated appends a line to path, rotating it at HistoryMaxBytes.
+func appendRotated(path string, line []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	if st, err := os.Stat(path); err == nil && st.Size() >= HistoryMaxBytes {
+		for n := HistoryKeep; n >= 1; n-- {
+			older := path
+			if n > 1 {
+				older = fmt.Sprintf("%s.%d", path, n-1)
+			}
+			if _, err := os.Stat(older); err == nil {
+				if err := os.Rename(older, fmt.Sprintf("%s.%d", path, n)); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = f.Write(append(line, '\n'))
+	return err
 }
 
 // logEnd records a lease's end and returns its "ended" event (nil when it

@@ -226,6 +226,9 @@ func cmdRun(a *Args) (int, error) {
 				"fine. Override with --allow-archive (e.g. archiving a finished result).")
 		}
 	}
+	if err := autoSize(a); err != nil {
+		return 0, err
+	}
 	if a.Detach {
 		return 0, detachedRun(a, command)
 	}
@@ -345,6 +348,7 @@ func runLeased(a *Args, command []string, retry map[string]any, outcome *runOutc
 	}
 	defer removeLeaseFile(leaseFile)
 	env := setEnv(os.Environ(), "COMPUTE_LEASE_CORES", strconv.Itoa(max(int(cores), 1)))
+	env = threadEnv(env, cores)
 	env = setEnv(env, "COMPUTE_LEASE_MIN", g(low))
 	env = setEnv(env, "COMPUTE_LEASE_MAX", g(high))
 	env = setEnv(env, "COMPUTE_LEASE_FILE", leaseFile)
@@ -415,6 +419,7 @@ func runLeased(a *Args, command []string, retry map[string]any, outcome *runOutc
 	if cpus := str(granted["allowed_cpus"]); cpus != "" && anyCPUSet.MatchString(cpus) {
 		opts.AllowedCPUs = cpus
 	}
+	opts.Share = int(clamp(fv(granted["cpu_share"]), 0, 10000))
 	opts.Idle = a.Idle
 	if a.MaxCores != nil && !elastic {
 		errln("agent-coord: %s cannot be resized (no systemd scope); it keeps %s cores", leaseID, g(cores))

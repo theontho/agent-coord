@@ -90,7 +90,7 @@ func TestInvalidOptionsAreRefusedBeforeCallingTheService(t *testing.T) {
 		{"hold", "--reserve", "--expect=1m", "--label=x", "--pid=1", "--owner-pid=1"},
 		{"run", "--priority=urgent", "--cores=1", "--mem=1G", "--label=x", "--", "true"},
 		{"hold", "--priority=ship", "--cores=1", "--mem=1G", "--label=x", "--pid=1"},
-		{"run", "--cores=1", "--label=x", "--", "true"},
+		{"run", "--reserve", "--expect=1m", "--label=x", "--", "true"},
 		{"run", "--cores=1", "--mem=1G", "--", "true"},
 		{"run", "--cores=1", "--mem=1G", "--label=x", "--exclusive", "--exclusive-lock=gpu", "--", "true"},
 		{"run", "--cores=1", "--mem=1G", "--label=x", "--detach", "--", "true"},
@@ -116,7 +116,7 @@ func TestInvalidOptionsAreRefusedBeforeCallingTheService(t *testing.T) {
 
 func TestValidationMessages(t *testing.T) {
 	for argv, want := range map[string]string{
-		"run --cores=1 --label=x -- true":                 "--cores and --mem are required without --io",
+		"run --reserve --expect=1h --label=x -- true":     "--reserve needs --cores and --mem",
 		"hold --io --label=x":                             "hold requires --pid, --pidfile or --unit",
 		"run --io --label=x --detach -- true":             "run --detach and --unit NAME must be used together",
 		"run --io --label=x --reserve -- true":            "--reserve counts cores in full; drop --io",
@@ -513,8 +513,8 @@ func TestServiceIODefaultsAndHistoryRoundTrip(t *testing.T) {
 	if _, errs, code := cliProcess(t, dir, "check", "--io"); code != 0 {
 		t.Fatalf("check --io: %d %s", code, errs)
 	}
-	if _, _, code := cliProcess(t, dir, "check", "--mem", "512M"); code == 0 {
-		t.Fatal("check without --cores passed")
+	if _, errs, code := cliProcess(t, dir, "check", "--mem", "512M"); code != 0 || !strings.Contains(errs, "using --cores") {
+		t.Fatalf("check without --cores: %d %s", code, errs)
 	}
 	if _, errs, code := cliProcess(t, dir, "check", "--cores", "1", "--mem", "64M", "--expect", "0"); code == 0 ||
 		!strings.Contains(errs, "positive") {

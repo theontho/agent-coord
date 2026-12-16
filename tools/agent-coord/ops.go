@@ -19,7 +19,7 @@ func errorReply(format string, args ...any) reply {
 
 // readOnlyOps change nothing that must survive a crash: their state writes
 // (reasons, projections, prunes) may wait for the next coalesced flush.
-var readOnlyOps = []string{"poll", "status", "ping", "check", "why", "agents", "usage"}
+var readOnlyOps = []string{"poll", "status", "ping", "check", "why", "agents", "usage", "size"}
 
 // Handle answers one request. In the service, a request that changed what
 // must survive a crash (a mutating op, or a grant not yet written) replies
@@ -115,7 +115,7 @@ func (c *Coordinator) handle(req map[string]any) (out reply, staged int64) {
 		"release": c.opRelease, "demote": c.opDemote, "notice": c.opNotice, "check": c.opCheck, "lock": c.opLock,
 		"unlock": c.opUnlock, "send": c.opSend, "inbox": c.opInbox, "ping": c.opPing,
 		"agents": c.opAgents, "status": c.opStatus, "ports": c.opPorts, "session": c.opSession, "why": c.opWhy,
-		"disk_pool": c.opDiskPool, "usage": c.opUsage,
+		"disk_pool": c.opDiskPool, "usage": c.opUsage, "size": c.opSize,
 	}
 	handler, ok := handlers[op]
 	if !ok {
@@ -309,6 +309,7 @@ func (c *Coordinator) opAcquire(req map[string]any, agent string) reply {
 		lease.Priority = valueText(req["priority"])
 	}
 	lease.Headroom = headroom
+	lease.Shared = c.shareable(lease)
 	if isInt(req["attempt"]) && !running {
 		v, _ := num(req["attempt"])
 		lease.Attempt = max(0, int(v))
@@ -528,6 +529,9 @@ func (c *Coordinator) ticket(id string) reply {
 		}
 		if x.AllowedCPUs != "" {
 			out["allowed_cpus"] = x.AllowedCPUs
+		}
+		if x.Shared && !c.guaranteed() {
+			out["cpu_share"] = shareWeight(x.Cores) // a weight in place of the quota
 		}
 		if x.DiskSlot != "" {
 			out["disk_slot"] = x.DiskSlot
