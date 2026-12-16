@@ -10,7 +10,8 @@ metadata:
 # PR coordinator
 
 Use when the owner asks to coordinate work across machines. Keep one
-coordinator per project. An implementer handles one existing PR; don't open new
+coordinator per project (`run --landing` refuses to start while another
+machine's does this). An implementer handles one existing PR; don't open new
 issues or PRs as part of a landing assignment.
 
 ## Two phases: land the backlog, then work the issue queue

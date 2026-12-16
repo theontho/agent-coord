@@ -277,6 +277,12 @@ func runStack(ctx context.Context, args []string) int {
 		code int
 		done chan struct{}
 	}
+	var lead *leader
+	defer func() { // once the children have stopped
+		if lead != nil {
+			lead.release()
+		}
+	}()
 	var children []*child
 	defer func() {
 		for _, c := range children {
@@ -296,6 +302,14 @@ func runStack(ctx context.Context, args []string) int {
 		return fail(err)
 	}
 	defer release()
+	if *landing {
+		if lead, err = newLeader(); err == nil {
+			err = lead.keep(ctx)
+		}
+		if err != nil {
+			return fail(err)
+		}
+	}
 	// This process alone holds the pipe's write end, so the children also see
 	// it end when this process is killed.
 	lifeline, held, err := os.Pipe()
@@ -324,6 +338,11 @@ func runStack(ctx context.Context, args []string) int {
 			case <-c.done:
 				return fail(fmt.Errorf("%s exited with status %d; stopping stack", c.name, c.code))
 			default:
+			}
+		}
+		if lead != nil {
+			if err := lead.keep(ctx); err != nil {
+				return fail(err)
 			}
 		}
 		select {

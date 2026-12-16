@@ -173,6 +173,15 @@ Spot, honor the approved spending cap, and verify resource deletion afterwards.
   The selector returns a JSON list of test paths or `"all"` when narrowing
   is unsafe. A missing or failing selector is not a passing local gate.
 
+- **One coordinator per repository:** `run --landing` holds a 15-minute lease in
+  the repository itself, the ref `refs/coord/leader/BASE`, and renews it every 5
+  minutes. A second machine's `run --landing` for the same base branch refuses
+  to start while the lease is live, and a coordinator that finds it taken (after
+  a long sleep, say) stops. The ref names its holder by a hash, not the host. A
+  clean stop removes it; after a crash the same machine can restart at once and
+  another within 15 minutes. If the ref cannot be read or pushed, landing goes on
+  with a warning. `supervise`, `train run` and `collect --mutate` started by
+  themselves, and versions without the lease, do not check it.
 - **Retention:** once a day `collect` runs `prune`. It drops the dashboard and
   train rows of PRs that have been merged or closed for
   `[retention] closed_pr_days` (default `14`), the `refs/coord` refs of closed
