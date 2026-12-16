@@ -52,6 +52,9 @@ type TokenUsage struct {
 	Reasoning  int64    `json:"reasoning,omitempty"`
 	Cost       *float64 `json:"cost,omitempty"`
 	Turns      int64    `json:"turns,omitempty"`
+	// Est is the estimated part of Cost, kept so it can be priced again. It
+	// is shared between copies: replace it, never change it.
+	Est *EstimatedCost `json:"est,omitempty"`
 }
 
 func (u TokenUsage) Total() int64 {
@@ -59,6 +62,9 @@ func (u TokenUsage) Total() int64 {
 }
 
 func (u *TokenUsage) Add(o TokenUsage) {
+	if u.Est != nil || o.Est != nil {
+		u.Est = addEstimates(*u, o)
+	}
 	u.Input += o.Input
 	u.Output += o.Output
 	u.CacheRead += o.CacheRead
@@ -665,9 +671,7 @@ func parseClaudeLine(line []byte, ctx *ParseCtx, seen *SeenResponses, prices *Pr
 		USOnly:       usOnly,
 		Fast:         fast,
 	}
-	if cost, ok := prices.Estimate(modelStr, us, extra); ok {
-		us.Cost = &cost
-	}
+	prices.setEstimate(&us, modelStr, extra)
 	if deferredKey != "" {
 		if us.Total() == 0 && (us.Cost == nil || *us.Cost == 0) {
 			return
@@ -999,9 +1003,7 @@ func parseCodexLine(line []byte, ctx *ParseCtx, prices *PriceTable, out *ParseOu
 			Reasoning:  d[3],
 			CacheWrite: d[4],
 		}
-		if cost, ok := prices.Estimate(ctx.Model, us, PriceExtra{}); ok {
-			us.Cost = &cost
-		}
+		prices.setEstimate(&us, ctx.Model, PriceExtra{})
 		emitUsage(ctx, out, ts, ctx.Model, us)
 	}
 }
@@ -1111,9 +1113,7 @@ func parsePiLine(line []byte, ctx *ParseCtx, prices *PriceTable, out *ParseOut) 
 			us.Cost = optCost(c, true)
 		}
 		if us.Cost == nil {
-			if c, ok := prices.Estimate(model, us, PriceExtra{}); ok {
-				us.Cost = &c
-			}
+			prices.setEstimate(&us, model, PriceExtra{})
 		}
 		ts := parseUsageTime(v["timestamp"])
 		if ts == 0 {
@@ -1269,9 +1269,7 @@ func parseCopilotLine(line []byte, ctx *ParseCtx, prices *PriceTable, out *Parse
 			us.Cost = optCost(nano/1e9*prices.CopilotUSDPerCredit, true)
 		}
 		if us.Cost == nil {
-			if c, ok := prices.Estimate(model, us, PriceExtra{}); ok {
-				us.Cost = &c
-			}
+			prices.setEstimate(&us, model, PriceExtra{})
 		}
 		emitUsage(ctx, out, ts, model, us)
 	}
@@ -1375,9 +1373,7 @@ func parseAgyLine(line []byte, ctx *ParseCtx, prices *PriceTable, out *ParseOut)
 			modelStr = model.str()
 		}
 	}
-	if c, ok := prices.Estimate(modelStr, us, PriceExtra{}); ok {
-		us.Cost = &c
-	}
+	prices.setEstimate(&us, modelStr, PriceExtra{})
 	if !hasStep {
 		if ctx.SubSeq == nil {
 			ctx.SubSeq = map[string]int64{}
@@ -1728,9 +1724,7 @@ func parseOpenCodeRows(rows [][]string, prices *PriceTable) []openCodeMsg {
 		}
 		model := strings.TrimSpace(r[6])
 		if u.Cost == nil && prices != nil {
-			if c, ok := prices.Estimate(model, u, PriceExtra{}); ok {
-				u.Cost = &c
-			}
+			prices.setEstimate(&u, model, PriceExtra{})
 		}
 		out = append(out, openCodeMsg{
 			ID:          r[1],

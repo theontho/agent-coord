@@ -82,6 +82,7 @@ type UsageState struct {
 	OpenCode map[string]*OpenCodeState `json:"opencode,omitempty"`
 	Buckets  map[string]*UsageBucket   `json:"buckets"`
 	Limits   map[string]*LocalLimit    `json:"limits,omitempty"`
+	Prices   string                    `json:"prices,omitempty"` // id of the table the estimates were made with
 }
 
 // UsageRow is one grouped summary row returned by UsageTracker.Query.
@@ -146,6 +147,8 @@ type UsageTracker struct {
 	mu            sync.Mutex // guards state, loaded, dirty, lastScan, schemas, agyMeta*
 	opts          UsageOptions
 	prices        *PriceTable
+	pricesInfo    os.FileInfo // prices.toml as last read
+	pricesID      string
 	state         *UsageState
 	loaded        bool
 	dirty         bool
@@ -835,6 +838,7 @@ func (u *UsageTracker) Scan(now int64) {
 	// Phase 0: Snapshot scan configuration under a brief lock.
 	u.mu.Lock()
 	u.ensureLoaded()
+	u.refreshPricesLocked()
 	homeDir := u.opts.HomeDir
 	retention := u.opts.Retention
 	prices := u.prices
@@ -1597,8 +1601,10 @@ func (u *UsageTracker) Query(sinceSec float64, by, filterAgent string, includeLi
 			g = &acc{}
 			groups[key] = g
 		}
-		g.usage.Add(b.Usage)
-		totals.usage.Add(b.Usage)
+		us := b.Usage
+		us.Est = nil // only the sum of the costs is wanted
+		g.usage.Add(us)
+		totals.usage.Add(us)
 		if b.Usage.Cost == nil && b.Usage.Total() > 0 {
 			g.unpriced = true
 			totals.unpriced = true
@@ -1699,7 +1705,7 @@ func (u *UsageTracker) liveSessionsLocked(now int64, filterAgent string) []LiveA
 			LastTS:  last,
 			Sub:     tf.Ctx.Sub,
 			BG:      tf.Ctx.BG,
-			Usage:   tf.Ctx.Sum,
+			Usage:   cloneTokenUsage(tf.Ctx.Sum),
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].LastTS > out[j].LastTS })

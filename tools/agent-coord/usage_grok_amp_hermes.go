@@ -523,10 +523,8 @@ func normalizeGrokUsage(rawIn, cacheR, cacheW, outTok, reason int64, costTicks *
 	if costTicks != nil {
 		us.Cost = optCost(*costTicks/1e10, true)
 	}
-	if us.Cost == nil && prices != nil {
-		if c, ok := prices.Estimate(model, us, PriceExtra{}); ok {
-			us.Cost = &c
-		}
+	if us.Cost == nil {
+		prices.setEstimate(&us, model, PriceExtra{})
 	}
 	return us
 }
@@ -904,10 +902,8 @@ func buildAmpTokenUsage(inTok, outTok, cacheR, cacheW, reason, totalTok int64, c
 	if credits != nil && *credits > 0 {
 		us.Cost = optCost(*credits, true)
 	}
-	if us.Cost == nil && prices != nil && model != "" {
-		if c, ok := prices.Estimate(model, us, PriceExtra{}); ok {
-			us.Cost = &c
-		}
+	if us.Cost == nil {
+		prices.setEstimate(&us, model, PriceExtra{})
 	}
 	return us
 }
@@ -1426,10 +1422,8 @@ func (u *UsageTracker) scanOneHermesDBLocked(dbPath string, cutoff int64) {
 			if dCost > 0 || delta.Total() > 0 || prev.Cost == nil {
 				delta.Cost = optCost(dCost, true)
 			}
-		} else if delta.Total() > 0 && u.prices != nil {
-			if c, ok := u.prices.Estimate(r.Model, delta, PriceExtra{}); ok {
-				delta.Cost = &c
-			}
+		} else if delta.Total() > 0 {
+			u.prices.setEstimate(&delta, r.Model, PriceExtra{})
 		}
 
 		ts := r.ActivityTS

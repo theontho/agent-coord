@@ -1633,6 +1633,11 @@ that way.
 Costs use logged figures where recorded (`pi`, `grok`, `opencode`, `copilot` AI
 credits) and list-price estimates otherwise (embedded defaults in
 `usage_prices.toml`, overridable in `~/.config/agent-coord/prices.toml`).
+A price applies to the model it names and its dated or reasoning-effort
+variants. Other relatives, such as a `-mini`, are listed as unpriced until they
+have a price; `"name*"` prices a whole family. Estimates follow the current
+prices, also for calls already counted. Calls counted by a version that kept
+only the resulting cost stay at that cost, as logged costs do.
 Offsets and 15-minute UTC buckets persist in `usage.json` in the state
 directory so rescans read only appended bytes.
 

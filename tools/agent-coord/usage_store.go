@@ -117,6 +117,7 @@ func (u *UsageTracker) ensureLoaded() {
 		st = emptyUsageState()
 	}
 	u.state, u.fileInfo, u.readOnly = st, info, !writable
+	u.refreshPricesLocked()
 }
 
 // syncWithFile picks up what another process saved since this tracker last

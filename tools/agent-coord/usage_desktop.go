@@ -588,9 +588,7 @@ func parseClaudeCoworkAuditLine(line []byte, ctx *ParseCtx, seen *SeenResponses,
 		USOnly:       strAt(uObj, "inference_geo") == "us",
 		Fast:         strAt(uObj, "speed") == "fast",
 	}
-	if cost, ok := prices.Estimate(model, us, extra); ok {
-		us.Cost = &cost
-	}
+	prices.setEstimate(&us, model, extra)
 	if deferredKey != "" {
 		if us.Total() == 0 && (us.Cost == nil || *us.Cost == 0) {
 			return
