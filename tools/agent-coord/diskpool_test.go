@@ -256,6 +256,17 @@ func TestDiskPoolLeaseWaitCleanKeepRestartAndStatus(t *testing.T) {
 		t.Fatalf("check reason: %v", chk)
 	}
 
+	// A slot is emptied without the service's lock.
+	empty := f.c.emptySlot
+	f.c.emptySlot = func(path string) error {
+		if !f.c.mu.TryLock() {
+			t.Error("emptied a slot with the lock held")
+		} else {
+			f.c.mu.Unlock()
+		}
+		return empty(path)
+	}
+
 	// Lease 1 writes a file and ends (without --keep): slot1 is emptied and immediately handed to L3.
 	if err := os.WriteFile(filepath.Join(slot1, "build.o"), []byte("data"), 0o600); err != nil {
 		t.Fatal(err)

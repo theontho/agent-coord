@@ -5,6 +5,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -120,6 +121,7 @@ func waitFor(leaseID string, reply map[string]any, maxWait *float64, interrupted
 		deadline = time.Now().Add(time.Duration(*maxWait * float64(time.Second)))
 	}
 	said, saidAt, first := "", time.Time{}, true
+	longPoll, polled := false, false
 	var told *float64 // the expected start last printed, as seconds from then
 	var toldAt time.Time
 	for reply["state"] == "waiting" {
@@ -144,14 +146,36 @@ func waitFor(leaseID string, reply map[string]any, maxWait *float64, interrupted
 			errln("agent-coord: gave up waiting")
 			return nil, &exitError{code: 75}
 		}
+		// The service answers a poll as soon as the request starts, and says
+		// so; one from before that answers at once, so sleep in between.
+		pause := time.Duration(0)
+		if polled && !longPoll {
+			pause = time.Duration(Poll * float64(time.Second))
+		}
+		polled = true
+		wait := MaxPollWait
+		if maxWait != nil {
+			wait = math.Min(wait, math.Max(0.1, time.Until(deadline).Seconds()))
+		}
+		type answer struct {
+			reply map[string]any
+			err   error
+		}
+		answered := make(chan answer, 1)
+		go func() {
+			time.Sleep(pause)
+			r, err := callFn(map[string]any{"op": "poll", "id": leaseID, "wait": wait}, "", 120, true)
+			answered <- answer{r, err}
+		}()
 		select {
 		case <-interrupted:
 			return nil, errInterrupted
-		case <-time.After(time.Duration(Poll * float64(time.Second))):
-		}
-		var err error
-		if reply, err = callFn(map[string]any{"op": "poll", "id": leaseID}, "", 120, true); err != nil {
-			return nil, err
+		case a := <-answered:
+			if a.err != nil {
+				return nil, a.err
+			}
+			reply = a.reply
+			longPoll = truthy(reply["long_poll"])
 		}
 	}
 	if reply["state"] != "granted" {
@@ -422,6 +446,12 @@ func runLeased(a *Args, command []string, retry map[string]any, outcome *runOutc
 		caps = startCaps(job.Pid(), cores, a.mem(), capsNotice(a, leaseID))
 	}
 	mu.Unlock()
+	if pid := job.Pid(); pid > 1 && a.ManagedUnit == "" && !windows { // Windows ends the job with its client
+		go func() {
+			// So the lease outlives this process if it is killed (best effort).
+			_, _ = callFn(map[string]any{"op": "poll", "id": leaseID, "pid": getpid(), "job_pid": pid}, "", 0, true)
+		}()
+	}
 	stopFollowing := make(chan struct{})
 	var oom *oomWatch
 	if goos == "linux" && !opts.NoScope && opts.Unit != "" && hasScopesFn() {

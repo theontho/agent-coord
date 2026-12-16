@@ -723,6 +723,7 @@ func (c *Coordinator) Tick() {
 		}
 	}
 	c.FinishJobs()
+	c.cleanDiskSlots()
 	penalized := c.samplePenalties(now)
 	if c.jobTelemetry {
 		c.sampleTelemetry(now, every)

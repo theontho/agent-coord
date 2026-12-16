@@ -178,3 +178,21 @@ func TestReleaseChecksOwnership(t *testing.T) {
 	inbox := f.c.Handle(m("op", "inbox", "agent", "a"))["messages"].([]*Message)
 	assertEq(t, inbox[len(inbox)-1].Text, "I force-released your lease L4 (a job).")
 }
+
+func TestAPlainLockDoesNotTakeAQueuedRequestsLock(t *testing.T) {
+	f := newFixture(t)
+	f.ask(8)
+	waiting := f.ask(2, m("agent", "b", "locks", []any{"gpu"}))
+	assertEq(t, f.poll(waiting), "waiting")
+	lock := func(extra ...any) reply {
+		return f.c.Handle(m(append([]any{"op", "lock", "agent", "c", "name", "gpu", "reason", "r"}, extra...)...))
+	}
+	assertContains(t, str(lock()["error"]), str(waiting["id"]))
+	if r := lock("ttl", 60.0); r["error"] != nil {
+		t.Fatalf("with a TTL: %v", r)
+	}
+	f.c.Handle(m("op", "unlock", "agent", "c", "name", "gpu"))
+	if r := lock("force", true); r["error"] != nil {
+		t.Fatalf("with --force: %v", r)
+	}
+}

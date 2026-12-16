@@ -160,6 +160,7 @@ var (
 	// Estimate until this agent/label has completed a run.
 	DefaultExpect      = 30 * 60.0
 	BackfillPassWindow = 10 * 60.0
+	TinyPassWindows    = 3.0 // tiny jobs pass a waiting head freely for this many windows
 	// Preserve the original ordering behind a skipped stuck request.
 	BackfillCores = 1.0
 	BackfillMem   = GiB

@@ -26,10 +26,61 @@ var readOnlyOps = []string{"poll", "status", "ping", "check", "why", "agents", "
 // only once the state is on disk.
 func (c *Coordinator) Handle(req map[string]any) reply {
 	out, staged := c.handle(req)
+	if wait := numOr(req, "wait", 0); wait > 0 && req["op"] == "poll" && c.coalesce && out["state"] == "waiting" {
+		if c.awaitChange(getStr(req, "id", ""), math.Min(wait, MaxPollWait)) {
+			out, staged = c.handle(req)
+		}
+		out["long_poll"] = true // the client need not sleep before it asks again
+	}
 	if staged != 0 {
 		c.writer.flush(staged, c.writeState)
 	}
+	if c.slotsToClean.Load() {
+		c.cleanDiskSlots()
+	}
 	return out
+}
+
+// MaxPollWait is how long a poll may wait for its request to start: less
+// than the client's socket timeout.
+const MaxPollWait = 20.0
+
+// awaitChange waits up to seconds for queued request id to start or go
+// away; false when the service is stopping.
+func (c *Coordinator) awaitChange(id string, seconds float64) bool {
+	c.mu.Lock()
+	queued := false
+	for _, x := range c.State.Queue {
+		queued = queued || x.ID == id
+	}
+	if !queued {
+		c.mu.Unlock()
+		return true
+	}
+	woken := c.waking[id]
+	if woken == nil {
+		woken = make(chan struct{})
+		c.waking[id] = woken
+	}
+	stopping := c.stopping
+	c.mu.Unlock()
+	timer := time.NewTimer(time.Duration(seconds * float64(time.Second)))
+	defer timer.Stop()
+	select {
+	case <-woken:
+	case <-timer.C:
+	case <-stopping:
+		return false
+	}
+	return true
+}
+
+// wake answers the polls waiting for request id (caller holds c.mu).
+func (c *Coordinator) wake(id string) {
+	if woken := c.waking[id]; woken != nil {
+		close(woken)
+		delete(c.waking, id)
+	}
 }
 
 // handle answers under the lock, and stages the state when the reply must
@@ -89,7 +140,7 @@ func (c *Coordinator) handle(req map[string]any) (out reply, staged int64) {
 	c.admit()
 	c.save()
 	c.syncExitWatches()
-	readOnly := (contains(readOnlyOps, op) && !(op == "poll" && truthy(req["scope_ready"]))) || isPeekInbox
+	readOnly := (contains(readOnlyOps, op) && !(op == "poll" && (truthy(req["scope_ready"]) || truthy(req["job_pid"])))) || isPeekInbox
 	if c.coalesce && (!readOnly || c.mustFlush) {
 		staged = c.stage()
 	}
@@ -182,7 +233,11 @@ func (c *Coordinator) opAcquire(req map[string]any, agent string) reply {
 	}
 	disk := map[string]int64{}
 	for path, size := range sizeMap(req["disk"]) {
-		disk[c.mountOf(path)] = size
+		mount := c.mountOf(path)
+		if mount == "" {
+			return errorReply("--disk %s: the path does not respond (a hung mount?)", path)
+		}
+		disk[mount] = size
 	}
 	var diskSlotSize int64
 	if truthy(req["disk_slot_size"]) {
@@ -521,6 +576,14 @@ func (c *Coordinator) opPoll(req map[string]any, _ string) reply {
 			x.ScopeReady = true
 		}
 	}
+	if job, ok := num(req["job_pid"]); ok && job > 1 && isInt(req["job_pid"]) {
+		pid, _ := num(req["pid"])
+		if x := c.heldLease(id); x != nil && int(pid) == x.PID && x.PID > 0 && x.RunUnit == "" {
+			if start := c.processStart(int(job)); start != "" {
+				x.JobPID, x.JobStart = int(job), start
+			}
+		}
+	}
 	return c.ticket(id)
 }
 
@@ -829,6 +892,15 @@ func (c *Coordinator) opLock(req map[string]any, agent string) reply {
 	}
 	if c.lockCount(name) > 1 {
 		return c.lockSlot(req, agent, name)
+	}
+	if lock := c.State.Locks[name]; (lock == nil || lock.Agent != agent) && !truthy(req["ttl"]) && !truthy(req["force"]) {
+		// Without a TTL it could hold off a request already in line for good.
+		for _, x := range c.State.Queue {
+			if contains(x.Locks, name) {
+				return errorReply("%s is next for %s's queued %s (%s); give a --ttl, or --force to take it first",
+					name, x.Agent, x.ID, x.Label)
+			}
+		}
 	}
 	lock, held := c.State.Locks[name]
 	if held && lock.Agent != agent {

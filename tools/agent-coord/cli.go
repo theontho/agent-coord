@@ -822,6 +822,7 @@ func optionsFor(action string) ([]option, []string) {
 			ptrOpt("--pid", parseIntArg, func(a *Args) **int { return &a.PID }),
 			ptrOpt("--ttl", parseDuration, func(a *Args) **float64 { return &a.TTL }),
 			flagOpt("--extend", func(a *Args) *bool { return &a.Extend }),
+			flagOpt("--force", func(a *Args) *bool { return &a.Force }),
 			ptrOpt("--gen", parseIntArg, func(a *Args) **int { return &a.Gen }),
 			flagOpt("--json", func(a *Args) *bool { return &a.JSON }))
 	case "unlock":
@@ -1706,6 +1707,9 @@ func cmdLock(a *Args) error {
 	}
 	req := map[string]any{"op": "lock", "agent": a.Agent, "cwd": cwd(), "name": a.Name,
 		"reason": a.Reason, "pid": pid, "ttl": nilOr(a.TTL)}
+	if a.Force {
+		req["force"] = true
+	}
 	if a.Extend {
 		req["extend"], req["gen"] = true, nilOr(a.Gen)
 	}

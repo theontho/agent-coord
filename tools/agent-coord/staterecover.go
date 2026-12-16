@@ -154,7 +154,7 @@ func (c *Coordinator) keepSlotsAfterRecovery() {
 		live[x.ID] = true
 	}
 	for _, s := range c.State.DiskPool.Slots {
-		if s.State == "free" || (s.State == "held" && !live[s.Lease]) {
+		if s.State != "kept" && !(s.State == "held" && live[s.Lease]) {
 			s.State, s.Lease, s.Agent, s.Since, s.KeptAt = "kept", "", "state-recovery", 0, c.now()
 		}
 	}

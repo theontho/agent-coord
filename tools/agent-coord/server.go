@@ -153,7 +153,7 @@ func serveContext(ctx context.Context, socketPath, stateFile string, opts Option
 	// From here on, writes are coalesced: the flusher writes what nobody
 	// waits on within SaveCoalesce, and Flush writes the rest on the way out.
 	coordinator.mu.Lock()
-	coordinator.coalesce = true
+	coordinator.coalesce, coordinator.stopping = true, ctx.Done()
 	coordinator.mu.Unlock()
 
 	var wg sync.WaitGroup
@@ -262,6 +262,7 @@ func serveContext(ctx context.Context, socketPath, stateFile string, opts Option
 		}(conn)
 	}
 	wg.Wait()
+	coordinator.thawAll()
 	coordinator.FinishJobs() // records of leases that just ended
 	coordinator.Flush()
 	if windows {

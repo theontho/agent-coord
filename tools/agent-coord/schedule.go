@@ -155,6 +155,7 @@ func (c *Coordinator) grant(req *Lease, cores float64) {
 	req.Reason, req.ReasonKind = "", ""
 	req.HeadSince, req.ProjectedStart, req.ProjectedEnding = nil, nil, nil
 	c.State.Leases = append(c.State.Leases, req)
+	c.wake(req.ID)
 	c.assignCPUPins()
 	c.mustFlush = true // its holder starts on the reply: write it first
 	c.log("started", req, map[string]any{"wait": round(now-req.Asked, 1)})
@@ -1005,8 +1006,9 @@ func (c *Coordinator) backfillCached(head *Lease, cache *admitCache) bool {
 //     waited ExclusivePassWindow.
 //   - When the head waits only for a named lock, any request that doesn't
 //     need that lock may start if it leaves room for the head.
-//   - Capacity waits keep the tiny pass rule alongside EASY backfill: finish
-//     before the pinned head start or leave its capacity free. Larger jobs
+//   - Capacity waits keep the tiny pass rule (for TinyPassWindows windows)
+//     alongside EASY backfill: finish before the pinned head start or leave
+//     its capacity free. Larger jobs
 //     stop passing BackfillPassWindow after head arrival, except --io ones.
 //   - A stuck request (see stuck) doesn't count as being ahead.
 func (c *Coordinator) mayPass(req *Lease) bool {
@@ -1098,16 +1100,18 @@ func (c *Coordinator) mayPassCached(req *Lease, cache *admitCache) bool {
 	if skippedStuck {
 		return tiny || hold("ordering behind a stuck head")
 	}
-	if tiny {
-		return true
-	}
 	// The window bounds how long passing jobs can postpone the head's cores;
-	// IO doesn't wait for cores, so only memory (easy) holds it.
+	// IO doesn't wait for cores, so only memory (easy) holds it. Tiny jobs
+	// pass freely for TinyPassWindows of them, then (a steady stream of them
+	// would hold the head's cores for good) only where they don't delay it.
 	headSince := now
 	if head.HeadSince != nil {
 		headSince = *head.HeadSince
 	}
-	if now-headSince >= BackfillPassWindow && !req.IO {
+	if tiny && now-headSince < TinyPassWindows*BackfillPassWindow {
+		return true
+	}
+	if now-headSince >= BackfillPassWindow && !req.IO && !tiny {
 		return hold("capacity pass window expired")
 	}
 	if len(c.overrunsCached(head, cache)) > 0 {

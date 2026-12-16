@@ -661,7 +661,11 @@ func (c *Coordinator) why(req *Lease) (string, string) {
 		}
 	}
 	for _, mount := range sortedKeys(req.Disk) {
-		free := c.diskFree(mount) - c.reservedDisk(mount) - DiskMargin
+		read := c.diskFree(mount)
+		free := read - c.reservedDisk(mount) - DiskMargin
+		if read <= 0 && req.Disk[mount] > 0 {
+			return "disk", fmt.Sprintf("free space on %s cannot be read (is the mount responding?)", mount)
+		}
 		if req.Disk[mount] > free {
 			return "disk", fmt.Sprintf("%s of disk free on %s after reservations and a %s margin",
 				human(float64(max(free, 0))), mount, human(float64(DiskMargin)))

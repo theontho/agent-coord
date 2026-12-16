@@ -469,3 +469,22 @@ func TestAdmitCacheMatchesUncachedProjectedFitAndInvalidatesOnGrant(t *testing.T
 		}
 	}
 }
+
+// Tiny jobs pass a waiting head freely only for TinyPassWindows windows;
+// after that, only where they do not delay it.
+func TestTinyJobsStopPassingAnOldHead(t *testing.T) {
+	f := newFixture(t)
+	f.clock.freeze(1e6)
+	f.ask(7, m("expect", 7200.0))
+	head := f.ask(8, m("agent", "b"))
+	assertEq(t, f.poll(head), "waiting")
+	tiny := m("agent", "c", "expect", 86400.0)
+	assertEq(t, f.poll(f.ask(1, tiny)), "granted")
+	f.c.State.Leases = f.c.State.Leases[:1] // it ended
+	f.setBusy(7)
+	f.clock.advance(TinyPassWindows*BackfillPassWindow + 1)
+	late := f.ask(1, tiny)
+	assertEq(t, f.poll(late), "waiting")
+	short := f.ask(1, m("agent", "d", "expect", 60.0)) // ends before the head can start
+	assertEq(t, f.poll(short), "granted", f.lease(short).BackfillReason, f.lease(head).ProjectedStart)
+}

@@ -264,15 +264,23 @@ type Coordinator struct {
 	freeze      func(unit string, freeze bool) bool
 	agentScopes func() []AgentScopeUse
 	pressure    *HostPressure
+	thawFailed  map[string]int // lease ID -> failed attempts to resume it
 	press       pressureState
 	pen         penaltyState
 
 	// Reading and saving the state (staterecover.go): set when this start
 	// could not read it, why the last write failed, and when the last good
 	// copy was made.
-	recovered *recoveredState
-	stateErr  atomic.Pointer[string]
-	prevAt    atomic.Int64
+	recovered     *recoveredState
+	slotsToClean  atomic.Bool // a slot was just left to cleanDiskSlots
+	cleaningSlots atomic.Bool // cleanDiskSlots is at work
+	stateErr      atomic.Pointer[string]
+	prevAt        atomic.Int64
+
+	// Long polls (awaitChange): closed when the request starts or ends, and
+	// when the service stops (nil: never).
+	waking   map[string]chan struct{}
+	stopping <-chan struct{}
 
 	// Holder-death detection (exitwatch.go): the watcher and the PIDs it
 	// watches (PID -> recorded start time); nil until watchExits.
@@ -336,6 +344,8 @@ func newCoordinator(stateFile string, o Options) *Coordinator {
 	c.emptySlot = emptyDirContents
 	c.refreshDelegation()
 	c.freeze, c.agentScopes = o.Freeze, o.AgentScopes
+	c.thawFailed = map[string]int{}
+	c.waking = map[string]chan struct{}{}
 	if c.resize == nil {
 		c.resize = func(string, float64) bool { return false } // no scope can be resized
 	}
@@ -380,7 +390,7 @@ func newCoordinator(stateFile string, o Options) *Coordinator {
 	// One tick reads each lease's tree for CPU, memory, its run scopes and
 	// nested leases: walk it once and share the walk (a walk reads every
 	// thread's children file, and on macOS the whole process table).
-	c.walks = &walkCache{walk: treePIDs}
+	c.walks = &walkCache{walk: tableWalk()}
 	if c.footprint == nil {
 		c.measured = map[int]stampedFootprint{}
 		c.footprint = func(pid int) int64 {
@@ -426,6 +436,10 @@ func newCoordinator(stateFile string, o Options) *Coordinator {
 	}
 	if c.diskFree == nil {
 		c.diskFree = diskFree
+	}
+	if c.resizeAsync {
+		// The service never waits for a mount with its lock held.
+		c.diskFree, c.mountOf = newMountProbe(c.diskFree).free, boundedMountOf(c.mountOf)
 	}
 	if c.now == nil {
 		c.now = wallClock
@@ -747,6 +761,7 @@ func (c *Coordinator) appendHistory(e map[string]any) {
 func (c *Coordinator) logEnd(x *Lease, held bool, extra map[string]any) map[string]any {
 	now := c.now()
 	var rec, ended map[string]any
+	c.wake(x.ID)
 	c.thaw(x, "")
 	if held {
 		c.closeExclusive(x, c.exclusiveResources(x), now)
@@ -1230,6 +1245,9 @@ func (c *Coordinator) prune() bool {
 				live = append(live, x)
 			} else if !tracked && c.holderAlive(x.PID, x.PIDStart) {
 				live = append(live, x)
+			} else if !tracked && c.orphan(x, now) {
+				live = append(live, x)
+				changed = true
 			} else {
 				why := "process exited"
 				if tracked {
@@ -1277,6 +1295,33 @@ func (c *Coordinator) prune() bool {
 		changed = c.forgetStale(now) || changed
 	}
 	return changed
+}
+
+// resumeOrphanFn continues a stopped process, replaceable in tests.
+var resumeOrphanFn = func(pid int, start string) error { return safeSignal(pid, start, sigCont) }
+
+// orphan keeps a lease whose run client died without ending it (kill -9, a
+// crash) while its command is still running: the command becomes the holder,
+// so the lease's capacity, locks, temp directory and disk slot stay its own
+// until it ends. False when there is no such command.
+func (c *Coordinator) orphan(x *Lease, now float64) bool {
+	if x.JobPID <= 1 || x.JobPID == x.PID || !c.alive(x.JobPID) || c.processStart(x.JobPID) != x.JobStart {
+		return false
+	}
+	x.PID, x.PIDStart, x.Orphaned = x.JobPID, x.JobStart, ptr(now)
+	if darwin {
+		// Its client may have stopped it for using too much CPU (caps.go).
+		for _, pid := range c.treePIDs(x.PID) {
+			if start := c.processStart(pid); start != "" {
+				_ = resumeOrphanFn(pid, start)
+			}
+		}
+	}
+	c.log("orphaned", x, map[string]any{"pid": x.JobPID})
+	c.post("agent-coord", x.Agent, fmt.Sprintf("%s (%s): its agent-coord run process died but the command is still "+
+		"running (PID %d), so the lease lasts until it ends. Stop the command to free it; "+
+		"agent-coord release %s frees the lease without stopping it.", x.ID, x.Label, x.JobPID, x.ID))
+	return true
 }
 
 // forgetStale drops what nobody will need again, so the state stays bounded

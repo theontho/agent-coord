@@ -100,6 +100,13 @@ type Lease struct {
 	PIDStart string           `json:"pid_start,omitempty"`
 	LockGens map[string]int64 `json:"lock_gens,omitempty"`
 
+	// The command "run" started, as its client reported it: if the client
+	// dies first, the lease goes on with this process as its holder
+	// (Orphaned: since when).
+	JobPID   int      `json:"job_pid,omitempty"`
+	JobStart string   `json:"job_start,omitempty"`
+	Orphaned *float64 `json:"orphaned,omitempty"`
+
 	// Paused for host pressure (pressure.go): since when, for which
 	// resource (mem or io), how ("unit NAME" frozen, or "signal": the job's
 	// processes stopped, listed with their start times).
