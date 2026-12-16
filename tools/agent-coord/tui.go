@@ -320,6 +320,7 @@ type tuiModel struct {
 	redactedSnap            tuiSnapshot
 	redactedRedactor        *tuiPrivacyRedactor
 	snapRedacted            bool
+	cleanedKey              tuiCleanKey
 	refreshingUsage         bool
 	usagePending            bool
 	refreshingFleet         bool
@@ -3366,28 +3367,27 @@ func (f *tuiFrameFlusher) FormatFlush(frame string, width, height int) string {
 
 // ---------------------------------------------------------------- rendering primitives
 
+// tuiVisibleWidth returns the terminal cells s occupies once drawn by tuiFit.
 func tuiVisibleWidth(s string) int {
 	n := 0
 	for i := 0; i < len(s); {
-		if s[i] == 0x1b && i+1 < len(s) && s[i+1] == '[' {
-			j := i + 2
-			for j < len(s) && !((s[j] >= 'A' && s[j] <= 'Z') || (s[j] >= 'a' && s[j] <= 'z')) {
-				j++
-			}
-			if j < len(s) {
-				i = j + 1
-				continue
-			}
+		if s[i] == 0x1b {
+			i = min(tuiSkipEscape(s, i), len(s))
+			continue
 		}
-		_, sz := utf8.DecodeRuneInString(s[i:])
-		n++
+		r, sz := utf8.DecodeRuneInString(s[i:])
+		if r == '\n' || r == '\r' || r == '\t' {
+			r = ' '
+		}
+		n += tuiCellWidth(r)
 		i += sz
 	}
 	return n
 }
 
-// tuiFit clips or pads s (which may contain ANSI SGR codes) to exact width
-// visible cells so lines never wrap or tear.
+// tuiFit clips or pads s (which may contain renderer-generated ANSI SGR codes)
+// to exact terminal cell width so lines never wrap or tear. Any other escape
+// sequence or control character is dropped, and line breaks become spaces.
 func tuiFit(s string, width int) string {
 	if width <= 0 {
 		return ""
@@ -3397,25 +3397,37 @@ func tuiFit(s string, width int) string {
 	vis := 0
 	hadANSI := false
 	for i := 0; i < len(s); {
-		if s[i] == 0x1b && i+1 < len(s) && s[i+1] == '[' {
-			j := i + 2
-			for j < len(s) && !((s[j] >= 'A' && s[j] <= 'Z') || (s[j] >= 'a' && s[j] <= 'z')) {
-				j++
-			}
-			if j < len(s) {
-				b.WriteString(s[i : j+1])
+		if s[i] == 0x1b {
+			next, ok := tuiScanSGR(s, i)
+			if ok {
+				b.WriteString(s[i:next])
 				hadANSI = true
-				i = j + 1
-				continue
+			} else {
+				next = min(tuiSkipEscape(s, i), len(s))
 			}
+			i = next
+			continue
 		}
 		r, sz := utf8.DecodeRuneInString(s[i:])
-		if vis >= width {
+		i += sz
+		if r == '\n' || r == '\r' || r == '\t' {
+			r = ' '
+		} else if r < 0x20 || (r >= 0x7f && r <= 0x9f) {
+			continue
+		}
+		rw := tuiCellWidth(r)
+		if rw == 0 {
+			// Combining marks attach to a cell already drawn.
+			if vis > 0 {
+				b.WriteRune(r)
+			}
+			continue
+		}
+		if vis+rw > width {
 			break
 		}
 		b.WriteRune(r)
-		vis++
-		i += sz
+		vis += rw
 	}
 	if hadANSI {
 		b.WriteString("\x1b[0m")
@@ -3687,7 +3699,7 @@ func tuiWrapLine(line string, maxW int, contIndent string) []string {
 				break
 			}
 			raw.WriteRune(cr)
-			vis++
+			vis += tuiCellWidth(cr)
 			i += sz
 		}
 		tokens = append(tokens, styledWord{
@@ -3788,13 +3800,14 @@ func tuiWrapLine(line string, maxW int, contIndent string) []string {
 					continue
 				}
 			}
-			if curVis >= maxW {
+			r, sz := utf8.DecodeRuneInString(tok.raw[j:])
+			rw := tuiCellWidth(r)
+			if curVis+rw > maxW {
 				flush()
 				startCont(sgr)
 			}
-			r, sz := utf8.DecodeRuneInString(tok.raw[j:])
 			cur.WriteRune(r)
-			curVis++
+			curVis += rw
 			j += sz
 		}
 	}
@@ -4034,7 +4047,7 @@ func tuiBox(title, rightNote string, body []string, width int, pal tuiPalette) [
 	}
 	inner := width - 2
 	maxTitle := max(4, inner-4)
-	tStr := truncateRunes(title, maxTitle)
+	tStr := tuiTruncateCells(title, maxTitle)
 	bdr := pal.border
 	if bdr == "" {
 		bdr = pal.dim
@@ -4058,7 +4071,7 @@ func tuiBox(title, rightNote string, body []string, width int, pal tuiPalette) [
 			rn := tuiSafeRightNote(rightNote, maxRight)
 			if rn != "" {
 				rightStr = " " + pal.dim + rn + pal.reset + " "
-				rightUsed = utf8.RuneCountInString(rn) + 2
+				rightUsed = tuiVisibleWidth(rn) + 2
 			}
 		}
 	}
@@ -4095,7 +4108,14 @@ func tuiSideBySide(left, right []string, leftW, rightW int) []string {
 
 // ---------------------------------------------------------------- frame rendering
 
+// renderFrame draws one frame. Nothing but printable text, newlines between
+// rows and SGR styling leaves it, whatever the data sources supplied.
 func (m *tuiModel) renderFrame(width, height int, useColor bool) string {
+	m.cleanDisplayData()
+	return tuiGuardFrame(m.renderFrameContent(width, height, useColor), useColor)
+}
+
+func (m *tuiModel) renderFrameContent(width, height int, useColor bool) string {
 	if width < 32 {
 		width = 32
 	}
@@ -9102,26 +9122,6 @@ func tuiFormatUnix(ts int64) string {
 		return "-"
 	}
 	return time.Unix(ts, 0).Format("2006-01-02 15:04:05")
-}
-
-func stripANSI(s string) string {
-	var b strings.Builder
-	b.Grow(len(s))
-	for i := 0; i < len(s); {
-		if s[i] == 0x1b && i+1 < len(s) && s[i+1] == '[' {
-			j := i + 2
-			for j < len(s) && !((s[j] >= 'A' && s[j] <= 'Z') || (s[j] >= 'a' && s[j] <= 'z')) {
-				j++
-			}
-			if j < len(s) {
-				i = j + 1
-				continue
-			}
-		}
-		b.WriteByte(s[i])
-		i++
-	}
-	return b.String()
 }
 
 func parseDumpSize(spec string) (int, int, error) {
