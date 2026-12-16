@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -26,16 +27,36 @@ const ghTimeout = 90 * time.Second
 var landingGh = ghCall
 
 func ghCall(ctx context.Context, timeout time.Duration, args ...string) (*Proc, error) {
-	return runCapture(ctx, GhArgv(args...), timeout)
+	r, err := runCapture(ctx, GhArgv(args...), timeout)
+	if err != nil && ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+		err = &unavailableError{"github-unavailable", err}
+	}
+	return r, err
 }
 
 // ghFailed is the error of a failed gh call: its standard error, or
 // fallback.
 func ghFailed(r *Proc, fallback string) error {
 	if msg := strings.TrimSpace(r.Stderr); msg != "" {
-		return errors.New(msg)
+		return ghError(errors.New(msg), msg)
 	}
 	return errors.New(fallback)
+}
+
+// outageRe matches what gh and git print when GitHub or the network, not
+// the request, is at fault.
+var outageRe = regexp.MustCompile(`(?i)rate limit|HTTP (?:429|5\d\d)|returned error: (?:429|5\d\d)|error connecting to|` +
+	`could not resolve host|no such host|temporary failure in name resolution|network is unreachable|` +
+	`connection (?:refused|reset|timed out|closed)|i/o timeout|handshake timeout|timed out|unexpected EOF|early EOF|` +
+	`could not read from remote repository|something went wrong while executing your query`)
+
+// ghError is err, marked unavailable when text (the command's output)
+// reports an outage.
+func ghError(err error, text string) error {
+	if outageRe.MatchString(text) {
+		return &unavailableError{"github-unavailable", err}
+	}
+	return err
 }
 
 // ghJSON runs gh and decodes its JSON output into v. A failed call and a
@@ -49,7 +70,7 @@ func ghJSON(ctx context.Context, v any, args ...string) error {
 		return ghFailed(r, "gh "+args[0]+" failed")
 	}
 	if msg := graphQLErrors(r.Stdout); msg != "" {
-		return errors.New(msg)
+		return ghError(errors.New(msg), msg)
 	}
 	if err := json.Unmarshal([]byte(r.Stdout), v); err != nil {
 		return fmt.Errorf("gh %s: %w", args[0], err)
@@ -235,8 +256,29 @@ type CheckRow struct {
 	Link     string `json:"link"`
 }
 
+// checkInputs identifies the runs behind rows, so a rerun (a new job, with a
+// new link) is a changed input for the retry limit: the rows that neither
+// passed nor were skipped, or all of them when only the gate objects.
+func checkInputs(rows []CheckRow) []string {
+	var bad, all []string
+	for _, r := range rows {
+		id := strings.Join([]string{r.Workflow, r.Name, r.Bucket, r.Link}, " ")
+		all = append(all, id)
+		if r.Bucket != "pass" && r.Bucket != "skipping" {
+			bad = append(bad, id)
+		}
+	}
+	if len(bad) == 0 {
+		bad = all
+	}
+	slices.Sort(bad)
+	return bad
+}
+
 // landingChecks returns whether the PR's checks are ready, whether any is
-// pending, and the rows of gh pr checks.
+// pending, and the rows of gh pr checks. Output that is not a list of
+// checks (a rate limit, a gateway error, no checks reported yet) is an
+// error: it says nothing about the checks.
 func landingChecks(ctx context.Context, number int) (ready, pending bool, rows []CheckRow, err error) {
 	result, err := landingGh(ctx, ghTimeout, "pr", "checks", strconv.Itoa(number), "--json", "bucket,name,workflow,link")
 	if err != nil {
@@ -244,7 +286,11 @@ func landingChecks(ctx context.Context, number int) (ready, pending bool, rows [
 	}
 	var parsed []*CheckRow
 	if json.Unmarshal([]byte(result.Stdout), &parsed) != nil || parsed == nil || slices.Contains(parsed, nil) {
-		return false, false, nil, nil
+		msg := strings.TrimSpace(result.Stderr)
+		if msg == "" {
+			msg = fmt.Sprintf("exit status %d without a list of checks", result.Code)
+		}
+		return false, false, nil, &unavailableError{"github-unavailable", fmt.Errorf("gh pr checks %d: %s", number, msg)}
 	}
 	for _, r := range parsed {
 		rows = append(rows, *r)
@@ -710,7 +756,7 @@ func landingEnqueueResult(ctx context.Context, number int, head string, priority
 	if !ready {
 		var parts []string
 		for _, row := range rows {
-			parts = append(parts, row.Name+": "+row.Bucket)
+			parts = append(parts, strings.TrimSpace(row.Name+": "+row.Bucket+" "+row.Link))
 		}
 		summary := strings.Join(parts, ", ")
 		if summary == "" {
@@ -734,11 +780,10 @@ func landingEnqueueResult(ctx context.Context, number int, head string, priority
 	}
 	if !mergeable {
 		// GitHub can still be computing mergeability just after a head update.
-		outcome := EnqueueStopped
 		if info.Mergeable == "UNKNOWN" {
-			outcome = EnqueueRecheck
+			return 0, "", "", &unavailableError{"github-unavailable", errors.New("GitHub has not computed the PR's mergeability yet")}
 		}
-		return outcome, "mergeability", fmt.Sprintf("PR mergeability: %s (%s)", info.Mergeable, info.MergeStateStatus), nil
+		return EnqueueStopped, "mergeability", fmt.Sprintf("PR mergeability: %s (%s)", info.Mergeable, info.MergeStateStatus), nil
 	}
 	if stack != nil {
 		if info.AutoMergeRequest != nil {

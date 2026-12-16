@@ -384,7 +384,17 @@ Spot, honor the approved spending cap, and verify resource deletion afterwards.
   (for example the head, test command, or cert host) after diagnosing the logs.
   A cert controller's busy response can trigger at most one automatic retry
   on the same inputs. Optional hosts that are offline or reserved and
-  `rt --admit-now` capacity declines are not failed executions.
+  `rt --admit-now` capacity declines are not failed executions. Nor are
+  failures to reach GitHub (rate limits, HTTP 429 and 5xx, timeouts, no checks
+  reported yet, mergeability not computed yet) or a host (`ssh` exit status
+  255): the train keeps retrying those for an hour, then parks the entry
+  without counting a failure. Failed and timed-out PR checks are identified by
+  their job links, so checks that were rerun count as a changed input. Records
+  expire `retries.expire_days` (default 7) after their latest failure.
+  `pr-coord retry-reset [--by NAME] PR` clears a PR's records after a fix the
+  inputs do not show, such as a repaired host; it keeps the logs and notes who
+  did it in the coordinator log. Remote test (`rt`) records name no PR: change
+  their command or let them expire.
 - **Remote implementers:** opt a host in with `remote_agents = true` and
   configure `[remote_agents]` with `command` (agent argv before `-p PROMPT`),
   `report` (reporter argv, run on the host), and an optional `runbook` file.

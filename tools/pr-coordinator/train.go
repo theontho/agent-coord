@@ -340,7 +340,7 @@ func trainEnqueueChecked(ctx context.Context, n int, head string, active func() 
 		}
 		outcome, kind, detail, err := landingEnqueueResult(ctx, n, head, false, active)
 		if err != nil {
-			if ctx.Err() != nil || trainParks(err) {
+			if ctx.Err() != nil || trainParks(err) || unavailable(err) {
 				return false, err
 			}
 			if se := (*StackError)(nil); errors.As(err, &se) {
@@ -368,6 +368,10 @@ func trainEnqueueChecked(ctx context.Context, n int, head string, active func() 
 				return false, &trainParkError{msg: detail}
 			}
 			return false, nil
+		}
+		if kind == "readiness-gate" {
+			// Identified by the checks it names, so a rerun is a new attempt.
+			action = trainRetry(n, head, "enqueue", "gate", detail)
 		}
 		log, err := action.Record(kind, detail)
 		if err != nil {
@@ -401,7 +405,7 @@ func trainEnqueueChecked(ctx context.Context, n int, head string, active func() 
 // trainGhJSON decodes the output of a successful gh call that printed an
 // object or array into v, and reports whether it did.
 func trainGhJSON(ctx context.Context, v any, args ...string) (bool, error) {
-	code, out, err := trainSh(ctx, GhArgv(args...), "", 0)
+	code, out, err := trainSh(ctx, GhArgv(args...), "", ghTimeout)
 	if err != nil {
 		return false, err
 	}
@@ -423,6 +427,9 @@ func trainPrInfoImpl(ctx context.Context, n int) (*prView, error) {
 	}
 	return &info, nil
 }
+
+// errTrainPrState reports a failed `gh pr view`.
+var errTrainPrState = &unavailableError{"github-unavailable", errors.New("could not read PR state")}
 
 // trainLastRemoval is the PR's latest removal from the merge queue.
 func trainLastRemoval(ctx context.Context, n int) (reason, at string, err error) {
@@ -599,7 +606,7 @@ func trainSettledHead(ctx context.Context, n int, expected string, attempts int,
 		return "", err
 	}
 	if head == "" {
-		return "", errors.New("could not read PR state")
+		return "", errTrainPrState
 	}
 	return head, nil
 }
@@ -874,7 +881,11 @@ func trainGitStep(ctx context.Context, wt string, args ...string) (string, error
 		return "", err
 	}
 	if code != 0 {
-		return "", fmt.Errorf("git %s failed: %s", args[0], runeSuffix(out, 500))
+		err := fmt.Errorf("git %s failed: %s", args[0], runeSuffix(out, 500))
+		if args[0] == "fetch" {
+			return "", ghError(err, out)
+		}
+		return "", err
 	}
 	return out, nil
 }
@@ -1249,8 +1260,13 @@ func trainAdmitWaiting(ctx context.Context, entry *state.TrainEntry) error {
 	return trainRegister(ctx, n, entry.Worktree, head, TrainRegisterOpts{Expected: entry.Token})
 }
 
-// trainLandSafely lands a PR, retrying transient failures (GitHub API,
-// network) before asking for help. land() resumes from the PR's current
+// trainOutageLimit is how long a worker retries while GitHub does not
+// answer before it asks for help.
+const trainOutageLimit = time.Hour
+
+// trainLandSafely lands a PR, retrying transient failures before asking for
+// help; while GitHub or the network is unavailable it keeps trying for
+// trainOutageLimit. land() resumes from the PR's current
 // state, so a retry repeats no completed step. Cancelling ctx stops it
 // without recording a failure or asking for help.
 func trainLandSafely(ctx context.Context, entry state.TrainEntry, attempts int, pause time.Duration) {
@@ -1272,7 +1288,8 @@ func trainLandSafely(ctx context.Context, entry state.TrainEntry, attempts int, 
 	}
 	defer release()
 	withdrawn := func() bool { return l.Added != "" && !trainAssigned(&l.TrainEntry) }
-	for attempt := 1; attempt <= attempts; attempt++ {
+	var outage time.Time // when GitHub stopped answering
+	for attempt := 1; attempt <= attempts; {
 		if withdrawn() {
 			return
 		}
@@ -1289,6 +1306,29 @@ func trainLandSafely(ctx context.Context, entry state.TrainEntry, attempts int, 
 		if errors.Is(err, errLockHeld) || withdrawn() {
 			return
 		}
+		if unavailable(err) {
+			now := app.Clock.Now()
+			if outage.IsZero() {
+				outage = now
+				// Best effort: the log and the status need no network.
+				note := "GitHub is unavailable; retrying: " + runePrefix(err.Error(), 160)
+				if waiting {
+					report(trainLog(ctx, fmt.Sprintf("train #%d: %s", n, note)))
+				} else {
+					report(trainStatus(ctx, n, "waiting", note))
+				}
+			}
+			if now.Sub(outage) >= trainOutageLimit {
+				report(trainNeedAgent(ctx, n, fmt.Sprintf("GitHub has been unavailable for %s; use train retry %d once it answers. Last error: %s",
+					now.Sub(outage).Round(time.Minute), n, err)))
+				return
+			}
+			if trainSleep(ctx, pause) != nil {
+				return
+			}
+			continue
+		}
+		outage = time.Time{}
 		step := "land"
 		if waiting {
 			step = "admit"
@@ -1318,6 +1358,7 @@ func trainLandSafely(ctx context.Context, entry state.TrainEntry, attempts int, 
 		if trainSleep(ctx, pause*time.Duration(attempt)) != nil {
 			return
 		}
+		attempt++
 	}
 }
 
@@ -1335,7 +1376,7 @@ func trainLandAttempt(ctx context.Context, l *trainLanding, waiting bool) error 
 		return err
 	}
 	if info == nil {
-		return errors.New("could not read PR state")
+		return errTrainPrState
 	}
 	if err := trainAtHandedOffHead(ctx, l, info); err != nil {
 		return err
@@ -1421,7 +1462,7 @@ func trainLandOnce(ctx context.Context, l *trainLanding, wt string, active func(
 		return true, err
 	}
 	if info == nil {
-		return true, errors.New("could not read PR state")
+		return true, errTrainPrState
 	}
 	if info.State != "OPEN" {
 		return true, trainStatus(ctx, n, strings.ToLower(info.State), "no longer open")
@@ -1434,7 +1475,7 @@ func trainLandOnce(ctx context.Context, l *trainLanding, wt string, active func(
 		return true, err
 	}
 	stack, err := stackLookup(ctx, n)
-	if se := (*StackError)(nil); errors.As(err, &se) {
+	if se := (*StackError)(nil); errors.As(err, &se) && !unavailable(err) {
 		return ask("Could not determine stack membership: " + err.Error())
 	}
 	if err != nil {
@@ -1596,10 +1637,6 @@ func trainStacked(ctx context.Context, n int, stack *Stack) (bool, error) {
 // entry was withdrawn).
 func trainAwaitChecks(ctx context.Context, n int, wt, branch, head string, stack *Stack, active func() bool) (bool, error) {
 	ask := func(why string) (bool, error) { return true, trainNeedAgent(ctx, n, why) }
-	checksAction := trainRetry(n, head, "checks")
-	if err := checksAction.Check(); err != nil {
-		return true, err
-	}
 	rerunAction := trainRetry(n, head, "cancelled-checks")
 	deadline := app.Clock.Now().Add(3 * time.Hour)
 	for active() {
@@ -1631,15 +1668,23 @@ func trainAwaitChecks(ctx context.Context, n int, wt, branch, head string, stack
 				return true, err
 			}
 			why := fmt.Sprintf("#%d: PR checks failed on the current head; see `gh pr checks %d`.", n, n)
+			checksAction := trainRetry(n, head, "checks", "failed", checkInputs(rows))
+			if err := checksAction.Check(); err != nil {
+				return true, err
+			}
 			log, err := checksAction.Record("failed-checks", why)
 			if err != nil {
 				return true, err
 			}
 			return ask(why + " Log: " + log)
 		}
+		waitAction := trainRetry(n, head, "checks", "pending", checkInputs(rows))
+		if err := waitAction.Check(); err != nil {
+			return true, err
+		}
 		if app.Clock.Now().After(deadline) {
 			why := fmt.Sprintf("#%d: PR checks still pending after 3 h.", n)
-			log, err := checksAction.Record("checks-timeout", why)
+			log, err := waitAction.Record("checks-timeout", why)
 			if err != nil {
 				return true, err
 			}

@@ -60,6 +60,7 @@ type Config struct {
 	RemoteAgents  RemoteAgents  `toml:"remote_agents"`
 	Events        Events        `toml:"events"`
 	Loops         Loops         `toml:"loops"`
+	Retries       Retries       `toml:"retries"`
 	Efficiency    Efficiency    `toml:"efficiency"`
 	Certification Certification `toml:"certification"`
 	RemoteTests   RemoteTests   `toml:"remote_tests"`
@@ -191,6 +192,13 @@ type Events struct {
 type Loops struct {
 	SuperviseSeconds float64 `toml:"supervise_seconds"`
 	CollectSeconds   float64 `toml:"collect_seconds"`
+}
+
+// Retries is [retries].
+type Retries struct {
+	// ExpireDays is how long after its latest failure a retry record still
+	// refuses an unchanged attempt (0: always).
+	ExpireDays float64 `toml:"expire_days"`
 }
 
 // Efficiency is [efficiency].
@@ -522,6 +530,7 @@ func Default() *Config {
 		},
 		Events:     Events{Interval: 90, IdleMinutes: 45, SupervisorIdleMinutes: 30},
 		Loops:      Loops{SuperviseSeconds: 300, CollectSeconds: 60},
+		Retries:    Retries{ExpireDays: 7},
 		Efficiency: Efficiency{IdleGapMinutes: 30, CopilotDir: "~/.copilot"},
 		Certification: Certification{
 			ReadyRouterFormat: "json",

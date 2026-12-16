@@ -100,6 +100,8 @@ every machine staffed with implementer or long-run work suited to its hardware.
   it unchanged again. Diagnose or change approach (partial repair, another
   source or host, smaller repro), or escalate with both logs. `pr-coord`
   enforces this for `cert`, `rt` and train actions, pointing to both logs.
+  After a fix its inputs do not show (a repaired host, a changed secret), run
+  `pr-coord retry-reset --by NAME PR`.
   Rerun CI only for confirmed infrastructure loss; file a flake issue for any
   rerun-only pass.
 - Before every push, run the nearest tests for all changed files (`pr-coord

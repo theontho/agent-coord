@@ -70,6 +70,7 @@ var localCommands = []commandSpec{
 	{"handoff", "submit an eligible ready PR using its local branch worktree"},
 	{"watch-draft", "wait for exact-head draft review and certification"},
 	{"finish-draft", "adopt an owner or allowlisted bot PR after review and certification"},
+	{"retry-reset", "clear a PR's retry records after fixing the cause outside its inputs"},
 	{"remote-agent", "launch, list, tail or stop a configured remote implementer"},
 	{"agent-env", "hold a credential from stdin in memory for a host's agents"},
 }
@@ -724,7 +725,7 @@ func runMain(ctx context.Context, argv []string) (code int) {
 		return migrateDataMain(args)
 	case "run":
 		return runStack(ctx, args)
-	case "supervise", "collect", "handoff", "watch-draft", "finish-draft", "remote-agent", "agent-env":
+	case "supervise", "collect", "handoff", "watch-draft", "finish-draft", "retry-reset", "remote-agent", "agent-env":
 		return dispatch(cmd, args)
 	}
 	return extraCommand(cmd, args)

@@ -180,8 +180,9 @@ func TestTrainRechecksTransientEnqueueRejectionAndParksAfterTwo(t *testing.T) {
 	before := checkCalls
 	_, err = trainEnqueueChecked(ctx, 8, head, nil)
 	landingAssertErr(t, err, "Previous logs:")
-	if checkCalls != before {
-		t.Fatal("refused attempt still read checks")
+	// One look at the checks tells whether they were rerun.
+	if checkCalls != before+1 || merges != 1 {
+		t.Fatalf("refused attempt read the checks %d times, merges %d", checkCalls-before, merges)
 	}
 	checks = []bool{false, true}
 	// enqueue_result reads the review twice per attempt; only the attempt's

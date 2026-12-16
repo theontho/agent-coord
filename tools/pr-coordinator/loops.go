@@ -179,7 +179,10 @@ func loopsPriorityPr(ctx context.Context, n int, current *PullRequest) error {
 	if entry.Position <= 1 || Exists(marker) {
 		return nil
 	}
-	if ready, _, _, err := landingChecks(ctx, n); err != nil || !ready {
+	if ready, _, _, err := landingChecks(ctx, n); !ready {
+		if unavailable(err) {
+			return nil // the next pass looks again
+		}
 		return err
 	}
 	// Re-read before moving an entry; do not touch anyone's branch.
@@ -332,7 +335,10 @@ func loopsSuperviseOne(ctx context.Context, n int, train map[int]bool) error {
 	if ok, err := landingMergeable(ctx, current, false); err != nil || !ok {
 		return err
 	}
-	if ready, _, _, err := landingChecks(ctx, n); err != nil || !ready {
+	if ready, _, _, err := landingChecks(ctx, n); !ready {
+		if unavailable(err) {
+			return nil // the next pass looks again
+		}
 		return err
 	}
 	if admitted, err := draftsEnsureAdmitted(ctx, n, current); err != nil {

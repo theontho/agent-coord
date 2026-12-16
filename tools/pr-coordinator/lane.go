@@ -51,7 +51,7 @@ func laneTouches(ctx context.Context, number int) (bool, error) {
 		return false, err
 	}
 	if err := checkExit(result); err != nil {
-		return false, err
+		return false, ghError(err, result.Stderr)
 	}
 	return slices.ContainsFunc(splitLines(result.Stdout), P.GeneratedFull), nil
 }

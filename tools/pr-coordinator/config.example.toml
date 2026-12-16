@@ -95,6 +95,11 @@ ignored_check_prefixes = ["local-ci/", "rerun"]
 supervise_seconds = 300
 collect_seconds = 60
 
+[retries]
+# A command refused after two identical failures may run again this many days
+# after the latest one (0: never). `pr-coord retry-reset PR` clears them now.
+expire_days = 7
+
 [hosts.controller]
 display = "Controller"
 description = "POSIX controller"

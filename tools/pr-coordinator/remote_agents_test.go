@@ -1057,7 +1057,7 @@ remote_agents = true
 		t.Fatalf("%q", r.Stdout)
 	}
 	argv := splitLines(c.ReadFile(filepath.Join(calls, "argv.1")))
-	if want := []string{"-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "winenv-alias",
+	if want := []string{"-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4", "winenv-alias",
 		"powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", remoteAgentsWindowsBootEncoded}; !slices.Equal(argv, want) {
 		t.Fatalf("%q", argv)
 	}
