@@ -72,25 +72,63 @@ curl -fsSL --retry 2 --connect-timeout 10 --max-time 300 -o "$archive" "$url"
 sha=$(sha256_file "$archive")
 
 service_ruby=""
+linux_units=""
 if [[ $service -eq 1 ]]; then
+  # Slice files carry MemoryHigh and MemoryMax. syncSlices only sets runtime
+  # properties, so a brew install has to ship the units or systemd-run creates
+  # agents.slice with no RAM ceiling. Do not link them into ~/.config here:
+  # skill-dump may already own those names.
+  linux_units=$(cat <<'RUBY'
+
+    if OS.linux?
+      (lib/"systemd/user").install "tools/agent-coord/agents.slice",
+                                   "tools/agent-coord/leases.slice"
+    end
+RUBY
+)
   service_ruby=$(cat <<'RUBY'
 
   service do
     run [opt_bin/"agent-coord", "serve"]
     keep_alive true
-    process_type :interactive
+    # Match skill-dump's unit name so `journalctl --user -u agent-coord` works.
+    # Leave the macOS label as Homebrew's default: skill-dump owns
+    # com.theontho.agent-coord, and reusing it would overwrite that plist.
+    name linux: "agent-coord"
     if OS.mac?
+      process_type :interactive
       log_path "#{Dir.home}/Library/Logs/agent-coord.log"
       error_log_path "#{Dir.home}/Library/Logs/agent-coord.log"
     end
+    restart_delay 2 if OS.linux?
   end
 
   def caveats
-    <<~EOS
-      This installs the agent-coord command. Start the per-user service with:
-        brew services start agent-coord
-      Skip that if skill-dump already runs the agent-coord service.
-    EOS
+    if OS.linux?
+      <<~EOS
+        This installs the agent-coord command and the agents.slice and
+        leases.slice units. The RAM ceilings are in those files. Link them
+        once, unless skill-dump already installed them:
+
+          systemctl --user link #{opt_lib}/systemd/user/agents.slice
+          systemctl --user link #{opt_lib}/systemd/user/leases.slice
+          systemctl --user daemon-reload
+
+        An already-running slice keeps its current limits until the user
+        manager restarts. Start the per-user service with:
+          brew services start agent-coord
+        Logs: journalctl --user -u agent-coord
+
+        Skip the service if skill-dump already runs agent-coord.service.
+        Both would listen on the same socket.
+      EOS
+    else
+      <<~EOS
+        This installs the agent-coord command. Start the per-user service with:
+          brew services start agent-coord
+        Skip that if skill-dump already runs the agent-coord service.
+      EOS
+    end
   end
 RUBY
 )
@@ -127,7 +165,7 @@ class ${class_name} < Formula
     end
     cd "${builddir}" do
       system "go", "build", *std_go_args(ldflags:)
-    end
+    end${linux_units}
   end
 ${service_ruby}
   test do

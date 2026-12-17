@@ -41,6 +41,20 @@ brew services start agent-coord   # optional
 Skip `brew services` when skill-dump already runs the agent-coord service.
 Both would listen on the same socket.
 
+On Linux the agent-coord formula also installs `agents.slice` and
+`leases.slice`, which hold the RAM ceilings. Link them once unless skill-dump
+already installed them:
+
+```sh
+systemctl --user link "$(brew --prefix agent-coord)/lib/systemd/user/agents.slice"
+systemctl --user link "$(brew --prefix agent-coord)/lib/systemd/user/leases.slice"
+systemctl --user daemon-reload
+```
+
+The service unit is `agent-coord`, so logs are `journalctl --user -u agent-coord`.
+A slice that is already running keeps its current limits until the user
+manager restarts.
+
 ### Go
 
 ```sh
