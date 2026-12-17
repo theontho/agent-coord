@@ -1,0 +1,32 @@
+# Arch source package. makepkg downloads the module tag and builds it.
+# Release packages (.pkg.tar.zst) are built by scripts/distro-packages.
+# Installed paths match packaging/rpm/pr-coord.spec.
+pkgname=pr-coord
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Multi-host pull request landing coordinator'
+arch=('x86_64' 'aarch64')
+url='https://github.com/theontho/agent-coord'
+license=('MIT')
+depends=('git')
+optdepends=('github-cli: GitHub CLI used by commands that talk to GitHub')
+makedepends=('go')
+source=("pr-coord-v${pkgver}.tar.gz::https://github.com/theontho/agent-coord/archive/refs/tags/tools/pr-coordinator/v${pkgver}.tar.gz")
+sha256sums=('be260285fdc1f8d9050c0824532fbfbe4df595b159ced77fed03078bfa7fa0d7')
+
+build() {
+  cd "agent-coord-tools-pr-coordinator-v${pkgver}/tools/pr-coordinator/cmd/pr-coord"
+  CGO_ENABLED=0 go build -trimpath -buildvcs=false \
+    -ldflags "-s -w -X github.com/theontho/agent-coord/tools/pr-coordinator.buildTag=v${pkgver}" \
+    -o pr-coord .
+}
+
+package() {
+  cd "agent-coord-tools-pr-coordinator-v${pkgver}"
+  install -d "$pkgdir/usr/bin"
+  install -d "$pkgdir/usr/share/licenses/$pkgname"
+  install -d "$pkgdir/usr/share/doc/$pkgname"
+  install -m 0755 tools/pr-coordinator/cmd/pr-coord/pr-coord "$pkgdir/usr/bin/pr-coord"
+  install -m 0644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -m 0644 tools/pr-coordinator/README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+}

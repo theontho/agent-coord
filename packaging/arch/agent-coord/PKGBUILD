@@ -1,0 +1,38 @@
+# Arch source package. makepkg downloads the module tag and builds it.
+# Release packages (.pkg.tar.zst) are built by scripts/distro-packages.
+# Installed paths match packaging/rpm/agent-coord.spec.
+pkgname=agent-coord
+pkgver=0.1.1
+pkgrel=1
+pkgdesc='Share CPU, RAM, disk and locks between AI coding agents'
+arch=('x86_64' 'aarch64')
+url='https://github.com/theontho/agent-coord'
+license=('MIT')
+depends=('systemd')
+makedepends=('go')
+install=agent-coord.install
+source=("agent-coord-v${pkgver}.tar.gz::https://github.com/theontho/agent-coord/archive/refs/tags/tools/agent-coord/v${pkgver}.tar.gz")
+sha256sums=('cd7301f8424c999cf0e03e3d4fa54b8b34c023b9d3ab567fbf3cb917ef1002fb')
+
+build() {
+  cd "agent-coord-tools-agent-coord-v${pkgver}/tools/agent-coord"
+  CGO_ENABLED=0 go build -trimpath -buildvcs=false \
+    -ldflags "-s -w -X main.buildTag=v${pkgver}" -o agent-coord .
+}
+
+package() {
+  cd "agent-coord-tools-agent-coord-v${pkgver}"
+  install -d "$pkgdir/usr/bin"
+  install -d "$pkgdir/usr/lib/systemd/user"
+  install -d "$pkgdir/usr/share/licenses/$pkgname"
+  install -d "$pkgdir/usr/share/doc/$pkgname"
+  install -m 0755 tools/agent-coord/agent-coord "$pkgdir/usr/bin/agent-coord"
+  install -m 0644 tools/agent-coord/agents.slice "$pkgdir/usr/lib/systemd/user/agents.slice"
+  install -m 0644 tools/agent-coord/leases.slice "$pkgdir/usr/lib/systemd/user/leases.slice"
+  sed -e 's|{{BIN_DIR}}|/usr/bin|' \
+      -e 's|^Documentation=.*|Documentation=https://github.com/theontho/agent-coord/blob/main/tools/agent-coord/README.md|' \
+      tools/agent-coord/agent-coord.service > "$pkgdir/usr/lib/systemd/user/agent-coord.service"
+  chmod 0644 "$pkgdir/usr/lib/systemd/user/agent-coord.service"
+  install -m 0644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -m 0644 tools/agent-coord/README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+}

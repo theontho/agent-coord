@@ -55,6 +55,39 @@ The service unit is `agent-coord`, so logs are `journalctl --user -u agent-coord
 A slice that is already running keeps its current limits until the user
 manager restarts.
 
+### Debian, Fedora, and Arch
+
+Module-tag releases include `.deb`, `.rpm`, and Arch packages for amd64 and
+arm64. agent-coord's package installs the user service and the `agents.slice`
+and `leases.slice` units into `/usr/lib/systemd/user`, where systemd finds
+them. The slice files hold the RAM ceilings.
+
+```sh
+# Debian / Ubuntu
+sudo apt install ./agent-coord_0.1.1-1_amd64.deb
+sudo apt install ./pr-coord_0.1.0-1_amd64.deb
+
+# Fedora / RHEL
+sudo dnf install ./agent-coord-0.1.1-1.x86_64.rpm
+sudo dnf install ./pr-coord-0.1.0-1.x86_64.rpm
+
+# Arch
+sudo pacman -U ./agent-coord-0.1.1-1-x86_64.pkg.tar.zst
+sudo pacman -U ./pr-coord-0.1.0-1-x86_64.pkg.tar.zst
+
+systemctl --user enable --now agent-coord
+```
+
+arm64 packages use `arm64` in the `.deb` name and `aarch64` in the `.rpm` and
+Arch names. Skip enabling the service when skill-dump already runs
+agent-coord: a unit in `~/.config/systemd/user` overrides the packaged one,
+and both would listen on the same socket. A slice that is already running
+keeps its current limits until the user manager restarts.
+
+`packaging/rpm`, `packaging/debian`, and `packaging/arch` are the source
+packages. Rebuilding them needs Go 1.26 or newer. `scripts/distro-packages`
+builds the release packages.
+
 ### Go
 
 ```sh
@@ -62,8 +95,9 @@ go install github.com/theontho/agent-coord/tools/agent-coord@latest
 go install github.com/theontho/agent-coord/tools/pr-coordinator/cmd/pr-coord@latest
 ```
 
-Homebrew and `go install` install the commands. skill-dump also installs the
-service units, agent instructions and skills. A module tag looks like
+Homebrew, the distro packages, and `go install` install the commands.
+skill-dump also installs the service units, agent instructions and skills.
+A module tag looks like
 `tools/agent-coord/v0.1.0` or `tools/pr-coordinator/v0.1.0`. Pushing one runs
 `.github/workflows/module-release.yml`, which publishes a GitHub release and
 updates the tap when the `HOMEBREW_TAP_TOKEN` secret is set. Without that

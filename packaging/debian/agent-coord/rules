@@ -1,0 +1,39 @@
+#!/usr/bin/make -f
+# Source package: copy this directory onto the unpacked
+# tools/agent-coord/vX.Y.Z archive as debian/, then run dpkg-buildpackage.
+# Release .deb files are built by scripts/distro-packages.
+# Installed paths match packaging/rpm/agent-coord.spec.
+
+VERSION := $(shell dpkg-parsechangelog -S Version | sed 's/-[^-]*$$//')
+
+%:
+	dh $@
+
+override_dh_auto_build:
+	cd tools/agent-coord && CGO_ENABLED=0 go build -trimpath -buildvcs=false \
+		-ldflags "-s -w -X main.buildTag=v$(VERSION)" -o agent-coord .
+
+override_dh_auto_test:
+	:
+
+override_dh_auto_install:
+	install -d debian/agent-coord/usr/bin
+	install -d debian/agent-coord/usr/lib/systemd/user
+	install -d debian/agent-coord/usr/share/licenses/agent-coord
+	install -d debian/agent-coord/usr/share/doc/agent-coord
+	install -m 0755 tools/agent-coord/agent-coord debian/agent-coord/usr/bin/agent-coord
+	install -m 0644 tools/agent-coord/agents.slice debian/agent-coord/usr/lib/systemd/user/agents.slice
+	install -m 0644 tools/agent-coord/leases.slice debian/agent-coord/usr/lib/systemd/user/leases.slice
+	sed -e 's|{{BIN_DIR}}|/usr/bin|' \
+		-e 's|^Documentation=.*|Documentation=https://github.com/theontho/agent-coord/blob/main/tools/agent-coord/README.md|' \
+		tools/agent-coord/agent-coord.service \
+		> debian/agent-coord/usr/lib/systemd/user/agent-coord.service
+	chmod 0644 debian/agent-coord/usr/lib/systemd/user/agent-coord.service
+	install -m 0644 LICENSE debian/agent-coord/usr/share/licenses/agent-coord/LICENSE
+	install -m 0644 tools/agent-coord/README.md debian/agent-coord/usr/share/doc/agent-coord/README.md
+
+override_dh_dwz:
+	:
+
+override_dh_strip:
+	:

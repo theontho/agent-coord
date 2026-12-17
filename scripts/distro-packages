@@ -1,0 +1,331 @@
+#!/usr/bin/env bash
+# distro-packages TOOL VERSION [OUTDIR]
+# Build Debian (.deb), RPM, and Arch (.pkg.tar.zst) packages for linux/amd64
+# and linux/arm64. TOOL is agent-coord or pr-coordinator. VERSION is vX.Y.Z.
+# The packages install under /usr and, for agent-coord, put the user service
+# and the cgroup slices in /usr/lib/systemd/user. Source rebuilds of the same
+# layout are packaging/rpm, packaging/debian, and packaging/arch.
+set -euo pipefail
+
+usage() {
+  echo "usage: scripts/distro-packages TOOL VERSION [OUTDIR]" >&2
+  echo "  TOOL is agent-coord or pr-coordinator; VERSION is vX.Y.Z" >&2
+  exit 2
+}
+
+if [[ $# -lt 2 || $# -gt 3 ]]; then
+  usage
+fi
+tool=$1
+version=$2
+out=${3:-dist}
+[[ $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.]+)?$ ]] || {
+  echo "version must look like v0.1.0" >&2
+  exit 2
+}
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+case $tool in
+  agent-coord)
+    bin_name=agent-coord
+    builddir=tools/agent-coord
+    version_pkg=main
+    spec=$root/packaging/rpm/agent-coord.spec
+    deb_src=$root/packaging/debian/agent-coord
+    section="admin"
+    depends="systemd"
+    suggests=""
+    summary="Share CPU, RAM, disk and locks between AI coding agents"
+    ;;
+  pr-coordinator)
+    bin_name=pr-coord
+    builddir=tools/pr-coordinator/cmd/pr-coord
+    version_pkg=github.com/theontho/agent-coord/tools/pr-coordinator
+    spec=$root/packaging/rpm/pr-coord.spec
+    deb_src=$root/packaging/debian/pr-coord
+    section="utils"
+    depends="git"
+    suggests="gh"
+    summary="Multi-host pull request landing coordinator"
+    ;;
+  *)
+    echo "unknown tool: $tool" >&2
+    usage
+    ;;
+esac
+
+for cmd in dpkg-deb rpmbuild zstd tar go git; do
+  command -v "$cmd" >/dev/null 2>&1 || {
+    echo "distro-packages needs $cmd" >&2
+    exit 1
+  }
+done
+
+# Debian revision is always 1 for a module tag. RPM versions cannot contain
+# a hyphen, and Arch pkgver cannot either.
+upstream=${version#v}
+deb_version=${upstream}-1
+rpm_version=${upstream//-/\~}
+arch_version=${upstream//-/.}
+pkgrel=1
+maintainer='Mahyar (Mac) McDonald <theontho@users.noreply.github.com>'
+
+commit=$(git -C "$root" rev-parse --short=12 "tools/${tool}/${version}^{}")
+mkdir -p "$out"
+out=$(cd "$out" && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "${work:?}"' EXIT
+export COPYFILE_DISABLE=1
+
+sha256_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{ print $1 }'
+  else
+    shasum -a 256 "$1" | awk '{ print $1 }'
+  fi
+}
+
+render_service() {
+  local dest=$1
+  sed -e 's|{{BIN_DIR}}|/usr/bin|' \
+      -e 's|^Documentation=.*|Documentation=https://github.com/theontho/agent-coord/blob/main/tools/agent-coord/README.md|' \
+      "$root/tools/agent-coord/agent-coord.service" >"$dest"
+}
+
+# README lives in the tool directory, not next to cmd/pr-coord.
+readme_path() {
+  if [[ $tool == agent-coord ]]; then
+    echo "$root/tools/agent-coord/README.md"
+  else
+    echo "$root/tools/pr-coordinator/README.md"
+  fi
+}
+
+stage_root() {
+  local dest=$1 bin=$2
+  mkdir -p "$dest/usr/bin" "$dest/usr/share/licenses/$bin_name" "$dest/usr/share/doc/$bin_name"
+  install -m 0755 "$bin" "$dest/usr/bin/$bin_name"
+  install -m 0644 "$root/LICENSE" "$dest/usr/share/licenses/$bin_name/LICENSE"
+  install -m 0644 "$(readme_path)" "$dest/usr/share/doc/$bin_name/README.md"
+  if [[ $tool == agent-coord ]]; then
+    mkdir -p "$dest/usr/lib/systemd/user"
+    install -m 0644 "$root/tools/agent-coord/agents.slice" "$dest/usr/lib/systemd/user/agents.slice"
+    install -m 0644 "$root/tools/agent-coord/leases.slice" "$dest/usr/lib/systemd/user/leases.slice"
+    render_service "$work/agent-coord.service"
+    install -m 0644 "$work/agent-coord.service" "$dest/usr/lib/systemd/user/agent-coord.service"
+    if grep -q '{{' "$dest/usr/lib/systemd/user/agent-coord.service"; then
+      echo "service unit still has skill-dump placeholders" >&2
+      exit 1
+    fi
+  fi
+}
+
+write_deb_control() {
+  local dest=$1 arch=$2 size_kb=$3
+  {
+    echo "Package: $bin_name"
+    echo "Version: $deb_version"
+    echo "Section: $section"
+    echo "Priority: optional"
+    echo "Architecture: $arch"
+    echo "Installed-Size: $size_kb"
+    echo "Maintainer: $maintainer"
+    echo "Depends: $depends"
+    if [[ -n $suggests ]]; then
+      echo "Suggests: $suggests"
+    fi
+    echo "Homepage: https://github.com/theontho/agent-coord"
+    echo "Description: $summary"
+    if [[ $tool == agent-coord ]]; then
+      echo " A per-user service that shares a computer's CPU, RAM and disk between"
+      echo " agents. Installs agent-coord.service plus the agents.slice and leases.slice"
+      echo " units. Those slice files hold the RAM ceilings."
+    else
+      echo " Coordinates pull request landing across machines. Commands that talk to"
+      echo " GitHub use the gh CLI."
+    fi
+  } >"$dest"
+}
+
+pack_deb() {
+  local stage=$1 arch=$2
+  local debdir=$work/deb-$arch
+  rm -rf "$debdir"
+  mkdir -p "$debdir"
+  cp -R "$stage/." "$debdir/"
+  mkdir -p "$debdir/DEBIAN" "$debdir/usr/share/doc/$bin_name"
+  install -m 0644 "$deb_src/copyright" "$debdir/usr/share/doc/$bin_name/copyright"
+  local size_kb=$(( ($(installed_size "$debdir/usr") + 1023) / 1024 ))
+  write_deb_control "$debdir/DEBIAN/control" "$arch" "$size_kb"
+  if [[ $tool == agent-coord ]]; then
+    for script in postinst prerm postrm; do
+      install -m 0755 "$deb_src/$script" "$debdir/DEBIAN/$script"
+    done
+  fi
+  dpkg-deb --root-owner-group -Zxz --build "$debdir" "$out/${bin_name}_${deb_version}_${arch}.deb" >/dev/null
+}
+
+pack_rpm() {
+  local bin=$1 arch=$2
+  local top=$work/rpm-$arch
+  mkdir -p "$top/BUILD" "$top/RPMS" "$top/SOURCES" "$top/SPECS" "$top/SRPMS" "$top/BUILDROOT"
+  # --target sets the package arch. BuildArch in the spec would reject a
+  # foreign CPU, and these packages only copy a static binary.
+  rpmbuild -bb --quiet "$spec" \
+    --target "${arch}-linux" \
+    --define "pkgver $rpm_version" \
+    --define "prebuilt_binary $bin" \
+    --define "unit_tree $root" \
+    --define "_topdir $top" \
+    --define "_rpmdir $top/RPMS" \
+    --define "_rpmfilename %{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}.rpm" \
+    --define "debug_package %{nil}" \
+    --define "_build_id_links none"
+  local built
+  built=$(find "$top/RPMS" -name "*.rpm" -type f)
+  [[ -n $built ]] || {
+    echo "rpmbuild produced no package for $arch" >&2
+    exit 1
+  }
+  cp "$built" "$out/${bin_name}-${rpm_version}-${pkgrel}.${arch}.rpm"
+}
+
+installed_size() {
+  local dir=$1 bytes=0 f
+  while IFS= read -r -d '' f; do
+    bytes=$((bytes + $(wc -c <"$f")))
+  done < <(find "$dir" -type f -print0)
+  echo "$bytes"
+}
+
+pack_arch() {
+  local stage=$1 arch=$2
+  local meta=$work/arch-$arch
+  rm -rf "$meta"
+  mkdir -p "$meta"
+  cp -R "$stage/." "$meta/"
+  local size builddate pkgver extras=()
+  size=$(installed_size "$meta/usr")
+  builddate=$(date +%s)
+  pkgver=${arch_version}-${pkgrel}
+  {
+    echo "pkgname = $bin_name"
+    echo "pkgbase = $bin_name"
+    echo "pkgver = $pkgver"
+    echo "pkgdesc = $summary"
+    echo "url = https://github.com/theontho/agent-coord"
+    echo "builddate = $builddate"
+    echo "packager = $maintainer"
+    echo "size = $size"
+    echo "arch = $arch"
+    echo "license = MIT"
+    echo "depend = $depends"
+    if [[ $tool == pr-coordinator ]]; then
+      echo "optdepend = github-cli: GitHub CLI used by commands that talk to GitHub"
+    fi
+  } >"$meta/.PKGINFO"
+  {
+    echo "format = 2"
+    echo "pkgname = $bin_name"
+    echo "pkgbase = $bin_name"
+    echo "pkgver = $pkgver"
+    echo "pkgarch = $arch"
+    echo "packager = $maintainer"
+    echo "builddate = $builddate"
+    echo "buildtool = distro-packages"
+    echo "buildtoolver = 1"
+  } >"$meta/.BUILDINFO"
+  extras=(.PKGINFO .BUILDINFO)
+  if [[ $tool == agent-coord ]]; then
+    cp "$root/packaging/arch/agent-coord/agent-coord.install" "$meta/.INSTALL"
+    extras+=(.INSTALL)
+  fi
+  local pkg=$out/${bin_name}-${arch_version}-${pkgrel}-${arch}.pkg.tar.zst
+  (
+    cd "$meta"
+    tar --format ustar --uid 0 --gid 0 --uname root --gname root \
+      -cf - "${extras[@]}" usr
+  ) | zstd -q -o "$pkg"
+}
+
+list_payload() {
+  local pkg=$1
+  case $pkg in
+    *.deb) dpkg-deb -c "$pkg" | awk '{ print $6 }' | sed 's|^\./||' | sort ;;
+    *.rpm) rpm -qpl "$pkg" | sed 's|^/||' | sort ;;
+    *.pkg.tar.zst)
+      tar -tf "$pkg" | sed 's|^\./||' | grep -v '^\.' | grep -v '/$' | sort
+      ;;
+  esac
+}
+
+expect_common() {
+  local pkg=$1
+  local paths
+  paths=$(list_payload "$pkg")
+  local want=(
+    "usr/bin/$bin_name"
+    "usr/share/licenses/$bin_name/LICENSE"
+    "usr/share/doc/$bin_name/README.md"
+  )
+  if [[ $tool == agent-coord ]]; then
+    want+=(
+      usr/lib/systemd/user/agent-coord.service
+      usr/lib/systemd/user/agents.slice
+      usr/lib/systemd/user/leases.slice
+    )
+  fi
+  local path
+  for path in "${want[@]}"; do
+    grep -qx "$path" <<<"$paths" || {
+      echo "$pkg is missing $path" >&2
+      echo "$paths" >&2
+      exit 1
+    }
+  done
+  if [[ $pkg == *.deb ]]; then
+    grep -qx "usr/share/doc/$bin_name/copyright" <<<"$paths" || {
+      echo "$pkg is missing the copyright file" >&2
+      exit 1
+    }
+  fi
+}
+
+for goarch in amd64 arm64; do
+  case $goarch in
+    amd64) deb_arch=amd64 rpm_arch=x86_64 arch_arch=x86_64 ;;
+    arm64) deb_arch=arm64 rpm_arch=aarch64 arch_arch=aarch64 ;;
+  esac
+  echo "building $bin_name $version linux/$goarch"
+  bin=$work/$bin_name-$goarch
+  (
+    cd "$root/$builddir"
+    CGO_ENABLED=0 GOOS=linux GOARCH=$goarch \
+      go build -trimpath -buildvcs=false \
+      -ldflags "-s -w -X ${version_pkg}.buildTag=${version} -X ${version_pkg}.buildCommit=${commit}" \
+      -o "$bin" .
+  )
+  stage=$work/stage-$goarch
+  rm -rf "$stage"
+  mkdir -p "$stage"
+  stage_root "$stage" "$bin"
+  pack_deb "$stage" "$deb_arch"
+  pack_rpm "$bin" "$rpm_arch"
+  pack_arch "$stage" "$arch_arch"
+done
+
+shopt -s nullglob
+sums=$work/SHA256SUMS
+: >"$sums"
+for pkg in "$out/${bin_name}_"* "$out/${bin_name}-"*; do
+  [[ -f $pkg ]] || continue
+  expect_common "$pkg"
+  echo "$(sha256_file "$pkg")  $(basename "$pkg")" >>"$sums"
+done
+# Replace only this tool's lines if a previous run wrote other packages.
+if [[ -f $out/SHA256SUMS ]]; then
+  grep -v -e " ${bin_name}_" -e " ${bin_name}-" "$out/SHA256SUMS" >>"$sums" || true
+fi
+sort -k2 -o "$out/SHA256SUMS" "$sums"
+echo "packages in $out"
+cat "$out/SHA256SUMS"

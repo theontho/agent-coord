@@ -1,0 +1,15 @@
+Source: agent-coord
+Section: admin
+Priority: optional
+Maintainer: Mahyar (Mac) McDonald <theontho@users.noreply.github.com>
+Build-Depends: debhelper-compat (= 13), golang-go
+Rules-Requires-Root: no
+Homepage: https://github.com/theontho/agent-coord
+
+Package: agent-coord
+Architecture: any
+Depends: ${misc:Depends}, systemd
+Description: Share CPU, RAM, disk and locks between AI coding agents
+ A per-user service that shares a computer's CPU, RAM and disk between
+ agents. Installs agent-coord.service plus the agents.slice and leases.slice
+ units. Those slice files hold the RAM ceilings.

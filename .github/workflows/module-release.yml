@@ -1,11 +1,12 @@
 name: Module release
 
-# Homebrew and go install use module tags:
+# Homebrew, go install, and the Linux packages use module tags:
 #   tools/agent-coord/vX.Y.Z
 #   tools/pr-coordinator/vX.Y.Z
 # skill-dump keeps using the source-hash tags from release.yml.
-# Updating the personal tap needs a HOMEBREW_TAP_TOKEN secret that can push
-# to github.com/theontho/homebrew-tap. Without it, run scripts/brew-formula.
+# The release attaches .deb, .rpm, and Arch packages. Updating the personal
+# tap needs a HOMEBREW_TAP_TOKEN secret that can push to
+# github.com/theontho/homebrew-tap. Without it, run scripts/brew-formula.
 
 on:
   push:
@@ -61,21 +62,46 @@ jobs:
       - name: Test
         working-directory: tools/${{ steps.tool.outputs.dir }}
         run: go test -count=1 ./...
+      - name: Linux packages
+        id: packages
+        env:
+          DIR: ${{ steps.tool.outputs.dir }}
+          VERSION: ${{ steps.tool.outputs.version }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y rpm
+          out="${RUNNER_TEMP}/packages"
+          scripts/distro-packages "$DIR" "$VERSION" "$out"
+          echo "out=$out" >>"$GITHUB_OUTPUT"
       - name: GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
           FORMULA: ${{ steps.tool.outputs.formula }}
           MODULE: ${{ steps.tool.outputs.module }}
           VERSION: ${{ steps.tool.outputs.version }}
+          PACKAGES: ${{ steps.packages.outputs.out }}
         run: |
           set -euo pipefail
+          shopt -s nullglob
+          assets=("$PACKAGES"/*)
+          [[ ${#assets[@]} -gt 0 ]] || { echo "no packages to publish" >&2; exit 1; }
+          notes=$(cat <<EOF
+Homebrew: \`brew install theontho/tap/${FORMULA}\`.
+Go: \`go install ${MODULE}@${VERSION}\`.
+Linux: the attached .deb, .rpm, and Arch packages.
+skill-dump still uses the source-hash releases.
+EOF
+)
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "$GITHUB_REF_NAME is already published"
-            exit 0
+            echo "$GITHUB_REF_NAME is already published; uploading packages"
+            gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber "${assets[@]}"
+          else
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --latest=false \
+              --title "$GITHUB_REF_NAME" \
+              --notes "$notes" \
+              "${assets[@]}"
           fi
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --latest=false \
-            --title "$GITHUB_REF_NAME" \
-            --notes "Homebrew: \`brew install theontho/tap/${FORMULA}\`. Go: \`go install ${MODULE}@${VERSION}\`. skill-dump still uses the source-hash releases."
       - name: Homebrew formula
         env:
           GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}

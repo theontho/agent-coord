@@ -1,0 +1,15 @@
+Source: pr-coord
+Section: utils
+Priority: optional
+Maintainer: Mahyar (Mac) McDonald <theontho@users.noreply.github.com>
+Build-Depends: debhelper-compat (= 13), golang-go
+Rules-Requires-Root: no
+Homepage: https://github.com/theontho/agent-coord
+
+Package: pr-coord
+Architecture: any
+Depends: ${misc:Depends}, git
+Suggests: gh
+Description: Multi-host pull request landing coordinator
+ Coordinates pull request landing across machines. Commands that talk to
+ GitHub use the gh CLI.
