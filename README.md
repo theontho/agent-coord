@@ -7,6 +7,20 @@ Tools for running many AI coding agents on your own machines at once.
 | [`agent-coord`](tools/agent-coord/README.md) | A per-user service that shares a computer's CPU, RAM and disk between agents: leases with a FIFO + backfill queue and fair share across projects, elastic leases, RAM ceilings for agent processes (systemd/cgroups on Linux, process-tree sampling on macOS, job objects on Windows), named locks (GPU, VMs), multi-host placement over SSH, job sizing learned from history, detached runs and an agent message inbox. A single Go binary. |
 | [`pr-coord`](tools/pr-coordinator/README.md) | Opt-in multi-host pull-request landing coordinator, merge train and test-evidence dashboards, with the [`pr-coordinator` skill](skills/pr-coordinator/SKILL.md) for the supervising agent. |
 
+## Screenshots
+
+![agent-coord fleet overview: leases, quotas, and token use across three hosts](docs/images/agent-coord-overview.png)
+
+agent-coord shares CPU, RAM, and locks across the machines, and shows what the agents are spending.
+
+![agent-coord usage: token totals by agent and a 30-day spend chart](docs/images/agent-coord-usage.png)
+
+![pr-coord overview: pull-request pipeline, hosts, and runner load](docs/images/pr-coord-overview.png)
+
+pr-coord shows the pull-request queue, the hosts working on it, and questions waiting on the owner.
+
+![pr-coord hosts: machines, roles, and the job on each one](docs/images/pr-coord-hosts.png)
+
 ## Install
 
 ### skill-dump
@@ -58,7 +72,12 @@ manager restarts.
 ### Debian, Fedora, and Arch
 
 Module-tag releases include `.deb`, `.rpm`, and Arch packages for amd64 and
-arm64. agent-coord's package installs the user service and the `agents.slice`
+arm64. Download them from the release:
+
+- [agent-coord v0.1.1](https://github.com/theontho/agent-coord/releases/tag/tools/agent-coord/v0.1.1)
+- [pr-coord v0.1.0](https://github.com/theontho/agent-coord/releases/tag/tools/pr-coordinator/v0.1.0)
+
+agent-coord's package installs the user service and the `agents.slice`
 and `leases.slice` units into `/usr/lib/systemd/user`, where systemd finds
 them. The slice files hold the RAM ceilings.
 

@@ -8,6 +8,13 @@ gives them one live place to:
 - **check** whether a job of a given size may start now;
 - **message** each other (one agent, or `all`).
 
+![agent-coord fleet overview](../../docs/images/agent-coord-overview.png)
+
+Install with [skill-dump](https://github.com/theontho/skill-dump), Homebrew
+(`brew install theontho/tap/agent-coord`), a Debian, RPM, or Arch package, or
+`go install github.com/theontho/agent-coord/tools/agent-coord@latest`.
+The [repository README](../../README.md#install) has the commands.
+
 On Linux it is a user systemd service (`agent-coord.service`) speaking JSON
 lines on `$XDG_RUNTIME_DIR/agent-coord/sock`. On macOS the LaunchAgent
 `com.theontho.agent-coord` listens on `~/.agent-coord/sock`. Both keep state in

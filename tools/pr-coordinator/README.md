@@ -3,13 +3,16 @@
 `pr-coord` coordinates a GitHub PR backlog across machines. It is a Go program:
 `brew install theontho/tap/pr-coord`,
 `go install github.com/theontho/agent-coord/tools/pr-coordinator/cmd/pr-coord@latest`,
-or the CI-built binary from `skill-dump`. The controller runs on
+a Debian, RPM, or Arch package, or the CI-built binary from `skill-dump`.
+The [repository README](../../README.md#install) has the commands. The controller runs on
 Linux/macOS with Git and `gh`; remote features use SSH, `rt` also uses rsync,
 and resource probes and leases can use `agent-coord`. Windows can be a remote
 certification/JUnit worker and run remote implementers. Installing the command
 does not start anything. It replaced an earlier Python implementation (see this
 directory's history before the Go port); data written by that version is
 converted once with `pr-coord migrate-data` (see [Data format](#data-format)).
+
+![pr-coord overview of the pull-request queue and the hosts working on it](../../docs/images/pr-coord-overview.png)
 
 **Windows.** The `pr-coord` binary builds for Windows and its unit tests run on
 `windows-latest` in CI, including the Windows-specific code (file locks, the
