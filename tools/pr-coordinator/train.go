@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Refresh, validate and land ready PRs handed off by implementers.
 

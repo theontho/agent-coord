@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Whether the agents that remote-agent started still run, asked of the
 // launcher (tmux, or the Windows agent folders) rather than of the agents: a

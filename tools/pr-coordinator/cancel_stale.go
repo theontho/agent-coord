@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Cancel stale work when a PR's head moves: hosted pull_request runs and
 // local certification jobs.

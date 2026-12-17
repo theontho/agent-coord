@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Shared test harness. A Fixture is one isolated project: config, data
 // directory and environment under a temporary root. Run executes the CLI

@@ -9,11 +9,12 @@ Tools for running many AI coding agents on your own machines at once.
 
 ## Install
 
-These tools are installed and kept up to date by
-[skill-dump](https://github.com/theontho/skill-dump), which clones this
-repository to `~/.local/share/agent-coord`, links the commands into
-`~/.local/bin`, installs the service units and the agents' instructions
-(`tools/*/agents.md`), and reinstalls on `skill-dump update`:
+### skill-dump
+
+[skill-dump](https://github.com/theontho/skill-dump) clones this repository to
+`~/.local/share/agent-coord`, links the commands into `~/.local/bin`, installs
+the service units and the agents' instructions (`tools/*/agents.md`), and
+reinstalls on `skill-dump update`:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/theontho/skill-dump/main/install.sh | bash
@@ -25,6 +26,39 @@ CI (`.github/workflows/release.yml`) into a GitHub release tagged
 `<tool>-<source hash>` (`scripts/release-tag`); install downloads the binary for
 its platform, checks it against the release's `SHA256SUMS`, and falls back to a
 local `go build`.
+
+### Homebrew
+
+[theontho/tap](https://github.com/theontho/homebrew-tap) builds a tagged module
+version:
+
+```sh
+brew install theontho/tap/agent-coord
+brew install theontho/tap/pr-coord
+brew services start agent-coord   # optional
+```
+
+Skip `brew services` when skill-dump already runs the agent-coord service.
+Both would listen on the same socket.
+
+### Go
+
+```sh
+go install github.com/theontho/agent-coord/tools/agent-coord@latest
+go install github.com/theontho/agent-coord/tools/pr-coordinator/cmd/pr-coord@latest
+```
+
+Homebrew and `go install` install the commands. skill-dump also installs the
+service units, agent instructions and skills. A module tag looks like
+`tools/agent-coord/v0.1.0` or `tools/pr-coordinator/v0.1.0`. Pushing one runs
+`.github/workflows/module-release.yml`, which publishes a GitHub release and
+updates the tap when the `HOMEBREW_TAP_TOKEN` secret is set. Without that
+secret, update the formula from a checkout:
+
+```sh
+scripts/brew-formula agent-coord v0.1.0 --push
+scripts/brew-formula pr-coordinator v0.1.0 --push
+```
 
 ## Develop
 

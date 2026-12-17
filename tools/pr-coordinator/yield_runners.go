@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Yield hosted runners to priority (human collaborator) PRs.
 //

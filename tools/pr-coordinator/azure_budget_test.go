@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Azure budget tests from test_coordinator.py (ProjectCLI).
 

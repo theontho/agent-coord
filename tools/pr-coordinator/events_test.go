@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Events tests from test_coordinator.py (ProjectCLI) and the read group's
 // shared test helpers.

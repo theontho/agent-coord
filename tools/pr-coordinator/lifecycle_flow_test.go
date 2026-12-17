@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // test_lifecycle_flow.py
 

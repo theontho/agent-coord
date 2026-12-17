@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // The process environment of one pr-coord invocation: standard streams,
 // environment variables, external programs and the clock. main uses the real

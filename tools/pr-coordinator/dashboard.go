@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // PR-backlog coordinator dashboard: serves the coordinator's pages,
 // state.json and an answerable question queue.

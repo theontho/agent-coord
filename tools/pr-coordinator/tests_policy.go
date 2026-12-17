@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Current CI routing, with short descriptions for dashboard readers.
 

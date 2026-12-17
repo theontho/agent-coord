@@ -1,6 +1,6 @@
 //go:build integration
 
-package main
+package prcoord
 
 // Integration harness: runs the real pr-coord binary against real local Git
 // repositories. Fake programs (gh, ssh, gates) are still Go Handlers: each
@@ -103,7 +103,7 @@ func prCoordBinary(t testing.TB) string {
 			name += ".exe"
 		}
 		builtBinary = filepath.Join(builtDir, name)
-		out, err := exec.Command("go", "build", "-o", builtBinary, ".").CombinedOutput()
+		out, err := exec.Command("go", "build", "-o", builtBinary, "./cmd/pr-coord").CombinedOutput()
 		if err != nil {
 			buildErr = fmt.Errorf("go build: %v\n%s", err, out)
 		}

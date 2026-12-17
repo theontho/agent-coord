@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // The dashboard's main page: PRs, questions, agents, hosts, runners,
 // certification, events and the PR dependency graph.

@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Remote test runs (rt) and certification on configured hosts (cert,
 // cert-pr): commands on hosts over ssh, host admission and reservations,

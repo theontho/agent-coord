@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Update the coordinator dashboard state.
 //

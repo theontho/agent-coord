@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Go-only checks for the evidence helpers that replace Python built-ins:
 // the ast-based import scan, the Jobs API client and number formatting.

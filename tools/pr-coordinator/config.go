@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // The selected project: its typed configuration (internal/config) and the
 // values derived from it at startup.

@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Build the offline /tests snapshot from Actions metadata and pytest
 // reports. The bottom of the file holds helpers shared by the evidence

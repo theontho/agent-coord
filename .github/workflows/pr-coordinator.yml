@@ -118,4 +118,4 @@ jobs:
         timeout-minutes: 5
         run: go test -count=1 ./...
       - name: go build
-        run: go build -o pr-coord.exe .
+        run: go build -o pr-coord.exe ./cmd/pr-coord

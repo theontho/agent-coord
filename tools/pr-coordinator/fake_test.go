@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Test doubles for the process environment: a Runner whose programs are Go
 // functions, so unit tests run the CLI in-process without starting any

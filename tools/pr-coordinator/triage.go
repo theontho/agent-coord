@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Per-PR landing state for the open owner backlog, one JSON object per
 // line (the rows of DATA/triage.jsonl).

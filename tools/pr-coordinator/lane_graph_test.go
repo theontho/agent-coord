@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 import (
 	"encoding/json"

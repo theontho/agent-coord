@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Number formatting and statistics helpers, and URL query encoding.
 

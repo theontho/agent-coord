@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Verify and adopt a draft without bypassing the landing train.
 

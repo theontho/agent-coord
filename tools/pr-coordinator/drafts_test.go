@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Draft adoption tests (ProjectCLI in test_coordinator.py).
 

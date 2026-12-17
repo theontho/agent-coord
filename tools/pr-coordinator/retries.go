@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Persistent, per-project limit on repeating a failed action unchanged.
 // An action's key hashes the command and all its inputs; DATA/retries/KEY.json

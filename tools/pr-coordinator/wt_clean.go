@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Archive small evidence files and remove explicitly named finished
 // worktrees.

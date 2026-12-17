@@ -11,6 +11,8 @@ mkdir -p "$out"
 out=$(cd "$out" && pwd)
 # shellcheck source=/dev/null
 RELEASE_BINS=$(. "$root/tools/$tool/tool.conf" && echo "$RELEASE_BINS")
+# shellcheck source=/dev/null
+VERSION_PKG=$(. "$root/tools/$tool/tool.conf" && printf '%s\n' "${VERSION_PKG:-main}")
 for pair in $RELEASE_BINS; do
   name=${pair%%=*} pkg=${pair#*=}
   [[ $pair == *=* ]] || pkg=.
@@ -20,6 +22,6 @@ for pair in $RELEASE_BINS; do
     [[ $os != windows ]] || asset+=.exe
     echo "building $asset"
     (cd "$root/tools/$tool/$pkg" && CGO_ENABLED=0 GOOS=$os GOARCH=$arch \
-      go build -trimpath -ldflags "-s -w -X main.buildTag=$tag -X main.buildCommit=$commit" -o "$out/$asset" .)
+      go build -trimpath -ldflags "-s -w -X ${VERSION_PKG}.buildTag=$tag -X ${VERSION_PKG}.buildCommit=$commit" -o "$out/$asset" .)
   done
 done

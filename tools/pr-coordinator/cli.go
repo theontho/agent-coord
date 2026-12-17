@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Command-line parsing on the flag package: flags come first, then the
 // positional arguments (`cert-pr --head SHA 7`); "--" ends the flags.

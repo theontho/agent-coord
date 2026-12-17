@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Publish weekly system-efficiency evidence for a configured PR project.
 

@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Conflict-aware reservations for PRs that touch generated files.
 

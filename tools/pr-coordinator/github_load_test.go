@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // How the loops spend GitHub calls: batches, no calls under the state lock,
 // no silent truncation, and a pause when GitHub limits the rate.

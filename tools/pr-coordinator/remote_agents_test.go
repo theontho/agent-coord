@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Remote implementers (test_remote_agents.py): Windows command construction,
 // validation, state and stop safety, with the SSH transport replaced; POSIX

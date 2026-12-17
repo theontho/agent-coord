@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Summarize immutable run attempts and JUnit observations without inventing
 // outcomes.

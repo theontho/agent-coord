@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Project overlapping evidence onto one ordered clock per pull request.
 

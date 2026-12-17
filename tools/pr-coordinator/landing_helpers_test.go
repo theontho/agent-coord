@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Shared helpers for the landing group's tests (drafts, train, stack
 // landing): a draft fake of gh as a Go handler, a capacity gate,

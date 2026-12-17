@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Host collection tests from test_coordinator.py (ProjectCLI).
 

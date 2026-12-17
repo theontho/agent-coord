@@ -1,0 +1,90 @@
+name: Module release
+
+# Homebrew and go install use module tags:
+#   tools/agent-coord/vX.Y.Z
+#   tools/pr-coordinator/vX.Y.Z
+# skill-dump keeps using the source-hash tags from release.yml.
+# Updating the personal tap needs a HOMEBREW_TAP_TOKEN secret that can push
+# to github.com/theontho/homebrew-tap. Without it, run scripts/brew-formula.
+
+on:
+  push:
+    tags:
+      - "tools/agent-coord/v*"
+      - "tools/pr-coordinator/v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: module-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - id: tool
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          case "$tag" in
+            tools/agent-coord/v*)
+              dir=agent-coord
+              formula=agent-coord
+              module=github.com/theontho/agent-coord/tools/agent-coord
+              ;;
+            tools/pr-coordinator/v*)
+              dir=pr-coordinator
+              formula=pr-coord
+              module=github.com/theontho/agent-coord/tools/pr-coordinator/cmd/pr-coord
+              ;;
+            *)
+              echo "unsupported tag ${tag}" >&2
+              exit 1
+              ;;
+          esac
+          version="${tag##*/}"
+          {
+            echo "dir=${dir}"
+            echo "formula=${formula}"
+            echo "module=${module}"
+            echo "version=${version}"
+          } >>"$GITHUB_OUTPUT"
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: stable
+          check-latest: true
+          cache-dependency-path: tools/${{ steps.tool.outputs.dir }}/go.sum
+      - name: Test
+        working-directory: tools/${{ steps.tool.outputs.dir }}
+        run: go test -count=1 ./...
+      - name: GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORMULA: ${{ steps.tool.outputs.formula }}
+          MODULE: ${{ steps.tool.outputs.module }}
+          VERSION: ${{ steps.tool.outputs.version }}
+        run: |
+          set -euo pipefail
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "$GITHUB_REF_NAME is already published"
+            exit 0
+          fi
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --latest=false \
+            --title "$GITHUB_REF_NAME" \
+            --notes "Homebrew: \`brew install theontho/tap/${FORMULA}\`. Go: \`go install ${MODULE}@${VERSION}\`. skill-dump still uses the source-hash releases."
+      - name: Homebrew formula
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          DIR: ${{ steps.tool.outputs.dir }}
+          VERSION: ${{ steps.tool.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${GH_TOKEN}" ]]; then
+            echo "::notice::HOMEBREW_TAP_TOKEN is unset, so the tap was not updated. Run: scripts/brew-formula ${DIR} ${VERSION} --push"
+            exit 0
+          fi
+          scripts/brew-formula "$DIR" "$VERSION" --push

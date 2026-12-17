@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Fail-closed GitHub checks shared by landing and refresh operations.
 

@@ -1,7 +1,9 @@
 # PR coordinator
 
-`pr-coord` coordinates a GitHub PR backlog across machines. It is a Go program
-(`skill-dump` installs the CI-built release binary). The controller runs on
+`pr-coord` coordinates a GitHub PR backlog across machines. It is a Go program:
+`brew install theontho/tap/pr-coord`,
+`go install github.com/theontho/agent-coord/tools/pr-coordinator/cmd/pr-coord@latest`,
+or the CI-built binary from `skill-dump`. The controller runs on
 Linux/macOS with Git and `gh`; remote features use SSH, `rt` also uses rsync,
 and resource probes and leases can use `agent-coord`. Windows can be a remote
 certification/JUnit worker and run remote implementers. Installing the command
@@ -676,7 +678,7 @@ attempts changed with format 1, so each retry counter starts again once.
    watcher through their existing launcher. Let current refresh and
    certification work finish first; stop agent submissions while migrating.
 2. Before installing, run the new build from the approved dev checkout:
-   `cd tools/pr-coordinator && go run . --project PROJECT migrate --from OLD_DIR`.
+   `cd tools/pr-coordinator && go run ./cmd/pr-coord --project PROJECT migrate --from OLD_DIR`.
    It copies recognized JSON/JSONL snapshots, caches and lane/priority markers
    without overwriting existing files or importing scripts or process locks.
    The target defaults to `~/.local/state/pr-coordinator/PROJECT/`. Keep the old

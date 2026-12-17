@@ -1,6 +1,6 @@
 //go:build integration
 
-package main
+package prcoord
 
 // Certification against real Git worktrees and the real binary: worktree
 // preparation, the shared-branch rules, a remote certification through a

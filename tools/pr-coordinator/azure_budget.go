@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Advisory estimate for subscriptions with a fixed monthly Azure credit.
 

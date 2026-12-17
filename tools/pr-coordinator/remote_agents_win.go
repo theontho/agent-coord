@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Launch, list, tail and stop configured implementers on Windows hosts
 // (a "_windows.go" name would be a GOOS build constraint).

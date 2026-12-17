@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // A scanner for the imports of Python test files (the project's own
 // sources, read to map tests to the modules they import). It follows

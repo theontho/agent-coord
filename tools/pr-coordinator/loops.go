@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Foreground supervisor and collection loops; one of each per project.
 

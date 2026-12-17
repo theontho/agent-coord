@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Exact-head admission: only a head whose review settled may be enqueued.
 

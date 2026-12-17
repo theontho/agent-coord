@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Reconcile stopped certification jobs with GitHub's published status.
 

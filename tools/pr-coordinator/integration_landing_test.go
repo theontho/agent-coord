@@ -1,6 +1,6 @@
 //go:build integration
 
-package main
+package prcoord
 
 // Landing and train flows against real Git: merges of generated files,
 // conflict aborts, never pushing an enqueued head, and the finish-draft to

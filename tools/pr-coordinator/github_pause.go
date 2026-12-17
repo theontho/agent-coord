@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // The pause the loops take when GitHub limits the rate. gh does not pass on
 // Retry-After, so the pause starts at githubPauseMin and doubles while the

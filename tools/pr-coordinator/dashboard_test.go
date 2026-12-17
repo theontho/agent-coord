@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Dashboard tests: rendering, review-round events, and the HTTP handler
 // serving a populated and an empty data directory.

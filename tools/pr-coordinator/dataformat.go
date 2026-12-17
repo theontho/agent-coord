@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // The data directory's format version and the one-time migration that
 // rewrites older data files into the current format.

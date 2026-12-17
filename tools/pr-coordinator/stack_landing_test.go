@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Replay GitHub's published native stack and merge-async response examples
 // offline.

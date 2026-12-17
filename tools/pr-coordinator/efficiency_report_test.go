@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Weekly efficiency report: metric definitions, publication and the
 // GitHub window reader.

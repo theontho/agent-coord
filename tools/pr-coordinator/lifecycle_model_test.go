@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Exercise dashboard timing from representative API/coordinator records.
 

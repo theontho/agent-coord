@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Launch configured implementers: tmux on POSIX hosts, WMI-detached wrappers
 // on Windows (remote_agents_win.go).

@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // POSIX shell quoting for commands sent over SSH.
 

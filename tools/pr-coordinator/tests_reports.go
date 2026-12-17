@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Bounded, read-only collection of hosted and local pytest evidence. The
 // scanners sent to hosts are Python and PowerShell scripts; only the

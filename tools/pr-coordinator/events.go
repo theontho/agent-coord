@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Wait for a batch of main failures, queue drops, questions, or idle hosts.
 //

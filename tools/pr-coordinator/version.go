@@ -1,16 +1,19 @@
-package main
+package prcoord
 
 import (
 	"fmt"
+	"regexp"
 	"runtime/debug"
 	"strings"
 	"time"
 )
 
 // buildTag, buildCommit, buildDev, buildBranch, and buildTime may be set at
-// link time (-ldflags "-X main.buildTag=... -X main.buildCommit=...").
+// link time (-ldflags "-X github.com/theontho/agent-coord/tools/pr-coordinator.buildTag=...").
 // Release builds set buildTag to the release tag and leave buildDev empty;
 // local/dev builds either leave buildTag empty/"dev" or set buildDev=true.
+// go install of a module tag (tools/pr-coordinator/vX.Y.Z) leaves them empty
+// and stamps the version into the build info instead.
 var (
 	buildTag    string
 	buildCommit string
@@ -50,14 +53,54 @@ func readVCSBuildInfo() vcsBuildInfo {
 	return info
 }
 
+// A pseudo-version ends in yyyymmddhhmmss-commit (go.dev/ref/mod#pseudo-versions),
+// either as v0.0.0-<time>-<commit> or vX.Y.Z-0.<time>-<commit>.
+var pseudoVersion = regexp.MustCompile(`(?:^|[.-])[0-9]{14}-[0-9a-fA-F]{12}$`)
+
+// lookupModuleVersion is the version Go stamped for a module install
+// (v0.1.0, a pseudo-version, or "(devel)"). Tests replace it.
+var lookupModuleVersion = func() string {
+	bi, ok := debug.ReadBuildInfo()
+	if !ok {
+		return ""
+	}
+	return bi.Main.Version
+}
+
+// isModuleRelease reports whether v is a tagged module version such as v0.1.0
+// or v1.2.3-rc.1. Pseudo-versions and "(devel)" are not releases.
+func isModuleRelease(v string) bool {
+	if !strings.HasPrefix(v, "v") || strings.ContainsAny(v, "+/") || pseudoVersion.MatchString(v) {
+		return false
+	}
+	core, _, _ := strings.Cut(v[1:], "-")
+	parts := strings.Split(core, ".")
+	if len(parts) != 3 {
+		return false
+	}
+	for _, p := range parts {
+		if p == "" || strings.TrimLeft(p, "0123456789") != "" {
+			return false
+		}
+	}
+	return true
+}
+
 // isDevBuild reports whether this binary is a development build (not a tagged
-// CI release). Dev builds display the amber DEV bar at the top of the TUI.
+// CI release or a go install of a module release). Dev builds display the
+// amber DEV bar at the top of the TUI.
 func isDevBuild() bool {
 	if v := strings.TrimSpace(buildDev); v != "" {
 		return strings.EqualFold(v, "true") || v == "1"
 	}
 	tag := strings.TrimSpace(buildTag)
-	return tag == "" || tag == "dev" || strings.HasPrefix(tag, "dev-")
+	if tag == "dev" || strings.HasPrefix(tag, "dev-") {
+		return true
+	}
+	if tag != "" {
+		return false
+	}
+	return !isModuleRelease(lookupModuleVersion())
 }
 
 type devBuildInfo struct {
@@ -329,7 +372,11 @@ func versionString() string {
 		dirty = vcs.dirty
 	}
 	if tag == "" {
-		tag = "dev"
+		if v := lookupModuleVersion(); isModuleRelease(v) {
+			tag = v
+		} else {
+			tag = "dev"
+		}
 	}
 	if commit == "" {
 		return "pr-coord " + tag

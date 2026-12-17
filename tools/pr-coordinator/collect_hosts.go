@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Collect live work on every host (agent-coord leases; heavy processes on the
 // MacBook) into state.json.

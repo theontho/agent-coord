@@ -1,0 +1,181 @@
+#!/usr/bin/env bash
+# brew-formula TOOL VERSION [--push]
+# Write the Homebrew formula for a module tag tools/TOOL/VERSION (VERSION is
+# vX.Y.Z). --push commits and pushes it to github.com/theontho/homebrew-tap.
+set -euo pipefail
+
+usage() {
+  echo "usage: scripts/brew-formula TOOL VERSION [--push]" >&2
+  echo "  TOOL is agent-coord or pr-coordinator; VERSION is vX.Y.Z" >&2
+  exit 2
+}
+
+if [[ $# -lt 2 || $# -gt 3 ]]; then
+  usage
+fi
+tool=$1
+version=$2
+push=0
+if [[ $# -eq 3 ]]; then
+  [[ $3 == --push ]] || usage
+  push=1
+fi
+[[ $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.]+)?$ ]] || {
+  echo "version must look like v0.1.0" >&2
+  exit 2
+}
+
+case $tool in
+  agent-coord)
+    formula=agent-coord
+    class_name=AgentCoord
+    desc="Share CPU, RAM, disk and locks between AI coding agents"
+    bin_name=agent-coord
+    moddir=tools/agent-coord
+    builddir=tools/agent-coord
+    version_pkg=main
+    blurb='[agent-coord](https://github.com/theontho/agent-coord) shares CPU, RAM, disk and locks between AI coding agents.'
+    service=1
+    ;;
+  pr-coordinator)
+    formula=pr-coord
+    class_name=PrCoord
+    desc="Multi-host pull request landing coordinator"
+    bin_name=pr-coord
+    moddir=tools/pr-coordinator
+    builddir=tools/pr-coordinator/cmd/pr-coord
+    version_pkg=github.com/theontho/agent-coord/tools/pr-coordinator
+    blurb='[pr-coord](https://github.com/theontho/agent-coord/tree/main/tools/pr-coordinator) coordinates pull request landing across machines.'
+    service=0
+    ;;
+  *)
+    echo "unknown tool: $tool" >&2
+    usage
+    ;;
+esac
+
+sha256_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{ print $1 }'
+  else
+    shasum -a 256 "$1" | awk '{ print $1 }'
+  fi
+}
+
+repo=theontho/agent-coord
+tag="tools/${tool}/${version}"
+url="https://github.com/${repo}/archive/refs/tags/${tag}.tar.gz"
+work=$(mktemp -d)
+trap 'rm -rf "${work:?}"' EXIT
+archive="${work}/src.tar.gz"
+curl -fsSL --retry 2 --connect-timeout 10 --max-time 300 -o "$archive" "$url"
+sha=$(sha256_file "$archive")
+
+service_ruby=""
+if [[ $service -eq 1 ]]; then
+  service_ruby=$(cat <<'RUBY'
+
+  service do
+    run [opt_bin/"agent-coord", "serve"]
+    keep_alive true
+    process_type :interactive
+    if OS.mac?
+      log_path "#{Dir.home}/Library/Logs/agent-coord.log"
+      error_log_path "#{Dir.home}/Library/Logs/agent-coord.log"
+    end
+  end
+
+  def caveats
+    <<~EOS
+      This installs the agent-coord command. Start the per-user service with:
+        brew services start agent-coord
+      Skip that if skill-dump already runs the agent-coord service.
+    EOS
+  end
+RUBY
+)
+fi
+
+formula_path="${work}/${formula}.rb"
+cat >"$formula_path" <<RUBY
+class ${class_name} < Formula
+  desc "${desc}"
+  homepage "https://github.com/${repo}"
+  url "${url}"
+  sha256 "${sha}"
+  license "MIT"
+  head "https://github.com/${repo}.git", branch: "main"
+
+  livecheck do
+    url :stable
+    regex(%r{^tools/${tool}/v(\\d+(?:\\.\\d+)+)\$}i)
+  end
+
+  depends_on "go" => :build
+
+  deny_network_access!
+
+  def fetch
+    system "go", "mod", "download", "-C", "${moddir}"
+  end
+
+  def install
+    ldflags = if build.head?
+      "-X ${version_pkg}.buildDev=true"
+    else
+      "-X ${version_pkg}.buildTag=v#{version}"
+    end
+    cd "${builddir}" do
+      system "go", "build", *std_go_args(ldflags:)
+    end
+  end
+${service_ruby}
+  test do
+    assert_match "${bin_name} v#{version}", shell_output("#{bin}/${bin_name} version") unless build.head?
+    assert_match "${bin_name}", shell_output("#{bin}/${bin_name} version")
+  end
+end
+RUBY
+
+want='regex(%r{^tools/'"${tool}"'/v(\d+(?:\.\d+)+)$}i)'
+if ! grep -Fq "$want" "$formula_path"; then
+  echo "formula livecheck regex was escaped wrong:" >&2
+  grep -n livecheck -A3 "$formula_path" >&2 || true
+  exit 1
+fi
+ruby -c "$formula_path" >/dev/null
+
+if [[ $push -eq 0 ]]; then
+  cat "$formula_path"
+  exit 0
+fi
+
+tap="${work}/tap"
+gh repo clone theontho/homebrew-tap "$tap" -- --depth 1
+mkdir -p "${tap}/Formula"
+cp "$formula_path" "${tap}/Formula/${formula}.rb"
+readme="${tap}/README.md"
+if [[ -f $readme ]] && ! grep -q "brew install theontho/tap/${formula}" "$readme"; then
+  awk -v line="brew install theontho/tap/${formula}" '
+    $0 == "brew install theontho/tap/bedside" { print; print line; next }
+    { print }
+  ' "$readme" >"${readme}.new"
+  mv "${readme}.new" "$readme"
+fi
+if [[ -f $readme ]] && ! grep -Fq "$blurb" "$readme"; then
+  printf '\n%s\n' "$blurb" >>"$readme"
+fi
+git -C "$tap" add "Formula/${formula}.rb" README.md
+if git -C "$tap" diff --cached --quiet; then
+  echo "${formula} formula is unchanged"
+  exit 0
+fi
+name=$(git config user.name || true)
+email=$(git config user.email || true)
+if [[ -z $name || -z $email ]]; then
+  name=theontho
+  email=theontho@users.noreply.github.com
+fi
+git -C "$tap" -c "user.name=${name}" -c "user.email=${email}" commit -m "${formula} ${version}"
+git -C "$tap" -c credential.helper='!gh auth git-credential' push origin HEAD:main
+echo "pushed ${formula} ${version} to theontho/homebrew-tap"

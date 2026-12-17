@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Shared primitives: subprocesses, gh, JSON files, locks,
 // question queues and time formatting.

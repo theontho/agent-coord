@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // The train's state machine against a scripted GitHub: every way
 // trainLandOnce and trainWaitMergedOrRemoved can end.

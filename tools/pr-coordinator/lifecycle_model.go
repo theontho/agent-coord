@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Turn timing evidence into visible intervals and non-overlapping PR-hours.
 

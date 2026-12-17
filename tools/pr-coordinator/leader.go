@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // The landing lease: the commit message at refs/coord/leader/BASE in the
 // repository names the coordinator that may run with --landing for that base

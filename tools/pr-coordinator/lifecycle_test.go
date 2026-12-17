@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Lifecycle CLI tests from test_coordinator.py (ProjectCLI).
 

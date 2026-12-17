@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Track idle episodes from the host collector and dashboard work records.
 

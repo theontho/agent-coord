@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Review evidence and ready-router plans for exact-head certification.
 

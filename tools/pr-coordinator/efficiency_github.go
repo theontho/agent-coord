@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Bounded, metadata-only GitHub collection and PR efficiency calculations.
 

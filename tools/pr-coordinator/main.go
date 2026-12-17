@@ -1,5 +1,5 @@
-// Command pr-coord operates one configured pull request coordination project.
-package main
+// Package prcoord implements the pr-coord command line.
+package prcoord
 
 import (
 	"bytes"
@@ -579,7 +579,8 @@ func indentJSON(raw []byte) string {
 	return b.String()
 }
 
-func main() {
+// Main runs the pr-coord command and exits the process.
+func Main() {
 	os.Exit(run(context.Background(), os.Args[1:], os.Environ(), os.Stdin, os.Stdout, os.Stderr))
 }
 

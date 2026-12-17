@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Drop the records of finished work that nothing else removes: rows of
 // closed PRs, old logs, retry records, plans and markers, refs of closed PRs

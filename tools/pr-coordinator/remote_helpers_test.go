@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Shared helpers for the certification tests: Go fakes for gh (one draft
 // PR), ssh, agent-coord and the routed-certification hooks, and a scripted

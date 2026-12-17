@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Read local efficiency evidence without uploading session or log
 // contents. The Copilot session index is read with the sqlite3

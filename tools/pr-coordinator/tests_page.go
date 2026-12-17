@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Offline, self-contained CI inventory for the coordinator dashboard.
 

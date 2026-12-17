@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Data of the lifecycle collector: GitHub records, the API cache
 // (lifecycle-cache.json), coordinator history (lifecycle-coord-history.json)

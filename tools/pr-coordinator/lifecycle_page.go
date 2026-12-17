@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Self-contained dark dashboard extension for the lifecycle snapshot.
 

@@ -1,6 +1,6 @@
 //go:build integration && !windows
 
-package main
+package prcoord
 
 import (
 	"errors"

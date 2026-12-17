@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Read native stack membership and track exact-head asynchronous landing.
 

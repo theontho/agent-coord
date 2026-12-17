@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Failures of GitHub and of the network are not failures of the work: they
 // are retried and never counted against the retry limit.

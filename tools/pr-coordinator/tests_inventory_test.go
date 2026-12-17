@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Ports of test_tests_inventory.py (InventoryTest) and the evidence CLI
 // tests of test_coordinator.py (ProjectCLI).

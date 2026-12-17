@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Refresh the coordinator's PR lifecycle snapshot (GitHub + local evidence).
 

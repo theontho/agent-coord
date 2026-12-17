@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Compute the open-PR dependency graph for the dashboard (stored under
 // state["graph"]).

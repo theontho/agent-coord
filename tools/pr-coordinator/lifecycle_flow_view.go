@@ -1,4 +1,4 @@
-package main
+package prcoord
 
 // Markup, styles, and interaction for the lifecycle overview
 //. The served bytes must stay identical.
