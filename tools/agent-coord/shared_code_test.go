@@ -74,8 +74,22 @@ func TestCodeSharedWithPRCoordinatorIsTheSame(t *testing.T) {
 	for name, otherName := range sharedFiles {
 		a, errA := os.ReadFile(name)
 		b, errB := os.ReadFile(filepath.Join(other, otherName))
-		if errA != nil || errB != nil || !bytes.Equal(bytes.ReplaceAll(a, []byte("\r"), nil), bytes.ReplaceAll(b, []byte("\r"), nil)) {
+		if errA != nil || errB != nil || !bytes.Equal(sharedFileBody(a), sharedFileBody(b)) {
 			t.Errorf("%s differs from pr-coordinator/%s (%v, %v); change both", name, otherName, errA, errB)
 		}
 	}
+}
+
+// sharedFileBody drops CR and the package clause. pr-coord's copy lives in
+// package prcoord; agent-coord's stays package main. The rest of the file matches.
+func sharedFileBody(b []byte) []byte {
+	b = bytes.ReplaceAll(b, []byte("\r"), nil)
+	lines := bytes.Split(b, []byte("\n"))
+	for i, line := range lines {
+		if bytes.HasPrefix(line, []byte("package ")) {
+			lines[i] = []byte("package shared")
+			break
+		}
+	}
+	return bytes.Join(lines, []byte("\n"))
 }
