@@ -243,8 +243,13 @@ pack_arch() {
   local pkg=$out/${bin_name}-${arch_version}-${pkgrel}-${arch}.pkg.tar.zst
   (
     cd "$meta"
-    tar --format ustar --uid 0 --gid 0 --uname root --gname root \
-      -cf - "${extras[@]}" usr
+    if tar --version 2>/dev/null | grep -qi 'gnu tar'; then
+      tar --format ustar --owner=root:0 --group=root:0 \
+        -cf - "${extras[@]}" usr
+    else
+      tar --format ustar --uid 0 --gid 0 --uname root --gname root \
+        -cf - "${extras[@]}" usr
+    fi
   ) | zstd -q -o "$pkg"
 }
 

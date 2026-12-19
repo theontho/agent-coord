@@ -152,14 +152,9 @@ func readUsageStateNormalized(path string) (*UsageState, os.FileInfo, bool, erro
 	return st, info, normalized, nil
 }
 
-// loadUsageFile is readUsageState for a tracker that will save to path. A
-// damaged or older file is moved aside; then the state is nil and writable
-// true. writable is false when the file has to be left alone.
-func loadUsageFile(path string) (st *UsageState, info os.FileInfo, writable bool) {
-	st, info, writable, _ = loadUsageFileNormalized(path)
-	return st, info, writable
-}
-
+// loadUsageFileNormalized is readUsageStateNormalized for a tracker that will
+// save to path. A damaged or older file is moved aside; then the state is nil
+// and writable true. writable is false when the file has to be left alone.
 func loadUsageFileNormalized(path string) (st *UsageState, info os.FileInfo, writable, normalized bool) {
 	st, info, normalized, err := readUsageStateNormalized(path)
 	if err == nil {

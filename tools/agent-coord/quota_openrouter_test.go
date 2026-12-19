@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -230,6 +231,7 @@ func TestOpenRouterQuotaCredentialDiscovery(t *testing.T) {
 
 		emptyHome := t.TempDir()
 		t.Setenv("HOME", emptyHome)
+		t.Setenv("USERPROFILE", emptyHome)
 		q2 := fetchOpenRouterQuota("openrouter", nil, 1797511428)
 		if !strings.Contains(q2.Error, "not signed in to OpenRouter") {
 			t.Fatalf("expected missing credential error, got %q", q2.Error)
@@ -374,7 +376,7 @@ func TestOpenRouterQuotaKeyFile(t *testing.T) {
 		t.Fatalf("missing key_file error = %q", missing.Error)
 	}
 	cfgPath := filepath.Join(dir, "config.toml")
-	writeOpenRouterTestFile(t, cfgPath, "[quota.accounts.openrouter]\nprovider = \"openrouter\"\nkey_file = \""+keyPath+"\"\n")
+	writeOpenRouterTestFile(t, cfgPath, "[quota.accounts.openrouter]\nprovider = \"openrouter\"\nkey_file = "+strconv.Quote(keyPath)+"\n")
 	cfg := loadConfig(cfgPath)
 	if len(cfg.Errors) > 0 || cfg.Quota.Accounts["openrouter"] == nil || cfg.Quota.Accounts["openrouter"].KeyFile != keyPath {
 		t.Fatalf("key_file config not loaded: errors=%v accounts=%+v", cfg.Errors, cfg.Quota.Accounts)

@@ -4952,10 +4952,6 @@ func (m *tuiModel) visibleQuotas() []AccountQuota {
 	return m.filterQuotaAccounts(m.snap.quotas)
 }
 
-func (m *tuiModel) hiddenQuotaCount() int {
-	return len(m.snap.quotas) - len(m.visibleQuotas())
-}
-
 func (m *tuiModel) shouldRefreshQuota(now int64) bool {
 	if m.refreshingQuota {
 		return false

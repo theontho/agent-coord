@@ -12,6 +12,7 @@ import (
 func TestClaudeSubscriptionProfileMarksCanceledFree(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("HOME", dir)
+	t.Setenv("USERPROFILE", dir)
 	t.Setenv("CLAUDE_CONFIG_DIR", "")
 	t.Setenv("CLAUDE_CODE_OAUTH_TOKEN", "test-claude-token")
 	now := int64(1797511428)
