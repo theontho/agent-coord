@@ -86,13 +86,11 @@ jobs:
           shopt -s nullglob
           assets=("$PACKAGES"/*)
           [[ ${#assets[@]} -gt 0 ]] || { echo "no packages to publish" >&2; exit 1; }
-          notes=$(cat <<EOF
-Homebrew: \`brew install theontho/tap/${FORMULA}\`.
-Go: \`go install ${MODULE}@${VERSION}\`.
-Linux: the attached .deb, .rpm, and Arch packages.
-skill-dump still uses the source-hash releases.
-EOF
-)
+          notes=$(printf '%s\n' \
+            "Homebrew: \`brew install theontho/tap/${FORMULA}\`." \
+            "Go: \`go install ${MODULE}@${VERSION}\`." \
+            "Linux: the attached .deb, .rpm, and Arch packages." \
+            "skill-dump still uses the source-hash releases.")
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "$GITHUB_REF_NAME is already published; uploading packages"
             gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber "${assets[@]}"
