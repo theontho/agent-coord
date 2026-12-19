@@ -80,7 +80,7 @@ func TestTuiColdFrame0AllTabsLocalAndFleet(t *testing.T) {
 		{tab: tuiTabOverview, name: "overview"},
 		{tab: tuiTabUsage, name: "usage-agent", byIdx: 0},
 		{tab: tuiTabUsage, name: "usage-bedside", byIdx: 0, extra: func(m *tuiModel) { m.showBedside = true }},
-		{tab: tuiTabUsage, name: "usage-pr", byIdx: 5},
+		{tab: tuiTabUsage, name: "usage-pr", byIdx: tuiUsageGroupIndex("pr")},
 		{tab: tuiTabQuotas, name: "quotas"},
 		{tab: tuiTabSessions, name: "sessions"},
 		{tab: tuiTabLeases, name: "jobs"},
@@ -203,7 +203,7 @@ func TestTuiWarmRollupCacheFrame0HonestPartialStates(t *testing.T) {
 	}
 
 	// 2:Usage by PR MUST still show Loading (linked sessions not loaded by rollup!).
-	m.groupIdx = 5
+	m.groupIdx = tuiUsageGroupIndex("pr")
 	prPlain := stripANSI(m.renderFrame(150, 42, false))
 	if !strings.Contains(strings.ToLower(prPlain), "loading") {
 		t.Errorf("2:Usage by PR should show Loading when only rollup cache loaded:\n%s", prPlain)
@@ -309,7 +309,7 @@ func TestTuiErrorStatesNeverDisguisedAsEmpty(t *testing.T) {
 			},
 			{
 				tab:   tuiTabUsage,
-				byIdx: 5,
+				byIdx: tuiUsageGroupIndex("pr"),
 				want:  []string{"linked scanner failed"},
 				bad:   []string{"No PRs"},
 			},
@@ -851,7 +851,7 @@ func TestTuiCopilotReviewRegressions(t *testing.T) {
 			t.Errorf("partial fleet error with 0 sessions must show error, not empty:\n%s", sessPlain)
 		}
 		m.tab = tuiTabUsage
-		m.groupIdx = 5 // pr
+		m.groupIdx = tuiUsageGroupIndex("pr") // pr
 		prPlain := stripANSI(m.renderFrame(150, 42, false))
 		if !strings.Contains(prPlain, "ssh refused") || strings.Contains(prPlain, "No linked PRs") {
 			t.Errorf("partial fleet error with 0 PRs must show error, not empty:\n%s", prPlain)
@@ -877,7 +877,7 @@ func TestTuiCopilotReviewRegressions(t *testing.T) {
 			},
 		}
 		m.snap.usageErr = "refresh timed out after 8s"
-		m.groupIdx = 1 // model
+		m.groupIdx = tuiUsageGroupIndex("model") // model
 		if !m.recomputeUsageFromRollups(now) {
 			t.Fatal("expected recomputeUsageFromRollups to succeed")
 		}
@@ -910,7 +910,7 @@ func TestTuiCopilotReviewRegressions(t *testing.T) {
 		}
 
 		m.tab = tuiTabUsage
-		m.groupIdx = 5 // pr
+		m.groupIdx = tuiUsageGroupIndex("pr") // pr
 		prFrame := m.renderFrame(130, 24, false)
 		assertAgentCoordFrameGeometry(t, prFrame, 130, 24, "paginated-stale-pr")
 		prPlain := stripANSI(prFrame)

@@ -296,7 +296,7 @@ MESSAGES
       bedside jobs/*.jsonl (deduped by lease ID); --bedside-compare compares
       agent-coord vs bedside totals; --overlay ID queries bedside Protocol 4
       history for that job's [start, end] window.
-  agent-coord usage [--since D] [--by agent|model|repo|day|pr] [--agent KIND] [--hosts H1,H2] [--live] [--sessions [--limit N]] [--storage] [--rollup] [--bedside] [--bedside-dir DIR] [--bedside-compare] [--local] [--json]
+  agent-coord usage [--since D] [--by agent|provider|model|repo|day|pr] [--agent KIND] [--hosts H1,H2] [--live] [--sessions [--limit N]] [--storage] [--rollup] [--bedside] [--bedside-dir DIR] [--bedside-compare] [--local] [--json]
       Token usage and estimated token cost across coding agents (claude, codex, agy,
       gemini, grok, copilot, vscode-copilot, cursor, cursor-agent, pi,
       opencode, amp, hermes) parsed incrementally from their local session
@@ -305,13 +305,14 @@ MESSAGES
       log/state disk usage; --sessions and --by pr link root sessions,
       subagents, agent-coord jobs and pr-coord PRs; --bedside /
       --bedside-compare merge or compare against bedside's dataset.
-  agent-coord fleet [--hosts H1,H2,local] [--since D] [--by agent|model|repo|day] [--agent KIND] [--json]
+  agent-coord fleet [--hosts H1,H2,local] [--since D] [--by agent|provider|model|repo|day|host] [--agent KIND] [--json]
       Aggregate token usage, daily history, top repos, live sessions, and
       deduplicated quotas in parallel across this host and SSH peers.
   agent-coord quota [--provider LIST] [--account NAME] [--refresh] [--cached] [--history] [--events] [--since D] [--json]
       Remaining account quota, reset times, and provider status across agy,
-      claude, codex, grok and copilot by default (plus gemini/cursor via
-      --provider or [quota.accounts.NAME] in config.toml), cached for 5 min.
+      claude, codex, grok, copilot and opencode-go by default (plus gemini,
+      cursor and openrouter via --provider or [quota.accounts.NAME] in
+      config.toml), cached for 5 min.
       --history and --events inspect recorded quota history and detected
       chunk-back/reset/spike events (default --since 7d).
       --ingest-claude reads Claude Code statusLine JSON from stdin to record
@@ -321,7 +322,7 @@ MESSAGES
       Credits (1 AIC = $0.01), Anthropic/Claude, OpenAI/Codex, and Google
       Cloud/Gemini (plus [org.credits.NAME] grants in config.toml).
   agent-coord [tui|top] [--tab overview|usage|quotas|sessions|jobs|inbox] [--since D]
-                      [--by agent|model|repo|day|pr] [--agent KIND] [--hosts H1,H2]
+                      [--by agent|provider|model|repo|day|pr] [--agent KIND] [--hosts H1,H2]
                       [--privacy 0|1|2] [--no-mouse] [--refresh] [--interval D]
                       [--dump WxH | --dump-ansi WxH] [--keys STR] [--no-color]
       Interactive terminal UI (launched by default when run with no arguments
@@ -532,7 +533,7 @@ type Args struct {
 	BaseProjID             int
 	DryRun                 bool
 
-	UsageBy        string // usage --by agent|model|repo|day|host|pr
+	UsageBy        string // usage --by agent|provider|model|repo|day|host|pr
 	FilterAgent    string // usage --agent KIND
 	Limit          int    // usage --sessions --limit N
 	Live, Local    bool   // usage --live, --local
@@ -885,7 +886,7 @@ func optionsFor(action string) ([]option, []string) {
 	case "usage":
 		opts = append(opts,
 			ptrOpt("--since", parseDuration, func(a *Args) **float64 { return &a.Since }),
-			choiceOpt("--by", []string{"agent", "model", "repo", "day", "pr"}, func(a *Args) *string { return &a.UsageBy }),
+			choiceOpt("--by", []string{"agent", "provider", "model", "repo", "day", "pr"}, func(a *Args) *string { return &a.UsageBy }),
 			strOpt("--agent", func(a *Args) *string { return &a.FilterAgent }),
 			strOpt("--hosts", func(a *Args) *string { return &a.Hosts }),
 			valueOpt("--limit", parseIntArg, func(a *Args) *int { return &a.Limit }),
@@ -902,14 +903,14 @@ func optionsFor(action string) ([]option, []string) {
 		opts = append(opts,
 			strOpt("--hosts", func(a *Args) *string { return &a.Hosts }),
 			ptrOpt("--since", parseDuration, func(a *Args) **float64 { return &a.Since }),
-			choiceOpt("--by", []string{"agent", "model", "repo", "day", "host"}, func(a *Args) *string { return &a.UsageBy }),
+			choiceOpt("--by", []string{"agent", "provider", "model", "repo", "day", "host"}, func(a *Args) *string { return &a.UsageBy }),
 			strOpt("--agent", func(a *Args) *string { return &a.FilterAgent }),
 			flagOpt("--local", func(a *Args) *bool { return &a.Local }),
 			flagOpt("--json", func(a *Args) *bool { return &a.JSON }))
 	case "fleet-export":
 		opts = append(opts,
 			ptrOpt("--since", parseDuration, func(a *Args) **float64 { return &a.Since }),
-			choiceOpt("--by", []string{"agent", "model", "repo", "day"}, func(a *Args) *string { return &a.UsageBy }),
+			choiceOpt("--by", []string{"agent", "provider", "model", "repo", "day"}, func(a *Args) *string { return &a.UsageBy }),
 			strOpt("--agent", func(a *Args) *string { return &a.FilterAgent }),
 			flagOpt("--local", func(a *Args) *bool { return &a.Local }))
 	case "quota":
@@ -942,7 +943,7 @@ func optionsFor(action string) ([]option, []string) {
 		opts = append(opts,
 			choiceOpt("--tab", []string{"overview", "usage", "quotas", "sessions", "leases", "jobs", "inbox", "messages", "1", "2", "3", "4", "5", "6"}, func(a *Args) *string { return &a.Tab }),
 			ptrOpt("--since", parseDuration, func(a *Args) **float64 { return &a.Since }),
-			choiceOpt("--by", []string{"agent", "model", "repo", "day", "host", "pr"}, func(a *Args) *string { return &a.UsageBy }),
+			choiceOpt("--by", []string{"agent", "provider", "model", "repo", "day", "host", "pr"}, func(a *Args) *string { return &a.UsageBy }),
 			strOpt("--agent", func(a *Args) *string { return &a.FilterAgent }),
 			strOpt("--hosts", func(a *Args) *string { return &a.Hosts }),
 			strOpt("--bedside-dir", func(a *Args) *string { return &a.BedsideDir }),

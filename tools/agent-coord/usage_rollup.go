@@ -25,6 +25,7 @@ const (
 type UsageRollupRow struct {
 	Day        string  `json:"day,omitempty"`
 	Kind       string  `json:"kind"`
+	Provider   string  `json:"provider,omitempty"`
 	Model      string  `json:"model"`
 	Repo       string  `json:"repo"`
 	Input      int64   `json:"input"`
@@ -62,10 +63,11 @@ type FleetRollupCacheFile struct {
 }
 
 type usageRollupKey struct {
-	day   string
-	kind  string
-	model string
-	repo  string
+	day      string
+	kind     string
+	provider string
+	model    string
+	repo     string
 }
 
 func flattenRollupRows(acc map[usageRollupKey]*UsageRollupRow) []UsageRollupRow {
@@ -82,6 +84,9 @@ func flattenRollupRows(acc map[usageRollupKey]*UsageRollupRow) []UsageRollupRow 
 		}
 		if out[i].Kind != out[j].Kind {
 			return out[i].Kind < out[j].Kind
+		}
+		if out[i].Provider != out[j].Provider {
+			return out[i].Provider < out[j].Provider
 		}
 		if out[i].Model != out[j].Model {
 			return out[i].Model < out[j].Model
@@ -108,10 +113,11 @@ func BuildUsageRollup(buckets map[string]*UsageBucket, host string, now int64) U
 		row := m[k]
 		if row == nil {
 			row = &UsageRollupRow{
-				Day:   k.day,
-				Kind:  k.kind,
-				Model: k.model,
-				Repo:  k.repo,
+				Day:      k.day,
+				Kind:     k.kind,
+				Provider: k.provider,
+				Model:    k.model,
+				Repo:     k.repo,
 			}
 			m[k] = row
 		}
@@ -135,6 +141,7 @@ func BuildUsageRollup(buckets map[string]*UsageBucket, host string, now int64) U
 		}
 		kind := b.Kind
 		model := b.Model
+		provider := providerFor(kind, b.Provider, model)
 		repo := b.Repo
 		if model == "" {
 			model = "unknown"
@@ -147,13 +154,13 @@ func BuildUsageRollup(buckets map[string]*UsageBucket, host string, now int64) U
 		var dayStr string
 		if idx >= 0 {
 			dayStr = points[idx].Date
-			addTo(dailyAcc, usageRollupKey{day: dayStr, kind: kind, model: model, repo: repo}, b)
+			addTo(dailyAcc, usageRollupKey{day: dayStr, kind: kind, provider: provider, model: model, repo: repo}, b)
 		}
 		if b.TS+usageBucketSec > from24h {
 			if dayStr == "" {
 				dayStr = time.Unix(b.TS, 0).Local().Format("2006-01-02")
 			}
-			addTo(last24hAcc, usageRollupKey{day: dayStr, kind: kind, model: model, repo: repo}, b)
+			addTo(last24hAcc, usageRollupKey{day: dayStr, kind: kind, provider: provider, model: model, repo: repo}, b)
 		}
 	}
 
@@ -166,14 +173,35 @@ func BuildUsageRollup(buckets map[string]*UsageBucket, host string, now int64) U
 	}
 }
 
-// QueryRollup computes a UsageReport across one or more host rollups for any
-// grouping ("agent", "model", "repo", "day") and optional agentFilter.
-// For 24h windows (sinceSec == 86400), it uses the exact rolling-24h Last24h
-// slice; for multi-day windows (> 86400s), it aggregates local calendar-day
-// Daily rows covering ceil(sinceSec/86400) calendar days ending today (matching
-// BuildDailySeries/BuildProviderAnalytics). Callers needing sub-24h windows
-// (< 86400s) should query UsageTracker.Query directly.
-func QueryRollup(rollups []UsageRollup, sinceSec float64, by, agentFilter string, now int64) UsageReport {
+// rollupGroupKey maps one rollup row to its group key for a grouping.
+func rollupGroupKey(hostLabel string, row UsageRollupRow, by, todayStr string) string {
+	switch by {
+	case "model":
+		return row.Model
+	case "provider":
+		return providerGroupKey(row.Kind, row.Provider, row.Model)
+	case "repo":
+		return row.Repo
+	case "day":
+		if row.Day == "" {
+			return todayStr
+		}
+		return row.Day
+	case "host":
+		if hostLabel == "" {
+			return "local"
+		}
+		return hostLabel
+	default:
+		return row.Kind
+	}
+}
+
+// queryRollupFiltered implements QueryRollup and QueryRollupDetail with an
+// optional row filter and grouping function.
+func queryRollupFiltered(rollups []UsageRollup, sinceSec float64, by, agentFilter string, now int64,
+	include func(hostLabel string, row UsageRollupRow, today string) bool,
+	keyOf func(hostLabel string, row UsageRollupRow, today string) string) UsageReport {
 	if now <= 0 {
 		now = time.Now().Unix()
 	}
@@ -218,25 +246,10 @@ func QueryRollup(rollups []UsageRollup, sinceSec float64, by, agentFilter string
 		if filterAgent != "" && !strings.EqualFold(row.Kind, filterAgent) {
 			return
 		}
-		var key string
-		switch by {
-		case "model":
-			key = row.Model
-		case "repo":
-			key = row.Repo
-		case "day":
-			key = row.Day
-			if key == "" {
-				key = todayStr
-			}
-		case "host":
-			key = hostLabel
-			if key == "" {
-				key = "local"
-			}
-		default:
-			key = row.Kind
+		if include != nil && !include(hostLabel, row, todayStr) {
+			return
 		}
+		key := keyOf(hostLabel, row, todayStr)
 		g := groups[key]
 		if g == nil {
 			g = &acc{}
@@ -364,6 +377,34 @@ func QueryRollup(rollups []UsageRollup, sinceSec float64, by, agentFilter string
 		UnpricedModels: unpriced,
 		ScannedAt:      scannedAt,
 	}
+}
+
+// QueryRollup computes a UsageReport across one or more host rollups for any
+// grouping ("agent", "provider", "model", "repo", "day", "host") and optional
+// agentFilter. For 24h windows (sinceSec == 86400), it uses the exact
+// rolling-24h Last24h slice; for multi-day windows (> 86400s), it aggregates
+// local calendar-day Daily rows covering ceil(sinceSec/86400) calendar days
+// ending today (matching BuildDailySeries/BuildProviderAnalytics). Callers
+// needing sub-24h windows (< 86400s) should query UsageTracker.Query directly.
+func QueryRollup(rollups []UsageRollup, sinceSec float64, by, agentFilter string, now int64) UsageReport {
+	return queryRollupFiltered(rollups, sinceSec, by, agentFilter, now, nil,
+		func(host string, row UsageRollupRow, today string) string {
+			return rollupGroupKey(host, row, strings.ToLower(strings.TrimSpace(by)), today)
+		})
+}
+
+// QueryRollupDetail returns a breakdown of the selected row (by, key) along
+// another grouping detailBy, over the same window/filter as the current view.
+func QueryRollupDetail(rollups []UsageRollup, sinceSec float64, by, key, agentFilter, detailBy string, now int64) UsageReport {
+	by = strings.ToLower(strings.TrimSpace(by))
+	detailBy = strings.ToLower(strings.TrimSpace(detailBy))
+	include := func(host string, row UsageRollupRow, today string) bool {
+		return rollupGroupKey(host, row, by, today) == key
+	}
+	keyOf := func(host string, row UsageRollupRow, today string) string {
+		return rollupGroupKey(host, row, detailBy, today)
+	}
+	return queryRollupFiltered(rollups, sinceSec, detailBy, agentFilter, now, include, keyOf)
 }
 
 // BuildDailySeriesFromRollups computes a full ProviderAnalyticsSummary

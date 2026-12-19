@@ -230,26 +230,85 @@ func mergeBedsideBuckets(own map[string]*UsageBucket, ds *BedsideDataset) int {
 	if ds == nil || len(ds.Buckets) == 0 {
 		return 0
 	}
+	baseKey := func(b *UsageBucket) string {
+		return fmt.Sprintf("%d|%s|%s|%s", b.TS, b.Kind, b.Model, b.Repo)
+	}
+	ownByBase := make(map[string][]string, len(own))
+	for _, k := range sortedKeys(own) {
+		if b := own[k]; b != nil {
+			bk := baseKey(b)
+			ownByBase[bk] = append(ownByBase[bk], k)
+		}
+	}
 	merged := 0
-	for k, bb := range ds.Buckets {
-		cur := own[k]
-		if cur == nil {
+	for _, k := range sortedKeys(ds.Buckets) {
+		bb := ds.Buckets[k]
+		if bb == nil {
+			continue
+		}
+		bk := baseKey(bb)
+		ownKeys := ownByBase[bk]
+		if len(ownKeys) == 0 {
 			cp := *bb
 			if bb.Usage.Cost != nil {
 				c := *bb.Usage.Cost
 				cp.Usage.Cost = &c
 			}
 			own[k] = &cp
+			ownByBase[bk] = []string{k}
 			merged++
 			continue
 		}
-		if bb.Usage.Total() > cur.Usage.Total() {
-			cp := *bb
+		var ownSum TokenUsage
+		for _, okKey := range ownKeys {
+			if cur := own[okKey]; cur != nil {
+				ownSum.Add(cur.Usage)
+			}
+		}
+		if bb.Usage.Total() <= ownSum.Total() {
+			continue
+		}
+		if len(ownKeys) == 1 {
+			cur := own[ownKeys[0]]
+			// Historical bedside rows predate provider tracking; keep the
+			// local bucket's provider while retaining the larger bedside count.
+			us := bb.Usage
 			if bb.Usage.Cost != nil {
 				c := *bb.Usage.Cost
-				cp.Usage.Cost = &c
+				us.Cost = &c
 			}
-			own[k] = &cp
+			cur.Usage = us
+			merged++
+			continue
+		}
+		// Multiple provider buckets exist locally for this (TS, Kind, Model, Repo):
+		// add only the non-negative delta so we do not double-count.
+		delta := TokenUsage{
+			Input:      max(0, bb.Usage.Input-ownSum.Input),
+			Output:     max(0, bb.Usage.Output-ownSum.Output),
+			CacheRead:  max(0, bb.Usage.CacheRead-ownSum.CacheRead),
+			CacheWrite: max(0, bb.Usage.CacheWrite-ownSum.CacheWrite),
+			Reasoning:  max(0, bb.Usage.Reasoning-ownSum.Reasoning),
+			Turns:      max(0, bb.Usage.Turns-ownSum.Turns),
+		}
+		if bb.Usage.Cost != nil {
+			ownCost := 0.0
+			if ownSum.Cost != nil {
+				ownCost = *ownSum.Cost
+			}
+			if diff := *bb.Usage.Cost - ownCost; diff > 0 {
+				delta.Cost = optCost(diff, true)
+			}
+		}
+		if delta.Total() > 0 || (delta.Cost != nil && *delta.Cost > 0) {
+			if cur := own[k]; cur != nil {
+				cur.Usage.Add(delta)
+			} else {
+				cp := *bb
+				cp.Usage = delta
+				own[k] = &cp
+				ownByBase[bk] = append(ownByBase[bk], k)
+			}
 			merged++
 		}
 	}

@@ -178,6 +178,10 @@ func TestTuiKeyNavigationAndToggles(t *testing.T) {
 	}
 
 	req, _, _ = m.handleKey(tuiKeyEvent{kind: keyChar, ch: 'v'})
+	if !req || m.usageBy() != "provider" {
+		t.Fatalf("expected group=provider, got %q (req=%v)", m.usageBy(), req)
+	}
+	req, _, _ = m.handleKey(tuiKeyEvent{kind: keyChar, ch: 'v'})
 	if !req || m.usageBy() != "model" {
 		t.Fatalf("expected group=model, got %q (req=%v)", m.usageBy(), req)
 	}

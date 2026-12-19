@@ -636,7 +636,7 @@ func formatFleetDurationArg(sinceSec float64) string {
 
 func normalizeFleetBy(by string) string {
 	switch strings.ToLower(strings.TrimSpace(by)) {
-	case "model", "repo", "day", "host":
+	case "provider", "model", "repo", "day", "host":
 		return strings.ToLower(strings.TrimSpace(by))
 	default:
 		return "agent"
@@ -1659,12 +1659,12 @@ func cloneAccountQuota(q AccountQuota) AccountQuota {
 
 func fleetProviderOrder(provider string) int {
 	p := strings.ToLower(strings.TrimSpace(provider))
-	for i, known := range DefaultQuotaProviders {
+	for i, known := range SupportedQuotaProviders {
 		if p == known {
 			return i
 		}
 	}
-	return len(DefaultQuotaProviders)
+	return len(SupportedQuotaProviders)
 }
 
 // shortFleetHost normalizes SSH specs like "mac@lin-omarchy.taile584c3.ts.net"
@@ -1804,11 +1804,13 @@ type quotaWindowKey struct {
 }
 
 type quotaWindowFingerprint struct {
-	group     string
-	name      string
-	unlimited bool
-	windowSec int64
-	resetsAt  int64
+	group       string
+	name        string
+	unlimited   bool
+	windowSec   int64
+	resetsAt    int64
+	hasLimitUSD bool
+	limitUSD    float64
 }
 
 func effectiveQuotaWindowSec(w QuotaWindow) int64 {
@@ -1836,13 +1838,18 @@ func isLongAnchorQuotaWindow(winSec int64) bool {
 func normalizeQuotaWindowFingerprints(wins []QuotaWindow) []quotaWindowFingerprint {
 	out := make([]quotaWindowFingerprint, len(wins))
 	for i, w := range wins {
-		out[i] = quotaWindowFingerprint{
+		fp := quotaWindowFingerprint{
 			group:     strings.ToLower(strings.TrimSpace(w.Group)),
 			name:      strings.ToLower(strings.TrimSpace(w.Name)),
 			unlimited: w.Unlimited,
 			windowSec: effectiveQuotaWindowSec(w),
 			resetsAt:  w.ResetsAt,
 		}
+		if w.LimitUSD != nil && *w.LimitUSD > 0 {
+			fp.hasLimitUSD = true
+			fp.limitUSD = *w.LimitUSD
+		}
+		out[i] = fp
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].group != out[j].group {
@@ -1886,6 +1893,12 @@ func sameQuotaWindowPair(wa, wb quotaWindowFingerprint) (matchedEvidence, matche
 		return false, false, false, false
 	}
 	if wa.resetsAt == 0 && wb.resetsAt == 0 {
+		if wa.hasLimitUSD && wb.hasLimitUSD {
+			if math.Abs(wa.limitUSD-wb.limitUSD) <= 0.01 {
+				return true, false, false, true
+			}
+			return false, false, false, false
+		}
 		return false, false, false, true
 	}
 	if isShort {
@@ -2013,6 +2026,13 @@ func sameQuotaSubscription(a, b AccountQuota) bool {
 
 	if shortMismatch {
 		return longMatched > 0
+	}
+	if a.Payable != nil && a.Payable.LimitUSD != nil && *a.Payable.LimitUSD > 0 &&
+		b.Payable != nil && b.Payable.LimitUSD != nil && *b.Payable.LimitUSD > 0 {
+		if math.Abs(*a.Payable.LimitUSD-*b.Payable.LimitUSD) > 0.01 {
+			return false
+		}
+		hasEvidence = true
 	}
 	return hasEvidence
 }

@@ -61,6 +61,7 @@ func TestAuthCheckRedirectPolicy(t *testing.T) {
 			"X-Api-Key":           {"sk-ant-secret"},
 			"Chatgpt-Account-Id":  {"acct-123"},
 			"Openai-Organization": {"org-123"},
+			"X-Opencode-Org-Id":   {"org-opencode"},
 			"Accept":              {"application/json"},
 		},
 	}

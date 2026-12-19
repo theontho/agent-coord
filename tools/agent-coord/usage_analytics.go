@@ -122,6 +122,8 @@ func ProviderAgentKinds(provider string) []string {
 		return []string{"gemini"}
 	case "cursor":
 		return []string{"cursor", "cursor-agent"}
+	case "opencode-go":
+		return []string{"opencode"}
 	default:
 		return []string{p}
 	}
@@ -137,9 +139,33 @@ func matchProviderKind(normProv, kind string) bool {
 		return strings.EqualFold(kind, "copilot") || strings.EqualFold(kind, "vscode-copilot")
 	case "cursor":
 		return strings.EqualFold(kind, "cursor") || strings.EqualFold(kind, "cursor-agent")
+	case "opencode-go":
+		return strings.EqualFold(kind, "opencode")
 	default:
 		return strings.EqualFold(kind, normProv)
 	}
+}
+
+// providerUsesAgentKinds reports whether a quota provider name maps to
+// coding-agent UsageBucket kinds rather than a provider ID stored on buckets.
+func providerUsesAgentKinds(normProv string) bool {
+	if normProv == "" || normProv == "all" || normProv == "opencode-go" {
+		return true
+	}
+	return contains(AgentKinds, normProv)
+}
+
+// matchProviderBucket matches a normalized provider filter against a bucket,
+// supporting both agent-kind quota providers (e.g. copilot) and upstream
+// provider IDs recorded for multi-provider harnesses (e.g. openrouter).
+func matchProviderBucket(normProv, kind, provider, model string) bool {
+	if normProv == "" || normProv == "all" {
+		return true
+	}
+	if providerUsesAgentKinds(normProv) {
+		return matchProviderKind(normProv, kind)
+	}
+	return providerGroupKey(kind, provider, model) == normProv
 }
 
 // ---------------------------------------------------------------- daily series
@@ -1181,7 +1207,7 @@ func BuildProviderAnalytics(buckets map[string]*UsageBucket, provider string, re
 		if b.TS < minRelevant || b.TS >= maxRelevant {
 			continue
 		}
-		if !matchProviderKind(normProv, b.Kind) {
+		if !matchProviderBucket(normProv, b.Kind, b.Provider, b.Model) {
 			continue
 		}
 		dayIdx := dayIndexForTS(b.TS, bounds)
@@ -1225,6 +1251,7 @@ func BuildAllProviderAnalytics(buckets map[string]*UsageBucket, specs []Provider
 
 	var allAccs []*providerAnalyticsAcc
 	byKind := make(map[string][]*providerAnalyticsAcc, len(specs)*2)
+	byProvider := make(map[string][]*providerAnalyticsAcc, len(specs))
 	orderedKeys := make([]string, 0, len(specs))
 	accsByKey := make(map[string]*providerAnalyticsAcc, len(specs))
 
@@ -1249,13 +1276,17 @@ func BuildAllProviderAnalytics(buckets map[string]*UsageBucket, specs []Provider
 		if acc.curEnd+1 > maxRelevant {
 			maxRelevant = acc.curEnd + 1
 		}
-		kinds := ProviderAgentKinds(normProv)
-		if len(kinds) == 0 {
-			allAccs = append(allAccs, acc)
-		} else {
-			for _, k := range kinds {
-				byKind[k] = append(byKind[k], acc)
+		if providerUsesAgentKinds(normProv) {
+			kinds := ProviderAgentKinds(normProv)
+			if len(kinds) == 0 {
+				allAccs = append(allAccs, acc)
+			} else {
+				for _, k := range kinds {
+					byKind[k] = append(byKind[k], acc)
+				}
 			}
+		} else {
+			byProvider[normProv] = append(byProvider[normProv], acc)
 		}
 	}
 
@@ -1272,7 +1303,8 @@ func BuildAllProviderAnalytics(buckets map[string]*UsageBucket, specs []Provider
 				matched = byKind[lower]
 			}
 		}
-		if len(allAccs) == 0 && len(matched) == 0 {
+		provMatched := byProvider[providerGroupKey(b.Kind, b.Provider, b.Model)]
+		if len(allAccs) == 0 && len(matched) == 0 && len(provMatched) == 0 {
 			continue
 		}
 		dayIdx := dayIndexForTS(b.TS, bounds)
@@ -1287,6 +1319,9 @@ func BuildAllProviderAnalytics(buckets map[string]*UsageBucket, specs []Provider
 			acc.addBucket(b, dayIdx, tok, c, hasC)
 		}
 		for _, acc := range matched {
+			acc.addBucket(b, dayIdx, tok, c, hasC)
+		}
+		for _, acc := range provMatched {
 			acc.addBucket(b, dayIdx, tok, c, hasC)
 		}
 	}

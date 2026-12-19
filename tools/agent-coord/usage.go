@@ -24,13 +24,14 @@ import (
 )
 
 const (
-	usageStateVersion = 3
-	usageBucketSec    = 900 // 15-minute UTC buckets
-	usageRetentionDay = 365
-	usageScanInterval = 30.0 // background service scan interval (seconds)
-	usageActiveSec    = 300  // 5 min: active session
-	usageWorkingSec   = 30   // 30 s: actively writing
-	usageOpenSec      = 1800 // 30 min: open turn still counts as working
+	usageStateVersion            = 3
+	usageProviderBackfillVersion = 1
+	usageBucketSec               = 900 // 15-minute UTC buckets
+	usageRetentionDay            = 365
+	usageScanInterval            = 30.0 // background service scan interval (seconds)
+	usageActiveSec               = 300  // 5 min: active session
+	usageWorkingSec              = 30   // 30 s: actively writing
+	usageOpenSec                 = 1800 // 30 min: open turn still counts as working
 )
 
 // UsageOptions configures root paths for UsageTracker (tests inject temp dirs).
@@ -67,22 +68,24 @@ type OpenCodeState struct {
 
 // UsageBucket is one 15-minute UTC aggregate row.
 type UsageBucket struct {
-	TS    int64      `json:"ts"`
-	Kind  string     `json:"kind"`
-	Model string     `json:"model"`
-	Repo  string     `json:"repo"`
-	Usage TokenUsage `json:"usage"`
+	TS       int64      `json:"ts"`
+	Kind     string     `json:"kind"`
+	Provider string     `json:"provider,omitempty"`
+	Model    string     `json:"model"`
+	Repo     string     `json:"repo"`
+	Usage    TokenUsage `json:"usage"`
 }
 
 // UsageState is persisted to <stateDir>/usage.json.
 type UsageState struct {
-	Version  int                       `json:"version"`
-	Files    map[string]*TrackedFile   `json:"files"`
-	Seen     SeenResponses             `json:"seen"`
-	OpenCode map[string]*OpenCodeState `json:"opencode,omitempty"`
-	Buckets  map[string]*UsageBucket   `json:"buckets"`
-	Limits   map[string]*LocalLimit    `json:"limits,omitempty"`
-	Prices   string                    `json:"prices,omitempty"` // id of the table the estimates were made with
+	Version          int                       `json:"version"`
+	ProviderBackfill int                       `json:"provider_backfill,omitempty"`
+	Files            map[string]*TrackedFile   `json:"files"`
+	Seen             SeenResponses             `json:"seen"`
+	OpenCode         map[string]*OpenCodeState `json:"opencode,omitempty"`
+	Buckets          map[string]*UsageBucket   `json:"buckets"`
+	Limits           map[string]*LocalLimit    `json:"limits,omitempty"`
+	Prices           string                    `json:"prices,omitempty"` // id of the table the estimates were made with
 }
 
 // UsageRow is one grouped summary row returned by UsageTracker.Query.
@@ -341,10 +344,22 @@ func repoLabel(cwd string) string {
 }
 
 func bucketKey(ts int64, kind, model, repo string) string {
-	return strconv.FormatInt(ts, 10) + "|" + kind + "|" + model + "|" + repo
+	return bucketKeyWithProvider(ts, kind, "", model, repo)
+}
+
+func bucketKeyWithProvider(ts int64, kind, provider, model, repo string) string {
+	base := strconv.FormatInt(ts, 10) + "|" + kind + "|"
+	if provider != "" {
+		base += provider + "|"
+	}
+	return base + model + "|" + repo
 }
 
 func (u *UsageTracker) addBucketLocked(ts int64, kind, model, repo string, us TokenUsage) {
+	u.addBucketWithProviderLocked(ts, kind, "", model, repo, us)
+}
+
+func (u *UsageTracker) addBucketWithProviderLocked(ts int64, kind, provider, model, repo string, us TokenUsage) {
 	if ts <= 0 {
 		return
 	}
@@ -355,10 +370,11 @@ func (u *UsageTracker) addBucketLocked(ts int64, kind, model, repo string, us To
 	if repo == "" {
 		repo = "unknown"
 	}
-	key := bucketKey(bts, kind, model, repo)
+	provider = providerFor(kind, provider, model)
+	key := bucketKeyWithProvider(bts, kind, provider, model, repo)
 	b := u.state.Buckets[key]
 	if b == nil {
-		b = &UsageBucket{TS: bts, Kind: kind, Model: model, Repo: repo}
+		b = &UsageBucket{TS: bts, Kind: kind, Provider: provider, Model: model, Repo: repo}
 		u.state.Buckets[key] = b
 	}
 	b.Usage.Add(us)
@@ -632,10 +648,11 @@ type openCodeScanResult struct {
 	schema  *openCodeSchema
 	st      *OpenCodeState
 	buckets []struct {
-		ts    int64
-		model string
-		repo  string
-		usage TokenUsage
+		ts       int64
+		provider string
+		model    string
+		repo     string
+		usage    TokenUsage
 	}
 	updated bool
 }
@@ -683,11 +700,12 @@ func executeOpenCodeScanJob(job openCodeScanJob, cutoff int64, prices *PriceTabl
 			ts := m.CompletedMS / 1000
 			if ts >= cutoff {
 				res.buckets = append(res.buckets, struct {
-					ts    int64
-					model string
-					repo  string
-					usage TokenUsage
-				}{ts: ts, model: m.Model, repo: repoLabel(m.Cwd), usage: m.Usage})
+					ts       int64
+					provider string
+					model    string
+					repo     string
+					usage    TokenUsage
+				}{ts: ts, provider: m.Provider, model: m.Model, repo: repoLabel(m.Cwd), usage: m.Usage})
 			}
 			added++
 		}
@@ -709,6 +727,168 @@ func executeOpenCodeScanJob(job openCodeScanJob, cutoff int64, prices *PriceTabl
 	res.st = st
 	res.updated = true
 	return res
+}
+
+type backfillBaseKey struct {
+	ts    int64
+	kind  string
+	model string
+	repo  string
+}
+
+type providerBackfillData struct {
+	reparsed      map[backfillBaseKey]map[string]TokenUsage
+	piCtxProvider map[string]string
+	ocSchemas     map[string]*openCodeSchema
+}
+
+func collectProviderBackfill(
+	piTargets []discoveredLogFile,
+	ocStats []openCodeDBStat,
+	ocSchemas map[string]*openCodeSchema,
+	cutoff int64,
+	prices *PriceTable,
+) providerBackfillData {
+	data := providerBackfillData{
+		reparsed:      map[backfillBaseKey]map[string]TokenUsage{},
+		piCtxProvider: map[string]string{},
+		ocSchemas:     map[string]*openCodeSchema{},
+	}
+	add := func(ts int64, kind, provider, model, repo string, us TokenUsage) {
+		if ts <= 0 {
+			return
+		}
+		bts := ts - (ts % usageBucketSec)
+		if model == "" {
+			model = "unknown"
+		}
+		if repo == "" {
+			repo = "unknown"
+		}
+		provider = providerFor(kind, provider, model)
+		bk := backfillBaseKey{ts: bts, kind: kind, model: model, repo: repo}
+		pm := data.reparsed[bk]
+		if pm == nil {
+			pm = map[string]TokenUsage{}
+			data.reparsed[bk] = pm
+		}
+		cur := pm[provider]
+		cur.Add(us)
+		pm[provider] = cur
+	}
+
+	if len(piTargets) > 0 {
+		br := getScanBufReader()
+		var scratch []byte
+		for _, d := range piTargets {
+			task := fileScanTask{
+				kind:      d.kind,
+				path:      d.path,
+				size:      d.size,
+				mtimeNS:   d.mtimeNS,
+				mtimeUnix: d.mtimeUnix,
+			}
+			res := executeFileScanTask(task, prices, nil, br, &scratch)
+			if p := normalizeProvider(res.ctx.Provider); p != "" {
+				data.piCtxProvider[d.path] = p
+			}
+			repo := repoLabel(res.ctx.Cwd)
+			for _, ev := range res.out.Events {
+				ts := ev.TS
+				if ts == 0 {
+					ts = d.mtimeUnix
+				}
+				if ts >= cutoff {
+					add(ts, "pi", ev.Provider, ev.Model, repo, ev.Usage)
+				}
+			}
+		}
+		putScanBufReader(br)
+	}
+
+	for _, stInfo := range ocStats {
+		res := executeOpenCodeScanJob(openCodeScanJob{
+			stat:   stInfo,
+			schema: ocSchemas[stInfo.dbPath],
+		}, cutoff, prices)
+		if res.schema != nil {
+			data.ocSchemas[stInfo.dbPath] = res.schema
+		}
+		for _, b := range res.buckets {
+			add(b.ts, "opencode", b.provider, b.model, b.repo, b.usage)
+		}
+	}
+
+	return data
+}
+
+func (u *UsageTracker) applyProviderBackfillLocked(data providerBackfillData) {
+	for dbPath, schema := range data.ocSchemas {
+		if schema != nil {
+			u.schemas[dbPath] = schema
+		}
+	}
+	for path, p := range data.piCtxProvider {
+		if tf := u.state.Files[path]; tf != nil && tf.Ctx.Provider == "" && p != "" {
+			tf.Ctx.Provider = p
+		}
+	}
+	if len(data.reparsed) == 0 {
+		return
+	}
+	existingByBase := make(map[backfillBaseKey][]string, len(u.state.Buckets))
+	for _, k := range sortedKeys(u.state.Buckets) {
+		b := u.state.Buckets[k]
+		if b == nil {
+			continue
+		}
+		model := b.Model
+		if model == "" {
+			model = "unknown"
+		}
+		repo := b.Repo
+		if repo == "" {
+			repo = "unknown"
+		}
+		bk := backfillBaseKey{ts: b.TS, kind: b.Kind, model: model, repo: repo}
+		existingByBase[bk] = append(existingByBase[bk], k)
+	}
+	for bk, provMap := range data.reparsed {
+		var oldSum, newSum TokenUsage
+		for _, k := range existingByBase[bk] {
+			if b := u.state.Buckets[k]; b != nil {
+				oldSum.Add(b.Usage)
+				delete(u.state.Buckets, k)
+			}
+		}
+		for _, prov := range sortedKeys(provMap) {
+			us := provMap[prov]
+			newSum.Add(us)
+			u.addBucketWithProviderLocked(bk.ts, bk.kind, prov, bk.model, bk.repo, us)
+		}
+		if oldSum.Total() > newSum.Total() {
+			rem := TokenUsage{
+				Input:      max(0, oldSum.Input-newSum.Input),
+				Output:     max(0, oldSum.Output-newSum.Output),
+				CacheRead:  max(0, oldSum.CacheRead-newSum.CacheRead),
+				CacheWrite: max(0, oldSum.CacheWrite-newSum.CacheWrite),
+				Reasoning:  max(0, oldSum.Reasoning-newSum.Reasoning),
+				Turns:      max(0, oldSum.Turns-newSum.Turns),
+			}
+			if oldSum.Cost != nil {
+				newCost := 0.0
+				if newSum.Cost != nil {
+					newCost = *newSum.Cost
+				}
+				if diff := *oldSum.Cost - newCost; diff > 0 {
+					rem.Cost = optCost(diff, true)
+				}
+			}
+			if rem.Total() > 0 || (rem.Cost != nil && *rem.Cost > 0) {
+				u.addBucketWithProviderLocked(bk.ts, bk.kind, "", bk.model, bk.repo, rem)
+			}
+		}
+	}
 }
 
 type surfaceStage struct {
@@ -872,6 +1052,36 @@ func (u *UsageTracker) Scan(now int64) {
 	}
 	u.applyAgyMetadataLocked(agyMeta)
 
+	needProviderBackfill := false
+	markProviderBackfillDone := false
+	if u.state.ProviderBackfill < usageProviderBackfillVersion {
+		for _, b := range u.state.Buckets {
+			if b != nil && (b.Kind == "pi" || b.Kind == "opencode") && b.Provider == "" {
+				needProviderBackfill = true
+				break
+			}
+		}
+		if !needProviderBackfill {
+			for _, tf := range u.state.Files {
+				if tf != nil && tf.Kind == "pi" && tf.Offset > 0 {
+					needProviderBackfill = true
+					break
+				}
+			}
+		}
+		if !needProviderBackfill {
+			for _, st := range u.state.OpenCode {
+				if st != nil && st.CursorMS > 0 {
+					needProviderBackfill = true
+					break
+				}
+			}
+		}
+		if !needProviderBackfill {
+			markProviderBackfillDone = true
+		}
+	}
+
 	var tasks []fileScanTask
 	for _, d := range discovered {
 		switch d.kind {
@@ -980,7 +1190,7 @@ func (u *UsageTracker) Scan(now int64) {
 		if res.updated {
 			u.state.OpenCode[res.dbPath] = res.st
 			for _, b := range res.buckets {
-				u.addBucketLocked(b.ts, "opencode", b.model, b.repo, b.usage)
+				u.addBucketWithProviderLocked(b.ts, "opencode", b.provider, b.model, b.repo, b.usage)
 			}
 			u.dirty = true
 		}
@@ -1018,8 +1228,26 @@ func (u *UsageTracker) Scan(now int64) {
 	stageExtra.tracker.scanExtraAgentsLocked(cutoff)
 	swg.Wait()
 
+	var backfill providerBackfillData
+	if needProviderBackfill {
+		var piTargets []discoveredLogFile
+		u.mu.Lock()
+		for _, d := range discovered {
+			if d.kind == "pi" && (u.state.Files[d.path] != nil || d.mtimeUnix >= cutoff) {
+				piTargets = append(piTargets, d)
+			}
+		}
+		ocSchemas := make(map[string]*openCodeSchema, len(ocStats))
+		for _, stInfo := range ocStats {
+			ocSchemas[stInfo.dbPath] = u.schemas[stInfo.dbPath]
+		}
+		u.mu.Unlock()
+		backfill = collectProviderBackfill(piTargets, ocStats, ocSchemas, cutoff, prices)
+	}
+
 	// Phase 3 (brief lock): Merge surface results in deterministic order, apply
-	// agy metadata, prune expired entries, and marshal state if dirty.
+	// agy metadata, apply one-time provider backfill, prune expired entries,
+	// and marshal state if dirty.
 	var savePath string
 	var saveData []byte
 	var saveRollupPath string
@@ -1033,6 +1261,16 @@ func (u *UsageTracker) Scan(now int64) {
 	u.mergeSurfaceStageLocked(stageDesktop)
 
 	u.applyAgyMetadataLocked(agyMeta)
+	if needProviderBackfill {
+		u.applyProviderBackfillLocked(backfill)
+		u.state.ProviderBackfill = usageProviderBackfillVersion
+		u.dirty = true
+	} else if markProviderBackfillDone && u.state.ProviderBackfill < usageProviderBackfillVersion {
+		u.state.ProviderBackfill = usageProviderBackfillVersion
+		if len(u.state.Buckets) > 0 || len(u.state.Files) > 0 || len(u.state.OpenCode) > 0 {
+			u.dirty = true
+		}
+	}
 
 	u.state.Seen.Prune(now - seenRetentionSec)
 	for k, b := range u.state.Buckets {
@@ -1382,7 +1620,7 @@ func (u *UsageTracker) applyFileScanResultLocked(res fileScanResult, cutoff int6
 			ts = task.mtimeUnix
 		}
 		if ts >= cutoff {
-			u.addBucketLocked(ts, task.kind, ev.Model, repo, ev.Usage)
+			u.addBucketWithProviderLocked(ts, task.kind, ev.Provider, ev.Model, repo, ev.Usage)
 		}
 	}
 	for _, lim := range res.out.Limits {
@@ -1459,7 +1697,7 @@ func usageWindow(sinceSec float64, now int64) (from, to int64) {
 }
 
 // Query aggregates tracked 15-minute UTC buckets for the given window and
-// grouping ("agent", "model", "repo", or "day"). Windows over 24 h are whole
+// grouping ("agent", "provider", "model", "repo", or "day"). Windows over 24 h are whole
 // local days, as in QueryRollup (see usageWindowDays).
 func (u *UsageTracker) Query(sinceSec float64, by, filterAgent string, includeLive bool, now int64) UsageReport {
 	u.mu.Lock()
@@ -1496,6 +1734,8 @@ func (u *UsageTracker) Query(sinceSec float64, by, filterAgent string, includeLi
 		switch by {
 		case "model":
 			key = b.Model
+		case "provider":
+			key = providerGroupKey(b.Kind, b.Provider, b.Model)
 		case "repo":
 			key = b.Repo
 		case "day":
@@ -1654,7 +1894,7 @@ func cmdUsage(a *Args) error {
 			return fail("agent-coord usage: --sessions is not supported with --hosts")
 		}
 		if a.UsageBy == "pr" {
-			return fail("agent-coord usage: --by pr is not supported with --hosts (use agent, model, repo, or day)")
+			return fail("agent-coord usage: --by pr is not supported with --hosts (use agent, provider, model, repo, or day)")
 		}
 		if a.Storage {
 			return fail("agent-coord usage: --storage is not supported with --hosts")

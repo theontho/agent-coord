@@ -56,7 +56,7 @@ var tuiWindows = []struct {
 	{"365d", 365 * 86400},
 }
 
-var tuiUsageGroups = []string{"agent", "model", "repo", "day", "host", "pr"}
+var tuiUsageGroups = []string{"agent", "provider", "model", "repo", "day", "host", "pr"}
 
 func tuiUsageGroupIndex(name string) int {
 	for i, g := range tuiUsageGroups {
@@ -273,6 +273,7 @@ type tuiModel struct {
 	hostFilter              string
 	drillFromHost           bool
 	showBedside             bool
+	showHiddenQuotas        bool
 	chartByCost             bool
 	fleetEnabled            bool
 	hostsSpec               string
@@ -390,6 +391,7 @@ type tuiModel struct {
 	devBar                  string
 	devBarLoc               *time.Location
 	privacy                 int
+	quotaFilter             QuotaConfig
 	mouseEnabled            bool
 	layout                  tuiLayout
 	quit                    bool
@@ -1444,6 +1446,9 @@ func newTuiModel(a *Args, cfg *ElasticConfig) *tuiModel {
 		jobsDir:              filepath.Join(filepath.Dir(StateFile), "jobs"),
 		senderAgent:          a.Agent,
 	}
+	if cfg != nil {
+		m.quotaFilter = cfg.Quota
+	}
 	m.fleetCache.EnableRollupDiskCache("")
 	if a.Since != nil {
 		m.winIdx = nearestTuiWindow(*a.Since)
@@ -1937,6 +1942,21 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 			m.switchTab(tuiTabLeases)
 		case '6':
 			m.switchTab(tuiTabInbox)
+		case 'H':
+			if m.tab == tuiTabQuotas {
+				m.showHiddenQuotas = !m.showHiddenQuotas
+				m.detailOpen[tuiTabQuotas] = false
+				m.cursor[tuiTabQuotas] = 0
+				m.scroll[tuiTabQuotas] = 0
+				m.viewScroll[tuiTabQuotas] = 0
+				m.resetQuotaHistScrub()
+				m.invalidateViewportBounds()
+				if m.showHiddenQuotas {
+					m.notice = "showing hidden quota accounts"
+				} else {
+					m.notice = "hidden quota accounts hidden"
+				}
+			}
 		case 'h':
 			m.switchTab((m.tab + tuiTabCount - 1) % tuiTabCount)
 		case 'l':
@@ -2131,7 +2151,7 @@ func (m *tuiModel) activateSelected() (requery bool, refresh bool, forceQuota bo
 			idx := min(m.cursor[tuiTabUsage], len(m.snap.usage.Rows)-1)
 			agent := m.snap.usage.Rows[idx].Key
 			m.setFilterAgent(agent)
-			m.groupIdx = 1 // model
+			m.groupIdx = tuiUsageGroupIndex("model")
 			m.drillFromAgent = true
 			m.detailOpen[tuiTabUsage] = false
 			m.cursor[tuiTabUsage] = 0
@@ -2547,7 +2567,7 @@ func (m *tuiModel) rowCount(tab tuiTab) int {
 		}
 		return len(m.snap.linked.Sessions)
 	case tuiTabQuotas:
-		return tuiCountQuotaRows(m.snap.quotas) + tuiCountOrgCreditRows(m.snap.orgCredits)
+		return tuiCountQuotaRows(m.visibleQuotas()) + tuiCountOrgCreditRows(m.snap.orgCredits)
 	case tuiTabLeases:
 		leases := m.activeLeases()
 		waiting := m.activeQueue()
@@ -4486,7 +4506,7 @@ func (m *tuiModel) renderFooter(width int, pal tuiPalette) string {
 		case tuiTabSessions:
 			keys = "↵:deep-dive i:drawer j/k a w" + fShort + pShort + " ? q"
 		case tuiTabQuotas:
-			keys = "↵:info R:live" + fShort + pShort + " r ? q"
+			keys = "↵:info R:live H:hid" + fShort + pShort + " r ? q"
 		case tuiTabLeases:
 			keys = "↵:graphs i:info j/k w" + fShort + pShort + " ? q"
 		case tuiTabInbox:
@@ -4507,7 +4527,11 @@ func (m *tuiModel) renderFooter(width int, pal tuiPalette) string {
 		case tuiTabSessions:
 			keys = "Enter:deep-dive  i:drawer  j/k select  a agent  w:" + m.sinceLabel() + fleetHint + privHint + "  r refresh  ? help  q quit"
 		case tuiTabQuotas:
-			keys = "Enter:details  R:live-refresh" + fleetHint + privHint + "  r:reload  j/k select  ? help  q quit"
+			hiddenHint := "H:hidden"
+			if m.showHiddenQuotas {
+				hiddenHint = "H:all"
+			}
+			keys = "Enter:details  R:live-refresh  " + hiddenHint + fleetHint + privHint + "  r:reload  j/k select  ? help  q quit"
 		case tuiTabLeases:
 			keys = "Enter:job-graphs  i:info  j/k select  w:" + m.sinceLabel() + fleetHint + privHint + "  r:refresh  1-6 views  ? help  q quit"
 		case tuiTabInbox:
@@ -4585,7 +4609,7 @@ func (m *tuiModel) renderHelpBlocks(width, height int, pal tuiPalette) []tuiVBlo
 		rightEntries := [][2]string{
 			{"Enter / Spc", "Sessions: deep-dive · Jobs: graphs · Inbox: msg"},
 			{"", "Session View: Enter subagent card / job graphs"},
-			{"i", "Toggle inline details (Usage/Quotas/Jobs/Inbox)"},
+			{"i / H", "Toggle inline details / Quotas hidden accounts"},
 			{"m / u", "Inbox: compose/reply message · toggle unread"},
 			{"Esc", "Close composer / view / drawer / back out"},
 			{"w / v / a", "Window (24h..365d) / group / agent or inbox filter"},
@@ -4915,6 +4939,21 @@ func (m *tuiModel) quotaAgeSec() int64 {
 func (m *tuiModel) quotaIsStale() bool {
 	age := m.quotaAgeSec()
 	return age > DefaultQuotaCacheTTL
+}
+
+func (m *tuiModel) filterQuotaAccounts(accounts []AccountQuota) []AccountQuota {
+	if m.showHiddenQuotas {
+		return accounts
+	}
+	return m.quotaFilter.Filter(accounts)
+}
+
+func (m *tuiModel) visibleQuotas() []AccountQuota {
+	return m.filterQuotaAccounts(m.snap.quotas)
+}
+
+func (m *tuiModel) hiddenQuotaCount() int {
+	return len(m.snap.quotas) - len(m.visibleQuotas())
 }
 
 func (m *tuiModel) shouldRefreshQuota(now int64) bool {
@@ -5498,7 +5537,7 @@ func (m *tuiModel) buildHostSummaryLines(innerW int, pal tuiPalette) []string {
 
 func (m *tuiModel) buildStaleQuotaSummary() string {
 	var parts []string
-	for _, q := range m.snap.quotas {
+	for _, q := range m.visibleQuotas() {
 		label := q.Provider
 		if label == "" {
 			label = q.Name
@@ -5530,7 +5569,11 @@ func (m *tuiModel) buildStaleQuotaSummary() string {
 }
 
 func (m *tuiModel) buildCompactQuotaLines(innerW, maxRows int, pal tuiPalette) []string {
-	if len(m.snap.quotas) == 0 {
+	quotas := m.visibleQuotas()
+	if len(quotas) == 0 && len(m.snap.quotas) > 0 {
+		return []string{" " + pal.dim + fmt.Sprintf("%d quota accounts hidden (H to show)", len(m.snap.quotas)) + pal.reset}
+	}
+	if len(quotas) == 0 {
 		if m.quotasIsLoading() {
 			if m.fleetEnabled && !m.snap.loadedFleet {
 				return []string{" " + pal.yellow + "Loading fleet quotas..." + pal.reset}
@@ -5587,7 +5630,7 @@ func (m *tuiModel) buildCompactQuotaLines(innerW, maxRows int, pal tuiPalette) [
 	// Budget the stale cache banner separately from maxRows so the 5th provider
 	// (e.g. copilot) is never silently evicted when cache is stale (P1-4).
 	provShown := 0
-	for _, q := range m.snap.quotas {
+	for _, q := range quotas {
 		if provShown >= maxRows {
 			break
 		}
@@ -5677,19 +5720,24 @@ func (m *tuiModel) buildCompactQuotaLines(innerW, maxRows int, pal tuiPalette) [
 					reset = " " + pal.dim + resetText + pal.reset
 				}
 				winBudget := max(10, innerW-nameW-barW-len(resetText)-12)
+				winText := truncateRunes(best.Name, winBudget)
+				if best.RemainingUSD != nil {
+					usd := fmt.Sprintf(" $%.2f", *best.RemainingUSD)
+					winText = truncateRunes(best.Name, max(4, winBudget-len(usd))) + usd
+				}
 				if stale {
 					rows = append(rows, fmt.Sprintf(" %s%-*s %s %s%5.1f%% %s%s",
 						pal.dim, nameW, truncateRunes(label, nameW), meter, pal.dim,
-						best.Remaining, truncateRunes(best.Name, winBudget)+pal.reset, reset))
+						best.Remaining, winText+pal.reset, reset))
 				} else {
 					rows = append(rows, fmt.Sprintf(" %-*s %s %5.1f%% %s%s",
 						nameW, truncateRunes(label, nameW), meter,
-						best.Remaining, pal.dim+truncateRunes(best.Name, winBudget)+pal.reset, reset))
+						best.Remaining, pal.dim+winText+pal.reset, reset))
 				}
 			}
 		}
 	}
-	if hidden := len(m.snap.quotas) - provShown; hidden > 0 {
+	if hidden := len(quotas) - provShown; hidden > 0 {
 		if compact {
 			rows = append(rows, fmt.Sprintf(" %s+%d more (3:Qu)%s", pal.dim, hidden, pal.reset))
 		} else {
@@ -5991,6 +6039,123 @@ func (m *tuiModel) ensureTrendChartCache() *tuiDailyTrendCache {
 }
 
 // ---------------------------------------------------------------- Usage tab
+
+type tuiUsageDetailSection struct {
+	Title string
+	By    string
+}
+
+func tuiUsageDetailSections(by string) []tuiUsageDetailSection {
+	switch by {
+	case "provider":
+		return []tuiUsageDetailSection{{"By harness", "agent"}, {"By model", "model"}, {"By repo", "repo"}}
+	case "agent":
+		return []tuiUsageDetailSection{{"By provider", "provider"}, {"By model", "model"}, {"By repo", "repo"}}
+	case "model":
+		return []tuiUsageDetailSection{{"By provider", "provider"}, {"By harness", "agent"}, {"By repo", "repo"}}
+	case "repo":
+		return []tuiUsageDetailSection{{"By provider", "provider"}, {"By harness", "agent"}, {"By model", "model"}}
+	case "day":
+		return []tuiUsageDetailSection{{"By provider", "provider"}, {"By harness", "agent"}, {"By model", "model"}}
+	case "host":
+		return []tuiUsageDetailSection{{"By provider", "provider"}, {"By harness", "agent"}, {"By model", "model"}}
+	default:
+		return nil
+	}
+}
+
+func (m *tuiModel) usageDetailRollups() []UsageRollup {
+	if m.localRollup == nil && len(m.peerRollups) == 0 {
+		return nil
+	}
+	rollups := RollupListForHosts(m.localRollup, m.peerRollups, m.fleetPeers, m.fleetEnabled)
+	if m.fleetEnabled && strings.TrimSpace(m.hostFilter) != "" {
+		var filtered []UsageRollup
+		for _, r := range rollups {
+			if fleetHostsMatch(r.Host, m.hostFilter) {
+				filtered = append(filtered, r)
+			}
+		}
+		rollups = filtered
+	}
+	return rollups
+}
+
+// usageDetailBreakdownLines explains the selected Usage row by showing how it
+// splits across the other grouping dimensions (e.g. selecting a provider shows
+// which harnesses and models contributed, and vice versa).
+func (m *tuiModel) usageDetailBreakdownLines(by, key string, width int, compact, medium bool, pal tuiPalette) []string {
+	if m.privacy > 0 || key == "" {
+		return nil
+	}
+	sections := tuiUsageDetailSections(by)
+	if len(sections) == 0 {
+		return nil
+	}
+	if compact && len(sections) > 1 {
+		sections = sections[:1]
+	} else if medium && len(sections) > 2 {
+		sections = sections[:2]
+	}
+	rollups := m.usageDetailRollups()
+	if len(rollups) == 0 {
+		return nil
+	}
+	now := m.snap.now
+	if now <= 0 {
+		now = time.Now().Unix()
+	}
+	maxRows := 4
+	keyW := 22
+	if medium {
+		maxRows = 3
+		keyW = 16
+	}
+	if compact {
+		maxRows = 2
+		keyW = 12
+	}
+	var lines []string
+	for _, sec := range sections {
+		rep := QueryRollupDetail(rollups, m.sinceSecs(), by, key, m.filterAgent(), sec.By, now)
+		if len(rep.Rows) == 0 {
+			continue
+		}
+		total := rep.Totals.Total
+		if total <= 0 {
+			total = 1
+		}
+		lines = append(lines, fmt.Sprintf(" %s%s%s %s(%d)%s", pal.bold, sec.Title, pal.reset, pal.dim, len(rep.Rows), pal.reset))
+		limit := min(maxRows, len(rep.Rows))
+		for i := 0; i < limit; i++ {
+			row := rep.Rows[i]
+			share := 100 * float64(row.Total) / float64(total)
+			label := row.Key
+			if label == "" {
+				label = "unknown"
+			}
+			if compact {
+				lines = append(lines, fmt.Sprintf("  %s%-*s%s %8s %5.1f%%",
+					pal.cyan, keyW, truncateRunes(label, keyW), pal.reset, humanTokens(row.Total), share))
+				continue
+			}
+			if medium {
+				lines = append(lines, fmt.Sprintf("  %s%-*s%s %8s %5.1f%% %9s %6d turns",
+					pal.cyan, keyW, truncateRunes(label, keyW), pal.reset,
+					humanTokens(row.Total), share, humanCost(row.Cost, row.Unpriced), row.Turns))
+				continue
+			}
+			bar := tuiMeter(share/100, 8, pal, false)
+			lines = append(lines, fmt.Sprintf("  %s%-*s%s %8s %5.1f%% %s %9s %6d turns",
+				pal.cyan, keyW, truncateRunes(label, keyW), pal.reset,
+				humanTokens(row.Total), share, bar, humanCost(row.Cost, row.Unpriced), row.Turns))
+		}
+	}
+	if len(lines) > 0 {
+		lines = append([]string{""}, lines...)
+	}
+	return lines
+}
 
 func (m *tuiModel) renderUsageBlocks(width, height int, pal tuiPalette) []tuiVBlock {
 	boxInner := width - 2
@@ -6568,6 +6733,7 @@ func (m *tuiModel) renderUsageBlocks(width, height int, pal tuiPalette) []tuiVBl
 		if r.Unpriced {
 			rawLines = append(rawLines, " "+pal.yellow+"Unpriced model: add rates in ~/.config/agent-coord/prices.toml"+pal.reset)
 		}
+		rawLines = append(rawLines, m.usageDetailBreakdownLines(by, r.Key, width, compact, medium, pal)...)
 		dLines := m.wrapDetailLines(rawLines, boxInner, " ")
 		blocks = append(blocks, tuiVBlock{
 			kind:  "detail",
@@ -7226,6 +7392,20 @@ func (m *tuiModel) selectedQuotaHistoryTarget(quotas []AccountQuota) (tuiQuotaHi
 	return tuiQuotaHistTarget{}, false
 }
 
+func quotaUSDText(w QuotaWindow) string {
+	if w.RemainingUSD == nil {
+		return ""
+	}
+	return fmt.Sprintf("$%.2f", *w.RemainingUSD)
+}
+
+func quotaUSDColumn(w QuotaWindow, width int, show bool) string {
+	if !show {
+		return ""
+	}
+	return fmt.Sprintf(" %-*s", width, quotaUSDText(w))
+}
+
 func (m *tuiModel) renderQuotasBlocks(width, height int, pal tuiPalette, origQuotas []AccountQuota, redactor *tuiPrivacyRedactor) []tuiVBlock {
 	boxInner := width - 2
 	innerW := width - 4
@@ -7238,7 +7418,9 @@ func (m *tuiModel) renderQuotasBlocks(width, height int, pal tuiPalette, origQuo
 		winLbl string
 	}
 	var flat []qRow
-	for _, q := range m.snap.quotas {
+	showUSD := false
+	visibleQuotas := m.visibleQuotas()
+	for _, q := range visibleQuotas {
 		if len(q.Windows) == 0 {
 			flat = append(flat, qRow{acct: q})
 			continue
@@ -7247,6 +7429,9 @@ func (m *tuiModel) renderQuotasBlocks(width, height int, pal tuiPalette, origQuo
 			winName := w.Name
 			if w.Group != "" {
 				winName = w.Group + "/" + w.Name
+			}
+			if w.RemainingUSD != nil {
+				showUSD = true
 			}
 			flat = append(flat, qRow{acct: q, win: w, hasWin: true, winLbl: winName})
 		}
@@ -7292,6 +7477,8 @@ func (m *tuiModel) renderQuotasBlocks(width, height int, pal tuiPalette, origQuo
 			}
 		} else if quotaErr != "" {
 			body = append(body, tuiWrapLine(" "+pal.red+"Error: "+quotaErr+pal.reset, boxInner, " ")...)
+		} else if len(m.snap.quotas) > 0 {
+			body = append(body, " "+pal.dim+fmt.Sprintf("%d quota accounts hidden (press H to show).", len(m.snap.quotas))+pal.reset)
 		} else {
 			body = append(body, " "+pal.dim+"No quota data cached yet. Press R to probe live accounts."+pal.reset)
 		}
@@ -7499,11 +7686,18 @@ func (m *tuiModel) renderQuotasBlocks(width, height int, pal tuiPalette, origQuo
 			}
 			paceW := 0
 			resetW := 12
+			usdW := 0
+			if showUSD {
+				usdW = 9
+			}
 			if showPace {
 				paceW = 22
 				resetW = 10
 			}
 			fixed := 1 + provW + 1 + acctW + 1 + planW + 1 + 1 + 7 + 2 + resetW + 1 + srcW
+			if showUSD {
+				fixed += usdW + 1
+			}
 			if m.fleetEnabled {
 				fixed += hostW + 1
 			}
@@ -7521,17 +7715,21 @@ func (m *tuiModel) renderQuotasBlocks(width, height int, pal tuiPalette, origQuo
 			if m.fleetEnabled {
 				hostHdr = fmt.Sprintf("%-*s ", hostW, "HOST")
 			}
+			usdHdr := ""
+			if showUSD {
+				usdHdr = fmt.Sprintf(" %-*s", usdW, "LEFT")
+			}
 			if showPace {
 				if spare := avail - winW - barW; spare > 0 {
 					paceW = min(30, paceW+spare)
 				}
-				body = append(body, fmt.Sprintf(" %s%s%-*s %-*s %-*s %-*s %-*s %7s  %-*s %-*s %s%s",
+				body = append(body, fmt.Sprintf(" %s%s%-*s %-*s %-*s %-*s %-*s %7s%s  %-*s %-*s %s%s",
 					pal.bold, hostHdr, provW, "PROVIDER", acctW, "ACCOUNT", planW, "PLAN", winW, "WINDOW",
-					barW, "REMAINING", "PCT", resetW, "RESETS", paceW, "PACE", "SOURCE", pal.reset))
+					barW, "REMAINING", "PCT", usdHdr, resetW, "RESETS", paceW, "PACE", "SOURCE", pal.reset))
 			} else {
-				body = append(body, fmt.Sprintf(" %s%s%-*s %-*s %-*s %-*s %-*s %7s  %-*s %s%s",
+				body = append(body, fmt.Sprintf(" %s%s%-*s %-*s %-*s %-*s %-*s %7s%s  %-*s %s%s",
 					pal.bold, hostHdr, provW, "PROVIDER", acctW, "ACCOUNT", planW, "PLAN", winW, "WINDOW",
-					barW, "REMAINING", "PCT", resetW, "RESETS", "SOURCE", pal.reset))
+					barW, "REMAINING", "PCT", usdHdr, resetW, "RESETS", "SOURCE", pal.reset))
 			}
 			for i := start; i < end; i++ {
 				r := flat[i]
@@ -7543,6 +7741,14 @@ func (m *tuiModel) renderQuotasBlocks(width, height int, pal tuiPalette, origQuo
 				if m.fleetEnabled {
 					hLbl := quotaHostLabel(r.acct, defHost)
 					hostCol = fmt.Sprintf("%s%-*s%s ", pal.cyan, hostW, truncateRunes(hLbl, hostW), pal.reset)
+				}
+				usdCol := ""
+				if showUSD {
+					if r.hasWin {
+						usdCol = quotaUSDColumn(r.win, usdW, true)
+					} else {
+						usdCol = fmt.Sprintf(" %-*s", usdW, "")
+					}
 				}
 				var line string
 				if !r.hasWin {
@@ -7576,22 +7782,22 @@ func (m *tuiModel) renderQuotasBlocks(width, height int, pal tuiPalette, origQuo
 						if stale {
 							bar = tuiStaleMeter(1.0, barW, pal)
 						}
-						line = fmt.Sprintf(" %s%-*s %-*s %-*s %-*s %s %7s  %-*s %s %s",
+						line = fmt.Sprintf(" %s%-*s %-*s %-*s %-*s %s %7s%s  %-*s %s %s",
 							hostCol,
 							provW, truncateRunes(r.acct.Provider, provW), acctW, truncateRunes(acctName, acctW),
 							planW, truncateRunes(plan, planW), winW, truncateRunes(r.winLbl, winW),
-							bar, "unlim",
+							bar, "unlim", usdCol,
 							resetW, tuiCountdown(r.win.ResetsAt, m.snap.now), paceCol, pal.dim+srcLbl+pal.reset)
 					} else {
 						meter := tuiMeter(r.win.Remaining/100.0, barW, pal, true)
 						if stale {
 							meter = tuiStaleMeter(r.win.Remaining/100.0, barW, pal)
 						}
-						line = fmt.Sprintf(" %s%-*s %-*s %-*s %-*s %s %6.1f%%  %-*s %s %s",
+						line = fmt.Sprintf(" %s%-*s %-*s %-*s %-*s %s %6.1f%%%s  %-*s %s %s",
 							hostCol,
 							provW, truncateRunes(r.acct.Provider, provW), acctW, truncateRunes(acctName, acctW),
 							planW, truncateRunes(plan, planW), winW, truncateRunes(r.winLbl, winW),
-							meter, r.win.Remaining,
+							meter, r.win.Remaining, usdCol,
 							resetW, tuiCountdown(r.win.ResetsAt, m.snap.now), paceCol, pal.dim+srcLbl+pal.reset)
 					}
 				} else if r.win.Unlimited {
@@ -7599,22 +7805,22 @@ func (m *tuiModel) renderQuotasBlocks(width, height int, pal tuiPalette, origQuo
 					if stale {
 						bar = tuiStaleMeter(1.0, barW, pal)
 					}
-					line = fmt.Sprintf(" %s%-*s %-*s %-*s %-*s %s %7s  %-*s %s",
+					line = fmt.Sprintf(" %s%-*s %-*s %-*s %-*s %s %7s%s  %-*s %s",
 						hostCol,
 						provW, truncateRunes(r.acct.Provider, provW), acctW, truncateRunes(acctName, acctW),
 						planW, truncateRunes(plan, planW), winW, truncateRunes(r.winLbl, winW),
-						bar, "unlim",
+						bar, "unlim", usdCol,
 						resetW, tuiCountdown(r.win.ResetsAt, m.snap.now), pal.dim+srcLbl+pal.reset)
 				} else {
 					meter := tuiMeter(r.win.Remaining/100.0, barW, pal, true)
 					if stale {
 						meter = tuiStaleMeter(r.win.Remaining/100.0, barW, pal)
 					}
-					line = fmt.Sprintf(" %s%-*s %-*s %-*s %-*s %s %6.1f%%  %-*s %s",
+					line = fmt.Sprintf(" %s%-*s %-*s %-*s %-*s %s %6.1f%%%s  %-*s %s",
 						hostCol,
 						provW, truncateRunes(r.acct.Provider, provW), acctW, truncateRunes(acctName, acctW),
 						planW, truncateRunes(plan, planW), winW, truncateRunes(r.winLbl, winW),
-						meter, r.win.Remaining,
+						meter, r.win.Remaining, usdCol,
 						resetW, tuiCountdown(r.win.ResetsAt, m.snap.now), pal.dim+srcLbl+pal.reset)
 				}
 				if stale {
@@ -7662,6 +7868,9 @@ func (m *tuiModel) renderQuotasBlocks(width, height int, pal tuiPalette, origQuo
 				dLines = append(dLines, " "+r.winLbl)
 				resetStr := tuiCountdown(r.win.ResetsAt, m.snap.now)
 				dLines = append(dLines, fmt.Sprintf(" Rem:%.1f%% Used:%.1f%% (%s)", r.win.Remaining, r.win.Used, resetStr))
+				if r.win.Detail != "" {
+					dLines = append(dLines, " "+r.win.Detail)
+				}
 				if r.win.PaceText != "" && r.win.PaceText != "unlimited" {
 					dLines = append(dLines, " Pace: "+r.win.PaceText)
 				}
@@ -7708,6 +7917,9 @@ func (m *tuiModel) renderQuotasBlocks(width, height int, pal tuiPalette, origQuo
 				}
 				dLines = append(dLines, fmt.Sprintf(" %sWindow:%s %s  Used: %.1f%%  Rem: %.1f%%  Elapsed: %.0f%%  Resets: %s",
 					pal.bold, pal.reset, r.winLbl, r.win.Used, r.win.Remaining, r.win.ElapsedPct, resetStr))
+				if r.win.Detail != "" {
+					dLines = append(dLines, " "+r.win.Detail)
+				}
 				if r.win.PaceText != "" {
 					res := FormatReserveSummary(r.win, m.snap.now)
 					if res != "" && res != r.win.PaceText {
@@ -7807,9 +8019,9 @@ func (m *tuiModel) renderQuotasBlocks(width, height int, pal tuiPalette, origQuo
 		var chartPrefixW, chartPlotW, chartTopOff, chartBotOff int
 		chartTopOff, chartBotOff = -1, -1
 		if r.hasWin {
-			rawQuotas := origQuotas
-			if len(rawQuotas) == 0 {
-				rawQuotas = m.snap.quotas
+			rawQuotas := m.filterQuotaAccounts(origQuotas)
+			if len(origQuotas) == 0 {
+				rawQuotas = m.visibleQuotas()
 			}
 			target, hasTarget := m.selectedQuotaHistoryTarget(rawQuotas)
 			if hasTarget {
@@ -9507,7 +9719,7 @@ func cmdTUI(a *Args) error {
 			return
 		}
 		m.quotaHistNeedsFetch = false
-		target, ok := m.selectedQuotaHistoryTarget(m.snap.quotas)
+		target, ok := m.selectedQuotaHistoryTarget(m.visibleQuotas())
 		if !ok {
 			return
 		}

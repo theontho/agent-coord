@@ -1,10 +1,16 @@
 package main
 
 import (
+	"context"
 	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"regexp"
+	"runtime"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 )
@@ -24,30 +30,131 @@ var (
 )
 
 type vcsBuildInfo struct {
+	branch string
 	commit string
 	dirty  bool
 	when   string
 }
 
-func readVCSBuildInfo() vcsBuildInfo {
-	var info vcsBuildInfo
-	bi, ok := debug.ReadBuildInfo()
-	if !ok {
-		return info
+var (
+	vcsBuildOnce       sync.Once
+	vcsBuildCached     vcsBuildInfo
+	lookupVCSBuildInfo = func() vcsBuildInfo {
+		vcsBuildOnce.Do(func() {
+			vcsBuildCached = readVCSBuildInfoUncached()
+		})
+		return vcsBuildCached
 	}
-	for _, s := range bi.Settings {
-		switch s.Key {
-		case "vcs.revision":
-			if len(s.Value) > 12 {
-				info.commit = s.Value[:12]
-			} else {
-				info.commit = s.Value
+	lookupSourceGitInfo = defaultLookupSourceGitInfo
+	lookupExeModTime    = defaultLookupExeModTime
+)
+
+func defaultLookupExeModTime() string {
+	exe, err := os.Executable()
+	if err != nil || exe == "" {
+		return ""
+	}
+	fi, err := os.Stat(exe)
+	if err != nil {
+		return ""
+	}
+	return fi.ModTime().UTC().Format(time.RFC3339)
+}
+
+func defaultLookupSourceGitInfo(expectedRev string) (branch, commit string, dirty bool, ok bool) {
+	_, file, _, callerOK := runtime.Caller(0)
+	if !callerOK || !filepath.IsAbs(file) {
+		return "", "", false, false
+	}
+	if info, err := os.Stat(file); err != nil || info.IsDir() {
+		return "", "", false, false
+	}
+	dir := filepath.Dir(file)
+	runGit := func(args ...string) (string, bool) {
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
+		out, err := cmd.Output()
+		if err != nil {
+			return "", false
+		}
+		return strings.TrimSpace(string(out)), true
+	}
+	if expectedRev != "" {
+		head, headOK := runGit("rev-parse", "HEAD")
+		if !headOK || !strings.HasPrefix(strings.ToLower(head), strings.ToLower(expectedRev)) {
+			return "", "", false, false
+		}
+		if b, bOK := runGit("rev-parse", "--abbrev-ref", "HEAD"); bOK && b != "" && b != "HEAD" {
+			branch = b
+		}
+		return branch, "", false, branch != ""
+	}
+	sha, shaOK := runGit("rev-parse", "--short=12", "HEAD")
+	if !shaOK || sha == "" {
+		return "", "", false, false
+	}
+	commit = sha
+	if b, bOK := runGit("rev-parse", "--abbrev-ref", "HEAD"); bOK && b != "" && b != "HEAD" {
+		branch = b
+	}
+	if st, stOK := runGit("status", "--porcelain", "--untracked-files=no"); stOK && st != "" {
+		dirty = true
+	}
+	return branch, commit, dirty, true
+}
+
+func readVCSBuildInfoUncached() vcsBuildInfo {
+	var info vcsBuildInfo
+	if bi, ok := debug.ReadBuildInfo(); ok {
+		for _, s := range bi.Settings {
+			switch s.Key {
+			case "vcs.revision":
+				if len(s.Value) > 12 {
+					info.commit = s.Value[:12]
+				} else {
+					info.commit = s.Value
+				}
+			case "vcs.modified":
+				info.dirty = s.Value == "true"
+			case "vcs.time":
+				if ts, err := time.Parse(time.RFC3339Nano, s.Value); err == nil {
+					info.when = ts.UTC().Format(time.RFC3339)
+				}
 			}
-		case "vcs.modified":
-			info.dirty = s.Value == "true"
-		case "vcs.time":
-			if ts, err := time.Parse(time.RFC3339Nano, s.Value); err == nil {
-				info.when = ts.UTC().Format(time.RFC3339)
+		}
+		if info.commit == "" || info.when == "" {
+			if c, w, ok := parsePseudoVersionInfo(bi.Main.Version); ok {
+				if info.commit == "" {
+					info.commit = c
+				}
+				if info.when == "" {
+					info.when = w
+				}
+			}
+		}
+	}
+	if branch, commit, dirty, ok := lookupSourceGitInfo(info.commit); ok {
+		if info.branch == "" && branch != "" {
+			info.branch = branch
+		}
+		if info.commit == "" && commit != "" {
+			info.commit = commit
+			info.dirty = dirty
+		}
+	}
+	return info
+}
+
+func readVCSBuildInfo() vcsBuildInfo {
+	info := lookupVCSBuildInfo()
+	if info.commit == "" || info.when == "" {
+		if c, w, ok := parsePseudoVersionInfo(lookupModuleVersion()); ok {
+			if info.commit == "" {
+				info.commit = c
+			}
+			if info.when == "" {
+				info.when = w
 			}
 		}
 	}
@@ -56,7 +163,19 @@ func readVCSBuildInfo() vcsBuildInfo {
 
 // A pseudo-version ends in yyyymmddhhmmss-commit (go.dev/ref/mod#pseudo-versions),
 // either as v0.0.0-<time>-<commit> or vX.Y.Z-0.<time>-<commit>.
-var pseudoVersion = regexp.MustCompile(`(?:^|[.-])[0-9]{14}-[0-9a-fA-F]{12}$`)
+var pseudoVersion = regexp.MustCompile(`(?:^|[.-])([0-9]{14})-([0-9a-fA-F]{12})$`)
+
+func parsePseudoVersionInfo(v string) (commit, when string, ok bool) {
+	m := pseudoVersion.FindStringSubmatch(strings.TrimSpace(v))
+	if len(m) != 3 {
+		return "", "", false
+	}
+	ts, err := time.Parse("20060102150405", m[1])
+	if err != nil {
+		return "", "", false
+	}
+	return strings.ToLower(m[2]), ts.UTC().Format(time.RFC3339), true
+}
 
 // lookupModuleVersion is the version Go stamped for a module install
 // (v0.1.0, a pseudo-version, or "(devel)"). Tests replace it.
@@ -178,6 +297,9 @@ func currentDevBuildInfo() (devBuildInfo, bool) {
 	}
 	vcs := readVCSBuildInfo()
 	branch := strings.TrimSpace(buildBranch)
+	if branch == "" {
+		branch = strings.TrimSpace(vcs.branch)
+	}
 	commit := strings.TrimSpace(buildCommit)
 	dirty := false
 	if commit == "" {
@@ -192,7 +314,12 @@ func currentDevBuildInfo() (devBuildInfo, bool) {
 	}
 	when := strings.TrimSpace(buildTime)
 	if when == "" {
-		when = vcs.when
+		if dirty || vcs.when == "" {
+			when = strings.TrimSpace(lookupExeModTime())
+		}
+		if when == "" {
+			when = vcs.when
+		}
 	}
 	info := devBuildInfo{
 		branch:  branch,

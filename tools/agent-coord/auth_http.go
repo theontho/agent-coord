@@ -27,6 +27,7 @@ var sensitiveAuthHeaders = []string{
 	"X-Api-Key",
 	"Chatgpt-Account-Id",
 	"Openai-Organization",
+	"X-Opencode-Org-Id",
 }
 
 // authHTTPClient is the shared hardened HTTP client for authenticated API calls

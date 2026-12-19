@@ -11,6 +11,10 @@ package main
 //              "agent-coord quota --ingest-claude" statusLine snapshots or
 //              GET https://api.anthropic.com/api/oauth/usage when a local OAuth
 //              token is present ($CLAUDE_CODE_OAUTH_TOKEN or .credentials.json)
+//   - opencode-go: OpenCode's Go usage API using an API key or local OAuth
+//              credential (see quota_opencode_go.go)
+//   - openrouter: OpenRouter's key/credits APIs using a local API key
+//              (see quota_openrouter.go)
 //
 // Results are cached in <stateDir>/quota-cache.json (default TTL 5 min) so
 // status and frequent checks stay instant and respect provider rate limits.
@@ -41,26 +45,31 @@ const (
 )
 
 // DefaultQuotaProviders are probed when no custom [quota.accounts.*] are set.
-var DefaultQuotaProviders = []string{"agy", "claude", "codex", "grok", "copilot"}
+var DefaultQuotaProviders = []string{"agy", "claude", "codex", "grok", "copilot", "opencode-go"}
 
 // SupportedQuotaProviders are all providers accepted by [quota.accounts.*]
 // config validation and explicit --provider filters (including optional probes
 // kept out of DefaultQuotaProviders).
-var SupportedQuotaProviders = []string{"agy", "claude", "codex", "grok", "copilot", "gemini", "cursor"}
+var SupportedQuotaProviders = []string{"agy", "claude", "codex", "grok", "copilot", "gemini", "cursor", "opencode-go", "openrouter"}
 
 // QuotaConfig holds [quota] and [quota.accounts.NAME] settings from config.toml.
 type QuotaConfig struct {
-	CacheTTL float64                        // seconds; 0 -> DefaultQuotaCacheTTL
-	Accounts map[string]*QuotaAccountConfig // name -> account definition
+	CacheTTL        float64                        // seconds; 0 -> DefaultQuotaCacheTTL
+	Accounts        map[string]*QuotaAccountConfig // name -> account definition
+	HideFree        bool                           // hide free-tier accounts from quota views
+	HideCanceled    bool                           // hide accounts whose subscription is canceled
+	HideUnavailable bool                           // hide unavailable/errored accounts from quota views
+	HideProviders   []string                       // provider or account names to hide from quota views
 }
 
 // QuotaAccountConfig defines one account to track under [quota.accounts.NAME].
 type QuotaAccountConfig struct {
-	Provider  string // agy, claude, codex, grok, copilot, gemini, cursor
-	ConfigDir string // optional CLAUDE_CONFIG_DIR
+	Provider  string // agy, claude, codex, grok, copilot, gemini, cursor, opencode-go, openrouter
+	ConfigDir string // optional CLAUDE_CONFIG_DIR / Gemini home / Cursor home / OpenCode data dir
 	CodexHome string // optional CODEX_HOME
 	GrokHome  string // optional GROK_HOME
 	GHHost    string // optional GitHub hostname for gh api
+	KeyFile   string // optional credential file (OpenRouter API key)
 }
 
 // QuotaPayable summarizes pay-as-you-go, overage, or reserve credit capacity
@@ -89,21 +98,24 @@ type QuotaBreakdown struct {
 
 // QuotaWindow is one rate-limit or credit window for an account.
 type QuotaWindow struct {
-	Name           string  `json:"name"`
-	Group          string  `json:"group,omitempty"`
-	Remaining      float64 `json:"remaining_percent"`
-	Used           float64 `json:"used_percent"`
-	Unlimited      bool    `json:"unlimited,omitempty"`
-	WindowSec      int64   `json:"window_sec,omitempty"`
-	ResetsAt       int64   `json:"resets_at,omitempty"`
-	ResetText      string  `json:"reset_text,omitempty"`
-	ElapsedPct     float64 `json:"elapsed_percent,omitempty"`
-	PaceRatio      float64 `json:"pace_ratio,omitempty"`
-	RunwaySec      int64   `json:"runway_sec,omitempty"`
-	ProjectedSpare float64 `json:"projected_spare_percent,omitempty"`
-	PaceText       string  `json:"pace_text,omitempty"`
-	Models         string  `json:"models,omitempty"`
-	Detail         string  `json:"detail,omitempty"`
+	Name           string   `json:"name"`
+	Group          string   `json:"group,omitempty"`
+	Remaining      float64  `json:"remaining_percent"`
+	Used           float64  `json:"used_percent"`
+	RemainingUSD   *float64 `json:"remaining_usd,omitempty"`
+	LimitUSD       *float64 `json:"limit_usd,omitempty"`
+	UsedUSD        *float64 `json:"used_usd,omitempty"`
+	Unlimited      bool     `json:"unlimited,omitempty"`
+	WindowSec      int64    `json:"window_sec,omitempty"`
+	ResetsAt       int64    `json:"resets_at,omitempty"`
+	ResetText      string   `json:"reset_text,omitempty"`
+	ElapsedPct     float64  `json:"elapsed_percent,omitempty"`
+	PaceRatio      float64  `json:"pace_ratio,omitempty"`
+	RunwaySec      int64    `json:"runway_sec,omitempty"`
+	ProjectedSpare float64  `json:"projected_spare_percent,omitempty"`
+	PaceText       string   `json:"pace_text,omitempty"`
+	Models         string   `json:"models,omitempty"`
+	Detail         string   `json:"detail,omitempty"`
 }
 
 // QuotaResetCredits summarizes unused usage-limit reset coupons ("Reset for
@@ -117,20 +129,21 @@ type QuotaResetCredits struct {
 
 // AccountQuota is the current quota snapshot for one provider account.
 type AccountQuota struct {
-	Name         string             `json:"name"`
-	Provider     string             `json:"provider"`
-	Account      string             `json:"account,omitempty"`
-	Plan         string             `json:"plan,omitempty"`
-	Host         string             `json:"host,omitempty"`
-	Status       string             `json:"status"` // ok, low, critical, unlimited, info, unavailable
-	Source       string             `json:"source"` // live, local-log, statusline, oauth-api, cached
-	FetchedAt    int64              `json:"fetched_at"`
-	Windows      []QuotaWindow      `json:"windows,omitempty"`
-	Payable      *QuotaPayable      `json:"payable,omitempty"`
-	ResetCredits *QuotaResetCredits `json:"reset_credits,omitempty"`
-	Breakdown    []QuotaBreakdown   `json:"breakdown,omitempty"`
-	Note         string             `json:"note,omitempty"`
-	Error        string             `json:"error,omitempty"`
+	Name               string             `json:"name"`
+	Provider           string             `json:"provider"`
+	Account            string             `json:"account,omitempty"`
+	Plan               string             `json:"plan,omitempty"`
+	SubscriptionStatus string             `json:"subscription_status,omitempty"` // active, canceled, free, ...
+	Host               string             `json:"host,omitempty"`
+	Status             string             `json:"status"` // ok, low, critical, unlimited, info, unavailable
+	Source             string             `json:"source"` // live, local-log, statusline, oauth-api, cached
+	FetchedAt          int64              `json:"fetched_at"`
+	Windows            []QuotaWindow      `json:"windows,omitempty"`
+	Payable            *QuotaPayable      `json:"payable,omitempty"`
+	ResetCredits       *QuotaResetCredits `json:"reset_credits,omitempty"`
+	Breakdown          []QuotaBreakdown   `json:"breakdown,omitempty"`
+	Note               string             `json:"note,omitempty"`
+	Error              string             `json:"error,omitempty"`
 }
 
 // QuotaCache is persisted at <stateDir>/quota-cache.json.
@@ -143,6 +156,68 @@ type QuotaReport struct {
 	FetchedAt      int64                     `json:"fetched_at"`
 	Accounts       []AccountQuota            `json:"accounts"`
 	ProviderStatus map[string]ProviderStatus `json:"provider_status,omitempty"`
+}
+
+// IsCanceled reports whether the account's subscription is canceled or
+// expired (and so is no longer an active paid plan).
+func (q AccountQuota) IsCanceled() bool {
+	status := strings.ToLower(strings.TrimSpace(q.SubscriptionStatus))
+	if status == "" {
+		return false
+	}
+	for _, marker := range []string{"cancel", "expired", "past_due", "unpaid", "inactive", "deactivated"} {
+		if strings.Contains(status, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsFree reports whether the account is on a free tier.
+func (q AccountQuota) IsFree() bool {
+	if strings.EqualFold(strings.TrimSpace(q.SubscriptionStatus), "free") {
+		return true
+	}
+	plan := strings.ToLower(strings.TrimSpace(q.Plan))
+	return plan == "free" || strings.HasPrefix(plan, "free ") || strings.HasPrefix(plan, "free(") || strings.HasPrefix(plan, "free-")
+}
+
+// IsUnavailable reports whether the account has no usable quota snapshot.
+func (q AccountQuota) IsUnavailable() bool {
+	return q.Status == "unavailable" || (q.Error != "" && len(q.Windows) == 0)
+}
+
+func (c QuotaConfig) hidesQuota(q AccountQuota) bool {
+	for _, hidden := range c.HideProviders {
+		name := strings.TrimSpace(hidden)
+		if name != "" && (strings.EqualFold(name, q.Provider) || strings.EqualFold(name, q.Name)) {
+			return true
+		}
+	}
+	if c.HideFree && q.IsFree() {
+		return true
+	}
+	if c.HideCanceled && q.IsCanceled() {
+		return true
+	}
+	if c.HideUnavailable && q.IsUnavailable() {
+		return true
+	}
+	return false
+}
+
+// Filter hides accounts matching the configured quota visibility rules.
+func (c QuotaConfig) Filter(accounts []AccountQuota) []AccountQuota {
+	if !c.HideFree && !c.HideCanceled && !c.HideUnavailable && len(c.HideProviders) == 0 {
+		return accounts
+	}
+	out := make([]AccountQuota, 0, len(accounts))
+	for _, q := range accounts {
+		if !c.hidesQuota(q) {
+			out = append(out, q)
+		}
+	}
+	return out
 }
 
 func quotaCmdErrDetail(err error) string {
@@ -173,11 +248,13 @@ var (
 		out, err := cmd.Output()
 		return string(out), err
 	}
-	quotaCodexRPC                = fetchCodexRateLimitsRPC
-	quotaCodexOAuthAPI           = fetchCodexOAuthUsage
-	quotaClaudeAPI               = fetchClaudeOAuthUsage
-	quotaCachePath               = func() string { return filepath.Join(filepath.Dir(StateFile), "quota-cache.json") }
-	quotaStdin         io.Reader = os.Stdin
+	quotaCodexRPC                        = fetchCodexRateLimitsRPC
+	quotaCodexOAuthAPI                   = fetchCodexOAuthUsage
+	quotaClaudeAPI                       = fetchClaudeOAuthUsage
+	quotaClaudeProfileAPI                = fetchClaudeOAuthProfile
+	claudeOAuthProfileEndpoint           = "https://api.anthropic.com/api/oauth/profile"
+	quotaCachePath                       = func() string { return filepath.Join(filepath.Dir(StateFile), "quota-cache.json") }
+	quotaStdin                 io.Reader = os.Stdin
 )
 
 // ---------------------------------------------------------------- config loading
@@ -198,6 +275,37 @@ func loadQuotaConfig(config *ElasticConfig, path string, raw any) {
 				continue
 			}
 			qc.CacheTTL = v
+		case "hide_free":
+			b, ok := table[key].(bool)
+			if !ok {
+				config.Errors = append(config.Errors, fmt.Sprintf("%s: quota.hide_free must be true or false; ignored", path))
+				continue
+			}
+			qc.HideFree = b
+		case "hide_canceled", "hide_cancelled":
+			b, ok := table[key].(bool)
+			if !ok {
+				config.Errors = append(config.Errors, fmt.Sprintf("%s: quota.%s must be true or false; ignored", path, key))
+				continue
+			}
+			qc.HideCanceled = b
+		case "hide_unavailable":
+			b, ok := table[key].(bool)
+			if !ok {
+				config.Errors = append(config.Errors, fmt.Sprintf("%s: quota.hide_unavailable must be true or false; ignored", path))
+				continue
+			}
+			qc.HideUnavailable = b
+		case "hide_providers":
+			list, ok := stringList(table[key])
+			if !ok {
+				config.Errors = append(config.Errors, fmt.Sprintf("%s: quota.hide_providers must be a list of provider or account names; ignored", path))
+				continue
+			}
+			for i := range list {
+				list[i] = strings.TrimSpace(list[i])
+			}
+			qc.HideProviders = list
 		case "accounts":
 			accts, ok := table[key].(map[string]any)
 			if !ok {
@@ -228,6 +336,8 @@ func loadQuotaConfig(config *ElasticConfig, path string, raw any) {
 						acc.GrokHome = expandUser(strings.TrimSpace(sv))
 					case "gh_host":
 						acc.GHHost = strings.TrimSpace(sv)
+					case "key_file":
+						acc.KeyFile = expandUser(strings.TrimSpace(sv))
 					default:
 						config.Errors = append(config.Errors, fmt.Sprintf("%s: unknown setting quota.accounts.%s.%s", path, name, ak))
 					}
@@ -1625,6 +1735,90 @@ func parseClaudeOAuthExtras(raw []byte, q *AccountQuota) {
 	}
 }
 
+func fetchClaudeOAuthProfile(token string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), quotaProbeTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, claudeOAuthProfileEndpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("anthropic-beta", "oauth-2025-04-20")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "claude-code/2.1.0")
+	resp, err := authHTTPClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	return body, nil
+}
+
+// applyClaudeSubscriptionProfile reads the OAuth profile's live subscription
+// state. Claude Code's local auth status caches the old plan after a
+// cancellation/free downgrade, so the profile is authoritative. It returns
+// inactive=true when the account has no active paid subscription (canceled or
+// free tier), and the caller should not show stale paid windows.
+func applyClaudeSubscriptionProfile(raw []byte, q *AccountQuota) (ok, inactive bool) {
+	var doc struct {
+		Account struct {
+			HasClaudeMax bool `json:"has_claude_max"`
+			HasClaudePro bool `json:"has_claude_pro"`
+		} `json:"account"`
+		Organization struct {
+			OrganizationType   string `json:"organization_type"`
+			SubscriptionStatus string `json:"subscription_status"`
+			RateLimitTier      string `json:"rate_limit_tier"`
+			PlanDisplayName    string `json:"plan_display_name"`
+		} `json:"organization"`
+	}
+	if json.Unmarshal(raw, &doc) != nil {
+		return false, false
+	}
+	status := strings.ToLower(strings.TrimSpace(doc.Organization.SubscriptionStatus))
+	orgType := strings.ToLower(strings.TrimSpace(doc.Organization.OrganizationType))
+	hasPaid := doc.Account.HasClaudeMax || doc.Account.HasClaudePro
+	canceled := status == "canceled" || status == "cancelled" || strings.Contains(status, "cancel")
+	freeTier := orgType == "claude_free" || strings.Contains(orgType, "free") || status == "free"
+	if status == "" && freeTier {
+		status = "free"
+	}
+	if status != "" {
+		q.SubscriptionStatus = status
+	} else if orgType != "" {
+		q.SubscriptionStatus = orgType
+	}
+	if freeTier || (canceled && !hasPaid) {
+		q.Plan = "free"
+		if canceled {
+			q.SubscriptionStatus = "canceled"
+			q.Note = "Claude subscription canceled; account is on the free tier"
+		} else {
+			if q.SubscriptionStatus == "" {
+				q.SubscriptionStatus = "free"
+			}
+			if q.Note == "" {
+				q.Note = "Claude free tier"
+			}
+		}
+		return true, true
+	}
+	if canceled {
+		q.Note = "Claude subscription canceled"
+	}
+	if q.Plan == "" {
+		q.Plan = firstNonEmpty(firstNonEmpty(doc.Organization.PlanDisplayName, doc.Organization.RateLimitTier), orgType)
+	}
+	return true, false
+}
+
 func fetchClaudeQuota(name string, cfg *QuotaAccountConfig, now int64) AccountQuota {
 	q := AccountQuota{Name: name, Provider: "claude", Source: "live", FetchedAt: now}
 	claudeDir := ""
@@ -1656,6 +1850,38 @@ func fetchClaudeQuota(name string, cfg *QuotaAccountConfig, now int64) AccountQu
 		q.Error = fmt.Sprintf("claude auth status failed: %v", err)
 	}
 
+	tok := claudeOAuthToken(claudeDir)
+	if tok != "" {
+		if profRaw, profErr := quotaClaudeProfileAPI(tok); profErr == nil {
+			if ok, inactive := applyClaudeSubscriptionProfile(profRaw, &q); ok && inactive {
+				// A canceled/free account must not show the stale cached plan
+				// (max_20x) or a noisy usage-endpoint 429 error.
+				q.Error = ""
+				q.Windows = nil
+				q.Payable = nil
+				q.ResetCredits = nil
+				if q.Plan == "" {
+					q.Plan = "free"
+				}
+				classifyQuota(&q)
+				return q
+			}
+		} else if strings.Contains(profErr.Error(), "HTTP 401") || strings.Contains(profErr.Error(), "HTTP 403") {
+			// The cached claude auth status can still claim loggedIn/max after
+			// the OAuth grant expired or was revoked. Do not keep presenting
+			// that stale paid plan as active.
+			q.Error = ""
+			q.Plan = ""
+			q.SubscriptionStatus = "expired"
+			q.Windows = nil
+			q.Payable = nil
+			q.ResetCredits = nil
+			q.Note = "Claude login expired or was rejected (" + profErr.Error() + "); run claude auth login"
+			classifyQuota(&q)
+			return q
+		}
+	}
+
 	// 1. Check statusLine-ingested snapshot (zero API calls, never rate-limited).
 	if data, err := os.ReadFile(claudeStatusLinePath(name)); err == nil {
 		var snap struct {
@@ -1673,7 +1899,7 @@ func fetchClaudeQuota(name string, cfg *QuotaAccountConfig, now int64) AccountQu
 	}
 
 	// 2. If a local OAuth token is present (env or .credentials.json), fetch live usage.
-	if tok := claudeOAuthToken(claudeDir); tok != "" {
+	if tok != "" {
 		if body, apiErr := quotaClaudeAPI(tok); apiErr == nil {
 			if wins := parseClaudeUsageWindows(body); len(wins) > 0 {
 				q.Windows = wins
@@ -1909,6 +2135,20 @@ func localQuotaIdentity(tgt quotaTarget, prev *AccountQuota, localLimits map[str
 			override = tgt.cfg.ConfigDir
 		}
 		account = readGeminiActiveAccount(geminiDirWithOverride(homeDir(), override))
+	case "opencode-go":
+		dataDir := openCodeGoDataDir(tgt.cfg)
+		for _, integration := range []string{"opencode-go", "opencode"} {
+			if cred, ok := readOpenCodeGoAuthFileCredential(dataDir, integration); ok {
+				account = cred.Account
+				break
+			}
+		}
+	case "openrouter":
+		if prev != nil && !isPeerBorrowedQuota(*prev) && strings.TrimSpace(prev.Account) != "" {
+			account = strings.TrimSpace(prev.Account)
+		} else if creds, err := discoverOpenRouterCredentials(tgt.cfg); err == nil && len(creds) > 0 {
+			account = openRouterAccountIdentity("", creds[0].Token)
+		}
 	}
 	if prev != nil && !isPeerBorrowedQuota(*prev) {
 		if account == "" {
@@ -2146,6 +2386,10 @@ func collectQuotas(cfg *ElasticConfig, providerFilter string, refresh, cachedOnl
 				q = fetchGeminiQuota(tgt.name, tgt.cfg, now)
 			case "cursor":
 				q = fetchCursorQuota(tgt.name, tgt.cfg, now)
+			case "opencode-go":
+				q = fetchOpenCodeGoQuota(tgt.name, tgt.cfg, now)
+			case "openrouter":
+				q = fetchOpenRouterQuota(tgt.name, tgt.cfg, now)
 			default:
 				q = AccountQuota{Name: tgt.name, Provider: tgt.provider, Status: "unavailable", Error: "unsupported provider"}
 			}
@@ -2204,6 +2448,9 @@ func cmdQuota(a *Args) error {
 		localLimits = tr.LocalLimits()
 	}
 	rep := collectQuotas(cfg, a.Provider, a.Refresh, a.Cached, localLimits, now)
+	if strings.TrimSpace(a.Provider) == "" {
+		rep.Accounts = cfg.Quota.Filter(rep.Accounts)
+	}
 	var statusRep ProviderStatusReport
 	if a.Cached {
 		statusRep = LoadProviderStatusCache("")

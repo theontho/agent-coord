@@ -159,7 +159,15 @@ class ${class_name} < Formula
 
   def install
     ldflags = if build.head?
-      "-X ${version_pkg}.buildDev=true"
+      flags = [
+        "-X ${version_pkg}.buildDev=true",
+        "-X ${version_pkg}.buildTime=#{Time.now.utc.strftime("%Y-%m-%dT%H:%M:%SZ")}",
+      ]
+      commit = `git rev-parse --short=12 HEAD 2>/dev/null`.strip
+      flags << "-X ${version_pkg}.buildCommit=#{commit}" if \$?.success? && !commit.empty?
+      branch = `git rev-parse --abbrev-ref HEAD 2>/dev/null`.strip
+      flags << "-X ${version_pkg}.buildBranch=#{branch}" if \$?.success? && !branch.empty? && branch != "HEAD"
+      flags.join(" ")
     else
       "-X ${version_pkg}.buildTag=v#{version}"
     end

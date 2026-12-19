@@ -113,7 +113,7 @@ func TestAllSevenAgentParsersAndIncrementalTracking(t *testing.T) {
 			return []byte("session_message\x1fid\x1esession_message\x1fsession_id\x1esession_message\x1ftime_created\x1esession_message\x1fdata\x1esession_message\x1ftype\x1esession_v2\x1fid\x1esession_v2\x1fdirectory\x1esession_v2\x1ftitle\x1e"), nil
 		}
 		// 'M', id, session_id, cwd, title, completed_ms, model, in, out, reason, cache_r, cache_w, cost
-		return []byte("M\x1fmsg1\x1foc-s1\x1f/src/repo-oc\x1fMy Session\x1f1797195600000\x1fgpt-6.1-sol\x1f500\x1f100\x1f40\x1f200\x1f0\x1f0.05\x1e"), nil
+		return []byte("M\x1fmsg1\x1foc-s1\x1f/src/repo-oc\x1fMy Session\x1f1797195600000\x1fgpt-6.1-sol\x1f500\x1f100\x1f40\x1f200\x1f0\x1f0.05\x1fopencode-go\x1e"), nil
 	})
 
 	statePath := filepath.Join(root, "state", "usage.json")

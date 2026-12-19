@@ -512,7 +512,7 @@ func TestTuiPrivacyRedactedSnapshotCachingAndInvalidation(t *testing.T) {
 	secondRedactor := m.redactedRedactor
 
 	// Changing usageBy invalidates cache.
-	m.groupIdx = 2 // repo
+	m.groupIdx = tuiUsageGroupIndex("repo")
 	_ = m.renderFrame(130, 32, false)
 	if m.redactedRedactor == secondRedactor {
 		t.Fatal("expected new redactor after usageBy change")
@@ -847,6 +847,9 @@ func BenchmarkTUIRenderFrame(b *testing.B) {
 }
 
 func TestTuiFleetQuotaCooperation(t *testing.T) {
+	savedHost := fleetHostnameFn
+	fleetHostnameFn = func() (string, error) { return "lin-omarchy", nil }
+	t.Cleanup(func() { fleetHostnameFn = savedHost })
 	now := int64(1797282000)
 	m := sampleTuiModel(now)
 	m.fleetEnabled = true

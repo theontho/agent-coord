@@ -437,13 +437,13 @@ func TestFleetUsageGroupByHostAndDrillDown(t *testing.T) {
 		},
 	}
 
-	// Cycle 'v' in Fleet mode: agent -> model -> repo -> day -> host -> pr.
+	// Cycle 'v' in Fleet mode: agent -> provider -> model -> repo -> day -> host -> pr.
 	seen := []string{m.usageBy()}
-	for i := 0; i < 5; i++ {
+	for i := 0; i < 6; i++ {
 		m.handleKey(tuiKeyEvent{kind: keyChar, ch: 'v'})
 		seen = append(seen, m.usageBy())
 	}
-	wantFleetOrder := "agent,model,repo,day,host,pr"
+	wantFleetOrder := "agent,provider,model,repo,day,host,pr"
 	if got := strings.Join(seen, ","); got != wantFleetOrder {
 		t.Fatalf("fleet 'v' group order = %q, want %q", got, wantFleetOrder)
 	}
@@ -493,11 +493,11 @@ func TestFleetUsageGroupByHostAndDrillDown(t *testing.T) {
 		t.Fatalf("expected fleet OFF to reset by=host to agent: fleet=%v by=%q", m.fleetEnabled, m.usageBy())
 	}
 	localSeen := []string{m.usageBy()}
-	for i := 0; i < 4; i++ {
+	for i := 0; i < 5; i++ {
 		m.handleKey(tuiKeyEvent{kind: keyChar, ch: 'v'})
 		localSeen = append(localSeen, m.usageBy())
 	}
-	if got := strings.Join(localSeen, ","); got != "agent,model,repo,day,pr" {
+	if got := strings.Join(localSeen, ","); got != "agent,provider,model,repo,day,pr" {
 		t.Fatalf("local 'v' cycle should skip host, got %q", got)
 	}
 }

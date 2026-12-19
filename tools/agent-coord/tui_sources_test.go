@@ -112,7 +112,7 @@ func TestTuiDumpRegroupsFreshUsage(t *testing.T) {
 	setConst(t, &callFn, func(map[string]any, string, float64, bool) (map[string]any, error) {
 		return nil, errors.New("no service")
 	})
-	for keys, row := range map[string]string{"": "claude ", "v": "claude-sonnet-4-5 "} {
+	for keys, row := range map[string]string{"": "claude ", "v": "anthropic ", "vv": "claude-sonnet-4-5 "} {
 		t.Run("keys "+keys, func(t *testing.T) {
 			home := t.TempDir() // with no usage.json yet
 			t.Setenv("HOME", home)

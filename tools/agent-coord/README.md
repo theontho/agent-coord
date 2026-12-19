@@ -1359,10 +1359,18 @@ labels = []              # run labels starting with these take a slot
 
 [quota]
 cache_ttl = 300          # 10..86400 s: cache live account quota probes (default 5 min)
+hide_free = true         # hide free-tier accounts from Quotas/CLI views
+hide_canceled = true     # hide canceled/expired subscriptions
+hide_unavailable = false # hide accounts whose probe failed/not configured
+hide_providers = []      # provider or account names to hide, e.g. ["codex"]
 
-[quota.accounts.claude-work]   # optional multi-account entries (provider: agy, claude, codex, grok, copilot)
+[quota.accounts.claude-work]   # optional multi-account entries (provider: agy, claude, codex, grok, copilot, gemini, cursor, opencode-go, openrouter)
 provider = "claude"
 config_dir = "~/.claude-work"
+
+[quota.accounts.openrouter]
+provider = "openrouter"
+key_file = "~/.config/agent-coord/openrouter.key"  # optional single-line API key file
 ```
 
 ### Counted resources: build slots and API concurrency
@@ -1704,9 +1712,18 @@ design) without touching credential files or making provider requests:
 | `pi` | `~/.pi/agent/sessions` and `~/.omp/agent/sessions` |
 | `opencode` | `~/.local/share/opencode/opencode.db` (read-only via `sqlite3`, 1.x and 2.x schemas) |
 
+For multi-provider harnesses (`pi` and `opencode`), the logger's provider ID
+(`provider`/`providerID`, e.g. `github-copilot`, `openrouter`, `opencode-go`)
+is stored with each bucket. Group with `--by provider` or cycle the TUI Usage
+view with `v`; single-provider agents map to their provider (`claude` →
+`anthropic`, `codex` → `openai`, `gemini` → `google`, `grok` → `xai`,
+`copilot`/`vscode-copilot` → `github-copilot`). Older buckets without a
+recorded provider count under `unknown`.
+
 ```sh
 agent-coord usage                          # last 7d grouped by agent
-agent-coord usage --since 30d --by model   # last 30d by model (also: repo, day, pr)
+agent-coord usage --since 30d --by model   # last 30d by model (also: provider, repo, day, pr)
+agent-coord usage --by provider --agent pi # split a multi-provider harness by provider
 agent-coord usage --agent pi --since 24h   # filter to one agent
 agent-coord usage --live                   # active/recent sessions (last 1h)
 agent-coord usage --sessions --since 7d    # linked session trees (subagents, coord jobs, PRs)
@@ -1758,7 +1775,9 @@ that can't be read, or that a newer version wrote, is left alone with a
 warning, and nothing is saved until it can be read.
 
 `agent-coord quota` tracks remaining quota and reset times across accounts for
-**`agy`**, **`claude`**, **`codex`**, **`grok`**, and **`copilot`**:
+**`agy`**, **`claude`**, **`codex`**, **`grok`**, **`copilot`**, and
+**`opencode-go`** by default, plus optional **`gemini`**, **`cursor`**, and
+**`openrouter`** via `--provider` or `[quota.accounts.NAME]` in `config.toml`:
 
 ```sh
 agent-coord quota                          # show cached or freshly fetched quotas (5m TTL)
@@ -1773,14 +1792,21 @@ How each provider is queried:
 - **`grok`**: `grok usage --json` (plan, weekly % used/remaining, reset time, pay-as-you-go status).
 - **`codex`**: `codex app-server --stdio` JSON-RPC (`account/rateLimits/read`), falling back to the latest local `rate_limits` in `~/.codex/sessions`.
 - **`copilot`**: `gh api /copilot_internal/user` (using `gh`'s existing login), falling back to the latest local `quotaSnapshots` in `~/.copilot/session-state`.
-- **`claude`**: `claude auth status` for account/plan, plus live 5h/7d percentages from either:
+- **`claude`**: `claude auth status` for account/plan, plus `GET https://api.anthropic.com/api/oauth/profile` to read live subscription state (`organization_type`, `subscription_status`). A canceled or free-tier account is marked `free` / `subscription_status: canceled` instead of showing a stale cached paid plan or usage-endpoint 429 error; a rejected/expired OAuth grant is marked `subscription_status: expired` rather than presenting the cached paid plan as active. Active subscriptions then get live 5h/7d percentages from either:
   1. Claude Code's `statusLine` JSON piped into `agent-coord quota --ingest-claude [--account NAME]` (zero API calls, never rate-limited), or
   2. `GET https://api.anthropic.com/api/oauth/usage` when `$CLAUDE_CODE_OAUTH_TOKEN` or `~/.claude/.credentials.json` is present.
+- **`opencode-go`**: `GET https://opencode.ai/inference/go/v1/usage` (with the API key) or `/zen/go/v1/usage` (with an OAuth token and `x-opencode-org-id`), returning 5-hour (`rolling`), weekly, and monthly percentages and reset times. Reads `$OPENCODE_GO_API_KEY` / `$OPENCODE_API_KEY` first, otherwise the active local credential in `~/.local/share/opencode/opencode.db` (or legacy `auth.json`); never prints or caches tokens.
+- **`openrouter`**: `GET https://openrouter.ai/api/v1/key` (per-key spending limit and daily/weekly/monthly key spend) and `GET https://openrouter.ai/api/v1/credits` (wallet credits purchased/used), showing the remaining fraction of the key limit and account credits plus the recorded key spend. Reads `$OPENROUTER_API_KEY` first, then `[quota.accounts.openrouter] key_file` if configured, otherwise the `openrouter` credential in Pi/omp `auth.json` or OpenCode's credential DB/`auth.json`; `config_dir` narrows which local data directory is used. TUI rows show a `LEFT` dollar column and details show remaining/limit USD for each key limit and credit balance. Never prints or caches tokens. Optional because not every host uses OpenRouter: enable with `--provider openrouter` or a `[quota.accounts.openrouter]` entry.
 
 Add `[quota.accounts.<name>]` tables in `~/.config/agent-coord/config.toml`
-(`provider`, plus optional `config_dir`, `codex_home`, `grok_home`, `gh_host`)
+(`provider`, plus optional `config_dir`, `codex_home`, `grok_home`, `gh_host`, `key_file`)
 to track multiple accounts side by side. Cached quotas also appear in
 `agent-coord status` and `status --json` with zero added latency.
+`[quota] hide_free`, `hide_canceled`, `hide_unavailable`, and
+`hide_providers = ["codex", ...]` hide old/canceled accounts from quota views;
+on the Quotas tab `H` temporarily toggles showing hidden accounts. The TUI
+Quotas tab shows `free` / canceled subscription state for Claude instead of a
+stale cached plan.
 
 ### Interactive TUI
 
@@ -1802,11 +1828,13 @@ a session or job, or opens the details of a quota or message, `i` toggles the
 detail drawer (for a queued request it says what the request waits for), `Esc`
 closes details or backs out of a drill-down, `w` cycles time window
 (`24h`/`7d`/`30d`/`365d`), `v` cycles Usage grouping
-(`agent`/`model`/`repo`/`day`/`host`/`pr`), `a` cycles agent filter (on `Inbox`,
+(`agent`/`provider`/`model`/`repo`/`day`/`host`/`pr`), `H` on Quotas toggles hidden accounts, `a` cycles agent filter (on `Inbox`,
 the message filter), `m` writes a message and `u` shows unread ones on `Inbox`, `f`
 toggles fleet mode, `p` cycles privacy, `b` toggles `bedside` parity
 comparison, `r` refreshes, `R` forces live quota refresh, `?` opens help, `q`
-quits.
+quits. On Usage, Enter/`i` opens Details with complementary breakdowns: for
+example, selecting a provider splits it by harness (copilot, pi, agy, opencode,
+etc.), model and repo.
 
 Fleet mode runs one command per peer and refresh over SSH (`fleet-export`;
 peers with an older version are asked through their separate subcommands). A

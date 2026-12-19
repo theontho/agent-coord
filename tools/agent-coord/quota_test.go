@@ -49,13 +49,16 @@ func TestQuotaAllFiveProvidersAndCaching(t *testing.T) {
 		recordCall("codex-rpc")
 		return []byte(`{"id":2,"result":{"accountId":"acct-1","rateLimitsByLimitId":{"codex":{"limitId":"codex","planType":"pro","primary":{"usedPercent":12.5,"windowDurationMins":300,"resetsAt":1797210000},"secondary":{"usedPercent":40.0,"windowDurationMins":10080,"resetsAt":1797800000}}}}}`), nil
 	})
+	setConst(t, &quotaClaudeProfileAPI, func(string) ([]byte, error) {
+		return []byte(`{"account":{"has_claude_max":true},"organization":{"organization_type":"claude_max","subscription_status":"active","rate_limit_tier":"default_claude_max_20x"}}`), nil
+	})
 	setConst(t, &quotaClaudeAPI, func(token string) ([]byte, error) {
 		recordCall("claude-api")
 		return []byte(`{"five_hour":{"utilization":22.5,"resets_at":"2026-12-14T01:00:00Z"},"seven_day":{"utilization":61.0,"resets_at":"2026-12-20T00:00:00Z"}}`), nil
 	})
 
 	rep := collectQuotas(DefaultElasticConfig(), "", true, false, nil, now)
-	assertEq(t, len(rep.Accounts), 5)
+	assertEq(t, len(rep.Accounts), len(DefaultQuotaProviders))
 
 	byName := map[string]AccountQuota{}
 	for _, a := range rep.Accounts {
@@ -179,8 +182,8 @@ codex_home = "` + filepath.ToSlash(filepath.Join(dir, "codex-personal")) + `"
 	assertEq(t, len(cfg.Quota.Accounts), 2)
 
 	targets := resolveQuotaTargets(cfg, "")
-	// 2 configured (claude-work, codex-personal) + 3 remaining defaults (agy, grok, copilot) = 5.
-	assertEq(t, len(targets), 5)
+	// 2 configured (claude-work, codex-personal) + 4 remaining defaults (agy, grok, copilot, opencode-go) = 6.
+	assertEq(t, len(targets), 6)
 
 	// Test CLI "quota --cached --json" output.
 	cachePath := filepath.Join(dir, "quota-cache.json")
@@ -322,11 +325,14 @@ func TestQuotaPacePayableAndBreakdown(t *testing.T) {
 }
 
 func TestQuotaOptionalProvidersExplicitFilterAndConfig(t *testing.T) {
-	// DefaultQuotaProviders must remain the 5 core providers (excluding optional gemini/cursor).
+	// DefaultQuotaProviders must include opencode-go and exclude optional gemini/cursor.
+	if !contains(DefaultQuotaProviders, "opencode-go") {
+		t.Fatalf("DefaultQuotaProviders should include opencode-go, got %v", DefaultQuotaProviders)
+	}
 	if contains(DefaultQuotaProviders, "gemini") || contains(DefaultQuotaProviders, "cursor") {
 		t.Fatalf("DefaultQuotaProviders should exclude optional gemini/cursor, got %v", DefaultQuotaProviders)
 	}
-	for _, p := range []string{"gemini", "cursor"} {
+	for _, p := range []string{"gemini", "cursor", "opencode-go"} {
 		if !contains(SupportedQuotaProviders, p) {
 			t.Fatalf("SupportedQuotaProviders missing %q: %v", p, SupportedQuotaProviders)
 		}
@@ -628,6 +634,9 @@ func TestQuotaPeerFirstAdoption(t *testing.T) {
 			return "", errors.New("unexpected cmd: " + name)
 		}
 	})
+	setConst(t, &quotaClaudeProfileAPI, func(string) ([]byte, error) {
+		return []byte(`{"account":{"has_claude_max":true},"organization":{"organization_type":"claude_max","subscription_status":"active"}}`), nil
+	})
 	setConst(t, &quotaClaudeAPI, func(string) ([]byte, error) {
 		recordProbe("claude-api")
 		return []byte(`{"five_hour":{"utilization":20,"resets_at":"2026-12-15T00:00:00Z"}}`), nil
@@ -664,6 +673,8 @@ func TestQuotaPeerFirstAdoption(t *testing.T) {
 					Windows: []QuotaWindow{{Name: "chat", Unlimited: true}}},
 				{Name: "codex", Provider: "codex", Account: "acct-free", Plan: "free", Status: "ok", Source: "oauth-api", FetchedAt: now - 30,
 					Windows: []QuotaWindow{{Name: "5h", Remaining: 95, ResetsAt: now + 7200}}},
+				{Name: "opencode-go", Provider: "opencode-go", Status: "ok", Source: "live", FetchedAt: now - 30,
+					Windows: []QuotaWindow{{Name: "5h", Remaining: 80, ResetsAt: now + 7200}}},
 			},
 		},
 	}
@@ -688,6 +699,7 @@ func TestQuotaPeerFirstAdoption(t *testing.T) {
 	assertEq(t, byName["claude"].Source, "oauth-api@mahyar-pro-14")
 	assertEq(t, byName["grok"].Source, "live@mahyar-pro-14")
 	assertEq(t, byName["copilot"].Source, "live@mahyar-pro-14")
+	assertEq(t, byName["opencode-go"].Source, "live@mahyar-pro-14")
 	assertEq(t, byName["codex"].Plan, "prolite")
 	assertEq(t, byName["codex"].Account, "acct-prolite")
 	assertEq(t, byName["codex"].Source, "live")

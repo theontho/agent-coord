@@ -1080,7 +1080,7 @@ func TestRollupFleetAndTUICopilotEdgeCases(t *testing.T) {
 
 	// 2. applyUsageMsg with mid-flight nav change + online legacy peer sets usageNeedsResync.
 	m := newTuiModel(&Args{Tab: "usage", Hosts: "local,legacy-box"}, &ElasticConfig{})
-	m.groupIdx = 1 // user navigated to "model" while "agent" sync was in flight
+	m.groupIdx = tuiUsageGroupIndex("model") // user navigated to "model" while "agent" sync was in flight
 	var lastScan int64
 	m.applyUsageMsg(tuiUsageMsg{
 		seq: 1, by: "agent", agent: "", sinceLbl: "7d", fleet: true,

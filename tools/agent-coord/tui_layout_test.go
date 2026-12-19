@@ -640,7 +640,7 @@ func TestTuiLayout_VerifierRegressions(t *testing.T) {
 	// Usage Details box (including Cost dollar figure & bottom border) unclipped.
 	m3 := richLayoutTestModel(now)
 	m3.tab = tuiTabUsage
-	m3.groupIdx = 1 // model
+	m3.groupIdx = tuiUsageGroupIndex("model")
 	cModel := 3212.84
 	m3.snap.usage.Rows = make([]UsageRow, 8)
 	for i := range m3.snap.usage.Rows {

@@ -86,6 +86,7 @@ func (u *TokenUsage) Add(o TokenUsage) {
 // filter it through SeenResponses.First before counting it into Sum/buckets.
 type UsageEvent struct {
 	TS        int64
+	Provider  string
 	Model     string
 	Usage     TokenUsage
 	DedupeKey string
@@ -110,6 +111,7 @@ type ParseCtx struct {
 	Session       string           `json:"session,omitempty"`
 	Cwd           string           `json:"cwd,omitempty"`
 	Branch        string           `json:"branch,omitempty"`
+	Provider      string           `json:"provider,omitempty"`
 	Model         string           `json:"model,omitempty"`
 	Title         string           `json:"title,omitempty"`
 	Sub           bool             `json:"sub,omitempty"`
@@ -278,17 +280,198 @@ func updateSpan(ctx *ParseCtx, ts int64) {
 	}
 }
 
+func normalizeProvider(provider string) string {
+	return strings.ToLower(strings.TrimSpace(provider))
+}
+
+// modelVendorAlias maps a model-ID namespace (OpenRouter's vendor prefix or a
+// dotted provider prefix) to its provider label.
+func modelVendorAlias(prefix string) string {
+	switch normalizeProvider(prefix) {
+	case "anthropic":
+		return "anthropic"
+	case "openai":
+		return "openai"
+	case "google", "google-ai-studio", "google-vertex", "google-vertex-ai", "vertex":
+		return "google"
+	case "xai", "x-ai", "x.ai":
+		return "xai"
+	case "deepseek":
+		return "deepseek"
+	case "alibaba", "alibaba-cloud", "dashscope", "qwen":
+		return "alibaba"
+	case "moonshot", "moonshotai", "kimi":
+		return "moonshot"
+	case "z-ai", "zai", "zhipu", "zhipuai", "thudm":
+		return "zhipu"
+	case "minimax":
+		return "minimax"
+	case "meta", "meta-llama", "llama":
+		return "meta"
+	case "mistral", "mistralai":
+		return "mistral"
+	case "microsoft", "azure":
+		return "microsoft"
+	case "nvidia":
+		return "nvidia"
+	case "tencent":
+		return "tencent"
+	case "xiaomi":
+		return "xiaomi"
+	case "stepfun":
+		return "stepfun"
+	case "meituan":
+		return "meituan"
+	case "amazon", "aws":
+		return "amazon"
+	case "cohere":
+		return "cohere"
+	case "perplexity":
+		return "perplexity"
+	case "ai21":
+		return "ai21"
+	case "databricks":
+		return "databricks"
+	default:
+		return ""
+	}
+}
+
+// providerFromModel infers the provider from a model ID when the session log
+// did not record one (older buckets, harnesses such as Antigravity/Cursor that
+// only name the model). Explicit providers always win over this fallback.
+func providerFromModel(model string) string {
+	m := normalizeProvider(model)
+	if m == "" {
+		return ""
+	}
+	if i := strings.IndexAny(m, "[:@"); i > 0 {
+		m = m[:i]
+	}
+	if i := strings.IndexByte(m, '/'); i > 0 {
+		if p := modelVendorAlias(m[:i]); p != "" {
+			return p
+		}
+		m = m[i+1:]
+	}
+	if i := strings.IndexByte(m, '.'); i > 0 {
+		if p := modelVendorAlias(m[:i]); p != "" {
+			return p
+		}
+	}
+	hasPrefix := func(prefixes ...string) bool {
+		for _, prefix := range prefixes {
+			if strings.HasPrefix(m, prefix) {
+				return true
+			}
+		}
+		return false
+	}
+	switch {
+	case hasPrefix("claude"):
+		return "anthropic"
+	case hasPrefix("gpt-", "gpt4", "gpt5", "gpt6", "chatgpt", "o1-", "o1", "o3-", "o3", "o4-", "o4", "codex"):
+		return "openai"
+	case hasPrefix("gemini", "gemma", "palm", "imagen", "veo"):
+		return "google"
+	case hasPrefix("grok"):
+		return "xai"
+	case hasPrefix("deepseek"):
+		return "deepseek"
+	case hasPrefix("qwen", "qwq", "qvq"):
+		return "alibaba"
+	case hasPrefix("kimi", "moonshot"):
+		return "moonshot"
+	case hasPrefix("glm", "chatglm", "codegeex"):
+		return "zhipu"
+	case hasPrefix("minimax"):
+		return "minimax"
+	case hasPrefix("mimo"):
+		return "xiaomi"
+	case hasPrefix("longcat"):
+		return "meituan"
+	case hasPrefix("hunyuan", "hy3", "hy4", "hy5"):
+		return "tencent"
+	case hasPrefix("step-", "stepfun"):
+		return "stepfun"
+	case hasPrefix("muse", "llama", "codellama", "opt-"):
+		return "meta"
+	case hasPrefix("mai-", "phi-", "phi3", "phi4"):
+		return "microsoft"
+	case hasPrefix("nemotron"):
+		return "nvidia"
+	case hasPrefix("nova-"):
+		return "amazon"
+	case hasPrefix("command-", "command_"):
+		return "cohere"
+	case hasPrefix("mistral", "mixtral", "codestral", "devstral", "magistral", "pixtral"):
+		return "mistral"
+	case hasPrefix("sonar"):
+		return "perplexity"
+	case hasPrefix("jamba"):
+		return "ai21"
+	case hasPrefix("dbrx"):
+		return "databricks"
+	}
+	return ""
+}
+
+func providerFor(kind, provider, model string) string {
+	if p := normalizeProvider(provider); p != "" {
+		return p
+	}
+	k := strings.ToLower(strings.TrimSpace(kind))
+	switch k {
+	case "claude":
+		return "anthropic"
+	case "codex":
+		return "openai"
+	case "copilot", "vscode-copilot":
+		return "github-copilot"
+	case "gemini":
+		return "google"
+	case "grok":
+		return "xai"
+	}
+	if p := providerFromModel(model); p != "" {
+		return p
+	}
+	// Old OpenCode buckets did not store providerID; its unidentified local
+	// models (big-pickle, flint, ...) are served by OpenCode's own provider.
+	if k == "opencode" {
+		return "opencode"
+	}
+	return ""
+}
+
+func providerGroupKey(kind, provider, model string) string {
+	if p := providerFor(kind, provider, model); p != "" {
+		return p
+	}
+	return "unknown"
+}
+
 func emitUsage(ctx *ParseCtx, out *ParseOut, ts int64, model string, u TokenUsage) {
+	emitUsageWithProvider(ctx, out, ts, "", model, u)
+}
+
+func emitUsageWithProvider(ctx *ParseCtx, out *ParseOut, ts int64, provider, model string, u TokenUsage) {
 	if u.Total() == 0 && (u.Cost == nil || *u.Cost == 0) {
 		return
 	}
 	if u.Turns == 0 {
 		u.Turns = 1
 	}
+	p := normalizeProvider(provider)
+	if p != "" {
+		setNonEmpty(&ctx.Provider, p)
+	} else {
+		p = normalizeProvider(ctx.Provider)
+	}
 	setNonEmpty(&ctx.Model, model)
 	ctx.Sum.Add(u)
 	updateSpan(ctx, ts)
-	out.Events = append(out.Events, UsageEvent{TS: ts, Model: ctx.Model, Usage: u})
+	out.Events = append(out.Events, UsageEvent{TS: ts, Provider: p, Model: ctx.Model, Usage: u})
 }
 
 func percentDecodePath(s string) string {
@@ -1012,13 +1195,13 @@ func keepPiJSON(depth int, key []byte) bool {
 	switch depth {
 	case 0:
 		switch string(key) {
-		case "type", "id", "parentSession", "cwd", "modelId", "model", "timestamp", "message":
+		case "type", "id", "parentSession", "cwd", "modelId", "model", "provider", "timestamp", "message":
 			return true
 		}
 		return false
 	case 1:
 		switch string(key) {
-		case "role", "stopReason", "usage", "model", "timestamp":
+		case "role", "stopReason", "usage", "model", "provider", "timestamp":
 			return true
 		}
 		return false
@@ -1066,6 +1249,9 @@ func parsePiLine(line []byte, ctx *ParseCtx, prices *PriceTable, out *ParseOut) 
 	case "session":
 		parent := strAt(v, "parentSession")
 		setNonEmpty(&ctx.Session, strAt(v, "id"))
+		if p := normalizeProvider(strAt(v, "provider")); p != "" {
+			setNonEmpty(&ctx.Provider, p)
+		}
 		if parent != "" {
 			stem := strings.TrimSuffix(filepath.Base(strings.ReplaceAll(parent, `\`, "/")), ".jsonl")
 			if i := strings.LastIndexByte(stem, '_'); i >= 0 && i+1 < len(stem) {
@@ -1078,6 +1264,9 @@ func parsePiLine(line []byte, ctx *ParseCtx, prices *PriceTable, out *ParseOut) 
 		}
 		setNonEmpty(&ctx.Cwd, strAt(v, "cwd"))
 	case "model_change":
+		if p := normalizeProvider(strAt(v, "provider")); p != "" {
+			setNonEmpty(&ctx.Provider, p)
+		}
 		m := strAt(v, "modelId")
 		if m == "" {
 			m = strAt(v, "model")
@@ -1109,6 +1298,7 @@ func parsePiLine(line []byte, ctx *ParseCtx, prices *PriceTable, out *ParseOut) 
 			CacheWrite: intAt(uObj, "cacheWrite"),
 		}
 		model := strAt(msg, "model")
+		provider := strAt(msg, "provider")
 		if c, ok := floatAt(uObj, "cost", "total"); ok {
 			us.Cost = optCost(c, true)
 		}
@@ -1119,7 +1309,7 @@ func parsePiLine(line []byte, ctx *ParseCtx, prices *PriceTable, out *ParseOut) 
 		if ts == 0 {
 			ts = parseUsageTime(msg["timestamp"])
 		}
-		emitUsage(ctx, out, ts, model, us)
+		emitUsageWithProvider(ctx, out, ts, provider, model, us)
 	}
 }
 
@@ -1555,6 +1745,7 @@ type openCodeMsg struct {
 	Session     string
 	Cwd         string
 	Title       string
+	Provider    string
 	Model       string
 	CompletedMS int64
 	Usage       TokenUsage
@@ -1673,7 +1864,7 @@ func buildOpenCodeQuerySQL(s *openCodeSchema, loMS int64) string {
 	return fmt.Sprintf(
 		`WITH m AS (SELECT id, session_id, CASE WHEN json_valid(data) THEN data ELSE '{}' END AS d FROM "%s" `+
 			`WHERE time_created >= %d AND time_updated >= %d %s) `+
-			`SELECT 'M', m.id, m.session_id, %s, %s, CAST(%s AS INTEGER), %s, %s, %s, %s, %s, %s, %s FROM m %s `+
+			`SELECT 'M', m.id, m.session_id, %s, %s, CAST(%s AS INTEGER), %s, %s, %s, %s, %s, %s, %s, %s FROM m %s `+
 			`WHERE %s >= %d %s ORDER BY 6, 2 LIMIT %d;`,
 		s.msgTable, createdLo, updatedLo, typCond,
 		clean(fmt.Sprintf("coalesce(%s, %s)", x("path.cwd"), dirExpr)),
@@ -1686,6 +1877,7 @@ func buildOpenCodeQuerySQL(s *openCodeSchema, loMS int64) string {
 		x("tokens.cache.read"),
 		x("tokens.cache.write"),
 		x("cost"),
+		clean(fmt.Sprintf("coalesce(CASE WHEN json_type(m.d,'$.model')='object' THEN json_extract(m.d,'$.model.providerID') END, %s)", x("providerID"))),
 		join,
 		x("time.completed"), loMS, roleCond, openCodeBatch,
 	)
@@ -1707,7 +1899,7 @@ func parseOpenCodeRows(rows [][]string, prices *PriceTable) []openCodeMsg {
 	}
 	var out []openCodeMsg
 	for _, r := range rows {
-		if len(r) != 13 || r[0] != "M" {
+		if len(r) != 14 || r[0] != "M" {
 			continue
 		}
 		inp, outTok, reason := parseTok(r[7]), parseTok(r[8]), parseTok(r[9])
@@ -1732,6 +1924,7 @@ func parseOpenCodeRows(rows [][]string, prices *PriceTable) []openCodeMsg {
 			Cwd:         strings.TrimSpace(r[3]),
 			Title:       strings.TrimSpace(r[4]),
 			CompletedMS: parseTok(r[5]),
+			Provider:    normalizeProvider(r[13]),
 			Model:       model,
 			Usage:       u,
 		})
