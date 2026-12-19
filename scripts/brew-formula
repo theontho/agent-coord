@@ -163,9 +163,9 @@ class ${class_name} < Formula
         "-X ${version_pkg}.buildDev=true",
         "-X ${version_pkg}.buildTime=#{Time.now.utc.strftime("%Y-%m-%dT%H:%M:%SZ")}",
       ]
-      commit = `git rev-parse --short=12 HEAD 2>/dev/null`.strip
+      commit = %x(git rev-parse --short=12 HEAD 2>/dev/null).strip
       flags << "-X ${version_pkg}.buildCommit=#{commit}" if \$?.success? && !commit.empty?
-      branch = `git rev-parse --abbrev-ref HEAD 2>/dev/null`.strip
+      branch = %x(git rev-parse --abbrev-ref HEAD 2>/dev/null).strip
       flags << "-X ${version_pkg}.buildBranch=#{branch}" if \$?.success? && !branch.empty? && branch != "HEAD"
       flags.join(" ")
     else
