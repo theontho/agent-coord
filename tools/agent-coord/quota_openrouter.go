@@ -9,6 +9,7 @@ package main
 //   - [quota.accounts.NAME] key_file (optional single-line API key file)
 //   - Pi/omp auth.json ("openrouter")
 //   - OpenCode credential DB or auth.json ("openrouter")
+//   - DeepSeek Harness .env ($DSH_HOME/.env or ~/.dsh/.env OPENROUTER_API_KEY)
 //
 // [quota.accounts.NAME] config_dir overrides where Pi/OpenCode credentials are
 // searched. Without one the default ~/.pi/agent, ~/.omp/agent and
@@ -267,6 +268,58 @@ func openRouterAuthFiles(cfg *QuotaAccountConfig) []string {
 	return out
 }
 
+func openRouterDSHEnvFiles(cfg *QuotaAccountConfig) []string {
+	var out []string
+	seen := map[string]bool{}
+	add := func(p string) {
+		p = filepath.Clean(p)
+		if !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	if cfg != nil && strings.TrimSpace(cfg.ConfigDir) != "" {
+		base := expandUser(strings.TrimSpace(cfg.ConfigDir))
+		add(filepath.Join(base, ".env"))
+		add(filepath.Join(base, ".dsh", ".env"))
+		return out
+	}
+	if v := strings.TrimSpace(os.Getenv("DSH_HOME")); v != "" {
+		add(filepath.Join(expandUser(v), ".env"))
+	}
+	add(filepath.Join(homeDir(), ".dsh", ".env"))
+	return out
+}
+
+func readOpenRouterEnvFile(path string) (openRouterCredential, bool) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return openRouterCredential{}, false
+	}
+	for _, raw := range strings.Split(string(data), "\n") {
+		line := strings.TrimSpace(strings.TrimSuffix(raw, "\r"))
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "export ") || strings.HasPrefix(line, "export\t") {
+			line = strings.TrimSpace(line[len("export"):])
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok || strings.TrimSpace(k) != "OPENROUTER_API_KEY" {
+			continue
+		}
+		val := strings.TrimSpace(v)
+		if len(val) >= 2 && ((val[0] == '"' && val[len(val)-1] == '"') || (val[0] == '\'' && val[len(val)-1] == '\'')) {
+			val = strings.TrimSpace(val[1 : len(val)-1])
+		}
+		if !openRouterCredentialUsable(val) {
+			continue
+		}
+		return openRouterCredential{Token: val, Origin: "dsh-env"}, true
+	}
+	return openRouterCredential{}, false
+}
+
 func readOpenRouterKeyFile(path string) (openRouterCredential, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -324,6 +377,9 @@ func discoverOpenRouterCredentials(cfg *QuotaAccountConfig) ([]openRouterCredent
 		if info, err := os.Stat(path); err == nil && !info.IsDir() {
 			add(readOpenRouterDBCredential(path))
 		}
+	}
+	for _, path := range openRouterDSHEnvFiles(cfg) {
+		add(readOpenRouterEnvFile(path))
 	}
 	if len(creds) == 0 {
 		return nil, fmt.Errorf("not signed in to OpenRouter (set OPENROUTER_API_KEY or add an openrouter key to Pi/OpenCode auth)")

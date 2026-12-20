@@ -88,6 +88,19 @@ fast = 2.0
 "grok-4-7" = [2.0, 6.0, 0.50, 0.0, 0.0]
 "grok-4-5" = [2.0, 6.0, 0.50, 0.0, 0.0]
 
+# DeepSeek: no cache write charge
+"deepseek-v4-1-flash-1214" = [0.034, 0.60, 0.0165, 0.0, 0.0]
+"deepseek-v4-1-flash-1017" = [0.098, 0.294, 0.00294, 0.0, 0.0]
+"deepseek-v4-1-flash" = [0.05, 0.48, 0.018, 0.0, 0.0]
+"deepseek-flash" = [0.15, 0.60, 0.003, 0.0, 0.0]
+"deepseek-v4-flash-0731" = [0.06, 0.18, 0.015, 0.0, 0.0]
+"deepseek-v4-flash" = [0.09, 0.18, 0.018, 0.0, 0.0]
+"deepseek-v4-pro-0813" = [0.66, 1.98, 0.022, 0.0, 0.0]
+"deepseek-v4-pro" = [0.66, 1.98, 0.022, 0.0, 0.0]
+"deepseek-v3-2" = [0.26, 0.38, 0.13, 0.0, 0.0]
+"deepseek-chat" = [0.28, 0.42, 0.028, 0.0, 0.0]
+"deepseek-reasoner" = [0.28, 0.42, 0.028, 0.0, 0.0]
+
 [long]
 # Models priced by prompt length: [threshold tokens, input, output, cache read, write 5m, write 1h]
 "claude-haiku-5-5" = [100000, 0.50, 2.50, 0.05, 0.625, 1.0]

@@ -299,7 +299,7 @@ MESSAGES
   agent-coord usage [--since D] [--by agent|provider|model|repo|day|pr] [--agent KIND] [--hosts H1,H2] [--live] [--sessions [--limit N]] [--storage] [--rollup] [--bedside] [--bedside-dir DIR] [--bedside-compare] [--local] [--json]
       Token usage and estimated token cost across coding agents (claude, codex, agy,
       gemini, grok, copilot, vscode-copilot, cursor, cursor-agent, pi,
-      opencode, amp, hermes) parsed incrementally from their local session
+      opencode, amp, hermes, dsh) parsed incrementally from their local session
       logs into 15-minute UTC buckets (default last 7d). --hosts merges across
       SSH peers (same as 'agent-coord fleet'); --storage reports local agent
       log/state disk usage; --sessions and --by pr link root sessions,

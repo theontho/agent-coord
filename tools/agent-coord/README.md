@@ -1711,8 +1711,9 @@ design) without touching credential files or making provider requests:
 | `copilot` | `~/.copilot/session-state/*/events.jsonl` |
 | `pi` | `~/.pi/agent/sessions` and `~/.omp/agent/sessions` |
 | `opencode` | `~/.local/share/opencode/opencode.db` (read-only via `sqlite3`, 1.x and 2.x schemas) |
+| `dsh` | `~/.dsh/sessions` (`$DSH_HOME/sessions`, `.jsonl` and `.jsonl.zstd`, including subagents and `cordis*.yml` provider routing) |
 
-For multi-provider harnesses (`pi` and `opencode`), the logger's provider ID
+For multi-provider harnesses (`pi`, `opencode`, and `dsh`), the logger's provider ID
 (`provider`/`providerID`, e.g. `github-copilot`, `openrouter`, `opencode-go`)
 is stored with each bucket. Group with `--by provider` or cycle the TUI Usage
 view with `v`; single-provider agents map to their provider (`claude` →
@@ -1737,7 +1738,8 @@ agent-coord usage --json                   # machine-readable report
 
 - **Subagent trees**: rolls up child subagent sessions into their parent
   (Claude `subagents/`, Codex `parent_thread_id`, Pi `parentSession`, Agy
-  `invoke_subagent` child conversations, Copilot background subagents).
+  `invoke_subagent` child conversations, Copilot background subagents, DSH
+  `parentSession`).
 - **`agent-coord` jobs**: links overlapping compute leases from
   `jobs/YYYY-MM.jsonl` (by repository/worktree and time window) to report job
   count, core-hours, and OOMs alongside token spend.

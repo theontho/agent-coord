@@ -1699,6 +1699,13 @@ func agentStorageSpecs(home string) []storageAgentSpec {
 		}
 	}
 
+	dshCands := []string{filepath.Join(home, ".dsh")}
+	if useHostEnv {
+		if v := strings.TrimSpace(os.Getenv("DSH_HOME")); v != "" {
+			dshCands = append(dshCands, expandUser(v))
+		}
+	}
+
 	raw := []storageAgentSpec{
 		{agent: "claude", paths: existingUniquePaths(claudeCands)},
 		{agent: "claude-desktop", paths: existingUniquePaths(desktopClaudeDataDirs(home))},
@@ -1713,6 +1720,7 @@ func agentStorageSpecs(home string) []storageAgentSpec {
 		{agent: "cursor", paths: cursorStoragePaths(home, useHostEnv)},
 		{agent: "amp", paths: existingUniquePaths(ampCands)},
 		{agent: "hermes", paths: existingUniquePaths(hermesCands)},
+		{agent: "dsh", paths: existingUniquePaths(dshCands)},
 	}
 
 	var active []storageAgentSpec

@@ -18,6 +18,7 @@ package main
 //   opencode        ~/.local/share/opencode/opencode.db (read-only via sqlite3 CLI)
 //   amp             ~/.local/share/amp/threads/**/*.json (and $AMP_DATA_DIR)
 //   hermes          ~/.hermes/state.db and profiles/*/state.db (and $HERMES_HOME)
+//   dsh             ~/.dsh/sessions/*/*/session[.vN].jsonl[.zstd] (and $DSH_HOME)
 
 import (
 	"bytes"
@@ -39,7 +40,7 @@ import (
 var AgentKinds = []string{
 	"claude", "codex", "agy", "gemini", "grok",
 	"copilot", "vscode-copilot", "cursor", "cursor-agent",
-	"pi", "opencode", "amp", "hermes",
+	"pi", "opencode", "amp", "hermes", "dsh",
 }
 
 // TokenUsage holds normalized token counts and optional USD cost for one turn

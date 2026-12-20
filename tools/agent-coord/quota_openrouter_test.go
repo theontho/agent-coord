@@ -511,3 +511,36 @@ func TestOpenRouterIdentityCreditsFallbackPrecedenceAndMerge(t *testing.T) {
 		t.Fatalf("distinct-limit OpenRouter accounts should stay separate, got %+v", keptSeparate)
 	}
 }
+
+func TestOpenRouterDSHEnvDiscovery(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_DATA_HOME", filepath.Join(home, ".local", "share"))
+	t.Setenv("OPENROUTER_API_KEY", "")
+	t.Setenv("DSH_HOME", "")
+
+	// When Pi/OpenCode credentials are absent, falls back to ~/.dsh/.env.
+	writeOpenRouterTestFile(t, filepath.Join(home, ".dsh", ".env"),
+		"# comment\nUNRELATED_TOKEN=secret-other\nOPENROUTER_API_KEY=\"sk-or-dsh-home\"\n")
+	creds, err := discoverOpenRouterCredentials(nil)
+	if err != nil {
+		t.Fatalf("discoverOpenRouterCredentials failed: %v", err)
+	}
+	if len(creds) != 1 || creds[0].Token != "sk-or-dsh-home" || creds[0].Origin != "dsh-env" {
+		t.Fatalf("unexpected credentials from ~/.dsh/.env: %+v", creds)
+	}
+
+	// Custom DSH_HOME/.env is picked up too.
+	customDSH := filepath.Join(home, "custom-dsh")
+	t.Setenv("DSH_HOME", customDSH)
+	writeOpenRouterTestFile(t, filepath.Join(customDSH, ".env"),
+		"export OPENROUTER_API_KEY='sk-or-dsh-custom'\n")
+	creds2, err := discoverOpenRouterCredentials(nil)
+	if err != nil {
+		t.Fatalf("discoverOpenRouterCredentials with DSH_HOME failed: %v", err)
+	}
+	if len(creds2) < 1 || creds2[0].Token != "sk-or-dsh-custom" {
+		t.Fatalf("expected DSH_HOME/.env first, got %+v", creds2)
+	}
+}

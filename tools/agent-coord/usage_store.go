@@ -75,7 +75,7 @@ func normalizeUsageBuckets(buckets map[string]*UsageBucket) (map[string]*UsageBu
 				changed = true
 			}
 		}
-		if cp.Kind != "pi" && cp.Kind != "opencode" {
+		if cp.Kind != "pi" && cp.Kind != "opencode" && cp.Kind != "dsh" {
 			p := providerFor(cp.Kind, cp.Provider, cp.Model)
 			if p != cp.Provider {
 				cp.Provider = p

@@ -41,6 +41,7 @@ type UsageOptions struct {
 	ClaudeDir   string
 	CodexDir    string
 	OpenCodeDir string
+	DSHDir      string
 	ConfigDir   string
 	Retention   int // days; 0 uses usageRetentionDay
 }
@@ -1201,14 +1202,15 @@ func (u *UsageTracker) Scan(now int64) {
 	stageCursor := u.newSurfaceStageLocked(func(k string) bool { return k == "cursor" || k == "cursor-agent" }, "cursor", true, false)
 	stageExtra := u.newSurfaceStageLocked(func(k string) bool { return k == "grok" || k == "amp" || k == "hermes" }, "hermes:", false, false)
 	stageDesktop := u.newSurfaceStageLocked(func(k string) bool { return k == "claude" || k == "agy" }, "", true, true)
+	stageDSH := u.newSurfaceStageLocked(func(k string) bool { return k == dshKind }, "", false, false)
 	u.mu.Unlock()
 
 	// Phase 2b (outside u.mu): Run disjoint surface scanners in parallel.
 	// SQLite-using surfaces (Cursor + Extra/Hermes) run sequentially on this
 	// goroutine so sqlite3RunFn is never invoked concurrently across goroutines,
-	// while file-only surfaces (VS Code, Gemini, Desktop) run in parallel.
+	// while file-only surfaces (VS Code, Gemini, Desktop, DSH) run in parallel.
 	var swg sync.WaitGroup
-	swg.Add(3)
+	swg.Add(4)
 	go func() {
 		defer restoreTerminalOnPanic()
 		defer swg.Done()
@@ -1223,6 +1225,11 @@ func (u *UsageTracker) Scan(now int64) {
 		defer restoreTerminalOnPanic()
 		defer swg.Done()
 		stageDesktop.tracker.scanDesktopAppsLocked(cutoff)
+	}()
+	go func() {
+		defer restoreTerminalOnPanic()
+		defer swg.Done()
+		stageDSH.tracker.scanDSHLocked(cutoff, now)
 	}()
 	stageCursor.tracker.scanCursorLocked(cutoff)
 	stageExtra.tracker.scanExtraAgentsLocked(cutoff)
@@ -1259,6 +1266,7 @@ func (u *UsageTracker) Scan(now int64) {
 	u.mergeSurfaceStageLocked(stageCursor)
 	u.mergeSurfaceStageLocked(stageExtra)
 	u.mergeSurfaceStageLocked(stageDesktop)
+	u.mergeSurfaceStageLocked(stageDSH)
 
 	u.applyAgyMetadataLocked(agyMeta)
 	if needProviderBackfill {
