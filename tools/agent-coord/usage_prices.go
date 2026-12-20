@@ -22,13 +22,14 @@ type longPriceTier struct {
 }
 
 type priceEntry struct {
-	model string
-	rates PriceRates
-	from  string
+	provider string // "" = canonical/any provider; else normalized provider ID
+	model    string
+	rates    PriceRates
+	from     string
 }
 
 // PriceTable holds model pricing and multipliers loaded from the embedded
-// usage_prices.toml plus an optional user override file.
+// usage_prices.toml, optional cached live catalog, plus an optional user override file.
 type PriceTable struct {
 	Models              []priceEntry
 	Long                map[string]longPriceTier
@@ -60,7 +61,16 @@ func defaultPriceTable() *PriceTable {
 }
 
 func loadPriceTable(configDir string) *PriceTable {
+	return loadPriceTableWithCatalog(configDir, "")
+}
+
+func loadPriceTableWithCatalog(configDir, catalogPath string) *PriceTable {
 	t := defaultPriceTable()
+	if catalogPath != "" {
+		if cat, ok := readPriceCatalogCache(catalogPath); ok {
+			applyPriceCatalogCache(t, cat)
+		}
+	}
 	if configDir == "" {
 		configDir = filepath.Dir(ConfigFile)
 	}
@@ -69,6 +79,37 @@ func loadPriceTable(configDir string) *PriceTable {
 		_ = t.Apply(string(data), userPath)
 	}
 	return t
+}
+
+func longTierKey(provider, model string) string {
+	p := normalizeProvider(provider)
+	if p == "" {
+		return model
+	}
+	return p + "|" + model
+}
+
+func (t *PriceTable) setModelPrice(provider, model string, rates PriceRates, from string) {
+	nk := normModelKey(model)
+	if nk == "" {
+		return
+	}
+	np := normalizeProvider(provider)
+	for j := range t.Models {
+		if t.Models[j].provider == np && t.Models[j].model == nk {
+			t.Models[j] = priceEntry{provider: np, model: nk, rates: rates, from: from}
+			return
+		}
+	}
+	t.Models = append(t.Models, priceEntry{provider: np, model: nk, rates: rates, from: from})
+}
+
+func (t *PriceTable) setLongTier(provider, model string, threshold int64, rates PriceRates) {
+	nk := normModelKey(model)
+	if nk == "" || threshold <= 0 {
+		return
+	}
+	t.Long[longTierKey(provider, nk)] = longPriceTier{threshold: threshold, rates: rates}
 }
 
 func normModelKey(m string) string {
@@ -127,15 +168,32 @@ func ratesOf(n []float64) (PriceRates, bool) {
 // Apply overlays a prices.toml document onto t.
 func (t *PriceTable) Apply(text, from string) error {
 	sec := ""
+	secProv := ""
 	for i, raw := range strings.Split(text, "\n") {
 		line := strings.TrimSpace(stripTOMLComment(strings.TrimSuffix(raw, "\r")))
 		if line == "" {
 			continue
 		}
 		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
-			sec = strings.TrimSpace(line[1 : len(line)-1])
-			if sec != "models" && sec != "long" && sec != "settings" {
-				return fmt.Errorf("%s line %d: unknown section %q", from, i+1, sec)
+			rawSec := strings.TrimSpace(line[1 : len(line)-1])
+			secProv = ""
+			switch {
+			case rawSec == "models" || rawSec == "long" || rawSec == "settings":
+				sec = rawSec
+			case strings.HasPrefix(rawSec, "providers."):
+				rest := strings.TrimPrefix(rawSec, "providers.")
+				if pName, ok := strings.CutSuffix(rest, ".long"); ok {
+					secProv = normalizeProvider(pName)
+					sec = "long"
+				} else {
+					secProv = normalizeProvider(rest)
+					sec = "models"
+				}
+				if secProv == "" {
+					return fmt.Errorf("%s line %d: unknown section %q", from, i+1, rawSec)
+				}
+			default:
+				return fmt.Errorf("%s line %d: unknown section %q", from, i+1, rawSec)
 			}
 			continue
 		}
@@ -155,18 +213,7 @@ func (t *PriceTable) Apply(text, from string) error {
 			if !ok {
 				return fmt.Errorf("%s line %d: want 3..5 rate numbers", from, i+1)
 			}
-			nk := normModelKey(k)
-			replaced := false
-			for j := range t.Models {
-				if t.Models[j].model == nk {
-					t.Models[j] = priceEntry{nk, r, from}
-					replaced = true
-					break
-				}
-			}
-			if !replaced {
-				t.Models = append(t.Models, priceEntry{nk, r, from})
-			}
+			t.setModelPrice(secProv, k, r, from)
 		case "long":
 			nums, ok := parsePriceNums(v)
 			if !ok || len(nums) < 4 {
@@ -176,7 +223,7 @@ func (t *PriceTable) Apply(text, from string) error {
 			if !ok {
 				return fmt.Errorf("%s line %d: invalid long tier rates", from, i+1)
 			}
-			t.Long[normModelKey(k)] = longPriceTier{threshold: int64(nums[0]), rates: r}
+			t.setLongTier(secProv, k, int64(nums[0]), r)
 		case "settings":
 			x, err := strconv.ParseFloat(v, 64)
 			if err != nil || math.IsNaN(x) || math.IsInf(x, 0) || x < 0 {
@@ -209,40 +256,70 @@ var snapshotSuffix = regexp.MustCompile(`^(?:[-@:](?:20\d\d-\d\d-\d\d|\d{4,8}|v\
 // names, else the longest "name*" entry. A sibling such as gpt-5-mini does not
 // get gpt-5's price.
 func (t *PriceTable) entry(model string) (priceEntry, bool) {
+	return t.entryFor("", model)
+}
+
+func (t *PriceTable) entryFor(provider, model string) (priceEntry, bool) {
 	nm := normModelKey(model)
 	if t == nil || nm == "" {
 		return priceEntry{}, false
 	}
-	var best priceEntry
-	bestRank := -1
-	for _, e := range t.Models {
-		family, wild := strings.CutSuffix(e.model, "*")
-		rest, ok := strings.CutPrefix(nm, family)
-		if !ok {
-			continue
-		}
-		rank := len(family)
-		if !wild {
-			if rest != "" && !snapshotSuffix.MatchString(rest) {
+	matchProvider := func(wantProv string) (priceEntry, bool) {
+		var best priceEntry
+		bestRank := -1
+		for _, e := range t.Models {
+			if e.provider != wantProv {
 				continue
 			}
-			rank += 1 << 20
+			family, wild := strings.CutSuffix(e.model, "*")
+			rest, ok := strings.CutPrefix(nm, family)
+			if !ok {
+				continue
+			}
+			rank := len(family)
+			if !wild {
+				if rest != "" && !snapshotSuffix.MatchString(rest) {
+					continue
+				}
+				rank += 1 << 20
+			}
+			if rank > bestRank {
+				best, bestRank = e, rank
+			}
 		}
-		if rank > bestRank {
-			best, bestRank = e, rank
+		return best, bestRank >= 0
+	}
+	if np := normalizeProvider(provider); np != "" {
+		if e, ok := matchProvider(np); ok {
+			return e, true
 		}
 	}
-	return best, bestRank >= 0
+	return matchProvider("")
+}
+
+func (t *PriceTable) longTierFor(provider, entryModel string) (longPriceTier, bool) {
+	if np := normalizeProvider(provider); np != "" {
+		if tier, ok := t.Long[longTierKey(np, entryModel)]; ok {
+			return tier, true
+		}
+	}
+	tier, ok := t.Long[entryModel]
+	return tier, ok
 }
 
 // Match returns the rates for model, those of the long-prompt tier when prompt
 // is over its threshold.
 func (t *PriceTable) Match(model string, prompt int64) (PriceRates, bool) {
-	e, ok := t.entry(model)
+	return t.MatchFor("", model, prompt)
+}
+
+// MatchFor resolves rates for (provider, model), falling back to canonical rates.
+func (t *PriceTable) MatchFor(provider, model string, prompt int64) (PriceRates, bool) {
+	e, ok := t.entryFor(provider, model)
 	if !ok {
 		return PriceRates{}, false
 	}
-	if tier, ok := t.Long[e.model]; ok && prompt > tier.threshold {
+	if tier, ok := t.longTierFor(provider, e.model); ok && prompt > tier.threshold {
 		return tier.rates, true
 	}
 	return e.rates, true
@@ -251,13 +328,19 @@ func (t *PriceTable) Match(model string, prompt int64) (PriceRates, bool) {
 // Estimate computes the estimated USD cost of one call. Returns (0, false)
 // when model is not in the price table.
 func (t *PriceTable) Estimate(model string, u TokenUsage, extra PriceExtra) (float64, bool) {
-	return t.partCost(t.part(model, u, extra))
+	return t.EstimateFor("", model, u, extra)
+}
+
+// EstimateFor computes the estimated USD cost of one call for (provider, model).
+func (t *PriceTable) EstimateFor(provider, model string, u TokenUsage, extra PriceExtra) (float64, bool) {
+	return t.partCost(t.partFor(provider, model, u, extra))
 }
 
 // EstimatePart is the calls of one model that are charged at the same rates.
 // Whether a call was over the long-prompt threshold is settled when it is
 // read, since only sums are kept.
 type EstimatePart struct {
+	Provider     string `json:"p,omitempty"`
 	Model        string `json:"m"`
 	Long         bool   `json:"long,omitempty"`
 	USOnly       bool   `json:"us,omitempty"`
@@ -279,23 +362,36 @@ type EstimatedCost struct {
 }
 
 func (t *PriceTable) part(model string, u TokenUsage, extra PriceExtra) EstimatePart {
+	return t.partFor("", model, u, extra)
+}
+
+func (t *PriceTable) partFor(provider, model string, u TokenUsage, extra PriceExtra) EstimatePart {
+	np := normalizeProvider(provider)
 	cw1h := min(max(extra.CacheWrite1h, 0), u.CacheWrite)
-	p := EstimatePart{Model: model, USOnly: extra.USOnly, Fast: extra.Fast, Input: u.Input, Output: u.Output,
+	p := EstimatePart{Provider: np, Model: model, USOnly: extra.USOnly, Fast: extra.Fast, Input: u.Input, Output: u.Output,
 		CacheRead: u.CacheRead, CacheWrite5m: u.CacheWrite - cw1h, CacheWrite1h: cw1h, WebSearches: max(extra.WebSearches, 0)}
-	if e, ok := t.entry(model); ok {
-		tier, ok := t.Long[e.model]
+	if e, ok := t.entryFor(np, model); ok {
+		tier, ok := t.longTierFor(np, e.model)
 		p.Long = ok && u.Input+u.CacheRead+u.CacheWrite > tier.threshold
 	}
 	return p
 }
 
 func (t *PriceTable) partCost(p EstimatePart) (float64, bool) {
-	e, ok := t.entry(p.Model)
+	return t.partCostWithFallback(p, "")
+}
+
+func (t *PriceTable) partCostWithFallback(p EstimatePart, fallbackProvider string) (float64, bool) {
+	prov := p.Provider
+	if prov == "" {
+		prov = fallbackProvider
+	}
+	e, ok := t.entryFor(prov, p.Model)
 	if !ok {
 		return 0, false
 	}
 	r := e.rates
-	if tier, ok := t.Long[e.model]; ok && p.Long {
+	if tier, ok := t.longTierFor(prov, e.model); ok && p.Long {
 		r = tier.rates
 	}
 	usd := (float64(p.Input)*r[0] +
@@ -320,10 +416,14 @@ func (t *PriceTable) partCost(p EstimatePart) (float64, bool) {
 // recorded also when the table lacks the model, so that a price added later
 // applies to it.
 func (t *PriceTable) setEstimate(us *TokenUsage, model string, extra PriceExtra) {
+	t.setEstimateWithProvider(us, "", model, extra)
+}
+
+func (t *PriceTable) setEstimateWithProvider(us *TokenUsage, provider, model string, extra PriceExtra) {
 	if t == nil || normModelKey(model) == "" {
 		return
 	}
-	p := t.part(model, *us, extra)
+	p := t.partFor(provider, model, *us, extra)
 	us.Est = &EstimatedCost{Parts: []EstimatePart{p}}
 	if c, ok := t.partCost(p); ok {
 		us.Cost = &c
@@ -357,7 +457,7 @@ func addEstimates(a, b TokenUsage) *EstimatedCost {
 		for _, p := range u.Est.Parts {
 			for i := range out.Parts {
 				q := &out.Parts[i]
-				if q.Model == p.Model && q.Long == p.Long && q.USOnly == p.USOnly && q.Fast == p.Fast {
+				if q.Provider == p.Provider && q.Model == p.Model && q.Long == p.Long && q.USOnly == p.USOnly && q.Fast == p.Fast {
 					q.Input += p.Input
 					q.Output += p.Output
 					q.CacheRead += p.CacheRead
@@ -375,12 +475,16 @@ func addEstimates(a, b TokenUsage) *EstimatedCost {
 
 // reprice sets us.Cost from the table. Usage without a record keeps its cost.
 func (t *PriceTable) reprice(us *TokenUsage) {
+	t.repriceWithProvider(us, "")
+}
+
+func (t *PriceTable) repriceWithProvider(us *TokenUsage, fallbackProvider string) {
 	if us.Est == nil {
 		return
 	}
 	cost := addCosts(us.Est.Fixed, nil)
 	for _, p := range us.Est.Parts {
-		if c, ok := t.partCost(p); ok {
+		if c, ok := t.partCostWithFallback(p, fallbackProvider); ok {
 			cost = addCosts(cost, &c)
 		}
 	}
@@ -393,13 +497,18 @@ func (t *PriceTable) id() string {
 	for i := range models {
 		models[i].from = ""
 	}
-	slices.SortFunc(models, func(a, b priceEntry) int { return strings.Compare(a.model, b.model) })
+	slices.SortFunc(models, func(a, b priceEntry) int {
+		if c := strings.Compare(a.provider, b.provider); c != 0 {
+			return c
+		}
+		return strings.Compare(a.model, b.model)
+	})
 	sum := sha256.Sum256(fmt.Append(nil, models, t.Long, t.WebSearchUSD, t.USOnly, t.Fast))
 	return hex.EncodeToString(sum[:8])
 }
 
-// refreshPricesLocked rereads prices.toml if it changed and brings every
-// estimate made with another table up to date.
+// refreshPricesLocked rereads prices.toml and prices_catalog.json if either
+// changed and brings every estimate made with another table up to date.
 func (u *UsageTracker) refreshPricesLocked() {
 	if u.prices == nil {
 		return
@@ -409,18 +518,28 @@ func (u *UsageTracker) refreshPricesLocked() {
 		dir = filepath.Dir(ConfigFile)
 	}
 	info, _ := os.Stat(filepath.Join(dir, "prices.toml"))
-	if u.pricesID == "" || !sameUsageFile(info, u.pricesInfo) {
-		u.prices, u.pricesInfo = loadPriceTable(u.opts.ConfigDir), info
+	var catInfo os.FileInfo
+	if u.opts.CatalogPath != "" {
+		catInfo, _ = os.Stat(u.opts.CatalogPath)
+	}
+	if u.pricesID == "" || !sameUsageFile(info, u.pricesInfo) || !sameUsageFile(catInfo, u.catalogInfo) {
+		u.prices = loadPriceTableWithCatalog(u.opts.ConfigDir, u.opts.CatalogPath)
+		u.pricesInfo = info
+		u.catalogInfo = catInfo
 		u.pricesID = u.prices.id()
 	}
 	if u.state.Prices == u.pricesID {
 		return
 	}
 	for _, b := range u.state.Buckets {
-		u.prices.reprice(&b.Usage)
+		if b != nil {
+			u.prices.repriceWithProvider(&b.Usage, b.Provider)
+		}
 	}
 	for _, tf := range u.state.Files {
-		u.prices.reprice(&tf.Ctx.Sum)
+		if tf != nil {
+			u.prices.repriceWithProvider(&tf.Ctx.Sum, tf.Ctx.Provider)
+		}
 	}
 	u.state.Prices = u.pricesID
 	u.dirty = true

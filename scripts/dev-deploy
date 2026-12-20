@@ -1,0 +1,398 @@
+#!/usr/bin/env python3
+"""Cross-compile and atomically deploy dev builds to machines in machines.toml."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+
+
+@dataclass(frozen=True)
+class ToolSpec:
+    """Build specification parsed from tools/<tool>/tool.conf."""
+
+    name: str
+    bins: tuple[tuple[str, str], ...]
+    version_pkg: str
+
+
+@dataclass(frozen=True)
+class Machine:
+    """One deployment target declared in machines.toml."""
+
+    name: str
+    host: str
+    goos: str
+    goarch: str
+    bin_dir: str
+    restart: str
+    service: str
+
+
+@dataclass(frozen=True)
+class GitBuildMeta:
+    """Dev-build version metadata stamped via Go -ldflags."""
+
+    branch: str
+    commit: str
+    build_time: str
+
+
+def repo_root() -> Path:
+    return Path(__file__).resolve().parent.parent
+
+
+def load_tool_spec(root: Path, tool: str) -> ToolSpec:
+    conf = root / "tools" / tool / "tool.conf"
+    if not conf.is_file():
+        raise SystemExit(f"error: tool config not found: {conf}")
+
+    out = subprocess.check_output(
+        [
+            "bash",
+            "-c",
+            'set -euo pipefail; . "$1"; printf "%s\\n%s\\n" "${RELEASE_BINS:-}" "${VERSION_PKG:-main}"',
+            "_",
+            str(conf),
+        ],
+        text=True,
+    )
+    lines = out.splitlines()
+    raw_bins = lines[0] if len(lines) > 0 else ""
+    version_pkg = (lines[1] if len(lines) > 1 else "").strip() or "main"
+
+    bins: list[tuple[str, str]] = []
+    for pair in raw_bins.split():
+        if "=" in pair:
+            bname, pkg = pair.split("=", 1)
+        else:
+            bname, pkg = pair, "."
+        if bname:
+            bins.append((bname, pkg or "."))
+    if not bins:
+        raise SystemExit(f"error: no RELEASE_BINS declared in {conf}")
+    return ToolSpec(name=tool, bins=tuple(bins), version_pkg=version_pkg)
+
+
+def default_service_for(tool: str, restart: str) -> str:
+    if tool == "agent-coord":
+        if restart == "launchd":
+            return "com.theontho.agent-coord"
+        if restart == "systemd":
+            return "agent-coord.service"
+    return ""
+
+
+def load_machines(config_path: Path, tool: str, only: list[str]) -> list[Machine]:
+    if not config_path.is_file():
+        example = config_path.parent / "machines.example.toml"
+        raise SystemExit(
+            f"error: {config_path} not found; copy {example} to {config_path} and configure your machines"
+        )
+    data = tomllib.loads(config_path.read_text(encoding="utf-8"))
+    raw_machines = data.get("machines")
+    if not isinstance(raw_machines, dict) or not raw_machines:
+        raise SystemExit(f"error: {config_path} defines no [machines.<name>] entries")
+
+    selected: list[Machine] = []
+    wanted = set(only)
+    for name, cfg in raw_machines.items():
+        if wanted and name not in wanted:
+            continue
+        if not isinstance(cfg, dict):
+            raise SystemExit(f"error: [machines.{name}] must be a table")
+        host = str(cfg.get("host", "")).strip()
+        goos = str(cfg.get("os", "")).strip()
+        goarch = str(cfg.get("arch", "")).strip()
+        bin_dir = str(cfg.get("bin_dir", "~/.local/bin")).strip() or "~/.local/bin"
+        restart = str(cfg.get("restart", "none")).strip().lower() or "none"
+        service = str(cfg.get("service", "")).strip()
+        if not host or not goos or not goarch:
+            raise SystemExit(f"error: [machines.{name}] requires host, os, and arch")
+        if restart not in ("launchd", "systemd", "none"):
+            raise SystemExit(
+                f"error: [machines.{name}] invalid restart={restart!r} (want launchd, systemd, or none)"
+            )
+        if restart != "none" and not service:
+            service = default_service_for(tool, restart)
+        selected.append(
+            Machine(
+                name=name,
+                host=host,
+                goos=goos,
+                goarch=goarch,
+                bin_dir=bin_dir,
+                restart=restart,
+                service=service,
+            )
+        )
+    if wanted:
+        missing = sorted(wanted - {m.name for m in selected})
+        if missing:
+            raise SystemExit(f"error: unknown machine(s) in --machine: {', '.join(missing)}")
+    if not selected:
+        raise SystemExit(f"error: no machines selected from {config_path}")
+    return selected
+
+
+def git_meta(root: Path) -> GitBuildMeta:
+    def run_git(*args: str) -> str:
+        res = subprocess.run(
+            ["git", "-C", str(root), *args],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return res.stdout.strip() if res.returncode == 0 else ""
+
+    branch = run_git("rev-parse", "--abbrev-ref", "HEAD")
+    if branch == "HEAD":
+        branch = ""
+    commit = run_git("rev-parse", "--short=12", "HEAD")
+    if commit and run_git("status", "--porcelain"):
+        commit += "-dirty"
+    build_time = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return GitBuildMeta(branch=branch, commit=commit, build_time=build_time)
+
+
+def build_targets(
+    root: Path,
+    spec: ToolSpec,
+    targets: set[tuple[str, str]],
+    meta: GitBuildMeta,
+    out_dir: Path,
+) -> dict[tuple[str, str, str], Path]:
+    """Cross-compile each needed (bin, os, arch) once into out_dir."""
+    ldflags = " ".join(
+        [
+            "-s",
+            "-w",
+            f"-X {spec.version_pkg}.buildDev=true",
+            f"-X {spec.version_pkg}.buildBranch={meta.branch}",
+            f"-X {spec.version_pkg}.buildCommit={meta.commit}",
+            f"-X {spec.version_pkg}.buildTime={meta.build_time}",
+        ]
+    )
+    built: dict[tuple[str, str, str], Path] = {}
+    for goos, goarch in sorted(targets):
+        for bin_name, pkg in spec.bins:
+            ext = ".exe" if goos == "windows" else ""
+            out_path = out_dir / f"{bin_name}-{goos}-{goarch}{ext}"
+            pkg_dir = root / "tools" / spec.name / pkg
+            env = os.environ.copy()
+            env["CGO_ENABLED"] = "0"
+            env["GOOS"] = goos
+            env["GOARCH"] = goarch
+            print(f"building {bin_name} ({goos}/{goarch}) commit={meta.commit or 'unknown'}...")
+            subprocess.run(
+                ["go", "build", "-trimpath", "-ldflags", ldflags, "-o", str(out_path), "."],
+                cwd=pkg_dir,
+                env=env,
+                check=True,
+            )
+            built[(bin_name, goos, goarch)] = out_path
+    return built
+
+
+def remote_dir_expr(bin_dir: str) -> str:
+    if bin_dir == "~":
+        return '"$HOME"'
+    if bin_dir.startswith("~/"):
+        return '"$HOME"/' + shlex.quote(bin_dir[2:])
+    return shlex.quote(bin_dir)
+
+
+def deploy_local(
+    machine: Machine,
+    spec: ToolSpec,
+    built: dict[tuple[str, str, str], Path],
+) -> list[str]:
+    lines: list[str] = []
+    dest_dir = Path(os.path.expanduser(machine.bin_dir))
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    ext = ".exe" if machine.goos == "windows" else ""
+
+    for bin_name, _ in spec.bins:
+        src = built[(bin_name, machine.goos, machine.goarch)]
+        dst = dest_dir / f"{bin_name}{ext}"
+        tmp = dest_dir / f"{bin_name}.dev.{os.getpid()}.tmp"
+        try:
+            shutil.copyfile(src, tmp)
+            os.chmod(tmp, 0o755)
+            os.replace(tmp, dst)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
+        lines.append(f"  installed {dst}")
+
+    if machine.restart == "launchd" and machine.service:
+        target = f"gui/{os.getuid()}/{machine.service}"
+        res = subprocess.run(["launchctl", "kickstart", "-k", target], capture_output=True, text=True, check=False)
+        if res.returncode != 0:
+            raise RuntimeError(f"launchctl kickstart -k {target} failed: {res.stderr.strip() or res.stdout.strip()}")
+        lines.append(f"  restarted {target}")
+    elif machine.restart == "systemd" and machine.service:
+        res = subprocess.run(["systemctl", "--user", "restart", machine.service], capture_output=True, text=True, check=False)
+        if res.returncode != 0:
+            raise RuntimeError(f"systemctl --user restart {machine.service} failed: {res.stderr.strip() or res.stdout.strip()}")
+        lines.append(f"  restarted {machine.service}")
+
+    for bin_name, _ in spec.bins:
+        dst = dest_dir / f"{bin_name}{ext}"
+        ver = subprocess.run([str(dst), "--version"], capture_output=True, text=True, check=False)
+        ver_str = (ver.stdout or ver.stderr).strip() or f"exit {ver.returncode}"
+        lines.append(f"  version: {ver_str}")
+        resolved = shutil.which(bin_name)
+        if resolved and os.path.realpath(resolved) != os.path.realpath(dst):
+            lines.append(f"  note: PATH resolves '{bin_name}' to {resolved} (ahead of {dst})")
+    return lines
+
+
+def deploy_remote(
+    machine: Machine,
+    spec: ToolSpec,
+    built: dict[tuple[str, str, str], Path],
+) -> list[str]:
+    if machine.goos == "windows":
+        raise RuntimeError(f"{machine.name}: remote Windows deployment is not supported over POSIX SSH")
+
+    lines: list[str] = []
+    dir_expr = remote_dir_expr(machine.bin_dir)
+
+    for bin_name, _ in spec.bins:
+        src = built[(bin_name, machine.goos, machine.goarch)]
+        q_name = shlex.quote(bin_name)
+        cmds = [
+            f"set -eu",
+            f"dir={dir_expr}",
+            'mkdir -p "$dir"',
+            f'tmp="$dir"/{q_name}.dev.$$.tmp',
+            'trap \'rm -f "$tmp"\' EXIT',
+            'cat > "$tmp"',
+            'chmod 0755 "$tmp"',
+            f'mv -f "$tmp" "$dir"/{q_name}',
+            "trap - EXIT",
+        ]
+        remote_cmd = "\n".join(cmds)
+        with src.open("rb") as fh:
+            res = subprocess.run(
+                [
+                    "ssh",
+                    "-o",
+                    "BatchMode=yes",
+                    "-o",
+                    "ConnectTimeout=10",
+                    machine.host,
+                    f"sh -c {shlex.quote(remote_cmd)}",
+                ],
+                stdin=fh,
+                capture_output=True,
+                check=False,
+            )
+        if res.returncode != 0:
+            err = res.stderr.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"ssh upload of {bin_name} failed: {err}")
+        lines.append(f"  installed {machine.bin_dir}/{bin_name}")
+
+    post_cmds = ["set -eu", f"dir={dir_expr}"]
+    if machine.restart == "systemd" and machine.service:
+        post_cmds.append(f"systemctl --user restart {shlex.quote(machine.service)}")
+        lines.append(f"  restarted {machine.service}")
+    elif machine.restart == "launchd" and machine.service:
+        post_cmds.append(f'launchctl kickstart -k "gui/$(id -u)/{machine.service}"')
+        lines.append(f"  restarted {machine.service}")
+
+    for bin_name, _ in spec.bins:
+        post_cmds.append(f'"$dir"/{shlex.quote(bin_name)} --version')
+
+    res = subprocess.run(
+        [
+            "ssh",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=10",
+            machine.host,
+            f"sh -c {shlex.quote(chr(10).join(post_cmds))}",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f"remote post-install failed: {res.stderr.strip() or res.stdout.strip()}")
+    for vline in res.stdout.strip().splitlines():
+        lines.append(f"  version: {vline}")
+    return lines
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Cross-compile and atomically deploy dev builds to machines in machines.toml."
+    )
+    parser.add_argument("tool", nargs="?", default="agent-coord", help="Tool under tools/ (default: agent-coord)")
+    parser.add_argument("--config", default="", help="Path to machines.toml (default: <repo>/machines.toml)")
+    parser.add_argument("--machine", action="append", default=[], help="Deploy only to named machine(s)")
+    parser.add_argument("--dry-run", action="store_true", help="Print build/deploy plan without building or uploading")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    root = repo_root()
+    config_path = Path(args.config).expanduser() if args.config else root / "machines.toml"
+    spec = load_tool_spec(root, args.tool)
+    machines = load_machines(config_path, args.tool, args.machine)
+    meta = git_meta(root)
+    targets = {(m.goos, m.goarch) for m in machines}
+
+    if args.dry_run:
+        print(f"tool={spec.name} bins={[b for b, _ in spec.bins]} commit={meta.commit} branch={meta.branch}")
+        for m in machines:
+            print(f"  {m.name}: host={m.host} target={m.goos}/{m.goarch} bin_dir={m.bin_dir} restart={m.restart} service={m.service or '-'}")
+        return 0
+
+    with tempfile.TemporaryDirectory(prefix="dev-deploy-") as tmp_str:
+        built = build_targets(root, spec, targets, meta, Path(tmp_str))
+        failed = False
+        results: dict[str, list[str]] = {}
+        errors: dict[str, str] = {}
+
+        def run_one(m: Machine) -> list[str]:
+            if m.host == "local":
+                return deploy_local(m, spec, built)
+            return deploy_remote(m, spec, built)
+
+        with ThreadPoolExecutor(max_workers=len(machines)) as pool:
+            futs = {pool.submit(run_one, m): m for m in machines}
+            for fut in as_completed(futs):
+                m = futs[fut]
+                try:
+                    results[m.name] = fut.result()
+                except Exception as exc:
+                    errors[m.name] = str(exc)
+                    failed = True
+
+        for m in machines:
+            print(f"[{m.name}] ({m.host}, {m.goos}/{m.goarch})")
+            if m.name in errors:
+                print(f"  ERROR: {errors[m.name]}", file=sys.stderr)
+            else:
+                for line in results[m.name]:
+                    print(line)
+
+        return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

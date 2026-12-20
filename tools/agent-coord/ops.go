@@ -1248,8 +1248,9 @@ func (c *Coordinator) handleUsage(req map[string]any) reply {
 	defer c.usageMu.Unlock()
 	if c.usageTracker == nil {
 		c.usageTracker = newUsageTracker(UsageOptions{
-			StatePath: filepath.Join(filepath.Dir(c.stateFile), "usage.json"),
-			ConfigDir: filepath.Dir(c.configFile),
+			StatePath:            filepath.Join(filepath.Dir(c.stateFile), "usage.json"),
+			ConfigDir:            filepath.Dir(c.configFile),
+			AllowNetPriceRefresh: true,
 		})
 	}
 	now := c.now()

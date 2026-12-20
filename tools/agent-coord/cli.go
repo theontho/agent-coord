@@ -296,15 +296,17 @@ MESSAGES
       bedside jobs/*.jsonl (deduped by lease ID); --bedside-compare compares
       agent-coord vs bedside totals; --overlay ID queries bedside Protocol 4
       history for that job's [start, end] window.
-  agent-coord usage [--since D] [--by agent|provider|model|repo|day|pr] [--agent KIND] [--hosts H1,H2] [--live] [--sessions [--limit N]] [--storage] [--rollup] [--bedside] [--bedside-dir DIR] [--bedside-compare] [--local] [--json]
+  agent-coord usage [--since D] [--by agent|provider|model|repo|day|pr] [--agent KIND] [--hosts H1,H2] [--live] [--sessions [--limit N]] [--storage] [--rollup] [--refresh-prices] [--bedside] [--bedside-dir DIR] [--bedside-compare] [--local] [--json]
       Token usage and estimated token cost across coding agents (claude, codex, agy,
       gemini, grok, copilot, vscode-copilot, cursor, cursor-agent, pi,
       opencode, amp, hermes, dsh) parsed incrementally from their local session
       logs into 15-minute UTC buckets (default last 7d). --hosts merges across
       SSH peers (same as 'agent-coord fleet'); --storage reports local agent
       log/state disk usage; --sessions and --by pr link root sessions,
-      subagents, agent-coord jobs and pr-coord PRs; --bedside /
-      --bedside-compare merge or compare against bedside's dataset.
+      subagents, agent-coord jobs and pr-coord PRs; --refresh-prices updates the
+      live model pricing catalog (models.dev, OpenRouter, and OpenRouter
+      generation calibration) before scanning; --bedside / --bedside-compare
+      merge or compare against bedside's dataset.
   agent-coord fleet [--hosts H1,H2,local] [--since D] [--by agent|provider|model|repo|day|host] [--agent KIND] [--json]
       Aggregate token usage, daily history, top repos, live sessions, and
       deduplicated quotas in parallel across this host and SSH peers.
@@ -540,6 +542,7 @@ type Args struct {
 	Sessions       bool   // usage --sessions (linked session trees + subagents + coord jobs + PRs)
 	Storage        bool   // usage --storage (agent storage disk usage breakdown)
 	Rollup         bool   // usage --rollup (compact 365d + rolling 24h pre-aggregated rollup)
+	RefreshPrices  bool   // usage --refresh-prices (refresh live pricing catalog + OpenRouter calibration)
 	Bedside        bool   // usage/report/jobs --bedside (merge bedside dataset)
 	BedsideDir     string // usage/report/jobs --bedside-dir DIR
 	BedsideCompare bool   // usage/report/jobs --bedside-compare
@@ -895,6 +898,7 @@ func optionsFor(action string) ([]option, []string) {
 			flagOpt("--sessions", func(a *Args) *bool { return &a.Sessions }),
 			flagOpt("--storage", func(a *Args) *bool { return &a.Storage }),
 			flagOpt("--rollup", func(a *Args) *bool { return &a.Rollup }),
+			flagOpt("--refresh-prices", func(a *Args) *bool { return &a.RefreshPrices }),
 			flagOpt("--bedside", func(a *Args) *bool { return &a.Bedside }),
 			strOpt("--bedside-dir", func(a *Args) *string { return &a.BedsideDir }),
 			flagOpt("--bedside-compare", func(a *Args) *bool { return &a.BedsideCompare }),

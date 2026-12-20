@@ -11,3 +11,4 @@ node_modules/
 /tools/pr-coordinator/pr-coordinator.exe
 /tools/pr-coordinator/pr-coord.exe
 /tools/pr-coordinator/pr-coord
+/machines.toml

@@ -1154,7 +1154,7 @@ func collectLocalFleetHost(_ context.Context, cfg *ElasticConfig, opts FleetOpti
 
 	tr := opts.LocalTracker
 	if tr == nil {
-		tr = newUsageTracker(UsageOptions{})
+		tr = newUsageTracker(UsageOptions{AllowNetPriceRefresh: true})
 	}
 	tr.Scan(now)
 	rl := tr.Rollup(hostLabel, now)

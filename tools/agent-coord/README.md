@@ -1759,13 +1759,20 @@ and `36h` is yesterday and today; `usage`, the TUI and fleet totals all count
 that way.
 
 Costs use logged figures where recorded (`pi`, `grok`, `opencode`, `copilot` AI
-credits) and list-price estimates otherwise (embedded defaults in
-`usage_prices.toml`, overridable in `~/.config/agent-coord/prices.toml`).
+credits) and OpenRouter generation receipts (`/api/v1/generation`) for
+`dsh` OpenRouter calls when an OpenRouter API key is present; remaining
+calls use list-price estimates resolved in order: `~/.config/agent-coord/prices.toml`
+(`[models]`, `[long]`, `[providers.<name>]`), realized OpenRouter rates calibrated
+from generation receipts, the cached live pricing catalog (`prices_catalog.json`
+auto-refreshed daily from `models.dev` and OpenRouter `/api/v1/models`, or on
+demand via `agent-coord usage --refresh-prices` / TUI `R`), and embedded
+defaults in `usage_prices_data.go`.
 A price applies to the model it names and its dated or reasoning-effort
 variants. Other relatives, such as a `-mini`, are listed as unpriced until they
 have a price; `"name*"` prices a whole family. Estimates follow the current
 prices, also for calls already counted. Calls counted by a version that kept
-only the resulting cost stay at that cost, as logged costs do.
+only the resulting cost stay at that cost, as logged costs and exact OpenRouter
+receipts do.
 Offsets and 15-minute UTC buckets persist in `usage.json` in the state
 directory so rescans read only appended bytes.
 

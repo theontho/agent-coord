@@ -18,5 +18,11 @@
 - skill-dump (github.com/theontho/skill-dump) installs these tools from
   `tools/<name>/tool.conf`; keep that format. `scripts/release-tag` must keep
   matching skill-dump's `source_hash`.
-- Never edit installed copies in `~/.local/bin` or `~/.local/share/agent-coord`;
-  change this repository, push, then `skill-dump update`.
+- Never edit installed checkouts in `~/.local/share/agent-coord` or cached
+  release binaries in `~/.local/state/skill-dump/bin/`; for signed releases,
+  change this repository, push to `main`, and run `skill-dump update`.
+- After completing a feature request or task in `tools/agent-coord/` (once
+  `gofmt -l .`, `go vet ./...`, and `go test ./...` pass), if a gitignored
+  `machines.toml` exists at the repository root, build and deploy dev binaries
+  to every configured machine with `scripts/dev-deploy agent-coord` for fast
+  live testing (see `machines.example.toml`).

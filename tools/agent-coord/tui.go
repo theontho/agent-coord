@@ -5531,6 +5531,273 @@ func (m *tuiModel) buildHostSummaryLines(innerW int, pal tuiPalette) []string {
 	return appendFleetStatus(lines, max(20, innerW-9))
 }
 
+func shortQuotaGroupLabel(group string) string {
+	g := strings.TrimSpace(group)
+	if g == "" {
+		return ""
+	}
+	low := strings.ToLower(g)
+	if strings.Contains(low, "gemini") {
+		return "Gemini"
+	}
+	if strings.Contains(low, "claude") && strings.Contains(low, "gpt") {
+		return "Claude/GPT"
+	}
+	for _, suf := range []string{" models", " model"} {
+		if strings.HasSuffix(low, suf) {
+			g = strings.TrimSpace(g[:len(g)-len(suf)])
+			break
+		}
+	}
+	return g
+}
+
+func isSecondaryOverviewWindow(provider string, w QuotaWindow, hasUnscoped, hasGeminiGroup, hasCopilotPremium bool) bool {
+	p := strings.ToLower(strings.TrimSpace(provider))
+	name := strings.ToLower(strings.TrimSpace(w.Name))
+	group := strings.ToLower(strings.TrimSpace(w.Group))
+	switch p {
+	case "agy":
+		if hasGeminiGroup {
+			return !strings.Contains(group, "gemini")
+		}
+		return false
+	case "claude":
+		if group != "" {
+			return true
+		}
+		switch name {
+		case "weekly", "7d", "5h", "session":
+			return false
+		default:
+			return true
+		}
+	case "codex":
+		if !hasUnscoped {
+			return false
+		}
+		if group != "" {
+			return true
+		}
+		switch name {
+		case "weekly", "7d", "5h", "session", "daily":
+			return false
+		default:
+			return true
+		}
+	case "copilot":
+		if hasCopilotPremium {
+			return !strings.Contains(name, "premium")
+		}
+		return false
+	case "cursor":
+		return strings.Contains(name, "on-demand") || strings.Contains(name, "extra") || strings.Contains(name, "overage")
+	default:
+		return hasUnscoped && group != ""
+	}
+}
+
+func overviewWindowCadenceRank(provider string, w QuotaWindow) int {
+	p := strings.ToLower(strings.TrimSpace(provider))
+	name := strings.ToLower(strings.TrimSpace(w.Name))
+	switch p {
+	case "openrouter":
+		if name == "credits" {
+			return 0
+		}
+		if strings.Contains(name, "key") {
+			return 1
+		}
+		return 2
+	case "copilot":
+		if strings.Contains(name, "premium") {
+			return 0
+		}
+		return 2
+	case "cursor":
+		switch name {
+		case "monthly", "included", "plan":
+			return 0
+		case "weekly":
+			return 1
+		case "5h":
+			return 3
+		default:
+			return 4
+		}
+	case "gemini":
+		switch name {
+		case "daily":
+			return 0
+		case "weekly":
+			return 1
+		default:
+			return 3
+		}
+	}
+	switch {
+	case name == "weekly" || name == "7d" || (w.WindowSec >= 5*86400 && w.WindowSec <= 10*86400):
+		return 0
+	case name == "monthly" || name == "30d" || (w.WindowSec >= 25*86400 && w.WindowSec <= 35*86400):
+		return 1
+	case name == "daily" || name == "24h" || (w.WindowSec >= 20*3600 && w.WindowSec <= 28*3600):
+		return 2
+	case name == "5h" || name == "session" || name == "rolling" || (w.WindowSec > 0 && w.WindowSec <= 12*3600):
+		return 3
+	default:
+		return 4
+	}
+}
+
+func selectOverviewQuotaWindow(q AccountQuota) (QuotaWindow, bool) {
+	if len(q.Windows) == 0 {
+		return QuotaWindow{}, false
+	}
+	if strings.EqualFold(strings.TrimSpace(q.Provider), "openrouter") {
+		bestIdx := -1
+		for i, w := range q.Windows {
+			if w.Unlimited || w.RemainingUSD == nil {
+				continue
+			}
+			if bestIdx < 0 {
+				bestIdx = i
+				continue
+			}
+			cur := q.Windows[bestIdx]
+			if *w.RemainingUSD < *cur.RemainingUSD ||
+				(*w.RemainingUSD == *cur.RemainingUSD && strings.EqualFold(w.Name, "credits") && !strings.EqualFold(cur.Name, "credits")) {
+				bestIdx = i
+			}
+		}
+		if bestIdx >= 0 {
+			return q.Windows[bestIdx], true
+		}
+	}
+
+	hasUnscoped := false
+	hasGeminiGroup := false
+	hasCopilotPremium := false
+	for _, w := range q.Windows {
+		if strings.TrimSpace(w.Group) == "" {
+			hasUnscoped = true
+		}
+		if strings.Contains(strings.ToLower(w.Group), "gemini") {
+			hasGeminiGroup = true
+		}
+		if strings.Contains(strings.ToLower(w.Name), "premium") {
+			hasCopilotPremium = true
+		}
+	}
+
+	bestIdx := 0
+	bestSec := isSecondaryOverviewWindow(q.Provider, q.Windows[0], hasUnscoped, hasGeminiGroup, hasCopilotPremium)
+	bestCad := overviewWindowCadenceRank(q.Provider, q.Windows[0])
+	bestUnlim := q.Windows[0].Unlimited
+
+	for i := 1; i < len(q.Windows); i++ {
+		w := q.Windows[i]
+		sec := isSecondaryOverviewWindow(q.Provider, w, hasUnscoped, hasGeminiGroup, hasCopilotPremium)
+		cad := overviewWindowCadenceRank(q.Provider, w)
+		unlim := w.Unlimited
+		better := false
+		switch {
+		case sec != bestSec:
+			better = !sec
+		case cad != bestCad:
+			better = cad < bestCad
+		case unlim != bestUnlim:
+			better = !unlim
+		}
+		if better {
+			bestIdx, bestSec, bestCad, bestUnlim = i, sec, cad, unlim
+		}
+	}
+	return q.Windows[bestIdx], true
+}
+
+func overviewWindowDisplayLabel(w QuotaWindow) string {
+	if strings.TrimSpace(w.Group) != "" {
+		g := shortQuotaGroupLabel(w.Group)
+		n := strings.TrimSpace(w.Name)
+		if strings.EqualFold(n, "weekly") {
+			n = "wk"
+		}
+		if g != "" && n != "" {
+			return g + " " + n
+		}
+		if g != "" {
+			return g
+		}
+	}
+	return w.Name
+}
+
+func overviewQuotaCompanionText(q AccountQuota, primary QuotaWindow) string {
+	var parts []string
+	if !primary.Unlimited && primary.Remaining <= 0 && q.Payable != nil && q.Payable.Enabled {
+		parts = append(parts, "PAYG")
+	}
+
+	primaryGroup := strings.ToLower(strings.TrimSpace(primary.Group))
+	primaryCad := overviewWindowCadenceRank(q.Provider, primary)
+
+	// Same-group shorter/longer cadence hint (e.g. 5h when <100%, or monthly on weekly).
+	for _, w := range q.Windows {
+		if len(parts) >= 2 {
+			break
+		}
+		if strings.ToLower(strings.TrimSpace(w.Group)) != primaryGroup {
+			continue
+		}
+		if strings.EqualFold(w.Name, primary.Name) && w.ResetsAt == primary.ResetsAt {
+			continue
+		}
+		if w.Unlimited {
+			continue
+		}
+		name := strings.ToLower(strings.TrimSpace(w.Name))
+		if primaryCad == 0 && (name == "monthly" || name == "30d") {
+			parts = append(parts, fmt.Sprintf("mo %.0f%%", w.Remaining))
+		} else if primaryCad <= 2 && (name == "5h" || name == "session") && w.Remaining < 99.95 {
+			parts = append(parts, fmt.Sprintf("5h %.0f%%", w.Remaining))
+		}
+	}
+
+	// Distinct secondary group weekly/primary hint (e.g. Claude/GPT 0% on agy).
+	if len(parts) < 2 && primaryGroup != "" {
+		bestByGroup := map[string]QuotaWindow{}
+		var groupOrder []string
+		for _, w := range q.Windows {
+			gl := strings.ToLower(strings.TrimSpace(w.Group))
+			if gl == "" || gl == primaryGroup {
+				continue
+			}
+			cur, exists := bestByGroup[gl]
+			if !exists {
+				bestByGroup[gl] = w
+				groupOrder = append(groupOrder, gl)
+				continue
+			}
+			if overviewWindowCadenceRank(q.Provider, w) < overviewWindowCadenceRank(q.Provider, cur) {
+				bestByGroup[gl] = w
+			}
+		}
+		for _, gl := range groupOrder {
+			if len(parts) >= 2 {
+				break
+			}
+			w := bestByGroup[gl]
+			if w.Unlimited {
+				continue
+			}
+			if lbl := shortQuotaGroupLabel(w.Group); lbl != "" {
+				parts = append(parts, fmt.Sprintf("%s %.0f%%", lbl, w.Remaining))
+			}
+		}
+	}
+	return strings.Join(parts, " · ")
+}
+
 func (m *tuiModel) buildStaleQuotaSummary() string {
 	var parts []string
 	for _, q := range m.visibleQuotas() {
@@ -5549,12 +5816,7 @@ func (m *tuiModel) buildStaleQuotaSummary() string {
 			}
 			continue
 		}
-		best := q.Windows[0]
-		for _, w := range q.Windows[1:] {
-			if !w.Unlimited && (best.Unlimited || w.Remaining < best.Remaining) {
-				best = w
-			}
-		}
+		best, _ := selectOverviewQuotaWindow(q)
 		if best.Unlimited {
 			parts = append(parts, label+" unlim")
 		} else {
@@ -5662,12 +5924,8 @@ func (m *tuiModel) buildCompactQuotaLines(innerW, maxRows int, pal tuiPalette) [
 			rows = append(rows, fmt.Sprintf(" %-*s %s%s%s", nameW, truncateRunes(label, nameW), pal.dim, truncateRunes(info, max(8, innerW-nameW-3)), pal.reset))
 			continue
 		}
-		best := q.Windows[0]
-		for _, w := range q.Windows[1:] {
-			if !w.Unlimited && (best.Unlimited || w.Remaining < best.Remaining) {
-				best = w
-			}
-		}
+		best, _ := selectOverviewQuotaWindow(q)
+		winLabel := overviewWindowDisplayLabel(best)
 		if best.Unlimited {
 			bar := pal.green + strings.Repeat("█", barW) + pal.reset
 			if stale {
@@ -5680,13 +5938,19 @@ func (m *tuiModel) buildCompactQuotaLines(innerW, maxRows int, pal tuiPalette) [
 				}
 				rows = append(rows, row)
 			} else {
-				winBudget := max(14, innerW-nameW-barW-11)
+				winBudget := max(10, innerW-nameW-barW-11)
+				winText := truncateRunes(winLabel, winBudget)
+				if comp := overviewQuotaCompanionText(q, best); comp != "" {
+					if rem := winBudget - len([]rune(winText)); rem >= 9 {
+						winText += " · " + truncateRunes(comp, rem-3)
+					}
+				}
 				if stale {
 					rows = append(rows, fmt.Sprintf(" %s%-*s %s  unlim  %s%s", pal.dim, nameW, truncateRunes(label, nameW),
-						bar, pal.dim+truncateRunes(best.Name, winBudget), pal.reset))
+						bar, pal.dim+winText, pal.reset))
 				} else {
 					rows = append(rows, fmt.Sprintf(" %-*s %s  unlim  %s", nameW, truncateRunes(label, nameW),
-						bar, pal.dim+truncateRunes(best.Name, winBudget)+pal.reset))
+						bar, pal.dim+winText+pal.reset))
 				}
 			}
 		} else {
@@ -5715,20 +5979,30 @@ func (m *tuiModel) buildCompactQuotaLines(innerW, maxRows int, pal tuiPalette) [
 				if resetText != "" {
 					reset = " " + pal.dim + resetText + pal.reset
 				}
-				winBudget := max(10, innerW-nameW-barW-len(resetText)-12)
-				winText := truncateRunes(best.Name, winBudget)
+				resetExtra := 0
+				if resetText != "" {
+					resetExtra = 1 + len([]rune(resetText))
+				}
+				avail := max(10, innerW-nameW-barW-10-resetExtra)
+				winText := truncateRunes(winLabel, avail)
 				if best.RemainingUSD != nil {
 					usd := fmt.Sprintf(" $%.2f", *best.RemainingUSD)
-					winText = truncateRunes(best.Name, max(4, winBudget-len(usd))) + usd
+					winText = truncateRunes(winLabel, max(4, avail-len(usd))) + usd
+				}
+				compStr := ""
+				if comp := overviewQuotaCompanionText(q, best); comp != "" {
+					if rem := avail - len([]rune(winText)); rem >= 9 {
+						compStr = " " + pal.dim + "· " + truncateRunes(comp, rem-3) + pal.reset
+					}
 				}
 				if stale {
-					rows = append(rows, fmt.Sprintf(" %s%-*s %s %s%5.1f%% %s%s",
+					rows = append(rows, fmt.Sprintf(" %s%-*s %s %s%5.1f%% %s%s%s",
 						pal.dim, nameW, truncateRunes(label, nameW), meter, pal.dim,
-						best.Remaining, winText+pal.reset, reset))
+						best.Remaining, winText+pal.reset, reset, compStr))
 				} else {
-					rows = append(rows, fmt.Sprintf(" %-*s %s %5.1f%% %s%s",
+					rows = append(rows, fmt.Sprintf(" %-*s %s %5.1f%% %s%s%s",
 						nameW, truncateRunes(label, nameW), meter,
-						best.Remaining, pal.dim+winText+pal.reset, reset))
+						best.Remaining, pal.dim+winText+pal.reset, reset, compStr))
 				}
 			}
 		}
@@ -9118,7 +9392,7 @@ func parseDumpSize(spec string) (int, int, error) {
 func cmdTUI(a *Args) error {
 	cfg := loadConfig(ConfigFile)
 	m := newTuiModel(a, cfg)
-	tr := newUsageTracker(UsageOptions{})
+	tr := newUsageTracker(UsageOptions{AllowNetPriceRefresh: true})
 	now := int64(nowFn())
 	m.snap.now = now
 
@@ -9873,6 +10147,13 @@ func cmdTUI(a *Args) error {
 			startQuotaRefresh(true)
 			startProviderStatusRefresh(true)
 			startOrgCreditsRefresh(true)
+			go func() {
+				defer restoreTerminalOnPanic()
+				t := time.Now().Unix()
+				if _, err := refreshPriceCatalog(tr.opts.CatalogPath, tr.dshHome(), t); err == nil {
+					tr.Scan(t)
+				}
+			}()
 		}
 		if m.inboxNeedsRefresh {
 			m.inboxNeedsRefresh = false

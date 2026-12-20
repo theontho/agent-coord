@@ -36,14 +36,16 @@ const (
 
 // UsageOptions configures root paths for UsageTracker (tests inject temp dirs).
 type UsageOptions struct {
-	StatePath   string
-	HomeDir     string
-	ClaudeDir   string
-	CodexDir    string
-	OpenCodeDir string
-	DSHDir      string
-	ConfigDir   string
-	Retention   int // days; 0 uses usageRetentionDay
+	StatePath            string
+	HomeDir              string
+	ClaudeDir            string
+	CodexDir             string
+	OpenCodeDir          string
+	DSHDir               string
+	ConfigDir            string
+	CatalogPath          string
+	AllowNetPriceRefresh bool
+	Retention            int // days; 0 uses usageRetentionDay
 }
 
 // TrackedFile holds incremental tailing state for one session log file.
@@ -152,6 +154,7 @@ type UsageTracker struct {
 	opts          UsageOptions
 	prices        *PriceTable
 	pricesInfo    os.FileInfo // prices.toml as last read
+	catalogInfo   os.FileInfo // prices_catalog.json as last read
 	pricesID      string
 	state         *UsageState
 	loaded        bool
@@ -173,12 +176,15 @@ func newUsageTracker(opts UsageOptions) *UsageTracker {
 	if opts.StatePath == "" {
 		opts.StatePath = filepath.Join(filepath.Dir(StateFile), "usage.json")
 	}
+	if opts.CatalogPath == "" && opts.StatePath != "" {
+		opts.CatalogPath = filepath.Join(filepath.Dir(opts.StatePath), "prices_catalog.json")
+	}
 	if opts.Retention <= 0 {
 		opts.Retention = usageRetentionDay
 	}
 	return &UsageTracker{
 		opts:    opts,
-		prices:  loadPriceTable(opts.ConfigDir),
+		prices:  loadPriceTableWithCatalog(opts.ConfigDir, opts.CatalogPath),
 		schemas: map[string]*openCodeSchema{},
 	}
 }
@@ -1269,6 +1275,8 @@ func (u *UsageTracker) Scan(now int64) {
 	u.mergeSurfaceStageLocked(stageDSH)
 
 	u.applyAgyMetadataLocked(agyMeta)
+	// Re-apply price catalog if stageDSH just calibrated empirical OpenRouter rates.
+	u.refreshPricesLocked()
 	if needProviderBackfill {
 		u.applyProviderBackfillLocked(backfill)
 		u.state.ProviderBackfill = usageProviderBackfillVersion
@@ -1281,12 +1289,20 @@ func (u *UsageTracker) Scan(now int64) {
 	}
 
 	u.state.Seen.Prune(now - seenRetentionSec)
+	hasUnpriced := false
 	for k, b := range u.state.Buckets {
 		if b.TS < cutoff {
 			delete(u.state.Buckets, k)
 			u.dirty = true
+			continue
+		}
+		if b.Usage.Cost == nil && b.Usage.Total() > 0 {
+			hasUnpriced = true
 		}
 	}
+	allowNetRefresh := u.opts.AllowNetPriceRefresh
+	catalogPath := u.opts.CatalogPath
+	dshDir := u.dshHome()
 	u.lastScan = now
 	wasDirty := u.dirty
 	mayWrite := u.opts.StatePath != "" && locked && !u.readOnly
@@ -1322,6 +1338,9 @@ func (u *UsageTracker) Scan(now int64) {
 			u.lastRollupAt = 0
 			u.mu.Unlock()
 		}
+	}
+	if allowNetRefresh && catalogPath != "" {
+		maybeRefreshPriceCatalogAsync(catalogPath, dshDir, hasUnpriced, now)
 	}
 }
 
@@ -1949,9 +1968,16 @@ func cmdUsage(a *Args) error {
 	cfg := loadConfig(ConfigFile)
 	now := int64(nowFn())
 
+	if a.RefreshPrices {
+		catalogPath := filepath.Join(filepath.Dir(StateFile), "prices_catalog.json")
+		if _, err := refreshPriceCatalog(catalogPath, dshHomeDir(homeDir(), "", true), now); err != nil {
+			return fail("agent-coord usage --refresh-prices: %v", err)
+		}
+	}
+
 	// Linked session-tree (--sessions) and PR attribution (--by pr) views.
 	if a.Sessions || by == "pr" {
-		tr := newUsageTracker(UsageOptions{})
+		tr := newUsageTracker(UsageOptions{AllowNetPriceRefresh: true})
 		tr.Scan(now)
 		jobsDir := filepath.Join(filepath.Dir(StateFile), "jobs")
 		linked := tr.BuildLinkedReport(since, a.FilterAgent, jobsDir, cfg.PRCoordDirs, now)
@@ -1972,7 +1998,7 @@ func cmdUsage(a *Args) error {
 
 	// Side-by-side comparison against bedside's dataset (--bedside-compare).
 	if a.BedsideCompare {
-		tr := newUsageTracker(UsageOptions{})
+		tr := newUsageTracker(UsageOptions{AllowNetPriceRefresh: true})
 		tr.Scan(now)
 		ownRep := tr.Query(since, "agent", a.FilterAgent, false, now)
 		bdir := defaultBedsideAgentsDir(firstNonEmpty(a.BedsideDir, cfg.BedsideDir))
@@ -1992,7 +2018,7 @@ func cmdUsage(a *Args) error {
 
 	// Merge bedside dataset (--bedside) into the report without double-counting.
 	if a.Bedside || a.BedsideDir != "" {
-		tr := newUsageTracker(UsageOptions{})
+		tr := newUsageTracker(UsageOptions{AllowNetPriceRefresh: true})
 		tr.Scan(now)
 		bdir := defaultBedsideAgentsDir(firstNonEmpty(a.BedsideDir, cfg.BedsideDir))
 		ds, err := readBedsideDataset(bdir)
@@ -2013,7 +2039,7 @@ func cmdUsage(a *Args) error {
 	}
 
 	var rep UsageReport
-	if !a.Local {
+	if !a.Local && !a.RefreshPrices {
 		// Try the running service first; fall back to direct local scan if unavailable.
 		req := map[string]any{"op": "usage", "since": since, "by": by, "live": a.Live}
 		if a.FilterAgent != "" {
@@ -2026,7 +2052,7 @@ func cmdUsage(a *Args) error {
 			}
 		}
 	}
-	tr := newUsageTracker(UsageOptions{})
+	tr := newUsageTracker(UsageOptions{AllowNetPriceRefresh: true})
 	tr.Scan(now)
 	rep = tr.Query(since, by, a.FilterAgent, a.Live, now)
 	printUsageReport(&rep, a.JSON, a.Live)

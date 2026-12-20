@@ -1,0 +1,25 @@
+# Example machine deployment inventory for scripts/dev-deploy.
+# Copy to machines.toml (gitignored) and customize for your fleet hosts.
+#
+# Supported fields per [machines.<name>] section:
+#   host    = "local" or an SSH destination (e.g. "user@host.example.net")
+#   os      = Go GOOS ("darwin", "linux", "windows")
+#   arch    = Go GOARCH ("arm64", "amd64")
+#   bin_dir = target install directory (default "~/.local/bin")
+#   restart = "launchd", "systemd", or "none" (default "none")
+#   service = optional unit/label override (defaults to com.theontho.agent-coord
+#             on launchd or agent-coord.service on systemd for agent-coord)
+
+# [machines.my-mac]
+# host = "local"
+# os = "darwin"
+# arch = "arm64"
+# bin_dir = "~/.local/bin"
+# restart = "launchd"
+
+# [machines.my-linux-box]
+# host = "user@linux-box.example.net"
+# os = "linux"
+# arch = "amd64"
+# bin_dir = "~/.local/bin"
+# restart = "systemd"

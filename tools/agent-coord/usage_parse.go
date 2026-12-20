@@ -1304,7 +1304,7 @@ func parsePiLine(line []byte, ctx *ParseCtx, prices *PriceTable, out *ParseOut) 
 			us.Cost = optCost(c, true)
 		}
 		if us.Cost == nil {
-			prices.setEstimate(&us, model, PriceExtra{})
+			prices.setEstimateWithProvider(&us, provider, model, PriceExtra{})
 		}
 		ts := parseUsageTime(v["timestamp"])
 		if ts == 0 {
