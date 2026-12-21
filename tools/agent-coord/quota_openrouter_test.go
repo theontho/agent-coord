@@ -356,9 +356,12 @@ func TestOpenRouterQuotaKeyFile(t *testing.T) {
 	})
 	openRouterKeyEndpoint = "https://openrouter.example/api/v1/key"
 	openRouterCreditsURL = "https://openrouter.example/api/v1/credits"
+	var seenMu sync.Mutex
 	var seenAuth string
 	quotaOpenRouterHTTPDo = func(req *http.Request) (int, []byte, error) {
+		seenMu.Lock()
 		seenAuth = req.Header.Get("Authorization")
+		seenMu.Unlock()
 		if req.URL.Path == "/api/v1/key" {
 			return http.StatusOK, []byte(`{"data":{"usage_daily":1.0}}`), nil
 		}
@@ -366,7 +369,10 @@ func TestOpenRouterQuotaKeyFile(t *testing.T) {
 	}
 	q := fetchOpenRouterQuota("openrouter", &QuotaAccountConfig{KeyFile: keyPath}, 1797511428)
 	assertEq(t, q.Error, "")
-	assertEq(t, seenAuth, "Bearer sk-or-from-file")
+	seenMu.Lock()
+	gotAuth := seenAuth
+	seenMu.Unlock()
+	assertEq(t, gotAuth, "Bearer sk-or-from-file")
 	if len(q.Windows) != 1 || q.Windows[0].Name != "credits" {
 		t.Fatalf("windows = %+v, want credits window", q.Windows)
 	}
@@ -456,18 +462,27 @@ func TestOpenRouterIdentityCreditsFallbackPrecedenceAndMerge(t *testing.T) {
 	writeOpenRouterTestFile(t, keyPath, "sk-or-from-keyfile\n")
 	cfgDir := filepath.Join(dir, "custom-cfg")
 	writeOpenRouterTestFile(t, filepath.Join(cfgDir, "auth.json"), `{"openrouter":{"type":"api_key","key":"sk-or-from-cfgdir"}}`)
+	var seenMu sync.Mutex
 	var seenAuth string
 	quotaOpenRouterHTTPDo = func(req *http.Request) (int, []byte, error) {
+		seenMu.Lock()
 		seenAuth = req.Header.Get("Authorization")
+		seenMu.Unlock()
 		if req.URL.Path == "/api/v1/key" {
 			return http.StatusOK, []byte(`{"data":{"usage_daily":0.1}}`), nil
 		}
 		return http.StatusOK, []byte(`{"data":{"total_credits":10,"total_usage":1}}`), nil
 	}
 	_ = fetchOpenRouterQuota("openrouter-file", &QuotaAccountConfig{Provider: "openrouter", KeyFile: keyPath}, now)
-	assertEq(t, seenAuth, "Bearer sk-or-from-keyfile")
+	seenMu.Lock()
+	gotAuth1 := seenAuth
+	seenMu.Unlock()
+	assertEq(t, gotAuth1, "Bearer sk-or-from-keyfile")
 	_ = fetchOpenRouterQuota("openrouter-dir", &QuotaAccountConfig{Provider: "openrouter", ConfigDir: cfgDir}, now)
-	assertEq(t, seenAuth, "Bearer sk-or-from-cfgdir")
+	seenMu.Lock()
+	gotAuth2 := seenAuth
+	seenMu.Unlock()
+	assertEq(t, gotAuth2, "Bearer sk-or-from-cfgdir")
 
 	// localQuotaIdentity for openrouter returns key-<12hex>, and preserves cached human labels.
 	tgt := quotaTarget{name: "openrouter-file", provider: "openrouter", cfg: &QuotaAccountConfig{Provider: "openrouter", KeyFile: keyPath}}
