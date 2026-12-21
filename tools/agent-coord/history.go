@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 // Records here are JSON objects decoded into map[string]any: numbers are
@@ -49,18 +51,66 @@ func historyFiles(path string) []string {
 	if path == "" {
 		path = HistoryFile
 	}
-	var files []string
-	for n := HistoryKeep; n >= 1; n-- {
-		files = append(files, fmt.Sprintf("%s.%d", path, n))
-	}
-	files = append(files, path)
 	var out []string
-	for _, f := range files {
-		if _, err := os.Stat(f); err == nil {
-			out = append(out, f)
+	for n := HistoryKeep; n >= 1; n-- {
+		for _, ext := range []string{".zst", ".gz", ""} {
+			cand := fmt.Sprintf("%s.%d%s", path, n, ext)
+			if _, err := os.Stat(cand); err == nil {
+				out = append(out, cand)
+				break
+			}
 		}
 	}
+	if _, err := os.Stat(path); err == nil {
+		out = append(out, path)
+	}
 	return out
+}
+
+type historyReadCloser struct {
+	io.Reader
+	closers []func() error
+}
+
+func (h *historyReadCloser) Close() error {
+	var firstErr error
+	for _, fn := range h.closers {
+		if err := fn(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+func openHistoryFile(name string) (io.ReadCloser, error) {
+	f, err := os.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	switch {
+	case strings.HasSuffix(name, ".zst"), strings.HasSuffix(name, ".zstd"):
+		dec, err := zstd.NewReader(f, zstd.WithDecoderConcurrency(1))
+		if err != nil {
+			f.Close()
+			return nil, err
+		}
+		return &historyReadCloser{
+			Reader:  dec,
+			closers: []func() error{func() error { dec.Close(); return nil }, f.Close},
+		}, nil
+	case strings.HasSuffix(name, ".gz"):
+		gz, err := gzip.NewReader(f)
+		if err != nil {
+			f.Close()
+			return nil, err
+		}
+		return &historyReadCloser{
+			Reader:  gz,
+			closers: []func() error{gz.Close, f.Close},
+		}, nil
+	default:
+		return f, nil
+	}
 }
 
 // readHistory returns the events at or after since, oldest first.
@@ -75,25 +125,53 @@ func readHistory(since float64, path string) []map[string]any {
 // whole history without holding it in memory. Lines that do not parse are
 // skipped.
 func eachHistory(since float64, path string, fn func(map[string]any)) {
+	eachHistoryFiltered(since, path, nil, fn)
+}
+
+// eachHistoryFiltered calls fn with each event at or after since whose raw
+// JSON line contains at least one substring in wantAny (or all lines when
+// wantAny is empty). Rotated files whose mtime is older than since are skipped
+// when nowFn tracks wall clock.
+func eachHistoryFiltered(since float64, path string, wantAny [][]byte, fn func(map[string]any)) {
+	activePath := path
+	if activePath == "" {
+		activePath = HistoryFile
+	}
+	useMtimeSkip := since > 0 && math.Abs(nowFn()-float64(time.Now().Unix())) < 300
 	for _, name := range historyFiles(path) {
-		f, err := os.Open(name)
+		if useMtimeSkip && name != activePath {
+			if fi, err := os.Stat(name); err == nil && float64(fi.ModTime().Unix())+60 < since {
+				continue
+			}
+		}
+		rc, err := openHistoryFile(name)
 		if err != nil {
 			continue
 		}
-		r := bufio.NewReaderSize(f, 64*1024)
+		r := bufio.NewReaderSize(rc, 64*1024)
 		for {
 			line, err := r.ReadBytes('\n')
-			if len(bytes.TrimSpace(line)) > 0 {
-				var event map[string]any
-				if json.Unmarshal(line, &event) == nil && event != nil && numOr(event, "time", 0) >= since {
-					fn(event)
+			trimmed := bytes.TrimSpace(line)
+			if len(trimmed) > 0 {
+				want := len(wantAny) == 0
+				for _, sub := range wantAny {
+					if bytes.Contains(trimmed, sub) {
+						want = true
+						break
+					}
+				}
+				if want {
+					var event map[string]any
+					if json.Unmarshal(trimmed, &event) == nil && event != nil && numOr(event, "time", 0) >= since {
+						fn(event)
+					}
 				}
 			}
 			if err != nil {
 				break
 			}
 		}
-		f.Close()
+		rc.Close()
 	}
 }
 

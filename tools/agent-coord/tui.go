@@ -5732,7 +5732,7 @@ func overviewWindowDisplayLabel(w QuotaWindow) string {
 	return w.Name
 }
 
-func overviewQuotaCompanionText(q AccountQuota, primary QuotaWindow) string {
+func overviewQuotaCompanionParts(q AccountQuota, primary QuotaWindow) []string {
 	var parts []string
 	if !primary.Unlimited && primary.Remaining <= 0 && q.Payable != nil && q.Payable.Enabled {
 		parts = append(parts, "PAYG")
@@ -5795,7 +5795,31 @@ func overviewQuotaCompanionText(q AccountQuota, primary QuotaWindow) string {
 			}
 		}
 	}
-	return strings.Join(parts, " · ")
+	return parts
+}
+
+func overviewQuotaCompanionText(q AccountQuota, primary QuotaWindow) string {
+	return strings.Join(overviewQuotaCompanionParts(q, primary), " · ")
+}
+
+func fitOverviewCompanionSegments(parts []string, budget int) string {
+	var fit []string
+	used := 0
+	for _, p := range parts {
+		if p == "" {
+			continue
+		}
+		add := utf8.RuneCountInString(p)
+		if len(fit) > 0 {
+			add += 3 // " · "
+		}
+		if used+add > budget {
+			break
+		}
+		fit = append(fit, p)
+		used += add
+	}
+	return strings.Join(fit, " · ")
 }
 
 func (m *tuiModel) buildStaleQuotaSummary() string {
@@ -5940,9 +5964,11 @@ func (m *tuiModel) buildCompactQuotaLines(innerW, maxRows int, pal tuiPalette) [
 			} else {
 				winBudget := max(10, innerW-nameW-barW-11)
 				winText := truncateRunes(winLabel, winBudget)
-				if comp := overviewQuotaCompanionText(q, best); comp != "" {
-					if rem := winBudget - len([]rune(winText)); rem >= 9 {
-						winText += " · " + truncateRunes(comp, rem-3)
+				if parts := overviewQuotaCompanionParts(q, best); len(parts) > 0 {
+					if rem := winBudget - utf8.RuneCountInString(winText); rem > 3 {
+						if fitted := fitOverviewCompanionSegments(parts, rem-3); fitted != "" {
+							winText += " · " + fitted
+						}
 					}
 				}
 				if stale {
@@ -5990,9 +6016,11 @@ func (m *tuiModel) buildCompactQuotaLines(innerW, maxRows int, pal tuiPalette) [
 					winText = truncateRunes(winLabel, max(4, avail-len(usd))) + usd
 				}
 				compStr := ""
-				if comp := overviewQuotaCompanionText(q, best); comp != "" {
-					if rem := avail - len([]rune(winText)); rem >= 9 {
-						compStr = " " + pal.dim + "· " + truncateRunes(comp, rem-3) + pal.reset
+				if parts := overviewQuotaCompanionParts(q, best); len(parts) > 0 {
+					if rem := avail - utf8.RuneCountInString(winText); rem > 3 {
+						if fitted := fitOverviewCompanionSegments(parts, rem-3); fitted != "" {
+							compStr = " " + pal.dim + "· " + fitted + pal.reset
+						}
 					}
 				}
 				if stale {

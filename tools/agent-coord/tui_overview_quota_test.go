@@ -205,13 +205,21 @@ func TestOverviewQuotaRenderingAndWidthSafety(t *testing.T) {
 		}
 	}
 
-	// Check visible rune widths across narrow, compact, medium, and wide panels.
-	for _, innerW := range []int{32, 46, 70, 95} {
+	// Check visible rune widths across narrow, compact, medium, and wide panels,
+	// and ensure companion hints are never clipped mid-word (e.g. "· Claud").
+	for _, innerW := range []int{32, 46, 70, 76, 95} {
 		lines := m.buildCompactQuotaLines(innerW, 8, pal)
 		for _, line := range lines {
 			plain := stripANSI(line)
 			if w := utf8.RuneCountInString(plain); w > innerW {
 				t.Errorf("innerW=%d line overflow (%d > %d): %q", innerW, w, innerW, plain)
+			}
+			if strings.Contains(plain, "· Claud") && !strings.Contains(plain, "Claude/GPT") {
+				t.Errorf("innerW=%d clipped companion segment mid-word: %q", innerW, plain)
+			}
+			if strings.Contains(plain, "· ") && !strings.Contains(plain, "Claude/GPT") &&
+				!strings.Contains(plain, "5h ") && !strings.Contains(plain, "mo ") && !strings.Contains(plain, "PAYG") {
+				t.Errorf("innerW=%d rendered partial companion segment: %q", innerW, plain)
 			}
 		}
 	}

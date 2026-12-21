@@ -3126,8 +3126,12 @@ func (c *FleetCache) LoadRollupsFromDisk() map[string]UsageRollup {
 		if c.rollups == nil {
 			c.rollups = map[string]fleetRollupEntry{}
 		}
+		maxAgeSec := int64(fleetRollupMaxStaleAge.Seconds())
 		for host, r := range cached.Hosts {
 			if r.Version != usageRollupVersion {
+				continue
+			}
+			if cached.UpdatedAt > 0 && r.GeneratedAt > 0 && cached.UpdatedAt-r.GeneratedAt > maxAgeSec {
 				continue
 			}
 			if prev, exists := c.rollups[host]; !exists || r.GeneratedAt > prev.rollup.GeneratedAt {
@@ -3598,6 +3602,17 @@ func (c *FleetCache) Get(ctx context.Context, cfg *ElasticConfig, opts FleetOpti
 						stale:     false,
 					}
 				}
+				adHocExplicit := strings.TrimSpace(opts.ExplicitHosts) != ""
+				maxStaleSec := int64(fleetRollupMaxStaleAge.Seconds())
+				for h, e := range c.rollups {
+					if e.rollup.GeneratedAt > 0 && nowDone.Unix()-e.rollup.GeneratedAt > maxStaleSec {
+						delete(c.rollups, h)
+						continue
+					}
+					if !adHocExplicit && len(hosts) > 0 && !fleetRollupMatchesConfiguredHost(h, hosts, snap.Hosts) {
+						delete(c.rollups, h)
+					}
+				}
 				// Preserve unfiltered allLive if an existing fresh base had it and
 				// this snapshot came from a filtered sub-24h query.
 				baseSnap := snap
@@ -3636,6 +3651,26 @@ func (c *FleetCache) Get(ctx context.Context, cfg *ElasticConfig, opts FleetOpti
 	}()
 
 	return c.waitFlight(ctx, f)
+}
+
+const fleetRollupMaxStaleAge = 7 * 24 * time.Hour
+
+func fleetRollupMatchesConfiguredHost(cachedHost string, configuredHosts []string, snapHosts []FleetHostSummary) bool {
+	localHost := LocalHostLabel()
+	for _, h := range configuredHosts {
+		if fleetHostsMatch(cachedHost, h) {
+			return true
+		}
+		if isLocalFleetTarget(h) && fleetHostsMatch(cachedHost, localHost) {
+			return true
+		}
+	}
+	for _, sh := range snapHosts {
+		if fleetHostsMatch(cachedHost, sh.Host) {
+			return true
+		}
+	}
+	return false
 }
 
 // waitFlight returns f's snapshot, or an empty one when ctx ends first. The

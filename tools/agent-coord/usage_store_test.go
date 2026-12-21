@@ -221,3 +221,77 @@ func TestUsageStateReadsExistingFile(t *testing.T) {
 		t.Fatalf("turns = %d, want 1", n)
 	}
 }
+
+func TestUsageColdHotSplitAndReprice(t *testing.T) {
+	u, opts := storeTestTracker(t)
+	coldTS := int64(storeTestNow - 72*3600)
+	hotTS := int64(storeTestNow - 60)
+	// Seed a cold (>48h) Claude session and a hot session.
+	claudeDir := filepath.Join(opts.ClaudeDir, "projects", "p1")
+	if err := os.MkdirAll(claudeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	coldPath := filepath.Join(claudeDir, "cold-s1.jsonl")
+	coldLine := fmt.Sprintf(`{"type":"assistant","timestamp":%q,"sessionId":"cold-s1","requestId":"rc1","message":{"id":"mc1","model":"claude-sonnet-4-5","usage":{"input_tokens":1000,"output_tokens":100}}}`+"\n",
+		time.Unix(coldTS, 0).UTC().Format(time.RFC3339))
+	if err := os.WriteFile(coldPath, []byte(coldLine), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	logTurn(t, opts, "hot-s1", 1)
+
+	u.Scan(storeTestNow)
+
+	coldPathFile := usageColdPathForState(opts.StatePath)
+	coldInfo1, err := os.Stat(coldPathFile)
+	if err != nil {
+		t.Fatalf("expected %s to exist: %v", coldPathFile, err)
+	}
+	// Verify hot usage.json only contains hot buckets while readUsageState returns both.
+	hotOnly, _, err := readUsageHotState(opts.StatePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hotOnly.Buckets) != 1 {
+		t.Fatalf("hot bucket count = %d, want 1", len(hotOnly.Buckets))
+	}
+	merged, _, err := readUsageState(opts.StatePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(merged.Buckets) != 2 {
+		t.Fatalf("merged bucket count = %d, want 2", len(merged.Buckets))
+	}
+	_ = hotTS
+
+	// Append only a hot turn; usage-cold.json.zst must NOT be rewritten.
+	time.Sleep(20 * time.Millisecond)
+	logTurn(t, opts, "hot-s1", 2)
+	u.Scan(storeTestNow + 30)
+	coldInfo2, err := os.Stat(coldPathFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !coldInfo1.ModTime().Equal(coldInfo2.ModTime()) || coldInfo1.Size() != coldInfo2.Size() {
+		t.Fatalf("hot-only scan rewrote cold archive: before=(%d,%v) after=(%d,%v)",
+			coldInfo1.Size(), coldInfo1.ModTime(), coldInfo2.Size(), coldInfo2.ModTime())
+	}
+	if got := savedTurns(t, opts); got != 3 {
+		t.Fatalf("savedTurns = %d, want 3", got)
+	}
+
+	// Update prices.toml and verify cold bucket is repriced on disk.
+	cfgDir := opts.ConfigDir
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "prices.toml"), []byte("[models]\n\"claude-sonnet-4-5\" = [10, 50, 1]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	u2 := newUsageTracker(opts)
+	u2.Scan(storeTestNow + 60)
+	rep := u2.Query(30*86400, "agent", "", false, storeTestNow+60)
+	// cold: 1000*10/1e6 + 100*50/1e6 = 0.015; hot (2 turns): 2*(100*10/1e6 + 10*50/1e6) = 0.003 => total 0.018
+	if rep.Totals.Cost == nil || *rep.Totals.Cost < 0.0179 || *rep.Totals.Cost > 0.0181 {
+		t.Fatalf("repriced total cost = %v, want ~0.018", rep.Totals.Cost)
+	}
+}

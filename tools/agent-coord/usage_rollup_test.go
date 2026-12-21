@@ -1281,3 +1281,81 @@ func BenchmarkBuildUsageRollup(b *testing.B) {
 		}
 	}
 }
+
+func TestFleetRollupCachePrunesStaleAndUnconfiguredHosts(t *testing.T) {
+	dir := t.TempDir()
+	cachePath := filepath.Join(dir, "fleet-rollup-cache.json")
+	now := time.Now().Unix()
+
+	// Seed disk cache with an obsolete host ("MacBookPro") and an expired host (>7d old),
+	// plus an active configured host ("lin-omarchy").
+	seed := FleetRollupCacheFile{
+		Version:   fleetRollupCacheVersion,
+		UpdatedAt: now - 300,
+		Hosts: map[string]UsageRollup{
+			"MacBookPro": {
+				Version:     usageRollupVersion,
+				GeneratedAt: now - 3600,
+				Host:        "MacBookPro",
+			},
+			"very-old-box": {
+				Version:     usageRollupVersion,
+				GeneratedAt: now - 10*86400,
+				Host:        "very-old-box",
+			},
+			"lin-omarchy": {
+				Version:     usageRollupVersion,
+				GeneratedAt: now - 60,
+				Host:        "lin-omarchy",
+			},
+		},
+	}
+	if err := SaveFleetRollupCache(cachePath, seed); err != nil {
+		t.Fatal(err)
+	}
+
+	fc := NewFleetCache(30 * time.Second)
+	fc.EnableRollupDiskCache(cachePath)
+	loaded := fc.LoadRollupsFromDisk()
+	if _, ok := loaded["very-old-box"]; ok {
+		t.Fatalf("expected >7d stale entry to be skipped on disk load, got %+v", loaded)
+	}
+	if _, ok := loaded["MacBookPro"]; !ok {
+		t.Fatalf("expected recent MacBookPro on initial disk load before refresh, got %+v", loaded)
+	}
+
+	setConst(t, &fleetLocalCollectFn, func(_ context.Context, _ *ElasticConfig, _ FleetOptions, n int64) fleetHostResult {
+		return fleetHostResult{
+			summary: FleetHostSummary{Host: "local-box", Online: true},
+			rollup: &UsageRollup{
+				Version:     usageRollupVersion,
+				GeneratedAt: n,
+				Host:        "local-box",
+			},
+		}
+	})
+	setConst(t, &fleetSSHRunFn, func(_ context.Context, host string, _ ...string) ([]byte, error) {
+		return []byte(`{"status":{"capacity":{"cores":8,"mem":1},"free":{"cores":8,"mem":1}},"rollup":{"version":1,"generated_at":` + fmt.Sprintf("%d", now) + `,"host":"` + host + `"}}`), nil
+	})
+
+	cfg := &ElasticConfig{}
+	fc.Get(context.Background(), cfg, FleetOptions{
+		Hosts:   []string{"local", "lin-omarchy"},
+		Now:     now,
+		Timeout: 5 * time.Second,
+	})
+
+	saved, ok := LoadFleetRollupCache(cachePath)
+	if !ok {
+		t.Fatal("expected saved fleet-rollup-cache.json")
+	}
+	if _, ok := saved.Hosts["MacBookPro"]; ok {
+		t.Fatalf("expected unconfigured MacBookPro to be pruned from fleet-rollup-cache.json, got %+v", saved.Hosts)
+	}
+	if _, ok := saved.Hosts["very-old-box"]; ok {
+		t.Fatalf("expected expired very-old-box to be pruned, got %+v", saved.Hosts)
+	}
+	if _, ok := saved.Hosts["lin-omarchy"]; !ok {
+		t.Fatalf("expected active configured host lin-omarchy to remain, got %+v", saved.Hosts)
+	}
+}

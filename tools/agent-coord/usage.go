@@ -160,7 +160,10 @@ type UsageTracker struct {
 	loaded        bool
 	dirty         bool
 	fileInfo      os.FileInfo // usage.json as last read or written; nil if missing
-	readOnly      bool        // usage.json can't be read and must not be replaced
+	coldFileInfo  os.FileInfo // usage-cold.json.zst as last read or written; nil if missing
+	coldCutoff    int64       // buckets with TS < coldCutoff live in usage-cold.json.zst
+	coldDirty     bool
+	readOnly      bool // usage.json can't be read and must not be replaced
 	lastScan      int64
 	lastRollupAt  int64
 	schemas       map[string]*openCodeSchema
@@ -236,25 +239,139 @@ func writeUsageStateAtomic(path string, data []byte) error {
 	return nil
 }
 
-func (u *UsageTracker) saveLocked() {
+type usageSavePlan struct {
+	statePath string
+	stateData []byte
+	coldPath  string
+	coldData  []byte
+	cutoff    int64
+	saveCold  bool
+}
+
+func (u *UsageTracker) prepareUsageSaveLocked(now int64) (usageSavePlan, bool) {
 	if !u.dirty || u.opts.StatePath == "" || u.readOnly {
-		return
+		return usageSavePlan{}, false
 	}
-	data, err := json.Marshal(u.state)
+	if now <= 0 {
+		now = u.lastScan
+	}
+	if now <= 0 {
+		now = time.Now().Unix()
+	}
+	var desiredCutoff int64
+	if now > usageColdAgeSec {
+		desiredCutoff = ((now - usageColdAgeSec) / usageBucketSec) * usageBucketSec
+	}
+	targetCutoff := u.coldCutoff
+	saveCold := u.coldDirty
+	if desiredCutoff > 0 && (u.coldCutoff == 0 || desiredCutoff-u.coldCutoff >= usageColdRollIntervalSec) {
+		inGap := false
+		for _, b := range u.state.Buckets {
+			if b != nil && b.TS < desiredCutoff && (u.coldCutoff == 0 || b.TS >= u.coldCutoff) {
+				inGap = true
+				break
+			}
+		}
+		if inGap {
+			targetCutoff = desiredCutoff
+			saveCold = true
+		}
+	}
+
+	hotBuckets := u.state.Buckets
+	var coldData []byte
+	if targetCutoff > 0 {
+		hotBuckets = make(map[string]*UsageBucket, len(u.state.Buckets))
+		var coldBuckets map[string]*UsageBucket
+		if saveCold || u.coldFileInfo == nil {
+			coldBuckets = make(map[string]*UsageBucket)
+		}
+		for k, b := range u.state.Buckets {
+			if b == nil {
+				continue
+			}
+			if b.TS < targetCutoff {
+				if coldBuckets != nil {
+					coldBuckets[k] = b
+				}
+			} else {
+				hotBuckets[k] = b
+			}
+		}
+		if coldBuckets != nil && (len(coldBuckets) > 0 || u.coldFileInfo != nil) {
+			encoded, err := encodeUsageColdState(coldBuckets)
+			if err != nil {
+				warnf("cold usage encode failed: %v", err)
+				hotBuckets = u.state.Buckets
+				saveCold = false
+				targetCutoff = u.coldCutoff
+			} else {
+				coldData = encoded
+				saveCold = true
+			}
+		} else {
+			saveCold = false
+			if u.coldFileInfo == nil && len(hotBuckets) == len(u.state.Buckets) {
+				targetCutoff = 0
+			}
+		}
+	}
+
+	hotState := *u.state
+	hotState.Buckets = hotBuckets
+	data, err := json.Marshal(&hotState)
 	if err != nil {
 		warnf("usage state marshal failed: %v", err)
-		return
+		return usageSavePlan{}, false
 	}
-	if err := writeUsageStateAtomic(u.opts.StatePath, data); err != nil {
-		warnf("usage state save failed: %v", err)
-		return
+	return usageSavePlan{
+		statePath: u.opts.StatePath,
+		stateData: data,
+		coldPath:  usageColdPathForState(u.opts.StatePath),
+		coldData:  coldData,
+		cutoff:    targetCutoff,
+		saveCold:  saveCold,
+	}, true
+}
+
+func writeUsageSavePlan(plan usageSavePlan) (hotInfo, coldInfo os.FileInfo, coldWritten bool, err error) {
+	// Crash-safe write order: write immutable cold archive BEFORE hot usage.json
+	// so hot keys still win on collision if a crash occurs between writes.
+	if plan.saveCold && len(plan.coldData) > 0 && plan.coldPath != "" {
+		if err = writeUsageStateAtomic(plan.coldPath, plan.coldData); err != nil {
+			return nil, nil, false, err
+		}
+		coldWritten = true
+		coldInfo, _ = os.Stat(plan.coldPath)
 	}
-	u.dirty = false
-	u.fileInfo, _ = os.Stat(u.opts.StatePath)
+	if err = writeUsageStateAtomic(plan.statePath, plan.stateData); err != nil {
+		return nil, coldInfo, coldWritten, err
+	}
+	hotInfo, err = os.Stat(plan.statePath)
+	return hotInfo, coldInfo, coldWritten, err
+}
+
+func (u *UsageTracker) saveLocked() {
 	now := u.lastScan
 	if now <= 0 {
 		now = time.Now().Unix()
 	}
+	plan, ok := u.prepareUsageSaveLocked(now)
+	if !ok {
+		return
+	}
+	hotInfo, coldInfo, coldWritten, err := writeUsageSavePlan(plan)
+	if coldWritten {
+		u.coldFileInfo = coldInfo
+		u.coldCutoff = plan.cutoff
+		u.coldDirty = false
+	}
+	if err != nil {
+		warnf("usage state save failed: %v", err)
+		return
+	}
+	u.dirty = false
+	u.fileInfo = hotInfo
 	rollup := BuildUsageRollup(u.state.Buckets, LocalHostLabel(), now)
 	if err := SaveUsageRollup(usageRollupPathForState(u.opts.StatePath), rollup); err == nil {
 		u.lastRollupAt = now
@@ -386,6 +503,9 @@ func (u *UsageTracker) addBucketWithProviderLocked(ts int64, kind, provider, mod
 	}
 	b.Usage.Add(us)
 	u.dirty = true
+	if u.coldCutoff > 0 && bts < u.coldCutoff {
+		u.coldDirty = true
+	}
 }
 
 func (u *UsageTracker) recordLimitLocked(lim LocalLimit) {
@@ -843,6 +963,9 @@ func (u *UsageTracker) applyProviderBackfillLocked(data providerBackfillData) {
 	if len(data.reparsed) == 0 {
 		return
 	}
+	if u.coldCutoff > 0 {
+		u.coldDirty = true
+	}
 	existingByBase := make(map[backfillBaseKey][]string, len(u.state.Buckets))
 	for _, k := range sortedKeys(u.state.Buckets) {
 		b := u.state.Buckets[k]
@@ -980,6 +1103,9 @@ func (u *UsageTracker) mergeSurfaceStageLocked(stage surfaceStage) {
 			existing.Usage.Add(b.Usage)
 		} else {
 			u.state.Buckets[k] = b
+		}
+		if u.coldCutoff > 0 && b.TS < u.coldCutoff {
+			u.coldDirty = true
 		}
 	}
 	if len(tr.state.Seen.Keys) > 0 {
@@ -1260,9 +1386,9 @@ func (u *UsageTracker) Scan(now int64) {
 
 	// Phase 3 (brief lock): Merge surface results in deterministic order, apply
 	// agy metadata, apply one-time provider backfill, prune expired entries,
-	// and marshal state if dirty.
-	var savePath string
-	var saveData []byte
+	// and prepare atomic state writes if dirty.
+	var savePlan usageSavePlan
+	wantSaveState := false
 	var saveRollupPath string
 	var saveRollup UsageRollup
 	wantSaveRollup := false
@@ -1292,6 +1418,9 @@ func (u *UsageTracker) Scan(now int64) {
 	hasUnpriced := false
 	for k, b := range u.state.Buckets {
 		if b.TS < cutoff {
+			if u.coldCutoff > 0 && b.TS < u.coldCutoff {
+				u.coldDirty = true
+			}
 			delete(u.state.Buckets, k)
 			u.dirty = true
 			continue
@@ -1307,12 +1436,13 @@ func (u *UsageTracker) Scan(now int64) {
 	wasDirty := u.dirty
 	mayWrite := u.opts.StatePath != "" && locked && !u.readOnly
 	if u.dirty && mayWrite {
-		if data, err := json.Marshal(u.state); err != nil {
-			warnf("usage state marshal failed: %v", err)
-		} else {
-			savePath = u.opts.StatePath
-			saveData = data
+		if plan, ok := u.prepareUsageSaveLocked(now); ok {
+			savePlan = plan
+			wantSaveState = true
 			u.dirty = false
+			if plan.saveCold {
+				u.coldDirty = false
+			}
 		}
 	}
 	if mayWrite && (wasDirty || u.lastRollupAt == 0 || now-u.lastRollupAt >= 60) {
@@ -1324,13 +1454,23 @@ func (u *UsageTracker) Scan(now int64) {
 	u.mu.Unlock()
 
 	// Phase 4 (outside u.mu): Atomic state and rollup writes on disk.
-	if len(saveData) > 0 {
-		if err := u.saveState(savePath, saveData); err != nil {
-			warnf("usage state save failed: %v", err)
-			u.mu.Lock()
-			u.dirty = true
-			u.mu.Unlock()
+	if wantSaveState {
+		hotInfo, coldInfo, coldWritten, err := writeUsageSavePlan(savePlan)
+		u.mu.Lock()
+		if coldWritten {
+			u.coldFileInfo = coldInfo
+			u.coldCutoff = savePlan.cutoff
 		}
+		if err != nil {
+			warnf("usage state save failed: %v", err)
+			u.dirty = true
+			if savePlan.saveCold && !coldWritten {
+				u.coldDirty = true
+			}
+		} else {
+			u.fileInfo = hotInfo
+		}
+		u.mu.Unlock()
 	}
 	if wantSaveRollup {
 		if err := SaveUsageRollup(saveRollupPath, saveRollup); err != nil {

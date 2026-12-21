@@ -3,11 +3,14 @@ package main
 // Coordinator tests, part 2: a stuck head through history rotation.
 
 import (
+	"compress/gzip"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
 	"testing"
+	"time"
 )
 
 var stuckWait = StuckAfter + 1
@@ -687,9 +690,12 @@ func TestHistoryRotatesBySize(t *testing.T) {
 	for _, p := range files {
 		names = append(names, filepath.Base(p))
 	}
-	eqStrings(t, names, []string{"history.jsonl.2", "history.jsonl.1", "history.jsonl"})
+	eqStrings(t, names, []string{"history.jsonl.2.zst", "history.jsonl.1.zst", "history.jsonl"})
 	if _, err := os.Stat(path + ".3"); err == nil {
 		t.Fatal("history.jsonl.3 exists")
+	}
+	if _, err := os.Stat(path + ".3.zst"); err == nil {
+		t.Fatal("history.jsonl.3.zst exists")
 	}
 	for _, p := range files {
 		if st, _ := os.Stat(p); st.Size() >= 2000+500 {
@@ -705,4 +711,84 @@ func TestHistoryRotatesBySize(t *testing.T) {
 		t.Fatal("history times not in order")
 	}
 	assertEq(t, events[len(events)-1]["event"], any("ended"))
+}
+
+func TestHistoryMixedCompressionAndPrefilter(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "history.jsonl")
+	setConst(t, &HistoryKeep, 3)
+
+	now := float64(time.Now().Unix())
+	oldTS := now - 10*86400
+	midTS := now - 2*86400
+	curTS := now - 60
+
+	// Slot 3: old plain .3 with old mtime (should be skipped when since > oldTS+60).
+	line3 := fmt.Sprintf(`{"event":"alert","kind":"old","time":%.0f}`+"\n", oldTS)
+	if err := os.WriteFile(path+".3", []byte(line3), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldMtime := time.Unix(int64(oldTS), 0)
+	if err := os.Chtimes(path+".3", oldMtime, oldMtime); err != nil {
+		t.Fatal(err)
+	}
+
+	// Slot 2: gzipped .2.gz containing a noise event and a waiting+ended pair.
+	line2 := fmt.Sprintf(`{"event":"requested","id":"L1","time":%.0f}`+"\n"+
+		`{"event":"waiting","id":"L1","kind":"line","time":%.0f}`+"\n"+
+		`{"event":"ended","id":"L1","agent":"a","label":"b","cores":1,"mem":1,"wait":5,"run":10,"time":%.0f}`+"\n",
+		midTS-20, midTS-10, midTS)
+	f2, err := os.OpenFile(path+".2.gz", os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gz := gzip.NewWriter(f2)
+	if _, err := gz.Write([]byte(line2)); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f2.Close()
+
+	// Slot 1: zstd-compressed .1.zst containing an alert.
+	tmp1 := path + ".1.plain"
+	line1 := fmt.Sprintf(`{"event":"alert-cleared","kind":"idle","time":%.0f}`+"\n", midTS+60)
+	if err := os.WriteFile(tmp1, []byte(line1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := compressFileZstd(tmp1, path+".1.zst"); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(tmp1)
+
+	// Active file: recent alert.
+	lineCur := fmt.Sprintf(`{"event":"alert","kind":"stall","time":%.0f}`+"\n", curTS)
+	if err := os.WriteFile(path, []byte(lineCur), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	files := historyFiles(path)
+	var baseNames []string
+	for _, f := range files {
+		baseNames = append(baseNames, filepath.Base(f))
+	}
+	eqStrings(t, baseNames, []string{"history.jsonl.3", "history.jsonl.2.gz", "history.jsonl.1.zst", "history.jsonl"})
+
+	// Mtime skip drops .3, and prefilter selects only alert/alert-cleared events.
+	var alertKinds []string
+	eachHistoryFiltered(now-5*86400, path, [][]byte{[]byte(`"alert`)}, func(e map[string]any) {
+		alertKinds = append(alertKinds, str(e["kind"]))
+	})
+	eqStrings(t, alertKinds, []string{"idle", "stall"})
+
+	// Prefilter for jobs captures both waiting and ended from .2.gz.
+	var jobEvents []map[string]any
+	eachHistoryFiltered(now-5*86400, path, [][]byte{[]byte(`"ended"`), []byte(`"waiting"`)}, func(e map[string]any) {
+		jobEvents = append(jobEvents, e)
+	})
+	jobs := jobsFromHistory(jobEvents)
+	if len(jobs) != 1 || str(jobs[0]["id"]) != "L1" || str(jobs[0]["wk"]) != "line" {
+		t.Fatalf("jobsFromHistory = %+v, want L1 with wait kind line", jobs)
+	}
 }

@@ -130,11 +130,11 @@ func loadLocalAlertHistoryCached(cutoff float64, shortLocal string) []TuiAlertIt
 		return out
 	}
 	var all []TuiAlertItem
-	for _, e := range readHistoryFn(cutoff, "") {
+	eachHistoryFiltered(cutoff, "", [][]byte{[]byte(`"alert`)}, func(e map[string]any) {
 		if item, ok := alertHistoryItemFromMap(e, shortLocal); ok {
 			all = append(all, item)
 		}
-	}
+	})
 	alertHistoryCache.histPath = histPath
 	alertHistoryCache.stamps = stamps
 	alertHistoryCache.minCutoff = cutoff

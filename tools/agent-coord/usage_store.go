@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 // Reading and replacing usage.json. Logs get deleted, so the file can hold
@@ -96,40 +98,126 @@ func normalizeUsageBuckets(buckets map[string]*UsageBucket) (map[string]*UsageBu
 	return out, changed
 }
 
-// readUsageState reads path. A missing file gives an empty state and nil info.
+const (
+	// usageColdAgeSec moves immutable 15-minute buckets older than 48h into a
+	// separate zstd-compressed file so hot scans don't rewrite years of history.
+	usageColdAgeSec = 48 * 3600
+	// usageColdRollIntervalSec rolls the cold boundary forward at most every 6h.
+	usageColdRollIntervalSec = 6 * 3600
+)
+
+type usageColdState struct {
+	Version int                     `json:"version"`
+	Buckets map[string]*UsageBucket `json:"buckets"`
+}
+
+func usageColdPathForState(statePath string) string {
+	if statePath == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(statePath), "usage-cold.json.zst")
+}
+
+func encodeUsageColdState(buckets map[string]*UsageBucket) ([]byte, error) {
+	if buckets == nil {
+		buckets = map[string]*UsageBucket{}
+	}
+	raw, err := json.Marshal(usageColdState{
+		Version: usageStateVersion,
+		Buckets: buckets,
+	})
+	if err != nil {
+		return nil, err
+	}
+	enc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderConcurrency(1))
+	if err != nil {
+		return nil, err
+	}
+	defer enc.Close()
+	return enc.EncodeAll(raw, nil), nil
+}
+
+func readUsageColdState(coldPath string) (*usageColdState, os.FileInfo, error) {
+	if coldPath == "" {
+		return nil, nil, nil
+	}
+	info, err := os.Stat(coldPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil, nil
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	compressed, err := os.ReadFile(coldPath)
+	if err != nil {
+		return nil, info, err
+	}
+	dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1))
+	if err != nil {
+		return nil, info, err
+	}
+	defer dec.Close()
+	data, err := dec.DecodeAll(compressed, nil)
+	if err != nil {
+		return nil, info, err
+	}
+	var head struct {
+		Version int `json:"version"`
+	}
+	if err := json.Unmarshal(data, &head); err != nil {
+		return nil, info, err
+	}
+	if head.Version > usageStateVersion {
+		return nil, info, errUsageNewer
+	}
+	if head.Version != usageStateVersion {
+		return nil, info, usageVersionError(head.Version)
+	}
+	var cold usageColdState
+	if err := json.Unmarshal(data, &cold); err != nil {
+		return nil, info, err
+	}
+	if cold.Buckets == nil {
+		cold.Buckets = map[string]*UsageBucket{}
+	}
+	return &cold, info, nil
+}
+
+// readUsageState reads path (merging cold compressed buckets if present). A
+// missing file gives an empty state and nil info.
 func readUsageState(path string) (*UsageState, os.FileInfo, error) {
 	st, info, _, err := readUsageStateNormalized(path)
 	return st, info, err
 }
 
-func readUsageStateNormalized(path string) (*UsageState, os.FileInfo, bool, error) {
+func readUsageHotState(path string) (*UsageState, os.FileInfo, error) {
 	info, err := os.Stat(path)
 	if errors.Is(err, fs.ErrNotExist) {
-		return emptyUsageState(), nil, false, nil
+		return emptyUsageState(), nil, nil
 	}
 	if err != nil {
-		return nil, nil, false, err
+		return nil, nil, err
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil, nil, false, err
+		return nil, nil, err
 	}
 	// The version first: another version's fields may not decode at all.
 	var head struct {
 		Version int `json:"version"`
 	}
 	if err := json.Unmarshal(data, &head); err != nil {
-		return nil, info, false, err
+		return nil, info, err
 	}
 	if head.Version > usageStateVersion {
-		return nil, info, false, errUsageNewer
+		return nil, info, errUsageNewer
 	}
 	if head.Version != usageStateVersion {
-		return nil, info, false, usageVersionError(head.Version)
+		return nil, info, usageVersionError(head.Version)
 	}
 	st := emptyUsageState()
 	if err := json.Unmarshal(data, st); err != nil {
-		return nil, info, false, err
+		return nil, info, err
 	}
 	empty := emptyUsageState()
 	if st.Files == nil {
@@ -147,24 +235,49 @@ func readUsageStateNormalized(path string) (*UsageState, os.FileInfo, bool, erro
 	if st.Limits == nil {
 		st.Limits = empty.Limits
 	}
+	return st, info, nil
+}
+
+func mergeColdBuckets(st *UsageState, cold *usageColdState) int64 {
+	if st == nil || cold == nil || len(cold.Buckets) == 0 {
+		return 0
+	}
+	var maxTS int64
+	for k, b := range cold.Buckets {
+		if b == nil {
+			continue
+		}
+		if b.TS > maxTS {
+			maxTS = b.TS
+		}
+		// Hot usage.json wins on exact key collision if a crash happened between writes.
+		if st.Buckets[k] == nil {
+			st.Buckets[k] = b
+		}
+	}
+	return maxTS
+}
+
+func readUsageStateNormalized(path string) (*UsageState, os.FileInfo, bool, error) {
+	st, info, err := readUsageHotState(path)
+	if err != nil {
+		return nil, info, false, err
+	}
+	cold, _, coldErr := readUsageColdState(usageColdPathForState(path))
+	if coldErr != nil {
+		return nil, info, false, coldErr
+	}
+	mergeColdBuckets(st, cold)
 	var normalized bool
 	st.Buckets, normalized = normalizeUsageBuckets(st.Buckets)
 	return st, info, normalized, nil
 }
 
-// loadUsageFileNormalized is readUsageStateNormalized for a tracker that will
-// save to path. A damaged or older file is moved aside; then the state is nil
-// and writable true. writable is false when the file has to be left alone.
-func loadUsageFileNormalized(path string) (st *UsageState, info os.FileInfo, writable, normalized bool) {
-	st, info, normalized, err := readUsageStateNormalized(path)
-	if err == nil {
-		return st, info, true, normalized
+func moveAsideUsageFile(path string, err error) (aside string, keepReadOnly bool) {
+	if errors.Is(err, errUsageNewer) {
+		return "", true
 	}
-	if info == nil || errors.Is(err, errUsageNewer) {
-		warnf("usage totals in %s are not being saved: %v", path, err)
-		return nil, nil, false, false
-	}
-	aside := fmt.Sprintf("%s.bad-%d", path, time.Now().Unix())
+	aside = fmt.Sprintf("%s.bad-%d", path, time.Now().Unix())
 	var old usageVersionError
 	if errors.As(err, &old) {
 		aside = fmt.Sprintf("%s.v%d", path, int(old))
@@ -173,11 +286,56 @@ func loadUsageFileNormalized(path string) (st *UsageState, info os.FileInfo, wri
 		aside = fmt.Sprintf("%s-%d", aside, time.Now().UnixNano())
 	}
 	if rerr := os.Rename(path, aside); rerr != nil {
-		warnf("usage totals in %s can't be read (%v) or moved aside (%v); not saving", path, err, rerr)
-		return nil, nil, false, false
+		return "", false
 	}
-	warnf("usage totals in %s can't be read (%v); kept as %s and counted again from the agents' logs", path, err, aside)
-	return nil, nil, true, false
+	return aside, false
+}
+
+// loadUsageFileFull reads usage.json and usage-cold.json.zst for a tracker
+// that will save to path. A damaged or older file is moved aside; writable is
+// false when the file has to be left alone.
+func loadUsageFileFull(path string) (st *UsageState, info, coldInfo os.FileInfo, coldCutoff int64, writable, normalized bool) {
+	st, info, err := readUsageHotState(path)
+	coldPath := usageColdPathForState(path)
+	if err != nil {
+		if info == nil || errors.Is(err, errUsageNewer) {
+			warnf("usage totals in %s are not being saved: %v", path, err)
+			return nil, nil, nil, 0, false, false
+		}
+		aside, _ := moveAsideUsageFile(path, err)
+		if aside == "" {
+			warnf("usage totals in %s can't be read (%v) or moved aside; not saving", path, err)
+			return nil, nil, nil, 0, false, false
+		}
+		if coldPath != "" {
+			if _, serr := os.Stat(coldPath); serr == nil {
+				_, _ = moveAsideUsageFile(coldPath, err)
+			}
+		}
+		warnf("usage totals in %s can't be read (%v); kept as %s and counted again from the agents' logs", path, err, aside)
+		return nil, nil, nil, 0, true, false
+	}
+	cold, coldInfo, coldErr := readUsageColdState(coldPath)
+	if coldErr != nil {
+		if coldInfo == nil || errors.Is(coldErr, errUsageNewer) {
+			warnf("usage totals in %s are not being saved: %v", coldPath, coldErr)
+			return nil, nil, nil, 0, false, false
+		}
+		aside, _ := moveAsideUsageFile(coldPath, coldErr)
+		if aside == "" {
+			warnf("cold usage totals in %s can't be read (%v) or moved aside; not saving", coldPath, coldErr)
+			return nil, nil, nil, 0, false, false
+		}
+		warnf("cold usage totals in %s can't be read (%v); kept as %s", coldPath, coldErr, aside)
+		cold = nil
+		coldInfo = nil
+	}
+	coldMaxTS := mergeColdBuckets(st, cold)
+	if coldInfo != nil && coldMaxTS > 0 {
+		coldCutoff = coldMaxTS + usageBucketSec
+	}
+	st.Buckets, normalized = normalizeUsageBuckets(st.Buckets)
+	return st, info, coldInfo, coldCutoff, true, normalized
 }
 
 func sameUsageFile(a, b os.FileInfo) bool {
@@ -192,13 +350,18 @@ func (u *UsageTracker) ensureLoaded() {
 		return
 	}
 	u.loaded = true
-	st, info, writable, normalized := loadUsageFileNormalized(u.opts.StatePath)
+	st, info, coldInfo, coldCutoff, writable, normalized := loadUsageFileFull(u.opts.StatePath)
 	if st == nil {
 		st = emptyUsageState()
 	}
-	u.state, u.fileInfo, u.readOnly = st, info, !writable
+	u.state = st
+	u.fileInfo = info
+	u.coldFileInfo = coldInfo
+	u.coldCutoff = coldCutoff
+	u.readOnly = !writable
 	if normalized {
 		u.dirty = true
+		u.coldDirty = true
 	}
 	u.refreshPricesLocked()
 }
@@ -214,29 +377,40 @@ func (u *UsageTracker) syncWithFile() {
 		u.mu.Unlock()
 		return
 	}
-	path, known, readOnly := u.opts.StatePath, u.fileInfo, u.readOnly
+	path, known, knownCold, readOnly := u.opts.StatePath, u.fileInfo, u.coldFileInfo, u.readOnly
 	u.mu.Unlock()
+	coldPath := usageColdPathForState(path)
 	info, err := os.Stat(path)
-	if err != nil && errors.Is(err, fs.ErrNotExist) {
+	coldInfo, coldErr := os.Stat(coldPath)
+	coldMissing := coldPath == "" || errors.Is(coldErr, fs.ErrNotExist)
+	if coldErr != nil && !coldMissing {
+		coldInfo = nil
+	}
+	if err != nil && errors.Is(err, fs.ErrNotExist) && coldMissing {
 		// Never saved, or deleted under us: what is in memory is all there is.
 		u.mu.Lock()
-		u.fileInfo, u.readOnly = nil, false
-		u.dirty = u.dirty || known != nil
+		u.fileInfo, u.coldFileInfo, u.coldCutoff, u.readOnly = nil, nil, 0, false
+		u.dirty = u.dirty || known != nil || knownCold != nil
+		u.coldDirty = u.coldDirty || knownCold != nil
 		u.mu.Unlock()
 		return
 	}
-	if err == nil && !readOnly && sameUsageFile(info, known) {
+	if err == nil && !readOnly && sameUsageFile(info, known) && (coldErr == nil || coldMissing) && sameUsageFile(coldInfo, knownCold) {
 		return
 	}
-	st, info, writable, normalized := loadUsageFileNormalized(path)
+	st, info, coldInfo, coldCutoff, writable, normalized := loadUsageFileFull(path)
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	u.fileInfo, u.readOnly = info, !writable
+	u.fileInfo, u.coldFileInfo, u.coldCutoff, u.readOnly = info, coldInfo, coldCutoff, !writable
 	if st != nil {
 		u.state = st
 		u.dirty = normalized
+		u.coldDirty = normalized
 	} else if writable {
 		u.dirty = true // save the state in memory in place of the unreadable file
+		if u.coldCutoff > 0 {
+			u.coldDirty = true
+		}
 	}
 }
 

@@ -109,24 +109,31 @@ type LocalLimit struct {
 // ParseCtx is the per-log-file state persisted alongside its byte offset so
 // incremental scans resume mid-file cleanly.
 type ParseCtx struct {
-	Session       string           `json:"session,omitempty"`
-	Cwd           string           `json:"cwd,omitempty"`
-	Branch        string           `json:"branch,omitempty"`
-	Provider      string           `json:"provider,omitempty"`
-	Model         string           `json:"model,omitempty"`
-	Title         string           `json:"title,omitempty"`
-	Sub           bool             `json:"sub,omitempty"`
-	ParentSession string           `json:"parent_session,omitempty"`
-	ChildSessions []string         `json:"child_sessions,omitempty"`
-	LastIDs       []string         `json:"last_ids,omitempty"`
-	Tot           [5]int64         `json:"tot,omitempty"`     // Codex cumulative [in, cache_r, out, reason, cache_w]
-	Seq           int64            `json:"seq,omitempty"`     // Copilot root sequence, Agy step_index, Grok turnNumber
-	SubSeq        map[string]int64 `json:"sub_seq,omitempty"` // Copilot per-sourceSessionId sequence (subagents have independent sequences)
-	Sum           TokenUsage       `json:"sum,omitempty"`
-	FirstTS       int64            `json:"first_ts,omitempty"`
-	LastTS        int64            `json:"last_ts,omitempty"`
-	TurnOpen      bool             `json:"turn_open,omitempty"`
-	BG            int              `json:"bg,omitempty"`
+	Session        string           `json:"session,omitempty"`
+	Cwd            string           `json:"cwd,omitempty"`
+	Branch         string           `json:"branch,omitempty"`
+	Provider       string           `json:"provider,omitempty"`
+	Model          string           `json:"model,omitempty"`
+	Title          string           `json:"title,omitempty"`
+	Sub            bool             `json:"sub,omitempty"`
+	ParentSession  string           `json:"parent_session,omitempty"`
+	ChildSessions  []string         `json:"child_sessions,omitempty"`
+	LastIDs        []string         `json:"last_ids,omitempty"`
+	Tot            [5]int64         `json:"tot,omitempty"`     // Codex cumulative [in, cache_r, out, reason, cache_w]
+	Seq            int64            `json:"seq,omitempty"`     // Copilot root sequence, Agy step_index, Grok turnNumber
+	SubSeq         map[string]int64 `json:"sub_seq,omitempty"` // Copilot per-sourceSessionId sequence (subagents have independent sequences)
+	Sum            TokenUsage       `json:"sum,omitempty"`
+	FirstTS        int64            `json:"first_ts,omitempty"`
+	LastTS         int64            `json:"last_ts,omitempty"`
+	TurnOpen       bool             `json:"turn_open,omitempty"`
+	BG             int              `json:"bg,omitempty"`
+	DSHIncremental bool             `json:"dsh_inc,omitempty"`
+	DSHHeaderDone  bool             `json:"dsh_hdr,omitempty"`
+	DSHSeeded      bool             `json:"dsh_seeded,omitempty"`
+	DSHSeedDone    bool             `json:"dsh_seed_done,omitempty"`
+	DSHCurProvider string           `json:"dsh_cur_prov,omitempty"`
+	DSHCurModel    string           `json:"dsh_cur_model,omitempty"`
+	DSHSafeSkip    int64            `json:"dsh_safe_skip,omitempty"`
 }
 
 // ParseOut collects events and local limits parsed from a batch of lines.

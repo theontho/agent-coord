@@ -543,4 +543,7 @@ func (u *UsageTracker) refreshPricesLocked() {
 	}
 	u.state.Prices = u.pricesID
 	u.dirty = true
+	if u.coldCutoff > 0 {
+		u.coldDirty = true
+	}
 }

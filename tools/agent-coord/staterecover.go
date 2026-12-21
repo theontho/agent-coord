@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -201,7 +202,12 @@ func lastLeaseNumber(path string) int {
 	top := 0
 	files := historyFiles(path)
 	for _, name := range lastN(files, 1) {
-		data, err := os.ReadFile(name)
+		rc, err := openHistoryFile(name)
+		if err != nil {
+			continue
+		}
+		data, err := io.ReadAll(rc)
+		rc.Close()
 		if err != nil {
 			continue
 		}

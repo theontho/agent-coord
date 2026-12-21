@@ -625,3 +625,140 @@ func TestDSHStorageDiscovery(t *testing.T) {
 		t.Fatalf("expected dsh storage to include DSH_HOME, got %+v", foundCustom)
 	}
 }
+
+func TestDSHIncrementalFrameOffsetTailing(t *testing.T) {
+	dshDir := t.TempDir()
+	t.Setenv("DSH_HOME", dshDir)
+	now := int64(1797780000)
+	tsMS := (now - 120) * 1000
+	statePath := filepath.Join(t.TempDir(), "usage.json")
+	zstPath := filepath.Join(dshDir, "sessions", "proj", "s-inc", "session.v4.jsonl.zstd")
+
+	// Frame 1: header + request header + settled message (slot 0).
+	frame1 := encodeDSHZstdFrames(t, [][]string{{
+		dshHeaderLine("s-inc", "/tmp/proj", tsMS, false, "", "", 0),
+		dshReqHeaderLine(1, tsMS+10, "deepseek-official", "deepseek-v4-pro"),
+		dshMsgLine(2, tsMS+20, 1, 1, 1000, 100, 0, 0, 0),
+	}})
+	if err := os.MkdirAll(filepath.Dir(zstPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(zstPath, frame1, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(zstPath, time.Unix(now-20, 0), time.Unix(now-20, 0))
+
+	tr := newUsageTracker(UsageOptions{HomeDir: t.TempDir(), StatePath: statePath})
+	tr.Scan(now)
+	rep := tr.Query(86400, "agent", "", false, now)
+	assertEq(t, rep.Totals.Total, int64(1100))
+	assertEq(t, rep.Totals.Turns, int64(1))
+
+	st, _, err := readUsageState(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tf := st.Files[zstPath]
+	if tf == nil || tf.Offset != int64(len(frame1)) || !tf.Ctx.DSHIncremental {
+		t.Fatalf("after frame1: tf=%+v, want Offset=%d DSHIncremental=true", tf, len(frame1))
+	}
+
+	// Append torn prefix of frame 2: totals stay at frame 1 and Offset holds at len(frame1).
+	frame2 := encodeDSHZstdFrames(t, [][]string{{
+		dshAttemptLine(3, tsMS+5000, 2, 1, 500, 50, 0),
+	}})
+	torn := append(append([]byte(nil), frame1...), frame2[:min(len(frame2)-1, 7)]...)
+	if err := os.WriteFile(zstPath, torn, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(zstPath, time.Unix(now-10, 0), time.Unix(now-10, 0))
+	tr.Scan(now + 1)
+	rep = tr.Query(86400, "agent", "", false, now+1)
+	assertEq(t, rep.Totals.Total, int64(1100))
+	st, _, _ = readUsageState(statePath)
+	assertEq(t, st.Files[zstPath].Offset, int64(len(frame1)))
+
+	// Complete frame 2 (unsettled attempt within quiet window): held back until settled.
+	withFrame2 := append(append([]byte(nil), frame1...), frame2...)
+	if err := os.WriteFile(zstPath, withFrame2, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(zstPath, time.Unix(now-5, 0), time.Unix(now-5, 0))
+	tr.Scan(now + 2)
+	rep = tr.Query(86400, "agent", "", false, now+2)
+	assertEq(t, rep.Totals.Total, int64(1100))
+	st, _, _ = readUsageState(statePath)
+	assertEq(t, st.Files[zstPath].Offset, int64(len(frame1)))
+
+	// Append frame 3 with settled assistant/message for turn=2, step=1 -> settles & commits!
+	frame3 := encodeDSHZstdFrames(t, [][]string{{
+		dshMsgLine(4, tsMS+6000, 2, 1, 2000, 200, 0, 0, 0),
+	}})
+	withFrame3 := append(append([]byte(nil), withFrame2...), frame3...)
+	if err := os.WriteFile(zstPath, withFrame3, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(zstPath, time.Unix(now-2, 0), time.Unix(now-2, 0))
+	tr.Scan(now + 3)
+	rep = tr.Query(86400, "agent", "", false, now+3)
+	assertEq(t, rep.Totals.Total, int64(3300))
+	assertEq(t, rep.Totals.Turns, int64(2))
+
+	st, _, _ = readUsageState(statePath)
+	assertEq(t, st.Files[zstPath].Offset, int64(len(withFrame3)))
+	assertEq(t, st.Files[zstPath].Ctx.Seq, int64(2))
+
+	// Corrupt byte 0 of frame 1 to prove incremental scans read strictly from tf.Offset!
+	withFrame3CorruptHead := append([]byte(nil), withFrame3...)
+	withFrame3CorruptHead[0] ^= 0xff
+	frame4 := encodeDSHZstdFrames(t, [][]string{{
+		dshMsgLine(5, tsMS+9000, 3, 1, 400, 100, 0, 0, 0),
+	}})
+	withFrame4 := append(withFrame3CorruptHead, frame4...)
+	if err := os.WriteFile(zstPath, withFrame4, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(zstPath, time.Unix(now, 0), time.Unix(now, 0))
+	tr.Scan(now + 4)
+	rep = tr.Query(86400, "agent", "", false, now+4)
+	assertEq(t, rep.Totals.Total, int64(3800))
+	assertEq(t, rep.Totals.Turns, int64(3))
+
+	// Legacy migration test: reset Offset=0 and DSHIncremental=false with Seq=3, then append frame 5.
+	legacyStatePath := filepath.Join(t.TempDir(), "usage-legacy.json")
+	legacyZstPath := filepath.Join(dshDir, "sessions", "proj", "s-leg", "session.v4.jsonl.zstd")
+	f1 := encodeDSHZstdFrames(t, [][]string{{
+		dshHeaderLine("s-leg", "/tmp/proj", tsMS, false, "", "", 0),
+		dshReqHeaderLine(1, tsMS+10, "deepseek-official", "deepseek-v4-pro"),
+		dshMsgLine(2, tsMS+20, 1, 1, 300, 30, 0, 0, 0),
+	}})
+	_ = os.MkdirAll(filepath.Dir(legacyZstPath), 0o700)
+	_ = os.WriteFile(legacyZstPath, f1, 0o600)
+	_ = os.Chtimes(legacyZstPath, time.Unix(now-10, 0), time.Unix(now-10, 0))
+	legSt := emptyUsageState()
+	legSt.Files[legacyZstPath] = &TrackedFile{
+		Kind:    dshKind,
+		Size:    int64(len(f1)),
+		MtimeNS: time.Unix(now-10, 0).UnixNano(),
+		Offset:  0,
+		Ctx:     ParseCtx{Session: "s-leg", Cwd: "/tmp/proj", Provider: "deepseek", Model: "deepseek-v4-pro", Seq: 1},
+	}
+	legSt.Buckets[bucketKeyWithProvider(tsMS/1000-(tsMS/1000%usageBucketSec), dshKind, "deepseek", "deepseek-v4-pro", "proj")] = &UsageBucket{
+		TS: tsMS/1000 - (tsMS / 1000 % usageBucketSec), Kind: dshKind, Provider: "deepseek", Model: "deepseek-v4-pro", Repo: "proj",
+		Usage: TokenUsage{Input: 300, Output: 30, Turns: 1},
+	}
+	rawLeg, _ := json.Marshal(legSt)
+	_ = writeUsageStateAtomic(legacyStatePath, rawLeg)
+
+	f2 := encodeDSHZstdFrames(t, [][]string{{
+		dshMsgLine(3, tsMS+3000, 2, 1, 700, 70, 0, 0, 0),
+	}})
+	_ = os.WriteFile(legacyZstPath, append(append([]byte(nil), f1...), f2...), 0o600)
+	_ = os.Chtimes(legacyZstPath, time.Unix(now, 0), time.Unix(now, 0))
+	trLeg := newUsageTracker(UsageOptions{HomeDir: t.TempDir(), StatePath: legacyStatePath})
+	trLeg.Scan(now + 5)
+	legRep := trLeg.Query(86400, "agent", "", false, now+5)
+	// Existing 330 + new 770 = 1100 (slot 0 NOT double counted!)
+	assertEq(t, legRep.Totals.Total, int64(1100))
+	assertEq(t, legRep.Totals.Turns, int64(2))
+}

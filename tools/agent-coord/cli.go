@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime"
 	"sort"
@@ -2313,6 +2314,10 @@ func alertLine(e map[string]any, now float64) string {
 	return line
 }
 
+func isDefaultReadHistoryFn() bool {
+	return reflect.ValueOf(readHistoryFn).Pointer() == reflect.ValueOf(readHistory).Pointer()
+}
+
 // cmdAlerts lists the alert events (raised and cleared) in the history.
 func cmdAlerts(a *Args) error {
 	since := 24 * 3600.0
@@ -2320,9 +2325,16 @@ func cmdAlerts(a *Args) error {
 		since = *a.Since
 	}
 	events := []map[string]any{}
-	for _, e := range readHistoryFn(nowFn()-since, "") {
+	appendAlert := func(e map[string]any) {
 		if e["event"] == "alert" || e["event"] == "alert-cleared" {
 			events = append(events, e)
+		}
+	}
+	if isDefaultReadHistoryFn() {
+		eachHistoryFiltered(nowFn()-since, "", [][]byte{[]byte(`"alert`)}, appendAlert)
+	} else {
+		for _, e := range readHistoryFn(nowFn()-since, "") {
+			appendAlert(e)
 		}
 	}
 	for _, e := range events {
@@ -2358,7 +2370,15 @@ func loadCoordJobRecords(since float64) []map[string]any {
 		seen[str(r["id"])] = true
 	}
 	// Leases that ended before job telemetry: rebuilt from the history.
-	for _, r := range jobsFromHistory(readHistoryFn(since, "")) {
+	var histEvents []map[string]any
+	if isDefaultReadHistoryFn() {
+		eachHistoryFiltered(since, "", [][]byte{[]byte(`"ended"`), []byte(`"waiting"`)}, func(e map[string]any) {
+			histEvents = append(histEvents, e)
+		})
+	} else {
+		histEvents = readHistoryFn(since, "")
+	}
+	for _, r := range jobsFromHistory(histEvents) {
 		if !seen[str(r["id"])] {
 			records = append(records, r)
 		}

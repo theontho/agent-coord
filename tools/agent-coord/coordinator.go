@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -14,6 +15,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 // runKey keys learned run samples: one agent's runs of a label, or (Any)
@@ -750,22 +753,25 @@ func (c *Coordinator) appendHistory(e map[string]any) {
 	}
 }
 
-// appendRotated appends a line to path, rotating it at HistoryMaxBytes.
+// appendRotated appends a line to path, rotating it at HistoryMaxBytes and
+// zstd-compressing rotated segments (.1.zst .. .N.zst).
 func appendRotated(path string, line []byte) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	if st, err := os.Stat(path); err == nil && st.Size() >= HistoryMaxBytes {
-		for n := HistoryKeep; n >= 1; n-- {
-			older := path
-			if n > 1 {
-				older = fmt.Sprintf("%s.%d", path, n-1)
+	if st, err := os.Stat(path); err == nil && st.Size() >= HistoryMaxBytes && HistoryKeep > 0 {
+		for n := HistoryKeep; n >= 2; n-- {
+			src, ext := findRotatedSlot(path, n-1)
+			if src == "" {
+				continue
 			}
-			if _, err := os.Stat(older); err == nil {
-				if err := os.Rename(older, fmt.Sprintf("%s.%d", path, n)); err != nil {
-					return err
-				}
+			removeOtherRotatedExts(path, n, ext)
+			if err := os.Rename(src, fmt.Sprintf("%s.%d%s", path, n, ext)); err != nil {
+				return err
 			}
+		}
+		if err := rotateCompressSlot1(path, st.ModTime()); err != nil {
+			return err
 		}
 	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
@@ -775,6 +781,75 @@ func appendRotated(path string, line []byte) error {
 	defer f.Close()
 	_, err = f.Write(append(line, '\n'))
 	return err
+}
+
+func findRotatedSlot(path string, n int) (string, string) {
+	for _, ext := range []string{".zst", ".gz", ""} {
+		cand := fmt.Sprintf("%s.%d%s", path, n, ext)
+		if _, err := os.Stat(cand); err == nil {
+			return cand, ext
+		}
+	}
+	return "", ""
+}
+
+func removeOtherRotatedExts(path string, n int, keepExt string) {
+	for _, ext := range []string{".zst", ".gz", ""} {
+		if ext == keepExt {
+			continue
+		}
+		_ = os.Remove(fmt.Sprintf("%s.%d%s", path, n, ext))
+	}
+}
+
+func rotateCompressSlot1(path string, origMtime time.Time) error {
+	rotTmp := path + ".rot.tmp"
+	if err := os.Rename(path, rotTmp); err != nil {
+		return err
+	}
+	dst := path + ".1.zst"
+	tmpZst := dst + ".tmp"
+	if err := compressFileZstd(rotTmp, tmpZst); err == nil {
+		_ = os.Chtimes(tmpZst, origMtime, origMtime)
+		if rerr := os.Rename(tmpZst, dst); rerr == nil {
+			removeOtherRotatedExts(path, 1, ".zst")
+			_ = os.Remove(rotTmp)
+			return nil
+		}
+	}
+	_ = os.Remove(tmpZst)
+	removeOtherRotatedExts(path, 1, "")
+	return os.Rename(rotTmp, path+".1")
+}
+
+func compressFileZstd(srcPath, dstPath string) error {
+	in, err := os.Open(srcPath)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dstPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	zw, err := zstd.NewWriter(out, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderConcurrency(1))
+	if err != nil {
+		out.Close()
+		_ = os.Remove(dstPath)
+		return err
+	}
+	if _, err := io.Copy(zw, in); err != nil {
+		zw.Close()
+		out.Close()
+		_ = os.Remove(dstPath)
+		return err
+	}
+	if err := zw.Close(); err != nil {
+		out.Close()
+		_ = os.Remove(dstPath)
+		return err
+	}
+	return out.Close()
 }
 
 // logEnd records a lease's end and returns its "ended" event (nil when it
