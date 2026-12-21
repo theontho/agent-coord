@@ -1,4 +1,9 @@
-#!/usr/bin/env python3
+#!/usr/bin/env bash
+# Cross-compile and atomically deploy dev builds to machines in machines.toml.
+set -euo pipefail
+DEV_DEPLOY_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+export DEV_DEPLOY_ROOT
+exec python3 - "$@" <<'EOF'
 """Cross-compile and atomically deploy dev builds to machines in machines.toml."""
 
 from __future__ import annotations
@@ -49,6 +54,8 @@ class GitBuildMeta:
 
 
 def repo_root() -> Path:
+    if root := os.environ.get("DEV_DEPLOY_ROOT"):
+        return Path(root).resolve()
     return Path(__file__).resolve().parent.parent
 
 
@@ -396,3 +403,4 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+EOF
