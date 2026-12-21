@@ -361,10 +361,6 @@ type EstimatedCost struct {
 	Fixed *float64 `json:"fixed,omitempty"`
 }
 
-func (t *PriceTable) part(model string, u TokenUsage, extra PriceExtra) EstimatePart {
-	return t.partFor("", model, u, extra)
-}
-
 func (t *PriceTable) partFor(provider, model string, u TokenUsage, extra PriceExtra) EstimatePart {
 	np := normalizeProvider(provider)
 	cw1h := min(max(extra.CacheWrite1h, 0), u.CacheWrite)
@@ -473,11 +469,8 @@ func addEstimates(a, b TokenUsage) *EstimatedCost {
 	return out
 }
 
-// reprice sets us.Cost from the table. Usage without a record keeps its cost.
-func (t *PriceTable) reprice(us *TokenUsage) {
-	t.repriceWithProvider(us, "")
-}
-
+// repriceWithProvider sets us.Cost from the table. Usage without a record
+// keeps its cost.
 func (t *PriceTable) repriceWithProvider(us *TokenUsage, fallbackProvider string) {
 	if us.Est == nil {
 		return

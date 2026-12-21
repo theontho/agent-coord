@@ -414,21 +414,6 @@ func (u *UsageTracker) syncWithFile() {
 	}
 }
 
-// saveState writes the file and remembers it as this tracker's own.
-func (u *UsageTracker) saveState(path string, data []byte) error {
-	if err := writeUsageStateAtomic(path, data); err != nil {
-		return err
-	}
-	info, err := os.Stat(path)
-	if err != nil {
-		return err
-	}
-	u.mu.Lock()
-	u.fileInfo = info
-	u.mu.Unlock()
-	return nil
-}
-
 // lockUsageFile keeps other processes from scanning into the same usage.json.
 // It returns false if another one still holds the lock after usageLockWait.
 // Where files can't be locked, scans go on without.

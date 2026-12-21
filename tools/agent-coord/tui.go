@@ -5798,10 +5798,6 @@ func overviewQuotaCompanionParts(q AccountQuota, primary QuotaWindow) []string {
 	return parts
 }
 
-func overviewQuotaCompanionText(q AccountQuota, primary QuotaWindow) string {
-	return strings.Join(overviewQuotaCompanionParts(q, primary), " · ")
-}
-
 func fitOverviewCompanionSegments(parts []string, budget int) string {
 	var fit []string
 	used := 0

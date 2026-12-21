@@ -748,47 +748,6 @@ func parseDSHLogSlots(lines [][]byte, path string, customProviders map[string]st
 	return dshParsedLog{slots: slots, emitLimit: emitLimit}, true
 }
 
-func emitDSHParsedLog(parsed dshParsedLog, fallbackTS int64, ctx *ParseCtx, prices *PriceTable, genCache *OpenRouterGenCache, out *ParseOut) {
-	prev := int(ctx.Seq)
-	if prev < 0 {
-		prev = 0
-	}
-	if parsed.emitLimit < prev {
-		ctx.Seq = int64(parsed.emitLimit)
-		return
-	}
-	for i := prev; i < parsed.emitLimit; i++ {
-		s := parsed.slots[i]
-		ctx.Seq = int64(i + 1)
-		if !s.counted || s.usage.Total() == 0 {
-			continue
-		}
-		us := s.usage
-		if s.genID != "" && genCache != nil {
-			if rec, ok := genCache.Entries[s.genID]; ok {
-				us.Cost = optCost(rec.TotalCost, true)
-			}
-		}
-		if us.Cost == nil {
-			prices.setEstimateWithProvider(&us, s.provider, s.model, PriceExtra{})
-		}
-		ts := s.ts
-		if ts == 0 {
-			ts = fallbackTS
-		}
-		emitUsageWithProvider(ctx, out, ts, s.provider, s.model, us)
-	}
-}
-
-func parseDSHLogLines(lines [][]byte, path string, customProviders map[string]string, fallbackTS, mtimeUnix, now int64, ctx *ParseCtx, prices *PriceTable, out *ParseOut) bool {
-	parsed, ok := parseDSHLogSlots(lines, path, customProviders, mtimeUnix, now, ctx)
-	if !ok {
-		return false
-	}
-	emitDSHParsedLog(parsed, fallbackTS, ctx, prices, nil, out)
-	return true
-}
-
 type pendingDSHFile struct {
 	path        string
 	size        int64
