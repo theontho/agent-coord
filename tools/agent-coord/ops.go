@@ -411,7 +411,6 @@ func (c *Coordinator) opAcquire(req map[string]any, agent string) reply {
 			// The displaced head is no longer next: its head window and
 			// pinned projection no longer hold.
 			queue[0].HeadSince, queue[0].ProjectedStart, queue[0].ProjectedEnding = nil, nil, nil
-			queue[0].measurementBlockedSince = nil
 		}
 		queue = append(queue, nil)
 		copy(queue[at+1:], queue[at:])

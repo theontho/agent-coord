@@ -65,6 +65,58 @@ func TestBlockedMeasurementYieldsToFittingWork(t *testing.T) {
 	}
 }
 
+func TestEveryHostBlockedMeasurementYields(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		first map[string]any
+	}{
+		{"two measurements", measurementRequest()},
+		{"after ordinary", m("mem", 9*GiB)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := Sample{Available: 9*GiB + GiB/2, CommitAvailable: 12 * GiB}
+			f := memoryFixture(t, "windows", &s)
+			first := f.ask(8, tt.first)
+			f.clock.advance(1)
+			second := f.ask(8, measurementRequest(), m("agent", "second"))
+			work := f.ask(3)
+			f.clock.advance(StuckAfter - 1)
+			f.c.Tick()
+			assertEq(t, f.poll(work), "waiting")
+			f.clock.advance(1)
+			f.c.Tick()
+			assertEq(t, f.poll(work), "granted")
+			assertEq(t, f.poll(first), "waiting")
+			assertEq(t, f.poll(second), "waiting")
+			f.release(work)
+			f.clock.advance(2 * ExclusivePassWindow)
+			assertState(t, f.ask(1, m("mem", 100*MiB)), "granted")
+			assertEq(t, messagesTo(f, "second", "other jobs may now pass"), 1)
+		})
+	}
+}
+
+func TestAllCoreMeasurementYieldsOnLightlyBusyHost(t *testing.T) {
+	s := Sample{Available: 12 * GiB, CommitAvailable: 12 * GiB, Busy: 0.5}
+	f := memoryFixture(t, "windows", &s)
+	head := f.ask(18, measurementRequest(), m("cores", 18))
+	assertState(t, head, "waiting")
+	assertContains(t, head["reason"], "17.5 of 18 cores free")
+	work := f.ask(3)
+	assertState(t, work, "waiting")
+	assertContains(t, work["expected_note"], "host conditions")
+	f.clock.advance(StuckAfter)
+	f.c.Tick()
+	assertEq(t, f.poll(work), "granted")
+	f.release(work)
+	f.clock.advance(2 * ExclusivePassWindow)
+	tiny := f.ask(1, m("mem", 100*MiB))
+	assertState(t, tiny, "granted")
+	f.setBusy(0)
+	f.release(tiny)
+	assertEq(t, f.poll(head), "granted")
+}
+
 func TestBlockedMeasurementDoesNotCountTimeBehindHolder(t *testing.T) {
 	s := Sample{Available: 9*GiB + GiB/2, CommitAvailable: 12 * GiB}
 	f := memoryFixture(t, "windows", &s)

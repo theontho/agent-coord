@@ -72,15 +72,53 @@ func (c *Coordinator) recordMemory(s Sample, at float64) {
 	c.memorySample = m
 }
 
-// measurementBlock names a host condition with no predictable end time.
+// Use the same gates as admission, including a request that cannot fit
+// beside even light outside CPU use. A holder or a lock is not a host wait.
 func (c *Coordinator) measurementBlock(req *Lease) string {
-	if kind, _ := c.pressureHold(req); kind != "" || c.measurementBusy() != "" {
-		return "waiting for host conditions to improve; checked each tick"
+	if len(c.State.Leases) != 0 {
+		return ""
 	}
-	if c.available != nil && req.Mem > c.liveMemory(req).room() {
+	switch kind, _ := c.why(req); kind {
+	case "exclusive", "cores", "headroom", "mem-pressure", "io-pressure":
+		return "waiting for host conditions to improve; checked each tick"
+	case "available":
 		return "waiting for available memory; checked each tick"
 	}
 	return ""
+}
+
+// Measure every request's uninterrupted host wait before backfill can add
+// holders or reorder candidates. Freeze the set that yields for this pass.
+func (c *Coordinator) trackMeasurementWaits(cache *admitCache) bool {
+	changed := false
+	now := c.now()
+	for _, req := range c.State.Queue {
+		if !req.ExclusiveMemory {
+			continue
+		}
+		note := c.measurementBlock(req)
+		if note == "" {
+			req.measurementBlockedSince = nil
+			continue
+		}
+		if req.measurementBlockedSince == nil {
+			req.measurementBlockedSince = ptr(now)
+		}
+		if now-*req.measurementBlockedSince < StuckAfter {
+			continue
+		}
+		if cache.yielding == nil {
+			cache.yielding = make(map[*Lease]bool)
+		}
+		cache.yielding[req] = true
+		if !req.StuckTold {
+			req.StuckTold = true
+			c.post("agent-coord", req.Agent, fmt.Sprintf("%s (%s) is %s; other jobs may now pass it.",
+				req.ID, req.Label, note))
+			changed = true
+		}
+	}
+	return changed
 }
 
 func (c *Coordinator) measurementBusy() string {
