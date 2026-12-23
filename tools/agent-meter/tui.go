@@ -4842,9 +4842,17 @@ func (m *tuiModel) renderOverviewBlocks(width, height int, pal tuiPalette) []tui
 			{kind: "overview_standby", tab: tuiTabOverview, startCol: 1, endCol: width, rowOff: standbyStart, rowCount: standbyCount},
 		}
 		plainHdr := stripANSI(hostBox[standbyStart])
+		hostsBtnStart, hostsBtnWidth := -1, 0
 		if idx := strings.Index(plainHdr, "H hosts"); idx >= 0 {
-			startCol := utf8.RuneCountInString(plainHdr[:idx]) + 1
-			endCol := min(width, startCol+utf8.RuneCountInString("H hosts]"))
+			hostsBtnStart = idx
+			hostsBtnWidth = tuiVisibleWidth("H hosts]")
+		} else if idx := strings.Index(plainHdr, "· H]"); idx >= 0 {
+			hostsBtnStart = idx + len("· ")
+			hostsBtnWidth = tuiVisibleWidth("H]")
+		}
+		if hostsBtnStart >= 0 && hostsBtnWidth > 0 {
+			startCol := tuiVisibleWidth(plainHdr[:hostsBtnStart]) + 1
+			endCol := min(width, startCol+hostsBtnWidth-1)
 			subRegs = append(subRegs, tuiVSubRegion{
 				kind: "overview_hosts_settings", tab: tuiTabOverview,
 				startCol: startCol, endCol: endCol, rowOff: standbyStart, rowCount: 1,

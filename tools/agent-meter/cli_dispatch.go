@@ -561,7 +561,7 @@ func multicallToolName(prog string) string {
 	if i := strings.LastIndexAny(base, `/\`); i >= 0 {
 		base = base[i+1:]
 	}
-	base = strings.ToLower(strings.TrimSuffix(base, ".exe"))
+	base = strings.TrimSuffix(strings.ToLower(base), ".exe")
 	switch base {
 	case "agent-quota":
 		return "agent-quota"

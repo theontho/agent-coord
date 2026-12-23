@@ -677,6 +677,8 @@ rpi4-hermes = { ssh = "mac@rpi4-hermes.ts.net", disconnected = true }
 	assertEq(t, multicallToolName("/usr/local/bin/agent-meter"), "agent-meter")
 	assertEq(t, multicallToolName("/Users/mac/.local/bin/agent-quota"), "agent-quota")
 	assertEq(t, multicallToolName("C:\\bin\\agent-top.exe"), "agent-top")
+	assertEq(t, multicallToolName("C:\\bin\\AGENT-TOP.EXE"), "agent-top")
+	assertEq(t, multicallToolName("agent-quota.EXE"), "agent-quota")
 	assertEq(t, multicallToolName("unknown-bin"), "agent-meter")
 
 	remoteScript := buildFleetRemoteScript(7*86400, "agent", "", false)
