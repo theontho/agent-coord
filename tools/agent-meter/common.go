@@ -137,14 +137,13 @@ func configFile() string {
 			return v
 		}
 	}
-	var base string
-	if windows {
-		base = os.Getenv("APPDATA")
-		if base == "" {
-			base = filepath.Join(homeDir(), "AppData", "Roaming")
+	base := os.Getenv("XDG_CONFIG_HOME")
+	if base == "" {
+		if windows {
+			if dir, err := os.UserConfigDir(); err == nil {
+				base = dir
+			}
 		}
-	} else {
-		base = os.Getenv("XDG_CONFIG_HOME")
 		if base == "" {
 			base = filepath.Join(homeDir(), ".config")
 		}
