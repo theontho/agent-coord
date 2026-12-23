@@ -7,5 +7,5 @@ import (
 )
 
 func main() {
-	os.Exit(meter.RunMeter(os.Args[1:]))
+	os.Exit(meter.RunByProgName(os.Args[0], os.Args[1:]))
 }

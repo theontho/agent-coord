@@ -1871,6 +1871,18 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 					m.switchTab(tuiTabSessions)
 				case "overview_host":
 					m.switchTab(tuiTabLeases)
+				case "overview_standby":
+					if m.fleetEnabled {
+						m.showOfflineHosts = !m.showOfflineHosts
+						m.invalidateViewportBounds()
+						if m.showOfflineHosts {
+							m.notice = "showing standby & disconnected hosts"
+						} else {
+							m.notice = "standby & disconnected hosts collapsed"
+						}
+					}
+				case "overview_hosts_settings":
+					m.openHostsOverlay()
 				case "overview_inbox":
 					m.switchTab(tuiTabInbox)
 				case "detail":
@@ -3708,6 +3720,8 @@ type tuiVSubRegion struct {
 	tab      tuiTab
 	startCol int // 1-based inclusive
 	endCol   int // 1-based inclusive
+	rowOff   int // 0-based line offset inside block (used when rowCount > 0)
+	rowCount int // 0 = whole block; >0 = specific line range
 }
 
 type tuiVBlock struct {
@@ -3845,11 +3859,21 @@ func tuiRenderViewport(blocks []tuiVBlock, scrollY *int, autoReveal bool, selIdx
 			}
 			if len(b.subRegions) > 0 {
 				for _, sr := range b.subRegions {
+					srTop, srBot := screenTop, screenBot
+					if sr.rowCount > 0 {
+						subVStart := p.vStart + sr.rowOff
+						subVEnd := subVStart + sr.rowCount
+						if subVEnd <= off || subVStart >= off+bodyH {
+							continue
+						}
+						srTop = bodyStartRow + (max(subVStart, off) - off)
+						srBot = bodyStartRow + (min(subVEnd-1, off+bodyH-1) - off)
+					}
 					layout.addRegion(tuiRegion{
 						Kind:      sr.kind,
 						Tab:       sr.tab,
-						TopRow:    screenTop,
-						BotRow:    screenBot,
+						TopRow:    srTop,
+						BotRow:    srBot,
 						HeaderRow: headerRow,
 						StartCol:  sr.startCol,
 						EndCol:    sr.endCol,
@@ -4310,7 +4334,7 @@ func (m *tuiModel) renderHeader(width int, pal tuiPalette) string {
 			}
 		}
 	default:
-		writeSeg("agent-coord", pal.bold+pal.cyan+"agent-coord"+pal.reset)
+		writeSeg("agent-top", pal.bold+pal.cyan+"agent-top"+pal.reset)
 		if m.fleetEnabled {
 			b := m.fleetBadgeText(false)
 			writeSeg(" ", " ")
@@ -4794,12 +4818,49 @@ func (m *tuiModel) renderOverviewBlocks(width, height int, pal tuiPalette) []tui
 		hostTitle = "Host"
 	}
 	hostBox := tuiBox(hostTitle, m.hostRightNote(compact), hostLines, width, pal)
-	blocks = append(blocks, tuiVBlock{
+	hostBlk := tuiVBlock{
 		kind:  "overview_host",
 		title: hostTitle,
 		tab:   tuiTabLeases,
 		lines: hostBox,
-	})
+	}
+	// Make the Standby/Off strip directly clickable: clicking the `[H hosts]`
+	// button opens Fleet Hosts Settings, and clicking the rest of the strip
+	// toggles inline expand (`o`).
+	standbyStart, standbyCount := -1, 0
+	for i, hl := range hostLines {
+		plain := stripANSI(hl)
+		if strings.HasPrefix(plain, " Standby/Off:") || strings.HasPrefix(plain, " Standby / Disconnected hosts") {
+			standbyStart = i + 1 // +1 for tuiBox top border
+			standbyCount = len(hostLines) - i
+			break
+		}
+	}
+	if standbyStart >= 0 && standbyCount > 0 {
+		subRegs := []tuiVSubRegion{
+			{kind: "overview_host", tab: tuiTabLeases, startCol: 1, endCol: width},
+			{kind: "overview_standby", tab: tuiTabOverview, startCol: 1, endCol: width, rowOff: standbyStart, rowCount: standbyCount},
+		}
+		plainHdr := stripANSI(hostBox[standbyStart])
+		hostsBtnStart, hostsBtnWidth := -1, 0
+		if idx := strings.Index(plainHdr, "H hosts"); idx >= 0 {
+			hostsBtnStart = idx
+			hostsBtnWidth = tuiVisibleWidth("H hosts]")
+		} else if idx := strings.Index(plainHdr, "· H]"); idx >= 0 {
+			hostsBtnStart = idx + len("· ")
+			hostsBtnWidth = tuiVisibleWidth("H]")
+		}
+		if hostsBtnStart >= 0 && hostsBtnWidth > 0 {
+			startCol := tuiVisibleWidth(plainHdr[:hostsBtnStart]) + 1
+			endCol := min(width, startCol+hostsBtnWidth-1)
+			subRegs = append(subRegs, tuiVSubRegion{
+				kind: "overview_hosts_settings", tab: tuiTabOverview,
+				startCol: startCol, endCol: endCol, rowOff: standbyStart, rowCount: 1,
+			})
+		}
+		hostBlk.subRegions = subRegs
+	}
+	blocks = append(blocks, hostBlk)
 	usedH := len(hostBox)
 
 	// 2. Quotas + Usage: side-by-side when wide (>=110), stacked on narrower/mobile.
@@ -5497,7 +5558,7 @@ func (m *tuiModel) buildHostSummaryLines(innerW int, pal tuiPalette) []string {
 		}
 		var lines []string
 		if m.snap.fleet != nil && len(m.snap.fleet.Hosts) > 0 {
-			if strip := FormatFleetHostStrip(*m.snap.fleet, max(16, innerW-9)); strip != "" {
+			if strip := FormatFleetHostStripActiveOnly(*m.snap.fleet, max(16, innerW-9)); strip != "" {
 				lines = append(lines, " "+pal.cyan+"Fleet:"+pal.reset+" "+strip)
 			}
 			lines = append(lines, m.buildFleetStandbyStripLines(innerW, pal)...)
@@ -5536,7 +5597,7 @@ func (m *tuiModel) buildHostSummaryLines(innerW int, pal tuiPalette) []string {
 			if !m.snap.loadedFleet && m.snap.fleet == nil && m.snap.fleetErr == "" {
 				lines = append(lines, " "+pal.yellow+fmt.Sprintf("Fleet: loading %d peers...", len(m.fleetPeers))+pal.reset)
 			} else if m.snap.fleet != nil && len(m.snap.fleet.Hosts) > 0 {
-				if strip := FormatFleetHostStrip(*m.snap.fleet, max(16, innerW-9)); strip != "" {
+				if strip := FormatFleetHostStripActiveOnly(*m.snap.fleet, max(16, innerW-9)); strip != "" {
 					lines = append(lines, " "+pal.cyan+"Fleet:"+pal.reset+" "+strip)
 				}
 				lines = append(lines, m.buildFleetStandbyStripLines(innerW, pal)...)
@@ -5572,7 +5633,7 @@ func (m *tuiModel) buildHostSummaryLines(innerW int, pal tuiPalette) []string {
 			return append(lines, " "+pal.yellow+fmt.Sprintf("Fleet: loading %d peers...", len(m.fleetPeers))+pal.reset)
 		}
 		if m.snap.fleet != nil && len(m.snap.fleet.Hosts) > 0 {
-			if strip := FormatFleetHostStrip(*m.snap.fleet, maxStripW); strip != "" {
+			if strip := FormatFleetHostStripActiveOnly(*m.snap.fleet, maxStripW); strip != "" {
 				lines = append(lines, " "+pal.cyan+"Fleet:"+pal.reset+" "+strip)
 			}
 			lines = append(lines, m.buildFleetStandbyStripLines(innerW, pal)...)
@@ -9529,7 +9590,7 @@ func cmdTUI(a *Args) error {
 	if dumpSpec != "" {
 		w, h, err := parseDumpSize(dumpSpec)
 		if err != nil {
-			return fail("agent-coord tui: %v", err)
+			return fail("agent-top: %v", err)
 		}
 		m.snap.status, m.snap.statusErr = tuiFetchStatus()
 		m.snap.loadedStatus = true
@@ -9675,12 +9736,12 @@ func cmdTUI(a *Args) error {
 	}
 
 	if !tuiIsTTY(os.Stdin) || !tuiIsTTY(os.Stdout) {
-		return fail("agent-coord tui: requires an interactive terminal (use --dump WxH for non-interactive snapshots)")
+		return fail("agent-top: requires an interactive terminal (use --dump WxH for non-interactive snapshots)")
 	}
 
 	restore, err := tuiEnterRaw(os.Stdin)
 	if err != nil {
-		return fail("agent-coord tui: raw terminal mode failed: %v", err)
+		return fail("agent-top: raw terminal mode failed: %v", err)
 	}
 
 	enterSeq := "\x1b[?1049h\x1b[?25l"

@@ -554,6 +554,37 @@ func versionStringFor(prog string) string {
 	return prog + " " + s
 }
 
+// multicallToolName resolves the logical command name from argv[0] for
+// multicall symlink/copy installs (agent-meter, agent-quota, agent-top).
+func multicallToolName(prog string) string {
+	base := strings.TrimSpace(prog)
+	if i := strings.LastIndexAny(base, `/\`); i >= 0 {
+		base = base[i+1:]
+	}
+	base = strings.TrimSuffix(strings.ToLower(base), ".exe")
+	switch base {
+	case "agent-quota":
+		return "agent-quota"
+	case "agent-top":
+		return "agent-top"
+	default:
+		return "agent-meter"
+	}
+}
+
+// RunByProgName dispatches to RunMeter, RunQuota, or RunTop based on argv[0],
+// letting a single multicall binary serve all three commands via symlinks.
+func RunByProgName(prog string, argv []string) int {
+	switch multicallToolName(prog) {
+	case "agent-quota":
+		return RunQuota(argv)
+	case "agent-top":
+		return RunTop(argv)
+	default:
+		return RunMeter(argv)
+	}
+}
+
 // RunMeter is the entrypoint for the `agent-meter` binary.
 func RunMeter(argv []string) int {
 	activeTool = "agent-meter"

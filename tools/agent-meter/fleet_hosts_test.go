@@ -672,4 +672,62 @@ rpi4-hermes = { ssh = "mac@rpi4-hermes.ts.net", disconnected = true }
 	if !strings.Contains(expFrame, "(--hosts)") {
 		t.Fatalf("expected (--hosts) action in overlay:\n%s", expFrame)
 	}
+
+	// 8. Multicall argv[0] dispatch, remote script preference, and clickable Standby/Off strip.
+	assertEq(t, multicallToolName("/usr/local/bin/agent-meter"), "agent-meter")
+	assertEq(t, multicallToolName("/Users/mac/.local/bin/agent-quota"), "agent-quota")
+	assertEq(t, multicallToolName("C:\\bin\\agent-top.exe"), "agent-top")
+	assertEq(t, multicallToolName("C:\\bin\\AGENT-TOP.EXE"), "agent-top")
+	assertEq(t, multicallToolName("agent-quota.EXE"), "agent-quota")
+	assertEq(t, multicallToolName("unknown-bin"), "agent-meter")
+
+	remoteScript := buildFleetRemoteScript(7*86400, "agent", "", false)
+	if !strings.Contains(remoteScript, "command -v agent-top") || !strings.Contains(remoteScript, "agent-top fleet-export") {
+		t.Fatalf("expected buildFleetRemoteScript to prefer agent-top fleet-export: %s", remoteScript)
+	}
+	if !strings.Contains(fleetPeerQuotaScript, "command -v agent-quota") {
+		t.Fatalf("expected fleetPeerQuotaScript to prefer agent-quota: %s", fleetPeerQuotaScript)
+	}
+
+	// Overview Fleet strip omits trailing `(1 standby, 1 disc)` since Standby/Off sits below,
+	// and clicking Standby/Off toggles expand while clicking `H hosts` opens Hosts Settings.
+	mClick := newTuiModel(&Args{}, loadConfig(qCfg))
+	mClick.snap.loadedStatus = true
+	mClick.snap.loadedFleet = true
+	mClick.snap.fleet = &FleetSnapshot{
+		Hosts: []FleetHostSummary{
+			{Host: "mac-mini-m6", Profile: "mac-mini-m6", Target: "local", Local: true, Online: true, LatencyMS: 12},
+			{Host: "mac@win-minipc.ts.net", Profile: "win-minipc", Target: "mac@win-minipc.ts.net", Machine: "minipc", Online: true, LatencyMS: 48},
+			{Host: "mac@lin-minipc.ts.net", Profile: "lin-minipc", Target: "mac@lin-minipc.ts.net", Machine: "minipc", Standby: true, StandbyFor: "win-minipc"},
+			{Host: "mac@rpi4-hermes.ts.net", Profile: "rpi4-hermes", Target: "mac@rpi4-hermes.ts.net", Disconnected: true},
+		},
+	}
+	ov := stripANSI(mClick.renderFrame(110, 24, false))
+	if strings.Contains(ov, "(1 standby, 1 disc)") {
+		t.Fatalf("Overview Fleet strip should omit redundant folded summary:\n%s", ov)
+	}
+	// Locate the Standby/Off row and click it to toggle expand, then click `H hosts` to open overlay.
+	ovLines := strings.Split(ov, "\n")
+	standbyRow := -1
+	hostsCol := -1
+	for i, ln := range ovLines {
+		if strings.Contains(ln, "Standby/Off:") {
+			standbyRow = i + 1 // 1-based screen row
+			if idx := strings.Index(ln, "H hosts"); idx >= 0 {
+				hostsCol = len([]rune(ln[:idx])) + 2
+			}
+			break
+		}
+	}
+	if standbyRow < 0 || hostsCol < 0 {
+		t.Fatalf("could not find Standby/Off row in overview:\n%s", ov)
+	}
+	mClick.handleKey(tuiKeyEvent{kind: keyMouse, mouseBtn: 0, mouseCol: 6, mouseRow: standbyRow})
+	assertEq(t, mClick.showOfflineHosts, true)
+	mClick.handleKey(tuiKeyEvent{kind: keyMouse, mouseBtn: 0, mouseCol: hostsCol, mouseRow: standbyRow})
+	assertEq(t, mClick.showHosts, true)
+	hostsFrame := stripANSI(mClick.renderFrame(110, 24, false))
+	if !strings.Contains(hostsFrame, "Latency") || !strings.Contains(hostsFrame, "48ms") {
+		t.Fatalf("expected Latency column with 48ms in wide Hosts overlay:\n%s", hostsFrame)
+	}
 }

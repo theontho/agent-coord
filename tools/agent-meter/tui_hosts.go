@@ -357,6 +357,11 @@ func (m *tuiModel) renderHostsBlocks(width, height int, pal tuiPalette, origFlee
 
 	// Column widths adapt cleanly down to narrow terminals.
 	actionW := 13
+	showLat := innerW >= 96
+	latW := 0
+	if showLat {
+		latW = 7
+	}
 	statusW := 24
 	if innerW < 76 {
 		statusW = 16
@@ -364,15 +369,23 @@ func (m *tuiModel) renderHostsBlocks(width, height int, pal tuiPalette, origFlee
 	showTarget := innerW >= 84
 	targetW := 0
 	if showTarget {
-		targetW = min(30, max(16, (innerW-actionW-statusW-8)/2))
+		targetW = min(28, max(16, (innerW-actionW-statusW-latW-9)/2))
 	}
-	hostW := max(14, innerW-actionW-statusW-targetW-6)
+	extraGaps := 6
+	if showLat {
+		extraGaps += 1
+	}
+	hostW := max(14, innerW-actionW-statusW-targetW-latW-extraGaps)
 
 	var hdr string
-	if showTarget {
+	switch {
+	case showTarget && showLat:
+		hdr = fmt.Sprintf("  %-*s %-*s %-*s %*s %*s",
+			hostW, "Host", targetW, "Target", statusW, "Status", latW, "Latency", actionW, "Action")
+	case showTarget:
 		hdr = fmt.Sprintf("  %-*s %-*s %-*s %*s",
 			hostW, "Host", targetW, "Target", statusW, "Status", actionW, "Action")
-	} else {
+	default:
 		hdr = fmt.Sprintf("  %-*s %-*s %*s",
 			hostW, "Host", statusW, "Status", actionW, "Action")
 	}
@@ -456,15 +469,29 @@ func (m *tuiModel) renderHostsBlocks(width, height int, pal tuiPalette, origFlee
 			prefix = "▸ "
 		}
 
+		latTxt := "-"
+		if r.Summary != nil && r.Summary.Online && r.Summary.LatencyMS > 0 {
+			latTxt = fmt.Sprintf("%dms", r.Summary.LatencyMS)
+		}
+
 		var line string
-		if showTarget {
+		switch {
+		case showTarget && showLat:
+			line = fmt.Sprintf("%s%-*s %-*s %s%-*s%s %s%*s%s %s%*s%s",
+				prefix,
+				hostW, truncateRunes(label, hostW),
+				targetW, truncateRunes(target, targetW),
+				statusClr, statusW, truncateRunes(statusTxt, statusW), pal.reset,
+				pal.dim, latW, latTxt, pal.reset,
+				actionClr, actionW, actionTxt, pal.reset)
+		case showTarget:
 			line = fmt.Sprintf("%s%-*s %-*s %s%-*s%s %s%*s%s",
 				prefix,
 				hostW, truncateRunes(label, hostW),
 				targetW, truncateRunes(target, targetW),
 				statusClr, statusW, truncateRunes(statusTxt, statusW), pal.reset,
 				actionClr, actionW, actionTxt, pal.reset)
-		} else {
+		default:
 			line = fmt.Sprintf("%s%-*s %s%-*s%s %s%*s%s",
 				prefix,
 				hostW, truncateRunes(label, hostW),

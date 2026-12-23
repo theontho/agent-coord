@@ -80,6 +80,26 @@ func TestCodeSharedWithPRCoordinatorIsTheSame(t *testing.T) {
 	}
 }
 
+// agent-meter and agent-coord are separate modules that share the TOML config
+// parser and Unix socket staleness probe. Keep both copies identical so fixes
+// in one module never drift from the other.
+var sharedAgentCoordFuncs = strings.Fields(`parseTOML tomlArrayClosed stripTOMLComment
+	hasUnterminatedTOMLString tomlKeys tomlTable tomlValue tomlInlineTable tomlArray
+	isStaleUnixSocketErr`)
+
+func TestCodeSharedWithAgentCoordIsTheSame(t *testing.T) {
+	other := filepath.Join("..", "agent-coord")
+	if _, err := os.Stat(filepath.Join(other, "go.mod")); errors.Is(err, fs.ErrNotExist) {
+		t.Skip("agent-coord's source is not next to this module")
+	}
+	here, there := packageFuncs(t, "."), packageFuncs(t, other)
+	for _, name := range sharedAgentCoordFuncs {
+		if a, b := strings.Join(here[name], "\n"), strings.Join(there[name], "\n"); a == "" || a != b {
+			t.Errorf("%s differs from the copy in agent-coord (or is gone); change both", name)
+		}
+	}
+}
+
 // sharedFileBody drops CR and the package clause. pr-coord's copy lives in
 // package prcoord; agent-coord's stays package main. The rest of the file matches.
 func sharedFileBody(b []byte) []byte {

@@ -660,7 +660,8 @@ func buildFleetRemoteScript(sinceSec float64, by, agentFilter string, localScan 
 	q := newFleetQuery(sinceSec, by, agentFilter, localScan)
 	var sb strings.Builder
 	sb.WriteString(`PATH="$HOME/.local/bin:$PATH"; `)
-	sb.WriteString(`command -v agent-coord >/dev/null 2>&1 || { echo "agent-coord not found" >&2; exit 127; }; `)
+	fmt.Fprintf(&sb, `if command -v agent-top >/dev/null 2>&1; then agent-top fleet-export%s --since %s --by %s 2>/dev/null && exit 0; fi; `, q.filterArgs, sshQuote(q.since), sshQuote(q.by))
+	sb.WriteString(`command -v agent-coord >/dev/null 2>&1 || { echo "agent-top/agent-coord not found" >&2; exit 127; }; `)
 	fmt.Fprintf(&sb, `agent-coord fleet-export%s --since %s --by %s 2>/dev/null && exit 0; `, q.filterArgs, sshQuote(q.since), sshQuote(q.by))
 	sb.WriteString(`_ac_j() { _o=$("$@" 2>/dev/null); case "$_o" in \{*|\[*) printf '%s' "$_o" ;; *) printf 'null' ;; esac; }; `)
 	sb.WriteString(`_ac_ndj() { _o=$("$@" 2>/dev/null) || { printf 'null'; return; }; case "$_o" in \[*) printf '%s' "$_o"; return ;; esac; [ -z "$_o" ] && { printf '[]'; return; }; printf '['; _f=1; printf '%s\n' "$_o" | while IFS= read -r _l; do case "$_l" in \{*) [ "$_f" = 0 ] && printf ','; printf '%s' "$_l"; _f=0 ;; esac; done; printf ']'; }; `)
@@ -2684,7 +2685,7 @@ func MergeFleetRecentJobs(jobSets [][]TuiJobSummary, limit int) []TuiJobSummary 
 
 // ---------------------------------------------------------------- peer quota pull
 
-const fleetPeerQuotaScript = `PATH="$HOME/.local/bin:$PATH"; command -v agent-coord >/dev/null 2>&1 || exit 127; agent-coord quota --cached --json`
+const fleetPeerQuotaScript = `PATH="$HOME/.local/bin:$PATH"; if command -v agent-quota >/dev/null 2>&1; then agent-quota --cached --json; elif command -v agent-coord >/dev/null 2>&1; then agent-coord quota --cached --json; else exit 127; fi`
 
 func parsePeerQuotasOutput(raw []byte) []AccountQuota {
 	if qs := parseQuotasJSON(raw); len(qs) > 0 {
@@ -4096,6 +4097,17 @@ func (c *FleetCache) Invalidate() {
 // maxW > 0, the output is fitted within maxW runes, collapsing trailing hosts
 // into "│ +N" when needed.
 func FormatFleetHostStrip(snap FleetSnapshot, maxW int) string {
+	return formatFleetHostStrip(snap, maxW, true)
+}
+
+// FormatFleetHostStripActiveOnly formats only active and unexpectedly-offline
+// hosts (omitting the trailing standby/disconnected count), for contexts like
+// the TUI Overview where a dedicated Standby/Off strip sits right below.
+func FormatFleetHostStripActiveOnly(snap FleetSnapshot, maxW int) string {
+	return formatFleetHostStrip(snap, maxW, false)
+}
+
+func formatFleetHostStrip(snap FleetSnapshot, maxW int, includeFolded bool) string {
 	if len(snap.Hosts) == 0 {
 		return ""
 	}
@@ -4118,7 +4130,7 @@ func FormatFleetHostStrip(snap FleetSnapshot, maxW int) string {
 			segs = append(segs, fmt.Sprintf("%s — off", lbl))
 		}
 	}
-	if standbyCount > 0 || discCount > 0 {
+	if includeFolded && (standbyCount > 0 || discCount > 0) {
 		var folded []string
 		if standbyCount > 0 {
 			folded = append(folded, fmt.Sprintf("%d standby", standbyCount))
