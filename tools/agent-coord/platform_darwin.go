@@ -265,30 +265,30 @@ func memTotal() int64 {
 // vmStatistics64 matches struct vm_statistics64 rev1 (mach/vm_statistics.h,
 // HOST_VM_INFO64_COUNT = 38 natural_t's = 152 bytes).
 type vmStatistics64 struct {
-	FreeCount                  uint32 // includes speculative_count
-	ActiveCount                uint32
-	InactiveCount              uint32
-	WireCount                  uint32
-	ZeroFillCount              uint64
-	Reactivations              uint64
-	Pageins                    uint64
-	Pageouts                   uint64
-	Faults                     uint64
-	CowFaults                  uint64
-	Lookups                    uint64
-	Hits                       uint64
-	Purges                     uint64
-	PurgeableCount             uint32
-	SpeculativeCount           uint32
-	Decompressions             uint64
-	Compressions               uint64
-	Swapins                    uint64
-	Swapouts                   uint64
-	CompressorPageCount        uint32
-	ThrottledCount             uint32
-	ExternalPageCount          uint32 // file-backed (non-swap) pages
-	InternalPageCount          uint32 // anonymous pages
-	TotalUncompressedInComp    uint64
+	FreeCount               uint32 // includes speculative_count
+	ActiveCount             uint32
+	InactiveCount           uint32
+	WireCount               uint32
+	ZeroFillCount           uint64
+	Reactivations           uint64
+	Pageins                 uint64
+	Pageouts                uint64
+	Faults                  uint64
+	CowFaults               uint64
+	Lookups                 uint64
+	Hits                    uint64
+	Purges                  uint64
+	PurgeableCount          uint32
+	SpeculativeCount        uint32
+	Decompressions          uint64
+	Compressions            uint64
+	Swapins                 uint64
+	Swapouts                uint64
+	CompressorPageCount     uint32
+	ThrottledCount          uint32
+	ExternalPageCount       uint32 // file-backed (non-swap) pages
+	InternalPageCount       uint32 // anonymous pages
+	TotalUncompressedInComp uint64
 }
 
 // darwinMemAvailable estimates memory available without swapping: free pages
