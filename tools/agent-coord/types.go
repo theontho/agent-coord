@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"path/filepath"
 	"strings"
 )
 
@@ -298,6 +299,25 @@ func humanCap(size float64) string {
 		return humanBytesShort(size)
 	}
 	return human(size)
+}
+
+func firstNonEmpty(a, b string) string {
+	if strings.TrimSpace(a) != "" {
+		return a
+	}
+	return b
+}
+
+func repoLabel(dir string) string {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return "unknown"
+	}
+	base := filepath.Base(filepath.Clean(dir))
+	if base == "" || base == "." || base == string(filepath.Separator) {
+		return "unknown"
+	}
+	return base
 }
 
 // g formats v: whole numbers below 1e15 as integers, others as %.6g.

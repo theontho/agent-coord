@@ -7,6 +7,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -306,44 +307,13 @@ MESSAGES
       bedside jobs/*.jsonl (deduped by lease ID); --bedside-compare compares
       agent-coord vs bedside totals; --overlay ID queries bedside Protocol 4
       history for that job's [start, end] window.
-  agent-coord usage [--since D] [--by agent|provider|model|repo|day|pr] [--agent KIND] [--hosts H1,H2] [--live] [--sessions [--limit N]] [--storage] [--rollup] [--refresh-prices] [--bedside] [--bedside-dir DIR] [--bedside-compare] [--local] [--json]
-      Token usage and estimated token cost across coding agents (claude, codex, agy,
-      gemini, grok, copilot, vscode-copilot, cursor, cursor-agent, pi,
-      opencode, amp, hermes, dsh) parsed incrementally from their local session
-      logs into 15-minute UTC buckets (default last 7d). --hosts merges across
-      SSH peers (same as 'agent-coord fleet'); --storage reports local agent
-      log/state disk usage; --sessions and --by pr link root sessions,
-      subagents, agent-coord jobs and pr-coord PRs; --refresh-prices updates the
-      live model pricing catalog (models.dev, OpenRouter, and OpenRouter
-      generation calibration) before scanning; --bedside / --bedside-compare
-      merge or compare against bedside's dataset.
-  agent-coord fleet [--hosts H1,H2,local] [--since D] [--by agent|provider|model|repo|day|host] [--agent KIND] [--json]
-      Aggregate token usage, daily history, top repos, live sessions, and
-      deduplicated quotas in parallel across this host and SSH peers.
-  agent-coord quota [--provider LIST] [--account NAME] [--refresh] [--cached] [--history] [--events] [--since D] [--json]
-      Remaining account quota, reset times, and provider status across agy,
-      claude, codex, grok, copilot and opencode-go by default (plus gemini,
-      cursor and openrouter via --provider or [quota.accounts.NAME] in
-      config.toml), cached for 5 min.
-      --history and --events inspect recorded quota history and detected
-      chunk-back/reset/spike events (default --since 7d).
-      --ingest-claude reads Claude Code statusLine JSON from stdin to record
-      live 5h/7d percentages with zero API calls.
-  agent-coord credits [--provider LIST] [--days N] [--refresh] [--cached] [--json]
-      Organization / API spend and extra credit tracking across Copilot AI
-      Credits (1 AIC = $0.01), Anthropic/Claude, OpenAI/Codex, and Google
-      Cloud/Gemini (plus [org.credits.NAME] grants in config.toml).
-  agent-coord [tui|top] [--tab overview|usage|quotas|sessions|jobs|inbox] [--since D]
-                      [--by agent|provider|model|repo|day|pr] [--agent KIND] [--hosts H1,H2]
-                      [--privacy 0|1|2] [--no-mouse] [--refresh] [--interval D]
-                      [--dump WxH | --dump-ansi WxH] [--keys STR] [--no-color]
-      Interactive terminal UI (launched by default when run with no arguments
-      on a TTY; prints help when piped). Responsive from mobile (32 cols) to
-      wide terminals. Supports mouse clicks/scroll wheel (--no-mouse disables)
-      and --privacy 1|2 screenshot redaction (p cycles off/names/all).
-      Keys: 1-5/Tab views, j/k scroll, Enter drill-down/job graphs, Esc back,
-      w window, v group, a agent, c chart tok$/tok, f fleet toggle, p privacy,
-      r refresh, R live quotas/credits/status, ? help, q quit.
+
+COMPANION TOOLS
+  Token usage, provider quotas/credits, and the fleet cockpit TUI live in
+  dedicated Unix binaries (still forwarded if invoked via agent-coord):
+    agent-meter   local token usage, sessions, storage, and pricing ledger
+    agent-quota   provider quotas, org credits, provider status, and history
+    agent-top     interactive cockpit TUI and SSH fleet overview
 
 PROJECTS
   Use MIN:MAX for everything except timing runs. Fairness between projects
@@ -678,7 +648,7 @@ func flagOpt(name string, dest func(a *Args) *bool) option {
 }
 
 var subcommands = []string{"run", "hold", "check", "status", "poll", "phase", "history", "alerts", "report", "jobs",
-	"send", "inbox", "agents", "lock", "unlock", "release", "demote", "session", "serve", "service", "ports", "why", "delegate", "disk-pool", "usage", "fleet", "fleet-export", "quota", "credits", "tui", "top", "replay"}
+	"send", "inbox", "agents", "lock", "unlock", "release", "demote", "session", "serve", "service", "ports", "why", "delegate", "disk-pool", "replay"}
 
 // optionsFor lists a subcommand's options and its required ones.
 func optionsFor(action string) ([]option, []string) {
@@ -896,87 +866,6 @@ func optionsFor(action string) ([]option, []string) {
 			flagOpt("--json", func(a *Args) *bool { return &a.JSON }),
 			flagOpt("--all", func(a *Args) *bool { return &a.All }),
 			flagOpt("--force", func(a *Args) *bool { return &a.Force }))
-	case "usage":
-		opts = append(opts,
-			ptrOpt("--since", parseDuration, func(a *Args) **float64 { return &a.Since }),
-			choiceOpt("--by", []string{"agent", "provider", "model", "repo", "day", "pr"}, func(a *Args) *string { return &a.UsageBy }),
-			strOpt("--agent", func(a *Args) *string { return &a.FilterAgent }),
-			strOpt("--hosts", func(a *Args) *string { return &a.Hosts }),
-			valueOpt("--limit", parseIntArg, func(a *Args) *int { return &a.Limit }),
-			flagOpt("--live", func(a *Args) *bool { return &a.Live }),
-			flagOpt("--local", func(a *Args) *bool { return &a.Local }),
-			flagOpt("--sessions", func(a *Args) *bool { return &a.Sessions }),
-			flagOpt("--storage", func(a *Args) *bool { return &a.Storage }),
-			flagOpt("--rollup", func(a *Args) *bool { return &a.Rollup }),
-			flagOpt("--refresh-prices", func(a *Args) *bool { return &a.RefreshPrices }),
-			flagOpt("--bedside", func(a *Args) *bool { return &a.Bedside }),
-			strOpt("--bedside-dir", func(a *Args) *string { return &a.BedsideDir }),
-			flagOpt("--bedside-compare", func(a *Args) *bool { return &a.BedsideCompare }),
-			flagOpt("--json", func(a *Args) *bool { return &a.JSON }))
-	case "fleet":
-		opts = append(opts,
-			strOpt("--hosts", func(a *Args) *string { return &a.Hosts }),
-			ptrOpt("--since", parseDuration, func(a *Args) **float64 { return &a.Since }),
-			choiceOpt("--by", []string{"agent", "provider", "model", "repo", "day", "host"}, func(a *Args) *string { return &a.UsageBy }),
-			strOpt("--agent", func(a *Args) *string { return &a.FilterAgent }),
-			flagOpt("--local", func(a *Args) *bool { return &a.Local }),
-			flagOpt("--json", func(a *Args) *bool { return &a.JSON }))
-	case "fleet-export":
-		opts = append(opts,
-			ptrOpt("--since", parseDuration, func(a *Args) **float64 { return &a.Since }),
-			choiceOpt("--by", []string{"agent", "provider", "model", "repo", "day"}, func(a *Args) *string { return &a.UsageBy }),
-			strOpt("--agent", func(a *Args) *string { return &a.FilterAgent }),
-			flagOpt("--local", func(a *Args) *bool { return &a.Local }))
-	case "quota":
-		opts = append(opts,
-			strOpt("--provider", func(a *Args) *string { return &a.Provider }),
-			strOpt("--account", func(a *Args) *string { return &a.Name }),
-			flagOpt("--refresh", func(a *Args) *bool { return &a.Refresh }),
-			flagOpt("--cached", func(a *Args) *bool { return &a.Cached }),
-			flagOpt("--ingest-claude", func(a *Args) *bool { return &a.IngestClaude }),
-			flagOpt("--history", func(a *Args) *bool { return &a.History }),
-			flagOpt("--events", func(a *Args) *bool { return &a.Events }),
-			ptrOpt("--since", parseDuration, func(a *Args) **float64 { return &a.Since }),
-			flagOpt("--json", func(a *Args) *bool { return &a.JSON }))
-	case "credits":
-		opts = append(opts,
-			strOpt("--provider", func(a *Args) *string { return &a.Provider }),
-			option{name: "--days", set: func(a *Args, v string) error {
-				x, err := parseFloatArg(v)
-				if err != nil {
-					return err
-				}
-				a.Days = x
-				a.DaysSet = true
-				return nil
-			}},
-			flagOpt("--refresh", func(a *Args) *bool { return &a.Refresh }),
-			flagOpt("--cached", func(a *Args) *bool { return &a.Cached }),
-			flagOpt("--json", func(a *Args) *bool { return &a.JSON }))
-	case "tui", "top":
-		opts = append(opts,
-			choiceOpt("--tab", []string{"overview", "usage", "quotas", "sessions", "leases", "jobs", "inbox", "messages", "1", "2", "3", "4", "5", "6"}, func(a *Args) *string { return &a.Tab }),
-			ptrOpt("--since", parseDuration, func(a *Args) **float64 { return &a.Since }),
-			choiceOpt("--by", []string{"agent", "provider", "model", "repo", "day", "host", "pr"}, func(a *Args) *string { return &a.UsageBy }),
-			strOpt("--agent", func(a *Args) *string { return &a.FilterAgent }),
-			strOpt("--hosts", func(a *Args) *string { return &a.Hosts }),
-			strOpt("--bedside-dir", func(a *Args) *string { return &a.BedsideDir }),
-			flagOpt("--bedside-compare", func(a *Args) *bool { return &a.BedsideCompare }),
-			flagOpt("--local", func(a *Args) *bool { return &a.Local }),
-			flagOpt("--refresh", func(a *Args) *bool { return &a.Refresh }),
-			ptrOpt("--interval", parseDuration, func(a *Args) **float64 { return &a.Interval }),
-			strOpt("--dump", func(a *Args) *string { return &a.Dump }),
-			strOpt("--dump-ansi", func(a *Args) *string { return &a.DumpANSI }),
-			strOpt("--keys", func(a *Args) *string { return &a.Keys }),
-			flagOpt("--no-color", func(a *Args) *bool { return &a.NoColor }),
-			flagOpt("--no-mouse", func(a *Args) *bool { return &a.NoMouse }),
-			valueOpt("--privacy", func(v string) (int, error) {
-				n, err := parseIntArg(v)
-				if err != nil || n < 0 || n > 2 {
-					return 0, fmt.Errorf("expected 0, 1, or 2, got %q", v)
-				}
-				return n, nil
-			}, func(a *Args) *int { return &a.Privacy }))
 	}
 	return opts, required
 }
@@ -1248,11 +1137,43 @@ func validate(a *Args) error {
 	return nil
 }
 
+func isTerminalFile(f *os.File) bool {
+	if f == nil {
+		return false
+	}
+	st, err := f.Stat()
+	return err == nil && (st.Mode()&os.ModeCharDevice) != 0
+}
+
+// delegateCompanion forwards legacy usage/quota/credits/fleet/tui subcommands
+// to the standalone Unix binaries (agent-meter, agent-quota, agent-top).
+func delegateCompanion(bin string, args []string) int {
+	path, err := exec.LookPath(bin)
+	if err != nil {
+		errln("agent-coord: %s is not installed in PATH (split out of agent-coord; run 'skill-dump update' to install it)", bin)
+		return 1
+	}
+	cmd := exec.Command(path, args...)
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	if err := cmd.Run(); err != nil {
+		if ee, ok := err.(*exec.ExitError); ok {
+			return ee.ExitCode()
+		}
+		errln("agent-coord: %s: %v", bin, err)
+		return 1
+	}
+	return 0
+}
+
 // run is the CLI: it returns the process's exit code.
 func run(argv []string) int {
 	if len(argv) == 0 {
-		if stdout == os.Stdout && tuiIsTTY(os.Stdin) && tuiIsTTY(os.Stdout) {
-			return exitCode(cmdTUI(&Args{Action: "tui"}))
+		if stdout == os.Stdout && isTerminalFile(os.Stdin) && isTerminalFile(os.Stdout) {
+			if _, err := exec.LookPath("agent-top"); err == nil {
+				return delegateCompanion("agent-top", nil)
+			}
 		}
 		fmt.Fprint(stdout, helpText)
 		return 0
@@ -1264,6 +1185,18 @@ func run(argv []string) int {
 	if argv[0] == "--version" || argv[0] == "-V" || argv[0] == "version" {
 		fmt.Fprintln(stdout, versionString())
 		return 0
+	}
+	switch argv[0] {
+	case "usage":
+		return delegateCompanion("agent-meter", argv)
+	case "quota":
+		return delegateCompanion("agent-quota", argv[1:])
+	case "credits":
+		return delegateCompanion("agent-quota", argv)
+	case "fleet", "fleet-export":
+		return delegateCompanion("agent-top", argv)
+	case "tui", "top":
+		return delegateCompanion("agent-top", argv[1:])
 	}
 	if argv[0] == "agent" {
 		return cmdAgent(argv[1:]) // CMD's arguments are never parsed
@@ -1364,18 +1297,6 @@ func dispatch(a *Args) error {
 		code, err = cmdDelegate(a)
 	case "disk-pool":
 		code, err = cmdDiskPool(a)
-	case "usage":
-		err = cmdUsage(a)
-	case "fleet":
-		err = cmdFleet(a)
-	case "fleet-export":
-		err = cmdFleetExport(a)
-	case "quota":
-		err = cmdQuota(a)
-	case "credits":
-		err = cmdCredits(a)
-	case "tui", "top":
-		err = cmdTUI(a)
 	}
 	if err != nil {
 		return err
@@ -1873,7 +1794,6 @@ func cmdStatus(a *Args) error {
 			humanV(m["free"]), humanV(m["margin"]), gv(m["overcommit"]))
 	}
 	printPressure(s)
-	printStatusQuota(s)
 	type row struct {
 		state string
 		x     map[string]any
@@ -2434,26 +2354,6 @@ func padLeftRunes(s string, width int) string {
 		return s
 	}
 	return strings.Repeat(" ", width-n) + s
-}
-
-func formatEnergyWhShort(wh float64) string {
-	if wh >= 1000 {
-		return fmt.Sprintf("%.2fkWh", wh/1000.0)
-	}
-	if wh >= 10 {
-		return fmt.Sprintf("%.1fWh", wh)
-	}
-	return fmt.Sprintf("%.2fWh", wh)
-}
-
-func formatEnergyPowerLabel(wh float64) string {
-	if wh >= 100 {
-		return fmt.Sprintf("%.2f kWh", wh/1000.0)
-	}
-	if wh >= 10 {
-		return fmt.Sprintf("%.1fWh", wh)
-	}
-	return fmt.Sprintf("%.2fWh", wh)
 }
 
 func formatLeaseTelemetryTag(x map[string]any) string {

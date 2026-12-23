@@ -357,35 +357,6 @@ func devBuildBarSpec() string {
 	return strings.Join(parts, " - ")
 }
 
-func parseDevBarSpec(spec string) (devBuildInfo, bool) {
-	s := strings.TrimSpace(spec)
-	if s == "" {
-		return devBuildInfo{}, false
-	}
-	parts := strings.Split(s, " - ")
-	last := strings.TrimSpace(parts[len(parts)-1])
-	ts, ok := parseBuildTime(last)
-	if !ok {
-		return devBuildInfo{}, false
-	}
-	info := devBuildInfo{
-		rawTime: last,
-		builtAt: ts,
-		hasTime: true,
-	}
-	head := parts[:len(parts)-1]
-	switch len(head) {
-	case 0:
-		// timestamp only
-	case 1:
-		info.commit = strings.TrimSpace(head[0])
-	default:
-		info.commit = strings.TrimSpace(head[len(head)-1])
-		info.branch = strings.TrimSpace(strings.Join(head[:len(head)-1], " - "))
-	}
-	return info, true
-}
-
 func formatDevBuildBar(info devBuildInfo, now time.Time, loc *time.Location, maxWidth int) string {
 	if loc == nil {
 		loc = time.Local
@@ -462,17 +433,6 @@ func formatDevBuildBar(info devBuildInfo, now time.Time, loc *time.Location, max
 	return truncateRunes(full, maxWidth)
 }
 
-func formatDevBarSpec(spec string, now time.Time, loc *time.Location, maxWidth int) string {
-	if info, ok := parseDevBarSpec(spec); ok {
-		return formatDevBuildBar(info, now, loc, maxWidth)
-	}
-	s := strings.TrimSpace(spec)
-	if maxWidth > 0 {
-		return truncateRunes(s, maxWidth)
-	}
-	return s
-}
-
 // devBuildBarTextAt returns the formatted dev-bar label for the given reference
 // time, timezone, and optional max display width (0 for unbounded), or "" for
 // release builds.
@@ -482,12 +442,6 @@ func devBuildBarTextAt(now time.Time, loc *time.Location, maxWidth int) string {
 		return ""
 	}
 	return formatDevBuildBar(info, now, loc, maxWidth)
-}
-
-// devBuildBarText returns the label shown inside the TUI's top yellow dev bar
-// in local time with build age, or "" for release builds.
-func devBuildBarText() string {
-	return devBuildBarTextAt(time.Now(), time.Local, 0)
 }
 
 func versionString() string {

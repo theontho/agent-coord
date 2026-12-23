@@ -4,7 +4,8 @@ Tools for running many AI coding agents on your own machines at once.
 
 | Tool | What it does |
 | --- | --- |
-| [`agent-coord`](tools/agent-coord/README.md) | A per-user service that shares a computer's CPU, RAM and disk between agents: leases with a FIFO + backfill queue and fair share across projects, elastic leases, RAM ceilings for agent processes (systemd/cgroups on Linux, process-tree sampling on macOS, job objects on Windows), named locks (GPU, VMs), multi-host placement over SSH, job sizing learned from history, detached runs and an agent message inbox. A single Go binary. |
+| [`agent-coord`](tools/agent-coord/README.md) | A per-user offline service that shares a computer's CPU, RAM and disk between agents: leases with a FIFO + backfill queue and fair share across projects, elastic leases, RAM ceilings for agent processes (systemd/cgroups on Linux, process-tree sampling on macOS, job objects on Windows), named locks (GPU, VMs), multi-host placement over SSH, job sizing learned from history, detached runs and an agent message inbox. A single Go binary. |
+| [`agent-meter`](tools/agent-meter/README.md) | Focused companion binaries split out of `agent-coord`: **`agent-meter`** (local coding-agent token, USD cost, live session, storage, and pricing ledger), **`agent-quota`** (multi-provider account quotas, org credits, provider status, and passive history recorder), and **`agent-top`** (interactive cockpit TUI and SSH fleet overview composing `bedside`, `agent-coord`, `agent-meter`, and `agent-quota`). |
 | [`pr-coord`](tools/pr-coordinator/README.md) | Opt-in multi-host pull-request landing coordinator, merge train and test-evidence dashboards, with the [`pr-coordinator` skill](skills/pr-coordinator/SKILL.md) for the supervising agent. |
 
 ## Screenshots

@@ -77,7 +77,7 @@ func TestMain(m *testing.M) {
 	StateFile = filepath.Join(runtime, "state", "state.json")
 	HistoryFile = filepath.Join(runtime, "state", "history.jsonl")
 	ConfigFile = filepath.Join(runtime, "config", "agent-coord", "config.toml")
-	defaultSocket, defaultStateFile, defaultFleetConfigFile = SocketPath, StateFile, ConfigFile
+	defaultSocket, defaultStateFile = SocketPath, StateFile
 	// The same for everything read through the home directory or a tool's
 	// own variable (other agents' logs and credentials, pr-coord datasets,
 	// the bedside daemon): tests set what they need under t.TempDir().
