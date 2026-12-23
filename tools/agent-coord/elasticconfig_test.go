@@ -46,8 +46,25 @@ hide_providers = [
 	if len(cfg.Errors) != 0 {
 		t.Fatalf("unexpected config errors: %v", cfg.Errors)
 	}
-	if !cfg.Quota.HideFree || len(cfg.Quota.HideProviders) != 1 || cfg.Quota.HideProviders[0] != "codex" {
-		t.Fatalf("unexpected quota config: %+v", cfg.Quota)
+
+	// Multiline resource labels array also parses cleanly through loadConfig.
+	resText := `
+[resources.cargo-build]
+count = 2
+labels = [
+  "cargo build",
+  "cargo test",
+]
+`
+	if err := os.WriteFile(path, []byte(resText), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resCfg := loadConfig(path)
+	if len(resCfg.Errors) != 0 {
+		t.Fatalf("unexpected resource config errors: %v", resCfg.Errors)
+	}
+	if r := resCfg.Resources["cargo-build"]; r == nil || r.Count != 2 || len(r.Labels) != 2 || r.Labels[1] != "cargo test" {
+		t.Fatalf("unexpected resource config: %+v", r)
 	}
 
 	// Escaped quotes before '#' inside multiline array strings must not be stripped as comments.

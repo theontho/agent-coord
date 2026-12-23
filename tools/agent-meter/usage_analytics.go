@@ -1,0 +1,2130 @@
+package meter
+
+// CodexBar-style usage analytics, reset-aligned rolling quota windows, daily
+// sparkline & multi-row terminal bar charts, per-provider project breakdowns,
+// inline reserve/expiry/reset-credit formatters, and fast bounded agent
+// storage footprint scanning.
+
+import (
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+	"unicode/utf8"
+)
+
+const (
+	defaultAnalyticsDays    = 30
+	defaultRollingWindowSec = 7 * 86400
+	defaultMaxWalkFiles     = 50000
+)
+
+var sparklineBlocks = []rune{'▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'}
+
+// DailyPoint holds one local calendar day's aggregated token & cost totals.
+type DailyPoint struct {
+	Date           string  `json:"date"` // YYYY-MM-DD (local time)
+	Tokens         int64   `json:"tokens"`
+	Cost           float64 `json:"cost"`
+	HasCost        bool    `json:"has_cost"`
+	Turns          int64   `json:"turns"`
+	TopModel       string  `json:"top_model,omitempty"`
+	TopModelTokens int64   `json:"top_model_tokens,omitempty"`
+	TopModelCost   float64 `json:"top_model_cost,omitempty"`
+}
+
+// RollingWindowStat summarizes token & cost spend for one reset-aligned window
+// (e.g. "Current window", "Previous window", "2 windows ago", "3 windows ago").
+type RollingWindowStat struct {
+	Label    string  `json:"label"`
+	StartTS  int64   `json:"start_ts"`
+	EndTS    int64   `json:"end_ts"`
+	Tokens   int64   `json:"tokens"`
+	Cost     float64 `json:"cost"`
+	HasCost  bool    `json:"has_cost"`
+	Turns    int64   `json:"turns"`
+	TopModel string  `json:"top_model,omitempty"`
+}
+
+// ProjectUsageRow summarizes one repository's share of 30-day provider usage.
+type ProjectUsageRow struct {
+	Repo     string  `json:"repo"`
+	Tokens   int64   `json:"tokens"`
+	Cost     float64 `json:"cost"`
+	HasCost  bool    `json:"has_cost"`
+	SharePct float64 `json:"share_pct"`
+	Turns    int64   `json:"turns"`
+}
+
+// ProviderAnalyticsSummary aggregates CodexBar-style 30-day usage, today's
+// spend, reset-aligned rolling quota windows, daily series, and top projects
+// for a single quota provider (or all agents when Provider == "").
+type ProviderAnalyticsSummary struct {
+	Provider         string              `json:"provider"`
+	Today            DailyPoint          `json:"today"`
+	Window30dTokens  int64               `json:"window_30d_tokens"`
+	Window30dCost    float64             `json:"window_30d_cost"`
+	Window30dHasCost bool                `json:"window_30d_has_cost,omitempty"`
+	TopModel         string              `json:"top_model,omitempty"`
+	RecentWindows    []RollingWindowStat `json:"recent_windows"`
+	Daily            []DailyPoint        `json:"daily"`
+	TopProjects      []ProjectUsageRow   `json:"top_projects,omitempty"`
+}
+
+// AgentStorageEntry reports the local disk footprint of one coding agent.
+type AgentStorageEntry struct {
+	Agent      string   `json:"agent"`
+	Bytes      int64    `json:"bytes"`
+	HumanBytes string   `json:"human_bytes"`
+	Files      int64    `json:"files"`
+	Paths      []string `json:"paths"`
+	Truncated  bool     `json:"truncated,omitempty"`
+}
+
+// AgentStorageReport summarizes disk usage across all tracked coding agents.
+type AgentStorageReport struct {
+	Entries    []AgentStorageEntry `json:"entries"`
+	TotalBytes int64               `json:"total_bytes"`
+	HumanBytes string              `json:"human_bytes"`
+	TotalFiles int64               `json:"total_files"`
+	Truncated  bool                `json:"truncated,omitempty"`
+	DurationMS int64               `json:"duration_ms"`
+}
+
+// ---------------------------------------------------------------- provider mapping
+
+// ProviderAgentKinds maps a quota provider name (e.g. "copilot", "cursor",
+// "claude") to the UsageBucket.Kind values that belong to it. Returns nil for
+// "" or "all" (meaning match all agent kinds).
+func ProviderAgentKinds(provider string) []string {
+	p := strings.ToLower(strings.TrimSpace(provider))
+	switch p {
+	case "", "all":
+		return nil
+	case "claude":
+		return []string{"claude"}
+	case "codex":
+		return []string{"codex"}
+	case "agy":
+		return []string{"agy"}
+	case "grok":
+		return []string{"grok"}
+	case "copilot":
+		return []string{"copilot", "vscode-copilot"}
+	case "gemini":
+		return []string{"gemini"}
+	case "cursor":
+		return []string{"cursor", "cursor-agent"}
+	case "opencode-go":
+		return []string{"opencode"}
+	default:
+		return []string{p}
+	}
+}
+
+// matchProviderKind reports whether bucket kind k belongs to normalized
+// provider p ("" or "all" matches every kind), with zero allocations.
+func matchProviderKind(normProv, kind string) bool {
+	switch normProv {
+	case "", "all":
+		return true
+	case "copilot":
+		return strings.EqualFold(kind, "copilot") || strings.EqualFold(kind, "vscode-copilot")
+	case "cursor":
+		return strings.EqualFold(kind, "cursor") || strings.EqualFold(kind, "cursor-agent")
+	case "opencode-go":
+		return strings.EqualFold(kind, "opencode")
+	default:
+		return strings.EqualFold(kind, normProv)
+	}
+}
+
+// providerUsesAgentKinds reports whether a quota provider name maps to
+// coding-agent UsageBucket kinds rather than a provider ID stored on buckets.
+func providerUsesAgentKinds(normProv string) bool {
+	if normProv == "" || normProv == "all" || normProv == "opencode-go" {
+		return true
+	}
+	return contains(AgentKinds, normProv)
+}
+
+// matchProviderBucket matches a normalized provider filter against a bucket,
+// supporting both agent-kind quota providers (e.g. copilot) and upstream
+// provider IDs recorded for multi-provider harnesses (e.g. openrouter).
+func matchProviderBucket(normProv, kind, provider, model string) bool {
+	if normProv == "" || normProv == "all" {
+		return true
+	}
+	if providerUsesAgentKinds(normProv) {
+		return matchProviderKind(normProv, kind)
+	}
+	return providerGroupKey(kind, provider, model) == normProv
+}
+
+// ---------------------------------------------------------------- daily series
+
+type modelEntry struct {
+	name    string
+	tokens  int64
+	cost    float64
+	hasCost bool
+}
+
+type modelSlice []modelEntry
+
+func (ms *modelSlice) add(name string, tok int64, cost float64, hasCost bool) {
+	s := *ms
+	for i := range s {
+		if s[i].name == name {
+			s[i].tokens += tok
+			if hasCost {
+				s[i].cost += cost
+				s[i].hasCost = true
+			}
+			return
+		}
+	}
+	*ms = append(s, modelEntry{name: name, tokens: tok, cost: cost, hasCost: hasCost})
+}
+
+func (ms modelSlice) pickTop() (name string, tokens int64, cost float64) {
+	if len(ms) == 0 {
+		return "", 0, 0
+	}
+	hasKnown := false
+	for i := range ms {
+		if ms[i].name != "" && ms[i].name != "unknown" && ms[i].tokens > 0 {
+			hasKnown = true
+			break
+		}
+	}
+	bestIdx := -1
+	for i := range ms {
+		e := &ms[i]
+		if e.name == "" || (hasKnown && e.name == "unknown") {
+			continue
+		}
+		if bestIdx < 0 {
+			bestIdx = i
+			continue
+		}
+		b := &ms[bestIdx]
+		if e.tokens > b.tokens ||
+			(e.tokens == b.tokens && e.cost > b.cost) ||
+			(e.tokens == b.tokens && e.cost == b.cost && e.name < b.name) {
+			bestIdx = i
+		}
+	}
+	if bestIdx < 0 {
+		return "", 0, 0
+	}
+	return ms[bestIdx].name, ms[bestIdx].tokens, ms[bestIdx].cost
+}
+
+// makeContiguousDayWindow returns days contiguous local-calendar DailyPoints
+// ending on the local calendar day of now, plus exact local-midnight Unix
+// timestamps bounds[0..days] such that day i is [bounds[i], bounds[i+1]).
+func makeContiguousDayWindow(days int, now int64) ([]DailyPoint, []int64) {
+	if days <= 0 {
+		days = defaultAnalyticsDays
+	}
+	if now <= 0 {
+		now = time.Now().Unix()
+	}
+	nowLocal := time.Unix(now, 0).Local()
+	today := time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day(), 0, 0, 0, 0, nowLocal.Location())
+	start := today.AddDate(0, 0, -(days - 1))
+
+	points := make([]DailyPoint, days)
+	bounds := make([]int64, days+1)
+	for i := 0; i < days; i++ {
+		t := start.AddDate(0, 0, i)
+		points[i] = DailyPoint{Date: t.Format("2006-01-02")}
+		bounds[i] = t.Unix()
+	}
+	bounds[days] = start.AddDate(0, 0, days).Unix()
+	return points, bounds
+}
+
+// dayIndexForTS maps a Unix timestamp to its local-calendar day index in
+// bounds[0..days] using O(1) integer arithmetic with DST adjustment (zero
+// time.Format calls or string allocations). Returns -1 if outside the window.
+func dayIndexForTS(ts int64, bounds []int64) int {
+	n := len(bounds) - 1
+	if n <= 0 || ts < bounds[0] || ts >= bounds[n] {
+		return -1
+	}
+	idx := int((ts - bounds[0]) / 86400)
+	if idx >= n {
+		idx = n - 1
+	}
+	for idx > 0 && ts < bounds[idx] {
+		idx--
+	}
+	for idx+1 < n && ts >= bounds[idx+1] {
+		idx++
+	}
+	return idx
+}
+
+func makeContiguousDays(days int, now int64) ([]DailyPoint, map[string]int) {
+	points, _ := makeContiguousDayWindow(days, now)
+	dateIdx := make(map[string]int, len(points))
+	for i := range points {
+		dateIdx[points[i].Date] = i
+	}
+	return points, dateIdx
+}
+
+func buildDailySeriesForKinds(buckets map[string]*UsageBucket, kinds map[string]bool, days int, now int64) []DailyPoint {
+	points, bounds := makeContiguousDayWindow(days, now)
+	dayModels := make([]modelSlice, len(points))
+
+	for _, b := range buckets {
+		if b == nil || b.TS <= 0 {
+			continue
+		}
+		idx := dayIndexForTS(b.TS, bounds)
+		if idx < 0 {
+			continue
+		}
+		if kinds != nil && !kinds[b.Kind] && !kinds[strings.ToLower(b.Kind)] {
+			continue
+		}
+		tok := b.Usage.Total()
+		p := &points[idx]
+		p.Tokens += tok
+		p.Turns += b.Usage.Turns
+		var c float64
+		hasC := false
+		if b.Usage.Cost != nil && !math.IsNaN(*b.Usage.Cost) && !math.IsInf(*b.Usage.Cost, 0) {
+			c = *b.Usage.Cost
+			p.Cost += c
+			p.HasCost = true
+			hasC = true
+		}
+		if b.Model != "" {
+			dayModels[idx].add(b.Model, tok, c, hasC)
+		}
+	}
+
+	for i := range points {
+		if len(dayModels[i]) > 0 {
+			m, mt, mc := dayModels[i].pickTop()
+			points[i].TopModel = m
+			points[i].TopModelTokens = mt
+			points[i].TopModelCost = mc
+		}
+	}
+	return points
+}
+
+// BuildDailySeries builds a contiguous days-long local-time daily series
+// (default 30) ending today with zero-filled gaps for alignment.
+func BuildDailySeries(buckets map[string]*UsageBucket, agentFilter string, days int, now int64) []DailyPoint {
+	var kinds map[string]bool
+	fa := strings.ToLower(strings.TrimSpace(agentFilter))
+	if fa != "" && fa != "all" {
+		kinds = map[string]bool{fa: true}
+	}
+	return buildDailySeriesForKinds(buckets, kinds, days, now)
+}
+
+// BuildDailySeriesFromRows builds a contiguous days-long daily series ending
+// today from UsageRow entries keyed by YYYY-MM-DD (such as UsageTracker.Query
+// with by="day" or merged fleet daily rows).
+func BuildDailySeriesFromRows(rows []UsageRow, days int, now int64) []DailyPoint {
+	points, dateIdx := makeContiguousDays(days, now)
+	for _, r := range rows {
+		idx, ok := dateIdx[strings.TrimSpace(r.Key)]
+		if !ok {
+			continue
+		}
+		tok := r.Total
+		if tok == 0 {
+			tok = r.Input + r.Output + r.CacheRead + r.CacheWrite
+		}
+		p := &points[idx]
+		p.Tokens += tok
+		p.Turns += r.Turns
+		if r.Cost != nil && !math.IsNaN(*r.Cost) && !math.IsInf(*r.Cost, 0) {
+			p.Cost += *r.Cost
+			p.HasCost = true
+		}
+	}
+	return points
+}
+
+// BuildDailySeries returns a contiguous daily series from the tracker's loaded
+// buckets (safe for concurrent callers).
+func (u *UsageTracker) BuildDailySeries(agentFilter string, days int, now int64) []DailyPoint {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.ensureLoaded()
+	return BuildDailySeries(u.state.Buckets, agentFilter, days, now)
+}
+
+// ---------------------------------------------------------------- sparkline & bar chart
+
+func dailyMetricValue(p DailyPoint, byCost bool) float64 {
+	if byCost {
+		if !p.HasCost || p.Cost <= 0 || math.IsNaN(p.Cost) || math.IsInf(p.Cost, 0) {
+			return 0
+		}
+		return p.Cost
+	}
+	if p.Tokens <= 0 {
+		return 0
+	}
+	return float64(p.Tokens)
+}
+
+// resampleDailyValues maps n daily points cleanly to cols columns. When
+// downsampling (n > cols), each column takes the maximum value in its slice so
+// single-day peaks remain visually faithful to the Y-axis peak label. When
+// upsampling (n < cols), each column samples proportionally across [0, n).
+func resampleDailyValues(points []DailyPoint, byCost bool, cols int) (vals []float64, maxVal float64) {
+	if cols <= 0 || len(points) == 0 {
+		return nil, 0
+	}
+	n := len(points)
+	vals = make([]float64, cols)
+	if n == cols {
+		for i, p := range points {
+			v := dailyMetricValue(p, byCost)
+			vals[i] = v
+			if v > maxVal {
+				maxVal = v
+			}
+		}
+		return vals, maxVal
+	}
+	if n > cols {
+		for c := 0; c < cols; c++ {
+			lo := c * n / cols
+			hi := (c + 1) * n / cols
+			if hi <= lo {
+				hi = lo + 1
+			}
+			if hi > n {
+				hi = n
+			}
+			best := 0.0
+			for i := lo; i < hi; i++ {
+				if v := dailyMetricValue(points[i], byCost); v > best {
+					best = v
+				}
+			}
+			vals[c] = best
+			if best > maxVal {
+				maxVal = best
+			}
+		}
+		return vals, maxVal
+	}
+	// n < cols: stretch proportionally across cols.
+	for c := 0; c < cols; c++ {
+		idx := c * n / cols
+		if idx >= n {
+			idx = n - 1
+		}
+		v := dailyMetricValue(points[idx], byCost)
+		vals[c] = v
+		if v > maxVal {
+			maxVal = v
+		}
+	}
+	return vals, maxVal
+}
+
+// RenderSparkline renders a 1-row Unicode block sparkline ('▁'..'█', ' ' for
+// zero) aligned cleanly to width columns.
+func RenderSparkline(points []DailyPoint, byCost bool, width int) string {
+	if width <= 0 || len(points) == 0 {
+		return ""
+	}
+	vals, maxVal := resampleDailyValues(points, byCost, width)
+	out := make([]rune, len(vals))
+	if maxVal <= 0 {
+		for i := range out {
+			out[i] = ' '
+		}
+		return string(out)
+	}
+	for i, v := range vals {
+		if v <= 0 {
+			out[i] = ' '
+			continue
+		}
+		level := int(math.Round((v / maxVal) * float64(len(sparklineBlocks)-1)))
+		if level < 0 {
+			level = 0
+		}
+		if level >= len(sparklineBlocks) {
+			level = len(sparklineBlocks) - 1
+		}
+		out[i] = sparklineBlocks[level]
+	}
+	return string(out)
+}
+
+func formatIntWithCommas(n int64) string {
+	neg := n < 0
+	if neg {
+		n = -n
+	}
+	s := strconv.FormatInt(n, 10)
+	if len(s) <= 3 {
+		if neg {
+			return "-" + s
+		}
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s) + len(s)/3 + 1)
+	if neg {
+		b.WriteByte('-')
+	}
+	rem := len(s) % 3
+	if rem > 0 {
+		b.WriteString(s[:rem])
+		if len(s) > rem {
+			b.WriteByte(',')
+		}
+	}
+	for i := rem; i < len(s); i += 3 {
+		if i > rem {
+			b.WriteByte(',')
+		}
+		b.WriteString(s[i : i+3])
+	}
+	return b.String()
+}
+
+func formatAxisValue(v float64, byCost bool) string {
+	if v <= 0 || math.IsNaN(v) || math.IsInf(v, 0) {
+		if byCost {
+			return "$0"
+		}
+		return "0"
+	}
+	if byCost {
+		if v < 10 {
+			return fmt.Sprintf("$%.2f", v)
+		}
+		return "$" + formatIntWithCommas(int64(math.Floor(v)))
+	}
+	return humanTokens(int64(math.Round(v)))
+}
+
+func formatShortDate(iso string) string {
+	t, err := time.Parse("2006-01-02", strings.TrimSpace(iso))
+	if err != nil {
+		return iso
+	}
+	return t.Format("Jan 2")
+}
+
+func dayIdxToPlotCol(idx, dayCount, plotW int) int {
+	if dayCount <= 1 || plotW <= 1 || idx <= 0 {
+		return 0
+	}
+	if idx >= dayCount-1 {
+		return plotW - 1
+	}
+	c := int(math.Round(float64(idx) * float64(plotW-1) / float64(dayCount-1)))
+	if c < 0 {
+		return 0
+	}
+	if c >= plotW {
+		return plotW - 1
+	}
+	return c
+}
+
+func plotColToDayIdx(colOffset, plotW, dayCount int) int {
+	if dayCount <= 1 || plotW <= 1 || colOffset <= 0 {
+		return 0
+	}
+	if colOffset >= plotW-1 {
+		return dayCount - 1
+	}
+	idx := int(math.Round(float64(colOffset) * float64(dayCount-1) / float64(plotW-1)))
+	if idx < 0 {
+		return 0
+	}
+	if idx >= dayCount {
+		return dayCount - 1
+	}
+	return idx
+}
+
+func buildDateAxisLineWithCursor(points []DailyPoint, prefixW, plotW, selCol int, pal tuiPalette) string {
+	if len(points) == 0 || plotW <= 0 {
+		return ""
+	}
+	startLbl := formatShortDate(points[0].Date)
+	endLbl := formatShortDate(points[len(points)-1].Date)
+	buf := make([]rune, plotW)
+	for i := range buf {
+		buf[i] = ' '
+	}
+	place := func(pos int, s string) {
+		for _, r := range s {
+			if pos >= 0 && pos < plotW {
+				buf[pos] = r
+			}
+			pos++
+		}
+	}
+	switch {
+	case len(points) == 1 || startLbl == endLbl:
+		place(0, truncateRunes(startLbl, plotW))
+	case plotW >= utf8.RuneCountInString(startLbl)+utf8.RuneCountInString(endLbl)+1:
+		place(0, startLbl)
+		place(plotW-utf8.RuneCountInString(endLbl), endLbl)
+	default:
+		place(0, truncateRunes(startLbl+".."+endLbl, plotW))
+	}
+	if selCol >= 0 && selCol < plotW {
+		leftStr := string(buf[:selCol])
+		rightStr := string(buf[selCol+1:])
+		curClr := pal.yellow
+		if pal.color {
+			curClr = tuiColorAmber.BoldFG()
+		}
+		return strings.Repeat(" ", prefixW) + pal.dim + leftStr + pal.reset + curClr + "▲" + pal.reset + pal.dim + rightStr + pal.reset
+	}
+	return strings.Repeat(" ", prefixW) + pal.dim + string(buf) + pal.reset
+}
+
+// FormatDailyInspectLine builds a compact CodexBar-style single-day readout
+// (e.g. "▸ Dec 13 (Sat): tok $371.67 · 877.4M tok · 4,120 turns · top: claude-opus-4-6 (tok $298.40)").
+func FormatDailyInspectLine(p DailyPoint, pinned bool, width int, pal tuiPalette) string {
+	dateStr := formatShortDate(p.Date)
+	if t, err := time.Parse("2006-01-02", strings.TrimSpace(p.Date)); err == nil {
+		dateStr = t.Format("Jan 2 (Mon)")
+	}
+	marker := "▸"
+	if pinned {
+		marker = "◆"
+	}
+	clr := pal.yellow
+	if pal.color {
+		clr = tuiColorAmber.BoldFG()
+	}
+	if p.Tokens <= 0 && !p.HasCost {
+		txt := fmt.Sprintf(" %s%s %s:%s %sno usage recorded%s", clr, marker, dateStr, pal.reset, pal.dim, pal.reset)
+		return tuiFit(txt, width)
+	}
+	var stats []string
+	if p.HasCost {
+		stats = append(stats, fmt.Sprintf("tok $%.2f", p.Cost))
+	}
+	stats = append(stats, humanTokens(p.Tokens)+" tok")
+	if p.Turns > 0 {
+		stats = append(stats, formatIntWithCommas(p.Turns)+" turns")
+	}
+	detail := strings.Join(stats, " · ")
+	if p.TopModel != "" {
+		topPart := "top: " + p.TopModel
+		if p.TopModelCost > 0 {
+			topPart += fmt.Sprintf(" (tok $%.2f)", p.TopModelCost)
+		} else if p.TopModelTokens > 0 {
+			topPart += " (" + humanTokens(p.TopModelTokens) + ")"
+		}
+		detail += " · " + topPart
+	}
+	hint := ""
+	if pinned {
+		hint = "  [/] step · Esc clear"
+	}
+	line := fmt.Sprintf(" %s%s %s:%s %s%s%s%s", clr, marker, dateStr, pal.reset, detail, pal.dim, hint, pal.reset)
+	return tuiFit(line, width)
+}
+
+// RenderDailyBarChart renders a multi-row terminal bar chart with Y-axis
+// peak/mid/zero labels and start/end date labels, degrading gracefully to a
+// 1-row sparkline on narrow (<24 cols) or short (height<=1) screens.
+func RenderDailyBarChart(points []DailyPoint, byCost bool, width, height int, pal tuiPalette) []string {
+	lines, _, _ := RenderDailyBarChartWithCursor(points, byCost, width, height, -1, pal)
+	return lines
+}
+
+// RenderDailyBarChartWithCursor renders RenderDailyBarChart with an optional
+// highlighted day cursor (selectedIdx in [0, len(points))), returning the
+// rendered lines along with the Y-axis prefix width and plot width in columns
+// for exact mouse hover/click hit-testing.
+func RenderDailyBarChartWithCursor(points []DailyPoint, byCost bool, width, height, selectedIdx int, pal tuiPalette) ([]string, int, int) {
+	return RenderDailyBarChartWithCursorCol(points, byCost, width, height, selectedIdx, -1, pal)
+}
+
+type dailyTrendCacheKey struct {
+	width      int
+	height     int
+	byCost     bool
+	palColor   bool
+	n          int
+	seriesHash uint64
+}
+
+// tuiDailyTrendCache caches the precomputed Braille grid and Y-axis prefixes
+// for the 2:Usage 30-day trend chart so hovering/dragging across columns only
+// stamps the crosshair and date-axis caret in O(height).
+type tuiDailyTrendCache struct {
+	ok        bool
+	key       dailyTrendCacheKey
+	datesSnap []string
+	valsSnap  []float64
+	prefixW   int
+	plotW     int
+	yPrefixes []string
+	grid      *tuiBrailleGrid
+	lastOK    bool
+	lastSel   int
+	lastLines []string
+}
+
+func makeDailyTrendCacheKey(points []DailyPoint, byCost bool, width, height int, palColor bool) (dailyTrendCacheKey, []float64, float64) {
+	rawVals := make([]float64, len(points))
+	var mx float64
+	// Ordered 64-bit FNV-1a hash over (index, date, value) so distinct curves
+	// with identical sum/max never collide.
+	const (
+		fnvOffset64 uint64 = 14695981039346656037
+		fnvPrime64  uint64 = 1099511628211
+	)
+	h := fnvOffset64
+	for i, p := range points {
+		v := dailyMetricValue(p, byCost)
+		rawVals[i] = v
+		if v > mx {
+			mx = v
+		}
+		for j := 0; j < len(p.Date); j++ {
+			h ^= uint64(p.Date[j])
+			h *= fnvPrime64
+		}
+		h ^= 0xff
+		h *= fnvPrime64
+		bits := math.Float64bits(v)
+		for shift := uint(0); shift < 64; shift += 8 {
+			h ^= (bits >> shift) & 0xff
+			h *= fnvPrime64
+		}
+	}
+	k := dailyTrendCacheKey{
+		width:      width,
+		height:     height,
+		byCost:     byCost,
+		palColor:   palColor,
+		n:          len(points),
+		seriesHash: h,
+	}
+	return k, rawVals, mx
+}
+
+func (c *tuiDailyTrendCache) matchesSeries(points []DailyPoint, rawVals []float64) bool {
+	if len(c.valsSnap) != len(rawVals) || len(c.datesSnap) != len(points) {
+		return false
+	}
+	for i := range points {
+		if c.datesSnap[i] != points[i].Date || math.Float64bits(c.valsSnap[i]) != math.Float64bits(rawVals[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *tuiDailyTrendCache) Render(points []DailyPoint, byCost bool, width, height, selectedIdx, hoverCol int, pal tuiPalette) ([]string, int, int) {
+	if c == nil || !pal.color || height < 3 || width < 24 || len(points) == 0 {
+		return RenderDailyBarChartWithCursorCol(points, byCost, width, height, selectedIdx, hoverCol, pal)
+	}
+	k, rawVals, rawMax := makeDailyTrendCacheKey(points, byCost, width, height, pal.color)
+	if !c.ok || c.key != k || !c.matchesSeries(points, rawVals) {
+		plotH := height - 1
+		peakLbl := formatAxisValue(rawMax, byCost)
+		midLbl := ""
+		if plotH >= 3 && rawMax > 0 {
+			midLbl = formatAxisValue(rawMax/2.0, byCost)
+			if midLbl == peakLbl {
+				midLbl = ""
+			}
+		}
+		zeroLbl := formatAxisValue(0, byCost)
+		yLabelW := max(3, max(utf8.RuneCountInString(peakLbl), max(utf8.RuneCountInString(midLbl), utf8.RuneCountInString(zeroLbl))))
+		prefixW := yLabelW + 3
+		plotW := width - prefixW
+		if plotW < 8 {
+			c.ok = false
+			return RenderDailyBarChartWithCursorCol(points, byCost, width, height, selectedIdx, hoverCol, pal)
+		}
+		bdr := pal.border
+		if bdr == "" {
+			bdr = pal.dim
+		}
+		midRow := plotH / 2
+		yPrefixes := make([]string, plotH)
+		for i := 0; i < plotH; i++ {
+			r := plotH - 1 - i
+			lbl := ""
+			switch {
+			case r == plotH-1 && rawMax > 0:
+				lbl = peakLbl
+			case r == 0:
+				lbl = zeroLbl
+			case plotH >= 3 && r == midRow && midLbl != "":
+				lbl = midLbl
+			}
+			yPrefixes[i] = fmt.Sprintf("%s%*s │%s ", bdr, yLabelW, lbl, pal.reset)
+		}
+		datesSnap := make([]string, len(points))
+		for i, p := range points {
+			datesSnap[i] = p.Date
+		}
+		c.ok = true
+		c.key = k
+		c.datesSnap = datesSnap
+		c.valsSnap = rawVals
+		c.prefixW = prefixW
+		c.plotW = plotW
+		c.yPrefixes = yPrefixes
+		c.grid = buildBrailleGrid(rawVals, rawMax, plotW, plotH, tuiGradTrend, true)
+		c.lastOK = false
+	}
+
+	selCol := -1
+	if hoverCol >= 0 {
+		selCol = min(hoverCol, c.plotW-1)
+	} else if selectedIdx >= 0 && selectedIdx < len(points) {
+		selCol = dayIdxToPlotCol(selectedIdx, len(points), c.plotW)
+	}
+	if c.lastOK && c.lastSel == selCol {
+		return c.lastLines, c.prefixW, c.plotW
+	}
+	brailleRows := c.grid.RenderWithCursor(selCol)
+	lines := make([]string, 0, height)
+	for i := range c.yPrefixes {
+		lines = append(lines, c.yPrefixes[i]+brailleRows[i])
+	}
+	lines = append(lines, tuiFit(buildDateAxisLineWithCursor(points, c.prefixW, c.plotW, selCol, pal), width))
+	c.lastOK = true
+	c.lastSel = selCol
+	c.lastLines = lines
+	return lines, c.prefixW, c.plotW
+}
+
+// RenderDailyBarChartWithCursorCol renders RenderDailyBarChart with an optional
+// vertical crosshair cursor. When hoverCol >= 0, the crosshair is placed at
+// exact plot column hoverCol (clamped to 0..plotW-1) so mouse hover glides 1
+// column at a time; otherwise when selectedIdx >= 0 it centers on
+// dayIdxToPlotCol(selectedIdx).
+func RenderDailyBarChartWithCursorCol(points []DailyPoint, byCost bool, width, height, selectedIdx, hoverCol int, pal tuiPalette) ([]string, int, int) {
+	if width <= 0 || height <= 0 {
+		return nil, 0, 0
+	}
+	if len(points) == 0 {
+		return []string{tuiFit(pal.dim+"no daily usage data"+pal.reset, width)}, 0, 0
+	}
+
+	// Narrow or single-row screens degrade gracefully to a 1-row sparkline.
+	if height == 1 || width < 24 {
+		spark := RenderSparkline(points, byCost, width)
+		if pal.color {
+			spark = pal.cyan + spark + pal.reset
+		}
+		return []string{tuiFit(spark, width)}, 0, width
+	}
+
+	// Short 2-row screen: sparkline on row 0, start/end dates on row 1.
+	if height == 2 {
+		spark := RenderSparkline(points, byCost, width)
+		if pal.color {
+			spark = pal.cyan + spark + pal.reset
+		}
+		selCol := -1
+		if hoverCol >= 0 {
+			selCol = min(hoverCol, width-1)
+		} else if selectedIdx >= 0 && selectedIdx < len(points) {
+			selCol = dayIdxToPlotCol(selectedIdx, len(points), width)
+		}
+		dateRow := buildDateAxisLineWithCursor(points, 0, width, selCol, pal)
+		return []string{tuiFit(spark, width), tuiFit(dateRow, width)}, 0, width
+	}
+
+	// Full multi-row bar chart: (height-1) plot rows + 1 bottom X-axis date row.
+	plotH := height - 1
+	rawVals := make([]float64, len(points))
+	rawMax := 0.0
+	for i, p := range points {
+		v := dailyMetricValue(p, byCost)
+		rawVals[i] = v
+		if v > rawMax {
+			rawMax = v
+		}
+	}
+
+	peakLbl := formatAxisValue(rawMax, byCost)
+	midLbl := ""
+	if plotH >= 3 && rawMax > 0 {
+		midLbl = formatAxisValue(rawMax/2.0, byCost)
+		if midLbl == peakLbl {
+			midLbl = ""
+		}
+	}
+	zeroLbl := formatAxisValue(0, byCost)
+
+	yLabelW := max(3, max(utf8.RuneCountInString(peakLbl), max(utf8.RuneCountInString(midLbl), utf8.RuneCountInString(zeroLbl))))
+	prefixW := yLabelW + 3 // "<label> │ "
+	plotW := width - prefixW
+	if plotW < 8 {
+		spark := RenderSparkline(points, byCost, width)
+		if pal.color {
+			spark = pal.cyan + spark + pal.reset
+		}
+		return []string{tuiFit(spark, width)}, 0, width
+	}
+
+	selCol := -1
+	if hoverCol >= 0 {
+		selCol = min(hoverCol, plotW-1)
+	} else if selectedIdx >= 0 && selectedIdx < len(points) {
+		selCol = dayIdxToPlotCol(selectedIdx, len(points), plotW)
+	}
+
+	midRow := plotH / 2
+	lines := make([]string, 0, height)
+
+	if pal.color {
+		// Bedside-style truecolor 2x4 Braille vertical-gradient trend chart!
+		brailleRows := RenderBrailleGraphWithCursor(rawVals, rawMax, plotW, plotH, tuiGradTrend, true, selCol)
+		bdr := pal.border
+		if bdr == "" {
+			bdr = pal.dim
+		}
+		for i := 0; i < plotH; i++ {
+			r := plotH - 1 - i
+			lbl := ""
+			switch {
+			case r == plotH-1 && rawMax > 0:
+				lbl = peakLbl
+			case r == 0:
+				lbl = zeroLbl
+			case plotH >= 3 && r == midRow && midLbl != "":
+				lbl = midLbl
+			}
+			line := fmt.Sprintf("%s%*s │%s %s", bdr, yLabelW, lbl, pal.reset, brailleRows[i])
+			lines = append(lines, tuiFit(line, width))
+		}
+		lines = append(lines, tuiFit(buildDateAxisLineWithCursor(points, prefixW, plotW, selCol, pal), width))
+		return lines, prefixW, plotW
+	}
+
+	vals, maxVal := resampleDailyValues(points, byCost, plotW)
+
+	for r := plotH - 1; r >= 0; r-- {
+		lbl := ""
+		switch {
+		case r == plotH-1 && rawMax > 0:
+			lbl = peakLbl
+		case r == 0:
+			lbl = zeroLbl
+		case plotH >= 3 && r == midRow && midLbl != "":
+			lbl = midLbl
+		}
+		rowRunes := make([]rune, plotW)
+		if maxVal <= 0 {
+			for c := range rowRunes {
+				rowRunes[c] = ' '
+			}
+		} else {
+			for c, v := range vals {
+				if v <= 0 {
+					rowRunes[c] = ' '
+					continue
+				}
+				barH := (v / maxVal) * float64(plotH)
+				fill := barH - float64(r)
+				switch {
+				case fill >= 1.0:
+					rowRunes[c] = '█'
+				case fill > 0:
+					level := int(math.Ceil(fill * float64(len(sparklineBlocks))))
+					if level < 1 {
+						level = 1
+					}
+					if level > len(sparklineBlocks) {
+						level = len(sparklineBlocks)
+					}
+					rowRunes[c] = sparklineBlocks[level-1]
+				default:
+					if r == 0 {
+						rowRunes[c] = sparklineBlocks[0]
+					} else {
+						rowRunes[c] = ' '
+					}
+				}
+			}
+		}
+		if selCol >= 0 && selCol < plotW && rowRunes[selCol] == ' ' {
+			rowRunes[selCol] = '┆'
+		}
+		yPrefix := fmt.Sprintf("%*s │ ", yLabelW, lbl)
+		barStr := string(rowRunes)
+		if pal.color {
+			yPrefix = pal.dim + yPrefix + pal.reset
+			barStr = pal.cyan + barStr + pal.reset
+		}
+		lines = append(lines, tuiFit(yPrefix+barStr, width))
+	}
+
+	lines = append(lines, tuiFit(buildDateAxisLineWithCursor(points, prefixW, plotW, selCol, pal), width))
+	return lines, prefixW, plotW
+}
+
+// ---------------------------------------------------------------- provider analytics & rolling windows
+
+var rollingWindowLabels = [4]string{
+	"Current window",
+	"Previous window",
+	"2 windows ago",
+	"3 windows ago",
+}
+
+// alignRollingWindowEnd returns the end timestamp of the current rolling
+// window aligned to resetsAt in steps of windowSec. When resetsAt <= 0, the
+// current window ends at now.
+func alignRollingWindowEnd(resetsAt, windowSec, now int64) (curEnd int64, inclusiveEnd bool) {
+	if resetsAt <= 0 {
+		return now, true
+	}
+	curEnd = resetsAt
+	if curEnd <= now {
+		steps := (now-curEnd)/windowSec + 1
+		curEnd += steps * windowSec
+	} else {
+		for curEnd-windowSec > now {
+			curEnd -= windowSec
+		}
+	}
+	return curEnd, false
+}
+
+type projAccum struct {
+	tokens  int64
+	cost    float64
+	hasCost bool
+	turns   int64
+}
+
+type providerAnalyticsAcc struct {
+	provider      string
+	daily         []DailyPoint
+	dayModels     [defaultAnalyticsDays]modelSlice
+	recent        []RollingWindowStat
+	winModels     [4]modelSlice
+	curEnd        int64
+	windowSec     int64
+	winMinTS      int64
+	inclusiveEnd  bool
+	projects      map[string]projAccum
+	models30d     modelSlice
+	win30dTokens  int64
+	win30dCost    float64
+	win30dHasCost bool
+}
+
+func newProviderAnalyticsAcc(normProv string, baseDaily []DailyPoint, resetsAt, windowSec, now int64) *providerAnalyticsAcc {
+	if windowSec <= 0 {
+		windowSec = defaultRollingWindowSec
+	}
+	daily := make([]DailyPoint, len(baseDaily))
+	copy(daily, baseDaily)
+
+	curEnd, inclusiveEnd := alignRollingWindowEnd(resetsAt, windowSec, now)
+	recent := make([]RollingWindowStat, len(rollingWindowLabels))
+	for i, lbl := range rollingWindowLabels {
+		endTS := curEnd - int64(i)*windowSec
+		startTS := endTS - windowSec
+		recent[i] = RollingWindowStat{
+			Label:   lbl,
+			StartTS: startTS,
+			EndTS:   endTS,
+		}
+	}
+	return &providerAnalyticsAcc{
+		provider:     normProv,
+		daily:        daily,
+		recent:       recent,
+		curEnd:       curEnd,
+		windowSec:    windowSec,
+		winMinTS:     curEnd - int64(len(rollingWindowLabels))*windowSec,
+		inclusiveEnd: inclusiveEnd,
+		projects:     map[string]projAccum{},
+	}
+}
+
+func (a *providerAnalyticsAcc) addBucket(b *UsageBucket, dayIdx int, tok int64, cost float64, hasC bool) {
+	// 1. Daily series, 30-day totals, top model, and top projects.
+	if dayIdx >= 0 {
+		p := &a.daily[dayIdx]
+		p.Tokens += tok
+		p.Turns += b.Usage.Turns
+		if hasC {
+			p.Cost += cost
+			p.HasCost = true
+		}
+		a.win30dTokens += tok
+		if hasC {
+			a.win30dCost += cost
+			a.win30dHasCost = true
+		}
+		if b.Model != "" {
+			a.dayModels[dayIdx].add(b.Model, tok, cost, hasC)
+			a.models30d.add(b.Model, tok, cost, hasC)
+		}
+		repo := strings.TrimSpace(b.Repo)
+		if repo == "" {
+			repo = "unknown"
+		}
+		pa := a.projects[repo]
+		pa.tokens += tok
+		pa.turns += b.Usage.Turns
+		if hasC {
+			pa.cost += cost
+			pa.hasCost = true
+		}
+		a.projects[repo] = pa
+	}
+
+	// 2. Reset-aligned rolling windows (strictly non-overlapping, O(1) index).
+	ts := b.TS
+	if ts >= a.winMinTS && (ts < a.curEnd || (a.inclusiveEnd && ts == a.curEnd)) {
+		var wIdx int
+		if ts == a.curEnd {
+			wIdx = 0
+		} else {
+			wIdx = int((a.curEnd - 1 - ts) / a.windowSec)
+		}
+		if wIdx >= 0 && wIdx < len(a.recent) {
+			rw := &a.recent[wIdx]
+			rw.Tokens += tok
+			rw.Turns += b.Usage.Turns
+			if hasC {
+				rw.Cost += cost
+				rw.HasCost = true
+			}
+			if b.Model != "" {
+				a.winModels[wIdx].add(b.Model, tok, cost, hasC)
+			}
+		}
+	}
+}
+
+func (a *providerAnalyticsAcc) finish() ProviderAnalyticsSummary {
+	for i := range a.daily {
+		if len(a.dayModels[i]) > 0 {
+			m, mt, mc := a.dayModels[i].pickTop()
+			a.daily[i].TopModel = m
+			a.daily[i].TopModelTokens = mt
+			a.daily[i].TopModelCost = mc
+		}
+	}
+	for i := range a.recent {
+		if len(a.winModels[i]) > 0 {
+			if m, _, _ := a.winModels[i].pickTop(); m != "" {
+				a.recent[i].TopModel = m
+			}
+		}
+	}
+	topModel30d, _, _ := a.models30d.pickTop()
+	topProjects := make([]ProjectUsageRow, 0, len(a.projects))
+	for repo, pa := range a.projects {
+		share := 0.0
+		if a.win30dTokens > 0 {
+			share = round(100.0*float64(pa.tokens)/float64(a.win30dTokens), 1)
+		}
+		topProjects = append(topProjects, ProjectUsageRow{
+			Repo:     repo,
+			Tokens:   pa.tokens,
+			Cost:     pa.cost,
+			HasCost:  pa.hasCost,
+			SharePct: share,
+			Turns:    pa.turns,
+		})
+	}
+	sort.Slice(topProjects, func(i, j int) bool {
+		if topProjects[i].Tokens != topProjects[j].Tokens {
+			return topProjects[i].Tokens > topProjects[j].Tokens
+		}
+		if topProjects[i].Cost != topProjects[j].Cost {
+			return topProjects[i].Cost > topProjects[j].Cost
+		}
+		return topProjects[i].Repo < topProjects[j].Repo
+	})
+
+	return ProviderAnalyticsSummary{
+		Provider:         a.provider,
+		Today:            a.daily[len(a.daily)-1],
+		Window30dTokens:  a.win30dTokens,
+		Window30dCost:    a.win30dCost,
+		Window30dHasCost: a.win30dHasCost,
+		TopModel:         topModel30d,
+		RecentWindows:    a.recent,
+		Daily:            a.daily,
+		TopProjects:      topProjects,
+	}
+}
+
+// BuildProviderAnalytics computes a CodexBar-style 30-day summary, today's
+// point, 4 reset-aligned rolling quota windows, daily series, and top project
+// breakdown for provider (or all agents when provider == "").
+func BuildProviderAnalytics(buckets map[string]*UsageBucket, provider string, resetsAt, windowSec int64, now int64) ProviderAnalyticsSummary {
+	if now <= 0 {
+		now = time.Now().Unix()
+	}
+	if windowSec <= 0 {
+		windowSec = defaultRollingWindowSec
+	}
+	normProv := strings.ToLower(strings.TrimSpace(provider))
+	baseDaily, bounds := makeContiguousDayWindow(defaultAnalyticsDays, now)
+	acc := newProviderAnalyticsAcc(normProv, baseDaily, resetsAt, windowSec, now)
+
+	minRelevant := min(bounds[0], acc.winMinTS)
+	maxRelevant := max(bounds[len(bounds)-1], acc.curEnd+1)
+
+	for _, b := range buckets {
+		if b == nil || b.TS <= 0 {
+			continue
+		}
+		if b.TS < minRelevant || b.TS >= maxRelevant {
+			continue
+		}
+		if !matchProviderBucket(normProv, b.Kind, b.Provider, b.Model) {
+			continue
+		}
+		dayIdx := dayIndexForTS(b.TS, bounds)
+		inRoll := b.TS >= acc.winMinTS && (b.TS < acc.curEnd || (acc.inclusiveEnd && b.TS == acc.curEnd))
+		if dayIdx < 0 && !inRoll {
+			continue
+		}
+		tok := b.Usage.Total()
+		var c float64
+		hasC := false
+		if b.Usage.Cost != nil && !math.IsNaN(*b.Usage.Cost) && !math.IsInf(*b.Usage.Cost, 0) {
+			c = *b.Usage.Cost
+			hasC = true
+		}
+		acc.addBucket(b, dayIdx, tok, c, hasC)
+	}
+	return acc.finish()
+}
+
+// ProviderAnalyticsSpec configures one provider summary entry for
+// BuildAllProviderAnalytics.
+type ProviderAnalyticsSpec struct {
+	Provider  string
+	ResetsAt  int64
+	WindowSec int64
+}
+
+// BuildAllProviderAnalytics computes ProviderAnalyticsSummary for every spec in
+// a single pass over buckets, sharing day-bound calculations and eliminating
+// repeated scans across providers. Keys in the returned map are normalized
+// provider names (with "" mapped to "all").
+func BuildAllProviderAnalytics(buckets map[string]*UsageBucket, specs []ProviderAnalyticsSpec, now int64) map[string]ProviderAnalyticsSummary {
+	out := make(map[string]ProviderAnalyticsSummary, len(specs))
+	if len(specs) == 0 {
+		return out
+	}
+	if now <= 0 {
+		now = time.Now().Unix()
+	}
+	baseDaily, bounds := makeContiguousDayWindow(defaultAnalyticsDays, now)
+
+	var allAccs []*providerAnalyticsAcc
+	byKind := make(map[string][]*providerAnalyticsAcc, len(specs)*2)
+	byProvider := make(map[string][]*providerAnalyticsAcc, len(specs))
+	orderedKeys := make([]string, 0, len(specs))
+	accsByKey := make(map[string]*providerAnalyticsAcc, len(specs))
+
+	minRelevant := bounds[0]
+	maxRelevant := bounds[len(bounds)-1]
+
+	for _, sp := range specs {
+		normProv := strings.ToLower(strings.TrimSpace(sp.Provider))
+		mapKey := normProv
+		if mapKey == "" {
+			mapKey = "all"
+		}
+		if _, dup := accsByKey[mapKey]; dup {
+			continue
+		}
+		acc := newProviderAnalyticsAcc(normProv, baseDaily, sp.ResetsAt, sp.WindowSec, now)
+		accsByKey[mapKey] = acc
+		orderedKeys = append(orderedKeys, mapKey)
+		if acc.winMinTS < minRelevant {
+			minRelevant = acc.winMinTS
+		}
+		if acc.curEnd+1 > maxRelevant {
+			maxRelevant = acc.curEnd + 1
+		}
+		if providerUsesAgentKinds(normProv) {
+			kinds := ProviderAgentKinds(normProv)
+			if len(kinds) == 0 {
+				allAccs = append(allAccs, acc)
+			} else {
+				for _, k := range kinds {
+					byKind[k] = append(byKind[k], acc)
+				}
+			}
+		} else {
+			byProvider[normProv] = append(byProvider[normProv], acc)
+		}
+	}
+
+	for _, b := range buckets {
+		if b == nil || b.TS <= 0 {
+			continue
+		}
+		if b.TS < minRelevant || b.TS >= maxRelevant {
+			continue
+		}
+		matched := byKind[b.Kind]
+		if matched == nil && b.Kind != "" {
+			if lower := strings.ToLower(b.Kind); lower != b.Kind {
+				matched = byKind[lower]
+			}
+		}
+		provMatched := byProvider[providerGroupKey(b.Kind, b.Provider, b.Model)]
+		if len(allAccs) == 0 && len(matched) == 0 && len(provMatched) == 0 {
+			continue
+		}
+		dayIdx := dayIndexForTS(b.TS, bounds)
+		tok := b.Usage.Total()
+		var c float64
+		hasC := false
+		if b.Usage.Cost != nil && !math.IsNaN(*b.Usage.Cost) && !math.IsInf(*b.Usage.Cost, 0) {
+			c = *b.Usage.Cost
+			hasC = true
+		}
+		for _, acc := range allAccs {
+			acc.addBucket(b, dayIdx, tok, c, hasC)
+		}
+		for _, acc := range matched {
+			acc.addBucket(b, dayIdx, tok, c, hasC)
+		}
+		for _, acc := range provMatched {
+			acc.addBucket(b, dayIdx, tok, c, hasC)
+		}
+	}
+
+	for _, k := range orderedKeys {
+		out[k] = accsByKey[k].finish()
+	}
+	return out
+}
+
+// BuildAllProviderAnalytics computes summaries for all requested specs from the
+// tracker's loaded buckets under a single lock acquisition.
+func (u *UsageTracker) BuildAllProviderAnalytics(specs []ProviderAnalyticsSpec, now int64) map[string]ProviderAnalyticsSummary {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.ensureLoaded()
+	return BuildAllProviderAnalytics(u.state.Buckets, specs, now)
+}
+
+// BuildProviderAnalytics returns a 30-day provider analytics summary from the
+// tracker's loaded buckets (safe for concurrent callers).
+func (u *UsageTracker) BuildProviderAnalytics(provider string, resetsAt, windowSec int64, now int64) ProviderAnalyticsSummary {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.ensureLoaded()
+	return BuildProviderAnalytics(u.state.Buckets, provider, resetsAt, windowSec, now)
+}
+
+// ---------------------------------------------------------------- reserve / expiry / credits helpers
+
+func formatSpacedDuration(sec int64) string {
+	if sec <= 0 {
+		return "0m"
+	}
+	days := sec / 86400
+	hours := (sec % 86400) / 3600
+	mins := (sec % 3600) / 60
+	switch {
+	case days > 0 && hours > 0:
+		return fmt.Sprintf("%dd %dh", days, hours)
+	case days > 0:
+		return fmt.Sprintf("%dd", days)
+	case hours > 0 && mins > 0:
+		return fmt.Sprintf("%dh %dm", hours, mins)
+	case hours > 0:
+		return fmt.Sprintf("%dh", hours)
+	default:
+		return fmt.Sprintf("%dm", max(int64(1), mins))
+	}
+}
+
+// FormatReserveSummary formats a CodexBar-style inline reserve or exhaustion
+// callout for a quota window, e.g. "70% in reserve · Lasts until reset" or
+// "Exhausts ~2d 12h before reset".
+func FormatReserveSummary(w QuotaWindow, now int64) string {
+	if now <= 0 {
+		now = time.Now().Unix()
+	}
+	if w.Unlimited {
+		return "Unlimited"
+	}
+	used := clamp(w.Used, 0, 100)
+	rem := clamp(w.Remaining, 0, 100)
+	if used == 0 && rem > 0 && rem < 100 {
+		used = round(100-rem, 1)
+	} else if rem == 0 && used > 0 && used < 100 {
+		rem = round(100-used, 1)
+	}
+	if rem <= 0 && used >= 100 {
+		if w.ResetsAt > now {
+			return "Exhausted · Resets " + formatResetIn(w.ResetsAt, now)
+		}
+		return "Exhausted"
+	}
+
+	winSec := w.WindowSec
+	if winSec <= 0 {
+		winSec = inferQuotaWindowSec(w.Name)
+	}
+	if w.ResetsAt <= now || winSec <= 0 {
+		if w.ProjectedSpare > 0 {
+			return fmt.Sprintf("%.0f%% in reserve · Lasts until reset", math.Round(clamp(w.ProjectedSpare, 0, 100)))
+		}
+		if w.RunwaySec > 0 {
+			return fmt.Sprintf("Exhausts in ~%s", formatSpacedDuration(w.RunwaySec))
+		}
+		return ""
+	}
+
+	remSec := w.ResetsAt - now
+	if remSec > winSec {
+		winSec = remSec
+	}
+	elapsedSec := winSec - remSec
+	elapsedPct := clamp(100.0*float64(elapsedSec)/float64(winSec), 0, 100)
+
+	if used <= 0 {
+		return "100% in reserve · Lasts until reset"
+	}
+	if elapsedPct < 2.0 && w.PaceRatio <= 0 && w.ProjectedSpare <= 0 && w.RunwaySec <= 0 {
+		return fmt.Sprintf("%.0f%% remaining · Early in window", math.Round(rem))
+	}
+
+	pace := w.PaceRatio
+	if pace <= 0 && elapsedPct > 0 {
+		pace = used / elapsedPct
+	}
+	if pace <= 1.0 {
+		spare := w.ProjectedSpare
+		if spare <= 0 {
+			spare = clamp(100.0-pace*100.0, 0, 100)
+		}
+		pct := math.Round(clamp(spare, 0, 100))
+		if pct <= 0 {
+			return "On pace · Lasts until reset"
+		}
+		return fmt.Sprintf("%.0f%% in reserve · Lasts until reset", pct)
+	}
+
+	// Burning faster than linear pace: compute how long before reset it exhausts.
+	runwaySec := w.RunwaySec
+	if runwaySec <= 0 && elapsedSec > 0 {
+		burnPerSec := used / float64(elapsedSec)
+		if burnPerSec > 0 {
+			runwaySec = int64(rem / burnPerSec)
+		}
+	}
+	earlySec := remSec - runwaySec
+	if earlySec < 60 {
+		return "On pace · Lasts until reset"
+	}
+	return fmt.Sprintf("Exhausts ~%s before reset", formatSpacedDuration(earlySec))
+}
+
+// FormatResetCreditsBadge formats an inline badge for unused limit-reset
+// credits, e.g. "1 avail · 85d 4h". Returns "" when no credits are active.
+func FormatResetCreditsBadge(rc *QuotaResetCredits, now int64) string {
+	if rc == nil || rc.Available <= 0 {
+		return ""
+	}
+	if now <= 0 {
+		now = time.Now().Unix()
+	}
+	if rc.NextExpiresAt > 0 {
+		diff := rc.NextExpiresAt - now
+		if diff <= 0 {
+			return ""
+		}
+		return fmt.Sprintf("%d avail · %s", rc.Available, formatSpacedDuration(diff))
+	}
+	return fmt.Sprintf("%d avail", rc.Available)
+}
+
+// FormatPlanExpiry formats a plan expiration Unix timestamp in UTC, e.g.
+// "Plan expires: Dec 16, 2026". Returns "" when ts <= 0.
+func FormatPlanExpiry(ts int64) string {
+	if ts <= 0 {
+		return ""
+	}
+	return "Plan expires: " + time.Unix(ts, 0).UTC().Format("Jan 2, 2006")
+}
+
+// ---------------------------------------------------------------- agent storage footprint scanner
+
+// FormatStorageBytes formats a byte count into human-readable units (e.g.
+// "10.2 GB", "420.5 MB", "12.0 KB", "512 B").
+func FormatStorageBytes(b int64) string {
+	if b < 0 {
+		b = 0
+	}
+	const (
+		kb = int64(1024)
+		mb = 1024 * kb
+		gb = 1024 * mb
+		tb = 1024 * gb
+	)
+	switch {
+	case b >= tb:
+		return fmt.Sprintf("%.2f TB", float64(b)/float64(tb))
+	case b >= gb:
+		return fmt.Sprintf("%.1f GB", float64(b)/float64(gb))
+	case b >= mb:
+		return fmt.Sprintf("%.1f MB", float64(b)/float64(mb))
+	case b >= kb:
+		return fmt.Sprintf("%.1f KB", float64(b)/float64(kb))
+	default:
+		return fmt.Sprintf("%d B", b)
+	}
+}
+
+type storageAgentSpec struct {
+	agent string
+	paths []string
+}
+
+func isDescendantPath(ancestorDir, candidate string) bool {
+	a, err1 := filepath.Abs(ancestorDir)
+	c, err2 := filepath.Abs(candidate)
+	if err1 != nil || err2 != nil {
+		a, c = filepath.Clean(ancestorDir), filepath.Clean(candidate)
+	}
+	rel, err := filepath.Rel(a, c)
+	if err != nil {
+		return false
+	}
+	if rel == "" || rel == "." || rel == ".." {
+		return false
+	}
+	return !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func existingUniquePaths(candidates []string) []string {
+	type pathEntry struct {
+		path  string
+		isDir bool
+	}
+	seen := make(map[string]bool, len(candidates))
+	var existing []pathEntry
+	for _, p := range candidates {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		clean := filepath.Clean(p)
+		if seen[clean] {
+			continue
+		}
+		seen[clean] = true
+		info, err := os.Lstat(clean)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		existing = append(existing, pathEntry{path: clean, isDir: info.IsDir()})
+	}
+	// Sort shortest paths first so any ancestor directory precedes its descendants.
+	sort.Slice(existing, func(i, j int) bool {
+		if len(existing[i].path) != len(existing[j].path) {
+			return len(existing[i].path) < len(existing[j].path)
+		}
+		return existing[i].path < existing[j].path
+	})
+	var keptDirs []string
+	var out []string
+	for _, e := range existing {
+		covered := false
+		for _, anc := range keptDirs {
+			if isDescendantPath(anc, e.path) {
+				covered = true
+				break
+			}
+		}
+		if covered {
+			continue
+		}
+		out = append(out, e.path)
+		if e.isDir {
+			keptDirs = append(keptDirs, e.path)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func vscodeChatStorageDirs(home string, useHostEnv bool) []string {
+	var xdgConfig, appData string
+	if useHostEnv {
+		xdgConfig = os.Getenv("XDG_CONFIG_HOME")
+		appData = os.Getenv("APPDATA")
+	}
+	seenUser := map[string]bool{}
+	var userDirs []string
+	// Deduplicate User dirs before globbing so each platform directory is scanned once.
+	for _, goos := range []string{runtime.GOOS, "darwin", "linux", "windows"} {
+		for _, udir := range vscodeUserDirs(goos, home, xdgConfig, appData) {
+			clean := filepath.Clean(udir)
+			if seenUser[clean] {
+				continue
+			}
+			seenUser[clean] = true
+			if info, err := os.Lstat(clean); err == nil && info.IsDir() {
+				userDirs = append(userDirs, clean)
+			}
+		}
+	}
+	var cands []string
+	for _, udir := range userDirs {
+		cands = append(cands, filepath.Join(udir, "globalStorage", "emptyWindowChatSessions"))
+		wsRoot := filepath.Join(udir, "workspaceStorage")
+		if wsEntries, err := os.ReadDir(wsRoot); err == nil {
+			for _, e := range wsEntries {
+				if e.IsDir() && e.Type()&os.ModeSymlink == 0 {
+					cands = append(cands, filepath.Join(wsRoot, e.Name(), "chatSessions"))
+				}
+			}
+		}
+	}
+	return existingUniquePaths(cands)
+}
+
+func cursorStoragePaths(home string, useHostEnv bool) []string {
+	cands := []string{
+		filepath.Join(home, ".cursor"),
+	}
+	for _, db := range cursorStateDBPaths(home) {
+		cands = append(cands, db, db+"-wal", db+"-shm")
+	}
+	if useHostEnv {
+		if dir := cursorTokscaleCacheDir(home); dir != "" {
+			cands = append(cands, dir)
+		}
+	}
+	return existingUniquePaths(cands)
+}
+
+func agentStorageSpecs(home string) []storageAgentSpec {
+	useHostEnv := filepath.Clean(home) == filepath.Clean(homeDir())
+
+	claudeCands := []string{
+		filepath.Join(home, ".claude"),
+		filepath.Join(home, ".config", "claude"),
+	}
+	if useHostEnv {
+		if v := strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR")); v != "" {
+			claudeCands = append(claudeCands, expandUser(v))
+		}
+	}
+
+	codexCands := []string{filepath.Join(home, ".codex")}
+	if useHostEnv {
+		if v := strings.TrimSpace(os.Getenv("CODEX_HOME")); v != "" {
+			codexCands = append(codexCands, expandUser(v))
+		}
+	}
+
+	agyCands := []string{
+		filepath.Join(home, ".gemini", "antigravity-cli"),
+		filepath.Join(home, ".gemini", "antigravity"),
+		filepath.Join(home, ".gemini", "antigravity-ide"),
+	}
+
+	geminiCands := []string{filepath.Join(home, ".gemini", "tmp")}
+	if useHostEnv {
+		if v := strings.TrimSpace(os.Getenv("GEMINI_CLI_HOME")); v != "" {
+			geminiCands = append(geminiCands, filepath.Join(normalizeGeminiDir(expandUser(v)), "tmp"))
+		}
+	}
+
+	grokCands := []string{filepath.Join(home, ".grok")}
+	if useHostEnv {
+		if v := strings.TrimSpace(os.Getenv("GROK_HOME")); v != "" {
+			grokCands = append(grokCands, expandUser(v))
+		}
+	}
+
+	openCodeCands := []string{filepath.Join(home, ".local", "share", "opencode")}
+	if useHostEnv {
+		if xdg := strings.TrimSpace(os.Getenv("XDG_DATA_HOME")); xdg != "" {
+			openCodeCands = append(openCodeCands, filepath.Join(expandUser(xdg), "opencode"))
+		}
+	}
+
+	ampCands := []string{filepath.Join(home, ".local", "share", "amp")}
+	if useHostEnv {
+		if v := strings.TrimSpace(os.Getenv("AMP_DATA_DIR")); v != "" {
+			ampCands = append(ampCands, expandUser(v))
+		} else if xdg := strings.TrimSpace(os.Getenv("XDG_DATA_HOME")); xdg != "" {
+			ampCands = append(ampCands, filepath.Join(expandUser(xdg), "amp"))
+		}
+	}
+
+	hermesCands := []string{filepath.Join(home, ".hermes")}
+	if useHostEnv {
+		if v := strings.TrimSpace(os.Getenv("HERMES_HOME")); v != "" {
+			hermesCands = append(hermesCands, expandUser(v))
+		}
+	}
+
+	dshCands := []string{filepath.Join(home, ".dsh")}
+	if useHostEnv {
+		if v := strings.TrimSpace(os.Getenv("DSH_HOME")); v != "" {
+			dshCands = append(dshCands, expandUser(v))
+		}
+	}
+
+	raw := []storageAgentSpec{
+		{agent: "claude", paths: existingUniquePaths(claudeCands)},
+		{agent: "claude-desktop", paths: existingUniquePaths(desktopClaudeDataDirs(home))},
+		{agent: "codex", paths: existingUniquePaths(codexCands)},
+		{agent: "agy", paths: existingUniquePaths(agyCands)},
+		{agent: "gemini", paths: existingUniquePaths(geminiCands)},
+		{agent: "grok", paths: existingUniquePaths(grokCands)},
+		{agent: "copilot", paths: existingUniquePaths([]string{filepath.Join(home, ".copilot")})},
+		{agent: "vscode-copilot", paths: vscodeChatStorageDirs(home, useHostEnv)},
+		{agent: "pi", paths: existingUniquePaths([]string{filepath.Join(home, ".pi"), filepath.Join(home, ".omp")})},
+		{agent: "opencode", paths: existingUniquePaths(openCodeCands)},
+		{agent: "cursor", paths: cursorStoragePaths(home, useHostEnv)},
+		{agent: "amp", paths: existingUniquePaths(ampCands)},
+		{agent: "hermes", paths: existingUniquePaths(hermesCands)},
+		{agent: "dsh", paths: existingUniquePaths(dshCands)},
+	}
+
+	var active []storageAgentSpec
+	for _, s := range raw {
+		if len(s.paths) > 0 {
+			active = append(active, s)
+		}
+	}
+	return active
+}
+
+type dirWalkState struct {
+	agent string
+	paths []string
+
+	mu           sync.Mutex
+	pendingDirs  []string
+	pendingFiles []string
+
+	budget atomic.Int64
+	bytes  atomic.Int64
+	files  atomic.Int64
+	done   bool
+}
+
+func newDirWalkState(spec storageAgentSpec) *dirWalkState {
+	st := &dirWalkState{
+		agent: spec.agent,
+		paths: spec.paths,
+	}
+	for _, p := range spec.paths {
+		info, err := os.Lstat(p)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		if info.IsDir() {
+			st.pendingDirs = append(st.pendingDirs, p)
+		} else if info.Mode().IsRegular() {
+			st.pendingFiles = append(st.pendingFiles, p)
+		}
+	}
+	if len(st.pendingDirs) == 0 && len(st.pendingFiles) == 0 {
+		st.done = true
+	}
+	return st
+}
+
+// claimWalkBudget atomically claims up to want slots from rem and returns the
+// number claimed (0..want).
+func claimWalkBudget(rem *atomic.Int64, want int64) int64 {
+	if want <= 0 {
+		return 0
+	}
+	for {
+		cur := rem.Load()
+		if cur <= 0 {
+			return 0
+		}
+		take := min(cur, want)
+		if rem.CompareAndSwap(cur, cur-take) {
+			return take
+		}
+	}
+}
+
+// runRound walks up to budget additional regular files for st using parallel
+// non-following os.ReadDir workers bounded by sem.
+func (st *dirWalkState) runRound(budget int64, sem chan struct{}) int64 {
+	if st.done || budget <= 0 {
+		return 0
+	}
+	before := st.files.Load()
+	st.budget.Store(budget)
+
+	// 1. Drain any pending standalone or paused files first.
+	st.mu.Lock()
+	filesToStat := st.pendingFiles
+	st.pendingFiles = nil
+	dirsToWalk := st.pendingDirs
+	st.pendingDirs = nil
+	st.mu.Unlock()
+
+	if len(filesToStat) > 0 {
+		claimed := int(claimWalkBudget(&st.budget, int64(len(filesToStat))))
+		var locBytes, locFiles, refund int64
+		for _, p := range filesToStat[:claimed] {
+			info, err := os.Lstat(p)
+			if err != nil || !info.Mode().IsRegular() {
+				refund++
+				continue
+			}
+			locFiles++
+			locBytes += info.Size()
+		}
+		if refund > 0 {
+			st.budget.Add(refund)
+		}
+		if locFiles > 0 {
+			st.files.Add(locFiles)
+			st.bytes.Add(locBytes)
+		}
+		if claimed < len(filesToStat) {
+			st.mu.Lock()
+			st.pendingFiles = append(st.pendingFiles, filesToStat[claimed:]...)
+			st.pendingDirs = append(st.pendingDirs, dirsToWalk...)
+			st.mu.Unlock()
+			return st.files.Load() - before
+		}
+	}
+
+	if len(dirsToWalk) == 0 {
+		st.done = true
+		return st.files.Load() - before
+	}
+
+	var wg sync.WaitGroup
+	var walkDir func(startDir string)
+	walkDir = func(startDir string) {
+		stack := []string{startDir}
+		for len(stack) > 0 {
+			n := len(stack) - 1
+			dir := stack[n]
+			stack = stack[:n]
+
+			if st.budget.Load() <= 0 {
+				st.mu.Lock()
+				st.pendingDirs = append(st.pendingDirs, dir)
+				st.pendingDirs = append(st.pendingDirs, stack...)
+				st.mu.Unlock()
+				return
+			}
+
+			f, err := os.Open(dir)
+			if err != nil {
+				continue
+			}
+			entries, err := f.ReadDir(-1)
+			_ = f.Close()
+			if err != nil && len(entries) == 0 {
+				continue
+			}
+			var subdirs []string
+			// Fast path: when budget covers all entries in this directory, stat
+			// regular files inline without allocating an intermediate regEntries slice.
+			preClaim := int(claimWalkBudget(&st.budget, int64(len(entries))))
+			if preClaim == len(entries) {
+				var locBytes, locFiles, refund int64
+				for _, e := range entries {
+					typ := e.Type()
+					if typ&os.ModeSymlink != 0 {
+						refund++
+						continue
+					}
+					if e.IsDir() {
+						subdirs = append(subdirs, filepath.Join(dir, e.Name()))
+						refund++
+						continue
+					}
+					if typ.IsRegular() || typ == 0 {
+						info, ierr := e.Info()
+						if ierr != nil || !info.Mode().IsRegular() {
+							refund++
+							continue
+						}
+						locFiles++
+						locBytes += info.Size()
+					} else {
+						refund++
+					}
+				}
+				if refund > 0 {
+					st.budget.Add(refund)
+				}
+				if locFiles > 0 {
+					st.files.Add(locFiles)
+					st.bytes.Add(locBytes)
+				}
+			} else {
+				// Near budget limit: refund pre-claim and count exact regular entries
+				// so directories/symlinks never truncate regular files prematurely.
+				if preClaim > 0 {
+					st.budget.Add(int64(preClaim))
+				}
+				regEntries := make([]os.DirEntry, 0, len(entries))
+				for _, e := range entries {
+					typ := e.Type()
+					if typ&os.ModeSymlink != 0 {
+						continue
+					}
+					if e.IsDir() {
+						subdirs = append(subdirs, filepath.Join(dir, e.Name()))
+						continue
+					}
+					if typ.IsRegular() || typ == 0 {
+						regEntries = append(regEntries, e)
+					}
+				}
+				if len(regEntries) > 0 {
+					claimed := int(claimWalkBudget(&st.budget, int64(len(regEntries))))
+					var locBytes, locFiles, refund int64
+					for _, e := range regEntries[:claimed] {
+						info, ierr := e.Info()
+						if ierr != nil || !info.Mode().IsRegular() {
+							refund++
+							continue
+						}
+						locFiles++
+						locBytes += info.Size()
+					}
+					if refund > 0 {
+						st.budget.Add(refund)
+					}
+					if locFiles > 0 {
+						st.files.Add(locFiles)
+						st.bytes.Add(locBytes)
+					}
+					if claimed < len(regEntries) {
+						left := make([]string, 0, len(regEntries)-claimed)
+						for _, e := range regEntries[claimed:] {
+							left = append(left, filepath.Join(dir, e.Name()))
+						}
+						st.mu.Lock()
+						st.pendingFiles = append(st.pendingFiles, left...)
+						st.pendingDirs = append(st.pendingDirs, subdirs...)
+						st.pendingDirs = append(st.pendingDirs, stack...)
+						st.mu.Unlock()
+						return
+					}
+				}
+			}
+
+			if len(subdirs) == 0 {
+				continue
+			}
+			if st.budget.Load() <= 0 {
+				st.mu.Lock()
+				st.pendingDirs = append(st.pendingDirs, subdirs...)
+				st.pendingDirs = append(st.pendingDirs, stack...)
+				st.mu.Unlock()
+				return
+			}
+			// Keep the first subdir on our local stack and fan out additional
+			// subdirs to idle workers without ever blocking on sem.
+			stack = append(stack, subdirs[0])
+			for _, sd := range subdirs[1:] {
+				select {
+				case sem <- struct{}{}:
+					wg.Add(1)
+					go func(sub string) {
+						defer restoreTerminalOnPanic()
+						defer func() {
+							<-sem
+							wg.Done()
+						}()
+						walkDir(sub)
+					}(sd)
+				default:
+					stack = append(stack, sd)
+				}
+			}
+		}
+	}
+
+	// Kick off initial root dirs (fanning out when multiple exist).
+	for i, d := range dirsToWalk {
+		if i == 0 {
+			continue
+		}
+		select {
+		case sem <- struct{}{}:
+			wg.Add(1)
+			go func(sub string) {
+				defer restoreTerminalOnPanic()
+				defer func() {
+					<-sem
+					wg.Done()
+				}()
+				walkDir(sub)
+			}(d)
+		default:
+			walkDir(d)
+		}
+	}
+	walkDir(dirsToWalk[0])
+	wg.Wait()
+
+	if len(st.pendingDirs) == 0 && len(st.pendingFiles) == 0 {
+		st.done = true
+	}
+	return st.files.Load() - before
+}
+
+// ScanAgentStorage walks each tracked coding agent's local storage directories
+// with a bounded file limit and fast parallel non-following os.ReadDir walks.
+// Returns per-agent storage sorted largest first plus total footprint.
+func ScanAgentStorage(home string, maxWalkFiles int) AgentStorageReport {
+	started := time.Now()
+	if strings.TrimSpace(home) == "" {
+		home = homeDir()
+	}
+	if maxWalkFiles <= 0 {
+		maxWalkFiles = defaultMaxWalkFiles
+	}
+
+	specs := agentStorageSpecs(home)
+	if len(specs) == 0 {
+		return AgentStorageReport{
+			HumanBytes: FormatStorageBytes(0),
+			DurationMS: time.Since(started).Milliseconds(),
+		}
+	}
+
+	states := make([]*dirWalkState, len(specs))
+	for i, spec := range specs {
+		states[i] = newDirWalkState(spec)
+	}
+
+	maxWorkers := min(16, max(4, runtime.NumCPU()*2))
+	sem := make(chan struct{}, maxWorkers)
+
+	// Fair multi-round parallel budget allocation: every agent gets an equal
+	// slice of the remaining budget each round so one giant directory can never
+	// starve smaller agents, while total walked files stay bounded by maxWalkFiles.
+	remBudget := int64(maxWalkFiles)
+	for remBudget > 0 {
+		var active []*dirWalkState
+		for _, st := range states {
+			if !st.done {
+				active = append(active, st)
+			}
+		}
+		if len(active) == 0 {
+			break
+		}
+		perAgent := remBudget / int64(len(active))
+		extra := remBudget % int64(len(active))
+
+		counts := make([]int64, len(active))
+		var wg sync.WaitGroup
+		wg.Add(len(active))
+		for i, st := range active {
+			share := perAgent
+			if int64(i) < extra {
+				share++
+			}
+			go func(idx int, s *dirWalkState, b int64) {
+				defer restoreTerminalOnPanic()
+				defer wg.Done()
+				counts[idx] = s.runRound(b, sem)
+			}(i, st, share)
+		}
+		wg.Wait()
+
+		var roundWalked int64
+		for _, n := range counts {
+			roundWalked += n
+		}
+		remBudget -= roundWalked
+		if roundWalked == 0 {
+			break
+		}
+	}
+
+	entries := make([]AgentStorageEntry, 0, len(states))
+	var totalBytes, totalFiles int64
+	anyTruncated := false
+	for _, st := range states {
+		trunc := !st.done
+		if trunc {
+			anyTruncated = true
+		}
+		b := st.bytes.Load()
+		f := st.files.Load()
+		if b == 0 && f == 0 && !trunc {
+			continue
+		}
+		entries = append(entries, AgentStorageEntry{
+			Agent:      st.agent,
+			Bytes:      b,
+			HumanBytes: FormatStorageBytes(b),
+			Files:      f,
+			Paths:      st.paths,
+			Truncated:  trunc,
+		})
+		totalBytes += b
+		totalFiles += f
+	}
+
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].Bytes != entries[j].Bytes {
+			return entries[i].Bytes > entries[j].Bytes
+		}
+		if entries[i].Files != entries[j].Files {
+			return entries[i].Files > entries[j].Files
+		}
+		return entries[i].Agent < entries[j].Agent
+	})
+
+	return AgentStorageReport{
+		Entries:    entries,
+		TotalBytes: totalBytes,
+		HumanBytes: FormatStorageBytes(totalBytes),
+		TotalFiles: totalFiles,
+		Truncated:  anyTruncated,
+		DurationMS: time.Since(started).Milliseconds(),
+	}
+}

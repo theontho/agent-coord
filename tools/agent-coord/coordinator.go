@@ -260,9 +260,6 @@ type Coordinator struct {
 	diskPoolLoaded bool
 	diskPoolPath   string
 	diskPoolMtime  time.Time
-	usageMu        sync.Mutex
-	usageTracker   *UsageTracker
-	usageScanAt    float64
 
 	// Pressure (pressure.go) and penalties (penalty.go).
 	freeze      func(unit string, freeze bool) bool

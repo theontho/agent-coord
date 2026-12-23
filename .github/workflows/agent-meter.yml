@@ -1,0 +1,83 @@
+name: agent-meter
+
+# Tests and release-build checks for agent-meter, agent-quota, and agent-top.
+
+on:
+  push:
+    branches: [main]
+    paths: ["tools/agent-meter/**", "scripts/**", ".github/workflows/agent-meter.yml"]
+  pull_request:
+    paths: ["tools/agent-meter/**", "scripts/**", ".github/workflows/agent-meter.yml"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agent-meter-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+    working-directory: tools/agent-meter
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          check-latest: true
+          cache-dependency-path: tools/agent-meter/go.sum
+      - name: gofmt
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then echo "gofmt needed:"; echo "$unformatted"; exit 1; fi
+      - name: staticcheck
+        run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
+
+  release-build:
+    needs: lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          check-latest: true
+          cache-dependency-path: tools/agent-meter/go.sum
+      - working-directory: .
+        run: scripts/build-release agent-meter "$RUNNER_TEMP/dist"
+
+  go:
+    needs: lint
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - name: Keep LF line endings (gofmt)
+        working-directory: .
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          check-latest: true
+          cache-dependency-path: tools/agent-meter/go.sum
+      - name: go vet
+        run: go vet ./...
+      - name: go test
+        timeout-minutes: 10
+        run: |
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            go test -count=1 ./...
+          else
+            go test -race -count=1 ./...
+          fi

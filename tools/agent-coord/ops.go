@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"math"
 	"os"
-	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
@@ -1223,7 +1222,6 @@ func (c *Coordinator) opStatus(_ map[string]any, _ string) reply {
 		"penalties":      c.penaltyStatus(),
 		"cgroups":        c.cgroupStatus(mounts),
 		"disk_pool":      c.diskPoolStatus(),
-		"quota":          cachedQuotaSummaryAt(filepath.Join(filepath.Dir(c.stateFile), "quota-cache.json")),
 	}
 	if c.bedside != nil {
 		if snap, ok := c.bedside.LiveSnapshot(); ok && !snap.Stale(c.wallTime()) {
@@ -1250,42 +1248,8 @@ func (c *Coordinator) opStatus(_ map[string]any, _ string) reply {
 	return out
 }
 
-func (c *Coordinator) opUsage(req map[string]any, _ string) reply {
-	return c.handleUsage(req)
-}
-
-// handleUsage serves agent token usage queries under c.usageMu (never blocking
-// c.mu, so a cold or incremental log scan never stalls lease admission).
-func (c *Coordinator) handleUsage(req map[string]any) reply {
-	c.usageMu.Lock()
-	defer c.usageMu.Unlock()
-	if c.usageTracker == nil {
-		c.usageTracker = newUsageTracker(UsageOptions{
-			StatePath:            filepath.Join(filepath.Dir(c.stateFile), "usage.json"),
-			ConfigDir:            filepath.Dir(c.configFile),
-			AllowNetPriceRefresh: true,
-		})
-	}
-	now := c.now()
-	if now-c.usageScanAt >= usageScanInterval || c.usageScanAt == 0 {
-		c.usageTracker.Scan(int64(now))
-		c.usageScanAt = now
-	}
-	if truthy(req["rollup"]) {
-		rollup := c.usageTracker.Rollup(LocalHostLabel(), int64(now))
-		return toMap(rollup)
-	}
-	since := getFloat(req, "since", 7*86400)
-	by := "agent"
-	if truthy(req["by"]) {
-		by = valueText(req["by"])
-	}
-	filterAgent := ""
-	if truthy(req["filter_agent"]) {
-		filterAgent = valueText(req["filter_agent"])
-	}
-	rep := c.usageTracker.Query(since, by, filterAgent, truthy(req["live"]), int64(now))
-	return toMap(rep)
+func (c *Coordinator) opUsage(_ map[string]any, _ string) reply {
+	return reply{"error": "usage tracking moved to agent-meter (run 'agent-meter usage --json')"}
 }
 
 // projectRows are the active projects for status (weight, share, cores

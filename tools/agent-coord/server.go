@@ -196,30 +196,6 @@ func serveContext(ctx context.Context, socketPath, stateFile string, opts Option
 			}
 		}
 	}()
-	if stateFile != "" {
-		stateDir := filepath.Dir(stateFile)
-		wg.Add(1)
-		go func() { // gentle passive/cached quota history recorder (zero upstream API calls)
-			defer wg.Done()
-			every := time.NewTicker(quotaHistoryDaemonInterval)
-			defer every.Stop()
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case <-every.C:
-					func() {
-						defer func() {
-							if r := recover(); r != nil {
-								fmt.Fprintf(os.Stderr, "agent-coord: quota history tick failed: %v\n", r)
-							}
-						}()
-						daemonRecordQuotaHistoryPass(stateDir, loadConfig(ConfigFile), int64(nowFn()))
-					}()
-				}
-			}
-		}()
-	}
 	var readingMu sync.Mutex
 	readingConns := map[net.Conn]struct{}{}
 	closing := false
@@ -356,9 +332,6 @@ func answer(line []byte, coordinator *Coordinator, token string, shutdown func()
 	requests.count(op)
 	if op == "profile" {
 		return profile(coordinator, req)
-	}
-	if op == "usage" {
-		return coordinator.handleUsage(req)
 	}
 	return coordinator.Handle(req)
 }
