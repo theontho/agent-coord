@@ -908,6 +908,18 @@ func (r *tuiPrivacyRedactor) redactAlert(al TuiAlertItem) TuiAlertItem {
 func (r *tuiPrivacyRedactor) redactFleet(fs FleetSnapshot) *FleetSnapshot {
 	fs.Hosts = redactEach(fs.Hosts, func(h FleetHostSummary) FleetHostSummary {
 		h.Host = r.host(h.Host)
+		if h.Profile != "" {
+			h.Profile = r.host(h.Profile)
+		}
+		if h.Target != "" && !h.Local {
+			h.Target = r.host(h.Target)
+		}
+		if h.Machine != "" {
+			h.Machine = "multi-boot"
+		}
+		if h.StandbyFor != "" {
+			h.StandbyFor = r.host(h.StandbyFor)
+		}
 		h.Error = r.scrubText(h.Error)
 		h.InboxErr = r.scrubText(h.InboxErr)
 		h.AlertsErr = r.scrubText(h.AlertsErr)
