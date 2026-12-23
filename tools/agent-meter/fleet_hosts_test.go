@@ -731,3 +731,44 @@ rpi4-hermes = { ssh = "mac@rpi4-hermes.ts.net", disconnected = true }
 		t.Fatalf("expected Latency column with 48ms in wide Hosts overlay:\n%s", hostsFrame)
 	}
 }
+
+func TestCollectRemoteFleetHostPowerShellFallbackAndCache(t *testing.T) {
+	resetPowerShellFleetPeers()
+	defer resetPowerShellFleetPeers()
+
+	origSSHFn := fleetSSHRunFn
+	defer func() { fleetSSHRunFn = origSSHFn }()
+
+	var calls []string
+	fleetSSHRunFn = func(ctx context.Context, host string, args ...string) ([]byte, error) {
+		script := ""
+		if len(args) > 0 {
+			script = args[0]
+		}
+		calls = append(calls, script)
+		if strings.HasPrefix(script, "PATH=") {
+			return nil, errors.New("At line:1 char:34")
+		}
+		if strings.HasPrefix(script, "$env:Path") {
+			return []byte(`{"status":{"capacity":{"cores":12,"mem":64365678592},"free":{"cores":11,"mem":60000000000}},"usage":{"by":"agent","rows":[],"totals":{}}}`), nil
+		}
+		return nil, errors.New("unexpected script")
+	}
+
+	// Pass 1: POSIX fails with PowerShell ParserError, immediately retries PowerShell and succeeds.
+	r1 := collectRemoteFleetHost(context.Background(), "mac@win-minipc.ts.net", FleetOptions{SinceSec: 7 * 86400, By: "agent"}, 1700000000)
+	assertEq(t, r1.summary.Online, true)
+	assertEq(t, len(calls), 2)
+	assertEq(t, strings.HasPrefix(calls[0], "PATH="), true)
+	assertEq(t, strings.HasPrefix(calls[1], "$env:Path"), true)
+
+	// Pass 2: remembered as PowerShell peer -> goes straight to PowerShell in 1 call!
+	calls = nil
+	r2 := collectRemoteFleetHost(context.Background(), "mac@win-minipc.ts.net", FleetOptions{SinceSec: 7 * 86400, By: "agent", AgentFilter: "claude"}, 1700000060)
+	assertEq(t, r2.summary.Online, true)
+	assertEq(t, len(calls), 1)
+	assertEq(t, strings.Contains(calls[0], `'--agent', 'claude'`), true)
+
+	// psQuote safely escapes single quotes.
+	assertEq(t, psQuote("a'b"), "'a''b'")
+}
