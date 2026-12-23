@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unsafe"
 )
 
 type noticeLog struct {
@@ -169,5 +170,33 @@ func TestTableWalkFindsDescendants(t *testing.T) {
 	}
 	if tree := walk(child.cmd.Process.Pid); tree[0] != child.cmd.Process.Pid || contains(tree, os.Getpid()) {
 		t.Fatalf("child's tree: %v", tree)
+	}
+}
+
+func TestDarwinMemAvailable(t *testing.T) {
+	// struct vm_statistics64 rev1 is exactly 38 natural_t's (152 bytes).
+	if got := unsafe.Sizeof(vmStatistics64{}); got != 38*4 {
+		t.Fatalf("sizeof(vmStatistics64) = %d, want 152", got)
+	}
+	page := int64(16384)
+	// Counts free + file-backed (external) + purgeable, including active file cache.
+	s := vmStatistics64{
+		FreeCount:         1000,
+		InactiveCount:     2000,
+		PurgeableCount:    250,
+		ExternalPageCount: 5000,
+	}
+	if got, want := darwinMemAvailable(s, page), (1000+5000+250)*page; got != want {
+		t.Fatalf("darwinMemAvailable = %d, want %d", got, want)
+	}
+	// Falls back to free + inactive when external and purgeable are zero.
+	fallback := vmStatistics64{FreeCount: 1000, InactiveCount: 2000}
+	if got, want := darwinMemAvailable(fallback, page), (1000+2000)*page; got != want {
+		t.Fatalf("fallback darwinMemAvailable = %d, want %d", got, want)
+	}
+	// Live host sanity check.
+	avail, total := memAvailable(), memTotal()
+	if avail <= 0 || avail > total {
+		t.Fatalf("live memAvailable=%d memTotal=%d", avail, total)
 	}
 }

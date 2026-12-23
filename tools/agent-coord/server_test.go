@@ -181,3 +181,57 @@ func TestServeContextDrainsInFlightAndUnblocksIdleOnShutdown(t *testing.T) {
 		t.Fatal("serveContext hung waiting for idle connection on shutdown")
 	}
 }
+
+func TestServeRefusesToHijackActiveUnixSocket(t *testing.T) {
+	if windows {
+		t.Skip("Unix socket")
+	}
+	dir := shortTempDir(t)
+	sock := filepath.Join(dir, "sock")
+	state1 := filepath.Join(dir, "state1", "state.json")
+	state2 := filepath.Join(dir, "state2", "state.json")
+	ctx, cancel := context.WithCancel(context.Background())
+	ready, done := make(chan struct{}), make(chan error, 1)
+	captureOutput(t)
+	go func() {
+		done <- serveContext(ctx, sock, state1, Options{
+			Measure: func() Sample { return Sample{Available: 64 * GiB} },
+		}, ready)
+	}()
+	<-ready
+	defer func() { cancel(); <-done }()
+
+	// A second server pointing at a different state dir must refuse to unlink
+	// or hijack the live socket.
+	err := serveContext(ctx, sock, state2, Options{
+		Measure: func() Sample { return Sample{Available: 64 * GiB} },
+	}, nil)
+	if err == nil || !strings.Contains(err.Error(), "already listening") {
+		t.Fatalf("expected already-listening error, got %v", err)
+	}
+	// Original server must still be intact and answering requests.
+	if _, err := rawCall(map[string]any{"op": "ping"}, sock); err != nil {
+		t.Fatalf("original server broken after rejected hijack: %v", err)
+	}
+}
+
+func TestRuntimeDirFollowsStateDirWhenUnset(t *testing.T) {
+	t.Setenv("AGENT_COORD_RUNTIME_DIR", "")
+	t.Setenv("AGENT_COORD_STATE_DIR", "/tmp/ac-trial-state")
+	if got := runtimeDir(); got != "/tmp/ac-trial-state" {
+		t.Fatalf("runtimeDir() = %q, want /tmp/ac-trial-state", got)
+	}
+	t.Setenv("AGENT_COORD_RUNTIME_DIR", "/tmp/ac-trial-run")
+	if got := runtimeDir(); got != "/tmp/ac-trial-run" {
+		t.Fatalf("runtimeDir() = %q, want /tmp/ac-trial-run", got)
+	}
+}
+
+func TestEnvSizeParsesSizesAndDefaults(t *testing.T) {
+	t.Setenv("AGENT_COORD_TEST_SIZE", "2G")
+	assertEq(t, envSize("AGENT_COORD_TEST_SIZE", 4*GiB), 2*GiB)
+	t.Setenv("AGENT_COORD_TEST_SIZE", "0")
+	assertEq(t, envSize("AGENT_COORD_TEST_SIZE", 4*GiB), int64(0))
+	t.Setenv("AGENT_COORD_TEST_SIZE", "bogus")
+	assertEq(t, envSize("AGENT_COORD_TEST_SIZE", 4*GiB), 4*GiB)
+}
