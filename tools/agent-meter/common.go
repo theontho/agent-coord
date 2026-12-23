@@ -38,6 +38,7 @@ var (
 	StateFile   = filepath.Join(stateDir(), "state.json")
 	HistoryFile = filepath.Join(filepath.Dir(StateFile), "history.jsonl")
 	ConfigFile  = configFile()
+	activeTool  = ""
 
 	monthPattern    = regexp.MustCompile(`^\d{4}-\d{2}$`)
 	durationPattern = regexp.MustCompile(`^(\d+(?:\.\d+)?)([smhd]?)$`)
@@ -83,10 +84,9 @@ func runtimeDir() string {
 	return filepath.Join(base, "agent-coord")
 }
 
+// stateDir returns agent-coord's state directory (for reading coordinator
+// history.jsonl and jobs/*.jsonl). Meter-owned state uses meterStateDir().
 func stateDir() string {
-	if v := os.Getenv("AGENT_METER_STATE_DIR"); v != "" {
-		return v
-	}
 	if v := os.Getenv("AGENT_COORD_STATE_DIR"); v != "" {
 		return v
 	}
@@ -95,6 +95,16 @@ func stateDir() string {
 		base = stateHome()
 	}
 	return filepath.Join(base, "agent-coord")
+}
+
+// meterStateDir returns the directory for agent-meter's own state files
+// (usage.json, usage-rollup.json, prices_catalog.json, fleet-rollup-cache.json).
+// Honors AGENT_METER_STATE_DIR without moving coordinator history/jobs paths.
+func meterStateDir() string {
+	if v := os.Getenv("AGENT_METER_STATE_DIR"); v != "" {
+		return v
+	}
+	return filepath.Dir(StateFile)
 }
 
 func meterSocketPath() string {
@@ -119,7 +129,7 @@ func quotaSocketPath() string {
 		return v
 	}
 	if v := os.Getenv("AGENT_QUOTA_RUNTIME_DIR"); v != "" {
-		return v
+		return filepath.Join(v, "sock")
 	}
 	if darwin {
 		return filepath.Join(homeDir(), ".agent-quota", "sock")
@@ -131,11 +141,23 @@ func quotaSocketPath() string {
 	return filepath.Join(base, "agent-quota", "sock")
 }
 
-func configFile() string {
-	for _, env := range []string{"AGENT_METER_CONFIG", "AGENT_QUOTA_CONFIG", "AGENT_COORD_CONFIG"} {
-		if v := os.Getenv(env); v != "" {
+func configFileFor(tool string) string {
+	var toolEnv, toolDir string
+	switch tool {
+	case "agent-meter":
+		toolEnv, toolDir = "AGENT_METER_CONFIG", "agent-meter"
+	case "agent-quota":
+		toolEnv, toolDir = "AGENT_QUOTA_CONFIG", "agent-quota"
+	case "agent-top":
+		toolEnv, toolDir = "AGENT_TOP_CONFIG", "agent-top"
+	}
+	if toolEnv != "" {
+		if v := os.Getenv(toolEnv); v != "" {
 			return v
 		}
+	}
+	if v := os.Getenv("AGENT_COORD_CONFIG"); v != "" {
+		return v
 	}
 	base := os.Getenv("XDG_CONFIG_HOME")
 	if base == "" {
@@ -148,15 +170,17 @@ func configFile() string {
 			base = filepath.Join(homeDir(), ".config")
 		}
 	}
-	// Prefer dedicated agent-meter/config.toml when present, else fall back to
-	// the shared agent-coord/config.toml so existing setups need zero migration.
-	for _, rel := range []string{"agent-meter", "agent-quota", "agent-coord"} {
-		p := filepath.Join(base, rel, "config.toml")
+	if toolDir != "" {
+		p := filepath.Join(base, toolDir, "config.toml")
 		if _, err := os.Stat(p); err == nil {
 			return p
 		}
 	}
 	return filepath.Join(base, "agent-coord", "config.toml")
+}
+
+func configFile() string {
+	return configFileFor(activeTool)
 }
 
 func expandUser(path string) string {
@@ -534,6 +558,9 @@ func parseTOML(text string) (map[string]any, error) {
 		}
 		valueText = strings.TrimSpace(valueText)
 		if strings.HasPrefix(valueText, "[") && !tomlArrayClosed(valueText) {
+			if hasUnterminatedTOMLString(valueText) {
+				return nil, bad("unterminated string")
+			}
 			startLine := n + 1
 			var buf strings.Builder
 			buf.WriteString(valueText)
@@ -548,6 +575,9 @@ func parseTOML(text string) (map[string]any, error) {
 					if r < 0x20 && r != '\t' || r == 0x7f {
 						return nil, fmt.Errorf("line %d: control character", n+1)
 					}
+				}
+				if hasUnterminatedTOMLString(cont) {
+					return nil, fmt.Errorf("line %d: unterminated string", n+1)
 				}
 				buf.WriteByte(' ')
 				buf.WriteString(cont)
@@ -606,8 +636,13 @@ func tomlArrayClosed(s string) bool {
 
 func stripTOMLComment(line string) string {
 	var quote rune
+	escaped := false
 	for i, r := range line {
 		switch {
+		case escaped:
+			escaped = false
+		case quote == '"' && r == '\\':
+			escaped = true
 		case quote != 0 && r == quote:
 			quote = 0
 		case quote == 0 && (r == '"' || r == '\''):
@@ -617,6 +652,24 @@ func stripTOMLComment(line string) string {
 		}
 	}
 	return line
+}
+
+func hasUnterminatedTOMLString(line string) bool {
+	var quote rune
+	escaped := false
+	for _, r := range line {
+		switch {
+		case escaped:
+			escaped = false
+		case quote == '"' && r == '\\':
+			escaped = true
+		case quote != 0 && r == quote:
+			quote = 0
+		case quote == 0 && (r == '"' || r == '\''):
+			quote = r
+		}
+	}
+	return quote != 0
 }
 
 func tomlKeys(text string) ([]string, error) {

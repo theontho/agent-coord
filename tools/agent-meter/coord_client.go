@@ -68,6 +68,14 @@ const (
 var callFn = callCoord
 
 func callCoord(request map[string]any, socketPath string, retry float64, _ bool) (map[string]any, error) {
+	if str(request["op"]) == "usage" && socketPath == "" {
+		// Route usage queries to agent-meter's own socket with fast fallback when
+		// the optional meter daemon is not running.
+		if windows {
+			return nil, fail("agent-meter: daemon socket unavailable on Windows")
+		}
+		return rawCallCoord(request, meterSocketPath())
+	}
 	deadline := time.Now().Add(time.Duration(retry * float64(time.Second)))
 	for {
 		path := socketPath
@@ -324,7 +332,28 @@ func readJobsFile(path string, since float64) []map[string]any {
 	return records
 }
 
+var crashSignals = map[int]bool{4: true, 6: true, 7: true, 8: true, 11: true}
+
+func waitKind(kind string) string {
+	switch kind {
+	case "mem", "available", "mem-pressure", "cores", "headroom", "disk", "lock", "exclusive", "backfill", "io-pressure":
+		return kind
+	}
+	return "other"
+}
+
 func jobsFromHistory(events []map[string]any) []map[string]any {
+	type mark struct {
+		t    float64
+		kind string
+	}
+	kinds := map[string][]mark{}
+	for _, e := range events {
+		if e["event"] == "waiting" && truthy(e["id"]) {
+			id := str(e["id"])
+			kinds[id] = append(kinds[id], mark{numOr(e, "time", 0), waitKind(str(e["kind"]))})
+		}
+	}
 	var records []map[string]any
 	for _, e := range events {
 		if e["event"] != "ended" || e["id"] == nil {
@@ -352,26 +381,54 @@ func jobsFromHistory(events []map[string]any) []map[string]any {
 		if truthy(e["locks"]) {
 			rec["lk"] = e["locks"]
 		}
-		if v, ok := e["mem_peak"]; ok {
-			rec["mp"] = v
+		if code, ok := e["code"]; ok {
+			rec["x"] = code
+			if truthy(e["signal"]) {
+				rec["sg"] = e["signal"]
+			} else if c, ok := num(code); ok && c == math.Trunc(c) {
+				if crashSignals[int(c)-128] {
+					rec["sg"] = int(c) - 128
+				}
+			}
 		}
-		if v, ok := e["cores_peak"]; ok {
-			rec["cp"] = v
+		for _, kv := range [][2]string{
+			{"mem_peak", "mu"}, {"mem_peak_scope", "mp"}, {"cores_peak", "cps"},
+			{"energy_wh", "ew"}, {"watts_avg", "wa"}, {"cost_usd", "cost"}, {"currency", "cur"},
+			{"gpu_pct_avg", "gu"}, {"gpu_pct_peak", "gx"},
+			{"io_read_bytes", "rb"}, {"io_write_bytes", "wb"},
+			{"why", "why"}, {"project", "pr"}, {"repo", "repo"},
+		} {
+			if v, ok := e[kv[0]]; ok {
+				rec[kv[1]] = v
+			}
 		}
-		if v, ok := e["cpu_s"]; ok {
-			rec["cs"] = v
+		if v, ok := num(e["peak_vram_mib"]); ok && v > 0 {
+			rec["gm"] = v * float64(MiB)
 		}
-		if v, ok := e["exit"]; ok {
-			rec["ec"] = v
+		t, _ := num(rec["t"])
+		r, _ := num(rec["r"])
+		w, _ := num(rec["w"])
+		start := t - r - w
+		var spans []mark
+		for _, m := range kinds[str(e["id"])] {
+			if start-1 <= m.t && m.t <= t-r+1 {
+				spans = append(spans, m)
+			}
 		}
-		if v, ok := e["why"]; ok {
-			rec["why"] = v
-		}
-		if v, ok := e["project"]; ok {
-			rec["pr"] = v
-		}
-		if v, ok := e["repo"]; ok {
-			rec["rp"] = v
+		if len(spans) > 0 && w > 0 {
+			wk := map[string]float64{}
+			for i, m := range spans {
+				end := t - r
+				if i+1 < len(spans) {
+					end = spans[i+1].t
+				}
+				if d := end - m.t; d > 0 {
+					wk[m.kind] += d
+				}
+			}
+			if len(wk) > 0 {
+				rec["wk"] = wk
+			}
 		}
 		records = append(records, rec)
 	}

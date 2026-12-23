@@ -300,9 +300,6 @@ type FleetOptions struct {
 // ---------------------------------------------------------------- host discovery
 
 func fleetConfigPath() string {
-	if v := strings.TrimSpace(os.Getenv("AGENT_COORD_CONFIG")); v != "" {
-		return v
-	}
 	if ConfigFile != "" && ConfigFile != defaultFleetConfigFile {
 		return ConfigFile
 	}

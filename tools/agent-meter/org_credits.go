@@ -175,9 +175,6 @@ func orgCreditConfigPath() string {
 	if ConfigFile != "" && ConfigFile != defaultFleetConfigFile {
 		return ConfigFile
 	}
-	if v := strings.TrimSpace(os.Getenv("AGENT_COORD_CONFIG")); v != "" {
-		return v
-	}
 	return configFile()
 }
 

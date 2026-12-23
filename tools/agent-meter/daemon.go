@@ -20,6 +20,22 @@ import (
 	"time"
 )
 
+func isStaleUnixSocketErr(err error) bool {
+	return os.IsNotExist(err) || errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ECONNREFUSED)
+}
+
+func toMap(v any) map[string]any {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return map[string]any{"error": err.Error()}
+	}
+	var out map[string]any
+	if err := json.Unmarshal(raw, &out); err != nil || out == nil {
+		return map[string]any{"error": "encode failed"}
+	}
+	return out
+}
+
 func serveUnixJSON(ctx context.Context, sockPath string, handle func(map[string]any) map[string]any) error {
 	if err := os.MkdirAll(filepath.Dir(sockPath), 0o700); err != nil {
 		return err
@@ -27,6 +43,8 @@ func serveUnixJSON(ctx context.Context, sockPath string, handle func(map[string]
 	if probe, err := net.DialTimeout("unix", sockPath, 500*time.Millisecond); err == nil {
 		_ = probe.Close()
 		return fmt.Errorf("another daemon is already listening on %s", sockPath)
+	} else if !isStaleUnixSocketErr(err) {
+		return fmt.Errorf("cannot probe %s (%v); refusing to replace it", sockPath, err)
 	}
 	_ = os.Remove(sockPath)
 	ln, err := net.Listen("unix", sockPath)
@@ -123,11 +141,11 @@ func serveMeter(a *Args) error {
 			if by == "" {
 				by = "agent"
 			}
-			agent := str(req["agent"])
+			agent := firstNonEmpty(str(req["filter_agent"]), str(req["agent"]))
 			if str(req["op"]) == "export" || truthy(req["rollup"]) {
-				return map[string]any{"rollup": tr.Rollup(LocalHostLabel(), int64(nowFn()))}
+				return toMap(tr.Rollup(LocalHostLabel(), int64(nowFn())))
 			}
-			return map[string]any{"usage": tr.Query(since, by, agent, truthy(req["live"]), int64(nowFn()))}
+			return toMap(tr.Query(since, by, agent, truthy(req["live"]), int64(nowFn())))
 		default:
 			return map[string]any{"error": fmt.Sprintf("unknown op %q", str(req["op"]))}
 		}

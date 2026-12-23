@@ -177,7 +177,7 @@ func newUsageTracker(opts UsageOptions) *UsageTracker {
 		opts.HomeDir = homeDir()
 	}
 	if opts.StatePath == "" {
-		opts.StatePath = filepath.Join(filepath.Dir(StateFile), "usage.json")
+		opts.StatePath = filepath.Join(meterStateDir(), "usage.json")
 	}
 	if opts.CatalogPath == "" && opts.StatePath != "" {
 		opts.CatalogPath = filepath.Join(filepath.Dir(opts.StatePath), "prices_catalog.json")
@@ -2109,7 +2109,7 @@ func cmdUsage(a *Args) error {
 	now := int64(nowFn())
 
 	if a.RefreshPrices {
-		catalogPath := filepath.Join(filepath.Dir(StateFile), "prices_catalog.json")
+		catalogPath := filepath.Join(meterStateDir(), "prices_catalog.json")
 		if _, err := refreshPriceCatalog(catalogPath, dshHomeDir(homeDir(), "", true), now); err != nil {
 			return fail("agent-coord usage --refresh-prices: %v", err)
 		}
@@ -2185,7 +2185,7 @@ func cmdUsage(a *Args) error {
 		if a.FilterAgent != "" {
 			req["filter_agent"] = a.FilterAgent
 		}
-		if r, err := callFn(req, "", 30, false); err == nil && r["error"] == nil {
+		if r, err := callFn(req, "", 0, false); err == nil && r["error"] == nil {
 			if raw, err := json.Marshal(r); err == nil && json.Unmarshal(raw, &rep) == nil {
 				printUsageReport(&rep, a.JSON, a.Live)
 				return nil

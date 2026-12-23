@@ -104,3 +104,17 @@ func TestCoordPowerCostSeparationFormatting(t *testing.T) {
 		t.Fatalf("summarizeJobs must keep cost_total and populate power_cost_total: %+v", sumRows)
 	}
 }
+
+func TestExtractCompanionInvocationPreservesLeadingGlobalAs(t *testing.T) {
+	bin, args, ok := extractCompanionInvocation([]string{"--as", "observer", "tui", "--dump", "80x24"})
+	if !ok || bin != "agent-top" || strings.Join(args, " ") != "--as observer --dump 80x24" {
+		t.Fatalf("got (%q, %v, %v)", bin, args, ok)
+	}
+	bin, args, ok = extractCompanionInvocation([]string{"--as=bot", "usage", "--since", "7d"})
+	if !ok || bin != "agent-meter" || strings.Join(args, " ") != "--as=bot usage --since 7d" {
+		t.Fatalf("got (%q, %v, %v)", bin, args, ok)
+	}
+	if _, _, ok := extractCompanionInvocation([]string{"--as", "bot", "status"}); ok {
+		t.Fatal("status must not delegate to a companion")
+	}
+}

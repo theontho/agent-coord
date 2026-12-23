@@ -529,11 +529,11 @@ func BuildDailySeriesFromRollups(rollups []UsageRollup, agentFilter string, days
 // ---------------------------------------------------------------- persistence
 
 func defaultUsageRollupPath() string {
-	return filepath.Join(filepath.Dir(StateFile), "usage-rollup.json")
+	return filepath.Join(meterStateDir(), "usage-rollup.json")
 }
 
 func defaultFleetRollupCachePath() string {
-	return filepath.Join(filepath.Dir(StateFile), "fleet-rollup-cache.json")
+	return filepath.Join(meterStateDir(), "fleet-rollup-cache.json")
 }
 
 func usageRollupPathForState(statePath string) string {
@@ -697,7 +697,7 @@ func isRollupFreshOnDisk(rollupPath, usagePath string, r UsageRollup, now int64)
 func cmdUsageRollup(a *Args) error {
 	now := int64(nowFn())
 	rollupPath := defaultUsageRollupPath()
-	usagePath := filepath.Join(filepath.Dir(StateFile), "usage.json")
+	usagePath := filepath.Join(meterStateDir(), "usage.json")
 
 	var rollup UsageRollup
 	haveRollup := false
@@ -708,7 +708,7 @@ func cmdUsageRollup(a *Args) error {
 			haveRollup = true
 		}
 		if !haveRollup {
-			if resp, err := callFn(map[string]any{"op": "usage", "rollup": true}, "", 30, false); err == nil && resp["error"] == nil {
+			if resp, err := callFn(map[string]any{"op": "usage", "rollup": true}, "", 0, false); err == nil && resp["error"] == nil {
 				if raw, err := json.Marshal(resp); err == nil {
 					var r UsageRollup
 					if json.Unmarshal(raw, &r) == nil && r.Version == usageRollupVersion {

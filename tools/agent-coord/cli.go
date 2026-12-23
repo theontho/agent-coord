@@ -1167,6 +1167,46 @@ func delegateCompanion(bin string, args []string) int {
 	return 0
 }
 
+// extractCompanionInvocation splits leading global --as flags from argv and
+// returns (companionBinary, forwardArgs, ok) when the subcommand belongs to a
+// companion binary (agent-meter, agent-quota, agent-top).
+func extractCompanionInvocation(argv []string) (string, []string, bool) {
+	var global []string
+	i := 0
+	for i < len(argv) {
+		tok := argv[i]
+		if tok == "--as" && i+1 < len(argv) {
+			global = append(global, tok, argv[i+1])
+			i += 2
+			continue
+		}
+		if strings.HasPrefix(tok, "--as=") {
+			global = append(global, tok)
+			i++
+			continue
+		}
+		break
+	}
+	if i >= len(argv) {
+		return "", nil, false
+	}
+	sub := argv[i]
+	rest := argv[i+1:]
+	switch sub {
+	case "usage":
+		return "agent-meter", append(append([]string{}, global...), append([]string{"usage"}, rest...)...), true
+	case "quota":
+		return "agent-quota", append(append([]string{}, global...), rest...), true
+	case "credits":
+		return "agent-quota", append(append([]string{}, global...), append([]string{"credits"}, rest...)...), true
+	case "fleet", "fleet-export":
+		return "agent-top", append(append([]string{}, global...), append([]string{sub}, rest...)...), true
+	case "tui", "top":
+		return "agent-top", append(append([]string{}, global...), rest...), true
+	}
+	return "", nil, false
+}
+
 // run is the CLI: it returns the process's exit code.
 func run(argv []string) int {
 	if len(argv) == 0 {
@@ -1186,17 +1226,8 @@ func run(argv []string) int {
 		fmt.Fprintln(stdout, versionString())
 		return 0
 	}
-	switch argv[0] {
-	case "usage":
-		return delegateCompanion("agent-meter", argv)
-	case "quota":
-		return delegateCompanion("agent-quota", argv[1:])
-	case "credits":
-		return delegateCompanion("agent-quota", argv)
-	case "fleet", "fleet-export":
-		return delegateCompanion("agent-top", argv)
-	case "tui", "top":
-		return delegateCompanion("agent-top", argv[1:])
+	if bin, fwd, ok := extractCompanionInvocation(argv); ok {
+		return delegateCompanion(bin, fwd)
 	}
 	if argv[0] == "agent" {
 		return cmdAgent(argv[1:]) // CMD's arguments are never parsed

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -192,6 +193,8 @@ func optionsFor(action string) []option {
 			choiceOpt("--by", []string{"agent", "provider", "model", "repo", "day", "host", "pr"}, func(a *Args) *string { return &a.UsageBy }),
 			strOpt("--agent", func(a *Args) *string { return &a.FilterAgent }),
 			strOpt("--hosts", func(a *Args) *string { return &a.Hosts }),
+			strOpt("--bedside-dir", func(a *Args) *string { return &a.BedsideDir }),
+			flagOpt("--bedside-compare", func(a *Args) *bool { return &a.BedsideCompare }),
 			flagOpt("--local", func(a *Args) *bool { return &a.Local }),
 			option{name: "--privacy", set: func(a *Args, v string) error {
 				n, err := parseIntArg(v)
@@ -353,27 +356,76 @@ func dispatch(a *Args) error {
 		out("%s", marshalIndent(r))
 		return nil
 	case "alerts":
-		r, err := callFn(map[string]any{"op": "status"}, "", 0, false)
-		if err != nil {
-			return err
+		since := 24 * 3600.0
+		if a.Since != nil {
+			since = *a.Since
 		}
-		alerts, _ := r["alerts"].([]any)
-		for _, item := range alerts {
-			if raw, err := marshal(item); err == nil {
+		events := []map[string]any{}
+		appendAlert := func(e map[string]any) {
+			if e["event"] == "alert" || e["event"] == "alert-cleared" {
+				events = append(events, e)
+			}
+		}
+		if isDefaultReadHistoryFn() {
+			eachHistoryFiltered(nowFn()-since, "", [][]byte{[]byte(`"alert`)}, appendAlert)
+		} else {
+			for _, e := range readHistoryFn(nowFn()-since, "") {
+				appendAlert(e)
+			}
+		}
+		for _, e := range events {
+			if raw, err := marshal(e); err == nil {
 				out("%s", string(raw))
 			}
 		}
 		return nil
 	case "jobs":
-		since := 30 * 86400.0
+		sinceSec := 30 * 86400.0
 		if a.Since != nil {
-			since = *a.Since
+			sinceSec = *a.Since
 		}
-		recs := loadCoordJobRecords(nowFn() - since)
-		if recs == nil {
-			recs = []map[string]any{}
+		records := loadCoordJobRecords(nowFn() - sinceSec)
+		sort.SliceStable(records, func(i, j int) bool {
+			return numOr(records[i], "t", 0) > numOr(records[j], "t", 0)
+		})
+		shown := records
+		if a.Top > 0 && len(shown) > a.Top {
+			shown = shown[:a.Top]
 		}
-		out("%s", marshalIndent(recs))
+		if shown == nil {
+			shown = []map[string]any{}
+		}
+		windowWh := 0.0
+		windowCostByCur := map[string]float64{}
+		for _, r := range records {
+			if v, ok := num(r["ew"]); ok && v > 0 {
+				windowWh += v
+			}
+			pc := fv(r["power_cost_usd"])
+			if pc <= 0 {
+				pc = fv(r["cost"])
+			}
+			if pc > 0 {
+				cur := firstNonEmpty(strings.TrimSpace(str(r["cur"])), "$")
+				windowCostByCur[cur] += pc
+			}
+		}
+		payload := map[string]any{
+			"since_seconds":     sinceSec,
+			"jobs":              shown,
+			"window_jobs_total": len(records),
+		}
+		if windowWh > 0 {
+			payload["window_energy_wh"] = round(windowWh, 3)
+		}
+		if len(windowCostByCur) > 0 {
+			rounded := make(map[string]float64, len(windowCostByCur))
+			for cur, v := range windowCostByCur {
+				rounded[cur] = round(v, 4)
+			}
+			payload["window_power_cost_by_currency"] = rounded
+		}
+		out("%s", marshalIndent(payload))
 		return nil
 	default:
 		return fail("unsupported command: %s", a.Action)
@@ -488,6 +540,9 @@ func versionStringFor(prog string) string {
 
 // RunMeter is the entrypoint for the `agent-meter` binary.
 func RunMeter(argv []string) int {
+	activeTool = "agent-meter"
+	ConfigFile = configFile()
+	defaultFleetConfigFile = ConfigFile
 	if help, ver := hasHelpOrVersion(argv); help {
 		fmt.Fprint(stdout, meterHelpText)
 		return 0
@@ -515,6 +570,9 @@ func RunMeter(argv []string) int {
 
 // RunQuota is the entrypoint for the `agent-quota` binary.
 func RunQuota(argv []string) int {
+	activeTool = "agent-quota"
+	ConfigFile = configFile()
+	defaultFleetConfigFile = ConfigFile
 	if help, ver := hasHelpOrVersion(argv); help {
 		fmt.Fprint(stdout, quotaHelpText)
 		return 0
@@ -545,6 +603,9 @@ func RunQuota(argv []string) int {
 
 // RunTop is the entrypoint for the `agent-top` binary.
 func RunTop(argv []string) int {
+	activeTool = "agent-top"
+	ConfigFile = configFile()
+	defaultFleetConfigFile = ConfigFile
 	if help, ver := hasHelpOrVersion(argv); help {
 		fmt.Fprint(stdout, topHelpText)
 		return 0
