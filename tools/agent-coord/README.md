@@ -2052,7 +2052,8 @@ user session it still runs, uncapped, at nice 19 / idle IO.
 
 ## Windows
 
-The same program runs on Windows (`agent-coord.exe`). Leasing,
+The same program runs natively on Windows (`agent-coord.exe`; release binaries
+ship for both `windows/amd64` and `windows/arm64`). Leasing,
 admission, backfill, locks, messages and history behave as on Linux; only the
 platform layer differs:
 
