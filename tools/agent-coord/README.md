@@ -1154,7 +1154,9 @@ command and `--max-wait` so a busy host does not hold up the line indefinitely.
     measurement yields, later arrivals can also pass while outside load
     still blocks it. If ending the passing jobs would free enough measured
     CPU and memory, the measurement takes its place again and waits for
-    those jobs to finish.
+    those jobs to finish. This includes CPU used by one-core jobs, so a
+    stream of small jobs does not keep the host looking busy after outside
+    work ends.
     Once a stuck request is skipped, the existing ordering rules
     behind it remain: only tiny jobs (at most 1 core/1 GB, no disk) may pass
     the next capacity-blocked request without a named lock.

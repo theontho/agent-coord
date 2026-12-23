@@ -182,6 +182,49 @@ func TestYieldingMeasurementLetsLaterArrivalsPassUntilHostRecovers(t *testing.T)
 	}
 }
 
+func TestYieldingMeasurementDrainsRotatingOneCoreJobsAfterRecovery(t *testing.T) {
+	s := Sample{Available: 12 * GiB, CommitAvailable: 12 * GiB, Busy: 3}
+	f := memoryFixture(t, "windows", &s)
+	f.c.alive = func(int) bool { return true }
+	f.c.processStart = func(int) string { return "live" }
+	f.c.footprint = func(int) int64 { return 0 }
+	f.c.realTrees, f.c.jobTelemetry = false, false
+	f.c.treePIDs = func(pid int) []int { return []int{pid} }
+	f.c.cpuSeconds = func(int) (float64, bool) { return f.clock.monotonic(), true }
+	advance := func(ticks int) {
+		for range ticks {
+			f.clock.advance(2)
+			f.clock.advanceMono(2)
+			f.c.Tick()
+		}
+	}
+	head := f.ask(8, measurementRequest())
+	assertState(t, head, "waiting")
+	f.clock.advance(ExclusivePassWindow + 1)
+	next := func(pid int) reply { return f.ask(1, m("pid", pid, "mem", 100*MiB)) }
+	jobs := []reply{next(7001), next(7002), next(7003)}
+	s.Busy = 6 // three outside cores plus three leased cores
+	for i := range jobs {
+		assertState(t, jobs[i], "granted")
+		advance(5)
+		f.release(jobs[i])
+		jobs[i] = next(7101 + i)
+		assertState(t, jobs[i], "granted")
+	}
+	s.Busy = 3 // only the one-core jobs remain
+	advance(12)
+	f.release(jobs[0])
+	replacement := next(7201)
+	assertState(t, replacement, "waiting")
+	assertEq(t, f.poll(head), "waiting")
+	f.release(jobs[1])
+	f.release(jobs[2])
+	s.Busy = 0
+	advance(5)
+	assertEq(t, f.poll(head), "granted")
+	assertEq(t, f.poll(replacement), "waiting")
+}
+
 func TestBlockedMeasurementDoesNotCountTimeBehindHolder(t *testing.T) {
 	s := Sample{Available: 9*GiB + GiB/2, CommitAvailable: 12 * GiB}
 	f := memoryFixture(t, "windows", &s)

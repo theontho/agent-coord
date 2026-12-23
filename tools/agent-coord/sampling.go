@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"time"
 )
@@ -671,6 +672,12 @@ func (c *Coordinator) Tick() {
 		if sampleExclusive && (x.Exclusive || contains(x.ExclusiveLocks, "gpu")) {
 			watchGPU = true
 		}
+	}
+	// A waiting measurement must distinguish all backfill CPU from outside
+	// load, even for one-core jobs. The PID counters and trees are read for
+	// every lease below, so this adds no host probes.
+	if len(targets) < len(leases) && slices.ContainsFunc(c.State.Queue, func(x *Lease) bool { return x.ExclusiveMemory }) {
+		targets = leases
 	}
 	c.mu.Unlock()
 	now := c.mono()
