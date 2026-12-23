@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"testing"
@@ -76,6 +77,27 @@ func TestWindowsPriorityChild(t *testing.T) {
 		if err := cmd.Run(); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestWindowsExclusiveMemoryAssignmentFailureReapsChild(t *testing.T) {
+	var suspended uint32
+	setConst(t, &assignProcessToJob, func(job, process win.Handle) error {
+		var err error
+		suspended, err = win.GetProcessId(process)
+		if err != nil {
+			return err
+		}
+		return win.ERROR_ACCESS_DENIED
+	})
+	proc, cleanup, err := spawnLimited([]string{os.Args[0], "-test.run=^$"}, 1, 512*MiB, os.Environ(), SpawnOptions{RequireCap: true})
+	defer cleanup()
+	if proc != nil {
+		_ = proc.Kill()
+		_, _ = proc.Wait()
+	}
+	if !errors.Is(err, win.ERROR_ACCESS_DENIED) || proc != nil || suspended == 0 || alive(int(suspended)) {
+		t.Fatalf("assignment failure for suspended PID %d: process %v, err %v", suspended, proc, err)
 	}
 }
 

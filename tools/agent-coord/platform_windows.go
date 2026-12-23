@@ -400,6 +400,7 @@ type winJob struct {
 	idle            bool
 	lease           string
 	hardCap         bool
+	requireCap      bool
 	root            uint32
 	hybrid          bool
 	throttleWarning sync.Once
@@ -582,7 +583,7 @@ func spawnLimited(cmd []string, cores float64, mem int64, env []string, opts Spa
 	}
 	counts := readCPUTopology(cpuTopology{}, nil).counts
 	j := &winJob{job: job, port: port, cores: cores, mem: mem, warnAt: warnAt,
-		idle: opts.Idle, lease: opts.Lease, hardCap: hardCap, hybrid: counts.fast < counts.total}
+		idle: opts.Idle, lease: opts.Lease, hardCap: hardCap, requireCap: opts.RequireCap, hybrid: counts.fast < counts.total}
 	// Start suspended so children cannot escape the job. A client crash
 	// between CreateProcess and assignment can still strand the suspended
 	// process. Do all probing first and assign through the creation handle.
@@ -612,8 +613,13 @@ func spawnLimited(cmd []string, cores float64, mem int64, env []string, opts Spa
 	return proc, cleanup, nil
 }
 
+var assignProcessToJob = win.AssignProcessToJobObject
+
 var startInJob = func(j *winJob, h win.Handle) error {
-	if err := win.AssignProcessToJobObject(j.job, h); err != nil {
+	if err := assignProcessToJob(j.job, h); err != nil {
+		if j.requireCap {
+			return fmt.Errorf("--exclusive-memory: AssignProcessToJobObject: %w", err)
+		}
 		fmt.Fprintf(os.Stderr, "agent-coord: not capped (%v)\n", err)
 	} else if j.hybrid {
 		j.warnThrottle(disableSpeedThrottling(h))
