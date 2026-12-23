@@ -264,6 +264,17 @@ func (p *planner) place(req *Lease, pinned *float64) Planned {
 		p.advanceTo(*pinned)
 		source = "projection"
 	}
+	// The reservation plan cannot predict when external memory use or
+	// pressure will drop. Do not report "now" for a blocked request.
+	if source == "now" {
+		if kind, _ := p.c.pressureHold(req); kind != "" || (req.ExclusiveMemory && p.c.measurementBusy() != "") {
+			return Planned{Note: "waiting for host conditions to improve; checked each tick"}
+		}
+		if p.c.available != nil && p.c.memClaim(req) > p.c.liveMemory(req).room() &&
+			(req.ExclusiveMemory || !p.c.memFits(p.c.memClaim(req), nil)) {
+			return Planned{Note: "waiting for available memory; checked each tick"}
+		}
+	}
 	if p.window > 0 && p.at > p.now+p.window {
 		return Planned{Note: fmt.Sprintf("beyond the %s planning window", approxDuration(p.window))}
 	}

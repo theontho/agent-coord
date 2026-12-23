@@ -1,0 +1,183 @@
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func memoryFixture(t *testing.T, platform string, sample *Sample) *fixture {
+	t.Helper()
+	useGOOS(t, platform)
+	f := newFixture(t)
+	f.clock.freeze(100000)
+	f.clock.freezeMono(1000)
+	f.c = f.make(Options{
+		Capacity:   func() (float64, int64) { return 18, 15928600*1024 - ReserveMem },
+		Measure:    func() Sample { return *sample },
+		Delegation: func() DelegationInfo { return DelegationInfo{Controllers: []string{"memory"}} },
+	})
+	f.c.Prime(*sample)
+	f.clock.advanceMono(2)
+	f.c.Tick()
+	return f
+}
+
+func measurementRequest() map[string]any {
+	return m("cores", 8, "mem", 9*GiB, "exclusive", true, "exclusive_memory", true, "scoped", true, "expect", nil)
+}
+
+func TestExclusiveMemoryIdleAndLoaded(t *testing.T) {
+	// Replay the last quiet pre-run sample from a 16 GB Linux host.
+	s := Sample{Available: 10414731264, Busy: 0.02, Pressure: &HostPressure{
+		Memory: &PSI{Some10: 0.49, Full10: 0.49, someTotal: ptr(uint64(1400000000))}, IO: &PSI{Full10: 1.53}}}
+	f := memoryFixture(t, "linux", &s)
+	probe := measurementRequest()
+	probe["op"], probe["explain"] = "check", true
+	r := f.c.Handle(probe)
+	assertEq(t, r["ok"], any(false))
+	assertEq(t, r["expected_start"], nil)
+	assertContains(t, r["reason"].(string), "MiB more available RAM")
+	t.Logf("automatic measurement reserve: %s", r["reason"])
+
+	path := filepath.Join(f.dir, "config.toml")
+	if err := os.WriteFile(path, []byte("exclusive_memory_reserve_mib = 512\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f.c.configFile = path
+	f.c.reloadConfig()
+	for _, exclusive := range []bool{false, true} {
+		shared := f.c.Handle(m("op", "check", "cores", 8, "mem", 9*GiB, "exclusive", exclusive))
+		assertEq(t, shared["ok"], any(false))
+		assertContains(t, shared["reason"].(string), "4096 MiB reserve")
+	}
+	r = f.c.Handle(probe)
+	assertEq(t, r["ok"], any(true), r)
+	assertEq(t, r["starts_now"], any(true))
+	t.Logf("idle: %s", rulesOf(t, r)["memory"].Detail)
+	assertContains(t, rulesOf(t, r)["memory"].Detail, "615 MiB reserve")
+	holder := f.ask(8, measurementRequest())
+	assertState(t, holder, "granted")
+	assertEq(t, holder["exclusive_memory"], any(true))
+	f.c.hooks.exclusiveIdle = func(*Lease, string, float64) (bool, bool) { return true, true }
+	s.Available = 14 * GiB
+	f.clock.advanceMono(2)
+	f.c.Tick()
+	small := f.ask(1, m("mem", 16*MiB))
+	assertState(t, small, "waiting")
+	f.clock.advance(ExclusiveMaxHold + 1)
+	f.c.capExclusive(f.clock.now())
+	assertError(t, f.c.Handle(m("op", "demote", "id", holder["id"])))
+	assertEq(t, f.poll(small), "waiting")
+	f.release(holder)
+	assertEq(t, f.poll(small), "granted")
+	r = f.c.Handle(probe)
+	assertEq(t, r["ok"], any(false))
+	assertContains(t, r["reason"].(string), "other lease")
+	t.Logf("with holder: %s", r["reason"])
+	f.release(small)
+
+	s.Available = 5133316096
+	s.Pressure.Memory = &PSI{Some10: 41.89, Full10: 41.85, someTotal: ptr(uint64(1400837800))}
+	f.clock.advanceMono(2)
+	f.c.Tick()
+	r = f.c.Handle(probe)
+	assertEq(t, r["ok"], any(false))
+	assertEq(t, r["expected_start"], nil)
+	rules := rulesOf(t, r)
+	assertEq(t, rules["memory"].OK || rules["pressure"].OK, false)
+	t.Logf("loaded even without a registered holder: %s; %s", r["reason"], rules["memory"].Detail)
+}
+
+func TestExclusiveMemoryNeedsFreshQuietSamples(t *testing.T) {
+	mem, ok := parsePSI([]byte("some avg10=0.01 avg60=2 avg300=30 total=1900000000\nfull avg10=0.01 avg60=2 avg300=30 total=1800000000"))
+	if !ok {
+		t.Fatal("invalid pressure fixture")
+	}
+	s := Sample{Available: 12 * GiB, Pressure: &HostPressure{Memory: mem, IO: &PSI{}}}
+	f := memoryFixture(t, "linux", &s)
+	assertEq(t, f.check(measurementRequest()), true)
+	f.clock.advanceMono(10)
+	assertEq(t, f.check(measurementRequest()), false)
+	f.c.Tick()
+	assertEq(t, f.check(measurementRequest()), false) // previous sample too old
+	s.Pressure.Memory.someTotal = ptr(uint64(1900400000))
+	f.clock.advanceMono(2)
+	f.c.Tick()
+	req := f.ask(8, measurementRequest())
+	assertState(t, req, "waiting")
+	assertContains(t, req["reason"].(string), "recent 20.0%")
+	for _, change := range []func(){
+		func() { s.Pressure.IO.Full10 = 30 },
+		func() { s.Pressure.IO.Full10 = 0; s.Busy = 5 },
+		func() { s.Busy = 0; s.VMs = []VM{{PID: 9999, Mem: GiB}} },
+		func() { s.VMs = nil; s.Pressure.Memory.Some10 = 40 },
+		func() { s.Pressure.Memory.Some10 = 0; s.Available = 9 * GiB },
+	} {
+		change()
+		f.clock.advanceMono(2)
+		f.c.Tick()
+		assertEq(t, f.poll(req), "waiting")
+	}
+	s.Available = 12 * GiB
+	f.clock.advanceMono(2)
+	f.c.Tick()
+	assertEq(t, f.poll(req), "granted")
+}
+
+func TestExclusiveMemoryRequiresHardCapsAndCommit(t *testing.T) {
+	s := Sample{Available: 12 * GiB, CommitAvailable: 10 * GiB}
+	f := memoryFixture(t, "windows", &s)
+	f.c.config.ExclusiveMemoryReserveMiB = 512
+	probe := measurementRequest()
+	probe["op"], probe["scoped"] = "check", false
+	r := f.c.Handle(probe)
+	assertEq(t, r["ok"], any(false))
+	assertContains(t, r["reason"].(string), "512 MiB more commit headroom")
+	s.CommitAvailable = 12 * GiB
+	f.c.Tick()
+	assertEq(t, f.check(probe), true)
+	s.Available = 5 * GiB
+	f.c.Tick()
+	assertEq(t, f.check(probe), false)
+	useGOOS(t, "darwin")
+	assertError(t, f.c.Handle(probe))
+	useGOOS(t, "linux")
+	assertError(t, f.c.Handle(probe))
+	for _, bad := range []map[string]any{m("peak", GiB), m("running", true), m("reserve", true), m("exclusive", false), m("expect", 7200)} {
+		assertError(t, f.ask(8, measurementRequest(), bad))
+	}
+}
+
+func TestExclusiveMemoryCLI(t *testing.T) {
+	captureOutput(t)
+	calls := fakeCall(t, func(req map[string]any) map[string]any {
+		return m("ok", true, "exclusive_memory", true)
+	})
+	if run([]string{"check", "--cores=8", "--mem=9G", "--exclusive-memory"}) != 0 {
+		t.Fatal("check failed")
+	}
+	req := (*calls)[0]
+	assertEq(t, req["exclusive"], any(true))
+	assertEq(t, req["exclusive_memory"], any(true))
+	for _, extra := range []string{"", "--mem=9G --peak=3G", "--mem=9G --io", "--mem=9G --cores=1:8"} {
+		assertEq(t, run(append([]string{"check", "--exclusive-memory"}, strings.Fields(extra)...)), 2)
+	}
+	assertEq(t, len(*calls), 1)
+	fakeCall(t, func(map[string]any) map[string]any { return m("ok", true) })
+	if run([]string{"check", "--cores=8", "--mem=9G", "--exclusive-memory"}) == 0 {
+		t.Fatal("older service silently accepted a regular exclusive request")
+	}
+}
+
+func TestExclusiveMemoryDetachedLaunch(t *testing.T) {
+	useGOOS(t, "linux")
+	captureOutput(t)
+	runs := fakeDetach(t, nil)
+	code := run([]string{"run", "--label=measure", "--cores=8", "--mem=9G", "--exclusive-memory", "--detach", "--unit=bench", "--", "true"})
+	if code != 0 || len(*runs) != 1 || !contains((*runs)[0], "--exclusive-memory") ||
+		!contains((*runs)[0], "MemoryMax=9663676416") || !contains((*runs)[0], "MemorySwapMax=0") {
+		t.Fatalf("detached measurement: exit %d, runs %v", code, *runs)
+	}
+}

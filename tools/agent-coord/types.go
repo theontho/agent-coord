@@ -31,6 +31,7 @@ type Lease struct {
 	DiskSlot     string           `json:"disk_slot,omitempty"`      // assigned slot name
 	DiskSlotPath string           `json:"disk_slot_path,omitempty"` // assigned slot path
 
+	ExclusiveMemory bool     `json:"exclusive_memory,omitempty"`
 	ExclusiveLocks  []string `json:"exclusive_locks,omitempty"`
 	IO              bool     `json:"io,omitempty"`
 	Reserve         bool     `json:"reserve,omitempty"`
@@ -271,11 +272,12 @@ type VM struct {
 
 // Sample is one host measurement (see measure).
 type Sample struct {
-	VMs       []VM
-	Busy      float64
-	Available int64
-	CPUPSI    *float64
-	Pressure  *HostPressure // nil without PSI (pressure.go)
+	VMs             []VM
+	Busy            float64
+	Available       int64
+	CommitAvailable int64 // Windows: bytes still committable, not extra RAM
+	CPUPSI          *float64
+	Pressure        *HostPressure // nil without PSI (pressure.go)
 }
 
 // ---------------------------------------------------------------- helpers

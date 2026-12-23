@@ -753,7 +753,7 @@ func (c *Coordinator) Tick() {
 	c.sampleDisk()
 	c.saveLearned(false)
 	c.vms = sample.VMs
-	c.available = ptr(sample.Available)
+	c.recordMemory(sample, stamp)
 	c.cpuPSI = sample.CPUPSI
 	c.pressure = sample.Pressure
 	// Smoothed over ~10 s: a moment's burst shouldn't hold the line.

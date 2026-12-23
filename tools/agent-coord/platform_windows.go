@@ -101,8 +101,19 @@ func memoryStatus() memoryStatusEx {
 	return status
 }
 
-func memTotal() int64     { return int64(memoryStatus().TotalPhys) }
-func memAvailable() int64 { return int64(memoryStatus().AvailPhys) }
+func memTotal() int64 { return int64(memoryStatus().TotalPhys) }
+
+// AvailPhys already includes the standby lists. Adding cache would count
+// those pages twice. AvailPageFile is a separate ceiling on new commits.
+func availableMemory() (int64, int64) {
+	s := memoryStatus()
+	return int64(s.AvailPhys), int64(s.AvailPageFile)
+}
+
+func memAvailable() int64 {
+	available, _ := availableMemory()
+	return available
+}
 
 func filetime(ft win.Filetime) uint64 {
 	return uint64(ft.HighDateTime)<<32 | uint64(ft.LowDateTime)
@@ -550,6 +561,9 @@ func spawnLimited(cmd []string, cores float64, mem int64, env []string, opts Spa
 	warnAt := windowsMemWarnAt(mem, WindowsMemWarn)
 	job, port, err := jobFor(cores, mem, warnAt, opts.Idle, hardCap)
 	if err != nil {
+		if opts.RequireCap {
+			return nil, func() {}, fmt.Errorf("--exclusive-memory needs a job object: %w", err)
+		}
 		fmt.Fprintf(os.Stderr, "agent-coord: no job object (%v); running uncapped at low priority\n", err)
 		proc, err := start(win.IDLE_PRIORITY_CLASS)
 		return proc, func() {}, err

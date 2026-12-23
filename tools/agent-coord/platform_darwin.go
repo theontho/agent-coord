@@ -292,7 +292,7 @@ type vmStatistics64 struct {
 }
 
 // darwinMemAvailable estimates memory available on macOS: the larger of
-// psutil's (free + inactive) and (free + external file-backed + purgeable).
+// psutil's (free + inactive) and (free + other file-backed + purgeable).
 // This avoids under-reporting when macOS holds large active file caches while
 // never regressing below free + inactive under heavy anonymous-page workloads.
 func darwinMemAvailable(s vmStatistics64, pageSize int64) int64 {
@@ -300,7 +300,10 @@ func darwinMemAvailable(s vmStatistics64, pageSize int64) int64 {
 		return 0
 	}
 	inactiveAvail := int64(s.FreeCount) + int64(s.InactiveCount)
-	reclaimAvail := int64(s.FreeCount) + int64(s.ExternalPageCount) + int64(s.PurgeableCount)
+	// XNU's host_statistics64 includes speculative pages in free_count;
+	// vm_page_speculate also puts them in pageable_external_count.
+	otherFile := max(0, int64(s.ExternalPageCount)-int64(s.SpeculativeCount))
+	reclaimAvail := int64(s.FreeCount) + otherFile + int64(s.PurgeableCount)
 	return max(inactiveAvail, reclaimAvail) * pageSize
 }
 

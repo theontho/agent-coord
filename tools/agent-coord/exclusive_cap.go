@@ -29,7 +29,7 @@ func (c *Coordinator) capExclusive(now float64) bool {
 			continue
 		}
 		blocked := now - math.Max(waiting.Asked, *x.Granted)
-		if held >= ExclusiveMaxHold {
+		if held >= ExclusiveMaxHold && !x.ExclusiveMemory {
 			c.demote(x, ExclusiveDemoteHeadroom, fmt.Sprintf("held --exclusive over %.0f min while others waited",
 				ExclusiveMaxHold/60), "agent-coord")
 			changed = true
@@ -40,6 +40,10 @@ func (c *Coordinator) capExclusive(now float64) bool {
 			text := fmt.Sprintf("%s's --exclusive lease %s (%s) has kept %d request(s) waiting %.0f min; at %.0f min "+
 				"held it becomes a --headroom lease. To hand over sooner: agent-coord demote %s [--headroom N].",
 				x.Agent, x.ID, x.Label, len(c.State.Queue), blocked/60, ExclusiveMaxHold/60, x.ID)
+			if x.ExclusiveMemory {
+				text = fmt.Sprintf("%s's --exclusive-memory lease %s (%s) has kept %d request(s) waiting %.0f min; "+
+					"finish the measurement promptly. It cannot safely share the host.", x.Agent, x.ID, x.Label, len(c.State.Queue), blocked/60)
+			}
 			c.post("agent-coord", x.Agent, text)
 			c.post("agent-coord", "all", text)
 			c.log("exclusive-blocking", x, map[string]any{"waiting": len(c.State.Queue), "blocked": round(blocked, 1)})
@@ -82,6 +86,9 @@ func (c *Coordinator) opDemote(req map[string]any, agent string) reply {
 	x := c.heldLease(id)
 	if x == nil || !x.Exclusive {
 		return errorReply("%s is not a running --exclusive lease", id)
+	}
+	if x.ExclusiveMemory {
+		return errorReply("%s cannot be demoted: --exclusive-memory requires isolation until the measurement ends", id)
 	}
 	if agent == "" {
 		agent = "someone"

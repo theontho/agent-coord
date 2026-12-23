@@ -94,6 +94,7 @@ type SpawnOptions struct {
 	Lease          string   // the lease ID (Windows: to find timing runs among the others)
 	Stdout, Stderr *os.File // nil: inherit
 	NoScope        bool     // already inside a managed systemd service: low priority only
+	RequireCap     bool     // no uncapped fallback for an exclusive memory measurement
 }
 
 // Options are the coordinator's measurement and policy hooks; zero values

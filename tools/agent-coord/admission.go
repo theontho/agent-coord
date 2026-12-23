@@ -650,7 +650,7 @@ func (c *Coordinator) why(req *Lease) (string, string) {
 		req.DiskSlotSize == 0 && req.DiskSlotReq == ""
 	for _, holder := range leases {
 		if holder.Exclusive {
-			if !(small && c.exclusiveIdle(holder, "machine", now)) {
+			if holder.ExclusiveMemory || !small || !c.exclusiveIdle(holder, "machine", now) {
 				return "exclusive", fmt.Sprintf("%s holds an exclusive lease (%s)", holder.Agent, holder.Label)
 			}
 			break
@@ -658,6 +658,11 @@ func (c *Coordinator) why(req *Lease) (string, string) {
 	}
 	if req.Exclusive && len(leases) > 0 {
 		return "exclusive", fmt.Sprintf("%d other lease(s) must end first", len(leases))
+	}
+	if req.ExclusiveMemory {
+		if reason := c.measurementBusy(); reason != "" {
+			return "exclusive", reason
+		}
 	}
 	for _, name := range req.Locks {
 		if busy := c.lockShort(name, req.ID, c.unitsOf(req, name)); busy != "" {
@@ -719,18 +724,16 @@ func (c *Coordinator) why(req *Lease) (string, string) {
 	kind, reason := "", ""
 	need := c.memClaim(req)
 	if usedMem+need > mem {
-		kind, reason = "mem", fmt.Sprintf("%s of %s free", human(float64(max(mem-usedMem, 0))), human(float64(mem)))
+		kind, reason = "mem", fmt.Sprintf("%s of %s free; need %d MiB more reservation space",
+			human(float64(max(mem-usedMem, 0))), human(float64(mem)), (usedMem+need-mem+MiB-1)/MiB)
 	} else if c.available != nil {
-		// The sample does not yet include warming leases' full claims,
-		// including jobs granted earlier in this admission pass.
-		var growth int64
-		for _, x := range c.warming() {
-			growth += max(0, c.memClaim(x)-c.footprintOf(x.PID))
+		live := c.liveMemory(req)
+		if need > live.room() {
+			kind, reason = "available", live.detail(need)
 		}
-		available := *c.available - ReserveMem - growth
-		if need > available {
-			kind, reason = "available", fmt.Sprintf("only %s of memory actually available", human(float64(max(available, 0))))
-		}
+	}
+	if kind != "" && req.ExclusiveMemory {
+		return kind, reason
 	}
 	if kind != "" && !c.memFits(need, nil) {
 		if room, over, ok := c.memRoom(nil); ok {
@@ -757,6 +760,35 @@ func (c *Coordinator) why(req *Lease) (string, string) {
 		}
 	}
 	return "", ""
+}
+
+type liveMemory struct {
+	available, reserve, growth int64
+	resource                   string
+}
+
+func (m liveMemory) room() int64 { return m.available - m.reserve - m.growth }
+
+func (m liveMemory) detail(need int64) string {
+	text := fmt.Sprintf("%s actually available (%s: %d MiB minus %d MiB reserve and %d MiB warming growth)",
+		human(float64(max(m.room(), 0))), m.resource, m.available/MiB, (m.reserve+MiB-1)/MiB, (m.growth+MiB-1)/MiB)
+	if missing := need - m.room(); missing > 0 {
+		text += fmt.Sprintf("; need %d MiB more %s for this claim", (missing+MiB-1)/MiB, m.resource)
+	}
+	return text
+}
+
+func (c *Coordinator) liveMemory(req *Lease) liveMemory {
+	m := liveMemory{available: *c.available, reserve: c.liveReserve(req), resource: "available RAM"}
+	if req.ExclusiveMemory && goos == "windows" && c.memorySample.commit < m.available {
+		m.available, m.resource = c.memorySample.commit, "commit headroom"
+	}
+	// Include any part of a warming lease not yet in the host sample,
+	// including grants made earlier in this admission pass.
+	for _, x := range c.warming() {
+		m.growth += max(0, c.memClaim(x)-c.footprintOf(x.PID))
+	}
+	return m
 }
 
 // stuck says whether req has waited StuckAfter for memory that no lease's

@@ -134,8 +134,9 @@ func measure(sample float64) Sample {
 		time.Sleep(time.Duration(sample * float64(time.Second)))
 		after, _ = hostBusy()
 	}
+	available, commit := availableMemory()
 	return Sample{VMs: vms, Busy: round((after-before)/sample, 1),
-		Available: memAvailable(), CPUPSI: cpuPressure(), Pressure: readHostPressure(PressureDir)}
+		Available: available, CommitAvailable: commit, CPUPSI: cpuPressure(), Pressure: readHostPressure(PressureDir)}
 }
 
 // treeBytes is the space the files under path use (allocated blocks where

@@ -50,7 +50,7 @@ func checkArgv(a *Args) []string {
 	for _, f := range []struct {
 		on   bool
 		name string
-	}{{a.IO, "--io"}, {a.Exclusive, "--exclusive"}} {
+	}{{a.IO, "--io"}, {a.Exclusive, "--exclusive"}, {a.ExclusiveMemory, "--exclusive-memory"}} {
 		if f.on {
 			argv = append(argv, f.name)
 		}
@@ -108,7 +108,7 @@ func checkHost(a *Args, host string) *hostCheck {
 		err := autoSize(&sized)
 		var reply map[string]any
 		if err == nil {
-			reply, err = request(checkRequest(&sized))
+			reply, err = checkReply(&sized, checkRequest(&sized))
 		}
 		if err != nil {
 			h.Error = err.Error()
