@@ -234,33 +234,12 @@ func parseHostsTableSpecs(hostsTable map[string]any, rawText string) []FleetHost
 
 func mergeFleetHostSpecs(baseTargets []string, metaSpecs []FleetHostSpec, ensureLocal bool) []FleetHostSpec {
 	var out []FleetHostSpec
-	findIdx := func(spec FleetHostSpec) int {
-		for i, cur := range out {
-			if spec.Local && cur.Local {
-				return i
-			}
-			if !spec.Local && !cur.Local {
-				if strings.EqualFold(cur.Target, spec.Target) {
-					return i
-				}
-				if spec.Name != "" && cur.Name != "" && strings.EqualFold(cur.Name, spec.Name) {
-					return i
-				}
-				if cur.Target != "" && spec.Target != "" && fleetHostsMatch(cur.Target, spec.Target) {
-					return i
-				}
-				if spec.Name != "" && cur.Target != "" && fleetHostsMatch(spec.Name, cur.Target) {
-					return i
-				}
-				if cur.Name != "" && spec.Target != "" && fleetHostsMatch(cur.Name, spec.Target) {
-					return i
-				}
-			}
-		}
-		return -1
-	}
 
+	// Phase 1: collect base targets, deduplicating ONLY exact normalized targets
+	// (so distinct FQDNs sharing a short name, e.g. user@node.prod.example and
+	// user@node.dev.example, are both preserved).
 	hasLocal := false
+	seenBase := map[string]bool{}
 	for _, raw := range baseTargets {
 		h := strings.TrimSpace(raw)
 		if h == "" {
@@ -273,19 +252,91 @@ func mergeFleetHostSpecs(baseTargets []string, metaSpecs []FleetHostSpec, ensure
 			}
 			continue
 		}
-		spec := FleetHostSpec{Name: shortFleetHost(h), Target: h}
-		if findIdx(spec) < 0 {
-			out = append(out, spec)
+		key := strings.ToLower(h)
+		if seenBase[key] {
+			continue
+		}
+		seenBase[key] = true
+		out = append(out, FleetHostSpec{Name: shortFleetHost(h), Target: h})
+	}
+
+	// Disambiguate display names when multiple base targets share a short name.
+	shortCounts := map[string]int{}
+	for _, s := range out {
+		if !s.Local {
+			shortCounts[strings.ToLower(s.Name)]++
+		}
+	}
+	for i := range out {
+		if !out[i].Local && shortCounts[strings.ToLower(out[i].Name)] > 1 {
+			out[i].Name = out[i].Target
 		}
 	}
 
+	// Phase 2: merge [hosts] metadata entries onto matching specs.
+	// Prefer exact target match; only fall back to short-name/profile matching
+	// when the alias is unambiguous and does not conflict with a different
+	// explicit connection target.
+	findMetaIdx := func(meta FleetHostSpec) int {
+		if meta.Local {
+			for i, cur := range out {
+				if cur.Local {
+					return i
+				}
+			}
+			return -1
+		}
+		// 1. Exact target match.
+		for i, cur := range out {
+			if !cur.Local && strings.EqualFold(cur.Target, meta.Target) {
+				return i
+			}
+		}
+		// 2. Unambiguous alias match when meta has no distinct explicit ssh target
+		// (e.g. [hosts.foo] disconnected = true) or targets a bare short name
+		// matching exactly one base FQDN.
+		metaHasExplicitFullTarget := meta.Target != "" && meta.Target != meta.Name &&
+			(strings.ContainsAny(meta.Target, "@.") || isIPAddress(meta.Target))
+		if !metaHasExplicitFullTarget {
+			matched := -1
+			for i, cur := range out {
+				if cur.Local {
+					continue
+				}
+				if (meta.Name != "" && strings.EqualFold(cur.Name, meta.Name)) ||
+					(meta.Name != "" && fleetHostsMatch(meta.Name, cur.Target)) ||
+					(meta.Target != "" && fleetHostsMatch(meta.Target, cur.Target)) {
+					if matched >= 0 {
+						return -1 // ambiguous alias across multiple hosts
+					}
+					matched = i
+				}
+			}
+			return matched
+		}
+		// 3. Explicit [hosts] entry with full ssh target matching a bare short-name
+		// entry in baseTargets (e.g. [fleet] hosts = ["minipc"] + [hosts] minipc = { ssh = "mac@minipc.ts.net" }).
+		matched := -1
+		for i, cur := range out {
+			if cur.Local {
+				continue
+			}
+			curIsBare := !strings.ContainsAny(cur.Target, "@.") && !isIPAddress(cur.Target)
+			if curIsBare && (strings.EqualFold(cur.Target, meta.Name) || fleetHostsMatch(cur.Target, meta.Target)) {
+				if matched >= 0 {
+					return -1
+				}
+				matched = i
+			}
+		}
+		return matched
+	}
+
 	for _, meta := range metaSpecs {
-		if idx := findIdx(meta); idx >= 0 {
+		if idx := findMetaIdx(meta); idx >= 0 {
 			if meta.Name != "" {
 				out[idx].Name = meta.Name
 			}
-			// Preserve explicit SSH target from [hosts] when it carries more detail
-			// (e.g. user@host), otherwise keep the base target.
 			if !meta.Local && meta.Target != "" && meta.Target != meta.Name {
 				out[idx].Target = meta.Target
 			}
@@ -520,13 +571,14 @@ func SaveFleetHostDisconnected(path string, spec FleetHostSpec, disconnected boo
 	}
 
 	// Track sections to find an existing [hosts] inline entry, [hosts.<name>]
-	// subtable, or insertion point inside [hosts].
+	// subtable, legacy top-level `hosts = [...]` array, or insertion point inside [hosts].
 	section := ""
 	hostsSectionStart := -1
 	hostsSectionEnd := -1
 	subtableStart := -1
 	subtableEnd := -1
 	matchedInlineIdx := -1
+	topLevelHostsArrayIdx := -1
 
 	entryMatches := func(keyName, valExpr string) bool {
 		if strings.EqualFold(keyName, profileKey) {
@@ -538,10 +590,10 @@ func SaveFleetHostDisconnected(path string, spec FleetHostSpec, disconnected boo
 		}
 		switch x := v.(type) {
 		case string:
-			return fleetTargetMatchesSpec(x, spec)
+			return strings.EqualFold(strings.TrimSpace(x), strings.TrimSpace(spec.Target))
 		case map[string]any:
 			for _, tk := range []string{"ssh", "target", "host"} {
-				if s, ok := x[tk].(string); ok && fleetTargetMatchesSpec(s, spec) {
+				if s, ok := x[tk].(string); ok && strings.EqualFold(strings.TrimSpace(s), strings.TrimSpace(spec.Target)) {
 					return true
 				}
 			}
@@ -572,11 +624,20 @@ func SaveFleetHostDisconnected(path string, spec FleetHostSpec, disconnected boo
 				hostsSectionStart = i
 			}
 			if len(keys) == 2 && keys[0] == "hosts" && subtableStart < 0 {
-				if strings.EqualFold(keys[1], profileKey) || fleetTargetMatchesSpec(keys[1], spec) {
+				if strings.EqualFold(keys[1], profileKey) || strings.EqualFold(keys[1], spec.Target) {
 					subtableStart = i
 				}
 			}
 			continue
+		}
+		if section == "" && topLevelHostsArrayIdx < 0 {
+			if kText, vText, ok := strings.Cut(trimmed, "="); ok {
+				if keys, err := tomlKeys(kText); err == nil && len(keys) == 1 && keys[0] == "hosts" {
+					if strings.HasPrefix(strings.TrimSpace(vText), "[") {
+						topLevelHostsArrayIdx = i
+					}
+				}
+			}
 		}
 		if section == "hosts" && matchedInlineIdx < 0 {
 			kText, vText, ok := strings.Cut(trimmed, "=")
@@ -680,6 +741,46 @@ func SaveFleetHostDisconnected(path string, spec FleetHostSpec, disconnected boo
 					insertAt--
 				}
 				lines = append(lines[:insertAt], append([]string{newLine}, lines[insertAt:]...)...)
+			} else if topLevelHostsArrayIdx >= 0 {
+				// Legacy top-level `hosts = [...]` conflicts with a `[hosts]` table
+				// header (`hosts is not a table`). Convert `hosts = [...]` cleanly into
+				// `[hosts]` + `hosts = [...]` + the new inline entry (preserving all
+				// existing array lines and any other top-level keys above it).
+				arrEnd := topLevelHostsArrayIdx
+				if _, vText, ok := strings.Cut(stripTOMLComment(lines[topLevelHostsArrayIdx]), "="); ok {
+					var buf strings.Builder
+					buf.WriteString(strings.TrimSpace(vText))
+					for !tomlArrayClosed(buf.String()) && arrEnd+1 < len(lines) {
+						arrEnd++
+						buf.WriteByte(' ')
+						buf.WriteString(strings.TrimSpace(stripTOMLComment(lines[arrEnd])))
+					}
+				}
+				// Find where the top-level preamble ends (first [section] header).
+				firstSection := len(lines)
+				for i := arrEnd + 1; i < len(lines); i++ {
+					t := strings.TrimSpace(stripTOMLComment(lines[i]))
+					if strings.HasPrefix(t, "[") && !strings.HasPrefix(t, "[[") && strings.HasSuffix(t, "]") {
+						firstSection = i
+						break
+					}
+				}
+				arrLines := append([]string(nil), lines[topLevelHostsArrayIdx:arrEnd+1]...)
+				// Remove the top-level hosts = [...] lines from the preamble so other
+				// top-level keys below it remain top-level, and append `[hosts]` at EOF.
+				remaining := append([]string(nil), lines[:topLevelHostsArrayIdx]...)
+				remaining = append(remaining, lines[arrEnd+1:firstSection]...)
+				remaining = append(remaining, lines[firstSection:]...)
+				for len(remaining) > 0 && strings.TrimSpace(remaining[len(remaining)-1]) == "" {
+					remaining = remaining[:len(remaining)-1]
+				}
+				if len(remaining) > 0 {
+					remaining = append(remaining, "")
+				}
+				remaining = append(remaining, "[hosts]")
+				remaining = append(remaining, arrLines...)
+				remaining = append(remaining, newLine, "")
+				lines = remaining
 			} else {
 				// Trim trailing empty lines before appending [hosts].
 				for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
@@ -701,6 +802,10 @@ func SaveFleetHostDisconnected(path string, spec FleetHostSpec, disconnected boo
 	out := strings.Join(lines, "\n")
 	if !strings.HasSuffix(out, "\n") {
 		out += "\n"
+	}
+	// Validate the generated TOML before touching the user's config file.
+	if _, err := parseTOML(out); err != nil {
+		return fmt.Errorf("generated config failed TOML validation: %w", err)
 	}
 	if crlf {
 		out = strings.ReplaceAll(out, "\n", "\r\n")

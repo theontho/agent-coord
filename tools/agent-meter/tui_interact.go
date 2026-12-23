@@ -975,6 +975,24 @@ func tuiRedactSnapshotWithPeers(snap tuiSnapshot, level int, usageBy string, ext
 			if strings.TrimSpace(h.Host) != "" {
 				r.host(h.Host)
 			}
+			if strings.TrimSpace(h.Profile) != "" {
+				r.host(h.Profile)
+			}
+			if strings.TrimSpace(h.Target) != "" && !h.Local {
+				r.host(h.Target)
+			}
+			if strings.TrimSpace(h.StandbyFor) != "" {
+				r.host(h.StandbyFor)
+			}
+			if mk := strings.TrimSpace(h.Machine); mk != "" {
+				// Register both original-case and lowercased machine group IDs
+				// so scrubText masks preformatted grouped fleet errors (e.g.
+				// "minipc (lin-minipc, win-minipc): offline") at privacy >= 1.
+				alias := r.alias("machine", strings.ToLower(mk))
+				r.hostAliases[mk] = alias
+				r.hostAliases[strings.ToLower(mk)] = alias
+				r.hostDirty = true
+			}
 		}
 	}
 	out.statusErr = r.scrubText(snap.statusErr)

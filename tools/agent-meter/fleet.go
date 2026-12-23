@@ -29,9 +29,9 @@ import (
 const (
 	// DefaultFleetTimeout bounds each remote host's batched SSH probe.
 	DefaultFleetTimeout = 6 * time.Second
-	// fleetWaitTimeout is how long to wait for a whole snapshot, which takes up
-	// to DefaultFleetTimeout plus the two seconds a FleetCache flight adds.
-	fleetWaitTimeout = DefaultFleetTimeout + 4*time.Second
+	// fleetWaitTimeout is how long to wait for a whole snapshot, covering both
+	// a remembered multi-boot sibling check and instant failover to its sibling.
+	fleetWaitTimeout = DefaultFleetTimeout*2 + 4*time.Second
 	// DefaultFleetCacheTTL is the default in-memory TTL for FleetCache.
 	DefaultFleetCacheTTL = 30 * time.Second
 	// DefaultFleetRollupTTL is the in-memory TTL for per-host UsageRollups
@@ -2802,19 +2802,41 @@ func collectFleetPeerQuotas(cfg *ElasticConfig) []fleetHostQuotas {
 		remotePeers = append(remotePeers, h)
 	}
 	if quotaHost != "" && !isLocalFleetTarget(quotaHost) {
-		matchedIdx := -1
-		for i, h := range remotePeers {
-			if fleetHostsMatch(h, quotaHost) {
-				matchedIdx = i
+		ineligible := false
+		for _, s := range specs {
+			if !fleetTargetMatchesSpec(quotaHost, s) {
+				continue
+			}
+			if s.Disconnected || s.Local {
+				ineligible = true
 				break
 			}
+			if mk := fleetHostGroupKey(s.Machine); mk != "" {
+				if localMachines[mk] {
+					ineligible = true
+					break
+				}
+				if activeTarget, ok := machineHasActive[mk]; ok && !strings.EqualFold(activeTarget, s.Target) {
+					ineligible = true
+					break
+				}
+			}
 		}
-		if matchedIdx > 0 {
-			matched := remotePeers[matchedIdx]
-			copy(remotePeers[1:matchedIdx+1], remotePeers[0:matchedIdx])
-			remotePeers[0] = matched
-		} else if matchedIdx < 0 {
-			remotePeers = append([]string{quotaHost}, remotePeers...)
+		if !ineligible {
+			matchedIdx := -1
+			for i, h := range remotePeers {
+				if fleetHostsMatch(h, quotaHost) {
+					matchedIdx = i
+					break
+				}
+			}
+			if matchedIdx > 0 {
+				matched := remotePeers[matchedIdx]
+				copy(remotePeers[1:matchedIdx+1], remotePeers[0:matchedIdx])
+				remotePeers[0] = matched
+			} else if matchedIdx < 0 {
+				remotePeers = append([]string{quotaHost}, remotePeers...)
+			}
 		}
 	}
 	if len(remotePeers) == 0 {
@@ -2974,7 +2996,16 @@ func collectMultiBootMachineGroup(
 	}
 	var toProbe []int
 	if rememberedIdx >= 0 {
-		res := annotateFleetResultSpec(collectRemoteFleetHost(ctx, specs[rememberedIdx].Target, opts, now), specs[rememberedIdx])
+		phase1Timeout := opts.Timeout
+		if phase1Timeout <= 0 {
+			phase1Timeout = DefaultFleetTimeout
+		}
+		if phase1Timeout > 4*time.Second {
+			phase1Timeout = 4 * time.Second
+		}
+		phase1Ctx, phase1Cancel := context.WithTimeout(ctx, phase1Timeout)
+		res := annotateFleetResultSpec(collectRemoteFleetHost(phase1Ctx, specs[rememberedIdx].Target, opts, now), specs[rememberedIdx])
+		phase1Cancel()
 		if res.summary.Online {
 			out[rememberedIdx] = res
 			activeLbl := fleetHostDisplayName(res.summary)
@@ -3489,7 +3520,8 @@ func (c *FleetCache) RollupsFresh(hosts []string, localScan bool) bool {
 		ttl = DefaultFleetRollupTTL
 	}
 	normHosts := normalizeFleetHostList(hosts, false)
-	hostsKey := fleetHostsBaseKey(normHosts, localScan)
+	specs := resolveFleetCollectSpecs(nil, FleetOptions{Hosts: normHosts})
+	hostsKey := fleetHostsBaseKey(fleetSpecsKeySignature(specs), localScan)
 	if base, ok := c.baseSnaps[hostsKey]; ok && now.Sub(base.fetchedAt) < ttl {
 		allOnlineHaveRollup := true
 		for _, h := range base.snap.Hosts {
@@ -3566,32 +3598,49 @@ func fleetSpecsKeySignature(specs []FleetHostSpec) string {
 	return strings.Join(parts, ",")
 }
 
-func fleetCacheKeyAndHosts(cfg *ElasticConfig, opts FleetOptions) (string, []string) {
+func fleetSpecsHasMultiBoot(specs []FleetHostSpec) bool {
+	counts := map[string]int{}
+	for _, s := range specs {
+		if s.Disconnected {
+			continue
+		}
+		if mk := fleetHostGroupKey(s.Machine); mk != "" {
+			counts[mk]++
+			if counts[mk] >= 2 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func fleetCacheKeyAndHosts(cfg *ElasticConfig, opts FleetOptions) (string, []string, string, bool) {
 	specs := resolveFleetCollectSpecs(cfg, opts)
 	hosts := make([]string, len(specs))
 	for i, s := range specs {
 		hosts[i] = s.Target
 	}
+	sig := fleetSpecsKeySignature(specs)
 	sinceSec := opts.SinceSec
 	if sinceSec <= 0 {
 		sinceSec = 7 * 86400
 	}
 	key := fmt.Sprintf("%s|%d|%s|%s|%v",
-		fleetSpecsKeySignature(specs),
+		sig,
 		int64(math.Round(sinceSec)),
 		normalizeFleetBy(opts.By),
 		strings.ToLower(strings.TrimSpace(opts.AgentFilter)),
 		opts.LocalScan,
 	)
-	return key, hosts
+	return key, hosts, sig, fleetSpecsHasMultiBoot(specs)
 }
 
-func fleetHostsBaseKey(hosts []string, localScan bool) string {
-	return fmt.Sprintf("%s|%v", strings.Join(hosts, ","), localScan)
+func fleetHostsBaseKey(sig string, localScan bool) string {
+	return fmt.Sprintf("%s|%v", sig, localScan)
 }
 
 func fleetCacheKey(cfg *ElasticConfig, opts FleetOptions) string {
-	key, _ := fleetCacheKeyAndHosts(cfg, opts)
+	key, _, _, _ := fleetCacheKeyAndHosts(cfg, opts)
 	return key
 }
 
@@ -3803,8 +3852,8 @@ func (c *FleetCache) Peek(cfg *ElasticConfig, opts FleetOptions) (FleetSnapshot,
 	if c == nil {
 		return FleetSnapshot{}, false
 	}
-	key, hosts := fleetCacheKeyAndHosts(cfg, opts)
-	hostsKey := fleetHostsBaseKey(hosts, opts.LocalScan)
+	key, _, sig, _ := fleetCacheKeyAndHosts(cfg, opts)
+	hostsKey := fleetHostsBaseKey(sig, opts.LocalScan)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := c.now()
@@ -3835,8 +3884,8 @@ func (c *FleetCache) Get(ctx context.Context, cfg *ElasticConfig, opts FleetOpti
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	key, hosts := fleetCacheKeyAndHosts(cfg, opts)
-	hostsKey := fleetHostsBaseKey(hosts, opts.LocalScan)
+	key, hosts, sig, hasMultiBoot := fleetCacheKeyAndHosts(cfg, opts)
+	hostsKey := fleetHostsBaseKey(sig, opts.LocalScan)
 	c.mu.Lock()
 	now := c.now()
 	if entry, ok := c.entries[key]; ok {
@@ -3874,7 +3923,11 @@ func (c *FleetCache) Get(ctx context.Context, cfg *ElasticConfig, opts FleetOpti
 	if timeout <= 0 {
 		timeout = DefaultFleetTimeout
 	}
-	flightCtx, flightCancel := context.WithTimeout(context.Background(), timeout+2*time.Second)
+	flightBudget := timeout + 2*time.Second
+	if hasMultiBoot {
+		flightBudget = timeout*2 + 2*time.Second
+	}
+	flightCtx, flightCancel := context.WithTimeout(context.Background(), flightBudget)
 	f := &fleetFlight{
 		done:    make(chan struct{}),
 		gen:     startGen,

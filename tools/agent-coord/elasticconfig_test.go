@@ -103,6 +103,7 @@ func TestParseTOMLInlineTables(t *testing.T) {
 lin-minipc = { ssh = "mac@lin-minipc.ts.net", machine = "minipc" }
 win-minipc = { ssh = "mac@win-minipc.ts.net", machine = "minipc" }
 rpi4-hermes = { ssh = "mac@rpi4-hermes.ts.net", disconnected = true }
+"192.0.2.10" = { ssh = "user@192.0.2.10", disconnected = true }
 `
 	data, err := parseTOML(text)
 	if err != nil {
@@ -114,6 +115,9 @@ rpi4-hermes = { ssh = "mac@rpi4-hermes.ts.net", disconnected = true }
 	assertEq(t, lin["machine"], "minipc")
 	rpi := hosts["rpi4-hermes"].(map[string]any)
 	assertEq(t, rpi["disconnected"], true)
+	ipEntry := hosts["192.0.2.10"].(map[string]any)
+	assertEq(t, ipEntry["ssh"], "user@192.0.2.10")
+	assertEq(t, ipEntry["disconnected"], true)
 
 	// loadConfig in agent-coord must accept [hosts] inline tables cleanly.
 	path := filepath.Join(t.TempDir(), "config.toml")

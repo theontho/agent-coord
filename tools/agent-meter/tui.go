@@ -3982,6 +3982,7 @@ func (m *tuiModel) renderFrameContent(width, height int, useColor bool) string {
 	origHost := m.snap.host
 	origLinkedSessions := m.snap.linked.Sessions
 	origQuotas := m.snap.quotas
+	origFleet := m.snap.fleet
 	if m.privacy > 0 {
 		origSnap := m.snap
 		key := m.redactCacheKey()
@@ -4130,7 +4131,7 @@ func (m *tuiModel) renderFrameContent(width, height int, useColor bool) string {
 	bodyStartRow := len(lines) + 1
 	var body []string
 	if m.showHosts {
-		blocks := m.renderHostsBlocks(width, bodyH, pal)
+		blocks := m.renderHostsBlocks(width, bodyH, pal, origFleet)
 		body = tuiRenderViewport(blocks, &m.hostsScroll, m.autoReveal, m.hostsCursor, bodyStartRow, bodyH, width, &m.layout)
 		m.autoReveal = false
 	} else if m.showHelp {

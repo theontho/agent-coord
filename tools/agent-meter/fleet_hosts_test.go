@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestHostsInlineTableParsingAndMerging(t *testing.T) {
@@ -497,5 +498,178 @@ rpi4-hermes = { ssh = "mac@rpi4-hermes.ts.net", disconnected = true }
 	}
 	if !strings.Contains(buf.String(), "┌ lin-minipc") || !strings.Contains(buf.String(), "disconnected") {
 		t.Fatalf("unexpected cmdHosts list output:\n%s", buf.String())
+	}
+}
+
+func TestFleetHostsReviewRegressions(t *testing.T) {
+	resetFleetConfigHostsCache()
+	resetFleetMachineState()
+	resetFleetHostnameCache()
+	resetFleetPeerQuotaMemCache()
+	defer resetFleetConfigHostsCache()
+	defer resetFleetMachineState()
+	defer resetFleetHostnameCache()
+	defer resetFleetPeerQuotaMemCache()
+	t.Setenv("AGENT_COORD_FLEET_HOSTS", "")
+	t.Setenv("AGENT_COORD_CONFIG", "")
+	t.Setenv("AGENT_METER_CONFIG", "")
+	t.Setenv("AGENT_QUOTA_CONFIG", "")
+	t.Setenv("AGENT_TOP_CONFIG", "")
+
+	origHostFn := fleetHostnameFn
+	origPeerQuotasFn := fleetPeerQuotasFn
+	defer func() {
+		fleetHostnameFn = origHostFn
+		fleetPeerQuotasFn = origPeerQuotasFn
+	}()
+	fleetHostnameFn = func() (string, error) { return "mac-mini-m6", nil }
+
+	// 1. Distinct FQDNs sharing a short name are both preserved (no silent drop).
+	fqdnCfg := filepath.Join(t.TempDir(), "fqdn.toml")
+	if err := os.WriteFile(fqdnCfg, []byte("[fleet]\nhosts = [\"user@node.prod.example\", \"user@node.dev.example\"]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	setConst(t, &ConfigFile, fqdnCfg)
+	fqdnSpecs := DiscoverFleetHostSpecs(nil, "")
+	assertEq(t, len(fqdnSpecs), 3) // local + both distinct FQDNs
+	assertEq(t, fqdnSpecs[1].Target, "user@node.prod.example")
+	assertEq(t, fqdnSpecs[2].Target, "user@node.dev.example")
+
+	// 2. Disconnecting a fleet-only IPv4 target writes a valid quoted dotted key.
+	ipCfg := filepath.Join(t.TempDir(), "ip.toml")
+	if err := os.WriteFile(ipCfg, []byte("[fleet]\nhosts = [\"user@192.0.2.10\"]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	setConst(t, &ConfigFile, ipCfg)
+	if err := SaveFleetHostDisconnected(ipCfg, FleetHostSpec{Name: "192.0.2.10", Target: "user@192.0.2.10"}, true); err != nil {
+		t.Fatalf("SaveFleetHostDisconnected IPv4 failed: %v", err)
+	}
+	ipSpecs := DiscoverFleetHostSpecs(nil, "")
+	assertEq(t, len(ipSpecs), 2)
+	assertEq(t, ipSpecs[1].Target, "user@192.0.2.10")
+	assertEq(t, ipSpecs[1].Disconnected, true)
+
+	// 3. Legacy top-level `hosts = [...]` migrates cleanly without corrupting TOML.
+	legacyCfg := filepath.Join(t.TempDir(), "legacy.toml")
+	if err := os.WriteFile(legacyCfg, []byte("hosts = [\"peer-a\", \"peer-b\"]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	setConst(t, &ConfigFile, legacyCfg)
+	if err := SaveFleetHostDisconnected(legacyCfg, FleetHostSpec{Name: "peer-a", Target: "peer-a"}, true); err != nil {
+		t.Fatalf("SaveFleetHostDisconnected legacy array failed: %v", err)
+	}
+	legacySpecs := DiscoverFleetHostSpecs(nil, "")
+	assertEq(t, len(legacySpecs), 3) // local, peer-a (disc), peer-b
+	foundA, foundB := false, false
+	for _, s := range legacySpecs {
+		if s.Target == "peer-a" {
+			foundA = true
+			assertEq(t, s.Disconnected, true)
+		}
+		if s.Target == "peer-b" {
+			foundB = true
+			assertEq(t, s.Disconnected, false)
+		}
+	}
+	assertEq(t, foundA, true)
+	assertEq(t, foundB, true)
+
+	// 4. quota_host pointing at a disconnected host or standby sibling is NOT dialed.
+	qCfg := filepath.Join(t.TempDir(), "quota.toml")
+	qText := `[fleet]
+quota_host = "rpi4-hermes"
+
+[hosts]
+lin-minipc = { ssh = "mac@lin-minipc.ts.net", machine = "minipc" }
+win-minipc = { ssh = "mac@win-minipc.ts.net", machine = "minipc" }
+rpi4-hermes = { ssh = "mac@rpi4-hermes.ts.net", disconnected = true }
+`
+	if err := os.WriteFile(qCfg, []byte(qText), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	setConst(t, &ConfigFile, qCfg)
+	rememberActiveMachineSibling("minipc", "mac@win-minipc.ts.net")
+	var quotaDialed []string
+	fleetPeerQuotasFn = func(ctx context.Context, peers []string, timeout time.Duration) []fleetHostQuotas {
+		quotaDialed = append([]string(nil), peers...)
+		return nil
+	}
+	_ = collectFleetPeerQuotas(nil)
+	assertEq(t, len(quotaDialed), 1)
+	assertEq(t, quotaDialed[0], "mac@win-minipc.ts.net")
+
+	// 5. FleetCache.Peek does not reuse stale online baseSnap after host disconnect.
+	fc := NewFleetCache(DefaultFleetCacheTTL)
+	nowSec := int64(1700000000)
+	fc.now = func() time.Time { return time.Unix(nowSec, 0) }
+	key1, _, sig1, _ := fleetCacheKeyAndHosts(nil, FleetOptions{SinceSec: 7 * 86400, By: "agent"})
+	hostsKey1 := fleetHostsBaseKey(sig1, false)
+	fc.entries[key1] = fleetCacheEntry{
+		snap:      FleetSnapshot{FetchedAt: nowSec, SinceSec: 7 * 86400, By: "agent"},
+		fetchedAt: time.Unix(nowSec, 0),
+	}
+	fc.baseSnaps[hostsKey1] = fleetCacheEntry{
+		snap:      FleetSnapshot{FetchedAt: nowSec, SinceSec: 7 * 86400, By: "agent"},
+		fetchedAt: time.Unix(nowSec, 0),
+	}
+	// Disconnect win-minipc externally (like CLI while TUI has fresh rollups).
+	if err := SaveFleetHostDisconnected(qCfg, FleetHostSpec{Name: "win-minipc", Target: "mac@win-minipc.ts.net", Machine: "minipc"}, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := fc.Peek(nil, FleetOptions{SinceSec: 7 * 86400, By: "agent"}); ok {
+		t.Fatal("expected FleetCache.Peek miss after host disconnected externally")
+	}
+
+	// 6. Privacy >= 1 scrubs raw machine name in grouped offline fleetErr AND keeps
+	// Hosts overlay statuses/order aligned with handleHostsKey (no `loading…` drift).
+	if err := SaveFleetHostDisconnected(qCfg, FleetHostSpec{Name: "win-minipc", Target: "mac@win-minipc.ts.net", Machine: "minipc"}, false); err != nil {
+		t.Fatal(err)
+	}
+	m := newTuiModel(&Args{Privacy: 1}, loadConfig(qCfg))
+	m.snap.loadedFleet = true
+	m.snap.fleet = &FleetSnapshot{
+		Hosts: []FleetHostSummary{
+			{Host: "mac-mini-m6", Profile: "mac-mini-m6", Target: "local", Local: true, Online: true},
+			{Host: "mac@lin-minipc.ts.net", Profile: "lin-minipc", Target: "mac@lin-minipc.ts.net", Machine: "minipc", Online: false, Error: "timed out"},
+			{Host: "mac@win-minipc.ts.net", Profile: "win-minipc", Target: "mac@win-minipc.ts.net", Machine: "minipc", Online: false, Error: "timed out"},
+			{Host: "mac@rpi4-hermes.ts.net", Profile: "rpi4-hermes", Target: "mac@rpi4-hermes.ts.net", Disconnected: true},
+		},
+	}
+	m.projectErrors()
+	redSnap, _ := tuiRedactSnapshotWithPeers(m.snap, 1, "agent", m.fleetPeers)
+	for _, leak := range []string{"minipc", "lin-minipc", "win-minipc"} {
+		if strings.Contains(redSnap.fleetErr, leak) {
+			t.Fatalf("privacy leak %q in fleetErr: %q", leak, redSnap.fleetErr)
+		}
+	}
+
+	// Switch win-minipc online and verify Hosts modal under privacy=1 renders
+	// `online` and `standby (...)` (not `loading…`) matching unredacted row order.
+	m.snap.fleet.Hosts[2].Online = true
+	m.snap.fleet.Hosts[2].Error = ""
+	m.snap.fleet.Hosts[1].Standby = true
+	m.snap.fleet.Hosts[1].StandbyFor = "win-minipc"
+	m.snap.fleet.Hosts[1].Error = ""
+	m.openHostsOverlay()
+	privFrame := stripANSI(m.renderFrame(110, 24, false))
+	if strings.Contains(privFrame, "loading…") {
+		t.Fatalf("Hosts overlay showed loading… under privacy=1:\n%s", privFrame)
+	}
+	if !strings.Contains(privFrame, "standby (") {
+		t.Fatalf("Hosts overlay lost standby status under privacy=1:\n%s", privFrame)
+	}
+
+	// 7. Explicit --hosts mode disables disconnect toggle with clear notice.
+	mExp := newTuiModel(&Args{Hosts: "mac@win-minipc.ts.net"}, loadConfig(qCfg))
+	mExp.openHostsOverlay()
+	mExp.hostsCursor = 0
+	_, refExp, _ := mExp.handleKey(tuiKeyEvent{kind: keyEnter})
+	assertEq(t, refExp, false)
+	if !strings.Contains(mExp.notice, "--hosts override active") {
+		t.Fatalf("expected --hosts override notice, got %q", mExp.notice)
+	}
+	expFrame := stripANSI(mExp.renderFrame(110, 24, false))
+	if !strings.Contains(expFrame, "(--hosts)") {
+		t.Fatalf("expected (--hosts) action in overlay:\n%s", expFrame)
 	}
 }

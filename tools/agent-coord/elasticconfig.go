@@ -509,12 +509,43 @@ func hasUnterminatedTOMLString(line string) bool {
 var bareKey = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 
 func tomlKeys(text string) ([]string, error) {
+	var rawParts []string
+	var quote rune
+	escaped := false
+	start := 0
+	for i, r := range text {
+		switch {
+		case escaped:
+			escaped = false
+		case quote == '"' && r == '\\':
+			escaped = true
+		case quote != 0 && r == quote:
+			quote = 0
+		case quote == 0 && (r == '"' || r == '\''):
+			quote = r
+		case quote == 0 && r == '.':
+			rawParts = append(rawParts, text[start:i])
+			start = i + 1
+		}
+	}
+	if quote != 0 {
+		return nil, fmt.Errorf("unterminated quoted key %q", text)
+	}
+	rawParts = append(rawParts, text[start:])
+
 	var keys []string
-	for _, part := range strings.Split(text, ".") {
+	for _, part := range rawParts {
 		part = strings.TrimSpace(part)
-		if len(part) >= 2 && (part[0] == '"' && part[len(part)-1] == '"' || part[0] == '\'' && part[len(part)-1] == '\'') {
+		switch {
+		case len(part) >= 2 && part[0] == '"' && part[len(part)-1] == '"':
+			s, err := strconv.Unquote(part)
+			if err != nil {
+				return nil, fmt.Errorf("invalid key %q", part)
+			}
+			part = s
+		case len(part) >= 2 && part[0] == '\'' && part[len(part)-1] == '\'':
 			part = part[1 : len(part)-1]
-		} else if !bareKey.MatchString(part) {
+		case !bareKey.MatchString(part):
 			return nil, fmt.Errorf("invalid key %q", part)
 		}
 		keys = append(keys, part)

@@ -25,14 +25,18 @@ func (m *tuiModel) currentFleetHostSpecs() []FleetHostSpec {
 }
 
 func (m *tuiModel) buildHostOverlayRows() []tuiHostRow {
+	return m.buildHostOverlayRowsWith(m.snap.fleet)
+}
+
+func (m *tuiModel) buildHostOverlayRowsWith(fleetSnap *FleetSnapshot) []tuiHostRow {
 	specs := m.currentFleetHostSpecs()
 	if len(specs) == 0 {
 		return nil
 	}
 
 	var fleetHosts []FleetHostSummary
-	if m.snap.fleet != nil {
-		fleetHosts = m.snap.fleet.Hosts
+	if fleetSnap != nil {
+		fleetHosts = fleetSnap.Hosts
 	}
 
 	// Pair each spec with its latest FleetHostSummary (if loaded).
@@ -135,6 +139,10 @@ func (m *tuiModel) toggleSelectedHostDisconnected(mode string) (refresh bool) {
 	row := rows[m.hostsCursor]
 	if row.Spec.Local {
 		m.notice = "cannot disconnect local host"
+		return false
+	}
+	if strings.TrimSpace(m.hostsSpec) != "" {
+		m.notice = "--hosts override active; run without --hosts to change saved disconnect state"
 		return false
 	}
 
@@ -322,15 +330,18 @@ func (m *tuiModel) handleHostsKey(ev tuiKeyEvent) (requery bool, refresh bool, f
 	return false, false, false
 }
 
-func (m *tuiModel) renderHostsBlocks(width, height int, pal tuiPalette) []tuiVBlock {
+func (m *tuiModel) renderHostsBlocks(width, height int, pal tuiPalette, origFleet *FleetSnapshot) []tuiVBlock {
 	innerW := width - 2
-	rows := m.buildHostOverlayRows()
+	// Always build & cluster rows from the unredacted live snapshot so row
+	// ordering and status match handleHostsKey 1:1 even when privacy >= 1.
+	rows := m.buildHostOverlayRowsWith(origFleet)
 	if len(rows) == 0 {
 		box := tuiBox("Fleet Hosts Settings", "Esc close", []string{
 			" " + pal.dim + "No fleet hosts configured. Add [hosts] entries in config.toml." + pal.reset,
 		}, width, pal)
 		return []tuiVBlock{{kind: "hosts", title: "Fleet Hosts Settings", lines: box}}
 	}
+	explicitOverride := strings.TrimSpace(m.hostsSpec) != ""
 
 	var redactor *tuiPrivacyRedactor
 	if m.privacy > 0 {
@@ -435,6 +446,10 @@ func (m *tuiModel) renderHostsBlocks(width, height int, pal tuiPalette) []tuiVBl
 			statusTxt = "offline"
 			statusClr = pal.red
 		}
+		if explicitOverride && !r.Spec.Local {
+			actionTxt = "(--hosts)"
+			actionClr = pal.dim
+		}
 
 		prefix := "  "
 		if i == selIdx {
@@ -462,7 +477,9 @@ func (m *tuiModel) renderHostsBlocks(width, height int, pal tuiPalette) []tuiVBl
 		bodyLines = append(bodyLines, line)
 	}
 
-	if m.privacy == 0 {
+	if explicitOverride {
+		bodyLines = append(bodyLines, " "+pal.yellow+"Note: --hosts override active; remove --hosts to edit saved disconnect state."+pal.reset)
+	} else if m.privacy == 0 {
 		cfgHint := " " + pal.dim + "Config: " + truncateRunes(fleetConfigPath(), max(12, innerW-10)) + pal.reset
 		bodyLines = append(bodyLines, cfgHint)
 	}
