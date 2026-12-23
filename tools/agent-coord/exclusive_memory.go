@@ -75,14 +75,44 @@ func (c *Coordinator) recordMemory(s Sample, at float64) {
 // Use the same gates as admission, including a request that cannot fit
 // beside even light outside CPU use. A holder or a lock is not a host wait.
 func (c *Coordinator) measurementBlock(req *Lease) string {
+	const conditions = "waiting for host conditions to improve; checked each tick"
+	const memory = "waiting for available memory; checked each tick"
 	if len(c.State.Leases) != 0 {
+		// Only an already yielding measurement may keep yielding during
+		// backfill. Never start its two-minute timer behind a holder.
+		if req.measurementBlockedSince == nil || c.now()-*req.measurementBlockedSince < StuckAfter {
+			return ""
+		}
+		if kind, _ := c.measurementHold(); kind != "" || len(c.vmsUnleased()) != 0 {
+			return conditions
+		}
+		// Would ending the passing jobs clear the block? Credit only
+		// sampled use, not their caps. This never grants the measurement:
+		// why still requires every holder to finish first.
+		busy, latest := c.busy, c.memorySample.busy
+		nested := c.nesting()
+		var freed int64
+		for _, x := range c.State.Leases {
+			freed += min(c.memUse[x.ID], c.memClaim(x))
+			if _, inner := nested[x.ID]; !inner {
+				busy -= c.ownCores[x.ID]
+				latest -= c.rawCores[x.ID]
+			}
+		}
+		if math.Max(busy, latest) > measurementIdleCores || busy+req.Cores+req.Headroom > c.capacityCores() {
+			return conditions
+		}
+		live := c.hostMemory(req)
+		if live.available+freed < req.Mem+live.reserve {
+			return memory
+		}
 		return ""
 	}
 	switch kind, _ := c.why(req); kind {
 	case "exclusive", "cores", "headroom", "mem-pressure", "io-pressure":
-		return "waiting for host conditions to improve; checked each tick"
+		return conditions
 	case "available":
-		return "waiting for available memory; checked each tick"
+		return memory
 	}
 	return ""
 }
@@ -121,12 +151,14 @@ func (c *Coordinator) trackMeasurementWaits(cache *admitCache) bool {
 	return changed
 }
 
+const measurementIdleCores = 2
+
 func (c *Coordinator) measurementBusy() string {
 	if len(c.vms) != 0 {
 		return "--exclusive-memory needs an idle host; wait for the VM workload to end"
 	}
-	if busy := math.Max(c.memorySample.busy, c.busy); busy > 2 {
-		return fmt.Sprintf("--exclusive-memory needs an idle host (%.1f cores busy; wait for at most 2)", busy)
+	if busy := math.Max(c.memorySample.busy, c.busy); busy > measurementIdleCores {
+		return fmt.Sprintf("--exclusive-memory needs an idle host (%.1f cores busy; wait for at most %d)", busy, measurementIdleCores)
 	}
 	return ""
 }

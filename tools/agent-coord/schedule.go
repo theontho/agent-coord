@@ -1011,7 +1011,7 @@ func (c *Coordinator) backfillCached(head *Lease, cache *admitCache) bool {
 // mayPass says whether req (which fits now) may start ahead of the requests
 // before it in line (the whole line, for a check).
 //
-//   - Plain --exclusive requests never overtake.
+//   - Exclusive requests may only pass stuck requests.
 //   - An --exclusive request waits for every lease to end, so a small one
 //     only delays it by its own run time: small ones pass it until it has
 //     waited ExclusivePassWindow.
@@ -1052,8 +1052,8 @@ func (c *Coordinator) mayPassCached(req *Lease, cache *admitCache) bool {
 	}
 	if req.Exclusive {
 		for _, x := range ahead {
-			if !x.ExclusiveMemory || !cache.isStuck(c, x) {
-				return hold("exclusive requests never overtake")
+			if !cache.isStuck(c, x) {
+				return hold("exclusive requests may only pass stuck requests")
 			}
 		}
 		return true

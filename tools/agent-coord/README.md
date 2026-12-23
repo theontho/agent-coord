@@ -1137,7 +1137,7 @@ command and `--max-wait` so a busy host does not hold up the line indefinitely.
     waits for every lease to end anyway, so a small one only adds its own run
     time; after the window nothing new starts past it, so its wait is bounded
     by 30 minutes plus the longest lease already running. Nothing bigger passes
-    it, and exclusive requests never overtake anything.
+    it, and exclusive requests can pass only stuck requests.
 
   - **Past a stuck request**, any request that fits may start, in order. A
     request is stuck once it has waited 2 minutes short of actually available
@@ -1150,7 +1150,11 @@ command and `--max-wait` so a busy host does not hold up the line indefinitely.
     fraction of a core when it needs all cores), a VM, pressure, available RAM
     or commit still prevents it starting. This also applies after the
     30-minute exclusive pass window. Each follower must pass its own admission
-    checks. Time waiting for an existing holder does not count.
+    checks. Time waiting for an existing holder does not count. Once a
+    measurement yields, later arrivals can also pass while outside load
+    still blocks it. If ending the passing jobs would free enough measured
+    CPU and memory, the measurement takes its place again and waits for
+    those jobs to finish.
     Once a stuck request is skipped, the existing ordering rules
     behind it remain: only tiny jobs (at most 1 core/1 GB, no disk) may pass
     the next capacity-blocked request without a named lock.

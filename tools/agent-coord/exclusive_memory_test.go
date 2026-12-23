@@ -117,6 +117,71 @@ func TestAllCoreMeasurementYieldsOnLightlyBusyHost(t *testing.T) {
 	assertEq(t, f.poll(head), "granted")
 }
 
+func TestReadyExclusivePassesStuckOrdinaryRequest(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		request map[string]any
+	}{
+		{"measurement", measurementRequest()},
+		{"plain", m("mem", 4*GiB, "exclusive", true)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := Sample{Available: 11 * GiB, CommitAvailable: 12 * GiB}
+			f := memoryFixture(t, "windows", &s)
+			head := f.ask(3, m("mem", 9*GiB))
+			ready := f.ask(8, tt.request)
+			assertState(t, head, "waiting")
+			assertState(t, ready, "waiting")
+			f.clock.advance(StuckAfter)
+			f.c.Tick()
+			assertEq(t, f.poll(ready), "granted")
+			assertEq(t, f.poll(head), "waiting")
+			assertState(t, f.ask(3), "waiting")
+		})
+	}
+}
+
+func TestYieldingMeasurementLetsLaterArrivalsPassUntilHostRecovers(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		sample Sample
+	}{
+		{"RAM", Sample{Available: 9*GiB + GiB/2, CommitAvailable: 12 * GiB}},
+		{"commit", Sample{Available: 12 * GiB, CommitAvailable: 9*GiB + GiB/2}},
+		{"CPU", Sample{Available: 12 * GiB, CommitAvailable: 12 * GiB, Busy: 3}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := memoryFixture(t, "windows", &tt.sample)
+			f.c.footprint = func(int) int64 { return 128 * MiB }
+			head := f.ask(8, measurementRequest())
+			f.clock.advance(2 * ExclusivePassWindow)
+			first := f.ask(3)
+			assertState(t, first, "granted")
+			f.clock.advance(2)
+			f.clock.advanceMono(2)
+			f.c.Tick()
+			assertEq(t, f.check(m("cores", 3, "mem", GiB)), true)
+			later := f.ask(3)
+			assertState(t, later, "granted")
+			assertEq(t, f.poll(first), "granted")
+			assertEq(t, f.poll(head), "waiting")
+			assertEq(t, messagesTo(f, "a", "other jobs may now pass"), 1)
+			// Still short on RAM, but ending the passing jobs would now
+			// return enough measured memory. Stop letting new jobs through.
+			tt.sample = Sample{Available: 10*GiB + 448*MiB, CommitAvailable: 12 * GiB}
+			f.setBusy(0)
+			f.c.Tick()
+			assertState(t, f.ask(3), "waiting")
+			f.release(first)
+			assertEq(t, f.poll(head), "waiting")
+			tt.sample.Available = 12 * GiB
+			f.c.Tick()
+			f.release(later)
+			assertEq(t, f.poll(head), "granted")
+		})
+	}
+}
+
 func TestBlockedMeasurementDoesNotCountTimeBehindHolder(t *testing.T) {
 	s := Sample{Available: 9*GiB + GiB/2, CommitAvailable: 12 * GiB}
 	f := memoryFixture(t, "windows", &s)

@@ -120,7 +120,7 @@ type Lease struct {
 	FrozenHow  string         `json:"frozen_how,omitempty"`
 	FrozenPIDs map[int]string `json:"frozen_pids,omitempty"`
 
-	measurementBlockedSince *float64 // uninterrupted host wait anywhere in the queue, with no leases
+	measurementBlockedSince *float64 // host wait begun with no leases; may persist through backfill
 	atMin                   bool     // planning only: a backfilled request starts at its MIN
 }
 

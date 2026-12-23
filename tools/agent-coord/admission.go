@@ -778,11 +778,16 @@ func (m liveMemory) detail(need int64) string {
 	return text
 }
 
-func (c *Coordinator) liveMemory(req *Lease) liveMemory {
+func (c *Coordinator) hostMemory(req *Lease) liveMemory {
 	m := liveMemory{available: *c.available, reserve: c.liveReserve(req), resource: "available RAM"}
 	if req.ExclusiveMemory && goos == "windows" && c.memorySample.commit < m.available {
 		m.available, m.resource = c.memorySample.commit, "commit headroom"
 	}
+	return m
+}
+
+func (c *Coordinator) liveMemory(req *Lease) liveMemory {
+	m := c.hostMemory(req)
 	// Include any part of a warming lease not yet in the host sample,
 	// including grants made earlier in this admission pass.
 	for _, x := range c.warming() {
@@ -797,7 +802,7 @@ func (c *Coordinator) liveMemory(req *Lease) liveMemory {
 // and keep their own rules.
 func (c *Coordinator) stuck(req *Lease) bool {
 	if req.ExclusiveMemory {
-		return len(c.State.Leases) == 0 && req.measurementBlockedSince != nil &&
+		return req.measurementBlockedSince != nil &&
 			c.now()-*req.measurementBlockedSince >= StuckAfter && c.measurementBlock(req) != ""
 	}
 	if req.Exclusive || c.available == nil {
