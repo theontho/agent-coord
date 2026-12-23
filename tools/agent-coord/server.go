@@ -81,12 +81,19 @@ func serveContext(ctx context.Context, socketPath, stateFile string, opts Option
 		}
 		defer releaseInstance()
 	} else {
-		// Before touching the socket: a second service must not take it over.
+		// Before touching the socket: a second service must not take it over,
+		// even if started with a different state directory.
 		release, ok := claimState(stateFile, StateLockWait)
 		if !ok {
 			return fail("agent-coord: another service is using %s", filepath.Dir(stateFile))
 		}
 		defer release()
+		if probe, err := net.DialTimeout("unix", socketPath, 500*time.Millisecond); err == nil {
+			_ = probe.Close()
+			return fail("agent-coord: another service is already listening on %s", socketPath)
+		} else if !isStaleUnixSocketErr(err) {
+			return fail("agent-coord: cannot probe %s (%v); refusing to replace it", socketPath, err)
+		}
 		_ = os.Remove(socketPath)
 	}
 	shared := linux && socketPath == SocketPath && stateFile == StateFile &&
@@ -269,6 +276,13 @@ func serveContext(ctx context.Context, socketPath, stateFile string, opts Option
 		fmt.Fprintln(stdout, "agent-coord: stopped")
 	}
 	return nil
+}
+
+// isStaleUnixSocketErr reports whether a unix socket dial error proves no live
+// listener owns the path (missing path or refused connection). Transient errors
+// such as EAGAIN on a full accept queue or EACCES must not trigger os.Remove.
+func isStaleUnixSocketErr(err error) bool {
+	return os.IsNotExist(err) || errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ECONNREFUSED)
 }
 
 func handleConn(conn net.Conn, coordinator *Coordinator, token string, shutdown func()) {

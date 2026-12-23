@@ -341,7 +341,7 @@ func runLeased(a *Args, command []string, retry map[string]any, outcome *runOutc
 		high = *a.MaxCores
 		rangeText = fmt.Sprintf(" of %s:%s", g(low), g(high))
 	}
-	errln("agent-coord: %s started (%s cores%s, %s)", leaseID, g(cores), rangeText, human(float64(a.mem())))
+	errln("agent-coord: %s started (%s cores%s, %s)", leaseID, g(cores), rangeText, humanCap(float64(a.mem())))
 	if truthy(granted["mixed_core_classes"]) {
 		errln("agent-coord: %s: %s", leaseID, mixedCoreWarning)
 	} else if truthy(granted["slow_cores_only"]) {
@@ -510,18 +510,18 @@ func runLeased(a *Args, command []string, retry map[string]any, outcome *runOutc
 	why := ""
 	if caps != nil && caps.Why() != "" {
 		end["why"] = caps.Why()
-		why = fmt.Sprintf("stopped over --mem %s", human(float64(a.mem())))
+		why = fmt.Sprintf("stopped over --mem %s", humanCap(float64(a.mem())))
 		errln("agent-coord: %s was stopped for using more than --mem %s (peak %s); lease more",
-			leaseID, human(float64(a.mem())), human(float64(caps.Peak())))
+			leaseID, humanCap(float64(a.mem())), humanCap(float64(caps.Peak())))
 	} else if oomKills > 0 {
 		// memory.oom.group: the kernel killed the whole job at MemoryMax.
 		end["why"] = "oom"
-		why = fmt.Sprintf("killed at --mem %s (peak %s)", human(float64(a.mem())), human(float64(oomPeak)))
+		why = fmt.Sprintf("killed at --mem %s (peak %s)", humanCap(float64(a.mem())), humanCap(float64(oomPeak)))
 		errln("agent-coord: %s was killed at --mem %s (peak %s): out of memory, the whole job was stopped; lease more",
-			leaseID, human(float64(a.mem())), human(float64(oomPeak)))
+			leaseID, humanCap(float64(a.mem())), humanCap(float64(oomPeak)))
 	} else if code == -9 {
-		why = fmt.Sprintf("killed (memory over --mem %s?)", human(float64(a.mem())))
-		errln("agent-coord: %s was killed; if it used more than --mem %s, lease more", leaseID, human(float64(a.mem())))
+		why = fmt.Sprintf("killed (memory over --mem %s?)", humanCap(float64(a.mem())))
+		errln("agent-coord: %s was killed; if it used more than --mem %s, lease more", leaseID, humanCap(float64(a.mem())))
 	} else if code != 0 && diskSlotPath != "" && diskSlotQuotaHitFn(diskSlotPath, diskSlotSize) {
 		end["why"] = "disk-quota"
 		why = fmt.Sprintf("hit disk slot quota (%s, %s)", diskSlotName, human(float64(diskSlotSize)))

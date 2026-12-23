@@ -104,13 +104,13 @@ func (c *LeaseCaps) Step(t float64, sample map[any]ProcSample) []CapAction {
 		c.Warned = true
 		actions = append(actions, CapAction{"warn", fmt.Sprintf(
 			"uses %s, over its --mem %s; it is stopped at %s",
-			human(float64(mem)), human(float64(c.Mem)), human(float64(c.KillAt)))})
+			humanCap(float64(mem)), humanCap(float64(c.Mem)), humanCap(float64(c.KillAt)))})
 	}
 	if mem > c.KillAt {
 		c.Killing = ptr(t)
 		c.Duty, c.cpuDuty = 1.0, 1.0
 		return append(actions, CapAction{"term", fmt.Sprintf("used %s, over %s (--mem %s)",
-			human(float64(mem)), human(float64(c.KillAt)), human(float64(c.Mem)))})
+			humanCap(float64(mem)), humanCap(float64(c.KillAt)), humanCap(float64(c.Mem)))})
 	}
 	// Memory throttle-before-kill tiers below the kill threshold (#19):
 	// brief spikes over --mem accrue little badness; sustained excess enters
@@ -129,11 +129,11 @@ func (c *LeaseCaps) Step(t float64, sample map[any]ProcSample) []CapAction {
 			tr := tiers[tier-1]
 			actions = append(actions, CapAction{"penalty", fmt.Sprintf(
 				"P%d (level %d): memory %s over --mem %s; throttling to %.0f%% duty for %s",
-				tier, c.MemPenalty.Level, human(float64(mem)), human(float64(c.Mem)),
+				tier, c.MemPenalty.Level, humanCap(float64(mem)), humanCap(float64(c.Mem)),
 				100*tr.Fraction, durationText(tr.Duration))})
 		case "lifted":
 			actions = append(actions, CapAction{"penalty-lifted", fmt.Sprintf(
-				"level %d: memory %s; penalty lifted", c.MemPenalty.Level, human(float64(mem)))})
+				"level %d: memory %s; penalty lifted", c.MemPenalty.Level, humanCap(float64(mem)))})
 		case "decayed":
 			actions = append(actions, CapAction{"penalty-decayed", fmt.Sprintf(
 				"level %d: penalty history decayed", c.MemPenalty.Level)})

@@ -69,6 +69,9 @@ func runtimeDir() string {
 	if v := os.Getenv("AGENT_COORD_RUNTIME_DIR"); v != "" {
 		return v
 	}
+	if v := os.Getenv("AGENT_COORD_STATE_DIR"); v != "" {
+		return v
+	}
 	switch {
 	case windows:
 		return filepath.Join(stateHome(), "agent-coord")
@@ -130,13 +133,30 @@ func envOn(name string, def bool) bool {
 	return v == "1"
 }
 
+func envSize(name string, def int64) int64 {
+	v, ok := os.LookupEnv(name)
+	if !ok {
+		return def
+	}
+	s := strings.TrimSpace(v)
+	if s == "0" {
+		return 0
+	}
+	n, err := parseSize(s)
+	if err != nil || n < 0 {
+		return def
+	}
+	return n
+}
+
 func clamp(v, lo, hi float64) float64 { return math.Min(hi, math.Max(lo, v)) }
 
 var (
 	HistoryMaxBytes = int64(8 * MiB)
 	HistoryKeep     = 4 // rotated files kept: history.jsonl.1 .. .4
 	// Left for the desktop, the agents themselves and unleased short commands.
-	ReserveMem    = 4 * GiB
+	// Override with AGENT_COORD_RESERVE_MEM (e.g. "2G" on a 16 GB host).
+	ReserveMem    = envSize("AGENT_COORD_RESERVE_MEM", 4*GiB)
 	Tick          = 2.0
 	BusySmoothing = 0.2 // per tick, for host-wide and per-lease CPU use
 	Poll          = 3.0

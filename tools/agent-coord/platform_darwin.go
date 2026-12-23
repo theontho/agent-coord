@@ -262,17 +262,58 @@ func memTotal() int64 {
 	return int64(v)
 }
 
-// memAvailable is psutil's macOS figure: free plus inactive pages.
+// vmStatistics64 matches struct vm_statistics64 rev1 (mach/vm_statistics.h,
+// HOST_VM_INFO64_COUNT = 38 natural_t's = 152 bytes).
+type vmStatistics64 struct {
+	FreeCount               uint32 // includes speculative_count
+	ActiveCount             uint32
+	InactiveCount           uint32
+	WireCount               uint32
+	ZeroFillCount           uint64
+	Reactivations           uint64
+	Pageins                 uint64
+	Pageouts                uint64
+	Faults                  uint64
+	CowFaults               uint64
+	Lookups                 uint64
+	Hits                    uint64
+	Purges                  uint64
+	PurgeableCount          uint32
+	SpeculativeCount        uint32
+	Decompressions          uint64
+	Compressions            uint64
+	Swapins                 uint64
+	Swapouts                uint64
+	CompressorPageCount     uint32
+	ThrottledCount          uint32
+	ExternalPageCount       uint32 // file-backed (non-swap) pages
+	InternalPageCount       uint32 // anonymous pages
+	TotalUncompressedInComp uint64
+}
+
+// darwinMemAvailable estimates memory available on macOS: the larger of
+// psutil's (free + inactive) and (free + external file-backed + purgeable).
+// This avoids under-reporting when macOS holds large active file caches while
+// never regressing below free + inactive under heavy anonymous-page workloads.
+func darwinMemAvailable(s vmStatistics64, pageSize int64) int64 {
+	if pageSize <= 0 {
+		return 0
+	}
+	inactiveAvail := int64(s.FreeCount) + int64(s.InactiveCount)
+	reclaimAvail := int64(s.FreeCount) + int64(s.ExternalPageCount) + int64(s.PurgeableCount)
+	return max(inactiveAvail, reclaimAvail) * pageSize
+}
+
 func memAvailable() int64 {
 	if !loadLibSystem() {
 		return 0
 	}
-	var stats [38]uint32 // vm_statistics64, HOST_VM_INFO64_COUNT natural_t's
-	count := uint32(len(stats))
+	var stats vmStatistics64
+	count := uint32(unsafe.Sizeof(stats) / 4)
 	if hostStatistics64(hostPort, 4, unsafe.Pointer(&stats), unsafe.Pointer(&count)) != 0 {
 		return 0
 	}
-	return (int64(stats[0]) + int64(stats[2])) * int64(os.Getpagesize())
+	return darwinMemAvailable(stats, int64(os.Getpagesize()))
 }
 
 func loadAverage() []float64 {

@@ -346,7 +346,7 @@ func cmdReplay(a *Args) error {
 		}
 		recorded = append(recorded, map[string]any{"as": j.request["agent"], "w": j.waited, "r": j.run})
 		// Bands by the recorded run time, so both tables hold the same jobs.
-		replayed = append(replayed, map[string]any{"as": j.request["agent"], "w": j.wait + j.took - j.run, "r": j.run})
+		replayed = append(replayed, map[string]any{"as": j.request["agent"], "w": math.Max(j.wait+j.took-j.run, 0), "r": j.run})
 	}
 	before, _ := blockedTime(recorded)
 	after, _ := blockedTime(replayed)

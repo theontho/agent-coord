@@ -291,6 +291,15 @@ func lastN[T any](list []T, n int) []T {
 
 func human(size float64) string { return fmt.Sprintf("%.1fG", size/float64(GiB)) }
 
+// humanCap formats a memory size like human(), except positive sizes under
+// 100 MiB (which would otherwise round to "0.0G") use humanBytesShort (e.g. "45M").
+func humanCap(size float64) string {
+	if size > 0 && size < float64(100*MiB) {
+		return humanBytesShort(size)
+	}
+	return human(size)
+}
+
 // g formats v: whole numbers below 1e15 as integers, others as %.6g.
 func g(v float64) string {
 	if v == math.Trunc(v) && math.Abs(v) < 1e15 {

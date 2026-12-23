@@ -351,14 +351,15 @@ func (c *Coordinator) reloadConfig() {
 
 // parseTOML reads the subset of TOML the configuration uses: comments,
 // [table] and [dotted.table] headers, and key = value lines whose value is a
-// number, a boolean, a string or a one-line array of those. Anything else is
-// an error.
+// number, a boolean, a string or an array (single-line or multi-line) of
+// those. Anything else is an error.
 func parseTOML(text string) (map[string]any, error) {
 	root := map[string]any{}
 	current := root
 	defined := map[string]bool{}
-	for n, raw := range strings.Split(text, "\n") {
-		line := strings.TrimSpace(stripTOMLComment(strings.TrimSuffix(raw, "\r")))
+	lines := strings.Split(text, "\n")
+	for n := 0; n < len(lines); n++ {
+		line := strings.TrimSpace(stripTOMLComment(strings.TrimSuffix(lines[n], "\r")))
 		if line == "" {
 			continue
 		}
@@ -396,7 +397,42 @@ func parseTOML(text string) (map[string]any, error) {
 		if err != nil {
 			return nil, bad(err.Error())
 		}
-		value, err := tomlValue(strings.TrimSpace(valueText))
+		valueText = strings.TrimSpace(valueText)
+		if strings.HasPrefix(valueText, "[") && !tomlArrayClosed(valueText) {
+			if hasUnterminatedTOMLString(valueText) {
+				return nil, bad("unterminated string")
+			}
+			startLine := n + 1
+			var buf strings.Builder
+			buf.WriteString(valueText)
+			closed := false
+			for n+1 < len(lines) {
+				n++
+				cont := strings.TrimSpace(stripTOMLComment(strings.TrimSuffix(lines[n], "\r")))
+				if cont == "" {
+					continue
+				}
+				for _, r := range cont {
+					if r < 0x20 && r != '\t' || r == 0x7f {
+						return nil, fmt.Errorf("line %d: control character", n+1)
+					}
+				}
+				if hasUnterminatedTOMLString(cont) {
+					return nil, fmt.Errorf("line %d: unterminated string", n+1)
+				}
+				buf.WriteByte(' ')
+				buf.WriteString(cont)
+				if tomlArrayClosed(buf.String()) {
+					closed = true
+					break
+				}
+			}
+			if !closed {
+				return nil, fmt.Errorf("line %d: unterminated array", startLine)
+			}
+			valueText = buf.String()
+		}
+		value, err := tomlValue(valueText)
 		if err != nil {
 			return nil, bad(err.Error())
 		}
@@ -413,10 +449,43 @@ func parseTOML(text string) (map[string]any, error) {
 	return root, nil
 }
 
+// tomlArrayClosed reports whether s (starting with '[') has its matching
+// closing ']' outside quoted strings.
+func tomlArrayClosed(s string) bool {
+	var quote rune
+	escaped := false
+	depth := 0
+	for _, r := range s {
+		switch {
+		case escaped:
+			escaped = false
+		case quote == '"' && r == '\\':
+			escaped = true
+		case quote != 0 && r == quote:
+			quote = 0
+		case quote == 0 && (r == '"' || r == '\''):
+			quote = r
+		case quote == 0 && r == '[':
+			depth++
+		case quote == 0 && r == ']':
+			depth--
+			if depth == 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func stripTOMLComment(line string) string {
 	var quote rune
+	escaped := false
 	for i, r := range line {
 		switch {
+		case escaped:
+			escaped = false
+		case quote == '"' && r == '\\':
+			escaped = true
 		case quote != 0 && r == quote:
 			quote = 0
 		case quote == 0 && (r == '"' || r == '\''):
@@ -426,6 +495,24 @@ func stripTOMLComment(line string) string {
 		}
 	}
 	return line
+}
+
+func hasUnterminatedTOMLString(line string) bool {
+	var quote rune
+	escaped := false
+	for _, r := range line {
+		switch {
+		case escaped:
+			escaped = false
+		case quote == '"' && r == '\\':
+			escaped = true
+		case quote != 0 && r == quote:
+			quote = 0
+		case quote == 0 && (r == '"' || r == '\''):
+			quote = r
+		}
+	}
+	return quote != 0
 }
 
 var bareKey = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
