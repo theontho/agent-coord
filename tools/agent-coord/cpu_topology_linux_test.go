@@ -210,6 +210,12 @@ func TestTimingPhasesDontKeepSharedMask(t *testing.T) {
 	f.c.assignCPUPins()
 	assertEq(t, f.lease(a).AllowedCPUs, "4")
 	assertEq(t, f.lease(b).AllowedCPUs, "5")
+	// Older services could persist the whole shared set on both phases.
+	f.lease(a).AllowedCPUs = "4-7"
+	f.lease(b).AllowedCPUs = "4-7"
+	f.c.assignCPUPins()
+	assertEq(t, f.lease(a).AllowedCPUs, "4")
+	assertEq(t, f.lease(b).AllowedCPUs, "5")
 	// A restored, conflicting old pin must also be repaired.
 	f.lease(b).AllowedCPUs = "4"
 	f.release(first)

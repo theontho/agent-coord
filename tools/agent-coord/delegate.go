@@ -531,7 +531,10 @@ func (c *Coordinator) assignCPUPins() map[string]string {
 	used := map[int]bool{}
 	for _, x := range timingLeases {
 		ids := parseCPUSet(x.AllowedCPUs)
-		if x.SharedCPUs || slices.ContainsFunc(ids, func(id int) bool { return used[id] }) {
+		// Older services could save an entire ordinary shared mask when
+		// entering a timing phase. It was never a valid dedicated pin.
+		oversizedPhase := len(x.PhaseLocks) > 0 && len(ids) > int(math.Ceil(x.Cores))
+		if x.SharedCPUs || oversizedPhase || slices.ContainsFunc(ids, func(id int) bool { return used[id] }) {
 			x.AllowedCPUs, x.SharedCPUs = "", false
 			continue
 		}
