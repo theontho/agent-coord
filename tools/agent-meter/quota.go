@@ -1913,7 +1913,7 @@ func fetchClaudeQuota(name string, cfg *QuotaAccountConfig, now int64) AccountQu
 			q.Note = fmt.Sprintf("OAuth failed (%v); run claude or --ingest-claude", apiErr)
 		}
 	} else if q.Error == "" {
-		q.Note = "account verified via claude auth status; add 'agent-coord quota --ingest-claude' as a Claude statusLine hook (or set CLAUDE_CODE_OAUTH_TOKEN) for live 5h/7d percentages"
+		q.Note = "account verified via claude auth status; add 'agent-quota --ingest-claude' as a Claude statusLine hook (or set CLAUDE_CODE_OAUTH_TOKEN) for live 5h/7d percentages"
 	}
 	classifyQuota(&q)
 	return q
@@ -2312,7 +2312,7 @@ func collectQuotas(cfg *ElasticConfig, providerFilter string, refresh, cachedOnl
 		if cachedOnly {
 			results[i] = AccountQuota{
 				Name: t.name, Provider: t.provider, Status: "unavailable",
-				Source: "cached", Note: "not cached yet; run 'agent-coord quota --refresh'",
+				Source: "cached", Note: "not cached yet; run 'agent-quota --refresh'",
 			}
 			done[i] = true
 			continue

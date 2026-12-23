@@ -325,8 +325,8 @@ func TestFleetAllTabsVisualIndicatorAndHostColumns(t *testing.T) {
 					if strings.Contains(header, "FLEET") {
 						t.Fatalf("%s: local header must not show FLEET badge: %q", tag, header)
 					}
-					if w >= 100 && !strings.Contains(header, "agent-coord@mac-work") {
-						t.Fatalf("%s: local wide header missing agent-coord@mac-work: %q", tag, header)
+					if w >= 100 && !strings.Contains(header, "agent-top@mac-work") {
+						t.Fatalf("%s: local wide header missing agent-top@mac-work: %q", tag, header)
 					}
 				}
 
