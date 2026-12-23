@@ -291,18 +291,17 @@ type vmStatistics64 struct {
 	TotalUncompressedInComp uint64
 }
 
-// darwinMemAvailable estimates memory available without swapping: free pages
-// (which include speculative pages) plus file-backed cache and purgeable pages,
-// matching Linux's MemAvailable semantics. Falls back to free + inactive if
-// external_page_count is unavailable.
+// darwinMemAvailable estimates memory available on macOS: the larger of
+// psutil's (free + inactive) and (free + external file-backed + purgeable).
+// This avoids under-reporting when macOS holds large active file caches while
+// never regressing below free + inactive under heavy anonymous-page workloads.
 func darwinMemAvailable(s vmStatistics64, pageSize int64) int64 {
 	if pageSize <= 0 {
 		return 0
 	}
-	if s.ExternalPageCount > 0 || s.PurgeableCount > 0 {
-		return (int64(s.FreeCount) + int64(s.ExternalPageCount) + int64(s.PurgeableCount)) * pageSize
-	}
-	return (int64(s.FreeCount) + int64(s.InactiveCount)) * pageSize
+	inactiveAvail := int64(s.FreeCount) + int64(s.InactiveCount)
+	reclaimAvail := int64(s.FreeCount) + int64(s.ExternalPageCount) + int64(s.PurgeableCount)
+	return max(inactiveAvail, reclaimAvail) * pageSize
 }
 
 func memAvailable() int64 {

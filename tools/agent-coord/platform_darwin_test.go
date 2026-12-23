@@ -189,10 +189,10 @@ func TestDarwinMemAvailable(t *testing.T) {
 	if got, want := darwinMemAvailable(s, page), (1000+5000+250)*page; got != want {
 		t.Fatalf("darwinMemAvailable = %d, want %d", got, want)
 	}
-	// Falls back to free + inactive when external and purgeable are zero.
-	fallback := vmStatistics64{FreeCount: 1000, InactiveCount: 2000}
-	if got, want := darwinMemAvailable(fallback, page), (1000+2000)*page; got != want {
-		t.Fatalf("fallback darwinMemAvailable = %d, want %d", got, want)
+	// Never regresses below free + inactive when inactive exceeds file-backed + purgeable.
+	busy := vmStatistics64{FreeCount: 1000, InactiveCount: 4000, ExternalPageCount: 2500, PurgeableCount: 100}
+	if got, want := darwinMemAvailable(busy, page), (1000+4000)*page; got != want {
+		t.Fatalf("busy darwinMemAvailable = %d, want %d", got, want)
 	}
 	// Live host sanity check.
 	avail, total := memAvailable(), memTotal()
