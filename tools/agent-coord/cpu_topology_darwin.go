@@ -16,9 +16,10 @@ func platformCPUTopology(prev cpuTopology, _ []int) cpuTopology {
 	}
 	var levels []uint32
 	if n, err := unix.SysctlUint32("hw.nperflevels"); err == nil && n > 0 && n <= 16 {
+		levels = make([]uint32, n)
 		for i := uint32(0); i < n; i++ {
 			if c, err := unix.SysctlUint32(fmt.Sprintf("hw.perflevel%d.physicalcpu", i)); err == nil && c > 0 {
-				levels = append(levels, c)
+				levels[i] = c
 			}
 		}
 	}

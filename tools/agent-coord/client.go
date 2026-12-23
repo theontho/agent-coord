@@ -60,7 +60,7 @@ func call(request map[string]any, socketPath string, retry float64, autostart bo
 			return nil, err
 		}
 		if windows && autostart && !started && socketPath == "" && SocketPath == defaultSocket &&
-			os.Getenv("AGENT_COORD_RUNTIME_DIR") == "" {
+			os.Getenv("AGENT_COORD_RUNTIME_DIR") == "" && os.Getenv("AGENT_COORD_STATE_DIR") == "" {
 			started = true
 			startService()
 			if d := time.Now().Add(20 * time.Second); d.After(deadline) {

@@ -50,6 +50,22 @@ hide_providers = [
 		t.Fatalf("unexpected quota config: %+v", cfg.Quota)
 	}
 
+	// Escaped quotes before '#' inside multiline array strings must not be stripped as comments.
+	escData, err := parseTOML("[resources.build]\nlabels = [\n  \"echo \\\"#tag\\\"\", # trailing comment\n]\n")
+	if err != nil {
+		t.Fatalf("escaped quote before # failed: %v", err)
+	}
+	resTable := escData["resources"].(map[string]any)["build"].(map[string]any)
+	labels, ok := stringList(resTable["labels"])
+	if !ok || len(labels) != 1 || labels[0] != `echo "#tag"` {
+		t.Fatalf("unexpected escaped labels: %#v", resTable["labels"])
+	}
+
+	// Strings crossing physical lines in multiline arrays must be rejected.
+	if _, err := parseTOML("[resources.build]\nlabels = [\n  'cargo\n  build'\n]\n"); err == nil || !strings.Contains(err.Error(), "unterminated string") {
+		t.Fatalf("expected unterminated string error for cross-line string, got %v", err)
+	}
+
 	// Unterminated multiline array must report an error on the opening line.
 	if _, err := parseTOML("[fleet]\nhosts = [\n  \"local\"\n"); err == nil || !strings.Contains(err.Error(), "line 2: unterminated array") {
 		t.Fatalf("expected unterminated array error on line 2, got %v", err)

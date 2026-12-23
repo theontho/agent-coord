@@ -399,6 +399,9 @@ func parseTOML(text string) (map[string]any, error) {
 		}
 		valueText = strings.TrimSpace(valueText)
 		if strings.HasPrefix(valueText, "[") && !tomlArrayClosed(valueText) {
+			if hasUnterminatedTOMLString(valueText) {
+				return nil, bad("unterminated string")
+			}
 			startLine := n + 1
 			var buf strings.Builder
 			buf.WriteString(valueText)
@@ -413,6 +416,9 @@ func parseTOML(text string) (map[string]any, error) {
 					if r < 0x20 && r != '\t' || r == 0x7f {
 						return nil, fmt.Errorf("line %d: control character", n+1)
 					}
+				}
+				if hasUnterminatedTOMLString(cont) {
+					return nil, fmt.Errorf("line %d: unterminated string", n+1)
 				}
 				buf.WriteByte(' ')
 				buf.WriteString(cont)
@@ -473,8 +479,13 @@ func tomlArrayClosed(s string) bool {
 
 func stripTOMLComment(line string) string {
 	var quote rune
+	escaped := false
 	for i, r := range line {
 		switch {
+		case escaped:
+			escaped = false
+		case quote == '"' && r == '\\':
+			escaped = true
 		case quote != 0 && r == quote:
 			quote = 0
 		case quote == 0 && (r == '"' || r == '\''):
@@ -484,6 +495,24 @@ func stripTOMLComment(line string) string {
 		}
 	}
 	return line
+}
+
+func hasUnterminatedTOMLString(line string) bool {
+	var quote rune
+	escaped := false
+	for _, r := range line {
+		switch {
+		case escaped:
+			escaped = false
+		case quote == '"' && r == '\\':
+			escaped = true
+		case quote != 0 && r == quote:
+			quote = 0
+		case quote == 0 && (r == '"' || r == '\''):
+			quote = r
+		}
+	}
+	return quote != 0
 }
 
 var bareKey = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)

@@ -29,6 +29,11 @@ func TestDarwinCoreCounts(t *testing.T) {
 	if counts != (coreCounts{fast: 8, total: 8}) || hybrid {
 		t.Fatalf("oversized level0: got %+v hybrid=%v", counts, hybrid)
 	}
+	// Unreadable perflevel0 with readable slower levels must fall back to uniform total.
+	counts, hybrid = darwinCoreCounts(12, []uint32{0, 4, 6})
+	if counts != (coreCounts{fast: 12, total: 12}) || hybrid {
+		t.Fatalf("missing level0: got %+v hybrid=%v", counts, hybrid)
+	}
 	// Live host smoke test.
 	live := platformCPUTopology(cpuTopology{}, nil)
 	if live.counts.total <= 0 || live.counts.fast <= 0 || live.counts.fast > live.counts.total {
