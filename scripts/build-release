@@ -16,7 +16,7 @@ VERSION_PKG=$(. "$root/tools/$tool/tool.conf" && printf '%s\n' "${VERSION_PKG:-m
 for pair in $RELEASE_BINS; do
   name=${pair%%=*} pkg=${pair#*=}
   [[ $pair == *=* ]] || pkg=.
-  for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64; do
+  for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
     os=${target%/*} arch=${target#*/}
     asset=$name-$os-$arch
     [[ $os != windows ]] || asset+=.exe
