@@ -72,6 +72,7 @@ func TestTimingCoreClasses(t *testing.T) {
 				assertEq(t, row["fast_cores"], any(tc.fast))
 				assertEq(t, row["total_cores"], any(tc.total))
 				assertEq(t, truthy(row["mixed_core_classes"]), tc.mixed)
+				assertEq(t, truthy(row["slow_cores_only"]), tc.fast == 0)
 			}
 		})
 	}
@@ -81,6 +82,7 @@ func TestTimingHybridSMT(t *testing.T) {
 	f, root := fakeCPUSet(t, "0-7", "0-7", "0-7")
 	for i := range 8 {
 		freq := "3200000"
+		writeFile(t, filepath.Join(root, fmt.Sprintf("cpu%d/cpu_capacity", i)), "1024")
 		if i < 4 {
 			freq = "4900000"
 			writeFile(t, filepath.Join(root, fmt.Sprintf("cpu%d/topology/thread_siblings_list", i)), fmt.Sprintf("%d-%d", i/2*2, i/2*2+1))
@@ -132,4 +134,98 @@ func TestTimingContainerWithoutSysfs(t *testing.T) {
 	topo := linuxCPUTopology(t.TempDir(), parseCPUSet("4,8,17"), nil, cpuTopology{})
 	assertEq(t, topo.counts, coreCounts{3, 3})
 	assertEq(t, formatCPUSet(topo.cpus), "4,8,17")
+}
+
+func TestTimingHybridClockBins(t *testing.T) {
+	// Physical layouts and nominal peak clocks (MHz). Number slower cores
+	// first so falling back to CPU ID order cannot accidentally pass.
+	type bin struct{ cores, threads, mhz int }
+	for _, tc := range []struct {
+		name string
+		fast int
+		bins []bin
+	}{
+		{"i7-12700", 8, []bin{{4, 1, 3600}, {6, 2, 4800}, {2, 2, 4900}}},
+		{"i9-13900K", 8, []bin{{16, 1, 4300}, {6, 2, 5500}, {2, 2, 5800}}},
+		{"Core Ultra 7 155H", 6, []bin{{2, 1, 2500}, {8, 1, 3800}, {6, 2, 4800}}},
+		{"Core Ultra 9 285H", 6, []bin{{2, 1, 2500}, {8, 1, 4500}, {6, 1, 5400}}},
+		{"Core Ultra 9 285K", 8, []bin{{16, 1, 4600}, {6, 1, 5500}, {2, 1, 5700}}},
+		{"Ryzen 5 8500G", 2, []bin{{4, 2, 3700}, {2, 2, 5000}}},
+		{"Ryzen AI 9 HX 370", 4, []bin{{8, 2, 3300}, {4, 2, 5100}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			cpu, total := 0, 0
+			var leaders []int
+			for _, b := range tc.bins {
+				for range b.cores {
+					leaders = append(leaders, cpu)
+					total++
+					siblings := fmt.Sprintf("%d-%d", cpu, cpu+b.threads-1)
+					for range b.threads {
+						dir := filepath.Join(root, fmt.Sprintf("cpu%d", cpu))
+						writeFile(t, filepath.Join(dir, "cpu_capacity"), "1024")
+						writeFile(t, filepath.Join(dir, "cpufreq/cpuinfo_max_freq"), fmt.Sprint(b.mhz*1000))
+						writeFile(t, filepath.Join(dir, "topology/thread_siblings_list"), siblings)
+						cpu++
+					}
+				}
+			}
+			writeFile(t, filepath.Join(root, "online"), fmt.Sprintf("0-%d", cpu-1))
+			topo := linuxCPUTopology(root, nil, nil, cpuTopology{})
+			assertEq(t, topo.counts, coreCounts{tc.fast, total})
+			got := topo.timingCPUs(nil, float64(tc.fast))
+			assertEq(t, formatCPUSet(got), formatCPUSet(leaders[total-tc.fast:]))
+			if tc.name == "i7-12700" {
+				_, mixed := topo.count(topo.timingCPUs(nil, 17))
+				assertEq(t, mixed, true)
+			}
+		})
+	}
+}
+
+func TestTimingRetryIncompleteScores(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "online"), "0-1")
+	writeFile(t, filepath.Join(root, "cpu0/cpufreq/cpuinfo_max_freq"), "3200000")
+	before := linuxCPUTopology(root, nil, nil, cpuTopology{})
+	assertEq(t, before.hybrid, false)
+	writeFile(t, filepath.Join(root, "cpu1/cpufreq/cpuinfo_max_freq"), "4800000")
+	after := linuxCPUTopology(root, nil, nil, before)
+	assertEq(t, after.hybrid, true)
+}
+
+func TestTimingPhasesDontKeepSharedMask(t *testing.T) {
+	f, _ := fakeCPUSet(t, "0-7", "0-7", "0-7")
+	first := f.ask(4, 0, "first", m("scoped", true, "headroom", 1.0))
+	a := f.ask(1, 0, "a", m("scoped", true))
+	b := f.ask(1, 0, "b", m("scoped", true))
+	assertEq(t, f.lease(a).AllowedCPUs, "4-7")
+	assertEq(t, f.lease(b).AllowedCPUs, "4-7")
+	for _, r := range []reply{a, b} {
+		x := f.lease(r)
+		phase := f.c.Handle(m("op", "phase", "id", r["id"], "agent", x.Agent, "name", x.Agent))
+		assertEq(t, phase["locked"], any(x.Agent))
+	}
+	f.c.assignCPUPins()
+	assertEq(t, f.lease(a).AllowedCPUs, "4")
+	assertEq(t, f.lease(b).AllowedCPUs, "5")
+	// A restored, conflicting old pin must also be repaired.
+	f.lease(b).AllowedCPUs = "4"
+	f.release(first)
+	f.c.assignCPUPins()
+	assertEq(t, f.lease(a).AllowedCPUs, "4")
+	assertEq(t, f.lease(b).AllowedCPUs, "0")
+}
+
+func TestTimingLastCPUIsNotADedicatedPin(t *testing.T) {
+	f, _ := fakeCPUSet(t, "0-7", "0-7", "0-4")
+	first := f.ask(4, 0, "first", m("scoped", true, "headroom", 1.0))
+	other := f.ask(1, 0, "other", m("scoped", true, "headroom", 1.0))
+	assertEq(t, f.lease(other).AllowedCPUs, "4")
+	assertEq(t, f.lease(other).SharedCPUs, true)
+	f.release(first)
+	f.c.assignCPUPins()
+	assertEq(t, f.lease(other).AllowedCPUs, "0")
+	assertEq(t, f.lease(other).SharedCPUs, false)
 }

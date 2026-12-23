@@ -17,6 +17,7 @@ type cpuTopology struct {
 	online, cpus []int
 	cores        map[int]cpuCore
 	hybrid       bool
+	incomplete   bool // retry after hotplug if sysfs scores are not ready yet
 }
 
 func uniformTopology() cpuTopology {
@@ -111,8 +112,12 @@ func (t cpuTopology) report(out reply, x *Lease) {
 		counts, mixed = t.count(parseCPUSet(x.AllowedCPUs))
 	}
 	out["fast_cores"], out["total_cores"] = counts.fast, counts.total
-	if mixed && isTimingPinTarget(x) {
-		out["mixed_core_classes"] = true
+	if isTimingPinTarget(x) && x.AllowedCPUs != "" {
+		if mixed {
+			out["mixed_core_classes"] = true
+		} else if counts.total > 0 && counts.fast == 0 {
+			out["slow_cores_only"] = true
+		}
 	}
 }
 
@@ -122,7 +127,8 @@ func (c *Coordinator) checkCPUs(probe *Lease, out reply) {
 		used := c.timingPins()
 		if isTimingPinTarget(probe) {
 			probe.AllowedCPUs = formatCPUSet(c.topology.timingCPUs(used, probe.Cores))
-		} else if len(used) > 0 {
+		}
+		if probe.AllowedCPUs == "" && len(used) > 0 {
 			probe.AllowedCPUs = formatCPUSet(c.topology.freeCPUs(used))
 		}
 	}

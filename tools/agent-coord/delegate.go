@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -479,11 +480,11 @@ func leaseUnit(x *Lease) string {
 	return ""
 }
 
-// Do not move a running pin, even when a CPU goes offline temporarily.
+// timingPins returns the dedicated logical CPUs unavailable to a check probe.
 func (c *Coordinator) timingPins() map[int]bool {
 	used := map[int]bool{}
 	for _, x := range c.State.Leases {
-		if isTimingPinTarget(x) && leaseUnit(x) != "" {
+		if isTimingPinTarget(x) && !x.SharedCPUs && leaseUnit(x) != "" {
 			for _, cpu := range parseCPUSet(x.AllowedCPUs) {
 				used[cpu] = true
 			}
@@ -514,7 +515,7 @@ func (c *Coordinator) assignCPUPins() map[string]string {
 	if len(timingLeases) == 0 {
 		for _, x := range c.State.Leases {
 			if x.AllowedCPUs != "" {
-				x.AllowedCPUs = ""
+				x.AllowedCPUs, x.SharedCPUs = "", false
 				if u := leaseUnit(x); u != "" {
 					out[u] = "AllowedCPUs="
 				}
@@ -525,7 +526,19 @@ func (c *Coordinator) assignCPUPins() map[string]string {
 
 	// Sort deterministically by lease ID so assignments stay reproducible.
 	sort.SliceStable(timingLeases, func(i, j int) bool { return timingLeases[i].ID < timingLeases[j].ID })
-	used := c.timingPins()
+	// Keep valid pins before allocating new ones. Repair overlaps in old
+	// state, but don't move a benchmark because a CPU temporarily went offline.
+	used := map[int]bool{}
+	for _, x := range timingLeases {
+		ids := parseCPUSet(x.AllowedCPUs)
+		if x.SharedCPUs || slices.ContainsFunc(ids, func(id int) bool { return used[id] }) {
+			x.AllowedCPUs, x.SharedCPUs = "", false
+			continue
+		}
+		for _, id := range ids {
+			used[id] = true
+		}
+	}
 	for _, x := range timingLeases {
 		if x.AllowedCPUs != "" {
 			continue
@@ -546,6 +559,7 @@ func (c *Coordinator) assignCPUPins() map[string]string {
 			out[u] = "AllowedCPUs=" + x.AllowedCPUs
 		} else if len(used) > 0 && otherSpec != "" {
 			x.AllowedCPUs = otherSpec
+			x.SharedCPUs = isTimingPinTarget(x)
 			out[u] = "AllowedCPUs=" + otherSpec
 		}
 	}

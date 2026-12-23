@@ -344,6 +344,8 @@ func runLeased(a *Args, command []string, retry map[string]any, outcome *runOutc
 	errln("agent-coord: %s started (%s cores%s, %s)", leaseID, g(cores), rangeText, human(float64(a.mem())))
 	if truthy(granted["mixed_core_classes"]) {
 		errln("agent-coord: %s: %s", leaseID, mixedCoreWarning)
+	} else if truthy(granted["slow_cores_only"]) {
+		errln("agent-coord: %s: %s", leaseID, slowCoreWarning)
 	}
 	leaseFile := leaseFilePath(leaseID, pid)
 	info := leaseInfo{Lease: leaseID, Min: low, Max: high, Granted: cores, Reason: "granted", Time: round(nowFn(), 1)}

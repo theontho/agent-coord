@@ -661,6 +661,7 @@ func (c *Coordinator) opPhase(req map[string]any, agent string) reply {
 			}
 		}
 	}
+	wasTiming := isTimingPinTarget(lease)
 	lease.ExclusiveLocks = append(lease.ExclusiveLocks, name)
 	used, _ := c.usage(nil)
 	if cores, _ := c.capacity(); used > cores {
@@ -674,6 +675,10 @@ func (c *Coordinator) opPhase(req map[string]any, agent string) reply {
 		lease.PhaseLocks = map[string]bool{}
 	}
 	lease.PhaseLocks[name] = hadLock
+	if !wasTiming { // the ordinary lease's shared mask is not a dedicated pin
+		lease.AllowedCPUs = ""
+		c.assignCPUPins()
+	}
 	c.grantLocks(lease)
 	c.usageRecord(lease, name).Since = c.now()
 	c.log("exclusive-started", lease, map[string]any{"resource": name})

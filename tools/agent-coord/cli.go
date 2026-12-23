@@ -1835,6 +1835,7 @@ func warnReply(r map[string]any) {
 }
 
 const mixedCoreWarning = "mixed core classes: timings may not be comparable"
+const slowCoreWarning = "no fast cores in this pin: compare only with runs on the same core type"
 
 func cmdStatus(a *Args) error {
 	s, err := request(map[string]any{"op": "status"})
@@ -1985,6 +1986,8 @@ func cmdStatus(a *Args) error {
 		}
 		if truthy(x["mixed_core_classes"]) {
 			flag += " (" + mixedCoreWarning + ")"
+		} else if truthy(x["slow_cores_only"]) {
+			flag += " (" + slowCoreWarning + ")"
 		}
 		if slot := str(x["disk_slot"]); slot != "" {
 			flag += " disk-slot " + slot

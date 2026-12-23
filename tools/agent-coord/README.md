@@ -384,11 +384,16 @@ can fit the whole run. If only a slower class fits, it gets that class rather
 than a mix. It tries distinct physical cores first, then extra hardware
 threads of a single class. Only when no class fits does it mix classes.
 `run` and `status` warn about a mixed pin: don't compare that time with a
-run on one class. A running pin never moves to take newly free fast cores.
+run on one class. They also say when a pin has no fast cores. A running
+pin never moves to take newly free fast cores. Pins cover logical CPUs:
+other jobs can still use the second thread of a pinned physical core on
+machines with simultaneous multithreading (SMT).
 
 Linux checks online CPUs within the service's allowed set and the delegated
 set. It compares `cpu_capacity`, or `cpufreq/cpuinfo_max_freq` if capacity
-is missing. Values within 5% of the fastest in each group count alike.
+is missing or uniform. It looks for gaps between adjacent values of at
+least 10% of the higher value and at least a third of the largest gap. That keeps
+favoured cores with the other fast cores while allowing three distinct tiers.
 With no complete reading, or just one class, it keeps the old lowest-CPU-ID
 order, even on machines with two threads per core.
 
@@ -409,7 +414,8 @@ use `COMPUTE_LEASE_CORES` for that. An ordinary run's set can change as
 timing runs start and finish. `status --json` gives `fast_cores` and
 `total_cores` under `capacity` and on each held lease; `check --json` gives
 them for the CPU set a scoped run would get now, not a promise for later.
-`mixed_core_classes: true` marks a mixed timing pin.
+`mixed_core_classes: true` marks a mixed timing pin; `slow_cores_only: true`
+marks a single slower class.
 
 macOS reports the fastest performance level (`hw.perflevel0`) and Windows
 the highest `EfficiencyClass` from `GetLogicalProcessorInformationEx`.
