@@ -38,7 +38,6 @@ type Lease struct {
 	Repo            string   `json:"repo,omitempty"`
 	PrivateTmp      bool     `json:"private_tmp,omitempty"`
 	Priority        string   `json:"priority,omitempty"`
-	ProcessPriority string   `json:"process_priority,omitempty"` // run client's launch policy; not queue priority
 	Headroom        float64  `json:"headroom,omitempty"`
 	Pidfile         string   `json:"pidfile,omitempty"`
 	Unit            string   `json:"unit,omitempty"`

@@ -6,13 +6,6 @@ import (
 	win "golang.org/x/sys/windows"
 )
 
-func windowsPriority(normal bool) uint32 {
-	if normal {
-		return win.NORMAL_PRIORITY_CLASS
-	}
-	return win.IDLE_PRIORITY_CLASS
-}
-
 var (
 	procSetProcessInformation = kernel32.NewProc("SetProcessInformation")
 	procIsProcessInJob        = kernel32.NewProc("IsProcessInJob")
@@ -26,19 +19,14 @@ const (
 
 type powerThrottlingState struct{ Version, ControlMask, StateMask uint32 }
 
-// Idle priority lets foreground work win. On hybrid Windows we separately
-// opt out of execution-speed throttling, which can confine a job to slow
-// cores. The override is per process, not inherited by children.
-func (j *winJob) allowFastCores(pid uint32) {
-	if !j.hybrid {
-		return
-	}
-	if err := disableSpeedThrottling(j.job, pid); err != nil {
+func (j *winJob) warnThrottle(err error) {
+	if err != nil {
 		j.throttleWarning.Do(func() { errln("agent-coord: could not turn off Windows execution-speed throttling (%v)", err) })
 	}
 }
 
-func disableSpeedThrottling(job win.Handle, pid uint32) error {
+// The power override isn't inherited, so apply it to each new child too.
+func allowChildFastCores(job win.Handle, pid uint32) error {
 	h, err := win.OpenProcess(win.PROCESS_SET_INFORMATION|win.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
 	if err == win.ERROR_INVALID_PARAMETER { // child already gone
 		return nil
@@ -56,6 +44,11 @@ func disableSpeedThrottling(job win.Handle, pid uint32) error {
 	if member == 0 {
 		return nil
 	}
+	return disableSpeedThrottling(h)
+}
+
+// Keep idle priority but let Windows use fast cores on hybrid machines.
+func disableSpeedThrottling(h win.Handle) error {
 	if err := procSetProcessInformation.Find(); err != nil {
 		return err
 	}

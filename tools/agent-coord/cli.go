@@ -43,19 +43,16 @@ QUOTA
                   [--notify-on-fail AGENT|all] [--notify-signal] [--oom-retry[=N]] [--project NAME] -- CMD ...
       Wait in line until N cores and SIZE of RAM are free, then run CMD capped
       at them (systemd scope: CPUQuota, MemoryMax; exceeding MemoryMax kills
-      CMD). Timing runs (--exclusive, --exclusive-lock or positive --headroom)
-      use normal priority with the same limits. Ordinary runs use nice 19 and
-      idle IO on Linux, nice 19 on macOS and idle priority on Windows.
-      status --json shows process_priority (normal or low) separately from
-      queue priority. On mixed-core Windows systems, both kinds of run can
-      use fast cores without pinning.
-      On macOS the client samples the tree each second: it throttles sustained
-      CPU over N (stop/continue duty cycle) and stops CMD past 1.2x SIZE.
-      AGENT_COORD_DARWIN_QOS=utility adds a utility QoS clamp for ordinary
-      runs (never background priority). On Windows CMD runs in a job object
-      (weight-based CPU sharing, a hard cap of N while another timing run
-      holds cores, job memory limit with a warning at 90%;
-      allocations past the limit fail). CMD sees COMPUTE_LEASE_CORES=N:
+      CMD) at nice 19 and idle IO priority. On macOS the client samples CMD's
+      tree each second: it throttles sustained CPU over N (stop/continue duty
+      cycle) and stops CMD past 1.2x SIZE; AGENT_COORD_DARWIN_QOS=utility adds
+      a utility QoS clamp (never background priority). On Windows CMD runs in
+      a job object (weight-based CPU sharing, a hard cap of N while another
+      timing run holds cores, memory warning at 90% of SIZE, idle priority;
+      allocations past the limit fail). On mixed-core Windows systems, run
+      turns off execution-speed throttling so both ordinary and timing jobs
+      can use fast cores without raising priority or pinning.
+      CMD sees COMPUTE_LEASE_CORES=N:
       give its tools that many threads. COMPUTE_LEASE_FAST_CORES and
       COMPUTE_LEASE_TOTAL_CORES count fast and total physical cores in
       its starting CPU set, not its quota. The lease ends when CMD exits.

@@ -474,8 +474,8 @@ func (c *Coordinator) warming() []*Lease {
 }
 
 // usage is (cores, memory) in use. CPU is measured, since leases mostly use
-// less than they ask and sharing CPU only slows everyone a little (ordinary
-// leases run at nice 19); new leases count at their size
+// less than they ask and sharing CPU only slows everyone a little (each
+// lease is capped at its size, at nice 19); new leases count at their size
 // until they ramp up. Memory counts every lease at its size, since running
 // out of it means swapping or killing.
 func (c *Coordinator) usage(borrow map[string]bool) (float64, int64) {

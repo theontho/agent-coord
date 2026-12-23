@@ -16,7 +16,7 @@ import (
 func TestJobForWeightThenHardCap(t *testing.T) {
 	defer func(w float64) { WindowsCPUWeight = w }(WindowsCPUWeight)
 	WindowsCPUWeight = 2
-	job, port, err := jobFor(1, 256*MiB, 128*MiB, SpawnOptions{}, false)
+	job, port, err := jobFor(1, 256*MiB, 128*MiB, false, false)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -70,7 +70,7 @@ PID and start time:
   `AGENT_COORD_DARWIN_CPU_SLACK` (default 1.25) over 10 seconds, it stops
   and continues the tree on a one-second duty cycle sized to bring it back to
   `--cores`, and stops throttling when demand falls to the lease's size.
-  A lease of every core is never throttled. Ordinary jobs run at nice 19.
+  A lease of every core is never throttled. The job also runs at nice 19.
 
 Warnings, stops and throttling go to stderr and the agent's inbox. These are
 sampled caps, not kernel limits: a fast allocation can overshoot between
@@ -91,7 +91,7 @@ demote. Measured here (10-core M-series, macOS 27, other agents' load
 `taskpolicy -b`, and at 3–31% as a launchd job with `ProcessType=Adaptive`.
 
 **Optional utility QoS clamp.** `AGENT_COORD_DARWIN_QOS=utility` in the
-client's environment runs ordinary commands under `taskpolicy -c utility` as
+client's environment runs leased commands under `taskpolicy -c utility` as
 well as nice 19 and the duty cycle (children inherit the clamp). Other values
 are ignored with a warning; background and maintenance are refused. In the
 same measurements the clamp cost the job 10–20% of its speed under nice 19,
@@ -105,8 +105,8 @@ measured under a full build load.
 launchd applies as a utility QoS clamp with throughput tier 2: a CPU-bound job
 ran at 11–28% of its speed from a shell (Adaptive: 3–31%). So the service plist and the
 plists of `run --detach` set `ProcessType=Interactive`, the treatment of a
-command started from a terminal; attached and detached runs get the same
-priority policy and duty cycle. A test keeps background keys
+command started from a terminal; detached runs then get the same nice 19,
+duty cycle and optional clamp as attached ones. A test keeps background keys
 out of both.
 
 On macOS and Windows, CPU accounting uses the live process tree. Time from
@@ -279,7 +279,7 @@ user@UID.service
   `[projects.NAME] weight`, fixed leases included; the service sets the slice
   weights and updates them when the config changes. Each lease keeps its
   `CPUQuota` ceiling (elastic leases are still resized within it), and
-  ordinary commands run at `nice 19`. `run --idle` gives the
+  `nice 19` still orders the processes inside a lease. `run --idle` gives the
   scope `CPUWeight=idle` (`cpu.idle`): it gets CPU only when the project's
   other leases leave some, for background batch work. `systemd-cgtop --user`
   shows use per project. Measured on an 8-core Arch/systemd 262 host (`lin-omarchy`)
@@ -377,23 +377,10 @@ enables each feature only when delegated:
   non-timing leases off those cores until the timing run finishes, then
   restores their `AllowedCPUs=`.
 
-### Priority for timing runs
-
-`run --exclusive`, `--exclusive-lock` and `--headroom N` (N above zero)
-start the command at normal priority, not above it. This includes a short
-whole-machine timing run: keeping other leases out doesn't make a low-priority
-command behave like a normal application alongside the desktop. Use ordinary
-leases for background work. CPU limits and weights, including an explicit
-`--idle`, and memory limits still apply as before.
-
-Linux and macOS leave the caller's priority alone for timing runs, skipping
-`nice 19` and Linux's idle IO wrapper or macOS's optional utility clamp.
-Windows uses the normal priority class for both the process and its job.
-`status --json` shows the launch policy as `process_priority` (`normal` or
-`low`) for runs from updated clients. This is separate from queue `priority`.
-Taking a phase lock later doesn't promote an already running command.
-
 ### Fast and slow cores
+
+Timing runs keep the same low priority as ordinary work: nice 19 and idle IO
+on Linux, nice 19 on macOS and idle priority on Windows.
 
 On Linux with `cpuset` delegation, a timing run takes the fastest class that
 can fit the whole run. If only a slower class fits, it gets that class rather
@@ -435,9 +422,9 @@ marks a single slower class.
 
 macOS reports the fastest performance level (`hw.perflevel0`) and Windows
 the highest `EfficiencyClass` from `GetLogicalProcessorInformationEx`.
-Neither pins jobs. macOS QoS can hint at the right cores, and Windows CPU
-Sets could express a preference. If the OS exposes no physical topology,
-the counts fall back to logical CPUs.
+Neither pins jobs. macOS QoS can hint at the right cores. Windows lets the
+scheduler choose among all core types (see [Windows](#windows)). If the OS
+exposes no physical topology, the counts fall back to logical CPUs.
 
 ### Sharing CPU by weight (`share_cpu`, off by default)
 
@@ -811,7 +798,7 @@ Whole-machine `--exclusive` stops every other job, so it is kept short:
   size. Use above their size (a job in the tree but in a scope of its own, an
   uncapped hold) still counts as load.
   Leases usually use less than they ask, and sharing CPU only slows jobs a
-  little. Ordinary runs use nice 19 inside their quota. CPU should therefore stay
+  little, since each is capped at its size at nice 19. CPU should therefore stay
   busy, not idle behind reservations. Time spent waiting on disk is not CPU use.
 - **`--io`** on `run`, `hold`, and `check` marks downloads, uploads, and disk
   streaming. They never wait for free cores, even when CPU-heavy jobs fill
@@ -869,7 +856,7 @@ Whole-machine `--exclusive` stops every other job, so it is kept short:
     1.25; `AGENT_COORD_CPU_PSI_LIMIT`, default 20). A request may start while
     measured busy cores plus warming claims plus its own claim stay within 1.25
     times the cores, as long as host CPU pressure (`/proc/pressure/cpu`,
-    "some" avg10) is at most 20%. Ordinary leases run at nice 19 inside their
+    "some" avg10) is at most 20%. All leases run at nice 19 inside their
     quota, so this only slows them a little, and the pressure guard stops
     admitting as soon as tasks really queue for CPU. Never without a pressure
     reading, for a request that needs guaranteed cores (`--exclusive-lock`,
@@ -1992,7 +1979,7 @@ detached) with
 and sees `COMPUTE_LEASE_CORES=N` to size its thread pools. Java programs (GATK,
 Picard) get `JAVA_TOOL_OPTIONS=-XX:MaxRAM=SIZE -XX:MaxRAMPercentage=60`, so their
 heap fits the lease (JVMs otherwise size it from the host's RAM and get killed). Without a systemd
-user session it still runs uncapped, with the same priority policy.
+user session it still runs, uncapped, at nice 19 / idle IO.
 
 ## Windows
 
@@ -2017,19 +2004,16 @@ platform layer differs:
   and readable WSL2/Hyper-V `vmmem` processes count as VMs. `status` shows no
   load average (Windows has none).
 - **`run`**: the command starts suspended in a job object with a job memory
-  limit of SIZE, idle priority for ordinary runs (normal for timing runs)
-  and CPU rate control; the job dies with `agent-coord run`. Past the memory limit,
+  limit of SIZE, idle priority (the counterpart of nice 19) and CPU rate
+  control; the job dies with `agent-coord run`. Past the memory limit,
   allocations fail rather than the command being killed (out-of-memory
   errors rather than exit 137). Commands resolve through `PATHEXT`, so
   `npm`/`.cmd` work; run shell scripts as `bash script.sh`.
-  If Windows refuses the job, ordinary commands can still run uncapped at
-  idle priority with a warning. Timing runs fail instead of running uncapped
-  at normal priority.
-- **Mixed cores**: Windows can keep even a busy job on the slow cores. On a
-  machine with multiple efficiency classes, `run` turns off execution-speed
-  throttling for the command and for children as the job reports them. This
-  lets Windows use fast cores without pinning. Ordinary work keeps idle
-  priority so foreground applications go first. If the power setting fails,
+- **Mixed cores**: Windows can keep even a busy job on the slow cores. On
+  machines with more than one efficiency class, `run` turns off execution-speed
+  throttling for the command and each child as the job reports it. This lets
+  Windows use fast cores without pinning. Ordinary and timing runs both keep
+  idle priority so foreground applications go first. If the setting fails,
   `run` warns once and continues. Uniform machines keep the OS power policy.
 - **CPU rate control**: ordinary leases are weight-based
   (`JOB_OBJECT_CPU_RATE_CONTROL_WEIGHT_BASED`), the work-conserving
