@@ -31,6 +31,16 @@ func (c *Coordinator) admitPass() bool {
 			changed = true
 		}
 		kind, reason := c.why(head)
+		if head.ExclusiveMemory {
+			// With no holder, "exclusive" means the host itself is busy.
+			// Never count time behind another lease or lock towards this wait.
+			hostWait := kind == "exclusive" || kind == "mem-pressure" || kind == "io-pressure" || kind == "available"
+			if len(c.State.Leases) != 0 || !hostWait {
+				head.measurementBlockedSince = nil
+			} else if head.measurementBlockedSince == nil {
+				head.measurementBlockedSince = ptr(c.now())
+			}
+		}
 		if isCPUWait(kind) && c.preempt(head, nil) {
 			cache.invalidate()
 			kind, reason = c.why(head)
@@ -78,12 +88,22 @@ func (c *Coordinator) admitPass() bool {
 			}
 			changed = true
 		}
+		if head.ExclusiveMemory && cache.isStuck(c, head) {
+			// Keep this decision for the whole pass: granting one follower
+			// must not prevent the other fitting followers from passing.
+			cache.yielding = head
+		}
 		if !head.StuckTold && cache.isStuck(c, head) {
 			head.StuckTold = true
-			c.post("agent-coord", head.Agent, fmt.Sprintf(
+			text := fmt.Sprintf(
 				"%s (%s) needs %s, more than would be available even if every lease ended; "+
 					"other jobs may now pass it. Ask for less, or free the memory held outside leases.",
-				head.ID, head.Label, human(float64(head.Mem))))
+				head.ID, head.Label, human(float64(head.Mem)))
+			if head.ExclusiveMemory {
+				text = fmt.Sprintf("%s (%s) is waiting on the host with no leases running: %s; other jobs may now pass it.",
+					head.ID, head.Label, reason)
+			}
+			c.post("agent-coord", head.Agent, text)
 			changed = true
 		}
 		if !head.SizeTold && (kind == "mem" || kind == "available") && c.oversized(head) != "" {
@@ -487,6 +507,7 @@ type projCacheEntry struct {
 }
 
 type admitCache struct {
+	yielding    *Lease // stuck measurement, for this backfill pass only
 	snap        *leaseSnapshot
 	overruns    map[*Lease][]*Lease
 	projections map[*Lease]projCacheEntry
@@ -516,6 +537,9 @@ func (ac *admitCache) invalidate() {
 func (ac *admitCache) isStuck(c *Coordinator, req *Lease) bool {
 	if ac == nil {
 		return c.stuck(req)
+	}
+	if ac.yielding == req {
+		return true
 	}
 	if ac.stuck == nil {
 		ac.stuck = make(map[*Lease]bool, 8)
@@ -1036,6 +1060,10 @@ func (c *Coordinator) mayPassCached(req *Lease, cache *admitCache) bool {
 	} else {
 		ahead = queue
 	}
+	skippedMeasurement := len(ahead) > 0 && ahead[0].ExclusiveMemory && cache.isStuck(c, ahead[0])
+	if skippedMeasurement {
+		ahead = ahead[1:]
+	}
 	if len(ahead) == 0 {
 		return true
 	}
@@ -1103,7 +1131,7 @@ func (c *Coordinator) mayPassCached(req *Lease, cache *admitCache) bool {
 		return hold("lock-owning head waits for capacity")
 	}
 	tiny := reqCores <= BackfillCores && req.Mem <= BackfillMem && len(req.Disk) == 0
-	if skippedStuck {
+	if skippedStuck || skippedMeasurement {
 		return tiny || hold("ordering behind a stuck head")
 	}
 	// The window bounds how long passing jobs can postpone the head's cores;

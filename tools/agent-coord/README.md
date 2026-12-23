@@ -1145,7 +1145,12 @@ command and `--max-wait` so a busy host does not hold up the line indefinitely.
     really holds, at most its size): the memory is held outside the line, so
     holding others back gains it nothing. Its owner is told once, and it takes
     its turn again as soon as it would fit. Plain `--exclusive` requests are
-    never stuck. Once a stuck request is skipped, the existing ordering rules
+    never stuck. An `--exclusive-memory` head yields after two continuous
+    minutes with no running leases if CPU use, a VM, pressure, available RAM
+    or commit still prevents it starting. This also applies after the
+    30-minute exclusive pass window. Each follower must pass its own admission
+    checks. Time waiting for an existing holder does not count.
+    Once a stuck request is skipped, the existing ordering rules
     behind it remain: only tiny jobs (at most 1 core/1 GB, no disk) may pass
     the next capacity-blocked request without a named lock.
 

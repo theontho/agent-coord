@@ -72,6 +72,17 @@ func (c *Coordinator) recordMemory(s Sample, at float64) {
 	c.memorySample = m
 }
 
+// measurementBlock names a host condition with no predictable end time.
+func (c *Coordinator) measurementBlock(req *Lease) string {
+	if kind, _ := c.pressureHold(req); kind != "" || c.measurementBusy() != "" {
+		return "waiting for host conditions to improve; checked each tick"
+	}
+	if c.available != nil && req.Mem > c.liveMemory(req).room() {
+		return "waiting for available memory; checked each tick"
+	}
+	return ""
+}
+
 func (c *Coordinator) measurementBusy() string {
 	if len(c.vms) != 0 {
 		return "--exclusive-memory needs an idle host; wait for the VM workload to end"

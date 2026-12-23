@@ -120,7 +120,8 @@ type Lease struct {
 	FrozenHow  string         `json:"frozen_how,omitempty"`
 	FrozenPIDs map[int]string `json:"frozen_pids,omitempty"`
 
-	atMin bool // planning only: a backfilled request starts at its MIN
+	measurementBlockedSince *float64 // uninterrupted host wait at the front, with no leases
+	atMin                   bool     // planning only: a backfilled request starts at its MIN
 }
 
 // Usage tracks how a lease used an exclusive resource.

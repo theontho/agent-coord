@@ -28,6 +28,81 @@ func measurementRequest() map[string]any {
 	return m("cores", 8, "mem", 9*GiB, "exclusive", true, "exclusive_memory", true, "scoped", true, "expect", nil)
 }
 
+func TestBlockedMeasurementYieldsToFittingWork(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		sample Sample
+	}{
+		{"live RAM", Sample{Available: 9*GiB + GiB/2, CommitAvailable: 12 * GiB}},
+		{"commit", Sample{Available: 12 * GiB, CommitAvailable: 9*GiB + GiB/2}},
+		{"three busy cores", Sample{Available: 12 * GiB, CommitAvailable: 12 * GiB, Busy: 3}},
+		{"VM", Sample{Available: 12 * GiB, CommitAvailable: 12 * GiB, VMs: []VM{{PID: 1234, Mem: GiB}}}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := memoryFixture(t, "windows", &tt.sample)
+			head := f.ask(8, measurementRequest())
+			assertState(t, head, "waiting")
+			work := f.ask(3, m("mem", GiB))
+			assertState(t, work, "waiting")
+			f.clock.advance(StuckAfter - 1)
+			assertEq(t, f.poll(work), "waiting")
+			f.clock.advance(1)
+			f.c.Tick()
+			assertEq(t, f.poll(work), "granted")
+			assertEq(t, f.poll(head), "waiting")
+			f.release(work)
+			f.clock.advance(ExclusivePassWindow + 1)
+			tiny := f.ask(1, m("mem", 100*MiB))
+			assertState(t, tiny, "granted")
+			assertEq(t, messagesTo(f, "a", "other jobs may now pass"), 1)
+			tt.sample = Sample{Available: 12 * GiB, CommitAvailable: 12 * GiB}
+			f.setBusy(0)
+			f.c.Tick()
+			assertEq(t, f.poll(head), "waiting")
+			f.release(tiny)
+			assertEq(t, f.poll(head), "granted")
+		})
+	}
+}
+
+func TestBlockedMeasurementDoesNotCountTimeBehindHolder(t *testing.T) {
+	s := Sample{Available: 9*GiB + GiB/2, CommitAvailable: 12 * GiB}
+	f := memoryFixture(t, "windows", &s)
+	holder := f.ask(1)
+	head := f.ask(8, measurementRequest())
+	f.clock.advance(ExclusivePassWindow + 1)
+	one := f.ask(3)
+	two := f.ask(1, m("mem", 100*MiB))
+	f.release(holder)
+	assertEq(t, f.poll(one), "waiting")
+	assertEq(t, f.poll(two), "waiting")
+	f.clock.advance(StuckAfter)
+	f.c.Tick()
+	assertEq(t, f.poll(head), "waiting")
+	assertEq(t, f.poll(one), "granted")
+	assertEq(t, f.poll(two), "granted")
+}
+
+func TestBlockedMeasurementDoesNotBypassPressureForFollowers(t *testing.T) {
+	s := Sample{Available: 12 * GiB, Pressure: &HostPressure{Memory: &PSI{Some10: 30, someTotal: ptr(uint64(1))}, IO: &PSI{}}}
+	f := memoryFixture(t, "linux", &s)
+	head := f.ask(8, measurementRequest())
+	f.clock.advance(ExclusivePassWindow + 1)
+	assertState(t, f.ask(3), "waiting")
+	assertState(t, f.ask(1, m("mem", 100*MiB)), "granted")
+	assertEq(t, f.poll(head), "waiting")
+}
+
+func TestExclusiveMemoryQuietHostCapBoundary(t *testing.T) {
+	s := Sample{Available: 10593464320, Pressure: &HostPressure{Memory: &PSI{someTotal: ptr(uint64(1))}, IO: &PSI{}}}
+	f := memoryFixture(t, "linux", &s)
+	f.c.config.ExclusiveMemoryReserveMiB = 512
+	probe := measurementRequest()
+	assertEq(t, f.check(probe), true)
+	probe["mem"] = 10 * GiB
+	assertEq(t, f.check(probe), false)
+}
+
 func TestExclusiveMemoryIdleAndLoaded(t *testing.T) {
 	// Replay the last quiet pre-run sample from a 16 GB Linux host.
 	s := Sample{Available: 10414731264, Busy: 0.02, Pressure: &HostPressure{

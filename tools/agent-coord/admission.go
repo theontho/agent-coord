@@ -796,6 +796,10 @@ func (c *Coordinator) liveMemory(req *Lease) liveMemory {
 // at most its size. Plain --exclusive requests wait for every lease anyway
 // and keep their own rules.
 func (c *Coordinator) stuck(req *Lease) bool {
+	if req.ExclusiveMemory {
+		return len(c.State.Leases) == 0 && req.measurementBlockedSince != nil &&
+			c.now()-*req.measurementBlockedSince >= StuckAfter && c.measurementBlock(req) != ""
+	}
 	if req.Exclusive || c.available == nil {
 		return false
 	}
