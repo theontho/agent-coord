@@ -275,6 +275,17 @@ func TestLimitedFallsBackWithoutAUserBus(t *testing.T) {
 	}
 }
 
+func TestExclusiveMemoryNeverFallsBackToAnUncappedCommand(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	setConst(t, &ConfigFile, filepath.Join(t.TempDir(), "config.toml"))
+	writeFile(t, ConfigFile, "memory_high = 0\n")
+	cmd := limited([]string{"true"}, 2, 100*MiB, SpawnOptions{RequireCap: true})
+	if cmd[0] != "systemd-run" || !contains(cmd, "MemoryHigh=94371840") ||
+		!contains(cmd, "MemoryMax=104857600") || !contains(cmd, "MemorySwapMax=0") {
+		t.Fatalf("missing measurement limits: %v", cmd)
+	}
+}
+
 func TestShellQuoteAndPrintable(t *testing.T) {
 	if got := shellQuote("it's"); got != `'it'"'"'s'` {
 		t.Fatal(got)

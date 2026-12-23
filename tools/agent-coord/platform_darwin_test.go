@@ -189,6 +189,10 @@ func TestDarwinMemAvailable(t *testing.T) {
 	if got, want := darwinMemAvailable(s, page), (1000+5000+250)*page; got != want {
 		t.Fatalf("darwinMemAvailable = %d, want %d", got, want)
 	}
+	s.SpeculativeCount = 500 // already in FreeCount as well as ExternalPageCount
+	if got, want := darwinMemAvailable(s, page), (1000+4500+250)*page; got != want {
+		t.Fatalf("with speculative cache = %d, want %d", got, want)
+	}
 	// Never regresses below free + inactive when inactive exceeds file-backed + purgeable.
 	busy := vmStatistics64{FreeCount: 1000, InactiveCount: 4000, ExternalPageCount: 2500, PurgeableCount: 100}
 	if got, want := darwinMemAvailable(busy, page), (1000+4000)*page; got != want {

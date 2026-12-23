@@ -78,7 +78,10 @@ func (c *Coordinator) admitPass() bool {
 			}
 			changed = true
 		}
-		if !head.StuckTold && cache.isStuck(c, head) {
+		if c.trackMeasurementWaits(cache) {
+			changed = true
+		}
+		if !head.ExclusiveMemory && !head.StuckTold && cache.isStuck(c, head) {
 			head.StuckTold = true
 			c.post("agent-coord", head.Agent, fmt.Sprintf(
 				"%s (%s) needs %s, more than would be available even if every lease ended; "+
@@ -487,6 +490,7 @@ type projCacheEntry struct {
 }
 
 type admitCache struct {
+	yielding    map[*Lease]bool // stuck measurements, for this backfill pass only
 	snap        *leaseSnapshot
 	overruns    map[*Lease][]*Lease
 	projections map[*Lease]projCacheEntry
@@ -516,6 +520,9 @@ func (ac *admitCache) invalidate() {
 func (ac *admitCache) isStuck(c *Coordinator, req *Lease) bool {
 	if ac == nil {
 		return c.stuck(req)
+	}
+	if ac.yielding[req] {
+		return true
 	}
 	if ac.stuck == nil {
 		ac.stuck = make(map[*Lease]bool, 8)
@@ -1004,7 +1011,7 @@ func (c *Coordinator) backfillCached(head *Lease, cache *admitCache) bool {
 // mayPass says whether req (which fits now) may start ahead of the requests
 // before it in line (the whole line, for a check).
 //
-//   - Plain --exclusive requests never overtake.
+//   - Exclusive requests may only pass stuck requests.
 //   - An --exclusive request waits for every lease to end, so a small one
 //     only delays it by its own run time: small ones pass it until it has
 //     waited ExclusivePassWindow.
@@ -1044,7 +1051,12 @@ func (c *Coordinator) mayPassCached(req *Lease, cache *admitCache) bool {
 		return false
 	}
 	if req.Exclusive {
-		return hold("exclusive requests never overtake")
+		for _, x := range ahead {
+			if !cache.isStuck(c, x) {
+				return hold("exclusive requests may only pass stuck requests")
+			}
+		}
+		return true
 	}
 	if len(req.Locks) > 0 {
 		ordered := c.lockOrderNamesCached(req, ahead, cache)
@@ -1058,14 +1070,6 @@ func (c *Coordinator) mayPassCached(req *Lease, cache *admitCache) bool {
 					return hold("lock order behind " + id)
 				}
 			}
-		}
-	}
-	now := c.now()
-	reqCores := c.cpuClaim(req)
-	small := reqCores <= SmallCores && req.Mem <= SmallMem && len(req.Disk) == 0
-	for _, x := range ahead {
-		if x.Exclusive && !(small && now-x.Asked < ExclusivePassWindow && !intersects(req.Locks, x.Locks)) {
-			return hold("exclusive pass window or size limit")
 		}
 	}
 	skippedStuck := false
@@ -1086,6 +1090,14 @@ func (c *Coordinator) mayPassCached(req *Lease, cache *admitCache) bool {
 	}
 	if len(ahead) == 0 {
 		return true
+	}
+	now := c.now()
+	reqCores := c.cpuClaim(req)
+	small := reqCores <= SmallCores && req.Mem <= SmallMem && len(req.Disk) == 0
+	for _, x := range ahead {
+		if x.Exclusive && !(small && now-x.Asked < ExclusivePassWindow && !intersects(req.Locks, x.Locks)) {
+			return hold("exclusive pass window or size limit")
+		}
 	}
 	if req.Priority == "" {
 		if allowed, reason := c.sparesPriorityCached(req, ahead, cache); !allowed {

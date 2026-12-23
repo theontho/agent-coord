@@ -22,7 +22,7 @@ import (
 const helpText = `agent-coord - share this computer's CPU and RAM between agents, and message them
 
 QUOTA
-  agent-coord check [--io] [--cores N|MIN:MAX] [--mem SIZE] [--peak SIZE] [--exclusive | --exclusive-lock NAME]
+  agent-coord check [--io] [--cores N|MIN:MAX] [--mem SIZE] [--peak SIZE] [--exclusive | --exclusive-memory | --exclusive-lock NAME]
       Exit 0 if a lease that size would start now, else 1 with the reason
       and when it would be expected to start if it joined the line now (an
       estimate). --json adds free cores and memory, the line's length and
@@ -38,7 +38,7 @@ QUOTA
       the backfill verdict, fair share, the expected start, and what would
       let it start now (a smaller --mem from its label's learned estimate,
       --cores MIN:MAX, another host).
-  agent-coord run [--io] [--cores N|MIN:MAX] [--mem SIZE] [--peak SIZE] --label TEXT [--exclusive | --exclusive-lock NAME]
+  agent-coord run [--io] [--cores N|MIN:MAX] [--mem SIZE] [--peak SIZE] --label TEXT [--exclusive | --exclusive-memory | --exclusive-lock NAME]
                   [--headroom N] [--expect D] [--max-wait D] [--priority ship]
                   [--detach --unit NAME] [--shared-tmp] [--tmpfs SIZE] [--disk-slot SIZE|slotN [--keep]] [--core-dumps] [--jobserver] [--ports N] [--idle]
                   [--notify-on-fail AGENT|all] [--notify-signal] [--oom-retry[=N]] [--project NAME] -- CMD ...
@@ -149,6 +149,12 @@ QUOTA
                 then keep new ones waiting until this one ends. Small requests
                 (<= 2 cores, 6G, no disk) may still start while it waits, for
                 its first 30 min of waiting only.
+  --exclusive-memory
+                Short, isolated measurement with a hard --mem cap (Linux
+                systemd or Windows). Requires an idle host and a fresh
+                memory sample; no --peak, idle backfill or demotion. Keeps
+                the normal total capacity but uses a smaller live reserve
+                (exclusive_memory_reserve_mib). Check with --explain first.
   --exclusive-lock NAME
                 Exclusive on resource NAME only (e.g. gpu, for a GPU timing
                 run): holds NAME like --lock, waits until nobody else holds it,
@@ -450,6 +456,7 @@ type Args struct {
 	AutoCores, AutoMem bool // not given: the service picks them (autosize.go)
 
 	IO, Exclusive, Reserve, AllowArchive, Detach, SharedTmp, CoreDumps bool
+	ExclusiveMemory                                                    bool
 	NotifyOnFail                                                       string
 	JSON, All, Force                                                   bool
 
@@ -677,6 +684,7 @@ func optionsFor(action string) ([]option, []string) {
 		)
 		if action != "hold" {
 			opts = append(opts,
+				flagOpt("--exclusive-memory", func(a *Args) *bool { return &a.ExclusiveMemory }),
 				choiceOpt("--priority", Priorities, func(a *Args) *string { return &a.Priority }),
 				option{name: "--disk-slot", set: func(a *Args, v string) error {
 					v = strings.TrimSpace(v)
@@ -1053,6 +1061,12 @@ func parseArgs(argv []string) (*Args, error) {
 func validate(a *Args) error {
 	perr := func(msg string) error { return &usageError{"agent-coord", msg} }
 	isLease := a.Action == "run" || a.Action == "hold" || a.Action == "check"
+	if a.ExclusiveMemory {
+		if a.Mem == nil || *a.Mem < 16*MiB || a.Peak != nil || a.IO || a.Reserve || a.FromReservation != "" {
+			return perr("--exclusive-memory needs explicit --mem of at least 16M and no --peak, --io, --reserve or --from-reservation")
+		}
+		a.Exclusive = true
+	}
 	if a.Reserve && !a.IO && isLease && (a.Cores == nil || a.Mem == nil) {
 		return perr("--reserve needs --cores and --mem")
 	}
@@ -1399,7 +1413,7 @@ func leaseRequest(a *Args, pid int) map[string]any {
 	}
 	return map[string]any{"op": "acquire", "agent": a.Agent, "cwd": dir, "pid": pid,
 		"cores": a.cores(), "max_cores": nilOr(a.MaxCores), "mem": a.mem(), "label": a.Label, "io": a.IO,
-		"exclusive": a.Exclusive, "locks": orEmpty(a.Lock),
+		"exclusive": a.Exclusive, "exclusive_memory": a.ExclusiveMemory, "locks": orEmpty(a.Lock),
 		"exclusive_locks": orEmpty(a.ExclusiveLock), "headroom": a.Headroom,
 		"expect": nilOr(a.Expect), "disk": disk, "reserve": a.Reserve,
 		"priority": nilIfEmpty(a.Priority), "repo": repo, "project": nilIfEmpty(a.Project),
@@ -1498,13 +1512,22 @@ func checkRequest(a *Args) map[string]any {
 		agent = defaultAgent()
 	}
 	return map[string]any{"op": "check", "cores": a.cores(), "max_cores": nilOr(a.MaxCores), "mem": a.mem(), "io": a.IO,
-		"exclusive": a.Exclusive, "locks": orEmpty(a.Lock),
+		"exclusive": a.Exclusive, "exclusive_memory": a.ExclusiveMemory, "locks": orEmpty(a.Lock),
 		"exclusive_locks": orEmpty(a.ExclusiveLock), "headroom": a.Headroom,
 		"agent": agent, "label": a.Label, "expect": nilOr(a.Expect), "disk": disk,
 		"priority": nilIfEmpty(a.Priority), "peak": nilOr(a.Peak),
 		"project": nilIfEmpty(a.Project), "repo": nilIfEmpty(a.Repo), "client": ClientVersion,
 		"resizable":      a.MaxCores != nil && hasScopesFn(),
+		"scoped":         a.ExclusiveMemory && goos == "linux" && hasScopesFn(),
 		"disk_slot_size": nilOr(a.DiskSlotSize), "disk_slot_req": nilIfEmpty(a.DiskSlotReq)}
+}
+
+func checkReply(a *Args, req map[string]any) (map[string]any, error) {
+	r, err := request(req)
+	if err == nil && a.ExclusiveMemory && !truthy(r["exclusive_memory"]) {
+		return nil, fail("agent-coord: the service does not support --exclusive-memory")
+	}
+	return r, err
 }
 
 func cmdCheck(a *Args) (int, error) {
@@ -1521,7 +1544,7 @@ func cmdCheck(a *Args) (int, error) {
 	if a.Explain {
 		req["explain"] = true
 	}
-	reply, err := request(req)
+	reply, err := checkReply(a, req)
 	if err != nil {
 		return 0, err
 	}
@@ -1850,6 +1873,9 @@ func cmdStatus(a *Args) error {
 		flag := ""
 		if truthy(x["exclusive"]) {
 			flag = " EXCLUSIVE"
+		}
+		if truthy(x["exclusive_memory"]) {
+			flag += "-MEMORY"
 		}
 		if truthy(x["exclusive_locks"]) {
 			flag += " EXCLUSIVE-ON " + strings.Join(strList(x["exclusive_locks"]), ",")

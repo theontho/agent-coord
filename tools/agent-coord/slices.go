@@ -113,10 +113,11 @@ func parseSystemdVersion(out string) int {
 
 // limitOptions are a lease unit's properties beyond its size.
 type limitOptions struct {
-	scope       bool   // a scope (else a service)
-	idle        bool   // run --idle: CPU only when the project's other leases leave it
-	allowedCPUs string // cpuset pin when cpuset is delegated (e.g. "0-3")
-	share       int    // a CPUWeight in place of the quota (sharing.go); 0: the quota
+	scope           bool // a scope (else a service)
+	exclusiveMemory bool
+	idle            bool   // run --idle: CPU only when the project's other leases leave it
+	allowedCPUs     string // cpuset pin when cpuset is delegated (e.g. "0-3")
+	share           int    // a CPUWeight in place of the quota (sharing.go); 0: the quota
 }
 
 // systemdLimits are a lease unit's properties: its CPU and memory caps
@@ -130,7 +131,11 @@ func systemdLimits(cores float64, mem int64, o limitOptions) []string {
 		out = out[2:]
 	}
 	// memory_high in the config: the share of --mem where reclaim starts.
-	if high := int64(float64(mem/10) * 10 * loadConfig(ConfigFile).MemoryHigh); high > 0 && high < mem {
+	fraction := loadConfig(ConfigFile).MemoryHigh
+	if o.exclusiveMemory && (fraction == 0 || fraction > 0.9) {
+		fraction = 0.9 // the smaller live reserve relies on early reclaim
+	}
+	if high := int64(float64(mem/10) * 10 * fraction); high > 0 && high < mem {
 		out = append(out, "-p", fmt.Sprintf("MemoryHigh=%d", high))
 	}
 	out = append(out, "-p", "MemorySwapMax=0")

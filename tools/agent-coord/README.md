@@ -493,7 +493,8 @@ avg10 values and `status --json` has them all under `pressure` (`host`, with
   `psi=0`) there is no reading: admission and leases behave as before, and
   `status --json` has `"pressure": null`. `pressure = false` turns holding
   and pausing off (paused leases resume at once); the readings are still
-  shown.
+  shown. The Linux `--exclusive-memory` measurement mode below always
+  requires fresh PSI readings, even if ordinary pressure holding is off.
 - PSI trigger file descriptors are not used: the kernel lets unprivileged
   users create triggers only with windows in multiples of 2 s (older kernels,
   before about 6.5, needed `CAP_SYS_RESOURCE` for any), the tick's own
@@ -784,10 +785,62 @@ Whole-machine `--exclusive` stops every other job, so it is kept short:
 - `agent-coord demote ID [--headroom N]` does that at once, e.g. from the
   holder or a supervisor.
 
+### Measuring a job under a hard RAM cap
+
+For a short measurement on an otherwise idle Linux or Windows host:
+
+```sh
+agent-coord check --exclusive-memory --cores 8 --mem 9G --explain
+agent-coord run --exclusive-memory --cores 8 --mem 9G --label "memory trial" \
+    --expect 20m --max-wait 5m -- ./benchmark
+```
+
+`--exclusive-memory` is a whole-machine request. It needs an explicit
+`--mem` of at least 16 MiB. It counts the entire cap, never `--peak`, a
+learned estimate, swap space or measured overcommit. No other lease or
+detected VM may be running. Both the latest and smoothed host CPU readings
+must be at most two busy cores. The host sample must be fresh (at most
+five seconds old). The ordinary capacity limit (RAM minus the host reserve)
+still applies. Only the **additional space left in available RAM** changes:
+10% of physical RAM, between 1.5 and 4 GiB, unless overridden below.
+
+- Linux requires a systemd user scope or managed service with the cgroup v2
+  memory controller. `MemoryMax` is the cap, `MemorySwapMax` is zero and
+  `MemoryHigh` starts reclaim at 90% or earlier, even if `memory_high` would
+  normally disable it. Two successive PSI readings must show low current
+  stalls: the increase in memory `some total` divided by elapsed time,
+  and memory `some` and `full` avg10, must each be at most 10%; IO `full`
+  avg10 must be at most 20%. Lower configured thresholds still apply.
+  Old swap use alone never blocks admission. The service checks again each
+  tick. An expected start based on a holder's end is not a pressure timer.
+- Windows requires a job object. Both immediately reusable physical RAM
+  (including standby pages) and available commit must cover the cap plus
+  the reserve, which is always at least 1.5 GiB. Do not add cache to
+  `available`: the OS already counted it.
+- macOS samples usage rather than enforcing a kernel cap. This mode is
+  unavailable there. The ordinary estimate already includes file-backed
+  cache; speculative pages count only once.
+
+On a dedicated Linux measurement host, the top-level config setting
+`exclusive_memory_reserve_mib = 512` allows a smaller buffer **at the hard
+cap**. The service still leaves at least 1.5 GiB at the 90% reclaim point.
+For example, 9 GiB requires at least 9.6 GiB available; 10 GiB requires
+10.5 GiB. Reclaim can slow the job and outside allocations can still exhaust
+that buffer. Keep the default on shared hosts. This setting never affects
+ordinary leases or plain `--exclusive`.
+
+As for `--exclusive`, `--expect` over one hour is refused. Unlike plain
+`--exclusive`, an admitted measurement cannot be demoted or lend capacity
+while idle. Finish it promptly: `--expect` is not a timeout. Use a bounded
+command and `--max-wait` so a busy host does not hold up the line indefinitely.
+
 ## How admission works
 
-- Capacity is all cores, and RAM minus 4 GB kept for the desktop and the agents
-  themselves.
+- Capacity is all cores, and RAM minus 4 GiB kept for the desktop and the agents
+  themselves (`AGENT_COORD_RESERVE_MEM` in the service overrides that fixed
+  amount). The capacity and available-memory checks are separate limits,
+  not two deductions from the same number. `check --explain` shows the
+  live reserve, warming growth and shortfall in MiB.
 - **CPU is admitted on measured use**: host-wide busy cores (smoothed over ~10 s),
   plus each non-IO lease started in the last minute at its full size while it ramps up.
   `--exclusive-lock` leases, and elastic leases at their grant, count once:
@@ -1084,7 +1137,7 @@ Whole-machine `--exclusive` stops every other job, so it is kept short:
     waits for every lease to end anyway, so a small one only adds its own run
     time; after the window nothing new starts past it, so its wait is bounded
     by 30 minutes plus the longest lease already running. Nothing bigger passes
-    it, and exclusive requests never overtake anything.
+    it, and exclusive requests can pass only stuck requests.
 
   - **Past a stuck request**, any request that fits may start, in order. A
     request is stuck once it has waited 2 minutes short of actually available
@@ -1092,7 +1145,19 @@ Whole-machine `--exclusive` stops every other job, so it is kept short:
     really holds, at most its size): the memory is held outside the line, so
     holding others back gains it nothing. Its owner is told once, and it takes
     its turn again as soon as it would fit. Plain `--exclusive` requests are
-    never stuck. Once a stuck request is skipped, the existing ordering rules
+    never stuck. Each queued `--exclusive-memory` request yields after two
+    continuous minutes with no running leases if CPU use (including a
+    fraction of a core when it needs all cores), a VM, pressure, available RAM
+    or commit still prevents it starting. This also applies after the
+    30-minute exclusive pass window. Each follower must pass its own admission
+    checks. Time waiting for an existing holder does not count. Once a
+    measurement yields, later arrivals can also pass while outside load
+    still blocks it. If ending the passing jobs would free enough measured
+    CPU and memory, the measurement takes its place again and waits for
+    those jobs to finish. This includes CPU used by one-core jobs, so a
+    stream of small jobs does not keep the host looking busy after outside
+    work ends.
+    Once a stuck request is skipped, the existing ordering rules
     behind it remain: only tiny jobs (at most 1 core/1 GB, no disk) may pass
     the next capacity-blocked request without a named lock.
 
@@ -1121,7 +1186,10 @@ Whole-machine `--exclusive` stops every other job, so it is kept short:
   (`null`, with `expected_note`) for a request that would not fit even if
   every lease ended (a lock held without expiry, memory or disk held
   outside leases, a stuck request) or that would start more than
-  `backfill_window` (24 hours) ahead.
+  `backfill_window` (24 hours) ahead. A measurement waiting on host
+  conditions with no other leases has no predictable start. Until it yields,
+  requests held behind it report the same `expected_note` and unknown start.
+  Ordinary and plain `--exclusive` requests still use reservation estimates.
 
   **Why is it waiting?** `agent-coord why ID` (a waiting request) and
   `agent-coord check ... --explain` (a probe) evaluate every rule on its
@@ -1369,6 +1437,7 @@ grow_demand = 0.75       # (0..1]: grow while using at least this share of the g
 grow_margin = 1          # 0..64 cores kept free beyond a project's share when growing
 share_cpu = false        # true: weights instead of quotas (see "Sharing CPU by weight", Linux)
 memory_high = 0.9        # 0..1: share of --mem where a lease is throttled (0 or 1: never; Linux)
+# exclusive_memory_reserve_mib = 2048  # 512..4096; omit for 10% of RAM clamped to 1.5..4 GiB; --exclusive-memory only
 short_pass = false       # true: jobs whose label always ends within 2 min may pass a waiting head
 lease_cpu_weight = 20    # 1..10000: CPUWeight of leases.slice (Linux); agent CLIs have 100
 agents_memory_low = 0.20 # 0..0.50: fraction of RAM protected on agents.slice via MemoryLow (0 disables)

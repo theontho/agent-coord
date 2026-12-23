@@ -37,6 +37,8 @@ type ElasticConfig struct {
 	ShareCPU   float64
 	ShortPass  float64 // 0 or 1: short jobs may pass a waiting head (sharing.go)
 	MemoryHigh float64
+	// Zero (unset) selects a RAM-based reserve for --exclusive-memory only.
+	ExclusiveMemoryReserveMiB float64
 	// AgentsMemoryLow is the fraction of physical RAM protected for
 	// agents.slice via MemoryLow (Linux; default 0.20, capped at 0.50 so
 	// protection stays well under RAM; 0 disables).
@@ -111,14 +113,15 @@ type configSetting struct {
 var booleanSettings = map[string]bool{"backfill_shortest_first": true}
 
 var configSettings = map[string]configSetting{
-	"default_weight":  {0, 1000, true, func(c *ElasticConfig) *float64 { return &c.DefaultWeight }},
-	"resize_interval": {0, 3600, false, func(c *ElasticConfig) *float64 { return &c.ResizeInterval }},
-	"idle_fraction":   {0, 1, false, func(c *ElasticConfig) *float64 { return &c.IdleFraction }},
-	"idle_after":      {0, 86400, false, func(c *ElasticConfig) *float64 { return &c.IdleAfter }},
-	"idle_target_use": {0, 1, true, func(c *ElasticConfig) *float64 { return &c.IdleTargetUse }},
-	"grow_demand":     {0, 1, true, func(c *ElasticConfig) *float64 { return &c.GrowDemand }},
-	"grow_margin":     {0, 64, false, func(c *ElasticConfig) *float64 { return &c.GrowMargin }},
-	"lock_delay":      {0, MaxLockDelay, false, func(c *ElasticConfig) *float64 { return &c.LockDelay }},
+	"exclusive_memory_reserve_mib": {512, 4096, false, func(c *ElasticConfig) *float64 { return &c.ExclusiveMemoryReserveMiB }},
+	"default_weight":               {0, 1000, true, func(c *ElasticConfig) *float64 { return &c.DefaultWeight }},
+	"resize_interval":              {0, 3600, false, func(c *ElasticConfig) *float64 { return &c.ResizeInterval }},
+	"idle_fraction":                {0, 1, false, func(c *ElasticConfig) *float64 { return &c.IdleFraction }},
+	"idle_after":                   {0, 86400, false, func(c *ElasticConfig) *float64 { return &c.IdleAfter }},
+	"idle_target_use":              {0, 1, true, func(c *ElasticConfig) *float64 { return &c.IdleTargetUse }},
+	"grow_demand":                  {0, 1, true, func(c *ElasticConfig) *float64 { return &c.GrowDemand }},
+	"grow_margin":                  {0, 64, false, func(c *ElasticConfig) *float64 { return &c.GrowMargin }},
+	"lock_delay":                   {0, MaxLockDelay, false, func(c *ElasticConfig) *float64 { return &c.LockDelay }},
 }
 
 // scheduleSettings are the line's settings (schedule.go), read like the others.

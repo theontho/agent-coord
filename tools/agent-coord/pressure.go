@@ -27,7 +27,8 @@ package main
 // windows in multiples of 2 s (older kernels, before about 6.5, needed
 // CAP_SYS_RESOURCE for any), the tick's own period, so the service samples
 // instead, on every kernel with PSI. Without PSI (macOS, Windows, kernels without it or
-// booted with psi=0) there is no reading and nothing here acts.
+// booted with psi=0) there is no reading. Only --exclusive-memory on
+// Linux requires PSI.
 
 import (
 	"fmt"
@@ -47,6 +48,8 @@ type PSI struct {
 	Full10  float64 `json:"full_avg10"`
 	Full60  float64 `json:"full_avg60"`
 	Full300 float64 `json:"full_avg300"`
+
+	someTotal *uint64 // cumulative stall microseconds, for deltas between host samples
 }
 
 // HostPressure is the host's PSI (nil fields where unreadable) and that of
@@ -95,6 +98,11 @@ func parsePSI(data []byte) (*PSI, bool) {
 			k, v, ok := strings.Cut(f, "=")
 			if !ok {
 				return nil, false
+			}
+			if fields[0] == "some" && k == "total" {
+				if us, err := strconv.ParseUint(v, 10, 64); err == nil {
+					p.someTotal = &us
+				}
 			}
 			i := map[string]int{"avg10": 0, "avg60": 1, "avg300": 2}
 			if n, known := i[k]; known {
@@ -224,6 +232,11 @@ func tinyRequest(req *Lease) bool {
 
 // pressureHold is (kind, reason) req waits for pressure, or "" kind.
 func (c *Coordinator) pressureHold(req *Lease) (string, string) {
+	if req.ExclusiveMemory {
+		if kind, reason := c.measurementHold(); kind != "" {
+			return kind, reason
+		}
+	}
 	if !c.pressureOn() {
 		return "", ""
 	}
@@ -233,8 +246,8 @@ func (c *Coordinator) pressureHold(req *Lease) (string, string) {
 		return "io-pressure", fmt.Sprintf("host io pressure (full avg10 %.1f%%) is above %s%%", io.Full10, g(p.HoldIO))
 	}
 	if mem := c.memPSI(); mem.Some10 > p.HoldMemory && !tiny {
-		return "mem-pressure", fmt.Sprintf("host memory pressure (some avg10 %.1f%%) is above %s%%",
-			mem.Some10, g(p.HoldMemory))
+		return "mem-pressure", fmt.Sprintf("host memory pressure (some avg10 %.1f%%) is above %s%% (full %.1f%%); rechecked each tick, not a cooldown",
+			mem.Some10, g(p.HoldMemory), mem.Full10)
 	}
 	if tiny {
 		return "", ""
@@ -267,7 +280,7 @@ func (c *Coordinator) pressureRule(req *Lease) Rule {
 	}
 	if kind, reason := c.pressureHold(req); kind != "" {
 		rule.OK, rule.Detail = false, reason
-		if !tinyRequest(req) {
+		if !tinyRequest(req) && !req.ExclusiveMemory {
 			rule.Detail += fmt.Sprintf("; requests up to %s core and %s still start",
 				g(PressureTinyCores), human(float64(PressureTinyMem)))
 		}

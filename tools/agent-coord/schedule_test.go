@@ -179,6 +179,53 @@ func TestExpectedStartsBehindTwoHolders(t *testing.T) {
 	assertEq(t, ok["expected_in"], 0.0)
 }
 
+func TestHostBlockedHeadStaysInFollowerPlan(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		request     map[string]any
+		measurement bool
+	}{
+		{"ordinary", m("mem", 9*GiB), false},
+		{"plain exclusive", m("mem", 9*GiB, "exclusive", true), false},
+		{"measurement", measurementRequest(), true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := Sample{Available: 9*GiB + GiB/2, CommitAvailable: 12 * GiB}
+			f := memoryFixture(t, "windows", &s)
+			head := f.ask(8, tt.request)
+			follower := f.ask(3, m("mem", 4*GiB))
+			assertState(t, head, "waiting")
+			assertState(t, follower, "waiting")
+			if tt.measurement {
+				assertEq(t, follower["expected_start"], nil)
+				assertEq(t, follower["expected_in"], nil)
+				assertContains(t, head["expected_note"], "available memory")
+				assertEq(t, follower["expected_note"], head["expected_note"])
+			} else {
+				assertEq(t, expectedStart(t, follower), f.clock.now()+DefaultExpect)
+			}
+		})
+	}
+}
+
+func TestPressureBlockedMeasurementPropagatesUnknownStartUntilItYields(t *testing.T) {
+	s := Sample{Available: 12 * GiB, Pressure: &HostPressure{
+		Memory: &PSI{Some10: 20, someTotal: ptr(uint64(1))}, IO: &PSI{}}}
+	f := memoryFixture(t, "linux", &s)
+	head := f.ask(8, measurementRequest())
+	follower := f.ask(3)
+	assertState(t, follower, "waiting")
+	assertEq(t, follower["expected_start"], nil)
+	assertContains(t, head["expected_note"], "host conditions")
+	assertEq(t, follower["expected_note"], head["expected_note"])
+	s.Pressure.Memory.Some10 = 0
+	s.Available = 9 * GiB
+	f.clock.advance(StuckAfter)
+	f.clock.advanceMono(2)
+	f.c.Tick()
+	assertEq(t, f.poll(follower), "granted")
+}
+
 func TestExpectedStartUnknownBehindALockWithoutExpiry(t *testing.T) {
 	f := newFixture(t)
 	f.clock.freeze(100000)

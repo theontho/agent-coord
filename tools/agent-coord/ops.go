@@ -157,6 +157,9 @@ func validExpect(v any) bool {
 func knownPriority(p string) bool { return contains(Priorities, p) }
 
 func (c *Coordinator) opAcquire(req map[string]any, agent string) reply {
+	if bad := c.validateExclusiveMemory(req); bad != "" {
+		return errorReply("%s", bad)
+	}
 	if truthy(req["io"]) {
 		withDefaults := map[string]any{"cores": 1.0, "mem": float64(IODefaultMem)}
 		for k, v := range req {
@@ -269,6 +272,7 @@ func (c *Coordinator) opAcquire(req map[string]any, agent string) reply {
 		lease.ExclusiveLocks = scoped
 	}
 	lease.IO = truthy(req["io"])
+	lease.ExclusiveMemory = truthy(req["exclusive_memory"])
 	lease.Reserve = truthy(req["reserve"])
 	lease.Peak = peak
 	if truthy(req["repo"]) {
@@ -505,6 +509,9 @@ func (c *Coordinator) heldLease(id string) *Lease {
 func (c *Coordinator) ticket(id string) reply {
 	if x := c.heldLease(id); x != nil {
 		out := reply{"state": "granted"}
+		if x.ExclusiveMemory {
+			out["exclusive_memory"] = true
+		}
 		if x.MaxCores > 0 { // a MIN:MAX lease: its grant (other replies are as before)
 			out["cores"], out["min_cores"], out["max_cores"] = x.Cores, x.MinCores, x.MaxCores
 			out["elastic"], out["reason"] = x.Elastic, "granted"
@@ -553,6 +560,9 @@ func (c *Coordinator) ticket(id string) reply {
 				reason = fmt.Sprintf("%d request(s) ahead in line; %s", position, reason)
 			}
 			out := reply{"state": "waiting", "reason": reason, "position": position}
+			if x.ExclusiveMemory {
+				out["exclusive_memory"] = true
+			}
 			for k, v := range expectedFields(c.planLine(c.State.Queue[:position+1])[x], c.now()) {
 				out[k] = v
 			}
@@ -783,6 +793,9 @@ func (c *Coordinator) opNotice(req map[string]any, _ string) reply {
 }
 
 func (c *Coordinator) opCheck(req map[string]any, agent string) reply {
+	if bad := c.validateExclusiveMemory(req); bad != "" {
+		return errorReply("%s", bad)
+	}
 	expect, hasExpect := req["expect"]
 	hasExpect = hasExpect && expect != nil
 	if hasExpect && !validExpect(expect) {
@@ -802,7 +815,8 @@ func (c *Coordinator) opCheck(req map[string]any, agent string) reply {
 		defMem = float64(IODefaultMem)
 	}
 	probe := &Lease{Cores: getFloat(req, "cores", 1), IO: io, Mem: int64(getFloat(req, "mem", defMem)),
-		Exclusive: truthy(req["exclusive"]), Locks: c.requestLocks(req, scoped, label),
+		ExclusiveMemory: truthy(req["exclusive_memory"]),
+		Exclusive:       truthy(req["exclusive"]), Locks: c.requestLocks(req, scoped, label),
 		ExclusiveLocks: scoped, Disk: sizeMap(req["disk"]), Expect: seconds, ExpectSource: source,
 		Agent: agent, Label: label}
 	if truthy(req["headroom"]) {
@@ -852,6 +866,9 @@ func (c *Coordinator) opCheck(req map[string]any, agent string) reply {
 		}
 	}
 	out := reply{"ok": reason == "", "reason": nil, "queue": len(c.State.Queue)}
+	if probe.ExclusiveMemory {
+		out["exclusive_memory"] = true
+	}
 	if reason != "" {
 		out["reason"] = reason
 	} else {

@@ -145,7 +145,7 @@ func (c *Coordinator) exclusiveRule(req *Lease) Rule {
 	now := c.now()
 	for _, holder := range c.State.Leases {
 		if holder.Exclusive {
-			if explainSmall(req) && c.exclusiveIdle(holder, "machine", now) {
+			if !holder.ExclusiveMemory && explainSmall(req) && c.exclusiveIdle(holder, "machine", now) {
 				return Rule{Rule: "exclusive", OK: true,
 					Detail: fmt.Sprintf("%s's exclusive lease %s is idle: small requests may run beside it", holder.Agent, holder.ID)}
 			}
@@ -159,6 +159,11 @@ func (c *Coordinator) exclusiveRule(req *Lease) Rule {
 			rule.Holders = append(rule.Holders, c.ruleHolder(x))
 		}
 		return rule
+	}
+	if req.ExclusiveMemory {
+		if reason := c.measurementBusy(); reason != "" {
+			return Rule{Rule: "exclusive", Detail: reason}
+		}
 	}
 	return Rule{Rule: "exclusive", OK: true, Detail: "no exclusive lease in the way"}
 }
@@ -215,18 +220,17 @@ func (c *Coordinator) memoryRule(req *Lease) Rule {
 	reserved := usedMem+need <= mem
 	detail := fmt.Sprintf("need %s: %s free by reservation", human(float64(need)), human(float64(max(mem-usedMem, 0))))
 	if c.available != nil {
-		var growth int64
-		for _, x := range c.warming() {
-			growth += max(0, c.memClaim(x)-c.footprintOf(x.PID))
+		live := c.liveMemory(req)
+		detail += ", " + live.detail(need)
+		reserved = reserved && need <= live.room()
+	}
+	if !req.ExclusiveMemory {
+		if room, over, ok := c.memRoom(nil); ok {
+			detail += fmt.Sprintf(", %s by measured use", human(float64(max(min(room, over), 0))))
+			reserved = reserved || need <= min(room, over)
 		}
-		available := *c.available - ReserveMem - growth
-		detail += fmt.Sprintf(", %s actually available", human(float64(max(available, 0))))
-		reserved = reserved && need <= available
 	}
-	if room, over, ok := c.memRoom(nil); ok {
-		detail += fmt.Sprintf(", %s by measured use", human(float64(max(min(room, over), 0))))
-	}
-	rule := Rule{Rule: "memory", OK: reserved || c.memFits(need, nil), Detail: detail}
+	rule := Rule{Rule: "memory", OK: reserved, Detail: detail}
 	if !rule.OK {
 		rule.Holders = c.topHolders(func(x *Lease) float64 { return float64(c.memClaim(x)) })
 	}

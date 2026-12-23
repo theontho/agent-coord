@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"time"
 )
@@ -672,6 +673,12 @@ func (c *Coordinator) Tick() {
 			watchGPU = true
 		}
 	}
+	// A waiting measurement must distinguish all backfill CPU from outside
+	// load, even for one-core jobs. The PID counters and trees are read for
+	// every lease below, so this adds no host probes.
+	if len(targets) < len(leases) && slices.ContainsFunc(c.State.Queue, func(x *Lease) bool { return x.ExclusiveMemory }) {
+		targets = leases
+	}
 	c.mu.Unlock()
 	now := c.mono()
 	pids := map[int]bool{}
@@ -753,7 +760,7 @@ func (c *Coordinator) Tick() {
 	c.sampleDisk()
 	c.saveLearned(false)
 	c.vms = sample.VMs
-	c.available = ptr(sample.Available)
+	c.recordMemory(sample, stamp)
 	c.cpuPSI = sample.CPUPSI
 	c.pressure = sample.Pressure
 	// Smoothed over ~10 s: a moment's burst shouldn't hold the line.

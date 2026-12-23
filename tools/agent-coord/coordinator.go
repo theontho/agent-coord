@@ -169,10 +169,11 @@ type Coordinator struct {
 	seedPeak map[string]bool  // restored leases with no saved memory peak (#41)
 	oomKills map[string]int64 // largest oom_kill count seen per lease
 
-	vms       []VM
-	busy      float64 // cores busy host-wide (smoothed)
-	available *int64  // memory available, as last measured
-	cpuPSI    *float64
+	vms          []VM
+	busy         float64 // cores busy host-wide (smoothed)
+	available    *int64  // memory available, as last measured
+	memorySample memorySample
+	cpuPSI       *float64
 
 	tel           map[string]*telemetry
 	telGroups     map[string]map[string]bool
@@ -524,7 +525,7 @@ func (c *Coordinator) Prime(s Sample) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.vms = s.VMs
-	c.available = ptr(s.Available)
+	c.recordMemory(s, c.mono())
 	c.cpuPSI = s.CPUPSI
 	c.pressure = s.Pressure
 	c.busy = s.Busy
@@ -1702,6 +1703,7 @@ func sameRun(existing, lease *Lease) bool {
 		existing.Agent == lease.Agent && existing.Label == lease.Label &&
 		existing.Cores == lease.Cores && existing.Mem == lease.Mem &&
 		sameDisk(existing.Disk, lease.Disk) && existing.Exclusive == lease.Exclusive &&
+		existing.ExclusiveMemory == lease.ExclusiveMemory &&
 		existing.Headroom == lease.Headroom && existing.IO == lease.IO
 }
 

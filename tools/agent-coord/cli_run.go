@@ -327,12 +327,18 @@ func runLeased(a *Args, command []string, retry map[string]any, outcome *runOutc
 		return 130, nil
 	}
 
+	if a.ExclusiveMemory && !truthy(reply["exclusive_memory"]) {
+		return 0, fail("agent-coord: the service does not support --exclusive-memory")
+	}
 	granted, err := waitFor(leaseID, reply, a.MaxWait, interrupted)
 	if errors.Is(err, errInterrupted) {
 		return interrupt()
 	}
 	if err != nil {
 		return 0, err
+	}
+	if a.ExclusiveMemory && !truthy(granted["exclusive_memory"]) {
+		return 0, fail("agent-coord: the service did not grant --exclusive-memory")
 	}
 	cores := grantedCores(granted, a.cores())
 	low, high := a.cores(), a.cores()
@@ -439,6 +445,7 @@ func runLeased(a *Args, command []string, retry map[string]any, outcome *runOutc
 	} else if windows && a.ManagedUnit != "" {
 		opts = SpawnOptions{Stdout: os.Stdout, Stderr: os.Stderr, Idle: a.Idle}
 	}
+	opts.RequireCap = a.ExclusiveMemory
 	opts.Lease = leaseID
 	select {
 	case <-interrupted:
@@ -637,7 +644,7 @@ func detachedRun(a *Args, command []string) error {
 	for _, f := range []struct {
 		on   bool
 		name string
-	}{{a.IO, "io"}, {a.Exclusive, "exclusive"}, {a.AllowArchive, "allow-archive"}, {a.Reserve, "reserve"},
+	}{{a.IO, "io"}, {a.Exclusive, "exclusive"}, {a.ExclusiveMemory, "exclusive-memory"}, {a.AllowArchive, "allow-archive"}, {a.Reserve, "reserve"},
 		{a.SharedTmp, "shared-tmp"}, {a.CoreDumps, "core-dumps"}, {a.Jobserver, "jobserver"}, {a.Idle, "idle"}} {
 		if f.on {
 			worker = append(worker, "--"+f.name)
@@ -712,7 +719,7 @@ func detachedRun(a *Args, command []string) error {
 		cmd := []string{"systemd-run", "--user", "--collect", "--unit=" + unit,
 			"--property=Type=exec", "--property=KillMode=mixed", "--working-directory=" + dir}
 		cmd = append(cmd, "--slice="+projectSlice(a.Project))
-		cmd = append(cmd, systemdLimits(a.cores(), a.mem(), limitOptions{idle: a.Idle})...)
+		cmd = append(cmd, systemdLimits(a.cores(), a.mem(), limitOptions{idle: a.Idle, exclusiveMemory: a.ExclusiveMemory})...)
 		if a.OOMRetry > 0 {
 			// The kernel's kill of the command must not take the unit (and
 			// this run, its main process) with it: the run retries at a

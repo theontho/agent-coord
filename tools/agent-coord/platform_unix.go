@@ -89,6 +89,8 @@ func parseUnitPID(out string, pattern *regexp.Regexp) int {
 	return pid
 }
 
+func availableMemory() (int64, int64) { return memAvailable(), 0 }
+
 // limited runs cmd at low priority; on Linux in a systemd scope named
 // opts.Unit in slice opts.Slice (so the service can measure it) capped at
 // cores and mem.
@@ -97,7 +99,7 @@ func limited(cmd []string, cores float64, mem int64, opts SpawnOptions) []string
 	if darwin {
 		return low
 	}
-	if !hasScopes() {
+	if !opts.RequireCap && !hasScopes() {
 		fmt.Fprintln(os.Stderr, "agent-coord: no systemd user session; running uncapped at low priority")
 		return low
 	}
@@ -108,7 +110,8 @@ func limited(cmd []string, cores float64, mem int64, opts SpawnOptions) []string
 	if opts.Slice != "" {
 		out = append(out, "--slice="+opts.Slice)
 	}
-	out = append(out, systemdLimits(cores, mem, limitOptions{scope: true, idle: opts.Idle, allowedCPUs: opts.AllowedCPUs, share: opts.Share})...)
+	out = append(out, systemdLimits(cores, mem, limitOptions{scope: true, exclusiveMemory: opts.RequireCap,
+		idle: opts.Idle, allowedCPUs: opts.AllowedCPUs, share: opts.Share})...)
 	return append(append(out, "--"), low...)
 }
 

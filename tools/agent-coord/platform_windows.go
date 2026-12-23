@@ -101,8 +101,19 @@ func memoryStatus() memoryStatusEx {
 	return status
 }
 
-func memTotal() int64     { return int64(memoryStatus().TotalPhys) }
-func memAvailable() int64 { return int64(memoryStatus().AvailPhys) }
+func memTotal() int64 { return int64(memoryStatus().TotalPhys) }
+
+// AvailPhys already includes the standby lists. Adding cache would count
+// those pages twice. AvailPageFile is a separate ceiling on new commits.
+func availableMemory() (int64, int64) {
+	s := memoryStatus()
+	return int64(s.AvailPhys), int64(s.AvailPageFile)
+}
+
+func memAvailable() int64 {
+	available, _ := availableMemory()
+	return available
+}
 
 func filetime(ft win.Filetime) uint64 {
 	return uint64(ft.HighDateTime)<<32 | uint64(ft.LowDateTime)
@@ -389,6 +400,7 @@ type winJob struct {
 	idle            bool
 	lease           string
 	hardCap         bool
+	requireCap      bool
 	root            uint32
 	hybrid          bool
 	throttleWarning sync.Once
@@ -550,6 +562,9 @@ func spawnLimited(cmd []string, cores float64, mem int64, env []string, opts Spa
 	warnAt := windowsMemWarnAt(mem, WindowsMemWarn)
 	job, port, err := jobFor(cores, mem, warnAt, opts.Idle, hardCap)
 	if err != nil {
+		if opts.RequireCap {
+			return nil, func() {}, fmt.Errorf("--exclusive-memory needs a job object: %w", err)
+		}
 		fmt.Fprintf(os.Stderr, "agent-coord: no job object (%v); running uncapped at low priority\n", err)
 		proc, err := start(win.IDLE_PRIORITY_CLASS)
 		return proc, func() {}, err
@@ -568,7 +583,7 @@ func spawnLimited(cmd []string, cores float64, mem int64, env []string, opts Spa
 	}
 	counts := readCPUTopology(cpuTopology{}, nil).counts
 	j := &winJob{job: job, port: port, cores: cores, mem: mem, warnAt: warnAt,
-		idle: opts.Idle, lease: opts.Lease, hardCap: hardCap, hybrid: counts.fast < counts.total}
+		idle: opts.Idle, lease: opts.Lease, hardCap: hardCap, requireCap: opts.RequireCap, hybrid: counts.fast < counts.total}
 	// Start suspended so children cannot escape the job. A client crash
 	// between CreateProcess and assignment can still strand the suspended
 	// process. Do all probing first and assign through the creation handle.
@@ -598,8 +613,13 @@ func spawnLimited(cmd []string, cores float64, mem int64, env []string, opts Spa
 	return proc, cleanup, nil
 }
 
+var assignProcessToJob = win.AssignProcessToJobObject
+
 var startInJob = func(j *winJob, h win.Handle) error {
-	if err := win.AssignProcessToJobObject(j.job, h); err != nil {
+	if err := assignProcessToJob(j.job, h); err != nil {
+		if j.requireCap {
+			return fmt.Errorf("--exclusive-memory: AssignProcessToJobObject: %w", err)
+		}
 		fmt.Fprintf(os.Stderr, "agent-coord: not capped (%v)\n", err)
 	} else if j.hybrid {
 		j.warnThrottle(disableSpeedThrottling(h))
