@@ -29,9 +29,9 @@ import (
 const (
 	// DefaultFleetTimeout bounds each remote host's batched SSH probe.
 	DefaultFleetTimeout = 6 * time.Second
-	// fleetWaitTimeout is how long to wait for a whole snapshot, which takes up
-	// to DefaultFleetTimeout plus the two seconds a FleetCache flight adds.
-	fleetWaitTimeout = DefaultFleetTimeout + 4*time.Second
+	// fleetWaitTimeout is how long to wait for a whole snapshot, covering both
+	// a remembered multi-boot sibling check and instant failover to its sibling.
+	fleetWaitTimeout = DefaultFleetTimeout*2 + 4*time.Second
 	// DefaultFleetCacheTTL is the default in-memory TTL for FleetCache.
 	DefaultFleetCacheTTL = 30 * time.Second
 	// DefaultFleetRollupTTL is the in-memory TTL for per-host UsageRollups
@@ -98,6 +98,7 @@ type fleetConfigHostsCacheEntry struct {
 	modTimeNano  int64
 	size         int64
 	hosts        []string
+	specs        []FleetHostSpec
 	includeLocal bool
 	shareQuotas  *bool
 	quotaHost    string
@@ -220,6 +221,12 @@ func loadFleetConfig(config *ElasticConfig, path string, raw any) {
 // one machine in the fleet.
 type FleetHostSummary struct {
 	Host            string             `json:"host"`
+	Profile         string             `json:"profile,omitempty"`
+	Target          string             `json:"target,omitempty"`
+	Machine         string             `json:"machine,omitempty"`
+	Disconnected    bool               `json:"disconnected,omitempty"`
+	Standby         bool               `json:"standby,omitempty"`
+	StandbyFor      string             `json:"standby_for,omitempty"`
 	Local           bool               `json:"local,omitempty"`
 	Online          bool               `json:"online"`
 	Error           string             `json:"error,omitempty"`
@@ -428,6 +435,18 @@ func readFleetHostsFromConfig(path string) ([]string, bool) {
 }
 
 func readFleetConfigSettings(path string) ([]string, bool, *bool, string) {
+	specs, includeLocal, shareQuotas, quotaHost := readFleetConfigFull(path)
+	if len(specs) == 0 {
+		return nil, includeLocal, shareQuotas, quotaHost
+	}
+	hosts := make([]string, 0, len(specs))
+	for _, s := range specs {
+		hosts = append(hosts, s.Target)
+	}
+	return hosts, includeLocal, shareQuotas, quotaHost
+}
+
+func readFleetConfigFull(path string) ([]FleetHostSpec, bool, *bool, string) {
 	includeLocal := true
 	if path == "" {
 		return nil, includeLocal, nil, ""
@@ -444,12 +463,12 @@ func readFleetConfigSettings(path string) ([]string, bool, *bool, string) {
 		fleetConfigHostsCache.path == path &&
 		fleetConfigHostsCache.modTimeNano == modNano &&
 		fleetConfigHostsCache.size == size {
-		hosts := fleetConfigHostsCache.hosts
+		specs := cloneFleetHostSpecs(fleetConfigHostsCache.specs)
 		inc := fleetConfigHostsCache.includeLocal
 		sq := fleetConfigHostsCache.shareQuotas
 		qh := fleetConfigHostsCache.quotaHost
 		fleetConfigHostsMu.RUnlock()
-		return hosts, inc, sq, qh
+		return specs, inc, sq, qh
 	}
 	fleetConfigHostsMu.RUnlock()
 
@@ -457,16 +476,18 @@ func readFleetConfigSettings(path string) ([]string, bool, *bool, string) {
 	if err != nil {
 		return nil, includeLocal, nil, ""
 	}
-	data, err := parseTOML(string(text))
+	rawText := string(text)
+	data, err := parseTOML(rawText)
 	if err != nil || data == nil {
 		return nil, includeLocal, nil, ""
 	}
-	var found []string
+	var baseTargets []string
+	var metaSpecs []FleetHostSpec
 	var shareQuotas *bool
 	var quotaHost string
 	appendList := func(v any) {
 		if list, ok := stringList(v); ok {
-			found = append(found, list...)
+			baseTargets = append(baseTargets, list...)
 		}
 	}
 
@@ -503,23 +524,7 @@ func readFleetConfigSettings(path string) ([]string, bool, *bool, string) {
 			appendList(x["hosts"])
 			appendList(x["peers"])
 			appendList(x["list"])
-			for _, name := range sortedKeys(x) {
-				if name == "hosts" || name == "peers" || name == "list" || name == "include_local" {
-					continue
-				}
-				entry, ok := x[name].(map[string]any)
-				if !ok {
-					continue
-				}
-				if enabled, ok := entry["enabled"].(bool); ok && !enabled {
-					continue
-				}
-				target := name
-				if sshTarget, ok := entry["ssh"].(string); ok && strings.TrimSpace(sshTarget) != "" {
-					target = strings.TrimSpace(sshTarget)
-				}
-				found = append(found, target)
-			}
+			metaSpecs = append(metaSpecs, parseHostsTableSpecs(x, rawText)...)
 		}
 	}
 
@@ -528,19 +533,26 @@ func readFleetConfigSettings(path string) ([]string, bool, *bool, string) {
 		appendList(raw)
 	}
 
+	specs := mergeFleetHostSpecs(baseTargets, metaSpecs, false)
+	hosts := make([]string, 0, len(specs))
+	for _, s := range specs {
+		hosts = append(hosts, s.Target)
+	}
+
 	fleetConfigHostsMu.Lock()
 	fleetConfigHostsCache = fleetConfigHostsCacheEntry{
 		path:         path,
 		valid:        true,
 		modTimeNano:  modNano,
 		size:         size,
-		hosts:        found,
+		hosts:        hosts,
+		specs:        cloneFleetHostSpecs(specs),
 		includeLocal: includeLocal,
 		shareQuotas:  shareQuotas,
 		quotaHost:    quotaHost,
 	}
 	fleetConfigHostsMu.Unlock()
-	return found, includeLocal, shareQuotas, quotaHost
+	return specs, includeLocal, shareQuotas, quotaHost
 }
 
 // fleetShareQuotasEnabled reports whether peer-first quota cache sharing is enabled
@@ -1671,6 +1683,9 @@ func shortFleetHost(host string) string {
 	if idx := strings.LastIndex(h, "@"); idx >= 0 && idx+1 < len(h) {
 		h = h[idx+1:]
 	}
+	if isIPAddress(h) {
+		return h
+	}
 	if idx := strings.IndexByte(h, '.'); idx > 0 {
 		h = h[:idx]
 	}
@@ -2739,15 +2754,45 @@ func defaultPullFleetPeerQuotas(ctx context.Context, peers []string, timeout tim
 // peers, preferring warm in-memory FleetCache/peer-cache results before issuing
 // a bounded parallel cached-only SSH pull (zero upstream provider API calls).
 func collectFleetPeerQuotas(cfg *ElasticConfig) []fleetHostQuotas {
-	hosts := DiscoverFleetHosts(cfg, "")
+	specs := DiscoverFleetHostSpecs(cfg, "")
 	quotaHost := fleetQuotaHost(cfg)
+
+	localMachines := map[string]bool{}
+	for _, s := range specs {
+		if s.Local {
+			if mk := fleetHostGroupKey(s.Machine); mk != "" {
+				localMachines[mk] = true
+			}
+		}
+	}
+	machineHasActive := map[string]string{}
+	for _, s := range specs {
+		if s.Local || s.Disconnected {
+			continue
+		}
+		mk := fleetHostGroupKey(s.Machine)
+		if mk == "" || localMachines[mk] {
+			continue
+		}
+		if active := getActiveMachineSibling(s.Machine); active != "" && fleetTargetMatchesSpec(active, s) {
+			machineHasActive[mk] = s.Target
+		}
+	}
 
 	var remotePeers []string
 	seen := map[string]bool{}
-	for _, h := range hosts {
-		h = strings.TrimSpace(h)
-		if h == "" || isLocalFleetTarget(h) {
+	for _, s := range specs {
+		h := strings.TrimSpace(s.Target)
+		if h == "" || s.Local || isLocalFleetTarget(h) || s.Disconnected {
 			continue
+		}
+		if mk := fleetHostGroupKey(s.Machine); mk != "" {
+			if localMachines[mk] {
+				continue
+			}
+			if activeTarget, ok := machineHasActive[mk]; ok && !strings.EqualFold(activeTarget, h) {
+				continue
+			}
 		}
 		key := strings.ToLower(h)
 		if seen[key] {
@@ -2757,19 +2802,41 @@ func collectFleetPeerQuotas(cfg *ElasticConfig) []fleetHostQuotas {
 		remotePeers = append(remotePeers, h)
 	}
 	if quotaHost != "" && !isLocalFleetTarget(quotaHost) {
-		matchedIdx := -1
-		for i, h := range remotePeers {
-			if fleetHostsMatch(h, quotaHost) {
-				matchedIdx = i
+		ineligible := false
+		for _, s := range specs {
+			if !fleetTargetMatchesSpec(quotaHost, s) {
+				continue
+			}
+			if s.Disconnected || s.Local {
+				ineligible = true
 				break
 			}
+			if mk := fleetHostGroupKey(s.Machine); mk != "" {
+				if localMachines[mk] {
+					ineligible = true
+					break
+				}
+				if activeTarget, ok := machineHasActive[mk]; ok && !strings.EqualFold(activeTarget, s.Target) {
+					ineligible = true
+					break
+				}
+			}
 		}
-		if matchedIdx > 0 {
-			matched := remotePeers[matchedIdx]
-			copy(remotePeers[1:matchedIdx+1], remotePeers[0:matchedIdx])
-			remotePeers[0] = matched
-		} else if matchedIdx < 0 {
-			remotePeers = append([]string{quotaHost}, remotePeers...)
+		if !ineligible {
+			matchedIdx := -1
+			for i, h := range remotePeers {
+				if fleetHostsMatch(h, quotaHost) {
+					matchedIdx = i
+					break
+				}
+			}
+			if matchedIdx > 0 {
+				matched := remotePeers[matchedIdx]
+				copy(remotePeers[1:matchedIdx+1], remotePeers[0:matchedIdx])
+				remotePeers[0] = matched
+			} else if matchedIdx < 0 {
+				remotePeers = append([]string{quotaHost}, remotePeers...)
+			}
 		}
 	}
 	if len(remotePeers) == 0 {
@@ -2818,6 +2885,215 @@ func collectFleetPeerQuotas(cfg *ElasticConfig) []fleetHostQuotas {
 
 // ---------------------------------------------------------------- collector
 
+func resolveFleetCollectSpecs(cfg *ElasticConfig, opts FleetOptions) []FleetHostSpec {
+	if len(opts.Hosts) == 0 {
+		return DiscoverFleetHostSpecs(cfg, opts.ExplicitHosts)
+	}
+	cfgSpecs, _, _, _ := readFleetConfigFull(fleetConfigPath())
+	explicitOverride := strings.TrimSpace(opts.ExplicitHosts) != ""
+	raw := normalizeFleetHostList(opts.Hosts, false)
+	return enrichExplicitSpecs(raw, cfgSpecs, !explicitOverride)
+}
+
+func annotateFleetResultSpec(res fleetHostResult, spec FleetHostSpec) fleetHostResult {
+	if spec.Local {
+		res.summary.Local = true
+		if res.summary.Host == "" {
+			res.summary.Host = LocalHostLabel()
+		}
+	} else if res.summary.Host == "" {
+		res.summary.Host = spec.Target
+	}
+	if spec.Name != "" {
+		res.summary.Profile = spec.Name
+	}
+	res.summary.Target = spec.Target
+	res.summary.Machine = spec.Machine
+	return res
+}
+
+func makeStandbyFleetResult(spec FleetHostSpec, activeLabel string, now int64) fleetHostResult {
+	host := spec.Target
+	if spec.Local {
+		host = LocalHostLabel()
+	}
+	return fleetHostResult{
+		summary: FleetHostSummary{
+			Host:       host,
+			Profile:    spec.Name,
+			Target:     spec.Target,
+			Machine:    spec.Machine,
+			Local:      spec.Local,
+			Online:     false,
+			Standby:    true,
+			StandbyFor: activeLabel,
+			FetchedAt:  now,
+		},
+	}
+}
+
+func makeDisconnectedFleetResult(spec FleetHostSpec, now int64) fleetHostResult {
+	return fleetHostResult{
+		summary: FleetHostSummary{
+			Host:         spec.Target,
+			Profile:      spec.Name,
+			Target:       spec.Target,
+			Machine:      spec.Machine,
+			Disconnected: true,
+			Online:       false,
+			FetchedAt:    now,
+		},
+	}
+}
+
+// collectMultiBootMachineGroup probes a group of >=2 non-disconnected OS
+// profiles sharing a physical `machine` ID with zero wasted standby dials and
+// instant failover when the remembered active OS drops.
+func collectMultiBootMachineGroup(
+	ctx context.Context,
+	cfg *ElasticConfig,
+	opts FleetOptions,
+	now int64,
+	machine string,
+	specs []FleetHostSpec,
+	idxs []int,
+	collectLocal func(context.Context, *ElasticConfig, FleetOptions, int64) fleetHostResult,
+) map[int]fleetHostResult {
+	out := make(map[int]fleetHostResult, len(idxs))
+	if len(idxs) == 0 {
+		return out
+	}
+
+	// Case 1: local is one of the OS profiles on this machine. Collect local
+	// and mark all remote siblings standby with zero SSH dials.
+	for _, idx := range idxs {
+		if specs[idx].Local {
+			localRes := annotateFleetResultSpec(collectLocal(ctx, cfg, opts, now), specs[idx])
+			out[idx] = localRes
+			activeLbl := fleetHostDisplayName(localRes.summary)
+			rememberActiveMachineSibling(machine, "local")
+			for _, other := range idxs {
+				if other == idx {
+					continue
+				}
+				out[other] = makeStandbyFleetResult(specs[other], activeLbl, now)
+			}
+			return out
+		}
+	}
+
+	// Case 2: all members are remote. If we remember an active sibling from a
+	// previous probe, try it alone first for zero-dial standby; if it fails,
+	// immediately fail over to the remaining siblings in parallel.
+	rememberedIdx := -1
+	if active := getActiveMachineSibling(machine); active != "" {
+		for _, idx := range idxs {
+			if fleetTargetMatchesSpec(active, specs[idx]) {
+				rememberedIdx = idx
+				break
+			}
+		}
+	}
+	var toProbe []int
+	if rememberedIdx >= 0 {
+		phase1Timeout := opts.Timeout
+		if phase1Timeout <= 0 {
+			phase1Timeout = DefaultFleetTimeout
+		}
+		if phase1Timeout > 4*time.Second {
+			phase1Timeout = 4 * time.Second
+		}
+		phase1Ctx, phase1Cancel := context.WithTimeout(ctx, phase1Timeout)
+		res := annotateFleetResultSpec(collectRemoteFleetHost(phase1Ctx, specs[rememberedIdx].Target, opts, now), specs[rememberedIdx])
+		phase1Cancel()
+		if res.summary.Online {
+			out[rememberedIdx] = res
+			activeLbl := fleetHostDisplayName(res.summary)
+			rememberActiveMachineSibling(machine, specs[rememberedIdx].Target)
+			for _, other := range idxs {
+				if other == rememberedIdx {
+					continue
+				}
+				out[other] = makeStandbyFleetResult(specs[other], activeLbl, now)
+			}
+			return out
+		}
+		// Remembered OS went offline (e.g. rebooted into another OS): clear it
+		// and fail over immediately to the other siblings.
+		clearActiveMachineSibling(machine)
+		out[rememberedIdx] = res
+		for _, other := range idxs {
+			if other != rememberedIdx {
+				toProbe = append(toProbe, other)
+			}
+		}
+	} else {
+		toProbe = append(toProbe, idxs...)
+	}
+
+	if len(toProbe) == 0 {
+		return out
+	}
+
+	// Case 3: probe candidate siblings in parallel; as soon as one comes back
+	// online, cancel the remaining siblings' SSH contexts so we don't wait out
+	// offline ConnectTimeout delays.
+	groupCtx, groupCancel := context.WithCancel(ctx)
+	defer groupCancel()
+	type indexedRes struct {
+		idx int
+		res fleetHostResult
+	}
+	ch := make(chan indexedRes, len(toProbe))
+	for _, idx := range toProbe {
+		spec := specs[idx]
+		go func(i int, sp FleetHostSpec) {
+			defer restoreTerminalOnPanic()
+			r := annotateFleetResultSpec(collectRemoteFleetHost(groupCtx, sp.Target, opts, now), sp)
+			ch <- indexedRes{idx: i, res: r}
+		}(idx, spec)
+	}
+
+	winnerIdx := -1
+	winnerLabel := ""
+	received := 0
+	for received < len(toProbe) {
+		select {
+		case item := <-ch:
+			received++
+			out[item.idx] = item.res
+			if item.res.summary.Online && winnerIdx < 0 {
+				winnerIdx = item.idx
+				winnerLabel = fleetHostDisplayName(item.res.summary)
+				rememberActiveMachineSibling(machine, specs[item.idx].Target)
+				groupCancel()
+			}
+		case <-ctx.Done():
+			for _, idx := range toProbe {
+				if _, ok := out[idx]; !ok {
+					out[idx] = annotateFleetResultSpec(fleetHostResult{
+						summary: FleetHostSummary{Host: specs[idx].Target, FetchedAt: now, Error: "timed out"},
+					}, specs[idx])
+				}
+			}
+			received = len(toProbe)
+		}
+	}
+
+	if winnerIdx >= 0 {
+		for _, idx := range idxs {
+			if idx == winnerIdx {
+				continue
+			}
+			if cur, ok := out[idx]; ok && cur.summary.Online {
+				continue
+			}
+			out[idx] = makeStandbyFleetResult(specs[idx], winnerLabel, now)
+		}
+	}
+	return out
+}
+
 // CollectFleet probes all configured (or explicit) hosts in parallel and merges
 // their usage, daily sparklines, repo totals, live sessions, and quotas.
 func CollectFleet(ctx context.Context, cfg *ElasticConfig, opts FleetOptions) FleetSnapshot {
@@ -2836,28 +3112,75 @@ func CollectFleet(ctx context.Context, cfg *ElasticConfig, opts FleetOptions) Fl
 	opts.SinceSec = sinceSec
 	opts.By = queryBy
 
-	hosts := opts.Hosts
-	if len(hosts) == 0 {
-		hosts = DiscoverFleetHosts(cfg, opts.ExplicitHosts)
-	} else {
-		hosts = normalizeFleetHostList(hosts, false)
+	specs := resolveFleetCollectSpecs(cfg, opts)
+	collectLocal := fleetLocalCollectFn
+	results := make([]fleetHostResult, len(specs))
+
+	// Partition non-disconnected multi-boot machine groups (>=2 active specs)
+	// vs standalone hosts vs manually disconnected hosts.
+	machineActiveIdxs := map[string][]int{}
+	for i, sp := range specs {
+		if sp.Disconnected {
+			continue
+		}
+		if mk := fleetHostGroupKey(sp.Machine); mk != "" {
+			machineActiveIdxs[mk] = append(machineActiveIdxs[mk], i)
+		}
+	}
+	inMultiBootGroup := make([]bool, len(specs))
+	var multiBootOrder []string
+	for _, sp := range specs {
+		if sp.Disconnected {
+			continue
+		}
+		mk := fleetHostGroupKey(sp.Machine)
+		if mk != "" && len(machineActiveIdxs[mk]) >= 2 {
+			if !inMultiBootGroup[machineActiveIdxs[mk][0]] {
+				multiBootOrder = append(multiBootOrder, mk)
+				for _, idx := range machineActiveIdxs[mk] {
+					inMultiBootGroup[idx] = true
+				}
+			}
+		}
 	}
 
-	collectLocal := fleetLocalCollectFn
-	pending := make([]chan fleetHostResult, len(hosts))
-	for i, host := range hosts {
+	pending := make([]chan fleetHostResult, len(specs))
+	for i, sp := range specs {
+		if sp.Disconnected {
+			results[i] = makeDisconnectedFleetResult(sp, now)
+			continue
+		}
+		if inMultiBootGroup[i] {
+			continue
+		}
 		pending[i] = make(chan fleetHostResult, 1)
-		go func(ch chan<- fleetHostResult, h string) {
+		go func(ch chan<- fleetHostResult, spec FleetHostSpec) {
 			defer restoreTerminalOnPanic()
-			if IsLocalFleetHost(h) {
-				ch <- collectLocal(ctx, cfg, opts, now)
+			var r fleetHostResult
+			if spec.Local {
+				r = collectLocal(ctx, cfg, opts, now)
 			} else {
-				ch <- collectRemoteFleetHost(ctx, h, opts, now)
+				r = collectRemoteFleetHost(ctx, spec.Target, opts, now)
 			}
-		}(pending[i], host)
+			ch <- annotateFleetResultSpec(r, spec)
+		}(pending[i], sp)
 	}
-	results := make([]fleetHostResult, len(hosts))
+
+	groupChs := make([]chan map[int]fleetHostResult, len(multiBootOrder))
+	for gi, mk := range multiBootOrder {
+		idxs := machineActiveIdxs[mk]
+		machineName := specs[idxs[0]].Machine
+		groupChs[gi] = make(chan map[int]fleetHostResult, 1)
+		go func(ch chan<- map[int]fleetHostResult, mName string, memberIdxs []int) {
+			defer restoreTerminalOnPanic()
+			ch <- collectMultiBootMachineGroup(ctx, cfg, opts, now, mName, specs, memberIdxs, collectLocal)
+		}(groupChs[gi], machineName, idxs)
+	}
+
 	for i, ch := range pending {
+		if ch == nil {
+			continue
+		}
 		select {
 		case results[i] = <-ch:
 			continue
@@ -2867,9 +3190,29 @@ func CollectFleet(ctx context.Context, cfg *ElasticConfig, opts FleetOptions) Fl
 		select {
 		case results[i] = <-ch:
 		case <-time.After(fleetStragglerGrace):
-			results[i].summary = FleetHostSummary{Host: hosts[i], FetchedAt: now, Error: "timed out"}
-			if IsLocalFleetHost(hosts[i]) {
-				results[i].summary.Host, results[i].summary.Local = LocalHostLabel(), true
+			results[i] = annotateFleetResultSpec(fleetHostResult{
+				summary: FleetHostSummary{Host: specs[i].Target, FetchedAt: now, Error: "timed out"},
+			}, specs[i])
+		}
+	}
+	for gi, ch := range groupChs {
+		select {
+		case grpRes := <-ch:
+			for idx, r := range grpRes {
+				results[idx] = r
+			}
+		case <-ctx.Done():
+			select {
+			case grpRes := <-ch:
+				for idx, r := range grpRes {
+					results[idx] = r
+				}
+			case <-time.After(fleetStragglerGrace):
+				for _, idx := range machineActiveIdxs[multiBootOrder[gi]] {
+					results[idx] = annotateFleetResultSpec(fleetHostResult{
+						summary: FleetHostSummary{Host: specs[idx].Target, FetchedAt: now, Error: "timed out"},
+					}, specs[idx])
+				}
 			}
 		}
 	}
@@ -3177,7 +3520,8 @@ func (c *FleetCache) RollupsFresh(hosts []string, localScan bool) bool {
 		ttl = DefaultFleetRollupTTL
 	}
 	normHosts := normalizeFleetHostList(hosts, false)
-	hostsKey := fleetHostsBaseKey(normHosts, localScan)
+	specs := resolveFleetCollectSpecs(nil, FleetOptions{Hosts: normHosts})
+	hostsKey := fleetHostsBaseKey(fleetSpecsKeySignature(specs), localScan)
 	if base, ok := c.baseSnaps[hostsKey]; ok && now.Sub(base.fetchedAt) < ttl {
 		allOnlineHaveRollup := true
 		for _, h := range base.snap.Hosts {
@@ -3239,33 +3583,64 @@ func (c *FleetCache) RollupTTL() time.Duration {
 	return c.rollupTTL
 }
 
-func fleetCacheKeyAndHosts(cfg *ElasticConfig, opts FleetOptions) (string, []string) {
-	hosts := opts.Hosts
-	if len(hosts) == 0 {
-		hosts = DiscoverFleetHosts(cfg, opts.ExplicitHosts)
-	} else {
-		hosts = normalizeFleetHostList(hosts, false)
+func fleetSpecsKeySignature(specs []FleetHostSpec) string {
+	parts := make([]string, len(specs))
+	for i, s := range specs {
+		p := s.Target
+		if s.Machine != "" {
+			p += "#m=" + strings.ToLower(s.Machine)
+		}
+		if s.Disconnected {
+			p += "#disc"
+		}
+		parts[i] = p
 	}
+	return strings.Join(parts, ",")
+}
+
+func fleetSpecsHasMultiBoot(specs []FleetHostSpec) bool {
+	counts := map[string]int{}
+	for _, s := range specs {
+		if s.Disconnected {
+			continue
+		}
+		if mk := fleetHostGroupKey(s.Machine); mk != "" {
+			counts[mk]++
+			if counts[mk] >= 2 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func fleetCacheKeyAndHosts(cfg *ElasticConfig, opts FleetOptions) (string, []string, string, bool) {
+	specs := resolveFleetCollectSpecs(cfg, opts)
+	hosts := make([]string, len(specs))
+	for i, s := range specs {
+		hosts[i] = s.Target
+	}
+	sig := fleetSpecsKeySignature(specs)
 	sinceSec := opts.SinceSec
 	if sinceSec <= 0 {
 		sinceSec = 7 * 86400
 	}
 	key := fmt.Sprintf("%s|%d|%s|%s|%v",
-		strings.Join(hosts, ","),
+		sig,
 		int64(math.Round(sinceSec)),
 		normalizeFleetBy(opts.By),
 		strings.ToLower(strings.TrimSpace(opts.AgentFilter)),
 		opts.LocalScan,
 	)
-	return key, hosts
+	return key, hosts, sig, fleetSpecsHasMultiBoot(specs)
 }
 
-func fleetHostsBaseKey(hosts []string, localScan bool) string {
-	return fmt.Sprintf("%s|%v", strings.Join(hosts, ","), localScan)
+func fleetHostsBaseKey(sig string, localScan bool) string {
+	return fmt.Sprintf("%s|%v", sig, localScan)
 }
 
 func fleetCacheKey(cfg *ElasticConfig, opts FleetOptions) string {
-	key, _ := fleetCacheKeyAndHosts(cfg, opts)
+	key, _, _, _ := fleetCacheKeyAndHosts(cfg, opts)
 	return key
 }
 
@@ -3477,8 +3852,8 @@ func (c *FleetCache) Peek(cfg *ElasticConfig, opts FleetOptions) (FleetSnapshot,
 	if c == nil {
 		return FleetSnapshot{}, false
 	}
-	key, hosts := fleetCacheKeyAndHosts(cfg, opts)
-	hostsKey := fleetHostsBaseKey(hosts, opts.LocalScan)
+	key, _, sig, _ := fleetCacheKeyAndHosts(cfg, opts)
+	hostsKey := fleetHostsBaseKey(sig, opts.LocalScan)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := c.now()
@@ -3509,8 +3884,8 @@ func (c *FleetCache) Get(ctx context.Context, cfg *ElasticConfig, opts FleetOpti
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	key, hosts := fleetCacheKeyAndHosts(cfg, opts)
-	hostsKey := fleetHostsBaseKey(hosts, opts.LocalScan)
+	key, hosts, sig, hasMultiBoot := fleetCacheKeyAndHosts(cfg, opts)
+	hostsKey := fleetHostsBaseKey(sig, opts.LocalScan)
 	c.mu.Lock()
 	now := c.now()
 	if entry, ok := c.entries[key]; ok {
@@ -3548,7 +3923,11 @@ func (c *FleetCache) Get(ctx context.Context, cfg *ElasticConfig, opts FleetOpti
 	if timeout <= 0 {
 		timeout = DefaultFleetTimeout
 	}
-	flightCtx, flightCancel := context.WithTimeout(context.Background(), timeout+2*time.Second)
+	flightBudget := timeout + 2*time.Second
+	if hasMultiBoot {
+		flightBudget = timeout*2 + 2*time.Second
+	}
+	flightCtx, flightCancel := context.WithTimeout(context.Background(), flightBudget)
 	f := &fleetFlight{
 		done:    make(chan struct{}),
 		gen:     startGen,
@@ -3711,20 +4090,46 @@ func (c *FleetCache) Invalidate() {
 //
 //	mahyar-pro-14 — 2 │ lin-big-omarchy — 0 │ lin-omarchy — 1
 //
-// Offline hosts appear as "<host> — off". When maxW > 0, the output is fitted
-// within maxW runes, collapsing trailing hosts into "│ +N" when needed.
+// Unexpectedly offline hosts appear as "<host> — off". Multi-boot standby
+// siblings and manually disconnected hosts fold cleanly into a trailing compact
+// note (e.g. "· 1 standby, 1 disc") so they never clutter active hosts. When
+// maxW > 0, the output is fitted within maxW runes, collapsing trailing hosts
+// into "│ +N" when needed.
 func FormatFleetHostStrip(snap FleetSnapshot, maxW int) string {
 	if len(snap.Hosts) == 0 {
 		return ""
 	}
-	segs := make([]string, len(snap.Hosts))
-	for i, h := range snap.Hosts {
-		lbl := shortFleetHost(h.Host)
-		if h.Online {
-			segs[i] = fmt.Sprintf("%s — %d", lbl, h.ActiveSessions)
-		} else {
-			segs[i] = fmt.Sprintf("%s — off", lbl)
+	var segs []string
+	standbyCount := 0
+	discCount := 0
+	for _, h := range snap.Hosts {
+		if h.Disconnected {
+			discCount++
+			continue
 		}
+		if h.Standby {
+			standbyCount++
+			continue
+		}
+		lbl := fleetHostDisplayName(h)
+		if h.Online {
+			segs = append(segs, fmt.Sprintf("%s — %d", lbl, h.ActiveSessions))
+		} else {
+			segs = append(segs, fmt.Sprintf("%s — off", lbl))
+		}
+	}
+	if standbyCount > 0 || discCount > 0 {
+		var folded []string
+		if standbyCount > 0 {
+			folded = append(folded, fmt.Sprintf("%d standby", standbyCount))
+		}
+		if discCount > 0 {
+			folded = append(folded, fmt.Sprintf("%d disc", discCount))
+		}
+		segs = append(segs, "("+strings.Join(folded, ", ")+")")
+	}
+	if len(segs) == 0 {
+		return ""
 	}
 	const sep = " │ "
 	full := strings.Join(segs, sep)
@@ -3765,27 +4170,64 @@ func FormatFleetHostStrip(snap FleetSnapshot, maxW int) string {
 // host strip, per-host capacity/usage overview, and merged usage table.
 func FormatFleetUsageTable(snap FleetSnapshot) string {
 	var sb strings.Builder
-	onlineCount := 0
+	onlineCount, expectedCount, standbyCount, discCount := 0, 0, 0, 0
 	for _, h := range snap.Hosts {
-		if h.Online {
-			onlineCount++
+		switch {
+		case h.Disconnected:
+			discCount++
+		case h.Standby:
+			standbyCount++
+		default:
+			expectedCount++
+			if h.Online {
+				onlineCount++
+			}
 		}
 	}
 	if strip := FormatFleetHostStrip(snap, 0); strip != "" {
-		fmt.Fprintf(&sb, "fleet (%d/%d online): %s\n", onlineCount, len(snap.Hosts), strip)
+		hdr := fmt.Sprintf("fleet (%d/%d online", onlineCount, expectedCount)
+		if standbyCount > 0 {
+			hdr += fmt.Sprintf(", %d standby", standbyCount)
+		}
+		if discCount > 0 {
+			hdr += fmt.Sprintf(", %d disc", discCount)
+		}
+		fmt.Fprintf(&sb, "%s): %s\n", hdr, strip)
 	}
 	if len(snap.Hosts) > 0 {
-		fmt.Fprintf(&sb, "%-24s %-7s %4s %9s %7s %9s %9s %13s %7s\n",
+		clustered := clusterFleetHostSummaries(snap.Hosts)
+		fmt.Fprintf(&sb, "%-28s %-7s %4s %9s %7s %9s %9s %13s %7s\n",
 			"HOST", "STATUS", "SESS", "TOTAL", "TURNS", "TOK_COST", "CORES", "MEM", "LATENCY")
-		for _, h := range snap.Hosts {
-			name := shortFleetHost(h.Host)
+		for _, ch := range clustered {
+			h := ch.Summary
+			name := fleetHostDisplayName(h)
+			if ch.Connector != "" {
+				name = ch.Connector + " " + name
+			}
+			if ch.IsLead && ch.MachineTag != "" {
+				name += fmt.Sprintf(" [%s]", ch.MachineTag)
+			}
 			if h.Local {
 				name += " *"
 			}
+			if h.Disconnected {
+				fmt.Fprintf(&sb, "%-28s %-7s %4s %9s %7s %9s %9s %13s %7s\n",
+					truncateRunes(name, 28), "disc", "-", "-", "-", "-", "-", "-", "-")
+				continue
+			}
+			if h.Standby {
+				line := fmt.Sprintf("%-28s %-7s %4s %9s %7s %9s %9s %13s %7s",
+					truncateRunes(name, 28), "standby", "-", "-", "-", "-", "-", "-", "-")
+				if h.StandbyFor != "" {
+					line += "  (" + h.StandbyFor + " online)"
+				}
+				sb.WriteString(line + "\n")
+				continue
+			}
 			lat := fmt.Sprintf("%dms", h.LatencyMS)
 			if !h.Online {
-				line := fmt.Sprintf("%-24s %-7s %4s %9s %7s %9s %9s %13s %7s",
-					truncateRunes(name, 24), "offline", "-", "-", "-", "-", "-", "-", lat)
+				line := fmt.Sprintf("%-28s %-7s %4s %9s %7s %9s %9s %13s %7s",
+					truncateRunes(name, 28), "offline", "-", "-", "-", "-", "-", "-", lat)
 				if h.Error != "" {
 					line += "  " + h.Error
 				}
@@ -3800,8 +4242,8 @@ func FormatFleetUsageTable(snap FleetSnapshot) string {
 			if h.CapacityMem > 0 {
 				memStr = fmt.Sprintf("%s/%s", human(float64(h.FreeMem)), human(float64(h.CapacityMem)))
 			}
-			fmt.Fprintf(&sb, "%-24s %-7s %4d %9s %7d %9s %9s %13s %7s\n",
-				truncateRunes(name, 24), "online", h.ActiveSessions,
+			fmt.Fprintf(&sb, "%-28s %-7s %4d %9s %7d %9s %9s %13s %7s\n",
+				truncateRunes(name, 28), "online", h.ActiveSessions,
 				humanTokens(h.TotalTokens), h.TotalTurns, humanCost(h.TotalCost, false),
 				coresStr, memStr, lat)
 		}

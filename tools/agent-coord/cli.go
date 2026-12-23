@@ -1213,7 +1213,7 @@ func extractCompanionInvocation(argv []string) (string, []string, bool) {
 		return "agent-quota", append(append([]string{}, global...), rest...), true
 	case "credits":
 		return "agent-quota", append(append([]string{}, global...), append([]string{"credits"}, rest...)...), true
-	case "fleet", "fleet-export":
+	case "fleet", "fleet-export", "hosts":
 		return "agent-top", append(append([]string{}, global...), append([]string{sub}, rest...)...), true
 	case "tui", "top":
 		return "agent-top", append(append([]string{}, global...), rest...), true

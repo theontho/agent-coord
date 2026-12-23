@@ -26,17 +26,39 @@ agent-quota --history --events --since 7d        # quota history & reset/spike e
 
 agent-top                                        # interactive cockpit TUI
 agent-top fleet --since 7d                       # aggregate usage & quotas across SSH peers
+agent-top hosts                                  # list configured hosts & multi-boot groups
+agent-top hosts disconnect rpi4-hermes           # persist disconnected = true in config.toml
+agent-top hosts reconnect rpi4-hermes            # clear disconnected in config.toml
 ```
 
 ## TUI keys (`agent-top`)
 
 - `1`–`6` / `Tab` switch views (`Overview`, `Usage`, `Quotas`, `Sessions`, `Jobs`, `Inbox`)
 - `v` cycles Usage groupings (`agent`/`provider`/`model`/`repo`/`day`/`host`/`pr`)
-- `w` cycles time windows, `f` toggles fleet mode, `p` cycles screenshot privacy redaction, `r` refreshes, `R` forces live quota/credit refresh, `?` help, `q` quit.
+- `w` cycles time windows, `f` toggles fleet mode, `H` (or `S` from any tab) opens **Fleet Hosts Settings** to disconnect/reconnect remote hosts, `o` expands/hides standby & disconnected hosts, `p` cycles screenshot privacy redaction, `r` refreshes, `R` forces live quota/credit refresh, `?` help, `q` quit.
 
 ## Configuration
 
 Reads `~/.config/agent-meter/config.toml` or `~/.config/agent-quota/config.toml`
 when present, and automatically falls back to `~/.config/agent-coord/config.toml`
-so existing `[fleet]`, `[quota]`, `[quota.accounts.*]`, and `[org.credits.*]`
+so existing `[fleet]`, `[hosts]`, `[quota]`, `[quota.accounts.*]`, and `[org.credits.*]`
 sections continue working with zero migration.
+
+Multi-boot machines and temporarily offline hosts follow the same `[hosts]`
+conventions as `bedside`:
+
+```toml
+[hosts]
+mac-m1-pro  = { ssh = "mac@mac-m1-pro.taile584c3.ts.net" }
+lin-minipc  = { ssh = "mac@lin-minipc.taile584c3.ts.net", machine = "minipc" }
+win-minipc  = { ssh = "mac@win-minipc.taile584c3.ts.net", machine = "minipc" }
+rpi4-hermes = { ssh = "mac@rpi4-hermes.taile584c3.ts.net", disconnected = true }
+```
+
+- `machine = "..."` groups dual/multi-boot OS profiles sharing hardware: once
+  one sibling is online (or local), inactive siblings stay in standby with zero
+  wasted SSH probes and no error alerts, failing over automatically if the
+  active OS reboots into another OS.
+- `disconnected = true` keeps a host in your configuration without probing it
+  or raising offline alerts until you reconnect it via `H`/`S` in `agent-top`
+  or `agent-top hosts reconnect <host>`.

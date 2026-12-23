@@ -282,6 +282,10 @@ type tuiModel struct {
 	cachedHasRemoteFleet    bool
 	fleetCache              *FleetCache
 	showHelp                bool
+	showHosts               bool
+	hostsCursor             int
+	hostsScroll             int
+	showOfflineHosts        bool
 	detailOpen              [tuiTabCount]bool
 	jobViewOpen             bool
 	jobViewJob              TuiJobSummary
@@ -444,19 +448,30 @@ func (m *tuiModel) redactCacheKey() tuiRedactCacheKey {
 }
 
 // summarizeFleetErrors inspects a FleetSnapshot's host results and returns
-// (allOffline, summary). When all hosts failed, allOffline is true.
+// (allOffline, summary). Manually disconnected hosts and multi-boot standby
+// siblings are expected to be offline and never trigger errors. When all
+// expected hosts failed, allOffline is true.
 func summarizeFleetErrors(fs *FleetSnapshot) (bool, string) {
 	if fs == nil || len(fs.Hosts) == 0 {
 		return false, ""
 	}
 	online := 0
+	expected := 0
 	var errs, partial []string
 	seen := map[string]bool{}
+	// Group offline siblings of the same multi-boot machine so a powered-off
+	// dual-boot box reports once ("minipc (lin-minipc, win-minipc): offline")
+	// instead of counting as two separate broken hosts.
+	offlineMachines := map[string][]string{}
+	var offlineMachineOrder []string
+	offlineMachineErr := map[string]string{}
+
 	for _, h := range fs.Hosts {
-		hl := shortFleetHost(h.Host)
-		if hl == "" {
-			hl = h.Host
+		if h.Disconnected || h.Standby {
+			continue
 		}
+		expected++
+		hl := fleetHostDisplayName(h)
 		if h.Online {
 			online++
 			if h.Error != "" {
@@ -468,13 +483,38 @@ func summarizeFleetErrors(fs *FleetSnapshot) (bool, string) {
 		if detail == "" {
 			detail = "offline"
 		}
+		if mk := fleetHostGroupKey(h.Machine); mk != "" {
+			if _, ok := offlineMachines[mk]; !ok {
+				offlineMachineOrder = append(offlineMachineOrder, mk)
+				offlineMachineErr[mk] = detail
+			}
+			offlineMachines[mk] = append(offlineMachines[mk], hl)
+			continue
+		}
 		entry := hl + ": " + detail
 		if !seen[entry] {
 			seen[entry] = true
 			errs = append(errs, entry)
 		}
 	}
-	offline := len(fs.Hosts) - online
+	for _, mk := range offlineMachineOrder {
+		names := offlineMachines[mk]
+		detail := offlineMachineErr[mk]
+		var entry string
+		if len(names) >= 2 {
+			entry = fmt.Sprintf("%s (%s): %s", mk, strings.Join(names, ", "), detail)
+		} else {
+			entry = names[0] + ": " + detail
+		}
+		if !seen[entry] {
+			seen[entry] = true
+			errs = append(errs, entry)
+		}
+	}
+	if expected == 0 {
+		return false, ""
+	}
+	offline := expected - online
 	if offline == 0 {
 		return false, strings.Join(partial, "; ")
 	}
@@ -482,12 +522,12 @@ func summarizeFleetErrors(fs *FleetSnapshot) (bool, string) {
 		if len(errs) > 0 {
 			return true, "fleet unreachable (" + strings.Join(errs, "; ") + ")"
 		}
-		return true, fmt.Sprintf("all %d fleet hosts offline", len(fs.Hosts))
+		return true, fmt.Sprintf("all %d fleet hosts offline", expected)
 	}
 	if len(errs) > 0 {
-		return false, fmt.Sprintf("%d/%d peers offline (%s)", offline, len(fs.Hosts), strings.Join(append(errs, partial...), "; "))
+		return false, fmt.Sprintf("%d/%d peers offline (%s)", offline, expected, strings.Join(append(errs, partial...), "; "))
 	}
-	return false, fmt.Sprintf("%d/%d peers offline", offline, len(fs.Hosts))
+	return false, fmt.Sprintf("%d/%d peers offline", offline, expected)
 }
 
 func (m *tuiModel) fleetOnlineCount() int {
@@ -728,15 +768,23 @@ func (m *tuiModel) displayLocalHost() string {
 	return "local"
 }
 
-// fleetHostCount returns (online, total) hosts in the current fleet view.
+// fleetHostCount returns (online, expected) hosts in the current fleet view,
+// excluding manually disconnected hosts and standby multi-boot siblings.
 func (m *tuiModel) fleetHostCount() (online, total int) {
 	if m.snap.fleet != nil && len(m.snap.fleet.Hosts) > 0 {
 		for _, h := range m.snap.fleet.Hosts {
+			if h.Disconnected || h.Standby {
+				continue
+			}
+			total++
 			if h.Online {
 				online++
 			}
 		}
-		return online, len(m.snap.fleet.Hosts)
+		if total == 0 {
+			return 0, len(m.snap.fleet.Hosts)
+		}
+		return online, total
 	}
 	if len(m.fleetPeers) > 0 {
 		return len(m.fleetPeers), len(m.fleetPeers)
@@ -1688,6 +1736,9 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 	if m.inboxComposeOpen {
 		return m.handleInboxComposeKey(ev)
 	}
+	if m.showHosts {
+		return m.handleHostsKey(ev)
+	}
 	if m.showHelp {
 		switch ev.kind {
 		case keyEsc:
@@ -1731,6 +1782,10 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 				m.showHelp = false
 				m.helpScroll = 0
 				m.invalidateViewportBounds()
+			case 'H', 'S':
+				m.showHelp = false
+				m.helpScroll = 0
+				m.openHostsOverlay()
 			case 'j':
 				m.scrollHelp(1)
 			case 'k':
@@ -1956,6 +2011,20 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 				} else {
 					m.notice = "hidden quota accounts hidden"
 				}
+			} else {
+				m.openHostsOverlay()
+			}
+		case 'S':
+			m.openHostsOverlay()
+		case 'o':
+			if m.fleetEnabled {
+				m.showOfflineHosts = !m.showOfflineHosts
+				m.invalidateViewportBounds()
+				if m.showOfflineHosts {
+					m.notice = "showing standby & disconnected hosts"
+				} else {
+					m.notice = "standby & disconnected hosts collapsed"
+				}
 			}
 		case 'h':
 			m.switchTab((m.tab + tuiTabCount - 1) % tuiTabCount)
@@ -2115,6 +2184,7 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 			m.privacy = (m.privacy + 1) % 3
 			m.notice = "privacy: " + tuiPrivacyLabel(m.privacy)
 		case 'r':
+			resetFleetMachineState()
 			m.notice = "refreshing..."
 			return false, true, false
 		case 'R':
@@ -3912,6 +3982,7 @@ func (m *tuiModel) renderFrameContent(width, height int, useColor bool) string {
 	origHost := m.snap.host
 	origLinkedSessions := m.snap.linked.Sessions
 	origQuotas := m.snap.quotas
+	origFleet := m.snap.fleet
 	if m.privacy > 0 {
 		origSnap := m.snap
 		key := m.redactCacheKey()
@@ -4059,7 +4130,11 @@ func (m *tuiModel) renderFrameContent(width, height int, useColor bool) string {
 
 	bodyStartRow := len(lines) + 1
 	var body []string
-	if m.showHelp {
+	if m.showHosts {
+		blocks := m.renderHostsBlocks(width, bodyH, pal, origFleet)
+		body = tuiRenderViewport(blocks, &m.hostsScroll, m.autoReveal, m.hostsCursor, bodyStartRow, bodyH, width, &m.layout)
+		m.autoReveal = false
+	} else if m.showHelp {
 		blocks := m.renderHelpBlocks(width, bodyH, pal)
 		body = tuiRenderViewport(blocks, &m.helpScroll, false, -1, bodyStartRow, bodyH, width, &m.layout)
 	} else {
@@ -4453,6 +4528,25 @@ func (m *tuiModel) renderFooter(width int, pal tuiPalette) string {
 		return pal.dim + tuiTrimKeyHints(keys, width) + pal.reset
 	}
 	scrollCue := m.footerScrollCue(width, pal)
+	if m.showHosts {
+		keys := "j/k select  Enter/d/c disconnect/reconnect  r retry  Esc/H close"
+		if width < 68 {
+			keys = "j/k  Enter toggle  r retry  Esc close"
+		}
+		noticeText := m.displayFooterNotice()
+		if noticeText != "" {
+			note := pal.yellow + noticeText + pal.reset
+			nw := tuiVisibleWidth(note)
+			if maxLeft := width - nw - 2; maxLeft >= 8 {
+				lClip := pal.dim + tuiTrimKeyHints(keys, maxLeft) + pal.reset
+				if gap := width - tuiVisibleWidth(lClip) - nw; gap >= 1 {
+					return lClip + strings.Repeat(" ", gap) + note
+				}
+			}
+			return pal.yellow + truncateRunes(noticeText, width) + pal.reset
+		}
+		return pal.dim + tuiTrimKeyHints(keys, width) + pal.reset
+	}
 	if m.showHelp {
 		keys := "j/k scroll  PgUp/PgDn page  g/G top/end  ?/Esc close  q quit"
 		if width < 64 {
@@ -4604,6 +4698,7 @@ func (m *tuiModel) renderHelpBlocks(width, height int, pal tuiPalette) []tuiVBlo
 			{"PgUp / PgDn", "Page scroll viewport (or 10 rows)"},
 			{"g / G", "Jump to top / bottom"},
 			{"Mouse", "Click tabs/boxes/rows, wheel scroll, RClick back"},
+			{"H / S / o", "Hosts settings (disconnect) · standby/disc strip"},
 			{"? / q / ^C", "Toggle help / Quit"},
 		}
 		rightEntries := [][2]string{
@@ -4652,7 +4747,8 @@ func (m *tuiModel) renderHelpBlocks(width, height int, pal tuiPalette) []tuiVBlo
 			{"w / v / a", "Window (24h..365d) / group / agent or inbox filter"},
 			{"b", "Bedside parity comparison (Usage)"},
 			{"c / [/] / d", "Chart tok$↔tok / scrub timeline / 30d peak"},
-			{"f / s / p", "Fleet (or Session filter/sort) / Privacy"},
+			{"f / H / o", "Fleet toggle · Hosts settings (S any tab) · standby/disc"},
+			{"s / p", "Session filter/sort · Privacy"},
 			{"r / R", "Refresh / force live quotas + credits"},
 			{"? / q", "Toggle help / Quit"},
 		}
@@ -5404,6 +5500,7 @@ func (m *tuiModel) buildHostSummaryLines(innerW int, pal tuiPalette) []string {
 			if strip := FormatFleetHostStrip(*m.snap.fleet, max(16, innerW-9)); strip != "" {
 				lines = append(lines, " "+pal.cyan+"Fleet:"+pal.reset+" "+strip)
 			}
+			lines = append(lines, m.buildFleetStandbyStripLines(innerW, pal)...)
 		}
 		if m.snap.fleetErr != "" {
 			lines = append(lines, " "+pal.red+"Fleet error: "+truncateRunes(m.snap.fleetErr, max(12, innerW-15))+pal.reset)
@@ -5442,6 +5539,7 @@ func (m *tuiModel) buildHostSummaryLines(innerW int, pal tuiPalette) []string {
 				if strip := FormatFleetHostStrip(*m.snap.fleet, max(16, innerW-9)); strip != "" {
 					lines = append(lines, " "+pal.cyan+"Fleet:"+pal.reset+" "+strip)
 				}
+				lines = append(lines, m.buildFleetStandbyStripLines(innerW, pal)...)
 				if m.snap.fleetErr != "" {
 					lines = append(lines, " "+pal.red+"Fleet error: "+truncateRunes(m.snap.fleetErr, max(12, innerW-15))+pal.reset)
 				}
@@ -5477,6 +5575,7 @@ func (m *tuiModel) buildHostSummaryLines(innerW int, pal tuiPalette) []string {
 			if strip := FormatFleetHostStrip(*m.snap.fleet, maxStripW); strip != "" {
 				lines = append(lines, " "+pal.cyan+"Fleet:"+pal.reset+" "+strip)
 			}
+			lines = append(lines, m.buildFleetStandbyStripLines(innerW, pal)...)
 		}
 		if m.snap.fleetErr != "" {
 			lines = append(lines, " "+pal.red+"Fleet error: "+truncateRunes(m.snap.fleetErr, max(12, innerW-15))+pal.reset)

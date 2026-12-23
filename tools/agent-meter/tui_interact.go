@@ -908,6 +908,18 @@ func (r *tuiPrivacyRedactor) redactAlert(al TuiAlertItem) TuiAlertItem {
 func (r *tuiPrivacyRedactor) redactFleet(fs FleetSnapshot) *FleetSnapshot {
 	fs.Hosts = redactEach(fs.Hosts, func(h FleetHostSummary) FleetHostSummary {
 		h.Host = r.host(h.Host)
+		if h.Profile != "" {
+			h.Profile = r.host(h.Profile)
+		}
+		if h.Target != "" && !h.Local {
+			h.Target = r.host(h.Target)
+		}
+		if h.Machine != "" {
+			h.Machine = "multi-boot"
+		}
+		if h.StandbyFor != "" {
+			h.StandbyFor = r.host(h.StandbyFor)
+		}
 		h.Error = r.scrubText(h.Error)
 		h.InboxErr = r.scrubText(h.InboxErr)
 		h.AlertsErr = r.scrubText(h.AlertsErr)
@@ -962,6 +974,24 @@ func tuiRedactSnapshotWithPeers(snap tuiSnapshot, level int, usageBy string, ext
 		for _, h := range snap.fleet.Hosts {
 			if strings.TrimSpace(h.Host) != "" {
 				r.host(h.Host)
+			}
+			if strings.TrimSpace(h.Profile) != "" {
+				r.host(h.Profile)
+			}
+			if strings.TrimSpace(h.Target) != "" && !h.Local {
+				r.host(h.Target)
+			}
+			if strings.TrimSpace(h.StandbyFor) != "" {
+				r.host(h.StandbyFor)
+			}
+			if mk := strings.TrimSpace(h.Machine); mk != "" {
+				// Register both original-case and lowercased machine group IDs
+				// so scrubText masks preformatted grouped fleet errors (e.g.
+				// "minipc (lin-minipc, win-minipc): offline") at privacy >= 1.
+				alias := r.alias("machine", strings.ToLower(mk))
+				r.hostAliases[mk] = alias
+				r.hostAliases[strings.ToLower(mk)] = alias
+				r.hostDirty = true
 			}
 		}
 	}

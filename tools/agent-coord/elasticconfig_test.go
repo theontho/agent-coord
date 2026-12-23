@@ -96,3 +96,36 @@ func TestHumanCapFormatsSmallPositiveSizesInMiB(t *testing.T) {
 	assertEq(t, humanCap(100*float64(MiB)), "0.1G")
 	assertEq(t, humanCap(2*float64(GiB)), "2.0G")
 }
+
+func TestParseTOMLInlineTables(t *testing.T) {
+	text := `
+[hosts]
+lin-minipc = { ssh = "mac@lin-minipc.ts.net", machine = "minipc" }
+win-minipc = { ssh = "mac@win-minipc.ts.net", machine = "minipc" }
+rpi4-hermes = { ssh = "mac@rpi4-hermes.ts.net", disconnected = true }
+"192.0.2.10" = { ssh = "user@192.0.2.10", disconnected = true }
+`
+	data, err := parseTOML(text)
+	if err != nil {
+		t.Fatalf("parseTOML inline tables failed: %v", err)
+	}
+	hosts := data["hosts"].(map[string]any)
+	lin := hosts["lin-minipc"].(map[string]any)
+	assertEq(t, lin["ssh"], "mac@lin-minipc.ts.net")
+	assertEq(t, lin["machine"], "minipc")
+	rpi := hosts["rpi4-hermes"].(map[string]any)
+	assertEq(t, rpi["disconnected"], true)
+	ipEntry := hosts["192.0.2.10"].(map[string]any)
+	assertEq(t, ipEntry["ssh"], "user@192.0.2.10")
+	assertEq(t, ipEntry["disconnected"], true)
+
+	// loadConfig in agent-coord must accept [hosts] inline tables cleanly.
+	path := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := loadConfig(path)
+	if len(cfg.Errors) != 0 {
+		t.Fatalf("unexpected loadConfig errors: %v", cfg.Errors)
+	}
+}

@@ -673,12 +673,43 @@ func hasUnterminatedTOMLString(line string) bool {
 }
 
 func tomlKeys(text string) ([]string, error) {
+	var rawParts []string
+	var quote rune
+	escaped := false
+	start := 0
+	for i, r := range text {
+		switch {
+		case escaped:
+			escaped = false
+		case quote == '"' && r == '\\':
+			escaped = true
+		case quote != 0 && r == quote:
+			quote = 0
+		case quote == 0 && (r == '"' || r == '\''):
+			quote = r
+		case quote == 0 && r == '.':
+			rawParts = append(rawParts, text[start:i])
+			start = i + 1
+		}
+	}
+	if quote != 0 {
+		return nil, fmt.Errorf("unterminated quoted key %q", text)
+	}
+	rawParts = append(rawParts, text[start:])
+
 	var keys []string
-	for _, part := range strings.Split(text, ".") {
+	for _, part := range rawParts {
 		part = strings.TrimSpace(part)
-		if len(part) >= 2 && (part[0] == '"' && part[len(part)-1] == '"' || part[0] == '\'' && part[len(part)-1] == '\'') {
+		switch {
+		case len(part) >= 2 && part[0] == '"' && part[len(part)-1] == '"':
+			s, err := strconv.Unquote(part)
+			if err != nil {
+				return nil, fmt.Errorf("invalid key %q", part)
+			}
+			part = s
+		case len(part) >= 2 && part[0] == '\'' && part[len(part)-1] == '\'':
 			part = part[1 : len(part)-1]
-		} else if !bareKey.MatchString(part) {
+		case !bareKey.MatchString(part):
 			return nil, fmt.Errorf("invalid key %q", part)
 		}
 		keys = append(keys, part)
@@ -707,6 +738,8 @@ func tomlValue(text string) (any, error) {
 	switch {
 	case len(text) >= 2 && text[0] == '[' && text[len(text)-1] == ']':
 		return tomlArray(text[1 : len(text)-1])
+	case len(text) >= 2 && text[0] == '{' && text[len(text)-1] == '}':
+		return tomlInlineTable(text[1 : len(text)-1])
 	case text == "true":
 		return true, nil
 	case text == "false":
@@ -729,9 +762,107 @@ func tomlValue(text string) (any, error) {
 	return nil, fmt.Errorf("invalid value %q", text)
 }
 
+func tomlInlineTable(text string) (map[string]any, error) {
+	out := map[string]any{}
+	if strings.TrimSpace(text) == "" {
+		return out, nil
+	}
+	var quote rune
+	escaped := false
+	bracketDepth := 0
+	braceDepth := 0
+	start := 0
+	add := func(part string, last bool) error {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			if last {
+				return nil
+			}
+			return fmt.Errorf("empty inline table entry")
+		}
+		eqIdx := -1
+		var q rune
+		esc := false
+		for i, r := range part {
+			switch {
+			case esc:
+				esc = false
+			case q == '"' && r == '\\':
+				esc = true
+			case q != 0 && r == q:
+				q = 0
+			case q == 0 && (r == '"' || r == '\''):
+				q = r
+			case q == 0 && r == '=':
+				eqIdx = i
+			}
+			if eqIdx >= 0 {
+				break
+			}
+		}
+		if eqIdx < 0 {
+			return fmt.Errorf("expected key = value in inline table")
+		}
+		path, err := tomlKeys(part[:eqIdx])
+		if err != nil {
+			return err
+		}
+		val, err := tomlValue(strings.TrimSpace(part[eqIdx+1:]))
+		if err != nil {
+			return err
+		}
+		tbl, err := tomlTable(out, path[:len(path)-1])
+		if err != nil {
+			return err
+		}
+		key := path[len(path)-1]
+		if _, dup := tbl[key]; dup {
+			return fmt.Errorf("duplicate key %s", key)
+		}
+		tbl[key] = val
+		return nil
+	}
+	for i, r := range text {
+		switch {
+		case escaped:
+			escaped = false
+		case quote == '"' && r == '\\':
+			escaped = true
+		case quote != 0 && r == quote:
+			quote = 0
+		case quote == 0 && (r == '"' || r == '\''):
+			quote = r
+		case quote == 0 && r == '[':
+			bracketDepth++
+		case quote == 0 && r == ']':
+			bracketDepth--
+		case quote == 0 && r == '{':
+			braceDepth++
+		case quote == 0 && r == '}':
+			braceDepth--
+		case quote == 0 && bracketDepth == 0 && braceDepth == 0 && r == ',':
+			if err := add(text[start:i], false); err != nil {
+				return nil, err
+			}
+			start = i + 1
+		}
+	}
+	if quote != 0 {
+		return nil, fmt.Errorf("unterminated string in inline table")
+	}
+	if bracketDepth != 0 || braceDepth != 0 {
+		return nil, fmt.Errorf("unbalanced brackets in inline table")
+	}
+	if err := add(text[start:], true); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func tomlArray(text string) (any, error) {
 	items := []any{}
 	var quote rune
+	braceDepth := 0
 	start := 0
 	add := func(part string, last bool) error {
 		part = strings.TrimSpace(part)
@@ -762,7 +893,11 @@ func tomlArray(text string) (any, error) {
 			quote = 0
 		case quote == 0 && (r == '"' || r == '\''):
 			quote = r
-		case quote == 0 && r == ',':
+		case quote == 0 && r == '{':
+			braceDepth++
+		case quote == 0 && r == '}':
+			braceDepth--
+		case quote == 0 && braceDepth == 0 && r == ',':
 			if err := add(text[start:i], false); err != nil {
 				return nil, err
 			}
@@ -771,6 +906,9 @@ func tomlArray(text string) (any, error) {
 	}
 	if quote != 0 {
 		return nil, fmt.Errorf("unterminated string in array")
+	}
+	if braceDepth != 0 {
+		return nil, fmt.Errorf("unterminated inline table in array")
 	}
 	if err := add(text[start:], true); err != nil {
 		return nil, err
