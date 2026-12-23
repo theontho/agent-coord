@@ -84,6 +84,9 @@ var (
 
 	fleetPeerQuotaMemMu sync.RWMutex
 	fleetPeerQuotaMem   = map[string]fleetPeerQuotaMemEntry{}
+
+	fleetPowerShellPeerMu sync.RWMutex
+	fleetPowerShellPeers  = map[string]bool{}
 )
 
 type fleetPeerQuotaMemEntry struct {
@@ -650,6 +653,77 @@ func normalizeFleetBy(by string) string {
 	default:
 		return "agent"
 	}
+}
+
+func psQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+}
+
+func isPowerShellFleetPeer(host string) bool {
+	key := strings.ToLower(strings.TrimSpace(host))
+	if key == "" {
+		return false
+	}
+	fleetPowerShellPeerMu.RLock()
+	ok := fleetPowerShellPeers[key]
+	fleetPowerShellPeerMu.RUnlock()
+	return ok
+}
+
+func setPowerShellFleetPeer(host string, isPS bool) {
+	key := strings.ToLower(strings.TrimSpace(host))
+	if key == "" {
+		return
+	}
+	fleetPowerShellPeerMu.Lock()
+	if isPS {
+		fleetPowerShellPeers[key] = true
+	} else {
+		delete(fleetPowerShellPeers, key)
+	}
+	fleetPowerShellPeerMu.Unlock()
+}
+
+func resetPowerShellFleetPeers() {
+	fleetPowerShellPeerMu.Lock()
+	fleetPowerShellPeers = map[string]bool{}
+	fleetPowerShellPeerMu.Unlock()
+}
+
+func isPowerShellSyntaxError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "At line:1 char:") ||
+		strings.Contains(msg, "ParserError") ||
+		strings.Contains(msg, "The term 'PATH=") ||
+		strings.Contains(msg, "'PATH' is not recognized") ||
+		strings.Contains(msg, "is not recognized as the name of a cmdlet")
+}
+
+func isPOSIXSyntaxErrorOnPS(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "syntax error near unexpected token") ||
+		strings.Contains(msg, "command not found") ||
+		strings.Contains(msg, ": not found")
+}
+
+func buildFleetRemotePowerShellScript(sinceSec float64, by, agentFilter string, localScan bool) string {
+	q := newFleetQuery(sinceSec, by, agentFilter, localScan)
+	args := []string{psQuote("fleet-export")}
+	if localScan {
+		args = append(args, psQuote("--local"))
+	}
+	if q.agent != "" {
+		args = append(args, psQuote("--agent"), psQuote(q.agent))
+	}
+	args = append(args, psQuote("--since"), psQuote(q.since), psQuote("--by"), psQuote(q.by))
+	return fmt.Sprintf(`$env:Path = "$HOME\.local\bin;$env:Path"; $a = @(%s); if (Get-Command agent-top -ErrorAction SilentlyContinue) { & agent-top @a } elseif (Get-Command agent-coord -ErrorAction SilentlyContinue) { & agent-coord @a } else { Write-Error 'agent-top/agent-coord not found'; exit 127 }`,
+		strings.Join(args, ", "))
 }
 
 // buildFleetRemoteScript is the one command a refresh runs on a peer. Peers
@@ -1270,8 +1344,25 @@ func collectRemoteFleetHost(ctx context.Context, host string, opts FleetOptions,
 	if sinceSec <= 0 {
 		sinceSec = 7 * 86400
 	}
-	script := buildFleetRemoteScript(sinceSec, opts.By, opts.AgentFilter, opts.LocalScan)
+	usePS := isPowerShellFleetPeer(host)
+	var script string
+	if usePS {
+		script = buildFleetRemotePowerShellScript(sinceSec, opts.By, opts.AgentFilter, opts.LocalScan)
+	} else {
+		script = buildFleetRemoteScript(sinceSec, opts.By, opts.AgentFilter, opts.LocalScan)
+	}
 	raw, err := fleetSSHRunFn(hostCtx, host, script)
+	if err != nil && len(bytes.TrimSpace(raw)) == 0 && hostCtx.Err() == nil {
+		if !usePS && isPowerShellSyntaxError(err) {
+			setPowerShellFleetPeer(host, true)
+			psScript := buildFleetRemotePowerShellScript(sinceSec, opts.By, opts.AgentFilter, opts.LocalScan)
+			raw, err = fleetSSHRunFn(hostCtx, host, psScript)
+		} else if usePS && isPOSIXSyntaxErrorOnPS(err) {
+			setPowerShellFleetPeer(host, false)
+			posixScript := buildFleetRemoteScript(sinceSec, opts.By, opts.AgentFilter, opts.LocalScan)
+			raw, err = fleetSSHRunFn(hostCtx, host, posixScript)
+		}
+	}
 	latency := time.Since(start).Milliseconds()
 
 	res := fleetHostResult{
@@ -2686,6 +2777,7 @@ func MergeFleetRecentJobs(jobSets [][]TuiJobSummary, limit int) []TuiJobSummary 
 // ---------------------------------------------------------------- peer quota pull
 
 const fleetPeerQuotaScript = `PATH="$HOME/.local/bin:$PATH"; if command -v agent-quota >/dev/null 2>&1; then agent-quota --cached --json; elif command -v agent-coord >/dev/null 2>&1; then agent-coord quota --cached --json; else exit 127; fi`
+const fleetPeerQuotaPowerShellScript = `$env:Path = "$HOME\.local\bin;$env:Path"; if (Get-Command agent-quota -ErrorAction SilentlyContinue) { & agent-quota --cached --json } elseif (Get-Command agent-coord -ErrorAction SilentlyContinue) { & agent-coord quota --cached --json } else { exit 127 }`
 
 func parsePeerQuotasOutput(raw []byte) []AccountQuota {
 	if qs := parseQuotasJSON(raw); len(qs) > 0 {
@@ -2728,7 +2820,21 @@ func defaultPullFleetPeerQuotas(ctx context.Context, peers []string, timeout tim
 			defer wg.Done()
 			hostCtx, cancel := context.WithTimeout(ctx, timeout)
 			defer cancel()
-			raw, err := fleetSSHRunFn(hostCtx, host, fleetPeerQuotaScript)
+			usePS := isPowerShellFleetPeer(host)
+			script := fleetPeerQuotaScript
+			if usePS {
+				script = fleetPeerQuotaPowerShellScript
+			}
+			raw, err := fleetSSHRunFn(hostCtx, host, script)
+			if err != nil && len(bytes.TrimSpace(raw)) == 0 && hostCtx.Err() == nil {
+				if !usePS && isPowerShellSyntaxError(err) {
+					setPowerShellFleetPeer(host, true)
+					raw, err = fleetSSHRunFn(hostCtx, host, fleetPeerQuotaPowerShellScript)
+				} else if usePS && isPOSIXSyntaxErrorOnPS(err) {
+					setPowerShellFleetPeer(host, false)
+					raw, err = fleetSSHRunFn(hostCtx, host, fleetPeerQuotaScript)
+				}
+			}
 			if err != nil && len(bytes.TrimSpace(raw)) == 0 {
 				return
 			}
