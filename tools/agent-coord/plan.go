@@ -72,6 +72,7 @@ type planner struct {
 	lockedForever    map[string]int // slots of plain locks with no expiry, outside any lease
 	jobs             endHeap
 	lastSource       string
+	hostBlocked      bool // a measurement still holds the line, with no predictable start
 	window           float64
 	diskFreeByMount  map[string]int64
 	diskFreeMeasured map[string]bool
@@ -244,7 +245,19 @@ func (p *planner) place(req *Lease, pinned *float64) Planned {
 		return Planned{Note: "larger than this computer"}
 	}
 	if req.ID != "" && p.c.stuck(req) { // a check's probe has not waited
+		if req.ExclusiveMemory {
+			return Planned{Note: "stuck: host not ready for measurement; others may pass it"}
+		}
 		return Planned{Note: "stuck: short of memory held outside leases; others may pass it"}
+	}
+	// The reservation plan still places ordinary and plain --exclusive
+	// requests at their claims. An isolated measurement needs a quiet host;
+	// until it yields, its unknown start also holds up the rest of the line.
+	if req.ExclusiveMemory && p.leases == 0 && p.at == p.now {
+		if note := p.c.measurementBlock(req); note != "" {
+			p.hostBlocked = true
+			return Planned{Note: note}
+		}
 	}
 	if !p.fits(req, true) {
 		return Planned{Note: "would not fit even if every lease ended (memory or disk held outside leases, or a lock without expiry)"}
@@ -263,17 +276,6 @@ func (p *planner) place(req *Lease, pinned *float64) Planned {
 		// The head's projection (measured use) is later than this plan's.
 		p.advanceTo(*pinned)
 		source = "projection"
-	}
-	// The reservation plan cannot predict when external memory use or
-	// pressure will drop. Do not report "now" for a blocked request.
-	if source == "now" {
-		if kind, _ := p.c.pressureHold(req); kind != "" || (req.ExclusiveMemory && p.c.measurementBusy() != "") {
-			return Planned{Note: "waiting for host conditions to improve; checked each tick"}
-		}
-		if p.c.available != nil && p.c.memClaim(req) > p.c.liveMemory(req).room() &&
-			(req.ExclusiveMemory || !p.c.memFits(p.c.memClaim(req), nil)) {
-			return Planned{Note: "waiting for available memory; checked each tick"}
-		}
 	}
 	if p.window > 0 && p.at > p.now+p.window {
 		return Planned{Note: fmt.Sprintf("beyond the %s planning window", approxDuration(p.window))}
@@ -295,8 +297,7 @@ func (c *Coordinator) planLine(queue []*Lease) map[*Lease]Planned {
 			pinned = req.ProjectedStart
 		}
 		planned := p.place(req, pinned)
-		if !planned.Known && planned.Note != "" && p.window > 0 && p.at > p.now+p.window {
-			// Past the window everything behind is unknown too.
+		if p.hostBlocked || (!planned.Known && planned.Note != "" && p.window > 0 && p.at > p.now+p.window) {
 			for _, rest := range queue[i:] {
 				out[rest] = planned
 			}

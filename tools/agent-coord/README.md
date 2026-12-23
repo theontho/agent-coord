@@ -1179,7 +1179,10 @@ command and `--max-wait` so a busy host does not hold up the line indefinitely.
   (`null`, with `expected_note`) for a request that would not fit even if
   every lease ended (a lock held without expiry, memory or disk held
   outside leases, a stuck request) or that would start more than
-  `backfill_window` (24 hours) ahead.
+  `backfill_window` (24 hours) ahead. A measurement waiting on host
+  conditions with no other leases has no predictable start. Until it yields,
+  requests held behind it report the same `expected_note` and unknown start.
+  Ordinary and plain `--exclusive` requests still use reservation estimates.
 
   **Why is it waiting?** `agent-coord why ID` (a waiting request) and
   `agent-coord check ... --explain` (a probe) evaluate every rule on its
