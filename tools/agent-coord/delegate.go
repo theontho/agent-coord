@@ -454,6 +454,7 @@ func (c *Coordinator) refreshDelegation() {
 		return
 	}
 	c.delegated = c.delegation()
+	c.topology = readCPUTopology(c.topology, c.delegated.CPUs)
 }
 
 // isTimingPinTarget says whether x is a timing run that shares the host with
@@ -478,21 +479,17 @@ func leaseUnit(x *Lease) string {
 	return ""
 }
 
-// availableCPUs are the CPU IDs available to the user manager for cpuset
-// pinning.
-func (c *Coordinator) availableCPUs() []int {
-	if len(c.delegated.CPUs) > 0 {
-		return c.delegated.CPUs
+// Do not move a running pin, even when a CPU goes offline temporarily.
+func (c *Coordinator) timingPins() map[int]bool {
+	used := map[int]bool{}
+	for _, x := range c.State.Leases {
+		if isTimingPinTarget(x) && leaseUnit(x) != "" {
+			for _, cpu := range parseCPUSet(x.AllowedCPUs) {
+				used[cpu] = true
+			}
+		}
 	}
-	n := int(math.Floor(c.capacityCores()))
-	if n <= 0 {
-		return nil
-	}
-	out := make([]int, n)
-	for i := range out {
-		out[i] = i
-	}
-	return out
+	return used
 }
 
 // assignCPUPins computes AllowedCPUs assignments for active leases when cpuset
@@ -508,15 +505,6 @@ func (c *Coordinator) assignCPUPins() map[string]string {
 	if !c.delegated.HasCPUSet {
 		return out
 	}
-	avail := c.availableCPUs()
-	if len(avail) < 2 {
-		return out
-	}
-	availSet := map[int]bool{}
-	for _, cpu := range avail {
-		availSet[cpu] = true
-	}
-
 	var timingLeases []*Lease
 	for _, x := range c.State.Leases {
 		if isTimingPinTarget(x) && leaseUnit(x) != "" {
@@ -537,73 +525,26 @@ func (c *Coordinator) assignCPUPins() map[string]string {
 
 	// Sort deterministically by lease ID so assignments stay reproducible.
 	sort.SliceStable(timingLeases, func(i, j int) bool { return timingLeases[i].ID < timingLeases[j].ID })
-	used := map[int]bool{}
-	pinned := map[string]bool{}
-
-	// First pass: preserve existing valid pins on running timing leases so a
-	// running benchmark never migrates cores.
+	used := c.timingPins()
 	for _, x := range timingLeases {
-		if x.AllowedCPUs == "" {
+		if x.AllowedCPUs != "" {
 			continue
 		}
-		cur := parseCPUSet(x.AllowedCPUs)
-		valid := len(cur) > 0
-		for _, cpu := range cur {
-			if !availSet[cpu] || used[cpu] {
-				valid = false
-				break
-			}
-		}
-		if valid {
-			for _, cpu := range cur {
-				used[cpu] = true
-			}
-			pinned[x.ID] = true
-		} else {
-			x.AllowedCPUs = ""
-		}
-	}
-
-	// Second pass: allocate dedicated CPUs to newly started timing leases,
-	// always keeping at least one CPU unpinned so sibling leases can still run.
-	for _, x := range timingLeases {
-		if pinned[x.ID] {
-			continue
-		}
-		need := max(1, int(math.Ceil(x.Cores)))
-		var free []int
-		for _, cpu := range avail {
-			if !used[cpu] {
-				free = append(free, cpu)
-			}
-		}
-		if len(free) <= 1 {
-			continue // leave the last CPU for non-timing leases
-		}
-		take := min(need, len(free)-1)
-		picked := free[:take]
+		picked := c.topology.timingCPUs(used, x.Cores)
 		for _, cpu := range picked {
 			used[cpu] = true
 		}
 		x.AllowedCPUs = formatCPUSet(picked)
-		pinned[x.ID] = true
 	}
-
-	var other []int
-	for _, cpu := range avail {
-		if !used[cpu] {
-			other = append(other, cpu)
-		}
-	}
-	otherSpec := formatCPUSet(other)
+	otherSpec := formatCPUSet(c.topology.freeCPUs(used))
 	for _, x := range c.State.Leases {
 		u := leaseUnit(x)
 		if u == "" {
 			continue
 		}
-		if pinned[x.ID] {
+		if isTimingPinTarget(x) && x.AllowedCPUs != "" {
 			out[u] = "AllowedCPUs=" + x.AllowedCPUs
-		} else if otherSpec != "" {
+		} else if len(used) > 0 && otherSpec != "" {
 			x.AllowedCPUs = otherSpec
 			out[u] = "AllowedCPUs=" + otherSpec
 		}
@@ -652,7 +593,6 @@ func (c *Coordinator) ioSliceProps() []sliceProp {
 // cgroupStatus returns the "cgroups" object for status --json, or nil when no
 // cgroup v2 user manager is detected.
 func (c *Coordinator) cgroupStatus(mounts map[string]bool) any {
-	c.refreshDelegation()
 	d := c.delegated
 	if d.CgroupPath == "" && len(d.Controllers) == 0 {
 		return nil

@@ -295,7 +295,7 @@ func runCLI(t *testing.T, code int, flags ...string) (int, []map[string]any, []s
 	setConst(t, &RuntimeDir, t.TempDir()) // the lease file: never the live service's directory
 	calls := fakeCall(t, func(req map[string]any) map[string]any {
 		if req["op"] == "acquire" {
-			return map[string]any{"id": "L1", "state": "granted", "tmp": tmp}
+			return map[string]any{"id": "L1", "state": "granted", "tmp": tmp, "fast_cores": 0, "total_cores": 3}
 		}
 		return map[string]any{}
 	})
@@ -329,6 +329,7 @@ func TestRunDefaults(t *testing.T) {
 		}
 	}
 	if getEnv(env, "COMPUTE_LEASE_CORES") != "1" ||
+		getEnv(env, "COMPUTE_LEASE_FAST_CORES") != "0" || getEnv(env, "COMPUTE_LEASE_TOTAL_CORES") != "3" ||
 		getEnv(env, "JAVA_TOOL_OPTIONS") != "-Xss1m -XX:MaxRAM=1073741824 -XX:MaxRAMPercentage=60" {
 		t.Errorf("env: %v", env)
 	}
@@ -375,6 +376,29 @@ func TestRunGivesUpAfterMaxWait(t *testing.T) {
 	if len(why) == 0 || why[0] != "max-wait" || !strings.Contains(errs.String(), "gave up waiting") {
 		t.Fatalf("releases %v, stderr %s", why, errs)
 	}
+}
+
+func TestMixedCoreWarning(t *testing.T) {
+	setConst(t, &RuntimeDir, t.TempDir())
+	setConst(t, &noCoreDumpsFn, func() {})
+	setConst(t, &spawnFn, func([]string, float64, int64, []string, SpawnOptions) (child, func(), error) {
+		return fakeChild{0}, nil, nil
+	})
+	grant := reply{"state": "granted", "id": "L1", "allowed_cpus": "0-2", "mixed_core_classes": true, "total_cores": 3, "fast_cores": 2}
+	fakeCall(t, func(req reply) reply {
+		switch req["op"] {
+		case "acquire":
+			return grant
+		case "status":
+			return reply{"leases": []any{grant}}
+		}
+		return reply{}
+	})
+	out, errs := captureOutput(t)
+	assertEq(t, run([]string{"--as", "a", "run", "--cores=3", "--mem=1G", "--headroom=1", "--label=bench", "--", "true"}), 0)
+	assertContains(t, errs.String(), "mixed core classes")
+	assertEq(t, run([]string{"--as", "a", "status"}), 0)
+	assertContains(t, out.String(), "cpus 0-2 (mixed core classes")
 }
 
 func TestStatusText(t *testing.T) {

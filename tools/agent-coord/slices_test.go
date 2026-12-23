@@ -43,6 +43,7 @@ type propertyCall struct{ unit, assignment string }
 
 func TestLeasesGoInProjectSlicesWeightedByProject(t *testing.T) {
 	f := newEfix(t)
+	f.c.delegation = func() DelegationInfo { return DelegationInfo{} } // no host-specific IO properties
 	var calls []propertyCall
 	failing := map[string]bool{}
 	f.c.setProperty = func(unit, assignment string) bool {

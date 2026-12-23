@@ -255,6 +255,7 @@ type Coordinator struct {
 	delegation     func() DelegationInfo
 	blockInfo      func(mount string) *BlockInfo
 	delegated      DelegationInfo
+	topology       cpuTopology
 	emptySlot      func(path string) error
 	diskPoolLoaded bool
 	diskPoolPath   string

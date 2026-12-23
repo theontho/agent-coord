@@ -342,6 +342,9 @@ func runLeased(a *Args, command []string, retry map[string]any, outcome *runOutc
 		rangeText = fmt.Sprintf(" of %s:%s", g(low), g(high))
 	}
 	errln("agent-coord: %s started (%s cores%s, %s)", leaseID, g(cores), rangeText, human(float64(a.mem())))
+	if truthy(granted["mixed_core_classes"]) {
+		errln("agent-coord: %s: %s", leaseID, mixedCoreWarning)
+	}
 	leaseFile := leaseFilePath(leaseID, pid)
 	info := leaseInfo{Lease: leaseID, Min: low, Max: high, Granted: cores, Reason: "granted", Time: round(nowFn(), 1)}
 	if err := writeLeaseFile(leaseFile, info); err != nil {
@@ -349,6 +352,10 @@ func runLeased(a *Args, command []string, retry map[string]any, outcome *runOutc
 	}
 	defer removeLeaseFile(leaseFile)
 	env := setEnv(os.Environ(), "COMPUTE_LEASE_CORES", strconv.Itoa(max(int(cores), 1)))
+	if has(granted, "total_cores") {
+		env = setEnv(env, "COMPUTE_LEASE_TOTAL_CORES", gv(granted["total_cores"]))
+		env = setEnv(env, "COMPUTE_LEASE_FAST_CORES", gv(granted["fast_cores"]))
+	}
 	env = threadEnv(env, cores)
 	env = setEnv(env, "COMPUTE_LEASE_MIN", g(low))
 	env = setEnv(env, "COMPUTE_LEASE_MAX", g(high))

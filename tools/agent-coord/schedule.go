@@ -164,6 +164,10 @@ func (c *Coordinator) grant(req *Lease, cores float64) {
 	req.HeadSince, req.ProjectedStart, req.ProjectedEnding = nil, nil, nil
 	c.State.Leases = append(c.State.Leases, req)
 	c.wake(req.ID)
+	if isTimingPinTarget(req) && leaseUnit(req) != "" {
+		// A new pin lasts for the whole run. Recheck hotplug since the last tick.
+		c.refreshDelegation()
+	}
 	c.assignCPUPins()
 	c.mustFlush = true // its holder starts on the reply: write it first
 	c.log("started", req, map[string]any{"wait": round(now-req.Asked, 1)})

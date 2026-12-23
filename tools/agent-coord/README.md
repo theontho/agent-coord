@@ -377,6 +377,46 @@ enables each feature only when delegated:
   non-timing leases off those cores until the timing run finishes, then
   restores their `AllowedCPUs=`.
 
+### Fast and slow cores
+
+On Linux with `cpuset` delegation, a timing run takes the fastest class that
+can fit the whole run. If only a slower class fits, it gets that class rather
+than a mix. It tries distinct physical cores first, then extra hardware
+threads of a single class. Only when no class fits does it mix classes.
+`run` and `status` warn about a mixed pin: don't compare that time with a
+run on one class. A running pin never moves to take newly free fast cores.
+
+Linux checks online CPUs within the service's allowed set and the delegated
+set. It compares `cpu_capacity`, or `cpufreq/cpuinfo_max_freq` if capacity
+is missing. Values within 5% of the fastest in each group count alike.
+With no complete reading, or just one class, it keeps the old lowest-CPU-ID
+order, even on machines with two threads per core.
+
+`--headroom` keeps capacity unclaimed, not a particular type of core. For
+example, on 12 fast and 6 slow cores, `--cores 12 --headroom 2` can take all
+12 fast cores. Other leases can use the six slow cores, but can claim only
+four in total. As before, pins leave at least one logical CPU outside the
+dedicated sets. Ordinary runs have no dedicated pins. Admission still counts
+logical CPUs equally, and `--idle` changes priority, not core type. A faster
+benchmark alone doesn't show that weighting slow cores or steering background
+work to them would finish a queue sooner.
+
+`COMPUTE_LEASE_FAST_CORES` and `COMPUTE_LEASE_TOTAL_CORES` count the fastest
+physical cores and all physical cores in the job's CPU set at startup. Two
+threads on one core count once. A uniform machine counts every core as fast.
+These describe where the command may run, **not** how many threads to start:
+use `COMPUTE_LEASE_CORES` for that. An ordinary run's set can change as
+timing runs start and finish. `status --json` gives `fast_cores` and
+`total_cores` under `capacity` and on each held lease; `check --json` gives
+them for the CPU set a scoped run would get now, not a promise for later.
+`mixed_core_classes: true` marks a mixed timing pin.
+
+macOS reports the fastest performance level (`hw.perflevel0`) and Windows
+the highest `EfficiencyClass` from `GetLogicalProcessorInformationEx`.
+Neither pins jobs. macOS QoS can hint at the right cores, and Windows CPU
+Sets could express a preference. If the OS exposes no physical topology,
+the counts fall back to logical CPUs.
+
 ### Sharing CPU by weight (`share_cpu`, off by default)
 
 With `share_cpu = true`, a `run` that was promised nothing about its cores
