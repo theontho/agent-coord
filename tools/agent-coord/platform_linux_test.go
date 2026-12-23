@@ -399,3 +399,23 @@ func TestStatusKBReadsFieldsWithoutSplitting(t *testing.T) {
 		t.Fatalf("kernel thread %d", got)
 	}
 }
+
+func TestTimingPriorityKeepsScopeLimits(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_RUNTIME_DIR", dir)
+	setConst(t, &systemdVersionFn, func() int { return 255 })
+	writeFile(t, filepath.Join(dir, "bus"), "")
+	exe := filepath.Join(dir, "systemd-run")
+	writeFile(t, exe, "#!/bin/sh\nexit 1\n")
+	if err := os.Chmod(exe, 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	opts := SpawnOptions{NormalPriority: true, AllowedCPUs: "6-7"}
+	got := strings.Join(limited([]string{"true"}, 2, GiB, opts), " ")
+	for _, want := range []string{"--scope", "CPUQuota=200%", "MemoryMax=1073741824", "MemorySwapMax=0", "OOMPolicy=kill", "AllowedCPUs=6-7", "-- true"} {
+		assertContains(t, got, want)
+	}
+	opts.NoScope = true
+	assertEq(t, strings.Join(limited([]string{"true"}, 2, GiB, opts), " "), "true")
+}

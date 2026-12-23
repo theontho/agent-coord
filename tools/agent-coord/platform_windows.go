@@ -382,13 +382,16 @@ func archiveMounts() []string {
 
 // winJob is a lease's job object, known to startCaps by the root PID.
 type winJob struct {
-	job, port win.Handle // port: the job's completion port, 0 if none
-	cores     float64
-	mem       int64
-	warnAt    int64 // notification limit (bytes), 0 if none
-	idle      bool
-	lease     string
-	hardCap   bool
+	job, port       win.Handle // port: the job's completion port, 0 if none
+	cores           float64
+	mem             int64
+	warnAt          int64 // notification limit (bytes), 0 if none
+	idle            bool
+	lease           string
+	hardCap         bool
+	root            uint32
+	hybrid          bool
+	throttleWarning sync.Once
 }
 
 var (
@@ -449,11 +452,11 @@ func watchJobMemory(job win.Handle, warnAt int64) (win.Handle, error) {
 }
 
 // jobFor makes a job object limiting its processes to mem (job commit
-// limit) at idle priority, with CPU rate control (a weight, or a hard cap of
+// limit) at the requested priority, with CPU rate control (a weight, or a hard cap of
 // cores; see windowsCPURate), killed when the last handle (this client's)
 // closes: the counterpart of the systemd scope. Its completion port (0 if
 // none) carries the memory notification limit at warnAt.
-func jobFor(cores float64, mem, warnAt int64, idle, hardCap bool) (win.Handle, win.Handle, error) {
+func jobFor(cores float64, mem, warnAt int64, opts SpawnOptions, hardCap bool) (win.Handle, win.Handle, error) {
 	job, err := win.CreateJobObject(nil, nil)
 	if err != nil {
 		return 0, 0, err
@@ -461,15 +464,19 @@ func jobFor(cores float64, mem, warnAt int64, idle, hardCap bool) (win.Handle, w
 	var limits win.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
 	limits.BasicLimitInformation.LimitFlags = win.JOB_OBJECT_LIMIT_PRIORITY_CLASS |
 		win.JOB_OBJECT_LIMIT_JOB_MEMORY | win.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-	limits.BasicLimitInformation.PriorityClass = win.IDLE_PRIORITY_CLASS // ~ nice 19
+	limits.BasicLimitInformation.PriorityClass = windowsPriority(opts.NormalPriority)
 	limits.JobMemoryLimit = uintptr(max(mem, 16*MiB))
 	if _, err := win.SetInformationJobObject(job, win.JobObjectExtendedLimitInformation,
 		uintptr(unsafe.Pointer(&limits)), uint32(unsafe.Sizeof(limits))); err != nil {
 		win.CloseHandle(job)
 		return 0, 0, err
 	}
-	if _, ok := windowsCPURate(cores, float64(runtime.NumCPU()), idle, hardCap); ok {
-		if err := setJobRate(job, cores, idle, hardCap); err != nil {
+	if _, ok := windowsCPURate(cores, float64(runtime.NumCPU()), opts.Idle, hardCap); ok {
+		if err := setJobRate(job, cores, opts.Idle, hardCap); err != nil {
+			if opts.NormalPriority {
+				win.CloseHandle(job)
+				return 0, 0, fmt.Errorf("no CPU rate control: %w", err)
+			}
 			fmt.Fprintf(os.Stderr, "agent-coord: no CPU rate control (%v)\n", err)
 		}
 	}
@@ -545,47 +552,70 @@ func spawnLimited(cmd []string, cores float64, mem int64, env []string, opts Spa
 	}
 	hardCap := leaseHardCap(opts.Lease)
 	warnAt := windowsMemWarnAt(mem, WindowsMemWarn)
-	job, port, err := jobFor(cores, mem, warnAt, opts.Idle, hardCap)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "agent-coord: no job object (%v); running uncapped at low priority\n", err)
+	// An ordinary command may still run uncapped at idle priority, but a
+	// timing run must not silently start uncapped at normal priority.
+	fallback := func(cause error) (*os.Process, func(), error) {
+		if opts.NormalPriority {
+			return nil, func() {}, fmt.Errorf("cannot enforce timing job limits: %w", cause)
+		}
+		errln("agent-coord: no job object (%v); running uncapped at low priority", cause)
 		proc, err := start(win.IDLE_PRIORITY_CLASS)
 		return proc, func() {}, err
 	}
-	var registered int
-	cleanup := func() {
-		if registered != 0 {
-			winJobsMu.Lock()
-			delete(winJobs, registered)
-			winJobsMu.Unlock()
-		}
+	job, port, err := jobFor(cores, mem, warnAt, opts, hardCap)
+	if err != nil {
+		return fallback(err)
+	}
+	closeJob := func() {
 		if port != 0 {
 			win.CloseHandle(port)
 		}
 		win.CloseHandle(job)
 	}
 	// Start suspended, so nothing the command starts escapes the job.
-	proc, err := start(win.CREATE_SUSPENDED)
+	proc, err := start(win.CREATE_SUSPENDED | windowsPriority(opts.NormalPriority))
 	if err != nil {
-		cleanup()
+		closeJob()
 		return nil, func() {}, err
 	}
-	h, err := win.OpenProcess(win.PROCESS_SET_QUOTA|win.PROCESS_TERMINATE|0x0800, /* SUSPEND_RESUME */
-		false, uint32(proc.Pid))
+	topology := platformCPUTopology(cpuTopology{}, nil)
+	j := &winJob{job: job, port: port, cores: cores, mem: mem, warnAt: warnAt, idle: opts.Idle, lease: opts.Lease, hardCap: hardCap,
+		root: uint32(proc.Pid), hybrid: topology.counts.fast < topology.counts.total}
+	if err := startInJob(j); err != nil {
+		// The command has not run. Reap it before any fallback launch.
+		killErr := safeSignal(proc.Pid, "", os.Kill) // proc pins this PID until Wait
+		closeJob()
+		if killErr != nil && !errors.Is(killErr, os.ErrProcessDone) {
+			return nil, func() {}, fmt.Errorf("could not stop suspended process: %w", killErr)
+		}
+		_, _ = proc.Wait()
+		return fallback(err)
+	}
+	winJobsMu.Lock()
+	winJobs[proc.Pid] = j
+	winJobsMu.Unlock()
+	return proc, func() {
+		winJobsMu.Lock()
+		delete(winJobs, proc.Pid)
+		winJobsMu.Unlock()
+		closeJob()
+	}, nil
+}
+
+var startInJob = func(j *winJob) error {
+	h, err := win.OpenProcess(win.PROCESS_SET_QUOTA|win.PROCESS_TERMINATE|0x0800 /* SUSPEND_RESUME */, false, j.root)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "agent-coord: not capped (%v)\n", err)
-		return proc, cleanup, nil
+		return err
 	}
 	defer win.CloseHandle(h)
-	if err := win.AssignProcessToJobObject(job, h); err != nil {
-		fmt.Fprintf(os.Stderr, "agent-coord: not capped (%v)\n", err)
+	if err := win.AssignProcessToJobObject(j.job, h); err != nil {
+		return err
 	}
-	registered = proc.Pid
-	winJobsMu.Lock()
-	winJobs[proc.Pid] = &winJob{job: job, port: port, cores: cores, mem: mem, warnAt: warnAt,
-		idle: opts.Idle, lease: opts.Lease, hardCap: hardCap}
-	winJobsMu.Unlock()
-	procNtResumeProcess.Call(uintptr(h))
-	return proc, cleanup, nil
+	j.allowFastCores(j.root)
+	if status, _, _ := procNtResumeProcess.Call(uintptr(h)); int32(status) < 0 {
+		return fmt.Errorf("NtResumeProcess: %#x", uint32(status))
+	}
+	return nil
 }
 
 // spawnBackground starts cmd detached from this console and, where the job
@@ -639,7 +669,7 @@ func startCaps(root int, cores float64, mem int64, notify func(kind, text string
 	c := &winCaps{j: j, notify: notify, done: make(chan struct{})}
 	if j.port != 0 {
 		c.wg.Add(1)
-		go c.watchMemory()
+		go c.watchJob()
 	}
 	if j.lease != "" {
 		c.wg.Add(1)
@@ -653,8 +683,8 @@ func (c *winCaps) say(kind, text string) {
 	c.notify(kind, text)
 }
 
-// watchMemory reads the job's completion port until Close.
-func (c *winCaps) watchMemory() {
+// watchJob reads the job's completion port until Close.
+func (c *winCaps) watchJob() {
 	defer c.wg.Done()
 	told := map[uint32]bool{}
 	for {
@@ -669,6 +699,13 @@ func (c *winCaps) watchMemory() {
 		}
 		if err != nil {
 			continue // timeout (WAIT_TIMEOUT): look at done again
+		}
+		if qty == jobMsgNewProcess {
+			// For NEW_PROCESS the overlapped value is the child's PID.
+			if pid := uint32(uintptr(unsafe.Pointer(overlapped))); pid != c.j.root {
+				c.j.allowFastCores(pid)
+			}
+			continue
 		}
 		if told[qty] {
 			continue

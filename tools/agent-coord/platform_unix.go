@@ -89,17 +89,19 @@ func parseUnitPID(out string, pattern *regexp.Regexp) int {
 	return pid
 }
 
-// limited runs cmd at low priority; on Linux in a systemd scope named
+// limited lowers ordinary jobs only. Linux uses a systemd scope named
 // opts.Unit in slice opts.Slice (so the service can measure it) capped at
 // cores and mem.
 func limited(cmd []string, cores float64, mem int64, opts SpawnOptions) []string {
-	low := lowPriority(cmd)
-	if darwin {
-		return low
+	if !opts.NormalPriority {
+		cmd = lowPriority(cmd)
+	}
+	if darwin || opts.NoScope {
+		return cmd
 	}
 	if !hasScopes() {
-		fmt.Fprintln(os.Stderr, "agent-coord: no systemd user session; running uncapped at low priority")
-		return low
+		fmt.Fprintln(os.Stderr, "agent-coord: no systemd user session; running uncapped")
+		return cmd
 	}
 	out := []string{"systemd-run", "--user", "--scope", "--quiet", "--collect"}
 	if opts.Unit != "" {
@@ -109,15 +111,12 @@ func limited(cmd []string, cores float64, mem int64, opts SpawnOptions) []string
 		out = append(out, "--slice="+opts.Slice)
 	}
 	out = append(out, systemdLimits(cores, mem, limitOptions{scope: true, idle: opts.Idle, allowedCPUs: opts.AllowedCPUs, share: opts.Share})...)
-	return append(append(out, "--"), low...)
+	return append(append(out, "--"), cmd...)
 }
 
 // spawnLimited starts cmd capped at cores and mem; the caller waits.
 func spawnLimited(cmd []string, cores float64, mem int64, env []string, opts SpawnOptions) (*os.Process, func(), error) {
-	argv := lowPriority(cmd)
-	if !opts.NoScope {
-		argv = limited(cmd, cores, mem, opts)
-	}
+	argv := limited(cmd, cores, mem, opts)
 	c := exec.Command(argv[0], argv[1:]...)
 	c.Env = env
 	c.Stdin = os.Stdin

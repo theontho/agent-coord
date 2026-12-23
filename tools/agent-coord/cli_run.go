@@ -257,6 +257,13 @@ func runLeased(a *Args, command []string, retry map[string]any, outcome *runOutc
 	// A command in a scope of its own goes in its project's slice (Linux).
 	req["scoped"] = goos == "linux" && !inSystemd && hasScopesFn()
 	req["idle"] = a.Idle
+	// Priority is fixed at launch. Phase locks and later demotion do not
+	// change how the command and its existing children were started.
+	normalPriority := a.Exclusive || len(a.ExclusiveLock) > 0 || a.Headroom > 0
+	req["process_priority"] = "low"
+	if normalPriority {
+		req["process_priority"] = "normal"
+	}
 	for k, v := range retry {
 		req[k] = v
 	}
@@ -439,6 +446,7 @@ func runLeased(a *Args, command []string, retry map[string]any, outcome *runOutc
 	} else if windows && a.ManagedUnit != "" {
 		opts = SpawnOptions{Stdout: os.Stdout, Stderr: os.Stderr, Idle: a.Idle}
 	}
+	opts.NormalPriority = normalPriority
 	opts.Lease = leaseID
 	select {
 	case <-interrupted:
@@ -797,8 +805,7 @@ func xmlEscape(s string) string {
 // tier 2 (a CPU-bound job ran at 11-28% of its speed from a shell, measured
 // on macOS 27 under load); Adaptive (without XPC traffic) and Background run
 // it at background priority (3-31%), which can starve it for hours (#26).
-// Interactive leaves its priority to run, as for an attached run: nice 19,
-// the duty cycle, and AGENT_COORD_DARWIN_QOS.
+// Interactive leaves priority to run, as for an attached command.
 const launchdRunProcessType = "Interactive"
 
 // launchdPlist is the job's property list (keys sorted, as plistlib writes

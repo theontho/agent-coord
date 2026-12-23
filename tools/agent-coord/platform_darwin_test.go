@@ -171,3 +171,9 @@ func TestTableWalkFindsDescendants(t *testing.T) {
 		t.Fatalf("child's tree: %v", tree)
 	}
 }
+
+func TestTimingPrioritySkipsDarwinClamp(t *testing.T) {
+	setConst(t, &DarwinQoS, "utility")
+	assertEq(t, strings.Join(limited([]string{"true"}, 1, GiB, SpawnOptions{NormalPriority: true}), " "), "true")
+	assertEq(t, strings.Join(limited([]string{"true"}, 1, GiB, SpawnOptions{}), " "), "nice -n 19 taskpolicy -c utility true")
+}

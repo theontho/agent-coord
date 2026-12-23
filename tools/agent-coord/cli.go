@@ -43,12 +43,18 @@ QUOTA
                   [--notify-on-fail AGENT|all] [--notify-signal] [--oom-retry[=N]] [--project NAME] -- CMD ...
       Wait in line until N cores and SIZE of RAM are free, then run CMD capped
       at them (systemd scope: CPUQuota, MemoryMax; exceeding MemoryMax kills
-      CMD) at nice 19 and idle IO priority. On macOS the client samples CMD's
-      tree each second: it throttles sustained CPU over N (stop/continue duty
-      cycle) and stops CMD past 1.2x SIZE; AGENT_COORD_DARWIN_QOS=utility adds
-      a utility QoS clamp (never background priority). On Windows CMD runs in
-      a job object (weight-based CPU sharing, a hard cap of N while a timing
-      run holds cores, job memory limit with a warning at 90%, idle priority;
+      CMD). Timing runs (--exclusive, --exclusive-lock or positive --headroom)
+      use normal priority with the same limits. Ordinary runs use nice 19 and
+      idle IO on Linux, nice 19 on macOS and idle priority on Windows.
+      status --json shows process_priority (normal or low) separately from
+      queue priority. On mixed-core Windows systems, both kinds of run can
+      use fast cores without pinning.
+      On macOS the client samples the tree each second: it throttles sustained
+      CPU over N (stop/continue duty cycle) and stops CMD past 1.2x SIZE.
+      AGENT_COORD_DARWIN_QOS=utility adds a utility QoS clamp for ordinary
+      runs (never background priority). On Windows CMD runs in a job object
+      (weight-based CPU sharing, a hard cap of N while another timing run
+      holds cores, job memory limit with a warning at 90%;
       allocations past the limit fail). CMD sees COMPUTE_LEASE_CORES=N:
       give its tools that many threads. COMPUTE_LEASE_FAST_CORES and
       COMPUTE_LEASE_TOTAL_CORES count fast and total physical cores in
@@ -155,7 +161,7 @@ QUOTA
                 (non-IO leases counted at their full size), and keep them unclaimed
                 while it runs: bounds CPU contention for timing runs.
                 With Linux cpuset delegation, this and --exclusive-lock
-                prefer fast cores and warn if the pin mixes core types.
+                prefer fast cores and warn about mixed or slow-only pins.
                 Headroom need not be fast. status --json and check --json
                 report fast_cores and total_cores (read-only on macOS and Windows).
   --expect D    Expected run time (e.g. 10m), not a time limit. Defaults to the

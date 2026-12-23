@@ -88,12 +88,13 @@ type Caps interface {
 type SpawnOptions struct {
 	Unit           string   // systemd scope unit name (Linux)
 	Slice          string   // its slice (Linux; "" for the manager's default)
+	NormalPriority bool     // timing run: keep normal process priority without changing resource limits
 	Idle           bool     // CPUWeight=idle (Linux); CPU weight 1 (Windows)
 	AllowedCPUs    string   // AllowedCPUs= cpuset pin when cpuset is delegated (Linux)
 	Share          int      // CPUWeight in place of the quota (Linux, share_cpu); 0: the quota
 	Lease          string   // the lease ID (Windows: to find timing runs among the others)
 	Stdout, Stderr *os.File // nil: inherit
-	NoScope        bool     // already inside a managed systemd service: low priority only
+	NoScope        bool     // already inside a managed systemd service
 }
 
 // Options are the coordinator's measurement and policy hooks; zero values

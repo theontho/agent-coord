@@ -209,7 +209,7 @@ func (c *LeaseCaps) Step(t float64, sample map[any]ProcSample) []CapAction {
 
 // ---------------------------------------------------------------- macOS priority
 
-// Priority of leased commands on macOS: nice 19, plus an optional QoS clamp
+// Priority of ordinary commands on macOS: nice 19, plus an optional QoS clamp
 // (AGENT_COORD_DARWIN_QOS=utility runs them under `taskpolicy -c utility`).
 //
 // Never background priority: no `taskpolicy -b`, setpriority(PRIO_DARWIN_BG),

@@ -663,3 +663,32 @@ func TestDetachedUnitsRunTheStableLauncher(t *testing.T) {
 		t.Fatalf("got %s, want the binary itself", got)
 	}
 }
+
+func TestRunProcessPriority(t *testing.T) {
+	for _, flag := range []string{"", "--idle", "--priority=ship", "--exclusive", "--exclusive-lock=gpu", "--headroom=1"} {
+		t.Run(flag, func(t *testing.T) {
+			f := newFixture(t)
+			setConst(t, &RuntimeDir, t.TempDir())
+			setConst(t, &noCoreDumpsFn, func() {})
+			fakeCall(t, func(req reply) reply { return f.c.Handle(req) })
+			want := "low"
+			if flag == "--exclusive" || flag == "--exclusive-lock=gpu" || flag == "--headroom=1" {
+				want = "normal"
+			}
+			setConst(t, &spawnFn, func(_ []string, cores float64, mem int64, _ []string, o SpawnOptions) (child, func(), error) {
+				assertEq(t, o.NormalPriority, want == "normal")
+				assertEq(t, cores, 2.0)
+				assertEq(t, mem, int64(GiB))
+				x := statusEntry(t, f.status(), "leases", o.Lease)
+				assertEq(t, x["process_priority"], any(want))
+				return fakeChild{0}, nil, nil
+			})
+			captureOutput(t)
+			args := []string{"--as=a", "run", "--cores=2", "--mem=1G", "--expect=1m", "--label=bench"}
+			if flag != "" {
+				args = append(args, flag)
+			}
+			assertEq(t, run(append(args, "--", "true")), 0)
+		})
+	}
+}

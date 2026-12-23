@@ -283,6 +283,9 @@ func (c *Coordinator) opAcquire(req map[string]any, agent string) reply {
 		lease.Client = int(v)
 	}
 	running := truthy(req["running"])
+	if p := str(req["process_priority"]); !running && (p == "normal" || p == "low") {
+		lease.ProcessPriority = p
+	}
 	if truthy(req["scoped"]) && !running {
 		// The client runs the command in a scope in this slice (Linux).
 		lease.Slice, lease.CPUWeight = projectSlice(c.project(lease)), "100"
@@ -356,6 +359,7 @@ func (c *Coordinator) opAcquire(req map[string]any, agent string) reply {
 				c.phaseRelease(existing, name)
 			}
 			existing.PID, existing.PIDStart = lease.PID, lease.PIDStart
+			existing.ProcessPriority = lease.ProcessPriority
 			existing.MissingSince = nil
 			if c.cpuSample != nil {
 				delete(c.cpuSample.Secs, existing.ID)
