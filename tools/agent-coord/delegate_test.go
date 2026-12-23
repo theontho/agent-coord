@@ -122,6 +122,7 @@ func TestBlockInfoForMount(t *testing.T) {
 }
 
 func TestDelegationIOAndCPUSetInCoordinator(t *testing.T) {
+	setConst(t, &readCPUTopology, func(_ cpuTopology, ids []int) cpuTopology { return cpuTopology{cpus: ids} })
 	f := newEfix(t)
 	var calls []propertyCall
 	f.c.setProperty = func(unit, assignment string) bool {

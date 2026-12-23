@@ -47,10 +47,15 @@ QUOTA
       tree each second: it throttles sustained CPU over N (stop/continue duty
       cycle) and stops CMD past 1.2x SIZE; AGENT_COORD_DARWIN_QOS=utility adds
       a utility QoS clamp (never background priority). On Windows CMD runs in
-      a job object (weight-based CPU sharing, a hard cap of N while a timing
-      run holds cores, job memory limit with a warning at 90%, idle priority;
-      allocations past the limit fail). CMD sees COMPUTE_LEASE_CORES=N:
-      give its tools that many threads. The lease ends when CMD exits.
+      a job object (weight-based CPU sharing, a hard cap of N while another
+      timing run holds cores, memory warning at 90% of SIZE, idle priority;
+      allocations past the limit fail). On mixed-core Windows systems, run
+      turns off execution-speed throttling so both ordinary and timing jobs
+      can use fast cores without raising priority or pinning.
+      CMD sees COMPUTE_LEASE_CORES=N:
+      give its tools that many threads. COMPUTE_LEASE_FAST_CORES and
+      COMPUTE_LEASE_TOTAL_CORES count fast and total physical cores in
+      its starting CPU set, not its quota. The lease ends when CMD exits.
       While it waits it prints the expected start (an estimate), again when
       that moves by more than a quarter.
       CMD gets a private TMPDIR (also TMP, TEMP), removed when the lease ends
@@ -152,6 +157,10 @@ QUOTA
   --headroom N  Start only when N cores beyond this lease are unclaimed
                 (non-IO leases counted at their full size), and keep them unclaimed
                 while it runs: bounds CPU contention for timing runs.
+                With Linux cpuset delegation, this and --exclusive-lock
+                prefer fast cores and warn about mixed or slow-only pins.
+                Headroom need not be fast. status --json and check --json
+                report fast_cores and total_cores (read-only on macOS and Windows).
   --expect D    Expected run time (e.g. 10m), not a time limit. Defaults to the
                 90th percentile of the last 20 successful runs for this agent/label,
                 or 30m without history. Safe backfill may pass a blocked head.
@@ -1828,6 +1837,9 @@ func warnReply(r map[string]any) {
 	}
 }
 
+const mixedCoreWarning = "mixed core classes: timings may not be comparable"
+const slowCoreWarning = "no fast cores in this pin: compare only with runs on the same core type"
+
 func cmdStatus(a *Args) error {
 	s, err := request(map[string]any{"op": "status"})
 	if err != nil {
@@ -1974,6 +1986,11 @@ func cmdStatus(a *Args) error {
 		}
 		if cpus := str(x["allowed_cpus"]); cpus != "" {
 			flag += " cpus " + cpus
+		}
+		if truthy(x["mixed_core_classes"]) {
+			flag += " (" + mixedCoreWarning + ")"
+		} else if truthy(x["slow_cores_only"]) {
+			flag += " (" + slowCoreWarning + ")"
 		}
 		if slot := str(x["disk_slot"]); slot != "" {
 			flag += " disk-slot " + slot

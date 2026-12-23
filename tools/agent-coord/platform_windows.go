@@ -382,13 +382,16 @@ func archiveMounts() []string {
 
 // winJob is a lease's job object, known to startCaps by the root PID.
 type winJob struct {
-	job, port win.Handle // port: the job's completion port, 0 if none
-	cores     float64
-	mem       int64
-	warnAt    int64 // notification limit (bytes), 0 if none
-	idle      bool
-	lease     string
-	hardCap   bool
+	job, port       win.Handle // port: the job's completion port, 0 if none
+	cores           float64
+	mem             int64
+	warnAt          int64 // notification limit (bytes), 0 if none
+	idle            bool
+	lease           string
+	hardCap         bool
+	root            uint32
+	hybrid          bool
+	throttleWarning sync.Once
 }
 
 var (
@@ -563,29 +566,48 @@ func spawnLimited(cmd []string, cores float64, mem int64, env []string, opts Spa
 		}
 		win.CloseHandle(job)
 	}
-	// Start suspended, so nothing the command starts escapes the job.
-	proc, err := start(win.CREATE_SUSPENDED)
+	counts := readCPUTopology(cpuTopology{}, nil).counts
+	j := &winJob{job: job, port: port, cores: cores, mem: mem, warnAt: warnAt,
+		idle: opts.Idle, lease: opts.Lease, hardCap: hardCap, hybrid: counts.fast < counts.total}
+	// Start suspended so children cannot escape the job. A client crash
+	// between CreateProcess and assignment can still strand the suspended
+	// process. Do all probing first and assign through the creation handle.
+	proc, err := start(win.CREATE_SUSPENDED | win.IDLE_PRIORITY_CLASS)
 	if err != nil {
 		cleanup()
 		return nil, func() {}, err
 	}
-	h, err := win.OpenProcess(win.PROCESS_SET_QUOTA|win.PROCESS_TERMINATE|0x0800, /* SUSPEND_RESUME */
-		false, uint32(proc.Pid))
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "agent-coord: not capped (%v)\n", err)
-		return proc, cleanup, nil
-	}
-	defer win.CloseHandle(h)
-	if err := win.AssignProcessToJobObject(job, h); err != nil {
-		fmt.Fprintf(os.Stderr, "agent-coord: not capped (%v)\n", err)
+	j.root = uint32(proc.Pid)
+	var startErr error
+	err = proc.WithHandle(func(h uintptr) { startErr = startInJob(j, win.Handle(h)) })
+	if err != nil || startErr != nil {
+		// Only this never-resumed child: use the handle we created, not a
+		// PID lookup (which Windows may deny even for our own child).
+		killErr := proc.Kill()
+		cleanup()
+		if killErr != nil && !errors.Is(killErr, os.ErrProcessDone) {
+			return nil, func() {}, fmt.Errorf("could not stop suspended process: %w", killErr)
+		}
+		_, _ = proc.Wait()
+		return nil, func() {}, errors.Join(err, startErr)
 	}
 	registered = proc.Pid
 	winJobsMu.Lock()
-	winJobs[proc.Pid] = &winJob{job: job, port: port, cores: cores, mem: mem, warnAt: warnAt,
-		idle: opts.Idle, lease: opts.Lease, hardCap: hardCap}
+	winJobs[proc.Pid] = j
 	winJobsMu.Unlock()
-	procNtResumeProcess.Call(uintptr(h))
 	return proc, cleanup, nil
+}
+
+var startInJob = func(j *winJob, h win.Handle) error {
+	if err := win.AssignProcessToJobObject(j.job, h); err != nil {
+		fmt.Fprintf(os.Stderr, "agent-coord: not capped (%v)\n", err)
+	} else if j.hybrid {
+		j.warnThrottle(disableSpeedThrottling(h))
+	}
+	if status, _, _ := procNtResumeProcess.Call(uintptr(h)); int32(status) < 0 {
+		return fmt.Errorf("NtResumeProcess: %#x", uint32(status))
+	}
+	return nil
 }
 
 // spawnBackground starts cmd detached from this console and, where the job
@@ -639,7 +661,7 @@ func startCaps(root int, cores float64, mem int64, notify func(kind, text string
 	c := &winCaps{j: j, notify: notify, done: make(chan struct{})}
 	if j.port != 0 {
 		c.wg.Add(1)
-		go c.watchMemory()
+		go c.watchJob()
 	}
 	if j.lease != "" {
 		c.wg.Add(1)
@@ -653,15 +675,17 @@ func (c *winCaps) say(kind, text string) {
 	c.notify(kind, text)
 }
 
-// watchMemory reads the job's completion port until Close.
-func (c *winCaps) watchMemory() {
+// watchJob reads the job's completion port until Close.
+func (c *winCaps) watchJob() {
 	defer c.wg.Done()
 	told := map[uint32]bool{}
 	for {
 		var qty uint32
 		var key uintptr
-		var overlapped *win.Overlapped
-		err := win.GetQueuedCompletionStatus(c.j.port, &qty, &key, &overlapped, 500)
+		// Job messages use the overlapped slot for an integer PID. Never
+		// put it in a Go pointer slot: small PIDs are invalid pointers.
+		var pid uintptr
+		err := win.GetQueuedCompletionStatus(c.j.port, &qty, &key, (**win.Overlapped)(unsafe.Pointer(&pid)), 500)
 		select {
 		case <-c.done:
 			return
@@ -669,6 +693,10 @@ func (c *winCaps) watchMemory() {
 		}
 		if err != nil {
 			continue // timeout (WAIT_TIMEOUT): look at done again
+		}
+		if qty == jobMsgNewProcess && c.j.hybrid && uint32(pid) != c.j.root {
+			c.j.warnThrottle(allowChildFastCores(c.j.job, uint32(pid)))
+			continue
 		}
 		if told[qty] {
 			continue

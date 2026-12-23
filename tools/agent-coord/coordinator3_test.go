@@ -154,7 +154,7 @@ func TestPidfileHoldSurvivesDriverRestartButExpiresWithoutReplacement(t *testing
 	f.clock.advanceMono(10)
 	f.c.Tick()
 	got := f.c.Handle(m("op", "poll", "id", lease["id"]))
-	if !reflect.DeepEqual(got, reply{"state": "granted", "restarting": true}) {
+	if got["state"] != "granted" || got["restarting"] != true {
 		t.Fatalf("poll: %v", got)
 	}
 	f.c = f.make(Options{})
@@ -282,7 +282,8 @@ func TestDetachedUnitRecoversSameLeaseAfterWrapperExit(t *testing.T) {
 	assertEq(t, f.c.Handle(m("op", "poll", "id", lease["id"]))["restarting"], any(true))
 	assertError(t, f.ask(2, m("agent", "driver", "run_unit", unit)))
 	resumed := f.ask(1, m("agent", "driver", "run_unit", unit, "headroom", 1.0))
-	if !reflect.DeepEqual(resumed, reply{"id": lease["id"], "state": "granted"}) {
+	if resumed["id"] != lease["id"] || resumed["state"] != "granted" || resumed["allowed_cpus"] != lease["allowed_cpus"] ||
+		resumed["fast_cores"] != lease["fast_cores"] || resumed["total_cores"] != lease["total_cores"] {
 		t.Fatalf("resumed: %v", resumed)
 	}
 }

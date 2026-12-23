@@ -528,6 +528,7 @@ func (c *Coordinator) ticket(id string) reply {
 		if x.Slice != "" {
 			out["slice"] = x.Slice
 		}
+		c.topology.report(out, x)
 		if x.AllowedCPUs != "" {
 			out["allowed_cpus"] = x.AllowedCPUs
 		}
@@ -660,6 +661,7 @@ func (c *Coordinator) opPhase(req map[string]any, agent string) reply {
 			}
 		}
 	}
+	wasTiming := isTimingPinTarget(lease)
 	lease.ExclusiveLocks = append(lease.ExclusiveLocks, name)
 	used, _ := c.usage(nil)
 	if cores, _ := c.capacity(); used > cores {
@@ -673,6 +675,10 @@ func (c *Coordinator) opPhase(req map[string]any, agent string) reply {
 		lease.PhaseLocks = map[string]bool{}
 	}
 	lease.PhaseLocks[name] = hadLock
+	if !wasTiming { // the ordinary lease's shared mask is not a dedicated pin
+		lease.AllowedCPUs = ""
+		c.assignCPUPins()
+	}
 	c.grantLocks(lease)
 	c.usageRecord(lease, name).Since = c.now()
 	c.log("exclusive-started", lease, map[string]any{"resource": name})
@@ -878,6 +884,8 @@ func (c *Coordinator) opCheck(req map[string]any, agent string) reply {
 		freeMem = max(freeMem, min(room, over))
 	}
 	out["free"] = map[string]any{"cores": math.Max(cores-usedCores, 0), "mem": max(freeMem, 0)}
+	c.refreshDelegation()
+	c.checkCPUs(probe, out)
 	if warning := c.sizeWarning(probe); warning != "" {
 		out["warning"] = warning
 	}
@@ -1028,6 +1036,7 @@ func (c *Coordinator) opAgents(_ map[string]any, _ string) reply {
 }
 
 func (c *Coordinator) opStatus(_ map[string]any, _ string) reply {
+	c.refreshDelegation()
 	c.pruneWatchers(c.now())
 	c.sweepPorts()
 	cores, mem := c.capacity()
@@ -1112,6 +1121,7 @@ func (c *Coordinator) opStatus(_ map[string]any, _ string) reply {
 	for _, x := range c.State.Leases {
 		end := c.holderEnd(x, now) // before toMap: it may take a correction step
 		m := toMap(x)
+		c.topology.report(m, x)
 		m["project"] = c.project(x)
 		if x.Slice != "" {
 			m["slice_weight"] = sliceWeight(c.weight(c.project(x)))
@@ -1185,7 +1195,10 @@ func (c *Coordinator) opStatus(_ map[string]any, _ string) reply {
 		load = l
 	}
 	out := reply{
-		"capacity":       map[string]any{"cores": cores, "mem": mem, "reserve": ReserveMem},
+		"capacity": map[string]any{
+			"cores": cores, "mem": mem, "reserve": ReserveMem,
+			"fast_cores": c.topology.counts.fast, "total_cores": c.topology.counts.total,
+		},
 		"free":           map[string]any{"cores": cores - usedCores, "mem": mem - usedMem},
 		"measured_mem":   measuredMem,
 		"leases":         leases,

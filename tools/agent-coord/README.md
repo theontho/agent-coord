@@ -377,6 +377,55 @@ enables each feature only when delegated:
   non-timing leases off those cores until the timing run finishes, then
   restores their `AllowedCPUs=`.
 
+### Fast and slow cores
+
+Timing runs keep the same low priority as ordinary work: nice 19 and idle IO
+on Linux, nice 19 on macOS and idle priority on Windows.
+
+On Linux with `cpuset` delegation, a timing run takes the fastest class that
+can fit the whole run. If only a slower class fits, it gets that class rather
+than a mix. It tries distinct physical cores first, then extra hardware
+threads of a single class. Only when no class fits does it mix classes.
+`run` and `status` warn about a mixed pin: don't compare that time with a
+run on one class. They also say when a pin has no fast cores. A running
+pin never moves to take newly free fast cores. Pins cover logical CPUs:
+other jobs can still use the second thread of a pinned physical core on
+machines with simultaneous multithreading (SMT).
+
+Linux checks online CPUs within the service's allowed set and the delegated
+set. It compares `cpu_capacity`, or `cpufreq/cpuinfo_max_freq` if capacity
+is missing or uniform. It looks for gaps between adjacent values of at
+least 10% of the higher value and at least a third of the largest gap. That keeps
+favoured cores with the other fast cores while allowing three distinct tiers.
+With no complete reading, or just one class, it keeps the old lowest-CPU-ID
+order, even on machines with two threads per core.
+
+`--headroom` keeps capacity unclaimed, not a particular type of core. For
+example, on 12 fast and 6 slow cores, `--cores 12 --headroom 2` can take all
+12 fast cores. Other leases can use the six slow cores, but can claim only
+four in total. As before, pins leave at least one logical CPU outside the
+dedicated sets. Ordinary runs have no dedicated pins. Admission still counts
+logical CPUs equally, and `--idle` changes priority, not core type. A faster
+benchmark alone doesn't show that weighting slow cores or steering background
+work to them would finish a queue sooner.
+
+`COMPUTE_LEASE_FAST_CORES` and `COMPUTE_LEASE_TOTAL_CORES` count the fastest
+physical cores and all physical cores in the job's CPU set at startup. Two
+threads on one core count once. A uniform machine counts every core as fast.
+These describe where the command may run, **not** how many threads to start:
+use `COMPUTE_LEASE_CORES` for that. An ordinary run's set can change as
+timing runs start and finish. `status --json` gives `fast_cores` and
+`total_cores` under `capacity` and on each held lease; `check --json` gives
+them for the CPU set a scoped run would get now, not a promise for later.
+`mixed_core_classes: true` marks a mixed timing pin; `slow_cores_only: true`
+marks a single slower class.
+
+macOS reports the fastest performance level (`hw.perflevel0`) and Windows
+the highest `EfficiencyClass` from `GetLogicalProcessorInformationEx`.
+Neither pins jobs. macOS QoS can hint at the right cores. Windows lets the
+scheduler choose among all core types (see [Windows](#windows)). If the OS
+exposes no physical topology, the counts fall back to logical CPUs.
+
 ### Sharing CPU by weight (`share_cpu`, off by default)
 
 With `share_cpu = true`, a `run` that was promised nothing about its cores
@@ -1960,6 +2009,12 @@ platform layer differs:
   allocations fail rather than the command being killed (out-of-memory
   errors rather than exit 137). Commands resolve through `PATHEXT`, so
   `npm`/`.cmd` work; run shell scripts as `bash script.sh`.
+- **Mixed cores**: Windows can keep even a busy job on the slow cores. On
+  machines with more than one efficiency class, `run` turns off execution-speed
+  throttling for the command and each child as the job reports it. This lets
+  Windows use fast cores without pinning. Ordinary and timing runs both keep
+  idle priority so foreground applications go first. If the setting fails,
+  `run` warns once and continues. Uniform machines keep the OS power policy.
 - **CPU rate control**: ordinary leases are weight-based
   (`JOB_OBJECT_CPU_RATE_CONTROL_WEIGHT_BASED`), the work-conserving
   counterpart of `cpu.weight`: the job may use idle cores, and under

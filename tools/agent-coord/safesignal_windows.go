@@ -41,7 +41,7 @@ func procFacts(pid int) (procFact, bool) {
 		identity: strconv.FormatInt(created.Nanoseconds(), 10)}, true
 }
 
-func windowsParent(pid int) (int, bool) {
+var windowsParent = func(pid int) (int, bool) {
 	snap, err := win.CreateToolhelp32Snapshot(win.TH32CS_SNAPPROCESS, 0)
 	if err != nil {
 		return 0, false

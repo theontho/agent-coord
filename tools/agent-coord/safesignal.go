@@ -10,7 +10,8 @@ import (
 	"testing"
 )
 
-// Every signal agent-coord sends to another process passes checkSignal:
+// Except for cleanup of a Windows child created but never resumed (using
+// only the original creation handle), all signals pass checkSignal:
 // safeSignal sends through it, and callers holding a pinned handle (a Linux
 // pidfd, an os.Process) call it right before using the handle. Nothing else
 // may call kill(2), TerminateProcess or os.Process.Signal/Kill.
