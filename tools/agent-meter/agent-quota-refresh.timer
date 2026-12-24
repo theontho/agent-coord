@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodically refresh cached agent-quota snapshots
+Documentation=file://{{SKILL_DUMP_HOME}}/tools/agent-meter
+
+[Timer]
+OnBootSec=2m
+OnUnitActiveSec=15m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

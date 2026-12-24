@@ -457,6 +457,9 @@ func (m *tuiModel) renderHostsBlocks(width, height int, pal tuiPalette, origFlee
 				statusTxt = "standby"
 			}
 			statusClr = pal.cyan
+		case r.Summary != nil && !r.Summary.Online && r.Summary.QuietOffline:
+			statusTxt = "offline (quiet)"
+			statusClr = pal.yellow
 		case r.Summary != nil && !r.Summary.Online:
 			statusTxt = "offline"
 			statusClr = pal.red
@@ -532,26 +535,30 @@ func (m *tuiModel) renderHostsBlocks(width, height int, pal tuiPalette, origFlee
 }
 
 // buildFleetStandbyStripLines formats the quiet bedside-style strip for
-// multi-boot standby siblings and manually disconnected hosts under Fleet:.
+// multi-boot standby siblings, long-offline sleeping hosts, and manually
+// disconnected hosts under Fleet:.
 func (m *tuiModel) buildFleetStandbyStripLines(innerW int, pal tuiPalette) []string {
 	if !m.fleetEnabled || m.snap.fleet == nil || len(m.snap.fleet.Hosts) == 0 {
 		return nil
 	}
-	var standby, disc []FleetHostSummary
+	var standby, quietOff, disc []FleetHostSummary
 	for _, h := range m.snap.fleet.Hosts {
-		if h.Disconnected {
+		switch {
+		case h.Disconnected:
 			disc = append(disc, h)
-		} else if h.Standby {
+		case h.Standby:
 			standby = append(standby, h)
+		case !h.Online && h.QuietOffline:
+			quietOff = append(quietOff, h)
 		}
 	}
-	if len(standby) == 0 && len(disc) == 0 {
+	if len(standby) == 0 && len(quietOff) == 0 && len(disc) == 0 {
 		return nil
 	}
 
 	if !m.showOfflineHosts {
 		// Group standby siblings that share the same StandbyFor active host
-		// just like bedside: "arch, fed (ubu on) · rpi4-hermes (disc)".
+		// just like bedside: "arch, fed (ubu on) · mac-m1-pro (offline) · rpi4-hermes (disc)".
 		var parts []string
 		byActive := map[string][]string{}
 		var activeOrder []string
@@ -570,6 +577,13 @@ func (m *tuiModel) buildFleetStandbyStripLines(innerW int, pal tuiPalette) []str
 				parts = append(parts, fmt.Sprintf("%s (standby)", names))
 			}
 		}
+		if len(quietOff) > 0 {
+			qNames := make([]string, len(quietOff))
+			for i, h := range quietOff {
+				qNames[i] = fleetHostDisplayName(h)
+			}
+			parts = append(parts, fmt.Sprintf("%s (offline)", strings.Join(qNames, ", ")))
+		}
 		for _, h := range disc {
 			parts = append(parts, fmt.Sprintf("%s (disc)", fleetHostDisplayName(h)))
 		}
@@ -585,14 +599,14 @@ func (m *tuiModel) buildFleetStandbyStripLines(innerW int, pal tuiPalette) []str
 		}
 	}
 
-	// Expanded view (`o` toggled on): show clustered multi-boot & disconnected entries.
+	// Expanded view (`o` toggled on): show clustered standby, quiet-offline & disconnected entries.
 	clustered := clusterFleetHostSummaries(m.snap.fleet.Hosts)
 	lines := []string{
 		" " + pal.dim + "Standby / Disconnected hosts (o hide · H hosts settings):" + pal.reset,
 	}
 	for _, ch := range clustered {
 		h := ch.Summary
-		if !h.Standby && !h.Disconnected {
+		if !h.Standby && !h.Disconnected && !(!h.Online && h.QuietOffline) {
 			continue
 		}
 		lbl := fleetHostDisplayName(h)
@@ -605,14 +619,17 @@ func (m *tuiModel) buildFleetStandbyStripLines(innerW int, pal tuiPalette) []str
 			lbl += " [multi-boot]"
 		}
 		var detail string
-		if h.Disconnected {
+		switch {
+		case h.Disconnected:
 			detail = pal.yellow + "disconnected" + pal.reset
-		} else if h.StandbyFor != "" {
+		case h.Standby && h.StandbyFor != "":
 			detail = pal.cyan + "standby (" + h.StandbyFor + " online)" + pal.reset
-		} else {
+		case h.Standby:
 			detail = pal.cyan + "standby" + pal.reset
+		default:
+			detail = pal.dim + "offline (quiet · r to retry)" + pal.reset
 		}
-		lines = append(lines, "   "+pal.dim+truncateRunes(lbl, max(12, innerW-24))+pal.reset+"  "+detail)
+		lines = append(lines, "   "+pal.dim+truncateRunes(lbl, max(12, innerW-30))+pal.reset+"  "+detail)
 	}
 	return lines
 }

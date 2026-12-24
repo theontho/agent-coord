@@ -957,4 +957,75 @@ lin-minipc = { ssh = "mac@lin-minipc.ts.net" }
 	localRaw, _ := os.ReadFile(localCfg)
 	assertEq(t, strings.Count(string(localRaw), "machine ="), 1)
 	assertEq(t, strings.Contains(string(localRaw), `local = { machine = "workstation" }`), true)
+
+	// Long-offline sleeping laptop (>= 5m continuously unreachable) folds quietly
+	// into Standby/Off without raising red Fleet error banners when other hosts are online.
+	resetFleetOfflineBackoff()
+	setConst(t, &ConfigFile, cfgPath)
+	laptopUp = false
+	curTime = time.Unix(1700010000, 0)
+	fleetSSHRunFn = func(ctx context.Context, host string, args ...string) ([]byte, error) {
+		if host == "mac@lin-minipc.ts.net" {
+			return []byte(`{"status":{"capacity":{"cores":8,"mem":17179869184},"free":{"cores":6,"mem":8589934592}},"usage":{"by":"agent","rows":[],"totals":{}}}`), nil
+		}
+		return nil, errors.New("ssh: Operation timed out")
+	}
+	// Failure 1 (t=0): fresh offline -> NOT quiet yet, triggers fleetErr.
+	sFresh := CollectFleet(context.Background(), nil, FleetOptions{Now: curTime.Unix()})
+	_, freshErr := summarizeFleetErrors(&sFresh)
+	if !strings.Contains(freshErr, "mac-m1-pro") {
+		t.Fatalf("expected fresh offline error for mac-m1-pro, got %q", freshErr)
+	}
+	// Advance 6 minutes (> 5m threshold) -> laptop folds into QuietOffline!
+	curTime = curTime.Add(6 * time.Minute)
+	sQuiet := CollectFleet(context.Background(), nil, FleetOptions{Now: curTime.Unix()})
+	var quietFound bool
+	for _, h := range sQuiet.Hosts {
+		if fleetHostDisplayName(h) == "mac-m1-pro" {
+			quietFound = true
+			assertEq(t, h.QuietOffline, true)
+		}
+	}
+	assertEq(t, quietFound, true)
+	allOffQuiet, quietErr := summarizeFleetErrors(&sQuiet)
+	assertEq(t, allOffQuiet, false)
+	assertEq(t, quietErr, "")
+
+	mQ := newTuiModel(&Args{}, loadConfig(cfgPath))
+	mQ.snap.loadedStatus = true
+	mQ.snap.loadedFleet = true
+	mQ.snap.fleet = &sQuiet
+	mQ.projectErrors()
+	assertEq(t, mQ.snap.fleetErr, "")
+	ovQ := stripANSI(mQ.renderFrame(110, 24, false))
+	if strings.Contains(ovQ, "Fleet error") {
+		t.Fatalf("unexpected Fleet error for quiet-offline laptop:\n%s", ovQ)
+	}
+	if !strings.Contains(ovQ, "Standby/Off:") || !strings.Contains(ovQ, "mac-m1-pro (offline)") {
+		t.Fatalf("expected quiet-offline laptop folded into Standby/Off:\n%s", ovQ)
+	}
+	mQ.openHostsOverlay()
+	hostsQ := stripANSI(mQ.renderFrame(110, 24, false))
+	if !strings.Contains(hostsQ, "offline (quiet)") {
+		t.Fatalf("expected offline (quiet) in Hosts overlay:\n%s", hostsQ)
+	}
+
+	// fleetHostCount includes QuietOffline hosts whenever online == 0 (e.g.
+	// include_local = false with 1 quiet-offline + 1 newly failed reports 0/2).
+	mOutage := newTuiModel(&Args{}, loadConfig(cfgPath))
+	mOutage.snap.loadedFleet = true
+	mOutage.snap.fleet = &FleetSnapshot{
+		Hosts: []FleetHostSummary{
+			{Host: "mac@mac-m1-pro.ts.net", Profile: "mac-m1-pro", Online: false, QuietOffline: true, Error: "timed out"},
+			{Host: "mac@lin-minipc.ts.net", Profile: "lin-minipc", Online: false, Error: "timed out"},
+		},
+	}
+	onOut, totOut := mOutage.fleetHostCount()
+	assertEq(t, onOut, 0)
+	assertEq(t, totOut, 2)
+	allOffOut, errOut := summarizeFleetErrors(mOutage.snap.fleet)
+	assertEq(t, allOffOut, true)
+	if !strings.Contains(errOut, "mac-m1-pro") || !strings.Contains(errOut, "lin-minipc") {
+		t.Fatalf("expected full outage summary including quiet host, got %q", errOut)
+	}
 }

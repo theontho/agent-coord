@@ -448,17 +448,20 @@ func (m *tuiModel) redactCacheKey() tuiRedactCacheKey {
 }
 
 // summarizeFleetErrors inspects a FleetSnapshot's host results and returns
-// (allOffline, summary). Manually disconnected hosts and multi-boot standby
-// siblings are expected to be offline and never trigger errors. When all
-// expected hosts failed, allOffline is true.
+// (allOffline, summary). Manually disconnected hosts, multi-boot standby
+// siblings, and long-offline hosts (QuietOffline, folded quietly while at least
+// one other host is online) never trigger noisy red error banners. When all
+// non-disconnected/standby hosts failed, allOffline is true.
 func summarizeFleetErrors(fs *FleetSnapshot) (bool, string) {
 	if fs == nil || len(fs.Hosts) == 0 {
 		return false, ""
 	}
 	online := 0
 	expected := 0
-	var errs, partial []string
+	quietOff := 0
+	var errs, quietErrs, partial []string
 	seen := map[string]bool{}
+	seenQuiet := map[string]bool{}
 	// Group offline siblings of the same multi-boot machine so a powered-off
 	// dual-boot box reports once ("minipc (lin-minipc, win-minipc): offline")
 	// instead of counting as two separate broken hosts.
@@ -470,9 +473,9 @@ func summarizeFleetErrors(fs *FleetSnapshot) (bool, string) {
 		if h.Disconnected || h.Standby {
 			continue
 		}
-		expected++
 		hl := fleetHostDisplayName(h)
 		if h.Online {
+			expected++
 			online++
 			if h.Error != "" {
 				partial = append(partial, hl+": "+h.Error)
@@ -483,6 +486,16 @@ func summarizeFleetErrors(fs *FleetSnapshot) (bool, string) {
 		if detail == "" {
 			detail = "offline"
 		}
+		if h.QuietOffline {
+			quietOff++
+			entry := hl + ": " + detail
+			if !seenQuiet[entry] {
+				seenQuiet[entry] = true
+				quietErrs = append(quietErrs, entry)
+			}
+			continue
+		}
+		expected++
 		if mk := fleetHostGroupKey(h.Machine); mk != "" {
 			if _, ok := offlineMachines[mk]; !ok {
 				offlineMachineOrder = append(offlineMachineOrder, mk)
@@ -512,6 +525,12 @@ func summarizeFleetErrors(fs *FleetSnapshot) (bool, string) {
 		}
 	}
 	if expected == 0 {
+		if quietOff > 0 {
+			if len(quietErrs) > 0 {
+				return true, "fleet unreachable (" + strings.Join(quietErrs, "; ") + ")"
+			}
+			return true, fmt.Sprintf("all %d fleet hosts offline", quietOff)
+		}
 		return false, ""
 	}
 	offline := expected - online
@@ -519,10 +538,11 @@ func summarizeFleetErrors(fs *FleetSnapshot) (bool, string) {
 		return false, strings.Join(partial, "; ")
 	}
 	if online == 0 {
-		if len(errs) > 0 {
-			return true, "fleet unreachable (" + strings.Join(errs, "; ") + ")"
+		allErrs := append(errs, quietErrs...)
+		if len(allErrs) > 0 {
+			return true, "fleet unreachable (" + strings.Join(allErrs, "; ") + ")"
 		}
-		return true, fmt.Sprintf("all %d fleet hosts offline", expected)
+		return true, fmt.Sprintf("all %d fleet hosts offline", expected+quietOff)
 	}
 	if len(errs) > 0 {
 		return false, fmt.Sprintf("%d/%d peers offline (%s)", offline, expected, strings.Join(append(errs, partial...), "; "))
@@ -769,17 +789,26 @@ func (m *tuiModel) displayLocalHost() string {
 }
 
 // fleetHostCount returns (online, expected) hosts in the current fleet view,
-// excluding manually disconnected hosts and standby multi-boot siblings.
+// excluding manually disconnected hosts, standby multi-boot siblings, and
+// long-offline quiet hosts (unless the entire fleet is offline).
 func (m *tuiModel) fleetHostCount() (online, total int) {
 	if m.snap.fleet != nil && len(m.snap.fleet.Hosts) > 0 {
+		quietOff := 0
 		for _, h := range m.snap.fleet.Hosts {
 			if h.Disconnected || h.Standby {
+				continue
+			}
+			if !h.Online && h.QuietOffline {
+				quietOff++
 				continue
 			}
 			total++
 			if h.Online {
 				online++
 			}
+		}
+		if online == 0 && quietOff > 0 {
+			return 0, total + quietOff
 		}
 		if total == 0 {
 			return 0, len(m.snap.fleet.Hosts)

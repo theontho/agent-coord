@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- Managed by skill-dump; edits are overwritten. -->
+  <key>Label</key><string>com.theontho.agent-quota-refresh</string>
+  <key>LimitLoadToSessionType</key><string>Background</string>
+  <key>ProgramArguments</key>
+  <array><string>{{BIN_DIR}}/agent-quota</string><string>--json</string></array>
+  <key>EnvironmentVariables</key>
+  <dict><key>PATH</key><string>{{BIN_DIR}}:{{HOME}}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string></dict>
+  <key>StartInterval</key><integer>900</integer>
+  <key>RunAtLoad</key><true/>
+  <key>StandardOutPath</key><string>/dev/null</string>
+  <key>StandardErrorPath</key><string>{{HOME}}/Library/Logs/agent-quota-refresh.log</string>
+  <key>Umask</key><integer>63</integer>
+</dict>
+</plist>
