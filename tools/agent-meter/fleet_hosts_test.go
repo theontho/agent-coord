@@ -169,10 +169,12 @@ hide_free = true
 func TestCollectFleetMultiBootStandbyFailoverAndDisconnected(t *testing.T) {
 	resetFleetConfigHostsCache()
 	resetFleetMachineState()
+	resetFleetOfflineBackoff()
 	resetFleetHostnameCache()
 	resetFleetPeerQuotaMemCache()
 	defer resetFleetConfigHostsCache()
 	defer resetFleetMachineState()
+	defer resetFleetOfflineBackoff()
 	defer resetFleetHostnameCache()
 	defer resetFleetPeerQuotaMemCache()
 	t.Setenv("AGENT_COORD_FLEET_HOSTS", "")
@@ -504,10 +506,12 @@ rpi4-hermes = { ssh = "mac@rpi4-hermes.ts.net", disconnected = true }
 func TestFleetHostsReviewRegressions(t *testing.T) {
 	resetFleetConfigHostsCache()
 	resetFleetMachineState()
+	resetFleetOfflineBackoff()
 	resetFleetHostnameCache()
 	resetFleetPeerQuotaMemCache()
 	defer resetFleetConfigHostsCache()
 	defer resetFleetMachineState()
+	defer resetFleetOfflineBackoff()
 	defer resetFleetHostnameCache()
 	defer resetFleetPeerQuotaMemCache()
 	t.Setenv("AGENT_COORD_FLEET_HOSTS", "")
@@ -771,4 +775,148 @@ func TestCollectRemoteFleetHostPowerShellFallbackAndCache(t *testing.T) {
 
 	// psQuote safely escapes single quotes.
 	assertEq(t, psQuote("a'b"), "'a''b'")
+}
+
+func TestFleetOfflineBackoffAndHostsGroupCLI(t *testing.T) {
+	resetFleetConfigHostsCache()
+	resetFleetMachineState()
+	resetFleetOfflineBackoff()
+	resetFleetHostnameCache()
+	resetFleetPeerQuotaMemCache()
+	defer resetFleetConfigHostsCache()
+	defer resetFleetMachineState()
+	defer resetFleetOfflineBackoff()
+	defer resetFleetHostnameCache()
+	defer resetFleetPeerQuotaMemCache()
+	t.Setenv("AGENT_COORD_FLEET_HOSTS", "")
+	t.Setenv("AGENT_COORD_CONFIG", "")
+	t.Setenv("AGENT_METER_CONFIG", "")
+	t.Setenv("AGENT_QUOTA_CONFIG", "")
+	t.Setenv("AGENT_TOP_CONFIG", "")
+
+	origHostFn := fleetHostnameFn
+	origLocalFn := fleetLocalCollectFn
+	origSSHFn := fleetSSHRunFn
+	origBackoffNow := fleetBackoffNowFn
+	origPeerQuotasFn := fleetPeerQuotasFn
+	defer func() {
+		fleetHostnameFn = origHostFn
+		fleetLocalCollectFn = origLocalFn
+		fleetSSHRunFn = origSSHFn
+		fleetBackoffNowFn = origBackoffNow
+		fleetPeerQuotasFn = origPeerQuotasFn
+	}()
+
+	fleetHostnameFn = func() (string, error) { return "mac-mini-m6", nil }
+	fleetLocalCollectFn = func(ctx context.Context, cfg *ElasticConfig, opts FleetOptions, now int64) fleetHostResult {
+		return fleetHostResult{summary: FleetHostSummary{Host: "mac-mini-m6", Local: true, Online: true, FetchedAt: now}}
+	}
+
+	// Verify exponential backoff schedule: 30s -> 1m -> 2m -> 4m -> 5m cap.
+	assertEq(t, fleetOfflineBackoffDelay(1), 30*time.Second)
+	assertEq(t, fleetOfflineBackoffDelay(2), 1*time.Minute)
+	assertEq(t, fleetOfflineBackoffDelay(3), 2*time.Minute)
+	assertEq(t, fleetOfflineBackoffDelay(4), 4*time.Minute)
+	assertEq(t, fleetOfflineBackoffDelay(5), 5*time.Minute)
+
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	cfgText := `# fleet
+[hosts]
+mac-m1-pro = { ssh = "mac@mac-m1-pro.ts.net" } # laptop
+lin-minipc = { ssh = "mac@lin-minipc.ts.net" }
+`
+	if err := os.WriteFile(cfgPath, []byte(cfgText), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	setConst(t, &ConfigFile, cfgPath)
+
+	curTime := time.Unix(1700000000, 0)
+	fleetBackoffNowFn = func() time.Time { return curTime }
+
+	var mu sync.Mutex
+	dials := map[string]int{}
+	laptopUp := false
+	fleetSSHRunFn = func(ctx context.Context, host string, args ...string) ([]byte, error) {
+		mu.Lock()
+		dials[host]++
+		up := laptopUp || host == "mac@lin-minipc.ts.net"
+		mu.Unlock()
+		if !up {
+			return nil, errors.New("ssh: Operation timed out")
+		}
+		return []byte(`{"status":{"capacity":{"cores":8,"mem":17179869184},"free":{"cores":6,"mem":8589934592}},"usage":{"by":"agent","rows":[],"totals":{}}}`), nil
+	}
+
+	// Pass 1: laptop fails -> enters 30s backoff.
+	_ = CollectFleet(context.Background(), nil, FleetOptions{Now: curTime.Unix()})
+	assertEq(t, dials["mac@mac-m1-pro.ts.net"], 1)
+
+	// Pass 2 (10s later): laptop is skipped (0 dials), cached error preserved.
+	curTime = curTime.Add(10 * time.Second)
+	snap2 := CollectFleet(context.Background(), nil, FleetOptions{Now: curTime.Unix()})
+	assertEq(t, dials["mac@mac-m1-pro.ts.net"], 1)
+	for _, h := range snap2.Hosts {
+		if fleetHostDisplayName(h) == "mac-m1-pro" {
+			assertEq(t, h.Online, false)
+			assertEq(t, strings.Contains(h.Error, "Operation timed out"), true)
+		}
+	}
+
+	// collectFleetPeerQuotas also skips the backed-off laptop.
+	var quotaPeers []string
+	fleetPeerQuotasFn = func(ctx context.Context, peers []string, timeout time.Duration) []fleetHostQuotas {
+		quotaPeers = append([]string(nil), peers...)
+		return nil
+	}
+	_ = collectFleetPeerQuotas(nil)
+	for _, p := range quotaPeers {
+		if strings.Contains(p, "mac-m1-pro") {
+			t.Fatalf("expected backed-off laptop to be skipped in quota peer pull: %v", quotaPeers)
+		}
+	}
+
+	// Explicit --hosts bypasses backoff immediately.
+	_ = CollectFleet(context.Background(), nil, FleetOptions{ExplicitHosts: "mac@mac-m1-pro.ts.net", Now: curTime.Unix()})
+	assertEq(t, dials["mac@mac-m1-pro.ts.net"], 2)
+
+	// Resetting backoff (like pressing `r` in TUI) wakes the laptop immediately.
+	laptopUp = true
+	resetFleetOfflineBackoff()
+	snap3 := CollectFleet(context.Background(), nil, FleetOptions{Now: curTime.Unix()})
+	assertEq(t, dials["mac@mac-m1-pro.ts.net"], 3)
+	for _, h := range snap3.Hosts {
+		if fleetHostDisplayName(h) == "mac-m1-pro" {
+			assertEq(t, h.Online, true)
+		}
+	}
+
+	// CLI: agent-top hosts group / ungroup persists losslessly while preserving comments.
+	var buf bytes.Buffer
+	origOut := stdout
+	stdout = &buf
+	defer func() { stdout = origOut }()
+
+	if err := cmdHosts(&Args{}, []string{"group", "lin-minipc", "minipc"}); err != nil {
+		t.Fatalf("cmdHosts group failed: %v", err)
+	}
+	for _, sp := range DiscoverFleetHostSpecs(nil, "") {
+		if sp.Name == "lin-minipc" {
+			assertEq(t, sp.Machine, "minipc")
+		}
+	}
+	if err := cmdHosts(&Args{}, []string{"group", "mac-m1-pro", "laptop"}); err != nil {
+		t.Fatalf("cmdHosts group mac-m1-pro failed: %v", err)
+	}
+	raw, _ := os.ReadFile(cfgPath)
+	if !strings.Contains(string(raw), `mac-m1-pro = { ssh = "mac@mac-m1-pro.ts.net", machine = "laptop" }  # laptop`) {
+		t.Fatalf("expected lossless comment preservation on group:\n%s", string(raw))
+	}
+	if err := cmdHosts(&Args{}, []string{"ungroup", "mac-m1-pro"}); err != nil {
+		t.Fatalf("cmdHosts ungroup failed: %v", err)
+	}
+	for _, sp := range DiscoverFleetHostSpecs(nil, "") {
+		if sp.Name == "mac-m1-pro" {
+			assertEq(t, sp.Machine, "")
+		}
+	}
 }

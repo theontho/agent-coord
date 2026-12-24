@@ -881,6 +881,7 @@ func TestQuotaPeerFirstAdoption(t *testing.T) {
 	// Must NEVER boomerang-adopt any "@peer" entry; must probe locally instead.
 	resetProbes()
 	resetFleetPeerQuotaMemCache()
+	resetFleetOfflineBackoff()
 	resetFleetHostnameCache()
 	setConst(t, &fleetHostnameFn, func() (string, error) { return "MacBookPro.localdomain", nil })
 	peerPullCalls = 0

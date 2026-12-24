@@ -160,11 +160,25 @@ func serveQuota(a *Args) error {
 		sock = quotaSocketPath()
 	}
 	interval := quotaHistoryDaemonInterval
+	if a.Refresh && a.Interval == nil {
+		interval = 15 * time.Minute
+	}
 	if a.Interval != nil && *a.Interval >= 5 {
 		interval = time.Duration(*a.Interval * float64(time.Second))
 	}
 	sDir := filepath.Dir(StateFile)
+	runPass := func() {
+		cfg := loadConfig(ConfigFile)
+		now := int64(nowFn())
+		if a.Refresh {
+			_ = collectQuotas(cfg, "", false, false, nil, now)
+		}
+		daemonRecordQuotaHistoryPass(sDir, cfg, now)
+	}
 	go func() {
+		if a.Refresh {
+			runPass()
+		}
 		t := time.NewTicker(interval)
 		defer t.Stop()
 		for {
@@ -172,7 +186,7 @@ func serveQuota(a *Args) error {
 			case <-ctx.Done():
 				return
 			case <-t.C:
-				daemonRecordQuotaHistoryPass(sDir, loadConfig(ConfigFile), int64(nowFn()))
+				runPass()
 			}
 		}
 	}()

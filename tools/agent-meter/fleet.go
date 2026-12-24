@@ -2893,6 +2893,9 @@ func collectFleetPeerQuotas(cfg *ElasticConfig) []fleetHostQuotas {
 		if h == "" || s.Local || isLocalFleetTarget(h) || s.Disconnected {
 			continue
 		}
+		if skip, _ := checkFleetOfflineBackoff(h); skip {
+			continue
+		}
 		if mk := fleetHostGroupKey(s.Machine); mk != "" {
 			if localMachines[mk] {
 				continue
@@ -2910,11 +2913,18 @@ func collectFleetPeerQuotas(cfg *ElasticConfig) []fleetHostQuotas {
 	}
 	if quotaHost != "" && !isLocalFleetTarget(quotaHost) {
 		ineligible := false
+		if skip, _ := checkFleetOfflineBackoff(quotaHost); skip {
+			ineligible = true
+		}
 		for _, s := range specs {
 			if !fleetTargetMatchesSpec(quotaHost, s) {
 				continue
 			}
 			if s.Disconnected || s.Local {
+				ineligible = true
+				break
+			}
+			if skip, _ := checkFleetOfflineBackoff(s.Target); skip {
 				ineligible = true
 				break
 			}
@@ -3102,6 +3112,7 @@ func collectMultiBootMachineGroup(
 		}
 	}
 	var toProbe []int
+	explicitOverride := strings.TrimSpace(opts.ExplicitHosts) != ""
 	if rememberedIdx >= 0 {
 		phase1Timeout := opts.Timeout
 		if phase1Timeout <= 0 {
@@ -3114,6 +3125,7 @@ func collectMultiBootMachineGroup(
 		res := annotateFleetResultSpec(collectRemoteFleetHost(phase1Ctx, specs[rememberedIdx].Target, opts, now), specs[rememberedIdx])
 		phase1Cancel()
 		if res.summary.Online {
+			clearFleetOfflineBackoff(specs[rememberedIdx].Target)
 			out[rememberedIdx] = res
 			activeLbl := fleetHostDisplayName(res.summary)
 			rememberActiveMachineSibling(machine, specs[rememberedIdx].Target)
@@ -3121,12 +3133,13 @@ func collectMultiBootMachineGroup(
 				if other == rememberedIdx {
 					continue
 				}
+				clearFleetOfflineBackoff(specs[other].Target)
 				out[other] = makeStandbyFleetResult(specs[other], activeLbl, now)
 			}
 			return out
 		}
 		// Remembered OS went offline (e.g. rebooted into another OS): clear it
-		// and fail over immediately to the other siblings.
+		// and fail over immediately to the other siblings (bypassing backoff).
 		clearActiveMachineSibling(machine)
 		out[rememberedIdx] = res
 		for _, other := range idxs {
@@ -3135,6 +3148,28 @@ func collectMultiBootMachineGroup(
 			}
 		}
 	} else {
+		// When no active sibling is remembered and ALL non-disconnected siblings
+		// are inside offline backoff, skip dialing the powered-off machine.
+		if !explicitOverride {
+			allBackedOff := true
+			cachedErrs := make(map[int]string, len(idxs))
+			for _, idx := range idxs {
+				skip, lastErr := checkFleetOfflineBackoff(specs[idx].Target)
+				if !skip {
+					allBackedOff = false
+					break
+				}
+				cachedErrs[idx] = lastErr
+			}
+			if allBackedOff {
+				for _, idx := range idxs {
+					out[idx] = annotateFleetResultSpec(fleetHostResult{
+						summary: FleetHostSummary{Host: specs[idx].Target, FetchedAt: now, Error: cachedErrs[idx]},
+					}, specs[idx])
+				}
+				return out
+			}
+		}
 		toProbe = append(toProbe, idxs...)
 	}
 
@@ -3188,14 +3223,23 @@ func collectMultiBootMachineGroup(
 	}
 
 	if winnerIdx >= 0 {
+		clearFleetOfflineBackoff(specs[winnerIdx].Target)
 		for _, idx := range idxs {
 			if idx == winnerIdx {
 				continue
 			}
+			clearFleetOfflineBackoff(specs[idx].Target)
 			if cur, ok := out[idx]; ok && cur.summary.Online {
 				continue
 			}
 			out[idx] = makeStandbyFleetResult(specs[idx], winnerLabel, now)
+		}
+	} else if ctx.Err() == nil {
+		// Entire multi-boot machine is unreachable: back off all probed siblings.
+		for _, idx := range idxs {
+			if cur, ok := out[idx]; ok && !cur.summary.Online {
+				recordFleetOfflineFailure(specs[idx].Target, cur.summary.Error)
+			}
 		}
 	}
 	return out
@@ -3251,6 +3295,7 @@ func CollectFleet(ctx context.Context, cfg *ElasticConfig, opts FleetOptions) Fl
 		}
 	}
 
+	explicitOverride := strings.TrimSpace(opts.ExplicitHosts) != ""
 	pending := make([]chan fleetHostResult, len(specs))
 	for i, sp := range specs {
 		if sp.Disconnected {
@@ -3260,6 +3305,14 @@ func CollectFleet(ctx context.Context, cfg *ElasticConfig, opts FleetOptions) Fl
 		if inMultiBootGroup[i] {
 			continue
 		}
+		if !sp.Local && !explicitOverride {
+			if skip, lastErr := checkFleetOfflineBackoff(sp.Target); skip {
+				results[i] = annotateFleetResultSpec(fleetHostResult{
+					summary: FleetHostSummary{Host: sp.Target, FetchedAt: now, Error: lastErr},
+				}, sp)
+				continue
+			}
+		}
 		pending[i] = make(chan fleetHostResult, 1)
 		go func(ch chan<- fleetHostResult, spec FleetHostSpec) {
 			defer restoreTerminalOnPanic()
@@ -3268,6 +3321,11 @@ func CollectFleet(ctx context.Context, cfg *ElasticConfig, opts FleetOptions) Fl
 				r = collectLocal(ctx, cfg, opts, now)
 			} else {
 				r = collectRemoteFleetHost(ctx, spec.Target, opts, now)
+				if r.summary.Online {
+					clearFleetOfflineBackoff(spec.Target)
+				} else if ctx.Err() == nil {
+					recordFleetOfflineFailure(spec.Target, r.summary.Error)
+				}
 			}
 			ch <- annotateFleetResultSpec(r, spec)
 		}(pending[i], sp)

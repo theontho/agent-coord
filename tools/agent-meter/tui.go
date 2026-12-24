@@ -2197,6 +2197,7 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 			m.notice = "privacy: " + tuiPrivacyLabel(m.privacy)
 		case 'r':
 			resetFleetMachineState()
+			resetFleetOfflineBackoff()
 			m.notice = "refreshing..."
 			return false, true, false
 		case 'R':

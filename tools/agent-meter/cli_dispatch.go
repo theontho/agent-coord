@@ -230,7 +230,8 @@ func optionsFor(action string) []option {
 	case "serve", "daemon":
 		opts = append(opts,
 			strOpt("--socket", func(a *Args) *string { return &a.Socket }),
-			ptrOpt("--interval", parseDuration, func(a *Args) **float64 { return &a.Interval }))
+			ptrOpt("--interval", parseDuration, func(a *Args) **float64 { return &a.Interval }),
+			flagOpt("--refresh", func(a *Args) *bool { return &a.Refresh }))
 	}
 	return opts
 }
@@ -506,8 +507,9 @@ USAGE
       Anthropic/Claude, OpenAI/Codex, Google Cloud/Gemini).
   agent-quota providers [--refresh] [--cached] [--json]
       Operational status of coding-agent providers.
-  agent-quota serve [--socket PATH] [--interval D]
-      Run passive quota history recorder and read-only Unix socket API.
+  agent-quota serve [--socket PATH] [--interval D] [--refresh]
+      Run quota history recorder and read-only Unix socket API (with --refresh
+      to keep cached quotas warm every 15m / --interval).
   agent-quota --version | --help
 `
 
@@ -523,9 +525,9 @@ USAGE
   agent-top fleet [--hosts H1,H2,local] [--since D] [--by agent|provider|model|repo|day|host]
                   [--agent KIND] [--local] [--json]
       Aggregate token usage, daily history, live sessions, and quotas across SSH peers.
-  agent-top hosts [disconnect <host> | reconnect <host>] [--json]
-      List configured fleet hosts (including multi-boot machine groups) or
-      persistently disconnect/reconnect a remote host in config.toml.
+  agent-top hosts [disconnect <host> | reconnect <host> | group <host> <machine> | ungroup <host>] [--json]
+      List configured fleet hosts, toggle persistent disconnect state, or assign
+      multi-boot machine groups in config.toml.
   agent-top fleet-export [--since D] [--by ...] [--agent KIND] [--local]
       Emit single-shot fleet snapshot JSON for remote SSH callers.
   agent-top --version | --help

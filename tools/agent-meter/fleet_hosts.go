@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // FleetHostSpec describes one configured fleet host entry, including optional
@@ -106,6 +107,89 @@ func resetFleetMachineState() {
 	fleetMachineMu.Lock()
 	fleetActiveMachine = map[string]string{}
 	fleetMachineMu.Unlock()
+}
+
+// ---------------------------------------------------------------- per-host offline exponential backoff
+
+const (
+	fleetOfflineBackoffBase = 30 * time.Second
+	fleetOfflineBackoffMax  = 5 * time.Minute
+)
+
+type fleetOfflineBackoffEntry struct {
+	failures int
+	nextTry  time.Time
+	lastErr  string
+}
+
+var (
+	fleetBackoffMu    sync.RWMutex
+	fleetBackoffState = map[string]fleetOfflineBackoffEntry{}
+	fleetBackoffNowFn = time.Now
+)
+
+func fleetOfflineBackoffDelay(failures int) time.Duration {
+	if failures <= 1 {
+		return fleetOfflineBackoffBase
+	}
+	d := fleetOfflineBackoffBase
+	for i := 1; i < failures && d < fleetOfflineBackoffMax; i++ {
+		d *= 2
+	}
+	if d > fleetOfflineBackoffMax {
+		d = fleetOfflineBackoffMax
+	}
+	return d
+}
+
+func recordFleetOfflineFailure(target, errMsg string) {
+	key := strings.ToLower(strings.TrimSpace(target))
+	if key == "" || isLocalFleetTarget(key) {
+		return
+	}
+	now := fleetBackoffNowFn()
+	fleetBackoffMu.Lock()
+	cur := fleetBackoffState[key]
+	cur.failures++
+	cur.nextTry = now.Add(fleetOfflineBackoffDelay(cur.failures))
+	if strings.TrimSpace(errMsg) != "" {
+		cur.lastErr = strings.TrimSpace(errMsg)
+	} else if cur.lastErr == "" {
+		cur.lastErr = "offline"
+	}
+	fleetBackoffState[key] = cur
+	fleetBackoffMu.Unlock()
+}
+
+func clearFleetOfflineBackoff(target string) {
+	key := strings.ToLower(strings.TrimSpace(target))
+	if key == "" {
+		return
+	}
+	fleetBackoffMu.Lock()
+	delete(fleetBackoffState, key)
+	fleetBackoffMu.Unlock()
+}
+
+func resetFleetOfflineBackoff() {
+	fleetBackoffMu.Lock()
+	fleetBackoffState = map[string]fleetOfflineBackoffEntry{}
+	fleetBackoffMu.Unlock()
+}
+
+func checkFleetOfflineBackoff(target string) (skip bool, lastErr string) {
+	key := strings.ToLower(strings.TrimSpace(target))
+	if key == "" || isLocalFleetTarget(key) {
+		return false, ""
+	}
+	now := fleetBackoffNowFn()
+	fleetBackoffMu.RLock()
+	e, ok := fleetBackoffState[key]
+	fleetBackoffMu.RUnlock()
+	if !ok || !now.Before(e.nextTry) {
+		return false, ""
+	}
+	return true, firstNonEmpty(e.lastErr, "offline")
 }
 
 // ---------------------------------------------------------------- config discovery & ordering
@@ -469,9 +553,9 @@ func splitTOMLCodeAndComment(line string) (string, string) {
 	return line, ""
 }
 
-// updateInlineTableDisconnected edits an inline table string `{ ... }` in place
-// to set or remove `disconnected = true`, preserving all other keys and order.
-func updateInlineTableDisconnected(inline string, disconnected bool) (string, bool) {
+// updateInlineTableAttr edits an inline table string `{ ... }` in place to
+// set or remove `attrName = valExpr`, preserving all other keys and order.
+func updateInlineTableAttr(inline, attrName, valExpr string, present bool) (string, bool) {
 	trimmed := strings.TrimSpace(inline)
 	if !strings.HasPrefix(trimmed, "{") || !strings.HasSuffix(trimmed, "}") {
 		return inline, false
@@ -518,18 +602,18 @@ func updateInlineTableDisconnected(inline string, disconnected bool) (string, bo
 		}
 		kText, _, ok := strings.Cut(p, "=")
 		if ok {
-			if keys, err := tomlKeys(kText); err == nil && len(keys) == 1 && keys[0] == "disconnected" {
+			if keys, err := tomlKeys(kText); err == nil && len(keys) == 1 && keys[0] == attrName {
 				found = true
-				if disconnected {
-					kept = append(kept, "disconnected = true")
+				if present {
+					kept = append(kept, attrName+" = "+valExpr)
 				}
 				continue
 			}
 		}
 		kept = append(kept, p)
 	}
-	if disconnected && !found {
-		kept = append(kept, "disconnected = true")
+	if present && !found {
+		kept = append(kept, attrName+" = "+valExpr)
 	}
 	if len(kept) == 0 {
 		return "{}", true
@@ -541,11 +625,26 @@ func updateInlineTableDisconnected(inline string, disconnected bool) (string, bo
 // config.toml losslessly (preserving comments, blank lines, ordering, and other
 // keys such as `machine = "..."`).
 func SaveFleetHostDisconnected(path string, spec FleetHostSpec, disconnected bool) error {
-	if strings.TrimSpace(path) == "" {
-		return fmt.Errorf("config path is empty")
-	}
 	if spec.Local || isLocalFleetTarget(spec.Target) {
 		return fmt.Errorf("cannot disconnect local host")
+	}
+	return saveFleetHostAttr(path, spec, "disconnected", "true", disconnected)
+}
+
+// SaveFleetHostMachine persists or clears a host's multi-boot `machine` group
+// in config.toml losslessly (preserving comments, blank lines, ordering, and
+// other keys such as `disconnected = true`). Pass empty machine to ungroup.
+func SaveFleetHostMachine(path string, spec FleetHostSpec, machine string) error {
+	m := strings.TrimSpace(machine)
+	if m != "" {
+		return saveFleetHostAttr(path, spec, "machine", strconv.Quote(m), true)
+	}
+	return saveFleetHostAttr(path, spec, "machine", "", false)
+}
+
+func saveFleetHostAttr(path string, spec FleetHostSpec, attrName, valExpr string, present bool) error {
+	if strings.TrimSpace(path) == "" {
+		return fmt.Errorf("config path is empty")
 	}
 
 	var raw string
@@ -563,6 +662,9 @@ func SaveFleetHostDisconnected(path string, spec FleetHostSpec, disconnected boo
 	}
 
 	profileKey := strings.TrimSpace(spec.Name)
+	if spec.Local && (profileKey == "" || strings.EqualFold(profileKey, "local")) {
+		profileKey = LocalHostLabel()
+	}
 	if profileKey == "" {
 		profileKey = shortFleetHost(spec.Target)
 	}
@@ -580,11 +682,11 @@ func SaveFleetHostDisconnected(path string, spec FleetHostSpec, disconnected boo
 	matchedInlineIdx := -1
 	topLevelHostsArrayIdx := -1
 
-	entryMatches := func(keyName, valExpr string) bool {
+	entryMatches := func(keyName, valStr string) bool {
 		if strings.EqualFold(keyName, profileKey) {
 			return true
 		}
-		v, err := tomlValue(strings.TrimSpace(valExpr))
+		v, err := tomlValue(strings.TrimSpace(valStr))
 		if err != nil {
 			return false
 		}
@@ -667,13 +769,13 @@ func SaveFleetHostDisconnected(path string, spec FleetHostSpec, disconnected boo
 		vTrim := strings.TrimSpace(vText)
 		var newVal string
 		if strings.HasPrefix(vTrim, "{") && strings.HasSuffix(vTrim, "}") {
-			if nv, ok := updateInlineTableDisconnected(vTrim, disconnected); ok {
+			if nv, ok := updateInlineTableAttr(vTrim, attrName, valExpr, present); ok {
 				newVal = nv
 			}
 		} else if s, err := tomlValue(vTrim); err == nil {
 			if str, ok := s.(string); ok {
-				if disconnected {
-					newVal = fmt.Sprintf("{ ssh = %s, disconnected = true }", strconv.Quote(str))
+				if present {
+					newVal = fmt.Sprintf("{ ssh = %s, %s = %s }", strconv.Quote(str), attrName, valExpr)
 				} else {
 					newVal = strconv.Quote(str)
 				}
@@ -696,44 +798,51 @@ func SaveFleetHostDisconnected(path string, spec FleetHostSpec, disconnected boo
 			if !ok {
 				continue
 			}
-			if keys, err := tomlKeys(kText); err == nil && len(keys) == 1 && keys[0] == "disconnected" {
+			if keys, err := tomlKeys(kText); err == nil && len(keys) == 1 && keys[0] == attrName {
 				foundLine = i
 				break
 			}
 		}
 		if foundLine >= 0 {
-			if disconnected {
+			if present {
 				_, comment := splitTOMLCodeAndComment(lines[foundLine])
 				trail := ""
 				if comment != "" {
 					trail = "  " + comment
 				}
-				lines[foundLine] = "disconnected = true" + trail
+				lines[foundLine] = attrName + " = " + valExpr + trail
 			} else {
 				lines = append(lines[:foundLine], lines[foundLine+1:]...)
 			}
 			updated = true
-		} else if disconnected {
+		} else if present {
 			insertAt := subtableEnd
 			for insertAt > subtableStart+1 && strings.TrimSpace(lines[insertAt-1]) == "" {
 				insertAt--
 			}
-			lines = append(lines[:insertAt], append([]string{"disconnected = true"}, lines[insertAt:]...)...)
+			lines = append(lines[:insertAt], append([]string{attrName + " = " + valExpr}, lines[insertAt:]...)...)
 			updated = true
 		} else {
 			updated = true
 		}
 
 	default:
-		if !disconnected {
-			// Nothing to add when reconnecting a host that has no [hosts] entry.
+		if !present {
+			// Nothing to add when clearing an attribute on a host with no [hosts] entry.
 			updated = true
 		} else {
-			parts := []string{fmt.Sprintf("ssh = %s", strconv.Quote(spec.Target))}
-			if strings.TrimSpace(spec.Machine) != "" {
+			target := spec.Target
+			if spec.Local {
+				target = "local"
+			}
+			parts := []string{fmt.Sprintf("ssh = %s", strconv.Quote(target))}
+			if attrName != "machine" && strings.TrimSpace(spec.Machine) != "" {
 				parts = append(parts, fmt.Sprintf("machine = %s", strconv.Quote(strings.TrimSpace(spec.Machine))))
 			}
-			parts = append(parts, "disconnected = true")
+			if attrName != "disconnected" && spec.Disconnected && !spec.Local {
+				parts = append(parts, "disconnected = true")
+			}
+			parts = append(parts, attrName+" = "+valExpr)
 			newLine := fmt.Sprintf("%s = { %s }", tomlFormatKey(profileKey), strings.Join(parts, ", "))
 			if hostsSectionStart >= 0 {
 				insertAt := hostsSectionEnd

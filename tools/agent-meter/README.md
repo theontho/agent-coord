@@ -29,6 +29,8 @@ agent-top fleet --since 7d                       # aggregate usage & quotas acro
 agent-top hosts                                  # list configured hosts & multi-boot groups
 agent-top hosts disconnect rpi4-hermes           # persist disconnected = true in config.toml
 agent-top hosts reconnect rpi4-hermes            # clear disconnected in config.toml
+agent-top hosts group win-minipc minipc          # assign multi-boot machine group
+agent-top hosts ungroup win-minipc               # clear multi-boot machine group
 ```
 
 ## TUI keys (`agent-top`)
