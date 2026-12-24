@@ -167,11 +167,22 @@ func serveQuota(a *Args) error {
 		interval = time.Duration(*a.Interval * float64(time.Second))
 	}
 	sDir := filepath.Dir(StateFile)
+	var trMu sync.Mutex
+	var tr *UsageTracker
+	loadLocalLimits := func(now int64) map[string]LocalLimit {
+		trMu.Lock()
+		defer trMu.Unlock()
+		if tr == nil {
+			tr = newUsageTracker(UsageOptions{})
+		}
+		tr.Scan(now)
+		return tr.LocalLimits()
+	}
 	runPass := func() {
 		cfg := loadConfig(ConfigFile)
 		now := int64(nowFn())
 		if a.Refresh {
-			_ = collectQuotas(cfg, "", false, false, nil, now)
+			_ = collectQuotas(cfg, "", false, false, loadLocalLimits(now), now)
 		}
 		daemonRecordQuotaHistoryPass(sDir, cfg, now)
 	}
@@ -198,7 +209,11 @@ func serveQuota(a *Args) error {
 		case "ping", "status":
 			return map[string]any{"ok": true, "service": "agent-quota", "version": versionString()}
 		case "quota":
-			rep := collectQuotas(cfg, str(req["provider"]), truthy(req["refresh"]), truthy(req["cached"]), nil, now)
+			var limits map[string]LocalLimit
+			if !truthy(req["cached"]) {
+				limits = loadLocalLimits(now)
+			}
+			rep := collectQuotas(cfg, str(req["provider"]), truthy(req["refresh"]), truthy(req["cached"]), limits, now)
 			return map[string]any{"quota": rep}
 		case "credits":
 			days := int(numOr(req, "days", DefaultOrgCreditsDays))

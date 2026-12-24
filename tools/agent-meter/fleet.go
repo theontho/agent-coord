@@ -2836,8 +2836,12 @@ func defaultPullFleetPeerQuotas(ctx context.Context, peers []string, timeout tim
 				}
 			}
 			if err != nil && len(bytes.TrimSpace(raw)) == 0 {
+				if ctx.Err() == nil {
+					recordFleetOfflineFailure(host, err.Error())
+				}
 				return
 			}
+			clearFleetOfflineBackoff(host)
 			qs := filterDirectQuotas(parsePeerQuotasOutput(raw))
 			results[idx] = fleetHostQuotas{
 				host:   host,

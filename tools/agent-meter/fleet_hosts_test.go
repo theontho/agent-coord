@@ -919,4 +919,42 @@ lin-minipc = { ssh = "mac@lin-minipc.ts.net" }
 			assertEq(t, sp.Machine, "")
 		}
 	}
+
+	// Standalone defaultPullFleetPeerQuotas records backoff on failure and clears on success.
+	resetFleetOfflineBackoff()
+	pullErr := errors.New("ssh: Operation timed out")
+	fleetSSHRunFn = func(ctx context.Context, host string, args ...string) ([]byte, error) {
+		if pullErr != nil {
+			return nil, pullErr
+		}
+		return []byte(`{"accounts":[]}`), nil
+	}
+	_ = defaultPullFleetPeerQuotas(context.Background(), []string{"mac@sleepy.ts.net"}, time.Second)
+	skip, _ := checkFleetOfflineBackoff("mac@sleepy.ts.net")
+	assertEq(t, skip, true)
+	pullErr = nil
+	_ = defaultPullFleetPeerQuotas(context.Background(), []string{"mac@sleepy.ts.net"}, time.Second)
+	skipAfter, _ := checkFleetOfflineBackoff("mac@sleepy.ts.net")
+	assertEq(t, skipAfter, false)
+
+	// Preserving explicit `[hosts] local = { machine = "laptop" }` on group/ungroup.
+	localCfg := filepath.Join(t.TempDir(), "local-group.toml")
+	if err := os.WriteFile(localCfg, []byte("[hosts]\nlocal = { machine = \"laptop\" }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	setConst(t, &ConfigFile, localCfg)
+	if err := cmdHosts(&Args{}, []string{"ungroup", "local"}); err != nil {
+		t.Fatalf("cmdHosts ungroup local failed: %v", err)
+	}
+	for _, sp := range DiscoverFleetHostSpecs(nil, "") {
+		if sp.Local {
+			assertEq(t, sp.Machine, "")
+		}
+	}
+	if err := cmdHosts(&Args{}, []string{"group", "local", "workstation"}); err != nil {
+		t.Fatalf("cmdHosts group local failed: %v", err)
+	}
+	localRaw, _ := os.ReadFile(localCfg)
+	assertEq(t, strings.Count(string(localRaw), "machine ="), 1)
+	assertEq(t, strings.Contains(string(localRaw), `local = { machine = "workstation" }`), true)
 }

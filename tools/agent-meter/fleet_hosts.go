@@ -662,7 +662,7 @@ func saveFleetHostAttr(path string, spec FleetHostSpec, attrName, valExpr string
 	}
 
 	profileKey := strings.TrimSpace(spec.Name)
-	if spec.Local && (profileKey == "" || strings.EqualFold(profileKey, "local")) {
+	if profileKey == "" && spec.Local {
 		profileKey = LocalHostLabel()
 	}
 	if profileKey == "" {
@@ -684,6 +684,9 @@ func saveFleetHostAttr(path string, spec FleetHostSpec, attrName, valExpr string
 
 	entryMatches := func(keyName, valStr string) bool {
 		if strings.EqualFold(keyName, profileKey) {
+			return true
+		}
+		if spec.Local && (strings.EqualFold(keyName, "local") || strings.EqualFold(keyName, LocalHostLabel())) {
 			return true
 		}
 		v, err := tomlValue(strings.TrimSpace(valStr))
