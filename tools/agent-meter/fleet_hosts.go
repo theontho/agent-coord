@@ -112,14 +112,16 @@ func resetFleetMachineState() {
 // ---------------------------------------------------------------- per-host offline exponential backoff
 
 const (
-	fleetOfflineBackoffBase = 30 * time.Second
-	fleetOfflineBackoffMax  = 5 * time.Minute
+	fleetOfflineBackoffBase   = 30 * time.Second
+	fleetOfflineBackoffMax    = 5 * time.Minute
+	fleetLongOfflineThreshold = 5 * time.Minute
 )
 
 type fleetOfflineBackoffEntry struct {
-	failures int
-	nextTry  time.Time
-	lastErr  string
+	failures    int
+	firstFailed time.Time
+	nextTry     time.Time
+	lastErr     string
 }
 
 var (
@@ -150,6 +152,9 @@ func recordFleetOfflineFailure(target, errMsg string) {
 	now := fleetBackoffNowFn()
 	fleetBackoffMu.Lock()
 	cur := fleetBackoffState[key]
+	if cur.firstFailed.IsZero() {
+		cur.firstFailed = now
+	}
 	cur.failures++
 	cur.nextTry = now.Add(fleetOfflineBackoffDelay(cur.failures))
 	if strings.TrimSpace(errMsg) != "" {
@@ -190,6 +195,21 @@ func checkFleetOfflineBackoff(target string) (skip bool, lastErr string) {
 		return false, ""
 	}
 	return true, firstNonEmpty(e.lastErr, "offline")
+}
+
+// isFleetLongOffline reports whether target has been continuously unreachable
+// for at least fleetLongOfflineThreshold (5 minutes), so TUI Overview can fold
+// sleeping laptops quietly into Standby/Off instead of showing red error banners.
+func isFleetLongOffline(target string) bool {
+	key := strings.ToLower(strings.TrimSpace(target))
+	if key == "" || isLocalFleetTarget(key) {
+		return false
+	}
+	now := fleetBackoffNowFn()
+	fleetBackoffMu.RLock()
+	e, ok := fleetBackoffState[key]
+	fleetBackoffMu.RUnlock()
+	return ok && !e.firstFailed.IsZero() && now.Sub(e.firstFailed) >= fleetLongOfflineThreshold
 }
 
 // ---------------------------------------------------------------- config discovery & ordering
@@ -975,10 +995,12 @@ func hostClusterSortRank(h FleetHostSummary) int {
 		return 1
 	case h.Standby:
 		return 2
+	case !h.Disconnected && !h.QuietOffline:
+		return 3 // freshly offline
 	case !h.Disconnected:
-		return 3 // unexpectedly offline
+		return 4 // long-offline / sleeping
 	default:
-		return 4 // manually disconnected
+		return 5 // manually disconnected
 	}
 }
 

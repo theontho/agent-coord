@@ -230,6 +230,7 @@ type FleetHostSummary struct {
 	Disconnected    bool               `json:"disconnected,omitempty"`
 	Standby         bool               `json:"standby,omitempty"`
 	StandbyFor      string             `json:"standby_for,omitempty"`
+	QuietOffline    bool               `json:"quiet_offline,omitempty"`
 	Local           bool               `json:"local,omitempty"`
 	Online          bool               `json:"online"`
 	Error           string             `json:"error,omitempty"`
@@ -3168,7 +3169,12 @@ func collectMultiBootMachineGroup(
 			if allBackedOff {
 				for _, idx := range idxs {
 					out[idx] = annotateFleetResultSpec(fleetHostResult{
-						summary: FleetHostSummary{Host: specs[idx].Target, FetchedAt: now, Error: cachedErrs[idx]},
+						summary: FleetHostSummary{
+							Host:         specs[idx].Target,
+							FetchedAt:    now,
+							Error:        cachedErrs[idx],
+							QuietOffline: isFleetLongOffline(specs[idx].Target),
+						},
 					}, specs[idx])
 				}
 				return out
@@ -3243,6 +3249,10 @@ func collectMultiBootMachineGroup(
 		for _, idx := range idxs {
 			if cur, ok := out[idx]; ok && !cur.summary.Online {
 				recordFleetOfflineFailure(specs[idx].Target, cur.summary.Error)
+				if !explicitOverride && isFleetLongOffline(specs[idx].Target) {
+					cur.summary.QuietOffline = true
+					out[idx] = cur
+				}
 			}
 		}
 	}
@@ -3312,7 +3322,12 @@ func CollectFleet(ctx context.Context, cfg *ElasticConfig, opts FleetOptions) Fl
 		if !sp.Local && !explicitOverride {
 			if skip, lastErr := checkFleetOfflineBackoff(sp.Target); skip {
 				results[i] = annotateFleetResultSpec(fleetHostResult{
-					summary: FleetHostSummary{Host: sp.Target, FetchedAt: now, Error: lastErr},
+					summary: FleetHostSummary{
+						Host:         sp.Target,
+						FetchedAt:    now,
+						Error:        lastErr,
+						QuietOffline: isFleetLongOffline(sp.Target),
+					},
 				}, sp)
 				continue
 			}
@@ -3329,6 +3344,9 @@ func CollectFleet(ctx context.Context, cfg *ElasticConfig, opts FleetOptions) Fl
 					clearFleetOfflineBackoff(spec.Target)
 				} else if ctx.Err() == nil {
 					recordFleetOfflineFailure(spec.Target, r.summary.Error)
+					if !explicitOverride && isFleetLongOffline(spec.Target) {
+						r.summary.QuietOffline = true
+					}
 				}
 			}
 			ch <- annotateFleetResultSpec(r, spec)
@@ -4281,6 +4299,7 @@ func formatFleetHostStrip(snap FleetSnapshot, maxW int, includeFolded bool) stri
 	}
 	var segs []string
 	standbyCount := 0
+	quietOffCount := 0
 	discCount := 0
 	for _, h := range snap.Hosts {
 		if h.Disconnected {
@@ -4291,6 +4310,10 @@ func formatFleetHostStrip(snap FleetSnapshot, maxW int, includeFolded bool) stri
 			standbyCount++
 			continue
 		}
+		if !h.Online && h.QuietOffline {
+			quietOffCount++
+			continue
+		}
 		lbl := fleetHostDisplayName(h)
 		if h.Online {
 			segs = append(segs, fmt.Sprintf("%s — %d", lbl, h.ActiveSessions))
@@ -4298,10 +4321,13 @@ func formatFleetHostStrip(snap FleetSnapshot, maxW int, includeFolded bool) stri
 			segs = append(segs, fmt.Sprintf("%s — off", lbl))
 		}
 	}
-	if includeFolded && (standbyCount > 0 || discCount > 0) {
+	if includeFolded && (standbyCount > 0 || quietOffCount > 0 || discCount > 0) {
 		var folded []string
 		if standbyCount > 0 {
 			folded = append(folded, fmt.Sprintf("%d standby", standbyCount))
+		}
+		if quietOffCount > 0 {
+			folded = append(folded, fmt.Sprintf("%d off", quietOffCount))
 		}
 		if discCount > 0 {
 			folded = append(folded, fmt.Sprintf("%d disc", discCount))

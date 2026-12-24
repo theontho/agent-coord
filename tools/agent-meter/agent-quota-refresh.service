@@ -1,0 +1,8 @@
+[Unit]
+Description=Refresh cached agent-quota snapshots
+Documentation=file://{{SKILL_DUMP_HOME}}/tools/agent-meter
+
+[Service]
+Type=oneshot
+ExecStart={{BIN_DIR}}/agent-quota --json
+StandardOutput=null
