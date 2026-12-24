@@ -1009,4 +1009,23 @@ lin-minipc = { ssh = "mac@lin-minipc.ts.net" }
 	if !strings.Contains(hostsQ, "offline (quiet)") {
 		t.Fatalf("expected offline (quiet) in Hosts overlay:\n%s", hostsQ)
 	}
+
+	// fleetHostCount includes QuietOffline hosts whenever online == 0 (e.g.
+	// include_local = false with 1 quiet-offline + 1 newly failed reports 0/2).
+	mOutage := newTuiModel(&Args{}, loadConfig(cfgPath))
+	mOutage.snap.loadedFleet = true
+	mOutage.snap.fleet = &FleetSnapshot{
+		Hosts: []FleetHostSummary{
+			{Host: "mac@mac-m1-pro.ts.net", Profile: "mac-m1-pro", Online: false, QuietOffline: true, Error: "timed out"},
+			{Host: "mac@lin-minipc.ts.net", Profile: "lin-minipc", Online: false, Error: "timed out"},
+		},
+	}
+	onOut, totOut := mOutage.fleetHostCount()
+	assertEq(t, onOut, 0)
+	assertEq(t, totOut, 2)
+	allOffOut, errOut := summarizeFleetErrors(mOutage.snap.fleet)
+	assertEq(t, allOffOut, true)
+	if !strings.Contains(errOut, "mac-m1-pro") || !strings.Contains(errOut, "lin-minipc") {
+		t.Fatalf("expected full outage summary including quiet host, got %q", errOut)
+	}
 }

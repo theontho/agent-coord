@@ -8,7 +8,7 @@
   <key>ProgramArguments</key>
   <array><string>{{BIN_DIR}}/agent-quota</string><string>--json</string></array>
   <key>EnvironmentVariables</key>
-  <dict><key>PATH</key><string>{{HOME}}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string></dict>
+  <dict><key>PATH</key><string>{{BIN_DIR}}:{{HOME}}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string></dict>
   <key>StartInterval</key><integer>900</integer>
   <key>RunAtLoad</key><true/>
   <key>StandardOutPath</key><string>/dev/null</string>

@@ -807,8 +807,8 @@ func (m *tuiModel) fleetHostCount() (online, total int) {
 				online++
 			}
 		}
-		if total == 0 && quietOff > 0 {
-			return 0, quietOff
+		if online == 0 && quietOff > 0 {
+			return 0, total + quietOff
 		}
 		if total == 0 {
 			return 0, len(m.snap.fleet.Hosts)
