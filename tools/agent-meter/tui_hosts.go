@@ -174,6 +174,7 @@ func (m *tuiModel) toggleSelectedHostDisconnected(mode string) (refresh bool) {
 	if row.Spec.Machine != "" {
 		clearActiveMachineSibling(row.Spec.Machine)
 	}
+	clearFleetOfflineBackoff(row.Spec.Target)
 	if m.fleetCache != nil {
 		m.fleetCache.Invalidate()
 	}
@@ -320,6 +321,7 @@ func (m *tuiModel) handleHostsKey(ev tuiKeyEvent) (requery bool, refresh bool, f
 			}
 		case 'r':
 			resetFleetMachineState()
+			resetFleetOfflineBackoff()
 			if m.fleetCache != nil {
 				m.fleetCache.Invalidate()
 			}
@@ -624,26 +626,28 @@ func cmdHosts(a *Args, positional []string) error {
 
 	if len(positional) >= 1 {
 		sub := strings.ToLower(strings.TrimSpace(positional[0]))
+		findHost := func(query string) (*FleetHostSpec, error) {
+			for i := range specs {
+				if strings.EqualFold(specs[i].Name, query) ||
+					strings.EqualFold(specs[i].Target, query) ||
+					(specs[i].Local && strings.EqualFold(specs[i].displayName(), query)) ||
+					fleetTargetMatchesSpec(query, specs[i]) {
+					cp := specs[i]
+					return &cp, nil
+				}
+			}
+			return nil, fmt.Errorf("host %q not found in configured fleet hosts (%s)", query, cfgPath)
+		}
 		switch sub {
 		case "disconnect", "reconnect":
 			if len(positional) < 2 || strings.TrimSpace(positional[1]) == "" {
 				return fmt.Errorf("usage: agent-top hosts %s <host>", sub)
 			}
-			query := strings.TrimSpace(positional[1])
+			matched, err := findHost(strings.TrimSpace(positional[1]))
+			if err != nil {
+				return err
+			}
 			wantDisc := sub == "disconnect"
-			var matched *FleetHostSpec
-			for i := range specs {
-				if strings.EqualFold(specs[i].Name, query) ||
-					strings.EqualFold(specs[i].Target, query) ||
-					fleetTargetMatchesSpec(query, specs[i]) {
-					cp := specs[i]
-					matched = &cp
-					break
-				}
-			}
-			if matched == nil {
-				return fmt.Errorf("host %q not found in configured fleet hosts (%s)", query, cfgPath)
-			}
 			if matched.Local {
 				return fmt.Errorf("cannot %s local host %q", sub, matched.displayName())
 			}
@@ -653,14 +657,49 @@ func cmdHosts(a *Args, positional []string) error {
 			if matched.Machine != "" {
 				clearActiveMachineSibling(matched.Machine)
 			}
+			clearFleetOfflineBackoff(matched.Target)
 			if wantDisc {
 				out("disconnected %s (%s) in %s", matched.displayName(), matched.Target, cfgPath)
 			} else {
 				out("reconnected %s (%s) in %s", matched.displayName(), matched.Target, cfgPath)
 			}
 			return nil
+		case "group":
+			if len(positional) < 3 || strings.TrimSpace(positional[1]) == "" || strings.TrimSpace(positional[2]) == "" {
+				return fmt.Errorf("usage: agent-top hosts group <host> <machine>")
+			}
+			matched, err := findHost(strings.TrimSpace(positional[1]))
+			if err != nil {
+				return err
+			}
+			machine := strings.TrimSpace(positional[2])
+			if err := SaveFleetHostMachine(cfgPath, *matched, machine); err != nil {
+				return err
+			}
+			if matched.Machine != "" {
+				clearActiveMachineSibling(matched.Machine)
+			}
+			clearActiveMachineSibling(machine)
+			out("grouped %s into machine %q in %s", matched.displayName(), machine, cfgPath)
+			return nil
+		case "ungroup":
+			if len(positional) < 2 || strings.TrimSpace(positional[1]) == "" {
+				return fmt.Errorf("usage: agent-top hosts ungroup <host>")
+			}
+			matched, err := findHost(strings.TrimSpace(positional[1]))
+			if err != nil {
+				return err
+			}
+			if err := SaveFleetHostMachine(cfgPath, *matched, ""); err != nil {
+				return err
+			}
+			if matched.Machine != "" {
+				clearActiveMachineSibling(matched.Machine)
+			}
+			out("ungrouped %s in %s", matched.displayName(), cfgPath)
+			return nil
 		default:
-			return fmt.Errorf("unknown hosts subcommand %q (expected disconnect or reconnect)", sub)
+			return fmt.Errorf("unknown hosts subcommand %q (expected disconnect, reconnect, group, or ungroup)", sub)
 		}
 	}
 
