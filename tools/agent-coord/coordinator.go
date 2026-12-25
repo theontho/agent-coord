@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -115,20 +116,21 @@ type Coordinator struct {
 
 	stateFile, historyFile, jobsDir, tmpRoot string
 
-	measure      func() Sample
-	capacity     func() (float64, int64)
-	footprint    func(pid int) int64
-	cpuSeconds   func(pid int) (float64, bool)
-	treePIDs     func(pid int) []int
-	scopeMemory  func(pid int) (int64, *int64, bool)
-	gpuSample    func() (float64, bool)
-	commandGuard CommandGuard
-	leaseCgroups func(pid int, managed bool) map[string]bool
-	cgroupStats  func(group string) map[string]int64
-	gpuStats     func() (float64, int64, bool)
-	diskFree     func(mount string) int64
-	walks        *walkCache // shares one tree walk per lease per tick (real hooks only)
-	realTrees    bool       // treePIDs is the platform's: Tick may use walks for it
+	measure        func() Sample
+	capacity       func() (float64, int64)
+	customCapacity bool
+	footprint      func(pid int) int64
+	cpuSeconds     func(pid int) (float64, bool)
+	treePIDs       func(pid int) []int
+	scopeMemory    func(pid int) (int64, *int64, bool)
+	gpuSample      func() (float64, bool)
+	commandGuard   CommandGuard
+	leaseCgroups   func(pid int, managed bool) map[string]bool
+	cgroupStats    func(group string) map[string]int64
+	gpuStats       func() (float64, int64, bool)
+	diskFree       func(mount string) int64
+	walks          *walkCache // shares one tree walk per lease per tick (real hooks only)
+	realTrees      bool       // treePIDs is the platform's: Tick may use walks for it
 
 	// Process hooks (tests replace them).
 	alive         func(pid int) bool
@@ -397,7 +399,12 @@ func newCoordinator(stateFile string, o Options) *Coordinator {
 		c.measure = func() Sample { return measure(1.0) }
 	}
 	if c.capacity == nil {
-		c.capacity = capacity
+		c.capacity = func() (float64, int64) {
+			total := memTotal()
+			return float64(runtime.NumCPU()), max(0, total-c.reserveFor(total))
+		}
+	} else {
+		c.customCapacity = true
 	}
 	// One tick reads each lease's tree for CPU, memory, its run scopes and
 	// nested leases: walk it once and share the walk (a walk reads every

@@ -39,6 +39,8 @@ type ElasticConfig struct {
 	MemoryHigh float64
 	// Zero (unset) selects a RAM-based reserve for --exclusive-memory only.
 	ExclusiveMemoryReserveMiB float64
+	// Zero (unset) uses defaultReserveMem (4 GiB, or scaled down on <=18 GiB hosts).
+	ReserveMemMiB float64
 	// AgentsMemoryLow is the fraction of physical RAM protected for
 	// agents.slice via MemoryLow (Linux; default 0.20, capped at 0.50 so
 	// protection stays well under RAM; 0 disables).
@@ -95,7 +97,7 @@ const MaxResourceCount = 1000
 
 func DefaultElasticConfig() *ElasticConfig {
 	return &ElasticConfig{DefaultWeight: 1, ResizeInterval: 60, IdleFraction: 0.5, IdleAfter: 120,
-		IdleTargetUse: 0.7, GrowDemand: 0.75, GrowMargin: 1, LeaseCPUWeight: 20, AgentsMemoryLow: 0.20, MemoryHigh: 0.9,
+		IdleTargetUse: 0.7, GrowDemand: 0.75, GrowMargin: 1, ShareCPU: 1, LeaseCPUWeight: 20, AgentsMemoryLow: 0.20, MemoryHigh: 0,
 		LeaseIOWeight: DefaultLeaseIOWeight, AgentsIOLatencyMS: DefaultAgentsIOLatencyMS,
 		Projects: map[string]float64{}, LockDelay: DefaultLockDelay, Resources: map[string]*ResourceConfig{},
 		ReservationDepth: 1, BackfillWindow: 86400, UsageHalfLife: 7200,
@@ -114,6 +116,7 @@ var booleanSettings = map[string]bool{"backfill_shortest_first": true}
 
 var configSettings = map[string]configSetting{
 	"exclusive_memory_reserve_mib": {512, 4096, false, func(c *ElasticConfig) *float64 { return &c.ExclusiveMemoryReserveMiB }},
+	"reserve_mem_mib":              {512, 16384, false, func(c *ElasticConfig) *float64 { return &c.ReserveMemMiB }},
 	"default_weight":               {0, 1000, true, func(c *ElasticConfig) *float64 { return &c.DefaultWeight }},
 	"resize_interval":              {0, 3600, false, func(c *ElasticConfig) *float64 { return &c.ResizeInterval }},
 	"idle_fraction":                {0, 1, false, func(c *ElasticConfig) *float64 { return &c.IdleFraction }},

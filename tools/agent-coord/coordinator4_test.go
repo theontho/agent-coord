@@ -305,9 +305,9 @@ func simulate(f *mfix, seed uint64, measured, inModel bool) simStats {
 	}
 	admitted := func(newIDs map[string]bool) {
 		now := f.now
-		var sizes, allow, added int64
+		var sizes, allow, added, discount int64
 		for _, x := range c.State.Leases {
-			sizes += x.Mem
+			sizes += c.memNeed(x)
 		}
 		free := simRAM - f.base - usedNow()
 		for _, x := range c.State.Leases {
@@ -315,7 +315,7 @@ func simulate(f *mfix, seed uint64, measured, inModel bool) simStats {
 				ceiling[x.ID] = x.Mem
 				stats.started++
 				stats.wait += now - x.Asked
-				added += x.Mem
+				added += c.memNeed(x)
 				continue
 			}
 			rose := math.Inf(-1)
@@ -324,18 +324,26 @@ func simulate(f *mfix, seed uint64, measured, inModel bool) simStats {
 			}
 			use, sampled := c.memUse[x.ID]
 			ramping := !sampled || now-*x.Granted < MemRamp || now-rose < MemRamp
-			var expected int64
-			hasExpected := false
-			if sampled {
-				expected, hasExpected = c.labelCeiling(x)
+			expected, hasExpected := c.labelCeiling(x)
+			if !sampled {
+				if hasExpected && expected < x.Mem {
+					g := min(expected, x.Mem)
+					allow += g
+					discount += max(0, x.Mem-g)
+					ceiling[x.ID] = x.Mem
+					continue
+				}
+				hasExpected = false
 			}
 			g := growthModel(x.Mem, use, c.memPeak[x.ID], ramping, expected, hasExpected)
 			allow += g
+			discount += max(0, x.Mem-min(use, x.Mem)-g)
 			ceiling[x.ID] = f.use[x.PID] + g
 		}
 		capMem := simRAM - ReserveMem
+		floor := ReserveMem + min(int64(MemMargin*float64(simRAM)), discount)
 		reservedOK := sizes <= capMem
-		measuredOK := free-allow-added >= simFloor() && float64(sizes) <= MemOvercommit*float64(capMem)
+		measuredOK := free-allow-added >= floor && float64(sizes) <= MemOvercommit*float64(capMem)
 		if !(reservedOK || (measured && measuredOK)) {
 			t.Fatalf("seed %d measured=%v: admitted past the bound: sizes %.2f free %.2f allow %.2f added %.2f new %v",
 				seed, measured, float64(sizes)/float64(GiB), float64(free)/float64(GiB),

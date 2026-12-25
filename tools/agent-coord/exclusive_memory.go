@@ -5,12 +5,33 @@ import (
 	"math"
 )
 
+func defaultReserveMem(total int64) int64 {
+	if total > 0 && total <= 18*GiB {
+		return min(ReserveMem, max(GiB, total/8))
+	}
+	return ReserveMem
+}
+
+func (c *Coordinator) reserveFor(total int64) int64 {
+	if c.config != nil && c.config.ReserveMemMiB > 0 {
+		return int64(math.Ceil(c.config.ReserveMemMiB * float64(MiB)))
+	}
+	if reserveMemExplicit {
+		return ReserveMem
+	}
+	return defaultReserveMem(total)
+}
+
+func (c *Coordinator) baseReserve() int64 {
+	return c.reserveFor(c.memTotal())
+}
+
 // An exclusive measurement still has to fit the ordinary total capacity.
 // Only its second check, against memory available *now*, gets a smaller
 // reserve. Never use estimated peaks or measured overcommit for this path.
 func (c *Coordinator) liveReserve(x *Lease) int64 {
 	if !x.ExclusiveMemory {
-		return ReserveMem
+		return c.baseReserve()
 	}
 	const floor = 1536 * MiB
 	reserve := min(4*GiB, max(floor, c.memTotal()/10))

@@ -248,13 +248,14 @@ func (c *Coordinator) leavesRoom(req, head *Lease, waitingFor map[string]bool) b
 	if usedCores-freedCores+c.cpuNeed(req)+c.cpuNeed(head) > cores+c.eps() {
 		return false
 	}
-	need := req.Mem + head.Mem
-	reserved := usedMem-freedMem+need <= mem
+	claim := c.memClaim(req) + c.memClaim(head)
+	need := c.memNeed(req) + c.memNeed(head)
+	reserved := usedMem-freedMem+claim <= mem
 	if reserved && c.available != nil {
 		freedAvailable := sumValues(c.measuredMemOf(ending))
-		reserved = need <= *c.available+freedAvailable-ReserveMem
+		reserved = claim <= *c.available+freedAvailable-c.baseReserve()
 	}
-	if !reserved && !c.memFits(need, ending) {
+	if !reserved && !c.memFitsFor(need, max(0, claim-need), ending) {
 		return false
 	}
 	return !(head.Headroom != 0 && c.claimed()-freedCores+needCores+head.Headroom > cores+c.eps())
@@ -308,7 +309,7 @@ func (c *Coordinator) remember(e map[string]any) {
 	// The project's CPU across all its labels: a fallback for labels with
 	// too few runs of their own (most labels are new; see learnedCores).
 	if project != "" && project != "default" && hasCPU &&
-		!truthy(e["elastic"]) && run >= CPULearnMinRun {
+		!truthy(e["elastic"]) {
 		key := projectKey(project)
 		c.lastRun[key] = math.Max(c.lastRun[key], at)
 		c.coresSamples[key] = lastN(append(c.coresSamples[key], cpuSample), CPULearnKeep)
@@ -478,10 +479,14 @@ type leaseSnapshot struct {
 	maxHeadroom     float64
 
 	// Lazily populated only when !reserved and measuredMem && available != nil.
-	memRoomReady   bool
-	leaseMemUse    []int64
-	leaseMemGrowth []int64
-	totalMemGrowth int64
+	memRoomReady     bool
+	leaseMemUse      []int64
+	leaseMemNeed     []int64
+	leaseMemGrowth   []int64
+	leaseMemDiscount []int64
+	totalMemNeed     int64
+	totalMemGrowth   int64
+	totalMemDiscount int64
 }
 
 type projCacheEntry struct {
@@ -616,7 +621,7 @@ func (ac *admitCache) snapshot(c *Coordinator) *leaseSnapshot {
 		if footprints != nil {
 			fp := footprints[x.ID]
 			s.leaseFootprint[i] = fp
-			s.totalGrowth += mc - fp
+			s.totalGrowth += max(0, mc-fp)
 		}
 		if c.overdue(x, now) {
 			s.overdueHolders = append(s.overdueHolders, x)
@@ -628,26 +633,35 @@ func (ac *admitCache) snapshot(c *Coordinator) *leaseSnapshot {
 	return s
 }
 
-func (c *Coordinator) memFitsSnap(s *leaseSnapshot, need int64, ending []*Lease, isEnding []bool) bool {
+func (c *Coordinator) memFitsSnap(s *leaseSnapshot, need, extraDiscount int64, ending []*Lease, isEnding []bool) bool {
 	if !s.measuredMem || s.available == nil {
 		return false
 	}
 	if !s.memRoomReady {
 		n := len(s.leases)
 		s.leaseMemUse = make([]int64, n)
+		s.leaseMemNeed = make([]int64, n)
 		s.leaseMemGrowth = make([]int64, n)
+		s.leaseMemDiscount = make([]int64, n)
 		for i, x := range s.leases {
-			s.leaseMemUse[i] = min(c.memUse[x.ID], s.leaseMemClaim[i])
+			s.leaseMemUse[i] = min(c.memUse[x.ID], c.memClaim(x))
+			mn := c.memNeed(x)
+			s.leaseMemNeed[i] = mn
 			g := c.growth(x, s.now)
+			d := c.memDiscount(x, g)
 			s.leaseMemGrowth[i] = g
+			s.leaseMemDiscount[i] = d
+			s.totalMemNeed += mn
 			s.totalMemGrowth += g
+			s.totalMemDiscount += d
 		}
 		s.memRoomReady = true
 	}
-	var freed, growth, sizes int64
+	var freed, growth, sizes, discount int64
 	if len(ending) == 0 {
 		growth = s.totalMemGrowth
-		sizes = s.totalMemClaim
+		sizes = s.totalMemNeed
+		discount = s.totalMemDiscount
 	} else {
 		for _, x := range ending {
 			if idx, ok := s.leaseIdx[x]; ok {
@@ -661,11 +675,12 @@ func (c *Coordinator) memFitsSnap(s *leaseSnapshot, need int64, ending []*Lease,
 				continue
 			}
 			growth += s.leaseMemGrowth[i]
-			sizes += s.leaseMemClaim[i]
+			sizes += s.leaseMemNeed[i]
+			discount += s.leaseMemDiscount[i]
 		}
 	}
-	total := s.mem + ReserveMem
-	room := min(*s.available, total) + freed - growth - ReserveMem - int64(MemMargin*float64(total))
+	total := c.memTotal()
+	room := min(*s.available, total) + freed - growth - c.baseReserve() - c.memMargin(total, discount+extraDiscount)
 	sizes += s.vmMem
 	over := int64(MemOvercommit*float64(s.mem)) - sizes
 	return need <= min(room, over)
@@ -697,11 +712,11 @@ func (c *Coordinator) projectedFitCached(head *Lease, ending []*Lease, req *Leas
 		}
 	}
 
-	need := head.Mem
+	need := c.memNeed(head)
 	headMemClaim := c.memClaim(head)
 	claims := headMemClaim
 	if req != nil {
-		need += req.Mem
+		need += c.memNeed(req)
 		claims += c.memClaim(req)
 	}
 
@@ -732,7 +747,7 @@ func (c *Coordinator) projectedFitCached(head *Lease, ending []*Lease, req *Leas
 			mc := s.leaseMemClaim[i]
 			remMemClaims += mc
 			if s.available != nil {
-				remGrowth += mc - s.leaseFootprint[i]
+				remGrowth += max(0, mc-s.leaseFootprint[i])
 			}
 			cc := s.leaseCPUClaim[i]
 			if s.leaseIO[i] {
@@ -750,11 +765,12 @@ func (c *Coordinator) projectedFitCached(head *Lease, ending []*Lease, req *Leas
 	}
 	claims += remMemClaims
 
+	newClaims := claims - remMemClaims
 	reserved := claims+s.vmMem <= s.mem
 	if reserved && s.available != nil {
-		reserved = need <= *s.available+freed-remGrowth-ReserveMem
+		reserved = newClaims <= *s.available+freed-remGrowth-c.baseReserve()
 	}
-	if !reserved && !c.memFitsSnap(s, need, ending, isEnding) {
+	if !reserved && !c.memFitsSnap(s, need, max(0, newClaims-need), ending, isEnding) {
 		return false
 	}
 
@@ -1092,8 +1108,8 @@ func (c *Coordinator) mayPassCached(req *Lease, cache *admitCache) bool {
 		return true
 	}
 	now := c.now()
-	reqCores := c.cpuClaim(req)
-	small := reqCores <= SmallCores && req.Mem <= SmallMem && len(req.Disk) == 0
+	reqNeed, reqMem := c.cpuNeed(req), c.memNeed(req)
+	small := reqNeed <= SmallCores && reqMem <= SmallMem && len(req.Disk) == 0
 	for _, x := range ahead {
 		if x.Exclusive && !(small && now-x.Asked < ExclusivePassWindow && !intersects(req.Locks, x.Locks)) {
 			return hold("exclusive pass window or size limit")
@@ -1114,7 +1130,7 @@ func (c *Coordinator) mayPassCached(req *Lease, cache *admitCache) bool {
 		}
 		return hold("lock-owning head waits for capacity")
 	}
-	tiny := reqCores <= BackfillCores && req.Mem <= BackfillMem && len(req.Disk) == 0
+	tiny := reqNeed <= BackfillCores && reqMem <= BackfillMem && len(req.Disk) == 0
 	if skippedStuck {
 		return tiny || hold("ordering behind a stuck head")
 	}
@@ -1216,7 +1232,7 @@ func (c *Coordinator) prefixProbe(prefix []*Lease) *Lease {
 	for _, x := range prefix {
 		ids = append(ids, x.ID)
 		group.Cores += c.cpuClaim(x)
-		group.Mem += x.Mem
+		group.Mem += c.memClaim(x)
 		group.Headroom = math.Max(group.Headroom, x.Headroom)
 		group.Locks = append(group.Locks, x.Locks...)
 	}

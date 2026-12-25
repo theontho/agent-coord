@@ -121,8 +121,9 @@ type limitOptions struct {
 }
 
 // systemdLimits are a lease unit's properties: its CPU and memory caps
-// (MemoryHigh at 90% of --mem, memory_high in the config, reclaims and
-// throttles before MemoryMax kills), no swap, the whole unit killed together on OOM (OOMPolicy=kill:
+// (MemoryHigh is off by default — memory_high = 0 — and only set when
+// configured or at 90% of --mem for --exclusive-memory so ordinary jobs do not
+// thrash in reclaim before MemoryMax), no swap, the whole unit killed together on OOM (OOMPolicy=kill:
 // memory.oom.group; on scopes from systemd 253, else the run client writes
 // memory.oom.group itself), --idle's CPUWeight, and AllowedCPUs when pinned.
 func systemdLimits(cores float64, mem int64, o limitOptions) []string {

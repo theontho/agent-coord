@@ -61,7 +61,7 @@ func (c *Coordinator) shortPass(req *Lease) bool {
 	}
 	now := c.now()
 	capCores, capMem := c.capacity()
-	cores, mem := c.cpuNeed(req), c.memClaim(req)
+	cores, mem := c.cpuNeed(req), c.memNeed(req)
 	for _, x := range c.State.Leases {
 		if !x.ShortPass {
 			continue
@@ -70,7 +70,7 @@ func (c *Coordinator) shortPass(req *Lease) bool {
 			return false
 		}
 		cores += c.cpuNeed(x)
-		mem += c.memClaim(x)
+		mem += c.memNeed(x)
 	}
 	if !req.Shared && cores > ShortPassCores*capCores+1e-9 {
 		return false

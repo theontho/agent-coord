@@ -4,6 +4,7 @@ package main
 
 import (
 	"encoding/binary"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -412,17 +413,21 @@ type procKey struct {
 // (a daemonizing child), keyed by PID and start time so a reused PID is not
 // signalled.
 type darwinCaps struct {
-	root    int
-	caps    *LeaseCaps
-	notify  func(kind, text string)
-	procs   map[procKey]bool
-	stopped bool
-	why     string
-	mu      sync.Mutex
-	done    chan struct{}
-	exited  chan struct{}
-	once    sync.Once
-	epoch   time.Time
+	root      int
+	caps      *LeaseCaps
+	notify    func(kind, text string)
+	procs     map[procKey]bool
+	stopped   bool
+	why       string
+	prevBusy  float64
+	prevTotal float64
+	hostFrac  float64
+	haveHost  bool
+	mu        sync.Mutex
+	done      chan struct{}
+	exited    chan struct{}
+	once      sync.Once
+	epoch     time.Time
 }
 
 func startCaps(root int, cores float64, mem int64, notify func(kind, text string)) Caps {
@@ -440,8 +445,35 @@ func startDarwinCaps(root int, cores float64, mem int64, notify func(kind, text 
 	}
 	c := &darwinCaps{root: root, caps: newLeaseCaps(cores, mem, 0), notify: notify,
 		procs: map[procKey]bool{}, done: make(chan struct{}), exited: make(chan struct{}), epoch: time.Now()}
+	if !DarwinCPUHardCap {
+		c.sampleHostBusy()
+		c.caps.AllowCPUBurst = c.allowCPUBurst
+	}
 	go c.loop()
 	return c
+}
+
+// sampleHostBusy updates c.hostFrac from HOST_CPU_LOAD_INFO ticks.
+// Caller must hold c.mu (or run before the loop starts).
+func (c *darwinCaps) sampleHostBusy() {
+	busy, total := hostBusy()
+	if total <= 0 {
+		return
+	}
+	if c.prevTotal > 0 && total > c.prevTotal {
+		inst := math.Max(0, math.Min(1, (busy-c.prevBusy)/(total-c.prevTotal)))
+		if !c.haveHost {
+			c.hostFrac = inst
+			c.haveHost = true
+		} else {
+			c.hostFrac = 0.3*inst + 0.7*c.hostFrac
+		}
+	}
+	c.prevBusy, c.prevTotal = busy, total
+}
+
+func (c *darwinCaps) allowCPUBurst() bool {
+	return !c.haveHost || c.hostFrac < 0.80
 }
 
 func (c *darwinCaps) Why() string {
@@ -551,6 +583,9 @@ func (c *darwinCaps) loop() {
 	defer close(c.exited)
 	for !c.closed() {
 		c.mu.Lock()
+		if !DarwinCPUHardCap {
+			c.sampleHostBusy()
+		}
 		actions := c.caps.Step(time.Since(c.epoch).Seconds(), c.collect())
 		for _, a := range actions {
 			switch a.Kind {

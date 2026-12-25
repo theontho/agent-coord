@@ -126,7 +126,7 @@ func TestReadyExclusivePassesStuckOrdinaryRequest(t *testing.T) {
 		{"plain", m("mem", 4*GiB, "exclusive", true)},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			s := Sample{Available: 11 * GiB, CommitAvailable: 12 * GiB}
+			s := Sample{Available: 10*GiB + 768*MiB, CommitAvailable: 12 * GiB}
 			f := memoryFixture(t, "windows", &s)
 			head := f.ask(3, m("mem", 9*GiB))
 			ready := f.ask(8, tt.request)
@@ -285,7 +285,7 @@ func TestExclusiveMemoryIdleAndLoaded(t *testing.T) {
 	for _, exclusive := range []bool{false, true} {
 		shared := f.c.Handle(m("op", "check", "cores", 8, "mem", 9*GiB, "exclusive", exclusive))
 		assertEq(t, shared["ok"], any(false))
-		assertContains(t, shared["reason"].(string), "4096 MiB reserve")
+		assertContains(t, shared["reason"].(string), "1945 MiB reserve")
 	}
 	r = f.c.Handle(probe)
 	assertEq(t, r["ok"], any(true), r)

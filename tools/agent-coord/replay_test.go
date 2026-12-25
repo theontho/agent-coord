@@ -16,12 +16,20 @@ func TestReplayReproducesASimpleQueue(t *testing.T) {
 	assertEq(t, len(jobs), 3)
 	assertEq(t, jobs[2].after == jobs[1], true)
 	none := func(float64) float64 { return 0 }
-	assertEq(t, replay(jobs, replayPolicies["current"], 8, 16*GiB, none, t.TempDir()), 0)
+	assertEq(t, replay(jobs, replayPolicies["fixed"], 8, 16*GiB, none, t.TempDir()), 0)
 	if w := jobs[1].wait; w < 590 || w > 640 {
 		t.Fatalf("second job waited %v", w)
 	}
 	if gap := jobs[2].asked - (jobs[1].started + jobs[1].took); gap < 59 || gap > 61 {
 		t.Fatalf("third job came %v s after the second", gap)
+	}
+	// Under default current policy (ShareCPU=1), the second long job shares after ShareMaxHold instead of queuing 600s.
+	shared := replayJobs([]map[string]any{
+		replayedRun("a", "x", 1e6, 0, 600, 8), replayedRun("b", "y", 1e6+1, 599, 600, 8),
+	}, nil)
+	assertEq(t, replay(shared, replayPolicies["current"], 8, 16*GiB, none, t.TempDir()), 0)
+	if w := shared[1].wait; w < ShareMaxHold-10 || w > ShareMaxHold+30 {
+		t.Fatalf("shared second job waited %v, want ~%v", w, ShareMaxHold)
 	}
 	// On twice the machine nobody waits.
 	again := replayJobs([]map[string]any{replayedRun("a", "x", 1e6, 0, 600, 8), replayedRun("b", "y", 1e6+1, 599, 600, 8)}, nil)

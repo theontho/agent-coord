@@ -27,6 +27,7 @@ import (
 // replayPolicies are what --policy takes.
 var replayPolicies = map[string]func(c *Coordinator){
 	"current":        func(*Coordinator) {},
+	"fixed":          func(c *Coordinator) { c.config.ShareCPU = 0 },
 	"short-pass":     func(c *Coordinator) { c.config.ShortPass = 1 },
 	"shortest-first": func(c *Coordinator) { c.config.BackfillShortestFirst = 1 },
 	"shared":         func(c *Coordinator) { c.config.ShareCPU = 1 },

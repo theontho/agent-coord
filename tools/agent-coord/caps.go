@@ -46,18 +46,19 @@ type capsWindowEntry struct{ t, used, dt float64 }
 // of each period) sized so the average comes back to cores, and lets go when
 // demand falls to the lease's size.
 type LeaseCaps struct {
-	Cores      float64
-	Mem        int64
-	KillAt     int64
-	CPUCap     bool
-	Duty       float64
-	Peak       int64
-	Warned     bool
-	Killing    *float64
-	Throttled  bool
-	MemPenalty Penalty
-	MemPolicy  PenaltyPolicy
-	MemTiers   []PenaltyTier
+	Cores         float64
+	Mem           int64
+	KillAt        int64
+	CPUCap        bool
+	AllowCPUBurst func() bool
+	Duty          float64
+	Peak          int64
+	Warned        bool
+	Killing       *float64
+	Throttled     bool
+	MemPenalty    Penalty
+	MemPolicy     PenaltyPolicy
+	MemTiers      []PenaltyTier
 
 	cpuDuty float64
 	prev    map[any]ProcSample
@@ -145,6 +146,17 @@ func (c *LeaseCaps) Step(t float64, sample map[any]ProcSample) []CapAction {
 	prev, prevT := c.prev, c.prevT
 	c.prev, c.prevT = sample, t
 	if prev == nil || t <= prevT || !c.CPUCap {
+		c.Duty = math.Min(c.cpuDuty, penaltyDuty)
+		return actions
+	}
+	if c.AllowCPUBurst != nil && c.AllowCPUBurst() {
+		c.cpuDuty = 1.0
+		c.calm = 0
+		c.window = nil
+		if c.Throttled {
+			c.Throttled = false
+			actions = append(actions, CapAction{"unthrottle", "host has spare CPU"})
+		}
 		c.Duty = math.Min(c.cpuDuty, penaltyDuty)
 		return actions
 	}

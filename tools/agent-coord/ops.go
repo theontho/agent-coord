@@ -1123,13 +1123,15 @@ func (c *Coordinator) opStatus(_ map[string]any, _ string) reply {
 	}
 	var measuredMem any
 	if room, over, ok := c.memRoom(nil); ok {
-		var used, growth int64
+		var used, growth, discount int64
 		for _, x := range c.State.Leases {
 			used += c.memUse[x.ID]
-			growth += c.growth(x, now)
+			g := c.growth(x, now)
+			growth += g
+			discount += c.memDiscount(x, g)
 		}
 		measuredMem = map[string]any{"used": used, "growth": growth,
-			"margin": int64(MemMargin * float64(c.memTotal())),
+			"margin": c.memMargin(c.memTotal(), discount),
 			"free":   max(min(room, over), 0), "overcommit": MemOvercommit}
 	}
 	projectRows, holdingBack := c.projectRows()
@@ -1150,8 +1152,13 @@ func (c *Coordinator) opStatus(_ map[string]any, _ string) reply {
 		}
 		if x.IO {
 			m["measured_cores"], m["claimed_mem"] = round(c.cpuClaim(x), 2), c.memClaim(x)
-		} else if raw, ok := c.rawCores[x.ID]; ok {
-			m["measured_cores"] = round(raw, 2)
+		} else {
+			if raw, ok := c.rawCores[x.ID]; ok {
+				m["measured_cores"] = round(raw, 2)
+			}
+			if need := c.memNeed(x); need != x.Mem {
+				m["claimed_mem"] = need
+			}
 		}
 		if x.MaxCores > 0 && x.Cores < x.MaxCores && (x.ResizeKind == "preempted" || x.ResizeKind == "idle") {
 			m["shrunk"] = true
@@ -1212,7 +1219,7 @@ func (c *Coordinator) opStatus(_ map[string]any, _ string) reply {
 	}
 	out := reply{
 		"capacity": map[string]any{
-			"cores": cores, "mem": mem, "reserve": ReserveMem,
+			"cores": cores, "mem": mem, "reserve": c.baseReserve(),
 			"fast_cores": c.topology.counts.fast, "total_cores": c.topology.counts.total,
 		},
 		"free":           map[string]any{"cores": cores - usedCores, "mem": mem - usedMem},

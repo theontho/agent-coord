@@ -69,7 +69,12 @@ func TestDarwinCapsStopsAChildTreeOverItsMemory(t *testing.T) {
 func TestDarwinCapsThrottlesASpinningTreeTowardItsCores(t *testing.T) {
 	saved := capsCPUWindow
 	capsCPUWindow = 3
-	defer func() { capsCPUWindow = saved }()
+	savedHard := DarwinCPUHardCap
+	DarwinCPUHardCap = true
+	defer func() {
+		capsCPUWindow = saved
+		DarwinCPUHardCap = savedHard
+	}()
 	proc := selfCommand("spinners")
 	if err := proc.Start(); err != nil {
 		t.Fatal(err)

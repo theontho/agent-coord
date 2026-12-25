@@ -156,10 +156,11 @@ var (
 	HistoryKeep     = 4 // rotated files kept: history.jsonl.1 .. .4
 	// Left for the desktop, the agents themselves and unleased short commands.
 	// Override with AGENT_COORD_RESERVE_MEM (e.g. "2G" on a 16 GB host).
-	ReserveMem    = envSize("AGENT_COORD_RESERVE_MEM", 4*GiB)
-	Tick          = 2.0
-	BusySmoothing = 0.2 // per tick, for host-wide and per-lease CPU use
-	Poll          = 3.0
+	ReserveMem            = envSize("AGENT_COORD_RESERVE_MEM", 4*GiB)
+	_, reserveMemExplicit = os.LookupEnv("AGENT_COORD_RESERVE_MEM")
+	Tick                  = 2.0
+	BusySmoothing         = 0.2 // per tick, for host-wide and per-lease CPU use
+	Poll                  = 3.0
 	// The service writes state.json at most this often for changes nobody
 	// waits on (reasons, projections, prunes, samples); grants, lock grants
 	// and every mutating request are on disk before their reply (#25).
@@ -249,7 +250,7 @@ var (
 	MemRampMin          = 256 * MiB
 	CPULearnRuns        = 5
 	CPULearnKeep        = 20
-	CPULearnProjectRuns = 10 // a project's runs needed to stand in for a new label
+	CPULearnProjectRuns = 5 // a project's runs needed to stand in for a new label
 	CPULearnFloor       = 1.0
 	CPULearnMinRun      = 30.0 // runs shorter than this never reach a smoothed peak: they count their mean use
 	PeakWindow          = 4.0  // peak cores are the largest use over windows at least this long
@@ -335,9 +336,10 @@ var (
 	// each second; 0 turns them off. Memory is stopped at --mem times
 	// DarwinMemKill, CPU throttled once the tree averages more than --cores
 	// times DarwinCPUSlack.
-	DarwinCaps     = envOn("AGENT_COORD_DARWIN_CAPS", true)
-	DarwinMemKill  = envFloat("AGENT_COORD_DARWIN_MEM_KILL", 1.2)
-	DarwinCPUSlack = envFloat("AGENT_COORD_DARWIN_CPU_SLACK", 1.25)
+	DarwinCaps       = envOn("AGENT_COORD_DARWIN_CAPS", true)
+	DarwinMemKill    = envFloat("AGENT_COORD_DARWIN_MEM_KILL", 1.2)
+	DarwinCPUSlack   = envFloat("AGENT_COORD_DARWIN_CPU_SLACK", 1.25)
+	DarwinCPUHardCap = envOn("AGENT_COORD_DARWIN_CPU_HARDCAP", false)
 
 	// Fraction of physical RAM a single agent tool command may use (Linux).
 	CommandMemFraction = commandMemFraction()

@@ -35,7 +35,9 @@ func (c *Coordinator) opSize(req map[string]any, agent string) reply {
 	mem, memFrom := min(AutoMem, capMem/2), "default"
 	samples, from := c.memHistory(x)
 	if est, ok := estimateSize(samples, PeakSizingMargin); ok {
-		mem, memFrom = max(int64(AutoMemSlack*est.Value), AutoMemMin), from
+		// Give AutoMemSlack headroom over the peak (+ margin) without stacking
+		// it on top of estimateSize's (1 + 1/n) small-sample factor.
+		mem, memFrom = max(int64(AutoMemSlack*est.Peak*(1+PeakSizingMargin)), int64(est.Value), AutoMemMin), from
 		out["peak"] = min(int64(est.Value/(1+PeakSizingMargin)), capMem)
 	}
 	mem = min(mem, capMem)
