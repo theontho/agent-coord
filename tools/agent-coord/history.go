@@ -536,7 +536,7 @@ func summarizeJobs(records []map[string]any, by string) []map[string]any {
 				peakCores = append(peakCores, peakOf(r))
 			}
 			if v, ok := num(r["ca"]); ok {
-				avgCores = append(avgCores, v)
+				avgCores = append(avgCores, math.Max(0, v))
 			}
 			if v, ok := num(r["mu"]); ok && has(r, "mu") && !truthy(r["rs"]) {
 				memPeaks = append(memPeaks, v)
@@ -585,7 +585,7 @@ func summarizeJobs(records []map[string]any, by string) []map[string]any {
 			}
 			if ca, ok := num(r["ca"]); ok {
 				reservedCoreSeconds += numOr(r, "c", 0) * numOr(r, "r", 0)
-				usedCoreSeconds += ca * numOr(r, "r", 0)
+				usedCoreSeconds += math.Max(0, ca) * numOr(r, "r", 0)
 			}
 		}
 		var efficiency any

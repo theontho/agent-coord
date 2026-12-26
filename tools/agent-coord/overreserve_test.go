@@ -445,3 +445,89 @@ func TestDarwinCapsWorkConservingMemBurst(t *testing.T) {
 	hardCaps.AllowMemBurst = func(int64) bool { return true }
 	equalKinds(t, hardCaps.Step(0, one(0, 210*MiB)), "term")
 }
+
+func TestShareCPUEnabledForDarwinShareCapableLeases(t *testing.T) {
+	f := newFixture(t)
+	f.clock.freeze(1e6)
+	f.setBusy(5)
+
+	// Without scoped or share_capable, plain 4-core lease waits (5+4 > 8).
+	plain := f.ask(4, m("agent", "a", "label", "plain"))
+	assertState(t, plain, "waiting")
+	assertEq(t, f.lease(plain).Shared, false)
+	f.release(plain)
+
+	// With share_capable (macOS run), Shared=true and ShareGate (1.25*8=10) admits immediately.
+	mac := f.ask(4, m("agent", "b", "label", "mac-job", "share_capable", true))
+	assertState(t, mac, "granted")
+	assertEq(t, f.lease(mac).Shared, true)
+}
+
+func TestBackfillPassesDrainingPlainExclusiveWithoutDelay(t *testing.T) {
+	f := newFixture(t)
+	f.clock.freeze(1e6)
+	f.teach("quick", 60, ShortPassRuns)
+
+	// Running holder finishes at +600s; plain --exclusive waits behind it.
+	f.ask(4, m("agent", "h", "expect", 600.0))
+	excl := f.ask(4, m("agent", "ex", "exclusive", true))
+	assertState(t, excl, "waiting")
+
+	// Non-small (3 cores > SmallCores) short job passes because it finishes before excl's start.
+	fast3c := f.ask(3, m("agent", "b", "label", "quick", "expect", 60.0))
+	assertState(t, fast3c, "granted")
+
+	// Longer job that would outlive the draining holder is still held.
+	slow3c := f.ask(3, m("agent", "c", "label", "slow-long", "expect", 1200.0))
+	assertState(t, slow3c, "waiting")
+}
+
+func TestJobRecordUsesRusageCPUAndReportClampsNegativeCA(t *testing.T) {
+	f := newFixture(t)
+	f.clock.freeze(1000)
+	x := &Lease{ID: "L1", Agent: "a", Label: "job", Cores: 4, Mem: 2 * GiB, Asked: 990, Granted: ptr(1000.0)}
+	rec := f.c.jobRecord(x, 1020.0, 10.0, 20.0, map[string]any{"cpu_s": 10.0})
+	assertEq(t, rec["src"], any("rusage"))
+	assertEq(t, rec["cu"], any(10.0))
+	assertEq(t, rec["ca"], any(0.5))
+
+	// Negative sampled tree delta never produces negative cu/ca.
+	x2 := &Lease{ID: "L2", Agent: "a", Label: "job", Cores: 4, Mem: 2 * GiB, Asked: 990, Granted: ptr(1000.0)}
+	f.c.tel["L2"] = &telemetry{CPU: ptr(-0.5), Groups: map[string]map[string]int64{}}
+	rec2 := f.c.jobRecord(x2, 1010.0, 0.0, 10.0, nil)
+	assertEq(t, rec2["ca"], any(0.0))
+	assertEq(t, rec2["cu"], any(0.0))
+
+	// Legacy negative ca records in jobs/*.jsonl clamp to >= 0 in summarizeJobs.
+	rows := summarizeJobs([]map[string]any{
+		{"id": "1", "lb": "neg", "c": 4.0, "m": float64(GiB), "r": 10.0, "w": 0.0, "x": 0.0, "ca": -0.1, "cp": 0.2},
+	}, "label")
+	if len(rows) != 1 || rows[0]["cores_used_avg"].(float64) < 0 || rows[0]["efficiency"].(float64) < 0 {
+		t.Fatalf("negative report values not clamped: %+v", rows)
+	}
+}
+
+func TestReplayPreservesExclusiveLockWithoutWholeMachineExclusive(t *testing.T) {
+	jobs := replayJobs([]map[string]any{
+		m("event", "ended", "id", "L1", "agent", "a", "label", "gpu", "time", 1100.0, "run", 100.0, "wait", 0.0,
+			"cores", 4.0, "mem", float64(2*GiB), "exclusive", "lock", "exclusive_locks", []any{"gpu"}),
+		m("event", "ended", "id", "L2", "agent", "a", "label", "meas", "time", 1200.0, "run", 50.0, "wait", 0.0,
+			"cores", 4.0, "mem", float64(2*GiB), "exclusive", "machine"),
+	}, nil)
+	if len(jobs) != 2 {
+		t.Fatalf("got %d replay jobs", len(jobs))
+	}
+	assertEq(t, jobs[0].request["exclusive"], any(false))
+	locks, _ := jobs[0].request["exclusive_locks"].([]any)
+	if len(locks) != 1 || locks[0] != "gpu" {
+		t.Fatalf("lost exclusive_locks on lock job: %+v", jobs[0].request)
+	}
+	assertEq(t, jobs[1].request["exclusive"], any(true))
+}
+
+func TestCapSuggestMemBoundsSmallSampleInflation(t *testing.T) {
+	cap13 := int64(133 * GiB / 10)
+	assertEq(t, capSuggestMem(18*GiB, 76*GiB/10, cap13), cap13)
+	assertEq(t, capSuggestMem(18*GiB, 14*GiB, cap13), int64(18*GiB))
+	assertEq(t, capSuggestMem(6*GiB, 3*GiB, cap13), int64(6*GiB))
+}

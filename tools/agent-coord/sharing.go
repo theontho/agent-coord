@@ -76,10 +76,10 @@ func (c *Coordinator) shortPass(req *Lease) bool {
 	return mem <= int64(ShortPassMem*float64(capMem))
 }
 
-// shareable says whether x may run on a weight alone: in a scope the service
-// can reach, with nothing promised about its cores.
+// shareable says whether x may run on a weight or work-conserving cap alone,
+// with nothing promised about its cores.
 func (c *Coordinator) shareable(x *Lease) bool {
-	return c.config.ShareCPU != 0 && x.Slice != "" && !x.IO && !x.Reserve && x.MaxCores == 0 && !timing(x)
+	return c.config.ShareCPU != 0 && (x.Slice != "" || x.ShareCapable) && !x.IO && !x.Reserve && x.MaxCores == 0 && !timing(x)
 }
 
 // guaranteed says whether a lease that was promised cores is running.

@@ -312,6 +312,7 @@ func (c *Coordinator) opAcquire(req map[string]any, agent string) reply {
 		lease.Priority = valueText(req["priority"])
 	}
 	lease.Headroom = headroom
+	lease.ShareCapable = truthy(req["share_capable"])
 	lease.Shared = c.shareable(lease)
 	if isInt(req["attempt"]) && !running {
 		v, _ := num(req["attempt"])

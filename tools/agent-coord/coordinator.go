@@ -1184,13 +1184,28 @@ func (c *Coordinator) jobRecord(x *Lease, now, wait, run float64, extra map[stri
 		if len(pressure) > 0 {
 			rec["ps"] = pressure
 		}
-	} else if tel.CPU != nil {
-		rec["src"] = "tree"
+	} else {
+		var cpuUsed float64
+		hasCPU := false
+		if tel.CPU != nil {
+			cpuUsed, hasCPU = math.Max(0, *tel.CPU), true
+			rec["src"] = "tree"
+		}
+		if s, ok := num(extra["cpu_s"]); ok && s >= 0 {
+			if !hasCPU || s > cpuUsed {
+				cpuUsed, hasCPU = s, true
+				rec["src"] = "rusage"
+			}
+		}
+		if hasCPU {
+			tel.CPU = ptr(cpuUsed)
+		}
 	}
 	if tel.CPU != nil && run > 0 {
-		rec["ca"] = round(*tel.CPU/run, 2)
+		cpuUsed := math.Max(0, *tel.CPU)
+		rec["ca"] = round(cpuUsed/run, 2)
 		if _, ok := rec["cu"]; !ok {
-			rec["cu"] = round(*tel.CPU, 1)
+			rec["cu"] = round(cpuUsed, 1)
 		}
 	}
 	if tel.Peak != 0 {

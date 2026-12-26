@@ -61,8 +61,9 @@ type Lease struct {
 
 	BackfillReason  string             `json:"backfill_reason,omitempty"`
 	BackfillHead    string             `json:"backfill_head,omitempty"`
-	ShortPass       bool               `json:"short_pass,omitempty"` // passed the head for being short (sharing.go)
-	Shared          bool               `json:"shared,omitempty"`     // a CPU weight, no quota (sharing.go)
+	ShortPass       bool               `json:"short_pass,omitempty"`    // passed the head for being short (sharing.go)
+	Shared          bool               `json:"shared,omitempty"`        // a CPU weight, no quota (sharing.go)
+	ShareCapable    bool               `json:"share_capable,omitempty"` // host enforces work-conserving burst (macOS)
 	Reason          string             `json:"reason,omitempty"`
 	ReasonKind      string             `json:"reason_kind,omitempty"`
 	HeadSince       *float64           `json:"head_since,omitempty"`

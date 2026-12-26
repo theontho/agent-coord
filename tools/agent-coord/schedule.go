@@ -1125,9 +1125,31 @@ func (c *Coordinator) mayPassCached(req *Lease, cache *admitCache) bool {
 	reqNeed, reqMem := c.cpuNeed(req), c.memNeed(req)
 	small := reqNeed <= SmallCores && reqMem <= SmallMem && len(req.Disk) == 0
 	for _, x := range ahead {
-		if x.Exclusive && !(small && now-x.Asked < ExclusivePassWindow && !intersects(req.Locks, x.Locks)) {
+		if !x.Exclusive {
+			continue
+		}
+		if now-x.Asked >= ExclusivePassWindow || intersects(req.Locks, x.Locks) || len(req.Disk) > 0 {
 			return hold("exclusive pass window or size limit")
 		}
+		if small {
+			continue
+		}
+		// Non-small requests may still pass a draining plain --exclusive head
+		// (never --exclusive-memory) if predicted to finish before the latest
+		// running lease drains, causing zero delay to the exclusive request.
+		if !x.ExclusiveMemory && len(c.State.Leases) > 0 && len(c.overrunsCached(x, cache)) == 0 {
+			drainAt := 0.0
+			window := c.planWindow()
+			for _, l := range c.State.Leases {
+				if at := c.bucket(c.holderEnd(l, now)); at > drainAt {
+					drainAt = at
+				}
+			}
+			if drainAt > now && drainAt <= now+window && now+c.backfillExpect(req) <= drainAt {
+				continue
+			}
+		}
+		return hold("exclusive pass window or size limit")
 	}
 	if req.Priority == "" {
 		if allowed, reason := c.sparesPriorityCached(req, ahead, cache); !allowed {

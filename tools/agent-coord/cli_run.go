@@ -256,6 +256,8 @@ func runLeased(a *Args, command []string, retry map[string]any, outcome *runOutc
 	req["resizable"] = a.MaxCores != nil && !inSystemd && hasScopesFn()
 	// A command in a scope of its own goes in its project's slice (Linux).
 	req["scoped"] = goos == "linux" && !inSystemd && hasScopesFn()
+	// macOS uses nice 19 and work-conserving darwinCaps when idle.
+	req["share_capable"] = goos == "darwin"
 	req["idle"] = a.Idle
 	for k, v := range retry {
 		req[k] = v

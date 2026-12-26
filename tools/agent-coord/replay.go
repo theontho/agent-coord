@@ -69,7 +69,7 @@ func replayJobs(events, records []map[string]any) []*replayJob {
 	mean := map[string]float64{}
 	for _, r := range records {
 		if v, ok := num(r["ca"]); ok {
-			mean[str(r["id"])] = v
+			mean[str(r["id"])] = math.Max(0, v)
 		}
 	}
 	var jobs []*replayJob
@@ -91,11 +91,12 @@ func replayJobs(events, records []map[string]any) []*replayJob {
 		if j.mem == 0 {
 			j.mem = int64(mem / 2)
 		}
+		isMachineExcl := e["exclusive"] == "machine" || e["exclusive"] == true
 		j.request = map[string]any{"op": "acquire", "agent": e["agent"], "label": e["label"], "cores": ask, "mem": mem,
-			"io": truthy(e["io"]), "exclusive": truthy(e["exclusive"]), "locks": orEmptyAny(e["locks"]),
+			"io": truthy(e["io"]), "exclusive": isMachineExcl, "locks": orEmptyAny(e["locks"]),
 			"exclusive_locks": orEmptyAny(e["exclusive_locks"]), "headroom": numOr(e, "headroom", 0),
 			"priority": e["priority"], "project": e["project"], "repo": e["project"], "client": ClientVersion, "scoped": true}
-		if truthy(e["exclusive"]) {
+		if isMachineExcl {
 			j.request["exclusive_locks"] = []any{} // implied; only old clients sent both
 		}
 		if e["expect_source"] == "explicit" {
