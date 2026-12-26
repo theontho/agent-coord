@@ -531,3 +531,46 @@ func TestCapSuggestMemBoundsSmallSampleInflation(t *testing.T) {
 	assertEq(t, capSuggestMem(18*GiB, 14*GiB, cap13), int64(18*GiB))
 	assertEq(t, capSuggestMem(6*GiB, 3*GiB, cap13), int64(6*GiB))
 }
+
+func TestPressureTinyRequestUsesLearnedNeed(t *testing.T) {
+	f := newPfix(t)
+	f.clock.freeze(1e6)
+	f.c.runs("a", "x")
+	for i := 0; i < max(CPULearnRuns, MemHistoryRuns); i++ {
+		f.c.remember(map[string]any{
+			"event": "ended", "code": 0, "run": 60.0, "agent": "a", "label": "suite-env",
+			"cores": 2.0, "cores_peak": 0.2, "mem": float64(2 * GiB), "mem_peak": float64(200 * MiB),
+			"time": 1000.0 + float64(i),
+		})
+	}
+	f.mem.Some10 = f.c.config.Pressure.HoldMemory + 5 // host memory pressure active
+	f.c.Tick()
+
+	// Unlearned 2c/2G (> PressureTinyCores/Mem) waits on mem-pressure.
+	unlearned := f.ask(2, m("agent", "b", "label", "unseen", "mem", float64(2*GiB)))
+	assertState(t, unlearned, "waiting")
+	assertEq(t, f.lease(unlearned).ReasonKind, "mem-pressure")
+
+	// Learned suite-env (asked 2c/2G, learned <= PressureTinyCores/Mem) bypasses pressure hold.
+	learned := f.ask(2, m("agent", "a", "label", "suite-env", "mem", float64(2*GiB)))
+	assertState(t, learned, "granted")
+}
+
+func TestBackfillPassesLockWaitingHeadWhenFinishingBeforeLockFrees(t *testing.T) {
+	f := newFixture(t)
+	f.clock.freeze(1e6)
+
+	// Holder holds gpu for ~3600s; head (6c/8G) waits for gpu.
+	f.ask(1, m("agent", "holder", "locks", []any{"gpu"}, "expect", 3600.0))
+	head := f.ask(6, m("agent", "head", "locks", []any{"gpu"}, "mem", float64(8*GiB)))
+	assertState(t, head, "waiting")
+
+	// Non-conflicting 4c/6G request wouldn't fit alongside head via leavesRoom (1+6+4 > 8),
+	// so it must rely on lockFreeAt (~3600s): 120s passes, 7200s waits.
+	longJob := f.ask(4, m("agent", "long", "mem", float64(6*GiB), "expect", 7200.0))
+	assertState(t, longJob, "waiting")
+	assertContains(t, longJob["reason"].(string), "lock-wait head")
+
+	shortJob := f.ask(4, m("agent", "short", "mem", float64(6*GiB), "expect", 120.0))
+	assertState(t, shortJob, "granted")
+}

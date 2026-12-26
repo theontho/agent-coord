@@ -121,7 +121,12 @@ func gpuStats() (float64, int64, bool) {
 }
 
 func capacity() (float64, int64) {
-	return float64(runtime.NumCPU()), memTotal() - ReserveMem
+	total := memTotal()
+	reserve := defaultReserveMem(total)
+	if reserveMemExplicit {
+		reserve = ReserveMem
+	}
+	return float64(runtime.NumCPU()), max(0, total-reserve)
 }
 
 // measure samples VMs (measureVMs), cores busy host-wide over sample

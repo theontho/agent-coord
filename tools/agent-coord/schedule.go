@@ -1054,6 +1054,64 @@ func (c *Coordinator) backfillCached(head *Lease, cache *admitCache) bool {
 //   - With short_pass, a request whose label's runs are short passes like a tiny one, within
 //     a share of the machine (shortPass).
 //   - A stuck request (see stuck) doesn't count as being ahead.
+//
+// lockFreeAt returns a conservative lower bound on when all locks in
+// waitingFor become available for head, or false if any holder's release time
+// is unknown (cooling, phase lock, standalone lock without TTL, or overdue).
+func (c *Coordinator) lockFreeAt(head *Lease, waitingFor map[string]bool, now float64) (float64, bool) {
+	type releaseEvent struct {
+		at    float64
+		units int
+	}
+	earliest := 0.0
+	for _, name := range sortedKeys(waitingFor) {
+		if len(c.coolings(name)) > 0 {
+			return 0, false
+		}
+		holds := c.lockHolds(name, head.ID)
+		used := 0
+		var releases []releaseEvent
+		for _, h := range holds {
+			used += h.units
+			switch {
+			case h.lock != nil:
+				if h.lock.Expires == nil || *h.lock.Expires <= now {
+					return 0, false
+				}
+				releases = append(releases, releaseEvent{at: *h.lock.Expires, units: h.units})
+			case h.lease != nil:
+				if _, phase := h.lease.PhaseLocks[name]; phase || c.overdue(h.lease, now) {
+					return 0, false
+				}
+				releases = append(releases, releaseEvent{at: c.bucket(c.holderEnd(h.lease, now)), units: h.units})
+			default:
+				return 0, false
+			}
+		}
+		needSlots := c.unitsOf(head, name) - (c.lockCount(name) - used)
+		if needSlots <= 0 {
+			return 0, false
+		}
+		sort.SliceStable(releases, func(i, j int) bool { return releases[i].at < releases[j].at })
+		freed := 0
+		lockAt := 0.0
+		for _, r := range releases {
+			freed += r.units
+			if freed >= needSlots {
+				lockAt = r.at
+				break
+			}
+		}
+		if freed < needSlots || lockAt <= now {
+			return 0, false
+		}
+		if lockAt > earliest {
+			earliest = lockAt
+		}
+	}
+	return earliest, earliest > now
+}
+
 func (c *Coordinator) mayPass(req *Lease) bool {
 	return c.mayPassCached(req, nil)
 }
@@ -1162,6 +1220,11 @@ func (c *Coordinator) mayPassCached(req *Lease, cache *admitCache) bool {
 	}
 	if len(head.Locks) > 0 {
 		if waitingFor := c.lockWait(head); len(waitingFor) > 0 {
+			if len(req.Disk) == 0 && !intersects(req.Locks, head.Locks) {
+				if freeAt, ok := c.lockFreeAt(head, waitingFor, now); ok && freeAt <= now+c.planWindow() && now+c.backfillExpect(req) <= freeAt {
+					return true
+				}
+			}
 			return c.leavesRoom(req, head, waitingFor) || hold("lock-wait head capacity reservation")
 		}
 		return hold("lock-owning head waits for capacity")

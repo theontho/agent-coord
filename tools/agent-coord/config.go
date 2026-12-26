@@ -177,7 +177,7 @@ var (
 	// ... but each holder at most this often, however many requests wait.
 	NudgeEvery = 30 * 60.0
 	// A new lease counts at its full size this long, until its use is measured.
-	Warmup       = 60.0
+	Warmup       = 30.0
 	IOHintAfter  = 10 * 60.0
 	IODefaultMem = 512 * MiB
 	// Estimate until this agent/label has completed a run.

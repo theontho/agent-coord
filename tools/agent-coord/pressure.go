@@ -224,9 +224,10 @@ func (c *Coordinator) ioPSI() PSI {
 	return *c.pressure.IO
 }
 
-// tinyRequest is a request that may start under pressure.
-func tinyRequest(req *Lease) bool {
-	return req.Cores <= PressureTinyCores && req.Mem <= PressureTinyMem && !req.Exclusive &&
+// tinyRequest is a request that may start under pressure, counting learned
+// CPU/memory needs rather than inflated --cores/--mem claims.
+func (c *Coordinator) tinyRequest(req *Lease) bool {
+	return c.cpuNeed(req) <= PressureTinyCores && c.memNeed(req) <= PressureTinyMem && !req.Exclusive &&
 		len(req.ExclusiveLocks) == 0 && req.Headroom == 0 && !req.Reserve
 }
 
@@ -241,7 +242,7 @@ func (c *Coordinator) pressureHold(req *Lease) (string, string) {
 		return "", ""
 	}
 	p := c.config.Pressure
-	tiny := tinyRequest(req)
+	tiny := c.tinyRequest(req)
 	if io := c.ioPSI(); io.Full10 > p.HoldIO && (!tiny || req.IO) {
 		return "io-pressure", fmt.Sprintf("host io pressure (full avg10 %.1f%%) is above %s%%", io.Full10, g(p.HoldIO))
 	}
@@ -280,7 +281,7 @@ func (c *Coordinator) pressureRule(req *Lease) Rule {
 	}
 	if kind, reason := c.pressureHold(req); kind != "" {
 		rule.OK, rule.Detail = false, reason
-		if !tinyRequest(req) && !req.ExclusiveMemory {
+		if !c.tinyRequest(req) && !req.ExclusiveMemory {
 			rule.Detail += fmt.Sprintf("; requests up to %s core and %s still start",
 				g(PressureTinyCores), human(float64(PressureTinyMem)))
 		}
