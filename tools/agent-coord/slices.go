@@ -232,6 +232,7 @@ func (c *Coordinator) syncSlices() {
 		if !strings.HasSuffix(unit, ".slice") && !liveUnits[unit] {
 			delete(c.sliceSet, key)
 			delete(c.sliceFailed, key)
+			delete(c.sliceFailCount, key)
 		}
 	}
 
@@ -260,9 +261,13 @@ func (c *Coordinator) syncSlices() {
 			if done {
 				c.sliceSet[key] = p.assignment
 				delete(c.sliceFailed, key)
+				delete(c.sliceFailCount, key)
 			} else {
 				c.sliceFailed[key] = now
-				c.stderr("agent-coord: could not set %s %s", p.unit, p.assignment)
+				c.sliceFailCount[key]++
+				if strings.HasSuffix(p.unit, ".slice") || c.sliceFailCount[key] >= 2 {
+					c.stderr("agent-coord: could not set %s %s", p.unit, p.assignment)
+				}
 			}
 		}
 	}

@@ -917,6 +917,20 @@ func expectOf(x *Lease) float64 {
 	return x.Expect
 }
 
+// backfillExpect returns the runtime prediction for backfill ordering and
+// window checks. When a label has at least ShortPassRuns real runs whose
+// estimate is under half of a padded explicit --expect, backfill uses the
+// learned runtime rather than trusting the padded flag.
+func (c *Coordinator) backfillExpect(x *Lease) float64 {
+	exp := expectOf(x)
+	if x.Label != "" && len(c.runs(x.Agent, x.Label)) >= ShortPassRuns {
+		if learned, _ := c.estimate(x.Agent, x.Label); learned > 0 && x.ExpectSource == "explicit" && exp > 2*learned {
+			return learned
+		}
+	}
+	return exp
+}
+
 func (c *Coordinator) easyCached(req, head *Lease, cache *admitCache) (bool, string) {
 	if len(c.overrunsCached(head, cache)) > 0 {
 		return false, "backfill held: overrun delays " + head.ID
@@ -962,7 +976,7 @@ func (c *Coordinator) easyCached(req, head *Lease, cache *admitCache) (bool, str
 			}
 		}
 	}
-	if now+expectOf(req) <= *start {
+	if now+c.backfillExpect(req) <= *start {
 		return true, fmt.Sprintf("backfilled: expected end before %s projected start", head.ID)
 	}
 	if c.projectedFitCached(head, ending, req, cache) {
@@ -988,7 +1002,7 @@ func (c *Coordinator) backfillCached(head *Lease, cache *admitCache) bool {
 	if c.config.BackfillShortestFirst != 0 {
 		// SJBF: shorter predicted runs first; each still has to pass the
 		// same rules, so the head is protected as before.
-		sort.SliceStable(candidates, func(i, j int) bool { return expectOf(candidates[i]) < expectOf(candidates[j]) })
+		sort.SliceStable(candidates, func(i, j int) bool { return c.backfillExpect(candidates[i]) < c.backfillExpect(candidates[j]) })
 	}
 	for _, req := range candidates {
 		req.BackfillReason, req.BackfillHead, req.ShortPass = "", "", false

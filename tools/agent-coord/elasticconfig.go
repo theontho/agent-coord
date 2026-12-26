@@ -97,7 +97,7 @@ const MaxResourceCount = 1000
 
 func DefaultElasticConfig() *ElasticConfig {
 	return &ElasticConfig{DefaultWeight: 1, ResizeInterval: 60, IdleFraction: 0.5, IdleAfter: 120,
-		IdleTargetUse: 0.7, GrowDemand: 0.75, GrowMargin: 1, ShareCPU: 1, LeaseCPUWeight: 20, AgentsMemoryLow: 0.20, MemoryHigh: 0,
+		IdleTargetUse: 0.7, GrowDemand: 0.75, GrowMargin: 1, ShareCPU: 1, ShortPass: 1, LeaseCPUWeight: 20, AgentsMemoryLow: 0.20, MemoryHigh: 0,
 		LeaseIOWeight: DefaultLeaseIOWeight, AgentsIOLatencyMS: DefaultAgentsIOLatencyMS,
 		Projects: map[string]float64{}, LockDelay: DefaultLockDelay, Resources: map[string]*ResourceConfig{},
 		ReservationDepth: 1, BackfillWindow: 86400, UsageHalfLife: 7200,

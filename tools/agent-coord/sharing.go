@@ -9,19 +9,17 @@ import (
 
 // Short jobs and shared CPU.
 //
-// short_pass = true (config.toml, off by default): a request whose label's
+// short_pass = true (config.toml, on by default): a request whose label's
 // runs all ended within ShortRun may pass a waiting head (shortPass), within
-// a share of the machine, so the head is delayed by little. Off because
-// replaying two hosts' weeks showed next to no effect: admission by measured
-// use already starts most short jobs.
+// a share of the machine, so the head is delayed by little.
 //
-// share_cpu = true (config.toml, off by default, Linux) goes further: leases
-// that need no guarantee get a CPU weight by their --cores instead of a
-// quota, so a lone job may use idle cores and a crowd shares them by weight.
-// Their CPU admission is then only a gate on jobs not known to be short,
-// held while the machine is busy, for at most ShareMaxHold. Memory, disk,
-// locks and the line are as before. While a timing run holds the machine,
-// the others get their quota back.
+// share_cpu = true (config.toml, on by default, Linux): leases that need no
+// guarantee get a CPU weight by their --cores instead of a quota, so a lone
+// job may use idle cores and a crowd shares them by weight. Their CPU
+// admission is then only a gate on jobs not known to be short, held while the
+// machine is busy, for at most ShareMaxHold. Memory, disk, locks and the line
+// are as before. While an unpinned timing or --reserve run holds the
+// machine, the others get their quota back.
 
 const (
 	ShortRun      = 120.0 // seconds: a label whose runs end within this is short
@@ -38,10 +36,10 @@ const (
 	ShareMaxHold = 120.0 // seconds a request is held by the gate at most
 )
 
-// predictedShort says whether x's label has always been quick lately and x
-// does not itself say otherwise.
+// predictedShort says whether x's label has been quick lately (once enough
+// runs have established its real duration, even if the caller padded --expect).
 func (c *Coordinator) predictedShort(x *Lease) bool {
-	if x.Label == "" || (x.ExpectSource == "explicit" && x.Expect > ShortRun) {
+	if x.Label == "" {
 		return false
 	}
 	runs := c.runs(x.Agent, x.Label)
@@ -108,15 +106,33 @@ func (c *Coordinator) shareHold(req *Lease, used float64) string {
 // shareWeight is a shared lease's CPUWeight: 100 per core asked for.
 func shareWeight(cores float64) int { return int(clamp(math.Round(100*cores), 1, 10000)) }
 
-// shareQuotas gives running shared leases their quota back while a lease
-// with guaranteed cores runs, and takes it away again after.
+// unpinnedGuaranteed says whether a lease that needs a CPU quota barrier is
+// running: --reserve leases, or timing leases not isolated onto dedicated
+// CPUs by cpuset AllowedCPUs delegation.
+func (c *Coordinator) unpinnedGuaranteed() bool {
+	for _, x := range c.State.Leases {
+		if x.IO {
+			continue
+		}
+		if x.Reserve {
+			return true
+		}
+		if timing(x) && (!c.delegated.HasCPUSet || x.SharedCPUs || x.AllowedCPUs == "" || leaseUnit(x) == "") {
+			return true
+		}
+	}
+	return false
+}
+
+// shareQuotas gives running shared leases their quota back while an unpinned
+// lease with guaranteed cores runs, and takes it away again after.
 func (c *Coordinator) shareQuotas() []sliceProp {
 	var out []sliceProp
-	guaranteed := c.guaranteed()
+	guaranteed := c.unpinnedGuaranteed()
 	for _, x := range c.State.Leases {
 		unit := leaseUnit(x)
-		if !x.Shared || unit == "" || c.now()-granted(x, c.now()) < ShareSettle {
-			continue // its scope may not exist yet
+		if !x.Shared || unit == "" || x.MissingSince != nil || c.now()-granted(x, c.now()) < ShareSettle {
+			continue // its scope may not exist yet or already exited
 		}
 		if guaranteed {
 			out = append(out, sliceProp{unit, "CPUQuota", cpuQuota(x.Cores)})

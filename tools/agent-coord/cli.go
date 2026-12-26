@@ -43,10 +43,12 @@ QUOTA
                   [--detach --unit NAME] [--shared-tmp] [--tmpfs SIZE] [--disk-slot SIZE|slotN [--keep]] [--core-dumps] [--jobserver] [--ports N] [--idle]
                   [--notify-on-fail AGENT|all] [--notify-signal] [--oom-retry[=N]] [--project NAME] -- CMD ...
       Wait in line until N cores and SIZE of RAM are free, then run CMD capped
-      at them (systemd scope: CPUQuota, MemoryMax; exceeding MemoryMax kills
-      CMD) at nice 19 and idle IO priority. On macOS the client samples CMD's
-      tree each second: it throttles sustained CPU over N (stop/continue duty
-      cycle) and stops CMD past 1.2x SIZE; AGENT_COORD_DARWIN_QOS=utility adds
+      at them (systemd scope: CPUWeight / CPUQuota, MemoryMax; exceeding
+      MemoryMax kills CMD) at nice 19 and idle IO priority. On macOS the
+      client samples CMD's tree each second: it throttles sustained CPU over N
+      and stops CMD past 1.2x SIZE when the host is busy (allowing work-conserving
+      bursts when idle, hard-stopped past 2x SIZE; AGENT_COORD_DARWIN_QOS=utility
+      adds a utility QoS clamp, never background priority). On Windows CMD runs in
       a utility QoS clamp (never background priority). On Windows CMD runs in
       a job object (weight-based CPU sharing, a hard cap of N while another
       timing run holds cores, memory warning at 90% of SIZE, idle priority;
@@ -66,10 +68,10 @@ QUOTA
       AGENT (or all) a message when CMD fails or is killed. CMD also sees
       COMPUTE_LEASE_MEM (MiB), e.g. for Bazel's --local_resources.
       On Linux the scope sits in leases.slice/leases-PROJECT.slice (CPU
-      shared by weight: agent CLIs first, then projects by weight) with
-      MemoryHigh at 90% of SIZE; past SIZE the kernel kills the whole job
-      (exit 137, why: oom). --idle: CPU only when the project's other leases
-      leave some (CPUWeight=idle).
+      shared by weight by default: agent CLIs first, then projects by weight)
+      with no MemoryHigh throttle by default on ordinary leases; past SIZE the
+      kernel kills the whole job (exit 137, why: oom). --idle: CPU only when
+      the project's other leases leave some (CPUWeight=idle).
       --oom-retry[=N] (for --detach; CMD must be safe to re-run): after CMD is
       killed for memory, run it again (once, or up to N times) at the larger
       of 1.5x --mem and the label's raised estimate; never after other

@@ -49,11 +49,14 @@ type LeaseCaps struct {
 	Cores         float64
 	Mem           int64
 	KillAt        int64
+	HardKillAt    int64
 	CPUCap        bool
 	AllowCPUBurst func() bool
+	AllowMemBurst func(excess int64) bool
 	Duty          float64
 	Peak          int64
 	Warned        bool
+	SoftMemWarned bool
 	Killing       *float64
 	Throttled     bool
 	MemPenalty    Penalty
@@ -72,15 +75,18 @@ func newLeaseCaps(cores float64, mem int64, totalCores float64) *LeaseCaps {
 	if totalCores <= 0 {
 		totalCores = float64(runtime.NumCPU())
 	}
+	softMult := math.Max(DarwinMemKill, 1.0)
+	hardMult := math.Max(DarwinMemHardKill, softMult)
 	return &LeaseCaps{
-		Cores:     cores,
-		Mem:       mem,
-		KillAt:    int64(float64(mem) * math.Max(DarwinMemKill, 1.0)),
-		CPUCap:    cores < totalCores,
-		Duty:      1.0,
-		cpuDuty:   1.0,
-		MemPolicy: capsMemPenalty,
-		MemTiers:  capsPenaltyTiers,
+		Cores:      cores,
+		Mem:        mem,
+		KillAt:     int64(float64(mem) * softMult),
+		HardKillAt: int64(float64(mem) * hardMult),
+		CPUCap:     cores < totalCores,
+		Duty:       1.0,
+		cpuDuty:    1.0,
+		MemPolicy:  capsMemPenalty,
+		MemTiers:   capsPenaltyTiers,
 	}
 }
 
@@ -101,6 +107,7 @@ func (c *LeaseCaps) Step(t float64, sample map[any]ProcSample) []CapAction {
 		}
 		return actions
 	}
+	memBurstOK := mem > c.Mem && c.AllowMemBurst != nil && (c.HardKillAt <= 0 || mem <= c.HardKillAt) && c.AllowMemBurst(mem-c.Mem)
 	if c.Mem < mem && mem <= c.KillAt && !c.Warned {
 		c.Warned = true
 		actions = append(actions, CapAction{"warn", fmt.Sprintf(
@@ -108,14 +115,25 @@ func (c *LeaseCaps) Step(t float64, sample map[any]ProcSample) []CapAction {
 			humanCap(float64(mem)), humanCap(float64(c.Mem)), humanCap(float64(c.KillAt)))})
 	}
 	if mem > c.KillAt {
-		c.Killing = ptr(t)
-		c.Duty, c.cpuDuty = 1.0, 1.0
-		return append(actions, CapAction{"term", fmt.Sprintf("used %s, over %s (--mem %s)",
-			humanCap(float64(mem)), humanCap(float64(c.KillAt)), humanCap(float64(c.Mem)))})
+		if memBurstOK {
+			if !c.SoftMemWarned {
+				c.SoftMemWarned = true
+				c.Warned = true
+				actions = append(actions, CapAction{"warn", fmt.Sprintf(
+					"uses %s, over %s (--mem %s); allowing burst while host has spare RAM (hard stop at %s)",
+					humanCap(float64(mem)), humanCap(float64(c.KillAt)), humanCap(float64(c.Mem)), humanCap(float64(c.HardKillAt)))})
+			}
+		} else {
+			c.Killing = ptr(t)
+			c.Duty, c.cpuDuty = 1.0, 1.0
+			return append(actions, CapAction{"term", fmt.Sprintf("used %s, over %s (--mem %s)",
+				humanCap(float64(mem)), humanCap(float64(c.KillAt)), humanCap(float64(c.Mem)))})
+		}
 	}
 	// Memory throttle-before-kill tiers below the kill threshold (#19):
 	// brief spikes over --mem accrue little badness; sustained excess enters
-	// P1/P2/P3 (80/50/30% duty) using SIGSTOP/SIGCONT.
+	// P1/P2/P3 (80/50/30% duty) using SIGSTOP/SIGCONT, unless the host has
+	// spare RAM for a work-conserving burst.
 	penaltyDuty := 1.0
 	if c.Mem > 0 && c.MemPolicy.After > 0 && c.MemPolicy.Threshold > 0 {
 		tiers := c.MemTiers
@@ -123,6 +141,9 @@ func (c *LeaseCaps) Step(t float64, sample map[any]ProcSample) []CapAction {
 			tiers = capsPenaltyTiers
 		}
 		ratios := map[string]float64{"mem": float64(mem) / float64(c.Mem)}
+		if memBurstOK {
+			ratios["mem"] = 0
+		}
 		// Offset by 1 so relative time t == 0 is distinct from Penalty's zero At.
 		switch c.MemPenalty.StepTiers(t+1, ratios, c.MemPolicy, tiers) {
 		case "entered":

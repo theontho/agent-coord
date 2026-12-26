@@ -423,6 +423,8 @@ type darwinCaps struct {
 	prevTotal float64
 	hostFrac  float64
 	haveHost  bool
+	hostAvail int64
+	haveMem   bool
 	mu        sync.Mutex
 	done      chan struct{}
 	exited    chan struct{}
@@ -449,6 +451,10 @@ func startDarwinCaps(root int, cores float64, mem int64, notify func(kind, text 
 		c.sampleHostBusy()
 		c.caps.AllowCPUBurst = c.allowCPUBurst
 	}
+	if !DarwinMemHardCap {
+		c.sampleHostMem()
+		c.caps.AllowMemBurst = c.allowMemBurst
+	}
 	go c.loop()
 	return c
 }
@@ -474,6 +480,19 @@ func (c *darwinCaps) sampleHostBusy() {
 
 func (c *darwinCaps) allowCPUBurst() bool {
 	return !c.haveHost || c.hostFrac < 0.80
+}
+
+// sampleHostMem updates c.hostAvail from Darwin VM statistics.
+// Caller must hold c.mu (or run before the loop starts).
+func (c *darwinCaps) sampleHostMem() {
+	if avail := memAvailable(); avail > 0 {
+		c.hostAvail = avail
+		c.haveMem = true
+	}
+}
+
+func (c *darwinCaps) allowMemBurst(excess int64) bool {
+	return c.haveMem && c.hostAvail > defaultReserveMem(memTotal())+2*GiB+max(0, excess)
 }
 
 func (c *darwinCaps) Why() string {
@@ -585,6 +604,9 @@ func (c *darwinCaps) loop() {
 		c.mu.Lock()
 		if !DarwinCPUHardCap {
 			c.sampleHostBusy()
+		}
+		if !DarwinMemHardCap {
+			c.sampleHostMem()
 		}
 		actions := c.caps.Step(time.Since(c.epoch).Seconds(), c.collect())
 		for _, a := range actions {

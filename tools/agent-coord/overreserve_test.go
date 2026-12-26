@@ -1,8 +1,10 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -293,4 +295,153 @@ func TestAutosizeNoDoubleInflation(t *testing.T) {
 	if mem > int64(2.5*float64(GiB)) {
 		t.Fatalf("autosize mem %s double-inflated (> 2.5G for 1G peak)", human(float64(mem)))
 	}
+}
+
+func TestSharedLeasesStayUnthrottledWhenTimingIsCPUSetPinned(t *testing.T) {
+	setConst(t, &readCPUTopology, func(_ cpuTopology, ids []int) cpuTopology { return cpuTopology{cpus: ids} })
+	f := newFixture(t)
+	f.clock.freeze(1e6)
+	f.c.born = 1e6
+	f.c.config.ShareCPU = 1
+	delegated := DelegationInfo{
+		HasCPUSet: true,
+		CPUs:      []int{0, 1, 2, 3, 4, 5, 6, 7},
+		CPUsSpec:  "0-7",
+	}
+	f.c.delegation = func() DelegationInfo { return delegated }
+	f.c.refreshDelegation()
+	var calls []string
+	f.c.setProperty = func(unit, assignment string) bool { calls = append(calls, unit+" "+assignment); return true }
+
+	a := f.ask(2, m("agent", "a", "scoped", true))
+	uA := leaseUnit(f.lease(a))
+	f.clock.advance(Warmup + ShareSettle)
+	f.c.Tick()
+
+	// Dedicated timing run with AllowedCPUs pin leaves sibling shared lease without CPUQuota.
+	bench := f.ask(2, m("agent", "b", "scoped", true, "exclusive_locks", []any{"gpu"}))
+	assertEq(t, f.poll(bench), "granted")
+	if f.lease(bench).AllowedCPUs == "" {
+		t.Fatal("expected dedicated AllowedCPUs on bench")
+	}
+	calls = nil
+	f.c.Tick()
+	if text := strings.Join(calls, "\n"); strings.Contains(text, uA+" CPUQuota=") {
+		t.Fatalf("pinned timing lease should not impose CPUQuota on sibling shared lease: %s", text)
+	}
+
+	// Unpinned --reserve lease (no dedicated cpuset isolation) still restores CPUQuota on sibling.
+	res := f.ask(1, m("agent", "c", "scoped", true, "reserve", true, "expect", 120.0))
+	assertEq(t, f.poll(res), "granted")
+	calls = nil
+	f.c.Tick()
+	assertContains(t, strings.Join(calls, "\n"), uA+" CPUQuota=200%")
+}
+
+func TestSyncSlicesSkipsMissingLeaseAndSuppressesFirstTransientError(t *testing.T) {
+	setConst(t, &readCPUTopology, func(_ cpuTopology, ids []int) cpuTopology { return cpuTopology{cpus: ids} })
+	f := newFixture(t)
+	f.clock.freeze(1e6)
+	var calls []string
+	f.c.setProperty = func(unit, assignment string) bool {
+		calls = append(calls, unit+" "+assignment)
+		return false
+	}
+	var logs []string
+	f.c.stderr = func(format string, args ...any) {
+		logs = append(logs, fmt.Sprintf(format, args...))
+	}
+
+	f.c.delegation = func() DelegationInfo {
+		return DelegationInfo{HasCPUSet: true, CPUs: []int{0, 1, 2, 3, 4, 5, 6, 7}, CPUsSpec: "0-7"}
+	}
+	f.c.refreshDelegation()
+	shared := f.ask(2, m("agent", "a", "scoped", true))
+	bench := f.ask(2, m("agent", "b", "scoped", true, "headroom", 1.0))
+	uShared := leaseUnit(f.lease(shared))
+
+	// First failure on a lease unit is silent; second failure after SliceRetry logs.
+	calls, logs = nil, nil
+	f.c.syncSlices()
+	if len(calls) == 0 {
+		t.Fatal("expected setProperty calls")
+	}
+	for _, msg := range logs {
+		if strings.Contains(msg, uShared) {
+			t.Fatalf("first transient lease-unit failure should be suppressed, got %q", msg)
+		}
+	}
+	f.clock.advance(SliceRetry + 1)
+	logs = nil
+	f.c.syncSlices()
+	assertContains(t, strings.Join(logs, "\n"), uShared)
+
+	// Marking missing skips future property updates for that unit.
+	f.lease(shared).MissingSince = ptr(f.c.now())
+	f.lease(bench).MissingSince = ptr(f.c.now())
+	calls = nil
+	f.clock.advance(SliceRetry + 1)
+	f.c.syncSlices()
+	for _, c := range calls {
+		if strings.Contains(c, uShared) {
+			t.Fatalf("missing lease should not get setProperty calls: %v", calls)
+		}
+	}
+}
+
+func TestPredictedShortAndBackfillIgnorePaddedExplicitExpect(t *testing.T) {
+	f := newFixture(t)
+	f.clock.freeze(1e6)
+	assertEq(t, f.c.config.ShortPass, 1.0) // enabled by default
+	f.teach("quick-ci", 30, ShortPassRuns)
+
+	// Fill machine with a long holder and block an incompatible head.
+	f.ask(4, m("agent", "h", "expect", 3600.0))
+	f.clock.advance(Warmup + 1)
+	f.setBusy(4)
+	head := f.ask(8, m("agent", "head", "expect", 3600.0))
+	assertState(t, head, "waiting")
+
+	// Even with a padded explicit --expect 900, 3+ short runs let quick-ci count as short.
+	padded := f.ask(2, m("agent", "b", "label", "quick-ci", "expect", 900.0))
+	assertState(t, padded, "granted")
+	assertEq(t, f.lease(padded).ShortPass, true)
+}
+
+func TestDarwinCapsWorkConservingMemBurst(t *testing.T) {
+	savedKill := DarwinMemKill
+	savedHard := DarwinMemHardKill
+	DarwinMemKill = 1.2
+	DarwinMemHardKill = 2.0
+	defer func() {
+		DarwinMemKill = savedKill
+		DarwinMemHardKill = savedHard
+	}()
+
+	spareRAM := true
+	caps := newLeaseCaps(8, 100*MiB, 8) // whole-machine cores so CPU never throttles
+	caps.MemPolicy = PenaltyPolicy{Threshold: 1.0, After: 1.0, Decay: 100.0}
+	caps.MemTiers = []PenaltyTier{{0.8, 30}}
+	caps.AllowMemBurst = func(int64) bool { return spareRAM }
+
+	// Between KillAt (120 MiB) and HardKillAt (200 MiB) with spare RAM: warns once, does NOT term or penalty-throttle.
+	equalKinds(t, caps.Step(0, one(0, 80*MiB)))
+	equalKinds(t, caps.Step(1, one(0, 150*MiB)), "warn")
+	for sec := 2.0; sec <= 5.0; sec++ {
+		equalKinds(t, caps.Step(sec, one(0, 160*MiB)))
+		if caps.Killing != nil || caps.Duty != 1.0 || caps.MemPenalty.Tier != 0 {
+			t.Fatalf("t=%.0f unexpected kill/throttle during spare RAM burst: killing=%v duty=%v tier=%d",
+				sec, caps.Killing, caps.Duty, caps.MemPenalty.Tier)
+		}
+	}
+
+	// If host RAM tightens while above KillAt, terminate immediately.
+	spareRAM = false
+	equalKinds(t, caps.Step(6, one(0, 160*MiB)), "term")
+
+	// Past HardKillAt (200 MiB), terminate even if spareRAM is true.
+	spareRAM = true
+	hardCaps := newLeaseCaps(8, 100*MiB, 8)
+	hardCaps.AllowMemBurst = func(int64) bool { return true }
+	equalKinds(t, hardCaps.Step(0, one(0, 210*MiB)), "term")
 }

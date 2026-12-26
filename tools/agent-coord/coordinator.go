@@ -254,6 +254,7 @@ type Coordinator struct {
 	setProperty    func(unit, assignment string) bool
 	sliceSet       map[string]string  // unit+"\x00"+prop -> the assignment last set
 	sliceFailed    map[string]float64 // unit+"\x00"+prop -> when setting it last failed
+	sliceFailCount map[string]int     // unit+"\x00"+prop -> consecutive failures
 	sliceBusy      bool
 	delegation     func() DelegationInfo
 	blockInfo      func(mount string) *BlockInfo
@@ -345,7 +346,7 @@ func newCoordinator(stateFile string, o Options) *Coordinator {
 		resize: o.Resize, resizeAsync: o.ResizeAsync, resizes: map[string]*resizeEntry{},
 		resizeWake: make(chan struct{}, 1),
 	}
-	c.setProperty, c.sliceSet, c.sliceFailed = o.SetProperty, map[string]string{}, map[string]float64{}
+	c.setProperty, c.sliceSet, c.sliceFailed, c.sliceFailCount = o.SetProperty, map[string]string{}, map[string]float64{}, map[string]int{}
 	c.delegation, c.blockInfo = o.Delegation, o.BlockInfo
 	if c.delegation == nil {
 		c.delegation = func() DelegationInfo { return readDelegation(delegateCgroup()) }

@@ -245,7 +245,7 @@ var (
 	MemHistoryRuns      = 3
 	MemHistoryKeep      = 40
 	MemGrowthFloor      = GiB // never less (unless less is left to its size)
-	MemRamp             = 10 * 60.0
+	MemRamp             = 3 * 60.0
 	MemRampStep         = 0.05
 	MemRampMin          = 256 * MiB
 	CPULearnRuns        = 5
@@ -336,10 +336,12 @@ var (
 	// each second; 0 turns them off. Memory is stopped at --mem times
 	// DarwinMemKill, CPU throttled once the tree averages more than --cores
 	// times DarwinCPUSlack.
-	DarwinCaps       = envOn("AGENT_COORD_DARWIN_CAPS", true)
-	DarwinMemKill    = envFloat("AGENT_COORD_DARWIN_MEM_KILL", 1.2)
-	DarwinCPUSlack   = envFloat("AGENT_COORD_DARWIN_CPU_SLACK", 1.25)
-	DarwinCPUHardCap = envOn("AGENT_COORD_DARWIN_CPU_HARDCAP", false)
+	DarwinCaps        = envOn("AGENT_COORD_DARWIN_CAPS", true)
+	DarwinMemKill     = envFloat("AGENT_COORD_DARWIN_MEM_KILL", 1.2)
+	DarwinMemHardKill = envFloat("AGENT_COORD_DARWIN_MEM_HARD_KILL", 2.0)
+	DarwinMemHardCap  = envOn("AGENT_COORD_DARWIN_MEM_HARDCAP", false)
+	DarwinCPUSlack    = envFloat("AGENT_COORD_DARWIN_CPU_SLACK", 1.25)
+	DarwinCPUHardCap  = envOn("AGENT_COORD_DARWIN_CPU_HARDCAP", false)
 
 	// Fraction of physical RAM a single agent tool command may use (Linux).
 	CommandMemFraction = commandMemFraction()
