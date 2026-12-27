@@ -190,25 +190,64 @@ def build_targets(
             f"-X {spec.version_pkg}.buildTime={meta.build_time}",
         ]
     )
-    built: dict[tuple[str, str, str], Path] = {}
-    for goos, goarch in sorted(targets):
-        for bin_name, pkg in spec.bins:
-            ext = ".exe" if goos == "windows" else ""
-            out_path = out_dir / f"{bin_name}-{goos}-{goarch}{ext}"
-            pkg_dir = root / "tools" / spec.name / pkg
-            env = os.environ.copy()
-            env["CGO_ENABLED"] = "0"
-            env["GOOS"] = goos
-            env["GOARCH"] = goarch
-            print(f"building {bin_name} ({goos}/{goarch}) commit={meta.commit or 'unknown'}...")
-            subprocess.run(
-                ["go", "build", "-trimpath", "-ldflags", ldflags, "-o", str(out_path), "."],
-                cwd=pkg_dir,
-                env=env,
-                check=True,
-            )
-            built[(bin_name, goos, goarch)] = out_path
-    return built
+    jobs = [
+        (goos, goarch, bin_name, pkg)
+        for goos, goarch in sorted(targets)
+        for bin_name, pkg in spec.bins
+    ]
+    if not jobs:
+        return {}
+
+    for goos, goarch, bin_name, _ in jobs:
+        print(f"building {bin_name} ({goos}/{goarch}) commit={meta.commit or 'unknown'}...")
+
+    def build_one(job: tuple[str, str, str, str]) -> Path:
+        goos, goarch, bin_name, pkg = job
+        ext = ".exe" if goos == "windows" else ""
+        out_path = out_dir / f"{bin_name}-{goos}-{goarch}{ext}"
+        pkg_dir = root / "tools" / spec.name / pkg
+        env = os.environ.copy()
+        env["CGO_ENABLED"] = "0"
+        env["GOOS"] = goos
+        env["GOARCH"] = goarch
+        res = subprocess.run(
+            ["go", "build", "-trimpath", "-ldflags", ldflags, "-o", str(out_path), "."],
+            cwd=pkg_dir,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode != 0:
+            detail = res.stderr.strip() or res.stdout.strip() or f"exit {res.returncode}"
+            raise RuntimeError(f"build failed for {bin_name} ({goos}/{goarch}): {detail}")
+        return out_path
+
+    max_workers = min(len(jobs), max(2, (os.cpu_count() or 2) // 2))
+    results: dict[tuple[str, str, str], Path] = {}
+    errors: dict[tuple[str, str, str], str] = {}
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futs = {pool.submit(build_one, job): job for job in jobs}
+        for fut in as_completed(futs):
+            goos, goarch, bin_name, _ = futs[fut]
+            key = (bin_name, goos, goarch)
+            try:
+                results[key] = fut.result()
+            except Exception as exc:
+                errors[key] = str(exc)
+
+    if errors:
+        ordered_errors = [
+            errors[(bin_name, goos, goarch)]
+            for goos, goarch, bin_name, _ in jobs
+            if (bin_name, goos, goarch) in errors
+        ]
+        raise RuntimeError("\n".join(ordered_errors))
+
+    return {
+        (bin_name, goos, goarch): results[(bin_name, goos, goarch)]
+        for goos, goarch, bin_name, _ in jobs
+    }
 
 
 def remote_dir_expr(bin_dir: str) -> str:
@@ -370,7 +409,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     with tempfile.TemporaryDirectory(prefix="dev-deploy-") as tmp_str:
-        built = build_targets(root, spec, targets, meta, Path(tmp_str))
+        try:
+            built = build_targets(root, spec, targets, meta, Path(tmp_str))
+        except RuntimeError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
         failed = False
         results: dict[str, list[str]] = {}
         errors: dict[str, str] = {}
