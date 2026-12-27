@@ -22,9 +22,10 @@ import (
 // lock-delay).
 
 const (
-	DefaultLockDelay    = 15.0 // seconds; Consul's default
-	MaxLockDelay        = 60.0 // Chubby's bound
-	LockGenCompactLimit = 64   // compact inactive LockGen entries into GenFloor above this size
+	DefaultLockDelay        = 15.0 // seconds; Consul's default
+	MaxLockDelay            = 60.0 // Chubby's bound
+	LockGenCompactLimit     = 64   // keep up to this many most-recently-used inactive LockGen entries
+	LockGenCompactHighWater = 128  // trigger compaction when State.LockGen exceeds this size
 )
 
 // Cooling is a lock freed uncleanly, held back until Until.
@@ -41,15 +42,22 @@ func (c *Coordinator) nextGen(name string) int64 {
 	}
 	c.State.LockGen[name] = max(c.State.LockGen[name], c.State.GenFloor) + 1
 	gen := c.State.LockGen[name]
-	if len(c.State.LockGen) > LockGenCompactLimit {
+	if c.lockGenUsedAt == nil {
+		c.lockGenUsedAt = map[string]float64{}
+	}
+	c.lockGenUsedAt[name] = c.now()
+	if len(c.State.LockGen) > LockGenCompactHighWater {
 		c.compactLockGen(name)
 	}
 	return gen
 }
 
-// compactLockGen folds inactive lock names' generations into GenFloor so
+// compactLockGen folds older inactive lock names' generations into GenFloor so
 // ephemeral lock names cannot grow State.LockGen without bound while keeping
-// every future generation strictly monotonic.
+// every future generation strictly monotonic. Active, queued, cooling,
+// configured, and the LockGenCompactLimit most-recently-used inactive locks
+// retain explicit per-name LockGen entries (preserving safety even on downgrade
+// to older binaries that ignore GenFloor).
 func (c *Coordinator) compactLockGen(keepName string) bool {
 	if len(c.State.LockGen) <= LockGenCompactLimit {
 		return false
@@ -85,18 +93,40 @@ func (c *Coordinator) compactLockGen(keepName string) bool {
 			active[name] = true
 		}
 	}
-	changed := false
+	type candidate struct {
+		name string
+		at   float64
+		gen  int64
+	}
+	var inactive []candidate
 	for name, gen := range c.State.LockGen {
 		if active[name] {
 			continue
 		}
-		if gen > c.State.GenFloor {
-			c.State.GenFloor = gen
-		}
-		delete(c.State.LockGen, name)
-		changed = true
+		inactive = append(inactive, candidate{name: name, at: c.lockGenUsedAt[name], gen: gen})
 	}
-	return changed
+	excess := len(inactive) - LockGenCompactLimit
+	if excess <= 0 {
+		return false
+	}
+	// Evict oldest-used inactive entries first (tie-break by gen, then name).
+	sort.Slice(inactive, func(i, j int) bool {
+		if inactive[i].at != inactive[j].at {
+			return inactive[i].at < inactive[j].at
+		}
+		if inactive[i].gen != inactive[j].gen {
+			return inactive[i].gen < inactive[j].gen
+		}
+		return inactive[i].name < inactive[j].name
+	})
+	for _, item := range inactive[:excess] {
+		if item.gen > c.State.GenFloor {
+			c.State.GenFloor = item.gen
+		}
+		delete(c.State.LockGen, item.name)
+		delete(c.lockGenUsedAt, item.name)
+	}
+	return true
 }
 
 // grantLocks gives each lock a granted lease holds a generation.

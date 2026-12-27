@@ -16,7 +16,11 @@ func (c *Coordinator) admit() bool {
 	// Cache only within this pass; new measurements are visible next time.
 	c.footprints = map[int]int64{}
 	defer func() { c.footprints = nil }()
-	return c.admitPass()
+	changed := c.admitPass()
+	if changed {
+		c.stateGen++
+	}
+	return changed
 }
 
 // admitPass starts requests in order, backfilling around a blocked head
@@ -291,6 +295,7 @@ func (c *Coordinator) remember(e map[string]any) {
 	at := numOr(e, "time", 0)
 	if sample, ok := endedMemSample(e); ok && sample.Bump {
 		c.learnedDirty = true
+		c.stateGen++
 		for _, key := range learnKeys(agent, label) {
 			c.lastRun[key] = math.Max(c.lastRun[key], at)
 			c.peakSamples[key] = lastN(append(c.peakSamples[key], sample), MemHistoryKeep)
@@ -304,6 +309,7 @@ func (c *Coordinator) remember(e map[string]any) {
 	}
 	c.learnedDirty = true
 	c.allLabelsValid = false
+	c.stateGen++
 	memSample, hasMem := endedMemSample(e)
 	cpuSample, hasCPU := endedCPUSample(e)
 	disk := endedDiskSamples(e)

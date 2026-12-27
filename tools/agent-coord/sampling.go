@@ -315,7 +315,9 @@ func (c *Coordinator) sampleBedsideProcs(mono float64) {
 	}
 
 	if async {
+		c.bedsideWG.Add(1)
 		go func() {
+			defer c.bedsideWG.Done()
 			defer c.bedsideProcInFlight.Store(false)
 			run()
 		}()

@@ -80,6 +80,7 @@ func (c *Coordinator) resetLearned() {
 	c.allLabelsValid, c.allLabelsHas, c.allLabelsMedian = false, false, 0
 	c.memEstCache = nil
 	c.cpuEstCache = nil
+	c.stateGen++
 }
 
 // loadSamples loads the learned summary once: from learned.json, else by
@@ -163,6 +164,7 @@ func (c *Coordinator) loadLearned() bool {
 	c.allLabelsValid = false
 	c.memEstCache = nil
 	c.cpuEstCache = nil
+	c.stateGen++
 	return true
 }
 
@@ -186,6 +188,7 @@ func (c *Coordinator) addKinds(keys []learnedKey) {
 	c.allLabelsValid = false
 	c.memEstCache = nil
 	c.cpuEstCache = nil
+	c.stateGen++
 }
 
 // forgetLearned drops keys whose newest run is LearnedForget older than the
@@ -209,6 +212,7 @@ func (c *Coordinator) forgetLearned() {
 			delete(c.cpuEstCache, key)
 			c.allLabelsValid = false
 			c.learnedDirty = true
+			c.stateGen++
 		}
 	}
 }
@@ -292,7 +296,9 @@ func (c *Coordinator) saveLearned(now bool) {
 		c.learnedDirty = false
 		c.learnedAt = time.Now()
 		c.learnedSaving = true
+		c.learnedWG.Add(1)
 		go func() {
+			defer c.learnedWG.Done()
 			ok := c.writeLearnedDisk(disk, path)
 			c.mu.Lock()
 			c.learnedSaving = false
@@ -310,18 +316,16 @@ func (c *Coordinator) saveLearned(now bool) {
 	}
 }
 
-// flushLearned writes any pending learned summary outside c.mu and waits for
-// any in-flight async learned save to complete.
+// flushLearned waits for any in-flight async learned save to finish, then
+// writes any remaining dirty learned summary outside c.mu.
 func (c *Coordinator) flushLearned() {
 	if c.memoryOnly {
 		return
 	}
+	c.learnedWG.Wait()
 	c.mu.Lock()
 	if c.samples == nil || !c.learnedDirty {
 		c.mu.Unlock()
-		// Wait for any in-flight background save to finish.
-		c.learnedWriteMu.Lock()
-		c.learnedWriteMu.Unlock()
 		return
 	}
 	disk, path := c.snapshotLearned(true)

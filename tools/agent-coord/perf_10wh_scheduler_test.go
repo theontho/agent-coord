@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
+	"math/rand"
 	"net"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1027,4 +1030,729 @@ func Test10WH_AsyncHistoryRotationAndSidefiles(t *testing.T) {
 	if err != nil || len(msgData) == 0 {
 		t.Fatalf("expected messages.jsonl: %v", err)
 	}
+}
+
+func Test10WH_PortsConcurrencyStress32Goroutines(t *testing.T) {
+	old := portFreeFn
+	// Mark every 7th block as externally busy, with tiny jitter on probes to maximize overlap windows.
+	portFreeFn = func(p int) bool {
+		blockIdx := (p - DefaultPortLow) / DefaultPortBlock
+		if blockIdx >= 0 && blockIdx%7 == 2 {
+			return false
+		}
+		if p%20 == 0 {
+			time.Sleep(100 * time.Microsecond)
+		}
+		return true
+	}
+	t.Cleanup(func() { portFreeFn = old })
+
+	f := newFixture(t)
+	f.clock.freeze(1_700_000_000)
+	f.c.capacity = func() (float64, int64) { return 64, 256 * GiB }
+	f.c.alive = func(int) bool { return true }
+	f.c.processStart = func(pid int) string { return fmt.Sprintf("s-%d", pid) }
+
+	// First verify: resizing a sticky block when pool is exhausted does NOT drop the existing block.
+	{
+		fSmall := newFixture(t)
+		fSmall.c.config.Ports = PortConfig{Low: 25000, High: 25009, Block: 5}
+		rA := fSmall.c.Handle(m("op", "ports", "agent", "a", "count", 5.0))
+		rB := fSmall.c.Handle(m("op", "ports", "agent", "b", "count", 5.0))
+		assertEq(t, rA["base"], any(25000))
+		assertEq(t, rB["base"], any(25005))
+		// Asking for 10 ports fails because b holds 25005..25009; a's 25000..25004 must remain intact!
+		failResize := fSmall.c.Handle(m("op", "ports", "agent", "a", "count", 10.0))
+		if failResize["error"] == nil {
+			t.Fatalf("expected error resizing sticky block beyond free pool, got %v", failResize)
+		}
+		still := fSmall.c.Handle(m("op", "ports", "agent", "a"))
+		assertEq(t, still["base"], any(25000))
+		assertEq(t, still["count"], any(5))
+	}
+
+	const workers = 32
+	const iters = 30
+	var leaseIDsMu sync.Mutex
+	seenLeaseIDs := map[string]bool{}
+
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			rng := rand.New(rand.NewSource(int64(1000 + id)))
+			agent := fmt.Sprintf("w-%02d", id)
+			var heldLease string
+			for i := 0; i < iters; i++ {
+				switch rng.Intn(6) {
+				case 0: // acquire with --ports
+					if heldLease != "" {
+						f.c.Handle(m("op", "release", "id", heldLease, "agent", agent))
+						heldLease = ""
+					}
+					r := f.c.Handle(m("op", "acquire", "agent", agent, "pid", float64(os.Getpid()),
+						"cores", 1.0, "mem", gib(1), "label", "stress", "ports", float64(1+rng.Intn(4))))
+					if r["error"] == nil {
+						lid := str(r["id"])
+						leaseIDsMu.Lock()
+						if seenLeaseIDs[lid] {
+							t.Errorf("duplicate lease ID allocated under concurrent ports: %s", lid)
+						}
+						seenLeaseIDs[lid] = true
+						leaseIDsMu.Unlock()
+						heldLease = lid
+					}
+				case 1: // sticky ports allocate or resize
+					cnt := float64(2 + rng.Intn(6))
+					r := f.c.Handle(m("op", "ports", "agent", agent, "count", cnt))
+					if r["error"] != nil {
+						t.Errorf("ports alloc %s: %v", agent, r)
+					}
+				case 2: // sticky ports release
+					f.c.Handle(m("op", "ports", "agent", agent, "release", true))
+				case 3: // status
+					st := f.c.Handle(m("op", "status"))
+					blocks := st["ports"].([]*PortBlock)
+					// Check no two port blocks overlap!
+					for a := 0; a < len(blocks); a++ {
+						for b := a + 1; b < len(blocks); b++ {
+							ba, bb := blocks[a], blocks[b]
+							if ba.Base < bb.Base+bb.Count && bb.Base < ba.Base+ba.Count {
+								t.Errorf("overlapping port blocks in status: %+v and %+v", ba, bb)
+							}
+						}
+					}
+				case 4: // poll
+					if heldLease != "" {
+						f.c.Handle(m("op", "poll", "id", heldLease, "agent", agent))
+					}
+				case 5: // release held lease
+					if heldLease != "" {
+						f.c.Handle(m("op", "release", "id", heldLease, "agent", agent))
+						heldLease = ""
+					}
+				}
+			}
+			if heldLease != "" {
+				f.c.Handle(m("op", "release", "id", heldLease, "agent", agent))
+			}
+		}(w)
+	}
+	wg.Wait()
+
+	f.c.mu.Lock()
+	defer f.c.mu.Unlock()
+	if len(f.c.probingPorts) != 0 {
+		t.Fatalf("leaked probingPorts entries: %v", f.c.probingPorts)
+	}
+	for a := 0; a < len(f.c.State.Ports); a++ {
+		for b := a + 1; b < len(f.c.State.Ports); b++ {
+			ba, bb := f.c.State.Ports[a], f.c.State.Ports[b]
+			if ba.Base < bb.Base+bb.Count && bb.Base < ba.Base+ba.Count {
+				t.Fatalf("final overlapping port blocks: %+v and %+v", ba, bb)
+			}
+		}
+	}
+}
+
+func Test10WH_DifferentialCachedVsUncached(t *testing.T) {
+	t.Parallel()
+	newPairCoord := func(coalesce bool, wall, mono *float64) *Coordinator {
+		dir := t.TempDir()
+		tTrue := true
+		c := newCoordinator(filepath.Join(dir, "state.json"), Options{
+			MemoryOnly:  true,
+			MeasuredMem: &tTrue,
+			LearnedCPU:  &tTrue,
+			Now:         func() float64 { return *wall },
+			Mono:        func() float64 { return *mono },
+			Capacity:    func() (float64, int64) { return 16, 64 * GiB },
+			Measure:     func() Sample { return Sample{Busy: 0, Available: 48 * GiB} },
+			Footprint:   func(int) int64 { return 512 * MiB },
+			CPUSeconds:  func(int) (float64, bool) { return 0, false },
+			ScopeMemory: func(int) (int64, *int64, bool) { return 0, nil, false },
+			Alive:       func(int) bool { return true },
+			ProcessStart: func(pid int) string {
+				return fmt.Sprintf("s-%d", pid)
+			},
+		})
+		c.stderr = func(string, ...any) {}
+		c.available = ptr(int64(48 * GiB))
+		c.coalesce = coalesce
+		return c
+	}
+
+	wall := 1_700_000_000.0
+	mono := 1_000_000.0
+	cFast := newPairCoord(true, &wall, &mono)
+	cRef := newPairCoord(false, &wall, &mono)
+
+	rng := rand.New(rand.NewSource(10101))
+	labels := []string{"build", "test", "lint", "bench", "PR 123 cert", "PR 456 cert", "unseen-a", "unseen-b"}
+	locks := []string{"gpu", "vm", "nas"}
+	agents := []string{"a0", "a1", "a2", "a3", "a4", "a5"}
+	var knownIDs []string
+
+	// Helper: force uncached full prune+admit on cRef after every op to verify cFast matches 100%.
+	syncRef := func() {
+		cRef.mu.Lock()
+		cRef.prune()
+		cRef.admit()
+		cRef.mu.Unlock()
+	}
+
+	// Helper: verify all internal caches on cFast against fresh uncached calculations.
+	verifyCaches := func(step int) {
+		cFast.mu.Lock()
+		defer cFast.mu.Unlock()
+		cache := newAdmitCache()
+		for _, req := range cFast.State.Queue {
+			wantKind, wantReason := cFast.why(req)
+			gotKind, gotReason := cFast.whyKindCached(req, "", cache)
+			if gotKind != wantKind || gotReason != wantReason {
+				t.Fatalf("step %d: whyKindCached mismatch for %s: got (%q,%q) want (%q,%q)",
+					step, req.ID, gotKind, gotReason, wantKind, wantReason)
+			}
+			if wantKind != "" {
+				sk, _ := cFast.whyKindCached(req, wantKind, cache)
+				if sk != wantKind {
+					t.Fatalf("step %d: whyKindCached(prevKind) mismatch for %s: got %q want %q", step, req.ID, sk, wantKind)
+				}
+			}
+			// memEstimate cached vs uncached
+			gotMem, gotMemOK := cFast.memEstimate(req)
+			wantMem, wantMemOK := estimateSize(cFast.memSamples(req), PeakSizingMargin)
+			if gotMemOK != wantMemOK || gotMem != wantMem {
+				t.Fatalf("step %d: memEstimate mismatch for %s: got (%+v,%v) want (%+v,%v)",
+					step, req.ID, gotMem, gotMemOK, wantMem, wantMemOK)
+			}
+			// learnedClaim (cpuEstimate) cached vs uncached
+			gotCPU, gotCPUOK := cFast.learnedClaim(req)
+			cpuSamples, _ := cFast.coresHistory(req)
+			wantCPU, wantCPUOK := cpuEstimate(cpuSamples, CPULearnRuns)
+			if gotCPUOK != wantCPUOK || math.Abs(gotCPU-wantCPU) > 1e-9 {
+				t.Fatalf("step %d: cpuEstimate mismatch for %s: got (%v,%v) want (%v,%v)",
+					step, req.ID, gotCPU, gotCPUOK, wantCPU, wantCPUOK)
+			}
+		}
+
+		// planLineCached vs fresh planLine
+		cachedPlan := cFast.planLineCached()
+		freshPlan := cFast.planLine(cFast.State.Queue)
+		if len(cachedPlan) != len(freshPlan) {
+			t.Fatalf("step %d: planLine len mismatch: cached=%d fresh=%d", step, len(cachedPlan), len(freshPlan))
+		}
+		for _, req := range cFast.State.Queue {
+			if cachedPlan[req] != freshPlan[req] {
+				t.Fatalf("step %d: planLine mismatch for %s: cached=%+v fresh=%+v", step, req.ID, cachedPlan[req], freshPlan[req])
+			}
+		}
+
+		// holderPrediction all-labels median cached vs fresh
+		var allRuns []float64
+		for k, s := range cFast.samples {
+			if k.Any {
+				allRuns = append(allRuns, s...)
+			}
+		}
+		sort.Float64s(allRuns)
+		for _, x := range cFast.State.Leases {
+			gotRun, gotSrc := cFast.holderPrediction(x)
+			if gotSrc == "all-labels" {
+				n := len(allRuns)
+				wantMed := (allRuns[(n-1)/2] + allRuns[n/2]) / 2
+				if math.Abs(gotRun-wantMed) > 1e-9 {
+					t.Fatalf("step %d: all-labels median mismatch: got %v want %v", step, gotRun, wantMed)
+				}
+			}
+			// leaseToMap vs toMap
+			if !reflect.DeepEqual(leaseToMap(x), toMap(x)) {
+				t.Fatalf("step %d: leaseToMap mismatch for lease %s", step, x.ID)
+			}
+		}
+		for _, q := range cFast.State.Queue {
+			if !reflect.DeepEqual(leaseToMap(q), toMap(q)) {
+				t.Fatalf("step %d: leaseToMap mismatch for queued %s", step, q.ID)
+			}
+		}
+	}
+
+	// Helper: assert cFast and cRef have identical scheduling state.
+	assertSameState := func(step int, opDesc string) {
+		cFast.mu.Lock()
+		cRef.mu.Lock()
+		defer cFast.mu.Unlock()
+		defer cRef.mu.Unlock()
+		ids := func(list []*Lease) []string {
+			out := make([]string, len(list))
+			for i, x := range list {
+				out[i] = x.ID
+			}
+			return out
+		}
+		if !reflect.DeepEqual(ids(cFast.State.Leases), ids(cRef.State.Leases)) {
+			t.Fatalf("step %d (%s): Leases diverged: fast=%v ref=%v", step, opDesc, ids(cFast.State.Leases), ids(cRef.State.Leases))
+		}
+		if !reflect.DeepEqual(ids(cFast.State.Queue), ids(cRef.State.Queue)) {
+			t.Fatalf("step %d (%s): Queue diverged: fast=%v ref=%v", step, opDesc, ids(cFast.State.Queue), ids(cRef.State.Queue))
+		}
+		if len(cFast.State.Locks) != len(cRef.State.Locks) || len(cFast.State.Cooling) != len(cRef.State.Cooling) {
+			t.Fatalf("step %d (%s): Locks/Cooling diverged: fast=(%d,%d) ref=(%d,%d)",
+				step, opDesc, len(cFast.State.Locks), len(cFast.State.Cooling), len(cRef.State.Locks), len(cRef.State.Cooling))
+		}
+	}
+
+	const totalSteps = 550
+	for step := 0; step < totalSteps; step++ {
+		agent := agents[rng.Intn(len(agents))]
+		opDesc := ""
+		switch rng.Intn(13) {
+		case 0, 1, 2: // acquire
+			opDesc = "acquire"
+			req := m("op", "acquire", "agent", agent, "pid", float64(5000+step),
+				"cores", float64(1+rng.Intn(8)), "mem", gib(float64(1+rng.Intn(12))),
+				"label", labels[rng.Intn(len(labels))])
+			if rng.Intn(4) == 0 {
+				req["locks"] = []any{locks[rng.Intn(len(locks))]}
+			}
+			if rng.Intn(5) == 0 {
+				req["expect"] = float64(60 + rng.Intn(600))
+			}
+			if rng.Intn(6) == 0 {
+				req["headroom"] = float64(1 + rng.Intn(2))
+			}
+			if rng.Intn(7) == 0 {
+				req["priority"] = "ship"
+			}
+			r1 := cFast.Handle(req)
+			r2 := cRef.Handle(req)
+			syncRef()
+			if r1["state"] != r2["state"] || r1["id"] != r2["id"] {
+				t.Fatalf("step %d acquire mismatch: fast=%v ref=%v", step, r1, r2)
+			}
+			if id := str(r1["id"]); id != "" {
+				knownIDs = append(knownIDs, id)
+			}
+		case 3, 4: // release
+			opDesc = "release"
+			if len(knownIDs) == 0 {
+				continue
+			}
+			idx := rng.Intn(len(knownIDs))
+			id := knownIDs[idx]
+			req := m("op", "release", "id", id, "agent", agent, "force", true, "code", 0.0)
+			r1 := cFast.Handle(req)
+			r2 := cRef.Handle(req)
+			syncRef()
+			if (r1["error"] == nil) != (r2["error"] == nil) {
+				t.Fatalf("step %d release mismatch: fast=%v ref=%v", step, r1, r2)
+			}
+		case 5: // poll
+			opDesc = "poll"
+			if len(knownIDs) == 0 {
+				continue
+			}
+			id := knownIDs[rng.Intn(len(knownIDs))]
+			req := m("op", "poll", "id", id, "agent", agent)
+			r1 := cFast.Handle(req)
+			r2 := cRef.Handle(req)
+			syncRef()
+			if r1["state"] != r2["state"] || r1["position"] != r2["position"] || r1["expected_start"] != r2["expected_start"] {
+				t.Fatalf("step %d poll mismatch for %s: fast=%v ref=%v", step, id, r1, r2)
+			}
+		case 6: // status
+			opDesc = "status"
+			s1 := cFast.Handle(m("op", "status"))
+			s2 := cRef.Handle(m("op", "status"))
+			syncRef()
+			l1, l2 := s1["leases"].([]map[string]any), s2["leases"].([]map[string]any)
+			q1, q2 := s1["queue"].([]map[string]any), s2["queue"].([]map[string]any)
+			if len(l1) != len(l2) || len(q1) != len(q2) {
+				t.Fatalf("step %d status counts mismatch: fast=(%d,%d) ref=(%d,%d)", step, len(l1), len(q1), len(l2), len(q2))
+			}
+		case 7: // ping / agents
+			opDesc = "ping"
+			cFast.Handle(m("op", "ping", "agent", agent))
+			cRef.Handle(m("op", "ping", "agent", agent))
+			cFast.Handle(m("op", "agents"))
+			cRef.Handle(m("op", "agents"))
+			syncRef()
+		case 8: // lock / unlock
+			opDesc = "lock/unlock"
+			lname := locks[rng.Intn(len(locks))]
+			if rng.Intn(2) == 0 {
+				req := m("op", "lock", "agent", agent, "name", lname, "reason", "work", "ttl", float64(20+rng.Intn(60)))
+				r1 := cFast.Handle(req)
+				r2 := cRef.Handle(req)
+				syncRef()
+				if (r1["error"] == nil) != (r2["error"] == nil) {
+					t.Fatalf("step %d lock mismatch: fast=%v ref=%v", step, r1, r2)
+				}
+			} else {
+				req := m("op", "unlock", "agent", agent, "name", lname, "force", rng.Intn(2) == 0)
+				r1 := cFast.Handle(req)
+				r2 := cRef.Handle(req)
+				syncRef()
+				if (r1["error"] == nil) != (r2["error"] == nil) {
+					t.Fatalf("step %d unlock mismatch: fast=%v ref=%v", step, r1, r2)
+				}
+			}
+		case 9: // send / inbox
+			opDesc = "send/inbox"
+			cFast.Handle(m("op", "send", "agent", agent, "to", "all", "text", fmt.Sprintf("msg-%d", step)))
+			cRef.Handle(m("op", "send", "agent", agent, "to", "all", "text", fmt.Sprintf("msg-%d", step)))
+			cFast.Handle(m("op", "inbox", "agent", agent))
+			cRef.Handle(m("op", "inbox", "agent", agent))
+			syncRef()
+		case 10: // advance clock (whole seconds so coalesce 1s bucket aligns) + busy/avail shift + Tick
+			opDesc = "clock+tick"
+			delta := float64(1 + rng.Intn(30))
+			wall += delta
+			mono += delta
+			newBusy := float64(rng.Intn(10))
+			newAvail := int64(20+rng.Intn(40)) * GiB
+			cFast.mu.Lock()
+			cFast.busy = newBusy
+			cFast.available = ptr(newAvail)
+			cFast.mu.Unlock()
+			cRef.mu.Lock()
+			cRef.busy = newBusy
+			cRef.available = ptr(newAvail)
+			cRef.mu.Unlock()
+			cFast.Tick()
+			cRef.Tick()
+		case 11: // remember learned event + forgetLearned
+			opDesc = "remember+forget"
+			ev := map[string]any{
+				"event": "ended", "time": wall, "agent": agent, "label": labels[rng.Intn(len(labels))],
+				"code": 0.0, "run": float64(30 + rng.Intn(300)),
+				"mem_peak": float64(int64(1+rng.Intn(6)) * GiB),
+				"cores":    4.0, "cores_peak": float64(1 + rng.Intn(4)),
+			}
+			cFast.mu.Lock()
+			cFast.loadSamples()
+			cFast.remember(ev)
+			cFast.forgetLearned()
+			cFast.mu.Unlock()
+			cRef.mu.Lock()
+			cRef.loadSamples()
+			cRef.remember(ev)
+			cRef.forgetLearned()
+			cRef.mu.Unlock()
+		case 12: // prune
+			opDesc = "prune"
+			cFast.mu.Lock()
+			cFast.prune()
+			cFast.mu.Unlock()
+			syncRef()
+		}
+
+		assertSameState(step, opDesc)
+		if step%5 == 0 {
+			verifyCaches(step)
+		}
+	}
+	verifyCaches(totalSteps)
+}
+
+func Test10WH_LockGenCompactionDowngradeSafety(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	now := 1_700_000_000.0
+	f.clock.wall = &now
+	f.c.config.LockDelay = 30.0
+	f.c.config.Resources["active-counted"] = &ResourceConfig{Count: 2}
+	f.c.config.Resources["cfg-res"] = &ResourceConfig{Count: 1}
+
+	// Verify GenFloor is omitted in JSON before compaction.
+	f.c.mu.Lock()
+	rawBefore, err := f.c.encodeState()
+	f.c.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mBefore map[string]any
+	_ = json.Unmarshal(rawBefore, &mBefore)
+	if _, has := mBefore["gen_floor"]; has {
+		t.Fatalf("expected gen_floor omitempty when 0, got %s", rawBefore)
+	}
+
+	// 1. Active plain lock.
+	rPlain := f.c.Handle(lockReq("a", "active-plain"))
+	genPlain := rPlain["gen"].(int64)
+	// 2. Active lease lock.
+	rLease := f.ask(1, m("agent", "a", "locks", []any{"active-lease"}))
+	genLease := f.lease(rLease).LockGens["active-lease"]
+	// 3. Active counted resource lock.
+	rCounted := f.c.Handle(lockReq("a", "active-counted"))
+	genCounted := rCounted["gen"].(int64)
+	// 4. Cooling lock (forced unlock so it enters State.Cooling).
+	rCool := f.c.Handle(lockReq("a", "cooling-lock"))
+	genCool := rCool["gen"].(int64)
+	f.c.Handle(m("op", "unlock", "agent", "b", "name", "cooling-lock", "force", true))
+	// 5. Configured resource touched once and unlocked.
+	rCfg := f.c.Handle(lockReq("a", "cfg-res"))
+	genCfg := rCfg["gen"].(int64)
+	f.c.Handle(m("op", "unlock", "agent", "a", "name", "cfg-res"))
+
+	// 6. Churn 500 ephemeral locks with advancing time (lock_delay=0 for ephemerals only via resource config?
+	// Clean unlock never cools even with LockDelay=30).
+	lastEph := map[string]int64{}
+	for i := 0; i < 500; i++ {
+		now += 0.01 // stays within cooling-lock's 30s delay (total +5s)
+		name := fmt.Sprintf("eph-%04d", i)
+		r := f.c.Handle(lockReq("a", name))
+		lastEph[name] = r["gen"].(int64)
+		f.c.Handle(m("op", "unlock", "agent", "a", "name", name))
+	}
+	f.c.Flush()
+
+	// Verify active, cooling, configured, AND the 64 most recent ephemeral locks remain in LockGen.
+	stateBytes, err := os.ReadFile(f.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved State
+	if err := json.Unmarshal(stateBytes, &saved); err != nil {
+		t.Fatal(err)
+	}
+	if saved.GenFloor <= 0 {
+		t.Fatalf("expected positive GenFloor after compaction, got %d", saved.GenFloor)
+	}
+	for name, wantGen := range map[string]int64{
+		"active-plain":   genPlain,
+		"active-lease":   genLease,
+		"active-counted": genCounted,
+		"cooling-lock":   genCool,
+		"cfg-res":        genCfg,
+		"eph-0499":       lastEph["eph-0499"],
+		"eph-0450":       lastEph["eph-0450"],
+	} {
+		if saved.LockGen[name] != wantGen {
+			t.Fatalf("downgrade safety violated: LockGen[%q]=%d, want %d", name, saved.LockGen[name], wantGen)
+		}
+	}
+
+	// Simulate an older binary that ignores/strips GenFloor on load:
+	// active/cooling/configured/recent locks MUST STILL never collide!
+	saved.GenFloor = 0
+	downgradedBytes, _ := json.Marshal(&saved)
+	downgradedState := filepath.Join(t.TempDir(), "state.json")
+	if err := os.WriteFile(downgradedState, downgradedBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cOld := newCoordinator(downgradedState, Options{
+		Now:      func() float64 { return now },
+		Mono:     func() float64 { return 1e6 },
+		Capacity: func() (float64, int64) { return 8, 16 * GiB },
+		Measure:  func() Sample { return Sample{Available: 16 * GiB} },
+		Alive:    func(int) bool { return true },
+		ProcessStart: func(pid int) string {
+			return fmt.Sprintf("s-%d", pid)
+		},
+	})
+	cOld.stderr = func(string, ...any) {}
+	// Re-taking active-plain or cfg-res or cooling-lock (after cool ends) gets strictly greater gen!
+	now += 60
+	if g := cOld.Handle(lockReq("a", "active-plain"))["gen"].(int64); g <= genPlain {
+		t.Fatalf("downgraded active-plain gen regressed: %d <= %d", g, genPlain)
+	}
+	if g := cOld.Handle(lockReq("a", "cooling-lock"))["gen"].(int64); g <= genCool {
+		t.Fatalf("downgraded cooling-lock gen regressed: %d <= %d", g, genCool)
+	}
+	if g := cOld.Handle(lockReq("a", "cfg-res"))["gen"].(int64); g <= genCfg {
+		t.Fatalf("downgraded cfg-res gen regressed: %d <= %d", g, genCfg)
+	}
+	if g := cOld.Handle(lockReq("a", "eph-0499"))["gen"].(int64); g <= lastEph["eph-0499"] {
+		t.Fatalf("downgraded recent eph-0499 gen regressed: %d <= %d", g, lastEph["eph-0499"])
+	}
+
+	// And on a normal restart (with GenFloor intact), even oldest compacted eph-0000 is strictly monotonic!
+	cNew := f.make(Options{})
+	if g := cNew.Handle(lockReq("a", "eph-0000"))["gen"].(int64); g <= lastEph["eph-0000"] {
+		t.Fatalf("restarted compacted eph-0000 gen regressed: %d <= %d", g, lastEph["eph-0000"])
+	}
+}
+
+func Test10WH_AsyncShutdownFlushStorm(t *testing.T) {
+	setConst(t, &HistoryMaxBytes, 1500)
+	setConst(t, &HistoryKeep, 3)
+
+	dir := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ready := make(chan struct{})
+	served := make(chan error, 1)
+	sock := filepath.Join(dir, "endpoint")
+	if !windows {
+		short, err := os.MkdirTemp("/tmp", "ac-storm-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(short) })
+		sock = filepath.Join(short, "s")
+	}
+
+	hangBlock := make(chan struct{})
+	defer close(hangBlock)
+	bs := &hangingBedsideSource{
+		snap: BedsideLiveSnapshot{
+			SampleTS:  time.Now(),
+			Connected: true,
+			CPUPct:    20,
+			HasCPU:    true,
+			Cores:     8,
+		},
+		block: hangBlock,
+	}
+	jt := true
+	baseG := runtime.NumGoroutine()
+	go func() {
+		served <- serveContext(ctx, sock, filepath.Join(dir, "state.json"), Options{
+			Measure:      func() Sample { return Sample{Busy: 0, Available: 64 * GiB} },
+			Capacity:     func() (float64, int64) { return 8, 64 * GiB },
+			CPUSeconds:   func(int) (float64, bool) { return 1.0, true },
+			TreePIDs:     func(pid int) []int { return []int{pid} },
+			ScopeMemory:  func(int) (int64, *int64, bool) { return 0, nil, false },
+			GPUSample:    func() (float64, bool) { return 0, false },
+			GPUStats:     func() (float64, int64, bool) { return 0, 0, false },
+			LeaseCgroups: func(int, bool) map[string]bool { return map[string]bool{} },
+			CgroupStats:  func(string) map[string]int64 { return nil },
+			DiskFree:     func(string) int64 { return 100 * GiB },
+			JobTelemetry: &jt,
+			Bedside:      bs,
+			ResizeAsync:  true,
+		}, ready)
+	}()
+	<-ready
+	stopped := false
+	defer func() {
+		if !stopped {
+			cancel()
+			<-served
+		}
+	}()
+
+	// Hold a large lease so long-pollers actually enter awaitChange.
+	holder, err := rawCall(m("op", "acquire", "agent", "holder", "pid", float64(os.Getpid()),
+		"cores", 8.0, "mem", gib(1), "label", "hold"), sock)
+	if err != nil || holder["state"] != "granted" {
+		t.Fatalf("holder acquire: %v %v", holder, err)
+	}
+	waiter, err := rawCall(m("op", "acquire", "agent", "waiter", "pid", float64(os.Getpid()),
+		"cores", 8.0, "mem", gib(1), "label", "wait"), sock)
+	if err != nil || waiter["state"] != "waiting" {
+		t.Fatalf("waiter acquire: %v %v", waiter, err)
+	}
+
+	// Launch 10 disconnecting long-poll clients + 8 concurrent RPC storm workers (send/acquire/release/status).
+	const msgWorkers = 8
+	const msgsPerWorker = 10
+	var sentCount atomic.Int64
+	var wg sync.WaitGroup
+	for i := 0; i < msgWorkers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			agent := fmt.Sprintf("storm-%d", idx)
+			for j := 0; j < msgsPerWorker; j++ {
+				if _, err := rawCall(m("op", "send", "agent", agent, "to", "all",
+					"text", fmt.Sprintf("m-%d-%d", idx, j)), sock); err == nil {
+					sentCount.Add(1)
+				}
+				// Trigger acquire+release churn to cause history rotations.
+				r, err := rawCall(m("op", "acquire", "agent", agent, "pid", float64(os.Getpid()),
+					"cores", 1.0, "mem", gib(1), "label", fmt.Sprintf("j-%d-%d", idx, j)), sock)
+				if err == nil && r["id"] != nil {
+					_, _ = rawCall(m("op", "release", "id", r["id"], "agent", agent, "code", 0.0), sock)
+				}
+				_, _ = rawCall(m("op", "status"), sock)
+			}
+		}(i)
+	}
+
+	// Open 10 raw long-poll sockets and drop them mid-wait.
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if windows {
+				var ep struct {
+					Port  int    `json:"port"`
+					Token string `json:"token"`
+				}
+				raw, err := os.ReadFile(sock)
+				if err != nil {
+					return
+				}
+				_ = json.Unmarshal(raw, &ep)
+				conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", ep.Port), 2*time.Second)
+				if err != nil {
+					return
+				}
+				req, _ := marshal(m("op", "poll", "id", waiter["id"], "wait", 15.0, "token", ep.Token))
+				_, _ = conn.Write(append(req, '\n'))
+				time.Sleep(30 * time.Millisecond)
+				_ = conn.Close()
+			} else {
+				conn, err := net.DialTimeout("unix", sock, 2*time.Second)
+				if err != nil {
+					return
+				}
+				req, _ := marshal(m("op", "poll", "id", waiter["id"], "wait", 15.0))
+				_, _ = conn.Write(append(req, '\n'))
+				time.Sleep(30 * time.Millisecond)
+				_ = conn.Close()
+			}
+		}()
+	}
+
+	wg.Wait()
+
+	// Shutdown cleanly while bedside may still be blocked; must finish promptly with zero data loss!
+	stopBegan := time.Now()
+	cancel()
+	stopped = true
+	if err := <-served; err != nil {
+		t.Fatalf("serveContext returned error: %v", err)
+	}
+	if took := time.Since(stopBegan); took > 3*time.Second {
+		t.Fatalf("clean shutdown stalled: %v", took)
+	}
+
+	// Verify zero lost messages on reload.
+	cCheck := newCoordinator(filepath.Join(dir, "state.json"), Options{
+		Measure:  func() Sample { return Sample{Available: 64 * GiB} },
+		Capacity: func() (float64, int64) { return 8, 64 * GiB },
+	})
+	cCheck.stderr = func(string, ...any) {}
+	if int64(len(cCheck.State.Messages)) < sentCount.Load() {
+		t.Fatalf("lost messages across async flush/shutdown: saved=%d sent=%d", len(cCheck.State.Messages), sentCount.Load())
+	}
+
+	// Verify history rotated cleanly and every readable event is valid JSON.
+	histPath := filepath.Join(dir, "history.jsonl")
+	events := readHistory(0, histPath)
+	if len(events) == 0 {
+		t.Fatal("expected history events after storm shutdown")
+	}
+	if !windows {
+		if _, err := os.Stat(histPath + ".1.zst"); err != nil {
+			t.Fatalf("expected compressed .1.zst after Flush: %v", err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, "agents.json")); err != nil {
+		t.Fatalf("expected agents.json after Flush: %v", err)
+	}
+
+	// Verify no leaked goroutines after shutdown.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if runtime.NumGoroutine() <= baseG+4 {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("leaked goroutines after storm shutdown: base=%d now=%d", baseG, runtime.NumGoroutine())
 }

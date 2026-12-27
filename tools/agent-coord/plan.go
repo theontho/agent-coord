@@ -376,14 +376,16 @@ func (c *Coordinator) planLineCached() map[*Lease]Planned {
 	if nLeases > 0 {
 		firstLease, lastLease = c.State.Leases[0], c.State.Leases[nLeases-1]
 	}
+	timeOK := now == c.planCacheAt || (c.coalesce && sec == c.planCacheSec)
 	if c.planCache != nil &&
 		c.planCacheGen == c.stateGen &&
-		c.planCacheSec == sec &&
+		timeOK &&
 		c.planCacheBusy == c.busy &&
 		c.planCacheHasAvail == hasAvail &&
 		c.planCacheAvail == avail &&
 		c.planCacheCores == cores &&
 		c.planCacheMem == mem &&
+		c.planCacheConfig == c.config &&
 		c.planCacheQueueLen == len(queue) &&
 		c.planCacheHead == head &&
 		c.planCacheLeaseLen == nLeases &&
@@ -394,12 +396,14 @@ func (c *Coordinator) planLineCached() map[*Lease]Planned {
 	plan := c.planLine(queue)
 	c.planCache = plan
 	c.planCacheGen = c.stateGen
+	c.planCacheAt = now
 	c.planCacheSec = sec
 	c.planCacheBusy = c.busy
 	c.planCacheHasAvail = hasAvail
 	c.planCacheAvail = avail
 	c.planCacheCores = cores
 	c.planCacheMem = mem
+	c.planCacheConfig = c.config
 	c.planCacheQueueLen = len(queue)
 	c.planCacheHead = head
 	c.planCacheLeaseLen = nLeases

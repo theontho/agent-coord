@@ -206,9 +206,7 @@ func (c *Coordinator) handle(req map[string]any) (out reply, staged int64) {
 	}
 	readOnly := (isReadOnlyOp(op) && !(op == "poll" && (truthy(req["scope_ready"]) || truthy(req["job_pid"])))) || isPeekInbox
 	if !readOnly {
-		if out["error"] == nil {
-			c.stateGen++
-		}
+		c.stateGen++
 		if c.admit() {
 			c.stateGen++
 		}
@@ -426,12 +424,58 @@ func (c *Coordinator) opAcquire(req map[string]any, agent string) reply {
 	if (lease.Pidfile != "" || lease.Unit != "") && !running {
 		return errorReply("PID files and units require an existing hold")
 	}
+	wanted, bad := portsWanted(req)
+	if bad != "" {
+		return errorReply("%s", bad)
+	}
+	// Probe ports BEFORE mutating any state (RunUnit resume, c.State.Next,
+	// c.State.Ports, Queue/Leases) because findPorts unlocks c.mu while running
+	// TCP bind probes. Re-verify all preconditions under c.mu afterward.
+	var portBase int
+	hasPortBase := false
+	if wanted > 0 && !running {
+		skipPortProbe := false
+		if !truthy(req["from_reservation"]) && c.tooBig(lease) != "" {
+			skipPortProbe = true
+		}
+		if !skipPortProbe && lease.RunUnit != "" {
+			for _, existing := range c.State.Queue {
+				if existing.RunUnit == lease.RunUnit {
+					skipPortProbe = true
+					break
+				}
+			}
+			if !skipPortProbe {
+				for _, existing := range c.State.Leases {
+					if existing.RunUnit == lease.RunUnit {
+						skipPortProbe = true
+						break
+					}
+				}
+			}
+		}
+		if !skipPortProbe {
+			var err string
+			portBase, err = c.findPorts(wanted)
+			if err != "" {
+				return errorReply("%s", err)
+			}
+			hasPortBase = true
+		}
+	}
+	releaseProbedPort := func() {
+		if hasPortBase {
+			c.notePortFreed(portBase)
+			hasPortBase = false
+		}
+	}
 	if unit := lease.RunUnit; unit != "" {
 		for _, existing := range append(append([]*Lease{}, c.State.Queue...), c.State.Leases...) {
 			if existing.RunUnit != unit {
 				continue
 			}
 			if c.holderAlive(existing.PID, existing.PIDStart) {
+				releaseProbedPort()
 				return errorReply("unit %s already has a live lease", unit)
 			}
 			missing := c.now()
@@ -443,6 +487,7 @@ func (c *Coordinator) opAcquire(req map[string]any, agent string) reply {
 				break
 			}
 			if !sameRun(existing, lease) {
+				releaseProbedPort()
 				return errorReply("unit %s has a different pending registration; release it first", unit)
 			}
 			for _, name := range sortedKeys(existing.PhaseLocks) {
@@ -456,35 +501,44 @@ func (c *Coordinator) opAcquire(req map[string]any, agent string) reply {
 			if c.peakCPU != nil {
 				delete(c.peakCPU.Secs, existing.ID)
 			}
+			releaseProbedPort()
 			c.log("resumed", existing, nil)
 			return c.withID(existing.ID)
 		}
 	}
-	if wanted, bad := portsWanted(req); bad != "" {
-		return errorReply("%s", bad)
-	} else if wanted > 0 && !running {
-		// Set aside now (a refusal below leaves it to sweepPorts); freed when the lease ends.
-		// findPorts unlocks c.mu while probing TCP binds, so assign lease.ID after it returns.
-		base, err := c.findPorts(wanted)
+	// If an expired RunUnit was just pruned above, we skipped probing earlier; probe now (still before mutating Next/Ports).
+	if wanted > 0 && !running && !hasPortBase {
+		if !truthy(req["from_reservation"]) {
+			if tooBig := c.tooBig(lease); tooBig != "" {
+				return errorReply("asks for %s", tooBig)
+			}
+		}
+		var err string
+		portBase, err = c.findPorts(wanted)
 		if err != "" {
 			return errorReply("%s", err)
 		}
-		now = c.now()
-		lease.ID = fmt.Sprintf("L%d", c.State.Next)
-		lease.Asked = now
-		if lease.Scope != "" {
-			lease.Scope = scopeFor(lease)
+		hasPortBase = true
+	}
+	now = c.now()
+	lease.ID = fmt.Sprintf("L%d", c.State.Next)
+	lease.Asked = now
+	if lease.Scope != "" {
+		lease.Scope = scopeFor(lease)
+	}
+	if !truthy(req["from_reservation"]) {
+		if tooBig := c.tooBig(lease); tooBig != "" && !running {
+			releaseProbedPort()
+			return errorReply("asks for %s", tooBig)
 		}
-		c.State.Ports = append(c.State.Ports, &PortBlock{Base: base, Count: wanted, Agent: agent, Lease: lease.ID,
+	}
+	if hasPortBase {
+		c.State.Ports = append(c.State.Ports, &PortBlock{Base: portBase, Count: wanted, Agent: agent, Lease: lease.ID,
 			Cwd: lease.Cwd, Since: round(now, 1)})
 	}
 	c.State.Next++
 	if truthy(req["from_reservation"]) {
 		return c.fromReservation(lease, valueText(req["from_reservation"]), running)
-	}
-	tooBig := c.tooBig(lease)
-	if tooBig != "" && !running {
-		return errorReply("asks for %s", tooBig)
 	}
 	if running {
 		// A job already running: record it as it is (it isn't asking to

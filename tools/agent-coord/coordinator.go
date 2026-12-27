@@ -123,6 +123,11 @@ type cpuEstCacheEntry struct {
 	ok    bool
 }
 
+type portRange struct {
+	base  int
+	count int
+}
+
 // Coordinator holds all state, guarded by one lock; saved to the state file
 // on every change.
 type Coordinator struct {
@@ -201,6 +206,7 @@ type Coordinator struct {
 	bedside             BedsideSource
 	bedsideProcAt       float64
 	bedsideProcInFlight atomic.Bool
+	bedsideWG           sync.WaitGroup
 
 	pending   []pendingJob
 	jobsMonth string
@@ -215,6 +221,7 @@ type Coordinator struct {
 	learnedAt       time.Time // last saved
 	learnedWriteMu  sync.Mutex
 	learnedSaving   bool
+	learnedWG       sync.WaitGroup
 	allLabelsMedian float64
 	allLabelsValid  bool
 	allLabelsHas    bool
@@ -230,16 +237,19 @@ type Coordinator struct {
 	lastAdmitAvail    int64
 	lastAdmitCores    float64
 	lastAdmitMem      int64
+	lastAdmitConfig   *ElasticConfig
 	hasAdmitted       bool
 
 	planCache           map[*Lease]Planned
 	planCacheGen        uint64
+	planCacheAt         float64
 	planCacheSec        int64
 	planCacheBusy       float64
 	planCacheHasAvail   bool
 	planCacheAvail      int64
 	planCacheCores      float64
 	planCacheMem        int64
+	planCacheConfig     *ElasticConfig
 	planCacheQueueLen   int
 	planCacheHead       *Lease
 	planCacheLeaseLen   int
@@ -255,6 +265,7 @@ type Coordinator struct {
 	roSnapAvail    int64
 	roSnapCores    float64
 	roSnapMem      int64
+	roSnapConfig   *ElasticConfig
 	roSnapLeaseLen int
 	roSnapFirst    *Lease
 	roSnapLast     *Lease
@@ -263,10 +274,16 @@ type Coordinator struct {
 	rotMu sync.Mutex
 	rotWG sync.WaitGroup
 
-	// Port allocation cursor & short-TTL externally-busy base cache (ports.go).
+	// Port allocation cursor, short-TTL externally-busy cache, and in-flight
+	// unlocked probe reservations (ports.go).
 	portCursor    int
 	portPoolCfg   PortConfig
 	busyPortBases map[int]float64
+	probingPorts  map[uint64]portRange
+	probingSeq    uint64
+
+	// In-memory timestamps of recent LockGen activity for LRU compaction (locks.go).
+	lockGenUsedAt map[string]float64
 
 	// Learned sizes and measured disk growth (sizing.go).
 	diskSamples map[runKey]map[string][]sizeSample // disk growth per mount
@@ -629,11 +646,12 @@ func (c *Coordinator) recordAdmitState() {
 	}
 	c.lastAdmitCores = cores
 	c.lastAdmitMem = mem
+	c.lastAdmitConfig = c.config
 	c.hasAdmitted = true
 }
 
 func (c *Coordinator) admitStateFresh(now float64) bool {
-	if !c.hasAdmitted || c.stateGen != c.lastAdmitGen || c.busy != c.lastAdmitBusy {
+	if !c.hasAdmitted || c.stateGen != c.lastAdmitGen || c.busy != c.lastAdmitBusy || c.config != c.lastAdmitConfig {
 		return false
 	}
 	if (c.available != nil) != c.lastAdmitHasAvail {
@@ -674,6 +692,7 @@ func (c *Coordinator) roSnapshot() *leaseSnapshot {
 		c.roSnapAvail == avail &&
 		c.roSnapCores == cores &&
 		c.roSnapMem == mem &&
+		c.roSnapConfig == c.config &&
 		c.roSnapLeaseLen == nLeases &&
 		c.roSnapFirst == first &&
 		c.roSnapLast == last {
@@ -690,6 +709,7 @@ func (c *Coordinator) roSnapshot() *leaseSnapshot {
 	c.roSnapAvail = avail
 	c.roSnapCores = cores
 	c.roSnapMem = mem
+	c.roSnapConfig = c.config
 	c.roSnapLeaseLen = nLeases
 	c.roSnapFirst = first
 	c.roSnapLast = last
@@ -970,7 +990,7 @@ func (c *Coordinator) appendHistory(e map[string]any) {
 	}
 	line, err := json.Marshal(e)
 	if err == nil {
-		if c.coalesce {
+		if c.coalesce && !windows {
 			err = c.appendRotatedAsync(c.historyFile, line)
 		} else {
 			err = appendRotated(c.historyFile, line)
@@ -987,8 +1007,9 @@ func (c *Coordinator) appendRotatedAsync(path string, line []byte) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	if st, err := os.Stat(path); err == nil && st.Size() >= HistoryMaxBytes && HistoryKeep > 0 {
-		for n := HistoryKeep; n >= 2; n-- {
+	keep := HistoryKeep
+	if st, err := os.Stat(path); err == nil && st.Size() >= HistoryMaxBytes && keep > 0 {
+		for n := keep; n >= 2; n-- {
 			src, ext := findRotatedSlot(path, n-1)
 			if src == "" {
 				continue
@@ -1009,7 +1030,7 @@ func (c *Coordinator) appendRotatedAsync(path string, line []byte) error {
 			c.rotWG.Add(1)
 			go func() {
 				defer c.rotWG.Done()
-				c.compressRotatedSlotAsync(path, origMtime, origInfo)
+				c.compressRotatedSlotAsync(path, origMtime, origInfo, keep)
 			}()
 		}
 	}
@@ -1022,23 +1043,59 @@ func (c *Coordinator) appendRotatedAsync(path string, line []byte) error {
 	return err
 }
 
-func (c *Coordinator) compressRotatedSlotAsync(path string, origMtime time.Time, origInfo os.FileInfo) {
+func compressReaderZstd(in io.Reader, dstPath string) error {
+	out, err := os.OpenFile(dstPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	zw, err := zstd.NewWriter(out, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderConcurrency(1))
+	if err != nil {
+		out.Close()
+		_ = os.Remove(dstPath)
+		return err
+	}
+	if _, err := io.Copy(zw, in); err != nil {
+		zw.Close()
+		out.Close()
+		_ = os.Remove(dstPath)
+		return err
+	}
+	if err := zw.Close(); err != nil {
+		out.Close()
+		_ = os.Remove(dstPath)
+		return err
+	}
+	return out.Close()
+}
+
+func (c *Coordinator) compressRotatedSlotAsync(path string, origMtime time.Time, origInfo os.FileInfo, keep int) {
 	c.rotMu.Lock()
 	defer c.rotMu.Unlock()
-	// Locate the uncompressed file matching origInfo across slots 1..HistoryKeep.
-	var srcPath string
-	for n := 1; n <= HistoryKeep; n++ {
+	// Open the exact inode under c.mu so concurrent rotations shifting .1 -> .2
+	// cannot race with open().
+	c.mu.Lock()
+	var srcFile *os.File
+	for n := 1; n <= keep; n++ {
 		cand := fmt.Sprintf("%s.%d", path, n)
-		if st, err := os.Stat(cand); err == nil && os.SameFile(st, origInfo) {
-			srcPath = cand
+		f, err := os.Open(cand)
+		if err != nil {
+			continue
+		}
+		st, err := f.Stat()
+		if err == nil && os.SameFile(st, origInfo) {
+			srcFile = f
 			break
 		}
+		_ = f.Close()
 	}
-	if srcPath == "" {
+	c.mu.Unlock()
+	if srcFile == nil {
 		return
 	}
 	tmpZst := fmt.Sprintf("%s.zst.async.%d.tmp", path, time.Now().UnixNano())
-	if err := compressFileZstd(srcPath, tmpZst); err != nil {
+	err := compressReaderZstd(srcFile, tmpZst)
+	_ = srcFile.Close()
+	if err != nil {
 		_ = os.Remove(tmpZst)
 		return
 	}
@@ -1047,7 +1104,7 @@ func (c *Coordinator) compressRotatedSlotAsync(path string, origMtime time.Time,
 	// Re-verify which slot holds origInfo under c.mu before swapping .N -> .N.zst.
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for n := 1; n <= HistoryKeep; n++ {
+	for n := 1; n <= keep; n++ {
 		cand := fmt.Sprintf("%s.%d", path, n)
 		if st, err := os.Stat(cand); err == nil && os.SameFile(st, origInfo) {
 			dst := fmt.Sprintf("%s.%d.zst", path, n)
@@ -1969,6 +2026,7 @@ func (c *Coordinator) refreshTracking(stamp float64) {
 		}
 	}
 	if changed {
+		c.stateGen++
 		c.save()
 		c.syncExitWatches()
 	}
@@ -2188,6 +2246,16 @@ func (c *Coordinator) recentFootprint(pid int) (int64, bool) {
 // Flush saves everything still pending (the state, including agents' last
 // seen times, and what was learned); the service calls it on the way out.
 func (c *Coordinator) Flush() {
+	c.mu.Lock()
+	stopping := c.stopping
+	c.mu.Unlock()
+	if stopping != nil {
+		select {
+		case <-stopping:
+			c.bedsideWG.Wait()
+		default:
+		}
+	}
 	if c.memoryOnly {
 		return
 	}

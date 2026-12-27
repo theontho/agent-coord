@@ -693,6 +693,7 @@ func (c *Coordinator) reloadDiskPool() {
 		}
 	}
 	c.State.DiskPool = &loaded
+	c.stateGen++
 }
 
 func (c *Coordinator) diskPoolManifestPath() string {
@@ -728,6 +729,9 @@ func (c *Coordinator) sweepDiskSlots() bool {
 			c.slotsToClean.Store(true)
 			changed = true
 		}
+	}
+	if changed {
+		c.stateGen++
 	}
 	return changed
 }
@@ -770,6 +774,7 @@ func (c *Coordinator) cleanDiskSlots() {
 				for _, s := range pool.Slots {
 					if s.Name == name && s.State == "cleaning" {
 						s.State = "free"
+						c.stateGen++
 					}
 				}
 			}
