@@ -810,20 +810,14 @@ func TestScanAgentStorageCacheHitMtimeInvalidationAndExpiry(t *testing.T) {
 		t.Fatalf("after p2 mtime change = (%d files, %d bytes), want (5, 4600)", rep3.TotalFiles, rep3.TotalBytes)
 	}
 
-	// 4. Advance clock past storageCacheTTL (60s): report TTL expires, while
-	// 24h dir memos remain valid and avoid a full 200k-file re-walk.
+	// 4. Advance clock past storageCacheTTL (60s): report expiry refreshes
+	// file-size totals for dirs with DirectFiles > 0 and picks up the 500
+	// in-place bytes appended to p1/a.jsonl earlier, while DirectFiles == 0
+	// topology memos remain valid for 24h.
 	curNow = curNow.Add(61 * time.Second)
-	rep4a := ScanAgentStorage(home, 10000)
-	if rep4a.TotalFiles != 5 || rep4a.TotalBytes != 4600 {
-		t.Fatalf("past report TTL within dir-memo TTL = (%d files, %d bytes), want (5, 4600)", rep4a.TotalFiles, rep4a.TotalBytes)
-	}
-
-	// 4b. Advance clock past storageDirMemoTTL (24h): dir-memo expiry forces a
-	// full re-walk and picks up the 500 in-place bytes appended to p1/a.jsonl.
-	curNow = curNow.Add(storageDirMemoTTL + time.Second)
 	rep4 := ScanAgentStorage(home, 10000)
 	if rep4.TotalFiles != 5 || rep4.TotalBytes != 5100 {
-		t.Fatalf("after dir-memo TTL expiry = (%d files, %d bytes), want (5, 5100)", rep4.TotalFiles, rep4.TotalBytes)
+		t.Fatalf("after TTL expiry = (%d files, %d bytes), want (5, 5100)", rep4.TotalFiles, rep4.TotalBytes)
 	}
 
 	// 5. Remove .jsonl-named directory and ensure mtime invalidation drops it.

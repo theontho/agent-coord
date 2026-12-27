@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -587,7 +588,7 @@ func Test10WHW2_StorageSingleDirChangeSkipsUnchangedAgentsAndUpdatesBytes(t *tes
 	}
 }
 
-func Test10WHW2_StoragePast60sReusesDirMemosAnd24hExpires(t *testing.T) {
+func Test10WHW2_StoragePast60sRefreshesFileBytesAndReuses24hTopology(t *testing.T) {
 	home, wantFiles, wantBytes, claudeMutDir := makeLargeStorageTree(t, 15, 3)
 	stateDir := t.TempDir()
 	t.Setenv("HOME", home)
@@ -605,9 +606,13 @@ func Test10WHW2_StoragePast60sReusesDirMemosAnd24hExpires(t *testing.T) {
 	}
 
 	dirsPath := filepath.Join(stateDir, "storage-dirs.bin.zst")
-	dirsInfoBefore, err := os.Stat(dirsPath)
-	if err != nil {
-		t.Fatal(err)
+	dc0 := loadStorageDirs(dirsPath)
+	if dc0 == nil {
+		t.Fatal("expected storage-dirs.bin.zst to load")
+	}
+	parentGrp := filepath.Dir(claudeMutDir) // DirectFiles == 0 container dir
+	if memo, ok := dc0.Dirs[parentGrp]; !ok || memo.DirectFiles != 0 {
+		t.Fatalf("expected %q to have DirectFiles==0 memo, got ok=%v memo=%+v", parentGrp, ok, memo)
 	}
 
 	// Append +555 bytes in-place without changing dir mtime.
@@ -628,26 +633,81 @@ func Test10WHW2_StoragePast60sReusesDirMemosAnd24hExpires(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Advance +65s (past 60s report TTL, well inside 24h dir-memo TTL):
-	// dir memos must still be reused AND storage-dirs.bin.zst must NOT be rewritten.
-	curNow = curNow.Add(65 * time.Second)
-	rep2 := ScanAgentStorage(home, 100000)
-	if rep2.TotalFiles != wantFiles || rep2.TotalBytes != wantBytes {
-		t.Fatalf("past-60s = (%d, %d), want cached dir-memo (%d, %d)", rep2.TotalFiles, rep2.TotalBytes, wantFiles, wantBytes)
+	// Within 60s report TTL: cached bytes are served (in-place append not yet seen).
+	curNow = curNow.Add(10 * time.Second)
+	repWithin := ScanAgentStorage(home, 100000)
+	if repWithin.TotalFiles != wantFiles || repWithin.TotalBytes != wantBytes {
+		t.Fatalf("within-60s = (%d, %d), want (%d, %d)", repWithin.TotalFiles, repWithin.TotalBytes, wantFiles, wantBytes)
 	}
-	dirsInfoAfter, err := os.Stat(dirsPath)
+
+	// Advance past 60s report TTL (well inside 24h dir-memo TTL):
+	// DirectFiles > 0 dirs refresh file-size totals and pick up +555 in-place bytes,
+	// while DirectFiles == 0 container dirs keep their original 24h topology CachedAt.
+	curNow = curNow.Add(55 * time.Second)
+	rep2 := ScanAgentStorage(home, 100000)
+	if rep2.TotalFiles != wantFiles || rep2.TotalBytes != wantBytes+555 {
+		t.Fatalf("past-60s = (%d, %d), want (%d, %d)", rep2.TotalFiles, rep2.TotalBytes, wantFiles, wantBytes+555)
+	}
+	resetStorageCacheMemForTest()
+	dcAfter65 := loadStorageDirs(dirsPath)
+	if dcAfter65 == nil {
+		t.Fatal("expected storage-dirs.bin.zst after 65s refresh")
+	}
+	if dcAfter65.Dirs[parentGrp].CachedAt != dc0.Dirs[parentGrp].CachedAt {
+		t.Fatalf("expected DirectFiles==0 topology memo %q CachedAt (%d) to stay reused across 60s refresh, got %d",
+			parentGrp, dc0.Dirs[parentGrp].CachedAt, dcAfter65.Dirs[parentGrp].CachedAt)
+	}
+	if dcAfter65.Dirs[claudeMutDir].CachedAt != curNow.Unix() {
+		t.Fatalf("expected DirectFiles>0 memo %q CachedAt updated to %d, got %d",
+			claudeMutDir, curNow.Unix(), dcAfter65.Dirs[claudeMutDir].CachedAt)
+	}
+
+	// Rolling partial refresh: mutate claude at +40s (bumping report CachedAt),
+	// append in-place to codex, then mutate claude again at +40s (total +80s
+	// since codex was last scanned): codex must still refresh once its own 60s
+	// file-dir TTL expires, not stay starved across rolling claude updates.
+	codexDir := filepath.Join(home, ".codex", "sessions", "grp-00", "sess-0000")
+	codexInfo, err := os.Lstat(codexDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !sameUsageFile(dirsInfoBefore, dirsInfoAfter) {
-		t.Fatalf("expected storage-dirs.bin.zst NOT to be rewritten when 0 dirs changed during >60s refresh")
+	cf, err := os.OpenFile(filepath.Join(codexDir, "log-00.jsonl"), os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cf.Write(make([]byte, 222)); err != nil {
+		_ = cf.Close()
+		t.Fatal(err)
+	}
+	_ = cf.Close()
+	_ = os.Chtimes(codexDir, codexInfo.ModTime(), codexInfo.ModTime())
+
+	curNow = curNow.Add(40 * time.Second)
+	writeSizedFile(t, filepath.Join(claudeMutDir, "roll-1.jsonl"), 100)
+	_ = os.Chtimes(claudeMutDir, curNow, curNow)
+	repRoll1 := ScanAgentStorage(home, 100000)
+	if repRoll1.TotalBytes != wantBytes+555+100 {
+		t.Fatalf("roll1 bytes = %d, want %d (codex still within 60s)", repRoll1.TotalBytes, wantBytes+555+100)
 	}
 
-	// Advance past 24h dir-memo TTL: full walk must pick up the +555 in-place bytes.
+	curNow = curNow.Add(40 * time.Second) // 80s since codex was scanned
+	writeSizedFile(t, filepath.Join(claudeMutDir, "roll-2.jsonl"), 100)
+	_ = os.Chtimes(claudeMutDir, curNow, curNow)
+	repRoll2 := ScanAgentStorage(home, 100000)
+	if repRoll2.TotalBytes != wantBytes+555+100+100+222 {
+		t.Fatalf("roll2 bytes = %d, want %d (codex 60s file-dir refresh)", repRoll2.TotalBytes, wantBytes+555+100+100+222)
+	}
+
+	// Advance past 24h dir-memo TTL: container topology memos also expire and refresh.
 	curNow = curNow.Add(24*time.Hour + time.Second)
 	rep3 := ScanAgentStorage(home, 100000)
-	if rep3.TotalFiles != wantFiles || rep3.TotalBytes != wantBytes+555 {
-		t.Fatalf("past-24h = (%d, %d), want (%d, %d)", rep3.TotalFiles, rep3.TotalBytes, wantFiles, wantBytes+555)
+	if rep3.TotalFiles != wantFiles+2 || rep3.TotalBytes != wantBytes+555+100+100+222 {
+		t.Fatalf("past-24h = (%d, %d), want (%d, %d)", rep3.TotalFiles, rep3.TotalBytes, wantFiles+2, wantBytes+555+100+100+222)
+	}
+	resetStorageCacheMemForTest()
+	dcAfter24h := loadStorageDirs(dirsPath)
+	if dcAfter24h == nil || dcAfter24h.Dirs[parentGrp].CachedAt != curNow.Unix() {
+		t.Fatalf("expected 24h expiry to refresh %q CachedAt to %d", parentGrp, curNow.Unix())
 	}
 }
 
@@ -748,6 +808,61 @@ func Test10WHW2_StorageCorruptAndTruncatedCacheFiles(t *testing.T) {
 	badPrefRaw = binary.AppendUvarint(badPrefRaw, 1)
 	badPrefRaw = append(badPrefRaw, 'a', 0, 0, 0, 0, 0)
 
+	// Crafted payload with totalSubdirs = 1<<63 (uint64 multiplication wrap).
+	var wrapSubdirsRaw []byte
+	wrapSubdirsRaw = append(wrapSubdirsRaw, storageDirCacheMagic...)
+	wrapSubdirsRaw = append(wrapSubdirsRaw, storageDirCacheVersion)
+	wrapSubdirsRaw = binary.AppendUvarint(wrapSubdirsRaw, 0)     // count=0
+	wrapSubdirsRaw = binary.AppendUvarint(wrapSubdirsRaw, 1<<63) // wraps *2 to 0
+	wrapSubdirsRaw = binary.AppendVarint(wrapSubdirsRaw, curNow.Unix())
+
+	// Crafted payload with huge fake entry count (1<<63).
+	var wrapCountRaw []byte
+	wrapCountRaw = append(wrapCountRaw, storageDirCacheMagic...)
+	wrapCountRaw = append(wrapCountRaw, storageDirCacheVersion)
+	wrapCountRaw = binary.AppendUvarint(wrapCountRaw, 1<<63)
+	wrapCountRaw = binary.AppendUvarint(wrapCountRaw, 0)
+	wrapCountRaw = binary.AppendVarint(wrapCountRaw, curNow.Unix())
+
+	// Crafted payload with prefix expansion bomb (10,000 entries sharing 8 KiB
+	// prefix -> ~80 MiB keyArena from a ~100 KiB raw payload).
+	var prefixBombRaw []byte
+	prefixBombRaw = append(prefixBombRaw, storageDirCacheMagic...)
+	prefixBombRaw = append(prefixBombRaw, storageDirCacheVersion)
+	const bombEntries = 10000
+	const bombPrefix = 8192
+	prefixBombRaw = binary.AppendUvarint(prefixBombRaw, bombEntries)
+	prefixBombRaw = binary.AppendUvarint(prefixBombRaw, 0)
+	prefixBombRaw = binary.AppendVarint(prefixBombRaw, curNow.Unix())
+	bigPrefix := strings.Repeat("/a", bombPrefix/2)
+	prefixBombRaw = binary.AppendUvarint(prefixBombRaw, 0)
+	prefixBombRaw = binary.AppendUvarint(prefixBombRaw, uint64(len(bigPrefix)))
+	prefixBombRaw = append(prefixBombRaw, bigPrefix...)
+	prefixBombRaw = binary.AppendVarint(prefixBombRaw, 1000)
+	prefixBombRaw = binary.AppendUvarint(prefixBombRaw, 0)
+	prefixBombRaw = binary.AppendUvarint(prefixBombRaw, 0)
+	prefixBombRaw = binary.AppendVarint(prefixBombRaw, 0)
+	prefixBombRaw = binary.AppendUvarint(prefixBombRaw, 0)
+	for i := 1; i < bombEntries; i++ {
+		suf := fmt.Sprintf("d%04d", i)
+		prefixBombRaw = binary.AppendUvarint(prefixBombRaw, uint64(len(bigPrefix)-len(suf)))
+		prefixBombRaw = binary.AppendUvarint(prefixBombRaw, uint64(len(suf)))
+		prefixBombRaw = append(prefixBombRaw, suf...)
+		prefixBombRaw = binary.AppendVarint(prefixBombRaw, 0)
+		prefixBombRaw = binary.AppendUvarint(prefixBombRaw, 0)
+		prefixBombRaw = binary.AppendUvarint(prefixBombRaw, 0)
+		prefixBombRaw = binary.AppendVarint(prefixBombRaw, 0)
+		prefixBombRaw = binary.AppendUvarint(prefixBombRaw, 0)
+	}
+
+	validEncoded, err := encodeStorageDirs(map[string]storageDirMemo{
+		filepath.Join(home, ".claude"): {MtimeNS: 1, CachedAt: curNow.Unix()},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	truncEncoded := append([]byte(nil), validEncoded[:max(1, len(validEncoded)/2)]...)
+
 	corruptDirPayloads := [][]byte{
 		{},
 		[]byte("not-zstd-at-all"),
@@ -756,6 +871,10 @@ func Test10WHW2_StorageCorruptAndTruncatedCacheFiles(t *testing.T) {
 		enc.EncodeAll(badSubRaw, nil),
 		enc.EncodeAll(fakeCountRaw, nil),
 		enc.EncodeAll(badPrefRaw, nil),
+		enc.EncodeAll(wrapSubdirsRaw, nil),
+		enc.EncodeAll(wrapCountRaw, nil),
+		enc.EncodeAll(prefixBombRaw, nil),
+		truncEncoded,
 	}
 	for idx, payload := range corruptDirPayloads {
 		if _, err := decodeStorageDirs(payload); err == nil {
@@ -763,19 +882,45 @@ func Test10WHW2_StorageCorruptAndTruncatedCacheFiles(t *testing.T) {
 		}
 	}
 
-	// 2. End-to-end resilience: corrupt both files in every combination and verify
+	// 2. End-to-end resilience: corrupt/legacy both files (including oversized
+	// "dc" in report JSON paired with a tiny valid dir cache) and verify
 	// ScanAgentStorage silently falls back to cold walk and rebuilds clean cache.
+	specs := agentStorageSpecs(home)
+	sig := buildStorageSpecsSignature(home, 100000, specs)
+	oversizedDC, _ := json.Marshal(&storageCacheFile{
+		Version: storageCacheVersion,
+		Reports: map[string]storageReportMemo{
+			sig: {
+				Report:   AgentStorageReport{TotalFiles: 1, TotalBytes: 1},
+				CachedAt: curNow.Unix(),
+				Agents: map[string]storageAgentReportMemo{
+					"claude": {
+						Paths:    specs[0].paths,
+						DirCount: math.MaxInt32,
+						DirHash:  1,
+						Complete: true,
+					},
+				},
+			},
+		},
+	})
 	badReports := []string{
 		`{`,
 		`{"version":2,"dirs":{},"reports":{}}`,
+		`{"version":3,"dirs":{},"reports":{}}`,
 		`{"version":999,"reports":{}}`,
+		string(oversizedDC),
 	}
 	for i, badRep := range badReports {
 		resetStorageCacheMemForTest()
 		if err := os.WriteFile(reportPath, []byte(badRep), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(dirsPath, corruptDirPayloads[i%len(corruptDirPayloads)], 0o600); err != nil {
+		dirPayload := corruptDirPayloads[i%len(corruptDirPayloads)]
+		if i == len(badReports)-1 {
+			dirPayload = validEncoded // pair oversized dc with valid tiny dir cache
+		}
+		if err := os.WriteFile(dirsPath, dirPayload, 0o600); err != nil {
 			t.Fatal(err)
 		}
 		got := ScanAgentStorage(home, 100000)
@@ -845,6 +990,67 @@ func Test10WHW2_StorageMaxWalkFilesBudgetDeterminism(t *testing.T) {
 	}
 	if len(burst.Entries) != 8 {
 		t.Fatalf("expected all 8 agents represented fairly after burst, got %d", len(burst.Entries))
+	}
+}
+
+func Test10WHW2_StoragePausedMultiRoundFinalizesDirMemoAndReport(t *testing.T) {
+	home := t.TempDir()
+	stateDir := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("AGENT_METER_STATE_DIR", stateDir)
+
+	curNow := time.Unix(1_797_300_000, 0)
+	setConst(t, &storageNowFn, func() time.Time { return curNow })
+	setConst(t, &storageCacheTTL, 60*time.Second)
+
+	// Two agents with flat files: claude has 80 files, codex has 1 file, cap=100.
+	// Round 1 gives 50 to each: claude pauses at 50, codex finishes at 1;
+	// Round 2 finishes claude's remaining 30 files (total 81 < 100).
+	claudeDir := filepath.Join(home, ".claude", "projects")
+	codexDir := filepath.Join(home, ".codex", "sessions")
+	var wantBytes int64
+	for i := 0; i < 80; i++ {
+		writeSizedFile(t, filepath.Join(claudeDir, fmt.Sprintf("f-%02d.jsonl", i)), 100)
+		wantBytes += 100
+	}
+	writeSizedFile(t, filepath.Join(codexDir, "c.jsonl"), 250)
+	wantBytes += 250
+
+	rep1 := ScanAgentStorage(home, 100)
+	if rep1.Truncated || rep1.TotalFiles != 81 || rep1.TotalBytes != wantBytes {
+		t.Fatalf("scan1 = (%d, %d, trunc=%v), want (81, %d, false)", rep1.TotalFiles, rep1.TotalBytes, rep1.Truncated, wantBytes)
+	}
+
+	// Verify both the dir memo for claudeDir AND the report snapshot were persisted.
+	resetStorageCacheMemForTest()
+	dc := loadStorageDirs(filepath.Join(stateDir, "storage-dirs.bin.zst"))
+	if dc == nil {
+		t.Fatal("expected storage-dirs.bin.zst to exist")
+	}
+	memo, ok := dc.Dirs[claudeDir]
+	if !ok || memo.DirectFiles != 80 || memo.DirectBytes != 8000 {
+		t.Fatalf("expected finalized memo for %q (80, 8000), got ok=%v memo=%+v", claudeDir, ok, memo)
+	}
+	cf := loadStorageCache(filepath.Join(stateDir, "storage-cache.json"))
+	if cf == nil || len(cf.Reports) != 1 {
+		t.Fatalf("expected cached report in storage-cache.json, got %+v", cf)
+	}
+
+	// Append in-place while preserving dir mtimes; within TTL, scan2 must hit cache.
+	cInfo, _ := os.Lstat(claudeDir)
+	f, err := os.OpenFile(filepath.Join(claudeDir, "f-00.jsonl"), os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.Write(make([]byte, 333))
+	_ = f.Close()
+	_ = os.Chtimes(claudeDir, cInfo.ModTime(), cInfo.ModTime())
+
+	curNow = curNow.Add(5 * time.Second)
+	rep2 := ScanAgentStorage(home, 100)
+	if rep2.TotalFiles != 81 || rep2.TotalBytes != wantBytes {
+		t.Fatalf("expected warm cache hit (%d, %d), got (%d, %d)", 81, wantBytes, rep2.TotalFiles, rep2.TotalBytes)
 	}
 }
 
