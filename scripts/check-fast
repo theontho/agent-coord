@@ -1,0 +1,379 @@
+#!/usr/bin/env bash
+# check-fast [TARGET...]: run pre-push static, format, vet, and lint checks
+# in parallel across independent repo targets with buffered output.
+set -euo pipefail
+
+STATICCHECK_VERSION="v0.8.2"
+ACTIONLINT_VERSION="v1.7.12"
+
+usage() {
+  cat <<'EOF'
+Usage: scripts/check-fast [TARGET...]
+
+Run pre-push format, cross-OS go vet, staticcheck, shellcheck, and actionlint
+checks in parallel with buffered, non-interleaved output.
+
+Targets (default: all):
+  agent-coord     gofmt, cross-OS go vet (darwin/linux/windows), staticcheck
+  agent-meter     gofmt, cross-OS go vet (darwin/linux/windows), staticcheck
+  pr-coordinator  gofmt, cross-OS go vet (darwin/linux/windows + integration), staticcheck
+  scripts         shellcheck -S warning on repo shell scripts, actionlint on workflows
+  all             run all targets above
+
+Options:
+  -h, --help      show this help and exit
+
+Environment:
+  STATICCHECK_BIN override staticcheck binary path
+  ACTIONLINT_BIN  override actionlint binary path
+EOF
+}
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+
+targets=()
+while (( $# > 0 )); do
+  case "$1" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    agent-coord|agent-meter|pr-coordinator|scripts|all)
+      targets+=("$1")
+      shift
+      ;;
+    *)
+      printf 'unknown argument: %s\n\n' "$1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+if (( ${#targets[@]} == 0 )); then
+  targets=(all)
+fi
+
+want_agent_coord=0
+want_agent_meter=0
+want_pr_coordinator=0
+want_scripts=0
+
+for t in "${targets[@]}"; do
+  case "$t" in
+    all)
+      want_agent_coord=1
+      want_agent_meter=1
+      want_pr_coordinator=1
+      want_scripts=1
+      ;;
+    agent-coord)
+      want_agent_coord=1
+      ;;
+    agent-meter)
+      want_agent_meter=1
+      ;;
+    pr-coordinator)
+      want_pr_coordinator=1
+      ;;
+    scripts)
+      want_scripts=1
+      ;;
+  esac
+done
+
+want_go=0
+if (( want_agent_coord || want_agent_meter || want_pr_coordinator )); then
+  want_go=1
+fi
+
+go_bin_dir() {
+  local gobin gopath
+  gobin=$(go env GOBIN 2>/dev/null || true)
+  if [[ -n $gobin ]]; then
+    printf '%s\n' "$gobin"
+    return
+  fi
+  gopath=$(go env GOPATH 2>/dev/null || true)
+  if [[ -n $gopath ]]; then
+    printf '%s/bin\n' "$gopath"
+  fi
+}
+
+cache_bin_dir() {
+  local go_ver cache_root
+  go_ver=$(go env GOVERSION 2>/dev/null || echo "go-unknown")
+  cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/agent-coord/check-fast"
+  printf '%s/%s-sc-%s-al-%s\n' "$cache_root" "$go_ver" "$STATICCHECK_VERSION" "$ACTIONLINT_VERSION"
+}
+
+abs_path() {
+  local p=$1 dir base abs_dir
+  dir=$(dirname -- "$p")
+  base=$(basename -- "$p")
+  abs_dir=$(cd -- "$dir" >/dev/null 2>&1 && pwd) || return 1
+  if [[ $abs_dir == "/" ]]; then
+    printf '/%s\n' "$base"
+  else
+    printf '%s/%s\n' "$abs_dir" "$base"
+  fi
+}
+
+host_go_exe() {
+  local host_os host_arch
+  host_os=$(go env GOHOSTOS 2>/dev/null || true)
+  host_arch=$(go env GOHOSTARCH 2>/dev/null || true)
+  GOOS="$host_os" GOARCH="$host_arch" go env GOEXE 2>/dev/null || true
+}
+
+build_cached_tool() {
+  local name=$1 pkg=$2 version=$3
+  local host_os host_arch go_exe bin_name cache_dir install_dir abs_dir build_log
+  host_os=$(go env GOHOSTOS 2>/dev/null || true)
+  host_arch=$(go env GOHOSTARCH 2>/dev/null || true)
+  go_exe=$(GOOS="$host_os" GOARCH="$host_arch" go env GOEXE 2>/dev/null || true)
+  bin_name="${name}${go_exe}"
+  cache_dir=$(cache_bin_dir)
+
+  if [[ -x "$cache_dir/$bin_name" && ! -d "$cache_dir/$bin_name" ]]; then
+    abs_path "$cache_dir/$bin_name"
+    return 0
+  fi
+
+  build_log="$tmp_dir/build-${name}.log"
+  for install_dir in "$cache_dir" "$tmp_dir/bin"; do
+    mkdir -p "$install_dir" 2>/dev/null || continue
+    abs_dir=$(cd -- "$install_dir" >/dev/null 2>&1 && pwd) || continue
+    if GOOS="$host_os" GOARCH="$host_arch" GOBIN="$abs_dir" \
+      go install "${pkg}@${version}" >"$build_log" 2>&1 &&
+      [[ -x "$abs_dir/$bin_name" && ! -d "$abs_dir/$bin_name" ]]; then
+      abs_path "$abs_dir/$bin_name"
+      return 0
+    fi
+  done
+
+  printf 'failed to build %s@%s:\n' "$pkg" "$version" >&2
+  if [[ -s $build_log ]]; then
+    cat "$build_log" >&2
+  fi
+  return 1
+}
+
+staticcheck_bin=""
+
+resolve_staticcheck() {
+  local cand ver gobin_dir go_exe
+
+  if [[ -n ${STATICCHECK_BIN:-} ]]; then
+    if [[ -x $STATICCHECK_BIN && ! -d $STATICCHECK_BIN ]]; then
+      staticcheck_bin=$(abs_path "$STATICCHECK_BIN")
+      return 0
+    fi
+    printf 'STATICCHECK_BIN is not executable: %s\n' "$STATICCHECK_BIN" >&2
+    return 1
+  fi
+
+  go_exe=$(host_go_exe)
+  gobin_dir=$(go_bin_dir)
+  for cand in "$(command -v staticcheck 2>/dev/null || true)" "${gobin_dir:+$gobin_dir/staticcheck$go_exe}"; do
+    [[ -n $cand && -x $cand && ! -d $cand ]] || continue
+    ver=$("$cand" -version 2>/dev/null || true)
+    # Require a modern Go-compatible release (e.g. 0.8.x+) rather than stale older binaries.
+    if [[ $ver == *"(0.8."* || $ver == *"(0.9."* || $ver == *"2026."* || $ver == *"2027."* ]]; then
+      staticcheck_bin=$(abs_path "$cand")
+      return 0
+    fi
+  done
+
+  staticcheck_bin=$(build_cached_tool staticcheck "honnef.co/go/tools/cmd/staticcheck" "$STATICCHECK_VERSION")
+}
+
+actionlint_bin=""
+
+resolve_actionlint() {
+  local cand gobin_dir go_exe
+
+  if [[ -n ${ACTIONLINT_BIN:-} ]]; then
+    if [[ -x $ACTIONLINT_BIN && ! -d $ACTIONLINT_BIN ]]; then
+      actionlint_bin=$(abs_path "$ACTIONLINT_BIN")
+      return 0
+    fi
+    printf 'ACTIONLINT_BIN is not executable: %s\n' "$ACTIONLINT_BIN" >&2
+    return 1
+  fi
+
+  go_exe=$(host_go_exe)
+  gobin_dir=$(go_bin_dir)
+  for cand in "$(command -v actionlint 2>/dev/null || true)" "${gobin_dir:+$gobin_dir/actionlint$go_exe}"; do
+    if [[ -n $cand && -x $cand && ! -d $cand ]]; then
+      actionlint_bin=$(abs_path "$cand")
+      return 0
+    fi
+  done
+
+  actionlint_bin=$(build_cached_tool actionlint "github.com/rhysd/actionlint/cmd/actionlint" "$ACTIONLINT_VERSION")
+}
+
+is_shell_script() {
+  local f=$1 first_line=""
+  [[ -f $f ]] || return 1
+  case "$f" in
+    *.sh) return 0 ;;
+    *.py|*.md|*.txt|*.toml|*.json|*.yml|*.yaml) return 1 ;;
+  esac
+  IFS= read -r first_line <"$f" || true
+  [[ $first_line =~ ^#!.*(/|env[[:space:]]+)(sh|bash|dash|ksh|zsh)([[:space:]]|$) ]]
+}
+
+check_gofmt() {
+  local mod=$1 unformatted
+  cd "$root/tools/$mod" || return 1
+  unformatted=$(gofmt -l .)
+  if [[ -n $unformatted ]]; then
+    printf 'gofmt needed in tools/%s:\n%s\n' "$mod" "$unformatted"
+    return 1
+  fi
+}
+
+check_vet() {
+  local mod=$1 goos=$2
+  shift 2
+  cd "$root/tools/$mod" || return 1
+  GOOS="$goos" go vet "$@" ./...
+}
+
+check_vet_integration() {
+  local mod=$1
+  cd "$root/tools/$mod" || return 1
+  go vet -tags integration ./...
+}
+
+check_staticcheck() {
+  local mod=$1
+  cd "$root/tools/$mod" || return 1
+  GOOS=linux "$staticcheck_bin" ./...
+}
+
+check_shellcheck() {
+  if ! command -v shellcheck >/dev/null 2>&1; then
+    printf 'shellcheck not found in PATH\n'
+    return 1
+  fi
+  local files=() f
+  for f in "$root"/scripts/* "$root"/tools/*/*.sh; do
+    if is_shell_script "$f"; then
+      files+=("$f")
+    fi
+  done
+  if (( ${#files[@]} == 0 )); then
+    return 0
+  fi
+  shellcheck -S warning "${files[@]}"
+}
+
+check_actionlint() {
+  local workflows=() f
+  cd "$root" || return 1
+  for f in "$root"/.github/workflows/*.yml "$root"/.github/workflows/*.yaml; do
+    [[ -f $f ]] && workflows+=("$f")
+  done
+  if (( ${#workflows[@]} == 0 )); then
+    return 0
+  fi
+  "$actionlint_bin" "${workflows[@]}"
+}
+
+now_secs() {
+  if [[ -n ${EPOCHREALTIME:-} ]]; then
+    printf '%s\n' "$EPOCHREALTIME"
+  else
+    printf '%s\n' "$SECONDS"
+  fi
+}
+
+elapsed_str() {
+  local start=$1 end=$2
+  if [[ $start == *.* && $end == *.* ]]; then
+    awk -v s="$start" -v e="$end" 'BEGIN { printf "%.2fs", e - s }'
+  else
+    printf '%ds' "$((end - start))"
+  fi
+}
+
+start_time=$(now_secs)
+
+tmp_dir=$(cd -- "$(mktemp -d)" && pwd)
+cleanup() {
+  rm -rf "${tmp_dir:?}"
+}
+trap cleanup EXIT
+
+if (( want_go )); then
+  resolve_staticcheck
+fi
+if (( want_scripts )); then
+  resolve_actionlint
+fi
+
+job_names=()
+job_logs=()
+job_pids=()
+
+run_job() {
+  local name=$1
+  shift
+  local idx=${#job_names[@]}
+  local log="$tmp_dir/job-${idx}.log"
+  job_names+=("$name")
+  job_logs+=("$log")
+  (
+    "$@"
+  ) >"$log" 2>&1 &
+  job_pids+=("$!")
+}
+
+queue_go_module() {
+  local mod=$1
+  run_job "$mod gofmt" check_gofmt "$mod"
+  run_job "$mod go vet darwin" check_vet "$mod" darwin
+  run_job "$mod go vet linux" check_vet "$mod" linux
+  run_job "$mod go vet windows" check_vet "$mod" windows
+  if [[ $mod == "pr-coordinator" ]]; then
+    run_job "$mod go vet integration" check_vet_integration "$mod"
+  fi
+  run_job "$mod staticcheck" check_staticcheck "$mod"
+}
+
+(( want_agent_coord )) && queue_go_module agent-coord
+(( want_agent_meter )) && queue_go_module agent-meter
+(( want_pr_coordinator )) && queue_go_module pr-coordinator
+
+if (( want_scripts )); then
+  run_job "scripts shellcheck" check_shellcheck
+  run_job "workflows actionlint" check_actionlint
+fi
+
+total=${#job_pids[@]}
+failures=0
+
+for i in "${!job_pids[@]}"; do
+  if wait "${job_pids[$i]}"; then
+    printf '[ok]   %s\n' "${job_names[$i]}"
+  else
+    printf '[FAIL] %s\n' "${job_names[$i]}"
+    if [[ -s ${job_logs[$i]} ]]; then
+      sed 's/^/  /' "${job_logs[$i]}"
+    fi
+    failures=$((failures + 1))
+  fi
+done
+
+end_time=$(now_secs)
+elapsed=$(elapsed_str "$start_time" "$end_time")
+
+if (( failures > 0 )); then
+  printf 'Failed %d/%d check(s) in %s\n' "$failures" "$total" "$elapsed"
+  exit 1
+fi
+
+printf 'Passed %d/%d check(s) in %s\n' "$total" "$total" "$elapsed"
