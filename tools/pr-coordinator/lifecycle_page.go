@@ -804,11 +804,15 @@ const PHASE={
 };
 const COUNTS={cancelled_runs:"Cancelled runs",superseded_runs:"Superseded runs",superseded_certs:"Superseded certs",
               queue_removals:"Queue removals",reruns:"Rerun attempts"};
-const H=3600, opened=new Set();
+const H=3600, opened=new Set(), segData=new WeakMap();
+const POSITIONS={dev:7,review:12,cert:16,lane:21,refresh:21,checks:21,hosted:26,queue:40,merged:40};
+const LANES={"Linux x64":0,"Linux ARM64":2.6,"macOS":5.2,"Windows":7.8,"Other":10.4};
 const now=D?.generated||Math.floor(Date.now()/1000);
-let hours=48, left=now-hours*H, width=900, serial=0, pinned=null;
-const fullTime=t=>new Intl.DateTimeFormat(undefined,{dateStyle:"medium",timeStyle:"long"}).format(t*1000);
-const shortTime=t=>new Intl.DateTimeFormat(undefined,{weekday:"short",hour:"2-digit",minute:"2-digit",hourCycle:"h23"}).format(t*1000);
+let hours=48, left=now-hours*H, width=900, serial=0, pinned=null, prByNum=new Map();
+const fullFmt=new Intl.DateTimeFormat(undefined,{dateStyle:"medium",timeStyle:"long"});
+const shortFmt=new Intl.DateTimeFormat(undefined,{weekday:"short",hour:"2-digit",minute:"2-digit",hourCycle:"h23"});
+const fullTime=t=>fullFmt.format(t*1000);
+const shortTime=t=>shortFmt.format(t*1000);
 function el(tag, cls, text){const node=document.createElement(tag);if(cls)node.className=cls;if(text!=null)node.textContent=text;return node}
 function svg(tag, attrs={}){const node=document.createElementNS(NS,tag);for(const [k,v] of Object.entries(attrs))node.setAttribute(k,v);return node}
 function exact(seconds){
@@ -890,13 +894,23 @@ function interact(mark,segment){
   mark.classList.add("segment");
   mark.setAttribute("tabindex","0");mark.setAttribute("role","button");
   mark.setAttribute("aria-label",` + "`" + `${segment.label}, ${exact((segment.end??now)-segment.start)}` + "`" + `);
-  mark.addEventListener("pointerenter",()=>tooltip(segment,mark));
-  mark.addEventListener("pointerleave",()=>hide());
-  mark.addEventListener("focus",()=>tooltip(segment,mark));
-  mark.addEventListener("blur",()=>hide());
-  mark.addEventListener("click",event=>{event.stopPropagation();tooltip(segment,mark,true)});
-  mark.addEventListener("keydown",event=>{
-    if(event.key==="Enter"||event.key===" "){event.preventDefault();tooltip(segment,mark,true)}
+  segData.set(mark,segment);
+}
+function bindSegments(root){
+  if(!root)return;
+  root.addEventListener("pointerenter",e=>{const s=segData.get(e.target);if(s)tooltip(s,e.target)},true);
+  root.addEventListener("pointerleave",e=>{if(segData.has(e.target))hide()},true);
+  root.addEventListener("focus",e=>{const s=segData.get(e.target);if(s)tooltip(s,e.target)},true);
+  root.addEventListener("blur",e=>{if(segData.has(e.target))hide()},true);
+  root.addEventListener("click",e=>{
+    const mark=e.target.closest?.(".segment");
+    const s=mark&&segData.get(mark);
+    if(s){e.stopPropagation();tooltip(s,mark,true)}
+  });
+  root.addEventListener("keydown",e=>{
+    const mark=e.target.closest?.(".segment");
+    const s=mark&&segData.get(mark);
+    if(s&&(e.key==="Enter"||e.key===" ")){e.preventDefault();tooltip(s,mark,true)}
   });
 }
 function x(time){return (time-left)/(now-left)*width}
@@ -921,9 +935,7 @@ function draw(items,{axis=false,tiny=false}={}){
   for(const s of items.filter(visible).sort((a,b)=>Number(a.start===a.end)-Number(b.start===b.end))){
     const a=Math.max(0,Math.min(width,x(s.start))),b=Math.max(0,Math.min(width,x(s.end??now)));
     let fill=PHASE[s.phase][1];
-    const positions={dev:7,review:12,cert:16,lane:21,refresh:21,checks:21,hosted:26,queue:40,merged:40};
-    const lanes={"Linux x64":0,"Linux ARM64":2.6,"macOS":5.2,"Windows":7.8,"Other":10.4};
-    const y=tiny?8:positions[s.phase]+(s.phase==="hosted"?(lanes[s.lane]||0):0);
+    const y=tiny?8:POSITIONS[s.phase]+(s.phase==="hosted"?(LANES[s.lane]||0):0);
     let mark;
     if(s.start===s.end){
       const type=s.phase==="merged"?"merged":s.status==="failed"?"failure":s.status==="cancelled"?"cancelled":"";
@@ -989,11 +1001,41 @@ function expand(pr,fragment){
   }else block.append(el("span","muted",buckets.size||other.length?"No rework recorded.":"No individual jobs recorded in this window."));
   fragment.append(block);
 }
+function buildDetails(pr){
+  const frag=document.createDocumentFragment();
+  expand(pr,frag);
+  const key=String(pr.number);
+  for(const child of frag.children)child.dataset.detailFor=key;
+  return frag;
+}
+function removeDetails(prRow,num){
+  const key=String(num);
+  let next=prRow.nextElementSibling;
+  while(next&&next.dataset.detailFor===key){
+    const cur=next;next=cur.nextElementSibling;cur.remove();
+  }
+}
+function togglePR(num,prRow,btn){
+  const pr=prByNum.get(num);
+  if(!pr)return;
+  hide(true);
+  if(opened.has(num)){
+    opened.delete(num);
+    btn.setAttribute("aria-expanded","false");
+    removeDetails(prRow,num);
+  }else{
+    opened.add(num);
+    btn.setAttribute("aria-expanded","true");
+    prRow.after(buildDetails(pr));
+  }
+  btn.focus({preventScroll:true});
+}
 function render(){
   hide(true);
   const shell=$("shell");
   width=Math.round(shell.clientWidth-Math.max(230,shell.clientWidth*.25));
   const prs=(D?.prs||[]).filter(pr=>pr.first<=now&&(pr.merged??now)>=left);
+  prByNum=new Map();
   $("range").textContent=` + "`" + `${prs.length} PRs · ${shortTime(left)} to ${shortTime(now)} · your local time` + "`" + `;
   const fragment=document.createDocumentFragment();
   fragment.append(row(el("div","label muted","Pull request"),draw([],{axis:true}),"axis"));
@@ -1002,22 +1044,26 @@ function render(){
     empty.id="empty";fragment.append(empty);
   }
   for(const pr of prs){
+    prByNum.set(pr.number,pr);
     const expanded=opened.has(pr.number), label=el("div","label");
     const btn=el("button");btn.type="button";btn.dataset.pr=pr.number;btn.setAttribute("aria-expanded",expanded);
     const arrow=svg("svg",{viewBox:"0 0 12 12","aria-hidden":"true"});arrow.append(svg("path",{d:"M4 2l4 4-4 4"}));
     const title=el("span","title");title.append(el("b","",` + "`" + `#${pr.number} ` + "`" + `),document.createTextNode(pr.title));
     btn.title=pr.title;btn.append(arrow,title);
-    btn.addEventListener("click",()=>{
-      if(opened.has(pr.number))opened.delete(pr.number);else opened.add(pr.number);
-      render();document.querySelector(` + "`" + `[data-pr="${pr.number}"]` + "`" + `)?.focus({preventScroll:true});
-    });
     const gh=link(pr.url,"GitHub");gh.className="openpr";
     label.append(btn,el("span",` + "`" + `status ${pr.state}` + "`" + `,pr.state),gh);
     fragment.append(row(label,draw(pr.segments),"prrow"));
-    if(expanded)expand(pr,fragment);
+    if(expanded)fragment.append(buildDetails(pr));
   }
   shell.replaceChildren(fragment);
 }
+bindSegments($("shell"));
+$("shell").addEventListener("click",e=>{
+  const btn=e.target.closest?.("button");
+  if(!btn||btn.dataset.pr===undefined)return;
+  const prRow=btn.closest(".prrow");
+  if(prRow)togglePR(Number(btn.dataset.pr),prRow,btn);
+});
 for(const btn of document.querySelectorAll("[data-hours]"))btn.addEventListener("click",()=>{
   hours=Number(btn.dataset.hours);left=now-hours*H;
   for(const other of document.querySelectorAll("[data-hours]"))other.setAttribute("aria-pressed",other===btn);
@@ -1029,7 +1075,15 @@ $("timeline").addEventListener("scroll",()=>hide(true),{passive:true});
 addEventListener("scroll",()=>hide(true),{passive:true});
 renderSummary();
 __FLOW_JS__
+bindSegments($("stripRows"));
 $("detailedTraces").addEventListener("toggle",()=>{if($("detailedTraces").open)render();else hide(true)});
-let sized=$("shell").clientWidth;
-new ResizeObserver(()=>{const w=$("shell").clientWidth;if(w!==sized&&$("detailedTraces").open){sized=w;render()}}).observe($("shell"));
+let sized=$("shell").clientWidth,resizeRaf=0;
+new ResizeObserver(()=>{
+  if(resizeRaf)return;
+  resizeRaf=requestAnimationFrame(()=>{
+    resizeRaf=0;
+    const w=$("shell").clientWidth;
+    if(w!==sized&&$("detailedTraces").open){sized=w;render()}
+  });
+}).observe($("shell"));
 </script></body></html>`

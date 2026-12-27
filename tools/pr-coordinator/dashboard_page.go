@@ -207,78 +207,55 @@ func dashboardGraphSvg(g *Graph) string {
 		Conflicts []GraphConflict `json:"conflicts"`
 		Waits     []GraphWait     `json:"waits"`
 	}{titles, nonNilSlice(conflicts), nonNilSlice(g.Waits)})
+	out.WriteString("<details id=pgcm style='margin-top:8px'><summary><b>Conflict matrix</b> (hover a cell for files)</summary><div id=pgcmt></div></details>")
 	out.WriteString("<script>const PG=" + strings.ReplaceAll(string(data), "</", `<\/`) + dashboardGraphScript)
-	return out.String() + dashboardConflictMatrix(g, nodes, conflicted, numbers)
-}
-
-// dashboardConflictMatrix tables which PRs conflict, with the files.
-func dashboardConflictMatrix(g *Graph, nodes map[int]*GraphNode, conflicted map[int]bool, numbers []int) string {
-	ns := make([]int, 0, len(conflicted))
-	for _, n := range numbers {
-		if conflicted[n] {
-			ns = append(ns, n)
-		}
-	}
-	pair := func(a, b int) [2]int { return [2]int{min(a, b), max(a, b)} }
-	files := make(map[[2]int][]string, len(g.Conflicts))
-	for _, c := range g.Conflicts {
-		files[pair(c.A, c.B)] = c.Files
-	}
-	var m strings.Builder
-	m.Grow(256 + len(ns)*len(ns)*10 + len(g.Conflicts)*96)
-	m.WriteString("<details style='margin-top:8px'><summary><b>Conflict matrix</b> (hover a cell for files)</summary>" +
-		"<table style='width:auto;font-size:12px'><tr><th></th>")
-	for _, n := range ns {
-		m.WriteString("<th>#")
-		m.WriteString(strconv.Itoa(n))
-		m.WriteString("</th>")
-	}
-	m.WriteString("</tr>")
-	for _, r := range ns {
-		title := ""
-		if v := nodes[r]; v != nil {
-			title = v.Title
-		}
-		m.WriteString("<tr><th title='")
-		m.WriteString(esc(title))
-		m.WriteString("'>#")
-		m.WriteString(strconv.Itoa(r))
-		m.WriteString("</th>")
-		for _, c := range ns {
-			switch f := files[pair(r, c)]; {
-			case r == c:
-				m.WriteString("<td style='background:#2a2a2a'></td>")
-			case len(f) > 0:
-				m.WriteString("<td title='")
-				m.WriteString(esc(strings.Join(f, "\n")))
-				m.WriteString("' style='background:#b71c1c;text-align:center'>")
-				m.WriteString(strconv.Itoa(len(f)))
-				m.WriteString("</td>")
-			default:
-				m.WriteString("<td></td>")
-			}
-		}
-		m.WriteString("</tr>")
-	}
-	m.WriteString("</table></details>")
-	return m.String()
+	return out.String()
 }
 
 const dashboardGraphScript = `;
-(function(){const svg=document.getElementById('pg'),det=document.getElementById('pgd');let pinned=null;
+(function(){const svg=document.getElementById('pg'),det=document.getElementById('pgd'),cm=document.getElementById('pgcm'),cmt=document.getElementById('pgcmt');let pinned=null,cmBuilt=false;
 function esc(s){return String(s).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));}
+function escAttr(s){return String(s).replace(/[&<>'"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[c]));}
+const waitsFor=new Map(),blocking=new Map(),conflictsBy=new Map();
+for(const x of PG.waits){
+ let a=waitsFor.get(x.from);if(!a){a=[];waitsFor.set(x.from,a);}a.push('#'+x.to);
+ let b=blocking.get(x.to);if(!b){b=[];blocking.set(x.to,b);}b.push('#'+x.from);
+}
+for(const c of PG.conflicts){
+ let a=conflictsBy.get(c.a);if(!a){a=[];conflictsBy.set(c.a,a);}a.push({o:c.b,files:c.files});
+ let b=conflictsBy.get(c.b);if(!b){b=[];conflictsBy.set(c.b,b);}b.push({o:c.a,files:c.files});
+}
+const nodes=[...svg.querySelectorAll('.node')].map(g=>({g,n:+g.dataset.n}));
+const waits=[...svg.querySelectorAll('.wait')].map(p=>({p,a:+p.dataset.a,b:+p.dataset.b}));
 function show(n){const rel=new Set([n]);let h='<b>#'+n+'</b> '+esc(PG.titles[n]||'')+'<br>';
- const w=PG.waits.filter(x=>x.from==n).map(x=>'#'+x.to);if(w.length)h+='<p><b style=color:#ef5350>Waits for</b> '+w.join(', ')+'</p>';
- const wb=PG.waits.filter(x=>x.to==n).map(x=>'#'+x.from);if(wb.length)h+='<p><b>Blocking</b> '+wb.join(', ')+'</p>';
- const cs=PG.conflicts.filter(c=>c.a==n||c.b==n);h+='<p><b>Conflicts ('+cs.length+')</b></p><ul style=padding-left:16px>';
- for(const c of cs){const o=c.a==n?c.b:c.a;rel.add(o);h+='<li><a href="__REPO_WEB__/pull/'+o+'">#'+o+'</a> '+esc((PG.titles[o]||'').slice(0,50))+'<br><small>'+c.files.map(esc).join('<br>')+'</small></li>';}
+ const w=waitsFor.get(n);if(w&&w.length)h+='<p><b style=color:#ef5350>Waits for</b> '+w.join(', ')+'</p>';
+ const wb=blocking.get(n);if(wb&&wb.length)h+='<p><b>Blocking</b> '+wb.join(', ')+'</p>';
+ const cs=conflictsBy.get(n)||[];h+='<p><b>Conflicts ('+cs.length+')</b></p><ul style=padding-left:16px>';
+ for(const c of cs){const o=c.o;rel.add(o);h+='<li><a href="__REPO_WEB__/pull/'+o+'">#'+o+'</a> '+esc((PG.titles[o]||'').slice(0,50))+'<br><small>'+c.files.map(esc).join('<br>')+'</small></li>';}
  h+='</ul><a href="__REPO_WEB__/pull/'+n+'">Open #'+n+' on GitHub</a>';det.innerHTML=h;
- svg.querySelectorAll('.node').forEach(g=>g.style.opacity=rel.has(+g.dataset.n)?1:.25);
- svg.querySelectorAll('.wait').forEach(p=>{const on=p.dataset.a==n||p.dataset.b==n;p.style.strokeOpacity=on?1:.08;p.style.strokeWidth=on?3:1.6;});}
-function clear(){svg.querySelectorAll('.node').forEach(g=>g.style.opacity=1);svg.querySelectorAll('.wait').forEach(p=>{p.style.strokeOpacity=.55;p.style.strokeWidth=1.6;});}
-svg.querySelectorAll('.node').forEach(g=>{g.addEventListener('mouseenter',()=>{if(!pinned)show(+g.dataset.n);});
+ for(const item of nodes)item.g.style.opacity=rel.has(item.n)?1:.25;
+ for(const item of waits){const on=item.a===n||item.b===n;item.p.style.strokeOpacity=on?1:.08;item.p.style.strokeWidth=on?3:1.6;}}
+function clear(){for(const item of nodes)item.g.style.opacity=1;for(const item of waits){item.p.style.strokeOpacity=.55;item.p.style.strokeWidth=1.6;}}
+for(const item of nodes){const g=item.g,n=item.n;
+ g.addEventListener('mouseenter',()=>{if(!pinned)show(n);});
  g.addEventListener('mouseleave',()=>{if(!pinned)clear();});
- g.addEventListener('click',()=>{const n=+g.dataset.n;if(pinned==n){pinned=null;clear();}else{pinned=n;show(n);}});});})();</script>`
+ g.addEventListener('click',()=>{if(pinned===n){pinned=null;clear();}else{pinned=n;show(n);}});}
+if(cm&&cmt)cm.addEventListener('toggle',()=>{if(!cm.open||cmBuilt)return;cmBuilt=true;
+ const ns=[...conflictsBy.keys()].sort((a,b)=>a-b);
+ const pair=(a,b)=>a<b?a+':'+b:b+':'+a;
+ const files=new Map();for(const c of PG.conflicts)files.set(pair(c.a,c.b),c.files);
+ const parts=["<table style='width:auto;font-size:12px'><tr><th></th>"];
+ for(const n of ns)parts.push('<th>#'+n+'</th>');
+ parts.push('</tr>');
+ for(const r of ns){
+  parts.push("<tr><th title='"+escAttr(PG.titles[r]||'')+"'>#"+r+'</th>');
+  for(const c of ns){
+   if(r===c)parts.push("<td style='background:#2a2a2a'></td>");
+   else{const f=files.get(pair(r,c));
+    if(f&&f.length)parts.push("<td title='"+escAttr(f.join('\n'))+"' style='background:#b71c1c;text-align:center'>"+f.length+'</td>');
+    else parts.push('<td></td>');}}
+  parts.push('</tr>');}
+ parts.push('</table>');cmt.innerHTML=parts.join('');});})();</script>`
 
 // ---- runners ----
 

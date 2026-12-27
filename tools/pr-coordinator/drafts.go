@@ -240,6 +240,18 @@ func draftsBaseHead(ctx context.Context, pr int, head string) (string, error) {
 	return row.BaseRefOid, nil
 }
 
+// draftsBaseHeadFromRow uses the baseRefOid already fetched in row when
+// available, falling back to gh pr view if the caller or test stub omitted it.
+func draftsBaseHeadFromRow(ctx context.Context, pr int, head string, row *PullRequest) (string, error) {
+	if row != nil && row.BaseRefOid != "" {
+		if row.HeadRefOid != head {
+			return "", errors.New("head changed while checking the certification plan")
+		}
+		return row.BaseRefOid, nil
+	}
+	return draftsBaseHead(ctx, pr, head)
+}
+
 func draftsRequired() map[string]bool {
 	out := map[string]bool{}
 	for _, c := range P.Cfg.Drafts.RequiredStatuses {
@@ -345,20 +357,28 @@ func draftsLock(pr int) (func(), error) {
 }
 
 // draftsAwaitReview requests the head's review once and fails when it has
-// not started (or finished) in time.
-func draftsAwaitReview(ctx context.Context, pr int, head string, draft bool) error {
+// not started (or finished) in time. When row and review were just fetched in
+// the same watch tick, they are reused to avoid duplicate GitHub roundtrips.
+func draftsAwaitReview(ctx context.Context, pr int, head string, draft bool, row *PullRequest, review ReviewState) error {
+	if review == ReviewStateBlocked {
+		return fmt.Errorf("review on %s has unresolved threads or required approvals", runePrefix(head, 9))
+	}
 	release, err := draftsLock(pr)
 	if err != nil {
 		return err
 	}
 	defer release()
-	row, err := draftsLandingPr(ctx, pr, draft)
-	if err != nil || row.HeadRefOid != head {
-		return err
-	}
-	review, err := draftsReviewState(ctx, pr, head, row)
-	if err != nil || review.Settled() {
-		return err
+	if row == nil || review == 0 {
+		row, err = draftsLandingPr(ctx, pr, draft)
+		if err != nil || row.HeadRefOid != head {
+			return err
+		}
+		review, err = draftsReviewState(ctx, pr, head, row)
+		if err != nil || review.Settled() {
+			return err
+		}
+	} else if row.HeadRefOid != head || review.Settled() {
+		return nil
 	}
 	if review == ReviewStateBlocked {
 		return fmt.Errorf("review on %s has unresolved threads or required approvals", runePrefix(head, 9))
@@ -420,7 +440,7 @@ func draftsRecordIndependentReview(ctx context.Context, pr int, head string, dra
 // draftsRequestMissing requests certification of missing targets once per
 // head (or, with a ready router's base, a planned certification at most
 // twice) and reports whether it did.
-func draftsRequestMissing(ctx context.Context, pr int, head string, result DraftsEvidence, base *string, draft bool) (bool, error) {
+func draftsRequestMissing(ctx context.Context, pr int, head string, result DraftsEvidence, base *string, draft bool, row *PullRequest, review ReviewState) (bool, error) {
 	accepted, statuses, running := result.Accepted, result.Statuses, result.Running
 	mapping := P.Cfg.Drafts.StatusTargets
 	missing := map[string]bool{}
@@ -449,7 +469,7 @@ func draftsRequestMissing(ctx context.Context, pr int, head string, result Draft
 			}
 		}
 	}
-	if accepted && (running || (base == nil && len(statuses) > 0 && len(missingTargets) == 0)) {
+	if !accepted || running || (base == nil && len(statuses) > 0 && len(missingTargets) == 0) {
 		return false, nil
 	}
 	release, err := draftsLock(pr)
@@ -458,10 +478,6 @@ func draftsRequestMissing(ctx context.Context, pr int, head string, result Draft
 	}
 	defer release()
 	path, marker := draftsMarker(pr, head)
-	row, err := draftsLandingPr(ctx, pr, draft)
-	if err != nil || row.HeadRefOid != head {
-		return false, err
-	}
 	requested := marker.Cert
 	requestedSet := map[string]bool{}
 	for _, r := range requested {
@@ -483,21 +499,25 @@ func draftsRequestMissing(ctx context.Context, pr int, head string, result Draft
 		attempt = routeAttempt{}
 	}
 	requestCert := false
-	if accepted && !running {
-		review, err := draftsReviewState(ctx, pr, head, row)
+	if base != nil {
+		requestCert = certPolicyPlanOutcome(pr, head, *base) == "" && attempt.Requests < 2 && certProcess(attempt.PID, false) == 0
+	} else {
+		requestCert = requestDefault || (len(targets) > 0 && !requestedSet["*"])
+	}
+	if !requestCert {
+		return false, nil
+	}
+	if row == nil || review == 0 {
+		row, err = draftsLandingPr(ctx, pr, draft)
+		if err != nil || row.HeadRefOid != head {
+			return false, err
+		}
+		review, err = draftsReviewState(ctx, pr, head, row)
 		if err != nil {
 			return false, err
 		}
-		requestCert = review.Settled()
 	}
-	if requestCert {
-		if base != nil {
-			requestCert = certPolicyPlanOutcome(pr, head, *base) == "" && attempt.Requests < 2 && certProcess(attempt.PID, false) == 0
-		} else {
-			requestCert = requestDefault || (len(targets) > 0 && !requestedSet["*"])
-		}
-	}
-	if !requestCert {
+	if row.HeadRefOid != head || !review.Settled() {
 		return false, nil
 	}
 	if running, err := draftsRunningCerts(pr, head); err != nil || running {
@@ -552,7 +572,7 @@ func draftsWatch(ctx context.Context, pr int, draft bool) (string, error) {
 			return "", err
 		}
 		if !review.Settled() {
-			if err := draftsAwaitReview(ctx, pr, head, draft); err != nil {
+			if err := draftsAwaitReview(ctx, pr, head, draft, row, review); err != nil {
 				return "", err
 			}
 			idleSince = time.Time{}
@@ -561,7 +581,7 @@ func draftsWatch(ctx context.Context, pr int, draft bool) (string, error) {
 		var base *string
 		outcome := ""
 		if draft && certPolicyRouted() {
-			b, err := draftsBaseHead(ctx, pr, head)
+			b, err := draftsBaseHeadFromRow(ctx, pr, head, row)
 			if err != nil {
 				return "", err
 			}
@@ -601,7 +621,7 @@ func draftsWatch(ctx context.Context, pr int, draft bool) (string, error) {
 		if !result.Running && len(draftsBlocking(result.Statuses)) > 0 {
 			return "", fmt.Errorf("certification failed on %s: %s", runePrefix(head, 9), result.Statuses)
 		}
-		requested, err := draftsRequestMissing(ctx, pr, head, result, base, draft)
+		requested, err := draftsRequestMissing(ctx, pr, head, result, base, draft, row, review)
 		if err != nil {
 			return "", err
 		}
@@ -746,19 +766,19 @@ func draftsAdmitLocked(ctx context.Context, pr int, head, branch string, active 
 	if code != 0 {
 		return "", fmt.Errorf("capacity gate exited %d", code)
 	}
+	row, err := draftsLandingPr(ctx, pr, true)
+	if err != nil {
+		return "", err
+	}
 	var base *string
 	var planned *bool
 	if certPolicyRouted() {
-		b, err := draftsBaseHead(ctx, pr, head)
+		b, err := draftsBaseHeadFromRow(ctx, pr, head, row)
 		if err != nil {
 			return "", err
 		}
 		complete := certPolicyPlanOutcome(pr, head, b) == "complete"
 		base, planned = &b, &complete
-	}
-	row, err := draftsLandingPr(ctx, pr, true)
-	if err != nil {
-		return "", err
 	}
 	review, err := draftsReviewState(ctx, pr, head, row)
 	if err != nil {
@@ -823,7 +843,7 @@ func draftsStillSettled(ctx context.Context, pr int, head string, base *string) 
 		return nil, changed
 	}
 	if base != nil {
-		current, err := draftsBaseHead(ctx, pr, head)
+		current, err := draftsBaseHeadFromRow(ctx, pr, head, row)
 		if err != nil {
 			return nil, err
 		}

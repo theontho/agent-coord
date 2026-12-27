@@ -112,7 +112,10 @@ type stackFixture struct {
 	terminal        string
 }
 
-var stackPullRe = regexp.MustCompile(`pullRequest\(number:(\d+)\)`)
+var (
+	stackPullRe      = regexp.MustCompile(`pullRequest\(number:(\d+)\)`)
+	stackAliasPullRe = regexp.MustCompile(`(p\d+):pullRequest\(number:(\d+)\)`)
+)
 
 func newStackFixture(t *testing.T) *stackFixture {
 	root := t.TempDir()
@@ -188,6 +191,22 @@ func (s *stackFixture) gh(_ context.Context, _ time.Duration, args ...string) (*
 				queue = `{"id": "queue"}`
 			}
 			return &Proc{Args: args, Stdout: `{"data": {"repository": {"mergeQueue": ` + queue + `}}}`}, nil
+		}
+		if aliases := stackAliasPullRe.FindAllStringSubmatch(args[3], -1); len(aliases) > 0 {
+			repo := map[string]*PullRequest{}
+			for _, a := range aliases {
+				n, _ := strconv.Atoi(a[2])
+				var found *PullRequest
+				for i := range s.fx.Stack.PullRequests {
+					if pr := &s.fx.Stack.PullRequests[i]; pr.Number == n {
+						r := s.review(pr)
+						found = &r
+						break
+					}
+				}
+				repo[a[1]] = found
+			}
+			return &Proc{Args: args, Stdout: `{"data": {"repository": ` + mustJSON(t, repo) + `}}`}, nil
 		}
 		m := stackPullRe.FindStringSubmatch(args[3])
 		if m == nil {

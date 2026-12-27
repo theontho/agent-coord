@@ -1311,23 +1311,29 @@ Out-Ok (Read-Json (Join-Path $dir 'pid.json'))
 
 	remoteAgentsWindowsListBodySrc = `
 $root = Open-Root $A.root $false
-$agents = @()
+$agents = [Collections.Generic.List[object]]::new()
 if ($root) {
     foreach ($d in Get-ChildItem -LiteralPath $root -Directory -Force) {
         if ($d.Name -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}\z') { continue }
         $why = Test-Private $d.FullName
-        if ($why) { $agents += [pscustomobject]@{ name = $d.Name; untrusted = $why }; continue }
+        if ($why) { [void]$agents.Add([pscustomobject]@{ name = $d.Name; untrusted = $why }); continue }
         if (-not (Test-Path -LiteralPath (Join-Path $d.FullName 'launch.json'))) { continue }
-        $rec = Read-Json (Join-Path $d.FullName 'pid.json')
-        $f = Get-Facts $rec (Join-Path $d.FullName 'run.ps1')
+        $stopped = Test-Path -LiteralPath (Join-Path $d.FullName 'stopped.json')
         $rcFile = Join-Path $d.FullName 'exit.code'
+        $rc = if (Test-Path -LiteralPath $rcFile) { ([IO.File]::ReadAllText($rcFile)).Trim() } else { $null }
+        $rec = Read-Json (Join-Path $d.FullName 'pid.json')
+        if ($stopped -or -not [string]::IsNullOrEmpty($rc)) {
+            $f = [ordered]@{ pid = 0; created = [int64]0; live_created = [int64]0; cmdline_match = $false; owner_match = $false }
+        } else {
+            $f = Get-Facts $rec (Join-Path $d.FullName 'run.ps1')
+        }
         $failed = Read-Json (Join-Path $d.FullName 'failed.json')
         $f['name'] = $d.Name
         $f['started'] = if ($rec) { [string]$rec.started } else { '' }
-        $f['rc'] = if (Test-Path -LiteralPath $rcFile) { ([IO.File]::ReadAllText($rcFile)).Trim() } else { $null }
-        $f['stopped'] = Test-Path -LiteralPath (Join-Path $d.FullName 'stopped.json')
+        $f['rc'] = $rc
+        $f['stopped'] = $stopped
         $f['failed'] = if ($failed) { [string]$failed.reason } else { $null }
-        $agents += [pscustomobject]$f
+        [void]$agents.Add([pscustomobject]$f)
     }
 }
 $envState = ''
@@ -1335,7 +1341,7 @@ if ($A.session) {
     Test-Name $A.session
     $envState = if ($root -and (Get-Holder $root $A.session)) { 'running' } else { 'not running' }
 }
-Out-Ok ([ordered]@{ agents = @($agents); env = $envState })
+Out-Ok ([ordered]@{ agents = @($agents.ToArray()); env = $envState })
 `
 
 	remoteAgentsWindowsTailBodySrc = `

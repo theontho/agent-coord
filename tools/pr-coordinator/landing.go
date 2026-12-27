@@ -155,6 +155,7 @@ type PullRequest struct {
 	Author            ghActor     `json:"author"`
 	IsCrossRepository bool        `json:"isCrossRepository"`
 	BaseRefName       string      `json:"baseRefName"`
+	BaseRefOid        string      `json:"baseRefOid"`
 	HeadRefName       string      `json:"headRefName"`
 	HeadRefOid        string      `json:"headRefOid"`
 	Mergeable         string      `json:"mergeable"`
@@ -344,7 +345,7 @@ func landingChecks(ctx context.Context, number int) (ready, pending bool, rows [
 	return result.Code == 0 && len(required) > 0 && subset && allOK, pending, rows, nil
 }
 
-const landingReviewSelection = "id state isDraft author{__typename login} isCrossRepository baseRefName headRefName headRefOid " +
+const landingReviewSelection = "id state isDraft author{__typename login} isCrossRepository baseRefName baseRefOid headRefName headRefOid " +
 	"mergeable mergeStateStatus reviewDecision mergeQueueEntry{position} autoMergeRequest{enabledAt} " +
 	"labels(first:100){nodes{name} pageInfo{hasNextPage}} " +
 	"reviewRequests(first:100){nodes{requestedReviewer{... on Bot{login} ... on User{login}}} " +
@@ -645,6 +646,76 @@ func landingStackAction(ctx context.Context, stack *Stack) (action, method strin
 	return "", "", stackErrorf("no allowed direct stack merge method")
 }
 
+// landingStackPulls fetches pull requests in chunks of up to 50 aliased
+// GraphQL queries: fullSelection for fullPR and "state" for all other numbers.
+// If a stub rejects aliased queries or omits an alias, missing PRs fall back
+// to single-PR landingPull calls.
+func landingStackPulls(ctx context.Context, numbers []int, fullPR int, fullSelection string) (map[int]*PullRequest, error) {
+	out := make(map[int]*PullRequest, len(numbers))
+	if len(numbers) == 0 {
+		return out, nil
+	}
+	unique := make([]int, 0, len(numbers))
+	seen := make(map[int]bool, len(numbers))
+	for _, n := range numbers {
+		if !seen[n] {
+			seen[n] = true
+			unique = append(unique, n)
+		}
+	}
+	if len(unique) == 1 && unique[0] == fullPR {
+		row, err := landingPull(ctx, fullPR, fullSelection)
+		if err != nil {
+			return nil, err
+		}
+		out[fullPR] = row
+		return out, nil
+	}
+	var missing []int
+	for chunk := range slices.Chunk(unique, 50) {
+		var sel strings.Builder
+		for _, n := range chunk {
+			if n == fullPR {
+				fmt.Fprintf(&sel, "p%d:pullRequest(number:%d){%s} ", n, n, fullSelection)
+			} else {
+				fmt.Fprintf(&sel, "p%d:pullRequest(number:%d){state} ", n, n)
+			}
+		}
+		repo, err := landingQuery[map[string]*PullRequest](ctx, sel.String())
+		if err != nil {
+			var unavail *unavailableError
+			if ctx.Err() != nil || errors.As(err, &unavail) {
+				return nil, err
+			}
+			missing = append(missing, chunk...)
+			continue
+		}
+		for _, n := range chunk {
+			row, ok := (*repo)[fmt.Sprintf("p%d", n)]
+			if !ok {
+				missing = append(missing, n)
+				continue
+			}
+			if row == nil {
+				row = &PullRequest{}
+			}
+			out[n] = row
+		}
+	}
+	for _, n := range missing {
+		sel := "state"
+		if n == fullPR {
+			sel = fullSelection
+		}
+		row, err := landingPull(ctx, n, sel)
+		if err != nil {
+			return nil, err
+		}
+		out[n] = row
+	}
+	return out, nil
+}
+
 func landingStackEnqueue(ctx context.Context, pr int, head string, stack *Stack, info *PullRequest, active func() bool) (EnqueueResult, string, string, error) {
 	action, method, err := landingStackAction(ctx, stack)
 	if err != nil {
@@ -659,19 +730,20 @@ func landingStackEnqueue(ctx context.Context, pr int, head string, stack *Stack,
 			return stackErrorf("stack prefix changed before submission")
 		}
 		prefix := fresh.Prefix()
+		pulls, err := landingStackPulls(ctx, memberNumbers(prefix), pr, landingReviewSelection)
+		if err != nil {
+			return err
+		}
 		for _, lower := range prefix[:len(prefix)-1] {
-			row, err := landingReview(ctx, lower.Number)
-			if err != nil {
-				return err
-			}
-			if row.State != "MERGED" {
+			row := pulls[lower.Number]
+			if row == nil || row.State != "MERGED" {
 				return stackErrorf("lower stack PR #%d is not merged", lower.Number)
 			}
 		}
 		boundary := prefix[len(prefix)-1]
-		current, err := landingReview(ctx, pr)
-		if err != nil {
-			return err
+		current := pulls[pr]
+		if current == nil {
+			current = &PullRequest{}
 		}
 		o := DefaultEligible()
 		o.Stack = fresh
@@ -714,11 +786,16 @@ func landingStackEnqueue(ctx context.Context, pr int, head string, stack *Stack,
 	if !slices.Equal(memberNumbers(fresh.Prefix()), memberNumbers(stack.Prefix())) {
 		return 0, "", "", stackErrorf("stack prefix changed after merge-async; record: %s", record)
 	}
+	const verifySelection = "state headRefOid mergeQueueEntry{position}"
+	verified, err := landingStackPulls(ctx, memberNumbers(fresh.Prefix()), pr, verifySelection)
+	if err != nil {
+		return 0, "", "", err
+	}
 	for _, member := range fresh.Prefix() {
 		n := member.Number
-		current, err := landingReview(ctx, n)
-		if err != nil {
-			return 0, "", "", err
+		current := verified[n]
+		if current == nil {
+			current = &PullRequest{}
 		}
 		if current.State != "MERGED" && !(result == "enqueued" && n == pr &&
 			current.State == "OPEN" && current.HeadRefOid == head && current.MergeQueueEntry != nil) {

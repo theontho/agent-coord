@@ -16,6 +16,7 @@ package prcoord
 import (
 	"cmp"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"slices"
@@ -439,16 +440,63 @@ func coordFetch(ctx context.Context) (*coordSynced, error) {
 	}
 	stages := make([]string, len(missing))
 	if len(missing) > 0 {
-		if err := parallel(len(missing), 6, func(k int) error {
-			pr := missing[k]
-			res, err := runCapture(ctx, GhArgv("pr", "view", strconv.Itoa(pr.Number), "--json", "state", "--jq", ".state"), ghTimeout)
-			if err != nil {
-				return err
+		unique := make([]int, 0, len(missing))
+		seen := make(map[int]bool, len(missing))
+		for _, pr := range missing {
+			if !seen[pr.Number] {
+				seen[pr.Number] = true
+				unique = append(unique, pr.Number)
 			}
-			stages[k] = strings.ToLower(strings.TrimSpace(res.Stdout))
-			return nil
-		}); err != nil {
-			return nil, err
+		}
+		resolved := make(map[int]string, len(unique))
+		var fallback []int
+		for chunk := range slices.Chunk(unique, 50) {
+			var sel strings.Builder
+			for _, n := range chunk {
+				fmt.Fprintf(&sel, "p%d:pullRequest(number:%d){state} ", n, n)
+			}
+			repo, err := landingQuery[map[string]*struct {
+				State string `json:"state"`
+			}](ctx, sel.String())
+			if err != nil {
+				var unavail *unavailableError
+				if ctx.Err() != nil || errors.As(err, &unavail) {
+					return nil, err
+				}
+				fallback = append(fallback, chunk...)
+				continue
+			}
+			for _, n := range chunk {
+				pr, ok := (*repo)[fmt.Sprintf("p%d", n)]
+				if !ok {
+					fallback = append(fallback, n)
+					continue
+				}
+				if pr != nil {
+					resolved[n] = strings.ToLower(strings.TrimSpace(pr.State))
+				} else {
+					resolved[n] = ""
+				}
+			}
+		}
+		if len(fallback) > 0 {
+			fbStages := make([]string, len(fallback))
+			if err := parallel(len(fallback), 6, func(k int) error {
+				res, err := runCapture(ctx, GhArgv("pr", "view", strconv.Itoa(fallback[k]), "--json", "state", "--jq", ".state"), ghTimeout)
+				if err != nil {
+					return err
+				}
+				fbStages[k] = strings.ToLower(strings.TrimSpace(res.Stdout))
+				return nil
+			}); err != nil {
+				return nil, err
+			}
+			for k, n := range fallback {
+				resolved[n] = fbStages[k]
+			}
+		}
+		for k, pr := range missing {
+			stages[k] = resolved[pr.Number]
 		}
 	}
 	for k, pr := range missing {
