@@ -110,6 +110,8 @@ type quotaHistoryTailState struct {
 	size         int64
 	modTimeNano  int64
 	firstTS      int64
+	lastMaxTS    int64
+	ordered      bool
 	lastBySeries map[string]QuotaHistoryPoint
 	lastDirectTS map[string]int64
 }
@@ -270,6 +272,8 @@ type quotaHistoryTailSidecar struct {
 	HeadHash     uint64                       `json:"head_hash,omitempty"`
 	TailHash     uint64                       `json:"tail_hash,omitempty"`
 	FirstTS      int64                        `json:"first_ts"`
+	LastMaxTS    int64                        `json:"last_max_ts,omitempty"`
+	Ordered      bool                         `json:"ordered,omitempty"`
 	LastBySeries map[string]QuotaHistoryPoint `json:"last_by_series"`
 	LastDirectTS map[string]int64             `json:"last_direct_ts"`
 }
@@ -318,6 +322,8 @@ func saveQuotaHistoryTailSidecar(path string, st *quotaHistoryTailState) {
 		HeadHash:     headHash,
 		TailHash:     tailHash,
 		FirstTS:      st.firstTS,
+		LastMaxTS:    st.lastMaxTS,
+		Ordered:      st.ordered,
 		LastBySeries: st.lastBySeries,
 		LastDirectTS: st.lastDirectTS,
 	}
@@ -341,6 +347,12 @@ func scanQuotaHistoryTailFromReader(r io.Reader, st *quotaHistoryTailState) {
 		if st.firstTS == 0 || pt.TS < st.firstTS {
 			st.firstTS = pt.TS
 		}
+		if st.ordered && pt.TS < st.lastMaxTS {
+			st.ordered = false
+		}
+		if pt.TS > st.lastMaxTS {
+			st.lastMaxTS = pt.TS
+		}
 		sKey := quotaHistorySeriesKey(pt.Provider, pt.Name, pt.Account, pt.Plan, pt.Window)
 		if prev, ok := st.lastBySeries[sKey]; !ok || pt.TS >= prev.TS {
 			st.lastBySeries[sKey] = pt
@@ -359,6 +371,7 @@ func loadQuotaHistoryTailLocked(path string) *quotaHistoryTailState {
 	if err != nil {
 		st := &quotaHistoryTailState{
 			path:         path,
+			ordered:      true,
 			lastBySeries: map[string]QuotaHistoryPoint{},
 			lastDirectTS: map[string]int64{},
 		}
@@ -371,6 +384,7 @@ func loadQuotaHistoryTailLocked(path string) *quotaHistoryTailState {
 			path:         path,
 			size:         0,
 			modTimeNano:  info.ModTime().UnixNano(),
+			ordered:      true,
 			lastBySeries: map[string]QuotaHistoryPoint{},
 			lastDirectTS: map[string]int64{},
 		}
@@ -403,6 +417,8 @@ func loadQuotaHistoryTailLocked(path string) *quotaHistoryTailState {
 							size:         info.Size(),
 							modTimeNano:  info.ModTime().UnixNano(),
 							firstTS:      sc.FirstTS,
+							lastMaxTS:    sc.LastMaxTS,
+							ordered:      sc.Ordered,
 							lastBySeries: sc.LastBySeries,
 							lastDirectTS: sc.LastDirectTS,
 						}
@@ -421,6 +437,8 @@ func loadQuotaHistoryTailLocked(path string) *quotaHistoryTailState {
 								size:         info.Size(),
 								modTimeNano:  info.ModTime().UnixNano(),
 								firstTS:      sc.FirstTS,
+								lastMaxTS:    sc.LastMaxTS,
+								ordered:      sc.Ordered,
 								lastBySeries: sc.LastBySeries,
 								lastDirectTS: sc.LastDirectTS,
 							}
@@ -441,6 +459,7 @@ func loadQuotaHistoryTailLocked(path string) *quotaHistoryTailState {
 		path:         path,
 		size:         info.Size(),
 		modTimeNano:  info.ModTime().UnixNano(),
+		ordered:      true,
 		lastBySeries: map[string]QuotaHistoryPoint{},
 		lastDirectTS: map[string]int64{},
 	}
@@ -596,6 +615,10 @@ func RecordQuotaHistory(stateDir string, accounts []AccountQuota, host string, n
 		return 0, nil
 	}
 
+	sort.SliceStable(batch, func(i, j int) bool {
+		return batch[i].TS < batch[j].TS
+	})
+
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		delete(quotaHistoryTail, path)
 		return 0, err
@@ -608,6 +631,12 @@ func RecordQuotaHistory(stateDir string, accounts []AccountQuota, host string, n
 		}
 		buf.Write(enc)
 		buf.WriteByte('\n')
+		if st.ordered && pt.TS < st.lastMaxTS {
+			st.ordered = false
+		}
+		if pt.TS > st.lastMaxTS {
+			st.lastMaxTS = pt.TS
+		}
 	}
 	if buf.Len() == 0 {
 		return 0, nil
@@ -712,6 +741,7 @@ func pruneQuotaHistoryLocked(path string, now, retentionSec, maxBytes int64) err
 	out.Grow(int(totalBytes))
 	st := &quotaHistoryTailState{
 		path:         path,
+		ordered:      true,
 		lastBySeries: map[string]QuotaHistoryPoint{},
 		lastDirectTS: map[string]int64{},
 	}
@@ -720,6 +750,9 @@ func pruneQuotaHistoryLocked(path string, now, retentionSec, maxBytes int64) err
 		pt := item.pt
 		if st.firstTS == 0 || pt.TS < st.firstTS {
 			st.firstTS = pt.TS
+		}
+		if pt.TS > st.lastMaxTS {
+			st.lastMaxTS = pt.TS
 		}
 		sKey := quotaHistorySeriesKey(pt.Provider, pt.Name, pt.Account, pt.Plan, pt.Window)
 		if prev, ok := st.lastBySeries[sKey]; !ok || pt.TS >= prev.TS {
@@ -989,6 +1022,23 @@ func findQuotaHistorySeekOffset(f *os.File, fileSize, sinceTS int64) int64 {
 	return lo
 }
 
+func quotaHistoryCompleteOrderingVerified(f *os.File, path string, info os.FileInfo) bool {
+	if f == nil || info == nil || info.Size() <= 0 {
+		return false
+	}
+	raw, err := os.ReadFile(quotaHistoryTailSidecarPath(path))
+	if err != nil {
+		return false
+	}
+	var sc quotaHistoryTailSidecar
+	if json.Unmarshal(raw, &sc) != nil || sc.Version != quotaHistoryTailSidecarVersion ||
+		!sc.Ordered || sc.HeadHash == 0 || sc.Size != info.Size() || sc.ModTimeNano != info.ModTime().UnixNano() {
+		return false
+	}
+	hh, th := hashQuotaFileBoundary(f, info.Size())
+	return hh == sc.HeadHash && th == sc.TailHash
+}
+
 // LoadQuotaHistory reads and filters quota history points from
 // <stateDir>/quota-history.jsonl, returning them sorted chronologically by TS.
 // Missing history files return (nil, nil).
@@ -1004,7 +1054,8 @@ func LoadQuotaHistory(stateDir string, opts QuotaHistoryQuery) ([]QuotaHistoryPo
 	defer f.Close()
 
 	if opts.SinceTS > 0 {
-		if info, statErr := f.Stat(); statErr == nil && info.Size() > quotaHistorySeekMinBytes {
+		if info, statErr := f.Stat(); statErr == nil && info.Size() > quotaHistorySeekMinBytes &&
+			quotaHistoryCompleteOrderingVerified(f, path, info) {
 			if seekOff := findQuotaHistorySeekOffset(f, info.Size(), opts.SinceTS); seekOff > 0 {
 				_, _ = f.Seek(seekOff, io.SeekStart)
 			}

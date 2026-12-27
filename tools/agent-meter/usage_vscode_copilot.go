@@ -25,6 +25,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"math"
 	"net/url"
@@ -265,7 +266,34 @@ type vscodeTailState struct {
 	ReqLen        int                       `json:"req_len"`
 	CreationTS    int64                     `json:"creation_ts,omitempty"`
 	LastMessageTS int64                     `json:"last_message_ts,omitempty"`
+	HeadHash      uint64                    `json:"head_hash,omitempty"`
+	TailHash      uint64                    `json:"tail_hash,omitempty"`
 	Pending       map[int]*vscodeRequestDoc `json:"pending,omitempty"`
+}
+
+func hashVSCodeFilePrefix(f *os.File, upToOffset int64) (headHash, tailHash uint64) {
+	if f == nil || upToOffset <= 0 {
+		return 0, 0
+	}
+	var headBuf [256]byte
+	hn := int(min(upToOffset, int64(len(headBuf))))
+	if n, err := f.ReadAt(headBuf[:hn], 0); n == hn && (err == nil || err == io.EOF) {
+		h := fnv.New64a()
+		_, _ = h.Write(headBuf[:n])
+		headHash = h.Sum64()
+	} else {
+		return 0, 0
+	}
+	var tailBuf [64]byte
+	tn := int(min(upToOffset, int64(len(tailBuf))))
+	if n, err := f.ReadAt(tailBuf[:tn], upToOffset-int64(tn)); n == tn && (err == nil || err == io.EOF) {
+		h := fnv.New64a()
+		_, _ = h.Write(tailBuf[:n])
+		tailHash = h.Sum64()
+	} else {
+		return 0, 0
+	}
+	return headHash, tailHash
 }
 
 func cloneVSCodeRequestDoc(src *vscodeRequestDoc) *vscodeRequestDoc {
@@ -1034,7 +1062,20 @@ func (u *UsageTracker) scanVSCodeCopilotJSONLIncrementalLocked(
 	migratedFrom string,
 	wsCache map[string]string,
 ) {
-	canIncremental := tf != nil && tf.VSCodeTail != nil && tf.Offset > 0 && size >= tf.Offset
+	f, err := os.Open(path)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+
+	canIncremental := tf != nil && tf.VSCodeTail != nil && tf.Offset > 0 && size >= tf.Offset &&
+		tf.VSCodeTail.HeadHash != 0 && tf.VSCodeTail.TailHash != 0
+	if canIncremental {
+		hh, th := hashVSCodeFilePrefix(f, tf.Offset)
+		if hh == 0 || hh != tf.VSCodeTail.HeadHash || th != tf.VSCodeTail.TailHash {
+			canIncremental = false
+		}
+	}
 	startOff := int64(0)
 	var tail *vscodeTailState
 	if canIncremental {
@@ -1046,12 +1087,6 @@ func (u *UsageTracker) scanVSCodeCopilotJSONLIncrementalLocked(
 	} else {
 		tail = &vscodeTailState{Pending: map[int]*vscodeRequestDoc{}}
 	}
-
-	f, err := os.Open(path)
-	if err != nil {
-		return
-	}
-	defer f.Close()
 
 	if startOff > 0 {
 		if _, err := f.Seek(startOff, io.SeekStart); err != nil {
@@ -1312,6 +1347,9 @@ func (u *UsageTracker) scanVSCodeCopilotJSONLIncrementalLocked(
 
 	if len(tail.Pending) == 0 {
 		tail.Pending = nil
+	}
+	if consumed > 0 {
+		tail.HeadHash, tail.TailHash = hashVSCodeFilePrefix(f, consumed)
 	}
 	tf.VSCodeTail = tail
 	tf.Ctx.TurnOpen = turnOpen

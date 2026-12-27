@@ -541,7 +541,7 @@ func Benchmark10WH_QuotaHistory_4MiB_18kLines(b *testing.B) {
 		ts := startTS + int64(i*step)
 		pt := QuotaHistoryPoint{
 			TS:           ts,
-			Host:         "mac-m1-pro",
+			Host:         "host-1",
 			Provider:     provs[i%len(provs)],
 			Account:      fmt.Sprintf("user-%d@example.com", i%2),
 			Name:         provs[i%len(provs)],
@@ -600,7 +600,7 @@ func Benchmark10WH_QuotaHistory_4MiB_18kLines(b *testing.B) {
 		Source:    "oauth-api",
 		FetchedAt: now + 60,
 		Windows:   []QuotaWindow{{Name: "5h", Remaining: 80, Used: 20, ResetsAt: now + 18000}},
-	}}, "mac-m1-pro", now+60)
+	}}, "host-1", now+60)
 
 	b.Run("RecordColdProcess", func(b *testing.B) {
 		b.ReportAllocs()
@@ -621,7 +621,7 @@ func Benchmark10WH_QuotaHistory_4MiB_18kLines(b *testing.B) {
 				Source:    "oauth-api",
 				FetchedAt: now + 60,
 				Windows:   []QuotaWindow{{Name: "5h", Remaining: 80, Used: 20, ResetsAt: now + 18000}},
-			}}, "mac-m1-pro", now+60)
+			}}, "host-1", now+60)
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -1475,12 +1475,22 @@ func Test10WH_CursorStateDB_EmptyHeadersAndBoundedRecentIDs(t *testing.T) {
 		if st.RecentIDs["u:old-ud-comp|gpt-5|turns"] != 2 {
 			t.Fatalf("incremental scan dropped inactive composer's usageData watermark!")
 		}
+		st.DBMtime = 0
+		tr.mu.Unlock()
+
+		// Reopening old-bubble-comp 30 days later with a new bubble must NOT recount b1!
+		mustCreateSQLiteDB(t, dbPath,
+			fmt.Sprintf(`UPDATE composerHeaders SET lastUpdatedAt = %d WHERE composerId = 'old-bubble-comp';`, hotMS),
+			`INSERT INTO cursorDiskKV VALUES ('bubbleId:old-bubble-comp:b2', '{"type":2,"modelInfo":{"modelName":"claude-4.5-sonnet"},"createdAt":"`+hotISO+`","tokenCount":{"inputTokens":150,"outputTokens":30}}');`,
+		)
+		tr.mu.Lock()
+		tr.scanCursorStateDBLocked(dbPath, cutoff, nil)
 		tr.mu.Unlock()
 
 		rep := tr.Query(60*86400, "agent", "cursor", false, now)
-		assertEq(t, rep.Totals.Input, int64(1000)) // 500 + 300 + 200
-		assertEq(t, rep.Totals.Output, int64(190)) // 100 + 50 + 40
-		assertEq(t, rep.Totals.Turns, int64(5))    // 1 + 2 + 1 + 1
+		assertEq(t, rep.Totals.Input, int64(1150)) // 500 (old b1) + 300 + 200 + 150 (new b2)
+		assertEq(t, rep.Totals.Output, int64(220)) // 100 + 50 + 40 + 30
+		assertEq(t, rep.Totals.Turns, int64(6))    // 1 + 2 + 1 + 1 + 1
 	})
 
 	t.Run("missing composerHeaders table falls back to full scan across incremental updates", func(t *testing.T) {
@@ -1561,6 +1571,7 @@ func Test10WH_PriceTable_SnapshotEquivalence(t *testing.T) {
 		"", "-", "@", ":",
 		"-2025-09-29", "-20260205", "@20250514", ":2025", "-1234", "-12345678", "-123", "-123456789",
 		"-v1", "-v2:0", "-v12:34", ":v1:latest", "-v", "-v1:",
+		"-v1:2026-01-01", "-v1:2026-01-01-thinking", "-v2:1234-5678", "-v1:999-2026-01-01", "-v1:123456789", "-v1:2026-01-01-bad",
 		"-latest", "-preview", "-preview-06-15", "-preview-06-1526", "-preview-high", "-preview-06",
 		"-exp", "-experimental", "-exp-20260101", "-experimental-high",
 		"-none", "-minimal", "-low", "-medium", "-high", "-xhigh", "-max", "-thinking", "-reasoning",
@@ -1793,6 +1804,44 @@ func Test10WH_QuotaHistory_BadConditions(t *testing.T) {
 		assertEq(t, pts[1].TS, now-120)
 	})
 
+	t.Run("out-of-order recent sample between sparse 1/4 checkpoints is never missed", func(t *testing.T) {
+		stateDir := t.TempDir()
+		path := quotaHistoryPath(stateDir)
+		var buf bytes.Buffer
+		for i := 0; i < 600; i++ {
+			if i == 75 {
+				// ~1/8th into file (strictly between byte 0 and 1/4 checkpoints!)
+				midRecent, _ := json.Marshal(QuotaHistoryPoint{
+					TS: now - 200, Provider: "claude", Window: "5h", RemainingPct: 61, UsedPct: 39, Status: "ok",
+				})
+				buf.Write(midRecent)
+				buf.WriteByte('\n')
+			}
+			ts := now - 30*86400 + int64(i*600)
+			enc, _ := json.Marshal(QuotaHistoryPoint{
+				TS: ts, Host: "host-1", Provider: "codex", Window: "weekly", RemainingPct: 80, UsedPct: 20, Status: "ok",
+			})
+			buf.Write(enc)
+			buf.WriteByte('\n')
+		}
+		if err := os.WriteFile(path, buf.Bytes(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if buf.Len() <= int(quotaHistorySeekMinBytes) {
+			t.Fatalf("expected file > %d bytes, got %d", quotaHistorySeekMinBytes, buf.Len())
+		}
+		pts, err := LoadQuotaHistory(stateDir, QuotaHistoryQuery{
+			Provider: "claude",
+			Window:   "5h",
+			SinceTS:  now - 3600,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertEq(t, len(pts), 1)
+		assertEq(t, pts[0].TS, now-200)
+	})
+
 	t.Run("corrupt tail sidecar and external pure append recover cleanly", func(t *testing.T) {
 		stateDir := t.TempDir()
 		path := quotaHistoryPath(stateDir)
@@ -1972,6 +2021,27 @@ func Test10WH_VSCodeCopilot_IncrementalBadConditions(t *testing.T) {
 	assertEq(t, rep3.Totals.Turns, int64(3))
 	assertEq(t, rep3.Totals.Input, int64(1700))
 	assertEq(t, rep3.Totals.Output, int64(400))
+
+	// Scan 6: rewrite file with a LARGER kind:0 snapshot (size >= tf.Offset!) containing r4 ->
+	// prefix hash validation must detect the rewrite, reset to offset 0, and count r4!
+	tr.mu.Lock()
+	prevOff := tr.state.Files[p].Offset
+	tr.mu.Unlock()
+	padComment := strings.Repeat("x", int(prevOff)+256)
+	largerRewrite := fmt.Sprintf(`{"kind":0,"v":{"sessionId":"sess-edge","customTitle":%q,"creationDate":%d,"requests":[{"requestId":"r1","timestamp":%d,"result":{"metadata":{"resolvedModel":"claude-sonnet-4-5","promptTokens":1000,"outputTokens":250}}},{"requestId":"r4","timestamp":%d,"result":{"metadata":{"resolvedModel":"claude-sonnet-4-5","promptTokens":220,"outputTokens":60}}}]}}`+"\n", padComment, tsMS, tsMS, tsMS+12000)
+	if int64(len(largerRewrite)) < prevOff {
+		t.Fatalf("expected largerRewrite >= prevOff")
+	}
+	if err := os.WriteFile(p, []byte(largerRewrite), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	future2 := time.Now().Add(4 * time.Second)
+	_ = os.Chtimes(p, future2, future2)
+	scan()
+	rep4 := tr.Query(7*86400, "agent", vscodeCopilotKind, false, now)
+	assertEq(t, rep4.Totals.Turns, int64(4))
+	assertEq(t, rep4.Totals.Input, int64(1920))
+	assertEq(t, rep4.Totals.Output, int64(460))
 }
 
 func Test10WH_DSH_And_CursorAgent_BadConditions(t *testing.T) {
@@ -1999,6 +2069,21 @@ func Test10WH_DSH_And_CursorAgent_BadConditions(t *testing.T) {
 	assertEq(t, s.genID, "gen-xyz")
 	assertEq(t, s.provider, "openrouter")
 
+	// DSH: escaped first-field types (assistant\/message and assistant\u002fmessage) must not be dropped by prefixType.
+	escLines := [][]byte{
+		[]byte(fmt.Sprintf(`{"type":"session","cwd":"/src/repo","id":"s-esc","isSeeded":false,"createdAt":%d}`, (now-600)*1000)),
+		[]byte(fmt.Sprintf(`{"type":"model/selection","time":%d,"data":{"provider":"anthropic","model":"claude-sonnet-4-5"}}`, (now-590)*1000)),
+		[]byte(fmt.Sprintf(`{"type":"assistant\/message","time":%d,"data":{"turn":1,"step":1,"usage":{"inputTokens":111,"outputTokens":22}}}`, (now-580)*1000)),
+		[]byte(fmt.Sprintf(`{"type":"assistant\u002fmessage","time":%d,"data":{"turn":2,"step":1,"usage":{"inputTokens":333,"outputTokens":44}}}`, (now-570)*1000)),
+	}
+	var escCtx ParseCtx
+	escParsed, _, _, escOK := parseDSHFramesIncremental([]dshRawFrame{{startOff: 0, endOff: 1000, lines: escLines}}, 0, "/tmp/s-esc/session.jsonl", nil, now-100, now, &escCtx)
+	if !escOK || escParsed.emitLimit != 2 {
+		t.Fatalf("escaped DSH types: ok=%v emitLimit=%d, want 2", escOK, escParsed.emitLimit)
+	}
+	assertEq(t, escParsed.slots[0].usage.Input, int64(111))
+	assertEq(t, escParsed.slots[1].usage.Input, int64(333))
+
 	// cursor-agent: corrupt line, top-level snake_case tokens, message.usage priority vs tokenUsage.
 	prices := defaultPriceTable()
 	var caCtx ParseCtx
@@ -2012,4 +2097,174 @@ func Test10WH_DSH_And_CursorAgent_BadConditions(t *testing.T) {
 	// tokenUsage takes priority over message.usage (matching extractCursorUsageMap).
 	assertEq(t, caOut.Events[1].Usage.Input, int64(700))
 	assertEq(t, caOut.Events[1].Usage.Output, int64(140))
+}
+
+func Test10WH_ColdArchive_HardeningAndRegressionFixes(t *testing.T) {
+	t.Parallel()
+	now := int64(1797200000)
+
+	t.Run("decodeUsageColdCache rejects inflated string/bucket counts before huge allocations", func(t *testing.T) {
+		enc, err := zstd.NewWriter(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer enc.Close()
+		makeBlob := func(bucketCount uint32, body []byte) []byte {
+			out := make([]byte, usageColdCacheHeaderSize)
+			copy(out[0:4], usageColdCacheMagic)
+			out[4] = byte(usageColdCacheVersion)
+			out[6] = byte(usageStateVersion)
+			out[8] = byte(bucketCount)
+			out[9] = byte(bucketCount >> 8)
+			out[10] = byte(bucketCount >> 16)
+			out[11] = byte(bucketCount >> 24)
+			out[32] = 10 // SrcSize = 10
+			out[40] = 20 // SrcMtimeNS = 20
+			return enc.EncodeAll(body, out)
+		}
+		// 1. Corrupt string-table count (1<<24) on a 5-byte body.
+		badStrs := makeBlob(0, []byte{0x80, 0x80, 0x80, 0x08})
+		if got, ok := decodeUsageColdCache(badStrs, 10, 20); ok || got != nil {
+			t.Fatalf("expected inflated numStrs to be rejected")
+		}
+		// 2. Corrupt bucket count (19_999_999) on a 2-byte body (numStrs=1).
+		badBuckets := makeBlob(19_999_999, []byte{0x01})
+		if got, ok := decodeUsageColdCache(badBuckets, 10, 20); ok || got != nil {
+			t.Fatalf("expected inflated bucketCount to be rejected")
+		}
+	})
+
+	t.Run("Scan stays read-only on future usage-cold.json.zst even on hot-only path", func(t *testing.T) {
+		captureWarnings(t)
+		root := t.TempDir()
+		statePath := filepath.Join(root, "state", "usage.json")
+		opts := UsageOptions{StatePath: statePath, HomeDir: root, OpenCodeDir: filepath.Join(root, "no-opencode"), ConfigDir: filepath.Join(root, "cfg")}
+		hotState := emptyUsageState()
+		hotState.ColdCutoff = ((now - usageColdAgeSec) / usageBucketSec) * usageBucketSec
+		hotRaw, _ := json.Marshal(hotState)
+		if err := writeUsageStateAtomic(statePath, hotRaw); err != nil {
+			t.Fatal(err)
+		}
+		enc, err := zstd.NewWriter(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		futureCold := enc.EncodeAll([]byte(`{"version":99,"buckets":{}}`), nil)
+		_ = enc.Close()
+		if err := writeUsageStateAtomic(usageColdPathForState(statePath), futureCold); err != nil {
+			t.Fatal(err)
+		}
+		// Write a fresh Claude log file so Scan would normally advance usage.json!
+		claudeFile := filepath.Join(root, ".claude", "projects", "p1", "s1.jsonl")
+		if err := os.MkdirAll(filepath.Dir(claudeFile), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		tsStr := time.Unix(now-60, 0).UTC().Format(time.RFC3339)
+		if err := os.WriteFile(claudeFile, []byte(`{"type":"assistant","timestamp":"`+tsStr+`","requestId":"req-ro-1","message":{"id":"msg-ro-1","model":"claude-sonnet-4-5","usage":{"input_tokens":100,"output_tokens":50}}}`+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		tr := newUsageTracker(opts)
+		tr.Scan(now)
+		tr.mu.Lock()
+		ro := tr.readOnly
+		tr.mu.Unlock()
+		if !ro {
+			t.Fatalf("expected Scan to mark tracker readOnly when usage-cold.json.zst has version 99")
+		}
+		gotHot, _ := os.ReadFile(statePath)
+		if !bytes.Equal(gotHot, hotRaw) {
+			t.Fatalf("Scan overwrote usage.json despite future usage-cold.json.zst!")
+		}
+	})
+
+	t.Run("sparse cold archive preserves persisted coldCutoff on lazy load", func(t *testing.T) {
+		root := t.TempDir()
+		statePath := filepath.Join(root, "state", "usage.json")
+		opts := UsageOptions{StatePath: statePath, HomeDir: root, OpenCodeDir: filepath.Join(root, "no-opencode"), ConfigDir: filepath.Join(root, "cfg")}
+		sparseColdTS := ((now - 10*86400) / usageBucketSec) * usageBucketSec
+		persistedCutoff := ((now - usageColdAgeSec) / usageBucketSec) * usageBucketSec
+
+		tr := newUsageTracker(opts)
+		tr.mu.Lock()
+		tr.ensureLoaded()
+		tr.addBucketWithProviderLocked(sparseColdTS, "claude", "anthropic", "claude-sonnet-4-5", "repo-a", TokenUsage{Input: 1000, Output: 100, Turns: 1})
+		tr.coldCutoff = persistedCutoff
+		tr.coldDirty = true
+		tr.dirty = true
+		tr.lastScan = now
+		tr.saveLocked()
+		tr.mu.Unlock()
+
+		// Warm sidecar for persistedCutoff.
+		_ = tr.Rollup("host-a", now)
+
+		// Reload in fresh tracker, call ensureLoaded() (lazy cold load), verify coldCutoff didn't move backward!
+		tr2 := newUsageTracker(opts)
+		tr2.mu.Lock()
+		tr2.ensureLoaded()
+		gotCutoff := tr2.coldCutoff
+		tr2.mu.Unlock()
+		if gotCutoff != persistedCutoff {
+			t.Fatalf("ensureColdLoadedLocked moved sparse coldCutoff backward: got %d, want %d", gotCutoff, persistedCutoff)
+		}
+	})
+
+	t.Run("adding delta to archived bucket loads cold first (both known and unknown cutoff)", func(t *testing.T) {
+		root := t.TempDir()
+		statePath := filepath.Join(root, "state", "usage.json")
+		opts := UsageOptions{StatePath: statePath, HomeDir: root, OpenCodeDir: filepath.Join(root, "no-opencode"), ConfigDir: filepath.Join(root, "cfg")}
+		coldTS := ((now - 10*86400) / usageBucketSec) * usageBucketSec
+
+		tr := newUsageTracker(opts)
+		tr.mu.Lock()
+		tr.ensureLoaded()
+		tr.addBucketWithProviderLocked(coldTS, "claude", "anthropic", "claude-sonnet-4-5", "repo-a", TokenUsage{Input: 1000, Output: 100, Turns: 1})
+		tr.dirty = true
+		tr.coldDirty = true
+		tr.lastScan = now
+		tr.saveLocked()
+		tr.mu.Unlock()
+
+		// Case A: known coldCutoff -> direct addBucketWithProviderLocked on unloaded cold.
+		trA := newUsageTracker(opts)
+		trA.mu.Lock()
+		trA.ensureHotLoaded()
+		if trA.coldLoaded {
+			t.Fatalf("expected cold to start unloaded")
+		}
+		trA.addBucketWithProviderLocked(coldTS, "claude", "anthropic", "claude-sonnet-4-5", "repo-a", TokenUsage{Input: 250, Output: 25, Turns: 1})
+		trA.mu.Unlock()
+		repA := trA.Query(30*86400, "agent", "", false, now)
+		assertEq(t, repA.Totals.Input, int64(1250))
+		assertEq(t, repA.Totals.Turns, int64(2))
+
+		// Case B: unknown coldCutoff (0) + mergeSurfaceStageLocked on unloaded cold.
+		rawHot, _ := os.ReadFile(statePath)
+		var stHot UsageState
+		if err := json.Unmarshal(rawHot, &stHot); err != nil {
+			t.Fatal(err)
+		}
+		stHot.ColdCutoff = 0
+		stHot.ColdMinTS = 0
+		patchedHot, _ := json.Marshal(stHot)
+		if err := writeUsageStateAtomic(statePath, patchedHot); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Remove(usageColdCachePathForState(statePath))
+
+		trB := newUsageTracker(opts)
+		trB.mu.Lock()
+		trB.ensureHotLoaded()
+		if trB.coldLoaded || trB.coldCutoff != 0 {
+			t.Fatalf("expected unloaded cold with unknown cutoff=0, got loaded=%v cutoff=%d", trB.coldLoaded, trB.coldCutoff)
+		}
+		stage := trB.newSurfaceStageLocked(nil, "", false, false)
+		stage.tracker.addBucketWithProviderLocked(coldTS, "claude", "anthropic", "claude-sonnet-4-5", "repo-a", TokenUsage{Input: 500, Output: 50, Turns: 1})
+		trB.mergeSurfaceStageLocked(stage)
+		trB.mu.Unlock()
+		repB := trB.Query(30*86400, "agent", "", false, now)
+		assertEq(t, repB.Totals.Input, int64(1500))
+		assertEq(t, repB.Totals.Turns, int64(2))
+	})
 }

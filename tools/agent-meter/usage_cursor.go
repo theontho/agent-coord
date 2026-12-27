@@ -520,7 +520,7 @@ func buildCursorCombinedIncrementalSQL(loMS int64) string {
 	// non-NULL 0 lastUpdatedAt as absent so createdAt is consulted, and always
 	// including rows where both timestamps are 0/NULL so late-flushed or
 	// unstamped composers are never skipped.
-	tsExpr := "coalesce(NULLIF(lastUpdatedAt, 0), createdAt, 0)"
+	tsExpr := "coalesce(NULLIF(NULLIF(lastUpdatedAt, 0), ''), NULLIF(createdAt, 0), 0)"
 	activeCond := fmt.Sprintf("((CASE WHEN %s > 100000000000 THEN %s ELSE %s * 1000 END) >= %d OR %s = 0)", tsExpr, tsExpr, tsExpr, loMS, tsExpr)
 	return fmt.Sprintf(
 		"SELECT 'M', (SELECT count(*) FROM composerHeaders);\n"+
@@ -831,15 +831,6 @@ func (u *UsageTracker) scanCursorStateDBLocked(dbPath string, cutoff int64, cach
 		if _, supp := st.RecentIDs[suppKey]; supp {
 			continue
 		}
-		model := strings.TrimSpace(r[3])
-		if model == "" || model == "default" {
-			if c := composers[composerID]; c != nil && c.Model != "" {
-				model = c.Model
-			}
-		}
-		if us.Cost == nil {
-			setCursorEstimate(u.prices, model, &us)
-		}
 		ts := parseUsageTime(r[4])
 		if ts == 0 {
 			if c := composers[composerID]; c != nil {
@@ -852,6 +843,26 @@ func (u *UsageTracker) scanCursorStateDBLocked(dbPath string, cutoff int64, cach
 		}
 		if ts == 0 {
 			ts = info.ModTime().Unix()
+		}
+		// If older bubble keys ("b:"/"s:") were already pruned below bprune,
+		// consult the durable per-composer watermark ("bw:") so reopening an old
+		// composer never recounts already-counted historical bubbles.
+		if bprune := st.RecentIDs["bprune"]; bprune > 0 {
+			if bw := st.RecentIDs["bw:"+composerID]; bw > 0 && ts > 0 && ts <= bw && ts < bprune {
+				continue
+			}
+		}
+		model := strings.TrimSpace(r[3])
+		if model == "" || model == "default" {
+			if c := composers[composerID]; c != nil && c.Model != "" {
+				model = c.Model
+			}
+		}
+		if us.Cost == nil {
+			setCursorEstimate(u.prices, model, &us)
+		}
+		if ts > st.RecentIDs["bw:"+composerID] {
+			st.RecentIDs["bw:"+composerID] = ts
 		}
 		if cacheCov != nil && cacheCov.covers(composerID, ts) {
 			st.RecentIDs[suppKey] = ts
@@ -970,21 +981,33 @@ func (u *UsageTracker) scanCursorStateDBLocked(dbPath string, cutoff int64, cach
 	// Prune expired bubble keys and stale composer usageData keys.
 	// When composerHeaders is populated, incremental scans only re-query
 	// composers within cursorLookbackSec, so bound bubble keys ("b:", "s:")
-	// to 2*cursorLookbackSec (48h) instead of keeping 365d of every bubble ID.
+	// to 2*cursorLookbackSec (48h) while retaining per-composer watermarks
+	// ("bw:") for full retention so reopening an old composer never recounts
+	// historical bubbles.
 	bubbleCutoff := cutoff
 	if hasPopulatedHeaders && st.CursorMS > 0 {
 		if lb := st.CursorMS/1000 - 2*cursorLookbackSec; lb > bubbleCutoff {
 			bubbleCutoff = lb
 		}
 	}
+	prunedBubbles := false
 	for k, v := range st.RecentIDs {
-		if (strings.HasPrefix(k, "b:") || strings.HasPrefix(k, "s:")) && v > 0 && v < bubbleCutoff {
-			delete(st.RecentIDs, k)
-		} else if strings.HasPrefix(k, "c:") && v > 0 && v < cutoff {
+		if strings.HasPrefix(k, "b:") || strings.HasPrefix(k, "s:") {
+			if v > 0 && v < bubbleCutoff {
+				if cid, _, ok := strings.Cut(k[2:], ":"); ok && cid != "" && v > st.RecentIDs["bw:"+cid] {
+					st.RecentIDs["bw:"+cid] = v
+				}
+				delete(st.RecentIDs, k)
+				prunedBubbles = true
+			}
+		} else if (strings.HasPrefix(k, "c:") || strings.HasPrefix(k, "bw:")) && v > 0 && v < cutoff {
 			delete(st.RecentIDs, k)
 		} else if !incremental && strings.HasPrefix(k, "u:") && !activeUsageKeys[k] {
 			delete(st.RecentIDs, k)
 		}
+	}
+	if prunedBubbles && bubbleCutoff > st.RecentIDs["bprune"] {
+		st.RecentIDs["bprune"] = bubbleCutoff
 	}
 	for k := range st.RecentIDs {
 		if strings.HasPrefix(k, "cs:") {

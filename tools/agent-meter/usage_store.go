@@ -641,7 +641,7 @@ func decodeUsageColdCache(raw []byte, wantSize, wantMtimeNS int64) (*usageColdSt
 	}
 
 	numStrs, ok := readUvarint()
-	if !ok || numStrs == 0 || numStrs > 1<<24 {
+	if !ok || numStrs == 0 || numStrs > 1<<24 || numStrs-1 > uint64(len(body)-pos) {
 		return nil, false
 	}
 	strTable := make([]string, numStrs)
@@ -661,7 +661,7 @@ func decodeUsageColdCache(raw []byte, wantSize, wantMtimeNS int64) (*usageColdSt
 	}
 
 	count := int(hdr.BucketCount)
-	if count < 0 || count > 20_000_000 {
+	if count < 0 || count > 20_000_000 || uint64(count)*11 > uint64(len(body)-pos) {
 		return nil, false
 	}
 	slab := make([]UsageBucket, count)
@@ -1099,6 +1099,43 @@ func moveAsideUsageFile(path string, err error) (aside string, keepReadOnly bool
 	return aside, false
 }
 
+// peekUsageColdJSONVersion reads only the leading bytes of coldPath's zstd
+// stream to detect a newer schema version without decompressing the archive.
+func peekUsageColdJSONVersion(coldPath string) error {
+	f, err := os.Open(coldPath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	dec, err := getUsageColdZstdDecoder()
+	if err != nil {
+		return err
+	}
+	defer putUsageColdZstdDecoder(dec)
+	if err := dec.Reset(f); err != nil {
+		return err
+	}
+	var buf [4096]byte
+	n := 0
+	for n < len(buf) {
+		rn, rerr := dec.Read(buf[n:])
+		n += rn
+		if rerr != nil {
+			break
+		}
+	}
+	_ = dec.Reset(nil)
+	if n == 0 {
+		return nil
+	}
+	if ver, ok := extractUsageJSONVersion(buf[:n]); ok {
+		if ver > usageStateVersion {
+			return errUsageNewer
+		}
+	}
+	return nil
+}
+
 // loadUsageHotFileForTracker reads usage.json and probes authoritative
 // usage-cold.json.zst metadata (plus optional binary cache header if valid)
 // without decompressing cold buckets, enabling lazy cold loading.
@@ -1145,15 +1182,17 @@ func loadUsageHotFileForTracker(path string) (
 	if coldInfo != nil {
 		coldCutoff = st.ColdCutoff
 		coldMinTS = st.ColdMinTS
-		if coldCutoff == 0 {
-			// If usage.json didn't record cold_cutoff (e.g. written by an older
-			// binary), check the optional binary cache header if it matches coldInfo.
-			if hdr, ok := peekUsageColdCacheHeader(usageColdCachePathForState(path), coldInfo); ok {
-				if hdr.MaxTS > 0 {
-					coldCutoff = hdr.MaxTS + usageBucketSec
-				}
-				coldMinTS = hdr.MinTS
+		hdr, cacheOK := peekUsageColdCacheHeader(usageColdCachePathForState(path), coldInfo)
+		if !cacheOK {
+			if cerr := peekUsageColdJSONVersion(coldPath); errors.Is(cerr, errUsageNewer) {
+				warnf("usage totals in %s are not being saved: %v", coldPath, cerr)
+				return nil, nil, "", nil, 0, 0, false, false
 			}
+		} else if coldCutoff == 0 {
+			if hdr.MaxTS > 0 {
+				coldCutoff = hdr.MaxTS + usageBucketSec
+			}
+			coldMinTS = hdr.MinTS
 		}
 	}
 
@@ -1279,10 +1318,10 @@ func (u *UsageTracker) ensureColdLoadedLocked() {
 	}
 	u.coldFileInfo = coldInfo
 	minTS, maxTS, _ := mergeColdBuckets(u.state, cold)
-	if minTS > 0 {
+	if minTS > 0 && (u.coldMinTS == 0 || minTS < u.coldMinTS) {
 		u.coldMinTS = minTS
 	}
-	if maxTS > 0 {
+	if maxTS > 0 && maxTS+usageBucketSec > u.coldCutoff {
 		u.coldCutoff = maxTS + usageBucketSec
 	}
 	if cold != nil && !cold.Normalized {

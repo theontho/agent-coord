@@ -333,14 +333,10 @@ func buildAgyConvIndex(files map[string]*TrackedFile) map[string]string {
 	return idx
 }
 
-// transferAgyConversationLocked hands off an already-tracked Antigravity
+// transferAgyConversationWithIndexLocked hands off an already-tracked Antigravity
 // conversation's cursor (Seq, Sum, metadata, LastIDs) when a mirror transcript
 // appears at newPath (e.g. ~/.gemini/antigravity-cli/brain/<conv> after the
 // conversation was first tracked from Desktop/IDE). Caller must hold u.mu.
-func (u *UsageTracker) transferAgyConversationLocked(newPath string) {
-	u.transferAgyConversationWithIndexLocked(newPath, nil, false)
-}
-
 func (u *UsageTracker) transferAgyConversationWithIndexLocked(newPath string, idxPtr *map[string]string, alreadyStatted bool) {
 	if u.state.Files[newPath] != nil {
 		return

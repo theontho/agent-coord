@@ -155,15 +155,11 @@ func buildGrokSessionIndex(files map[string]*TrackedFile) map[string]string {
 	return idx
 }
 
-// transferGrokSessionLocked hands off counted-turn state when a Grok session
-// previously tracked from Grok Build Desktop (~/.grok/agent-host*/sessions/*)
-// later appears under Grok CLI (~/.grok/sessions/*/*/events.jsonl), preventing
-// one-way double-counting while still picking up newer CLI turns.
-// Caller must hold u.mu.
-func (u *UsageTracker) transferGrokSessionLocked(eventsPath string) {
-	u.transferGrokSessionWithIndexLocked(eventsPath, nil, false)
-}
-
+// transferGrokSessionWithIndexLocked hands off counted-turn state when a Grok
+// session previously tracked from Grok Build Desktop
+// (~/.grok/agent-host*/sessions/*) later appears under Grok CLI
+// (~/.grok/sessions/*/*/events.jsonl), preventing one-way double-counting while
+// still picking up newer CLI turns. Caller must hold u.mu.
 func (u *UsageTracker) transferGrokSessionWithIndexLocked(eventsPath string, idxPtr *map[string]string, alreadyStatted bool) {
 	if u.state.Files[eventsPath] != nil {
 		return

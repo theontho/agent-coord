@@ -155,12 +155,8 @@ func buildDSHDirIndex(files map[string]*TrackedFile) map[string]string {
 	return idx
 }
 
-// transferDSHGenerationLocked moves state from an older session log file in
-// the same directory when dsh migrates session.jsonl -> session.v4.jsonl.zstd.
-func (u *UsageTracker) transferDSHGenerationLocked(newPath string) {
-	u.transferDSHGenerationWithIndexLocked(newPath, nil)
-}
-
+// transferDSHGenerationWithIndexLocked moves state from an older session log file
+// in the same directory when dsh migrates session.jsonl -> session.v4.jsonl.zstd.
 func (u *UsageTracker) transferDSHGenerationWithIndexLocked(newPath string, idxPtr *map[string]string) {
 	if u.state.Files[newPath] != nil {
 		return
@@ -956,8 +952,8 @@ func parseDSHLineFast(trimmed []byte) (dshFastEvent, bool) {
 	if len(trimmed) < 2 || trimmed[0] != '{' {
 		return dshFastEvent{}, false
 	}
-	// Fast O(1) prefix prefilter when "type" is the first JSON key (standard DSH format).
-	if ty, ok := prefixType(trimmed); ok {
+	// Fast O(1) prefix prefilter when unescaped "type" is the first JSON key.
+	if ty, ok := prefixType(trimmed); ok && bytes.IndexByte(ty, '\\') < 0 {
 		if canonicalDSHEventKind(ty) == "" {
 			return dshFastEvent{}, false
 		}

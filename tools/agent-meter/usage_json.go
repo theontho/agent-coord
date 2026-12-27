@@ -792,8 +792,9 @@ func (s *jsonFilterScanner) parseValue(depth int) (any, bool) {
 	}
 }
 
-// prefixType extracts the string value of a leading `{"type":"..."` field in
-// O(1) without scanning the rest of the line.
+// prefixType extracts the unescaped string value of a leading `{"type":"..."`
+// field in O(1) without scanning the rest of the line. Escaped strings fall
+// back (ok=false) so escape-aware scanners handle them cleanly.
 func prefixType(line []byte) ([]byte, bool) {
 	const pfx = `{"type":"`
 	if !bytes.HasPrefix(line, []byte(pfx)) {
@@ -804,11 +805,15 @@ func prefixType(line []byte) ([]byte, bool) {
 	if end <= 0 || end > 64 {
 		return nil, false
 	}
-	return rest[:end], true
+	val := rest[:end]
+	if bytes.IndexByte(val, '\\') >= 0 {
+		return nil, false
+	}
+	return val, true
 }
 
-// codexPrefixType extracts the top-level "type" value from Codex rollout lines
-// of the shape `{"timestamp":"...","type":"..."` in O(1).
+// codexPrefixType extracts the unescaped top-level "type" value from Codex
+// rollout lines of the shape `{"timestamp":"...","type":"..."` in O(1).
 func codexPrefixType(line []byte) ([]byte, bool) {
 	const pfx = `{"timestamp":"`
 	if !bytes.HasPrefix(line, []byte(pfx)) {
@@ -816,7 +821,7 @@ func codexPrefixType(line []byte) ([]byte, bool) {
 	}
 	rest := line[len(pfx):]
 	q := bytes.IndexByte(rest, '"')
-	if q < 0 || q > 64 {
+	if q < 0 || q > 64 || bytes.IndexByte(rest[:q], '\\') >= 0 {
 		return nil, false
 	}
 	rest = rest[q+1:]
@@ -829,5 +834,9 @@ func codexPrefixType(line []byte) ([]byte, bool) {
 	if end <= 0 || end > 64 {
 		return nil, false
 	}
-	return rest[:end], true
+	val := rest[:end]
+	if bytes.IndexByte(val, '\\') >= 0 {
+		return nil, false
+	}
+	return val, true
 }

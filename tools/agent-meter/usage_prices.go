@@ -354,7 +354,8 @@ func matchSnapshotSuffix(s string) bool {
 				matched = d
 			}
 		case 'v':
-			// v\d+(?::\d+)?
+			// v\d+(?::\d+)? — check both v\d+:\d+ (when remaining suffix matches)
+			// and v\d+ followed by another :suffix (e.g. -v1:2026-01-01).
 			d := 1
 			for d < len(rem) && isDigit(rem[d]) {
 				d++
@@ -365,9 +366,13 @@ func matchSnapshotSuffix(s string) bool {
 					for d2 < len(rem) && isDigit(rem[d2]) {
 						d2++
 					}
-					if d2 > d+1 && (d2 == len(rem) || isDelim(rem[d2])) {
-						matched = d2
-						break
+					if d2 > d+1 {
+						if d2 == len(rem) {
+							return true
+						}
+						if isDelim(rem[d2]) && matchSnapshotSuffix(rem[d2:]) {
+							return true
+						}
 					}
 				}
 				if d == len(rem) || isDelim(rem[d]) {

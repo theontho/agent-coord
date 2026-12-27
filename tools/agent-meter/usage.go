@@ -549,6 +549,9 @@ func (u *UsageTracker) addBucketOwnedLocked(ts int64, kind, provider, model, rep
 		repo = "unknown"
 	}
 	provider = providerFor(kind, provider, model)
+	if !u.coldLoaded && u.coldFileInfo != nil && (u.coldCutoff == 0 || bts < u.coldCutoff) {
+		u.ensureColdLoadedLocked()
+	}
 	key := bucketKeyWithProvider(bts, kind, provider, model, repo)
 	b := u.state.Buckets[key]
 	if b == nil {
@@ -1638,6 +1641,20 @@ func (u *UsageTracker) mergeSurfaceStageLocked(stage surfaceStage) {
 	for k, oc := range tr.state.OpenCode {
 		u.state.OpenCode[k] = oc
 	}
+	if !u.coldLoaded && u.coldFileInfo != nil && len(tr.state.Buckets) > 0 {
+		needCold := u.coldCutoff == 0
+		if !needCold {
+			for _, b := range tr.state.Buckets {
+				if b != nil && b.TS < u.coldCutoff {
+					needCold = true
+					break
+				}
+			}
+		}
+		if needCold {
+			u.ensureColdLoadedLocked()
+		}
+	}
 	for k, b := range tr.state.Buckets {
 		if b == nil {
 			continue
@@ -2116,6 +2133,11 @@ func (u *UsageTracker) Scan(now int64) {
 			u.lastRollupAt = now
 		}
 	}
+	if u.readOnly {
+		wantSaveState = false
+		wantSaveRollup = false
+		saveColdRollup = nil
+	}
 	u.mu.Unlock()
 
 	// Phase 4 (outside u.mu): Atomic state and rollup writes on disk.
@@ -2157,6 +2179,7 @@ func (u *UsageTracker) Scan(now int64) {
 			u.dirty = true
 			if savePlan.saveCold && !coldWritten {
 				u.coldDirty = true
+				saveColdRollup = nil
 			}
 		} else {
 			u.fileInfo = hotInfo
