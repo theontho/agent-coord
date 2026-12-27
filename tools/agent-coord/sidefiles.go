@@ -26,12 +26,23 @@ import (
 // AgentsSaveEvery is how stale agents' last-seen times may be on disk.
 const AgentsSaveEvery = 60 * time.Second
 
+type sideWriteBatch struct {
+	agents     []byte
+	msgRewrite []byte
+	msgAppends [][]byte
+}
+
+func (b sideWriteBatch) empty() bool {
+	return b.agents == nil && b.msgRewrite == nil && len(b.msgAppends) == 0
+}
+
 type sideFiles struct {
 	agents        []byte    // agents, as last encoded
 	agentsAt      time.Time // when; zero forces a new encoding
-	agentsWritten []byte    // as in agents.json
+	agentsWritten []byte    // as last staged/written to agents.json
 	msgLines      int       // lines in messages.jsonl
 	msgRewrite    bool      // the file must be rewritten (moved from an older state)
+	pendingAppend [][]byte  // queued message lines to append off-lock in coalesce mode
 }
 
 func (c *Coordinator) sidePath(name string) string {
@@ -95,7 +106,8 @@ func (c *Coordinator) loadSideFiles() {
 	}
 }
 
-// appendMessage adds a posted message to messages.jsonl.
+// appendMessage adds a posted message to messages.jsonl (or queues it for
+// off-lock writing on stateWriter in coalesce mode).
 func (c *Coordinator) appendMessage(m *Message) {
 	if c.memoryOnly || c.side.msgRewrite {
 		return // the next save writes them all
@@ -104,32 +116,56 @@ func (c *Coordinator) appendMessage(m *Message) {
 	if err != nil {
 		return
 	}
+	line = append(line, '\n')
+	if c.coalesce {
+		c.side.pendingAppend = append(c.side.pendingAppend, line)
+		c.side.msgLines++
+		c.dirty = true
+		return
+	}
+	if c.appendMessageLines([][]byte{line}) {
+		c.side.msgLines++
+	}
+}
+
+func (c *Coordinator) appendMessageLines(lines [][]byte) bool {
+	if len(lines) == 0 {
+		return true
+	}
 	path := c.sidePath("messages.jsonl")
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		c.stderr("agent-coord: messages: %v", err)
-		return
+		return false
 	}
 	// Messages may include command arguments: private to the user.
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		c.stderr("agent-coord: messages: %v", err)
-		return
+		return false
 	}
 	defer f.Close()
-	if _, err := f.Write(append(line, '\n')); err != nil {
-		c.stderr("agent-coord: messages: %v", err)
-		return
+	total := 0
+	for _, l := range lines {
+		total += len(l)
 	}
-	c.side.msgLines++
+	buf := make([]byte, 0, total)
+	for _, l := range lines {
+		buf = append(buf, l...)
+	}
+	if _, err := f.Write(buf); err != nil {
+		c.stderr("agent-coord: messages: %v", err)
+		return false
+	}
+	return true
 }
 
-// saveSideFiles writes agents.json when the agents changed (last-seen times
-// at most every AgentsSaveEvery) and rewrites messages.jsonl once trimming
-// left it long.
-func (c *Coordinator) saveSideFiles() {
+// stageSideFiles encodes any sidefiles due for persistence under c.mu without
+// performing disk I/O.
+func (c *Coordinator) stageSideFiles() sideWriteBatch {
 	if c.memoryOnly {
-		return
+		return sideWriteBatch{}
 	}
+	var batch sideWriteBatch
 	e := &c.side
 	if e.agents == nil || time.Since(e.agentsAt) >= AgentsSaveEvery {
 		if data, err := json.Marshal(c.State.Agents); err == nil {
@@ -137,9 +173,8 @@ func (c *Coordinator) saveSideFiles() {
 		}
 	}
 	if e.agents != nil && !bytes.Equal(e.agents, e.agentsWritten) {
-		if c.writeAtomic("agents.json", e.agents) {
-			e.agentsWritten = e.agents
-		}
+		batch.agents = e.agents
+		e.agentsWritten = e.agents
 	}
 	if e.msgRewrite || e.msgLines > len(c.State.Messages)+MaxMessages/2 {
 		var buf bytes.Buffer
@@ -149,9 +184,78 @@ func (c *Coordinator) saveSideFiles() {
 				buf.WriteByte('\n')
 			}
 		}
-		if c.writeAtomic("messages.jsonl", buf.Bytes()) {
-			e.msgLines, e.msgRewrite = len(c.State.Messages), false
+		msgBytes := buf.Bytes()
+		if msgBytes == nil {
+			msgBytes = []byte{}
 		}
+		batch.msgRewrite = msgBytes
+		e.msgLines, e.msgRewrite = len(c.State.Messages), false
+		e.pendingAppend = nil
+	} else if len(e.pendingAppend) > 0 {
+		batch.msgAppends = e.pendingAppend
+		e.pendingAppend = nil
+	}
+	return batch
+}
+
+// writeSideBatch writes staged sidefiles to disk. Safe outside c.mu when
+// serialized by stateWriter.wmu. Returns whether agents.json and messages.jsonl
+// writes succeeded.
+func (c *Coordinator) writeSideBatch(batch sideWriteBatch) (agentsOK, msgsOK bool) {
+	agentsOK, msgsOK = true, true
+	if batch.agents != nil {
+		agentsOK = c.writeAtomic("agents.json", batch.agents)
+	}
+	if batch.msgRewrite != nil {
+		msgsOK = c.writeAtomic("messages.jsonl", batch.msgRewrite)
+	}
+	if len(batch.msgAppends) > 0 {
+		if !c.appendMessageLines(batch.msgAppends) {
+			msgsOK = false
+		}
+	}
+	return agentsOK, msgsOK
+}
+
+// finishSideBatchLocked marks failed sidefile writes for retry on the next save
+// using the latest snapshot/message state (caller holds c.mu).
+func (c *Coordinator) finishSideBatchLocked(agentsOK, msgsOK bool) {
+	if !agentsOK {
+		c.side.agentsWritten = nil
+		c.side.agentsAt = time.Time{}
+	}
+	if !msgsOK {
+		c.side.msgRewrite = true
+		c.side.pendingAppend = nil
+	}
+	if (!agentsOK || !msgsOK) && c.coalesce {
+		c.dirty = true
+		c.mustFlush = true
+	}
+}
+
+func (c *Coordinator) writeSideBatchTracked(batch sideWriteBatch) bool {
+	agentsOK, msgsOK := c.writeSideBatch(batch)
+	if !agentsOK || !msgsOK {
+		c.mu.Lock()
+		c.finishSideBatchLocked(agentsOK, msgsOK)
+		c.mu.Unlock()
+		return false
+	}
+	return true
+}
+
+// saveSideFiles writes agents.json when the agents changed (last-seen times
+// at most every AgentsSaveEvery) and rewrites messages.jsonl once trimming
+// left it long.
+func (c *Coordinator) saveSideFiles() {
+	if c.memoryOnly {
+		return
+	}
+	batch := c.stageSideFiles()
+	if !batch.empty() {
+		agentsOK, msgsOK := c.writeSideBatch(batch)
+		c.finishSideBatchLocked(agentsOK, msgsOK)
 	}
 }
 

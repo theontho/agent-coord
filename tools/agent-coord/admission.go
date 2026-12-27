@@ -46,7 +46,10 @@ func (c *Coordinator) vmMem() int64 {
 // netBusy: a just-shrunk elastic lease's use still in the smoothed busy
 // figure is its own, not someone else's. Every other lease counts its claim.
 func (c *Coordinator) unleased() float64 {
-	once, outerOf := c.countedOnce(), c.nesting()
+	return c.unleasedWith(c.countedOnce(), c.nesting(), c.vmCores())
+}
+
+func (c *Coordinator) unleasedWith(once map[string]bool, outerOf map[string]string, vmCores float64) float64 {
 	leased := 0.0
 	for _, x := range c.State.Leases {
 		claim := c.cpuClaim(x)
@@ -57,7 +60,7 @@ func (c *Coordinator) unleased() float64 {
 		}
 		leased += claim
 	}
-	return math.Max(0, c.busy-c.vmCores()-leased)
+	return math.Max(0, c.busy-vmCores-leased)
 }
 
 // cpuClaim is the full size for a CPU lease; observed use for IO (zero
@@ -82,23 +85,43 @@ func (c *Coordinator) learnedCores(x *Lease) (float64, bool) {
 // learnedClaim is cpuEstimate (sizing.go) over the samples of x's label:
 // this agent's, else any agent's, else its kind's, else its project's.
 func (c *Coordinator) learnedClaim(x *Lease) (float64, bool) {
-	samples, _ := c.coresHistory(x)
-	return cpuEstimate(samples, CPULearnRuns)
+	key, samples, _ := c.coresHistoryKey(x)
+	n := len(samples)
+	if n < CPULearnRuns || n == 0 {
+		return 0, false
+	}
+	firstPtr, last := &samples[0], samples[n-1]
+	if entry, ok := c.cpuEstCache[key]; ok && entry.ptr == firstPtr && entry.n == n && entry.last == last {
+		return entry.claim, entry.ok
+	}
+	claim, ok := cpuEstimate(samples, CPULearnRuns)
+	if c.cpuEstCache == nil {
+		c.cpuEstCache = make(map[runKey]cpuEstCacheEntry, 32)
+	}
+	c.cpuEstCache[key] = cpuEstCacheEntry{ptr: firstPtr, n: n, last: last, claim: claim, ok: ok}
+	return claim, ok
+}
+
+// coresHistoryKey is coresHistory, also returning the runKey whose slice won.
+func (c *Coordinator) coresHistoryKey(x *Lease) (runKey, []sizeSample, string) {
+	c.loadSamples()
+	key, samples, from := learnedFromKey(c.coresSamples, x.Agent, x.Label, CPULearnRuns)
+	if len(samples) < CPULearnRuns {
+		// A new label: its project's recent runs, given more of them.
+		if project := c.project(x); project != "default" {
+			pk := projectKey(project)
+			if all := c.coresSamples[pk]; len(all) >= CPULearnProjectRuns {
+				return pk, all, "project"
+			}
+		}
+	}
+	return key, samples, from
 }
 
 // coresHistory is the CPU samples to size x by, and where they are from:
 // "label", "similar" (its kind, labels.go), "project", or "" without any.
 func (c *Coordinator) coresHistory(x *Lease) ([]sizeSample, string) {
-	c.loadSamples()
-	samples, from := learnedFrom(c.coresSamples, x.Agent, x.Label, CPULearnRuns)
-	if len(samples) < CPULearnRuns {
-		// A new label: its project's recent runs, given more of them.
-		if project := c.project(x); project != "default" {
-			if all := c.coresSamples[projectKey(project)]; len(all) >= CPULearnProjectRuns {
-				return all, "project"
-			}
-		}
-	}
+	_, samples, from := c.coresHistoryKey(x)
 	return samples, from
 }
 
@@ -328,30 +351,70 @@ func (c *Coordinator) nesting() map[string]string {
 	if len(c.ownCores) < 2 {
 		return nil
 	}
-	var measured []*Lease
+	measured := make([]*Lease, 0, min(len(c.State.Leases), len(c.ownCores)))
 	for _, x := range c.State.Leases {
 		if _, ok := c.ownCores[x.ID]; ok {
 			measured = append(measured, x)
 		}
 	}
-	if len(measured) < 2 {
+	m := len(measured)
+	if m < 2 {
 		return nil
 	}
-	var outerOf map[string]string
+	// Map PID -> measured indices so single-PID / small process trees run in
+	// O(H) instead of O(H^2). Iterate outer index j in ascending order so each
+	// inner i picks the smallest matching j, matching the original order.
+	pidToIdx := make(map[int][]int, m)
 	for i, x := range measured {
-		for j, outer := range measured {
-			if outer == x {
-				continue
-			}
-			tree, ok := c.trees[outer.ID]
-			inside := (ok && tree[x.PID]) || (!ok && x.PID == outer.PID)
-			if inside && (x.PID != outer.PID || j < i) {
-				if outerOf == nil {
-					outerOf = map[string]string{}
+		pidToIdx[x.PID] = append(pidToIdx[x.PID], i)
+	}
+	var bestBuf [64]int
+	var best []int
+	if m <= len(bestBuf) {
+		best = bestBuf[:m]
+	} else {
+		best = make([]int, m)
+	}
+	for i := range best {
+		best[i] = -1
+	}
+	found := false
+	for j, outer := range measured {
+		tree, ok := c.trees[outer.ID]
+		if ok {
+			if len(tree) <= m {
+				for pid := range tree {
+					for _, i := range pidToIdx[pid] {
+						if i != j && best[i] == -1 && (pid != outer.PID || j < i) {
+							best[i] = j
+							found = true
+						}
+					}
 				}
-				outerOf[x.ID] = outer.ID
-				break
+			} else {
+				for i, x := range measured {
+					if i != j && best[i] == -1 && tree[x.PID] && (x.PID != outer.PID || j < i) {
+						best[i] = j
+						found = true
+					}
+				}
 			}
+		} else {
+			for _, i := range pidToIdx[outer.PID] {
+				if j < i && best[i] == -1 {
+					best[i] = j
+					found = true
+				}
+			}
+		}
+	}
+	if !found {
+		return nil
+	}
+	outerOf := make(map[string]string, 4)
+	for i, j := range best {
+		if j >= 0 {
+			outerOf[measured[i].ID] = measured[j].ID
 		}
 	}
 	for inner, root := range outerOf {
@@ -402,14 +465,32 @@ func (c *Coordinator) onceCap(x *Lease) float64 {
 // counted-once lease's unmeasured size.
 func (c *Coordinator) netBusy(released map[string]bool) float64 {
 	once := c.countedOnce()
-	warming := c.warmingOnce()
+	warming := c.warmingOnceWith(once, c.now())
+	return c.netBusyWith(released, once, warming, c.nesting(), c.vmCores())
+}
+
+func (c *Coordinator) netBusyWith(released map[string]bool, once, warming map[string]bool, outerOf map[string]string, vmCores float64) float64 {
 	if len(released) > 0 && (len(once) > 0 || len(warming) > 0) {
-		for id := range released {
-			delete(once, id)
-			delete(warming, id)
+		// Copy only if released would mutate shared maps.
+		if len(once) > 0 {
+			cp := make(map[string]bool, len(once))
+			for k, v := range once {
+				if !released[k] {
+					cp[k] = v
+				}
+			}
+			once = cp
+		}
+		if len(warming) > 0 {
+			cp := make(map[string]bool, len(warming))
+			for k, v := range warming {
+				if !released[k] {
+					cp[k] = v
+				}
+			}
+			warming = cp
 		}
 	}
-	outerOf := c.nesting()
 	var inside map[string]float64 // counted-once leases nested in each outermost tree
 	if len(outerOf) > 0 && len(once) > 0 {
 		for _, x := range c.State.Leases {
@@ -451,7 +532,7 @@ func (c *Coordinator) netBusy(released map[string]bool) float64 {
 		}
 	}
 	if anyOnce {
-		outside := c.busy - c.vmCores() - attributed
+		outside := c.busy - vmCores - attributed
 		net -= math.Min(openOnce, math.Max(0, outside-slack))
 	}
 	return math.Max(0, net)
@@ -460,12 +541,14 @@ func (c *Coordinator) netBusy(released map[string]bool) float64 {
 // warmingOnce are warming CPU leases whose own measured use comes out of
 // the busy figure (WarmupOnce), since they count at their claim meanwhile.
 func (c *Coordinator) warmingOnce() map[string]bool {
+	return c.warmingOnceWith(c.countedOnce(), c.now())
+}
+
+func (c *Coordinator) warmingOnceWith(once map[string]bool, now float64) map[string]bool {
 	if !c.warmupOnce {
 		return nil
 	}
 	var out map[string]bool
-	once := c.countedOnce()
-	now := c.now()
 	for _, x := range c.State.Leases {
 		if !x.IO && !once[x.ID] && isWarming(x, now) {
 			if out == nil {
@@ -689,20 +772,41 @@ func (c *Coordinator) why(req *Lease) (string, string) {
 // whyKind is why(req), skipping reason formatting when the result matches
 // non-empty prevKind.
 func (c *Coordinator) whyKind(req *Lease, prevKind string) (string, string) {
+	return c.whyKindCached(req, prevKind, nil)
+}
+
+// whyKindCached is whyKind reusing H-holder invariant metrics from cache when
+// non-nil.
+func (c *Coordinator) whyKindCached(req *Lease, prevKind string, cache *admitCache) (string, string) {
+	var s *leaseSnapshot
+	if cache != nil {
+		s = cache.snapshot(c)
+	}
 	leases := c.State.Leases
 	now := c.now()
+	if s != nil {
+		now = s.now
+	}
 	small := req.Cores <= SmallCores && req.Mem <= SmallMem && !req.Exclusive &&
 		len(req.Locks) == 0 && req.Headroom == 0 && len(req.Disk) == 0 &&
 		req.DiskSlotSize == 0 && req.DiskSlotReq == ""
-	for _, holder := range leases {
-		if holder.Exclusive {
-			if holder.ExclusiveMemory || !small || !c.exclusiveIdle(holder, "machine", now) {
-				if prevKind == "exclusive" {
-					return "exclusive", ""
-				}
-				return "exclusive", fmt.Sprintf("%s holds an exclusive lease (%s)", holder.Agent, holder.Label)
+	var exHolder *Lease
+	if s != nil {
+		exHolder = s.exclusiveHolder
+	} else {
+		for _, holder := range leases {
+			if holder.Exclusive {
+				exHolder = holder
+				break
 			}
-			break
+		}
+	}
+	if exHolder != nil {
+		if exHolder.ExclusiveMemory || !small || !c.exclusiveIdle(exHolder, "machine", now) {
+			if prevKind == "exclusive" {
+				return "exclusive", ""
+			}
+			return "exclusive", fmt.Sprintf("%s holds an exclusive lease (%s)", exHolder.Agent, exHolder.Label)
 		}
 	}
 	if req.Exclusive && len(leases) > 0 {
@@ -745,32 +849,50 @@ func (c *Coordinator) whyKind(req *Lease, prevKind string) (string, string) {
 			return "disk-slot", reason
 		}
 	}
-	if tooBig := c.tooBig(req); tooBig != "" {
-		return "too-big", tooBig
+	var cores float64
+	var mem int64
+	var eps float64
+	if s != nil {
+		cores, mem, eps = s.cores, s.mem, s.eps
+	} else {
+		cores, mem = c.capacity()
+		eps = c.eps()
+	}
+	if math.Max(req.Cores, c.cpuClaim(req)+req.Headroom) > cores || req.Mem > mem {
+		return "too-big", fmt.Sprintf("more than this computer has (%s cores, %s)", g(cores), human(float64(mem)))
 	}
 	if kind, reason := c.pressureHold(req); kind != "" {
 		return kind, reason
 	}
-	cores, mem := c.capacity()
 	var borrow map[string]bool
-	if small {
-		for _, x := range leases {
-			if x.IO || x.Headroom != 0 || x.Reserve || len(x.ExclusiveLocks) == 0 {
-				continue
-			}
-			idle := true
-			for _, name := range x.ExclusiveLocks {
-				idle = idle && c.exclusiveIdle(x, name, now)
-			}
-			if idle {
-				if borrow == nil {
-					borrow = map[string]bool{}
+	if small && (s == nil || s.hasExclusiveLockLeases) {
+		if s != nil {
+			borrow = s.idleBorrow(c)
+		} else {
+			for _, x := range leases {
+				if x.IO || x.Headroom != 0 || x.Reserve || len(x.ExclusiveLocks) == 0 {
+					continue
 				}
-				borrow[x.ID] = true
+				idle := true
+				for _, name := range x.ExclusiveLocks {
+					idle = idle && c.exclusiveIdle(x, name, now)
+				}
+				if idle {
+					if borrow == nil {
+						borrow = map[string]bool{}
+					}
+					borrow[x.ID] = true
+				}
 			}
 		}
 	}
-	usedCores, usedMem := c.usage(borrow)
+	var usedCores float64
+	var usedMem int64
+	if len(borrow) == 0 && s != nil {
+		usedCores, usedMem = s.usedCores, s.usedMem
+	} else {
+		usedCores, usedMem = c.usage(borrow)
+	}
 	reqCores := c.cpuClaim(req)
 	// IO leases (downloads, uploads, disk streams) don't wait for free cores:
 	// they barely use CPU, and their measured use still counts against
@@ -779,11 +901,24 @@ func (c *Coordinator) whyKind(req *Lease, prevKind string) (string, string) {
 		if reason := c.shareHold(req, usedCores); reason != "" {
 			return "cores", reason
 		}
-	} else if !req.IO && usedCores+c.cpuNeed(req) > c.cpuLimit(req)+c.eps() {
-		if prevKind == "cores" {
-			return "cores", ""
+	} else if !req.IO {
+		limit := cores
+		if c.cpuOvercommit > 1 && c.cpuPSI != nil && *c.cpuPSI <= CPUPSILimit &&
+			!req.Exclusive && len(req.ExclusiveLocks) == 0 && req.Headroom == 0 && !req.Reserve {
+			if s != nil {
+				if !s.hasGuaranteedLease {
+					limit = cores * c.cpuOvercommit
+				}
+			} else {
+				limit = c.cpuLimit(req)
+			}
 		}
-		return "cores", fmt.Sprintf("%.1f of %s cores free", math.Max(cores-usedCores, 0), g(cores)) + c.fixedHint(req)
+		if usedCores+c.cpuNeed(req) > limit+eps {
+			if prevKind == "cores" {
+				return "cores", ""
+			}
+			return "cores", fmt.Sprintf("%.1f of %s cores free", math.Max(cores-usedCores, 0), g(cores)) + c.fixedHint(req)
+		}
 	}
 	// Memory: by reservation (every lease at its size, as always), or by
 	// measured use (see memRoom) when that does not fit.
@@ -796,7 +931,13 @@ func (c *Coordinator) whyKind(req *Lease, prevKind string) (string, string) {
 				human(float64(max(mem-usedMem, 0))), human(float64(mem)), (usedMem+need-mem+MiB-1)/MiB)
 		}
 	} else if c.available != nil {
-		live := c.liveMemory(req)
+		var live liveMemory
+		if s != nil {
+			live = c.hostMemory(req)
+			live.growth = s.warmingGrowth
+		} else {
+			live = c.liveMemory(req)
+		}
 		if need > live.room() {
 			kind = "available"
 			if prevKind != kind {
@@ -807,24 +948,42 @@ func (c *Coordinator) whyKind(req *Lease, prevKind string) (string, string) {
 	if kind != "" && req.ExclusiveMemory {
 		return kind, reason
 	}
-	if kind != "" && !c.memFits(need, nil) {
-		if prevKind != kind {
-			if room, over, ok := c.memRoom(nil); ok {
+	if kind != "" {
+		var room, over int64
+		var ok bool
+		if s != nil {
+			room, over, ok = c.memRoomSnap(s, nil, nil)
+		} else {
+			room, over, ok = c.memRoom(nil)
+		}
+		if !(ok && need <= min(room, over)) {
+			if prevKind != kind && ok {
 				reason = fmt.Sprintf("%s by reservation; %s by measured use (after growth allowances and a safety margin)",
 					reason, human(float64(max(min(room, over), 0))))
 			}
+			return kind, reason
 		}
-		return kind, reason
 	}
 	keeper := req
-	for _, x := range leases {
-		if x.Headroom > keeper.Headroom {
-			keeper = x
+	if s != nil {
+		if s.maxHeadroomKeeper != nil && s.maxHeadroomKeeper.Headroom > keeper.Headroom {
+			keeper = s.maxHeadroomKeeper
+		}
+	} else {
+		for _, x := range leases {
+			if x.Headroom > keeper.Headroom {
+				keeper = x
+			}
 		}
 	}
 	if need := keeper.Headroom; need != 0 {
-		claimed := c.claimed()
-		if claimed+reqCores+need > cores+c.eps() {
+		var claimed float64
+		if s != nil {
+			claimed = s.claimed
+		} else {
+			claimed = c.claimed()
+		}
+		if claimed+reqCores+need > cores+eps {
 			if prevKind == "headroom" {
 				return "headroom", ""
 			}

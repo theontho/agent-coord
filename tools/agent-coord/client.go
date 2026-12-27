@@ -87,6 +87,16 @@ func rawCall(request map[string]any, socketPath string) (map[string]any, error) 
 		return fail("agent-coord: the service isn't reachable (%v). %s", err, startHint())
 	}
 	request = withSession(request)
+	if request["op"] == "poll" && numOr(request, "wait", 0) > 0 {
+		if _, set := request["cancel_on_close"]; !set {
+			cp := make(map[string]any, len(request)+1)
+			for k, v := range request {
+				cp[k] = v
+			}
+			cp["cancel_on_close"] = true
+			request = cp
+		}
+	}
 	var conn net.Conn
 	var err error
 	if windows {

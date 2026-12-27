@@ -72,8 +72,8 @@ func (c *Coordinator) newPlannerWithCap(queueLen int) *planner {
 		jobs:       make([]planJob, 0, len(c.State.Leases)+queueLen),
 		lastSource: "now", window: c.planWindow()}
 	for _, x := range c.State.Leases {
-		end := c.bucket(c.holderEnd(x, now))
-		_, source := c.holderPrediction(x)
+		rawEnd, _, source := c.holderEndWithPred(x, now)
+		end := c.bucket(rawEnd)
 		if x.Corrections > 0 {
 			source = "corrected"
 		}
@@ -352,6 +352,64 @@ func (c *Coordinator) planLine(queue []*Lease) map[*Lease]Planned {
 		out[req] = planned
 	}
 	return out
+}
+
+// planLineCached caches planLine(c.State.Queue) keyed by (stateGen, floor(now),
+// busy, available, capacity, queue/lease shape) so read-only poll storms and
+// status calls reuse one sweep.
+func (c *Coordinator) planLineCached() map[*Lease]Planned {
+	queue := c.State.Queue
+	if len(queue) == 0 {
+		return nil
+	}
+	now := c.now()
+	sec := int64(math.Floor(now))
+	cores, mem := c.capacity()
+	hasAvail := c.available != nil
+	var avail int64
+	if hasAvail {
+		avail = *c.available
+	}
+	head := queue[0]
+	var firstLease, lastLease *Lease
+	nLeases := len(c.State.Leases)
+	if nLeases > 0 {
+		firstLease, lastLease = c.State.Leases[0], c.State.Leases[nLeases-1]
+	}
+	timeOK := now == c.planCacheAt || (c.coalesce && sec == c.planCacheSec)
+	if c.planCache != nil &&
+		c.planCacheGen == c.stateGen &&
+		timeOK &&
+		c.planCacheBusy == c.busy &&
+		c.planCacheHasAvail == hasAvail &&
+		c.planCacheAvail == avail &&
+		c.planCacheCores == cores &&
+		c.planCacheMem == mem &&
+		c.planCacheConfig == c.config &&
+		c.planCacheQueueLen == len(queue) &&
+		c.planCacheHead == head &&
+		c.planCacheLeaseLen == nLeases &&
+		c.planCacheFirstLease == firstLease &&
+		c.planCacheLastLease == lastLease {
+		return c.planCache
+	}
+	plan := c.planLine(queue)
+	c.planCache = plan
+	c.planCacheGen = c.stateGen
+	c.planCacheAt = now
+	c.planCacheSec = sec
+	c.planCacheBusy = c.busy
+	c.planCacheHasAvail = hasAvail
+	c.planCacheAvail = avail
+	c.planCacheCores = cores
+	c.planCacheMem = mem
+	c.planCacheConfig = c.config
+	c.planCacheQueueLen = len(queue)
+	c.planCacheHead = head
+	c.planCacheLeaseLen = nLeases
+	c.planCacheFirstLease = firstLease
+	c.planCacheLastLease = lastLease
+	return plan
 }
 
 // planWindow is how far ahead starts are planned (backfill_window).

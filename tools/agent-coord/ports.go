@@ -3,7 +3,6 @@ package main
 import (
 	"fmt"
 	"net"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,6 +28,7 @@ const (
 	DefaultPortLow   = 20000
 	DefaultPortHigh  = 29999
 	DefaultPortBlock = 20
+	BusyPortTTL      = 10.0 // seconds to skip a base recently found externally bound
 )
 
 // PortBlock is a held block of ports.
@@ -133,62 +133,278 @@ func portFree(port int) bool {
 	return !ipv6Works() || (try("tcp6", "::1") && try("tcp6", "::"))
 }
 
+func (c *Coordinator) notePortFreed(base int) {
+	if base > 0 && (c.portCursor == 0 || base < c.portCursor) {
+		c.portCursor = base
+	}
+}
+
+func (c *Coordinator) portOverlapKind(base, count int, ignore *PortBlock) (heldOverlap, probingOverlap bool) {
+	end := base + count
+	for _, b := range c.State.Ports {
+		if b != nil && b != ignore && base < b.Base+b.Count && b.Base < end {
+			return true, false
+		}
+	}
+	for _, r := range c.probingPorts {
+		if base < r.base+r.count && r.base < end {
+			return false, true
+		}
+	}
+	return false, false
+}
+
+func (c *Coordinator) portOverlapsExcluding(base, count int, ignore *PortBlock) bool {
+	held, probing := c.portOverlapKind(base, count, ignore)
+	return held || probing
+}
+
 // sweepPorts drops lease blocks whose lease is gone (a request refused
 // after its block was set aside, or state from before a crash).
 func (c *Coordinator) sweepPorts() bool {
 	if len(c.State.Ports) == 0 {
 		return false
 	}
-	live := map[string]bool{}
-	for _, x := range append(append([]*Lease{}, c.State.Leases...), c.State.Queue...) {
+	live := make(map[string]bool, len(c.State.Leases)+len(c.State.Queue))
+	for _, x := range c.State.Leases {
 		live[x.ID] = true
 	}
-	kept := c.State.Ports[:0:0]
-	for _, b := range c.State.Ports {
+	for _, x := range c.State.Queue {
+		live[x.ID] = true
+	}
+	var kept []*PortBlock
+	for i, b := range c.State.Ports {
 		if b != nil && b.Count > 0 && (b.Lease == "" || live[b.Lease]) {
-			kept = append(kept, b)
+			if kept != nil {
+				kept = append(kept, b)
+			}
+		} else {
+			if kept == nil {
+				kept = make([]*PortBlock, i, len(c.State.Ports)-1)
+				copy(kept, c.State.Ports[:i])
+			}
+			if b != nil {
+				c.notePortFreed(b.Base)
+			}
 		}
 	}
-	changed := len(kept) != len(c.State.Ports)
+	if kept == nil {
+		return false
+	}
 	c.State.Ports = kept
-	return changed
+	return true
 }
+
+// maxUnlockedPortRetries bounds retries if concurrent config changes or port
+// races happen while c.mu is unlocked; beyond this, findPorts falls back to a
+// locked scan so it always terminates.
+const maxUnlockedPortRetries = 8
 
 // findPorts is the first free block of count ports, or an error.
 func (c *Coordinator) findPorts(count int) (int, string) {
+	return c.findPortsExcluding(count, nil)
+}
+
+// findPortsExcluding finds a free block of count ports ignoring block `ignore`
+// (used when replacing an agent's own sticky block without dropping it first).
+// Caller holds c.mu and has not mutated c.State; portFreeFn bind probes run
+// with c.mu released while reserving the candidate range in c.probingPorts,
+// re-verifying all preconditions under c.mu before returning.
+func (c *Coordinator) findPortsExcluding(count int, ignore *PortBlock) (int, string) {
 	c.sweepPorts()
 	pool := c.config.Ports.orDefault()
 	if count < 1 || count > pool.High-pool.Low+1 {
 		return 0, fmt.Sprintf("ports: ask for 1 to %d ports", pool.High-pool.Low+1)
 	}
-	held := append([]*PortBlock{}, c.State.Ports...)
-	sort.Slice(held, func(i, j int) bool { return held[i].Base < held[j].Base })
-	inUse := 0
-	for base := pool.Low; base+count-1 <= pool.High; base += pool.Block {
-		overlaps := false
-		for _, b := range held {
-			if base < b.Base+b.Count && b.Base < base+count {
-				overlaps = true
-				break
+	if pool != c.portPoolCfg {
+		c.portPoolCfg = pool
+		c.portCursor = pool.Low
+		clear(c.busyPortBases)
+	}
+	maxBase := pool.High - count + 1
+	numSlots := (maxBase-pool.Low)/pool.Block + 1
+	if numSlots <= 0 {
+		return 0, fmt.Sprintf("ports: no free block of %d in %d-%d (%d held, %d skipped as in use); "+
+			"release some (agent-coord ports --release) or widen [ports] range", count, pool.Low, pool.High,
+			len(c.State.Ports), 0)
+	}
+	scanStart := c.portCursor
+	if ignore != nil && ignore.Base >= pool.Low && (scanStart == 0 || ignore.Base < scanStart) {
+		scanStart = ignore.Base
+	}
+	startIdx := 0
+	if scanStart >= pool.Low && scanStart <= maxBase {
+		startIdx = (scanStart - pool.Low) / pool.Block
+	}
+
+	probeBlock := func(probeFn func(int) bool, base, n int) bool {
+		if c.probingPorts == nil {
+			c.probingPorts = map[uint64]portRange{}
+		}
+		if c.probingCh == nil {
+			c.probingCh = make(chan struct{})
+		}
+		c.probingSeq++
+		tok := c.probingSeq
+		c.probingPorts[tok] = portRange{base: base, count: n}
+		c.mu.Unlock()
+		defer func() {
+			c.mu.Lock()
+			delete(c.probingPorts, tok)
+			if c.probingCh != nil {
+				close(c.probingCh)
+				if len(c.probingPorts) > 0 {
+					c.probingCh = make(chan struct{})
+				} else {
+					c.probingCh = nil
+				}
+			}
+		}()
+		c.portProbeMu.Lock()
+		defer c.portProbeMu.Unlock()
+		for p := base; p < base+n; p++ {
+			if !probeFn(p) {
+				return false
 			}
 		}
-		if overlaps {
+		return true
+	}
+
+	contentionRetries := 0
+	for waitAttempt := 0; ; waitAttempt++ {
+		inUse := 0
+		sawProbing := false
+		var skippedBusy []int
+		// Pass 0: scan from cursor, skipping recently-busy bases within BusyPortTTL.
+		for step := 0; step < numSlots; step++ {
+			idx := (startIdx + step) % numSlots
+			base := pool.Low + idx*pool.Block
+			if held, probing := c.portOverlapKind(base, count, ignore); held || probing {
+				if probing {
+					sawProbing = true
+				}
+				continue
+			}
+			if ts, ok := c.busyPortBases[base]; ok {
+				if c.mono()-ts < BusyPortTTL {
+					skippedBusy = append(skippedBusy, base)
+					continue
+				}
+				delete(c.busyPortBases, base)
+			}
+			probeFn := portFreeFn
+			if !probeBlock(probeFn, base, count) {
+				if c.busyPortBases == nil {
+					c.busyPortBases = map[int]float64{}
+				}
+				c.busyPortBases[base] = c.mono()
+				inUse++
+				continue
+			}
+			// Re-verify pool config and non-overlap under c.mu after relocking.
+			if c.config.Ports.orDefault() != pool || c.portOverlapsExcluding(base, count, ignore) {
+				contentionRetries++
+				if contentionRetries >= maxUnlockedPortRetries {
+					return c.findPortsLocked(count, ignore)
+				}
+				continue
+			}
+			nextBase := base + pool.Block
+			if nextBase > pool.High {
+				nextBase = pool.Low
+			}
+			c.portCursor = nextBase
+			delete(c.busyPortBases, base)
+			return base, ""
+		}
+		// Pass 1: before reporting pool exhaustion, retry any bases skipped due to BusyPortTTL.
+		for _, base := range skippedBusy {
+			if held, probing := c.portOverlapKind(base, count, ignore); held || probing {
+				if probing {
+					sawProbing = true
+				}
+				continue
+			}
+			probeFn := portFreeFn
+			if !probeBlock(probeFn, base, count) {
+				c.busyPortBases[base] = c.mono()
+				inUse++
+				continue
+			}
+			if c.config.Ports.orDefault() != pool || c.portOverlapsExcluding(base, count, ignore) {
+				contentionRetries++
+				if contentionRetries >= maxUnlockedPortRetries {
+					return c.findPortsLocked(count, ignore)
+				}
+				continue
+			}
+			nextBase := base + pool.Block
+			if nextBase > pool.High {
+				nextBase = pool.Low
+			}
+			c.portCursor = nextBase
+			delete(c.busyPortBases, base)
+			return base, ""
+		}
+		if sawProbing && c.probingCh != nil {
+			if waitAttempt >= maxUnlockedPortRetries {
+				return c.findPortsLocked(count, ignore)
+			}
+			ch := c.probingCh
+			stopping := c.stopping
+			c.mu.Unlock()
+			select {
+			case <-ch:
+			case <-stopping:
+				c.mu.Lock()
+				return 0, "ports: service stopping"
+			}
+			c.mu.Lock()
+			c.sweepPorts()
+			if c.config.Ports.orDefault() != pool {
+				return c.findPortsLocked(count, ignore)
+			}
+			continue
+		}
+		return 0, fmt.Sprintf("ports: no free block of %d in %d-%d (%d held, %d skipped as in use); "+
+			"release some (agent-coord ports --release) or widen [ports] range", count, pool.Low, pool.High,
+			len(c.State.Ports), inUse)
+	}
+}
+
+// findPortsLocked is the bounded-fallback synchronous scan under c.mu.
+func (c *Coordinator) findPortsLocked(count int, ignore *PortBlock) (int, string) {
+	c.sweepPorts()
+	pool := c.config.Ports.orDefault()
+	if count < 1 || count > pool.High-pool.Low+1 {
+		return 0, fmt.Sprintf("ports: ask for 1 to %d ports", pool.High-pool.Low+1)
+	}
+	inUse := 0
+	for base := pool.Low; base+count-1 <= pool.High; base += pool.Block {
+		if c.portOverlapsExcluding(base, count, ignore) {
 			continue
 		}
 		free := true
 		for p := base; p < base+count; p++ {
 			if !portFreeFn(p) {
-				free, inUse = false, inUse+1
+				free = false
+				inUse++
 				break
 			}
 		}
 		if free {
+			nextBase := base + pool.Block
+			if nextBase > pool.High {
+				nextBase = pool.Low
+			}
+			c.portCursor = nextBase
+			delete(c.busyPortBases, base)
 			return base, ""
 		}
 	}
 	return 0, fmt.Sprintf("ports: no free block of %d in %d-%d (%d held, %d skipped as in use); "+
 		"release some (agent-coord ports --release) or widen [ports] range", count, pool.Low, pool.High,
-		len(held), inUse)
+		len(c.State.Ports), inUse)
 }
 
 // leasePorts is a lease's block, if it has one.
@@ -217,6 +433,9 @@ func (c *Coordinator) dropPorts(drop func(*PortBlock) bool) []*PortBlock {
 	for _, b := range c.State.Ports {
 		if drop(b) {
 			gone = append(gone, b)
+			if b != nil {
+				c.notePortFreed(b.Base)
+			}
 		} else {
 			kept = append(kept, b)
 		}
@@ -276,18 +495,36 @@ func (c *Coordinator) opPorts(req map[string]any, agent string) reply {
 		count = c.config.Ports.orDefault().Block
 	}
 	cwd := getStr(req, "cwd", "")
-	if b := c.stickyPorts(agent); b != nil {
-		if !truthy(req["count"]) || b.Count == count {
-			if cwd != "" {
-				b.Cwd = cwd
-			}
-			return portsReply(b)
+	existing := c.stickyPorts(agent)
+	if existing != nil && (!truthy(req["count"]) || existing.Count == count) {
+		if cwd != "" {
+			existing.Cwd = cwd
 		}
-		c.dropPorts(func(x *PortBlock) bool { return x == b })
+		return portsReply(existing)
 	}
-	base, err := c.findPorts(count)
+	// Do NOT mutate c.State.Ports before findPortsExcluding, which unlocks c.mu
+	// while probing TCP binds. Only replace existing after probing succeeds.
+	base, err := c.findPortsExcluding(count, existing)
+	hasCount := truthy(req["count"])
 	if err != "" {
+		if cur := c.stickyPorts(agent); cur != nil && cur != existing && (!hasCount || cur.Count == count) {
+			if cwd != "" {
+				cur.Cwd = cwd
+			}
+			return portsReply(cur)
+		}
 		return errorReply("%s", err)
+	}
+	// Re-check under c.mu in case another concurrent opPorts for this agent raced while unlocked.
+	if cur := c.stickyPorts(agent); cur != nil {
+		if cur != existing && (!hasCount || cur.Count == count) {
+			if cwd != "" {
+				cur.Cwd = cwd
+			}
+			c.notePortFreed(base)
+			return portsReply(cur)
+		}
+		c.dropPorts(func(x *PortBlock) bool { return x == cur })
 	}
 	b := &PortBlock{Base: base, Count: count, Agent: agent, Cwd: cwd, Since: round(c.now(), 1)}
 	c.State.Ports = append(c.State.Ports, b)

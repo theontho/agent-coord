@@ -13,12 +13,12 @@ import (
 type handleWatcher struct {
 	mu      sync.Mutex
 	watched map[int]*handleWatch
-	wake    func()
+	wake    func(pid int)
 }
 
 type handleWatch struct{ process, cancel win.Handle }
 
-func newExitWatcher(wake func()) exitWatcher {
+func newExitWatcher(wake func(pid int)) exitWatcher {
 	return &handleWatcher{watched: map[int]*handleWatch{}, wake: wake}
 }
 
@@ -51,7 +51,7 @@ func (w *handleWatcher) watch(pid int) error {
 		win.CloseHandle(e.process)
 		win.CloseHandle(e.cancel)
 		if r == win.WAIT_OBJECT_0 {
-			w.wake()
+			w.wake(pid)
 		}
 	}()
 	return nil

@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"time"
 )
@@ -76,6 +77,10 @@ func (c *Coordinator) resetLearned() {
 	c.lastRun = map[runKey]float64{}
 	c.learnedTo = 0
 	c.used, c.usedAt = map[string]float64{}, 0
+	c.allLabelsValid, c.allLabelsHas, c.allLabelsMedian = false, false, 0
+	c.memEstCache = nil
+	c.cpuEstCache = nil
+	c.stateGen++
 }
 
 // loadSamples loads the learned summary once: from learned.json, else by
@@ -156,6 +161,10 @@ func (c *Coordinator) loadLearned() bool {
 		})
 		c.learnedDirty = true
 	}
+	c.allLabelsValid = false
+	c.memEstCache = nil
+	c.cpuEstCache = nil
+	c.stateGen++
 	return true
 }
 
@@ -176,6 +185,10 @@ func (c *Coordinator) addKinds(keys []learnedKey) {
 		c.peakSamples[to] = lastN(append(c.peakSamples[to], c.peakSamples[from]...), MemHistoryKeep)
 		c.coresSamples[to] = lastN(append(c.coresSamples[to], c.coresSamples[from]...), CPULearnKeep)
 	}
+	c.allLabelsValid = false
+	c.memEstCache = nil
+	c.cpuEstCache = nil
+	c.stateGen++
 }
 
 // forgetLearned drops keys whose newest run is LearnedForget older than the
@@ -195,46 +208,135 @@ func (c *Coordinator) forgetLearned() {
 			delete(c.peakSamples, key)
 			delete(c.coresSamples, key)
 			delete(c.diskSamples, key)
+			delete(c.memEstCache, key)
+			delete(c.cpuEstCache, key)
+			c.allLabelsValid = false
 			c.learnedDirty = true
+			c.stateGen++
 		}
 	}
 }
 
-// saveLearned writes learned.json if it changed, at most every
-// LearnedSaveEvery unless now is set.
-func (c *Coordinator) saveLearned(now bool) {
-	if c.memoryOnly || c.samples == nil || !c.learnedDirty || (!now && time.Since(c.learnedAt) < LearnedSaveEvery) {
-		return
-	}
+// snapshotLearned builds a learnedOnDisk snapshot under c.mu.Lock(). When
+// clone is true, slices and maps are copied so encoding can run off-lock.
+func (c *Coordinator) snapshotLearned(clone bool) (learnedOnDisk, string) {
 	c.forgetLearned()
-	disk := learnedOnDisk{Version: learnedVersion, Kinds: true, Through: c.learnedTo, Keys: []learnedKey{},
-		Usage: c.usageSaved(), UsageAt: c.usedAt}
+	disk := learnedOnDisk{
+		Version: learnedVersion,
+		Kinds:   true,
+		Through: c.learnedTo,
+		Keys:    make([]learnedKey, 0, len(c.lastRun)),
+		Usage:   c.usageSaved(),
+		UsageAt: c.usedAt,
+	}
 	keys := make([]runKey, 0, len(c.lastRun))
 	for key := range c.lastRun {
 		keys = append(keys, key)
 	}
 	sortRunKeys(keys)
 	for _, key := range keys {
-		disk.Keys = append(disk.Keys, learnedKey{Agent: key.Agent, Any: key.Any, Label: key.Label, Repo: key.Repo,
-			Last: c.lastRun[key], Runs: c.samples[key], Mem: c.peakSamples[key], CPU: c.coresSamples[key],
-			Disk: c.diskSamples[key]})
+		runs := c.samples[key]
+		mem := c.peakSamples[key]
+		cpu := c.coresSamples[key]
+		dsk := c.diskSamples[key]
+		if clone {
+			runs = slices.Clone(runs)
+			mem = slices.Clone(mem)
+			cpu = slices.Clone(cpu)
+			if len(dsk) > 0 {
+				cp := make(map[string][]sizeSample, len(dsk))
+				for mount, list := range dsk {
+					cp[mount] = slices.Clone(list)
+				}
+				dsk = cp
+			}
+		}
+		disk.Keys = append(disk.Keys, learnedKey{
+			Agent: key.Agent, Any: key.Any, Label: key.Label, Repo: key.Repo,
+			Last: c.lastRun[key], Runs: runs, Mem: mem, CPU: cpu, Disk: dsk,
+		})
 	}
+	return disk, c.learnedPath()
+}
+
+// writeLearnedDisk encodes and atomically writes learned.json. Safe to call
+// outside c.mu; serialized by c.learnedWriteMu.
+func (c *Coordinator) writeLearnedDisk(disk learnedOnDisk, path string) bool {
+	c.learnedWriteMu.Lock()
+	defer c.learnedWriteMu.Unlock()
 	data, err := json.Marshal(disk)
 	if err != nil {
-		return
+		return false
 	}
-	path := c.learnedPath()
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		c.stderr("agent-coord: learned: %v", err)
-		return
+		return false
 	}
 	if err := os.Rename(tmp, path); err != nil {
 		c.stderr("agent-coord: learned: %v", err)
+		return false
+	}
+	return true
+}
+
+// saveLearned writes learned.json if it changed, at most every
+// LearnedSaveEvery unless now is set. Periodic saves (!now) snapshot under
+// c.mu and encode/write off-lock so the coordinator lock never stalls on JSON
+// encoding or disk I/O.
+func (c *Coordinator) saveLearned(now bool) {
+	if c.memoryOnly || c.samples == nil || !c.learnedDirty || (!now && time.Since(c.learnedAt) < LearnedSaveEvery) {
 		return
 	}
+	if !now {
+		if c.learnedSaving {
+			return
+		}
+		disk, path := c.snapshotLearned(true)
+		c.learnedDirty = false
+		c.learnedAt = time.Now()
+		c.learnedSaving = true
+		c.learnedWG.Add(1)
+		go func() {
+			defer c.learnedWG.Done()
+			ok := c.writeLearnedDisk(disk, path)
+			c.mu.Lock()
+			c.learnedSaving = false
+			if !ok {
+				c.learnedDirty = true
+			}
+			c.mu.Unlock()
+		}()
+		return
+	}
+	disk, path := c.snapshotLearned(false)
+	if c.writeLearnedDisk(disk, path) {
+		c.learnedDirty = false
+		c.learnedAt = time.Now()
+	}
+}
+
+// flushLearned waits for any in-flight async learned save to finish, then
+// writes any remaining dirty learned summary outside c.mu.
+func (c *Coordinator) flushLearned() {
+	if c.memoryOnly {
+		return
+	}
+	c.learnedWG.Wait()
+	c.mu.Lock()
+	if c.samples == nil || !c.learnedDirty {
+		c.mu.Unlock()
+		return
+	}
+	disk, path := c.snapshotLearned(true)
 	c.learnedDirty = false
 	c.learnedAt = time.Now()
+	c.mu.Unlock()
+	if !c.writeLearnedDisk(disk, path) {
+		c.mu.Lock()
+		c.learnedDirty = true
+		c.mu.Unlock()
+	}
 }
 
 func sortRunKeys(keys []runKey) {

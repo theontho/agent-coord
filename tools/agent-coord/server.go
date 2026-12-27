@@ -300,7 +300,7 @@ func handleConnWithHooks(
 	} else if err != nil && len(line) == 0 {
 		reply = map[string]any{"error": fmt.Sprintf("bad request: %v", err)}
 	} else {
-		reply = answer(line, coordinator, token, shutdown)
+		reply = answerConn(conn, line, coordinator, token, shutdown)
 	}
 	data, err := marshal(reply)
 	if err != nil {
@@ -310,6 +310,10 @@ func handleConnWithHooks(
 }
 
 func answer(line []byte, coordinator *Coordinator, token string, shutdown func()) (reply map[string]any) {
+	return answerConn(nil, line, coordinator, token, shutdown)
+}
+
+func answerConn(conn net.Conn, line []byte, coordinator *Coordinator, token string, shutdown func()) (reply map[string]any) {
 	var req map[string]any
 	if err := json.Unmarshal(line, &req); err != nil {
 		return map[string]any{"error": fmt.Sprintf("bad request: %v", err)}
@@ -338,6 +342,23 @@ func answer(line []byte, coordinator *Coordinator, token string, shutdown func()
 	requests.count(op)
 	if op == "profile" {
 		return profile(coordinator, req)
+	}
+	if conn != nil && op == "poll" && numOr(req, "wait", 0) > 0 && truthy(req["cancel_on_close"]) {
+		reqCtx, reqCancel := context.WithCancel(context.Background())
+		watchDone := make(chan struct{})
+		go func() {
+			defer close(watchDone)
+			var b [1]byte
+			if _, err := conn.Read(b[:]); err != nil {
+				reqCancel()
+			}
+		}()
+		reply = coordinator.HandleContext(reqCtx, req)
+		// Unblock the disconnect watcher before writing the reply.
+		_ = conn.SetReadDeadline(time.Now())
+		<-watchDone
+		reqCancel()
+		return reply
 	}
 	return coordinator.Handle(req)
 }

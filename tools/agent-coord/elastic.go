@@ -803,6 +803,7 @@ func (c *Coordinator) resizeLease(x *Lease, cores float64, kind, note string) re
 	}
 	c.resizes[x.ID] = entry
 	c.resizeJobs = append(c.resizeJobs, resizeJob{x.ID, x.Scope, cores, entry})
+	c.stateGen++
 	select {
 	case c.resizeWake <- struct{}{}:
 	default:
@@ -827,6 +828,7 @@ func (c *Coordinator) applySize(x *Lease, cores float64, kind, note string) {
 	x.ResizedAt = ptr(c.now())
 	x.ResizeKind, x.ResizeNote = kind, note
 	delete(c.idle, x.ID)
+	c.stateGen++
 	c.log("resized", x, map[string]any{"kind": kind, "reason": note, "from": old})
 }
 
@@ -838,10 +840,13 @@ func (c *Coordinator) resized(x *Lease, cores float64, kind, note string, ok boo
 		x.ResizeFailures, x.ResizeRetryAt = 0, 0
 		if kind != "undo" {
 			c.applySize(x, cores, kind, note)
+		} else {
+			c.stateGen++
 		}
 		return true
 	}
 	x.ResizeFailures++
+	c.stateGen++
 	if x.ResizeFailures >= ResizeAttempts {
 		c.fix(x, fmt.Sprintf("its scope could not be resized (%d attempts)", x.ResizeFailures))
 		return false
@@ -859,6 +864,7 @@ func (c *Coordinator) fix(x *Lease, why string) {
 	x.ResizeKind = "fixed"
 	x.ResizeNote = fmt.Sprintf("%s; fixed at %s cores", why, g(x.Cores))
 	delete(c.idle, x.ID)
+	c.stateGen++
 	c.log("resized", x, map[string]any{"kind": "fixed", "reason": x.ResizeNote, "from": x.Cores})
 	c.post("agent-coord", x.Agent, fmt.Sprintf("lease %s (%s) can no longer be resized (%s); it keeps %s cores until it ends.",
 		x.ID, x.Label, why, g(x.Cores)))
@@ -917,8 +923,13 @@ func (c *Coordinator) resizeJob(job resizeJob) {
 			c.resized(x, pending.cores, pending.kind, pending.note, ok)
 		}
 	}
-	c.prune()
-	c.admit()
+	if c.prune() {
+		c.stateGen++
+	}
+	if c.admit() {
+		c.stateGen++
+	}
+	c.recordAdmitState()
 }
 
 // runResizer is the service's resize worker: queued resize calls run one at
