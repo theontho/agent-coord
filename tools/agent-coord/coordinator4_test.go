@@ -438,6 +438,19 @@ func simulate(f *mfix, seed uint64, measured, inModel bool) simStats {
 	return stats
 }
 
+var (
+	simSemOnce sync.Once
+	simSem     chan struct{}
+)
+
+func simSlot() func() {
+	simSemOnce.Do(func() {
+		simSem = make(chan struct{}, min(4, max(1, runtime.GOMAXPROCS(0))))
+	})
+	simSem <- struct{}{}
+	return func() { <-simSem }
+}
+
 func simTotals(t *testing.T, inModel bool) (off, on simStats) {
 	seeds := 12
 	if v := os.Getenv("AGENT_COORD_SIM_SEEDS"); v != "" {
@@ -454,27 +467,17 @@ func simTotals(t *testing.T, inModel bool) (off, on simStats) {
 		}
 	}
 	results := make([]simStats, len(jobs))
-	workers := runtime.GOMAXPROCS(0)
-	if workers < 1 {
-		workers = 1
-	}
-	if workers > len(jobs) {
-		workers = len(jobs)
-	}
-	sem := make(chan struct{}, workers)
-	var wg sync.WaitGroup
-	for idx, job := range jobs {
-		wg.Add(1)
-		go func(idx int, job simJobSpec) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			f := newMfix(t)
-			defer f.close()
-			results[idx] = simulate(f, job.seed, job.measured, inModel)
-		}(idx, job)
-	}
-	wg.Wait()
+	t.Run("cases", func(t *testing.T) {
+		for idx, job := range jobs {
+			t.Run(fmt.Sprintf("seed-%d-measured-%v", job.seed, job.measured), func(t *testing.T) {
+				t.Parallel()
+				defer simSlot()()
+				f := newMfix(t)
+				defer f.close()
+				results[idx] = simulate(f, job.seed, job.measured, inModel)
+			})
+		}
+	})
 	if t.Failed() {
 		t.FailNow()
 	}

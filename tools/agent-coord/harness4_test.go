@@ -72,8 +72,9 @@ func (f *mfix) close() {
 
 func newMfix(t *testing.T) *mfix {
 	t.Helper()
+	dir := t.TempDir()
 	pids, stop := sleepers(t, 32)
-	f := &mfix{t: t, dir: t.TempDir(), now: 100000, mono: 1000, base: 8 * GiB, use: map[int]int64{},
+	f := &mfix{t: t, dir: dir, now: 100000, mono: 1000, base: 8 * GiB, use: map[int]int64{},
 		procs: pids, stop: stop}
 	t.Cleanup(f.close)
 	f.c = f.make(true, "state.json")
