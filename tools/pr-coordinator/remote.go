@@ -717,34 +717,140 @@ func certReservation(snapshot coordStatus, names map[string]bool, wholeHost bool
 	return ""
 }
 
-// certHostStates yields each slot host's state lazily, so a caller that
-// admits a host probes no further: "reserved", "offline", "busy" or ""
-// (available). The hosts must be configured (checkCertHosts).
+// readRemoteCoordStatus reads a remote host's agent-coord status in a single
+// SSH call, returning whether SSH reached the host (false on exit 255 or
+// timeout/exec error) alongside the parsed reservation snapshot.
+func readRemoteCoordStatus(ctx context.Context, host string) (coordStatus, bool) {
+	argv := []string{"agent-coord", "status", "--json"}
+	var out strings.Builder
+	code, err := onHost(ctx, host, argv, "", CmdOpts{Timeout: 10 * time.Second}, &out, nil)
+	if err != nil || code == 255 {
+		return coordStatus{}, false
+	}
+	var status coordStatus
+	if code != 0 || json.Unmarshal([]byte(out.String()), &status) != nil {
+		return coordStatus{}, true
+	}
+	return status, true
+}
+
+const certHostProbeConcurrency = 8
+
+// certHostStates yields each slot host's state in slots preference order:
+// "reserved", "offline", "busy" or "" (available). Remote slots are probed in
+// parallel (collapsing reachability + agent-coord status into one SSH call for
+// agent_coord hosts) and yielded as soon as each slot in preference order
+// completes; stopping early cancels remaining probes. The hosts must be
+// configured (checkCertHosts).
 func certHostStates(ctx context.Context, slots []string) iter.Seq2[string, string] {
 	return func(yield func(string, string) bool) {
+		if len(slots) == 0 || ctx.Err() != nil {
+			return
+		}
 		controller := readCoordStatus(ctx, "")
 		threshold := P.Cfg.Certification.LongHoldSeconds
-		for _, key := range slots {
+
+		type slotProbe struct {
+			key          string
+			alias        string
+			agentCoord   bool
+			workerNames  map[string]bool
+			initialState string
+			needsRemote  bool
+		}
+		probes := make([]slotProbe, len(slots))
+		var remoteIdxs []int
+		for i, key := range slots {
 			spec, _ := P.Host(key)
 			alias := spec.SSH
 			names := map[string]bool{key: true}
 			if alias != "" {
 				names[alias] = true
 			}
-			state := certReservation(controller, names, alias == "", threshold)
-			if state != "reserved" && !hostReachable(ctx, key) {
-				state = "offline"
-			} else if state != "reserved" && alias != "" && spec.AgentCoord {
-				workerNames := maps.Clone(names)
-				if lock := spec.CertWorkerLock; lock != "" {
-					workerNames[lock] = true
-				}
-				remoteState := certReservation(readCoordStatus(ctx, key), workerNames, true, threshold)
-				if remoteState == "reserved" || state == "" {
-					state = remoteState
-				}
+			st := certReservation(controller, names, alias == "", threshold)
+			sp := slotProbe{
+				key:          key,
+				alias:        alias,
+				agentCoord:   spec.AgentCoord,
+				initialState: st,
 			}
-			if !yield(key, state) {
+			if st != "reserved" && alias != "" {
+				sp.needsRemote = true
+				if spec.AgentCoord {
+					workerNames := maps.Clone(names)
+					if lock := spec.CertWorkerLock; lock != "" {
+						workerNames[lock] = true
+					}
+					sp.workerNames = workerNames
+				}
+				remoteIdxs = append(remoteIdxs, i)
+			}
+			probes[i] = sp
+		}
+
+		results := make([]string, len(slots))
+		ready := make([]chan struct{}, len(slots))
+		for i, sp := range probes {
+			ready[i] = make(chan struct{})
+			if !sp.needsRemote {
+				results[i] = sp.initialState
+				close(ready[i])
+			}
+		}
+
+		probeCtx, cancelProbes := context.WithCancel(ctx)
+		var wg sync.WaitGroup
+		defer func() {
+			cancelProbes()
+			wg.Wait()
+		}()
+
+		if len(remoteIdxs) > 0 {
+			workers := min(len(remoteIdxs), certHostProbeConcurrency)
+			jobs := make(chan int, len(remoteIdxs))
+			for _, idx := range remoteIdxs {
+				jobs <- idx
+			}
+			close(jobs)
+			for range workers {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for idx := range jobs {
+						sp := probes[idx]
+						st := sp.initialState
+						if probeCtx.Err() != nil {
+							st = "offline"
+						} else if sp.agentCoord {
+							remoteStatus, reachable := readRemoteCoordStatus(probeCtx, sp.key)
+							if !reachable {
+								st = "offline"
+							} else {
+								remoteState := certReservation(remoteStatus, sp.workerNames, true, threshold)
+								if remoteState == "reserved" || st == "" {
+									st = remoteState
+								}
+							}
+						} else if !hostReachable(probeCtx, sp.key) {
+							st = "offline"
+						}
+						results[idx] = st
+						close(ready[idx])
+					}
+				}()
+			}
+		}
+
+		for i, sp := range probes {
+			select {
+			case <-ready[i]:
+			case <-ctx.Done():
+				return
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			if !yield(sp.key, results[i]) {
 				return
 			}
 		}

@@ -18,10 +18,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
+
+const yieldRunnersConcurrency = 8
 
 func init() {
 	registerCommand("yield-runners", func(args []string) int {
@@ -65,11 +68,6 @@ type runJob struct {
 	Conclusion string   `json:"conclusion"`
 	Labels     []string `json:"labels"`
 	CreatedAt  string   `json:"created_at"`
-}
-
-func yieldRunnersLog(ctx context.Context, msg string) error {
-	_, err := runInherit(ctx, CLI("log", msg), CmdOpts{})
-	return err
 }
 
 func yieldRunnersOsOf(job *runJob) string {
@@ -157,8 +155,33 @@ func yieldRunnersAPI(ctx context.Context, v any, path string) error {
 
 func yieldRunners(ctx context.Context) error {
 	var prs []openPR
-	if err := ghJSON(ctx, &prs, openPRListing("headRefName,headRefOid,labels,author,isCrossRepository")...); err != nil {
-		return err
+	var queuedPage, inProgressPage struct {
+		WorkflowRuns []workflowRun `json:"workflow_runs"`
+	}
+	var prErr, queuedErr, inProgressErr error
+	var listWG sync.WaitGroup
+	listWG.Add(3)
+	go func() {
+		defer listWG.Done()
+		prErr = ghJSON(ctx, &prs, openPRListing("headRefName,headRefOid,labels,author,isCrossRepository")...)
+	}()
+	go func() {
+		defer listWG.Done()
+		queuedErr = yieldRunnersAPI(ctx, &queuedPage, fmt.Sprintf("repos/%s/actions/runs?status=queued&per_page=100", P.Repo))
+	}()
+	go func() {
+		defer listWG.Done()
+		inProgressErr = yieldRunnersAPI(ctx, &inProgressPage, fmt.Sprintf("repos/%s/actions/runs?status=in_progress&per_page=100", P.Repo))
+	}()
+	listWG.Wait()
+	if prErr != nil {
+		return prErr
+	}
+	if queuedErr != nil {
+		return queuedErr
+	}
+	if inProgressErr != nil {
+		return inProgressErr
 	}
 	openPRsComplete(len(prs))
 	labels := P.Cfg.Labels
@@ -174,34 +197,75 @@ func yieldRunners(ctx context.Context) error {
 			ours[[2]string{p.HeadRefName, p.HeadRefOid}] = true
 		}
 	}
-	var runs []workflowRun
-	for _, status := range []string{"queued", "in_progress"} {
-		var page struct {
-			WorkflowRuns []workflowRun `json:"workflow_runs"`
-		}
-		if err := yieldRunnersAPI(ctx, &page, fmt.Sprintf("repos/%s/actions/runs?status=%s&per_page=100", P.Repo, status)); err != nil {
-			return err
-		}
-		runs = append(runs, page.WorkflowRuns...)
+	runs := make([]workflowRun, 0, len(queuedPage.WorkflowRuns)+len(inProgressPage.WorkflowRuns))
+	runs = append(runs, queuedPage.WorkflowRuns...)
+	runs = append(runs, inProgressPage.WorkflowRuns...)
+
+	// Fetch jobs for each run concurrently with a bounded pool, stopping promptly
+	// if GitHub's secondary rate-limit pause triggers.
+	type jobsRes struct {
+		jobs []runJob
+		err  error
 	}
+	jobResults := make([]jobsRes, len(runs))
+	if len(runs) > 0 {
+		jobCtx, cancelJobs := context.WithCancel(ctx)
+		defer cancelJobs()
+		workers := min(len(runs), yieldRunnersConcurrency)
+		ch := make(chan int, len(runs))
+		for i := range runs {
+			ch <- i
+		}
+		close(ch)
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := range ch {
+					if err := jobCtx.Err(); err != nil {
+						jobResults[i].err = err
+						continue
+					}
+					if githubPause() > 0 {
+						jobResults[i].err = &unavailableError{"github-unavailable", errors.New("GitHub rate limit pause active")}
+						cancelJobs()
+						continue
+					}
+					var page struct {
+						Jobs []runJob `json:"jobs"`
+					}
+					if err := yieldRunnersAPI(jobCtx, &page, fmt.Sprintf("repos/%s/actions/runs/%s/jobs?per_page=100", P.Repo, runs[i].id())); err != nil {
+						jobResults[i].err = err
+						cancelJobs()
+						continue
+					}
+					jobResults[i].jobs = page.Jobs
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
 	now := app.Clock.Now().UTC()
 	var starving []string
 	var agentUnstarted []workflowRun
-	var runsJobs []yieldRunJobs
+	runsJobs := make([]yieldRunJobs, 0, len(runs))
 	grace := P.Cfg.Landing.YieldGraceMinutes
-	for _, run := range runs {
-		var page struct {
-			Jobs []runJob `json:"jobs"`
-		}
-		if err := yieldRunnersAPI(ctx, &page, fmt.Sprintf("repos/%s/actions/runs/%s/jobs?per_page=100", P.Repo, run.id())); err != nil {
-			return err
-		}
-		jobs := page.Jobs
+	jobErrs := make([]error, len(runs))
+	for i := range runs {
+		jobErrs[i] = jobResults[i].err
+	}
+	if err := firstPoolErr(ctx, jobErrs...); err != nil {
+		return err
+	}
+	for i, run := range runs {
+		jobs := jobResults[i].jobs
 		runsJobs = append(runsJobs, yieldRunJobs{run, jobs})
 		branch := run.HeadBranch
 		if priorityBranches[branch] {
-			for i := range jobs {
-				job := &jobs[i]
+			for j := range jobs {
+				job := &jobs[j]
 				if job.Status != "queued" && job.Status != "waiting" {
 					continue
 				}
@@ -236,41 +300,104 @@ func yieldRunners(ctx context.Context) error {
 		return err
 	}
 	if len(starving) > 0 {
+		var logs []string
 		if !Exists(yieldRunnersYield()) {
-			if err := yieldRunnersLog(ctx, "YIELD to priority PRs: "+strings.Join(starving[:min(3, len(starving))], "; ")); err != nil {
-				return err
-			}
+			logs = append(logs, "YIELD to priority PRs: "+strings.Join(starving[:min(3, len(starving))], "; "))
 		}
 		if err := state.WriteFileAtomic(yieldRunnersYield(), []byte(strings.Join(starving, "\n")+"\n")); err != nil {
 			return err
 		}
+		known := make(map[int64]bool, len(cancelled))
+		for _, row := range cancelled {
+			known[row.ID] = true
+		}
+		var toCancel []workflowRun
 		for _, run := range agentUnstarted {
-			known := false
-			for _, row := range cancelled {
-				if row.ID == run.ID {
-					known = true
-					break
-				}
-			}
-			if known {
-				continue
-			}
-			r, err := runCaptureIn(ctx, GhArgv("run", "cancel", run.id()), CmdOpts{Timeout: ghTimeout})
-			if err != nil {
-				return err
-			}
-			if r.Code == 0 {
-				cancelled = append(cancelled, yieldCancelled{ID: run.ID, Branch: run.HeadBranch, SHA: run.HeadSHA,
-					At: Strftime("%H:%M", app.Clock.Now())})
-				if err := state.WriteJSON(yieldRunnersCancelled(), cancelled); err != nil {
-					return err
-				}
-				if err := yieldRunnersLog(ctx, fmt.Sprintf("yield: cancelled unstarted agent run %s (%s)", run.id(), run.HeadBranch)); err != nil {
-					return err
-				}
+			if !known[run.ID] {
+				known[run.ID] = true
+				toCancel = append(toCancel, run)
 			}
 		}
-		return state.WriteJSON(yieldRunnersCancelled(), nonNilSlice(cancelled))
+		type cancelRes struct {
+			ok  bool
+			at  string
+			err error
+		}
+		cancelResults := make([]cancelRes, len(toCancel))
+		var persistMu sync.Mutex
+		var writeErr error
+		if len(toCancel) > 0 {
+			cancelCtx, stopCancel := context.WithCancel(ctx)
+			defer stopCancel()
+			workers := min(len(toCancel), yieldRunnersConcurrency)
+			ch := make(chan int, len(toCancel))
+			for i := range toCancel {
+				ch <- i
+			}
+			close(ch)
+			var wg sync.WaitGroup
+			for range workers {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for i := range ch {
+						if err := cancelCtx.Err(); err != nil {
+							cancelResults[i].err = err
+							continue
+						}
+						if githubPause() > 0 {
+							cancelResults[i].err = &unavailableError{"github-unavailable", errors.New("GitHub rate limit pause active")}
+							stopCancel()
+							continue
+						}
+						r, err := runCaptureIn(cancelCtx, GhArgv("run", "cancel", toCancel[i].id()), CmdOpts{Timeout: ghTimeout})
+						if err != nil {
+							cancelResults[i].err = err
+							stopCancel()
+							continue
+						}
+						if r.Code == 0 {
+							at := Strftime("%H:%M", app.Clock.Now())
+							persistMu.Lock()
+							cancelResults[i].ok = true
+							cancelResults[i].at = at
+							if writeErr == nil {
+								snapshot := make([]yieldCancelled, len(cancelled), len(cancelled)+len(toCancel))
+								copy(snapshot, cancelled)
+								for j, run := range toCancel {
+									if cancelResults[j].ok {
+										snapshot = append(snapshot, yieldCancelled{ID: run.ID, Branch: run.HeadBranch, SHA: run.HeadSHA, At: cancelResults[j].at})
+									}
+								}
+								writeErr = state.WriteJSON(yieldRunnersCancelled(), nonNilSlice(snapshot))
+							}
+							persistMu.Unlock()
+						}
+					}
+				}()
+			}
+			wg.Wait()
+		}
+		cancelErrs := make([]error, len(toCancel))
+		for i, run := range toCancel {
+			if cancelResults[i].ok {
+				cancelled = append(cancelled, yieldCancelled{ID: run.ID, Branch: run.HeadBranch, SHA: run.HeadSHA, At: cancelResults[i].at})
+				logs = append(logs, fmt.Sprintf("yield: cancelled unstarted agent run %s (%s)", run.id(), run.HeadBranch))
+			}
+			cancelErrs[i] = cancelResults[i].err
+		}
+		if len(toCancel) == 0 {
+			if err := state.WriteJSON(yieldRunnersCancelled(), nonNilSlice(cancelled)); err != nil {
+				return err
+			}
+		}
+		if err := appendLogsInProcess(logs...); err != nil {
+			return err
+		}
+		if writeErr != nil {
+			return writeErr
+		}
+		return firstPoolErr(ctx, cancelErrs...)
 	}
 	if !Exists(yieldRunnersYield()) && len(cancelled) == 0 {
 		return nil
@@ -278,46 +405,99 @@ func yieldRunners(ctx context.Context) error {
 	if err := os.Remove(yieldRunnersYield()); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
+	type recoverRes struct {
+		keep    bool
+		retried bool
+		err     error
+	}
+	recoverResults := make([]recoverRes, len(cancelled))
+	if len(cancelled) > 0 {
+		recCtx, cancelRec := context.WithCancel(ctx)
+		defer cancelRec()
+		workers := min(len(cancelled), yieldRunnersConcurrency)
+		ch := make(chan int, len(cancelled))
+		for i := range cancelled {
+			ch <- i
+		}
+		close(ch)
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := range ch {
+					c := cancelled[i]
+					if err := recCtx.Err(); err != nil {
+						recoverResults[i] = recoverRes{keep: true, err: err}
+						continue
+					}
+					if githubPause() > 0 {
+						recoverResults[i] = recoverRes{keep: true, err: &unavailableError{"github-unavailable", errors.New("GitHub rate limit pause active")}}
+						cancelRec()
+						continue
+					}
+					var run workflowRun
+					if err := yieldRunnersAPI(recCtx, &run, fmt.Sprintf("repos/%s/actions/runs/%d", P.Repo, c.ID)); err != nil {
+						recoverResults[i] = recoverRes{keep: true, err: err}
+						cancelRec()
+						continue
+					}
+					if run.Event != "pull_request" || !ours[[2]string{run.HeadBranch, run.HeadSHA}] || !yieldRunnersSameRepo(&run) {
+						continue
+					}
+					if run.Status != "completed" {
+						recoverResults[i].keep = true
+						continue
+					}
+					if run.Conclusion != "cancelled" {
+						continue
+					}
+					onlyCancelled, err := trainOnlyCancelledRun(recCtx, run.id())
+					if err != nil {
+						recoverResults[i] = recoverRes{keep: true, err: err}
+						cancelRec()
+						continue
+					}
+					if !onlyCancelled {
+						continue
+					}
+					result, err := runCaptureIn(recCtx, GhArgv("run", "rerun", run.id(), "--failed"), CmdOpts{Timeout: ghTimeout})
+					if err != nil {
+						recoverResults[i] = recoverRes{keep: true, err: err}
+						cancelRec()
+						continue
+					}
+					if result.Code != 0 {
+						recoverResults[i].keep = true
+					} else {
+						recoverResults[i].retried = true
+					}
+				}
+			}()
+		}
+		wg.Wait()
+	}
 	remaining, retried := []yieldCancelled{}, 0
-	for _, c := range cancelled {
-		var run workflowRun
-		if err := yieldRunnersAPI(ctx, &run, fmt.Sprintf("repos/%s/actions/runs/%d", P.Repo, c.ID)); err != nil {
-			return err
-		}
-		if run.Event != "pull_request" || !ours[[2]string{run.HeadBranch, run.HeadSHA}] || !yieldRunnersSameRepo(&run) {
-			continue
-		}
-		if run.Status != "completed" {
+	recErrs := make([]error, len(cancelled))
+	for i, c := range cancelled {
+		res := recoverResults[i]
+		if res.keep {
 			remaining = append(remaining, c)
-			continue
 		}
-		if run.Conclusion != "cancelled" {
-			continue
-		}
-		onlyCancelled, err := trainOnlyCancelledRun(ctx, run.id())
-		if err != nil {
-			return err
-		}
-		if !onlyCancelled {
-			continue
-		}
-		result, err := runCaptureIn(ctx, GhArgv("run", "rerun", run.id(), "--failed"), CmdOpts{Timeout: ghTimeout})
-		if err != nil {
-			return err
-		}
-		if result.Code != 0 {
-			remaining = append(remaining, c)
-		} else {
+		if res.retried {
 			retried++
 		}
+		recErrs[i] = res.err
 	}
 	if err := state.WriteJSON(yieldRunnersCancelled(), remaining); err != nil {
 		return err
 	}
 	if retried > 0 {
-		return yieldRunnersLog(ctx, fmt.Sprintf("yield over: reran %d agent runs", retried))
+		if err := appendLogsInProcess(fmt.Sprintf("yield over: reran %d agent runs", retried)); err != nil {
+			return err
+		}
 	}
-	return nil
+	return firstPoolErr(ctx, recErrs...)
 }
 
 // Data files this area writes (migrated by migrate-data).

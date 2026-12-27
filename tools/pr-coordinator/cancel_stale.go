@@ -10,11 +10,17 @@ package prcoord
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
+
+const cancelStaleConcurrency = 8
 
 func init() { registerCommand("cancel-stale", cancelStaleMain) }
 
@@ -91,11 +97,6 @@ func cancelStaleDecode(ctx context.Context, v any, argv []string) error {
 	return nil
 }
 
-func cancelStaleLog(ctx context.Context, msg string) error {
-	_, err := runInherit(ctx, CLI("log", msg), CmdOpts{})
-	return err
-}
-
 func cancelStaleMain(args []string) int {
 	ctx, stop := signalContext()
 	defer stop()
@@ -109,17 +110,33 @@ func cancelStale(ctx context.Context) error {
 	repo := P.Repo
 	// Runs are listed before the PRs: a push in between then only makes an
 	// old run look current, never the new head's run look old.
-	var runs []workflowRun
-	for _, status := range []string{"queued", "in_progress"} {
-		var page struct {
-			WorkflowRuns []workflowRun `json:"workflow_runs"`
-		}
-		if err := cancelStaleDecode(ctx, &page, GhArgv("api",
-			fmt.Sprintf("repos/%s/actions/runs?event=pull_request&status=%s&per_page=100", repo, status))); err != nil {
-			return err
-		}
-		runs = append(runs, page.WorkflowRuns...)
+	var queuedPage, inProgressPage struct {
+		WorkflowRuns []workflowRun `json:"workflow_runs"`
 	}
+	var queuedErr, inProgressErr error
+	var runWG sync.WaitGroup
+	runWG.Add(2)
+	go func() {
+		defer runWG.Done()
+		queuedErr = cancelStaleDecode(ctx, &queuedPage, GhArgv("api",
+			fmt.Sprintf("repos/%s/actions/runs?event=pull_request&status=queued&per_page=100", repo)))
+	}()
+	go func() {
+		defer runWG.Done()
+		inProgressErr = cancelStaleDecode(ctx, &inProgressPage, GhArgv("api",
+			fmt.Sprintf("repos/%s/actions/runs?event=pull_request&status=in_progress&per_page=100", repo)))
+	}()
+	runWG.Wait()
+	if queuedErr != nil {
+		return queuedErr
+	}
+	if inProgressErr != nil {
+		return inProgressErr
+	}
+	runs := make([]workflowRun, 0, len(queuedPage.WorkflowRuns)+len(inProgressPage.WorkflowRuns))
+	runs = append(runs, queuedPage.WorkflowRuns...)
+	runs = append(runs, inProgressPage.WorkflowRuns...)
+
 	var prs []openPR
 	if err := cancelStaleDecode(ctx, &prs, GhArgv(openPRListing(
 		"number,headRefName,headRefOid,labels,author,isCrossRepository")...)); err != nil {
@@ -136,21 +153,71 @@ func cancelStale(ctx context.Context) error {
 		heads[p.HeadRefName] = p
 	}
 	// 1. hosted pull_request runs on an old head of the same branch
+	type staleTarget struct {
+		run workflowRun
+		pr  int
+	}
+	var staleRuns []staleTarget
 	for _, r := range runs {
 		p, ok := heads[r.HeadBranch]
 		if !ok || !strings.EqualFold(r.repo(), repo) || r.HeadSHA == p.HeadRefOid {
 			continue
 		}
-		cancel, err := runCapture(ctx, GhArgv("run", "cancel", r.id()), ghTimeout)
-		if err != nil {
-			return err
+		staleRuns = append(staleRuns, staleTarget{run: r, pr: p.Number})
+	}
+	type cancelRes struct {
+		ok  bool
+		err error
+	}
+	cancelResults := make([]cancelRes, len(staleRuns))
+	if len(staleRuns) > 0 {
+		cancelCtx, stopCancel := context.WithCancel(ctx)
+		defer stopCancel()
+		workers := min(len(staleRuns), cancelStaleConcurrency)
+		ch := make(chan int, len(staleRuns))
+		for i := range staleRuns {
+			ch <- i
 		}
-		if cancel.Code == 0 {
-			if err := cancelStaleLog(ctx, fmt.Sprintf("stale: cancelled run %s (%s) for #%d old head %s",
-				r.id(), r.Name, p.Number, r.HeadSHA[:min(9, len(r.HeadSHA))])); err != nil {
-				return err
-			}
+		close(ch)
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := range ch {
+					if err := cancelCtx.Err(); err != nil {
+						cancelResults[i].err = err
+						continue
+					}
+					if githubPause() > 0 {
+						cancelResults[i].err = &unavailableError{"github-unavailable", errors.New("GitHub rate limit pause active")}
+						stopCancel()
+						continue
+					}
+					cancel, err := runCapture(cancelCtx, GhArgv("run", "cancel", staleRuns[i].run.id()), ghTimeout)
+					if err != nil {
+						cancelResults[i].err = err
+						stopCancel()
+						continue
+					}
+					cancelResults[i].ok = cancel.Code == 0
+				}
+			}()
 		}
+		wg.Wait()
+	}
+	var logs []string
+	cancelErrs := make([]error, len(staleRuns))
+	for i, t := range staleRuns {
+		if cancelResults[i].ok {
+			logs = append(logs, fmt.Sprintf("stale: cancelled run %s (%s) for #%d old head %s",
+				t.run.id(), t.run.Name, t.pr, t.run.HeadSHA[:min(9, len(t.run.HeadSHA))]))
+		}
+		cancelErrs[i] = cancelResults[i].err
+	}
+	if cancelErr := firstPoolErr(ctx, cancelErrs...); cancelErr != nil {
+		_ = appendLogsInProcess(logs...)
+		return cancelErr
 	}
 	// 2. local certification jobs still running for a superseded head
 	byNumber := map[int]openPR{}
@@ -159,13 +226,14 @@ func cancelStale(ctx context.Context) error {
 	}
 	s, err := loadState()
 	if err != nil {
+		_ = appendLogsInProcess(logs...)
 		return err
 	}
-	table, err := listProcesses(ctx)
-	if err != nil {
-		return err
+	type staleCert struct {
+		cert state.Cert
+		pr   openPR
 	}
-	stopped := map[int]bool{}
+	var certCandidates []staleCert
 	for _, c := range s.Certs {
 		p, ok := byNumber[c.PR]
 		prefix := "~"
@@ -175,13 +243,38 @@ func cancelStale(ctx context.Context) error {
 		if c.Status != "running" || !ok || strings.HasPrefix(p.HeadRefOid, prefix) {
 			continue
 		}
-		// only cancel when the certified commit is an ancestor of the new head (the head moved on)
-		main := P.Checkout
-		if _, err := runCaptureIn(ctx, []string{"git", "-C", main, "fetch", "-q", P.Remote, fmt.Sprintf("pull/%d/head", c.PR)}, CmdOpts{Timeout: 180 * time.Second}); err != nil {
-			return err
+		certCandidates = append(certCandidates, staleCert{cert: c, pr: p})
+	}
+	if len(certCandidates) == 0 {
+		return appendLogsInProcess(logs...)
+	}
+	table, err := listProcesses(ctx)
+	if err != nil {
+		_ = appendLogsInProcess(logs...)
+		return err
+	}
+	// Batch git fetch refspecs across all distinct candidate PRs.
+	main := P.Checkout
+	var refspecs []string
+	seenPR := map[int]bool{}
+	for _, cand := range certCandidates {
+		if !seenPR[cand.cert.PR] {
+			seenPR[cand.cert.PR] = true
+			refspecs = append(refspecs, fmt.Sprintf("pull/%d/head", cand.cert.PR))
 		}
+	}
+	fetchArgs := append([]string{"git", "-C", main, "fetch", "-q", P.Remote}, refspecs...)
+	if _, err := runCaptureIn(ctx, fetchArgs, CmdOpts{Timeout: 180 * time.Second}); err != nil {
+		_ = appendLogsInProcess(logs...)
+		return err
+	}
+	stopped := map[int]bool{}
+	for _, cand := range certCandidates {
+		c, p := cand.cert, cand.pr
+		// only cancel when the certified commit is an ancestor of the new head (the head moved on)
 		ancestor, err := runCaptureIn(ctx, []string{"git", "-C", main, "merge-base", "--is-ancestor", c.SHA, p.HeadRefOid}, CmdOpts{})
 		if err != nil {
+			_ = appendLogsInProcess(logs...)
 			return err
 		}
 		if ancestor.Code != 0 {
@@ -211,14 +304,12 @@ func cancelStale(ctx context.Context) error {
 			// the controller marks the status `error` and cleans up the worker
 			if cancelStaleSignal(t.pid, sigTERM) {
 				stopped[t.pid] = true
-				if err := cancelStaleLog(ctx, fmt.Sprintf("stale: stopped %s certification of #%d at %s (head is now %s)",
-					c.Target, c.PR, c.SHA, p.HeadRefOid[:min(9, len(p.HeadRefOid))])); err != nil {
-					return err
-				}
+				logs = append(logs, fmt.Sprintf("stale: stopped %s certification of #%d at %s (head is now %s)",
+					c.Target, c.PR, c.SHA, p.HeadRefOid[:min(9, len(p.HeadRefOid))]))
 			}
 		}
 	}
-	return nil
+	return appendLogsInProcess(logs...)
 }
 
 // parsePSProcessTable parses `ps -eo pid=,ppid=,args=` output.

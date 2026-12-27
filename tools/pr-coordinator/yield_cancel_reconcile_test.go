@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -285,9 +286,12 @@ func TestPauseEvents(t *testing.T) {
 // not show; that run is the current one, whichever is read first.
 func TestCancelStaleKeepsTheRunOfAPushItRacesWith(t *testing.T) {
 	c := NewFixture(t)
+	var mu sync.Mutex
 	head, reads := "oldsha", 0
 	c.Handle("gh", func(inv *Invocation) int {
+		mu.Lock()
 		listed := head
+		mu.Unlock()
 		run := func(id int, sha string) string {
 			return fmt.Sprintf(`{"id":%d,"name":"CI","head_branch":"feat-7","head_sha":%q,"head_repository":{"full_name":"example/gadgets"}}`, id, sha)
 		}
@@ -312,15 +316,20 @@ func TestCancelStaleKeepsTheRunOfAPushItRacesWith(t *testing.T) {
 			inv.Printf(`{"login":"owner"}`)
 			return 0
 		}
+		mu.Lock()
 		if reads++; reads == 1 {
 			head = "newsha" // pushed just after the first listing
 		}
+		mu.Unlock()
 		return 0
 	})
 	c.Handle("ps", Reply("", 0))
 	c.Command("cancel-stale")
-	if reads != 2 {
-		t.Fatalf("%d listings", reads)
+	mu.Lock()
+	gotReads := reads
+	mu.Unlock()
+	if gotReads != 2 {
+		t.Fatalf("%d listings", gotReads)
 	}
 }
 

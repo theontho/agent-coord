@@ -555,6 +555,8 @@ func eventsEligibleIssue(ctx context.Context) (int, error) {
 	}
 	machinePrefix := casefold(P.Cfg.Labels.MachinePrefix)
 	creatorOnly := casefold(P.Cfg.Labels.CreatorOnly)
+	viewerChecked := false
+	viewer := ""
 	for _, issue := range issues {
 		if issue.State != "OPEN" {
 			continue
@@ -570,7 +572,10 @@ func eventsEligibleIssue(ctx context.Context) (int, error) {
 			continue
 		}
 		if creatorOnly != "" && labels[creatorOnly] {
-			viewer := eventsSignedInLogin(ctx)
+			if !viewerChecked {
+				viewer = eventsSignedInLogin(ctx)
+				viewerChecked = true
+			}
 			if viewer == "" || issue.Author == nil || casefold(issue.Author.Login) != viewer {
 				continue
 			}

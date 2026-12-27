@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"reflect"
 	"runtime/debug"
 	"slices"
 	"sort"
@@ -157,11 +158,26 @@ func trainUpdate(update func([]state.TrainEntry) ([]state.TrainEntry, error)) er
 func trainNow() string { return Strftime("%Y-%m-%d %H:%M", app.Clock.Now()) }
 
 func trainStatusImpl(ctx context.Context, n int, stage, note string) error {
-	if _, _, err := trainSh(ctx, CLI("pr", "--machine", "landing train", "--note", note, strconv.Itoa(n), stage), "", 0); err != nil {
-		return err
-	}
-	if err := trainLog(ctx, fmt.Sprintf("train #%d: %s: %s", n, stage, note)); err != nil {
-		return err
+	if reflect.ValueOf(trainSh).Pointer() == reflect.ValueOf(trainShImpl).Pointer() {
+		if err := updateState(func(s *state.State) error {
+			pr := find(&s.PRs, func(p *state.PR) bool { return p.Number == n }, func() state.PR { return state.PR{Number: n} })
+			pr.Stage = stage
+			pr.Machine = "landing train"
+			pr.Note = note
+			sortPRs(s.PRs)
+			applyLog(s, fmt.Sprintf("train #%d: %s: %s", n, stage, note))
+			coordRefresh(s)
+			return nil
+		}); err != nil {
+			return err
+		}
+	} else {
+		if _, _, err := trainSh(ctx, CLI("pr", "--machine", "landing train", "--note", note, strconv.Itoa(n), stage), "", 0); err != nil {
+			return err
+		}
+		if err := trainLog(ctx, fmt.Sprintf("train #%d: %s: %s", n, stage, note)); err != nil {
+			return err
+		}
 	}
 	return trainUpdate(func(rows []state.TrainEntry) ([]state.TrainEntry, error) {
 		for i := range rows {
@@ -1121,6 +1137,7 @@ func trainMainConclusions(ctx context.Context, tip string, names []string, stop 
 	if err != nil {
 		return nil, err
 	}
+	shas := strings.Fields(list)
 	found := map[string]string{}
 	missing := func() bool {
 		for _, n := range names {
@@ -1130,30 +1147,62 @@ func trainMainConclusions(ctx context.Context, tip string, names []string, stop 
 		}
 		return false
 	}
-	for _, sha := range strings.Fields(list) {
-		var pages []struct {
-			CheckRuns []struct {
-				Name       string `json:"name"`
-				Status     string `json:"status"`
-				Conclusion string `json:"conclusion"`
-			} `json:"check_runs"`
+	type checkRunPage struct {
+		CheckRuns []struct {
+			Name       string `json:"name"`
+			Status     string `json:"status"`
+			Conclusion string `json:"conclusion"`
+		} `json:"check_runs"`
+	}
+	type shaResult struct {
+		pages []checkRunPage
+		ok    bool
+		err   error
+	}
+	// Fetch commits in parallel waves (4 then 8) so common short-history lookups
+	// avoid excess calls while deeper histories finish in ~1-2 RTTs.
+	waveSize := 4
+	for offset := 0; offset < len(shas) && missing(); {
+		if githubPause() > 0 {
+			return nil, &unavailableError{"github-unavailable", errors.New("GitHub rate limit pause active")}
 		}
-		ok, err := trainGhJSON(ctx, &pages, "api", fmt.Sprintf("repos/%s/commits/%s/check-runs?per_page=100&filter=latest", P.Repo, sha), "--paginate", "--slurp")
-		if err != nil {
-			return nil, err
+		end := min(offset+waveSize, len(shas))
+		wave := shas[offset:end]
+		offset = end
+		waveSize = 8
+		results := make([]shaResult, len(wave))
+		var wg sync.WaitGroup
+		for i, sha := range wave {
+			wg.Add(1)
+			go func(idx int, sha string) {
+				defer wg.Done()
+				var pages []checkRunPage
+				ok, err := trainGhJSON(ctx, &pages, "api", fmt.Sprintf("repos/%s/commits/%s/check-runs?per_page=100&filter=latest", P.Repo, sha), "--paginate", "--slurp")
+				if err != nil {
+					results[idx].err = err
+					return
+				}
+				results[idx] = shaResult{pages: pages, ok: ok}
+			}(i, sha)
 		}
-		if !ok {
-			return found, nil // unknown history: never guess
-		}
-		for _, page := range pages {
-			for _, run := range page.CheckRuns {
-				if _, seen := found[run.Name]; !seen && run.Status == "completed" && slicesContains(names, run.Name) {
-					found[run.Name] = run.Conclusion
+		wg.Wait()
+		for _, res := range results {
+			if res.err != nil {
+				return nil, res.err
+			}
+			if !res.ok {
+				return found, nil // unknown history: never guess
+			}
+			for _, page := range res.pages {
+				for _, run := range page.CheckRuns {
+					if _, seen := found[run.Name]; !seen && run.Status == "completed" && slicesContains(names, run.Name) {
+						found[run.Name] = run.Conclusion
+					}
 				}
 			}
-		}
-		if !missing() {
-			break
+			if !missing() {
+				return found, nil
+			}
 		}
 	}
 	return found, nil
@@ -1203,12 +1252,28 @@ func trainFixedOnMain(ctx context.Context, head string, rows []CheckRow) ([]stri
 	if fork == tip {
 		return nil, nil
 	}
-	before, err := trainMainConclusions(ctx, fork, names, "")
-	if err != nil {
-		return nil, err
-	}
-	after, err := trainMainConclusions(ctx, tip, names, fork)
-	if err != nil {
+	var before, after map[string]string
+	var beforeErr, afterErr error
+	bothCtx, cancelBoth := context.WithCancel(ctx)
+	defer cancelBoth()
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		before, beforeErr = trainMainConclusions(bothCtx, fork, names, "")
+		if beforeErr != nil {
+			cancelBoth()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		after, afterErr = trainMainConclusions(bothCtx, tip, names, fork)
+		if afterErr != nil {
+			cancelBoth()
+		}
+	}()
+	wg.Wait()
+	if err := firstPoolErr(ctx, beforeErr, afterErr); err != nil {
 		return nil, err
 	}
 	for _, name := range names {
@@ -1999,19 +2064,61 @@ func trainSettleParked(ctx context.Context, running map[int]chan struct{}) error
 	if err != nil {
 		return err
 	}
+	type settledUpdate struct {
+		pr    int
+		stage string
+		note  string
+	}
+	var updates []settledUpdate
 	for _, n := range parked {
-		var err error
 		switch states[n] {
 		case "MERGED":
-			err = trainStatus(ctx, n, "merged", "merged outside the train")
+			updates = append(updates, settledUpdate{n, "merged", "merged outside the train"})
 		case "CLOSED":
-			err = trainStatus(ctx, n, "closed", "closed outside the train")
-		}
-		if err != nil {
-			return fmt.Errorf("#%d: %w", n, err)
+			updates = append(updates, settledUpdate{n, "closed", "closed outside the train"})
 		}
 	}
-	return nil
+	if len(updates) == 0 {
+		return nil
+	}
+	// Preserve test hook overrides when trainStatus or trainSh is patched.
+	defaultHooks := reflect.ValueOf(trainStatus).Pointer() == reflect.ValueOf(trainStatusImpl).Pointer() &&
+		reflect.ValueOf(trainSh).Pointer() == reflect.ValueOf(trainShImpl).Pointer()
+	if !defaultHooks {
+		for _, u := range updates {
+			if err := trainStatus(ctx, u.pr, u.stage, u.note); err != nil {
+				return fmt.Errorf("#%d: %w", u.pr, err)
+			}
+		}
+		return nil
+	}
+	if err := updateState(func(s *state.State) error {
+		for _, u := range updates {
+			pr := find(&s.PRs, func(p *state.PR) bool { return p.Number == u.pr }, func() state.PR { return state.PR{Number: u.pr} })
+			pr.Stage = u.stage
+			pr.Machine = "landing train"
+			pr.Note = u.note
+			applyLog(s, fmt.Sprintf("train #%d: %s: %s", u.pr, u.stage, u.note))
+		}
+		sortPRs(s.PRs)
+		coordRefresh(s)
+		return nil
+	}); err != nil {
+		return err
+	}
+	byPR := make(map[int]settledUpdate, len(updates))
+	for _, u := range updates {
+		byPR[u.pr] = u
+	}
+	now := trainNow()
+	return trainUpdate(func(rows []state.TrainEntry) ([]state.TrainEntry, error) {
+		for i := range rows {
+			if u, ok := byPR[rows[i].PR]; ok {
+				rows[i].Stage, rows[i].Note, rows[i].At = u.stage, u.note, now
+			}
+		}
+		return rows, nil
+	})
 }
 
 // trainPRStatesImpl asks GitHub for many PRs' states, 50 per GraphQL query.

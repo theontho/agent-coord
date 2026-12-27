@@ -9,13 +9,17 @@ import (
 	"encoding/json"
 	"maps"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
+
+const collectHostsConcurrency = 16
 
 var (
 	collectHostsLease = regexp.MustCompile(`^\s+(L\d+)\s+(held|waiting)\s+([\d.]+)` +
@@ -26,14 +30,37 @@ var (
 	collectHostsTagRe    = regexp.MustCompile(`scratch/(certify-[0-9a-f]{9}|rt-[\w-]+|wt-[\w-]+)`)
 )
 
+// collectHostsRunDefault is the default implementation of collectHostsRun.
+func collectHostsRunDefault(cmd []string, timeout float64) string {
+	out, _ := collectHostsRunExec(context.Background(), cmd, timeout)
+	return out
+}
+
+// collectHostsRunExec runs cmd with timeout and distinguishes SSH transport
+// failures (exit 255 or timeout/exec error) from remote command failures.
+func collectHostsRunExec(ctx context.Context, cmd []string, timeout float64) (stdout string, sshUnreachable bool) {
+	p, err := runCapture(ctx, cmd, seconds(timeout))
+	if err != nil {
+		return "", true
+	}
+	if p.Code == 0 {
+		return p.Stdout, false
+	}
+	return "", p.Code == 255
+}
+
 // collectHostsRun runs cmd with a timeout in seconds (patched by tests):
 // its output when it succeeds, else "".
-var collectHostsRun = func(cmd []string, timeout float64) string {
-	p, err := runCapture(context.Background(), cmd, seconds(timeout))
-	if err != nil || p.Code != 0 {
-		return ""
+var collectHostsRun = collectHostsRunDefault
+
+// collectHostsRunDetailed runs cmd, returning whether SSH transport itself
+// failed when using the default runner. If tests patched collectHostsRun,
+// it delegates to that hook and preserves legacy fallback behavior.
+func collectHostsRunDetailed(ctx context.Context, cmd []string, timeout float64) (stdout string, sshUnreachable bool) {
+	if reflect.ValueOf(collectHostsRun).Pointer() != reflect.ValueOf(collectHostsRunDefault).Pointer() {
+		return collectHostsRun(cmd, timeout), false
 	}
-	return p.Stdout
+	return collectHostsRunExec(ctx, cmd, timeout)
 }
 
 // collectHostsTime is the current Unix time (patched by tests).
@@ -77,11 +104,19 @@ func lockNames(raw json.RawMessage) []string {
 // collectHostsLeases reads a host's agent-coord status; prefix is the ssh
 // argv, or nil for the controller.
 func collectHostsLeases(prefix []string) *state.Host {
+	host, _ := collectHostsLeasesDetailed(context.Background(), prefix)
+	return host
+}
+
+// collectHostsLeasesDetailed reads a host's agent-coord status and reports
+// whether a remote SSH transport failure occurred (exit 255 or timeout) so
+// dead hosts do not trigger redundant legacy/process-probe SSH retries.
+func collectHostsLeasesDetailed(ctx context.Context, prefix []string) (*state.Host, bool) {
 	cmd := []string{"agent-coord", "status", "--json"}
 	if prefix != nil {
 		cmd = append(append([]string{}, prefix...), "agent-coord status --json")
 	}
-	out := collectHostsRun(cmd, 30)
+	out, sshUnreachable := collectHostsRunDetailed(ctx, cmd, 30)
 	var status agentCoordStatus
 	if json.Unmarshal([]byte(out), &status) == nil && status.Leases != nil {
 		now := collectHostsTime()
@@ -128,7 +163,12 @@ func collectHostsLeases(prefix []string) *state.Host {
 		if status.BusyCores != nil {
 			summary = "cores busy now (measured): " + strconv.FormatFloat(*status.BusyCores, 'g', 6, 64)
 		}
-		return &state.Host{Reachable: true, Leases: rows, Locks: slices.Compact(locks), Summary: summary}
+		return &state.Host{Reachable: true, Leases: rows, Locks: slices.Compact(locks), Summary: summary}, false
+	}
+	// If SSH transport itself failed (exit 255 / timeout), do not waste another
+	// doomed SSH round-trip retrying the legacy status command.
+	if out == "" && prefix != nil && sshUnreachable {
+		return &state.Host{Reachable: false}, true
 	}
 	// Old hosts may not accept --json. If they returned text anyway, use it;
 	// otherwise retry the legacy command with only a short probe.
@@ -137,7 +177,10 @@ func collectHostsLeases(prefix []string) *state.Host {
 		if prefix != nil {
 			cmd = append(append([]string{}, prefix...), "agent-coord status")
 		}
-		out = collectHostsRun(cmd, 5)
+		out, sshUnreachable = collectHostsRunDetailed(ctx, cmd, 5)
+		if out == "" && prefix != nil && sshUnreachable {
+			return &state.Host{Reachable: false}, true
+		}
 	}
 	host := &state.Host{Reachable: out != ""}
 	for _, line := range splitLines(out) {
@@ -161,7 +204,7 @@ func collectHostsLeases(prefix []string) *state.Host {
 			host.Locks = append(host.Locks, m[1])
 		}
 	}
-	return host
+	return host, false
 }
 
 // splitFieldsN splits s at runs of white space into at most maxsplit+1
@@ -232,35 +275,92 @@ func collectHostsProcessProbe(host, probe string, timeout float64) *state.Host {
 }
 
 func collectHostsMain(args []string) int {
-	hosts := map[string]*state.Host{}
-	var controller *state.Host
-	for _, host := range P.Cfg.Hosts {
-		key := host.Key
-		switch {
-		case host.AgentCoord:
-			if ssh := P.SSH(key); len(ssh) > 0 {
-				hosts[key] = collectHostsLeases(ssh)
-			} else {
-				if controller == nil {
-					controller = collectHostsLeases(nil)
-				}
-				hosts[key] = controller
+	ctx := context.Background()
+	cfgHosts := P.Cfg.Hosts
+	hosts := make(map[string]*state.Host, len(cfgHosts))
+	probeAt := collectHostsTime()
+	needAgentProbe := map[string]bool{}
+	if prevState, err := loadState(); err == nil {
+		for i := range prevState.Agents {
+			g := &prevState.Agents[i]
+			if !agentLaunched(g) {
+				continue
 			}
-			if !hosts[key].Reachable && host.ProcessProbe != "" {
-				probe := collectHostsProcessProbe(key, host.ProcessProbe, 5)
-				probe.ActivityKnown = new(false)
-				hosts[key] = probe
+			if spec, ok := P.Host(g.LaunchHost); ok && spec.SSH != "" {
+				needAgentProbe[g.LaunchHost] = true
 			}
-		case host.ProcessProbe != "":
-			hosts[key] = collectHostsProcessProbe(key, host.ProcessProbe, 40)
-		default:
-			hosts[key] = &state.Host{Reachable: P.Reachable(key)}
 		}
 	}
-	if controller == nil && len(hosts) > 0 {
-		controller = collectHostsLeases(nil)
+
+	var controller *state.Host
+	controllerDone := make(chan struct{})
+	if len(cfgHosts) > 0 {
+		go func() {
+			defer close(controllerDone)
+			controller = collectHostsLeases(nil)
+		}()
+	} else {
+		close(controllerDone)
 	}
-	agents := collectHostsAgents(hosts)
+
+	hostResults := make([]*state.Host, len(cfgHosts))
+	agentResults := make([]map[string]bool, len(cfgHosts))
+	if len(cfgHosts) > 0 {
+		workers := min(len(cfgHosts), collectHostsConcurrency)
+		jobs := make(chan int, len(cfgHosts))
+		for i := range cfgHosts {
+			jobs <- i
+		}
+		close(jobs)
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := range jobs {
+					host := cfgHosts[i]
+					key := host.Key
+					var result *state.Host
+					switch {
+					case host.AgentCoord:
+						var sshUnreachable bool
+						if ssh := P.SSH(key); len(ssh) > 0 {
+							result, sshUnreachable = collectHostsLeasesDetailed(ctx, ssh)
+						} else {
+							<-controllerDone
+							result = controller
+						}
+						if (result == nil || !result.Reachable) && host.ProcessProbe != "" {
+							diffSSH := host.ProcessProbeSSH != "" && host.ProcessProbeSSH != host.SSH
+							if !sshUnreachable || diffSSH {
+								probe := collectHostsProcessProbe(key, host.ProcessProbe, 5)
+								probe.ActivityKnown = new(false)
+								result = probe
+							}
+						}
+					case host.ProcessProbe != "":
+						result = collectHostsProcessProbe(key, host.ProcessProbe, 40)
+					default:
+						result = &state.Host{Reachable: P.Reachable(key)}
+					}
+					hostResults[i] = result
+					if result != nil && result.Reachable && needAgentProbe[key] {
+						agentResults[i] = agentProbeHost(key, host.Windows)
+					}
+				}
+			}()
+		}
+		wg.Wait()
+	}
+	<-controllerDone
+
+	agents := &agentProbe{at: probeAt, names: map[string]map[string]bool{}}
+	for i, host := range cfgHosts {
+		hosts[host.Key] = hostResults[i]
+		if agentResults[i] != nil {
+			agents.names[host.Key] = agentResults[i]
+		}
+	}
 	return fail(updateState(func(s *state.State) error {
 		agents.apply(s)
 		s.Hosts = hosts

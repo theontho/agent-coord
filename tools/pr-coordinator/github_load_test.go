@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -23,7 +24,7 @@ func TestTriageBatchesItsQueries(t *testing.T) {
 		numbers = append(numbers, fmt.Sprintf(`{"number": %d, "author": {"login": "owner"}, "labels": []}`, n))
 	}
 	alias := regexp.MustCompile(`p(\d+):pullRequest\(number:(\d+)\)`)
-	queries := 0
+	var queries atomic.Int64
 	c.Handle("gh", func(inv *Invocation) int {
 		line := strings.Join(inv.Args[1:], " ")
 		switch {
@@ -32,7 +33,7 @@ func TestTriageBatchesItsQueries(t *testing.T) {
 		case strings.Contains(line, "stacks?pull_request="):
 			inv.Printf("HTTP/2 200 OK\n\n[]\n")
 		case inv.Prefix("api", "graphql"):
-			queries++
+			queries.Add(1)
 			var prs []string
 			for _, m := range alias.FindAllStringSubmatch(line, -1) {
 				prs = append(prs, fmt.Sprintf(`"p%s": {"title": "PR %s", "headRefOid": "abc"}`, m[1], m[2]))
@@ -45,8 +46,8 @@ func TestTriageBatchesItsQueries(t *testing.T) {
 		return 0
 	})
 	lines := strings.Split(strings.TrimSpace(c.Command("triage").Stdout), "\n")
-	if len(lines) != 23 || queries > 3 {
-		t.Fatalf("%d rows from %d queries", len(lines), queries)
+	if len(lines) != 23 || queries.Load() > 3 {
+		t.Fatalf("%d rows from %d queries", len(lines), queries.Load())
 	}
 	for i, line := range lines {
 		if row := decodeJSON[TriageRow](t, line); row.N != i+1 || row.Title != fmt.Sprintf("PR %d", i+1) {
