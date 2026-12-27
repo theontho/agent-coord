@@ -50,6 +50,7 @@ type UsageRollup struct {
 	Version     int              `json:"version"`
 	GeneratedAt int64            `json:"generated_at"`
 	Host        string           `json:"host,omitempty"`
+	PricesID    string           `json:"prices_id,omitempty"`
 	Daily       []UsageRollupRow `json:"daily"`
 	Last24h     []UsageRollupRow `json:"last_24h,omitempty"`
 }
@@ -1053,10 +1054,20 @@ func isRollupFreshOnDisk(rollupPath, usagePath string, r UsageRollup, now int64)
 	if now-r.GeneratedAt > 60 {
 		return false
 	}
+	rInfo, rErr := os.Stat(rollupPath)
+	if rErr != nil {
+		return false
+	}
 	if usagePath != "" {
-		uInfo, uErr := os.Stat(usagePath)
-		rInfo, rErr := os.Stat(rollupPath)
-		if uErr == nil && rErr == nil && uInfo.ModTime().After(rInfo.ModTime()) {
+		if uInfo, uErr := os.Stat(usagePath); uErr == nil && uInfo.ModTime().After(rInfo.ModTime()) {
+			return false
+		}
+		if coldPath := usageColdPathForState(usagePath); coldPath != "" {
+			if cInfo, cErr := os.Stat(coldPath); cErr == nil && cInfo.ModTime().After(rInfo.ModTime()) {
+				return false
+			}
+		}
+		if catInfo, catErr := os.Stat(filepath.Join(filepath.Dir(usagePath), "prices_catalog.json")); catErr == nil && catInfo.ModTime().After(rInfo.ModTime()) {
 			return false
 		}
 	}
@@ -1072,7 +1083,9 @@ func cmdUsageRollup(a *Args) error {
 	haveRollup := false
 
 	if !a.Local {
-		if r, ok := LoadUsageRollup(rollupPath); ok && isRollupFreshOnDisk(rollupPath, usagePath, r, now) {
+		catalogPath := filepath.Join(filepath.Dir(usagePath), "prices_catalog.json")
+		if r, ok := LoadUsageRollup(rollupPath); ok && isRollupFreshOnDisk(rollupPath, usagePath, r, now) &&
+			(r.PricesID == "" || r.PricesID == currentPriceTableID("", catalogPath)) {
 			rollup = r
 			haveRollup = true
 		}
@@ -1094,6 +1107,7 @@ func cmdUsageRollup(a *Args) error {
 		tr := newUsageTracker(UsageOptions{})
 		tr.Scan(now)
 		rollup = tr.Rollup(LocalHostLabel(), now)
+		rollup.PricesID = firstNonEmpty(tr.pricesID, tr.state.Prices)
 		_ = SaveUsageRollup(usageRollupPathForState(tr.opts.StatePath), rollup)
 	}
 

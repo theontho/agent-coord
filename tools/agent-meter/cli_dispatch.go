@@ -1,9 +1,11 @@
 package meter
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
 	"os"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -320,6 +322,36 @@ func dispatch(a *Args) error {
 		a.Storage = true
 		return cmdUsage(a)
 	case "limits":
+		if !a.Local && !a.RefreshPrices {
+			sock := meterSocketPath()
+			useDefault := reflect.ValueOf(callFn).Pointer() == reflect.ValueOf(callCoord).Pointer()
+			canCall := !useDefault
+			if useDefault && !windows {
+				if _, err := os.Stat(sock); err == nil {
+					canCall = true
+				}
+			}
+			if canCall {
+				if r, err := callFn(map[string]any{"op": "limits"}, sock, 0, false); err == nil && r != nil && r["error"] == nil {
+					svc := str(r["service"])
+					ver := str(r["version"])
+					if (svc == "" || svc == "agent-meter") && (ver == "" || ver == versionString()) {
+						if rawLimits, ok := r["limits"]; ok && rawLimits != nil {
+							if raw, err := json.Marshal(rawLimits); err == nil {
+								var limits map[string]LocalLimit
+								if json.Unmarshal(raw, &limits) == nil {
+									if limits == nil {
+										limits = map[string]LocalLimit{}
+									}
+									out("%s", marshalIndent(limits))
+									return nil
+								}
+							}
+						}
+					}
+				}
+			}
+		}
 		tr := newUsageTracker(UsageOptions{})
 		tr.Scan(int64(nowFn()))
 		out("%s", marshalIndent(tr.LocalLimits()))

@@ -37,7 +37,9 @@ type daemonErrorReply struct {
 }
 
 type daemonLimitsReply struct {
-	Limits map[string]LocalLimit `json:"limits"`
+	Service string                `json:"service,omitempty"`
+	Version string                `json:"version,omitempty"`
+	Limits  map[string]LocalLimit `json:"limits"`
 }
 
 type daemonSessionsReply struct {
@@ -296,7 +298,7 @@ func serveMeter(a *Args) error {
 		case "ping", "status":
 			return daemonPingReply{OK: true, Service: "agent-meter", Version: versionString()}
 		case "limits":
-			return daemonLimitsReply{Limits: tr.LocalLimits()}
+			return daemonLimitsReply{Service: "agent-meter", Version: versionString(), Limits: tr.LocalLimits()}
 		case "sessions":
 			return daemonSessionsReply{Sessions: tr.LiveSessions(int64(nowFn()), str(req["agent"]))}
 		case "usage", "export":

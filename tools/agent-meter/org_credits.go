@@ -14,6 +14,7 @@ package meter
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -22,6 +23,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"sort"
 	"strconv"
@@ -33,12 +35,14 @@ import (
 )
 
 const (
-	DefaultOrgCreditsCacheTTL = 300 // seconds (5 min)
-	DefaultOrgCreditsDays     = 30
-	CopilotUSDPerAIC          = 0.01 // 1 GitHub Copilot AI Credit (AIC) = $0.01 public API cost
-	orgCreditsProbeTimeout    = 8 * time.Second
-	orgCreditsGcloudTimeout   = 3 * time.Second
-	orgCreditsMaxPages        = 10
+	DefaultOrgCreditsCacheTTL     = 300 // seconds (5 min)
+	DefaultOrgCreditsDays         = 30
+	CopilotUSDPerAIC              = 0.01 // 1 GitHub Copilot AI Credit (AIC) = $0.01 public API cost
+	orgCreditsProbeTimeout        = 8 * time.Second
+	orgCreditsGcloudTimeout       = 3 * time.Second
+	orgCreditsMaxPages            = 10
+	anthropicCostChunkDays        = 31
+	anthropicCostChunkConcurrency = 4
 )
 
 // DefaultOrgCreditProviders lists the providers probed by default when not
@@ -447,10 +451,13 @@ func orgParseFloat(v any) (float64, bool) {
 
 // ---------------------------------------------------------------- HTTP & cache helpers
 
-func orgHTTPGet(timeout time.Duration, rawURL string, headers map[string]string) (int, []byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+func orgHTTPGetCtx(ctx context.Context, timeout time.Duration, rawURL string, headers map[string]string) (int, []byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -458,6 +465,10 @@ func orgHTTPGet(timeout time.Duration, rawURL string, headers map[string]string)
 		req.Header.Set(k, v)
 	}
 	return orgCreditsHTTPDo(req)
+}
+
+func orgHTTPGet(timeout time.Duration, rawURL string, headers map[string]string) (int, []byte, error) {
+	return orgHTTPGetCtx(context.Background(), timeout, rawURL, headers)
 }
 
 func loadOrgCreditCache(path string) *OrgCreditCache {
@@ -550,8 +561,75 @@ func CopilotLocalAICRollup(localSpendUSD map[string]float64) (usd float64, aic f
 	return round(total, 2), round(total/CopilotUSDPerAIC, 1)
 }
 
-// CollectLocalSpendUSD queries UsageTracker's already-cached local buckets for
-// per-agent USD spend over the last periodDays without triggering a heavy scan.
+func isDefaultOrgCreditsLocalSpend() bool {
+	return reflect.ValueOf(orgCreditsLocalSpend).Pointer() == reflect.ValueOf(CollectLocalSpendUSD).Pointer()
+}
+
+func loadFreshLocalSpendRollup(now int64) (UsageRollup, bool) {
+	rollupPath := defaultUsageRollupPath()
+	stateDir := meterStateDir()
+	usagePath := filepath.Join(stateDir, "usage.json")
+	r, ok := LoadUsageRollup(rollupPath)
+	if !ok || !isRollupFreshOnDisk(rollupPath, usagePath, r, now) {
+		return UsageRollup{}, false
+	}
+	// Reject future-dated rollups or rollups from a different local calendar day
+	// so daily and rolling-24h window boundaries match UsageTracker.Query.
+	if r.GeneratedAt-now > 60 || !localDayStart(r.GeneratedAt, 0).Equal(localDayStart(now, 0)) {
+		return UsageRollup{}, false
+	}
+	catalogPath := filepath.Join(stateDir, "prices_catalog.json")
+	if r.PricesID != "" {
+		if r.PricesID != currentPriceTableID("", catalogPath) {
+			return UsageRollup{}, false
+		}
+	} else if rInfo, rErr := os.Stat(rollupPath); rErr == nil {
+		// Legacy/synthetic rollups without PricesID: invalidate if prices.toml
+		// or prices_catalog.json was updated after the rollup was written.
+		pricesPath := filepath.Join(filepath.Dir(ConfigFile), "prices.toml")
+		if pInfo, pErr := os.Stat(pricesPath); pErr == nil && pInfo.ModTime().After(rInfo.ModTime()) {
+			return UsageRollup{}, false
+		}
+		if cInfo, cErr := os.Stat(catalogPath); cErr == nil && cInfo.ModTime().After(rInfo.ModTime()) {
+			return UsageRollup{}, false
+		}
+	}
+	return r, true
+}
+
+func rollupMatchesPeriodWindow(r UsageRollup, periodDays int, now int64) bool {
+	// For periodDays == 1 (rolling 24h), UsageTracker.Query and BuildUsageRollup
+	// slice 15-minute buckets by (now - 86400); crossing a 15-minute boundary
+	// changes which edge bucket is included.
+	if periodDays <= 1 {
+		return r.GeneratedAt/usageBucketSec == now/usageBucketSec
+	}
+	return true
+}
+
+func localSpendFromReport(rep UsageReport) map[string]float64 {
+	spend := make(map[string]float64, len(rep.Rows))
+	for _, r := range rep.Rows {
+		if r.Cost != nil && *r.Cost > 0 {
+			spend[r.Key] = round(*r.Cost, 2)
+		}
+	}
+	return spend
+}
+
+func localSpendFromRollup(r UsageRollup, periodDays int, now int64) map[string]float64 {
+	rep := QueryRollup([]UsageRollup{r}, float64(periodDays)*86400, "agent", "", now)
+	return localSpendFromReport(rep)
+}
+
+func localSpendFromTracker(tr *UsageTracker, periodDays int, now int64) map[string]float64 {
+	rep := tr.Query(float64(periodDays)*86400, "agent", "", false, now)
+	return localSpendFromReport(rep)
+}
+
+// CollectLocalSpendUSD queries local usage buckets (preferring a fresh
+// usage-rollup.json when present and valid) for per-agent USD spend over
+// the last periodDays without triggering a heavy scan.
 func CollectLocalSpendUSD(periodDays int, now int64) map[string]float64 {
 	if periodDays <= 0 {
 		periodDays = DefaultOrgCreditsDays
@@ -559,15 +637,13 @@ func CollectLocalSpendUSD(periodDays int, now int64) map[string]float64 {
 	if now <= 0 {
 		now = int64(nowFn())
 	}
-	tr := newUsageTracker(UsageOptions{})
-	rep := tr.Query(float64(periodDays)*86400, "agent", "", false, now)
-	spend := map[string]float64{}
-	for _, r := range rep.Rows {
-		if r.Cost != nil && *r.Cost > 0 {
-			spend[r.Key] = round(*r.Cost, 2)
+	if periodDays <= usageRollupDays {
+		if r, ok := loadFreshLocalSpendRollup(now); ok && rollupMatchesPeriodWindow(r, periodDays, now) {
+			return localSpendFromRollup(r, periodDays, now)
 		}
 	}
-	return spend
+	tr := newUsageTracker(UsageOptions{})
+	return localSpendFromTracker(tr, periodDays, now)
 }
 
 // ---------------------------------------------------------------- Provider 1: GitHub Copilot
@@ -979,72 +1055,161 @@ func fetchAnthropicAdminCosts(apiKey string, periodDays int, now int64) (usedUSD
 		"User-Agent":        "agent-coord",
 	}
 
-	byModel = map[string]float64{}
-	page := ""
-	seenPages := map[string]bool{}
-	for iter := 0; iter < orgCreditsMaxPages; iter++ {
-		q := url.Values{}
-		q.Set("starting_at", start.Format(time.RFC3339))
-		q.Set("ending_at", end.Format(time.RFC3339))
-		q.Set("bucket_width", "1d")
-		q.Set("limit", "31")
-		q.Add("group_by[]", "description")
-		if page != "" {
-			q.Set("page", page)
+	type costChunk struct {
+		start time.Time
+		end   time.Time
+	}
+	var chunks []costChunk
+	for cs := start; cs.Before(end); {
+		ce := cs.AddDate(0, 0, anthropicCostChunkDays)
+		if ce.After(end) {
+			ce = end
 		}
-		endpoint := "https://api.anthropic.com/v1/organizations/cost_report?" + q.Encode()
-		code, body, reqErr := orgHTTPGet(orgCreditsProbeTimeout, endpoint, headers)
-		if reqErr != nil {
-			return 0, 0, nil, reqErr
-		}
-		if code != http.StatusOK {
-			return 0, 0, nil, fmt.Errorf("cost_report HTTP %d", code)
-		}
-		var resp struct {
-			Data []struct {
-				StartingAt string `json:"starting_at"`
-				EndingAt   string `json:"ending_at"`
-				Results    []struct {
-					Currency    string `json:"currency"`
-					Amount      any    `json:"amount"` // decimal string in cents (lowest USD unit)
-					Description string `json:"description"`
-					CostType    string `json:"cost_type"`
-				} `json:"results"`
-			} `json:"data"`
-			HasMore  bool   `json:"has_more"`
-			NextPage string `json:"next_page"`
-		}
-		if err := json.Unmarshal(body, &resp); err != nil {
-			return 0, 0, nil, fmt.Errorf("cost_report decode: %w", err)
-		}
-		for _, bucket := range resp.Data {
-			bStart := parseOrgTimestamp(bucket.StartingAt)
-			for _, r := range bucket.Results {
-				cents, ok := orgParseFloat(r.Amount)
-				if !ok || cents <= 0 {
-					continue
-				}
-				usd := cents / 100.0
-				usedUSD += usd
-				if bStart >= sevenDayCutoff {
-					last7dUSD += usd
-				}
-				label := firstNonEmpty(strings.TrimSpace(r.Description), strings.TrimSpace(r.CostType))
-				if label == "" {
-					label = "Claude API"
-				}
-				byModel[label] += usd
+		chunks = append(chunks, costChunk{start: cs, end: ce})
+		cs = ce
+	}
+
+	type chunkResult struct {
+		usedUSD   float64
+		last7dUSD float64
+		byModel   map[string]float64
+		err       error
+	}
+
+	fetchChunk := func(ctx context.Context, ch costChunk) chunkResult {
+		res := chunkResult{byModel: map[string]float64{}}
+		page := ""
+		seenPages := map[string]bool{}
+		for iter := 0; iter < orgCreditsMaxPages; iter++ {
+			if ctx.Err() != nil {
+				res.err = ctx.Err()
+				return res
 			}
+			q := url.Values{}
+			q.Set("starting_at", ch.start.Format(time.RFC3339))
+			q.Set("ending_at", ch.end.Format(time.RFC3339))
+			q.Set("bucket_width", "1d")
+			q.Set("limit", "31")
+			q.Add("group_by[]", "description")
+			if page != "" {
+				q.Set("page", page)
+			}
+			endpoint := "https://api.anthropic.com/v1/organizations/cost_report?" + q.Encode()
+			code, body, reqErr := orgHTTPGetCtx(ctx, orgCreditsProbeTimeout, endpoint, headers)
+			if reqErr != nil {
+				res.err = reqErr
+				return res
+			}
+			if code != http.StatusOK {
+				res.err = fmt.Errorf("cost_report HTTP %d", code)
+				return res
+			}
+			var resp struct {
+				Data []struct {
+					StartingAt string `json:"starting_at"`
+					EndingAt   string `json:"ending_at"`
+					Results    []struct {
+						Currency    string `json:"currency"`
+						Amount      any    `json:"amount"` // decimal string in cents (lowest USD unit)
+						Description string `json:"description"`
+						CostType    string `json:"cost_type"`
+					} `json:"results"`
+				} `json:"data"`
+				HasMore  bool   `json:"has_more"`
+				NextPage string `json:"next_page"`
+			}
+			if err := json.Unmarshal(body, &resp); err != nil {
+				res.err = fmt.Errorf("cost_report decode: %w", err)
+				return res
+			}
+			for _, bucket := range resp.Data {
+				bStart := parseOrgTimestamp(bucket.StartingAt)
+				for _, r := range bucket.Results {
+					cents, ok := orgParseFloat(r.Amount)
+					if !ok || cents <= 0 {
+						continue
+					}
+					usd := cents / 100.0
+					res.usedUSD += usd
+					if bStart >= sevenDayCutoff {
+						res.last7dUSD += usd
+					}
+					label := firstNonEmpty(strings.TrimSpace(r.Description), strings.TrimSpace(r.CostType))
+					if label == "" {
+						label = "Claude API"
+					}
+					res.byModel[label] += usd
+				}
+			}
+			if !resp.HasMore || strings.TrimSpace(resp.NextPage) == "" {
+				break
+			}
+			next := strings.TrimSpace(resp.NextPage)
+			if seenPages[next] {
+				break
+			}
+			seenPages[next] = true
+			page = next
 		}
-		if !resp.HasMore || strings.TrimSpace(resp.NextPage) == "" {
-			break
+		return res
+	}
+
+	results := make([]chunkResult, len(chunks))
+	if len(chunks) == 1 {
+		results[0] = fetchChunk(context.Background(), chunks[0])
+	} else {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		workers := min(len(chunks), anthropicCostChunkConcurrency)
+		jobs := make(chan int, len(chunks))
+		for i := range chunks {
+			jobs <- i
 		}
-		next := strings.TrimSpace(resp.NextPage)
-		if seenPages[next] {
-			break
+		close(jobs)
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer restoreTerminalOnPanic()
+				defer wg.Done()
+				for idx := range jobs {
+					if ctx.Err() != nil {
+						return
+					}
+					r := fetchChunk(ctx, chunks[idx])
+					results[idx] = r
+					if r.err != nil {
+						cancel()
+						return
+					}
+				}
+			}()
 		}
-		seenPages[next] = true
-		page = next
+		wg.Wait()
+	}
+
+	byModel = map[string]float64{}
+	var firstCancelErr error
+	for _, r := range results {
+		if r.err != nil {
+			if errors.Is(r.err, context.Canceled) {
+				if firstCancelErr == nil {
+					firstCancelErr = r.err
+				}
+				continue
+			}
+			return 0, 0, nil, r.err
+		}
+	}
+	if firstCancelErr != nil {
+		return 0, 0, nil, firstCancelErr
+	}
+	for _, r := range results {
+		usedUSD += r.usedUSD
+		last7dUSD += r.last7dUSD
+		for k, v := range r.byModel {
+			byModel[k] += v
+		}
 	}
 	roundOrgModelMap(byModel)
 	return round(usedUSD, 2), round(last7dUSD, 2), byModel, nil
@@ -2210,7 +2375,17 @@ func CollectOrgCredits(opts OrgCreditOptions, now int64) OrgCreditReport {
 	}
 
 	// Collect local spend once per distinct effective period needed by probes.
+	// When using the default local spend collector, load a fresh usage-rollup.json
+	// (or fall back to usage.json) at most once lazily across all needed periods.
 	localSpendByDays := make(map[int]map[string]float64, len(neededDays))
+	useDefaultLocalSpend := isDefaultOrgCreditsLocalSpend()
+	var (
+		rollupOnce sync.Once
+		rollupData UsageRollup
+		rollupOK   bool
+		trOnce     sync.Once
+		sharedTR   *UsageTracker
+	)
 	for d := range neededDays {
 		if opts.LocalSpendByPeriod != nil {
 			if m, ok := opts.LocalSpendByPeriod[d]; ok {
@@ -2222,7 +2397,27 @@ func CollectOrgCredits(opts OrgCreditOptions, now int64) OrgCreditReport {
 			localSpendByDays[d] = opts.LocalSpendUSD
 			continue
 		}
-		localSpendByDays[d] = orgCreditsLocalSpend(d, now)
+		if !useDefaultLocalSpend {
+			localSpendByDays[d] = orgCreditsLocalSpend(d, now)
+			continue
+		}
+		effDays := d
+		if effDays <= 0 {
+			effDays = DefaultOrgCreditsDays
+		}
+		if effDays <= usageRollupDays {
+			rollupOnce.Do(func() {
+				rollupData, rollupOK = loadFreshLocalSpendRollup(now)
+			})
+			if rollupOK && rollupMatchesPeriodWindow(rollupData, effDays, now) {
+				localSpendByDays[d] = localSpendFromRollup(rollupData, effDays, now)
+				continue
+			}
+		}
+		trOnce.Do(func() {
+			sharedTR = newUsageTracker(UsageOptions{})
+		})
+		localSpendByDays[d] = localSpendFromTracker(sharedTR, effDays, now)
 	}
 
 	for _, job := range toProbe {
