@@ -772,6 +772,7 @@ func discoverLogFiles(homeDir, claudeDir, codexDir string) []discoveredLogFile {
 		if err != nil {
 			continue
 		}
+		var subagentDirs []string
 		for _, p := range projs {
 			if !isDirEntryDirFollow(projRoot, p) {
 				continue
@@ -786,13 +787,16 @@ func discoverLogFiles(homeDir, claudeDir, codexDir string) []discoveredLogFile {
 				if strings.HasSuffix(name, ".jsonl") {
 					if sz, mns, mu, ok := statDirEntryFollow(projDir, e); ok {
 						addFile("claude", filepath.Join(projDir, name), sz, mns, mu)
+						continue
 					}
-					continue
 				}
 				if isDirEntryDirFollow(projDir, e) {
-					scanJSONLDir("claude", filepath.Join(projDir, name, "subagents"))
+					subagentDirs = append(subagentDirs, filepath.Join(projDir, name, "subagents"))
 				}
 			}
+		}
+		for _, subDir := range subagentDirs {
+			scanJSONLDir("claude", subDir)
 		}
 	}
 
@@ -866,8 +870,8 @@ func discoverLogFiles(homeDir, claudeDir, codexDir string) []discoveredLogFile {
 				if strings.HasSuffix(name, ".jsonl") {
 					if sz, mns, mu, ok := statDirEntryFollow(dir1, e); ok {
 						addFile("pi", filepath.Join(dir1, name), sz, mns, mu)
+						continue
 					}
-					continue
 				}
 				if isDirEntryDirFollow(dir1, e) {
 					scanJSONLDir("pi", filepath.Join(dir1, name))
