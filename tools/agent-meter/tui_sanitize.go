@@ -1,6 +1,7 @@
 package meter
 
 import (
+	"maps"
 	"reflect"
 	"strings"
 	"sync"
@@ -616,25 +617,25 @@ func cleanAnyMap(m map[string]any, depth int) (map[string]any, bool) {
 	if len(m) == 0 || depth > tuiCleanDepth {
 		return m, false
 	}
-	dirty := false
+	var out map[string]any
 	for k, v := range m {
-		if !tuiTextIsClean(k, false) {
-			dirty = true
-			break
+		kClean := tuiTextIsClean(k, false)
+		cv, vChanged := cleanAnyValue(v, depth+1)
+		if kClean && !vChanged {
+			continue
 		}
-		if _, ch := cleanAnyValue(v, depth+1); ch {
-			dirty = true
-			break
+		if out == nil {
+			out = maps.Clone(m)
+		}
+		if !kClean {
+			delete(out, k)
+			out[tuiCleanText(k, false)] = cv
+		} else {
+			out[k] = cv
 		}
 	}
-	if !dirty {
+	if out == nil {
 		return m, false
-	}
-	out := make(map[string]any, len(m))
-	for k, v := range m {
-		ck := tuiCleanText(k, false)
-		cv, _ := cleanAnyValue(v, depth+1)
-		out[ck] = cv
 	}
 	return out, true
 }

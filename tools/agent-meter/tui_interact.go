@@ -714,6 +714,22 @@ func (r *tuiPrivacyRedactor) scrubPrivHosts(s string) string {
 			continue
 		}
 		end := i + len(matchedSfx)
+		// Extend through any further private-host labels (e.g. app.internal.ts.net)
+		// so the maximal private-host match is masked as a single host.
+		for k := end; k < len(s) && isPrivHostByte(s[k]); k++ {
+			if s[k] != '.' {
+				continue
+			}
+			for _, sfx := range privHostSuffixes {
+				if strings.HasPrefix(s[k:], sfx) {
+					candEnd := k + len(sfx)
+					if candEnd == len(s) || !isRegexWordByte(s[candEnd]) {
+						end = candEnd
+					}
+					break
+				}
+			}
+		}
 		if copied == 0 {
 			b.Grow(len(s))
 		}
@@ -794,8 +810,25 @@ func (r *tuiPrivacyRedactor) rebuildKnownIndex() {
 	var multiByFirst map[string][]knownNameEntry
 	var nonWordStart map[byte][]knownNameEntry
 
-	// Iterate in reverse priority order so earlier kinds ("agent", "lock", "repo", "job") win on tie.
+	// Iterate in reverse priority order for single-word names so earlier kinds
+	// ("agent", "lock", "repo", "job") overwrite on tie, and in forward priority
+	// order with SortStable for multi-word / non-word-start slices so earlier
+	// kinds always appear first and win deterministically.
 	for _, kind := range []string{"job", "repo", "lock", "agent"} {
+		for raw, alias := range r.maps[kind] {
+			if raw == "" || !isKnownNameByte(raw[0]) {
+				continue
+			}
+			split := 0
+			for split < len(raw) && isKnownNameByte(raw[split]) {
+				split++
+			}
+			if split == len(raw) {
+				single[raw] = alias
+			}
+		}
+	}
+	for _, kind := range []string{"agent", "lock", "repo", "job"} {
 		for raw, alias := range r.maps[kind] {
 			if raw == "" {
 				continue
@@ -811,9 +844,7 @@ func (r *tuiPrivacyRedactor) rebuildKnownIndex() {
 			for split < len(raw) && isKnownNameByte(raw[split]) {
 				split++
 			}
-			if split == len(raw) {
-				single[raw] = alias
-			} else {
+			if split < len(raw) {
 				firstWord := raw[:split]
 				if multiByFirst == nil {
 					multiByFirst = make(map[string][]knownNameEntry)
@@ -826,7 +857,7 @@ func (r *tuiPrivacyRedactor) rebuildKnownIndex() {
 		if len(entries) <= 1 {
 			return
 		}
-		sort.Slice(entries, func(i, j int) bool {
+		sort.SliceStable(entries, func(i, j int) bool {
 			if len(entries[i].raw) != len(entries[j].raw) {
 				return len(entries[i].raw) > len(entries[j].raw)
 			}
@@ -1084,8 +1115,14 @@ func (r *tuiPrivacyRedactor) redactStatus(status map[string]any) map[string]any 
 	}
 	items("leases")
 	if locks, ok := status["locks"].(map[string]any); ok && len(locks) > 0 {
+		names := make([]string, 0, len(locks))
+		for name := range locks {
+			names = append(names, name)
+		}
+		sort.Strings(names)
 		cp := make(map[string]any, len(locks))
-		for name, v := range locks {
+		for _, name := range names {
+			v := locks[name]
 			if lock, ok := v.(map[string]any); ok {
 				v = r.redactLock(lock)
 			}
@@ -1114,11 +1151,20 @@ func (r *tuiPrivacyRedactor) redactStatus(status map[string]any) map[string]any 
 			red := r.redactAlert(TuiAlertItem{Host: str(am["host"]), Kind: str(am["kind"]), Subject: str(am["subject"]),
 				Detail: str(am["detail"]), Agent: str(am["agent"]), Lease: str(am["lease"])})
 			cp := maps.Clone(am)
-			for key, v := range map[string]string{"host": red.Host, "agent": red.Agent, "subject": red.Subject,
-				"lease": red.Lease, "detail": red.Detail} {
-				if str(cp[key]) != "" {
-					cp[key] = v
-				}
+			if str(cp["host"]) != "" {
+				cp["host"] = red.Host
+			}
+			if str(cp["agent"]) != "" {
+				cp["agent"] = red.Agent
+			}
+			if str(cp["subject"]) != "" {
+				cp["subject"] = red.Subject
+			}
+			if str(cp["lease"]) != "" {
+				cp["lease"] = red.Lease
+			}
+			if str(cp["detail"]) != "" {
+				cp["detail"] = red.Detail
 			}
 			return cp
 		})
@@ -1160,15 +1206,17 @@ func (r *tuiPrivacyRedactor) redactStatusItem(item map[string]any) map[string]an
 // and the map key, which redactStatus handles, in a status reply.
 func (r *tuiPrivacyRedactor) redactLock(lock map[string]any) map[string]any {
 	m := maps.Clone(lock)
-	for key, f := range map[string]func(string) string{
-		"host":   r.host,
-		"agent":  r.agentName,
-		"name":   func(s string) string { return r.alias("lock", s) },
-		"reason": func(s string) string { return r.alias("reason", s) },
-	} {
-		if s := str(m[key]); s != "" {
-			m[key] = f(s)
-		}
+	if s := str(m["host"]); s != "" {
+		m["host"] = r.host(s)
+	}
+	if s := str(m["agent"]); s != "" {
+		m["agent"] = r.agentName(s)
+	}
+	if s := str(m["name"]); s != "" {
+		m["name"] = r.alias("lock", s)
+	}
+	if s := str(m["reason"]); s != "" {
+		m["reason"] = r.alias("reason", s)
 	}
 	return m
 }
@@ -1430,9 +1478,14 @@ func tuiRedactSnapshotWithPeers(snap tuiSnapshot, level int, usageBy string, ext
 	// Provider analytics (top projects, both aggregate and per provider).
 	out.allAnalytics = redactProviderAnalytics(snap.allAnalytics, r)
 	if len(snap.provAnalytics) > 0 {
+		keys := make([]string, 0, len(snap.provAnalytics))
+		for k := range snap.provAnalytics {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
 		pm := make(map[string]ProviderAnalyticsSummary, len(snap.provAnalytics))
-		for k, pa := range snap.provAnalytics {
-			pm[k] = redactProviderAnalytics(pa, r)
+		for _, k := range keys {
+			pm[k] = redactProviderAnalytics(snap.provAnalytics[k], r)
 		}
 		out.provAnalytics = pm
 	}

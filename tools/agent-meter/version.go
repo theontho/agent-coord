@@ -2,8 +2,10 @@ package meter
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -215,6 +217,17 @@ func readGitHeadInfo(dir string) (branch, headSHA string, ok bool) {
 	return "", "", false
 }
 
+func lookupGitDirtyState(dir string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", "-C", dir, "status", "--porcelain", "--untracked-files=no")
+	out, err := cmd.Output()
+	if err != nil {
+		return false
+	}
+	return strings.TrimSpace(string(out)) != ""
+}
+
 func defaultLookupSourceGitInfo(expectedRev string) (branch, commit string, dirty bool, ok bool) {
 	_, file, _, callerOK := runtime.Caller(0)
 	if !callerOK || !filepath.IsAbs(file) {
@@ -223,7 +236,8 @@ func defaultLookupSourceGitInfo(expectedRev string) (branch, commit string, dirt
 	if info, err := os.Stat(file); err != nil || info.IsDir() {
 		return "", "", false, false
 	}
-	b, headSHA, headOK := readGitHeadInfo(filepath.Dir(file))
+	dir := filepath.Dir(file)
+	b, headSHA, headOK := readGitHeadInfo(dir)
 	if !headOK || headSHA == "" {
 		return "", "", false, false
 	}
@@ -237,7 +251,8 @@ func defaultLookupSourceGitInfo(expectedRev string) (branch, commit string, dirt
 	if len(commit) > 12 {
 		commit = commit[:12]
 	}
-	return b, commit, false, true
+	dirty = lookupGitDirtyState(dir)
+	return b, commit, dirty, true
 }
 
 func readVCSBuildInfoUncached() vcsBuildInfo {

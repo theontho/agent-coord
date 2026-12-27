@@ -255,6 +255,7 @@ type tuiRedactCacheKey struct {
 	otherGen      uint64
 	inboxGen      uint64
 	quotaGen      uint64
+	loadedStatus  bool
 	privacy       int
 	usageBy       string
 	fleetEnabled  bool
@@ -526,6 +527,7 @@ func (m *tuiModel) redactCacheKey() tuiRedactCacheKey {
 		otherGen:      m.otherGen,
 		inboxGen:      m.inboxGen,
 		quotaGen:      m.quotaGen,
+		loadedStatus:  m.snap.loadedStatus,
 		privacy:       m.privacy,
 		usageBy:       m.usageBy(),
 		fleetEnabled:  m.fleetEnabled,
@@ -1250,9 +1252,26 @@ func (m *tuiModel) applyStatusMsg(msg tuiStatusMsg) bool {
 		m.bumpStatusGen()
 		return true
 	}
-	if len(tuiMapSlice(m.snap.status, "leases")) > 0 || msg.now/60 != prevNow/60 || m.devBarAgeChanged(prevNow, msg.now) {
+	hasActiveLeases := len(tuiMapSlice(m.snap.status, "leases")) > 0 ||
+		(m.fleetEnabled && m.snap.fleet != nil && len(m.snap.fleet.Leases) > 0)
+	if hasActiveLeases || msg.now/60 != prevNow/60 || m.devBarAgeChanged(prevNow, msg.now) || m.quotaResetCrossed(prevNow, msg.now) {
 		m.snap.now = msg.now
 		return true
+	}
+	return false
+}
+
+func (m *tuiModel) quotaResetCrossed(prevNow, now int64) bool {
+	if prevNow <= 0 || now <= prevNow {
+		return false
+	}
+	for i := range m.snap.quotas {
+		for j := range m.snap.quotas[i].Windows {
+			ra := m.snap.quotas[i].Windows[j].ResetsAt
+			if ra > prevNow && ra <= now {
+				return true
+			}
+		}
 	}
 	return false
 }
@@ -4153,24 +4172,28 @@ func (m *tuiModel) renderFrameContent(width, height int, useColor bool) string {
 		if !m.redactedCacheOK || m.redactedKey != key {
 			if m.redactedCacheOK && m.redactedRedactor != nil && m.redactedBaseKey == baseKey {
 				// Status-only tick: re-redact only coordinator status/statusErr in place
-				// on the cached redacted snapshot instead of reallocating the entire fleet.
+				// on the cached redacted snapshot when no new entities or hosts were learned.
 				r := m.redactedRedactor
 				prevKnown := r.knownTotal
-				m.redactedSnap.statusErr = r.scrubText(m.snap.statusErr)
+				prevHosts := len(r.hostAliases)
+				statusErr := r.scrubText(m.snap.statusErr)
+				var status map[string]any
 				if m.snap.status != nil {
-					m.redactedSnap.status = r.redactStatus(m.snap.status)
+					status = r.redactStatus(m.snap.status)
+				}
+				if r.knownTotal == prevKnown && len(r.hostAliases) == prevHosts {
+					m.redactedSnap.loadedStatus = m.snap.loadedStatus
+					m.redactedSnap.statusErr = statusErr
+					m.redactedSnap.status = status
+					m.redactedKey = key
 				} else {
-					m.redactedSnap.status = nil
+					// Newly learned host, agent, lock, repo, or job may appear in cached
+					// inbox messages, fleet queue reasons, alerts, or error strings.
+					m.redactedSnap, m.redactedRedactor = tuiRedactSnapshotWithPeers(m.snap, m.privacy, key.usageBy, m.fleetPeers)
+					m.redactedKey = key
+					m.redactedBaseKey = baseKey
+					m.redactedCacheOK = true
 				}
-				if r.knownTotal != prevKnown && len(m.snap.alerts) > 0 {
-					m.redactedSnap.alerts = redactEach(m.snap.alerts, r.redactAlert)
-					if m.redactedSnap.fleet != nil {
-						fcp := *m.redactedSnap.fleet
-						fcp.Alerts = m.redactedSnap.alerts
-						m.redactedSnap.fleet = &fcp
-					}
-				}
-				m.redactedKey = key
 			} else {
 				m.redactedSnap, m.redactedRedactor = tuiRedactSnapshotWithPeers(m.snap, m.privacy, key.usageBy, m.fleetPeers)
 				m.redactedKey = key

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -707,7 +708,8 @@ func Test10WH_SanitizeMaliciousInjectionAndImmutability(t *testing.T) {
 		t.Fatal("origFleet was mutated in place")
 	}
 
-	// Status-only tick with dirty text must also be cleaned immediately.
+	// Status-only tick with dirty nested map must also be cleaned in a single pass
+	// without mutating the source map in place.
 	dirtyTick := map[string]any{
 		"capacity": map[string]any{"cores": 16.0, "mem": float64(64 * GiB)},
 		"free":     map[string]any{"cores": 8.0, "mem": float64(32 * GiB)},
@@ -715,6 +717,9 @@ func Test10WH_SanitizeMaliciousInjectionAndImmutability(t *testing.T) {
 		"leases":   []any{map[string]any{"id": "L99", "agent": "x\x1b[2Jy", "cores": 4.0, "mem": float64(4 * GiB), "granted": float64(now)}},
 		"queue":    []any{},
 		"locks":    map[string]any{},
+		"pressure": map[string]any{
+			"bad\x1b[31mkey": map[string]any{"note\x1b[2J": "nested\x1b]0;evil\a"},
+		},
 	}
 	if !m.applyStatusMsg(tuiStatusMsg{st: dirtyTick, err: "bad\x1b]0;x\aerr", now: now + 2}) {
 		t.Fatal("expected dirty status tick to trigger redraw")
@@ -726,6 +731,16 @@ func Test10WH_SanitizeMaliciousInjectionAndImmutability(t *testing.T) {
 	}
 	if dirtyTick["leases"].([]any)[0].(map[string]any)["agent"] != "x\x1b[2Jy" {
 		t.Fatal("dirtyTick shared map mutated in place")
+	}
+	if _, stillRaw := dirtyTick["pressure"].(map[string]any)["bad\x1b[31mkey"]; !stillRaw {
+		t.Fatal("dirtyTick nested pressure map mutated in place")
+	}
+	cleanedPressure := m.snap.status["pressure"].(map[string]any)
+	if _, hasRawKey := cleanedPressure["bad\x1b[31mkey"]; hasRawKey {
+		t.Fatal("dirty key not removed from cleaned pressure map")
+	}
+	if got := cleanedPressure["badkey"].(map[string]any)["note"]; got != "nested" {
+		t.Fatalf("nested dirty map value = %q, want %q", got, "nested")
 	}
 }
 
@@ -742,6 +757,12 @@ func Test10WH_PrivacyNoLeaksMultiWordAndPatterns(t *testing.T) {
 	}
 	m.snap.recentJobs[0].Label = "nightly benchmark suite 001"
 	m.snap.recentJobs[0].Repo = "acme/billing-core"
+	// Add nested private host + multi-provider analytics to also verify maximal
+	// domain matching and deterministic provAnalytics redaction.
+	m.snap.provAnalytics = map[string]ProviderAnalyticsSummary{
+		"anthropic": {TopProjects: []ProjectUsageRow{{Repo: "repo-zeta"}, {Repo: "repo-alpha"}}},
+		"openai":    {TopProjects: []ProjectUsageRow{{Repo: "repo-beta"}}},
+	}
 	m.snap.alerts[0] = TuiAlertItem{
 		Time:    float64(now - 10),
 		Event:   "active",
@@ -751,7 +772,7 @@ func Test10WH_PrivacyNoLeaksMultiWordAndPatterns(t *testing.T) {
 		Agent:   "worktree-alpha",
 		Host:    "lin-node-01",
 		Active:  true,
-		Detail:  `waiting: studio-vm and @team-gpu held by worktree-alpha for nightly benchmark suite 001 in acme/billing-core; my-studio-vm ok; contact alice.smith+ops@secret.corp see /Users/alice/src/proj /home/bob/k.pem C:\Users\carol\app\cfg.toml on box.localdomain dev.lan app.internal db.home.arpa cost $123.45 848,520 AIC`,
+		Detail:  `waiting: studio-vm and @team-gpu held by worktree-alpha for nightly benchmark suite 001 in acme/billing-core; my-studio-vm ok; contact alice.smith+ops@secret.corp see /Users/alice/src/proj /home/bob/k.pem C:\Users\carol\app\cfg.toml on box.localdomain dev.lan app.internal app.internal.ts.net db.home.arpa cost $123.45 848,520 AIC`,
 	}
 
 	red1, _ := tuiRedactSnapshotWithPeers(m.snap, 1, "provider", m.fleetPeers)
@@ -761,6 +782,10 @@ func Test10WH_PrivacyNoLeaksMultiWordAndPatterns(t *testing.T) {
 	red2Again, _ := tuiRedactSnapshotWithPeers(m.snap, 2, "provider", m.fleetPeers)
 	if red2.alerts[0].Detail != red2Again.alerts[0].Detail {
 		t.Fatalf("non-deterministic redaction:\n1: %s\n2: %s", red2.alerts[0].Detail, red2Again.alerts[0].Detail)
+	}
+	if red2.provAnalytics["openai"].TopProjects[0].Repo != red2Again.provAnalytics["openai"].TopProjects[0].Repo {
+		t.Fatalf("non-deterministic provAnalytics redaction: %q vs %q",
+			red2.provAnalytics["openai"].TopProjects[0].Repo, red2Again.provAnalytics["openai"].TopProjects[0].Repo)
 	}
 
 	mustNotContain := []string{
@@ -775,6 +800,7 @@ func Test10WH_PrivacyNoLeaksMultiWordAndPatterns(t *testing.T) {
 		"box.localdomain",
 		"dev.lan",
 		"app.internal",
+		"ts.net",
 		"db.home.arpa",
 		"lin-node-01",
 	}
@@ -797,35 +823,82 @@ func Test10WH_PrivacyNoLeaksMultiWordAndPatterns(t *testing.T) {
 		}
 	}
 
-	// Status-only tick under privacy=2 must reuse cached redactor while redacting new status & newly-learned locks in alerts.
+	// 1. Initial privacy frame before loadedStatus=true followed by status load must
+	//    propagate loadedStatus=true to the cached redacted snapshot.
 	m.privacy = 2
-	m.tab = tuiTabInbox
-	_ = m.renderFrame(140, 40, false)
+	m.snap.loadedStatus = false
+	m.snap.status = nil
+	m.bumpSnapGen()
+	m.tab = tuiTabOverview
+	loadingFrame := stripANSI(m.renderFrame(140, 40, false))
+	if !strings.Contains(loadingFrame, "Loading coordinator status") {
+		t.Fatalf("expected loading status text before initial status response:\n%s", loadingFrame)
+	}
 	firstRedactor := m.redactedRedactor
 	if firstRedactor == nil {
 		t.Fatal("expected cached redactor")
 	}
 
+	knownSt := map[string]any{
+		"capacity": map[string]any{"cores": 16.0, "mem": float64(64 * GiB)},
+		"free":     map[string]any{"cores": 12.0, "mem": float64(48 * GiB)},
+		"load":     1.9,
+		"leases":   []any{map[string]any{"id": "L8888", "agent": "worker-agent-001", "cores": 2.0, "mem": float64(2 * GiB), "granted": float64(now)}},
+		"queue":    []any{},
+		"locks":    map[string]any{},
+	}
+	if !m.applyStatusMsg(tuiStatusMsg{st: knownSt, now: now + 2}) {
+		t.Fatal("expected initial status tick to trigger redraw")
+	}
+	loadedFrame := stripANSI(m.renderFrame(140, 40, false))
+	if strings.Contains(loadedFrame, "Loading coordinator status") {
+		t.Fatalf("cached loadedStatus stayed false after status tick:\n%s", loadedFrame)
+	}
+	if m.redactedRedactor != firstRedactor {
+		t.Fatal("expected status-only tick without new entities to reuse cached redactor")
+	}
+
+	// 2. Status-only tick introducing a new host, agent, repo, job, and lock must rebuild
+	//    dependent cached text (inbox messages, fleet queue reasons, alerts, statusErr).
+	m.snap.inboxMessages[0].Text = "ping from secret-new-box"
+	m.snap.fleet.Queue = []map[string]any{{
+		"id":     "L9999",
+		"agent":  "worker-agent-002",
+		"reason": "waiting for brand-new-lock held by brand-new-agent",
+	}}
+	m.bumpInboxGen()
+	_ = m.renderFrame(140, 40, false)
+
 	newSt := map[string]any{
 		"capacity": map[string]any{"cores": 16.0, "mem": float64(64 * GiB)},
 		"free":     map[string]any{"cores": 10.0, "mem": float64(40 * GiB)},
 		"load":     2.1,
-		"leases":   []any{map[string]any{"id": "L8888", "agent": "brand-new-agent", "project": "secret-new-repo", "label": "secret-job", "cores": 2.0, "mem": float64(2 * GiB), "granted": float64(now)}},
+		"leases":   []any{map[string]any{"id": "L8888", "host": "secret-new-box.ts.net", "agent": "brand-new-agent", "project": "secret-new-repo", "label": "secret-job", "cores": 2.0, "mem": float64(2 * GiB), "granted": float64(now)}},
 		"queue":    []any{},
-		"locks":    map[string]any{"brand-new-lock": map[string]any{"agent": "brand-new-agent", "reason": "r"}},
+		"locks": map[string]any{
+			"studio-vm":      map[string]any{"agent": "worktree-alpha", "reason": "capture"},
+			"@team-gpu":      map[string]any{"agent": "worktree-alpha", "reason": "shared"},
+			"brand-new-lock": map[string]any{"agent": "brand-new-agent", "reason": "r"},
+		},
 	}
-	if !m.applyStatusMsg(tuiStatusMsg{st: newSt, err: "dial secret-box.ts.net as ops@private.corp (/Users/alice/sock)", now: now + 2}) {
+	if !m.applyStatusMsg(tuiStatusMsg{st: newSt, err: "dial secret-box.ts.net as ops@private.corp (/Users/alice/sock)", now: now + 4}) {
 		t.Fatal("expected status tick to trigger redraw")
 	}
+	m.tab = tuiTabInbox
+	inboxFrame := stripANSI(m.renderFrame(140, 40, false))
 	m.tab = tuiTabLeases
-	frame := stripANSI(m.renderFrame(140, 40, false))
-	if m.redactedRedactor != firstRedactor {
-		t.Fatal("expected status-only tick to reuse cached redactor without reallocating fleet")
-	}
-	for _, s := range []string{"brand-new-agent", "secret-new-repo", "brand-new-lock", "secret-box.ts.net", "ops@private.corp", "/Users/alice"} {
-		if strings.Contains(frame, s) {
-			t.Fatalf("status-tick privacy=2 frame leaked %q:\n%s", s, frame)
+	leasesFrame := stripANSI(m.renderFrame(140, 40, false))
+	for _, s := range []string{"secret-new-box", "brand-new-agent", "secret-new-repo", "brand-new-lock", "secret-box.ts.net", "ops@private.corp", "/Users/alice"} {
+		if strings.Contains(inboxFrame, s) {
+			t.Fatalf("status-tick privacy=2 inbox frame leaked %q:\n%s", s, inboxFrame)
 		}
+		if strings.Contains(leasesFrame, s) {
+			t.Fatalf("status-tick privacy=2 leases frame leaked %q:\n%s", s, leasesFrame)
+		}
+	}
+	if strings.Contains(m.redactedSnap.fleet.Queue[0]["reason"].(string), "brand-new-lock") ||
+		strings.Contains(m.redactedSnap.fleet.Queue[0]["reason"].(string), "brand-new-agent") {
+		t.Fatalf("fleet queue reason not re-redacted after status tick: %q", m.redactedSnap.fleet.Queue[0]["reason"])
 	}
 }
 
@@ -1148,6 +1221,32 @@ func Test10WH_ReadGitHeadInfoAllLayouts(t *testing.T) {
 	if br, sha, ok := readGitHeadInfo("."); !ok || !isGitHexSHA(sha) {
 		t.Fatalf("live repo readGitHeadInfo('.'): got (%q, %q, %v)", br, sha, ok)
 	}
+
+	// 7. Dirty-state detection fallback when VCS build metadata is absent.
+	if _, err := exec.LookPath("git"); err == nil {
+		dirtyRepo := t.TempDir()
+		run := func(args ...string) {
+			t.Helper()
+			cmd := exec.Command("git", append([]string{"-C", dirtyRepo}, args...)...)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %v\n%s", args, err, out)
+			}
+		}
+		run("init")
+		run("config", "user.name", "Test")
+		run("config", "user.email", "test@example.com")
+		f := filepath.Join(dirtyRepo, "tracked.txt")
+		_ = os.WriteFile(f, []byte("v1\n"), 0o600)
+		run("add", "tracked.txt")
+		run("commit", "-m", "init")
+		if lookupGitDirtyState(dirtyRepo) {
+			t.Fatal("clean repo reported dirty")
+		}
+		_ = os.WriteFile(f, []byte("v2\n"), 0o600)
+		if !lookupGitDirtyState(dirtyRepo) {
+			t.Fatal("modified tracked file not detected as dirty")
+		}
+	}
 }
 
 func Test10WH_FleetHostSpecsCacheInvalidation(t *testing.T) {
@@ -1174,5 +1273,38 @@ func Test10WH_FleetHostSpecsCacheInvalidation(t *testing.T) {
 	s3 := m.currentFleetHostSpecs()
 	if len(s3) != len(s1)+1 {
 		t.Fatalf("expected cache invalidation after config update: got %d specs, want %d", len(s3), len(s1)+1)
+	}
+}
+
+func Test10WH_IdleStatusFleetLeaseAndQuotaResetTransitions(t *testing.T) {
+	t.Parallel()
+	now := int64(1797210010)
+	m := build10WHHugeFleetModel(t, now, false)
+	m.fleetEnabled = true
+	m.snap.status = map[string]any{
+		"capacity": map[string]any{"cores": 16.0, "mem": float64(64 * GiB)},
+		"free":     map[string]any{"cores": 16.0, "mem": float64(64 * GiB)},
+		"load":     1.0,
+		"leases":   []any{},
+		"queue":    []any{},
+		"locks":    map[string]any{},
+	}
+	m.snap.loadedStatus = true
+	m.snap.fleet.Leases = []map[string]any{{"id": "L1", "agent": "worker", "cores": 2.0, "mem": float64(4 * GiB), "granted": float64(now - 5)}}
+	if !m.applyStatusMsg(tuiStatusMsg{st: m.snap.status, now: now + 2}) {
+		t.Fatal("expected redraw while active fleet lease is running")
+	}
+
+	// Without active fleet leases, crossing a quota ResetsAt within the same minute must redraw.
+	m.snap.fleet.Leases = nil
+	m.snap.quotas = []AccountQuota{{
+		Name: "a", Provider: "claude",
+		Windows: []QuotaWindow{{Name: "5h", Remaining: 10, Used: 90, ResetsAt: now + 4}},
+	}}
+	if m.applyStatusMsg(tuiStatusMsg{st: m.snap.status, now: now + 2}) {
+		t.Fatal("expected idle tick before ResetsAt without active leases to suppress redraw")
+	}
+	if !m.applyStatusMsg(tuiStatusMsg{st: m.snap.status, now: now + 4}) {
+		t.Fatal("expected redraw when quota ResetsAt crosses now")
 	}
 }
