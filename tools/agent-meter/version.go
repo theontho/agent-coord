@@ -1,10 +1,9 @@
 package meter
 
 import (
-	"context"
+	"bufio"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -61,6 +60,161 @@ func defaultLookupExeModTime() string {
 	return fi.ModTime().UTC().Format(time.RFC3339)
 }
 
+func isGitHexSHA(s string) bool {
+	if len(s) < 7 || len(s) > 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func resolveGitDir(startDir string) string {
+	cur := filepath.Clean(startDir)
+	if !filepath.IsAbs(cur) {
+		if abs, err := filepath.Abs(cur); err == nil {
+			cur = abs
+		}
+	}
+	for depth := 0; depth < 32; depth++ {
+		dotGit := filepath.Join(cur, ".git")
+		fi, err := os.Stat(dotGit)
+		if err == nil {
+			if fi.IsDir() {
+				return dotGit
+			}
+			// Worktree or submodule: `.git` is a file containing `gitdir: <path>`.
+			if fi.Size() > 0 && fi.Size() <= 4096 {
+				if raw, rerr := os.ReadFile(dotGit); rerr == nil {
+					line := strings.TrimSpace(string(raw))
+					if target, ok := strings.CutPrefix(line, "gitdir:"); ok {
+						target = strings.TrimSpace(target)
+						if target != "" {
+							if !filepath.IsAbs(target) {
+								target = filepath.Join(cur, target)
+							}
+							return filepath.Clean(target)
+						}
+					}
+				}
+			}
+			return ""
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return ""
+}
+
+func resolveGitCommonDir(gitDir string) string {
+	raw, err := os.ReadFile(filepath.Join(gitDir, "commondir"))
+	if err != nil {
+		return gitDir
+	}
+	rel := strings.TrimSpace(string(raw))
+	if rel == "" {
+		return gitDir
+	}
+	if !filepath.IsAbs(rel) {
+		rel = filepath.Join(gitDir, rel)
+	}
+	return filepath.Clean(rel)
+}
+
+func readPackedRefSHA(dir, refName string) string {
+	f, err := os.Open(filepath.Join(dir, "packed-refs"))
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || line[0] == '#' || line[0] == '^' {
+			continue
+		}
+		sha, ref, ok := strings.Cut(line, " ")
+		if ok && strings.TrimSpace(ref) == refName && isGitHexSHA(sha) {
+			return sha
+		}
+	}
+	return ""
+}
+
+func readGitRefSHA(gitDir, refName string) string {
+	refName = strings.TrimSpace(refName)
+	if refName == "" || strings.Contains(refName, "..") {
+		return ""
+	}
+	refRel := filepath.FromSlash(refName)
+	tryLoose := func(base string) string {
+		raw, err := os.ReadFile(filepath.Join(base, refRel))
+		if err != nil {
+			return ""
+		}
+		s := strings.TrimSpace(string(raw))
+		if isGitHexSHA(s) {
+			return s
+		}
+		return ""
+	}
+	if sha := tryLoose(gitDir); sha != "" {
+		return sha
+	}
+	commonDir := resolveGitCommonDir(gitDir)
+	if commonDir != gitDir {
+		if sha := tryLoose(commonDir); sha != "" {
+			return sha
+		}
+	}
+	if sha := readPackedRefSHA(gitDir, refName); sha != "" {
+		return sha
+	}
+	if commonDir != gitDir {
+		if sha := readPackedRefSHA(commonDir, refName); sha != "" {
+			return sha
+		}
+	}
+	return ""
+}
+
+// readGitHeadInfo reads the current branch name and HEAD commit SHA directly
+// from .git metadata without spawning git subprocesses. Supports normal repos,
+// git worktrees (.git file + commondir), packed-refs, and detached HEADs.
+func readGitHeadInfo(dir string) (branch, headSHA string, ok bool) {
+	gitDir := resolveGitDir(dir)
+	if gitDir == "" {
+		return "", "", false
+	}
+	raw, err := os.ReadFile(filepath.Join(gitDir, "HEAD"))
+	if err != nil {
+		return "", "", false
+	}
+	head := strings.TrimSpace(string(raw))
+	if head == "" {
+		return "", "", false
+	}
+	if ref, isRef := strings.CutPrefix(head, "ref:"); isRef {
+		ref = strings.TrimSpace(ref)
+		if b, isBranch := strings.CutPrefix(ref, "refs/heads/"); isBranch {
+			branch = b
+		}
+		headSHA = readGitRefSHA(gitDir, ref)
+		return branch, headSHA, branch != "" || headSHA != ""
+	}
+	if isGitHexSHA(head) {
+		return "", head, true
+	}
+	return "", "", false
+}
+
 func defaultLookupSourceGitInfo(expectedRev string) (branch, commit string, dirty bool, ok bool) {
 	_, file, _, callerOK := runtime.Caller(0)
 	if !callerOK || !filepath.IsAbs(file) {
@@ -69,39 +223,21 @@ func defaultLookupSourceGitInfo(expectedRev string) (branch, commit string, dirt
 	if info, err := os.Stat(file); err != nil || info.IsDir() {
 		return "", "", false, false
 	}
-	dir := filepath.Dir(file)
-	runGit := func(args ...string) (string, bool) {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
-		out, err := cmd.Output()
-		if err != nil {
-			return "", false
-		}
-		return strings.TrimSpace(string(out)), true
-	}
-	if expectedRev != "" {
-		head, headOK := runGit("rev-parse", "HEAD")
-		if !headOK || !strings.HasPrefix(strings.ToLower(head), strings.ToLower(expectedRev)) {
-			return "", "", false, false
-		}
-		if b, bOK := runGit("rev-parse", "--abbrev-ref", "HEAD"); bOK && b != "" && b != "HEAD" {
-			branch = b
-		}
-		return branch, "", false, branch != ""
-	}
-	sha, shaOK := runGit("rev-parse", "--short=12", "HEAD")
-	if !shaOK || sha == "" {
+	b, headSHA, headOK := readGitHeadInfo(filepath.Dir(file))
+	if !headOK || headSHA == "" {
 		return "", "", false, false
 	}
-	commit = sha
-	if b, bOK := runGit("rev-parse", "--abbrev-ref", "HEAD"); bOK && b != "" && b != "HEAD" {
-		branch = b
+	if expectedRev != "" {
+		if !strings.HasPrefix(strings.ToLower(headSHA), strings.ToLower(expectedRev)) {
+			return "", "", false, false
+		}
+		return b, "", false, b != ""
 	}
-	if st, stOK := runGit("status", "--porcelain", "--untracked-files=no"); stOK && st != "" {
-		dirty = true
+	commit = headSHA
+	if len(commit) > 12 {
+		commit = commit[:12]
 	}
-	return branch, commit, dirty, true
+	return b, commit, false, true
 }
 
 func readVCSBuildInfoUncached() vcsBuildInfo {

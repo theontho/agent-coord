@@ -1,7 +1,6 @@
 package meter
 
 import (
-	"fmt"
 	"maps"
 	"regexp"
 	"sort"
@@ -444,19 +443,32 @@ func tuiPrivacyLabel(level int) string {
 	}
 }
 
+type knownNameEntry struct {
+	raw   string
+	alias string
+}
+
 type tuiPrivacyRedactor struct {
-	level       int
-	maps        map[string]map[string]string
-	hostAliases map[string]string
-	hostKeys    []string
-	hostDirty   bool
+	level                 int
+	maps                  map[string]map[string]string
+	hostAliases           map[string]string
+	hostCache             map[string]string
+	hostKeys              []string
+	hostReplacer          *strings.Replacer
+	hostDirty             bool
+	knownDirty            bool
+	knownTotal            int
+	knownSingle           map[string]string
+	knownMultiByFirstWord map[string][]knownNameEntry
+	knownNonWordStart     map[byte][]knownNameEntry
 }
 
 func newTuiPrivacyRedactor(level int) *tuiPrivacyRedactor {
 	return &tuiPrivacyRedactor{
 		level:       level,
-		maps:        make(map[string]map[string]string),
-		hostAliases: make(map[string]string),
+		maps:        make(map[string]map[string]string, 12),
+		hostAliases: make(map[string]string, 32),
+		hostCache:   make(map[string]string, 32),
 	}
 }
 
@@ -478,57 +490,276 @@ func (r *tuiPrivacyRedactor) alias(kind, raw string) string {
 	}
 	m := r.maps[kind]
 	if m == nil {
-		m = make(map[string]string)
+		m = make(map[string]string, 16)
 		r.maps[kind] = m
 	}
 	if v, ok := m[raw]; ok {
 		return v
 	}
-	v := fmt.Sprintf("%s-%d", kind, len(m)+1)
+	v := kind + "-" + strconv.Itoa(len(m)+1)
 	m[raw] = v
+	if kind == "agent" || kind == "lock" || kind == "repo" || kind == "job" {
+		r.knownDirty = true
+		r.knownTotal++
+	}
 	return v
 }
 
 var (
-	reEmail     = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
-	reHomePath  = regexp.MustCompile(`(/(?:Users|home)/[^\s,;:'"()]+|[A-Za-z]:\\Users\\[^\s,;:'"()]+)`)
-	rePrivHost  = regexp.MustCompile(`[A-Za-z0-9][A-Za-z0-9._\-]*\.(?:ts\.net|localdomain|local|lan|internal|corp|home\.arpa)\b`)
 	reDollarAmt = regexp.MustCompile(`[$€£¥₹]\s?[0-9][0-9,]*(?:\.[0-9]+)?[kKmMbB]?`)
 	reAICAmt    = regexp.MustCompile(`\b[0-9][0-9,]*(?:\.[0-9]+)?\s+AIC\b`)
 )
+
+func isPrivASCIIAlpha(c byte) bool {
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+}
+
+func isPrivASCIIAlnum(c byte) bool {
+	return isPrivASCIIAlpha(c) || (c >= '0' && c <= '9')
+}
+
+func isEmailLocalByte(c byte) bool {
+	return isPrivASCIIAlnum(c) || c == '.' || c == '_' || c == '%' || c == '+' || c == '-'
+}
+
+func isEmailDomainByte(c byte) bool {
+	return isPrivASCIIAlnum(c) || c == '.' || c == '-'
+}
+
+func isPrivHostByte(c byte) bool {
+	return isPrivASCIIAlnum(c) || c == '.' || c == '_' || c == '-'
+}
+
+func isRegexWordByte(c byte) bool {
+	return isPrivASCIIAlnum(c) || c == '_'
+}
+
+func isHomePathStopByte(c byte) bool {
+	switch c {
+	case ' ', '\t', '\n', '\r', '\f', '\v', ',', ';', ':', '\'', '"', '(', ')':
+		return true
+	}
+	return false
+}
+
+// scrubEmails matches [A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,} without
+// regex NFA backtracking overhead.
+func (r *tuiPrivacyRedactor) scrubEmails(s string) string {
+	at := strings.IndexByte(s, '@')
+	if at < 0 {
+		return s
+	}
+	var b strings.Builder
+	copied := 0
+	for i := at; i < len(s); {
+		if s[i] != '@' {
+			off := strings.IndexByte(s[i:], '@')
+			if off < 0 {
+				break
+			}
+			i += off
+		}
+		start := i
+		for start > copied && isEmailLocalByte(s[start-1]) {
+			start--
+		}
+		if start == i {
+			i++
+			continue
+		}
+		domStart := i + 1
+		domEnd := domStart
+		for domEnd < len(s) && isEmailDomainByte(s[domEnd]) {
+			domEnd++
+		}
+		// Find the longest domain prefix ending in \.[A-Za-z]{2,}.
+		matchEnd := -1
+		for p := domEnd; p >= domStart+4; {
+			if !isPrivASCIIAlpha(s[p-1]) {
+				p--
+				continue
+			}
+			alphaStart := p - 1
+			for alphaStart > domStart && isPrivASCIIAlpha(s[alphaStart-1]) {
+				alphaStart--
+			}
+			if p-alphaStart >= 2 && alphaStart > domStart && s[alphaStart-1] == '.' {
+				matchEnd = p
+				break
+			}
+			p = alphaStart
+		}
+		if matchEnd < 0 {
+			i++
+			continue
+		}
+		if copied == 0 {
+			b.Grow(len(s))
+		}
+		b.WriteString(s[copied:start])
+		b.WriteString(r.alias("user", s[start:matchEnd]))
+		b.WriteString("@example")
+		copied = matchEnd
+		i = matchEnd
+	}
+	if copied == 0 {
+		return s
+	}
+	b.WriteString(s[copied:])
+	return b.String()
+}
+
+// scrubHomePaths matches (/(?:Users|home)/[^\s,;:'"()]+|[A-Za-z]:\\Users\\[^\s,;:'"()]+).
+func (r *tuiPrivacyRedactor) scrubHomePaths(s string) string {
+	if !strings.Contains(s, "/Users/") && !strings.Contains(s, "/home/") && !strings.Contains(s, `\Users\`) {
+		return s
+	}
+	var b strings.Builder
+	copied := 0
+	for i := 0; i < len(s); {
+		start := -1
+		pfxEnd := -1
+		switch s[i] {
+		case '/':
+			if strings.HasPrefix(s[i:], "/Users/") {
+				start = i
+				pfxEnd = i + 7
+			} else if strings.HasPrefix(s[i:], "/home/") {
+				start = i
+				pfxEnd = i + 6
+			}
+		case ':':
+			if i > copied && isPrivASCIIAlpha(s[i-1]) && strings.HasPrefix(s[i:], `:\Users\`) {
+				start = i - 1
+				pfxEnd = i + 8
+			}
+		}
+		if start < 0 {
+			i++
+			continue
+		}
+		end := pfxEnd
+		for end < len(s) && !isHomePathStopByte(s[end]) {
+			end++
+		}
+		if end == pfxEnd {
+			i++
+			continue
+		}
+		if copied == 0 {
+			b.Grow(len(s))
+		}
+		b.WriteString(s[copied:start])
+		b.WriteString("~/")
+		b.WriteString(r.alias("path", s[start:end]))
+		copied = end
+		i = end
+	}
+	if copied == 0 {
+		return s
+	}
+	b.WriteString(s[copied:])
+	return b.String()
+}
+
+var privHostSuffixes = []string{
+	".ts.net",
+	".localdomain",
+	".local",
+	".lan",
+	".internal",
+	".corp",
+	".home.arpa",
+}
+
+// scrubPrivHosts matches [A-Za-z0-9][A-Za-z0-9._\-]*\.(?:ts\.net|localdomain|local|lan|internal|corp|home\.arpa)\b.
+func (r *tuiPrivacyRedactor) scrubPrivHosts(s string) string {
+	dot := strings.IndexByte(s, '.')
+	if dot < 0 {
+		return s
+	}
+	var b strings.Builder
+	copied := 0
+	for i := dot; i < len(s); {
+		if s[i] != '.' {
+			off := strings.IndexByte(s[i:], '.')
+			if off < 0 {
+				break
+			}
+			i += off
+		}
+		matchedSfx := ""
+		for _, sfx := range privHostSuffixes {
+			if strings.HasPrefix(s[i:], sfx) {
+				end := i + len(sfx)
+				if end == len(s) || !isRegexWordByte(s[end]) {
+					matchedSfx = sfx
+					break
+				}
+			}
+		}
+		if matchedSfx == "" {
+			i++
+			continue
+		}
+		start := i
+		for start > copied && isPrivHostByte(s[start-1]) {
+			start--
+		}
+		for start < i && !isPrivASCIIAlnum(s[start]) {
+			start++
+		}
+		if start == i {
+			i++
+			continue
+		}
+		end := i + len(matchedSfx)
+		if copied == 0 {
+			b.Grow(len(s))
+		}
+		b.WriteString(s[copied:start])
+		b.WriteString(r.host(s[start:end]))
+		copied = end
+		i = end
+	}
+	if copied == 0 {
+		return s
+	}
+	b.WriteString(s[copied:])
+	return b.String()
+}
+
+func (r *tuiPrivacyRedactor) rebuildHostReplacer() {
+	r.hostKeys = make([]string, 0, len(r.hostAliases))
+	for k := range r.hostAliases {
+		r.hostKeys = append(r.hostKeys, k)
+	}
+	sort.Slice(r.hostKeys, func(i, j int) bool {
+		if len(r.hostKeys[i]) != len(r.hostKeys[j]) {
+			return len(r.hostKeys[i]) > len(r.hostKeys[j])
+		}
+		return r.hostKeys[i] < r.hostKeys[j]
+	})
+	pairs := make([]string, 0, len(r.hostKeys)*2)
+	for _, k := range r.hostKeys {
+		pairs = append(pairs, k, r.hostAliases[k])
+	}
+	r.hostReplacer = strings.NewReplacer(pairs...)
+	r.hostDirty = false
+}
 
 func (r *tuiPrivacyRedactor) scrubText(s string) string {
 	if s == "" || r.level <= 0 {
 		return s
 	}
-	out := reEmail.ReplaceAllStringFunc(s, func(m string) string {
-		return r.alias("user", m) + "@example"
-	})
-	out = reHomePath.ReplaceAllStringFunc(out, func(m string) string {
-		return "~/" + r.alias("path", m)
-	})
-	out = rePrivHost.ReplaceAllStringFunc(out, func(m string) string {
-		return r.host(m)
-	})
+	out := r.scrubEmails(s)
+	out = r.scrubHomePaths(out)
+	out = r.scrubPrivHosts(out)
 	if len(r.hostAliases) > 0 {
-		if r.hostDirty {
-			r.hostKeys = make([]string, 0, len(r.hostAliases))
-			for k := range r.hostAliases {
-				r.hostKeys = append(r.hostKeys, k)
-			}
-			sort.Slice(r.hostKeys, func(i, j int) bool {
-				if len(r.hostKeys[i]) != len(r.hostKeys[j]) {
-					return len(r.hostKeys[i]) > len(r.hostKeys[j])
-				}
-				return r.hostKeys[i] < r.hostKeys[j]
-			})
-			r.hostDirty = false
+		if r.hostDirty || r.hostReplacer == nil {
+			r.rebuildHostReplacer()
 		}
-		for _, k := range r.hostKeys {
-			if strings.Contains(out, k) {
-				out = strings.ReplaceAll(out, k, r.hostAliases[k])
-			}
-		}
+		out = r.hostReplacer.Replace(out)
 	}
 	return out
 }
@@ -543,40 +774,162 @@ func (r *tuiPrivacyRedactor) queueReason(s string) string {
 	return s
 }
 
+func isKnownNameByte(c byte) bool {
+	return c == '_' || c == '-' || c >= utf8.RuneSelf || (c|0x20 >= 'a' && c|0x20 <= 'z') || (c >= '0' && c <= '9')
+}
+
+func (r *tuiPrivacyRedactor) rebuildKnownIndex() {
+	total := 0
+	for _, kind := range []string{"agent", "lock", "repo", "job"} {
+		total += len(r.maps[kind])
+	}
+	if total == 0 {
+		r.knownSingle = nil
+		r.knownMultiByFirstWord = nil
+		r.knownNonWordStart = nil
+		r.knownDirty = false
+		return
+	}
+	single := make(map[string]string, total)
+	var multiByFirst map[string][]knownNameEntry
+	var nonWordStart map[byte][]knownNameEntry
+
+	// Iterate in reverse priority order so earlier kinds ("agent", "lock", "repo", "job") win on tie.
+	for _, kind := range []string{"job", "repo", "lock", "agent"} {
+		for raw, alias := range r.maps[kind] {
+			if raw == "" {
+				continue
+			}
+			if !isKnownNameByte(raw[0]) {
+				if nonWordStart == nil {
+					nonWordStart = make(map[byte][]knownNameEntry)
+				}
+				nonWordStart[raw[0]] = append(nonWordStart[raw[0]], knownNameEntry{raw: raw, alias: alias})
+				continue
+			}
+			split := 0
+			for split < len(raw) && isKnownNameByte(raw[split]) {
+				split++
+			}
+			if split == len(raw) {
+				single[raw] = alias
+			} else {
+				firstWord := raw[:split]
+				if multiByFirst == nil {
+					multiByFirst = make(map[string][]knownNameEntry)
+				}
+				multiByFirst[firstWord] = append(multiByFirst[firstWord], knownNameEntry{raw: raw, alias: alias})
+			}
+		}
+	}
+	sortEntries := func(entries []knownNameEntry) {
+		if len(entries) <= 1 {
+			return
+		}
+		sort.Slice(entries, func(i, j int) bool {
+			if len(entries[i].raw) != len(entries[j].raw) {
+				return len(entries[i].raw) > len(entries[j].raw)
+			}
+			return entries[i].raw < entries[j].raw
+		})
+	}
+	for _, list := range multiByFirst {
+		sortEntries(list)
+	}
+	for _, list := range nonWordStart {
+		sortEntries(list)
+	}
+	r.knownSingle = single
+	r.knownMultiByFirstWord = multiByFirst
+	r.knownNonWordStart = nonWordStart
+	r.knownDirty = false
+}
+
 // knownNames replaces the agents, locks, projects and labels redacted so far
 // wherever they stand as a whole word in s.
 func (r *tuiPrivacyRedactor) knownNames(s string) string {
-	type known struct{ raw, alias string }
-	var names []known
-	for _, kind := range []string{"agent", "lock", "repo", "job"} {
-		for raw, alias := range r.maps[kind] {
-			names = append(names, known{raw, alias})
-		}
+	if s == "" || r.knownTotal == 0 {
+		return s
 	}
-	sort.Slice(names, func(i, j int) bool {
-		if len(names[i].raw) != len(names[j].raw) {
-			return len(names[i].raw) > len(names[j].raw)
-		}
-		return names[i].raw < names[j].raw
-	})
-	partOfName := func(c byte) bool {
-		return c == '_' || c == '-' || c >= utf8.RuneSelf || (c|0x20 >= 'a' && c|0x20 <= 'z') || (c >= '0' && c <= '9')
+	if r.knownDirty {
+		r.rebuildKnownIndex()
+	}
+	if len(r.knownSingle) == 0 && len(r.knownMultiByFirstWord) == 0 && len(r.knownNonWordStart) == 0 {
+		return s
 	}
 	var b strings.Builder
-next:
+	copied := 0
 	for i := 0; i < len(s); {
-		if i == 0 || !partOfName(s[i-1]) {
-			for _, n := range names {
-				if end := i + len(n.raw); strings.HasPrefix(s[i:], n.raw) && (end == len(s) || !partOfName(s[end])) {
-					b.WriteString(n.alias)
-					i = end
-					continue next
+		c := s[i]
+		if isKnownNameByte(c) {
+			wEnd := i + 1
+			for wEnd < len(s) && isKnownNameByte(s[wEnd]) {
+				wEnd++
+			}
+			word := s[i:wEnd]
+			if len(r.knownMultiByFirstWord) > 0 {
+				if entries := r.knownMultiByFirstWord[word]; len(entries) > 0 {
+					matched := false
+					for _, n := range entries {
+						end := i + len(n.raw)
+						if end <= len(s) && s[i:end] == n.raw && (end == len(s) || !isKnownNameByte(s[end])) {
+							if copied == 0 {
+								b.Grow(len(s))
+							}
+							b.WriteString(s[copied:i])
+							b.WriteString(n.alias)
+							i = end
+							copied = end
+							matched = true
+							break
+						}
+					}
+					if matched {
+						continue
+					}
+				}
+			}
+			if alias, ok := r.knownSingle[word]; ok {
+				if copied == 0 {
+					b.Grow(len(s))
+				}
+				b.WriteString(s[copied:i])
+				b.WriteString(alias)
+				i = wEnd
+				copied = wEnd
+				continue
+			}
+			i = wEnd
+			continue
+		}
+		if len(r.knownNonWordStart) > 0 && (i == 0 || !isKnownNameByte(s[i-1])) {
+			if entries := r.knownNonWordStart[c]; len(entries) > 0 {
+				matched := false
+				for _, n := range entries {
+					end := i + len(n.raw)
+					if end <= len(s) && s[i:end] == n.raw && (end == len(s) || !isKnownNameByte(s[end])) {
+						if copied == 0 {
+							b.Grow(len(s))
+						}
+						b.WriteString(s[copied:i])
+						b.WriteString(n.alias)
+						i = end
+						copied = end
+						matched = true
+						break
+					}
+				}
+				if matched {
+					continue
 				}
 			}
 		}
-		b.WriteByte(s[i])
 		i++
 	}
+	if copied == 0 {
+		return s
+	}
+	b.WriteString(s[copied:])
 	return b.String()
 }
 
@@ -584,6 +937,9 @@ func (r *tuiPrivacyRedactor) host(h string) string {
 	h = strings.TrimSpace(h)
 	if h == "" {
 		return ""
+	}
+	if cached, ok := r.hostCache[h]; ok {
+		return cached
 	}
 	hostPart := stripSSHUser(h)
 	key := h
@@ -604,6 +960,7 @@ func (r *tuiPrivacyRedactor) host(h string) string {
 	if hostPart != "" && hostPart != h {
 		r.rememberHost(hostPart, a)
 	}
+	r.hostCache[h] = a
 	return a
 }
 
@@ -905,7 +1262,17 @@ func (r *tuiPrivacyRedactor) redactAlert(al TuiAlertItem) TuiAlertItem {
 	return redactAlertItem(al, r, r.level)
 }
 
-func (r *tuiPrivacyRedactor) redactFleet(fs FleetSnapshot) *FleetSnapshot {
+func sameSliceHeader[T any](a, b []T) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	if len(a) == 0 {
+		return true
+	}
+	return &a[0] == &b[0]
+}
+
+func (r *tuiPrivacyRedactor) redactFleet(fs FleetSnapshot, orig *tuiSnapshot, out *tuiSnapshot) *FleetSnapshot {
 	fs.Hosts = redactEach(fs.Hosts, func(h FleetHostSummary) FleetHostSummary {
 		h.Host = r.host(h.Host)
 		if h.Profile != "" {
@@ -935,13 +1302,43 @@ func (r *tuiPrivacyRedactor) redactFleet(fs FleetSnapshot) *FleetSnapshot {
 	fs.Leases = redactEach(fs.Leases, r.redactStatusItem)
 	fs.Locks = redactEach(fs.Locks, r.redactLock)
 	fs.Queue = redactEach(fs.Queue, r.redactStatusItem) // after the holders its reasons name
-	fs.RecentJobs = redactEach(fs.RecentJobs, r.redactJob)
-	fs.JobsPower = r.redactPower(fs.JobsPower)
-	fs.Quotas = redactEach(fs.Quotas, r.redactQuota)
-	fs.OrgCredits = r.redactOrgCredits(fs.OrgCredits)
-	fs.Linked = r.redactLinked(fs.Linked)
-	fs.InboxMessages = redactEach(fs.InboxMessages, r.redactMessage)
-	fs.Alerts = redactEach(fs.Alerts, r.redactAlert)
+	if orig != nil && out != nil && sameSliceHeader(orig.recentJobs, fs.RecentJobs) {
+		fs.RecentJobs = out.recentJobs
+	} else {
+		fs.RecentJobs = redactEach(fs.RecentJobs, r.redactJob)
+	}
+	if orig != nil && out != nil && orig.jobsPower == fs.JobsPower {
+		fs.JobsPower = out.jobsPower
+	} else {
+		fs.JobsPower = r.redactPower(fs.JobsPower)
+	}
+	// Quotas, OrgCredits, and Linked are always read from out.* during rendering;
+	// reuse the already-redacted projections when present instead of redacting twice.
+	if orig != nil && out != nil && (len(orig.quotas) > 0 || len(fs.Quotas) == 0) {
+		fs.Quotas = out.quotas
+	} else {
+		fs.Quotas = redactEach(fs.Quotas, r.redactQuota)
+	}
+	if orig != nil && out != nil && (orig.orgCredits != nil || fs.OrgCredits == nil) {
+		fs.OrgCredits = out.orgCredits
+	} else {
+		fs.OrgCredits = r.redactOrgCredits(fs.OrgCredits)
+	}
+	if orig != nil && out != nil && (len(orig.linked.Sessions) > 0 || len(orig.linked.PRs) > 0 || (len(fs.Linked.Sessions) == 0 && len(fs.Linked.PRs) == 0)) {
+		fs.Linked = out.linked
+	} else {
+		fs.Linked = r.redactLinked(fs.Linked)
+	}
+	if orig != nil && out != nil && (sameSliceHeader(orig.inboxMessages, fs.InboxMessages) || orig.inboxFleet || len(out.inboxMessages) > 0) {
+		fs.InboxMessages = out.inboxMessages
+	} else {
+		fs.InboxMessages = redactEach(fs.InboxMessages, r.redactMessage)
+	}
+	if orig != nil && out != nil && (sameSliceHeader(orig.alerts, fs.Alerts) || orig.alertsFleet || len(out.alerts) > 0) {
+		fs.Alerts = out.alerts
+	} else {
+		fs.Alerts = redactEach(fs.Alerts, r.redactAlert)
+	}
 	fs.InboxErr = r.scrubText(fs.InboxErr)
 	fs.AlertsErr = r.scrubText(fs.AlertsErr)
 	// Raw per-host data behind the merged views; no tab draws it.
@@ -1054,7 +1451,7 @@ func tuiRedactSnapshotWithPeers(snap tuiSnapshot, level int, usageBy string, ext
 	out.inboxMessages = redactEach(snap.inboxMessages, r.redactMessage)
 	out.alerts = redactEach(snap.alerts, r.redactAlert)
 	if snap.fleet != nil {
-		out.fleet = r.redactFleet(*snap.fleet)
+		out.fleet = r.redactFleet(*snap.fleet, &snap, &out)
 	}
 	return out, r
 }
