@@ -8,7 +8,7 @@ on:
     branches: [main]
     paths: ["tools/agent-coord/**", "scripts/build-release", "scripts/release-tag", ".github/workflows/agent-coord.yml"]
   pull_request:
-    paths: ["tools/agent-coord/**", "scripts/build-release", "scripts/release-tag", ".github/workflows/agent-coord.yml"]
+    paths: ["tools/agent-coord/**", "scripts/build-release", "scripts/release-tag", "scripts/distro-packages", "scripts/brew-formula", ".github/workflows/agent-coord.yml"]
 
 permissions:
   contents: read
