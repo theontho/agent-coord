@@ -31,7 +31,6 @@ package meter
 //     `molten/account-plan.json`).
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/base64"
@@ -459,6 +458,8 @@ func (u *UsageTracker) scanCursorLocked(cutoff int64) {
 // ---------------------------------------------------------------- 1. Cursor state.vscdb
 
 const (
+	cursorLookbackSec    = 24 * 3600
+	cursorLookbackMS     = cursorLookbackSec * 1000
 	cursorProbeTablesSQL = "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('cursorDiskKV','composerHeaders');"
 	cursorHeadersSQL     = "SELECT 'H', composerId, coalesce(workspaceId,''), coalesce(createdAt,0), coalesce(lastUpdatedAt,0) FROM composerHeaders;"
 	cursorComposersSQL   = `SELECT 'C',
@@ -506,6 +507,72 @@ const (
 		coalesce(json_extract(b.v, '$.costInCents'), 0) > 0
 	);`
 )
+
+func buildCursorCombinedFullSQL() string {
+	return "SELECT 'M', (SELECT count(*) FROM composerHeaders);\n" +
+		cursorHeadersSQL + "\n" +
+		cursorComposersSQL + "\n" +
+		cursorBubblesSQL
+}
+
+func buildCursorCombinedIncrementalSQL(loMS int64) string {
+	// Normalize both ms (>1e11) and sec timestamps in composerHeaders so
+	// active composers within the lookback window use PK/unique B-tree range
+	// scans on cursorDiskKV instead of scanning the entire table.
+	activeCond := fmt.Sprintf("(CASE WHEN coalesce(lastUpdatedAt, createdAt, 0) > 100000000000 THEN coalesce(lastUpdatedAt, createdAt, 0) ELSE coalesce(lastUpdatedAt, createdAt, 0) * 1000 END) >= %d", loMS)
+	return fmt.Sprintf(
+		"SELECT 'M', (SELECT count(*) FROM composerHeaders);\n"+
+			"SELECT 'H', composerId, coalesce(workspaceId,''), coalesce(createdAt,0), coalesce(lastUpdatedAt,0) FROM composerHeaders WHERE %s;\n"+
+			"WITH active AS (SELECT composerId FROM composerHeaders WHERE %s)\n"+
+			"SELECT 'C', substr(k.key, 14),\n"+
+			"  replace(replace(coalesce(json_extract(CAST(k.value AS TEXT), '$.modelConfig.modelName'), ''), char(30), ' '), char(31), ' '),\n"+
+			"  coalesce(json_extract(CAST(k.value AS TEXT), '$.createdAt'), 0),\n"+
+			"  coalesce(json_extract(CAST(k.value AS TEXT), '$.lastUpdatedAt'), 0),\n"+
+			"  replace(replace(coalesce(json_extract(CAST(k.value AS TEXT), '$.name'), ''), char(30), ' '), char(31), ' '),\n"+
+			"  replace(replace(coalesce(json_extract(CAST(k.value AS TEXT), '$.usageData'), ''), char(30), ' '), char(31), ' '),\n"+
+			"  replace(replace(coalesce(json_extract(CAST(k.value AS TEXT), '$.trackedGitRepos[0]'), json_extract(CAST(k.value AS TEXT), '$.context.folderSelections[0].uri.fsPath'), ''), char(30), ' '), char(31), ' ')\n"+
+			"FROM active a\n"+
+			"JOIN cursorDiskKV k ON k.key = 'composerData:' || a.composerId\n"+
+			"WHERE json_valid(CAST(k.value AS TEXT));\n"+
+			"WITH active AS (SELECT composerId FROM composerHeaders WHERE %s),\n"+
+			"b AS (\n"+
+			"  SELECT k.key, CAST(k.value AS TEXT) AS v\n"+
+			"  FROM active a\n"+
+			"  JOIN cursorDiskKV k ON k.key >= 'bubbleId:' || a.composerId || ':' AND k.key < 'bubbleId:' || a.composerId || ';'\n"+
+			"  WHERE json_valid(CAST(k.value AS TEXT))\n"+
+			")\n"+
+			"SELECT 'B',\n"+
+			"  b.key,\n"+
+			"  coalesce(json_extract(b.v, '$.type'), 0),\n"+
+			"  replace(replace(coalesce(json_extract(b.v, '$.modelInfo.modelName'), json_extract(b.v, '$.model'), ''), char(30), ' '), char(31), ' '),\n"+
+			"  coalesce(json_extract(b.v, '$.createdAt'), json_extract(b.v, '$.timingInfo.clientEndTime'), json_extract(b.v, '$.timingInfo.clientRpcSendTime'), json_extract(b.v, '$.timingInfo.clientStartTime'), ''),\n"+
+			"  coalesce(json_extract(b.v, '$.tokenCount.inputTokens'), json_extract(b.v, '$.tokenUsage.inputTokens'), json_extract(b.v, '$.usage.input_tokens'), 0),\n"+
+			"  coalesce(json_extract(b.v, '$.tokenCount.outputTokens'), json_extract(b.v, '$.tokenUsage.outputTokens'), json_extract(b.v, '$.usage.output_tokens'), 0),\n"+
+			"  coalesce(json_extract(b.v, '$.tokenCount.cacheReadTokens'), json_extract(b.v, '$.tokenUsage.cacheReadTokens'), json_extract(b.v, '$.usage.cache_read_input_tokens'), 0),\n"+
+			"  coalesce(json_extract(b.v, '$.tokenCount.cacheWriteTokens'), json_extract(b.v, '$.tokenCount.cacheCreationTokens'), json_extract(b.v, '$.tokenUsage.cacheWriteTokens'), json_extract(b.v, '$.usage.cache_creation_input_tokens'), 0),\n"+
+			"  coalesce(json_extract(b.v, '$.tokenCount.reasoningTokens'), json_extract(b.v, '$.tokenUsage.reasoningTokens'), 0),\n"+
+			"  coalesce(json_extract(b.v, '$.tokenUsage.totalCents'), json_extract(b.v, '$.costInCents'), '')\n"+
+			"FROM b\n"+
+			"WHERE (\n"+
+			"  coalesce(json_extract(b.v, '$.tokenCount.inputTokens'), 0) > 0 OR\n"+
+			"  coalesce(json_extract(b.v, '$.tokenCount.outputTokens'), 0) > 0 OR\n"+
+			"  coalesce(json_extract(b.v, '$.tokenCount.cacheReadTokens'), 0) > 0 OR\n"+
+			"  coalesce(json_extract(b.v, '$.tokenCount.cacheWriteTokens'), 0) > 0 OR\n"+
+			"  coalesce(json_extract(b.v, '$.tokenCount.cacheCreationTokens'), 0) > 0 OR\n"+
+			"  coalesce(json_extract(b.v, '$.tokenUsage.inputTokens'), 0) > 0 OR\n"+
+			"  coalesce(json_extract(b.v, '$.tokenUsage.outputTokens'), 0) > 0 OR\n"+
+			"  coalesce(json_extract(b.v, '$.tokenUsage.cacheReadTokens'), 0) > 0 OR\n"+
+			"  coalesce(json_extract(b.v, '$.tokenUsage.cacheWriteTokens'), 0) > 0 OR\n"+
+			"  coalesce(json_extract(b.v, '$.tokenUsage.totalCents'), 0) > 0 OR\n"+
+			"  coalesce(json_extract(b.v, '$.usage.input_tokens'), 0) > 0 OR\n"+
+			"  coalesce(json_extract(b.v, '$.usage.output_tokens'), 0) > 0 OR\n"+
+			"  coalesce(json_extract(b.v, '$.usage.cache_read_input_tokens'), 0) > 0 OR\n"+
+			"  coalesce(json_extract(b.v, '$.usage.cache_creation_input_tokens'), 0) > 0 OR\n"+
+			"  coalesce(json_extract(b.v, '$.costInCents'), 0) > 0\n"+
+			");",
+		activeCond, activeCond, activeCond,
+	)
+}
 
 type cursorComposerMeta struct {
 	ID            string
@@ -569,24 +636,54 @@ func (u *UsageTracker) scanCursorStateDBLocked(dbPath string, cutoff int64, cach
 		return
 	}
 
-	probeRaw, err := runCursorSQLite(dbPath, cursorProbeTablesSQL)
-	if err != nil {
-		return
-	}
-	hasKV, hasHeaders := false, false
-	for _, r := range splitSQLiteASCII(probeRaw) {
-		if len(r) == 0 {
-			continue
+	// Run table check + headers + composers + bubbles in a single sqlite3
+	// subprocess. When st.CursorMS > 0, filter active composers via
+	// composerHeaders.lastUpdatedAt and range-scan ONLY their bubbles using
+	// cursorDiskKV's unique key B-tree index; fall back to full scan when
+	// composerHeaders is absent or empty.
+	incremental := st != nil && st.CursorMS > 0
+	var combinedSQL string
+	if incremental {
+		loMS := st.CursorMS - cursorLookbackMS
+		if loMS < 0 {
+			loMS = 0
 		}
-		switch strings.TrimSpace(r[0]) {
-		case "cursorDiskKV":
-			hasKV = true
-		case "composerHeaders":
-			hasHeaders = true
-		}
+		combinedSQL = buildCursorCombinedIncrementalSQL(loMS)
+	} else {
+		combinedSQL = buildCursorCombinedFullSQL()
 	}
-	if !hasKV {
-		return
+
+	hasPopulatedHeaders := false
+	raw, qerr := runCursorSQLite(dbPath, combinedSQL)
+	var rows [][]string
+	if qerr == nil {
+		rows = splitSQLiteASCII(raw)
+		headerCount := int64(-1)
+		for _, r := range rows {
+			if len(r) >= 2 && r[0] == "M" {
+				headerCount = parseSQLiteInt64(r[1])
+				break
+			}
+		}
+		if headerCount > 0 {
+			hasPopulatedHeaders = true
+		} else if incremental {
+			// composerHeaders exists but is empty -> fall back to full cursorDiskKV scan.
+			incremental = false
+			raw, qerr = runCursorSQLite(dbPath, cursorComposersSQL+"\n"+cursorBubblesSQL)
+			if qerr != nil {
+				return
+			}
+			rows = splitSQLiteASCII(raw)
+		}
+	} else {
+		// composerHeaders table missing (or cursorDiskKV missing): try cursorDiskKV-only single subprocess.
+		incremental = false
+		raw, qerr = runCursorSQLite(dbPath, cursorComposersSQL+"\n"+cursorBubblesSQL)
+		if qerr != nil {
+			return
+		}
+		rows = splitSQLiteASCII(raw)
 	}
 
 	if st == nil {
@@ -608,31 +705,33 @@ func (u *UsageTracker) scanCursorStateDBLocked(dbPath string, cutoff int64, cach
 		return c
 	}
 
-	if hasHeaders {
-		if raw, err := runCursorSQLite(dbPath, cursorHeadersSQL); err == nil {
-			for _, r := range splitSQLiteASCII(raw) {
-				if len(r) < 5 || r[0] != "H" {
-					continue
-				}
-				id := strings.TrimSpace(r[1])
-				if id == "" {
-					continue
-				}
-				c := getComposer(id)
-				c.WorkspaceID = strings.TrimSpace(r[2])
-				if ts := parseUsageTime(r[3]); ts > 0 {
-					c.CreatedTS = ts
-				}
-				if ts := parseUsageTime(r[4]); ts > 0 {
-					c.LastUpdatedTS = ts
+	var bubbleRows [][]string
+	for _, r := range rows {
+		if len(r) == 0 {
+			continue
+		}
+		switch r[0] {
+		case "H":
+			if len(r) < 5 {
+				continue
+			}
+			id := strings.TrimSpace(r[1])
+			if id == "" {
+				continue
+			}
+			c := getComposer(id)
+			c.WorkspaceID = strings.TrimSpace(r[2])
+			if ts := parseUsageTime(r[3]); ts > 0 {
+				c.CreatedTS = ts
+			}
+			if ts := parseUsageTime(r[4]); ts > 0 {
+				c.LastUpdatedTS = ts
+				if ts*1000 > st.CursorMS {
+					st.CursorMS = ts * 1000
 				}
 			}
-		}
-	}
-
-	if raw, err := runCursorSQLite(dbPath, cursorComposersSQL); err == nil {
-		for _, r := range splitSQLiteASCII(raw) {
-			if len(r) < 8 || r[0] != "C" {
+		case "C":
+			if len(r) < 8 {
 				continue
 			}
 			id := strings.TrimSpace(r[1])
@@ -658,6 +757,10 @@ func (u *UsageTracker) scanCursorStateDBLocked(dbPath string, cutoff int64, cach
 			if cwd := strings.TrimSpace(r[7]); cwd != "" {
 				c.Cwd = cwd
 			}
+		case "B":
+			if len(r) >= 11 {
+				bubbleRows = append(bubbleRows, r)
+			}
 		}
 	}
 
@@ -681,88 +784,91 @@ func (u *UsageTracker) scanCursorStateDBLocked(dbPath string, cutoff int64, cach
 	// double-count composerData.usageData for those same composers.
 	composerHasBubbleUsage := map[string]bool{}
 
-	if raw, err := runCursorSQLite(dbPath, cursorBubblesSQL); err == nil {
-		for _, r := range splitSQLiteASCII(raw) {
-			if len(r) < 11 || r[0] != "B" {
-				continue
-			}
-			key := strings.TrimSpace(r[1])
-			if !strings.HasPrefix(key, "bubbleId:") {
-				continue
-			}
-			rest := strings.TrimPrefix(key, "bubbleId:")
-			composerID, _, _ := strings.Cut(rest, ":")
-			if composerID == "" {
-				continue
-			}
-			// type=1 is user prompt; skip unless it unexpectedly carries cost/output.
-			btype := parseSQLiteInt64(r[2])
-			inTok := parseSQLiteInt64(r[5])
-			outTok := parseSQLiteInt64(r[6])
-			cacheR := parseSQLiteInt64(r[7])
-			cacheW := parseSQLiteInt64(r[8])
-			reason := parseSQLiteInt64(r[9])
-			cents, hasCents := parseSQLiteOptFloat(r[10])
-			if btype == 1 && outTok == 0 && (!hasCents || cents == 0) {
-				continue
-			}
-			us := TokenUsage{
-				Input:      inTok,
-				Output:     outTok,
-				CacheRead:  cacheR,
-				CacheWrite: cacheW,
-				Reasoning:  reason,
-				Turns:      1,
-			}
-			if hasCents && cents > 0 {
-				us.Cost = optCost(cents/100.0, true)
-			}
-			if us.Total() == 0 && (us.Cost == nil || *us.Cost == 0) {
-				continue
-			}
-			composerHasBubbleUsage[composerID] = true
+	for _, r := range bubbleRows {
+		key := strings.TrimSpace(r[1])
+		if !strings.HasPrefix(key, "bubbleId:") {
+			continue
+		}
+		rest := strings.TrimPrefix(key, "bubbleId:")
+		composerID, _, _ := strings.Cut(rest, ":")
+		if composerID == "" {
+			continue
+		}
+		// type=1 is user prompt; skip unless it unexpectedly carries cost/output.
+		btype := parseSQLiteInt64(r[2])
+		inTok := parseSQLiteInt64(r[5])
+		outTok := parseSQLiteInt64(r[6])
+		cacheR := parseSQLiteInt64(r[7])
+		cacheW := parseSQLiteInt64(r[8])
+		reason := parseSQLiteInt64(r[9])
+		cents, hasCents := parseSQLiteOptFloat(r[10])
+		if btype == 1 && outTok == 0 && (!hasCents || cents == 0) {
+			continue
+		}
+		us := TokenUsage{
+			Input:      inTok,
+			Output:     outTok,
+			CacheRead:  cacheR,
+			CacheWrite: cacheW,
+			Reasoning:  reason,
+			Turns:      1,
+		}
+		if hasCents && cents > 0 {
+			us.Cost = optCost(cents/100.0, true)
+		}
+		if us.Total() == 0 && (us.Cost == nil || *us.Cost == 0) {
+			continue
+		}
+		composerHasBubbleUsage[composerID] = true
 
-			dedupeKey := "b:" + rest
-			suppKey := "s:" + rest
-			if _, done := st.RecentIDs[dedupeKey]; done {
-				continue
+		dedupeKey := "b:" + rest
+		suppKey := "s:" + rest
+		if _, done := st.RecentIDs[dedupeKey]; done {
+			continue
+		}
+		if _, supp := st.RecentIDs[suppKey]; supp {
+			continue
+		}
+		model := strings.TrimSpace(r[3])
+		if model == "" || model == "default" {
+			if c := composers[composerID]; c != nil && c.Model != "" {
+				model = c.Model
 			}
-			if _, supp := st.RecentIDs[suppKey]; supp {
-				continue
-			}
-			model := strings.TrimSpace(r[3])
-			if model == "" || model == "default" {
-				if c := composers[composerID]; c != nil && c.Model != "" {
-					model = c.Model
+		}
+		if us.Cost == nil {
+			setCursorEstimate(u.prices, model, &us)
+		}
+		ts := parseUsageTime(r[4])
+		if ts == 0 {
+			if c := composers[composerID]; c != nil {
+				if c.LastUpdatedTS > 0 {
+					ts = c.LastUpdatedTS
+				} else {
+					ts = c.CreatedTS
 				}
 			}
-			if us.Cost == nil {
-				setCursorEstimate(u.prices, model, &us)
+		}
+		if ts == 0 {
+			ts = info.ModTime().Unix()
+		}
+		if cacheCov != nil && cacheCov.covers(composerID, ts) {
+			st.RecentIDs[suppKey] = ts
+			continue
+		}
+		st.RecentIDs[dedupeKey] = ts
+		if hasPopulatedHeaders {
+			if prev := st.RecentIDs["c:"+composerID]; ts > prev {
+				st.RecentIDs["c:"+composerID] = ts
 			}
-			ts := parseUsageTime(r[4])
-			if ts == 0 {
-				if c := composers[composerID]; c != nil {
-					if c.LastUpdatedTS > 0 {
-						ts = c.LastUpdatedTS
-					} else {
-						ts = c.CreatedTS
-					}
-				}
+			if prev := st.RecentIDs["cs:"+composerID]; prev == 0 || ts < prev {
+				st.RecentIDs["cs:"+composerID] = ts
 			}
-			if ts == 0 {
-				ts = info.ModTime().Unix()
-			}
-			if cacheCov != nil && cacheCov.covers(composerID, ts) {
-				st.RecentIDs[suppKey] = ts
-				continue
-			}
-			st.RecentIDs[dedupeKey] = ts
-			if ts*1000 > st.CursorMS {
-				st.CursorMS = ts * 1000
-			}
-			if ts >= cutoff {
-				u.addBucketLocked(ts, "cursor", model, composerRepo(composerID), us)
-			}
+		}
+		if ts*1000 > st.CursorMS {
+			st.CursorMS = ts * 1000
+		}
+		if ts >= cutoff {
+			u.addBucketLocked(ts, "cursor", model, composerRepo(composerID), us)
 		}
 	}
 
@@ -850,6 +956,9 @@ func (u *UsageTracker) scanCursorStateDBLocked(dbPath string, cutoff int64, cach
 					st.RecentIDs["cs:"+cid] = c.CreatedTS
 				}
 			}
+			if ts*1000 > st.CursorMS {
+				st.CursorMS = ts * 1000
+			}
 			if ts >= cutoff {
 				u.addBucketLocked(ts, "cursor", model, composerRepo(cid), us)
 			}
@@ -857,10 +966,21 @@ func (u *UsageTracker) scanCursorStateDBLocked(dbPath string, cutoff int64, cach
 	}
 
 	// Prune expired bubble keys and stale composer usageData keys.
+	// When composerHeaders is populated, incremental scans only re-query
+	// composers within cursorLookbackSec, so bound bubble keys ("b:", "s:")
+	// to 2*cursorLookbackSec (48h) instead of keeping 365d of every bubble ID.
+	bubbleCutoff := cutoff
+	if hasPopulatedHeaders && st.CursorMS > 0 {
+		if lb := st.CursorMS/1000 - 2*cursorLookbackSec; lb > bubbleCutoff {
+			bubbleCutoff = lb
+		}
+	}
 	for k, v := range st.RecentIDs {
-		if (strings.HasPrefix(k, "b:") || strings.HasPrefix(k, "s:") || strings.HasPrefix(k, "c:")) && v > 0 && v < cutoff {
+		if (strings.HasPrefix(k, "b:") || strings.HasPrefix(k, "s:")) && v > 0 && v < bubbleCutoff {
 			delete(st.RecentIDs, k)
-		} else if strings.HasPrefix(k, "u:") && !activeUsageKeys[k] {
+		} else if strings.HasPrefix(k, "c:") && v > 0 && v < cutoff {
+			delete(st.RecentIDs, k)
+		} else if !incremental && strings.HasPrefix(k, "u:") && !activeUsageKeys[k] {
 			delete(st.RecentIDs, k)
 		}
 	}
@@ -1407,7 +1527,8 @@ func (u *UsageTracker) scanCursorTranscriptFileLocked(path string, cutoff int64)
 		f, err := os.Open(task.path)
 		if err == nil {
 			if _, err := f.Seek(offset, io.SeekStart); err == nil {
-				br := bufio.NewReaderSize(f, scanBufSize)
+				br := getScanBufReader()
+				br.Reset(f)
 				var scratch []byte
 				consumed := offset
 				for {
@@ -1422,6 +1543,7 @@ func (u *UsageTracker) scanCursorTranscriptFileLocked(path string, cutoff int64)
 						break
 					}
 				}
+				putScanBufReader(br)
 				offset = consumed
 			}
 			_ = f.Close()
@@ -1430,33 +1552,307 @@ func (u *UsageTracker) scanCursorTranscriptFileLocked(path string, cutoff int64)
 	u.applyFileScanResultLocked(fileScanResult{task: task, offset: offset, ctx: ctx, out: out}, cutoff)
 }
 
-// parseCursorAgentLine parses one JSONL line from a Cursor Agent transcript.
-// Never fabricates token counts: only emits a UsageEvent when real token counts
-// or cost fields are present on the line.
+func scanCursorFlexInt(s *jsonFilterScanner) int64 {
+	s.skipWS()
+	if s.i >= len(s.b) {
+		s.failed = true
+		return 0
+	}
+	if s.b[s.i] == '"' {
+		return parseSQLiteInt64(scanReadString(s))
+	}
+	return s.readInt64()
+}
+
+func scanCursorFlexFloat(s *jsonFilterScanner) (float64, bool) {
+	s.skipWS()
+	if s.i >= len(s.b) {
+		s.failed = true
+		return 0, false
+	}
+	if s.b[s.i] == '"' {
+		str := strings.TrimPrefix(strings.TrimSpace(scanReadString(s)), "$")
+		return parseSQLiteOptFloat(str)
+	}
+	f, ok := s.readFloat64()
+	if !ok || f < 0 {
+		return 0, false
+	}
+	return f, true
+}
+
+type cursorScannedUsage struct {
+	input, inputSnake                 int64
+	output, outputSnake               int64
+	cacheR, cacheRSnake, cacheRAnth   int64
+	cacheW, cacheWSnake, cacheWCreate int64
+	cacheWAnth                        int64
+	reason, reasonSnake               int64
+	thought, thinking                 int64
+	totalCents                        float64
+	hasTotalCents                     bool
+	costInCents                       float64
+	hasCostInCents                    bool
+	costUsd                           float64
+	hasCostUsd                        bool
+	cost                              float64
+	hasCost                           bool
+	present                           bool
+}
+
+func (u *cursorScannedUsage) toTokenUsage() TokenUsage {
+	us := TokenUsage{
+		Input:      firstPositiveInt64(u.input, u.inputSnake),
+		Output:     firstPositiveInt64(u.output, u.outputSnake),
+		CacheRead:  firstPositiveInt64(u.cacheR, u.cacheRSnake, u.cacheRAnth),
+		CacheWrite: firstPositiveInt64(u.cacheW, u.cacheWSnake, u.cacheWCreate, u.cacheWAnth),
+		Reasoning:  firstPositiveInt64(u.reason, u.reasonSnake, u.thought, u.thinking),
+		Turns:      1,
+	}
+	switch {
+	case u.hasTotalCents && u.totalCents > 0:
+		us.Cost = optCost(u.totalCents/100.0, true)
+	case u.hasCostInCents && u.costInCents > 0:
+		us.Cost = optCost(u.costInCents/100.0, true)
+	case u.hasCostUsd && u.costUsd > 0:
+		us.Cost = optCost(u.costUsd, true)
+	case u.hasCost && u.cost > 0:
+		us.Cost = optCost(u.cost, true)
+	}
+	return us
+}
+
+func scanCursorUsageField(key []byte, s *jsonFilterScanner, u *cursorScannedUsage) bool {
+	switch string(key) {
+	case "inputTokens":
+		u.input = scanCursorFlexInt(s)
+		u.present = true
+		return true
+	case "input_tokens":
+		u.inputSnake = scanCursorFlexInt(s)
+		u.present = true
+		return true
+	case "outputTokens":
+		u.output = scanCursorFlexInt(s)
+		u.present = true
+		return true
+	case "output_tokens":
+		u.outputSnake = scanCursorFlexInt(s)
+		u.present = true
+		return true
+	case "cacheReadTokens":
+		u.cacheR = scanCursorFlexInt(s)
+		return true
+	case "cache_read_tokens":
+		u.cacheRSnake = scanCursorFlexInt(s)
+		return true
+	case "cache_read_input_tokens":
+		u.cacheRAnth = scanCursorFlexInt(s)
+		return true
+	case "cacheWriteTokens":
+		u.cacheW = scanCursorFlexInt(s)
+		return true
+	case "cache_write_tokens":
+		u.cacheWSnake = scanCursorFlexInt(s)
+		return true
+	case "cacheCreationTokens":
+		u.cacheWCreate = scanCursorFlexInt(s)
+		return true
+	case "cache_creation_input_tokens":
+		u.cacheWAnth = scanCursorFlexInt(s)
+		return true
+	case "reasoningTokens":
+		u.reason = scanCursorFlexInt(s)
+		return true
+	case "reasoning_tokens":
+		u.reasonSnake = scanCursorFlexInt(s)
+		return true
+	case "thoughtTokens":
+		u.thought = scanCursorFlexInt(s)
+		return true
+	case "thinking_tokens":
+		u.thinking = scanCursorFlexInt(s)
+		return true
+	case "totalCents":
+		u.totalCents, u.hasTotalCents = scanCursorFlexFloat(s)
+		return true
+	case "costInCents":
+		u.costInCents, u.hasCostInCents = scanCursorFlexFloat(s)
+		return true
+	case "costUsd":
+		u.costUsd, u.hasCostUsd = scanCursorFlexFloat(s)
+		return true
+	case "cost":
+		u.cost, u.hasCost = scanCursorFlexFloat(s)
+		return true
+	default:
+		return false
+	}
+}
+
+func scanCursorUsageObj(s *jsonFilterScanner, depth int) (cursorScannedUsage, bool) {
+	var u cursorScannedUsage
+	ok := s.scanSubObject(depth, func(k []byte, s *jsonFilterScanner) bool {
+		return scanCursorUsageField(k, s, &u)
+	})
+	return u, ok
+}
+
+// parseCursorAgentLine parses one JSONL line from a Cursor Agent transcript
+// using zero-map streaming scanning so multi-megabyte content blobs are skipped
+// at raw byte speed. Never fabricates token counts: only emits a UsageEvent
+// when real token counts or cost fields are present on the line.
 func parseCursorAgentLine(line []byte, ctx *ParseCtx, seen *SeenResponses, prices *PriceTable, out *ParseOut) {
 	line = bytes.TrimSpace(line)
 	if len(line) < 2 || line[0] != '{' {
 		return
 	}
-	var v map[string]any
-	if json.Unmarshal(line, &v) != nil {
+
+	var (
+		sessionID, convSnake, convCamel string
+		cwd, workspace, title           string
+		role, typ                       string
+		stopReason, msgStopReason       string
+		tsTimestamp, tsCreatedAt, tsSnk int64
+		modelTop, msgModel, infoModel   string
+		genSnake, genCamel, reqID, mID  string
+
+		// Usage candidates ranked in exact priority order matching extractCursorUsageMap:
+		// 0: tokenUsage, 1: token_usage, 2: tokenCount, 3: usage, 4: message.usage, 5: message.tokenUsage
+		usageSlots [6]cursorScannedUsage
+		usageHas   [6]bool
+		topUsage   cursorScannedUsage
+	)
+
+	ok := scanJSONObject(line, func(k []byte, s *jsonFilterScanner) bool {
+		switch string(k) {
+		case "sessionId":
+			sessionID = scanReadString(s)
+			return true
+		case "conversation_id":
+			convSnake = scanReadString(s)
+			return true
+		case "conversationId":
+			convCamel = scanReadString(s)
+			return true
+		case "cwd":
+			cwd = scanReadString(s)
+			return true
+		case "workspace":
+			workspace = scanReadString(s)
+			return true
+		case "title":
+			title = scanReadString(s)
+			return true
+		case "role":
+			role = scanReadString(s)
+			return true
+		case "type":
+			typ = scanReadString(s)
+			return true
+		case "stop_reason":
+			stopReason = scanReadString(s)
+			return true
+		case "timestamp":
+			tsTimestamp = s.readTimestamp()
+			return true
+		case "createdAt":
+			tsCreatedAt = s.readTimestamp()
+			return true
+		case "created_at":
+			tsSnk = s.readTimestamp()
+			return true
+		case "model":
+			modelTop = scanReadString(s)
+			return true
+		case "modelInfo":
+			s.scanSubObject(1, func(mk []byte, s *jsonFilterScanner) bool {
+				if string(mk) == "modelName" {
+					infoModel = scanReadString(s)
+					return true
+				}
+				return false
+			})
+			return true
+		case "generation_id":
+			genSnake = scanReadString(s)
+			return true
+		case "generationId":
+			genCamel = scanReadString(s)
+			return true
+		case "requestId":
+			reqID = scanReadString(s)
+			return true
+		case "tokenUsage":
+			if u, ok := scanCursorUsageObj(s, 1); ok {
+				usageSlots[0], usageHas[0] = u, true
+			}
+			return true
+		case "token_usage":
+			if u, ok := scanCursorUsageObj(s, 1); ok {
+				usageSlots[1], usageHas[1] = u, true
+			}
+			return true
+		case "tokenCount":
+			if u, ok := scanCursorUsageObj(s, 1); ok {
+				usageSlots[2], usageHas[2] = u, true
+			}
+			return true
+		case "usage":
+			if u, ok := scanCursorUsageObj(s, 1); ok {
+				usageSlots[3], usageHas[3] = u, true
+			}
+			return true
+		case "message":
+			s.scanSubObject(1, func(mk []byte, s *jsonFilterScanner) bool {
+				switch string(mk) {
+				case "id":
+					mID = scanReadString(s)
+					return true
+				case "model":
+					msgModel = scanReadString(s)
+					return true
+				case "stop_reason":
+					msgStopReason = scanReadString(s)
+					return true
+				case "usage":
+					if u, ok := scanCursorUsageObj(s, 2); ok {
+						usageSlots[4], usageHas[4] = u, true
+					}
+					return true
+				case "tokenUsage":
+					if u, ok := scanCursorUsageObj(s, 2); ok {
+						usageSlots[5], usageHas[5] = u, true
+					}
+					return true
+				default:
+					return false
+				}
+			})
+			return true
+		default:
+			return scanCursorUsageField(k, s, &topUsage)
+		}
+	})
+	if !ok {
 		return
 	}
-	setNonEmpty(&ctx.Session, firstNonEmpty(strAt(v, "sessionId"), firstNonEmpty(strAt(v, "conversation_id"), strAt(v, "conversationId"))))
-	setNonEmpty(&ctx.Cwd, firstNonEmpty(strAt(v, "cwd"), strAt(v, "workspace")))
-	setNonEmpty(&ctx.Title, strAt(v, "title"))
 
-	role := strings.ToLower(strings.TrimSpace(strAt(v, "role")))
-	if role == "" {
-		role = strings.ToLower(strings.TrimSpace(strAt(v, "type")))
+	setNonEmpty(&ctx.Session, firstNonEmpty(sessionID, firstNonEmpty(convSnake, convCamel)))
+	setNonEmpty(&ctx.Cwd, firstNonEmpty(cwd, workspace))
+	setNonEmpty(&ctx.Title, title)
+
+	r := strings.ToLower(strings.TrimSpace(role))
+	if r == "" {
+		r = strings.ToLower(strings.TrimSpace(typ))
 	}
-	switch role {
+	switch r {
 	case "user":
 		ctx.TurnOpen = true
 	case "assistant":
-		stop := strAt(v, "stop_reason")
+		stop := stopReason
 		if stop == "" {
-			stop = strAt(v, "message", "stop_reason")
+			stop = msgStopReason
 		}
 		if stop == "tool_use" || stop == "tool_calls" {
 			ctx.TurnOpen = true
@@ -1465,33 +1861,37 @@ func parseCursorAgentLine(line []byte, ctx *ParseCtx, seen *SeenResponses, price
 		}
 	}
 
-	ts := parseUsageTime(v["timestamp"])
+	ts := tsTimestamp
 	if ts == 0 {
-		ts = parseUsageTime(v["createdAt"])
+		ts = tsCreatedAt
 	}
 	if ts == 0 {
-		ts = parseUsageTime(v["created_at"])
+		ts = tsSnk
 	}
 	updateSpan(ctx, ts)
 
-	model := firstNonEmpty(strAt(v, "model"), firstNonEmpty(strAt(v, "message", "model"), strAt(v, "modelInfo", "modelName")))
+	model := firstNonEmpty(modelTop, firstNonEmpty(msgModel, infoModel))
 	setNonEmpty(&ctx.Model, model)
 
-	// Locate usage map if present (top-level usage / tokenUsage / token_usage /
-	// tokenCount, message.usage, or top-level snake_case token fields).
-	uObj := extractCursorUsageMap(v)
-	if uObj == nil {
+	var picked *cursorScannedUsage
+	for i := range usageHas {
+		if usageHas[i] {
+			picked = &usageSlots[i]
+			break
+		}
+	}
+	if picked == nil && topUsage.present {
+		picked = &topUsage
+	}
+	if picked == nil {
 		return
 	}
-	us := parseCursorUsageObj(uObj)
+	us := picked.toTokenUsage()
 	if us.Total() == 0 && (us.Cost == nil || *us.Cost == 0) {
 		return
 	}
 
-	dedupeID := firstNonEmpty(
-		strAt(v, "generation_id"),
-		firstNonEmpty(strAt(v, "generationId"), firstNonEmpty(strAt(v, "requestId"), strAt(v, "message", "id"))),
-	)
+	dedupeID := firstNonEmpty(genSnake, firstNonEmpty(genCamel, firstNonEmpty(reqID, mID)))
 	if dedupeID != "" {
 		key := "cursor-agent:" + ctx.Session + "/" + dedupeID
 		if contains(ctx.LastIDs, key) {

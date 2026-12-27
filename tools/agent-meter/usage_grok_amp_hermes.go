@@ -142,18 +142,37 @@ func grokTrackedMaxTurnNumber(oldPath string, oldTF *TrackedFile) int64 {
 	return oldTF.Ctx.Seq
 }
 
+func buildGrokSessionIndex(files map[string]*TrackedFile) map[string]string {
+	idx := make(map[string]string)
+	for p, tf := range files {
+		if tf == nil || tf.Kind != "grok" || tf.Ctx.Session == "" {
+			continue
+		}
+		if prev, exists := idx[tf.Ctx.Session]; !exists || p < prev {
+			idx[tf.Ctx.Session] = p
+		}
+	}
+	return idx
+}
+
 // transferGrokSessionLocked hands off counted-turn state when a Grok session
 // previously tracked from Grok Build Desktop (~/.grok/agent-host*/sessions/*)
 // later appears under Grok CLI (~/.grok/sessions/*/*/events.jsonl), preventing
 // one-way double-counting while still picking up newer CLI turns.
 // Caller must hold u.mu.
 func (u *UsageTracker) transferGrokSessionLocked(eventsPath string) {
+	u.transferGrokSessionWithIndexLocked(eventsPath, nil, false)
+}
+
+func (u *UsageTracker) transferGrokSessionWithIndexLocked(eventsPath string, idxPtr *map[string]string, alreadyStatted bool) {
 	if u.state.Files[eventsPath] != nil {
 		return
 	}
-	info, err := os.Stat(eventsPath)
-	if err != nil || info.IsDir() {
-		return
+	if !alreadyStatted {
+		info, err := os.Stat(eventsPath)
+		if err != nil || info.IsDir() {
+			return
+		}
 	}
 	cands := grokCLISessionIDs(eventsPath)
 	if len(cands) == 0 {
@@ -162,15 +181,41 @@ func (u *UsageTracker) transferGrokSessionLocked(eventsPath string) {
 	cleanNew := filepath.Clean(eventsPath)
 	var oldPath string
 	var oldTF *TrackedFile
-	for _, p := range sortedKeys(u.state.Files) {
-		tf := u.state.Files[p]
-		if tf == nil || tf.Kind != "grok" || tf.Ctx.Session == "" || filepath.Clean(p) == cleanNew {
-			continue
+	if idxPtr != nil {
+		if *idxPtr == nil {
+			*idxPtr = buildGrokSessionIndex(u.state.Files)
 		}
-		if contains(cands, tf.Ctx.Session) {
-			oldPath = p
-			oldTF = tf
-			break
+		for _, cand := range cands {
+			p, ok := (*idxPtr)[cand]
+			if !ok {
+				continue
+			}
+			if filepath.Clean(p) != cleanNew {
+				if oldPath == "" || p < oldPath {
+					oldPath = p
+					oldTF = u.state.Files[p]
+				}
+			} else {
+				for k, tf := range u.state.Files {
+					if tf == nil || tf.Kind != "grok" || tf.Ctx.Session != cand || filepath.Clean(k) == cleanNew {
+						continue
+					}
+					if oldPath == "" || k < oldPath {
+						oldPath = k
+						oldTF = tf
+					}
+				}
+			}
+		}
+	} else {
+		for k, tf := range u.state.Files {
+			if tf == nil || tf.Kind != "grok" || tf.Ctx.Session == "" || filepath.Clean(k) == cleanNew {
+				continue
+			}
+			if contains(cands, tf.Ctx.Session) && (oldPath == "" || k < oldPath) {
+				oldPath = k
+				oldTF = tf
+			}
 		}
 	}
 	if oldTF == nil {
@@ -184,6 +229,9 @@ func (u *UsageTracker) transferGrokSessionLocked(eventsPath string) {
 		Ctx:  cliCtx,
 	}
 	delete(u.state.Files, oldPath)
+	if idxPtr != nil && *idxPtr != nil && oldTF.Ctx.Session != "" {
+		(*idxPtr)[oldTF.Ctx.Session] = eventsPath
+	}
 	u.dirty = true
 }
 

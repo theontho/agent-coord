@@ -70,13 +70,9 @@ type usageRollupKey struct {
 	repo     string
 }
 
-func flattenRollupRows(acc map[usageRollupKey]*UsageRollupRow) []UsageRollupRow {
-	if len(acc) == 0 {
+func sortRollupRows(out []UsageRollupRow) []UsageRollupRow {
+	if len(out) == 0 {
 		return nil
-	}
-	out := make([]UsageRollupRow, 0, len(acc))
-	for _, r := range acc {
-		out = append(out, *r)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Day != out[j].Day {
@@ -96,6 +92,76 @@ func flattenRollupRows(acc map[usageRollupKey]*UsageRollupRow) []UsageRollupRow 
 	return out
 }
 
+func rollupProviderFor(kind, provider, model string) string {
+	switch provider {
+	case "anthropic", "openai", "google", "xai", "openrouter", "github-copilot",
+		"deepseek", "alibaba", "moonshot", "zhipu", "minimax", "mistral",
+		"opencode", "groq", "fireworks", "together", "deepinfra", "amazon",
+		"cohere", "perplexity", "meta":
+		return provider
+	}
+	return providerFor(kind, provider, model)
+}
+
+func addBucketToRollupSlice(rows *[]UsageRollupRow, idx map[usageRollupKey]int, k usageRollupKey, b *UsageBucket) {
+	pos, exists := idx[k]
+	if !exists {
+		pos = len(*rows)
+		*rows = append(*rows, UsageRollupRow{
+			Day:      k.day,
+			Kind:     k.kind,
+			Provider: k.provider,
+			Model:    k.model,
+			Repo:     k.repo,
+		})
+		idx[k] = pos
+	}
+	row := &(*rows)[pos]
+	row.Input += b.Usage.Input
+	row.Output += b.Usage.Output
+	row.CacheRead += b.Usage.CacheRead
+	row.CacheWrite += b.Usage.CacheWrite
+	row.Reasoning += b.Usage.Reasoning
+	row.Turns += b.Usage.Turns
+	if b.Usage.Cost != nil && !math.IsNaN(*b.Usage.Cost) && !math.IsInf(*b.Usage.Cost, 0) {
+		row.Cost += *b.Usage.Cost
+		row.HasCost = true
+	} else if b.Usage.Cost == nil && b.Usage.Total() > 0 {
+		row.Unpriced = true
+	}
+}
+
+func mergeRowToRollupSlice(rows *[]UsageRollupRow, idx map[usageRollupKey]int, src UsageRollupRow) {
+	k := usageRollupKey{
+		day:      src.Day,
+		kind:     src.Kind,
+		provider: src.Provider,
+		model:    src.Model,
+		repo:     src.Repo,
+	}
+	pos, exists := idx[k]
+	if !exists {
+		pos = len(*rows)
+		*rows = append(*rows, src)
+		idx[k] = pos
+		return
+	}
+	row := &(*rows)[pos]
+	row.Input += src.Input
+	row.Output += src.Output
+	row.CacheRead += src.CacheRead
+	row.CacheWrite += src.CacheWrite
+	row.Reasoning += src.Reasoning
+	row.Turns += src.Turns
+	if src.HasCost && !math.IsNaN(src.Cost) && !math.IsInf(src.Cost, 0) {
+		row.Cost += src.Cost
+		row.HasCost = true
+	}
+	if src.Unpriced {
+		row.Unpriced = true
+	}
+}
+
 // BuildUsageRollup collapses 15-minute UTC UsageBuckets into a compact
 // UsageRollup in a single pass, producing both the 365-day local-calendar
 // Daily table and an exact rolling-24h Last24h table.
@@ -106,34 +172,17 @@ func BuildUsageRollup(buckets map[string]*UsageBucket, host string, now int64) U
 	points, bounds := makeContiguousDayWindow(usageRollupDays, now)
 	from24h := now - 86400
 
-	dailyAcc := make(map[usageRollupKey]*UsageRollupRow, min(len(buckets), 4096))
-	last24hAcc := make(map[usageRollupKey]*UsageRollupRow, 64)
-
-	addTo := func(m map[usageRollupKey]*UsageRollupRow, k usageRollupKey, b *UsageBucket) {
-		row := m[k]
-		if row == nil {
-			row = &UsageRollupRow{
-				Day:      k.day,
-				Kind:     k.kind,
-				Provider: k.provider,
-				Model:    k.model,
-				Repo:     k.repo,
-			}
-			m[k] = row
-		}
-		row.Input += b.Usage.Input
-		row.Output += b.Usage.Output
-		row.CacheRead += b.Usage.CacheRead
-		row.CacheWrite += b.Usage.CacheWrite
-		row.Reasoning += b.Usage.Reasoning
-		row.Turns += b.Usage.Turns
-		if b.Usage.Cost != nil && !math.IsNaN(*b.Usage.Cost) && !math.IsInf(*b.Usage.Cost, 0) {
-			row.Cost += *b.Usage.Cost
-			row.HasCost = true
-		} else if b.Usage.Cost == nil && b.Usage.Total() > 0 {
-			row.Unpriced = true
+	capHint := min(len(buckets), 131072)
+	if capHint > 4096 {
+		capHint = len(buckets) * 2 / 3
+		if capHint > 131072 {
+			capHint = 131072
 		}
 	}
+	dailyRows := make([]UsageRollupRow, 0, capHint)
+	dailyIdx := make(map[usageRollupKey]int, capHint)
+	last24hRows := make([]UsageRollupRow, 0, 64)
+	last24hIdx := make(map[usageRollupKey]int, 64)
 
 	for _, b := range buckets {
 		if b == nil || b.TS <= 0 {
@@ -141,7 +190,7 @@ func BuildUsageRollup(buckets map[string]*UsageBucket, host string, now int64) U
 		}
 		kind := b.Kind
 		model := b.Model
-		provider := providerFor(kind, b.Provider, model)
+		provider := rollupProviderFor(kind, b.Provider, model)
 		repo := b.Repo
 		if model == "" {
 			model = "unknown"
@@ -154,13 +203,13 @@ func BuildUsageRollup(buckets map[string]*UsageBucket, host string, now int64) U
 		var dayStr string
 		if idx >= 0 {
 			dayStr = points[idx].Date
-			addTo(dailyAcc, usageRollupKey{day: dayStr, kind: kind, provider: provider, model: model, repo: repo}, b)
+			addBucketToRollupSlice(&dailyRows, dailyIdx, usageRollupKey{day: dayStr, kind: kind, provider: provider, model: model, repo: repo}, b)
 		}
 		if b.TS+usageBucketSec > from24h {
 			if dayStr == "" {
 				dayStr = time.Unix(b.TS, 0).Local().Format("2006-01-02")
 			}
-			addTo(last24hAcc, usageRollupKey{day: dayStr, kind: kind, provider: provider, model: model, repo: repo}, b)
+			addBucketToRollupSlice(&last24hRows, last24hIdx, usageRollupKey{day: dayStr, kind: kind, provider: provider, model: model, repo: repo}, b)
 		}
 	}
 
@@ -168,8 +217,239 @@ func BuildUsageRollup(buckets map[string]*UsageBucket, host string, now int64) U
 		Version:     usageRollupVersion,
 		GeneratedAt: now,
 		Host:        strings.TrimSpace(host),
-		Daily:       flattenRollupRows(dailyAcc),
-		Last24h:     flattenRollupRows(last24hAcc),
+		Daily:       sortRollupRows(dailyRows),
+		Last24h:     sortRollupRows(last24hRows),
+	}
+}
+
+// BuildColdRollupDaily aggregates only immutable cold buckets (TS < coldCutoff)
+// into per-day rows so repeated hot scans never re-aggregate cold history.
+func BuildColdRollupDaily(buckets map[string]*UsageBucket, coldCutoff, now int64) []UsageRollupRow {
+	if now <= 0 {
+		now = time.Now().Unix()
+	}
+	points, bounds := makeContiguousDayWindow(usageRollupDays, now)
+	capHint := min(len(buckets), 4096)
+	dailyRows := make([]UsageRollupRow, 0, capHint)
+	dailyIdx := make(map[usageRollupKey]int, capHint)
+	for _, b := range buckets {
+		if b == nil || b.TS <= 0 || (coldCutoff > 0 && b.TS >= coldCutoff) {
+			continue
+		}
+		idx := dayIndexForTS(b.TS, bounds)
+		if idx < 0 {
+			continue
+		}
+		kind := b.Kind
+		model := b.Model
+		provider := rollupProviderFor(kind, b.Provider, model)
+		repo := b.Repo
+		if model == "" {
+			model = "unknown"
+		}
+		if repo == "" {
+			repo = "unknown"
+		}
+		addBucketToRollupSlice(&dailyRows, dailyIdx, usageRollupKey{day: points[idx].Date, kind: kind, provider: provider, model: model, repo: repo}, b)
+	}
+	return sortRollupRows(dailyRows)
+}
+
+// BuildUsageRollupFromColdAndHot merges pre-aggregated immutable cold daily
+// rows with only the hot buckets (TS >= coldCutoff), producing output
+// identical to BuildUsageRollup(allBuckets, host, now) in O(len(hot)) hashing
+// plus a single contiguous copy of non-overlapping cold days.
+func BuildUsageRollupFromColdAndHot(coldDaily []UsageRollupRow, hotBuckets map[string]*UsageBucket, host string, now int64) UsageRollup {
+	if now <= 0 {
+		now = time.Now().Unix()
+	}
+	points, bounds := makeContiguousDayWindow(usageRollupDays, now)
+	startDate := points[0].Date
+	endDate := points[len(points)-1].Date
+	from24h := now - 86400
+
+	// Aggregate only the hot buckets first (typically dozens to hundreds) so we
+	// know the earliest calendar day touched by any hot bucket.
+	hotDailyCap := min(len(hotBuckets), 256)
+	hotDailyRows := make([]UsageRollupRow, 0, hotDailyCap)
+	hotDailyIdx := make(map[usageRollupKey]int, hotDailyCap)
+	last24hRows := make([]UsageRollupRow, 0, 64)
+	last24hIdx := make(map[usageRollupKey]int, 64)
+	hotMinDay := ""
+
+	for _, b := range hotBuckets {
+		if b == nil || b.TS <= 0 {
+			continue
+		}
+		kind := b.Kind
+		model := b.Model
+		provider := rollupProviderFor(kind, b.Provider, model)
+		repo := b.Repo
+		if model == "" {
+			model = "unknown"
+		}
+		if repo == "" {
+			repo = "unknown"
+		}
+		idx := dayIndexForTS(b.TS, bounds)
+		var dayStr string
+		if idx >= 0 {
+			dayStr = points[idx].Date
+			if hotMinDay == "" || dayStr < hotMinDay {
+				hotMinDay = dayStr
+			}
+			addBucketToRollupSlice(&hotDailyRows, hotDailyIdx, usageRollupKey{day: dayStr, kind: kind, provider: provider, model: model, repo: repo}, b)
+		}
+		if b.TS+usageBucketSec > from24h {
+			if dayStr == "" {
+				dayStr = time.Unix(b.TS, 0).Local().Format("2006-01-02")
+			}
+			addBucketToRollupSlice(&last24hRows, last24hIdx, usageRollupKey{day: dayStr, kind: kind, provider: provider, model: model, repo: repo}, b)
+		}
+	}
+
+	// coldDaily is already sorted by (Day, Kind, Provider, Model, Repo).
+	// Binary-search for [lo, hi) within [startDate, endDate], and split at
+	// hotMinDay: every cold row with Day < hotMinDay is strictly disjoint from
+	// all hot buckets and can be copied directly with zero hashing or sorting!
+	lo := sort.Search(len(coldDaily), func(i int) bool { return coldDaily[i].Day >= startDate })
+	hi := sort.Search(len(coldDaily), func(i int) bool { return coldDaily[i].Day > endDate })
+	if hi < lo {
+		hi = lo
+	}
+	split := hi
+	if hotMinDay != "" {
+		split = lo + sort.Search(hi-lo, func(i int) bool { return coldDaily[lo+i].Day >= hotMinDay })
+	}
+
+	// Merge only the small overlapping tail coldDaily[split:hi] with hotDailyRows.
+	for i := split; i < hi; i++ {
+		mergeRowToRollupSlice(&hotDailyRows, hotDailyIdx, coldDaily[i])
+	}
+	sortRollupRows(hotDailyRows)
+
+	prefixLen := split - lo
+	var daily []UsageRollupRow
+	if prefixLen+len(hotDailyRows) > 0 {
+		daily = make([]UsageRollupRow, prefixLen+len(hotDailyRows))
+		copy(daily[:prefixLen], coldDaily[lo:split])
+		copy(daily[prefixLen:], hotDailyRows)
+	}
+
+	return UsageRollup{
+		Version:     usageRollupVersion,
+		GeneratedAt: now,
+		Host:        strings.TrimSpace(host),
+		Daily:       daily,
+		Last24h:     sortRollupRows(last24hRows),
+	}
+}
+
+type coldRollupCache struct {
+	valid      bool
+	cutoff     int64
+	coldSize   int64
+	coldMtime  int64
+	tzName     string
+	tzOffset   int
+	coldMinOff int
+	coldMaxOff int
+	pricesID   string
+	rows       []UsageRollupRow
+}
+
+type coldRollupSidecar struct {
+	Version    int              `json:"version"`
+	Cutoff     int64            `json:"cutoff"`
+	ColdSize   int64            `json:"cold_size"`
+	ColdMtime  int64            `json:"cold_mtime"`
+	TZName     string           `json:"tz_name"`
+	TZOffset   int              `json:"tz_offset"`
+	ColdMinOff int              `json:"cold_min_off"`
+	ColdMaxOff int              `json:"cold_max_off"`
+	PricesID   string           `json:"prices_id"`
+	Daily      []UsageRollupRow `json:"daily"`
+}
+
+func usageColdRollupPathForState(statePath string) string {
+	if strings.TrimSpace(statePath) == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(statePath), "usage-cold-rollup.json")
+}
+
+func currentColdRollupTZKey(now, coldMinTS, coldCutoff int64) (tzName string, tzOff, minOff, maxOff int) {
+	tzName, tzOff = time.Unix(now, 0).Local().Zone()
+	if coldMinTS > 0 {
+		_, minOff = time.Unix(coldMinTS, 0).Local().Zone()
+	}
+	if coldCutoff > 0 {
+		_, maxOff = time.Unix(coldCutoff, 0).Local().Zone()
+	}
+	return tzName, tzOff, minOff, maxOff
+}
+
+func (c *coldRollupCache) matches(cutoff int64, coldInfo os.FileInfo, pricesID string, tzName string, tzOff, minOff, maxOff int) bool {
+	if !c.valid || cutoff <= 0 || c.cutoff != cutoff || c.pricesID != pricesID ||
+		c.tzName != tzName || c.tzOffset != tzOff || c.coldMinOff != minOff || c.coldMaxOff != maxOff {
+		return false
+	}
+	if coldInfo != nil {
+		if c.coldSize != coldInfo.Size() || c.coldMtime != coldInfo.ModTime().UnixNano() {
+			return false
+		}
+	}
+	return true
+}
+
+func loadColdRollupSidecar(statePath string, cutoff int64, coldInfo os.FileInfo, pricesID, tzName string, tzOff, minOff, maxOff int) (coldRollupCache, bool) {
+	if statePath == "" || coldInfo == nil || cutoff <= 0 {
+		return coldRollupCache{}, false
+	}
+	raw, err := os.ReadFile(usageColdRollupPathForState(statePath))
+	if err != nil {
+		return coldRollupCache{}, false
+	}
+	var sc coldRollupSidecar
+	if json.Unmarshal(raw, &sc) != nil || sc.Version != usageRollupVersion {
+		return coldRollupCache{}, false
+	}
+	c := coldRollupCache{
+		valid:      true,
+		cutoff:     sc.Cutoff,
+		coldSize:   sc.ColdSize,
+		coldMtime:  sc.ColdMtime,
+		tzName:     sc.TZName,
+		tzOffset:   sc.TZOffset,
+		coldMinOff: sc.ColdMinOff,
+		coldMaxOff: sc.ColdMaxOff,
+		pricesID:   sc.PricesID,
+		rows:       sc.Daily,
+	}
+	if !c.matches(cutoff, coldInfo, pricesID, tzName, tzOff, minOff, maxOff) {
+		return coldRollupCache{}, false
+	}
+	return c, true
+}
+
+func saveColdRollupSidecar(statePath string, c coldRollupCache) {
+	if statePath == "" || !c.valid || c.cutoff <= 0 {
+		return
+	}
+	sc := coldRollupSidecar{
+		Version:    usageRollupVersion,
+		Cutoff:     c.cutoff,
+		ColdSize:   c.coldSize,
+		ColdMtime:  c.coldMtime,
+		TZName:     c.tzName,
+		TZOffset:   c.tzOffset,
+		ColdMinOff: c.coldMinOff,
+		ColdMaxOff: c.coldMaxOff,
+		PricesID:   c.pricesID,
+		Daily:      c.rows,
+	}
+	if raw, err := json.Marshal(sc); err == nil {
+		_ = atomicWriteFile(usageColdRollupPathForState(statePath), raw, 0o600)
 	}
 }
 
@@ -675,6 +955,81 @@ func lookupPeerRollup(peerRollups map[string]UsageRollup, host string) (UsageRol
 		}
 	}
 	return UsageRollup{}, false
+}
+
+// peekUsageRollupHeader checks version and generated_at from the first 512 bytes
+// (plus verifying the closing '}' at EOF) without reading or unmarshaling a
+// multi-megabyte usage-rollup.json file.
+func peekUsageRollupHeader(path string) (UsageRollup, bool) {
+	if strings.TrimSpace(path) == "" {
+		path = defaultUsageRollupPath()
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return UsageRollup{}, false
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || info.IsDir() || info.Size() < 2 {
+		return UsageRollup{}, false
+	}
+	// Small files: full LoadUsageRollup is already <100us and validates all JSON.
+	if info.Size() <= 4096 {
+		return LoadUsageRollup(path)
+	}
+	var head [512]byte
+	hn, _ := f.ReadAt(head[:], 0)
+	if hn < 2 {
+		return UsageRollup{}, false
+	}
+	var tail [32]byte
+	tn := int(min(info.Size(), int64(len(tail))))
+	if rn, _ := f.ReadAt(tail[:tn], info.Size()-int64(tn)); rn <= 0 {
+		return UsageRollup{}, false
+	} else {
+		trimmedTail := strings.TrimSpace(string(tail[:rn]))
+		if !strings.HasSuffix(trimmedTail, "}") {
+			return UsageRollup{}, false
+		}
+	}
+	s := strings.TrimSpace(string(head[:hn]))
+	if !strings.HasPrefix(s, `{"version":`) {
+		return LoadUsageRollup(path)
+	}
+	// Parse "version" and "generated_at" directly from the header prefix.
+	rest := strings.TrimPrefix(s, `{"version":`)
+	vi := 0
+	for vi < len(rest) && rest[vi] >= '0' && rest[vi] <= '9' {
+		vi++
+	}
+	if vi == 0 {
+		return UsageRollup{}, false
+	}
+	var ver int
+	for _, ch := range rest[:vi] {
+		ver = ver*10 + int(ch-'0')
+	}
+	if ver != usageRollupVersion {
+		return UsageRollup{}, false
+	}
+	const genKey = `"generated_at":`
+	gIdx := strings.Index(rest[vi:], genKey)
+	if gIdx < 0 {
+		return LoadUsageRollup(path)
+	}
+	gRest := rest[vi+gIdx+len(genKey):]
+	gi := 0
+	for gi < len(gRest) && gRest[gi] >= '0' && gRest[gi] <= '9' {
+		gi++
+	}
+	if gi == 0 {
+		return UsageRollup{}, false
+	}
+	var genAt int64
+	for _, ch := range gRest[:gi] {
+		genAt = genAt*10 + int64(ch-'0')
+	}
+	return UsageRollup{Version: ver, GeneratedAt: genAt}, true
 }
 
 func isRollupFreshOnDisk(rollupPath, usagePath string, r UsageRollup, now int64) bool {

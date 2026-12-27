@@ -318,17 +318,38 @@ func agyConversationID(path string) string {
 	return id
 }
 
+func buildAgyConvIndex(files map[string]*TrackedFile) map[string]string {
+	idx := make(map[string]string)
+	for p, tf := range files {
+		if tf == nil || tf.Kind != "agy" {
+			continue
+		}
+		if id := agyConversationID(p); id != "" {
+			if prev, exists := idx[id]; !exists || p < prev {
+				idx[id] = p
+			}
+		}
+	}
+	return idx
+}
+
 // transferAgyConversationLocked hands off an already-tracked Antigravity
 // conversation's cursor (Seq, Sum, metadata, LastIDs) when a mirror transcript
 // appears at newPath (e.g. ~/.gemini/antigravity-cli/brain/<conv> after the
 // conversation was first tracked from Desktop/IDE). Caller must hold u.mu.
 func (u *UsageTracker) transferAgyConversationLocked(newPath string) {
+	u.transferAgyConversationWithIndexLocked(newPath, nil, false)
+}
+
+func (u *UsageTracker) transferAgyConversationWithIndexLocked(newPath string, idxPtr *map[string]string, alreadyStatted bool) {
 	if u.state.Files[newPath] != nil {
 		return
 	}
-	info, err := os.Stat(newPath)
-	if err != nil || info.IsDir() {
-		return
+	if !alreadyStatted {
+		info, err := os.Stat(newPath)
+		if err != nil || info.IsDir() {
+			return
+		}
 	}
 	convID := agyConversationID(newPath)
 	if convID == "" {
@@ -337,15 +358,36 @@ func (u *UsageTracker) transferAgyConversationLocked(newPath string) {
 	cleanNew := filepath.Clean(newPath)
 	var oldPath string
 	var oldTF *TrackedFile
-	for _, p := range sortedKeys(u.state.Files) {
-		tf := u.state.Files[p]
-		if tf == nil || tf.Kind != "agy" || filepath.Clean(p) == cleanNew {
-			continue
+	if idxPtr != nil {
+		if *idxPtr == nil {
+			*idxPtr = buildAgyConvIndex(u.state.Files)
 		}
-		if agyConversationID(p) == convID {
-			oldPath = p
-			oldTF = tf
-			break
+		if p, ok := (*idxPtr)[convID]; ok {
+			if filepath.Clean(p) != cleanNew {
+				oldPath = p
+				oldTF = u.state.Files[p]
+			} else {
+				// Rare: uncleaned duplicate key matched cleanNew; scan for smallest other match.
+				for k, tf := range u.state.Files {
+					if tf == nil || tf.Kind != "agy" || filepath.Clean(k) == cleanNew {
+						continue
+					}
+					if agyConversationID(k) == convID && (oldPath == "" || k < oldPath) {
+						oldPath = k
+						oldTF = tf
+					}
+				}
+			}
+		}
+	} else {
+		for k, tf := range u.state.Files {
+			if tf == nil || tf.Kind != "agy" || filepath.Clean(k) == cleanNew {
+				continue
+			}
+			if agyConversationID(k) == convID && (oldPath == "" || k < oldPath) {
+				oldPath = k
+				oldTF = tf
+			}
 		}
 	}
 	if oldTF == nil {
@@ -364,6 +406,9 @@ func (u *UsageTracker) transferAgyConversationLocked(newPath string) {
 		Ctx:  transferred,
 	}
 	delete(u.state.Files, oldPath)
+	if idxPtr != nil && *idxPtr != nil {
+		(*idxPtr)[convID] = newPath
+	}
 	u.dirty = true
 }
 

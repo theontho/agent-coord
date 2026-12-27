@@ -22,7 +22,6 @@ package meter
 //   3. cli.go:         (optional) mention vscode-copilot in usage command help text
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
@@ -259,6 +258,239 @@ type vscodeJSONLPatch struct {
 	V    json.RawMessage `json:"v"`
 }
 
+// vscodeTailState persists minimal incremental tailing state for append-only
+// VS Code Copilot .jsonl patch logs so subsequent appends seek directly to
+// TrackedFile.Offset without re-reading megabytes of historical response chunks.
+type vscodeTailState struct {
+	ReqLen        int                       `json:"req_len"`
+	CreationTS    int64                     `json:"creation_ts,omitempty"`
+	LastMessageTS int64                     `json:"last_message_ts,omitempty"`
+	Pending       map[int]*vscodeRequestDoc `json:"pending,omitempty"`
+}
+
+func cloneVSCodeRequestDoc(src *vscodeRequestDoc) *vscodeRequestDoc {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	if src.ModelState != nil {
+		ms := *src.ModelState
+		cp.ModelState = &ms
+	}
+	if src.Result != nil {
+		res := *src.Result
+		if src.Result.Metadata != nil {
+			meta := *src.Result.Metadata
+			if src.Result.Metadata.Usage != nil {
+				u := make(map[string]any, len(src.Result.Metadata.Usage))
+				for k, v := range src.Result.Metadata.Usage {
+					u[k] = v
+				}
+				meta.Usage = u
+			}
+			if len(src.Result.Metadata.ToolCallRounds) > 0 {
+				rounds := make([]vscodeToolRoundDoc, len(src.Result.Metadata.ToolCallRounds))
+				for i, r := range src.Result.Metadata.ToolCallRounds {
+					rounds[i] = r
+					if r.Thinking != nil {
+						th := *r.Thinking
+						rounds[i].Thinking = &th
+					}
+				}
+				meta.ToolCallRounds = rounds
+			}
+			res.Metadata = &meta
+		}
+		cp.Result = &res
+	}
+	return &cp
+}
+
+func cloneVSCodeTailState(src *vscodeTailState) *vscodeTailState {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	if len(src.Pending) > 0 {
+		cp.Pending = make(map[int]*vscodeRequestDoc, len(src.Pending))
+		for k, v := range src.Pending {
+			cp.Pending[k] = cloneVSCodeRequestDoc(v)
+		}
+	} else {
+		cp.Pending = nil
+	}
+	return &cp
+}
+
+// vscodeJSONLPatchRelevant inspects the leading {"kind":N,"k":[...]} header of
+// a VS Code Copilot .jsonl patch line in raw bytes (without scanning or
+// unmarshaling huge "v" payloads like response/variableData/contentReferences).
+// Returns (relevant, headerRecognized). On unrecognized key order, returns
+// (true, false) so the caller safely falls back to json.Unmarshal.
+func vscodeJSONLPatchRelevant(trimmed []byte) (relevant bool, recognized bool) {
+	head := trimmed
+	if len(head) > 256 {
+		head = head[:256]
+	}
+	i := 0
+	skipWS := func() {
+		for i < len(head) && (head[i] == ' ' || head[i] == '\t' || head[i] == '\r' || head[i] == '\n') {
+			i++
+		}
+	}
+	skipWS()
+	if i >= len(head) || head[i] != '{' {
+		return false, true
+	}
+	i++
+	skipWS()
+	if !bytes.HasPrefix(head[i:], []byte(`"kind"`)) {
+		return true, false
+	}
+	i += len(`"kind"`)
+	skipWS()
+	if i >= len(head) || head[i] != ':' {
+		return true, false
+	}
+	i++
+	skipWS()
+	if i >= len(head) || head[i] < '0' || head[i] > '9' {
+		return true, false
+	}
+	kind := int(head[i] - '0')
+	i++
+	if i < len(head) && head[i] >= '0' && head[i] <= '9' {
+		// Multi-digit kind (>9): never used by VS Code patch protocol.
+		return false, true
+	}
+	if kind == 0 {
+		return true, true
+	}
+	if kind != 1 && kind != 2 && kind != 3 {
+		return false, true
+	}
+	skipWS()
+	if i >= len(head) || head[i] != ',' {
+		return true, false
+	}
+	i++
+	skipWS()
+	if !bytes.HasPrefix(head[i:], []byte(`"k"`)) {
+		return true, false
+	}
+	i += len(`"k"`)
+	skipWS()
+	if i >= len(head) || head[i] != ':' {
+		return true, false
+	}
+	i++
+	skipWS()
+	if i >= len(head) || head[i] != '[' {
+		return true, false
+	}
+	i++
+
+	var kStr [6][]byte
+	kLen := 0
+	for {
+		skipWS()
+		if i >= len(head) {
+			return true, false
+		}
+		if head[i] == ']' {
+			break
+		}
+		if kLen >= len(kStr) {
+			// Path deeper than 5 (e.g. ["requests",0,"response",0,"value",...]) is never needed.
+			return false, true
+		}
+		if head[i] == '"' {
+			i++
+			start := i
+			for i < len(head) && head[i] != '"' {
+				if head[i] == '\\' {
+					return true, false // escaped key: fall back to full unmarshal
+				}
+				i++
+			}
+			if i >= len(head) {
+				return true, false
+			}
+			kStr[kLen] = head[start:i]
+			kLen++
+			i++
+		} else if head[i] >= '0' && head[i] <= '9' {
+			start := i
+			for i < len(head) && head[i] >= '0' && head[i] <= '9' {
+				i++
+			}
+			kStr[kLen] = head[start:i]
+			kLen++
+		} else {
+			return true, false
+		}
+		skipWS()
+		if i >= len(head) {
+			return true, false
+		}
+		if head[i] == ',' {
+			i++
+			continue
+		}
+		if head[i] == ']' {
+			break
+		}
+		return true, false
+	}
+
+	switch kind {
+	case 2:
+		return kLen == 1 && bytes.Equal(kStr[0], []byte("requests")), true
+	case 3:
+		return kLen == 2 && bytes.Equal(kStr[0], []byte("requests")), true
+	case 1:
+		if kLen == 0 {
+			return false, true
+		}
+		if kLen == 1 {
+			switch string(kStr[0]) {
+			case "sessionId", "customTitle", "creationDate", "lastMessageDate", "requests":
+				return true, true
+			default:
+				return false, true
+			}
+		}
+		if !bytes.Equal(kStr[0], []byte("requests")) {
+			return false, true
+		}
+		if kLen == 2 {
+			return true, true
+		}
+		if kLen == 3 {
+			switch string(kStr[2]) {
+			case "result", "completionTokens", "modelState", "modelId", "requestId", "timestamp", "isCanceled":
+				return true, true
+			default:
+				return false, true
+			}
+		}
+		if !bytes.Equal(kStr[2], []byte("result")) {
+			return false, true
+		}
+		if kLen == 4 {
+			return bytes.Equal(kStr[3], []byte("details")) || bytes.Equal(kStr[3], []byte("metadata")), true
+		}
+		if kLen == 5 && bytes.Equal(kStr[3], []byte("metadata")) {
+			switch string(kStr[4]) {
+			case "resolvedModel", "promptTokens", "outputTokens", "usage", "toolCallRounds":
+				return true, true
+			}
+		}
+		return false, true
+	}
+	return false, true
+}
+
 func parseVSCodeSessionFile(path string) (*vscodeSessionDoc, error) {
 	if strings.EqualFold(filepath.Ext(path), ".jsonl") {
 		return parseVSCodeSessionJSONL(path)
@@ -281,7 +513,9 @@ func parseVSCodeSessionJSONL(path string) (*vscodeSessionDoc, error) {
 	}
 	defer f.Close()
 
-	br := bufio.NewReaderSize(f, scanBufSize)
+	br := getScanBufReader()
+	br.Reset(f)
+	defer putScanBufReader(br)
 	var scratch []byte
 	var doc vscodeSessionDoc
 	parsedAny := false
@@ -290,10 +524,17 @@ func parseVSCodeSessionJSONL(path string) (*vscodeSessionDoc, error) {
 		line, _, rerr := readLineReuse(br, &scratch)
 		trimmed := bytes.TrimSpace(line)
 		if len(trimmed) >= 2 && trimmed[0] == '{' {
-			var p vscodeJSONLPatch
-			if json.Unmarshal(trimmed, &p) == nil {
-				applyVSCodeJSONLPatch(&doc, &p)
-				parsedAny = true
+			rel, rec := vscodeJSONLPatchRelevant(trimmed)
+			if !rel {
+				if rec {
+					parsedAny = true
+				}
+			} else {
+				var p vscodeJSONLPatch
+				if json.Unmarshal(trimmed, &p) == nil {
+					applyVSCodeJSONLPatch(&doc, &p)
+					parsedAny = true
+				}
 			}
 		}
 		if rerr == io.EOF {
@@ -711,6 +952,375 @@ func (u *UsageTracker) scanVSCodeCopilotLocked(cutoff int64) {
 	}
 }
 
+func applyVSCodeRequestFieldPatch(req *vscodeRequestDoc, k []any, raw json.RawMessage) {
+	if req == nil || len(k) < 3 {
+		return
+	}
+	k2 := patchKeyStr(k[2])
+	if len(k) == 3 {
+		switch k2 {
+		case "result":
+			var res vscodeResultDoc
+			if json.Unmarshal(raw, &res) == nil {
+				req.Result = &res
+			}
+		case "completionTokens":
+			_ = json.Unmarshal(raw, &req.CompletionTokens)
+		case "modelState":
+			var ms vscodeModelStateDoc
+			if json.Unmarshal(raw, &ms) == nil {
+				req.ModelState = &ms
+			}
+		case "modelId":
+			_ = json.Unmarshal(raw, &req.ModelID)
+		case "requestId":
+			_ = json.Unmarshal(raw, &req.RequestID)
+		case "timestamp":
+			_ = json.Unmarshal(raw, &req.Timestamp)
+		case "isCanceled":
+			_ = json.Unmarshal(raw, &req.IsCanceled)
+		}
+		return
+	}
+	if k2 != "result" {
+		return
+	}
+	if req.Result == nil {
+		req.Result = &vscodeResultDoc{}
+	}
+	k3 := patchKeyStr(k[3])
+	if len(k) == 4 {
+		switch k3 {
+		case "details":
+			_ = json.Unmarshal(raw, &req.Result.Details)
+		case "metadata":
+			var meta vscodeResultMetaDoc
+			if json.Unmarshal(raw, &meta) == nil {
+				req.Result.Metadata = &meta
+			}
+		}
+		return
+	}
+	if k3 != "metadata" || len(k) != 5 {
+		return
+	}
+	if req.Result.Metadata == nil {
+		req.Result.Metadata = &vscodeResultMetaDoc{}
+	}
+	switch patchKeyStr(k[4]) {
+	case "resolvedModel":
+		_ = json.Unmarshal(raw, &req.Result.Metadata.ResolvedModel)
+	case "promptTokens":
+		_ = json.Unmarshal(raw, &req.Result.Metadata.PromptTokens)
+	case "outputTokens":
+		_ = json.Unmarshal(raw, &req.Result.Metadata.OutputTokens)
+	case "usage":
+		var u map[string]any
+		if json.Unmarshal(raw, &u) == nil {
+			req.Result.Metadata.Usage = u
+		}
+	case "toolCallRounds":
+		var rounds []vscodeToolRoundDoc
+		if json.Unmarshal(raw, &rounds) == nil {
+			req.Result.Metadata.ToolCallRounds = rounds
+		}
+	}
+}
+
+func (u *UsageTracker) scanVSCodeCopilotJSONLIncrementalLocked(
+	path string,
+	size, mtimeNS, mtimeUnix, cutoff int64,
+	tf *TrackedFile,
+	migratedFrom string,
+	wsCache map[string]string,
+) {
+	canIncremental := tf != nil && tf.VSCodeTail != nil && tf.Offset > 0 && size >= tf.Offset
+	startOff := int64(0)
+	var tail *vscodeTailState
+	if canIncremental {
+		startOff = tf.Offset
+		tail = cloneVSCodeTailState(tf.VSCodeTail)
+		if tail.Pending == nil {
+			tail.Pending = map[int]*vscodeRequestDoc{}
+		}
+	} else {
+		tail = &vscodeTailState{Pending: map[int]*vscodeRequestDoc{}}
+	}
+
+	f, err := os.Open(path)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+
+	if startOff > 0 {
+		if _, err := f.Seek(startOff, io.SeekStart); err != nil {
+			return
+		}
+	}
+
+	br := getScanBufReader()
+	br.Reset(f)
+	defer putScanBufReader(br)
+
+	var scratch []byte
+	consumed := startOff
+	parsedAny := canIncremental
+	var sessionID, customTitle string
+
+	for {
+		line, complete, rerr := readLineReuse(br, &scratch)
+		trimmed := bytes.TrimSpace(line)
+		lineValid := false
+		if len(trimmed) >= 2 && trimmed[0] == '{' {
+			rel, rec := vscodeJSONLPatchRelevant(trimmed)
+			if !rel {
+				if complete || trimmed[len(trimmed)-1] == '}' {
+					lineValid = rec
+					if rec {
+						parsedAny = true
+					}
+				}
+			} else {
+				var p vscodeJSONLPatch
+				if json.Unmarshal(trimmed, &p) == nil {
+					lineValid = true
+					parsedAny = true
+					switch p.Kind {
+					case 0:
+						if len(p.V) > 0 {
+							var snap vscodeSessionDoc
+							if json.Unmarshal(p.V, &snap) == nil {
+								if snap.SessionID != "" {
+									sessionID = snap.SessionID
+								}
+								if snap.CustomTitle != "" {
+									customTitle = snap.CustomTitle
+								}
+								if ts := parseUsageTime(snap.CreationDate); ts > 0 {
+									tail.CreationTS = ts
+								}
+								if ts := parseUsageTime(snap.LastMessageDate); ts > 0 {
+									tail.LastMessageTS = ts
+								}
+								tail.Pending = make(map[int]*vscodeRequestDoc, len(snap.Requests))
+								tail.ReqLen = len(snap.Requests)
+								for idx := range snap.Requests {
+									reqCopy := snap.Requests[idx]
+									tail.Pending[idx] = &reqCopy
+								}
+							}
+						}
+					case 1:
+						if len(p.K) == 1 && len(p.V) > 0 {
+							switch patchKeyStr(p.K[0]) {
+							case "sessionId":
+								_ = json.Unmarshal(p.V, &sessionID)
+							case "customTitle":
+								_ = json.Unmarshal(p.V, &customTitle)
+							case "creationDate":
+								var raw any
+								if json.Unmarshal(p.V, &raw) == nil {
+									if ts := parseUsageTime(raw); ts > 0 {
+										tail.CreationTS = ts
+									}
+								}
+							case "lastMessageDate":
+								var raw any
+								if json.Unmarshal(p.V, &raw) == nil {
+									if ts := parseUsageTime(raw); ts > 0 {
+										tail.LastMessageTS = ts
+									}
+								}
+							case "requests":
+								var reqs []vscodeRequestDoc
+								if json.Unmarshal(p.V, &reqs) == nil {
+									tail.Pending = make(map[int]*vscodeRequestDoc, len(reqs))
+									tail.ReqLen = len(reqs)
+									for idx := range reqs {
+										reqCopy := reqs[idx]
+										tail.Pending[idx] = &reqCopy
+									}
+								}
+							}
+						} else if len(p.K) >= 2 && patchKeyStr(p.K[0]) == "requests" && len(p.V) > 0 {
+							if idx, ok := patchKeyIndex(p.K[1]); ok {
+								prevLen := tail.ReqLen
+								if idx >= tail.ReqLen {
+									tail.ReqLen = idx + 1
+								}
+								if len(p.K) == 2 {
+									var req vscodeRequestDoc
+									if json.Unmarshal(p.V, &req) == nil {
+										tail.Pending[idx] = &req
+									}
+								} else {
+									req := tail.Pending[idx]
+									if req == nil && idx >= prevLen {
+										req = &vscodeRequestDoc{}
+										tail.Pending[idx] = req
+									}
+									if req != nil {
+										applyVSCodeRequestFieldPatch(req, p.K, p.V)
+									}
+								}
+							}
+						}
+					case 2:
+						if len(p.K) == 1 && patchKeyStr(p.K[0]) == "requests" && len(p.V) > 0 {
+							var items []vscodeRequestDoc
+							if json.Unmarshal(p.V, &items) == nil {
+								base := tail.ReqLen
+								if p.I != nil && *p.I >= 0 {
+									base = min(*p.I, tail.ReqLen)
+									for idx := range tail.Pending {
+										if idx >= base {
+											delete(tail.Pending, idx)
+										}
+									}
+								}
+								for j := range items {
+									reqCopy := items[j]
+									tail.Pending[base+j] = &reqCopy
+								}
+								tail.ReqLen = base + len(items)
+							}
+						}
+					case 3:
+						if len(p.K) == 2 && patchKeyStr(p.K[0]) == "requests" {
+							if idx, ok := patchKeyIndex(p.K[1]); ok && idx < tail.ReqLen {
+								delete(tail.Pending, idx)
+							}
+						}
+					}
+				}
+			}
+		} else if len(trimmed) == 0 {
+			lineValid = true
+		}
+
+		if complete || lineValid {
+			consumed += int64(len(line))
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			if parsedAny {
+				break
+			}
+			return
+		}
+	}
+
+	if !parsedAny {
+		return
+	}
+
+	if tf == nil {
+		tf = &TrackedFile{Kind: vscodeCopilotKind}
+		if migratedFrom != "" {
+			if legacyTF := u.state.Files[migratedFrom]; legacyTF != nil {
+				if sessionID == "" || legacyTF.Ctx.Session == "" || sessionID == legacyTF.Ctx.Session {
+					tf.Ctx = cloneParseCtx(legacyTF.Ctx)
+				}
+				delete(u.state.Files, migratedFrom)
+			}
+		}
+		u.state.Files[path] = tf
+	} else if sessionID != "" && tf.Ctx.Session != "" && sessionID != tf.Ctx.Session {
+		tf.Ctx = ParseCtx{}
+	}
+
+	if cwd := readVSCodeWorkspaceCwd(path, wsCache); cwd != "" {
+		setNonEmpty(&tf.Ctx.Cwd, cwd)
+	}
+	if sessionID != "" {
+		setNonEmpty(&tf.Ctx.Session, sessionID)
+	} else if tf.Ctx.Session == "" {
+		stem := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
+		setNonEmpty(&tf.Ctx.Session, stem)
+	}
+	setNonEmpty(&tf.Ctx.Title, customTitle)
+
+	seenIDs := make(map[string]bool, len(tf.Ctx.LastIDs))
+	for _, id := range tf.Ctx.LastIDs {
+		seenIDs[id] = true
+	}
+
+	sessTS := tail.LastMessageTS
+	if sessTS == 0 {
+		sessTS = tail.CreationTS
+	}
+	if sessTS == 0 {
+		sessTS = mtimeUnix
+	}
+	repo := repoLabel(tf.Ctx.Cwd)
+
+	pendingIdxs := make([]int, 0, len(tail.Pending))
+	for idx := range tail.Pending {
+		pendingIdxs = append(pendingIdxs, idx)
+	}
+	sort.Ints(pendingIdxs)
+
+	turnOpen := false
+	for _, idx := range pendingIdxs {
+		req := tail.Pending[idx]
+		if req == nil {
+			delete(tail.Pending, idx)
+			continue
+		}
+		if req.Result == nil {
+			completed := req.ModelState != nil && parseUsageTime(req.ModelState.CompletedAt) > 0
+			if !req.IsCanceled && !completed {
+				turnOpen = true
+			}
+			continue
+		}
+		turnOpen = false
+
+		reqKey := strings.TrimSpace(req.RequestID)
+		if reqKey == "" {
+			reqKey = fmt.Sprintf("idx:%d:%d", idx, parseUsageTime(req.Timestamp))
+		}
+		if seenIDs[reqKey] {
+			delete(tail.Pending, idx)
+			continue
+		}
+
+		model, ts, us, ok := extractVSCodeRequestUsage(req, u.prices)
+		if !ok {
+			// Keep in Pending in case metadata/completionTokens arrives in a subsequent patch.
+			continue
+		}
+		if ts == 0 {
+			ts = sessTS
+		}
+
+		seenIDs[reqKey] = true
+		tf.Ctx.LastIDs = append(tf.Ctx.LastIDs, reqKey)
+		tf.Ctx.Seq++
+		delete(tail.Pending, idx)
+
+		setNonEmpty(&tf.Ctx.Model, model)
+		tf.Ctx.Sum.Add(us)
+		updateSpan(&tf.Ctx, ts)
+		if ts >= cutoff {
+			u.addBucketLocked(ts, vscodeCopilotKind, model, repo, us)
+		}
+	}
+
+	if len(tail.Pending) == 0 {
+		tail.Pending = nil
+	}
+	tf.VSCodeTail = tail
+	tf.Ctx.TurnOpen = turnOpen
+	tf.Size = size
+	tf.Offset = consumed
+	tf.MtimeNS = mtimeNS
+	u.dirty = true
+}
+
 func (u *UsageTracker) scanVSCodeCopilotFileLocked(path string, cutoff int64, wsCache map[string]string) {
 	info, err := os.Stat(path)
 	if err != nil || info.IsDir() {
@@ -721,8 +1331,9 @@ func (u *UsageTracker) scanVSCodeCopilotFileLocked(path string, cutoff int64, ws
 	mtimeUnix := info.ModTime().Unix()
 
 	tf := u.state.Files[path]
+	isJSONL := strings.EqualFold(filepath.Ext(path), ".jsonl")
 	var migratedFrom string
-	if tf == nil && strings.EqualFold(filepath.Ext(path), ".jsonl") {
+	if tf == nil && isJSONL {
 		legacyPath := path[:len(path)-len(filepath.Ext(path))] + ".json"
 		if legacyTF := u.state.Files[legacyPath]; legacyTF != nil && legacyTF.Kind == vscodeCopilotKind {
 			migratedFrom = legacyPath
@@ -732,6 +1343,10 @@ func (u *UsageTracker) scanVSCodeCopilotFileLocked(path string, cutoff int64, ws
 		return
 	}
 	if tf != nil && tf.Size == size && tf.MtimeNS == mtimeNS {
+		return
+	}
+	if isJSONL {
+		u.scanVSCodeCopilotJSONLIncrementalLocked(path, size, mtimeNS, mtimeUnix, cutoff, tf, migratedFrom, wsCache)
 		return
 	}
 
