@@ -1544,6 +1544,11 @@ func fetchJobTimeSeriesInternal(ctx context.Context, job TuiJobSummary, targetCo
 			if cacheOnly {
 				return TuiJobSeries{}, false
 			}
+			if cachedTarget, cachedErr, ok := remoteBedsideErrCacheGet(job.Host, "job"); ok {
+				out.SSHTarget = cachedTarget
+				out.Err = cachedErr.Error()
+				return out, false
+			}
 			sshTarget, rerr := resolveRemoteBedsideSSHTarget(job.Host, knownPeers)
 			if rerr != nil {
 				out.Err = rerr.Error()
@@ -1560,6 +1565,7 @@ func fetchJobTimeSeriesInternal(ctx context.Context, job TuiJobSummary, targetCo
 			}
 			hist, remoteInfo, err = remoteBedsideHistoryQueryFn(ctx, sshTarget, startTS, endTS+1, step, metrics)
 			if err != nil {
+				remoteBedsideErrCachePut(job.Host, "job", sshTarget, err)
 				out.Err = err.Error()
 				return out, false
 			}
@@ -1852,13 +1858,102 @@ func BuildJobAssocRows(linked []TuiJobLinkedSession) []TuiJobAssocRow {
 	return rows
 }
 
+type jobAssocSessionKey struct {
+	host           string
+	kind           string
+	session        string
+	repo           string
+	cwd            string
+	branch         string
+	model          string
+	title          string
+	firstTS        int64
+	lastTS         int64
+	ownUsage       TokenUsage
+	subagentCount  int
+	subagentUsage  TokenUsage
+	totalUsage     TokenUsage
+	subagentsLen   int
+	subagentsPtr   *LinkedSubagent
+	coordJobCount  int
+	coordCoreSec   float64
+	coordOOMs      int
+	coordEnergyWh  float64
+	coordPowerCost float64
+	coordCurrency  string
+	coordJobsLen   int
+	coordJobsPtr   *LinkedCoordJob
+	linkedPRsLen   int
+	linkedPRsPtr   *string
+}
+
+func makeJobAssocSessionKey(s LinkedSession) jobAssocSessionKey {
+	k := jobAssocSessionKey{
+		host:           s.Host,
+		kind:           s.Kind,
+		session:        s.Session,
+		repo:           s.Repo,
+		cwd:            s.Cwd,
+		branch:         s.Branch,
+		model:          s.Model,
+		title:          s.Title,
+		firstTS:        s.FirstTS,
+		lastTS:         s.LastTS,
+		ownUsage:       s.OwnUsage,
+		subagentCount:  s.SubagentCount,
+		subagentUsage:  s.SubagentUsage,
+		totalUsage:     s.TotalUsage,
+		subagentsLen:   len(s.Subagents),
+		coordJobCount:  s.CoordJobCount,
+		coordCoreSec:   s.CoordCoreSec,
+		coordOOMs:      s.CoordOOMs,
+		coordEnergyWh:  s.CoordEnergyWh,
+		coordPowerCost: s.CoordPowerCost,
+		coordCurrency:  s.CoordCurrency,
+		coordJobsLen:   len(s.CoordJobs),
+		linkedPRsLen:   len(s.LinkedPRs),
+	}
+	if len(s.Subagents) > 0 {
+		k.subagentsPtr = &s.Subagents[0]
+	}
+	if len(s.CoordJobs) > 0 {
+		k.coordJobsPtr = &s.CoordJobs[0]
+	}
+	if len(s.LinkedPRs) > 0 {
+		k.linkedPRsPtr = &s.LinkedPRs[0]
+	}
+	return k
+}
+
 func redactJobAssocRows(rows []TuiJobAssocRow, r *tuiPrivacyRedactor) []TuiJobAssocRow {
 	if r == nil || r.level <= 0 || len(rows) == 0 {
 		return rows
 	}
 	out := make([]TuiJobAssocRow, len(rows))
+	var redactedBySession map[jobAssocSessionKey]LinkedSession
+	var lastKey jobAssocSessionKey
+	var lastRedacted LinkedSession
+	hasLast := false
 	for i, row := range rows {
-		row.Session = RedactLinkedSession(row.Session, r)
+		key := makeJobAssocSessionKey(row.Session)
+		if hasLast && key == lastKey {
+			row.Session = lastRedacted
+		} else if cached, ok := redactedBySession[key]; ok {
+			row.Session = cached
+			lastKey = key
+			lastRedacted = cached
+			hasLast = true
+		} else {
+			redacted := RedactLinkedSession(row.Session, r)
+			if redactedBySession == nil {
+				redactedBySession = make(map[jobAssocSessionKey]LinkedSession, 4)
+			}
+			redactedBySession[key] = redacted
+			row.Session = redacted
+			lastKey = key
+			lastRedacted = redacted
+			hasLast = true
+		}
 		if row.Subagent != nil {
 			sub := *row.Subagent
 			sub.Usage = cloneTokenUsage(sub.Usage)
