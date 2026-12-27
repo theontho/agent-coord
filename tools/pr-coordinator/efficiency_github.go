@@ -13,7 +13,17 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
+)
+
+const (
+	effRunsConcurrency     = 8
+	effSearchConcurrency   = 2
+	effTimelineBatch       = 20
+	effTimelineConcurrency = 5
+	effAttemptsConcurrency = 8
 )
 
 // stamp is a JSON time as Unix seconds (0 for null or "").
@@ -121,8 +131,24 @@ type GitHub struct {
 	Project         *Project
 	Calls           int
 	MissingAttempts int
+	calls           atomic.Int64
+	missingAttempts atomic.Int64
 	API             func(ctx context.Context, path string, args ...string) ([]byte, error)
 	CollectFunc     func(lo, hi int, certs map[int][]efficiencyCert) (metricValues, error)
+}
+
+func (g *GitHub) syncFromExported() {
+	if int64(g.Calls) > g.calls.Load() {
+		g.calls.Store(int64(g.Calls))
+	}
+	if int64(g.MissingAttempts) > g.missingAttempts.Load() {
+		g.missingAttempts.Store(int64(g.MissingAttempts))
+	}
+}
+
+func (g *GitHub) syncToExported() {
+	g.Calls = int(g.calls.Load())
+	g.MissingAttempts = int(g.missingAttempts.Load())
 }
 
 // errMissingAttempt marks an earlier run attempt GitHub no longer has.
@@ -133,7 +159,7 @@ func (g *GitHub) api(ctx context.Context, path string, args ...string) ([]byte, 
 	if g.API != nil {
 		return g.API(ctx, path, args...)
 	}
-	if g.Calls++; g.Calls > 1500 {
+	if g.calls.Add(1) > 1500 {
 		return nil, errors.New("efficiency report exceeded 1,500 GitHub calls")
 	}
 	r, err := runCapture(ctx, append([]string{"gh", "api", path}, args...), 90*time.Second)
@@ -142,7 +168,7 @@ func (g *GitHub) api(ctx context.Context, path string, args ...string) ([]byte, 
 	}
 	if r.Code != 0 {
 		if strings.Contains(path, "/attempts/") && strings.Contains(r.Stderr, "HTTP 404") {
-			g.MissingAttempts++
+			g.missingAttempts.Add(1)
 			return nil, errMissingAttempt
 		}
 		msg := []rune(strings.TrimSpace(r.Stderr))
@@ -166,13 +192,45 @@ func (g *GitHub) get(ctx context.Context, v any, path string, args ...string) er
 // Window reads an inclusive second-resolution API range [lo, hi), split
 // before the 1,000-result cap, and returns the rows of field key.
 func (g *GitHub) Window(ctx context.Context, path, key, parameter string, lo, hi int, prefix string) ([]json.RawMessage, error) {
+	g.syncFromExported()
+	defer g.syncToExported()
+	limit := effRunsConcurrency
+	if strings.HasPrefix(path, "search/") {
+		limit = effSearchConcurrency
+	}
+	sem := make(chan struct{}, limit)
+	return g.windowWithSem(ctx, path, key, parameter, lo, hi, prefix, sem)
+}
+
+func (g *GitHub) windowWithSem(ctx context.Context, path, key, parameter string, lo, hi int, prefix string, sem chan struct{}) ([]json.RawMessage, error) {
+	acquire := func(c context.Context) error {
+		if sem == nil {
+			return c.Err()
+		}
+		select {
+		case sem <- struct{}{}:
+			return nil
+		case <-c.Done():
+			return c.Err()
+		}
+	}
+	release := func() {
+		if sem != nil {
+			<-sem
+		}
+	}
+
 	query := [][2]string{{parameter, prefix + isoUTC(float64(lo)) + ".." + isoUTC(float64(hi-1))}, {"per_page", "100"}}
 	var page map[string]json.RawMessage
 	var head struct {
 		Count      int  `json:"total_count"`
 		Incomplete bool `json:"incomplete_results"`
 	}
+	if err := acquire(ctx); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
 	raw, err := g.api(ctx, path+"?"+queryString(query...))
+	release()
 	if err == nil {
 		err = errors.Join(json.Unmarshal(raw, &page), json.Unmarshal(raw, &head))
 	}
@@ -184,27 +242,81 @@ func (g *GitHub) Window(ctx context.Context, path, key, parameter string, lo, hi
 		if middle == lo {
 			return nil, fmt.Errorf("incomplete GitHub results for %s at %s", path, isoUTC(float64(lo)))
 		}
-		first, err := g.Window(ctx, path, key, parameter, lo, middle, prefix)
-		if err != nil {
-			return nil, err
+		splitCtx, cancelSplit := context.WithCancel(ctx)
+		defer cancelSplit()
+		var first, second []json.RawMessage
+		var err1, err2 error
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			first, err1 = g.windowWithSem(splitCtx, path, key, parameter, lo, middle, prefix, sem)
+			if err1 != nil {
+				cancelSplit()
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			second, err2 = g.windowWithSem(splitCtx, path, key, parameter, middle, hi, prefix, sem)
+			if err2 != nil {
+				cancelSplit()
+			}
+		}()
+		wg.Wait()
+		if err1 != nil {
+			return nil, err1
 		}
-		second, err := g.Window(ctx, path, key, parameter, middle, hi, prefix)
-		return append(first, second...), err
+		if err2 != nil {
+			return nil, err2
+		}
+		return append(first, second...), nil
 	}
 	var rows []json.RawMessage
 	if err := json.Unmarshal(cmpRaw(page[key]), &rows); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
-	for number := 2; number <= (head.Count+99)/100; number++ {
-		var next map[string]json.RawMessage
-		if err := g.get(ctx, &next, path+"?"+queryString(append(slices.Clone(query), [2]string{"page", strconv.Itoa(number)})...)); err != nil {
-			return nil, err
+	totalPages := (head.Count + 99) / 100
+	if totalPages > 1 {
+		type pageRes struct {
+			rows []json.RawMessage
+			err  error
 		}
-		var more []json.RawMessage
-		if err := json.Unmarshal(cmpRaw(next[key]), &more); err != nil {
-			return nil, fmt.Errorf("%s: %w", path, err)
+		extra := make([]pageRes, totalPages-1)
+		pageCtx, cancelPages := context.WithCancel(ctx)
+		defer cancelPages()
+		var wg sync.WaitGroup
+		for number := 2; number <= totalPages; number++ {
+			wg.Add(1)
+			go func(pageNum int) {
+				defer wg.Done()
+				if err := acquire(pageCtx); err != nil {
+					extra[pageNum-2].err = fmt.Errorf("%s: %w", path, err)
+					return
+				}
+				var next map[string]json.RawMessage
+				err := g.get(pageCtx, &next, path+"?"+queryString(append(slices.Clone(query), [2]string{"page", strconv.Itoa(pageNum)})...))
+				release()
+				if err != nil {
+					extra[pageNum-2].err = err
+					cancelPages()
+					return
+				}
+				var more []json.RawMessage
+				if err := json.Unmarshal(cmpRaw(next[key]), &more); err != nil {
+					extra[pageNum-2].err = fmt.Errorf("%s: %w", path, err)
+					cancelPages()
+					return
+				}
+				extra[pageNum-2].rows = more
+			}(number)
 		}
-		rows = append(rows, more...)
+		wg.Wait()
+		for _, res := range extra {
+			if res.err != nil {
+				return nil, res.err
+			}
+			rows = append(rows, res.rows...)
+		}
 	}
 	ids := map[int64]bool{}
 	for _, row := range rows {
@@ -242,72 +354,125 @@ func decodeRows[T any](rows []json.RawMessage) ([]T, error) {
 	return out, nil
 }
 
-// Timelines fetches PR fields and review/readiness events, 8 PRs a query.
+// Timelines fetches PR fields and review/readiness events, effTimelineBatch
+// PRs per query across a bounded worker pool.
 func (g *GitHub) Timelines(ctx context.Context, numbers []int) (map[int]*prTimeline, error) {
+	g.syncFromExported()
+	defer g.syncToExported()
 	numbers = slices.Sorted(slices.Values(numbers))
 	output := map[int]*prTimeline{}
-	for offset := 0; offset < len(numbers); offset += 8 {
-		cursors := map[int]string{}
-		for _, n := range numbers[offset:min(offset+8, len(numbers))] {
-			cursors[n] = ""
-		}
-		for len(cursors) > 0 {
-			var fields []string
-			for _, n := range slices.Sorted(maps.Keys(cursors)) {
-				after := ""
-				if c := cursors[n]; c != "" {
-					quoted, _ := json.Marshal(c)
-					after = ",after:" + string(quoted)
+	if len(numbers) == 0 {
+		return output, nil
+	}
+	chunks := slices.Collect(slices.Chunk(numbers, effTimelineBatch))
+	type chunkRes struct {
+		prs map[int]*prTimeline
+		err error
+	}
+	results := make([]chunkRes, len(chunks))
+	tlCtx, cancelTL := context.WithCancel(ctx)
+	defer cancelTL()
+	workers := min(len(chunks), effTimelineConcurrency)
+	ch := make(chan int, len(chunks))
+	for i := range chunks {
+		ch <- i
+	}
+	close(ch)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range ch {
+				if err := tlCtx.Err(); err != nil {
+					results[idx].err = err
+					continue
 				}
-				fields = append(fields, strings.NewReplacer("NUMBER", strconv.Itoa(n), "AFTER", after).Replace(efficiencyGithubTimeline))
-			}
-			var result struct {
-				Errors json.RawMessage `json:"errors"`
-				Data   struct {
-					Repository map[string]*struct {
-						prTimeline
-						TimelineItems struct {
-							PageInfo struct {
-								HasNextPage bool   `json:"hasNextPage"`
-								EndCursor   string `json:"endCursor"`
-							} `json:"pageInfo"`
-							Nodes []*prEvent `json:"nodes"`
-						} `json:"timelineItems"`
-					} `json:"repository"`
-				} `json:"data"`
-			}
-			if err := g.get(ctx, &result, "graphql", "-f", "query="+g.Project.GraphQL(strings.Join(fields, " "))); err != nil {
-				return nil, err
-			}
-			if len(result.Errors) > 0 && string(result.Errors) != "null" && string(result.Errors) != "[]" {
-				return nil, fmt.Errorf("GitHub PR timeline failed: %s", result.Errors)
-			}
-			pending := map[int]string{}
-			for n, cursor := range cursors {
-				pr := result.Data.Repository["p"+strconv.Itoa(n)]
-				if pr == nil {
-					return nil, fmt.Errorf("GitHub PR timeline lacks PR %d", n)
+				local := map[int]*prTimeline{}
+				cursors := map[int]string{}
+				for _, n := range chunks[idx] {
+					cursors[n] = ""
 				}
-				target, ok := output[n]
-				if !ok {
-					target = &pr.prTimeline
-					target.Events = []prEvent{}
-					output[n] = target
-				}
-				for _, e := range pr.TimelineItems.Nodes {
-					if e != nil {
-						target.Events = append(target.Events, *e)
+				var chunkErr error
+				for len(cursors) > 0 {
+					var fields []string
+					for _, n := range slices.Sorted(maps.Keys(cursors)) {
+						after := ""
+						if c := cursors[n]; c != "" {
+							quoted, _ := json.Marshal(c)
+							after = ",after:" + string(quoted)
+						}
+						fields = append(fields, strings.NewReplacer("NUMBER", strconv.Itoa(n), "AFTER", after).Replace(efficiencyGithubTimeline))
 					}
-				}
-				if info := pr.TimelineItems.PageInfo; info.HasNextPage {
-					if info.EndCursor == "" || info.EndCursor == cursor {
-						return nil, fmt.Errorf("PR %d returned an invalid timeline cursor", n)
+					var result struct {
+						Errors json.RawMessage `json:"errors"`
+						Data   struct {
+							Repository map[string]*struct {
+								prTimeline
+								TimelineItems struct {
+									PageInfo struct {
+										HasNextPage bool   `json:"hasNextPage"`
+										EndCursor   string `json:"endCursor"`
+									} `json:"pageInfo"`
+									Nodes []*prEvent `json:"nodes"`
+								} `json:"timelineItems"`
+							} `json:"repository"`
+						} `json:"data"`
 					}
-					pending[n] = info.EndCursor
+					if err := g.get(tlCtx, &result, "graphql", "-f", "query="+g.Project.GraphQL(strings.Join(fields, " "))); err != nil {
+						chunkErr = err
+						break
+					}
+					if len(result.Errors) > 0 && string(result.Errors) != "null" && string(result.Errors) != "[]" {
+						chunkErr = fmt.Errorf("GitHub PR timeline failed: %s", result.Errors)
+						break
+					}
+					pending := map[int]string{}
+					for n, cursor := range cursors {
+						pr := result.Data.Repository["p"+strconv.Itoa(n)]
+						if pr == nil {
+							chunkErr = fmt.Errorf("GitHub PR timeline lacks PR %d", n)
+							break
+						}
+						target, ok := local[n]
+						if !ok {
+							target = &pr.prTimeline
+							target.Events = []prEvent{}
+							local[n] = target
+						}
+						for _, e := range pr.TimelineItems.Nodes {
+							if e != nil {
+								target.Events = append(target.Events, *e)
+							}
+						}
+						if info := pr.TimelineItems.PageInfo; info.HasNextPage {
+							if info.EndCursor == "" || info.EndCursor == cursor {
+								chunkErr = fmt.Errorf("PR %d returned an invalid timeline cursor", n)
+								break
+							}
+							pending[n] = info.EndCursor
+						}
+					}
+					if chunkErr != nil {
+						break
+					}
+					cursors = pending
 				}
+				if chunkErr != nil {
+					results[idx].err = chunkErr
+					cancelTL()
+					continue
+				}
+				results[idx].prs = local
 			}
-			cursors = pending
+		}()
+	}
+	wg.Wait()
+	for _, res := range results {
+		if res.err != nil {
+			return nil, res.err
 		}
+		maps.Copy(output, res.prs)
 	}
 	return output, nil
 }
@@ -317,34 +482,86 @@ func (g *GitHub) Collect(ctx context.Context, lo, hi int, certs map[int][]effici
 	if g.CollectFunc != nil {
 		return g.CollectFunc(lo, hi, certs)
 	}
+	g.syncFromExported()
+	defer g.syncToExported()
+
 	path := "repos/" + g.Project.Repo + "/actions/runs"
-	var runs []effRun
+	type dayRange struct{ start, end int }
+	var days []dayRange
 	for start := lo; start < hi; start += 86400 {
-		rows, err := g.Window(ctx, path, "workflow_runs", "created", start, min(start+86400, hi), "")
-		if err != nil {
-			return nil, err
+		days = append(days, dayRange{start, min(start+86400, hi)})
+	}
+	dayRuns := make([][]effRun, len(days))
+	dayErrs := make([]error, len(days))
+	qualifiers := []string{"closed", "updated"}
+	searchItems := make([][]prRef, len(qualifiers))
+	searchErrs := make([]error, len(qualifiers))
+
+	runsSem := make(chan struct{}, effRunsConcurrency)
+	searchSem := make(chan struct{}, effSearchConcurrency)
+
+	collectCtx, cancelCollect := context.WithCancel(ctx)
+	defer cancelCollect()
+
+	var wg sync.WaitGroup
+	for i, d := range days {
+		wg.Add(1)
+		go func(idx int, dr dayRange) {
+			defer wg.Done()
+			rows, err := g.windowWithSem(collectCtx, path, "workflow_runs", "created", dr.start, dr.end, "", runsSem)
+			if err != nil {
+				dayErrs[idx] = err
+				cancelCollect()
+				return
+			}
+			batch, err := decodeRows[effRun](rows)
+			if err != nil {
+				dayErrs[idx] = fmt.Errorf("%s: %w", path, err)
+				cancelCollect()
+				return
+			}
+			dayRuns[idx] = batch
+		}(i, d)
+	}
+	// Recently updated PRs cover active branches whose runs omit pull_requests.
+	// Concurrency is strictly capped at effSearchConcurrency (<= 2) via searchSem.
+	for i, qualifier := range qualifiers {
+		wg.Add(1)
+		go func(idx int, q string) {
+			defer wg.Done()
+			rows, err := g.windowWithSem(collectCtx, "search/issues", "items", "q", lo, hi, "repo:"+g.Project.Repo+" is:pr "+q+":", searchSem)
+			if err != nil {
+				searchErrs[idx] = err
+				cancelCollect()
+				return
+			}
+			items, err := decodeRows[prRef](rows)
+			if err != nil {
+				searchErrs[idx] = err
+				cancelCollect()
+				return
+			}
+			searchItems[idx] = items
+		}(i, qualifier)
+	}
+	wg.Wait()
+
+	var runs []effRun
+	for i := range days {
+		if dayErrs[i] != nil {
+			return nil, dayErrs[i]
 		}
-		batch, err := decodeRows[effRun](rows)
-		if err != nil {
-			return nil, fmt.Errorf("%s: %w", path, err)
-		}
-		runs = append(runs, batch...)
+		runs = append(runs, dayRuns[i]...)
 	}
 	numbers := map[int]bool{}
 	for n := range certs {
 		numbers[n] = true
 	}
-	// Recently updated PRs cover active branches whose runs omit pull_requests.
-	for _, qualifier := range []string{"closed", "updated"} {
-		rows, err := g.Window(ctx, "search/issues", "items", "q", lo, hi, "repo:"+g.Project.Repo+" is:pr "+qualifier+":")
-		if err != nil {
-			return nil, err
+	for i := range qualifiers {
+		if searchErrs[i] != nil {
+			return nil, searchErrs[i]
 		}
-		items, err := decodeRows[prRef](rows)
-		if err != nil {
-			return nil, err
-		}
-		for _, item := range items {
+		for _, item := range searchItems[i] {
 			numbers[item.Number] = true
 		}
 	}
@@ -581,6 +798,11 @@ func evaluateEfficiency(prs map[int]*prTimeline, runs []effRun, attempt func(*ef
 		return prs[n].MergedAt != 0 && !same(prs[n].HeadRefOid)
 	}
 
+	type rerunCandidate struct {
+		run   *effRun
+		merge float64
+	}
+	var rerunCandidates []rerunCandidate
 	for _, m := range matched {
 		n, run := m.n, m.run
 		started, updated := float64(run.CreatedAt), float64(run.UpdatedAt)
@@ -607,19 +829,61 @@ func evaluateEfficiency(prs map[int]*prTimeline, runs []effRun, attempt func(*ef
 			run.HeadSHA != prs[n].HeadRefOid || updated > merge {
 			continue
 		}
-		for number := run.RunAttempt - 1; number > 0; number-- {
-			past, err := attempt(run, number)
-			if err != nil {
-				return nil, err
+		rerunCandidates = append(rerunCandidates, rerunCandidate{run: run, merge: merge})
+	}
+	if len(rerunCandidates) > 0 {
+		type attemptRes struct {
+			rerunOnly bool
+			err       error
+		}
+		results := make([]attemptRes, len(rerunCandidates))
+		var stop atomic.Bool
+		workers := min(len(rerunCandidates), effAttemptsConcurrency)
+		ch := make(chan int, len(rerunCandidates))
+		for i := range rerunCandidates {
+			ch <- i
+		}
+		close(ch)
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := range ch {
+					if stop.Load() {
+						continue
+					}
+					cand := rerunCandidates[i]
+					for number := cand.run.RunAttempt - 1; number > 0; number-- {
+						if stop.Load() {
+							break
+						}
+						past, err := attempt(cand.run, number)
+						if err != nil {
+							results[i].err = err
+							stop.Store(true)
+							break
+						}
+						switch past.Conclusion {
+						case "failure", "timed_out", "startup_failure":
+						default:
+							continue
+						}
+						if past.HeadSHA == cand.run.HeadSHA && float64(past.UpdatedAt) <= cand.merge {
+							results[i].rerunOnly = true
+							break
+						}
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		for _, res := range results {
+			if res.err != nil {
+				return nil, res.err
 			}
-			switch past.Conclusion {
-			case "failure", "timed_out", "startup_failure":
-			default:
-				continue
-			}
-			if past.HeadSHA == run.HeadSHA && float64(past.UpdatedAt) <= merge {
+			if res.rerunOnly {
 				counts["rerun_only_passes"]++
-				break
 			}
 		}
 	}

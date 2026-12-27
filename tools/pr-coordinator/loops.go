@@ -9,12 +9,96 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
+
+const (
+	loopsReviewBatchSize   = 20
+	loopsReviewConcurrency = 5
+	loopsQueueEventFields  = "timelineItems(last:1,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT," +
+		"REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename " +
+		"... on RemovedFromMergeQueueEvent{reason createdAt}}}"
+)
+
+type prStateUpdate struct {
+	number     int
+	stage      string
+	hasMachine bool
+	machine    string
+	hasNote    bool
+	note       string
+}
+
+type stateBatch struct {
+	prs  []prStateUpdate
+	logs []string
+}
+
+func (b *stateBatch) pr(number int, stage, machine, note string, hasMachine, hasNote bool) {
+	b.prs = append(b.prs, prStateUpdate{
+		number:     number,
+		stage:      stage,
+		hasMachine: hasMachine,
+		machine:    machine,
+		hasNote:    hasNote,
+		note:       note,
+	})
+}
+
+func (b *stateBatch) log(msg string) {
+	b.logs = append(b.logs, msg)
+}
+
+func (b *stateBatch) flush() error {
+	if b == nil || (len(b.prs) == 0 && len(b.logs) == 0) {
+		return nil
+	}
+	prs := b.prs
+	logs := b.logs
+	b.prs = nil
+	b.logs = nil
+	return updateState(func(s *state.State) error {
+		for _, u := range prs {
+			pr := find(&s.PRs, func(p *state.PR) bool { return p.Number == u.number }, func() state.PR { return state.PR{Number: u.number} })
+			pr.Stage = u.stage
+			if u.hasMachine {
+				pr.Machine = u.machine
+			}
+			if u.hasNote {
+				pr.Note = u.note
+			}
+		}
+		if len(prs) > 0 {
+			sortPRs(s.PRs)
+		}
+		for _, msg := range logs {
+			applyLog(s, msg)
+		}
+		coordRefresh(s)
+		return nil
+	})
+}
+
+// appendLogsInProcess appends one or more coordinator log entries in a single
+// state.json update without spawning child pr-coord subprocesses.
+func appendLogsInProcess(msgs ...string) error {
+	if len(msgs) == 0 {
+		return nil
+	}
+	return updateState(func(s *state.State) error {
+		for _, msg := range msgs {
+			applyLog(s, msg)
+		}
+		coordRefresh(s)
+		return nil
+	})
+}
 
 func init() {
 	for _, name := range []string{"supervise", "collect"} {
@@ -40,13 +124,25 @@ func loopsHeadline(ctx context.Context) error {
 	var merged []struct {
 		Number int `json:"number"`
 	}
-	if err := ghJSON(ctx, &merged, "pr", "list", "--state", "merged", "--search", "merged:>="+start,
-		"--limit", "500", "--json", "number"); err != nil {
-		return err
+	var numbers []int
+	var mergedErr, queueErr error
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		mergedErr = ghJSON(ctx, &merged, "pr", "list", "--state", "merged", "--search", "merged:>="+start,
+			"--limit", "500", "--json", "number")
+	}()
+	go func() {
+		defer wg.Done()
+		numbers, queueErr = landingQueueNumbers(ctx)
+	}()
+	wg.Wait()
+	if mergedErr != nil {
+		return mergedErr
 	}
-	numbers, err := landingQueueNumbers(ctx)
-	if err != nil {
-		return err
+	if queueErr != nil {
+		return queueErr
 	}
 	var queue []string
 	for _, n := range numbers {
@@ -89,14 +185,16 @@ func loopsHeadline(ctx context.Context) error {
 		text += fmt.Sprintf(" (%d blocked: %s)", len(blocked), strings.Join(blocked, " "))
 	}
 	text += fmt.Sprintf(" · runners %s running / %s waiting", formatCount(running), formatCount(waiting))
-	return loopsRecord(ctx, "headline", text)
+	return updateState(func(s *state.State) error {
+		s.Headline = text
+		coordRefresh(s)
+		return nil
+	})
 }
 
 // loopsQueueEvent is the PR's latest merge-queue event.
 func loopsQueueEvent(ctx context.Context, number int) (QueueEvent, error) {
-	pr, err := landingPull(ctx, number, "timelineItems(last:1,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,"+
-		"REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename "+
-		"... on RemovedFromMergeQueueEvent{reason createdAt}}}")
+	pr, err := landingPull(ctx, number, loopsQueueEventFields)
 	if err != nil || len(pr.TimelineItems.Nodes) == 0 {
 		return QueueEvent{}, err
 	}
@@ -113,15 +211,16 @@ func loopsTouch(path string) error {
 	return os.Chtimes(path, now, now)
 }
 
-func loopsPriorityPr(ctx context.Context, n int, current *PullRequest) error {
-	if stack, err := stackMembership(ctx, n); err != nil || stack != 0 {
+func loopsPriorityPr(ctx context.Context, n int, current *PullRequest, stackCache *triageStackCache, batch *stateBatch) error {
+	if stack, err := stackCache.lookupNumber(ctx, n); err != nil || stack != 0 {
 		return err // Do not dequeue or jump only one member of a native stack.
 	}
 	tags := landingLabels(current)
 	entry := current.MergeQueueEntry
 	asap := tags[P.Cfg.Labels.LandAsap]
 	if !asap && current.AutoMergeRequest == nil && entry == nil {
-		return loopsRecord(ctx, "pr", "--machine", "priority (author)", "--note", "Waiting for author to request merge", strconv.Itoa(n), "waiting")
+		batch.pr(n, "waiting", "priority (author)", "Waiting for author to request merge", true, true)
+		return nil
 	}
 	head := current.HeadRefOid
 	if asap && entry == nil {
@@ -153,9 +252,7 @@ func loopsPriorityPr(ctx context.Context, n int, current *PullRequest) error {
 				if err := loopsTouch(marker); err != nil {
 					return err
 				}
-				if err := loopsRecord(ctx, "log", fmt.Sprintf("priority #%d: reran cancelled jobs in %s", n, rid)); err != nil {
-					return err
-				}
+				batch.log(fmt.Sprintf("priority #%d: reran cancelled jobs in %s", n, rid))
 			}
 		}
 	}
@@ -173,7 +270,8 @@ func loopsPriorityPr(ctx context.Context, n int, current *PullRequest) error {
 		if err != nil || !ok {
 			return err
 		}
-		return loopsRecord(ctx, "log", fmt.Sprintf("priority #%d: enqueued at front", n))
+		batch.log(fmt.Sprintf("priority #%d: enqueued at front", n))
+		return nil
 	}
 	marker := filepath.Join(P.Data, "locks", fmt.Sprintf("jumped-%d-%s", n, runePrefix(head, 9)))
 	if entry.Position <= 1 || Exists(marker) {
@@ -228,7 +326,83 @@ func loopsPriorityPr(ctx context.Context, n int, current *PullRequest) error {
 	if err := loopsTouch(marker); err != nil {
 		return err
 	}
-	return loopsRecord(ctx, "log", fmt.Sprintf("priority #%d: moved to front of merge queue", n))
+	batch.log(fmt.Sprintf("priority #%d: moved to front of merge queue", n))
+	return nil
+}
+
+// loopsSuperviseBatch fetches landingReview + merge-queue timeline fields for
+// numbers in aliased GraphQL batches with bounded concurrency.
+func loopsSuperviseBatch(ctx context.Context, numbers []int) (map[int]*PullRequest, map[int]error, error) {
+	if len(numbers) == 0 {
+		return nil, nil, nil
+	}
+	chunks := slices.Collect(slices.Chunk(numbers, loopsReviewBatchSize))
+	type batchRes struct {
+		prs map[int]*PullRequest
+		err error
+	}
+	results := make([]batchRes, len(chunks))
+	workers := min(len(chunks), loopsReviewConcurrency)
+	jobs := make(chan int, len(chunks))
+	for i := range chunks {
+		jobs <- i
+	}
+	close(jobs)
+	sel := landingReviewSelection + " " + loopsQueueEventFields
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				if err := ctx.Err(); err != nil {
+					results[idx].err = err
+					continue
+				}
+				if githubPause() > 0 {
+					results[idx].err = &unavailableError{"github-unavailable", errors.New("GitHub rate limit pause active")}
+					continue
+				}
+				chunk := chunks[idx]
+				var q strings.Builder
+				for _, n := range chunk {
+					fmt.Fprintf(&q, "p%d:pullRequest(number:%d){%s} ", n, n, sel)
+				}
+				repo, err := landingQuery[map[string]*PullRequest](ctx, q.String())
+				if err != nil {
+					results[idx].err = err
+					continue
+				}
+				prs := make(map[int]*PullRequest, len(chunk))
+				for _, n := range chunk {
+					pr := (*repo)["p"+strconv.Itoa(n)]
+					if pr == nil {
+						pr = &PullRequest{}
+					}
+					prs[n] = pr
+				}
+				results[idx].prs = prs
+			}
+		}()
+	}
+	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	prefetched := make(map[int]*PullRequest, len(numbers))
+	chunkErrs := map[int]error{}
+	for idx, chunk := range chunks {
+		if results[idx].err != nil {
+			for _, n := range chunk {
+				chunkErrs[n] = results[idx].err
+			}
+			continue
+		}
+		for n, pr := range results[idx].prs {
+			prefetched[n] = pr
+		}
+	}
+	return prefetched, chunkErrs, nil
 }
 
 func loopsRefreshTriage(ctx context.Context) (string, error) {
@@ -253,7 +427,7 @@ func loopsSuperviseCycle(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if err := loopsRecord(ctx, "reconcile"); err != nil {
+	if err := reconcile(ctx); err != nil {
 		return err
 	}
 	if err := loopsHeadline(ctx); err != nil {
@@ -269,65 +443,118 @@ func loopsSuperviseCycle(ctx context.Context) error {
 			train[r.PR] = true
 		}
 	}
+	var numbers []int
+	stackCache := newTriageStackCache()
 	for _, line := range splitLines(triage) {
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
 		var row struct {
-			N int `json:"n"`
+			N     int             `json:"n"`
+			Stack json.RawMessage `json:"stack"`
 		}
 		if err := json.Unmarshal([]byte(line), &row); err != nil {
 			return fmt.Errorf("triage: %w", err)
 		}
-		if err := loopsSuperviseOne(ctx, row.N, train); err != nil {
-			if ctx.Err() != nil {
-				return err
-			}
-			if !errors.Is(err, errLockHeld) {
-				fmt.Fprintf(app.Stderr, "supervise #%d: %v\n", row.N, err)
+		numbers = append(numbers, row.N)
+		if raw := strings.TrimSpace(string(row.Stack)); raw != "" {
+			if raw == "null" {
+				stackCache.set(row.N, nil)
+			} else {
+				var st struct {
+					Number   int  `json:"number"`
+					Position int  `json:"position"`
+					Size     int  `json:"size"`
+					Unknown  bool `json:"unknown"`
+				}
+				if json.Unmarshal(row.Stack, &st) == nil && !st.Unknown && st.Number > 0 {
+					stackCache.set(row.N, &TriageStack{Number: st.Number, Position: st.Position, Size: st.Size})
+				}
 			}
 		}
 	}
-	return nil
+	prefetched, chunkErrs, err := loopsSuperviseBatch(ctx, numbers)
+	if err != nil {
+		return err
+	}
+	batch := &stateBatch{}
+	for _, n := range numbers {
+		var current *PullRequest
+		hasTimeline := false
+		if pr, ok := prefetched[n]; ok {
+			current = pr
+			hasTimeline = true
+		} else if cerr := chunkErrs[n]; cerr != nil && unavailable(cerr) {
+			fmt.Fprintf(app.Stderr, "supervise #%d: %v\n", n, cerr)
+			continue
+		}
+		if err := loopsSuperviseOneWith(ctx, n, train, current, hasTimeline, stackCache, batch); err != nil {
+			if ctx.Err() != nil {
+				_ = batch.flush()
+				return err
+			}
+			if !errors.Is(err, errLockHeld) {
+				fmt.Fprintf(app.Stderr, "supervise #%d: %v\n", n, err)
+			}
+		}
+	}
+	return batch.flush()
 }
 
 func loopsSuperviseOne(ctx context.Context, n int, train map[int]bool) error {
-	current, err := landingReview(ctx, n)
+	batch := &stateBatch{}
+	err := loopsSuperviseOneWith(ctx, n, train, nil, false, nil, batch)
+	flushErr := batch.flush()
 	if err != nil {
 		return err
+	}
+	return flushErr
+}
+
+func loopsSuperviseOneWith(ctx context.Context, n int, train map[int]bool, current *PullRequest, hasTimeline bool, stackCache *triageStackCache, batch *stateBatch) error {
+	if current == nil {
+		var err error
+		current, err = landingReview(ctx, n)
+		if err != nil {
+			return err
+		}
 	}
 	o := DefaultEligible()
 	o.Owned = false
 	if !landingEligible(current, o) {
 		return nil
 	}
-	pr := strconv.Itoa(n)
 	if current.MergeQueueEntry != nil {
 		note := fmt.Sprintf("merge queue: position %d", current.MergeQueueEntry.Position)
-		if err := loopsRecord(ctx, "pr", "--note", note, pr, "queued"); err != nil {
-			return err
-		}
+		batch.pr(n, "queued", "", note, false, true)
 	}
 	if tags := landingLabels(current); tags[P.Cfg.Labels.Priority] || tags[P.Cfg.Labels.LandAsap] {
-		return loopsPriorityPr(ctx, n, current)
+		return loopsPriorityPr(ctx, n, current, stackCache, batch)
 	}
 	noBots := DefaultEligible()
 	noBots.AllowBots = false
 	if train[n] || !landingEligible(current, noBots) || current.MergeQueueEntry != nil || current.AutoMergeRequest != nil {
 		return nil
 	}
-	last, err := loopsQueueEvent(ctx, n)
-	if err != nil {
-		return err
+	var last QueueEvent
+	if hasTimeline {
+		if len(current.TimelineItems.Nodes) > 0 {
+			last = current.TimelineItems.Nodes[0]
+		}
+	} else {
+		var err error
+		last, err = loopsQueueEvent(ctx, n)
+		if err != nil {
+			return err
+		}
 	}
 	switch reason := last.Reason; reason {
 	case "failed_checks":
-		return loopsRecord(ctx, "pr", "--note", "Merge group failed; needs investigation before re-enqueue", pr, "fixing")
+		batch.pr(n, "fixing", "", "Merge group failed; needs investigation before re-enqueue", false, true)
+		return nil
 	case "", "manual", "merged":
 	default:
-		if err := loopsRecord(ctx, "pr", "--note", fmt.Sprintf("Removed from the merge queue: %s at %s", reason, last.CreatedAt), pr, "dropped"); err != nil {
-			return err
-		}
+		batch.pr(n, "dropped", "", fmt.Sprintf("Removed from the merge queue: %s at %s", reason, last.CreatedAt), false, true)
 	}
 	if landingPaused() || !landingReviewed(current) {
 		return nil
@@ -344,8 +571,9 @@ func loopsSuperviseOne(ctx context.Context, n int, train map[int]bool) error {
 	if admitted, err := draftsEnsureAdmitted(ctx, n, current); err != nil {
 		return err
 	} else if !admitted {
-		return loopsRecord(ctx, "pr", "--note", fmt.Sprintf("Ready, but head %s has no settled exact-head review; run finish-draft %d",
-			runePrefix(current.HeadRefOid, 9), n), pr, "waiting")
+		batch.pr(n, "waiting", "", fmt.Sprintf("Ready, but head %s has no settled exact-head review; run finish-draft %d",
+			runePrefix(current.HeadRefOid, 9), n), false, true)
+		return nil
 	}
 	touches, err := laneTouches(ctx, n)
 	if err != nil {
@@ -357,7 +585,8 @@ func loopsSuperviseOne(ctx context.Context, n int, train map[int]bool) error {
 			return err
 		}
 		if !acquired {
-			return loopsRecord(ctx, "pr", "--note", "Passable; waiting for generated-files lane", pr, "waiting")
+			batch.pr(n, "waiting", "", "Passable; waiting for generated-files lane", false, true)
+			return nil
 		}
 	}
 	release, err := lockFile(filepath.Join(P.Data, "locks", fmt.Sprintf("land-pr-%d.lock", n)), false)
@@ -379,35 +608,102 @@ func loopsSuperviseOne(ctx context.Context, n int, train map[int]bool) error {
 	if err != nil || !queued {
 		return err
 	}
-	return loopsRecord(ctx, "log", fmt.Sprintf("supervisor: enqueue #%d at %s", n, runePrefix(head, 9)))
+	batch.log(fmt.Sprintf("supervisor: enqueue #%d at %s", n, runePrefix(head, 9)))
+	return nil
 }
 
 func loopsCollectCycle(ctx context.Context, tick int, mutate bool) error {
-	jobs := []string{"hosts"}
 	limited := githubPause() > 0 // probe the hosts only
-	if mutate && !limited {
-		jobs = append(jobs, "yield-runners", "cancel-stale")
+	runJob := func(command string) error {
+		return runChecked(ctx, CLI(command), CmdOpts{Timeout: 1200 * time.Second})
 	}
-	if tick%5 == 0 && !limited {
-		if !mutate {
-			if _, err := loopsRefreshTriage(ctx); err != nil {
-				return err
-			}
-			if err := loopsHeadline(ctx); err != nil {
-				return err
-			}
-		}
-		jobs = append(jobs, "lifecycle", "graph")
-	}
-	if pruneDue() {
-		jobs = append(jobs, "prune")
-	}
-	for _, command := range jobs {
-		if err := runChecked(ctx, CLI(command), CmdOpts{Timeout: 1200 * time.Second}); err != nil {
+	if limited {
+		if err := runJob("hosts"); err != nil {
 			if ctx.Err() != nil {
 				return err
 			}
-			fmt.Fprintf(app.Stderr, "collect %s: %v\n", command, err)
+			fmt.Fprintf(app.Stderr, "collect hosts: %v\n", err)
+		}
+		if pruneDue() {
+			if err := runJob("prune"); err != nil {
+				if ctx.Err() != nil {
+					return err
+				}
+				fmt.Fprintf(app.Stderr, "collect prune: %v\n", err)
+			}
+		}
+		return nil
+	}
+
+	// Run SSH host collection concurrently with GitHub collection jobs.
+	type jobOutcome struct {
+		name string
+		err  error
+	}
+	var hostsErr error
+	var hostsWG sync.WaitGroup
+	hostsWG.Add(1)
+	go func() {
+		defer hostsWG.Done()
+		hostsErr = runJob("hosts")
+	}()
+
+	var ghOutcomes []jobOutcome
+	runParallel := func(cmds ...string) {
+		res := make([]jobOutcome, len(cmds))
+		var wg sync.WaitGroup
+		for i, cmd := range cmds {
+			wg.Add(1)
+			go func(i int, cmd string) {
+				defer wg.Done()
+				res[i] = jobOutcome{name: cmd, err: runJob(cmd)}
+			}(i, cmd)
+		}
+		wg.Wait()
+		ghOutcomes = append(ghOutcomes, res...)
+	}
+
+	var fatalErr error
+	if mutate {
+		runParallel("yield-runners", "cancel-stale")
+	}
+	if tick%5 == 0 {
+		if !mutate {
+			if _, err := loopsRefreshTriage(ctx); err != nil {
+				fatalErr = err
+			} else if err := loopsHeadline(ctx); err != nil {
+				fatalErr = err
+			}
+		}
+		if fatalErr == nil {
+			runParallel("lifecycle", "graph")
+		}
+	}
+	hostsWG.Wait()
+
+	if hostsErr != nil {
+		if ctx.Err() != nil {
+			return hostsErr
+		}
+		fmt.Fprintf(app.Stderr, "collect hosts: %v\n", hostsErr)
+	}
+	for _, out := range ghOutcomes {
+		if out.err != nil {
+			if ctx.Err() != nil {
+				return out.err
+			}
+			fmt.Fprintf(app.Stderr, "collect %s: %v\n", out.name, out.err)
+		}
+	}
+	if fatalErr != nil {
+		return fatalErr
+	}
+	if pruneDue() {
+		if err := runJob("prune"); err != nil {
+			if ctx.Err() != nil {
+				return err
+			}
+			fmt.Fprintf(app.Stderr, "collect prune: %v\n", err)
 		}
 	}
 	return nil

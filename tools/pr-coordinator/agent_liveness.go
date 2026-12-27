@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/config"
@@ -82,18 +83,49 @@ func collectHostsAgents(hosts map[string]*state.Host) *agentProbe {
 	if err != nil {
 		return probe
 	}
+	type target struct {
+		key     string
+		windows bool
+	}
+	seen := map[string]bool{}
+	var targets []target
 	for i := range s.Agents {
 		g := &s.Agents[i]
 		key := g.LaunchHost
-		if _, asked := probe.names[key]; asked || !agentLaunched(g) || hosts[key] == nil || !hosts[key].Reachable {
+		if seen[key] || !agentLaunched(g) || hosts[key] == nil || !hosts[key].Reachable {
 			continue
 		}
 		spec, ok := P.Host(key)
 		if !ok || spec.SSH == "" {
 			continue
 		}
-		if names := agentProbeHost(key, spec.Windows); names != nil {
-			probe.names[key] = names
+		seen[key] = true
+		targets = append(targets, target{key: key, windows: spec.Windows})
+	}
+	if len(targets) == 0 {
+		return probe
+	}
+	results := make([]map[string]bool, len(targets))
+	workers := min(len(targets), collectHostsConcurrency)
+	jobs := make(chan int, len(targets))
+	for i := range targets {
+		jobs <- i
+	}
+	close(jobs)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range jobs {
+				results[i] = agentProbeHost(targets[i].key, targets[i].windows)
+			}
+		}()
+	}
+	wg.Wait()
+	for i, t := range targets {
+		if results[i] != nil {
+			probe.names[t.key] = results[i]
 		}
 	}
 	return probe

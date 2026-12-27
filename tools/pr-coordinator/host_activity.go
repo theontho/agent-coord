@@ -11,8 +11,9 @@ import (
 )
 
 func hostActivityProbeWindow(project *Project) float64 {
-	// Allow for serial probes (up to 40 seconds each) and collector scheduling.
-	return float64(40*len(project.Cfg.Hosts)) + 3*project.Cfg.Loops.CollectSeconds
+	// Allow for bounded parallel probes (up to 40 seconds per batch) and collector scheduling.
+	batches := (len(project.Cfg.Hosts) + collectHostsConcurrency - 1) / collectHostsConcurrency
+	return float64(40*batches) + 3*project.Cfg.Loops.CollectSeconds
 }
 
 // hostNames are the names an agent may report its machine by ("" for some).
