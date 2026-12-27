@@ -757,8 +757,12 @@ func TestScanAgentStorageCacheHitMtimeInvalidationAndExpiry(t *testing.T) {
 	if err := json.Unmarshal(rawCache, &cf); err != nil || cf.Version != storageCacheVersion {
 		t.Fatalf("invalid storage-cache.json: err=%v cf=%+v", err, cf)
 	}
-	if _, ok := cf.Dirs[jsonlDir]; !ok {
-		t.Fatalf("expected .jsonl-named directory %q to be memoized in storage-cache.json", jsonlDir)
+	dirCache := loadStorageDirs(filepath.Join(stateDir, "storage-dirs.bin.zst"))
+	if dirCache == nil {
+		t.Fatalf("expected storage-dirs.bin.zst to exist and decode cleanly")
+	}
+	if _, ok := dirCache.Dirs[jsonlDir]; !ok {
+		t.Fatalf("expected .jsonl-named directory %q to be memoized in storage-dirs.bin.zst", jsonlDir)
 	}
 
 	// 2. Append in-place to p1/a.jsonl while keeping p1's dir mtime unchanged:
@@ -806,12 +810,20 @@ func TestScanAgentStorageCacheHitMtimeInvalidationAndExpiry(t *testing.T) {
 		t.Fatalf("after p2 mtime change = (%d files, %d bytes), want (5, 4600)", rep3.TotalFiles, rep3.TotalBytes)
 	}
 
-	// 4. Advance clock past storageCacheTTL: expiry forces full re-walk and picks
-	// up the 500 in-place bytes appended to p1/a.jsonl earlier.
+	// 4. Advance clock past storageCacheTTL (60s): report TTL expires, while
+	// 24h dir memos remain valid and avoid a full 200k-file re-walk.
 	curNow = curNow.Add(61 * time.Second)
+	rep4a := ScanAgentStorage(home, 10000)
+	if rep4a.TotalFiles != 5 || rep4a.TotalBytes != 4600 {
+		t.Fatalf("past report TTL within dir-memo TTL = (%d files, %d bytes), want (5, 4600)", rep4a.TotalFiles, rep4a.TotalBytes)
+	}
+
+	// 4b. Advance clock past storageDirMemoTTL (24h): dir-memo expiry forces a
+	// full re-walk and picks up the 500 in-place bytes appended to p1/a.jsonl.
+	curNow = curNow.Add(storageDirMemoTTL + time.Second)
 	rep4 := ScanAgentStorage(home, 10000)
 	if rep4.TotalFiles != 5 || rep4.TotalBytes != 5100 {
-		t.Fatalf("after TTL expiry = (%d files, %d bytes), want (5, 5100)", rep4.TotalFiles, rep4.TotalBytes)
+		t.Fatalf("after dir-memo TTL expiry = (%d files, %d bytes), want (5, 5100)", rep4.TotalFiles, rep4.TotalBytes)
 	}
 
 	// 5. Remove .jsonl-named directory and ensure mtime invalidation drops it.
@@ -876,8 +888,12 @@ func TestScanAgentStorageDoesNotCacheReportWhenContributingDirsTrimmed(t *testin
 	if err := json.Unmarshal(raw, &cf); err != nil {
 		t.Fatalf("unmarshal cache: %v", err)
 	}
-	if len(cf.Dirs) > 3 {
-		t.Fatalf("expected Dirs trimmed to <=3, got %d", len(cf.Dirs))
+	dirCache := loadStorageDirs(filepath.Join(stateDir, "storage-dirs.bin.zst"))
+	if dirCache == nil {
+		t.Fatal("expected storage-dirs.bin.zst to exist")
+	}
+	if len(dirCache.Dirs) > 3 {
+		t.Fatalf("expected Dirs trimmed to <=3, got %d", len(dirCache.Dirs))
 	}
 	if len(cf.Reports) != 0 {
 		t.Fatalf("expected no report snapshot cached when contributing dirs were trimmed, got %+v", cf.Reports)
@@ -887,13 +903,13 @@ func TestScanAgentStorageDoesNotCacheReportWhenContributingDirsTrimmed(t *testin
 	// remain unchanged, yet ScanAgentStorage must observe the new file.
 	var evictedLeaf string
 	for _, d := range leafDirs {
-		if _, ok := cf.Dirs[d]; !ok {
+		if _, ok := dirCache.Dirs[d]; !ok {
 			evictedLeaf = d
 			break
 		}
 	}
 	if evictedLeaf == "" {
-		t.Fatalf("expected at least one leaf dir to be evicted from cf.Dirs=%v", cf.Dirs)
+		t.Fatalf("expected at least one leaf dir to be evicted from dirCache.Dirs=%v", dirCache.Dirs)
 	}
 	writeSizedFile(t, filepath.Join(evictedLeaf, "b.jsonl"), 250)
 
@@ -904,21 +920,30 @@ func TestScanAgentStorageDoesNotCacheReportWhenContributingDirsTrimmed(t *testin
 	}
 
 	// Also verify tryCachedStorageReport refuses to serve a report snapshot if
-	// any of its contributing Dirs are missing from cf.Dirs.
+	// any of its contributing Dirs are missing from the dir cache.
 	specs := agentStorageSpecs(home)
 	sig := buildStorageSpecsSignature(home, 10000, specs)
 	fakeCache := &storageCacheFile{
 		Version: storageCacheVersion,
-		Dirs:    map[string]storageDirMemo{},
 		Reports: map[string]storageReportMemo{
 			sig: {
-				Report:   AgentStorageReport{TotalFiles: 999, TotalBytes: 99999},
-				Dirs:     map[string]int64{leafDirs[0]: 123},
+				Report: AgentStorageReport{TotalFiles: 999, TotalBytes: 99999},
+				Agents: map[string]storageAgentReportMemo{
+					"claude": {
+						Paths:    specs[0].paths,
+						Entry:    AgentStorageEntry{Agent: "claude", Files: 999, Bytes: 99999, Paths: specs[0].paths},
+						HasEntry: true,
+						DirCount: 1,
+						DirHash:  storageDirEntryHash(leafDirs[0], 123),
+						Complete: true,
+					},
+				},
 				CachedAt: curNow.Unix(),
 			},
 		},
 	}
-	if _, hit := tryCachedStorageReport(fakeCache, sig, specs, 2, curNow.Unix(), 60); hit {
+	emptyDirs := &storageDirCache{Dirs: map[string]storageDirMemo{}}
+	if _, hit := tryCachedStorageReport(fakeCache, emptyDirs, sig, specs, 2, curNow.Unix(), 60, 86400); hit {
 		t.Fatal("expected tryCachedStorageReport to reject snapshot with evicted dir dependency")
 	}
 }
@@ -1047,10 +1072,7 @@ func BenchmarkScanAgentStorageCached(b *testing.B) {
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
 			b.StopTimer()
-			storageCacheMu.Lock()
-			storageCacheMemData = nil
-			storageCacheMemInfo = nil
-			storageCacheMu.Unlock()
+			resetStorageCacheMemForTest()
 			b.StartTimer()
 			rep := ScanAgentStorage(home, 200000)
 			if rep.TotalFiles != 5000 {
