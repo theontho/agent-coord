@@ -258,12 +258,15 @@ func sshArgv(alias string) []string {
 	if app != nil {
 		environ = app.Environ
 	}
-	controlPath := sshControlPath(runtime.GOOS, alias, sshRuntimeDir(environ), os.Getuid(), ensurePrivateControlDir)
+	controlPath := sshControlPath(runtime.GOOS, alias, sshRuntimeDir(runtime.GOOS, environ), os.Getuid(), ensurePrivateControlDir)
 	return sshArgvWithOptions(runtime.GOOS, alias, controlPath)
 }
 
-func sshRuntimeDir(environ []string) string {
-	if dir, ok := lookupEnv(environ, "XDG_RUNTIME_DIR"); ok && dir != "" && filepath.IsAbs(dir) {
+func sshRuntimeDir(goos string, environ []string) string {
+	if goos == "windows" {
+		return os.TempDir()
+	}
+	if dir, ok := lookupEnv(environ, "XDG_RUNTIME_DIR"); ok && strings.HasPrefix(dir, "/") {
 		return dir
 	}
 	return os.TempDir()

@@ -1091,11 +1091,14 @@ func TestSSHArgvMultiplexingPOSIXAndWindows(t *testing.T) {
 	if disabled := sshControlPath("darwin", "worker", tooLong, 501, func(string) bool { return false }); disabled != "" {
 		t.Fatalf("expected empty ControlPath when ensureDir rejects, got %q", disabled)
 	}
-	if dir := sshRuntimeDir([]string{"XDG_RUNTIME_DIR=/run/user/1000"}); dir != "/run/user/1000" {
+	if dir := sshRuntimeDir("linux", []string{"XDG_RUNTIME_DIR=/run/user/1000"}); dir != "/run/user/1000" {
 		t.Fatalf("sshRuntimeDir = %q, want /run/user/1000", dir)
 	}
-	if dir := sshRuntimeDir([]string{"XDG_RUNTIME_DIR=relative"}); dir != os.TempDir() {
+	if dir := sshRuntimeDir("linux", []string{"XDG_RUNTIME_DIR=relative"}); dir != os.TempDir() {
 		t.Fatalf("relative XDG_RUNTIME_DIR should fall back to os.TempDir(), got %q", dir)
+	}
+	if dir := sshRuntimeDir("windows", []string{"XDG_RUNTIME_DIR=/run/user/1000"}); dir != os.TempDir() {
+		t.Fatalf("windows sshRuntimeDir = %q, want os.TempDir()", dir)
 	}
 }
 
