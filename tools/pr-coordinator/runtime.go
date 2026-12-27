@@ -110,6 +110,17 @@ func runCmdOpts(ctx context.Context, argv []string, o CmdOpts, stdout, stderr io
 		ctx, cancel = context.WithTimeout(ctx, o.Timeout)
 		defer cancel()
 	}
+	if o.Input == "" && o.Stdin == nil {
+		if code, handled, err := tryGhAPIHTTP(ctx, argv, stdout, stderr); handled {
+			if err != nil {
+				if errors.Is(err, context.DeadlineExceeded) {
+					return code, &TimeoutError{Argv: argv, Timeout: o.Timeout}
+				}
+				return code, fmt.Errorf("%s: %w", argv[0], err)
+			}
+			return code, nil
+		}
+	}
 	c := &Cmd{Args: argv, Dir: o.Dir, Stdout: stdout, Stderr: stderr, NewSession: o.Group}
 	if o.Input != "" {
 		c.Stdin = strings.NewReader(o.Input)
