@@ -28,10 +28,16 @@ type priceEntry struct {
 	from     string
 }
 
+type priceExactKey struct {
+	provider string
+	model    string
+}
+
 // PriceTable holds model pricing and multipliers loaded from the embedded
 // usage_prices.toml, optional cached live catalog, plus an optional user override file.
 type PriceTable struct {
 	Models              []priceEntry
+	exact               map[priceExactKey]int
 	Long                map[string]longPriceTier
 	CopilotUSDPerCredit float64
 	WebSearchUSD        float64
@@ -50,6 +56,7 @@ type PriceExtra struct {
 
 func defaultPriceTable() *PriceTable {
 	t := &PriceTable{
+		exact:               map[priceExactKey]int{},
 		Long:                map[string]longPriceTier{},
 		CopilotUSDPerCredit: 0.01,
 		WebSearchUSD:        0.01,
@@ -95,13 +102,24 @@ func (t *PriceTable) setModelPrice(provider, model string, rates PriceRates, fro
 		return
 	}
 	np := normalizeProvider(provider)
+	isExact := !strings.HasSuffix(nk, "*")
 	for j := range t.Models {
 		if t.Models[j].provider == np && t.Models[j].model == nk {
 			t.Models[j] = priceEntry{provider: np, model: nk, rates: rates, from: from}
+			if isExact && t.exact != nil {
+				t.exact[priceExactKey{np, nk}] = j
+			}
 			return
 		}
 	}
+	idx := len(t.Models)
 	t.Models = append(t.Models, priceEntry{provider: np, model: nk, rates: rates, from: from})
+	if isExact {
+		if t.exact == nil {
+			t.exact = map[priceExactKey]int{}
+		}
+		t.exact[priceExactKey{np, nk}] = idx
+	}
 }
 
 func (t *PriceTable) setLongTier(provider, model string, threshold int64, rates PriceRates) {
@@ -264,7 +282,16 @@ func (t *PriceTable) entryFor(provider, model string) (priceEntry, bool) {
 	if t == nil || nm == "" {
 		return priceEntry{}, false
 	}
+	return t.entryForNorm(normalizeProvider(provider), nm)
+}
+
+func (t *PriceTable) entryForNorm(np, nm string) (priceEntry, bool) {
 	matchProvider := func(wantProv string) (priceEntry, bool) {
+		if t.exact != nil {
+			if idx, ok := t.exact[priceExactKey{wantProv, nm}]; ok && idx < len(t.Models) {
+				return t.Models[idx], true
+			}
+		}
 		var best priceEntry
 		bestRank := -1
 		for _, e := range t.Models {
@@ -289,7 +316,7 @@ func (t *PriceTable) entryFor(provider, model string) (priceEntry, bool) {
 		}
 		return best, bestRank >= 0
 	}
-	if np := normalizeProvider(provider); np != "" {
+	if np != "" {
 		if e, ok := matchProvider(np); ok {
 			return e, true
 		}
@@ -298,8 +325,15 @@ func (t *PriceTable) entryFor(provider, model string) (priceEntry, bool) {
 }
 
 func (t *PriceTable) longTierFor(provider, entryModel string) (longPriceTier, bool) {
-	if np := normalizeProvider(provider); np != "" {
-		if tier, ok := t.Long[longTierKey(np, entryModel)]; ok {
+	return t.longTierForNorm(normalizeProvider(provider), entryModel)
+}
+
+func (t *PriceTable) longTierForNorm(np, entryModel string) (longPriceTier, bool) {
+	if len(t.Long) == 0 {
+		return longPriceTier{}, false
+	}
+	if np != "" {
+		if tier, ok := t.Long[np+"|"+entryModel]; ok {
 			return tier, true
 		}
 	}
@@ -362,34 +396,44 @@ type EstimatedCost struct {
 }
 
 func (t *PriceTable) partFor(provider, model string, u TokenUsage, extra PriceExtra) EstimatePart {
-	np := normalizeProvider(provider)
-	cw1h := min(max(extra.CacheWrite1h, 0), u.CacheWrite)
-	p := EstimatePart{Provider: np, Model: model, USOnly: extra.USOnly, Fast: extra.Fast, Input: u.Input, Output: u.Output,
-		CacheRead: u.CacheRead, CacheWrite5m: u.CacheWrite - cw1h, CacheWrite1h: cw1h, WebSearches: max(extra.WebSearches, 0)}
-	if e, ok := t.entryFor(np, model); ok {
-		tier, ok := t.longTierFor(np, e.model)
-		p.Long = ok && u.Input+u.CacheRead+u.CacheWrite > tier.threshold
-	}
+	p, _, _ := t.partForNorm(normalizeProvider(provider), normModelKey(model), model, u, extra)
 	return p
+}
+
+func (t *PriceTable) partForNorm(np, nm, rawModel string, u TokenUsage, extra PriceExtra) (EstimatePart, PriceRates, bool) {
+	cw1h := min(max(extra.CacheWrite1h, 0), u.CacheWrite)
+	p := EstimatePart{
+		Provider:     np,
+		Model:        rawModel,
+		USOnly:       extra.USOnly,
+		Fast:         extra.Fast,
+		Input:        u.Input,
+		Output:       u.Output,
+		CacheRead:    u.CacheRead,
+		CacheWrite5m: u.CacheWrite - cw1h,
+		CacheWrite1h: cw1h,
+		WebSearches:  max(extra.WebSearches, 0),
+	}
+	if t == nil || nm == "" {
+		return p, PriceRates{}, false
+	}
+	e, hasEntry := t.entryForNorm(np, nm)
+	if !hasEntry {
+		return p, PriceRates{}, false
+	}
+	rates := e.rates
+	if tier, ok := t.longTierForNorm(np, e.model); ok && u.Input+u.CacheRead+u.CacheWrite > tier.threshold {
+		p.Long = true
+		rates = tier.rates
+	}
+	return p, rates, true
 }
 
 func (t *PriceTable) partCost(p EstimatePart) (float64, bool) {
 	return t.partCostWithFallback(p, "")
 }
 
-func (t *PriceTable) partCostWithFallback(p EstimatePart, fallbackProvider string) (float64, bool) {
-	prov := p.Provider
-	if prov == "" {
-		prov = fallbackProvider
-	}
-	e, ok := t.entryFor(prov, p.Model)
-	if !ok {
-		return 0, false
-	}
-	r := e.rates
-	if tier, ok := t.longTierFor(prov, e.model); ok && p.Long {
-		r = tier.rates
-	}
+func (t *PriceTable) calcPartCost(r PriceRates, p EstimatePart) (float64, bool) {
 	usd := (float64(p.Input)*r[0] +
 		float64(p.Output)*r[1] +
 		float64(p.CacheRead)*r[2] +
@@ -408,6 +452,22 @@ func (t *PriceTable) partCostWithFallback(p EstimatePart, fallbackProvider strin
 	return usd, true
 }
 
+func (t *PriceTable) partCostWithFallback(p EstimatePart, fallbackProvider string) (float64, bool) {
+	prov := p.Provider
+	if prov == "" {
+		prov = fallbackProvider
+	}
+	e, ok := t.entryFor(prov, p.Model)
+	if !ok {
+		return 0, false
+	}
+	r := e.rates
+	if tier, ok := t.longTierFor(prov, e.model); ok && p.Long {
+		r = tier.rates
+	}
+	return t.calcPartCost(r, p)
+}
+
 // setEstimate sets the cost of one call whose log has none. The call is
 // recorded also when the table lacks the model, so that a price added later
 // applies to it.
@@ -416,13 +476,147 @@ func (t *PriceTable) setEstimate(us *TokenUsage, model string, extra PriceExtra)
 }
 
 func (t *PriceTable) setEstimateWithProvider(us *TokenUsage, provider, model string, extra PriceExtra) {
-	if t == nil || normModelKey(model) == "" {
+	if t == nil {
 		return
 	}
-	p := t.partFor(provider, model, *us, extra)
-	us.Est = &EstimatedCost{Parts: []EstimatePart{p}}
-	if c, ok := t.partCost(p); ok {
-		us.Cost = &c
+	nm := normModelKey(model)
+	if nm == "" {
+		return
+	}
+	np := normalizeProvider(provider)
+	p, rates, hasEntry := t.partForNorm(np, nm, model, *us, extra)
+	// Allocate EstimatedCost and its 1-element Parts backing array together.
+	var block struct {
+		est  EstimatedCost
+		part [1]EstimatePart
+	}
+	block.part[0] = p
+	block.est.Parts = block.part[:]
+	us.Est = &block.est
+	if hasEntry {
+		if c, ok := t.calcPartCost(rates, p); ok {
+			us.Cost = &c
+		}
+	}
+}
+
+func cloneEstimatedCost(src *EstimatedCost) *EstimatedCost {
+	if src == nil {
+		return nil
+	}
+	cp := &EstimatedCost{
+		Parts: append([]EstimatePart(nil), src.Parts...),
+	}
+	if src.Fixed != nil {
+		v := *src.Fixed
+		cp.Fixed = &v
+	}
+	return cp
+}
+
+func cloneTokenUsageWithEst(src TokenUsage) TokenUsage {
+	if src.Cost != nil {
+		v := *src.Cost
+		src.Cost = &v
+	}
+	src.Est = cloneEstimatedCost(src.Est)
+	return src
+}
+
+// addOwned adds o into u, mutating u.Est and u.Cost in place. Caller must
+// ensure u does not share u.Est or u.Cost with any other TokenUsage copy;
+// if takeEst is true, o.Est and o.Cost may be transferred directly when u
+// does not already hold them.
+func (u *TokenUsage) addOwned(o TokenUsage, takeEst bool) {
+	u.Input += o.Input
+	u.Output += o.Output
+	u.CacheRead += o.CacheRead
+	u.CacheWrite += o.CacheWrite
+	u.Reasoning += o.Reasoning
+	u.Turns += o.Turns
+
+	if u.Est == nil && o.Est == nil {
+		if o.Cost != nil {
+			if u.Cost == nil {
+				if takeEst {
+					u.Cost = o.Cost
+				} else {
+					v := *o.Cost
+					u.Cost = &v
+				}
+			} else {
+				*u.Cost += *o.Cost
+			}
+		}
+		return
+	}
+
+	if u.Est == nil {
+		// o.Est != nil; preserve any pre-existing u.Cost as Fixed.
+		var fixed *float64
+		if u.Cost != nil {
+			v := *u.Cost
+			fixed = &v
+		}
+		if takeEst {
+			u.Est = o.Est
+		} else {
+			u.Est = cloneEstimatedCost(o.Est)
+		}
+		if fixed != nil {
+			if u.Est.Fixed == nil {
+				u.Est.Fixed = fixed
+			} else {
+				*u.Est.Fixed += *fixed
+			}
+		}
+	} else if o.Est == nil {
+		if o.Cost != nil {
+			if u.Est.Fixed == nil {
+				v := *o.Cost
+				u.Est.Fixed = &v
+			} else {
+				*u.Est.Fixed += *o.Cost
+			}
+		}
+	} else {
+		if o.Est.Fixed != nil {
+			if u.Est.Fixed == nil {
+				v := *o.Est.Fixed
+				u.Est.Fixed = &v
+			} else {
+				*u.Est.Fixed += *o.Est.Fixed
+			}
+		}
+	parts:
+		for _, p := range o.Est.Parts {
+			for i := range u.Est.Parts {
+				q := &u.Est.Parts[i]
+				if q.Provider == p.Provider && q.Model == p.Model && q.Long == p.Long && q.USOnly == p.USOnly && q.Fast == p.Fast {
+					q.Input += p.Input
+					q.Output += p.Output
+					q.CacheRead += p.CacheRead
+					q.CacheWrite5m += p.CacheWrite5m
+					q.CacheWrite1h += p.CacheWrite1h
+					q.WebSearches += p.WebSearches
+					continue parts
+				}
+			}
+			u.Est.Parts = append(u.Est.Parts, p)
+		}
+	}
+
+	if o.Cost != nil {
+		if u.Cost == nil {
+			if takeEst {
+				u.Cost = o.Cost
+			} else {
+				v := *o.Cost
+				u.Cost = &v
+			}
+		} else {
+			*u.Cost += *o.Cost
+		}
 	}
 }
 

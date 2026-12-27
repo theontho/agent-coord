@@ -138,8 +138,9 @@ type ParseCtx struct {
 
 // ParseOut collects events and local limits parsed from a batch of lines.
 type ParseOut struct {
-	Events []UsageEvent
-	Limits []LocalLimit
+	Events   []UsageEvent
+	Limits   []LocalLimit
+	sumOwned bool
 }
 
 // SeenResponses deduplicates Claude responses across streaming lines, forked
@@ -477,7 +478,11 @@ func emitUsageWithProvider(ctx *ParseCtx, out *ParseOut, ts int64, provider, mod
 		p = normalizeProvider(ctx.Provider)
 	}
 	setNonEmpty(&ctx.Model, model)
-	ctx.Sum.Add(u)
+	if !out.sumOwned {
+		ctx.Sum = cloneTokenUsageWithEst(ctx.Sum)
+		out.sumOwned = true
+	}
+	ctx.Sum.addOwned(u, false)
 	updateSpan(ctx, ts)
 	out.Events = append(out.Events, UsageEvent{TS: ts, Provider: p, Model: ctx.Model, Usage: u})
 }
@@ -832,13 +837,27 @@ func parseClaudeLine(line []byte, ctx *ParseCtx, seen *SeenResponses, prices *Pr
 	}
 	deferredKey := ""
 	if msgID.len()+requestID.len() > 0 {
-		key := msgID.str() + "/" + requestID.str()
+		var key string
+		if !msgID.escaped && !requestID.escaped && len(msgID.raw)+1+len(requestID.raw) <= 128 {
+			var kbuf [128]byte
+			n := copy(kbuf[:], msgID.raw)
+			kbuf[n] = '/'
+			n += 1 + copy(kbuf[n+1:], requestID.raw)
+			key = string(kbuf[:n])
+		} else {
+			key = msgID.str() + "/" + requestID.str()
+		}
 		if contains(ctx.LastIDs, key) {
 			return
 		}
-		ctx.LastIDs = append(ctx.LastIDs, key)
-		if len(ctx.LastIDs) > 8 {
-			ctx.LastIDs = ctx.LastIDs[len(ctx.LastIDs)-8:]
+		if len(ctx.LastIDs) == 8 {
+			copy(ctx.LastIDs, ctx.LastIDs[1:])
+			ctx.LastIDs[7] = key
+		} else {
+			ctx.LastIDs = append(ctx.LastIDs, key)
+			if len(ctx.LastIDs) > 8 {
+				ctx.LastIDs = ctx.LastIDs[len(ctx.LastIDs)-8:]
+			}
 		}
 		if seen != nil {
 			if !seen.First(key, ts) {
