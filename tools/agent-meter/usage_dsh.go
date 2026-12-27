@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/klauspost/compress/zstd"
 )
@@ -584,31 +585,52 @@ func readDSHFramesFromOffset(path string, startOffset int64) ([]dshRawFrame, boo
 	return frames, true
 }
 
-// readDSHLogLines reads and (when .zstd) decompresses complete JSONL records
-// from a dsh session log, dropping any unfinished trailing line or torn frame.
-func readDSHLogLines(path string) ([][]byte, bool) {
+// readDSHLogBytesReuse reads and (when .zstd) decompresses a dsh session log
+// into buf, reusing *dec and chunk across calls when provided. The returned
+// slice aliases buf.Bytes() until the next call.
+func readDSHLogBytesReuse(path string, dec **zstd.Decoder, buf *bytes.Buffer, chunk []byte) ([]byte, bool) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, false
 	}
 	defer f.Close()
 
-	var data []byte
+	if buf == nil {
+		buf = &bytes.Buffer{}
+	} else {
+		buf.Reset()
+	}
+
 	if strings.HasSuffix(path, ".zstd") {
-		dec, err := getDSHZstdDecoder()
-		if err != nil {
-			return nil, false
+		var d *zstd.Decoder
+		if dec != nil && *dec != nil {
+			d = *dec
+			if err := d.Reset(f); err != nil {
+				return nil, false
+			}
+		} else {
+			var cerr error
+			d, cerr = getDSHZstdDecoder()
+			if cerr != nil {
+				return nil, false
+			}
+			if err := d.Reset(f); err != nil {
+				putDSHZstdDecoder(d)
+				return nil, false
+			}
+			if dec != nil {
+				*dec = d
+			} else {
+				defer putDSHZstdDecoder(d)
+			}
 		}
-		defer putDSHZstdDecoder(dec)
-		if err := dec.Reset(f); err != nil {
-			return nil, false
+		if len(chunk) == 0 {
+			chunkPtr := dshChunkPool.Get().(*[]byte)
+			chunk = *chunkPtr
+			defer dshChunkPool.Put(chunkPtr)
 		}
-		var buf bytes.Buffer
-		chunkPtr := dshChunkPool.Get().(*[]byte)
-		chunk := *chunkPtr
-		defer dshChunkPool.Put(chunkPtr)
 		for {
-			n, rerr := dec.Read(chunk)
+			n, rerr := d.Read(chunk)
 			if n > 0 {
 				if buf.Len()+n > dshMaxLogBytes {
 					return nil, false
@@ -623,15 +645,36 @@ func readDSHLogLines(path string) ([][]byte, bool) {
 				break
 			}
 		}
-		data = buf.Bytes()
-	} else {
-		raw, err := io.ReadAll(io.LimitReader(f, dshMaxLogBytes+1))
-		if err != nil || len(raw) > dshMaxLogBytes {
+		return buf.Bytes(), true
+	}
+	if fi, serr := f.Stat(); serr == nil {
+		if fi.Size() > dshMaxLogBytes {
 			return nil, false
 		}
-		data = raw
+		if fi.Size() > 0 && int64(buf.Cap()) < fi.Size() {
+			buf.Grow(int(fi.Size()))
+		}
 	}
+	n, err := io.Copy(buf, io.LimitReader(f, dshMaxLogBytes+1))
+	if err != nil || n > dshMaxLogBytes {
+		return nil, false
+	}
+	return buf.Bytes(), true
+}
 
+// readDSHLogBytes reads and (when .zstd) decompresses a dsh session log into
+// raw bytes, keeping any valid decompressed prefix before a torn trailing frame.
+func readDSHLogBytes(path string) ([]byte, bool) {
+	return readDSHLogBytesReuse(path, nil, nil, nil)
+}
+
+// readDSHLogLines reads and (when .zstd) decompresses complete JSONL records
+// from a dsh session log, dropping any unfinished trailing line or torn frame.
+func readDSHLogLines(path string) ([][]byte, bool) {
+	data, ok := readDSHLogBytes(path)
+	if !ok {
+		return nil, false
+	}
 	rawLines := bytes.Split(data, []byte("\n"))
 	if len(rawLines) <= 1 {
 		return nil, true
@@ -1327,10 +1370,136 @@ func frTrailingPending(frames []dshRawFrame) bool {
 	return len(frames) > 0 && frames[len(frames)-1].hasPendingTail
 }
 
-func emitDSHParsedSlotsFrom(parsed dshParsedLog, startSlot int, fallbackTS int64, ctx *ParseCtx, prices *PriceTable, genCache *OpenRouterGenCache, out *ParseOut) {
+func cloneCostPtr(c *float64) *float64 {
+	if c == nil {
+		return nil
+	}
+	v := *c
+	return &v
+}
+
+func reconcileTokenUsageReceipt(u *TokenUsage, fallbackProvider string, part EstimatePart, estCost *float64, actualCost float64, prices *PriceTable) {
+	if u == nil {
+		return
+	}
+	if u.Est != nil {
+		u.Est = cloneEstimatedCost(u.Est)
+		removedPart := false
+		for i := range u.Est.Parts {
+			q := &u.Est.Parts[i]
+			if q.Provider == part.Provider && q.Model == part.Model && q.Long == part.Long && q.USOnly == part.USOnly && q.Fast == part.Fast &&
+				q.Input >= part.Input && q.Output >= part.Output && q.CacheRead >= part.CacheRead &&
+				q.CacheWrite5m >= part.CacheWrite5m && q.CacheWrite1h >= part.CacheWrite1h && q.WebSearches >= part.WebSearches {
+				q.Input -= part.Input
+				q.Output -= part.Output
+				q.CacheRead -= part.CacheRead
+				q.CacheWrite5m -= part.CacheWrite5m
+				q.CacheWrite1h -= part.CacheWrite1h
+				q.WebSearches -= part.WebSearches
+				if q.Input == 0 && q.Output == 0 && q.CacheRead == 0 && q.CacheWrite5m == 0 && q.CacheWrite1h == 0 && q.WebSearches == 0 {
+					u.Est.Parts = append(u.Est.Parts[:i], u.Est.Parts[i+1:]...)
+				}
+				removedPart = true
+				break
+			}
+		}
+		if u.Est.Fixed == nil {
+			v := actualCost
+			u.Est.Fixed = &v
+		} else {
+			*u.Est.Fixed += actualCost
+		}
+		if len(u.Est.Parts) == 0 {
+			u.Cost = u.Est.Fixed
+			u.Est = nil
+			return
+		}
+		if removedPart && prices != nil {
+			prices.repriceWithProvider(u, fallbackProvider)
+			return
+		}
+		base := 0.0
+		if u.Cost != nil {
+			base = *u.Cost
+		}
+		if estCost != nil {
+			base = max(0.0, base-*estCost)
+		}
+		v := base + actualCost
+		u.Cost = &v
+		return
+	}
+	base := 0.0
+	if u.Cost != nil {
+		base = *u.Cost
+	}
+	if estCost != nil {
+		base = max(0.0, base-*estCost)
+	}
+	v := base + actualCost
+	u.Cost = &v
+}
+
+func (u *UsageTracker) reconcilePendingOpenRouterLocked(cutoff, now int64) {
+	if len(u.state.PendingOpenRouter) == 0 {
+		return
+	}
+	genCache := readOpenRouterGenCache(openRouterGenCachePathForState(u.opts.StatePath))
+	u.reconcilePendingOpenRouterWithCacheLocked(genCache, cutoff)
+}
+
+func (u *UsageTracker) reconcilePendingOpenRouterWithCacheLocked(genCache *OpenRouterGenCache, cutoff int64) {
+	if len(u.state.PendingOpenRouter) == 0 {
+		return
+	}
+	for id, p := range u.state.PendingOpenRouter {
+		if p == nil || (p.TS > 0 && p.TS < cutoff) {
+			delete(u.state.PendingOpenRouter, id)
+			u.dirty = true
+			continue
+		}
+		if genCache == nil {
+			continue
+		}
+		rec, ok := genCache.Entries[id]
+		if !ok {
+			continue
+		}
+		bts := p.TS - (p.TS % usageBucketSec)
+		if !u.coldLoaded && u.coldFileInfo != nil && (u.coldCutoff == 0 || bts < u.coldCutoff) {
+			u.ensureColdLoadedLocked()
+		}
+		if b := u.state.Buckets[p.BucketKey]; b != nil {
+			reconcileTokenUsageReceipt(&b.Usage, b.Provider, p.Part, p.EstCost, rec.TotalCost, u.prices)
+			if u.coldCutoff > 0 && bts < u.coldCutoff {
+				u.coldDirty = true
+				u.coldRollup.valid = false
+			}
+		}
+		if tf := u.state.Files[p.FilePath]; tf != nil {
+			reconcileTokenUsageReceipt(&tf.Ctx.Sum, tf.Ctx.Provider, p.Part, p.EstCost, rec.TotalCost, u.prices)
+		}
+		delete(u.state.PendingOpenRouter, id)
+		u.dirty = true
+	}
+	if len(u.state.PendingOpenRouter) == 0 {
+		u.state.PendingOpenRouter = nil
+	}
+}
+
+type dshPendingSlotRecord struct {
+	eventIdx int
+	genID    string
+	reqModel string
+	part     EstimatePart
+	estCost  *float64
+}
+
+func emitDSHParsedSlotsFrom(parsed dshParsedLog, startSlot int, fallbackTS int64, ctx *ParseCtx, prices *PriceTable, genCache *OpenRouterGenCache, out *ParseOut) []dshPendingSlotRecord {
 	if startSlot < 0 {
 		startSlot = 0
 	}
+	var unresolved []dshPendingSlotRecord
 	for i := startSlot; i < parsed.emitLimit; i++ {
 		s := parsed.slots[i]
 		ctx.Seq++
@@ -1338,32 +1507,55 @@ func emitDSHParsedSlotsFrom(parsed dshParsedLog, startSlot int, fallbackTS int64
 			continue
 		}
 		us := s.usage
+		resolved := false
 		if s.genID != "" && genCache != nil {
 			if rec, ok := genCache.Entries[s.genID]; ok {
 				us.Cost = optCost(rec.TotalCost, true)
+				resolved = true
 			}
 		}
 		if us.Cost == nil {
 			prices.setEstimateWithProvider(&us, s.provider, s.model, PriceExtra{})
 		}
+		var part EstimatePart
+		if us.Est != nil && len(us.Est.Parts) > 0 {
+			part = us.Est.Parts[0]
+		}
+		estCost := cloneCostPtr(us.Cost)
 		ts := s.ts
 		if ts == 0 {
 			ts = fallbackTS
 		}
+		evIdx := len(out.Events)
 		emitUsageWithProvider(ctx, out, ts, s.provider, s.model, us)
+		if s.genID != "" && !resolved && len(out.Events) > evIdx {
+			unresolved = append(unresolved, dshPendingSlotRecord{
+				eventIdx: evIdx,
+				genID:    s.genID,
+				reqModel: s.model,
+				part:     part,
+				estCost:  estCost,
+			})
+		}
 	}
+	return unresolved
 }
 
 func (u *UsageTracker) scanDSHLocked(cutoff, now int64) {
 	u.ensureLoaded()
+	if !u.isStage && len(u.state.PendingOpenRouter) > 0 {
+		u.reconcilePendingOpenRouterLocked(cutoff, now)
+	}
 	home := u.dshHome()
 	logs := discoverDSHSessionLogs(filepath.Join(home, "sessions"))
-	if len(logs) == 0 {
+	if len(logs) == 0 && len(u.state.PendingOpenRouter) == 0 {
 		return
 	}
-	customProviders := loadDSHCustomProviders(home)
+	var customProviders map[string]string
+	if len(logs) > 0 {
+		customProviders = loadDSHCustomProviders(home)
+	}
 	genCachePath := openRouterGenCachePathForState(u.opts.StatePath)
-	genCache := readOpenRouterGenCache(genCachePath)
 
 	var pending []pendingDSHFile
 	var dshIndex map[string]string
@@ -1455,12 +1647,16 @@ func (u *UsageTracker) scanDSHLocked(cutoff, now int64) {
 			incremental: true,
 		})
 	}
-	if len(pending) == 0 {
+	if len(pending) == 0 && len(u.state.PendingOpenRouter) == 0 {
 		return
 	}
 
-	if u.opts.AllowNetPriceRefresh {
-		// Resolve newest pending OpenRouter generation IDs first (bounded per scan).
+	genCache := readOpenRouterGenCache(genCachePath)
+
+	if u.opts.AllowNetPriceRefresh && !openRouterGenCircuitOpen(genCache, now) {
+		// Resolve newest pending OpenRouter generation IDs asynchronously so slow or
+		// failing networks never stall Scan(), while still allowing fast/cached
+		// responses to apply immediately within a tiny bounded inline grace window.
 		order := make([]int, len(pending))
 		for i := range order {
 			order[i] = i
@@ -1469,13 +1665,15 @@ func (u *UsageTracker) scanDSHLocked(cutoff, now int64) {
 			return pending[order[i]].mtimeNS > pending[order[j]].mtimeNS
 		})
 		var reqs []openRouterGenReq
+		seenReq := map[string]bool{}
 		for _, idx := range order {
 			p := &pending[idx]
 			start := max(0, p.skipSlots)
 			for j := p.parsed.emitLimit - 1; j >= start; j-- {
 				s := p.parsed.slots[j]
-				if s.counted && s.genID != "" {
-					if _, ok := genCache.Entries[s.genID]; !ok {
+				if s.counted && s.genID != "" && !seenReq[s.genID] {
+					seenReq[s.genID] = true
+					if !openRouterGenIsSuppressed(genCache, s.genID, now) {
 						reqs = append(reqs, openRouterGenReq{id: s.genID, requestedModel: s.model})
 						if len(reqs) >= openRouterGenMaxPerScan {
 							break
@@ -1487,14 +1685,47 @@ func (u *UsageTracker) scanDSHLocked(cutoff, now int64) {
 				break
 			}
 		}
-		if len(reqs) > 0 {
-			if resolved := resolveOpenRouterGenerations(genCache, reqs, openRouterGenMaxPerScan, now); resolved > 0 {
-				if genCachePath != "" {
-					_ = writeOpenRouterGenCache(genCachePath, genCache, now)
+		if len(reqs) < openRouterGenMaxPerScan && len(u.state.PendingOpenRouter) > 0 {
+			backlog := make([]*PendingOpenRouterCost, 0, len(u.state.PendingOpenRouter))
+			for _, p := range u.state.PendingOpenRouter {
+				if p != nil && p.GenID != "" && !seenReq[p.GenID] && (p.TS == 0 || p.TS >= cutoff) {
+					backlog = append(backlog, p)
 				}
-				if observed := deriveOpenRouterObservedRates(genCache, now); len(observed) > 0 && u.opts.CatalogPath != "" {
-					if updateCatalogObservedRates(u.opts.CatalogPath, observed) {
-						u.prices = loadPriceTableWithCatalog(u.opts.ConfigDir, u.opts.CatalogPath)
+			}
+			sort.Slice(backlog, func(i, j int) bool {
+				if backlog[i].TS != backlog[j].TS {
+					return backlog[i].TS > backlog[j].TS
+				}
+				return backlog[i].GenID < backlog[j].GenID
+			})
+			for _, p := range backlog {
+				seenReq[p.GenID] = true
+				if !openRouterGenIsSuppressed(genCache, p.GenID, now) {
+					reqs = append(reqs, openRouterGenReq{id: p.GenID, requestedModel: p.RequestedModel})
+					if len(reqs) >= openRouterGenMaxPerScan {
+						break
+					}
+				}
+			}
+		}
+		if len(reqs) > 0 {
+			if job, started := startOpenRouterGenResolveAsync(genCachePath, u.opts.CatalogPath, reqs, now); started && job != nil {
+				if openRouterGenInlineWait > 0 {
+					timer := time.NewTimer(openRouterGenInlineWait)
+					select {
+					case <-job.done:
+						timer.Stop()
+						for id, rec := range job.newEntries {
+							genCache.Entries[id] = rec
+						}
+						if job.updatedCatalog && u.opts.CatalogPath != "" {
+							u.prices = loadPriceTableWithCatalog(u.opts.ConfigDir, u.opts.CatalogPath)
+						}
+						if !u.isStage && len(u.state.PendingOpenRouter) > 0 {
+							u.reconcilePendingOpenRouterWithCacheLocked(genCache, cutoff)
+						}
+					case <-timer.C:
+						// Background goroutine continues safely on its own cache copy.
 					}
 				}
 			}
@@ -1504,7 +1735,7 @@ func (u *UsageTracker) scanDSHLocked(cutoff, now int64) {
 	for i := range pending {
 		p := &pending[i]
 		var out ParseOut
-		emitDSHParsedSlotsFrom(p.parsed, p.skipSlots, p.mtimeUnix, &p.ctx, u.prices, genCache, &out)
+		unresolved := emitDSHParsedSlotsFrom(p.parsed, p.skipSlots, p.mtimeUnix, &p.ctx, u.prices, genCache, &out)
 		tf := p.tf
 		if tf == nil {
 			tf = &TrackedFile{Kind: dshKind}
@@ -1516,20 +1747,59 @@ func (u *UsageTracker) scanDSHLocked(cutoff, now int64) {
 		tf.MtimeNS = p.mtimeNS
 		u.dirty = true
 
+		var unresolvedByEvent map[int]dshPendingSlotRecord
+		if len(unresolved) > 0 {
+			unresolvedByEvent = make(map[int]dshPendingSlotRecord, len(unresolved))
+			for _, rec := range unresolved {
+				unresolvedByEvent[rec.eventIdx] = rec
+			}
+		}
+
 		repo := repoLabel(tf.Ctx.Cwd)
-		for _, ev := range out.Events {
+		for idx, ev := range out.Events {
 			ts := ev.TS
 			if ts == 0 {
 				ts = p.mtimeUnix
 			}
 			if ts >= cutoff {
 				u.addBucketWithProviderLocked(ts, dshKind, ev.Provider, ev.Model, repo, ev.Usage)
+				if rec, ok := unresolvedByEvent[idx]; ok {
+					bts := ts - (ts % usageBucketSec)
+					bModel := ev.Model
+					if bModel == "" {
+						bModel = "unknown"
+					}
+					bRepo := repo
+					if bRepo == "" {
+						bRepo = "unknown"
+					}
+					bProv := providerFor(dshKind, ev.Provider, bModel)
+					bKey := bucketKeyWithProvider(bts, dshKind, bProv, bModel, bRepo)
+					if u.state.PendingOpenRouter == nil {
+						u.state.PendingOpenRouter = make(map[string]*PendingOpenRouterCost)
+					}
+					u.state.PendingOpenRouter[rec.genID] = &PendingOpenRouterCost{
+						GenID:          rec.genID,
+						TS:             ts,
+						FilePath:       p.path,
+						BucketKey:      bKey,
+						Provider:       bProv,
+						Model:          bModel,
+						RequestedModel: rec.reqModel,
+						Part:           rec.part,
+						EstCost:        rec.estCost,
+					}
+				}
 			}
 		}
 	}
 }
 
 func collectRecentDSHOpenRouterGenIDs(dshHome string, limit int) []openRouterGenReq {
+	return collectRecentDSHOpenRouterGenIDsAt(dshHome, limit, 0)
+}
+
+func collectRecentDSHOpenRouterGenIDsAt(dshHome string, limit int, now int64) []openRouterGenReq {
 	if limit <= 0 || strings.TrimSpace(dshHome) == "" {
 		return nil
 	}
@@ -1537,30 +1807,60 @@ func collectRecentDSHOpenRouterGenIDs(dshHome string, limit int) []openRouterGen
 	if len(logs) == 0 {
 		return nil
 	}
+	if now <= 0 {
+		now = time.Now().Unix()
+	}
+	cutoffUnix := now - openRouterGenObservedDays*86400
 	type logInfo struct {
 		path    string
 		mtimeNS int64
 	}
 	ranked := make([]logInfo, 0, len(logs))
 	for _, p := range logs {
-		if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
+		if fi, err := os.Stat(p); err == nil && !fi.IsDir() && fi.ModTime().Unix() >= cutoffUnix {
 			ranked = append(ranked, logInfo{path: p, mtimeNS: fi.ModTime().UnixNano()})
 		}
+	}
+	if len(ranked) == 0 {
+		return nil
 	}
 	sort.Slice(ranked, func(i, j int) bool {
 		return ranked[i].mtimeNS > ranked[j].mtimeNS
 	})
+	if len(ranked) > openRouterGenMaxScanFiles {
+		ranked = ranked[:openRouterGenMaxScanFiles]
+	}
 
-	customProviders := loadDSHCustomProviders(dshHome)
+	var customProviders map[string]string
 	var reqs []openRouterGenReq
 	seen := map[string]bool{}
+	genNeedle := []byte("gen-")
+	var dec *zstd.Decoder
+	defer func() {
+		if dec != nil {
+			putDSHZstdDecoder(dec)
+		}
+	}()
+	var buf bytes.Buffer
+	chunk := make([]byte, 32*1024)
 	for _, item := range ranked {
-		lines, ok := readDSHLogLines(item.path)
-		if !ok {
+		data, ok := readDSHLogBytesReuse(item.path, &dec, &buf, chunk)
+		if !ok || len(data) == 0 {
 			continue
 		}
+		// Fast SIMD pre-check before splitting lines or running JSON unmarshaling.
+		if !bytes.Contains(data, genNeedle) {
+			continue
+		}
+		rawLines := bytes.Split(data, []byte("\n"))
+		if len(rawLines) <= 1 {
+			continue
+		}
+		if customProviders == nil {
+			customProviders = loadDSHCustomProviders(dshHome)
+		}
 		var ctx ParseCtx
-		parsed, ok := parseDSHLogSlots(lines, item.path, customProviders, 0, 0, &ctx)
+		parsed, ok := parseDSHLogSlots(rawLines[:len(rawLines)-1], item.path, customProviders, 0, 0, &ctx)
 		if !ok {
 			continue
 		}

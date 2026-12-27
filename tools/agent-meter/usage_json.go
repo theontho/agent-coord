@@ -2,6 +2,7 @@ package meter
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"math"
 	"strconv"
@@ -20,6 +21,10 @@ func parseJSONFiltered(data []byte, keep func(depth int, key []byte) bool) (map[
 	}
 	obj, ok := s.parseObject(0)
 	if !ok {
+		return nil, false
+	}
+	s.skipWS()
+	if s.i != len(s.b) {
 		return nil, false
 	}
 	return obj, true
@@ -42,7 +47,11 @@ func scanJSONObject(data []byte, onField func(key []byte, s *jsonFilterScanner) 
 	if s.i >= len(s.b) || s.b[s.i] != '{' {
 		return false
 	}
-	return s.scanObject(0, onField) && !s.failed
+	if !s.scanObject(0, onField) || s.failed {
+		return false
+	}
+	s.skipWS()
+	return s.i == len(s.b)
 }
 
 // scanObject parses a JSON object at s.b[s.i] == '{', calling onField(key, s)
@@ -421,8 +430,30 @@ func (s *jsonFilterScanner) skipWS() {
 	s.i = i
 }
 
-// scanString scans a JSON string starting at s.b[s.i] == '"' and returns the
-// raw slice inside the quotes plus whether any backslash escape was present.
+func hasControlByte(b []byte) bool {
+	for len(b) >= 8 {
+		w := binary.LittleEndian.Uint64(b)
+		if (w-0x2020202020202020)&^w&0x8080808080808080 != 0 {
+			return true
+		}
+		b = b[8:]
+	}
+	for _, c := range b {
+		if c < 0x20 {
+			return true
+		}
+	}
+	return false
+}
+
+func isHexByte(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+// scanString scans and validates a JSON string starting at s.b[s.i] == '"',
+// returning the raw slice inside the quotes plus whether any backslash escape
+// was present. Unescaped control bytes (< 0x20) and invalid escape sequences
+// are rejected so corrupt documents never pass validation.
 func (s *jsonFilterScanner) scanString() (raw []byte, escaped bool, ok bool) {
 	b := s.b
 	if s.i >= len(b) || b[s.i] != '"' {
@@ -436,24 +467,42 @@ func (s *jsonFilterScanner) scanString() (raw []byte, escaped bool, ok bool) {
 			return nil, false, false
 		}
 		q := i + p
-		if q > start && b[q-1] == '\\' {
-			// Count consecutive backslashes immediately before b[q].
-			bs := 1
-			for k := q - 2; k >= start && b[k] == '\\'; k-- {
-				bs++
-			}
-			if bs%2 == 1 {
-				escaped = true
+		seg := b[i:q]
+		if hasControlByte(seg) {
+			return nil, false, false
+		}
+		bsPos := bytes.IndexByte(seg, '\\')
+		if bsPos < 0 {
+			s.i = q + 1
+			return b[start:q], escaped, true
+		}
+		escaped = true
+		for {
+			escIdx := bsPos + 1
+			if escIdx >= len(seg) {
+				// Trailing '\' escapes the '"' at q.
 				i = q + 1
-				continue
+				break
+			}
+			switch seg[escIdx] {
+			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+				seg = seg[escIdx+1:]
+			case 'u':
+				if escIdx+4 >= len(seg) ||
+					!isHexByte(seg[escIdx+1]) || !isHexByte(seg[escIdx+2]) ||
+					!isHexByte(seg[escIdx+3]) || !isHexByte(seg[escIdx+4]) {
+					return nil, false, false
+				}
+				seg = seg[escIdx+5:]
+			default:
+				return nil, false, false
+			}
+			bsPos = bytes.IndexByte(seg, '\\')
+			if bsPos < 0 {
+				s.i = q + 1
+				return b[start:q], true, true
 			}
 		}
-		raw = b[start:q]
-		if !escaped && bytes.IndexByte(raw, '\\') >= 0 {
-			escaped = true
-		}
-		s.i = q + 1
-		return raw, escaped, true
 	}
 }
 
@@ -473,34 +522,10 @@ func (s *jsonFilterScanner) decodeString() (string, bool) {
 	return out, true
 }
 
-// skipString skips a JSON string starting at s.b[s.i] == '"' without scanning
-// the string contents a second time for internal backslashes.
+// skipString skips and validates a JSON string starting at s.b[s.i] == '"'.
 func (s *jsonFilterScanner) skipString() bool {
-	b := s.b
-	if s.i >= len(b) || b[s.i] != '"' {
-		return false
-	}
-	start := s.i + 1
-	i := start
-	for {
-		p := bytes.IndexByte(b[i:], '"')
-		if p < 0 {
-			return false
-		}
-		q := i + p
-		if q > start && b[q-1] == '\\' {
-			bs := 1
-			for k := q - 2; k >= start && b[k] == '\\'; k-- {
-				bs++
-			}
-			if bs%2 == 1 {
-				i = q + 1
-				continue
-			}
-		}
-		s.i = q + 1
-		return true
-	}
+	_, _, ok := s.scanString()
+	return ok
 }
 
 func (s *jsonFilterScanner) skipValue(depth int) bool {
