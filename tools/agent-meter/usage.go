@@ -170,36 +170,42 @@ type agyMetaCacheKey struct {
 // UsageTracker incrementally tails coding-agent logs and serves aggregated
 // usage reports. Safe for concurrent access.
 type UsageTracker struct {
-	scanMu          sync.Mutex // serializes Scan() without blocking Query/analytics readers
-	mu              sync.Mutex // guards state, loaded, dirty, lastScan, schemas, agyMeta*
-	opts            UsageOptions
-	prices          *PriceTable
-	pricesInfo      os.FileInfo // prices.toml as last read
-	catalogInfo     os.FileInfo // prices_catalog.json as last read
-	pricesID        string
-	state           *UsageState
-	loaded          bool
-	dirty           bool
-	fileInfo        os.FileInfo // usage.json as last read or written; nil if missing
-	coldPath        string      // active cold archive path (.bin.zst or legacy .json.zst)
-	coldFileInfo    os.FileInfo // cold archive as last read or written; nil if missing
-	coldCutoff      int64       // buckets with TS < coldCutoff live in cold archive
-	coldMinTS       int64       // minimum bucket TS in cold archive
-	coldLoaded      bool        // true once cold archive buckets are merged into u.state.Buckets
-	coldDirty       bool
-	coldBucketCount int
-	hotBuckets      map[string]*UsageBucket // buckets with TS >= coldCutoff when coldCutoff > 0
-	coldRollup      coldRollupCache
-	skipColdLoad    bool // internal guard for hot-only callers invoking external methods (e.g. sessions)
-	isStage         bool // true for per-surface staging trackers in Scan()
-	readOnly        bool // usage.json can't be read and must not be replaced
-	lastScan        int64
-	lastRollupAt    int64
-	schemas         map[string]*openCodeSchema
-	hermesSchemas   map[string]*hermesSchema
-	agyMetaCached   bool
-	agyMetaKey      agyMetaCacheKey
-	agyMetaData     map[string]agyMetaEntry
+	scanMu               sync.Mutex // serializes Scan() without blocking Query/analytics readers
+	mu                   sync.Mutex // guards state, loaded, dirty, lastScan, schemas, agyMeta*
+	opts                 UsageOptions
+	prices               *PriceTable
+	pricesInfo           os.FileInfo // prices.toml as last read
+	catalogInfo          os.FileInfo // prices_catalog.json as last read
+	pricesID             string
+	state                *UsageState
+	loaded               bool
+	dirty                bool
+	fileInfo             os.FileInfo // usage.json as last read or written; nil if missing
+	coldPath             string      // active cold archive path (.bin.zst or legacy .json.zst)
+	coldFileInfo         os.FileInfo // cold archive as last read or written; nil if missing
+	coldCutoff           int64       // buckets with TS < coldCutoff live in cold archive
+	coldMinTS            int64       // minimum bucket TS in cold archive
+	coldLoaded           bool        // true once cold archive buckets are merged into u.state.Buckets
+	coldDirty            bool
+	coldBucketCount      int
+	hotBuckets           map[string]*UsageBucket // buckets with TS >= coldCutoff when coldCutoff > 0
+	coldRollup           coldRollupCache
+	skipColdLoad         bool // internal guard for hot-only callers invoking external methods (e.g. sessions)
+	isStage              bool // true for per-surface staging trackers in Scan()
+	readOnly             bool // usage.json can't be read and must not be replaced
+	lastScan             int64
+	lastRollupAt         int64
+	schemas              map[string]*openCodeSchema
+	hermesSchemas        map[string]*hermesSchema
+	agyMetaCached        bool
+	agyMetaKey           agyMetaCacheKey
+	agyMetaData          map[string]agyMetaEntry
+	filesBase            map[string]*TrackedFile   // optional read-only base view for COW surface staging
+	openCodeBase         map[string]*OpenCodeState // optional read-only base view for COW surface staging
+	limitsBase           map[string]*LocalLimit    // optional read-only base view for COW surface staging
+	planUsageHistCache   []planUsageHistCacheEntry // stat-cache for Claude Desktop plan-usage-history.json
+	planUsageHistBase    []planUsageHistCacheEntry // read-only view for COW surface staging
+	planUsageHistUpdated bool
 }
 
 func newUsageTracker(opts UsageOptions) *UsageTracker {
@@ -593,12 +599,54 @@ func (u *UsageTracker) addBucketOwnedLocked(ts int64, kind, provider, model, rep
 	return b
 }
 
+func (u *UsageTracker) readLimitLocked(key string) *LocalLimit {
+	if lim := u.state.Limits[key]; lim != nil {
+		return lim
+	}
+	if u.limitsBase != nil {
+		return u.limitsBase[key]
+	}
+	return nil
+}
+
+func (u *UsageTracker) readOpenCodeStateLocked(key string) *OpenCodeState {
+	if st := u.state.OpenCode[key]; st != nil {
+		return st
+	}
+	if u.openCodeBase != nil {
+		return u.openCodeBase[key]
+	}
+	return nil
+}
+
+func (u *UsageTracker) editOpenCodeStateLocked(key string) *OpenCodeState {
+	if st := u.state.OpenCode[key]; st != nil {
+		if st.RecentIDs == nil {
+			st.RecentIDs = map[string]int64{}
+		}
+		return st
+	}
+	if u.openCodeBase != nil {
+		if base := u.openCodeBase[key]; base != nil {
+			cp := cloneOpenCodeState(base)
+			if cp.RecentIDs == nil {
+				cp.RecentIDs = map[string]int64{}
+			}
+			u.state.OpenCode[key] = cp
+			return cp
+		}
+	}
+	st := &OpenCodeState{RecentIDs: map[string]int64{}}
+	u.state.OpenCode[key] = st
+	return st
+}
+
 func (u *UsageTracker) recordLimitLocked(lim LocalLimit) {
 	if lim.Provider == "" || lim.Name == "" {
 		return
 	}
 	key := lim.Provider + "|" + lim.Name
-	prev := u.state.Limits[key]
+	prev := u.readLimitLocked(key)
 	if prev == nil || lim.TS >= prev.TS {
 		cp := lim
 		u.state.Limits[key] = &cp
@@ -1663,6 +1711,48 @@ func (u *UsageTracker) newSurfaceStageLocked(
 	}
 }
 
+// newCOWSurfaceStageLocked creates an O(1) copy-on-write surface stage that
+// reads parent Files/OpenCode/Seen/Limits/planUsageHist via read-only base
+// views (immutable while u.scanMu is held during Phase 2b) and only clones
+// entries that are actually mutated.
+func (u *UsageTracker) newCOWSurfaceStageLocked(
+	shareFiles bool,
+	shareOpenCode bool,
+	shareSeen bool,
+	shareLimits bool,
+	sharePlanHist bool,
+) surfaceStage {
+	st := emptyUsageState()
+	st.Seen.Keys = nil
+	tr := &UsageTracker{
+		opts:    u.opts,
+		prices:  u.prices,
+		state:   st,
+		loaded:  true,
+		isStage: true,
+		schemas: map[string]*openCodeSchema{},
+	}
+	if shareSeen {
+		st.Seen.base = u.state.Seen.Keys
+	}
+	if shareFiles {
+		tr.filesBase = u.state.Files
+	}
+	if shareOpenCode {
+		tr.openCodeBase = u.state.OpenCode
+	}
+	if shareLimits {
+		tr.limitsBase = u.state.Limits
+	}
+	if sharePlanHist {
+		tr.planUsageHistBase = u.planUsageHistCache
+	}
+	return surfaceStage{
+		tracker:       tr,
+		includeLimits: shareLimits,
+	}
+}
+
 func (u *UsageTracker) mergeSurfaceStageLocked(stage surfaceStage) {
 	tr := stage.tracker
 	if tr.hermesSchemas != nil {
@@ -1676,6 +1766,9 @@ func (u *UsageTracker) mergeSurfaceStageLocked(stage surfaceStage) {
 				u.hermesSchemas[k] = v
 			}
 		}
+	}
+	if tr.planUsageHistUpdated {
+		u.planUsageHistCache = tr.planUsageHistCache
 	}
 	if !tr.dirty && len(tr.state.Seen.Keys) == 0 {
 		return
@@ -1995,13 +2088,13 @@ func (u *UsageTracker) Scan(now int64) {
 		stageGemini = u.newSurfaceStageLocked(func(k string) bool { return k == "gemini" }, "", true, false)
 	}
 	if hasCursor {
-		stageCursor = u.newSurfaceStageLocked(func(k string) bool { return k == "cursor" || k == "cursor-agent" }, "cursor", true, false)
+		stageCursor = u.newCOWSurfaceStageLocked(true, true, true, false, false)
 	}
 	if hasExtra {
 		stageExtra = u.newSurfaceStageLocked(func(k string) bool { return k == "grok" || k == "amp" || k == "hermes" }, "hermes:", false, false)
 	}
 	if hasDesktop {
-		stageDesktop = u.newSurfaceStageLocked(func(k string) bool { return k == "claude" || k == "agy" }, "", true, true)
+		stageDesktop = u.newCOWSurfaceStageLocked(true, false, true, true, true)
 	}
 	if hasDSH {
 		stageDSH = u.newSurfaceStageLocked(func(k string) bool { return k == dshKind }, "", false, false)
@@ -2499,6 +2592,9 @@ func (u *UsageTracker) prepareFileTaskLocked(kind, path string, cutoff int64) (f
 	size := info.Size()
 	mtimeNS := info.ModTime().UnixNano()
 	tf := u.state.Files[path]
+	if tf == nil && u.filesBase != nil {
+		tf = u.filesBase[path]
+	}
 	if tf == nil && info.ModTime().Unix() < cutoff {
 		return fileScanTask{}, false
 	}

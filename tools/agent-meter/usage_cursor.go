@@ -42,11 +42,13 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Test hook matching quotaClaudeAPI / quotaCodexOAuthAPI conventions.
@@ -156,9 +158,11 @@ func cursorPathExists(path string) bool {
 	return err == nil
 }
 
-// sqliteImmutableURI constructs a read-only SQLite URI with immutable=1 for
-// WAL-mode databases whose -wal/-shm sidecars are absent.
-func sqliteImmutableURI(dbPath string) string {
+// sqliteEncodeFileURI builds a SQLite file: URI for dbPath, percent-encoding
+// URI delimiters, whitespace, quotes, backslashes, control chars, and non-ASCII
+// bytes so the resulting URI is unambiguous both as an argv parameter and as an
+// argument to sqlite3's `.open` dot-command across POSIX and Windows.
+func sqliteEncodeFileURI(dbPath, query string) string {
 	abs, err := filepath.Abs(dbPath)
 	if err != nil {
 		abs = dbPath
@@ -167,10 +171,36 @@ func sqliteImmutableURI(dbPath string) string {
 	if !strings.HasPrefix(slashed, "/") {
 		slashed = "/" + slashed
 	}
-	slashed = strings.ReplaceAll(slashed, "%", "%25")
-	slashed = strings.ReplaceAll(slashed, "?", "%3F")
-	slashed = strings.ReplaceAll(slashed, "#", "%23")
-	return "file:" + slashed + "?mode=ro&immutable=1"
+	const hexDigits = "0123456789ABCDEF"
+	var b strings.Builder
+	b.Grow(len("file:") + len(slashed) + len(query) + 16)
+	b.WriteString("file:")
+	for i := 0; i < len(slashed); i++ {
+		c := slashed[i]
+		if c == '%' || c == '?' || c == '#' || c == ' ' || c == '\'' || c == '"' || c == '\\' || c < 0x20 || c >= 0x7f {
+			b.WriteByte('%')
+			b.WriteByte(hexDigits[c>>4])
+			b.WriteByte(hexDigits[c&0x0f])
+		} else {
+			b.WriteByte(c)
+		}
+	}
+	if query != "" {
+		b.WriteByte('?')
+		b.WriteString(query)
+	}
+	return b.String()
+}
+
+// sqliteReadOnlyURI constructs a read-only SQLite URI for `.open --readonly`.
+func sqliteReadOnlyURI(dbPath string) string {
+	return sqliteEncodeFileURI(dbPath, "mode=ro")
+}
+
+// sqliteImmutableURI constructs a read-only SQLite URI with immutable=1 for
+// WAL-mode databases whose -wal/-shm sidecars are absent.
+func sqliteImmutableURI(dbPath string) string {
+	return sqliteEncodeFileURI(dbPath, "mode=ro&immutable=1")
 }
 
 // runCursorSQLite runs sql read-only against dbPath via sqlite3RunFn. If the
@@ -260,6 +290,151 @@ func setCursorEstimate(prices *PriceTable, model string, us *TokenUsage) {
 		model = cursorAliasModel(model)
 	}
 	prices.setEstimate(us, model, PriceExtra{})
+}
+
+type cursorPriceMemoEntry struct {
+	resolvedModel string
+	validNorm     bool
+	hasEntry      bool
+	rates         PriceRates
+	hasLong       bool
+	longThreshold int64
+	longRates     PriceRates
+
+	oldComputed   bool
+	hasOld        bool
+	oldRates      PriceRates
+	oldHasLong    bool
+	oldLongThresh int64
+	oldLongRates  PriceRates
+}
+
+// cursorPriceCache memoizes per-model pricing and legacy prefix matching across
+// rows within a single Cursor cache file parse so thousands of rows sharing
+// ~5-20 models avoid repeated PriceTable scans and regex matching.
+type cursorPriceCache struct {
+	prices  *PriceTable
+	entries map[string]*cursorPriceMemoEntry
+}
+
+func newCursorPriceCache(prices *PriceTable) cursorPriceCache {
+	return cursorPriceCache{prices: prices}
+}
+
+func (c *cursorPriceCache) get(model string) *cursorPriceMemoEntry {
+	if c.prices == nil {
+		return nil
+	}
+	if e, ok := c.entries[model]; ok {
+		return e
+	}
+	if c.entries == nil {
+		c.entries = make(map[string]*cursorPriceMemoEntry, 16)
+	}
+	resolved := model
+	if _, ok := c.prices.entry(model); !ok {
+		resolved = cursorAliasModel(model)
+	}
+	e := &cursorPriceMemoEntry{resolvedModel: resolved}
+	nm := normModelKey(resolved)
+	if nm != "" {
+		e.validNorm = true
+		if pe, ok := c.prices.entryForNorm("", nm); ok {
+			e.hasEntry = true
+			e.rates = pe.rates
+			if tier, ok := c.prices.longTierForNorm("", pe.model); ok {
+				e.hasLong = true
+				e.longThreshold = tier.threshold
+				e.longRates = tier.rates
+			}
+		}
+	}
+	c.entries[model] = e
+	return e
+}
+
+func (c *cursorPriceCache) setEstimate(model string, us *TokenUsage) {
+	e := c.get(model)
+	if e == nil || !e.validNorm {
+		return
+	}
+	p := EstimatePart{
+		Model:        e.resolvedModel,
+		Input:        us.Input,
+		Output:       us.Output,
+		CacheRead:    us.CacheRead,
+		CacheWrite5m: us.CacheWrite,
+	}
+	rates := e.rates
+	if e.hasEntry && e.hasLong && us.Input+us.CacheRead+us.CacheWrite > e.longThreshold {
+		p.Long = true
+		rates = e.longRates
+	}
+	var block struct {
+		est  EstimatedCost
+		part [1]EstimatePart
+		cost float64
+	}
+	block.part[0] = p
+	block.est.Parts = block.part[:]
+	us.Est = &block.est
+	if e.hasEntry {
+		if cost, ok := c.prices.calcPartCost(rates, p); ok {
+			block.cost = cost
+			us.Cost = &block.cost
+		}
+	}
+}
+
+func (c *cursorPriceCache) oldEstimate(model string, us TokenUsage) (float64, bool) {
+	e := c.get(model)
+	if e == nil {
+		return 0, false
+	}
+	if !e.oldComputed {
+		e.oldComputed = true
+		candidates := [2]string{model, cursorAliasModel(model)}
+		for i, m := range candidates {
+			if i == 1 && m == candidates[0] {
+				break
+			}
+			nm := normModelKey(m)
+			var best *priceEntry
+			for j := range c.prices.Models {
+				pe := &c.prices.Models[j]
+				if strings.HasPrefix(nm, pe.model) && (best == nil || len(pe.model) > len(best.model)) {
+					best = pe
+				}
+			}
+			if best != nil {
+				if ee, ok := c.prices.entryFor("", best.model); ok {
+					e.hasOld = true
+					e.oldRates = ee.rates
+					if tier, ok := c.prices.longTierFor("", ee.model); ok {
+						e.oldHasLong = true
+						e.oldLongThresh = tier.threshold
+						e.oldLongRates = tier.rates
+					}
+					break
+				}
+			}
+		}
+	}
+	if !e.hasOld {
+		return 0, false
+	}
+	p := EstimatePart{
+		Input:        us.Input,
+		Output:       us.Output,
+		CacheRead:    us.CacheRead,
+		CacheWrite5m: us.CacheWrite,
+	}
+	rates := e.oldRates
+	if e.oldHasLong && us.Input+us.CacheRead+us.CacheWrite > e.oldLongThresh {
+		p.Long = true
+		rates = e.oldLongRates
+	}
+	return c.prices.calcPartCost(rates, p)
 }
 
 // ---------------------------------------------------------------- workspace & repo helpers
@@ -389,7 +564,7 @@ func (c *cursorSourceCoverage) covers(convID string, ts int64) bool {
 func (u *UsageTracker) buildCursorDBCoverageLocked(dbPaths []string) *cursorSourceCoverage {
 	cov := &cursorSourceCoverage{}
 	for _, dbPath := range dbPaths {
-		st := u.state.OpenCode["cursor:"+dbPath]
+		st := u.readOpenCodeStateLocked("cursor:" + dbPath)
 		if st == nil || len(st.RecentIDs) == 0 {
 			continue
 		}
@@ -429,19 +604,42 @@ func (u *UsageTracker) scanCursorLocked(cutoff int64) {
 	}
 
 	stateDBs := cursorStateDBPaths(home)
-	dbCov := u.buildCursorDBCoverageLocked(stateDBs)
+	var dbCov *cursorSourceCoverage
+	var dbCovBuilt bool
+	getDBCov := func() *cursorSourceCoverage {
+		if !dbCovBuilt {
+			dbCovBuilt = true
+			dbCov = u.buildCursorDBCoverageLocked(stateDBs)
+		}
+		return dbCov
+	}
 
 	// 1. Local Cursor dashboard / Tokscale cache (kind = "cursor").
 	//    Scanned before state.vscdb so the dashboard export is authoritative for
 	//    its covered period when both sources exist, while skipping rows that
 	//    overlap events already counted from state.vscdb on an earlier scan.
-	cacheCov := u.scanCursorTokscaleCacheLocked(cursorTokscaleCacheDir(home), cutoff, dbCov)
+	cacheStateKeys := u.scanCursorTokscaleCacheLocked(cursorTokscaleCacheDir(home), cutoff, getDBCov)
 
 	// 2. Cursor IDE state.vscdb databases (kind = "cursor").
 	//    Skips events covered by the dashboard/Tokscale cache while counting
-	//    IDE activity outside the cache's covered period.
+	//    IDE activity outside the cache's covered period. Coverage is collected
+	//    lazily only if a state.vscdb file actually changed.
+	var cacheCov *cursorSourceCoverage
+	var cacheCovBuilt bool
+	getCacheCov := func() *cursorSourceCoverage {
+		if !cacheCovBuilt {
+			cacheCovBuilt = true
+			if len(cacheStateKeys) > 0 {
+				cacheCov = &cursorSourceCoverage{}
+				for _, k := range cacheStateKeys {
+					collectCursorCacheFileCoverage(u.readOpenCodeStateLocked(k), cacheCov)
+				}
+			}
+		}
+		return cacheCov
+	}
 	for _, dbPath := range stateDBs {
-		u.scanCursorStateDBLocked(dbPath, cutoff, cacheCov)
+		u.scanCursorStateDBLocked(dbPath, cutoff, getCacheCov)
 	}
 
 	// 3. Cursor Agent CLI JSONL transcripts (kind = "cursor-agent").
@@ -450,9 +648,7 @@ func (u *UsageTracker) scanCursorLocked(cutoff int64) {
 	}
 
 	// 4. Cursor Agent CLI SQLite chat stores (~/.cursor/chats/*/*/store.db).
-	for _, dbPath := range cursorChatStoreDBs(home) {
-		u.scanCursorChatStoreLocked(dbPath, cutoff)
-	}
+	u.scanCursorChatStoresLocked(cursorChatStoreDBs(home), cutoff)
 }
 
 // ---------------------------------------------------------------- 1. Cursor state.vscdb
@@ -622,7 +818,7 @@ func parseSQLiteOptFloat(s string) (float64, bool) {
 	return f, true
 }
 
-func (u *UsageTracker) scanCursorStateDBLocked(dbPath string, cutoff int64, cacheCov *cursorSourceCoverage) {
+func (u *UsageTracker) scanCursorStateDBLocked(dbPath string, cutoff int64, getCacheCov func() *cursorSourceCoverage) {
 	info, err := os.Stat(dbPath)
 	if err != nil || info.IsDir() {
 		return
@@ -632,7 +828,7 @@ func (u *UsageTracker) scanCursorStateDBLocked(dbPath string, cutoff int64, cach
 		walSize, walMtime = wi.Size(), wi.ModTime().UnixNano()
 	}
 	stateKey := "cursor:" + dbPath
-	st := u.state.OpenCode[stateKey]
+	st := u.readOpenCodeStateLocked(stateKey)
 	if st != nil && st.DBSize == info.Size() && st.DBMtime == info.ModTime().UnixNano() &&
 		st.WALSize == walSize && st.WALMtime == walMtime {
 		return
@@ -688,12 +884,10 @@ func (u *UsageTracker) scanCursorStateDBLocked(dbPath string, cutoff int64, cach
 		rows = splitSQLiteASCII(raw)
 	}
 
-	if st == nil {
-		st = &OpenCodeState{RecentIDs: map[string]int64{}}
-		u.state.OpenCode[stateKey] = st
-	}
-	if st.RecentIDs == nil {
-		st.RecentIDs = map[string]int64{}
+	st = u.editOpenCodeStateLocked(stateKey)
+	var cacheCov *cursorSourceCoverage
+	if getCacheCov != nil {
+		cacheCov = getCacheCov()
 	}
 
 	wsFolders := cursorWorkspaceFolders(dbPath)
@@ -1035,20 +1229,22 @@ type cursorCacheRow struct {
 	Usage     TokenUsage
 }
 
-func (u *UsageTracker) scanCursorTokscaleCacheLocked(cacheDir string, cutoff int64, dbCov *cursorSourceCoverage) *cursorSourceCoverage {
+func (u *UsageTracker) scanCursorTokscaleCacheLocked(cacheDir string, cutoff int64, getDBCov func() *cursorSourceCoverage) []string {
 	if cacheDir == "" {
 		return nil
 	}
-	cov := &cursorSourceCoverage{}
 	jsonPath := filepath.Join(cacheDir, "usage.json")
 	if info, err := os.Stat(jsonPath); err == nil && !info.IsDir() {
 		// Authoritative JSON cache present: scan only usage.json (never combine with CSVs).
-		u.scanCursorCacheFileLocked(jsonPath, "cursor-cache:"+jsonPath, info, cutoff, dbCov, cov, parseCursorUsageJSONFile)
-		return cov
+		stateKey := "cursor-cache:" + jsonPath
+		if u.scanCursorCacheFileLocked(jsonPath, stateKey, info, cutoff, getDBCov, parseCursorUsageJSONFile) {
+			return []string{stateKey}
+		}
+		return nil
 	}
 	entries, err := os.ReadDir(cacheDir)
 	if err != nil {
-		return cov
+		return nil
 	}
 	var csvPaths []string
 	for _, e := range entries {
@@ -1064,12 +1260,15 @@ func (u *UsageTracker) scanCursorTokscaleCacheLocked(cacheDir string, cutoff int
 	// Share counted-event dedup state across all usage*.csv exports in cacheDir
 	// while keeping each file's size/mtime fingerprint separate.
 	sharedCSVKey := "cursor-cache-csv:" + filepath.Clean(cacheDir)
+	var stateKeys []string
 	for _, p := range csvPaths {
 		if info, err := os.Stat(p); err == nil && !info.IsDir() {
-			u.scanCursorCacheFileLocked(p, sharedCSVKey, info, cutoff, dbCov, cov, parseCursorUsageCSVFile)
+			if u.scanCursorCacheFileLocked(p, sharedCSVKey, info, cutoff, getDBCov, parseCursorUsageCSVFile) {
+				stateKeys = append(stateKeys, "cursor-cache:"+p)
+			}
 		}
 	}
-	return cov
+	return stateKeys
 }
 
 func collectCursorCacheFileCoverage(st *OpenCodeState, cov *cursorSourceCoverage) {
@@ -1098,38 +1297,24 @@ func (u *UsageTracker) scanCursorCacheFileLocked(
 	path, dedupeStateKey string,
 	info os.FileInfo,
 	cutoff int64,
-	dbCov, cacheCov *cursorSourceCoverage,
+	getDBCov func() *cursorSourceCoverage,
 	parser func([]byte, *PriceTable) []cursorCacheRow,
-) {
+) bool {
 	stateKey := "cursor-cache:" + path
-	st := u.state.OpenCode[stateKey]
+	st := u.readOpenCodeStateLocked(stateKey)
 	if st != nil && st.DBSize == info.Size() && st.DBMtime == info.ModTime().UnixNano() {
-		// Unchanged file: still surface its persisted covered time span / conversations
-		// so state.vscdb scanning knows this period is covered by the cache.
-		collectCursorCacheFileCoverage(st, cacheCov)
-		return
+		// Unchanged file: avoid cloning or iterating RecentIDs unless a
+		// state.vscdb file actually changed and lazily requests cache coverage.
+		return true
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return
+		return false
 	}
-	if st == nil {
-		st = &OpenCodeState{RecentIDs: map[string]int64{}}
-		u.state.OpenCode[stateKey] = st
-	}
-	if st.RecentIDs == nil {
-		st.RecentIDs = map[string]int64{}
-	}
+	st = u.editOpenCodeStateLocked(stateKey)
 	dedupeSt := st
 	if dedupeStateKey != "" && dedupeStateKey != stateKey {
-		dedupeSt = u.state.OpenCode[dedupeStateKey]
-		if dedupeSt == nil {
-			dedupeSt = &OpenCodeState{RecentIDs: map[string]int64{}}
-			u.state.OpenCode[dedupeStateKey] = dedupeSt
-		}
-		if dedupeSt.RecentIDs == nil {
-			dedupeSt.RecentIDs = map[string]int64{}
-		}
+		dedupeSt = u.editOpenCodeStateLocked(dedupeStateKey)
 		// Migrate any legacy per-file CSV dedup keys into the shared CSV dedup map.
 		for k, ts := range st.RecentIDs {
 			if strings.HasPrefix(k, "csv:") {
@@ -1142,6 +1327,10 @@ func (u *UsageTracker) scanCursorCacheFileLocked(
 	}
 
 	rows := parser(data, u.prices)
+	var dbCov *cursorSourceCoverage
+	if len(rows) > 0 && getDBCov != nil {
+		dbCov = getDBCov()
+	}
 	var spanMin, spanMax int64
 	for _, r := range rows {
 		if r.TS > 0 {
@@ -1200,10 +1389,10 @@ func (u *UsageTracker) scanCursorCacheFileLocked(
 			delete(st.RecentIDs, "cmin:"+cid)
 		}
 	}
-	collectCursorCacheFileCoverage(st, cacheCov)
 	st.DBSize = info.Size()
 	st.DBMtime = info.ModTime().UnixNano()
 	u.dirty = true
+	return true
 }
 
 func parseFlexibleInt(v any) int64 {
@@ -1233,15 +1422,365 @@ func parseFlexibleFloat(v any) (float64, bool) {
 	return 0, false
 }
 
+type cursorRowSigKey struct {
+	isEst      bool
+	convID     string
+	ts         int64
+	model      string
+	input      int64
+	output     int64
+	cacheRead  int64
+	cacheWrite int64
+	costMC     int64
+}
+
+func fnv64aBytes(b []byte) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	var h uint64 = offset64
+	for _, c := range b {
+		h ^= uint64(c)
+		h *= prime64
+	}
+	return h
+}
+
+// cursorRowHashKey computes the exact FNV-1a 64-bit dedup key formatted with
+// keyPrefix ("h:" or "r:") using a stack buffer to avoid fmt.Sprintf churn.
+func cursorRowHashKey(keyPrefix, convID string, ts int64, model string, inTok, outTok, crTok, cwTok, costMC int64, count int) string {
+	var stack [192]byte
+	b := stack[:0]
+	b = append(b, convID...)
+	b = append(b, '|')
+	b = strconv.AppendInt(b, ts, 10)
+	b = append(b, '|')
+	b = append(b, model...)
+	b = append(b, '|')
+	b = strconv.AppendInt(b, inTok, 10)
+	b = append(b, '|')
+	b = strconv.AppendInt(b, outTok, 10)
+	b = append(b, '|')
+	b = strconv.AppendInt(b, crTok, 10)
+	b = append(b, '|')
+	b = strconv.AppendInt(b, cwTok, 10)
+	b = append(b, '|')
+	b = strconv.AppendInt(b, costMC, 10)
+	b = append(b, '#')
+	b = strconv.AppendInt(b, int64(count), 10)
+
+	var out [24]byte
+	ob := append(out[:0], keyPrefix...)
+	ob = strconv.AppendUint(ob, fnv64aBytes(b), 16)
+	return string(ob)
+}
+
+func cursorCSVHashKey(ts int64, model string, inTok, outTok, crTok, cwTok int64, count int) string {
+	var stack [160]byte
+	b := stack[:0]
+	b = strconv.AppendInt(b, ts, 10)
+	b = append(b, '|')
+	b = append(b, model...)
+	b = append(b, '|')
+	b = strconv.AppendInt(b, inTok, 10)
+	b = append(b, '|')
+	b = strconv.AppendInt(b, outTok, 10)
+	b = append(b, '|')
+	b = strconv.AppendInt(b, crTok, 10)
+	b = append(b, '|')
+	b = strconv.AppendInt(b, cwTok, 10)
+	b = append(b, '#')
+	b = strconv.AppendInt(b, int64(count), 10)
+
+	var out [24]byte
+	ob := append(out[:0], "csv:"...)
+	ob = strconv.AppendUint(ob, fnv64aBytes(b), 16)
+	return string(ob)
+}
+
+func readCursorInternedString(s *jsonFilterScanner, intern map[string]string) string {
+	raw, escaped, isStr := s.readStringBytes()
+	if !isStr || len(raw) == 0 {
+		return ""
+	}
+	if !escaped {
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 {
+			return ""
+		}
+		if intern != nil {
+			if existing, ok := intern[string(trimmed)]; ok {
+				return existing
+			}
+			str := string(trimmed)
+			intern[str] = str
+			return str
+		}
+		return string(trimmed)
+	}
+	var decoded string
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		s.failed = true
+		return ""
+	}
+	decoded = strings.TrimSpace(decoded)
+	if decoded == "" {
+		return ""
+	}
+	if intern != nil {
+		if existing, ok := intern[decoded]; ok {
+			return existing
+		}
+		intern[decoded] = decoded
+	}
+	return decoded
+}
+
+func readCursorTimestamp(s *jsonFilterScanner) int64 {
+	s.skipWS()
+	if s.i >= len(s.b) {
+		s.failed = true
+		return 0
+	}
+	switch s.b[s.i] {
+	case '"':
+		raw, escaped, isStr := s.readStringBytes()
+		if !isStr || len(raw) == 0 {
+			return 0
+		}
+		if !escaped {
+			trimmed := bytes.TrimSpace(raw)
+			if len(trimmed) == 0 {
+				return 0
+			}
+			// Fast zero-alloc path for pure-digit epoch strings (e.g. "1797200000000").
+			if len(trimmed) <= 15 && trimmed[0] >= '0' && trimmed[0] <= '9' {
+				var n int64
+				allDigits := true
+				for _, ch := range trimmed {
+					if ch < '0' || ch > '9' {
+						allDigits = false
+						break
+					}
+					n = n*10 + int64(ch-'0')
+				}
+				if allDigits {
+					if n <= 0 {
+						return 0
+					}
+					if n > 1_000_000_000_000 {
+						return n / 1000
+					}
+					return n
+				}
+			}
+			if ts, ok := parseISO8601Bytes(trimmed); ok {
+				return ts
+			}
+			return parseUsageTime(string(trimmed))
+		}
+		var str string
+		if err := json.Unmarshal(raw, &str); err != nil {
+			s.failed = true
+			return 0
+		}
+		return parseUsageTime(str)
+	case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		f, ok := s.readFloat64()
+		if !ok || f <= 0 {
+			return 0
+		}
+		if f > 1e12 {
+			return int64(f / 1000)
+		}
+		return int64(f)
+	default:
+		if !s.skipValue(0) {
+			s.failed = true
+		}
+		return 0
+	}
+}
+
+func readCursorFlexInt(s *jsonFilterScanner) int64 {
+	s.skipWS()
+	if s.i >= len(s.b) {
+		s.failed = true
+		return 0
+	}
+	switch s.b[s.i] {
+	case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		return s.readInt64()
+	case '"':
+		raw, escaped, isStr := s.readStringBytes()
+		if !isStr || len(raw) == 0 {
+			return 0
+		}
+		if !escaped {
+			trimmed := bytes.TrimSpace(raw)
+			if len(trimmed) == 0 {
+				return 0
+			}
+			if len(trimmed) <= 15 && trimmed[0] >= '0' && trimmed[0] <= '9' {
+				var n int64
+				allDigits := true
+				for _, ch := range trimmed {
+					if ch < '0' || ch > '9' {
+						allDigits = false
+						break
+					}
+					n = n*10 + int64(ch-'0')
+				}
+				if allDigits {
+					return min(n, 1_000_000_000_000_000)
+				}
+			}
+			return parseSQLiteInt64(string(trimmed))
+		}
+		var str string
+		if err := json.Unmarshal(raw, &str); err != nil {
+			s.failed = true
+			return 0
+		}
+		return parseSQLiteInt64(str)
+	default:
+		if !s.skipValue(0) {
+			s.failed = true
+		}
+		return 0
+	}
+}
+
+func readCursorFlexFloat(s *jsonFilterScanner) (float64, bool) {
+	s.skipWS()
+	if s.i >= len(s.b) {
+		s.failed = true
+		return 0, false
+	}
+	switch s.b[s.i] {
+	case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		f, ok := s.readFloat64()
+		if !ok || f < 0 {
+			return 0, false
+		}
+		return f, true
+	case '"':
+		raw, escaped, isStr := s.readStringBytes()
+		if !isStr || len(raw) == 0 {
+			return 0, false
+		}
+		if !escaped {
+			trimmed := bytes.TrimSpace(raw)
+			if len(trimmed) > 0 && trimmed[0] == '$' {
+				trimmed = trimmed[1:]
+			}
+			if len(trimmed) == 0 {
+				return 0, false
+			}
+			return parseSQLiteOptFloat(string(trimmed))
+		}
+		var str string
+		if err := json.Unmarshal(raw, &str); err != nil {
+			s.failed = true
+			return 0, false
+		}
+		str = strings.TrimPrefix(strings.TrimSpace(str), "$")
+		return parseSQLiteOptFloat(str)
+	default:
+		if !s.skipValue(0) {
+			s.failed = true
+		}
+		return 0, false
+	}
+}
+
+func scanCursorTokenUsageObj(s *jsonFilterScanner, depth int, us *TokenUsage, rank *float64) {
+	us.Turns = 1
+	s.scanObject(depth, func(k []byte, s *jsonFilterScanner) bool {
+		switch string(k) {
+		case "inputTokens":
+			us.Input = readCursorFlexInt(s)
+			return true
+		case "outputTokens":
+			us.Output = readCursorFlexInt(s)
+			return true
+		case "cacheReadTokens":
+			us.CacheRead = readCursorFlexInt(s)
+			return true
+		case "cacheWriteTokens":
+			us.CacheWrite = readCursorFlexInt(s)
+			return true
+		case "totalCents":
+			if tc, ok := readCursorFlexFloat(s); ok {
+				us.Cost = optCost(tc/100.0, true)
+				*rank = tc
+			}
+			return true
+		}
+		return false
+	})
+}
+
+func scanCursorTokenUsageTuple(s *jsonFilterScanner, depth int, us *TokenUsage, rank *float64) {
+	s.i++ // consume '['
+	s.skipWS()
+	if s.i < len(s.b) && s.b[s.i] == ']' {
+		s.i++
+		return
+	}
+	var vals [4]int64
+	var tc float64
+	var hasTC bool
+	idx := 0
+	for {
+		switch idx {
+		case 0, 1, 2, 3:
+			vals[idx] = readCursorFlexInt(s)
+		case 4:
+			tc, hasTC = readCursorFlexFloat(s)
+		default:
+			if !s.skipValue(depth + 1) {
+				s.failed = true
+				return
+			}
+		}
+		if s.failed {
+			return
+		}
+		idx++
+		s.skipWS()
+		if s.i >= len(s.b) {
+			s.failed = true
+			return
+		}
+		if s.b[s.i] == ',' {
+			s.i++
+			continue
+		}
+		if s.b[s.i] == ']' {
+			s.i++
+			break
+		}
+		s.failed = true
+		return
+	}
+	if idx >= 4 {
+		us.Input = vals[0]
+		us.Output = vals[1]
+		us.CacheRead = vals[2]
+		us.CacheWrite = vals[3]
+		us.Turns = 1
+	}
+	if idx >= 5 && hasTC {
+		us.Cost = optCost(tc/100.0, true)
+		*rank = tc
+	}
+}
+
 // parseCursorUsageJSONFile decodes Tokscale / Cursor dashboard usage.json files
 // (`{"usageEventsDisplay": [...]}` in either object or compact tuple form).
 func parseCursorUsageJSONFile(data []byte, prices *PriceTable) []cursorCacheRow {
-	var doc struct {
-		Rows []json.RawMessage `json:"usageEventsDisplay"`
-	}
-	if json.Unmarshal(data, &doc) != nil || len(doc.Rows) == 0 {
-		return nil
-	}
 	type parsedRow struct {
 		id     string
 		convID string
@@ -1250,161 +1789,286 @@ func parseCursorUsageJSONFile(data []byte, prices *PriceTable) []cursorCacheRow 
 		usage  TokenUsage
 		rank   float64
 	}
+
+	s := jsonFilterScanner{b: data}
+	s.skipWS()
+	if s.i >= len(s.b) || s.b[s.i] != '{' {
+		return nil
+	}
+
+	priceCache := newCursorPriceCache(prices)
+	convIntern := make(map[string]string, 64)
+	modelIntern := make(map[string]string, 16)
 	var parsed []parsedRow
-	for _, raw := range doc.Rows {
-		raw = bytes.TrimSpace(raw)
-		if len(raw) == 0 {
-			continue
-		}
-		var pr parsedRow
-		var chargedCents float64
-		var hasCharged bool
-		if raw[0] == '{' {
-			var obj map[string]any
-			if json.Unmarshal(raw, &obj) != nil {
-				continue
-			}
-			pr.id = strings.TrimSpace(strAt(obj, "usageEventId"))
-			pr.convID = strings.TrimSpace(strAt(obj, "conversationId"))
-			pr.ts = parseUsageTime(obj["timestamp"])
-			pr.model = strings.TrimSpace(strAt(obj, "model"))
-			chargedCents, hasCharged = parseFlexibleFloat(obj["chargedCents"])
-			if tu, ok := obj["tokenUsage"].(map[string]any); ok {
-				pr.usage = TokenUsage{
-					Input:      parseFlexibleInt(tu["inputTokens"]),
-					Output:     parseFlexibleInt(tu["outputTokens"]),
-					CacheRead:  parseFlexibleInt(tu["cacheReadTokens"]),
-					CacheWrite: parseFlexibleInt(tu["cacheWriteTokens"]),
-					Turns:      1,
-				}
-				if tc, ok := parseFlexibleFloat(tu["totalCents"]); ok {
-					pr.usage.Cost = optCost(tc/100.0, true)
-					pr.rank = tc
-				}
-			}
-		} else if raw[0] == '[' {
-			// Compact tuple: [conversationId, timestamp, model, chargedCents, [in, out, read, write, totalCents]]
-			var arr []any
-			if json.Unmarshal(raw, &arr) != nil || len(arr) < 3 {
-				continue
-			}
-			if s, ok := arr[0].(string); ok {
-				pr.convID = strings.TrimSpace(s)
-			}
-			pr.ts = parseUsageTime(arr[1])
-			if s, ok := arr[2].(string); ok {
-				pr.model = strings.TrimSpace(s)
-			}
-			if len(arr) >= 4 {
-				chargedCents, hasCharged = parseFlexibleFloat(arr[3])
-			}
-			if len(arr) >= 5 {
-				switch tu := arr[4].(type) {
-				case map[string]any:
-					pr.usage = TokenUsage{
-						Input:      parseFlexibleInt(tu["inputTokens"]),
-						Output:     parseFlexibleInt(tu["outputTokens"]),
-						CacheRead:  parseFlexibleInt(tu["cacheReadTokens"]),
-						CacheWrite: parseFlexibleInt(tu["cacheWriteTokens"]),
-						Turns:      1,
-					}
-					if tc, ok := parseFlexibleFloat(tu["totalCents"]); ok {
-						pr.usage.Cost = optCost(tc/100.0, true)
-						pr.rank = tc
-					}
-				case []any:
-					if len(tu) >= 4 {
-						pr.usage = TokenUsage{
-							Input:      parseFlexibleInt(tu[0]),
-							Output:     parseFlexibleInt(tu[1]),
-							CacheRead:  parseFlexibleInt(tu[2]),
-							CacheWrite: parseFlexibleInt(tu[3]),
-							Turns:      1,
-						}
-					}
-					if len(tu) >= 5 {
-						if tc, ok := parseFlexibleFloat(tu[4]); ok {
-							pr.usage.Cost = optCost(tc/100.0, true)
-							pr.rank = tc
-						}
-					}
-				}
-			}
-		}
+	hasAnyID := false
+	docInvalid := false
+
+	finalizeRow := func(pr *parsedRow, chargedCents float64, hasCharged bool) {
 		if pr.ts <= 0 || pr.model == "" {
-			continue
+			return
 		}
 		if pr.usage.Cost == nil {
 			if hasCharged && chargedCents > 0 {
 				pr.usage.Cost = optCost(chargedCents/100.0, true)
 			} else if pr.usage.Total() > 0 {
-				setCursorEstimate(prices, pr.model, &pr.usage)
+				priceCache.setEstimate(pr.model, &pr.usage)
 			}
 		}
 		if pr.rank == 0 && hasCharged {
 			pr.rank = chargedCents
 		}
 		if pr.usage.Total() == 0 && (pr.usage.Cost == nil || *pr.usage.Cost == 0) {
-			continue
+			return
 		}
 		if pr.usage.Turns == 0 {
 			pr.usage.Turns = 1
 		}
-		parsed = append(parsed, pr)
+		if pr.id != "" {
+			hasAnyID = true
+		}
+		parsed = append(parsed, *pr)
+	}
+
+	ok := s.scanObject(0, func(key []byte, s *jsonFilterScanner) bool {
+		if string(key) != "usageEventsDisplay" {
+			return false
+		}
+		s.skipWS()
+		if s.i >= len(s.b) {
+			s.failed = true
+			return true
+		}
+		if bytes.HasPrefix(s.b[s.i:], []byte("null")) {
+			s.i += 4
+			return true
+		}
+		if s.b[s.i] != '[' {
+			docInvalid = true
+			if !s.skipValue(1) {
+				s.failed = true
+			}
+			return true
+		}
+		s.i++ // consume '['
+		s.skipWS()
+		if s.i < len(s.b) && s.b[s.i] == ']' {
+			s.i++
+			return true
+		}
+		for {
+			s.skipWS()
+			if s.i >= len(s.b) {
+				s.failed = true
+				return true
+			}
+			switch s.b[s.i] {
+			case '{':
+				var pr parsedRow
+				var chargedCents float64
+				var hasCharged bool
+				if !s.scanObject(2, func(rk []byte, s *jsonFilterScanner) bool {
+					switch string(rk) {
+					case "usageEventId":
+						pr.id = readCursorInternedString(s, nil)
+						return true
+					case "conversationId":
+						pr.convID = readCursorInternedString(s, convIntern)
+						return true
+					case "timestamp":
+						pr.ts = readCursorTimestamp(s)
+						return true
+					case "model":
+						pr.model = readCursorInternedString(s, modelIntern)
+						return true
+					case "chargedCents":
+						chargedCents, hasCharged = readCursorFlexFloat(s)
+						return true
+					case "tokenUsage":
+						s.skipWS()
+						if s.i < len(s.b) && s.b[s.i] == '{' {
+							scanCursorTokenUsageObj(s, 3, &pr.usage, &pr.rank)
+							return true
+						}
+						return false
+					}
+					return false
+				}) {
+					return true
+				}
+				finalizeRow(&pr, chargedCents, hasCharged)
+			case '[':
+				// Compact tuple: [conversationId, timestamp, model, chargedCents, tokenUsage]
+				s.i++ // consume '['
+				s.skipWS()
+				var pr parsedRow
+				var chargedCents float64
+				var hasCharged bool
+				elemCount := 0
+				if s.i < len(s.b) && s.b[s.i] == ']' {
+					s.i++
+				} else {
+					for {
+						switch elemCount {
+						case 0:
+							pr.convID = readCursorInternedString(s, convIntern)
+						case 1:
+							pr.ts = readCursorTimestamp(s)
+						case 2:
+							pr.model = readCursorInternedString(s, modelIntern)
+						case 3:
+							chargedCents, hasCharged = readCursorFlexFloat(s)
+						case 4:
+							s.skipWS()
+							if s.i >= len(s.b) {
+								s.failed = true
+								return true
+							}
+							switch s.b[s.i] {
+							case '{':
+								scanCursorTokenUsageObj(s, 3, &pr.usage, &pr.rank)
+							case '[':
+								scanCursorTokenUsageTuple(s, 3, &pr.usage, &pr.rank)
+							default:
+								if !s.skipValue(3) {
+									s.failed = true
+									return true
+								}
+							}
+						default:
+							if !s.skipValue(3) {
+								s.failed = true
+								return true
+							}
+						}
+						if s.failed {
+							return true
+						}
+						elemCount++
+						s.skipWS()
+						if s.i >= len(s.b) {
+							s.failed = true
+							return true
+						}
+						if s.b[s.i] == ',' {
+							s.i++
+							continue
+						}
+						if s.b[s.i] == ']' {
+							s.i++
+							break
+						}
+						s.failed = true
+						return true
+					}
+				}
+				if elemCount >= 3 {
+					finalizeRow(&pr, chargedCents, hasCharged)
+				}
+			default:
+				if !s.skipValue(2) {
+					s.failed = true
+					return true
+				}
+			}
+			s.skipWS()
+			if s.i >= len(s.b) {
+				s.failed = true
+				return true
+			}
+			if s.b[s.i] == ',' {
+				s.i++
+				continue
+			}
+			if s.b[s.i] == ']' {
+				s.i++
+				return true
+			}
+			s.failed = true
+			return true
+		}
+	})
+	if !ok || s.failed || docInvalid {
+		return nil
+	}
+	s.skipWS()
+	if s.i != len(s.b) || len(parsed) == 0 {
+		return nil
 	}
 
 	// Deduplicate rows with the same usageEventId (keeping highest tokens/cost),
 	// mirroring CodexBar's CursorLocalJSONReader.
-	byID := map[string]int{}
-	keep := make([]bool, len(parsed))
-	for i := range parsed {
-		keep[i] = true
-		id := parsed[i].id
-		if id == "" {
-			continue
-		}
-		if prev, exists := byID[id]; exists {
-			curTot := parsed[i].usage.Total()
-			prevTot := parsed[prev].usage.Total()
-			if curTot > prevTot || (curTot == prevTot && parsed[i].rank > parsed[prev].rank) {
-				keep[prev] = false
-				byID[id] = i
-			} else {
-				keep[i] = false
+	var drop []bool
+	if hasAnyID {
+		byID := make(map[string]int, len(parsed)/2)
+		for i := range parsed {
+			id := parsed[i].id
+			if id == "" {
+				continue
 			}
-		} else {
-			byID[id] = i
+			if prev, exists := byID[id]; exists {
+				if drop == nil {
+					drop = make([]bool, len(parsed))
+				}
+				curTot := parsed[i].usage.Total()
+				prevTot := parsed[prev].usage.Total()
+				if curTot > prevTot || (curTot == prevTot && parsed[i].rank > parsed[prev].rank) {
+					drop[prev] = true
+					byID[id] = i
+				} else {
+					drop[i] = true
+				}
+			} else {
+				byID[id] = i
+			}
 		}
 	}
 
-	occ := map[string]int{}
-	var out []cursorCacheRow
-	for i, pr := range parsed {
-		if !keep[i] {
+	var occ map[cursorRowSigKey]int
+	out := make([]cursorCacheRow, 0, len(parsed))
+	for i := range parsed {
+		if drop != nil && drop[i] {
 			continue
 		}
+		pr := &parsed[i]
 		var key, oldKey string
 		if pr.id != "" {
 			key = "id:" + pr.id
 		} else {
-			rowKey := func(prefix string, cost *float64) string {
-				costMC := int64(0)
-				if cost != nil {
-					costMC = int64(math.Round(*cost * 100000))
+			if occ == nil {
+				occ = make(map[cursorRowSigKey]int, len(parsed))
+			}
+			rowKey := func(isEst bool, keyPrefix string, costMC int64) string {
+				sig := cursorRowSigKey{
+					isEst:      isEst,
+					convID:     pr.convID,
+					ts:         pr.ts,
+					model:      pr.model,
+					input:      pr.usage.Input,
+					output:     pr.usage.Output,
+					cacheRead:  pr.usage.CacheRead,
+					cacheWrite: pr.usage.CacheWrite,
+					costMC:     costMC,
 				}
-				sig := fmt.Sprintf("%s%s|%d|%s|%d|%d|%d|%d|%d", prefix,
-					pr.convID, pr.ts, pr.model,
-					pr.usage.Input, pr.usage.Output, pr.usage.CacheRead, pr.usage.CacheWrite, costMC)
-				occ[sig]++
-				return fnvKey(fmt.Sprintf("%s#%d", strings.TrimPrefix(sig, prefix), occ[sig]))
+				cnt := occ[sig] + 1
+				occ[sig] = cnt
+				return cursorRowHashKey(keyPrefix, pr.convID, pr.ts, pr.model,
+					pr.usage.Input, pr.usage.Output, pr.usage.CacheRead, pr.usage.CacheWrite, costMC, cnt)
 			}
 			// An estimate changes with the price table, so it is not part of the
 			// key. Rows counted before that have one with the family's price.
 			if pr.usage.Est == nil {
-				key = "h:" + rowKey("", pr.usage.Cost)
+				var costMC int64
+				if pr.usage.Cost != nil {
+					costMC = int64(math.Round(*pr.usage.Cost * 100000))
+				}
+				key = rowKey(false, "h:", costMC)
 			} else {
-				key = "r:" + rowKey("r:", nil)
-				oldKey = "h:" + rowKey("", oldCursorEstimate(prices, pr.model, pr.usage))
+				key = rowKey(true, "r:", 0)
+				var oldCostMC int64
+				if c, ok := priceCache.oldEstimate(pr.model, pr.usage); ok {
+					oldCostMC = int64(math.Round(c * 100000))
+				}
+				oldKey = rowKey(false, "h:", oldCostMC)
 			}
 		}
 		out = append(out, cursorCacheRow{
@@ -1458,7 +2122,8 @@ func parseCursorUsageCSVFile(data []byte, prices *PriceTable) []cursorCacheRow {
 		}
 		return strings.TrimSpace(rec[idx])
 	}
-	occ := map[string]int{}
+	priceCache := newCursorPriceCache(prices)
+	occ := map[cursorRowSigKey]int{}
 	var out []cursorCacheRow
 	for {
 		rec, err := r.Read()
@@ -1498,12 +2163,20 @@ func parseCursorUsageCSVFile(data []byte, prices *PriceTable) []cursorCacheRow {
 			continue
 		}
 		if us.Cost == nil {
-			setCursorEstimate(prices, model, &us)
+			priceCache.setEstimate(model, &us)
 		}
-		sig := fmt.Sprintf("%d|%s|%d|%d|%d|%d", ts, model, us.Input, us.Output, us.CacheRead, us.CacheWrite)
-		occ[sig]++
+		sig := cursorRowSigKey{
+			ts:         ts,
+			model:      model,
+			input:      us.Input,
+			output:     us.Output,
+			cacheRead:  us.CacheRead,
+			cacheWrite: us.CacheWrite,
+		}
+		cnt := occ[sig] + 1
+		occ[sig] = cnt
 		out = append(out, cursorCacheRow{
-			DedupeKey: "csv:" + fnvKey(fmt.Sprintf("%s#%d", sig, occ[sig])),
+			DedupeKey: cursorCSVHashKey(ts, model, us.Input, us.Output, us.CacheRead, us.CacheWrite, cnt),
 			TS:        ts,
 			Model:     model,
 			Usage:     us,
@@ -1988,17 +2661,286 @@ func parseCursorUsageObj(uObj map[string]any) TokenUsage {
 // ---------------------------------------------------------------- 4. cursor-agent store.db
 
 const (
-	cursorStoreProbeSQL = "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('meta','blobs');"
-	cursorStoreMetaSQL  = "SELECT value FROM meta WHERE key = '0' LIMIT 1;"
-	cursorStoreBlobsSQL = `SELECT id, replace(replace(CAST(data AS TEXT), char(30), ' '), char(31), ' ') FROM blobs
-		WHERE json_valid(CAST(data AS TEXT)) AND (
+	cursorChatStoreBatchSize = 128
+	cursorStoreProbeSQL      = "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('meta','blobs');"
+	cursorStoreMetaSQL       = "SELECT value FROM meta WHERE key = '0' LIMIT 1;"
+	cursorStoreBlobsSQL      = `SELECT id, replace(replace(CAST(data AS TEXT), char(30), ' '), char(31), ' ') FROM blobs
+		WHERE (
 			instr(CAST(data AS TEXT), 'inputTokens') > 0 OR
 			instr(CAST(data AS TEXT), 'input_tokens') > 0 OR
 			instr(CAST(data AS TEXT), 'outputTokens') > 0 OR
 			instr(CAST(data AS TEXT), 'output_tokens') > 0 OR
 			instr(CAST(data AS TEXT), 'totalCents') > 0
-		);`
+		) AND json_valid(CAST(data AS TEXT));`
 )
+
+type cursorChatStoreTarget struct {
+	dbPath    string
+	stateKey  string
+	size      int64
+	mtimeNS   int64
+	mtimeUnix int64
+	walSize   int64
+	walMtime  int64
+}
+
+type cursorChatStoreBatchResult struct {
+	opened    bool
+	probeDone bool
+	hasMeta   bool
+	hasBlobs  bool
+	metaDone  bool
+	blobsDone bool
+	metaRows  []string
+	blobRows  [][2]string
+}
+
+func runSQLite3Batch(script string, timeout time.Duration) ([]byte, error) {
+	bin := findSQLite3()
+	if bin == "" {
+		return nil, fmt.Errorf("sqlite3 not found")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	// Omit -bail so one corrupt/locked DB or absent meta table never aborts
+	// subsequent databases in the same batch; per-DB sentinel rows verify
+	// completeness and isolate failures.
+	cmd := exec.CommandContext(ctx, bin, "-batch", "-noheader", "-ascii", "-init", os.DevNull, ":memory:")
+	cmd.Stdin = strings.NewReader(script)
+	cmd.Env = []string{}
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
+	err := cmd.Run()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if err != nil {
+		if _, ok := err.(*exec.ExitError); ok && stdout.Len() > 0 {
+			return stdout.Bytes(), nil
+		}
+		return nil, err
+	}
+	return stdout.Bytes(), nil
+}
+
+func (u *UsageTracker) scanCursorChatStoresLocked(dbPaths []string, cutoff int64) {
+	if len(dbPaths) == 0 {
+		return
+	}
+	var changed []cursorChatStoreTarget
+	for _, dbPath := range dbPaths {
+		info, err := os.Stat(dbPath)
+		if err != nil || info.IsDir() {
+			continue
+		}
+		var walSize, walMtime int64
+		if wi, err := os.Stat(dbPath + "-wal"); err == nil {
+			walSize, walMtime = wi.Size(), wi.ModTime().UnixNano()
+		}
+		stateKey := "cursor-agent:" + dbPath
+		st := u.readOpenCodeStateLocked(stateKey)
+		if st != nil && st.DBSize == info.Size() && st.DBMtime == info.ModTime().UnixNano() &&
+			st.WALSize == walSize && st.WALMtime == walMtime {
+			continue
+		}
+		changed = append(changed, cursorChatStoreTarget{
+			dbPath:    dbPath,
+			stateKey:  stateKey,
+			size:      info.Size(),
+			mtimeNS:   info.ModTime().UnixNano(),
+			mtimeUnix: info.ModTime().Unix(),
+			walSize:   walSize,
+			walMtime:  walMtime,
+		})
+	}
+	if len(changed) == 0 {
+		return
+	}
+	// Preserve sqlite3RunFn test hooks (or gracefully fall back if sqlite3 is missing).
+	if !sqlite3RunIsDefault() || findSQLite3() == "" {
+		for _, t := range changed {
+			u.scanCursorChatStoreLocked(t.dbPath, cutoff)
+		}
+		return
+	}
+
+	for start := 0; start < len(changed); start += cursorChatStoreBatchSize {
+		end := min(start+cursorChatStoreBatchSize, len(changed))
+		u.scanCursorChatStoreBatchChunkLocked(changed[start:end], cutoff)
+	}
+}
+
+func (u *UsageTracker) scanCursorChatStoreBatchChunkLocked(chunk []cursorChatStoreTarget, cutoff int64) {
+	var script strings.Builder
+	script.Grow(len(chunk) * 640)
+	for i, t := range chunk {
+		idx := strconv.Itoa(i)
+		if i > 0 {
+			script.WriteString(".open :memory:\n")
+		}
+		script.WriteString(".open --readonly ")
+		script.WriteString(sqliteReadOnlyURI(t.dbPath))
+		script.WriteString("\n.timeout 250\n")
+		script.WriteString("SELECT 'O', ")
+		script.WriteString(idx)
+		script.WriteString(", file FROM pragma_database_list WHERE name = 'main';\n")
+		script.WriteString("SELECT 'P', ")
+		script.WriteString(idx)
+		script.WriteString(", name FROM sqlite_master WHERE type = 'table' AND name IN ('meta','blobs') UNION ALL SELECT 'PD', ")
+		script.WriteString(idx)
+		script.WriteString(", '';\n")
+		script.WriteString("SELECT 'M', ")
+		script.WriteString(idx)
+		script.WriteString(", replace(replace(CAST(value AS TEXT), char(30), ' '), char(31), ' ') FROM (SELECT value FROM meta WHERE key = '0' LIMIT 1) UNION ALL SELECT 'MD', ")
+		script.WriteString(idx)
+		script.WriteString(", '';\n")
+		script.WriteString("SELECT 'B', ")
+		script.WriteString(idx)
+		script.WriteString(", id, replace(replace(CAST(data AS TEXT), char(30), ' '), char(31), ' ') FROM blobs WHERE (instr(CAST(data AS TEXT), 'inputTokens') > 0 OR instr(CAST(data AS TEXT), 'input_tokens') > 0 OR instr(CAST(data AS TEXT), 'outputTokens') > 0 OR instr(CAST(data AS TEXT), 'output_tokens') > 0 OR instr(CAST(data AS TEXT), 'totalCents') > 0) AND json_valid(CAST(data AS TEXT)) UNION ALL SELECT 'BD', ")
+		script.WriteString(idx)
+		script.WriteString(", '', '';\n")
+	}
+
+	timeout := max(15*time.Second, time.Duration(len(chunk))*250*time.Millisecond)
+	raw, err := runSQLite3Batch(script.String(), timeout)
+	if err != nil {
+		for _, t := range chunk {
+			u.scanCursorChatStoreLocked(t.dbPath, cutoff)
+		}
+		return
+	}
+
+	results := make([]cursorChatStoreBatchResult, len(chunk))
+	for _, r := range splitSQLiteASCII(raw) {
+		if len(r) < 2 {
+			continue
+		}
+		idx, perr := strconv.Atoi(strings.TrimSpace(r[1]))
+		if perr != nil || idx < 0 || idx >= len(results) {
+			continue
+		}
+		e := &results[idx]
+		switch r[0] {
+		case "O":
+			if len(r) >= 3 && strings.TrimSpace(r[2]) != "" {
+				e.opened = true
+			}
+		case "P":
+			if len(r) >= 3 {
+				switch strings.TrimSpace(r[2]) {
+				case "meta":
+					e.hasMeta = true
+				case "blobs":
+					e.hasBlobs = true
+				}
+			}
+		case "PD":
+			e.probeDone = true
+		case "M":
+			if len(r) >= 3 {
+				e.metaRows = append(e.metaRows, r[2])
+			}
+		case "MD":
+			e.metaDone = true
+		case "B":
+			if len(r) >= 4 {
+				e.blobRows = append(e.blobRows, [2]string{r[2], r[3]})
+			}
+		case "BD":
+			e.blobsDone = true
+		}
+	}
+
+	for i, t := range chunk {
+		e := &results[i]
+		complete := e.opened && e.probeDone && (!e.hasMeta || e.metaDone) && (!e.hasBlobs || e.blobsDone)
+		if !complete {
+			// Isolated per-DB fallback (handles immutable=1 WAL DBs, locks, corrupt DBs).
+			u.scanCursorChatStoreLocked(t.dbPath, cutoff)
+			continue
+		}
+		if !e.hasBlobs {
+			continue
+		}
+		u.applyCursorChatStoreRowsLocked(t, e.metaRows, e.blobRows, cutoff)
+	}
+}
+
+func (u *UsageTracker) applyCursorChatStoreRowsLocked(t cursorChatStoreTarget, metaRows []string, blobRows [][2]string, cutoff int64) {
+	st := u.editOpenCodeStateLocked(t.stateKey)
+
+	var defaultModel, defaultCwd string
+	var defaultTS int64
+	for _, rawMeta := range metaRows {
+		metaText := strings.TrimSpace(rawMeta)
+		if metaText == "" {
+			continue
+		}
+		var metaBytes []byte
+		if strings.HasPrefix(metaText, "{") {
+			metaBytes = []byte(metaText)
+		} else if decoded, derr := hex.DecodeString(metaText); derr == nil {
+			metaBytes = decoded
+		}
+		var m map[string]any
+		if len(metaBytes) > 0 && json.Unmarshal(metaBytes, &m) == nil {
+			defaultModel = firstNonEmpty(strAt(m, "lastUsedModel"), strAt(m, "model"))
+			defaultCwd = firstNonEmpty(strAt(m, "cwd"), strAt(m, "workspacePath"))
+			defaultTS = parseUsageTime(m["createdAt"])
+		}
+	}
+
+	for _, br := range blobRows {
+		blobID := strings.TrimSpace(br[0])
+		if blobID == "" {
+			continue
+		}
+		if _, done := st.RecentIDs[blobID]; done {
+			continue
+		}
+		var v map[string]any
+		if json.Unmarshal([]byte(br[1]), &v) != nil {
+			continue
+		}
+		uObj := extractCursorUsageMap(v)
+		if uObj == nil {
+			continue
+		}
+		us := parseCursorUsageObj(uObj)
+		if us.Total() == 0 && (us.Cost == nil || *us.Cost == 0) {
+			continue
+		}
+		model := firstNonEmpty(strAt(v, "model"), firstNonEmpty(strAt(v, "message", "model"), defaultModel))
+		if us.Cost == nil {
+			setCursorEstimate(u.prices, model, &us)
+		}
+		ts := parseUsageTime(v["timestamp"])
+		if ts == 0 {
+			ts = parseUsageTime(v["createdAt"])
+		}
+		if ts == 0 {
+			ts = defaultTS
+		}
+		if ts == 0 {
+			ts = t.mtimeUnix
+		}
+		st.RecentIDs[blobID] = ts
+		if ts >= cutoff {
+			u.addBucketLocked(ts, "cursor-agent", model, repoLabel(defaultCwd), us)
+		}
+	}
+
+	for k, ts := range st.RecentIDs {
+		if ts > 0 && ts < cutoff {
+			delete(st.RecentIDs, k)
+		}
+	}
+	st.DBSize = t.size
+	st.DBMtime = t.mtimeNS
+	st.WALSize = t.walSize
+	st.WALMtime = t.walMtime
+	u.dirty = true
+}
 
 func (u *UsageTracker) scanCursorChatStoreLocked(dbPath string, cutoff int64) {
 	info, err := os.Stat(dbPath)
@@ -2010,7 +2952,7 @@ func (u *UsageTracker) scanCursorChatStoreLocked(dbPath string, cutoff int64) {
 		walSize, walMtime = wi.Size(), wi.ModTime().UnixNano()
 	}
 	stateKey := "cursor-agent:" + dbPath
-	st := u.state.OpenCode[stateKey]
+	st := u.readOpenCodeStateLocked(stateKey)
 	if st != nil && st.DBSize == info.Size() && st.DBMtime == info.ModTime().UnixNano() &&
 		st.WALSize == walSize && st.WALMtime == walMtime {
 		return
@@ -2034,94 +2976,35 @@ func (u *UsageTracker) scanCursorChatStoreLocked(dbPath string, cutoff int64) {
 	if !hasBlobs {
 		return
 	}
-	if st == nil {
-		st = &OpenCodeState{RecentIDs: map[string]int64{}}
-		u.state.OpenCode[stateKey] = st
-	}
-	if st.RecentIDs == nil {
-		st.RecentIDs = map[string]int64{}
-	}
 
-	var defaultModel, defaultCwd string
-	var defaultTS int64
+	var metaRows []string
 	if hasMeta {
 		if raw, err := runCursorSQLite(dbPath, cursorStoreMetaSQL); err == nil {
 			for _, r := range splitSQLiteASCII(raw) {
-				if len(r) == 0 {
-					continue
-				}
-				metaText := strings.TrimSpace(r[0])
-				var metaBytes []byte
-				if strings.HasPrefix(metaText, "{") {
-					metaBytes = []byte(metaText)
-				} else if decoded, derr := hex.DecodeString(metaText); derr == nil {
-					metaBytes = decoded
-				}
-				var m map[string]any
-				if len(metaBytes) > 0 && json.Unmarshal(metaBytes, &m) == nil {
-					defaultModel = firstNonEmpty(strAt(m, "lastUsedModel"), strAt(m, "model"))
-					defaultCwd = firstNonEmpty(strAt(m, "cwd"), strAt(m, "workspacePath"))
-					defaultTS = parseUsageTime(m["createdAt"])
+				if len(r) > 0 {
+					metaRows = append(metaRows, r[0])
 				}
 			}
 		}
 	}
-
+	var blobRows [][2]string
 	if raw, err := runCursorSQLite(dbPath, cursorStoreBlobsSQL); err == nil {
 		for _, r := range splitSQLiteASCII(raw) {
-			if len(r) < 2 {
-				continue
-			}
-			blobID := strings.TrimSpace(r[0])
-			if blobID == "" {
-				continue
-			}
-			if _, done := st.RecentIDs[blobID]; done {
-				continue
-			}
-			var v map[string]any
-			if json.Unmarshal([]byte(r[1]), &v) != nil {
-				continue
-			}
-			uObj := extractCursorUsageMap(v)
-			if uObj == nil {
-				continue
-			}
-			us := parseCursorUsageObj(uObj)
-			if us.Total() == 0 && (us.Cost == nil || *us.Cost == 0) {
-				continue
-			}
-			model := firstNonEmpty(strAt(v, "model"), firstNonEmpty(strAt(v, "message", "model"), defaultModel))
-			if us.Cost == nil {
-				setCursorEstimate(u.prices, model, &us)
-			}
-			ts := parseUsageTime(v["timestamp"])
-			if ts == 0 {
-				ts = parseUsageTime(v["createdAt"])
-			}
-			if ts == 0 {
-				ts = defaultTS
-			}
-			if ts == 0 {
-				ts = info.ModTime().Unix()
-			}
-			st.RecentIDs[blobID] = ts
-			if ts >= cutoff {
-				u.addBucketLocked(ts, "cursor-agent", model, repoLabel(defaultCwd), us)
+			if len(r) >= 2 {
+				blobRows = append(blobRows, [2]string{r[0], r[1]})
 			}
 		}
 	}
 
-	for k, ts := range st.RecentIDs {
-		if ts > 0 && ts < cutoff {
-			delete(st.RecentIDs, k)
-		}
-	}
-	st.DBSize = info.Size()
-	st.DBMtime = info.ModTime().UnixNano()
-	st.WALSize = walSize
-	st.WALMtime = walMtime
-	u.dirty = true
+	u.applyCursorChatStoreRowsLocked(cursorChatStoreTarget{
+		dbPath:    dbPath,
+		stateKey:  stateKey,
+		size:      info.Size(),
+		mtimeNS:   info.ModTime().UnixNano(),
+		mtimeUnix: info.ModTime().Unix(),
+		walSize:   walSize,
+		walMtime:  walMtime,
+	}, metaRows, blobRows, cutoff)
 }
 
 // ---------------------------------------------------------------- optional quota

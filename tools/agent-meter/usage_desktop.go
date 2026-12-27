@@ -61,17 +61,51 @@ const (
 	maxPlanUsageHistBytes = 4 * 1024 * 1024
 )
 
-// claudeDesktopLimitNames maps Claude Desktop plan-usage-history.json short
-// window codes (from Claude.app) to canonical agent-coord quota window names.
-var claudeDesktopLimitNames = map[string]string{
-	"fh": "5h",
-	"sd": "weekly",
-	"sn": "weekly-sonnet",
-	"so": "weekly-opus",
-	"cw": "weekly-cowork",
-	"oa": "weekly-oauth-apps",
-	"om": "weekly-omelette",
-	"op": "omelette-promotional",
+// claudeDesktopLimitSlots orders the 8 canonical Claude Desktop window names
+// alphabetically so parsed outputs are already sorted without extra sorting.
+var claudeDesktopLimitSlots = [8]string{
+	"5h",
+	"omelette-promotional",
+	"weekly",
+	"weekly-cowork",
+	"weekly-oauth-apps",
+	"weekly-omelette",
+	"weekly-opus",
+	"weekly-sonnet",
+}
+
+func claudeDesktopLimitSlot(code []byte) int {
+	if len(code) != 2 {
+		return -1
+	}
+	switch uint16(code[0])<<8 | uint16(code[1]) {
+	case 'f'<<8 | 'h':
+		return 0
+	case 'o'<<8 | 'p':
+		return 1
+	case 's'<<8 | 'd':
+		return 2
+	case 'c'<<8 | 'w':
+		return 3
+	case 'o'<<8 | 'a':
+		return 4
+	case 'o'<<8 | 'm':
+		return 5
+	case 's'<<8 | 'o':
+		return 6
+	case 's'<<8 | 'n':
+		return 7
+	default:
+		return -1
+	}
+}
+
+type planUsageHistCacheEntry struct {
+	path   string
+	size   int64
+	mtime  int64
+	cutoff int64
+	limits []LocalLimit
 }
 
 type desktopScanTask struct {
@@ -117,7 +151,7 @@ func (u *UsageTracker) scanDesktopAppsLocked(cutoff int64) {
 
 	// 2. Antigravity Desktop / IDE transcript_full.jsonl (deduped by
 	//    conversation UUID across antigravity-cli, antigravity, antigravity-ide).
-	for _, p := range discoverAgyDesktopFiles(u.opts.HomeDir, u.state.Files) {
+	for _, p := range discoverAgyDesktopFilesWithBase(u.opts.HomeDir, u.state.Files, u.filesBase) {
 		if task, ok := u.prepareFileTaskLocked("agy", p, cutoff); ok {
 			tasks = append(tasks, desktopScanTask{fileScanTask: task})
 		}
@@ -408,32 +442,52 @@ func (u *UsageTracker) transferAgyConversationWithIndexLocked(newPath string, id
 	u.dirty = true
 }
 
-// discoverAgyDesktopFiles finds Antigravity Desktop and Antigravity IDE
+// discoverAgyDesktopFilesWithBase finds Antigravity Desktop and Antigravity IDE
 // transcript_full.jsonl files while deduplicating by conversation UUID against
 // already-tracked agy files (e.g. ~/.gemini/antigravity-cli/brain) and across
 // mirrored antigravity / antigravity-ide brain directories.
-func discoverAgyDesktopFiles(h string, tracked map[string]*TrackedFile) []string {
+func discoverAgyDesktopFilesWithBase(h string, tracked, base map[string]*TrackedFile) []string {
 	if h == "" {
 		return nil
 	}
-	convOwner := map[string]string{}
-	for path, tf := range tracked {
-		if tf == nil || tf.Kind != "agy" {
-			continue
-		}
-		if id := agyConversationID(path); id != "" {
-			convOwner[id] = filepath.Clean(path)
-		}
-	}
-
-	roots := []string{
+	roots := [2]string{
 		filepath.Join(h, ".gemini", "antigravity", "brain", "*", ".system_generated", "logs", "transcript_full.jsonl"),
 		filepath.Join(h, ".gemini", "antigravity-ide", "brain", "*", ".system_generated", "logs", "transcript_full.jsonl"),
 	}
+	var rootMatches [2][]string
+	totalMatches := 0
+	for i, glob := range roots {
+		m, _ := filepath.Glob(glob)
+		if len(m) > 0 {
+			sort.Strings(m)
+			rootMatches[i] = m
+			totalMatches += len(m)
+		}
+	}
+	if totalMatches == 0 {
+		return nil
+	}
+
+	convOwner := map[string]string{}
+	addTracked := func(m map[string]*TrackedFile) {
+		for path, tf := range m {
+			if tf == nil || tf.Kind != "agy" {
+				continue
+			}
+			if id := agyConversationID(path); id != "" {
+				convOwner[id] = filepath.Clean(path)
+			}
+		}
+	}
+	if len(base) > 0 {
+		addTracked(base)
+	}
+	if len(tracked) > 0 {
+		addTracked(tracked)
+	}
+
 	var out []string
-	for _, glob := range roots {
-		matches, _ := filepath.Glob(glob)
-		sort.Strings(matches)
+	for _, matches := range rootMatches {
 		for _, p := range matches {
 			if info, err := os.Lstat(p); err != nil || info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 				continue
@@ -720,30 +774,94 @@ func enrichClaudeCoworkMeta(logPath string, ctx *ParseCtx) {
 
 // ---------------------------------------------------------------- Claude Desktop plan-usage-history.json
 
-// parseClaudePlanUsageHistory parses Claude Desktop's plan-usage-history.json
-// (v1 and v2 schemas) and returns the latest LocalLimit per utilization window
-// with timestamp >= cutoff.
-func parseClaudePlanUsageHistory(data []byte, cutoff int64) []LocalLimit {
-	var doc struct {
-		Version int               `json:"version"`
-		Samples []json.RawMessage `json:"samples"`
+// readPlanHistoryFloat reads a JSON number or null from s without heap
+// allocations in the common integer and decimal cases.
+func readPlanHistoryFloat(s *jsonFilterScanner) (val float64, isNum bool, isNull bool) {
+	s.skipWS()
+	if s.i >= len(s.b) {
+		s.failed = true
+		return 0, false, false
 	}
-	if json.Unmarshal(data, &doc) != nil || len(doc.Samples) == 0 {
-		return nil
+	if bytes.HasPrefix(s.b[s.i:], []byte("null")) {
+		s.i += 4
+		return 0, false, true
 	}
+	c := s.b[s.i]
+	if c != '-' && (c < '0' || c > '9') {
+		if !s.skipValue(0) {
+			s.failed = true
+		}
+		return 0, false, false
+	}
+	start := s.i
+	if !s.skipNumber() {
+		s.failed = true
+		return 0, false, false
+	}
+	raw := s.b[start:s.i]
+	// Fast zero-alloc path for simple non-negative integers and decimals (e.g. "35", "12.5").
+	if len(raw) <= 15 && raw[0] >= '0' && raw[0] <= '9' {
+		var intPart int64
+		var fracPart int64
+		fracDiv := 1.0
+		seenDot := false
+		simple := true
+		for _, ch := range raw {
+			if ch >= '0' && ch <= '9' {
+				if !seenDot {
+					intPart = intPart*10 + int64(ch-'0')
+				} else {
+					fracPart = fracPart*10 + int64(ch-'0')
+					fracDiv *= 10
+				}
+			} else if ch == '.' && !seenDot {
+				seenDot = true
+			} else {
+				simple = false
+				break
+			}
+		}
+		if simple {
+			if !seenDot {
+				return float64(intPart), true, false
+			}
+			return float64(intPart) + float64(fracPart)/fracDiv, true, false
+		}
+	}
+	// Fallback for negative numbers, scientific notation, or very long decimals.
+	f, ok := parseFloatBytes(raw)
+	if !ok {
+		return 0, false, false
+	}
+	return f, true, false
+}
 
-	latest := map[string]LocalLimit{}
-	record := func(code string, rawPct float64, ts int64) {
-		name, ok := claudeDesktopLimitNames[code]
-		if !ok || math.IsNaN(rawPct) || math.IsInf(rawPct, 0) || rawPct < 0 {
+func parseFloatBytes(raw []byte) (float64, bool) {
+	var f float64
+	if err := json.Unmarshal(raw, &f); err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0, false
+	}
+	return f, true
+}
+
+// parseClaudePlanUsageHistory parses Claude Desktop's plan-usage-history.json
+// (v1 and v2 schemas) using a streaming zero-alloc scanner into a stack-backed
+// [8]LocalLimit array and returns the latest LocalLimit per utilization window
+// with timestamp >= cutoff, sorted by canonical window name.
+func parseClaudePlanUsageHistory(data []byte, cutoff int64) []LocalLimit {
+	var latest [8]LocalLimit
+	var have [8]bool
+
+	record := func(slot int, rawPct float64, ts int64) {
+		if slot < 0 || slot >= 8 || math.IsNaN(rawPct) || math.IsInf(rawPct, 0) || rawPct < 0 {
 			return
 		}
 		used := math.Min(100, math.Max(0, rawPct))
-		prev, exists := latest[name]
-		if !exists || ts >= prev.TS {
-			latest[name] = LocalLimit{
+		if !have[slot] || ts >= latest[slot].TS {
+			have[slot] = true
+			latest[slot] = LocalLimit{
 				Provider: "claude",
-				Name:     name,
+				Name:     claudeDesktopLimitSlots[slot],
 				UsedPct:  used,
 				RemPct:   math.Max(0, 100-used),
 				TS:       ts,
@@ -751,69 +869,266 @@ func parseClaudePlanUsageHistory(data []byte, cutoff int64) []LocalLimit {
 		}
 	}
 
-	for _, rawSample := range doc.Samples {
-		var s struct {
-			T  any                `json:"t"`
-			U  map[string]float64 `json:"u"`
-			FH *float64           `json:"fh"`
-			SD *float64           `json:"sd"`
-		}
-		if json.Unmarshal(rawSample, &s) != nil {
-			continue
-		}
-		ts := parseUsageTime(s.T)
-		if ts <= 0 || ts < cutoff {
-			continue
-		}
-		if len(s.U) > 0 {
-			keys := make([]string, 0, len(s.U))
-			for k := range s.U {
-				keys = append(keys, k)
-			}
-			sort.Strings(keys)
-			for _, k := range keys {
-				record(k, s.U[k], ts)
-			}
-			continue
-		}
-		if s.FH != nil {
-			record("fh", *s.FH, ts)
-		}
-		if s.SD != nil {
-			record("sd", *s.SD, ts)
-		}
-	}
-
-	if len(latest) == 0 {
+	s := jsonFilterScanner{b: data}
+	s.skipWS()
+	if s.i >= len(s.b) || s.b[s.i] != '{' {
 		return nil
 	}
-	names := make([]string, 0, len(latest))
-	for k := range latest {
-		names = append(names, k)
+	docInvalid := false
+	ok := s.scanObject(0, func(key []byte, s *jsonFilterScanner) bool {
+		if len(key) == 7 && string(key) == "samples" {
+			s.skipWS()
+			if s.i >= len(s.b) {
+				s.failed = true
+				return true
+			}
+			if bytes.HasPrefix(s.b[s.i:], []byte("null")) {
+				s.i += 4
+				return true
+			}
+			if s.b[s.i] != '[' {
+				docInvalid = true
+				if !s.skipValue(1) {
+					s.failed = true
+				}
+				return true
+			}
+			s.i++ // consume '['
+			s.skipWS()
+			if s.i < len(s.b) && s.b[s.i] == ']' {
+				s.i++
+				return true
+			}
+			for {
+				s.skipWS()
+				if s.i >= len(s.b) {
+					s.failed = true
+					return true
+				}
+				if s.b[s.i] == '{' {
+					var ts int64
+					var hasU bool
+					var uVals [8]float64
+					var uSeen [8]bool
+					var fhVal, sdVal float64
+					var hasFH, hasSD bool
+					sampleBad := false
+
+					if !s.scanObject(2, func(sk []byte, s *jsonFilterScanner) bool {
+						switch len(sk) {
+						case 1:
+							switch sk[0] {
+							case 't':
+								ts = s.readTimestamp()
+								return true
+							case 'u':
+								s.skipWS()
+								if s.i >= len(s.b) {
+									s.failed = true
+									return true
+								}
+								if bytes.HasPrefix(s.b[s.i:], []byte("null")) {
+									s.i += 4
+									return true
+								}
+								if s.b[s.i] != '{' {
+									sampleBad = true
+									if !s.skipValue(3) {
+										s.failed = true
+									}
+									return true
+								}
+								s.scanObject(3, func(uk []byte, s *jsonFilterScanner) bool {
+									v, isNum, isNull := readPlanHistoryFloat(s)
+									if !isNum && !isNull {
+										sampleBad = true
+										return true
+									}
+									hasU = true
+									if slot := claudeDesktopLimitSlot(uk); slot >= 0 {
+										uVals[slot] = v
+										uSeen[slot] = true
+									}
+									return true
+								})
+								return true
+							}
+						case 2:
+							switch uint16(sk[0])<<8 | uint16(sk[1]) {
+							case 'f'<<8 | 'h':
+								v, isNum, isNull := readPlanHistoryFloat(s)
+								if isNum {
+									fhVal = v
+									hasFH = true
+								} else if !isNull {
+									sampleBad = true
+								}
+								return true
+							case 's'<<8 | 'd':
+								v, isNum, isNull := readPlanHistoryFloat(s)
+								if isNum {
+									sdVal = v
+									hasSD = true
+								} else if !isNull {
+									sampleBad = true
+								}
+								return true
+							}
+						}
+						return false
+					}) {
+						return true
+					}
+					if !sampleBad && ts > 0 && ts >= cutoff {
+						if hasU {
+							for slot := 0; slot < 8; slot++ {
+								if uSeen[slot] {
+									record(slot, uVals[slot], ts)
+								}
+							}
+						} else {
+							if hasFH {
+								record(0, fhVal, ts)
+							}
+							if hasSD {
+								record(2, sdVal, ts)
+							}
+						}
+					}
+				} else {
+					if !s.skipValue(2) {
+						s.failed = true
+						return true
+					}
+				}
+				s.skipWS()
+				if s.i >= len(s.b) {
+					s.failed = true
+					return true
+				}
+				if s.b[s.i] == ',' {
+					s.i++
+					continue
+				}
+				if s.b[s.i] == ']' {
+					s.i++
+					return true
+				}
+				s.failed = true
+				return true
+			}
+		}
+		return false
+	})
+	if !ok || s.failed || docInvalid {
+		return nil
 	}
-	sort.Strings(names)
-	out := make([]LocalLimit, 0, len(names))
-	for _, n := range names {
-		out = append(out, latest[n])
+	s.skipWS()
+	if s.i != len(s.b) {
+		return nil
+	}
+
+	count := 0
+	for i := 0; i < 8; i++ {
+		if have[i] {
+			count++
+		}
+	}
+	if count == 0 {
+		return nil
+	}
+	out := make([]LocalLimit, 0, count)
+	for i := 0; i < 8; i++ {
+		if have[i] {
+			out = append(out, latest[i])
+		}
 	}
 	return out
+}
+
+func (u *UsageTracker) activePlanUsageHistCache() []planUsageHistCacheEntry {
+	if u.planUsageHistUpdated || len(u.planUsageHistBase) == 0 {
+		return u.planUsageHistCache
+	}
+	return u.planUsageHistBase
+}
+
+func (u *UsageTracker) ensureMutablePlanUsageHistCache() {
+	if !u.planUsageHistUpdated && len(u.planUsageHistBase) > 0 {
+		cp := make([]planUsageHistCacheEntry, len(u.planUsageHistBase))
+		copy(cp, u.planUsageHistBase)
+		u.planUsageHistCache = cp
+	}
+	u.planUsageHistUpdated = true
 }
 
 func (u *UsageTracker) scanClaudeDesktopLimitsLocked(claudeDirs []string, cutoff int64) {
 	for _, dir := range claudeDirs {
 		p := filepath.Join(dir, "plan-usage-history.json")
-		f, err := os.Open(p)
-		if err != nil {
+		info, err := os.Stat(p)
+		if err != nil || info.IsDir() {
+			// Evict stale cache entry if the file disappeared.
+			cache := u.activePlanUsageHistCache()
+			for i := range cache {
+				if cache[i].path == p {
+					u.ensureMutablePlanUsageHistCache()
+					u.planUsageHistCache = append(u.planUsageHistCache[:i], u.planUsageHistCache[i+1:]...)
+					break
+				}
+			}
 			continue
 		}
-		data, rerr := io.ReadAll(io.LimitReader(f, maxPlanUsageHistBytes))
-		_ = f.Close()
-		if rerr != nil || len(data) == 0 {
-			continue
+
+		size := info.Size()
+		mtime := info.ModTime().UnixNano()
+		cache := u.activePlanUsageHistCache()
+		cachedIdx := -1
+		for i := range cache {
+			if cache[i].path == p {
+				cachedIdx = i
+				break
+			}
 		}
-		for _, lim := range parseClaudePlanUsageHistory(data, cutoff) {
+
+		var limits []LocalLimit
+		if cachedIdx >= 0 && cache[cachedIdx].size == size && cache[cachedIdx].mtime == mtime && cutoff >= cache[cachedIdx].cutoff {
+			limits = cache[cachedIdx].limits
+		} else {
+			if size > 0 {
+				f, oerr := os.Open(p)
+				if oerr != nil {
+					continue
+				}
+				data, rerr := io.ReadAll(io.LimitReader(f, maxPlanUsageHistBytes))
+				_ = f.Close()
+				if rerr != nil {
+					continue
+				}
+				if len(data) > 0 {
+					limits = parseClaudePlanUsageHistory(data, cutoff)
+				}
+			}
+			u.ensureMutablePlanUsageHistCache()
+			entry := planUsageHistCacheEntry{
+				path:   p,
+				size:   size,
+				mtime:  mtime,
+				cutoff: cutoff,
+				limits: limits,
+			}
+			if cachedIdx >= 0 {
+				u.planUsageHistCache[cachedIdx] = entry
+			} else {
+				u.planUsageHistCache = append(u.planUsageHistCache, entry)
+			}
+		}
+
+		for _, lim := range limits {
+			if lim.TS < cutoff {
+				continue
+			}
 			key := lim.Provider + "|" + lim.Name
-			prev := u.state.Limits[key]
+			prev := u.readLimitLocked(key)
 			if prev != nil && (lim.TS < prev.TS || (lim.TS == prev.TS && prev.UsedPct == lim.UsedPct && prev.RemPct == lim.RemPct)) {
 				continue
 			}
