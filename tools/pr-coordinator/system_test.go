@@ -1,11 +1,15 @@
 package prcoord
 
 import (
+	"bufio"
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sync"
 	"testing"
+	"time"
 )
 
 func writeFakeBinary(t *testing.T, path string) {
@@ -163,5 +167,69 @@ func TestCLIFallsBackToLookPathWhenExecutableDeleted(t *testing.T) {
 	}
 	if got := CLI("status")[0]; got != "pr-coord" {
 		t.Fatalf("CLI bare executable = %q, want %q", got, "pr-coord")
+	}
+}
+
+func TestExecWaitDelayPositiveWhenStopGraceZero(t *testing.T) {
+	if got := execWaitDelay(0); got <= 0 {
+		t.Fatalf("execWaitDelay(0) = %s, want > 0", got)
+	}
+	if got := execWaitDelay(-time.Second); got <= 0 {
+		t.Fatalf("execWaitDelay(-1s) = %s, want > 0", got)
+	}
+	if got := execWaitDelay(250 * time.Millisecond); got != 250*time.Millisecond {
+		t.Fatalf("execWaitDelay(250ms) = %s, want 250ms", got)
+	}
+	if runtime.GOOS == "windows" {
+		return
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pr.Close()
+
+	p, err := (ExecRunner{}).Start(ctx, &Cmd{
+		Args:       []string{"sh", "-c", `trap "" TERM; echo ready; exec sleep 60`},
+		Env:        []string{"PATH=" + os.Getenv("PATH"), "PR_COORD_STOP_GRACE=0"},
+		Stdout:     pw,
+		NewSession: true,
+	})
+	if err != nil {
+		pw.Close()
+		t.Fatal(err)
+	}
+	pw.Close()
+
+	ep := p.(*execProcess)
+	if ep.cmd.WaitDelay <= 0 {
+		cancel()
+		_, _ = p.Wait()
+		t.Fatalf("cmd.WaitDelay = %s, want > 0", ep.cmd.WaitDelay)
+	}
+
+	line, err := bufio.NewReader(pr).ReadString('\n')
+	if err != nil || line != "ready\n" {
+		cancel()
+		_, _ = p.Wait()
+		t.Fatalf("ready handshake failed: line=%q err=%v", line, err)
+	}
+
+	cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, waitErr := p.Wait()
+		done <- waitErr
+	}()
+	select {
+	case waitErr := <-done:
+		if !errors.Is(waitErr, context.Canceled) {
+			t.Fatalf("Wait() err = %v, want context.Canceled", waitErr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Wait() blocked with PR_COORD_STOP_GRACE=0")
 	}
 }

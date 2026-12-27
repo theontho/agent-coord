@@ -186,6 +186,13 @@ func execGroupGrace(environ []string) time.Duration {
 	return groupGrace
 }
 
+func execWaitDelay(grace time.Duration) time.Duration {
+	if grace <= 0 {
+		return 10 * time.Millisecond
+	}
+	return grace
+}
+
 // Start implements Runner.
 func (ExecRunner) Start(ctx context.Context, c *Cmd) (Process, error) {
 	if len(c.Args) == 0 {
@@ -209,7 +216,7 @@ func (ExecRunner) Start(ctx context.Context, c *Cmd) (Process, error) {
 	p := &execProcess{ctx: ctx, cmd: cmd, grace: grace}
 	if c.NewSession {
 		setNewSession(cmd)
-		cmd.WaitDelay = grace
+		cmd.WaitDelay = execWaitDelay(grace)
 		cmd.Cancel = func() error {
 			<-started
 			p.cancelled = time.Now()

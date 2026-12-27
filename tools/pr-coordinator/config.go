@@ -262,14 +262,27 @@ func sshArgv(alias string) []string {
 	return sshArgvWithOptions(runtime.GOOS, alias, controlPath)
 }
 
+func isSafeSSHRuntimeDir(dir string) bool {
+	return strings.HasPrefix(dir, "/") && !strings.ContainsAny(dir, " \t\r\n")
+}
+
 func sshRuntimeDir(goos string, environ []string) string {
 	if goos == "windows" {
 		return os.TempDir()
 	}
-	if dir, ok := lookupEnv(environ, "XDG_RUNTIME_DIR"); ok && strings.HasPrefix(dir, "/") {
+	if dir, ok := lookupEnv(environ, "XDG_RUNTIME_DIR"); ok && isSafeSSHRuntimeDir(dir) {
 		return dir
 	}
-	return os.TempDir()
+	if dir, ok := lookupEnv(environ, "TMPDIR"); ok {
+		if isSafeSSHRuntimeDir(dir) {
+			return dir
+		}
+		return "/tmp"
+	}
+	if dir := os.TempDir(); !strings.ContainsAny(dir, " \t\r\n") && (runtime.GOOS == "windows" || strings.HasPrefix(dir, "/")) {
+		return dir
+	}
+	return "/tmp"
 }
 
 func sshControlPath(goos, alias, baseDir string, uid int, ensureDir func(string) bool) string {
@@ -280,7 +293,7 @@ func sshControlPath(goos, alias, baseDir string, uid int, ensureDir func(string)
 	name := "s-" + hex.EncodeToString(sum[:6])
 	subName := fmt.Sprintf("pcs-%d", uid)
 	candidates := make([]string, 0, 2)
-	if baseDir != "" {
+	if baseDir != "" && !strings.ContainsAny(baseDir, " \t\r\n") {
 		candidates = append(candidates, filepath.Join(baseDir, subName))
 	}
 	if baseDir != "/tmp" {

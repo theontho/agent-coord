@@ -1097,6 +1097,23 @@ func TestSSHArgvMultiplexingPOSIXAndWindows(t *testing.T) {
 	if dir := sshRuntimeDir("linux", []string{"XDG_RUNTIME_DIR=relative"}); dir != os.TempDir() {
 		t.Fatalf("relative XDG_RUNTIME_DIR should fall back to os.TempDir(), got %q", dir)
 	}
+	for _, ws := range []string{"/run/user/my dir", "/run/user/my\tdir", "/run/user/my\rdir", "/run/user/my\ndir"} {
+		if dir := sshRuntimeDir("linux", []string{"XDG_RUNTIME_DIR=" + ws, "TMPDIR=/tmp/clean"}); dir != "/tmp/clean" {
+			t.Fatalf("whitespace XDG_RUNTIME_DIR %q should fall back to /tmp/clean, got %q", ws, dir)
+		}
+		if dir := sshRuntimeDir("linux", []string{"XDG_RUNTIME_DIR=" + ws, "TMPDIR=" + ws}); dir != "/tmp" {
+			t.Fatalf("whitespace XDG_RUNTIME_DIR and TMPDIR %q should fall back to /tmp, got %q", ws, dir)
+		}
+		if dir := sshRuntimeDir("linux", []string{"TMPDIR=" + ws}); dir != "/tmp" {
+			t.Fatalf("whitespace TMPDIR %q should fall back to /tmp, got %q", ws, dir)
+		}
+	}
+	wsSock := sshControlPath("darwin", "worker", "/tmp/dir with space", 501, func(dir string) bool {
+		return strings.HasPrefix(dir, filepath.Join("/tmp", "pcs-501"))
+	})
+	if !strings.HasPrefix(wsSock, filepath.Join("/tmp", "pcs-501", "s-")) {
+		t.Fatalf("expected /tmp fallback for whitespace baseDir, got %q", wsSock)
+	}
 	if dir := sshRuntimeDir("windows", []string{"XDG_RUNTIME_DIR=/run/user/1000"}); dir != os.TempDir() {
 		t.Fatalf("windows sshRuntimeDir = %q, want os.TempDir()", dir)
 	}
@@ -1147,5 +1164,55 @@ func TestRemoteJobStopArgs(t *testing.T) {
 	zero := remoteJobStopArgs("id1", 0)
 	if !slices.Equal(zero[4:], []string{"id1", "0", "0"}) {
 		t.Fatalf("0ms stop args = %q", zero)
+	}
+}
+
+func TestOnHostJobStopTimeoutScalesWithGrace(t *testing.T) {
+	if got := remoteJobStopTimeout(0); got != 30*time.Second {
+		t.Fatalf("remoteJobStopTimeout(0) = %s, want 30s", got)
+	}
+	if got := remoteJobStopTimeout(defaultRemoteJobStopGrace); got != 30*time.Second {
+		t.Fatalf("remoteJobStopTimeout(5s) = %s, want 30s", got)
+	}
+	if got := remoteJobStopTimeout(60 * time.Second); got != 85*time.Second {
+		t.Fatalf("remoteJobStopTimeout(60s) = %s, want 85s", got)
+	}
+
+	WithProject(t, "[hosts.worker]\nssh = \"worker\"\n", "")
+	runner := NewFakeRunner()
+	a := *app
+	a.Runner = runner
+	a.Environ = append(slices.Clone(a.Environ), "PR_COORD_STOP_GRACE=60s")
+	Patch(t, &app, &a)
+
+	var stopRemaining time.Duration
+	var stopWords []string
+	calls := 0
+	runner.Handle("ssh", func(inv *Invocation) int {
+		calls++
+		if calls == 1 {
+			return ExitTimeout
+		}
+		deadline, ok := inv.Ctx.Deadline()
+		if !ok {
+			t.Fatal("cleanup ssh call has no deadline")
+		}
+		stopRemaining = time.Until(deadline)
+		stopWords = shellWords(inv)
+		return 0
+	})
+
+	_, err := onHostJob(context.Background(), "worker", []string{"sleep", "60"}, "", CmdOpts{Timeout: time.Second}, io.Discard, io.Discard)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("onHostJob err = %v, want DeadlineExceeded", err)
+	}
+	if calls != 2 {
+		t.Fatalf("ssh calls = %d, want 2", calls)
+	}
+	if stopRemaining < 80*time.Second || stopRemaining > 86*time.Second {
+		t.Fatalf("cleanup timeout remaining = %s, want ~85s", stopRemaining)
+	}
+	if len(stopWords) < 7 || stopWords[5] != "300" || stopWords[6] != "0.2" {
+		t.Fatalf("stop args = %q, want 300 iterations of 0.2s", stopWords)
 	}
 }

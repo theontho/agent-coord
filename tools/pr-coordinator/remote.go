@@ -178,6 +178,10 @@ func currentRemoteJobStopGrace() time.Duration {
 	return remoteJobStopGrace
 }
 
+func remoteJobStopTimeout(grace time.Duration) time.Duration {
+	return max(30*time.Second, grace+25*time.Second)
+}
+
 func remoteJobStopArgs(id string, grace time.Duration) []string {
 	if grace <= 0 {
 		return []string{"sh", "-c", remoteJobStop, "pr-coord", id, "0", "0"}
@@ -217,7 +221,8 @@ func onHostJob(ctx context.Context, host string, argv []string, dir string, o Cm
 	if err == nil {
 		return code, nil
 	}
-	stop, serr := runCapture(context.WithoutCancel(ctx), append(ssh, ShlexJoin(remoteJobStopArgs(id, currentRemoteJobStopGrace()))), 30*time.Second)
+	grace := currentRemoteJobStopGrace()
+	stop, serr := runCapture(context.WithoutCancel(ctx), append(ssh, ShlexJoin(remoteJobStopArgs(id, grace))), remoteJobStopTimeout(grace))
 	if serr == nil {
 		serr = checkExit(stop)
 	}
