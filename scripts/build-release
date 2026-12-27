@@ -13,15 +13,63 @@ out=$(cd "$out" && pwd)
 RELEASE_BINS=$(. "$root/tools/$tool/tool.conf" && echo "$RELEASE_BINS")
 # shellcheck source=/dev/null
 VERSION_PKG=$(. "$root/tools/$tool/tool.conf" && printf '%s\n' "${VERSION_PKG:-main}")
+
+if [[ -z ${BUILD_JOBS:-} ]]; then
+  if command -v nproc >/dev/null 2>&1; then
+    cpus=$(nproc)
+  elif command -v sysctl >/dev/null 2>&1; then
+    cpus=$(sysctl -n hw.ncpu 2>/dev/null || echo 2)
+  else
+    cpus=2
+  fi
+  if ! [[ $cpus =~ ^[0-9]+$ ]]; then
+    cpus=2
+  fi
+  if (( cpus < 2 )); then
+    cpus=2
+  elif (( cpus > 4 )); then
+    cpus=4
+  fi
+  BUILD_JOBS=$cpus
+fi
+if ! [[ $BUILD_JOBS =~ ^[0-9]+$ ]] || (( BUILD_JOBS < 1 )); then
+  echo "invalid BUILD_JOBS: $BUILD_JOBS" >&2
+  exit 1
+fi
+
+pids=()
+failed=0
+
+wait_oldest() {
+  if ! wait "${pids[0]}"; then
+    failed=1
+  fi
+  if (( ${#pids[@]} > 1 )); then
+    pids=("${pids[@]:1}")
+  else
+    pids=()
+  fi
+}
+
 for pair in $RELEASE_BINS; do
   name=${pair%%=*} pkg=${pair#*=}
   [[ $pair == *=* ]] || pkg=.
   for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64; do
+    if (( ${#pids[@]} >= BUILD_JOBS )); then
+      wait_oldest
+    fi
     os=${target%/*} arch=${target#*/}
     asset=$name-$os-$arch
     [[ $os != windows ]] || asset+=.exe
     echo "building $asset"
-    (cd "$root/tools/$tool/$pkg" && CGO_ENABLED=0 GOOS=$os GOARCH=$arch \
-      go build -trimpath -ldflags "-s -w -X ${VERSION_PKG}.buildTag=$tag -X ${VERSION_PKG}.buildCommit=$commit" -o "$out/$asset" .)
+    (cd "$root/tools/$tool/$pkg" && CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" \
+      go build -trimpath -ldflags "-s -w -X ${VERSION_PKG}.buildTag=$tag -X ${VERSION_PKG}.buildCommit=$commit" -o "$out/$asset" .) &
+    pids+=("$!")
   done
 done
+
+while (( ${#pids[@]} > 0 )); do
+  wait_oldest
+done
+
+exit "$failed"
