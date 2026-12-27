@@ -840,3 +840,166 @@ func TestDiscoverLogFilesJSONLDirsAndClaudeParentFirstOrder(t *testing.T) {
 	assertEq(t, byKey["pi"].Input, int64(400))
 	assertEq(t, byKey["pi"].Output, int64(60))
 }
+
+func TestDiscoverLogFilesDateDirPruningEdgeCases(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	claudeDir := filepath.Join(home, ".claude")
+	codexDir := filepath.Join(home, ".codex")
+
+	mustWrite := func(rel string) string {
+		p := filepath.Join(home, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(`{"type":"session_meta"}`+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	oldYear := mustWrite(".codex/sessions/2024/06/15/rollout-old-year.jsonl")
+	oldMonth := mustWrite(".codex/sessions/2026/03/10/rollout-old-month.jsonl")
+	oldDay := mustWrite(".codex/sessions/2026/12/01/rollout-old-day.jsonl")
+	padBoundary := mustWrite(".codex/sessions/2026/12/12/rollout-pad-boundary.jsonl")
+	inWindow := mustWrite(".codex/sessions/2026/12/13/rollout-in-window.jsonl")
+	nonDate := mustWrite(".codex/sessions/misc/01/02/rollout-nondate.jsonl")
+	invalidMonth := mustWrite(".codex/sessions/2026/13/01/rollout-invalid-month.jsonl")
+	invalidDay := mustWrite(".codex/sessions/2026/12/32/rollout-invalid-day.jsonl")
+
+	// Cutoff = 2026-12-13 12:00:00 UTC.
+	// 2026/12/12 ends 2026-12-13 00:00 UTC; +24h tz pad = 2026-12-14 00:00 UTC >= cutoff -> kept.
+	// 2026/12/01 ends 2026-12-02 00:00 UTC; +24h tz pad = 2026-12-03 00:00 UTC < cutoff -> pruned.
+	cutoff := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC).Unix()
+
+	all := discoverLogFiles(home, claudeDir, codexDir)
+	if len(all) != 8 {
+		t.Fatalf("uncutoff discovery len=%d, want 8: %+v", len(all), all)
+	}
+
+	pruned := discoverLogFilesCutoff(home, claudeDir, codexDir, cutoff)
+	got := make(map[string]bool, len(pruned))
+	for _, d := range pruned {
+		got[d.path] = true
+	}
+
+	for _, dropped := range []string{oldYear, oldMonth, oldDay} {
+		if got[dropped] {
+			t.Fatalf("expected out-of-window date dir file %q to be pruned", dropped)
+		}
+	}
+	for _, kept := range []string{padBoundary, inWindow, nonDate, invalidMonth, invalidDay} {
+		if !got[kept] {
+			t.Fatalf("expected boundary/non-date file %q to be kept; got=%v", kept, pruned)
+		}
+	}
+}
+
+func TestDiscoverLogFilesParallelDeterminism(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	claudeDir := filepath.Join(home, ".claude")
+	codexDir := filepath.Join(home, ".codex")
+
+	mustWrite := func(rel, body string) {
+		p := filepath.Join(home, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for i := 0; i < 12; i++ {
+		mustWrite(fmt.Sprintf(".claude/projects/proj-%02d/top.jsonl", i), "{}\n")
+		mustWrite(fmt.Sprintf(".claude/projects/proj-%02d/sess.jsonl/subagents/sub.jsonl", i), "{}\n")
+		mustWrite(fmt.Sprintf(".codex/sessions/2026/12/%02d/rollout-%02d.jsonl", 10+i%5, i), "{}\n")
+		mustWrite(fmt.Sprintf(".pi/agent/sessions/p-%02d/s.jsonl", i), "{}\n")
+		mustWrite(fmt.Sprintf(".omp/agent/sessions/o-%02d/dir.jsonl/s.jsonl", i), "{}\n")
+		mustWrite(fmt.Sprintf(".copilot/session-state/cp-%02d/events.jsonl", i), "{}\n")
+		mustWrite(fmt.Sprintf(".gemini/antigravity-cli/brain/agy-%02d/.system_generated/logs/transcript_full.jsonl", i), "{}\n")
+		mustWrite(fmt.Sprintf(".grok/sessions/repo-%02d/s-%02d/events.jsonl", i, i), "{}\n")
+		mustWrite(fmt.Sprintf(".grok/sessions/repo-%02d/s-%02d/usage.json", i, i), "{}")
+	}
+	mustWrite(".omp/agent/sessions/remote-peer/p/s.jsonl", "{}\n")
+
+	baseline := discoverLogFiles(home, claudeDir, codexDir)
+	if len(baseline) != 12*8 {
+		t.Fatalf("expected %d discovered files, got %d", 12*8, len(baseline))
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan string, 16)
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for r := 0; r < 3; r++ {
+				got := discoverLogFiles(home, claudeDir, codexDir)
+				if len(got) != len(baseline) {
+					errs <- fmt.Sprintf("len mismatch: %d != %d", len(got), len(baseline))
+					return
+				}
+				for i := range got {
+					if got[i] != baseline[i] {
+						errs <- fmt.Sprintf("idx %d mismatch: %+v != %+v", i, got[i], baseline[i])
+						return
+					}
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		t.Fatal(e)
+	}
+}
+
+func BenchmarkDiscoverLogFiles(b *testing.B) {
+	home := b.TempDir()
+	claudeDir := filepath.Join(home, ".claude")
+	codexDir := filepath.Join(home, ".codex")
+	write := func(rel string) {
+		p := filepath.Join(home, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			b.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("{}\n"), 0o644); err != nil {
+			b.Fatal(err)
+		}
+	}
+	for i := 0; i < 40; i++ {
+		write(fmt.Sprintf(".claude/projects/p-%02d/top.jsonl", i))
+		write(fmt.Sprintf(".claude/projects/p-%02d/s/subagents/sub.jsonl", i))
+		write(fmt.Sprintf(".gemini/antigravity-cli/brain/agy-%02d/.system_generated/logs/transcript_full.jsonl", i))
+		write(fmt.Sprintf(".grok/sessions/r-%02d/s/events.jsonl", i))
+		write(fmt.Sprintf(".copilot/session-state/cp-%02d/events.jsonl", i))
+	}
+	for y := 2024; y <= 2026; y++ {
+		for m := 1; m <= 12; m++ {
+			write(fmt.Sprintf(".codex/sessions/%04d/%02d/15/rollout-1.jsonl", y, m))
+		}
+	}
+	cutoff := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC).Unix()
+
+	b.Run("NoCutoff", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			got := discoverLogFiles(home, claudeDir, codexDir)
+			if len(got) != 236 {
+				b.Fatalf("got %d files, want 236", len(got))
+			}
+		}
+	})
+	b.Run("WithCutoff", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			got := discoverLogFilesCutoff(home, claudeDir, codexDir, cutoff)
+			if len(got) != 201 {
+				b.Fatalf("got %d files, want 201", len(got))
+			}
+		}
+	})
+}

@@ -6,7 +6,10 @@ package meter
 // storage footprint scanning.
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
@@ -1732,13 +1735,366 @@ func agentStorageSpecs(home string) []storageAgentSpec {
 	return active
 }
 
+const (
+	storageCacheVersion    = 1
+	defaultStorageCacheTTL = 60 * time.Second
+	storageCacheMaxDirs    = 250000
+)
+
+var (
+	storageCacheTTL = defaultStorageCacheTTL
+	storageNowFn    = time.Now
+
+	storageCacheMu      sync.Mutex
+	storageCacheMemPath string
+	storageCacheMemInfo os.FileInfo
+	storageCacheMemData *storageCacheFile
+)
+
+type storageDirMemo struct {
+	MtimeNS     int64    `json:"m"`
+	DirectFiles int64    `json:"f,omitempty"`
+	DirectBytes int64    `json:"b,omitempty"`
+	Subdirs     []string `json:"s,omitempty"`
+	CachedAt    int64    `json:"t"`
+}
+
+type storageFileStatMemo struct {
+	Size    int64 `json:"z"`
+	MtimeNS int64 `json:"m"`
+}
+
+type storageReportMemo struct {
+	Report      AgentStorageReport             `json:"report"`
+	FileRoots   map[string]storageFileStatMemo `json:"file_roots,omitempty"`
+	PartialDirs map[string]int64               `json:"partial_dirs,omitempty"`
+	CachedAt    int64                          `json:"t"`
+}
+
+type storageCacheFile struct {
+	Version int                          `json:"version"`
+	Dirs    map[string]storageDirMemo    `json:"dirs"`
+	Reports map[string]storageReportMemo `json:"reports,omitempty"`
+}
+
+func storageCachePath() string {
+	return filepath.Join(meterStateDir(), "storage-cache.json")
+}
+
+// loadStorageCache returns an immutable snapshot of memoized directory entries
+// and cached reports from <stateDir>/storage-cache.json (backed by an
+// in-process mirror).
+func loadStorageCache(path string) *storageCacheFile {
+	if path == "" {
+		return nil
+	}
+	info, statErr := os.Stat(path)
+
+	storageCacheMu.Lock()
+	if storageCacheMemData != nil && storageCacheMemPath == path && statErr == nil && sameUsageFile(info, storageCacheMemInfo) {
+		cf := storageCacheMemData
+		storageCacheMu.Unlock()
+		return cf
+	}
+	storageCacheMu.Unlock()
+
+	if statErr != nil {
+		if errors.Is(statErr, fs.ErrNotExist) {
+			storageCacheMu.Lock()
+			if storageCacheMemPath == path {
+				storageCacheMemInfo = nil
+				storageCacheMemData = nil
+			}
+			storageCacheMu.Unlock()
+		}
+		return nil
+	}
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var parsed storageCacheFile
+	if err := json.Unmarshal(raw, &parsed); err != nil || parsed.Version != storageCacheVersion {
+		return nil
+	}
+	if parsed.Dirs == nil {
+		parsed.Dirs = map[string]storageDirMemo{}
+	}
+	if parsed.Reports == nil {
+		parsed.Reports = map[string]storageReportMemo{}
+	}
+
+	storageCacheMu.Lock()
+	storageCacheMemPath = path
+	storageCacheMemInfo = info
+	storageCacheMemData = &parsed
+	storageCacheMu.Unlock()
+	return &parsed
+}
+
+func buildStorageSpecsSignature(home string, maxWalkFiles int, specs []storageAgentSpec) string {
+	var b strings.Builder
+	b.WriteString(filepath.Clean(home))
+	b.WriteByte('|')
+	b.WriteString(strconv.Itoa(maxWalkFiles))
+	for _, s := range specs {
+		b.WriteByte('\n')
+		b.WriteString(s.agent)
+		b.WriteByte('=')
+		for i, p := range s.paths {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(p)
+		}
+	}
+	return b.String()
+}
+
+func pathEqualOrDescendant(root, candidate string) bool {
+	if candidate == root {
+		return true
+	}
+	if len(candidate) <= len(root) || !strings.HasPrefix(candidate, root) {
+		return false
+	}
+	if root == string(filepath.Separator) || strings.HasSuffix(root, string(filepath.Separator)) {
+		return true
+	}
+	return candidate[len(root)] == filepath.Separator
+}
+
+func cloneAgentStorageReport(rep AgentStorageReport, durMS int64) AgentStorageReport {
+	cp := rep
+	cp.DurationMS = durMS
+	if len(rep.Entries) > 0 {
+		cp.Entries = make([]AgentStorageEntry, len(rep.Entries))
+		for i, e := range rep.Entries {
+			ec := e
+			if len(e.Paths) > 0 {
+				ec.Paths = append([]string(nil), e.Paths...)
+			}
+			cp.Entries[i] = ec
+		}
+	}
+	return cp
+}
+
+// tryCachedStorageReport checks whether the cached report for sig is fresh and
+// validates every directory and file root contributing to it via parallel Lstat.
+func tryCachedStorageReport(cf *storageCacheFile, sig string, specs []storageAgentSpec, maxWorkers int, nowUnix, ttlSec int64) (AgentStorageReport, bool) {
+	if cf == nil || ttlSec <= 0 {
+		return AgentStorageReport{}, false
+	}
+	repMemo, ok := cf.Reports[sig]
+	if !ok || nowUnix-repMemo.CachedAt >= ttlSec || repMemo.CachedAt > nowUnix+60 {
+		return AgentStorageReport{}, false
+	}
+
+	// Verify regular-file roots (e.g. Cursor state.vscdb).
+	for p, want := range repMemo.FileRoots {
+		info, err := os.Lstat(p)
+		if err != nil || !info.Mode().IsRegular() || info.Size() != want.Size || info.ModTime().UnixNano() != want.MtimeNS {
+			return AgentStorageReport{}, false
+		}
+	}
+
+	var roots []string
+	for _, s := range specs {
+		for _, p := range s.paths {
+			if _, isFile := repMemo.FileRoots[p]; !isFile {
+				roots = append(roots, filepath.Clean(p))
+			}
+		}
+	}
+
+	type dirCheck struct {
+		path    string
+		mtimeNS int64
+	}
+	checks := make([]dirCheck, 0, len(repMemo.PartialDirs)+len(roots)*4)
+	for p, mt := range repMemo.PartialDirs {
+		checks = append(checks, dirCheck{path: p, mtimeNS: mt})
+	}
+	for dir, memo := range cf.Dirs {
+		if nowUnix-memo.CachedAt >= ttlSec || memo.CachedAt > nowUnix+60 {
+			return AgentStorageReport{}, false
+		}
+		matched := false
+		for _, r := range roots {
+			if pathEqualOrDescendant(r, dir) {
+				matched = true
+				break
+			}
+		}
+		if matched {
+			if _, dup := repMemo.PartialDirs[dir]; !dup {
+				checks = append(checks, dirCheck{path: dir, mtimeNS: memo.MtimeNS})
+			}
+		}
+	}
+	if len(checks) == 0 && len(roots) > 0 {
+		return AgentStorageReport{}, false
+	}
+
+	if len(checks) <= 4 || maxWorkers <= 1 {
+		for _, c := range checks {
+			info, err := os.Lstat(c.path)
+			if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() || info.ModTime().UnixNano() != c.mtimeNS {
+				return AgentStorageReport{}, false
+			}
+		}
+		return repMemo.Report, true
+	}
+
+	var failed atomic.Bool
+	var next atomic.Int64
+	nWorkers := min(maxWorkers, len(checks))
+	var wg sync.WaitGroup
+	wg.Add(nWorkers)
+	for w := 0; w < nWorkers; w++ {
+		go func() {
+			defer restoreTerminalOnPanic()
+			defer wg.Done()
+			for {
+				if failed.Load() {
+					return
+				}
+				i := int(next.Add(1) - 1)
+				if i >= len(checks) {
+					return
+				}
+				c := checks[i]
+				info, err := os.Lstat(c.path)
+				if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() || info.ModTime().UnixNano() != c.mtimeNS {
+					failed.Store(true)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if failed.Load() {
+		return AgentStorageReport{}, false
+	}
+	return repMemo.Report, true
+}
+
+func saveStorageCache(path string, base *storageCacheFile, states []*dirWalkState, sig string, rep AgentStorageReport, nowUnix, ttlSec int64) {
+	if path == "" || ttlSec <= 0 {
+		return
+	}
+	var baseDirs map[string]storageDirMemo
+	var baseReports map[string]storageReportMemo
+	if base != nil {
+		baseDirs = base.Dirs
+		baseReports = base.Reports
+	}
+
+	nextDirs := make(map[string]storageDirMemo, len(baseDirs)+64)
+	for k, v := range baseDirs {
+		if nowUnix-v.CachedAt >= ttlSec || v.CachedAt > nowUnix+60 {
+			continue
+		}
+		nextDirs[k] = v
+	}
+	for _, st := range states {
+		for k := range st.deletes {
+			delete(nextDirs, k)
+		}
+		for k, v := range st.updates {
+			nextDirs[k] = v
+		}
+	}
+	if len(nextDirs) > storageCacheMaxDirs {
+		type kv struct {
+			k string
+			t int64
+		}
+		all := make([]kv, 0, len(nextDirs))
+		for k, v := range nextDirs {
+			all = append(all, kv{k: k, t: v.CachedAt})
+		}
+		sort.Slice(all, func(i, j int) bool {
+			if all[i].t != all[j].t {
+				return all[i].t > all[j].t
+			}
+			return all[i].k < all[j].k
+		})
+		trimmed := make(map[string]storageDirMemo, storageCacheMaxDirs)
+		for _, item := range all[:storageCacheMaxDirs] {
+			trimmed[item.k] = nextDirs[item.k]
+		}
+		nextDirs = trimmed
+	}
+
+	nextReports := make(map[string]storageReportMemo, len(baseReports)+1)
+	for k, r := range baseReports {
+		if nowUnix-r.CachedAt >= ttlSec || r.CachedAt > nowUnix+60 {
+			continue
+		}
+		nextReports[k] = r
+	}
+	var fileRoots map[string]storageFileStatMemo
+	var partialDirs map[string]int64
+	for _, st := range states {
+		for k, v := range st.fileRoots {
+			if fileRoots == nil {
+				fileRoots = make(map[string]storageFileStatMemo, 4)
+			}
+			fileRoots[k] = v
+		}
+		for k, v := range st.partialDirs {
+			if partialDirs == nil {
+				partialDirs = make(map[string]int64, 8)
+			}
+			partialDirs[k] = v
+		}
+	}
+	nextReports[sig] = storageReportMemo{
+		Report:      cloneAgentStorageReport(rep, rep.DurationMS),
+		FileRoots:   fileRoots,
+		PartialDirs: partialDirs,
+		CachedAt:    nowUnix,
+	}
+
+	next := &storageCacheFile{
+		Version: storageCacheVersion,
+		Dirs:    nextDirs,
+		Reports: nextReports,
+	}
+	data, err := json.Marshal(next)
+	if err != nil {
+		return
+	}
+	if err := writeUsageStateAtomic(path, data); err != nil {
+		return
+	}
+	info, _ := os.Stat(path)
+	storageCacheMu.Lock()
+	storageCacheMemPath = path
+	storageCacheMemInfo = info
+	storageCacheMemData = next
+	storageCacheMu.Unlock()
+}
+
 type dirWalkState struct {
-	agent string
-	paths []string
+	agent      string
+	paths      []string
+	cachedDirs map[string]storageDirMemo
+	nowUnix    int64
+	ttlSec     int64
 
 	mu           sync.Mutex
 	pendingDirs  []string
 	pendingFiles []string
+
+	updatesMu   sync.Mutex
+	updates     map[string]storageDirMemo
+	deletes     map[string]bool
+	partialDirs map[string]int64
+	fileRoots   map[string]storageFileStatMemo
 
 	budget atomic.Int64
 	bytes  atomic.Int64
@@ -1746,10 +2102,13 @@ type dirWalkState struct {
 	done   bool
 }
 
-func newDirWalkState(spec storageAgentSpec) *dirWalkState {
+func newDirWalkState(spec storageAgentSpec, cachedDirs map[string]storageDirMemo, nowUnix, ttlSec int64) *dirWalkState {
 	st := &dirWalkState{
-		agent: spec.agent,
-		paths: spec.paths,
+		agent:      spec.agent,
+		paths:      spec.paths,
+		cachedDirs: cachedDirs,
+		nowUnix:    nowUnix,
+		ttlSec:     ttlSec,
 	}
 	for _, p := range spec.paths {
 		info, err := os.Lstat(p)
@@ -1760,12 +2119,49 @@ func newDirWalkState(spec storageAgentSpec) *dirWalkState {
 			st.pendingDirs = append(st.pendingDirs, p)
 		} else if info.Mode().IsRegular() {
 			st.pendingFiles = append(st.pendingFiles, p)
+			if st.fileRoots == nil {
+				st.fileRoots = make(map[string]storageFileStatMemo, 2)
+			}
+			st.fileRoots[p] = storageFileStatMemo{Size: info.Size(), MtimeNS: info.ModTime().UnixNano()}
 		}
 	}
 	if len(st.pendingDirs) == 0 && len(st.pendingFiles) == 0 {
 		st.done = true
 	}
 	return st
+}
+
+func (st *dirWalkState) recordUpdate(dir string, memo storageDirMemo) {
+	st.updatesMu.Lock()
+	if st.updates == nil {
+		st.updates = make(map[string]storageDirMemo, 16)
+	}
+	st.updates[dir] = memo
+	if st.deletes != nil {
+		delete(st.deletes, dir)
+	}
+	st.updatesMu.Unlock()
+}
+
+func (st *dirWalkState) recordDelete(dir string) {
+	st.updatesMu.Lock()
+	if st.deletes == nil {
+		st.deletes = make(map[string]bool, 4)
+	}
+	st.deletes[dir] = true
+	if st.updates != nil {
+		delete(st.updates, dir)
+	}
+	st.updatesMu.Unlock()
+}
+
+func (st *dirWalkState) recordPartialDir(dir string, mtimeNS int64) {
+	st.updatesMu.Lock()
+	if st.partialDirs == nil {
+		st.partialDirs = make(map[string]int64, 4)
+	}
+	st.partialDirs[dir] = mtimeNS
+	st.updatesMu.Unlock()
 }
 
 // claimWalkBudget atomically claims up to want slots from rem and returns the
@@ -1856,6 +2252,7 @@ func (st *dirWalkState) runRound(budget int64, sem chan struct{}) int64 {
 	walkDir = func(startDir string) {
 		stack := []string{startDir}
 		var subdirs []string
+		var subdirNames []string
 		for len(stack) > 0 {
 			n := len(stack) - 1
 			dir := stack[n]
@@ -1869,84 +2266,97 @@ func (st *dirWalkState) runRound(budget int64, sem chan struct{}) int64 {
 				return
 			}
 
-			f, err := os.Open(dir)
-			if err != nil {
-				continue
-			}
-			entries, err := f.ReadDir(-1)
-			if err != nil && len(entries) == 0 {
-				_ = f.Close()
-				continue
-			}
-			dirFD := int(f.Fd())
 			subdirs = subdirs[:0]
-			var earlyPending []string
-			// Fast path: when budget covers all entries in this directory, stat
-			// regular files inline without allocating an intermediate regEntries slice.
-			preClaim := int(claimWalkBudget(&st.budget, int64(len(entries))))
-			if preClaim == len(entries) {
-				var locBytes, locFiles, refund int64
-				for _, e := range entries {
-					typ := e.Type()
-					if typ&os.ModeSymlink != 0 {
-						refund++
+			subdirNames = subdirNames[:0]
+
+			// Fast memoized path: when dir is present and within TTL, validate
+			// only its Lstat mtime_ns and reuse its direct counts + child dirs.
+			var dirMtimeNS int64
+			haveMtime := false
+			usedMemo := false
+			if st.ttlSec > 0 && st.cachedDirs != nil {
+				if memo, ok := st.cachedDirs[dir]; ok && st.nowUnix-memo.CachedAt < st.ttlSec && memo.CachedAt <= st.nowUnix+60 {
+					info, lerr := os.Lstat(dir)
+					if lerr != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+						st.recordDelete(dir)
 						continue
 					}
-					if e.IsDir() {
-						subdirs = append(subdirs, filepath.Join(dir, e.Name()))
-						refund++
-						continue
+					dirMtimeNS = info.ModTime().UnixNano()
+					haveMtime = true
+					if memo.MtimeNS == dirMtimeNS {
+						if memo.DirectFiles == 0 {
+							usedMemo = true
+						} else {
+							claimed := claimWalkBudget(&st.budget, memo.DirectFiles)
+							if claimed == memo.DirectFiles {
+								st.files.Add(memo.DirectFiles)
+								st.bytes.Add(memo.DirectBytes)
+								usedMemo = true
+							} else if claimed > 0 {
+								st.budget.Add(claimed)
+							}
+						}
+						if usedMemo {
+							for _, name := range memo.Subdirs {
+								subdirs = append(subdirs, filepath.Join(dir, name))
+							}
+						}
 					}
-					if typ.IsRegular() || typ == 0 {
-						sz, ok := statWalkEntrySize(dirFD, e)
-						if !ok {
+				}
+			}
+
+			if !usedMemo {
+				f, err := os.Open(dir)
+				if err != nil {
+					if st.cachedDirs != nil {
+						if _, ok := st.cachedDirs[dir]; ok {
+							st.recordDelete(dir)
+						}
+					}
+					continue
+				}
+				if !haveMtime && st.ttlSec > 0 {
+					if info, serr := f.Stat(); serr == nil {
+						dirMtimeNS = info.ModTime().UnixNano()
+						haveMtime = true
+					}
+				}
+				entries, err := f.ReadDir(-1)
+				if err != nil && len(entries) == 0 {
+					_ = f.Close()
+					continue
+				}
+				dirFD := int(f.Fd())
+				var earlyPending []string
+				var locBytes, locFiles int64
+				// Fast path: when budget covers all entries in this directory, stat
+				// regular files inline without allocating an intermediate regEntries slice.
+				preClaim := int(claimWalkBudget(&st.budget, int64(len(entries))))
+				if preClaim == len(entries) {
+					var refund int64
+					for _, e := range entries {
+						typ := e.Type()
+						if typ&os.ModeSymlink != 0 {
 							refund++
 							continue
 						}
-						locFiles++
-						locBytes += sz
-					} else {
-						refund++
-					}
-				}
-				if refund > 0 {
-					st.budget.Add(refund)
-				}
-				if locFiles > 0 {
-					st.files.Add(locFiles)
-					st.bytes.Add(locBytes)
-				}
-			} else {
-				// Near budget limit: refund pre-claim and count exact regular entries
-				// so directories/symlinks never truncate regular files prematurely.
-				if preClaim > 0 {
-					st.budget.Add(int64(preClaim))
-				}
-				regEntries := make([]os.DirEntry, 0, len(entries))
-				for _, e := range entries {
-					typ := e.Type()
-					if typ&os.ModeSymlink != 0 {
-						continue
-					}
-					if e.IsDir() {
-						subdirs = append(subdirs, filepath.Join(dir, e.Name()))
-						continue
-					}
-					if typ.IsRegular() || typ == 0 {
-						regEntries = append(regEntries, e)
-					}
-				}
-				if len(regEntries) > 0 {
-					claimed := int(claimWalkBudget(&st.budget, int64(len(regEntries))))
-					var locBytes, locFiles, refund int64
-					for _, e := range regEntries[:claimed] {
-						sz, ok := statWalkEntrySize(dirFD, e)
-						if !ok {
+						if e.IsDir() {
+							subdirs = append(subdirs, filepath.Join(dir, e.Name()))
+							subdirNames = append(subdirNames, e.Name())
 							refund++
 							continue
 						}
-						locFiles++
-						locBytes += sz
+						if typ.IsRegular() || typ == 0 {
+							sz, ok := statWalkEntrySize(dirFD, e)
+							if !ok {
+								refund++
+								continue
+							}
+							locFiles++
+							locBytes += sz
+						} else {
+							refund++
+						}
 					}
 					if refund > 0 {
 						st.budget.Add(refund)
@@ -1955,22 +2365,79 @@ func (st *dirWalkState) runRound(budget int64, sem chan struct{}) int64 {
 						st.files.Add(locFiles)
 						st.bytes.Add(locBytes)
 					}
-					if claimed < len(regEntries) {
-						earlyPending = make([]string, 0, len(regEntries)-claimed)
-						for _, e := range regEntries[claimed:] {
-							earlyPending = append(earlyPending, filepath.Join(dir, e.Name()))
+				} else {
+					// Near budget limit: refund pre-claim and count exact regular entries
+					// so directories/symlinks never truncate regular files prematurely.
+					if preClaim > 0 {
+						st.budget.Add(int64(preClaim))
+					}
+					regEntries := make([]os.DirEntry, 0, len(entries))
+					for _, e := range entries {
+						typ := e.Type()
+						if typ&os.ModeSymlink != 0 {
+							continue
+						}
+						if e.IsDir() {
+							subdirs = append(subdirs, filepath.Join(dir, e.Name()))
+							subdirNames = append(subdirNames, e.Name())
+							continue
+						}
+						if typ.IsRegular() || typ == 0 {
+							regEntries = append(regEntries, e)
+						}
+					}
+					if len(regEntries) > 0 {
+						claimed := int(claimWalkBudget(&st.budget, int64(len(regEntries))))
+						var refund int64
+						for _, e := range regEntries[:claimed] {
+							sz, ok := statWalkEntrySize(dirFD, e)
+							if !ok {
+								refund++
+								continue
+							}
+							locFiles++
+							locBytes += sz
+						}
+						if refund > 0 {
+							st.budget.Add(refund)
+						}
+						if locFiles > 0 {
+							st.files.Add(locFiles)
+							st.bytes.Add(locBytes)
+						}
+						if claimed < len(regEntries) {
+							earlyPending = make([]string, 0, len(regEntries)-claimed)
+							for _, e := range regEntries[claimed:] {
+								earlyPending = append(earlyPending, filepath.Join(dir, e.Name()))
+							}
 						}
 					}
 				}
-			}
-			_ = f.Close()
-			if len(earlyPending) > 0 {
-				st.mu.Lock()
-				st.pendingFiles = append(st.pendingFiles, earlyPending...)
-				st.pendingDirs = append(st.pendingDirs, subdirs...)
-				st.pendingDirs = append(st.pendingDirs, stack...)
-				st.mu.Unlock()
-				return
+				_ = f.Close()
+				if len(earlyPending) > 0 {
+					if haveMtime && st.ttlSec > 0 {
+						st.recordPartialDir(dir, dirMtimeNS)
+					}
+					st.mu.Lock()
+					st.pendingFiles = append(st.pendingFiles, earlyPending...)
+					st.pendingDirs = append(st.pendingDirs, subdirs...)
+					st.pendingDirs = append(st.pendingDirs, stack...)
+					st.mu.Unlock()
+					return
+				}
+				if haveMtime && st.ttlSec > 0 {
+					var savedSubs []string
+					if len(subdirNames) > 0 {
+						savedSubs = append([]string(nil), subdirNames...)
+					}
+					st.recordUpdate(dir, storageDirMemo{
+						MtimeNS:     dirMtimeNS,
+						DirectFiles: locFiles,
+						DirectBytes: locBytes,
+						Subdirs:     savedSubs,
+						CachedAt:    st.nowUnix,
+					})
+				}
 			}
 
 			if len(subdirs) == 0 {
@@ -2054,12 +2521,26 @@ func ScanAgentStorage(home string, maxWalkFiles int) AgentStorageReport {
 		}
 	}
 
-	states := make([]*dirWalkState, len(specs))
-	for i, spec := range specs {
-		states[i] = newDirWalkState(spec)
+	nowUnix := storageNowFn().Unix()
+	ttlSec := int64(storageCacheTTL.Seconds())
+	cachePath := storageCachePath()
+	cacheFile := loadStorageCache(cachePath)
+	maxWorkers := min(16, max(4, runtime.NumCPU()*2))
+	sig := buildStorageSpecsSignature(home, maxWalkFiles, specs)
+
+	if cachedRep, hit := tryCachedStorageReport(cacheFile, sig, specs, maxWorkers, nowUnix, ttlSec); hit {
+		return cloneAgentStorageReport(cachedRep, time.Since(started).Milliseconds())
 	}
 
-	maxWorkers := min(16, max(4, runtime.NumCPU()*2))
+	var cachedDirs map[string]storageDirMemo
+	if cacheFile != nil {
+		cachedDirs = cacheFile.Dirs
+	}
+	states := make([]*dirWalkState, len(specs))
+	for i, spec := range specs {
+		states[i] = newDirWalkState(spec, cachedDirs, nowUnix, ttlSec)
+	}
+
 	sem := make(chan struct{}, maxWorkers)
 
 	// Fair multi-round parallel budget allocation: every agent gets an equal
@@ -2140,7 +2621,7 @@ func ScanAgentStorage(home string, maxWalkFiles int) AgentStorageReport {
 		return entries[i].Agent < entries[j].Agent
 	})
 
-	return AgentStorageReport{
+	rep := AgentStorageReport{
 		Entries:    entries,
 		TotalBytes: totalBytes,
 		HumanBytes: FormatStorageBytes(totalBytes),
@@ -2148,4 +2629,6 @@ func ScanAgentStorage(home string, maxWalkFiles int) AgentStorageReport {
 		Truncated:  anyTruncated,
 		DurationMS: time.Since(started).Milliseconds(),
 	}
+	saveStorageCache(cachePath, cacheFile, states, sig, rep, nowUnix, ttlSec)
+	return rep
 }
