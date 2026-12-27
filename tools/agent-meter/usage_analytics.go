@@ -1736,14 +1736,14 @@ func agentStorageSpecs(home string) []storageAgentSpec {
 }
 
 const (
-	storageCacheVersion    = 1
+	storageCacheVersion    = 2
 	defaultStorageCacheTTL = 60 * time.Second
-	storageCacheMaxDirs    = 250000
 )
 
 var (
-	storageCacheTTL = defaultStorageCacheTTL
-	storageNowFn    = time.Now
+	storageCacheTTL     = defaultStorageCacheTTL
+	storageCacheMaxDirs = 250000
+	storageNowFn        = time.Now
 
 	storageCacheMu      sync.Mutex
 	storageCacheMemPath string
@@ -1767,6 +1767,7 @@ type storageFileStatMemo struct {
 type storageReportMemo struct {
 	Report      AgentStorageReport             `json:"report"`
 	FileRoots   map[string]storageFileStatMemo `json:"file_roots,omitempty"`
+	Dirs        map[string]int64               `json:"dirs,omitempty"`
 	PartialDirs map[string]int64               `json:"partial_dirs,omitempty"`
 	CachedAt    int64                          `json:"t"`
 }
@@ -1852,19 +1853,6 @@ func buildStorageSpecsSignature(home string, maxWalkFiles int, specs []storageAg
 	return b.String()
 }
 
-func pathEqualOrDescendant(root, candidate string) bool {
-	if candidate == root {
-		return true
-	}
-	if len(candidate) <= len(root) || !strings.HasPrefix(candidate, root) {
-		return false
-	}
-	if root == string(filepath.Separator) || strings.HasSuffix(root, string(filepath.Separator)) {
-		return true
-	}
-	return candidate[len(root)] == filepath.Separator
-}
-
 func cloneAgentStorageReport(rep AgentStorageReport, durMS int64) AgentStorageReport {
 	cp := rep
 	cp.DurationMS = durMS
@@ -1908,30 +1896,25 @@ func tryCachedStorageReport(cf *storageCacheFile, sig string, specs []storageAge
 			}
 		}
 	}
+	if len(roots) > 0 && len(repMemo.Dirs) == 0 && len(repMemo.PartialDirs) == 0 {
+		return AgentStorageReport{}, false
+	}
 
 	type dirCheck struct {
 		path    string
 		mtimeNS int64
 	}
-	checks := make([]dirCheck, 0, len(repMemo.PartialDirs)+len(roots)*4)
+	checks := make([]dirCheck, 0, len(repMemo.PartialDirs)+len(repMemo.Dirs))
 	for p, mt := range repMemo.PartialDirs {
 		checks = append(checks, dirCheck{path: p, mtimeNS: mt})
 	}
-	for dir, memo := range cf.Dirs {
-		if nowUnix-memo.CachedAt >= ttlSec || memo.CachedAt > nowUnix+60 {
+	for dir, mt := range repMemo.Dirs {
+		memo, ok := cf.Dirs[dir]
+		if !ok || nowUnix-memo.CachedAt >= ttlSec || memo.CachedAt > nowUnix+60 {
 			return AgentStorageReport{}, false
 		}
-		matched := false
-		for _, r := range roots {
-			if pathEqualOrDescendant(r, dir) {
-				matched = true
-				break
-			}
-		}
-		if matched {
-			if _, dup := repMemo.PartialDirs[dir]; !dup {
-				checks = append(checks, dirCheck{path: dir, mtimeNS: memo.MtimeNS})
-			}
+		if _, dup := repMemo.PartialDirs[dir]; !dup {
+			checks = append(checks, dirCheck{path: dir, mtimeNS: mt})
 		}
 	}
 	if len(checks) == 0 && len(roots) > 0 {
@@ -1979,6 +1962,18 @@ func tryCachedStorageReport(cf *storageCacheFile, sig string, specs []storageAge
 		return AgentStorageReport{}, false
 	}
 	return repMemo.Report, true
+}
+
+func reportDirsRetained(r storageReportMemo, dirs map[string]storageDirMemo) bool {
+	if len(r.Dirs) == 0 && len(r.PartialDirs) == 0 && len(r.FileRoots) == 0 {
+		return false
+	}
+	for dir := range r.Dirs {
+		if _, ok := dirs[dir]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func saveStorageCache(path string, base *storageCacheFile, states []*dirWalkState, sig string, rep AgentStorageReport, nowUnix, ttlSec int64) {
@@ -2029,21 +2024,37 @@ func saveStorageCache(path string, base *storageCacheFile, states []*dirWalkStat
 		nextDirs = trimmed
 	}
 
-	nextReports := make(map[string]storageReportMemo, len(baseReports)+1)
-	for k, r := range baseReports {
-		if nowUnix-r.CachedAt >= ttlSec || r.CachedAt > nowUnix+60 {
-			continue
-		}
-		nextReports[k] = r
-	}
 	var fileRoots map[string]storageFileStatMemo
+	var reportDirs map[string]int64
 	var partialDirs map[string]int64
+	canCacheReport := true
 	for _, st := range states {
+		if st.uncacheable {
+			canCacheReport = false
+		}
 		for k, v := range st.fileRoots {
 			if fileRoots == nil {
 				fileRoots = make(map[string]storageFileStatMemo, 4)
 			}
 			fileRoots[k] = v
+		}
+		for k, v := range st.memoDirs {
+			if _, retained := nextDirs[k]; !retained {
+				canCacheReport = false
+			}
+			if reportDirs == nil {
+				reportDirs = make(map[string]int64, 16)
+			}
+			reportDirs[k] = v
+		}
+		for k, v := range st.updates {
+			if _, retained := nextDirs[k]; !retained {
+				canCacheReport = false
+			}
+			if reportDirs == nil {
+				reportDirs = make(map[string]int64, 16)
+			}
+			reportDirs[k] = v.MtimeNS
 		}
 		for k, v := range st.partialDirs {
 			if partialDirs == nil {
@@ -2052,11 +2063,28 @@ func saveStorageCache(path string, base *storageCacheFile, states []*dirWalkStat
 			partialDirs[k] = v
 		}
 	}
-	nextReports[sig] = storageReportMemo{
-		Report:      cloneAgentStorageReport(rep, rep.DurationMS),
-		FileRoots:   fileRoots,
-		PartialDirs: partialDirs,
-		CachedAt:    nowUnix,
+
+	nextReports := make(map[string]storageReportMemo, len(baseReports)+1)
+	for k, r := range baseReports {
+		if k == sig {
+			continue
+		}
+		if nowUnix-r.CachedAt >= ttlSec || r.CachedAt > nowUnix+60 {
+			continue
+		}
+		if !reportDirsRetained(r, nextDirs) {
+			continue
+		}
+		nextReports[k] = r
+	}
+	if canCacheReport {
+		nextReports[sig] = storageReportMemo{
+			Report:      cloneAgentStorageReport(rep, rep.DurationMS),
+			FileRoots:   fileRoots,
+			Dirs:        reportDirs,
+			PartialDirs: partialDirs,
+			CachedAt:    nowUnix,
+		}
 	}
 
 	next := &storageCacheFile{
@@ -2092,9 +2120,11 @@ type dirWalkState struct {
 
 	updatesMu   sync.Mutex
 	updates     map[string]storageDirMemo
+	memoDirs    map[string]int64
 	deletes     map[string]bool
 	partialDirs map[string]int64
 	fileRoots   map[string]storageFileStatMemo
+	uncacheable bool
 
 	budget atomic.Int64
 	bytes  atomic.Int64
@@ -2161,6 +2191,21 @@ func (st *dirWalkState) recordPartialDir(dir string, mtimeNS int64) {
 		st.partialDirs = make(map[string]int64, 4)
 	}
 	st.partialDirs[dir] = mtimeNS
+	st.updatesMu.Unlock()
+}
+
+func (st *dirWalkState) recordMemoDir(dir string, mtimeNS int64) {
+	st.updatesMu.Lock()
+	if st.memoDirs == nil {
+		st.memoDirs = make(map[string]int64, 16)
+	}
+	st.memoDirs[dir] = mtimeNS
+	st.updatesMu.Unlock()
+}
+
+func (st *dirWalkState) markUncacheable() {
+	st.updatesMu.Lock()
+	st.uncacheable = true
 	st.updatesMu.Unlock()
 }
 
@@ -2297,6 +2342,7 @@ func (st *dirWalkState) runRound(budget int64, sem chan struct{}) int64 {
 							}
 						}
 						if usedMemo {
+							st.recordMemoDir(dir, dirMtimeNS)
 							for _, name := range memo.Subdirs {
 								subdirs = append(subdirs, filepath.Join(dir, name))
 							}
@@ -2308,6 +2354,9 @@ func (st *dirWalkState) runRound(budget int64, sem chan struct{}) int64 {
 			if !usedMemo {
 				f, err := os.Open(dir)
 				if err != nil {
+					if st.ttlSec > 0 && !errors.Is(err, fs.ErrNotExist) {
+						st.markUncacheable()
+					}
 					if st.cachedDirs != nil {
 						if _, ok := st.cachedDirs[dir]; ok {
 							st.recordDelete(dir)
@@ -2324,6 +2373,9 @@ func (st *dirWalkState) runRound(budget int64, sem chan struct{}) int64 {
 				entries, err := f.ReadDir(-1)
 				if err != nil && len(entries) == 0 {
 					_ = f.Close()
+					if st.ttlSec > 0 {
+						st.markUncacheable()
+					}
 					continue
 				}
 				dirFD := int(f.Fd())
@@ -2417,6 +2469,8 @@ func (st *dirWalkState) runRound(budget int64, sem chan struct{}) int64 {
 				if len(earlyPending) > 0 {
 					if haveMtime && st.ttlSec > 0 {
 						st.recordPartialDir(dir, dirMtimeNS)
+					} else if st.ttlSec > 0 {
+						st.markUncacheable()
 					}
 					st.mu.Lock()
 					st.pendingFiles = append(st.pendingFiles, earlyPending...)
@@ -2437,6 +2491,8 @@ func (st *dirWalkState) runRound(budget int64, sem chan struct{}) int64 {
 						Subdirs:     savedSubs,
 						CachedAt:    st.nowUnix,
 					})
+				} else if st.ttlSec > 0 {
+					st.markUncacheable()
 				}
 			}
 

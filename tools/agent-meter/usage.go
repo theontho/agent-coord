@@ -714,66 +714,6 @@ func statDirEntryFollow(parent string, e os.DirEntry) (size, mtimeNS, mtimeUnix 
 	return info.Size(), mt.UnixNano(), mt.Unix(), true
 }
 
-const codexDateDirTZPadSec = 24 * 3600 // covers all UTC-12..UTC+14 offsets safely
-
-func parseFixedDigits(s string, width int) (int, bool) {
-	if len(s) != width {
-		return 0, false
-	}
-	v := 0
-	for i := 0; i < width; i++ {
-		c := s[i]
-		if c < '0' || c > '9' {
-			return 0, false
-		}
-		v = v*10 + int(c-'0')
-	}
-	return v, true
-}
-
-func shouldPruneCodexYear(name string, cutoff int64) bool {
-	if cutoff <= 0 {
-		return false
-	}
-	y, ok := parseFixedDigits(name, 4)
-	if !ok || y < 1970 || y > 2999 {
-		return false
-	}
-	endUTC := time.Date(y+1, 1, 1, 0, 0, 0, 0, time.UTC).Unix()
-	return endUTC+codexDateDirTZPadSec < cutoff
-}
-
-func shouldPruneCodexMonth(yearName, monthName string, cutoff int64) bool {
-	if cutoff <= 0 {
-		return false
-	}
-	y, okY := parseFixedDigits(yearName, 4)
-	m, okM := parseFixedDigits(monthName, 2)
-	if !okY || !okM || y < 1970 || y > 2999 || m < 1 || m > 12 {
-		return false
-	}
-	endUTC := time.Date(y, time.Month(m)+1, 1, 0, 0, 0, 0, time.UTC).Unix()
-	return endUTC+codexDateDirTZPadSec < cutoff
-}
-
-func shouldPruneCodexDay(yearName, monthName, dayName string, cutoff int64) bool {
-	if cutoff <= 0 {
-		return false
-	}
-	y, okY := parseFixedDigits(yearName, 4)
-	m, okM := parseFixedDigits(monthName, 2)
-	d, okD := parseFixedDigits(dayName, 2)
-	if !okY || !okM || !okD || y < 1970 || y > 2999 || m < 1 || m > 12 || d < 1 || d > 31 {
-		return false
-	}
-	t := time.Date(y, time.Month(m), d, 0, 0, 0, 0, time.UTC)
-	if t.Year() != y || int(t.Month()) != m || t.Day() != d {
-		return false
-	}
-	endUTC := t.AddDate(0, 0, 1).Unix()
-	return endUTC+codexDateDirTZPadSec < cutoff
-}
-
 // parallelForBounded executes fn(0..n-1) with bounded concurrency without
 // blocking or starving across concurrent surfaces.
 func parallelForBounded(n int, workers int, fn func(i int)) {
@@ -858,10 +798,6 @@ func scanJSONLDirFiles(kind, dir string) []discoveredLogFile {
 }
 
 func discoverLogFiles(homeDir, claudeDir, codexDir string) []discoveredLogFile {
-	return discoverLogFilesCutoff(homeDir, claudeDir, codexDir, 0)
-}
-
-func discoverLogFilesCutoff(homeDir, claudeDir, codexDir string, cutoff int64) []discoveredLogFile {
 	perSurfaceWorkers := min(6, max(2, runtime.NumCPU()/2))
 	surfaceOut := make([][]discoveredLogFile, 7)
 
@@ -936,7 +872,10 @@ func discoverLogFilesCutoff(homeDir, claudeDir, codexDir string, cutoff int64) [
 		surfaceOut[0] = out
 	}()
 
-	// 2. Codex: <codexDir>/sessions/YYYY/MM/DD/rollout-*.jsonl (with date-dir pruning)
+	// 2. Codex: <codexDir>/sessions/*/*/*/rollout-*.jsonl
+	// Older date directories are still walked so resumed sessions writing new
+	// events into older YYYY/MM/DD directories are never skipped; file-mtime
+	// and event-timestamp cutoffs filter obsolete data later.
 	go func() {
 		defer restoreTerminalOnPanic()
 		defer swg.Done()
@@ -947,7 +886,7 @@ func discoverLogFilesCutoff(homeDir, claudeDir, codexDir string, cutoff int64) [
 		}
 		var dayDirs []string
 		for _, y := range years {
-			if !isDirEntryDirFollow(codexSess, y) || shouldPruneCodexYear(y.Name(), cutoff) {
+			if !isDirEntryDirFollow(codexSess, y) {
 				continue
 			}
 			yDir := filepath.Join(codexSess, y.Name())
@@ -956,7 +895,7 @@ func discoverLogFilesCutoff(homeDir, claudeDir, codexDir string, cutoff int64) [
 				continue
 			}
 			for _, m := range months {
-				if !isDirEntryDirFollow(yDir, m) || shouldPruneCodexMonth(y.Name(), m.Name(), cutoff) {
+				if !isDirEntryDirFollow(yDir, m) {
 					continue
 				}
 				mDir := filepath.Join(yDir, m.Name())
@@ -965,7 +904,7 @@ func discoverLogFilesCutoff(homeDir, claudeDir, codexDir string, cutoff int64) [
 					continue
 				}
 				for _, d := range days {
-					if !isDirEntryDirFollow(mDir, d) || shouldPruneCodexDay(y.Name(), m.Name(), d.Name(), cutoff) {
+					if !isDirEntryDirFollow(mDir, d) {
 						continue
 					}
 					dayDirs = append(dayDirs, filepath.Join(mDir, d.Name()))
@@ -1697,7 +1636,7 @@ func (u *UsageTracker) Scan(now int64) {
 	go func() {
 		defer restoreTerminalOnPanic()
 		defer p0wg.Done()
-		discovered = discoverLogFilesCutoff(homeDir, claudeDir, codexDir, cutoff)
+		discovered = discoverLogFiles(homeDir, claudeDir, codexDir)
 	}()
 	if !prevMetaCached || curMetaKey != prevMetaKey {
 		agyMetaUpdated = true
@@ -2034,12 +1973,11 @@ func (u *UsageTracker) Scan(now int64) {
 		saveRollupPath = usageRollupPathForState(u.opts.StatePath)
 		skipUnchangedRollup := false
 		if !wasDirty && u.lastRollupAt == 0 {
-			if info, err := os.Stat(saveRollupPath); err == nil && !info.IsDir() {
-				mt := info.ModTime().Unix()
-				if now-mt < 60 && mt <= now+60 {
-					skipUnchangedRollup = true
-					u.lastRollupAt = mt
-				}
+			if r, ok := LoadUsageRollup(saveRollupPath); ok &&
+				isRollupFreshOnDisk(saveRollupPath, u.opts.StatePath, r, now) &&
+				now-r.GeneratedAt < 60 && r.GeneratedAt <= now+60 {
+				skipUnchangedRollup = true
+				u.lastRollupAt = r.GeneratedAt
 			}
 		}
 		if !skipUnchangedRollup {
