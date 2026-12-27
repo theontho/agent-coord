@@ -265,8 +265,7 @@ func Test10WHW2_HTTP2NegotiationAndConnectionReuse(t *testing.T) {
 	var seenQuery atomic.Value
 	var seenGraphQL atomic.Value
 
-	var ts *ghTestServer
-	ts = newGhH2TestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := newGhH2TestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer tok-test-123" {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
@@ -947,6 +946,338 @@ func Test10WHW2_ETagCacheEvictionAndCaps(t *testing.T) {
 	}
 	if n2, _ := cb.stats(); n2 != 2 {
 		t.Fatalf("oversized entry wiped existing entries: n=%d", n2)
+	}
+}
+
+type failAfterNBytesWriter struct {
+	limit   int
+	written int
+	err     error
+}
+
+func (w *failAfterNBytesWriter) Write(p []byte) (int, error) {
+	if w.written >= w.limit {
+		return 0, w.err
+	}
+	remain := w.limit - w.written
+	if len(p) <= remain {
+		w.written += len(p)
+		return len(p), nil
+	}
+	w.written += remain
+	return remain, w.err
+}
+
+func Test10WHW2_PaginationLimitsAndLoopErrors(t *testing.T) {
+	savedMax := ghHTTPMaxPages
+	ghHTTPMaxPages = 3
+	t.Cleanup(func() { ghHTTPMaxPages = savedMax })
+
+	var ts *ghTestServer
+	ts = newGhH2TestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/example/gadgets/loop":
+			p := r.URL.Query().Get("page")
+			if p == "" || p == "1" {
+				w.Header().Add("Link", fmt.Sprintf(`<%s/repos/example/gadgets/loop?page=2>; rel="next"`, ts.srv.URL))
+				_, _ = w.Write([]byte(`[{"p":1}]`))
+				return
+			}
+			// Page 2 points back to page 1 -> pagination loop.
+			w.Header().Add("Link", fmt.Sprintf(`<%s/repos/example/gadgets/loop?page=1>; rel="next"`, ts.srv.URL))
+			_, _ = w.Write([]byte(`[{"p":2}]`))
+		case "/repos/example/gadgets/exact3":
+			p := r.URL.Query().Get("page")
+			switch p {
+			case "", "1":
+				w.Header().Add("Link", fmt.Sprintf(`<%s/repos/example/gadgets/exact3?page=2>; rel="next"`, ts.srv.URL))
+				_, _ = w.Write([]byte(`[{"p":1}]`))
+			case "2":
+				w.Header().Add("Link", fmt.Sprintf(`<%s/repos/example/gadgets/exact3?page=3>; rel="next"`, ts.srv.URL))
+				_, _ = w.Write([]byte(`[{"p":2}]`))
+			default:
+				_, _ = w.Write([]byte(`[{"p":3}]`))
+			}
+		case "/repos/example/gadgets/over3":
+			p := 1
+			if raw := r.URL.Query().Get("page"); raw != "" {
+				p, _ = strconv.Atoi(raw)
+			}
+			w.Header().Add("Link", fmt.Sprintf(`<%s/repos/example/gadgets/over3?page=%d>; rel="next"`, ts.srv.URL, p+1))
+			fmt.Fprintf(w, `[{"p":%d}]`, p)
+		case "/repos/example/gadgets/badlink":
+			w.Header().Add("Link", `<http://[::1>; rel="next"`)
+			_, _ = w.Write([]byte(`[{"p":1}]`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+
+	ts.install(t, []string{"GH_TOKEN=tok-page-err"}, NewFakeRunner())
+	ctx := context.Background()
+
+	// Exact max pages without further next Link succeeds.
+	rExact, err := runCapture(ctx, []string{"gh", "api", "repos/example/gadgets/exact3", "--paginate", "--slurp"}, 5*time.Second)
+	if err != nil || rExact.Code != 0 || rExact.Stdout != `[[{"p":1}],[{"p":2}],[{"p":3}]]` {
+		t.Fatalf("exact3: err=%v proc=%+v", err, rExact)
+	}
+
+	// Exceeding max pages while next Link remains fails instead of returning incomplete data.
+	rOver, err := runCapture(ctx, []string{"gh", "api", "repos/example/gadgets/over3", "--paginate", "--slurp"}, 5*time.Second)
+	if err != nil || rOver.Code != 1 || rOver.Stdout != "" || !strings.Contains(rOver.Stderr, "exceeded maximum") {
+		t.Fatalf("over3: err=%v proc=%+v", err, rOver)
+	}
+
+	// Repeated next URL fails instead of returning incomplete data.
+	rLoop, err := runCapture(ctx, []string{"gh", "api", "repos/example/gadgets/loop", "--paginate", "--slurp"}, 5*time.Second)
+	if err != nil || rLoop.Code != 1 || rLoop.Stdout != "" || !strings.Contains(rLoop.Stderr, "pagination loop") {
+		t.Fatalf("loop: err=%v proc=%+v", err, rLoop)
+	}
+
+	// Invalid Link URL fails instead of returning incomplete data.
+	rBad, err := runCapture(ctx, []string{"gh", "api", "repos/example/gadgets/badlink", "--paginate", "--slurp"}, 5*time.Second)
+	if err != nil || rBad.Code != 1 || rBad.Stdout != "" || !strings.Contains(rBad.Stderr, "invalid pagination Link") {
+		t.Fatalf("badlink: err=%v proc=%+v", err, rBad)
+	}
+}
+
+func Test10WHW2_StdoutWriteErrorPropagation(t *testing.T) {
+	var ts *ghTestServer
+	ts = newGhH2TestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/example/gadgets/item":
+			const etag = `W/"item-v1"`
+			if r.Header.Get("If-None-Match") == etag {
+				w.Header().Set("ETag", etag)
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			w.Header().Set("ETag", etag)
+			_, _ = w.Write([]byte(`{"ok":true,"payload":"0123456789"}`))
+		case "/repos/example/gadgets/pages":
+			p := r.URL.Query().Get("page")
+			if p == "" || p == "1" {
+				w.Header().Add("Link", fmt.Sprintf(`<%s/repos/example/gadgets/pages?page=2>; rel="next"`, ts.srv.URL))
+				_, _ = w.Write([]byte(`[{"p":1}]`))
+				return
+			}
+			_, _ = w.Write([]byte(`[{"p":2}]`))
+		}
+	}))
+
+	fake := NewFakeRunner()
+	fake.Handle("gh", Reply(`{"unexpected":"fallback"}`, 0))
+	ts.install(t, []string{"GH_TOKEN=tok-write-err"}, fake)
+	ctx := context.Background()
+	writeErr := errors.New("broken pipe")
+
+	// 1. Single 200 response write error -> handled=true, err propagated, no CLI fallback.
+	var stderr bytes.Buffer
+	code, handled, err := tryGhAPIHTTP(ctx, []string{"gh", "api", "repos/example/gadgets/item"}, &failAfterNBytesWriter{limit: 4, err: writeErr}, &stderr)
+	if !handled || code != 1 || !errors.Is(err, writeErr) {
+		t.Fatalf("single 200 write error: code=%d handled=%v err=%v", code, handled, err)
+	}
+
+	// 2. Cached 304 response write error (cache was populated on 200 above) -> handled=true, err propagated.
+	code, handled, err = tryGhAPIHTTP(ctx, []string{"gh", "api", "repos/example/gadgets/item"}, &failAfterNBytesWriter{limit: 0, err: writeErr}, &stderr)
+	if !handled || code != 1 || !errors.Is(err, writeErr) {
+		t.Fatalf("cached 304 write error: code=%d handled=%v err=%v", code, handled, err)
+	}
+
+	// 3. Paginated --slurp write errors at opening bracket, page, comma, and closing bracket.
+	// Full slurp is `[[{"p":1}],[{"p":2}]]` (21 bytes).
+	for _, limit := range []int{0, 1, 10, 11, 20} {
+		code, handled, err = tryGhAPIHTTP(ctx, []string{"gh", "api", "repos/example/gadgets/pages", "--paginate", "--slurp"}, &failAfterNBytesWriter{limit: limit, err: writeErr}, &stderr)
+		if !handled || code != 1 || !errors.Is(err, writeErr) {
+			t.Fatalf("paginated slurp write error (limit=%d): code=%d handled=%v err=%v", limit, code, handled, err)
+		}
+	}
+
+	// 4. Paginated non-slurp write error.
+	code, handled, err = tryGhAPIHTTP(ctx, []string{"gh", "api", "repos/example/gadgets/pages", "--paginate"}, &failAfterNBytesWriter{limit: 10, err: writeErr}, &stderr)
+	if !handled || code != 1 || !errors.Is(err, writeErr) {
+		t.Fatalf("paginated non-slurp write error: code=%d handled=%v err=%v", code, handled, err)
+	}
+
+	if len(fake.Calls()) != 0 {
+		t.Fatalf("expected 0 CLI fallback calls after write failures, got %v", fake.Calls())
+	}
+}
+
+func Test10WHW2_Delayed304DoesNotOverwriteNewerETag(t *testing.T) {
+	// Unit test on ghETagCache.touch: delayed 304 for (e1, body1) must not
+	// overwrite newer (e2, body2).
+	c := newGhETagCache(16, 4096, 1024)
+	body1 := []byte(`{"v":1}`)
+	body2 := []byte(`{"v":2}`)
+	c.put("k", `"e1"`, body1)
+	snapETag, snapBody, ok := c.get("k")
+	if !ok || snapETag != `"e1"` {
+		t.Fatalf("unexpected initial cache get: ok=%v etag=%q", ok, snapETag)
+	}
+	c.put("k", `"e2"`, body2)
+	c.touch("k", snapETag, `"e1"`, snapBody)
+
+	gotETag, gotBody, ok := c.get("k")
+	if !ok || gotETag != `"e2"` || string(gotBody) != string(body2) {
+		t.Fatalf("delayed touch corrupted cache: ok=%v etag=%q body=%q", ok, gotETag, gotBody)
+	}
+
+	// End-to-end concurrent HTTP/2 test: slow conditional GET with e1 receives 304
+	// AFTER a faster concurrent GET already stored (e2, body2).
+	e1Entered := make(chan struct{})
+	releaseDelayed304 := make(chan struct{})
+	var reqCount atomic.Int64
+	ts := newGhH2TestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := reqCount.Add(1)
+		inm := r.Header.Get("If-None-Match")
+		switch {
+		case n == 1:
+			w.Header().Set("ETag", `"e1"`)
+			_, _ = w.Write(body1)
+		case inm == `"e1"` && n == 2:
+			close(e1Entered)
+			<-releaseDelayed304
+			w.Header().Set("ETag", `"e1"`)
+			w.WriteHeader(http.StatusNotModified)
+		case inm == `"e2"`:
+			w.Header().Set("ETag", `"e2"`)
+			w.WriteHeader(http.StatusNotModified)
+		default:
+			w.Header().Set("ETag", `"e2"`)
+			_, _ = w.Write(body2)
+		}
+	}))
+	ts.install(t, []string{"GH_TOKEN=tok-race-304"}, NewFakeRunner())
+	ctx := context.Background()
+
+	// Seed (e1, body1).
+	r1, err := runCapture(ctx, []string{"gh", "api", "repos/example/gadgets/state"}, 5*time.Second)
+	if err != nil || r1.Code != 0 || r1.Stdout != string(body1) {
+		t.Fatalf("seed: err=%v proc=%+v", err, r1)
+	}
+
+	// Start delayed 304 request using e1.
+	doneDelayed := make(chan *Proc, 1)
+	go func() {
+		r, _ := runCapture(ctx, []string{"gh", "api", "repos/example/gadgets/state"}, 5*time.Second)
+		doneDelayed <- r
+	}()
+	<-e1Entered
+
+	// Concurrent request receives 200 (e2, body2) and updates cache.
+	r2, err := runCapture(ctx, []string{"gh", "api", "repos/example/gadgets/state"}, 5*time.Second)
+	if err != nil || r2.Code != 0 || r2.Stdout != string(body2) {
+		t.Fatalf("concurrent 200: err=%v proc=%+v", err, r2)
+	}
+
+	// Let delayed 304 complete.
+	close(releaseDelayed304)
+	rDelayed := <-doneDelayed
+	if rDelayed == nil || rDelayed.Code != 0 || rDelayed.Stdout != string(body1) {
+		t.Fatalf("delayed 304: proc=%+v", rDelayed)
+	}
+
+	// Next request MUST send If-None-Match: "e2" and serve body2 (not body1 or "e1").
+	r3, err := runCapture(ctx, []string{"gh", "api", "repos/example/gadgets/state"}, 5*time.Second)
+	if err != nil || r3.Code != 0 || r3.Stdout != string(body2) {
+		t.Fatalf("post-race GET: err=%v proc=%+v", err, r3)
+	}
+}
+
+func Test10WHW2_GHEHostsAuthAndRateLimitAudit(t *testing.T) {
+	// GHE URL construction vs data-residency fallback.
+	specGHE, ok := parseGhAPIArgs([]string{"gh", "api", "--hostname", "ghe.example.com", "user"}, nil)
+	if !ok || specGHE.host != "ghe.example.com" {
+		t.Fatalf("expected ghe.example.com eligible, got ok=%v spec=%+v", ok, specGHE)
+	}
+	uRest, _, err := buildGhAPIURLAndBody("", specGHE)
+	if err != nil || uRest != "https://ghe.example.com/api/v3/user" {
+		t.Fatalf("GHE REST URL=%q err=%v", uRest, err)
+	}
+	specGHEGQL, ok := parseGhAPIArgs([]string{"gh", "api", "graphql", "-f", "query={viewer{login}}"}, []string{"GH_HOST=ghe.example.com"})
+	if !ok {
+		t.Fatal("expected GHE graphql eligible")
+	}
+	uGQL, _, err := buildGhAPIURLAndBody("", specGHEGQL)
+	if err != nil || uGQL != "https://ghe.example.com/api/graphql" {
+		t.Fatalf("GHE GraphQL URL=%q err=%v", uGQL, err)
+	}
+	for _, host := range []string{"tenant.ghe.com", "api.github.com"} {
+		if _, ok := parseGhAPIArgs([]string{"gh", "api", "--hostname", host, "user"}, nil); ok {
+			t.Fatalf("expected host %q to fall back to gh CLI", host)
+		}
+	}
+
+	// Enterprise token resolution and GH_CONFIG_DIR cache isolation.
+	if tok, fromCache, ok := resolveGhToken(context.Background(), &App{Environ: []string{"GH_ENTERPRISE_TOKEN=ent-tok", "GH_TOKEN=dotcom-tok"}}, "ghe.example.com"); !ok || fromCache || tok != "ent-tok" {
+		t.Fatalf("enterprise token=%q fromCache=%v ok=%v", tok, fromCache, ok)
+	}
+
+	var authCalls atomic.Int64
+	fake := NewFakeRunner()
+	fake.Handle("gh", func(inv *Invocation) int {
+		if inv.Prefix("auth", "token") {
+			authCalls.Add(1)
+			if inv.Getenv("GH_CONFIG_DIR") == "/cfg/a" {
+				_, _ = io.WriteString(inv.Stdout, "tok-a\n")
+				return 0
+			}
+			_, _ = io.WriteString(inv.Stdout, "tok-b\n")
+			return 0
+		}
+		return 1
+	})
+	ghTokens.reset()
+	t.Cleanup(ghTokens.reset)
+	tokA, _, okA := resolveGhToken(context.Background(), &App{Runner: fake, Environ: []string{"GH_CONFIG_DIR=/cfg/a"}}, "github.com")
+	tokB, _, okB := resolveGhToken(context.Background(), &App{Runner: fake, Environ: []string{"GH_CONFIG_DIR=/cfg/b"}}, "github.com")
+	if !okA || !okB || tokA != "tok-a" || tokB != "tok-b" || authCalls.Load() != 2 {
+		t.Fatalf("GH_CONFIG_DIR isolation failed: tokA=%q tokB=%q calls=%d", tokA, tokB, authCalls.Load())
+	}
+
+	// Cancelled caller context must NOT negative-cache token fetch failures.
+	ghTokens.reset()
+	cancelCalls := 0
+	fake2 := NewFakeRunner()
+	fake2.Handle("gh", func(inv *Invocation) int {
+		cancelCalls++
+		if cancelCalls == 1 {
+			return 1
+		}
+		_, _ = io.WriteString(inv.Stdout, "tok-recovered\n")
+		return 0
+	})
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, _, ok := resolveGhToken(canceledCtx, &App{Runner: fake2}, "github.com"); ok {
+		t.Fatal("expected canceled token fetch to fail")
+	}
+	if tok, _, ok := resolveGhToken(context.Background(), &App{Runner: fake2}, "github.com"); !ok || tok != "tok-recovered" {
+		t.Fatalf("canceled context poisoned token cache: ok=%v tok=%q", ok, tok)
+	}
+
+	// HTTP 403 with Retry-After (and without X-RateLimit-Remaining: 0) triggers githubPause().
+	ts := newGhH2TestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "60")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"message":"You have exceeded an abuse detection mechanism"}`))
+	}))
+	ts.install(t, []string{"GH_TOKEN=tok-abuse"}, NewFakeRunner())
+	dataDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dataDir, "locks"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	savedP := P
+	P = &Project{Data: dataDir}
+	t.Cleanup(func() { P = savedP })
+
+	rAbuse, err := runCapture(context.Background(), []string{"gh", "api", "repos/o/r/issues"}, 5*time.Second)
+	if err != nil || rAbuse.Code != 1 || !strings.Contains(strings.ToLower(rAbuse.Stderr), "rate limit") || !outageRe.MatchString(rAbuse.Stderr) {
+		t.Fatalf("403 Retry-After: err=%v proc=%+v", err, rAbuse)
+	}
+	if pause := githubPause(); pause <= 0 {
+		t.Fatalf("403 Retry-After should trigger githubPause, got %s", pause)
 	}
 }
 

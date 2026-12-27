@@ -29,7 +29,6 @@ const (
 	ghHTTPAccept         = "application/vnd.github+json"
 	ghHTTPAPIVersion     = "2022-11-28"
 	ghHTTPErrorBodyLimit = 1 << 20 // 1 MiB cap for error response bodies
-	ghHTTPMaxPages       = 1000
 	ghHTTPMaxRedirects   = 10
 
 	ghETagDefaultMaxEntries = 512
@@ -40,6 +39,9 @@ const (
 	ghTokenNegativeTTL = 30 * time.Second
 	ghTokenFetchLimit  = 10 * time.Second
 )
+
+// ghHTTPMaxPages bounds paginated REST walks; var so tests can override it.
+var ghHTTPMaxPages = 1000
 
 // Package-level shared persistent HTTP/2 client & caches.
 var (
@@ -67,7 +69,7 @@ func newGhHTTPClient() *http.Client {
 		MaxIdleConnsPerHost:   16,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
-		ResponseHeaderTimeout: 30 * time.Second,
+		ResponseHeaderTimeout: 90 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
 	}
 	return &http.Client{
@@ -265,14 +267,14 @@ func parseGhAPIArgs(argv []string, env []string) (*ghAPIRequest, bool) {
 		endpoint = arg
 	}
 
-	if endpoint == "" {
+	if endpoint == "" || endpoint == "-" {
 		return nil, false
 	}
 	if strings.Contains(endpoint, "://") || strings.ContainsAny(endpoint, "{}") {
 		return nil, false
 	}
 	endpoint = strings.TrimPrefix(endpoint, "/")
-	if endpoint == "" {
+	if endpoint == "" || endpoint == "-" {
 		return nil, false
 	}
 	pathPart, _, _ := strings.Cut(endpoint, "?")
@@ -338,6 +340,12 @@ func parseGhAPIArgs(argv []string, env []string) (*ghAPIRequest, bool) {
 func isValidGhHost(h string) bool {
 	h = strings.TrimSpace(h)
 	if h == "" || strings.Contains(h, "://") || strings.ContainsAny(h, "/\\ \t\r\n") {
+		return false
+	}
+	lower := strings.ToLower(h)
+	// Data-residency *.ghe.com and explicit api.github.com use distinct API host
+	// layouts; let the gh CLI handle them directly.
+	if lower == "api.github.com" || strings.HasSuffix(lower, ".ghe.com") {
 		return false
 	}
 	return true
@@ -529,9 +537,11 @@ func execGhAPIHTTP(
 		if newETag == "" {
 			newETag = cachedETag
 		}
-		ghETagStore.touch(cacheKey, newETag, cachedBody)
+		ghETagStore.touch(cacheKey, cachedETag, newETag, cachedBody)
 		if stdout != nil && len(cachedBody) > 0 {
-			_, _ = stdout.Write(cachedBody)
+			if _, err := stdout.Write(cachedBody); err != nil {
+				return 1, true, err
+			}
 		}
 		return 0, true, nil
 	}
@@ -556,7 +566,9 @@ func execGhAPIHTTP(
 	}
 
 	if stdout != nil && len(body) > 0 {
-		_, _ = stdout.Write(body)
+		if _, err := stdout.Write(body); err != nil {
+			return 1, true, err
+		}
 	}
 	if spec.isGraphQL {
 		if msgs := extractGraphQLErrorMessages(body); len(msgs) > 0 {
@@ -586,10 +598,7 @@ func execGhAPIPaginated(
 	seen := make(map[string]struct{}, 8)
 	var pages [][]byte
 
-	for page := 0; page < ghHTTPMaxPages; page++ {
-		if _, dup := seen[nextURL]; dup {
-			break
-		}
+	for page := 0; ; page++ {
 		seen[nextURL] = struct{}{}
 
 		httpReq, err := newGhHTTPRequest(ctx, http.MethodGet, nextURL, nil, token)
@@ -638,7 +647,10 @@ func execGhAPIPaginated(
 		}
 		resolved, err := resp.Request.URL.Parse(nextRel)
 		if err != nil {
-			break
+			if stderr != nil {
+				fmt.Fprintf(stderr, "gh: invalid pagination Link header on %s: %v\n", spec.host, err)
+			}
+			return 1, true, nil
 		}
 		// Never forward credentials to a different scheme/host via Link header.
 		if !strings.EqualFold(resolved.Scheme, origURL.Scheme) || !strings.EqualFold(resolved.Host, origURL.Host) {
@@ -648,25 +660,54 @@ func execGhAPIPaginated(
 			return 1, true, nil
 		}
 		nextURL = resolved.String()
+		if _, dup := seen[nextURL]; dup {
+			if stderr != nil {
+				fmt.Fprintf(stderr, "gh: pagination loop detected on %s (repeated next URL)\n", spec.host)
+			}
+			return 1, true, nil
+		}
+		if page+1 >= ghHTTPMaxPages {
+			if stderr != nil {
+				fmt.Fprintf(stderr, "gh: pagination exceeded maximum of %d pages on %s\n", ghHTTPMaxPages, spec.host)
+			}
+			return 1, true, nil
+		}
 	}
 
 	if stdout != nil {
-		if spec.slurp {
-			_, _ = stdout.Write([]byte{'['})
-			for i, p := range pages {
-				if i > 0 {
-					_, _ = stdout.Write([]byte{','})
-				}
-				_, _ = stdout.Write(p)
-			}
-			_, _ = stdout.Write([]byte{']'})
-		} else {
-			for _, p := range pages {
-				_, _ = stdout.Write(p)
-			}
+		if err := writeGhPaginatedStdout(stdout, pages, spec.slurp); err != nil {
+			return 1, true, err
 		}
 	}
 	return 0, true, nil
+}
+
+func writeGhPaginatedStdout(w io.Writer, pages [][]byte, slurp bool) error {
+	if slurp {
+		if _, err := w.Write([]byte{'['}); err != nil {
+			return err
+		}
+		for i, p := range pages {
+			if i > 0 {
+				if _, err := w.Write([]byte{','}); err != nil {
+					return err
+				}
+			}
+			if _, err := w.Write(p); err != nil {
+				return err
+			}
+		}
+		if _, err := w.Write([]byte{']'}); err != nil {
+			return err
+		}
+		return nil
+	}
+	for _, p := range pages {
+		if _, err := w.Write(p); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func newGhHTTPRequest(ctx context.Context, method, rawURL string, body []byte, token string) (*http.Request, error) {
@@ -722,10 +763,12 @@ func writeGhHTTPError(status int, hdr http.Header, body []byte, stdout, stderr i
 	}
 	retryAfter := strings.TrimSpace(hdr.Get("Retry-After"))
 	rateLimitZero := strings.TrimSpace(hdr.Get("X-RateLimit-Remaining")) == "0"
+	isRateLimit := status == http.StatusTooManyRequests ||
+		(status == http.StatusForbidden && (rateLimitZero || retryAfter != ""))
 
 	if msg == "" {
 		switch {
-		case status == http.StatusTooManyRequests || (status == http.StatusForbidden && rateLimitZero):
+		case isRateLimit:
 			msg = "API rate limit exceeded"
 		default:
 			msg = http.StatusText(status)
@@ -733,8 +776,7 @@ func writeGhHTTPError(status int, hdr http.Header, body []byte, stdout, stderr i
 				msg = "request failed"
 			}
 		}
-	} else if (status == http.StatusTooManyRequests || (status == http.StatusForbidden && rateLimitZero)) &&
-		!strings.Contains(strings.ToLower(msg), "rate limit") {
+	} else if isRateLimit && !strings.Contains(strings.ToLower(msg), "rate limit") {
 		msg = "API rate limit exceeded: " + msg
 	}
 
@@ -848,10 +890,25 @@ func newGhTokenCache() *ghTokenCache {
 }
 
 func (c *ghTokenCache) invalidate(host string) {
-	key := strings.ToLower(strings.TrimSpace(host))
+	prefix := strings.ToLower(strings.TrimSpace(host))
 	c.mu.Lock()
-	delete(c.entries, key)
+	for k := range c.entries {
+		if k == prefix || strings.HasPrefix(k, prefix+"\x00") {
+			delete(c.entries, k)
+		}
+	}
 	c.mu.Unlock()
+}
+
+func ghTokenCacheKey(host string, env []string) string {
+	h := strings.ToLower(strings.TrimSpace(host))
+	cfgDir, _ := lookupEnv(env, "GH_CONFIG_DIR")
+	xdgCfg, _ := lookupEnv(env, "XDG_CONFIG_HOME")
+	home, _ := lookupEnv(env, "HOME")
+	if cfgDir == "" && xdgCfg == "" && home == "" {
+		return h
+	}
+	return h + "\x00" + cfgDir + "\x00" + xdgCfg + "\x00" + home
 }
 
 func (c *ghTokenCache) reset() {
@@ -883,7 +940,7 @@ func resolveGhToken(ctx context.Context, curApp *App, host string) (token string
 }
 
 func (c *ghTokenCache) getOrFetch(ctx context.Context, curApp *App, host string) (string, bool) {
-	key := strings.ToLower(strings.TrimSpace(host))
+	key := ghTokenCacheKey(host, curApp.Environ)
 	for {
 		now := time.Now()
 		c.mu.Lock()
@@ -924,6 +981,9 @@ func (c *ghTokenCache) getOrFetch(ctx context.Context, curApp *App, host string)
 				ent.token = tok
 				ent.fetchedAt = time.Now()
 				ent.failedAt = time.Time{}
+			} else if ctx.Err() != nil {
+				// Caller cancellation should not negative-cache an auth failure.
+				delete(c.entries, key)
 			} else {
 				ent.token = ""
 				ent.fetchedAt = time.Time{}
@@ -1009,9 +1069,13 @@ func (c *ghETagCache) put(key, etag string, body []byte) {
 	if etag == "" {
 		return
 	}
-	size := int64(len(body))
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.putLocked(key, etag, body)
+}
+
+func (c *ghETagCache) putLocked(key, etag string, body []byte) {
+	size := int64(len(body))
 	if size > c.maxEntryBytes || size > c.maxBytes || c.maxEntries <= 0 {
 		if elem, found := c.items[key]; found {
 			c.removeElementLocked(elem)
@@ -1044,19 +1108,26 @@ func (c *ghETagCache) put(key, etag string, body []byte) {
 	}
 }
 
-func (c *ghETagCache) touch(key, etag string, body []byte) {
-	c.mu.Lock()
-	if elem, found := c.items[key]; found {
-		it := elem.Value.(*ghETagItem)
-		if etag != "" {
-			it.etag = etag
-		}
-		c.lru.MoveToFront(elem)
-		c.mu.Unlock()
+func (c *ghETagCache) touch(key, validatedETag, newETag string, body []byte) {
+	if newETag == "" {
+		newETag = validatedETag
+	}
+	if newETag == "" {
 		return
 	}
-	c.mu.Unlock()
-	c.put(key, etag, body)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if elem, found := c.items[key]; found {
+		it := elem.Value.(*ghETagItem)
+		// Only update the validator when the cached body still matches the
+		// snapshot validated by this 304 response.
+		if it.etag == validatedETag && bytes.Equal(it.body, body) {
+			it.etag = newETag
+			c.lru.MoveToFront(elem)
+		}
+		return
+	}
+	c.putLocked(key, newETag, body)
 }
 
 func (c *ghETagCache) removeElementLocked(elem *list.Element) {
