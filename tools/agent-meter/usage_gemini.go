@@ -22,6 +22,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -184,46 +185,112 @@ type geminiSessionFile struct {
 	isJSONL         bool
 	isSubagent      bool
 	parentSessionID string
+	info            os.FileInfo
+}
+
+func statDirEntryFileInfoFollow(parent string, e os.DirEntry) (os.FileInfo, bool) {
+	if e.IsDir() {
+		return nil, false
+	}
+	typ := e.Type()
+	var info os.FileInfo
+	var err error
+	if typ&os.ModeSymlink == 0 && typ != 0 {
+		if !typ.IsRegular() {
+			return nil, false
+		}
+		info, err = e.Info()
+	} else {
+		info, err = os.Stat(filepath.Join(parent, e.Name()))
+	}
+	if err != nil || info.IsDir() {
+		return nil, false
+	}
+	return info, true
 }
 
 func discoverGeminiSessionFiles(gDir string) []geminiSessionFile {
 	tmpDir := filepath.Join(gDir, "tmp")
-	if info, err := os.Stat(tmpDir); err != nil || !info.IsDir() {
+	projs, err := os.ReadDir(tmpDir)
+	if err != nil || len(projs) == 0 {
 		return nil
 	}
-	var all []geminiSessionFile
-	seen := map[string]bool{}
-	add := func(glob string, isJSONL, isSub bool) {
-		matches, _ := filepath.Glob(glob)
-		for _, p := range matches {
-			if seen[p] {
+	workers := min(6, max(2, runtime.NumCPU()/2))
+	slots := make([][]geminiSessionFile, len(projs))
+	parallelForBounded(len(projs), workers, func(i int) {
+		p := projs[i]
+		if !isDirEntryDirFollow(tmpDir, p) {
+			return
+		}
+		projName := p.Name()
+		chatsDir := filepath.Join(tmpDir, projName, "chats")
+		entries, err := os.ReadDir(chatsDir)
+		if err != nil {
+			return
+		}
+		var out []geminiSessionFile
+		for _, e := range entries {
+			name := e.Name()
+			if isDirEntryDirFollow(chatsDir, e) {
+				// tmp/<project>/chats/<parentSessionId>/*.{jsonl,json}
+				subDir := filepath.Join(chatsDir, name)
+				subEntries, serr := os.ReadDir(subDir)
+				if serr != nil {
+					continue
+				}
+				for _, se := range subEntries {
+					sname := se.Name()
+					isJSONL := strings.HasSuffix(sname, ".jsonl")
+					if !isJSONL && !strings.HasSuffix(sname, ".json") {
+						continue
+					}
+					info, ok := statDirEntryFileInfoFollow(subDir, se)
+					if !ok {
+						continue
+					}
+					out = append(out, geminiSessionFile{
+						path:            filepath.Join(subDir, sname),
+						projectDir:      projName,
+						isJSONL:         isJSONL,
+						isSubagent:      true,
+						parentSessionID: name,
+						info:            info,
+					})
+				}
 				continue
 			}
-			seen[p] = true
-			sf := geminiSessionFile{
-				path:       p,
+			if !strings.HasPrefix(name, "session-") {
+				continue
+			}
+			isJSONL := strings.HasSuffix(name, ".jsonl")
+			if !isJSONL && !strings.HasSuffix(name, ".json") {
+				continue
+			}
+			info, ok := statDirEntryFileInfoFollow(chatsDir, e)
+			if !ok {
+				continue
+			}
+			out = append(out, geminiSessionFile{
+				path:       filepath.Join(chatsDir, name),
+				projectDir: projName,
 				isJSONL:    isJSONL,
-				isSubagent: isSub,
-			}
-			if isSub {
-				// tmp/<project>/chats/<parentSessionId>/<subagent>.jsonl
-				parentDir := filepath.Dir(p)
-				sf.parentSessionID = filepath.Base(parentDir)
-				chatsDir := filepath.Dir(parentDir)
-				sf.projectDir = filepath.Base(filepath.Dir(chatsDir))
-			} else {
-				// tmp/<project>/chats/session-*.jsonl
-				chatsDir := filepath.Dir(p)
-				sf.projectDir = filepath.Base(filepath.Dir(chatsDir))
-			}
-			all = append(all, sf)
+				isSubagent: false,
+				info:       info,
+			})
 		}
+		slots[i] = out
+	})
+	total := 0
+	for _, s := range slots {
+		total += len(s)
 	}
-	add(filepath.Join(tmpDir, "*", "chats", "session-*.jsonl"), true, false)
-	add(filepath.Join(tmpDir, "*", "chats", "session-*.json"), false, false)
-	add(filepath.Join(tmpDir, "*", "chats", "*", "*.jsonl"), true, true)
-	add(filepath.Join(tmpDir, "*", "chats", "*", "*.json"), false, true)
-
+	if total == 0 {
+		return nil
+	}
+	all := make([]geminiSessionFile, 0, total)
+	for _, s := range slots {
+		all = append(all, s...)
+	}
 	sort.Slice(all, func(i, j int) bool { return all[i].path < all[j].path })
 	return all
 }
@@ -343,6 +410,123 @@ type geminiLegacySession struct {
 	Messages    []geminiLegacyMessage `json:"messages"`
 }
 
+// parseGeminiLegacySessionFast scans a monolithic legacy Gemini .json session
+// file with scanJSONObject, skipping multi-megabyte "content", "thoughts",
+// "args", and "result" blobs via SIMD skipString().
+func parseGeminiLegacySessionFast(data []byte) (geminiLegacySession, bool) {
+	var doc geminiLegacySession
+	ok := scanJSONObject(data, func(key []byte, s *jsonFilterScanner) bool {
+		switch string(key) {
+		case "sessionId":
+			doc.SessionID = readOptJSONString(s)
+			return true
+		case "projectHash":
+			doc.ProjectHash = readOptJSONString(s)
+			return true
+		case "startTime":
+			doc.StartTime = readOptJSONString(s)
+			return true
+		case "lastUpdated":
+			doc.LastUpdated = readOptJSONString(s)
+			return true
+		case "kind":
+			doc.Kind = readOptJSONString(s)
+			return true
+		case "summary":
+			doc.Summary = readOptJSONString(s)
+			return true
+		case "directories":
+			s.skipWS()
+			if s.i < len(s.b) && s.b[s.i] == '[' {
+				doc.Directories = make([]string, 0)
+			}
+			s.scanJSONArray(1, func(ds *jsonFilterScanner) bool {
+				doc.Directories = append(doc.Directories, readOptJSONString(ds))
+				return true
+			})
+			return true
+		case "messages":
+			s.skipWS()
+			if s.i < len(s.b) && s.b[s.i] == '[' {
+				doc.Messages = make([]geminiLegacyMessage, 0)
+			}
+			s.scanJSONArray(1, func(ms *jsonFilterScanner) bool {
+				var m geminiLegacyMessage
+				if ms.scanSubObject(2, func(mk []byte, ks *jsonFilterScanner) bool {
+					switch string(mk) {
+					case "id":
+						m.ID = readOptJSONString(ks)
+						return true
+					case "timestamp":
+						m.Timestamp = readOptJSONString(ks)
+						return true
+					case "type":
+						m.Type = readOptJSONString(ks)
+						return true
+					case "model":
+						m.Model = readOptJSONString(ks)
+						return true
+					case "tokens":
+						var tok geminiLegacyTokens
+						if ks.scanSubObject(3, func(tk []byte, tks *jsonFilterScanner) bool {
+							switch string(tk) {
+							case "input":
+								tok.Input = tks.readInt64()
+								return true
+							case "output":
+								tok.Output = tks.readInt64()
+								return true
+							case "cached":
+								tok.Cached = tks.readInt64()
+								return true
+							case "thoughts":
+								tok.Thoughts = tks.readInt64()
+								return true
+							case "tool":
+								tok.Tool = tks.readInt64()
+								return true
+							case "total":
+								tok.Total = tks.readInt64()
+								return true
+							}
+							return false
+						}) {
+							m.Tokens = &tok
+						}
+						return true
+					case "toolCalls":
+						ks.skipWS()
+						if ks.i < len(ks.b) && ks.b[ks.i] == '[' {
+							m.ToolCalls = make([]geminiLegacyToolCall, 0)
+						}
+						ks.scanJSONArray(3, func(tcs *jsonFilterScanner) bool {
+							var tc geminiLegacyToolCall
+							if tcs.scanSubObject(4, func(tck []byte, tcS *jsonFilterScanner) bool {
+								if bytes.Equal(tck, []byte("status")) {
+									tc.Status = readOptJSONString(tcS)
+									return true
+								}
+								return false
+							}) {
+								m.ToolCalls = append(m.ToolCalls, tc)
+							}
+							return true
+						})
+						return true
+					}
+					return false
+				}) {
+					doc.Messages = append(doc.Messages, m)
+				}
+				return true
+			})
+			return true
+		}
+		return false
+	})
+	return doc, ok
+}
+
 // collectLegacyJSONMsgIDs reads message IDs that were actually consumed and
 // counted from a legacy .json session file before Gemini CLI migrated it to a
 // sibling .jsonl file. Pending messages (tokens == nil), zero-token messages,
@@ -352,12 +536,18 @@ func collectLegacyJSONMsgIDs(jsonPath string, legacyTF *TrackedFile) map[string]
 	if legacyTF == nil {
 		return nil
 	}
-	data, err := os.ReadFile(jsonPath)
+	data, release, err := readFilePooled(jsonPath, legacyTF.Size)
 	if err != nil {
 		return nil
 	}
-	var doc geminiLegacySession
-	if json.Unmarshal(data, &doc) != nil || len(doc.Messages) == 0 {
+	defer release()
+	doc, ok := parseGeminiLegacySessionFast(data)
+	if !ok {
+		if json.Unmarshal(data, &doc) != nil {
+			return nil
+		}
+	}
+	if len(doc.Messages) == 0 {
 		return nil
 	}
 	sessID := legacyTF.Ctx.Session
@@ -442,9 +632,13 @@ func (u *UsageTracker) scanGeminiCLILocked(cutoff int64) {
 			// updating the .json file; let the .jsonl scanner handle the session.
 			continue
 		}
-		info, err := os.Stat(sf.path)
-		if err != nil || info.IsDir() {
-			continue
+		info := sf.info
+		if info == nil {
+			var err error
+			info, err = os.Stat(sf.path)
+			if err != nil || info.IsDir() {
+				continue
+			}
 		}
 		size := info.Size()
 		mtimeNS := info.ModTime().UnixNano()
@@ -701,13 +895,20 @@ func (u *UsageTracker) scanGeminiLegacyJSONLocked(
 	resolver *geminiProjectResolver,
 	cutoff int64,
 ) {
-	data, err := os.ReadFile(sf.path)
+	var hint int64
+	if info != nil {
+		hint = info.Size()
+	}
+	data, release, err := readFilePooled(sf.path, hint)
 	if err != nil {
 		return
 	}
-	var doc geminiLegacySession
-	if err := json.Unmarshal(data, &doc); err != nil {
-		return
+	defer release()
+	doc, ok := parseGeminiLegacySessionFast(data)
+	if !ok {
+		if err := json.Unmarshal(data, &doc); err != nil {
+			return
+		}
 	}
 	if doc.SessionID == "" && len(doc.Messages) == 0 {
 		return

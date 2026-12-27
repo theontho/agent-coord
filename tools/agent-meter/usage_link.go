@@ -447,36 +447,121 @@ func buildLinkedSessionTrees(nodes []linkedFileNode, childToParent map[string]st
 	return sessions
 }
 
+type sessionIntervalEntry struct {
+	ls      *LinkedSession
+	origIdx int
+	firstTS int64
+	lastTS  int64
+}
+
+type sessionIntervalIndex struct {
+	entries         []sessionIntervalEntry
+	prefixMaxLastTS []int64
+}
+
+func buildSessionIntervalIndex(entries []sessionIntervalEntry) sessionIntervalIndex {
+	if len(entries) > 1 {
+		sort.Slice(entries, func(i, j int) bool {
+			if entries[i].firstTS != entries[j].firstTS {
+				return entries[i].firstTS < entries[j].firstTS
+			}
+			return entries[i].origIdx < entries[j].origIdx
+		})
+	}
+	maxLast := make([]int64, len(entries))
+	var curMax int64
+	for i, e := range entries {
+		if i == 0 || e.lastTS > curMax {
+			curMax = e.lastTS
+		}
+		maxLast[i] = curMax
+	}
+	return sessionIntervalIndex{entries: entries, prefixMaxLastTS: maxLast}
+}
+
+func (idx sessionIntervalIndex) consider(
+	jobStart, jobEnd, overlapSlack int64,
+	bucketRank int,
+	best **LinkedSession,
+	bestOverlap *int64,
+	bestBucketRank *int,
+	bestOrigIdx *int,
+) {
+	if len(idx.entries) == 0 {
+		return
+	}
+	hi := sort.Search(len(idx.entries), func(i int) bool {
+		return idx.entries[i].firstTS > jobEnd+overlapSlack
+	})
+	if hi == 0 {
+		return
+	}
+	minLast := jobStart - overlapSlack
+	lo := sort.Search(hi, func(i int) bool {
+		return idx.prefixMaxLastTS[i] >= minLast
+	})
+	for k := lo; k < hi; k++ {
+		e := idx.entries[k]
+		if e.lastTS < minLast {
+			continue
+		}
+		ov := min(jobEnd, e.lastTS) - max(jobStart, e.firstTS)
+		if *best == nil || ov > *bestOverlap ||
+			(ov == *bestOverlap && (bucketRank < *bestBucketRank || (bucketRank == *bestBucketRank && e.origIdx < *bestOrigIdx))) {
+			*best = e.ls
+			*bestOverlap = ov
+			*bestBucketRank = bucketRank
+			*bestOrigIdx = e.origIdx
+		}
+	}
+}
+
 func linkCoordJobsToSessions(sessions []*LinkedSession, jobs []LinkedCoordJob) {
 	if len(sessions) == 0 || len(jobs) == 0 {
 		return
 	}
 	const overlapSlack = int64(300)
-	byRepo := make(map[string][]*LinkedSession, len(sessions))
-	byCwdTail := make(map[string][]*LinkedSession)
-	for _, ls := range sessions {
+	byRepoRaw := make(map[string][]sessionIntervalEntry, min(len(sessions), 64))
+	byCwdTailRaw := make(map[string][]sessionIntervalEntry)
+	for i, ls := range sessions {
+		entry := sessionIntervalEntry{
+			ls:      ls,
+			origIdx: i,
+			firstTS: ls.FirstTS,
+			lastTS:  ls.LastTS,
+		}
 		if ls.Repo != "" {
-			byRepo[ls.Repo] = append(byRepo[ls.Repo], ls)
+			byRepoRaw[ls.Repo] = append(byRepoRaw[ls.Repo], entry)
 		}
 		if sep := strings.LastIndexByte(ls.Cwd, filepath.Separator); sep >= 0 && sep+1 < len(ls.Cwd) {
 			tail := ls.Cwd[sep+1:]
 			if tail != "" && tail != ls.Repo {
-				byCwdTail[tail] = append(byCwdTail[tail], ls)
+				byCwdTailRaw[tail] = append(byCwdTailRaw[tail], entry)
 			}
 		}
 	}
 
-	consider := func(cands []*LinkedSession, jobStart, jobEnd int64, best **LinkedSession, bestOverlap *int64) {
-		for _, ls := range cands {
-			if jobEnd < ls.FirstTS-overlapSlack || jobStart > ls.LastTS+overlapSlack {
-				continue
+	byRepo := make(map[string]sessionIntervalIndex, len(byRepoRaw))
+	for k, v := range byRepoRaw {
+		byRepo[k] = buildSessionIntervalIndex(v)
+	}
+	byCwdTail := make(map[string]sessionIntervalIndex, len(byCwdTailRaw))
+	for k, v := range byCwdTailRaw {
+		byCwdTail[k] = buildSessionIntervalIndex(v)
+	}
+
+	var allIndex sessionIntervalIndex
+	var allIndexBuilt bool
+	getAllIndex := func() sessionIntervalIndex {
+		if !allIndexBuilt {
+			all := make([]sessionIntervalEntry, len(sessions))
+			for i, ls := range sessions {
+				all[i] = sessionIntervalEntry{ls: ls, origIdx: i, firstTS: ls.FirstTS, lastTS: ls.LastTS}
 			}
-			ov := min(jobEnd, ls.LastTS) - max(jobStart, ls.FirstTS)
-			if *best == nil || ov > *bestOverlap {
-				*best = ls
-				*bestOverlap = ov
-			}
+			allIndex = buildSessionIntervalIndex(all)
+			allIndexBuilt = true
 		}
+		return allIndex
 	}
 
 	for _, job := range jobs {
@@ -484,33 +569,52 @@ func linkCoordJobsToSessions(sessions []*LinkedSession, jobs []LinkedCoordJob) {
 		jobEnd := job.EndedAt
 		var best *LinkedSession
 		bestOverlap := int64(-1)
+		bestBucketRank := 0
+		bestOrigIdx := 0
 		if job.Agent != "" && strings.IndexByte(job.Agent, filepath.Separator) >= 0 {
-			// Rare multi-segment agent name: preserve exact suffix semantics.
+			// Rare multi-segment agent name: preserve exact suffix semantics using interval index.
 			suffix := string(filepath.Separator) + job.Agent
-			for _, ls := range sessions {
+			idx := getAllIndex()
+			hi := sort.Search(len(idx.entries), func(i int) bool {
+				return idx.entries[i].firstTS > jobEnd+overlapSlack
+			})
+			minLast := jobStart - overlapSlack
+			lo := sort.Search(hi, func(i int) bool {
+				return idx.prefixMaxLastTS[i] >= minLast
+			})
+			for k := lo; k < hi; k++ {
+				e := idx.entries[k]
+				if e.lastTS < minLast {
+					continue
+				}
+				ls := e.ls
 				repoMatch := (job.Repo != "" && ls.Repo == job.Repo) ||
 					ls.Repo == job.Agent || strings.HasSuffix(ls.Cwd, suffix)
 				if !repoMatch {
 					continue
 				}
-				if jobEnd < ls.FirstTS-overlapSlack || jobStart > ls.LastTS+overlapSlack {
-					continue
-				}
-				ov := min(jobEnd, ls.LastTS) - max(jobStart, ls.FirstTS)
-				if best == nil || ov > bestOverlap {
+				ov := min(jobEnd, e.lastTS) - max(jobStart, e.firstTS)
+				if best == nil || ov > bestOverlap || (ov == bestOverlap && e.origIdx < bestOrigIdx) {
 					best = ls
 					bestOverlap = ov
+					bestOrigIdx = e.origIdx
 				}
 			}
 		} else {
 			if job.Repo != "" {
-				consider(byRepo[job.Repo], jobStart, jobEnd, &best, &bestOverlap)
+				if idx, ok := byRepo[job.Repo]; ok {
+					idx.consider(jobStart, jobEnd, overlapSlack, 0, &best, &bestOverlap, &bestBucketRank, &bestOrigIdx)
+				}
 			}
 			if job.Agent != "" {
 				if job.Agent != job.Repo {
-					consider(byRepo[job.Agent], jobStart, jobEnd, &best, &bestOverlap)
+					if idx, ok := byRepo[job.Agent]; ok {
+						idx.consider(jobStart, jobEnd, overlapSlack, 1, &best, &bestOverlap, &bestBucketRank, &bestOrigIdx)
+					}
 				}
-				consider(byCwdTail[job.Agent], jobStart, jobEnd, &best, &bestOverlap)
+				if idx, ok := byCwdTail[job.Agent]; ok {
+					idx.consider(jobStart, jobEnd, overlapSlack, 2, &best, &bestOverlap, &bestBucketRank, &bestOrigIdx)
+				}
 			}
 		}
 		if best != nil {
@@ -865,6 +969,114 @@ func subagentExplicitMatch(job LinkedCoordJob, sub LinkedSubagent, parent Linked
 	return false
 }
 
+const subagentTightSlack = int64(15)
+
+func packSubagentGram6(s string) uint64 {
+	return uint64(s[0]) |
+		uint64(s[1])<<8 |
+		uint64(s[2])<<16 |
+		uint64(s[3])<<24 |
+		uint64(s[4])<<32 |
+		uint64(s[5])<<40
+}
+
+// attributeSingleJobToSubagent deterministically finds the single best
+// LinkedSubagent owner for one LinkedCoordJob without attributing all other
+// jobs in sess or allocating maps. Returns "" if the job belongs to root.
+func attributeSingleJobToSubagent(job LinkedCoordJob, sess LinkedSession) string {
+	if len(sess.Subagents) == 0 {
+		return ""
+	}
+	jStart, jEnd := linkedJobTimeBounds(job, sess.LastTS)
+	jMid := jStart + (jEnd-jStart)/2
+	hasJobTime := jStart > 0 || jEnd > 0
+
+	bestIdx := -1
+	bestExplicit := false
+	bestStrict := false
+	bestOverlap := int64(math.MinInt64)
+	bestSpan := int64(math.MaxInt64)
+	bestMidDist := int64(math.MaxInt64)
+
+	for si, sub := range sess.Subagents {
+		if sub.Session == "" {
+			continue
+		}
+		explicit := subagentExplicitMatch(job, sub, sess)
+		sLo, sHi, hasSubTime := linkedSubagentBounds(sub)
+
+		if !explicit && job.Repo != "" && sub.Repo != "" && sub.Repo != "unknown" && !strings.EqualFold(job.Repo, sub.Repo) {
+			continue
+		}
+
+		strict := false
+		ov := int64(0)
+		span := int64(math.MaxInt64)
+		midDist := int64(math.MaxInt64)
+		if hasJobTime && hasSubTime {
+			ov = min(jEnd, sHi) - max(jStart, sLo)
+			span = sHi - sLo
+			sMid := sLo + span/2
+			d := jMid - sMid
+			if d < 0 {
+				d = -d
+			}
+			midDist = d
+			strict = (jStart <= sHi && jEnd >= sLo)
+			if !explicit && !strict {
+				if jStart < sLo-subagentTightSlack || jEnd > sHi+subagentTightSlack {
+					continue
+				}
+			}
+		} else if !explicit {
+			continue
+		}
+
+		better := false
+		if bestIdx < 0 {
+			better = true
+		} else if explicit != bestExplicit {
+			better = explicit
+		} else if strict != bestStrict {
+			better = strict
+		} else if ov != bestOverlap {
+			better = ov > bestOverlap
+		} else if span != bestSpan {
+			better = span < bestSpan
+		} else if midDist != bestMidDist {
+			better = midDist < bestMidDist
+		} else if sub.Session < sess.Subagents[bestIdx].Session {
+			better = true
+		}
+
+		if better {
+			bestIdx = si
+			bestExplicit = explicit
+			bestStrict = strict
+			bestOverlap = ov
+			bestSpan = span
+			bestMidDist = midDist
+		}
+	}
+	if bestIdx < 0 {
+		return ""
+	}
+	return sess.Subagents[bestIdx].Session
+}
+
+type subagentPrecomp struct {
+	session      string
+	subIDLower   string
+	subRepoLower string // empty when sub.Repo == "" || sub.Repo == "unknown"
+	cwd          string
+	sLo          int64
+	sHi          int64
+	span         int64
+	sMid         int64
+	hasTime      bool
+	allowE2      bool // len(subID) >= 6 && !EqualFold(subID, parent.Session)
+}
+
 // AssociateSessionJobsToSubagents deterministically nests each LinkedCoordJob
 // under the specific LinkedSubagent that owns or most tightly overlaps it,
 // keeping root-only / unmatched jobs directly under the parent session.
@@ -880,8 +1092,208 @@ func AssociateSessionJobsToSubagents(sess LinkedSession) TuiSubagentJobMap {
 		res.RootJobs = append(res.RootJobs, sess.CoordJobs...)
 		return res
 	}
+	if len(sess.CoordJobs) == 1 {
+		job := sess.CoordJobs[0]
+		if ownerID := attributeSingleJobToSubagent(job, sess); ownerID != "" {
+			res.BySubagent[ownerID] = append(res.BySubagent[ownerID], job)
+			res.JobOwner[linkedCoordJobKey(job, 0)] = ownerID
+		} else {
+			res.RootJobs = append(res.RootJobs, job)
+		}
+		return res
+	}
 
-	const tightSlack = int64(15)
+	parentSessLower := strings.ToLower(sess.Session)
+	parentRepoLower := strings.ToLower(sess.Repo)
+	parentBase := ""
+	parentBaseLower := ""
+	if sess.Cwd != "" {
+		parentBase = filepath.Base(sess.Cwd)
+		parentBaseLower = strings.ToLower(parentBase)
+	}
+
+	subs := make([]subagentPrecomp, 0, len(sess.Subagents))
+	bySubIDLower := make(map[string][]int, len(sess.Subagents))
+	var bySubBaseLower map[string][]int
+	var byE2Prefix6 map[uint64][]int
+	var e2ShortFallback []int
+	var byE3Gram6 map[uint64][]int
+	var cwdSepCands []int
+	timed := make([]int, 0, len(sess.Subagents))
+
+	for _, sub := range sess.Subagents {
+		if sub.Session == "" {
+			continue
+		}
+		idx := len(subs)
+		subID := strings.TrimSpace(sub.Session)
+		subIDLower := strings.ToLower(subID)
+		subRepoLower := ""
+		if sub.Repo != "" && sub.Repo != "unknown" {
+			subRepoLower = strings.ToLower(sub.Repo)
+		}
+		sLo, sHi, hasTime := linkedSubagentBounds(sub)
+		span := int64(math.MaxInt64)
+		sMid := int64(0)
+		if hasTime {
+			span = sHi - sLo
+			sMid = sLo + span/2
+		}
+		allowE2 := len(subID) >= 6 && !strings.EqualFold(subID, sess.Session)
+
+		subs = append(subs, subagentPrecomp{
+			session:      sub.Session,
+			subIDLower:   subIDLower,
+			subRepoLower: subRepoLower,
+			cwd:          sub.Cwd,
+			sLo:          sLo,
+			sHi:          sHi,
+			span:         span,
+			sMid:         sMid,
+			hasTime:      hasTime,
+			allowE2:      allowE2,
+		})
+		if hasTime {
+			timed = append(timed, idx)
+		}
+		if subIDLower != "" {
+			bySubIDLower[subIDLower] = append(bySubIDLower[subIDLower], idx)
+			if allowE2 {
+				if len(subIDLower) >= 6 {
+					if byE2Prefix6 == nil {
+						byE2Prefix6 = make(map[uint64][]int, len(sess.Subagents))
+					}
+					g := packSubagentGram6(subIDLower[:6])
+					byE2Prefix6[g] = append(byE2Prefix6[g], idx)
+				} else {
+					e2ShortFallback = append(e2ShortFallback, idx)
+				}
+			}
+			if len(subIDLower) >= 6 {
+				if byE3Gram6 == nil {
+					byE3Gram6 = make(map[uint64][]int, len(sess.Subagents)*4)
+				}
+				for k := 0; k+6 <= len(subIDLower); k++ {
+					g := packSubagentGram6(subIDLower[k : k+6])
+					list := byE3Gram6[g]
+					if len(list) == 0 || list[len(list)-1] != idx {
+						byE3Gram6[g] = append(list, idx)
+					}
+				}
+			}
+		}
+		if sub.Cwd != "" {
+			subBase := filepath.Base(sub.Cwd)
+			if subBase != "" && !strings.EqualFold(subBase, parentBase) && !strings.EqualFold(subBase, sess.Repo) {
+				if bySubBaseLower == nil {
+					bySubBaseLower = make(map[string][]int)
+				}
+				sbLower := strings.ToLower(subBase)
+				bySubBaseLower[sbLower] = append(bySubBaseLower[sbLower], idx)
+				cwdSepCands = append(cwdSepCands, idx)
+			}
+		}
+	}
+
+	if len(subs) == 0 {
+		res.RootJobs = append(res.RootJobs, sess.CoordJobs...)
+		return res
+	}
+
+	if len(timed) > 1 {
+		sort.Slice(timed, func(i, j int) bool {
+			return subs[timed[i]].sLo < subs[timed[j]].sLo
+		})
+	}
+	maxHiPrefix := make([]int64, len(timed))
+	var curMaxHi int64
+	for i, idx := range timed {
+		if i == 0 || subs[idx].sHi > curMaxHi {
+			curMaxHi = subs[idx].sHi
+		}
+		maxHiPrefix[i] = curMaxHi
+	}
+
+	// Cache explicit matching subagent indices per distinct trimmed job.Agent.
+	explicitCache := make(map[string][]int)
+	seenMark := make([]int, len(subs))
+	markGen := 0
+
+	getExplicitCands := func(rawAgent string) []int {
+		agent := strings.TrimSpace(rawAgent)
+		if agent == "" {
+			return nil
+		}
+		if cached, ok := explicitCache[agent]; ok {
+			return cached
+		}
+		markGen++
+		var matched []int
+		add := func(idx int) {
+			if seenMark[idx] != markGen {
+				seenMark[idx] = markGen
+				matched = append(matched, idx)
+			}
+		}
+		agentLower := strings.ToLower(agent)
+		// E1: exact case-insensitive subagent Session ID match.
+		for _, idx := range bySubIDLower[agentLower] {
+			add(idx)
+		}
+		// E4a: distinct subagent Cwd basename match.
+		if bySubBaseLower != nil {
+			for _, idx := range bySubBaseLower[agentLower] {
+				add(idx)
+			}
+		}
+		// E4b: multi-segment agent path suffix match.
+		if len(cwdSepCands) > 0 && strings.IndexByte(agent, filepath.Separator) >= 0 {
+			suffix := string(filepath.Separator) + agent
+			for _, idx := range cwdSepCands {
+				if strings.HasSuffix(subs[idx].cwd, suffix) {
+					add(idx)
+				}
+			}
+		}
+		// E2: subID (>=6 bytes, != parent.Session) is a substring of agent.
+		if len(byE2Prefix6) > 0 && len(agentLower) >= 6 {
+			for k := 0; k+6 <= len(agentLower); k++ {
+				if cands := byE2Prefix6[packSubagentGram6(agentLower[k:k+6])]; len(cands) > 0 {
+					for _, idx := range cands {
+						if seenMark[idx] != markGen && strings.Contains(agentLower, subs[idx].subIDLower) {
+							add(idx)
+						}
+					}
+				}
+			}
+		}
+		for _, idx := range e2ShortFallback {
+			if seenMark[idx] != markGen && strings.Contains(agentLower, subs[idx].subIDLower) {
+				add(idx)
+			}
+		}
+		// E3: agent (>=6 bytes, distinct from parent repo/session/cwd-base) is a substring of subID.
+		if len(agent) >= 6 &&
+			agentLower != parentRepoLower &&
+			agentLower != parentSessLower &&
+			(sess.Cwd == "" || agentLower != parentBaseLower) {
+			if len(agentLower) >= 6 && len(byE3Gram6) > 0 {
+				for _, idx := range byE3Gram6[packSubagentGram6(agentLower[:6])] {
+					if seenMark[idx] != markGen && strings.Contains(subs[idx].subIDLower, agentLower) {
+						add(idx)
+					}
+				}
+			} else {
+				for idx := range subs {
+					if seenMark[idx] != markGen && subs[idx].subIDLower != "" && strings.Contains(subs[idx].subIDLower, agentLower) {
+						add(idx)
+					}
+				}
+			}
+		}
+		explicitCache[agent] = matched
+		return matched
+	}
 
 	for i, job := range sess.CoordJobs {
 		jStart, jEnd := linkedJobTimeBounds(job, sess.LastTS)
@@ -889,53 +1301,37 @@ func AssociateSessionJobsToSubagents(sess LinkedSession) TuiSubagentJobMap {
 		hasJobTime := jStart > 0 || jEnd > 0
 
 		bestIdx := -1
-		bestExplicit := false
 		bestStrict := false
 		bestOverlap := int64(math.MinInt64)
 		bestSpan := int64(math.MaxInt64)
 		bestMidDist := int64(math.MaxInt64)
 
-		for si, sub := range sess.Subagents {
-			if sub.Session == "" {
-				continue
-			}
-			explicit := subagentExplicitMatch(job, sub, sess)
-			sLo, sHi, hasSubTime := linkedSubagentBounds(sub)
-
-			// If both job and subagent carry a known repo, mismatched repos never overlap-match.
-			if !explicit && job.Repo != "" && sub.Repo != "" && sub.Repo != "unknown" && !strings.EqualFold(job.Repo, sub.Repo) {
-				continue
-			}
-
+		considerCand := func(idx int, explicit bool) {
+			sc := &subs[idx]
 			strict := false
 			ov := int64(0)
 			span := int64(math.MaxInt64)
 			midDist := int64(math.MaxInt64)
-			if hasJobTime && hasSubTime {
-				ov = min(jEnd, sHi) - max(jStart, sLo)
-				span = sHi - sLo
-				sMid := sLo + span/2
-				d := jMid - sMid
+			if hasJobTime && sc.hasTime {
+				ov = min(jEnd, sc.sHi) - max(jStart, sc.sLo)
+				span = sc.span
+				d := jMid - sc.sMid
 				if d < 0 {
 					d = -d
 				}
 				midDist = d
-				strict = (jStart <= sHi && jEnd >= sLo)
+				strict = (jStart <= sc.sHi && jEnd >= sc.sLo)
 				if !explicit && !strict {
-					// Allow a tiny boundary slack only when the job sits tightly inside [sLo-15, sHi+15].
-					if jStart < sLo-tightSlack || jEnd > sHi+tightSlack {
-						continue
+					if jStart < sc.sLo-subagentTightSlack || jEnd > sc.sHi+subagentTightSlack {
+						return
 					}
 				}
 			} else if !explicit {
-				continue
+				return
 			}
-
 			better := false
 			if bestIdx < 0 {
 				better = true
-			} else if explicit != bestExplicit {
-				better = explicit
 			} else if strict != bestStrict {
 				better = strict
 			} else if ov != bestOverlap {
@@ -944,13 +1340,11 @@ func AssociateSessionJobsToSubagents(sess LinkedSession) TuiSubagentJobMap {
 				better = span < bestSpan
 			} else if midDist != bestMidDist {
 				better = midDist < bestMidDist
-			} else if sub.Session < sess.Subagents[bestIdx].Session {
+			} else if sc.session < subs[bestIdx].session {
 				better = true
 			}
-
 			if better {
-				bestIdx = si
-				bestExplicit = explicit
+				bestIdx = idx
 				bestStrict = strict
 				bestOverlap = ov
 				bestSpan = span
@@ -958,8 +1352,41 @@ func AssociateSessionJobsToSubagents(sess LinkedSession) TuiSubagentJobMap {
 			}
 		}
 
+		// Any explicit match strictly beats all non-explicit time-overlap matches.
+		if expCands := getExplicitCands(job.Agent); len(expCands) > 0 {
+			for _, idx := range expCands {
+				considerCand(idx, true)
+			}
+		} else if hasJobTime && len(timed) > 0 {
+			maxLo := jEnd + subagentTightSlack
+			hi := sort.Search(len(timed), func(k int) bool {
+				return subs[timed[k]].sLo > maxLo
+			})
+			if hi > 0 {
+				minHi := jStart - subagentTightSlack
+				lo := sort.Search(hi, func(k int) bool {
+					return maxHiPrefix[k] >= minHi
+				})
+				jobRepoLower := ""
+				if job.Repo != "" {
+					jobRepoLower = strings.ToLower(job.Repo)
+				}
+				for k := lo; k < hi; k++ {
+					idx := timed[k]
+					sc := &subs[idx]
+					if sc.sHi < minHi {
+						continue
+					}
+					if jobRepoLower != "" && sc.subRepoLower != "" && jobRepoLower != sc.subRepoLower {
+						continue
+					}
+					considerCand(idx, false)
+				}
+			}
+		}
+
 		if bestIdx >= 0 {
-			ownerID := sess.Subagents[bestIdx].Session
+			ownerID := subs[bestIdx].session
 			res.BySubagent[ownerID] = append(res.BySubagent[ownerID], job)
 			res.JobOwner[linkedCoordJobKey(job, i)] = ownerID
 		} else {
@@ -1143,18 +1570,19 @@ func FindSessionsForJob(job TuiJobSummary, sessions []LinkedSession) []TuiJobLin
 		hasSessTime := sFirst > 0 || sLast > 0
 
 		directMatch := false
+		ownerID := ""
 		if job.ID != "" {
 			for _, cj := range sess.CoordJobs {
 				if cj.ID == job.ID {
 					directMatch = true
-					break
+					if owner := attributeSingleJobToSubagent(cj, sess); owner != "" {
+						ownerID = owner
+					}
 				}
 			}
 		}
 
 		if directMatch {
-			assoc := AssociateSessionJobsToSubagents(sess)
-			ownerID := assoc.JobOwner[job.ID]
 			ov := int64(0)
 			if hasJobTime && hasSessTime {
 				ov = min(jEnd, sLast) - max(jStart, sFirst)
@@ -1172,10 +1600,10 @@ func FindSessionsForJob(job TuiJobSummary, sessions []LinkedSession) []TuiJobLin
 		if !hasJobTime || !hasSessTime {
 			continue
 		}
-		if !jobMatchesSessionRepoOrAgent(job, sess) {
+		if jEnd < sFirst-overlapSlack || jStart > sLast+overlapSlack {
 			continue
 		}
-		if jEnd < sFirst-overlapSlack || jStart > sLast+overlapSlack {
+		if !jobMatchesSessionRepoOrAgent(job, sess) {
 			continue
 		}
 		ov := min(jEnd, sLast) - max(jStart, sFirst)

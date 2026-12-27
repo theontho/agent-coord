@@ -25,16 +25,24 @@ import (
 )
 
 const (
-	openRouterGenCacheVersion = 1
-	openRouterGenMaxPerScan   = 25
-	openRouterGenSampleMax    = 20
-	openRouterGenLookupTO     = 4 * time.Second
-	openRouterGenWorkers      = 4
-	openRouterGenObservedDays = 30
+	openRouterGenCacheVersion    = 1
+	openRouterGenMaxPerScan      = 25
+	openRouterGenSampleMax       = 20
+	openRouterGenLookupTO        = 4 * time.Second
+	openRouterGenWorkers         = 4
+	openRouterGenObservedDays    = 30
+	openRouterGenNegTTLNotFound  = int64(3600) // 1h TTL for 404/410 expired/missing IDs
+	openRouterGenNegTTLTransient = int64(300)  // 5m TTL for 5xx/transport errors & circuit breaker
+	openRouterGenMaxFailures     = 1024
+	openRouterGenCircuitLimit    = 3
+	openRouterGenMaxScanFiles    = 50
 )
 
-// Hook replaceable in tests.
-var openRouterGenerationURL = "https://openrouter.ai/api/v1/generation"
+// Hooks replaceable in tests.
+var (
+	openRouterGenerationURL = "https://openrouter.ai/api/v1/generation"
+	openRouterGenInlineWait = 40 * time.Millisecond
+)
 
 // OpenRouterGenCost stores the cached cost receipt for one OpenRouter generation ID.
 type OpenRouterGenCost struct {
@@ -51,10 +59,47 @@ type OpenRouterGenCost struct {
 	FetchedAt      int64   `json:"fetched_at"`
 }
 
+// OpenRouterGenFailure stores a bounded negative-cache entry for a failed
+// generation lookup so repeated scans do not hammer missing or failing IDs.
+type OpenRouterGenFailure struct {
+	Code      int   `json:"code,omitempty"`
+	ExpiresAt int64 `json:"expires_at"`
+}
+
 // OpenRouterGenCache persists resolved OpenRouter generation receipts.
 type OpenRouterGenCache struct {
-	Version int                          `json:"version"`
-	Entries map[string]OpenRouterGenCost `json:"entries"`
+	Version      int                             `json:"version"`
+	Entries      map[string]OpenRouterGenCost    `json:"entries"`
+	Failures     map[string]OpenRouterGenFailure `json:"failures,omitempty"`
+	CircuitUntil int64                           `json:"circuit_until,omitempty"`
+}
+
+func openRouterGenCircuitOpen(c *OpenRouterGenCache, now int64) bool {
+	if c == nil || c.CircuitUntil <= 0 {
+		return false
+	}
+	if now <= 0 {
+		now = time.Now().Unix()
+	}
+	return c.CircuitUntil > now
+}
+
+func openRouterGenIsSuppressed(c *OpenRouterGenCache, id string, now int64) bool {
+	if c == nil {
+		return false
+	}
+	if _, ok := c.Entries[id]; ok {
+		return true
+	}
+	if f, ok := c.Failures[id]; ok {
+		if now <= 0 {
+			now = time.Now().Unix()
+		}
+		if f.ExpiresAt > now {
+			return true
+		}
+	}
+	return false
 }
 
 func openRouterGenCachePathForState(statePath string) string {
@@ -80,6 +125,9 @@ func readOpenRouterGenCache(path string) *OpenRouterGenCache {
 	if json.Unmarshal(data, &decoded) != nil || decoded.Version != openRouterGenCacheVersion || decoded.Entries == nil {
 		return c
 	}
+	if decoded.Failures == nil {
+		decoded.Failures = map[string]OpenRouterGenFailure{}
+	}
 	return &decoded
 }
 
@@ -97,9 +145,43 @@ func writeOpenRouterGenCache(path string, c *OpenRouterGenCache, now int64) erro
 			pruned[id] = e
 		}
 	}
+	var prunedFailures map[string]OpenRouterGenFailure
+	if len(c.Failures) > 0 {
+		type failItem struct {
+			id string
+			f  OpenRouterGenFailure
+		}
+		active := make([]failItem, 0, len(c.Failures))
+		for id, f := range c.Failures {
+			if f.ExpiresAt > now {
+				active = append(active, failItem{id: id, f: f})
+			}
+		}
+		if len(active) > openRouterGenMaxFailures {
+			sort.Slice(active, func(i, j int) bool {
+				if active[i].f.ExpiresAt != active[j].f.ExpiresAt {
+					return active[i].f.ExpiresAt > active[j].f.ExpiresAt
+				}
+				return active[i].id < active[j].id
+			})
+			active = active[:openRouterGenMaxFailures]
+		}
+		if len(active) > 0 {
+			prunedFailures = make(map[string]OpenRouterGenFailure, len(active))
+			for _, item := range active {
+				prunedFailures[item.id] = item.f
+			}
+		}
+	}
+	circuitUntil := int64(0)
+	if c.CircuitUntil > now {
+		circuitUntil = c.CircuitUntil
+	}
 	out := OpenRouterGenCache{
-		Version: openRouterGenCacheVersion,
-		Entries: pruned,
+		Version:      openRouterGenCacheVersion,
+		Entries:      pruned,
+		Failures:     prunedFailures,
+		CircuitUntil: circuitUntil,
 	}
 	data, err := json.Marshal(out)
 	if err != nil {
@@ -159,11 +241,25 @@ type openRouterGenReq struct {
 // resolveOpenRouterGenerations queries /api/v1/generation for up to maxLookups
 // uncached genIDs. Returns the number of newly resolved entries.
 func resolveOpenRouterGenerations(cache *OpenRouterGenCache, reqs []openRouterGenReq, maxLookups int, now int64) int {
+	resolved, _ := resolveOpenRouterGenerationsWithStats(cache, reqs, maxLookups, now)
+	return resolved
+}
+
+func resolveOpenRouterGenerationsWithStats(cache *OpenRouterGenCache, reqs []openRouterGenReq, maxLookups int, now int64) (int, bool) {
 	if cache == nil || maxLookups <= 0 || len(reqs) == 0 {
-		return 0
+		return 0, false
+	}
+	if now <= 0 {
+		now = time.Now().Unix()
+	}
+	if openRouterGenCircuitOpen(cache, now) {
+		return 0, false
 	}
 	if cache.Entries == nil {
 		cache.Entries = map[string]OpenRouterGenCost{}
+	}
+	if cache.Failures == nil {
+		cache.Failures = map[string]OpenRouterGenFailure{}
 	}
 	var todo []openRouterGenReq
 	seen := map[string]bool{}
@@ -173,7 +269,7 @@ func resolveOpenRouterGenerations(cache *OpenRouterGenCache, reqs []openRouterGe
 			continue
 		}
 		seen[id] = true
-		if _, ok := cache.Entries[id]; ok {
+		if openRouterGenIsSuppressed(cache, id, now) {
 			continue
 		}
 		todo = append(todo, openRouterGenReq{id: id, requestedModel: strings.TrimSpace(r.requestedModel)})
@@ -182,25 +278,25 @@ func resolveOpenRouterGenerations(cache *OpenRouterGenCache, reqs []openRouterGe
 		}
 	}
 	if len(todo) == 0 {
-		return 0
+		return 0, false
 	}
 	creds, err := discoverOpenRouterCredentials(nil)
 	if err != nil || len(creds) == 0 {
-		return 0
+		return 0, false
 	}
 	token := creds[0].Token
 
-	if now <= 0 {
-		now = time.Now().Unix()
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), openRouterGenLookupTO)
 	defer cancel()
 
 	var (
-		nextIdx  atomic.Int64
-		mu       sync.Mutex
-		resolved int
-		wg       sync.WaitGroup
+		nextIdx        atomic.Int64
+		consecNetErr   atomic.Int64
+		circuitTripped atomic.Bool
+		mu             sync.Mutex
+		resolved       int
+		changed        bool
+		wg             sync.WaitGroup
 	)
 	workers := min(openRouterGenWorkers, len(todo))
 	wg.Add(workers)
@@ -220,24 +316,145 @@ func resolveOpenRouterGenerations(cache *OpenRouterGenCache, reqs []openRouterGe
 				rec, code, err := fetchOpenRouterGenerationCost(ctx, token, item.id)
 				if err != nil {
 					if code == http.StatusTooManyRequests || code == http.StatusUnauthorized || code == http.StatusForbidden {
+						circuitTripped.Store(true)
+						mu.Lock()
+						if cache.CircuitUntil < now+openRouterGenNegTTLTransient {
+							cache.CircuitUntil = now + openRouterGenNegTTLTransient
+						}
+						changed = true
+						mu.Unlock()
 						cancel()
 						return
 					}
+					if code == http.StatusNotFound || code == http.StatusGone {
+						consecNetErr.Store(0)
+						mu.Lock()
+						cache.Failures[item.id] = OpenRouterGenFailure{
+							Code:      code,
+							ExpiresAt: now + openRouterGenNegTTLNotFound,
+						}
+						changed = true
+						mu.Unlock()
+						continue
+					}
+					// If another worker already tripped the circuit breaker and canceled ctx,
+					// exit cleanly without polluting unaffected IDs.
+					if circuitTripped.Load() && code == 0 {
+						return
+					}
+					mu.Lock()
+					cache.Failures[item.id] = OpenRouterGenFailure{
+						Code:      code,
+						ExpiresAt: now + openRouterGenNegTTLTransient,
+					}
+					changed = true
+					mu.Unlock()
+					if code == 0 || code >= 500 {
+						if consecNetErr.Add(1) >= openRouterGenCircuitLimit || ctx.Err() == context.DeadlineExceeded {
+							circuitTripped.Store(true)
+							mu.Lock()
+							if cache.CircuitUntil < now+openRouterGenNegTTLTransient {
+								cache.CircuitUntil = now + openRouterGenNegTTLTransient
+							}
+							changed = true
+							mu.Unlock()
+							cancel()
+							return
+						}
+					}
 					continue
 				}
+				consecNetErr.Store(0)
 				rec.FetchedAt = now
 				if item.requestedModel != "" && normModelKey(item.requestedModel) != normModelKey(rec.Model) {
 					rec.RequestedModel = item.requestedModel
 				}
 				mu.Lock()
 				cache.Entries[item.id] = rec
+				delete(cache.Failures, item.id)
 				resolved++
+				changed = true
 				mu.Unlock()
 			}
 		}()
 	}
 	wg.Wait()
-	return resolved
+	return resolved, changed
+}
+
+type openRouterGenAsyncJob struct {
+	done           chan struct{}
+	newEntries     map[string]OpenRouterGenCost
+	updatedCatalog bool
+}
+
+var (
+	openRouterGenRefreshMu     sync.Mutex
+	openRouterGenRefreshActive = map[string]*openRouterGenAsyncJob{}
+)
+
+// startOpenRouterGenResolveAsync deduplicates and launches OpenRouter
+// generation cost lookups off Scan()'s synchronous critical path.
+// Callers may briefly wait on job.done (up to openRouterGenInlineWait) or
+// immediately proceed using cached receipts + observed/catalog rates.
+func startOpenRouterGenResolveAsync(genCachePath, catalogPath string, reqs []openRouterGenReq, now int64) (*openRouterGenAsyncJob, bool) {
+	if len(reqs) == 0 {
+		return nil, false
+	}
+	key := strings.TrimSpace(genCachePath)
+	if key == "" {
+		key = "<memory>"
+	}
+	openRouterGenRefreshMu.Lock()
+	if _, active := openRouterGenRefreshActive[key]; active {
+		openRouterGenRefreshMu.Unlock()
+		return nil, false
+	}
+	job := &openRouterGenAsyncJob{done: make(chan struct{})}
+	openRouterGenRefreshActive[key] = job
+	openRouterGenRefreshMu.Unlock()
+
+	reqsCopy := append([]openRouterGenReq(nil), reqs...)
+	go func() {
+		defer restoreTerminalOnPanic()
+		defer func() {
+			openRouterGenRefreshMu.Lock()
+			delete(openRouterGenRefreshActive, key)
+			openRouterGenRefreshMu.Unlock()
+			close(job.done)
+		}()
+		bgCache := readOpenRouterGenCache(genCachePath)
+		resolved, changed := resolveOpenRouterGenerationsWithStats(bgCache, reqsCopy, openRouterGenMaxPerScan, now)
+		if changed && genCachePath != "" {
+			_ = writeOpenRouterGenCache(genCachePath, bgCache, now)
+		}
+		if resolved > 0 {
+			entries := make(map[string]OpenRouterGenCost, len(reqsCopy))
+			for _, r := range reqsCopy {
+				if rec, ok := bgCache.Entries[r.id]; ok {
+					entries[r.id] = rec
+				}
+			}
+			job.newEntries = entries
+			if observed := deriveOpenRouterObservedRates(bgCache, now); len(observed) > 0 && catalogPath != "" {
+				job.updatedCatalog = updateCatalogObservedRates(catalogPath, observed)
+			}
+		}
+	}()
+	return job, true
+}
+
+func waitOpenRouterGenRefresh(genCachePath string) {
+	key := strings.TrimSpace(genCachePath)
+	if key == "" {
+		key = "<memory>"
+	}
+	openRouterGenRefreshMu.Lock()
+	job := openRouterGenRefreshActive[key]
+	openRouterGenRefreshMu.Unlock()
+	if job != nil {
+		<-job.done
+	}
 }
 
 // deriveOpenRouterObservedRates computes token-weighted realized per-1M rates
@@ -377,7 +594,7 @@ func calibrateOpenRouterRatesFromLogs(cat *PriceCatalogCache, catalogPath, dshHo
 	if cat == nil || strings.TrimSpace(dshHome) == "" {
 		return false
 	}
-	reqs := collectRecentDSHOpenRouterGenIDs(dshHome, openRouterGenSampleMax)
+	reqs := collectRecentDSHOpenRouterGenIDsAt(dshHome, openRouterGenSampleMax, now)
 	if len(reqs) == 0 {
 		return false
 	}
@@ -386,8 +603,8 @@ func calibrateOpenRouterRatesFromLogs(cat *PriceCatalogCache, catalogPath, dshHo
 		genPath = filepath.Join(filepath.Dir(catalogPath), "openrouter_generations.json")
 	}
 	genCache := readOpenRouterGenCache(genPath)
-	resolved := resolveOpenRouterGenerations(genCache, reqs, openRouterGenSampleMax, now)
-	if resolved > 0 && genPath != "" {
+	_, changed := resolveOpenRouterGenerationsWithStats(genCache, reqs, openRouterGenSampleMax, now)
+	if changed && genPath != "" {
 		_ = writeOpenRouterGenCache(genPath, genCache, now)
 	}
 	observed := deriveOpenRouterObservedRates(genCache, now)

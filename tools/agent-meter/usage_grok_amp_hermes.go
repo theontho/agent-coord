@@ -19,6 +19,7 @@ package meter
 //                  (defaulting to ~/.hermes/state.db)
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io/fs"
@@ -35,6 +36,7 @@ import (
 const (
 	extraAgentMaxTok    = int64(1_000_000_000_000_000)
 	grokMaxTurnIDPrefix = "#tn:"
+	hermesLookbackSec   = int64(300)
 )
 
 func grokMaxTurnFromLastIDs(ids []string) int64 {
@@ -704,6 +706,231 @@ func (u *UsageTracker) scanAmpLocked(cutoff int64) {
 	}
 }
 
+func readOptJSONString(s *jsonFilterScanner) string {
+	raw, escaped, isStr := s.readStringBytes()
+	if !isStr || len(raw) == 0 {
+		return ""
+	}
+	if !escaped {
+		return string(raw)
+	}
+	var out string
+	if err := json.Unmarshal(raw, &out); err != nil {
+		s.failed = true
+		return ""
+	}
+	return out
+}
+
+// parseAmpThreadFast scans an Amp thread JSON file using scanJSONObject,
+// skipping multi-megabyte "content"/"toolCalls"/"result" blobs via SIMD
+// skipString() with zero intermediate map allocations.
+func parseAmpThreadFast(data []byte) (ampThread, bool) {
+	var thread ampThread
+	ok := scanJSONObject(data, func(key []byte, s *jsonFilterScanner) bool {
+		switch string(key) {
+		case "id":
+			thread.ID = readOptJSONString(s)
+			return true
+		case "title":
+			thread.Title = readOptJSONString(s)
+			return true
+		case "cwd":
+			thread.Cwd = readOptJSONString(s)
+			return true
+		case "workspace":
+			var ws ampWorkspace
+			if s.scanSubObject(1, func(wk []byte, wsS *jsonFilterScanner) bool {
+				if bytes.Equal(wk, []byte("rootPath")) {
+					ws.RootPath = readOptJSONString(wsS)
+					return true
+				}
+				return false
+			}) {
+				thread.Workspace = &ws
+			}
+			return true
+		case "env":
+			var env ampThreadEnv
+			if s.scanSubObject(1, func(ek []byte, es *jsonFilterScanner) bool {
+				if bytes.Equal(ek, []byte("initial")) {
+					var init ampEnvInitial
+					if es.scanSubObject(2, func(ik []byte, is *jsonFilterScanner) bool {
+						if bytes.Equal(ik, []byte("trees")) {
+							is.skipWS()
+							if is.i < len(is.b) && is.b[is.i] == '[' {
+								init.Trees = make([]ampEnvTree, 0)
+							}
+							is.scanJSONArray(3, func(ts *jsonFilterScanner) bool {
+								var tree ampEnvTree
+								if ts.scanSubObject(4, func(tk []byte, ks *jsonFilterScanner) bool {
+									if bytes.Equal(tk, []byte("uri")) {
+										tree.URI = readOptJSONString(ks)
+										return true
+									}
+									return false
+								}) {
+									init.Trees = append(init.Trees, tree)
+								}
+								return true
+							})
+							return true
+						}
+						return false
+					}) {
+						env.Initial = &init
+					}
+					return true
+				}
+				return false
+			}) {
+				thread.Env = &env
+			}
+			return true
+		case "usageLedger":
+			var ul ampUsageLedger
+			if s.scanSubObject(1, func(lk []byte, ls *jsonFilterScanner) bool {
+				if bytes.Equal(lk, []byte("events")) {
+					ls.skipWS()
+					if ls.i < len(ls.b) && ls.b[ls.i] == '[' {
+						events := make([]ampLedgerEvent, 0)
+						if ls.scanJSONArray(2, func(es *jsonFilterScanner) bool {
+							var ev ampLedgerEvent
+							if es.scanSubObject(3, func(ek []byte, ks *jsonFilterScanner) bool {
+								switch string(ek) {
+								case "id":
+									ev.ID = readOptJSONString(ks)
+									return true
+								case "timestamp":
+									ev.Timestamp = ks.readAnyScalar()
+									return true
+								case "model":
+									ev.Model = readOptJSONString(ks)
+									return true
+								case "tokens":
+									var tok ampLedgerTokens
+									if ks.scanSubObject(4, func(tk []byte, tks *jsonFilterScanner) bool {
+										switch string(tk) {
+										case "input":
+											tok.Input = tks.readInt64()
+											return true
+										case "output":
+											tok.Output = tks.readInt64()
+											return true
+										case "total":
+											tok.Total = tks.readInt64()
+											return true
+										}
+										return false
+									}) {
+										ev.Tokens = &tok
+									}
+									return true
+								case "toMessageId":
+									if f, isNum := ks.readFloat64(); isNum {
+										v := int64(f)
+										ev.ToMessageID = &v
+									}
+									return true
+								case "credits":
+									if f, isNum := ks.readFloat64(); isNum {
+										v := f
+										ev.Credits = &v
+									}
+									return true
+								}
+								return false
+							}) {
+								events = append(events, ev)
+							}
+							return true
+						}) {
+							ul.Events = &events
+						}
+						return true
+					}
+					return false
+				}
+				return false
+			}) {
+				thread.UsageLedger = &ul
+			}
+			return true
+		case "messages":
+			s.skipWS()
+			if s.i < len(s.b) && s.b[s.i] == '[' {
+				thread.Messages = make([]ampMessage, 0)
+			}
+			s.scanJSONArray(1, func(ms *jsonFilterScanner) bool {
+				var msg ampMessage
+				if ms.scanSubObject(2, func(mk []byte, ks *jsonFilterScanner) bool {
+					switch string(mk) {
+					case "role":
+						msg.Role = readOptJSONString(ks)
+						return true
+					case "messageId":
+						msg.MessageID = ks.readAnyScalar()
+						return true
+					case "timestamp":
+						msg.Timestamp = ks.readAnyScalar()
+						return true
+					case "model":
+						msg.Model = readOptJSONString(ks)
+						return true
+					case "usage":
+						var mu ampMessageUsage
+						if ks.scanSubObject(3, func(uk []byte, us *jsonFilterScanner) bool {
+							switch string(uk) {
+							case "inputTokens":
+								mu.InputTokens = us.readInt64()
+								return true
+							case "outputTokens":
+								mu.OutputTokens = us.readInt64()
+								return true
+							case "cacheCreationInputTokens":
+								mu.CacheCreationInputTokens = us.readInt64()
+								return true
+							case "cacheReadInputTokens":
+								mu.CacheReadInputTokens = us.readInt64()
+								return true
+							case "reasoningTokens":
+								mu.ReasoningTokens = us.readInt64()
+								return true
+							case "totalTokens":
+								mu.TotalTokens = us.readInt64()
+								return true
+							case "model":
+								mu.Model = readOptJSONString(us)
+								return true
+							case "timestamp":
+								mu.Timestamp = us.readAnyScalar()
+								return true
+							case "credits":
+								if f, isNum := us.readFloat64(); isNum {
+									v := f
+									mu.Credits = &v
+								}
+								return true
+							}
+							return false
+						}) {
+							msg.Usage = &mu
+						}
+						return true
+					}
+					return false
+				}) {
+					thread.Messages = append(thread.Messages, msg)
+				}
+				return true
+			})
+			return true
+		}
+		return false
+	})
+	return thread, ok
+}
+
 func (u *UsageTracker) scanOneAmpThreadLocked(path string, cutoff int64) {
 	info, err := os.Stat(path)
 	if err != nil || info.IsDir() {
@@ -719,13 +946,16 @@ func (u *UsageTracker) scanOneAmpThreadLocked(path string, cutoff int64) {
 		return
 	}
 
-	raw, err := os.ReadFile(path)
+	raw, release, err := readFilePooled(path, size)
 	if err != nil {
 		return
 	}
-	var thread ampThread
-	if err := json.Unmarshal(raw, &thread); err != nil {
-		return
+	defer release()
+	thread, ok := parseAmpThreadFast(raw)
+	if !ok {
+		if err := json.Unmarshal(raw, &thread); err != nil {
+			return
+		}
 	}
 
 	ctx := ParseCtx{}
@@ -1159,13 +1389,60 @@ func buildHermesQuerySQL(s *hermesSchema, cutoff int64) string {
 		sesStatusExpr = hermesCleanExpr("s.cost_status")
 	}
 
-	sesWhere := fmt.Sprintf("TRIM(COALESCE(s.model,'')) != '' AND %s >= %d", sesActivityExpr, cutoff)
-	if s.hasModelUsage {
-		sesWhere += " AND NOT EXISTS (SELECT 1 FROM session_model_usage u WHERE u.session_id = s.id)"
+	// Build index-friendly timestamp filter for sessions: in SQLite type order
+	// (NULL < INTEGER/REAL < TEXT), `col >= cutoff` uses B-tree indexes on
+	// numeric timestamps while also passing TEXT ISO timestamps to the exact
+	// hermesEpochExpr check. Using UNION ALL + SELECT DISTINCT (rather than
+	// UNION) prevents SQLite from choosing a full PRIMARY KEY scan for MERGE.
+	var activeSesSQL string
+	if s.hasLastActivity {
+		activeSesSQL = fmt.Sprintf(
+			"SELECT id FROM sessions s WHERE s.last_activity_at >= %d AND %s >= %d "+
+				"UNION ALL "+
+				"SELECT id FROM sessions s WHERE s.last_activity_at IS NULL AND %s >= %d",
+			cutoff, sesActivityExpr, cutoff,
+			sesActivityExpr, cutoff,
+		)
+	} else {
+		activeSesSQL = fmt.Sprintf("SELECT id FROM sessions s WHERE %s >= %d", sesActivityExpr, cutoff)
+	}
+
+	if !s.hasModelUsage {
+		sesWhere := fmt.Sprintf("TRIM(COALESCE(s.model,'')) != '' AND %s >= %d", sesActivityExpr, cutoff)
+		if s.hasLastActivity {
+			sesWhere = fmt.Sprintf("TRIM(COALESCE(s.model,'')) != '' AND (s.last_activity_at >= %d OR s.last_activity_at IS NULL) AND %s >= %d", cutoff, sesActivityExpr, cutoff)
+		} else if !s.hasEndedAt {
+			sesWhere = fmt.Sprintf("TRIM(COALESCE(s.model,'')) != '' AND s.started_at >= %d AND %s >= %d", cutoff, sesActivityExpr, cutoff)
+		}
+		sessionsSelect := fmt.Sprintf(
+			"SELECT 'H', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s FROM sessions s WHERE %s",
+			hermesCleanExpr("s.id"),
+			hermesCleanExpr("s.model"),
+			cwdExpr,
+			branchExpr,
+			titleExpr,
+			parentExpr,
+			startedExpr,
+			sesActivityExpr,
+			sesCallsExpr,
+			colOrZero(true, "s.input_tokens"),
+			colOrZero(true, "s.output_tokens"),
+			colOrZero(s.hasCacheRead, "s.cache_read_tokens"),
+			colOrZero(s.hasCacheWrite, "s.cache_write_tokens"),
+			colOrZero(s.hasReasoning, "s.reasoning_tokens"),
+			colOrNull(s.hasActualCost, "s.actual_cost_usd"),
+			colOrNull(s.hasEstimatedCost, "s.estimated_cost_usd"),
+			sesStatusExpr,
+			sesWhere,
+		)
+		return sessionsSelect + " ORDER BY 9, 2, 3;"
 	}
 
 	sessionsSelect := fmt.Sprintf(
-		"SELECT 'H', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s FROM sessions s WHERE %s",
+		"SELECT 'H', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s "+
+			"FROM active_s a CROSS JOIN sessions s ON s.id = a.id "+
+			"LEFT JOIN (SELECT DISTINCT u.session_id FROM active_s a2 CROSS JOIN session_model_usage u ON u.session_id = a2.id) u ON u.session_id = s.id "+
+			"WHERE TRIM(COALESCE(s.model,'')) != '' AND u.session_id IS NULL",
 		hermesCleanExpr("s.id"),
 		hermesCleanExpr("s.model"),
 		cwdExpr,
@@ -1183,12 +1460,7 @@ func buildHermesQuerySQL(s *hermesSchema, cutoff int64) string {
 		colOrNull(s.hasActualCost, "s.actual_cost_usd"),
 		colOrNull(s.hasEstimatedCost, "s.estimated_cost_usd"),
 		sesStatusExpr,
-		sesWhere,
 	)
-
-	if !s.hasModelUsage {
-		return sessionsSelect + " ORDER BY 9, 2, 3;"
-	}
 
 	muStartExpr := startedExpr
 	if s.muHasFirstSeen {
@@ -1263,9 +1535,17 @@ func buildHermesQuerySQL(s *hermesSchema, cutoff int64) string {
 			"WHEN MAX(CASE WHEN u.cost_status = 'actual' THEN 3 WHEN u.cost_status = 'included' THEN 2 WHEN u.cost_status = 'estimated' THEN 1 ELSE 0 END) = 1 THEN 'estimated' ELSE '' END"
 	}
 
+	activeMUSQL := "SELECT id FROM active_s"
+	if s.muHasLastSeen {
+		activeMUSQL = fmt.Sprintf(
+			"SELECT DISTINCT id FROM (SELECT id FROM active_s UNION ALL SELECT session_id AS id FROM session_model_usage WHERE last_seen >= %d AND %s >= %d)",
+			cutoff, hermesEpochExpr("last_seen"), cutoff,
+		)
+	}
+
 	muSelect := fmt.Sprintf(
 		"SELECT 'H', %s, %s, %s, %s, %s, %s, %s, %s, %s, SUM(COALESCE(u.input_tokens, 0)), SUM(COALESCE(u.output_tokens, 0)), %s, %s, %s, %s, %s, %s "+
-			"FROM session_model_usage u JOIN sessions s ON s.id = u.session_id "+
+			"FROM active_mu_s am CROSS JOIN session_model_usage u ON u.session_id = am.id JOIN sessions s ON s.id = am.id "+
 			"WHERE TRIM(COALESCE(u.model,'')) != '' "+
 			"GROUP BY u.session_id, u.model "+
 			"HAVING %s >= %d",
@@ -1288,7 +1568,13 @@ func buildHermesQuerySQL(s *hermesSchema, cutoff int64) string {
 		cutoff,
 	)
 
-	return muSelect + " UNION ALL " + sessionsSelect + " ORDER BY 9, 2, 3;"
+	return fmt.Sprintf(
+		"WITH active_s AS (%s), active_mu_s AS (%s) %s UNION ALL %s ORDER BY 9, 2, 3;",
+		activeSesSQL,
+		activeMUSQL,
+		muSelect,
+		sessionsSelect,
+	)
 }
 
 func parseHermesTS(s string) int64 {
@@ -1400,22 +1686,61 @@ func (u *UsageTracker) scanOneHermesDBLocked(dbPath string, cutoff int64) {
 		return
 	}
 
-	probeRaw, err := sqlite3RunFn(dbPath, hermesProbeSQL)
-	if err != nil {
-		return
+	if u.hermesSchemas == nil {
+		u.hermesSchemas = map[string]*hermesSchema{}
 	}
-	schema := probeHermesSchema(splitSQLiteASCII(probeRaw))
+	schema := u.hermesSchemas[dbPath]
+	cachedSchema := schema != nil
 	if schema == nil {
-		return
+		probeRaw, err := sqlite3RunFn(dbPath, hermesProbeSQL)
+		if err != nil {
+			return
+		}
+		schema = probeHermesSchema(splitSQLiteASCII(probeRaw))
+		if schema == nil {
+			return
+		}
+		u.hermesSchemas[dbPath] = schema
 	}
 
-	rowsRaw, err := sqlite3RunFn(dbPath, buildHermesQuerySQL(schema, cutoff))
+	queryCutoff := cutoff
+	if st != nil && st.CursorMS > 0 {
+		if lb := st.CursorMS/1000 - hermesLookbackSec; lb > queryCutoff {
+			queryCutoff = lb
+		}
+	}
+
+	rowsRaw, err := sqlite3RunFn(dbPath, buildHermesQuerySQL(schema, queryCutoff))
 	if err != nil {
-		return
+		if !cachedSchema {
+			return
+		}
+		// Schema may have changed (e.g. Hermes DB migration): invalidate and re-probe once.
+		u.hermesSchemas[dbPath] = nil
+		probeRaw, perr := sqlite3RunFn(dbPath, hermesProbeSQL)
+		if perr != nil {
+			return
+		}
+		schema = probeHermesSchema(splitSQLiteASCII(probeRaw))
+		if schema == nil {
+			return
+		}
+		u.hermesSchemas[dbPath] = schema
+		rowsRaw, err = sqlite3RunFn(dbPath, buildHermesQuerySQL(schema, queryCutoff))
+		if err != nil {
+			return
+		}
 	}
 	rows := parseHermesRows(splitSQLiteASCII(rowsRaw))
 
+	var maxActivityTS int64
 	for _, r := range rows {
+		if r.ActivityTS > maxActivityTS {
+			maxActivityTS = r.ActivityTS
+		}
+		if r.StartedTS > maxActivityTS {
+			maxActivityTS = r.StartedTS
+		}
 		// Hermes stores fresh (non-cached) input_tokens and output_tokens
 		// inclusive of reasoning_tokens (per NousResearch/hermes-agent
 		// agent/usage_pricing.py CanonicalUsage).
@@ -1495,6 +1820,9 @@ func (u *UsageTracker) scanOneHermesDBLocked(dbPath string, cutoff int64) {
 	if st == nil {
 		st = &OpenCodeState{}
 		u.state.OpenCode[ocKey] = st
+	}
+	if maxActivityTS*1000 > st.CursorMS {
+		st.CursorMS = maxActivityTS * 1000
 	}
 	st.DBSize = info.Size()
 	st.DBMtime = info.ModTime().UnixNano()

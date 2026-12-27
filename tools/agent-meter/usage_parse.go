@@ -21,18 +21,22 @@ package meter
 //   dsh             ~/.dsh/sessions/*/*/session[.vN].jsonl[.zstd] (and $DSH_HOME)
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"hash/fnv"
+	"io"
 	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -1359,6 +1363,231 @@ func keepCopilotJSON(depth int, key []byte) bool {
 	}
 }
 
+// hasQuotedBytes checks whether line contains `"` + tail without searching for
+// a leading `"` byte, avoiding Go's bytes.Index Rabin-Karp fallback on dense JSON.
+func hasQuotedBytes(line, tail []byte) bool {
+	off := 1
+	for off < len(line) {
+		p := bytes.Index(line[off:], tail)
+		if p < 0 {
+			return false
+		}
+		pos := off + p
+		if line[pos-1] == '"' {
+			return true
+		}
+		off = pos + len(tail)
+	}
+	return false
+}
+
+// hasAgySubagentInvoke checks whether line contains `"invoke_subagent"` using
+// rare leading `_` to stay in SIMD IndexByte instead of Rabin-Karp.
+func hasAgySubagentInvoke(line []byte) bool {
+	const suffix = `_subagent"`
+	off := 7
+	for off < len(line) {
+		p := bytes.Index(line[off:], []byte(suffix))
+		if p < 0 {
+			return false
+		}
+		pos := off + p
+		if bytes.Equal(line[pos-7:pos], []byte(`"invoke`)) {
+			return true
+		}
+		off = pos + len(suffix)
+	}
+	return false
+}
+
+// hasAgyTokenField checks whether line contains `"input_tokens"` or `"output_tokens"`
+// in a single SIMD pass anchored on rare leading `_`.
+func hasAgyTokenField(line []byte) bool {
+	const suffix = `_tokens"`
+	off := 6
+	for off < len(line) {
+		p := bytes.Index(line[off:], []byte(suffix))
+		if p < 0 {
+			return false
+		}
+		pos := off + p
+		if bytes.Equal(line[pos-6:pos], []byte(`"input`)) {
+			return true
+		}
+		if pos >= 7 && bytes.Equal(line[pos-7:pos], []byte(`"output`)) {
+			return true
+		}
+		off = pos + len(suffix)
+	}
+	return false
+}
+
+func extractAgySubagentIDs(line []byte, ctx *ParseCtx) {
+	// Search without leading '"' to stay in SIMD IndexByte.
+	for _, field := range [][]byte{[]byte(`conversationId":"`), []byte(`conversation_id":"`)} {
+		idx := 1
+		for idx < len(line) {
+			pos := bytes.Index(line[idx:], field)
+			if pos < 0 {
+				break
+			}
+			abs := idx + pos
+			if line[abs-1] != '"' {
+				idx = abs + len(field)
+				continue
+			}
+			start := abs + len(field)
+			end := bytes.IndexByte(line[start:], '"')
+			if end <= 0 || end > 128 {
+				break
+			}
+			cid := string(line[start : start+end])
+			if cid != "" && cid != ctx.Session && !contains(ctx.ChildSessions, cid) {
+				ctx.ChildSessions = append(ctx.ChildSessions, cid)
+			}
+			idx = start + end + 1
+		}
+	}
+}
+
+// scanJSONArray scans a JSON array at s.b[s.i] == '[', calling onElem(s) for
+// each element. If onElem returns false, the element is skipped cleanly. If the
+// next token is not '[', the value (e.g. null) is skipped and false is returned.
+func (s *jsonFilterScanner) scanJSONArray(depth int, onElem func(s *jsonFilterScanner) bool) bool {
+	s.skipWS()
+	if s.i >= len(s.b) {
+		s.failed = true
+		return false
+	}
+	if s.b[s.i] != '[' {
+		if !s.skipValue(depth) {
+			s.failed = true
+		}
+		return false
+	}
+	if depth > maxFilterJSONDepth {
+		s.failed = true
+		return false
+	}
+	s.i++
+	s.skipWS()
+	if s.i < len(s.b) && s.b[s.i] == ']' {
+		s.i++
+		return true
+	}
+	for {
+		s.skipWS()
+		if !onElem(s) {
+			if !s.skipValue(depth + 1) {
+				s.failed = true
+				return false
+			}
+		} else if s.failed {
+			return false
+		}
+		s.skipWS()
+		if s.i >= len(s.b) {
+			s.failed = true
+			return false
+		}
+		if s.b[s.i] == ',' {
+			s.i++
+			continue
+		}
+		if s.b[s.i] == ']' {
+			s.i++
+			return true
+		}
+		s.failed = true
+		return false
+	}
+}
+
+func (s *jsonFilterScanner) readAnyScalar() any {
+	s.skipWS()
+	if s.i >= len(s.b) {
+		s.failed = true
+		return nil
+	}
+	switch s.b[s.i] {
+	case '"':
+		str, ok := s.decodeString()
+		if !ok {
+			s.failed = true
+			return nil
+		}
+		return str
+	case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		f, ok := s.readFloat64()
+		if !ok {
+			return nil
+		}
+		return f
+	default:
+		if !s.skipValue(0) {
+			s.failed = true
+		}
+		return nil
+	}
+}
+
+var largeFileBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 64*1024)
+		return &b
+	},
+}
+
+const maxPooledFileBufCap = 32 * 1024 * 1024
+
+func readFilePooled(path string, hintSize int64) (data []byte, release func(), err error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer f.Close()
+	sz := hintSize
+	if sz <= 0 {
+		if fi, serr := f.Stat(); serr == nil && fi.Size() > 0 {
+			sz = fi.Size()
+		}
+	}
+	bp := largeFileBufPool.Get().(*[]byte)
+	buf := (*bp)[:0]
+	releaseFn := func() {
+		if cap(buf) <= maxPooledFileBufCap {
+			*bp = buf[:0]
+			largeFileBufPool.Put(bp)
+		}
+	}
+	if sz > 0 {
+		want := int(sz) + 1
+		if cap(buf) < want {
+			buf = make([]byte, 0, want)
+		}
+	}
+	for {
+		if len(buf) == cap(buf) {
+			nextCap := cap(buf) * 2
+			if nextCap < 64*1024 {
+				nextCap = 64 * 1024
+			}
+			nb := make([]byte, len(buf), nextCap)
+			copy(nb, buf)
+			buf = nb
+		}
+		n, rerr := f.Read(buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+n]
+		if rerr == io.EOF {
+			return buf, releaseFn, nil
+		}
+		if rerr != nil {
+			releaseFn()
+			return nil, nil, rerr
+		}
+	}
+}
+
 func parseCopilotLine(line []byte, ctx *ParseCtx, prices *PriceTable, out *ParseOut) {
 	if ty, ok := prefixType(line); ok {
 		switch string(ty) {
@@ -1377,17 +1606,17 @@ func parseCopilotLine(line []byte, ctx *ParseCtx, prices *PriceTable, out *Parse
 			return
 		case "session.usage_record", "session.start", "session.model_change":
 		case "model.model_call_success", "assistant.usage":
-			if !bytes.Contains(line, []byte(`"quotaSnapshots"`)) {
+			if !hasQuotedBytes(line, []byte(`quotaSnapshots"`)) {
 				return
 			}
 		default:
 			return
 		}
 	} else {
-		hasUsage := bytes.Contains(line, []byte(`"session.usage_record"`))
-		hasStart := bytes.Contains(line, []byte(`"session.start"`))
-		hasModel := bytes.Contains(line, []byte(`"session.model_change"`))
-		hasQuota := bytes.Contains(line, []byte(`"quotaSnapshots"`))
+		hasUsage := hasQuotedBytes(line, []byte(`session.usage_record"`))
+		hasStart := hasQuotedBytes(line, []byte(`session.start"`))
+		hasModel := hasQuotedBytes(line, []byte(`session.model_change"`))
+		hasQuota := hasQuotedBytes(line, []byte(`quotaSnapshots"`))
 		if !hasUsage && !hasStart && !hasModel && !hasQuota {
 			head := line
 			if len(head) > 256 {
@@ -1499,6 +1728,25 @@ const (
 )
 
 func parseAgyLine(line []byte, ctx *ParseCtx, prices *PriceTable, out *ParseOut) {
+	// Fast-skip leading USER lines: they never carry MODEL token usage and only
+	// need checking for rare <USER_SETTINGS_CHANGE> "Model Selection" updates.
+	if bytes.HasPrefix(line, []byte(`{"source":"USER"`)) {
+		if bytes.Contains(line, []byte("Model Selection")) {
+			if m := extractAgyModelSelection(line); m != "" {
+				ctx.Model = m
+			}
+		}
+		return
+	}
+	// Fast-skip leading TOOL lines: they never carry MODEL token usage, only
+	// check for invoke_subagent child conversation IDs using SIMD-friendly '_'.
+	if bytes.HasPrefix(line, []byte(`{"source":"TOOL"`)) {
+		if hasAgySubagentInvoke(line) {
+			extractAgySubagentIDs(line, ctx)
+		}
+		return
+	}
+
 	// Older agy transcripts (pre-Nov 2026) omitted "model" on PLANNER_RESPONSE
 	// lines, recording the chosen model only in <USER_SETTINGS_CHANGE> lines.
 	if bytes.Contains(line, []byte("Model Selection")) {
@@ -1506,39 +1754,22 @@ func parseAgyLine(line []byte, ctx *ParseCtx, prices *PriceTable, out *ParseOut)
 			ctx.Model = m
 		}
 	}
-	if bytes.Contains(line, []byte(`"invoke_subagent"`)) {
-		// Record child conversation IDs spawned by invoke_subagent for session-tree linking.
-		for _, field := range []string{`"conversationId":"`, `"conversation_id":"`} {
-			idx := 0
-			for {
-				pos := bytes.Index(line[idx:], []byte(field))
-				if pos < 0 {
-					break
-				}
-				start := idx + pos + len(field)
-				end := bytes.IndexByte(line[start:], '"')
-				if end <= 0 || end > 128 {
-					break
-				}
-				cid := string(line[start : start+end])
-				if cid != "" && cid != ctx.Session && !contains(ctx.ChildSessions, cid) {
-					ctx.ChildSessions = append(ctx.ChildSessions, cid)
-				}
-				idx = start + end
-			}
-		}
+	if hasAgySubagentInvoke(line) {
+		extractAgySubagentIDs(line, ctx)
 	}
-	if !bytes.Contains(line, []byte(`"input_tokens"`)) && !bytes.Contains(line, []byte(`"output_tokens"`)) {
+	leadingModel := bytes.HasPrefix(line, []byte(`{"source":"MODEL"`))
+	if !leadingModel && !hasAgyTokenField(line) {
 		return
 	}
 
 	var (
-		isModel bool
-		hasStep bool
-		stepVal float64
-		model   rawStr
-		ts      int64
-		us      TokenUsage
+		isModel     bool
+		hasTokField bool
+		hasStep     bool
+		stepVal     float64
+		model       rawStr
+		ts          int64
+		us          TokenUsage
 	)
 	ok := scanJSONObject(line, func(key []byte, s *jsonFilterScanner) bool {
 		switch string(key) {
@@ -1558,12 +1789,14 @@ func parseAgyLine(line []byte, ctx *ParseCtx, prices *PriceTable, out *ParseOut)
 			ts = s.readTimestamp()
 			return true
 		case "input_tokens":
+			hasTokField = true
 			us.Input = s.readInt64()
 			return true
 		case "cache_read_tokens":
 			us.CacheRead = s.readInt64()
 			return true
 		case "output_tokens":
+			hasTokField = true
 			us.Output = s.readInt64()
 			return true
 		case "thinking_tokens":
@@ -1572,7 +1805,7 @@ func parseAgyLine(line []byte, ctx *ParseCtx, prices *PriceTable, out *ParseOut)
 		}
 		return false
 	})
-	if !ok || !isModel {
+	if !ok || !isModel || !hasTokField {
 		return
 	}
 	if hasStep {
@@ -1760,11 +1993,12 @@ const (
 )
 
 type openCodeSchema struct {
-	msgTable string
-	typed    bool
-	sesTable string
-	hasDir   bool
-	hasTitle bool
+	msgTable   string
+	typed      bool
+	hasUpdated bool
+	sesTable   string
+	hasDir     bool
+	hasTitle   bool
 }
 
 type openCodeMsg struct {
@@ -1809,6 +2043,125 @@ func runSQLite3(dbPath, sql string) ([]byte, error) {
 	return cmd.Output()
 }
 
+func sqlite3RunIsDefault() bool {
+	return reflect.ValueOf(sqlite3RunFn).Pointer() == reflect.ValueOf(runSQLite3).Pointer()
+}
+
+func splitASCIIColsReuse(rec []byte, cols [][]byte) [][]byte {
+	cols = cols[:0]
+	for {
+		p := bytes.IndexByte(rec, asciiUS)
+		if p < 0 {
+			cols = append(cols, rec)
+			return cols
+		}
+		cols = append(cols, rec[:p])
+		rec = rec[p+1:]
+	}
+}
+
+func readASCIIRecordReuse(r *bufio.Reader, scratch *[]byte) (rec []byte, err error) {
+	frag, err := r.ReadSlice(asciiRS)
+	if err == nil {
+		return frag[:len(frag)-1], nil
+	}
+	if err != bufio.ErrBufferFull {
+		if len(frag) > 0 && frag[len(frag)-1] == asciiRS {
+			frag = frag[:len(frag)-1]
+		}
+		return frag, err
+	}
+	buf := append((*scratch)[:0], frag...)
+	for err == bufio.ErrBufferFull {
+		frag, err = r.ReadSlice(asciiRS)
+		buf = append(buf, frag...)
+	}
+	*scratch = buf
+	if len(buf) > 0 && buf[len(buf)-1] == asciiRS {
+		buf = buf[:len(buf)-1]
+	}
+	return buf, err
+}
+
+// runSQLite3Stream executes a read-only SQLite query and streams each
+// asciiRS-delimited row directly to onRow via StdoutPipe + bufio.Reader.
+// When tests override sqlite3RunFn, it transparently delegates to sqlite3RunFn.
+func runSQLite3Stream(dbPath, sql string, onRow func(cols [][]byte) error) error {
+	if !sqlite3RunIsDefault() {
+		raw, err := sqlite3RunFn(dbPath, sql)
+		if err != nil {
+			return err
+		}
+		var cols [][]byte
+		for len(raw) > 0 {
+			var rec []byte
+			if p := bytes.IndexByte(raw, asciiRS); p >= 0 {
+				rec = raw[:p]
+				raw = raw[p+1:]
+			} else {
+				rec = raw
+				raw = nil
+			}
+			if len(rec) == 0 || bytes.Equal(rec, []byte("\n")) {
+				continue
+			}
+			cols = splitASCIIColsReuse(rec, cols)
+			if err := onRow(cols); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	bin := findSQLite3()
+	if bin == "" {
+		return fmt.Errorf("sqlite3 not found")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "-readonly", "-bail", "-batch", "-noheader", "-ascii", "-init", os.DevNull, dbPath)
+	cmd.Stdin = strings.NewReader(".timeout 250\n" + sql + "\n")
+	cmd.Env = []string{}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+
+	br := getScanBufReader()
+	defer putScanBufReader(br)
+	br.Reset(stdout)
+	var scratch []byte
+	var cols [][]byte
+	var cbErr error
+
+	for {
+		rec, rerr := readASCIIRecordReuse(br, &scratch)
+		if len(rec) > 0 && !bytes.Equal(rec, []byte("\n")) {
+			cols = splitASCIIColsReuse(rec, cols)
+			if err := onRow(cols); err != nil {
+				cbErr = err
+				cancel()
+				break
+			}
+		}
+		if rerr != nil {
+			if rerr != io.EOF {
+				cbErr = rerr
+				cancel()
+			}
+			break
+		}
+	}
+	waitErr := cmd.Wait()
+	if cbErr != nil {
+		return cbErr
+	}
+	return waitErr
+}
+
 func splitSQLiteASCII(out []byte) [][]string {
 	var rows [][]string
 	for _, raw := range bytes.Split(out, []byte{asciiRS}) {
@@ -1842,11 +2195,13 @@ func probeOpenCodeSchema(rows [][]string) *openCodeSchema {
 	case full("session_message"):
 		s.msgTable = "session_message"
 		s.typed = has("session_message", "type")
+		s.hasUpdated = has("session_message", "time_updated")
 		if has("session_v2", "id") {
 			s.sesTable = "session_v2"
 		}
 	case full("message"):
 		s.msgTable = "message"
+		s.hasUpdated = has("message", "time_updated")
 		if has("session", "id") {
 			s.sesTable = "session"
 		}
@@ -1908,6 +2263,231 @@ func buildOpenCodeQuerySQL(s *openCodeSchema, loMS int64) string {
 		join,
 		x("time.completed"), loMS, roleCond, openCodeBatch,
 	)
+}
+
+// buildOpenCodeStreamSQL builds a single streaming query that avoids SQLite's
+// per-row json_extract/json_valid calls, ORDER BY, and 4000-row LIMIT paging.
+// Row JSON payloads are parsed once in Go via scanJSONObject.
+func buildOpenCodeStreamSQL(s *openCodeSchema, loMS int64) string {
+	clean := func(expr string) string {
+		return fmt.Sprintf("replace(replace(COALESCE(%s,''),char(30),' '),char(31),' ')", expr)
+	}
+	join, dirExpr, titleExpr := "", "''", "''"
+	if s.sesTable != "" {
+		join = fmt.Sprintf(`LEFT JOIN "%s" s ON s.id = m.session_id`, s.sesTable)
+		if s.hasDir {
+			dirExpr = clean("s.directory")
+		}
+		if s.hasTitle {
+			titleExpr = clean("s.title")
+		}
+	}
+	roleCond := `AND instr(m.data, '"assistant"') > 0`
+	if s.typed {
+		roleCond = `AND m.type = 'assistant'`
+	}
+	createdLo := loMS - 24*3600*1000
+	updatedLo := loMS - 60*1000
+	if loMS <= 0 {
+		createdLo = 0
+		updatedLo = 0
+	}
+	timeCond := fmt.Sprintf("m.time_created >= %d", createdLo)
+	if s.hasUpdated {
+		timeCond += fmt.Sprintf(" AND m.time_updated >= %d", updatedLo)
+	}
+	return fmt.Sprintf(
+		`SELECT 'D', %s, %s, %s, %s, %s FROM "%s" m %s WHERE %s %s;`,
+		clean("m.id"),
+		clean("m.session_id"),
+		dirExpr,
+		titleExpr,
+		clean("m.data"),
+		s.msgTable,
+		join,
+		timeCond,
+		roleCond,
+	)
+}
+
+func parseOpenCodeDataJSON(raw []byte, requireRole bool, loMS int64, fallbackDir string, prices *PriceTable) (cwd, provider, model string, completedMS int64, us TokenUsage, ok bool) {
+	var (
+		isAssistant  bool
+		pathCwd      rawStr
+		modelObjID   rawStr
+		modelObjProv rawStr
+		topModelID   rawStr
+		topProvID    rawStr
+		hasCompleted bool
+		inp          int64
+		outTok       int64
+		reason       int64
+		cacheR       int64
+		cacheW       int64
+		hasCost      bool
+		costVal      float64
+	)
+	parsed := scanJSONObject(raw, func(key []byte, s *jsonFilterScanner) bool {
+		switch string(key) {
+		case "role":
+			if requireRole {
+				isAssistant = s.readStringEquals([]byte("assistant"))
+				return true
+			}
+			return false
+		case "path":
+			s.scanSubObject(1, func(pk []byte, ps *jsonFilterScanner) bool {
+				if bytes.Equal(pk, []byte("cwd")) {
+					pathCwd.read(ps)
+					return true
+				}
+				return false
+			})
+			return true
+		case "time":
+			s.scanSubObject(1, func(tk []byte, ts *jsonFilterScanner) bool {
+				if bytes.Equal(tk, []byte("completed")) {
+					if f, isNum := ts.readFloat64(); isNum && f > 0 {
+						if f > 1e15 {
+							f = 1e15
+						}
+						completedMS = int64(f)
+						hasCompleted = true
+					}
+					return true
+				}
+				return false
+			})
+			return true
+		case "model":
+			s.scanSubObject(1, func(mk []byte, ms *jsonFilterScanner) bool {
+				switch string(mk) {
+				case "id":
+					modelObjID.read(ms)
+					return true
+				case "providerID":
+					modelObjProv.read(ms)
+					return true
+				}
+				return false
+			})
+			return true
+		case "modelID":
+			topModelID.read(s)
+			return true
+		case "providerID":
+			topProvID.read(s)
+			return true
+		case "tokens":
+			s.scanSubObject(1, func(tk []byte, ts *jsonFilterScanner) bool {
+				switch string(tk) {
+				case "input":
+					inp = ts.readInt64()
+					return true
+				case "output":
+					outTok = ts.readInt64()
+					return true
+				case "reasoning":
+					reason = ts.readInt64()
+					return true
+				case "cache":
+					ts.scanSubObject(2, func(ck []byte, cs *jsonFilterScanner) bool {
+						switch string(ck) {
+						case "read":
+							cacheR = cs.readInt64()
+							return true
+						case "write":
+							cacheW = cs.readInt64()
+							return true
+						}
+						return false
+					})
+					return true
+				}
+				return false
+			})
+			return true
+		case "cost":
+			if f, isNum := s.readFloat64(); isNum && f >= 0 {
+				costVal = f
+				hasCost = true
+			}
+			return true
+		}
+		return false
+	})
+	if !parsed {
+		return "", "", "", 0, TokenUsage{}, false
+	}
+	if requireRole && !isAssistant {
+		return "", "", "", 0, TokenUsage{}, false
+	}
+	if !hasCompleted || completedMS < loMS {
+		return "", "", "", 0, TokenUsage{}, false
+	}
+	if !pathCwd.empty() {
+		cwd = strings.TrimSpace(pathCwd.str())
+	} else {
+		cwd = strings.TrimSpace(fallbackDir)
+	}
+	if !modelObjID.empty() {
+		model = strings.TrimSpace(modelObjID.str())
+	} else {
+		model = strings.TrimSpace(topModelID.str())
+	}
+	if !modelObjProv.empty() {
+		provider = normalizeProvider(modelObjProv.str())
+	} else {
+		provider = normalizeProvider(topProvID.str())
+	}
+	us = TokenUsage{
+		Input:      inp,
+		Output:     outTok + reason, // OpenCode excludes reasoning from output
+		Reasoning:  reason,
+		CacheRead:  cacheR,
+		CacheWrite: cacheW,
+		Turns:      1,
+	}
+	if hasCost {
+		c := costVal
+		us.Cost = &c
+	} else if prices != nil {
+		prices.setEstimate(&us, model, PriceExtra{})
+	}
+	return cwd, provider, model, completedMS, us, true
+}
+
+func parseOpenCodeStreamRow(cols [][]byte, requireRole bool, loMS int64, prices *PriceTable) (openCodeMsg, bool) {
+	if len(cols) == 0 {
+		return openCodeMsg{}, false
+	}
+	if len(cols) == 6 && len(cols[0]) == 1 && cols[0][0] == 'D' {
+		cwd, prov, model, completedMS, us, ok := parseOpenCodeDataJSON(cols[5], requireRole, loMS, string(cols[3]), prices)
+		if !ok {
+			return openCodeMsg{}, false
+		}
+		return openCodeMsg{
+			ID:          string(cols[1]),
+			Session:     string(cols[2]),
+			Cwd:         cwd,
+			Title:       strings.TrimSpace(string(cols[4])),
+			CompletedMS: completedMS,
+			Provider:    prov,
+			Model:       model,
+			Usage:       us,
+		}, true
+	}
+	if len(cols) == 14 && len(cols[0]) == 1 && cols[0][0] == 'M' {
+		row := make([]string, 14)
+		for i := range cols {
+			row[i] = string(cols[i])
+		}
+		msgs := parseOpenCodeRows([][]string{row}, prices)
+		if len(msgs) == 1 {
+			return msgs[0], true
+		}
+	}
+	return openCodeMsg{}, false
 }
 
 func parseOpenCodeRows(rows [][]string, prices *PriceTable) []openCodeMsg {
