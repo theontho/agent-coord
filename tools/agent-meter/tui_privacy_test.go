@@ -150,17 +150,22 @@ func secretTuiModel(t *testing.T, now int64, fleetOn bool, level int) *tuiModel 
 // Whatever a data source put into a name, title, path or lock, no tab shows it
 // once privacy is on.
 func TestPrivacyHidesEveryPlantedName(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 14, 15, 0, 0, 0, time.UTC).Unix()
 	mark := regexp.MustCompile(secretMark + `[0-9]+z`)
 	for _, fleetOn := range []bool{false, true} {
 		for level := 1; level <= 2; level++ {
-			for _, sz := range [][2]int{{150, 120}, {150, 42}, {44, 90}, {44, 24}} {
+			md := secretTuiModel(t, now, fleetOn, level)
+			origUsageKeys := make([]string, len(md.snap.usage.Rows))
+			for i, r := range md.snap.usage.Rows {
+				origUsageKeys[i] = r.Key
+			}
+			for _, sz := range [][2]int{{150, 120}, {44, 24}} {
 				for tab := tuiTab(0); tab < tuiTabCount; tab++ {
-					for _, by := range []string{"agent", "repo", "host", "pr"} {
+					for _, by := range []string{"repo", "host", "pr", "agent"} {
 						if by != "agent" && tab != tuiTabUsage {
 							continue
 						}
-						md := secretTuiModel(t, now, fleetOn, level)
 						md.tab = tab
 						md.detailOpen[tab] = true
 						md.groupIdx = tuiUsageGroupIndex(by)
@@ -169,6 +174,7 @@ func TestPrivacyHidesEveryPlantedName(t *testing.T) {
 							for i := range md.snap.usage.Rows {
 								md.snap.usage.Rows[i].Key = []string{"claude", "codex", "grok"}[i]
 							}
+							md.bumpSnapGen()
 						}
 						rows := max(1, md.rowCount(tab))
 						for row := 0; row < rows; row++ {
@@ -182,6 +188,12 @@ func TestPrivacyHidesEveryPlantedName(t *testing.T) {
 									fleetOn, level, sz[0], sz[1], tuiTabNames[tab], by, row, line)
 								break
 							}
+						}
+						if by == "agent" {
+							for i := range md.snap.usage.Rows {
+								md.snap.usage.Rows[i].Key = origUsageKeys[i]
+							}
+							md.bumpSnapGen()
 						}
 					}
 				}

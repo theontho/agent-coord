@@ -32,7 +32,7 @@ func toolDir() string {
 	return wd
 }
 
-// Fixture is one isolated project (ProjectCLI.setUp).
+// Fixture is one isolated test project.
 type Fixture struct {
 	T        *testing.T
 	Root     string
@@ -50,13 +50,13 @@ type Fixture struct {
 	installFake func(name string)
 }
 
-// Result is a CompletedProcess.
+// Result is the output and exit status of a command invocation.
 type Result struct {
 	Code           int
 	Stdout, Stderr string
 }
 
-// DefaultConfig is the Python suite's project.toml (quick_gate exits 90).
+// DefaultConfig returns the baseline test project.toml (quick_gate exits 90).
 func DefaultConfig(checkout, root string) string {
 	return fmt.Sprintf(`
 [github]
@@ -77,7 +77,7 @@ quick_gate = ["/bin/sh", "-c", "exit 90"]
 
 func jsonQuote(s string) string { b, _ := json.Marshal(s); return string(b) }
 
-// NewCLI creates the fixture. The root resolves symlinks (macOS /var) so
+// NewFixture creates the fixture. The root resolves symlinks (macOS /var) so
 // paths compare equal to what the program prints.
 func NewFixture(t *testing.T) *Fixture {
 	t.Helper()

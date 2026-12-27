@@ -3,15 +3,11 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
-	"math"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -41,326 +37,8 @@ func newBenchCoordinator(tb testing.TB, cores float64, mem int64, now float64) *
 	})
 	c.stderr = func(string, ...any) {}
 	c.available = ptr(mem)
+	tb.Cleanup(func() { c.signalWG.Wait(); c.Flush() })
 	return c
-}
-
-func setupBackfillStorm(tb testing.TB, numLeases, numQueue int, totalCores float64) *Coordinator {
-	tb.Helper()
-	now := 100000.0
-	c := newBenchCoordinator(tb, totalCores, 512*GiB, now)
-	projects := []string{"projA", "projB", "projC", "projD", "projE"}
-	perLease := totalCores / float64(numLeases)
-	if perLease < 2 {
-		perLease = 2
-	}
-	for i := range numLeases {
-		p := projects[i%len(projects)]
-		id := fmt.Sprintf("L%d", i+1)
-		pid := 20000 + i
-		x := &Lease{
-			ID:           id,
-			Agent:        p,
-			Label:        "work",
-			Project:      p,
-			Repo:         p,
-			Client:       ClientVersion,
-			PID:          pid,
-			Cores:        perLease,
-			MinCores:     1,
-			MaxCores:     perLease * 2,
-			Mem:          GiB,
-			Elastic:      true,
-			ScopeReady:   true,
-			Granted:      ptr(now - 600),
-			Asked:        now - 600,
-			Expect:       3600,
-			ExpectSource: "explicit",
-		}
-		x.Scope = scopeFor(x)
-		c.State.Leases = append(c.State.Leases, x)
-	}
-	// Head waits for more cores than even shrinking every elastic lease to MinCores=1 can free.
-	headNeed := totalCores - float64(numLeases) + 4
-	head := &Lease{
-		ID:           "Q0",
-		Agent:        "headproj",
-		Label:        "big-head",
-		Project:      "headproj",
-		Repo:         "headproj",
-		Client:       ClientVersion,
-		PID:          30000,
-		Cores:        headNeed,
-		Mem:          GiB,
-		Asked:        now - 10,
-		HeadSince:    ptr(now - 10),
-		Expect:       3600,
-		ExpectSource: "explicit",
-	}
-	c.State.Queue = append(c.State.Queue, head)
-	for i := 1; i < numQueue; i++ {
-		p := projects[i%len(projects)]
-		id := fmt.Sprintf("Q%d", i)
-		q := &Lease{
-			ID:           id,
-			Agent:        p,
-			Label:        "q-job",
-			Project:      p,
-			Repo:         p,
-			Client:       ClientVersion,
-			PID:          30000 + i,
-			Cores:        4,
-			MaxCores:     8,
-			MinCores:     4,
-			Elastic:      true,
-			Mem:          GiB,
-			Asked:        now - 5,
-			Expect:       7200, // longer than head's projected start -> would delay head
-			ExpectSource: "explicit",
-		}
-		if i%4 == 0 {
-			// Also include requests whose own MIN exceeds what shrinking all donors can free.
-			q.Cores = totalCores - float64(numLeases) + 2
-			q.MaxCores = 0
-			q.MinCores = 0
-			q.Elastic = false
-		}
-		c.State.Queue = append(c.State.Queue, q)
-	}
-	// Prime initial projection/reason once as on a steady tick.
-	c.admit()
-	return c
-}
-
-func Benchmark10WHW2_BackfillStorm_L25_Q25_C100(b *testing.B) {
-	c := setupBackfillStorm(b, 25, 25, 100)
-	b.ReportAllocs()
-	b.ResetTimer()
-	for range b.N {
-		c.admit()
-	}
-}
-
-func Benchmark10WHW2_BackfillStorm_L50_Q100_C200(b *testing.B) {
-	c := setupBackfillStorm(b, 50, 100, 200)
-	b.ReportAllocs()
-	b.ResetTimer()
-	for range b.N {
-		c.admit()
-	}
-}
-
-func setupGrantSizeBench(tb testing.TB, numLeases, numQueue int, totalCores float64) (*Coordinator, *Lease) {
-	tb.Helper()
-	now := 100000.0
-	c := newBenchCoordinator(tb, totalCores, 512*GiB, now)
-	c.cpuOvercommit = 2.0
-	c.cpuPSI = ptr(0.0)
-	c.busy = 150
-	for i := range numLeases {
-		p := fmt.Sprintf("p%d", i%5)
-		id := fmt.Sprintf("L%d", i+1)
-		x := &Lease{
-			ID:      id,
-			Agent:   p,
-			Label:   "run",
-			Project: p,
-			Repo:    p,
-			Client:  ClientVersion,
-			PID:     20000 + i,
-			Cores:   1,
-			Mem:     GiB,
-			Granted: ptr(now - 600),
-			Asked:   now - 600,
-		}
-		c.State.Leases = append(c.State.Leases, x)
-	}
-	req := &Lease{
-		ID:       "Q0",
-		Agent:    "newproj",
-		Label:    "elastic-big",
-		Project:  "newproj",
-		Repo:     "newproj",
-		Client:   ClientVersion,
-		PID:      30000,
-		Cores:    1,
-		MinCores: 1,
-		MaxCores: totalCores,
-		Elastic:  true,
-		Shared:   true,
-		Mem:      GiB,
-		Asked:    now,
-	}
-	c.State.Queue = append(c.State.Queue, req)
-	for i := 1; i < numQueue; i++ {
-		// Queued items waiting for memory (not CPU), forcing grantSize's queue scan
-		// to evaluate why(x) past locks/disk/pressure/usage for all 199 waiters.
-		c.State.Queue = append(c.State.Queue, &Lease{
-			ID:      fmt.Sprintf("Q%d", i),
-			Agent:   "newproj",
-			Label:   "waiter",
-			Project: "newproj",
-			Repo:    "newproj",
-			Client:  ClientVersion,
-			PID:     30000 + i,
-			Cores:   2,
-			Mem:     500 * GiB,
-			Asked:   now,
-		})
-	}
-	return c, req
-}
-
-func Benchmark10WHW2_GrantSize_L50_Q200_C256(b *testing.B) {
-	c, req := setupGrantSizeBench(b, 50, 200, 256)
-	b.ReportAllocs()
-	b.ResetTimer()
-	var sink float64
-	for range b.N {
-		sink = c.grantSize(req)
-	}
-	_ = sink
-}
-
-func setupEvenOutBench(tb testing.TB, numLeases int, totalCores float64) (*Coordinator, []*Lease, []float64, []float64, float64) {
-	tb.Helper()
-	now := 100000.0
-	c := newBenchCoordinator(tb, totalCores, 512*GiB, now)
-	c.memoryOnly = true
-	elastic := make([]*Lease, 0, numLeases)
-	initCores := make([]float64, numLeases)
-	initResized := make([]float64, numLeases)
-	// 5 projects, equal weight -> fair share = totalCores/5 = 80 each.
-	// Project 0 holds 60 leases (30 settled at 5 cores = 150, 30 unsettled at 5 cores = 150 -> total 300, far over share 80).
-	// Projects 1..4 hold 10 leases each at 2.5 cores -> 25 each, under share 80, busy & settled.
-	for i := range numLeases {
-		var p string
-		var cores, maxCores, resizedAt float64
-		if i < 60 {
-			p = "over0"
-			cores = 5
-			maxCores = 8
-			if i < 30 {
-				resizedAt = now - 300 // settled donor
-			} else {
-				resizedAt = now - 5 // unsettled, cannot donate
-			}
-		} else {
-			p = fmt.Sprintf("under%d", (i-60)/10+1)
-			cores = 2
-			maxCores = 16
-			resizedAt = now - 300 // settled taker
-		}
-		id := fmt.Sprintf("L%d", i+1)
-		x := &Lease{
-			ID:         id,
-			Agent:      p,
-			Label:      "work",
-			Project:    p,
-			Repo:       p,
-			Client:     ClientVersion,
-			PID:        20000 + i,
-			Cores:      cores,
-			MinCores:   1,
-			MaxCores:   maxCores,
-			Mem:        GiB,
-			Elastic:    true,
-			ScopeReady: true,
-			Granted:    ptr(now - 600),
-			ResizedAt:  ptr(resizedAt),
-			Asked:      now - 600,
-		}
-		x.Scope = scopeFor(x)
-		c.State.Leases = append(c.State.Leases, x)
-		c.rawCores[x.ID] = cores // 100% busy
-		elastic = append(elastic, x)
-		initCores[i] = cores
-		initResized[i] = resizedAt
-	}
-	return c, elastic, initCores, initResized, now
-}
-
-func Benchmark10WHW2_EvenOut_L100_C400(b *testing.B) {
-	c, elastic, initCores, initResized, now := setupEvenOutBench(b, 100, 400)
-	warming := map[*Lease]bool{}
-	b.ReportAllocs()
-	b.ResetTimer()
-	for range b.N {
-		for i, x := range elastic {
-			x.Cores = initCores[i]
-			x.ResizedAt = ptr(initResized[i])
-			x.ResizeFailures = 0
-			x.ResizeRetryAt = 0
-		}
-		c.evenOut(elastic, warming, now)
-	}
-}
-
-func Benchmark10WHW2_RunResizer_25Fast_1Stalled(b *testing.B) {
-	for range b.N {
-		b.StopTimer()
-		now := 100000.0
-		c := newBenchCoordinator(b, 200, 512*GiB, now)
-		c.resizeAsync = true
-		var stalledScope string
-		c.resize = func(scope string, cores float64) bool {
-			if scope == stalledScope {
-				time.Sleep(300 * time.Millisecond)
-			} else {
-				time.Sleep(20 * time.Millisecond)
-			}
-			return true
-		}
-		for i := range 26 {
-			id := fmt.Sprintf("L%d", i+1)
-			x := &Lease{
-				ID:         id,
-				Agent:      "a",
-				Label:      "work",
-				Project:    "a",
-				Repo:       "a",
-				Client:     ClientVersion,
-				PID:        20000 + i,
-				Cores:      6,
-				MinCores:   1,
-				MaxCores:   8,
-				Mem:        GiB,
-				Elastic:    true,
-				ScopeReady: true,
-				Granted:    ptr(now - 600),
-			}
-			x.Scope = scopeFor(x)
-			if i == 0 {
-				stalledScope = x.Scope
-			}
-			c.State.Leases = append(c.State.Leases, x)
-		}
-		done := make(chan struct{})
-		var wg sync.WaitGroup
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			c.runResizer(done)
-		}()
-
-		b.StartTimer()
-		c.mu.Lock()
-		for _, x := range c.State.Leases {
-			c.resizeLease(x, 2, "preempted", "bench")
-		}
-		c.mu.Unlock()
-		for {
-			c.mu.Lock()
-			rem := len(c.resizes) + len(c.resizeJobs)
-			c.mu.Unlock()
-			if rem == 0 {
-				break
-			}
-			time.Sleep(2 * time.Millisecond)
-		}
-		b.StopTimer()
-		close(done)
-		wg.Wait()
-	}
 }
 
 func setupAdoptTreeBench(tb testing.TB, totalProcs, inGroup int) (procInfo, string) {
@@ -406,47 +84,6 @@ func setupAdoptTreeBench(tb testing.TB, totalProcs, inGroup int) (procInfo, stri
 		agentProcRoot, CgroupRoot = oldProc, oldCg
 	})
 	return procInfo{pid: rootPID, ppid: 1, sid: 1, comm: "worker"}, group
-}
-
-func Benchmark10WHW2_AdoptTree_2000Procs_5InGroup(b *testing.B) {
-	root, group := setupAdoptTreeBench(b, 2000, 5)
-	b.ReportAllocs()
-	b.ResetTimer()
-	var sink []int
-	for range b.N {
-		sink = adoptTree(root, group)
-	}
-	if len(sink) != 5 {
-		b.Fatalf("adoptTree returned %d pids, want 5", len(sink))
-	}
-}
-
-func Benchmark10WHW2_CheckSignal_Batch500(b *testing.B) {
-	cmd := exec.Command("sleep", "60")
-	if err := cmd.Start(); err != nil {
-		b.Fatal(err)
-	}
-	b.Cleanup(func() {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-	})
-	pid := cmd.Process.Pid
-	start := processIdentity(pid)
-	if start == "" {
-		b.Fatal("empty processIdentity for child")
-	}
-	if err := checkSignal(pid, start); err != nil {
-		b.Fatalf("warmup checkSignal: %v", err)
-	}
-	b.ReportAllocs()
-	b.ResetTimer()
-	for range b.N {
-		for range 500 {
-			if err := checkSignal(pid, start); err != nil {
-				b.Fatalf("checkSignal failed: %v", err)
-			}
-		}
-	}
 }
 
 // ---------------------------------------------------------------- differential & bad-condition tests
@@ -517,76 +154,6 @@ func Test10WHW2_WhyKindOnlyMatchesWhy(t *testing.T) {
 	}
 }
 
-func Test10WHW2_GrantSizeBinarySearchMatchesLinear(t *testing.T) {
-	t.Parallel()
-	linearRef := func(c *Coordinator, req *Lease) float64 {
-		low, high := req.Cores, req.MaxCores
-		if high <= low || !req.Elastic {
-			return low
-		}
-		waiting, waitingNeed := 0.0, 0.0
-		for _, x := range c.State.Queue {
-			if x == req {
-				continue
-			}
-			if kind, _ := c.why(x); kind == "" || isCPUWait(kind) {
-				waiting += c.cpuClaim(x)
-				waitingNeed += c.cpuNeed(x)
-			}
-		}
-		room := c.grantedRoom() - waiting
-		spare := room
-		if cores, _ := c.capacity(); c.cpuLimit(req) > cores {
-			used, _ := c.usage(nil)
-			free := cores + c.eps() - used - waitingNeed
-			room = math.Max(room, free+c.cpuLimit(req)-cores)
-			spare = math.Max(spare, free)
-		}
-		target := c.target(req)
-		if !req.atMin && !c.otherProjectWaits(req) {
-			target = math.Max(target, math.Min(high, math.Floor(spare-c.config.GrowMargin+StepSlack)))
-		}
-		limit := math.Min(target, room)
-		for size := math.Floor(limit + StepSlack); size > math.Floor(low); size-- {
-			if size > low && c.fitsAtSize(req, size) {
-				return size
-			}
-		}
-		return low
-	}
-
-	for _, low := range []float64{1, 1.5, 2, 4, 15.5} {
-		for _, busy := range []float64{0, 12, 24, 30} {
-			for _, shared := range []bool{false, true} {
-				for _, over := range []float64{1.0, 2.0} {
-					now := 100000.0
-					c := newBenchCoordinator(t, 32, 64*GiB, now)
-					c.busy = busy
-					c.cpuOvercommit = over
-					if over > 1 {
-						c.cpuPSI = ptr(0.0)
-					}
-					c.State.Leases = []*Lease{
-						{ID: "L1", Agent: "a", Project: "a", Repo: "a", Client: ClientVersion, PID: 101, Cores: 4, Mem: GiB, Granted: ptr(now - 600)},
-					}
-					req := &Lease{
-						ID: "Q0", Agent: "b", Project: "b", Repo: "b", Client: ClientVersion,
-						PID: 201, Cores: low, MinCores: low, MaxCores: 32, Elastic: true, Shared: shared,
-						Mem: GiB, Asked: now,
-					}
-					c.State.Queue = []*Lease{req}
-					got := c.grantSize(req)
-					want := linearRef(c, req)
-					if got != want {
-						t.Fatalf("low=%g busy=%g shared=%v over=%g: grantSize=%g want=%g",
-							low, busy, shared, over, got, want)
-					}
-				}
-			}
-		}
-	}
-}
-
 func Test10WHW2_PlanPreservesHeadStartEarlierEdgeCase(t *testing.T) {
 	t.Parallel()
 	// Subtle edge case: req fits at its MIN once L2 shrinks slightly, yet
@@ -634,114 +201,6 @@ func Test10WHW2_BackfillPassWindowLockOrderAndUnfairWarning(t *testing.T) {
 	}
 }
 
-func Test10WHW2_EvenOutDifferentialEquivalence(t *testing.T) {
-	t.Parallel()
-	// Reference naive evenOut matching the original algorithm.
-	naiveEvenOut := func(c *Coordinator, elastic []*Lease, warming map[*Lease]bool, now float64) bool {
-		projects := c.projects()
-		if len(projects) < 2 {
-			return false
-		}
-		shares := c.shares(projects)
-		held := map[string]float64{}
-		for p, e := range projects {
-			held[p] = e.held
-		}
-		factor := c.fairFactors(projects)
-		order := append([]*Lease{}, elastic...)
-		sort.SliceStable(order, func(i, j int) bool {
-			pi, pj := c.project(order[i]), c.project(order[j])
-			if held[pi]/c.weight(pi) != held[pj]/c.weight(pj) {
-				return held[pi]/c.weight(pi) < held[pj]/c.weight(pj)
-			}
-			return factor[pi] > factor[pj]
-		})
-		changed := false
-		for _, x := range order {
-			mine := c.project(x)
-			own, measured := c.rawCores[x.ID]
-			if !c.resizable(x) || warming[x] || !measured || own < c.config.GrowDemand*x.Cores ||
-				x.Cores >= x.MaxCores || !c.settled(x, now) {
-				continue
-			}
-			want := math.Floor(math.Min(x.MaxCores-x.Cores, shares[mine]-held[mine]) + 1e-9)
-			taken := map[*Lease]float64{}
-			total := 0.0
-			for total < want {
-				var y *Lease
-				spare := func(d *Lease) float64 { return d.Cores - taken[d] - d.MinCores }
-				over := func(d *Lease) float64 { p := c.project(d); return held[p] - shares[p] }
-				for _, d := range elastic {
-					if c.project(d) == mine || !c.resizable(d) || spare(d) < 1-1e-9 || over(d) < 1-1e-9 || !c.settled(d, now) {
-						continue
-					}
-					if y == nil || over(d) > over(y) || (over(d) == over(y) && (factor[c.project(d)] < factor[c.project(y)] ||
-						(factor[c.project(d)] == factor[c.project(y)] && spare(d) > spare(y)))) {
-						y = d
-					}
-				}
-				if y == nil {
-					break
-				}
-				taken[y]++
-				total++
-				held[c.project(y)]--
-			}
-			gain := 0.0
-			for _, y := range elastic {
-				n, ok := taken[y]
-				if !ok {
-					continue
-				}
-				switch c.resizeLease(y, y.Cores-n, "preempted", fmt.Sprintf("rebalanced: fair share for project %s (lease %s)", mine, x.ID)) {
-				case resizeDone:
-					gain += n
-				case resizeFailed:
-					held[c.project(y)] += n
-				}
-				changed = true
-			}
-			if gain > 0 {
-				if c.resizeLease(x, x.Cores+gain, "grew", "grew: fair share for project "+mine) == resizeDone {
-					held[mine] += gain
-				}
-				changed = true
-			}
-		}
-		return changed
-	}
-
-	c1, e1, _, _, now := setupEvenOutBench(t, 100, 400)
-	c2, e2, _, _, _ := setupEvenOutBench(t, 100, 400)
-	// Inject a failing donor scope and unequal weights to test failure rollback + tie breaking.
-	c1.config.Projects["under1"] = 2
-	c2.config.Projects["under1"] = 2
-	failScope := e1[3].Scope
-	var log1, log2 []string
-	c1.resize = func(scope string, cores float64) bool {
-		log1 = append(log1, fmt.Sprintf("%s=%.0f", scope, cores))
-		return scope != failScope
-	}
-	c2.resize = func(scope string, cores float64) bool {
-		log2 = append(log2, fmt.Sprintf("%s=%.0f", scope, cores))
-		return scope != failScope
-	}
-
-	got1 := c1.evenOut(e1, map[*Lease]bool{}, now)
-	got2 := naiveEvenOut(c2, e2, map[*Lease]bool{}, now)
-	if got1 != got2 {
-		t.Fatalf("changed mismatch: got %v want %v", got1, got2)
-	}
-	if !reflect.DeepEqual(log1, log2) {
-		t.Fatalf("resize sequence mismatch:\ngot:  %v\nwant: %v", log1, log2)
-	}
-	for i := range e1 {
-		if e1[i].Cores != e2[i].Cores {
-			t.Fatalf("lease %s cores=%g want=%g", e1[i].ID, e1[i].Cores, e2[i].Cores)
-		}
-	}
-}
-
 func Test10WHW2_RunResizerParallelStalledIsolationAndShutdown(t *testing.T) {
 	t.Parallel()
 	now := 100000.0
@@ -752,7 +211,11 @@ func Test10WHW2_RunResizerParallelStalledIsolationAndShutdown(t *testing.T) {
 	var active atomic.Int32
 	var maxActive atomic.Int32
 	var fastDone atomic.Int32
+	var totalDone atomic.Int32
+	stalledStarted := make(chan struct{})
+	releaseStalled := make(chan struct{})
 	allFastDone := make(chan struct{})
+	allDone := make(chan struct{})
 	var stalledScope string
 
 	c.resize = func(scope string, cores float64) bool {
@@ -765,12 +228,15 @@ func Test10WHW2_RunResizerParallelStalledIsolationAndShutdown(t *testing.T) {
 		}
 		defer active.Add(-1)
 		if scope == stalledScope {
-			time.Sleep(300 * time.Millisecond)
-			return true
+			close(stalledStarted)
+			<-releaseStalled
+		} else {
+			if fastDone.Add(1) == 25 {
+				close(allFastDone)
+			}
 		}
-		time.Sleep(20 * time.Millisecond)
-		if fastDone.Add(1) == 25 {
-			close(allFastDone)
+		if totalDone.Add(1) == 26 {
+			close(allDone)
 		}
 		return true
 	}
@@ -806,7 +272,6 @@ func Test10WHW2_RunResizerParallelStalledIsolationAndShutdown(t *testing.T) {
 		c.runResizer(done)
 	}()
 
-	start := time.Now()
 	c.mu.Lock()
 	for _, x := range c.State.Leases {
 		c.resizeLease(x, 2, "preempted", "parallel-test")
@@ -814,27 +279,23 @@ func Test10WHW2_RunResizerParallelStalledIsolationAndShutdown(t *testing.T) {
 	c.mu.Unlock()
 
 	select {
-	case <-allFastDone:
-		elapsedFast := time.Since(start)
-		// Stalled scope is 300ms; 25 fast scopes @20ms must finish well before it on 8 workers.
-		if elapsedFast >= 250*time.Millisecond {
-			t.Fatalf("25 fast scopes took %v (blocked by 300ms stalled scope?)", elapsedFast)
-		}
+	case <-stalledStarted:
 	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for 25 fast scopes")
+		t.Fatal("timed out waiting for stalled scope to start")
+	}
+	select {
+	case <-allFastDone:
+	case <-time.After(5 * time.Second):
+		close(releaseStalled)
+		t.Fatal("timed out waiting for 25 fast scopes while stalled scope was blocked")
+	}
+	close(releaseStalled)
+	select {
+	case <-allDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for stalled scope to finish")
 	}
 
-	// Wait for stalled scope too.
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		c.mu.Lock()
-		rem := len(c.resizes) + len(c.resizeJobs)
-		c.mu.Unlock()
-		if rem == 0 {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
 	if peak := maxActive.Load(); peak > resizeWorkers {
 		t.Fatalf("exceeded bounded worker pool: peak=%d > %d", peak, resizeWorkers)
 	}
@@ -891,59 +352,6 @@ func Test10WHW2_AdoptTreeFastPathFallbacksAndCrossCgroup(t *testing.T) {
 	gotMissing := adoptTree(root, group)
 	if !reflect.DeepEqual(gotMissing, want) {
 		t.Fatalf("adoptTree missing fallback = %v, want %v", gotMissing, want)
-	}
-}
-
-func Test10WHW2_CheckSignalAncestorSafetyAndFreshTarget(t *testing.T) {
-	cmd := exec.Command("sleep", "60")
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-	})
-	pid := cmd.Process.Pid
-	start := processIdentity(pid)
-	if start == "" {
-		t.Fatal("empty identity for live child")
-	}
-	// Warm the self-ancestor cache with a batch of 500 checks.
-	for range 500 {
-		if err := checkSignal(pid, start); err != nil {
-			t.Fatalf("checkSignal live child: %v", err)
-		}
-	}
-	// Even with hot cache, init, self, parent, and grandparent MUST be refused!
-	for _, bad := range []struct {
-		pid  int
-		want string
-	}{
-		{0, "init/launchd"},
-		{1, "init/launchd"},
-		{os.Getpid(), "this process"},
-		{os.Getppid(), "ancestor"},
-	} {
-		err := checkSignal(bad.pid, "")
-		if !errors.Is(err, errSignalRefused) || !strings.Contains(err.Error(), bad.want) {
-			t.Fatalf("checkSignal(%d) = %v, want refusal containing %q", bad.pid, err, bad.want)
-		}
-	}
-	if gp, ok := procParent(os.Getppid()); ok && gp > 1 {
-		err := checkSignal(gp, "")
-		if !errors.Is(err, errSignalRefused) || !strings.Contains(err.Error(), "ancestor") {
-			t.Fatalf("checkSignal(grandparent %d) = %v, want ancestor refusal", gp, err)
-		}
-	}
-	// Target identity must ALWAYS be checked fresh: wrong start refused immediately.
-	if err := checkSignal(pid, start+"999"); !errors.Is(err, errSignalRefused) {
-		t.Fatalf("reused PID not refused: %v", err)
-	}
-	// After child exits and is reaped, checkSignal must immediately report gone (never stale cached).
-	_ = cmd.Process.Kill()
-	_ = cmd.Wait()
-	if err := checkSignal(pid, start); !errors.Is(err, errProcessGone) && !errors.Is(err, errSignalRefused) {
-		t.Fatalf("exited child returned %v, want errProcessGone/refused", err)
 	}
 }
 

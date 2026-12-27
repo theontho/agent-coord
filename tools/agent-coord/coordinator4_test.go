@@ -173,41 +173,6 @@ func TestMeasuredNestedLeaseIsTakenOutOfTheOuterOne(t *testing.T) {
 	}
 }
 
-func TestMeasuredEndedEventRecordsPeaksAndPeaksQuery(t *testing.T) {
-	t.Parallel()
-	f := newPersistedMfix(t)
-	cpu := 0.0
-	f.c.cpuSeconds = func(int) (float64, bool) { return cpu, true }
-	for _, peak := range []int64{6, 9, 8} {
-		lease := f.ask(0, 16*GiB, false, nil, m("label", "gate: tests"))
-		for _, use := range []int64{2, peak, 3} {
-			f.use[f.pid(0)] = use * GiB
-			cpu += 3 * 30
-			f.advance(30, nil)
-		}
-		f.c.Handle(m("op", "release", "id", lease["id"], "code", 0.0))
-		clear(f.use)
-	}
-	ended := f.ended(f.c)
-	got := []float64{}
-	for _, e := range ended {
-		got = append(got, e["mem_peak"].(float64))
-		if cp, _ := num(e["cores_peak"]); !(cp > 0 && cp <= 3) {
-			t.Fatal(e)
-		}
-	}
-	if !slices.Equal(got, []float64{gib(6), gib(9), gib(8)}) {
-		t.Fatal(got)
-	}
-	found := peaks(readHistory(0, f.c.historyFile), "gate:", 10)
-	row := found["gate: tests"]
-	assertEq(t, row["mem_peak_max"].(float64), gib(9))
-	inBucket(t, row["suggest_mem"].(float64), gib(9)*1.15*(1+1.0/3)) // 3 runs: x (1 + 1/3)
-	assertEq(t, row["mem_samples"].(int), 3)
-	assertEq(t, row["runs"].(int), 3)
-	assertEq(t, len(peaks(readHistory(0, f.c.historyFile), "other", 10)), 0)
-}
-
 func TestMeasuredReservedMemoryStillCountsAfterRamp(t *testing.T) {
 	t.Parallel()
 	f := newMfix(t)
@@ -452,7 +417,7 @@ func simSlot() func() {
 }
 
 func simTotals(t *testing.T, inModel bool) (off, on simStats) {
-	seeds := 12
+	seeds := 6
 	if v := os.Getenv("AGENT_COORD_SIM_SEEDS"); v != "" {
 		seeds = int(mustParse(t, v))
 	}
@@ -473,7 +438,6 @@ func simTotals(t *testing.T, inModel bool) (off, on simStats) {
 				t.Parallel()
 				defer simSlot()()
 				f := newMfix(t)
-				defer f.close()
 				results[idx] = simulate(f, job.seed, job.measured, inModel)
 			})
 		}

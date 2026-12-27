@@ -99,12 +99,13 @@ func TestTimingRunsOfAnySizeAreAcceptedAsOnMain(t *testing.T) {
 // --project names every 20 s meanwhile.
 func timingRunStart(t *testing.T, names bool) float64 {
 	f := newEfix(t)
+	f.c.coalesce = true
 	f.cores = 12
 	start := f.now
 	holder := f.ask(6, 0, "h", m("expect", 600.0))
 	timed := f.ask(8, 0, "t", m("exclusive_locks", []any{"gpu"}, "headroom", 1.0))
 	assertState(t, timed, "waiting")
-	for round := range 6 {
+	for round := range 3 {
 		if names && f.stateOf(timed) == "waiting" {
 			for i := range 4 {
 				r := f.ask(2, 0, "me-"+itoa(round)+"-"+itoa(i), m("agent", "me", "expect", 60.0))
@@ -117,6 +118,7 @@ func timingRunStart(t *testing.T, names bool) float64 {
 			f.release(holder)
 		}
 	}
+	f.c.Flush()
 	for _, e := range f.history() {
 		if e["id"] == timed["id"] && e["event"] == "started" {
 			return fv(e["time"]) - start

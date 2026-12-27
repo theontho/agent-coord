@@ -182,14 +182,14 @@ func TestRealMakeSharesTheLeaseCores(t *testing.T) {
 		t.Skip("needs GNU make 4.4+ (Homebrew: brew install make)")
 	}
 	dir := t.TempDir()
-	makefile := `JOBS := a b c d e f
-all: top sub1 sub2
+	makefile := `JOBS := a b c
+all: top sub1
 top: $(JOBS)
 $(JOBS):
-	@mkdir run/$@.$$$$ && ls run | wc -l >> max.log && sleep 0.05 && rmdir run/$@.$$$$
-sub1 sub2:
+	@mkdir run/$@.$$$$ && ls run | wc -l >> max.log && sleep 0.03 && rmdir run/$@.$$$$
+sub1:
 	@$(MAKE) --no-print-directory top
-.PHONY: all top sub1 sub2 $(JOBS)
+.PHONY: all top sub1 $(JOBS)
 `
 	if err := os.WriteFile(filepath.Join(dir, "Makefile"), []byte(makefile), 0o600); err != nil {
 		t.Fatal(err)

@@ -70,10 +70,7 @@ func TestUsageDetailBreakdownByProviderAndOtherGroups(t *testing.T) {
 	// Selecting an agent row in an agent→provider view shows provider split.
 	m.groupIdx = tuiUsageGroupIndex("agent")
 	m.snap.usage = QueryRollup([]UsageRollup{rollup}, 7*86400, "agent", "", now)
-	m.cursor[tuiTabUsage] = 0 // agy (400) vs claude (200), copilot... wait top provider rows by kind totals? check
-	_ = m
-	byAgentRows := QueryRollup([]UsageRollup{rollup}, 7*86400, "agent", "", now)
-	if len(byAgentRows.Rows) < 1 {
+	if len(m.snap.usage.Rows) < 1 {
 		t.Fatal("expected agent rows")
 	}
 	// Find pi row explicitly and render agent detail with provider split.

@@ -292,7 +292,6 @@ type landingFakeGit struct {
 	remote   map[string]string // origin branch -> sha
 	refs     map[string]string // local refs (refs/heads/..., refs/remotes/origin/...)
 	trees    []*landingGitTree
-	commands [][]string
 }
 
 // landingInstallGit installs the Git model as "git": the checkout is on
@@ -372,7 +371,6 @@ func (g *landingFakeGit) run(inv *Invocation) int {
 	if dir == "" {
 		dir, _ = os.Getwd()
 	}
-	g.commands = append(g.commands, args)
 	has := func(a string) bool {
 		for _, x := range args {
 			if x == a {

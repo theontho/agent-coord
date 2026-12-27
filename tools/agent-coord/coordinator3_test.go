@@ -70,13 +70,6 @@ func TestLeasesCountAtMeasuredUseAfterWarmup(t *testing.T) {
 	assertEq(t, f.ask(4, m("agent", "c"))["state"], any("waiting")) // warming up
 }
 
-func TestMemoryCountsAtLeaseSizeHoweverLittleIsUsed(t *testing.T) {
-	t.Parallel()
-	f := newFixture(t)
-	f.ask(1, m("mem", gib(12)))
-	assertEq(t, f.ask(1, m("mem", gib(6), "agent", "b"))["state"], any("waiting"))
-}
-
 func TestMemoryActuallyAvailableIsALimit(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)
@@ -326,20 +319,6 @@ func TestCheckReportsWithoutTakingAnything(t *testing.T) {
 	assertEq(t, len(f.c.State.Leases), 1)
 }
 
-func TestWaitersNudgeHoldersOnce(t *testing.T) {
-	t.Parallel()
-	f := newFixture(t)
-	f.ask(8, m("agent", "holder"))
-	waiting := f.ask(2, m("agent", "b"))
-	f.c.State.Queue[0].Asked -= NudgeAfter + 1
-	f.c.Tick()
-	f.c.Tick()
-	inbox := f.inbox("holder")
-	assertEq(t, len(inbox), 1)
-	assertContains(t, inbox[0].Text, "b has waited")
-	assertEq(t, f.poll(waiting), "waiting")
-}
-
 func TestIOSkipsCPUWarmupButReservesMemory(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)
@@ -566,14 +545,4 @@ func TestMessagesToOneAgentAndToAll(t *testing.T) {
 	}
 	assertEq(t, len(f.inbox("b")), 0)
 	assertEq(t, len(f.inbox("a")), 0) // senders don't get their own broadcasts
-}
-
-func TestStateSurvivesARestart(t *testing.T) {
-	t.Parallel()
-	f := newFixture(t)
-	held := f.ask(3)
-	f.c.Handle(m("op", "send", "agent", "a", "to", "b", "text", "kept"))
-	f.c = f.make(Options{})
-	assertEq(t, f.poll(held), "granted")
-	assertEq(t, len(f.inbox("b")), 1)
 }

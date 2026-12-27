@@ -19,7 +19,7 @@ import (
 
 // readDashboard renders a dashboard function (page or events_panel) for the
 // fixture's project in process.
-func readDashboard(c *Fixture, function string) (string, bool) {
+func readDashboard(c *Fixture, function string) string {
 	c.T.Helper()
 	p, err := NewProject("gadgets", ProjectOpts{ConfigFile: c.Config, DataDir: c.Data, ReadConfig: true})
 	if err != nil {
@@ -34,16 +34,16 @@ func readDashboard(c *Fixture, function string) (string, bool) {
 		if err != nil {
 			c.T.Fatal(err)
 		}
-		return page, true
+		return page
 	case "events_panel":
 		j, _, err := readJournal()
 		if err != nil {
 			c.T.Fatal(err)
 		}
-		return dashboardEventsPanel(j), true
+		return dashboardEventsPanel(j)
 	}
 	c.T.Fatalf("unknown dashboard function %s", function)
-	return "", false
+	return ""
 }
 
 // readAgeSupervisorHeartbeat is age_supervisor_heartbeat.
@@ -187,12 +187,9 @@ process_probe = "printf 'load\\n'"
 			t.Fatalf("%q lacks %q", message, want)
 		}
 	}
-	if panel, ok := readDashboard(c, "events_panel"); ok {
-		if !strings.Contains(panel, "SUPERVISOR-IDLE:") {
-			t.Fatal("events panel lacks the alert")
-		}
-	} else {
-		t.Log("needs dashboard: events_panel assertion skipped")
+	panel := readDashboard(c, "events_panel")
+	if !strings.Contains(panel, "SUPERVISOR-IDLE:") {
+		t.Fatal("events panel lacks the alert")
 	}
 	// Reading the alert isn't a heartbeat; intervening batches have no repeat.
 	c.Command("ask", "--machine", "worker", "another event")
@@ -384,12 +381,9 @@ func TestOwnerResumeRecordsLongGapWithoutReadingChat(t *testing.T) {
 	if !strings.Contains(message, "OWNER-RESUME:") || !strings.Contains(message, "31 min") {
 		t.Fatal(message)
 	}
-	if panel, ok := readDashboard(c, "events_panel"); ok {
-		if !strings.Contains(panel, "Owner-resume incidents: 1") {
-			t.Fatal("events panel lacks the incident count")
-		}
-	} else {
-		t.Log("needs dashboard: events_panel assertion skipped")
+	panel := readDashboard(c, "events_panel")
+	if !strings.Contains(panel, "Owner-resume incidents: 1") {
+		t.Fatal("events panel lacks the incident count")
 	}
 }
 
@@ -470,12 +464,9 @@ func TestIdleEventRearmsOnlyAfterWorkAndSharesDashboardMarker(t *testing.T) {
 		}
 	}
 	qualify(start)
-	if page, ok := readDashboard(c, "page"); ok {
-		if !strings.Contains(page, "idle since ") {
-			t.Fatal("dashboard lacks the idle marker")
-		}
-	} else {
-		t.Log("needs dashboard: page assertion skipped")
+	page := readDashboard(c, "page")
+	if !strings.Contains(page, "idle since ") {
+		t.Fatal("dashboard lacks the idle marker")
 	}
 	if out := c.Run(Opts{Check: true, Timeout: 5 * time.Second}, "events").Stdout; !strings.Contains(out, "IDLE: Worker display") {
 		t.Fatal(out)

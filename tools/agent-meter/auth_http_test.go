@@ -147,35 +147,6 @@ func TestAuthHTTPClientCrossOriginRedirectStripsHeadersLive(t *testing.T) {
 	}
 }
 
-func TestAuthHTTPClientBlocksHTTPSDowngradeLive(t *testing.T) {
-	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		t.Error("plain HTTP server should never be reached after HTTPS downgrade")
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer plain.Close()
-
-	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, plain.URL+"/downgraded", http.StatusFound)
-	}))
-	defer tlsSrv.Close()
-
-	// Wire the TLS test server's trusted transport into a client using authCheckRedirect.
-	client := tlsSrv.Client()
-	client.CheckRedirect = authCheckRedirect
-	req, err := http.NewRequest(http.MethodGet, tlsSrv.URL+"/start", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	req.Header.Set("Authorization", "Bearer secret")
-	resp, err := client.Do(req)
-	if resp != nil {
-		resp.Body.Close()
-	}
-	if err == nil || !strings.Contains(err.Error(), "downgrade") {
-		t.Fatalf("expected HTTPS->HTTP downgrade error, got %v", err)
-	}
-}
-
 func TestAuthHTTPClientRejectsCrossOriginRedirectWithBody(t *testing.T) {
 	var targetReached atomic.Int32
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

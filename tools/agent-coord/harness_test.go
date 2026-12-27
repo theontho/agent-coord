@@ -85,6 +85,10 @@ func (f *fixture) make(o Options) *Coordinator {
 	}
 	c := newCoordinator(f.state, o)
 	c.stderr = func(string, ...any) {}
+	f.t.Cleanup(func() {
+		c.signalWG.Wait()
+		c.Flush()
+	})
 	return c
 }
 

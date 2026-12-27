@@ -50,12 +50,34 @@ func newTrainWorld(t *testing.T) *trainWorld {
 	if err := os.MkdirAll(filepath.Join(c.Root, "wt"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := state.SaveTrain(trainPath(), []state.TrainEntry{w.entry()}); err != nil {
+	if raw, err := state.Marshal([]state.TrainEntry{w.entry()}); err != nil {
+		t.Fatal(err)
+	} else if err := state.WriteFileAtomicNoSync(trainPath(), append(raw, '\n'), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	landingAdmit(t, 7, w.pr)
+	if raw, err := state.Marshal(map[int]readyAdmission{7: {Head: w.pr.HeadRefOid, Branch: w.pr.HeadRefName}}); err != nil {
+		t.Fatal(err)
+	} else if err := state.WriteFileAtomicNoSync(filepath.Join(P.Data, "ready-admission.json"), append(raw, '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	c.Handle("gh", w.gh)
 	c.Handle("git", w.git)
+	Patch(t, &trainStatus, func(_ context.Context, n int, stage, note string) error {
+		rows, err := trainRead()
+		if err != nil {
+			return err
+		}
+		for i := range rows {
+			if rows[i].PR == n {
+				rows[i].Stage, rows[i].Note, rows[i].At = stage, note, trainNow()
+			}
+		}
+		raw, err := state.Marshal(rows)
+		if err != nil {
+			return err
+		}
+		return state.WriteFileAtomicNoSync(trainPath(), append(raw, '\n'), 0o644)
+	})
 	Patch(t, &trainSleep, func(ctx context.Context, d time.Duration) error {
 		c.Clock.Sleep(d)
 		w.sleeps++
@@ -149,11 +171,16 @@ func (w *trainWorld) merged() { w.pr.State, w.pr.MergeQueueEntry = "MERGED", nil
 // land runs the worker to its end and returns the entry.
 func (w *trainWorld) land() state.TrainEntry {
 	w.t.Helper()
+	return w.landPause(120 * time.Second)
+}
+
+func (w *trainWorld) landPause(pause time.Duration) state.TrainEntry {
+	w.t.Helper()
 	rows, err := trainRead()
 	if err != nil || len(rows) != 1 {
 		w.t.Fatalf("train %+v: %v", rows, err)
 	}
-	trainLandSafely(context.Background(), rows[0], 3, 120*time.Second)
+	trainLandSafely(context.Background(), rows[0], 3, pause)
 	if rows, err = trainRead(); err != nil {
 		w.t.Fatal(err)
 	}

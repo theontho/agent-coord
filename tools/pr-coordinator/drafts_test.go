@@ -443,7 +443,6 @@ func TestBotBranchAllowlistRejectsABareBranchString(t *testing.T) {
 func TestIssue37RearmsABlockedTrainEntryAtThePublishedHead(t *testing.T) {
 	c := NewFixture(t)
 	head := strings.Repeat("d", 40)
-	landingInstallGit(c, head)
 	git := landingInstallGit(c, head)
 	c.WriteFile(landingFakeDraft(c, head, landingDraftOpts{}), "")
 	landingCmd(c, "train", "add", "7")

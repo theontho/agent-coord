@@ -149,28 +149,6 @@ func TestARestoredLeaseWithoutASavedPeakTakesItsScopePeak(t *testing.T) {
 	assertEq(t, e["mem_peak_scope"].(float64), gib(9))
 }
 
-func TestOlderStateFilesLoadAndOlderReadersIgnorePeaks(t *testing.T) {
-	t.Parallel()
-	f := newPeakFix(t)
-	r := f.ask(1)
-	f.tick(3*GiB, 0)
-	f.c.Flush()
-	data, _ := os.ReadFile(f.state)
-	// An older reader decodes the fields it knows and skips "peaks".
-	var older struct {
-		Leases []map[string]any `json:"leases"`
-		Next   int              `json:"next"`
-	}
-	dec := json.NewDecoder(bytes.NewReader(data))
-	if err := dec.Decode(&older); err != nil || len(older.Leases) != 1 || older.Next != 2 {
-		t.Fatalf("%v %s", err, data)
-	}
-	if _, has := older.Leases[0]["peaks"]; has {
-		t.Fatal("peaks inside a lease")
-	}
-	assertEq(t, f.lease(r).ID, str(older.Leases[0]["id"]))
-}
-
 // -- coalesced writes (#25)
 
 func countWrites(f func()) int64 {

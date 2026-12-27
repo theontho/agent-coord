@@ -104,6 +104,10 @@ func TestBedsideEnergyAndPerPIDGPUAttribution(t *testing.T) {
 		JobTelemetry: &jt,
 		Bedside:      bs,
 	})
+	t.Cleanup(func() {
+		c.signalWG.Wait()
+		c.Flush()
+	})
 	c.alive = func(int) bool { return true }
 	c.processStart = func(int) string { return "start-5001" }
 
@@ -273,6 +277,10 @@ func TestBedsideGPULockFallbackEnergySplit(t *testing.T) {
 		DiskFree:     func(string) int64 { return 100 * GiB },
 		JobTelemetry: &jt,
 		Bedside:      bs,
+	})
+	t.Cleanup(func() {
+		c.signalWG.Wait()
+		c.Flush()
 	})
 	c.alive = func(int) bool { return true }
 	c.processStart = func(int) string { return "s1" }

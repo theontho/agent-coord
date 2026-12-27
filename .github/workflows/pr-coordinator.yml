@@ -10,6 +10,7 @@ on:
     paths: ["tools/pr-coordinator/**", "skills/pr-coordinator/**", "scripts/build-release", "scripts/release-tag", ".github/workflows/pr-coordinator.yml"]
   pull_request:
     paths: ["tools/pr-coordinator/**", "skills/pr-coordinator/**", "scripts/build-release", "scripts/release-tag", ".github/workflows/pr-coordinator.yml"]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -34,7 +35,6 @@ jobs:
         id: go
         with:
           go-version: stable # the newest: its library fixes ship in our binaries
-          check-latest: true
           cache-dependency-path: tools/pr-coordinator/go.sum
       - name: Cache lint tools
         id: cache-tools
@@ -70,7 +70,6 @@ jobs:
         id: go
         with:
           go-version: stable
-          check-latest: true
           cache-dependency-path: tools/pr-coordinator/go.sum
       - name: Cache govulncheck
         id: cache-vuln
@@ -85,7 +84,6 @@ jobs:
         run: '"$HOME/go/bin/govulncheck" ./...'
 
   release-build:
-    needs: lint
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -94,37 +92,52 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: stable # the newest: its library fixes ship in our binaries
-          check-latest: true
           cache-dependency-path: tools/pr-coordinator/go.sum
       - working-directory: .
         run: scripts/build-release pr-coordinator "$RUNNER_TEMP/dist"
 
   go:
-    needs: lint
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version: stable # the newest: its library fixes ship in our binaries
-          check-latest: true
           cache-dependency-path: tools/pr-coordinator/go.sum
       - name: go vet
-        run: go vet ./... && go vet -tags integration ./...
+        run: go vet ./...
+      - name: Cross-compile tests (darwin/arm64)
+        if: runner.os == 'Linux'
+        run: |
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go vet ./...
+          for pkg in $(go list ./...); do
+            CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go test -c -o /dev/null "$pkg"
+          done
       - name: go test
         timeout-minutes: 5
         run: go test -race -count=1 ./...
+
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable # the newest: its library fixes ship in our binaries
+          cache-dependency-path: tools/pr-coordinator/go.sum
+      - name: go vet -tags integration
+        run: go vet -tags integration ./...
       - name: go test -tags integration
-        timeout-minutes: 15
+        timeout-minutes: 10
         run: go test -count=1 -tags integration ./...
 
   windows:
-    needs: lint
     if: github.event_name == 'pull_request'
     runs-on: windows-latest
     timeout-minutes: 15
@@ -136,7 +149,6 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: stable # the newest: its library fixes ship in our binaries
-          check-latest: true
           cache-dependency-path: tools/pr-coordinator/go.sum
       - name: go vet
         run: go vet ./...

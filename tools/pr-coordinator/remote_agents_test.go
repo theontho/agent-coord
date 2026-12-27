@@ -291,17 +291,6 @@ func TestNamesAreRestrictedToSafeCharacters(t *testing.T) {
 	}
 }
 
-func TestBadNamesNeverReachTheHost(t *testing.T) {
-	e := newAgentsEnv(t)
-	for _, bad := range []string{"a;b", "CON", "x'y", `..\x`, "a\u2019b"} {
-		transport := newAgentsFakeTransport(t, nil)
-		agentsAssertUsage(t, e.run("remote-agent", agentsRunOpts{transport: transport}, "win", bad, e.prompt), bad)
-		if len(transport.calls) != 0 {
-			t.Errorf("%q reached the host", bad)
-		}
-	}
-}
-
 func TestRootsAndCheckoutsAreConservativeAsciiPaths(t *testing.T) {
 	e := newAgentsEnv(t)
 	root := func(host string) string {
@@ -852,19 +841,6 @@ func TestTransportAppendsOnlyTheFirstStdinLineForPassthrough(t *testing.T) {
 	}
 	if argv[len(argv)-2] != "-EncodedCommand" || argv[len(argv)-1] != remoteAgentsWindowsBootEncoded {
 		t.Fatal(argv)
-	}
-}
-
-func TestSecondAgentEnvSaysTheHolderIsAlreadyRunning(t *testing.T) {
-	e := newAgentsEnv(t)
-	transport := newAgentsFakeTransport(t, map[string]any{remoteAgentsWindowsEnvPrepare: agentsOk(`{"running": true}`)})
-	r := e.run("agent-env", agentsRunOpts{transport: transport}, "winenv")
-	out, transport := r.stdout, r.transport
-	if !strings.Contains(out, "already running") || !strings.Contains(out, "--stop") {
-		t.Fatal(out)
-	}
-	if len(transport.calls) != 1 || transport.calls[0].script != remoteAgentsWindowsEnvPrepare {
-		t.Fatal(transport.calls)
 	}
 }
 

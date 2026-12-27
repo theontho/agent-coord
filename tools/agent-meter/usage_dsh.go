@@ -1798,10 +1798,6 @@ func (u *UsageTracker) scanDSHLocked(cutoff, now int64) {
 	}
 }
 
-func collectRecentDSHOpenRouterGenIDs(dshHome string, limit int) []openRouterGenReq {
-	return collectRecentDSHOpenRouterGenIDsAt(dshHome, limit, 0)
-}
-
 func collectRecentDSHOpenRouterGenIDsAt(dshHome string, limit int, now int64) []openRouterGenReq {
 	if limit <= 0 || strings.TrimSpace(dshHome) == "" {
 		return nil

@@ -32,8 +32,6 @@ type mfix struct {
 	c         *Coordinator
 }
 
-func (f *mfix) close() {}
-
 func newMfix(t *testing.T) *mfix {
 	t.Helper()
 	return makeMfix(t, false)
@@ -54,6 +52,10 @@ func makeMfix(t *testing.T, persist bool) *mfix {
 	f := &mfix{t: t, dir: dir, now: 100000, mono: 1000, base: 8 * GiB, use: map[int]int64{},
 		procs: pids, persist: persist}
 	f.c = f.make(true, "state.json")
+	t.Cleanup(func() {
+		f.c.signalWG.Wait()
+		f.c.Flush()
+	})
 	return f
 }
 

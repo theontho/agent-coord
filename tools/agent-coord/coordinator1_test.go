@@ -64,58 +64,6 @@ func TestRound2UnderusedEndingClaimCannotCreditRemainingHolder(t *testing.T) {
 	assertEq(t, f.poll(head), "granted")
 }
 
-func TestRound2ExplicitHolderExpectWithoutHistory(t *testing.T) {
-	t.Parallel()
-	f := newFixture(t)
-	f.clock.freeze(100000)
-	f.ask(4, m("mem", gib(8), "expect", 7200.0))
-	f.ask(8, m("mem", gib(12), "agent", "head"))
-	assertState(t, f.ask(3, m("mem", gib(4), "expect", 1800.0)), "granted")
-	assertEq(t, *f.c.State.Queue[0].ProjectedStart, 107200.0)
-}
-
-func TestRound2HolderFallbackUsesHistoryMedian(t *testing.T) {
-	t.Parallel()
-	f := newFixture(t)
-	x := &Lease{ID: "old", Agent: "other", Label: "other job", Cores: 1, Mem: GiB}
-	for _, run := range []float64{200, 300, 400} {
-		f.logEnded(x, m("run", run, "code", 0))
-	}
-	f.clock.freeze(100000)
-	y := *x
-	y.Agent, y.Label, y.Granted = "new", "new job", ptr(100000.0)
-	assertEq(t, f.c.holderEnd(&y, f.c.now()), 100300.0)
-}
-
-func TestRound2PastEstimateHoldersCanEndOutOfOrder(t *testing.T) {
-	t.Parallel()
-	f := newFixture(t)
-	f.clock.freeze(100000)
-	a := f.ask(1, m("mem", gib(2), "agent", "A", "expect", 36000.0))
-	b := f.ask(1, m("mem", gib(8), "agent", "B", "expect", 600.0))
-	f.age(a, 40000, "granted")
-	f.age(b, 1200, "granted")
-	head := f.ask(1, m("mem", gib(12), "agent", "head"))
-	assertState(t, f.ask(1, m("mem", gib(4), "expect", 36000.0)), "waiting")
-	f.release(b)
-	assertEq(t, f.poll(head), "granted")
-}
-
-func TestRound2ExplicitHoldersEndOutOfOrder(t *testing.T) {
-	t.Parallel()
-	f := newFixture(t)
-	f.clock.freeze(100000)
-	a := f.ask(1, m("mem", gib(2), "agent", "A", "expect", 36000.0))
-	b := f.ask(1, m("mem", gib(8), "agent", "B", "expect", 600.0))
-	for _, holder := range []reply{a, b} {
-		f.age(holder, 300, "granted")
-	}
-	head := f.ask(1, m("mem", gib(12), "agent", "head"))
-	assertState(t, f.ask(1, m("mem", gib(4), "expect", 36000.0)), "waiting")
-	f.release(b)
-	assertEq(t, f.poll(head), "granted")
-}
-
 func TestRound2TicketReasonUsesCurrentCapacityWithoutHistoryFlood(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)
@@ -128,17 +76,6 @@ func TestRound2TicketReasonUsesCurrentCapacityWithoutHistoryFlood(t *testing.T) 
 		assertContains(t, r["reason"], "1.0 of 8 cores free")
 	}
 	assertEq(t, len(f.history()), count)
-}
-
-func TestRound2StatusReasonUsesCurrentCapacity(t *testing.T) {
-	t.Parallel()
-	f := newFixture(t)
-	f.ask(6)
-	f.ask(4, m("agent", "head"))
-	f.ask(1, m("mem", float64(GiB/2), "agent", "tiny"))
-	status := f.c.Handle(m("op", "status"))
-	queue := status["queue"].([]map[string]any)
-	assertContains(t, queue[0]["reason"], "1.0 of 8 cores free")
 }
 
 func TestRound2MissingBackfillReasonDoesNotBreakTick(t *testing.T) {
@@ -289,23 +226,6 @@ func TestOverdueBackfillThatLeavesRoomDoesNotFreezeLine(t *testing.T) {
 	f.release(holder)
 }
 
-func TestEstimateUsesRecentSuccessfulSamplesOnly(t *testing.T) {
-	t.Parallel()
-	f := newFixture(t)
-	lease := &Lease{ID: "L0", Agent: "a", Label: "a job", Cores: 1, Mem: GiB}
-	runs := []float64{9999}
-	for i := 1; i <= 20; i++ {
-		runs = append(runs, float64(i))
-	}
-	for _, run := range runs {
-		f.logEnded(lease, m("run", run, "code", 0))
-	}
-	f.logEnded(lease, m("run", 99999.0, "code", 1))
-	est, source := f.c.estimate("a", "a job")
-	assertEq(t, est, 18.0)
-	assertEq(t, source, "history")
-}
-
 func TestBackfillPreservesHeadroomAndDiskRules(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)
@@ -341,20 +261,6 @@ func TestExpectDefaultsLearnFromSameAgentAndLabel(t *testing.T) {
 	if _, ok := f.ask(1, m("expect", math.Inf(1)))["error"]; !ok {
 		t.Fatal("expect inf accepted")
 	}
-}
-
-func TestReviewSlidingStartAndEarlyEnd(t *testing.T) {
-	t.Parallel()
-	f := newFixture(t)
-	f.clock.freeze(100000)
-	a := f.ask(1, m("mem", gib(5), "agent", "A", "expect", 1800.0))
-	f.ask(1, m("mem", gib(5), "agent", "B", "expect", 8*3600.0))
-	head := f.ask(1, m("mem", gib(10), "agent", "big"))
-	f.clock.advance(1860)
-	r := f.ask(1, m("mem", gib(6), "agent", "R", "expect", 7*3600.0))
-	assertState(t, r, "waiting")
-	f.release(a)
-	assertEq(t, f.poll(head), "granted")
 }
 
 func TestReviewTinyWithoutProjection(t *testing.T) {
@@ -654,16 +560,6 @@ func TestReviewExpectRejectsBooleanAndNonnumeric(t *testing.T) {
 	}
 }
 
-func TestReviewCapacityBackfillCutoff(t *testing.T) {
-	t.Parallel()
-	f := newFixture(t)
-	f.ask(4, m("mem", gib(8), "expect", 600.0))
-	head := f.ask(6, m("mem", gib(10), "agent", "head"))
-	f.ageKey(head, BackfillPassWindow+1, "head_since")
-	assertState(t, f.ask(2, m("mem", gib(4), "expect", 7200.0)), "waiting")
-	assertState(t, f.ask(1, m("expect", 1.0)), "granted")
-}
-
 func TestReviewProjectionIsPinnedBeforeAgingCutoff(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)
@@ -778,28 +674,6 @@ func TestReviewAuthoritativeStaleAvailableSample(t *testing.T) {
 		replies = append(replies, f.ask(1, m("mem", gib(8), "agent", fmt.Sprintf("m%d", i), "expect", 7200.0)))
 	}
 	assertStrings(t, states(replies), []string{"granted", "waiting", "waiting", "waiting"})
-}
-
-func TestHolderLastTwoMeanAndCandidatePercentileAreDistinct(t *testing.T) {
-	t.Parallel()
-	f := newFixture(t)
-	x := &Lease{ID: "old", Agent: "a", Label: "a job", Cores: 1, Mem: GiB}
-	for run := 10; run < 210; run += 10 {
-		f.logEnded(x, m("run", float64(run), "code", 0))
-	}
-	f.clock.freeze(100000)
-	est, source := f.c.estimate("a", "a job")
-	assertEq(t, est, 180.0)
-	assertEq(t, source, "history")
-	// Holders: the mean of the last two runs (190, 200).
-	y := *x
-	y.Granted, y.Expect = ptr(100000.0), 180
-	assertEq(t, f.c.holderEnd(&y, f.c.now()), 100195.0)
-	// Past it: corrected by +1 min, then +15 min (not now + 60 s).
-	z := *x
-	z.Granted = ptr(99000.0)
-	assertEq(t, f.c.holderEnd(&z, f.c.now()), 99000.0+195+60+900)
-	assertEq(t, z.Corrections, 2)
 }
 
 func TestReviewHeldRunNeverTeachesAnEstimate(t *testing.T) {

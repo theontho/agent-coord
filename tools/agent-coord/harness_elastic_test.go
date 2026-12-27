@@ -55,6 +55,10 @@ func newEfix(t *testing.T) *efix {
 		Mono:         func() float64 { return f.mono },
 	})
 	f.c.stderr = func(string, ...any) {}
+	t.Cleanup(func() {
+		f.c.signalWG.Wait()
+		f.c.Flush()
+	})
 	return f
 }
 

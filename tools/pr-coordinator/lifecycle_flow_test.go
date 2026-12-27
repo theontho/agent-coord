@@ -1,7 +1,5 @@
 package prcoord
 
-// test_lifecycle_flow.py
-
 import (
 	"slices"
 	"testing"

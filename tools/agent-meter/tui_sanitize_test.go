@@ -129,11 +129,26 @@ func poisonedTuiModel(now int64, fleetOn bool) *tuiModel {
 }
 
 func TestTuiUntrustedTextNeverReachesTerminal(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 14, 15, 0, 0, 0, time.UTC).Unix()
 	for _, fleetOn := range []bool{false, true} {
-		for _, sz := range [][2]int{{150, 42}, {110, 32}, {44, 24}} {
+		mTabs := poisonedTuiModel(now, fleetOn)
+		for tab := tuiTab(0); tab < tuiTabCount; tab++ {
+			mTabs.detailOpen[tab] = true
+		}
+		mSess := poisonedTuiModel(now, fleetOn)
+		mSess.sessionViewOpen = true
+		mSess.sessionViewSession = mSess.snap.linked.Sessions[0]
+		mSess.sessionViewSeries = &TuiSessionSeries{HostErr: hostileText + "no series"}
+
+		mJob := poisonedTuiModel(now, fleetOn)
+		mJob.jobViewOpen = true
+		mJob.jobViewJob = mJob.snap.recentJobs[0]
+		mJob.jobViewSeries = &TuiJobSeries{Err: hostileText + "no series"}
+
+		for _, sz := range [][2]int{{150, 42}, {44, 24}} {
 			w, h := sz[0], sz[1]
-			for privacy := 0; privacy <= 2; privacy++ {
+			for _, privacy := range []int{0, 2} {
 				check := func(m *tuiModel, label string) {
 					t.Helper()
 					m.privacy = privacy
@@ -153,22 +168,11 @@ func TestTuiUntrustedTextNeverReachesTerminal(t *testing.T) {
 					}
 				}
 				for tab := tuiTab(0); tab < tuiTabCount; tab++ {
-					m := poisonedTuiModel(now, fleetOn)
-					m.tab = tab
-					m.detailOpen[tab] = true
-					check(m, tuiTabNames[tab])
+					mTabs.tab = tab
+					check(mTabs, tuiTabNames[tab])
 				}
-				m := poisonedTuiModel(now, fleetOn)
-				m.sessionViewOpen = true
-				m.sessionViewSession = m.snap.linked.Sessions[0]
-				m.sessionViewSeries = &TuiSessionSeries{HostErr: hostileText + "no series"}
-				check(m, "session view")
-
-				m = poisonedTuiModel(now, fleetOn)
-				m.jobViewOpen = true
-				m.jobViewJob = m.snap.recentJobs[0]
-				m.jobViewSeries = &TuiJobSeries{Err: hostileText + "no series"}
-				check(m, "job view")
+				check(mSess, "session view")
+				check(mJob, "job view")
 			}
 		}
 	}

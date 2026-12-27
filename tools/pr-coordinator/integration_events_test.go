@@ -47,23 +47,15 @@ func TestRunRecordsEventsWithoutWaitersAndCursorsSurviveRestarts(t *testing.T) {
 	service := readStartService(c)
 
 	c.Command("ask", "--machine", "worker", "first <alert>")
-	if _, ok := readDashboard(c, "page"); ok {
-		c.WaitUntil(func() bool { p, _ := readDashboard(c, "page"); return strings.Contains(p, "first &lt;alert&gt;") })
-		if p, _ := readDashboard(c, "page"); !strings.Contains(p, "last consumed never · 1 pending") {
-			t.Fatal("dashboard does not show the pending event")
-		}
-	} else {
-		t.Log("needs dashboard: page assertions skipped; waiting for the journal instead")
-		c.WaitUntil(func() bool {
-			data, _ := os.ReadFile(c.DataPath("events_journal.json"))
-			return strings.Contains(string(data), "first <alert>")
-		})
+	c.WaitUntil(func() bool { return strings.Contains(readDashboard(c, "page"), "first &lt;alert&gt;") })
+	if !strings.Contains(readDashboard(c, "page"), "last consumed never · 1 pending") {
+		t.Fatal("dashboard does not show the pending event")
 	}
 	first := readTake(c)
 	if len(first) != 1 || !strings.Contains(first[0].Message, "first <alert>") {
 		t.Fatal(first)
 	}
-	if p, ok := readDashboard(c, "page"); ok && !regexp.MustCompile(`last consumed \d{4}-\d{2}-\d{2}T[^<]+ · 0 pending`).MatchString(p) {
+	if !regexp.MustCompile(`last consumed \d{4}-\d{2}-\d{2}T[^<]+ · 0 pending`).MatchString(readDashboard(c, "page")) {
 		t.Fatal("dashboard does not show the consumed cursor")
 	}
 

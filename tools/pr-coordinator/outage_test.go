@@ -23,8 +23,8 @@ func TestTrainOutlastsAGitHubOutageWithoutStrikes(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			w := newTrainWorld(t)
 			w.checks = outage
-			w.onSleep[4] = func() { w.checks = func() (string, string, int) { return passingChecks, "", 0 } }
-			w.onSleep[5] = w.merged
+			w.onSleep[2] = func() { w.checks = func() (string, string, int) { return passingChecks, "", 0 } }
+			w.onSleep[3] = w.merged
 			got := w.land()
 			if got.Stage != "merged" || len(w.merges) != 1 || w.strikes() != 0 {
 				t.Fatalf("entry %q %q, merges %v, strikes %d", got.Stage, got.Note, w.merges, w.strikes())
@@ -40,7 +40,7 @@ func TestTrainAsksAfterALongOutageAndCanBeRetried(t *testing.T) {
 	passing := w.checks
 	w.checks = func() (string, string, int) { return "", "HTTP 503\n", 1 }
 	started := w.c.Clock.Now()
-	got := w.land()
+	got := w.landPause(20 * time.Minute)
 	if got.Stage != "blocked" || !strings.Contains(got.Note, "HTTP 503") || !strings.Contains(got.Note, "train retry") || w.strikes() != 0 {
 		t.Fatalf("entry %q %q, strikes %d", got.Stage, got.Note, w.strikes())
 	}

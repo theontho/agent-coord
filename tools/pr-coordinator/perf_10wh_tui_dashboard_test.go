@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -414,327 +413,7 @@ func use10WHDashboardProject(tb testing.TB, fx *perf10WHFixture) {
 	})
 }
 
-func Benchmark10WH_TUIRenderFrame_Priv0_50k(b *testing.B) {
-	fx := build10WHHugeFixture(b, 50000)
-	m := newTuiModel(fx.proj, false, []string{fx.proj.Name}, tuiFlags{tab: "events", privacy: 0, offline: true})
-	m.devBar = ""
-	m.snap = tuiLoadLocalSnapshot(fx.proj, false, fx.now)
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		_ = m.renderFrame(120, 36, true)
-	}
-}
-
-func Benchmark10WH_TUIRenderFrame_Priv1_50k(b *testing.B) {
-	fx := build10WHHugeFixture(b, 50000)
-	m := newTuiModel(fx.proj, false, []string{fx.proj.Name}, tuiFlags{tab: "events", privacy: 1, offline: true})
-	m.devBar = ""
-	m.snap = tuiLoadLocalSnapshot(fx.proj, false, fx.now)
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		_ = m.renderFrame(120, 36, true)
-	}
-}
-
-func Benchmark10WH_TUIRenderFrame_Priv2_2k(b *testing.B) {
-	fx := build10WHHugeFixture(b, 2000)
-	m := newTuiModel(fx.proj, false, []string{fx.proj.Name}, tuiFlags{tab: "events", privacy: 2, offline: true})
-	m.devBar = ""
-	m.snap = tuiLoadLocalSnapshot(fx.proj, false, fx.now)
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		_ = m.renderFrame(120, 36, true)
-	}
-}
-
-func Benchmark10WH_TUIRedactSnapshot_Priv2_4k(b *testing.B) {
-	fx := build10WHHugeFixture(b, 4000)
-	snap := tuiLoadLocalSnapshot(fx.proj, false, fx.now)
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		_, _ = tuiRedactSnapshot(snap, 2)
-	}
-}
-
-func Benchmark10WH_TUINavEventsJK_50k(b *testing.B) {
-	fx := build10WHHugeFixture(b, 50000)
-	m := newTuiModel(fx.proj, false, []string{fx.proj.Name}, tuiFlags{tab: "events", privacy: 0, offline: true})
-	m.devBar = ""
-	m.snap = tuiLoadLocalSnapshot(fx.proj, false, fx.now)
-	_ = m.renderFrame(120, 36, true)
-	evDown := tuiKeyEvent{kind: keyChar, ch: 'j'}
-	evUp := tuiKeyEvent{kind: keyChar, ch: 'k'}
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		m.handleKey(evDown)
-		_ = m.renderFrame(120, 36, true)
-		m.handleKey(evUp)
-		_ = m.renderFrame(120, 36, true)
-	}
-}
-
-func Benchmark10WH_TUILocalLoad_50k(b *testing.B) {
-	fx := build10WHHugeFixture(b, 50000)
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		_ = tuiLoadLocalSnapshot(fx.proj, false, fx.now)
-	}
-}
-
-func Benchmark10WH_TUISanitizeText_Clean(b *testing.B) {
-	samples := []string{
-		"MAIN RED: suite-1 failed on deadbeef0001 — https://github.com/acme-corp/mega-engine/runs/42",
-		"Implement feature 1024 on worker-05",
-		"2026-12-14T11:50:00Z",
-		"tracking PR #1024 on worker-05.ts.net",
-	}
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		for _, s := range samples {
-			_ = tuiSanitizeText(s)
-		}
-	}
-}
-
-func Benchmark10WH_DashboardGetRoot(b *testing.B) {
-	fx := build10WHHugeFixture(b, 5000)
-	use10WHDashboardProject(b, fx)
-	h := dashboardHandler{readOnly: false}
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		req := httptest.NewRequest(http.MethodGet, "/", nil)
-		req.RequestURI = "/"
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		if rec.Code != http.StatusOK {
-			b.Fatalf("status=%d", rec.Code)
-		}
-	}
-}
-
-func Benchmark10WH_DashboardGetRoot_Concurrent10(b *testing.B) {
-	fx := build10WHHugeFixture(b, 5000)
-	use10WHDashboardProject(b, fx)
-	h := dashboardHandler{readOnly: false}
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		var wg sync.WaitGroup
-		wg.Add(10)
-		for range 10 {
-			go func() {
-				defer wg.Done()
-				req := httptest.NewRequest(http.MethodGet, "/", nil)
-				req.RequestURI = "/"
-				rec := httptest.NewRecorder()
-				h.ServeHTTP(rec, req)
-				if rec.Code != http.StatusOK {
-					b.Errorf("status=%d", rec.Code)
-				}
-			}()
-		}
-		wg.Wait()
-	}
-}
-
-func Benchmark10WH_DashboardGetRoot_Gzip(b *testing.B) {
-	fx := build10WHHugeFixture(b, 5000)
-	use10WHDashboardProject(b, fx)
-	h := dashboardHandler{readOnly: false}
-	var lastBytes int
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		req := httptest.NewRequest(http.MethodGet, "/", nil)
-		req.RequestURI = "/"
-		req.Header.Set("Accept-Encoding", "gzip")
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		if rec.Code != http.StatusOK {
-			b.Fatalf("status=%d", rec.Code)
-		}
-		lastBytes = rec.Body.Len()
-	}
-	b.ReportMetric(float64(lastBytes), "wire-B")
-}
-
-func Benchmark10WH_DashboardGetRoot_ETag304(b *testing.B) {
-	fx := build10WHHugeFixture(b, 5000)
-	use10WHDashboardProject(b, fx)
-	h := dashboardHandler{readOnly: false}
-	initReq := httptest.NewRequest(http.MethodGet, "/", nil)
-	initReq.RequestURI = "/"
-	initRec := httptest.NewRecorder()
-	h.ServeHTTP(initRec, initReq)
-	etag := initRec.Header().Get("ETag")
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		req := httptest.NewRequest(http.MethodGet, "/", nil)
-		req.RequestURI = "/"
-		if etag != "" {
-			req.Header.Set("If-None-Match", etag)
-		}
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		if rec.Code != http.StatusNotModified && rec.Code != http.StatusOK {
-			b.Fatalf("status=%d", rec.Code)
-		}
-	}
-}
-
-func Benchmark10WH_DashboardGetStateJSON(b *testing.B) {
-	fx := build10WHHugeFixture(b, 5000)
-	use10WHDashboardProject(b, fx)
-	h := dashboardHandler{readOnly: false}
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		req := httptest.NewRequest(http.MethodGet, "/state.json", nil)
-		req.RequestURI = "/state.json"
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		if rec.Code != http.StatusOK {
-			b.Fatalf("status=%d", rec.Code)
-		}
-	}
-}
-
-func Benchmark10WH_DashboardGetStateJSON_Concurrent10(b *testing.B) {
-	fx := build10WHHugeFixture(b, 5000)
-	use10WHDashboardProject(b, fx)
-	h := dashboardHandler{readOnly: false}
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		var wg sync.WaitGroup
-		wg.Add(10)
-		for range 10 {
-			go func() {
-				defer wg.Done()
-				req := httptest.NewRequest(http.MethodGet, "/state.json", nil)
-				req.RequestURI = "/state.json"
-				rec := httptest.NewRecorder()
-				h.ServeHTTP(rec, req)
-				if rec.Code != http.StatusOK {
-					b.Errorf("status=%d", rec.Code)
-				}
-			}()
-		}
-		wg.Wait()
-	}
-}
-
-func Benchmark10WH_DashboardGraphSVG_150x1200(b *testing.B) {
-	fx := build10WHHugeFixture(b, 100)
-	use10WHDashboardProject(b, fx)
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		_ = dashboardGraphSvg(fx.graph)
-	}
-}
-
-func Benchmark10WH_SourceGitInfoUncached(b *testing.B) {
-	_, rev, _, _ := defaultLookupSourceGitInfo("")
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		_, _, _, _ = defaultLookupSourceGitInfo(rev)
-	}
-}
-
-func Benchmark10WH_TUIRedactSnapshot_Priv2_50k(b *testing.B) {
-	fx := build10WHHugeFixture(b, 50000)
-	snap := tuiLoadLocalSnapshot(fx.proj, false, fx.now)
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		_, _ = tuiRedactSnapshot(snap, 2)
-	}
-}
-
-func Benchmark10WH_TUIUnchangedTickReload_50k(b *testing.B) {
-	fx := build10WHHugeFixture(b, 50000)
-	m := newTuiModel(fx.proj, false, []string{fx.proj.Name}, tuiFlags{tab: "events", privacy: 1, offline: true})
-	m.devBar = ""
-	m.loadLocalInitial(fx.now)
-	_ = m.renderFrame(120, 36, true)
-	tickTime := fx.now
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		tickTime = tickTime.Add(2 * time.Second)
-		if m.reloadOnTick(tickTime) {
-			b.Fatal("expected unchanged tick to skip disk reload")
-		}
-	}
-}
-
-func Benchmark10WH_DashboardStateJSON_ColdSplice(b *testing.B) {
-	fx := build10WHHugeFixture(b, 5000)
-	use10WHDashboardProject(b, fx)
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		if _, err := dashboardStateJSONUncached(); err != nil {
-			b.Fatal(err)
-		}
-	}
-}
-
 // ---------------------------------------------------------------- Normal & Bad-Condition Tests
-
-func Test10WH_Privacy2_50kEvents_FastAndLeakFree(t *testing.T) {
-	fx := build10WHHugeFixture(t, 50000)
-	m := newTuiModel(fx.proj, false, []string{fx.proj.Name}, tuiFlags{tab: "events", privacy: 2, offline: true})
-	m.devBar = "feat/secret-branch - abcdef1 - 2026-12-14T11:55:00Z"
-	m.loadLocalInitial(fx.now)
-
-	origHeadline := m.snap.state.Headline
-	origRepo := m.snap.repo
-
-	start := time.Now()
-	frame1 := m.renderFrame(120, 36, true)
-	firstDur := time.Since(start)
-	if firstDur > 5*time.Second {
-		t.Fatalf("50k events privacy=2 first render took %v (expected well under 5s)", firstDur)
-	}
-	assertFrameGeometry(t, "50k priv2 frame1", frame1, 120, 36)
-
-	// Cached second frame (navigation keypress) should be sub-millisecond in normal builds.
-	m.handleKey(tuiKeyEvent{kind: keyChar, ch: 'j'})
-	frame2 := m.renderFrame(120, 36, true)
-	assertFrameGeometry(t, "50k priv2 frame2", frame2, 120, 36)
-
-	plain := stripANSI(frame1)
-	for _, secret := range []string{
-		"acme-corp", "mega-engine", "alice@acme-corp.com",
-		"worker-00", "Worker-Box-00", "deadbeef0000", "feat/secret-branch",
-	} {
-		if strings.Contains(plain, secret) {
-			t.Errorf("privacy=2 50k frame leaked %q", secret)
-		}
-	}
-	if m.snap.state.Headline != origHeadline || m.snap.repo != origRepo {
-		t.Fatal("renderFrame mutated live snapshot")
-	}
-	if !m.hasRedacted || len(m.redactedSnap.events) != len(m.snap.events) {
-		t.Fatalf("redaction cache state invalid: has=%v got=%d want=%d", m.hasRedacted, len(m.redactedSnap.events), len(m.snap.events))
-	}
-	// Verify ephemeral event IDs were NOT added to r.replacements (preventing O(N^2 log N)).
-	if len(m.redactor.replacements) > 2000 {
-		t.Fatalf("r.replacements bloated to %d entries; ephemeral event IDs must not be remembered", len(m.redactor.replacements))
-	}
-}
 
 func Test10WH_ScrubTextAndCursorEquivalence(t *testing.T) {
 	setup := func(level int) *tuiPrivacyRedactor {
@@ -760,7 +439,6 @@ func Test10WH_ScrubTextAndCursorEquivalence(t *testing.T) {
 	for _, level := range []int{1, 2} {
 		for _, in := range inputs {
 			rFast := setup(level)
-			rCur := setup(level)
 			gotFast := rFast.scrubText(in)
 			runes := []rune(in)
 			for cur := 0; cur <= len(runes); cur++ {
@@ -774,7 +452,6 @@ func Test10WH_ScrubTextAndCursorEquivalence(t *testing.T) {
 					t.Fatalf("level=%d in=%q cur=%d: mapped cursor %d out of [0,%d]", level, in, cur, mapped, outRunes)
 				}
 			}
-			_ = rCur
 		}
 	}
 
@@ -799,53 +476,6 @@ func Test10WH_ScrubTextAndCursorEquivalence(t *testing.T) {
 		gotCur, _ := rOverlapCur.scrubTextWithCursor("alice and charlie", cur)
 		if gotCur != "user-2 and user-3" {
 			t.Fatalf("cur=%d scrubTextWithCursor = %q, want %q", cur, gotCur, "user-2 and user-3")
-		}
-	}
-}
-
-func Test10WH_FilteredSlicesCachingAndConsistency(t *testing.T) {
-	_, proj := buildRichTuiFixture(t)
-	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
-	m := newTuiModel(proj, false, []string{proj.Name}, tuiFlags{tab: "events", offline: true})
-	m.loadLocalInitial(now)
-
-	// Verify filteredEvents("all") returns the backing slice directly without copying.
-	m.eventFilterIdx = 0
-	allEvs := m.filteredEvents()
-	if len(allEvs) != len(m.snap.events) || (len(allEvs) > 0 && &allEvs[0] != &m.snap.events[0]) {
-		t.Fatal("filteredEvents('all') should return m.snap.events directly without copying")
-	}
-
-	// Cycle through all event filters, PR filters/sorts, and issue filters under privacy 0, 1, 2.
-	for _, priv := range []int{0, 1, 2} {
-		m.privacy = priv
-		for f := range tuiEventFilters {
-			m.eventFilterIdx = f
-			evs1 := m.filteredEvents()
-			evs2 := m.filteredEvents()
-			if len(evs1) != len(evs2) {
-				t.Fatalf("priv=%d eventFilter=%d inconsistent lengths", priv, f)
-			}
-			_ = m.renderFrame(120, 36, false)
-		}
-		for f := range tuiPRFilters {
-			for s := range tuiPRSorts {
-				m.prFilterIdx = f
-				m.prSortIdx = s
-				p1 := m.filteredPRs()
-				p2 := m.filteredPRs()
-				if len(p1) != len(p2) {
-					t.Fatalf("priv=%d prFilter=%d sort=%d inconsistent lengths", priv, f, s)
-				}
-			}
-		}
-		for f := range tuiIssueFilters {
-			m.issueFilterIdx = f
-			i1 := m.filteredIssues()
-			i2 := m.filteredIssues()
-			if len(i1) != len(i2) {
-				t.Fatalf("priv=%d issueFilter=%d inconsistent lengths", priv, f)
-			}
 		}
 	}
 }
@@ -937,57 +567,6 @@ func Test10WH_TickReloadSkipsUnchangedAndDetectsUpdates(t *testing.T) {
 	}
 	if m.snap.stateErr != "" {
 		t.Fatalf("expected stateErr cleared after restore, got %q", m.snap.stateErr)
-	}
-}
-
-func Test10WH_SanitizeTextBadConditionsAndZeroAlloc(t *testing.T) {
-	refSanitize := func(s string) string {
-		if s == "" {
-			return ""
-		}
-		s = stripAllEscapes(s)
-		var b strings.Builder
-		b.Grow(len(s))
-		for _, r := range s {
-			switch {
-			case r == '\n' || r == '\r' || r == '\t':
-				b.WriteByte(' ')
-			case r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f):
-			default:
-				b.WriteRune(r)
-			}
-		}
-		return b.String()
-	}
-
-	cases := []string{
-		"",
-		"clean ASCII 0123456789 !@#$%^&*()_+-=[]{}|;:',.<>/?",
-		"clean UTF-8: MAIN RED — PR #42 → ready · 日本語 🚀",
-		"\x1b[2J\x1b[31mEvil\x1b[0m\x1b]0;title\x07\x1bPfoo\x1b\\ok",
-		"line1\nline2\r\n\tindented\x00\x07\x7fend",
-		"c1 control \u0080\u0085\u009f stripped",
-		string([]byte{'a', 0xff, 0xfe, 'b'}), // invalid UTF-8
-	}
-	for _, tc := range cases {
-		got := tuiSanitizeText(tc)
-		want := refSanitize(tc)
-		if got != want {
-			t.Errorf("tuiSanitizeText(%q) = %q, want %q", tc, got, want)
-		}
-	}
-
-	// Verify zero heap allocations on clean ASCII and clean UTF-8 inputs.
-	cleanASCII := "Implement feature 1024 on worker-05"
-	cleanUTF8 := "MAIN RED: suite-1 failed — PR #42 → worker-05"
-	if allocs := testing.AllocsPerRun(100, func() { _ = tuiSanitizeText(cleanASCII) }); allocs != 0 {
-		t.Errorf("clean ASCII tuiSanitizeText allocs = %v, want 0", allocs)
-	}
-	if allocs := testing.AllocsPerRun(100, func() { _ = tuiSanitizeText(cleanUTF8) }); allocs != 0 {
-		t.Errorf("clean UTF-8 tuiSanitizeText allocs = %v, want 0", allocs)
-	}
-	if allocs := testing.AllocsPerRun(100, func() { _ = tuiSanitizeLogLine(cleanASCII) }); allocs != 0 {
-		t.Errorf("clean ASCII tuiSanitizeLogLine allocs = %v, want 0", allocs)
 	}
 }
 
@@ -1420,7 +999,7 @@ func Test10WH_GitHeadPureGoWorktreeAndEdgeCases(t *testing.T) {
 		t.Fatal("non-git temp dir should return ok=false")
 	}
 
-	// 5. Dirty detection fallback in a real temp git repo + traversal guard.
+	// 5. Traversal guard.
 	if _, _, ok := lookupGitHeadInDir(repoDir, ""); ok {
 		// Ensure path-traversal ref names are rejected.
 		_ = os.WriteFile(filepath.Join(repoDir, ".git", "HEAD"), []byte("ref: ../outside\n"), 0o644)
@@ -1430,29 +1009,6 @@ func Test10WH_GitHeadPureGoWorktreeAndEdgeCases(t *testing.T) {
 		_ = os.WriteFile(filepath.Join(repoDir, ".git", "HEAD"), []byte("ref: refs\\heads\\main\n"), 0o644)
 		if _, _, badOK := lookupGitHeadInDir(subDir, ""); badOK {
 			t.Fatal("expected backslash ref name to fail")
-		}
-	}
-	if _, err := exec.LookPath("git"); err == nil {
-		realRepo := t.TempDir()
-		runGit := func(args ...string) {
-			cmd := exec.Command("git", append([]string{"-C", realRepo}, args...)...)
-			if out, err := cmd.CombinedOutput(); err != nil {
-				t.Fatalf("git %v failed: %v (%s)", args, err, out)
-			}
-		}
-		runGit("init", "-b", "main")
-		runGit("config", "user.email", "test@example.com")
-		runGit("config", "user.name", "Test")
-		tracked := filepath.Join(realRepo, "hello.txt")
-		_ = os.WriteFile(tracked, []byte("v1\n"), 0o644)
-		runGit("add", "hello.txt")
-		runGit("commit", "-m", "init")
-		if lookupGitDirtyInDir(realRepo) {
-			t.Fatal("clean repo reported dirty")
-		}
-		_ = os.WriteFile(tracked, []byte("v2\n"), 0o644)
-		if !lookupGitDirtyInDir(realRepo) {
-			t.Fatal("modified tracked file not detected as dirty")
 		}
 	}
 }

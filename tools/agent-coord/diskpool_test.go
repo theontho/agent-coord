@@ -308,6 +308,10 @@ func TestDiskPoolLeaseWaitCleanKeepRestartAndStatus(t *testing.T) {
 		Now:          func() float64 { return f.now },
 		Mono:         func() float64 { return f.mono },
 	})
+	t.Cleanup(func() {
+		restarted.signalWG.Wait()
+		restarted.Flush()
+	})
 	if restarted.State.DiskPool == nil || len(restarted.State.DiskPool.Slots) != 2 {
 		t.Fatalf("restarted coordinator lost DiskPool: %#v", restarted.State.DiskPool)
 	}

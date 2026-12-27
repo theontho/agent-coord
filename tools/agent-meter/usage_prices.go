@@ -7,7 +7,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -296,10 +295,6 @@ func (t *PriceTable) Apply(text, from string) error {
 	}
 	return nil
 }
-
-// snapshotSuffix is what may follow a listed model's name without making it a
-// different model: a release date, a build tag or a reasoning effort.
-var snapshotSuffix = regexp.MustCompile(`^(?:[-@:](?:20\d\d-\d\d-\d\d|\d{4,8}|v\d+(?::\d+)?|latest|preview(?:-\d\d-\d\d(?:\d\d)?)?|exp|experimental|none|minimal|low|medium|high|xhigh|max|thinking|reasoning))+$`)
 
 // entry finds the rates for model: its own entry or that of the snapshot it
 // names, else the longest "name*" entry. A sibling such as gpt-5-mini does not
