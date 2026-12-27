@@ -3,6 +3,7 @@ package main
 // Run-time predictions for holders (#3) and expected starts (#5).
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -534,4 +535,75 @@ func TestTinyJobsStopPassingAnOldHead(t *testing.T) {
 	assertEq(t, f.poll(late), "waiting")
 	short := f.ask(1, m("agent", "d", "expect", 60.0)) // ends before the head can start
 	assertEq(t, f.poll(short), "granted", f.lease(short).BackfillReason, f.lease(head).ProjectedStart)
+}
+
+func TestWaitKindsThresholdAndMerge(t *testing.T) {
+	f := newFixture(t)
+	req := &Lease{Asked: 100.0}
+	if got := f.c.waitKinds(req, 100.02); len(got) != 0 {
+		t.Fatalf("expected empty waitKinds below 0.05s, got %v", got)
+	}
+	if got := f.c.waitKinds(req, 100.1); got["line"] < 0.09 || len(got) != 1 {
+		t.Fatalf("expected line >= 0.09s, got %v", got)
+	}
+	req2 := &Lease{
+		Asked:      100.0,
+		WaitKinds:  map[string]float64{"cores": 0.03, "mem": 1.5},
+		WaitKindAt: &WaitKindAt{Kind: "cores", At: 105.0},
+	}
+	got := f.c.waitKinds(req2, 105.03)
+	if len(got) != 2 || got["cores"] < 0.059 || got["mem"] != 1.5 {
+		t.Fatalf("unexpected merged waitKinds: %v", got)
+	}
+}
+
+func TestWhyKindMatchesWhy(t *testing.T) {
+	f := newFixture(t)
+	f.clock.freeze(1000)
+	f.c.capacity = func() (float64, int64) { return 8, 16 * GiB }
+	f.ask(6, m("agent", "h", "label", "hold"))
+	f.setBusy(6)
+
+	req := &Lease{ID: "q1", Agent: "a", Cores: 4, Mem: 2 * GiB, Label: "job"}
+	wantKind, wantReason := f.c.why(req)
+	if wantKind != "cores" || wantReason == "" {
+		t.Fatalf("unexpected baseline why: (%q, %q)", wantKind, wantReason)
+	}
+	gotKind, gotReason := f.c.whyKind(req, "mem")
+	if gotKind != wantKind || gotReason != wantReason {
+		t.Fatalf("whyKind mismatch on kind change: got (%q, %q), want (%q, %q)", gotKind, gotReason, wantKind, wantReason)
+	}
+	sameKind, sameReason := f.c.whyKind(req, "cores")
+	if sameKind != "cores" || sameReason != "" {
+		t.Fatalf("whyKind on matching prevKind: got (%q, %q), want (\"cores\", \"\")", sameKind, sameReason)
+	}
+}
+
+func TestStatusVMsEmptyIsJSONArray(t *testing.T) {
+	assertVMsJSON := func(label string, status reply) {
+		t.Helper()
+		raw, err := json.Marshal(status)
+		if err != nil {
+			t.Fatalf("%s: marshal status: %v", label, err)
+		}
+		var got struct {
+			VMs json.RawMessage `json:"vms"`
+		}
+		if err := json.Unmarshal(raw, &got); err != nil {
+			t.Fatalf("%s: unmarshal status: %v", label, err)
+		}
+		if string(got.VMs) != "[]" {
+			t.Fatalf("%s: status vms JSON = %s, want []", label, got.VMs)
+		}
+	}
+
+	f := newFixture(t)
+	assertVMsJSON("no VMs", f.c.Handle(m("op", "status")))
+
+	f.vms = []VM{{PID: os.Getpid(), Name: "vm", Cores: 2, Mem: GiB}}
+	f.c.Tick()
+	held := f.c.Handle(m("op", "acquire", "agent", "vm", "pid", float64(os.Getpid()),
+		"cores", 2.0, "mem", gib(1), "label", "vm", "running", true))
+	assertEq(t, held["state"], any("granted"))
+	assertVMsJSON("all VMs leased", f.c.Handle(m("op", "status")))
 }

@@ -122,21 +122,35 @@ func (c *Coordinator) noteKind(req *Lease, kind string, now float64) {
 // waitKinds is seconds req has waited per reason so far (time before its
 // first reason counts as "line").
 func (c *Coordinator) waitKinds(req *Lease, now float64) map[string]float64 {
-	kinds := map[string]float64{}
+	var curKind string
+	var curAt float64
+	hasCur := false
+	if req.WaitKindAt != nil {
+		curKind, curAt, hasCur = req.WaitKindAt.Kind, req.WaitKindAt.At, true
+	} else if len(req.WaitKinds) == 0 {
+		curKind, curAt, hasCur = "line", req.Asked, true
+	}
+	curDelta := 0.0
+	if hasCur {
+		curDelta = math.Max(0, now-curAt)
+	}
+	if len(req.WaitKinds) == 0 && (!hasCur || curDelta < 0.05) {
+		return nil
+	}
+	kinds := make(map[string]float64, len(req.WaitKinds)+1)
 	for k, v := range req.WaitKinds {
 		kinds[k] = v
 	}
-	current := req.WaitKindAt
-	if current == nil && len(kinds) == 0 {
-		current = &WaitKindAt{"line", req.Asked}
-	}
-	if current != nil {
-		kinds[current.Kind] += math.Max(0, now-current.At)
+	if hasCur {
+		kinds[curKind] += curDelta
 	}
 	for k, v := range kinds {
 		if v < 0.05 {
 			delete(kinds, k)
 		}
+	}
+	if len(kinds) == 0 {
+		return nil
 	}
 	return kinds
 }
@@ -942,17 +956,17 @@ func (c *Coordinator) easyCached(req, head *Lease, cache *admitCache) (bool, str
 		for _, holder := range fitHolders {
 			single[0] = holder
 			if !c.projectedFitCached(head, single[:], req, cache) {
-				return false, fmt.Sprintf("backfill held: would delay %s after an overdue holder ends", head.ID)
+				return false, "backfill held: would delay " + head.ID + " after an overdue holder ends"
 			}
 		}
 	}
 	if now+expectOf(req) <= *start {
-		return true, fmt.Sprintf("backfilled: expected end before %s projected start", head.ID)
+		return true, "backfilled: expected end before " + head.ID + " projected start"
 	}
 	if c.projectedFitCached(head, ending, req, cache) {
-		return true, fmt.Sprintf("backfilled: leaves capacity for %s projected start", head.ID)
+		return true, "backfilled: leaves capacity for " + head.ID + " projected start"
 	}
-	return false, fmt.Sprintf("backfill held: would delay %s projected start", head.ID)
+	return false, "backfill held: would delay " + head.ID + " projected start"
 }
 
 func (c *Coordinator) backfillCached(head *Lease, cache *admitCache) bool {
@@ -976,7 +990,7 @@ func (c *Coordinator) backfillCached(head *Lease, cache *admitCache) bool {
 	}
 	for _, req := range candidates {
 		req.BackfillReason, req.BackfillHead, req.ShortPass = "", "", false
-		kind, reason := c.why(req)
+		kind, reason := c.whyKind(req, req.ReasonKind)
 		// A backfilled request starts at its MIN: shrink others only for that.
 		req.atMin = true
 		if isCPUWait(kind) && c.preempt(req, func() bool { return c.mayPassCached(req, nil) }) {
