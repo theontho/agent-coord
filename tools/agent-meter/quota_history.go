@@ -6,6 +6,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -18,15 +20,18 @@ import (
 )
 
 const (
-	quotaHistoryFileName         = "quota-history.jsonl"
-	quotaHistoryRetentionSec     = int64(90 * 86400) // 90 days
-	quotaHistoryMaxBytes         = int64(4 * 1024 * 1024)
-	quotaHistoryHeartbeatSec     = int64(900) // 15 minutes
-	quotaHistoryPeerDupWindowSec = int64(60)  // skip peer-borrowed @ duplicate within 60s of direct sample
-	quotaHistoryMinDeltaPct      = 0.1
-	quotaHistoryResetAdvanceSec  = int64(120)
-	quotaHistoryDaemonInterval   = 10 * time.Minute
-	quotaHistoryFetchTimeout     = 6 * time.Second
+	quotaHistoryFileName           = "quota-history.jsonl"
+	quotaHistoryRetentionSec       = int64(90 * 86400) // 90 days
+	quotaHistoryMaxBytes           = int64(4 * 1024 * 1024)
+	quotaHistoryHeartbeatSec       = int64(900) // 15 minutes
+	quotaHistoryPeerDupWindowSec   = int64(60)  // skip peer-borrowed @ duplicate within 60s of direct sample
+	quotaHistoryMinDeltaPct        = 0.1
+	quotaHistoryResetAdvanceSec    = int64(120)
+	quotaHistoryDaemonInterval     = 10 * time.Minute
+	quotaHistoryFetchTimeout       = 6 * time.Second
+	quotaHistoryTailSidecarVersion = 1
+	quotaHistorySeekMinBytes       = int64(64 * 1024)
+	quotaHistorySeekMarginSec      = int64(86400)
 )
 
 // QuotaHistoryPoint is one persisted time-series sample of an account quota
@@ -105,6 +110,8 @@ type quotaHistoryTailState struct {
 	size         int64
 	modTimeNano  int64
 	firstTS      int64
+	lastMaxTS    int64
+	ordered      bool
 	lastBySeries map[string]QuotaHistoryPoint
 	lastDirectTS map[string]int64
 }
@@ -258,34 +265,75 @@ func acquireQuotaHistoryFileLock(path string) (func(), error) {
 	}
 }
 
-func loadQuotaHistoryTailLocked(path string) *quotaHistoryTailState {
-	info, err := os.Stat(path)
-	if err != nil {
-		st := &quotaHistoryTailState{
-			path:         path,
-			lastBySeries: map[string]QuotaHistoryPoint{},
-			lastDirectTS: map[string]int64{},
-		}
-		quotaHistoryTail[path] = st
-		return st
+type quotaHistoryTailSidecar struct {
+	Version      int                          `json:"version"`
+	Size         int64                        `json:"size"`
+	ModTimeNano  int64                        `json:"mod_time_nano"`
+	HeadHash     uint64                       `json:"head_hash,omitempty"`
+	TailHash     uint64                       `json:"tail_hash,omitempty"`
+	FirstTS      int64                        `json:"first_ts"`
+	LastMaxTS    int64                        `json:"last_max_ts,omitempty"`
+	Ordered      bool                         `json:"ordered,omitempty"`
+	LastBySeries map[string]QuotaHistoryPoint `json:"last_by_series"`
+	LastDirectTS map[string]int64             `json:"last_direct_ts"`
+}
+
+func quotaHistoryTailSidecarPath(path string) string {
+	if strings.HasSuffix(path, ".jsonl") {
+		return strings.TrimSuffix(path, ".jsonl") + ".tail.json"
 	}
-	if cached, ok := quotaHistoryTail[path]; ok && cached.size == info.Size() && cached.modTimeNano == info.ModTime().UnixNano() {
-		return cached
+	return path + ".tail.json"
+}
+
+func hashQuotaFileBoundary(f *os.File, upToSize int64) (headHash, tailHash uint64) {
+	if f == nil || upToSize <= 0 {
+		return 0, 0
 	}
-	st := &quotaHistoryTailState{
-		path:         path,
-		size:         info.Size(),
-		modTimeNano:  info.ModTime().UnixNano(),
-		lastBySeries: map[string]QuotaHistoryPoint{},
-		lastDirectTS: map[string]int64{},
+	var headBuf [256]byte
+	hn := int(min(upToSize, int64(len(headBuf))))
+	if n, err := f.ReadAt(headBuf[:hn], 0); n > 0 && (err == nil || err == io.EOF) {
+		h := fnv.New64a()
+		_, _ = h.Write(headBuf[:n])
+		headHash = h.Sum64()
 	}
-	f, err := os.Open(path)
-	if err != nil {
-		quotaHistoryTail[path] = st
-		return st
+	var tailBuf [64]byte
+	tn := int(min(upToSize, int64(len(tailBuf))))
+	if n, err := f.ReadAt(tailBuf[:tn], upToSize-int64(tn)); n > 0 && (err == nil || err == io.EOF) {
+		h := fnv.New64a()
+		_, _ = h.Write(tailBuf[:n])
+		tailHash = h.Sum64()
 	}
-	defer f.Close()
-	sc := bufio.NewScanner(f)
+	return headHash, tailHash
+}
+
+func saveQuotaHistoryTailSidecar(path string, st *quotaHistoryTailState) {
+	if path == "" || st == nil || st.size <= 0 {
+		return
+	}
+	var headHash, tailHash uint64
+	if f, err := os.Open(path); err == nil {
+		headHash, tailHash = hashQuotaFileBoundary(f, st.size)
+		_ = f.Close()
+	}
+	sc := quotaHistoryTailSidecar{
+		Version:      quotaHistoryTailSidecarVersion,
+		Size:         st.size,
+		ModTimeNano:  st.modTimeNano,
+		HeadHash:     headHash,
+		TailHash:     tailHash,
+		FirstTS:      st.firstTS,
+		LastMaxTS:    st.lastMaxTS,
+		Ordered:      st.ordered,
+		LastBySeries: st.lastBySeries,
+		LastDirectTS: st.lastDirectTS,
+	}
+	if raw, err := json.Marshal(sc); err == nil {
+		_ = atomicWriteFile(quotaHistoryTailSidecarPath(path), raw, 0o600)
+	}
+}
+
+func scanQuotaHistoryTailFromReader(r io.Reader, st *quotaHistoryTailState) {
+	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for sc.Scan() {
 		line := bytes.TrimSpace(sc.Bytes())
@@ -299,6 +347,12 @@ func loadQuotaHistoryTailLocked(path string) *quotaHistoryTailState {
 		if st.firstTS == 0 || pt.TS < st.firstTS {
 			st.firstTS = pt.TS
 		}
+		if st.ordered && pt.TS < st.lastMaxTS {
+			st.ordered = false
+		}
+		if pt.TS > st.lastMaxTS {
+			st.lastMaxTS = pt.TS
+		}
 		sKey := quotaHistorySeriesKey(pt.Provider, pt.Name, pt.Account, pt.Plan, pt.Window)
 		if prev, ok := st.lastBySeries[sKey]; !ok || pt.TS >= prev.TS {
 			st.lastBySeries[sKey] = pt
@@ -310,6 +364,113 @@ func loadQuotaHistoryTailLocked(path string) *quotaHistoryTailState {
 			}
 		}
 	}
+}
+
+func loadQuotaHistoryTailLocked(path string) *quotaHistoryTailState {
+	info, err := os.Stat(path)
+	if err != nil {
+		st := &quotaHistoryTailState{
+			path:         path,
+			ordered:      true,
+			lastBySeries: map[string]QuotaHistoryPoint{},
+			lastDirectTS: map[string]int64{},
+		}
+		quotaHistoryTail[path] = st
+		return st
+	}
+	if info.Size() == 0 {
+		_ = os.Remove(quotaHistoryTailSidecarPath(path))
+		st := &quotaHistoryTailState{
+			path:         path,
+			size:         0,
+			modTimeNano:  info.ModTime().UnixNano(),
+			ordered:      true,
+			lastBySeries: map[string]QuotaHistoryPoint{},
+			lastDirectTS: map[string]int64{},
+		}
+		quotaHistoryTail[path] = st
+		return st
+	}
+	if cached, ok := quotaHistoryTail[path]; ok && cached.size == info.Size() && cached.modTimeNano == info.ModTime().UnixNano() {
+		return cached
+	}
+
+	// Fast path: load persisted tail sidecar validated against file size, mtime,
+	// and head/tail boundary hashes (or incremental seek from cached size when
+	// boundary hashes confirm a pure append).
+	if raw, serr := os.ReadFile(quotaHistoryTailSidecarPath(path)); serr == nil {
+		var sc quotaHistoryTailSidecar
+		if json.Unmarshal(raw, &sc) == nil && sc.Version == quotaHistoryTailSidecarVersion && sc.HeadHash != 0 {
+			if sc.LastBySeries == nil {
+				sc.LastBySeries = map[string]QuotaHistoryPoint{}
+			}
+			if sc.LastDirectTS == nil {
+				sc.LastDirectTS = map[string]int64{}
+			}
+			if sc.Size == info.Size() && sc.ModTimeNano == info.ModTime().UnixNano() {
+				if f, oerr := os.Open(path); oerr == nil {
+					hh, th := hashQuotaFileBoundary(f, sc.Size)
+					_ = f.Close()
+					if hh == sc.HeadHash && th == sc.TailHash {
+						st := &quotaHistoryTailState{
+							path:         path,
+							size:         info.Size(),
+							modTimeNano:  info.ModTime().UnixNano(),
+							firstTS:      sc.FirstTS,
+							lastMaxTS:    sc.LastMaxTS,
+							ordered:      sc.Ordered,
+							lastBySeries: sc.LastBySeries,
+							lastDirectTS: sc.LastDirectTS,
+						}
+						quotaHistoryTail[path] = st
+						return st
+					}
+				}
+			}
+			if sc.Size > 0 && sc.Size < info.Size() {
+				if f, oerr := os.Open(path); oerr == nil {
+					hh, th := hashQuotaFileBoundary(f, sc.Size)
+					if hh == sc.HeadHash && th == sc.TailHash {
+						if _, seekErr := f.Seek(sc.Size, io.SeekStart); seekErr == nil {
+							st := &quotaHistoryTailState{
+								path:         path,
+								size:         info.Size(),
+								modTimeNano:  info.ModTime().UnixNano(),
+								firstTS:      sc.FirstTS,
+								lastMaxTS:    sc.LastMaxTS,
+								ordered:      sc.Ordered,
+								lastBySeries: sc.LastBySeries,
+								lastDirectTS: sc.LastDirectTS,
+							}
+							scanQuotaHistoryTailFromReader(f, st)
+							_ = f.Close()
+							saveQuotaHistoryTailSidecar(path, st)
+							quotaHistoryTail[path] = st
+							return st
+						}
+					}
+					_ = f.Close()
+				}
+			}
+		}
+	}
+
+	st := &quotaHistoryTailState{
+		path:         path,
+		size:         info.Size(),
+		modTimeNano:  info.ModTime().UnixNano(),
+		ordered:      true,
+		lastBySeries: map[string]QuotaHistoryPoint{},
+		lastDirectTS: map[string]int64{},
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		quotaHistoryTail[path] = st
+		return st
+	}
+	defer f.Close()
+	scanQuotaHistoryTailFromReader(f, st)
+	saveQuotaHistoryTailSidecar(path, st)
 	quotaHistoryTail[path] = st
 	return st
 }
@@ -454,6 +615,10 @@ func RecordQuotaHistory(stateDir string, accounts []AccountQuota, host string, n
 		return 0, nil
 	}
 
+	sort.SliceStable(batch, func(i, j int) bool {
+		return batch[i].TS < batch[j].TS
+	})
+
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		delete(quotaHistoryTail, path)
 		return 0, err
@@ -466,6 +631,12 @@ func RecordQuotaHistory(stateDir string, accounts []AccountQuota, host string, n
 		}
 		buf.Write(enc)
 		buf.WriteByte('\n')
+		if st.ordered && pt.TS < st.lastMaxTS {
+			st.ordered = false
+		}
+		if pt.TS > st.lastMaxTS {
+			st.lastMaxTS = pt.TS
+		}
 	}
 	if buf.Len() == 0 {
 		return 0, nil
@@ -492,6 +663,8 @@ func RecordQuotaHistory(stateDir string, accounts []AccountQuota, host string, n
 		st.modTimeNano = info.ModTime().UnixNano()
 		if st.size > quotaHistoryMaxBytes || (st.firstTS > 0 && now-st.firstTS > quotaHistoryRetentionSec) {
 			_ = pruneQuotaHistoryLocked(path, now, quotaHistoryRetentionSec, quotaHistoryMaxBytes)
+		} else {
+			saveQuotaHistoryTailSidecar(path, st)
 		}
 	} else {
 		delete(quotaHistoryTail, path)
@@ -568,6 +741,7 @@ func pruneQuotaHistoryLocked(path string, now, retentionSec, maxBytes int64) err
 	out.Grow(int(totalBytes))
 	st := &quotaHistoryTailState{
 		path:         path,
+		ordered:      true,
 		lastBySeries: map[string]QuotaHistoryPoint{},
 		lastDirectTS: map[string]int64{},
 	}
@@ -576,6 +750,9 @@ func pruneQuotaHistoryLocked(path string, now, retentionSec, maxBytes int64) err
 		pt := item.pt
 		if st.firstTS == 0 || pt.TS < st.firstTS {
 			st.firstTS = pt.TS
+		}
+		if pt.TS > st.lastMaxTS {
+			st.lastMaxTS = pt.TS
 		}
 		sKey := quotaHistorySeriesKey(pt.Provider, pt.Name, pt.Account, pt.Plan, pt.Window)
 		if prev, ok := st.lastBySeries[sKey]; !ok || pt.TS >= prev.TS {
@@ -597,6 +774,7 @@ func pruneQuotaHistoryLocked(path string, now, retentionSec, maxBytes int64) err
 		st.size = info.Size()
 		st.modTimeNano = info.ModTime().UnixNano()
 		quotaHistoryTail[path] = st
+		saveQuotaHistoryTailSidecar(path, st)
 	} else {
 		delete(quotaHistoryTail, path)
 	}
@@ -648,6 +826,219 @@ func matchesQuotaHistoryQuery(pt QuotaHistoryPoint, opts QuotaHistoryQuery) bool
 	return true
 }
 
+// extractQuotaLineTS extracts the integer "ts" field from a raw JSONL line
+// without allocating. Returns (0, false) if absent or non-standard so callers
+// fall back to json.Unmarshal cleanly.
+func extractQuotaLineTS(line []byte) (int64, bool) {
+	b := bytes.TrimSpace(line)
+	if len(b) < 8 || b[0] != '{' {
+		return 0, false
+	}
+	var i int
+	// O(1) fast path: json.Marshal(QuotaHistoryPoint) always writes {"ts": first.
+	if bytes.HasPrefix(b, []byte(`{"ts":`)) {
+		i = len(`{"ts":`)
+	} else {
+		idx := bytes.Index(b, []byte(`"ts":`))
+		if idx <= 0 {
+			return 0, false
+		}
+		prev := b[idx-1]
+		if prev != '{' && prev != ',' && prev != ' ' && prev != '\t' {
+			return 0, false
+		}
+		i = idx + len(`"ts":`)
+	}
+	for i < len(b) && (b[i] == ' ' || b[i] == '\t') {
+		i++
+	}
+	start := i
+	var n int64
+	for i < len(b) && b[i] >= '0' && b[i] <= '9' {
+		n = n*10 + int64(b[i]-'0')
+		i++
+		if i-start > 18 {
+			return 0, false
+		}
+	}
+	if i == start || i >= len(b) {
+		return 0, false
+	}
+	c := b[i]
+	if c != ',' && c != '}' && c != ' ' && c != '\t' {
+		return 0, false
+	}
+	return n, n > 0
+}
+
+// extractQuotaLineASCIIField locates a plain unescaped JSON string field
+// (e.g. `"provider":"`) in line without allocating. Returns ok=false if the
+// value contains backslash escapes or formatting doesn't match, causing the
+// caller to fall back safely to json.Unmarshal.
+func extractQuotaLineASCIIField(line, needle []byte) ([]byte, bool) {
+	idx := bytes.Index(line, needle)
+	if idx <= 0 {
+		return nil, false
+	}
+	prev := line[idx-1]
+	if prev != '{' && prev != ',' && prev != ' ' && prev != '\t' {
+		return nil, false
+	}
+	start := idx + len(needle)
+	end := start
+	for end < len(line) {
+		c := line[end]
+		if c == '"' {
+			return line[start:end], true
+		}
+		if c == '\\' {
+			return nil, false
+		}
+		end++
+	}
+	return nil, false
+}
+
+func asciiEqualFoldBytes(a []byte, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		ca, cb := a[i], b[i]
+		if ca >= 0x80 || cb >= 0x80 {
+			return strings.EqualFold(string(a), b)
+		}
+		if ca >= 'A' && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if cb >= 'A' && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca != cb {
+			return false
+		}
+	}
+	return true
+}
+
+// findQuotaHistorySeekOffset binary-searches quota-history.jsonl by byte offset
+// on "ts" with a 24h backward safety margin. Verifies timestamp monotonicity
+// across checkpoints and pivots, falling back cleanly to 0 on out-of-order files.
+func findQuotaHistorySeekOffset(f *os.File, fileSize, sinceTS int64) int64 {
+	if sinceTS <= 0 || fileSize <= quotaHistorySeekMinBytes {
+		return 0
+	}
+	targetTS := sinceTS - quotaHistorySeekMarginSec
+	if targetTS <= 0 {
+		return 0
+	}
+
+	var buf [8192]byte
+	probeTSAt := func(off int64) (lineOff int64, ts int64, ok bool) {
+		if off < 0 {
+			off = 0
+		}
+		if off >= fileSize {
+			return 0, 0, false
+		}
+		n, err := f.ReadAt(buf[:], off)
+		if n <= 0 || (err != nil && err != io.EOF) {
+			return 0, 0, false
+		}
+		chunk := buf[:n]
+		pos := 0
+		if off > 0 {
+			nl := bytes.IndexByte(chunk, '\n')
+			if nl < 0 || nl+1 >= len(chunk) {
+				return 0, 0, false
+			}
+			pos = nl + 1
+		}
+		for tries := 0; tries < 16 && pos < len(chunk); tries++ {
+			nl := bytes.IndexByte(chunk[pos:], '\n')
+			var line []byte
+			nextPos := len(chunk)
+			if nl >= 0 {
+				line = chunk[pos : pos+nl]
+				nextPos = pos + nl + 1
+			} else {
+				line = chunk[pos:]
+			}
+			if t, valid := extractQuotaLineTS(line); valid {
+				return off + int64(pos), t, true
+			}
+			pos = nextPos
+		}
+		return 0, 0, false
+	}
+
+	_, firstTS, okFirst := probeTSAt(0)
+	if !okFirst || targetTS <= firstTS {
+		return 0
+	}
+	// Verify monotonicity across 5 evenly-spaced checkpoints (0, 1/4, 1/2, 3/4, near-end).
+	prevTS := firstTS
+	var lastTS int64
+	checkpoints := [4]int64{
+		fileSize / 4,
+		fileSize / 2,
+		(fileSize * 3) / 4,
+		max(int64(0), fileSize-int64(len(buf))),
+	}
+	for _, cp := range checkpoints {
+		_, cpTS, ok := probeTSAt(cp)
+		if !ok {
+			return 0
+		}
+		if cpTS < prevTS {
+			return 0
+		}
+		prevTS = cpTS
+		lastTS = cpTS
+	}
+
+	lo := int64(0)
+	hi := fileSize
+	for hi-lo > 4096 {
+		mid := lo + (hi-lo)/2
+		lineOff, midTS, ok := probeTSAt(mid)
+		if !ok {
+			hi = mid
+			continue
+		}
+		if midTS < firstTS || midTS > lastTS {
+			// Out-of-order pivot detected: fall back to full scan from byte 0.
+			return 0
+		}
+		if midTS < targetTS {
+			if lineOff <= lo {
+				break
+			}
+			lo = lineOff
+		} else {
+			hi = mid
+		}
+	}
+	return lo
+}
+
+func quotaHistoryCompleteOrderingVerified(f *os.File, path string, info os.FileInfo) bool {
+	if f == nil || info == nil || info.Size() <= 0 {
+		return false
+	}
+	raw, err := os.ReadFile(quotaHistoryTailSidecarPath(path))
+	if err != nil {
+		return false
+	}
+	var sc quotaHistoryTailSidecar
+	if json.Unmarshal(raw, &sc) != nil || sc.Version != quotaHistoryTailSidecarVersion ||
+		!sc.Ordered || sc.HeadHash == 0 || sc.Size != info.Size() || sc.ModTimeNano != info.ModTime().UnixNano() {
+		return false
+	}
+	hh, th := hashQuotaFileBoundary(f, info.Size())
+	return hh == sc.HeadHash && th == sc.TailHash
+}
+
 // LoadQuotaHistory reads and filters quota history points from
 // <stateDir>/quota-history.jsonl, returning them sorted chronologically by TS.
 // Missing history files return (nil, nil).
@@ -662,6 +1053,25 @@ func LoadQuotaHistory(stateDir string, opts QuotaHistoryQuery) ([]QuotaHistoryPo
 	}
 	defer f.Close()
 
+	if opts.SinceTS > 0 {
+		if info, statErr := f.Stat(); statErr == nil && info.Size() > quotaHistorySeekMinBytes &&
+			quotaHistoryCompleteOrderingVerified(f, path, info) {
+			if seekOff := findQuotaHistorySeekOffset(f, info.Size(), opts.SinceTS); seekOff > 0 {
+				_, _ = f.Seek(seekOff, io.SeekStart)
+			}
+		}
+	}
+
+	var provFilters []string
+	if strings.TrimSpace(opts.Provider) != "" {
+		for _, part := range strings.Split(opts.Provider, ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				provFilters = append(provFilters, p)
+			}
+		}
+	}
+	winFilter := strings.TrimSpace(opts.Window)
+
 	var pts []QuotaHistoryPoint
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
@@ -669,6 +1079,35 @@ func LoadQuotaHistory(stateDir string, opts QuotaHistoryQuery) ([]QuotaHistoryPo
 		raw := bytes.TrimSpace(sc.Bytes())
 		if len(raw) == 0 {
 			continue
+		}
+		// Raw-byte TS / Provider / Window prefilter skips non-matching lines before json.Unmarshal.
+		if opts.SinceTS > 0 || opts.UntilTS > 0 {
+			if ts, ok := extractQuotaLineTS(raw); ok {
+				if (opts.SinceTS > 0 && ts < opts.SinceTS) || (opts.UntilTS > 0 && ts > opts.UntilTS) {
+					continue
+				}
+			}
+		}
+		if len(provFilters) > 0 {
+			if pv, ok := extractQuotaLineASCIIField(raw, []byte(`"provider":"`)); ok {
+				matched := false
+				for _, pf := range provFilters {
+					if asciiEqualFoldBytes(pv, pf) {
+						matched = true
+						break
+					}
+				}
+				if !matched {
+					continue
+				}
+			}
+		}
+		if winFilter != "" {
+			if wv, ok := extractQuotaLineASCIIField(raw, []byte(`"window":"`)); ok {
+				if !asciiEqualFoldBytes(wv, winFilter) {
+					continue
+				}
+			}
 		}
 		var pt QuotaHistoryPoint
 		if json.Unmarshal(raw, &pt) != nil || pt.TS <= 0 || pt.Provider == "" || pt.Window == "" {

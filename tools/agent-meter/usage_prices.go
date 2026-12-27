@@ -38,6 +38,8 @@ type priceExactKey struct {
 type PriceTable struct {
 	Models              []priceEntry
 	exact               map[priceExactKey]int
+	byKey               map[priceExactKey]int
+	wildcards           map[string][]int
 	Long                map[string]longPriceTier
 	CopilotUSDPerCredit float64
 	WebSearchUSD        float64
@@ -57,6 +59,8 @@ type PriceExtra struct {
 func defaultPriceTable() *PriceTable {
 	t := &PriceTable{
 		exact:               map[priceExactKey]int{},
+		byKey:               map[priceExactKey]int{},
+		wildcards:           map[string][]int{},
 		Long:                map[string]longPriceTier{},
 		CopilotUSDPerCredit: 0.01,
 		WebSearchUSD:        0.01,
@@ -65,6 +69,18 @@ func defaultPriceTable() *PriceTable {
 	}
 	_ = t.Apply(defaultPricesTOML, "defaults")
 	return t
+}
+
+func statPriceTableFiles(configDir, catalogPath string) (pricesInfo, catalogInfo os.FileInfo) {
+	dir := configDir
+	if dir == "" {
+		dir = filepath.Dir(ConfigFile)
+	}
+	pricesInfo, _ = os.Stat(filepath.Join(dir, "prices.toml"))
+	if catalogPath != "" {
+		catalogInfo, _ = os.Stat(catalogPath)
+	}
+	return pricesInfo, catalogInfo
 }
 
 func loadPriceTable(configDir string) *PriceTable {
@@ -103,22 +119,36 @@ func (t *PriceTable) setModelPrice(provider, model string, rates PriceRates, fro
 	}
 	np := normalizeProvider(provider)
 	isExact := !strings.HasSuffix(nk, "*")
-	for j := range t.Models {
-		if t.Models[j].provider == np && t.Models[j].model == nk {
-			t.Models[j] = priceEntry{provider: np, model: nk, rates: rates, from: from}
-			if isExact && t.exact != nil {
-				t.exact[priceExactKey{np, nk}] = j
-			}
-			return
+	key := priceExactKey{np, nk}
+	if t.byKey == nil {
+		t.byKey = make(map[priceExactKey]int, len(t.Models)+8)
+		for j, e := range t.Models {
+			t.byKey[priceExactKey{e.provider, e.model}] = j
 		}
+	}
+	if j, ok := t.byKey[key]; ok && j < len(t.Models) {
+		t.Models[j] = priceEntry{provider: np, model: nk, rates: rates, from: from}
+		if isExact {
+			if t.exact == nil {
+				t.exact = map[priceExactKey]int{}
+			}
+			t.exact[key] = j
+		}
+		return
 	}
 	idx := len(t.Models)
 	t.Models = append(t.Models, priceEntry{provider: np, model: nk, rates: rates, from: from})
+	t.byKey[key] = idx
 	if isExact {
 		if t.exact == nil {
 			t.exact = map[priceExactKey]int{}
 		}
-		t.exact[priceExactKey{np, nk}] = idx
+		t.exact[key] = idx
+	} else {
+		if t.wildcards == nil {
+			t.wildcards = map[string][]int{}
+		}
+		t.wildcards[np] = append(t.wildcards[np], idx)
 	}
 }
 
@@ -285,33 +315,194 @@ func (t *PriceTable) entryFor(provider, model string) (priceEntry, bool) {
 	return t.entryForNorm(normalizeProvider(provider), nm)
 }
 
-func (t *PriceTable) entryForNorm(np, nm string) (priceEntry, bool) {
-	matchProvider := func(wantProv string) (priceEntry, bool) {
-		if t.exact != nil {
-			if idx, ok := t.exact[priceExactKey{wantProv, nm}]; ok && idx < len(t.Models) {
-				return t.Models[idx], true
+// matchSnapshotSuffix is a zero-allocation equivalent of snapshotSuffix.MatchString:
+// ^(?:[-@:](?:20\d\d-\d\d-\d\d|\d{4,8}|v\d+(?::\d+)?|latest|preview(?:-\d\d-\d\d(?:\d\d)?)?|exp|experimental|none|minimal|low|medium|high|xhigh|max|thinking|reasoning))+$
+func matchSnapshotSuffix(s string) bool {
+	if len(s) < 2 {
+		return false
+	}
+	isDigit := func(b byte) bool { return b >= '0' && b <= '9' }
+	isDelim := func(b byte) bool { return b == '-' || b == '@' || b == ':' }
+	i := 0
+	for i < len(s) {
+		if !isDelim(s[i]) {
+			return false
+		}
+		i++
+		if i >= len(s) {
+			return false
+		}
+		rem := s[i:]
+		matched := 0
+		switch rem[0] {
+		case '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+			// 20\d\d-\d\d-\d\d (10 chars)
+			if len(rem) >= 10 && rem[0] == '2' && rem[1] == '0' &&
+				isDigit(rem[2]) && isDigit(rem[3]) && rem[4] == '-' &&
+				isDigit(rem[5]) && isDigit(rem[6]) && rem[7] == '-' &&
+				isDigit(rem[8]) && isDigit(rem[9]) &&
+				(len(rem) == 10 || isDelim(rem[10])) {
+				matched = 10
+				break
+			}
+			// \d{4,8}
+			d := 0
+			for d < len(rem) && d < 8 && isDigit(rem[d]) {
+				d++
+			}
+			if d >= 4 && (d == len(rem) || isDelim(rem[d])) {
+				matched = d
+			}
+		case 'v':
+			// v\d+(?::\d+)? — check both v\d+:\d+ (when remaining suffix matches)
+			// and v\d+ followed by another :suffix (e.g. -v1:2026-01-01).
+			d := 1
+			for d < len(rem) && isDigit(rem[d]) {
+				d++
+			}
+			if d > 1 {
+				if d < len(rem) && rem[d] == ':' {
+					d2 := d + 1
+					for d2 < len(rem) && isDigit(rem[d2]) {
+						d2++
+					}
+					if d2 > d+1 {
+						if d2 == len(rem) {
+							return true
+						}
+						if isDelim(rem[d2]) && matchSnapshotSuffix(rem[d2:]) {
+							return true
+						}
+					}
+				}
+				if d == len(rem) || isDelim(rem[d]) {
+					matched = d
+				}
+			}
+		case 'p':
+			// preview(?:-\d\d-\d\d(?:\d\d)?)?
+			if strings.HasPrefix(rem, "preview") {
+				n := 7
+				if len(rem) >= n+6 && rem[n] == '-' &&
+					isDigit(rem[n+1]) && isDigit(rem[n+2]) && rem[n+3] == '-' &&
+					isDigit(rem[n+4]) && isDigit(rem[n+5]) {
+					n2 := n + 6
+					if len(rem) >= n2+2 && isDigit(rem[n2]) && isDigit(rem[n2+1]) &&
+						(len(rem) == n2+2 || isDelim(rem[n2+2])) {
+						matched = n2 + 2
+						break
+					}
+					if len(rem) == n2 || isDelim(rem[n2]) {
+						matched = n2
+						break
+					}
+				}
+				if len(rem) == n || isDelim(rem[n]) {
+					matched = n
+				}
+			}
+		case 'e':
+			if strings.HasPrefix(rem, "experimental") && (len(rem) == 12 || isDelim(rem[12])) {
+				matched = 12
+			} else if strings.HasPrefix(rem, "exp") && (len(rem) == 3 || isDelim(rem[3])) {
+				matched = 3
+			}
+		case 'l':
+			if strings.HasPrefix(rem, "latest") && (len(rem) == 6 || isDelim(rem[6])) {
+				matched = 6
+			} else if strings.HasPrefix(rem, "low") && (len(rem) == 3 || isDelim(rem[3])) {
+				matched = 3
+			}
+		case 'm':
+			if strings.HasPrefix(rem, "minimal") && (len(rem) == 7 || isDelim(rem[7])) {
+				matched = 7
+			} else if strings.HasPrefix(rem, "medium") && (len(rem) == 6 || isDelim(rem[6])) {
+				matched = 6
+			} else if strings.HasPrefix(rem, "max") && (len(rem) == 3 || isDelim(rem[3])) {
+				matched = 3
+			}
+		case 'n':
+			if strings.HasPrefix(rem, "none") && (len(rem) == 4 || isDelim(rem[4])) {
+				matched = 4
+			}
+		case 'h':
+			if strings.HasPrefix(rem, "high") && (len(rem) == 4 || isDelim(rem[4])) {
+				matched = 4
+			}
+		case 'x':
+			if strings.HasPrefix(rem, "xhigh") && (len(rem) == 5 || isDelim(rem[5])) {
+				matched = 5
+			}
+		case 't':
+			if strings.HasPrefix(rem, "thinking") && (len(rem) == 8 || isDelim(rem[8])) {
+				matched = 8
+			}
+		case 'r':
+			if strings.HasPrefix(rem, "reasoning") && (len(rem) == 9 || isDelim(rem[9])) {
+				matched = 9
 			}
 		}
-		var best priceEntry
-		bestRank := -1
-		for _, e := range t.Models {
-			if e.provider != wantProv {
-				continue
-			}
-			family, wild := strings.CutSuffix(e.model, "*")
-			rest, ok := strings.CutPrefix(nm, family)
-			if !ok {
-				continue
-			}
-			rank := len(family)
-			if !wild {
-				if rest != "" && !snapshotSuffix.MatchString(rest) {
+		if matched == 0 {
+			return false
+		}
+		i += matched
+	}
+	return true
+}
+
+func (t *PriceTable) entryForNorm(np, nm string) (priceEntry, bool) {
+	matchProvider := func(wantProv string) (priceEntry, bool) {
+		if t.exact == nil && len(t.Models) > 0 {
+			var best priceEntry
+			bestRank := -1
+			for _, e := range t.Models {
+				if e.provider != wantProv {
 					continue
 				}
-				rank += 1 << 20
+				family, wild := strings.CutSuffix(e.model, "*")
+				rest, ok := strings.CutPrefix(nm, family)
+				if !ok {
+					continue
+				}
+				rank := len(family)
+				if !wild {
+					if rest != "" && !matchSnapshotSuffix(rest) {
+						continue
+					}
+					rank += 1 << 20
+				}
+				if rank > bestRank {
+					best, bestRank = e, rank
+				}
 			}
-			if rank > bestRank {
-				best, bestRank = e, rank
+			return best, bestRank >= 0
+		}
+		if idx, ok := t.exact[priceExactKey{wantProv, nm}]; ok && idx < len(t.Models) {
+			return t.Models[idx], true
+		}
+		// Probe candidate exact prefixes from longest to shortest at [-@:] boundaries.
+		for i := len(nm) - 1; i >= 1; i-- {
+			c := nm[i]
+			if c != '-' && c != '@' && c != ':' {
+				continue
+			}
+			if idx, ok := t.exact[priceExactKey{wantProv, nm[:i]}]; ok && idx < len(t.Models) {
+				if matchSnapshotSuffix(nm[i:]) {
+					return t.Models[idx], true
+				}
+			}
+		}
+		// Wildcard fallback: scan only the small wildcard slice for wantProv.
+		var best priceEntry
+		bestRank := -1
+		for _, idx := range t.wildcards[wantProv] {
+			if idx >= len(t.Models) {
+				continue
+			}
+			e := t.Models[idx]
+			family := e.model[:len(e.model)-1]
+			if strings.HasPrefix(nm, family) && len(family) > bestRank {
+				best, bestRank = e, len(family)
 			}
 		}
 		return best, bestRank >= 0
@@ -718,6 +909,8 @@ func (u *UsageTracker) refreshPricesLocked() {
 	if u.state.Prices == u.pricesID {
 		return
 	}
+	// Prices changed: ensure any lazy cold buckets are loaded so they get repriced too.
+	u.ensureColdLoadedLocked()
 	for _, b := range u.state.Buckets {
 		if b != nil {
 			u.prices.repriceWithProvider(&b.Usage, b.Provider)
@@ -732,5 +925,6 @@ func (u *UsageTracker) refreshPricesLocked() {
 	u.dirty = true
 	if u.coldCutoff > 0 {
 		u.coldDirty = true
+		u.coldRollup.valid = false
 	}
 }

@@ -21,9 +21,43 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/klauspost/compress/zstd"
 )
+
+var (
+	dshZstdDecPool = sync.Pool{
+		New: func() any {
+			dec, err := zstd.NewReader(nil, zstd.WithDecoderMaxMemory(dshMaxLogBytes), zstd.WithDecoderConcurrency(1))
+			if err != nil {
+				return nil
+			}
+			return dec
+		},
+	}
+	dshChunkPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, 32*1024)
+			return &b
+		},
+	}
+)
+
+func getDSHZstdDecoder() (*zstd.Decoder, error) {
+	if dec, ok := dshZstdDecPool.Get().(*zstd.Decoder); ok && dec != nil {
+		return dec, nil
+	}
+	return zstd.NewReader(nil, zstd.WithDecoderMaxMemory(dshMaxLogBytes), zstd.WithDecoderConcurrency(1))
+}
+
+func putDSHZstdDecoder(dec *zstd.Decoder) {
+	if dec == nil {
+		return
+	}
+	_ = dec.Reset(nil)
+	dshZstdDecPool.Put(dec)
+}
 
 const (
 	dshKind              = "dsh"
@@ -107,39 +141,68 @@ func discoverDSHSessionLogs(sessionsRoot string) []string {
 	return paths
 }
 
-// transferDSHGenerationLocked moves state from an older session log file in
-// the same directory when dsh migrates session.jsonl -> session.v4.jsonl.zstd.
-func (u *UsageTracker) transferDSHGenerationLocked(newPath string) {
+func buildDSHDirIndex(files map[string]*TrackedFile) map[string]string {
+	idx := make(map[string]string)
+	for p, tf := range files {
+		if tf == nil || tf.Kind != dshKind {
+			continue
+		}
+		dir := filepath.Dir(p)
+		if prev, exists := idx[dir]; !exists || p < prev {
+			idx[dir] = p
+		}
+	}
+	return idx
+}
+
+// transferDSHGenerationWithIndexLocked moves state from an older session log file
+// in the same directory when dsh migrates session.jsonl -> session.v4.jsonl.zstd.
+func (u *UsageTracker) transferDSHGenerationWithIndexLocked(newPath string, idxPtr *map[string]string) {
 	if u.state.Files[newPath] != nil {
 		return
 	}
 	newDir := filepath.Dir(newPath)
-	keys := make([]string, 0, len(u.state.Files))
-	for k := range u.state.Files {
-		keys = append(keys, k)
+	var oldPath string
+	var oldTF *TrackedFile
+	if idxPtr != nil {
+		if *idxPtr == nil {
+			*idxPtr = buildDSHDirIndex(u.state.Files)
+		}
+		if p, ok := (*idxPtr)[newDir]; ok && p != newPath {
+			oldPath = p
+			oldTF = u.state.Files[p]
+		}
+	} else {
+		for k, tf := range u.state.Files {
+			if tf == nil || tf.Kind != dshKind || filepath.Dir(k) != newDir {
+				continue
+			}
+			if oldPath == "" || k < oldPath {
+				oldPath = k
+				oldTF = tf
+			}
+		}
 	}
-	sort.Strings(keys)
-	for _, p := range keys {
-		tf := u.state.Files[p]
-		if tf == nil || tf.Kind != dshKind || filepath.Dir(p) != newDir {
-			continue
-		}
-		copiedCtx := cloneParseCtx(tf.Ctx)
-		copiedCtx.DSHIncremental = false
-		copiedCtx.DSHHeaderDone = false
-		copiedCtx.DSHSeeded = false
-		copiedCtx.DSHSeedDone = false
-		copiedCtx.DSHCurProvider = ""
-		copiedCtx.DSHCurModel = ""
-		copiedCtx.DSHSafeSkip = 0
-		u.state.Files[newPath] = &TrackedFile{
-			Kind: dshKind,
-			Ctx:  copiedCtx,
-		}
-		delete(u.state.Files, p)
-		u.dirty = true
+	if oldTF == nil {
 		return
 	}
+	copiedCtx := cloneParseCtx(oldTF.Ctx)
+	copiedCtx.DSHIncremental = false
+	copiedCtx.DSHHeaderDone = false
+	copiedCtx.DSHSeeded = false
+	copiedCtx.DSHSeedDone = false
+	copiedCtx.DSHCurProvider = ""
+	copiedCtx.DSHCurModel = ""
+	copiedCtx.DSHSafeSkip = 0
+	u.state.Files[newPath] = &TrackedFile{
+		Kind: dshKind,
+		Ctx:  copiedCtx,
+	}
+	delete(u.state.Files, oldPath)
+	if idxPtr != nil && *idxPtr != nil {
+		(*idxPtr)[newDir] = newPath
+	}
+	u.dirty = true
 }
 
 func dshProviderFromBaseURL(rawURL string) string {
@@ -401,9 +464,27 @@ func readDSHFramesFromOffset(path string, startOffset int64) ([]dshRawFrame, boo
 		}
 	}
 
-	raw, err := io.ReadAll(io.LimitReader(f, dshMaxLogBytes+1))
-	if err != nil || len(raw) > dshMaxLogBytes {
-		return nil, false
+	var raw []byte
+	if fi, serr := f.Stat(); serr == nil && fi.Mode().IsRegular() {
+		rem := fi.Size() - startOffset
+		if rem <= 0 {
+			return nil, true
+		}
+		if rem > dshMaxLogBytes {
+			return nil, false
+		}
+		raw = make([]byte, rem)
+		n, rerr := io.ReadFull(f, raw)
+		if rerr != nil && rerr != io.EOF && rerr != io.ErrUnexpectedEOF {
+			return nil, false
+		}
+		raw = raw[:n]
+	} else {
+		var rerr error
+		raw, rerr = io.ReadAll(io.LimitReader(f, dshMaxLogBytes+1))
+		if rerr != nil || len(raw) > dshMaxLogBytes {
+			return nil, false
+		}
 	}
 	if len(raw) == 0 {
 		return nil, true
@@ -427,18 +508,22 @@ func readDSHFramesFromOffset(path string, startOffset int64) ([]dshRawFrame, boo
 	if len(spans) == 0 {
 		return nil, true
 	}
-	dec, err := zstd.NewReader(nil, zstd.WithDecoderMaxMemory(dshMaxLogBytes), zstd.WithDecoderConcurrency(1))
+	dec, err := getDSHZstdDecoder()
 	if err != nil {
 		return nil, false
 	}
-	defer dec.Close()
+	defer putDSHZstdDecoder(dec)
 
 	frames := make([]dshRawFrame, 0, len(spans))
 	var pending []byte
 	totalDecoded := 0
-	chunk := make([]byte, 32*1024)
+	chunkPtr := dshChunkPool.Get().(*[]byte)
+	chunk := *chunkPtr
+	defer dshChunkPool.Put(chunkPtr)
+	var br bytes.Reader
 	for _, sp := range spans {
-		if err := dec.Reset(bytes.NewReader(raw[sp.start:sp.end])); err != nil {
+		br.Reset(raw[sp.start:sp.end])
+		if err := dec.Reset(&br); err != nil {
 			break
 		}
 		var buf bytes.Buffer
@@ -510,13 +595,18 @@ func readDSHLogLines(path string) ([][]byte, bool) {
 
 	var data []byte
 	if strings.HasSuffix(path, ".zstd") {
-		dec, err := zstd.NewReader(f, zstd.WithDecoderMaxMemory(dshMaxLogBytes), zstd.WithDecoderConcurrency(1))
+		dec, err := getDSHZstdDecoder()
 		if err != nil {
 			return nil, false
 		}
-		defer dec.Close()
+		defer putDSHZstdDecoder(dec)
+		if err := dec.Reset(f); err != nil {
+			return nil, false
+		}
 		var buf bytes.Buffer
-		chunk := make([]byte, 32*1024)
+		chunkPtr := dshChunkPool.Get().(*[]byte)
+		chunk := *chunkPtr
+		defer dshChunkPool.Put(chunkPtr)
 		for {
 			n, rerr := dec.Read(chunk)
 			if n > 0 {
@@ -549,10 +639,19 @@ func readDSHLogLines(path string) ([][]byte, bool) {
 	return rawLines[:len(rawLines)-1], true
 }
 
-type dshEvent struct {
-	kind string
-	ts   int64
-	data map[string]any
+type dshFastEvent struct {
+	kind      string
+	ts        int64
+	inherited bool
+	title     string
+	label     string
+	provider  string
+	model     string
+	turn      int64
+	step      int64
+	hasUsage  bool
+	usage     TokenUsage
+	genID     string
 }
 
 type dshSlotKey struct {
@@ -571,30 +670,349 @@ type dshAttemptSlot struct {
 	settled  bool
 }
 
-func dshUsageMap(kind string, data map[string]any) map[string]any {
-	if kind == "assistant/message" {
-		if u, ok := data["usage"].(map[string]any); ok {
-			return u
+func canonicalDSHEventKind(b []byte) string {
+	switch string(b) {
+	case "session/end-seed":
+		return "session/end-seed"
+	case "session/title":
+		return "session/title"
+	case "subagent/descriptor":
+		return "subagent/descriptor"
+	case "model/selection":
+		return "model/selection"
+	case "request/header":
+		return "request/header"
+	case "turn/start":
+		return "turn/start"
+	case "turn/end":
+		return "turn/end"
+	case "step/end":
+		return "step/end"
+	case "llm/retry-started":
+		return "llm/retry-started"
+	case "assistant/message":
+		return "assistant/message"
+	case "assistant/attempt":
+		return "assistant/attempt"
+	default:
+		return ""
+	}
+}
+
+func scanReadString(s *jsonFilterScanner) string {
+	raw, escaped, isStr := s.readStringBytes()
+	if !isStr || len(raw) == 0 {
+		return ""
+	}
+	if !escaped {
+		return string(raw)
+	}
+	var out string
+	if json.Unmarshal(raw, &out) != nil {
+		return ""
+	}
+	return out
+}
+
+func scanDSHUsageObj(s *jsonFilterScanner, depth int) (TokenUsage, bool) {
+	var us TokenUsage
+	ok := s.scanSubObject(depth, func(k []byte, s *jsonFilterScanner) bool {
+		switch string(k) {
+		case "inputTokens":
+			us.Input = s.readInt64()
+			return true
+		case "outputTokens":
+			us.Output = s.readInt64()
+			return true
+		case "cacheReadTokens":
+			us.CacheRead = s.readInt64()
+			return true
+		case "cacheWriteTokens":
+			us.CacheWrite = s.readInt64()
+			return true
+		case "reasoningTokens":
+			us.Reasoning = s.readInt64()
+			return true
+		default:
+			return false
 		}
+	})
+	return us, ok
+}
+
+func scanDSHStreamUsage(s *jsonFilterScanner, depth int) (TokenUsage, bool) {
+	s.skipWS()
+	if s.i >= len(s.b) || s.b[s.i] != '[' {
+		if !s.skipValue(depth) {
+			s.failed = true
+		}
+		return TokenUsage{}, false
 	}
-	stream, ok := data["stream"].([]any)
-	if !ok {
-		return nil
+	s.i++
+	s.skipWS()
+	if s.i < len(s.b) && s.b[s.i] == ']' {
+		s.i++
+		return TokenUsage{}, false
 	}
-	for i := len(stream) - 1; i >= 0; i-- {
-		rec, ok := stream[i].(map[string]any)
-		if !ok || strAt(rec, "type") != "chunk" {
+	var lastUsage TokenUsage
+	found := false
+	for {
+		s.skipWS()
+		if s.i < len(s.b) && s.b[s.i] == '{' {
+			isChunkRec := false
+			var chunkUsage TokenUsage
+			hasChunkUsage := false
+			s.scanObject(depth+1, func(k []byte, s *jsonFilterScanner) bool {
+				switch string(k) {
+				case "type":
+					isChunkRec = s.readStringEquals([]byte("chunk"))
+					return true
+				case "chunk":
+					isUsageChunk := false
+					var cu TokenUsage
+					gotU := false
+					s.scanSubObject(depth+2, func(ck []byte, s *jsonFilterScanner) bool {
+						switch string(ck) {
+						case "type":
+							isUsageChunk = s.readStringEquals([]byte("usage"))
+							return true
+						case "usage":
+							cu, gotU = scanDSHUsageObj(s, depth+3)
+							return true
+						default:
+							return false
+						}
+					})
+					if isUsageChunk && gotU {
+						chunkUsage = cu
+						hasChunkUsage = true
+					}
+					return true
+				default:
+					return false
+				}
+			})
+			if isChunkRec && hasChunkUsage {
+				lastUsage = chunkUsage
+				found = true
+			}
+		} else {
+			if !s.skipValue(depth + 1) {
+				s.failed = true
+				return TokenUsage{}, false
+			}
+		}
+		if s.failed {
+			return TokenUsage{}, false
+		}
+		s.skipWS()
+		if s.i >= len(s.b) {
+			s.failed = true
+			return TokenUsage{}, false
+		}
+		if s.b[s.i] == ',' {
+			s.i++
 			continue
 		}
-		ch, ok := rec["chunk"].(map[string]any)
-		if !ok || strAt(ch, "type") != "usage" {
-			continue
+		if s.b[s.i] == ']' {
+			s.i++
+			return lastUsage, found
 		}
-		if u, ok := ch["usage"].(map[string]any); ok {
-			return u
+		s.failed = true
+		return TokenUsage{}, false
+	}
+}
+
+func scanDSHDataObject(s *jsonFilterScanner, depth int, kind string, ev *dshFastEvent) {
+	var streamUsage TokenUsage
+	hasStreamUsage := false
+	s.scanSubObject(depth, func(k []byte, s *jsonFilterScanner) bool {
+		switch kind {
+		case "session/end-seed":
+			if string(k) == "inherited" {
+				ev.inherited = s.readBool()
+				return true
+			}
+		case "session/title":
+			if string(k) == "title" {
+				ev.title = strings.TrimSpace(scanReadString(s))
+				return true
+			}
+		case "subagent/descriptor":
+			if string(k) == "label" {
+				ev.label = strings.TrimSpace(scanReadString(s))
+				return true
+			}
+		case "model/selection":
+			switch string(k) {
+			case "provider":
+				ev.provider = strings.TrimSpace(scanReadString(s))
+				return true
+			case "model":
+				ev.model = strings.TrimSpace(scanReadString(s))
+				return true
+			}
+		case "request/header":
+			if string(k) == "header" {
+				s.scanSubObject(depth+1, func(hk []byte, s *jsonFilterScanner) bool {
+					if string(hk) != "config" {
+						return false
+					}
+					s.scanSubObject(depth+2, func(ck []byte, s *jsonFilterScanner) bool {
+						switch string(ck) {
+						case "provider":
+							ev.provider = strings.TrimSpace(scanReadString(s))
+							return true
+						case "model":
+							ev.model = strings.TrimSpace(scanReadString(s))
+							return true
+						default:
+							return false
+						}
+					})
+					return true
+				})
+				return true
+			}
+		case "llm/retry-started":
+			switch string(k) {
+			case "turn":
+				ev.turn = s.readInt64()
+				return true
+			case "step":
+				ev.step = s.readInt64()
+				return true
+			}
+		case "assistant/message", "assistant/attempt":
+			switch string(k) {
+			case "turn":
+				ev.turn = s.readInt64()
+				return true
+			case "step":
+				ev.step = s.readInt64()
+				return true
+			case "usage":
+				if kind == "assistant/message" {
+					if us, ok := scanDSHUsageObj(s, depth+1); ok {
+						ev.usage = us
+						ev.hasUsage = true
+					}
+					return true
+				}
+			case "stream":
+				if !ev.hasUsage {
+					if us, ok := scanDSHStreamUsage(s, depth+1); ok {
+						streamUsage = us
+						hasStreamUsage = true
+					}
+					return true
+				}
+			case "message":
+				if kind == "assistant/message" {
+					s.scanSubObject(depth+1, func(mk []byte, s *jsonFilterScanner) bool {
+						if string(mk) != "source" {
+							return false
+						}
+						s.scanSubObject(depth+2, func(sk []byte, s *jsonFilterScanner) bool {
+							if string(sk) != "replayState" {
+								return false
+							}
+							s.scanSubObject(depth+3, func(rk []byte, s *jsonFilterScanner) bool {
+								if string(rk) != "response" {
+									return false
+								}
+								s.scanSubObject(depth+4, func(rsk []byte, s *jsonFilterScanner) bool {
+									if string(rsk) != "responseId" {
+										return false
+									}
+									if id := strings.TrimSpace(scanReadString(s)); strings.HasPrefix(id, "gen-") {
+										ev.genID = id
+									}
+									return true
+								})
+								return true
+							})
+							return true
+						})
+						return true
+					})
+					return true
+				}
+			}
+		}
+		return false
+	})
+	if !ev.hasUsage && hasStreamUsage {
+		ev.usage = streamUsage
+		ev.hasUsage = true
+	}
+}
+
+func parseDSHLineFast(trimmed []byte) (dshFastEvent, bool) {
+	if len(trimmed) < 2 || trimmed[0] != '{' {
+		return dshFastEvent{}, false
+	}
+	// Fast O(1) prefix prefilter when unescaped "type" is the first JSON key.
+	if ty, ok := prefixType(trimmed); ok && bytes.IndexByte(ty, '\\') < 0 {
+		if canonicalDSHEventKind(ty) == "" {
+			return dshFastEvent{}, false
 		}
 	}
-	return nil
+
+	var ev dshFastEvent
+	seenType := false
+	dataStart, dataEnd := -1, -1
+
+	ok := scanJSONObject(trimmed, func(k []byte, s *jsonFilterScanner) bool {
+		switch string(k) {
+		case "type":
+			seenType = true
+			raw, escaped, isStr := s.readStringBytes()
+			if isStr {
+				if !escaped {
+					ev.kind = canonicalDSHEventKind(raw)
+				} else {
+					var dec string
+					if json.Unmarshal(raw, &dec) == nil {
+						ev.kind = canonicalDSHEventKind([]byte(dec))
+					}
+				}
+			}
+			return true
+		case "time":
+			ev.ts = s.readTimestamp()
+			return true
+		case "data":
+			if seenType {
+				if ev.kind == "" || ev.kind == "turn/start" || ev.kind == "turn/end" || ev.kind == "step/end" {
+					return false
+				}
+				scanDSHDataObject(s, 1, ev.kind, &ev)
+				return true
+			}
+			// "data" appeared before "type": skip at raw byte speed and only parse
+			// afterwards if "type" turns out to be one of the tracked event kinds.
+			s.skipWS()
+			start := s.i
+			if !s.skipValue(1) {
+				s.failed = true
+				return true
+			}
+			dataStart, dataEnd = start, s.i
+			return true
+		default:
+			return false
+		}
+	})
+	if !ok || ev.kind == "" {
+		return dshFastEvent{}, false
+	}
+	if dataStart >= 0 && dataEnd > dataStart &&
+		ev.kind != "turn/start" && ev.kind != "turn/end" && ev.kind != "step/end" {
+		ds := jsonFilterScanner{b: trimmed[dataStart:dataEnd]}
+		scanDSHDataObject(&ds, 0, ev.kind, &ev)
+	}
+	return ev, true
 }
 
 type dshParsedLog struct {
@@ -627,31 +1045,18 @@ func parseDSHLogSlots(lines [][]byte, path string, customProviders map[string]st
 		updateSpan(ctx, hdrTS)
 	}
 
-	events := make([]dshEvent, 0, len(lines)-1)
+	events := make([]dshFastEvent, 0, min(len(lines), 128))
 	for _, raw := range lines[1:] {
-		raw = bytes.TrimSpace(raw)
-		if len(raw) < 2 || raw[0] != '{' {
-			continue
+		if ev, ok := parseDSHLineFast(bytes.TrimSpace(raw)); ok {
+			events = append(events, ev)
 		}
-		var obj map[string]any
-		if json.Unmarshal(raw, &obj) != nil {
-			continue
-		}
-		d, _ := obj["data"].(map[string]any)
-		events = append(events, dshEvent{
-			kind: strAt(obj, "type"),
-			ts:   parseUsageTime(obj["time"]),
-			data: d,
-		})
 	}
 
 	startIdx := 0
 	if isSeeded {
 		for i, ev := range events {
-			if ev.kind == "session/end-seed" {
-				if inherited, _ := ev.data["inherited"].(bool); inherited {
-					startIdx = i + 1
-				}
+			if ev.kind == "session/end-seed" && ev.inherited {
+				startIdx = i + 1
 			}
 		}
 	}
@@ -664,24 +1069,17 @@ func parseDSHLogSlots(lines [][]byte, path string, customProviders map[string]st
 	for i, ev := range events {
 		switch ev.kind {
 		case "session/title":
-			setNonEmpty(&ctx.Title, strings.TrimSpace(strAt(ev.data, "title")))
+			setNonEmpty(&ctx.Title, ev.title)
 		case "subagent/descriptor":
 			if ctx.Title == "" {
-				setNonEmpty(&ctx.Title, strings.TrimSpace(strAt(ev.data, "label")))
+				setNonEmpty(&ctx.Title, ev.label)
 			}
-		case "model/selection":
-			if p := strings.TrimSpace(strAt(ev.data, "provider")); p != "" {
-				curProvider = p
+		case "model/selection", "request/header":
+			if ev.provider != "" {
+				curProvider = ev.provider
 			}
-			if m := strings.TrimSpace(strAt(ev.data, "model")); m != "" {
-				curModel = m
-			}
-		case "request/header":
-			if p := strings.TrimSpace(strAt(ev.data, "header", "config", "provider")); p != "" {
-				curProvider = p
-			}
-			if m := strings.TrimSpace(strAt(ev.data, "header", "config", "model")); m != "" {
-				curModel = m
+			if ev.model != "" {
+				curModel = ev.model
 			}
 		case "turn/start":
 			turnOpen = true
@@ -693,45 +1091,33 @@ func parseDSHLogSlots(lines [][]byte, path string, customProviders map[string]st
 		case "step/end":
 			lastKey.valid = false
 		case "llm/retry-started":
-			turn, step := intAt(ev.data, "turn"), intAt(ev.data, "step")
-			if lastKey.valid && lastKey.turn == turn && lastKey.step == step {
+			if lastKey.valid && lastKey.turn == ev.turn && lastKey.step == ev.step {
 				lastKey.valid = false
 			}
 		case "assistant/message", "assistant/attempt":
-			uMap := dshUsageMap(ev.kind, ev.data)
-			if uMap == nil {
+			if !ev.hasUsage {
 				continue
-			}
-			us := TokenUsage{
-				Input:      intAt(uMap, "inputTokens"),
-				Output:     intAt(uMap, "outputTokens"),
-				CacheRead:  intAt(uMap, "cacheReadTokens"),
-				CacheWrite: intAt(uMap, "cacheWriteTokens"),
-				Reasoning:  intAt(uMap, "reasoningTokens"),
 			}
 			normProv := normalizeDSHProvider(curProvider, customProviders)
 			var genID string
 			if ev.kind == "assistant/message" && normProv == "openrouter" {
-				if id := strings.TrimSpace(strAt(ev.data, "message", "source", "replayState", "response", "responseId")); strings.HasPrefix(id, "gen-") {
-					genID = id
-				}
+				genID = ev.genID
 			}
-			turn, step := intAt(ev.data, "turn"), intAt(ev.data, "step")
 			slot := dshAttemptSlot{
 				counted:  i >= startIdx,
 				ts:       ev.ts,
 				provider: normProv,
 				model:    curModel,
 				genID:    genID,
-				usage:    us,
+				usage:    ev.usage,
 				settled:  ev.kind == "assistant/message",
 			}
-			if lastKey.valid && lastKey.turn == turn && lastKey.step == step && len(slots) > 0 {
+			if lastKey.valid && lastKey.turn == ev.turn && lastKey.step == ev.step && len(slots) > 0 {
 				slots[len(slots)-1] = slot
 			} else {
 				slots = append(slots, slot)
 			}
-			lastKey = dshSlotKey{turn: turn, step: step, valid: true}
+			lastKey = dshSlotKey{turn: ev.turn, step: ev.step, valid: true}
 		}
 	}
 
@@ -821,90 +1207,68 @@ func parseDSHFramesIncremental(frames []dshRawFrame, startOffset int64, path str
 				}
 				return dshParsedLog{}, 0, ParseCtx{}, false
 			}
-			var obj map[string]any
-			if json.Unmarshal(trimmed, &obj) != nil {
+			ev, ok := parseDSHLineFast(trimmed)
+			if !ok {
 				continue
 			}
-			kind := strAt(obj, "type")
-			ts := parseUsageTime(obj["time"])
-			data, _ := obj["data"].(map[string]any)
 
-			switch kind {
+			switch ev.kind {
 			case "session/end-seed":
-				if inherited, _ := data["inherited"].(bool); inherited {
+				if ev.inherited {
 					slots = slots[:0]
 					lastKey.valid = false
 					ctx.DSHSeedDone = true
 				}
 			case "session/title":
-				setNonEmpty(&ctx.Title, strings.TrimSpace(strAt(data, "title")))
+				setNonEmpty(&ctx.Title, ev.title)
 			case "subagent/descriptor":
 				if ctx.Title == "" {
-					setNonEmpty(&ctx.Title, strings.TrimSpace(strAt(data, "label")))
+					setNonEmpty(&ctx.Title, ev.label)
 				}
-			case "model/selection":
-				if p := strings.TrimSpace(strAt(data, "provider")); p != "" {
-					curProv = p
+			case "model/selection", "request/header":
+				if ev.provider != "" {
+					curProv = ev.provider
 				}
-				if m := strings.TrimSpace(strAt(data, "model")); m != "" {
-					curModel = m
-				}
-			case "request/header":
-				if p := strings.TrimSpace(strAt(data, "header", "config", "provider")); p != "" {
-					curProv = p
-				}
-				if m := strings.TrimSpace(strAt(data, "header", "config", "model")); m != "" {
-					curModel = m
+				if ev.model != "" {
+					curModel = ev.model
 				}
 			case "turn/start":
 				turnOpen = true
-				updateSpan(ctx, ts)
+				updateSpan(ctx, ev.ts)
 			case "turn/end":
 				turnOpen = false
 				lastKey.valid = false
-				updateSpan(ctx, ts)
+				updateSpan(ctx, ev.ts)
 			case "step/end":
 				lastKey.valid = false
 			case "llm/retry-started":
-				turn, step := intAt(data, "turn"), intAt(data, "step")
-				if lastKey.valid && lastKey.turn == turn && lastKey.step == step {
+				if lastKey.valid && lastKey.turn == ev.turn && lastKey.step == ev.step {
 					lastKey.valid = false
 				}
 			case "assistant/message", "assistant/attempt":
-				uMap := dshUsageMap(kind, data)
-				if uMap == nil {
+				if !ev.hasUsage {
 					continue
-				}
-				us := TokenUsage{
-					Input:      intAt(uMap, "inputTokens"),
-					Output:     intAt(uMap, "outputTokens"),
-					CacheRead:  intAt(uMap, "cacheReadTokens"),
-					CacheWrite: intAt(uMap, "cacheWriteTokens"),
-					Reasoning:  intAt(uMap, "reasoningTokens"),
 				}
 				normProv := normalizeDSHProvider(curProv, customProviders)
 				var genID string
-				if kind == "assistant/message" && normProv == "openrouter" {
-					if id := strings.TrimSpace(strAt(data, "message", "source", "replayState", "response", "responseId")); strings.HasPrefix(id, "gen-") {
-						genID = id
-					}
+				if ev.kind == "assistant/message" && normProv == "openrouter" {
+					genID = ev.genID
 				}
-				turn, step := intAt(data, "turn"), intAt(data, "step")
 				slot := dshAttemptSlot{
 					counted:  true,
-					ts:       ts,
+					ts:       ev.ts,
 					provider: normProv,
 					model:    curModel,
 					genID:    genID,
-					usage:    us,
-					settled:  kind == "assistant/message",
+					usage:    ev.usage,
+					settled:  ev.kind == "assistant/message",
 				}
-				if lastKey.valid && lastKey.turn == turn && lastKey.step == step && len(slots) > 0 {
+				if lastKey.valid && lastKey.turn == ev.turn && lastKey.step == ev.step && len(slots) > 0 {
 					slots[len(slots)-1] = slot
 				} else {
 					slots = append(slots, slot)
 				}
-				lastKey = dshSlotKey{turn: turn, step: step, valid: true}
+				lastKey = dshSlotKey{turn: ev.turn, step: ev.step, valid: true}
 			}
 		}
 		if !headerDone {
@@ -1002,18 +1366,22 @@ func (u *UsageTracker) scanDSHLocked(cutoff, now int64) {
 	genCache := readOpenRouterGenCache(genCachePath)
 
 	var pending []pendingDSHFile
+	var dshIndex map[string]string
 	for _, path := range logs {
 		info, err := os.Stat(path)
 		if err != nil || info.IsDir() {
 			continue
 		}
-		u.transferDSHGenerationLocked(path)
 		size := info.Size()
 		mtimeNS := info.ModTime().UnixNano()
 		mtimeUnix := info.ModTime().Unix()
 		tf := u.state.Files[path]
 		if tf == nil && mtimeUnix < cutoff {
 			continue
+		}
+		if tf == nil {
+			u.transferDSHGenerationWithIndexLocked(path, &dshIndex)
+			tf = u.state.Files[path]
 		}
 		if tf != nil && tf.Size == size && tf.MtimeNS == mtimeNS {
 			continue

@@ -8,8 +8,10 @@ package meter
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"math"
 	"net/url"
 	"os"
@@ -50,13 +52,14 @@ type UsageOptions struct {
 
 // TrackedFile holds incremental tailing state for one session log file.
 type TrackedFile struct {
-	Kind     string   `json:"kind"`
-	Offset   int64    `json:"offset"`
-	Size     int64    `json:"size"`
-	MtimeNS  int64    `json:"mtime_ns"`
-	AuxMtime int64    `json:"aux_mtime,omitempty"` // grok usage.json mtime
-	AuxSize  int64    `json:"aux_size,omitempty"`
-	Ctx      ParseCtx `json:"ctx"`
+	Kind       string           `json:"kind"`
+	Offset     int64            `json:"offset"`
+	Size       int64            `json:"size"`
+	MtimeNS    int64            `json:"mtime_ns"`
+	AuxMtime   int64            `json:"aux_mtime,omitempty"` // grok usage.json mtime
+	AuxSize    int64            `json:"aux_size,omitempty"`
+	Ctx        ParseCtx         `json:"ctx"`
+	VSCodeTail *vscodeTailState `json:"vscode_tail,omitempty"`
 }
 
 // OpenCodeState tracks incremental query state for one opencode.db file.
@@ -83,6 +86,8 @@ type UsageBucket struct {
 type UsageState struct {
 	Version          int                       `json:"version"`
 	ProviderBackfill int                       `json:"provider_backfill,omitempty"`
+	ColdCutoff       int64                     `json:"cold_cutoff,omitempty"`
+	ColdMinTS        int64                     `json:"cold_min_ts,omitempty"`
 	Files            map[string]*TrackedFile   `json:"files"`
 	Seen             SeenResponses             `json:"seen"`
 	OpenCode         map[string]*OpenCodeState `json:"opencode,omitempty"`
@@ -149,27 +154,34 @@ type agyMetaCacheKey struct {
 // UsageTracker incrementally tails coding-agent logs and serves aggregated
 // usage reports. Safe for concurrent access.
 type UsageTracker struct {
-	scanMu        sync.Mutex // serializes Scan() without blocking Query/analytics readers
-	mu            sync.Mutex // guards state, loaded, dirty, lastScan, schemas, agyMeta*
-	opts          UsageOptions
-	prices        *PriceTable
-	pricesInfo    os.FileInfo // prices.toml as last read
-	catalogInfo   os.FileInfo // prices_catalog.json as last read
-	pricesID      string
-	state         *UsageState
-	loaded        bool
-	dirty         bool
-	fileInfo      os.FileInfo // usage.json as last read or written; nil if missing
-	coldFileInfo  os.FileInfo // usage-cold.json.zst as last read or written; nil if missing
-	coldCutoff    int64       // buckets with TS < coldCutoff live in usage-cold.json.zst
-	coldDirty     bool
-	readOnly      bool // usage.json can't be read and must not be replaced
-	lastScan      int64
-	lastRollupAt  int64
-	schemas       map[string]*openCodeSchema
-	agyMetaCached bool
-	agyMetaKey    agyMetaCacheKey
-	agyMetaData   map[string]agyMetaEntry
+	scanMu          sync.Mutex // serializes Scan() without blocking Query/analytics readers
+	mu              sync.Mutex // guards state, loaded, dirty, lastScan, schemas, agyMeta*
+	opts            UsageOptions
+	prices          *PriceTable
+	pricesInfo      os.FileInfo // prices.toml as last read
+	catalogInfo     os.FileInfo // prices_catalog.json as last read
+	pricesID        string
+	state           *UsageState
+	loaded          bool
+	dirty           bool
+	fileInfo        os.FileInfo // usage.json as last read or written; nil if missing
+	coldPath        string      // active cold archive path (.bin.zst or legacy .json.zst)
+	coldFileInfo    os.FileInfo // cold archive as last read or written; nil if missing
+	coldCutoff      int64       // buckets with TS < coldCutoff live in cold archive
+	coldMinTS       int64       // minimum bucket TS in cold archive
+	coldLoaded      bool        // true once cold archive buckets are merged into u.state.Buckets
+	coldDirty       bool
+	coldBucketCount int
+	hotBuckets      map[string]*UsageBucket // buckets with TS >= coldCutoff when coldCutoff > 0
+	coldRollup      coldRollupCache
+	skipColdLoad    bool // internal guard for hot-only callers invoking external methods (e.g. sessions)
+	readOnly        bool // usage.json can't be read and must not be replaced
+	lastScan        int64
+	lastRollupAt    int64
+	schemas         map[string]*openCodeSchema
+	agyMetaCached   bool
+	agyMetaKey      agyMetaCacheKey
+	agyMetaData     map[string]agyMetaEntry
 }
 
 func newUsageTracker(opts UsageOptions) *UsageTracker {
@@ -185,10 +197,15 @@ func newUsageTracker(opts UsageOptions) *UsageTracker {
 	if opts.Retention <= 0 {
 		opts.Retention = usageRetentionDay
 	}
+	pricesInfo, catalogInfo := statPriceTableFiles(opts.ConfigDir, opts.CatalogPath)
+	prices := loadPriceTableWithCatalog(opts.ConfigDir, opts.CatalogPath)
 	return &UsageTracker{
-		opts:    opts,
-		prices:  loadPriceTableWithCatalog(opts.ConfigDir, opts.CatalogPath),
-		schemas: map[string]*openCodeSchema{},
+		opts:        opts,
+		prices:      prices,
+		pricesInfo:  pricesInfo,
+		catalogInfo: catalogInfo,
+		pricesID:    prices.id(),
+		schemas:     map[string]*openCodeSchema{},
 	}
 }
 
@@ -240,12 +257,15 @@ func writeUsageStateAtomic(path string, data []byte) error {
 }
 
 type usageSavePlan struct {
-	statePath string
-	stateData []byte
-	coldPath  string
-	coldData  []byte
-	cutoff    int64
-	saveCold  bool
+	statePath     string
+	stateData     []byte
+	coldPath      string
+	coldCachePath string
+	coldData      []byte
+	coldBuckets   map[string]*UsageBucket
+	cutoff        int64
+	minTS         int64
+	saveCold      bool
 }
 
 func (u *UsageTracker) prepareUsageSaveLocked(now int64) (usageSavePlan, bool) {
@@ -264,6 +284,16 @@ func (u *UsageTracker) prepareUsageSaveLocked(now int64) (usageSavePlan, bool) {
 	}
 	targetCutoff := u.coldCutoff
 	saveCold := u.coldDirty
+	if !saveCold && u.coldCutoff > 0 && !u.coldLoaded {
+		// Safety check: if any bucket in memory sits below coldCutoff, we must
+		// merge with the cold archive before rewriting.
+		for _, b := range u.state.Buckets {
+			if b != nil && b.TS < u.coldCutoff {
+				saveCold = true
+				break
+			}
+		}
+	}
 	if desiredCutoff > 0 && (u.coldCutoff == 0 || desiredCutoff-u.coldCutoff >= usageColdRollIntervalSec) {
 		inGap := false
 		for _, b := range u.state.Buckets {
@@ -278,65 +308,95 @@ func (u *UsageTracker) prepareUsageSaveLocked(now int64) (usageSavePlan, bool) {
 		}
 	}
 
+	// If we are about to rewrite the cold archive and cold buckets were lazily
+	// skipped on startup, load them now so zero historical buckets are ever lost.
+	if saveCold && !u.coldLoaded {
+		u.ensureColdLoadedLocked()
+		if u.readOnly {
+			return usageSavePlan{}, false
+		}
+	}
+
 	hotBuckets := u.state.Buckets
 	var coldData []byte
+	var coldBucketsToCache map[string]*UsageBucket
+	coldMinTS := u.coldMinTS
 	if targetCutoff > 0 {
-		hotBuckets = make(map[string]*UsageBucket, len(u.state.Buckets))
-		var coldBuckets map[string]*UsageBucket
-		if saveCold || u.coldFileInfo == nil {
-			coldBuckets = make(map[string]*UsageBucket)
-		}
-		for k, b := range u.state.Buckets {
-			if b == nil {
-				continue
+		if !saveCold && u.coldFileInfo != nil && u.hotBucketsValidLocked() {
+			// Fast hot-only save: cold archive is untouched, use indexed hot buckets directly!
+			hotBuckets = u.activeHotBucketsLocked()
+		} else {
+			hotBuckets = make(map[string]*UsageBucket, min(len(u.state.Buckets), 1024))
+			var coldBuckets map[string]*UsageBucket
+			if saveCold || u.coldFileInfo == nil {
+				coldBuckets = make(map[string]*UsageBucket)
+				coldMinTS = 0
 			}
-			if b.TS < targetCutoff {
-				if coldBuckets != nil {
-					coldBuckets[k] = b
+			for k, b := range u.state.Buckets {
+				if b == nil {
+					continue
+				}
+				if b.TS < targetCutoff {
+					if coldBuckets != nil {
+						coldBuckets[k] = b
+						if b.TS > 0 && (coldMinTS == 0 || b.TS < coldMinTS) {
+							coldMinTS = b.TS
+						}
+					}
+				} else {
+					hotBuckets[k] = b
+				}
+			}
+			if coldBuckets != nil && (len(coldBuckets) > 0 || u.coldFileInfo != nil) {
+				encoded, err := encodeUsageColdState(coldBuckets)
+				if err != nil {
+					warnf("cold usage encode failed: %v", err)
+					hotBuckets = u.state.Buckets
+					saveCold = false
+					targetCutoff = u.coldCutoff
+					coldMinTS = u.coldMinTS
+				} else {
+					coldData = encoded
+					coldBucketsToCache = coldBuckets
+					saveCold = true
 				}
 			} else {
-				hotBuckets[k] = b
-			}
-		}
-		if coldBuckets != nil && (len(coldBuckets) > 0 || u.coldFileInfo != nil) {
-			encoded, err := encodeUsageColdState(coldBuckets)
-			if err != nil {
-				warnf("cold usage encode failed: %v", err)
-				hotBuckets = u.state.Buckets
 				saveCold = false
-				targetCutoff = u.coldCutoff
-			} else {
-				coldData = encoded
-				saveCold = true
-			}
-		} else {
-			saveCold = false
-			if u.coldFileInfo == nil && len(hotBuckets) == len(u.state.Buckets) {
-				targetCutoff = 0
+				if u.coldFileInfo == nil && len(hotBuckets) == len(u.state.Buckets) {
+					targetCutoff = 0
+					coldMinTS = 0
+				}
 			}
 		}
 	}
 
 	hotState := *u.state
 	hotState.Buckets = hotBuckets
+	hotState.ColdCutoff = targetCutoff
+	hotState.ColdMinTS = coldMinTS
 	data, err := json.Marshal(&hotState)
 	if err != nil {
 		warnf("usage state marshal failed: %v", err)
 		return usageSavePlan{}, false
 	}
 	return usageSavePlan{
-		statePath: u.opts.StatePath,
-		stateData: data,
-		coldPath:  usageColdPathForState(u.opts.StatePath),
-		coldData:  coldData,
-		cutoff:    targetCutoff,
-		saveCold:  saveCold,
+		statePath:     u.opts.StatePath,
+		stateData:     data,
+		coldPath:      usageColdPathForState(u.opts.StatePath),
+		coldCachePath: usageColdCachePathForState(u.opts.StatePath),
+		coldData:      coldData,
+		coldBuckets:   coldBucketsToCache,
+		cutoff:        targetCutoff,
+		minTS:         coldMinTS,
+		saveCold:      saveCold,
 	}, true
 }
 
 func writeUsageSavePlan(plan usageSavePlan) (hotInfo, coldInfo os.FileInfo, coldWritten bool, err error) {
-	// Crash-safe write order: write immutable cold archive BEFORE hot usage.json
-	// so hot keys still win on collision if a crash occurs between writes.
+	// Crash-safe write order: write canonical cold archive (usage-cold.json.zst)
+	// BEFORE hot usage.json so hot keys still win on collision if a crash occurs
+	// between writes. Afterward, refresh the optional binary cache stamped with
+	// usage-cold.json.zst's exact (size, mtimeNS).
 	if plan.saveCold && len(plan.coldData) > 0 && plan.coldPath != "" {
 		if err = writeUsageStateAtomic(plan.coldPath, plan.coldData); err != nil {
 			return nil, nil, false, err
@@ -346,6 +406,11 @@ func writeUsageSavePlan(plan usageSavePlan) (hotInfo, coldInfo os.FileInfo, cold
 	}
 	if err = writeUsageStateAtomic(plan.statePath, plan.stateData); err != nil {
 		return nil, coldInfo, coldWritten, err
+	}
+	if coldWritten && coldInfo != nil && plan.coldCachePath != "" && plan.coldBuckets != nil {
+		if cacheData, cerr := encodeUsageColdCache(plan.coldBuckets, coldInfo.Size(), coldInfo.ModTime().UnixNano()); cerr == nil {
+			_ = writeUsageStateAtomic(plan.coldCachePath, cacheData)
+		}
 	}
 	hotInfo, err = os.Stat(plan.statePath)
 	return hotInfo, coldInfo, coldWritten, err
@@ -362,9 +427,13 @@ func (u *UsageTracker) saveLocked() {
 	}
 	hotInfo, coldInfo, coldWritten, err := writeUsageSavePlan(plan)
 	if coldWritten {
+		u.coldPath = plan.coldPath
 		u.coldFileInfo = coldInfo
 		u.coldCutoff = plan.cutoff
+		u.coldMinTS = plan.minTS
 		u.coldDirty = false
+		u.coldRollup.valid = false
+		u.rebuildHotBucketIndexLocked()
 	}
 	if err != nil {
 		warnf("usage state save failed: %v", err)
@@ -372,7 +441,10 @@ func (u *UsageTracker) saveLocked() {
 	}
 	u.dirty = false
 	u.fileInfo = hotInfo
-	rollup := BuildUsageRollup(u.state.Buckets, LocalHostLabel(), now)
+	rollup, sidecarToSave := u.buildRollupLocked(LocalHostLabel(), now)
+	if sidecarToSave != nil {
+		saveColdRollupSidecar(u.opts.StatePath, *sidecarToSave)
+	}
 	if err := SaveUsageRollup(usageRollupPathForState(u.opts.StatePath), rollup); err == nil {
 		u.lastRollupAt = now
 	}
@@ -477,16 +549,27 @@ func (u *UsageTracker) addBucketOwnedLocked(ts int64, kind, provider, model, rep
 		repo = "unknown"
 	}
 	provider = providerFor(kind, provider, model)
+	if !u.coldLoaded && u.coldFileInfo != nil && (u.coldCutoff == 0 || bts < u.coldCutoff) {
+		u.ensureColdLoadedLocked()
+	}
 	key := bucketKeyWithProvider(bts, kind, provider, model, repo)
 	b := u.state.Buckets[key]
 	if b == nil {
 		b = &UsageBucket{TS: bts, Kind: kind, Provider: provider, Model: model, Repo: repo}
 		u.state.Buckets[key] = b
+		if u.coldCutoff > 0 {
+			if bts < u.coldCutoff {
+				u.coldBucketCount++
+			} else if u.hotBuckets != nil {
+				u.hotBuckets[key] = b
+			}
+		}
 	}
 	b.Usage.addOwned(us, takeEst)
 	u.dirty = true
 	if u.coldCutoff > 0 && bts < u.coldCutoff {
 		u.coldDirty = true
+		u.coldRollup.valid = false
 	}
 	return b
 }
@@ -650,6 +733,9 @@ func cloneTrackedFile(tf *TrackedFile) *TrackedFile {
 	if cp.Ctx.Sum.Cost != nil {
 		c := *cp.Ctx.Sum.Cost
 		cp.Ctx.Sum.Cost = &c
+	}
+	if tf.VSCodeTail != nil {
+		cp.VSCodeTail = cloneVSCodeTailState(tf.VSCodeTail)
 	}
 	return &cp
 }
@@ -1555,6 +1641,20 @@ func (u *UsageTracker) mergeSurfaceStageLocked(stage surfaceStage) {
 	for k, oc := range tr.state.OpenCode {
 		u.state.OpenCode[k] = oc
 	}
+	if !u.coldLoaded && u.coldFileInfo != nil && len(tr.state.Buckets) > 0 {
+		needCold := u.coldCutoff == 0
+		if !needCold {
+			for _, b := range tr.state.Buckets {
+				if b != nil && b.TS < u.coldCutoff {
+					needCold = true
+					break
+				}
+			}
+		}
+		if needCold {
+			u.ensureColdLoadedLocked()
+		}
+	}
 	for k, b := range tr.state.Buckets {
 		if b == nil {
 			continue
@@ -1563,9 +1663,17 @@ func (u *UsageTracker) mergeSurfaceStageLocked(stage surfaceStage) {
 			existing.Usage.addOwned(b.Usage, true)
 		} else {
 			u.state.Buckets[k] = b
+			if u.coldCutoff > 0 {
+				if b.TS < u.coldCutoff {
+					u.coldBucketCount++
+				} else if u.hotBuckets != nil {
+					u.hotBuckets[k] = b
+				}
+			}
 		}
 		if u.coldCutoff > 0 && b.TS < u.coldCutoff {
 			u.coldDirty = true
+			u.coldRollup.valid = false
 		}
 	}
 	if len(tr.state.Seen.Keys) > 0 {
@@ -1610,7 +1718,7 @@ func (u *UsageTracker) Scan(now int64) {
 
 	// Phase 0: Snapshot scan configuration under a brief lock.
 	u.mu.Lock()
-	u.ensureLoaded()
+	u.ensureHotLoaded()
 	u.refreshPricesLocked()
 	homeDir := u.opts.HomeDir
 	retention := u.opts.Retention
@@ -1663,6 +1771,7 @@ func (u *UsageTracker) Scan(now int64) {
 	needProviderBackfill := false
 	markProviderBackfillDone := false
 	if u.state.ProviderBackfill < usageProviderBackfillVersion {
+		u.ensureColdLoadedLocked()
 		for _, b := range u.state.Buckets {
 			if b != nil && (b.Kind == "pi" || b.Kind == "opencode") && b.Provider == "" {
 				needProviderBackfill = true
@@ -1690,17 +1799,22 @@ func (u *UsageTracker) Scan(now int64) {
 		}
 	}
 
+	var agyIndex, grokIndex map[string]string
 	var tasks []fileScanTask
 	for _, d := range discovered {
-		switch d.kind {
-		case "agy":
-			u.transferAgyConversationLocked(d.path)
-		case "grok":
-			u.transferGrokSessionLocked(d.path)
-		}
 		tf := u.state.Files[d.path]
 		if tf == nil && d.mtimeUnix < cutoff {
 			continue
+		}
+		if tf == nil {
+			switch d.kind {
+			case "agy":
+				u.transferAgyConversationWithIndexLocked(d.path, &agyIndex, true)
+				tf = u.state.Files[d.path]
+			case "grok":
+				u.transferGrokSessionWithIndexLocked(d.path, &grokIndex, true)
+				tf = u.state.Files[d.path]
+			}
 		}
 		if tf != nil && tf.Size == d.size && tf.MtimeNS == d.mtimeNS &&
 			(d.kind != "grok" || (tf.AuxSize == d.auxSize && tf.AuxMtime == d.auxMtime)) {
@@ -1904,6 +2018,7 @@ func (u *UsageTracker) Scan(now int64) {
 	var saveRollupPath string
 	var saveRollup UsageRollup
 	wantSaveRollup := false
+	var saveColdRollup *coldRollupCache
 	u.mu.Lock()
 	if hasVSCode {
 		u.mergeSurfaceStageLocked(stageVSCode)
@@ -1939,11 +2054,21 @@ func (u *UsageTracker) Scan(now int64) {
 	}
 
 	u.state.Seen.Prune(now - seenRetentionSec)
+	if !u.coldLoaded && u.coldMinTS > 0 && u.coldMinTS < cutoff {
+		// Cold archive contains buckets older than retention: load so they get pruned.
+		u.ensureColdLoadedLocked()
+	}
 	hasUnpriced := false
 	for k, b := range u.state.Buckets {
 		if b.TS < cutoff {
 			if u.coldCutoff > 0 && b.TS < u.coldCutoff {
 				u.coldDirty = true
+				u.coldRollup.valid = false
+				if u.coldBucketCount > 0 {
+					u.coldBucketCount--
+				}
+			} else if u.hotBuckets != nil {
+				delete(u.hotBuckets, k)
 			}
 			delete(u.state.Buckets, k)
 			u.dirty = true
@@ -1951,6 +2076,28 @@ func (u *UsageTracker) Scan(now int64) {
 		}
 		if b.Usage.Cost == nil && b.Usage.Total() > 0 {
 			hasUnpriced = true
+		}
+	}
+	// Prune stale tracked file entries beyond retention whose underlying file
+	// no longer exists on disk (synthetic DB keys like "hermes:" are skipped).
+	for path, tf := range u.state.Files {
+		if tf == nil {
+			delete(u.state.Files, path)
+			u.dirty = true
+			continue
+		}
+		if strings.HasPrefix(path, "hermes:") {
+			continue
+		}
+		lastTS := tf.Ctx.LastTS
+		if mt := tf.MtimeNS / 1e9; mt > lastTS {
+			lastTS = mt
+		}
+		if lastTS > 0 && lastTS < cutoff && tf.MtimeNS/1e9 < cutoff {
+			if _, serr := os.Stat(path); errors.Is(serr, fs.ErrNotExist) {
+				delete(u.state.Files, path)
+				u.dirty = true
+			}
 		}
 	}
 	allowNetRefresh := u.opts.AllowNetPriceRefresh
@@ -1973,7 +2120,7 @@ func (u *UsageTracker) Scan(now int64) {
 		saveRollupPath = usageRollupPathForState(u.opts.StatePath)
 		skipUnchangedRollup := false
 		if !wasDirty && u.lastRollupAt == 0 {
-			if r, ok := LoadUsageRollup(saveRollupPath); ok &&
+			if r, ok := peekUsageRollupHeader(saveRollupPath); ok &&
 				isRollupFreshOnDisk(saveRollupPath, u.opts.StatePath, r, now) &&
 				now-r.GeneratedAt < 60 && r.GeneratedAt <= now+60 {
 				skipUnchangedRollup = true
@@ -1981,10 +2128,15 @@ func (u *UsageTracker) Scan(now int64) {
 			}
 		}
 		if !skipUnchangedRollup {
-			saveRollup = BuildUsageRollup(u.state.Buckets, LocalHostLabel(), now)
+			saveRollup, saveColdRollup = u.buildRollupLocked(LocalHostLabel(), now)
 			wantSaveRollup = true
 			u.lastRollupAt = now
 		}
+	}
+	if u.readOnly {
+		wantSaveState = false
+		wantSaveRollup = false
+		saveColdRollup = nil
 	}
 	u.mu.Unlock()
 
@@ -1993,19 +2145,49 @@ func (u *UsageTracker) Scan(now int64) {
 		hotInfo, coldInfo, coldWritten, err := writeUsageSavePlan(savePlan)
 		u.mu.Lock()
 		if coldWritten {
+			u.coldPath = savePlan.coldPath
 			u.coldFileInfo = coldInfo
 			u.coldCutoff = savePlan.cutoff
+			u.coldMinTS = savePlan.minTS
+			u.coldRollup.valid = false
+			u.rebuildHotBucketIndexLocked()
+			// Never persist a sidecar computed against an older cold cutoff/archive.
+			saveColdRollup = nil
+			if coldInfo != nil && savePlan.cutoff > 0 && savePlan.coldBuckets != nil {
+				tzLoc, tzName, tzOff, minOff, maxOff, winStart := currentColdRollupTZKey(now, savePlan.minTS, savePlan.cutoff)
+				c := coldRollupCache{
+					valid:       true,
+					cutoff:      savePlan.cutoff,
+					coldSize:    coldInfo.Size(),
+					coldMtime:   coldInfo.ModTime().UnixNano(),
+					tzLocation:  tzLoc,
+					tzName:      tzName,
+					tzOffset:    tzOff,
+					coldMinOff:  minOff,
+					coldMaxOff:  maxOff,
+					windowStart: winStart,
+					pricesID:    u.state.Prices,
+					rows:        BuildColdRollupDaily(savePlan.coldBuckets, savePlan.cutoff, now),
+				}
+				u.coldRollup = c
+				cp := c
+				saveColdRollup = &cp
+			}
 		}
 		if err != nil {
 			warnf("usage state save failed: %v", err)
 			u.dirty = true
 			if savePlan.saveCold && !coldWritten {
 				u.coldDirty = true
+				saveColdRollup = nil
 			}
 		} else {
 			u.fileInfo = hotInfo
 		}
 		u.mu.Unlock()
+	}
+	if saveColdRollup != nil && mayWrite {
+		saveColdRollupSidecar(u.opts.StatePath, *saveColdRollup)
 	}
 	if wantSaveRollup {
 		if err := SaveUsageRollup(saveRollupPath, saveRollup); err != nil {
@@ -2343,6 +2525,7 @@ func (u *UsageTracker) applyFileScanResultLocked(res fileScanResult, cutoff int6
 				u.dirty = true
 				if u.coldCutoff > 0 && bts < u.coldCutoff {
 					u.coldDirty = true
+					u.coldRollup.valid = false
 				}
 			} else {
 				lastBucket = u.addBucketOwnedLocked(ts, task.kind, ev.Provider, model, repo, ev.Usage, true)
@@ -2362,7 +2545,7 @@ func (u *UsageTracker) applyFileScanResultLocked(res fileScanResult, cutoff int6
 func (u *UsageTracker) LocalLimits() map[string]LocalLimit {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	u.ensureLoaded()
+	u.ensureHotLoaded()
 	out := map[string]LocalLimit{}
 	for k, v := range u.state.Limits {
 		if v != nil {
@@ -2377,26 +2560,84 @@ func (u *UsageTracker) LocalLimits() map[string]LocalLimit {
 func (u *UsageTracker) LiveSessions(now int64, filterAgent string) []LiveAgentSession {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	u.ensureLoaded()
+	u.ensureHotLoaded()
 	if now <= 0 {
 		now = time.Now().Unix()
 	}
 	return u.liveSessionsLocked(now, strings.ToLower(strings.TrimSpace(filterAgent)))
 }
 
-// Rollup returns a compact 365-day + rolling-24h UsageRollup built from the
-// tracker's loaded buckets (safe for concurrent callers).
-func (u *UsageTracker) Rollup(host string, now int64) UsageRollup {
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	u.ensureLoaded()
+// buildRollupLocked builds a UsageRollup using cached immutable cold daily rows
+// when available so hot-only updates only iterate hot buckets (TS >= coldCutoff).
+func (u *UsageTracker) buildRollupLocked(host string, now int64) (UsageRollup, *coldRollupCache) {
 	if now <= 0 {
 		now = time.Now().Unix()
 	}
 	if strings.TrimSpace(host) == "" {
 		host = LocalHostLabel()
 	}
-	return BuildUsageRollup(u.state.Buckets, host, now)
+	// Fast incremental path: when a cold cutoff exists strictly before the 24h
+	// rolling window and cold buckets have not been modified.
+	if u.coldCutoff > 0 && u.coldCutoff <= now-86400-usageBucketSec && !u.coldDirty && u.coldFileInfo != nil && u.hotBucketsValidLocked() {
+		tzLoc, tzName, tzOff, minOff, maxOff, winStart := currentColdRollupTZKey(now, u.coldMinTS, u.coldCutoff)
+		if u.coldRollup.matches(u.coldCutoff, u.coldFileInfo, u.state.Prices, tzLoc, tzName, tzOff, minOff, maxOff, winStart) {
+			return BuildUsageRollupFromColdAndHot(u.coldRollup.rows, u.activeHotBucketsLocked(), host, now), nil
+		}
+		if !u.coldLoaded && u.opts.StatePath != "" {
+			if sc, ok := loadColdRollupSidecar(u.opts.StatePath, u.coldCutoff, u.coldFileInfo, u.state.Prices, tzLoc, tzName, tzOff, minOff, maxOff, winStart); ok {
+				u.coldRollup = sc
+				return BuildUsageRollupFromColdAndHot(u.coldRollup.rows, u.activeHotBucketsLocked(), host, now), nil
+			}
+		}
+		// Cache miss: load cold buckets, aggregate cold once, cache in memory + sidecar.
+		u.ensureColdLoadedLocked()
+		if u.hotBucketsValidLocked() && u.coldFileInfo != nil {
+			coldRows := BuildColdRollupDaily(u.state.Buckets, u.coldCutoff, now)
+			c := coldRollupCache{
+				valid:       true,
+				cutoff:      u.coldCutoff,
+				coldSize:    u.coldFileInfo.Size(),
+				coldMtime:   u.coldFileInfo.ModTime().UnixNano(),
+				tzLocation:  tzLoc,
+				tzName:      tzName,
+				tzOffset:    tzOff,
+				coldMinOff:  minOff,
+				coldMaxOff:  maxOff,
+				windowStart: winStart,
+				pricesID:    u.state.Prices,
+				rows:        coldRows,
+			}
+			u.coldRollup = c
+			var sidecar *coldRollupCache
+			if u.opts.StatePath != "" && !u.readOnly {
+				cp := c
+				sidecar = &cp
+			}
+			return BuildUsageRollupFromColdAndHot(coldRows, u.activeHotBucketsLocked(), host, now), sidecar
+		}
+	}
+	u.ensureColdLoadedLocked()
+	return BuildUsageRollup(u.state.Buckets, host, now), nil
+}
+
+// Rollup returns a compact 365-day + rolling-24h UsageRollup built from the
+// tracker's loaded buckets (safe for concurrent callers).
+func (u *UsageTracker) Rollup(host string, now int64) UsageRollup {
+	u.mu.Lock()
+	u.ensureHotLoaded()
+	if now <= 0 {
+		now = time.Now().Unix()
+	}
+	if strings.TrimSpace(host) == "" {
+		host = LocalHostLabel()
+	}
+	rollup, sidecar := u.buildRollupLocked(host, now)
+	statePath := u.opts.StatePath
+	u.mu.Unlock()
+	if sidecar != nil {
+		saveColdRollupSidecar(statePath, *sidecar)
+	}
+	return rollup
 }
 
 // usageWindowDays is how many local calendar days, ending today, a usage
@@ -2431,7 +2672,7 @@ func usageWindow(sinceSec float64, now int64) (from, to int64) {
 func (u *UsageTracker) Query(sinceSec float64, by, filterAgent string, includeLive bool, now int64) UsageReport {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	u.ensureLoaded()
+	u.ensureHotLoaded()
 	if now <= 0 {
 		now = time.Now().Unix()
 	}
@@ -2442,41 +2683,41 @@ func (u *UsageTracker) Query(sinceSec float64, by, filterAgent string, includeLi
 		by = "agent"
 	}
 	fromTS, toTS := usageWindow(sinceSec, now)
+	if !u.coldLoaded && u.coldFileInfo != nil && (u.coldCutoff == 0 || fromTS < u.coldCutoff) {
+		u.ensureColdLoadedLocked()
+	}
 	filterAgent = strings.ToLower(strings.TrimSpace(filterAgent))
 
 	type acc struct {
 		usage    TokenUsage
 		unpriced bool
+		present  bool
 	}
-	groups := map[string]*acc{}
 	var totals acc
 	unpricedModels := map[string]bool{}
 
-	for _, b := range u.state.Buckets {
-		if b.TS < fromTS || b.TS >= toTS {
-			continue
+	srcBuckets := u.state.Buckets
+	if u.coldCutoff > 0 && fromTS >= u.coldCutoff && u.hotBucketsValidLocked() {
+		srcBuckets = u.activeHotBucketsLocked()
+	}
+
+	var groups map[string]*acc
+	var dayPoints []DailyPoint
+	var dayBounds []int64
+	var dayAcc []acc
+	if by == "day" {
+		wDays := usageWindowDays(sinceSec)
+		if wDays <= 0 {
+			wDays = 3 // covers any <=24h rolling window across local midnight + DST
 		}
-		if filterAgent != "" && b.Kind != filterAgent {
-			continue
-		}
-		var key string
-		switch by {
-		case "model":
-			key = b.Model
-		case "provider":
-			key = providerGroupKey(b.Kind, b.Provider, b.Model)
-		case "repo":
-			key = b.Repo
-		case "day":
-			key = time.Unix(b.TS, 0).Local().Format("2006-01-02")
-		default:
-			key = b.Kind
-		}
-		g := groups[key]
-		if g == nil {
-			g = &acc{}
-			groups[key] = g
-		}
+		dayPoints, dayBounds = makeContiguousDayWindow(wDays, now)
+		dayAcc = make([]acc, len(dayPoints))
+	} else {
+		groups = map[string]*acc{}
+	}
+
+	addToAcc := func(g *acc, b *UsageBucket) {
+		g.present = true
 		us := b.Usage
 		us.Est = nil // only the sum of the costs is wanted
 		g.usage.Add(us)
@@ -2488,6 +2729,50 @@ func (u *UsageTracker) Query(sinceSec float64, by, filterAgent string, includeLi
 				unpricedModels[b.Model] = true
 			}
 		}
+	}
+
+	for _, b := range srcBuckets {
+		if b == nil || b.TS < fromTS || b.TS >= toTS {
+			continue
+		}
+		if filterAgent != "" && b.Kind != filterAgent {
+			continue
+		}
+		if by == "day" {
+			if idx := dayIndexForTS(b.TS, dayBounds); idx >= 0 {
+				addToAcc(&dayAcc[idx], b)
+				continue
+			}
+			// Rare out-of-window future timestamp fallback.
+			key := time.Unix(b.TS, 0).Local().Format("2006-01-02")
+			if groups == nil {
+				groups = map[string]*acc{}
+			}
+			g := groups[key]
+			if g == nil {
+				g = &acc{}
+				groups[key] = g
+			}
+			addToAcc(g, b)
+			continue
+		}
+		var key string
+		switch by {
+		case "model":
+			key = b.Model
+		case "provider":
+			key = providerGroupKey(b.Kind, b.Provider, b.Model)
+		case "repo":
+			key = b.Repo
+		default:
+			key = b.Kind
+		}
+		g := groups[key]
+		if g == nil {
+			g = &acc{}
+			groups[key] = g
+		}
+		addToAcc(g, b)
 	}
 
 	toRow := func(key string, a *acc) UsageRow {
@@ -2510,13 +2795,25 @@ func (u *UsageTracker) Query(sinceSec float64, by, filterAgent string, includeLi
 			Unpriced:     a.unpriced,
 		}
 	}
-	rows := make([]UsageRow, 0, len(groups))
-	for k, a := range groups {
-		rows = append(rows, toRow(k, a))
-	}
+	var rows []UsageRow
 	if by == "day" {
-		sort.Slice(rows, func(i, j int) bool { return rows[i].Key < rows[j].Key })
+		rows = make([]UsageRow, 0, len(dayPoints)+len(groups))
+		for i := range dayAcc {
+			if dayAcc[i].present {
+				rows = append(rows, toRow(dayPoints[i].Date, &dayAcc[i]))
+			}
+		}
+		if len(groups) > 0 {
+			for k, a := range groups {
+				rows = append(rows, toRow(k, a))
+			}
+			sort.Slice(rows, func(i, j int) bool { return rows[i].Key < rows[j].Key })
+		}
 	} else {
+		rows = make([]UsageRow, 0, len(groups))
+		for k, a := range groups {
+			rows = append(rows, toRow(k, a))
+		}
 		sort.Slice(rows, func(i, j int) bool {
 			if rows[i].Total != rows[j].Total {
 				return rows[i].Total > rows[j].Total
@@ -2678,11 +2975,19 @@ func cmdUsage(a *Args) error {
 	}
 
 	// Linked session-tree (--sessions) and PR attribution (--by pr) views.
+	// BuildLinkedReport reads only u.state.Files (not buckets), so skip loading
+	// cold buckets.
 	if a.Sessions || by == "pr" {
 		tr := newUsageTracker(UsageOptions{AllowNetPriceRefresh: true})
 		tr.Scan(now)
 		jobsDir := filepath.Join(filepath.Dir(StateFile), "jobs")
+		tr.mu.Lock()
+		tr.skipColdLoad = true
+		tr.mu.Unlock()
 		linked := tr.BuildLinkedReport(since, a.FilterAgent, jobsDir, cfg.PRCoordDirs, now)
+		tr.mu.Lock()
+		tr.skipColdLoad = false
+		tr.mu.Unlock()
 		if a.Limit > 0 && len(linked.Sessions) > a.Limit {
 			linked.Sessions = linked.Sessions[:a.Limit]
 		}
@@ -2728,6 +3033,7 @@ func cmdUsage(a *Args) error {
 			return fail("agent-coord usage --bedside: %v", err)
 		}
 		tr.mu.Lock()
+		tr.ensureColdLoadedLocked()
 		merged := mergeBedsideBuckets(tr.state.Buckets, ds)
 		tr.mu.Unlock()
 		rep := tr.Query(since, by, a.FilterAgent, a.Live, now)
@@ -2756,7 +3062,17 @@ func cmdUsage(a *Args) error {
 	}
 	tr := newUsageTracker(UsageOptions{AllowNetPriceRefresh: true})
 	tr.Scan(now)
-	rep = tr.Query(since, by, a.FilterAgent, a.Live, now)
+	if a.Live && !a.JSON {
+		rep = UsageReport{
+			SinceSec:    since,
+			By:          by,
+			AgentFilter: strings.ToLower(strings.TrimSpace(a.FilterAgent)),
+			Live:        tr.LiveSessions(now, a.FilterAgent),
+			ScannedAt:   now,
+		}
+	} else {
+		rep = tr.Query(since, by, a.FilterAgent, a.Live, now)
+	}
 	printUsageReport(&rep, a.JSON, a.Live)
 	return nil
 }

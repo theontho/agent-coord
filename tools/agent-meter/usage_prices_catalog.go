@@ -111,6 +111,28 @@ func applyPriceCatalogCache(t *PriceTable, c *PriceCatalogCache) {
 	if t == nil || c == nil {
 		return
 	}
+	if n := len(c.Models) + len(c.OpenRouterObserved); n > 32 {
+		want := len(t.Models) + n
+		if cap(t.Models) < want {
+			grown := make([]priceEntry, len(t.Models), want)
+			copy(grown, t.Models)
+			t.Models = grown
+		}
+		if len(t.exact) < want/2 {
+			ex := make(map[priceExactKey]int, want)
+			for k, v := range t.exact {
+				ex[k] = v
+			}
+			t.exact = ex
+		}
+		if len(t.byKey) < want/2 {
+			bk := make(map[priceExactKey]int, want)
+			for k, v := range t.byKey {
+				bk[k] = v
+			}
+			t.byKey = bk
+		}
+	}
 	// Apply canonical entries first, then provider-scoped entries, then observed OpenRouter rates.
 	for _, e := range c.Models {
 		if normalizeProvider(e.Provider) != "" {
