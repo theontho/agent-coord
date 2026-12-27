@@ -404,6 +404,9 @@ func (c *Coordinator) opWhy(req map[string]any, _ string) reply {
 	}
 	for _, x := range c.State.Queue {
 		if x.ID == id {
+			if x.DiskSlotSize > 0 || x.DiskSlotReq != "" {
+				c.reloadDiskPool()
+			}
 			out := c.explain(x, true)
 			out["id"], out["state"], out["agent"], out["label"] = id, "waiting", x.Agent, x.Label
 			out["position"] = indexOf(c.State.Queue, x)

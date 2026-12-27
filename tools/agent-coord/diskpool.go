@@ -31,6 +31,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -56,7 +57,43 @@ var (
 	diskPoolLookupUser   = user.Lookup
 	diskPoolStatePointer = func() string { return filepath.Join(filepath.Dir(StateFile), "disk-pool.json") }
 	diskSlotQuotaHitFn   = diskSlotQuotaHit
+	diskSlotFSStatFn     = diskSlotFSStat
+
+	diskQuotaProbeBuf [4096]byte
+	errQuotaReached   = errors.New("disk slot quota reached")
+
+	diskPoolNegTTL     = 1 * time.Second
+	diskPoolCacheMu    sync.Mutex
+	diskPoolPtrCache   = map[string]diskPoolPtrCacheEntry{}
+	diskPoolManifestSz = map[string]diskPoolManifestSizeEntry{}
 )
+
+type diskPoolPtrCacheEntry struct {
+	exists       bool
+	mtime        time.Time
+	size         int64
+	manifestPath string
+	checkedAt    time.Time
+}
+
+type diskPoolManifestSizeEntry struct {
+	mtime time.Time
+	size  int64
+}
+
+func invalidateDiskPoolCache(ptrPath string) {
+	diskPoolCacheMu.Lock()
+	if ptrPath == "" {
+		clear(diskPoolPtrCache)
+		clear(diskPoolManifestSz)
+	} else {
+		if entry, ok := diskPoolPtrCache[ptrPath]; ok && entry.manifestPath != "" {
+			delete(diskPoolManifestSz, entry.manifestPath)
+		}
+		delete(diskPoolPtrCache, ptrPath)
+	}
+	diskPoolCacheMu.Unlock()
+}
 
 // DiskSlot is one quota'd directory in the pre-provisioned pool.
 type DiskSlot struct {
@@ -129,9 +166,14 @@ func parseDiskSlotSpec(spec string) ([]int64, error) {
 // detectFSAt detects the mount point, filesystem type, mount source, and super
 // options for path from mountInfoPath (/proc/self/mountinfo).
 func detectFSAt(path string) (mount, fsType, source, superOpts string, ok bool) {
+	mount, fsType, source, superOpts, _, ok = detectFSInfoAt(path)
+	return mount, fsType, source, superOpts, ok
+}
+
+func detectFSInfoAt(path string) (mount, fsType, source, superOpts, mountRoot string, ok bool) {
 	data, err := os.ReadFile(mountInfoPath)
 	if err != nil {
-		return "", "", "", "", false
+		return "", "", "", "", "", false
 	}
 	abs := resolvePath(expandUser(path))
 	// Walk up to nearest existing parent if path doesn't exist yet.
@@ -142,7 +184,7 @@ func detectFSAt(path string) (mount, fsType, source, superOpts string, ok bool) 
 		}
 		cur = filepath.Dir(cur)
 	}
-	var bestMount, bestFS, bestSrc, bestOpts string
+	var bestMount, bestFS, bestSrc, bestOpts, bestRoot string
 	bestLen := -1
 	for _, line := range strings.Split(string(data), "\n") {
 		left, right, found := strings.Cut(line, " - ")
@@ -163,7 +205,7 @@ func detectFSAt(path string) (mount, fsType, source, superOpts string, ok bool) 
 		if cur == point || strings.HasPrefix(cur, prefix) {
 			if len(point) > bestLen {
 				bestLen = len(point)
-				bestMount, bestFS, bestSrc = point, rf[0], rf[1]
+				bestMount, bestFS, bestSrc, bestRoot = point, rf[0], rf[1], lf[3]
 				if len(rf) >= 3 {
 					bestOpts = rf[2]
 				} else {
@@ -172,7 +214,7 @@ func detectFSAt(path string) (mount, fsType, source, superOpts string, ok bool) 
 			}
 		}
 	}
-	return bestMount, bestFS, bestSrc, bestOpts, bestLen >= 0
+	return bestMount, bestFS, bestSrc, bestOpts, bestRoot, bestLen >= 0
 }
 
 // safePoolRoot rejects dangerous pool root paths so emptying a slot can never
@@ -239,8 +281,7 @@ func diskSlotQuotaHit(slotPath string, slotSize int64) bool {
 			return true
 		}
 	} else {
-		buf := make([]byte, 4096)
-		_, werr := f.Write(buf)
+		_, werr := f.Write(diskQuotaProbeBuf[:])
 		serr := f.Sync()
 		_ = f.Close()
 		_ = os.Remove(probe)
@@ -249,12 +290,54 @@ func diskSlotQuotaHit(slotPath string, slotSize int64) bool {
 		}
 	}
 	if slotSize > 0 {
-		used := treeBytes(slotPath)
-		if used >= slotSize*95/100 {
+		quota := slotSize * 95 / 100
+		if total, avail, ok := diskSlotFSStatFn(slotPath); ok && total > 0 && avail >= 0 && avail <= total {
+			diff := total - slotSize
+			if diff < 0 {
+				diff = -diff
+			}
+			// O(1) statfs fast path when the slot sits on a dedicated mount/quota
+			// whose reported capacity matches slotSize within ±5%.
+			if diff <= slotSize/20 {
+				used := total - avail
+				if used >= quota || avail <= slotSize*2/100 {
+					return true
+				}
+				if used < slotSize*90/100 && avail > slotSize*10/100 {
+					return false
+				}
+				// Near the 90–95% boundary: conservatively fall back to walking.
+			}
+		}
+		if treeBytesAtLeast(slotPath, quota) {
 			return true
 		}
 	}
 	return false
+}
+
+// treeBytesAtLeast reports whether allocated bytes under path reach at least
+// limit, stopping immediately once limit is reached.
+func treeBytesAtLeast(path string, limit int64) bool {
+	if limit <= 0 {
+		return true
+	}
+	var total int64
+	err := filepath.WalkDir(path, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || p == path {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return nil
+		}
+		total += allocated(info)
+		if total >= limit {
+			return errQuotaReached
+		}
+		return nil
+	})
+	return errors.Is(err, errQuotaReached) || total >= limit
 }
 
 // ---------------------------------------------------------------- setup (one-time root via sudo-session)
@@ -542,7 +625,11 @@ func diskPoolSetup(a *Args) (int, error) {
 				return err
 			}
 			ptrData, _ := json.MarshalIndent(diskPoolPointer{Path: poolPath}, "", "  ")
-			return writeOwned(ownerHome, pointerPath, append(ptrData, '\n'), uid, gid)
+			if err := writeOwned(ownerHome, pointerPath, append(ptrData, '\n'), uid, gid); err != nil {
+				return err
+			}
+			invalidateDiskPoolCache(pointerPath)
+			return nil
 		},
 	})
 
@@ -652,10 +739,21 @@ func printDiskPool(pool map[string]any, now float64) {
 // stateFile, or config.DiskPool) when its file changes, merging slot
 // definitions into State.DiskPool while preserving held/kept runtime state.
 func (c *Coordinator) reloadDiskPool() {
+	c.reloadDiskPoolMode(false)
+}
+
+// reloadDiskPoolForce bypasses the negative ENOENT TTL on disk-pool.json so
+// explicit disk-slot requests and disk-pool commands discover newly created
+// pools immediately while still reusing the mtime+size positive cache.
+func (c *Coordinator) reloadDiskPoolForce() {
+	c.reloadDiskPoolMode(true)
+}
+
+func (c *Coordinator) reloadDiskPoolMode(force bool) {
 	if c.memoryOnly {
 		return
 	}
-	manifestPath := c.diskPoolManifestPath()
+	manifestPath := c.diskPoolManifestPath(force)
 	if manifestPath == "" {
 		return
 	}
@@ -663,8 +761,13 @@ func (c *Coordinator) reloadDiskPool() {
 	if err != nil {
 		return
 	}
-	if c.diskPoolLoaded && c.diskPoolPath == manifestPath && st.ModTime().Equal(c.diskPoolMtime) {
-		return
+	if c.diskPoolLoaded && c.State.DiskPool != nil && c.diskPoolPath == manifestPath && st.ModTime().Equal(c.diskPoolMtime) {
+		diskPoolCacheMu.Lock()
+		ms, ok := diskPoolManifestSz[manifestPath]
+		diskPoolCacheMu.Unlock()
+		if ok && ms.mtime.Equal(st.ModTime()) && ms.size == st.Size() {
+			return
+		}
 	}
 	data, err := os.ReadFile(manifestPath)
 	if err != nil {
@@ -678,6 +781,12 @@ func (c *Coordinator) reloadDiskPool() {
 	c.diskPoolLoaded = true
 	c.diskPoolPath = manifestPath
 	c.diskPoolMtime = st.ModTime()
+	diskPoolCacheMu.Lock()
+	if len(diskPoolManifestSz) > 64 {
+		clear(diskPoolManifestSz)
+	}
+	diskPoolManifestSz[manifestPath] = diskPoolManifestSizeEntry{mtime: st.ModTime(), size: st.Size()}
+	diskPoolCacheMu.Unlock()
 
 	prev := map[string]*DiskSlot{}
 	if c.State.DiskPool != nil {
@@ -696,20 +805,55 @@ func (c *Coordinator) reloadDiskPool() {
 	c.stateGen++
 }
 
-func (c *Coordinator) diskPoolManifestPath() string {
+func (c *Coordinator) diskPoolManifestPath(force bool) string {
 	if c.config != nil && c.config.DiskPool != "" {
 		return filepath.Join(expandUser(c.config.DiskPool), "pool.json")
 	}
 	ptrPath := filepath.Join(filepath.Dir(c.stateFile), "disk-pool.json")
+	now := time.Now()
+
+	diskPoolCacheMu.Lock()
+	entry, cached := diskPoolPtrCache[ptrPath]
+	diskPoolCacheMu.Unlock()
+
+	if cached && !force && !entry.exists && now.Sub(entry.checkedAt) < diskPoolNegTTL {
+		return ""
+	}
+	st, err := os.Stat(ptrPath)
+	if err != nil {
+		diskPoolCacheMu.Lock()
+		if len(diskPoolPtrCache) > 64 {
+			clear(diskPoolPtrCache)
+		}
+		diskPoolPtrCache[ptrPath] = diskPoolPtrCacheEntry{exists: false, checkedAt: now}
+		diskPoolCacheMu.Unlock()
+		return ""
+	}
+	if cached && entry.exists && st.ModTime().Equal(entry.mtime) && st.Size() == entry.size {
+		return entry.manifestPath
+	}
 	data, err := os.ReadFile(ptrPath)
 	if err != nil {
 		return ""
 	}
 	var p diskPoolPointer
-	if err := json.Unmarshal(data, &p); err != nil || p.Path == "" {
-		return ""
+	manifest := ""
+	if json.Unmarshal(data, &p) == nil && p.Path != "" {
+		manifest = filepath.Join(p.Path, "pool.json")
 	}
-	return filepath.Join(p.Path, "pool.json")
+	diskPoolCacheMu.Lock()
+	if len(diskPoolPtrCache) > 64 {
+		clear(diskPoolPtrCache)
+	}
+	diskPoolPtrCache[ptrPath] = diskPoolPtrCacheEntry{
+		exists:       true,
+		mtime:        st.ModTime(),
+		size:         st.Size(),
+		manifestPath: manifest,
+		checkedAt:    now,
+	}
+	diskPoolCacheMu.Unlock()
+	return manifest
 }
 
 // sweepDiskSlots frees any slot whose holding lease is gone (e.g. after a
@@ -828,7 +972,7 @@ func (c *Coordinator) validateDiskSlotRequest(size int64, slotName string) strin
 	if size == 0 && slotName == "" {
 		return ""
 	}
-	c.reloadDiskPool()
+	c.reloadDiskPoolForce()
 	if c.State.DiskPool == nil || len(c.State.DiskPool.Slots) == 0 {
 		return "no disk pool configured (run: sudo-session run -- agent-coord disk-pool setup --fs xfs|btrfs|zfs --path DIR --slots \"4x50G,4x200G\")"
 	}
@@ -857,6 +1001,9 @@ func (c *Coordinator) validateDiskSlotRequest(size int64, slotName string) strin
 func (c *Coordinator) pickDiskSlot(req *Lease) (*DiskSlot, string) {
 	if req.DiskSlotSize == 0 && req.DiskSlotReq == "" {
 		return nil, ""
+	}
+	if c.State.DiskPool == nil {
+		c.reloadDiskPool()
 	}
 	pool := c.State.DiskPool
 	if pool == nil || len(pool.Slots) == 0 {
@@ -974,11 +1121,15 @@ func (c *Coordinator) diskPoolStatus() any {
 
 // opDiskPool handles "agent-coord disk-pool status|release".
 func (c *Coordinator) opDiskPool(req map[string]any, agent string) reply {
-	c.reloadDiskPool()
+	c.reloadDiskPoolForce()
 	action := getStr(req, "action", "status")
 	switch action {
 	case "status":
-		return reply{"disk_pool": c.diskPoolStatus()}
+		var pool any
+		if c.State.DiskPool != nil {
+			pool = c.State.DiskPool
+		}
+		return reply{"disk_pool": pool}
 	case "release":
 		pool := c.State.DiskPool
 		if pool == nil {
