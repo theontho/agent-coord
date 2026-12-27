@@ -840,3 +840,288 @@ func TestDiscoverLogFilesJSONLDirsAndClaudeParentFirstOrder(t *testing.T) {
 	assertEq(t, byKey["pi"].Input, int64(400))
 	assertEq(t, byKey["pi"].Output, int64(60))
 }
+
+func TestDiscoverLogFilesIncludesOlderCodexDateDirsAndResumedSessions(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	claudeDir := filepath.Join(home, ".claude")
+	codexDir := filepath.Join(home, ".codex")
+
+	mustWrite := func(rel, body string, mtime time.Time) string {
+		p := filepath.Join(home, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if !mtime.IsZero() {
+			if err := os.Chtimes(p, mtime, mtime); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return p
+	}
+
+	nowT := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	now := nowT.Unix()
+	oldTime := nowT.Add(-60 * 24 * time.Hour) // well before 30d retention cutoff
+	recentTime := nowT.Add(-5 * time.Minute)
+
+	oldYear := mustWrite(".codex/sessions/2024/06/15/rollout-old-year.jsonl",
+		fmt.Sprintf(`{"timestamp":%q,"type":"session_meta","payload":{"id":"codex-resumed","cwd":"/src/app"}}`+"\n"+
+			`{"timestamp":%q,"type":"turn_context","payload":{"model":"gpt-5.4"}}`+"\n"+
+			`{"timestamp":%q,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":5000,"cached_input_tokens":0,"output_tokens":500,"reasoning_output_tokens":0,"cache_write_input_tokens":0},"last_token_usage":{"input_tokens":5000,"cached_input_tokens":0,"output_tokens":500,"reasoning_output_tokens":0,"cache_write_input_tokens":0}}}}`+"\n"+
+			`{"timestamp":%q,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":5400,"cached_input_tokens":0,"output_tokens":550,"reasoning_output_tokens":0,"cache_write_input_tokens":0},"last_token_usage":{"input_tokens":400,"cached_input_tokens":0,"output_tokens":50,"reasoning_output_tokens":0,"cache_write_input_tokens":0}}}}`+"\n",
+			oldTime.Format(time.RFC3339),
+			oldTime.Format(time.RFC3339),
+			oldTime.Format(time.RFC3339),
+			recentTime.Format(time.RFC3339),
+		), recentTime)
+	staleYear := mustWrite(".codex/sessions/2024/06/14/rollout-stale.jsonl",
+		fmt.Sprintf(`{"timestamp":%q,"type":"session_meta","payload":{"id":"codex-stale","cwd":"/src/app"}}`+"\n"+
+			`{"timestamp":%q,"type":"turn_context","payload":{"model":"gpt-5.4"}}`+"\n"+
+			`{"timestamp":%q,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":9000,"cached_input_tokens":0,"output_tokens":900,"reasoning_output_tokens":0,"cache_write_input_tokens":0},"last_token_usage":{"input_tokens":9000,"cached_input_tokens":0,"output_tokens":900,"reasoning_output_tokens":0,"cache_write_input_tokens":0}}}}`+"\n",
+			oldTime.Format(time.RFC3339),
+			oldTime.Format(time.RFC3339),
+			oldTime.Format(time.RFC3339),
+		), oldTime)
+	oldMonth := mustWrite(".codex/sessions/2026/03/10/rollout-old-month.jsonl", `{"type":"session_meta"}`+"\n", oldTime)
+	oldDay := mustWrite(".codex/sessions/2026/12/01/rollout-old-day.jsonl", `{"type":"session_meta"}`+"\n", oldTime)
+	inWindow := mustWrite(".codex/sessions/2026/12/13/rollout-in-window.jsonl", `{"type":"session_meta"}`+"\n", recentTime)
+	nonDate := mustWrite(".codex/sessions/misc/01/02/rollout-nondate.jsonl", `{"type":"session_meta"}`+"\n", recentTime)
+
+	all := discoverLogFiles(home, claudeDir, codexDir)
+	got := make(map[string]bool, len(all))
+	for _, d := range all {
+		got[d.path] = true
+	}
+	for _, want := range []string{oldYear, staleYear, oldMonth, oldDay, inWindow, nonDate} {
+		if !got[want] {
+			t.Fatalf("expected Codex file %q to be discovered regardless of date dir; got=%v", want, all)
+		}
+	}
+
+	// End-to-end Scan with 30-day retention: stale file is skipped by file-mtime
+	// cutoff, old event in resumed file is dropped by event-timestamp cutoff,
+	// and newly appended event in the 2024 date directory is counted.
+	tr := newUsageTracker(UsageOptions{
+		StatePath:   filepath.Join(home, "state", "usage.json"),
+		HomeDir:     home,
+		ClaudeDir:   claudeDir,
+		CodexDir:    codexDir,
+		OpenCodeDir: filepath.Join(home, "no-opencode"),
+		Retention:   30,
+	})
+	tr.Scan(now)
+	rep := tr.Query(30*86400, "agent", "", true, now)
+	if len(rep.Rows) != 1 || rep.Rows[0].Key != "codex" {
+		t.Fatalf("expected single codex row, got %+v", rep.Rows)
+	}
+	assertEq(t, rep.Rows[0].Input, int64(400))
+	assertEq(t, rep.Rows[0].Output, int64(50))
+	if _, scannedStale := tr.state.Files[staleYear]; scannedStale {
+		t.Fatalf("expected stale pre-cutoff file %q to be skipped by file-mtime cutoff", staleYear)
+	}
+}
+
+func TestUsageTrackerRollupRepairOnStaleOrCorruptRollup(t *testing.T) {
+	home := t.TempDir()
+	stateDir := filepath.Join(home, "state")
+	usagePath := filepath.Join(stateDir, "usage.json")
+	rollupPath := usageRollupPathForState(usagePath)
+	claudeDir := filepath.Join(home, ".claude")
+	projDir := filepath.Join(claudeDir, "projects", "demo")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC).Unix()
+	logLine := fmt.Sprintf(`{"type":"assistant","timestamp":%q,"cwd":"/work/app","sessionId":"s1","message":{"id":"m1","model":"claude-opus-4-6","usage":{"input_tokens":1000,"output_tokens":200}}}`,
+		time.Unix(now-300, 0).UTC().Format(time.RFC3339))
+	if err := os.WriteFile(filepath.Join(projDir, "s1.jsonl"), []byte(logLine+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	opts := UsageOptions{
+		StatePath:   usagePath,
+		HomeDir:     home,
+		ClaudeDir:   claudeDir,
+		CodexDir:    filepath.Join(home, ".codex"),
+		OpenCodeDir: filepath.Join(home, "no-opencode"),
+	}
+	tr := newUsageTracker(opts)
+	tr.Scan(now)
+	if tr.lastRollupAt != now {
+		t.Fatalf("initial lastRollupAt = %d, want %d", tr.lastRollupAt, now)
+	}
+	if r, ok := LoadUsageRollup(rollupPath); !ok || r.GeneratedAt != now {
+		t.Fatalf("expected valid initial rollup at %d, got ok=%v r=%+v", now, ok, r)
+	}
+
+	recentMtime := time.Unix(now-5, 0)
+	olderMtime := time.Unix(now-20, 0)
+	newerMtime := time.Unix(now-2, 0)
+
+	// 1. Corrupt rollup with recent filesystem mtime must be repaired immediately.
+	if err := os.WriteFile(rollupPath, []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(rollupPath, recentMtime, recentMtime)
+	trCorrupt := newUsageTracker(opts)
+	trCorrupt.Scan(now)
+	if r, ok := LoadUsageRollup(rollupPath); !ok || r.GeneratedAt != now || len(r.Daily) == 0 {
+		t.Fatalf("corrupt rollup was not repaired: ok=%v r=%+v", ok, r)
+	}
+
+	// 2. Unsupported version with recent filesystem mtime must be repaired immediately.
+	if err := os.WriteFile(rollupPath, []byte(fmt.Sprintf(`{"version":999,"generated_at":%d}`, now-5)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(rollupPath, recentMtime, recentMtime)
+	trVer := newUsageTracker(opts)
+	trVer.Scan(now)
+	if r, ok := LoadUsageRollup(rollupPath); !ok || r.Version != usageRollupVersion || r.GeneratedAt != now {
+		t.Fatalf("unsupported-version rollup was not repaired: ok=%v r=%+v", ok, r)
+	}
+
+	// 3. Stale GeneratedAt with recent filesystem mtime must be repaired immediately.
+	staleRollup := BuildUsageRollup(tr.state.Buckets, LocalHostLabel(), now-120)
+	if err := SaveUsageRollup(rollupPath, staleRollup); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(rollupPath, recentMtime, recentMtime)
+	trStaleGen := newUsageTracker(opts)
+	trStaleGen.Scan(now)
+	if r, ok := LoadUsageRollup(rollupPath); !ok || r.GeneratedAt != now {
+		t.Fatalf("stale-GeneratedAt rollup was not repaired: ok=%v r=%+v", ok, r)
+	}
+
+	// 4. usage.json newer than usage-rollup.json (e.g. previous process failed saving rollup)
+	// must trigger immediate repair even when rollup GeneratedAt < 60s old.
+	recentRollup := BuildUsageRollup(tr.state.Buckets, LocalHostLabel(), now-10)
+	if err := SaveUsageRollup(rollupPath, recentRollup); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(rollupPath, olderMtime, olderMtime)
+	_ = os.Chtimes(usagePath, newerMtime, newerMtime)
+	trNewerState := newUsageTracker(opts)
+	trNewerState.Scan(now)
+	if r, ok := LoadUsageRollup(rollupPath); !ok || r.GeneratedAt != now {
+		t.Fatalf("rollup older than usage.json was not repaired: ok=%v r=%+v", ok, r)
+	}
+
+	// 5. Valid, fresh rollup newer than usage.json skips regeneration and tracks
+	// GeneratedAt rather than the filesystem mtime.
+	validRollup := BuildUsageRollup(tr.state.Buckets, LocalHostLabel(), now-15)
+	if err := SaveUsageRollup(rollupPath, validRollup); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(usagePath, olderMtime, olderMtime)
+	_ = os.Chtimes(rollupPath, recentMtime, recentMtime) // mtime is now-5, GeneratedAt is now-15
+	trFresh := newUsageTracker(opts)
+	trFresh.Scan(now)
+	if trFresh.lastRollupAt != now-15 {
+		t.Fatalf("lastRollupAt = %d, want GeneratedAt %d (not mtime %d)", trFresh.lastRollupAt, now-15, now-5)
+	}
+	if r, ok := LoadUsageRollup(rollupPath); !ok || r.GeneratedAt != now-15 {
+		t.Fatalf("fresh rollup should not have been overwritten: ok=%v r=%+v", ok, r)
+	}
+}
+
+func TestDiscoverLogFilesParallelDeterminism(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	claudeDir := filepath.Join(home, ".claude")
+	codexDir := filepath.Join(home, ".codex")
+
+	mustWrite := func(rel, body string) {
+		p := filepath.Join(home, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for i := 0; i < 12; i++ {
+		mustWrite(fmt.Sprintf(".claude/projects/proj-%02d/top.jsonl", i), "{}\n")
+		mustWrite(fmt.Sprintf(".claude/projects/proj-%02d/sess.jsonl/subagents/sub.jsonl", i), "{}\n")
+		mustWrite(fmt.Sprintf(".codex/sessions/2026/12/%02d/rollout-%02d.jsonl", 10+i%5, i), "{}\n")
+		mustWrite(fmt.Sprintf(".pi/agent/sessions/p-%02d/s.jsonl", i), "{}\n")
+		mustWrite(fmt.Sprintf(".omp/agent/sessions/o-%02d/dir.jsonl/s.jsonl", i), "{}\n")
+		mustWrite(fmt.Sprintf(".copilot/session-state/cp-%02d/events.jsonl", i), "{}\n")
+		mustWrite(fmt.Sprintf(".gemini/antigravity-cli/brain/agy-%02d/.system_generated/logs/transcript_full.jsonl", i), "{}\n")
+		mustWrite(fmt.Sprintf(".grok/sessions/repo-%02d/s-%02d/events.jsonl", i, i), "{}\n")
+		mustWrite(fmt.Sprintf(".grok/sessions/repo-%02d/s-%02d/usage.json", i, i), "{}")
+	}
+	mustWrite(".omp/agent/sessions/remote-peer/p/s.jsonl", "{}\n")
+
+	baseline := discoverLogFiles(home, claudeDir, codexDir)
+	if len(baseline) != 12*8 {
+		t.Fatalf("expected %d discovered files, got %d", 12*8, len(baseline))
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan string, 16)
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for r := 0; r < 3; r++ {
+				got := discoverLogFiles(home, claudeDir, codexDir)
+				if len(got) != len(baseline) {
+					errs <- fmt.Sprintf("len mismatch: %d != %d", len(got), len(baseline))
+					return
+				}
+				for i := range got {
+					if got[i] != baseline[i] {
+						errs <- fmt.Sprintf("idx %d mismatch: %+v != %+v", i, got[i], baseline[i])
+						return
+					}
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		t.Fatal(e)
+	}
+}
+
+func BenchmarkDiscoverLogFiles(b *testing.B) {
+	home := b.TempDir()
+	claudeDir := filepath.Join(home, ".claude")
+	codexDir := filepath.Join(home, ".codex")
+	write := func(rel string) {
+		p := filepath.Join(home, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			b.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("{}\n"), 0o644); err != nil {
+			b.Fatal(err)
+		}
+	}
+	for i := 0; i < 40; i++ {
+		write(fmt.Sprintf(".claude/projects/p-%02d/top.jsonl", i))
+		write(fmt.Sprintf(".claude/projects/p-%02d/s/subagents/sub.jsonl", i))
+		write(fmt.Sprintf(".gemini/antigravity-cli/brain/agy-%02d/.system_generated/logs/transcript_full.jsonl", i))
+		write(fmt.Sprintf(".grok/sessions/r-%02d/s/events.jsonl", i))
+		write(fmt.Sprintf(".copilot/session-state/cp-%02d/events.jsonl", i))
+	}
+	for y := 2024; y <= 2026; y++ {
+		for m := 1; m <= 12; m++ {
+			write(fmt.Sprintf(".codex/sessions/%04d/%02d/15/rollout-1.jsonl", y, m))
+		}
+	}
+	b.Run("AllSurfaces", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			got := discoverLogFiles(home, claudeDir, codexDir)
+			if len(got) != 236 {
+				b.Fatalf("got %d files, want 236", len(got))
+			}
+		}
+	})
+}

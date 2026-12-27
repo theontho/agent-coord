@@ -35,6 +35,42 @@ func normalizeUsageBuckets(buckets map[string]*UsageBucket) (map[string]*UsageBu
 	if len(buckets) == 0 {
 		return buckets, false
 	}
+	needsNorm := false
+	for k, b := range buckets {
+		if b == nil || b.Model == "" || b.Repo == "" {
+			needsNorm = true
+			break
+		}
+		prov := b.Provider
+		if prov == "" {
+			prefix := strconv.FormatInt(b.TS, 10) + "|" + b.Kind + "|"
+			suffix := "|" + b.Model + "|" + b.Repo
+			if strings.HasPrefix(k, prefix) && strings.HasSuffix(k, suffix) && len(k) > len(prefix)+len(suffix) {
+				mid := k[len(prefix) : len(k)-len(suffix)]
+				if !strings.Contains(mid, "|") {
+					needsNorm = true
+					break
+				}
+			}
+		} else if normalizeProvider(prov) != prov {
+			needsNorm = true
+			break
+		}
+		if b.Kind != "pi" && b.Kind != "opencode" && b.Kind != "dsh" {
+			if providerFor(b.Kind, prov, b.Model) != prov {
+				needsNorm = true
+				break
+			}
+		}
+		if bucketKeyWithProvider(b.TS, b.Kind, prov, b.Model, b.Repo) != k {
+			needsNorm = true
+			break
+		}
+	}
+	if !needsNorm {
+		return buckets, false
+	}
+
 	keys := make([]string, 0, len(buckets))
 	for k := range buckets {
 		keys = append(keys, k)

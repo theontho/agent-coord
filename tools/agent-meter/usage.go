@@ -714,95 +714,177 @@ func statDirEntryFollow(parent string, e os.DirEntry) (size, mtimeNS, mtimeUnix 
 	return info.Size(), mt.UnixNano(), mt.Unix(), true
 }
 
-func discoverLogFiles(homeDir, claudeDir, codexDir string) []discoveredLogFile {
-	seenFiles := map[string]bool{}
-	var out []discoveredLogFile
-	addFile := func(kind, path string, size, mtimeNS, mtimeUnix int64) {
-		if seenFiles[path] {
-			return
+// parallelForBounded executes fn(0..n-1) with bounded concurrency without
+// blocking or starving across concurrent surfaces.
+func parallelForBounded(n int, workers int, fn func(i int)) {
+	if n < 4 || workers <= 1 {
+		for i := 0; i < n; i++ {
+			fn(i)
 		}
-		seenFiles[path] = true
-		d := discoveredLogFile{
-			kind:      kind,
-			path:      path,
-			size:      size,
-			mtimeNS:   mtimeNS,
-			mtimeUnix: mtimeUnix,
-		}
-		if kind == "grok" {
-			gp := filepath.Join(filepath.Dir(path), "usage.json")
-			if ainfo, err := os.Stat(gp); err == nil {
-				d.grokUsagePath = gp
-				d.auxSize = ainfo.Size()
-				d.auxMtime = ainfo.ModTime().UnixNano()
-			}
-		}
-		out = append(out, d)
+		return
 	}
-	addStatPath := func(kind, path string) {
-		info, err := os.Stat(path)
-		if err != nil || info.IsDir() {
-			return
-		}
-		mt := info.ModTime()
-		addFile(kind, path, info.Size(), mt.UnixNano(), mt.Unix())
-	}
-	scanJSONLDir := func(kind, dir string) {
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			return
-		}
-		for _, e := range entries {
-			if !strings.HasSuffix(e.Name(), ".jsonl") {
-				continue
+	wCount := min(n, workers)
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(wCount - 1)
+	for w := 1; w < wCount; w++ {
+		go func() {
+			defer restoreTerminalOnPanic()
+			defer wg.Done()
+			for {
+				i := int(next.Add(1) - 1)
+				if i >= n {
+					return
+				}
+				fn(i)
 			}
-			if sz, mns, mu, ok := statDirEntryFollow(dir, e); ok {
-				addFile(kind, filepath.Join(dir, e.Name()), sz, mns, mu)
-			}
-		}
+		}()
 	}
+	for {
+		i := int(next.Add(1) - 1)
+		if i >= n {
+			break
+		}
+		fn(i)
+	}
+	wg.Wait()
+}
 
-	// 1. Claude: <claudeDir>/projects/*/*.jsonl and */*/subagents/*.jsonl (+ ~/.config/claude)
-	claudeRoots := []string{filepath.Join(claudeDir, "projects")}
-	if cfgProj := filepath.Join(homeDir, ".config", "claude", "projects"); filepath.Clean(cfgProj) != filepath.Clean(claudeRoots[0]) {
-		claudeRoots = append(claudeRoots, cfgProj)
+func statLogFilePath(kind, path string) (discoveredLogFile, bool) {
+	info, err := os.Stat(path)
+	if err != nil || info.IsDir() {
+		return discoveredLogFile{}, false
 	}
-	for _, projRoot := range claudeRoots {
-		projs, err := os.ReadDir(projRoot)
-		if err != nil {
+	mt := info.ModTime()
+	d := discoveredLogFile{
+		kind:      kind,
+		path:      path,
+		size:      info.Size(),
+		mtimeNS:   mt.UnixNano(),
+		mtimeUnix: mt.Unix(),
+	}
+	if kind == "grok" {
+		gp := filepath.Join(filepath.Dir(path), "usage.json")
+		if ainfo, err := os.Stat(gp); err == nil {
+			d.grokUsagePath = gp
+			d.auxSize = ainfo.Size()
+			d.auxMtime = ainfo.ModTime().UnixNano()
+		}
+	}
+	return d, true
+}
+
+func scanJSONLDirFiles(kind, dir string) []discoveredLogFile {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	var files []discoveredLogFile
+	for _, e := range entries {
+		if !strings.HasSuffix(e.Name(), ".jsonl") {
 			continue
 		}
-		var subagentDirs []string
-		for _, p := range projs {
-			if !isDirEntryDirFollow(projRoot, p) {
-				continue
-			}
-			projDir := filepath.Join(projRoot, p.Name())
-			entries, err := os.ReadDir(projDir)
+		if sz, mns, mu, ok := statDirEntryFollow(dir, e); ok {
+			files = append(files, discoveredLogFile{
+				kind:      kind,
+				path:      filepath.Join(dir, e.Name()),
+				size:      sz,
+				mtimeNS:   mns,
+				mtimeUnix: mu,
+			})
+		}
+	}
+	return files
+}
+
+func discoverLogFiles(homeDir, claudeDir, codexDir string) []discoveredLogFile {
+	perSurfaceWorkers := min(6, max(2, runtime.NumCPU()/2))
+	surfaceOut := make([][]discoveredLogFile, 7)
+
+	var swg sync.WaitGroup
+	swg.Add(7)
+
+	// 1. Claude: <claudeDir>/projects/*/*.jsonl and */*/subagents/*.jsonl (+ ~/.config/claude)
+	// Preserves strict parent-first ordering per root while parallelizing project/subagent reads.
+	go func() {
+		defer restoreTerminalOnPanic()
+		defer swg.Done()
+		claudeRoots := []string{filepath.Join(claudeDir, "projects")}
+		if cfgProj := filepath.Join(homeDir, ".config", "claude", "projects"); filepath.Clean(cfgProj) != filepath.Clean(claudeRoots[0]) {
+			claudeRoots = append(claudeRoots, cfgProj)
+		}
+		var out []discoveredLogFile
+		for _, projRoot := range claudeRoots {
+			projs, err := os.ReadDir(projRoot)
 			if err != nil {
 				continue
 			}
-			for _, e := range entries {
-				name := e.Name()
-				if strings.HasSuffix(name, ".jsonl") {
-					if sz, mns, mu, ok := statDirEntryFollow(projDir, e); ok {
-						addFile("claude", filepath.Join(projDir, name), sz, mns, mu)
-						continue
+			topSlots := make([][]discoveredLogFile, len(projs))
+			subDirSlots := make([][]string, len(projs))
+			parallelForBounded(len(projs), perSurfaceWorkers, func(i int) {
+				p := projs[i]
+				if !isDirEntryDirFollow(projRoot, p) {
+					return
+				}
+				projDir := filepath.Join(projRoot, p.Name())
+				entries, err := os.ReadDir(projDir)
+				if err != nil {
+					return
+				}
+				var tops []discoveredLogFile
+				var subs []string
+				for _, e := range entries {
+					name := e.Name()
+					if strings.HasSuffix(name, ".jsonl") {
+						if sz, mns, mu, ok := statDirEntryFollow(projDir, e); ok {
+							tops = append(tops, discoveredLogFile{
+								kind:      "claude",
+								path:      filepath.Join(projDir, name),
+								size:      sz,
+								mtimeNS:   mns,
+								mtimeUnix: mu,
+							})
+							continue
+						}
+					}
+					if isDirEntryDirFollow(projDir, e) {
+						subs = append(subs, filepath.Join(projDir, name, "subagents"))
 					}
 				}
-				if isDirEntryDirFollow(projDir, e) {
-					subagentDirs = append(subagentDirs, filepath.Join(projDir, name, "subagents"))
-				}
+				topSlots[i] = tops
+				subDirSlots[i] = subs
+			})
+			for _, tops := range topSlots {
+				out = append(out, tops...)
+			}
+			var subagentDirs []string
+			for _, subs := range subDirSlots {
+				subagentDirs = append(subagentDirs, subs...)
+			}
+			subFileSlots := make([][]discoveredLogFile, len(subagentDirs))
+			parallelForBounded(len(subagentDirs), perSurfaceWorkers, func(i int) {
+				subFileSlots[i] = scanJSONLDirFiles("claude", subagentDirs[i])
+			})
+			for _, sfiles := range subFileSlots {
+				out = append(out, sfiles...)
 			}
 		}
-		for _, subDir := range subagentDirs {
-			scanJSONLDir("claude", subDir)
-		}
-	}
+		surfaceOut[0] = out
+	}()
 
 	// 2. Codex: <codexDir>/sessions/*/*/*/rollout-*.jsonl
-	codexSess := filepath.Join(codexDir, "sessions")
-	if years, err := os.ReadDir(codexSess); err == nil {
+	// Older date directories are still walked so resumed sessions writing new
+	// events into older YYYY/MM/DD directories are never skipped; file-mtime
+	// and event-timestamp cutoffs filter obsolete data later.
+	go func() {
+		defer restoreTerminalOnPanic()
+		defer swg.Done()
+		codexSess := filepath.Join(codexDir, "sessions")
+		years, err := os.ReadDir(codexSess)
+		if err != nil {
+			return
+		}
+		var dayDirs []string
 		for _, y := range years {
 			if !isDirEntryDirFollow(codexSess, y) {
 				continue
@@ -825,101 +907,223 @@ func discoverLogFiles(homeDir, claudeDir, codexDir string) []discoveredLogFile {
 					if !isDirEntryDirFollow(mDir, d) {
 						continue
 					}
-					dDir := filepath.Join(mDir, d.Name())
-					files, err := os.ReadDir(dDir)
-					if err != nil {
-						continue
-					}
-					for _, f := range files {
-						name := f.Name()
-						if strings.HasPrefix(name, "rollout-") && strings.HasSuffix(name, ".jsonl") {
-							if sz, mns, mu, ok := statDirEntryFollow(dDir, f); ok {
-								addFile("codex", filepath.Join(dDir, name), sz, mns, mu)
-							}
-						}
-					}
+					dayDirs = append(dayDirs, filepath.Join(mDir, d.Name()))
 				}
 			}
 		}
-	}
+		daySlots := make([][]discoveredLogFile, len(dayDirs))
+		parallelForBounded(len(dayDirs), perSurfaceWorkers, func(i int) {
+			dDir := dayDirs[i]
+			files, err := os.ReadDir(dDir)
+			if err != nil {
+				return
+			}
+			var df []discoveredLogFile
+			for _, f := range files {
+				name := f.Name()
+				if strings.HasPrefix(name, "rollout-") && strings.HasSuffix(name, ".jsonl") {
+					if sz, mns, mu, ok := statDirEntryFollow(dDir, f); ok {
+						df = append(df, discoveredLogFile{
+							kind:      "codex",
+							path:      filepath.Join(dDir, name),
+							size:      sz,
+							mtimeNS:   mns,
+							mtimeUnix: mu,
+						})
+					}
+				}
+			}
+			daySlots[i] = df
+		})
+		var out []discoveredLogFile
+		for _, df := range daySlots {
+			out = append(out, df...)
+		}
+		surfaceOut[1] = out
+	}()
 
 	// 3. Pi: ~/.pi/agent/sessions/*/*.jsonl
-	piSess := filepath.Join(homeDir, ".pi", "agent", "sessions")
-	if dirs, err := os.ReadDir(piSess); err == nil {
-		for _, d := range dirs {
-			if isDirEntryDirFollow(piSess, d) {
-				scanJSONLDir("pi", filepath.Join(piSess, d.Name()))
-			}
+	go func() {
+		defer restoreTerminalOnPanic()
+		defer swg.Done()
+		piSess := filepath.Join(homeDir, ".pi", "agent", "sessions")
+		dirs, err := os.ReadDir(piSess)
+		if err != nil {
+			return
 		}
-	}
+		slots := make([][]discoveredLogFile, len(dirs))
+		parallelForBounded(len(dirs), perSurfaceWorkers, func(i int) {
+			if isDirEntryDirFollow(piSess, dirs[i]) {
+				slots[i] = scanJSONLDirFiles("pi", filepath.Join(piSess, dirs[i].Name()))
+			}
+		})
+		var out []discoveredLogFile
+		for _, s := range slots {
+			out = append(out, s...)
+		}
+		surfaceOut[2] = out
+	}()
 
 	// 4. OMP: ~/.omp/agent/sessions/*/*.jsonl and */*/*.jsonl (skipping remote-<host>/)
-	ompSess := filepath.Join(homeDir, ".omp", "agent", "sessions")
-	if dirs, err := os.ReadDir(ompSess); err == nil {
-		for _, d1 := range dirs {
+	go func() {
+		defer restoreTerminalOnPanic()
+		defer swg.Done()
+		ompSess := filepath.Join(homeDir, ".omp", "agent", "sessions")
+		dirs, err := os.ReadDir(ompSess)
+		if err != nil {
+			return
+		}
+		slots := make([][]discoveredLogFile, len(dirs))
+		parallelForBounded(len(dirs), perSurfaceWorkers, func(i int) {
+			d1 := dirs[i]
 			if strings.HasPrefix(d1.Name(), "remote-") || !isDirEntryDirFollow(ompSess, d1) {
-				continue
+				return
 			}
 			dir1 := filepath.Join(ompSess, d1.Name())
 			entries, err := os.ReadDir(dir1)
 			if err != nil {
-				continue
+				return
 			}
+			var files []discoveredLogFile
 			for _, e := range entries {
 				name := e.Name()
 				if strings.HasSuffix(name, ".jsonl") {
 					if sz, mns, mu, ok := statDirEntryFollow(dir1, e); ok {
-						addFile("pi", filepath.Join(dir1, name), sz, mns, mu)
+						files = append(files, discoveredLogFile{
+							kind:      "pi",
+							path:      filepath.Join(dir1, name),
+							size:      sz,
+							mtimeNS:   mns,
+							mtimeUnix: mu,
+						})
 						continue
 					}
 				}
 				if isDirEntryDirFollow(dir1, e) {
-					scanJSONLDir("pi", filepath.Join(dir1, name))
+					files = append(files, scanJSONLDirFiles("pi", filepath.Join(dir1, name))...)
 				}
 			}
+			slots[i] = files
+		})
+		var out []discoveredLogFile
+		for _, s := range slots {
+			out = append(out, s...)
 		}
-	}
+		surfaceOut[3] = out
+	}()
 
 	// 5. Copilot: ~/.copilot/session-state/*/events.jsonl
-	copRoot := filepath.Join(homeDir, ".copilot", "session-state")
-	if dirs, err := os.ReadDir(copRoot); err == nil {
-		for _, d := range dirs {
+	go func() {
+		defer restoreTerminalOnPanic()
+		defer swg.Done()
+		copRoot := filepath.Join(homeDir, ".copilot", "session-state")
+		dirs, err := os.ReadDir(copRoot)
+		if err != nil {
+			return
+		}
+		slots := make([]discoveredLogFile, len(dirs))
+		present := make([]bool, len(dirs))
+		parallelForBounded(len(dirs), perSurfaceWorkers, func(i int) {
+			d := dirs[i]
 			if isDirEntryDirFollow(copRoot, d) {
-				addStatPath("copilot", filepath.Join(copRoot, d.Name(), "events.jsonl"))
+				if df, ok := statLogFilePath("copilot", filepath.Join(copRoot, d.Name(), "events.jsonl")); ok {
+					slots[i] = df
+					present[i] = true
+				}
+			}
+		})
+		var out []discoveredLogFile
+		for i, ok := range present {
+			if ok {
+				out = append(out, slots[i])
 			}
 		}
-	}
+		surfaceOut[4] = out
+	}()
 
 	// 6. Agy: ~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript_full.jsonl
-	agyRoot := filepath.Join(homeDir, ".gemini", "antigravity-cli", "brain")
-	if dirs, err := os.ReadDir(agyRoot); err == nil {
-		for _, d := range dirs {
+	go func() {
+		defer restoreTerminalOnPanic()
+		defer swg.Done()
+		agyRoot := filepath.Join(homeDir, ".gemini", "antigravity-cli", "brain")
+		dirs, err := os.ReadDir(agyRoot)
+		if err != nil {
+			return
+		}
+		slots := make([]discoveredLogFile, len(dirs))
+		present := make([]bool, len(dirs))
+		parallelForBounded(len(dirs), perSurfaceWorkers, func(i int) {
+			d := dirs[i]
 			if isDirEntryDirFollow(agyRoot, d) {
-				addStatPath("agy", filepath.Join(agyRoot, d.Name(), ".system_generated", "logs", "transcript_full.jsonl"))
+				if df, ok := statLogFilePath("agy", filepath.Join(agyRoot, d.Name(), ".system_generated", "logs", "transcript_full.jsonl")); ok {
+					slots[i] = df
+					present[i] = true
+				}
+			}
+		})
+		var out []discoveredLogFile
+		for i, ok := range present {
+			if ok {
+				out = append(out, slots[i])
 			}
 		}
-	}
+		surfaceOut[5] = out
+	}()
 
 	// 7. Grok: ~/.grok/sessions/*/*/events.jsonl
-	grokRoot := filepath.Join(homeDir, ".grok", "sessions")
-	if d1s, err := os.ReadDir(grokRoot); err == nil {
-		for _, d1 := range d1s {
+	go func() {
+		defer restoreTerminalOnPanic()
+		defer swg.Done()
+		grokRoot := filepath.Join(homeDir, ".grok", "sessions")
+		d1s, err := os.ReadDir(grokRoot)
+		if err != nil {
+			return
+		}
+		slots := make([][]discoveredLogFile, len(d1s))
+		parallelForBounded(len(d1s), perSurfaceWorkers, func(i int) {
+			d1 := d1s[i]
 			if !isDirEntryDirFollow(grokRoot, d1) {
-				continue
+				return
 			}
 			p1 := filepath.Join(grokRoot, d1.Name())
 			d2s, err := os.ReadDir(p1)
 			if err != nil {
-				continue
+				return
 			}
+			var files []discoveredLogFile
 			for _, d2 := range d2s {
 				if isDirEntryDirFollow(p1, d2) {
-					addStatPath("grok", filepath.Join(p1, d2.Name(), "events.jsonl"))
+					if df, ok := statLogFilePath("grok", filepath.Join(p1, d2.Name(), "events.jsonl")); ok {
+						files = append(files, df)
+					}
 				}
 			}
+			slots[i] = files
+		})
+		var out []discoveredLogFile
+		for _, s := range slots {
+			out = append(out, s...)
+		}
+		surfaceOut[6] = out
+	}()
+
+	swg.Wait()
+
+	total := 0
+	for _, s := range surfaceOut {
+		total += len(s)
+	}
+	seenFiles := make(map[string]bool, total)
+	out := make([]discoveredLogFile, 0, total)
+	for _, s := range surfaceOut {
+		for _, d := range s {
+			if seenFiles[d.path] {
+				continue
+			}
+			seenFiles[d.path] = true
+			out = append(out, d)
 		}
 	}
-
 	return out
 }
 
@@ -1426,13 +1630,26 @@ func (u *UsageTracker) Scan(now int64) {
 	curMetaKey := statAgyMetaKey(homeDir)
 	agyMeta := prevMetaData
 	agyMetaUpdated := false
+	var discovered []discoveredLogFile
+	var p0wg sync.WaitGroup
+	p0wg.Add(1)
+	go func() {
+		defer restoreTerminalOnPanic()
+		defer p0wg.Done()
+		discovered = discoverLogFiles(homeDir, claudeDir, codexDir)
+	}()
 	if !prevMetaCached || curMetaKey != prevMetaKey {
-		agyMeta = loadAgyMetadata(homeDir)
 		agyMetaUpdated = true
+		p0wg.Add(1)
+		go func() {
+			defer restoreTerminalOnPanic()
+			defer p0wg.Done()
+			agyMeta = loadAgyMetadata(homeDir)
+		}()
 	}
-	discovered := discoverLogFiles(homeDir, claudeDir, codexDir)
 	ocStats := statOpenCodeDBs(ocDBPaths)
 	surfaces := u.probeSurfacePresence(homeDir)
+	p0wg.Wait()
 
 	// Phase 1 (brief lock): Prepare changed file tasks and OpenCode scan jobs.
 	u.mu.Lock()
@@ -1754,9 +1971,20 @@ func (u *UsageTracker) Scan(now int64) {
 	}
 	if mayWrite && (wasDirty || u.lastRollupAt == 0 || now-u.lastRollupAt >= 60) {
 		saveRollupPath = usageRollupPathForState(u.opts.StatePath)
-		saveRollup = BuildUsageRollup(u.state.Buckets, LocalHostLabel(), now)
-		wantSaveRollup = true
-		u.lastRollupAt = now
+		skipUnchangedRollup := false
+		if !wasDirty && u.lastRollupAt == 0 {
+			if r, ok := LoadUsageRollup(saveRollupPath); ok &&
+				isRollupFreshOnDisk(saveRollupPath, u.opts.StatePath, r, now) &&
+				now-r.GeneratedAt < 60 && r.GeneratedAt <= now+60 {
+				skipUnchangedRollup = true
+				u.lastRollupAt = r.GeneratedAt
+			}
+		}
+		if !skipUnchangedRollup {
+			saveRollup = BuildUsageRollup(u.state.Buckets, LocalHostLabel(), now)
+			wantSaveRollup = true
+			u.lastRollupAt = now
+		}
 	}
 	u.mu.Unlock()
 

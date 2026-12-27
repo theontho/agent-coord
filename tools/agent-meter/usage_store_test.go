@@ -299,3 +299,36 @@ func TestUsageColdHotSplitAndReprice(t *testing.T) {
 		t.Fatalf("repriced total cost = %v, want ~0.018", rep.Totals.Cost)
 	}
 }
+
+func TestNormalizeUsageBucketsFastPathAndLegacyRecovery(t *testing.T) {
+	t.Parallel()
+	ts := int64(storeTestNow - 900)
+	// 1. Canonical buckets (including empty-provider pi bucket) skip reallocation.
+	kClaude := bucketKeyWithProvider(ts, "claude", "anthropic", "claude-sonnet-4-5", "repo")
+	kPi := bucketKeyWithProvider(ts, "pi", "", "claude-sonnet-4-5", "repo")
+	canon := map[string]*UsageBucket{
+		kClaude: {TS: ts, Kind: "claude", Provider: "anthropic", Model: "claude-sonnet-4-5", Repo: "repo", Usage: TokenUsage{Input: 10, Turns: 1}},
+		kPi:     {TS: ts, Kind: "pi", Provider: "", Model: "claude-sonnet-4-5", Repo: "repo", Usage: TokenUsage{Input: 20, Turns: 1}},
+	}
+	got, changed := normalizeUsageBuckets(canon)
+	if changed {
+		t.Fatalf("expected canonical buckets to return changed=false")
+	}
+	if len(got) != 2 || got[kClaude].Usage.Input != 10 || got[kPi].Usage.Input != 20 {
+		t.Fatalf("unexpected canonical output: %+v", got)
+	}
+
+	// 2. Uncanonical 5-part key with stripped provider recovers provider and merges duplicates.
+	strippedKey := fmt.Sprintf("%d|pi|openrouter|model-x|repo", ts)
+	normInput := map[string]*UsageBucket{
+		strippedKey: {TS: ts, Kind: "pi", Provider: "", Model: "model-x", Repo: "repo", Usage: TokenUsage{Input: 30, Turns: 1}},
+		kPi:         {TS: ts, Kind: "pi", Provider: "", Model: "claude-sonnet-4-5", Repo: "repo", Usage: TokenUsage{Input: 20, Turns: 1}},
+	}
+	got2, changed2 := normalizeUsageBuckets(normInput)
+	if !changed2 {
+		t.Fatalf("expected stripped provider bucket to normalize")
+	}
+	if got2[strippedKey] == nil || got2[strippedKey].Provider != "openrouter" {
+		t.Fatalf("expected recovered provider=openrouter, got %+v", got2[strippedKey])
+	}
+}

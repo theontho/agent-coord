@@ -1,11 +1,13 @@
 package meter
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -715,4 +717,345 @@ func TestBuildAllProviderAnalyticsMatchesSingleProvider(t *testing.T) {
 	for k, want := range gotAll {
 		assertSummaryEq("tracker/"+k, trAll[k], want)
 	}
+}
+
+func TestScanAgentStorageCacheHitMtimeInvalidationAndExpiry(t *testing.T) {
+	home := t.TempDir()
+	stateDir := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("AGENT_METER_STATE_DIR", stateDir)
+
+	curNow := time.Unix(1_797_200_000, 0)
+	setConst(t, &storageNowFn, func() time.Time { return curNow })
+	setConst(t, &storageCacheTTL, 60*time.Second)
+
+	p1 := filepath.Join(home, ".claude", "projects", "p1")
+	p2 := filepath.Join(home, ".claude", "projects", "p2")
+	jsonlDir := filepath.Join(p1, "dir.jsonl")
+	writeSizedFile(t, filepath.Join(p1, "a.jsonl"), 1000)
+	writeSizedFile(t, filepath.Join(p2, "b.jsonl"), 2000)
+	writeSizedFile(t, filepath.Join(jsonlDir, "nested.jsonl"), 400)
+	writeSizedFile(t, filepath.Join(home, ".codex", "sessions", "2026", "12", "13", "rollout-1.jsonl"), 500)
+
+	// Symlink outside home must still be ignored by both walk and cached walk.
+	outside := filepath.Join(t.TempDir(), "giant.bin")
+	writeSizedFile(t, outside, 900_000)
+	_ = os.Symlink(outside, filepath.Join(p1, "link.jsonl"))
+
+	// 1. Cold walk populates <stateDir>/storage-cache.json.
+	rep1 := ScanAgentStorage(home, 10000)
+	if rep1.TotalFiles != 4 || rep1.TotalBytes != 3900 {
+		t.Fatalf("cold scan = (%d files, %d bytes), want (4, 3900)", rep1.TotalFiles, rep1.TotalBytes)
+	}
+	cachePath := filepath.Join(stateDir, "storage-cache.json")
+	rawCache, err := os.ReadFile(cachePath)
+	if err != nil {
+		t.Fatalf("expected %s to exist: %v", cachePath, err)
+	}
+	var cf storageCacheFile
+	if err := json.Unmarshal(rawCache, &cf); err != nil || cf.Version != storageCacheVersion {
+		t.Fatalf("invalid storage-cache.json: err=%v cf=%+v", err, cf)
+	}
+	if _, ok := cf.Dirs[jsonlDir]; !ok {
+		t.Fatalf("expected .jsonl-named directory %q to be memoized in storage-cache.json", jsonlDir)
+	}
+
+	// 2. Append in-place to p1/a.jsonl while keeping p1's dir mtime unchanged:
+	// within TTL, cache hit skips re-walking and returns cached 3900 bytes.
+	p1InfoBefore, err := os.Lstat(p1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(filepath.Join(p1, "a.jsonl"), os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write(make([]byte, 500)); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	_ = os.Chtimes(p1, p1InfoBefore.ModTime(), p1InfoBefore.ModTime())
+
+	curNow = curNow.Add(5 * time.Second)
+	rep2 := ScanAgentStorage(home, 10000)
+	if rep2.TotalFiles != 4 || rep2.TotalBytes != 3900 {
+		t.Fatalf("warm cache hit = (%d files, %d bytes), want cached (4, 3900)", rep2.TotalFiles, rep2.TotalBytes)
+	}
+
+	// 3. Modify p2 by adding c.jsonl (changing p2's mtime): Report invalidates
+	// immediately and re-walks p2 (+700), while unchanged p1 still hits memo!
+	p2InfoBefore, err := os.Lstat(p2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeSizedFile(t, filepath.Join(p2, "c.jsonl"), 700)
+	p2InfoAfter, err := os.Lstat(p2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !p2InfoAfter.ModTime().After(p2InfoBefore.ModTime()) {
+		tNext := p2InfoBefore.ModTime().Add(time.Second)
+		_ = os.Chtimes(p2, tNext, tNext)
+	}
+
+	curNow = curNow.Add(5 * time.Second)
+	rep3 := ScanAgentStorage(home, 10000)
+	if rep3.TotalFiles != 5 || rep3.TotalBytes != 4600 {
+		t.Fatalf("after p2 mtime change = (%d files, %d bytes), want (5, 4600)", rep3.TotalFiles, rep3.TotalBytes)
+	}
+
+	// 4. Advance clock past storageCacheTTL: expiry forces full re-walk and picks
+	// up the 500 in-place bytes appended to p1/a.jsonl earlier.
+	curNow = curNow.Add(61 * time.Second)
+	rep4 := ScanAgentStorage(home, 10000)
+	if rep4.TotalFiles != 5 || rep4.TotalBytes != 5100 {
+		t.Fatalf("after TTL expiry = (%d files, %d bytes), want (5, 5100)", rep4.TotalFiles, rep4.TotalBytes)
+	}
+
+	// 5. Remove .jsonl-named directory and ensure mtime invalidation drops it.
+	p1InfoBeforeRm, err := os.Lstat(p1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(jsonlDir); err != nil {
+		t.Fatal(err)
+	}
+	if p1InfoAfterRm, err := os.Lstat(p1); err == nil && !p1InfoAfterRm.ModTime().After(p1InfoBeforeRm.ModTime()) {
+		tNext := p1InfoBeforeRm.ModTime().Add(time.Second)
+		_ = os.Chtimes(p1, tNext, tNext)
+	}
+	rep5 := ScanAgentStorage(home, 10000)
+	if rep5.TotalFiles != 4 || rep5.TotalBytes != 4700 {
+		t.Fatalf("after removing .jsonl dir = (%d files, %d bytes), want (4, 4700)", rep5.TotalFiles, rep5.TotalBytes)
+	}
+
+	// 6. Different maxWalkFiles must not reuse truncated report cache.
+	repCap := ScanAgentStorage(home, 2)
+	if !repCap.Truncated || repCap.TotalFiles > 2 {
+		t.Fatalf("expected truncated cap=2 report, got %+v", repCap)
+	}
+	repFull := ScanAgentStorage(home, 10000)
+	if repFull.Truncated || repFull.TotalFiles != 4 || repFull.TotalBytes != 4700 {
+		t.Fatalf("full walk after capped walk unexpected: %+v", repFull)
+	}
+}
+
+func TestScanAgentStorageDoesNotCacheReportWhenContributingDirsTrimmed(t *testing.T) {
+	home := t.TempDir()
+	stateDir := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("AGENT_METER_STATE_DIR", stateDir)
+
+	curNow := time.Unix(1_797_200_000, 0)
+	setConst(t, &storageNowFn, func() time.Time { return curNow })
+	setConst(t, &storageCacheTTL, 60*time.Second)
+	setConst(t, &storageCacheMaxDirs, 3)
+
+	// 6 contributing directories: .claude, .claude/projects, and sub1..sub4.
+	var leafDirs []string
+	for i := 1; i <= 4; i++ {
+		d := filepath.Join(home, ".claude", "projects", fmt.Sprintf("sub-%d", i))
+		writeSizedFile(t, filepath.Join(d, "a.jsonl"), 100)
+		leafDirs = append(leafDirs, d)
+	}
+
+	rep1 := ScanAgentStorage(home, 10000)
+	if rep1.TotalFiles != 4 || rep1.TotalBytes != 400 {
+		t.Fatalf("initial scan = (%d, %d), want (4, 400)", rep1.TotalFiles, rep1.TotalBytes)
+	}
+
+	cachePath := filepath.Join(stateDir, "storage-cache.json")
+	raw, err := os.ReadFile(cachePath)
+	if err != nil {
+		t.Fatalf("read cache: %v", err)
+	}
+	var cf storageCacheFile
+	if err := json.Unmarshal(raw, &cf); err != nil {
+		t.Fatalf("unmarshal cache: %v", err)
+	}
+	if len(cf.Dirs) > 3 {
+		t.Fatalf("expected Dirs trimmed to <=3, got %d", len(cf.Dirs))
+	}
+	if len(cf.Reports) != 0 {
+		t.Fatalf("expected no report snapshot cached when contributing dirs were trimmed, got %+v", cf.Reports)
+	}
+
+	// Pick an evicted leaf directory and add a file inside it; ancestors' mtimes
+	// remain unchanged, yet ScanAgentStorage must observe the new file.
+	var evictedLeaf string
+	for _, d := range leafDirs {
+		if _, ok := cf.Dirs[d]; !ok {
+			evictedLeaf = d
+			break
+		}
+	}
+	if evictedLeaf == "" {
+		t.Fatalf("expected at least one leaf dir to be evicted from cf.Dirs=%v", cf.Dirs)
+	}
+	writeSizedFile(t, filepath.Join(evictedLeaf, "b.jsonl"), 250)
+
+	curNow = curNow.Add(5 * time.Second)
+	rep2 := ScanAgentStorage(home, 10000)
+	if rep2.TotalFiles != 5 || rep2.TotalBytes != 650 {
+		t.Fatalf("scan after modifying evicted leaf = (%d, %d), want (5, 650)", rep2.TotalFiles, rep2.TotalBytes)
+	}
+
+	// Also verify tryCachedStorageReport refuses to serve a report snapshot if
+	// any of its contributing Dirs are missing from cf.Dirs.
+	specs := agentStorageSpecs(home)
+	sig := buildStorageSpecsSignature(home, 10000, specs)
+	fakeCache := &storageCacheFile{
+		Version: storageCacheVersion,
+		Dirs:    map[string]storageDirMemo{},
+		Reports: map[string]storageReportMemo{
+			sig: {
+				Report:   AgentStorageReport{TotalFiles: 999, TotalBytes: 99999},
+				Dirs:     map[string]int64{leafDirs[0]: 123},
+				CachedAt: curNow.Unix(),
+			},
+		},
+	}
+	if _, hit := tryCachedStorageReport(fakeCache, sig, specs, 2, curNow.Unix(), 60); hit {
+		t.Fatal("expected tryCachedStorageReport to reject snapshot with evicted dir dependency")
+	}
+}
+
+func TestScanAgentStorageDifferentMaxWalkFilesDoesNotValidateStaleFullReport(t *testing.T) {
+	home := t.TempDir()
+	stateDir := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("AGENT_METER_STATE_DIR", stateDir)
+
+	curNow := time.Unix(1_797_200_000, 0)
+	setConst(t, &storageNowFn, func() time.Time { return curNow })
+	setConst(t, &storageCacheTTL, 60*time.Second)
+
+	p1 := filepath.Join(home, ".claude", "projects", "p1")
+	p2 := filepath.Join(home, ".claude", "projects", "p2")
+	writeSizedFile(t, filepath.Join(p1, "a.jsonl"), 1000)
+	writeSizedFile(t, filepath.Join(p2, "b.jsonl"), 2000)
+	writeSizedFile(t, filepath.Join(p2, "c.jsonl"), 500)
+
+	// 1. Full scan populates cached report for maxWalkFiles=10000.
+	repFull1 := ScanAgentStorage(home, 10000)
+	if repFull1.Truncated || repFull1.TotalFiles != 3 || repFull1.TotalBytes != 3500 {
+		t.Fatalf("initial full scan = %+v, want (3, 3500)", repFull1)
+	}
+
+	// 2. Add a file to p2 (advancing p2's mtime).
+	p2Before, err := os.Lstat(p2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeSizedFile(t, filepath.Join(p2, "d.jsonl"), 800)
+	if p2After, err := os.Lstat(p2); err == nil && !p2After.ModTime().After(p2Before.ModTime()) {
+		tNext := p2Before.ModTime().Add(time.Second)
+		_ = os.Chtimes(p2, tNext, tNext)
+	}
+
+	// 3. Capped scan with a different maxWalkFiles updates shared cf.Dirs[p2] to
+	// the new mtime, which must NOT falsely validate the older full report.
+	curNow = curNow.Add(5 * time.Second)
+	repCap := ScanAgentStorage(home, 2)
+	if !repCap.Truncated || repCap.TotalFiles > 2 {
+		t.Fatalf("expected truncated cap=2 scan, got %+v", repCap)
+	}
+
+	// 4. Subsequent full scan must invalidate the stale full report and return
+	// the updated counts (4 files, 4300 bytes).
+	curNow = curNow.Add(5 * time.Second)
+	repFull2 := ScanAgentStorage(home, 10000)
+	if repFull2.Truncated || repFull2.TotalFiles != 4 || repFull2.TotalBytes != 4300 {
+		t.Fatalf("full scan after capped scan = %+v, want (4, 4300)", repFull2)
+	}
+}
+
+func TestScanAgentStorageCorruptCacheAndConcurrentRace(t *testing.T) {
+	home := t.TempDir()
+	stateDir := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("AGENT_METER_STATE_DIR", stateDir)
+
+	writeSizedFile(t, filepath.Join(home, ".claude", "projects", "p1", "s1.jsonl"), 1200)
+	writeSizedFile(t, filepath.Join(home, ".codex", "sessions", "2026", "12", "13", "rollout-1.jsonl"), 800)
+
+	cachePath := filepath.Join(stateDir, "storage-cache.json")
+	for _, bad := range []string{`{"version":1,"dirs":{`, `{"version":999,"dirs":{}}`} {
+		if err := os.WriteFile(cachePath, []byte(bad), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		rep := ScanAgentStorage(home, 10000)
+		if rep.TotalFiles != 2 || rep.TotalBytes != 2000 {
+			t.Fatalf("corrupt/wrong-version cache fallback = (%d, %d), want (2, 2000)", rep.TotalFiles, rep.TotalBytes)
+		}
+	}
+
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 5; i++ {
+				rep := ScanAgentStorage(home, 10000)
+				if rep.TotalFiles < 2 {
+					t.Errorf("unexpected TotalFiles=%d", rep.TotalFiles)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func BenchmarkScanAgentStorageCached(b *testing.B) {
+	home := b.TempDir()
+	stateDir := b.TempDir()
+	b.Setenv("AGENT_METER_STATE_DIR", stateDir)
+	payload := []byte(`{"type":"assistant","tokens":123}`)
+	for d := 0; d < 50; d++ {
+		dir := filepath.Join(home, ".claude", "projects", fmt.Sprintf("proj-%02d", d))
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			b.Fatal(err)
+		}
+		for f := 0; f < 100; f++ {
+			p := filepath.Join(dir, fmt.Sprintf("sess-%03d.jsonl", f))
+			if err := os.WriteFile(p, payload, 0o644); err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
+
+	b.Run("WarmInMemReport", func(b *testing.B) {
+		_ = ScanAgentStorage(home, 200000) // prime cache
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			rep := ScanAgentStorage(home, 200000)
+			if rep.TotalFiles != 5000 {
+				b.Fatalf("expected 5000 files, got %d", rep.TotalFiles)
+			}
+		}
+	})
+
+	b.Run("WarmDiskCacheLoad", func(b *testing.B) {
+		_ = ScanAgentStorage(home, 200000) // prime disk cache
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			b.StopTimer()
+			storageCacheMu.Lock()
+			storageCacheMemData = nil
+			storageCacheMemInfo = nil
+			storageCacheMu.Unlock()
+			b.StartTimer()
+			rep := ScanAgentStorage(home, 200000)
+			if rep.TotalFiles != 5000 {
+				b.Fatalf("expected 5000 files, got %d", rep.TotalFiles)
+			}
+		}
+	})
 }
