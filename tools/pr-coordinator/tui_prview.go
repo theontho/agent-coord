@@ -203,6 +203,20 @@ func tuiReadLogTail(path string, maxBytes int64, maxLines int) tuiLogTail {
 }
 
 func tuiSanitizeLogLine(s string) string {
+	if s == "" {
+		return ""
+	}
+	asciiClean := true
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b < 0x20 || b >= 0x7f {
+			asciiClean = false
+			break
+		}
+	}
+	if asciiClean {
+		return s
+	}
 	s = stripAllEscapes(s)
 	var b strings.Builder
 	b.Grow(len(s))

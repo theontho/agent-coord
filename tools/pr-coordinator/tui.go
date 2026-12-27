@@ -382,9 +382,118 @@ var tuiPRSorts = []string{"bucket", "number", "ci", "rounds"}
 var tuiIssueFilters = []string{"eligible", "all", "priority", "assigned", "parked", "linked-pr"}
 var tuiEventFilters = []string{"all", "asks", "events", "log"}
 
+type tuiFileStat struct {
+	exists  bool
+	modNano int64
+	size    int64
+	isDir   bool
+}
+
+func tuiStatFile(path string) tuiFileStat {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return tuiFileStat{}
+	}
+	return tuiFileStat{
+		exists:  true,
+		modNano: fi.ModTime().UnixNano(),
+		size:    fi.Size(),
+		isDir:   fi.IsDir(),
+	}
+}
+
+type tuiDatasetFingerprint struct {
+	dataDir        string
+	formatJSON     tuiFileStat
+	dataDirStat    tuiFileStat
+	stateJSON      tuiFileStat
+	questions      tuiFileStat
+	agentQuestions tuiFileStat
+	trainJSON      tuiFileStat
+	triageJSONL    tuiFileStat
+	eventsJournal  tuiFileStat
+	lifecycleJSON  tuiFileStat
+	azureBudget    tuiFileStat
+	lockHold       tuiFileStat
+	lockYield      tuiFileStat
+	lockLane       tuiFileStat
+}
+
+func tuiStatDataset(proj *Project) tuiDatasetFingerprint {
+	if proj == nil || proj.Data == "" {
+		return tuiDatasetFingerprint{}
+	}
+	d := proj.Data
+	fp := tuiDatasetFingerprint{
+		dataDir:        d,
+		formatJSON:     tuiStatFile(filepath.Join(d, formatFile)),
+		stateJSON:      tuiStatFile(filepath.Join(d, "state.json")),
+		questions:      tuiStatFile(filepath.Join(d, "questions.json")),
+		agentQuestions: tuiStatFile(filepath.Join(d, "agent_questions.json")),
+		trainJSON:      tuiStatFile(filepath.Join(d, "train.json")),
+		triageJSONL:    tuiStatFile(filepath.Join(d, "triage.jsonl")),
+		eventsJournal:  tuiStatFile(filepath.Join(d, eventsJournal)),
+		lifecycleJSON:  tuiStatFile(filepath.Join(d, "lifecycle.json")),
+		azureBudget:    tuiStatFile(filepath.Join(d, "azure-budget.json")),
+		lockHold:       tuiStatFile(filepath.Join(d, "locks", "hold")),
+		lockYield:      tuiStatFile(filepath.Join(d, "locks", "yield")),
+		lockLane:       tuiStatFile(filepath.Join(d, "locks", "lane.holders")),
+	}
+	if !fp.formatJSON.exists {
+		fp.dataDirStat = tuiStatFile(d)
+	}
+	return fp
+}
+
+type tuiPRLogFingerprint struct {
+	logsDir   tuiFileStat
+	activeLog tuiFileStat
+	logPath   string
+}
+
+func tuiStatPRLog(dataDir, activeLogPath string) tuiPRLogFingerprint {
+	fp := tuiPRLogFingerprint{logPath: activeLogPath}
+	if dataDir != "" {
+		fp.logsDir = tuiStatFile(filepath.Join(dataDir, "logs"))
+	}
+	if activeLogPath != "" {
+		fp.activeLog = tuiStatFile(activeLogPath)
+	}
+	return fp
+}
+
+type tuiLocalFileCache struct {
+	dataDir string
+
+	stateStat tuiFileStat
+	stateVal  *state.State
+
+	questionsStat tuiFileStat
+	questionsVal  []state.Question
+
+	agentQStat tuiFileStat
+	agentQVal  []state.Question
+
+	trainStat tuiFileStat
+	trainVal  []state.TrainEntry
+
+	triageStat tuiFileStat
+	triageVal  map[int]*TriageRow
+
+	journalStat tuiFileStat
+	journalVal  *Journal
+
+	lifecycleStat tuiFileStat
+	lifecycleVal  lcSnapshot
+}
+
 // tuiLoadLocalSnapshot reads all local coordinator datasets for proj without
 // reading global P or mutating any file on disk.
 func tuiLoadLocalSnapshot(proj *Project, noConfig bool, now time.Time) tuiSnapshot {
+	return tuiLoadLocalSnapshotWithCache(proj, noConfig, now, nil)
+}
+
+func tuiLoadLocalSnapshotWithCache(proj *Project, noConfig bool, now time.Time, cache *tuiLocalFileCache) tuiSnapshot {
 	if now.IsZero() {
 		now = time.Now()
 	}
@@ -400,6 +509,9 @@ func tuiLoadLocalSnapshot(proj *Project, noConfig bool, now time.Time) tuiSnapsh
 	}
 	if proj == nil {
 		return snap
+	}
+	if cache != nil && cache.dataDir != proj.Data {
+		*cache = tuiLocalFileCache{dataDir: proj.Data}
 	}
 	snap.projectName = proj.Name
 	snap.repo = proj.Repo
@@ -438,35 +550,106 @@ func tuiLoadLocalSnapshot(proj *Project, noConfig bool, now time.Time) tuiSnapsh
 		return ""
 	}
 
-	if st, err := state.Load(filepath.Join(proj.Data, "state.json")); err == nil && st != nil {
+	// state.json
+	statePath := filepath.Join(proj.Data, "state.json")
+	var stStat tuiFileStat
+	if cache != nil {
+		stStat = tuiStatFile(statePath)
+	}
+	if cache != nil && stStat.exists && stStat == cache.stateStat && cache.stateVal != nil {
+		snap.state = cache.stateVal
+	} else if st, err := state.Load(statePath); err == nil && st != nil {
 		snap.state = st
+		if cache != nil && stStat.exists {
+			cache.stateStat = stStat
+			cache.stateVal = st
+		}
 	} else {
 		snap.stateErr = recordErr("state.json", err)
+		if cache != nil {
+			cache.stateStat = tuiFileStat{}
+			cache.stateVal = nil
+		}
 	}
 
+	// questions.json & agent_questions.json
 	var qErrs []string
-	if qs, err := state.LoadQuestions(filepath.Join(proj.Data, "questions.json")); err == nil {
+	qPath := filepath.Join(proj.Data, "questions.json")
+	var qStat tuiFileStat
+	if cache != nil {
+		qStat = tuiStatFile(qPath)
+	}
+	if cache != nil && qStat.exists && qStat == cache.questionsStat {
+		snap.questions = cache.questionsVal
+	} else if qs, err := state.LoadQuestions(qPath); err == nil {
 		snap.questions = qs
+		if cache != nil && qStat.exists {
+			cache.questionsStat = qStat
+			cache.questionsVal = qs
+		}
 	} else if m := recordErr("questions.json", err); m != "" {
 		qErrs = append(qErrs, m)
+		if cache != nil {
+			cache.questionsStat = tuiFileStat{}
+			cache.questionsVal = nil
+		}
 	}
-	if aqs, err := state.LoadQuestions(filepath.Join(proj.Data, "agent_questions.json")); err == nil {
+	aqPath := filepath.Join(proj.Data, "agent_questions.json")
+	var aqStat tuiFileStat
+	if cache != nil {
+		aqStat = tuiStatFile(aqPath)
+	}
+	if cache != nil && aqStat.exists && aqStat == cache.agentQStat {
+		snap.agentQuestions = cache.agentQVal
+	} else if aqs, err := state.LoadQuestions(aqPath); err == nil {
 		snap.agentQuestions = aqs
+		if cache != nil && aqStat.exists {
+			cache.agentQStat = aqStat
+			cache.agentQVal = aqs
+		}
 	} else if m := recordErr("agent_questions.json", err); m != "" {
 		qErrs = append(qErrs, m)
+		if cache != nil {
+			cache.agentQStat = tuiFileStat{}
+			cache.agentQVal = nil
+		}
 	}
 	if len(qErrs) > 0 {
 		snap.questionsErr = strings.Join(qErrs, "; ")
 	}
-	if tr, err := state.LoadTrain(filepath.Join(proj.Data, "train.json")); err == nil {
+
+	// train.json
+	trPath := filepath.Join(proj.Data, "train.json")
+	var trStat tuiFileStat
+	if cache != nil {
+		trStat = tuiStatFile(trPath)
+	}
+	if cache != nil && trStat.exists && trStat == cache.trainStat {
+		snap.train = cache.trainVal
+	} else if tr, err := state.LoadTrain(trPath); err == nil {
 		snap.train = tr
+		if cache != nil && trStat.exists {
+			cache.trainStat = trStat
+			cache.trainVal = tr
+		}
 	} else {
 		snap.trainErr = recordErr("train.json", err)
+		if cache != nil {
+			cache.trainStat = tuiFileStat{}
+			cache.trainVal = nil
+		}
 	}
 
 	// triage.jsonl (tolerates partial last line just like loadTriageRows,
 	// but surfaces read errors or completely corrupt files).
-	if raw, err := os.ReadFile(filepath.Join(proj.Data, "triage.jsonl")); err == nil {
+	triagePath := filepath.Join(proj.Data, "triage.jsonl")
+	var triageStat tuiFileStat
+	if cache != nil {
+		triageStat = tuiStatFile(triagePath)
+	}
+	if cache != nil && triageStat.exists && triageStat == cache.triageStat && cache.triageVal != nil {
+		snap.triage = cache.triageVal
+	} else if raw, err := os.ReadFile(triagePath); err == nil {
 		var firstParseErr error
 		nonEmptyLines := 0
 		for _, line := range splitLines(string(raw)) {
@@ -483,29 +666,76 @@ func tuiLoadLocalSnapshot(proj *Project, noConfig bool, now time.Time) tuiSnapsh
 		}
 		if len(snap.triage) == 0 && nonEmptyLines > 0 && firstParseErr != nil {
 			snap.triageErr = recordErr("triage.jsonl", firstParseErr)
+			if cache != nil {
+				cache.triageStat = tuiFileStat{}
+				cache.triageVal = nil
+			}
+		} else if cache != nil && triageStat.exists {
+			cache.triageStat = triageStat
+			cache.triageVal = snap.triage
 		}
 	} else {
 		snap.triageErr = recordErr("triage.jsonl", err)
+		if cache != nil {
+			cache.triageStat = tuiFileStat{}
+			cache.triageVal = nil
+		}
 	}
 
 	// events_journal.json (strictly read-only).
-	j := &Journal{}
-	if err := state.ReadJSON(filepath.Join(proj.Data, eventsJournal), j); err == nil {
-		snap.journal = j
+	jPath := filepath.Join(proj.Data, eventsJournal)
+	var jStat tuiFileStat
+	if cache != nil {
+		jStat = tuiStatFile(jPath)
+	}
+	if cache != nil && jStat.exists && jStat == cache.journalStat && cache.journalVal != nil {
+		snap.journal = cache.journalVal
 	} else {
-		snap.journalErr = recordErr(eventsJournal, err)
+		j := &Journal{}
+		if err := state.ReadJSON(jPath, j); err == nil {
+			snap.journal = j
+			if cache != nil && jStat.exists {
+				cache.journalStat = jStat
+				cache.journalVal = j
+			}
+		} else {
+			snap.journalErr = recordErr(eventsJournal, err)
+			if cache != nil {
+				cache.journalStat = tuiFileStat{}
+				cache.journalVal = nil
+			}
+		}
 	}
 
 	// lifecycle.json (read-only; surface non-ErrNotExist read or parse errors).
-	if raw, err := os.ReadFile(filepath.Join(proj.Data, "lifecycle.json")); err == nil {
+	lcPath := filepath.Join(proj.Data, "lifecycle.json")
+	var lcStat tuiFileStat
+	if cache != nil {
+		lcStat = tuiStatFile(lcPath)
+	}
+	if cache != nil && lcStat.exists && lcStat == cache.lifecycleStat {
+		snap.lifecycle = cache.lifecycleVal
+	} else if raw, err := os.ReadFile(lcPath); err == nil {
 		var lc lcSnapshot
 		if uerr := json.Unmarshal(raw, &lc); uerr == nil {
 			snap.lifecycle = lc
+			if cache != nil && lcStat.exists {
+				cache.lifecycleStat = lcStat
+				cache.lifecycleVal = lc
+			}
 		} else {
 			snap.lifecycleErr = recordErr("lifecycle.json", uerr)
+			if cache != nil {
+				cache.lifecycleStat = tuiFileStat{}
+				cache.lifecycleVal = lcSnapshot{}
+			}
 		}
 	} else {
 		snap.lifecycleErr = recordErr("lifecycle.json", err)
+		if cache != nil {
+			cache.lifecycleStat = tuiFileStat{}
+			cache.lifecycleVal = lcSnapshot{}
+		}
 	}
 
 	// azure-budget.json (read-only).
@@ -1046,24 +1276,39 @@ func tuiBuildHostRows(proj *Project, snap *tuiSnapshot) []tuiHostRow {
 	return out
 }
 
+func hasPrefixASCIIFold(s, upperPrefix string) bool {
+	if len(s) < len(upperPrefix) {
+		return false
+	}
+	for i := 0; i < len(upperPrefix); i++ {
+		c := s[i]
+		if c >= 'a' && c <= 'z' {
+			c -= 'a' - 'A'
+		}
+		if c != upperPrefix[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func tuiClassifyEvent(msg string) (badge, severity string) {
-	u := strings.ToUpper(msg)
 	switch {
-	case strings.HasPrefix(u, "MAIN RED"):
+	case hasPrefixASCIIFold(msg, "MAIN RED"):
 		return "MAIN RED", "critical"
-	case strings.HasPrefix(u, "DROPPED"):
+	case hasPrefixASCIIFold(msg, "DROPPED"):
 		return "DROPPED", "critical"
-	case strings.HasPrefix(u, "OWNER-RESUME"):
+	case hasPrefixASCIIFold(msg, "OWNER-RESUME"):
 		return "OWNER-RESUME", "warn"
-	case strings.HasPrefix(u, "SUPERVISOR-IDLE"):
+	case hasPrefixASCIIFold(msg, "SUPERVISOR-IDLE"):
 		return "SUP-IDLE", "warn"
-	case strings.HasPrefix(u, "REVIEW ESCALATION"):
+	case hasPrefixASCIIFold(msg, "REVIEW ESCALATION"):
 		return "REVIEW ESC", "warn"
-	case strings.HasPrefix(u, "IDLE:"):
+	case hasPrefixASCIIFold(msg, "IDLE:"):
 		return "IDLE", "warn"
-	case strings.HasPrefix(u, "AGENT QUESTION"):
+	case hasPrefixASCIIFold(msg, "AGENT QUESTION"):
 		return "AGENT-Q", "info"
-	case strings.HasPrefix(u, "ANSWER"):
+	case hasPrefixASCIIFold(msg, "ANSWER"):
 		return "ANSWER", "ok"
 	default:
 		return "EVENT", "info"
@@ -1113,7 +1358,9 @@ func tuiBuildEvents(snap *tuiSnapshot) {
 		}
 	}
 
-	var openAsks, answeredAsks, evRows, logRows []tuiEventRow
+	qCap := len(snap.questions) + len(snap.agentQuestions)
+	openAsks := make([]tuiEventRow, 0, qCap)
+	answeredAsks := make([]tuiEventRow, 0, qCap)
 
 	for _, q := range snap.questions {
 		r := tuiEventRow{
@@ -1167,11 +1414,14 @@ func tuiBuildEvents(snap *tuiSnapshot) {
 		}
 	}
 
+	all := make([]tuiEventRow, 0, len(openAsks)+len(j.Events)+len(snap.state.Log)+len(answeredAsks))
+	all = append(all, openAsks...)
+
 	// Journal events newest-first.
 	for idx := len(j.Events) - 1; idx >= 0; idx-- {
 		e := j.Events[idx]
 		badge, sev := tuiClassifyEvent(e.Message)
-		evRows = append(evRows, tuiEventRow{
+		all = append(all, tuiEventRow{
 			Kind:     "event",
 			ID:       e.ID,
 			At:       e.At,
@@ -1186,9 +1436,9 @@ func tuiBuildEvents(snap *tuiSnapshot) {
 	// Coordinator log newest-first.
 	for idx := len(snap.state.Log) - 1; idx >= 0; idx-- {
 		e := snap.state.Log[idx]
-		logRows = append(logRows, tuiEventRow{
+		all = append(all, tuiEventRow{
 			Kind:     "log",
-			ID:       fmt.Sprintf("log-%d", idx+1),
+			ID:       "log-" + strconv.Itoa(idx+1),
 			At:       e.At,
 			Severity: "dim",
 			Badge:    "LOG",
@@ -1196,10 +1446,6 @@ func tuiBuildEvents(snap *tuiSnapshot) {
 		})
 	}
 
-	var all []tuiEventRow
-	all = append(all, openAsks...)
-	all = append(all, evRows...)
-	all = append(all, logRows...)
 	all = append(all, answeredAsks...)
 	snap.events = all
 }
@@ -1505,6 +1751,62 @@ func tuiExtractIssueNums(s string) []int {
 
 // ---------------------------------------------------------------- model
 
+type tuiSnapIdentity struct {
+	seq             uint64
+	state           *state.State
+	prsLen          int
+	prsFirst        *tuiPRRow
+	hostsLen        int
+	hostsFirst      *tuiHostRow
+	eventsLen       int
+	eventsFirst     *tuiEventRow
+	issuesLen       int
+	issuesFirst     *tuiIssueRow
+	issuesSource    string
+	issuesErr       string
+	issuesLoaded    bool
+	questionsLen    int
+	questionsFirst  *state.Question
+	aQuestionsLen   int
+	aQuestionsFirst *state.Question
+	loadedLocal     bool
+	projectName     string
+	repo            string
+	dashURL         string
+	loadErr         string
+	formatBanner    string
+	holdActive      bool
+	yieldActive     bool
+}
+
+type tuiFilteredEventsCache struct {
+	valid     bool
+	seq       uint64
+	first     *tuiEventRow
+	srcLen    int
+	filterIdx int
+	rows      []tuiEventRow
+}
+
+type tuiFilteredPRsCache struct {
+	valid     bool
+	seq       uint64
+	first     *tuiPRRow
+	srcLen    int
+	filterIdx int
+	sortIdx   int
+	rows      []tuiPRRow
+}
+
+type tuiFilteredIssuesCache struct {
+	valid     bool
+	seq       uint64
+	first     *tuiIssueRow
+	srcLen    int
+	filterIdx int
+	rows      []tuiIssueRow
+}
+
 type tuiModel struct {
 	tab            tuiTab
 	projects       []string
@@ -1512,6 +1814,23 @@ type tuiModel struct {
 	proj           *Project
 	noConfig       bool
 	snap           tuiSnapshot
+	snapSeq        uint64
+	lastDataFP     tuiDatasetFingerprint
+	hasDataFP      bool
+	lastPRLogFP    tuiPRLogFingerprint
+	hasPRLogFP     bool
+	fileCache      *tuiLocalFileCache
+	redactedKey    tuiSnapIdentity
+	redactedPriv   int
+	redactedSnap   tuiSnapshot
+	redactor       *tuiPrivacyRedactor
+	hasRedacted    bool
+	evFilterCache  [2]tuiFilteredEventsCache
+	evFilterNext   int
+	prFilterCache  [2]tuiFilteredPRsCache
+	prFilterNext   int
+	isFilterCache  [2]tuiFilteredIssuesCache
+	isFilterNext   int
 	prFilterIdx    int
 	prSortIdx      int
 	issueFilterIdx int
@@ -1622,9 +1941,187 @@ func (m *tuiModel) eventFilter() string {
 	return tuiEventFilters[m.eventFilterIdx%len(tuiEventFilters)]
 }
 
+func (m *tuiModel) snapIdentity() tuiSnapIdentity {
+	id := tuiSnapIdentity{
+		seq:           m.snapSeq,
+		state:         m.snap.state,
+		prsLen:        len(m.snap.prs),
+		hostsLen:      len(m.snap.hosts),
+		eventsLen:     len(m.snap.events),
+		issuesLen:     len(m.snap.issues),
+		issuesSource:  m.snap.issuesSource,
+		issuesErr:     m.snap.issuesErr,
+		issuesLoaded:  m.snap.issuesLoaded,
+		questionsLen:  len(m.snap.questions),
+		aQuestionsLen: len(m.snap.agentQuestions),
+		loadedLocal:   m.snap.loadedLocal,
+		projectName:   m.snap.projectName,
+		repo:          m.snap.repo,
+		dashURL:       m.snap.dashURL,
+		loadErr:       m.snap.loadErr,
+		formatBanner:  m.snap.formatBanner,
+		holdActive:    m.snap.holdActive,
+		yieldActive:   m.snap.yieldActive,
+	}
+	if len(m.snap.prs) > 0 {
+		id.prsFirst = &m.snap.prs[0]
+	}
+	if len(m.snap.hosts) > 0 {
+		id.hostsFirst = &m.snap.hosts[0]
+	}
+	if len(m.snap.events) > 0 {
+		id.eventsFirst = &m.snap.events[0]
+	}
+	if len(m.snap.issues) > 0 {
+		id.issuesFirst = &m.snap.issues[0]
+	}
+	if len(m.snap.questions) > 0 {
+		id.questionsFirst = &m.snap.questions[0]
+	}
+	if len(m.snap.agentQuestions) > 0 {
+		id.aQuestionsFirst = &m.snap.agentQuestions[0]
+	}
+	return id
+}
+
+func (m *tuiModel) ensureFileCache() *tuiLocalFileCache {
+	if m.fileCache == nil {
+		m.fileCache = &tuiLocalFileCache{}
+	}
+	return m.fileCache
+}
+
+func (m *tuiModel) loadLocalInitial(now time.Time) {
+	m.lastDataFP = tuiStatDataset(m.proj)
+	m.hasDataFP = true
+	m.snap = tuiLoadLocalSnapshotWithCache(m.proj, m.noConfig, now, m.ensureFileCache())
+	m.snapSeq++
+}
+
+func (m *tuiModel) refreshTimeOnlyFields(now time.Time) {
+	m.snap.now = now
+	if m.hasDataFP && m.lastDataFP.lockYield.exists && m.proj != nil && m.proj.Data != "" {
+		if fi, err := os.Stat(filepath.Join(m.proj.Data, "locks", "yield")); err == nil {
+			m.snap.yieldActive = !yieldRunnersStale(fi)
+		} else {
+			m.snap.yieldActive = false
+		}
+	}
+	if m.snap.journal != nil && m.snap.journal.Supervisor != nil {
+		if act := m.snap.journal.Supervisor.ActivitySince(); act != "" {
+			if t, _, ok := ParseISO(act); ok {
+				mins := max(0, int(math.Floor(now.Sub(t).Minutes())))
+				m.snap.supHeartbeatAgeMin = mins
+				m.snap.supHeartbeatStale = m.snap.supIdleThresholdMin > 0 && mins >= m.snap.supIdleThresholdMin
+			}
+		}
+	}
+	if m.snap.state != nil && len(m.snap.state.HostIdle) > 0 {
+		nowUnix := float64(now.Unix())
+		idleWarnMin := 0
+		if m.snap.idleThresholdMin > 0 {
+			idleWarnMin = max(1, (m.snap.idleThresholdMin*3)/4)
+		}
+		for i := range m.snap.hosts {
+			h := &m.snap.hosts[i]
+			if ep := m.snap.state.HostIdle[h.Key]; h.Status == "idle" && ep != nil && ep.Since != nil {
+				mins := max(0, int(math.Floor((nowUnix-*ep.Since)/60)))
+				h.IdleMinutes = mins
+				h.IdleWarn = h.IdleAlert && idleWarnMin > 0 && mins >= idleWarnMin
+			}
+		}
+	}
+	if m.hasRedacted {
+		m.redactedSnap.now = now
+		m.redactedSnap.yieldActive = m.snap.yieldActive
+		m.redactedSnap.supHeartbeatAgeMin = m.snap.supHeartbeatAgeMin
+		m.redactedSnap.supHeartbeatStale = m.snap.supHeartbeatStale
+	}
+}
+
+// reloadOnTick checks file (mtime, size) fingerprints for all coordinator
+// datasets and skips disk reads + JSON parsing completely when nothing changed.
+// When only a subset of files changed, unchanged files are served from the
+// per-file parsed cache. Returns true if a local reload occurred.
+func (m *tuiModel) reloadOnTick(now time.Time) bool {
+	fp := tuiStatDataset(m.proj)
+	if m.hasDataFP && fp == m.lastDataFP {
+		m.refreshTimeOnlyFields(now)
+		if m.prViewOpen {
+			logFP := tuiStatPRLog(m.snap.dataDir, m.prViewLogPath)
+			if !m.hasPRLogFP || logFP != m.lastPRLogFP {
+				if pr, ok := m.findPR(m.prViewNum); ok {
+					m.reloadPRViewLogs(pr)
+				}
+			}
+		}
+		return false
+	}
+	prevIssues := m.snap.issues
+	prevSource := m.snap.issuesSource
+	prevErr := m.snap.issuesErr
+	prevLoaded := m.snap.issuesLoaded
+	prevViewer := m.snap.issuesViewer
+	m.snap = tuiLoadLocalSnapshotWithCache(m.proj, m.noConfig, now, m.ensureFileCache())
+	m.lastDataFP = fp
+	m.hasDataFP = true
+	m.snapSeq++
+	if prevLoaded || prevSource == "loading" || prevSource == "github" || prevSource == "error" {
+		m.snap.issues = prevIssues
+		m.snap.issuesSource = prevSource
+		m.snap.issuesErr = prevErr
+		m.snap.issuesLoaded = prevLoaded
+		m.snap.issuesViewer = prevViewer
+	}
+	if m.prViewOpen {
+		logFP := tuiStatPRLog(m.snap.dataDir, m.prViewLogPath)
+		if !m.hasPRLogFP || logFP != m.lastPRLogFP {
+			if pr, ok := m.findPR(m.prViewNum); ok {
+				m.reloadPRViewLogs(pr)
+			}
+		}
+	}
+	return true
+}
+
+func (m *tuiModel) forceReloadLocal(now time.Time, preserveGH bool) {
+	prevIssues := m.snap.issues
+	prevSource := m.snap.issuesSource
+	prevErr := m.snap.issuesErr
+	prevLoaded := m.snap.issuesLoaded
+	prevViewer := m.snap.issuesViewer
+	m.hasDataFP = false
+	m.hasPRLogFP = false
+	m.fileCache = &tuiLocalFileCache{}
+	m.lastDataFP = tuiStatDataset(m.proj)
+	m.hasDataFP = true
+	m.snap = tuiLoadLocalSnapshotWithCache(m.proj, m.noConfig, now, m.fileCache)
+	m.snapSeq++
+	if prevLoaded || (preserveGH && (prevSource == "loading" || prevSource == "github" || prevSource == "error")) {
+		m.snap.issues = prevIssues
+		m.snap.issuesSource = prevSource
+		m.snap.issuesErr = prevErr
+		m.snap.issuesLoaded = prevLoaded
+		m.snap.issuesViewer = prevViewer
+	}
+}
+
 func (m *tuiModel) filteredPRs() []tuiPRRow {
-	f := m.prFilter()
-	var out []tuiPRRow
+	if len(m.snap.prs) == 0 {
+		return nil
+	}
+	first := &m.snap.prs[0]
+	srcLen := len(m.snap.prs)
+	fIdx := m.prFilterIdx % len(tuiPRFilters)
+	sIdx := m.prSortIdx % len(tuiPRSorts)
+	for i := range m.prFilterCache {
+		c := &m.prFilterCache[i]
+		if c.valid && c.seq == m.snapSeq && c.first == first && c.srcLen == srcLen && c.filterIdx == fIdx && c.sortIdx == sIdx {
+			return c.rows
+		}
+	}
+	f := tuiPRFilters[fIdx]
+	out := make([]tuiPRRow, 0, srcLen)
 	for _, p := range m.snap.prs {
 		switch f {
 		case "active":
@@ -1655,7 +2152,7 @@ func (m *tuiModel) filteredPRs() []tuiPRRow {
 		}
 		out = append(out, p)
 	}
-	switch m.prSort() {
+	switch tuiPRSorts[sIdx] {
 	case "number":
 		sort.SliceStable(out, func(i, j int) bool { return out[i].Number < out[j].Number })
 	case "ci":
@@ -1685,11 +2182,37 @@ func (m *tuiModel) filteredPRs() []tuiPRRow {
 			return out[i].Number < out[j].Number
 		})
 	}
+	slot := m.prFilterNext & 1
+	m.prFilterNext++
+	m.prFilterCache[slot] = tuiFilteredPRsCache{
+		valid:     true,
+		seq:       m.snapSeq,
+		first:     first,
+		srcLen:    srcLen,
+		filterIdx: fIdx,
+		sortIdx:   sIdx,
+		rows:      out,
+	}
 	return out
 }
 
 func (m *tuiModel) filteredIssues() []tuiIssueRow {
-	f := m.issueFilter()
+	if len(m.snap.issues) == 0 {
+		return nil
+	}
+	fIdx := m.issueFilterIdx % len(tuiIssueFilters)
+	f := tuiIssueFilters[fIdx]
+	if f == "all" {
+		return m.snap.issues
+	}
+	first := &m.snap.issues[0]
+	srcLen := len(m.snap.issues)
+	for i := range m.isFilterCache {
+		c := &m.isFilterCache[i]
+		if c.valid && c.seq == m.snapSeq && c.first == first && c.srcLen == srcLen && c.filterIdx == fIdx {
+			return c.rows
+		}
+	}
 	var out []tuiIssueRow
 	for _, is := range m.snap.issues {
 		switch f {
@@ -1697,7 +2220,6 @@ func (m *tuiModel) filteredIssues() []tuiIssueRow {
 			if is.Eligibility != "ELIGIBLE" && is.Eligibility != "PRIORITY" {
 				continue
 			}
-		case "all":
 		case "priority":
 			if is.Eligibility != "PRIORITY" {
 				continue
@@ -1717,15 +2239,39 @@ func (m *tuiModel) filteredIssues() []tuiIssueRow {
 		}
 		out = append(out, is)
 	}
+	slot := m.isFilterNext & 1
+	m.isFilterNext++
+	m.isFilterCache[slot] = tuiFilteredIssuesCache{
+		valid:     true,
+		seq:       m.snapSeq,
+		first:     first,
+		srcLen:    srcLen,
+		filterIdx: fIdx,
+		rows:      out,
+	}
 	return out
 }
 
 func (m *tuiModel) filteredEvents() []tuiEventRow {
-	f := m.eventFilter()
+	if len(m.snap.events) == 0 {
+		return nil
+	}
+	fIdx := m.eventFilterIdx % len(tuiEventFilters)
+	f := tuiEventFilters[fIdx]
+	if f == "all" {
+		return m.snap.events
+	}
+	first := &m.snap.events[0]
+	srcLen := len(m.snap.events)
+	for i := range m.evFilterCache {
+		c := &m.evFilterCache[i]
+		if c.valid && c.seq == m.snapSeq && c.first == first && c.srcLen == srcLen && c.filterIdx == fIdx {
+			return c.rows
+		}
+	}
 	var out []tuiEventRow
 	for _, ev := range m.snap.events {
 		switch f {
-		case "all":
 		case "asks":
 			if ev.Kind != "owner_ask" && ev.Kind != "agent_ask" {
 				continue
@@ -1740,6 +2286,16 @@ func (m *tuiModel) filteredEvents() []tuiEventRow {
 			}
 		}
 		out = append(out, ev)
+	}
+	slot := m.evFilterNext & 1
+	m.evFilterNext++
+	m.evFilterCache[slot] = tuiFilteredEventsCache{
+		valid:     true,
+		seq:       m.snapSeq,
+		first:     first,
+		srcLen:    srcLen,
+		filterIdx: fIdx,
+		rows:      out,
 	}
 	return out
 }
@@ -1777,6 +2333,8 @@ func (m *tuiModel) reloadPRViewLogs(pr tuiPRRow) {
 		m.prViewLogIdx = 0
 		m.prViewLogPath = ""
 		m.prViewTail = nil
+		m.lastPRLogFP = tuiStatPRLog(m.snap.dataDir, "")
+		m.hasPRLogFP = true
 		return
 	}
 	// Preserve the selected log file path across mtime-sorted rediscovery so
@@ -1800,6 +2358,8 @@ func (m *tuiModel) reloadPRViewLogs(pr tuiPRRow) {
 	}
 	t := tuiReadLogTail(m.prViewLogs[m.prViewLogIdx].Path, tuiDefaultLogMaxBytes, tuiDefaultLogMaxLines)
 	m.prViewTail = &t
+	m.lastPRLogFP = tuiStatPRLog(m.snap.dataDir, m.prViewLogPath)
+	m.hasPRLogFP = true
 }
 
 func (m *tuiModel) cyclePRLog(delta int) {
@@ -1811,6 +2371,8 @@ func (m *tuiModel) cyclePRLog(delta int) {
 	t := tuiReadLogTail(m.prViewLogs[m.prViewLogIdx].Path, tuiDefaultLogMaxBytes, tuiDefaultLogMaxLines)
 	m.prViewTail = &t
 	m.prViewScroll = 0
+	m.lastPRLogFP = tuiStatPRLog(m.snap.dataDir, m.prViewLogPath)
+	m.hasPRLogFP = true
 }
 
 // ---------------------------------------------------------------- key & mouse handling
@@ -2593,6 +3155,40 @@ func tuiSanitizeText(s string) string {
 	if s == "" {
 		return ""
 	}
+	asciiClean := true
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b < 0x20 || b >= 0x7f {
+			asciiClean = false
+			break
+		}
+	}
+	if asciiClean {
+		return s
+	}
+	if !strings.ContainsRune(s, 0x1b) {
+		utf8Clean := true
+		for i := 0; i < len(s); {
+			b := s[i]
+			if b < 0x80 {
+				if b < 0x20 || b == 0x7f {
+					utf8Clean = false
+					break
+				}
+				i++
+				continue
+			}
+			r, sz := utf8.DecodeRuneInString(s[i:])
+			if (r == utf8.RuneError && sz == 1) || (r >= 0x80 && r <= 0x9f) {
+				utf8Clean = false
+				break
+			}
+			i += sz
+		}
+		if utf8Clean {
+			return s
+		}
+	}
 	s = stripAllEscapes(s)
 	var b strings.Builder
 	b.Grow(len(s))
@@ -3247,12 +3843,22 @@ func (m *tuiModel) renderFrame(width, height int, useColor bool) string {
 	if m.privacy > 0 {
 		origSnap := m.snap
 		origNotice := m.notice
-		redactedSnap, r := tuiRedactSnapshot(m.snap, m.privacy)
-		m.snap = redactedSnap
-		if m.notice != "" {
-			m.notice = r.scrubText(m.notice)
+		id := m.snapIdentity()
+		if !m.hasRedacted || m.redactedPriv != m.privacy || m.redactedKey != id {
+			m.redactedSnap, m.redactor = tuiRedactSnapshot(m.snap, m.privacy)
+			m.redactedKey = id
+			m.redactedPriv = m.privacy
+			m.hasRedacted = true
+		} else {
+			m.redactedSnap.now = m.snap.now
+			m.redactedSnap.supHeartbeatAgeMin = m.snap.supHeartbeatAgeMin
+			m.redactedSnap.supHeartbeatStale = m.snap.supHeartbeatStale
 		}
-		redactor = r
+		m.snap = m.redactedSnap
+		if m.notice != "" {
+			m.notice = m.redactor.scrubText(m.notice)
+		}
+		redactor = m.redactor
 		defer func() {
 			m.snap = origSnap
 			m.notice = origNotice
@@ -4862,7 +5468,7 @@ func tuiLaunch(ctx context.Context, cmd string, opts tuiLaunchOpts, args []strin
 
 	m := newTuiModel(proj, noConfig, projects, fl)
 	now := app.Clock.Now()
-	m.snap = tuiLoadLocalSnapshot(proj, noConfig, now)
+	m.loadLocalInitial(now)
 
 	// Headless snapshot mode (--dump or --dump-ansi): strictly synchronous,
 	// zero lingering goroutines.
@@ -4905,7 +5511,9 @@ func tuiLaunch(ctx context.Context, cmd string, opts tuiLaunchOpts, args []strin
 					if np, err := NewProject(nextName, ProjectOpts{ReadConfig: true}); err == nil {
 						m.proj = np
 						m.noConfig = !Exists(np.ConfigFile)
-						m.snap = tuiLoadLocalSnapshot(np, m.noConfig, app.Clock.Now())
+						m.hasDataFP = false
+						m.fileCache = &tuiLocalFileCache{}
+						m.loadLocalInitial(app.Clock.Now())
 						if m.snap.dashURL != "" {
 							m.dashStatus = "configured"
 						} else {
@@ -4913,7 +5521,7 @@ func tuiLaunch(ctx context.Context, cmd string, opts tuiLaunchOpts, args []strin
 						}
 					}
 				} else if act.reloadLocal {
-					m.snap = tuiLoadLocalSnapshot(m.proj, m.noConfig, app.Clock.Now())
+					m.forceReloadLocal(app.Clock.Now(), false)
 				}
 				if act.refreshGitHub && fl.liveGH && !m.offline && !m.noConfig && m.proj.Repo != "" {
 					issues, viewer, err := tuiFetchGitHubIssues(ctx, app.Runner, app.Environ, m.proj, m.snap.triage, m.snap.state.Agents, m.viewerCache)
@@ -4927,6 +5535,7 @@ func tuiLaunch(ctx context.Context, cmd string, opts tuiLaunchOpts, args []strin
 						m.snap.issuesViewer = viewer
 						m.snap.issuesLoaded = true
 					}
+					m.snapSeq++
 				}
 				_ = m.renderFrame(w, h, useColor)
 			}
@@ -5190,24 +5799,7 @@ func tuiLaunch(ctx context.Context, cmd string, opts tuiLaunchOpts, args []strin
 		case <-resizeCh:
 			draw()
 		case <-ticker.C:
-			prevIssues := m.snap.issues
-			prevSource := m.snap.issuesSource
-			prevErr := m.snap.issuesErr
-			prevLoaded := m.snap.issuesLoaded
-			prevViewer := m.snap.issuesViewer
-			m.snap = tuiLoadLocalSnapshot(m.proj, m.noConfig, time.Now())
-			if prevLoaded || prevSource == "loading" || prevSource == "github" || prevSource == "error" {
-				m.snap.issues = prevIssues
-				m.snap.issuesSource = prevSource
-				m.snap.issuesErr = prevErr
-				m.snap.issuesLoaded = prevLoaded
-				m.snap.issuesViewer = prevViewer
-			}
-			if m.prViewOpen {
-				if pr, ok := m.findPR(m.prViewNum); ok {
-					m.reloadPRViewLogs(pr)
-				}
-			}
+			m.reloadOnTick(time.Now())
 			startDashProbe(m.snap.dashDialAddr)
 			draw()
 		case dres := <-dashCh:
@@ -5239,6 +5831,7 @@ func tuiLaunch(ctx context.Context, cmd string, opts tuiLaunchOpts, args []strin
 				m.snap.issuesViewer = res.viewer
 				m.snap.issuesLoaded = true
 			}
+			m.snapSeq++
 			draw()
 		case ev, ok := <-keyCh:
 			if !ok {
@@ -5258,7 +5851,10 @@ func tuiLaunch(ctx context.Context, cmd string, opts tuiLaunchOpts, args []strin
 					m.cursor = [tuiTabCount]int{}
 					m.scroll = [tuiTabCount]int{}
 					m.prViewOpen = false
-					m.snap = tuiLoadLocalSnapshot(np, m.noConfig, time.Now())
+					m.hasDataFP = false
+					m.hasPRLogFP = false
+					m.fileCache = &tuiLocalFileCache{}
+					m.loadLocalInitial(time.Now())
 					if !m.offline && !m.noConfig && np.Repo != "" {
 						startIssueFetch(np, m.snap.triage, m.snap.state.Agents, m.viewerCache)
 					}
@@ -5267,19 +5863,7 @@ func tuiLaunch(ctx context.Context, cmd string, opts tuiLaunchOpts, args []strin
 					m.notice = "switch failed: " + err.Error()
 				}
 			} else if act.reloadLocal {
-				prevIssues := m.snap.issues
-				prevSource := m.snap.issuesSource
-				prevErr := m.snap.issuesErr
-				prevLoaded := m.snap.issuesLoaded
-				prevViewer := m.snap.issuesViewer
-				m.snap = tuiLoadLocalSnapshot(m.proj, m.noConfig, time.Now())
-				if prevLoaded || (!act.refreshGitHub && (prevSource == "loading" || prevSource == "github" || prevSource == "error")) {
-					m.snap.issues = prevIssues
-					m.snap.issuesSource = prevSource
-					m.snap.issuesErr = prevErr
-					m.snap.issuesLoaded = prevLoaded
-					m.snap.issuesViewer = prevViewer
-				}
+				m.forceReloadLocal(time.Now(), !act.refreshGitHub)
 				startDashProbe(m.snap.dashDialAddr)
 			}
 			if act.refreshGitHub {
