@@ -10,6 +10,7 @@ package meter
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -48,6 +49,8 @@ const (
 	fleetQuotaResetToleranceSec = 120
 	// fleetDailyWindowSec is the rolling window used for fleet daily sparklines.
 	fleetDailyWindowSec = 30 * 86400.0
+	// maxFleetCacheEntries bounds in-memory resliced/fetched snapshot cache size.
+	maxFleetCacheEntries = 64
 )
 
 // FleetConfig holds optional [fleet] settings from config.toml.
@@ -1889,16 +1892,17 @@ func fleetProviderOrder(provider string) int {
 // to a crisp display label ("lin-omarchy") without mutating connection targets.
 func shortFleetHost(host string) string {
 	h := strings.TrimSpace(host)
-	if idx := strings.LastIndex(h, "@"); idx >= 0 && idx+1 < len(h) {
+	if idx := strings.LastIndexByte(h, '@'); idx >= 0 && idx+1 < len(h) {
 		h = h[idx+1:]
+	}
+	dot := strings.IndexByte(h, '.')
+	if dot <= 0 {
+		return h
 	}
 	if isIPAddress(h) {
 		return h
 	}
-	if idx := strings.IndexByte(h, '.'); idx > 0 {
-		h = h[:idx]
-	}
-	return h
+	return h[:dot]
 }
 
 // isLocalFleetTarget reports whether host (including SSH specs like
@@ -2019,11 +2023,6 @@ func fleetQuotaWinnerBetter(cand, cur fleetQuotaWinner) bool {
 	return cand.host < cur.host
 }
 
-type quotaWindowKey struct {
-	group string
-	name  string
-}
-
 type quotaWindowFingerprint struct {
 	group       string
 	name        string
@@ -2072,19 +2071,58 @@ func normalizeQuotaWindowFingerprints(wins []QuotaWindow) []quotaWindowFingerpri
 		}
 		out[i] = fp
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].group != out[j].group {
-			return out[i].group < out[j].group
+	slices.SortFunc(out, func(a, b quotaWindowFingerprint) int {
+		if c := strings.Compare(a.group, b.group); c != 0 {
+			return c
 		}
-		if out[i].name != out[j].name {
-			return out[i].name < out[j].name
+		if c := strings.Compare(a.name, b.name); c != 0 {
+			return c
 		}
-		if out[i].unlimited != out[j].unlimited {
-			return out[i].unlimited
+		if a.unlimited != b.unlimited {
+			if a.unlimited {
+				return -1
+			}
+			return 1
 		}
-		return out[i].resetsAt < out[j].resetsAt
+		return cmp.Compare(a.resetsAt, b.resetsAt)
 	})
 	return out
+}
+
+// quotaSubFingerprint caches normalized provider, plan, window fingerprints,
+// and payable limit for fast zero-map cross-host subscription comparisons.
+type quotaSubFingerprint struct {
+	prov          string
+	plan          string
+	windows       []quotaWindowFingerprint
+	dupKey        bool
+	hasPayableLim bool
+	payableLimit  float64
+}
+
+func buildQuotaSubFingerprint(q AccountQuota) quotaSubFingerprint {
+	prov := strings.ToLower(strings.TrimSpace(q.Provider))
+	if prov == "" {
+		prov = strings.ToLower(strings.TrimSpace(q.Name))
+	}
+	fp := quotaSubFingerprint{
+		prov: prov,
+		plan: strings.ToLower(strings.TrimSpace(q.Plan)),
+	}
+	if len(q.Windows) > 0 {
+		fp.windows = normalizeQuotaWindowFingerprints(q.Windows)
+		for i := 1; i < len(fp.windows); i++ {
+			if fp.windows[i].group == fp.windows[i-1].group && fp.windows[i].name == fp.windows[i-1].name {
+				fp.dupKey = true
+				break
+			}
+		}
+	}
+	if q.Payable != nil && q.Payable.LimitUSD != nil && *q.Payable.LimitUSD > 0 {
+		fp.hasPayableLim = true
+		fp.payableLimit = *q.Payable.LimitUSD
+	}
+	return fp
 }
 
 func sameQuotaWindowPair(wa, wb quotaWindowFingerprint) (matchedEvidence, matchedLong, shortMismatch, ok bool) {
@@ -2128,66 +2166,23 @@ func sameQuotaWindowPair(wa, wb quotaWindowFingerprint) (matchedEvidence, matche
 	return false, false, false, false
 }
 
-// sameQuotaSubscription reports whether two quotas for the same provider have
-// matching Plan and matching window fingerprints:
-//   - All long anchor / non-short windows (duration >= 24h or unknown duration)
-//     must exist on both snapshots and match (same unlimited flag, and ResetsAt
-//     within ±120s or both 0). Any conflicting long anchor window rejects a match.
-//   - Short rolling windows (< 24h such as 5h or session) may roll over, expire,
-//     transition between unused (0) and active (>0), or be omitted on one
-//     snapshot when at least one long anchor window matches within ±120s.
-//   - Snapshots with only short windows still match when all short windows
-//     match within ±120s, and remain separate when their resets diverge.
-func sameQuotaSubscription(a, b AccountQuota) bool {
-	pa := strings.ToLower(strings.TrimSpace(a.Provider))
-	if pa == "" {
-		pa = strings.ToLower(strings.TrimSpace(a.Name))
-	}
-	pb := strings.ToLower(strings.TrimSpace(b.Provider))
-	if pb == "" {
-		pb = strings.ToLower(strings.TrimSpace(b.Name))
-	}
-	if pa == "" || pa != pb {
+func sameQuotaSubscriptionFP(a, b *quotaSubFingerprint) bool {
+	if a.prov == "" || a.prov != b.prov {
 		return false
 	}
-	if !strings.EqualFold(strings.TrimSpace(a.Plan), strings.TrimSpace(b.Plan)) {
+	if a.plan != b.plan {
 		return false
 	}
-	if len(a.Windows) == 0 || len(b.Windows) == 0 {
+	fa, fb := a.windows, b.windows
+	if len(fa) == 0 || len(fb) == 0 {
 		return false
-	}
-	fa := normalizeQuotaWindowFingerprints(a.Windows)
-	fb := normalizeQuotaWindowFingerprints(b.Windows)
-
-	// Index by normalized (group, name); fall back to strict positional comparison
-	// if either snapshot contains duplicate (group, name) entries.
-	mapA := make(map[quotaWindowKey]quotaWindowFingerprint, len(fa))
-	dupKey := false
-	for _, w := range fa {
-		k := quotaWindowKey{group: w.group, name: w.name}
-		if _, exists := mapA[k]; exists {
-			dupKey = true
-			break
-		}
-		mapA[k] = w
-	}
-	mapB := make(map[quotaWindowKey]quotaWindowFingerprint, len(fb))
-	if !dupKey {
-		for _, w := range fb {
-			k := quotaWindowKey{group: w.group, name: w.name}
-			if _, exists := mapB[k]; exists {
-				dupKey = true
-				break
-			}
-			mapB[k] = w
-		}
 	}
 
 	hasEvidence := false
 	longMatched := 0
 	shortMismatch := false
 
-	if dupKey {
+	if a.dupKey || b.dupKey {
 		if len(fa) != len(fb) {
 			return false
 		}
@@ -2210,33 +2205,56 @@ func sameQuotaSubscription(a, b AccountQuota) bool {
 			}
 		}
 	} else {
-		for k, wa := range mapA {
-			wb, okB := mapB[k]
-			if !okB {
+		// Both fa and fb are strictly sorted by (group, name): two-pointer merge scan.
+		i, j := 0, 0
+		for i < len(fa) && j < len(fb) {
+			wa, wb := fa[i], fb[j]
+			c := strings.Compare(wa.group, wb.group)
+			if c == 0 {
+				c = strings.Compare(wa.name, wb.name)
+			}
+			if c == 0 {
+				ev, lm, sm, ok := sameQuotaWindowPair(wa, wb)
+				if !ok {
+					return false
+				}
+				if ev {
+					hasEvidence = true
+				}
+				if lm {
+					longMatched++
+				}
+				if sm {
+					shortMismatch = true
+				}
+				i++
+				j++
+			} else if c < 0 {
 				if isShortRollingQuotaWindow(wa.name, wa.windowSec) && !wa.unlimited {
 					shortMismatch = true
+					i++
+					continue
+				}
+				return false
+			} else {
+				if isShortRollingQuotaWindow(wb.name, wb.windowSec) && !wb.unlimited {
+					shortMismatch = true
+					j++
 					continue
 				}
 				return false
 			}
-			ev, lm, sm, ok := sameQuotaWindowPair(wa, wb)
-			if !ok {
-				return false
-			}
-			if ev {
-				hasEvidence = true
-			}
-			if lm {
-				longMatched++
-			}
-			if sm {
-				shortMismatch = true
-			}
 		}
-		for k, wb := range mapB {
-			if _, okA := mapA[k]; okA {
+		for ; i < len(fa); i++ {
+			wa := fa[i]
+			if isShortRollingQuotaWindow(wa.name, wa.windowSec) && !wa.unlimited {
+				shortMismatch = true
 				continue
 			}
+			return false
+		}
+		for ; j < len(fb); j++ {
+			wb := fb[j]
 			if isShortRollingQuotaWindow(wb.name, wb.windowSec) && !wb.unlimited {
 				shortMismatch = true
 				continue
@@ -2248,24 +2266,13 @@ func sameQuotaSubscription(a, b AccountQuota) bool {
 	if shortMismatch {
 		return longMatched > 0
 	}
-	if a.Payable != nil && a.Payable.LimitUSD != nil && *a.Payable.LimitUSD > 0 &&
-		b.Payable != nil && b.Payable.LimitUSD != nil && *b.Payable.LimitUSD > 0 {
-		if math.Abs(*a.Payable.LimitUSD-*b.Payable.LimitUSD) > 0.01 {
+	if a.hasPayableLim && b.hasPayableLim {
+		if math.Abs(a.payableLimit-b.payableLimit) > 0.01 {
 			return false
 		}
 		hasEvidence = true
 	}
 	return hasEvidence
-}
-
-func sameEmptyQuotaStub(a, b AccountQuota) bool {
-	if len(a.Windows) != 0 || len(b.Windows) != 0 {
-		return false
-	}
-	return strings.EqualFold(strings.TrimSpace(a.Plan), strings.TrimSpace(b.Plan)) &&
-		strings.EqualFold(strings.TrimSpace(a.Status), strings.TrimSpace(b.Status)) &&
-		strings.TrimSpace(a.Note) == strings.TrimSpace(b.Note) &&
-		strings.TrimSpace(a.Error) == strings.TrimSpace(b.Error)
 }
 
 // MergeFleetQuotas deduplicates account quotas across hosts:
@@ -2309,7 +2316,11 @@ func MergeFleetQuotas(byHost []fleetHostQuotas) []AccountQuota {
 	}
 
 	providerHasHealthy := map[string]bool{}
-	var all []candEntry
+	totalIn := 0
+	for _, entry := range byHost {
+		totalIn += len(entry.quotas)
+	}
+	all := make([]candEntry, 0, totalIn)
 
 	for _, entry := range byHost {
 		for _, q := range entry.quotas {
@@ -2335,7 +2346,7 @@ func MergeFleetQuotas(byHost []fleetHostQuotas) []AccountQuota {
 			}
 			all = append(all, candEntry{
 				winner: fleetQuotaWinner{
-					quota:   cloneAccountQuota(q),
+					quota:   q,
 					host:    entry.host,
 					local:   entry.local,
 					quality: qual,
@@ -2439,45 +2450,112 @@ func MergeFleetQuotas(byHost []fleetHostQuotas) []AccountQuota {
 	// Pass C2: default unnamed empty-Account entries -> deduplicate same-subscription
 	// entries across hosts (first checking existing known-account winners for the
 	// same provider during rolling upgrades, then existing unnamed winners).
+	// Precompute fingerprints once and bucket by (provider, plan) so matching
+	// avoids redundant window sorting, map allocation, and cross-provider scans.
 	var unnamedWinners []fleetQuotaWinner
-	for _, c := range reconciledUnnamed {
-		matched := false
-		for i := range acctWinners {
-			if acctWinners[i].prov != c.winner.prov {
-				continue
+	if len(reconciledUnnamed) > 0 {
+		type provPlanKey struct {
+			prov string
+			plan string
+		}
+		type emptyStubKey struct {
+			prov   string
+			plan   string
+			status string
+			note   string
+			errMsg string
+		}
+		type indexedFP struct {
+			idx int
+			fp  quotaSubFingerprint
+		}
+
+		// Index known-account winners with windows by (provider, plan) only for
+		// providers present among unnamed windowed candidates.
+		neededProvs := map[string]bool{}
+		for _, c := range reconciledUnnamed {
+			if len(c.winner.quota.Windows) > 0 {
+				neededProvs[c.winner.prov] = true
 			}
-			if sameQuotaSubscription(c.winner.quota, acctWinners[i].quota) {
-				matched = true
-				if fleetQuotaWinnerBetter(c.winner, acctWinners[i]) {
-					prevAcct := acctWinners[i].quota.Account
-					w := c.winner
-					if strings.TrimSpace(w.quota.Account) == "" {
-						w.quota.Account = prevAcct
-						w.acct = acctWinners[i].acct
+		}
+		var acctBuckets map[provPlanKey][]indexedFP
+		if len(neededProvs) > 0 && len(acctWinners) > 0 {
+			acctBuckets = make(map[provPlanKey][]indexedFP, len(neededProvs))
+			for i := range acctWinners {
+				if !neededProvs[acctWinners[i].prov] || len(acctWinners[i].quota.Windows) == 0 {
+					continue
+				}
+				fp := buildQuotaSubFingerprint(acctWinners[i].quota)
+				bk := provPlanKey{prov: acctWinners[i].prov, plan: fp.plan}
+				acctBuckets[bk] = append(acctBuckets[bk], indexedFP{idx: i, fp: fp})
+			}
+		}
+		unnamedBuckets := make(map[provPlanKey][]indexedFP, len(neededProvs))
+		emptyStubIdx := map[emptyStubKey]int{}
+
+		for _, c := range reconciledUnnamed {
+			if len(c.winner.quota.Windows) == 0 {
+				ek := emptyStubKey{
+					prov:   c.winner.prov,
+					plan:   strings.ToLower(strings.TrimSpace(c.winner.quota.Plan)),
+					status: strings.ToLower(strings.TrimSpace(c.winner.quota.Status)),
+					note:   strings.TrimSpace(c.winner.quota.Note),
+					errMsg: strings.TrimSpace(c.winner.quota.Error),
+				}
+				if idx, ok := emptyStubIdx[ek]; ok {
+					if fleetQuotaWinnerBetter(c.winner, unnamedWinners[idx]) {
+						unnamedWinners[idx] = c.winner
 					}
-					acctWinners[i] = w
+				} else {
+					emptyStubIdx[ek] = len(unnamedWinners)
+					unnamedWinners = append(unnamedWinners, c.winner)
 				}
-				break
-			}
-		}
-		if matched {
-			continue
-		}
-		for i := range unnamedWinners {
-			if unnamedWinners[i].prov != c.winner.prov {
 				continue
 			}
-			if sameQuotaSubscription(c.winner.quota, unnamedWinners[i].quota) ||
-				sameEmptyQuotaStub(c.winner.quota, unnamedWinners[i].quota) {
-				matched = true
-				if fleetQuotaWinnerBetter(c.winner, unnamedWinners[i]) {
-					unnamedWinners[i] = c.winner
+
+			fp := buildQuotaSubFingerprint(c.winner.quota)
+			bk := provPlanKey{prov: c.winner.prov, plan: fp.plan}
+			matched := false
+			if bucket := acctBuckets[bk]; len(bucket) > 0 {
+				for bi := range bucket {
+					if sameQuotaSubscriptionFP(&fp, &bucket[bi].fp) {
+						matched = true
+						idx := bucket[bi].idx
+						if fleetQuotaWinnerBetter(c.winner, acctWinners[idx]) {
+							prevAcct := acctWinners[idx].quota.Account
+							w := c.winner
+							if strings.TrimSpace(w.quota.Account) == "" {
+								w.quota.Account = prevAcct
+								w.acct = acctWinners[idx].acct
+							}
+							acctWinners[idx] = w
+							bucket[bi].fp = fp
+						}
+						break
+					}
 				}
-				break
 			}
-		}
-		if !matched {
-			unnamedWinners = append(unnamedWinners, c.winner)
+			if matched {
+				continue
+			}
+			if bucket := unnamedBuckets[bk]; len(bucket) > 0 {
+				for bi := range bucket {
+					if sameQuotaSubscriptionFP(&fp, &bucket[bi].fp) {
+						matched = true
+						idx := bucket[bi].idx
+						if fleetQuotaWinnerBetter(c.winner, unnamedWinners[idx]) {
+							unnamedWinners[idx] = c.winner
+							bucket[bi].fp = fp
+						}
+						break
+					}
+				}
+			}
+			if !matched {
+				idx := len(unnamedWinners)
+				unnamedWinners = append(unnamedWinners, c.winner)
+				unnamedBuckets[bk] = append(unnamedBuckets[bk], indexedFP{idx: idx, fp: fp})
+			}
 		}
 	}
 
@@ -2487,7 +2565,7 @@ func MergeFleetQuotas(byHost []fleetHostQuotas) []AccountQuota {
 	}
 	out := make([]AccountQuota, 0, total)
 	appendWinner := func(w fleetQuotaWinner) {
-		q := w.quota
+		q := cloneAccountQuota(w.quota)
 		q.Host = fleetQuotaOriginHostRaw(w)
 		if !w.local && w.host != "" {
 			q.Source = tagQuotaSourceHost(q.Source, w.host)
@@ -2640,66 +2718,130 @@ func MergeFleetLinkedReports(reports []LinkedUsageReport, sinceSec float64, agen
 	return mergeFleetLinkedReports(reports, sinceSec, agentFilter, maxFleetLinkedSessions)
 }
 
+func ensureSortedUniqueStrings(s []string) []string {
+	if len(s) == 0 {
+		return nil
+	}
+	if len(s) == 1 {
+		return s
+	}
+	for i := 1; i < len(s); i++ {
+		if s[i-1] >= s[i] {
+			slices.Sort(s)
+			return slices.Compact(s)
+		}
+	}
+	return s
+}
+
 func mergeFleetLinkedReports(reports []LinkedUsageReport, sinceSec float64, agentFilter string, maxSessions int) LinkedUsageReport {
 	fa := strings.ToLower(strings.TrimSpace(agentFilter))
 	if fa == "all" {
 		fa = ""
 	}
-	type linkedPRAcc struct {
-		pr       LinkedPR
-		agents   map[string]struct{}
-		sessions map[string]struct{}
-	}
-	var sessions []LinkedSession
-	prMap := map[string]*linkedPRAcc{}
-	prMeta := map[string]*linkedPRAcc{}
-	prMixedCur := map[string]bool{}
-
-	addStrings := func(set *map[string]struct{}, vals []string) {
-		if len(vals) == 0 {
-			return
-		}
-		if *set == nil {
-			*set = make(map[string]struct{}, len(vals))
-		}
-		for _, v := range vals {
-			(*set)[v] = struct{}{}
-		}
+	totalSess := 0
+	totalPRs := 0
+	for i := range reports {
+		totalSess += len(reports[i].Sessions)
+		totalPRs += len(reports[i].PRs)
 	}
 
-	mergePRMeta := func(dst *linkedPRAcc, p LinkedPR) {
-		if dst.pr.Project == "" {
-			dst.pr.Project = p.Project
+	type sessRef struct {
+		repIdx  int32
+		sessIdx int32
+		total   int64
+	}
+	var refs []sessRef
+	if totalSess > 0 {
+		capRefs := totalSess
+		if fa != "" {
+			capRefs = min(totalSess, 256)
 		}
-		if dst.pr.Number == 0 {
-			dst.pr.Number = p.Number
-		}
-		if dst.pr.Title == "" {
-			dst.pr.Title = p.Title
-		}
-		if dst.pr.Stage == "" {
-			dst.pr.Stage = p.Stage
-		}
-		dst.pr.PRCoordCerts += p.PRCoordCerts
-		dst.pr.PRCoordRuns += p.PRCoordRuns
-		addStrings(&dst.agents, p.Agents)
+		refs = make([]sessRef, 0, capRefs)
 	}
 
-	for _, rep := range reports {
-		for _, s := range rep.Sessions {
-			if fa != "" && !strings.EqualFold(s.Kind, fa) {
-				continue
+	type prMergeAcc struct {
+		pr           LinkedPR
+		agentSeen    map[string]struct{}
+		sessSeen     map[string]struct{}
+		agentsMerged bool
+		sessMerged   bool
+		mixedCur     bool
+	}
+
+	initPRCap := min(totalPRs, 256)
+	prMap := make(map[string]*prMergeAcc, initPRCap)
+	var prMeta map[string]*prMergeAcc
+	if fa != "" {
+		prMeta = make(map[string]*prMergeAcc, initPRCap)
+	}
+
+	mergePRMeta := func(acc *prMergeAcc, p *LinkedPR) {
+		dst := &acc.pr
+		if dst.Project == "" {
+			dst.Project = p.Project
+		}
+		if dst.Number == 0 {
+			dst.Number = p.Number
+		}
+		if dst.Title == "" {
+			dst.Title = p.Title
+		}
+		if dst.Stage == "" {
+			dst.Stage = p.Stage
+		}
+		dst.PRCoordCerts += p.PRCoordCerts
+		dst.PRCoordRuns += p.PRCoordRuns
+		if acc.agentSeen == nil {
+			acc.agentSeen = make(map[string]struct{}, len(dst.Agents)+len(p.Agents))
+			dedup := dst.Agents[:0]
+			for _, ag := range dst.Agents {
+				if _, ok := acc.agentSeen[ag]; !ok {
+					acc.agentSeen[ag] = struct{}{}
+					dedup = append(dedup, ag)
+				}
 			}
-			sessions = append(sessions, s)
+			dst.Agents = dedup
 		}
-		for _, p := range rep.PRs {
+		for _, ag := range p.Agents {
+			if _, ok := acc.agentSeen[ag]; !ok {
+				acc.agentSeen[ag] = struct{}{}
+				dst.Agents = append(dst.Agents, ag)
+			}
+		}
+		acc.agentsMerged = true
+	}
+
+	for rIdx := range reports {
+		rep := &reports[rIdx]
+		if fa == "" {
+			for sIdx := range rep.Sessions {
+				refs = append(refs, sessRef{
+					repIdx:  int32(rIdx),
+					sessIdx: int32(sIdx),
+					total:   rep.Sessions[sIdx].TotalUsage.Total(),
+				})
+			}
+		} else {
+			for sIdx := range rep.Sessions {
+				if strings.EqualFold(rep.Sessions[sIdx].Kind, fa) {
+					refs = append(refs, sessRef{
+						repIdx:  int32(rIdx),
+						sessIdx: int32(sIdx),
+						total:   rep.Sessions[sIdx].TotalUsage.Total(),
+					})
+				}
+			}
+		}
+		for pIdx := range rep.PRs {
+			p := &rep.PRs[pIdx]
 			if fa != "" {
 				// Record PR metadata only; filtered PR membership & totals are derived
 				// directly from matching coding-agent sessions below (since LinkedPR.Agents
 				// stores pr-coord worktree names, not coding-agent kinds).
 				meta := prMeta[p.Key]
 				if meta == nil {
-					meta = &linkedPRAcc{
+					prMeta[p.Key] = &prMergeAcc{
 						pr: LinkedPR{
 							Key:          p.Key,
 							Project:      p.Project,
@@ -2708,10 +2850,9 @@ func mergeFleetLinkedReports(reports []LinkedUsageReport, sinceSec float64, agen
 							Stage:        p.Stage,
 							PRCoordCerts: p.PRCoordCerts,
 							PRCoordRuns:  p.PRCoordRuns,
+							Agents:       append([]string(nil), p.Agents...),
 						},
 					}
-					addStrings(&meta.agents, p.Agents)
-					prMeta[p.Key] = meta
 				} else {
 					mergePRMeta(meta, p)
 				}
@@ -2719,56 +2860,72 @@ func mergeFleetLinkedReports(reports []LinkedUsageReport, sinceSec float64, agen
 			}
 			acc := prMap[p.Key]
 			if acc == nil {
-				cp := p
+				cp := *p
 				cp.Usage = cloneTokenUsage(p.Usage)
-				cp.Agents = nil
-				cp.LinkedSessions = nil
-				acc = &linkedPRAcc{pr: cp}
-				addStrings(&acc.agents, p.Agents)
-				addStrings(&acc.sessions, p.LinkedSessions)
-				prMap[p.Key] = acc
+				cp.Agents = append([]string(nil), p.Agents...)
+				cp.LinkedSessions = append([]string(nil), p.LinkedSessions...)
+				prMap[p.Key] = &prMergeAcc{pr: cp}
 				continue
 			}
 			mergePRMeta(acc, p)
-			acc.pr.SessionCount += p.SessionCount
-			acc.pr.SubagentCount += p.SubagentCount
-			acc.pr.Usage.Input += p.Usage.Input
-			acc.pr.Usage.Output += p.Usage.Output
-			acc.pr.Usage.CacheRead += p.Usage.CacheRead
-			acc.pr.Usage.CacheWrite += p.Usage.CacheWrite
-			acc.pr.Usage.Reasoning += p.Usage.Reasoning
-			acc.pr.Usage.Turns += p.Usage.Turns
-			addCostPtr(&acc.pr.Usage.Cost, p.Usage.Cost)
-			acc.pr.CoordJobCount += p.CoordJobCount
-			acc.pr.CoordCoreSec += p.CoordCoreSec
-			acc.pr.CoordOOMs += p.CoordOOMs
+			dst := &acc.pr
+			dst.SessionCount += p.SessionCount
+			dst.SubagentCount += p.SubagentCount
+			dst.Usage.Input += p.Usage.Input
+			dst.Usage.Output += p.Usage.Output
+			dst.Usage.CacheRead += p.Usage.CacheRead
+			dst.Usage.CacheWrite += p.Usage.CacheWrite
+			dst.Usage.Reasoning += p.Usage.Reasoning
+			dst.Usage.Turns += p.Usage.Turns
+			addCostPtr(&dst.Usage.Cost, p.Usage.Cost)
+			dst.CoordJobCount += p.CoordJobCount
+			dst.CoordCoreSec += p.CoordCoreSec
+			dst.CoordOOMs += p.CoordOOMs
 			if p.CoordEnergyWh > 0 {
-				acc.pr.CoordEnergyWh += p.CoordEnergyWh
+				dst.CoordEnergyWh += p.CoordEnergyWh
 			}
 			if p.CoordPowerCost > 0 {
 				pCur := firstNonEmpty(strings.TrimSpace(p.CoordCurrency), "$")
-				if !prMixedCur[p.Key] {
-					if acc.pr.CoordPowerCost == 0 && acc.pr.CoordCurrency == "" {
-						acc.pr.CoordPowerCost = p.CoordPowerCost
-						acc.pr.CoordCurrency = pCur
-					} else if acc.pr.CoordCurrency == pCur {
-						acc.pr.CoordPowerCost += p.CoordPowerCost
+				if !acc.mixedCur {
+					if dst.CoordPowerCost == 0 && dst.CoordCurrency == "" {
+						dst.CoordPowerCost = p.CoordPowerCost
+						dst.CoordCurrency = pCur
+					} else if dst.CoordCurrency == pCur {
+						dst.CoordPowerCost += p.CoordPowerCost
 					} else {
 						// Mixed currencies across fleet hosts: never sum incompatible currencies.
-						prMixedCur[p.Key] = true
-						acc.pr.CoordPowerCost = 0
-						acc.pr.CoordCurrency = ""
+						acc.mixedCur = true
+						dst.CoordPowerCost = 0
+						dst.CoordCurrency = ""
 					}
 				}
 			}
-			addStrings(&acc.sessions, p.LinkedSessions)
+			if acc.sessSeen == nil {
+				acc.sessSeen = make(map[string]struct{}, len(dst.LinkedSessions)+len(p.LinkedSessions))
+				dedup := dst.LinkedSessions[:0]
+				for _, sid := range dst.LinkedSessions {
+					if _, ok := acc.sessSeen[sid]; !ok {
+						acc.sessSeen[sid] = struct{}{}
+						dedup = append(dedup, sid)
+					}
+				}
+				dst.LinkedSessions = dedup
+			}
+			for _, sid := range p.LinkedSessions {
+				if _, ok := acc.sessSeen[sid]; !ok {
+					acc.sessSeen[sid] = struct{}{}
+					dst.LinkedSessions = append(dst.LinkedSessions, sid)
+				}
+			}
+			acc.sessMerged = true
 		}
 	}
 
 	if fa != "" {
 		// Derive PR membership, usage, subagent, and job metrics from the
 		// filtered sessions matching agentFilter.
-		for _, s := range sessions {
+		for i := range refs {
+			s := &reports[refs[i].repIdx].Sessions[refs[i].sessIdx]
 			if len(s.LinkedPRs) == 0 {
 				continue
 			}
@@ -2778,79 +2935,132 @@ func mergeFleetLinkedReports(reports []LinkedUsageReport, sinceSec float64, agen
 				if acc == nil {
 					if meta, ok := prMeta[prKey]; ok {
 						cp := meta.pr
-						acc = &linkedPRAcc{pr: cp, agents: meta.agents}
+						cp.Agents = append([]string(nil), meta.pr.Agents...)
+						acc = &prMergeAcc{
+							pr:           cp,
+							agentsMerged: meta.agentsMerged,
+							sessSeen:     make(map[string]struct{}, 8),
+							sessMerged:   true,
+						}
 					} else {
-						acc = &linkedPRAcc{pr: LinkedPR{Key: prKey}}
+						acc = &prMergeAcc{
+							pr:         LinkedPR{Key: prKey},
+							sessSeen:   make(map[string]struct{}, 8),
+							sessMerged: true,
+						}
 					}
 					prMap[prKey] = acc
 				}
-				acc.pr.SessionCount++
-				acc.pr.SubagentCount += s.SubagentCount
-				acc.pr.Usage.Input += s.TotalUsage.Input
-				acc.pr.Usage.Output += s.TotalUsage.Output
-				acc.pr.Usage.CacheRead += s.TotalUsage.CacheRead
-				acc.pr.Usage.CacheWrite += s.TotalUsage.CacheWrite
-				acc.pr.Usage.Reasoning += s.TotalUsage.Reasoning
-				acc.pr.Usage.Turns += s.TotalUsage.Turns
-				addCostPtr(&acc.pr.Usage.Cost, s.TotalUsage.Cost)
-				acc.pr.CoordJobCount += s.CoordJobCount
-				acc.pr.CoordCoreSec += s.CoordCoreSec
-				acc.pr.CoordOOMs += s.CoordOOMs
+				dst := &acc.pr
+				dst.SessionCount++
+				dst.SubagentCount += s.SubagentCount
+				dst.Usage.Input += s.TotalUsage.Input
+				dst.Usage.Output += s.TotalUsage.Output
+				dst.Usage.CacheRead += s.TotalUsage.CacheRead
+				dst.Usage.CacheWrite += s.TotalUsage.CacheWrite
+				dst.Usage.Reasoning += s.TotalUsage.Reasoning
+				dst.Usage.Turns += s.TotalUsage.Turns
+				addCostPtr(&dst.Usage.Cost, s.TotalUsage.Cost)
+				dst.CoordJobCount += s.CoordJobCount
+				dst.CoordCoreSec += s.CoordCoreSec
+				dst.CoordOOMs += s.CoordOOMs
 				if s.CoordEnergyWh > 0 {
-					acc.pr.CoordEnergyWh += s.CoordEnergyWh
+					dst.CoordEnergyWh += s.CoordEnergyWh
 				}
 				if s.CoordPowerCost > 0 {
 					sCur := firstNonEmpty(strings.TrimSpace(s.CoordCurrency), "$")
-					if !prMixedCur[prKey] {
-						if acc.pr.CoordPowerCost == 0 && acc.pr.CoordCurrency == "" {
-							acc.pr.CoordPowerCost = s.CoordPowerCost
-							acc.pr.CoordCurrency = sCur
-						} else if acc.pr.CoordCurrency == sCur {
-							acc.pr.CoordPowerCost += s.CoordPowerCost
+					if !acc.mixedCur {
+						if dst.CoordPowerCost == 0 && dst.CoordCurrency == "" {
+							dst.CoordPowerCost = s.CoordPowerCost
+							dst.CoordCurrency = sCur
+						} else if dst.CoordCurrency == sCur {
+							dst.CoordPowerCost += s.CoordPowerCost
 						} else {
-							prMixedCur[prKey] = true
-							acc.pr.CoordPowerCost = 0
-							acc.pr.CoordCurrency = ""
+							acc.mixedCur = true
+							dst.CoordPowerCost = 0
+							dst.CoordCurrency = ""
 						}
 					}
 				}
-				if acc.sessions == nil {
-					acc.sessions = make(map[string]struct{}, 4)
+				if _, exists := acc.sessSeen[sid]; !exists {
+					acc.sessSeen[sid] = struct{}{}
+					dst.LinkedSessions = append(dst.LinkedSessions, sid)
 				}
-				acc.sessions[sid] = struct{}{}
 			}
 		}
 	}
 
-	sort.SliceStable(sessions, func(i, j int) bool {
-		if sessions[i].LastTS != sessions[j].LastTS {
-			return sessions[i].LastTS > sessions[j].LastTS
+	var sessions []LinkedSession
+	if len(refs) > 0 {
+		if len(refs) > 1 {
+			// Sort compact 16-byte sessRef indices with slices.SortFunc instead of
+			// copying/swapping large LinkedSession structs; breaking ties by
+			// (repIdx, sessIdx) preserves exact sort.SliceStable order.
+			slices.SortFunc(refs, func(a, b sessRef) int {
+				sa := &reports[a.repIdx].Sessions[a.sessIdx]
+				sb := &reports[b.repIdx].Sessions[b.sessIdx]
+				if sa.LastTS != sb.LastTS {
+					if sa.LastTS > sb.LastTS {
+						return -1
+					}
+					return 1
+				}
+				if a.total != b.total {
+					if a.total > b.total {
+						return -1
+					}
+					return 1
+				}
+				if c := strings.Compare(sa.Host, sb.Host); c != 0 {
+					return c
+				}
+				if c := strings.Compare(sa.Session, sb.Session); c != 0 {
+					return c
+				}
+				if a.repIdx != b.repIdx {
+					return cmp.Compare(a.repIdx, b.repIdx)
+				}
+				return cmp.Compare(a.sessIdx, b.sessIdx)
+			})
 		}
-		ti, tj := sessions[i].TotalUsage.Total(), sessions[j].TotalUsage.Total()
-		if ti != tj {
-			return ti > tj
+		outN := len(refs)
+		if maxSessions > 0 && outN > maxSessions {
+			outN = maxSessions
 		}
-		if sessions[i].Host != sessions[j].Host {
-			return sessions[i].Host < sessions[j].Host
+		sessions = make([]LinkedSession, outN)
+		for i := 0; i < outN; i++ {
+			sessions[i] = reports[refs[i].repIdx].Sessions[refs[i].sessIdx]
 		}
-		return sessions[i].Session < sessions[j].Session
-	})
-	if maxSessions > 0 && len(sessions) > maxSessions {
-		sessions = sessions[:maxSessions]
 	}
-	prs := make([]LinkedPR, 0, len(prMap))
+
+	prAccs := make([]*prMergeAcc, 0, len(prMap))
 	for _, acc := range prMap {
-		acc.pr.Agents = sortedHostSet(acc.agents)
-		acc.pr.LinkedSessions = sortedHostSet(acc.sessions)
-		prs = append(prs, acc.pr)
-	}
-	sort.SliceStable(prs, func(i, j int) bool {
-		ti, tj := prs[i].Usage.Total(), prs[j].Usage.Total()
-		if ti != tj {
-			return ti > tj
+		if acc.agentsMerged {
+			slices.Sort(acc.pr.Agents)
+		} else {
+			acc.pr.Agents = ensureSortedUniqueStrings(acc.pr.Agents)
 		}
-		return prs[i].Key < prs[j].Key
+		if acc.sessMerged {
+			slices.Sort(acc.pr.LinkedSessions)
+		} else {
+			acc.pr.LinkedSessions = ensureSortedUniqueStrings(acc.pr.LinkedSessions)
+		}
+		prAccs = append(prAccs, acc)
+	}
+	slices.SortFunc(prAccs, func(a, b *prMergeAcc) int {
+		ta, tb := a.pr.Usage.Total(), b.pr.Usage.Total()
+		if ta != tb {
+			if ta > tb {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.pr.Key, b.pr.Key)
 	})
+	prs := make([]LinkedPR, len(prAccs))
+	for i, acc := range prAccs {
+		prs[i] = acc.pr
+	}
 	return LinkedUsageReport{
 		SinceSec: sinceSec,
 		Sessions: sessions,
@@ -3833,7 +4043,23 @@ func CollectFleet(ctx context.Context, cfg *ElasticConfig, opts FleetOptions) Fl
 	// Preserve untruncated allLinked for agent filtering & cache reslicing;
 	// apply the display session cap only after selecting the requested agent.
 	snap.allLinked = mergeFleetLinkedReports(linkedSets, sinceSec, "", 0)
-	snap.Linked = mergeFleetLinkedReports([]LinkedUsageReport{snap.allLinked}, sinceSec, opts.AgentFilter, maxFleetLinkedSessions)
+	linkedFilter := strings.ToLower(strings.TrimSpace(opts.AgentFilter))
+	if linkedFilter == "all" {
+		linkedFilter = ""
+	}
+	if linkedFilter == "" {
+		linkedSess := snap.allLinked.Sessions
+		if maxFleetLinkedSessions > 0 && len(linkedSess) > maxFleetLinkedSessions {
+			linkedSess = linkedSess[:maxFleetLinkedSessions:maxFleetLinkedSessions]
+		}
+		snap.Linked = LinkedUsageReport{
+			SinceSec: snap.allLinked.SinceSec,
+			Sessions: linkedSess,
+			PRs:      snap.allLinked.PRs,
+		}
+	} else {
+		snap.Linked = mergeFleetLinkedReports([]LinkedUsageReport{snap.allLinked}, sinceSec, linkedFilter, maxFleetLinkedSessions)
+	}
 	snap.Leases = allLeases
 	snap.Queue = allQueue
 	snap.Locks = allLocks
@@ -4133,12 +4359,132 @@ func (c *FleetCache) evictExpiredLocked(now time.Time) {
 	}
 }
 
+type resliceUsageAcc struct {
+	input       int64
+	output      int64
+	cacheRead   int64
+	cacheWrite  int64
+	reasoning   int64
+	turns       int64
+	cost        float64
+	hasCost     bool
+	unpriced    bool
+	lastHostIdx int
+	hosts       []string
+}
+
+func (a *resliceUsageAcc) add(row *UsageRollupRow, hostIdx int, hostLabel string) {
+	if hostLabel != "" && a.lastHostIdx != hostIdx {
+		a.lastHostIdx = hostIdx
+		if !slices.Contains(a.hosts, hostLabel) {
+			a.hosts = append(a.hosts, hostLabel)
+		}
+	}
+	a.input += row.Input
+	a.output += row.Output
+	a.cacheRead += row.CacheRead
+	a.cacheWrite += row.CacheWrite
+	a.reasoning += row.Reasoning
+	a.turns += row.Turns
+	if row.HasCost && !math.IsNaN(row.Cost) && !math.IsInf(row.Cost, 0) {
+		a.cost += row.Cost
+		a.hasCost = true
+	}
+	if row.Unpriced || (!row.HasCost && row.Total() > 0) {
+		a.unpriced = true
+	}
+}
+
+func (a *resliceUsageAcc) merge(src *resliceUsageAcc, hostIdx int, hostLabel string) {
+	if hostLabel != "" && a.lastHostIdx != hostIdx {
+		a.lastHostIdx = hostIdx
+		if !slices.Contains(a.hosts, hostLabel) {
+			a.hosts = append(a.hosts, hostLabel)
+		}
+	}
+	a.input += src.input
+	a.output += src.output
+	a.cacheRead += src.cacheRead
+	a.cacheWrite += src.cacheWrite
+	a.reasoning += src.reasoning
+	a.turns += src.turns
+	if src.hasCost {
+		a.cost += src.cost
+		a.hasCost = true
+	}
+	if src.unpriced {
+		a.unpriced = true
+	}
+}
+
+func (a *resliceUsageAcc) toUsageRow(key string) UsageRow {
+	var costPtr, tokCostPtr *float64
+	if a.hasCost {
+		c := a.cost
+		c2 := a.cost
+		costPtr = &c
+		tokCostPtr = &c2
+	}
+	var hosts []string
+	if len(a.hosts) > 0 {
+		hosts = make([]string, len(a.hosts))
+		copy(hosts, a.hosts)
+		if len(hosts) > 1 {
+			slices.Sort(hosts)
+		}
+	}
+	return UsageRow{
+		Key:          key,
+		Input:        a.input,
+		Output:       a.output,
+		CacheRead:    a.cacheRead,
+		CacheWrite:   a.cacheWrite,
+		Reasoning:    a.reasoning,
+		Total:        a.input + a.output + a.cacheRead + a.cacheWrite,
+		Turns:        a.turns,
+		Cost:         costPtr,
+		TokenCostUSD: tokCostPtr,
+		Unpriced:     a.unpriced,
+		Hosts:        hosts,
+	}
+}
+
+func finalizeResliceRows(groups map[string]*resliceUsageAcc, by string) []UsageRow {
+	rows := make([]UsageRow, 0, len(groups))
+	for k, a := range groups {
+		rows = append(rows, a.toUsageRow(k))
+	}
+	if by == "day" {
+		slices.SortFunc(rows, func(a, b UsageRow) int {
+			return strings.Compare(a.Key, b.Key)
+		})
+	} else {
+		slices.SortFunc(rows, func(a, b UsageRow) int {
+			if a.Total != b.Total {
+				if a.Total > b.Total {
+					return -1
+				}
+				return 1
+			}
+			return strings.Compare(a.Key, b.Key)
+		})
+	}
+	return rows
+}
+
 func resliceFleetSnapshotFromRollups(base FleetSnapshot, hostRollups map[string]UsageRollup, opts FleetOptions, now int64) FleetSnapshot {
+	if now <= 0 {
+		now = time.Now().Unix()
+	}
 	sinceSec := opts.SinceSec
 	if sinceSec <= 0 {
 		sinceSec = 7 * 86400
 	}
 	queryBy := normalizeFleetBy(opts.By)
+	filterAgent := strings.ToLower(strings.TrimSpace(opts.AgentFilter))
+	if filterAgent == "all" {
+		filterAgent = ""
+	}
 
 	baseLive := base.allLive
 	if len(baseLive) == 0 && strings.TrimSpace(base.AgentFilter) == "" {
@@ -4226,29 +4572,178 @@ func resliceFleetSnapshotFromRollups(base FleetSnapshot, hostRollups map[string]
 		}
 	}
 
-	onlineRollups := make([]UsageRollup, 0, len(base.Hosts))
+	days := usageWindowDays(sinceSec)
+	use24h := days == 0
+	todayStr := localDayStart(now, 0).Format("2006-01-02")
+	var startDate string
+	if !use24h {
+		startDate = localDayStart(now, 1-days).Format("2006-01-02")
+	}
+	dailyStartDate := localDayStart(now, 1-usageWindowDays(fleetDailyWindowSec)).Format("2006-01-02")
+
+	// Single-pass host & fleet aggregation across all online host rollups:
+	// builds PerHostUsage, fleet Usage, fleet Daily (30d), and fleet ByRepo
+	// without scanning rollup rows four separate times.
+	fleetGroups := make(map[string]*resliceUsageAcc, 16)
+	fleetTotals := resliceUsageAcc{lastHostIdx: -1}
+	fleetUnpriced := map[string]bool{}
+	var fleetScannedAt int64
+
+	fleetDailyGroups := make(map[string]*resliceUsageAcc, 32)
+	needRepoGroups := queryBy != "repo"
+	var fleetRepoGroups map[string]*resliceUsageAcc
+	if needRepoGroups {
+		fleetRepoGroups = make(map[string]*resliceUsageAcc, 16)
+	}
+
+	addToGroup := func(groups map[string]*resliceUsageAcc, key string, row *UsageRollupRow, hostIdx int, hostLabel string) {
+		g := groups[key]
+		if g == nil {
+			g = &resliceUsageAcc{lastHostIdx: -1}
+			groups[key] = g
+		}
+		g.add(row, hostIdx, hostLabel)
+	}
+
+	minDate := startDate
+	if !use24h && dailyStartDate < minDate {
+		minDate = dailyStartDate
+	}
+
+	hostIdx := 0
 	for i, h := range base.Hosts {
 		hs := h
 		if hs.Online {
 			hs.ActiveSessions = activeByHost[hs.Host]
 			hs.WorkingSessions = workingByHost[hs.Host]
 			if r, ok := hostRollups[hs.Host]; ok {
-				onlineRollups = append(onlineRollups, r)
-				perRep := QueryRollup([]UsageRollup{r}, sinceSec, queryBy, opts.AgentFilter, now)
-				hs.TotalTokens = perRep.Totals.Total
-				hs.TotalTurns = perRep.Totals.Turns
+				if r.GeneratedAt > fleetScannedAt {
+					fleetScannedAt = r.GeneratedAt
+				}
+				hostLabel := shortFleetHost(r.Host)
+				hostGroups := make(map[string]*resliceUsageAcc, 16)
+				hostTotals := resliceUsageAcc{lastHostIdx: -1}
+				hostHasRows := false
+				hostUnpriced := map[string]bool{}
+
+				addMainRow := func(row *UsageRollupRow) {
+					hostHasRows = true
+					key := rollupGroupKey(hostLabel, *row, queryBy, todayStr)
+					addToGroup(hostGroups, key, row, hostIdx, hostLabel)
+					hostTotals.add(row, hostIdx, hostLabel)
+					if needRepoGroups {
+						addToGroup(fleetRepoGroups, row.Repo, row, hostIdx, hostLabel)
+					}
+					if (row.Unpriced || (!row.HasCost && row.Total() > 0)) && row.Model != "" && row.Model != "unknown" {
+						hostUnpriced[row.Model] = true
+						fleetUnpriced[row.Model] = true
+					}
+				}
+				addDailyRow := func(row *UsageRollupRow) {
+					dayKey := row.Day
+					if dayKey == "" {
+						dayKey = todayStr
+					}
+					addToGroup(fleetDailyGroups, dayKey, row, hostIdx, hostLabel)
+				}
+
+				if use24h {
+					for j := range r.Last24h {
+						row := &r.Last24h[j]
+						if filterAgent != "" && !strings.EqualFold(row.Kind, filterAgent) {
+							continue
+						}
+						addMainRow(row)
+					}
+					for j := range r.Daily {
+						row := &r.Daily[j]
+						if row.Day < dailyStartDate {
+							continue
+						}
+						if filterAgent != "" && !strings.EqualFold(row.Kind, filterAgent) {
+							continue
+						}
+						addDailyRow(row)
+					}
+				} else {
+					for j := range r.Daily {
+						row := &r.Daily[j]
+						if row.Day < minDate {
+							continue
+						}
+						if filterAgent != "" && !strings.EqualFold(row.Kind, filterAgent) {
+							continue
+						}
+						if row.Day >= startDate {
+							addMainRow(row)
+						}
+						if row.Day >= dailyStartDate {
+							addDailyRow(row)
+						}
+					}
+				}
+
+				// Fold per-host grouped accumulators into fleet accumulators once per
+				// unique key instead of once per rollup row.
+				if hostHasRows {
+					fleetTotals.merge(&hostTotals, hostIdx, hostLabel)
+					for k, hg := range hostGroups {
+						fg := fleetGroups[k]
+						if fg == nil {
+							fg = &resliceUsageAcc{lastHostIdx: -1}
+							fleetGroups[k] = fg
+						}
+						fg.merge(hg, hostIdx, hostLabel)
+					}
+				}
+
+				unpricedList := make([]string, 0, len(hostUnpriced))
+				for m := range hostUnpriced {
+					unpricedList = append(unpricedList, m)
+				}
+				if len(unpricedList) > 1 {
+					slices.Sort(unpricedList)
+				}
+				perTotals := hostTotals.toUsageRow("total")
+				perRep := UsageReport{
+					SinceSec:       sinceSec,
+					By:             queryBy,
+					AgentFilter:    filterAgent,
+					Rows:           finalizeResliceRows(hostGroups, queryBy),
+					Totals:         perTotals,
+					UnpricedModels: unpricedList,
+					ScannedAt:      r.GeneratedAt,
+				}
+				hs.TotalTokens = perTotals.Total
+				hs.TotalTurns = perTotals.Turns
 				hs.TotalCost = nil
-				if perRep.Totals.Cost != nil {
-					cv := *perRep.Totals.Cost
+				if perTotals.Cost != nil {
+					cv := *perTotals.Cost
 					hs.TotalCost = &cv
 				}
 				snap.PerHostUsage[hs.Host] = perRep
+				hostIdx++
 			}
 		}
 		snap.Hosts[i] = hs
 	}
 
-	snap.Usage = QueryRollup(onlineRollups, sinceSec, queryBy, opts.AgentFilter, now)
+	fleetUnpricedList := make([]string, 0, len(fleetUnpriced))
+	for m := range fleetUnpriced {
+		fleetUnpricedList = append(fleetUnpricedList, m)
+	}
+	if len(fleetUnpricedList) > 1 {
+		slices.Sort(fleetUnpricedList)
+	}
+	snap.Usage = UsageReport{
+		SinceSec:       sinceSec,
+		By:             queryBy,
+		AgentFilter:    filterAgent,
+		Rows:           finalizeResliceRows(fleetGroups, queryBy),
+		Totals:         fleetTotals.toUsageRow("total"),
+		UnpricedModels: fleetUnpricedList,
+		ScannedAt:      fleetScannedAt,
+	}
 	if len(snap.Live) > 0 {
 		plain := make([]LiveAgentSession, len(snap.Live))
 		for i, ls := range snap.Live {
@@ -4256,19 +4751,49 @@ func resliceFleetSnapshotFromRollups(base FleetSnapshot, hostRollups map[string]
 		}
 		snap.Usage.Live = plain
 	}
-	snap.Daily = QueryRollup(onlineRollups, fleetDailyWindowSec, "day", opts.AgentFilter, now).Rows
-	snap.ByRepo = QueryRollup(onlineRollups, sinceSec, "repo", opts.AgentFilter, now).Rows
+	snap.Daily = finalizeResliceRows(fleetDailyGroups, "day")
+	if needRepoGroups {
+		snap.ByRepo = finalizeResliceRows(fleetRepoGroups, "repo")
+	} else {
+		snap.ByRepo = finalizeResliceRows(fleetGroups, "repo")
+	}
 	return snap
 }
 
-func (c *FleetCache) tryResliceFromRollupsLocked(hostsKey string, opts FleetOptions, now time.Time) (FleetSnapshot, bool) {
+func (c *FleetCache) putEntryLocked(key string, snap FleetSnapshot, fetchedAt, now time.Time) {
+	if c.entries == nil {
+		c.entries = map[string]fleetCacheEntry{}
+	}
+	if _, exists := c.entries[key]; !exists && len(c.entries) >= maxFleetCacheEntries {
+		c.evictExpiredLocked(now)
+		for len(c.entries) >= maxFleetCacheEntries {
+			var oldestKey string
+			var oldestTime time.Time
+			first := true
+			for k, e := range c.entries {
+				if first || e.fetchedAt.Before(oldestTime) {
+					oldestKey = k
+					oldestTime = e.fetchedAt
+					first = false
+				}
+			}
+			if first {
+				break
+			}
+			delete(c.entries, oldestKey)
+		}
+	}
+	c.entries[key] = fleetCacheEntry{snap: snap, fetchedAt: fetchedAt}
+}
+
+func (c *FleetCache) tryResliceFromRollupsLocked(hostsKey string, opts FleetOptions, now time.Time) (FleetSnapshot, time.Time, bool) {
 	sinceSec := opts.SinceSec
 	if sinceSec <= 0 {
 		sinceSec = 7 * 86400
 	}
 	// Rollups store daily rows + rolling 24h; sub-24h windows (e.g. 2h) need exact bucket queries.
 	if sinceSec < 86400 {
-		return FleetSnapshot{}, false
+		return FleetSnapshot{}, time.Time{}, false
 	}
 	rTTL := c.rollupTTL
 	if rTTL <= 0 {
@@ -4279,17 +4804,17 @@ func (c *FleetCache) tryResliceFromRollupsLocked(hostsKey string, opts FleetOpti
 	// Per-host remote rollups remain cached in c.rollups for c.rollupTTL (5m).
 	base, ok := c.baseSnaps[hostsKey]
 	if !ok || now.Sub(base.fetchedAt) >= c.ttl {
-		return FleetSnapshot{}, false
+		return FleetSnapshot{}, time.Time{}, false
 	}
 	if opts.RequireWindowSync && int64(math.Round(base.snap.SinceSec)) != int64(math.Round(sinceSec)) {
-		return FleetSnapshot{}, false
+		return FleetSnapshot{}, time.Time{}, false
 	}
 	// If base was captured with an AgentFilter and lacks unfiltered allLive,
 	// avoid reslicing to a different AgentFilter that could miss other agents' live sessions.
 	reqAgent := strings.ToLower(strings.TrimSpace(opts.AgentFilter))
 	baseAgent := strings.ToLower(strings.TrimSpace(base.snap.AgentFilter))
 	if baseAgent != "" && len(base.snap.allLive) == 0 && reqAgent != baseAgent {
-		return FleetSnapshot{}, false
+		return FleetSnapshot{}, time.Time{}, false
 	}
 	nowUnix := opts.Now
 	if nowUnix <= 0 {
@@ -4308,14 +4833,14 @@ func (c *FleetCache) tryResliceFromRollupsLocked(hostsKey string, opts FleetOpti
 		}
 		entry, found := c.lookupRollupEntryLocked(h.Host)
 		if !found || entry.stale || now.Sub(entry.fetchedAt) >= rTTL {
-			return FleetSnapshot{}, false
+			return FleetSnapshot{}, time.Time{}, false
 		}
 		hostRollups[h.Host] = entry.rollup
 	}
 	if onlineCount == 0 {
-		return FleetSnapshot{}, false
+		return FleetSnapshot{}, time.Time{}, false
 	}
-	return resliceFleetSnapshotFromRollups(base.snap, hostRollups, opts, nowUnix), true
+	return resliceFleetSnapshotFromRollups(base.snap, hostRollups, opts, nowUnix), base.fetchedAt, true
 }
 
 // Peek returns a cached snapshot if present and still fresh, without blocking
@@ -4339,7 +4864,8 @@ func (c *FleetCache) Peek(cfg *ElasticConfig, opts FleetOptions) (FleetSnapshot,
 			delete(c.entries, key)
 		}
 	}
-	if snap, ok := c.tryResliceFromRollupsLocked(hostsKey, opts, now); ok {
+	if snap, baseFetchedAt, ok := c.tryResliceFromRollupsLocked(hostsKey, opts, now); ok {
+		c.putEntryLocked(key, snap, baseFetchedAt, now)
 		return snap, true
 	}
 	return FleetSnapshot{}, false
@@ -4372,8 +4898,8 @@ func (c *FleetCache) Get(ctx context.Context, cfg *ElasticConfig, opts FleetOpti
 			delete(c.entries, key)
 		}
 	}
-	if snap, ok := c.tryResliceFromRollupsLocked(hostsKey, opts, now); ok {
-		c.entries[key] = fleetCacheEntry{snap: snap, fetchedAt: now}
+	if snap, baseFetchedAt, ok := c.tryResliceFromRollupsLocked(hostsKey, opts, now); ok {
+		c.putEntryLocked(key, snap, baseFetchedAt, now)
 		c.mu.Unlock()
 		return snap
 	}
@@ -4435,7 +4961,7 @@ func (c *FleetCache) Get(ctx context.Context, cfg *ElasticConfig, opts FleetOpti
 		if c.gen == startGen && !errors.Is(flightCtx.Err(), context.Canceled) {
 			nowDone := c.now()
 			c.evictExpiredLocked(nowDone)
-			c.entries[key] = fleetCacheEntry{snap: snap, fetchedAt: nowDone}
+			c.putEntryLocked(key, snap, nowDone, nowDone)
 			if len(snap.Rollups) > 0 {
 				if c.rollups == nil {
 					c.rollups = map[string]fleetRollupEntry{}

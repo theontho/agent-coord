@@ -461,6 +461,7 @@ func (u *UsageTracker) saveLocked() {
 	u.dirty = false
 	u.fileInfo = hotInfo
 	rollup, sidecarToSave := u.buildRollupLocked(LocalHostLabel(), now)
+	rollup.PricesID = firstNonEmpty(u.pricesID, u.state.Prices)
 	if sidecarToSave != nil {
 		saveColdRollupSidecar(u.opts.StatePath, *sidecarToSave)
 	}
@@ -2191,6 +2192,7 @@ func (u *UsageTracker) Scan(now int64) {
 		}
 		if !skipUnchangedRollup {
 			saveRollup, saveColdRollup = u.buildRollupLocked(LocalHostLabel(), now)
+			saveRollup.PricesID = firstNonEmpty(u.pricesID, u.state.Prices)
 			wantSaveRollup = true
 			u.lastRollupAt = now
 		}

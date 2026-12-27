@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // PriceRates are USD per million tokens: [input, output, cache_read, cache_write_5m, cache_write_1h].
@@ -927,4 +928,48 @@ func (u *UsageTracker) refreshPricesLocked() {
 		u.coldDirty = true
 		u.coldRollup.valid = false
 	}
+}
+
+type cachedPriceTableIDEntry struct {
+	configDir   string
+	catalogPath string
+	pricesInfo  os.FileInfo
+	catalogInfo os.FileInfo
+	id          string
+}
+
+var (
+	priceTableIDMu    sync.Mutex
+	priceTableIDCache cachedPriceTableIDEntry
+)
+
+func currentPriceTableID(configDir, catalogPath string) string {
+	dir := configDir
+	if dir == "" {
+		dir = filepath.Dir(ConfigFile)
+	}
+	pricesInfo, catalogInfo := statPriceTableFiles(dir, catalogPath)
+	priceTableIDMu.Lock()
+	if priceTableIDCache.id != "" &&
+		priceTableIDCache.configDir == dir &&
+		priceTableIDCache.catalogPath == catalogPath &&
+		sameUsageFile(pricesInfo, priceTableIDCache.pricesInfo) &&
+		sameUsageFile(catalogInfo, priceTableIDCache.catalogInfo) {
+		id := priceTableIDCache.id
+		priceTableIDMu.Unlock()
+		return id
+	}
+	priceTableIDMu.Unlock()
+
+	id := loadPriceTableWithCatalog(dir, catalogPath).id()
+	priceTableIDMu.Lock()
+	priceTableIDCache = cachedPriceTableIDEntry{
+		configDir:   dir,
+		catalogPath: catalogPath,
+		pricesInfo:  pricesInfo,
+		catalogInfo: catalogInfo,
+		id:          id,
+	}
+	priceTableIDMu.Unlock()
+	return id
 }

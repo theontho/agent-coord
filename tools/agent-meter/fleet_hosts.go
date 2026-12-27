@@ -1054,12 +1054,67 @@ func clusterFleetHostSummaries(hosts []FleetHostSummary) []fleetClusteredHost {
 	return out
 }
 
+// isIPv4Literal reports whether s is a strict dotted-quad IPv4 address matching
+// net.ParseIP's IPv4 syntax (four 0..255 decimal octets without leading zeros),
+// using zero heap allocations.
+func isIPv4Literal(s string) bool {
+	if len(s) < 7 || len(s) > 15 {
+		return false
+	}
+	if s[0] < '0' || s[0] > '9' {
+		return false
+	}
+	dots := 0
+	i := 0
+	for i < len(s) {
+		if dots > 3 {
+			return false
+		}
+		start := i
+		val := 0
+		for i < len(s) && s[i] != '.' {
+			c := s[i]
+			if c < '0' || c > '9' {
+				return false
+			}
+			val = val*10 + int(c-'0')
+			if val > 255 {
+				return false
+			}
+			i++
+		}
+		digits := i - start
+		if digits == 0 || (digits > 1 && s[start] == '0') {
+			return false
+		}
+		if i < len(s) {
+			dots++
+			i++
+			if i == len(s) {
+				return false
+			}
+		}
+	}
+	return dots == 3
+}
+
 // isIPAddress reports whether host (stripped of user@) is a literal IP address.
 func isIPAddress(host string) bool {
 	h := strings.TrimSpace(host)
-	if idx := strings.LastIndex(h, "@"); idx >= 0 && idx+1 < len(h) {
+	if idx := strings.LastIndexByte(h, '@'); idx >= 0 && idx+1 < len(h) {
 		h = h[idx+1:]
 	}
-	h = strings.Trim(h, "[]")
-	return net.ParseIP(h) != nil
+	for len(h) > 0 && (h[0] == '[' || h[0] == ']') {
+		h = h[1:]
+	}
+	for len(h) > 0 && (h[len(h)-1] == '[' || h[len(h)-1] == ']') {
+		h = h[:len(h)-1]
+	}
+	if len(h) == 0 {
+		return false
+	}
+	if strings.IndexByte(h, ':') >= 0 {
+		return net.ParseIP(h) != nil
+	}
+	return isIPv4Literal(h)
 }
