@@ -415,7 +415,11 @@ func parseOpenCodeGoUsageJSON(raw []byte, q *AccountQuota, now int64) bool {
 	return len(q.Windows) > 0
 }
 
-func fetchOpenCodeGoCredential(cred openCodeGoCredential, name string, now int64) AccountQuota {
+// fetchOpenCodeGoCredential probes one OpenCode Go credential. It returns
+// retryNext=true only when the credential itself is locally expired or rejected
+// with HTTP 401/403 so network transport errors or timeouts abort the fallback
+// loop immediately instead of multiplying serial timeouts.
+func fetchOpenCodeGoCredential(cred openCodeGoCredential, name string, now int64) (AccountQuota, bool) {
 	source := "live"
 	endpoint := openCodeGoKeyEndpoint
 	if cred.Kind == "oauth" {
@@ -432,7 +436,7 @@ func fetchOpenCodeGoCredential(cred openCodeGoCredential, name string, now int64
 	if cred.Kind == "oauth" && cred.ExpiresAtMS > 0 && cred.ExpiresAtMS <= now*1000 {
 		q.Error = "OpenCode OAuth token expired; run 'opencode' to sign in again"
 		classifyQuota(&q)
-		return q
+		return q, true
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), quotaProbeTimeout)
 	defer cancel()
@@ -440,7 +444,7 @@ func fetchOpenCodeGoCredential(cred openCodeGoCredential, name string, now int64
 	if err != nil {
 		q.Error = fmt.Sprintf("opencode go usage request failed: %v", err)
 		classifyQuota(&q)
-		return q
+		return q, false
 	}
 	req.Header.Set("Authorization", "Bearer "+cred.Token)
 	req.Header.Set("Accept", "application/json")
@@ -452,17 +456,20 @@ func fetchOpenCodeGoCredential(cred openCodeGoCredential, name string, now int64
 	if err != nil {
 		q.Error = fmt.Sprintf("opencode go usage request failed: %v", err)
 		classifyQuota(&q)
-		return q
+		return q, false
 	}
+	retryNext := false
 	switch {
 	case code == http.StatusUnauthorized:
 		q.Error = "OpenCode Go credential rejected (HTTP 401); run 'opencode auth login opencode-go' or set OPENCODE_GO_API_KEY"
+		retryNext = true
 	case code == http.StatusForbidden:
 		if isOpenCodeGoEntitlementError(body) {
 			q.Error = "no active OpenCode Go subscription for this credential"
 		} else {
 			q.Error = "opencode go usage failed: HTTP 403"
 		}
+		retryNext = true
 	case code != http.StatusOK:
 		q.Error = fmt.Sprintf("opencode go usage failed: HTTP %d", code)
 	default:
@@ -471,7 +478,7 @@ func fetchOpenCodeGoCredential(cred openCodeGoCredential, name string, now int64
 		}
 	}
 	classifyQuota(&q)
-	return q
+	return q, retryNext
 }
 
 // fetchOpenCodeGoQuota queries OpenCode's Go usage endpoint using local
@@ -488,12 +495,15 @@ func fetchOpenCodeGoQuota(name string, cfg *QuotaAccountConfig, now int64) Accou
 	}
 	var first AccountQuota
 	for i, cred := range creds {
-		q := fetchOpenCodeGoCredential(cred, name, now)
+		q, retryNext := fetchOpenCodeGoCredential(cred, name, now)
 		if q.Error == "" && len(q.Windows) > 0 {
 			return q
 		}
 		if i == 0 {
 			first = q
+		}
+		if !retryNext {
+			return first
 		}
 	}
 	return first
