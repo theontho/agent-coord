@@ -486,7 +486,7 @@ func collectLocalInboxAndAlerts(sinceSec float64, status map[string]any, now int
 		"peek":     true,
 		"everyone": true,
 		"all":      true,
-	}, "", 2, false)
+	}, "", 0, false)
 	if err != nil {
 		inboxErr = err.Error()
 	} else {
@@ -498,7 +498,7 @@ func collectLocalInboxAndAlerts(sinceSec float64, status map[string]any, now int
 	if status == nil {
 		if inboxErr != "" {
 			alertsErr = inboxErr
-		} else if st, serr := callFn(map[string]any{"op": "status"}, "", 2, false); serr != nil {
+		} else if st, serr := callFn(map[string]any{"op": "status"}, "", 0, false); serr != nil {
 			alertsErr = serr.Error()
 		} else if st != nil {
 			active = extractActiveAlertsFromStatus(st, shortLocal)
@@ -586,14 +586,48 @@ func MergeFleetAlerts(sets [][]TuiAlertItem, limit int) []TuiAlertItem {
 
 // ---------------------------------------------------------------- Model state & queries
 
+func tuiInboxMessagesEqual(a, b []TuiInboxMessage) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func tuiAlertItemsEqual(a, b []TuiAlertItem) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func (m *tuiModel) applyInboxMsg(msg tuiInboxMsg) bool {
 	m.refreshingInbox = false
+	inboxErr := strings.TrimSpace(msg.inboxErr)
+	alertsErr := strings.TrimSpace(msg.alertsErr)
+	if m.localLoadedInbox && m.localLoadedAlerts &&
+		(!m.showsLocal() || (m.snap.loadedInbox && m.snap.loadedAlerts)) &&
+		inboxErr == m.localInboxErr && alertsErr == m.localAlertsErr &&
+		tuiInboxMessagesEqual(m.localInbox, msg.messages) &&
+		tuiAlertItemsEqual(m.localAlerts, msg.alerts) {
+		return false
+	}
+
 	m.localInbox = append([]TuiInboxMessage(nil), msg.messages...)
 	m.localLoadedInbox = true
-	m.localInboxErr = strings.TrimSpace(msg.inboxErr)
+	m.localInboxErr = inboxErr
 	m.localAlerts = append([]TuiAlertItem(nil), msg.alerts...)
 	m.localLoadedAlerts = true
-	m.localAlertsErr = strings.TrimSpace(msg.alertsErr)
+	m.localAlertsErr = alertsErr
 
 	m.projectInbox()
 	fleetErr := ""
@@ -606,7 +640,7 @@ func (m *tuiModel) applyInboxMsg(msg tuiInboxMsg) bool {
 	if msg.now > 0 {
 		m.snap.now = msg.now
 	}
-	m.bumpSnapGen()
+	m.bumpInboxGen()
 	return true
 }
 
@@ -1038,10 +1072,10 @@ func redactInboxMessage(msg TuiInboxMessage, r *tuiPrivacyRedactor, level int) T
 		msg.To = r.agentName(msg.To)
 	}
 	msg.Text = r.scrubText(msg.Text)
-	if origFrom != "" && origFrom != "agent-coord" && msg.From != "" {
+	if origFrom != "" && origFrom != "agent-coord" && msg.From != "" && origFrom != msg.From && strings.Contains(msg.Text, origFrom) {
 		msg.Text = strings.ReplaceAll(msg.Text, origFrom, msg.From)
 	}
-	if origTo != "" && origTo != "all" && msg.To != "" {
+	if origTo != "" && origTo != "all" && msg.To != "" && origTo != msg.To && strings.Contains(msg.Text, origTo) {
 		msg.Text = strings.ReplaceAll(msg.Text, origTo, msg.To)
 	}
 	if level >= 2 {
@@ -1073,10 +1107,10 @@ func redactAlertItem(al TuiAlertItem, r *tuiPrivacyRedactor, level int) TuiAlert
 			al.Subject = leaseAlias
 		} else {
 			al.Subject = r.scrubText(al.Subject)
-			if origAgent != "" && al.Agent != "" {
+			if origAgent != "" && al.Agent != "" && origAgent != al.Agent && strings.Contains(al.Subject, origAgent) {
 				al.Subject = strings.ReplaceAll(al.Subject, origAgent, al.Agent)
 			}
-			if leaseAlias != "" {
+			if leaseAlias != "" && origLease != leaseAlias && strings.Contains(al.Subject, origLease) {
 				al.Subject = strings.ReplaceAll(al.Subject, origLease, leaseAlias)
 			}
 			if level >= 2 {
@@ -1085,10 +1119,10 @@ func redactAlertItem(al TuiAlertItem, r *tuiPrivacyRedactor, level int) TuiAlert
 		}
 	}
 	al.Detail = r.scrubText(r.knownNames(al.Detail)) // a long wait's detail is its reason
-	if origAgent != "" && al.Agent != "" {
+	if origAgent != "" && al.Agent != "" && origAgent != al.Agent && strings.Contains(al.Detail, origAgent) {
 		al.Detail = strings.ReplaceAll(al.Detail, origAgent, al.Agent)
 	}
-	if leaseAlias != "" {
+	if leaseAlias != "" && origLease != leaseAlias && strings.Contains(al.Detail, origLease) {
 		al.Detail = strings.ReplaceAll(al.Detail, origLease, leaseAlias)
 	}
 	if level >= 2 {

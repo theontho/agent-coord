@@ -1,6 +1,7 @@
 package meter
 
 import (
+	"maps"
 	"reflect"
 	"strings"
 	"sync"
@@ -471,51 +472,1201 @@ func tuiCleanInto(v reflect.Value, keepNewlines bool, depth int) {
 	}
 }
 
-// tuiCleanKey identifies the display data last cleaned. Data that changes
-// without changing the key is still covered by tuiGuardFrame.
-type tuiCleanKey struct {
-	snap          tuiRedactCacheKey
+// tuiCleanKey identifies the display data last cleaned per source partition.
+// Data that changes without changing the key is still covered by tuiGuardFrame.
+type tuiCleanStatusKey struct {
+	statusGen uint64
+	host      string
+	statusErr string
+	statusLen int
+	ok        bool
+}
+
+type tuiCleanInboxKey struct {
+	inboxGen  uint64
+	otherGen  uint64
+	inboxErr  string
+	alertsErr string
+	numInbox  int
+	numAlerts int
+	numUnread int
+	ok        bool
+}
+
+type tuiCleanQuotaKey struct {
+	quotaGen      uint64
+	otherGen      uint64
+	quotaAt       int64
+	quotaErr      string
+	orgCreditsErr string
+	orgCredits    *OrgCreditReport
+	numQuotas     int
+	numProvStatus int
+	ok            bool
+}
+
+type tuiCleanQuotaHistKey struct {
+	quotaHistKey string
+	numQuotaHist int
+	numEvents    int
+	ok           bool
+}
+
+type tuiCleanRestKey struct {
+	otherGen      uint64
+	usageErr      string
+	linkedErr     string
+	jobsErr       string
+	bedsideErr    string
+	storageErr    string
+	fleetErr      string
+	fleet         *FleetSnapshot
+	storage       *AgentStorageReport
+	numSessions   int
+	numJobs       int
+	numUsageRows  int
 	sessionSeries *TuiSessionSeries
 	jobSeries     *TuiJobSeries
 	sessionID     string
 	jobID         string
 	numNav        int
-	quotaHistKey  string
-	numQuotaHist  int
 	ok            bool
 }
 
-func (m *tuiModel) displayCleanKey() tuiCleanKey {
-	return tuiCleanKey{
-		snap:          m.redactCacheKey(),
+type tuiCleanKey struct {
+	status    tuiCleanStatusKey
+	inbox     tuiCleanInboxKey
+	quota     tuiCleanQuotaKey
+	quotaHist tuiCleanQuotaHistKey
+	rest      tuiCleanRestKey
+}
+
+func strIsClean(s string, keepNewlines bool) bool {
+	return s == "" || tuiTextIsClean(s, keepNewlines)
+}
+
+func strSliceIsClean(in []string) bool {
+	for i := range in {
+		if in[i] != "" && !tuiTextIsClean(in[i], false) {
+			return false
+		}
+	}
+	return true
+}
+
+func cleanStrField(s *string, keepNewlines bool) bool {
+	if *s == "" || tuiTextIsClean(*s, keepNewlines) {
+		return false
+	}
+	*s = tuiCleanText(*s, keepNewlines)
+	return true
+}
+
+func cleanStrSlice(in []string) ([]string, bool) {
+	for i := range in {
+		if in[i] != "" && !tuiTextIsClean(in[i], false) {
+			out := make([]string, len(in))
+			copy(out, in[:i])
+			for j := i; j < len(in); j++ {
+				out[j] = tuiCleanText(in[j], false)
+			}
+			return out, true
+		}
+	}
+	return in, false
+}
+
+func cleanSlice[T any](in []T, isClean func(*T) bool, cleanItem func(*T) bool) ([]T, bool) {
+	for i := range in {
+		if !isClean(&in[i]) {
+			out := make([]T, len(in))
+			copy(out, in[:i])
+			for j := i; j < len(in); j++ {
+				out[j] = in[j]
+				cleanItem(&out[j])
+			}
+			return out, true
+		}
+	}
+	return in, false
+}
+
+func sliceIsClean[T any](in []T, isClean func(*T) bool) bool {
+	for i := range in {
+		if !isClean(&in[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func cleanAnyValue(v any, depth int) (any, bool) {
+	if v == nil || depth > tuiCleanDepth {
+		return v, false
+	}
+	switch x := v.(type) {
+	case string:
+		if x == "" || tuiTextIsClean(x, false) {
+			return v, false
+		}
+		return tuiCleanText(x, false), true
+	case int, int64, float64, bool, uint64, int32, uint32, float32, time.Time:
+		return v, false
+	case map[string]any:
+		m, changed := cleanAnyMap(x, depth+1)
+		if !changed {
+			return v, false
+		}
+		return m, true
+	case []any:
+		s, changed := cleanAnySlice(x, depth+1)
+		if !changed {
+			return v, false
+		}
+		return s, true
+	case []*Alert:
+		s, changed := cleanAlertPtrSlice(x)
+		if !changed {
+			return v, false
+		}
+		return s, true
+	case []string:
+		s, changed := cleanStrSlice(x)
+		if !changed {
+			return v, false
+		}
+		return s, true
+	default:
+		// Rare custom value inside dynamic status map: fall back safely to copy-on-write reflection.
+		cp := v
+		if tuiValueIsClean(reflect.ValueOf(cp), false, depth) {
+			return v, false
+		}
+		tuiCleanValue(&cp)
+		return cp, true
+	}
+}
+
+func cleanAnyMap(m map[string]any, depth int) (map[string]any, bool) {
+	if len(m) == 0 || depth > tuiCleanDepth {
+		return m, false
+	}
+	var out map[string]any
+	for k, v := range m {
+		kClean := tuiTextIsClean(k, false)
+		cv, vChanged := cleanAnyValue(v, depth+1)
+		if kClean && !vChanged {
+			continue
+		}
+		if out == nil {
+			out = maps.Clone(m)
+		}
+		if !kClean {
+			delete(out, k)
+			out[tuiCleanText(k, false)] = cv
+		} else {
+			out[k] = cv
+		}
+	}
+	if out == nil {
+		return m, false
+	}
+	return out, true
+}
+
+func cleanAnySlice(in []any, depth int) ([]any, bool) {
+	if len(in) == 0 || depth > tuiCleanDepth {
+		return in, false
+	}
+	for i := range in {
+		if cv, ch := cleanAnyValue(in[i], depth+1); ch {
+			out := make([]any, len(in))
+			copy(out, in[:i])
+			out[i] = cv
+			for j := i + 1; j < len(in); j++ {
+				nv, _ := cleanAnyValue(in[j], depth+1)
+				out[j] = nv
+			}
+			return out, true
+		}
+	}
+	return in, false
+}
+
+func cleanMapSlice(in []map[string]any, depth int) ([]map[string]any, bool) {
+	if len(in) == 0 || depth > tuiCleanDepth {
+		return in, false
+	}
+	for i := range in {
+		if cm, ch := cleanAnyMap(in[i], depth+1); ch {
+			out := make([]map[string]any, len(in))
+			copy(out, in[:i])
+			out[i] = cm
+			for j := i + 1; j < len(in); j++ {
+				nm, _ := cleanAnyMap(in[j], depth+1)
+				out[j] = nm
+			}
+			return out, true
+		}
+	}
+	return in, false
+}
+
+func alertPtrIsClean(pp **Alert) bool {
+	a := *pp
+	if a == nil {
+		return true
+	}
+	return strIsClean(a.Kind, false) && strIsClean(a.Subject, false) &&
+		strIsClean(a.Detail, false) && strIsClean(a.Agent, false) && strIsClean(a.Lease, false)
+}
+
+func cleanAlertPtrSlice(in []*Alert) ([]*Alert, bool) {
+	return cleanSlice(in, alertPtrIsClean, func(pp **Alert) bool {
+		a := *pp
+		if a == nil {
+			return false
+		}
+		cp := *a
+		ch := cleanStrField(&cp.Kind, false)
+		ch = cleanStrField(&cp.Subject, false) || ch
+		ch = cleanStrField(&cp.Detail, false) || ch
+		ch = cleanStrField(&cp.Agent, false) || ch
+		ch = cleanStrField(&cp.Lease, false) || ch
+		if ch {
+			*pp = &cp
+		}
+		return ch
+	})
+}
+
+func inboxMessageIsClean(msg *TuiInboxMessage) bool {
+	return strIsClean(msg.From, false) && strIsClean(msg.To, false) &&
+		strIsClean(msg.Text, true) && strIsClean(msg.Host, false)
+}
+
+func cleanInboxMessageItem(msg *TuiInboxMessage) bool {
+	ch := cleanStrField(&msg.From, false)
+	ch = cleanStrField(&msg.To, false) || ch
+	ch = cleanStrField(&msg.Text, true) || ch
+	ch = cleanStrField(&msg.Host, false) || ch
+	return ch
+}
+
+func alertItemIsClean(al *TuiAlertItem) bool {
+	return strIsClean(al.Event, false) && strIsClean(al.Kind, false) &&
+		strIsClean(al.Subject, false) && strIsClean(al.Detail, false) &&
+		strIsClean(al.Agent, false) && strIsClean(al.Lease, false) &&
+		strIsClean(al.Host, false)
+}
+
+func cleanAlertItem(al *TuiAlertItem) bool {
+	ch := cleanStrField(&al.Event, false)
+	ch = cleanStrField(&al.Kind, false) || ch
+	ch = cleanStrField(&al.Subject, false) || ch
+	ch = cleanStrField(&al.Detail, false) || ch
+	ch = cleanStrField(&al.Agent, false) || ch
+	ch = cleanStrField(&al.Lease, false) || ch
+	ch = cleanStrField(&al.Host, false) || ch
+	return ch
+}
+
+func usageRowIsClean(r *UsageRow) bool {
+	return strIsClean(r.Key, false) && strSliceIsClean(r.Hosts)
+}
+
+func cleanUsageRow(r *UsageRow) bool {
+	ch := cleanStrField(&r.Key, false)
+	if h, hc := cleanStrSlice(r.Hosts); hc {
+		r.Hosts = h
+		ch = true
+	}
+	return ch
+}
+
+func liveSessionIsClean(s *LiveAgentSession) bool {
+	return strIsClean(s.Kind, false) && strIsClean(s.Session, false) &&
+		strIsClean(s.Repo, false) && strIsClean(s.Branch, false) &&
+		strIsClean(s.Model, false) && strIsClean(s.Title, false) &&
+		strIsClean(s.State, false)
+}
+
+func cleanLiveSession(s *LiveAgentSession) bool {
+	ch := cleanStrField(&s.Kind, false)
+	ch = cleanStrField(&s.Session, false) || ch
+	ch = cleanStrField(&s.Repo, false) || ch
+	ch = cleanStrField(&s.Branch, false) || ch
+	ch = cleanStrField(&s.Model, false) || ch
+	ch = cleanStrField(&s.Title, false) || ch
+	ch = cleanStrField(&s.State, false) || ch
+	return ch
+}
+
+func cleanUsageReport(rep *UsageReport) bool {
+	ch := cleanStrField(&rep.By, false)
+	ch = cleanStrField(&rep.AgentFilter, false) || ch
+	if rows, rc := cleanSlice(rep.Rows, usageRowIsClean, cleanUsageRow); rc {
+		rep.Rows = rows
+		ch = true
+	}
+	ch = cleanUsageRow(&rep.Totals) || ch
+	if um, uc := cleanStrSlice(rep.UnpricedModels); uc {
+		rep.UnpricedModels = um
+		ch = true
+	}
+	if lv, lc := cleanSlice(rep.Live, liveSessionIsClean, cleanLiveSession); lc {
+		rep.Live = lv
+		ch = true
+	}
+	return ch
+}
+
+func linkedSubagentIsClean(s *LinkedSubagent) bool {
+	return strIsClean(s.Session, false) && strIsClean(s.Model, false) &&
+		strIsClean(s.Cwd, false) && strIsClean(s.Repo, false)
+}
+
+func cleanLinkedSubagent(s *LinkedSubagent) bool {
+	ch := cleanStrField(&s.Session, false)
+	ch = cleanStrField(&s.Model, false) || ch
+	ch = cleanStrField(&s.Cwd, false) || ch
+	ch = cleanStrField(&s.Repo, false) || ch
+	return ch
+}
+
+func linkedCoordJobIsClean(j *LinkedCoordJob) bool {
+	return strIsClean(j.ID, false) && strIsClean(j.Host, false) &&
+		strIsClean(j.Agent, false) && strIsClean(j.Label, false) &&
+		strIsClean(j.Repo, false) && strIsClean(j.Why, false) &&
+		strIsClean(j.Currency, false)
+}
+
+func cleanLinkedCoordJob(j *LinkedCoordJob) bool {
+	ch := cleanStrField(&j.ID, false)
+	ch = cleanStrField(&j.Host, false) || ch
+	ch = cleanStrField(&j.Agent, false) || ch
+	ch = cleanStrField(&j.Label, false) || ch
+	ch = cleanStrField(&j.Repo, false) || ch
+	ch = cleanStrField(&j.Why, false) || ch
+	ch = cleanStrField(&j.Currency, false) || ch
+	return ch
+}
+
+func linkedSessionIsClean(s *LinkedSession) bool {
+	return strIsClean(s.Host, false) && strIsClean(s.Kind, false) &&
+		strIsClean(s.Session, false) && strIsClean(s.Repo, false) &&
+		strIsClean(s.Cwd, false) && strIsClean(s.Branch, false) &&
+		strIsClean(s.Model, false) && strIsClean(s.Title, false) &&
+		strIsClean(s.CoordCurrency, false) &&
+		sliceIsClean(s.Subagents, linkedSubagentIsClean) &&
+		sliceIsClean(s.CoordJobs, linkedCoordJobIsClean) &&
+		strSliceIsClean(s.LinkedPRs)
+}
+
+func cleanLinkedSession(s *LinkedSession) bool {
+	ch := cleanStrField(&s.Host, false)
+	ch = cleanStrField(&s.Kind, false) || ch
+	ch = cleanStrField(&s.Session, false) || ch
+	ch = cleanStrField(&s.Repo, false) || ch
+	ch = cleanStrField(&s.Cwd, false) || ch
+	ch = cleanStrField(&s.Branch, false) || ch
+	ch = cleanStrField(&s.Model, false) || ch
+	ch = cleanStrField(&s.Title, false) || ch
+	ch = cleanStrField(&s.CoordCurrency, false) || ch
+	if subs, sc := cleanSlice(s.Subagents, linkedSubagentIsClean, cleanLinkedSubagent); sc {
+		s.Subagents = subs
+		ch = true
+	}
+	if jobs, jc := cleanSlice(s.CoordJobs, linkedCoordJobIsClean, cleanLinkedCoordJob); jc {
+		s.CoordJobs = jobs
+		ch = true
+	}
+	if prs, pc := cleanStrSlice(s.LinkedPRs); pc {
+		s.LinkedPRs = prs
+		ch = true
+	}
+	return ch
+}
+
+func linkedPRIsClean(p *LinkedPR) bool {
+	return strIsClean(p.Key, false) && strIsClean(p.Project, false) &&
+		strIsClean(p.Title, false) && strIsClean(p.Stage, false) &&
+		strIsClean(p.CoordCurrency, false) &&
+		strSliceIsClean(p.Agents) && strSliceIsClean(p.LinkedSessions)
+}
+
+func cleanLinkedPR(p *LinkedPR) bool {
+	ch := cleanStrField(&p.Key, false)
+	ch = cleanStrField(&p.Project, false) || ch
+	ch = cleanStrField(&p.Title, false) || ch
+	ch = cleanStrField(&p.Stage, false) || ch
+	ch = cleanStrField(&p.CoordCurrency, false) || ch
+	if ag, ac := cleanStrSlice(p.Agents); ac {
+		p.Agents = ag
+		ch = true
+	}
+	if ls, lc := cleanStrSlice(p.LinkedSessions); lc {
+		p.LinkedSessions = ls
+		ch = true
+	}
+	return ch
+}
+
+func cleanLinkedReport(rep *LinkedUsageReport) bool {
+	var ch bool
+	if ss, sc := cleanSlice(rep.Sessions, linkedSessionIsClean, cleanLinkedSession); sc {
+		rep.Sessions = ss
+		ch = true
+	}
+	if prs, pc := cleanSlice(rep.PRs, linkedPRIsClean, cleanLinkedPR); pc {
+		rep.PRs = prs
+		ch = true
+	}
+	return ch
+}
+
+func quotaWindowIsClean(w *QuotaWindow) bool {
+	return strIsClean(w.Name, false) && strIsClean(w.Group, false) &&
+		strIsClean(w.ResetText, false) && strIsClean(w.PaceText, false) &&
+		strIsClean(w.Models, false) && strIsClean(w.Detail, false)
+}
+
+func cleanQuotaWindow(w *QuotaWindow) bool {
+	ch := cleanStrField(&w.Name, false)
+	ch = cleanStrField(&w.Group, false) || ch
+	ch = cleanStrField(&w.ResetText, false) || ch
+	ch = cleanStrField(&w.PaceText, false) || ch
+	ch = cleanStrField(&w.Models, false) || ch
+	ch = cleanStrField(&w.Detail, false) || ch
+	return ch
+}
+
+func quotaBreakdownIsClean(b *QuotaBreakdown) bool {
+	return strIsClean(b.Name, false)
+}
+
+func cleanQuotaBreakdown(b *QuotaBreakdown) bool {
+	return cleanStrField(&b.Name, false)
+}
+
+func accountQuotaIsClean(q *AccountQuota) bool {
+	if !strIsClean(q.Name, false) || !strIsClean(q.Provider, false) ||
+		!strIsClean(q.Account, false) || !strIsClean(q.Plan, false) ||
+		!strIsClean(q.SubscriptionStatus, false) || !strIsClean(q.Host, false) ||
+		!strIsClean(q.Status, false) || !strIsClean(q.Source, false) ||
+		!strIsClean(q.Note, false) || !strIsClean(q.Error, false) {
+		return false
+	}
+	if !sliceIsClean(q.Windows, quotaWindowIsClean) || !sliceIsClean(q.Breakdown, quotaBreakdownIsClean) {
+		return false
+	}
+	if q.Payable != nil {
+		if !strIsClean(q.Payable.Mode, false) || !strIsClean(q.Payable.Currency, false) || !strIsClean(q.Payable.Summary, false) {
+			return false
+		}
+	}
+	if q.ResetCredits != nil && !strIsClean(q.ResetCredits.Summary, false) {
+		return false
+	}
+	return true
+}
+
+func cleanAccountQuota(q *AccountQuota) bool {
+	ch := cleanStrField(&q.Name, false)
+	ch = cleanStrField(&q.Provider, false) || ch
+	ch = cleanStrField(&q.Account, false) || ch
+	ch = cleanStrField(&q.Plan, false) || ch
+	ch = cleanStrField(&q.SubscriptionStatus, false) || ch
+	ch = cleanStrField(&q.Host, false) || ch
+	ch = cleanStrField(&q.Status, false) || ch
+	ch = cleanStrField(&q.Source, false) || ch
+	ch = cleanStrField(&q.Note, false) || ch
+	ch = cleanStrField(&q.Error, false) || ch
+	if wins, wc := cleanSlice(q.Windows, quotaWindowIsClean, cleanQuotaWindow); wc {
+		q.Windows = wins
+		ch = true
+	}
+	if q.Payable != nil {
+		cp := *q.Payable
+		pch := cleanStrField(&cp.Mode, false)
+		pch = cleanStrField(&cp.Currency, false) || pch
+		pch = cleanStrField(&cp.Summary, false) || pch
+		if pch {
+			q.Payable = &cp
+			ch = true
+		}
+	}
+	if q.ResetCredits != nil {
+		cp := *q.ResetCredits
+		if cleanStrField(&cp.Summary, false) {
+			q.ResetCredits = &cp
+			ch = true
+		}
+	}
+	if bd, bc := cleanSlice(q.Breakdown, quotaBreakdownIsClean, cleanQuotaBreakdown); bc {
+		q.Breakdown = bd
+		ch = true
+	}
+	return ch
+}
+
+func floatMapKeysClean(m map[string]float64) bool {
+	for k := range m {
+		if !tuiTextIsClean(k, false) {
+			return false
+		}
+	}
+	return true
+}
+
+func cleanFloatMapKeys(m map[string]float64) (map[string]float64, bool) {
+	if len(m) == 0 || floatMapKeysClean(m) {
+		return m, false
+	}
+	out := make(map[string]float64, len(m))
+	for k, v := range m {
+		out[tuiCleanText(k, false)] = v
+	}
+	return out, true
+}
+
+func orgCreditAccountIsClean(a *OrgCreditAccount) bool {
+	return strIsClean(a.Name, false) && strIsClean(a.Provider, false) &&
+		strIsClean(a.Org, false) && strIsClean(a.Account, false) &&
+		strIsClean(a.Plan, false) && strIsClean(a.Host, false) &&
+		strIsClean(a.Status, false) && strIsClean(a.Source, false) &&
+		strIsClean(a.CreditsUnit, false) && strIsClean(a.PeriodLabel, false) &&
+		strIsClean(a.Note, false) && strIsClean(a.Error, false) &&
+		floatMapKeysClean(a.ByModel)
+}
+
+func cleanOrgCreditAccount(a *OrgCreditAccount) bool {
+	ch := cleanStrField(&a.Name, false)
+	ch = cleanStrField(&a.Provider, false) || ch
+	ch = cleanStrField(&a.Org, false) || ch
+	ch = cleanStrField(&a.Account, false) || ch
+	ch = cleanStrField(&a.Plan, false) || ch
+	ch = cleanStrField(&a.Host, false) || ch
+	ch = cleanStrField(&a.Status, false) || ch
+	ch = cleanStrField(&a.Source, false) || ch
+	ch = cleanStrField(&a.CreditsUnit, false) || ch
+	ch = cleanStrField(&a.PeriodLabel, false) || ch
+	ch = cleanStrField(&a.Note, false) || ch
+	ch = cleanStrField(&a.Error, false) || ch
+	if bm, bc := cleanFloatMapKeys(a.ByModel); bc {
+		a.ByModel = bm
+		ch = true
+	}
+	return ch
+}
+
+func cleanOrgCreditReport(rep *OrgCreditReport) (*OrgCreditReport, bool) {
+	if rep == nil {
+		return nil, false
+	}
+	if sliceIsClean(rep.Accounts, orgCreditAccountIsClean) && strSliceIsClean(rep.Warnings) {
+		return rep, false
+	}
+	cp := *rep
+	if accts, ac := cleanSlice(cp.Accounts, orgCreditAccountIsClean, cleanOrgCreditAccount); ac {
+		cp.Accounts = accts
+	}
+	if warns, wc := cleanStrSlice(cp.Warnings); wc {
+		cp.Warnings = warns
+	}
+	return &cp, true
+}
+
+func providerStatusIsClean(ps *ProviderStatus) bool {
+	return strIsClean(ps.Provider, false) && strIsClean(ps.Indicator, false) &&
+		strIsClean(ps.Description, false) && strIsClean(ps.IncidentTitle, false) &&
+		strIsClean(ps.URL, false) && strIsClean(ps.Error, false)
+}
+
+func cleanProviderStatus(ps *ProviderStatus) bool {
+	ch := cleanStrField(&ps.Provider, false)
+	ch = cleanStrField(&ps.Indicator, false) || ch
+	ch = cleanStrField(&ps.Description, false) || ch
+	ch = cleanStrField(&ps.IncidentTitle, false) || ch
+	ch = cleanStrField(&ps.URL, false) || ch
+	ch = cleanStrField(&ps.Error, false) || ch
+	return ch
+}
+
+func cleanProviderStatusReport(rep *ProviderStatusReport) bool {
+	if len(rep.Statuses) == 0 {
+		return false
+	}
+	dirty := false
+	for k, ps := range rep.Statuses {
+		if !tuiTextIsClean(k, false) || !providerStatusIsClean(&ps) {
+			dirty = true
+			break
+		}
+	}
+	if !dirty {
+		return false
+	}
+	out := make(map[string]ProviderStatus, len(rep.Statuses))
+	for k, ps := range rep.Statuses {
+		cp := ps
+		cleanProviderStatus(&cp)
+		out[tuiCleanText(k, false)] = cp
+	}
+	rep.Statuses = out
+	return true
+}
+
+func jobSummaryIsClean(j *TuiJobSummary) bool {
+	return strIsClean(j.ID, false) && strIsClean(j.Host, false) &&
+		strIsClean(j.Unit, false) && strIsClean(j.Label, false) &&
+		strIsClean(j.Agent, false) && strIsClean(j.Repo, false) &&
+		strIsClean(j.State, false) && strIsClean(j.Currency, false)
+}
+
+func cleanJobSummary(j *TuiJobSummary) bool {
+	ch := cleanStrField(&j.ID, false)
+	ch = cleanStrField(&j.Host, false) || ch
+	ch = cleanStrField(&j.Unit, false) || ch
+	ch = cleanStrField(&j.Label, false) || ch
+	ch = cleanStrField(&j.Agent, false) || ch
+	ch = cleanStrField(&j.Repo, false) || ch
+	ch = cleanStrField(&j.State, false) || ch
+	ch = cleanStrField(&j.Currency, false) || ch
+	return ch
+}
+
+func cleanPowerTotals(p *TuiPowerTotals) (*TuiPowerTotals, bool) {
+	if p == nil || len(p.ByCurrency) == 0 {
+		return p, false
+	}
+	bc, ch := cleanFloatMapKeys(p.ByCurrency)
+	if !ch {
+		return p, false
+	}
+	cp := *p
+	cp.ByCurrency = bc
+	return &cp, true
+}
+
+func bedsideCompareRowIsClean(r *BedsideCompareRow) bool {
+	return strIsClean(r.Agent, false)
+}
+
+func cleanBedsideCompareRow(r *BedsideCompareRow) bool {
+	return cleanStrField(&r.Agent, false)
+}
+
+func dailyPointIsClean(d *DailyPoint) bool {
+	return strIsClean(d.Date, false) && strIsClean(d.TopModel, false)
+}
+
+func cleanDailyPoint(d *DailyPoint) bool {
+	ch := cleanStrField(&d.Date, false)
+	ch = cleanStrField(&d.TopModel, false) || ch
+	return ch
+}
+
+func rollingWindowStatIsClean(w *RollingWindowStat) bool {
+	return strIsClean(w.Label, false) && strIsClean(w.TopModel, false)
+}
+
+func cleanRollingWindowStat(w *RollingWindowStat) bool {
+	ch := cleanStrField(&w.Label, false)
+	ch = cleanStrField(&w.TopModel, false) || ch
+	return ch
+}
+
+func projectUsageRowIsClean(p *ProjectUsageRow) bool {
+	return strIsClean(p.Repo, false)
+}
+
+func cleanProjectUsageRow(p *ProjectUsageRow) bool {
+	return cleanStrField(&p.Repo, false)
+}
+
+func providerAnalyticsIsClean(pa *ProviderAnalyticsSummary) bool {
+	return strIsClean(pa.Provider, false) && dailyPointIsClean(&pa.Today) &&
+		strIsClean(pa.TopModel, false) &&
+		sliceIsClean(pa.RecentWindows, rollingWindowStatIsClean) &&
+		sliceIsClean(pa.Daily, dailyPointIsClean) &&
+		sliceIsClean(pa.TopProjects, projectUsageRowIsClean)
+}
+
+func cleanProviderAnalytics(pa *ProviderAnalyticsSummary) bool {
+	ch := cleanStrField(&pa.Provider, false)
+	ch = cleanDailyPoint(&pa.Today) || ch
+	ch = cleanStrField(&pa.TopModel, false) || ch
+	if rw, rc := cleanSlice(pa.RecentWindows, rollingWindowStatIsClean, cleanRollingWindowStat); rc {
+		pa.RecentWindows = rw
+		ch = true
+	}
+	if dd, dc := cleanSlice(pa.Daily, dailyPointIsClean, cleanDailyPoint); dc {
+		pa.Daily = dd
+		ch = true
+	}
+	if tp, tc := cleanSlice(pa.TopProjects, projectUsageRowIsClean, cleanProjectUsageRow); tc {
+		pa.TopProjects = tp
+		ch = true
+	}
+	return ch
+}
+
+func agentStorageEntryIsClean(e *AgentStorageEntry) bool {
+	return strIsClean(e.Agent, false) && strIsClean(e.HumanBytes, false) && strSliceIsClean(e.Paths)
+}
+
+func cleanAgentStorageEntry(e *AgentStorageEntry) bool {
+	ch := cleanStrField(&e.Agent, false)
+	ch = cleanStrField(&e.HumanBytes, false) || ch
+	if ps, pc := cleanStrSlice(e.Paths); pc {
+		e.Paths = ps
+		ch = true
+	}
+	return ch
+}
+
+func cleanAgentStorageReport(rep *AgentStorageReport) (*AgentStorageReport, bool) {
+	if rep == nil {
+		return nil, false
+	}
+	if strIsClean(rep.HumanBytes, false) && sliceIsClean(rep.Entries, agentStorageEntryIsClean) {
+		return rep, false
+	}
+	cp := *rep
+	cleanStrField(&cp.HumanBytes, false)
+	if entries, ec := cleanSlice(cp.Entries, agentStorageEntryIsClean, cleanAgentStorageEntry); ec {
+		cp.Entries = entries
+	}
+	return &cp, true
+}
+
+func fleetHostSummaryIsClean(h *FleetHostSummary) bool {
+	return strIsClean(h.Host, false) && strIsClean(h.Profile, false) &&
+		strIsClean(h.Target, false) && strIsClean(h.Machine, false) &&
+		strIsClean(h.StandbyFor, false) && strIsClean(h.Error, false) &&
+		strIsClean(h.InboxErr, false) && strIsClean(h.AlertsErr, false)
+}
+
+func cleanFleetHostSummary(h *FleetHostSummary) bool {
+	ch := cleanStrField(&h.Host, false)
+	ch = cleanStrField(&h.Profile, false) || ch
+	ch = cleanStrField(&h.Target, false) || ch
+	ch = cleanStrField(&h.Machine, false) || ch
+	ch = cleanStrField(&h.StandbyFor, false) || ch
+	ch = cleanStrField(&h.Error, false) || ch
+	ch = cleanStrField(&h.InboxErr, false) || ch
+	ch = cleanStrField(&h.AlertsErr, false) || ch
+	return ch
+}
+
+func fleetLiveSessionIsClean(s *FleetLiveSession) bool {
+	return strIsClean(s.Host, false) && liveSessionIsClean(&s.LiveAgentSession)
+}
+
+func cleanFleetLiveSession(s *FleetLiveSession) bool {
+	ch := cleanStrField(&s.Host, false)
+	ch = cleanLiveSession(&s.LiveAgentSession) || ch
+	return ch
+}
+
+// cleanFleetSnapshot cleans only the FleetSnapshot fields rendered by the TUI,
+// skipping non-rendered backend caches (Rollups, PerHostUsage, ByRepo, allLive,
+// allLinked) and avoiding double-cleaning slices already projected onto snap.
+func cleanFleetSnapshot(fs *FleetSnapshot, snap *tuiSnapshot, syncJobs, syncInbox, syncAlerts bool) (*FleetSnapshot, bool) {
+	if fs == nil {
+		return nil, false
+	}
+	cp := *fs
+	ch := cleanStrField(&cp.By, false)
+	ch = cleanStrField(&cp.AgentFilter, false) || ch
+	ch = cleanStrField(&cp.InboxErr, false) || ch
+	ch = cleanStrField(&cp.AlertsErr, false) || ch
+	if hosts, hc := cleanSlice(cp.Hosts, fleetHostSummaryIsClean, cleanFleetHostSummary); hc {
+		cp.Hosts = hosts
+		ch = true
+	}
+	if live, lc := cleanSlice(cp.Live, fleetLiveSessionIsClean, cleanFleetLiveSession); lc {
+		cp.Live = live
+		ch = true
+	}
+	if leases, lc := cleanMapSlice(cp.Leases, 0); lc {
+		cp.Leases = leases
+		ch = true
+	}
+	if queue, qc := cleanMapSlice(cp.Queue, 0); qc {
+		cp.Queue = queue
+		ch = true
+	}
+	if locks, lc := cleanMapSlice(cp.Locks, 0); lc {
+		cp.Locks = locks
+		ch = true
+	}
+	if syncJobs {
+		cp.RecentJobs = snap.recentJobs
+		ch = true
+	} else if !sameSliceHeader(cp.RecentJobs, snap.recentJobs) {
+		if rj, rc := cleanSlice(cp.RecentJobs, jobSummaryIsClean, cleanJobSummary); rc {
+			cp.RecentJobs = rj
+			ch = true
+		}
+	}
+	if jp, jpc := cleanPowerTotals(cp.JobsPower); jpc {
+		cp.JobsPower = jp
+		ch = true
+	}
+	if syncInbox {
+		cp.InboxMessages = snap.inboxMessages
+		ch = true
+	} else if !sameSliceHeader(cp.InboxMessages, snap.inboxMessages) && !snap.inboxFleet && len(snap.inboxMessages) == 0 {
+		if im, imc := cleanSlice(cp.InboxMessages, inboxMessageIsClean, cleanInboxMessageItem); imc {
+			cp.InboxMessages = im
+			ch = true
+		}
+	}
+	if syncAlerts {
+		cp.Alerts = snap.alerts
+		ch = true
+	} else if !sameSliceHeader(cp.Alerts, snap.alerts) && !snap.alertsFleet && len(snap.alerts) == 0 {
+		if al, alc := cleanSlice(cp.Alerts, alertItemIsClean, cleanAlertItem); alc {
+			cp.Alerts = al
+			ch = true
+		}
+	}
+	if !ch {
+		return fs, false
+	}
+	return &cp, true
+}
+
+func sessionJobSpanIsClean(s *TuiSessionJobSpan) bool {
+	return linkedCoordJobIsClean(&s.Job) && strIsClean(s.State, false)
+}
+
+func cleanSessionJobSpan(s *TuiSessionJobSpan) bool {
+	ch := cleanLinkedCoordJob(&s.Job)
+	ch = cleanStrField(&s.State, false) || ch
+	return ch
+}
+
+func sessionSeriesIsClean(s *TuiSessionSeries) bool {
+	if s == nil {
+		return true
+	}
+	return strIsClean(s.SessionID, false) && strIsClean(s.Host, false) &&
+		strIsClean(s.SSHTarget, false) && strIsClean(s.Source, false) &&
+		strIsClean(s.HostErr, false) && strIsClean(s.HostTier, false) &&
+		strIsClean(s.HostPowerMetric, false) && strIsClean(s.HostCurrency, false) &&
+		sliceIsClean(s.JobSpans, sessionJobSpanIsClean)
+}
+
+func cleanSessionSeries(s *TuiSessionSeries) (*TuiSessionSeries, bool) {
+	if s == nil || sessionSeriesIsClean(s) {
+		return s, false
+	}
+	cp := *s
+	cleanStrField(&cp.SessionID, false)
+	cleanStrField(&cp.Host, false)
+	cleanStrField(&cp.SSHTarget, false)
+	cleanStrField(&cp.Source, false)
+	cleanStrField(&cp.HostErr, false)
+	cleanStrField(&cp.HostTier, false)
+	cleanStrField(&cp.HostPowerMetric, false)
+	cleanStrField(&cp.HostCurrency, false)
+	if spans, sc := cleanSlice(cp.JobSpans, sessionJobSpanIsClean, cleanSessionJobSpan); sc {
+		cp.JobSpans = spans
+	}
+	return &cp, true
+}
+
+func jobSeriesIsClean(s *TuiJobSeries) bool {
+	if s == nil {
+		return true
+	}
+	return strIsClean(s.JobID, false) && strIsClean(s.Host, false) &&
+		strIsClean(s.SSHTarget, false) && strIsClean(s.PowerMetric, false) &&
+		strIsClean(s.Err, false) && strIsClean(s.Tier, false)
+}
+
+func cleanJobSeries(s *TuiJobSeries) (*TuiJobSeries, bool) {
+	if s == nil || jobSeriesIsClean(s) {
+		return s, false
+	}
+	cp := *s
+	cleanStrField(&cp.JobID, false)
+	cleanStrField(&cp.Host, false)
+	cleanStrField(&cp.SSHTarget, false)
+	cleanStrField(&cp.PowerMetric, false)
+	cleanStrField(&cp.Err, false)
+	cleanStrField(&cp.Tier, false)
+	return &cp, true
+}
+
+func navFrameIsClean(f *tuiNavFrame) bool {
+	return linkedSessionIsClean(&f.session) && sessionSeriesIsClean(f.sessionSeries) &&
+		jobSummaryIsClean(&f.job) && jobSeriesIsClean(f.jobSeries)
+}
+
+func cleanNavFrame(f *tuiNavFrame) bool {
+	ch := cleanLinkedSession(&f.session)
+	if ss, sc := cleanSessionSeries(f.sessionSeries); sc {
+		f.sessionSeries = ss
+		ch = true
+	}
+	ch = cleanJobSummary(&f.job) || ch
+	if js, jc := cleanJobSeries(f.jobSeries); jc {
+		f.jobSeries = js
+		ch = true
+	}
+	return ch
+}
+
+func quotaHistoryPointIsClean(p *QuotaHistoryPoint) bool {
+	return strIsClean(p.Host, false) && strIsClean(p.Provider, false) &&
+		strIsClean(p.Account, false) && strIsClean(p.Name, false) &&
+		strIsClean(p.Plan, false) && strIsClean(p.Window, false) &&
+		strIsClean(p.Source, false) && strIsClean(p.Status, false)
+}
+
+func cleanQuotaHistoryPoint(p *QuotaHistoryPoint) bool {
+	ch := cleanStrField(&p.Host, false)
+	ch = cleanStrField(&p.Provider, false) || ch
+	ch = cleanStrField(&p.Account, false) || ch
+	ch = cleanStrField(&p.Name, false) || ch
+	ch = cleanStrField(&p.Plan, false) || ch
+	ch = cleanStrField(&p.Window, false) || ch
+	ch = cleanStrField(&p.Source, false) || ch
+	ch = cleanStrField(&p.Status, false) || ch
+	return ch
+}
+
+func quotaHistoryEventIsClean(e *QuotaHistoryEvent) bool {
+	return strIsClean(e.Kind, false) && strIsClean(e.Host, false) &&
+		strIsClean(e.Provider, false) && strIsClean(e.Account, false) &&
+		strIsClean(e.Name, false) && strIsClean(e.Window, false) &&
+		strIsClean(e.Summary, false)
+}
+
+func cleanQuotaHistoryEvent(e *QuotaHistoryEvent) bool {
+	ch := cleanStrField(&e.Kind, false)
+	ch = cleanStrField(&e.Host, false) || ch
+	ch = cleanStrField(&e.Provider, false) || ch
+	ch = cleanStrField(&e.Account, false) || ch
+	ch = cleanStrField(&e.Name, false) || ch
+	ch = cleanStrField(&e.Window, false) || ch
+	ch = cleanStrField(&e.Summary, false) || ch
+	return ch
+}
+
+func (m *tuiModel) displayCleanStatusKey() tuiCleanStatusKey {
+	return tuiCleanStatusKey{
+		statusGen: m.statusGen,
+		host:      m.snap.host,
+		statusErr: m.snap.statusErr,
+		statusLen: len(m.snap.status),
+		ok:        true,
+	}
+}
+
+func (m *tuiModel) displayCleanInboxKey() tuiCleanInboxKey {
+	unread := 0
+	for i := range m.snap.inboxMessages {
+		if !m.snap.inboxMessages[i].Read {
+			unread++
+		}
+	}
+	return tuiCleanInboxKey{
+		inboxGen:  m.inboxGen,
+		otherGen:  m.otherGen,
+		inboxErr:  m.snap.inboxErr,
+		alertsErr: m.snap.alertsErr,
+		numInbox:  len(m.snap.inboxMessages),
+		numAlerts: len(m.snap.alerts),
+		numUnread: unread,
+		ok:        true,
+	}
+}
+
+func (m *tuiModel) displayCleanQuotaKey() tuiCleanQuotaKey {
+	return tuiCleanQuotaKey{
+		quotaGen:      m.quotaGen,
+		otherGen:      m.otherGen,
+		quotaAt:       m.snap.quotaAt,
+		quotaErr:      m.snap.quotaErr,
+		orgCreditsErr: m.snap.orgCreditsErr,
+		orgCredits:    m.snap.orgCredits,
+		numQuotas:     len(m.snap.quotas),
+		numProvStatus: len(m.snap.providerStatus.Statuses),
+		ok:            true,
+	}
+}
+
+func (m *tuiModel) displayCleanQuotaHistKey() tuiCleanQuotaHistKey {
+	return tuiCleanQuotaHistKey{
+		quotaHistKey: m.quotaHistKey,
+		numQuotaHist: len(m.quotaHistPoints),
+		numEvents:    len(m.quotaHistEvents),
+		ok:           true,
+	}
+}
+
+func (m *tuiModel) displayCleanRestKey() tuiCleanRestKey {
+	return tuiCleanRestKey{
+		otherGen:      m.otherGen,
+		usageErr:      m.snap.usageErr,
+		linkedErr:     m.snap.linkedErr,
+		jobsErr:       m.snap.jobsErr,
+		bedsideErr:    m.snap.bedsideErr,
+		storageErr:    m.snap.storageErr,
+		fleetErr:      m.snap.fleetErr,
+		fleet:         m.snap.fleet,
+		storage:       m.snap.storage,
+		numSessions:   len(m.snap.linked.Sessions),
+		numJobs:       len(m.snap.recentJobs),
+		numUsageRows:  len(m.snap.usage.Rows),
 		sessionSeries: m.sessionViewSeries,
 		jobSeries:     m.jobViewSeries,
 		sessionID:     m.sessionViewSession.Session,
 		jobID:         m.jobViewJob.ID,
 		numNav:        len(m.navStack),
-		quotaHistKey:  m.quotaHistKey,
-		numQuotaHist:  len(m.quotaHistPoints),
 		ok:            true,
 	}
 }
 
 // cleanDisplayData strips terminal control sequences from all text the model
-// is about to draw, once per change of the data.
+// is about to draw, once per change of each source partition.
 func (m *tuiModel) cleanDisplayData() {
-	tuiCleanValue(&m.notice)
-	tuiCleanValue(&m.quotaHistErr)
-	if m.displayCleanKey() == m.cleanedKey {
-		return
+	cleanStrField(&m.notice, false)
+	cleanStrField(&m.quotaHistErr, false)
+
+	if sk := m.displayCleanStatusKey(); sk != m.cleanedKey.status {
+		cleanStrField(&m.snap.host, false)
+		cleanStrField(&m.snap.statusErr, false)
+		if st, ch := cleanAnyMap(m.snap.status, 0); ch {
+			m.snap.status = st
+		}
+		m.cleanedKey.status = m.displayCleanStatusKey()
 	}
-	tuiCleanValue(&m.snap)
-	tuiCleanValue(&m.sessionViewSession)
-	tuiCleanValue(&m.sessionViewSeries)
-	tuiCleanValue(&m.jobViewJob)
-	tuiCleanValue(&m.jobViewSeries)
-	tuiCleanValue(&m.navStack)
-	tuiCleanValue(&m.quotaHistPoints)
-	tuiCleanValue(&m.quotaHistEvents)
-	m.cleanedKey = m.displayCleanKey()
+
+	var syncInbox, syncAlerts bool
+	if ik := m.displayCleanInboxKey(); ik != m.cleanedKey.inbox {
+		cleanStrField(&m.snap.inboxErr, false)
+		cleanStrField(&m.snap.alertsErr, false)
+		sharedInbox := m.snap.fleet != nil && sameSliceHeader(m.snap.fleet.InboxMessages, m.snap.inboxMessages)
+		sharedAlerts := m.snap.fleet != nil && sameSliceHeader(m.snap.fleet.Alerts, m.snap.alerts)
+		if msgs, ch := cleanSlice(m.snap.inboxMessages, inboxMessageIsClean, cleanInboxMessageItem); ch {
+			m.snap.inboxMessages = msgs
+			syncInbox = sharedInbox
+		}
+		if als, ch := cleanSlice(m.snap.alerts, alertItemIsClean, cleanAlertItem); ch {
+			m.snap.alerts = als
+			syncAlerts = sharedAlerts
+		}
+		m.cleanedKey.inbox = m.displayCleanInboxKey()
+	}
+
+	if qk := m.displayCleanQuotaKey(); qk != m.cleanedKey.quota {
+		cleanStrField(&m.snap.quotaErr, false)
+		cleanStrField(&m.snap.orgCreditsErr, false)
+		if qs, ch := cleanSlice(m.snap.quotas, accountQuotaIsClean, cleanAccountQuota); ch {
+			m.snap.quotas = qs
+		}
+		if oc, ch := cleanOrgCreditReport(m.snap.orgCredits); ch {
+			m.snap.orgCredits = oc
+		}
+		cleanProviderStatusReport(&m.snap.providerStatus)
+		m.cleanedKey.quota = m.displayCleanQuotaKey()
+	}
+
+	if qhk := m.displayCleanQuotaHistKey(); qhk != m.cleanedKey.quotaHist {
+		if qhp, ch := cleanSlice(m.quotaHistPoints, quotaHistoryPointIsClean, cleanQuotaHistoryPoint); ch {
+			m.quotaHistPoints = qhp
+		}
+		if qhe, ch := cleanSlice(m.quotaHistEvents, quotaHistoryEventIsClean, cleanQuotaHistoryEvent); ch {
+			m.quotaHistEvents = qhe
+		}
+		m.cleanedKey.quotaHist = m.displayCleanQuotaHistKey()
+	}
+
+	if rk := m.displayCleanRestKey(); rk != m.cleanedKey.rest {
+		cleanStrField(&m.snap.usageErr, false)
+		cleanStrField(&m.snap.linkedErr, false)
+		cleanStrField(&m.snap.jobsErr, false)
+		cleanStrField(&m.snap.bedsideErr, false)
+		cleanStrField(&m.snap.storageErr, false)
+		cleanStrField(&m.snap.fleetErr, false)
+		cleanStrField(&m.snap.usageBy, false)
+		cleanStrField(&m.snap.usageAgent, false)
+		cleanStrField(&m.snap.usageSince, false)
+		cleanStrField(&m.snap.linkedSince, false)
+		cleanStrField(&m.snap.linkedAgent, false)
+		cleanStrField(&m.snap.jobsSince, false)
+		cleanStrField(&m.snap.bedsideSince, false)
+		cleanStrField(&m.snap.bedsideAgent, false)
+
+		cleanUsageReport(&m.snap.usage)
+		cleanLinkedReport(&m.snap.linked)
+		sharedJobs := m.snap.fleet != nil && sameSliceHeader(m.snap.fleet.RecentJobs, m.snap.recentJobs)
+		var syncJobs bool
+		if rj, ch := cleanSlice(m.snap.recentJobs, jobSummaryIsClean, cleanJobSummary); ch {
+			m.snap.recentJobs = rj
+			syncJobs = sharedJobs
+		}
+		if jp, ch := cleanPowerTotals(m.snap.jobsPower); ch {
+			m.snap.jobsPower = jp
+		}
+		if br, ch := cleanSlice(m.snap.bedsideRows, bedsideCompareRowIsClean, cleanBedsideCompareRow); ch {
+			m.snap.bedsideRows = br
+		}
+		cleanProviderAnalytics(&m.snap.allAnalytics)
+		if len(m.snap.provAnalytics) > 0 {
+			dirtyPA := false
+			for k, pa := range m.snap.provAnalytics {
+				if !tuiTextIsClean(k, false) || !providerAnalyticsIsClean(&pa) {
+					dirtyPA = true
+					break
+				}
+			}
+			if dirtyPA {
+				outPA := make(map[string]ProviderAnalyticsSummary, len(m.snap.provAnalytics))
+				for k, pa := range m.snap.provAnalytics {
+					cp := pa
+					cleanProviderAnalytics(&cp)
+					outPA[tuiCleanText(k, false)] = cp
+				}
+				m.snap.provAnalytics = outPA
+			}
+		}
+		if st, ch := cleanAgentStorageReport(m.snap.storage); ch {
+			m.snap.storage = st
+		}
+		if fs, ch := cleanFleetSnapshot(m.snap.fleet, &m.snap, syncJobs, syncInbox, syncAlerts); ch {
+			m.snap.fleet = fs
+		}
+
+		cleanLinkedSession(&m.sessionViewSession)
+		if ss, ch := cleanSessionSeries(m.sessionViewSeries); ch {
+			m.sessionViewSeries = ss
+		}
+		cleanJobSummary(&m.jobViewJob)
+		if js, ch := cleanJobSeries(m.jobViewSeries); ch {
+			m.jobViewSeries = js
+		}
+		if ns, ch := cleanSlice(m.navStack, navFrameIsClean, cleanNavFrame); ch {
+			m.navStack = ns
+		}
+		m.cleanedKey.rest = m.displayCleanRestKey()
+	} else if (syncInbox || syncAlerts) && m.snap.fleet != nil {
+		cp := *m.snap.fleet
+		if syncInbox {
+			cp.InboxMessages = m.snap.inboxMessages
+		}
+		if syncAlerts {
+			cp.Alerts = m.snap.alerts
+		}
+		m.snap.fleet = &cp
+		m.cleanedKey.rest = m.displayCleanRestKey()
+	}
 }
 
 // tuiGuardFrame is the last step before a frame is written: it drops every

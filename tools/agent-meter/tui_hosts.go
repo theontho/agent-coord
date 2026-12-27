@@ -2,6 +2,7 @@ package meter
 
 import (
 	"fmt"
+	"os"
 	"strings"
 )
 
@@ -15,11 +16,53 @@ type tuiHostRow struct {
 	MachineTag string
 }
 
+type tuiFleetHostSpecsCacheKey struct {
+	cfgPath   string
+	exists    bool
+	size      int64
+	mtimeNano int64
+	hostsSpec string
+	numPeers  int
+	firstPeer string
+	lastPeer  string
+}
+
+type tuiFleetHostSpecsCache struct {
+	ok    bool
+	key   tuiFleetHostSpecsCacheKey
+	specs []FleetHostSpec
+}
+
 func (m *tuiModel) currentFleetHostSpecs() []FleetHostSpec {
-	cfg := loadConfig(ConfigFile)
+	cfgPath := ConfigFile
+	key := tuiFleetHostSpecsCacheKey{
+		cfgPath:   cfgPath,
+		hostsSpec: m.hostsSpec,
+		numPeers:  len(m.fleetPeers),
+	}
+	if len(m.fleetPeers) > 0 {
+		key.firstPeer = m.fleetPeers[0]
+		key.lastPeer = m.fleetPeers[len(m.fleetPeers)-1]
+	}
+	if cfgPath != "" {
+		if fi, err := os.Stat(cfgPath); err == nil {
+			key.exists = true
+			key.size = fi.Size()
+			key.mtimeNano = fi.ModTime().UnixNano()
+		}
+	}
+	if m.hostSpecsCache.ok && m.hostSpecsCache.key == key {
+		return m.hostSpecsCache.specs
+	}
+	cfg := loadConfig(cfgPath)
 	specs := DiscoverFleetHostSpecs(cfg, m.hostsSpec)
 	if len(specs) == 0 && len(m.fleetPeers) > 0 {
 		specs = mergeFleetHostSpecs(m.fleetPeers, nil, false)
+	}
+	m.hostSpecsCache = tuiFleetHostSpecsCache{
+		ok:    true,
+		key:   key,
+		specs: specs,
 	}
 	return specs
 }
@@ -39,6 +82,42 @@ func (m *tuiModel) buildHostOverlayRowsWith(fleetSnap *FleetSnapshot) []tuiHostR
 		fleetHosts = fleetSnap.Hosts
 	}
 
+	// Index fleetHosts by target, profile, and normalized short host in O(N)
+	// so matching against specs is O(N) instead of O(N^2) on large fleets.
+	localIdx := -1
+	var byTarget, byProfile, byShort map[string]int
+	if len(fleetHosts) > 0 {
+		byTarget = make(map[string]int, len(fleetHosts))
+		byProfile = make(map[string]int, len(fleetHosts))
+		byShort = make(map[string]int, len(fleetHosts))
+		for j := range fleetHosts {
+			fh := &fleetHosts[j]
+			if fh.Local {
+				if localIdx < 0 {
+					localIdx = j
+				}
+				continue
+			}
+			if fh.Target != "" {
+				k := strings.ToLower(fh.Target)
+				if _, exists := byTarget[k]; !exists {
+					byTarget[k] = j
+				}
+			}
+			if fh.Profile != "" {
+				k := strings.ToLower(fh.Profile)
+				if _, exists := byProfile[k]; !exists {
+					byProfile[k] = j
+				}
+			}
+			if sh := strings.ToLower(shortFleetHost(fh.Host)); sh != "" {
+				if _, exists := byShort[sh]; !exists {
+					byShort[sh] = j
+				}
+			}
+		}
+	}
+
 	// Pair each spec with its latest FleetHostSummary (if loaded).
 	summaries := make([]FleetHostSummary, len(specs))
 	matched := make([]bool, len(specs))
@@ -54,20 +133,39 @@ func (m *tuiModel) buildHostOverlayRowsWith(fleetSnap *FleetSnapshot) []tuiHostR
 		if sp.Local {
 			base.Host = LocalHostLabel()
 			base.Online = true
-		}
-		for _, fh := range fleetHosts {
-			if sp.Local && fh.Local {
-				base = fh
+			if localIdx >= 0 {
+				base = fleetHosts[localIdx]
 				matched[i] = true
-				break
 			}
-			if !sp.Local && !fh.Local {
-				if (fh.Target != "" && strings.EqualFold(fh.Target, sp.Target)) ||
-					(fh.Profile != "" && sp.Name != "" && strings.EqualFold(fh.Profile, sp.Name)) ||
-					fleetHostsMatch(fh.Host, sp.Target) {
-					base = fh
-					matched[i] = true
-					break
+		} else if len(fleetHosts) > 0 {
+			best := -1
+			if sp.Target != "" {
+				if j, ok := byTarget[strings.ToLower(sp.Target)]; ok {
+					best = j
+				}
+			}
+			if sp.Name != "" {
+				if j, ok := byProfile[strings.ToLower(sp.Name)]; ok && (best < 0 || j < best) {
+					best = j
+				}
+			}
+			if sh := strings.ToLower(shortFleetHost(sp.Target)); sh != "" {
+				if j, ok := byShort[sh]; ok && (best < 0 || j < best) {
+					best = j
+				}
+			}
+			if best >= 0 {
+				base = fleetHosts[best]
+				matched[i] = true
+			} else {
+				// Fallback for unusual host aliases (e.g. IP vs short name).
+				for j := range fleetHosts {
+					fh := &fleetHosts[j]
+					if !fh.Local && fleetHostsMatch(fh.Host, sp.Target) {
+						base = *fh
+						matched[i] = true
+						break
+					}
 				}
 			}
 		}
@@ -180,6 +278,7 @@ func (m *tuiModel) toggleSelectedHostDisconnected(mode string) (refresh bool) {
 	}
 
 	// Refresh cached peer list & keep selection following the toggled host.
+	m.hostSpecsCache.ok = false
 	newSpecs := m.currentFleetHostSpecs()
 	newPeers := make([]string, 0, len(newSpecs))
 	for _, s := range newSpecs {

@@ -1,7 +1,10 @@
 package meter
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 	"os"
@@ -11,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unicode/utf8"
@@ -213,8 +217,45 @@ type tuiSnapshot struct {
 	alerts              []TuiAlertItem
 }
 
+type tuiRedactBaseKey struct {
+	otherGen      uint64
+	inboxGen      uint64
+	quotaGen      uint64
+	privacy       int
+	usageBy       string
+	fleetEnabled  bool
+	hostFilter    string
+	host          string
+	quotaAt       int64
+	usageErr      string
+	linkedErr     string
+	jobsErr       string
+	bedsideErr    string
+	quotaErr      string
+	orgCreditsErr string
+	storageErr    string
+	fleetErr      string
+	inboxErr      string
+	alertsErr     string
+	orgCredits    *OrgCreditReport
+	fleet         *FleetSnapshot
+	storage       *AgentStorageReport
+	numQuotas     int
+	numSessions   int
+	numJobs       int
+	numUsageRows  int
+	numInbox      int
+	numAlerts     int
+	numUnread     int
+}
+
 type tuiRedactCacheKey struct {
 	snapGen       uint64
+	statusGen     uint64
+	otherGen      uint64
+	inboxGen      uint64
+	quotaGen      uint64
+	loadedStatus  bool
 	privacy       int
 	usageBy       string
 	fleetEnabled  bool
@@ -242,6 +283,40 @@ type tuiRedactCacheKey struct {
 	numInbox      int
 	numAlerts     int
 	numUnread     int
+}
+
+func (k tuiRedactCacheKey) base() tuiRedactBaseKey {
+	return tuiRedactBaseKey{
+		otherGen:      k.otherGen,
+		inboxGen:      k.inboxGen,
+		quotaGen:      k.quotaGen,
+		privacy:       k.privacy,
+		usageBy:       k.usageBy,
+		fleetEnabled:  k.fleetEnabled,
+		hostFilter:    k.hostFilter,
+		host:          k.host,
+		quotaAt:       k.quotaAt,
+		usageErr:      k.usageErr,
+		linkedErr:     k.linkedErr,
+		jobsErr:       k.jobsErr,
+		bedsideErr:    k.bedsideErr,
+		quotaErr:      k.quotaErr,
+		orgCreditsErr: k.orgCreditsErr,
+		storageErr:    k.storageErr,
+		fleetErr:      k.fleetErr,
+		inboxErr:      k.inboxErr,
+		alertsErr:     k.alertsErr,
+		orgCredits:    k.orgCredits,
+		fleet:         k.fleet,
+		storage:       k.storage,
+		numQuotas:     k.numQuotas,
+		numSessions:   k.numSessions,
+		numJobs:       k.numJobs,
+		numUsageRows:  k.numUsageRows,
+		numInbox:      k.numInbox,
+		numAlerts:     k.numAlerts,
+		numUnread:     k.numUnread,
+	}
 }
 
 const tuiNavStackMax = 16
@@ -318,12 +393,20 @@ type tuiModel struct {
 	jobsDir                 string
 	snap                    tuiSnapshot
 	snapGen                 uint64
+	statusGen               uint64
+	inboxGen                uint64
+	quotaGen                uint64
+	otherGen                uint64
 	redactedCacheOK         bool
 	redactedKey             tuiRedactCacheKey
+	redactedBaseKey         tuiRedactBaseKey
 	redactedSnap            tuiSnapshot
 	redactedRedactor        *tuiPrivacyRedactor
 	snapRedacted            bool
 	cleanedKey              tuiCleanKey
+	interactive             bool
+	hostSpecsCache          tuiFleetHostSpecsCache
+	usageDetailCache        tuiUsageDetailCache
 	refreshingUsage         bool
 	usagePending            bool
 	refreshingFleet         bool
@@ -354,6 +437,7 @@ type tuiModel struct {
 	quotaHistPinned         bool
 	quotaHistMouse          tuiGraphMouseState
 	quotaHistCache          *tuiQuotaHistoryChartCache
+	quotaHistChartByKey     map[string]*tuiQuotaHistoryChartCache
 	senderAgent             string
 	inboxFilterMode         string // "", "unread", or "to:<agent>"
 	inboxComposeOpen        bool
@@ -403,20 +487,47 @@ type tuiModel struct {
 
 func (m *tuiModel) bumpSnapGen() {
 	m.snapGen++
+	m.statusGen++
+	m.inboxGen++
+	m.quotaGen++
+	m.otherGen++
 	m.redactedCacheOK = false
 	m.sessionViewCache = nil
 	m.jobViewCache = nil
+	m.usageDetailCache.ok = false
+}
+
+func (m *tuiModel) bumpStatusGen() {
+	m.snapGen++
+	m.statusGen++
+}
+
+func (m *tuiModel) bumpInboxGen() {
+	m.snapGen++
+	m.inboxGen++
+	m.redactedCacheOK = false
+}
+
+func (m *tuiModel) bumpQuotaGen() {
+	m.snapGen++
+	m.quotaGen++
+	m.redactedCacheOK = false
 }
 
 func (m *tuiModel) redactCacheKey() tuiRedactCacheKey {
 	unread := 0
-	for _, im := range m.snap.inboxMessages {
-		if !im.Read {
+	for i := range m.snap.inboxMessages {
+		if !m.snap.inboxMessages[i].Read {
 			unread++
 		}
 	}
 	return tuiRedactCacheKey{
 		snapGen:       m.snapGen,
+		statusGen:     m.statusGen,
+		otherGen:      m.otherGen,
+		inboxGen:      m.inboxGen,
+		quotaGen:      m.quotaGen,
+		loadedStatus:  m.snap.loadedStatus,
 		privacy:       m.privacy,
 		usageBy:       m.usageBy(),
 		fleetEnabled:  m.fleetEnabled,
@@ -1138,12 +1249,29 @@ func (m *tuiModel) applyStatusMsg(msg tuiStatusMsg) bool {
 		m.snap.status = msg.st
 		m.snap.statusErr = msg.err
 		m.snap.now = msg.now
-		m.bumpSnapGen()
+		m.bumpStatusGen()
 		return true
 	}
-	if len(tuiMapSlice(m.snap.status, "leases")) > 0 || msg.now/60 != prevNow/60 || m.devBarAgeChanged(prevNow, msg.now) {
+	hasActiveLeases := len(tuiMapSlice(m.snap.status, "leases")) > 0 ||
+		(m.fleetEnabled && m.snap.fleet != nil && len(m.snap.fleet.Leases) > 0)
+	if hasActiveLeases || msg.now/60 != prevNow/60 || m.devBarAgeChanged(prevNow, msg.now) || m.quotaResetCrossed(prevNow, msg.now) {
 		m.snap.now = msg.now
 		return true
+	}
+	return false
+}
+
+func (m *tuiModel) quotaResetCrossed(prevNow, now int64) bool {
+	if prevNow <= 0 || now <= prevNow {
+		return false
+	}
+	for i := range m.snap.quotas {
+		for j := range m.snap.quotas[i].Windows {
+			ra := m.snap.quotas[i].Windows[j].ResetsAt
+			if ra > prevNow && ra <= now {
+				return true
+			}
+		}
 	}
 	return false
 }
@@ -1459,7 +1587,7 @@ func (m *tuiModel) applyQuotaMsg(quotas []AccountQuota, at int64) {
 		m.snap.quotaErr = ""
 	}
 	m.projectQuotas()
-	m.bumpSnapGen()
+	m.bumpQuotaGen()
 	if m.quotaHistoryDir != "" && len(quotas) > 0 {
 		_, _ = RecordQuotaHistory(m.quotaHistoryDir, quotas, firstNonEmpty(m.snap.host, LocalHostLabel()), at)
 	}
@@ -1486,7 +1614,7 @@ func (m *tuiModel) applyOrgCreditsMsg(credits *OrgCreditReport, errStr string) {
 		m.snap.orgCreditsErr = m.localOrgCreditsErr
 	}
 	m.projectOrgCredits()
-	m.bumpSnapGen()
+	m.bumpQuotaGen()
 }
 
 func newTuiModel(a *Args, cfg *ElasticConfig) *tuiModel {
@@ -4040,10 +4168,38 @@ func (m *tuiModel) renderFrameContent(width, height int, useColor bool) string {
 	if m.privacy > 0 {
 		origSnap := m.snap
 		key := m.redactCacheKey()
+		baseKey := key.base()
 		if !m.redactedCacheOK || m.redactedKey != key {
-			m.redactedSnap, m.redactedRedactor = tuiRedactSnapshotWithPeers(m.snap, m.privacy, key.usageBy, m.fleetPeers)
-			m.redactedKey = key
-			m.redactedCacheOK = true
+			if m.redactedCacheOK && m.redactedRedactor != nil && m.redactedBaseKey == baseKey {
+				// Status-only tick: re-redact only coordinator status/statusErr in place
+				// on the cached redacted snapshot when no new entities or hosts were learned.
+				r := m.redactedRedactor
+				prevKnown := r.knownTotal
+				prevHosts := len(r.hostAliases)
+				statusErr := r.scrubText(m.snap.statusErr)
+				var status map[string]any
+				if m.snap.status != nil {
+					status = r.redactStatus(m.snap.status)
+				}
+				if r.knownTotal == prevKnown && len(r.hostAliases) == prevHosts {
+					m.redactedSnap.loadedStatus = m.snap.loadedStatus
+					m.redactedSnap.statusErr = statusErr
+					m.redactedSnap.status = status
+					m.redactedKey = key
+				} else {
+					// Newly learned host, agent, lock, repo, or job may appear in cached
+					// inbox messages, fleet queue reasons, alerts, or error strings.
+					m.redactedSnap, m.redactedRedactor = tuiRedactSnapshotWithPeers(m.snap, m.privacy, key.usageBy, m.fleetPeers)
+					m.redactedKey = key
+					m.redactedBaseKey = baseKey
+					m.redactedCacheOK = true
+				}
+			} else {
+				m.redactedSnap, m.redactedRedactor = tuiRedactSnapshotWithPeers(m.snap, m.privacy, key.usageBy, m.fleetPeers)
+				m.redactedKey = key
+				m.redactedBaseKey = baseKey
+				m.redactedCacheOK = true
+			}
 		}
 		redacted := m.redactedSnap
 		redacted.now = origSnap.now
@@ -6565,6 +6721,165 @@ func (m *tuiModel) usageDetailRollups() []UsageRollup {
 	return rollups
 }
 
+type tuiUsageDetailCacheKey struct {
+	otherGen        uint64
+	by              string
+	key             string
+	sinceSecs       float64
+	filterAgent     string
+	hostFilter      string
+	fleetEnabled    bool
+	privacy         int
+	width           int
+	compact         bool
+	medium          bool
+	palColor        bool
+	dayBucket       int64
+	localRollup     *UsageRollup
+	localRollupAt   int64
+	localDailyLen   int
+	localLast24Len  int
+	peerRollupsLen  int
+	fleetPtr        *FleetSnapshot
+	fleetRollupsLen int
+}
+
+type tuiUsageDetailCache struct {
+	ok    bool
+	key   tuiUsageDetailCacheKey
+	lines []string
+}
+
+type tuiUsageDetailAcc struct {
+	total    int64
+	turns    int64
+	cost     float64
+	hasCost  bool
+	unpriced bool
+}
+
+type tuiUsageDetailRow struct {
+	key      string
+	total    int64
+	turns    int64
+	cost     *float64
+	unpriced bool
+}
+
+type tuiUsageDetailSectionResult struct {
+	rows  []tuiUsageDetailRow
+	total int64
+}
+
+// queryRollupDetailSections computes all detail breakdown sections for the
+// selected (by, key) in a single pass over rollups instead of scanning all
+// rollup rows once per section.
+func queryRollupDetailSections(rollups []UsageRollup, sinceSec float64, by, key, agentFilter string, sections []tuiUsageDetailSection, now int64) []tuiUsageDetailSectionResult {
+	normBy := strings.ToLower(strings.TrimSpace(by))
+	filterAgent := strings.ToLower(strings.TrimSpace(agentFilter))
+	if filterAgent == "all" {
+		filterAgent = ""
+	}
+	days := usageWindowDays(sinceSec)
+	use24h := days == 0
+	todayStr := localDayStart(now, 0).Format("2006-01-02")
+	var startDate string
+	if !use24h {
+		startDate = localDayStart(now, 1-days).Format("2006-01-02")
+	}
+
+	secBy := make([]string, len(sections))
+	groups := make([]map[string]*tuiUsageDetailAcc, len(sections))
+	for s, sec := range sections {
+		secBy[s] = strings.ToLower(strings.TrimSpace(sec.By))
+		groups[s] = make(map[string]*tuiUsageDetailAcc, 16)
+	}
+	var totalTokens int64
+
+	addRow := func(hostLabel string, row UsageRollupRow) {
+		if filterAgent != "" && !strings.EqualFold(row.Kind, filterAgent) {
+			return
+		}
+		if rollupGroupKey(hostLabel, row, normBy, todayStr) != key {
+			return
+		}
+		tok := row.Total()
+		totalTokens += tok
+		validCost := row.HasCost && !math.IsNaN(row.Cost) && !math.IsInf(row.Cost, 0)
+		unpriced := row.Unpriced || (!row.HasCost && tok > 0)
+		for s := range sections {
+			dk := rollupGroupKey(hostLabel, row, secBy[s], todayStr)
+			g := groups[s][dk]
+			if g == nil {
+				g = &tuiUsageDetailAcc{}
+				groups[s][dk] = g
+			}
+			g.total += tok
+			g.turns += row.Turns
+			if validCost {
+				g.cost += row.Cost
+				g.hasCost = true
+			}
+			if unpriced {
+				g.unpriced = true
+			}
+		}
+	}
+
+	for i := range rollups {
+		r := &rollups[i]
+		hostLabel := shortFleetHost(r.Host)
+		if use24h {
+			for j := range r.Last24h {
+				addRow(hostLabel, r.Last24h[j])
+			}
+		} else {
+			for j := range r.Daily {
+				row := r.Daily[j]
+				if row.Day < startDate {
+					continue
+				}
+				addRow(hostLabel, row)
+			}
+		}
+	}
+
+	results := make([]tuiUsageDetailSectionResult, len(sections))
+	for s := range sections {
+		gm := groups[s]
+		rows := make([]tuiUsageDetailRow, 0, len(gm))
+		for k, a := range gm {
+			var costPtr *float64
+			if a.hasCost {
+				c := a.cost
+				costPtr = &c
+			}
+			rows = append(rows, tuiUsageDetailRow{
+				key:      k,
+				total:    a.total,
+				turns:    a.turns,
+				cost:     costPtr,
+				unpriced: a.unpriced,
+			})
+		}
+		if secBy[s] == "day" {
+			sort.Slice(rows, func(i, j int) bool { return rows[i].key < rows[j].key })
+		} else {
+			sort.Slice(rows, func(i, j int) bool {
+				if rows[i].total != rows[j].total {
+					return rows[i].total > rows[j].total
+				}
+				return rows[i].key < rows[j].key
+			})
+		}
+		results[s] = tuiUsageDetailSectionResult{
+			rows:  rows,
+			total: totalTokens,
+		}
+	}
+	return results
+}
+
 // usageDetailBreakdownLines explains the selected Usage row by showing how it
 // splits across the other grouping dimensions (e.g. selecting a provider shows
 // which harnesses and models contributed, and vice versa).
@@ -6581,13 +6896,49 @@ func (m *tuiModel) usageDetailBreakdownLines(by, key string, width int, compact,
 	} else if medium && len(sections) > 2 {
 		sections = sections[:2]
 	}
-	rollups := m.usageDetailRollups()
-	if len(rollups) == 0 {
-		return nil
-	}
 	now := m.snap.now
 	if now <= 0 {
 		now = time.Now().Unix()
+	}
+	sinceSecs := m.sinceSecs()
+	dayBucket := localDayStart(now, 0).Unix()
+	if usageWindowDays(sinceSecs) == 0 {
+		dayBucket = now
+	}
+	ck := tuiUsageDetailCacheKey{
+		otherGen:       m.otherGen,
+		by:             by,
+		key:            key,
+		sinceSecs:      sinceSecs,
+		filterAgent:    m.filterAgent(),
+		hostFilter:     m.hostFilter,
+		fleetEnabled:   m.fleetEnabled,
+		privacy:        m.privacy,
+		width:          width,
+		compact:        compact,
+		medium:         medium,
+		palColor:       pal.color,
+		dayBucket:      dayBucket,
+		localRollup:    m.localRollup,
+		peerRollupsLen: len(m.peerRollups),
+		fleetPtr:       m.snap.fleet,
+	}
+	if m.localRollup != nil {
+		ck.localRollupAt = m.localRollup.GeneratedAt
+		ck.localDailyLen = len(m.localRollup.Daily)
+		ck.localLast24Len = len(m.localRollup.Last24h)
+	}
+	if m.snap.fleet != nil {
+		ck.fleetRollupsLen = len(m.snap.fleet.Rollups)
+	}
+	if m.usageDetailCache.ok && m.usageDetailCache.key == ck {
+		return m.usageDetailCache.lines
+	}
+
+	rollups := m.usageDetailRollups()
+	if len(rollups) == 0 {
+		m.usageDetailCache = tuiUsageDetailCache{ok: true, key: ck, lines: nil}
+		return nil
 	}
 	maxRows := 4
 	keyW := 22
@@ -6599,45 +6950,47 @@ func (m *tuiModel) usageDetailBreakdownLines(by, key string, width int, compact,
 		maxRows = 2
 		keyW = 12
 	}
+	results := queryRollupDetailSections(rollups, sinceSecs, by, key, ck.filterAgent, sections, now)
 	var lines []string
-	for _, sec := range sections {
-		rep := QueryRollupDetail(rollups, m.sinceSecs(), by, key, m.filterAgent(), sec.By, now)
-		if len(rep.Rows) == 0 {
+	for s, sec := range sections {
+		res := results[s]
+		if len(res.rows) == 0 {
 			continue
 		}
-		total := rep.Totals.Total
+		total := res.total
 		if total <= 0 {
 			total = 1
 		}
-		lines = append(lines, fmt.Sprintf(" %s%s%s %s(%d)%s", pal.bold, sec.Title, pal.reset, pal.dim, len(rep.Rows), pal.reset))
-		limit := min(maxRows, len(rep.Rows))
+		lines = append(lines, fmt.Sprintf(" %s%s%s %s(%d)%s", pal.bold, sec.Title, pal.reset, pal.dim, len(res.rows), pal.reset))
+		limit := min(maxRows, len(res.rows))
 		for i := 0; i < limit; i++ {
-			row := rep.Rows[i]
-			share := 100 * float64(row.Total) / float64(total)
-			label := row.Key
+			row := res.rows[i]
+			share := 100 * float64(row.total) / float64(total)
+			label := row.key
 			if label == "" {
 				label = "unknown"
 			}
 			if compact {
 				lines = append(lines, fmt.Sprintf("  %s%-*s%s %8s %5.1f%%",
-					pal.cyan, keyW, truncateRunes(label, keyW), pal.reset, humanTokens(row.Total), share))
+					pal.cyan, keyW, truncateRunes(label, keyW), pal.reset, humanTokens(row.total), share))
 				continue
 			}
 			if medium {
 				lines = append(lines, fmt.Sprintf("  %s%-*s%s %8s %5.1f%% %9s %6d turns",
 					pal.cyan, keyW, truncateRunes(label, keyW), pal.reset,
-					humanTokens(row.Total), share, humanCost(row.Cost, row.Unpriced), row.Turns))
+					humanTokens(row.total), share, humanCost(row.cost, row.unpriced), row.turns))
 				continue
 			}
 			bar := tuiMeter(share/100, 8, pal, false)
 			lines = append(lines, fmt.Sprintf("  %s%-*s%s %8s %5.1f%% %s %9s %6d turns",
 				pal.cyan, keyW, truncateRunes(label, keyW), pal.reset,
-				humanTokens(row.Total), share, bar, humanCost(row.Cost, row.Unpriced), row.Turns))
+				humanTokens(row.total), share, bar, humanCost(row.cost, row.unpriced), row.turns))
 		}
 	}
 	if len(lines) > 0 {
 		lines = append([]string{""}, lines...)
 	}
+	m.usageDetailCache = tuiUsageDetailCache{ok: true, key: ck, lines: lines}
 	return lines
 }
 
@@ -7876,6 +8229,199 @@ func (m *tuiModel) selectedQuotaHistoryTarget(quotas []AccountQuota) (tuiQuotaHi
 	return tuiQuotaHistTarget{}, false
 }
 
+type quotaHistProvWinKey struct {
+	provider string
+	window   string
+}
+
+type quotaHistRowCacheKey struct {
+	provider string
+	name     string
+	account  string
+	window   string
+	firstIdx int
+}
+
+type quotaHistRowCacheVal struct {
+	points []QuotaHistoryPoint
+	events []QuotaHistoryEvent
+}
+
+var tuiQuotaHistoryCache struct {
+	mu        sync.Mutex
+	loaded    bool
+	path      string
+	size      int64
+	mtimeNano int64
+	byProvWin map[quotaHistProvWinKey][]QuotaHistoryPoint
+	rowCache  map[quotaHistRowCacheKey]quotaHistRowCacheVal
+}
+
+func quotaHistoryLookupLocked(provider, name, account, window string, sinceTS int64) ([]QuotaHistoryPoint, []QuotaHistoryEvent) {
+	prov := strings.ToLower(strings.TrimSpace(provider))
+	win := strings.ToLower(strings.TrimSpace(window))
+	bucket := tuiQuotaHistoryCache.byProvWin[quotaHistProvWinKey{provider: prov, window: win}]
+	if len(bucket) == 0 {
+		return nil, nil
+	}
+	firstIdx := 0
+	if sinceTS > 0 {
+		firstIdx = sort.Search(len(bucket), func(i int) bool { return bucket[i].TS >= sinceTS })
+		if firstIdx >= len(bucket) {
+			return nil, nil
+		}
+	}
+	rk := quotaHistRowCacheKey{
+		provider: prov,
+		name:     strings.ToLower(strings.TrimSpace(name)),
+		account:  strings.ToLower(strings.TrimSpace(account)),
+		window:   win,
+		firstIdx: firstIdx,
+	}
+	if val, ok := tuiQuotaHistoryCache.rowCache[rk]; ok {
+		return val.points, val.events
+	}
+	pts := filterQuotaHistoryForRow(bucket[firstIdx:], provider, name, account, window)
+	var evs []QuotaHistoryEvent
+	if len(pts) >= 2 {
+		evs = DetectQuotaEvents(pts)
+	}
+	if tuiQuotaHistoryCache.rowCache == nil {
+		tuiQuotaHistoryCache.rowCache = make(map[quotaHistRowCacheKey]quotaHistRowCacheVal, 16)
+	} else if len(tuiQuotaHistoryCache.rowCache) >= 64 {
+		clear(tuiQuotaHistoryCache.rowCache)
+	}
+	tuiQuotaHistoryCache.rowCache[rk] = quotaHistRowCacheVal{points: pts, events: evs}
+	return pts, evs
+}
+
+// peekQuotaHistoryForRowCached returns cached points/events for a quota row
+// without reading quota-history.jsonl from disk when the file stamp matches.
+func peekQuotaHistoryForRowCached(stateDir, provider, name, account, window string, sinceTS int64) ([]QuotaHistoryPoint, []QuotaHistoryEvent, bool) {
+	if strings.TrimSpace(provider) == "" || strings.TrimSpace(window) == "" {
+		return nil, nil, false
+	}
+	path := quotaHistoryPath(stateDir)
+	fi, err := os.Stat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil, true
+		}
+		return nil, nil, false
+	}
+	size, mtime := fi.Size(), fi.ModTime().UnixNano()
+	tuiQuotaHistoryCache.mu.Lock()
+	defer tuiQuotaHistoryCache.mu.Unlock()
+	if !tuiQuotaHistoryCache.loaded ||
+		tuiQuotaHistoryCache.path != path ||
+		tuiQuotaHistoryCache.size != size ||
+		tuiQuotaHistoryCache.mtimeNano != mtime {
+		return nil, nil, false
+	}
+	pts, evs := quotaHistoryLookupLocked(provider, name, account, window, sinceTS)
+	return pts, evs, true
+}
+
+// loadQuotaHistoryForRowCached loads quota history for a specific row using an
+// in-memory index of quota-history.jsonl keyed by (path, size, mtime).
+func loadQuotaHistoryForRowCached(stateDir, provider, name, account, window string, sinceTS int64) ([]QuotaHistoryPoint, []QuotaHistoryEvent, error) {
+	if strings.TrimSpace(provider) == "" || strings.TrimSpace(window) == "" {
+		pts, err := loadQuotaHistoryForRow(stateDir, provider, name, account, window, sinceTS)
+		if err != nil {
+			return nil, nil, err
+		}
+		var evs []QuotaHistoryEvent
+		if len(pts) >= 2 {
+			evs = DetectQuotaEvents(pts)
+		}
+		return pts, evs, nil
+	}
+	path := quotaHistoryPath(stateDir)
+	fi, err := os.Stat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil, nil
+		}
+		return nil, nil, err
+	}
+	size, mtime := fi.Size(), fi.ModTime().UnixNano()
+
+	tuiQuotaHistoryCache.mu.Lock()
+	if tuiQuotaHistoryCache.loaded &&
+		tuiQuotaHistoryCache.path == path &&
+		tuiQuotaHistoryCache.size == size &&
+		tuiQuotaHistoryCache.mtimeNano == mtime {
+		pts, evs := quotaHistoryLookupLocked(provider, name, account, window, sinceTS)
+		tuiQuotaHistoryCache.mu.Unlock()
+		return pts, evs, nil
+	}
+	tuiQuotaHistoryCache.mu.Unlock()
+
+	f, err := os.Open(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil, nil
+		}
+		return nil, nil, err
+	}
+	defer f.Close()
+
+	byProvWin := make(map[quotaHistProvWinKey][]QuotaHistoryPoint, 16)
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for sc.Scan() {
+		raw := bytes.TrimSpace(sc.Bytes())
+		if len(raw) == 0 {
+			continue
+		}
+		var pt QuotaHistoryPoint
+		if json.Unmarshal(raw, &pt) != nil || pt.TS <= 0 || pt.Provider == "" || pt.Window == "" {
+			continue
+		}
+		k := quotaHistProvWinKey{
+			provider: strings.ToLower(strings.TrimSpace(pt.Provider)),
+			window:   strings.ToLower(strings.TrimSpace(pt.Window)),
+		}
+		byProvWin[k] = append(byProvWin[k], pt)
+	}
+	scanErr := sc.Err()
+	for _, pts := range byProvWin {
+		sort.SliceStable(pts, func(i, j int) bool {
+			return pts[i].TS < pts[j].TS
+		})
+	}
+	if scanErr != nil {
+		// Return partial points without poisoning the cache on I/O error.
+		prov := strings.ToLower(strings.TrimSpace(provider))
+		win := strings.ToLower(strings.TrimSpace(window))
+		bucket := byProvWin[quotaHistProvWinKey{provider: prov, window: win}]
+		firstIdx := 0
+		if sinceTS > 0 {
+			firstIdx = sort.Search(len(bucket), func(i int) bool { return bucket[i].TS >= sinceTS })
+		}
+		var pts []QuotaHistoryPoint
+		if firstIdx < len(bucket) {
+			pts = filterQuotaHistoryForRow(bucket[firstIdx:], provider, name, account, window)
+		}
+		var evs []QuotaHistoryEvent
+		if len(pts) >= 2 {
+			evs = DetectQuotaEvents(pts)
+		}
+		return pts, evs, scanErr
+	}
+
+	tuiQuotaHistoryCache.mu.Lock()
+	tuiQuotaHistoryCache.loaded = true
+	tuiQuotaHistoryCache.path = path
+	tuiQuotaHistoryCache.size = size
+	tuiQuotaHistoryCache.mtimeNano = mtime
+	tuiQuotaHistoryCache.byProvWin = byProvWin
+	tuiQuotaHistoryCache.rowCache = make(map[quotaHistRowCacheKey]quotaHistRowCacheVal, 16)
+	pts, evs := quotaHistoryLookupLocked(provider, name, account, window, sinceTS)
+	tuiQuotaHistoryCache.mu.Unlock()
+	return pts, evs, nil
+}
+
 func quotaUSDText(w QuotaWindow) string {
 	if w.RemainingUSD == nil {
 		return ""
@@ -8512,28 +9058,43 @@ func (m *tuiModel) renderQuotasBlocks(width, height int, pal tuiPalette, origQuo
 				manualData := m.quotaHistKey == "" && (m.quotaHistLoading || m.quotaHistErr != "" || m.quotaHistLoaded || len(m.quotaHistPoints) > 0)
 				if !manualData && m.quotaHistKey != target.key {
 					m.resetQuotaHistScrub()
-					m.quotaHistCache = nil
+					m.quotaHistCache = m.quotaHistChartByKey[target.key]
 					m.quotaHistKey = target.key
 					m.quotaHistPoints = nil
 					m.quotaHistEvents = nil
 					m.quotaHistErr = ""
 					m.quotaHistLoaded = false
+					m.quotaHistLoading = false
 					if m.quotaHistoryDir != "" {
 						nowTS := m.snap.now
 						if nowTS <= 0 {
 							nowTS = int64(nowFn())
 						}
 						sinceTS := nowTS - int64(m.sinceSecs())
-						pts, err := loadQuotaHistoryForRow(m.quotaHistoryDir, target.provider, target.name, target.account, target.window, sinceTS)
-						if err != nil {
-							m.quotaHistErr = err.Error()
+						if m.interactive {
+							if pts, evs, hit := peekQuotaHistoryForRowCached(m.quotaHistoryDir, target.provider, target.name, target.account, target.window, sinceTS); hit {
+								m.quotaHistPoints = pts
+								m.quotaHistEvents = evs
+								m.quotaHistLoaded = true
+								if m.fleetEnabled {
+									m.quotaHistNeedsFetch = true
+								}
+							} else {
+								m.quotaHistLoading = true
+								m.quotaHistNeedsFetch = true
+							}
 						} else {
-							m.quotaHistPoints = pts
-							m.quotaHistEvents = DetectQuotaEvents(pts)
-						}
-						m.quotaHistLoaded = true
-						if m.fleetEnabled {
-							m.quotaHistNeedsFetch = true
+							pts, evs, err := loadQuotaHistoryForRowCached(m.quotaHistoryDir, target.provider, target.name, target.account, target.window, sinceTS)
+							if err != nil {
+								m.quotaHistErr = err.Error()
+							} else {
+								m.quotaHistPoints = pts
+								m.quotaHistEvents = evs
+							}
+							m.quotaHistLoaded = true
+							if m.fleetEnabled {
+								m.quotaHistNeedsFetch = true
+							}
 						}
 					}
 				}
@@ -8552,6 +9113,14 @@ func (m *tuiModel) renderQuotasBlocks(width, height int, pal tuiPalette, origQuo
 					m.quotaHistScrubCol, m.quotaHistPinned, compact,
 					m.quotaHistLoading, m.quotaHistErr, pal, redactor, &m.quotaHistCache,
 				)
+				if m.quotaHistCache != nil && m.quotaHistKey != "" {
+					if m.quotaHistChartByKey == nil {
+						m.quotaHistChartByKey = make(map[string]*tuiQuotaHistoryChartCache, 8)
+					} else if len(m.quotaHistChartByKey) >= 16 {
+						clear(m.quotaHistChartByKey)
+					}
+					m.quotaHistChartByKey[m.quotaHistKey] = m.quotaHistCache
+				}
 				if len(hLines) > 0 {
 					dLines = append(dLines, hLines...)
 					if pltW > 0 && gTop >= 0 && gBot >= gTop {
@@ -10228,6 +10797,7 @@ func cmdTUI(a *Args) error {
 			nowTS := time.Now().Unix()
 			sinceTS := nowTS - int64(sinceSec)
 			var pts []QuotaHistoryPoint
+			var evs []QuotaHistoryEvent
 			var err error
 			if useFleet {
 				ctx, cancel := context.WithTimeout(tuiCtx, quotaHistoryFetchTimeout)
@@ -10240,16 +10810,15 @@ func cmdTUI(a *Args) error {
 				if err == nil {
 					pts = filterQuotaHistoryForRow(pts, target.provider, target.name, target.account, target.window)
 				}
+				if len(pts) >= 2 {
+					evs = DetectQuotaEvents(pts)
+				}
 			} else {
-				pts, err = loadQuotaHistoryForRow(stateDir, target.provider, target.name, target.account, target.window, sinceTS)
+				pts, evs, err = loadQuotaHistoryForRowCached(stateDir, target.provider, target.name, target.account, target.window, sinceTS)
 			}
 			errStr := ""
 			if err != nil {
 				errStr = err.Error()
-			}
-			var evs []QuotaHistoryEvent
-			if len(pts) >= 2 {
-				evs = DetectQuotaEvents(pts)
 			}
 			tuiSendOrCancel(tuiCtx, quotaHistoryCh, quotaHistoryMsg{
 				key:    target.key,
@@ -10284,6 +10853,7 @@ func cmdTUI(a *Args) error {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
+	m.interactive = true
 	useColor := !a.NoColor && os.Getenv("NO_COLOR") == ""
 	flusher := &tuiFrameFlusher{}
 	draw := func() {
