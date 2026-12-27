@@ -2,6 +2,7 @@ package state
 
 import (
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"testing"
 )
@@ -199,5 +200,51 @@ func TestFastPathMarshalMatchesPlainEncoding(t *testing.T) {
 				t.Fatalf("got  %s\nwant %s", got, want)
 			}
 		})
+	}
+}
+
+func TestRenameWithRetry(t *testing.T) {
+	t.Parallel()
+	transientErr := errors.New("sharing violation")
+	permanentErr := errors.New("no such file")
+	isTransient := func(err error) bool { return errors.Is(err, transientErr) }
+
+	// Transient errors recover cleanly.
+	attempts := 0
+	if err := renameWithRetry("tmp", "dst", func(_, _ string) error {
+		attempts++
+		if attempts < 3 {
+			return transientErr
+		}
+		return nil
+	}, isTransient); err != nil {
+		t.Fatalf("renameWithRetry transient recovery failed: %v", err)
+	}
+	if attempts != 3 {
+		t.Fatalf("attempts = %d, want 3", attempts)
+	}
+
+	// Non-retryable error returns immediately without retrying.
+	attempts = 0
+	if err := renameWithRetry("tmp", "dst", func(_, _ string) error {
+		attempts++
+		return permanentErr
+	}, isTransient); !errors.Is(err, permanentErr) {
+		t.Fatalf("got %v, want %v", err, permanentErr)
+	}
+	if attempts != 1 {
+		t.Fatalf("attempts = %d, want 1", attempts)
+	}
+
+	// Exhausting transient retries returns the last error.
+	attempts = 0
+	if err := renameWithRetry("tmp", "dst", func(_, _ string) error {
+		attempts++
+		return transientErr
+	}, isTransient); !errors.Is(err, transientErr) {
+		t.Fatalf("got %v, want %v", err, transientErr)
+	}
+	if attempts != 16 {
+		t.Fatalf("attempts = %d, want 16", attempts)
 	}
 }

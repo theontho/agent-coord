@@ -5,14 +5,17 @@ package prcoord
 import (
 	"cmp"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
+	"io/fs"
 	"maps"
 	"os"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
 var esc = html.EscapeString
@@ -323,22 +326,30 @@ func testsPagePage() (string, error) {
 	return page, nil
 }
 
+var testsPageBeforeData, testsPageAfterData = func() (string, string) {
+	before, after, _ := strings.Cut(testsPageTemplate, "@@DATA@@")
+	return before, after
+}()
+
 func renderTestsPage() (string, error) {
 	tp, err := newTestsPolicy(P)
 	if err != nil {
 		return "", err
 	}
+	if page, ok, err := renderTestsPageFast(tp); err != nil {
+		return "", err
+	} else if ok {
+		return page, nil
+	}
+	return renderTestsPageSlow(tp)
+}
+
+func renderTestsPageSlow(tp *testsPolicy) (string, error) {
 	data, err := readTestsSnapshot()
 	if err != nil {
 		return "", err
 	}
-	pg := &testsPage{tp: tp, data: data, policy: data.Policy}
-	if len(pg.policy) == 0 {
-		if pg.policy, err = tp.workflowPolicies(); err != nil {
-			return "", err
-		}
-	}
-	evidence, stats := data.Evidence, data.Stats
+	evidence := data.Evidence
 	if evidence.Tests == nil {
 		evidence.Tests = []*testRow{}
 	}
@@ -357,6 +368,572 @@ func renderTestsPage() (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return assembleTestsPage(tp, data, len(evidence.Tests), len(evidence.Files), evidence.Files, selections, nil, nil, nil, 0)
+}
+
+type snapshotEvidenceSpans struct {
+	testsStart, testsEnd int
+	testsNull            bool
+	testCount            int
+	filesStart, filesEnd int
+	filesNull            bool
+	fileCount            int
+	files20End           int
+	extraEscBytes        int
+}
+
+// skipJSONStringCountEsc validates a JSON string starting at b[i] == '"' and
+// counts additional bytes needed for HTML escaping (<, >, &, U+2028, U+2029).
+func skipJSONStringCountEsc(b []byte, i int) (next, extra int, ok bool) {
+	n := len(b)
+	if i >= n || b[i] != '"' {
+		return 0, 0, false
+	}
+	i++
+	for i < n {
+		c := b[i]
+		if c == '"' {
+			return i + 1, extra, true
+		}
+		if c == '\\' {
+			i++
+			if i >= n {
+				return 0, 0, false
+			}
+			switch b[i] {
+			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+				i++
+			case 'u':
+				if i+4 >= n {
+					return 0, 0, false
+				}
+				for k := 1; k <= 4; k++ {
+					h := b[i+k]
+					if !((h >= '0' && h <= '9') || (h >= 'a' && h <= 'f') || (h >= 'A' && h <= 'F')) {
+						return 0, 0, false
+					}
+				}
+				i += 5
+			default:
+				return 0, 0, false
+			}
+			continue
+		}
+		if c < 0x20 {
+			return 0, 0, false
+		}
+		if c < 0x80 {
+			if c == '<' || c == '>' || c == '&' {
+				extra += 5
+			}
+			i++
+			continue
+		}
+		r, sz := utf8.DecodeRune(b[i:])
+		if r == utf8.RuneError && sz == 1 {
+			return 0, 0, false
+		}
+		if r == '\u2028' || r == '\u2029' {
+			extra += 3
+		}
+		i += sz
+	}
+	return 0, 0, false
+}
+
+// skipJSONStringFast skips a JSON string starting at b[i] == '"' and returns
+// the index immediately after its closing '"'.
+func skipJSONStringFast(b []byte, i int) (int, bool) {
+	next, _, ok := skipJSONStringCountEsc(b, i)
+	return next, ok
+}
+
+// skipJSONValueFast skips any valid JSON value starting at b[i].
+func skipJSONValueFast(b []byte, i int) (int, bool) {
+	n := len(b)
+	if i >= n {
+		return 0, false
+	}
+	switch b[i] {
+	case '"':
+		return skipJSONStringFast(b, i)
+	case '{', '[':
+		depth := 0
+		for i < n {
+			c := b[i]
+			switch c {
+			case '"':
+				var ok bool
+				i, ok = skipJSONStringFast(b, i)
+				if !ok {
+					return 0, false
+				}
+				continue
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+				if depth == 0 {
+					return i + 1, true
+				}
+			}
+			i++
+		}
+		return 0, false
+	default:
+		start := i
+		for i < n {
+			c := b[i]
+			if c == ',' || c == '}' || c == ']' || c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+				break
+			}
+			i++
+		}
+		return i, i > start
+	}
+}
+
+func validateCompactJSONNumber(b []byte, i int) (int, bool) {
+	n := len(b)
+	if i < n && b[i] == '-' {
+		i++
+	}
+	if i >= n {
+		return 0, false
+	}
+	if b[i] == '0' {
+		i++
+	} else if b[i] >= '1' && b[i] <= '9' {
+		i++
+		for i < n && b[i] >= '0' && b[i] <= '9' {
+			i++
+		}
+	} else {
+		return 0, false
+	}
+	if i < n && b[i] == '.' {
+		i++
+		if i >= n || b[i] < '0' || b[i] > '9' {
+			return 0, false
+		}
+		for i < n && b[i] >= '0' && b[i] <= '9' {
+			i++
+		}
+	}
+	if i < n && (b[i] == 'e' || b[i] == 'E') {
+		i++
+		if i < n && (b[i] == '+' || b[i] == '-') {
+			i++
+		}
+		if i >= n || b[i] < '0' || b[i] > '9' {
+			return 0, false
+		}
+		for i < n && b[i] >= '0' && b[i] <= '9' {
+			i++
+		}
+	}
+	return i, true
+}
+
+func validateCompactJSONValue(b []byte, i, depth int) (next, extra int, ok bool) {
+	n := len(b)
+	if depth > 1024 || i >= n {
+		return 0, 0, false
+	}
+	switch b[i] {
+	case '"':
+		return skipJSONStringCountEsc(b, i)
+	case '{':
+		return validateCompactJSONObject(b, i, depth+1)
+	case '[':
+		i++
+		if i >= n {
+			return 0, 0, false
+		}
+		if b[i] == ']' {
+			return i + 1, 0, true
+		}
+		for {
+			var ex int
+			i, ex, ok = validateCompactJSONValue(b, i, depth+1)
+			if !ok {
+				return 0, 0, false
+			}
+			extra += ex
+			if i >= n {
+				return 0, 0, false
+			}
+			if b[i] == ',' {
+				i++
+				continue
+			}
+			if b[i] == ']' {
+				return i + 1, extra, true
+			}
+			return 0, 0, false
+		}
+	case 't':
+		if i+4 <= n && string(b[i:i+4]) == "true" {
+			return i + 4, 0, true
+		}
+		return 0, 0, false
+	case 'f':
+		if i+5 <= n && string(b[i:i+5]) == "false" {
+			return i + 5, 0, true
+		}
+		return 0, 0, false
+	case 'n':
+		if i+4 <= n && string(b[i:i+4]) == "null" {
+			return i + 4, 0, true
+		}
+		return 0, 0, false
+	default:
+		next, ok = validateCompactJSONNumber(b, i)
+		return next, 0, ok
+	}
+}
+
+func validateCompactJSONObject(b []byte, i, depth int) (next, extra int, ok bool) {
+	n := len(b)
+	if depth > 1024 || i >= n || b[i] != '{' {
+		return 0, 0, false
+	}
+	i++
+	if i >= n {
+		return 0, 0, false
+	}
+	if b[i] == '}' {
+		return i + 1, 0, true
+	}
+	for {
+		var ex int
+		i, ex, ok = skipJSONStringCountEsc(b, i)
+		if !ok {
+			return 0, 0, false
+		}
+		extra += ex
+		if i >= n || b[i] != ':' {
+			return 0, 0, false
+		}
+		i++
+		i, ex, ok = validateCompactJSONValue(b, i, depth+1)
+		if !ok {
+			return 0, 0, false
+		}
+		extra += ex
+		if i >= n {
+			return 0, 0, false
+		}
+		if b[i] == ',' {
+			i++
+			continue
+		}
+		if b[i] == '}' {
+			return i + 1, extra, true
+		}
+		return 0, 0, false
+	}
+}
+
+// scanCompactJSONObjectArray validates a compact JSON array of JSON objects
+// starting at b[i] == '[' against strict RFC 8259 JSON grammar. It rejects
+// formatting whitespace outside strings or non-object elements so callers can
+// fall back to json.Unmarshal+Marshal for guaranteed byte-for-byte HTML equivalence.
+func scanCompactJSONObjectArray(b []byte, i, captureN int) (end, count, nthEnd, extra int, ok bool) {
+	n := len(b)
+	if i >= n || b[i] != '[' {
+		return 0, 0, 0, 0, false
+	}
+	i++
+	if i >= n {
+		return 0, 0, 0, 0, false
+	}
+	if b[i] == ']' {
+		return i + 1, 0, i, 0, true
+	}
+	for {
+		var ex int
+		i, ex, ok = validateCompactJSONObject(b, i, 1)
+		if !ok {
+			return 0, 0, 0, 0, false
+		}
+		count++
+		extra += ex
+		if captureN > 0 && count == captureN {
+			nthEnd = i
+		}
+		if i >= n {
+			return 0, 0, 0, 0, false
+		}
+		if b[i] == ',' {
+			i++
+			continue
+		}
+		if b[i] == ']' {
+			if captureN > 0 && count < captureN {
+				nthEnd = i
+			}
+			return i + 1, count, nthEnd, extra, true
+		}
+		return 0, 0, 0, 0, false
+	}
+}
+
+// extractSnapshotEvidenceSpans locates the raw compact byte spans of
+// evidence.tests and evidence.files in one zero-alloc scan.
+func extractSnapshotEvidenceSpans(b []byte) (snapshotEvidenceSpans, bool) {
+	var sp snapshotEvidenceSpans
+	n := len(b)
+	i := skipWS(b, 0)
+	if i >= n || b[i] != '{' {
+		return sp, false
+	}
+	i = skipWS(b, i+1)
+	if i < n && b[i] == '}' {
+		return sp, false
+	}
+	seenEv, seenTests, seenFiles := false, false, false
+	for i < n {
+		keyEnd, ok := skipJSONStringFast(b, i)
+		if !ok {
+			return sp, false
+		}
+		key := b[i+1 : keyEnd-1]
+		if bytesIndexByte(key, '\\') >= 0 {
+			return sp, false
+		}
+		i = skipWS(b, keyEnd)
+		if i >= n || b[i] != ':' {
+			return sp, false
+		}
+		i = skipWS(b, i+1)
+		if string(key) == "evidence" {
+			if seenEv || i >= n || b[i] != '{' {
+				return sp, false
+			}
+			seenEv = true
+			i = skipWS(b, i+1)
+			if i < n && b[i] == '}' {
+				i++
+			} else {
+				for i < n {
+					ekEnd, ok := skipJSONStringFast(b, i)
+					if !ok {
+						return sp, false
+					}
+					ek := b[i+1 : ekEnd-1]
+					if bytesIndexByte(ek, '\\') >= 0 {
+						return sp, false
+					}
+					i = skipWS(b, ekEnd)
+					if i >= n || b[i] != ':' {
+						return sp, false
+					}
+					i = skipWS(b, i+1)
+					switch string(ek) {
+					case "tests":
+						if seenTests {
+							return sp, false
+						}
+						seenTests = true
+						sp.testsStart = i
+						if i+4 <= n && string(b[i:i+4]) == "null" {
+							sp.testsNull = true
+							i += 4
+							sp.testsEnd = i
+						} else {
+							end, cnt, _, extra, ok := scanCompactJSONObjectArray(b, i, 0)
+							if !ok {
+								return sp, false
+							}
+							sp.testsEnd = end
+							sp.testCount = cnt
+							sp.extraEscBytes += extra
+							i = end
+						}
+					case "files":
+						if seenFiles {
+							return sp, false
+						}
+						seenFiles = true
+						sp.filesStart = i
+						if i+4 <= n && string(b[i:i+4]) == "null" {
+							sp.filesNull = true
+							i += 4
+							sp.filesEnd = i
+						} else {
+							end, cnt, nthEnd, extra, ok := scanCompactJSONObjectArray(b, i, 20)
+							if !ok {
+								return sp, false
+							}
+							sp.filesEnd = end
+							sp.fileCount = cnt
+							sp.files20End = nthEnd
+							sp.extraEscBytes += extra
+							i = end
+						}
+					default:
+						next, ok := skipJSONValueFast(b, i)
+						if !ok {
+							return sp, false
+						}
+						i = next
+					}
+					i = skipWS(b, i)
+					if i >= n {
+						return sp, false
+					}
+					if b[i] == ',' {
+						i = skipWS(b, i+1)
+						continue
+					}
+					if b[i] == '}' {
+						i++
+						break
+					}
+					return sp, false
+				}
+			}
+		} else {
+			next, ok := skipJSONValueFast(b, i)
+			if !ok {
+				return sp, false
+			}
+			i = next
+		}
+		i = skipWS(b, i)
+		if i >= n {
+			return sp, false
+		}
+		if b[i] == ',' {
+			i = skipWS(b, i+1)
+			continue
+		}
+		if b[i] == '}' {
+			i = skipWS(b, i+1)
+			return sp, i == n && seenEv && seenTests && seenFiles
+		}
+		return sp, false
+	}
+	return sp, false
+}
+
+func bytesIndexByte(b []byte, c byte) int {
+	for i, x := range b {
+		if x == c {
+			return i
+		}
+	}
+	return -1
+}
+
+// writeHTMLEscapedJSON writes raw JSON bytes to sb while applying the exact
+// HTML-safety escapes that encoding/json.Marshal applies (<, >, &, U+2028, U+2029).
+func writeHTMLEscapedJSON(sb *strings.Builder, b []byte) {
+	start := 0
+	n := len(b)
+	for i := 0; i < n; i++ {
+		switch b[i] {
+		case '<':
+			sb.Write(b[start:i])
+			sb.WriteString(`\u003c`)
+			start = i + 1
+		case '>':
+			sb.Write(b[start:i])
+			sb.WriteString(`\u003e`)
+			start = i + 1
+		case '&':
+			sb.Write(b[start:i])
+			sb.WriteString(`\u0026`)
+			start = i + 1
+		case 0xe2:
+			if i+2 < n && b[i+1] == 0x80 && (b[i+2] == 0xa8 || b[i+2] == 0xa9) {
+				sb.Write(b[start:i])
+				if b[i+2] == 0xa8 {
+					sb.WriteString(`\u2028`)
+				} else {
+					sb.WriteString(`\u2029`)
+				}
+				i += 2
+				start = i + 1
+			}
+		}
+	}
+	sb.Write(b[start:])
+}
+
+func renderTestsPageFast(tp *testsPolicy) (string, bool, error) {
+	raw, err := os.ReadFile(testsInventoryCache())
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return "", false, nil
+		}
+		return "", false, err
+	}
+	sp, ok := extractSnapshotEvidenceSpans(raw)
+	if !ok {
+		return "", false, nil
+	}
+	// Replace the two large arrays with [] to unmarshal only small metadata.
+	s1Start, s1End := sp.testsStart, sp.testsEnd
+	s2Start, s2End := sp.filesStart, sp.filesEnd
+	if s2Start < s1Start {
+		s1Start, s1End, s2Start, s2End = s2Start, s2End, s1Start, s1End
+	}
+	metaBuf := make([]byte, 0, s1Start+2+(s2Start-s1End)+2+(len(raw)-s2End))
+	metaBuf = append(metaBuf, raw[:s1Start]...)
+	metaBuf = append(metaBuf, '[', ']')
+	metaBuf = append(metaBuf, raw[s1End:s2Start]...)
+	metaBuf = append(metaBuf, '[', ']')
+	metaBuf = append(metaBuf, raw[s2End:]...)
+
+	var data testsSnapshot
+	if err := json.Unmarshal(metaBuf, &data); err != nil {
+		return "", false, nil
+	}
+	var topFiles []fileRow
+	if !sp.filesNull && sp.fileCount > 0 {
+		var topRaw []byte
+		if sp.fileCount <= 20 {
+			topRaw = raw[sp.filesStart:sp.filesEnd]
+		} else {
+			topRaw = make([]byte, 0, sp.files20End-sp.filesStart+1)
+			topRaw = append(topRaw, raw[sp.filesStart:sp.files20End]...)
+			topRaw = append(topRaw, ']')
+		}
+		if err := json.Unmarshal(topRaw, &topFiles); err != nil {
+			return "", false, nil
+		}
+	}
+	moveKeys := [][2]string{}
+	for _, t := range data.Suggestions.Move {
+		moveKeys = append(moveKeys, [2]string{t.File, t.Name})
+	}
+	moveKeysJSON, err := json.Marshal(moveKeys)
+	if err != nil {
+		return "", false, err
+	}
+	rawTests := []byte("[]")
+	if !sp.testsNull {
+		rawTests = raw[sp.testsStart:sp.testsEnd]
+	}
+	rawFiles := []byte("[]")
+	if !sp.filesNull {
+		rawFiles = raw[sp.filesStart:sp.filesEnd]
+	}
+	page, err := assembleTestsPage(tp, data, sp.testCount, sp.fileCount, topFiles, nil, rawTests, rawFiles, moveKeysJSON, sp.extraEscBytes)
+	return page, err == nil, err
+}
+
+func assembleTestsPage(tp *testsPolicy, data testsSnapshot, testCount, fileCount int, topFiles []fileRow, prebuiltSelections, rawTests, rawFiles, moveKeysJSON []byte, extraEscBytes int) (string, error) {
+	pg := &testsPage{tp: tp, data: data, policy: data.Policy}
+	if len(pg.policy) == 0 {
+		var err error
+		if pg.policy, err = tp.workflowPolicies(); err != nil {
+			return "", err
+		}
+	}
+	evidence, stats := data.Evidence, data.Stats
 	freshness := "No jobs snapshot yet. Run <code>pr-coord tests --refresh</code>."
 	if at := data.ActivityAt; at != "" {
 		freshness = `Jobs snapshot <time datetime="` + esc(at) + `">` + esc(clip(at, 0, 10)) + " " + esc(clip(at, 11, 16)) + ` UTC</time>`
@@ -372,17 +949,17 @@ func renderTestsPage() (string, error) {
 			"recorded runner hours in this window. Use the stage policy above to see when those suites now run.</p>"
 	}
 	evidenceText := "No pytest reports loaded yet."
-	if len(evidence.Tests) > 0 {
+	if testCount > 0 {
 		totals := evidence.Totals
-		evidenceText = Thousands(len(evidence.Tests)) + " distinct test IDs, " + Thousands(totals.Runs) + " observations and " +
+		evidenceText = Thousands(testCount) + " distinct test IDs, " + Thousands(totals.Runs) + " observations and " +
 			showNumber(totals.Seconds/3600) + " " +
-			"case-hours from " + Thousands(totals.Reports) + " reports across " + Thousands(len(evidence.Files)) + " files " +
+			"case-hours from " + Thousands(totals.Reports) + " reports across " + Thousands(fileCount) + " files " +
 			"(" + Thousands(evidence.TrackedFiles) + " test files in the current tree). " +
 			esc(clip(evidence.From, 0, 10)) + " to " + esc(clip(evidence.To, 0, 10)) + " UTC."
 	}
-	tokens := []string{
+	replacer := strings.NewReplacer(
 		"@@FRESH@@", freshness,
-		"@@POLICY@@", "Current rules from checkout <code>" + esc(cmp.Or(data.Head, "HEAD")) + "</code>. " + esc(P.Cfg.Tests.PolicyNote),
+		"@@POLICY@@", "Current rules from checkout <code>"+esc(cmp.Or(data.Head, "HEAD"))+"</code>. "+esc(P.Cfg.Tests.PolicyNote),
 		"@@STAGES@@", pg.stageOverview(),
 		"@@JOB_STATS@@", jobStats,
 		"@@HISTORICAL_OS_COST@@", historical,
@@ -391,12 +968,31 @@ func renderTestsPage() (string, error) {
 		"@@SOURCES@@", pg.sourceCards(),
 		"@@TIERS@@", groupBreakdown("Pytest tiers", evidence.Tiers),
 		"@@AREAS@@", groupBreakdown("Pytest areas", evidence.Areas),
-		"@@SLOW@@", fileBreakdown("Slowest test files", evidence.Files),
+		"@@SLOW@@", fileBreakdown("Slowest test files", topFiles),
 		"@@CANDIDATES@@", pg.candidates(),
-		"@@DATA@@", string(selections),
 		"__PR_WEB__", P.Web,
+	)
+	head := replacer.Replace(testsPageBeforeData)
+	tail := replacer.Replace(testsPageAfterData)
+	var out strings.Builder
+	if prebuiltSelections != nil {
+		out.Grow(len(head) + len(prebuiltSelections) + len(tail))
+		out.WriteString(head)
+		out.Write(prebuiltSelections)
+		out.WriteString(tail)
+		return out.String(), nil
 	}
-	return strings.NewReplacer(tokens...).Replace(testsPageTemplate), nil
+	out.Grow(len(head) + len(rawTests) + len(rawFiles) + len(moveKeysJSON) + extraEscBytes + len(tail) + 64)
+	out.WriteString(head)
+	out.WriteString(`{"testData":`)
+	writeHTMLEscapedJSON(&out, rawTests)
+	out.WriteString(`,"allFiles":`)
+	writeHTMLEscapedJSON(&out, rawFiles)
+	out.WriteString(`,"moveKeys":`)
+	out.Write(moveKeysJSON)
+	out.WriteByte('}')
+	out.WriteString(tail)
+	return out.String(), nil
 }
 
 // testsPageTemplate is the page; @@NAME@@ tokens and __PR_WEB__ are
@@ -506,19 +1102,41 @@ const {testData, allFiles, moveKeys} = JSON.parse(document.querySelector('#evide
 const view = document.querySelector('#view'), search = document.querySelector('#search');
 const next = document.querySelector('#next'), prev = document.querySelector('#prev');
 const results = document.querySelector('#results'), count = document.querySelector('#count');
-const moveSet = new Set(moveKeys.map(key => JSON.stringify(key)));
+const moveKey = (f, n) => ` + "`" + `${f}\0${n}` + "`" + `;
+const moveMap = new Map();
+for (const [f, n] of moveKeys) moveMap.set(moveKey(f, n), true);
+const moveList = moveMap.size ? testData.filter(t => moveMap.has(moveKey(t.file, t.name))).sort((a,b) => b.premerge - a.premerge) : [];
+const viewCache = {all: testData, files: allFiles, move: moveList};
+let hayReady = false;
+function ensureHay() {
+  if (hayReady) return;
+  for (const t of testData) t._q = ` + "`" + `${t.file || ''} ${t.name} ${t.area}` + "`" + `.toLowerCase();
+  for (const t of allFiles) t._q = ` + "`" + `${t.file || ''} ${t.name} ${t.area}` + "`" + `.toLowerCase();
+  hayReady = true;
+}
+function baseList(v) {
+  if (viewCache[v]) return viewCache[v];
+  let list = testData;
+  if (v === 'never') list = list.filter(t => t.outcomes.pass && !t.outcomes.fail);
+  else if (v === 'real') list = list.filter(t => t.signals.real).sort((a,b) => b.prs - a.prs || b.signals.real - a.signals.real);
+  else if (v === 'flaky') list = list.filter(t => t.signals.flaky).sort((a,b) => b.signals.flaky - a.signals.flaky || b.seconds - a.seconds);
+  else if (v === 'failed') list = list.filter(t => t.outcomes.fail).sort((a,b) => b.outcomes.fail - a.outcomes.fail);
+  viewCache[v] = list;
+  return list;
+}
 const nf = new Intl.NumberFormat('en', {maximumFractionDigits: 2});
 const labels = {real:'likely real', persistent:'repeat failure', flaky:'flaky', infra:'environment', unknown:'unclassified'};
-let pageIndex = 0;
+let pageIndex = 0, cachedView = '', cachedQuery = '', cachedList = null;
 function selected() {
-  const query = search.value.trim().toLowerCase();
-  let list = view.value === 'files' ? allFiles : testData;
-  if (view.value === 'never') list = list.filter(t => t.outcomes.pass && !t.outcomes.fail);
-  if (view.value === 'real') list = list.filter(t => t.signals.real).sort((a,b) => b.prs - a.prs || b.signals.real - a.signals.real);
-  if (view.value === 'flaky') list = list.filter(t => t.signals.flaky).sort((a,b) => b.signals.flaky - a.signals.flaky || b.seconds - a.seconds);
-  if (view.value === 'failed') list = list.filter(t => t.outcomes.fail).sort((a,b) => b.outcomes.fail - a.outcomes.fail);
-  if (view.value === 'move') list = list.filter(t => moveSet.has(JSON.stringify([t.file,t.name]))).sort((a,b) => b.premerge - a.premerge);
-  return query ? list.filter(t => ` + "`" + `${t.file || ''} ${t.name} ${t.area}` + "`" + `.toLowerCase().includes(query)) : list;
+  const v = view.value, query = search.value.trim().toLowerCase();
+  if (cachedList !== null && v === cachedView && query === cachedQuery) return cachedList;
+  let list = baseList(v);
+  if (query) {
+    ensureHay();
+    list = list.filter(t => t._q.includes(query));
+  }
+  cachedView = v; cachedQuery = query; cachedList = list;
+  return list;
 }
 function draw() {
   const list = selected(), start = pageIndex * 25;

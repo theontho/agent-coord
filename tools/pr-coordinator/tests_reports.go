@@ -21,6 +21,7 @@ import (
 	"io/fs"
 	"maps"
 	"math"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -205,7 +206,8 @@ func (c junitCase) MarshalJSON() ([]byte, error) {
 }
 
 func (c *junitCase) UnmarshalJSON(b []byte) error {
-	if parsed, end, ok := parseOneJUnitCaseFast(b, skipWS(b, 0), nil); ok && skipWS(b, end) == len(b) {
+	var scratch []byte
+	if parsed, end, ok := parseOneJUnitCaseFast(b, skipWS(b, 0), nil, &scratch); ok && skipWS(b, end) == len(b) {
 		*c = parsed
 		return nil
 	}
@@ -235,9 +237,58 @@ func skipWS(b []byte, i int) int {
 	return i
 }
 
-// scanSimpleJSONString scans a JSON string starting at b[i] == '"' that has no
-// backslash escapes or control characters.
-func scanSimpleJSONString(b []byte, i int) (raw []byte, next int, ok bool) {
+var pow10Tab = [10]float64{
+	1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9,
+}
+
+func parseSimplePositiveFloat(b []byte) (float64, bool) {
+	if len(b) == 0 || len(b) > 16 {
+		return 0, false
+	}
+	var mant uint64
+	frac := 0
+	seenDot := false
+	digits := 0
+	for _, c := range b {
+		if c >= '0' && c <= '9' {
+			mant = mant*10 + uint64(c-'0')
+			digits++
+			if seenDot {
+				frac++
+			}
+		} else if c == '.' && !seenDot {
+			seenDot = true
+		} else {
+			return 0, false
+		}
+	}
+	if digits == 0 || digits > 15 || frac >= len(pow10Tab) {
+		return 0, false
+	}
+	if frac == 0 {
+		return float64(mant), true
+	}
+	return float64(mant) / pow10Tab[frac], true
+}
+
+func hexNibble(c byte) (uint32, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return uint32(c - '0'), true
+	case c >= 'a' && c <= 'f':
+		return uint32(c-'a') + 10, true
+	case c >= 'A' && c <= 'F':
+		return uint32(c-'A') + 10, true
+	}
+	return 0, false
+}
+
+// scanJSONStringFast scans a JSON string starting at b[i] == '"'. Strings
+// without escapes return a zero-copy slice of b. Standard escapes (\", \\, \/,
+// \b, \f, \n, \r, \t, and non-surrogate \uXXXX) are decoded inline into
+// *scratch. Surrogate pairs and malformed escapes return ok=false so callers
+// fall back to encoding/json.
+func scanJSONStringFast(b []byte, i int, scratch *[]byte) (raw []byte, next int, ok bool) {
 	n := len(b)
 	if i >= n || b[i] != '"' {
 		return nil, i, false
@@ -249,10 +300,87 @@ func scanSimpleJSONString(b []byte, i int) (raw []byte, next int, ok bool) {
 		if c == '"' {
 			return b[start:i], i + 1, true
 		}
-		if c == '\\' || c < 0x20 {
+		if c == '\\' {
+			break
+		}
+		if c < 0x20 {
 			return nil, start - 1, false
 		}
 		i++
+	}
+	if i >= n {
+		return nil, start - 1, false
+	}
+	var buf []byte
+	var base int
+	if scratch != nil {
+		buf = *scratch
+		base = len(buf)
+	}
+	buf = append(buf, b[start:i]...)
+	for i < n {
+		c := b[i]
+		if c == '"' {
+			if scratch != nil {
+				*scratch = buf
+			}
+			return buf[base:], i + 1, true
+		}
+		if c < 0x20 {
+			return nil, start - 1, false
+		}
+		if c != '\\' {
+			seg := i
+			i++
+			for i < n && b[i] != '"' && b[i] != '\\' && b[i] >= 0x20 {
+				i++
+			}
+			buf = append(buf, b[seg:i]...)
+			continue
+		}
+		i++
+		if i >= n {
+			return nil, start - 1, false
+		}
+		switch b[i] {
+		case '"', '\\', '/':
+			buf = append(buf, b[i])
+			i++
+		case 'b':
+			buf = append(buf, '\b')
+			i++
+		case 'f':
+			buf = append(buf, '\f')
+			i++
+		case 'n':
+			buf = append(buf, '\n')
+			i++
+		case 'r':
+			buf = append(buf, '\r')
+			i++
+		case 't':
+			buf = append(buf, '\t')
+			i++
+		case 'u':
+			if i+5 > n {
+				return nil, start - 1, false
+			}
+			h0, ok0 := hexNibble(b[i+1])
+			h1, ok1 := hexNibble(b[i+2])
+			h2, ok2 := hexNibble(b[i+3])
+			h3, ok3 := hexNibble(b[i+4])
+			if !(ok0 && ok1 && ok2 && ok3) {
+				return nil, start - 1, false
+			}
+			r := (h0 << 12) | (h1 << 8) | (h2 << 4) | h3
+			if r >= 0xD800 && r <= 0xDFFF {
+				return nil, start - 1, false
+			}
+			buf = utf8.AppendRune(buf, rune(r))
+			i += 5
+		default:
+			return nil, start - 1, false
+		}
 	}
 	return nil, start - 1, false
 }
@@ -270,15 +398,19 @@ func internOutcome(b []byte) string {
 }
 
 // parseOneJUnitCaseFast parses [file, name, outcome, seconds, infra, fp]
-// directly from JSON bytes without reflection when strings have no escapes.
-func parseOneJUnitCaseFast(b []byte, i int, intern func([]byte) string) (c junitCase, next int, ok bool) {
+// directly from JSON bytes without reflection, decoding standard JSON string
+// escapes inline into *scratch.
+func parseOneJUnitCaseFast(b []byte, i int, intern func([]byte) string, scratch *[]byte) (c junitCase, next int, ok bool) {
 	n := len(b)
 	if i >= n || b[i] != '[' {
 		return c, i, false
 	}
+	if scratch != nil {
+		*scratch = (*scratch)[:0]
+	}
 	i = skipWS(b, i+1)
 
-	fileB, i, ok := scanSimpleJSONString(b, i)
+	fileB, i, ok := scanJSONStringFast(b, i, scratch)
 	if !ok {
 		return c, i, false
 	}
@@ -288,7 +420,7 @@ func parseOneJUnitCaseFast(b []byte, i int, intern func([]byte) string) (c junit
 	}
 	i = skipWS(b, i+1)
 
-	nameB, i, ok := scanSimpleJSONString(b, i)
+	nameB, i, ok := scanJSONStringFast(b, i, scratch)
 	if !ok {
 		return c, i, false
 	}
@@ -298,7 +430,7 @@ func parseOneJUnitCaseFast(b []byte, i int, intern func([]byte) string) (c junit
 	}
 	i = skipWS(b, i+1)
 
-	outcomeB, i, ok := scanSimpleJSONString(b, i)
+	outcomeB, i, ok := scanJSONStringFast(b, i, scratch)
 	if !ok {
 		return c, i, false
 	}
@@ -321,9 +453,13 @@ func parseOneJUnitCaseFast(b []byte, i int, intern func([]byte) string) (c junit
 	if i == numStart || b[numStart] == '+' || (b[numStart] == '0' && i-numStart > 1 && b[numStart+1] >= '0' && b[numStart+1] <= '9') {
 		return c, i, false
 	}
-	sec, err := strconv.ParseFloat(string(b[numStart:i]), 64)
-	if err != nil {
-		return c, i, false
+	sec, secOK := parseSimplePositiveFloat(b[numStart:i])
+	if !secOK {
+		var err error
+		sec, err = strconv.ParseFloat(string(b[numStart:i]), 64)
+		if err != nil {
+			return c, i, false
+		}
 	}
 	i = skipWS(b, i)
 	if i >= n || b[i] != ',' {
@@ -347,7 +483,7 @@ func parseOneJUnitCaseFast(b []byte, i int, intern func([]byte) string) (c junit
 	}
 	i = skipWS(b, i+1)
 
-	fpB, i, ok := scanSimpleJSONString(b, i)
+	fpB, i, ok := scanJSONStringFast(b, i, scratch)
 	if !ok {
 		return c, i, false
 	}
@@ -377,7 +513,10 @@ func parseOneJUnitCaseFast(b []byte, i int, intern func([]byte) string) (c junit
 // reusing *dst's backing array and interning repeated file/name strings.
 func parseJUnitCasesArray(raw []byte, dst *[]junitCase, intern func([]byte) string) error {
 	i := skipWS(raw, 0)
-	if i >= len(raw) || bytes.Equal(bytes.TrimSpace(raw[i:]), []byte("null")) {
+	if i >= len(raw) {
+		return io.ErrUnexpectedEOF
+	}
+	if i+4 <= len(raw) && string(raw[i:i+4]) == "null" && skipWS(raw, i+4) == len(raw) {
 		return nil
 	}
 	if raw[i] != '[' {
@@ -385,14 +524,18 @@ func parseJUnitCasesArray(raw []byte, dst *[]junitCase, intern func([]byte) stri
 	}
 	i = skipWS(raw, i+1)
 	if i < len(raw) && raw[i] == ']' {
+		if trail := skipWS(raw, i+1); trail != len(raw) {
+			return fmt.Errorf("unexpected trailing character %q after report tests array", raw[trail])
+		}
 		return nil
 	}
+	scratch := make([]byte, 0, 256)
 	for {
-		if c, next, ok := parseOneJUnitCaseFast(raw, i, intern); ok {
+		if c, next, ok := parseOneJUnitCaseFast(raw, i, intern, &scratch); ok {
 			*dst = append(*dst, c)
 			i = skipWS(raw, next)
 		} else {
-			// Fallback to encoding/json for escaped strings or error reporting.
+			// Fallback to encoding/json for surrogate pairs or error reporting.
 			dec := json.NewDecoder(bytes.NewReader(raw[i:]))
 			var elem json.RawMessage
 			if err := dec.Decode(&elem); err != nil {
@@ -417,6 +560,9 @@ func parseJUnitCasesArray(raw []byte, dst *[]junitCase, intern func([]byte) stri
 			continue
 		}
 		if raw[i] == ']' {
+			if trail := skipWS(raw, i+1); trail != len(raw) {
+				return fmt.Errorf("unexpected trailing character %q after report tests array", raw[trail])
+			}
 			return nil
 		}
 		return fmt.Errorf("unexpected character %q in report tests array", raw[i])
@@ -436,8 +582,269 @@ type junitReportMeta struct {
 	At          string
 }
 
-// streamReportsFile streams tests_inventory_reports.json one report at a time
-// so peak memory stays bounded even for large report files.
+// jsonBufReader streams JSON tokens directly off a bufio.Reader without
+// buffering entire arrays into intermediate json.RawMessage copies.
+type jsonBufReader struct {
+	br *bufio.Reader
+}
+
+func (r *jsonBufReader) skipWS() (byte, error) {
+	for {
+		c, err := r.br.ReadByte()
+		if err != nil {
+			return 0, err
+		}
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+			continue
+		}
+		_ = r.br.UnreadByte()
+		return c, nil
+	}
+}
+
+func (r *jsonBufReader) expectByte(want byte) error {
+	c, err := r.skipWS()
+	if err != nil {
+		return err
+	}
+	if c != want {
+		return fmt.Errorf("expected %q, got %q", want, c)
+	}
+	_, err = r.br.ReadByte()
+	return err
+}
+
+func (r *jsonBufReader) readRawString(dst []byte) ([]byte, error) {
+	c, err := r.br.ReadByte()
+	if err != nil {
+		return dst, err
+	}
+	if c != '"' {
+		return dst, fmt.Errorf("expected '\"', got %q", c)
+	}
+	dst = append(dst, '"')
+	escaped := false
+	for {
+		b, err := r.br.ReadByte()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return dst, io.ErrUnexpectedEOF
+			}
+			return dst, err
+		}
+		dst = append(dst, b)
+		if escaped {
+			escaped = false
+			continue
+		}
+		if b == '\\' {
+			escaped = true
+			continue
+		}
+		if b == '"' {
+			return dst, nil
+		}
+	}
+}
+
+func (r *jsonBufReader) readRawValue(dst []byte) ([]byte, error) {
+	c, err := r.skipWS()
+	if err != nil {
+		return dst, err
+	}
+	switch c {
+	case '"':
+		return r.readRawString(dst)
+	case '{', '[':
+		_, _ = r.br.ReadByte()
+		dst = append(dst, c)
+		depth := 1
+		for depth > 0 {
+			b, err := r.br.ReadByte()
+			if err != nil {
+				if errors.Is(err, io.EOF) {
+					return dst, io.ErrUnexpectedEOF
+				}
+				return dst, err
+			}
+			if b == '"' {
+				_ = r.br.UnreadByte()
+				dst, err = r.readRawString(dst)
+				if err != nil {
+					return dst, err
+				}
+				continue
+			}
+			dst = append(dst, b)
+			switch b {
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+			}
+		}
+		return dst, nil
+	default:
+		for {
+			b, err := r.br.ReadByte()
+			if err != nil {
+				if errors.Is(err, io.EOF) {
+					if len(dst) == 0 {
+						return dst, io.ErrUnexpectedEOF
+					}
+					return dst, nil
+				}
+				return dst, err
+			}
+			if b == ',' || b == '}' || b == ']' || b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+				_ = r.br.UnreadByte()
+				return dst, nil
+			}
+			dst = append(dst, b)
+		}
+	}
+}
+
+func (r *jsonBufReader) readString(rawBuf, strScratch *[]byte) (string, error) {
+	c, err := r.skipWS()
+	if err != nil {
+		return "", err
+	}
+	if c == 'n' {
+		raw, err := r.readRawValue((*rawBuf)[:0])
+		*rawBuf = raw
+		if err != nil {
+			return "", err
+		}
+		if string(raw) != "null" {
+			return "", fmt.Errorf("expected string or null, got %q", raw)
+		}
+		return "", nil
+	}
+	raw, err := r.readRawString((*rawBuf)[:0])
+	*rawBuf = raw
+	if err != nil {
+		return "", err
+	}
+	*strScratch = (*strScratch)[:0]
+	if dec, end, ok := scanJSONStringFast(raw, 0, strScratch); ok && end == len(raw) {
+		return string(dec), nil
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return "", err
+	}
+	return s, nil
+}
+
+func (r *jsonBufReader) readInt(rawBuf *[]byte) (int, error) {
+	raw, err := r.readRawValue((*rawBuf)[:0])
+	*rawBuf = raw
+	if err != nil {
+		return 0, err
+	}
+	if string(raw) == "null" {
+		return 0, nil
+	}
+	if v, err := strconv.Atoi(string(raw)); err == nil {
+		return v, nil
+	}
+	var v int
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return 0, err
+	}
+	return v, nil
+}
+
+func (r *jsonBufReader) streamCasesArray(dst *[]junitCase, intern func([]byte) string, strScratch, elemBuf *[]byte) error {
+	c, err := r.skipWS()
+	if err != nil {
+		return err
+	}
+	if c == 'n' {
+		raw, err := r.readRawValue((*elemBuf)[:0])
+		*elemBuf = raw
+		if err != nil {
+			return err
+		}
+		if string(raw) != "null" {
+			return fmt.Errorf("expected array or null for report tests, got %q", raw)
+		}
+		return nil
+	}
+	if c != '[' {
+		return errors.New("expected JSON array for report tests")
+	}
+	_, _ = r.br.ReadByte()
+	c, err = r.skipWS()
+	if err != nil {
+		return err
+	}
+	if c == ']' {
+		_, _ = r.br.ReadByte()
+		return nil
+	}
+	for {
+		// Fast path: parse the next tuple directly out of bufio.Reader's buffer
+		// with zero copying or intermediate json.RawMessage buffering.
+		if r.br.Buffered() < 512 {
+			_, _ = r.br.Peek(4096)
+		}
+		parsedFast := false
+		if n := r.br.Buffered(); n > 0 {
+			if peek, _ := r.br.Peek(n); len(peek) > 0 {
+				if parsed, consumed, ok := parseOneJUnitCaseFast(peek, 0, intern, strScratch); ok {
+					_, _ = r.br.Discard(consumed)
+					*dst = append(*dst, parsed)
+					parsedFast = true
+				}
+			}
+		}
+		if !parsedFast {
+			raw, err := r.readRawValue((*elemBuf)[:0])
+			*elemBuf = raw
+			if err != nil {
+				return err
+			}
+			if parsed, end, ok := parseOneJUnitCaseFast(raw, 0, intern, strScratch); ok && skipWS(raw, end) == len(raw) {
+				*dst = append(*dst, parsed)
+			} else {
+				var parsed junitCase
+				if err := unmarshalJUnitCaseSlow(raw, &parsed); err != nil {
+					return err
+				}
+				if intern != nil {
+					parsed.File = intern([]byte(parsed.File))
+					parsed.Name = intern([]byte(parsed.Name))
+				}
+				*dst = append(*dst, parsed)
+			}
+		}
+		sep, err := r.skipWS()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return io.ErrUnexpectedEOF
+			}
+			return err
+		}
+		if sep == ',' {
+			_, _ = r.br.ReadByte()
+			if _, err := r.skipWS(); err != nil {
+				return err
+			}
+			continue
+		}
+		if sep == ']' {
+			_, _ = r.br.ReadByte()
+			return nil
+		}
+		return fmt.Errorf("unexpected character %q in report tests array", sep)
+	}
+}
+
+// streamReportsFile streams tests_inventory_reports.json one report at a time,
+// decoding "tests" tuples directly off a bufio.Reader without intermediate
+// json.RawMessage copies so peak memory and CPU stay bounded on large files.
 func streamReportsFile(path string, onReport func(meta junitReportMeta, cases []junitCase) error) (from, to string, sources []reportSource, err error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -447,17 +854,30 @@ func streamReportsFile(path string, onReport func(meta junitReportMeta, cases []
 		return "", "", nil, err
 	}
 	defer f.Close()
-	dec := json.NewDecoder(bufio.NewReaderSize(f, 256*1024))
-	tok, err := dec.Token()
+	jr := &jsonBufReader{br: bufio.NewReaderSize(f, 256*1024)}
+	rawBuf := make([]byte, 0, 1024)
+	strScratch := make([]byte, 0, 256)
+	c, err := jr.skipWS()
 	if err != nil {
 		return "", "", nil, fmt.Errorf("%s: %w", path, err)
 	}
-	if tok == nil {
+	if c == 'n' {
+		raw, err := jr.readRawValue(rawBuf[:0])
+		if err != nil || string(raw) != "null" {
+			return "", "", nil, fmt.Errorf("%s: expected JSON object", path)
+		}
+		if trail, err := jr.skipWS(); err == nil {
+			return "", "", nil, fmt.Errorf("%s: unexpected trailing %q", path, trail)
+		} else if !errors.Is(err, io.EOF) {
+			return "", "", nil, fmt.Errorf("%s: %w", path, err)
+		}
 		return "", "", nil, nil
 	}
-	if d, ok := tok.(json.Delim); !ok || d != '{' {
+	if c != '{' {
 		return "", "", nil, fmt.Errorf("%s: expected JSON object", path)
 	}
+	_, _ = jr.br.ReadByte()
+
 	internMap := map[string]string{}
 	intern := func(b []byte) string {
 		if s, ok := internMap[string(b)]; ok {
@@ -468,108 +888,171 @@ func streamReportsFile(path string, onReport func(meta junitReportMeta, cases []
 		return s
 	}
 	casesBuf := make([]junitCase, 0, 4096)
-	for dec.More() {
-		keyTok, err := dec.Token()
+
+	c, err = jr.skipWS()
+	if err != nil {
+		return "", "", nil, fmt.Errorf("%s: %w", path, err)
+	}
+	if c == '}' {
+		_, _ = jr.br.ReadByte()
+		return from, to, sources, nil
+	}
+	for {
+		key, err := jr.readString(&rawBuf, &strScratch)
 		if err != nil {
 			return "", "", nil, fmt.Errorf("%s: %w", path, err)
 		}
-		key, _ := keyTok.(string)
+		if err := jr.expectByte(':'); err != nil {
+			return "", "", nil, fmt.Errorf("%s: %w", path, err)
+		}
 		switch key {
 		case "from":
-			if err := dec.Decode(&from); err != nil {
-				return "", "", nil, fmt.Errorf("%s: %w", path, err)
-			}
+			from, err = jr.readString(&rawBuf, &strScratch)
 		case "to":
-			if err := dec.Decode(&to); err != nil {
-				return "", "", nil, fmt.Errorf("%s: %w", path, err)
-			}
+			to, err = jr.readString(&rawBuf, &strScratch)
 		case "sources":
-			if err := dec.Decode(&sources); err != nil {
-				return "", "", nil, fmt.Errorf("%s: %w", path, err)
+			var raw []byte
+			raw, err = jr.readRawValue(rawBuf[:0])
+			rawBuf = raw
+			if err == nil {
+				err = json.Unmarshal(raw, &sources)
 			}
 		case "reports":
-			rtok, err := dec.Token()
+			var rc byte
+			rc, err = jr.skipWS()
 			if err != nil {
 				return "", "", nil, fmt.Errorf("%s: %w", path, err)
 			}
-			if rtok == nil {
-				continue
+			if rc == 'n' {
+				var raw []byte
+				raw, err = jr.readRawValue(rawBuf[:0])
+				rawBuf = raw
+				if err == nil && string(raw) != "null" {
+					err = errors.New("expected reports array")
+				}
+				break
 			}
-			if d, ok := rtok.(json.Delim); !ok || d != '[' {
+			if rc != '[' {
 				return "", "", nil, fmt.Errorf("%s: expected reports array", path)
 			}
-			for dec.More() {
-				otok, err := dec.Token()
+			_, _ = jr.br.ReadByte()
+			rc, err = jr.skipWS()
+			if err != nil {
+				return "", "", nil, fmt.Errorf("%s: %w", path, err)
+			}
+			if rc == ']' {
+				_, _ = jr.br.ReadByte()
+				break
+			}
+			for {
+				if err := jr.expectByte('{'); err != nil {
+					return "", "", nil, fmt.Errorf("%s: expected report object: %w", path, err)
+				}
+				var meta junitReportMeta
+				casesBuf = casesBuf[:0]
+				oc, err := jr.skipWS()
 				if err != nil {
 					return "", "", nil, fmt.Errorf("%s: %w", path, err)
 				}
-				if d, ok := otok.(json.Delim); !ok || d != '{' {
-					return "", "", nil, fmt.Errorf("%s: expected report object", path)
-				}
-				var meta junitReportMeta
-				var rawTests json.RawMessage
-				for dec.More() {
-					rkTok, err := dec.Token()
-					if err != nil {
-						return "", "", nil, fmt.Errorf("%s: %w", path, err)
-					}
-					rk, _ := rkTok.(string)
-					switch rk {
-					case "id":
-						err = dec.Decode(&meta.ID)
-					case "run":
-						err = dec.Decode(&meta.Run)
-					case "source":
-						err = dec.Decode(&meta.Source)
-					case "stage":
-						err = dec.Decode(&meta.Stage)
-					case "lane":
-						err = dec.Decode(&meta.Lane)
-					case "sha":
-						err = dec.Decode(&meta.SHA)
-					case "observed_sha":
-						err = dec.Decode(&meta.ObservedSHA)
-					case "pr":
-						err = dec.Decode(&meta.PR)
-					case "at":
-						err = dec.Decode(&meta.At)
-					case "tests":
-						err = dec.Decode(&rawTests)
-					default:
-						var discard json.RawMessage
-						err = dec.Decode(&discard)
-					}
-					if err != nil {
-						return "", "", nil, fmt.Errorf("%s: %w", path, err)
-					}
-				}
-				if _, err := dec.Token(); err != nil { // closing '}'
-					return "", "", nil, fmt.Errorf("%s: %w", path, err)
-				}
-				casesBuf = casesBuf[:0]
-				if len(rawTests) > 0 {
-					if err := parseJUnitCasesArray(rawTests, &casesBuf, intern); err != nil {
-						return "", "", nil, fmt.Errorf("%s: %w", path, err)
+				if oc == '}' {
+					_, _ = jr.br.ReadByte()
+				} else {
+					for {
+						rk, err := jr.readString(&rawBuf, &strScratch)
+						if err != nil {
+							return "", "", nil, fmt.Errorf("%s: %w", path, err)
+						}
+						if err := jr.expectByte(':'); err != nil {
+							return "", "", nil, fmt.Errorf("%s: %w", path, err)
+						}
+						switch rk {
+						case "id":
+							meta.ID, err = jr.readString(&rawBuf, &strScratch)
+						case "run":
+							meta.Run, err = jr.readString(&rawBuf, &strScratch)
+						case "source":
+							meta.Source, err = jr.readString(&rawBuf, &strScratch)
+						case "stage":
+							meta.Stage, err = jr.readString(&rawBuf, &strScratch)
+						case "lane":
+							meta.Lane, err = jr.readString(&rawBuf, &strScratch)
+						case "sha":
+							meta.SHA, err = jr.readString(&rawBuf, &strScratch)
+						case "observed_sha":
+							meta.ObservedSHA, err = jr.readString(&rawBuf, &strScratch)
+						case "pr":
+							meta.PR, err = jr.readInt(&rawBuf)
+						case "at":
+							meta.At, err = jr.readString(&rawBuf, &strScratch)
+						case "tests":
+							err = jr.streamCasesArray(&casesBuf, intern, &strScratch, &rawBuf)
+						default:
+							var raw []byte
+							raw, err = jr.readRawValue(rawBuf[:0])
+							rawBuf = raw
+						}
+						if err != nil {
+							return "", "", nil, fmt.Errorf("%s: %w", path, err)
+						}
+						oc, err = jr.skipWS()
+						if err != nil {
+							return "", "", nil, fmt.Errorf("%s: %w", path, err)
+						}
+						if oc == ',' {
+							_, _ = jr.br.ReadByte()
+							continue
+						}
+						if oc == '}' {
+							_, _ = jr.br.ReadByte()
+							break
+						}
+						return "", "", nil, fmt.Errorf("%s: unexpected %q in report object", path, oc)
 					}
 				}
 				if err := onReport(meta, casesBuf); err != nil {
 					return "", "", nil, err
 				}
-			}
-			if _, err := dec.Token(); err != nil { // closing ']'
-				return "", "", nil, fmt.Errorf("%s: %w", path, err)
+				rc, err = jr.skipWS()
+				if err != nil {
+					return "", "", nil, fmt.Errorf("%s: %w", path, err)
+				}
+				if rc == ',' {
+					_, _ = jr.br.ReadByte()
+					continue
+				}
+				if rc == ']' {
+					_, _ = jr.br.ReadByte()
+					break
+				}
+				return "", "", nil, fmt.Errorf("%s: unexpected %q in reports array", path, rc)
 			}
 		default:
-			var discard json.RawMessage
-			if err := dec.Decode(&discard); err != nil {
+			var raw []byte
+			raw, err = jr.readRawValue(rawBuf[:0])
+			rawBuf = raw
+		}
+		if err != nil {
+			return "", "", nil, fmt.Errorf("%s: %w", path, err)
+		}
+		c, err = jr.skipWS()
+		if err != nil {
+			return "", "", nil, fmt.Errorf("%s: %w", path, err)
+		}
+		if c == ',' {
+			_, _ = jr.br.ReadByte()
+			continue
+		}
+		if c == '}' {
+			_, _ = jr.br.ReadByte()
+			if trail, err := jr.skipWS(); err == nil {
+				return "", "", nil, fmt.Errorf("%s: unexpected trailing %q", path, trail)
+			} else if !errors.Is(err, io.EOF) {
 				return "", "", nil, fmt.Errorf("%s: %w", path, err)
 			}
+			return from, to, sources, nil
 		}
+		return "", "", nil, fmt.Errorf("%s: unexpected %q in reports root", path, c)
 	}
-	if _, err := dec.Token(); err != nil { // closing '}'
-		return "", "", nil, fmt.Errorf("%s: %w", path, err)
-	}
-	return from, to, sources, nil
 }
 
 // junitReport is one JUnit report: a hosted artifact or a local XML file.
@@ -733,6 +1216,13 @@ func saveRawJSON(path string, raw []byte) error {
 	return state.WriteFileAtomic(path, raw)
 }
 
+func saveRawCacheJSON(path string, raw []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	return state.WriteFileAtomicNoSync(path, raw, 0o644)
+}
+
 // readReports reads the reports snapshot (empty when there is none).
 func readReports() (reportsSnapshot, error) {
 	var r reportsSnapshot
@@ -779,9 +1269,23 @@ func latin1Reader(r io.Reader) (io.Reader, error) {
 
 // parseJUnit reads the test cases of a JUnit XML report.
 func (tp *testsPolicy) parseJUnit(data []byte) ([]junitCase, error) {
-	if len(data) > maxJUnitXML || xmlDoctypeRe.Match(data) {
+	if len(data) > maxJUnitXML {
 		return nil, errors.New("oversized XML or unsupported document type")
 	}
+	if bytes.Contains(data, []byte("<!")) && xmlDoctypeRe.Match(data) {
+		return nil, errors.New("oversized XML or unsupported document type")
+	}
+	if utf8.Valid(data) && !bytes.Contains(data, []byte("<![CDATA[")) && !bytes.Contains(data, []byte("xmlns")) {
+		if cases, ok, err := tp.parseJUnitFast(data); err != nil {
+			return nil, err
+		} else if ok {
+			return cases, nil
+		}
+	}
+	return tp.parseJUnitXML(data)
+}
+
+func (tp *testsPolicy) parseJUnitXML(data []byte) ([]junitCase, error) {
 	dec := xml.NewDecoder(bytes.NewReader(data))
 	dec.CharsetReader = func(label string, input io.Reader) (io.Reader, error) {
 		switch strings.ToLower(label) {
@@ -817,6 +1321,621 @@ func (tp *testsPolicy) parseJUnit(data []byte) ([]junitCase, error) {
 			cases = append(cases, c)
 		}
 	}
+}
+
+type junitClassMemo struct {
+	matched   bool
+	file      string
+	testClass string
+}
+
+func xmlIsSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+func xmlSkipSpace(b []byte, i int) int {
+	for i < len(b) && xmlIsSpace(b[i]) {
+		i++
+	}
+	return i
+}
+
+// xmlScanName scans an XML tag or attribute name without namespaces (':').
+func xmlScanName(b []byte, i int) (name []byte, next int, ok bool) {
+	start := i
+	for i < len(b) {
+		c := b[i]
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '>' || c == '/' || c == '=' || c == '?' {
+			break
+		}
+		if c == ':' || c == '<' || c == '"' || c == '\'' {
+			return nil, i, false
+		}
+		i++
+	}
+	if i == start {
+		return nil, i, false
+	}
+	return b[start:i], i, true
+}
+
+// unescapeXMLBytes decodes standard XML entities (&amp;, &lt;, &gt;, &quot;,
+// &apos;, &#N;, &#xH;) into dst[:0]. Returns src unchanged when no '&' exists.
+// Returns ok=false on unknown or malformed entities so callers fall back to encoding/xml.
+func unescapeXMLBytes(src, dst []byte) ([]byte, bool) {
+	amp := bytes.IndexByte(src, '&')
+	if amp < 0 {
+		return src, true
+	}
+	out := append(dst[:0], src[:amp]...)
+	i := amp
+	n := len(src)
+	for i < n {
+		if src[i] != '&' {
+			nextAmp := bytes.IndexByte(src[i:], '&')
+			if nextAmp < 0 {
+				out = append(out, src[i:]...)
+				return out, true
+			}
+			out = append(out, src[i:i+nextAmp]...)
+			i += nextAmp
+		}
+		semi := bytes.IndexByte(src[i+1:min(n, i+16)], ';')
+		if semi <= 0 {
+			return nil, false
+		}
+		ent := src[i+1 : i+1+semi]
+		switch string(ent) {
+		case "amp":
+			out = append(out, '&')
+		case "lt":
+			out = append(out, '<')
+		case "gt":
+			out = append(out, '>')
+		case "quot":
+			out = append(out, '"')
+		case "apos":
+			out = append(out, '\'')
+		default:
+			if ent[0] != '#' || len(ent) < 2 {
+				return nil, false
+			}
+			var val uint64
+			var err error
+			if ent[1] == 'x' || ent[1] == 'X' {
+				if len(ent) < 3 {
+					return nil, false
+				}
+				val, err = strconv.ParseUint(string(ent[2:]), 16, 32)
+			} else {
+				val, err = strconv.ParseUint(string(ent[1:]), 10, 32)
+			}
+			if err != nil || val == 0 || val > utf8.MaxRune || (val >= 0xD800 && val <= 0xDFFF) {
+				return nil, false
+			}
+			out = utf8.AppendRune(out, rune(val))
+		}
+		i += semi + 2
+	}
+	return out, true
+}
+
+// xmlScanAttrs parses attributes of an open tag starting after its tag name.
+// Calls onAttr for each attribute and returns the index right after '>' or '/>'.
+func xmlScanAttrs(b []byte, i int, onAttr func(name, val []byte)) (next int, selfClose bool, ok bool) {
+	n := len(b)
+	for {
+		i = xmlSkipSpace(b, i)
+		if i >= n {
+			return 0, false, false
+		}
+		if b[i] == '>' {
+			return i + 1, false, true
+		}
+		if b[i] == '/' {
+			if i+1 < n && b[i+1] == '>' {
+				return i + 2, true, true
+			}
+			return 0, false, false
+		}
+		name, j, nameOK := xmlScanName(b, i)
+		if !nameOK {
+			return 0, false, false
+		}
+		j = xmlSkipSpace(b, j)
+		if j >= n || b[j] != '=' {
+			return 0, false, false
+		}
+		j = xmlSkipSpace(b, j+1)
+		if j >= n || (b[j] != '"' && b[j] != '\'') {
+			return 0, false, false
+		}
+		quote := b[j]
+		j++
+		valStart := j
+		for j < n && b[j] != quote {
+			c := b[j]
+			if c == '<' || c == '\r' || c == '\n' || c == '\t' {
+				return 0, false, false
+			}
+			j++
+		}
+		if j >= n {
+			return 0, false, false
+		}
+		if onAttr != nil {
+			onAttr(name, b[valStart:j])
+		}
+		i = j + 1
+	}
+}
+
+// xmlDeclUTF8OK verifies that an <?xml ...?> declaration either has no
+// encoding attribute or names UTF-8/ASCII.
+func xmlDeclUTF8OK(pi []byte) bool {
+	if len(pi) < 3 || !bytes.EqualFold(pi[:3], []byte("xml")) {
+		return true
+	}
+	if len(pi) > 3 && !xmlIsSpace(pi[3]) {
+		return true
+	}
+	lower := bytes.ToLower(pi)
+	idx := bytes.Index(lower, []byte("encoding"))
+	if idx < 0 {
+		return true
+	}
+	j := xmlSkipSpace(lower, idx+len("encoding"))
+	if j >= len(lower) || lower[j] != '=' {
+		return false
+	}
+	j = xmlSkipSpace(lower, j+1)
+	if j >= len(lower) || (lower[j] != '"' && lower[j] != '\'') {
+		return false
+	}
+	q := lower[j]
+	j++
+	end := bytes.IndexByte(lower[j:], q)
+	if end < 0 {
+		return false
+	}
+	switch string(lower[j : j+end]) {
+	case "utf-8", "utf8", "us-ascii", "ascii":
+		return true
+	}
+	return false
+}
+
+// parseCaseSecondsBytes parses a testcase time attribute without allocating
+// for common decimal values, matching caseSeconds bit-for-bit.
+func parseCaseSecondsBytes(raw []byte) float64 {
+	start := 0
+	end := len(raw)
+	for start < end && xmlIsSpace(raw[start]) {
+		start++
+	}
+	for end > start && xmlIsSpace(raw[end-1]) {
+		end--
+	}
+	b := raw[start:end]
+	if len(b) == 0 {
+		return 0
+	}
+	if b[0] == '-' {
+		return 0
+	}
+	var scaled uint64
+	seenDot := false
+	fracDigits := 0
+	totalDigits := 0
+	var digit5 byte
+	restNonZero := false
+	for _, c := range b {
+		if c >= '0' && c <= '9' {
+			totalDigits++
+			if totalDigits > 15 {
+				return caseSeconds(string(b))
+			}
+			if !seenDot {
+				scaled = scaled*10 + uint64(c-'0')
+			} else {
+				fracDigits++
+				if fracDigits <= 4 {
+					scaled = scaled*10 + uint64(c-'0')
+				} else if fracDigits == 5 {
+					digit5 = c
+				} else if c != '0' {
+					restNonZero = true
+				}
+			}
+		} else if c == '.' && !seenDot {
+			seenDot = true
+		} else {
+			return caseSeconds(string(b))
+		}
+	}
+	if totalDigits == 0 {
+		return 0
+	}
+	if fracDigits <= 4 {
+		if scaled == 0 {
+			return 0
+		}
+		if fracDigits == 0 {
+			return float64(scaled)
+		}
+		return float64(scaled) / pow10Tab[fracDigits]
+	}
+	if digit5 == '5' && !restNonZero {
+		return caseSeconds(string(b))
+	}
+	if digit5 >= '5' {
+		scaled++
+	}
+	if scaled == 0 {
+		return 0
+	}
+	return float64(scaled) / 10000.0
+}
+
+// parseJUnitFast parses standard UTF-8 pytest JUnit XML without encoding/xml
+// reflection, memoizing classname regex lookups. On any unsupported XML
+// construct or malformed input it returns ok=false so parseJUnit falls back
+// to encoding/xml.
+func (tp *testsPolicy) parseJUnitFast(data []byte) ([]junitCase, bool, error) {
+	b := bytes.TrimPrefix(data, utf8BOM)
+	n := len(b)
+	i := 0
+	var stackBuf [32][]byte
+	stack := stackBuf[:0]
+	classMemo := make(map[string]junitClassMemo, 128)
+	fileMemo := make(map[string]bool, 64)
+	cases := make([]junitCase, 0, min(65536, max(16, n/128)))
+	unesc1 := make([]byte, 0, 256)
+	unesc2 := make([]byte, 0, 256)
+	unesc3 := make([]byte, 0, 256)
+
+	for i < n {
+		lt := bytes.IndexByte(b[i:], '<')
+		if lt < 0 {
+			if bytes.IndexByte(b[i:], '&') >= 0 {
+				return nil, false, nil
+			}
+			break
+		}
+		if lt > 0 && bytes.IndexByte(b[i:i+lt], '&') >= 0 {
+			return nil, false, nil
+		}
+		i += lt
+		if i+1 >= n {
+			return nil, false, nil
+		}
+		switch b[i+1] {
+		case '?':
+			end := bytes.Index(b[i+2:], []byte("?>"))
+			if end < 0 {
+				return nil, false, nil
+			}
+			if !xmlDeclUTF8OK(b[i+2 : i+2+end]) {
+				return nil, false, nil
+			}
+			i += end + 4
+		case '!':
+			if i+4 <= n && b[i+2] == '-' && b[i+3] == '-' {
+				end := bytes.Index(b[i+4:], []byte("-->"))
+				if end < 0 || bytes.Contains(b[i+4:i+4+end], []byte("--")) {
+					return nil, false, nil
+				}
+				i += end + 7
+				continue
+			}
+			return nil, false, nil
+		case '/':
+			tag, j, ok := xmlScanName(b, i+2)
+			if !ok {
+				return nil, false, nil
+			}
+			j = xmlSkipSpace(b, j)
+			if j >= n || b[j] != '>' {
+				return nil, false, nil
+			}
+			if len(stack) == 0 || !bytes.Equal(stack[len(stack)-1], tag) {
+				return nil, false, nil
+			}
+			stack = stack[:len(stack)-1]
+			i = j + 1
+		default:
+			tag, j, ok := xmlScanName(b, i+1)
+			if !ok {
+				return nil, false, nil
+			}
+			if string(tag) != "testcase" {
+				next, selfClose, ok := xmlScanAttrs(b, j, nil)
+				if !ok {
+					return nil, false, nil
+				}
+				if !selfClose {
+					stack = append(stack, tag)
+				}
+				i = next
+				continue
+			}
+
+			// Parse <testcase ...>
+			var rawClass, rawFile, rawName, rawTime []byte
+			next, selfClose, ok := xmlScanAttrs(b, j, func(k, v []byte) {
+				switch string(k) {
+				case "classname":
+					rawClass = v
+				case "file":
+					rawFile = v
+				case "name":
+					rawName = v
+				case "time":
+					rawTime = v
+				}
+			})
+			if !ok {
+				return nil, false, nil
+			}
+			i = next
+
+			var hasFail, hasSkipped bool
+			var failMsg, failText []byte
+			if !selfClose {
+				// Scan child elements inside <testcase> until </testcase>.
+				for {
+					clt := bytes.IndexByte(b[i:], '<')
+					if clt < 0 {
+						return nil, false, nil
+					}
+					if clt > 0 && bytes.IndexByte(b[i:i+clt], '&') >= 0 {
+						return nil, false, nil
+					}
+					i += clt
+					if i+1 >= n {
+						return nil, false, nil
+					}
+					if b[i+1] == '!' {
+						if i+4 <= n && b[i+2] == '-' && b[i+3] == '-' {
+							end := bytes.Index(b[i+4:], []byte("-->"))
+							if end < 0 || bytes.Contains(b[i+4:i+4+end], []byte("--")) {
+								return nil, false, nil
+							}
+							i += end + 7
+							continue
+						}
+						return nil, false, nil
+					}
+					if b[i+1] == '/' {
+						ctag, cj, ok := xmlScanName(b, i+2)
+						if !ok {
+							return nil, false, nil
+						}
+						cj = xmlSkipSpace(b, cj)
+						if cj >= n || b[cj] != '>' || string(ctag) != "testcase" {
+							return nil, false, nil
+						}
+						i = cj + 1
+						break
+					}
+					if b[i+1] == '?' {
+						end := bytes.Index(b[i+2:], []byte("?>"))
+						if end < 0 {
+							return nil, false, nil
+						}
+						i += end + 4
+						continue
+					}
+					ctag, cj, ok := xmlScanName(b, i+1)
+					if !ok {
+						return nil, false, nil
+					}
+					isFailTag := string(ctag) == "failure" || string(ctag) == "error"
+					if string(ctag) == "skipped" {
+						hasSkipped = true
+					}
+					var rawMsg []byte
+					cnext, cself, ok := xmlScanAttrs(b, cj, func(k, v []byte) {
+						if isFailTag && string(k) == "message" {
+							rawMsg = v
+						}
+					})
+					if !ok {
+						return nil, false, nil
+					}
+					i = cnext
+					var bodyRaw []byte
+					if !cself {
+						if isFailTag {
+							// Expect plain chardata up to matching </failure> or </error>.
+							endLT := bytes.IndexByte(b[i:], '<')
+							if endLT < 0 {
+								return nil, false, nil
+							}
+							bodyRaw = b[i : i+endLT]
+							if bytes.IndexByte(bodyRaw, '\r') >= 0 {
+								return nil, false, nil
+							}
+							i += endLT
+							if i+2 >= n || b[i+1] != '/' {
+								return nil, false, nil
+							}
+							closeTag, cend, ok := xmlScanName(b, i+2)
+							if !ok || !bytes.Equal(closeTag, ctag) {
+								return nil, false, nil
+							}
+							cend = xmlSkipSpace(b, cend)
+							if cend >= n || b[cend] != '>' {
+								return nil, false, nil
+							}
+							i = cend + 1
+						} else {
+							// Skip arbitrary non-failure child subtree (e.g. <skipped>, <system-out>, <properties>).
+							var subBuf [16][]byte
+							sub := append(subBuf[:0], ctag)
+							for len(sub) > 0 {
+								slt := bytes.IndexByte(b[i:], '<')
+								if slt < 0 {
+									return nil, false, nil
+								}
+								i += slt
+								if i+1 >= n {
+									return nil, false, nil
+								}
+								if b[i+1] == '!' {
+									if i+4 <= n && b[i+2] == '-' && b[i+3] == '-' {
+										end := bytes.Index(b[i+4:], []byte("-->"))
+										if end < 0 {
+											return nil, false, nil
+										}
+										i += end + 7
+										continue
+									}
+									return nil, false, nil
+								}
+								if b[i+1] == '/' {
+									stag, sj, ok := xmlScanName(b, i+2)
+									if !ok || !bytes.Equal(sub[len(sub)-1], stag) {
+										return nil, false, nil
+									}
+									sj = xmlSkipSpace(b, sj)
+									if sj >= n || b[sj] != '>' {
+										return nil, false, nil
+									}
+									sub = sub[:len(sub)-1]
+									i = sj + 1
+									continue
+								}
+								stag, sj, ok := xmlScanName(b, i+1)
+								if !ok {
+									return nil, false, nil
+								}
+								snext, sself, ok := xmlScanAttrs(b, sj, nil)
+								if !ok {
+									return nil, false, nil
+								}
+								if !sself {
+									sub = append(sub, stag)
+								}
+								i = snext
+							}
+						}
+					}
+					if isFailTag && !hasFail {
+						hasFail = true
+						failMsg = rawMsg
+						failText = bodyRaw
+					}
+				}
+			}
+
+			// Map testcase attributes to junitCase using classname memo.
+			cnBytes, ok := unescapeXMLBytes(rawClass, unesc1)
+			if !ok {
+				return nil, false, nil
+			}
+			var file, testClass string
+			entry, cached := classMemo[string(cnBytes)]
+			if !cached {
+				cnStr := string(cnBytes)
+				if m := tp.junitClass.FindStringSubmatch(cnStr); m != nil {
+					if len(m) != 3 {
+						return nil, false, errors.New("tests.junit_class_pattern must have two groups: module and class")
+					}
+					f := strings.ReplaceAll(m[1], ".", "/") + ".py"
+					if prefix := tp.cfg.JUnitPathPrefix; !strings.HasPrefix(f, prefix) {
+						f = prefix + f
+					}
+					entry = junitClassMemo{matched: true, file: f, testClass: m[2]}
+				}
+				classMemo[cnStr] = entry
+			}
+			if entry.matched {
+				file, testClass = entry.file, entry.testClass
+			} else if len(rawFile) > 0 {
+				fileBytes, ok := unescapeXMLBytes(rawFile, unesc2)
+				if !ok {
+					return nil, false, nil
+				}
+				rawPath := string(fileBytes)
+				if strings.IndexByte(rawPath, '\\') >= 0 {
+					rawPath = strings.ReplaceAll(rawPath, `\`, "/")
+				}
+				matched, ok := fileMemo[rawPath]
+				if !ok {
+					matched = tp.junitFile.MatchString(rawPath)
+					fileMemo[rawPath] = matched
+				}
+				if !matched {
+					continue
+				}
+				file = rawPath
+			} else {
+				continue
+			}
+
+			nameBytes, ok := unescapeXMLBytes(rawName, unesc2)
+			if !ok {
+				return nil, false, nil
+			}
+			if testClass == "" && len(nameBytes) == 0 {
+				continue
+			}
+			var fullName string
+			if testClass == "" {
+				fullName = string(nameBytes)
+			} else if len(nameBytes) == 0 {
+				fullName = testClass
+			} else {
+				fullName = testClass + "::" + string(nameBytes)
+			}
+
+			timeBytes, ok := unescapeXMLBytes(rawTime, unesc3)
+			if !ok {
+				return nil, false, nil
+			}
+			c := junitCase{
+				File:    file,
+				Name:    fullName,
+				Outcome: "pass",
+				Seconds: parseCaseSecondsBytes(timeBytes),
+			}
+			if hasFail {
+				msgBytes, ok := unescapeXMLBytes(failMsg, unesc1)
+				if !ok {
+					return nil, false, nil
+				}
+				txtBytes, ok := unescapeXMLBytes(failText, unesc2)
+				if !ok {
+					return nil, false, nil
+				}
+				msgStr := string(msgBytes)
+				txtStr := string(txtBytes)
+				text := msgStr + " " + txtStr
+				last := msgStr
+				if last == "" {
+					trimmed := strings.TrimSpace(text)
+					if nl := strings.LastIndexByte(trimmed, '\n'); nl >= 0 {
+						last = trimmed[nl+1:]
+					} else {
+						last = trimmed
+					}
+				}
+				if signature := failureIDRe.ReplaceAllLiteralString(strings.TrimSpace(last), "#"); signature != "" {
+					sum := sha256.Sum256([]byte(signature))
+					c.Fingerprint = hex.EncodeToString(sum[:])[:16]
+				}
+				c.Outcome, c.Infra = "fail", environmentFailureRe.MatchString(text)
+			} else if hasSkipped {
+				c.Outcome = "skip"
+			}
+			cases = append(cases, c)
+		}
+	}
+	if len(stack) != 0 {
+		return nil, false, nil
+	}
+	return cases, true, nil
 }
 
 // junitCase maps a testcase element to a test file and ID; ok is false for
@@ -928,15 +2047,206 @@ func readCached(path string, v any) (ok bool, err error) {
 	return err == nil, err
 }
 
+// readCachedCases decodes a cached <artifactID>.json file via
+// parseJUnitCasesArray without encoding/json reflection overhead.
+func readCachedCases(path string) ([]junitCase, bool, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	cases := []junitCase{}
+	internMap := map[string]string{}
+	intern := func(b []byte) string {
+		if s, ok := internMap[string(b)]; ok {
+			return s
+		}
+		s := string(b)
+		internMap[s] = s
+		return s
+	}
+	if err := parseJUnitCasesArray(data, &cases, intern); err != nil {
+		return nil, false, fmt.Errorf("%s: %w", path, err)
+	}
+	return cases, true, nil
+}
+
+// ghRESTClient reuses a persistent HTTP/2 client for GitHub REST artifact
+// listing and ZIP downloads while stripping Authorization on cross-host redirects.
+type ghRESTClient struct {
+	token  string
+	host   string
+	client *http.Client
+}
+
+type ghReportsSessionKey struct{}
+
+type ghReportsSession struct {
+	mu       sync.Mutex
+	inited   bool
+	api      *ghRESTClient // nil falls back to `gh api`
+	shardSem chan struct{}
+}
+
+func (s *ghReportsSession) getAPI(ctx context.Context) *ghRESTClient {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.inited {
+		s.api = newGHReportsClient(ctx)
+		s.inited = true
+	}
+	return s.api
+}
+
+func newGHReportsClient(ctx context.Context) *ghRESTClient {
+	// Fall back to `gh api` when tests mock app.Runner without pointing
+	// jobsAPIHost at a local HTTP test server.
+	if jobsAPIHost == "https://api.github.com" {
+		if _, isOS := app.Runner.(ExecRunner); !isOS {
+			return nil
+		}
+	}
+	r, err := runCaptureIn(ctx, []string{"gh", "auth", "token", "--hostname", "github.com"}, CmdOpts{Dir: P.Checkout})
+	if err != nil || r.Code != 0 {
+		return nil
+	}
+	tok := strings.TrimSpace(r.Stdout)
+	if tok == "" {
+		return nil
+	}
+	return &ghRESTClient{
+		token:  tok,
+		host:   strings.TrimRight(jobsAPIHost, "/"),
+		client: newGitHubHTTPClient(60 * time.Second),
+	}
+}
+
+func reportsSessionFromContext(ctx context.Context) *ghReportsSession {
+	if s, ok := ctx.Value(ghReportsSessionKey{}).(*ghReportsSession); ok && s != nil {
+		return s
+	}
+	return &ghReportsSession{
+		shardSem: make(chan struct{}, 8),
+	}
+}
+
+// get fetches path from the GitHub REST API with 429/5xx retry semantics
+// matching jobsAPI. Cross-origin redirects strip Authorization.
+func (c *ghRESTClient) get(ctx context.Context, path string) ([]byte, string, error) {
+	var lastErr error
+	var rateLimited bool
+	for attempt := 0; attempt < 3; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, "GET", c.host+path, nil)
+		if err != nil {
+			return nil, "", err
+		}
+		req.Header.Set("Accept", "application/vnd.github+json")
+		req.Header.Set("User-Agent", "pr-coordinator-tests-inventory")
+		req.Header.Set("Authorization", "Bearer "+c.token)
+		resp, err := c.client.Do(req)
+		var body []byte
+		if err == nil {
+			body, err = io.ReadAll(resp.Body)
+			resp.Body.Close()
+		}
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, "", ctx.Err()
+			}
+			lastErr = fmt.Errorf("GitHub API connection failed: %w", err)
+			if attempt < 2 {
+				if err := sleepContext(ctx, 250*time.Millisecond); err != nil {
+					return nil, "", err
+				}
+			}
+			continue
+		}
+		if resp.StatusCode == http.StatusOK {
+			return body, resp.Header.Get("Link"), nil
+		}
+		lastErr = fmt.Errorf("GitHub API HTTP %d", resp.StatusCode)
+		retryAfter := resp.Header.Get("Retry-After")
+		if resp.StatusCode == http.StatusTooManyRequests ||
+			(resp.StatusCode == http.StatusForbidden && strings.Contains(strings.ToLower(string(body)), "rate limit")) {
+			rateLimited = true
+		}
+		switch resp.StatusCode {
+		case 429, 502, 503, 504:
+		default:
+			if retryAfter == "" {
+				if rateLimited {
+					githubLimited()
+				}
+				return nil, "", lastErr
+			}
+		}
+		delay := 3 * time.Second
+		if n, err := strconv.ParseUint(retryAfter, 10, 64); err == nil || errors.Is(err, strconv.ErrRange) {
+			delay = time.Duration(min(n, 90)) * time.Second
+		}
+		if attempt < 2 {
+			if err := sleepContext(ctx, delay); err != nil {
+				return nil, "", err
+			}
+		}
+	}
+	if rateLimited {
+		githubLimited()
+	}
+	return nil, "", lastErr
+}
+
+func (c *ghRESTClient) listArtifacts(ctx context.Context, runID int64) ([]artifactRecord, error) {
+	endpoint := fmt.Sprintf("actions/runs/%d/artifacts", runID)
+	all := []artifactRecord{}
+	total := 0
+	for n, more := 1, true; more; n++ {
+		body, link, err := c.get(ctx, fmt.Sprintf("/repos/%s/%s?per_page=100&page=%d", P.Repo, endpoint, n))
+		if err != nil {
+			return nil, err
+		}
+		var page struct {
+			TotalCount int              `json:"total_count"`
+			Artifacts  []artifactRecord `json:"artifacts"`
+		}
+		if err := json.Unmarshal(body, &page); err != nil {
+			return nil, fmt.Errorf("GitHub API %s: %w", endpoint, err)
+		}
+		if n == 1 {
+			total = page.TotalCount
+		}
+		all = append(all, page.Artifacts...)
+		more = strings.Contains(link, `rel="next"`)
+	}
+	if len(all) < total {
+		return nil, &incompleteError{endpoint, len(all), total}
+	}
+	return all, nil
+}
+
 // artifactIndex lists (or reads the cached list of) a run attempt's test
 // artifacts.
-func (tp *testsPolicy) artifactIndex(ctx context.Context, runID int64, attempt int, fetch bool) ([]artifactRecord, error) {
+func (tp *testsPolicy) artifactIndex(ctx context.Context, sess *ghReportsSession, runID int64, attempt int, fetch bool) ([]artifactRecord, error) {
 	path := filepath.Join(testsReportsCacheDir(), fmt.Sprintf("index-%d-%d.json", runID, attempt))
 	var index []artifactRecord
 	if ok, err := readCached(path, &index); ok || err != nil || !fetch {
 		return index, err
 	}
-	all, err := ghRepoList[artifactRecord](ctx, fmt.Sprintf("actions/runs/%d/artifacts", runID), "artifacts")
+	var (
+		all []artifactRecord
+		err error
+	)
+	var api *ghRESTClient
+	if sess != nil {
+		api = sess.getAPI(ctx)
+	}
+	if api != nil {
+		all, err = api.listArtifacts(ctx, runID)
+	} else {
+		all, err = ghRepoList[artifactRecord](ctx, fmt.Sprintf("actions/runs/%d/artifacts", runID), "artifacts")
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -946,14 +2256,16 @@ func (tp *testsPolicy) artifactIndex(ctx context.Context, runID int64, attempt i
 			index = append(index, a)
 		}
 	}
-	return index, saveCompactJSON(path, index)
+	return index, saveCacheJSON(path, index)
 }
 
-// hostedReports downloads (or reuses) the JUnit artifacts of a run.
+// hostedReports downloads (or reuses) the JUnit artifacts of a run in parallel
+// while preserving deterministic artifact order.
 func (tp *testsPolicy) hostedReports(ctx context.Context, run *actionsRun) ([]junitReport, error) {
+	sess := reportsSessionFromContext(ctx)
 	cache := testsReportsCacheDir()
 	attempt := run.RunAttempt
-	artifacts, err := tp.artifactIndex(ctx, run.ID, attempt, true)
+	artifacts, err := tp.artifactIndex(ctx, sess, run.ID, attempt, true)
 	if err != nil {
 		return nil, err
 	}
@@ -963,7 +2275,7 @@ func (tp *testsPolicy) hostedReports(ctx context.Context, run *actionsRun) ([]ju
 	}
 	// Reruns replace artifacts; keep earlier attempts' collected ones.
 	for prior := 1; prior < attempt; prior++ {
-		earlier, err := tp.artifactIndex(ctx, run.ID, prior, false)
+		earlier, err := tp.artifactIndex(ctx, sess, run.ID, prior, false)
 		if err != nil {
 			return nil, err
 		}
@@ -974,62 +2286,117 @@ func (tp *testsPolicy) hostedReports(ctx context.Context, run *actionsRun) ([]ju
 			}
 		}
 	}
-	reports := []junitReport{}
-	for _, a := range artifacts {
-		path := filepath.Join(cache, strconv.FormatInt(a.ID, 10)+".json")
-		var tests []junitCase
-		ok, err := readCached(path, &tests)
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			if a.Expired || a.SizeInBytes > maxJUnitXML {
-				continue
+	if len(artifacts) == 0 {
+		return []junitReport{}, nil
+	}
+	slotReports := make([]junitReport, len(artifacts))
+	slotValid := make([]bool, len(artifacts))
+	slotErrs := make([]error, len(artifacts))
+	runIDStr := strconv.FormatInt(run.ID, 10)
+	stage := run.hostedStage(tp.cfg)
+	prNum := run.prNumber()
+
+	subCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var wg sync.WaitGroup
+	for i, a := range artifacts {
+		wg.Add(1)
+		go func(i int, a artifactRecord) {
+			defer wg.Done()
+			if err := acquireSem(subCtx, sess.shardSem); err != nil {
+				slotErrs[i] = err
+				return
 			}
-			if tests, err = tp.downloadCases(ctx, a.ID); err != nil {
-				return nil, err
-			}
-			raw, err := junitCaseSlice(tests).MarshalJSON()
+			defer func() { <-sess.shardSem }()
+
+			path := filepath.Join(cache, strconv.FormatInt(a.ID, 10)+".json")
+			tests, ok, err := readCachedCases(path)
 			if err != nil {
-				return nil, fmt.Errorf("%s: %w", path, err)
+				slotErrs[i] = err
+				cancel()
+				return
 			}
-			if err := saveRawJSON(path, raw); err != nil {
-				return nil, err
+			if !ok {
+				if a.Expired || a.SizeInBytes > maxJUnitXML {
+					return
+				}
+				if tests, err = tp.downloadCases(subCtx, sess.getAPI(subCtx), a.ID); err != nil {
+					slotErrs[i] = err
+					cancel()
+					return
+				}
+				raw, err := junitCaseSlice(tests).MarshalJSON()
+				if err != nil {
+					slotErrs[i] = fmt.Errorf("%s: %w", path, err)
+					cancel()
+					return
+				}
+				if err := saveRawCacheJSON(path, raw); err != nil {
+					slotErrs[i] = err
+					cancel()
+					return
+				}
 			}
+			if len(tests) == 0 {
+				return
+			}
+			m := tp.artifact.FindStringSubmatch(a.Name)
+			if m == nil {
+				return
+			}
+			lane := a.Name
+			if len(m) > 1 && m[1] != "" {
+				lane = m[1]
+			}
+			slotReports[i] = junitReport{
+				ID: fmt.Sprintf("artifact:%d", a.ID), Run: runIDStr, Source: hostedSource,
+				Stage: stage, Lane: lane, SHA: run.HeadSHA, ObservedSHA: run.HeadSHA,
+				PR: prNum, At: a.CreatedAt, Tests: tests,
+			}
+			slotValid[i] = true
+		}(i, a)
+	}
+	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := pickFirstRealError(slotErrs); err != nil {
+		return nil, err
+	}
+	reports := make([]junitReport, 0, len(artifacts))
+	for i := range artifacts {
+		if slotValid[i] {
+			reports = append(reports, slotReports[i])
 		}
-		if len(tests) == 0 {
-			continue
-		}
-		m := tp.artifact.FindStringSubmatch(a.Name)
-		if m == nil {
-			continue
-		}
-		lane := a.Name
-		if len(m) > 1 && m[1] != "" {
-			lane = m[1]
-		}
-		reports = append(reports, junitReport{
-			ID: fmt.Sprintf("artifact:%d", a.ID), Run: strconv.FormatInt(run.ID, 10), Source: hostedSource,
-			Stage: run.hostedStage(tp.cfg), Lane: lane, SHA: run.HeadSHA, ObservedSHA: run.HeadSHA,
-			PR: run.prNumber(), At: a.CreatedAt, Tests: tests,
-		})
 	}
 	return reports, nil
 }
 
 // downloadCases downloads an artifact and parses its JUnit files.
-func (tp *testsPolicy) downloadCases(ctx context.Context, artifactID int64) ([]junitCase, error) {
-	r, err := runCaptureIn(ctx, GhArgv("api", fmt.Sprintf("repos/%s/actions/artifacts/%d/zip", P.Repo, artifactID)),
-		CmdOpts{Dir: P.Checkout, Timeout: 60 * time.Second})
-	if err == nil {
-		err = checkExit(r)
-	}
-	if err != nil {
-		return nil, err
-	}
-	archive, err := zip.NewReader(strings.NewReader(r.Stdout), int64(len(r.Stdout)))
-	if err != nil {
-		return nil, fmt.Errorf("artifact %d: %w", artifactID, err)
+func (tp *testsPolicy) downloadCases(ctx context.Context, api *ghRESTClient, artifactID int64) ([]junitCase, error) {
+	var archive *zip.Reader
+	if api != nil {
+		zipBytes, _, err := api.get(ctx, fmt.Sprintf("/repos/%s/actions/artifacts/%d/zip", P.Repo, artifactID))
+		if err != nil {
+			return nil, err
+		}
+		archive, err = zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
+		if err != nil {
+			return nil, fmt.Errorf("artifact %d: %w", artifactID, err)
+		}
+	} else {
+		r, err := runCaptureIn(ctx, GhArgv("api", fmt.Sprintf("repos/%s/actions/artifacts/%d/zip", P.Repo, artifactID)),
+			CmdOpts{Dir: P.Checkout, Timeout: 60 * time.Second})
+		if err == nil {
+			err = checkExit(r)
+		}
+		if err != nil {
+			return nil, err
+		}
+		archive, err = zip.NewReader(strings.NewReader(r.Stdout), int64(len(r.Stdout)))
+		if err != nil {
+			return nil, fmt.Errorf("artifact %d: %w", artifactID, err)
+		}
 	}
 	cases := []junitCase{}
 	for _, f := range archive.File {
@@ -1290,8 +2657,15 @@ func refreshReports(ctx context.Context, localOnly bool) error {
 	flushStdout()
 	hosted := make([][]junitReport, len(targets))
 	hostedErrors := make([]error, len(targets))
+	hostedCtx := ctx
+	if len(targets) > 0 {
+		sess := &ghReportsSession{
+			shardSem: make(chan struct{}, 12),
+		}
+		hostedCtx = context.WithValue(ctx, ghReportsSessionKey{}, sess)
+	}
 	if err := parallel(len(targets), 6, func(i int) error {
-		hosted[i], hostedErrors[i] = tp.hostedReports(ctx, &targets[i])
+		hosted[i], hostedErrors[i] = tp.hostedReports(hostedCtx, &targets[i])
 		return ctx.Err()
 	}); err != nil {
 		return err
