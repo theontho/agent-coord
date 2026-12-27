@@ -10,7 +10,6 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -231,44 +230,76 @@ type lifecyclePR struct {
 }
 
 func (c *lifecycleCache) Timelines(numbers []int) []lifecyclePR {
-	ttl := func(number int) int {
-		saved := c.data[fmt.Sprintf("pr:%d", number)]
-		var value ghPR
-		if saved != nil {
-			_ = json.Unmarshal(saved.Value, &value)
-		}
-		closed := lcTime(value.ClosedAt)
-		if timeSet(closed) && *closed > c.now-2*lifecycleModelDay {
-			for _, e := range value.Events {
-				if e.Typename == "PullRequestReview" && e.State == "" {
-					return 0
+	ttlOf := func(saved *lcRecord, value *ghPR) int {
+		if value != nil {
+			closed := lcTime(value.ClosedAt)
+			if timeSet(closed) && *closed > c.now-2*lifecycleModelDay {
+				for _, e := range value.Events {
+					if e.Typename == "PullRequestReview" && e.State == "" {
+						return 0
+					}
 				}
 			}
-		}
-		if timeSet(closed) && saved != nil && saved.At > *closed+600 {
-			return 7 * lifecycleModelDay
+			if timeSet(closed) && saved != nil && saved.At > *closed+600 {
+				return 7 * lifecycleModelDay
+			}
 		}
 		return 240
 	}
+
+	// Decode each cached ghPR at most once, marking keys used and separating fresh vs pending.
+	decoded := make([]*ghPR, len(numbers))
 	var pending []int
-	for _, n := range numbers {
-		if !c.fresh(fmt.Sprintf("pr:%d", n), ttl(n)) {
+	var pendingIdx []int
+	for i, n := range numbers {
+		key := fmt.Sprintf("pr:%d", n)
+		c.used[key] = true
+		saved := c.data[key]
+		var val *ghPR
+		if saved != nil && len(saved.Value) > 0 {
+			_ = json.Unmarshal(saved.Value, &val)
+		}
+		decoded[i] = val
+		if !c.fresh(key, ttlOf(saved, val)) {
 			pending = append(pending, n)
+			pendingIdx = append(pendingIdx, i)
 		}
 	}
-	first := map[string]*ghPRPage{}
-	for offset := 0; offset < len(pending); offset += 6 {
-		batch := pending[offset:min(offset+6, len(pending))]
-		cursors := make([]lifecycleCursor, len(batch))
-		for i, n := range batch {
-			cursors[i] = lifecycleCursor{n, ""}
+
+	// Fetch stale GraphQL batches in parallel with bounded concurrency.
+	numBatches := (len(pending) + 5) / 6
+	batchPages := make([]map[string]*ghPRPage, numBatches)
+	batchFailures := make([]string, numBatches)
+	if numBatches > 0 {
+		var wg sync.WaitGroup
+		sem := make(chan struct{}, 4)
+		for bi := range numBatches {
+			offset := bi * 6
+			batch := pending[offset:min(offset+6, len(pending))]
+			wg.Add(1)
+			go func(idx int, nums []int) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				cursors := make([]lifecycleCursor, len(nums))
+				for i, n := range nums {
+					cursors[i] = lifecycleCursor{n, ""}
+				}
+				batchPages[idx], batchFailures[idx] = lifecycleFetch(func() (map[string]*ghPRPage, error) {
+					return lifecycleGraphql(cursors)
+				})
+			}(bi, batch)
 		}
-		page, failure := lifecycleFetch(func() (map[string]*ghPRPage, error) { return lifecycleGraphql(cursors) })
-		if failure != "" {
-			c.errors = append(c.errors, "PR timelines: "+runePrefix(strings.TrimSpace(failure), 180))
-		}
-		maps.Copy(first, page)
+		wg.Wait()
 	}
+	first := make(map[string]*ghPRPage, len(pending))
+	for bi := range numBatches {
+		if batchFailures[bi] != "" {
+			c.errors = append(c.errors, "PR timelines: "+runePrefix(strings.TrimSpace(batchFailures[bi]), 180))
+		}
+		maps.Copy(first, batchPages[bi])
+	}
+
 	fetch := func(number int) (*ghPR, error) {
 		key := fmt.Sprintf("p%d", number)
 		page := first[key]
@@ -294,9 +325,53 @@ func (c *lifecycleCache) Timelines(numbers []int) []lifecyclePR {
 		}
 		return &pr, nil
 	}
+
+	// Resolve pagination and marshal newly fetched PRs with bounded concurrency.
+	type fetchResult struct {
+		pr      *ghPR
+		raw     json.RawMessage
+		failure string
+	}
+	fetched := make([]fetchResult, len(pending))
+	if len(pending) > 0 {
+		var wg sync.WaitGroup
+		sem := make(chan struct{}, 4)
+		for pi, n := range pending {
+			wg.Add(1)
+			go func(idx, number int) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				val, failure := lifecycleFetch(func() (*ghPR, error) { return fetch(number) })
+				var raw json.RawMessage
+				if failure == "" {
+					var err error
+					raw, err = state.Marshal(val)
+					if err != nil {
+						failure = err.Error()
+					}
+				}
+				fetched[idx] = fetchResult{pr: val, raw: raw, failure: failure}
+			}(pi, n)
+		}
+		wg.Wait()
+	}
+
+	for pi, n := range pending {
+		origIdx := pendingIdx[pi]
+		key := fmt.Sprintf("pr:%d", n)
+		res := fetched[pi]
+		if res.failure != "" {
+			c.errors = append(c.errors, fmt.Sprintf("%s: %s", key, runePrefix(strings.TrimSpace(res.failure), 180)))
+			continue
+		}
+		c.data[key] = &lcRecord{At: c.now, Value: res.raw}
+		decoded[origIdx] = res.pr
+	}
+
 	out := make([]lifecyclePR, len(numbers))
 	for i, n := range numbers {
-		out[i] = lifecyclePR{n, cacheGet(c, fmt.Sprintf("pr:%d", n), ttl(n), func() (*ghPR, error) { return fetch(n) }, 0)}
+		out[i] = lifecyclePR{n, decoded[i]}
 	}
 	return out
 }
@@ -502,6 +577,7 @@ func lifecycleCollect() error {
 	groups := cacheGet(cache, "merge_groups", 240, func() ([]ghRun, error) {
 		return lifecycleRest[ghRun]("actions/runs", "workflow_runs", [2]string{"event", "merge_group"}, [2]string{"created", ">=" + since})
 	}, 0)
+	histIdx := newLCHistoryIndex(history)
 	collectPR := func(item lifecyclePR) *lcSeries {
 		n, pr := item.N, item.PR
 		merged := lcTime(pr.MergedAt)
@@ -514,10 +590,11 @@ func lifecycleCollect() error {
 			return lifecycleRest[ghRun]("actions/runs", "workflow_runs",
 				[2]string{"event", "pull_request"}, [2]string{"branch", pr.HeadRefName}, [2]string{"created", ">=" + pr.CreatedAt})
 		}, finalizedAfter)
-		branchRe := regexp.MustCompile(fmt.Sprintf(`(?:^|/)pr-%d-`, n))
+		branchPrefix := fmt.Sprintf("pr-%d-", n)
+		branchSlash := "/" + branchPrefix
 		var groupsForPR []ghRun
 		for _, r := range groups {
-			if branchRe.MatchString(r.HeadBranch) {
+			if strings.HasPrefix(r.HeadBranch, branchPrefix) || strings.Contains(r.HeadBranch, branchSlash) {
 				groupsForPR = append(groupsForPR, r)
 			}
 		}
@@ -544,10 +621,8 @@ func lifecycleCollect() error {
 			}
 		}
 		var certShas []string
-		for _, c := range history.Certs {
-			if c.PR == n && c.SHA != "" {
-				certShas = append(certShas, c.SHA)
-			}
+		for _, entry := range histIdx.certsByPR[n] {
+			certShas = append(certShas, entry.cert.SHA)
 		}
 		for _, e := range pr.Events {
 			if oid := e.Commit.oid(); e.Commit != nil && slices.ContainsFunc(certShas, func(short string) bool { return strings.HasPrefix(oid, short) }) {
@@ -592,7 +667,7 @@ func lifecycleCollect() error {
 		if at, ok := holders[n]; ok {
 			holder = &at
 		}
-		return lifecycleModelBuild(n, pr, runs, jobs, checks, statuses, groupsForPR, history, train[n], holder, now)
+		return lifecycleModelBuildIndexed(n, pr, runs, jobs, checks, statuses, groupsForPR, histIdx, train[n], holder, now)
 	}
 	series := make([]*lcSeries, len(selected))
 	var wg sync.WaitGroup
