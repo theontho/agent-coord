@@ -86,7 +86,7 @@ func TestFleetAsksPeerOnce(t *testing.T) {
 
 // A peer too slow with one report still shows what it sent before it.
 func TestFleetKeepsWhatASlowPeerSent(t *testing.T) {
-	fakePeer(t, strings.Replace(oldAgentCoord, "SLOW", "sleep 0.55", 1))
+	fakePeer(t, strings.Replace(oldAgentCoord, "SLOW", "sleep 2.5", 1))
 	start := time.Now()
 	snap := collectFakePeer(450 * time.Millisecond)
 	if took := time.Since(start); took >= 2*time.Second {

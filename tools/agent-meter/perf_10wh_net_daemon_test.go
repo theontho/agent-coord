@@ -255,6 +255,12 @@ func Test10WH_ServeQuotaSingleflightAndConfigCache(t *testing.T) {
 	})
 	entered1 := make(chan struct{}, 1)
 	release1 := make(chan struct{})
+	joined1 := make(chan struct{}, 8)
+	setConst(t, &daemonSingleflightJoinHook, func(key string) {
+		if key == "quota|claude|true" {
+			joined1 <- struct{}{}
+		}
+	})
 	setConst(t, &quotaClaudeAPI, func(string) ([]byte, error) {
 		probeCount.Add(1)
 		select {
@@ -301,7 +307,15 @@ func Test10WH_ServeQuotaSingleflightAndConfigCache(t *testing.T) {
 		stopSelfDaemon(t, done)
 		t.Fatal("singleflight pass did not enter upstream probe")
 	}
-	time.Sleep(20 * time.Millisecond)
+	for range 7 {
+		select {
+		case <-joined1:
+		case <-time.After(2 * time.Second):
+			close(release1)
+			stopSelfDaemon(t, done)
+			t.Fatal("concurrent quota RPC did not join in-flight singleflight")
+		}
+	}
 	close(release1)
 	wg.Wait()
 	if got := probeCount.Load(); got != 1 {
@@ -335,6 +349,12 @@ func Test10WH_ServeQuotaSingleflightAndConfigCache(t *testing.T) {
 	probeCount.Store(0)
 	enteredProbe := make(chan struct{}, 4)
 	release2 := make(chan struct{})
+	joined2 := make(chan struct{}, 2)
+	setConst(t, &daemonSingleflightJoinHook, func(key string) {
+		if key == "quota||false" {
+			joined2 <- struct{}{}
+		}
+	})
 	setConst(t, &quotaClaudeAPI, func(string) ([]byte, error) {
 		probeCount.Add(1)
 		select {
@@ -366,7 +386,12 @@ func Test10WH_ServeQuotaSingleflightAndConfigCache(t *testing.T) {
 	go func() {
 		rpcErrCh <- rawCallCoordInto(map[string]any{"op": "quota"}, sock2, &qRep)
 	}()
-	time.Sleep(15 * time.Millisecond)
+	select {
+	case <-joined2:
+	case <-time.After(2 * time.Second):
+		close(release2)
+		t.Fatal("unfiltered quota RPC did not join background runPass singleflight")
+	}
 	close(release2)
 	if err := <-rpcErrCh; err != nil {
 		t.Fatalf("overlapping unfiltered quota RPC failed: %v", err)
