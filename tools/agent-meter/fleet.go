@@ -1527,32 +1527,6 @@ func addCostPtr(dst **float64, src *float64) {
 	**dst += *src
 }
 
-func mergeUniqueHosts(dst []string, src []string) []string {
-	if len(src) == 0 {
-		return dst
-	}
-	seen := make(map[string]struct{}, len(dst)+len(src))
-	out := make([]string, 0, len(dst)+len(src))
-	for _, h := range dst {
-		if h = shortFleetHost(h); h != "" {
-			if _, ok := seen[h]; !ok {
-				seen[h] = struct{}{}
-				out = append(out, h)
-			}
-		}
-	}
-	for _, h := range src {
-		if h = shortFleetHost(h); h != "" {
-			if _, ok := seen[h]; !ok {
-				seen[h] = struct{}{}
-				out = append(out, h)
-			}
-		}
-	}
-	sort.Strings(out)
-	return out
-}
-
 func sortedHostSet(set map[string]struct{}) []string {
 	if len(set) == 0 {
 		return nil
@@ -1764,15 +1738,26 @@ func MergeFleetUsage(perHost map[string]UsageReport, sinceSec float64, by, agent
 	}
 
 	rows := make([]UsageRow, 0, len(merged))
-	totals := UsageRow{Key: "total", Unpriced: anyTotalsUnpriced}
 	for _, acc := range merged {
 		if acc.row.Cost != nil {
 			c := *acc.row.Cost
 			acc.row.TokenCostUSD = &c
 		}
 		acc.row.Hosts = sortedHostSet(acc.hostSet)
-		r := acc.row
-		rows = append(rows, r)
+		rows = append(rows, acc.row)
+	}
+	if queryBy == "day" {
+		sort.Slice(rows, func(i, j int) bool { return rows[i].Key < rows[j].Key })
+	} else {
+		sort.Slice(rows, func(i, j int) bool {
+			if rows[i].Total != rows[j].Total {
+				return rows[i].Total > rows[j].Total
+			}
+			return rows[i].Key < rows[j].Key
+		})
+	}
+	totals := UsageRow{Key: "total", Unpriced: anyTotalsUnpriced}
+	for _, r := range rows {
 		totals.Input += r.Input
 		totals.Output += r.Output
 		totals.CacheRead += r.CacheRead
@@ -1784,16 +1769,6 @@ func MergeFleetUsage(perHost map[string]UsageReport, sinceSec float64, by, agent
 		if r.Unpriced {
 			totals.Unpriced = true
 		}
-	}
-	if queryBy == "day" {
-		sort.Slice(rows, func(i, j int) bool { return rows[i].Key < rows[j].Key })
-	} else {
-		sort.Slice(rows, func(i, j int) bool {
-			if rows[i].Total != rows[j].Total {
-				return rows[i].Total > rows[j].Total
-			}
-			return rows[i].Key < rows[j].Key
-		})
 	}
 	if totals.Cost != nil {
 		c := *totals.Cost

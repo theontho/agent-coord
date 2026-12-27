@@ -810,9 +810,6 @@ func probeCopilotOrgCredits(name string, cfg *OrgCreditEntryConfig, localSpendUS
 		seatsErr error
 	}
 	orgResults := make([]copilotOrgProbeResult, len(orgsToProbe))
-	var userBillRaw string
-	var userBillErr error
-	probeUserBill := acc.Account != ""
 
 	var copilotWG sync.WaitGroup
 	for i, org := range orgsToProbe {
@@ -828,14 +825,6 @@ func probeCopilotOrgCredits(name string, cfg *OrgCreditEntryConfig, localSpendUS
 			defer copilotWG.Done()
 			orgResults[idx].seatsRaw, orgResults[idx].seatsErr = runGHAPI(ghHost, ep)
 		}(i, "/orgs/"+escOrg+"/copilot/billing")
-	}
-	if probeUserBill {
-		copilotWG.Add(1)
-		go func(ep string) {
-			defer restoreTerminalOnPanic()
-			defer copilotWG.Done()
-			userBillRaw, userBillErr = runGHAPI(ghHost, ep)
-		}("/users/" + url.PathEscape(acc.Account) + "/settings/billing/usage")
 	}
 	copilotWG.Wait()
 
@@ -894,26 +883,28 @@ func probeCopilotOrgCredits(name string, cfg *OrgCreditEntryConfig, localSpendUS
 		}
 	}
 
-	// Check personal user billing usage API as well (graceful on 403/404).
-	if !gotBilling && probeUserBill && userBillErr == nil {
-		gross, net, qty, items, bySKU := parseBilling(userBillRaw, cutoffTS)
-		if items > 0 {
-			gotBilling = true
-			acc.Source = "billing-api"
-			if gross > 0 && !gotMetered {
-				acc.UsedUSD = gross
-				acc.CreditsUsed = round(gross/CopilotUSDPerAIC, 1)
-				gotMetered = true
-			} else if qty > 0 && !gotMetered {
-				acc.CreditsUsed = qty
-				acc.UsedUSD = round(qty*CopilotUSDPerAIC, 2)
-				gotMetered = true
-			}
-			if net > 0 {
-				acc.OverageUsedUSD = net
-			}
-			for k, v := range bySKU {
-				addOrgModelSpend(&acc, k, v)
+	// Check personal user billing usage API lazily only when org billing did not succeed (graceful on 403/404).
+	if !gotBilling && acc.Account != "" {
+		if rawUserBill, err := runGHAPI(ghHost, "/users/"+url.PathEscape(acc.Account)+"/settings/billing/usage"); err == nil {
+			gross, net, qty, items, bySKU := parseBilling(rawUserBill, cutoffTS)
+			if items > 0 {
+				gotBilling = true
+				acc.Source = "billing-api"
+				if gross > 0 && !gotMetered {
+					acc.UsedUSD = gross
+					acc.CreditsUsed = round(gross/CopilotUSDPerAIC, 1)
+					gotMetered = true
+				} else if qty > 0 && !gotMetered {
+					acc.CreditsUsed = qty
+					acc.UsedUSD = round(qty*CopilotUSDPerAIC, 2)
+					gotMetered = true
+				}
+				if net > 0 {
+					acc.OverageUsedUSD = net
+				}
+				for k, v := range bySKU {
+					addOrgModelSpend(&acc, k, v)
+				}
 			}
 		}
 	}

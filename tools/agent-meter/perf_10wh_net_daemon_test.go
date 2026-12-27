@@ -491,7 +491,7 @@ func Benchmark10WH_MergeFleetUsage_50x500(b *testing.B) {
 	perHost := make(map[string]UsageReport, 50)
 	now := int64(1797222000)
 	for h := 0; h < 50; h++ {
-		hostName := fmt.Sprintf("mac@host-%02d.tailnet.ts.net", h)
+		hostName := fmt.Sprintf("alice@host-%02d.tailnet.ts.net", h)
 		rows := make([]UsageRow, 500)
 		for r := 0; r < 500; r++ {
 			cost := float64(r+1) * 0.01
@@ -761,7 +761,7 @@ func Benchmark10WH_BedsideRemoteInfoCache(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		hist, info, err := QueryRemoteBedsideHistoryOnce(context.Background(), "mac@lin-omarchy.ts.net", 1797221000, 1797221100, 1, []string{"cpu"})
+		hist, info, err := QueryRemoteBedsideHistoryOnce(context.Background(), "alice@gpu-box.ts.net", 1797221000, 1797221100, 1, []string{"cpu"})
 		if err != nil || hist == nil || info.Cores != 16 {
 			b.Fatalf("QueryRemoteBedsideHistoryOnce: hist=%v info=%+v err=%v", hist, info, err)
 		}
@@ -833,15 +833,69 @@ func Test10WH_GeminiOAuthBadConditions(t *testing.T) {
 		t.Fatalf("env override must win over cache: ok=%v creds=%+v", ok, creds)
 	}
 
-	// 4. Directory or missing file fails safely.
+	// 4. Directory or missing file fails safely; deleting a cached file invalidates cleanly.
 	if _, ok := parseGeminiOAuthClientFromFile(dir); ok {
 		t.Fatal("directory path must not succeed")
 	}
 	if _, ok := parseGeminiOAuthClientFromFile(filepath.Join(dir, "missing.js")); ok {
 		t.Fatal("missing file must not succeed")
 	}
+	delPath := filepath.Join(dir, "ephemeral.js")
+	if err := os.WriteFile(delPath, []byte(updated), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if creds, ok := parseGeminiOAuthClientFromFile(delPath); !ok || creds.ClientID != "updated-id.apps.googleusercontent.com" {
+		t.Fatalf("expected ephemeral parse to succeed, got ok=%v creds=%+v", ok, creds)
+	}
+	_ = os.Remove(delPath)
+	if _, ok := parseGeminiOAuthClientFromFile(delPath); ok {
+		t.Fatal("deleted file must not return stale cached creds")
+	}
 
-	// 5. Concurrent reads are race-free.
+	// 5. Symlink retargeting on PATH invalidates discovery cache even when old installation remains untouched.
+	if !windows {
+		t.Setenv("GEMINI_OAUTH2_JS_PATH", "")
+		t.Setenv("GEMINI_OAUTH_CLIENT_ID", "")
+		t.Setenv("GEMINI_OAUTH_CLIENT_SECRET", "")
+		resetGeminiOAuthClientCache()
+
+		symRoot := t.TempDir()
+		binDir := filepath.Join(symRoot, "bin")
+		_ = os.MkdirAll(binDir, 0o755)
+		mkInstall := func(ver, cid, csec string) string {
+			pkg := filepath.Join(symRoot, "cellar", ver, "libexec", "lib", "node_modules", "@google", "gemini-cli")
+			_ = os.MkdirAll(filepath.Join(pkg, "dist", "src", "code_assist"), 0o755)
+			_ = os.MkdirAll(filepath.Join(pkg, "bin"), 0o755)
+			_ = os.WriteFile(filepath.Join(pkg, "package.json"), []byte(`{"name":"@google/gemini-cli"}`), 0o644)
+			_ = os.WriteFile(filepath.Join(pkg, "dist", "src", "code_assist", "oauth2.js"),
+				[]byte(fmt.Sprintf("const OAUTH_CLIENT_ID = '%s';\nconst OAUTH_CLIENT_SECRET = '%s';\n", cid, csec)), 0o644)
+			bin := filepath.Join(pkg, "bin", "gemini")
+			_ = os.WriteFile(bin, []byte("#!/bin/sh\n"), 0o755)
+			return bin
+		}
+		binV1 := mkInstall("1.0.0", "v1-client.apps.googleusercontent.com", "GOCSPX-v1")
+		binV2 := mkInstall("2.0.0", "v2-client.apps.googleusercontent.com", "GOCSPX-v2")
+		linkBin := filepath.Join(binDir, "gemini")
+		if err := os.Symlink(binV1, linkBin); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		c1, ok := discoverGeminiOAuthClientCreds()
+		if !ok || c1.ClientID != "v1-client.apps.googleusercontent.com" {
+			t.Fatalf("expected v1 creds via symlink, got ok=%v creds=%+v", ok, c1)
+		}
+		// Retarget symlink while v1 remains on disk unchanged; PATH is unchanged.
+		_ = os.Remove(linkBin)
+		if err := os.Symlink(binV2, linkBin); err != nil {
+			t.Fatal(err)
+		}
+		c2, ok := discoverGeminiOAuthClientCreds()
+		if !ok || c2.ClientID != "v2-client.apps.googleusercontent.com" || c2.ClientSecret != "GOCSPX-v2" {
+			t.Fatalf("symlink retargeting did not invalidate discovery cache: ok=%v creds=%+v", ok, c2)
+		}
+	}
+
+	// 6. Concurrent reads are race-free.
 	var wg sync.WaitGroup
 	for g := 0; g < 8; g++ {
 		wg.Add(1)
@@ -906,16 +960,13 @@ func Test10WH_ServeQuotaSingleflightAndConfigCache(t *testing.T) {
 	sock := filepath.Join(root, "q.sock")
 	oldOut := stdout
 	stdout = io.Discard
+	t.Cleanup(func() { stdout = oldOut })
 	done := make(chan error, 1)
 	go func() {
 		iv := 3600.0
 		done <- serveQuota(&Args{Socket: sock, Interval: &iv})
 	}()
 	waitForUnixSocket(t, sock, 3*time.Second)
-	t.Cleanup(func() {
-		stopSelfDaemon(t, done)
-		stdout = oldOut
-	})
 
 	// 8 concurrent refresh clients must share 1 upstream probe via singleflight.
 	var wg sync.WaitGroup
@@ -934,24 +985,63 @@ func Test10WH_ServeQuotaSingleflightAndConfigCache(t *testing.T) {
 	}
 	wg.Wait()
 	if got := probeCount.Load(); got != 1 {
+		stopSelfDaemon(t, done)
 		t.Fatalf("singleflight expected 1 upstream probe across 8 concurrent clients, got %d", got)
 	}
 
 	// Corrupt JSON over Unix socket returns clean error without crashing daemon.
 	conn, err := net.DialTimeout("unix", sock, time.Second)
 	if err != nil {
+		stopSelfDaemon(t, done)
 		t.Fatalf("dial: %v", err)
 	}
 	_, _ = conn.Write([]byte("{broken json\n"))
 	rawErr, _ := io.ReadAll(conn)
 	_ = conn.Close()
 	if !strings.Contains(string(rawErr), `"error"`) {
+		stopSelfDaemon(t, done)
 		t.Fatalf("expected JSON error reply for corrupt input, got %q", string(rawErr))
 	}
 	// Daemon still healthy after bad client.
 	var ping daemonPingReply
 	if err := rawCallCoordInto(map[string]any{"op": "ping"}, sock, &ping); err != nil || !ping.OK {
+		stopSelfDaemon(t, done)
 		t.Fatalf("daemon ping failed after bad request: %v %+v", err, ping)
+	}
+	stopSelfDaemon(t, done)
+
+	// Background serve-quota --refresh pass coalesces with an overlapping unfiltered non-refresh quota RPC.
+	_ = os.Remove(quotaCachePath())
+	probeCount.Store(0)
+	enteredProbe := make(chan struct{}, 4)
+	setConst(t, &quotaClaudeAPI, func(string) ([]byte, error) {
+		probeCount.Add(1)
+		select {
+		case enteredProbe <- struct{}{}:
+		default:
+		}
+		time.Sleep(150 * time.Millisecond)
+		return []byte(`{"five_hour":{"utilization":25,"resets_at":"2026-12-15T00:00:00Z"}}`), nil
+	})
+	sock2 := filepath.Join(root, "q2.sock")
+	done2 := make(chan error, 1)
+	go func() {
+		iv := 3600.0
+		done2 <- serveQuota(&Args{Socket: sock2, Refresh: true, Interval: &iv})
+	}()
+	t.Cleanup(func() { stopSelfDaemon(t, done2) })
+	waitForUnixSocket(t, sock2, 3*time.Second)
+	select {
+	case <-enteredProbe:
+	case <-time.After(2 * time.Second):
+		t.Fatal("background runPass did not enter upstream probe")
+	}
+	var qRep daemonQuotaReply
+	if err := rawCallCoordInto(map[string]any{"op": "quota"}, sock2, &qRep); err != nil {
+		t.Fatalf("overlapping unfiltered quota RPC failed: %v", err)
+	}
+	if got := probeCount.Load(); got != 1 {
+		t.Fatalf("background runPass + unfiltered quota RPC should coalesce to 1 probe, got %d", got)
 	}
 }
 
@@ -1096,6 +1186,27 @@ func Test10WH_CallCoordFastFailAndShortBackoff(t *testing.T) {
 	}
 	if elapsed >= 700*time.Millisecond {
 		t.Fatalf("short backoff retry took %v, expected <700ms (was 1s+)", elapsed)
+	}
+
+	// 4. Absent daemon -> freshly started daemon on the same socket is detected immediately on next retry=0 call.
+	freshSock := filepath.Join(root, "fresh.sock")
+	if _, err := callCoord(map[string]any{"op": "ping"}, freshSock, 0, false); err == nil {
+		t.Fatal("expected error while freshSock is absent")
+	}
+	fCtx, fCancel := context.WithCancel(context.Background())
+	defer fCancel()
+	fDone := make(chan error, 1)
+	go func() {
+		fDone <- serveUnixJSON(fCtx, freshSock, func(req map[string]any) map[string]any {
+			return map[string]any{"ok": true}
+		})
+	}()
+	waitForUnixSocket(t, freshSock, 2*time.Second)
+	fRep, fErr := callCoord(map[string]any{"op": "ping"}, freshSock, 0, false)
+	fCancel()
+	<-fDone
+	if fErr != nil || !truthy(fRep["ok"]) {
+		t.Fatalf("freshly started daemon not detected after absent fast-skip: err=%v rep=%v", fErr, fRep)
 	}
 }
 
@@ -1262,7 +1373,7 @@ func Test10WH_CollectFleetSharedStragglerGrace(t *testing.T) {
 func Test10WH_MergeFleetEquivalence(t *testing.T) {
 	c1, c2 := 1.50, 2.25
 	perHost := map[string]UsageReport{
-		"mac@alpha.ts.net": {
+		"alice@alpha.ts.net": {
 			Rows: []UsageRow{
 				{Key: "claude-opus", Input: 100, Output: 50, Total: 150, Turns: 2, Cost: &c1},
 				{Key: "gpt-5", Input: 200, Output: 100, Total: 300, Turns: 3, Unpriced: true},
@@ -1343,7 +1454,7 @@ func Test10WH_FleetExportAndHistoryBinarySeek(t *testing.T) {
 		t.Fatalf("expected 5 job ended events, got %d", len(jobEvents))
 	}
 
-	// 2. Non-monotonic file (first line recent, middle old, tail recent) must NOT skip early recent events!
+	// 2. Non-monotonic file (first line recent, middle old, tail recent) must NOT skip early recent events.
 	var nonMono bytes.Buffer
 	fmt.Fprintf(&nonMono, `{"event":"alert","kind":"stalled-lease","subject":"EARLY","detail":"d","time":%d}`+"\n", now-100)
 	for i := 0; i < 10000; i++ {
@@ -1356,7 +1467,92 @@ func Test10WH_FleetExportAndHistoryBinarySeek(t *testing.T) {
 	}
 	nmAlerts, _ := scanHistoryAlertsAndJobs(float64(now-3600), nmPath)
 	if len(nmAlerts) != 2 {
-		t.Fatalf("non-monotonic binary seek missed events: got %d, want 2", len(nmAlerts))
+		t.Fatalf("non-monotonic history scan missed events: got %d, want 2", len(nmAlerts))
+	}
+
+	// 3. >1 MiB history with old prefix, interior recent alert + job, and older records after a clock rollback.
+	var interiorBuf bytes.Buffer
+	for i := 0; i < 4000; i++ {
+		fmt.Fprintf(&interiorBuf, `{"event":"granted","id":"PRE%05d","time":%d,"pad":"%s"}`+"\n", i, oldStart+int64(i)*10, pad)
+	}
+	fmt.Fprintf(&interiorBuf, `{"event":"alert","kind":"long-wait","subject":"INT1","detail":"contains \"time\":100 text","time":%d}`+"\n", now-120)
+	fmt.Fprintf(&interiorBuf, `{"event":"ended","id":"INTJ1","time":%d,"agent":"w","label":"l","cores":2,"mem":1024,"wait":0,"run":5,"code":0}`+"\n", now-110)
+	for i := 0; i < 6000; i++ {
+		fmt.Fprintf(&interiorBuf, `{"event":"granted","id":"POST%05d","time":%d,"pad":"%s"}`+"\n", i, oldStart-3600+int64(i)*10, pad)
+	}
+	if interiorBuf.Len() <= 1<<20 {
+		t.Fatalf("expected >1 MiB test file, got %d bytes", interiorBuf.Len())
+	}
+	intPath := filepath.Join(stateDir, "interior.jsonl")
+	if err := os.WriteFile(intPath, interiorBuf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	intAlerts, intJobs := scanHistoryAlertsAndJobs(float64(now-3600), intPath)
+	if len(intAlerts) != 1 || str(intAlerts[0]["subject"]) != "INT1" {
+		t.Fatalf("expected interior recent alert INT1, got %+v", intAlerts)
+	}
+	if len(intJobs) != 1 || str(intJobs[0]["id"]) != "INTJ1" {
+		t.Fatalf("expected interior recent ended job INTJ1, got %+v", intJobs)
+	}
+
+	// 4. cmdFleetExport always emits {"status": first (partial-recovery compatible) and honors [org] period_days=14.
+	home := filepath.Join(root, "home")
+	_ = os.MkdirAll(home, 0o700)
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("AGENT_METER_STATE_DIR", stateDir)
+	cfgPath := filepath.Join(root, "config.toml")
+	setConst(t, &ConfigFile, cfgPath)
+	_ = os.WriteFile(cfgPath, []byte("[org]\nperiod_days = 14\n"), 0o600)
+	saveOrgCreditCache(orgCreditsCachePath(), &OrgCreditCache{
+		Accounts: map[string]*OrgCreditAccount{
+			"claude": {
+				Name: "claude", Provider: "claude", Status: "ok", Source: "api",
+				PeriodDays: 14, UsedUSD: 12.34, FetchedAt: now - 30,
+			},
+		},
+	})
+	setConst(t, &callFn, func(req map[string]any, _ string, _ float64, _ bool) (map[string]any, error) {
+		if str(req["op"]) == "status" {
+			time.Sleep(25 * time.Millisecond)
+			return map[string]any{"leases": []any{}, "queue": []any{}, "alerts": []any{}}, nil
+		}
+		return map[string]any{"messages": []any{}}, nil
+	})
+	var exportBuf bytes.Buffer
+	oldOut := stdout
+	stdout = &exportBuf
+	err := cmdFleetExport(&Args{Local: true, UsageBy: "agent"})
+	stdout = oldOut
+	if err != nil {
+		t.Fatalf("cmdFleetExport failed: %v", err)
+	}
+	rawExport := exportBuf.Bytes()
+	if !bytes.HasPrefix(rawExport, []byte(`{"status":`)) {
+		t.Fatalf("expected export to start with {\"status\":, got %q", string(rawExport[:min(len(rawExport), 80)]))
+	}
+	// Truncating mid-stream must still recover the completed status prefix.
+	if cut := bytes.Index(rawExport, []byte(`,"credits":`)); cut > 0 {
+		partial, pErr := parseFleetRemotePayload(rawExport[:cut+5])
+		if pErr != nil || !partial.partial {
+			t.Fatalf("expected partial payload recovery, got err=%v partial=%+v", pErr, partial)
+		}
+	}
+	var exported struct {
+		Credits OrgCreditReport `json:"credits"`
+	}
+	if err := json.Unmarshal(rawExport, &exported); err != nil {
+		t.Fatalf("unmarshal export: %v", err)
+	}
+	var claudeAcc *OrgCreditAccount
+	for i := range exported.Credits.Accounts {
+		if exported.Credits.Accounts[i].Name == "claude" {
+			claudeAcc = &exported.Credits.Accounts[i]
+			break
+		}
+	}
+	if claudeAcc == nil || claudeAcc.PeriodDays != 14 || claudeAcc.Status != "ok" {
+		t.Fatalf("expected cached claude credits to honor [org] period_days=14, got %+v", exported.Credits)
 	}
 }
 
@@ -1411,6 +1607,32 @@ func Test10WH_OrgCreditsProviderStatusSSHBedside(t *testing.T) {
 	cAcc := probeCopilotOrgCredits("copilot", nil, nil, 30, now)
 	if cAcc.Org != "org-1" || !near(cAcc.UsedUSD, 11.0) {
 		t.Fatalf("expected deterministic org-1 precedence, got org=%q used=%v", cAcc.Org, cAcc.UsedUSD)
+	}
+
+	// 2b. Healthy org billing must NOT invoke or wait on personal /users/<login>/settings/billing/usage fallback.
+	var userBillCalled atomic.Bool
+	setConst(t, &orgCreditsRunCmd, func(_ time.Duration, _ []string, _ string, args ...string) (string, error) {
+		ep := args[len(args)-1]
+		switch {
+		case ep == "/copilot_internal/user":
+			return `{"login":"alice","copilot_plan":"enterprise","organization_login_list":["org-1"],"quota_snapshots":{}}`, nil
+		case ep == "/orgs/org-1/settings/billing/usage":
+			return `{"usageItems":[{"product":"copilot","sku":"sku1","grossAmount":15.0,"netAmount":0,"quantity":1500,"date":"2026-12-10T00:00:00Z"}]}`, nil
+		case strings.HasPrefix(ep, "/users/"):
+			userBillCalled.Store(true)
+			time.Sleep(2 * time.Second)
+			return "", errors.New("timeout")
+		default:
+			return "", errors.New("404")
+		}
+	})
+	startCopilot := time.Now()
+	cAccFast := probeCopilotOrgCredits("copilot", nil, nil, 30, now)
+	if elapsed := time.Since(startCopilot); elapsed > 500*time.Millisecond || userBillCalled.Load() {
+		t.Fatalf("healthy org billing waited on or called personal fallback: elapsed=%v called=%v", elapsed, userBillCalled.Load())
+	}
+	if cAccFast.Org != "org-1" || !near(cAccFast.UsedUSD, 15.0) {
+		t.Fatalf("unexpected copilot fast result: %+v", cAccFast)
 	}
 
 	// 3. Provider status: dial error skips same-host fallback URL; HTTP 404 still falls back on same host.

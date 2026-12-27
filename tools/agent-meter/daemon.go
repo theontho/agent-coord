@@ -26,18 +26,6 @@ func isStaleUnixSocketErr(err error) bool {
 	return os.IsNotExist(err) || errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ECONNREFUSED)
 }
 
-func toMap(v any) map[string]any {
-	raw, err := json.Marshal(v)
-	if err != nil {
-		return map[string]any{"error": err.Error()}
-	}
-	var out map[string]any
-	if err := json.Unmarshal(raw, &out); err != nil || out == nil {
-		return map[string]any{"error": "encode failed"}
-	}
-	return out
-}
-
 type daemonPingReply struct {
 	OK      bool   `json:"ok"`
 	Service string `json:"service"`
@@ -286,7 +274,10 @@ func serveMeter(a *Args) error {
 		return json.RawMessage(raw)
 	}
 
+	var bgWG sync.WaitGroup
+	bgWG.Add(1)
 	go func() {
+		defer bgWG.Done()
 		t := time.NewTicker(interval)
 		defer t.Stop()
 		for {
@@ -300,7 +291,7 @@ func serveMeter(a *Args) error {
 		}
 	}()
 	out("agent-meter: serving on %s", sock)
-	return serveUnixJSONAny(ctx, sock, func(req map[string]any) any {
+	err := serveUnixJSONAny(ctx, sock, func(req map[string]any) any {
 		switch str(req["op"]) {
 		case "ping", "status":
 			return daemonPingReply{OK: true, Service: "agent-meter", Version: versionString()}
@@ -324,6 +315,8 @@ func serveMeter(a *Args) error {
 			return daemonErrorReply{Error: fmt.Sprintf("unknown op %q", str(req["op"]))}
 		}
 	})
+	bgWG.Wait()
+	return err
 }
 
 const serveQuotaLocalScanCooldown = 30
@@ -375,13 +368,16 @@ func serveQuota(a *Args) error {
 		cfg := loadConfigCached(ConfigFile)
 		now := int64(nowFn())
 		if a.Refresh {
-			_ = flights.Do("quota||false|false", func() any {
+			_ = flights.Do("quota||false", func() any {
 				return collectQuotasWithLimits(cfg, "", false, false, lazyLimitsLoader(now), now)
 			})
 		}
 		daemonRecordQuotaHistoryPass(sDir, cfg, now)
 	}
+	var bgWG sync.WaitGroup
+	bgWG.Add(1)
 	go func() {
+		defer bgWG.Done()
 		if a.Refresh {
 			runPass()
 		}
@@ -397,7 +393,7 @@ func serveQuota(a *Args) error {
 		}
 	}()
 	out("agent-quota: serving on %s", sock)
-	return serveUnixJSONAny(ctx, sock, func(req map[string]any) any {
+	err := serveUnixJSONAny(ctx, sock, func(req map[string]any) any {
 		op := str(req["op"])
 		switch op {
 		case "ping", "status":
@@ -448,4 +444,6 @@ func serveQuota(a *Args) error {
 			return daemonErrorReply{Error: fmt.Sprintf("unknown op %q", op)}
 		}
 	})
+	bgWG.Wait()
+	return err
 }

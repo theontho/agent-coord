@@ -316,19 +316,22 @@ var (
 	historyTimeKey = []byte(`"time":`)
 )
 
-const (
-	historyBinarySeekMinBytes = 1 << 20 // 1 MiB
-	historyBinarySeekSlackSec = 6 * 3600.0
-)
-
 // extractHistoryLineTime parses the top-level "time" numeric field from a
-// history JSONL line without allocating a map[string]any.
+// history JSONL line without allocating a map[string]any. If the key appears
+// escaped or multiple times on the line, it returns false so the caller falls
+// back to full JSON unmarshaling.
 func extractHistoryLineTime(line []byte) (float64, bool) {
 	idx := bytes.Index(line, historyTimeKey)
 	if idx < 0 {
 		return 0, false
 	}
+	if idx > 0 && line[idx-1] == '\\' {
+		return 0, false
+	}
 	p := idx + len(historyTimeKey)
+	if bytes.Contains(line[p:], historyTimeKey) {
+		return 0, false
+	}
 	for p < len(line) && (line[p] == ' ' || line[p] == '\t') {
 		p++
 	}
@@ -351,87 +354,6 @@ func extractHistoryLineTime(line []byte) (float64, bool) {
 	return v, true
 }
 
-// seekHistoryFileToSince binary-searches an uncompressed append-only JSONL
-// file larger than 1 MiB to a safe byte offset (at a line boundary) before
-// since - historyBinarySeekSlackSec. On any parse/ordering ambiguity it stays
-// conservative (never skips lines >= since - slack).
-func seekHistoryFileToSince(f *os.File, size int64, since float64) {
-	if since <= 0 || size <= historyBinarySeekMinBytes {
-		return
-	}
-	target := since - historyBinarySeekSlackSec
-	if target <= 0 {
-		return
-	}
-	readLineAt := func(off int64) (line []byte, nextOff int64, ok bool) {
-		if _, err := f.Seek(off, io.SeekStart); err != nil {
-			return nil, 0, false
-		}
-		r := bufio.NewReaderSize(f, 8192)
-		cur := off
-		if off > 0 {
-			skip, err := r.ReadBytes('\n')
-			if err != nil {
-				return nil, 0, false
-			}
-			cur += int64(len(skip))
-		}
-		raw, err := r.ReadBytes('\n')
-		if len(raw) == 0 && err != nil {
-			return nil, 0, false
-		}
-		return bytes.TrimSpace(raw), cur + int64(len(raw)), true
-	}
-
-	// If the very first line is already >= target (e.g. non-monotonic or all recent), read from start.
-	if first, _, ok := readLineAt(0); ok {
-		if ts, okTS := extractHistoryLineTime(first); !okTS || ts >= target {
-			_, _ = f.Seek(0, io.SeekStart)
-			return
-		}
-	}
-
-	lo := int64(0)
-	hi := size
-	bestOff := int64(0)
-	for step := 0; step < 24 && hi-lo > 64*1024; step++ {
-		mid := lo + (hi-lo)/2
-		line, nextOff, ok := readLineAt(mid)
-		if !ok {
-			break
-		}
-		ts, okTS := extractHistoryLineTime(line)
-		if !okTS {
-			break
-		}
-		if ts < target {
-			if nextOff > bestOff {
-				bestOff = nextOff
-			}
-			lo = mid
-		} else {
-			hi = mid
-		}
-	}
-	_, _ = f.Seek(bestOff, io.SeekStart)
-}
-
-func openHistoryFileForSince(name string, since float64) (io.ReadCloser, error) {
-	if strings.HasSuffix(name, ".zst") || strings.HasSuffix(name, ".zstd") || strings.HasSuffix(name, ".gz") {
-		return openHistoryFile(name)
-	}
-	f, err := os.Open(name)
-	if err != nil {
-		return nil, err
-	}
-	if since > 0 {
-		if fi, statErr := f.Stat(); statErr == nil && fi.Size() > historyBinarySeekMinBytes {
-			seekHistoryFileToSince(f, fi.Size(), since)
-		}
-	}
-	return f, nil
-}
-
 func eachHistoryFiltered(since float64, path string, wantAny [][]byte, fn func(map[string]any)) {
 	activePath := path
 	if activePath == "" {
@@ -445,7 +367,7 @@ func eachHistoryFiltered(since float64, path string, wantAny [][]byte, fn func(m
 				continue
 			}
 		}
-		rc, err := openHistoryFileForSince(name, since)
+		rc, err := openHistoryFile(name)
 		if err != nil {
 			continue
 		}

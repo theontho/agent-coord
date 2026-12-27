@@ -194,12 +194,14 @@ type geminiOAuthPkgCacheEntry struct {
 }
 
 type geminiOAuthDiscCacheEntry struct {
-	pathEnv string
-	home    string
-	path    string
-	mtimeNS int64
-	size    int64
-	creds   geminiOAuthClientCreds
+	pathEnv     string
+	home        string
+	binPath     string
+	resolvedBin string
+	path        string
+	mtimeNS     int64
+	size        int64
+	creds       geminiOAuthClientCreds
 }
 
 func resetGeminiOAuthClientCache() {
@@ -250,10 +252,6 @@ func parseGeminiOAuthClientFromBytes(data []byte) (geminiOAuthClientCreds, bool)
 	return geminiOAuthClientCreds{ClientID: cid, ClientSecret: csec}, true
 }
 
-func parseGeminiOAuthClientFromText(text string) (geminiOAuthClientCreds, bool) {
-	return parseGeminiOAuthClientFromBytes([]byte(text))
-}
-
 func parseGeminiOAuthClientFromFile(path string) (geminiOAuthClientCreds, bool) {
 	creds, _, _, ok := parseGeminiOAuthClientFromFileStat(path)
 	return creds, ok
@@ -263,6 +261,9 @@ func parseGeminiOAuthClientFromFileStat(path string) (geminiOAuthClientCreds, in
 	clean := filepath.Clean(path)
 	info, err := os.Stat(clean)
 	if err != nil || info.IsDir() || info.Size() > 32*1024*1024 {
+		geminiOAuthCacheMu.Lock()
+		delete(geminiOAuthFileCache, clean)
+		geminiOAuthCacheMu.Unlock()
 		return geminiOAuthClientCreds{}, 0, 0, false
 	}
 	mtimeNS := info.ModTime().UnixNano()
@@ -277,6 +278,9 @@ func parseGeminiOAuthClientFromFileStat(path string) (geminiOAuthClientCreds, in
 
 	data, err := os.ReadFile(clean)
 	if err != nil {
+		geminiOAuthCacheMu.Lock()
+		delete(geminiOAuthFileCache, clean)
+		geminiOAuthCacheMu.Unlock()
 		return geminiOAuthClientCreds{}, 0, 0, false
 	}
 	creds, ok := parseGeminiOAuthClientFromBytes(data)
@@ -310,6 +314,9 @@ func extractGeminiOAuthClientFromPackageRootWithMeta(pkgRoot string) (geminiOAut
 			info.ModTime().UnixNano() == cached.mtimeNS && info.Size() == cached.size {
 			return cached.creds, cached.path, cached.mtimeNS, cached.size, true
 		}
+		geminiOAuthCacheMu.Lock()
+		delete(geminiOAuthPkgCache, cleanRoot)
+		geminiOAuthCacheMu.Unlock()
 	}
 
 	recordPkgHit := func(p string, mtimeNS, size int64, creds geminiOAuthClientCreds) {
@@ -405,35 +412,48 @@ func discoverGeminiOAuthClientCreds() (geminiOAuthClientCreds, bool) {
 
 	pathEnv := os.Getenv("PATH")
 	h := homeDir()
+	binPath, lookErr := exec.LookPath("gemini")
+	resolvedBin := ""
+	if lookErr == nil {
+		resolvedBin = binPath
+		if r, err := filepath.EvalSymlinks(binPath); err == nil {
+			resolvedBin = r
+		}
+	}
+
 	geminiOAuthCacheMu.RLock()
 	dc := geminiOAuthDiscCache
 	geminiOAuthCacheMu.RUnlock()
-	if dc.path != "" && dc.pathEnv == pathEnv && dc.home == h {
+	if dc.path != "" && dc.pathEnv == pathEnv && dc.home == h &&
+		dc.binPath == binPath && dc.resolvedBin == resolvedBin {
 		if info, err := os.Stat(dc.path); err == nil && !info.IsDir() &&
 			info.ModTime().UnixNano() == dc.mtimeNS && info.Size() == dc.size {
 			return dc.creds, true
 		}
+		geminiOAuthCacheMu.Lock()
+		if geminiOAuthDiscCache.path == dc.path {
+			geminiOAuthDiscCache = geminiOAuthDiscCacheEntry{}
+		}
+		geminiOAuthCacheMu.Unlock()
 	}
 
 	recordDisc := func(p string, mtimeNS, size int64, creds geminiOAuthClientCreds) {
 		geminiOAuthCacheMu.Lock()
 		geminiOAuthDiscCache = geminiOAuthDiscCacheEntry{
-			pathEnv: pathEnv,
-			home:    h,
-			path:    p,
-			mtimeNS: mtimeNS,
-			size:    size,
-			creds:   creds,
+			pathEnv:     pathEnv,
+			home:        h,
+			binPath:     binPath,
+			resolvedBin: resolvedBin,
+			path:        p,
+			mtimeNS:     mtimeNS,
+			size:        size,
+			creds:       creds,
 		}
 		geminiOAuthCacheMu.Unlock()
 	}
 
-	if binPath, err := exec.LookPath("gemini"); err == nil {
-		resolved := binPath
-		if r, err := filepath.EvalSymlinks(binPath); err == nil {
-			resolved = r
-		}
-		if pkgRoot := findGeminiPackageRoot(resolved); pkgRoot != "" {
+	if lookErr == nil {
+		if pkgRoot := findGeminiPackageRoot(resolvedBin); pkgRoot != "" {
 			if creds, p, mtimeNS, size, ok := extractGeminiOAuthClientFromPackageRootWithMeta(pkgRoot); ok {
 				recordDisc(p, mtimeNS, size, creds)
 				return creds, true

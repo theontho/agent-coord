@@ -2,7 +2,6 @@ package meter
 
 import (
 	"bytes"
-	"encoding/json"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -54,18 +53,22 @@ func cmdFleetExport(a *Args) error {
 		writeRaw(key, raw)
 	}
 
+	// Emit status first before launching concurrent section writers so the JSON
+	// payload always starts with `{"status":`, required by partial-response
+	// recovery in parseFleetRemotePayload.
+	if st, err := callFn(map[string]any{"op": "status"}, "", 0, false); err == nil && st != nil && st["error"] == nil {
+		writeVal("status", st)
+	} else {
+		writeRaw("status", nil)
+	}
+
 	var wg sync.WaitGroup
 
-	// 1. Local coord status & inbox (fast IPC, fail-fast retry=0).
+	// 1. Local coord inbox (fast IPC, fail-fast retry=0).
 	wg.Add(1)
 	go func() {
 		defer restoreTerminalOnPanic()
 		defer wg.Done()
-		if st, err := callFn(map[string]any{"op": "status"}, "", 0, false); err == nil && st != nil && st["error"] == nil {
-			writeVal("status", st)
-		} else {
-			writeRaw("status", nil)
-		}
 		if inb, err := callFn(map[string]any{
 			"op": "inbox", "agent": a.Agent, "peek": true, "everyone": true, "all": true,
 		}, "", 0, false); err == nil && inb != nil && inb["error"] == nil {
@@ -104,14 +107,13 @@ func cmdFleetExport(a *Args) error {
 		writeVal("quotas", rep)
 	}()
 
-	// 4. Cached org credits.
+	// 4. Cached org credits (leave PeriodDays unset so [org] period_days determines it).
 	wg.Add(1)
 	go func() {
 		defer restoreTerminalOnPanic()
 		defer wg.Done()
 		rep := CollectOrgCredits(OrgCreditOptions{
-			ConfigPath: ConfigFile,
-			PeriodDays: DefaultOrgCreditsDays,
+			ConfigPath: orgCreditConfigPath(),
 			CachedOnly: true,
 		}, now)
 		writeVal("credits", rep)
@@ -203,31 +205,4 @@ func cmdFleetExport(a *Args) error {
 	}
 	writeMu.Unlock()
 	return nil
-}
-
-// captureJSON runs a subcommand with --json in this process and returns what
-// it printed. Alerts come one to a line and become an array.
-func captureJSON(argv []string) json.RawMessage {
-	null := json.RawMessage("null")
-	a, err := parseArgs(append(argv, "--json"))
-	if err != nil {
-		return null
-	}
-	var buf bytes.Buffer
-	old := stdout
-	stdout = &buf
-	err = dispatch(a)
-	stdout = old
-	if err != nil {
-		return null
-	}
-	raw := buf.Bytes()
-	if argv[0] == "alerts" {
-		raw = append(append([]byte{'['}, bytes.Join(bytes.Split(bytes.TrimSpace(raw), []byte{'\n'}), []byte{','})...), ']')
-	}
-	var compact bytes.Buffer
-	if json.Compact(&compact, raw) != nil {
-		return null
-	}
-	return compact.Bytes()
 }
