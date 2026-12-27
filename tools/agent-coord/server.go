@@ -155,7 +155,10 @@ func serveContext(ctx context.Context, socketPath, stateFile string, opts Option
 	// smoothed CPU starts from a real reading rather than zero.
 	measureNow := opts.Measure
 	if measureNow == nil {
-		measureNow = func() Sample { return measure(1.0) }
+		measureNow = func() Sample { return measureCtx(ctx, 1.0) }
+		coordinator.mu.Lock()
+		coordinator.measure = measureNow
+		coordinator.mu.Unlock()
 	}
 	coordinator.Prime(measureNow())
 	sweepLeaseFiles(filepath.Join(filepath.Dir(socketPath), "leases"))
@@ -191,7 +194,11 @@ func serveContext(ctx context.Context, socketPath, stateFile string, opts Option
 	}()
 	go func() { // the ticker
 		defer wg.Done()
+		tickEvery := time.Duration(Tick * float64(time.Second))
 		for {
+			if ctx.Err() != nil {
+				return
+			}
 			func() {
 				defer func() {
 					if r := recover(); r != nil {
@@ -200,10 +207,12 @@ func serveContext(ctx context.Context, socketPath, stateFile string, opts Option
 				}()
 				coordinator.Tick()
 			}()
+			timer := time.NewTimer(tickEvery)
 			select {
 			case <-ctx.Done():
+				timer.Stop()
 				return
-			case <-time.After(time.Duration(Tick * float64(time.Second))):
+			case <-timer.C:
 			}
 		}
 	}()

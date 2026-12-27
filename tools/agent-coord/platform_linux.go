@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -686,11 +687,35 @@ func meminfo(key string) (int64, bool) {
 	return 0, false
 }
 
+const memTotalTTL = 30 * time.Second
+
+var memTotalCache struct {
+	mu   sync.Mutex
+	root string
+	at   time.Time
+	val  int64
+}
+
 func memTotal() int64 {
+	root := procRoot
+	memTotalCache.mu.Lock()
+	if memTotalCache.val > 0 && memTotalCache.root == root && time.Since(memTotalCache.at) < memTotalTTL {
+		v := memTotalCache.val
+		memTotalCache.mu.Unlock()
+		return v
+	}
+	memTotalCache.mu.Unlock()
 	v, ok := meminfo("MemTotal")
 	if !ok {
 		panic("no MemTotal in /proc/meminfo")
 	}
+	memTotalCache.mu.Lock()
+	if procRoot == root {
+		memTotalCache.root = root
+		memTotalCache.at = time.Now()
+		memTotalCache.val = v
+	}
+	memTotalCache.mu.Unlock()
 	return v
 }
 
@@ -714,6 +739,13 @@ var vmScan struct {
 // measureVMs finds running QEMU guests: pid, name, cores in use over sample
 // seconds, and memory (resident plus swapped out).
 func measureVMs(sample float64) []VM {
+	return measureVMsCtx(context.Background(), sample)
+}
+
+func measureVMsCtx(ctx context.Context, sample float64) []VM {
+	if ctx.Err() != nil {
+		return nil
+	}
 	vmScan.Lock()
 	fresh := !vmScan.at.IsZero() && time.Since(vmScan.at) < VMScanEvery
 	for i, g := range vmScan.guests {
@@ -736,7 +768,7 @@ func measureVMs(sample float64) []VM {
 	if len(guests) == 0 {
 		return []VM{}
 	}
-	return measureGuests(guests, sample)
+	return measureGuestsCtx(ctx, guests, sample)
 }
 
 // findVMs lists the QEMU guests among all processes: pid and name.
@@ -769,16 +801,18 @@ func findVMs() []VM {
 	return guests
 }
 
-// measureGuests fills in the cores each guest used over sample seconds and
-// its memory.
-func measureGuests(guests []VM, sample float64) []VM {
+// measureGuestsCtx fills in the cores each guest used over sample seconds and
+// its memory, returning early if ctx is canceled.
+func measureGuestsCtx(ctx context.Context, guests []VM, sample float64) []VM {
 	before := make([]*float64, len(guests))
 	for i, g := range guests {
 		if v, ok := cpuSeconds(g.PID, false); ok {
 			before[i] = &v
 		}
 	}
-	time.Sleep(time.Duration(sample * float64(time.Second)))
+	if !sleepCtx(ctx, time.Duration(sample*float64(time.Second))) {
+		return nil
+	}
 	for i := range guests {
 		after, ok := cpuSeconds(guests[i].PID, false)
 		if ok && before[i] != nil {

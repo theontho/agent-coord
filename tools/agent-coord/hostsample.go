@@ -29,16 +29,22 @@ func (c *Coordinator) hostFile() string {
 	return filepath.Join(filepath.Dir(c.historyFile), "host.jsonl")
 }
 
+// hostSampleDue reports whether sampleHost will record a host sample at mono.
+func (c *Coordinator) hostSampleDue(mono float64) bool {
+	if c.memoryOnly {
+		return false
+	}
+	last := c.hostMark
+	return last == nil || mono-last.mono >= HostSampleEvery || mono < last.mono
+}
+
 // sampleHost appends a host sample when one is due (caller holds c.mu).
 // slices are the CPU seconds agents.slice and leases.slice have used (Linux).
 func (c *Coordinator) sampleHost(mono float64, sample Sample, slices map[string]float64) {
-	if c.memoryOnly {
+	if !c.hostSampleDue(mono) {
 		return
 	}
 	last := c.hostMark
-	if last != nil && mono-last.mono < HostSampleEvery && mono >= last.mono {
-		return
-	}
 	c.hostMark = &hostMark{mono, slices}
 	if last == nil {
 		return // rates need two readings

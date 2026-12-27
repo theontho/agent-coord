@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -200,30 +202,115 @@ func (c *Coordinator) stateAlerts(raise func(*Alert, string), still func(kind, s
 	}
 }
 
+// lastLeaseTailBytes is the tail chunk scanned first by lastLeaseNumber on
+// uncompressed history logs before falling back to a full scan.
+const lastLeaseTailBytes = 64 << 10
+
+var idFieldToken = []byte(`"id"`)
+
+func leaseNumberFromLine(line []byte) int {
+	if len(line) == 0 || !bytes.Contains(line, idFieldToken) {
+		return 0
+	}
+	var e struct {
+		ID string `json:"id"`
+	}
+	if json.Unmarshal(line, &e) == nil && leaseIDPattern.MatchString(e.ID) {
+		if n, err := strconv.Atoi(e.ID[1:]); err == nil {
+			return n
+		}
+	}
+	return 0
+}
+
+func maxLeaseNumberInLines(buf []byte) int {
+	top := 0
+	end := len(buf)
+	for end > 0 {
+		start := bytes.LastIndexByte(buf[:end], '\n') + 1
+		if n := leaseNumberFromLine(buf[start:end]); n > top {
+			top = n
+		}
+		if start == 0 {
+			break
+		}
+		end = start - 1
+	}
+	return top
+}
+
 // lastLeaseNumber is the largest lease number in the newest history file.
 func lastLeaseNumber(path string) int {
 	top := 0
 	files := historyFiles(path)
 	for _, name := range lastN(files, 1) {
+		if !strings.HasSuffix(name, ".zst") && !strings.HasSuffix(name, ".zstd") && !strings.HasSuffix(name, ".gz") {
+			if n, done := lastLeaseNumberTail(name); done {
+				top = max(top, n)
+				continue
+			}
+		}
 		rc, err := openHistoryFile(name)
 		if err != nil {
 			continue
 		}
-		data, err := io.ReadAll(rc)
+		br := bufio.NewReaderSize(rc, 64<<10)
+		for {
+			line, err := br.ReadBytes('\n')
+			if n := leaseNumberFromLine(line); n > top {
+				top = n
+			}
+			if err != nil {
+				break
+			}
+		}
 		rc.Close()
-		if err != nil {
-			continue
-		}
-		for _, line := range bytes.Split(data, []byte("\n")) {
-			var e struct {
-				ID string `json:"id"`
-			}
-			if json.Unmarshal(line, &e) == nil && leaseIDPattern.MatchString(e.ID) {
-				if n, err := strconv.Atoi(e.ID[1:]); err == nil {
-					top = max(top, n)
-				}
-			}
-		}
 	}
 	return top
+}
+
+// lastLeaseNumberTail reads at most the last 64 KiB of an uncompressed file
+// and scans backwards for the largest lease number. Returns (n, true) if a
+// lease number was found or the entire file fit inside the tail chunk.
+func lastLeaseNumberTail(name string) (int, bool) {
+	f, err := os.Open(name)
+	if err != nil {
+		return 0, false
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() {
+		return 0, false
+	}
+	size := st.Size()
+	if size == 0 {
+		return 0, true
+	}
+	full := size <= lastLeaseTailBytes
+	readLen := size
+	if !full {
+		readLen = lastLeaseTailBytes
+		if _, err := f.Seek(size-readLen, io.SeekStart); err != nil {
+			return 0, false
+		}
+	}
+	buf := make([]byte, readLen)
+	n, err := io.ReadFull(f, buf)
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		return 0, false
+	}
+	buf = buf[:n]
+	if !full {
+		// Drop the leading partial line when starting mid-file.
+		if nl := bytes.IndexByte(buf, '\n'); nl >= 0 {
+			buf = buf[nl+1:]
+		} else {
+			return 0, false
+		}
+	}
+	top := maxLeaseNumberInLines(buf)
+	if top > 0 || full {
+		return top, true
+	}
+	return 0, false
 }

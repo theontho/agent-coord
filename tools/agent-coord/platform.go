@@ -125,14 +125,42 @@ func capacity() (float64, int64) {
 	return float64(runtime.NumCPU()), memTotal() - ReserveMem
 }
 
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
 // measure samples VMs (measureVMs), cores busy host-wide over sample
 // seconds, and memory available now.
 func measure(sample float64) Sample {
+	return measureCtx(context.Background(), sample)
+}
+
+// measureCtx is measure, returning promptly if ctx is canceled during the
+// sampling window.
+func measureCtx(ctx context.Context, sample float64) Sample {
+	if ctx.Err() != nil {
+		return Sample{}
+	}
 	before, _ := hostBusy()
-	vms := measureVMs(sample)
+	vms := measureVMsCtx(ctx, sample)
+	if ctx.Err() != nil {
+		return Sample{}
+	}
 	after, _ := hostBusy()
 	if len(vms) == 0 {
-		time.Sleep(time.Duration(sample * float64(time.Second)))
+		if !sleepCtx(ctx, time.Duration(sample*float64(time.Second))) {
+			return Sample{}
+		}
 		after, _ = hostBusy()
 	}
 	available, commit := availableMemory()

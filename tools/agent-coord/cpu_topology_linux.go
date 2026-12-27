@@ -61,8 +61,9 @@ func linuxCPUTopology(root string, allowed, delegated []int, prev cpuTopology) c
 			}
 		}
 		if slices.ContainsFunc(cpus, func(cpu int) bool { return scores[cpu] == 0 }) {
-			// Missing capacity altogether is normal on some kernels.
-			if len(scores) > 0 || name != "cpu_capacity" {
+			// Missing capacity or cpufreq altogether is normal on VMs/containers;
+			// only retry when some CPUs have scores and others are not ready yet.
+			if len(scores) > 0 {
 				t.incomplete = true
 			}
 			continue
