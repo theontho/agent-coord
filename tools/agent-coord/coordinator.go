@@ -562,6 +562,9 @@ func (c *Coordinator) save() {
 // snapshot saves the side files and returns the encoded state, or nil when
 // it is what was last encoded (caller holds c.mu).
 func (c *Coordinator) snapshot() []byte {
+	if c.memoryOnly {
+		return nil
+	}
 	c.saveSideFiles()
 	serialized, err := c.encodeState()
 	if err != nil || bytes.Equal(serialized, c.saved) {
@@ -573,7 +576,7 @@ func (c *Coordinator) snapshot() []byte {
 // stage encodes a dirty state for the writer and returns its sequence
 // number, 0 when nothing is new (caller holds c.mu; the service only).
 func (c *Coordinator) stage() int64 {
-	if !c.dirty {
+	if c.memoryOnly || !c.dirty {
 		return 0
 	}
 	c.dirty, c.mustFlush = false, false
@@ -587,6 +590,9 @@ func (c *Coordinator) stage() int64 {
 
 // flushState writes a dirty state now (outside c.mu while writing).
 func (c *Coordinator) flushState() {
+	if c.memoryOnly {
+		return
+	}
 	c.mu.Lock()
 	seq := c.stage()
 	c.mu.Unlock()
@@ -639,6 +645,9 @@ func (w *stateWriter) flush(seq int64, write func([]byte) bool) {
 // writeState replaces the state file with data (a temp file, then rename).
 // A failure is kept for an alert (stateAlerts) until a write succeeds.
 func (c *Coordinator) writeState(data []byte) bool {
+	if c.memoryOnly {
+		return false
+	}
 	err := c.replaceState(data)
 	if err != nil {
 		c.stderr("agent-coord: state: %v", err)
@@ -1836,6 +1845,9 @@ func (c *Coordinator) recentFootprint(pid int) (int64, bool) {
 // Flush saves everything still pending (the state, including agents' last
 // seen times, and what was learned); the service calls it on the way out.
 func (c *Coordinator) Flush() {
+	if c.memoryOnly {
+		return
+	}
 	c.mu.Lock()
 	c.side.agentsAt = time.Time{}
 	c.saveLearned(true)

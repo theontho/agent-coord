@@ -87,11 +87,13 @@ func serveContext(ctx context.Context, socketPath, stateFile string, opts Option
 	} else {
 		// Before touching the socket: a second service must not take it over,
 		// even if started with a different state directory.
-		release, ok := claimState(stateFile, StateLockWait)
-		if !ok {
-			return fail("agent-coord: another service is using %s", filepath.Dir(stateFile))
+		if !opts.MemoryOnly {
+			release, ok := claimState(stateFile, StateLockWait)
+			if !ok {
+				return fail("agent-coord: another service is using %s", filepath.Dir(stateFile))
+			}
+			defer release()
 		}
-		defer release()
 		if probe, err := net.DialTimeout("unix", socketPath, 500*time.Millisecond); err == nil {
 			_ = probe.Close()
 			return fail("agent-coord: another service is already listening on %s", socketPath)

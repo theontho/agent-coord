@@ -127,6 +127,9 @@ func (c *Coordinator) appendMessage(m *Message) {
 // at most every AgentsSaveEvery) and rewrites messages.jsonl once trimming
 // left it long.
 func (c *Coordinator) saveSideFiles() {
+	if c.memoryOnly {
+		return
+	}
 	e := &c.side
 	if e.agents == nil || time.Since(e.agentsAt) >= AgentsSaveEvery {
 		if data, err := json.Marshal(c.State.Agents); err == nil {
