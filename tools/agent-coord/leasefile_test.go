@@ -227,105 +227,109 @@ func TestRunWithMinMax(t *testing.T) {
 // projects, current and old clients) are admitted as before: on random
 // sequences, every term elastic leases add is zero at every step.
 func TestNewTermsAreZeroForFixedOnlyWorkloads(t *testing.T) {
-	pids := []int{os.Getpid(), sleeper(t).Process.Pid} // processes this test owns
+	t.Parallel()
 	for seed := range 60 {
-		rng := rand.New(rand.NewSource(int64(seed)))
-		f := newEfix(t)
-		f.cores = 12
-		f.checkGrants = false
-		for _, pid := range pids {
-			f.cpu[pid] = 0
-		}
-		pick := func(options ...any) any { return options[rng.Intn(len(options))] }
-		for step := range 40 {
-			where := func() string { return "seed " + itoa(seed) + " step " + itoa(step) }
-			op := rng.Float64()
-			switch {
-			case op < 0.45:
-				project := pick("p", "q", "r").(string)
-				cores := pick(1.0, 2.0, 3.0, 4.0, 6.0, 11.0, 12.0).(float64)
-				headroom := pick(0.0, 0.0, 0.0, 1.0, 2.0).(float64)
-				io, running := rng.Float64() < 0.1, rng.Float64() < 0.1
-				req := map[string]any{"op": "acquire", "agent": "a" + itoa(rng.Intn(3)),
-					"pid": float64(pids[rng.Intn(2)]), "cores": cores,
-					"mem": pick(1.0, 2.0, 4.0, 8.0).(float64) * float64(GiB), "label": "job",
-					"expect": pick(60.0, 600.0, 3600.0), "headroom": headroom,
-					"locks": pick([]any{}, []any{}, []any{"nas"}), "exclusive_locks": pick([]any{}, []any{}, []any{}, []any{"gpu"}),
-					"io": io, "running": running}
-				if rng.Float64() < 0.7 { // a current client, else an old one
-					req["project"], req["repo"], req["client"] = project, project, float64(ClientVersion)
-				}
-				r := f.c.Handle(req)
-				claim := cores
-				if io {
-					claim = 1
-				}
-				_, refused := r["error"]
-				locks, _ := req["exclusive_locks"].([]any)
-				tooBig := max(cores, claim+headroom) > 12
-				if io && (headroom > 0 || len(locks) > 0) || headroom > 0 && running {
-					continue // refused as before (combinations main never allowed)
-				}
-				if refused != (tooBig && !running) {
-					t.Fatalf("%s: %v for %v", where(), r, req)
-				}
-				if !refused {
-					if s := str(r["state"]); s != "granted" && s != "waiting" {
-						t.Fatalf("%s: %v", where(), r)
+		t.Run("seed-"+itoa(seed), func(t *testing.T) {
+			t.Parallel()
+			rng := rand.New(rand.NewSource(int64(seed)))
+			f := newEfix(t)
+			f.cores = 12
+			f.checkGrants = false
+			pids := []int{f.pid(), f.pid()}
+			for _, pid := range pids {
+				f.cpu[pid] = 0
+			}
+			pick := func(options ...any) any { return options[rng.Intn(len(options))] }
+			for step := range 40 {
+				where := func() string { return "seed " + itoa(seed) + " step " + itoa(step) }
+				op := rng.Float64()
+				switch {
+				case op < 0.45:
+					project := pick("p", "q", "r").(string)
+					cores := pick(1.0, 2.0, 3.0, 4.0, 6.0, 11.0, 12.0).(float64)
+					headroom := pick(0.0, 0.0, 0.0, 1.0, 2.0).(float64)
+					io, running := rng.Float64() < 0.1, rng.Float64() < 0.1
+					req := map[string]any{"op": "acquire", "agent": "a" + itoa(rng.Intn(3)),
+						"pid": float64(pids[rng.Intn(2)]), "cores": cores,
+						"mem": pick(1.0, 2.0, 4.0, 8.0).(float64) * float64(GiB), "label": "job",
+						"expect": pick(60.0, 600.0, 3600.0), "headroom": headroom,
+						"locks": pick([]any{}, []any{}, []any{"nas"}), "exclusive_locks": pick([]any{}, []any{}, []any{}, []any{"gpu"}),
+						"io": io, "running": running}
+					if rng.Float64() < 0.7 { // a current client, else an old one
+						req["project"], req["repo"], req["client"] = project, project, float64(ClientVersion)
 					}
-					if r["state"] == "granted" {
-						if x := f.lease(r); x.Cores != cores {
-							t.Fatalf("%s: granted %v of %v", where(), x.Cores, cores)
+					r := f.c.Handle(req)
+					claim := cores
+					if io {
+						claim = 1
+					}
+					_, refused := r["error"]
+					locks, _ := req["exclusive_locks"].([]any)
+					tooBig := max(cores, claim+headroom) > 12
+					if io && (headroom > 0 || len(locks) > 0) || headroom > 0 && running {
+						continue // refused as before (combinations main never allowed)
+					}
+					if refused != (tooBig && !running) {
+						t.Fatalf("%s: %v for %v", where(), r, req)
+					}
+					if !refused {
+						if s := str(r["state"]); s != "granted" && s != "waiting" {
+							t.Fatalf("%s: %v", where(), r)
 						}
-					} else {
-						for _, word := range []string{"fair share", "never shrunk", "elastic", "MIN:MAX"} {
-							if strings.Contains(str(r["reason"]), word) {
-								t.Fatalf("%s: reason %q", where(), r["reason"])
+						if r["state"] == "granted" {
+							if x := f.lease(r); x.Cores != cores {
+								t.Fatalf("%s: granted %v of %v", where(), x.Cores, cores)
+							}
+						} else {
+							for _, word := range []string{"fair share", "never shrunk", "elastic", "MIN:MAX"} {
+								if strings.Contains(str(r["reason"]), word) {
+									t.Fatalf("%s: reason %q", where(), r["reason"])
+								}
 							}
 						}
 					}
+				case op < 0.65:
+					ids := []string{}
+					for _, x := range append(append([]*Lease{}, f.c.State.Leases...), f.c.State.Queue...) {
+						ids = append(ids, x.ID)
+					}
+					if len(ids) > 0 {
+						f.c.Handle(m("op", "release", "id", ids[rng.Intn(len(ids))]))
+					}
+				default:
+					dt := pick(2.0, 4.0, 15.0, 40.0).(float64)
+					f.now += dt
+					f.mono += dt
+					for _, pid := range pids {
+						f.cpu[pid] += rng.Float64() * 8 * dt
+					}
+					f.busy = rng.Float64() * 12
+					f.c.Tick()
 				}
-			case op < 0.65:
-				ids := []string{}
-				for _, x := range append(append([]*Lease{}, f.c.State.Leases...), f.c.State.Queue...) {
-					ids = append(ids, x.ID)
+				once := f.c.countedOnce()
+				for _, x := range f.c.State.Leases {
+					if once[x.ID] && len(x.ExclusiveLocks) == 0 {
+						t.Fatalf("%s: %s counted once", where(), x.ID)
+					}
+					if x.Elastic || x.MaxCores > 0 {
+						t.Fatalf("%s: %s elastic", where(), x.ID)
+					}
 				}
-				if len(ids) > 0 {
-					f.c.Handle(m("op", "release", "id", ids[rng.Intn(len(ids))]))
+				if len(f.c.outOfBusy()) == 0 { // nothing counted once, nor warming (Go's warmup accounting)
+					if got := f.c.netBusy(nil); got != max(0, f.c.busy) {
+						t.Fatalf("%s: netBusy %v, busy %v", where(), got, f.c.busy)
+					}
 				}
-			default:
-				dt := pick(2.0, 4.0, 15.0, 40.0).(float64)
-				f.now += dt
-				f.mono += dt
-				for _, pid := range pids {
-					f.cpu[pid] += rng.Float64() * 8 * dt
+				assertEq(t, f.c.eps(), 0.0)
+				if len(f.resized) != 0 {
+					t.Fatalf("%s: resized %v", where(), f.resized)
 				}
-				f.busy = rng.Float64() * 12
-				f.c.Tick()
 			}
-			once := f.c.countedOnce()
-			for _, x := range f.c.State.Leases {
-				if once[x.ID] && len(x.ExclusiveLocks) == 0 {
-					t.Fatalf("%s: %s counted once", where(), x.ID)
-				}
-				if x.Elastic || x.MaxCores > 0 {
-					t.Fatalf("%s: %s elastic", where(), x.ID)
+			for _, e := range f.history() {
+				if e["event"] == "resized" || e["event"] == "unfair" {
+					t.Fatalf("seed %d: %v", seed, e)
 				}
 			}
-			if len(f.c.outOfBusy()) == 0 { // nothing counted once, nor warming (Go's warmup accounting)
-				if got := f.c.netBusy(nil); got != max(0, f.c.busy) {
-					t.Fatalf("%s: netBusy %v, busy %v", where(), got, f.c.busy)
-				}
-			}
-			assertEq(t, f.c.eps(), 0.0)
-			if len(f.resized) != 0 {
-				t.Fatalf("%s: resized %v", where(), f.resized)
-			}
-		}
-		for _, e := range f.history() {
-			if e["event"] == "resized" || e["event"] == "unfair" {
-				t.Fatalf("seed %d: %v", seed, e)
-			}
-		}
+		})
 	}
 }

@@ -10,10 +10,12 @@ import (
 // reads on goroutines instead and answers from its last reading.
 
 const (
-	MountReuse   = 2 * time.Second  // a reading this fresh is used as is
-	MountStale   = 30 * time.Second // older than this, a mount that does not answer counts as unreadable
-	MountTimeout = time.Second      // how long the first reading of a mount is waited for
+	MountReuse = 2 * time.Second  // a reading this fresh is used as is
+	MountStale = 30 * time.Second // older than this, a mount that does not answer counts as unreadable
 )
+
+// MountTimeout is how long the first reading of a mount is waited for (var so tests can shorten it).
+var MountTimeout = time.Second
 
 type mountProbe struct {
 	read func(mount string) int64

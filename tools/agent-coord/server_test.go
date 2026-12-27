@@ -46,13 +46,16 @@ func TestServeSpeaksOneJSONLinePerConnection(t *testing.T) {
 }
 
 func TestProfileOpWritesACPUProfileAndCountsRequests(t *testing.T) {
+	setConst(t, &profileMinSeconds, 0.05)
+	started := make(chan struct{})
+	setConst(t, &profileStartedHook, func() { close(started) })
 	c := newCoordinator(filepath.Join(t.TempDir(), "state.json"), Options{
 		Measure:  func() Sample { return Sample{Available: 64 * GiB} },
 		Capacity: func() (float64, int64) { return 8, 16 * GiB },
 	})
 	done := make(chan map[string]any)
-	go func() { done <- answer([]byte(`{"op":"profile","seconds":1}`), c, "", func() {}) }()
-	time.Sleep(200 * time.Millisecond)
+	go func() { done <- answer([]byte(`{"op":"profile","seconds":0.05}`), c, "", func() {}) }()
+	<-started
 	answer([]byte(`{"op":"ping","agent":"a"}`), c, "", func() {})
 	answer([]byte(`{"op":"ping","agent":"a"}`), c, "", func() {})
 	r := <-done
@@ -117,6 +120,9 @@ func TestServeContextDrainsInFlightAndUnblocksIdleOnShutdown(t *testing.T) {
 	if windows {
 		t.Skip("Unix socket")
 	}
+	setConst(t, &profileMinSeconds, 0.05)
+	started := make(chan struct{})
+	setConst(t, &profileStartedHook, func() { close(started) })
 	dir := shortTempDir(t)
 	sock := filepath.Join(dir, "sock")
 	ctx, cancel := context.WithCancel(context.Background())
@@ -137,10 +143,14 @@ func TestServeContextDrainsInFlightAndUnblocksIdleOnShutdown(t *testing.T) {
 		t.Fatalf("dial idle: %v", err)
 	}
 	defer idleConn.Close()
-	// Give the accept loop a moment to register idleConn.
-	time.Sleep(30 * time.Millisecond)
+	// Ensure the accept loop has accepted and registered idleConn before proceeding.
+	if _, err := rawCall(map[string]any{"op": "ping"}, sock); err != nil {
+		cancel()
+		<-done
+		t.Fatalf("ping after idle dial: %v", err)
+	}
 
-	// 2. Start a valid in-flight request (profile 1s runs inside handleConn outside c.mu)
+	// 2. Start a valid in-flight request (profile runs inside handleConn outside c.mu)
 	//    and cancel ctx while it is executing. serveContext must wait for it to reply
 	//    before returning, while immediately unblocking idleConn.
 	inflightConn, err := net.Dial("unix", sock)
@@ -150,19 +160,19 @@ func TestServeContextDrainsInFlightAndUnblocksIdleOnShutdown(t *testing.T) {
 		t.Fatalf("dial inflight: %v", err)
 	}
 	defer inflightConn.Close()
-	if _, err := inflightConn.Write([]byte(`{"op":"profile","seconds":1}` + "\n")); err != nil {
+	if _, err := inflightConn.Write([]byte(`{"op":"profile","seconds":0.2}` + "\n")); err != nil {
 		cancel()
 		<-done
 		t.Fatalf("write inflight: %v", err)
 	}
-	time.Sleep(150 * time.Millisecond)
+	<-started
 
 	cancel()
 	// Server must NOT exit while the in-flight profile request is still running.
 	select {
 	case err := <-done:
 		t.Fatalf("serveContext exited before in-flight request finished (err=%v)", err)
-	case <-time.After(150 * time.Millisecond):
+	case <-time.After(40 * time.Millisecond):
 	}
 
 	// In-flight request finishes and receives its reply cleanly.

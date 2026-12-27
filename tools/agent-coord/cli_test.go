@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -486,11 +487,11 @@ func startTestService(t *testing.T) string {
 	ctx, cancel := context.WithCancel(context.Background())
 	ready := make(chan struct{})
 	done := make(chan error, 1)
-	captureOutput(t)
 	go func() {
 		done <- serveContext(ctx, filepath.Join(dir, "sock"), filepath.Join(dir, "state.json"), Options{
 			Measure:  func() Sample { return Sample{Available: 64 * GiB} },
 			Capacity: func() (float64, int64) { return 8, 16 * GiB },
+			Out:      io.Discard,
 		}, ready)
 	}()
 	select {
@@ -520,6 +521,7 @@ func spawnWorks() bool {
 }
 
 func TestServiceMessagesRoundTrip(t *testing.T) {
+	t.Parallel()
 	dir := startTestService(t)
 	if _, errs, code := cliProcess(t, dir, "--as", "a", "send", "--to", "b", "hello"); code != 0 {
 		t.Fatalf("send: %d %s", code, errs)
@@ -533,6 +535,7 @@ func TestServiceMessagesRoundTrip(t *testing.T) {
 }
 
 func TestServiceIODefaultsAndHistoryRoundTrip(t *testing.T) {
+	t.Parallel()
 	dir := startTestService(t)
 	if _, errs, code := cliProcess(t, dir, "check", "--io"); code != 0 {
 		t.Fatalf("check --io: %d %s", code, errs)
@@ -567,6 +570,7 @@ func TestServiceIODefaultsAndHistoryRoundTrip(t *testing.T) {
 }
 
 func TestServiceRunReturnsTheCommandsExitCode(t *testing.T) {
+	t.Parallel()
 	dir := startTestService(t)
 	if !spawnWorks() {
 		t.Skip("spawnLimited not implemented yet (stub)")
@@ -598,18 +602,31 @@ func TestServiceRunReturnsTheCommandsExitCode(t *testing.T) {
 }
 
 func TestServiceRunForwardsSignals(t *testing.T) {
+	t.Parallel()
 	dir := startTestService(t)
 	if windows || !spawnWorks() {
 		t.Skip("needs Unix signals and a real spawnLimited")
 	}
+	ready := filepath.Join(dir, "ready")
 	cmd := exec.Command(os.Args[0], "--as", "t", "run", "--cores", "1", "--mem", "64M", "--label", "sleep",
-		"--", "sh", "-c", "trap 'exit 9' TERM; sleep 30 & wait")
+		"--", "sh", "-c", `trap 'exit 9' TERM; : > "$READY_FILE"; sleep 30 & wait`)
 	cmd.Env = append(os.Environ(), "AGENT_COORD_TEST_CLI=1", "AGENT_COORD_RUNTIME_DIR="+dir,
-		"AGENT_COORD_STATE_DIR="+dir)
+		"AGENT_COORD_STATE_DIR="+dir, "READY_FILE="+ready)
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(time.Second)
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, err := os.Stat(ready); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			t.Fatal("child never became ready")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	cmd.Process.Signal(syscall.SIGTERM)
 	err := cmd.Wait()
 	exit, _ := err.(*exec.ExitError)
@@ -621,6 +638,7 @@ func TestServiceRunForwardsSignals(t *testing.T) {
 func itoa(n int) string { return strings.TrimSpace(g(float64(n))) }
 
 func TestServiceRunNotifiesOnFailure(t *testing.T) {
+	t.Parallel()
 	dir := startTestService(t)
 	if !spawnWorks() {
 		t.Skip("spawnLimited not implemented yet (stub)")

@@ -18,6 +18,8 @@ type ElasticConfig struct {
 	DefaultWeight float64
 	// Least time between two changes of one lease's size (preemption excepted).
 	ResizeInterval float64
+	// Seconds after a lease starts before idle shrink or growth may resize it (default Warmup).
+	ResizeWarmup float64
 	// An elastic lease using under IdleFraction of its grant for IdleAfter
 	// seconds is offered down to max(MIN, ceil(peak use / IdleTargetUse)).
 	IdleFraction  float64
@@ -94,7 +96,7 @@ type ResourceConfig struct {
 const MaxResourceCount = 1000
 
 func DefaultElasticConfig() *ElasticConfig {
-	return &ElasticConfig{DefaultWeight: 1, ResizeInterval: 60, IdleFraction: 0.5, IdleAfter: 120,
+	return &ElasticConfig{DefaultWeight: 1, ResizeInterval: 60, ResizeWarmup: Warmup, IdleFraction: 0.5, IdleAfter: 120,
 		IdleTargetUse: 0.7, GrowDemand: 0.75, GrowMargin: 1, LeaseCPUWeight: 20, AgentsMemoryLow: 0.20, MemoryHigh: 0.9,
 		LeaseIOWeight: DefaultLeaseIOWeight, AgentsIOLatencyMS: DefaultAgentsIOLatencyMS,
 		Projects: map[string]float64{}, LockDelay: DefaultLockDelay, Resources: map[string]*ResourceConfig{},
@@ -116,6 +118,7 @@ var configSettings = map[string]configSetting{
 	"exclusive_memory_reserve_mib": {512, 4096, false, func(c *ElasticConfig) *float64 { return &c.ExclusiveMemoryReserveMiB }},
 	"default_weight":               {0, 1000, true, func(c *ElasticConfig) *float64 { return &c.DefaultWeight }},
 	"resize_interval":              {0, 3600, false, func(c *ElasticConfig) *float64 { return &c.ResizeInterval }},
+	"resize_warmup":                {0, 3600, false, func(c *ElasticConfig) *float64 { return &c.ResizeWarmup }},
 	"idle_fraction":                {0, 1, false, func(c *ElasticConfig) *float64 { return &c.IdleFraction }},
 	"idle_after":                   {0, 86400, false, func(c *ElasticConfig) *float64 { return &c.IdleAfter }},
 	"idle_target_use":              {0, 1, true, func(c *ElasticConfig) *float64 { return &c.IdleTargetUse }},

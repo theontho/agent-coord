@@ -32,6 +32,9 @@ func (c *Coordinator) hostFile() string {
 // sampleHost appends a host sample when one is due (caller holds c.mu).
 // slices are the CPU seconds agents.slice and leases.slice have used (Linux).
 func (c *Coordinator) sampleHost(mono float64, sample Sample, slices map[string]float64) {
+	if c.memoryOnly {
+		return
+	}
 	last := c.hostMark
 	if last != nil && mono-last.mono < HostSampleEvery && mono >= last.mono {
 		return

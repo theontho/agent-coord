@@ -1,6 +1,9 @@
 package main
 
-import "os"
+import (
+	"io"
+	"os"
+)
 
 // This file fixes the seams between the parts of agent-coord.
 //
@@ -154,4 +157,11 @@ type Options struct {
 	// Clocks: wall seconds since the epoch, and monotonic seconds.
 	Now  func() float64
 	Mono func() float64
+
+	// Process liveness hooks and in-memory mode (used by tests to avoid
+	// spawning real processes or writing state/history to disk).
+	Alive        func(pid int) bool
+	ProcessStart func(pid int) string
+	MemoryOnly   bool
+	Out          io.Writer // optional output writer for serveContext (defaults to stdout)
 }

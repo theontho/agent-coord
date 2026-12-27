@@ -638,6 +638,8 @@ func TestSettlesOver900TicksWithResizableLeases(t *testing.T) {
 	f.advance(8, nil)
 	c := f.ask(2, 8, "c")
 	changes := []int{}
+	baseResized := len(f.resizedEvents())
+	totalChanges := 0
 	for tick := range 900 {
 		busyC := int(float64(tick)*Tick/300)%2 == 0
 		usage := map[string]float64{str(a["id"]): f.lease(a).Cores, str(b["id"]): 0.8 * f.lease(b).Cores,
@@ -645,10 +647,13 @@ func TestSettlesOver900TicksWithResizableLeases(t *testing.T) {
 		if busyC {
 			usage[str(c["id"])] = f.lease(c).Cores
 		}
-		before := len(f.resizedEvents())
+		before := len(f.resized)
 		f.advance(Tick, usage)
-		changes = append(changes, len(f.resizedEvents())-before)
+		d := len(f.resized) - before
+		changes = append(changes, d)
+		totalChanges += d
 	}
+	assertEq(t, len(f.resizedEvents())-baseResized, totalChanges)
 	for i := 0; i < 900; i += 150 {
 		window := 0
 		for _, n := range changes[i : i+150] {
@@ -763,6 +768,37 @@ func TestStatusAndHistoryText(t *testing.T) {
 	}
 	if !regexp.MustCompile(`resized +` + str(a["id"]) + ` .*2:8 \[project p\] \[8->4 cores\]`).MatchString(o.String()) {
 		t.Fatalf("history:\n%s", o)
+	}
+}
+
+func TestResizeWarmupConfigAndBehavior(t *testing.T) {
+	t.Parallel()
+	assertEq(t, loadConfig("").ResizeWarmup, Warmup)
+
+	f := newEfix(t)
+	cfgPath := f.writeConfig("resize_warmup = 2\nidle_after = 4\nresize_interval = 2\n")
+	f.c.reloadConfig()
+	assertEq(t, f.c.config.ResizeWarmup, 2.0)
+
+	// Invalid resize_warmup keeps default Warmup and reports a config error.
+	badPath := filepath.Join(t.TempDir(), "bad.toml")
+	if err := os.WriteFile(badPath, []byte("resize_warmup = -1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bad := loadConfig(badPath)
+	assertEq(t, bad.ResizeWarmup, Warmup)
+	if len(bad.Errors) == 0 {
+		t.Fatal("expected error for negative resize_warmup")
+	}
+
+	// Valid short warmup allows idle shrink right after 2s warmup + 4s idle.
+	f.c.config = loadConfig(cfgPath)
+	a := f.ask(2, 8, "p")
+	f.advance(4, map[string]float64{str(a["id"]): 0.1}) // past 2s warmup, 2s idle mark so far
+	assertEq(t, f.lease(a).Cores, 8.0)
+	f.advance(6, map[string]float64{str(a["id"]): 0.1}) // past idle_after=4s
+	if f.lease(a).Cores >= 8.0 {
+		t.Fatalf("expected idle shrink with resize_warmup=2, still at %v", f.lease(a).Cores)
 	}
 }
 

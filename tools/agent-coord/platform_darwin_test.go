@@ -41,6 +41,7 @@ func treeCPU(pid int) float64 {
 }
 
 func TestDarwinCapsStopsAChildTreeOverItsMemory(t *testing.T) {
+	setConst(t, &darwinCapsPeriod, 0.1)
 	proc := selfCommand("hog-parent")
 	if err := proc.Start(); err != nil {
 		t.Fatal(err)
@@ -67,9 +68,8 @@ func TestDarwinCapsStopsAChildTreeOverItsMemory(t *testing.T) {
 }
 
 func TestDarwinCapsThrottlesASpinningTreeTowardItsCores(t *testing.T) {
-	saved := capsCPUWindow
-	capsCPUWindow = 3
-	defer func() { capsCPUWindow = saved }()
+	setConst(t, &capsCPUWindow, 0.5)
+	setConst(t, &darwinCapsPeriod, 0.1)
 	proc := selfCommand("spinners")
 	if err := proc.Start(); err != nil {
 		t.Fatal(err)
@@ -77,10 +77,14 @@ func TestDarwinCapsThrottlesASpinningTreeTowardItsCores(t *testing.T) {
 	pid := proc.Process.Pid
 	notices := &noticeLog{}
 	caps := startDarwinCaps(pid, 0.5, 4*GiB, notices.add)
-	time.Sleep(6 * time.Second)
+	deadline := time.Now().Add(5 * time.Second)
+	for !notices.has("throttle") && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
 	cpu0 := treeCPU(pid)
-	time.Sleep(6 * time.Second)
-	rate := (treeCPU(pid) - cpu0) / 6
+	t0 := time.Now()
+	time.Sleep(1 * time.Second)
+	rate := (treeCPU(pid) - cpu0) / time.Since(t0).Seconds()
 	caps.Close()
 	for _, p := range treePIDs(pid) {
 		_ = syscall.Kill(p, syscall.SIGKILL)

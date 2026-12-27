@@ -131,6 +131,7 @@ func TestTestGuardPanicsForAProcessOutsideTheTest(t *testing.T) {
 // Only safesignal*.go may send signals; the few pinned-handle senders call
 // checkSignal first, except for a Windows child we just created suspended.
 func TestOnlySafeSignalSendsSignals(t *testing.T) {
+	t.Parallel()
 	raw := regexp.MustCompile(`syscall\.Kill\(|unix\.Kill\(|\.Signal\(|\.Kill\(\)|PidfdSendSignal\(|TerminateProcess\(|killProcess\(`)
 	allowed := map[string][]string{
 		"platform_windows.go": {"killErr := proc.Kill()"},                         // creation handle, before the child could run

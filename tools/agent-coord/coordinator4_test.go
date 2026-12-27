@@ -175,7 +175,7 @@ func TestMeasuredNestedLeaseIsTakenOutOfTheOuterOne(t *testing.T) {
 
 func TestMeasuredEndedEventRecordsPeaksAndPeaksQuery(t *testing.T) {
 	t.Parallel()
-	f := newMfix(t)
+	f := newPersistedMfix(t)
 	cpu := 0.0
 	f.c.cpuSeconds = func(int) (float64, bool) { return cpu, true }
 	for _, peak := range []int64{6, 9, 8} {
@@ -226,7 +226,7 @@ func TestMeasuredReservedMemoryStillCountsAfterRamp(t *testing.T) {
 
 func TestMeasuredReservedLeaseNeverSetsALabelCeiling(t *testing.T) {
 	t.Parallel()
-	f := newMfix(t)
+	f := newPersistedMfix(t)
 	for i := 0; i < MemHistoryRuns+1; i++ {
 		lease := f.ask(0, 16*GiB, false, nil, m("label", "handover", "reserve", true))
 		f.use[f.pid(0)] = GiB / 8
@@ -445,7 +445,7 @@ var (
 
 func simSlot() func() {
 	simSemOnce.Do(func() {
-		simSem = make(chan struct{}, min(4, max(1, runtime.GOMAXPROCS(0))))
+		simSem = make(chan struct{}, max(1, runtime.GOMAXPROCS(0)))
 	})
 	simSem <- struct{}{}
 	return func() { <-simSem }

@@ -652,6 +652,9 @@ func printDiskPool(pool map[string]any, now float64) {
 // stateFile, or config.DiskPool) when its file changes, merging slot
 // definitions into State.DiskPool while preserving held/kept runtime state.
 func (c *Coordinator) reloadDiskPool() {
+	if c.memoryOnly {
+		return
+	}
 	manifestPath := c.diskPoolManifestPath()
 	if manifestPath == "" {
 		return

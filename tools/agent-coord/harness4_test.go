@@ -7,9 +7,7 @@ import (
 	"encoding/json"
 	"math"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"sync"
 	"testing"
 )
 
@@ -19,33 +17,6 @@ const simRAM = 62 * GiB
 // simFloor is the free memory measured admission keeps: the reserve plus
 // MemMargin of RAM.
 func simFloor() int64 { return ReserveMem + int64(MemMargin*float64(simRAM)) }
-
-// sleepers starts n `sleep` processes (leases need live pids; each stands
-// for one job) and returns their PIDs plus a cleanup callback.
-func sleepers(t *testing.T, n int) ([]int, func()) {
-	t.Helper()
-	pids := make([]int, 0, n)
-	cmds := make([]*exec.Cmd, 0, n)
-	for i := 0; i < n; i++ {
-		cmd := exec.Command("sleep", "3600")
-		if err := cmd.Start(); err != nil {
-			for _, c := range cmds {
-				_ = c.Process.Kill()
-				_ = c.Wait()
-			}
-			t.Fatal(err)
-		}
-		cmds = append(cmds, cmd)
-		pids = append(pids, cmd.Process.Pid)
-	}
-	stop := func() {
-		for _, cmd := range cmds {
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
-		}
-	}
-	return pids, stop
-}
 
 // mfix is MeasuredMemoryTest's environment: simulated time, base use of the
 // host and per-pid footprints.
@@ -57,26 +28,31 @@ type mfix struct {
 	use       map[int]int64
 	busy      float64
 	procs     []int
-	stop      func()
-	stopOnce  sync.Once
+	persist   bool
 	c         *Coordinator
 }
 
-func (f *mfix) close() {
-	f.stopOnce.Do(func() {
-		if f.stop != nil {
-			f.stop()
-		}
-	})
-}
+func (f *mfix) close() {}
 
 func newMfix(t *testing.T) *mfix {
 	t.Helper()
+	return makeMfix(t, false)
+}
+
+func newPersistedMfix(t *testing.T) *mfix {
+	t.Helper()
+	return makeMfix(t, true)
+}
+
+func makeMfix(t *testing.T, persist bool) *mfix {
+	t.Helper()
 	dir := t.TempDir()
-	pids, stop := sleepers(t, 32)
+	pids := make([]int, 32)
+	for i := range pids {
+		pids[i] = 100001 + i
+	}
 	f := &mfix{t: t, dir: dir, now: 100000, mono: 1000, base: 8 * GiB, use: map[int]int64{},
-		procs: pids, stop: stop}
-	t.Cleanup(f.close)
+		procs: pids, persist: persist}
 	f.c = f.make(true, "state.json")
 	return f
 }
@@ -91,14 +67,17 @@ func (f *mfix) make(measured bool, state string) *Coordinator {
 			}
 			return Sample{VMs: []VM{}, Busy: f.busy, Available: simRAM - f.base - used}
 		},
-		Capacity:    func() (float64, int64) { return 64, simRAM - ReserveMem },
-		Footprint:   func(pid int) int64 { return f.use[pid] },
-		CPUSeconds:  func(int) (float64, bool) { return 0, false },
-		TreePIDs:    func(pid int) []int { return []int{pid} },
-		ScopeMemory: func(int) (int64, *int64, bool) { return 0, nil, false },
-		MeasuredMem: &measured,
-		Now:         func() float64 { return f.now },
-		Mono:        func() float64 { return f.mono },
+		Capacity:     func() (float64, int64) { return 64, simRAM - ReserveMem },
+		Footprint:    func(pid int) int64 { return f.use[pid] },
+		CPUSeconds:   func(int) (float64, bool) { return 0, false },
+		TreePIDs:     func(pid int) []int { return []int{pid} },
+		ScopeMemory:  func(int) (int64, *int64, bool) { return 0, nil, false },
+		Alive:        func(int) bool { return true },
+		ProcessStart: func(pid int) string { return "sim-" + itoa(pid) },
+		MemoryOnly:   !f.persist,
+		MeasuredMem:  &measured,
+		Now:          func() float64 { return f.now },
+		Mono:         func() float64 { return f.mono },
 	})
 	c.stderr = func(string, ...any) {}
 	return c
