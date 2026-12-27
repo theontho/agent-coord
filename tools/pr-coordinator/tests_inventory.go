@@ -195,14 +195,18 @@ func isoSeconds(t time.Time) string { return t.Format(time.RFC3339) }
 // days is a duration of d days.
 func days(d float64) time.Duration { return time.Duration(d * float64(24*time.Hour)) }
 
-// listWorkflowRuns lists the runs of a workflow file (all workflows when
-// "") created in [start, end), in week-long windows that are halved while
-// GitHub's result is incomplete.
-func listWorkflowRuns(ctx context.Context, start, end time.Time, workflow string, params ...[2]string) ([]actionsRun, error) {
-	endpoint := "actions/runs"
-	if workflow != "" {
-		endpoint = "actions/workflows/" + workflow + "/runs"
+const workflowListWorkers = 12
+
+func acquireSem(ctx context.Context, sem chan struct{}) error {
+	select {
+	case sem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
+}
+
+func weeklyRanges(start, end time.Time) [][2]time.Time {
 	var ranges [][2]time.Time
 	for start.Before(end) {
 		until := start.Add(7 * 24 * time.Hour)
@@ -212,29 +216,10 @@ func listWorkflowRuns(ctx context.Context, start, end time.Time, workflow string
 		ranges = append(ranges, [2]time.Time{start, until})
 		start = until
 	}
-	var segment func(left, right time.Time) ([]actionsRun, error)
-	segment = func(left, right time.Time) ([]actionsRun, error) {
-		query := append([][2]string{{"created", isoSeconds(left) + ".." + isoSeconds(right)}}, params...)
-		runs, err := ghRepoList[actionsRun](ctx, endpoint, "workflow_runs", query...)
-		var incomplete *incompleteError
-		if !errors.As(err, &incomplete) || right.Sub(left) < 2*time.Minute {
-			return runs, err
-		}
-		middle := left.Add(right.Sub(left) / 2)
-		first, err := segment(left, middle)
-		if err != nil {
-			return nil, err
-		}
-		second, err := segment(middle, right)
-		return append(first, second...), err
-	}
-	batches := make([][]actionsRun, len(ranges))
-	if err := parallel(len(ranges), 4, func(i int) (err error) {
-		batches[i], err = segment(ranges[i][0], ranges[i][1])
-		return err
-	}); err != nil {
-		return nil, err
-	}
+	return ranges
+}
+
+func dedupActionsRuns(batches [][]actionsRun) []actionsRun {
 	// A run listed twice keeps its first position and its latest record.
 	var out []actionsRun
 	index := map[int64]int{}
@@ -248,31 +233,167 @@ func listWorkflowRuns(ctx context.Context, start, end time.Time, workflow string
 			out = append(out, r)
 		}
 	}
-	return out, nil
+	return out
+}
+
+func pickFirstRealError(errs []error) error {
+	var first error
+	for _, err := range errs {
+		if err == nil {
+			continue
+		}
+		if first == nil {
+			first = err
+		}
+		if !errors.Is(err, context.Canceled) {
+			return err
+		}
+	}
+	return first
+}
+
+// listWorkflowRunsSegment fetches runs in [left, right) bounded by sem,
+// spawning both halves concurrently when GitHub's listing is incomplete.
+// sem is released before spawning child splits so workers cannot deadlock.
+func listWorkflowRunsSegment(ctx context.Context, cancel context.CancelFunc, sem chan struct{}, endpoint string, left, right time.Time, params [][2]string) ([]actionsRun, error) {
+	if err := acquireSem(ctx, sem); err != nil {
+		return nil, err
+	}
+	query := make([][2]string, 1+len(params))
+	query[0] = [2]string{"created", isoSeconds(left) + ".." + isoSeconds(right)}
+	copy(query[1:], params)
+	runs, err := ghRepoList[actionsRun](ctx, endpoint, "workflow_runs", query...)
+	<-sem
+	var incomplete *incompleteError
+	if !errors.As(err, &incomplete) || right.Sub(left) < 2*time.Minute {
+		if err != nil {
+			cancel()
+		}
+		return runs, err
+	}
+	middle := left.Add(right.Sub(left) / 2)
+	var (
+		first, second []actionsRun
+		err1, err2    error
+		wg            sync.WaitGroup
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		second, err2 = listWorkflowRunsSegment(ctx, cancel, sem, endpoint, middle, right, params)
+	}()
+	first, err1 = listWorkflowRunsSegment(ctx, cancel, sem, endpoint, left, middle, params)
+	wg.Wait()
+	if err := pickFirstRealError([]error{err1, err2}); err != nil {
+		return nil, err
+	}
+	return append(first, second...), nil
+}
+
+// listWorkflowRuns lists the runs of a workflow file (all workflows when
+// "") created in [start, end), in week-long windows that are halved while
+// GitHub's result is incomplete.
+func listWorkflowRuns(ctx context.Context, start, end time.Time, workflow string, params ...[2]string) ([]actionsRun, error) {
+	endpoint := "actions/runs"
+	if workflow != "" {
+		endpoint = "actions/workflows/" + workflow + "/runs"
+	}
+	ranges := weeklyRanges(start, end)
+	if len(ranges) == 0 {
+		return nil, nil
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	sem := make(chan struct{}, workflowListWorkers)
+	batches := make([][]actionsRun, len(ranges))
+	errs := make([]error, len(ranges))
+	var wg sync.WaitGroup
+	for i, r := range ranges {
+		wg.Add(1)
+		go func(i int, left, right time.Time) {
+			defer wg.Done()
+			batches[i], errs[i] = listWorkflowRunsSegment(runCtx, cancel, sem, endpoint, left, right, params)
+		}(i, r[0], r[1])
+	}
+	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := pickFirstRealError(errs); err != nil {
+		return nil, err
+	}
+	return dedupActionsRuns(batches), nil
 }
 
 // listWorkflowsRuns lists runs for each workflow file (per configured event
-// when tests.workflow_events names some).
+// when tests.workflow_events names some), flattening all (workflow, event,
+// 7d-window) fetches onto one shared bounded semaphore.
 func listWorkflowsRuns(ctx context.Context, workflows []string, start, end time.Time) ([]actionsRun, error) {
-	groups := make([][]actionsRun, len(workflows))
-	err := parallel(len(workflows), 4, func(i int) error {
-		workflow := workflows[i]
+	ranges := weeklyRanges(start, end)
+	if len(workflows) == 0 || len(ranges) == 0 {
+		return nil, nil
+	}
+	type task struct {
+		groupIdx  int
+		windowIdx int
+		endpoint  string
+		left      time.Time
+		right     time.Time
+		params    [][2]string
+	}
+	var tasks []task
+	groupCount := 0
+	for _, workflow := range workflows {
+		endpoint := "actions/runs"
+		if workflow != "" {
+			endpoint = "actions/workflows/" + workflow + "/runs"
+		}
 		events := P.Cfg.Tests.WorkflowEvents[workflow]
 		if len(events) == 0 {
-			runs, err := listWorkflowRuns(ctx, start, end, workflow)
-			groups[i] = runs
-			return err
+			g := groupCount
+			groupCount++
+			for wi, r := range ranges {
+				tasks = append(tasks, task{groupIdx: g, windowIdx: wi, endpoint: endpoint, left: r[0], right: r[1]})
+			}
+			continue
 		}
 		for _, event := range events {
-			runs, err := listWorkflowRuns(ctx, start, end, workflow, [2]string{"event", event})
-			if err != nil {
-				return err
+			g := groupCount
+			groupCount++
+			params := [][2]string{{"event", event}}
+			for wi, r := range ranges {
+				tasks = append(tasks, task{groupIdx: g, windowIdx: wi, endpoint: endpoint, left: r[0], right: r[1], params: params})
 			}
-			groups[i] = append(groups[i], runs...)
 		}
-		return nil
-	})
-	return slices.Concat(groups...), err
+	}
+	groupBatches := make([][][]actionsRun, groupCount)
+	for g := range groupBatches {
+		groupBatches[g] = make([][]actionsRun, len(ranges))
+	}
+	errs := make([]error, len(tasks))
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	sem := make(chan struct{}, workflowListWorkers)
+	var wg sync.WaitGroup
+	for ti, t := range tasks {
+		wg.Add(1)
+		go func(ti int, t task) {
+			defer wg.Done()
+			groupBatches[t.groupIdx][t.windowIdx], errs[ti] = listWorkflowRunsSegment(runCtx, cancel, sem, t.endpoint, t.left, t.right, t.params)
+		}(ti, t)
+	}
+	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := pickFirstRealError(errs); err != nil {
+		return nil, err
+	}
+	var out []actionsRun
+	for _, batches := range groupBatches {
+		out = append(out, dedupActionsRuns(batches)...)
+	}
+	return out, nil
 }
 
 // ---- Jobs API ----
@@ -289,6 +410,43 @@ type jobsAPI struct {
 	next   time.Time
 }
 
+// newGitHubHTTPClient returns a persistent HTTP/2 client derived from
+// http.DefaultTransport. Cross-origin redirects strip Authorization so bearer
+// tokens are never leaked to Azure Blob Storage or other redirect targets.
+func newGitHubHTTPClient(timeout time.Duration) *http.Client {
+	var rt http.RoundTripper = http.DefaultTransport
+	if tr, ok := http.DefaultTransport.(*http.Transport); ok {
+		cloned := tr.Clone()
+		cloned.ForceAttemptHTTP2 = true
+		if cloned.MaxIdleConns < 64 {
+			cloned.MaxIdleConns = 64
+		}
+		if cloned.MaxIdleConnsPerHost < 32 {
+			cloned.MaxIdleConnsPerHost = 32
+		}
+		if cloned.IdleConnTimeout == 0 {
+			cloned.IdleConnTimeout = 90 * time.Second
+		}
+		rt = cloned
+	}
+	return &http.Client{
+		Transport: rt,
+		Timeout:   timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			if len(via) > 0 {
+				orig := via[0].URL
+				if req.URL.Scheme != orig.Scheme || !strings.EqualFold(req.URL.Host, orig.Host) {
+					req.Header.Del("Authorization")
+				}
+			}
+			return nil
+		},
+	}
+}
+
 // newJobsAPI reads the gh token.
 func newJobsAPI(ctx context.Context) (*jobsAPI, error) {
 	r, err := runCaptureIn(ctx, []string{"gh", "auth", "token", "--hostname", "github.com"}, CmdOpts{Dir: P.Checkout})
@@ -298,7 +456,7 @@ func newJobsAPI(ctx context.Context) (*jobsAPI, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &jobsAPI{token: strings.TrimSpace(r.Stdout), client: &http.Client{Timeout: 20 * time.Second}}, nil
+	return &jobsAPI{token: strings.TrimSpace(r.Stdout), client: newGitHubHTTPClient(20 * time.Second)}, nil
 }
 
 // page GETs one page and reports whether a next page exists. It retries
@@ -420,7 +578,7 @@ func runAttempts(ctx context.Context, run *actionsRun, source jobsSource) (map[i
 				failures = append(failures, fmt.Sprintf("%d/%d: %v", run.ID, attempt, err))
 				continue
 			}
-			if err := saveCompactJSON(attemptPath(run.ID, attempt), jobs); err != nil {
+			if err := saveCacheJSON(attemptPath(run.ID, attempt), jobs); err != nil {
 				return nil, nil, err
 			}
 		}
@@ -729,7 +887,7 @@ func parallel(n, workers int, fn func(i int) error) error {
 	return nil
 }
 
-// saveCompactJSON writes v to path as compact JSON, through a temporary
+// saveCompactJSON writes v to path as compact JSON, through a synced temporary
 // file and rename, creating the parent directory.
 func saveCompactJSON(path string, v any) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
@@ -740,6 +898,20 @@ func saveCompactJSON(path string, v any) error {
 		return fmt.Errorf("%s: %w", path, err)
 	}
 	return state.WriteFileAtomic(path, raw)
+}
+
+// saveCacheJSON writes v to path as compact JSON atomically without fsync.
+// Used for immutable, re-fetchable cache entries (attempt jobs, artifact
+// indices/cases, check-run annotations).
+func saveCacheJSON(path string, v any) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	raw, err := state.Marshal(v)
+	if err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	return state.WriteFileAtomicNoSync(path, raw, 0o644)
 }
 
 // pathName is the last element of a slash-separated path ("" for none).

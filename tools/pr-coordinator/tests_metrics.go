@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -238,23 +239,39 @@ func sourceChanges(ctx context.Context, files []string) (map[string]string, erro
 	}
 	dependencies := map[string][]string{}
 	wanted := map[string]bool{}
-	for _, file := range files {
-		data, err := os.ReadFile(joinPath(root, file))
-		if err != nil {
-			continue
-		}
-		imported, ok := pythonImports(data)
-		if !ok {
-			continue
-		}
-		deps := []string{}
-		for _, name := range imported {
-			if m, ok := modules[name]; ok {
-				deps = append(deps, m)
+	if len(files) > 0 {
+		fileDeps := make([][]string, len(files))
+		fileOK := make([]bool, len(files))
+		workers := min(max(1, runtime.GOMAXPROCS(0)), len(files))
+		_ = parallel(len(files), workers, func(i int) error {
+			data, err := os.ReadFile(joinPath(root, files[i]))
+			if err != nil {
+				return nil
+			}
+			imported, ok := pythonImports(data)
+			if !ok {
+				return nil
+			}
+			deps := []string{}
+			for _, name := range imported {
+				if m, ok := modules[name]; ok {
+					deps = append(deps, m)
+				}
+			}
+			fileDeps[i] = deps
+			fileOK[i] = true
+			return nil
+		})
+		for i, file := range files {
+			if !fileOK[i] {
+				continue
+			}
+			deps := fileDeps[i]
+			for _, m := range deps {
 				wanted[m] = true
 			}
+			dependencies[file] = deps
 		}
-		dependencies[file] = deps
 	}
 	recent := map[string]string{}
 	if len(wanted) > 0 {
@@ -349,7 +366,7 @@ func annotations(ctx context.Context, job *actionsJob, fetch bool) ([]string, er
 			notes = append(notes, a.Message)
 		}
 	}
-	return notes, saveCompactJSON(path, notes)
+	return notes, saveCacheJSON(path, notes)
 }
 
 type familyKey struct{ stage, workflow, name string }

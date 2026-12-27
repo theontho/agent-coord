@@ -484,3 +484,31 @@ func WriteFileAtomic(path string, data []byte) error {
 	}
 	return os.Rename(tmp, path)
 }
+
+// WriteFileAtomicNoSync replaces path with data through a temporary file in
+// the same directory and an atomic rename, omitting fsync. Use only for
+// immutable, re-fetchable cache entries where losing a recent write on sudden
+// power loss is harmless and simply causes a re-fetch.
+func WriteFileAtomicNoSync(path string, data []byte, perm os.FileMode) error {
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
+	if perm == 0 {
+		perm = 0o644
+	}
+	if err := f.Chmod(perm); err != nil && runtime.GOOS != "windows" {
+		f.Close()
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
