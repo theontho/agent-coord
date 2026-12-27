@@ -409,6 +409,10 @@ func Test10WH_HistoryOutOfOrderAndCorrupt(t *testing.T) {
 		var buf bytes.Buffer
 		for i := 0; i < 3000; i++ {
 			ts := baseT + float64(i)*10.0
+			// Corrupt probe with valid prefix ({"time":0,INVALID}) and spaced JSON formatting.
+			if i == 1500 {
+				buf.WriteString(`{"time":0,INVALID}` + "\n")
+			}
 			if i == 1500 || i == 2250 || i == 2800 {
 				buf.WriteString("{corrupt truncated json without closing brace\n")
 				buf.WriteString(`{"event":"no_timestamp_here"}` + "\n")
@@ -426,7 +430,7 @@ func Test10WH_HistoryOutOfOrderAndCorrupt(t *testing.T) {
 		if err := os.WriteFile(path, buf.Bytes(), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		for _, since := range []float64{baseT + 14000, baseT + 28500, baseT + 30040} {
+		for _, since := range []float64{baseT + 5000, baseT + 14000, baseT + 28500, baseT + 30040} {
 			want := linearReadJSONL(t, path, "time", since)
 			got := readHistory(since, path)
 			if len(got) != len(want) {
@@ -437,6 +441,54 @@ func Test10WH_HistoryOutOfOrderAndCorrupt(t *testing.T) {
 					t.Fatalf("corrupt since=%.1f idx=%d: got %v, want %v", since, i, got[i]["id"], want[i]["id"])
 				}
 			}
+		}
+
+		// Ensure seekJSONLSince falls back to offset 0 when a probed line is invalid JSON
+		// with a valid-looking numeric prefix ({"time":0,INVALID}).
+		probePath := filepath.Join(dir, "corrupt_probe.jsonl")
+		var pbuf bytes.Buffer
+		for i := 0; i <= 1500; i++ {
+			fmt.Fprintf(&pbuf, `{"agent":"a","event":"ended","id":"P%05d","time":%.1f}`+"\n", i, baseT+float64(i)*10)
+		}
+		// Place corrupt line immediately after P01500 so mid lands in P01500 and reads this line.
+		pbuf.WriteString(`{"time":0,INVALID}` + "\n")
+		for i := 1501; i < 3000; i++ {
+			fmt.Fprintf(&pbuf, `{"agent":"a","event":"ended","id":"P%05d","time":%.1f}`+"\n", i, baseT+float64(i)*10)
+		}
+		if err := os.WriteFile(probePath, pbuf.Bytes(), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.Open(probePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		seekJSONLSince(f, timeKeyJSON, baseT+1000)
+		off, err := f.Seek(0, io.SeekCurrent)
+		f.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if off != 0 {
+			t.Fatalf("seekJSONLSince on corrupt midpoint probe moved to offset %d, want 0", off)
+		}
+		gotProbe := readHistory(baseT+1000, probePath)
+		wantProbe := linearReadJSONL(t, probePath, "time", baseT+1000)
+		if len(gotProbe) != len(wantProbe) {
+			t.Fatalf("corrupt probe readHistory: got %d events, want %d", len(gotProbe), len(wantProbe))
+		}
+		// Also test nested-only + spaced-colon records in readHistory.
+		nestedPath := filepath.Join(dir, "nested_history.jsonl")
+		var nbuf bytes.Buffer
+		for i := 0; i < 2000; i++ {
+			fmt.Fprintf(&nbuf, `{"nested":{"time":1,"id":"wrong"},"time" :%.1f,"event":"ended","id" :"N%05d","label":"lbl"}`+"\n", baseT+float64(i)*10, i)
+		}
+		if err := os.WriteFile(nestedPath, nbuf.Bytes(), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gotNested := readHistory(baseT+19900, nestedPath)
+		wantNested := linearReadJSONL(t, nestedPath, "time", baseT+19900)
+		if len(gotNested) != len(wantNested) {
+			t.Fatalf("nested/spaced: got %d, want %d (off=%d)", len(gotNested), len(wantNested), off)
 		}
 	})
 
@@ -699,7 +751,52 @@ func Test10WH_GitDirsEquivalence(t *testing.T) {
 		t.Fatalf("non-git gitRepo = %q, want plain-folder", got)
 	}
 
-	// 5. GIT_DIR override falls back to git.
+	// 5. Symlinked subdir outside repo resolves to physical repo/worktree.
+	aliasDir := filepath.Join(t.TempDir(), "repo-alias")
+	if err := os.Symlink(repoSubdir, aliasDir); err == nil {
+		if got := agentForCwd(aliasDir); got != wantRepo {
+			t.Fatalf("symlink agentForCwd = %q, want %q", got, wantRepo)
+		}
+		if got := gitRepo(aliasDir); got != wantRepo {
+			t.Fatalf("symlink gitRepo = %q, want %q", got, wantRepo)
+		}
+	}
+
+	// 6. Bare repository (root and objects/pack), including nested inside another repo.
+	outerBareParent := t.TempDir()
+	outerRepo := filepath.Join(outerBareParent, "outer-repo")
+	if err := os.MkdirAll(outerRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	initGit := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v in %s: %v\n%s", args, dir, err, out)
+		}
+	}
+	initGit(outerRepo, "init", "-q")
+	nestedBare := filepath.Join(outerRepo, "sub", "inner-bare.git")
+	if err := os.MkdirAll(nestedBare, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	initGit(nestedBare, "init", "-q", "--bare")
+	packDir := filepath.Join(nestedBare, "objects", "pack")
+	if err := os.MkdirAll(packDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := gitRepo(nestedBare); got != "inner-bare" {
+		t.Fatalf("bare root gitRepo = %q, want inner-bare", got)
+	}
+	if got := gitRepo(packDir); got != "inner-bare" {
+		t.Fatalf("bare pack gitRepo = %q, want inner-bare", got)
+	}
+	if got := agentForCwd(packDir); got != "pack" {
+		t.Fatalf("bare pack agentForCwd = %q, want pack", got)
+	}
+
+	// 7. GIT_DIR override falls back to git.
 	mainGitDir := filepath.Join(filepath.Dir(filepath.Dir(filepath.Dir(repoSubdir))), ".git")
 	t.Setenv("GIT_DIR", mainGitDir)
 	if got := gitRepo(nonGit); got != wantRepo {
@@ -885,13 +982,18 @@ func Test10WH_ExtractJSONRawHelpers(t *testing.T) {
 		{`{"t":1.7e9,"id":"x"}`, tKeyJSON, 1.7e9, true},
 		{`{"label":"foo \"time\":0","time":1700000001}`, timeKeyJSON, 1700000001, true},
 		{`{"start_time":1,"time":1700000002}`, timeKeyJSON, 1700000002, true},
-		// Ambiguous duplicate key -> must return ok=false so caller falls back to json.Unmarshal.
-		{`{"nested":{"time":1},"time":1700000003}`, timeKeyJSON, 0, false},
-		// Space before colon -> must return ok=false so caller falls back to json.Unmarshal.
-		{`{"time" : 1700000004}`, timeKeyJSON, 0, false},
+		{`{"nested":{"time":1},"time":1700000003}`, timeKeyJSON, 1700000003, true},
+		{`{"nested":{"time":1},"time" :1700000003}`, timeKeyJSON, 1700000003, true},
+		{`{"time" : 1700000004}`, timeKeyJSON, 1700000004, true},
+		{`{"nested":{"time":1}}`, timeKeyJSON, 0, false},
+		// Duplicate top-level key (even with whitespace before colon) -> ok=false.
+		{`{"time":1,"time" :2}`, timeKeyJSON, 0, false},
+		// Escaped top-level key -> ok=false.
+		{`{"\u0074ime":1700000005}`, timeKeyJSON, 0, false},
 		// Non-numeric / corrupt value -> ok=false.
 		{`{"time":"not-a-number"}`, timeKeyJSON, 0, false},
 		{`{"time":123abc}`, timeKeyJSON, 0, false},
+		{`{"time":0,INVALID}`, timeKeyJSON, 0, false},
 	}
 	for _, tc := range floatCases {
 		got, ok := extractJSONFloat([]byte(tc.line), tc.key)
@@ -909,11 +1011,16 @@ func Test10WH_ExtractJSONRawHelpers(t *testing.T) {
 	}{
 		{`{"id":"L000123","event":"ended"}`, idKeyJSON, "L000123", true},
 		{`{"event":"ended","id":"abc-99"}`, idKeyJSON, "abc-99", true},
+		{`{"nested":{"id":"a"},"id":"b"}`, idKeyJSON, "b", true},
+		{`{"nested":{"id":"a"},"id" :"b"}`, idKeyJSON, "b", true},
+		{`{"nested":{"id":"a"}}`, idKeyJSON, "", false},
 		// Escaped quote / backslash -> must return ok=false to fall back to json.Unmarshal.
 		{`{"id":"esc\"quote","event":"ended"}`, idKeyJSON, "", false},
 		{`{"id":"back\\slash","event":"ended"}`, idKeyJSON, "", false},
-		// Duplicate key -> ok=false.
-		{`{"nested":{"id":"a"},"id":"b"}`, idKeyJSON, "", false},
+		// Duplicate top-level key -> ok=false.
+		{`{"id":"a","id" :"b"}`, idKeyJSON, "", false},
+		// Escaped top-level key -> ok=false.
+		{`{"\u0069d":"a"}`, idKeyJSON, "", false},
 		// Non-string value -> ok=false.
 		{`{"id":12345}`, idKeyJSON, "", false},
 	}

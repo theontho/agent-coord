@@ -142,43 +142,185 @@ var (
 	labelKeyJSON = []byte(`"label":`)
 )
 
+// skipJSONWhitespace advances i past JSON whitespace (' ', '\t', '\r', '\n').
+func skipJSONWhitespace(b []byte, i int) int {
+	for i < len(b) {
+		switch b[i] {
+		case ' ', '\t', '\r', '\n':
+			i++
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+// skipJSONString advances i (starting at the opening '"') past the closing '"'
+// of a JSON string literal. Returns end index after closing '"' (or -1 if
+// invalid/unterminated) and whether any backslash escape appeared.
+func skipJSONString(b []byte, i int) (end int, hadEscape bool) {
+	if i >= len(b) || b[i] != '"' {
+		return -1, false
+	}
+	i++
+	for i < len(b) {
+		c := b[i]
+		if c == '"' {
+			return i + 1, hadEscape
+		}
+		if c == '\\' {
+			hadEscape = true
+			i += 2
+			continue
+		}
+		if c < 0x20 {
+			return -1, hadEscape
+		}
+		i++
+	}
+	return -1, hadEscape
+}
+
+// skipJSONValue advances i past one JSON value (string, object, array, or
+// primitive), returning the end index or -1 on malformed input.
+func skipJSONValue(b []byte, i int) int {
+	if i >= len(b) {
+		return -1
+	}
+	switch b[i] {
+	case '"':
+		end, _ := skipJSONString(b, i)
+		return end
+	case '{', '[':
+		depth := 1
+		i++
+		for i < len(b) {
+			switch b[i] {
+			case '"':
+				end, _ := skipJSONString(b, i)
+				if end < 0 {
+					return -1
+				}
+				i = end
+				continue
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+				if depth == 0 {
+					return i + 1
+				}
+			}
+			i++
+		}
+		return -1
+	default:
+		start := i
+		for i < len(b) {
+			switch b[i] {
+			case ' ', '\t', '\r', '\n', ',', '}', ']':
+				if i == start {
+					return -1
+				}
+				return i
+			}
+			i++
+		}
+		if i == start {
+			return -1
+		}
+		return i
+	}
+}
+
+// findTopLevelJSONValue locates a unique top-level object member whose
+// unescaped key matches key (formatted as `"name":`) and returns its raw value
+// slice. Returns ok=false if the line is not a single complete JSON object, any
+// top-level key contains escapes, or the key is missing or duplicated.
+func findTopLevelJSONValue(line, key []byte) ([]byte, bool) {
+	if len(key) < 3 || key[0] != '"' || key[len(key)-1] != ':' || key[len(key)-2] != '"' {
+		return nil, false
+	}
+	targetKey := key[1 : len(key)-2]
+	i := skipJSONWhitespace(line, 0)
+	if i >= len(line) || line[i] != '{' {
+		return nil, false
+	}
+	i = skipJSONWhitespace(line, i+1)
+	if i >= len(line) {
+		return nil, false
+	}
+	if line[i] == '}' {
+		return nil, false
+	}
+	found := false
+	var foundVal []byte
+	for {
+		i = skipJSONWhitespace(line, i)
+		if i >= len(line) || line[i] != '"' {
+			return nil, false
+		}
+		keyEnd, hadEscape := skipJSONString(line, i)
+		if keyEnd < 0 || hadEscape {
+			return nil, false
+		}
+		memberKey := line[i+1 : keyEnd-1]
+		i = skipJSONWhitespace(line, keyEnd)
+		if i >= len(line) || line[i] != ':' {
+			return nil, false
+		}
+		i = skipJSONWhitespace(line, i+1)
+		valEnd := skipJSONValue(line, i)
+		if valEnd < 0 {
+			return nil, false
+		}
+		if bytes.Equal(memberKey, targetKey) {
+			if found {
+				return nil, false
+			}
+			found = true
+			foundVal = line[i:valEnd]
+		}
+		i = skipJSONWhitespace(line, valEnd)
+		if i >= len(line) {
+			return nil, false
+		}
+		if line[i] == ',' {
+			i++
+			continue
+		}
+		if line[i] == '}' {
+			i = skipJSONWhitespace(line, i+1)
+			if i != len(line) {
+				return nil, false
+			}
+			break
+		}
+		return nil, false
+	}
+	return foundVal, found
+}
+
 // extractJSONFloat extracts a top-level numeric field for key (e.g. `"time":`
 // or `"t":`) from a raw JSON object line with zero allocations in the common
-// case. Returns ok=false on any unusual formatting, duplicate key, or
+// case. Returns ok=false on any unusual formatting, escaped/duplicate key, or
 // unparseable value so callers safely fall back to full json.Unmarshal (or
 // offset 0 during seek).
 func extractJSONFloat(line, key []byte) (float64, bool) {
-	idx := bytes.Index(line, key)
-	if idx < 0 {
-		return 0, false
-	}
-	// Verify the key begins a JSON object member (preceded by '{' or ',').
-	prev := idx - 1
-	for prev >= 0 && (line[prev] == ' ' || line[prev] == '\t') {
-		prev--
-	}
-	if prev < 0 || (line[prev] != '{' && line[prev] != ',') {
-		return 0, false
-	}
-	rest := line[idx+len(key):]
-	// Ambiguous if key appears again (e.g. in a nested object); fall back.
-	if bytes.Index(rest, key) >= 0 {
+	rest, ok := findTopLevelJSONValue(line, key)
+	if !ok || len(rest) == 0 {
 		return 0, false
 	}
 	i := 0
-	for i < len(rest) && (rest[i] == ' ' || rest[i] == '\t') {
-		i++
-	}
-	if i >= len(rest) {
-		return 0, false
-	}
-	start := i
 	neg := false
 	if rest[i] == '-' {
 		neg = true
 		i++
 	}
 	if i >= len(rest) || rest[i] < '0' || rest[i] > '9' {
+		return 0, false
+	}
+	if rest[i] == '0' && i+1 < len(rest) && rest[i+1] >= '0' && rest[i+1] <= '9' {
 		return 0, false
 	}
 	var intPart uint64
@@ -218,15 +360,11 @@ func extractJSONFloat(line, key []byte) (float64, bool) {
 			i++
 		}
 	}
-	end := i
-	for i < len(rest) && (rest[i] == ' ' || rest[i] == '\t') {
-		i++
-	}
-	if i < len(rest) && rest[i] != ',' && rest[i] != '}' {
+	if i != len(rest) {
 		return 0, false
 	}
 	if hasExp || digits > 15 {
-		v, err := strconv.ParseFloat(string(rest[start:end]), 64)
+		v, err := strconv.ParseFloat(string(rest), 64)
 		if err != nil {
 			return 0, false
 		}
@@ -247,41 +385,15 @@ func extractJSONFloat(line, key []byte) (float64, bool) {
 // if the string contains escape sequences or any unusual formatting so callers
 // safely fall back to json.Unmarshal.
 func extractJSONString(line, key []byte) ([]byte, bool) {
-	idx := bytes.Index(line, key)
-	if idx < 0 {
+	val, ok := findTopLevelJSONValue(line, key)
+	if !ok || len(val) < 2 || val[0] != '"' || val[len(val)-1] != '"' {
 		return nil, false
 	}
-	prev := idx - 1
-	for prev >= 0 && (line[prev] == ' ' || line[prev] == '\t') {
-		prev--
-	}
-	if prev < 0 || (line[prev] != '{' && line[prev] != ',') {
+	inner := val[1 : len(val)-1]
+	if bytes.IndexByte(inner, '\\') >= 0 {
 		return nil, false
 	}
-	rest := line[idx+len(key):]
-	if bytes.Index(rest, key) >= 0 {
-		return nil, false
-	}
-	i := 0
-	for i < len(rest) && (rest[i] == ' ' || rest[i] == '\t') {
-		i++
-	}
-	if i >= len(rest) || rest[i] != '"' {
-		return nil, false
-	}
-	i++
-	start := i
-	for i < len(rest) {
-		c := rest[i]
-		if c == '\\' {
-			return nil, false
-		}
-		if c == '"' {
-			return rest[start:i], true
-		}
-		i++
-	}
-	return nil, false
+	return inner, true
 }
 
 // readProbeLineAt reads the first non-empty complete JSONL line starting at or
@@ -383,7 +495,7 @@ func seekJSONLSince(f *os.File, timeKey []byte, since float64) {
 			hi = mid
 			continue
 		}
-		if !ok {
+		if !ok || !json.Valid(line) {
 			_, _ = f.Seek(0, io.SeekStart)
 			return
 		}
@@ -652,10 +764,6 @@ func readJobs(since float64, dir string) []map[string]any {
 		records = append(records, readJobFileBuf(path, since, scanBuf)...)
 	}
 	return records
-}
-
-func readJobFile(path string, since float64) []map[string]any {
-	return readJobFileBuf(path, since, make([]byte, 64*1024))
 }
 
 func readJobFileBuf(path string, since float64, scanBuf []byte) []map[string]any {

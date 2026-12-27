@@ -221,8 +221,12 @@ func isBareGitDir(dir string) bool {
 	if !isGitDir(dir) {
 		return false
 	}
-	fi, err := os.Stat(filepath.Join(dir, "objects"))
-	return err == nil && fi.IsDir()
+	ofi, err := os.Stat(filepath.Join(dir, "objects"))
+	if err != nil || !ofi.IsDir() {
+		return false
+	}
+	rfi, err := os.Stat(filepath.Join(dir, "refs"))
+	return err == nil && rfi.IsDir()
 }
 
 func parseGitDirFile(dotGit, parentDir string) string {
@@ -243,7 +247,11 @@ func parseGitDirFile(dotGit, parentDir string) string {
 	if !filepath.IsAbs(gd) {
 		gd = filepath.Join(parentDir, gd)
 	}
-	return filepath.Clean(gd)
+	gd = filepath.Clean(gd)
+	if resolved, err := filepath.EvalSymlinks(gd); err == nil {
+		return resolved
+	}
+	return gd
 }
 
 func resolveGitCommonDir(gitDir string) string {
@@ -260,9 +268,9 @@ func resolveGitCommonDir(gitDir string) string {
 }
 
 // gitDirs resolves the git working-tree toplevel and common git directory for
-// cwd by walking ancestor directories in pure Go (handling normal .git
-// directories, worktree .git files with commondir, and submodules). Returns
-// empty strings when cwd is outside any git repository.
+// cwd by walking physical ancestor directories in pure Go (handling normal
+// .git directories, worktree .git files with commondir, submodules, and bare
+// repositories). Returns empty strings when cwd is outside any git repository.
 func gitDirs(cwd string) (toplevel, commonDir string) {
 	if cwd == "" {
 		return "", ""
@@ -270,6 +278,9 @@ func gitDirs(cwd string) (toplevel, commonDir string) {
 	abs, err := filepath.Abs(cwd)
 	if err != nil {
 		return "", ""
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		abs = resolved
 	}
 	dir := filepath.Clean(abs)
 	for {
@@ -286,16 +297,17 @@ func gitDirs(cwd string) (toplevel, commonDir string) {
 				if gd := parseGitDirFile(dotGit, dir); gd != "" && isGitDir(gd) {
 					return dir, resolveGitCommonDir(gd)
 				}
+				return "", ""
 			}
+		}
+		if isBareGitDir(dir) {
+			return "", resolveGitCommonDir(dir)
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
 			break
 		}
 		dir = parent
-	}
-	if isBareGitDir(abs) {
-		return "", resolveGitCommonDir(abs)
 	}
 	return "", ""
 }
