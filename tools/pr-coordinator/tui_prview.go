@@ -2,6 +2,7 @@ package prcoord
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -27,6 +28,7 @@ type tuiLogFile struct {
 	Name    string
 	Size    int64
 	ModTime time.Time
+	Stat    tuiFileStat
 }
 
 // tuiLogTail is a bounded tail snapshot of one log file.
@@ -37,10 +39,52 @@ type tuiLogTail struct {
 	TotalBytes int64
 	Truncated  bool
 	ModTime    time.Time
+	Stat       tuiFileStat
 	Err        string
 }
 
-var reRetryLogRef = regexp.MustCompile(`(?:[^\s,;:'"()]*[/\\])?(retry-[A-Za-z0-9_.\-]+\.log)`)
+var reRetryLogRef = regexp.MustCompile(`(?:(?:[A-Za-z]:[/\\])?[^\s,;:'"()]*[/\\])?(retry-[A-Za-z0-9_.\-]+\.log)`)
+
+// tuiRetryLogCandidates extracts candidate retry-*.log paths from notes:
+// insideDir for files directly in <dataDir>/logs and outsideDir for absolute
+// paths elsewhere inside dataDir (whose creation/removal doesn't update logsDir mtime).
+func tuiRetryLogCandidates(dataDir string, notes ...string) (insideDir []string, outsideDir []string) {
+	if dataDir == "" {
+		return nil, nil
+	}
+	logsDir := filepath.Join(dataDir, "logs")
+	resolvedData := Resolve(dataDir)
+	resolvedLogs := Resolve(logsDir)
+	seen := map[string]bool{}
+	for _, note := range notes {
+		if note == "" {
+			continue
+		}
+		for _, m := range reRetryLogRef.FindAllStringSubmatch(note, -1) {
+			if len(m) >= 2 && m[1] != "" {
+				p := filepath.Clean(filepath.Join(logsDir, m[1]))
+				if !seen[p] {
+					seen[p] = true
+					insideDir = append(insideDir, p)
+				}
+			}
+			if len(m) >= 1 && m[0] != "" {
+				cand := filepath.Clean(m[0])
+				if filepath.IsAbs(cand) && isRelativeTo(Resolve(cand), resolvedData) {
+					if !seen[cand] {
+						seen[cand] = true
+						if Resolve(filepath.Dir(cand)) == resolvedLogs {
+							insideDir = append(insideDir, cand)
+						} else {
+							outsideDir = append(outsideDir, cand)
+						}
+					}
+				}
+			}
+		}
+	}
+	return insideDir, outsideDir
+}
 
 // tuiDiscoverPRLogs finds all certification, retry, and stack-merge logs in
 // <dataDir>/logs/ associated with prNum, sorted newest-first by mtime.
@@ -79,6 +123,7 @@ func tuiDiscoverPRLogsWithErr(dataDir string, prNum int, notes ...string) ([]tui
 			Name:    filepath.Base(clean),
 			Size:    fi.Size(),
 			ModTime: fi.ModTime(),
+			Stat:    tuiFileStatFromInfo(fi),
 		})
 	}
 
@@ -105,22 +150,12 @@ func tuiDiscoverPRLogsWithErr(dataDir string, prNum int, notes ...string) ([]tui
 	}
 
 	// Discover retry-*.log files referenced in train.Note / pr.Note.
-	for _, note := range notes {
-		if note == "" {
-			continue
-		}
-		for _, m := range reRetryLogRef.FindAllStringSubmatch(note, -1) {
-			if len(m) >= 2 && m[1] != "" {
-				// Prefer <data>/logs/<basename> first; also check exact path if it lives inside dataDir.
-				addPath(filepath.Join(logsDir, m[1]))
-			}
-			if len(m) >= 1 && m[0] != "" {
-				cand := m[0]
-				if filepath.IsAbs(cand) && isRelativeTo(Resolve(cand), Resolve(dataDir)) {
-					addPath(cand)
-				}
-			}
-		}
+	insideRetry, outsideRetry := tuiRetryLogCandidates(dataDir, notes...)
+	for _, p := range insideRetry {
+		addPath(p)
+	}
+	for _, p := range outsideRetry {
+		addPath(p)
 	}
 
 	sort.Slice(out, func(i, j int) bool {
@@ -159,44 +194,84 @@ func tuiReadLogTail(path string, maxBytes int64, maxLines int) tuiLogTail {
 	}
 	tail.TotalBytes = fi.Size()
 	tail.ModTime = fi.ModTime()
+	tail.Stat = tuiFileStatFromInfo(fi)
 
 	var start int64
 	if fi.Size() > maxBytes {
 		start = fi.Size() - maxBytes
 		tail.Truncated = true
 	}
-	if start > 0 {
-		if _, err := f.Seek(start, io.SeekStart); err != nil {
-			tail.Err = err.Error()
-			return tail
-		}
+	readLen := fi.Size() - start
+	if readLen <= 0 {
+		return tail
 	}
-	data, err := io.ReadAll(io.LimitReader(f, maxBytes))
-	if err != nil {
+	data := make([]byte, readLen)
+	n, err := f.ReadAt(data, start)
+	if err != nil && !errors.Is(err, io.EOF) {
 		tail.Err = err.Error()
 		return tail
 	}
+	data = data[:n]
+
 	// When we seeked mid-file, discard the partial first line.
 	if start > 0 {
 		if nl := bytes.IndexByte(data, '\n'); nl >= 0 {
 			data = data[nl+1:]
 		}
 	}
-	raw := strings.ReplaceAll(string(data), "\r\n", "\n")
-	raw = strings.ReplaceAll(raw, "\r", "\n")
-	raw = strings.TrimSuffix(raw, "\n")
-	var lines []string
-	if raw != "" {
-		lines = strings.Split(raw, "\n")
+
+	// Normalize CRLF and bare CR to LF in-place only when CR is present.
+	if bytes.IndexByte(data, '\r') >= 0 {
+		w := 0
+		for i := 0; i < len(data); i++ {
+			if data[i] == '\r' {
+				if i+1 < len(data) && data[i+1] == '\n' {
+					continue
+				}
+				data[w] = '\n'
+				w++
+			} else {
+				data[w] = data[i]
+				w++
+			}
+		}
+		data = data[:w]
 	}
-	if len(lines) > maxLines {
-		lines = lines[len(lines)-maxLines:]
-		tail.Truncated = true
+
+	// Match strings.TrimSuffix(raw, "\n").
+	if len(data) > 0 && data[len(data)-1] == '\n' {
+		data = data[:len(data)-1]
 	}
+	if len(data) == 0 {
+		return tail
+	}
+
+	// Reverse-scan newlines so we only slice and sanitize the last maxLines lines.
+	nlCount := 0
+	for i := len(data) - 1; i >= 0; i-- {
+		if data[i] == '\n' {
+			nlCount++
+			if nlCount == maxLines {
+				tail.Truncated = true
+				data = data[i+1:]
+				nlCount = maxLines - 1
+				break
+			}
+		}
+	}
+
+	kept := string(data)
+	lines := make([]string, 0, nlCount+1)
 	// Strip control characters except tab (expanded to spaces) so raw logs
 	// cannot inject terminal escapes or shift line widths.
-	for i, l := range lines {
-		lines[i] = tuiSanitizeLogLine(l)
+	for {
+		nl := strings.IndexByte(kept, '\n')
+		if nl < 0 {
+			lines = append(lines, tuiSanitizeLogLine(kept))
+			break
+		}
+		lines = append(lines, tuiSanitizeLogLine(kept[:nl]))
+		kept = kept[nl+1:]
 	}
 	tail.Lines = lines
 	return tail
@@ -231,6 +306,71 @@ func tuiSanitizeLogLine(s string) string {
 		}
 	}
 	return b.String()
+}
+
+// tuiLoadPRLifecycle lazily loads only the single lcSeries for prNum from
+// <dataDir>/lifecycle.json without decoding unrelated PRs or allocating their
+// segments/waste slices.
+func tuiLoadPRLifecycle(dataDir string, prNum int) *lcSeries {
+	if dataDir == "" || prNum <= 0 {
+		return nil
+	}
+	f, err := os.Open(filepath.Join(dataDir, "lifecycle.json"))
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+
+	dec := json.NewDecoder(f)
+	tok, err := dec.Token()
+	if err != nil {
+		return nil
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return nil
+	}
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return nil
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return nil
+		}
+		if key != "prs" {
+			var skip json.RawMessage
+			if err := dec.Decode(&skip); err != nil {
+				return nil
+			}
+			continue
+		}
+		arrTok, err := dec.Token()
+		if err != nil {
+			return nil
+		}
+		if delim, ok := arrTok.(json.Delim); !ok || delim != '[' {
+			return nil
+		}
+		for dec.More() {
+			var raw json.RawMessage
+			if err := dec.Decode(&raw); err != nil {
+				return nil
+			}
+			var hdr struct {
+				Number int `json:"number"`
+			}
+			if json.Unmarshal(raw, &hdr) == nil && hdr.Number == prNum {
+				var series lcSeries
+				if json.Unmarshal(raw, &series) == nil {
+					return &series
+				}
+				return nil
+			}
+		}
+		return nil
+	}
+	return nil
 }
 
 func tuiFormatBytes(n int64) string {

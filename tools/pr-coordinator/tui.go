@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode"
@@ -86,6 +87,7 @@ const (
 	keyCtrlU
 	keyCtrlW
 	keyCtrlC
+	keyCtrlL
 	keyMouse
 )
 
@@ -247,6 +249,7 @@ type tuiEventRow struct {
 }
 
 type tuiSnapshot struct {
+	rev                 uint64
 	now                 time.Time
 	projectName         string
 	repo                string
@@ -389,6 +392,23 @@ type tuiFileStat struct {
 	modNano int64
 	size    int64
 	isDir   bool
+	dev     uint64
+	ino     uint64
+}
+
+func tuiFileStatFromInfo(fi fs.FileInfo) tuiFileStat {
+	if fi == nil {
+		return tuiFileStat{}
+	}
+	dev, ino := tuiFileDevIno(fi)
+	return tuiFileStat{
+		exists:  true,
+		modNano: fi.ModTime().UnixNano(),
+		size:    fi.Size(),
+		isDir:   fi.IsDir(),
+		dev:     dev,
+		ino:     ino,
+	}
 }
 
 func tuiStatFile(path string) tuiFileStat {
@@ -396,12 +416,7 @@ func tuiStatFile(path string) tuiFileStat {
 	if err != nil {
 		return tuiFileStat{}
 	}
-	return tuiFileStat{
-		exists:  true,
-		modNano: fi.ModTime().UnixNano(),
-		size:    fi.Size(),
-		isDir:   fi.IsDir(),
-	}
+	return tuiFileStatFromInfo(fi)
 }
 
 type tuiDatasetFingerprint struct {
@@ -447,22 +462,54 @@ func tuiStatDataset(proj *Project) tuiDatasetFingerprint {
 	return fp
 }
 
+type tuiExtraLogStat struct {
+	path string
+	stat tuiFileStat
+}
+
 type tuiPRLogFingerprint struct {
+	dataDir   string
+	prNum     int
 	logsDir   tuiFileStat
 	activeLog tuiFileStat
 	logPath   string
 	prNote    string
 	trainNote string
+	extraLogs []tuiExtraLogStat
 }
 
-func tuiStatPRLog(dataDir, activeLogPath, prNote, trainNote string) tuiPRLogFingerprint {
+func (a tuiPRLogFingerprint) dirAndRefsEqual(b tuiPRLogFingerprint) bool {
+	return a.dataDir == b.dataDir &&
+		a.prNum == b.prNum &&
+		a.logsDir == b.logsDir &&
+		a.prNote == b.prNote &&
+		a.trainNote == b.trainNote &&
+		slices.Equal(a.extraLogs, b.extraLogs)
+}
+
+func (a tuiPRLogFingerprint) equal(b tuiPRLogFingerprint) bool {
+	return a.dirAndRefsEqual(b) &&
+		a.logPath == b.logPath &&
+		a.activeLog == b.activeLog
+}
+
+func tuiStatPRLog(dataDir string, prNum int, activeLogPath, prNote, trainNote string) tuiPRLogFingerprint {
 	fp := tuiPRLogFingerprint{
+		dataDir:   dataDir,
+		prNum:     prNum,
 		logPath:   activeLogPath,
 		prNote:    prNote,
 		trainNote: trainNote,
 	}
 	if dataDir != "" {
 		fp.logsDir = tuiStatFile(filepath.Join(dataDir, "logs"))
+		_, outside := tuiRetryLogCandidates(dataDir, prNote, trainNote)
+		if len(outside) > 0 {
+			fp.extraLogs = make([]tuiExtraLogStat, len(outside))
+			for i, p := range outside {
+				fp.extraLogs[i] = tuiExtraLogStat{path: p, stat: tuiStatFile(p)}
+			}
+		}
 	}
 	if activeLogPath != "" {
 		fp.activeLog = tuiStatFile(activeLogPath)
@@ -500,6 +547,117 @@ type tuiLocalFileCache struct {
 	azureHasCached bool
 }
 
+var tuiSnapRevCounter atomic.Uint64
+
+const tuiLifecycleTailBytes int64 = 128 * 1024
+
+type tuiLifecycleReviewOnly struct {
+	ReviewRounds []lcReviewRound `json:"review_rounds"`
+}
+
+type tuiLifecycleRevKey struct {
+	path string
+	stat tuiFileStat
+	head [64]byte
+	tail [64]byte
+}
+
+type tuiLifecycleRevEntry struct {
+	key    tuiLifecycleRevKey
+	rounds []lcReviewRound
+	err    error
+	seq    uint64
+}
+
+var (
+	tuiLifecycleRevMu    sync.Mutex
+	tuiLifecycleRevSeq   uint64
+	tuiLifecycleRevCache = map[string]tuiLifecycleRevEntry{}
+)
+
+// tuiLoadLifecycleReviewRounds reads review_rounds from lifecycle.json while
+// preserving full-document JSON syntax validation. For files larger than
+// tuiLifecycleTailBytes it validates each distinct file revision (path, stat,
+// head/tail bytes) once and caches its validated review_rounds.
+func tuiLoadLifecycleReviewRounds(path string) ([]lcReviewRound, error) {
+	clean := filepath.Clean(path)
+	f, err := os.Open(clean)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+
+	if fi.Size() > tuiLifecycleTailBytes {
+		var key tuiLifecycleRevKey
+		key.path = clean
+		key.stat = tuiFileStatFromInfo(fi)
+		hn, herr := f.ReadAt(key.head[:], 0)
+		tn, terr := f.ReadAt(key.tail[:], fi.Size()-int64(len(key.tail)))
+		if (herr == nil || errors.Is(herr, io.EOF)) && hn > 0 &&
+			(terr == nil || errors.Is(terr, io.EOF)) && tn > 0 {
+			tuiLifecycleRevMu.Lock()
+			cached, ok := tuiLifecycleRevCache[clean]
+			tuiLifecycleRevMu.Unlock()
+			if ok && cached.key == key {
+				if cached.err != nil {
+					return nil, cached.err
+				}
+				return slices.Clone(cached.rounds), nil
+			}
+
+			raw, rerr := io.ReadAll(f)
+			if rerr != nil {
+				return nil, rerr
+			}
+			var partial tuiLifecycleReviewOnly
+			uerr := json.Unmarshal(raw, &partial)
+
+			tuiLifecycleRevMu.Lock()
+			tuiLifecycleRevSeq++
+			if len(tuiLifecycleRevCache) >= 16 {
+				var oldestK string
+				var oldestSeq uint64 = ^uint64(0)
+				for k, v := range tuiLifecycleRevCache {
+					if v.seq < oldestSeq {
+						oldestSeq = v.seq
+						oldestK = k
+					}
+				}
+				if oldestK != "" {
+					delete(tuiLifecycleRevCache, oldestK)
+				}
+			}
+			tuiLifecycleRevCache[clean] = tuiLifecycleRevEntry{
+				key:    key,
+				rounds: slices.Clone(partial.ReviewRounds),
+				err:    uerr,
+				seq:    tuiLifecycleRevSeq,
+			}
+			tuiLifecycleRevMu.Unlock()
+
+			if uerr != nil {
+				return nil, uerr
+			}
+			return partial.ReviewRounds, nil
+		}
+	}
+
+	raw, err := io.ReadAll(f)
+	if err != nil {
+		return nil, err
+	}
+	var partial tuiLifecycleReviewOnly
+	if uerr := json.Unmarshal(raw, &partial); uerr != nil {
+		return nil, uerr
+	}
+	return partial.ReviewRounds, nil
+}
+
 // tuiLoadLocalSnapshot reads all local coordinator datasets for proj without
 // reading global P or mutating any file on disk.
 func tuiLoadLocalSnapshot(proj *Project, noConfig bool, now time.Time) tuiSnapshot {
@@ -511,6 +669,7 @@ func tuiLoadLocalSnapshotWithCache(proj *Project, noConfig bool, now time.Time, 
 		now = time.Now()
 	}
 	snap := tuiSnapshot{
+		rev:                tuiSnapRevCounter.Add(1),
 		now:                now,
 		noConfig:           noConfig,
 		loadedLocal:        true,
@@ -720,7 +879,8 @@ func tuiLoadLocalSnapshotWithCache(proj *Project, noConfig bool, now time.Time, 
 		}
 	}
 
-	// lifecycle.json (read-only; surface non-ErrNotExist read or parse errors).
+	// lifecycle.json (read-only; cache validated review_rounds by stat and lazy-load
+	// per-PR segments only when PR View opens; surface non-ErrNotExist read/parse errors).
 	lcPath := filepath.Join(proj.Data, "lifecycle.json")
 	var lcStat tuiFileStat
 	if cache != nil {
@@ -728,20 +888,12 @@ func tuiLoadLocalSnapshotWithCache(proj *Project, noConfig bool, now time.Time, 
 	}
 	if cache != nil && lcStat.exists && lcStat == cache.lifecycleStat {
 		snap.lifecycle = cache.lifecycleVal
-	} else if raw, err := os.ReadFile(lcPath); err == nil {
-		var lc lcSnapshot
-		if uerr := json.Unmarshal(raw, &lc); uerr == nil {
-			snap.lifecycle = lc
-			if cache != nil && lcStat.exists {
-				cache.lifecycleStat = lcStat
-				cache.lifecycleVal = lc
-			}
-		} else {
-			snap.lifecycleErr = recordErr("lifecycle.json", uerr)
-			if cache != nil {
-				cache.lifecycleStat = tuiFileStat{}
-				cache.lifecycleVal = lcSnapshot{}
-			}
+	} else if rounds, err := tuiLoadLifecycleReviewRounds(lcPath); err == nil {
+		lc := lcSnapshot{ReviewRounds: rounds}
+		snap.lifecycle = lc
+		if cache != nil && lcStat.exists {
+			cache.lifecycleStat = lcStat
+			cache.lifecycleVal = lc
 		}
 	} else {
 		snap.lifecycleErr = recordErr("lifecycle.json", err)
@@ -1789,6 +1941,7 @@ func tuiExtractIssueNums(s string) []int {
 // ---------------------------------------------------------------- model
 
 type tuiSnapIdentity struct {
+	rev             uint64
 	seq             uint64
 	state           *state.State
 	prsLen          int
@@ -1818,6 +1971,7 @@ type tuiSnapIdentity struct {
 
 type tuiFilteredEventsCache struct {
 	valid     bool
+	rev       uint64
 	seq       uint64
 	priv      int
 	first     *tuiEventRow
@@ -1828,6 +1982,7 @@ type tuiFilteredEventsCache struct {
 
 type tuiFilteredPRsCache struct {
 	valid     bool
+	rev       uint64
 	seq       uint64
 	priv      int
 	first     *tuiPRRow
@@ -1839,6 +1994,7 @@ type tuiFilteredPRsCache struct {
 
 type tuiFilteredIssuesCache struct {
 	valid     bool
+	rev       uint64
 	seq       uint64
 	priv      int
 	first     *tuiIssueRow
@@ -1848,66 +2004,70 @@ type tuiFilteredIssuesCache struct {
 }
 
 type tuiModel struct {
-	tab            tuiTab
-	projects       []string
-	projIdx        int
-	proj           *Project
-	noConfig       bool
-	snap           tuiSnapshot
-	snapSeq        uint64
-	lastDataFP     tuiDatasetFingerprint
-	hasDataFP      bool
-	lastPRLogFP    tuiPRLogFingerprint
-	hasPRLogFP     bool
-	fileCache      *tuiLocalFileCache
-	redactedKey    tuiSnapIdentity
-	redactedPriv   int
-	redactedSnap   tuiSnapshot
-	redactor       *tuiPrivacyRedactor
-	hasRedacted    bool
-	evFilterCache  [2]tuiFilteredEventsCache
-	evFilterNext   int
-	prFilterCache  [2]tuiFilteredPRsCache
-	prFilterNext   int
-	isFilterCache  [2]tuiFilteredIssuesCache
-	isFilterNext   int
-	prFilterIdx    int
-	prSortIdx      int
-	issueFilterIdx int
-	eventFilterIdx int
-	cursor         [tuiTabCount]int
-	scroll         [tuiTabCount]int
-	detailOpen     [tuiTabCount]bool
-	showHelp       bool
-	helpScroll     int
-	prViewOpen     bool
-	prViewNum      int
-	prViewLogs     []tuiLogFile
-	prViewLogErr   string
-	prViewLogIdx   int
-	prViewLogPath  string
-	prViewTail     *tuiLogTail
-	prViewFollow   bool
-	prViewScroll   int
-	answer         tuiAnswerModal
-	offline        bool
-	liveGH         bool
-	privacy        int
-	mouseEnabled   bool
-	noColor        bool
-	interval       time.Duration
-	devBar         string
-	devBarLoc      *time.Location
-	notice         string
-	dashStatus     string // "", "checking", "online", "offline", "configured"
-	dashProbedAddr string
-	openURL        func(string) error
-	openURLDone    func(error)
-	dashProbe      func(context.Context, string) bool
-	refreshingGH   bool
-	viewerCache    string
-	layout         tuiLayout
-	quit           bool
+	tab                 tuiTab
+	projects            []string
+	projIdx             int
+	proj                *Project
+	noConfig            bool
+	snap                tuiSnapshot
+	snapSeq             uint64
+	lastDataFP          tuiDatasetFingerprint
+	hasDataFP           bool
+	lastPRLogFP         tuiPRLogFingerprint
+	hasPRLogFP          bool
+	fileCache           *tuiLocalFileCache
+	redactedKey         tuiSnapIdentity
+	redactedPriv        int
+	redactedSnap        tuiSnapshot
+	redactor            *tuiPrivacyRedactor
+	hasRedacted         bool
+	evFilterCache       [2]tuiFilteredEventsCache
+	evFilterNext        int
+	prFilterCache       [2]tuiFilteredPRsCache
+	prFilterNext        int
+	isFilterCache       [2]tuiFilteredIssuesCache
+	isFilterNext        int
+	prFilterIdx         int
+	prSortIdx           int
+	issueFilterIdx      int
+	eventFilterIdx      int
+	cursor              [tuiTabCount]int
+	scroll              [tuiTabCount]int
+	detailOpen          [tuiTabCount]bool
+	showHelp            bool
+	helpScroll          int
+	prViewOpen          bool
+	prViewNum           int
+	prViewLogs          []tuiLogFile
+	prViewLogErr        string
+	prViewLogIdx        int
+	prViewLogPath       string
+	prViewTail          *tuiLogTail
+	prViewFollow        bool
+	prViewScroll        int
+	prViewLifecycleNum  int
+	prViewLifecycleData string
+	prViewLifecycleStat tuiFileStat
+	prViewLifecycle     *lcSeries
+	answer              tuiAnswerModal
+	offline             bool
+	liveGH              bool
+	privacy             int
+	mouseEnabled        bool
+	noColor             bool
+	interval            time.Duration
+	devBar              string
+	devBarLoc           *time.Location
+	notice              string
+	dashStatus          string // "", "checking", "online", "offline", "configured"
+	dashProbedAddr      string
+	openURL             func(string) error
+	openURLDone         func(error)
+	dashProbe           func(context.Context, string) bool
+	refreshingGH        bool
+	viewerCache         string
+	layout              tuiLayout
+	quit                bool
 }
 
 type tuiFlags struct {
@@ -1983,6 +2143,7 @@ func (m *tuiModel) eventFilter() string {
 
 func (m *tuiModel) snapIdentity() tuiSnapIdentity {
 	id := tuiSnapIdentity{
+		rev:           m.snap.rev,
 		seq:           m.snapSeq,
 		state:         m.snap.state,
 		prsLen:        len(m.snap.prs),
@@ -2161,8 +2322,8 @@ func (m *tuiModel) reloadOnTick(now time.Time) bool {
 				trainNote = pr.Train.Note
 			}
 		}
-		logFP := tuiStatPRLog(m.snap.dataDir, m.prViewLogPath, prNote, trainNote)
-		if !m.hasPRLogFP || logFP != m.lastPRLogFP {
+		logFP := tuiStatPRLog(m.snap.dataDir, m.prViewNum, m.prViewLogPath, prNote, trainNote)
+		if !m.hasPRLogFP || !logFP.equal(m.lastPRLogFP) {
 			if ok {
 				m.reloadPRViewLogs(pr)
 			}
@@ -2225,7 +2386,7 @@ func (m *tuiModel) filteredPRs() []tuiPRRow {
 	sIdx := m.prSortIdx % len(tuiPRSorts)
 	for i := range m.prFilterCache {
 		c := &m.prFilterCache[i]
-		if c.valid && c.seq == m.snapSeq && c.priv == m.privacy && c.first == first && c.srcLen == srcLen && c.filterIdx == fIdx && c.sortIdx == sIdx {
+		if c.valid && c.rev == m.snap.rev && c.seq == m.snapSeq && c.priv == m.privacy && c.first == first && c.srcLen == srcLen && c.filterIdx == fIdx && c.sortIdx == sIdx {
 			return c.rows
 		}
 	}
@@ -2295,6 +2456,7 @@ func (m *tuiModel) filteredPRs() []tuiPRRow {
 	m.prFilterNext++
 	m.prFilterCache[slot] = tuiFilteredPRsCache{
 		valid:     true,
+		rev:       m.snap.rev,
 		seq:       m.snapSeq,
 		priv:      m.privacy,
 		first:     first,
@@ -2319,7 +2481,7 @@ func (m *tuiModel) filteredIssues() []tuiIssueRow {
 	srcLen := len(m.snap.issues)
 	for i := range m.isFilterCache {
 		c := &m.isFilterCache[i]
-		if c.valid && c.seq == m.snapSeq && c.priv == m.privacy && c.first == first && c.srcLen == srcLen && c.filterIdx == fIdx {
+		if c.valid && c.rev == m.snap.rev && c.seq == m.snapSeq && c.priv == m.privacy && c.first == first && c.srcLen == srcLen && c.filterIdx == fIdx {
 			return c.rows
 		}
 	}
@@ -2353,6 +2515,7 @@ func (m *tuiModel) filteredIssues() []tuiIssueRow {
 	m.isFilterNext++
 	m.isFilterCache[slot] = tuiFilteredIssuesCache{
 		valid:     true,
+		rev:       m.snap.rev,
 		seq:       m.snapSeq,
 		priv:      m.privacy,
 		first:     first,
@@ -2376,7 +2539,7 @@ func (m *tuiModel) filteredEvents() []tuiEventRow {
 	srcLen := len(m.snap.events)
 	for i := range m.evFilterCache {
 		c := &m.evFilterCache[i]
-		if c.valid && c.seq == m.snapSeq && c.priv == m.privacy && c.first == first && c.srcLen == srcLen && c.filterIdx == fIdx {
+		if c.valid && c.rev == m.snap.rev && c.seq == m.snapSeq && c.priv == m.privacy && c.first == first && c.srcLen == srcLen && c.filterIdx == fIdx {
 			return c.rows
 		}
 	}
@@ -2402,6 +2565,7 @@ func (m *tuiModel) filteredEvents() []tuiEventRow {
 	m.evFilterNext++
 	m.evFilterCache[slot] = tuiFilteredEventsCache{
 		valid:     true,
+		rev:       m.snap.rev,
 		seq:       m.snapSeq,
 		priv:      m.privacy,
 		first:     first,
@@ -2412,6 +2576,34 @@ func (m *tuiModel) filteredEvents() []tuiEventRow {
 	return out
 }
 
+func (m *tuiModel) loadPRViewLifecycle(dataDir string, prNum int) *lcSeries {
+	if dataDir == "" || prNum <= 0 {
+		m.prViewLifecycle = nil
+		m.prViewLifecycleNum = 0
+		m.prViewLifecycleData = ""
+		m.prViewLifecycleStat = tuiFileStat{}
+		return nil
+	}
+	lcStat := tuiStatFile(filepath.Join(dataDir, "lifecycle.json"))
+	if !lcStat.exists {
+		m.prViewLifecycle = nil
+		m.prViewLifecycleNum = prNum
+		m.prViewLifecycleData = dataDir
+		m.prViewLifecycleStat = tuiFileStat{}
+		return nil
+	}
+	if m.prViewLifecycleNum == prNum &&
+		m.prViewLifecycleData == dataDir &&
+		m.prViewLifecycleStat == lcStat {
+		return m.prViewLifecycle
+	}
+	m.prViewLifecycle = tuiLoadPRLifecycle(dataDir, prNum)
+	m.prViewLifecycleNum = prNum
+	m.prViewLifecycleData = dataDir
+	m.prViewLifecycleStat = lcStat
+	return m.prViewLifecycle
+}
+
 func (m *tuiModel) openPRView(pr tuiPRRow) {
 	m.prViewOpen = true
 	m.prViewNum = pr.Number
@@ -2419,6 +2611,8 @@ func (m *tuiModel) openPRView(pr tuiPRRow) {
 	m.prViewLogPath = ""
 	m.prViewFollow = true
 	m.prViewScroll = 0
+	m.hasPRLogFP = false
+	m.loadPRViewLifecycle(m.snap.dataDir, pr.Number)
 	m.reloadPRViewLogs(pr)
 }
 
@@ -2441,14 +2635,54 @@ func (m *tuiModel) reloadPRViewLogs(pr tuiPRRow) {
 		trainNote = pr.Train.Note
 		notes = append(notes, trainNote)
 	}
-	m.prViewLogs, m.prViewLogErr = tuiDiscoverPRLogsWithErr(m.snap.dataDir, pr.Number, notes...)
+	dataDir := m.snap.dataDir
+
+	// Fast stat-skip path: when logsDir, any external retry-log paths inside
+	// dataDir, PR notes, and active log stat (size, mtime, dev/ino) are all
+	// unchanged, skip directory scanning and tail reading.
+	if m.hasPRLogFP && m.prViewLogErr == "" && dataDir != "" {
+		fp := tuiStatPRLog(dataDir, pr.Number, m.prViewLogPath, pr.Note, trainNote)
+		if fp.dirAndRefsEqual(m.lastPRLogFP) {
+			if fp.logPath == m.lastPRLogFP.logPath && fp.activeLog == m.lastPRLogFP.activeLog {
+				if fp.logPath == "" || (m.prViewTail != nil && m.prViewTail.Err == "") {
+					return
+				}
+			}
+			// Directory and external refs unchanged, active log modified/truncated/rotated:
+			// re-read tail only when the active log file still exists.
+			if fp.logPath != "" && fp.logPath == m.lastPRLogFP.logPath && fp.activeLog.exists && !fp.activeLog.isDir {
+				t := tuiReadLogTail(m.prViewLogPath, tuiDefaultLogMaxBytes, tuiDefaultLogMaxLines)
+				m.prViewTail = &t
+				if m.prViewLogIdx >= 0 && m.prViewLogIdx < len(m.prViewLogs) && m.prViewLogs[m.prViewLogIdx].Path == m.prViewLogPath {
+					m.prViewLogs[m.prViewLogIdx].Size = t.TotalBytes
+					m.prViewLogs[m.prViewLogIdx].ModTime = t.ModTime
+					m.prViewLogs[m.prViewLogIdx].Stat = t.Stat
+				}
+				if t.Err == "" {
+					fp.activeLog = t.Stat
+					m.lastPRLogFP = fp
+					m.hasPRLogFP = true
+				} else {
+					m.hasPRLogFP = false
+				}
+				return
+			}
+		}
+	}
+
+	m.prViewLogs, m.prViewLogErr = tuiDiscoverPRLogsWithErr(dataDir, pr.Number, notes...)
 	m.prViewLogErr = tuiSanitizeText(m.prViewLogErr)
+
 	if len(m.prViewLogs) == 0 {
 		m.prViewLogIdx = 0
 		m.prViewLogPath = ""
 		m.prViewTail = nil
-		m.lastPRLogFP = tuiStatPRLog(m.snap.dataDir, "", pr.Note, trainNote)
-		m.hasPRLogFP = true
+		if m.prViewLogErr == "" && dataDir != "" {
+			m.lastPRLogFP = tuiStatPRLog(dataDir, pr.Number, "", pr.Note, trainNote)
+			m.hasPRLogFP = true
+		} else {
+			m.hasPRLogFP = false
+		}
 		return
 	}
 	// Preserve the selected log file path across mtime-sorted rediscovery so
@@ -2470,10 +2704,31 @@ func (m *tuiModel) reloadPRViewLogs(pr tuiPRRow) {
 		}
 		m.prViewLogPath = m.prViewLogs[m.prViewLogIdx].Path
 	}
-	t := tuiReadLogTail(m.prViewLogs[m.prViewLogIdx].Path, tuiDefaultLogMaxBytes, tuiDefaultLogMaxLines)
+	sel := m.prViewLogs[m.prViewLogIdx]
+	if m.hasPRLogFP &&
+		sel.Path == m.lastPRLogFP.logPath &&
+		sel.Stat == m.lastPRLogFP.activeLog &&
+		m.prViewTail != nil && m.prViewTail.Err == "" {
+		if m.prViewLogErr == "" && dataDir != "" {
+			fp := tuiStatPRLog(dataDir, pr.Number, m.prViewLogPath, pr.Note, trainNote)
+			fp.activeLog = m.prViewTail.Stat
+			m.lastPRLogFP = fp
+			m.hasPRLogFP = true
+		} else {
+			m.hasPRLogFP = false
+		}
+		return
+	}
+	t := tuiReadLogTail(sel.Path, tuiDefaultLogMaxBytes, tuiDefaultLogMaxLines)
 	m.prViewTail = &t
-	m.lastPRLogFP = tuiStatPRLog(m.snap.dataDir, m.prViewLogPath, pr.Note, trainNote)
-	m.hasPRLogFP = true
+	if m.prViewLogErr == "" && t.Err == "" && dataDir != "" {
+		fp := tuiStatPRLog(dataDir, pr.Number, m.prViewLogPath, pr.Note, trainNote)
+		fp.activeLog = t.Stat
+		m.lastPRLogFP = fp
+		m.hasPRLogFP = true
+	} else {
+		m.hasPRLogFP = false
+	}
 }
 
 func (m *tuiModel) cyclePRLog(delta int) {
@@ -2492,8 +2747,14 @@ func (m *tuiModel) cyclePRLog(delta int) {
 			trainNote = pr.Train.Note
 		}
 	}
-	m.lastPRLogFP = tuiStatPRLog(m.snap.dataDir, m.prViewLogPath, prNote, trainNote)
-	m.hasPRLogFP = true
+	if t.Err == "" && m.snap.dataDir != "" {
+		fp := tuiStatPRLog(m.snap.dataDir, m.prViewNum, m.prViewLogPath, prNote, trainNote)
+		fp.activeLog = t.Stat
+		m.lastPRLogFP = fp
+		m.hasPRLogFP = true
+	} else {
+		m.hasPRLogFP = false
+	}
 }
 
 // ---------------------------------------------------------------- key & mouse handling
@@ -2502,6 +2763,8 @@ type tuiKeyAction struct {
 	reloadLocal   bool
 	refreshGitHub bool
 	switchProject bool
+	fullRedraw    bool
+	noRedraw      bool
 }
 
 func (m *tuiModel) clampCursor(tab tuiTab, n int) {
@@ -2602,6 +2865,10 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) tuiKeyAction {
 	var act tuiKeyAction
 	if ev.kind == keyCtrlC {
 		m.quit = true
+		return act
+	}
+	if ev.kind == keyCtrlL {
+		act.fullRedraw = true
 		return act
 	}
 	if ev.kind == keyMouse {
@@ -2711,7 +2978,10 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) tuiKeyAction {
 				}
 			case 'r':
 				act.reloadLocal = true
+				m.hasPRLogFP = false
+				m.prViewLifecycleStat = tuiFileStat{}
 				if pr, ok := m.findPR(m.prViewNum); ok {
+					m.loadPRViewLifecycle(m.snap.dataDir, pr.Number)
 					m.reloadPRViewLogs(pr)
 				}
 				m.notice = "reloaded"
@@ -2872,12 +3142,74 @@ func (m *tuiModel) moveUp(delta int) {
 	m.cursor[m.tab] = max(0, m.cursor[m.tab]-delta)
 }
 
+func tuiIsNoOpMouseEvent(ev tuiKeyEvent) bool {
+	if ev.kind != keyMouse {
+		return false
+	}
+	if ev.mouseRelease {
+		return true
+	}
+	return ev.mouseBtn&64 == 0 && ev.mouseBtn&32 != 0
+}
+
+func (m *tuiModel) isCoalescableNavEvent(ev tuiKeyEvent) bool {
+	if m.answer.open || m.showHelp || m.prViewOpen || m.tab == tuiTabOverview {
+		return false
+	}
+	switch ev.kind {
+	case keyUp, keyDown, keyPgUp, keyPgDn, keyHome, keyEnd:
+		return true
+	case keyChar:
+		return ev.ch == 'j' || ev.ch == 'k' || ev.ch == 'g' || ev.ch == 'G'
+	case keyMouse:
+		return !ev.mouseRelease && ev.mouseBtn&64 != 0
+	default:
+		return false
+	}
+}
+
+// tuiCoalesceNavBurst applies first and drains any queued consecutive
+// navigation events from keyCh without blocking. It stops immediately upon
+// seeing any non-navigation/action/quit event and returns it in pending so
+// nothing is reordered or lost.
+func tuiCoalesceNavBurst(m *tuiModel, first tuiKeyEvent, keyCh <-chan tuiKeyEvent, maxBurst int) (pending *tuiKeyEvent, closed bool) {
+	if maxBurst <= 0 {
+		maxBurst = 64
+	}
+	m.handleKey(first)
+	for n := 1; n < maxBurst; n++ {
+		select {
+		case next, ok := <-keyCh:
+			if !ok {
+				return nil, true
+			}
+			if tuiIsNoOpMouseEvent(next) {
+				continue
+			}
+			if m.isCoalescableNavEvent(next) {
+				m.handleKey(next)
+				continue
+			}
+			evCopy := next
+			return &evCopy, false
+		default:
+			return nil, false
+		}
+	}
+	return nil, false
+}
+
 func (m *tuiModel) handleMouse(ev tuiKeyEvent) tuiKeyAction {
 	var act tuiKeyAction
+	if tuiIsNoOpMouseEvent(ev) {
+		act.noRedraw = true
+		return act
+	}
 	if m.answer.open {
 		return m.handleAnswerMouse(ev)
 	}
 	if ev.mouseRelease {
+		act.noRedraw = true
 		return act
 	}
 	btn := ev.mouseBtn
@@ -2910,6 +3242,7 @@ func (m *tuiModel) handleMouse(ev tuiKeyEvent) tuiKeyAction {
 	}
 	// Motion / hover events (bit 32).
 	if btn&32 != 0 {
+		act.noRedraw = true
 		return act
 	}
 	baseBtn := btn & 3
@@ -2922,11 +3255,14 @@ func (m *tuiModel) handleMouse(ev tuiKeyEvent) tuiKeyAction {
 			m.prViewOpen = false
 		case m.detailOpen[m.tab]:
 			m.detailOpen[m.tab] = false
+		default:
+			act.noRedraw = true
 		}
 		return act
 	}
 	// Left-click.
 	if baseBtn != 0 {
+		act.noRedraw = true
 		return act
 	}
 	if m.showHelp {
@@ -2934,10 +3270,15 @@ func (m *tuiModel) handleMouse(ev tuiKeyEvent) tuiKeyAction {
 		return act
 	}
 	if m.prViewOpen {
+		act.noRedraw = true
 		return act
 	}
 	if tab, ok := m.layout.hitTab(ev.mouseCol, ev.mouseRow); ok {
-		m.tab = tab
+		if m.tab == tab {
+			act.noRedraw = true
+		} else {
+			m.tab = tab
+		}
 		return act
 	}
 	if m.tab == tuiTabOverview {
@@ -2979,8 +3320,10 @@ func (m *tuiModel) handleMouse(ev tuiKeyEvent) tuiKeyAction {
 			} else {
 				m.cursor[m.tab] = idx
 			}
+			return act
 		}
 	}
+	act.noRedraw = true
 	return act
 }
 
@@ -3023,6 +3366,9 @@ func tuiDecodeKeysStream(buf []byte, flush bool) ([]tuiKeyEvent, []byte) {
 			i++
 		case 0x0b:
 			out = append(out, tuiKeyEvent{kind: keyCtrlK})
+			i++
+		case 0x0c:
+			out = append(out, tuiKeyEvent{kind: keyCtrlL})
 			i++
 		case 0x15:
 			out = append(out, tuiKeyEvent{kind: keyCtrlU})
@@ -3960,6 +4306,13 @@ func (m *tuiModel) renderFrame(width, height int, useColor bool) string {
 	}
 	m.layout = tuiLayout{lastWidth: width, lastHeight: height, listTab: -1}
 
+	// Lazily ensure per-PR lifecycle segments/waste are loaded from the
+	// unredacted dataDir before privacy redaction runs.
+	var lazyPRLifecycle *lcSeries
+	if m.prViewOpen && !m.showHelp && !m.answer.open {
+		lazyPRLifecycle = m.loadPRViewLifecycle(m.snap.dataDir, m.prViewNum)
+	}
+
 	var redactor *tuiPrivacyRedactor
 	if m.privacy > 0 {
 		origSnap := m.snap
@@ -3997,6 +4350,9 @@ func (m *tuiModel) renderFrame(width, height int, useColor bool) string {
 		pr, ok := m.findPR(m.prViewNum)
 		if !ok {
 			pr = tuiPRRow{Number: m.prViewNum, Title: "(PR no longer in state)"}
+		}
+		if pr.Lifecycle == nil && lazyPRLifecycle != nil {
+			pr.Lifecycle = lazyPRLifecycle
 		}
 		var tailCopy *tuiLogTail
 		if m.prViewTail != nil {
@@ -5617,6 +5973,7 @@ func tuiLaunch(ctx context.Context, cmd string, opts tuiLaunchOpts, args []strin
 				m.snap.issuesViewer = viewer
 				m.snap.issuesLoaded = true
 			}
+			m.snapSeq++
 		}
 
 		// Render once before replaying keys so m.layout has hit zones for any mouse events in --keys.
@@ -5901,33 +6258,115 @@ func tuiLaunch(ctx context.Context, cmd string, opts tuiLaunchOpts, args []strin
 	}
 	startDashProbe(m.snap.dashDialAddr)
 
-	draw := func() {
-		w, h := tuiTermSize(outFile)
-		frame := m.renderFrame(w, h, !m.noColor)
-		_, _ = io.WriteString(outFile, "\x1b[H"+strings.ReplaceAll(frame, "\n", "\r\n"))
+	termW, termH := tuiTermSize(outFile)
+	var screen tuiScreenBuffer
+	draw := func(forceFull bool) {
+		if forceFull {
+			screen.Reset()
+		}
+		frame := m.renderFrame(termW, termH, !m.noColor)
+		if diff := screen.Diff(frame, termW, termH); diff != "" {
+			_, _ = io.WriteString(outFile, diff)
+		}
 	}
 
-	draw()
+	processKeyEvent := func(ev tuiKeyEvent) (pending *tuiKeyEvent) {
+		if tuiIsNoOpMouseEvent(ev) {
+			return nil
+		}
+		if m.isCoalescableNavEvent(ev) {
+			var closed bool
+			pending, closed = tuiCoalesceNavBurst(m, ev, keyCh, 64)
+			if closed {
+				m.quit = true
+				return nil
+			}
+			if !m.quit {
+				draw(false)
+			}
+			return pending
+		}
+		prevHelp, prevAnswer, prevPRView := m.showHelp, m.answer.open, m.prViewOpen
+		act := m.handleKey(ev)
+		forceFull := act.fullRedraw ||
+			m.showHelp != prevHelp ||
+			m.answer.open != prevAnswer ||
+			m.prViewOpen != prevPRView
+		if act.fullRedraw {
+			screen.ForceClear()
+		}
+		if act.switchProject && len(m.projects) > 0 {
+			nextName := m.projects[m.projIdx]
+			if np, err := NewProject(nextName, ProjectOpts{ReadConfig: true}); err == nil {
+				if issueCancel != nil {
+					issueCancel()
+				}
+				m.proj = np
+				m.noConfig = !Exists(np.ConfigFile)
+				m.refreshingGH = false
+				m.cursor = [tuiTabCount]int{}
+				m.scroll = [tuiTabCount]int{}
+				m.prViewOpen = false
+				m.hasDataFP = false
+				m.hasPRLogFP = false
+				m.fileCache = &tuiLocalFileCache{}
+				m.loadLocalInitial(time.Now())
+				if !m.offline && !m.noConfig && np.Repo != "" {
+					startIssueFetch(np, m.snap.triage, m.snap.state.Agents, m.viewerCache)
+				}
+				startDashProbe(m.snap.dashDialAddr)
+				forceFull = true
+			} else {
+				m.notice = "switch failed: " + err.Error()
+			}
+		} else if act.reloadLocal {
+			m.forceReloadLocal(time.Now(), !act.refreshGitHub)
+			startDashProbe(m.snap.dashDialAddr)
+			forceFull = true
+		}
+		if act.refreshGitHub {
+			m.offline = false
+			startIssueFetch(m.proj, m.snap.triage, m.snap.state.Agents, m.viewerCache)
+		}
+		if !m.quit && (!act.noRedraw || forceFull) {
+			draw(forceFull)
+		}
+		return nil
+	}
 
+	draw(true)
+
+	var pendingEv *tuiKeyEvent
 	for !m.quit {
+		if pendingEv != nil {
+			ev := *pendingEv
+			pendingEv = nil
+			pendingEv = processKeyEvent(ev)
+			continue
+		}
 		select {
 		case <-ctx.Done():
 			m.quit = true
 		case <-sigCh:
 			m.quit = true
 		case <-resizeCh:
-			draw()
+			termW, termH = tuiTermSize(outFile)
+			draw(true)
 		case <-ticker.C:
+			if nw, nh := tuiTermSize(outFile); nw != termW || nh != termH {
+				termW, termH = nw, nh
+				screen.Reset()
+			}
 			m.reloadOnTick(time.Now())
 			startDashProbe(m.snap.dashDialAddr)
-			draw()
+			draw(false)
 		case dres := <-dashCh:
 			if m.applyDashProbeResult(dres, dashSeq) {
-				draw()
+				draw(false)
 			}
 		case openErr := <-openErrCh:
 			if m.applyOpenURLResult(openErr) {
-				draw()
+				draw(false)
 			}
 		case res := <-issueCh:
 			if res.seq != reqSeq || m.proj == nil || res.proj != m.proj.Name {
@@ -5951,48 +6390,109 @@ func tuiLaunch(ctx context.Context, cmd string, opts tuiLaunchOpts, args []strin
 				m.snap.issuesLoaded = true
 			}
 			m.snapSeq++
-			draw()
+			draw(false)
 		case ev, ok := <-keyCh:
 			if !ok {
 				m.quit = true
 				break
 			}
-			act := m.handleKey(ev)
-			if act.switchProject && len(m.projects) > 0 {
-				nextName := m.projects[m.projIdx]
-				if np, err := NewProject(nextName, ProjectOpts{ReadConfig: true}); err == nil {
-					if issueCancel != nil {
-						issueCancel()
-					}
-					m.proj = np
-					m.noConfig = !Exists(np.ConfigFile)
-					m.refreshingGH = false
-					m.cursor = [tuiTabCount]int{}
-					m.scroll = [tuiTabCount]int{}
-					m.prViewOpen = false
-					m.hasDataFP = false
-					m.hasPRLogFP = false
-					m.fileCache = &tuiLocalFileCache{}
-					m.loadLocalInitial(time.Now())
-					if !m.offline && !m.noConfig && np.Repo != "" {
-						startIssueFetch(np, m.snap.triage, m.snap.state.Agents, m.viewerCache)
-					}
-					startDashProbe(m.snap.dashDialAddr)
-				} else {
-					m.notice = "switch failed: " + err.Error()
-				}
-			} else if act.reloadLocal {
-				m.forceReloadLocal(time.Now(), !act.refreshGitHub)
-				startDashProbe(m.snap.dashDialAddr)
-			}
-			if act.refreshGitHub {
-				m.offline = false
-				startIssueFetch(m.proj, m.snap.triage, m.snap.state.Agents, m.viewerCache)
-			}
-			if !m.quit {
-				draw()
-			}
+			pendingEv = processKeyEvent(ev)
 		}
 	}
 	return 0
+}
+
+// tuiScreenBuffer tracks previously rendered terminal rows so interactive
+// draws emit only ANSI cursor moves + changed lines rather than repainting the
+// whole screen on every tick or scroll step.
+type tuiScreenBuffer struct {
+	width       int
+	lines       []string
+	buf         strings.Builder
+	clearScreen bool
+}
+
+// Reset forces the next Diff call to perform a full screen repaint (used on
+// alt-screen entry, SIGWINCH resize, overlay transitions, and project switch).
+func (sb *tuiScreenBuffer) Reset() {
+	sb.width = 0
+	sb.lines = nil
+}
+
+// ForceClear forces the next Diff call to clear the terminal (\x1b[2J\x1b[H)
+// and repaint every line (used on explicit Ctrl+L redraw).
+func (sb *tuiScreenBuffer) ForceClear() {
+	sb.clearScreen = true
+	sb.Reset()
+}
+
+// Diff returns the minimal ANSI output to transition the terminal to frame.
+// Returns "" when no lines changed.
+func (sb *tuiScreenBuffer) Diff(frame string, width, height int) string {
+	if height <= 0 {
+		return ""
+	}
+	full := sb.lines == nil || sb.width != width || len(sb.lines) != height
+	sb.buf.Reset()
+
+	if full {
+		sb.buf.Grow(len(frame) + height*2 + 12)
+		if sb.clearScreen {
+			sb.buf.WriteString("\x1b[2J\x1b[H")
+			sb.clearScreen = false
+		} else {
+			sb.buf.WriteString("\x1b[H")
+		}
+		if cap(sb.lines) < height {
+			sb.lines = make([]string, height)
+		} else {
+			sb.lines = sb.lines[:height]
+		}
+		sb.width = width
+		rem := frame
+		for i := 0; i < height; i++ {
+			var line string
+			if nl := strings.IndexByte(rem, '\n'); nl >= 0 {
+				line = rem[:nl]
+				rem = rem[nl+1:]
+			} else {
+				line = rem
+				rem = ""
+			}
+			sb.lines[i] = line
+			sb.buf.WriteString(line)
+			if i < height-1 {
+				sb.buf.WriteString("\r\n")
+			}
+		}
+		return sb.buf.String()
+	}
+
+	var posBuf [24]byte
+	changed := false
+	rem := frame
+	for i := 0; i < height; i++ {
+		var line string
+		if nl := strings.IndexByte(rem, '\n'); nl >= 0 {
+			line = rem[:nl]
+			rem = rem[nl+1:]
+		} else {
+			line = rem
+			rem = ""
+		}
+		if line != sb.lines[i] {
+			sb.lines[i] = line
+			b := posBuf[:0]
+			b = append(b, '\x1b', '[')
+			b = strconv.AppendInt(b, int64(i+1), 10)
+			b = append(b, ';', '1', 'H')
+			sb.buf.Write(b)
+			sb.buf.WriteString(line)
+			changed = true
+		}
+	}
+	if !changed {
+		return ""
+	}
+	return sb.buf.String()
 }

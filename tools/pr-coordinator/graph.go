@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -27,9 +28,159 @@ import (
 )
 
 const (
-	graphCmdTimeout     = 180 * time.Second
-	graphFetchBatchSize = 50
+	graphCmdTimeout           = 180 * time.Second
+	graphFetchBatchSize       = 50
+	graphLSRemoteChunkSize    = 200
+	graphMergeCacheFile       = "graph-merge-cache.json"
+	graphMergeCacheVersion    = 1
+	graphMergeCacheMaxEntries = 4096
 )
+
+type graphMergeCacheEntry struct {
+	Conflict bool     `json:"conflict"`
+	Files    []string `json:"files,omitempty"`
+	At       int64    `json:"at,omitempty"`
+}
+
+type graphMergeCache struct {
+	Version int                             `json:"version"`
+	Entries map[string]graphMergeCacheEntry `json:"entries"`
+}
+
+func graphMergeCacheKey(shaA, shaB string) string {
+	if shaA == "" || shaB == "" {
+		return ""
+	}
+	if shaA <= shaB {
+		return shaA + ":" + shaB
+	}
+	return shaB + ":" + shaA
+}
+
+func loadGraphMergeCache(path string) graphMergeCache {
+	empty := graphMergeCache{
+		Version: graphMergeCacheVersion,
+		Entries: map[string]graphMergeCacheEntry{},
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return empty
+	}
+	var c graphMergeCache
+	if err := json.Unmarshal(raw, &c); err != nil || c.Version != graphMergeCacheVersion || c.Entries == nil {
+		return empty
+	}
+	return c
+}
+
+func pruneGraphMergeCache(c *graphMergeCache, active map[string]bool) {
+	if len(c.Entries) <= graphMergeCacheMaxEntries {
+		return
+	}
+	type item struct {
+		key string
+		at  int64
+	}
+	evictOldest := func(candidates []item, limit int) {
+		sort.Slice(candidates, func(i, j int) bool {
+			if candidates[i].at != candidates[j].at {
+				return candidates[i].at < candidates[j].at
+			}
+			return candidates[i].key < candidates[j].key
+		})
+		for i := 0; i < len(candidates) && i < limit; i++ {
+			delete(c.Entries, candidates[i].key)
+		}
+	}
+
+	inactive := make([]item, 0, len(c.Entries))
+	for k, v := range c.Entries {
+		if !active[k] {
+			inactive = append(inactive, item{key: k, at: v.At})
+		}
+	}
+	evictOldest(inactive, len(c.Entries)-graphMergeCacheMaxEntries)
+
+	// Hard cap: if active pairs alone exceed graphMergeCacheMaxEntries,
+	// evict oldest remaining entries so the cache never grows unbounded.
+	if len(c.Entries) > graphMergeCacheMaxEntries {
+		rem := make([]item, 0, len(c.Entries))
+		for k, v := range c.Entries {
+			rem = append(rem, item{key: k, at: v.At})
+		}
+		evictOldest(rem, len(c.Entries)-graphMergeCacheMaxEntries)
+	}
+}
+
+func graphLocalRefs(ctx context.Context) map[int]string {
+	out := map[int]string{}
+	code, stdout := graphRun(ctx, graphG("for-each-ref", "--format=%(refname) %(objectname)", "refs/coord/graph/"))
+	if code != 0 {
+		return out
+	}
+	const prefix = "refs/coord/graph/"
+	for _, line := range splitLines(stdout) {
+		fields := strings.Fields(line)
+		if len(fields) != 2 || !strings.HasPrefix(fields[0], prefix) {
+			continue
+		}
+		if n, err := strconv.Atoi(strings.TrimPrefix(fields[0], prefix)); err == nil && n > 0 && fields[1] != "" {
+			out[n] = fields[1]
+		}
+	}
+	return out
+}
+
+func graphRemotePRSHAs(ctx context.Context, nums []int) (map[int]string, bool) {
+	if len(nums) == 0 {
+		return map[int]string{}, true
+	}
+	out := make(map[int]string, len(nums))
+	const prefix = "refs/pull/"
+	const suffix = "/head"
+	for start := 0; start < len(nums); start += graphLSRemoteChunkSize {
+		end := min(len(nums), start+graphLSRemoteChunkSize)
+		args := make([]string, 0, 2+(end-start))
+		args = append(args, "ls-remote", P.Remote)
+		for _, n := range nums[start:end] {
+			args = append(args, fmt.Sprintf("refs/pull/%d/head", n))
+		}
+		code, stdout := graphRun(ctx, graphG(args...))
+		if code != 0 {
+			return nil, false
+		}
+		for _, line := range splitLines(stdout) {
+			fields := strings.Fields(line)
+			if len(fields) < 2 {
+				continue
+			}
+			sha, ref := fields[0], fields[1]
+			if strings.HasPrefix(ref, prefix) && strings.HasSuffix(ref, suffix) {
+				mid := ref[len(prefix) : len(ref)-len(suffix)]
+				if n, err := strconv.Atoi(mid); err == nil && n > 0 && sha != "" {
+					out[n] = sha
+				}
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil, false
+	}
+	return out, true
+}
+
+func graphParseMergeTreeConflicts(out string) []string {
+	paths := []string{}
+	lines := splitLines(out)
+	if len(lines) > 0 {
+		for _, p := range lines[1:] {
+			if p != "" && !strings.HasPrefix(p, "Auto-merging") && !strings.HasPrefix(p, "CONFLICT") {
+				paths = append(paths, p)
+			}
+		}
+	}
+	return paths[:min(6, len(paths))]
+}
 
 // graphG is G: git in the main checkout with the generated-file merge driver.
 func graphG(args ...string) []string {
@@ -46,12 +197,12 @@ func graphRun(ctx context.Context, cmd []string) (int, string) {
 	return r.Code, r.Stdout
 }
 
-func graphRunFull(ctx context.Context, cmd []string, input string) (int, string, string) {
+func graphRunFull(ctx context.Context, cmd []string, input string) (int, string, string, error) {
 	r, err := runCaptureIn(ctx, cmd, CmdOpts{Input: input, Timeout: graphCmdTimeout})
 	if err != nil {
-		return 1, "", ""
+		return 1, "", "", err
 	}
-	return r.Code, r.Stdout, r.Stderr
+	return r.Code, r.Stdout, r.Stderr, nil
 }
 
 func graphWorkers() int {
@@ -90,8 +241,8 @@ func graphFetchChunk(ctx context.Context, chunk []int) {
 	for _, n := range chunk {
 		args = append(args, fmt.Sprintf("+pull/%d/head:refs/coord/graph/%d", n, n))
 	}
-	code, _, stderr := graphRunFull(ctx, graphG(args...), "")
-	if code == 0 || len(chunk) == 1 || ctx.Err() != nil {
+	code, _, stderr, err := graphRunFull(ctx, graphG(args...), "")
+	if err != nil || code == 0 || len(chunk) == 1 || ctx.Err() != nil {
 		return
 	}
 	if graphIsTransportError(stderr) {
@@ -116,7 +267,13 @@ func graphFetchChunk(ctx context.Context, chunk []int) {
 // which lacks `--write-tree`. Unparseable/empty version output falls back to
 // single-pair `--write-tree --name-only`.
 func graphMergeTreeMode(ctx context.Context) (useStdin bool, err error) {
-	code, out := graphRun(ctx, []string{"git", "--version"})
+	code, out, _, rerr := graphRunFull(ctx, []string{"git", "--version"}, "")
+	if rerr != nil {
+		if ctx.Err() != nil {
+			return false, rerr
+		}
+		return false, nil
+	}
 	if code != 0 {
 		return false, nil
 	}
@@ -158,6 +315,11 @@ type graphPair struct {
 	a, b int
 }
 
+type graphMergePairResult struct {
+	conflict  *GraphConflict
+	cacheable bool
+}
+
 func graphIsUnsupportedFlag(code int, stderr string) bool {
 	if code == 129 {
 		return true
@@ -168,28 +330,22 @@ func graphIsUnsupportedFlag(code int, stderr string) bool {
 		strings.Contains(s, "usage:")
 }
 
-func graphMergeTreeSingle(ctx context.Context, pair graphPair) (*GraphConflict, error) {
-	code, out, stderr := graphRunFull(ctx, graphG("merge-tree", "--write-tree", "--name-only",
+func graphMergeTreeSingle(ctx context.Context, pair graphPair) (*GraphConflict, bool, error) {
+	code, out, stderr, err := graphRunFull(ctx, graphG("merge-tree", "--write-tree", "--name-only",
 		fmt.Sprintf("refs/coord/graph/%d", pair.a), fmt.Sprintf("refs/coord/graph/%d", pair.b)), "")
+	if err != nil {
+		return nil, false, err
+	}
 	if code == 0 {
-		return nil, nil
+		return nil, true, nil
 	}
 	if code != 1 {
 		if graphIsUnsupportedFlag(code, stderr) {
-			return nil, fmt.Errorf("git merge-tree --write-tree unsupported (exit %d): %s", code, strings.TrimSpace(stderr))
+			return nil, false, fmt.Errorf("git merge-tree --write-tree unsupported (exit %d): %s", code, strings.TrimSpace(stderr))
 		}
-		return nil, nil
+		return nil, false, nil
 	}
-	paths := []string{}
-	lines := splitLines(out)
-	if len(lines) > 0 {
-		for _, p := range lines[1:] {
-			if p != "" && !strings.HasPrefix(p, "Auto-merging") && !strings.HasPrefix(p, "CONFLICT") {
-				paths = append(paths, p)
-			}
-		}
-	}
-	return &GraphConflict{A: pair.a, B: pair.b, Files: paths[:min(6, len(paths))]}, nil
+	return &GraphConflict{A: pair.a, B: pair.b, Files: graphParseMergeTreeConflicts(out)}, true, nil
 }
 
 // parseMergeTreeStdinOutput parses the NUL-delimited output of
@@ -244,30 +400,45 @@ func parseMergeTreeStdinOutput(out string, shard []graphPair) ([]GraphConflict, 
 	return conflicts, true
 }
 
-func graphMergeTreeShard(ctx context.Context, shard []graphPair) ([]GraphConflict, error) {
+func graphMergeTreeShard(ctx context.Context, shard []graphPair) ([]graphMergePairResult, error) {
 	var in strings.Builder
 	in.Grow(len(shard) * 44)
 	for _, pair := range shard {
 		fmt.Fprintf(&in, "refs/coord/graph/%d refs/coord/graph/%d\n", pair.a, pair.b)
 	}
-	code, out, _ := graphRunFull(ctx, graphG("merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", "--stdin"), in.String())
-	if code == 0 {
-		if conflicts, ok := parseMergeTreeStdinOutput(out, shard); ok {
-			return conflicts, nil
-		}
-	}
-	// Fallback when a ref is missing or git output didn't match --stdin format.
-	var conflicts []GraphConflict
-	for _, pair := range shard {
-		c, err := graphMergeTreeSingle(ctx, pair)
-		if err != nil {
+	code, out, _, err := graphRunFull(ctx, graphG("merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", "--stdin"), in.String())
+	if err != nil {
+		if ctx.Err() != nil {
 			return nil, err
 		}
-		if c != nil {
-			conflicts = append(conflicts, *c)
+	} else if code == 0 {
+		if conflicts, ok := parseMergeTreeStdinOutput(out, shard); ok {
+			res := make([]graphMergePairResult, len(shard))
+			byPair := make(map[graphPair]GraphConflict, len(conflicts))
+			for _, c := range conflicts {
+				byPair[graphPair{a: c.A, b: c.B}] = c
+			}
+			for i, pair := range shard {
+				var cp *GraphConflict
+				if c, hit := byPair[pair]; hit {
+					cc := c
+					cp = &cc
+				}
+				res[i] = graphMergePairResult{conflict: cp, cacheable: true}
+			}
+			return res, nil
 		}
 	}
-	return conflicts, nil
+	// Fallback when a ref is missing, stdin output didn't match, or stdin failed.
+	res := make([]graphMergePairResult, len(shard))
+	for i, pair := range shard {
+		c, cacheable, serr := graphMergeTreeSingle(ctx, pair)
+		if serr != nil {
+			return nil, serr
+		}
+		res[i] = graphMergePairResult{conflict: c, cacheable: cacheable}
+	}
+	return res, nil
 }
 
 // graphTriage is the part of a triage.jsonl row the graph shows.
@@ -349,11 +520,40 @@ func graphCollect(ctx context.Context) error {
 			}
 		}
 	}
-	// Batch fetch PR heads in chunks, bisecting on failure if any ref is missing.
-	for off := 0; off < len(nums); off += graphFetchBatchSize {
-		graphFetchChunk(ctx, nums[off:min(off+graphFetchBatchSize, len(nums))])
+	headSHAs := map[int]string{}
+	if len(nums) > 0 {
+		localSHAs := graphLocalRefs(ctx)
+		remoteSHAs, lsOK := graphRemotePRSHAs(ctx, nums)
+		fetchedAny := false
+		if !lsOK {
+			// Transparent fallback when ls-remote fails or returns empty
+			// (e.g. offline/dropped networks or fake-git unit tests).
+			for off := 0; off < len(nums); off += graphFetchBatchSize {
+				graphFetchChunk(ctx, nums[off:min(off+graphFetchBatchSize, len(nums))])
+			}
+			fetchedAny = true
+		} else {
+			var needFetch []int
+			for _, n := range nums {
+				if rsha, ok := remoteSHAs[n]; ok && rsha != "" && localSHAs[n] == rsha {
+					continue
+				}
+				needFetch = append(needFetch, n)
+			}
+			if len(needFetch) > 0 {
+				for off := 0; off < len(needFetch); off += graphFetchBatchSize {
+					graphFetchChunk(ctx, needFetch[off:min(off+graphFetchBatchSize, len(needFetch))])
+				}
+				fetchedAny = true
+			}
+		}
+		if fetchedAny {
+			headSHAs = graphLocalRefs(ctx)
+		} else {
+			headSHAs = localSHAs
+		}
 	}
-	// Prefer the worktree's unpushed resolution when it builds on the pushed head.
+	// Prefer the worktree's unpushed resolution when it builds on the post-fetch pushed head.
 	var wtPRs []int
 	for _, n := range nums {
 		if train[n] != "" {
@@ -361,19 +561,29 @@ func graphCollect(ctx context.Context) error {
 		}
 	}
 	if len(wtPRs) > 0 {
+		promoted := make([]string, len(wtPRs))
 		_ = parallel(len(wtPRs), min(len(wtPRs), graphWorkers()), func(i int) error {
 			n := wtPRs[i]
 			wt := train[n]
 			code, head := graphRun(ctx, []string{"git", "-C", wt, "rev-parse", "HEAD"})
 			if code == 0 {
-				head = strings.TrimSpace(head)
-				ref := fmt.Sprintf("refs/coord/graph/%d", n)
-				if c, _ := graphRun(ctx, graphG("merge-base", "--is-ancestor", ref, head)); c == 0 {
-					graphRun(ctx, graphG("update-ref", ref, head))
+				h := strings.TrimSpace(head)
+				if h != "" && h != headSHAs[n] {
+					ref := fmt.Sprintf("refs/coord/graph/%d", n)
+					if c, _ := graphRun(ctx, graphG("merge-base", "--is-ancestor", ref, h)); c == 0 {
+						if uc, _ := graphRun(ctx, graphG("update-ref", ref, h)); uc == 0 {
+							promoted[i] = h
+						}
+					}
 				}
 			}
 			return nil
 		})
+		for i, n := range wtPRs {
+			if promoted[i] != "" {
+				headSHAs[n] = promoted[i]
+			}
+		}
 	}
 	// Compute changed files per PR in parallel using a single 3-dot git diff.
 	baseRef := P.BaseRef()
@@ -429,56 +639,109 @@ func graphCollect(ctx context.Context) error {
 		return cmp.Or(cmp.Compare(x.a, y.a), cmp.Compare(x.b, y.b))
 	})
 
-	conflicts := []GraphConflict{}
-	if len(pairs) > 0 {
+	cachePath := filepath.Join(here, graphMergeCacheFile)
+	cache := loadGraphMergeCache(cachePath)
+	activeKeys := make(map[string]bool, len(pairs))
+	nowUnix := app.Clock.Now().Unix()
+
+	results := make([]graphMergePairResult, len(pairs))
+	pairKeys := make([]string, len(pairs))
+	var uncachedIndices []int
+	var uncachedPairs []graphPair
+	for idx, pair := range pairs {
+		key := graphMergeCacheKey(headSHAs[pair.a], headSHAs[pair.b])
+		pairKeys[idx] = key
+		if key != "" {
+			activeKeys[key] = true
+			if entry, ok := cache.Entries[key]; ok {
+				var cp *GraphConflict
+				if entry.Conflict {
+					cp = &GraphConflict{A: pair.a, B: pair.b, Files: nonNilSlice(slices.Clone(entry.Files))}
+				}
+				results[idx] = graphMergePairResult{conflict: cp}
+				continue
+			}
+		}
+		uncachedIndices = append(uncachedIndices, idx)
+		uncachedPairs = append(uncachedPairs, pair)
+	}
+
+	if len(uncachedPairs) > 0 {
 		useStdin, err := graphMergeTreeMode(ctx)
 		if err != nil {
 			return err
 		}
 		if useStdin {
-			numShards := min(graphWorkers(), max(1, (len(pairs)+7)/8))
-			shardResults := make([][]GraphConflict, numShards)
-			shardSize := (len(pairs) + numShards - 1) / numShards
+			numShards := min(graphWorkers(), max(1, (len(uncachedPairs)+7)/8))
+			shardResults := make([][]graphMergePairResult, numShards)
+			shardSize := (len(uncachedPairs) + numShards - 1) / numShards
 			if err := parallel(numShards, numShards, func(si int) error {
 				lo := si * shardSize
-				if lo >= len(pairs) {
+				if lo >= len(uncachedPairs) {
 					return nil
 				}
-				hi := min(lo+shardSize, len(pairs))
+				hi := min(lo+shardSize, len(uncachedPairs))
 				var merr error
-				shardResults[si], merr = graphMergeTreeShard(ctx, pairs[lo:hi])
+				shardResults[si], merr = graphMergeTreeShard(ctx, uncachedPairs[lo:hi])
 				return merr
 			}); err != nil {
 				return err
 			}
+			uIdx := 0
 			for _, list := range shardResults {
-				conflicts = append(conflicts, list...)
+				for _, r := range list {
+					results[uncachedIndices[uIdx]] = r
+					uIdx++
+				}
 			}
-		} else if len(pairs) <= 2 {
-			for _, pair := range pairs {
-				c, err := graphMergeTreeSingle(ctx, pair)
-				if err != nil {
-					return err
+		} else if len(uncachedPairs) <= 2 {
+			for i, pair := range uncachedPairs {
+				c, cacheable, merr := graphMergeTreeSingle(ctx, pair)
+				if merr != nil {
+					return merr
 				}
-				if c != nil {
-					conflicts = append(conflicts, *c)
-				}
+				results[uncachedIndices[i]] = graphMergePairResult{conflict: c, cacheable: cacheable}
 			}
 		} else {
-			singleResults := make([]*GraphConflict, len(pairs))
-			if err := parallel(len(pairs), min(len(pairs), graphWorkers()), func(i int) error {
-				var merr error
-				singleResults[i], merr = graphMergeTreeSingle(ctx, pairs[i])
-				return merr
+			singleResults := make([]graphMergePairResult, len(uncachedPairs))
+			if err := parallel(len(uncachedPairs), min(len(uncachedPairs), graphWorkers()), func(i int) error {
+				c, cacheable, merr := graphMergeTreeSingle(ctx, uncachedPairs[i])
+				if merr != nil {
+					return merr
+				}
+				singleResults[i] = graphMergePairResult{conflict: c, cacheable: cacheable}
+				return nil
 			}); err != nil {
 				return err
 			}
-			for _, c := range singleResults {
-				if c != nil {
-					conflicts = append(conflicts, *c)
-				}
+			for i, r := range singleResults {
+				results[uncachedIndices[i]] = r
 			}
 		}
+	}
+
+	conflicts := []GraphConflict{}
+	cacheDirty := false
+	for idx, res := range results {
+		if res.conflict != nil {
+			conflicts = append(conflicts, *res.conflict)
+		}
+		if res.cacheable && pairKeys[idx] != "" {
+			var files []string
+			if res.conflict != nil {
+				files = res.conflict.Files
+			}
+			cache.Entries[pairKeys[idx]] = graphMergeCacheEntry{
+				Conflict: res.conflict != nil,
+				Files:    files,
+				At:       nowUnix,
+			}
+			cacheDirty = true
+		}
+	}
+	if cacheDirty {
+		pruneGraphMergeCache(&cache, activeKeys)
+		_ = state.WriteJSON(cachePath, cache)
 	}
 	holders := map[int]bool{}
 	if data, err := os.ReadFile(filepath.Join(here, "locks/lane.holders")); err == nil {
