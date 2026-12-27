@@ -10,6 +10,7 @@ func projectRun(project, label string, peak float64) map[string]any {
 }
 
 func TestANewLabelUsesItsProjectsLearnedCPU(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.c.runs("a", "x") // load the (empty) history first
 	newLabel := &Lease{Agent: "a", Label: "brand-new-test", Cores: 4, Repo: "vitals", Client: ClientVersion}
@@ -38,12 +39,14 @@ func TestANewLabelUsesItsProjectsLearnedCPU(t *testing.T) {
 }
 
 func TestHistoryAcceptsDays(t *testing.T) {
+	t.Parallel()
 	if v, err := parseDuration("7d"); err != nil || v != 7*86400 {
 		t.Fatalf("7d: %v %v", v, err)
 	}
 }
 
 func TestShortRunsTeachTheirMeanCPU(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.clock.freeze(1e6)
 	x := &Lease{Agent: "a", Label: "quick", Cores: 4, Client: ClientVersion}

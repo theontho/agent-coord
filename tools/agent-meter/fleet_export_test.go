@@ -86,11 +86,11 @@ func TestFleetAsksPeerOnce(t *testing.T) {
 
 // A peer too slow with one report still shows what it sent before it.
 func TestFleetKeepsWhatASlowPeerSent(t *testing.T) {
-	fakePeer(t, strings.Replace(oldAgentCoord, "SLOW", "sleep 20", 1))
+	fakePeer(t, strings.Replace(oldAgentCoord, "SLOW", "sleep 5", 1))
 	start := time.Now()
-	snap := collectFakePeer(3 * time.Second)
-	if took := time.Since(start); took > 8*time.Second {
-		t.Errorf("took %v with a timeout of 3s", took)
+	snap := collectFakePeer(400 * time.Millisecond)
+	if took := time.Since(start); took >= 2*time.Second {
+		t.Errorf("took %v with a timeout of 400ms", took)
 	}
 	h := snap.Hosts[0]
 	if !h.Online || h.LeasesCount != 1 || len(snap.Quotas) != 1 || len(snap.InboxMessages) != 1 {
@@ -122,6 +122,7 @@ func TestFleetDoesNotWaitForStuckLocalScan(t *testing.T) {
 }
 
 func TestCompleteSections(t *testing.T) {
+	t.Parallel()
 	const whole = `{"status":{"a":[1,2]},"inbox":null,"usage":{"by":"x"}}`
 	want := map[int]string{}
 	for i := 0; i <= len(whole); i++ {

@@ -11,6 +11,7 @@ import (
 // One collect and one supervise cycle against a local origin and a fake gh
 // with no open pull requests.
 func TestCollectAndSuperviseOnceAgainstLocalOrigin(t *testing.T) {
+	t.Parallel()
 	c := NewIntegrationFixture(t)
 	c.CreateGit("", "")
 	c.Handle("gh", func(inv *Invocation) int {

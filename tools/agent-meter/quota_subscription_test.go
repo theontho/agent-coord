@@ -82,6 +82,7 @@ func TestClaudeSubscriptionProfileMarksCanceledFree(t *testing.T) {
 }
 
 func TestQuotaDollarLeftDisplayedForOpenRouter(t *testing.T) {
+	t.Parallel()
 	now := int64(1797511428)
 	m := sampleTuiModel(now)
 	m.tab = tuiTabQuotas
@@ -121,6 +122,7 @@ func TestQuotaDollarLeftDisplayedForOpenRouter(t *testing.T) {
 }
 
 func TestTuiHidesFreeAndCanceledQuotasAndHToggles(t *testing.T) {
+	t.Parallel()
 	now := int64(1797511428)
 	m := sampleTuiModel(now)
 	m.tab = tuiTabQuotas

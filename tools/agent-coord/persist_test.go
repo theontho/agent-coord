@@ -69,6 +69,7 @@ func (f *peakFix) ended() map[string]any {
 }
 
 func TestPeaksSurviveAServiceRestart(t *testing.T) {
+	t.Parallel()
 	f := newPeakFix(t)
 	r := f.ask(4, m("mem", gib(8), "disk", m("/w", gib(50))))
 	assertEq(t, f.poll(r), "granted")
@@ -104,6 +105,7 @@ func TestPeaksSurviveAServiceRestart(t *testing.T) {
 }
 
 func TestPeaksAreSavedWithTheStateWhileALeaseRuns(t *testing.T) {
+	t.Parallel()
 	f := newPeakFix(t)
 	r := f.ask(1)
 	f.tick(6*GiB, 0)
@@ -124,6 +126,7 @@ func TestPeaksAreSavedWithTheStateWhileALeaseRuns(t *testing.T) {
 }
 
 func TestARestoredLeaseWithoutASavedPeakTakesItsScopePeak(t *testing.T) {
+	t.Parallel()
 	f := newPeakFix(t)
 	r := f.ask(1, m("mem", gib(8)))
 	f.tick(2*GiB, 0)
@@ -147,6 +150,7 @@ func TestARestoredLeaseWithoutASavedPeakTakesItsScopePeak(t *testing.T) {
 }
 
 func TestOlderStateFilesLoadAndOlderReadersIgnorePeaks(t *testing.T) {
+	t.Parallel()
 	f := newPeakFix(t)
 	r := f.ask(1)
 	f.tick(3*GiB, 0)
@@ -210,6 +214,7 @@ func TestServiceWritesMutatingRequestsBeforeReplyingAndCoalescesTheRest(t *testi
 }
 
 func TestAGrantByTheTickIsWrittenBeforeTheNextReply(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.clock.freeze(1e6)
 	f.c.coalesce = true
@@ -231,6 +236,7 @@ func TestAGrantByTheTickIsWrittenBeforeTheNextReply(t *testing.T) {
 }
 
 func TestStateWriterWritesTheNewestStagedStateOnce(t *testing.T) {
+	t.Parallel()
 	var w stateWriter
 	var writes []string
 	write := func(b []byte) bool { writes = append(writes, string(b)); return true }
@@ -253,6 +259,7 @@ func TestStateWriterWritesTheNewestStagedStateOnce(t *testing.T) {
 }
 
 func TestExitWatchedHoldersAreNotRecheckedOnEveryPrune(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.clock.freezeMono(1e6)
 	var checks atomic.Int64

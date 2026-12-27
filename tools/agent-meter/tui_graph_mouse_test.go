@@ -174,6 +174,7 @@ func makeUsageTrendFixture() (*tuiModel, int, int) {
 // ---------------------------------------------------------------- Coalescing & Streaming Decoder Tests
 
 func TestTuiDecodeKeys_MouseMotionCoalescingPreservesClicksReleasesAndKeys(t *testing.T) {
+	t.Parallel()
 	var sb strings.Builder
 	// 50 rapid hover events -> should collapse to 1 (col=50, row=12).
 	for i := 1; i <= 50; i++ {
@@ -208,6 +209,7 @@ func TestTuiDecodeKeys_MouseMotionCoalescingPreservesClicksReleasesAndKeys(t *te
 }
 
 func TestTuiDecodeKeysStream_SplitAtEveryByteNeverLeaksDigitsOrEsc(t *testing.T) {
+	t.Parallel()
 	var sb strings.Builder
 	for i := 0; i < 20; i++ {
 		fmt.Fprintf(&sb, "\x1b[<65;105;%dM", 20+i)
@@ -295,6 +297,7 @@ func TestTuiDecodeKeysStream_SplitAtEveryByteNeverLeaksDigitsOrEsc(t *testing.T)
 }
 
 func TestTuiScrollWheelAtBottomOfSessionsAndJobsNeverSwitchesTabs(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 14, 15, 0, 0, 0, time.UTC).Unix()
 	m := sampleTuiModel(now)
 	m.snap.loadedUsage = true
@@ -341,6 +344,7 @@ func TestTuiScrollWheelAtBottomOfSessionsAndJobsNeverSwitchesTabs(t *testing.T) 
 }
 
 func TestTuiCoalesceKeyBatch_DrainsMotionsAndNavWithoutDroppingActions(t *testing.T) {
+	t.Parallel()
 	ch := make(chan tuiKeyEvent, 32)
 	// 10 queued hovers + click press -> hovers collapse to 1, click returned in pending.
 	for i := 2; i <= 11; i++ {
@@ -382,6 +386,7 @@ func TestTuiCoalesceKeyBatch_DrainsMotionsAndNavWithoutDroppingActions(t *testin
 }
 
 func TestTuiDispatchKeyBatch_DeferredDirtyPreservedAcrossNoOpPending(t *testing.T) {
+	t.Parallel()
 	m, _, _ := makeHeavySessionFixture(4, 6)
 	gRow := m.sessionViewTopRow + m.sessionViewLayout.GraphTopRow
 
@@ -419,6 +424,7 @@ func TestTuiDispatchKeyBatch_DeferredDirtyPreservedAcrossNoOpPending(t *testing.
 // ---------------------------------------------------------------- Graph Drag / Edge-Slam / Pin Tests (ALL 3 Graphs!)
 
 func TestAllThreeGraphs_DragEdgeSlamLostReleasePinAndDirtyFalse(t *testing.T) {
+	t.Parallel()
 	type graphHarness struct {
 		name      string
 		setup     func() (*tuiModel, int, int, int, int) // m, gRow, plotStart, plotEnd, outsideRow
@@ -596,6 +602,7 @@ func applyLineDiffToScreen(screen []string, payload string) []string {
 }
 
 func TestTuiFrameFlusher_LineDiffMatchesFullRenderAndResetsCleanly(t *testing.T) {
+	t.Parallel()
 	m, w, h := makeHeavySessionFixture(20, 60)
 	flusher := &tuiFrameFlusher{}
 
@@ -712,6 +719,7 @@ func TestSessionAndJobCaches_InvalidateOnStateAndDataChanges(t *testing.T) {
 }
 
 func TestTuiGraphMouseCopilotReviewRegressions(t *testing.T) {
+	t.Parallel()
 	// 1. Escape flush timer only arms for lone 0x1b, NEVER for partial SGR/CSI/SS3/X10/UTF-8.
 	assertEq(t, tuiShouldArmEscFlushTimer([]byte{0x1b}), true)
 	for _, partial := range [][]byte{

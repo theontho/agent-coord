@@ -6,6 +6,7 @@ import (
 )
 
 func TestAReservationHandsItsCapacityToLaterRequestsAndGetsItBack(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	res := f.ask(6, m("agent", "ship", "label", "ship hold", "mem", float64(8*GiB), "reserve", true, "expect", 600.0))
 	assertEq(t, f.poll(res), "granted")
@@ -37,6 +38,7 @@ func TestAReservationHandsItsCapacityToLaterRequestsAndGetsItBack(t *testing.T) 
 }
 
 func TestFromReservationNeedsARunningReservationAndNoOwnLocks(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	plain := f.ask(2)
 	if r := f.ask(1, m("from_reservation", plain["id"])); r["error"] == nil {

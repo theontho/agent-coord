@@ -474,6 +474,7 @@ func TestTuiAnswerModalGeometryPrivacyAndLongScroll(t *testing.T) {
 }
 
 func TestTuiDecodeEditingKeysAndUnknownCSI(t *testing.T) {
+	t.Parallel()
 	evs := tuiDecodeKeys("\x7f\x08\x15\x01\x05\x0b\x17\x1b[3~\x1b[1~\x1b[4~\x1bOH\x1bOF\x1b[1;5C\x1bOP\x1bOQok")
 	want := []tuiKey{
 		keyBackspace, keyBackspace, keyCtrlU, keyCtrlA, keyCtrlE, keyCtrlK, keyCtrlW,

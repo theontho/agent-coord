@@ -17,6 +17,7 @@ func closeTo(t *testing.T, got, want float64, msg ...any) {
 }
 
 func TestUsageDecaysWithItsHalfLife(t *testing.T) {
+	t.Parallel()
 	h := 7200.0
 	// One core for one half-life: the integral of 2^(-t/h) over [0, h].
 	closeTo(t, usedSince(1, h, h), h/math.Ln2/2)
@@ -32,6 +33,7 @@ func projectLease(project string, cores float64) *Lease {
 }
 
 func TestProjectUsageIsLearnedPersistedAndRebuilt(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.clock.freeze(100000)
 	f.c.loadSamples()
@@ -66,6 +68,7 @@ func TestProjectUsageIsLearnedPersistedAndRebuilt(t *testing.T) {
 }
 
 func TestFairFactor(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.clock.freeze(100000)
 	f.c.loadSamples()
@@ -85,6 +88,7 @@ func TestFairFactor(t *testing.T) {
 // Two projects equally over their shares with equal surplus: the one with
 // more recent use gives a core up first.
 func TestPreemptionPrefersTheProjectThatUsedMoreLately(t *testing.T) {
+	t.Parallel()
 	for _, history := range []bool{false, true} {
 		f := newEfix(t)
 		f.cores = 12
@@ -105,6 +109,7 @@ func TestPreemptionPrefersTheProjectThatUsedMoreLately(t *testing.T) {
 }
 
 func TestStatusShowsProjectUsage(t *testing.T) {
+	t.Parallel()
 	f := newEfix(t)
 	f.c.loadSamples()
 	f.c.log("ended", projectLease("a", 4), m("run", 3600.0, "code", 0))
@@ -118,6 +123,7 @@ func TestStatusShowsProjectUsage(t *testing.T) {
 }
 
 func TestUsageHalfLifeConfig(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "config.toml")
 	if err := os.WriteFile(path, []byte("usage_half_life = 3600\n"), 0o600); err != nil {
 		t.Fatal(err)

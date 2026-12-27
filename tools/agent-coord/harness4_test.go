@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"testing"
 )
 
@@ -20,22 +21,30 @@ const simRAM = 62 * GiB
 func simFloor() int64 { return ReserveMem + int64(MemMargin*float64(simRAM)) }
 
 // sleepers starts n `sleep` processes (leases need live pids; each stands
-// for one job) and kills them when the test ends.
-func sleepers(t *testing.T, n int) []int {
+// for one job) and returns their PIDs plus a cleanup callback.
+func sleepers(t *testing.T, n int) ([]int, func()) {
 	t.Helper()
 	pids := make([]int, 0, n)
+	cmds := make([]*exec.Cmd, 0, n)
 	for i := 0; i < n; i++ {
 		cmd := exec.Command("sleep", "3600")
 		if err := cmd.Start(); err != nil {
+			for _, c := range cmds {
+				_ = c.Process.Kill()
+				_ = c.Wait()
+			}
 			t.Fatal(err)
 		}
-		t.Cleanup(func() {
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
-		})
+		cmds = append(cmds, cmd)
 		pids = append(pids, cmd.Process.Pid)
 	}
-	return pids
+	stop := func() {
+		for _, cmd := range cmds {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}
+	}
+	return pids, stop
 }
 
 // mfix is MeasuredMemoryTest's environment: simulated time, base use of the
@@ -48,13 +57,25 @@ type mfix struct {
 	use       map[int]int64
 	busy      float64
 	procs     []int
+	stop      func()
+	stopOnce  sync.Once
 	c         *Coordinator
+}
+
+func (f *mfix) close() {
+	f.stopOnce.Do(func() {
+		if f.stop != nil {
+			f.stop()
+		}
+	})
 }
 
 func newMfix(t *testing.T) *mfix {
 	t.Helper()
+	pids, stop := sleepers(t, 32)
 	f := &mfix{t: t, dir: t.TempDir(), now: 100000, mono: 1000, base: 8 * GiB, use: map[int]int64{},
-		procs: sleepers(t, 32)}
+		procs: pids, stop: stop}
+	t.Cleanup(f.close)
 	f.c = f.make(true, "state.json")
 	return f
 }

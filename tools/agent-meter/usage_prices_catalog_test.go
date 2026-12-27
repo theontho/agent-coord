@@ -12,6 +12,7 @@ import (
 )
 
 func TestHeliumAndUpdatedEmbeddedDefaults(t *testing.T) {
+	t.Parallel()
 	pt := defaultPriceTable()
 	u1M := TokenUsage{Input: 1_000_000, Output: 1_000_000, CacheRead: 1_000_000}
 	for _, tc := range []struct {
@@ -35,6 +36,7 @@ func TestHeliumAndUpdatedEmbeddedDefaults(t *testing.T) {
 }
 
 func TestProviderScopedPricesAndLegacyBucketRepricing(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cfgDir := filepath.Join(dir, "cfg")
 	statePath := filepath.Join(dir, "state", "usage.json")

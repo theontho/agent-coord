@@ -54,12 +54,14 @@ func ended(t *testing.T, pid int) bool {
 // releases the host's lock. The fake ssh behaves like sshd without a
 // terminal: the remote shell leads its own session and survives the client.
 func TestInterruptedRtStopsTheRemoteCommand(t *testing.T) {
+	t.Parallel()
 	for _, shell := range []string{"sh", "bash", "zsh", "dash"} {
 		path, err := exec.LookPath(shell)
 		if err != nil {
 			continue
 		}
 		t.Run(shell, func(t *testing.T) {
+			t.Parallel()
 			c := NewIntegrationFixture(t)
 			if err := os.MkdirAll(c.Checkout, 0o755); err != nil {
 				t.Fatal(err)

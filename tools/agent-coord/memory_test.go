@@ -40,6 +40,7 @@ func readLines(t *testing.T, path string) int {
 }
 
 func TestMessagesAndAgentsLiveInTheirOwnFiles(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	wall := wallClock()
 	f.clock.wall = &wall
@@ -87,6 +88,7 @@ func TestMessagesAndAgentsLiveInTheirOwnFiles(t *testing.T) {
 }
 
 func TestOlderStateFilesMoveMessagesAndAgentsOut(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	now := wallClock()
 	old := map[string]any{"leases": []any{}, "queue": []any{}, "read": map[string]any{"a": 1}, "locks": map[string]any{},
@@ -116,6 +118,7 @@ func TestOlderStateFilesMoveMessagesAndAgentsOut(t *testing.T) {
 }
 
 func TestAMessageAppendedBeforeACrashNeverReusesItsID(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.c.post("a", "b", "saved")
 	f.c.save()
@@ -128,6 +131,7 @@ func TestAMessageAppendedBeforeACrashNeverReusesItsID(t *testing.T) {
 }
 
 func TestMessagesFileIsCompactedAfterTrimming(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	for i := 0; i < MaxMessages*2; i++ {
 		f.c.post("a", "b", "x")
@@ -144,6 +148,7 @@ func TestMessagesFileIsCompactedAfterTrimming(t *testing.T) {
 }
 
 func TestLearnedSummaryIsSavedAndLoadedWithoutReplayingHistory(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	history := filepath.Join(f.dir, "history.jsonl")
 	for i := 0; i < 5; i++ {
@@ -177,6 +182,7 @@ func TestLearnedSummaryIsSavedAndLoadedWithoutReplayingHistory(t *testing.T) {
 }
 
 func TestLearnedForgetsKeysUnusedForLong(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	history := filepath.Join(f.dir, "history.jsonl")
 	appendLines(t, history, endedRun(1000, "a", "old", 60), endedRun(1000+LearnedForget+86400, "a", "new", 60))
@@ -191,6 +197,7 @@ func TestLearnedForgetsKeysUnusedForLong(t *testing.T) {
 }
 
 func TestForgetStaleAgentsMessagesAndInboxPositions(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	now := 10 * AgentForget
 	f.clock.wall = &now

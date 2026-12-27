@@ -96,6 +96,7 @@ func TestTuiViewDoesNotDependOnArrivalOrder(t *testing.T) {
 
 // With an agent selected while the refresh ran, sessions are filtered for it.
 func TestTuiProjectsLinkedSessionsForSelectedAgent(t *testing.T) {
+	t.Parallel()
 	now := int64(1_790_000_000)
 	m := sourcesTestModel(now)
 	m.setFilterAgent("codex")

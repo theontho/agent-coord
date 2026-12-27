@@ -7,6 +7,7 @@ import (
 )
 
 func TestSessionTokensGuardANamesOps(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.clock.freeze(1000)
 	first := f.c.Handle(m("op", "session", "agent", "a"))
@@ -61,6 +62,7 @@ func TestSessionTokensGuardANamesOps(t *testing.T) {
 // A run client always releases its own lease, even after its name's
 // session was taken over; anyone else with the stale token is refused.
 func TestRunReleasesItsLeaseAfterRotation(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	old := f.c.Handle(m("op", "session", "agent", "a"))["session"].(string)
 	r := f.ask(1, m("session", old))
@@ -70,6 +72,7 @@ func TestRunReleasesItsLeaseAfterRotation(t *testing.T) {
 }
 
 func TestSessionEndsWithItsOwnerAndOldIdleTokenRotatesQuietly(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.clock.freeze(1000)
 	f.c.Handle(m("op", "session", "agent", "a", "pid", float64(deadPID(t))))
@@ -83,6 +86,7 @@ func TestSessionEndsWithItsOwnerAndOldIdleTokenRotatesQuietly(t *testing.T) {
 }
 
 func TestPhaseChecksSessionAndOwner(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	r := f.ask(1)
 	token := f.c.Handle(m("op", "session", "agent", "a"))["session"].(string)

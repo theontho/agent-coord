@@ -8,6 +8,7 @@ import (
 )
 
 func TestExampleConfigLoads(t *testing.T) {
+	t.Parallel()
 	c, err := Load("../../config.example.toml")
 	if err != nil {
 		t.Fatal(err)
@@ -44,6 +45,7 @@ func TestExampleConfigLoads(t *testing.T) {
 }
 
 func TestDefaultsAndPresence(t *testing.T) {
+	t.Parallel()
 	c, err := Parse("[remote_tests]\nprefix = []\n[landing]\nmerge_flags = []\n[dashboard]\nheadline_hours = 2\n")
 	if err != nil {
 		t.Fatal(err)
@@ -60,6 +62,7 @@ func TestDefaultsAndPresence(t *testing.T) {
 }
 
 func TestHostOrderFollowsTheFile(t *testing.T) {
+	t.Parallel()
 	c, err := Parse("[hosts.zeta.junit]\nrt_xml = \"x\"\n[hosts.alpha]\nslots = 2\n[hosts.mid]\n")
 	if err != nil {
 		t.Fatal(err)
@@ -79,6 +82,7 @@ func TestHostOrderFollowsTheFile(t *testing.T) {
 }
 
 func TestInvalidConfigurations(t *testing.T) {
+	t.Parallel()
 	for text, want := range map[string]string{
 		"[github]\nrepo = \"nope\"\n":                         "github.repo must be owner/name",
 		"[labels]\ncreator_only = 42\n":                       "labels.creator_only",
@@ -109,6 +113,7 @@ func TestInvalidConfigurations(t *testing.T) {
 }
 
 func TestTestsTablesDecodeIntoTypes(t *testing.T) {
+	t.Parallel()
 	c, err := Parse("[tests.stage_workflows]\nready = \"checks.yml lint.yml\"\nqueue = [\"queue.yml\"]\n" +
 		"[tests.stage_workflows.nightly]\n\"nightly.yml\" = true\n" +
 		"[tests.stage_descriptions]\nready = [\"Ready\", \"Checks the head.\"]\n" +
@@ -144,6 +149,7 @@ func TestTestsTablesDecodeIntoTypes(t *testing.T) {
 }
 
 func TestCommandExpand(t *testing.T) {
+	t.Parallel()
 	got := Command{"run", "{pr}", "--sha={sha}", "{unknown}", "{Upper}"}.Expand(map[string]string{"pr": "7", "sha": "abc"})
 	if !reflect.DeepEqual(got, []string{"run", "7", "--sha=abc", "{unknown}", "{Upper}"}) {
 		t.Fatal(got)
@@ -151,6 +157,7 @@ func TestCommandExpand(t *testing.T) {
 }
 
 func TestLoadReportsMissingFiles(t *testing.T) {
+	t.Parallel()
 	if _, err := Load("/nonexistent/project.toml"); !os.IsNotExist(err) {
 		t.Fatal(err)
 	}

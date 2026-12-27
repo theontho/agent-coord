@@ -14,6 +14,7 @@ func counted(f *fixture, name string, count int) {
 }
 
 func TestCountedLockTakesSlotsAndKeepsOldShape(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.clock.freeze(1000)
 	counted(f, "cb", 2)
@@ -64,6 +65,7 @@ func TestCountedLockTakesSlotsAndKeepsOldShape(t *testing.T) {
 }
 
 func TestCountedSlotsCoolOnTheirOwn(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.clock.freeze(1000)
 	counted(f, "api", 3)
@@ -86,6 +88,7 @@ func TestCountedSlotsCoolOnTheirOwn(t *testing.T) {
 }
 
 func TestCountedRunLocksWaitForASlotAndExclusiveForAll(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	counted(f, "cb", 2)
 	first := f.ask(1, m("agent", "a", "locks", []any{"cb"}))
@@ -115,6 +118,7 @@ func TestCountedRunLocksWaitForASlotAndExclusiveForAll(t *testing.T) {
 }
 
 func TestCountedPhaseNeedsEverySlot(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	counted(f, "cb", 2)
 	mine := f.ask(1, m("agent", "a", "locks", []any{"cb"}))
@@ -129,6 +133,7 @@ func TestCountedPhaseNeedsEverySlot(t *testing.T) {
 
 // A holder that dies frees its slots; an --exclusive-lock holder cools all.
 func TestCountedLeaseDeathCoolsItsSlots(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.clock.freeze(1000)
 	counted(f, "cb", 3)
@@ -143,6 +148,7 @@ func TestCountedLeaseDeathCoolsItsSlots(t *testing.T) {
 // Backfill: a request behind others for a counted resource with enough free
 // slots isn't held in lock order; for a one-slot lock it is.
 func TestCountedLockOrderLetsBackfillPassWithFreeSlots(t *testing.T) {
+	t.Parallel()
 	for _, count := range []int{1, 3} {
 		f := newFixture(t)
 		counted(f, "cb", count)
@@ -159,6 +165,7 @@ func TestCountedLockOrderLetsBackfillPassWithFreeSlots(t *testing.T) {
 // A head waiting for a slot: only as many holders as must end count as
 // freed (the smallest first), so backfill doesn't assume every holder ends.
 func TestCountedLockWaitHeadCountsOnlyTheSlotsItNeeds(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	counted(f, "cb", 2)
 	f.ask(1, m("agent", "small", "locks", []any{"cb"}))
@@ -178,6 +185,7 @@ func TestCountedLockWaitHeadCountsOnlyTheSlotsItNeeds(t *testing.T) {
 }
 
 func TestCountedPlanCountsSlots(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.clock.freeze(1000)
 	counted(f, "cb", 2)
@@ -198,6 +206,7 @@ func TestCountedPlanCountsSlots(t *testing.T) {
 }
 
 func TestCountedLabelsTakeASlot(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.c.config.Resources["cb"] = &ResourceConfig{Count: 2, Labels: []string{"cargo build", "cargo test"}}
 	r := f.ask(1, m("label", "cargo build --release"))
@@ -210,6 +219,7 @@ func TestCountedLabelsTakeASlot(t *testing.T) {
 }
 
 func TestCountedResourceConfig(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "config.toml")
 	text := `[resources.cb]
 count = 2
@@ -243,6 +253,7 @@ labels = []
 
 // Without a count, a name is a plain lock: the old messages and state.
 func TestUncountedNamesKeepPlainLockBehaviour(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.c.Handle(lockReq("a", "gpu"))
 	assertEq(t, errText(f.c.Handle(lockReq("b", "gpu"))), "gpu is held by a (a work)")
@@ -278,6 +289,7 @@ func TestStatusShowsSlots(t *testing.T) {
 // State from before counted resources (one holder per name) loads, and a
 // name given a count later takes more holders beside it.
 func TestOldStateLoadsForCountedResources(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	old := `{"leases": [], "queue": [], "read": {}, "watchers": [], "next": 3,
 "locks": {"cb": {"agent": "a", "reason": "old", "since": 1, "pid": null, "expires": null, "gen": 4}},

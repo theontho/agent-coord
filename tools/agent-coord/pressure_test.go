@@ -8,6 +8,7 @@ import (
 )
 
 func TestParsePSI(t *testing.T) {
+	t.Parallel()
 	p, ok := parsePSI([]byte("some avg10=12.14 avg60=14.51 avg300=17.90 total=12751767552\n" +
 		"full avg10=1.62 avg60=1.26 avg300=1.61 total=1848974308\n"))
 	if !ok {
@@ -118,6 +119,7 @@ func (f *pfix) events(name string) []map[string]any {
 }
 
 func TestPressureHoldsNewLeasesButNotTinyOnes(t *testing.T) {
+	t.Parallel()
 	f := newPfix(t)
 	f.mem.Some10 = 12
 	f.c.Tick()
@@ -154,6 +156,7 @@ func TestPressureHoldsNewLeasesButNotTinyOnes(t *testing.T) {
 }
 
 func TestPressureGateOffOrWithoutPSI(t *testing.T) {
+	t.Parallel()
 	f := newPfix(t)
 	f.mem.Some10 = 50
 	f.c.config.Pressure.On = 0
@@ -171,6 +174,7 @@ func TestPressureGateOffOrWithoutPSI(t *testing.T) {
 }
 
 func TestSustainedPressureFreezesTheNewestLeaseThenThawsIt(t *testing.T) {
+	t.Parallel()
 	f := newPfix(t)
 	old := f.ask(2, m("agent", "old", "scoped", true))
 	f.tick(1)
@@ -237,6 +241,7 @@ func TestSustainedPressureFreezesTheNewestLeaseThenThawsIt(t *testing.T) {
 }
 
 func TestAPausedLeaseThawsWhenReleasedOrPausingIsTurnedOff(t *testing.T) {
+	t.Parallel()
 	f := newPfix(t)
 	a := f.ask(2, m("agent", "a", "scoped", true))
 	b := f.ask(2, m("agent", "b", "scoped", true))
@@ -277,6 +282,7 @@ func TestUnscopedRunsArePausedBySignalAndOthersNever(t *testing.T) {
 }
 
 func TestAFailedFreezeIsUndone(t *testing.T) {
+	t.Parallel()
 	f := newPfix(t)
 	f.freezeOK = false
 	r := f.ask(2, m("scoped", true))
@@ -290,6 +296,7 @@ func TestAFailedFreezeIsUndone(t *testing.T) {
 }
 
 func TestPausedLeasesSurviveARestart(t *testing.T) {
+	t.Parallel()
 	f := newPfix(t)
 	r := f.ask(2, m("scoped", true))
 	f.mem.Full10 = 40
@@ -304,6 +311,7 @@ func TestPausedLeasesSurviveARestart(t *testing.T) {
 }
 
 func TestAFailedThawIsRetriedAndAlerted(t *testing.T) {
+	t.Parallel()
 	f := newPfix(t)
 	r := f.ask(2, m("scoped", true))
 	f.mem.Full10 = 40
@@ -335,6 +343,7 @@ func TestAFailedThawIsRetriedAndAlerted(t *testing.T) {
 }
 
 func TestAStoppingServiceResumesPausedLeases(t *testing.T) {
+	t.Parallel()
 	f := newPfix(t)
 	r := f.ask(2, m("scoped", true))
 	f.mem.Full10 = 40

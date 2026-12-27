@@ -107,6 +107,7 @@ func TestJobsAPIPagesRetriesAndKeepsJobFields(t *testing.T) {
 }
 
 func TestEvidenceNumberFormatting(t *testing.T) {
+	t.Parallel()
 	for v, want := range map[float64]string{0: "0", 1234.5: "1,234.5", 0.125: "0.12", 2.0: "2", 100: "100", -1234567.891: "-1,234,567.89"} {
 		if got := showNumber(v); got != want {
 			t.Errorf("showNumber(%v) = %q, want %q", v, got, want)

@@ -385,6 +385,7 @@ func TestFleetCollectAndMerge(t *testing.T) {
 }
 
 func TestFleetQuotaDedupeLocalTieBreak(t *testing.T) {
+	t.Parallel()
 	now := int64(1797222000)
 	merged := MergeFleetQuotas([]fleetHostQuotas{
 		{
@@ -410,6 +411,7 @@ func TestFleetQuotaDedupeLocalTieBreak(t *testing.T) {
 }
 
 func TestFleetQuotaDoesNotDeduplicateEmptyAccount(t *testing.T) {
+	t.Parallel()
 	now := int64(1797222000)
 	merged := MergeFleetQuotas([]fleetHostQuotas{
 		{
@@ -449,6 +451,7 @@ func TestFleetQuotaDoesNotDeduplicateEmptyAccount(t *testing.T) {
 }
 
 func TestCmdUsageRejectsUnsupportedFleetCombinations(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name    string
 		argv    []string
@@ -636,6 +639,7 @@ func TestFleetCacheTTLAndInvalidate(t *testing.T) {
 }
 
 func TestFleetFormatters(t *testing.T) {
+	t.Parallel()
 	snap := FleetSnapshot{
 		By: "agent",
 		Hosts: []FleetHostSummary{
@@ -698,6 +702,7 @@ func TestFleetFormatters(t *testing.T) {
 }
 
 func TestFleetBuildRemoteScript(t *testing.T) {
+	t.Parallel()
 	s := buildFleetRemoteScript(7*86400, "agent", "claude", true)
 	for _, want := range []string{
 		`PATH="$HOME/.local/bin:$PATH"`,

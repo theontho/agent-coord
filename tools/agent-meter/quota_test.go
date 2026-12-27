@@ -243,6 +243,7 @@ func TestClaudeKeychainAndScopedLimits(t *testing.T) {
 }
 
 func TestQuotaPacePayableAndBreakdown(t *testing.T) {
+	t.Parallel()
 	now := int64(1797200000)
 	// Fast burn: 60% used when only 30% of a 5h window elapsed -> 2.0x pace, ~1h left.
 	qFast := AccountQuota{

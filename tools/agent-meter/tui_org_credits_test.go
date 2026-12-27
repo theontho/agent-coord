@@ -108,6 +108,7 @@ func richOrgCreditsTestModel(now int64) *tuiModel {
 }
 
 func TestTuiQuotas_UnifiedCursorStepsIntoOrgCreditsAndBack(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC).Unix()
 	m := richOrgCreditsTestModel(now)
 	m.tab = tuiTabQuotas
@@ -172,6 +173,7 @@ func TestTuiQuotas_UnifiedCursorStepsIntoOrgCreditsAndBack(t *testing.T) {
 }
 
 func TestTuiQuotas_MouseClickSelectsOrgCreditAndSecondClickOpensDetails(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC).Unix()
 	m := richOrgCreditsTestModel(now)
 	m.tab = tuiTabQuotas
@@ -245,6 +247,7 @@ func TestTuiQuotas_MouseClickSelectsOrgCreditAndSecondClickOpensDetails(t *testi
 }
 
 func TestTuiQuotas_OrgCreditDetailsRichContentAndStackedVisibility(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC).Unix()
 	m := richOrgCreditsTestModel(now)
 	m.tab = tuiTabQuotas
@@ -334,6 +337,7 @@ func TestTuiQuotas_OrgCreditDetailsRichContentAndStackedVisibility(t *testing.T)
 }
 
 func TestTuiQuotas_OrgCreditDetailsNarrowWrapAndPrivacyLevels(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC).Unix()
 	m := richOrgCreditsTestModel(now)
 	m.tab = tuiTabQuotas

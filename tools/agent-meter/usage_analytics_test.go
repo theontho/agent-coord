@@ -30,6 +30,7 @@ func makeTestBucket(ts int64, kind, model, repo string, in, out, cacheR, cacheW,
 }
 
 func TestAnalyticsDailySeries(t *testing.T) {
+	t.Parallel()
 	// Anchor at local noon on 2026-12-13 so local calendar day boundaries are unambiguous.
 	nowT := time.Date(2026, 12, 13, 12, 0, 0, 0, time.Local)
 	now := nowT.Unix()
@@ -114,6 +115,7 @@ func TestAnalyticsDailySeries(t *testing.T) {
 }
 
 func TestSparklineAndBarChart(t *testing.T) {
+	t.Parallel()
 	nowT := time.Date(2026, 12, 13, 12, 0, 0, 0, time.Local)
 	pts, _ := makeContiguousDays(30, nowT.Unix())
 	pts[0].Tokens, pts[0].Cost, pts[0].HasCost = 100_000, 120.0, true
@@ -229,6 +231,7 @@ func TestSparklineAndBarChart(t *testing.T) {
 }
 
 func TestRollingWindowsAndProviderAnalytics(t *testing.T) {
+	t.Parallel()
 	const week = int64(7 * 86400)
 	nowT := time.Date(2026, 12, 13, 12, 0, 0, 0, time.Local)
 	now := nowT.Unix()
@@ -339,6 +342,7 @@ func TestRollingWindowsAndProviderAnalytics(t *testing.T) {
 }
 
 func TestAnalyticsReserveExpiryAndCredits(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC).Unix()
 	const week = int64(7 * 86400)
 
@@ -437,6 +441,7 @@ func writeSizedFile(t *testing.T, path string, size int) {
 }
 
 func TestStorageScanner(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 
 	// Create synthetic storage across tracked agents.
@@ -590,6 +595,7 @@ func TestScanAgentStorageDeduplicatesOverlappingRoots(t *testing.T) {
 }
 
 func TestDayIndexForTSBoundaries(t *testing.T) {
+	t.Parallel()
 	nowT := time.Date(2026, 12, 13, 15, 30, 0, 0, time.Local)
 	pts, bounds := makeContiguousDayWindow(30, nowT.Unix())
 	if len(pts) != 30 || len(bounds) != 31 {
@@ -616,6 +622,7 @@ func TestDayIndexForTSBoundaries(t *testing.T) {
 }
 
 func TestBuildAllProviderAnalyticsMatchesSingleProvider(t *testing.T) {
+	t.Parallel()
 	nowT := time.Date(2026, 12, 13, 12, 0, 0, 0, time.Local)
 	now := nowT.Unix()
 	buckets := map[string]*UsageBucket{

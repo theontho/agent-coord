@@ -61,6 +61,7 @@ func newColdTestModel(now int64, fleetEnabled bool, peers []string) *tuiModel {
 }
 
 func TestTuiColdFrame0AllTabsLocalAndFleet(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 14, 15, 0, 0, 0, time.UTC).Unix()
 	modes := []struct {
 		name         string
@@ -256,6 +257,7 @@ func TestTuiWarmRollupCacheFrame0HonestPartialStates(t *testing.T) {
 }
 
 func TestTuiErrorStatesNeverDisguisedAsEmpty(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 14, 15, 0, 0, 0, time.UTC).Unix()
 
 	t.Run("all-local-errors", func(t *testing.T) {
@@ -540,6 +542,7 @@ func TestTuiErrorStatesNeverDisguisedAsEmpty(t *testing.T) {
 }
 
 func TestTuiTrueEmptyStatesWhenLoadedCleanly(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 14, 15, 0, 0, 0, time.UTC).Unix()
 	m := newTuiModel(&Args{}, &ElasticConfig{})
 	m.fleetEnabled = false
@@ -597,6 +600,7 @@ func TestTuiTrueEmptyStatesWhenLoadedCleanly(t *testing.T) {
 }
 
 func TestTuiLoadingAndErrorPrivacyRedaction(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 14, 15, 0, 0, 0, time.UTC).Unix()
 	secrets := []string{
 		"secret-macbook",
@@ -674,6 +678,7 @@ func TestTuiLoadingAndErrorPrivacyRedaction(t *testing.T) {
 }
 
 func TestTuiVerifier7Regressions(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 14, 15, 0, 0, 0, time.UTC).Unix()
 	today := time.Unix(now, 0).Format("2006-01-02")
 	localRL := UsageRollup{
@@ -816,6 +821,7 @@ func TestTuiVerifier7Regressions(t *testing.T) {
 }
 
 func TestTuiCopilotReviewRegressions(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 14, 15, 0, 0, 0, time.UTC).Unix()
 	today := time.Unix(now, 0).Format("2006-01-02")
 

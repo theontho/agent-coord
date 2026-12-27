@@ -282,6 +282,7 @@ func assertTuiBoxBordersAligned(t *testing.T, label, frame string, width, height
 }
 
 func TestFleetAllTabsVisualIndicatorAndHostColumns(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 14, 15, 0, 0, 0, time.UTC).Unix()
 	sizes := [][2]int{{150, 42}, {110, 32}, {44, 24}}
 
@@ -417,6 +418,7 @@ func TestFleetAllTabsVisualIndicatorAndHostColumns(t *testing.T) {
 }
 
 func TestFleetUsageGroupByHostAndDrillDown(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 14, 15, 0, 0, 0, time.UTC).Unix()
 	today := time.Unix(now, 0).Local().Format("2006-01-02")
 
@@ -858,6 +860,7 @@ func TestFleetSessionAndJobDeepDiveHostCorrelationAndRemoteFallback(t *testing.T
 }
 
 func TestFleetAllTabsPrivacyRedactionLevel1And2(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 14, 15, 0, 0, 0, time.UTC).Unix()
 	sensitiveHosts := []string{"mac-work", "lin-box-a", "lin-box-b"}
 	sensitiveOther := []string{"AcmeOrg", "AcmeCopilot", "beta-engine", "gamma-ml", "dev@example.com", "codex@example.com"}

@@ -7,6 +7,7 @@ import (
 )
 
 func TestSelectOverviewQuotaWindowPrioritizesPrimaryWeekly(t *testing.T) {
+	t.Parallel()
 	now := int64(1797800000)
 
 	// 1. agy: Gemini Models weekly (98.1%) beats 5h (92.2%) and secondary Claude and GPT models (0%).
@@ -117,6 +118,7 @@ func TestSelectOverviewQuotaWindowPrioritizesPrimaryWeekly(t *testing.T) {
 }
 
 func TestOverviewQuotaRenderingAndWidthSafety(t *testing.T) {
+	t.Parallel()
 	now := int64(1797800000)
 	rem75, rem11 := 75.59, 11.81
 	quotas := []AccountQuota{

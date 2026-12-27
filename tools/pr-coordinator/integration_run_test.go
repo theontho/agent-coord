@@ -29,8 +29,10 @@ func stackProcesses(c *Fixture) []osProc {
 // However `run` ends, no landing child outlives it: the children are in
 // their own sessions, so the terminal's signals reach only `run`.
 func TestRunLeavesNoChildBehind(t *testing.T) {
+	t.Parallel()
 	for _, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGHUP, syscall.SIGTERM, syscall.SIGKILL} {
 		t.Run(sig.String(), func(t *testing.T) {
+			t.Parallel()
 			c := NewIntegrationFixture(t)
 			c.Handle("gh", Reply(`{"login": "owner"}`, 0))
 			c.SetEnv("GIT_CEILING_DIRECTORIES", c.Root)

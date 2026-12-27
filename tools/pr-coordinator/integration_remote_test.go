@@ -40,6 +40,7 @@ func certListNames(t *testing.T, dir string) []string {
 }
 
 func TestIntegrationCertPrPreparesOnlyTheRequestedPublishedHead(t *testing.T) {
+	t.Parallel()
 	c := NewIntegrationFixture(t)
 	_, head := c.CreateGit("feature.txt", "")
 	c.Git(c.Checkout, "switch", "trunk")
@@ -175,6 +176,7 @@ func TestIntegrationTrainingNeverUsesTheCertificationWorktree(t *testing.T) {
 }
 
 func TestIntegrationCertPrWaitsForAnOlderRunToReleaseTheCertWorktree(t *testing.T) {
+	t.Parallel()
 	c := NewIntegrationFixture(t)
 	_, head := c.CreateGit("feature.txt", "")
 	c.Git(c.Checkout, "switch", "trunk")
@@ -203,6 +205,7 @@ func TestIntegrationCertPrWaitsForAnOlderRunToReleaseTheCertWorktree(t *testing.
 }
 
 func TestIntegrationIssue38RoutedRemoteCertPreparesExactHeadWithHostOverride(t *testing.T) {
+	t.Parallel()
 	c := NewIntegrationFixture(t)
 	_, head := c.CreateGit("feature.txt", "")
 	c.Git(c.Checkout, "push", "origin", "HEAD:refs/pull/7/head")

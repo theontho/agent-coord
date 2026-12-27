@@ -22,6 +22,7 @@ func runExtraScanForTest(tr *UsageTracker, now int64) {
 }
 
 func TestGrokDesktopParserAndIncrementalTracking(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	now := int64(1797200000)
 	ts1 := "2026-12-13T20:30:02Z"
@@ -668,6 +669,7 @@ VALUES ('gw-1', 'telegram', 'claude-haiku-5-5', %d.0, %d.0, 3, 500, 120, 40, '/s
 }
 
 func TestGrokTwoWayDedupDesktopFirstThenCLI(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	now := int64(1797200000)
 	ts1 := "2026-12-13T20:30:00Z"

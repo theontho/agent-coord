@@ -13,12 +13,14 @@ import (
 )
 
 func TestMemoryIsALimitToo(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.ask(1, m("mem", gib(10)))
 	assertEq(t, f.ask(1, m("mem", gib(8), "agent", "b"))["state"], any("waiting"))
 }
 
 func TestExclusiveWaitsForOthersThenBlocksNewOnes(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	other := f.ask(1)
 	timed := f.ask(2, m("agent", "perf", "exclusive", true))
@@ -31,6 +33,7 @@ func TestExclusiveWaitsForOthersThenBlocksNewOnes(t *testing.T) {
 }
 
 func TestRunningVMsCountAtMeasuredUse(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.vms = []VM{{PID: 1, Name: "win", Cores: 5.5, Mem: 10 * GiB}}
 	f.busy = 5.5
@@ -42,6 +45,7 @@ func TestRunningVMsCountAtMeasuredUse(t *testing.T) {
 }
 
 func TestUnleasedLoadCounts(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.busy = 6
 	for range 30 { // let the smoothing settle
@@ -52,6 +56,7 @@ func TestUnleasedLoadCounts(t *testing.T) {
 }
 
 func TestLeasesCountAtMeasuredUseAfterWarmup(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	first := f.ask(6)
 	assertEq(t, f.ask(4, m("agent", "b"))["state"], any("waiting")) // warming up
@@ -66,12 +71,14 @@ func TestLeasesCountAtMeasuredUseAfterWarmup(t *testing.T) {
 }
 
 func TestMemoryCountsAtLeaseSizeHoweverLittleIsUsed(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.ask(1, m("mem", gib(12)))
 	assertEq(t, f.ask(1, m("mem", gib(6), "agent", "b"))["state"], any("waiting"))
 }
 
 func TestMemoryActuallyAvailableIsALimit(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.available = 6 * GiB
 	f.c.Tick()
@@ -79,6 +86,7 @@ func TestMemoryActuallyAvailableIsALimit(t *testing.T) {
 }
 
 func TestHoldingRunningWorkIsImmediateAndCounts(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.ask(8)
 	held := f.c.Handle(m("op", "acquire", "agent", "vm", "pid", float64(os.Getpid()),
@@ -88,6 +96,7 @@ func TestHoldingRunningWorkIsImmediateAndCounts(t *testing.T) {
 }
 
 func TestAHeldVMIsNotCountedTwice(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.vms = []VM{{PID: os.Getpid(), Name: "win", Cores: 5, Mem: 10 * GiB}}
 	f.c.Tick()
@@ -97,6 +106,7 @@ func TestAHeldVMIsNotCountedTwice(t *testing.T) {
 }
 
 func TestDiskReservationsAddUpPerDisk(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.c.diskFree = func(string) int64 { return 200 * GiB }
 	first := f.c.Handle(m("op", "acquire", "agent", "a", "pid", float64(os.Getpid()),
@@ -109,6 +119,7 @@ func TestDiskReservationsAddUpPerDisk(t *testing.T) {
 }
 
 func TestNamedLocks(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	if _, ok := f.c.Handle(m("op", "lock", "agent", "a", "name", "windows-vm", "reason", "timing"))["locked"]; !ok {
 		t.Fatal("lock refused")
@@ -126,6 +137,7 @@ func TestNamedLocks(t *testing.T) {
 }
 
 func TestLocksEndWithTheirPIDOrTTL(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.c.Handle(m("op", "lock", "agent", "a", "name", "gpu", "reason", "r", "pid", float64(deadPID(t))))
 	f.c.Handle(m("op", "lock", "agent", "a", "name", "nas", "reason", "r", "ttl", -1.0))
@@ -134,12 +146,14 @@ func TestLocksEndWithTheirPIDOrTTL(t *testing.T) {
 }
 
 func TestADeadHolderFreesItsLease(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.ask(8, m("pid", float64(deadPID(t))))
 	assertEq(t, f.ask(8, m("agent", "b"))["state"], any("granted"))
 }
 
 func TestPidfileHoldSurvivesDriverRestartButExpiresWithoutReplacement(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	pidfile := filepath.Join(f.dir, "driver.pid")
 	if err := os.WriteFile(pidfile, []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
@@ -184,6 +198,7 @@ func TestPidfileHoldSurvivesDriverRestartButExpiresWithoutReplacement(t *testing
 }
 
 func TestUnitHoldSwitchesPIDAndAcceptsPidfileFallback(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	pidfile := filepath.Join(f.dir, "driver.pid")
 	if err := os.WriteFile(pidfile, []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
@@ -203,6 +218,7 @@ func TestUnitHoldSwitchesPIDAndAcceptsPidfileFallback(t *testing.T) {
 }
 
 func TestPhaseReleasesGPUWithoutReleasingDriverLease(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	driver := f.ask(3, m("agent", "driver"))
 	phase := func(extra map[string]any) reply {
@@ -227,6 +243,7 @@ func TestPhaseReleasesGPUWithoutReleasingDriverLease(t *testing.T) {
 }
 
 func TestExclusiveIdleAndOverrunWarnAndAllowOnlyUnrelatedSmallWork(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	lease := f.ask(8, m("mem", 0.0, "exclusive_locks", []any{"gpu"}, "expect", 600.0))
 	stamp := wallClock()
@@ -271,6 +288,7 @@ func TestExclusiveIdleAndOverrunWarnAndAllowOnlyUnrelatedSmallWork(t *testing.T)
 }
 
 func TestDetachedUnitRecoversSameLeaseAfterWrapperExit(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	unit := "test-driver.service"
 	proc := exec.Command("true")
@@ -289,12 +307,14 @@ func TestDetachedUnitRecoversSameLeaseAfterWrapperExit(t *testing.T) {
 }
 
 func TestTooBigIsRefusedNotQueued(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	assertError(t, f.ask(16))
 	assertEq(t, len(f.c.State.Queue), 0)
 }
 
 func TestCheckReportsWithoutTakingAnything(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	if !f.check(m("cores", 8.0, "mem", gib(1))) {
 		t.Fatal("8 cores should fit")
@@ -307,6 +327,7 @@ func TestCheckReportsWithoutTakingAnything(t *testing.T) {
 }
 
 func TestWaitersNudgeHoldersOnce(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.ask(8, m("agent", "holder"))
 	waiting := f.ask(2, m("agent", "b"))
@@ -320,6 +341,7 @@ func TestWaitersNudgeHoldersOnce(t *testing.T) {
 }
 
 func TestIOSkipsCPUWarmupButReservesMemory(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.ask(3, m("mem", gib(12), "io", true, "exclusive_locks", []any{"wan"}))
 	assertEq(t, f.ask(7, m("mem", gib(5)))["state"], any("waiting"))
@@ -330,6 +352,7 @@ func TestIOSkipsCPUWarmupButReservesMemory(t *testing.T) {
 }
 
 func TestIOStartsWhenCoresAreFullButMemoryIsFree(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.ask(8, m("mem", gib(4), "agent", "gate"))
 	f.setBusy(8) // the gate's tests fill every core
@@ -345,6 +368,7 @@ func TestIOStartsWhenCoresAreFullButMemoryIsFree(t *testing.T) {
 }
 
 func TestIOPassesACoresHeadAfterThePassWindow(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.clock.freeze(100000)
 	f.ask(8, m("mem", gib(4), "agent", "gate", "expect", 7200.0))
@@ -358,6 +382,7 @@ func TestIOPassesACoresHeadAfterThePassWindow(t *testing.T) {
 }
 
 func TestIOStillWaitsForMemory(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.ask(1, m("mem", gib(15), "agent", "big"))
 	download := f.ask(1, m("mem", gib(2), "agent", "download", "io", true))
@@ -366,6 +391,7 @@ func TestIOStillWaitsForMemory(t *testing.T) {
 }
 
 func TestIOWaitsForAWholeMachineExclusive(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.ask(1, m("mem", gib(1), "agent", "timing", "exclusive", true))
 	download := f.ask(1, m("mem", gib(0.5), "agent", "download", "io", true))
@@ -374,6 +400,7 @@ func TestIOWaitsForAWholeMachineExclusive(t *testing.T) {
 }
 
 func TestIOUsesMeasuredCPUForHeadroom(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.ask(3, m("io", true))
 	f.sampleIO(map[int]float64{os.Getpid(): 0.25})
@@ -389,6 +416,7 @@ func TestIOUsesMeasuredCPUForHeadroom(t *testing.T) {
 }
 
 func TestBackfillLeavesHeadroomBesideMeasuredIO(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.ask(3, m("agent", "download", "io", true, "expect", 7200.0))
 	f.sampleIO(map[int]float64{os.Getpid(): 0.25})
@@ -403,6 +431,7 @@ func TestBackfillLeavesHeadroomBesideMeasuredIO(t *testing.T) {
 }
 
 func TestLockWaitBackfillUsesMeasuredIO(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.ask(3, m("agent", "download", "io", true))
 	f.sampleIO(map[int]float64{os.Getpid(): 0.25})
@@ -414,6 +443,7 @@ func TestLockWaitBackfillUsesMeasuredIO(t *testing.T) {
 }
 
 func TestIONudgesSkipIdleHoldersButNotBusyOnes(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.ask(1, m("agent", "idle", "io", true))
 	f.ask(1, m("agent", "busy", "io", true, "pid", float64(os.Getppid())))
@@ -428,6 +458,7 @@ func TestIONudgesSkipIdleHoldersButNotBusyOnes(t *testing.T) {
 }
 
 func TestIOMemoryUsesFootprintAboveDeclaredSize(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	footprint := GiB / 4
 	f.c.footprint = func(int) int64 { return footprint }
@@ -448,6 +479,7 @@ func TestIOMemoryUsesFootprintAboveDeclaredSize(t *testing.T) {
 }
 
 func TestDuplicateIOHoldsDoNotHideAStuckHead(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.c.footprint = func(int) int64 { return 4 * GiB }
 	for _, agent := range []string{"stream", "download"} {
@@ -461,6 +493,7 @@ func TestDuplicateIOHoldsDoNotHideAStuckHead(t *testing.T) {
 }
 
 func TestDuplicateIOHoldsDoNotLetBackfillSpendMemoryTwice(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.c.footprint = func(int) int64 { return 4 * GiB }
 	f.available = 10 * GiB
@@ -474,6 +507,7 @@ func TestDuplicateIOHoldsDoNotLetBackfillSpendMemoryTwice(t *testing.T) {
 }
 
 func TestSustainedLowCPUOrMemoryHintsOnce(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	busyPID := os.Getppid()
 	f.clock.freeze(100000)
@@ -519,6 +553,7 @@ func TestSustainedLowCPUOrMemoryHintsOnce(t *testing.T) {
 }
 
 func TestMessagesToOneAgentAndToAll(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.c.Handle(m("op", "send", "agent", "a", "to", "b", "text", "hi b"))
 	f.c.Handle(m("op", "send", "agent", "a", "to", "all", "text", "hi all"))
@@ -534,6 +569,7 @@ func TestMessagesToOneAgentAndToAll(t *testing.T) {
 }
 
 func TestStateSurvivesARestart(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	held := f.ask(3)
 	f.c.Handle(m("op", "send", "agent", "a", "to", "b", "text", "kept"))

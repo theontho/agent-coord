@@ -8,6 +8,7 @@ import (
 )
 
 func TestAssociateSessionJobsToSubagents_ExplicitTightestAndRoot(t *testing.T) {
+	t.Parallel()
 	baseTS := time.Date(2026, 12, 14, 14, 0, 0, 0, time.UTC).Unix()
 
 	sess := LinkedSession{
@@ -86,6 +87,7 @@ func TestAssociateSessionJobsToSubagents_ExplicitTightestAndRoot(t *testing.T) {
 }
 
 func TestFindSessionsForJob_DirectOverlapAndNestedSubagents(t *testing.T) {
+	t.Parallel()
 	baseTS := time.Date(2026, 12, 14, 15, 0, 0, 0, time.UTC).Unix()
 	costA, costB, costSub := 12.50, 8.25, 3.40
 
@@ -208,6 +210,7 @@ func TestFindSessionsForJob_DirectOverlapAndNestedSubagents(t *testing.T) {
 }
 
 func TestSessionTree_HierarchicalConnectorsFoldAndExpandAll(t *testing.T) {
+	t.Parallel()
 	baseTS := time.Date(2026, 12, 14, 16, 0, 0, 0, time.UTC).Unix()
 	c1, c2 := 9.00, 4.00
 	sess := LinkedSession{
@@ -337,6 +340,7 @@ func TestSessionTree_HierarchicalConnectorsFoldAndExpandAll(t *testing.T) {
 }
 
 func TestJobView_AssociatedSessionsSmoothCrosshairAndPrivacy(t *testing.T) {
+	t.Parallel()
 	baseTS := time.Date(2026, 12, 14, 14, 15, 0, 0, time.UTC).Unix()
 	costA, costSub := 42.75, 11.20
 	job := sampleJobForViewTest(false)
@@ -704,6 +708,7 @@ func TestSeamlessBidirectionalNavStack_RoundTripAndCap16(t *testing.T) {
 }
 
 func TestNavTree_CopilotReviewRegressions(t *testing.T) {
+	t.Parallel()
 	baseTS := time.Date(2026, 12, 14, 17, 0, 0, 0, time.UTC).Unix()
 
 	// 1. Long 14-char tail breadcrumb segments on 44-col terminal keep full current-view label unclipped.

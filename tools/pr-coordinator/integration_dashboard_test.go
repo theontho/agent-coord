@@ -12,6 +12,7 @@ import (
 
 // The real binary serves the dashboard on an ephemeral port.
 func TestDashboardBinaryServesPages(t *testing.T) {
+	t.Parallel()
 	c := NewIntegrationFixture(t)
 	agentsDashboardData(c)
 	server := c.Background("dashboard", "--port", "0")

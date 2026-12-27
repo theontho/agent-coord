@@ -10,6 +10,7 @@ import (
 // -- request form
 
 func TestParseCores(t *testing.T) {
+	t.Parallel()
 	for text, want := range map[string][2]float64{"4": {4, 0}, "2:8": {2, 8}, "1.5:3": {1.5, 3}, "3:3": {3, 0}} {
 		low, high, err := parseCores(text)
 		got := [2]float64{low, 0}
@@ -68,6 +69,7 @@ func TestHoldTakesTheProjectFromTheHeldProcess(t *testing.T) {
 }
 
 func TestScopeNamesAreTheServices(t *testing.T) {
+	t.Parallel()
 	f := newEfix(t)
 	a := f.ask(2, 8, "p")
 	lease := f.lease(a)
@@ -83,6 +85,7 @@ func TestScopeNamesAreTheServices(t *testing.T) {
 // -- large timing runs, and the elastic pool beside a timing run
 
 func TestTimingRunsOfAnySizeAreAcceptedAsOnMain(t *testing.T) {
+	t.Parallel()
 	f := newEfix(t)
 	f.cores = 12
 	assertState(t, f.ask(11, 0, "t", m("exclusive_locks", []any{"gpu"}, "headroom", 1.0)), "granted")
@@ -129,11 +132,13 @@ func timingRunStart(t *testing.T, names bool) float64 {
 }
 
 func TestManyProjectNamesDoNotDelayAWaitingTimingRun(t *testing.T) {
+	t.Parallel()
 	plain := timingRunStart(t, false)
 	assertEq(t, timingRunStart(t, true), plain)
 }
 
 func TestManyProjectNamesDoNotDelayALargeFixedHead(t *testing.T) {
+	t.Parallel()
 	f := newEfix(t)
 	f.cores = 12
 	holder := f.ask(6, 0, "h", m("expect", 600.0))
@@ -155,6 +160,7 @@ func TestManyProjectNamesDoNotDelayALargeFixedHead(t *testing.T) {
 }
 
 func TestNoReservationForProjectsWithNothingWaiting(t *testing.T) {
+	t.Parallel()
 	f := newEfix(t)
 	f.cores = 12
 	f.ask(1, 0, "x")
@@ -165,6 +171,7 @@ func TestNoReservationForProjectsWithNothingWaiting(t *testing.T) {
 // -- sizing and preemption
 
 func TestAdmittedAtMinGrantedUpToMax(t *testing.T) {
+	t.Parallel()
 	f := newEfix(t)
 	assertEq(t, f.lease(f.ask(2, 64, "p")).Cores, 8.0) // MAX clamped to the machine
 	f.clear()
@@ -174,6 +181,7 @@ func TestAdmittedAtMinGrantedUpToMax(t *testing.T) {
 }
 
 func TestStartsAtItsFairSizeNotMaxWhenOthersWait(t *testing.T) {
+	t.Parallel()
 	f := newEfix(t)
 	f.cores = 12
 	hog := f.ask(12, 0, "h", m("exclusive", true))
@@ -187,6 +195,7 @@ func TestStartsAtItsFairSizeNotMaxWhenOthersWait(t *testing.T) {
 }
 
 func TestServiceResizesTheScopeBeforeCountingTheCores(t *testing.T) {
+	t.Parallel()
 	f := newEfix(t)
 	a := f.ask(2, 8, "p", m("agent", "elastic"))
 	f.later(10)
@@ -208,6 +217,7 @@ func TestServiceResizesTheScopeBeforeCountingTheCores(t *testing.T) {
 }
 
 func TestOnlyScopesItNamedAreResized(t *testing.T) {
+	t.Parallel()
 	f := newEfix(t)
 	a := f.ask(2, 8, "p")
 	f.later(10)
@@ -218,6 +228,7 @@ func TestOnlyScopesItNamedAreResized(t *testing.T) {
 }
 
 func TestLargeFixedRequestGetsNoMoreThanItsShare(t *testing.T) {
+	t.Parallel()
 	f := newEfix(t)
 	f.cores = 12
 	a := f.ask(2, 12, "a")
@@ -238,6 +249,7 @@ func TestLargeFixedRequestGetsNoMoreThanItsShare(t *testing.T) {
 }
 
 func TestRequestsBehindALockOrMemoryWaitAlsoPreempt(t *testing.T) {
+	t.Parallel()
 	f := newEfix(t)
 	f.cores = 12
 	a := f.ask(2, 12, "a", m("mem", gib(4)))
@@ -255,6 +267,7 @@ func TestRequestsBehindALockOrMemoryWaitAlsoPreempt(t *testing.T) {
 }
 
 func TestShrinksToMinOnContentionAndNoFurther(t *testing.T) {
+	t.Parallel()
 	f := newEfix(t)
 	a := f.ask(2, 8, "p", m("agent", "elastic"))
 	f.later(10)
@@ -272,6 +285,7 @@ func TestShrinksToMinOnContentionAndNoFurther(t *testing.T) {
 }
 
 func TestFixedExclusiveAndHeadroomLeasesAreNeverShrunk(t *testing.T) {
+	t.Parallel()
 	f := newEfix(t)
 	fixed := f.ask(3, 0, "p")
 	timed := f.ask(2, 0, "p", m("exclusive_locks", []any{"gpu"}, "headroom", 1.0))
@@ -287,6 +301,7 @@ func TestFixedExclusiveAndHeadroomLeasesAreNeverShrunk(t *testing.T) {
 }
 
 func TestGrowsBackWithHysteresis(t *testing.T) {
+	t.Parallel()
 	f := newEfix(t)
 	a := f.ask(2, 8, "p")
 	f.later(10)
@@ -303,6 +318,7 @@ func TestGrowsBackWithHysteresis(t *testing.T) {
 }
 
 func TestNoGrowthWhileARequestWaitsForCores(t *testing.T) {
+	t.Parallel()
 	f := newEfix(t)
 	a := f.ask(2, 8, "p")
 	f.later(10)
@@ -319,6 +335,7 @@ func TestNoGrowthWhileARequestWaitsForCores(t *testing.T) {
 }
 
 func TestIdleShrinkAndRegrow(t *testing.T) {
+	t.Parallel()
 	f := newEfix(t)
 	a := f.ask(2, 8, "p")
 	id := str(a["id"])
@@ -335,6 +352,7 @@ func TestIdleShrinkAndRegrow(t *testing.T) {
 }
 
 func TestWithoutScopesARangeIsGrantedAtMinAndFixed(t *testing.T) {
+	t.Parallel()
 	f := newEfix(t)
 	a := f.ask(2, 8, "p", m("resizable", false))
 	assertEq(t, f.lease(a).Cores, 2.0)
@@ -348,6 +366,7 @@ func TestWithoutScopesARangeIsGrantedAtMinAndFixed(t *testing.T) {
 }
 
 func TestBackfilledRangeShrinksOthersOnlyForItsMin(t *testing.T) {
+	t.Parallel()
 	f := newEfix(t)
 	f.cores = 12
 	a := f.ask(2, 12, "a")
@@ -360,6 +379,7 @@ func TestBackfilledRangeShrinksOthersOnlyForItsMin(t *testing.T) {
 }
 
 func TestCurrentClientWithoutRepoIsNotAFreeProjectName(t *testing.T) {
+	t.Parallel()
 	f := newEfix(t)
 	x := f.lease(f.ask(1, 0, "invented", m("repo", nil)))
 	assertEq(t, f.c.project(x), "default")
@@ -368,6 +388,7 @@ func TestCurrentClientWithoutRepoIsNotAFreeProjectName(t *testing.T) {
 }
 
 func TestToleranceOnlyWithElasticLeases(t *testing.T) {
+	t.Parallel()
 	f := newEfix(t)
 	f.ask(4, 0, "t", m("exclusive_locks", []any{"gpu"}))
 	assertEq(t, f.c.eps(), 0.0) // timing runs alone: decisions as before
@@ -391,6 +412,7 @@ func busyBeside(t *testing.T, psi *float64) *efix {
 }
 
 func TestStartsAtTheSizeAFixedRequestWouldGet(t *testing.T) {
+	t.Parallel()
 	f := busyBeside(t, ptr(1.0))
 	fixed := f.c.Handle(m("op", "check", "agent", "p", "cores", 4.0, "mem", gib(1), "project", "p",
 		"repo", "p", "client", float64(ClientVersion)))
@@ -404,6 +426,7 @@ func TestStartsAtTheSizeAFixedRequestWouldGet(t *testing.T) {
 }
 
 func TestStartsNoLargerThanItsShareWhileAnotherProjectWaits(t *testing.T) {
+	t.Parallel()
 	f := busyBeside(t, ptr(1.0))
 	f.c.Handle(m("op", "lock", "agent", "owner", "name", "gpu", "reason", "x"))
 	g := f.ask(1, 0, "q", m("locks", []any{"gpu"})) // waits for the lock, not for cores
@@ -416,6 +439,7 @@ func TestStartsNoLargerThanItsShareWhileAnotherProjectWaits(t *testing.T) {
 }
 
 func TestStartsAtMinWhereFixedAdmissionCannotOvercommit(t *testing.T) {
+	t.Parallel()
 	for name, psi := range map[string]*float64{"no reading": nil, "high pressure": ptr(CPUPSILimit + 1)} {
 		f := busyBeside(t, psi)
 		e := f.ask(2, 8, "p")
@@ -430,6 +454,7 @@ func TestStartsAtMinWhereFixedAdmissionCannotOvercommit(t *testing.T) {
 }
 
 func TestOvercommittedStartLeavesWhatARequestBehindNeeds(t *testing.T) {
+	t.Parallel()
 	f := busyBeside(t, ptr(1.0))
 	f.c.busy = 4
 	q := &Lease{ID: "Lq", Agent: "o", Label: "o job", Project: "o", Repo: "o", Client: ClientVersion,
@@ -443,6 +468,7 @@ func TestOvercommittedStartLeavesWhatARequestBehindNeeds(t *testing.T) {
 }
 
 func TestOvercommittedStartIsStillPreempted(t *testing.T) {
+	t.Parallel()
 	f := newEfix(t)
 	f.checkGrants = false
 	f.psi = ptr(1.0)
@@ -459,6 +485,7 @@ func TestOvercommittedStartIsStillPreempted(t *testing.T) {
 }
 
 func TestStartPastTheShareIsGivenBackToAnotherProject(t *testing.T) {
+	t.Parallel()
 	f := newEfix(t)
 	f.checkGrants = false
 	f.psi = ptr(1.0)

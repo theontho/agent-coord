@@ -270,6 +270,7 @@ func buildCostSeparationModel(now int64, withPrice bool, currency string) *tuiMo
 }
 
 func TestCostSeparation_OverviewTab(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC).Unix()
 
 	// 1. With electricity pricing configured: Token cost and Power cost are
@@ -371,6 +372,7 @@ func TestCostSeparation_UsageTabAndDailyInspect(t *testing.T) {
 }
 
 func TestCostSeparation_QuotasSessionsAndJobsTabs(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC).Unix()
 	m := buildCostSeparationModel(now, true, "$")
 
@@ -429,6 +431,7 @@ func TestCostSeparation_QuotasSessionsAndJobsTabs(t *testing.T) {
 }
 
 func TestCostSeparation_SessionViewAndJobView(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC).Unix()
 	m := buildCostSeparationModel(now, true, "$")
 	sess := m.snap.linked.Sessions[0]
@@ -553,6 +556,7 @@ func TestCostSeparation_SessionViewAndJobView(t *testing.T) {
 }
 
 func TestCostSeparation_PrivacyLevel2RedactionAndBorders(t *testing.T) {
+	t.Parallel()
 	// Unit checks for sub-cent USD and non-USD currency masking preserving exact visible width.
 	cases := []struct {
 		in   string
@@ -750,6 +754,7 @@ func TestCostSeparation_CLIFormattersAndJSONBackwardsCompat(t *testing.T) {
 }
 
 func TestFleetBadgeExplicitHostWording(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC).Unix()
 	m := buildCostSeparationModel(now, true, "$")
 	m.fleetEnabled = true
@@ -970,6 +975,7 @@ func TestCostSeparation_UTF8CurrencyColumnAlignment(t *testing.T) {
 }
 
 func TestCostSeparation_FleetPowerSummaryNoLocalLeakAndMixedCurrencies(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC).Unix()
 
 	// Case 1: Fleet mode with local host included and local bedside price configured,
@@ -1058,6 +1064,7 @@ func TestCostSeparation_FleetPowerSummaryNoLocalLeakAndMixedCurrencies(t *testin
 }
 
 func TestCostSeparation_CopilotReviewRegressions(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC).Unix()
 
 	// 1. Privacy level 2 must NOT leak power costs for non-whitelisted currencies

@@ -207,6 +207,7 @@ func TestQuotaHistoryPruneAndRotation(t *testing.T) {
 }
 
 func TestDetectQuotaEventsAgyCurves(t *testing.T) {
+	t.Parallel()
 	base := time.Date(2026, 12, 10, 8, 0, 0, 0, time.UTC).Unix()
 	week1Reset := base + 7*86400
 	week2Reset := week1Reset + 7*86400

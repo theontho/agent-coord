@@ -13,6 +13,7 @@ import (
 // The POSIX JUnit scanner is a Python script pr-coord runs on each host
 // (here the local one), so this needs python3.
 func TestCollectsConfiguredLocalJunitWithoutNetworkOrTestExecution(t *testing.T) {
+	t.Parallel()
 	c := NewIntegrationFixture(t)
 	worktree := filepath.Join(c.Root, "rt-pr-7")
 	c.WriteFile(filepath.Join(worktree, "custom-reports", "suite.xml"),

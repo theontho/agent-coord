@@ -191,6 +191,7 @@ func TestPrivacyHidesEveryPlantedName(t *testing.T) {
 }
 
 func TestPrivacyAlertDetailHidesLocksAndHolders(t *testing.T) {
+	t.Parallel()
 	snap := tuiSnapshot{
 		status: map[string]any{"locks": map[string]any{"studio-vm": map[string]any{"agent": "worktree-a", "reason": "x"}}},
 		alerts: []TuiAlertItem{{Kind: "long-wait", Subject: "L3", Detail: "waiting 12 min: studio-vm is held by worktree-a; my-studio-vm is free"}},

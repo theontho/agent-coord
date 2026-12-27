@@ -127,6 +127,7 @@ func TestUsageProviderBreakdownPiAndOpenCode(t *testing.T) {
 }
 
 func TestProviderInferenceFromModelAndHarness(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		kind, recorded, model, want string
 	}{
@@ -193,6 +194,7 @@ func TestProviderInferenceFromModelAndHarness(t *testing.T) {
 }
 
 func TestUsageByProviderFlag(t *testing.T) {
+	t.Parallel()
 	for _, argv := range [][]string{
 		{"usage", "--by", "provider"},
 		{"fleet", "--by", "provider"},

@@ -12,9 +12,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -22,6 +24,7 @@ import (
 // -------------------------------------------------- measured memory
 
 func TestMeasuredSettledOversizedLeasesLetMoreStart(t *testing.T) {
+	t.Parallel()
 	f := newMfix(t)
 	f.ownerCase(f.c)
 	// 62 - 8 - 15 = 39G available; allowances 3 x 5.5G; less the 4G
@@ -38,6 +41,7 @@ func TestMeasuredSettledOversizedLeasesLetMoreStart(t *testing.T) {
 }
 
 func TestMeasuredYoungAndRampingLeasesCountInFull(t *testing.T) {
+	t.Parallel()
 	f := newMfix(t)
 	for n := 0; n < 3; n++ {
 		f.ask(n, 16*GiB, true, nil)
@@ -60,6 +64,7 @@ func TestMeasuredYoungAndRampingLeasesCountInFull(t *testing.T) {
 }
 
 func TestMeasuredLabelHistoryCountsGrowthToItsPeak(t *testing.T) {
+	t.Parallel()
 	f := newMfix(t)
 	f.ownerSnapshot(true)
 	// Each may grow to about 9G x 1.15 = 10.35G (rounded up to a 5% bucket):
@@ -79,6 +84,7 @@ func TestMeasuredLabelHistoryCountsGrowthToItsPeak(t *testing.T) {
 }
 
 func TestMeasuredWithoutHistoryTheSnapshotGainsNothing(t *testing.T) {
+	t.Parallel()
 	f := newMfix(t)
 	f.ownerSnapshot(false)
 	f.advance(MemRamp, nil) // settled: half of the 10.9G left each
@@ -89,6 +95,7 @@ func TestMeasuredWithoutHistoryTheSnapshotGainsNothing(t *testing.T) {
 }
 
 func TestMeasuredOvercommitLimit(t *testing.T) {
+	t.Parallel()
 	// Leases sized far above their use: measured room is large, but all
 	// sizes together stay within MemOvercommit times the lease capacity.
 	f := newMfix(t)
@@ -115,6 +122,7 @@ func TestMeasuredOvercommitLimit(t *testing.T) {
 }
 
 func TestMeasuredReservationOnlySwitchDecidesAsBefore(t *testing.T) {
+	t.Parallel()
 	f := newMfix(t)
 	c := f.make(false, "off.json")
 	f.ownerCase(c)
@@ -127,6 +135,7 @@ func TestMeasuredReservationOnlySwitchDecidesAsBefore(t *testing.T) {
 }
 
 func TestMeasuredStatusShowsReservedAndMeasured(t *testing.T) {
+	t.Parallel()
 	f := newMfix(t)
 	f.ownerCase(f.c)
 	status := f.c.Handle(m("op", "status"))
@@ -141,6 +150,7 @@ func TestMeasuredStatusShowsReservedAndMeasured(t *testing.T) {
 }
 
 func TestMeasuredNestedLeaseIsTakenOutOfTheOuterOne(t *testing.T) {
+	t.Parallel()
 	f := newMfix(t)
 	outer, inner := f.pid(0), f.pid(1)
 	f.c.realTrees = false // a fake tree: Tick must not use the real walk cache
@@ -164,6 +174,7 @@ func TestMeasuredNestedLeaseIsTakenOutOfTheOuterOne(t *testing.T) {
 }
 
 func TestMeasuredEndedEventRecordsPeaksAndPeaksQuery(t *testing.T) {
+	t.Parallel()
 	f := newMfix(t)
 	cpu := 0.0
 	f.c.cpuSeconds = func(int) (float64, bool) { return cpu, true }
@@ -198,6 +209,7 @@ func TestMeasuredEndedEventRecordsPeaksAndPeaksQuery(t *testing.T) {
 }
 
 func TestMeasuredReservedMemoryStillCountsAfterRamp(t *testing.T) {
+	t.Parallel()
 	f := newMfix(t)
 	f.ask(0, 16*GiB, true, nil, m("reserve", true))
 	f.ask(1, 16*GiB, true, nil)
@@ -213,6 +225,7 @@ func TestMeasuredReservedMemoryStillCountsAfterRamp(t *testing.T) {
 }
 
 func TestMeasuredReservedLeaseNeverSetsALabelCeiling(t *testing.T) {
+	t.Parallel()
 	f := newMfix(t)
 	for i := 0; i < MemHistoryRuns+1; i++ {
 		lease := f.ask(0, 16*GiB, false, nil, m("label", "handover", "reserve", true))
@@ -426,24 +439,56 @@ func simulate(f *mfix, seed uint64, measured, inModel bool) simStats {
 }
 
 func simTotals(t *testing.T, inModel bool) (off, on simStats) {
-	f := newMfix(t)
 	seeds := 12
 	if v := os.Getenv("AGENT_COORD_SIM_SEEDS"); v != "" {
 		seeds = int(mustParse(t, v))
 	}
-	totals := map[bool]*simStats{false: {minFree: simRAM}, true: {minFree: simRAM}}
+	type simJobSpec struct {
+		seed     uint64
+		measured bool
+	}
+	jobs := make([]simJobSpec, 0, seeds*2)
 	for seed := 0; seed < seeds; seed++ {
 		for _, measured := range []bool{false, true} {
-			s := simulate(f, uint64(seed), measured, inModel)
-			a := totals[measured]
-			a.done += s.done
-			a.started += s.started
-			a.clipped += s.clipped
-			a.overCap += s.overCap
-			a.asked += s.asked
-			a.wait += s.wait
-			a.minFree = min(a.minFree, s.minFree)
+			jobs = append(jobs, simJobSpec{seed: uint64(seed), measured: measured})
 		}
+	}
+	results := make([]simStats, len(jobs))
+	workers := runtime.GOMAXPROCS(0)
+	if workers < 1 {
+		workers = 1
+	}
+	if workers > len(jobs) {
+		workers = len(jobs)
+	}
+	sem := make(chan struct{}, workers)
+	var wg sync.WaitGroup
+	for idx, job := range jobs {
+		wg.Add(1)
+		go func(idx int, job simJobSpec) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			f := newMfix(t)
+			defer f.close()
+			results[idx] = simulate(f, job.seed, job.measured, inModel)
+		}(idx, job)
+	}
+	wg.Wait()
+	if t.Failed() {
+		t.FailNow()
+	}
+	totals := map[bool]*simStats{false: {minFree: simRAM}, true: {minFree: simRAM}}
+	for idx, job := range jobs {
+		s := results[idx]
+		a := totals[job.measured]
+		a.done += s.done
+		a.started += s.started
+		a.clipped += s.clipped
+		a.overCap += s.overCap
+		a.asked += s.asked
+		a.wait += s.wait
+		a.minFree = min(a.minFree, s.minFree)
 	}
 	if os.Getenv("AGENT_COORD_SIM_REPORT") != "" {
 		for _, measured := range []bool{false, true} {
@@ -462,6 +507,7 @@ func mustParse(t *testing.T, s string) float64 {
 }
 
 func TestMeasuredRandomWorkloadsKeepTheFloorAndStartMore(t *testing.T) {
+	t.Parallel()
 	off, on := simTotals(t, true)
 	if on.started <= off.started || on.done <= off.done || on.overCap == 0 {
 		t.Fatalf("off %+v on %+v", off, on) // overCap: some admissions were by measured use
@@ -472,6 +518,7 @@ func TestMeasuredRandomWorkloadsKeepTheFloorAndStartMore(t *testing.T) {
 // varies past its label's history is not held back): on these workloads
 // free memory still never reaches the reserve.
 func TestMeasuredRandomWorkloadsBeyondTheModel(t *testing.T) {
+	t.Parallel()
 	off, on := simTotals(t, false)
 	if on.done <= off.done || on.minFree <= ReserveMem {
 		t.Fatalf("off %+v on %+v", off, on)
@@ -481,6 +528,7 @@ func TestMeasuredRandomWorkloadsBeyondTheModel(t *testing.T) {
 // -------------------------------------------------- command memory guard (coordinator side)
 
 func TestCommandMemoryGuardHitReachesOwnerHistoryAndJournal(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	guard := &fakeGuard{batches: [][]GuardHit{{{Scope: "/agents.slice/agent-copilot-1000.scope",
 		Owner: "mine", Cwd: "/my/worktree", Command: "npm test", RSS: 125 * MiB, Limit: 100 * MiB}}}}
@@ -531,6 +579,7 @@ func TestCommandMemoryGuardHitReachesOwnerHistoryAndJournal(t *testing.T) {
 }
 
 func TestCommandMemoryGuardSparesLeaseRunners(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	guard := &fakeGuard{}
 	f.c = f.make(Options{CommandGuard: guard})
@@ -545,6 +594,7 @@ func TestCommandMemoryGuardSparesLeaseRunners(t *testing.T) {
 // -------------------------------------------------- job telemetry
 
 func TestJobRecordCarriesCgroupCountersAndWindowPeak(t *testing.T) {
+	t.Parallel()
 	f := newJfix(t)
 	r := f.ask(2, m("mem", gib(4), "label", "build", "repo", "proj"))
 	f.groups[os.Getpid()] = map[string]bool{"/u/agent-coord-L1-1.scope": true}
@@ -592,6 +642,7 @@ func TestJobRecordCarriesCgroupCountersAndWindowPeak(t *testing.T) {
 }
 
 func TestJobCountersOfACollectedScopeAreKept(t *testing.T) {
+	t.Parallel()
 	f := newJfix(t)
 	r := f.ask(1)
 	f.groups[os.Getpid()] = map[string]bool{"/s": true}
@@ -609,6 +660,7 @@ func TestJobCountersOfACollectedScopeAreKept(t *testing.T) {
 }
 
 func TestJobHoldFallsBackToTreeCPUTime(t *testing.T) {
+	t.Parallel()
 	f := newJfix(t)
 	cpu := map[int]float64{os.Getpid(): 100}
 	f.c.cpuSeconds = func(pid int) (float64, bool) { v, ok := cpu[pid]; return v, ok }
@@ -629,6 +681,7 @@ func TestJobHoldFallsBackToTreeCPUTime(t *testing.T) {
 }
 
 func TestJobExitCodesCountAsCrashSignalsOnlyForKnownOnes(t *testing.T) {
+	t.Parallel()
 	f := newJfix(t)
 	for _, tc := range []struct {
 		code   float64
@@ -653,6 +706,7 @@ func TestJobExitCodesCountAsCrashSignalsOnlyForKnownOnes(t *testing.T) {
 }
 
 func TestJobGPUIsSampledOnlyForGPULockHolders(t *testing.T) {
+	t.Parallel()
 	f := newJfix(t)
 	plain := f.ask(1, m("label", "cpu"))
 	gpu := f.ask(1, m("label", "gpu", "locks", []any{"gpu"}))
@@ -681,6 +735,7 @@ func TestJobGPUIsSampledOnlyForGPULockHolders(t *testing.T) {
 }
 
 func TestJobDominantWaitReasonIsRecorded(t *testing.T) {
+	t.Parallel()
 	f := newJfix(t)
 	f.clock.freeze(100000)
 	f.setBusy(8)
@@ -705,6 +760,7 @@ func TestJobDominantWaitReasonIsRecorded(t *testing.T) {
 }
 
 func TestJobTelemetryCanBeTurnedOff(t *testing.T) {
+	t.Parallel()
 	f := newJfix(t)
 	f.c = f.make(Options{JobTelemetry: ptr(false)})
 	f.release(f.ask(1), m("code", 0.0))
@@ -712,6 +768,7 @@ func TestJobTelemetryCanBeTurnedOff(t *testing.T) {
 }
 
 func TestJobMonthsAreGzippedAndOldOnesDropped(t *testing.T) {
+	t.Parallel()
 	f := newJfix(t)
 	jobs := filepath.Join(f.dir, "jobs")
 	if err := os.Mkdir(jobs, 0o700); err != nil {
@@ -750,6 +807,7 @@ func TestJobMonthsAreGzippedAndOldOnesDropped(t *testing.T) {
 // -- private temp directories
 
 func TestJobPrivateTmpIsMadeAtGrantAndRemovedAtRelease(t *testing.T) {
+	t.Parallel()
 	f := newJfix(t)
 	r := f.ask(1, m("private_tmp", true))
 	ticket := f.c.Handle(m("op", "poll", "id", r["id"]))
@@ -783,6 +841,7 @@ func TestJobPrivateTmpIsMadeAtGrantAndRemovedAtRelease(t *testing.T) {
 }
 
 func TestJobPrivateTmpGoesWhenTheRunnerDies(t *testing.T) {
+	t.Parallel()
 	f := newJfix(t)
 	cmd := exec.Command("sleep", "60")
 	if err := cmd.Start(); err != nil {
@@ -804,6 +863,7 @@ func TestJobPrivateTmpGoesWhenTheRunnerDies(t *testing.T) {
 }
 
 func TestJobNoPrivateTmpUnlessAskedOrForAWaitingRequest(t *testing.T) {
+	t.Parallel()
 	f := newJfix(t)
 	if _, ok := f.c.Handle(m("op", "poll", "id", f.ask(1)["id"]))["tmp"]; ok {
 		t.Fatal("tmp without private_tmp")
@@ -819,6 +879,7 @@ func TestJobNoPrivateTmpUnlessAskedOrForAWaitingRequest(t *testing.T) {
 }
 
 func TestJobUnsafeRootGetsNoPrivateTmp(t *testing.T) {
+	t.Parallel()
 	f := newJfix(t)
 	target := filepath.Join(f.dir, "elsewhere")
 	if err := os.Mkdir(target, 0o700); err != nil {
@@ -834,6 +895,7 @@ func TestJobUnsafeRootGetsNoPrivateTmp(t *testing.T) {
 }
 
 func TestJobStartupSweepsDirsOfGoneLeasesOnly(t *testing.T) {
+	t.Parallel()
 	f := newJfix(t)
 	live := f.ask(1, m("private_tmp", true))
 	root := filepath.Join(f.dir, "tmp")
@@ -865,6 +927,7 @@ func TestJobSharedServiceAloneUsesTheSharedRoot(t *testing.T) {
 // -- tuning
 
 func TestJobLearnedClaimAdmitsALabelThatUsesLessThanItAsks(t *testing.T) {
+	t.Parallel()
 	f := newJfix(t)
 	f.writeHistory("build", 5, 4, 1.0, 120, "a")
 	f.setBusy(6)
@@ -875,6 +938,7 @@ func TestJobLearnedClaimAdmitsALabelThatUsesLessThanItAsks(t *testing.T) {
 }
 
 func TestJobLearnedClaimNeedsEnoughLongRunsAndSkipsGuaranteedLeases(t *testing.T) {
+	t.Parallel()
 	f := newJfix(t)
 	f.writeHistory("few", 4, 4, 1.0, 120, "a")
 	f.writeHistory("short", 5, 4, 1.0, 10, "a")
@@ -903,6 +967,7 @@ func TestJobLearnedClaimNeedsEnoughLongRunsAndSkipsGuaranteedLeases(t *testing.T
 }
 
 func TestJobCheckUsesTheLearnedClaim(t *testing.T) {
+	t.Parallel()
 	f := newJfix(t)
 	f.writeHistory("build", 5, 4, 1.0, 120, "a")
 	f.setBusy(6)
@@ -913,6 +978,7 @@ func TestJobCheckUsesTheLearnedClaim(t *testing.T) {
 }
 
 func TestJobOvercommitNeedsLowCPUPressure(t *testing.T) {
+	t.Parallel()
 	f := newJfix(t)
 	f.busy = 6
 	f.c.Tick()
@@ -932,6 +998,7 @@ func TestJobOvercommitNeedsLowCPUPressure(t *testing.T) {
 }
 
 func TestJobNoOvercommitBesideAGuaranteedLease(t *testing.T) {
+	t.Parallel()
 	f := newJfix(t)
 	f.psi = ptr(1.0)
 	f.c.Tick()
@@ -944,6 +1011,7 @@ func TestJobNoOvercommitBesideAGuaranteedLease(t *testing.T) {
 }
 
 func TestJobWarmingLeaseCountsOnce(t *testing.T) {
+	t.Parallel()
 	f := newJfix(t)
 	first := f.ask(4, m("label", "warm"))
 	f.c.ownCores[first["id"].(string)] = 3
@@ -960,6 +1028,7 @@ func TestJobWarmingLeaseCountsOnce(t *testing.T) {
 // -------------------------------------------------- notice op
 
 func TestNoticeReachesTheLeaseOwnerFromAgentCoord(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	r := f.ask(1, m("label", "job"))
 	if _, ok := f.c.Handle(m("op", "notice", "id", r["id"], "text", "over"))["sent"]; !ok {

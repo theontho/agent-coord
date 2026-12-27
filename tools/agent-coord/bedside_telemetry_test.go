@@ -40,6 +40,7 @@ func (f *fakeBedsideSource) QueryHistory(_ context.Context, _, _ int64, _ uint32
 func (f *fakeBedsideSource) Close() error { return nil }
 
 func TestBedsideEnergyAndPerPIDGPUAttribution(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	wall := 1_800_000_000.0
 	mono := 1000.0
@@ -237,6 +238,7 @@ func TestBedsideEnergyAndPerPIDGPUAttribution(t *testing.T) {
 }
 
 func TestBedsideGPULockFallbackEnergySplit(t *testing.T) {
+	t.Parallel()
 	// When no per-PID GPU % is reported, GPU watts split evenly across leases holding the `gpu` lock.
 	dir := t.TempDir()
 	wall := 1_800_000_000.0

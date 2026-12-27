@@ -16,6 +16,7 @@ func seedPeaks(f *fixture, label string, peaks ...int64) {
 }
 
 func TestRequestFarAbovePeakIsWarnedWithASuggestedSize(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	seedPeaks(f, "sizing", 3*GiB, 3*GiB, 3*GiB, 3*GiB, 4*GiB)
 	r := f.ask(1, m("label", "sizing", "mem", float64(12*GiB)))
@@ -39,6 +40,7 @@ func TestRequestFarAbovePeakIsWarnedWithASuggestedSize(t *testing.T) {
 }
 
 func TestPeakIsWhatAdmissionCountsWhileMemStaysTheCap(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.available = 24 * GiB
 	f.c.Tick()
@@ -62,6 +64,7 @@ func TestPeakIsWhatAdmissionCountsWhileMemStaysTheCap(t *testing.T) {
 }
 
 func TestAWaitingOversizedRequestIsToldItWouldStartAtItsPeak(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.available = 24 * GiB
 	f.c.Tick()

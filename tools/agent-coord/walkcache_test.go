@@ -10,6 +10,7 @@ import (
 // With the platform's own hooks, one tick's readings of a lease (CPU,
 // memory, run scopes, nested leases) share one walk of its process tree.
 func TestRealHooksShareOneTreeWalk(t *testing.T) {
+	t.Parallel()
 	c := newCoordinator(filepath.Join(t.TempDir(), "state.json"), Options{
 		Measure:  func() Sample { return Sample{Available: 64 * GiB} },
 		Capacity: func() (float64, int64) { return 8, 16 * GiB },
@@ -46,6 +47,7 @@ func TestRealHooksShareOneTreeWalk(t *testing.T) {
 
 // Injected fakes are left alone: no walk cache in the way.
 func TestInjectedTreeIsNotCached(t *testing.T) {
+	t.Parallel()
 	calls := 0
 	c := newCoordinator(filepath.Join(t.TempDir(), "state.json"), Options{
 		Measure:  func() Sample { return Sample{Available: 64 * GiB} },
@@ -64,6 +66,7 @@ func TestInjectedTreeIsNotCached(t *testing.T) {
 
 // Admission between ticks reuses the footprint the last reading measured.
 func TestAdmissionReusesRecentFootprints(t *testing.T) {
+	t.Parallel()
 	c := newCoordinator(filepath.Join(t.TempDir(), "state.json"), Options{
 		Measure:  func() Sample { return Sample{Available: 64 * GiB} },
 		Capacity: func() (float64, int64) { return 8, 16 * GiB },
@@ -95,6 +98,7 @@ func TestAdmissionReusesRecentFootprints(t *testing.T) {
 }
 
 func TestTreeCPUTelemetryNeverGoesBackWhenAChildLeavesTheTree(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.c.leaseCgroups = func(int, bool) map[string]bool { return map[string]bool{} }
 	r := f.ask(1)

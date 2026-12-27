@@ -160,6 +160,7 @@ func richLayoutTestModel(now int64) *tuiModel {
 
 // P0-1: Non-replacing stacked boxes on 4:Quotas, 2:Usage, 5:Jobs.
 func TestTuiLayout_P0_1_NonReplacingStackedBoxes(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC).Unix()
 
 	// 1. 4:Quotas at 160x48 with Quota Details open MUST ALSO show Org & Extra Credits!
@@ -215,6 +216,7 @@ func TestTuiLayout_P0_1_NonReplacingStackedBoxes(t *testing.T) {
 
 // P0-2 + P2-4: Unified vertical scrolling & multi-region mouse hit-testing across all tabs & Help.
 func TestTuiLayout_P0_2_And_P2_4_UnifiedScrollAndMultiRegionMouse(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC).Unix()
 	m := richLayoutTestModel(now)
 
@@ -294,6 +296,7 @@ func TestTuiLayout_P0_2_And_P2_4_UnifiedScrollAndMultiRegionMouse(t *testing.T) 
 
 // P1-1: 2:Usage TOK_COST never clips at 76..100 cols (especially 90x26).
 func TestTuiLayout_P1_1_UsageEstCostNoClip(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC).Unix()
 	m := richLayoutTestModel(now)
 	m.tab = tuiTabUsage
@@ -309,6 +312,7 @@ func TestTuiLayout_P1_1_UsageEstCostNoClip(t *testing.T) {
 
 // P1-2: 3:Sessions +N subagent count never corrupted at 36x20 or 44x24.
 func TestTuiLayout_P1_2_SessionsSubagentCountIntact(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC).Unix()
 	m := richLayoutTestModel(now)
 	m.tab = tuiTabSessions
@@ -328,6 +332,7 @@ func TestTuiLayout_P1_2_SessionsSubagentCountIntact(t *testing.T) {
 
 // P1-3: ?:Help fits unclipped at 132x24 with bottom border & documents b:bedside.
 func TestTuiLayout_P1_3_HelpUnclippedAndDocumentsBedside(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC).Unix()
 	m := richLayoutTestModel(now)
 	m.showHelp = true
@@ -341,6 +346,7 @@ func TestTuiLayout_P1_3_HelpUnclippedAndDocumentsBedside(t *testing.T) {
 
 // P1-4: 1:Overview stale cache banner does not evict 5th quota provider (copilot).
 func TestTuiLayout_P1_4_OverviewStaleDoesNotEvict5thProvider(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC).Unix()
 	m := richLayoutTestModel(now)
 	m.tab = tuiTabOverview
@@ -366,6 +372,7 @@ func TestTuiLayout_P1_4_OverviewStaleDoesNotEvict5thProvider(t *testing.T) {
 
 // P1-5: Compact currency header (never "used $8"), wrapped detail drawers, wrapped JobView footer.
 func TestTuiLayout_P1_5_SafeNumericHeaderAndWrappedDrawers(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC).Unix()
 
 	// 1. tuiSafeRightNote never cuts mid-number.
@@ -418,6 +425,7 @@ func TestTuiLayout_P1_5_SafeNumericHeaderAndWrappedDrawers(t *testing.T) {
 
 // P2-1, P2-2, P2-3, P2-5, P2-6 polish & interaction verifications.
 func TestTuiLayout_P2_Fixes(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC).Unix()
 	m := richLayoutTestModel(now)
 
@@ -530,6 +538,7 @@ func TestTuiLayout_P2_Fixes(t *testing.T) {
 
 // Geometry & border integrity matrix across all 5 audit viewports, all tabs, Help, color, and privacy.
 func TestTuiLayout_AllViewportsGeometryAndBorders(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC).Unix()
 	viewports := [][2]int{{160, 48}, {132, 24}, {90, 26}, {44, 24}, {36, 20}}
 

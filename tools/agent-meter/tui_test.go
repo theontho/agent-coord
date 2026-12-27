@@ -123,6 +123,7 @@ func sampleTuiModel(now int64) *tuiModel {
 }
 
 func TestTuiRenderAllTabsWideAndNarrow(t *testing.T) {
+	t.Parallel()
 	now := time.Now().Unix()
 	sizes := [][2]int{{140, 38}, {80, 24}, {60, 22}, {42, 28}, {36, 20}}
 	for _, sz := range sizes {
@@ -151,6 +152,7 @@ func TestTuiRenderAllTabsWideAndNarrow(t *testing.T) {
 }
 
 func TestTuiKeyNavigationAndToggles(t *testing.T) {
+	t.Parallel()
 	m := sampleTuiModel(time.Now().Unix())
 
 	// Tab 2 (Usage by agent): Enter drills down into that agent's models; Esc backs out.
@@ -307,6 +309,7 @@ func TestTuiDumpCLI(t *testing.T) {
 }
 
 func TestTuiDevBuildBar(t *testing.T) {
+	t.Parallel()
 	now := time.Now().Unix()
 
 	// Release build has no dev bar.
@@ -476,6 +479,7 @@ func TestDevBannerParseAndAgeFormatting(t *testing.T) {
 }
 
 func TestTuiDevBannerLocalTimeAndLiveAge(t *testing.T) {
+	t.Parallel()
 	pst := time.FixedZone("PST", -8*3600)
 	built := time.Date(2026, 12, 15, 5, 55, 7, 0, time.UTC)
 	now1 := built.Add(time.Hour + 35*time.Minute) // 2026-12-15T07:30:07Z
@@ -570,6 +574,7 @@ func TestTuiDevBannerLocalTimeAndLiveAge(t *testing.T) {
 }
 
 func TestTuiWideNoUnnecessaryTruncation(t *testing.T) {
+	t.Parallel()
 	now := time.Now().Unix()
 	m := sampleTuiModel(now)
 	m.snap.host = "MacBookPro.localdomain"
@@ -590,6 +595,7 @@ func TestTuiWideNoUnnecessaryTruncation(t *testing.T) {
 }
 
 func TestTuiLoadingStatesNeverShowFakeEmpty(t *testing.T) {
+	t.Parallel()
 	m := newTuiModel(&Args{}, &ElasticConfig{})
 	// Isolate unit test fixtures from the host's personal [fleet] config.toml.
 	m.fleetPeers = []string{"local"}
@@ -619,6 +625,7 @@ func TestTuiLoadingStatesNeverShowFakeEmpty(t *testing.T) {
 }
 
 func TestTuiOrgCreditsAndSessionsNoUnneededTruncation(t *testing.T) {
+	t.Parallel()
 	now := time.Now().Unix()
 	m := sampleTuiModel(now)
 	m.snap.orgCredits = &OrgCreditReport{
@@ -653,6 +660,7 @@ func TestTuiOrgCreditsAndSessionsNoUnneededTruncation(t *testing.T) {
 }
 
 func TestTuiFooterShowsFleetAndDropsBedsideParityAndJobViewOpens(t *testing.T) {
+	t.Parallel()
 	now := time.Now().Unix()
 	m := sampleTuiModel(now)
 	m.fleetPeers = []string{"local", "lin-big-omarchy"}
@@ -694,6 +702,7 @@ func TestTuiFooterShowsFleetAndDropsBedsideParityAndJobViewOpens(t *testing.T) {
 }
 
 func TestTuiStaleQuotaWhileLoadingShowsLoadingNotLiveBars(t *testing.T) {
+	t.Parallel()
 	now := time.Now().Unix()
 	m := sampleTuiModel(now)
 	m.snap.quotaAt = now - (2*3600 + 25*60) // 2h25m old (stale > 5m TTL)
@@ -779,6 +788,7 @@ func TestTuiStaleQuotaWhileLoadingShowsLoadingNotLiveBars(t *testing.T) {
 }
 
 func TestTuiApplyFleetSnapshotEmptyAndRemotePriced(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC).Unix()
 	today := time.Unix(now, 0).Format("2006-01-02")
 	localCost := 99.50
@@ -835,6 +845,7 @@ func TestTuiApplyFleetSnapshotEmptyAndRemotePriced(t *testing.T) {
 }
 
 func TestTuiIndependentRefreshScheduling(t *testing.T) {
+	t.Parallel()
 	now := int64(1797222000)
 	m := sampleTuiModel(now)
 	// Quotas are fresh (30s old), while provider status and org credits are missing.

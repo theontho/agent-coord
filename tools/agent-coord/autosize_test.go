@@ -9,6 +9,7 @@ import (
 )
 
 func TestLabelKinds(t *testing.T) {
+	t.Parallel()
 	for label, want := range map[string]string{
 		"PR 2750 linux cert": "PR # linux cert", "bench 3f9c2ab": "bench #", "go test": "go test",
 		"deadbeef": "deadbeef", "feedback loop": "feedback loop", "2750": "2750", "wt-12-r3": "wt-#-r#",
@@ -25,6 +26,7 @@ func sizedRun(label string, gib, cores float64, at float64) map[string]any {
 }
 
 func TestLabelsThatDifferInNumbersShareTheirHistory(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.c.loadSamples()
 	for i, label := range []string{"PR 1 cert", "PR 2 cert", "PR 3 cert", "PR 4 cert", "PR 5 cert"} {
@@ -66,6 +68,7 @@ func TestLabelsThatDifferInNumbersShareTheirHistory(t *testing.T) {
 }
 
 func TestSizesAreChosenFromWhatIsKnown(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	size := func(label, repo string) reply {
 		return f.c.Handle(m("op", "size", "agent", "b", "label", label, "repo", repo))
@@ -120,6 +123,7 @@ func TestCheckWithoutSizesAsksForThem(t *testing.T) {
 }
 
 func TestHostSamplesOnceAMinute(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.clock.freeze(1e6)
 	f.clock.freezeMono(100)
@@ -145,6 +149,7 @@ func TestHostSamplesOnceAMinute(t *testing.T) {
 }
 
 func TestHoldersHearOfWaitersOncePerInterval(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.clock.freeze(1e6)
 	f.ask(8, m("agent", "holder"))

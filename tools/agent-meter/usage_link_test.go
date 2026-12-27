@@ -10,6 +10,7 @@ import (
 )
 
 func TestBedsideDatasetReadMergeAndCompare(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	bdir := filepath.Join(dir, "bedside", "agents")
 	if err := os.MkdirAll(bdir, 0o755); err != nil {
@@ -84,6 +85,7 @@ func TestBedsideDatasetReadMergeAndCompare(t *testing.T) {
 }
 
 func TestLinkedSessionsSubagentsCoordJobsAndPRCoord(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	now := int64(1797200000)
 	tsISO := "2026-12-13T21:00:00Z"
