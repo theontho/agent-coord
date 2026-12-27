@@ -744,7 +744,7 @@ const certHostProbeConcurrency = 8
 // configured (checkCertHosts).
 func certHostStates(ctx context.Context, slots []string) iter.Seq2[string, string] {
 	return func(yield func(string, string) bool) {
-		if len(slots) == 0 {
+		if len(slots) == 0 || ctx.Err() != nil {
 			return
 		}
 		controller := readCoordStatus(ctx, "")
@@ -819,20 +819,20 @@ func certHostStates(ctx context.Context, slots []string) iter.Seq2[string, strin
 					for idx := range jobs {
 						sp := probes[idx]
 						st := sp.initialState
-						if probeCtx.Err() == nil {
-							if sp.agentCoord {
-								remoteStatus, reachable := readRemoteCoordStatus(probeCtx, sp.key)
-								if !reachable {
-									st = "offline"
-								} else {
-									remoteState := certReservation(remoteStatus, sp.workerNames, true, threshold)
-									if remoteState == "reserved" || st == "" {
-										st = remoteState
-									}
-								}
-							} else if !hostReachable(probeCtx, sp.key) {
+						if probeCtx.Err() != nil {
+							st = "offline"
+						} else if sp.agentCoord {
+							remoteStatus, reachable := readRemoteCoordStatus(probeCtx, sp.key)
+							if !reachable {
 								st = "offline"
+							} else {
+								remoteState := certReservation(remoteStatus, sp.workerNames, true, threshold)
+								if remoteState == "reserved" || st == "" {
+									st = remoteState
+								}
 							}
+						} else if !hostReachable(probeCtx, sp.key) {
+							st = "offline"
 						}
 						results[idx] = st
 						close(ready[idx])
@@ -842,7 +842,14 @@ func certHostStates(ctx context.Context, slots []string) iter.Seq2[string, strin
 		}
 
 		for i, sp := range probes {
-			<-ready[i]
+			select {
+			case <-ready[i]:
+			case <-ctx.Done():
+				return
+			}
+			if ctx.Err() != nil {
+				return
+			}
 			if !yield(sp.key, results[i]) {
 				return
 			}

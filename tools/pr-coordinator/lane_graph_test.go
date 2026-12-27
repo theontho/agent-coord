@@ -109,7 +109,7 @@ func TestLaneAcquireConflictPauseExpiryAndWorktreeRef(t *testing.T) {
 		t.Fatalf("conflicting lane --try: got %+v, want exit 3", r)
 	}
 	if !usedWorktreeHead {
-		t.Fatal("expected laneRef to check train worktree HEAD")
+		t.Fatal("expected laneResolveRef to check train worktree HEAD")
 	}
 	sim := c.ReadFile(c.DataPath("locks", "lane-sim-11.txt"))
 	if !strings.Contains(sim, "Blocked by #10") || !strings.Contains(sim, "generated.txt") {

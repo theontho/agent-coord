@@ -263,11 +263,8 @@ func (g *GitHub) windowWithSem(ctx context.Context, path, key, parameter string,
 			}
 		}()
 		wg.Wait()
-		if err1 != nil {
-			return nil, err1
-		}
-		if err2 != nil {
-			return nil, err2
+		if err := firstPoolErr(ctx, err1, err2); err != nil {
+			return nil, err
 		}
 		return append(first, second...), nil
 	}
@@ -311,10 +308,14 @@ func (g *GitHub) windowWithSem(ctx context.Context, path, key, parameter string,
 			}(number)
 		}
 		wg.Wait()
+		pageErrs := make([]error, len(extra))
+		for i, res := range extra {
+			pageErrs[i] = res.err
+		}
+		if err := firstPoolErr(ctx, pageErrs...); err != nil {
+			return nil, err
+		}
 		for _, res := range extra {
-			if res.err != nil {
-				return nil, res.err
-			}
 			rows = append(rows, res.rows...)
 		}
 	}
@@ -468,10 +469,14 @@ func (g *GitHub) Timelines(ctx context.Context, numbers []int) (map[int]*prTimel
 		}()
 	}
 	wg.Wait()
+	tlErrs := make([]error, len(chunks))
+	for i, res := range results {
+		tlErrs[i] = res.err
+	}
+	if err := firstPoolErr(ctx, tlErrs...); err != nil {
+		return nil, err
+	}
 	for _, res := range results {
-		if res.err != nil {
-			return nil, res.err
-		}
 		maps.Copy(output, res.prs)
 	}
 	return output, nil
@@ -546,11 +551,11 @@ func (g *GitHub) Collect(ctx context.Context, lo, hi int, certs map[int][]effici
 	}
 	wg.Wait()
 
+	if err := firstPoolErr(ctx, append(slices.Clone(dayErrs), searchErrs...)...); err != nil {
+		return nil, err
+	}
 	var runs []effRun
 	for i := range days {
-		if dayErrs[i] != nil {
-			return nil, dayErrs[i]
-		}
 		runs = append(runs, dayRuns[i]...)
 	}
 	numbers := map[int]bool{}
@@ -558,9 +563,6 @@ func (g *GitHub) Collect(ctx context.Context, lo, hi int, certs map[int][]effici
 		numbers[n] = true
 	}
 	for i := range qualifiers {
-		if searchErrs[i] != nil {
-			return nil, searchErrs[i]
-		}
 		for _, item := range searchItems[i] {
 			numbers[item.Number] = true
 		}

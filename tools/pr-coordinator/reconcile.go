@@ -185,11 +185,15 @@ func reconcile(ctx context.Context) error {
 	}
 	wg.Wait()
 
+	shaErrs := make([]error, len(uniqueSHAs))
+	for i := range uniqueSHAs {
+		shaErrs[i] = shaResults[i].err
+	}
+	if err := firstPoolErr(ctx, shaErrs...); err != nil {
+		return err
+	}
 	statusesBySHA := make(map[string][]certStatus, len(uniqueSHAs))
 	for i, sha := range uniqueSHAs {
-		if shaResults[i].err != nil {
-			return shaResults[i].err
-		}
 		statusesBySHA[sha] = shaResults[i].statuses
 	}
 

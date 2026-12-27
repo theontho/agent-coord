@@ -1163,29 +1163,29 @@ func trainMainConclusions(ctx context.Context, tip string, names []string, stop 
 	// avoid excess calls while deeper histories finish in ~1-2 RTTs.
 	waveSize := 4
 	for offset := 0; offset < len(shas) && missing(); {
+		if githubPause() > 0 {
+			return nil, &unavailableError{"github-unavailable", errors.New("GitHub rate limit pause active")}
+		}
 		end := min(offset+waveSize, len(shas))
 		wave := shas[offset:end]
 		offset = end
 		waveSize = 8
 		results := make([]shaResult, len(wave))
-		waveCtx, cancelWave := context.WithCancel(ctx)
 		var wg sync.WaitGroup
 		for i, sha := range wave {
 			wg.Add(1)
 			go func(idx int, sha string) {
 				defer wg.Done()
 				var pages []checkRunPage
-				ok, err := trainGhJSON(waveCtx, &pages, "api", fmt.Sprintf("repos/%s/commits/%s/check-runs?per_page=100&filter=latest", P.Repo, sha), "--paginate", "--slurp")
+				ok, err := trainGhJSON(ctx, &pages, "api", fmt.Sprintf("repos/%s/commits/%s/check-runs?per_page=100&filter=latest", P.Repo, sha), "--paginate", "--slurp")
 				if err != nil {
 					results[idx].err = err
-					cancelWave()
 					return
 				}
 				results[idx] = shaResult{pages: pages, ok: ok}
 			}(i, sha)
 		}
 		wg.Wait()
-		cancelWave()
 		for _, res := range results {
 			if res.err != nil {
 				return nil, res.err
@@ -1273,11 +1273,8 @@ func trainFixedOnMain(ctx context.Context, head string, rows []CheckRow) ([]stri
 		}
 	}()
 	wg.Wait()
-	if beforeErr != nil {
-		return nil, beforeErr
-	}
-	if afterErr != nil {
-		return nil, afterErr
+	if err := firstPoolErr(ctx, beforeErr, afterErr); err != nil {
+		return nil, err
 	}
 	for _, name := range names {
 		if !trainFailed(before[name]) || after[name] != "success" {

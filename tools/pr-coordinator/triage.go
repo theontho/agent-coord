@@ -7,11 +7,13 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
@@ -178,6 +180,7 @@ type triageStackCache struct {
 	mu     sync.Mutex
 	known  map[int]bool
 	values map[int]*TriageStack
+	paused atomic.Bool
 }
 
 func newTriageStackCache() *triageStackCache {
@@ -207,6 +210,9 @@ func (c *triageStackCache) lookup(ctx context.Context, n int) *TriageStack {
 	if s, ok := c.get(n); ok {
 		return s
 	}
+	if c.paused.Load() || githubPause() > 0 {
+		return &TriageStack{Unknown: true}
+	}
 	number, row, err := stackMembershipRow(ctx, n)
 	if err == nil && number == 0 {
 		c.set(n, nil)
@@ -217,6 +223,10 @@ func (c *triageStackCache) lookup(ctx context.Context, n int) *TriageStack {
 		found, err = stackParse(row, number, n)
 	}
 	if err != nil {
+		lower := strings.ToLower(err.Error())
+		if strings.Contains(lower, "rate limit") || strings.Contains(err.Error(), "HTTP 429") {
+			c.paused.Store(true)
+		}
 		return &TriageStack{Unknown: true}
 	}
 	c.mu.Lock()
@@ -262,23 +272,6 @@ func (c *triageStackCache) lookupNumber(ctx context.Context, n int) (int, error)
 	return number, nil
 }
 
-// triageStack looks up the PR's native stack; a failed lookup is an
-// unknown stack.
-func triageStack(ctx context.Context, n int) *TriageStack {
-	number, row, err := stackMembershipRow(ctx, n)
-	if err == nil && number == 0 {
-		return nil
-	}
-	var found *Stack
-	if err == nil {
-		found, err = stackParse(row, number, n)
-	}
-	if err != nil {
-		return &TriageStack{Unknown: true}
-	}
-	return &TriageStack{Number: found.Number, Position: found.Position, Size: len(found.Members)}
-}
-
 // triageRows reads the PRs' landing state, triageBatch per query, using
 // bounded concurrent GraphQL chunks and deduplicated parallel stack lookups.
 func triageRows(ctx context.Context, numbers []int) ([]*TriageRow, error) {
@@ -310,6 +303,11 @@ func triageRows(ctx context.Context, numbers []int) ([]*TriageRow, error) {
 					chunkResults[idx].err = err
 					continue
 				}
+				if githubPause() > 0 {
+					chunkResults[idx].err = &unavailableError{"github-unavailable", errors.New("GitHub rate limit pause active")}
+					cancelGQL()
+					continue
+				}
 				chunk := chunks[idx]
 				out, err := triageGh("api", "graphql", "-f", "query="+triageQ(chunk))
 				if err != nil {
@@ -333,11 +331,15 @@ func triageRows(ctx context.Context, numbers []int) ([]*TriageRow, error) {
 	}
 	gqlWG.Wait()
 
+	chunkErrs := make([]error, len(chunks))
+	for idx := range chunks {
+		chunkErrs[idx] = chunkResults[idx].err
+	}
+	if err := firstPoolErr(ctx, chunkErrs...); err != nil {
+		return nil, err
+	}
 	prs := make([]*triagePR, 0, len(numbers))
 	for idx, chunk := range chunks {
-		if chunkResults[idx].err != nil {
-			return nil, chunkResults[idx].err
-		}
 		for _, n := range chunk {
 			d := chunkResults[idx].repo[fmt.Sprintf("p%d", n)]
 			if d == nil {
@@ -363,6 +365,14 @@ func triageRows(ctx context.Context, numbers []int) ([]*TriageRow, error) {
 				if ctx.Err() != nil {
 					return
 				}
+				if s, ok := cache.get(numbers[i]); ok {
+					stacks[i] = s
+					continue
+				}
+				if cache.paused.Load() || githubPause() > 0 {
+					stacks[i] = &TriageStack{Unknown: true}
+					continue
+				}
 				stacks[i] = cache.lookup(ctx, numbers[i])
 			}
 		}(lo, hi)
@@ -377,11 +387,6 @@ func triageRows(ctx context.Context, numbers []int) ([]*TriageRow, error) {
 		rows[i] = triageRowWithStack(n, prs[i], stacks[i])
 	}
 	return rows, nil
-}
-
-// triageRow is the row of one PR of a query's reply.
-func triageRow(ctx context.Context, n int, d *triagePR) *TriageRow {
-	return triageRowWithStack(n, d, triageStack(ctx, n))
 }
 
 func triageRowWithStack(n int, d *triagePR, stack *TriageStack) *TriageRow {

@@ -102,15 +102,6 @@ func laneFetchRefs(ctx context.Context, numbers []int) error {
 	return err
 }
 
-// laneRef fetches the PR's published head and returns it, or the train
-// worktree's head when that builds on it.
-func laneRef(ctx context.Context, number int, worktrees map[int]string) (string, error) {
-	if err := laneFetchRefs(ctx, []int{number}); err != nil {
-		return "", err
-	}
-	return laneResolveRef(ctx, number, worktrees)
-}
-
 func laneOpenPr(ctx context.Context, number int) (bool, error) {
 	var pr struct {
 		State string `json:"state"`
@@ -186,6 +177,11 @@ func laneOpenPRs(ctx context.Context, numbers []int) (map[int]bool, error) {
 						results[i].err = err
 						continue
 					}
+					if githubPause() > 0 {
+						results[i].err = &unavailableError{"github-unavailable", errors.New("GitHub rate limit pause active")}
+						cancel()
+						continue
+					}
 					open, err := laneOpenPr(fbCtx, fallback[i])
 					if err != nil {
 						results[i].err = err
@@ -197,10 +193,14 @@ func laneOpenPRs(ctx context.Context, numbers []int) (map[int]bool, error) {
 			}()
 		}
 		wg.Wait()
+		fbErrs := make([]error, len(fallback))
+		for i := range fallback {
+			fbErrs[i] = results[i].err
+		}
+		if err := firstPoolErr(ctx, fbErrs...); err != nil {
+			return nil, err
+		}
 		for i, n := range fallback {
-			if results[i].err != nil {
-				return nil, results[i].err
-			}
 			out[n] = results[i].open
 		}
 	}
@@ -392,10 +392,14 @@ func laneAcquire(ctx context.Context, number int) (bool, error) {
 			}()
 		}
 		wg.Wait()
+		touchErrs := make([]error, len(candidates))
+		for i := range candidates {
+			touchErrs[i] = touchResults[i].err
+		}
+		if err := firstPoolErr(ctx, touchErrs...); err != nil {
+			return false, err
+		}
 		for i, n := range candidates {
-			if touchResults[i].err != nil {
-				return false, touchResults[i].err
-			}
 			if touchResults[i].touches {
 				others = append(others, n)
 			}
@@ -462,11 +466,15 @@ func laneAcquire(ctx context.Context, number int) (bool, error) {
 			}()
 		}
 		wg.Wait()
+		mergeErrs := make([]error, len(others))
+		for i := range others {
+			mergeErrs[i] = mergeResults[i].err
+		}
+		if err := firstPoolErr(ctx, mergeErrs...); err != nil {
+			return false, err
+		}
 		// Inspect in deterministic order so the first blocker always wins.
 		for i, n := range others {
-			if mergeResults[i].err != nil {
-				return false, mergeResults[i].err
-			}
 			merge := mergeResults[i].proc
 			if merge.Code != 0 {
 				report := fmt.Sprintf("Blocked by #%d\n%s%s", n, merge.Stdout, merge.Stderr)

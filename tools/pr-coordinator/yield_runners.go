@@ -70,10 +70,6 @@ type runJob struct {
 	CreatedAt  string   `json:"created_at"`
 }
 
-func yieldRunnersLog(_ context.Context, msg string) error {
-	return appendLogsInProcess(msg)
-}
-
 func yieldRunnersOsOf(job *runJob) string {
 	text := strings.ToLower(strings.Join(job.Labels, " "))
 	for _, kv := range [][2]string{{"macos", "macOS"}, {"windows", "Windows"}, {"arm", "Linux ARM"}, {"ubuntu", "Linux"}, {"linux", "Linux"}} {
@@ -256,10 +252,14 @@ func yieldRunners(ctx context.Context) error {
 	var agentUnstarted []workflowRun
 	runsJobs := make([]yieldRunJobs, 0, len(runs))
 	grace := P.Cfg.Landing.YieldGraceMinutes
+	jobErrs := make([]error, len(runs))
+	for i := range runs {
+		jobErrs[i] = jobResults[i].err
+	}
+	if err := firstPoolErr(ctx, jobErrs...); err != nil {
+		return err
+	}
 	for i, run := range runs {
-		if jobResults[i].err != nil {
-			return jobResults[i].err
-		}
 		jobs := jobResults[i].jobs
 		runsJobs = append(runsJobs, yieldRunJobs{run, jobs})
 		branch := run.HeadBranch
@@ -320,9 +320,12 @@ func yieldRunners(ctx context.Context) error {
 		}
 		type cancelRes struct {
 			ok  bool
+			at  string
 			err error
 		}
 		cancelResults := make([]cancelRes, len(toCancel))
+		var persistMu sync.Mutex
+		var writeErr error
 		if len(toCancel) > 0 {
 			cancelCtx, stopCancel := context.WithCancel(ctx)
 			defer stopCancel()
@@ -353,29 +356,48 @@ func yieldRunners(ctx context.Context) error {
 							stopCancel()
 							continue
 						}
-						cancelResults[i].ok = r.Code == 0
+						if r.Code == 0 {
+							at := Strftime("%H:%M", app.Clock.Now())
+							persistMu.Lock()
+							cancelResults[i].ok = true
+							cancelResults[i].at = at
+							if writeErr == nil {
+								snapshot := make([]yieldCancelled, len(cancelled), len(cancelled)+len(toCancel))
+								copy(snapshot, cancelled)
+								for j, run := range toCancel {
+									if cancelResults[j].ok {
+										snapshot = append(snapshot, yieldCancelled{ID: run.ID, Branch: run.HeadBranch, SHA: run.HeadSHA, At: cancelResults[j].at})
+									}
+								}
+								writeErr = state.WriteJSON(yieldRunnersCancelled(), nonNilSlice(snapshot))
+							}
+							persistMu.Unlock()
+						}
 					}
 				}()
 			}
 			wg.Wait()
 		}
-		at := Strftime("%H:%M", app.Clock.Now())
-		var firstErr error
+		cancelErrs := make([]error, len(toCancel))
 		for i, run := range toCancel {
 			if cancelResults[i].ok {
-				cancelled = append(cancelled, yieldCancelled{ID: run.ID, Branch: run.HeadBranch, SHA: run.HeadSHA, At: at})
+				cancelled = append(cancelled, yieldCancelled{ID: run.ID, Branch: run.HeadBranch, SHA: run.HeadSHA, At: cancelResults[i].at})
 				logs = append(logs, fmt.Sprintf("yield: cancelled unstarted agent run %s (%s)", run.id(), run.HeadBranch))
-			} else if cancelResults[i].err != nil && firstErr == nil {
-				firstErr = cancelResults[i].err
 			}
+			cancelErrs[i] = cancelResults[i].err
 		}
-		if err := state.WriteJSON(yieldRunnersCancelled(), nonNilSlice(cancelled)); err != nil {
-			return err
+		if len(toCancel) == 0 {
+			if err := state.WriteJSON(yieldRunnersCancelled(), nonNilSlice(cancelled)); err != nil {
+				return err
+			}
 		}
 		if err := appendLogsInProcess(logs...); err != nil {
 			return err
 		}
-		return firstErr
+		if writeErr != nil {
+			return writeErr
+		}
+		return firstPoolErr(ctx, cancelErrs...)
 	}
 	if !Exists(yieldRunnersYield()) && len(cancelled) == 0 {
 		return nil
@@ -456,7 +478,7 @@ func yieldRunners(ctx context.Context) error {
 		wg.Wait()
 	}
 	remaining, retried := []yieldCancelled{}, 0
-	var firstErr error
+	recErrs := make([]error, len(cancelled))
 	for i, c := range cancelled {
 		res := recoverResults[i]
 		if res.keep {
@@ -465,9 +487,7 @@ func yieldRunners(ctx context.Context) error {
 		if res.retried {
 			retried++
 		}
-		if res.err != nil && firstErr == nil {
-			firstErr = res.err
-		}
+		recErrs[i] = res.err
 	}
 	if err := state.WriteJSON(yieldRunnersCancelled(), remaining); err != nil {
 		return err
@@ -477,7 +497,7 @@ func yieldRunners(ctx context.Context) error {
 			return err
 		}
 	}
-	return firstErr
+	return firstPoolErr(ctx, recErrs...)
 }
 
 // Data files this area writes (migrated by migrate-data).

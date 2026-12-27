@@ -97,10 +97,6 @@ func cancelStaleDecode(ctx context.Context, v any, argv []string) error {
 	return nil
 }
 
-func cancelStaleLog(_ context.Context, msg string) error {
-	return appendLogsInProcess(msg)
-}
-
 func cancelStaleMain(args []string) int {
 	ctx, stop := signalContext()
 	defer stop()
@@ -211,16 +207,15 @@ func cancelStale(ctx context.Context) error {
 		wg.Wait()
 	}
 	var logs []string
-	var cancelErr error
+	cancelErrs := make([]error, len(staleRuns))
 	for i, t := range staleRuns {
 		if cancelResults[i].ok {
 			logs = append(logs, fmt.Sprintf("stale: cancelled run %s (%s) for #%d old head %s",
 				t.run.id(), t.run.Name, t.pr, t.run.HeadSHA[:min(9, len(t.run.HeadSHA))]))
-		} else if cancelResults[i].err != nil && cancelErr == nil {
-			cancelErr = cancelResults[i].err
 		}
+		cancelErrs[i] = cancelResults[i].err
 	}
-	if cancelErr != nil {
+	if cancelErr := firstPoolErr(ctx, cancelErrs...); cancelErr != nil {
 		_ = appendLogsInProcess(logs...)
 		return cancelErr
 	}

@@ -323,20 +323,20 @@ func collectHostsMain(args []string) int {
 					var result *state.Host
 					switch {
 					case host.AgentCoord:
+						var sshUnreachable bool
 						if ssh := P.SSH(key); len(ssh) > 0 {
-							var sshUnreachable bool
 							result, sshUnreachable = collectHostsLeasesDetailed(ctx, ssh)
-							if !result.Reachable && host.ProcessProbe != "" {
-								diffSSH := host.ProcessProbeSSH != "" && host.ProcessProbeSSH != host.SSH
-								if !sshUnreachable || diffSSH {
-									probe := collectHostsProcessProbe(key, host.ProcessProbe, 5)
-									probe.ActivityKnown = new(false)
-									result = probe
-								}
-							}
 						} else {
 							<-controllerDone
 							result = controller
+						}
+						if (result == nil || !result.Reachable) && host.ProcessProbe != "" {
+							diffSSH := host.ProcessProbeSSH != "" && host.ProcessProbeSSH != host.SSH
+							if !sshUnreachable || diffSSH {
+								probe := collectHostsProcessProbe(key, host.ProcessProbe, 5)
+								probe.ActivityKnown = new(false)
+								result = probe
+							}
 						}
 					case host.ProcessProbe != "":
 						result = collectHostsProcessProbe(key, host.ProcessProbe, 40)

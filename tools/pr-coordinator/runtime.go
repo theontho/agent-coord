@@ -555,3 +555,21 @@ func parse4Digits(s string) (int, bool) {
 	}
 	return hi*100 + lo, true
 }
+
+// firstPoolErr returns the first non-nil error from errs, preferring root errors
+// over synthetic context.Canceled from sibling cancellation when parentCtx is still active.
+func firstPoolErr(parentCtx context.Context, errs ...error) error {
+	var fallback error
+	for _, err := range errs {
+		if err == nil {
+			continue
+		}
+		if fallback == nil {
+			fallback = err
+		}
+		if parentCtx.Err() != nil || !errors.Is(err, context.Canceled) {
+			return err
+		}
+	}
+	return fallback
+}

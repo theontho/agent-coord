@@ -644,18 +644,9 @@ func Benchmark10WHEfficiencyGitHub(b *testing.B) {
 			pageNum = 1
 		}
 		if strings.HasPrefix(path, "search/issues") {
-			// 120 items across 2 pages (PRs 1..60 + 61..120 -> keep 60 unique PRs across both qualifiers)
-			qual := 0
-			if strings.Contains(q.Get("q"), "updated:") {
-				qual = 1
-			}
+			// 105 items across 2 pages (numbers 1..105).
 			var items []map[string]int
 			if pageNum == 1 {
-				for i := range 100 {
-					items = append(items, map[string]int{"number": 1 + (i % 60) + qual*0})
-				}
-				// Unique IDs needed so len(ids) == total_count!
-				items = nil
 				for i := range 100 {
 					items = append(items, map[string]int{"number": 1 + i})
 				}
@@ -1791,4 +1782,217 @@ func Test10WHConstrainedGOMAXPROCS1(t *testing.T) {
 	t.Run("LoopsSupervise", Test10WHLoopsSuperviseBatchFailClosedAndCollectParallel)
 	t.Run("LaneAcquire", Test10WHLaneAcquireDeterministicFirstBlocker)
 	t.Run("CertHostStates", Test10WHCertHostStatesCollapsedSSHOrderAndEarlyBreak)
+}
+
+func Test10WHCollectHostsLocalProcessProbeFallback(t *testing.T) {
+	pe := newPerfEnv(t, `
+[hosts.localbox]
+agent_coord = true
+process_probe = "ps aux"
+`)
+	pe.runner.Handle("agent-coord", Reply("", 1))
+	pe.runner.Handle("sh", func(inv *Invocation) int {
+		inv.Printf("120.0 05:00 build-worker\n0.4 0.3 0.2\n")
+		return 0
+	})
+	if code := collectHostsMain(nil); code != 0 {
+		t.Fatalf("collectHostsMain exited %d", code)
+	}
+	s, err := loadState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := s.Hosts["localbox"]
+	if h == nil || !h.Reachable || h.Activity() {
+		t.Fatalf("localbox = %+v, want Reachable=true with ActivityKnown=false", h)
+	}
+	if len(h.Leases) != 1 || h.Leases[0].Label != "build-worker" {
+		t.Fatalf("localbox leases = %+v, want build-worker from process_probe fallback", h.Leases)
+	}
+}
+
+func Test10WHCertHostStatesCancelledDoesNotYieldAvailable(t *testing.T) {
+	pe := newPerfEnv(t, `
+[hosts.a]
+ssh = "ssh-a"
+agent_coord = true
+slots = 1
+[hosts.b]
+ssh = "ssh-b"
+agent_coord = true
+slots = 1
+`)
+	pe.runner.Handle("agent-coord", Reply(`{}`, 0))
+	ctx, cancel := context.WithCancel(context.Background())
+	pe.runner.Handle("ssh", func(inv *Invocation) int {
+		cancel()
+		sleepCtx(inv.Ctx, 20*time.Millisecond)
+		inv.Printf(`{}`)
+		return 0
+	})
+
+	var yielded []string
+	for key, st := range certHostStates(ctx, []string{"a", "b"}) {
+		yielded = append(yielded, key+":"+st)
+	}
+	if len(yielded) != 0 {
+		t.Fatalf("cancelled certHostStates yielded %v, want empty (never yield unprobed availability)", yielded)
+	}
+}
+
+func Test10WHTrainMainConclusionsSpeculativeOlderFailureDoesNotCancelNewer(t *testing.T) {
+	pe := newPerfEnv(t, "")
+	pe.project.Cfg.Landing.MainHistoryCommits = 4
+	shas := []string{
+		"a" + strings.Repeat("0", 39),
+		"b" + strings.Repeat("0", 39),
+		"c" + strings.Repeat("0", 39),
+		"d" + strings.Repeat("0", 39),
+	}
+	pe.runner.Handle("git", func(inv *Invocation) int {
+		if inv.Has("rev-list") {
+			inv.Printf("%s\n", strings.Join(shas, "\n"))
+			return 0
+		}
+		return 1
+	})
+	pe.runner.Handle("gh", func(inv *Invocation) int {
+		path := inv.Args[2]
+		switch {
+		case strings.Contains(path, shas[0]):
+			// Newer commit takes slightly longer, supplies every check.
+			if !sleepCtx(inv.Ctx, 20*time.Millisecond) {
+				return ExitTimeout
+			}
+			inv.Printf(`[{"check_runs":[{"name":"unit","status":"completed","conclusion":"success"}]}]`)
+			return 0
+		case strings.Contains(path, shas[2]):
+			// Older speculative commit fails immediately with malformed JSON.
+			inv.Printf(`{not-json`)
+			return 0
+		default:
+			inv.Printf(`[{"check_runs":[]}]`)
+			return 0
+		}
+	})
+
+	found, err := trainMainConclusions(context.Background(), shas[0], []string{"unit"}, "")
+	if err != nil {
+		t.Fatalf("trainMainConclusions failed when older speculative commit failed: %v", err)
+	}
+	if found["unit"] != "success" {
+		t.Fatalf("found[unit] = %q, want success", found["unit"])
+	}
+}
+
+func Test10WHTriageRowsStopsStackQueriesOnRateLimitPause(t *testing.T) {
+	pe := newPerfEnv(t, "")
+	prNumRe := regexp.MustCompile(`p(\d+):pullRequest\(number:(\d+)\)`)
+	stackReqRe := regexp.MustCompile(`stacks\?pull_request=(\d+)`)
+
+	var stackCalls atomic.Int64
+	pe.runner.Handle("gh", func(inv *Invocation) int {
+		args := strings.Join(inv.Args, " ")
+		if inv.Prefix("api", "graphql") {
+			matches := prNumRe.FindAllStringSubmatch(args, -1)
+			var buf bytes.Buffer
+			buf.WriteString(`{"data":{"repository":{`)
+			for idx, m := range matches {
+				if idx > 0 {
+					buf.WriteByte(',')
+				}
+				n := m[2]
+				fmt.Fprintf(&buf, `"p%s":{"number":%s,"title":"PR %s","isDraft":false,"author":{"login":"owner"},"mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","headRefName":"br-%s","headRefOid":"%040s","reviewThreads":{"nodes":[]},"reviews":{"nodes":[]},"labels":{"nodes":[]},"closingIssuesReferences":{"nodes":[]},"commits":{"nodes":[]}}`, n, n, n, n, n)
+			}
+			buf.WriteString(`}}}`)
+			inv.Printf("%s", buf.String())
+			return 0
+		}
+		if stackReqRe.MatchString(args) {
+			stackCalls.Add(1)
+			inv.Errorf("gh: You have exceeded a secondary rate limit (HTTP 403)\n")
+			return 1
+		}
+		return 1
+	})
+
+	nums := make([]int, 24)
+	for i := range nums {
+		nums[i] = i + 1
+	}
+	rows, err := triageRows(context.Background(), nums)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls := stackCalls.Load(); calls > triageStackConcurrency {
+		t.Fatalf("stackCalls = %d after secondary rate limit, expected <= %d", calls, triageStackConcurrency)
+	}
+	for _, r := range rows {
+		if r.Stack == nil || !r.Stack.Unknown {
+			t.Fatalf("PR #%d must have explicit unknown stack after rate limit, got %+v", r.N, r.Stack)
+		}
+	}
+}
+
+func Test10WHYieldRunnersDurableCancelAndRootError(t *testing.T) {
+	pe := newPerfEnv(t, "")
+	now := pe.clock.Now().UTC().Truncate(time.Second)
+	oldCreated := now.Add(-15 * time.Minute).Format(time.RFC3339)
+	recentCreated := now.Add(-1 * time.Minute).Format(time.RFC3339)
+
+	var seenOnDisk atomic.Bool
+	pe.runner.Handle("gh", func(inv *Invocation) int {
+		switch {
+		case inv.Prefix("pr", "list"):
+			inv.Printf(`[
+				{"headRefName":"prio","headRefOid":"p1","labels":[{"name":"priority"}],"author":{"login":"collab"},"isCrossRepository":false},
+				{"headRefName":"a1","headRefOid":"s1","labels":[],"author":{"login":"owner"},"isCrossRepository":false},
+				{"headRefName":"a2","headRefOid":"s2","labels":[],"author":{"login":"owner"},"isCrossRepository":false}
+			]`)
+			return 0
+		case inv.Prefix("api") && strings.Contains(inv.Args[2], "status=queued"):
+			inv.Printf(`{"workflow_runs":[
+				{"id":10,"name":"CI","event":"pull_request","status":"queued","head_branch":"prio","head_sha":"p1","head_repository":{"full_name":"example/gadgets"}},
+				{"id":11,"name":"CI","event":"pull_request","status":"queued","head_branch":"a1","head_sha":"s1","head_repository":{"full_name":"example/gadgets"}},
+				{"id":12,"name":"CI","event":"pull_request","status":"queued","head_branch":"a2","head_sha":"s2","head_repository":{"full_name":"example/gadgets"}}
+			]}`)
+			return 0
+		case inv.Prefix("api") && strings.Contains(inv.Args[2], "status=in_progress"):
+			inv.Printf(`{"workflow_runs":[]}`)
+			return 0
+		case inv.Prefix("api") && strings.Contains(inv.Args[2], "/10/jobs"):
+			inv.Printf(`{"jobs":[{"name":"build","status":"queued","labels":["ubuntu-latest"],"created_at":%q}]}`, oldCreated)
+			return 0
+		case inv.Prefix("api") && strings.Contains(inv.Args[2], "/jobs"):
+			inv.Printf(`{"jobs":[{"name":"test","status":"queued","labels":["macos-14"],"created_at":%q}]}`, recentCreated)
+			return 0
+		case inv.Prefix("run", "cancel", "11"):
+			return 0
+		case inv.Prefix("run", "cancel", "12"):
+			// Wait briefly for run 11's cancellation to persist before returning timeout.
+			deadline := time.Now().Add(500 * time.Millisecond)
+			for time.Now().Before(deadline) {
+				var rows []yieldCancelled
+				if state.ReadJSON(yieldRunnersCancelled(), &rows) == nil && len(rows) == 1 && rows[0].ID == 11 {
+					seenOnDisk.Store(true)
+					break
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			return ExitTimeout
+		}
+		return 1
+	})
+
+	err := yieldRunners(context.Background())
+	if err == nil {
+		t.Fatal("expected yieldRunners to return error from stalled cancel")
+	}
+	if !seenOnDisk.Load() {
+		t.Fatal("expected run 11 to be durably persisted to yield_cancelled.json while run 12 was still running")
+	}
+	var rows []yieldCancelled
+	if rerr := state.ReadJSON(yieldRunnersCancelled(), &rows); rerr != nil || len(rows) != 1 || rows[0].ID != 11 {
+		t.Fatalf("yield_cancelled.json = %+v, err=%v; want [{ID:11}]", rows, rerr)
+	}
 }
