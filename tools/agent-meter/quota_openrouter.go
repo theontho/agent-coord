@@ -659,14 +659,14 @@ func fetchOpenRouterCredential(cred openRouterCredential, name string, now int64
 	if !keyOK && !creditsOK {
 		retryNext := false
 		switch {
-		case (keyReply.err == nil && (keyReply.code == http.StatusUnauthorized || keyReply.code == http.StatusForbidden)) ||
-			(creditsReply.err == nil && (creditsReply.code == http.StatusUnauthorized || creditsReply.code == http.StatusForbidden)):
-			q.Error = "OpenRouter API key rejected or lacks permission (HTTP 401/403)"
-			retryNext = true
 		case keyReply.err != nil:
 			q.Error = fmt.Sprintf("openrouter usage request failed: %v", keyReply.err)
 		case creditsReply.err != nil:
 			q.Error = fmt.Sprintf("openrouter usage request failed: %v", creditsReply.err)
+		case (keyReply.err == nil && (keyReply.code == http.StatusUnauthorized || keyReply.code == http.StatusForbidden)) ||
+			(creditsReply.err == nil && (creditsReply.code == http.StatusUnauthorized || creditsReply.code == http.StatusForbidden)):
+			q.Error = "OpenRouter API key rejected or lacks permission (HTTP 401/403)"
+			retryNext = true
 		default:
 			q.Error = fmt.Sprintf("openrouter usage failed: HTTP %d/%d", keyReply.code, creditsReply.code)
 		}

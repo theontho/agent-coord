@@ -33,6 +33,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -1468,8 +1469,12 @@ var (
 )
 
 func fetchClaudeOAuthUsage(token string) ([]byte, error) {
+	return fetchClaudeOAuthUsageCtx(context.Background(), token)
+}
+
+func fetchClaudeOAuthUsageCtx(parentCtx context.Context, token string) ([]byte, error) {
 	doReq := func(endpoint, ua string) (int, []byte, error) {
-		ctx, cancel := context.WithTimeout(context.Background(), quotaProbeTimeout)
+		ctx, cancel := context.WithTimeout(parentCtx, quotaProbeTimeout)
 		defer cancel()
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 		if err != nil {
@@ -1785,7 +1790,11 @@ func parseClaudeOAuthExtras(raw []byte, q *AccountQuota) {
 }
 
 func fetchClaudeOAuthProfile(token string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), quotaProbeTimeout)
+	return fetchClaudeOAuthProfileCtx(context.Background(), token)
+}
+
+func fetchClaudeOAuthProfileCtx(parentCtx context.Context, token string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(parentCtx, quotaProbeTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, claudeOAuthProfileEndpoint, nil)
 	if err != nil {
@@ -1890,73 +1899,126 @@ func fetchClaudeQuota(name string, cfg *QuotaAccountConfig, now int64) AccountQu
 		}
 	}
 
-	var (
-		authRaw   string
-		authErr   error
+	type claudeAuthParsed struct {
+		LoggedIn         bool   `json:"loggedIn"`
+		Email            string `json:"email"`
+		OrgName          string `json:"orgName"`
+		SubscriptionType string `json:"subscriptionType"`
+		PlanTier         string `json:"planTier"`
+	}
+	type claudeAuthRes struct {
+		raw    string
+		err    error
+		auth   claudeAuthParsed
+		parsed bool
+	}
+	type claudeOAuthRes struct {
 		profRaw   []byte
 		profErr   error
 		usageBody []byte
 		usageErr  error
-	)
+	}
+
+	runCmdFn := quotaRunCmd
+	profFn := quotaClaudeProfileAPI
+	usageFn := quotaClaudeAPI
+	isDefaultProfFn := reflect.ValueOf(profFn).Pointer() == reflect.ValueOf(fetchClaudeOAuthProfile).Pointer()
+	isDefaultUsageFn := reflect.ValueOf(usageFn).Pointer() == reflect.ValueOf(fetchClaudeOAuthUsage).Pointer()
+
+	runAuth := func() claudeAuthRes {
+		raw, err := runCmdFn(quotaProbeTimeout, envWithOverride("CLAUDE_CONFIG_DIR", claudeDir), "claude", "auth", "status")
+		res := claudeAuthRes{raw: raw, err: err}
+		if err == nil && json.Unmarshal([]byte(raw), &res.auth) == nil {
+			res.parsed = true
+		}
+		return res
+	}
+
+	var authRes claudeAuthRes
+	var oauthRes claudeOAuthRes
 
 	if tok != "" {
 		// Run `claude auth status` concurrently with OAuth /profile (and /usage
-		// when eligible) to avoid serializing CLI startup + HTTPS round trips.
-		var wg sync.WaitGroup
-		wg.Add(1)
+		// when eligible), canceling/skipping outstanding network probes immediately
+		// if auth status definitively reports loggedIn:false.
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		authCh := make(chan claudeAuthRes, 1)
+		oauthCh := make(chan claudeOAuthRes, 1)
+
 		go func() {
 			defer restoreTerminalOnPanic()
-			defer wg.Done()
-			authRaw, authErr = quotaRunCmd(quotaProbeTimeout, envWithOverride("CLAUDE_CONFIG_DIR", claudeDir), "claude", "auth", "status")
+			res := runAuth()
+			if res.parsed && !res.auth.LoggedIn {
+				cancel()
+			}
+			authCh <- res
 		}()
 
-		profRaw, profErr = quotaClaudeProfileAPI(tok)
-		skipUsage := hasStatusSnap
-		if !skipUsage {
-			if profErr == nil {
-				var probeQ AccountQuota
-				if ok, inactive := applyClaudeSubscriptionProfile(profRaw, &probeQ); ok && inactive {
-					skipUsage = true
-				}
-			} else if strings.Contains(profErr.Error(), "HTTP 401") || strings.Contains(profErr.Error(), "HTTP 403") {
-				skipUsage = true
-			} else if isQuotaTransportErr(profErr) {
-				// Avoid doubling the probe timeout on a dropped network.
-				skipUsage = true
-				usageErr = profErr
+		go func() {
+			defer restoreTerminalOnPanic()
+			var res claudeOAuthRes
+			if isDefaultProfFn {
+				res.profRaw, res.profErr = fetchClaudeOAuthProfileCtx(ctx, tok)
+			} else {
+				res.profRaw, res.profErr = profFn(tok)
 			}
+			skipUsage := hasStatusSnap || ctx.Err() != nil
+			if !skipUsage {
+				if res.profErr == nil {
+					var probeQ AccountQuota
+					if ok, inactive := applyClaudeSubscriptionProfile(res.profRaw, &probeQ); ok && inactive {
+						skipUsage = true
+					}
+				} else if strings.Contains(res.profErr.Error(), "HTTP 401") || strings.Contains(res.profErr.Error(), "HTTP 403") {
+					skipUsage = true
+				} else if isQuotaTransportErr(res.profErr) {
+					// Avoid doubling the probe timeout on a dropped network.
+					skipUsage = true
+					res.usageErr = res.profErr
+				}
+			}
+			if !skipUsage {
+				if isDefaultUsageFn {
+					res.usageBody, res.usageErr = fetchClaudeOAuthUsageCtx(ctx, tok)
+				} else {
+					res.usageBody, res.usageErr = usageFn(tok)
+				}
+			}
+			oauthCh <- res
+		}()
+
+		authRes = <-authCh
+		if authRes.parsed && !authRes.auth.LoggedIn {
+			cancel()
+			q.Account = authRes.auth.Email
+			q.Plan = firstNonEmpty(authRes.auth.PlanTier, authRes.auth.SubscriptionType)
+			q.Error = "claude not logged in"
+			classifyQuota(&q)
+			return q
 		}
-		if !skipUsage {
-			usageBody, usageErr = quotaClaudeAPI(tok)
-		}
-		wg.Wait()
+		oauthRes = <-oauthCh
 	} else {
-		authRaw, authErr = quotaRunCmd(quotaProbeTimeout, envWithOverride("CLAUDE_CONFIG_DIR", claudeDir), "claude", "auth", "status")
+		authRes = runAuth()
 	}
 
-	if authErr == nil {
-		var auth struct {
-			LoggedIn         bool   `json:"loggedIn"`
-			Email            string `json:"email"`
-			OrgName          string `json:"orgName"`
-			SubscriptionType string `json:"subscriptionType"`
-			PlanTier         string `json:"planTier"`
-		}
-		if json.Unmarshal([]byte(authRaw), &auth) == nil {
-			q.Account = auth.Email
-			q.Plan = auth.PlanTier
-			if q.Plan == "" {
-				q.Plan = auth.SubscriptionType
-			}
-			if !auth.LoggedIn {
+	if authRes.err == nil {
+		if authRes.parsed {
+			q.Account = authRes.auth.Email
+			q.Plan = firstNonEmpty(authRes.auth.PlanTier, authRes.auth.SubscriptionType)
+			if !authRes.auth.LoggedIn {
 				q.Error = "claude not logged in"
 				classifyQuota(&q)
 				return q
 			}
 		}
 	} else {
-		q.Error = fmt.Sprintf("claude auth status failed: %v", authErr)
+		q.Error = fmt.Sprintf("claude auth status failed: %v", authRes.err)
 	}
+
+	profRaw, profErr := oauthRes.profRaw, oauthRes.profErr
+	usageBody, usageErr := oauthRes.usageBody, oauthRes.usageErr
 
 	if tok != "" {
 		if profErr == nil {

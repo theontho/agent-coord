@@ -16,6 +16,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 // ---------------------------------------------------------------------------
@@ -563,6 +565,32 @@ func Test10WHW2_StatusTickPreservesViewCachesAndInvalidatesOnChange(t *testing.T
 	if !strings.Contains(afterUsageFrame, "sess-brand-new-linked") {
 		t.Fatalf("JobView failed to show updated linked session after applyUsageMsg:\n%s", afterUsageFrame)
 	}
+
+	// Quota & inbox ticks preserve JobView lookupVer (effectiveLinkedGen stays constant).
+	ver1 := jcPtr.lookupVer
+	jm.applyQuotaMsg([]AccountQuota{{Name: "claude", Provider: "claude", Status: "ok"}}, jm.snap.now+31)
+	jm.applyInboxMsg(tuiInboxMsg{messages: []TuiInboxMessage{{ID: 1, From: "a", To: "b", Text: "hi"}}, now: jm.snap.now + 32})
+	_ = jm.renderFrame(jw, jh, true)
+	if jcPtr.lookupVer != ver1 {
+		t.Fatalf("quota/inbox tick recomputed JobView assoc lookup: lookupVer %d -> %d", ver1, jcPtr.lookupVer)
+	}
+
+	// SessionView metric/filter/sort/resize changes invalidate cleanly.
+	sm.sessionViewState.Metric = "spend"
+	spendFrame := stripANSI(sm.renderFrame(sw, sh, true))
+	if !strings.Contains(spendFrame, "spend") {
+		t.Fatalf("SessionView did not switch to spend metric:\n%s", spendFrame)
+	}
+	sm.sessionViewState.Metric = "tokens"
+	sm.sessionViewState.FilterMode = "oom"
+	oomFrame := stripANSI(sm.renderFrame(sw, sh, true))
+	if oomFrame == updFrame {
+		t.Fatalf("SessionView FilterMode=oom returned stale frame")
+	}
+	resizedFrame := stripANSI(sm.renderFrame(sw+20, sh, true))
+	if lines := strings.Split(resizedFrame, "\n"); len(lines) == 0 || tuiVisibleWidth(lines[0]) != sw+20 {
+		t.Fatalf("SessionView resize did not re-fit width to %d", sw+20)
+	}
 }
 
 func Test10WHW2_RecentJobsPowerSummary_ImmutabilityAndEquivalence(t *testing.T) {
@@ -639,12 +667,13 @@ func Test10WHW2_LoadRecentJobs_EquivalenceInvalidationCorruptAndConcurrent(t *te
 	coordPath := filepath.Join(jobsDir, month+".jsonl")
 	bedPath := filepath.Join(bedDir, month+".jsonl")
 
-	// Include valid coord-only (OOM + FAIL + PSI), overlapping, corrupt/truncated lines,
-	// history-only ended job, and bedside-only GPU job.
+	// Include valid coord-only (OOM + FAIL + PSI), overlapping, explicit-null fields,
+	// corrupt/truncated lines, history-only ended job, and bedside-only GPU + sub-cent small-telemetry jobs.
 	coordLines := strings.Join([]string{
 		`{"v":1,"id":"L100","t":` + strconv.FormatInt(now-600, 10) + `,"as":"wt1","lb":"build","repo":"app","c":4,"m":4294967296,"w":2.0,"r":100.0,"x":0,"ca":2.5,"cp":3.9,"cu":200.1,"cs":20.4,"mu":1073741824}`,
 		`{"v":1,"id":"L101","t":` + strconv.FormatInt(now-500, 10) + `,"as":"wt2","lb":"oom-job","repo":"ml","c":8,"m":8589934592,"w":0,"r":60,"x":137,"ok":1,"why":"oom","mu":8589934592}`,
 		`{"v":1,"id":"L102","t":` + strconv.FormatInt(now-400, 10) + `,"as":"wt3","lb":"fail-job","repo":"infra","c":2,"m":2147483648,"w":5,"r":30,"x":1,"ps":{"c":[1.5,0.2],"m":[0.4,0.0],"i":[0.8,0.1]}}`,
+		`{"v":1,"id":"L106","t":` + strconv.FormatInt(now-350, 10) + `,"as":"wt6","lb":"null-guard","repo":"gpu","c":2,"m":1073741824,"w":0,"r":20,"x":0,"gu":null,"gx":80,"ew":null,"cost":null}`,
 		`{corrupt truncated json line without closing brace`,
 		``,
 	}, "\n") + "\n"
@@ -656,6 +685,8 @@ func Test10WHW2_LoadRecentJobs_EquivalenceInvalidationCorruptAndConcurrent(t *te
 	bedLines := strings.Join([]string{
 		`{"v":1,"lease":"L100","unit":"agent-coord-L100.scope","label":"build","as":"wt1","repo":"/src/app","start":` + strconv.FormatInt(now-700, 10) + `,"end":` + strconv.FormatInt(now-600, 10) + `,"wall":100,"res_cores":4,"res_mem":4294967296,"cpu_user_s":200.1,"cpu_sys_s":20.4,"cores_avg":2.5,"cores_p95":3.6,"cores_max":3.9,"mem_peak":1073741824,"mem_avg":536870912,"io_r":2048,"io_w":4096,"psi_cpu_s":2.3,"psi_mem_s":0.2,"psi_io_s":0.5,"e_cpu_wh":1.2345,"e_gpu_wh":0,"e_wh":1.2345,"cost":0.00046,"currency":"$"}`,
 		`{"v":1,"lease":"L104","unit":"agent-coord-L104.scope","label":"gpu-run","as":"wt4","repo":"/src/gpu","start":` + strconv.FormatInt(now-200, 10) + `,"end":` + strconv.FormatInt(now-100, 10) + `,"wall":100,"res_cores":4,"res_mem":4294967296,"cpu_user_s":50.14,"cpu_sys_s":5.16,"cores_avg":1.234,"cores_p95":2.1,"cores_max":3.456,"mem_peak":2147483648,"mem_avg":1073741824,"io_r":100,"io_w":200,"psi_cpu_s":0.55,"psi_mem_s":0.14,"psi_io_s":0.26,"vram_peak":4294967296,"sm_avg":75.24,"gpu_active_s":90,"e_cpu_wh":0.5,"e_gpu_wh":2.5,"e_wh":3.0,"cost":0.00123,"currency":"€"}`,
+		`{"v":1,"lease":"L106","unit":"agent-coord-L106.scope","label":"null-guard","as":"wt6","repo":"/src/gpu","start":` + strconv.FormatInt(now-370, 10) + `,"end":` + strconv.FormatInt(now-350, 10) + `,"wall":20,"sm_avg":20,"e_wh":5.0,"cost":0.5,"currency":"$"}`,
+		`{"v":1,"lease":"L107","unit":"agent-coord-L107.scope","label":"micro-bedside","as":"wt7","repo":"/src/micro","start":` + strconv.FormatInt(now-90, 10) + `,"end":` + strconv.FormatInt(now-80, 10) + `,"wall":10,"res_cores":1,"res_mem":1048576,"cpu_user_s":0.02,"cpu_sys_s":0.01,"cores_avg":0.002,"cores_max":0.003,"sm_avg":0.02,"e_cpu_wh":0.0001,"e_gpu_wh":0.0001,"e_wh":0.0002,"cost":0.00002,"currency":"$"}`,
 		`{corrupt bedside json`,
 	}, "\n") + "\n"
 
@@ -710,8 +741,8 @@ func Test10WHW2_LoadRecentJobs_EquivalenceInvalidationCorruptAndConcurrent(t *te
 	// Compare cold AND warm cached results against reference.
 	gotCold, totCold := LoadRecentJobsForTUIWithTotals(86400, 50, bedDir, now)
 	gotWarm, totWarm := LoadRecentJobsForTUIWithTotals(86400, 50, bedDir, now)
-	if len(gotCold) != 5 || len(gotWarm) != 5 {
-		t.Fatalf("expected 5 jobs, got cold=%d warm=%d", len(gotCold), len(gotWarm))
+	if len(gotCold) != 7 || len(gotWarm) != 7 {
+		t.Fatalf("expected 7 jobs, got cold=%d warm=%d", len(gotCold), len(gotWarm))
 	}
 	if !reflect.DeepEqual(gotCold, gotWarm) || !reflect.DeepEqual(totCold, totWarm) {
 		t.Fatalf("cold vs warm mismatch:\ncold=%+v\nwarm=%+v", gotCold, gotWarm)
@@ -730,6 +761,26 @@ func Test10WHW2_LoadRecentJobs_EquivalenceInvalidationCorruptAndConcurrent(t *te
 			t.Fatalf("job %s mismatch:\n got=%+v\nwant=%+v", g.ID, g, want)
 		}
 	}
+	if j106 := func() TuiJobSummary {
+		for _, g := range gotCold {
+			if g.ID == "L106" {
+				return g
+			}
+		}
+		return TuiJobSummary{}
+	}(); j106.GPUSMAvg != 80 || j106.EnergyTotalWh != 5.0 || j106.CostUSD != 0.5 {
+		t.Fatalf("explicit-null guard L106 mismatch: %+v", j106)
+	}
+	if j107 := func() TuiJobSummary {
+		for _, g := range gotCold {
+			if g.ID == "L107" {
+				return g
+			}
+		}
+		return TuiJobSummary{}
+	}(); !near(j107.CostUSD, 0.00002) || !near(j107.EnergyTotalWh, 0.0002) || !near(j107.GPUSMAvg, 0.02) || !near(j107.CPUUserS, 0.02) {
+		t.Fatalf("small-telemetry bedside-only L107 lost precision: %+v", j107)
+	}
 	if !reflect.DeepEqual(totCold, refTot) {
 		t.Fatalf("power totals mismatch:\n got=%+v\nwant=%+v", totCold, refTot)
 	}
@@ -740,7 +791,7 @@ func Test10WHW2_LoadRecentJobs_EquivalenceInvalidationCorruptAndConcurrent(t *te
 		t.Fatal(err)
 	}
 	gotAfterAppend, _ := LoadRecentJobsForTUIWithTotals(86400, 50, bedDir, now)
-	if len(gotAfterAppend) != 6 || gotAfterAppend[0].ID != "L105" {
+	if len(gotAfterAppend) != 8 || gotAfterAppend[0].ID != "L105" {
 		t.Fatalf("cache failed to invalidate after coord file append: got %d jobs, first=%+v", len(gotAfterAppend), gotAfterAppend[0])
 	}
 
@@ -786,13 +837,93 @@ func Test10WHW2_LoadRecentJobs_EquivalenceInvalidationCorruptAndConcurrent(t *te
 			defer wg.Done()
 			for i := 0; i < 10; i++ {
 				jobs, _ := LoadRecentJobsForTUIWithTotals(86400, 50, bedDir, now)
-				if len(jobs) != 6 {
-					t.Errorf("concurrent load got %d jobs, want 6", len(jobs))
+				if len(jobs) != 8 {
+					t.Errorf("concurrent load got %d jobs, want 8", len(jobs))
 				}
 			}
 		}()
 	}
 	wg.Wait()
+}
+
+func Test10WHW2_HistoryFileIndependentCacheAndCutoff(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC).Unix()
+	root := t.TempDir()
+	stateFile := filepath.Join(root, "state.json")
+	histFile := filepath.Join(root, "history.jsonl")
+	archFile := histFile + ".1.zst"
+
+	archContent := strings.Join([]string{
+		fmt.Sprintf(`{"event":"ended","id":"H-OLD","time":%d,"agent":"wt","label":"old","cores":1,"mem":1024,"wait":0,"run":5,"code":0}`, now-3600),
+		fmt.Sprintf(`{"event":"ended","id":"H-MID","time":%d,"agent":"wt","label":"mid","cores":1,"mem":1024,"wait":0,"run":5,"code":0}`, now-1800),
+	}, "\n") + "\n"
+	af, err := os.Create(archFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw, err := zstd.NewWriter(af)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := zw.Write([]byte(archContent)); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := af.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	active1 := fmt.Sprintf(`{"event":"ended","id":"H-ACT1","time":%d,"agent":"wt","label":"act1","cores":1,"mem":1024,"wait":0,"run":5,"code":0}`+"\n", now-100)
+	if err := os.WriteFile(histFile, []byte(active1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	setConst(t, &StateFile, stateFile)
+	setConst(t, &HistoryFile, histFile)
+
+	var mu sync.Mutex
+	parses := map[string]int{}
+	setConst(t, &onCoordHistoryFileParsed, func(p string) {
+		mu.Lock()
+		parses[p]++
+		mu.Unlock()
+	})
+
+	// 1. Short window (2000s): excludes H-OLD, includes H-MID and H-ACT1.
+	got1, _ := LoadRecentJobsForTUIWithTotals(2000, 50, filepath.Join(root, "no-bedside"), now)
+	if len(got1) != 2 || got1[0].ID != "H-ACT1" || got1[1].ID != "H-MID" {
+		t.Fatalf("short window mismatch: got %+v", got1)
+	}
+	if parses[archFile] != 1 || parses[histFile] != 1 {
+		t.Fatalf("unexpected initial parse counts: %+v", parses)
+	}
+
+	// 2. Appending to active history.jsonl MUST NOT re-decompress/re-parse unchanged archive.
+	active2 := active1 + fmt.Sprintf(`{"event":"ended","id":"H-ACT2","time":%d,"agent":"wt","label":"act2","cores":1,"mem":1024,"wait":0,"run":5,"code":0}`+"\n", now-50)
+	if err := os.WriteFile(histFile, []byte(active2), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got2, _ := LoadRecentJobsForTUIWithTotals(2000, 50, filepath.Join(root, "no-bedside"), now)
+	if len(got2) != 3 || got2[0].ID != "H-ACT2" {
+		t.Fatalf("after active append mismatch: got %+v", got2)
+	}
+	if parses[archFile] != 1 || parses[histFile] != 2 {
+		t.Fatalf("active append re-parsed unchanged archive: %+v", parses)
+	}
+
+	// 3. Advancing clock (narrower cutoff) hits cache with zero re-parses.
+	got3, _ := LoadRecentJobsForTUIWithTotals(2000, 50, filepath.Join(root, "no-bedside"), now+10)
+	if len(got3) != 3 || parses[archFile] != 1 || parses[histFile] != 2 {
+		t.Fatalf("advancing clock caused unexpected re-parse: len=%d parses=%+v", len(got3), parses)
+	}
+
+	// 4. Widening window (7200s) re-parses to include previously cutoff-filtered H-OLD.
+	got4, _ := LoadRecentJobsForTUIWithTotals(7200, 50, filepath.Join(root, "no-bedside"), now+10)
+	if len(got4) != 4 || got4[3].ID != "H-OLD" {
+		t.Fatalf("widened window failed to restore H-OLD: got %+v", got4)
+	}
 }
 
 func Test10WHW2_WarmQuotaSkipsHistoryAndScannerHandlesLargeAndCorruptLines(t *testing.T) {
@@ -950,6 +1081,46 @@ func Test10WHW2_QuotaProbes_TimeoutAbortsAndAuthFallsBack(t *testing.T) {
 		}
 	})
 
+	t.Run("OpenRouter mixed HTTP 403 + transport timeout aborts after 1 credential", func(t *testing.T) {
+		setupThreeOpenRouterCreds(t)
+		var authsMu sync.Mutex
+		seenAuths := map[string]bool{}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			authsMu.Lock()
+			seenAuths[r.Header.Get("Authorization")] = true
+			authsMu.Unlock()
+			if r.URL.Path == "/api/v1/credits" {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			<-r.Context().Done()
+		}))
+		defer srv.Close()
+
+		savedKey, savedCreds, savedDo := openRouterKeyEndpoint, openRouterCreditsURL, quotaOpenRouterHTTPDo
+		openRouterKeyEndpoint = srv.URL + "/api/v1/key"
+		openRouterCreditsURL = srv.URL + "/api/v1/credits"
+		quotaOpenRouterHTTPDo = func(req *http.Request) (int, []byte, error) {
+			ctx, cancel := context.WithTimeout(req.Context(), attemptTimeout)
+			defer cancel()
+			return defaultOpenRouterHTTPDo(req.Clone(ctx))
+		}
+		t.Cleanup(func() {
+			openRouterKeyEndpoint, openRouterCreditsURL, quotaOpenRouterHTTPDo = savedKey, savedCreds, savedDo
+		})
+
+		q := fetchOpenRouterQuota("openrouter", nil, now)
+		if q.Error == "" {
+			t.Fatalf("expected timeout error on mixed 403+timeout, got %+v", q)
+		}
+		authsMu.Lock()
+		nAuths := len(seenAuths)
+		authsMu.Unlock()
+		if nAuths != 1 {
+			t.Fatalf("OpenRouter retried %d credentials on mixed 403+timeout; want 1", nAuths)
+		}
+	})
+
 	t.Run("OpenCodeGo transport timeout aborts after 1 credential", func(t *testing.T) {
 		dbPath := setupThreeOpenCodeGoCreds(t)
 		setConst(t, &sqlite3RunFn, func(gotDB, sql string) ([]byte, error) {
@@ -1078,6 +1249,66 @@ func Test10WHW2_QuotaProbes_TimeoutAbortsAndAuthFallsBack(t *testing.T) {
 		}
 		if !strings.Contains(qTimeout.Note, "OAuth failed") {
 			t.Fatalf("expected OAuth failed note after timeout, got %+v", qTimeout)
+		}
+
+		// D. loggedIn:false cancels in-flight /profile HTTP probe immediately and skips /usage.
+		profEntered := make(chan struct{}, 1)
+		profCanceled := make(chan struct{}, 1)
+		var usageHTTPCount atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/profile" {
+				select {
+				case profEntered <- struct{}{}:
+				default:
+				}
+				<-r.Context().Done()
+				select {
+				case profCanceled <- struct{}{}:
+				default:
+				}
+				return
+			}
+			usageHTTPCount.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		savedProfURL, savedCedarURL, savedPlainURL := claudeOAuthProfileEndpoint, claudeOAuthUsageCedarEndpoint, claudeOAuthUsageEndpoint
+		claudeOAuthProfileEndpoint = srv.URL + "/profile"
+		claudeOAuthUsageCedarEndpoint = srv.URL + "/usage?cedar_ember=1"
+		claudeOAuthUsageEndpoint = srv.URL + "/usage"
+		t.Cleanup(func() {
+			claudeOAuthProfileEndpoint = savedProfURL
+			claudeOAuthUsageCedarEndpoint = savedCedarURL
+			claudeOAuthUsageEndpoint = savedPlainURL
+		})
+		setConst(t, &quotaRunCmd, func(_ time.Duration, _ []string, _ string, _ ...string) (string, error) {
+			select {
+			case <-profEntered:
+			case <-time.After(500 * time.Millisecond):
+			}
+			return `{"loggedIn":false}`, nil
+		})
+		// Restore default HTTP helpers to test real context cancellation.
+		setConst(t, &quotaClaudeProfileAPI, fetchClaudeOAuthProfile)
+		setConst(t, &quotaClaudeAPI, fetchClaudeOAuthUsage)
+
+		cancelStart := time.Now()
+		qCanceled := fetchClaudeQuota("claude", nil, now)
+		cancelElapsed := time.Since(cancelStart)
+		if qCanceled.Error != "claude not logged in" {
+			t.Fatalf("expected 'claude not logged in', got %+v", qCanceled)
+		}
+		if cancelElapsed > 500*time.Millisecond {
+			t.Fatalf("fetchClaudeQuota waited %v instead of returning immediately on loggedIn:false", cancelElapsed)
+		}
+		select {
+		case <-profCanceled:
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("expected in-flight /profile HTTP request to be canceled on loggedIn:false")
+		}
+		if usageHTTPCount.Load() != 0 {
+			t.Fatalf("expected 0 /usage calls after loggedIn:false, got %d", usageHTTPCount.Load())
 		}
 	})
 }

@@ -273,10 +273,11 @@ type tuiCachedCoordJob struct {
 }
 
 type tuiCachedCoordFile struct {
-	stamp  tuiJobsFileStamp
-	minEnd float64
-	maxEnd float64
-	jobs   []tuiCachedCoordJob
+	stamp       tuiJobsFileStamp
+	cachedSince float64
+	minEnd      float64
+	maxEnd      float64
+	jobs        []tuiCachedCoordJob
 }
 
 type tuiCachedBedsideFile struct {
@@ -290,11 +291,10 @@ var tuiJobsFileCache struct {
 	mu           sync.Mutex
 	coordFiles   map[string]tuiCachedCoordFile
 	bedsideFiles map[string]tuiCachedBedsideFile
-	histLoaded   bool
-	histPath     string
-	histStamps   []alertHistoryFileStamp
-	histJobs     []tuiCachedCoordJob
+	histFiles    map[string]tuiCachedCoordFile
 }
+
+var onCoordHistoryFileParsed func(path string)
 
 const tuiJobsFileCacheMaxEntries = 256
 
@@ -387,8 +387,9 @@ func parseCoordJobLineToCached(raw []byte) (tuiCachedCoordJob, bool) {
 		return tuiCachedCoordJob{}, false
 	}
 	var jl coordJobJSONLine
-	if err := json.Unmarshal(trimmed, &jl); err != nil {
-		// Rare fallback for legacy records with non-standard field types.
+	// Route records containing JSON nulls (e.g. {"gu":null,"gx":80}) through the
+	// map fallback so explicit-null key presence matches mergeBedsideJobs/has().
+	if bytes.Contains(trimmed, []byte("null")) || json.Unmarshal(trimmed, &jl) != nil {
 		var r map[string]any
 		if json.Unmarshal(trimmed, &r) != nil || r == nil {
 			return tuiCachedCoordJob{}, false
@@ -538,39 +539,109 @@ func readCoordJobFileCached(path string) tuiCachedCoordFile {
 	return entry
 }
 
-func loadCoordHistoryJobsCached() []tuiCachedCoordJob {
-	histPath := HistoryFile
-	stamps := currentHistoryFileStamps(histPath)
+func readCoordHistoryFileCached(path string, stamp tuiJobsFileStamp, since float64) tuiCachedCoordFile {
 	tuiJobsFileCache.mu.Lock()
-	if tuiJobsFileCache.histLoaded && tuiJobsFileCache.histPath == histPath &&
-		sameHistoryFileStamps(tuiJobsFileCache.histStamps, stamps) {
-		jobs := tuiJobsFileCache.histJobs
+	if entry, ok := tuiJobsFileCache.histFiles[path]; ok && entry.stamp == stamp && entry.cachedSince <= since {
 		tuiJobsFileCache.mu.Unlock()
-		return jobs
+		return entry
 	}
 	tuiJobsFileCache.mu.Unlock()
 
+	rc, err := openHistoryFile(path)
+	if err != nil {
+		return tuiCachedCoordFile{}
+	}
+	defer rc.Close()
+
 	var histEvents []map[string]any
-	eachHistoryFiltered(0, "", [][]byte{[]byte(`"ended"`)}, func(e map[string]any) {
-		histEvents = append(histEvents, e)
-	})
+	endedSub := []byte(`"ended"`)
+	sc := bufio.NewScanner(rc)
+	sc.Buffer(make([]byte, 64*1024), 16*1024*1024)
+	for sc.Scan() {
+		trimmed := bytes.TrimSpace(sc.Bytes())
+		if len(trimmed) == 0 || !bytes.Contains(trimmed, endedSub) {
+			continue
+		}
+		if since > 0 {
+			if ts, ok := extractHistoryLineTime(trimmed); ok && ts < since {
+				continue
+			}
+		}
+		var e map[string]any
+		if json.Unmarshal(trimmed, &e) == nil && e != nil && numOr(e, "time", 0) >= since {
+			histEvents = append(histEvents, e)
+		}
+	}
+	if onCoordHistoryFileParsed != nil {
+		onCoordHistoryFileParsed(path)
+	}
+
 	recs := jobsFromHistory(histEvents)
 	jobs := make([]tuiCachedCoordJob, 0, len(recs))
+	minEnd, maxEnd := math.Inf(1), math.Inf(-1)
 	for _, r := range recs {
+		endT := numOr(r, "t", 0)
+		if endT < minEnd {
+			minEnd = endT
+		}
+		if endT > maxEnd {
+			maxEnd = endT
+		}
 		jobs = append(jobs, tuiCachedCoordJob{
-			endTime: numOr(r, "t", 0),
+			endTime: endT,
 			summary: jobViewSummaryFromRecordRaw(r),
 			present: coordRecordPresenceMask(r),
 		})
 	}
+	if len(jobs) == 0 {
+		minEnd, maxEnd = 0, 0
+	}
+	entry := tuiCachedCoordFile{
+		stamp:       stamp,
+		cachedSince: since,
+		minEnd:      minEnd,
+		maxEnd:      maxEnd,
+		jobs:        jobs,
+	}
 
 	tuiJobsFileCache.mu.Lock()
-	tuiJobsFileCache.histLoaded = true
-	tuiJobsFileCache.histPath = histPath
-	tuiJobsFileCache.histStamps = stamps
-	tuiJobsFileCache.histJobs = jobs
+	if tuiJobsFileCache.histFiles == nil || len(tuiJobsFileCache.histFiles) >= tuiJobsFileCacheMaxEntries {
+		tuiJobsFileCache.histFiles = make(map[string]tuiCachedCoordFile)
+	}
+	tuiJobsFileCache.histFiles[path] = entry
 	tuiJobsFileCache.mu.Unlock()
-	return jobs
+	return entry
+}
+
+func loadCoordHistoryJobsCached(since float64) []tuiCachedCoordJob {
+	histPath := HistoryFile
+	files := historyFiles(histPath)
+	useMtimeSkip := since > 0 && math.Abs(nowFn()-float64(time.Now().Unix())) < 300
+	var out []tuiCachedCoordJob
+	for _, name := range files {
+		fi, err := os.Stat(name)
+		if err != nil {
+			continue
+		}
+		if useMtimeSkip && name != histPath && float64(fi.ModTime().Unix())+60 < since {
+			continue
+		}
+		stamp := tuiJobsFileStamp{size: fi.Size(), mtime: fi.ModTime().UnixNano()}
+		cf := readCoordHistoryFileCached(name, stamp, since)
+		if len(cf.jobs) == 0 || cf.maxEnd < since {
+			continue
+		}
+		if cf.minEnd >= since {
+			out = append(out, cf.jobs...)
+			continue
+		}
+		for _, j := range cf.jobs {
+			if j.endTime >= since {
+				out = append(out, j)
+			}
+		}
+	}
+	return out
 }
 
 func readBedsideJobFileCached(path string) tuiCachedBedsideFile {
@@ -701,14 +772,8 @@ func loadCoordCachedJobsForTUI(since float64) []tuiCachedCoordJob {
 		files = append(files, cf)
 		total += len(cf.jobs)
 	}
-	histAll := loadCoordHistoryJobsCached()
-	hasHist := false
-	for i := range histAll {
-		if histAll[i].endTime >= since {
-			hasHist = true
-			break
-		}
-	}
+	histAll := loadCoordHistoryJobsCached(since)
+	hasHist := len(histAll) > 0
 	// Fast path: single matching file, all jobs >= since, no history fallback jobs —
 	// return read-only slice directly with zero copy and zero map allocation.
 	if !hasHist && len(files) == 1 && files[0].minEnd >= since {
@@ -744,62 +809,12 @@ func loadCoordCachedJobsForTUI(since float64) []tuiCachedCoordJob {
 	return out
 }
 
-// enrichJobSummaryFromBedside applies bedside telemetry directly onto a coord
-// TuiJobSummary without allocating intermediate map[string]any records.
-func enrichJobSummaryFromBedside(s *TuiJobSummary, b *BedsideJobRecord, present coordJobPresenceMask) {
+// applyBedsideDirectFallback fills any remaining zero/missing fields on s from b
+// without overlay rounding, matching jobViewSummaryFromRecord's post-overlay stage.
+func applyBedsideDirectFallback(s *TuiJobSummary, b *BedsideJobRecord) {
 	if b == nil {
 		return
 	}
-	// First apply the mergeBedsideJobs overlay semantics (rounded values for keys
-	// absent from the coord record).
-	wall := float64(b.Wall)
-	if wall <= 0 && b.End > b.Start && b.Start > 0 {
-		wall = float64(b.End - b.Start)
-	}
-	if present&coordHasEW == 0 && b.EWh > 0 {
-		s.EnergyTotalWh = round(b.EWh, 3)
-	}
-	if present&coordHasEWC == 0 && b.ECPUWh > 0 {
-		s.EnergyCPUWh = round(b.ECPUWh, 3)
-	}
-	if present&coordHasEWG == 0 && b.EGPUWh > 0 {
-		s.EnergyGPUWh = round(b.EGPUWh, 3)
-	}
-	if present&coordHasWA == 0 && b.EWh > 0 && wall > 0 {
-		s.WattsAvg = round(b.EWh*3600.0/wall, 1)
-	}
-	if present&coordHasCost == 0 && b.Cost != nil && *b.Cost > 0 {
-		s.CostUSD = round(*b.Cost, 4)
-	}
-	if present&coordHasCur == 0 && b.Cost != nil && *b.Cost > 0 && b.Currency != "" {
-		s.Currency = b.Currency
-	}
-	if present&coordHasGM == 0 && b.VRAMPeak != nil && *b.VRAMPeak > 0 {
-		s.VRAMPeakBytes = *b.VRAMPeak
-	}
-	if present&coordHasGU == 0 && b.SMAvg != nil && *b.SMAvg > 0 {
-		s.GPUSMAvg = jobViewFirstPositive(round(*b.SMAvg, 1), s.GPUSMAvg)
-	}
-	if present&coordHasRB == 0 && b.IOR > 0 {
-		s.IOReadBytes = b.IOR
-	}
-	if present&coordHasWB == 0 && b.IOW > 0 {
-		s.IOWriteBytes = b.IOW
-	}
-	if present&coordHasPS == 0 && (b.PSICPUS != nil || b.PSIMemS != nil || b.PSIIOS != nil) {
-		if b.PSICPUS != nil {
-			s.PSICPUS = round(*b.PSICPUS, 1)
-		}
-		if b.PSIMemS != nil {
-			s.PSIMemS = round(*b.PSIMemS, 1)
-		}
-		if b.PSIIOS != nil {
-			s.PSIIOS = round(*b.PSIIOS, 1)
-		}
-		s.HasPSI = true
-	}
-
-	// Then apply jobViewSummaryFromRecord's direct bedside fallback fields.
 	if s.Unit == "" {
 		s.Unit = b.Unit
 	}
@@ -887,6 +902,64 @@ func enrichJobSummaryFromBedside(s *TuiJobSummary, b *BedsideJobRecord, present 
 		}
 		s.HasPSI = true
 	}
+}
+
+// enrichJobSummaryFromBedside applies bedside telemetry directly onto a coord
+// TuiJobSummary without allocating intermediate map[string]any records.
+func enrichJobSummaryFromBedside(s *TuiJobSummary, b *BedsideJobRecord, present coordJobPresenceMask) {
+	if b == nil {
+		return
+	}
+	// First apply the mergeBedsideJobs overlay semantics (rounded values for keys
+	// absent from the coord record).
+	wall := float64(b.Wall)
+	if wall <= 0 && b.End > b.Start && b.Start > 0 {
+		wall = float64(b.End - b.Start)
+	}
+	if present&coordHasEW == 0 && b.EWh > 0 {
+		s.EnergyTotalWh = round(b.EWh, 3)
+	}
+	if present&coordHasEWC == 0 && b.ECPUWh > 0 {
+		s.EnergyCPUWh = round(b.ECPUWh, 3)
+	}
+	if present&coordHasEWG == 0 && b.EGPUWh > 0 {
+		s.EnergyGPUWh = round(b.EGPUWh, 3)
+	}
+	if present&coordHasWA == 0 && b.EWh > 0 && wall > 0 {
+		s.WattsAvg = round(b.EWh*3600.0/wall, 1)
+	}
+	if present&coordHasCost == 0 && b.Cost != nil && *b.Cost > 0 {
+		s.CostUSD = round(*b.Cost, 4)
+	}
+	if present&coordHasCur == 0 && b.Cost != nil && *b.Cost > 0 && b.Currency != "" {
+		s.Currency = b.Currency
+	}
+	if present&coordHasGM == 0 && b.VRAMPeak != nil && *b.VRAMPeak > 0 {
+		s.VRAMPeakBytes = *b.VRAMPeak
+	}
+	if present&coordHasGU == 0 && b.SMAvg != nil && *b.SMAvg > 0 {
+		s.GPUSMAvg = jobViewFirstPositive(round(*b.SMAvg, 1), s.GPUSMAvg)
+	}
+	if present&coordHasRB == 0 && b.IOR > 0 {
+		s.IOReadBytes = b.IOR
+	}
+	if present&coordHasWB == 0 && b.IOW > 0 {
+		s.IOWriteBytes = b.IOW
+	}
+	if present&coordHasPS == 0 && (b.PSICPUS != nil || b.PSIMemS != nil || b.PSIIOS != nil) {
+		if b.PSICPUS != nil {
+			s.PSICPUS = round(*b.PSICPUS, 1)
+		}
+		if b.PSIMemS != nil {
+			s.PSIMemS = round(*b.PSIMemS, 1)
+		}
+		if b.PSIIOS != nil {
+			s.PSIIOS = round(*b.PSIIOS, 1)
+		}
+		s.HasPSI = true
+	}
+
+	applyBedsideDirectFallback(s, b)
 }
 
 func finalizeJobSummary(s *TuiJobSummary, b *BedsideJobRecord) {
@@ -1000,9 +1073,8 @@ func jobViewSummaryFromBedside(b *BedsideJobRecord) TuiJobSummary {
 		if b.Currency != "" {
 			s.Currency = b.Currency
 		}
-	} else if b.Currency != "" {
-		s.Currency = b.Currency
 	}
+	applyBedsideDirectFallback(&s, b)
 	finalizeJobSummary(&s, b)
 	return s
 }
@@ -1216,95 +1288,7 @@ func jobViewSummaryFromRecordRaw(r map[string]any) TuiJobSummary {
 
 func jobViewSummaryFromRecord(r map[string]any, b *BedsideJobRecord) TuiJobSummary {
 	s := jobViewSummaryFromRecordRaw(r)
-	if b != nil {
-		if s.Unit == "" {
-			s.Unit = b.Unit
-		}
-		if s.Label == "" {
-			s.Label = b.Label
-		}
-		if s.Agent == "" {
-			s.Agent = b.As
-		}
-		if s.Repo == "" && b.Repo != "" {
-			s.Repo = repoLabel(b.Repo)
-		}
-		if s.EndTS == 0 && b.End > 0 {
-			s.EndTS = b.End
-		}
-		if b.Start > 0 {
-			s.StartTS = b.Start
-		}
-		if s.WallSec <= 0 && b.Wall > 0 {
-			s.WallSec = float64(b.Wall)
-		}
-		if s.ResCores <= 0 && b.ResCores > 0 {
-			s.ResCores = b.ResCores
-		}
-		if s.ResMemBytes <= 0 && b.ResMem > 0 {
-			s.ResMemBytes = int64(math.Round(b.ResMem))
-		}
-		if s.CoresAvg <= 0 && b.CoresAvg > 0 {
-			s.CoresAvg = b.CoresAvg
-		}
-		if s.CoresP95 <= 0 && b.CoresP95 > 0 {
-			s.CoresP95 = b.CoresP95
-		}
-		if s.CoresMax <= 0 && b.CoresMax > 0 {
-			s.CoresMax = b.CoresMax
-		}
-		if s.CPUUserS <= 0 && b.CPUUserS > 0 {
-			s.CPUUserS = b.CPUUserS
-		}
-		if s.CPUSysS <= 0 && b.CPUSysS > 0 {
-			s.CPUSysS = b.CPUSysS
-		}
-		if s.MemAvgBytes <= 0 && b.MemAvg > 0 {
-			s.MemAvgBytes = b.MemAvg
-		}
-		if s.MemPeakBytes <= 0 && b.MemPeak > 0 {
-			s.MemPeakBytes = b.MemPeak
-		}
-		if s.IOReadBytes <= 0 && b.IOR > 0 {
-			s.IOReadBytes = b.IOR
-		}
-		if s.IOWriteBytes <= 0 && b.IOW > 0 {
-			s.IOWriteBytes = b.IOW
-		}
-		if s.EnergyCPUWh <= 0 && b.ECPUWh > 0 {
-			s.EnergyCPUWh = b.ECPUWh
-		}
-		if s.EnergyGPUWh <= 0 && b.EGPUWh > 0 {
-			s.EnergyGPUWh = b.EGPUWh
-		}
-		if s.EnergyTotalWh <= 0 && b.EWh > 0 {
-			s.EnergyTotalWh = b.EWh
-		}
-		if s.CostUSD <= 0 && b.Cost != nil && *b.Cost > 0 {
-			s.CostUSD = *b.Cost
-		}
-		if s.Currency == "" && b.Currency != "" {
-			s.Currency = b.Currency
-		}
-		if s.GPUSMAvg <= 0 && b.SMAvg != nil && *b.SMAvg > 0 {
-			s.GPUSMAvg = *b.SMAvg
-		}
-		if s.VRAMPeakBytes <= 0 && b.VRAMPeak != nil && *b.VRAMPeak > 0 {
-			s.VRAMPeakBytes = *b.VRAMPeak
-		}
-		if !s.HasPSI && (b.PSICPUS != nil || b.PSIMemS != nil || b.PSIIOS != nil) {
-			if b.PSICPUS != nil {
-				s.PSICPUS = *b.PSICPUS
-			}
-			if b.PSIMemS != nil {
-				s.PSIMemS = *b.PSIMemS
-			}
-			if b.PSIIOS != nil {
-				s.PSIIOS = *b.PSIIOS
-			}
-			s.HasPSI = true
-		}
-	}
+	applyBedsideDirectFallback(&s, b)
 	finalizeJobSummary(&s, b)
 	return s
 }
