@@ -136,6 +136,34 @@ func spawnBackground(cmd []string, cwd string, log *os.File) error {
 	return errors.New("background spawning is for Windows")
 }
 
+// configureCommandTimeout isolates cmd in its own process group so context
+// cancellation kills descendants holding stdout/stderr open (e.g. ssh
+// ProxyCommand), and bounds WaitDelay if an inherited descriptor lingers.
+func configureCommandTimeout(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		pid := cmd.Process.Pid
+		// Verify pid via checkSignal before signaling its process group.
+		// errProcessGone means the group leader already exited (zombie awaiting
+		// Wait, so the pgid is still pinned to this child), in which case
+		// descendants in -pid may still hold stdout/stderr open.
+		if err := checkSignal(pid, ""); err != nil && !errors.Is(err, errProcessGone) {
+			return err
+		}
+		if err := rawSignal(-pid, syscall.SIGKILL); err != nil {
+			if errors.Is(err, syscall.ESRCH) {
+				return os.ErrProcessDone
+			}
+			return safeSignal(pid, "", syscall.SIGKILL)
+		}
+		return nil
+	}
+	cmd.WaitDelay = 250 * time.Millisecond
+}
+
 func lowPriority(cmd []string) []string {
 	if darwin {
 		// Never taskpolicy -b (background priority starves; see DarwinQoS).

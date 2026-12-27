@@ -106,7 +106,9 @@ var (
 	commandOutput = func(argv []string, timeout time.Duration) (string, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
-		data, err := exec.CommandContext(ctx, argv[0], argv[1:]...).Output()
+		cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+		configureCommandTimeout(cmd)
+		data, err := cmd.Output()
 		return string(data), err
 	}
 	executable = stableExecutable

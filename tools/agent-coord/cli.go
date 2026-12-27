@@ -1057,6 +1057,18 @@ func parseArgs(argv []string) (*Args, error) {
 	return a, nil
 }
 
+// actionNeedsAgent reports whether a CLI subcommand uses a.Agent.
+// Read-only and daemon commands skip defaultAgent() so startup avoids any
+// unnecessary workspace detection.
+func actionNeedsAgent(action string) bool {
+	switch action {
+	case "status", "history", "alerts", "agents", "why", "report", "jobs", "serve", "delegate", "replay":
+		return false
+	default:
+		return true
+	}
+}
+
 // validate is main()'s checks after parsing; it fills in defaults.
 func validate(a *Args) error {
 	perr := func(msg string) error { return &usageError{"agent-coord", msg} }
@@ -1094,7 +1106,7 @@ func validate(a *Args) error {
 		return perr("--cores MIN:MAX is for ordinary run leases; timing runs (--exclusive, " +
 			"--exclusive-lock, --headroom), --io, --reserve, --from-reservation and hold take a fixed --cores")
 	}
-	if a.Agent == "" {
+	if a.Agent == "" && actionNeedsAgent(a.Action) {
 		a.Agent = defaultAgent()
 	}
 	if isLease && a.OwnerPID == nil {
@@ -2116,7 +2128,12 @@ func cmdHistory(a *Args) error {
 		if a.Since != nil {
 			since = *a.Since
 		}
-		found := peaks(readHistoryFn(now-since, ""), *a.Peaks, a.Last)
+		var found map[string]map[string]any
+		if isDefaultReadHistoryFn() {
+			found = peaksStreaming(now-since, "", *a.Peaks, a.Last)
+		} else {
+			found = peaks(readHistoryFn(now-since, ""), *a.Peaks, a.Last)
+		}
 		if a.JSON {
 			out("%s", marshalIndent(found))
 			return nil
@@ -2366,7 +2383,16 @@ func loadCoordJobRecords(since float64) []map[string]any {
 	// Leases that ended before job telemetry: rebuilt from the history.
 	var histEvents []map[string]any
 	if isDefaultReadHistoryFn() {
-		eachHistoryFiltered(since, "", [][]byte{[]byte(`"ended"`), []byte(`"waiting"`)}, func(e map[string]any) {
+		var skipSeen func([]byte) bool
+		if len(seen) > 0 {
+			skipSeen = func(line []byte) bool {
+				if rawID, ok := extractJSONString(line, idKeyJSON); ok && seen[string(rawID)] {
+					return false
+				}
+				return true
+			}
+		}
+		eachHistoryFilteredOpts(since, "", [][]byte{[]byte(`"ended"`), []byte(`"waiting"`)}, skipSeen, func(e map[string]any) {
 			histEvents = append(histEvents, e)
 		})
 	} else {

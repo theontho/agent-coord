@@ -24,6 +24,7 @@ func runOutput(timeout time.Duration, dir string, name string, args ...string) (
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir = dir
+	configureCommandTimeout(cmd)
 	out, err := cmd.Output()
 	return string(out), err
 }
@@ -206,11 +207,111 @@ func privateTmp(leaseID, root string) string {
 	return path
 }
 
+func hasGitEnvOverride() bool {
+	return os.Getenv("GIT_DIR") != "" || os.Getenv("GIT_WORK_TREE") != "" ||
+		os.Getenv("GIT_COMMON_DIR") != "" || os.Getenv("GIT_CEILING_DIRECTORIES") != ""
+}
+
+func isGitDir(dir string) bool {
+	_, err := os.Stat(filepath.Join(dir, "HEAD"))
+	return err == nil
+}
+
+func isBareGitDir(dir string) bool {
+	if !isGitDir(dir) {
+		return false
+	}
+	fi, err := os.Stat(filepath.Join(dir, "objects"))
+	return err == nil && fi.IsDir()
+}
+
+func parseGitDirFile(dotGit, parentDir string) string {
+	data, err := os.ReadFile(dotGit)
+	if err != nil {
+		return ""
+	}
+	line, _, _ := strings.Cut(string(data), "\n")
+	line = strings.TrimSpace(line)
+	if !strings.HasPrefix(line, "gitdir:") {
+		return ""
+	}
+	gd := strings.TrimSpace(line[len("gitdir:"):])
+	if gd == "" {
+		return ""
+	}
+	gd = filepath.FromSlash(gd)
+	if !filepath.IsAbs(gd) {
+		gd = filepath.Join(parentDir, gd)
+	}
+	return filepath.Clean(gd)
+}
+
+func resolveGitCommonDir(gitDir string) string {
+	if data, err := os.ReadFile(filepath.Join(gitDir, "commondir")); err == nil {
+		if cd := strings.TrimSpace(string(data)); cd != "" {
+			cd = filepath.FromSlash(cd)
+			if !filepath.IsAbs(cd) {
+				return filepath.Clean(filepath.Join(gitDir, cd))
+			}
+			return filepath.Clean(cd)
+		}
+	}
+	return filepath.Clean(gitDir)
+}
+
+// gitDirs resolves the git working-tree toplevel and common git directory for
+// cwd by walking ancestor directories in pure Go (handling normal .git
+// directories, worktree .git files with commondir, and submodules). Returns
+// empty strings when cwd is outside any git repository.
+func gitDirs(cwd string) (toplevel, commonDir string) {
+	if cwd == "" {
+		return "", ""
+	}
+	abs, err := filepath.Abs(cwd)
+	if err != nil {
+		return "", ""
+	}
+	dir := filepath.Clean(abs)
+	for {
+		if filepath.Base(dir) == ".git" && isGitDir(dir) {
+			return "", resolveGitCommonDir(dir)
+		}
+		dotGit := filepath.Join(dir, ".git")
+		if fi, err := os.Stat(dotGit); err == nil {
+			if fi.IsDir() {
+				if isGitDir(dotGit) {
+					return dir, resolveGitCommonDir(dotGit)
+				}
+			} else if fi.Mode().IsRegular() {
+				if gd := parseGitDirFile(dotGit, dir); gd != "" && isGitDir(gd) {
+					return dir, resolveGitCommonDir(gd)
+				}
+			}
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	if isBareGitDir(abs) {
+		return "", resolveGitCommonDir(abs)
+	}
+	return "", ""
+}
+
 // gitRepo is the repository's name for cwd (its main checkout's folder,
 // shared by its worktrees), else the folder's name.
 func gitRepo(cwd string) string {
-	out, err := runOutput(5*time.Second, cwd, "git", "rev-parse", "--path-format=absolute", "--git-common-dir")
-	if common := strings.TrimSpace(out); err == nil && common != "" {
+	var common string
+	if hasGitEnvOverride() {
+		if out, err := runOutput(5*time.Second, cwd, "git", "rev-parse", "--path-format=absolute", "--git-common-dir"); err == nil {
+			common = strings.TrimSpace(out)
+		}
+	} else {
+		_, common = gitDirs(cwd)
+	}
+	if common != "" {
 		path := filepath.Clean(common)
 		if filepath.Base(path) == ".git" {
 			path = filepath.Dir(path)
@@ -229,8 +330,15 @@ func folderName(path string) string {
 }
 
 func agentForCwd(cwd string) string {
-	out, err := runOutput(5*time.Second, cwd, "git", "rev-parse", "--show-toplevel")
-	if top := strings.TrimSpace(out); err == nil && top != "" {
+	var top string
+	if hasGitEnvOverride() {
+		if out, err := runOutput(5*time.Second, cwd, "git", "rev-parse", "--show-toplevel"); err == nil {
+			top = strings.TrimSpace(out)
+		}
+	} else {
+		top, _ = gitDirs(cwd)
+	}
+	if top != "" {
 		return filepath.Base(filepath.Clean(top))
 	}
 	return folderName(cwd)

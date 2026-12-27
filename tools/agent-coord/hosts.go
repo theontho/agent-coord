@@ -123,8 +123,14 @@ func checkHost(a *Args, host string) *hostCheck {
 	}
 	// Non-interactive shells often lack ~/.local/bin on PATH.
 	remote := `PATH="$HOME/.local/bin:$PATH" ` + strings.Join(quoted, " ")
-	output, err := commandOutput([]string{"ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "--", host, remote},
-		hostCheckTimeout)
+	output, err := commandOutput([]string{
+		"ssh",
+		"-o", "BatchMode=yes",
+		"-o", "ConnectTimeout=5",
+		"-o", "ServerAliveInterval=3",
+		"-o", "ServerAliveCountMax=2",
+		"--", host, remote,
+	}, hostCheckTimeout)
 	// check exits 1 when the job could not start: the JSON still says why.
 	var reply map[string]any
 	for _, line := range strings.Split(output, "\n") {

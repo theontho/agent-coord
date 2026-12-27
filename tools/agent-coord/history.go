@@ -128,16 +128,297 @@ func eachHistory(since float64, path string, fn func(map[string]any)) {
 	eachHistoryFiltered(since, path, nil, fn)
 }
 
+const (
+	seekJSONLMinSize = 128 * 1024
+	seekJSONLWindow  = 4096
+	seekJSONLMargin  = 60.0
+	seekProbeMaxLine = 64 * 1024
+)
+
+var (
+	timeKeyJSON  = []byte(`"time":`)
+	tKeyJSON     = []byte(`"t":`)
+	idKeyJSON    = []byte(`"id":`)
+	labelKeyJSON = []byte(`"label":`)
+)
+
+// extractJSONFloat extracts a top-level numeric field for key (e.g. `"time":`
+// or `"t":`) from a raw JSON object line with zero allocations in the common
+// case. Returns ok=false on any unusual formatting, duplicate key, or
+// unparseable value so callers safely fall back to full json.Unmarshal (or
+// offset 0 during seek).
+func extractJSONFloat(line, key []byte) (float64, bool) {
+	idx := bytes.Index(line, key)
+	if idx < 0 {
+		return 0, false
+	}
+	// Verify the key begins a JSON object member (preceded by '{' or ',').
+	prev := idx - 1
+	for prev >= 0 && (line[prev] == ' ' || line[prev] == '\t') {
+		prev--
+	}
+	if prev < 0 || (line[prev] != '{' && line[prev] != ',') {
+		return 0, false
+	}
+	rest := line[idx+len(key):]
+	// Ambiguous if key appears again (e.g. in a nested object); fall back.
+	if bytes.Index(rest, key) >= 0 {
+		return 0, false
+	}
+	i := 0
+	for i < len(rest) && (rest[i] == ' ' || rest[i] == '\t') {
+		i++
+	}
+	if i >= len(rest) {
+		return 0, false
+	}
+	start := i
+	neg := false
+	if rest[i] == '-' {
+		neg = true
+		i++
+	}
+	if i >= len(rest) || rest[i] < '0' || rest[i] > '9' {
+		return 0, false
+	}
+	var intPart uint64
+	digits := 0
+	for i < len(rest) && rest[i] >= '0' && rest[i] <= '9' {
+		intPart = intPart*10 + uint64(rest[i]-'0')
+		digits++
+		i++
+	}
+	var fracPart uint64
+	fracDiv := 1.0
+	hasExp := false
+	if i < len(rest) && rest[i] == '.' {
+		i++
+		if i >= len(rest) || rest[i] < '0' || rest[i] > '9' {
+			return 0, false
+		}
+		for i < len(rest) && rest[i] >= '0' && rest[i] <= '9' {
+			if digits < 15 {
+				fracPart = fracPart*10 + uint64(rest[i]-'0')
+				fracDiv *= 10
+			}
+			digits++
+			i++
+		}
+	}
+	if i < len(rest) && (rest[i] == 'e' || rest[i] == 'E') {
+		hasExp = true
+		i++
+		if i < len(rest) && (rest[i] == '+' || rest[i] == '-') {
+			i++
+		}
+		if i >= len(rest) || rest[i] < '0' || rest[i] > '9' {
+			return 0, false
+		}
+		for i < len(rest) && rest[i] >= '0' && rest[i] <= '9' {
+			i++
+		}
+	}
+	end := i
+	for i < len(rest) && (rest[i] == ' ' || rest[i] == '\t') {
+		i++
+	}
+	if i < len(rest) && rest[i] != ',' && rest[i] != '}' {
+		return 0, false
+	}
+	if hasExp || digits > 15 {
+		v, err := strconv.ParseFloat(string(rest[start:end]), 64)
+		if err != nil {
+			return 0, false
+		}
+		return v, true
+	}
+	v := float64(intPart)
+	if fracPart > 0 {
+		v += float64(fracPart) / fracDiv
+	}
+	if neg {
+		v = -v
+	}
+	return v, true
+}
+
+// extractJSONString extracts an unescaped top-level JSON string value for key
+// (e.g. `"id":`) as a raw subslice of line without allocating. Returns ok=false
+// if the string contains escape sequences or any unusual formatting so callers
+// safely fall back to json.Unmarshal.
+func extractJSONString(line, key []byte) ([]byte, bool) {
+	idx := bytes.Index(line, key)
+	if idx < 0 {
+		return nil, false
+	}
+	prev := idx - 1
+	for prev >= 0 && (line[prev] == ' ' || line[prev] == '\t') {
+		prev--
+	}
+	if prev < 0 || (line[prev] != '{' && line[prev] != ',') {
+		return nil, false
+	}
+	rest := line[idx+len(key):]
+	if bytes.Index(rest, key) >= 0 {
+		return nil, false
+	}
+	i := 0
+	for i < len(rest) && (rest[i] == ' ' || rest[i] == '\t') {
+		i++
+	}
+	if i >= len(rest) || rest[i] != '"' {
+		return nil, false
+	}
+	i++
+	start := i
+	for i < len(rest) {
+		c := rest[i]
+		if c == '\\' {
+			return nil, false
+		}
+		if c == '"' {
+			return rest[start:i], true
+		}
+		i++
+	}
+	return nil, false
+}
+
+// readProbeLineAt reads the first non-empty complete JSONL line starting at or
+// after offset. When offset > 0, it first skips past the partial line containing
+// offset. Returns hitEOF=true when no complete line starts at/after offset, and
+// ok=false on read errors or lines exceeding seekProbeMaxLine.
+func readProbeLineAt(f *os.File, offset, size int64, buf []byte) (line []byte, lineEnd int64, ok, hitEOF bool) {
+	pos := offset
+	if pos > 0 {
+		// Advance to the byte immediately after the next '\n'.
+		foundNL := false
+		for pos < size && pos-offset < seekProbeMaxLine {
+			toRead := int64(len(buf))
+			if rem := size - pos; rem < toRead {
+				toRead = rem
+			}
+			n, err := f.ReadAt(buf[:toRead], pos)
+			if n > 0 {
+				if nl := bytes.IndexByte(buf[:n], '\n'); nl >= 0 {
+					pos += int64(nl) + 1
+					foundNL = true
+					break
+				}
+				pos += int64(n)
+			}
+			if err != nil {
+				if err == io.EOF {
+					break
+				}
+				return nil, 0, false, false
+			}
+		}
+		if !foundNL {
+			if pos >= size {
+				return nil, 0, false, true
+			}
+			return nil, 0, false, false
+		}
+	}
+	for pos < size {
+		toRead := int64(len(buf))
+		if rem := size - pos; rem < toRead {
+			toRead = rem
+		}
+		n, err := f.ReadAt(buf[:toRead], pos)
+		if err != nil && err != io.EOF {
+			return nil, 0, false, false
+		}
+		if n == 0 {
+			return nil, 0, false, true
+		}
+		chunk := buf[:n]
+		nl := bytes.IndexByte(chunk, '\n')
+		if nl >= 0 {
+			end := pos + int64(nl) + 1
+			trimmed := bytes.TrimSpace(chunk[:nl])
+			if len(trimmed) == 0 {
+				pos = end
+				continue
+			}
+			return trimmed, end, true, false
+		}
+		if pos+int64(n) >= size {
+			trimmed := bytes.TrimSpace(chunk)
+			if len(trimmed) == 0 {
+				return nil, 0, false, true
+			}
+			return trimmed, size, true, false
+		}
+		// Line longer than buffer: bail out cleanly so caller falls back to offset 0.
+		return nil, 0, false, false
+	}
+	return nil, 0, false, true
+}
+
+// seekJSONLSince binary-searches an uncompressed seekable JSONL file (> 128 KiB)
+// to position f near the earliest line with timestamp >= since-60s (leaving a
+// 60s safety margin for slightly out-of-order appends). Automatically falls back
+// to offset 0 if any probed line lacks a parseable timestamp or on any I/O issue.
+func seekJSONLSince(f *os.File, timeKey []byte, since float64) {
+	if f == nil || since <= 0 {
+		return
+	}
+	target := since - seekJSONLMargin
+	if target <= 0 {
+		return
+	}
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() <= seekJSONLMinSize {
+		return
+	}
+	size := fi.Size()
+	lo, hi := int64(0), size
+	probeBuf := make([]byte, 8192)
+	for hi-lo > seekJSONLWindow {
+		mid := lo + (hi-lo)/2
+		line, lineEnd, ok, hitEOF := readProbeLineAt(f, mid, size, probeBuf)
+		if hitEOF {
+			hi = mid
+			continue
+		}
+		if !ok {
+			_, _ = f.Seek(0, io.SeekStart)
+			return
+		}
+		ts, ok := extractJSONFloat(line, timeKey)
+		if !ok {
+			_, _ = f.Seek(0, io.SeekStart)
+			return
+		}
+		if ts < target {
+			lo = lineEnd
+		} else {
+			hi = mid
+		}
+	}
+	_, _ = f.Seek(lo, io.SeekStart)
+}
+
 // eachHistoryFiltered calls fn with each event at or after since whose raw
 // JSON line contains at least one substring in wantAny (or all lines when
 // wantAny is empty). Rotated files whose mtime is older than since are skipped
 // when nowFn tracks wall clock.
 func eachHistoryFiltered(since float64, path string, wantAny [][]byte, fn func(map[string]any)) {
+	eachHistoryFilteredOpts(since, path, wantAny, nil, fn)
+}
+
+// eachHistoryFilteredOpts is eachHistoryFiltered with an optional rawFilter
+// predicate run on each trimmed JSON line prior to json.Unmarshal (returning
+// false skips the line).
+func eachHistoryFilteredOpts(since float64, path string, wantAny [][]byte, rawFilter func([]byte) bool, fn func(map[string]any)) {
 	activePath := path
 	if activePath == "" {
 		activePath = HistoryFile
 	}
 	useMtimeSkip := since > 0 && math.Abs(nowFn()-float64(time.Now().Unix())) < 300
+	var scanBuf []byte
 	for _, name := range historyFiles(path) {
 		if useMtimeSkip && name != activePath {
 			if fi, err := os.Stat(name); err == nil && float64(fi.ModTime().Unix())+60 < since {
@@ -148,31 +429,52 @@ func eachHistoryFiltered(since float64, path string, wantAny [][]byte, fn func(m
 		if err != nil {
 			continue
 		}
-		r := bufio.NewReaderSize(rc, 64*1024)
-		for {
-			line, err := r.ReadBytes('\n')
-			trimmed := bytes.TrimSpace(line)
-			if len(trimmed) > 0 {
-				want := len(wantAny) == 0
+		if f, ok := rc.(*os.File); ok && since > 0 {
+			seekJSONLSince(f, timeKeyJSON, since)
+		}
+		if scanBuf == nil {
+			scanBuf = make([]byte, 64*1024)
+		}
+		scanner := bufio.NewScanner(rc)
+		scanner.Buffer(scanBuf, 16*1024*1024)
+		for scanner.Scan() {
+			trimmed := bytes.TrimSpace(scanner.Bytes())
+			if len(trimmed) == 0 {
+				continue
+			}
+			if len(wantAny) > 0 {
+				want := false
 				for _, sub := range wantAny {
 					if bytes.Contains(trimmed, sub) {
 						want = true
 						break
 					}
 				}
-				if want {
-					var event map[string]any
-					if json.Unmarshal(trimmed, &event) == nil && event != nil && numOr(event, "time", 0) >= since {
-						fn(event)
-					}
+				if !want {
+					continue
 				}
 			}
-			if err != nil {
-				break
+			if since > 0 {
+				if ts, ok := extractJSONFloat(trimmed, timeKeyJSON); ok && ts < since {
+					continue
+				}
+			}
+			if rawFilter != nil && !rawFilter(trimmed) {
+				continue
+			}
+			var event map[string]any
+			if json.Unmarshal(trimmed, &event) == nil && event != nil && numOr(event, "time", 0) >= since {
+				fn(event)
 			}
 		}
 		rc.Close()
 	}
+}
+
+func isPeakEvent(e map[string]any, prefix string) bool {
+	return e["event"] == "ended" && (has(e, "mem_peak") || has(e, "disk_peak") || truthy(e["oom_kill"]) ||
+		e["why"] == "memory-cap" || e["why"] == "oom") &&
+		!truthy(e["reserve"]) && strings.HasPrefix(str(e["label"]), prefix)
 }
 
 // peaks: per label starting with prefix, the measured peaks of its last runs
@@ -183,13 +485,43 @@ func eachHistoryFiltered(since float64, path string, wantAny [][]byte, fn func(m
 func peaks(events []map[string]any, prefix string, last int) map[string]map[string]any {
 	runs := map[string][]map[string]any{}
 	for _, e := range events {
-		if e["event"] == "ended" && (has(e, "mem_peak") || has(e, "disk_peak") || truthy(e["oom_kill"]) ||
-			e["why"] == "memory-cap" || e["why"] == "oom") &&
-			!truthy(e["reserve"]) && strings.HasPrefix(str(e["label"]), prefix) {
+		if isPeakEvent(e, prefix) {
 			label := str(e["label"])
 			runs[label] = append(runs[label], e)
 		}
 	}
+	return peaksFromRuns(runs, last)
+}
+
+// peaksStreaming computes peaks directly from history files without buffering
+// non-ended events in memory.
+func peaksStreaming(since float64, path, prefix string, last int) map[string]map[string]any {
+	runs := map[string][]map[string]any{}
+	var rawFilter func([]byte) bool
+	if prefix != "" {
+		prefixBytes := []byte(prefix)
+		rawFilter = func(line []byte) bool {
+			if rawLabel, ok := extractJSONString(line, labelKeyJSON); ok && !bytes.HasPrefix(rawLabel, prefixBytes) {
+				return false
+			}
+			return true
+		}
+	}
+	eachHistoryFilteredOpts(since, path, [][]byte{[]byte(`"ended"`)}, rawFilter, func(e map[string]any) {
+		if !isPeakEvent(e, prefix) {
+			return
+		}
+		label := str(e["label"])
+		r := append(runs[label], e)
+		if last > 0 && len(r) >= last*2 {
+			r = append([]map[string]any(nil), r[len(r)-last:]...)
+		}
+		runs[label] = r
+	})
+	return peaksFromRuns(runs, last)
+}
+
+func peaksFromRuns(runs map[string][]map[string]any, last int) map[string]map[string]any {
 	out := map[string]map[string]any{}
 	for label, ended := range runs {
 		ended = lastN(ended, last) // 0 keeps all
@@ -308,17 +640,25 @@ func readJobs(since float64, dir string) []map[string]any {
 	paths, _ := filepath.Glob(filepath.Join(dir, "*.jsonl*"))
 	sort.Strings(paths)
 	var records []map[string]any
+	var scanBuf []byte
 	for _, path := range paths {
 		name := strings.SplitN(filepath.Base(path), ".", 2)[0]
 		if !monthPattern.MatchString(name) || name < month {
 			continue
 		}
-		records = append(records, readJobFile(path, since)...)
+		if scanBuf == nil {
+			scanBuf = make([]byte, 64*1024)
+		}
+		records = append(records, readJobFileBuf(path, since, scanBuf)...)
 	}
 	return records
 }
 
 func readJobFile(path string, since float64) []map[string]any {
+	return readJobFileBuf(path, since, make([]byte, 64*1024))
+}
+
+func readJobFileBuf(path string, since float64, scanBuf []byte) []map[string]any {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil
@@ -332,13 +672,24 @@ func readJobFile(path string, since float64) []map[string]any {
 		}
 		defer gz.Close()
 		r = gz
+	} else if since > 0 {
+		seekJSONLSince(f, tKeyJSON, since)
 	}
 	var records []map[string]any
 	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
+	scanner.Buffer(scanBuf, 16*1024*1024)
 	for scanner.Scan() {
+		trimmed := bytes.TrimSpace(scanner.Bytes())
+		if len(trimmed) == 0 {
+			continue
+		}
+		if since > 0 {
+			if ts, ok := extractJSONFloat(trimmed, tKeyJSON); ok && ts < since {
+				continue
+			}
+		}
 		var record map[string]any
-		if json.Unmarshal(scanner.Bytes(), &record) != nil || record == nil {
+		if json.Unmarshal(trimmed, &record) != nil || record == nil {
 			continue
 		}
 		if numOr(record, "t", 0) >= since {
