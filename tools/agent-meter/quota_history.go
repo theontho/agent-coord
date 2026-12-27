@@ -334,7 +334,7 @@ func saveQuotaHistoryTailSidecar(path string, st *quotaHistoryTailState) {
 
 func scanQuotaHistoryTailFromReader(r io.Reader, st *quotaHistoryTailState) {
 	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	sc.Buffer(make([]byte, 64*1024), 1024*1024)
 	for sc.Scan() {
 		line := bytes.TrimSpace(sc.Bytes())
 		if len(line) == 0 {
@@ -705,7 +705,7 @@ func pruneQuotaHistoryLocked(path string, now, retentionSec, maxBytes int64) err
 	var kept []encodedPt
 	var totalBytes int64
 	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	sc.Buffer(make([]byte, 64*1024), 1024*1024)
 	for sc.Scan() {
 		raw := bytes.TrimSpace(sc.Bytes())
 		if len(raw) == 0 {
@@ -1074,7 +1074,7 @@ func LoadQuotaHistory(stateDir string, opts QuotaHistoryQuery) ([]QuotaHistoryPo
 
 	var pts []QuotaHistoryPoint
 	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	sc.Buffer(make([]byte, 64*1024), 1024*1024)
 	for sc.Scan() {
 		raw := bytes.TrimSpace(sc.Bytes())
 		if len(raw) == 0 {

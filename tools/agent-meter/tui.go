@@ -397,6 +397,8 @@ type tuiModel struct {
 	inboxGen                uint64
 	quotaGen                uint64
 	otherGen                uint64
+	nonLinkedSnapGen        uint64
+	linkedGen               uint64
 	redactedCacheOK         bool
 	redactedKey             tuiRedactCacheKey
 	redactedBaseKey         tuiRedactBaseKey
@@ -492,26 +494,50 @@ func (m *tuiModel) bumpSnapGen() {
 	m.quotaGen++
 	m.otherGen++
 	m.redactedCacheOK = false
-	m.sessionViewCache = nil
-	m.jobViewCache = nil
 	m.usageDetailCache.ok = false
 }
 
 func (m *tuiModel) bumpStatusGen() {
 	m.snapGen++
 	m.statusGen++
+	m.nonLinkedSnapGen++
 }
 
 func (m *tuiModel) bumpInboxGen() {
 	m.snapGen++
 	m.inboxGen++
+	m.nonLinkedSnapGen++
 	m.redactedCacheOK = false
 }
 
 func (m *tuiModel) bumpQuotaGen() {
 	m.snapGen++
 	m.quotaGen++
+	m.nonLinkedSnapGen++
 	m.redactedCacheOK = false
+}
+
+// bumpNonLinkedSnapGen bumps snapGen for snapshot updates that never modify
+// m.snap.linked (e.g. provider/storage polls, rollup recomputations),
+// keeping JobView's associated-sessions cache warm while still invalidating
+// redacted snapshot caches.
+func (m *tuiModel) bumpNonLinkedSnapGen() {
+	m.snapGen++
+	m.otherGen++
+	m.nonLinkedSnapGen++
+	m.redactedCacheOK = false
+	m.usageDetailCache.ok = false
+}
+
+func (m *tuiModel) bumpLinkedGen() {
+	m.linkedGen++
+}
+
+// effectiveLinkedGen tracks changes to m.snap.linked without invalidating on
+// non-linked snapshot bumps (such as 2s status ticks), while still noticing
+// explicit bumpSnapGen() / direct snapGen increments made by callers and tests.
+func (m *tuiModel) effectiveLinkedGen() uint64 {
+	return m.linkedGen + (m.snapGen - m.nonLinkedSnapGen)
 }
 
 func (m *tuiModel) redactCacheKey() tuiRedactCacheKey {
@@ -1390,6 +1416,7 @@ func (m *tuiModel) applyUsageMsg(msg tuiUsageMsg, curSeq uint64, lastScanAt *int
 	// Show what the CURRENT mode calls for: a fleet refresh may finish after
 	// the user switched fleet mode off.
 	m.projectSources()
+	m.bumpLinkedGen()
 	if !m.fleetEnabled || msg.fleetSnap != nil {
 		m.projectErrors()
 	}
@@ -2343,6 +2370,7 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 					}
 				}
 				m.projectSources()
+				m.bumpLinkedGen()
 				if !m.fleetEnabled || m.snap.fleet != nil {
 					m.projectErrors()
 				}
@@ -4228,7 +4256,7 @@ func (m *tuiModel) renderFrameContent(width, height int, useColor bool) string {
 		}
 		m.jobViewTopRow = len(lines) + 1
 		jc := m.ensureJobViewCache()
-		assocSessions, _ := jc.getAssocForModel(m.jobViewJob, origLinkedSessions, m.snapGen)
+		assocSessions, _ := jc.getAssocForModel(m.jobViewJob, origLinkedSessions, m.effectiveLinkedGen())
 		st := m.jobViewState
 		st.Privacy = m.privacy
 		st.LinkedLoading = m.linkedIsLoading()
@@ -5441,7 +5469,7 @@ func (m *tuiModel) recomputeUsageFromRollupsWithSource(now int64, fromDiskCache 
 	m.snap.usagePartialFleet = partialFleet
 	m.usagePending = false
 	m.snap.now = now
-	m.bumpSnapGen()
+	m.bumpNonLinkedSnapGen()
 	return true
 }
 
@@ -5640,26 +5668,51 @@ func bedsideLiveWattsFromStatus(status map[string]any) (float64, bool) {
 // colliding host-local lease IDs across fleet hosts, and without summing mixed
 // currencies into a single ambiguous figure.
 func (m *tuiModel) recentJobsPowerSummary() (totalWh float64, costText string, hasPowerCost bool) {
-	var tot TuiPowerTotals
+	var localUnpricedWh float64
+	var byCurrency map[string]float64
+	var seenJobKeys map[string]bool
+	byCurrencyOwned := false
+
 	usePreAgg := m.snap.jobsPower != nil && m.snap.loadedJobs && m.hostFilter == "" &&
 		(!m.fleetEnabled || m.snap.jobsFleet)
 	if usePreAgg {
-		tot = *cloneTuiPowerTotals(m.snap.jobsPower)
+		src := m.snap.jobsPower
+		totalWh = src.TotalWh
+		localUnpricedWh = src.LocalUnpricedWh
+		byCurrency = src.ByCurrency
+		seenJobKeys = src.SeenJobKeys
 	} else {
-		tot = summarizeJobsPowerTotals(m.visibleRecentJobs(), m.snap.host)
+		tot := summarizeJobsPowerTotals(m.visibleRecentJobs(), m.snap.host)
+		totalWh = tot.TotalWh
+		localUnpricedWh = tot.LocalUnpricedWh
+		byCurrency = tot.ByCurrency
+		seenJobKeys = tot.SeenJobKeys
+		byCurrencyOwned = true
 	}
-	if tot.ByCurrency == nil {
-		tot.ByCurrency = map[string]float64{}
+
+	addCurrency := func(cur string, amt float64) {
+		if !byCurrencyOwned {
+			cp := make(map[string]float64, len(byCurrency)+1)
+			for k, v := range byCurrency {
+				cp[k] = v
+			}
+			byCurrency = cp
+			byCurrencyOwned = true
+		} else if byCurrency == nil {
+			byCurrency = make(map[string]float64, 1)
+		}
+		byCurrency[cur] += amt
 	}
+
 	for _, l := range m.activeLeases() {
 		id := str(l["id"])
 		lHost := str(l["host"])
-		if k := normalizeJobSeenKey(lHost, id, m.snap.host); k != "" && tot.SeenJobKeys[k] {
+		if k := normalizeJobSeenKey(lHost, id, m.snap.host); k != "" && seenJobKeys[k] {
 			continue
 		}
 		wh := fv(l["energy_wh"])
 		if wh > 0 {
-			tot.TotalWh += wh
+			totalWh += wh
 		}
 		pc := fv(l["power_cost_usd"])
 		if pc <= 0 {
@@ -5667,31 +5720,36 @@ func (m *tuiModel) recentJobsPowerSummary() (totalWh float64, costText string, h
 		}
 		if pc > 0 {
 			cur := firstNonEmpty(strings.TrimSpace(str(l["currency"])), "$")
-			tot.ByCurrency[cur] += pc
+			addCurrency(cur, pc)
 		} else if wh > 0 && normalizeJobHostKey(lHost, m.snap.host) == "__local__" {
-			tot.LocalUnpricedWh += wh
+			localUnpricedWh += wh
 		}
 	}
-	if tot.LocalUnpricedWh > 0 && (!m.fleetEnabled || m.fleetIncludesLocal()) {
+	if localUnpricedWh > 0 && (!m.fleetEnabled || m.fleetIncludesLocal()) {
 		if price, cur, ok := bedsidePricingFromStatus(m.snap.status); ok {
-			if c := (tot.LocalUnpricedWh / 1000.0) * price; c > 0 {
-				tot.ByCurrency[firstNonEmpty(strings.TrimSpace(cur), "$")] += c
+			if c := (localUnpricedWh / 1000.0) * price; c > 0 {
+				addCurrency(firstNonEmpty(strings.TrimSpace(cur), "$"), c)
 			}
 		}
 	}
-	if len(tot.ByCurrency) == 0 {
-		return tot.TotalWh, "", false
+	if len(byCurrency) == 0 {
+		return totalWh, "", false
 	}
-	curs := make([]string, 0, len(tot.ByCurrency))
-	for cur := range tot.ByCurrency {
+	if len(byCurrency) == 1 {
+		for cur, amt := range byCurrency {
+			return totalWh, formatEnergyCost(amt, cur), true
+		}
+	}
+	curs := make([]string, 0, len(byCurrency))
+	for cur := range byCurrency {
 		curs = append(curs, cur)
 	}
 	sort.Strings(curs)
 	parts := make([]string, 0, len(curs))
 	for _, cur := range curs {
-		parts = append(parts, formatEnergyCost(tot.ByCurrency[cur], cur))
+		parts = append(parts, formatEnergyCost(byCurrency[cur], cur))
 	}
-	return tot.TotalWh, strings.Join(parts, " + "), true
+	return totalWh, strings.Join(parts, " + "), true
 }
 
 func (m *tuiModel) formatOverviewPowerLine(compact bool, pal tuiPalette) string {
@@ -10243,6 +10301,7 @@ func cmdTUI(a *Args) error {
 			m.localLoadedJobs = true
 			m.localJobsSince = m.sinceLabel()
 			m.projectSources()
+			m.bumpLinkedGen()
 		}
 		loadUsage(true)
 		localRL := tr.Rollup(LocalHostLabel(), now)
@@ -10273,6 +10332,7 @@ func cmdTUI(a *Args) error {
 			m.peerRollups = m.fleetCache.Rollups()
 			m.snap.usage, m.snap.allAnalytics = tuiApplyFleetSnapshot(m.snap.usage, m.snap.allAnalytics, fs, now)
 			m.projectSources()
+			m.bumpLinkedGen()
 			m.projectErrors()
 		}
 		applyDumpFleet(true)
@@ -10915,7 +10975,7 @@ func cmdTUI(a *Args) error {
 			m.projectQuotas()
 			m.projectOrgCredits()
 			m.snap.now = nowRef
-			m.bumpSnapGen()
+			m.bumpNonLinkedSnapGen()
 			if m.shouldRefreshQuota(nowRef) {
 				startQuotaRefresh(false)
 			}
@@ -11033,7 +11093,7 @@ func cmdTUI(a *Args) error {
 		case msg := <-provStatusCh:
 			m.refreshingProvStatus = false
 			m.snap.providerStatus = msg.pStatus
-			m.bumpSnapGen()
+			m.bumpNonLinkedSnapGen()
 			draw()
 		case msg := <-orgCreditsCh:
 			m.applyOrgCreditsMsg(msg.credits, "")
@@ -11051,7 +11111,7 @@ func cmdTUI(a *Args) error {
 			m.snap.loadedStorage = true
 			cp := msg.rep
 			m.snap.storage = &cp
-			m.bumpSnapGen()
+			m.bumpNonLinkedSnapGen()
 			draw()
 		case <-ticker.C:
 			tickCount++

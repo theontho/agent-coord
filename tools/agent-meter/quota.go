@@ -28,10 +28,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -386,6 +388,10 @@ func loadQuotaCache(path string) *QuotaCache {
 }
 
 func saveQuotaCache(path string, c *QuotaCache) {
+	saveQuotaCacheWithRecord(path, c, true)
+}
+
+func saveQuotaCacheWithRecord(path string, c *QuotaCache, recordHistory bool) {
 	if path == "" || c == nil {
 		return
 	}
@@ -394,7 +400,7 @@ func saveQuotaCache(path string, c *QuotaCache) {
 		return
 	}
 	_ = atomicWriteFile(path, append(data, '\n'), 0o600)
-	if len(c.Accounts) > 0 {
+	if recordHistory && len(c.Accounts) > 0 {
 		accts := make([]AccountQuota, 0, len(c.Accounts))
 		for _, q := range c.Accounts {
 			if q != nil && len(q.Windows) > 0 {
@@ -405,6 +411,21 @@ func saveQuotaCache(path string, c *QuotaCache) {
 			_, _ = RecordQuotaHistory(filepath.Dir(path), accts, LocalHostLabel(), int64(nowFn()))
 		}
 	}
+}
+
+// isQuotaTransportErr reports whether err is a network/transport/timeout error
+// (as opposed to an HTTP auth/application error). Used to avoid multiplying
+// serial probe timeouts across fallback credentials or sibling endpoints on
+// dropped networks.
+func isQuotaTransportErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr)
 }
 
 func classifyQuota(q *AccountQuota) {
@@ -1448,8 +1469,12 @@ var (
 )
 
 func fetchClaudeOAuthUsage(token string) ([]byte, error) {
+	return fetchClaudeOAuthUsageCtx(context.Background(), token)
+}
+
+func fetchClaudeOAuthUsageCtx(parentCtx context.Context, token string) ([]byte, error) {
 	doReq := func(endpoint, ua string) (int, []byte, error) {
-		ctx, cancel := context.WithTimeout(context.Background(), quotaProbeTimeout)
+		ctx, cancel := context.WithTimeout(parentCtx, quotaProbeTimeout)
 		defer cancel()
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 		if err != nil {
@@ -1765,7 +1790,11 @@ func parseClaudeOAuthExtras(raw []byte, q *AccountQuota) {
 }
 
 func fetchClaudeOAuthProfile(token string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), quotaProbeTimeout)
+	return fetchClaudeOAuthProfileCtx(context.Background(), token)
+}
+
+func fetchClaudeOAuthProfileCtx(parentCtx context.Context, token string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(parentCtx, quotaProbeTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, claudeOAuthProfileEndpoint, nil)
 	if err != nil {
@@ -1854,34 +1883,145 @@ func fetchClaudeQuota(name string, cfg *QuotaAccountConfig, now int64) AccountQu
 	if cfg != nil {
 		claudeDir = cfg.ConfigDir
 	}
-	raw, err := quotaRunCmd(quotaProbeTimeout, envWithOverride("CLAUDE_CONFIG_DIR", claudeDir), "claude", "auth", "status")
-	if err == nil {
-		var auth struct {
-			LoggedIn         bool   `json:"loggedIn"`
-			Email            string `json:"email"`
-			OrgName          string `json:"orgName"`
-			SubscriptionType string `json:"subscriptionType"`
-			PlanTier         string `json:"planTier"`
+
+	// Read local token and optional fresh statusLine snapshot up front (local disk/env)
+	// so we can overlap `claude auth status` with OAuth /profile + /usage.
+	tok := claudeOAuthToken(claudeDir)
+	type claudeStatusLineSnap struct {
+		FetchedAt int64         `json:"fetched_at"`
+		Windows   []QuotaWindow `json:"windows"`
+	}
+	var statusSnap claudeStatusLineSnap
+	hasStatusSnap := false
+	if data, err := os.ReadFile(claudeStatusLinePath(name)); err == nil {
+		if json.Unmarshal(data, &statusSnap) == nil && len(statusSnap.Windows) > 0 && now-statusSnap.FetchedAt < 86400 {
+			hasStatusSnap = true
 		}
-		if json.Unmarshal([]byte(raw), &auth) == nil {
-			q.Account = auth.Email
-			q.Plan = auth.PlanTier
-			if q.Plan == "" {
-				q.Plan = auth.SubscriptionType
+	}
+
+	type claudeAuthParsed struct {
+		LoggedIn         bool   `json:"loggedIn"`
+		Email            string `json:"email"`
+		OrgName          string `json:"orgName"`
+		SubscriptionType string `json:"subscriptionType"`
+		PlanTier         string `json:"planTier"`
+	}
+	type claudeAuthRes struct {
+		raw    string
+		err    error
+		auth   claudeAuthParsed
+		parsed bool
+	}
+	type claudeOAuthRes struct {
+		profRaw   []byte
+		profErr   error
+		usageBody []byte
+		usageErr  error
+	}
+
+	runCmdFn := quotaRunCmd
+	profFn := quotaClaudeProfileAPI
+	usageFn := quotaClaudeAPI
+	isDefaultProfFn := reflect.ValueOf(profFn).Pointer() == reflect.ValueOf(fetchClaudeOAuthProfile).Pointer()
+	isDefaultUsageFn := reflect.ValueOf(usageFn).Pointer() == reflect.ValueOf(fetchClaudeOAuthUsage).Pointer()
+
+	runAuth := func() claudeAuthRes {
+		raw, err := runCmdFn(quotaProbeTimeout, envWithOverride("CLAUDE_CONFIG_DIR", claudeDir), "claude", "auth", "status")
+		res := claudeAuthRes{raw: raw, err: err}
+		if err == nil && json.Unmarshal([]byte(raw), &res.auth) == nil {
+			res.parsed = true
+		}
+		return res
+	}
+
+	var authRes claudeAuthRes
+	var oauthRes claudeOAuthRes
+
+	if tok != "" {
+		// Run `claude auth status` concurrently with OAuth /profile (and /usage
+		// when eligible), canceling/skipping outstanding network probes immediately
+		// if auth status definitively reports loggedIn:false.
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		authCh := make(chan claudeAuthRes, 1)
+		oauthCh := make(chan claudeOAuthRes, 1)
+
+		go func() {
+			defer restoreTerminalOnPanic()
+			res := runAuth()
+			if res.parsed && !res.auth.LoggedIn {
+				cancel()
 			}
-			if !auth.LoggedIn {
+			authCh <- res
+		}()
+
+		go func() {
+			defer restoreTerminalOnPanic()
+			var res claudeOAuthRes
+			if isDefaultProfFn {
+				res.profRaw, res.profErr = fetchClaudeOAuthProfileCtx(ctx, tok)
+			} else {
+				res.profRaw, res.profErr = profFn(tok)
+			}
+			skipUsage := hasStatusSnap || ctx.Err() != nil
+			if !skipUsage {
+				if res.profErr == nil {
+					var probeQ AccountQuota
+					if ok, inactive := applyClaudeSubscriptionProfile(res.profRaw, &probeQ); ok && inactive {
+						skipUsage = true
+					}
+				} else if strings.Contains(res.profErr.Error(), "HTTP 401") || strings.Contains(res.profErr.Error(), "HTTP 403") {
+					skipUsage = true
+				} else if isQuotaTransportErr(res.profErr) {
+					// Avoid doubling the probe timeout on a dropped network.
+					skipUsage = true
+					res.usageErr = res.profErr
+				}
+			}
+			if !skipUsage {
+				if isDefaultUsageFn {
+					res.usageBody, res.usageErr = fetchClaudeOAuthUsageCtx(ctx, tok)
+				} else {
+					res.usageBody, res.usageErr = usageFn(tok)
+				}
+			}
+			oauthCh <- res
+		}()
+
+		authRes = <-authCh
+		if authRes.parsed && !authRes.auth.LoggedIn {
+			cancel()
+			q.Account = authRes.auth.Email
+			q.Plan = firstNonEmpty(authRes.auth.PlanTier, authRes.auth.SubscriptionType)
+			q.Error = "claude not logged in"
+			classifyQuota(&q)
+			return q
+		}
+		oauthRes = <-oauthCh
+	} else {
+		authRes = runAuth()
+	}
+
+	if authRes.err == nil {
+		if authRes.parsed {
+			q.Account = authRes.auth.Email
+			q.Plan = firstNonEmpty(authRes.auth.PlanTier, authRes.auth.SubscriptionType)
+			if !authRes.auth.LoggedIn {
 				q.Error = "claude not logged in"
 				classifyQuota(&q)
 				return q
 			}
 		}
 	} else {
-		q.Error = fmt.Sprintf("claude auth status failed: %v", err)
+		q.Error = fmt.Sprintf("claude auth status failed: %v", authRes.err)
 	}
 
-	tok := claudeOAuthToken(claudeDir)
+	profRaw, profErr := oauthRes.profRaw, oauthRes.profErr
+	usageBody, usageErr := oauthRes.usageBody, oauthRes.usageErr
+
 	if tok != "" {
-		if profRaw, profErr := quotaClaudeProfileAPI(tok); profErr == nil {
+		if profErr == nil {
 			if ok, inactive := applyClaudeSubscriptionProfile(profRaw, &q); ok && inactive {
 				// A canceled/free account must not show the stale cached plan
 				// (max_20x) or a noisy usage-endpoint 429 error.
@@ -1912,34 +2052,28 @@ func fetchClaudeQuota(name string, cfg *QuotaAccountConfig, now int64) AccountQu
 	}
 
 	// 1. Check statusLine-ingested snapshot (zero API calls, never rate-limited).
-	if data, err := os.ReadFile(claudeStatusLinePath(name)); err == nil {
-		var snap struct {
-			FetchedAt int64         `json:"fetched_at"`
-			Windows   []QuotaWindow `json:"windows"`
-		}
-		if json.Unmarshal(data, &snap) == nil && len(snap.Windows) > 0 && now-snap.FetchedAt < 86400 {
-			q.Windows = snap.Windows
-			q.Source = "statusline"
-			q.FetchedAt = snap.FetchedAt
-			q.Error = ""
-			classifyQuota(&q)
-			return q
-		}
+	if hasStatusSnap {
+		q.Windows = statusSnap.Windows
+		q.Source = "statusline"
+		q.FetchedAt = statusSnap.FetchedAt
+		q.Error = ""
+		classifyQuota(&q)
+		return q
 	}
 
-	// 2. If a local OAuth token is present (env or .credentials.json), fetch live usage.
+	// 2. If a local OAuth token is present (env or .credentials.json), apply live usage.
 	if tok != "" {
-		if body, apiErr := quotaClaudeAPI(tok); apiErr == nil {
-			if wins := parseClaudeUsageWindows(body); len(wins) > 0 {
+		if usageErr == nil {
+			if wins := parseClaudeUsageWindows(usageBody); len(wins) > 0 {
 				q.Windows = wins
-				parseClaudeOAuthExtras(body, &q)
+				parseClaudeOAuthExtras(usageBody, &q)
 				q.Source = "oauth-api"
 				q.Error = ""
 				classifyQuota(&q)
 				return q
 			}
 		} else if q.Error == "" {
-			q.Note = fmt.Sprintf("OAuth failed (%v); run claude or --ingest-claude", apiErr)
+			q.Note = fmt.Sprintf("OAuth failed (%v); run claude or --ingest-claude", usageErr)
 		}
 	} else if q.Error == "" {
 		q.Note = "account verified via claude auth status; add 'agent-quota --ingest-claude' as a Claude statusLine hook (or set CLAUDE_CODE_OAUTH_TOKEN) for live 5h/7d percentages"
@@ -2374,6 +2508,7 @@ func collectQuotasWithLimits(cfg *ElasticConfig, providerFilter string, refresh,
 
 	var mu sync.Mutex
 	cacheChanged := false
+	snapshotsUpdated := false
 	peersChecked := false
 
 	// Pass 2: peer-first cache adoption (non-forced, non-cachedOnly, share_quotas enabled).
@@ -2416,6 +2551,7 @@ func collectQuotasWithLimits(cfg *ElasticConfig, providerFilter string, refresh,
 					cache.Accounts[t.name] = &cp
 					delete(cache.PeerCheckedAt, t.name)
 					cacheChanged = true
+					snapshotsUpdated = true
 					continue
 				}
 			}
@@ -2485,14 +2621,15 @@ func collectQuotasWithLimits(cfg *ElasticConfig, providerFilter string, refresh,
 				cache.PeerCheckedAt[tgt.name] = now
 			}
 			cacheChanged = true
+			snapshotsUpdated = true
 			mu.Unlock()
 		}(i, t)
 	}
 	wg.Wait()
 	if cacheChanged {
-		saveQuotaCache(cacheFile, cache)
+		saveQuotaCacheWithRecord(cacheFile, cache, false)
 	}
-	if !cachedOnly && len(results) > 0 {
+	if snapshotsUpdated && !cachedOnly && len(results) > 0 {
 		_, _ = RecordQuotaHistory(filepath.Dir(cacheFile), results, LocalHostLabel(), now)
 	}
 	return QuotaReport{FetchedAt: now, Accounts: results}

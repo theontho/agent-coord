@@ -597,18 +597,25 @@ func fetchOpenRouterQuota(name string, cfg *QuotaAccountConfig, now int64) Accou
 	}
 	var first AccountQuota
 	for i, cred := range creds {
-		q := fetchOpenRouterCredential(cred, name, now)
+		q, retryNext := fetchOpenRouterCredential(cred, name, now)
 		if q.Error == "" && (len(q.Windows) > 0 || q.Payable != nil || q.Note != "") {
 			return q
 		}
 		if i == 0 {
 			first = q
 		}
+		if !retryNext {
+			return first
+		}
 	}
 	return first
 }
 
-func fetchOpenRouterCredential(cred openRouterCredential, name string, now int64) AccountQuota {
+// fetchOpenRouterCredential probes one OpenRouter API key. It returns
+// retryNext=true only on HTTP 401/403 auth/permission failures so network
+// transport errors or timeouts abort the credential loop immediately instead
+// of multiplying serial timeouts.
+func fetchOpenRouterCredential(cred openRouterCredential, name string, now int64) (AccountQuota, bool) {
 	q := AccountQuota{
 		Name:      name,
 		Provider:  "openrouter",
@@ -650,26 +657,28 @@ func fetchOpenRouterCredential(cred openRouterCredential, name string, now int64
 	keyOK := keyReply.err == nil && keyReply.code == http.StatusOK
 	creditsOK := creditsReply.err == nil && creditsReply.code == http.StatusOK
 	if !keyOK && !creditsOK {
+		retryNext := false
 		switch {
-		case (keyReply.err == nil && (keyReply.code == http.StatusUnauthorized || keyReply.code == http.StatusForbidden)) ||
-			(creditsReply.err == nil && (creditsReply.code == http.StatusUnauthorized || creditsReply.code == http.StatusForbidden)):
-			q.Error = "OpenRouter API key rejected or lacks permission (HTTP 401/403)"
 		case keyReply.err != nil:
 			q.Error = fmt.Sprintf("openrouter usage request failed: %v", keyReply.err)
 		case creditsReply.err != nil:
 			q.Error = fmt.Sprintf("openrouter usage request failed: %v", creditsReply.err)
+		case (keyReply.err == nil && (keyReply.code == http.StatusUnauthorized || keyReply.code == http.StatusForbidden)) ||
+			(creditsReply.err == nil && (creditsReply.code == http.StatusUnauthorized || creditsReply.code == http.StatusForbidden)):
+			q.Error = "OpenRouter API key rejected or lacks permission (HTTP 401/403)"
+			retryNext = true
 		default:
 			q.Error = fmt.Sprintf("openrouter usage failed: HTTP %d/%d", keyReply.code, creditsReply.code)
 		}
 		classifyQuota(&q)
-		return q
+		return q, retryNext
 	}
 	// If the key endpoint rejected the credential, do not treat usable credits
 	// as a valid key result.
 	if keyReply.err == nil && (keyReply.code == http.StatusUnauthorized || keyReply.code == http.StatusForbidden) {
 		q.Error = "OpenRouter API key rejected (HTTP 401/403)"
 		classifyQuota(&q)
-		return q
+		return q, true
 	}
 	var keyBody, creditsBody []byte
 	if keyOK {
@@ -695,5 +704,5 @@ func fetchOpenRouterCredential(cred openRouterCredential, name string, now int64
 		q.Account = cred.Account
 	}
 	classifyQuota(&q)
-	return q
+	return q, false
 }
