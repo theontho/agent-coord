@@ -281,19 +281,24 @@ const (
 	// usageColdRollIntervalSec rolls the cold boundary forward at most every 6h.
 	usageColdRollIntervalSec = 6 * 3600
 
-	usageColdBinMagic          = "AMCB"
-	usageColdBinVersion        = uint16(1)
-	usageColdBinHeaderSize     = 32
-	usageColdBinFlagNormalized = uint32(1 << 0)
+	// Optional rebuildable binary cache beside canonical usage-cold.json.zst.
+	// Strictly validated by usage-cold.json.zst's (size, mtimeNS) and silently
+	// ignored/rebuilt on any mismatch, corruption, or unknown version.
+	usageColdCacheMagic          = "AMCB"
+	usageColdCacheVersion        = uint16(2)
+	usageColdCacheHeaderSize     = 48
+	usageColdCacheFlagNormalized = uint32(1 << 0)
 )
 
-type usageColdBinHeader struct {
+type usageColdCacheHeader struct {
 	BinVersion   uint16
 	StateVersion uint16
 	BucketCount  uint32
 	Flags        uint32
 	MinTS        int64
 	MaxTS        int64
+	SrcSize      int64
+	SrcMtimeNS   int64
 }
 
 type usageColdState struct {
@@ -304,71 +309,70 @@ type usageColdState struct {
 	Normalized bool                    `json:"-"`
 }
 
+// usageColdPathForState returns the canonical, authoritative cold archive path
+// (usage-cold.json.zst), strictly backwards- and downgrade-compatible with older
+// agent-meter binaries.
 func usageColdPathForState(statePath string) string {
-	if statePath == "" {
-		return ""
-	}
-	return filepath.Join(filepath.Dir(statePath), "usage-cold.bin.zst")
-}
-
-func usageColdLegacyPathForState(statePath string) string {
 	if statePath == "" {
 		return ""
 	}
 	return filepath.Join(filepath.Dir(statePath), "usage-cold.json.zst")
 }
 
-func resolveUsageColdPath(statePath string) (coldPath string, info os.FileInfo, isBin bool) {
+// usageColdCachePathForState returns the path of the optional, rebuildable
+// binary read-through cache beside usage-cold.json.zst.
+func usageColdCachePathForState(statePath string) string {
 	if statePath == "" {
-		return "", nil, false
+		return ""
 	}
-	binPath := usageColdPathForState(statePath)
-	if bi, err := os.Stat(binPath); err == nil {
-		return binPath, bi, true
-	}
-	legPath := usageColdLegacyPathForState(statePath)
-	if li, err := os.Stat(legPath); err == nil {
-		return legPath, li, false
-	}
-	return "", nil, false
+	return filepath.Join(filepath.Dir(statePath), "usage-cold.bin.zst")
 }
 
-func parseUsageColdBinHeader(hdr []byte) (usageColdBinHeader, bool, error) {
-	if len(hdr) < 4 || string(hdr[:4]) != usageColdBinMagic {
-		return usageColdBinHeader{}, false, nil
+func usageColdCachePathForCold(coldPath string) string {
+	if coldPath == "" {
+		return ""
 	}
-	if len(hdr) < usageColdBinHeaderSize {
-		return usageColdBinHeader{}, true, io.ErrUnexpectedEOF
+	return filepath.Join(filepath.Dir(coldPath), "usage-cold.bin.zst")
+}
+
+func parseUsageColdCacheHeader(hdr []byte) (usageColdCacheHeader, bool) {
+	if len(hdr) < usageColdCacheHeaderSize || string(hdr[:4]) != usageColdCacheMagic {
+		return usageColdCacheHeader{}, false
 	}
-	h := usageColdBinHeader{
+	h := usageColdCacheHeader{
 		BinVersion:   binary.LittleEndian.Uint16(hdr[4:6]),
 		StateVersion: binary.LittleEndian.Uint16(hdr[6:8]),
 		BucketCount:  binary.LittleEndian.Uint32(hdr[8:12]),
 		Flags:        binary.LittleEndian.Uint32(hdr[12:16]),
 		MinTS:        int64(binary.LittleEndian.Uint64(hdr[16:24])),
 		MaxTS:        int64(binary.LittleEndian.Uint64(hdr[24:32])),
+		SrcSize:      int64(binary.LittleEndian.Uint64(hdr[32:40])),
+		SrcMtimeNS:   int64(binary.LittleEndian.Uint64(hdr[40:48])),
 	}
-	if h.BinVersion > usageColdBinVersion || int(h.StateVersion) > usageStateVersion {
-		return h, true, errUsageNewer
+	if h.BinVersion != usageColdCacheVersion || int(h.StateVersion) != usageStateVersion {
+		return usageColdCacheHeader{}, false
 	}
-	if h.BinVersion == 0 || int(h.StateVersion) != usageStateVersion {
-		return h, true, usageVersionError(int(h.StateVersion))
-	}
-	return h, true, nil
+	return h, true
 }
 
-func peekUsageColdBinHeader(coldPath string) (usageColdBinHeader, bool, error) {
-	f, err := os.Open(coldPath)
+func peekUsageColdCacheHeader(cachePath string, coldInfo os.FileInfo) (usageColdCacheHeader, bool) {
+	if cachePath == "" || coldInfo == nil {
+		return usageColdCacheHeader{}, false
+	}
+	f, err := os.Open(cachePath)
 	if err != nil {
-		return usageColdBinHeader{}, false, err
+		return usageColdCacheHeader{}, false
 	}
 	defer f.Close()
-	var buf [usageColdBinHeaderSize]byte
-	n, err := io.ReadFull(f, buf[:])
-	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
-		return usageColdBinHeader{}, false, err
+	var buf [usageColdCacheHeaderSize]byte
+	if _, err := io.ReadFull(f, buf[:]); err != nil {
+		return usageColdCacheHeader{}, false
 	}
-	return parseUsageColdBinHeader(buf[:n])
+	h, ok := parseUsageColdCacheHeader(buf[:])
+	if !ok || h.SrcSize != coldInfo.Size() || h.SrcMtimeNS != coldInfo.ModTime().UnixNano() {
+		return usageColdCacheHeader{}, false
+	}
+	return h, true
 }
 
 func bucketsAreCanonical(buckets map[string]*UsageBucket) bool {
@@ -391,9 +395,31 @@ func bucketsAreCanonical(buckets map[string]*UsageBucket) bool {
 	return true
 }
 
-// encodeUsageColdState encodes cold buckets into the compact interned binary +
-// zstd format (usage-cold.bin.zst) with a 32-byte uncompressed header.
+// encodeUsageColdState encodes cold buckets into the canonical JSON+zstd format
+// (usage-cold.json.zst), 100% compatible with older agent-meter binaries.
 func encodeUsageColdState(buckets map[string]*UsageBucket) ([]byte, error) {
+	if buckets == nil {
+		buckets = map[string]*UsageBucket{}
+	}
+	raw, err := json.Marshal(usageColdState{
+		Version: usageStateVersion,
+		Buckets: buckets,
+	})
+	if err != nil {
+		return nil, err
+	}
+	enc, err := getUsageColdZstdEncoder()
+	if err != nil {
+		return nil, err
+	}
+	defer putUsageColdZstdEncoder(enc)
+	return enc.EncodeAll(raw, nil), nil
+}
+
+// encodeUsageColdCache encodes cold buckets into the optional rebuildable
+// interned binary+zstd cache (usage-cold.bin.zst), stamped with the
+// authoritative usage-cold.json.zst file's (srcSize, srcMtimeNS).
+func encodeUsageColdCache(buckets map[string]*UsageBucket, srcSize, srcMtimeNS int64) ([]byte, error) {
 	type coldItem struct {
 		key string
 		b   *UsageBucket
@@ -435,7 +461,6 @@ func encodeUsageColdState(buckets map[string]*UsageBucket) ([]byte, error) {
 		return id
 	}
 
-	// Pre-intern all strings so the string table is written before records.
 	for _, it := range items {
 		b := it.b
 		intern(b.Kind)
@@ -556,110 +581,88 @@ func encodeUsageColdState(buckets map[string]*UsageBucket) ([]byte, error) {
 
 	var hdrFlags uint32
 	if bucketsAreCanonical(buckets) {
-		hdrFlags |= usageColdBinFlagNormalized
+		hdrFlags |= usageColdCacheFlagNormalized
 	}
 
-	out := make([]byte, usageColdBinHeaderSize, usageColdBinHeaderSize+len(body)/4+64)
-	copy(out[0:4], usageColdBinMagic)
-	binary.LittleEndian.PutUint16(out[4:6], usageColdBinVersion)
+	out := make([]byte, usageColdCacheHeaderSize, usageColdCacheHeaderSize+len(body)/4+64)
+	copy(out[0:4], usageColdCacheMagic)
+	binary.LittleEndian.PutUint16(out[4:6], usageColdCacheVersion)
 	binary.LittleEndian.PutUint16(out[6:8], uint16(usageStateVersion))
 	binary.LittleEndian.PutUint32(out[8:12], uint32(len(items)))
 	binary.LittleEndian.PutUint32(out[12:16], hdrFlags)
 	binary.LittleEndian.PutUint64(out[16:24], uint64(minTS))
 	binary.LittleEndian.PutUint64(out[24:32], uint64(maxTS))
+	binary.LittleEndian.PutUint64(out[32:40], uint64(srcSize))
+	binary.LittleEndian.PutUint64(out[40:48], uint64(srcMtimeNS))
 	out = enc.EncodeAll(body, out)
 	return out, nil
 }
 
-// encodeUsageColdStateLegacyJSON encodes buckets in the legacy JSON+zstd format
-// (used by backwards-compatibility tests).
-func encodeUsageColdStateLegacyJSON(buckets map[string]*UsageBucket) ([]byte, error) {
-	if buckets == nil {
-		buckets = map[string]*UsageBucket{}
-	}
-	raw, err := json.Marshal(usageColdState{
-		Version: usageStateVersion,
-		Buckets: buckets,
-	})
-	if err != nil {
-		return nil, err
-	}
-	enc, err := getUsageColdZstdEncoder()
-	if err != nil {
-		return nil, err
-	}
-	defer putUsageColdZstdEncoder(enc)
-	return enc.EncodeAll(raw, nil), nil
-}
-
-func decodeUsageColdBinary(raw []byte) (*usageColdState, error) {
-	hdr, isBin, err := parseUsageColdBinHeader(raw)
-	if !isBin {
-		return nil, errors.New("not a binary cold archive")
-	}
-	if err != nil {
-		return nil, err
+func decodeUsageColdCache(raw []byte, wantSize, wantMtimeNS int64) (*usageColdState, bool) {
+	hdr, ok := parseUsageColdCacheHeader(raw)
+	if !ok || hdr.SrcSize != wantSize || hdr.SrcMtimeNS != wantMtimeNS {
+		return nil, false
 	}
 
 	dec, err := getUsageColdZstdDecoder()
 	if err != nil {
-		return nil, err
+		return nil, false
 	}
 	defer putUsageColdZstdDecoder(dec)
-	body, err := dec.DecodeAll(raw[usageColdBinHeaderSize:], nil)
+	body, err := dec.DecodeAll(raw[usageColdCacheHeaderSize:], nil)
 	if err != nil {
-		return nil, err
+		return nil, false
 	}
 
 	pos := 0
-	readUvarint := func() (uint64, error) {
+	readUvarint := func() (uint64, bool) {
 		v, n := binary.Uvarint(body[pos:])
 		if n <= 0 {
-			return 0, io.ErrUnexpectedEOF
+			return 0, false
 		}
 		pos += n
-		return v, nil
+		return v, true
 	}
-	readVarint := func() (int64, error) {
+	readVarint := func() (int64, bool) {
 		v, n := binary.Varint(body[pos:])
 		if n <= 0 {
-			return 0, io.ErrUnexpectedEOF
+			return 0, false
 		}
 		pos += n
-		return v, nil
+		return v, true
 	}
-	readFloat64 := func() (float64, error) {
+	readFloat64 := func() (float64, bool) {
 		if pos+8 > len(body) {
-			return 0, io.ErrUnexpectedEOF
+			return 0, false
 		}
 		v := math.Float64frombits(binary.LittleEndian.Uint64(body[pos : pos+8]))
 		pos += 8
-		return v, nil
+		return v, true
 	}
 
-	numStrs, err := readUvarint()
-	if err != nil || numStrs == 0 || numStrs > 1<<24 {
-		return nil, errors.New("corrupt cold string table")
+	numStrs, ok := readUvarint()
+	if !ok || numStrs == 0 || numStrs > 1<<24 {
+		return nil, false
 	}
 	strTable := make([]string, numStrs)
 	for i := uint64(1); i < numStrs; i++ {
-		slen, err := readUvarint()
-		if err != nil || slen > uint64(len(body)-pos) {
-			return nil, io.ErrUnexpectedEOF
+		slen, ok := readUvarint()
+		if !ok || slen > uint64(len(body)-pos) {
+			return nil, false
 		}
 		strTable[i] = string(body[pos : pos+int(slen)])
 		pos += int(slen)
 	}
-	getStr := func(idx uint64) (string, error) {
+	getStr := func(idx uint64) (string, bool) {
 		if idx >= numStrs {
-			return "", errors.New("corrupt cold string index")
+			return "", false
 		}
-		return strTable[idx], nil
+		return strTable[idx], true
 	}
 
 	count := int(hdr.BucketCount)
 	if count < 0 || count > 20_000_000 {
-		return nil, errors.New("corrupt cold bucket count")
+		return nil, false
 	}
 	slab := make([]UsageBucket, count)
 	costSlab := make([]float64, 0, count)
@@ -669,84 +672,84 @@ func decodeUsageColdBinary(raw []byte) (*usageColdState, error) {
 
 	var prevTS int64
 	for i := 0; i < count; i++ {
-		dts, err := readVarint()
-		if err != nil {
-			return nil, err
+		dts, ok := readVarint()
+		if !ok {
+			return nil, false
 		}
 		ts := prevTS + dts
 		prevTS = ts
 
-		kIdx, err := readUvarint()
-		if err != nil {
-			return nil, err
+		kIdx, ok := readUvarint()
+		if !ok {
+			return nil, false
 		}
-		pIdx, err := readUvarint()
-		if err != nil {
-			return nil, err
+		pIdx, ok := readUvarint()
+		if !ok {
+			return nil, false
 		}
-		mIdx, err := readUvarint()
-		if err != nil {
-			return nil, err
+		mIdx, ok := readUvarint()
+		if !ok {
+			return nil, false
 		}
-		rIdx, err := readUvarint()
-		if err != nil {
-			return nil, err
+		rIdx, ok := readUvarint()
+		if !ok {
+			return nil, false
 		}
-		kind, err := getStr(kIdx)
-		if err != nil {
-			return nil, err
+		kind, ok := getStr(kIdx)
+		if !ok {
+			return nil, false
 		}
-		prov, err := getStr(pIdx)
-		if err != nil {
-			return nil, err
+		prov, ok := getStr(pIdx)
+		if !ok {
+			return nil, false
 		}
-		model, err := getStr(mIdx)
-		if err != nil {
-			return nil, err
+		model, ok := getStr(mIdx)
+		if !ok {
+			return nil, false
 		}
-		repo, err := getStr(rIdx)
-		if err != nil {
-			return nil, err
+		repo, ok := getStr(rIdx)
+		if !ok {
+			return nil, false
 		}
 
 		if pos >= len(body) {
-			return nil, io.ErrUnexpectedEOF
+			return nil, false
 		}
 		flags := body[pos]
 		pos++
 
-		inTok, err := readVarint()
-		if err != nil {
-			return nil, err
+		inTok, ok := readVarint()
+		if !ok {
+			return nil, false
 		}
-		outTok, err := readVarint()
-		if err != nil {
-			return nil, err
+		outTok, ok := readVarint()
+		if !ok {
+			return nil, false
 		}
-		crTok, err := readVarint()
-		if err != nil {
-			return nil, err
+		crTok, ok := readVarint()
+		if !ok {
+			return nil, false
 		}
-		cwTok, err := readVarint()
-		if err != nil {
-			return nil, err
+		cwTok, ok := readVarint()
+		if !ok {
+			return nil, false
 		}
-		turns, err := readVarint()
-		if err != nil {
-			return nil, err
+		turns, ok := readVarint()
+		if !ok {
+			return nil, false
 		}
 		var reason int64
 		if flags&(1<<0) != 0 {
-			reason, err = readVarint()
-			if err != nil {
-				return nil, err
+			reason, ok = readVarint()
+			if !ok {
+				return nil, false
 			}
 		}
 		var costPtr *float64
 		if flags&(1<<1) != 0 {
-			c, err := readFloat64()
-			if err != nil {
-				return nil, err
+			c, ok := readFloat64()
+			if !ok {
+				return nil, false
 			}
 			costSlab = append(costSlab, c)
 			costPtr = &costSlab[len(costSlab)-1]
@@ -755,71 +758,71 @@ func decodeUsageColdBinary(raw []byte) (*usageColdState, error) {
 		if flags&(1<<2) != 0 {
 			var fixedPtr *float64
 			if flags&(1<<3) != 0 {
-				fv, err := readFloat64()
-				if err != nil {
-					return nil, err
+				fv, ok := readFloat64()
+				if !ok {
+					return nil, false
 				}
 				fixedSlab = append(fixedSlab, fv)
 				fixedPtr = &fixedSlab[len(fixedSlab)-1]
 			}
-			nParts, err := readUvarint()
-			if err != nil || nParts > 10000 {
-				return nil, errors.New("corrupt cold est parts")
+			nParts, ok := readUvarint()
+			if !ok || nParts > 10000 {
+				return nil, false
 			}
 			var parts []EstimatePart
 			if nParts > 0 {
 				parts = make([]EstimatePart, nParts)
 				for j := uint64(0); j < nParts; j++ {
 					if pos >= len(body) {
-						return nil, io.ErrUnexpectedEOF
+						return nil, false
 					}
 					pf := body[pos]
 					pos++
-					ppIdx, err := readUvarint()
-					if err != nil {
-						return nil, err
+					ppIdx, ok := readUvarint()
+					if !ok {
+						return nil, false
 					}
-					pmIdx, err := readUvarint()
-					if err != nil {
-						return nil, err
+					pmIdx, ok := readUvarint()
+					if !ok {
+						return nil, false
 					}
-					pp, err := getStr(ppIdx)
-					if err != nil {
-						return nil, err
+					pp, ok := getStr(ppIdx)
+					if !ok {
+						return nil, false
 					}
-					pm, err := getStr(pmIdx)
-					if err != nil {
-						return nil, err
+					pm, ok := getStr(pmIdx)
+					if !ok {
+						return nil, false
 					}
-					pIn, err := readVarint()
-					if err != nil {
-						return nil, err
+					pIn, ok := readVarint()
+					if !ok {
+						return nil, false
 					}
-					pOut, err := readVarint()
-					if err != nil {
-						return nil, err
+					pOut, ok := readVarint()
+					if !ok {
+						return nil, false
 					}
-					pCR, err := readVarint()
-					if err != nil {
-						return nil, err
+					pCR, ok := readVarint()
+					if !ok {
+						return nil, false
 					}
 					var pCW5, pCW1, pWeb int64
 					if pf&(1<<3) != 0 {
-						pCW5, err = readVarint()
-						if err != nil {
-							return nil, err
+						pCW5, ok = readVarint()
+						if !ok {
+							return nil, false
 						}
 					}
 					if pf&(1<<4) != 0 {
-						pCW1, err = readVarint()
-						if err != nil {
-							return nil, err
+						pCW1, ok = readVarint()
+						if !ok {
+							return nil, false
 						}
 					}
 					if pf&(1<<5) != 0 {
-						pWeb, err = readVarint()
-						if err != nil {
-							return nil, err
+						pWeb, ok = readVarint()
+						if !ok {
+							return nil, false
 						}
 					}
 					parts[j] = EstimatePart{
@@ -843,9 +846,9 @@ func decodeUsageColdBinary(raw []byte) (*usageColdState, error) {
 
 		var key string
 		if flags&(1<<4) != 0 {
-			klen, err := readUvarint()
-			if err != nil || klen > uint64(len(body)-pos) {
-				return nil, io.ErrUnexpectedEOF
+			klen, ok := readUvarint()
+			if !ok || klen > uint64(len(body)-pos) {
+				return nil, false
 			}
 			key = string(body[pos : pos+int(klen)])
 			pos += int(klen)
@@ -873,16 +876,46 @@ func decodeUsageColdBinary(raw []byte) (*usageColdState, error) {
 		buckets[key] = &slab[i]
 	}
 
+	if pos != len(body) {
+		return nil, false
+	}
+
 	return &usageColdState{
 		Version:    usageStateVersion,
 		Buckets:    buckets,
 		MinTS:      hdr.MinTS,
 		MaxTS:      hdr.MaxTS,
-		Normalized: hdr.Flags&usageColdBinFlagNormalized != 0,
-	}, nil
+		Normalized: hdr.Flags&usageColdCacheFlagNormalized != 0,
+	}, true
 }
 
-func readUsageColdState(coldPath string) (*usageColdState, os.FileInfo, error) {
+func readUsageColdCache(cachePath string, coldInfo os.FileInfo) (*usageColdState, bool) {
+	if cachePath == "" || coldInfo == nil {
+		return nil, false
+	}
+	raw, err := os.ReadFile(cachePath)
+	if err != nil {
+		return nil, false
+	}
+	return decodeUsageColdCache(raw, coldInfo.Size(), coldInfo.ModTime().UnixNano())
+}
+
+func writeUsageColdCacheBestEffort(coldPath string, coldInfo os.FileInfo, buckets map[string]*UsageBucket) {
+	if coldPath == "" || coldInfo == nil {
+		return
+	}
+	cachePath := usageColdCachePathForCold(coldPath)
+	if cachePath == "" || cachePath == coldPath {
+		return
+	}
+	if encoded, err := encodeUsageColdCache(buckets, coldInfo.Size(), coldInfo.ModTime().UnixNano()); err == nil {
+		_ = writeUsageStateAtomic(cachePath, encoded)
+	}
+}
+
+// readUsageColdJSONOnly reads authoritative usage-cold.json.zst directly
+// without consulting any optional binary cache.
+func readUsageColdJSONOnly(coldPath string) (*usageColdState, os.FileInfo, error) {
 	if coldPath == "" {
 		return nil, nil, nil
 	}
@@ -897,11 +930,6 @@ func readUsageColdState(coldPath string) (*usageColdState, os.FileInfo, error) {
 	if err != nil {
 		return nil, info, err
 	}
-	if len(raw) >= 4 && string(raw[:4]) == usageColdBinMagic {
-		cold, derr := decodeUsageColdBinary(raw)
-		return cold, info, derr
-	}
-	// Legacy usage-cold.json.zst format (transparent backwards-compatible read).
 	dec, err := getUsageColdZstdDecoder()
 	if err != nil {
 		return nil, info, err
@@ -932,6 +960,33 @@ func readUsageColdState(coldPath string) (*usageColdState, os.FileInfo, error) {
 		}
 	}
 	return &cold, info, nil
+}
+
+// readUsageColdState loads the authoritative cold archive usage-cold.json.zst,
+// using the optional rebuildable binary cache (usage-cold.bin.zst) whenever its
+// header strictly matches usage-cold.json.zst's (size, mtimeNS), and falling
+// back silently to usage-cold.json.zst (rebuilding the cache atomically) on any
+// mismatch, missing file, or corruption.
+func readUsageColdState(coldPath string) (*usageColdState, os.FileInfo, error) {
+	if coldPath == "" {
+		return nil, nil, nil
+	}
+	info, err := os.Stat(coldPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil, nil
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	if cached, ok := readUsageColdCache(usageColdCachePathForCold(coldPath), info); ok {
+		return cached, info, nil
+	}
+	cold, info, err := readUsageColdJSONOnly(coldPath)
+	if err != nil || cold == nil {
+		return cold, info, err
+	}
+	writeUsageColdCacheBestEffort(coldPath, info, cold.Buckets)
+	return cold, info, nil
 }
 
 // readUsageState reads path (merging cold compressed buckets if present). A
@@ -1010,8 +1065,7 @@ func readUsageStateNormalized(path string) (*UsageState, os.FileInfo, bool, erro
 	if err != nil {
 		return nil, info, false, err
 	}
-	coldPath, _, _ := resolveUsageColdPath(path)
-	cold, _, coldErr := readUsageColdState(coldPath)
+	cold, _, coldErr := readUsageColdState(usageColdPathForState(path))
 	if coldErr != nil {
 		return nil, info, false, coldErr
 	}
@@ -1045,8 +1099,9 @@ func moveAsideUsageFile(path string, err error) (aside string, keepReadOnly bool
 	return aside, false
 }
 
-// loadUsageHotFileForTracker reads usage.json and probes the cold archive
-// metadata (without decompressing cold buckets) for lazy cold loading.
+// loadUsageHotFileForTracker reads usage.json and probes authoritative
+// usage-cold.json.zst metadata (plus optional binary cache header if valid)
+// without decompressing cold buckets, enabling lazy cold loading.
 func loadUsageHotFileForTracker(path string) (
 	st *UsageState,
 	info os.FileInfo,
@@ -1058,7 +1113,14 @@ func loadUsageHotFileForTracker(path string) (
 	normalized bool,
 ) {
 	st, info, err := readUsageHotState(path)
-	coldPath, coldInfo, isBin := resolveUsageColdPath(path)
+	coldPath = usageColdPathForState(path)
+	if coldPath != "" {
+		if ci, cerr := os.Stat(coldPath); cerr == nil {
+			coldInfo = ci
+		} else if !errors.Is(cerr, fs.ErrNotExist) {
+			coldInfo = nil
+		}
+	}
 	if err != nil {
 		if info == nil || errors.Is(err, errUsageNewer) {
 			warnf("usage totals in %s are not being saved: %v", path, err)
@@ -1069,44 +1131,29 @@ func loadUsageHotFileForTracker(path string) (
 			warnf("usage totals in %s can't be read (%v) or moved aside; not saving", path, err)
 			return nil, nil, "", nil, 0, 0, false, false
 		}
-		for _, cp := range []string{usageColdPathForState(path), usageColdLegacyPathForState(path)} {
-			if cp != "" {
-				if _, serr := os.Stat(cp); serr == nil {
-					_, _ = moveAsideUsageFile(cp, err)
-				}
+		if coldPath != "" {
+			if _, serr := os.Stat(coldPath); serr == nil {
+				_, _ = moveAsideUsageFile(coldPath, err)
 			}
+			_ = os.Remove(usageColdCachePathForState(path))
+			_ = os.Remove(usageColdRollupPathForState(path))
 		}
 		warnf("usage totals in %s can't be read (%v); kept as %s and counted again from the agents' logs", path, err, aside)
 		return nil, nil, "", nil, 0, 0, true, false
 	}
 
 	if coldInfo != nil {
-		if isBin {
-			hdr, ok, herr := peekUsageColdBinHeader(coldPath)
-			if herr != nil {
-				if errors.Is(herr, errUsageNewer) {
-					warnf("usage totals in %s are not being saved: %v", coldPath, herr)
-					return nil, nil, coldPath, coldInfo, 0, 0, false, false
-				}
-				aside, _ := moveAsideUsageFile(coldPath, herr)
-				if aside == "" {
-					warnf("cold usage totals in %s can't be read (%v) or moved aside; not saving", coldPath, herr)
-					return nil, nil, coldPath, coldInfo, 0, 0, false, false
-				}
-				warnf("cold usage totals in %s can't be read (%v); kept as %s", coldPath, herr, aside)
-				coldPath = ""
-				coldInfo = nil
-			} else if ok {
+		coldCutoff = st.ColdCutoff
+		coldMinTS = st.ColdMinTS
+		if coldCutoff == 0 {
+			// If usage.json didn't record cold_cutoff (e.g. written by an older
+			// binary), check the optional binary cache header if it matches coldInfo.
+			if hdr, ok := peekUsageColdCacheHeader(usageColdCachePathForState(path), coldInfo); ok {
 				if hdr.MaxTS > 0 {
 					coldCutoff = hdr.MaxTS + usageBucketSec
-				} else {
-					coldCutoff = st.ColdCutoff
 				}
 				coldMinTS = hdr.MinTS
 			}
-		} else {
-			coldCutoff = st.ColdCutoff
-			coldMinTS = st.ColdMinTS
 		}
 	}
 
@@ -1162,9 +1209,9 @@ func (u *UsageTracker) activeHotBucketsLocked() map[string]*UsageBucket {
 	return u.hotBuckets
 }
 
-// ensureHotLoaded loads usage.json and cold archive header metadata without
-// decompressing cold buckets, so hot-only commands (--since 24h, --live,
-// sessions, limits) skip cold history completely.
+// ensureHotLoaded loads usage.json and authoritative usage-cold.json.zst stat
+// metadata without decompressing cold buckets, so hot-only commands
+// (--since 24h, --live, sessions, limits) skip cold history completely.
 func (u *UsageTracker) ensureHotLoaded() {
 	if u.loaded {
 		return
@@ -1193,9 +1240,10 @@ func (u *UsageTracker) ensureHotLoaded() {
 	u.refreshPricesLocked()
 }
 
-// ensureColdLoadedLocked decompresses and merges the cold archive into
-// u.state.Buckets on demand when a query, rollup, reprice, or cold save needs
-// historical buckets older than u.coldCutoff.
+// ensureColdLoadedLocked loads and merges the authoritative cold archive
+// (via validated optional binary cache or directly from usage-cold.json.zst)
+// into u.state.Buckets on demand when a query, rollup, reprice, or cold save
+// needs historical buckets older than u.coldCutoff.
 func (u *UsageTracker) ensureColdLoadedLocked() {
 	if u.coldLoaded || u.skipColdLoad || u.readOnly {
 		return
@@ -1219,8 +1267,9 @@ func (u *UsageTracker) ensureColdLoadedLocked() {
 			u.coldLoaded = true
 			return
 		}
+		_ = os.Remove(usageColdCachePathForCold(u.coldPath))
+		_ = os.Remove(usageColdRollupPathForState(u.opts.StatePath))
 		warnf("cold usage totals in %s can't be read (%v); kept as %s", u.coldPath, coldErr, aside)
-		u.coldPath = ""
 		u.coldFileInfo = nil
 		u.coldCutoff = 0
 		u.coldMinTS = 0
@@ -1264,16 +1313,20 @@ func (u *UsageTracker) syncWithFile() {
 		u.mu.Unlock()
 		return
 	}
-	path, known, knownCold, knownColdPath, readOnly := u.opts.StatePath, u.fileInfo, u.coldFileInfo, u.coldPath, u.readOnly
+	path, known, knownCold, readOnly := u.opts.StatePath, u.fileInfo, u.coldFileInfo, u.readOnly
 	u.mu.Unlock()
 
+	coldPath := usageColdPathForState(path)
 	info, err := os.Stat(path)
-	coldPath, coldInfo, _ := resolveUsageColdPath(path)
-	coldMissing := coldInfo == nil
+	coldInfo, coldErr := os.Stat(coldPath)
+	coldMissing := coldPath == "" || errors.Is(coldErr, fs.ErrNotExist)
+	if coldErr != nil && !coldMissing {
+		coldInfo = nil
+	}
 	if err != nil && errors.Is(err, fs.ErrNotExist) && coldMissing {
 		// Never saved, or deleted under us: what is in memory is all there is.
 		u.mu.Lock()
-		u.fileInfo, u.coldPath, u.coldFileInfo, u.coldCutoff, u.coldMinTS, u.readOnly = nil, "", nil, 0, 0, false
+		u.fileInfo, u.coldPath, u.coldFileInfo, u.coldCutoff, u.coldMinTS, u.readOnly = nil, coldPath, nil, 0, 0, false
 		u.coldLoaded = true
 		u.coldRollup.valid = false
 		u.dirty = u.dirty || known != nil || knownCold != nil
@@ -1282,7 +1335,7 @@ func (u *UsageTracker) syncWithFile() {
 		u.mu.Unlock()
 		return
 	}
-	if err == nil && !readOnly && sameUsageFile(info, known) && coldPath == knownColdPath && sameUsageFile(coldInfo, knownCold) {
+	if err == nil && !readOnly && sameUsageFile(info, known) && (coldErr == nil || coldMissing) && sameUsageFile(coldInfo, knownCold) {
 		return
 	}
 	st, info, coldPath, coldInfo, coldCutoff, coldMinTS, writable, normalized := loadUsageHotFileForTracker(path)

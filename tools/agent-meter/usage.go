@@ -257,14 +257,15 @@ func writeUsageStateAtomic(path string, data []byte) error {
 }
 
 type usageSavePlan struct {
-	statePath  string
-	stateData  []byte
-	coldPath   string
-	legacyCold string
-	coldData   []byte
-	cutoff     int64
-	minTS      int64
-	saveCold   bool
+	statePath     string
+	stateData     []byte
+	coldPath      string
+	coldCachePath string
+	coldData      []byte
+	coldBuckets   map[string]*UsageBucket
+	cutoff        int64
+	minTS         int64
+	saveCold      bool
 }
 
 func (u *UsageTracker) prepareUsageSaveLocked(now int64) (usageSavePlan, bool) {
@@ -283,7 +284,6 @@ func (u *UsageTracker) prepareUsageSaveLocked(now int64) (usageSavePlan, bool) {
 	}
 	targetCutoff := u.coldCutoff
 	saveCold := u.coldDirty
-	// Upgrade legacy usage-cold.json.zst to usage-cold.bin.zst whenever cold is saved.
 	if !saveCold && u.coldCutoff > 0 && !u.coldLoaded {
 		// Safety check: if any bucket in memory sits below coldCutoff, we must
 		// merge with the cold archive before rewriting.
@@ -319,6 +319,7 @@ func (u *UsageTracker) prepareUsageSaveLocked(now int64) (usageSavePlan, bool) {
 
 	hotBuckets := u.state.Buckets
 	var coldData []byte
+	var coldBucketsToCache map[string]*UsageBucket
 	coldMinTS := u.coldMinTS
 	if targetCutoff > 0 {
 		if !saveCold && u.coldFileInfo != nil && u.hotBucketsValidLocked() {
@@ -356,6 +357,7 @@ func (u *UsageTracker) prepareUsageSaveLocked(now int64) (usageSavePlan, bool) {
 					coldMinTS = u.coldMinTS
 				} else {
 					coldData = encoded
+					coldBucketsToCache = coldBuckets
 					saveCold = true
 				}
 			} else {
@@ -378,20 +380,23 @@ func (u *UsageTracker) prepareUsageSaveLocked(now int64) (usageSavePlan, bool) {
 		return usageSavePlan{}, false
 	}
 	return usageSavePlan{
-		statePath:  u.opts.StatePath,
-		stateData:  data,
-		coldPath:   usageColdPathForState(u.opts.StatePath),
-		legacyCold: usageColdLegacyPathForState(u.opts.StatePath),
-		coldData:   coldData,
-		cutoff:     targetCutoff,
-		minTS:      coldMinTS,
-		saveCold:   saveCold,
+		statePath:     u.opts.StatePath,
+		stateData:     data,
+		coldPath:      usageColdPathForState(u.opts.StatePath),
+		coldCachePath: usageColdCachePathForState(u.opts.StatePath),
+		coldData:      coldData,
+		coldBuckets:   coldBucketsToCache,
+		cutoff:        targetCutoff,
+		minTS:         coldMinTS,
+		saveCold:      saveCold,
 	}, true
 }
 
 func writeUsageSavePlan(plan usageSavePlan) (hotInfo, coldInfo os.FileInfo, coldWritten bool, err error) {
-	// Crash-safe write order: write immutable cold archive BEFORE hot usage.json
-	// so hot keys still win on collision if a crash occurs between writes.
+	// Crash-safe write order: write canonical cold archive (usage-cold.json.zst)
+	// BEFORE hot usage.json so hot keys still win on collision if a crash occurs
+	// between writes. Afterward, refresh the optional binary cache stamped with
+	// usage-cold.json.zst's exact (size, mtimeNS).
 	if plan.saveCold && len(plan.coldData) > 0 && plan.coldPath != "" {
 		if err = writeUsageStateAtomic(plan.coldPath, plan.coldData); err != nil {
 			return nil, nil, false, err
@@ -402,8 +407,10 @@ func writeUsageSavePlan(plan usageSavePlan) (hotInfo, coldInfo os.FileInfo, cold
 	if err = writeUsageStateAtomic(plan.statePath, plan.stateData); err != nil {
 		return nil, coldInfo, coldWritten, err
 	}
-	if coldWritten && plan.legacyCold != "" && plan.legacyCold != plan.coldPath {
-		_ = os.Remove(plan.legacyCold)
+	if coldWritten && coldInfo != nil && plan.coldCachePath != "" && plan.coldBuckets != nil {
+		if cacheData, cerr := encodeUsageColdCache(plan.coldBuckets, coldInfo.Size(), coldInfo.ModTime().UnixNano()); cerr == nil {
+			_ = writeUsageStateAtomic(plan.coldCachePath, cacheData)
+		}
 	}
 	hotInfo, err = os.Stat(plan.statePath)
 	return hotInfo, coldInfo, coldWritten, err
@@ -2122,12 +2129,27 @@ func (u *UsageTracker) Scan(now int64) {
 			u.coldMinTS = savePlan.minTS
 			u.coldRollup.valid = false
 			u.rebuildHotBucketIndexLocked()
-			if saveColdRollup != nil {
-				saveColdRollup.cutoff = savePlan.cutoff
-				if coldInfo != nil {
-					saveColdRollup.coldSize = coldInfo.Size()
-					saveColdRollup.coldMtime = coldInfo.ModTime().UnixNano()
+			// Never persist a sidecar computed against an older cold cutoff/archive.
+			saveColdRollup = nil
+			if coldInfo != nil && savePlan.cutoff > 0 && savePlan.coldBuckets != nil {
+				tzLoc, tzName, tzOff, minOff, maxOff, winStart := currentColdRollupTZKey(now, savePlan.minTS, savePlan.cutoff)
+				c := coldRollupCache{
+					valid:       true,
+					cutoff:      savePlan.cutoff,
+					coldSize:    coldInfo.Size(),
+					coldMtime:   coldInfo.ModTime().UnixNano(),
+					tzLocation:  tzLoc,
+					tzName:      tzName,
+					tzOffset:    tzOff,
+					coldMinOff:  minOff,
+					coldMaxOff:  maxOff,
+					windowStart: winStart,
+					pricesID:    u.state.Prices,
+					rows:        BuildColdRollupDaily(savePlan.coldBuckets, savePlan.cutoff, now),
 				}
+				u.coldRollup = c
+				cp := c
+				saveColdRollup = &cp
 			}
 		}
 		if err != nil {
@@ -2533,38 +2555,38 @@ func (u *UsageTracker) buildRollupLocked(host string, now int64) (UsageRollup, *
 	}
 	// Fast incremental path: when a cold cutoff exists strictly before the 24h
 	// rolling window and cold buckets have not been modified.
-	if u.coldCutoff > 0 && u.coldCutoff <= now-86400-usageBucketSec && !u.coldDirty && u.hotBucketsValidLocked() {
-		tzName, tzOff, minOff, maxOff := currentColdRollupTZKey(now, u.coldMinTS, u.coldCutoff)
-		if u.coldRollup.matches(u.coldCutoff, u.coldFileInfo, u.state.Prices, tzName, tzOff, minOff, maxOff) {
+	if u.coldCutoff > 0 && u.coldCutoff <= now-86400-usageBucketSec && !u.coldDirty && u.coldFileInfo != nil && u.hotBucketsValidLocked() {
+		tzLoc, tzName, tzOff, minOff, maxOff, winStart := currentColdRollupTZKey(now, u.coldMinTS, u.coldCutoff)
+		if u.coldRollup.matches(u.coldCutoff, u.coldFileInfo, u.state.Prices, tzLoc, tzName, tzOff, minOff, maxOff, winStart) {
 			return BuildUsageRollupFromColdAndHot(u.coldRollup.rows, u.activeHotBucketsLocked(), host, now), nil
 		}
-		if !u.coldLoaded && u.opts.StatePath != "" && u.coldFileInfo != nil {
-			if sc, ok := loadColdRollupSidecar(u.opts.StatePath, u.coldCutoff, u.coldFileInfo, u.state.Prices, tzName, tzOff, minOff, maxOff); ok {
+		if !u.coldLoaded && u.opts.StatePath != "" {
+			if sc, ok := loadColdRollupSidecar(u.opts.StatePath, u.coldCutoff, u.coldFileInfo, u.state.Prices, tzLoc, tzName, tzOff, minOff, maxOff, winStart); ok {
 				u.coldRollup = sc
 				return BuildUsageRollupFromColdAndHot(u.coldRollup.rows, u.activeHotBucketsLocked(), host, now), nil
 			}
 		}
 		// Cache miss: load cold buckets, aggregate cold once, cache in memory + sidecar.
 		u.ensureColdLoadedLocked()
-		if u.hotBucketsValidLocked() {
+		if u.hotBucketsValidLocked() && u.coldFileInfo != nil {
 			coldRows := BuildColdRollupDaily(u.state.Buckets, u.coldCutoff, now)
 			c := coldRollupCache{
-				valid:      true,
-				cutoff:     u.coldCutoff,
-				tzName:     tzName,
-				tzOffset:   tzOff,
-				coldMinOff: minOff,
-				coldMaxOff: maxOff,
-				pricesID:   u.state.Prices,
-				rows:       coldRows,
-			}
-			if u.coldFileInfo != nil {
-				c.coldSize = u.coldFileInfo.Size()
-				c.coldMtime = u.coldFileInfo.ModTime().UnixNano()
+				valid:       true,
+				cutoff:      u.coldCutoff,
+				coldSize:    u.coldFileInfo.Size(),
+				coldMtime:   u.coldFileInfo.ModTime().UnixNano(),
+				tzLocation:  tzLoc,
+				tzName:      tzName,
+				tzOffset:    tzOff,
+				coldMinOff:  minOff,
+				coldMaxOff:  maxOff,
+				windowStart: winStart,
+				pricesID:    u.state.Prices,
+				rows:        coldRows,
 			}
 			u.coldRollup = c
 			var sidecar *coldRollupCache
-			if u.opts.StatePath != "" && !u.readOnly && u.coldFileInfo != nil {
+			if u.opts.StatePath != "" && !u.readOnly {
 				cp := c
 				sidecar = &cp
 			}

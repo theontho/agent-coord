@@ -346,29 +346,33 @@ func BuildUsageRollupFromColdAndHot(coldDaily []UsageRollupRow, hotBuckets map[s
 }
 
 type coldRollupCache struct {
-	valid      bool
-	cutoff     int64
-	coldSize   int64
-	coldMtime  int64
-	tzName     string
-	tzOffset   int
-	coldMinOff int
-	coldMaxOff int
-	pricesID   string
-	rows       []UsageRollupRow
+	valid       bool
+	cutoff      int64
+	coldSize    int64
+	coldMtime   int64
+	tzLocation  string
+	tzName      string
+	tzOffset    int
+	coldMinOff  int
+	coldMaxOff  int
+	windowStart string
+	pricesID    string
+	rows        []UsageRollupRow
 }
 
 type coldRollupSidecar struct {
-	Version    int              `json:"version"`
-	Cutoff     int64            `json:"cutoff"`
-	ColdSize   int64            `json:"cold_size"`
-	ColdMtime  int64            `json:"cold_mtime"`
-	TZName     string           `json:"tz_name"`
-	TZOffset   int              `json:"tz_offset"`
-	ColdMinOff int              `json:"cold_min_off"`
-	ColdMaxOff int              `json:"cold_max_off"`
-	PricesID   string           `json:"prices_id"`
-	Daily      []UsageRollupRow `json:"daily"`
+	Version     int              `json:"version"`
+	Cutoff      int64            `json:"cutoff"`
+	ColdSize    int64            `json:"cold_size"`
+	ColdMtime   int64            `json:"cold_mtime"`
+	TZLocation  string           `json:"tz_location"`
+	TZName      string           `json:"tz_name"`
+	TZOffset    int              `json:"tz_offset"`
+	ColdMinOff  int              `json:"cold_min_off"`
+	ColdMaxOff  int              `json:"cold_max_off"`
+	WindowStart string           `json:"window_start"`
+	PricesID    string           `json:"prices_id"`
+	Daily       []UsageRollupRow `json:"daily"`
 }
 
 func usageColdRollupPathForState(statePath string) string {
@@ -378,7 +382,9 @@ func usageColdRollupPathForState(statePath string) string {
 	return filepath.Join(filepath.Dir(statePath), "usage-cold-rollup.json")
 }
 
-func currentColdRollupTZKey(now, coldMinTS, coldCutoff int64) (tzName string, tzOff, minOff, maxOff int) {
+func currentColdRollupTZKey(now, coldMinTS, coldCutoff int64) (tzLoc, tzName string, tzOff, minOff, maxOff int, winStart string) {
+	loc := time.Unix(now, 0).Local().Location()
+	tzLoc = loc.String()
 	tzName, tzOff = time.Unix(now, 0).Local().Zone()
 	if coldMinTS > 0 {
 		_, minOff = time.Unix(coldMinTS, 0).Local().Zone()
@@ -386,23 +392,27 @@ func currentColdRollupTZKey(now, coldMinTS, coldCutoff int64) (tzName string, tz
 	if coldCutoff > 0 {
 		_, maxOff = time.Unix(coldCutoff, 0).Local().Zone()
 	}
-	return tzName, tzOff, minOff, maxOff
+	winStart = localDayStart(now, 1-usageRollupDays).Format("2006-01-02")
+	return tzLoc, tzName, tzOff, minOff, maxOff, winStart
 }
 
-func (c *coldRollupCache) matches(cutoff int64, coldInfo os.FileInfo, pricesID string, tzName string, tzOff, minOff, maxOff int) bool {
+func (c *coldRollupCache) matches(cutoff int64, coldInfo os.FileInfo, pricesID, tzLoc, tzName string, tzOff, minOff, maxOff int, curWinStart string) bool {
 	if !c.valid || cutoff <= 0 || c.cutoff != cutoff || c.pricesID != pricesID ||
-		c.tzName != tzName || c.tzOffset != tzOff || c.coldMinOff != minOff || c.coldMaxOff != maxOff {
+		c.tzLocation != tzLoc || c.tzName != tzName || c.tzOffset != tzOff ||
+		c.coldMinOff != minOff || c.coldMaxOff != maxOff ||
+		c.windowStart == "" || c.windowStart > curWinStart {
 		return false
 	}
-	if coldInfo != nil {
-		if c.coldSize != coldInfo.Size() || c.coldMtime != coldInfo.ModTime().UnixNano() {
-			return false
-		}
+	if coldInfo == nil {
+		return false
+	}
+	if c.coldSize != coldInfo.Size() || c.coldMtime != coldInfo.ModTime().UnixNano() {
+		return false
 	}
 	return true
 }
 
-func loadColdRollupSidecar(statePath string, cutoff int64, coldInfo os.FileInfo, pricesID, tzName string, tzOff, minOff, maxOff int) (coldRollupCache, bool) {
+func loadColdRollupSidecar(statePath string, cutoff int64, coldInfo os.FileInfo, pricesID, tzLoc, tzName string, tzOff, minOff, maxOff int, curWinStart string) (coldRollupCache, bool) {
 	if statePath == "" || coldInfo == nil || cutoff <= 0 {
 		return coldRollupCache{}, false
 	}
@@ -415,38 +425,42 @@ func loadColdRollupSidecar(statePath string, cutoff int64, coldInfo os.FileInfo,
 		return coldRollupCache{}, false
 	}
 	c := coldRollupCache{
-		valid:      true,
-		cutoff:     sc.Cutoff,
-		coldSize:   sc.ColdSize,
-		coldMtime:  sc.ColdMtime,
-		tzName:     sc.TZName,
-		tzOffset:   sc.TZOffset,
-		coldMinOff: sc.ColdMinOff,
-		coldMaxOff: sc.ColdMaxOff,
-		pricesID:   sc.PricesID,
-		rows:       sc.Daily,
+		valid:       true,
+		cutoff:      sc.Cutoff,
+		coldSize:    sc.ColdSize,
+		coldMtime:   sc.ColdMtime,
+		tzLocation:  sc.TZLocation,
+		tzName:      sc.TZName,
+		tzOffset:    sc.TZOffset,
+		coldMinOff:  sc.ColdMinOff,
+		coldMaxOff:  sc.ColdMaxOff,
+		windowStart: sc.WindowStart,
+		pricesID:    sc.PricesID,
+		rows:        sc.Daily,
 	}
-	if !c.matches(cutoff, coldInfo, pricesID, tzName, tzOff, minOff, maxOff) {
+	if !c.matches(cutoff, coldInfo, pricesID, tzLoc, tzName, tzOff, minOff, maxOff, curWinStart) {
 		return coldRollupCache{}, false
 	}
 	return c, true
 }
 
 func saveColdRollupSidecar(statePath string, c coldRollupCache) {
-	if statePath == "" || !c.valid || c.cutoff <= 0 {
+	if statePath == "" || !c.valid || c.cutoff <= 0 || c.coldSize <= 0 || c.coldMtime == 0 {
 		return
 	}
 	sc := coldRollupSidecar{
-		Version:    usageRollupVersion,
-		Cutoff:     c.cutoff,
-		ColdSize:   c.coldSize,
-		ColdMtime:  c.coldMtime,
-		TZName:     c.tzName,
-		TZOffset:   c.tzOffset,
-		ColdMinOff: c.coldMinOff,
-		ColdMaxOff: c.coldMaxOff,
-		PricesID:   c.pricesID,
-		Daily:      c.rows,
+		Version:     usageRollupVersion,
+		Cutoff:      c.cutoff,
+		ColdSize:    c.coldSize,
+		ColdMtime:   c.coldMtime,
+		TZLocation:  c.tzLocation,
+		TZName:      c.tzName,
+		TZOffset:    c.tzOffset,
+		ColdMinOff:  c.coldMinOff,
+		ColdMaxOff:  c.coldMaxOff,
+		WindowStart: c.windowStart,
+		PricesID:    c.pricesID,
+		Daily:       c.rows,
 	}
 	if raw, err := json.Marshal(sc); err == nil {
 		_ = atomicWriteFile(usageColdRollupPathForState(statePath), raw, 0o600)

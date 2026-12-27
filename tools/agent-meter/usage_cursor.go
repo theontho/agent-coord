@@ -516,10 +516,12 @@ func buildCursorCombinedFullSQL() string {
 }
 
 func buildCursorCombinedIncrementalSQL(loMS int64) string {
-	// Normalize both ms (>1e11) and sec timestamps in composerHeaders so
-	// active composers within the lookback window use PK/unique B-tree range
-	// scans on cursorDiskKV instead of scanning the entire table.
-	activeCond := fmt.Sprintf("(CASE WHEN coalesce(lastUpdatedAt, createdAt, 0) > 100000000000 THEN coalesce(lastUpdatedAt, createdAt, 0) ELSE coalesce(lastUpdatedAt, createdAt, 0) * 1000 END) >= %d", loMS)
+	// Normalize both ms (>1e11) and sec timestamps in composerHeaders, treating
+	// non-NULL 0 lastUpdatedAt as absent so createdAt is consulted, and always
+	// including rows where both timestamps are 0/NULL so late-flushed or
+	// unstamped composers are never skipped.
+	tsExpr := "coalesce(NULLIF(lastUpdatedAt, 0), createdAt, 0)"
+	activeCond := fmt.Sprintf("((CASE WHEN %s > 100000000000 THEN %s ELSE %s * 1000 END) >= %d OR %s = 0)", tsExpr, tsExpr, tsExpr, loMS, tsExpr)
 	return fmt.Sprintf(
 		"SELECT 'M', (SELECT count(*) FROM composerHeaders);\n"+
 			"SELECT 'H', composerId, coalesce(workspaceId,''), coalesce(createdAt,0), coalesce(lastUpdatedAt,0) FROM composerHeaders WHERE %s;\n"+

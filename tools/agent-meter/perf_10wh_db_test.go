@@ -224,9 +224,12 @@ func Benchmark10WH_ColdArchive_100kBuckets(b *testing.B) {
 	tr.saveLocked()
 	tr.mu.Unlock()
 
-	// Report on-disk cold archive size.
+	// Report on-disk canonical cold archive and optional binary cache sizes.
 	if info, err := os.Stat(usageColdPathForState(statePath)); err == nil {
-		b.Logf("cold archive size (%s): %d bytes (%.2f MiB)", filepath.Base(usageColdPathForState(statePath)), info.Size(), float64(info.Size())/(1024*1024))
+		b.Logf("canonical cold archive size (%s): %d bytes (%.2f MiB)", filepath.Base(usageColdPathForState(statePath)), info.Size(), float64(info.Size())/(1024*1024))
+	}
+	if info, err := os.Stat(usageColdCachePathForState(statePath)); err == nil {
+		b.Logf("optional cold cache size (%s): %d bytes (%.2f MiB)", filepath.Base(usageColdCachePathForState(statePath)), info.Size(), float64(info.Size())/(1024*1024))
 	}
 
 	b.Run("Query24h_FreshTracker", func(b *testing.B) {
@@ -1066,7 +1069,7 @@ func Test10WH_TransferDeterminismAndAgedSkip(t *testing.T) {
 func Test10WH_ColdArchiveLegacyCompatFutureReadOnlyAndLazy(t *testing.T) {
 	now := int64(1797200000)
 
-	t.Run("legacy usage-cold.json.zst transparent read, lazy load, and upgrade to bin.zst", func(t *testing.T) {
+	t.Run("canonical usage-cold.json.zst downgrade compat, lazy load, and optional bin.zst cache", func(t *testing.T) {
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state")
 		statePath := filepath.Join(stateDir, "usage.json")
@@ -1098,16 +1101,17 @@ func Test10WH_ColdArchiveLegacyCompatFutureReadOnlyAndLazy(t *testing.T) {
 				},
 			},
 		}
-		legacyBytes, err := encodeUsageColdStateLegacyJSON(coldBuckets)
+		canonBytes, err := encodeUsageColdState(coldBuckets)
 		if err != nil {
 			t.Fatal(err)
 		}
-		legacyPath := usageColdLegacyPathForState(statePath)
-		if err := writeUsageStateAtomic(legacyPath, legacyBytes); err != nil {
+		coldPath := usageColdPathForState(statePath)
+		cachePath := usageColdCachePathForState(statePath)
+		if err := writeUsageStateAtomic(coldPath, canonBytes); err != nil {
 			t.Fatal(err)
 		}
 
-		// Write hot usage.json with ColdCutoff persisted.
+		// Write hot usage.json with ColdCutoff persisted (no bin.zst yet, like an older binary).
 		pt := loadPriceTableWithCatalog(opts.ConfigDir, opts.CatalogPath)
 		hotState := emptyUsageState()
 		hotState.Prices = pt.id()
@@ -1134,7 +1138,7 @@ func Test10WH_ColdArchiveLegacyCompatFutureReadOnlyAndLazy(t *testing.T) {
 		}
 		tr24.mu.Unlock()
 
-		// 2. Querying 30d transparently loads legacy usage-cold.json.zst!
+		// 2. Querying 30d reads canonical usage-cold.json.zst and populates optional usage-cold.bin.zst cache!
 		rep30 := tr24.Query(30*86400, "agent", "", false, now)
 		assertEq(t, rep30.Totals.Turns, int64(5))
 		assertEq(t, rep30.Totals.Input, int64(11000))
@@ -1143,28 +1147,44 @@ func Test10WH_ColdArchiveLegacyCompatFutureReadOnlyAndLazy(t *testing.T) {
 		if !tr24.coldLoaded {
 			t.Fatalf("expected 30d query to load cold archive")
 		}
-		// 3. Force cold rewrite -> upgrades to usage-cold.bin.zst and removes legacy json.zst.
+		// 3. Force cold rewrite -> writes canonical usage-cold.json.zst AND optional usage-cold.bin.zst cache.
 		tr24.dirty = true
 		tr24.coldDirty = true
 		tr24.lastScan = now
 		tr24.saveLocked()
 		tr24.mu.Unlock()
 
-		binPath := usageColdPathForState(statePath)
-		if _, err := os.Stat(binPath); err != nil {
-			t.Fatalf("expected upgraded %s to exist: %v", binPath, err)
+		if _, err := os.Stat(coldPath); err != nil {
+			t.Fatalf("expected canonical %s to remain present: %v", coldPath, err)
 		}
-		if _, err := os.Stat(legacyPath); !os.IsNotExist(err) {
-			t.Fatalf("expected legacy %s to be removed after bin.zst upgrade", legacyPath)
+		if _, err := os.Stat(cachePath); err != nil {
+			t.Fatalf("expected optional cache %s to exist: %v", cachePath, err)
 		}
 
-		// 4. Reload from usage-cold.bin.zst and verify exact round-trip fidelity (including Est parts & BuildProviderAnalytics).
+		// 4. Verify 100% downgrade compatibility: an older reader reading ONLY usage-cold.json.zst + usage.json
+		// sees 100% of the data (buckets, tokens, costs, Est parts)!
+		canonCold, _, err := readUsageColdJSONOnly(coldPath)
+		if err != nil {
+			t.Fatalf("readUsageColdJSONOnly failed: %v", err)
+		}
+		hotOnly, _, err := readUsageHotState(statePath)
+		if err != nil {
+			t.Fatalf("readUsageHotState failed: %v", err)
+		}
+		if canonCold.Buckets[coldKey] == nil || hotOnly.Buckets[hotKey] == nil {
+			t.Fatalf("downgrade check missing buckets: cold=%v hot=%v", canonCold.Buckets[coldKey] != nil, hotOnly.Buckets[hotKey] != nil)
+		}
+		if canonCold.Buckets[coldKey].Usage.Input != 10000 || canonCold.Buckets[coldKey].Usage.Est == nil || len(canonCold.Buckets[coldKey].Usage.Est.Parts) != 1 {
+			t.Fatalf("canonical usage-cold.json.zst lost fields: %+v", canonCold.Buckets[coldKey])
+		}
+
+		// 5. Reload via optional usage-cold.bin.zst cache and verify exact round-trip fidelity + lazy 24h skip.
 		trBin := newUsageTracker(opts)
 		repBin24 := trBin.Query(86400, "agent", "", false, now)
 		assertEq(t, repBin24.Totals.Turns, int64(1))
 		trBin.mu.Lock()
 		if trBin.coldLoaded {
-			t.Fatalf("expected 24h query against bin.zst to keep coldLoaded=false")
+			t.Fatalf("expected 24h query to keep coldLoaded=false")
 		}
 		trBin.mu.Unlock()
 
@@ -1176,11 +1196,103 @@ func Test10WH_ColdArchiveLegacyCompatFutureReadOnlyAndLazy(t *testing.T) {
 		if gotCold == nil || gotCold.Usage.Est == nil || len(gotCold.Usage.Est.Parts) != 1 ||
 			!gotCold.Usage.Est.Parts[0].Long || !gotCold.Usage.Est.Parts[0].Fast ||
 			gotCold.Usage.Est.Fixed == nil || *gotCold.Usage.Est.Fixed != hotCost {
-			t.Fatalf("binary cold archive round-trip lost Est fields: %+v", gotCold)
+			t.Fatalf("binary cold cache round-trip lost Est fields: %+v", gotCold)
 		}
+
+		// 6. Deleting optional usage-cold.bin.zst completely still loads 100% identically from usage-cold.json.zst!
+		if err := os.Remove(cachePath); err != nil {
+			t.Fatal(err)
+		}
+		trNoCache := newUsageTracker(opts)
+		repNoCache := trNoCache.Query(30*86400, "agent", "", false, now)
+		assertEq(t, repNoCache.Totals.Turns, int64(5))
+		assertEq(t, repNoCache.Totals.Input, int64(11000))
 	})
 
-	t.Run("future binary cold format version stays strictly read-only", func(t *testing.T) {
+	t.Run("optional bin.zst cache corruption, mismatch, future version, and ghost file all fall back cleanly", func(t *testing.T) {
+		root := t.TempDir()
+		statePath := filepath.Join(root, "state", "usage.json")
+		opts := UsageOptions{StatePath: statePath, HomeDir: root, OpenCodeDir: filepath.Join(root, "no-opencode"), ConfigDir: filepath.Join(root, "cfg")}
+		coldTS := ((now - 10*86400) / usageBucketSec) * usageBucketSec
+		coldKey := bucketKeyWithProvider(coldTS, "claude", "anthropic", "claude-opus-4-6", "repo-cold")
+		canonBytes, err := encodeUsageColdState(map[string]*UsageBucket{
+			coldKey: {TS: coldTS, Kind: "claude", Provider: "anthropic", Model: "claude-opus-4-6", Repo: "repo-cold", Usage: TokenUsage{Input: 4321, Output: 100, Turns: 2}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		coldPath := usageColdPathForState(statePath)
+		cachePath := usageColdCachePathForState(statePath)
+		if err := writeUsageStateAtomic(coldPath, canonBytes); err != nil {
+			t.Fatal(err)
+		}
+		pt := loadPriceTableWithCatalog(opts.ConfigDir, opts.CatalogPath)
+		hotState := emptyUsageState()
+		hotState.Prices = pt.id()
+		hotState.ProviderBackfill = usageProviderBackfillVersion
+		hotState.ColdCutoff = coldTS + usageBucketSec
+		hotState.ColdMinTS = coldTS
+		hotRaw, _ := json.Marshal(hotState)
+		if err := writeUsageStateAtomic(statePath, hotRaw); err != nil {
+			t.Fatal(err)
+		}
+
+		// Case A: corrupt cache bytes -> silently ignored & rebuilt from canonical usage-cold.json.zst (not readOnly!).
+		if err := writeUsageStateAtomic(cachePath, []byte("corrupt-cache-garbage")); err != nil {
+			t.Fatal(err)
+		}
+		trA := newUsageTracker(opts)
+		repA := trA.Query(30*86400, "agent", "", false, now)
+		assertEq(t, repA.Totals.Input, int64(4321))
+		trA.mu.Lock()
+		if trA.readOnly {
+			t.Fatalf("corrupt optional cache must not set readOnly=true")
+		}
+		trA.mu.Unlock()
+
+		// Case B: future binVersion=99 in optional cache -> silently ignored & rebuilt (not readOnly!).
+		futureCache := make([]byte, usageColdCacheHeaderSize+16)
+		copy(futureCache[0:4], usageColdCacheMagic)
+		futureCache[4] = 99
+		futureCache[6] = byte(usageStateVersion)
+		if err := writeUsageStateAtomic(cachePath, futureCache); err != nil {
+			t.Fatal(err)
+		}
+		trB := newUsageTracker(opts)
+		repB := trB.Query(30*86400, "agent", "", false, now)
+		assertEq(t, repB.Totals.Input, int64(4321))
+		trB.mu.Lock()
+		if trB.readOnly {
+			t.Fatalf("unknown optional cache binVersion must not set readOnly=true")
+		}
+		trB.mu.Unlock()
+
+		// Case C: cache stamped with stale mtime (canonical usage-cold.json.zst modified externally) -> rebuilt!
+		newCanonBytes, err := encodeUsageColdState(map[string]*UsageBucket{
+			coldKey: {TS: coldTS, Kind: "claude", Provider: "anthropic", Model: "claude-opus-4-6", Repo: "repo-cold", Usage: TokenUsage{Input: 9876, Output: 200, Turns: 3}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := writeUsageStateAtomic(coldPath, newCanonBytes); err != nil {
+			t.Fatal(err)
+		}
+		futureT := time.Now().Add(5 * time.Second)
+		_ = os.Chtimes(coldPath, futureT, futureT)
+		trC := newUsageTracker(opts)
+		repC := trC.Query(30*86400, "agent", "", false, now)
+		assertEq(t, repC.Totals.Input, int64(9876))
+
+		// Case D: ghost cache (canonical usage-cold.json.zst deleted, cache left behind) -> ignored (0 ghost buckets).
+		if err := os.Remove(coldPath); err != nil {
+			t.Fatal(err)
+		}
+		trD := newUsageTracker(opts)
+		repD := trD.Query(30*86400, "agent", "", false, now)
+		assertEq(t, repD.Totals.Input, int64(0))
+	})
+
+	t.Run("future canonical usage-cold.json.zst version stays strictly read-only", func(t *testing.T) {
 		captureWarnings(t)
 		root := t.TempDir()
 		statePath := filepath.Join(root, "state", "usage.json")
@@ -1189,33 +1301,34 @@ func Test10WH_ColdArchiveLegacyCompatFutureReadOnlyAndLazy(t *testing.T) {
 		if err := writeUsageStateAtomic(statePath, hotRaw); err != nil {
 			t.Fatal(err)
 		}
-		// Craft a future binVersion=99 cold archive header.
-		futureBin := make([]byte, usageColdBinHeaderSize+16)
-		copy(futureBin[0:4], usageColdBinMagic)
-		futureBin[4] = 99 // binVersion = 99
-		futureBin[6] = byte(usageStateVersion)
-		binPath := usageColdPathForState(statePath)
-		if err := writeUsageStateAtomic(binPath, futureBin); err != nil {
+		enc, err := zstd.NewWriter(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		futureCanon := enc.EncodeAll([]byte(`{"version":99,"buckets":{}}`), nil)
+		_ = enc.Close()
+		coldPath := usageColdPathForState(statePath)
+		if err := writeUsageStateAtomic(coldPath, futureCanon); err != nil {
 			t.Fatal(err)
 		}
 
 		tr := newUsageTracker(opts)
 		tr.mu.Lock()
-		tr.ensureHotLoaded()
+		tr.ensureLoaded()
 		if !tr.readOnly {
-			t.Fatalf("expected future binVersion=99 cold archive to force readOnly=true")
+			t.Fatalf("expected future canonical usage-cold.json.zst version=99 to force readOnly=true")
 		}
 		tr.dirty = true
 		tr.saveLocked()
 		tr.mu.Unlock()
 
-		got, _ := os.ReadFile(binPath)
-		if !bytes.Equal(got, futureBin) {
-			t.Fatalf("future cold archive was overwritten!")
+		got, _ := os.ReadFile(coldPath)
+		if !bytes.Equal(got, futureCanon) {
+			t.Fatalf("future canonical cold archive was overwritten!")
 		}
 	})
 
-	t.Run("corrupt binary cold archive is moved aside cleanly", func(t *testing.T) {
+	t.Run("corrupt canonical usage-cold.json.zst is moved aside and removes stale cache", func(t *testing.T) {
 		captureWarnings(t)
 		root := t.TempDir()
 		statePath := filepath.Join(root, "state", "usage.json")
@@ -1224,14 +1337,12 @@ func Test10WH_ColdArchiveLegacyCompatFutureReadOnlyAndLazy(t *testing.T) {
 		if err := writeUsageStateAtomic(statePath, hotRaw); err != nil {
 			t.Fatal(err)
 		}
-		// Valid 32-byte header with corrupt zstd body.
-		corruptBin := make([]byte, usageColdBinHeaderSize+12)
-		copy(corruptBin[0:4], usageColdBinMagic)
-		corruptBin[4] = 1
-		corruptBin[6] = byte(usageStateVersion)
-		copy(corruptBin[usageColdBinHeaderSize:], []byte("not-valid-zstd"))
-		binPath := usageColdPathForState(statePath)
-		if err := writeUsageStateAtomic(binPath, corruptBin); err != nil {
+		coldPath := usageColdPathForState(statePath)
+		cachePath := usageColdCachePathForState(statePath)
+		if err := writeUsageStateAtomic(coldPath, []byte("not-valid-zstd")); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeUsageStateAtomic(cachePath, []byte("stale-cache")); err != nil {
 			t.Fatal(err)
 		}
 
@@ -1243,9 +1354,12 @@ func Test10WH_ColdArchiveLegacyCompatFutureReadOnlyAndLazy(t *testing.T) {
 		}
 		tr.mu.Unlock()
 
-		found, _ := filepath.Glob(binPath + ".bad-*")
+		found, _ := filepath.Glob(coldPath + ".bad-*")
 		if len(found) != 1 {
 			t.Fatalf("expected corrupt cold archive moved aside to .bad-*, got %v", found)
+		}
+		if _, err := os.Stat(cachePath); !os.IsNotExist(err) {
+			t.Fatalf("expected stale cache %s to be removed when canonical cold archive is corrupt", cachePath)
 		}
 	})
 
@@ -1368,6 +1482,77 @@ func Test10WH_CursorStateDB_EmptyHeadersAndBoundedRecentIDs(t *testing.T) {
 		assertEq(t, rep.Totals.Output, int64(190)) // 100 + 50 + 40
 		assertEq(t, rep.Totals.Turns, int64(5))    // 1 + 2 + 1 + 1
 	})
+
+	t.Run("missing composerHeaders table falls back to full scan across incremental updates", func(t *testing.T) {
+		root := t.TempDir()
+		dbPath := filepath.Join(root, "Library", "Application Support", "Cursor", "User", "globalStorage", "state.vscdb")
+		tsISO := time.Unix(now-1800, 0).UTC().Format(time.RFC3339)
+		mustCreateSQLiteDB(t, dbPath,
+			`CREATE TABLE cursorDiskKV (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB);`,
+			`INSERT INTO cursorDiskKV VALUES ('bubbleId:nohdr-1:b1', '{"type":2,"modelInfo":{"modelName":"claude-4.5-sonnet"},"createdAt":"`+tsISO+`","tokenCount":{"inputTokens":600,"outputTokens":150}}');`,
+		)
+		tr := newUsageTracker(UsageOptions{StatePath: filepath.Join(root, "state", "usage.json"), HomeDir: root, ConfigDir: filepath.Join(root, "cfg")})
+		tr.mu.Lock()
+		tr.ensureLoaded()
+		tr.scanCursorStateDBLocked(dbPath, cutoff, nil)
+		tr.state.OpenCode["cursor:"+dbPath].DBMtime = 0
+		tr.mu.Unlock()
+
+		mustCreateSQLiteDB(t, dbPath,
+			`INSERT INTO cursorDiskKV VALUES ('bubbleId:nohdr-1:b2', '{"type":2,"modelInfo":{"modelName":"claude-4.5-sonnet"},"createdAt":"`+tsISO+`","tokenCount":{"inputTokens":300,"outputTokens":50}}');`,
+		)
+		tr.mu.Lock()
+		tr.scanCursorStateDBLocked(dbPath, cutoff, nil)
+		tr.mu.Unlock()
+
+		rep := tr.Query(7*86400, "agent", "cursor", false, now)
+		assertEq(t, rep.Totals.Input, int64(900))
+		assertEq(t, rep.Totals.Output, int64(200))
+		assertEq(t, rep.Totals.Turns, int64(2))
+	})
+
+	t.Run("late-flushed bubbles with stale or zero lastUpdatedAt are captured on incremental scan", func(t *testing.T) {
+		root := t.TempDir()
+		dbPath := filepath.Join(root, "Library", "Application Support", "Cursor", "User", "globalStorage", "state.vscdb")
+		hotTS := now - 120
+		hotMS := hotTS * 1000
+		hotISO := time.Unix(hotTS, 0).UTC().Format(time.RFC3339)
+		stale12hMS := (now - 12*3600) * 1000 // within 24h lookback window despite stale lastUpdatedAt
+		stale12hISO := time.Unix(now-12*3600, 0).UTC().Format(time.RFC3339)
+
+		mustCreateSQLiteDB(t, dbPath,
+			`CREATE TABLE cursorDiskKV (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB);`,
+			`CREATE TABLE composerHeaders (composerId TEXT PRIMARY KEY, workspaceId TEXT, createdAt INTEGER, lastUpdatedAt INTEGER);`,
+			`INSERT INTO composerHeaders VALUES ('hot-comp', '', `+itoa64(hotMS)+`, `+itoa64(hotMS)+`);`,
+			`INSERT INTO composerHeaders VALUES ('stale-hdr-comp', '', `+itoa64(stale12hMS)+`, `+itoa64(stale12hMS)+`);`,
+			`INSERT INTO composerHeaders VALUES ('zero-upd-comp', '', `+itoa64(hotMS)+`, 0);`,
+			`INSERT INTO composerHeaders VALUES ('zero-both-comp', '', 0, 0);`,
+			`INSERT INTO cursorDiskKV VALUES ('bubbleId:hot-comp:b1', '{"type":2,"modelInfo":{"modelName":"claude-4.5-sonnet"},"createdAt":"`+hotISO+`","tokenCount":{"inputTokens":100,"outputTokens":20}}');`,
+		)
+
+		tr := newUsageTracker(UsageOptions{StatePath: filepath.Join(root, "state", "usage.json"), HomeDir: root, ConfigDir: filepath.Join(root, "cfg")})
+		tr.mu.Lock()
+		tr.ensureLoaded()
+		tr.scanCursorStateDBLocked(dbPath, cutoff, nil)
+		tr.state.OpenCode["cursor:"+dbPath].DBMtime = 0
+		tr.mu.Unlock()
+
+		// Now flush late bubbles WITHOUT updating lastUpdatedAt on stale-hdr-comp, zero-upd-comp, or zero-both-comp!
+		mustCreateSQLiteDB(t, dbPath,
+			`INSERT INTO cursorDiskKV VALUES ('bubbleId:stale-hdr-comp:late1', '{"type":2,"modelInfo":{"modelName":"claude-4.5-sonnet"},"createdAt":"`+stale12hISO+`","tokenCount":{"inputTokens":200,"outputTokens":30}}');`,
+			`INSERT INTO cursorDiskKV VALUES ('bubbleId:zero-upd-comp:late2', '{"type":2,"modelInfo":{"modelName":"claude-4.5-sonnet"},"createdAt":"`+hotISO+`","tokenCount":{"inputTokens":300,"outputTokens":40}}');`,
+			`INSERT INTO cursorDiskKV VALUES ('bubbleId:zero-both-comp:late3', '{"type":2,"modelInfo":{"modelName":"claude-4.5-sonnet"},"createdAt":"`+hotISO+`","tokenCount":{"inputTokens":400,"outputTokens":50}}');`,
+		)
+
+		tr.mu.Lock()
+		tr.scanCursorStateDBLocked(dbPath, cutoff, nil)
+		tr.mu.Unlock()
+
+		rep := tr.Query(7*86400, "agent", "cursor", false, now)
+		assertEq(t, rep.Totals.Input, int64(1000)) // 100 + 200 + 300 + 400
+		assertEq(t, rep.Totals.Output, int64(140)) // 20 + 30 + 40 + 50
+		assertEq(t, rep.Totals.Turns, int64(4))
+	})
 }
 
 func Test10WH_PriceTable_SnapshotEquivalence(t *testing.T) {
@@ -1478,6 +1663,64 @@ func Test10WH_RollupIncrementalMatchesFullAndDailyQuery(t *testing.T) {
 	sidecarJSON, _ := json.Marshal(gotSidecar)
 	if !bytes.Equal(sidecarJSON, wantJSON) {
 		t.Fatalf("sidecar incremental rollup diverged from full BuildUsageRollup")
+	}
+
+	// Verify sidecar strict validation: corrupt JSON, mismatched ColdSize, mismatched TZLocation,
+	// and backward clock skew (WindowStart > curWinStart) all fall back silently to canonical cold archive!
+	sidecarPath := usageColdRollupPathForState(opts.StatePath)
+	rawSC, err := os.ReadFile(sidecarPath)
+	if err != nil {
+		t.Fatalf("expected sidecar %s to exist: %v", sidecarPath, err)
+	}
+	var origSC coldRollupSidecar
+	if err := json.Unmarshal(rawSC, &origSC); err != nil {
+		t.Fatal(err)
+	}
+	poisonCases := []struct {
+		name  string
+		write func()
+	}{
+		{"corrupt json", func() { _ = os.WriteFile(sidecarPath, []byte("{corrupt"), 0o600) }},
+		{"mismatched cold size", func() {
+			sc := origSC
+			sc.ColdSize++
+			sc.Daily = nil // would diverge if mistakenly accepted!
+			b, _ := json.Marshal(sc)
+			_ = os.WriteFile(sidecarPath, b, 0o600)
+		}},
+		{"mismatched tz location", func() {
+			sc := origSC
+			sc.TZLocation = "Pacific/Kiritimati"
+			sc.Daily = nil
+			b, _ := json.Marshal(sc)
+			_ = os.WriteFile(sidecarPath, b, 0o600)
+		}},
+		{"backward clock window_start", func() {
+			sc := origSC
+			sc.WindowStart = "2099-01-01"
+			sc.Daily = nil
+			b, _ := json.Marshal(sc)
+			_ = os.WriteFile(sidecarPath, b, 0o600)
+		}},
+	}
+	for _, tc := range poisonCases {
+		tc.write()
+		trBad := newUsageTracker(opts)
+		trBad.mu.Lock()
+		trBad.ensureHotLoaded()
+		trBad.addBucketWithProviderLocked(now-120, "claude", "anthropic", "claude-opus-4-6", "agent-coord", TokenUsage{Input: 555, Output: 99, Turns: 1})
+		trBad.mu.Unlock()
+		gotFallback := trBad.Rollup("host-a", now)
+		trBad.mu.Lock()
+		loaded := trBad.coldLoaded
+		trBad.mu.Unlock()
+		if !loaded {
+			t.Fatalf("%s: expected invalid sidecar to fall back to loading cold archive", tc.name)
+		}
+		fbJSON, _ := json.Marshal(gotFallback)
+		if !bytes.Equal(fbJSON, wantJSON) {
+			t.Fatalf("%s: fallback rollup diverged from full BuildUsageRollup", tc.name)
+		}
 	}
 
 	// Verify Query("day") matches manual per-bucket local calendar day sums.
@@ -1600,6 +1843,51 @@ func Test10WH_QuotaHistory_BadConditions(t *testing.T) {
 		}}, "h1", now-90)
 		if err != nil || n != 0 {
 			t.Fatalf("dedup after external append: n=%d err=%v, want 0", n, err)
+		}
+
+		// 3. Same-size, same-mtime external rewrite (boundary hash mismatch) must invalidate sidecar!
+		origInfo, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		origBytes, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Change remaining_percent 50 -> 40 and used_percent 50 -> 60 (exact same byte length!).
+		rewritten := bytes.Replace(origBytes, []byte(`"remaining_percent":50,"used_percent":50`), []byte(`"remaining_percent":40,"used_percent":60`), 1)
+		if len(rewritten) != len(origBytes) || bytes.Equal(rewritten, origBytes) {
+			t.Fatalf("expected same-size rewrite")
+		}
+		if err := os.WriteFile(path, rewritten, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Chtimes(path, origInfo.ModTime(), origInfo.ModTime())
+		quotaHistoryMu.Lock()
+		delete(quotaHistoryTail, path)
+		quotaHistoryMu.Unlock()
+		// Now recording 50% again must NOT be deduplicated because the rewritten file's latest value is 40%!
+		n, err = RecordQuotaHistory(stateDir, []AccountQuota{{
+			Provider: "claude", Account: "a@b.com", Name: "claude", Status: "ok", Source: "oauth-api", FetchedAt: now - 80,
+			Windows: []QuotaWindow{{Name: "5h", Remaining: 50, Used: 50}},
+		}}, "h1", now-80)
+		if err != nil || n != 1 {
+			t.Fatalf("expected same-size/same-mtime rewrite to bust sidecar via boundary hash: n=%d err=%v, want 1", n, err)
+		}
+
+		// 4. Truncating quota-history.jsonl to 0 bytes must clear stale sidecar and record cleanly.
+		if err := os.Truncate(path, 0); err != nil {
+			t.Fatal(err)
+		}
+		quotaHistoryMu.Lock()
+		delete(quotaHistoryTail, path)
+		quotaHistoryMu.Unlock()
+		n, err = RecordQuotaHistory(stateDir, []AccountQuota{{
+			Provider: "claude", Account: "a@b.com", Name: "claude", Status: "ok", Source: "oauth-api", FetchedAt: now - 70,
+			Windows: []QuotaWindow{{Name: "5h", Remaining: 50, Used: 50}},
+		}}, "h1", now-70)
+		if err != nil || n != 1 {
+			t.Fatalf("expected 0-byte truncation to ignore stale sidecar: n=%d err=%v, want 1", n, err)
 		}
 	})
 }

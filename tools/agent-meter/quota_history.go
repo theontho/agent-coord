@@ -365,15 +365,28 @@ func loadQuotaHistoryTailLocked(path string) *quotaHistoryTailState {
 		quotaHistoryTail[path] = st
 		return st
 	}
+	if info.Size() == 0 {
+		_ = os.Remove(quotaHistoryTailSidecarPath(path))
+		st := &quotaHistoryTailState{
+			path:         path,
+			size:         0,
+			modTimeNano:  info.ModTime().UnixNano(),
+			lastBySeries: map[string]QuotaHistoryPoint{},
+			lastDirectTS: map[string]int64{},
+		}
+		quotaHistoryTail[path] = st
+		return st
+	}
 	if cached, ok := quotaHistoryTail[path]; ok && cached.size == info.Size() && cached.modTimeNano == info.ModTime().UnixNano() {
 		return cached
 	}
 
-	// Fast path: load persisted tail sidecar validated against file size/mtime
-	// (or incremental seek from cached size when boundary hashes confirm pure append).
+	// Fast path: load persisted tail sidecar validated against file size, mtime,
+	// and head/tail boundary hashes (or incremental seek from cached size when
+	// boundary hashes confirm a pure append).
 	if raw, serr := os.ReadFile(quotaHistoryTailSidecarPath(path)); serr == nil {
 		var sc quotaHistoryTailSidecar
-		if json.Unmarshal(raw, &sc) == nil && sc.Version == quotaHistoryTailSidecarVersion {
+		if json.Unmarshal(raw, &sc) == nil && sc.Version == quotaHistoryTailSidecarVersion && sc.HeadHash != 0 {
 			if sc.LastBySeries == nil {
 				sc.LastBySeries = map[string]QuotaHistoryPoint{}
 			}
@@ -381,18 +394,24 @@ func loadQuotaHistoryTailLocked(path string) *quotaHistoryTailState {
 				sc.LastDirectTS = map[string]int64{}
 			}
 			if sc.Size == info.Size() && sc.ModTimeNano == info.ModTime().UnixNano() {
-				st := &quotaHistoryTailState{
-					path:         path,
-					size:         info.Size(),
-					modTimeNano:  info.ModTime().UnixNano(),
-					firstTS:      sc.FirstTS,
-					lastBySeries: sc.LastBySeries,
-					lastDirectTS: sc.LastDirectTS,
+				if f, oerr := os.Open(path); oerr == nil {
+					hh, th := hashQuotaFileBoundary(f, sc.Size)
+					_ = f.Close()
+					if hh == sc.HeadHash && th == sc.TailHash {
+						st := &quotaHistoryTailState{
+							path:         path,
+							size:         info.Size(),
+							modTimeNano:  info.ModTime().UnixNano(),
+							firstTS:      sc.FirstTS,
+							lastBySeries: sc.LastBySeries,
+							lastDirectTS: sc.LastDirectTS,
+						}
+						quotaHistoryTail[path] = st
+						return st
+					}
 				}
-				quotaHistoryTail[path] = st
-				return st
 			}
-			if sc.Size > 0 && sc.Size < info.Size() && sc.HeadHash != 0 {
+			if sc.Size > 0 && sc.Size < info.Size() {
 				if f, oerr := os.Open(path); oerr == nil {
 					hh, th := hashQuotaFileBoundary(f, sc.Size)
 					if hh == sc.HeadHash && th == sc.TailHash {
