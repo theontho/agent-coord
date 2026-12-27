@@ -175,7 +175,23 @@ func RunCmd(ctx context.Context, r Runner, c *Cmd) (int, error) {
 type ExecRunner struct{}
 
 // groupGrace is how long a cancelled process group may take to stop.
-const groupGrace = 10 * time.Second
+var groupGrace = 10 * time.Second
+
+func execGroupGrace(environ []string) time.Duration {
+	if raw, ok := lookupEnv(environ, "PR_COORD_STOP_GRACE"); ok {
+		if d, err := time.ParseDuration(strings.TrimSpace(raw)); err == nil && d >= 0 {
+			return d
+		}
+	}
+	return groupGrace
+}
+
+func execWaitDelay(grace time.Duration) time.Duration {
+	if grace <= 0 {
+		return 10 * time.Millisecond
+	}
+	return grace
+}
 
 // Start implements Runner.
 func (ExecRunner) Start(ctx context.Context, c *Cmd) (Process, error) {
@@ -190,16 +206,17 @@ func (ExecRunner) Start(ctx context.Context, c *Cmd) (Process, error) {
 	if err != nil {
 		return nil, err
 	}
+	grace := execGroupGrace(env)
 	cmd := exec.CommandContext(ctx, path, c.Args[1:]...)
 	cmd.Args[0] = c.Args[0]
 	cmd.WaitDelay = 2 * time.Second
 	cmd.Dir, cmd.Env = c.Dir, env
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = c.Stdin, c.Stdout, c.Stderr
 	started := make(chan struct{}) // p.group is set
-	p := &execProcess{ctx: ctx, cmd: cmd}
+	p := &execProcess{ctx: ctx, cmd: cmd, grace: grace}
 	if c.NewSession {
 		setNewSession(cmd)
-		cmd.WaitDelay = groupGrace
+		cmd.WaitDelay = execWaitDelay(grace)
 		cmd.Cancel = func() error {
 			<-started
 			p.cancelled = time.Now()
@@ -224,6 +241,7 @@ type execProcess struct {
 	cmd       *exec.Cmd
 	group     *processGroup
 	cancelled time.Time // when the group was told to stop
+	grace     time.Duration
 }
 
 func (p *execProcess) Pid() int { return p.cmd.Process.Pid }
@@ -232,7 +250,7 @@ func (p *execProcess) Wait() (int, error) {
 	defer p.group.close()
 	err := p.cmd.Wait()
 	if ctxErr := p.ctx.Err(); ctxErr != nil {
-		p.group.finish(p.cancelled.Add(groupGrace))
+		p.group.finish(p.cancelled.Add(p.grace))
 		return exitCode(p.cmd.ProcessState), fmt.Errorf("%s: %w", p.cmd.Args[0], ctxErr)
 	}
 	var exitErr *exec.ExitError

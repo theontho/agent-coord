@@ -370,7 +370,7 @@ func stopSignals() []os.Signal {
 func exitWithStdin(stdin io.Reader) {
 	_, _ = io.Copy(io.Discard, stdin)
 	signalOwnGroup(sigTERM)
-	time.Sleep(10 * time.Second)
+	time.Sleep(execGroupGrace(app.Environ))
 	signalOwnGroup(sigKILL)
 }
 

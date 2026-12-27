@@ -189,7 +189,7 @@ func collectHostsProcessProbe(host, probe string, timeout float64) *state.Host {
 	alias := P.HostSpec(host).ProcessProbeSSH
 	ssh := P.SSH(host)
 	if alias != "" && len(ssh) > 0 {
-		ssh = append(append([]string{}, ssh[:len(ssh)-1]...), alias)
+		ssh = sshArgv(alias)
 	}
 	cmd := []string{"sh", "-c", probe}
 	if len(ssh) > 0 {

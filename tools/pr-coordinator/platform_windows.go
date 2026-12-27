@@ -186,3 +186,6 @@ func listProcesses(ctx context.Context) ([]osProc, error) {
 func signalProcess(pid int, sig syscall.Signal) bool {
 	return false
 }
+
+// dirOwnedByCurrentUser is unused on Windows where SSH multiplexing is omitted.
+func dirOwnedByCurrentUser(os.FileInfo) bool { return false }

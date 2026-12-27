@@ -1057,8 +1057,9 @@ remote_agents = true
 		t.Fatalf("%q", r.Stdout)
 	}
 	argv := splitLines(c.ReadFile(filepath.Join(calls, "argv.1")))
-	if want := []string{"-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4", "winenv-alias",
-		"powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", remoteAgentsWindowsBootEncoded}; !slices.Equal(argv, want) {
+	wantArgv := append(sshArgv("winenv-alias")[1:],
+		"powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", remoteAgentsWindowsBootEncoded)
+	if !slices.Equal(argv, wantArgv) {
 		t.Fatalf("%q", argv)
 	}
 	head, rest := header(1)

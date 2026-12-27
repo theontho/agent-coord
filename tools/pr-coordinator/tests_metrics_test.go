@@ -16,6 +16,7 @@ import (
 )
 
 func TestEvidencePythonImportsMatchAst(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		src  string
 		want []string // nil: rejected like ast.parse's SyntaxError

@@ -125,3 +125,9 @@ func signalProcess(pid int, sig syscall.Signal) bool {
 	}
 	return syscall.Kill(pid, sig) == nil
 }
+
+// dirOwnedByCurrentUser reports whether info belongs to the current user.
+func dirOwnedByCurrentUser(info os.FileInfo) bool {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	return ok && int(st.Uid) == os.Getuid()
+}

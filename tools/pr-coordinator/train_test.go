@@ -21,6 +21,7 @@ import (
 )
 
 func TestTrainRetriesCancellationsOnlyNotTimeoutsOrTestFailures(t *testing.T) {
+	t.Parallel()
 	jobs := []runJob{
 		{Name: "required", Conclusion: "failure"},
 		{Name: "one", Conclusion: "cancelled"},
@@ -509,6 +510,7 @@ func TestTrainRunStopsWorkersOnCancelWithoutRecordingOrAsking(t *testing.T) {
 
 // Errors keep the failure classes the Python-era retry records used.
 func TestTrainFailureClasses(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		err  error
 		want string
