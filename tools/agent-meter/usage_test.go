@@ -14,6 +14,7 @@ import (
 )
 
 func TestPriceTableDefaultsOverridesAndLongTier(t *testing.T) {
+	t.Parallel()
 	pt := defaultPriceTable()
 	u := TokenUsage{Input: 1_000_000, Output: 100_000, CacheRead: 500_000, CacheWrite: 200_000}
 	// claude-opus-5-5: [4.0, 20.0, 0.20, 5.0, 8.0]
@@ -226,6 +227,7 @@ func TestAllSevenAgentParsersAndIncrementalTracking(t *testing.T) {
 }
 
 func TestParseJSONFilteredMatchesStdlibAndSkipsHugeFields(t *testing.T) {
+	t.Parallel()
 	hugeBlob := strings.Repeat(`quote \" and \\ and \\\" and [1,2,{\"a\":\"b\"}] `, 500)
 	sample := `{"type":"assistant","sessionId":"s-1","cwd":"/tmp/a\"b","big_ignored":"` + hugeBlob + `","nested_ignored":{"arr":[1,true,null,-3.5e2,{"deep":"x"}]},"message":{"id":"m1","content":[{"type":"text","text":"` + hugeBlob + `"}],"model":"claude-opus-5","usage":{"input_tokens":123,"output_tokens":45,"cache_read_input_tokens":67890,"speed":"fast"}}}`
 	if !json.Valid([]byte(sample)) {
@@ -267,6 +269,7 @@ func TestParseJSONFilteredMatchesStdlibAndSkipsHugeFields(t *testing.T) {
 }
 
 func TestParallelScanDeterministicClaudeDedup(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	now := time.Now().Unix() - 120
 	tsISO := time.Unix(now, 0).UTC().Format(time.RFC3339)
@@ -320,6 +323,7 @@ func TestVersionFlag(t *testing.T) {
 }
 
 func TestNoUnhashedGoEmbeds(t *testing.T) {
+	t.Parallel()
 	// scripts/release-tag and skill-dump's source_hash hash only *.go, go.mod,
 	// and go.sum. Guard against introducing a //go:embed on a non-Go file that
 	// could silently miss a release tag bump.
@@ -648,6 +652,7 @@ func TestUsageTrackerConcurrentScanAndNonBlockingQuery(t *testing.T) {
 }
 
 func TestFastTypedJSONLParsersEdgeCases(t *testing.T) {
+	t.Parallel()
 	pt := defaultPriceTable()
 
 	// 1. parseISO8601Bytes vs time.Parse across timezones, fractional seconds, and invalid calendar date.

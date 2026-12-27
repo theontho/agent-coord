@@ -18,12 +18,14 @@ var stuckWait = StuckAfter + 1
 func gpuLocks() []any { return []any{"gpu"} }
 
 func TestStuckHeadThatNoLeaseEndWouldHelpIsPassed(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.stuckHead(10*GiB, gib(11), gpuLocks(), stuckWait)
 	assertEq(t, state(f.ask(2, m("mem", gib(2), "agent", "c", "locks", gpuLocks()))), "granted")
 }
 
 func TestStuckHeadIsToldOnce(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	head := f.stuckHead(10*GiB, gib(11), gpuLocks(), stuckWait)
 	f.c.Tick()
@@ -51,12 +53,14 @@ func indexStr(s, sub string) int {
 }
 
 func TestHeadShortOfMemoryKeepsItsPlaceAtFirst(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.stuckHead(10*GiB, gib(11), gpuLocks(), 0)
 	assertEq(t, state(f.ask(2, m("mem", gib(2), "agent", "c"))), "waiting")
 }
 
 func TestHeadThatALeaseEndWouldFreeIsNotStuck(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.ask(2, m("mem", gib(4), "agent", "holder")) // really holds its 4 GiB
 	f.c.footprint = func(int) int64 { return 4 * GiB }
@@ -65,6 +69,7 @@ func TestHeadThatALeaseEndWouldFreeIsNotStuck(t *testing.T) {
 }
 
 func TestLeaseCountsOnlyWhatItReallyHolds(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.ask(2, m("mem", gib(4), "agent", "holder"))
 	f.c.footprint = func(int) int64 { return GiB / 8 }
@@ -73,6 +78,7 @@ func TestLeaseCountsOnlyWhatItReallyHolds(t *testing.T) {
 }
 
 func TestLeaseNeverCountsForMoreThanItsSize(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.ask(2, m("mem", gib(1), "agent", "holder"))
 	f.c.footprint = func(int) int64 { return 8 * GiB }
@@ -81,6 +87,7 @@ func TestLeaseNeverCountsForMoreThanItsSize(t *testing.T) {
 }
 
 func TestStuckHeadTakesItsTurnAgainOnceItWouldFit(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.stuckHead(10*GiB, gib(11), gpuLocks(), stuckWait)
 	f.available = 15*GiB + GiB/2
@@ -93,6 +100,7 @@ func TestStuckHeadTakesItsTurnAgainOnceItWouldFit(t *testing.T) {
 }
 
 func TestLineBehindAStuckHeadStaysInOrder(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.ask(5, m("mem", gib(1), "agent", "holder"))
 	f.stuckHead(10*GiB, gib(11), []any{}, stuckWait)
@@ -103,6 +111,7 @@ func TestLineBehindAStuckHeadStaysInOrder(t *testing.T) {
 }
 
 func TestStuckHeadDoesNotLetRequestsPastAWaitingExclusive(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.ask(1, m("agent", "holder"))
 	assertEq(t, state(f.ask(1, m("agent", "whole", "exclusive", true))), "waiting")
@@ -116,6 +125,7 @@ func TestStuckHeadDoesNotLetRequestsPastAWaitingExclusive(t *testing.T) {
 }
 
 func TestExclusiveRequestShortOfMemoryIsNeverStuck(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.available = 10 * GiB
 	f.c.Tick()
@@ -126,6 +136,7 @@ func TestExclusiveRequestShortOfMemoryIsNeverStuck(t *testing.T) {
 }
 
 func TestSmallRequestsPassAWaitingExclusiveHead(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.ask(4)
 	perf := f.ask(2, m("agent", "perf", "exclusive", true))
@@ -144,6 +155,7 @@ func TestSmallRequestsPassAWaitingExclusiveHead(t *testing.T) {
 }
 
 func TestSmallRequestsStopPassingAnExclusiveHeadAfterTheWindow(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.ask(4)
 	perf := f.ask(2, m("agent", "perf", "exclusive", true))
@@ -155,6 +167,7 @@ func TestSmallRequestsStopPassingAnExclusiveHeadAfterTheWindow(t *testing.T) {
 }
 
 func TestSmallRequestsSharingTheExclusiveHeadsLockWait(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.ask(4)
 	f.ask(2, m("agent", "perf", "exclusive", true, "locks", gpuLocks()))
@@ -163,6 +176,7 @@ func TestSmallRequestsSharingTheExclusiveHeadsLockWait(t *testing.T) {
 }
 
 func TestCheckKnowsSmallRequestsMayPassAnExclusiveHead(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.ask(4)
 	f.ask(2, m("agent", "perf", "exclusive", true))
@@ -171,6 +185,7 @@ func TestCheckKnowsSmallRequestsMayPassAnExclusiveHead(t *testing.T) {
 }
 
 func TestOnlySmallRequestsPassAnExclusiveRequestDeeperInLine(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.ask(2, m("mem", gib(4), "agent", "gpu1", "locks", gpuLocks()))
 	assertEq(t, state(f.ask(2, m("agent", "gpu2", "locks", gpuLocks()))), "waiting")
@@ -183,6 +198,7 @@ func TestOnlySmallRequestsPassAnExclusiveRequestDeeperInLine(t *testing.T) {
 }
 
 func TestExclusiveLockWaitsForTheLockNotForCPULeases(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	cpu := f.ask(3, m("agent", "cpu"))
 	gpu := f.ask(1, m("agent", "gpu1", "locks", gpuLocks()))
@@ -211,6 +227,7 @@ func TestExclusiveLockWaitsForTheLockNotForCPULeases(t *testing.T) {
 }
 
 func TestExclusiveLockCoresAreGuaranteedAfterWarmup(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	timed := f.ask(4, m("agent", "perf", "exclusive_locks", gpuLocks()))
 	plain := f.ask(2, m("agent", "plain", "locks", []any{"nas"}))
@@ -224,6 +241,7 @@ func TestExclusiveLockCoresAreGuaranteedAfterWarmup(t *testing.T) {
 }
 
 func TestReservedLeaseCoresCountInFull(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	reserved := f.ask(4, m("agent", "handover", "reserve", true, "expect", 600.0))
 	plain := f.ask(2, m("agent", "plain"))
@@ -250,6 +268,7 @@ func TestReservedLeaseCoresCountInFull(t *testing.T) {
 }
 
 func TestIdleReservedExclusiveLockIsNeverBorrowed(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.configure(8, 16, nil)
 	reserved := f.ask(6, m("agent", "handover", "exclusive_locks", gpuLocks(), "reserve", true, "expect", 600.0))
@@ -270,6 +289,7 @@ func TestIdleReservedExclusiveLockIsNeverBorrowed(t *testing.T) {
 }
 
 func TestReserveNeedsExpectAndRefusesIO(t *testing.T) {
+	t.Parallel()
 	// The CLI half (ac.main refusing these flags) belongs to the CLI tests.
 	f := newFixture(t)
 	assertContains(t, f.ask(1, m("reserve", true))["error"], "--expect")
@@ -277,6 +297,7 @@ func TestReserveNeedsExpectAndRefusesIO(t *testing.T) {
 }
 
 func TestPriorityJoinsAheadOfPlainRequestsAndNeverPreempts(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	holder := f.ask(6, m("agent", "holder", "expect", 600.0))
 	plain := f.ask(5, m("agent", "worker"))
@@ -307,6 +328,7 @@ func TestPriorityJoinsAheadOfPlainRequestsAndNeverPreempts(t *testing.T) {
 }
 
 func TestTinyJobsPassAPriorityHeadOnlyWithoutDelayingIt(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.ask(7, m("agent", "holder", "expect", 600.0))
 	f.ask(8, m("agent", "ship", "priority", "ship"))
@@ -317,6 +339,7 @@ func TestTinyJobsPassAPriorityHeadOnlyWithoutDelayingIt(t *testing.T) {
 }
 
 func TestTinyJobPassesAPlainHeadUnchanged(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.ask(7, m("agent", "holder", "expect", 600.0))
 	f.ask(8, m("agent", "big"))
@@ -324,6 +347,7 @@ func TestTinyJobPassesAPlainHeadUnchanged(t *testing.T) {
 }
 
 func TestBackfillSparesEveryWaitingPriorityRequest(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.ask(7, m("agent", "holder", "expect", 600.0))
 	f.ask(4, m("agent", "ship", "priority", "ship"))
@@ -336,6 +360,7 @@ func TestBackfillSparesEveryWaitingPriorityRequest(t *testing.T) {
 }
 
 func TestPriorityWaitsBehindAnExclusiveRequestPastItsPassWindow(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.ask(4, m("agent", "holder", "expect", 600.0))
 	late := f.ask(1, m("agent", "late", "exclusive", true))
@@ -348,6 +373,7 @@ func TestPriorityWaitsBehindAnExclusiveRequestPastItsPassWindow(t *testing.T) {
 }
 
 func TestBackfillSparesTheFirstShipNotOnlyTheWaitingGroup(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.ask(4, m("agent", "h1", "expect", 600.0))
 	f.ask(3, m("agent", "h2", "expect", 1200.0))
@@ -359,6 +385,7 @@ func TestBackfillSparesTheFirstShipNotOnlyTheWaitingGroup(t *testing.T) {
 }
 
 func TestATinyShortJobPassesAShipWithoutAProjectedStart(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.ask(7, m("agent", "holder", "expect", 600.0))
 	f.c.hooks.projection = func(*Lease) (*float64, []*Lease, bool) { return nil, nil, true }
@@ -371,6 +398,7 @@ func TestATinyShortJobPassesAShipWithoutAProjectedStart(t *testing.T) {
 }
 
 func TestABackfillPastAShipHeadRecordsItForOverrunTracking(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.ask(7, m("agent", "holder", "expect", 600.0))
 	ship := f.ask(8, m("agent", "ship", "priority", "ship"))
@@ -382,6 +410,7 @@ func TestABackfillPastAShipHeadRecordsItForOverrunTracking(t *testing.T) {
 }
 
 func TestCheckWithPriorityIgnoresPlainRequestsInLine(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.ask(6, m("agent", "holder", "expect", 600.0))
 	f.ask(7, m("agent", "worker"))
@@ -399,6 +428,7 @@ func TestCheckWithPriorityIgnoresPlainRequestsInLine(t *testing.T) {
 }
 
 func TestUnknownPriorityIsRefused(t *testing.T) {
+	t.Parallel()
 	// The CLI half (ac.main refusing --priority) belongs to the CLI tests.
 	f := newFixture(t)
 	assertContains(t, f.ask(1, m("priority", "urgent"))["error"], "unknown priority")
@@ -408,6 +438,7 @@ func TestUnknownPriorityIsRefused(t *testing.T) {
 }
 
 func TestExclusiveLockLeaseIsNotCountedTwice(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.timed(8, 1, 0, nil)
 	f.measureLeases(map[int]float64{os.Getpid(): 8.5}, nil, nil)
@@ -420,6 +451,7 @@ func TestExclusiveLockLeaseIsNotCountedTwice(t *testing.T) {
 }
 
 func TestUseAboveAnExclusiveLockLeasesSizeCountsAsLoad(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.timed(8, 1, 0, nil)
 	f.measureLeases(map[int]float64{os.Getpid(): 9.5}, nil, nil)
@@ -427,6 +459,7 @@ func TestUseAboveAnExclusiveLockLeasesSizeCountsAsLoad(t *testing.T) {
 }
 
 func TestUncappedHeldExclusiveLockLeaseAboveItsSize(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.timed(8, 1, 0, m("running", true))
 	f.measureLeases(map[int]float64{os.Getpid(): 11.0}, nil, nil)
@@ -434,6 +467,7 @@ func TestUncappedHeldExclusiveLockLeaseAboveItsSize(t *testing.T) {
 }
 
 func TestExclusiveLockLeaseBelowItsSizeKeepsItsCores(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.timed(8, 0, 0, nil)
 	f.measureLeases(map[int]float64{os.Getpid(): 3.0}, nil, nil)
@@ -442,6 +476,7 @@ func TestExclusiveLockLeaseBelowItsSizeKeepsItsCores(t *testing.T) {
 }
 
 func TestTwoExclusiveLockLeasesCountOnceEach(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.configure(12, 58, nil)
 	gpu := f.ask(4, m("agent", "gpu", "exclusive_locks", gpuLocks(), "pid", float64(os.Getpid())))
@@ -455,6 +490,7 @@ func TestTwoExclusiveLockLeasesCountOnceEach(t *testing.T) {
 }
 
 func TestExclusiveLockLeasePlusUnleasedLoad(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.timed(8, 0, 0, nil)
 	f.measureLeases(map[int]float64{os.Getpid(): 8.0}, ptr(10.0), nil)
@@ -463,6 +499,7 @@ func TestExclusiveLockLeasePlusUnleasedLoad(t *testing.T) {
 }
 
 func TestExclusiveLockLeaseWorkingOutsideItsTreeCountsOnce(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.timed(6, 0, 0, nil)
 	f.measureLeases(map[int]float64{os.Getpid(): 0.0}, ptr(6.9), nil)
@@ -471,6 +508,7 @@ func TestExclusiveLockLeaseWorkingOutsideItsTreeCountsOnce(t *testing.T) {
 }
 
 func TestIdleExclusiveLockLeaseKeepsItsCoresReserved(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.timed(6, 0, 0, nil)
 	f.measureLeases(map[int]float64{os.Getpid(): 0.0}, ptr(0.0), nil)
@@ -479,6 +517,7 @@ func TestIdleExclusiveLockLeaseKeepsItsCoresReserved(t *testing.T) {
 }
 
 func TestOrdinaryLeaseWorkingInAContainerCountsOnce(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.configure(12, 58, nil)
 	job := f.ask(4, m("agent", "docker", "pid", float64(os.Getppid())))
@@ -490,6 +529,7 @@ func TestOrdinaryLeaseWorkingInAContainerCountsOnce(t *testing.T) {
 }
 
 func TestIdleExclusiveLeaseBesideAnOrdinaryLeaseInAContainer(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.timed(6, 0, 0, nil)
 	job := f.ask(4, m("agent", "docker", "pid", float64(os.Getppid())))
@@ -500,6 +540,7 @@ func TestIdleExclusiveLeaseBesideAnOrdinaryLeaseInAContainer(t *testing.T) {
 }
 
 func TestOrdinaryLeaseInsideAnExclusiveLockLeasesTree(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	outer, inner := os.Getpid(), os.Getppid()
 	f.timed(8, 0, outer, nil)
@@ -511,6 +552,7 @@ func TestOrdinaryLeaseInsideAnExclusiveLockLeasesTree(t *testing.T) {
 }
 
 func TestNestedExclusiveLockLeasesAreMeasuredOnce(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	outer, inner := os.Getpid(), os.Getppid()
 	f.timed(6, 0, outer, nil)
@@ -524,6 +566,7 @@ func TestNestedExclusiveLockLeasesAreMeasuredOnce(t *testing.T) {
 }
 
 func TestARampingExclusiveLockLeaseIsNotOverSubtracted(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.timed(8, 0, 0, nil)
 	f.measureLeases(map[int]float64{os.Getpid(): 2.0}, nil, nil)
@@ -545,6 +588,7 @@ func TestARampingExclusiveLockLeaseIsNotOverSubtracted(t *testing.T) {
 }
 
 func TestExclusiveLockAndExclusiveTogetherAreRefused(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	if _, ok := f.ask(1, m("exclusive", true, "exclusive_locks", gpuLocks()))["error"]; !ok {
 		t.Fatal("expected an error")
@@ -552,6 +596,7 @@ func TestExclusiveLockAndExclusiveTogetherAreRefused(t *testing.T) {
 }
 
 func TestHeadroomKeepsCoresUnclaimedWhileItRuns(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	timed := f.ask(2, m("agent", "perf", "exclusive_locks", gpuLocks(), "headroom", 4.0))
 	assertEq(t, state(timed), "granted")
@@ -565,6 +610,7 @@ func TestHeadroomKeepsCoresUnclaimedWhileItRuns(t *testing.T) {
 }
 
 func TestHeadroomWaitsToStartUntilItIsFree(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	first := f.ask(5)
 	timed := f.ask(2, m("agent", "perf", "exclusive_locks", gpuLocks(), "headroom", 2.0))
@@ -575,6 +621,7 @@ func TestHeadroomWaitsToStartUntilItIsFree(t *testing.T) {
 }
 
 func TestHeadroomBeyondTheComputerIsRefused(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	if _, ok := f.ask(6, m("headroom", 4.0))["error"]; !ok {
 		t.Fatal("expected an error")
@@ -582,6 +629,7 @@ func TestHeadroomBeyondTheComputerIsRefused(t *testing.T) {
 }
 
 func TestStateFromAnOlderVersionStillLoads(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	data, _ := json.Marshal(map[string]any{"leases": []any{map[string]any{
 		"id": "L7", "agent": "old", "pid": os.Getpid(), "cores": 2.0, "mem": GiB,
@@ -601,6 +649,7 @@ func TestStateFromAnOlderVersionStillLoads(t *testing.T) {
 }
 
 func TestHistoryRecordsEachLeaseEvent(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	first := f.ask(6)
 	second := f.ask(4, m("agent", "b"))
@@ -636,6 +685,7 @@ func TestHistoryRecordsEachLeaseEvent(t *testing.T) {
 }
 
 func TestHistoryLogsWaitingOnlyWhenTheKindChanges(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.ask(1, m("agent", "gpu1", "locks", gpuLocks()))
 	hog := f.ask(5, m("agent", "hog"))
@@ -659,6 +709,7 @@ func TestHistoryLogsWaitingOnlyWhenTheKindChanges(t *testing.T) {
 }
 
 func TestHistoryRecordsCancelledRequests(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.ask(8)
 	waiting := f.ask(2, m("agent", "b"))

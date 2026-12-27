@@ -12,6 +12,7 @@ import (
 )
 
 func TestRound2WindowStartsWhenRequestBecomesHead(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.clock.freeze(100000)
 	f.ask(4, m("mem", gib(8), "expect", 7200.0))
@@ -25,6 +26,7 @@ func TestRound2WindowStartsWhenRequestBecomesHead(t *testing.T) {
 }
 
 func TestRound2TinyPassesAfterCapacityWindow(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.clock.freeze(100000)
 	f.ask(4, m("mem", gib(8), "expect", 7200.0))
@@ -35,6 +37,7 @@ func TestRound2TinyPassesAfterCapacityWindow(t *testing.T) {
 }
 
 func TestRound2TinyPassesDuringOverrun(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	holder := f.ask(4, m("mem", gib(8), "expect", 600.0))
 	f.ask(8, m("mem", gib(14), "agent", "head"))
@@ -46,6 +49,7 @@ func TestRound2TinyPassesDuringOverrun(t *testing.T) {
 }
 
 func TestRound2UnderusedEndingClaimCannotCreditRemainingHolder(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.configure(12, 58, nil)
 	a := f.ask(8, m("agent", "A", "expect", 3600.0))
@@ -61,6 +65,7 @@ func TestRound2UnderusedEndingClaimCannotCreditRemainingHolder(t *testing.T) {
 }
 
 func TestRound2ExplicitHolderExpectWithoutHistory(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.clock.freeze(100000)
 	f.ask(4, m("mem", gib(8), "expect", 7200.0))
@@ -70,6 +75,7 @@ func TestRound2ExplicitHolderExpectWithoutHistory(t *testing.T) {
 }
 
 func TestRound2HolderFallbackUsesHistoryMedian(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	x := &Lease{ID: "old", Agent: "other", Label: "other job", Cores: 1, Mem: GiB}
 	for _, run := range []float64{200, 300, 400} {
@@ -82,6 +88,7 @@ func TestRound2HolderFallbackUsesHistoryMedian(t *testing.T) {
 }
 
 func TestRound2PastEstimateHoldersCanEndOutOfOrder(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.clock.freeze(100000)
 	a := f.ask(1, m("mem", gib(2), "agent", "A", "expect", 36000.0))
@@ -95,6 +102,7 @@ func TestRound2PastEstimateHoldersCanEndOutOfOrder(t *testing.T) {
 }
 
 func TestRound2ExplicitHoldersEndOutOfOrder(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.clock.freeze(100000)
 	a := f.ask(1, m("mem", gib(2), "agent", "A", "expect", 36000.0))
@@ -109,6 +117,7 @@ func TestRound2ExplicitHoldersEndOutOfOrder(t *testing.T) {
 }
 
 func TestRound2TicketReasonUsesCurrentCapacityWithoutHistoryFlood(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.ask(6)
 	head := f.ask(4, m("agent", "head"))
@@ -122,6 +131,7 @@ func TestRound2TicketReasonUsesCurrentCapacityWithoutHistoryFlood(t *testing.T) 
 }
 
 func TestRound2StatusReasonUsesCurrentCapacity(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.ask(6)
 	f.ask(4, m("agent", "head"))
@@ -132,6 +142,7 @@ func TestRound2StatusReasonUsesCurrentCapacity(t *testing.T) {
 }
 
 func TestRound2MissingBackfillReasonDoesNotBreakTick(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.ask(6)
 	f.ask(7, m("agent", "head"))
@@ -143,6 +154,7 @@ func TestRound2MissingBackfillReasonDoesNotBreakTick(t *testing.T) {
 }
 
 func TestRound2GrantedHeadClearsProjectionKeys(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	holder := f.ask(6, m("expect", 600.0))
 	head := f.ask(4, m("agent", "head"))
@@ -165,6 +177,7 @@ func TestRound2GrantedHeadClearsProjectionKeys(t *testing.T) {
 }
 
 func TestTheLineIsFirstComeFirstServed(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.ask(5)
 	big := f.ask(7, m("agent", "b"))
@@ -175,6 +188,7 @@ func TestTheLineIsFirstComeFirstServed(t *testing.T) {
 }
 
 func TestSmallRequestsBackfillPastABlockedHead(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.ask(6)
 	assertState(t, f.ask(4, m("agent", "b")), "waiting")
@@ -182,6 +196,7 @@ func TestSmallRequestsBackfillPastABlockedHead(t *testing.T) {
 }
 
 func TestMediumBackfillFinishesBeforeBigHead(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.ask(4, m("mem", gib(8), "expect", 600.0))
 	head := f.ask(8, m("mem", gib(12), "agent", "big"))
@@ -195,6 +210,7 @@ func TestMediumBackfillFinishesBeforeBigHead(t *testing.T) {
 }
 
 func TestMediumBackfillLeavesHeadCapacity(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.ask(4, m("mem", gib(8), "expect", 600.0))
 	f.ask(6, m("mem", gib(10), "agent", "big"))
@@ -204,6 +220,7 @@ func TestMediumBackfillLeavesHeadCapacity(t *testing.T) {
 }
 
 func TestBackfillThatWouldDelayHeadIsHeldAndLogged(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.ask(4, m("mem", gib(8), "expect", 60.0))
 	f.ask(8, m("mem", gib(12), "agent", "big"))
@@ -215,6 +232,7 @@ func TestBackfillThatWouldDelayHeadIsHeldAndLogged(t *testing.T) {
 }
 
 func TestOverrunFreezesBackfillAndTellsAgentOnce(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	holder := f.ask(4, m("mem", gib(8), "expect", 600.0))
 	head := f.ask(8, m("mem", gib(14), "agent", "big"))
@@ -245,6 +263,7 @@ func TestOverrunFreezesBackfillAndTellsAgentOnce(t *testing.T) {
 }
 
 func TestMultipleBackfillsPreserveHeadReservation(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.ask(4, m("mem", gib(8), "expect", 60.0))
 	f.ask(6, m("mem", gib(12), "agent", "big"))
@@ -255,6 +274,7 @@ func TestMultipleBackfillsPreserveHeadReservation(t *testing.T) {
 }
 
 func TestOverdueBackfillThatLeavesRoomDoesNotFreezeLine(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	holder := f.ask(4, m("mem", gib(8), "expect", 600.0))
 	f.ask(6, m("mem", gib(12), "agent", "big"))
@@ -270,6 +290,7 @@ func TestOverdueBackfillThatLeavesRoomDoesNotFreezeLine(t *testing.T) {
 }
 
 func TestEstimateUsesRecentSuccessfulSamplesOnly(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	lease := &Lease{ID: "L0", Agent: "a", Label: "a job", Cores: 1, Mem: GiB}
 	runs := []float64{9999}
@@ -286,6 +307,7 @@ func TestEstimateUsesRecentSuccessfulSamplesOnly(t *testing.T) {
 }
 
 func TestBackfillPreservesHeadroomAndDiskRules(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.ask(4, m("mem", gib(8), "expect", 60.0))
 	f.ask(6, m("mem", gib(10), "agent", "big", "headroom", 2.0))
@@ -294,6 +316,7 @@ func TestBackfillPreservesHeadroomAndDiskRules(t *testing.T) {
 }
 
 func TestExpectDefaultsLearnFromSameAgentAndLabel(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	est, source := f.c.estimate("a", "a job")
 	assertEq(t, est, DefaultExpect)
@@ -321,6 +344,7 @@ func TestExpectDefaultsLearnFromSameAgentAndLabel(t *testing.T) {
 }
 
 func TestReviewSlidingStartAndEarlyEnd(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.clock.freeze(100000)
 	a := f.ask(1, m("mem", gib(5), "agent", "A", "expect", 1800.0))
@@ -334,6 +358,7 @@ func TestReviewSlidingStartAndEarlyEnd(t *testing.T) {
 }
 
 func TestReviewTinyWithoutProjection(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.setBusy(6)
 	f.ask(4, m("agent", "head"))
@@ -341,6 +366,7 @@ func TestReviewTinyWithoutProjection(t *testing.T) {
 }
 
 func TestReviewOldAndOverdueHoldersStillLeaveCapacity(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	for _, old := range []bool{false, true} {
 		t.Run(fmt.Sprintf("old=%v", old), func(t *testing.T) {
@@ -365,6 +391,7 @@ func TestReviewOldAndOverdueHoldersStillLeaveCapacity(t *testing.T) {
 }
 
 func TestReviewAvailableBoundMultipleBackfills(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.available = 30 * GiB
 	f.configure(12, 58, func(int) int64 { return 20 * GiB })
@@ -382,10 +409,12 @@ func TestReviewAvailableBoundMultipleBackfills(t *testing.T) {
 }
 
 func TestReviewEndsBeforeStartRespectsActualAdmission(t *testing.T) {
+	t.Parallel()
 	assertSamePassAvailableLimit(t, true)
 }
 
 func TestReviewInOrderGrantsRespectActualAdmission(t *testing.T) {
+	t.Parallel()
 	assertSamePassAvailableLimit(t, false)
 }
 
@@ -447,6 +476,7 @@ func assertSamePassAvailableLimit(t *testing.T, withHead bool) {
 }
 
 func TestReviewAvailableReservesOnlyUnmeasuredWarmingMemory(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.clock.freeze(100000)
 	f.available = 22 * GiB
@@ -462,6 +492,7 @@ func TestReviewAvailableReservesOnlyUnmeasuredWarmingMemory(t *testing.T) {
 }
 
 func TestReviewMeasuredCPUProjection(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.configure(12, 58, nil)
 	for _, ar := range []struct {
@@ -485,6 +516,7 @@ func TestReviewMeasuredCPUProjection(t *testing.T) {
 }
 
 func TestReviewQueuedLockOrder(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.ask(4, m("mem", gib(2), "expect", 600.0))
 	f.ask(6, m("mem", gib(2), "agent", "big"))
@@ -495,6 +527,7 @@ func TestReviewQueuedLockOrder(t *testing.T) {
 }
 
 func TestReviewHistoryVolumeAndNoTickWrites(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	for _, cpu := range []bool{false, true} {
 		t.Run(fmt.Sprintf("cpu=%v", cpu), func(t *testing.T) {
@@ -542,6 +575,7 @@ func TestReviewHistoryVolumeAndNoTickWrites(t *testing.T) {
 }
 
 func TestReviewFootprintsCachedPerPass(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.available = 40 * GiB
 	f.configure(64, 200, nil)
@@ -561,6 +595,7 @@ func TestReviewFootprintsCachedPerPass(t *testing.T) {
 }
 
 func TestReviewEstimateFiltersPercentileFallbackAndCache(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	x := &Lease{ID: "L0", Agent: "a", Label: "work", Cores: 1, Mem: GiB}
 	for i := 1; i < 20; i++ {
@@ -591,6 +626,7 @@ func TestReviewEstimateFiltersPercentileFallbackAndCache(t *testing.T) {
 }
 
 func TestReviewCheckUsesLearnedEstimateWithQueue(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.ask(4, m("mem", gib(8), "expect", 600.0))
 	f.ask(8, m("mem", gib(12), "agent", "head"))
@@ -604,6 +640,7 @@ func TestReviewCheckUsesLearnedEstimateWithQueue(t *testing.T) {
 }
 
 func TestReviewExpectRejectsBooleanAndNonnumeric(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	for i, value := range []any{true, false, "10m", []any{}, map[string]any{}, math.NaN(), math.Inf(1), 0.0} {
 		t.Run(fmt.Sprint(i), func(t *testing.T) {
@@ -618,6 +655,7 @@ func TestReviewExpectRejectsBooleanAndNonnumeric(t *testing.T) {
 }
 
 func TestReviewCapacityBackfillCutoff(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.ask(4, m("mem", gib(8), "expect", 600.0))
 	head := f.ask(6, m("mem", gib(10), "agent", "head"))
@@ -627,6 +665,7 @@ func TestReviewCapacityBackfillCutoff(t *testing.T) {
 }
 
 func TestReviewProjectionIsPinnedBeforeAgingCutoff(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.clock.freeze(100000)
 	a := f.ask(1, m("mem", gib(5), "agent", "A", "expect", 60.0))
@@ -644,6 +683,7 @@ func TestReviewProjectionIsPinnedBeforeAgingCutoff(t *testing.T) {
 }
 
 func TestReviewHolderEndsEarlyAndHeadStartsImmediately(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.clock.freeze(100000)
 	holder := f.ask(4, m("mem", gib(8), "expect", 1800.0))
@@ -655,6 +695,7 @@ func TestReviewHolderEndsEarlyAndHeadStartsImmediately(t *testing.T) {
 }
 
 func TestReviewProjectionPreservesOutsideLoadAndHeadroom(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	holder := f.ask(4, m("expect", 600.0))
 	f.age(holder, 120, "granted")
@@ -672,6 +713,7 @@ func TestReviewProjectionPreservesOutsideLoadAndHeadroom(t *testing.T) {
 }
 
 func TestReviewCombinedExclusiveLockStuckAndBackfilledLease(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	holder := f.ask(4, m("mem", gib(8), "expect", 600.0))
 	head := f.ask(8, m("mem", gib(12), "agent", "head"))
@@ -703,6 +745,7 @@ func TestReviewCombinedExclusiveLockStuckAndBackfilledLease(t *testing.T) {
 }
 
 func TestReviewUnchangedPollDoesNotRewriteState(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	holder := f.ask(1)
 	f.c.Handle(m("op", "poll", "id", holder["id"]))
@@ -721,6 +764,7 @@ func TestReviewUnchangedPollDoesNotRewriteState(t *testing.T) {
 }
 
 func TestReviewAuthoritativeStaleAvailableSample(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.available = 42 * GiB
 	f.configure(12, 58, func(int) int64 { return 20 * GiB })
@@ -737,6 +781,7 @@ func TestReviewAuthoritativeStaleAvailableSample(t *testing.T) {
 }
 
 func TestHolderLastTwoMeanAndCandidatePercentileAreDistinct(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	x := &Lease{ID: "old", Agent: "a", Label: "a job", Cores: 1, Mem: GiB}
 	for run := 10; run < 210; run += 10 {
@@ -758,6 +803,7 @@ func TestHolderLastTwoMeanAndCandidatePercentileAreDistinct(t *testing.T) {
 }
 
 func TestReviewHeldRunNeverTeachesAnEstimate(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	held := f.ask(1, m("running", true))
 	f.age(held, 120, "granted")
@@ -768,6 +814,7 @@ func TestReviewHeldRunNeverTeachesAnEstimate(t *testing.T) {
 }
 
 func TestCPUJobsPassAHeadWaitingForALock(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.ask(2, m("mem", gib(4), "agent", "gpu1", "locks", []any{"gpu"})) // holds the GPU
 	head := f.ask(2, m("mem", gib(4), "agent", "gpu2", "locks", []any{"gpu"}))
@@ -782,6 +829,7 @@ func TestCPUJobsPassAHeadWaitingForALock(t *testing.T) {
 }
 
 func TestHeadWaitingForCapacityWithAFreeLockIsNotOvertaken(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.ask(6)
 	assertState(t, f.ask(4, m("agent", "gpu", "locks", []any{"gpu"})), "waiting")

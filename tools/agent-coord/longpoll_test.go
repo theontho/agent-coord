@@ -10,6 +10,7 @@ import (
 
 // A waiting poll answers when the request starts, not at the next poll.
 func TestAPollWaitsForTheGrant(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

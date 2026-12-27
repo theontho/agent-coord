@@ -31,6 +31,7 @@ func repeat(v float64, n int) []float64 {
 }
 
 func TestFewRunsAreInflatedByOnePlusOneOverN(t *testing.T) {
+	t.Parallel()
 	if _, ok := estimateSize(nil, PeakSizingMargin); ok {
 		t.Fatal("estimate from no runs")
 	}
@@ -51,6 +52,7 @@ func TestFewRunsAreInflatedByOnePlusOneOverN(t *testing.T) {
 }
 
 func TestAnOldOutlierFadesInsteadOfDroppingOff(t *testing.T) {
+	t.Parallel()
 	g1 := float64(GiB)
 	samples := plain(repeat(g1, 10)...)
 	samples = append(samples, sizeSample{V: 4 * g1})
@@ -74,6 +76,7 @@ func TestAnOldOutlierFadesInsteadOfDroppingOff(t *testing.T) {
 }
 
 func TestAnOOMBumpComesBackDownAfterRunsAtHalfItsPeak(t *testing.T) {
+	t.Parallel()
 	g := float64(GiB)
 	samples := plain(repeat(4*g, 5)...)
 	bump := oomBump(8 * g) // killed at --mem 8G
@@ -96,6 +99,7 @@ func TestAnOOMBumpComesBackDownAfterRunsAtHalfItsPeak(t *testing.T) {
 }
 
 func TestMemoryKillsAreRecognised(t *testing.T) {
+	t.Parallel()
 	mem := float64(8 * GiB)
 	cases := []struct {
 		name    string
@@ -133,6 +137,7 @@ func endedEvent(label string, extra ...any) map[string]any {
 }
 
 func TestAMemoryKillRaisesTheLabelsEstimateAtOnce(t *testing.T) {
+	t.Parallel()
 	for _, kill := range []map[string]any{
 		m("code", 137.0, "signal", 9.0, "oom_kill", 1.0, "mem_peak", float64(6*GiB)),     // Linux scope
 		m("code", 137.0, "signal", 9.0, "why", "memory-cap", "mem_peak", float64(8*GiB)), // macOS caps
@@ -175,6 +180,7 @@ func TestAMemoryKillRaisesTheLabelsEstimateAtOnce(t *testing.T) {
 }
 
 func TestAKillBelowTheCapOrAFailureTeachesNothing(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.c.runs("a", "x")
 	f.c.remember(endedEvent("y", "code", 137.0, "signal", 9.0, "mem_peak", float64(GiB))) // killed by hand
@@ -185,6 +191,7 @@ func TestAKillBelowTheCapOrAFailureTeachesNothing(t *testing.T) {
 }
 
 func TestTheEndedEventCarriesTheScopesOOMKills(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	r := f.ask(1, m("label", "oom", "mem", float64(2*GiB)))
 	f.c.telGroups[r["id"].(string)] = map[string]bool{"scope": true}
@@ -205,6 +212,7 @@ func TestTheEndedEventCarriesTheScopesOOMKills(t *testing.T) {
 }
 
 func TestTheLearnedCPUClaimFollowsANewLevelWithinFiveRuns(t *testing.T) {
+	t.Parallel()
 	claimAfter := func(old, now float64) float64 {
 		f := newFixture(t)
 		f.c.runs("a", "x")
@@ -229,6 +237,7 @@ func TestTheLearnedCPUClaimFollowsANewLevelWithinFiveRuns(t *testing.T) {
 }
 
 func TestACappedRunRaisesTheCPUClaimAtOnceAndHoldsIt(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.c.runs("a", "x")
 	x := &Lease{Agent: "a", Label: "capped", Cores: 16}
@@ -261,6 +270,7 @@ func TestACappedRunRaisesTheCPUClaimAtOnceAndHoldsIt(t *testing.T) {
 }
 
 func TestCoresFarAboveTheLearnedClaimGetAHint(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.c.runs("a", "x")
 	for i := 0; i < CPULearnRuns; i++ {
@@ -275,6 +285,7 @@ func TestCoresFarAboveTheLearnedClaimGetAHint(t *testing.T) {
 }
 
 func TestAVersion1SummaryIsReadAndConverted(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	v1 := `{"version":1,"through":0,"keys":[{"agent":"a","label":"old","last":5,"runs":[60],` +
 		`"peaks":[1073741824,2147483648],"cores":[1.5]}]}`
@@ -314,6 +325,7 @@ func TestReportShowsMemoryReservedButUnused(t *testing.T) {
 }
 
 func TestDiskGrowthIsMeasuredCountedLearnedAndAlerted(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.clock.freeze(1e6)
 	free := 200 * GiB
@@ -372,6 +384,7 @@ func TestDiskGrowthIsMeasuredCountedLearnedAndAlerted(t *testing.T) {
 }
 
 func TestDiskFarAboveItsLearnedGrowthIsWarned(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.c.runs("a", "x")
 	for i := 0; i < 5; i++ {

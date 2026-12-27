@@ -33,6 +33,7 @@ func writeVSCodeTestFile(t *testing.T, path, body string) {
 }
 
 func TestVSCodeCopilotDiscoveryCrossPlatform(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 
 	// macOS layout: Code + Code - Insiders + empty window + duplicate stem (.json vs .jsonl)
@@ -77,6 +78,7 @@ func TestVSCodeCopilotDiscoveryCrossPlatform(t *testing.T) {
 }
 
 func TestVSCodeCopilotWorkspaceURI(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		raw       string
 		isWSFile  bool
@@ -102,6 +104,7 @@ func TestVSCodeCopilotWorkspaceURI(t *testing.T) {
 }
 
 func TestVSCodeCopilotDetailsAndModelResolution(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		details     string
 		wantModel   string
@@ -131,6 +134,7 @@ func TestVSCodeCopilotDetailsAndModelResolution(t *testing.T) {
 }
 
 func TestVSCodeCopilotJSONIncremental(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	now := int64(1797200000)
 	tsMS := (now - 120) * 1000
@@ -330,6 +334,7 @@ func TestVSCodeCopilotJSONIncremental(t *testing.T) {
 }
 
 func TestVSCodeCopilotJSONLPatchLogAndIncremental(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	now := int64(1797200000)
 	baseMS := (now - 300) * 1000
@@ -454,6 +459,7 @@ func jsonInt(v int64) string {
 }
 
 func TestVSCodeCopilotJSONToJSONLMigrationTransfer(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	now := int64(1797200000)
 	tsMS := (now - 120) * 1000
@@ -527,6 +533,7 @@ func TestVSCodeCopilotJSONToJSONLMigrationTransfer(t *testing.T) {
 }
 
 func TestVSCodeCopilotRetainsOver1024RequestIDs(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	now := int64(1797200000)
 	baseMS := (now - 1800) * 1000

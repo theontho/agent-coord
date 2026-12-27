@@ -11,6 +11,7 @@ import (
 // A lease or lock whose PID now belongs to another process (same PID, other
 // start time) is gone, whatever kill(pid, 0) says.
 func TestReusedPIDEndsLeaseAndLock(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	start := "100"
 	f.c.processStart = func(int) string { return start }
@@ -37,6 +38,7 @@ func TestReusedPIDEndsLeaseAndLock(t *testing.T) {
 
 // State written before start times were recorded keeps the plain PID check.
 func TestOldStateWithoutStartTimesLoads(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	pid := os.Getpid()
 	old := map[string]any{
@@ -58,6 +60,7 @@ func TestOldStateWithoutStartTimesLoads(t *testing.T) {
 }
 
 func TestProcessStartIdentifiesThisProcess(t *testing.T) {
+	t.Parallel()
 	a, b := processStart(os.Getpid()), processStart(os.Getpid())
 	if a == "" || a != b {
 		t.Fatalf("start %q then %q", a, b)

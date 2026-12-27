@@ -26,6 +26,7 @@ func statusEntry(t *testing.T, s reply, key, id string) map[string]any {
 }
 
 func TestHolderPredictionIsMeanOfLastTwoRuns(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	x := &Lease{ID: "old", Agent: "a", Label: "build", Cores: 1, Mem: GiB}
 	for _, run := range []float64{100, 100, 100, 300, 500} {
@@ -54,6 +55,7 @@ func TestHolderPredictionIsMeanOfLastTwoRuns(t *testing.T) {
 }
 
 func TestOverdueHolderIsCorrectedInSteps(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.clock.freeze(100000)
 	x := &Lease{ID: "L1", Agent: "a", Label: "x", Granted: ptr(100000.0), Expect: 100, ExpectSource: "explicit"}
@@ -74,6 +76,7 @@ func TestOverdueHolderIsCorrectedInSteps(t *testing.T) {
 }
 
 func TestCorrectionsRatchetAndResetWithTheLease(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	old := &Lease{ID: "old", Agent: "a", Label: "suite", Cores: 1, Mem: GiB}
 	for _, run := range []float64{100, 100} {
@@ -105,6 +108,7 @@ func TestCorrectionsRatchetAndResetWithTheLease(t *testing.T) {
 }
 
 func TestCorrectionsSurviveARestart(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.clock.freeze(100000)
 	r := f.ask(1, m("expect", 100.0))
@@ -138,6 +142,7 @@ func expectedStart(t *testing.T, r reply) float64 {
 }
 
 func TestExpectedStartsBehindTwoHolders(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	h1, _ := fillWithHolders(f)
 	r1 := f.ask(4, m("agent", "r1", "expect", 300.0))
@@ -228,6 +233,7 @@ func TestPressureBlockedMeasurementPropagatesUnknownStartUntilItYields(t *testin
 }
 
 func TestExpectedStartUnknownBehindALockWithoutExpiry(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.clock.freeze(100000)
 	f.c.Handle(map[string]any{"op": "lock", "agent": "vm", "name": "windows-vm", "reason": "debugging"})
@@ -249,6 +255,7 @@ func TestExpectedStartUnknownBehindALockWithoutExpiry(t *testing.T) {
 }
 
 func TestShortestFirstBackfillIsOptIn(t *testing.T) {
+	t.Parallel()
 	for _, sjbf := range []bool{false, true} {
 		f := newFixture(t)
 		if sjbf {
@@ -273,6 +280,7 @@ func TestShortestFirstBackfillIsOptIn(t *testing.T) {
 }
 
 func TestBackfillShortestFirstConfig(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "config.toml")
 	for text, want := range map[string]float64{"backfill_shortest_first = true\n": 1,
 		"backfill_shortest_first = 0\n": 0, "backfill_shortest_first = 1\n": 1} {
@@ -290,6 +298,7 @@ func TestBackfillShortestFirstConfig(t *testing.T) {
 }
 
 func TestExpectedText(t *testing.T) {
+	t.Parallel()
 	assertEq(t, expectedText(map[string]any{}), "")
 	assertEq(t, expectedText(map[string]any{"expected_in": 720.0}), "expected start ~12m (estimate)")
 	assertEq(t, expectedText(map[string]any{"expected_in": 7500.0}), "expected start ~2h05m (estimate)")
@@ -335,6 +344,7 @@ func TestCheckHostsRanksWaitingHostsByExpectedStart(t *testing.T) {
 // Reservation depth, planning window and resolution (#6).
 
 func TestReservationDepthProtectsTheSecondRequest(t *testing.T) {
+	t.Parallel()
 	for _, depth := range []float64{1, 3} {
 		f := newFixture(t)
 		f.c.config.ReservationDepth = depth
@@ -359,6 +369,7 @@ func TestReservationDepthProtectsTheSecondRequest(t *testing.T) {
 }
 
 func TestBackfillWindowBoundsProjections(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.c.config.BackfillWindow = 3600
 	f.clock.freeze(100000)
@@ -382,6 +393,7 @@ func TestBackfillWindowBoundsProjections(t *testing.T) {
 }
 
 func TestBackfillResolutionRoundsProjectedTimesUp(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.c.config.BackfillResolution = 60
 	f.clock.freeze(100000)
@@ -396,6 +408,7 @@ func TestBackfillResolutionRoundsProjectedTimesUp(t *testing.T) {
 }
 
 func TestSchedulingConfigKeys(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "config.toml")
 	text := "reservation_depth = 4\nbackfill_window = 7200\nbackfill_resolution = 60\n"
 	if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
@@ -466,6 +479,7 @@ func BenchmarkPlanLine(b *testing.B) {
 }
 
 func TestAdmitCacheMatchesUncachedProjectedFitAndInvalidatesOnGrant(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.clock.freeze(100000)
 	f.c.capacity = func() (float64, int64) { return 16, 64 * GiB }
@@ -521,6 +535,7 @@ func TestAdmitCacheMatchesUncachedProjectedFitAndInvalidatesOnGrant(t *testing.T
 // Tiny jobs pass a waiting head freely only for TinyPassWindows windows;
 // after that, only where they do not delay it.
 func TestTinyJobsStopPassingAnOldHead(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.clock.freeze(1e6)
 	f.ask(7, m("expect", 7200.0))

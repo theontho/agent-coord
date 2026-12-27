@@ -24,6 +24,7 @@ func recoverFix(t *testing.T) (*fixture, reply, string) {
 }
 
 func TestABadStateFileDoesNotDeleteRunningJobsFiles(t *testing.T) {
+	t.Parallel()
 	for name, withPrev := range map[string]bool{"recovered from the previous copy": true, "no copy": false} {
 		t.Run(name, func(t *testing.T) {
 			f, r, kept := recoverFix(t)
@@ -81,6 +82,7 @@ func TestABadStateFileDoesNotDeleteRunningJobsFiles(t *testing.T) {
 }
 
 func TestAMissingStateFileIsAFreshStart(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	if f.c.recovered != nil || f.c.State.Next != 1 {
 		t.Fatalf("recovered %v, next %d", f.c.recovered, f.c.State.Next)
@@ -88,6 +90,7 @@ func TestAMissingStateFileIsAFreshStart(t *testing.T) {
 }
 
 func TestANewerStateFileIsCopiedBeforeItIsRewritten(t *testing.T) {
+	t.Parallel()
 	f, r, _ := recoverFix(t)
 	data, _ := os.ReadFile(f.state)
 	newer := strings.Replace(string(data), `"version":1`, `"version":99,"from_the_future":1`, 1)
@@ -107,6 +110,7 @@ func TestANewerStateFileIsCopiedBeforeItIsRewritten(t *testing.T) {
 }
 
 func TestAStateThatCannotBeSavedRaisesAnAlert(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.c.stateErr.Store(ptr(errors.New("disk full").Error()))
 	f.c.checkAlerts(nil)
@@ -121,6 +125,7 @@ func TestAStateThatCannotBeSavedRaisesAnAlert(t *testing.T) {
 }
 
 func TestRecoveryKeepsDiskSlots(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.c.State.DiskPool = &DiskPoolState{Path: f.dir, Slots: []*DiskSlot{
 		{Name: "slot1", State: "free"}, {Name: "slot2", State: "held", Lease: "L9"}}}
@@ -131,6 +136,7 @@ func TestRecoveryKeepsDiskSlots(t *testing.T) {
 }
 
 func TestOneServicePerStateDirectory(t *testing.T) {
+	t.Parallel()
 	if windows {
 		t.Skip("the endpoint lock does this on Windows")
 	}
@@ -151,6 +157,7 @@ func TestOneServicePerStateDirectory(t *testing.T) {
 }
 
 func TestAStaleSummaryKeepsWhatRotatedHistoryTaught(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.clock.freeze(1e6)
 	run := func(label string) {

@@ -11,6 +11,7 @@ import (
 )
 
 func TestDesktopClaudeCoworkAndDedup(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	now := int64(1797200000)
 	cutoff := now - 365*86400
@@ -146,6 +147,7 @@ func TestDesktopClaudeCoworkAndDedup(t *testing.T) {
 }
 
 func TestDesktopClaudePlanUsageHistory(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	now := int64(1797200000)
 	cutoff := now - 365*86400
@@ -225,6 +227,7 @@ func TestDesktopClaudePlanUsageHistory(t *testing.T) {
 }
 
 func TestDesktopAgyTranscriptDedup(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	now := int64(1797200000)
 	cutoff := now - 365*86400
@@ -306,6 +309,7 @@ func TestDesktopAgyTranscriptDedup(t *testing.T) {
 }
 
 func TestDesktopAgyTwoWayDedupDesktopFirstThenCLI(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	now := int64(1797200000)
 	tsISO := "2026-12-13T21:00:00Z"
@@ -377,6 +381,7 @@ func TestDesktopAgyTwoWayDedupDesktopFirstThenCLI(t *testing.T) {
 }
 
 func TestAgyDesktopToCLIHandoffStepLessOverCap(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	now := time.Now().Unix()
 

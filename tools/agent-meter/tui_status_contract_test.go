@@ -72,6 +72,7 @@ func realStatusModel(t *testing.T, st map[string]any, fleet bool) *tuiModel {
 }
 
 func TestJobsDrawerSaysWhyARequestWaits(t *testing.T) {
+	t.Parallel()
 	st := realStatusReply(t)
 	want := str(tuiMapSlice(st, "queue")[0]["reason"])
 	if !strings.Contains(want, "studio-vm is held by alpha-worktree") {

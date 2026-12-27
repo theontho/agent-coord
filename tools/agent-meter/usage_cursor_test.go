@@ -45,6 +45,7 @@ func makeFakeCursorJWT(t *testing.T, sub, email string, exp int64) string {
 }
 
 func TestCursorAliasModelPricing(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		in   string
 		want string
@@ -73,6 +74,7 @@ func TestCursorAliasModelPricing(t *testing.T) {
 }
 
 func TestCursorStateDBBubblesUsageDataAndIdempotency(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	now := int64(1797200000)
 	cutoff := now - 7*86400
@@ -178,6 +180,7 @@ func TestCursorStateDBBubblesUsageDataAndIdempotency(t *testing.T) {
 }
 
 func TestCursorTokscaleCacheJSONAndCSV(t *testing.T) {
+	t.Parallel()
 	now := int64(1797200000)
 	cutoff := now - 7*86400
 	tsMS := (now - 1800) * 1000
@@ -277,6 +280,7 @@ func TestCursorTokscaleCacheJSONAndCSV(t *testing.T) {
 }
 
 func TestCursorAgentTranscriptsAndStoreDB(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	now := int64(1797200000)
 	cutoff := now - 7*86400
@@ -458,6 +462,7 @@ func TestCursorLiveLocalReadOnly(t *testing.T) {
 }
 
 func TestCursorStateDBAndDashboardReconciliation(t *testing.T) {
+	t.Parallel()
 	now := int64(1797200000)
 	cutoff := now - 7*86400
 	tsOverlap := now - 3600
@@ -579,6 +584,7 @@ func TestCursorStateDBAndDashboardReconciliation(t *testing.T) {
 }
 
 func TestCursorOverlappingCSVExportsSharedDedup(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	now := int64(1797200000)
 	cutoff := now - 7*86400
@@ -646,6 +652,7 @@ func TestCursorOverlappingCSVExportsSharedDedup(t *testing.T) {
 }
 
 func TestCursorJSONCostOnlyPositiveChargedCents(t *testing.T) {
+	t.Parallel()
 	now := int64(1797200000)
 	tsMS := (now - 1800) * 1000
 	pt := defaultPriceTable()

@@ -8,6 +8,7 @@ import (
 // A configured host that starts with "-" must reach ssh as a host, not as an
 // option such as -oProxyCommand.
 func TestFleetSSHHostIsNeverAnOption(t *testing.T) {
+	t.Parallel()
 	const host = "-oProxyCommand=touch owned"
 	args := fleetSSHArgs(host, "agent-coord status")
 	at := slices.Index(args, host)

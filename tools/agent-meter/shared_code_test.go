@@ -61,6 +61,7 @@ func packageFuncs(t *testing.T, dir string) map[string][]string {
 }
 
 func TestCodeSharedWithPRCoordinatorIsTheSame(t *testing.T) {
+	t.Parallel()
 	other := filepath.Join("..", "pr-coordinator")
 	if _, err := os.Stat(filepath.Join(other, "go.mod")); errors.Is(err, fs.ErrNotExist) {
 		t.Skip("pr-coordinator's source is not next to this module")
@@ -88,6 +89,7 @@ var sharedAgentCoordFuncs = strings.Fields(`parseTOML tomlArrayClosed stripTOMLC
 	isStaleUnixSocketErr`)
 
 func TestCodeSharedWithAgentCoordIsTheSame(t *testing.T) {
+	t.Parallel()
 	other := filepath.Join("..", "agent-coord")
 	if _, err := os.Stat(filepath.Join(other, "go.mod")); errors.Is(err, fs.ErrNotExist) {
 		t.Skip("agent-coord's source is not next to this module")

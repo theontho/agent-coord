@@ -275,6 +275,7 @@ func TestBuildSessionTimeSeries_SingleTurnShortAndOfflineBedside(t *testing.T) {
 }
 
 func TestBuildSessionTreeItems_UnlimitedFilterAndSort(t *testing.T) {
+	t.Parallel()
 	baseTS := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC).Unix()
 	sess := makeRichTestSession(baseTS, 110, 35)
 

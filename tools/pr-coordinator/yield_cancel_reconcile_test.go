@@ -431,6 +431,7 @@ func TestEventsJournalCompactionPreservesCursorsAndSeenIDs(t *testing.T) {
 }
 
 func TestResolveDeliveredCursorSurvivesConcurrentCompaction(t *testing.T) {
+	t.Parallel()
 	// Simulate eventsDeliver reading cursor=1245, batch=[ev:1245..ev:1249],
 	// while a concurrent eventsCollect appends ev:1250 and compacts the journal.
 	const total = eventsMaxJournalEvents + 250

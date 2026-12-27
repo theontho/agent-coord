@@ -119,6 +119,7 @@ func TestLoadRecentJobsForTUI_CoordBedsideMergeSortAndLimit(t *testing.T) {
 }
 
 func TestJobViewSummaryFromActiveLease(t *testing.T) {
+	t.Parallel()
 	now := int64(1765710000)
 	lease := map[string]any{
 		"id":             "L205",
@@ -362,6 +363,7 @@ func containsBraille(s string) bool {
 }
 
 func TestJobViewRenderFullScreen_AllStatesAndSizes(t *testing.T) {
+	t.Parallel()
 	sizes := [][2]int{{42, 20}, {80, 24}, {120, 36}, {200, 60}}
 
 	// 1. Populated 3-graph view across mobile -> wide, color & plain.

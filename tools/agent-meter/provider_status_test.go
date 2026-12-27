@@ -22,6 +22,7 @@ func fakeHTTPResponse(statusCode int, body string) *http.Response {
 }
 
 func TestProviderStatusIsDegraded(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		indicator string
 		want      bool
@@ -45,6 +46,7 @@ func TestProviderStatusIsDegraded(t *testing.T) {
 }
 
 func TestProviderStatusParseStatuspage(t *testing.T) {
+	t.Parallel()
 	const now int64 = 1797222000
 
 	t.Run("operational_status_json", func(t *testing.T) {
@@ -127,6 +129,7 @@ func TestProviderStatusParseStatuspage(t *testing.T) {
 }
 
 func TestProviderStatusParseGoogleIncidents(t *testing.T) {
+	t.Parallel()
 	const now int64 = 1797222000
 
 	t.Run("empty_array_is_operational", func(t *testing.T) {
@@ -415,6 +418,7 @@ func TestProviderStatusNetworkErrorNeverFakeOutage(t *testing.T) {
 }
 
 func TestProviderStatusFormatDegradedSummary(t *testing.T) {
+	t.Parallel()
 	// Operational + unknown -> empty string (zero visual clutter).
 	clean := ProviderStatusReport{
 		Statuses: map[string]ProviderStatus{

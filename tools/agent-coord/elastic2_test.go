@@ -51,6 +51,7 @@ func waitForIt(t *testing.T, what string, ok func() bool) {
 }
 
 func TestANewerResizeOfTheSameLeaseIsNotLost(t *testing.T) {
+	t.Parallel()
 	// With the real worker: while the first shrink of A completes, a second
 	// waiting request asks A to shrink again; that second resize must stay
 	// pending and run.
@@ -94,6 +95,7 @@ func TestANewerResizeOfTheSameLeaseIsNotLost(t *testing.T) {
 }
 
 func TestResizeWorkerSurvivesFailures(t *testing.T) {
+	t.Parallel()
 	// A failing resize call counts as a failure (retried later), and a job
 	// that panics (here in its re-admission) never ends resizing.
 	f := newEfix(t)
@@ -177,6 +179,7 @@ func TestResizeFailuresAreRetriedBeforeALeaseIsFixed(t *testing.T) {
 }
 
 func TestNeverResizedBeforeItsClientReportsTheScope(t *testing.T) {
+	t.Parallel()
 	f := newEfix(t)
 	a := f.ask(2, 8, "p")
 	f.now += 30 // granted, but its client has not reported its scope
@@ -188,6 +191,7 @@ func TestNeverResizedBeforeItsClientReportsTheScope(t *testing.T) {
 }
 
 func TestResizesRunOutsideTheLockAndCountWhenDone(t *testing.T) {
+	t.Parallel()
 	// A shrink counts only after systemctl succeeded, and the call never
 	// holds the lock.
 	f := newEfix(t)
@@ -221,6 +225,7 @@ func TestResizesRunOutsideTheLockAndCountWhenDone(t *testing.T) {
 // -- fair shares between projects
 
 func TestTwoProjectsConvergeToHalfEach(t *testing.T) {
+	t.Parallel()
 	f := newEfix(t)
 	a := f.ask(2, 8, "p")
 	f.later(10)
@@ -231,6 +236,7 @@ func TestTwoProjectsConvergeToHalfEach(t *testing.T) {
 }
 
 func TestThirdProjectGetsItsShareAtOnce(t *testing.T) {
+	t.Parallel()
 	f := newEfix(t)
 	f.cores = 12
 	a := f.ask(2, 12, "p")
@@ -244,6 +250,7 @@ func TestThirdProjectGetsItsShareAtOnce(t *testing.T) {
 }
 
 func TestIdleProjectsShareIsUsedAndHandedBack(t *testing.T) {
+	t.Parallel()
 	f := newEfix(t)
 	a := f.ask(2, 8, "p")
 	f.advance(64, nil)
@@ -266,6 +273,7 @@ func (f *efix) writeConfig(text string) string {
 }
 
 func TestUnequalWeights(t *testing.T) {
+	t.Parallel()
 	f := newEfix(t)
 	f.writeConfig("[projects.q]\nweight = 3\n")
 	f.c.Tick()
@@ -283,6 +291,7 @@ func TestUnequalWeights(t *testing.T) {
 }
 
 func TestLineStaysFirstComeFirstServedAcrossProjects(t *testing.T) {
+	t.Parallel()
 	f := newEfix(t)
 	f.cores = 12
 	holder := f.ask(6, 0, "h", m("expect", 600.0))
@@ -303,6 +312,7 @@ func TestLineStaysFirstComeFirstServedAcrossProjects(t *testing.T) {
 }
 
 func TestNothingPassesAWaitingExclusiveAfterItsWindow(t *testing.T) {
+	t.Parallel()
 	f := newEfix(t)
 	f.ask(4, 0, "h")
 	first := f.ask(6, 0, "p")
@@ -323,6 +333,7 @@ func (f *efix) queueIDs() []string {
 }
 
 func TestWholeMachineExclusiveKeepsItsRules(t *testing.T) {
+	t.Parallel()
 	f := newEfix(t)
 	f.ask(1, 0, "q")
 	whole := f.ask(2, 0, "p", m("exclusive", true))
@@ -340,6 +351,7 @@ func TestWholeMachineExclusiveKeepsItsRules(t *testing.T) {
 // -- the reviews' scenarios, 12 cores
 
 func TestScenarioAFixedRequestBesideAFullElasticLease(t *testing.T) {
+	t.Parallel()
 	f := newEfix(t)
 	f.cores = 12
 	a := f.ask(2, 12, "a")
@@ -353,6 +365,7 @@ func TestScenarioAFixedRequestBesideAFullElasticLease(t *testing.T) {
 }
 
 func TestScenarioBManyElasticLeasesAndANewcomer(t *testing.T) {
+	t.Parallel()
 	f := newEfix(t)
 	f.cores = 12
 	mine := []reply{f.ask(2, 4, "a"), f.ask(2, 4, "a"), f.ask(2, 4, "a")}
@@ -374,6 +387,7 @@ func TestScenarioBManyElasticLeasesAndANewcomer(t *testing.T) {
 }
 
 func TestScenarioDThreeBusyProjectsThenOneLeaves(t *testing.T) {
+	t.Parallel()
 	f := newEfix(t)
 	f.cores = 12
 	leases := []reply{}
@@ -389,6 +403,7 @@ func TestScenarioDThreeBusyProjectsThenOneLeaves(t *testing.T) {
 }
 
 func TestEvenOutNeverGrantsMoreThanTheMachine(t *testing.T) {
+	t.Parallel()
 	// A 2:12 and a fixed 6 in one project, a 2:12 in another.
 	f := newEfix(t)
 	f.cores = 12
@@ -402,6 +417,7 @@ func TestEvenOutNeverGrantsMoreThanTheMachine(t *testing.T) {
 }
 
 func TestScenarioFMemoryWaitsNeverPreempt(t *testing.T) {
+	t.Parallel()
 	f := newEfix(t)
 	a := f.ask(2, 4, "a", m("mem", gib(10)))
 	f.later(10)
@@ -414,6 +430,7 @@ func TestScenarioFMemoryWaitsNeverPreempt(t *testing.T) {
 }
 
 func TestARampingLeaseIsNotOverSubtracted(t *testing.T) {
+	t.Parallel()
 	// Smoothing starts from 0, like the busy figure.
 	f := newEfix(t)
 	f.cores = 12
@@ -431,6 +448,7 @@ func TestARampingLeaseIsNotOverSubtracted(t *testing.T) {
 }
 
 func TestNestedAndSmoothedLeaseMeasurements(t *testing.T) {
+	t.Parallel()
 	f := newEfix(t)
 	f.cores = 12
 	outer := f.ask(4, 0, "t", m("exclusive_locks", []any{"gpu"}))
@@ -458,6 +476,7 @@ func TestNestedAndSmoothedLeaseMeasurements(t *testing.T) {
 // -- review 3
 
 func TestFixedOnlyProjectAloneRunsAsOnMain(t *testing.T) {
+	t.Parallel()
 	// Three fixed 4-core gates and a 2-core job, each using less than it
 	// holds, 90 s apart: all four run, as before.
 	f := newEfix(t)
@@ -478,6 +497,7 @@ func TestFixedOnlyProjectAloneRunsAsOnMain(t *testing.T) {
 }
 
 func TestInventedProjectNamesShareTheirRepositorysEntitlement(t *testing.T) {
+	t.Parallel()
 	// Five --project names from one repository.
 	f := newEfix(t)
 	f.cores = 12
@@ -500,6 +520,7 @@ func TestInventedProjectNamesShareTheirRepositorysEntitlement(t *testing.T) {
 }
 
 func TestConfiguredProjectNamesCountOnTheirOwn(t *testing.T) {
+	t.Parallel()
 	f := newEfix(t)
 	f.writeConfig("[projects.sub]\nweight = 1\n")
 	f.c.Tick()
@@ -508,6 +529,7 @@ func TestConfiguredProjectNamesCountOnTheirOwn(t *testing.T) {
 }
 
 func TestTimingRunTakesOtherProjectsElasticCoresDownToMin(t *testing.T) {
+	t.Parallel()
 	// Whatever its fair share, a timing run at the head shrinks other
 	// projects' elastic leases as far as it needs.
 	f := newEfix(t)
@@ -522,6 +544,7 @@ func TestTimingRunTakesOtherProjectsElasticCoresDownToMin(t *testing.T) {
 }
 
 func TestTimingRunShrinksASmallElasticLeaseWithinItsShare(t *testing.T) {
+	t.Parallel()
 	f := newEfix(t)
 	f.cores = 12
 	b := f.ask(2, 4, "b")
@@ -533,6 +556,7 @@ func TestTimingRunShrinksASmallElasticLeaseWithinItsShare(t *testing.T) {
 }
 
 func TestWaitingTimingRunIsNotToldToUseMinMax(t *testing.T) {
+	t.Parallel()
 	f := newEfix(t)
 	f.cores = 12
 	f.ask(2, 12, "a")
@@ -546,6 +570,7 @@ func TestWaitingTimingRunIsNotToldToUseMinMax(t *testing.T) {
 }
 
 func TestElasticHolderBesideATimingRunGivesBackAndIsNamed(t *testing.T) {
+	t.Parallel()
 	f := newEfix(t)
 	f.cores = 12
 	f.ask(8, 0, "t", m("exclusive_locks", []any{"gpu"}, "headroom", 1.0))
@@ -563,6 +588,7 @@ func TestElasticHolderBesideATimingRunGivesBackAndIsNamed(t *testing.T) {
 }
 
 func TestFixedLeaseKeepingAProjectBelowItsShareIsNamed(t *testing.T) {
+	t.Parallel()
 	// A held (already running) fixed 11 cannot be shrunk.
 	f := newEfix(t)
 	f.cores = 12
@@ -584,6 +610,7 @@ func TestFixedLeaseKeepingAProjectBelowItsShareIsNamed(t *testing.T) {
 }
 
 func TestTimingRunsAreNotToldToUseMinMax(t *testing.T) {
+	t.Parallel()
 	f := newEfix(t)
 	f.cores = 12
 	f.ask(8, 0, "a", m("agent", "timer", "exclusive_locks", []any{"gpu"}, "headroom", 1.0))
@@ -599,6 +626,7 @@ func TestTimingRunsAreNotToldToUseMinMax(t *testing.T) {
 }
 
 func TestSettlesOver900TicksWithResizableLeases(t *testing.T) {
+	t.Parallel()
 	// A busy, B at 80%, C busy and idle in turn every 5 minutes: sizes in
 	// force never exceed the machine and leases are not resized back and
 	// forth.
@@ -642,6 +670,7 @@ func TestSettlesOver900TicksWithResizableLeases(t *testing.T) {
 // -- configuration
 
 func TestConfigDefaultsAndEveryBadValue(t *testing.T) {
+	t.Parallel()
 	assertEq(t, loadConfig("").ResizeInterval, 60.0)
 	assertEq(t, loadConfig(filepath.Join(t.TempDir(), "missing.toml")).ResizeInterval, 60.0)
 	cases := map[string]string{

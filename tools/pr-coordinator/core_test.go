@@ -12,6 +12,7 @@ import (
 )
 
 func TestDataFilesKeepFieldOrderAndPlainText(t *testing.T) {
+	t.Parallel()
 	type record struct {
 		B int    `json:"b"`
 		A []any  `json:"a"`
@@ -55,6 +56,7 @@ func TestDataFilesKeepFieldOrderAndPlainText(t *testing.T) {
 }
 
 func TestRetryFingerprintIsStable(t *testing.T) {
+	t.Parallel()
 	a := NewRetry(t.TempDir(), "cert", map[string]any{"pr": 7, "head": "a", "target": "generic"})
 	// sha256 of ["cert",{"head":"a","pr":7,"target":"generic"}]: existing
 	// retry records keep matching.
@@ -257,6 +259,7 @@ func TestStateCommandsAndUsageErrors(t *testing.T) {
 }
 
 func TestFormattingHelpers(t *testing.T) {
+	t.Parallel()
 	if got := queryString([2]string{"q", "a b/c"}, [2]string{"n", "2"}); got != "q=a+b%2Fc&n=2" {
 		t.Fatal(got)
 	}

@@ -8,6 +8,7 @@ func replayedRun(agent, label string, asked, wait, run, cores float64) map[strin
 }
 
 func TestReplayReproducesASimpleQueue(t *testing.T) {
+	t.Parallel()
 	// Two jobs that fill the machine, asked for together, and one its agent
 	// asked for a minute after the second ended.
 	jobs := replayJobs([]map[string]any{
@@ -38,6 +39,7 @@ func TestReplayReproducesASimpleQueue(t *testing.T) {
 }
 
 func TestOutsideLoadIsTheHoursMean(t *testing.T) {
+	t.Parallel()
 	load := outsideLoad([]map[string]any{m("time", 7200.0, "busy", 5.0, "leased", 1.0), m("time", 7300.0, "busy", 2.0, "leased", 2.0)}, 3)
 	assertEq(t, load(7500), 2.0)
 	assertEq(t, load(20000), 3.0)

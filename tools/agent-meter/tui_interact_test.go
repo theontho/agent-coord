@@ -12,6 +12,7 @@ import (
 )
 
 func TestTuiMouseDecodeAndClickNavigation(t *testing.T) {
+	t.Parallel()
 	// 1. SGR press, release, wheel up/down, right-click + interleaved chars.
 	evs := tuiDecodeKeys("\x1b[<0;25;2M\x1b[<0;25;2m\x1b[<65;10;10M\x1b[<64;10;10M\x1b[<2;12;8Mq")
 	if len(evs) != 6 {
@@ -98,6 +99,7 @@ func TestTuiMouseDecodeAndClickNavigation(t *testing.T) {
 }
 
 func TestTuiPrivacyRedactionLevelsAndToggle(t *testing.T) {
+	t.Parallel()
 	now := time.Now().Unix()
 	m := sampleTuiModel(now)
 	m.devBar = "secret-feature-branch - 1234567 - 2026-12-14 06:00 UTC"
@@ -217,6 +219,7 @@ func TestTuiPrivacyRedactionLevelsAndToggle(t *testing.T) {
 }
 
 func TestTuiPrivacyAndNoMouseCLIFlags(t *testing.T) {
+	t.Parallel()
 	a, err := parseArgs([]string{"tui", "--privacy", "2", "--no-mouse"})
 	if err != nil {
 		t.Fatalf("parseArgs failed: %v", err)
@@ -235,6 +238,7 @@ func TestTuiPrivacyAndNoMouseCLIFlags(t *testing.T) {
 }
 
 func TestTuiUsageDrillDownShowsLoadingInsteadOfStaleRows(t *testing.T) {
+	t.Parallel()
 	now := time.Now().Unix()
 	m := sampleTuiModel(now)
 	m.snap.usageBy = "agent"
@@ -269,6 +273,7 @@ func TestTuiUsageDrillDownShowsLoadingInsteadOfStaleRows(t *testing.T) {
 }
 
 func TestTui30DayTrendHoverClickAndKeyboardInspect(t *testing.T) {
+	t.Parallel()
 	now := time.Now().Unix()
 	m := sampleTuiModel(now)
 	m.tab = tuiTabUsage
@@ -483,6 +488,7 @@ func TestTuiPrivacyRedactionClosesAllLeakGaps(t *testing.T) {
 }
 
 func TestTuiPrivacyRedactedSnapshotCachingAndInvalidation(t *testing.T) {
+	t.Parallel()
 	now := time.Now().Unix()
 	m := sampleTuiModel(now)
 	m.privacy = 2
@@ -528,6 +534,7 @@ func TestTuiPrivacyRedactedSnapshotCachingAndInvalidation(t *testing.T) {
 }
 
 func TestTuiMaskMoneyLineFastPathAndMasking(t *testing.T) {
+	t.Parallel()
 	plain := "claude-opus-4-6   12.3M tokens   42 turns"
 	if got := tuiMaskMoneyLine(plain); got != plain {
 		t.Fatalf("fast-path line mutated: %q -> %q", plain, got)
@@ -598,6 +605,7 @@ func TestTuiSendOrCancelNonBlockingOnQuit(t *testing.T) {
 }
 
 func TestTuiApplyUsageMsgTimeoutClearsFlagsPreservesData(t *testing.T) {
+	t.Parallel()
 	now := time.Now().Unix()
 	m := sampleTuiModel(now)
 	m.refreshingUsage = true
@@ -648,6 +656,7 @@ func TestTuiApplyUsageMsgTimeoutClearsFlagsPreservesData(t *testing.T) {
 }
 
 func TestTuiApplyStatusMsgIdleSkipsSnapGenAndRedraw(t *testing.T) {
+	t.Parallel()
 	baseNow := int64(1797210000) // divisible by 60
 	m := sampleTuiModel(baseNow)
 	m.privacy = 2
@@ -757,6 +766,7 @@ func TestTuiApplyStatusMsgIdleSkipsSnapGenAndRedraw(t *testing.T) {
 }
 
 func TestTuiBuildProviderAnalyticsMapMatchesSingleAndBatchesAll(t *testing.T) {
+	t.Parallel()
 	now := int64(1797210000)
 	tr := newUsageTracker(UsageOptions{HomeDir: t.TempDir(), StatePath: filepath.Join(t.TempDir(), "usage.json")})
 	tr.ensureLoaded()

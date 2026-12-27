@@ -6,6 +6,7 @@ import (
 )
 
 func TestGrantsWhatFitsAndQueuesTheRest(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	assertEq(t, f.ask(6)["state"], any("granted"))
 	waiting := f.ask(4, m("agent", "b"))
@@ -16,6 +17,7 @@ func TestGrantsWhatFitsAndQueuesTheRest(t *testing.T) {
 }
 
 func TestReleaseLetsTheNextInLineStart(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	first := f.ask(6)
 	second := f.ask(4, m("agent", "b"))

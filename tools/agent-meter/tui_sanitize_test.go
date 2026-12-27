@@ -214,6 +214,7 @@ func FuzzTuiGuardFrame(f *testing.F) {
 // Refresh goroutines and the fleet cache share the values in a snapshot, so
 // cleaning copies what it changes; message line breaks survive it.
 func TestTuiCleanValueCopiesSharedData(t *testing.T) {
+	t.Parallel()
 	shared := map[string]any{"locks": map[string]any{"gpu\x1b[2J": map[string]any{"reason": "a\nb"}}}
 	msgs := []TuiInboxMessage{{From: "x\ny", Text: "one\r\ntwo\x1b]0;t\a"}}
 	snap := tuiSnapshot{status: shared, inboxMessages: msgs, fleet: &FleetSnapshot{allLinked: LinkedUsageReport{Sessions: []LinkedSession{{Title: "t\a"}}}}}
@@ -235,6 +236,7 @@ func TestTuiCleanValueCopiesSharedData(t *testing.T) {
 }
 
 func TestTuiWideTextKeepsColumns(t *testing.T) {
+	t.Parallel()
 	if got := tuiFit("日本語", 5); got != "日本 " {
 		t.Fatalf("tuiFit = %q", got)
 	}

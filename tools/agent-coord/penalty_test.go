@@ -23,6 +23,7 @@ func runPenalty(p *Penalty, now *float64, seconds, ratio float64) []string {
 }
 
 func TestPenaltyAccruesOverTimeNotOnSpikes(t *testing.T) {
+	t.Parallel()
 	p, now := &Penalty{}, 1000.0
 	p.Step(now, nil, testPolicy)
 	// A link step at twice the threshold for two minutes: some badness, no tier.
@@ -51,6 +52,7 @@ func TestPenaltyAccruesOverTimeNotOnSpikes(t *testing.T) {
 }
 
 func TestPenaltyTiersEscalateAndDecay(t *testing.T) {
+	t.Parallel()
 	p, now := &Penalty{}, 1000.0
 	p.Step(now, nil, testPolicy)
 	enter := func(want int) {
@@ -84,6 +86,7 @@ func TestPenaltyTiersEscalateAndDecay(t *testing.T) {
 }
 
 func TestPenaltyStepCapsAGap(t *testing.T) {
+	t.Parallel()
 	p := &Penalty{}
 	p.Step(1000, nil, testPolicy)
 	p.Step(1000+3600, map[string]float64{"cpu": 1}, testPolicy) // a restart an hour later
@@ -117,6 +120,7 @@ func newPenFix(t *testing.T) *penFix {
 }
 
 func TestPenaltiesAreOptIn(t *testing.T) {
+	t.Parallel()
 	assertEq(t, DefaultElasticConfig().Penalty.On, 0.0)
 	f := newPenFix(t)
 	f.c.config.Penalty.On = 0
@@ -145,6 +149,7 @@ func (f *penFix) run(seconds, cores float64) {
 }
 
 func TestAgentScopesArePenalizedThenReleased(t *testing.T) {
+	t.Parallel()
 	f := newPenFix(t)
 	f.scopes = []AgentScopeUse{{Scope: "agent-claude-42.scope", Owner: "wt", CLIMem: GiB}}
 	f.run(60, 1) // a light agent: nothing
@@ -189,6 +194,7 @@ func TestAgentScopesArePenalizedThenReleased(t *testing.T) {
 }
 
 func TestMemoryOverTheCeilingSharePenalizesAndP3TellsEveryone(t *testing.T) {
+	t.Parallel()
 	f := newPenFix(t)
 	memLimit := CommandMemFraction * float64(f.c.memTotal())
 	f.scopes = []AgentScopeUse{{Scope: "agent-pi-7.scope", Owner: "hog", ToolMem: int64(memLimit)}}
@@ -202,6 +208,7 @@ func TestMemoryOverTheCeilingSharePenalizesAndP3TellsEveryone(t *testing.T) {
 }
 
 func TestPenaltiesOffLiftsAndForgets(t *testing.T) {
+	t.Parallel()
 	f := newPenFix(t)
 	f.scopes = []AgentScopeUse{{Scope: "agent-claude-1.scope", Owner: "wt"}}
 	f.run(900, 8)
@@ -217,6 +224,7 @@ func TestPenaltiesOffLiftsAndForgets(t *testing.T) {
 }
 
 func TestNoticeRecordsLeasePenaltyEventsAndBroadcastsP3(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	r := f.ask(2, map[string]any{"agent": "mac-wt", "label": "build"})
 	id := str(r["id"])

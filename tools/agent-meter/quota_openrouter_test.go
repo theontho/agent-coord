@@ -298,6 +298,7 @@ func TestOpenRouterQuotaHTTPErrors(t *testing.T) {
 }
 
 func TestOpenRouterAccountIdentityAndFleetMerge(t *testing.T) {
+	t.Parallel()
 	if got := openRouterAccountIdentity("work key", "sk-or-secret"); got != "work key" {
 		t.Fatalf("human label identity = %q", got)
 	}

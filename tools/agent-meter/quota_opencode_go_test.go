@@ -12,6 +12,7 @@ import (
 )
 
 func TestOpenCodeGoQuotaParsingAndRateLimited(t *testing.T) {
+	t.Parallel()
 	now := int64(1797511428)
 	raw := []byte(`{
 		"usage": {

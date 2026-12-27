@@ -8,6 +8,7 @@ import (
 )
 
 func TestParseTOMLMultilineArrays(t *testing.T) {
+	t.Parallel()
 	text := `
 # fleet config with multiline array and inline comments
 [fleet]
@@ -90,6 +91,7 @@ labels = [
 }
 
 func TestHumanCapFormatsSmallPositiveSizesInMiB(t *testing.T) {
+	t.Parallel()
 	assertEq(t, humanCap(0), "0.0G")
 	assertEq(t, humanCap(20*float64(MiB)), "20M")
 	assertEq(t, humanCap(45*float64(MiB)), "45M")
@@ -98,6 +100,7 @@ func TestHumanCapFormatsSmallPositiveSizesInMiB(t *testing.T) {
 }
 
 func TestParseTOMLInlineTables(t *testing.T) {
+	t.Parallel()
 	text := `
 [hosts]
 lin-minipc = { ssh = "mac@lin-minipc.ts.net", machine = "minipc" }

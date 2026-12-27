@@ -76,6 +76,7 @@ func TestGradRGBAndInterpolation(t *testing.T) {
 }
 
 func TestBrailleCellUp(t *testing.T) {
+	t.Parallel()
 	// Zero cell MUST return ASCII space, not U+2800.
 	if got := brailleCellUp(0, 0); got != ' ' {
 		t.Fatalf("brailleCellUp(0, 0) = %U, want space ' '", got)
@@ -125,6 +126,7 @@ func TestBrailleCellUp(t *testing.T) {
 }
 
 func TestBrailleResampleSeries(t *testing.T) {
+	t.Parallel()
 	if got := ResampleSeries([]float64{1, 2, 3}, 0); len(got) != 0 {
 		t.Fatalf("targetLen=0 returned len %d, want 0", len(got))
 	}
@@ -392,6 +394,7 @@ func TestGradMeter(t *testing.T) {
 }
 
 func TestBrailleNiceTop(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		in   float64
 		want float64

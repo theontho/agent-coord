@@ -177,6 +177,7 @@ func TestTuiInboxTabSwitchingAndOverviewIndicator(t *testing.T) {
 }
 
 func TestTuiInboxListDrawerFiltersAndAlerts(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC).Unix()
 	m := buildInboxTestModel(now, false)
 	m.tab = tuiTabInbox
@@ -252,6 +253,7 @@ func TestTuiInboxListDrawerFiltersAndAlerts(t *testing.T) {
 }
 
 func TestTuiInboxFleetModeAndRemoteScriptParsing(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC).Unix()
 
 	// 1. Remote script includes non-destructive inbox peek and NDJSON alerts converter.

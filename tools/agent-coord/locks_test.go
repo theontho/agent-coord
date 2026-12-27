@@ -18,6 +18,7 @@ func lockReq(agent, name string, kv ...any) map[string]any {
 func errText(r reply) string { s, _ := r["error"].(string); return s }
 
 func TestLockGenerationsAreMonotonicAcrossKindsAndRestarts(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	assertEq(t, f.c.Handle(lockReq("a", "gpu"))["gen"], any(int64(1)))
 	f.c.Handle(m("op", "unlock", "agent", "a", "name", "gpu"))
@@ -42,6 +43,7 @@ func TestLockGenerationsAreMonotonicAcrossKindsAndRestarts(t *testing.T) {
 // The bug generations close: a TTL lapses, the same name locks again,
 // and the first holder's leftover unlock would free its successor's lock.
 func TestStaleGenerationCannotUnlockOrExtendSuccessor(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.clock.freeze(1000)
 	first := f.c.Handle(lockReq("a", "gpu", "ttl", 60.0))
@@ -78,6 +80,7 @@ func TestStaleGenerationCannotUnlockOrExtendSuccessor(t *testing.T) {
 }
 
 func TestExtendNeedsAHeldLockAndATTL(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	assertError(t, f.c.Handle(m("op", "lock", "agent", "a", "name", "gpu", "extend", true, "ttl", 60.0)))
 	f.c.Handle(lockReq("a", "gpu"))
@@ -89,6 +92,7 @@ func TestExtendNeedsAHeldLockAndATTL(t *testing.T) {
 // An unclean loss (dead holder, lapsed TTL, force) cools the lock; a clean
 // unlock or release frees it at once.
 func TestLockDelayOnlyAfterUncleanLoss(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.clock.freeze(1000)
 	// Clean unlock: free at once.
@@ -143,6 +147,7 @@ func TestLockDelayOnlyAfterUncleanLoss(t *testing.T) {
 }
 
 func TestLockDelayConfig(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "config.toml")
 	text := "lock_delay = 20\n[resources.gpu]\nlock_delay = 45\n[resources.vm]\nlock_delay = 90\n[resources.x]\nbogus = 1\n"
 	if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
@@ -158,6 +163,7 @@ func TestLockDelayConfig(t *testing.T) {
 }
 
 func TestReleaseChecksOwnership(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.clock.freeze(1000)
 	r := f.ask(1, m("locks", []any{"gpu"}, "label", "train"))
@@ -180,6 +186,7 @@ func TestReleaseChecksOwnership(t *testing.T) {
 }
 
 func TestAPlainLockDoesNotTakeAQueuedRequestsLock(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.ask(8)
 	waiting := f.ask(2, m("agent", "b", "locks", []any{"gpu"}))

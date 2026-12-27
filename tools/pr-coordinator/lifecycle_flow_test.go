@@ -8,6 +8,7 @@ import (
 )
 
 func TestStageStripRevisitsQueueWithoutDoubleCounting(t *testing.T) {
+	t.Parallel()
 	pr := decodeJSON[*lcSeries](t, `{"first": 0, "segments": [
 		{"phase": "hosted", "start": 12, "end": 23},
 		{"phase": "checks", "start": 15, "end": 25},
@@ -22,6 +23,7 @@ func TestStageStripRevisitsQueueWithoutDoubleCounting(t *testing.T) {
 }
 
 func TestReadyTotalUsesPassingReviewIfItPrecededReady(t *testing.T) {
+	t.Parallel()
 	raw := decodeJSON[*ghPR](t, `{"createdAt": "2026-11-24T00:00:00Z", "isDraft": false, "events": [
 		{"__typename": "ReadyForReviewEvent", "createdAt": "2026-11-24T03:00:00Z"},
 		{"__typename": "PullRequestReview", "createdAt": "2026-11-24T01:00:00Z", "submittedAt": "2026-11-24T02:00:00Z", "state": "COMMENTED"},
@@ -44,6 +46,7 @@ func readFlowPR(number int, phase string, finished *int) *lcSeries {
 }
 
 func TestOverviewOrdersOpenPrsByStageAndMergedPrsByFinish(t *testing.T) {
+	t.Parallel()
 	snapshot := &lcSnapshot{Generated: 30, PRs: []*lcSeries{
 		readFlowPR(1, "queue", ptr(15)), readFlowPR(2, "queue", nil), readFlowPR(3, "cert", nil), readFlowPR(4, "queue", ptr(20)),
 	}}
@@ -60,6 +63,7 @@ func TestOverviewOrdersOpenPrsByStageAndMergedPrsByFinish(t *testing.T) {
 }
 
 func TestFlowStageUsesObservedDurationEvenIfStripAttributesOverlap(t *testing.T) {
+	t.Parallel()
 	pr := decodeJSON[*lcSeries](t, `{"number": 1, "title": "Test", "url": "", "first": 1, "merged": 30, "first_source": "PR opened",
 		"segments": [{"phase": "hosted", "start": 5, "end": 21, "activity": "running"},
 			{"phase": "hosted", "start": 6, "end": 28, "activity": "running"},

@@ -6,6 +6,7 @@ import (
 )
 
 func TestAHungMountDoesNotBlock(t *testing.T) {
+	t.Parallel()
 	release := make(chan struct{})
 	p := newMountProbe(func(mount string) int64 {
 		if mount == "/hung" {

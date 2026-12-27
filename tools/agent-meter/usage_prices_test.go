@@ -11,6 +11,7 @@ import (
 )
 
 func TestPricesApplyToTheModelTheyName(t *testing.T) {
+	t.Parallel()
 	pt := defaultPriceTable()
 	if err := pt.Apply("[models]\n\"acme-*\" = [7, 7, 7]\n\"acme-2\" = [9, 9, 9]\n", "user"); err != nil {
 		t.Fatal(err)
@@ -99,6 +100,7 @@ func costOf(t *testing.T, what string, got *float64, want float64) {
 // A price added or corrected later applies to calls already counted, with
 // their cache, web search and fast-mode charges; logged costs stay.
 func TestNewPricesApplyToCountedUsage(t *testing.T) {
+	t.Parallel()
 	u, opts := storeTestTracker(t)
 	claudeLog(t, opts, "s1",
 		`{"input_tokens":1000000,"output_tokens":100000,"cache_creation_input_tokens":200000,"cache_creation":{"ephemeral_1h_input_tokens":100000}}`,
@@ -147,6 +149,7 @@ func TestNewPricesApplyToCountedUsage(t *testing.T) {
 // usage.json files from before estimates were recorded keep their costs,
 // also where new calls land in the same bucket.
 func TestOldUsageRecordsKeepTheirCost(t *testing.T) {
+	t.Parallel()
 	_, opts := storeTestTracker(t)
 	ts := int64(storeTestNow - 60)
 	ts -= ts % usageBucketSec
@@ -172,6 +175,7 @@ func TestOldUsageRecordsKeepTheirCost(t *testing.T) {
 
 // Cursor rows without an ID are recognised whatever their estimate is now.
 func TestCursorRowKeySurvivesNewPrices(t *testing.T) {
+	t.Parallel()
 	row := []byte(`{"usageEventsDisplay":[["conv", 1789999000000, "gpt-5-mini", 0, [1000000, 1000, 0, 0]]]}`)
 	a, b := defaultPriceTable(), defaultPriceTable()
 	if err := b.Apply("[models]\n\"gpt-5-mini\" = [0.25, 2, 0.025]\n", "user"); err != nil {

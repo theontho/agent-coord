@@ -209,6 +209,7 @@ func TestNearestTestsUsesTheWorktreeAndRelaysSelectorErrors(t *testing.T) {
 }
 
 func TestParseJUnitCasesFastAndEscaped(t *testing.T) {
+	t.Parallel()
 	raw := []byte(`[
 		["tests/test_a.py","test_ok","pass",0.125,false,""],
 		["tests/test_a.py","test_esc[\"a\nb\"\u0021]","fail",1.5e-2,true,"abc123"],

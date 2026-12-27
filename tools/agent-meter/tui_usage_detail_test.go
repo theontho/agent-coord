@@ -7,6 +7,7 @@ import (
 )
 
 func TestUsageDetailBreakdownByProviderAndOtherGroups(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC).Unix()
 	today := time.Unix(now, 0).Local().Format("2006-01-02")
 	row := func(kind, provider, model, repo string, in, out int64) UsageRollupRow {

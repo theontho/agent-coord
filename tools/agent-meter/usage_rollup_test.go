@@ -148,6 +148,7 @@ func makeTestUsageBuckets(now int64) map[string]*UsageBucket {
 }
 
 func TestQueryRollupMatchesTrackerQuery(t *testing.T) {
+	t.Parallel()
 	// Anchor at local noon so today's buckets stay inside today and multi-day
 	// noon buckets sit strictly inside each window boundary.
 	nowLocal := time.Date(2026, 6, 15, 14, 0, 0, 0, time.Local)
@@ -192,6 +193,7 @@ func TestQueryRollupMatchesTrackerQuery(t *testing.T) {
 // "7d" is today and the six days before it, whichever code path answers: the
 // TUI shows the rollup's number first and a background refresh's after it.
 func TestUsageWindowsMeanTheSameDaysInQueryAndRollup(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 6, 15, 15, 0, 0, 0, time.Local).Unix()
 	buckets := map[string]*UsageBucket{}
 	add := func(day, hour int, tokens int64) {
@@ -230,6 +232,7 @@ func TestUsageWindowsMeanTheSameDaysInQueryAndRollup(t *testing.T) {
 }
 
 func TestQueryRollupRolling24hExact(t *testing.T) {
+	t.Parallel()
 	// Local time 15:00 on 2026-06-15.
 	// Yesterday 14:00 is 25h ago (OUTSIDE rolling 24h).
 	// Yesterday 16:00 is 23h ago (INSIDE rolling 24h, yesterday's calendar day).
@@ -280,6 +283,7 @@ func TestQueryRollupRolling24hExact(t *testing.T) {
 }
 
 func TestQueryRollupMultiHostMerge(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 6, 15, 14, 0, 0, 0, time.Local).Unix()
 	today := time.Unix(now, 0).Local().Format("2006-01-02")
 	yest := time.Unix(now, 0).Local().AddDate(0, 0, -1).Format("2006-01-02")
@@ -336,6 +340,7 @@ func TestQueryRollupMultiHostMerge(t *testing.T) {
 }
 
 func TestBuildDailySeriesFromRollupsMatchesBuildProviderAnalytics(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 6, 15, 14, 0, 0, 0, time.Local).Unix()
 	buckets := makeTestUsageBuckets(now)
 	rollup := BuildUsageRollup(buckets, "macbook", now)
@@ -385,6 +390,7 @@ func TestBuildDailySeriesFromRollupsMatchesBuildProviderAnalytics(t *testing.T) 
 }
 
 func TestBuildDailySeriesFromRollupsMultiHostTopModel(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 6, 15, 14, 0, 0, 0, time.Local).Unix()
 	today := time.Unix(now, 0).Local().Format("2006-01-02")
 
@@ -958,6 +964,7 @@ func TestTUIInstantStartupAndZeroLatencyNavigation(t *testing.T) {
 }
 
 func TestTUITrendSmoothPerColumnMouseHover(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 6, 15, 14, 0, 0, 0, time.Local).Unix()
 	pts, _ := makeContiguousDays(30, now)
 	for i := range pts {

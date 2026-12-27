@@ -7,6 +7,7 @@ import (
 )
 
 func TestUnknownKeysAndEmptySpellingsSurviveARoundTrip(t *testing.T) {
+	t.Parallel()
 	in := `{"number":7,"machine":"","note":null,"title":"x","extra":{"a":[1,2]}}`
 	var pr PR
 	if err := json.Unmarshal([]byte(in), &pr); err != nil {
@@ -27,6 +28,7 @@ func TestUnknownKeysAndEmptySpellingsSurviveARoundTrip(t *testing.T) {
 }
 
 func TestIDKeepsItsJSONType(t *testing.T) {
+	t.Parallel()
 	var qs []Question
 	if err := json.Unmarshal([]byte(`[{"id":3,"question":"a"},{"id":"train-1-2","question":"b"}]`), &qs); err != nil {
 		t.Fatal(err)
@@ -44,6 +46,7 @@ func TestIDKeepsItsJSONType(t *testing.T) {
 }
 
 func TestLoadAndSave(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "state.json")
 	s, err := Load(path)
 	if err != nil || s.PRs != nil {
@@ -67,6 +70,7 @@ func TestLoadAndSave(t *testing.T) {
 }
 
 func TestRunnerSampleAndLogEntryFastPaths(t *testing.T) {
+	t.Parallel()
 	var samples []RunnerSample
 	in := `[["2026-12-01 09:00",4,1.5],["2026-12-01 \"09:05\"",0,2]]`
 	if err := json.Unmarshal([]byte(in), &samples); err != nil {
@@ -107,6 +111,7 @@ func TestRunnerSampleAndLogEntryFastPaths(t *testing.T) {
 }
 
 func TestDecodeKeepEdgeCases(t *testing.T) {
+	t.Parallel()
 	// Duplicate key: empty first, non-empty second should not keep empty in Extra.
 	var pr PR
 	if err := json.Unmarshal([]byte(`{"number":5,"note":null,"note":"kept"}`), &pr); err != nil {
@@ -145,6 +150,7 @@ func TestDecodeKeepEdgeCases(t *testing.T) {
 
 // The hand-written Agent encoder keeps the fields it does not know.
 func TestAgentLaunchRoundTrips(t *testing.T) {
+	t.Parallel()
 	at := 12.5
 	raw, err := json.Marshal(Agent{Name: "a", LaunchHost: "h", LaunchedAt: &at, SeenAt: &at})
 	if err != nil {
@@ -160,6 +166,7 @@ func TestAgentLaunchRoundTrips(t *testing.T) {
 }
 
 func TestFastPathMarshalMatchesPlainEncoding(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name  string
 		fast  any

@@ -6,6 +6,7 @@ import (
 )
 
 func TestLongExclusiveRequestsAreRefused(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	r := f.ask(4, m("exclusive", true, "expect", 12*3600.0))
 	if e, _ := r["error"].(string); !strings.Contains(e, "--exclusive-lock") {
@@ -30,6 +31,7 @@ func messagesTo(f *fixture, to, part string) int {
 }
 
 func TestAnExclusiveLeaseHoldingUpTheLineIsReportedThenDemoted(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.clock.freeze(wallClock())
 	holder := f.ask(6, m("agent", "timing", "label", "bench", "exclusive", true))
@@ -59,6 +61,7 @@ func TestAnExclusiveLeaseHoldingUpTheLineIsReportedThenDemoted(t *testing.T) {
 }
 
 func TestAnExclusiveLeaseAloneIsNotDemoted(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.clock.freeze(wallClock())
 	holder := f.ask(6, m("exclusive", true))
@@ -70,6 +73,7 @@ func TestAnExclusiveLeaseAloneIsNotDemoted(t *testing.T) {
 }
 
 func TestDemoteHandsOverOnRequest(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	holder := f.ask(6, m("agent", "timing", "exclusive", true))
 	waiter := f.ask(1, m("agent", "other"))
@@ -89,6 +93,7 @@ func TestDemoteHandsOverOnRequest(t *testing.T) {
 }
 
 func TestHoldAndWatchersRefuseLaunchdAndTheService(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	for _, pid := range []float64{0, 1} {
 		if r := f.ask(1, m("running", true, "pid", pid)); r["error"] == nil {

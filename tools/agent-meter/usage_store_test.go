@@ -143,6 +143,7 @@ func TestUsageStateSurvivesFailedRead(t *testing.T) {
 // Two processes (the service and a TUI) keep one file: neither undoes what
 // the other saved, and no turn is counted twice.
 func TestUsageTrackersShareOneFile(t *testing.T) {
+	t.Parallel()
 	a, opts := storeTestTracker(t)
 	b := newUsageTracker(opts)
 	logTurn(t, opts, "s1", 1)
@@ -162,6 +163,7 @@ func TestUsageTrackersShareOneFile(t *testing.T) {
 }
 
 func TestUsageTrackersScanningAtOnceCountEachTurnOnce(t *testing.T) {
+	t.Parallel()
 	_, opts := storeTestTracker(t)
 	const trackers, rounds = 4, 5
 	var mu sync.Mutex
@@ -210,6 +212,7 @@ func TestUsageScanWithoutLockDoesNotSave(t *testing.T) {
 
 // Files written before this version load unchanged.
 func TestUsageStateReadsExistingFile(t *testing.T) {
+	t.Parallel()
 	_, opts := storeTestTracker(t)
 	st := emptyUsageState()
 	st.Buckets["k"] = &UsageBucket{TS: storeTestNow - 900, Kind: "claude", Model: "claude-sonnet-4-5", Repo: "r", Usage: TokenUsage{Input: 5, Turns: 1}}
@@ -223,6 +226,7 @@ func TestUsageStateReadsExistingFile(t *testing.T) {
 }
 
 func TestUsageColdHotSplitAndReprice(t *testing.T) {
+	t.Parallel()
 	u, opts := storeTestTracker(t)
 	coldTS := int64(storeTestNow - 72*3600)
 	hotTS := int64(storeTestNow - 60)
