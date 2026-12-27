@@ -1223,11 +1223,7 @@ func parseCodexRPCResponse(raw []byte, q *AccountQuota) bool {
 
 // fetchCopilotQuota queries "gh api /copilot_internal/user", falling back to
 // latest local quotaSnapshots from Copilot CLI session logs.
-func fetchCopilotQuota(name string, cfg *QuotaAccountConfig, localLimits map[string]LocalLimit, now int64) AccountQuota {
-	return fetchCopilotQuotaWithLimits(name, cfg, staticLocalLimits(localLimits), now)
-}
-
-func fetchCopilotQuotaWithLimits(name string, cfg *QuotaAccountConfig, getLocalLimits func() map[string]LocalLimit, now int64) AccountQuota {
+func fetchCopilotQuota(name string, cfg *QuotaAccountConfig, getLocalLimits func() map[string]LocalLimit, now int64) AccountQuota {
 	q := AccountQuota{Name: name, Provider: "copilot", Source: "live", FetchedAt: now}
 	args := []string{"api", "/copilot_internal/user"}
 	if cfg != nil && cfg.GHHost != "" {
@@ -2440,7 +2436,7 @@ func collectQuotasWithLimits(cfg *ElasticConfig, providerFilter string, refresh,
 			case "codex":
 				q = fetchCodexQuotaWithLimits(tgt.name, tgt.cfg, getLocalLimits, now)
 			case "copilot":
-				q = fetchCopilotQuotaWithLimits(tgt.name, tgt.cfg, getLocalLimits, now)
+				q = fetchCopilotQuota(tgt.name, tgt.cfg, getLocalLimits, now)
 			case "claude":
 				q = fetchClaudeQuota(tgt.name, tgt.cfg, now)
 			case "gemini":
