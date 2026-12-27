@@ -83,10 +83,13 @@ type mountOfReading struct {
 	busy  chan struct{} // closed when the lookup under way ends; nil: none is
 }
 
+const maxMountOfInFlight = 32
+
 type mountOfProbe struct {
-	read func(path string) string
-	mu   sync.Mutex
-	last map[string]*mountOfReading
+	read     func(path string) string
+	mu       sync.Mutex
+	last     map[string]*mountOfReading
+	inFlight int
 }
 
 func (p *mountOfProbe) lookup(path string) string {
@@ -100,17 +103,41 @@ func (p *mountOfProbe) lookup(path string) string {
 					delete(p.last, k)
 				}
 			}
+			if len(p.last) >= 512 {
+				for k, v := range p.last {
+					if v.busy == nil {
+						delete(p.last, k)
+						if len(p.last) < 512 {
+							break
+						}
+					}
+				}
+			}
+		}
+		if p.inFlight >= maxMountOfInFlight || len(p.last) >= 512 {
+			p.mu.Unlock()
+			return ""
 		}
 		r = &mountOfReading{}
 		p.last[path] = r
 	}
 	if r.busy == nil && (r.at.IsZero() || time.Since(r.at) >= MountOfReuse) {
+		if p.inFlight >= maxMountOfInFlight {
+			var mount string
+			if !r.at.IsZero() && time.Since(r.at) < MountStale {
+				mount = r.mount
+			}
+			p.mu.Unlock()
+			return mount
+		}
 		done := make(chan struct{})
 		r.busy = done
+		p.inFlight++
 		go func() {
 			m := p.read(path)
 			p.mu.Lock()
 			r.mount, r.at, r.busy = m, time.Now(), nil
+			p.inFlight--
 			p.mu.Unlock()
 			close(done)
 		}()

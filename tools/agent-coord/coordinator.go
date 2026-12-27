@@ -281,6 +281,8 @@ type Coordinator struct {
 	busyPortBases map[int]float64
 	probingPorts  map[uint64]portRange
 	probingSeq    uint64
+	probingCh     chan struct{}
+	portProbeMu   sync.Mutex
 
 	// In-memory timestamps of recent LockGen activity for LRU compaction (locks.go).
 	lockGenUsedAt map[string]float64
@@ -775,7 +777,7 @@ func (c *Coordinator) flushState() {
 	c.mu.Lock()
 	seq := c.stage()
 	c.mu.Unlock()
-	c.writer.flushBatch(seq, c.writeState, c.writeSideBatch)
+	c.writer.flushBatch(seq, c.writeState, c.writeSideBatchTracked)
 }
 
 // stateWriter writes staged states and sidefiles one at a time, newest first:
@@ -822,7 +824,7 @@ func (w *stateWriter) flush(seq int64, write func([]byte) bool) {
 	w.flushBatch(seq, write, nil)
 }
 
-func (w *stateWriter) flushBatch(seq int64, write func([]byte) bool, writeSide func(sideWriteBatch)) {
+func (w *stateWriter) flushBatch(seq int64, write func([]byte) bool, writeSide func(sideWriteBatch) bool) {
 	w.wmu.Lock()
 	defer w.wmu.Unlock()
 	if seq != 0 && w.written >= seq {
@@ -842,11 +844,12 @@ func (w *stateWriter) flushBatch(seq int64, write func([]byte) bool, writeSide f
 	if staged <= w.written && data == nil && side.empty() {
 		return
 	}
+	sideOK := true
 	if writeSide != nil && !side.empty() {
-		writeSide(side)
+		sideOK = writeSide(side)
 	}
 	if data == nil {
-		if staged > w.written {
+		if sideOK && staged > w.written {
 			w.written = staged
 		}
 		return

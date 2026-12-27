@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"math/rand"
 	"net"
@@ -521,14 +522,14 @@ func Test10WH_DroppedLongPollCancelsImmediately(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			req, _ := marshal(m("op", "poll", "id", second["id"], "wait", 15.0, "token", ep.Token))
+			req, _ := marshal(m("op", "poll", "id", second["id"], "wait", 15.0, "cancel_on_close", true, "token", ep.Token))
 			_, _ = conn.Write(append(req, '\n'))
 		} else {
 			conn, err = net.DialTimeout("unix", sock, 2*time.Second)
 			if err != nil {
 				t.Fatal(err)
 			}
-			req, _ := marshal(m("op", "poll", "id", second["id"], "wait", 15.0))
+			req, _ := marshal(m("op", "poll", "id", second["id"], "wait", 15.0, "cancel_on_close", true))
 			_, _ = conn.Write(append(req, '\n'))
 		}
 		conns = append(conns, conn)
@@ -554,7 +555,6 @@ func Test10WH_HangingBedsidePeerDoesNotStallTick(t *testing.T) {
 	wall := 1_800_000_000.0
 	mono := 1000.0
 	block := make(chan struct{})
-	defer close(block)
 	bs := &hangingBedsideSource{
 		snap: BedsideLiveSnapshot{
 			SampleTS:  time.Unix(int64(wall), 0),
@@ -567,6 +567,7 @@ func Test10WH_HangingBedsidePeerDoesNotStallTick(t *testing.T) {
 	}
 	jt := true
 	c := newCoordinator(filepath.Join(t.TempDir(), "state.json"), Options{
+		MemoryOnly:   true,
 		Now:          func() float64 { return wall },
 		Mono:         func() float64 { return mono },
 		Capacity:     func() (float64, int64) { return 8, 32 * GiB },
@@ -584,6 +585,10 @@ func Test10WH_HangingBedsidePeerDoesNotStallTick(t *testing.T) {
 		Bedside:      bs,
 		ResizeAsync:  true,
 	})
+	t.Cleanup(func() {
+		close(block)
+		c.bedsideWG.Wait()
+	})
 	c.coalesce = true
 	c.alive = func(int) bool { return true }
 	c.processStart = func(int) string { return "s1" }
@@ -595,6 +600,13 @@ func Test10WH_HangingBedsidePeerDoesNotStallTick(t *testing.T) {
 	c.Tick()
 	if took := time.Since(began); took > 300*time.Millisecond {
 		t.Fatalf("Tick stalled on hanging bedside peer: %v", took)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for bs.queries.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if bs.queries.Load() != 1 {
+		t.Fatalf("expected 1 in-flight bedside query while hung, got %d", bs.queries.Load())
 	}
 	// Advance past BedsideProcSample and tick again while first query is still blocked:
 	// single-flight must prevent spawning a second concurrent QueryProcs.
@@ -1691,7 +1703,7 @@ func Test10WH_AsyncShutdownFlushStorm(t *testing.T) {
 				if err != nil {
 					return
 				}
-				req, _ := marshal(m("op", "poll", "id", waiter["id"], "wait", 15.0, "token", ep.Token))
+				req, _ := marshal(m("op", "poll", "id", waiter["id"], "wait", 15.0, "cancel_on_close", true, "token", ep.Token))
 				_, _ = conn.Write(append(req, '\n'))
 				time.Sleep(30 * time.Millisecond)
 				_ = conn.Close()
@@ -1700,7 +1712,7 @@ func Test10WH_AsyncShutdownFlushStorm(t *testing.T) {
 				if err != nil {
 					return
 				}
-				req, _ := marshal(m("op", "poll", "id", waiter["id"], "wait", 15.0))
+				req, _ := marshal(m("op", "poll", "id", waiter["id"], "wait", 15.0, "cancel_on_close", true))
 				_, _ = conn.Write(append(req, '\n'))
 				time.Sleep(30 * time.Millisecond)
 				_ = conn.Close()
@@ -1755,4 +1767,575 @@ func Test10WH_AsyncShutdownFlushStorm(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatalf("leaked goroutines after storm shutdown: base=%d now=%d", baseG, runtime.NumGoroutine())
+}
+
+type halfCloseConn interface {
+	net.Conn
+	CloseWrite() error
+}
+
+func Test10WH_HalfClosedLongPollStillWaits(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ready := make(chan struct{})
+	served := make(chan error, 1)
+	sock := filepath.Join(dir, "endpoint")
+	if !windows {
+		short, err := os.MkdirTemp("/tmp", "ac-hc-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(short) })
+		sock = filepath.Join(short, "s")
+	}
+	go func() {
+		served <- serveContext(ctx, sock, filepath.Join(dir, "state.json"), Options{
+			Measure:    func() Sample { return Sample{Available: 64 * GiB} },
+			Capacity:   func() (float64, int64) { return 2, 16 * GiB },
+			CPUSeconds: func(int) (float64, bool) { return 0, false },
+		}, ready)
+	}()
+	<-ready
+	defer func() {
+		cancel()
+		<-served
+	}()
+
+	pid := float64(os.Getpid())
+	first, err := rawCall(m("op", "acquire", "agent", "a", "pid", pid, "cores", 2.0, "mem", 1.0, "label", "x"), sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := rawCall(m("op", "acquire", "agent", "b", "pid", pid, "cores", 2.0, "mem", 1.0, "label", "y"), sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var conn net.Conn
+	var req []byte
+	if windows {
+		var ep struct {
+			Port  int    `json:"port"`
+			Token string `json:"token"`
+		}
+		raw, err := os.ReadFile(sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = json.Unmarshal(raw, &ep)
+		conn, err = net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", ep.Port), 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req, _ = marshal(m("op", "poll", "id", second["id"], "wait", 15.0, "token", ep.Token))
+	} else {
+		conn, err = net.DialTimeout("unix", sock, 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req, _ = marshal(m("op", "poll", "id", second["id"], "wait", 15.0))
+	}
+	defer conn.Close()
+	if _, err := conn.Write(req); err != nil {
+		t.Fatal(err)
+	}
+	hc, ok := conn.(halfCloseConn)
+	if !ok {
+		t.Fatalf("conn %T does not support CloseWrite", conn)
+	}
+	if err := hc.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+
+	type res struct {
+		data []byte
+		err  error
+	}
+	gotCh := make(chan res, 1)
+	go func() {
+		b, err := io.ReadAll(conn)
+		gotCh <- res{b, err}
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+	if _, err := rawCall(m("op", "release", "id", first["id"], "agent", "a"), sock); err != nil {
+		t.Fatal(err)
+	}
+	r := <-gotCh
+	if r.err != nil {
+		t.Fatalf("read half-closed reply: %v", r.err)
+	}
+	var reply map[string]any
+	if err := json.Unmarshal(r.data, &reply); err != nil {
+		t.Fatalf("unmarshal reply %q: %v", r.data, err)
+	}
+	if reply["state"] != "granted" {
+		t.Fatalf("half-closed poll returned %v, want state=granted", reply)
+	}
+}
+
+func Test10WH_DiskPoolRefreshBeforeAdmitPass(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	poolDir := filepath.Join(dir, "pool")
+	slotA := filepath.Join(poolDir, "slotA")
+	slotB := filepath.Join(poolDir, "slotB")
+	_ = os.MkdirAll(slotA, 0o700)
+	_ = os.MkdirAll(slotB, 0o700)
+
+	writeManifest := func(slotPath string, mtime time.Time) {
+		st := DiskPoolState{
+			FS: "btrfs", Path: poolDir, Mount: poolDir,
+			Slots: []*DiskSlot{{Name: "slot1", Path: slotPath, Size: 50 * GiB, State: "free"}},
+		}
+		raw, _ := json.Marshal(st)
+		manifest := filepath.Join(poolDir, "pool.json")
+		if err := os.WriteFile(manifest, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Chtimes(manifest, mtime, mtime)
+	}
+	t0 := time.Now().Add(-10 * time.Second)
+	writeManifest(slotA, t0)
+	ptrRaw, _ := json.Marshal(diskPoolPointer{Path: poolDir})
+	_ = os.WriteFile(filepath.Join(dir, "disk-pool.json"), ptrRaw, 0o600)
+
+	now := 1_700_000_000.0
+	mono := 1_000.0
+	c := newCoordinator(filepath.Join(dir, "state.json"), Options{
+		Now:          func() float64 { return now },
+		Mono:         func() float64 { return mono },
+		Capacity:     func() (float64, int64) { return 4, 32 * GiB },
+		Measure:      func() Sample { return Sample{Available: 32 * GiB} },
+		Alive:        func(int) bool { return true },
+		ProcessStart: func(int) string { return "s" },
+	})
+	c.stderr = func(string, ...any) {}
+
+	pid := float64(os.Getpid())
+	blocker := c.Handle(m("op", "acquire", "agent", "a", "pid", pid, "cores", 4.0, "mem", gib(1), "label", "block"))
+	assertEq(t, blocker["state"], any("granted"))
+	waiter := c.Handle(m("op", "acquire", "agent", "b", "pid", pid, "cores", 2.0, "mem", gib(1), "label", "wait", "disk_slot_size", float64(10*GiB)))
+	assertEq(t, waiter["state"], any("waiting"))
+
+	// Publish a new manifest pointing slot1 to slotB before any Tick() runs.
+	writeManifest(slotB, t0.Add(5*time.Second))
+	c.Handle(m("op", "release", "id", blocker["id"], "agent", "a", "code", 0.0))
+
+	got := c.Handle(m("op", "poll", "id", waiter["id"]))
+	assertEq(t, got["state"], any("granted"))
+	assertEq(t, got["disk_slot_path"], any(slotB))
+}
+
+func Test10WH_MountOfProbeCapsInFlight(t *testing.T) {
+	oldTimeout := MountTimeout
+	MountTimeout = 10 * time.Millisecond
+	t.Cleanup(func() { MountTimeout = oldTimeout })
+
+	release := make(chan struct{})
+	var active atomic.Int32
+	var maxActive atomic.Int32
+	lookup := boundedMountOf(func(path string) string {
+		cur := active.Add(1)
+		for {
+			prev := maxActive.Load()
+			if cur <= prev || maxActive.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		<-release
+		active.Add(-1)
+		return "/hung"
+	})
+
+	const total = maxMountOfInFlight + 25
+	var wg sync.WaitGroup
+	for i := 0; i < total; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			got := lookup(fmt.Sprintf("/hung/cwd-%d", idx))
+			if got != "" {
+				t.Errorf("expected empty mount on hung/capped path, got %q", got)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if got := int(maxActive.Load()); got > maxMountOfInFlight {
+		close(release)
+		t.Fatalf("in-flight hung mount lookups exceeded cap: got %d > %d", got, maxMountOfInFlight)
+	}
+	close(release)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if active.Load() == 0 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("hung probe goroutines did not drain: active=%d", active.Load())
+}
+
+type trackingExitWatcher struct {
+	mu        sync.Mutex
+	watched   map[int]int
+	unwatched map[int]int
+}
+
+func (w *trackingExitWatcher) watch(pid int) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.watched == nil {
+		w.watched = map[int]int{}
+	}
+	w.watched[pid]++
+	return nil
+}
+
+func (w *trackingExitWatcher) unwatch(pid int) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.unwatched == nil {
+		w.unwatched = map[int]int{}
+	}
+	w.unwatched[pid]++
+}
+
+func (w *trackingExitWatcher) close() {}
+
+func Test10WH_LockPostPruneAndTickUnwatch(t *testing.T) {
+	t.Parallel()
+	now := 1_700_000_000.0
+	mono := 1_000.0
+	deadPID := 999999
+	livePID := os.Getpid()
+
+	dir := t.TempDir()
+	c := newCoordinator(filepath.Join(dir, "state.json"), Options{
+		MemoryOnly: true,
+		Now:        func() float64 { return now },
+		Mono:       func() float64 { return mono },
+		Capacity:   func() (float64, int64) { return 4, 32 * GiB },
+		Measure:    func() Sample { return Sample{Available: 32 * GiB} },
+		Alive:      func(pid int) bool { return pid == livePID },
+		ProcessStart: func(pid int) string {
+			if pid == livePID {
+				return "live-start"
+			}
+			return "dead-start"
+		},
+	})
+	c.stderr = func(string, ...any) {}
+	tw := &trackingExitWatcher{}
+	c.mu.Lock()
+	c.exits = tw
+	c.exitWatched = map[int]string{}
+	c.mu.Unlock()
+
+	// Post-prune must immediately reject/clear already-expired TTL and already-dead PID locks.
+	c.Handle(m("op", "lock", "agent", "a", "name", "expired-lock", "ttl", -1.0))
+	c.Handle(m("op", "lock", "agent", "a", "name", "dead-lock", "pid", float64(deadPID)))
+	c.mu.Lock()
+	if len(c.State.Locks) != 0 {
+		c.mu.Unlock()
+		t.Fatalf("expected expired/dead locks to be post-pruned, got %v", c.State.Locks)
+	}
+	c.mu.Unlock()
+
+	// Live PID-backed lock with TTL registers an exit watch, and Tick() pruning it must unwatch immediately.
+	r := c.Handle(m("op", "lock", "agent", "a", "name", "ttl-lock", "pid", float64(livePID), "ttl", 5.0))
+	if r["error"] != nil {
+		t.Fatalf("lock failed: %v", r)
+	}
+	c.mu.Lock()
+	if c.exitWatched[livePID] != "live-start" {
+		c.mu.Unlock()
+		t.Fatalf("expected exit watch registered for PID %d", livePID)
+	}
+	c.mu.Unlock()
+
+	// Advance clock past TTL and run Tick(); do NOT issue any RPC afterwards.
+	now += 10.0
+	mono += 10.0
+	c.Tick()
+
+	c.mu.Lock()
+	_, stillWatched := c.exitWatched[livePID]
+	c.mu.Unlock()
+	tw.mu.Lock()
+	unwatchCount := tw.unwatched[livePID]
+	tw.mu.Unlock()
+	if stillWatched || unwatchCount == 0 {
+		t.Fatalf("Tick failed to unwatch pruned PID-backed lock: stillWatched=%v unwatchCount=%d", stillWatched, unwatchCount)
+	}
+}
+
+func Test10WH_AsyncResizeInvalidatesPlanAndSnapshot(t *testing.T) {
+	t.Parallel()
+	now := 1_700_000_000.0
+	mono := 1_000.0
+	dir := t.TempDir()
+	c := newCoordinator(filepath.Join(dir, "state.json"), Options{
+		MemoryOnly:   true,
+		Now:          func() float64 { return now },
+		Mono:         func() float64 { return mono },
+		Capacity:     func() (float64, int64) { return 8, 32 * GiB },
+		Measure:      func() Sample { return Sample{Available: 32 * GiB} },
+		Alive:        func(int) bool { return true },
+		ProcessStart: func(int) string { return "s" },
+		Resize:       func(string, float64) bool { return true },
+	})
+	c.stderr = func(string, ...any) {}
+	c.coalesce = true
+	c.resizeAsync = true
+
+	c.Handle(m("op", "acquire", "agent", "a", "pid", float64(os.Getpid()),
+		"cores", 2.0, "max_cores", 6.0, "resizable", true, "mem", gib(1), "label", "elastic-job", "expect", 600.0))
+	c.mu.Lock()
+	l1 := c.State.Leases[0]
+	l1.Cores = 6
+	l1.Scope = scopeFor(l1)
+	l1.ScopeReady = true
+	c.mu.Unlock()
+
+	waiter := c.Handle(m("op", "acquire", "agent", "b", "pid", float64(os.Getpid()),
+		"cores", 4.0, "mem", gib(1), "label", "waiter", "expect", 120.0))
+	assertEq(t, waiter["state"], any("waiting"))
+
+	// Warm roSnapshot and planLineCached within the current second.
+	p1 := c.Handle(m("op", "poll", "id", waiter["id"]))
+	assertEq(t, p1["state"], any("waiting"))
+
+	c.mu.Lock()
+	c.resizeJobs = nil
+	delete(c.resizes, l1.ID)
+	genBefore := c.stateGen
+	res := c.resizeLease(l1, 4, "preempted", "shrink")
+	if res != resizePending || len(c.resizeJobs) != 1 {
+		c.mu.Unlock()
+		t.Fatalf("expected pending resize job, got res=%v jobs=%d", res, len(c.resizeJobs))
+	}
+	job := c.resizeJobs[0]
+	c.resizeJobs = nil
+	c.mu.Unlock()
+
+	// Complete async resizeJob within the SAME second (now unchanged).
+	c.resizeJob(job)
+
+	c.mu.Lock()
+	genAfter := c.stateGen
+	snap := c.roSnapshot()
+	c.mu.Unlock()
+	if genAfter <= genBefore {
+		t.Fatalf("expected stateGen to advance after resizeJob: before=%d after=%d", genBefore, genAfter)
+	}
+	if len(snap.leases) != 2 {
+		p2 := c.Handle(m("op", "poll", "id", waiter["id"]))
+		assertEq(t, p2["state"], any("granted"))
+	}
+}
+
+func Test10WH_PortProbeCollisionAndStickyRace(t *testing.T) {
+	// Uses global portFreeFn: must not call t.Parallel().
+	oldFn := portFreeFn
+	t.Cleanup(func() { portFreeFn = oldFn })
+
+	// Part A: 2-port request probes 20000 (free) then 20001 (busy).
+	// A concurrent 1-port request arriving while 20000 is being probed must wait
+	// and acquire 20000 instead of falsely failing with exhaustion.
+	in20000 := make(chan struct{})
+	proceed20000 := make(chan struct{})
+	var blockOnce sync.Once
+	portFreeFn = func(p int) bool {
+		if p == 20000 {
+			blockOnce.Do(func() {
+				close(in20000)
+				<-proceed20000
+			})
+			return true
+		}
+		return p != 20001
+	}
+
+	dir := t.TempDir()
+	now := 1_700_000_000.0
+	mono := 1_000.0
+	c := newCoordinator(filepath.Join(dir, "state.json"), Options{
+		MemoryOnly:   true,
+		Now:          func() float64 { return now },
+		Mono:         func() float64 { return mono },
+		Capacity:     func() (float64, int64) { return 4, 16 * GiB },
+		Measure:      func() Sample { return Sample{Available: 16 * GiB} },
+		Alive:        func(int) bool { return true },
+		ProcessStart: func(int) string { return "s" },
+	})
+	c.stderr = func(string, ...any) {}
+	c.config = &ElasticConfig{Ports: PortConfig{Low: 20000, High: 20001, Block: 1}}
+
+	resA := make(chan reply, 1)
+	go func() {
+		resA <- c.Handle(m("op", "acquire", "agent", "a", "pid", float64(os.Getpid()),
+			"cores", 1.0, "mem", gib(1), "label", "two-ports", "ports", 2.0))
+	}()
+	<-in20000
+
+	resB := make(chan reply, 1)
+	go func() {
+		resB <- c.Handle(m("op", "acquire", "agent", "b", "pid", float64(os.Getpid()),
+			"cores", 1.0, "mem", gib(1), "label", "one-port", "ports", 1.0))
+	}()
+	time.Sleep(30 * time.Millisecond)
+	close(proceed20000)
+
+	ra := <-resA
+	rb := <-resB
+	if ra["error"] == nil {
+		t.Fatalf("expected 2-port request to fail with 20001 busy, got %v", ra)
+	}
+	if rb["error"] != nil || rb["port_base"] != 20000 {
+		t.Fatalf("concurrent 1-port request should succeed on 20000, got %v", rb)
+	}
+
+	// Part B: two concurrent sticky opPorts requests for the same agent in a 1-block pool.
+	inSticky := make(chan struct{})
+	proceedSticky := make(chan struct{})
+	var stickyOnce sync.Once
+	portFreeFn = func(p int) bool {
+		if p == 20000 {
+			stickyOnce.Do(func() {
+				close(inSticky)
+				<-proceedSticky
+			})
+		}
+		return true
+	}
+	c2 := newCoordinator(filepath.Join(t.TempDir(), "state.json"), Options{
+		MemoryOnly: true,
+		Now:        func() float64 { return now },
+		Mono:       func() float64 { return mono },
+	})
+	c2.stderr = func(string, ...any) {}
+	c2.config = &ElasticConfig{Ports: PortConfig{Low: 20000, High: 20019, Block: 20}}
+
+	s1 := make(chan reply, 1)
+	s2 := make(chan reply, 1)
+	go func() { s1 <- c2.Handle(m("op", "ports", "agent", "race", "count", 10.0)) }()
+	<-inSticky
+	go func() { s2 <- c2.Handle(m("op", "ports", "agent", "race")) }()
+	time.Sleep(30 * time.Millisecond)
+	close(proceedSticky)
+
+	r1, r2 := <-s1, <-s2
+	if r1["error"] != nil || r2["error"] != nil {
+		t.Fatalf("sticky race should succeed for both callers: r1=%v r2=%v", r1, r2)
+	}
+	if r1["base"] != r2["base"] {
+		t.Fatalf("sticky race returned different bases: r1=%v r2=%v", r1, r2)
+	}
+}
+
+func Test10WH_PartialPreemptInvalidatesCache(t *testing.T) {
+	t.Parallel()
+	now := 1_700_000_000.0
+	mono := 1_000.0
+	c := newCoordinator(filepath.Join(t.TempDir(), "state.json"), Options{
+		MemoryOnly:   true,
+		Now:          func() float64 { return now },
+		Mono:         func() float64 { return mono },
+		Capacity:     func() (float64, int64) { return 8, 32 * GiB },
+		Measure:      func() Sample { return Sample{Available: 32 * GiB} },
+		Alive:        func(int) bool { return true },
+		ProcessStart: func(int) string { return "s" },
+		Resize:       func(scope string, _ float64) bool { return scope != "" },
+	})
+	c.stderr = func(string, ...any) {}
+
+	// Two elastic donors: donor1 (resizable 4->2) and donor2 (bad scope, becomes fixed on preempt).
+	c.Handle(m("op", "acquire", "agent", "a", "project", "pa", "pid", float64(os.Getpid()),
+		"cores", 2.0, "max_cores", 4.0, "resizable", true, "mem", gib(1), "label", "donor1", "expect", 600.0))
+	c.Handle(m("op", "acquire", "agent", "b", "project", "pb", "pid", float64(os.Getpid()),
+		"cores", 2.0, "max_cores", 4.0, "resizable", true, "mem", gib(1), "label", "donor2", "expect", 600.0))
+	c.mu.Lock()
+	d1, d2 := c.State.Leases[0], c.State.Leases[1]
+	d1.Cores, d2.Cores = 4, 4
+	d1.Scope, d1.ScopeReady = scopeFor(d1), true
+	d2.Scope, d2.ScopeReady = "bad-scope", true
+	c.mu.Unlock()
+
+	// Head wants 4 cores (requires shrinking both donors). Preempt shrinks d1 (4->2),
+	// tries d2 -> d2 becomes fixed -> preempt returns false!
+	// Backfill candidate wants 2 cores (fits only because d1 was shrunk to 2!).
+	head := c.Handle(m("op", "acquire", "agent", "c", "project", "pa", "pid", float64(os.Getpid()),
+		"cores", 4.0, "mem", gib(1), "label", "head", "expect", 600.0))
+	back := c.Handle(m("op", "acquire", "agent", "d", "project", "pa", "pid", float64(os.Getpid()),
+		"cores", 2.0, "mem", gib(1), "label", "back", "expect", 60.0))
+
+	assertEq(t, head["state"], any("waiting"))
+	assertEq(t, back["state"], any("granted"))
+}
+
+func Test10WH_SidefileEmptyRewriteTruncatesAndDiskErrorRetries(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	now := 1_700_000_000.0
+	mono := 1_000.0
+	c := newCoordinator(filepath.Join(dir, "state.json"), Options{
+		Now:  func() float64 { return now },
+		Mono: func() float64 { return mono },
+	})
+	c.stderr = func(string, ...any) {}
+	c.coalesce = true
+
+	// Part A: post messages, flush, then trim all messages and verify messages.jsonl truncates to 0 bytes.
+	c.Handle(m("op", "send", "agent", "a", "to", "b", "text", "hello"))
+	c.flushState()
+	msgPath := filepath.Join(dir, "messages.jsonl")
+	st, err := os.Stat(msgPath)
+	if err != nil || st.Size() == 0 {
+		t.Fatalf("expected non-empty messages.jsonl, err=%v st=%v", err, st)
+	}
+
+	c.mu.Lock()
+	c.State.Messages = nil
+	c.side.msgRewrite = true
+	c.dirty = true
+	c.mu.Unlock()
+	c.flushState()
+
+	data, err := os.ReadFile(msgPath)
+	if err != nil || len(data) != 0 {
+		t.Fatalf("expected empty truncated messages.jsonl after rewrite, got len=%d err=%v", len(data), err)
+	}
+
+	// Part B: simulate temporary disk error by replacing messages.jsonl with a directory.
+	_ = os.Remove(msgPath)
+	if err := os.Mkdir(msgPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	c.Handle(m("op", "send", "agent", "a", "to", "b", "text", "msg-during-err"))
+	c.flushState()
+
+	c.mu.Lock()
+	needRewrite := c.side.msgRewrite
+	dirty := c.dirty
+	c.mu.Unlock()
+	if !needRewrite || !dirty {
+		t.Fatalf("expected msgRewrite=true and dirty=true after failed sidefile write, got rewrite=%v dirty=%v", needRewrite, dirty)
+	}
+
+	// Clear the obstacle, send one more message, flush, and reload from disk.
+	_ = os.Remove(msgPath)
+	c.Handle(m("op", "send", "agent", "a", "to", "b", "text", "msg-after-recover"))
+	c.flushState()
+
+	c2 := newCoordinator(filepath.Join(dir, "state.json"), Options{
+		Now:  func() float64 { return now },
+		Mono: func() float64 { return mono },
+	})
+	c2.stderr = func(string, ...any) {}
+	if len(c2.State.Messages) != 2 {
+		t.Fatalf("expected 2 recovered messages after transient disk error, got %d", len(c2.State.Messages))
+	}
 }

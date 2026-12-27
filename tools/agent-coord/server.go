@@ -343,7 +343,7 @@ func answerConn(conn net.Conn, line []byte, coordinator *Coordinator, token stri
 	if op == "profile" {
 		return profile(coordinator, req)
 	}
-	if conn != nil && op == "poll" && numOr(req, "wait", 0) > 0 {
+	if conn != nil && op == "poll" && numOr(req, "wait", 0) > 0 && truthy(req["cancel_on_close"]) {
 		reqCtx, reqCancel := context.WithCancel(context.Background())
 		watchDone := make(chan struct{})
 		go func() {

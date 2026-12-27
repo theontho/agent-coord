@@ -453,6 +453,9 @@ func blockInfoForMount(mount string) *BlockInfo {
 				delete(blockInfoCache, k)
 			}
 		}
+		if len(blockInfoCache) >= 256 {
+			clear(blockInfoCache)
+		}
 	}
 	blockInfoCache[key] = blockInfoCacheEntry{bi: bi, at: now}
 	blockInfoCacheMu.Unlock()

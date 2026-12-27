@@ -54,6 +54,7 @@ func (c *Coordinator) onExit() {
 	defer c.mu.Unlock()
 	if c.prune() {
 		c.admit()
+		c.recordAdmitState()
 		c.save()
 	}
 	c.syncExitWatches()

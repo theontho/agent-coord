@@ -17,10 +17,9 @@ func errorReply(format string, args ...any) reply {
 	return reply{"error": fmt.Sprintf(format, args...)}
 }
 
-// readOnlyOps change nothing that must survive a crash: their state writes
-// (reasons, projections, prunes) may wait for the next coalesced flush.
-var readOnlyOps = []string{"poll", "status", "ping", "check", "why", "agents", "usage", "size"}
-
+// isReadOnlyOp reports whether op changes nothing that must survive a crash:
+// its state writes (reasons, projections, prunes) may wait for the next
+// coalesced flush.
 func isReadOnlyOp(op string) bool {
 	switch op {
 	case "poll", "status", "ping", "check", "why", "agents", "usage", "size":
@@ -47,7 +46,7 @@ func (c *Coordinator) HandleContext(ctx context.Context, req map[string]any) rep
 		out["long_poll"] = true // the client need not sleep before it asks again
 	}
 	if staged != 0 {
-		c.writer.flushBatch(staged, c.writeState, c.writeSideBatch)
+		c.writer.flushBatch(staged, c.writeState, c.writeSideBatchTracked)
 	}
 	if c.slotsToClean.Load() {
 		c.cleanDiskSlots()
@@ -59,12 +58,8 @@ func (c *Coordinator) HandleContext(ctx context.Context, req map[string]any) rep
 // than the client's socket timeout.
 const MaxPollWait = 20.0
 
-// awaitChange waits up to seconds for queued request id to start or go
-// away; false when the service is stopping.
-func (c *Coordinator) awaitChange(id string, seconds float64) bool {
-	return c.awaitChangeCtx(context.Background(), id, seconds)
-}
-
+// awaitChangeCtx waits up to seconds for queued request id to start or go
+// away, or for ctx to cancel; false when cancelled or the service is stopping.
 func (c *Coordinator) awaitChangeCtx(ctx context.Context, id string, seconds float64) bool {
 	if ctx.Err() != nil {
 		return false
@@ -201,8 +196,8 @@ func (c *Coordinator) handle(req map[string]any) (out reply, staged int64) {
 	if _, has := out["warning"]; warning != "" && !has && out["error"] == nil {
 		out["warning"] = warning
 	}
-	if !prePrune && !skipPrune {
-		pruneChanged = c.prune()
+	if (!prePrune && !skipPrune) || op == "lock" {
+		pruneChanged = c.prune() || pruneChanged
 	}
 	readOnly := (isReadOnlyOp(op) && !(op == "poll" && (truthy(req["scope_ready"]) || truthy(req["job_pid"])))) || isPeekInbox
 	if !readOnly {
@@ -1305,7 +1300,7 @@ func (c *Coordinator) opStatus(_ map[string]any, _ string) reply {
 		}
 		return m
 	}
-	projectRows, holdingBack := c.projectRowsCached(cache)
+	projectRows, holdingBack := c.projectRows(cache)
 	leases := make([]map[string]any, 0, len(c.State.Leases))
 	for i, x := range c.State.Leases {
 		end, run, source := c.holderEndWithPred(x, now) // before leaseToMap: it may take a correction step
@@ -1446,11 +1441,7 @@ func (c *Coordinator) opUsage(_ map[string]any, _ string) reply {
 // held, requests waiting, and a warning when fixed leases of other projects
 // keep one below its share while elastic leases are involved), and which
 // projects each such fixed lease holds back.
-func (c *Coordinator) projectRows() ([]map[string]any, map[string][]string) {
-	return c.projectRowsCached(nil)
-}
-
-func (c *Coordinator) projectRowsCached(cache *admitCache) ([]map[string]any, map[string][]string) {
+func (c *Coordinator) projectRows(cache *admitCache) ([]map[string]any, map[string][]string) {
 	projects := c.projects()
 	shares := c.shares(projects)
 	usage, factors := c.projectUsage(), c.fairFactors(projects)

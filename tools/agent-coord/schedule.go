@@ -26,6 +26,12 @@ func (c *Coordinator) admit() bool {
 // admitPass starts requests in order, backfilling around a blocked head
 // without postponing its projected start (exclusive windows keep their rules).
 func (c *Coordinator) admitPass() bool {
+	for _, x := range c.State.Queue {
+		if x.DiskSlotSize > 0 || x.DiskSlotReq != "" {
+			c.reloadDiskPool()
+			break
+		}
+	}
 	changed := false
 	cache := newAdmitCache()
 	for len(c.State.Queue) > 0 {
@@ -35,7 +41,9 @@ func (c *Coordinator) admitPass() bool {
 			changed = true
 		}
 		kind, reason := c.whyKindCached(head, "", cache)
-		if isCPUWait(kind) && c.preempt(head, nil) {
+		genBefore := c.stateGen
+		preempted := isCPUWait(kind) && c.preempt(head, nil)
+		if preempted || c.stateGen != genBefore {
 			cache.invalidate()
 			kind, reason = c.whyKindCached(head, "", cache)
 			changed = true
@@ -483,8 +491,12 @@ func corrected(n int) float64 {
 func (c *Coordinator) holderEndWithPred(x *Lease, now float64) (end, run float64, source string) {
 	run, source = c.holderPrediction(x)
 	end = granted(x, now) + run
+	before := x.Corrections
 	for end+corrected(x.Corrections) <= now && x.Corrections < maxCorrections {
 		x.Corrections++
+	}
+	if x.Corrections != before {
+		c.stateGen++
 	}
 	return end + corrected(x.Corrections), run, source
 }
@@ -1110,11 +1122,16 @@ func (c *Coordinator) backfillCached(head *Lease, cache *admitCache) bool {
 		kind, reason := c.whyKindCached(req, req.ReasonKind, cache)
 		// A backfilled request starts at its MIN: shrink others only for that.
 		req.atMin = true
-		if isCPUWait(kind) && c.preempt(req, func() bool { return c.mayPassCached(req, nil) }) {
+		genBefore := c.stateGen
+		preempted := isCPUWait(kind) && c.preempt(req, func() bool { return c.mayPassCached(req, nil) })
+		req.atMin = false
+		if c.stateGen != genBefore {
 			cache.invalidate()
+			started = true
+		}
+		if preempted {
 			kind, reason = "", "" // elastic leases were shrunk for it (not only for the head)
 		}
-		req.atMin = false
 		if kind == "" && c.mayPassCached(req, cache) {
 			c.State.Queue = remove(c.State.Queue, req)
 			c.grant(req, 0)

@@ -184,7 +184,11 @@ func (c *Coordinator) stageSideFiles() sideWriteBatch {
 				buf.WriteByte('\n')
 			}
 		}
-		batch.msgRewrite = buf.Bytes()
+		msgBytes := buf.Bytes()
+		if msgBytes == nil {
+			msgBytes = []byte{}
+		}
+		batch.msgRewrite = msgBytes
 		e.msgLines, e.msgRewrite = len(c.State.Messages), false
 		e.pendingAppend = nil
 	} else if len(e.pendingAppend) > 0 {
@@ -195,17 +199,50 @@ func (c *Coordinator) stageSideFiles() sideWriteBatch {
 }
 
 // writeSideBatch writes staged sidefiles to disk. Safe outside c.mu when
-// serialized by stateWriter.wmu.
-func (c *Coordinator) writeSideBatch(batch sideWriteBatch) {
+// serialized by stateWriter.wmu. Returns whether agents.json and messages.jsonl
+// writes succeeded.
+func (c *Coordinator) writeSideBatch(batch sideWriteBatch) (agentsOK, msgsOK bool) {
+	agentsOK, msgsOK = true, true
 	if batch.agents != nil {
-		c.writeAtomic("agents.json", batch.agents)
+		agentsOK = c.writeAtomic("agents.json", batch.agents)
 	}
 	if batch.msgRewrite != nil {
-		c.writeAtomic("messages.jsonl", batch.msgRewrite)
+		msgsOK = c.writeAtomic("messages.jsonl", batch.msgRewrite)
 	}
 	if len(batch.msgAppends) > 0 {
-		c.appendMessageLines(batch.msgAppends)
+		if !c.appendMessageLines(batch.msgAppends) {
+			msgsOK = false
+		}
 	}
+	return agentsOK, msgsOK
+}
+
+// finishSideBatchLocked marks failed sidefile writes for retry on the next save
+// using the latest snapshot/message state (caller holds c.mu).
+func (c *Coordinator) finishSideBatchLocked(agentsOK, msgsOK bool) {
+	if !agentsOK {
+		c.side.agentsWritten = nil
+		c.side.agentsAt = time.Time{}
+	}
+	if !msgsOK {
+		c.side.msgRewrite = true
+		c.side.pendingAppend = nil
+	}
+	if (!agentsOK || !msgsOK) && c.coalesce {
+		c.dirty = true
+		c.mustFlush = true
+	}
+}
+
+func (c *Coordinator) writeSideBatchTracked(batch sideWriteBatch) bool {
+	agentsOK, msgsOK := c.writeSideBatch(batch)
+	if !agentsOK || !msgsOK {
+		c.mu.Lock()
+		c.finishSideBatchLocked(agentsOK, msgsOK)
+		c.mu.Unlock()
+		return false
+	}
+	return true
 }
 
 // saveSideFiles writes agents.json when the agents changed (last-seen times
@@ -217,7 +254,8 @@ func (c *Coordinator) saveSideFiles() {
 	}
 	batch := c.stageSideFiles()
 	if !batch.empty() {
-		c.writeSideBatch(batch)
+		agentsOK, msgsOK := c.writeSideBatch(batch)
+		c.finishSideBatchLocked(agentsOK, msgsOK)
 	}
 }
 

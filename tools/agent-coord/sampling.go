@@ -803,7 +803,11 @@ func (c *Coordinator) Tick() {
 	c.sampleHost(now, sample, slices)
 	c.reloadConfig()
 	c.reloadDiskPool()
-	changed := c.prune() || c.sweepDiskSlots() || penalized
+	pruned := c.prune()
+	changed := pruned || c.sweepDiskSlots() || penalized
+	if pruned {
+		c.syncExitWatches()
+	}
 	if c.relievePressure() {
 		changed = true
 	}
