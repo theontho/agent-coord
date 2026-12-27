@@ -70,6 +70,7 @@ type dashboardCachedEntry struct {
 	hasAzure         bool
 	minuteBucket     int64
 	dayBucket        int64
+	expiresAt        time.Time
 
 	gzipOnce sync.Once
 	gzipBody []byte
@@ -82,15 +83,16 @@ var dashboardGzipWriterPool = sync.Pool{
 	},
 }
 
-func newDashboardCachedEntry(body string, hasTimeSensitive, hasAzure bool, minuteBucket, dayBucket int64) *dashboardCachedEntry {
+func newDashboardCachedEntry(body string, hasTimeSensitive, hasAzure bool, minuteBucket, dayBucket int64, expiresAt time.Time) *dashboardCachedEntry {
 	sum := sha256.Sum256([]byte(body))
 	return &dashboardCachedEntry{
 		body:             body,
-		etag:             `"` + hex.EncodeToString(sum[:8]) + `"`,
+		etag:             `W/"` + hex.EncodeToString(sum[:8]) + `"`,
 		hasTimeSensitive: hasTimeSensitive,
 		hasAzure:         hasAzure,
 		minuteBucket:     minuteBucket,
 		dayBucket:        dayBucket,
+		expiresAt:        expiresAt,
 	}
 }
 
@@ -135,17 +137,18 @@ func dashboardInvalidateCache() {
 }
 
 // getOrRender looks up cacheKey in the response cache; on miss (or time-bucket
-// expiry for time-sensitive pages), deduplicates concurrent renders via
-// singleflight so only one goroutine parses disk files and renders HTML/JSON.
+// / Azure freshness expiry for time-sensitive pages), deduplicates concurrent
+// renders via singleflight so only one goroutine parses disk files and renders HTML/JSON.
 func (c *dashboardCache) getOrRender(
 	cacheKey string,
+	now time.Time,
 	minuteBucket, dayBucket int64,
-	render func() (body string, hasTimeSensitive, hasAzure bool, err error),
+	render func() (body string, hasTimeSensitive, hasAzure bool, expiresAt time.Time, err error),
 ) (*dashboardCachedEntry, error) {
 	c.mu.Lock()
 	if e, ok := c.entries[cacheKey]; ok {
 		if (!e.hasTimeSensitive || e.minuteBucket == minuteBucket) &&
-			(!e.hasAzure || e.dayBucket == dayBucket) {
+			(!e.hasAzure || (e.dayBucket == dayBucket && (e.expiresAt.IsZero() || !now.After(e.expiresAt)))) {
 			c.mu.Unlock()
 			return e, nil
 		}
@@ -167,12 +170,12 @@ func (c *dashboardCache) getOrRender(
 		close(f.done)
 	}()
 
-	body, hasTime, hasAz, err := render()
+	body, hasTime, hasAz, expiresAt, err := render()
 	if err != nil {
 		f.err = err
 		return nil, err
 	}
-	entry := newDashboardCachedEntry(body, hasTime, hasAz, minuteBucket, dayBucket)
+	entry := newDashboardCachedEntry(body, hasTime, hasAz, minuteBucket, dayBucket, expiresAt)
 	f.entry = entry
 
 	c.mu.Lock()
@@ -202,6 +205,7 @@ func dashboardConfigSig() uint64 {
 		_, _ = h.Write([]byte{0})
 	}
 	writeStr(P.Web)
+	writeStr(P.Checkout)
 	if P.Cfg != nil {
 		if P.Cfg.Dashboard.ShowAgentQuestions {
 			writeStr("aq=1")
@@ -210,6 +214,9 @@ func dashboardConfigSig() uint64 {
 		}
 		writeStr(strconv.FormatFloat(P.Cfg.Dashboard.RunnerLimit, 'g', -1, 64))
 		writeStr(P.Cfg.Labels.Priority)
+		writeStr(P.Cfg.Labels.LandAsap)
+		writeStr(P.Cfg.Labels.HandsOff)
+		writeStr(strconv.Itoa(P.Cfg.Events.IdleMinutes))
 		writeStr(P.Cfg.AzureBudget.Subscription)
 		writeStr(strconv.FormatFloat(P.Cfg.AzureBudget.MonthlyCreditUSD, 'g', -1, 64))
 		writeStr(strconv.FormatFloat(P.Cfg.AzureBudget.ExpectedBurnUSDPerDay, 'g', -1, 64))
@@ -252,9 +259,9 @@ func dashboardMainCacheKey(readOnly bool) string {
 }
 
 func dashboardGetMainPageEntry(readOnly bool) (*dashboardCachedEntry, error) {
-	now := app.Clock.Now()
+	now := app.Clock.Now().UTC()
 	key := dashboardMainCacheKey(readOnly)
-	return dashRespCache.getOrRender(key, now.Unix()/60, now.UTC().Unix()/86400, func() (string, bool, bool, error) {
+	return dashRespCache.getOrRender(key, now, now.Unix()/60, now.Unix()/86400, func() (string, bool, bool, time.Time, error) {
 		return dashboardRenderMainPageUncached(readOnly)
 	})
 }
@@ -282,9 +289,9 @@ func dashboardStateJSONCacheKey() string {
 
 func dashboardGetStateJSONEntry() (*dashboardCachedEntry, error) {
 	key := dashboardStateJSONCacheKey()
-	return dashRespCache.getOrRender(key, 0, 0, func() (string, bool, bool, error) {
+	return dashRespCache.getOrRender(key, time.Time{}, 0, 0, func() (string, bool, bool, time.Time, error) {
 		body, err := dashboardStateJSONUncached()
-		return body, false, false, err
+		return body, false, false, time.Time{}, err
 	})
 }
 
@@ -309,9 +316,9 @@ func dashboardEfficiencyCacheKey() string {
 
 func dashboardGetEfficiencyEntry() (*dashboardCachedEntry, error) {
 	key := dashboardEfficiencyCacheKey()
-	return dashRespCache.getOrRender(key, 0, 0, func() (string, bool, bool, error) {
+	return dashRespCache.getOrRender(key, time.Time{}, 0, 0, func() (string, bool, bool, time.Time, error) {
 		body, err := efficiencyReportDashboardPage(P.Data)
-		return body, false, false, err
+		return body, false, false, time.Time{}, err
 	})
 }
 
@@ -325,8 +332,8 @@ func dashboardGetLifecycleEntry() (*dashboardCachedEntry, error) {
 	appendStatKey(&b, statDashFile(filepath.Join(P.Data, "lifecycle.json")))
 	appendStatKey(&b, statDashFile(filepath.Join(P.Data, "lifecycle-cache.json")))
 	appendStatKey(&b, statDashFile(filepath.Join(P.Data, "lifecycle-coord-history.json")))
-	return dashRespCache.getOrRender(b.String(), 0, 0, func() (string, bool, bool, error) {
-		return lifecyclePagePage(), false, false, nil
+	return dashRespCache.getOrRender(b.String(), time.Time{}, 0, 0, func() (string, bool, bool, time.Time, error) {
+		return lifecyclePagePage(), false, false, time.Time{}, nil
 	})
 }
 
@@ -337,10 +344,12 @@ func dashboardGetTestsEntry() (*dashboardCachedEntry, error) {
 	b.WriteString(P.Data)
 	b.WriteByte('|')
 	b.WriteString(strconv.FormatUint(dashboardCacheGen.Load(), 16))
+	b.WriteByte('|')
+	b.WriteString(strconv.FormatUint(dashboardConfigSig(), 16))
 	appendStatKey(&b, statDashFile(testsInventoryCache()))
-	return dashRespCache.getOrRender(b.String(), 0, 0, func() (string, bool, bool, error) {
+	return dashRespCache.getOrRender(b.String(), time.Time{}, 0, 0, func() (string, bool, bool, time.Time, error) {
 		body, err := testsPagePage()
-		return body, false, false, err
+		return body, false, false, time.Time{}, err
 	})
 }
 
@@ -435,74 +444,10 @@ func dashboardStateJSON() (string, error) {
 	return entry.body, nil
 }
 
-// dashboardStateJSONUncached splices validated compact JSON bytes from
-// state.json, questions.json, and optional agent_questions.json directly
-// without full struct unmarshaling/re-marshaling when files match the standard
-// schema, falling back to full typed load/marshal for minimal or legacy shapes.
+// dashboardStateJSONUncached loads and validates state.json, questions.json,
+// and optional agent_questions.json via the typed loaders so schema errors and
+// State.MarshalJSON list normalizations match loadState() exactly.
 func dashboardStateJSONUncached() (string, error) {
-	readCompact := func(path string, defaultRaw []byte, wantPrefix byte) ([]byte, bool, error) {
-		raw, err := os.ReadFile(path)
-		if errors.Is(err, fs.ErrNotExist) {
-			return defaultRaw, true, nil
-		}
-		if err != nil {
-			return nil, false, err
-		}
-		var buf bytes.Buffer
-		buf.Grow(len(raw))
-		if err := json.Compact(&buf, raw); err != nil {
-			return nil, false, fmt.Errorf("%s: %w", path, err)
-		}
-		out := buf.Bytes()
-		if len(out) == 0 || out[0] != wantPrefix {
-			return nil, false, nil
-		}
-		return out, true, nil
-	}
-
-	stBytes, stOK, err := readCompact(statePath(), []byte(`{"prs":[],"machines":[],"log":[]}`), '{')
-	if err != nil {
-		return "", err
-	}
-	if stOK && (!bytes.Contains(stBytes, []byte(`"prs":`)) ||
-		!bytes.Contains(stBytes, []byte(`"machines":`)) ||
-		!bytes.Contains(stBytes, []byte(`"log":`))) {
-		stOK = false
-	}
-
-	qsBytes, qsOK, err := readCompact(questionsPath(false), []byte(`[]`), '[')
-	if err != nil {
-		return "", err
-	}
-
-	var aqsBytes []byte
-	aqsOK := true
-	if P.Cfg.Dashboard.ShowAgentQuestions {
-		aqsBytes, aqsOK, err = readCompact(questionsPath(true), []byte(`[]`), '[')
-		if err != nil {
-			return "", err
-		}
-	}
-
-	if stOK && qsOK && aqsOK {
-		total := len(`{"state":,"questions":}`) + len(stBytes) + len(qsBytes)
-		if P.Cfg.Dashboard.ShowAgentQuestions {
-			total += len(`,"agent_questions":`) + len(aqsBytes)
-		}
-		out := make([]byte, 0, total)
-		out = append(out, `{"state":`...)
-		out = append(out, stBytes...)
-		out = append(out, `,"questions":`...)
-		out = append(out, qsBytes...)
-		if P.Cfg.Dashboard.ShowAgentQuestions {
-			out = append(out, `,"agent_questions":`...)
-			out = append(out, aqsBytes...)
-		}
-		out = append(out, '}')
-		return string(out), nil
-	}
-
-	// Fallback to full typed load + marshal for non-standard JSON shapes (e.g. `{}` or `null`).
 	s, err := loadState()
 	if err != nil {
 		return "", err
@@ -559,12 +504,10 @@ func dashboardETagMatches(ifNoneMatch, etag string) bool {
 	if ifNoneMatch == "" || etag == "" {
 		return false
 	}
+	opaque := strings.TrimPrefix(etag, "W/")
 	for _, part := range strings.Split(ifNoneMatch, ",") {
 		tag := strings.TrimSpace(part)
-		if tag == "*" || tag == etag {
-			return true
-		}
-		if strings.HasPrefix(tag, "W/") && strings.TrimPrefix(tag, "W/") == etag {
+		if tag == "*" || tag == etag || strings.TrimPrefix(tag, "W/") == opaque {
 			return true
 		}
 	}

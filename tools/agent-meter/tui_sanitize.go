@@ -88,6 +88,40 @@ func tuiSanitizeText(s string) string {
 	if s == "" {
 		return ""
 	}
+	asciiClean := true
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b < 0x20 || b >= 0x7f {
+			asciiClean = false
+			break
+		}
+	}
+	if asciiClean {
+		return s
+	}
+	if !strings.ContainsRune(s, 0x1b) {
+		utf8Clean := true
+		for i := 0; i < len(s); {
+			b := s[i]
+			if b < 0x80 {
+				if b < 0x20 || b == 0x7f {
+					utf8Clean = false
+					break
+				}
+				i++
+				continue
+			}
+			r, sz := utf8.DecodeRuneInString(s[i:])
+			if (r == utf8.RuneError && sz == 1) || (r >= 0x80 && r <= 0x9f) {
+				utf8Clean = false
+				break
+			}
+			i += sz
+		}
+		if utf8Clean {
+			return s
+		}
+	}
 	s = stripAllEscapes(s)
 	var b strings.Builder
 	b.Grow(len(s))

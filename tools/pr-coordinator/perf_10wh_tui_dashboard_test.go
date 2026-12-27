@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -643,10 +644,11 @@ func Benchmark10WH_DashboardGraphSVG_150x1200(b *testing.B) {
 }
 
 func Benchmark10WH_SourceGitInfoUncached(b *testing.B) {
+	_, rev, _, _ := defaultLookupSourceGitInfo("")
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		_, _, _, _ = defaultLookupSourceGitInfo("")
+		_, _, _, _ = defaultLookupSourceGitInfo(rev)
 	}
 }
 
@@ -773,6 +775,30 @@ func Test10WH_ScrubTextAndCursorEquivalence(t *testing.T) {
 				}
 			}
 			_ = rCur
+		}
+	}
+
+	// Overlapping alias prefixes (e.g. user="user" -> "user-1", user="alice" -> "user-2")
+	// must use non-recursive single-pass matching in both scrubText and scrubTextWithCursor,
+	// and adding new entities must invalidate cached strings.Replacer instances.
+	rOverlapFast := newTuiPrivacyRedactor(1)
+	rOverlapFast.user("user")
+	rOverlapFast.user("alice")
+	if got := rOverlapFast.scrubText("alice"); got != "user-2" {
+		t.Fatalf("scrubText overlapping alias = %q, want %q", got, "user-2")
+	}
+	rOverlapFast.user("charlie")
+	if got := rOverlapFast.scrubText("alice and charlie"); got != "user-2 and user-3" {
+		t.Fatalf("scrubText after replacer invalidation = %q, want %q", got, "user-2 and user-3")
+	}
+	for cur := 0; cur <= len("alice and charlie"); cur++ {
+		rOverlapCur := newTuiPrivacyRedactor(1)
+		rOverlapCur.user("user")
+		rOverlapCur.user("alice")
+		rOverlapCur.user("charlie")
+		gotCur, _ := rOverlapCur.scrubTextWithCursor("alice and charlie", cur)
+		if gotCur != "user-2 and user-3" {
+			t.Fatalf("cur=%d scrubTextWithCursor = %q, want %q", cur, gotCur, "user-2 and user-3")
 		}
 	}
 }
@@ -980,8 +1006,8 @@ func Test10WH_DashboardCacheETagGzipSingleflightAndBadConditions(t *testing.T) {
 			t.Fatalf("%s status=%d", route, rec.Code)
 		}
 		etag := rec.Header().Get("ETag")
-		if etag == "" {
-			t.Fatalf("%s missing ETag", route)
+		if !strings.HasPrefix(etag, `W/"`) {
+			t.Fatalf("%s ETag=%q, want weak W/\"...\" validator", route, etag)
 		}
 		if cc := rec.Header().Get("Cache-Control"); cc != "no-cache" {
 			t.Errorf("%s Cache-Control=%q, want no-cache", route, cc)
@@ -991,8 +1017,9 @@ func Test10WH_DashboardCacheETagGzipSingleflightAndBadConditions(t *testing.T) {
 		}
 		plainBody := rec.Body.String()
 
-		// 304 on exact ETag, weak ETag, comma-list ETag, and wildcard.
-		for _, inm := range []string{etag, "W/" + etag, `"other", ` + etag, "*"} {
+		// 304 on weak ETag, strong-form ETag, comma-list ETag, and wildcard.
+		strongForm := strings.TrimPrefix(etag, "W/")
+		for _, inm := range []string{etag, strongForm, `"other", ` + etag, "*"} {
 			r304 := httptest.NewRequest(http.MethodGet, route, nil)
 			r304.RequestURI = route
 			r304.Header.Set("If-None-Match", inm)
@@ -1115,7 +1142,8 @@ func Test10WH_DashboardCacheETagGzipSingleflightAndBadConditions(t *testing.T) {
 		t.Fatalf("restored state.json status=%d, want 200", recOK.Code)
 	}
 
-	// 5. Minimal state.json ({}) falls back cleanly to typed loader with default empty arrays.
+	// 5. Minimal state.json ({}) falls back cleanly to typed loader with default empty arrays,
+	// and null lists normalize to [], while schema-invalid state.json returns 500.
 	if err := os.WriteFile(statePath(), []byte(`{}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -1127,6 +1155,200 @@ func Test10WH_DashboardCacheETagGzipSingleflightAndBadConditions(t *testing.T) {
 	h.ServeHTTP(recMin, reqMin)
 	if recMin.Code != http.StatusOK || !strings.Contains(recMin.Body.String(), `"prs":[]`) {
 		t.Fatalf("minimal state.json fallback failed: code=%d body=%q", recMin.Code, recMin.Body.String())
+	}
+
+	if err := os.WriteFile(statePath(), []byte(`{"prs":null,"machines":null,"log":null}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	future4 := future3.Add(2 * time.Second)
+	_ = os.Chtimes(statePath(), future4, future4)
+	reqNull := httptest.NewRequest(http.MethodGet, "/state.json", nil)
+	reqNull.RequestURI = "/state.json"
+	recNull := httptest.NewRecorder()
+	h.ServeHTTP(recNull, reqNull)
+	if recNull.Code != http.StatusOK || !strings.Contains(recNull.Body.String(), `"prs":[]`) ||
+		!strings.Contains(recNull.Body.String(), `"machines":[]`) || !strings.Contains(recNull.Body.String(), `"log":[]`) {
+		t.Fatalf("null lists normalization failed: code=%d body=%q", recNull.Code, recNull.Body.String())
+	}
+
+	if err := os.WriteFile(statePath(), []byte(`{"prs":{},"machines":[],"log":[]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	future5 := future4.Add(2 * time.Second)
+	_ = os.Chtimes(statePath(), future5, future5)
+	reqBadType := httptest.NewRequest(http.MethodGet, "/state.json", nil)
+	reqBadType.RequestURI = "/state.json"
+	recBadType := httptest.NewRecorder()
+	h.ServeHTTP(recBadType, reqBadType)
+	if recBadType.Code != http.StatusInternalServerError {
+		t.Fatalf("schema-invalid state.json status=%d, want 500", recBadType.Code)
+	}
+
+	// Restore original state.json for subsequent checks.
+	if err := os.WriteFile(statePath(), origStateRaw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	future6 := future5.Add(2 * time.Second)
+	_ = os.Chtimes(statePath(), future6, future6)
+}
+
+func Test10WH_DashboardAndTUIExpiryAndTickSynchronization(t *testing.T) {
+	c, proj := buildRichTuiFixture(t)
+	const subID = "00000000-0000-0000-0000-000000000001"
+	proj.Cfg.AzureBudget.Subscription = subID
+	proj.Cfg.AzureBudget.MonthlyCreditUSD = 150
+	proj.Cfg.AzureBudget.ExpectedBurnUSDPerDay = 5
+	proj.Cfg.Events.IdleMinutes = 20
+
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	rem := 100.0
+	if err := state.WriteJSON(azureBudgetPath(proj), azureBudgetCache{
+		Subscription:     subID,
+		MonthlyCreditUSD: 150,
+		RemainingUSD:     &rem,
+		ResetDate:        "2026-12-24",
+		FetchedAt:        "2026-12-14T10:00:00Z", // expires at 2026-12-15T10:00:00Z (mid-day)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Also mark an idle host with idleSince 14m before now (warn threshold = 15m).
+	st, err := state.Load(c.DataPath("state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(proj.Cfg.Hosts) == 0 {
+		t.Fatal("expected hosts in rich fixture")
+	}
+	hostKey := proj.Cfg.Hosts[0].Key
+	proj.Cfg.Hosts[0].IdleAlert = true
+	idleSince := float64(now.Add(-14 * time.Minute).Unix())
+	if st.HostIdle == nil {
+		st.HostIdle = map[string]*state.IdleEpisode{}
+	}
+	st.HostIdle[hostKey] = &state.IdleEpisode{Since: &idleSince, ID: "idle-test"}
+	if st.Hosts[hostKey] != nil {
+		st.Hosts[hostKey].Reachable = true
+		st.Hosts[hostKey].Leases = nil
+	}
+	for i := range st.Certs {
+		if st.Certs[i].Host == hostKey && st.Certs[i].Status == "running" {
+			st.Certs[i].Status = "pass"
+		}
+	}
+	for i := range st.Runs {
+		if st.Runs[i].Host == hostKey && st.Runs[i].Status == "running" {
+			st.Runs[i].Status = "ok"
+		}
+	}
+	for i := range st.Agents {
+		if st.Agents[i].Machine == hostKey && agentWorking(&st.Agents[i]) {
+			st.Agents[i].Status = "done"
+		}
+	}
+	if err := state.Save(c.DataPath("state.json"), st); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Dashboard Azure 24h freshness expiry (same UTC day before/after 10:00Z on 2026-12-15,
+	// with no open questions or active agents so minute-bucket is off).
+	if err := state.SaveQuestions(c.DataPath("questions.json"), []state.Question{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.SaveQuestions(c.DataPath("agent_questions.json"), []state.Question{}); err != nil {
+		t.Fatal(err)
+	}
+	oldP := P
+	oldApp := app
+	P = proj
+	a := *app
+	clk := NewFakeClock(time.Date(2026, 12, 15, 9, 59, 0, 0, time.UTC))
+	a.Clock = clk
+	app = &a
+	t.Cleanup(func() {
+		P = oldP
+		app = oldApp
+	})
+	dashboardInvalidateCache()
+	h := dashboardHandler{readOnly: true}
+	req1 := httptest.NewRequest(http.MethodGet, "/", nil)
+	req1.RequestURI = "/"
+	rec1 := httptest.NewRecorder()
+	h.ServeHTTP(rec1, req1)
+	if !strings.Contains(rec1.Body.String(), "Azure: estimated") {
+		t.Fatalf("expected estimated Azure credit at 09:59Z, got body without it")
+	}
+	clk.Sleep(2 * time.Minute) // 10:01Z: still same UTC day, past 24h freshness deadline!
+	req2 := httptest.NewRequest(http.MethodGet, "/", nil)
+	req2.RequestURI = "/"
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, req2)
+	if !strings.Contains(rec2.Body.String(), "Azure credit estimate: stale") {
+		t.Fatalf("expected stale Azure estimate after 24h freshness expiry on same UTC day")
+	}
+
+	// 2. TUI unchanged-file ticks update idle h.Task, IdleWarn, redactedSnap.hosts, and snap.azure.
+	m := newTuiModel(proj, false, []string{proj.Name}, tuiFlags{tab: "overview", privacy: 1, offline: true})
+	m.devBar = ""
+	m.loadLocalInitial(now)
+	_ = m.renderFrame(120, 36, false)
+
+	// Advance 2m -> idle 16m (>= 15m warn threshold), unchanged files.
+	tWarn := now.Add(2 * time.Minute)
+	if m.reloadOnTick(tWarn) {
+		t.Fatal("expected unchanged tick")
+	}
+	if m.snap.hosts[0].Task != "idle 16m" || !m.snap.hosts[0].IdleWarn {
+		t.Fatalf("snap host[0] not updated: task=%q warn=%v", m.snap.hosts[0].Task, m.snap.hosts[0].IdleWarn)
+	}
+	if m.redactedSnap.hosts[0].Task != "idle 16m" || !m.redactedSnap.hosts[0].IdleWarn {
+		t.Fatalf("redactedSnap host[0] not synced: task=%q warn=%v", m.redactedSnap.hosts[0].Task, m.redactedSnap.hosts[0].IdleWarn)
+	}
+	if m.snap.azure.DaysToReset != 10 {
+		t.Fatalf("initial azure DaysToReset=%d, want 10", m.snap.azure.DaysToReset)
+	}
+
+	// Advance past midnight (2026-12-15T09:00:00Z): DaysToReset drops 10 -> 9 without file change.
+	tNextDay := time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC)
+	if m.reloadOnTick(tNextDay) {
+		t.Fatal("expected unchanged tick")
+	}
+	if m.snap.azure.Status != "estimated" || m.snap.azure.DaysToReset != 9 || m.redactedSnap.azure.DaysToReset != 9 {
+		t.Fatalf("day-boundary azure refresh failed: snap=%+v redacted=%+v", m.snap.azure, m.redactedSnap.azure)
+	}
+
+	// Advance past 24h freshness (2026-12-15T10:01:00Z): Status becomes stale without file change.
+	tStale := time.Date(2026, 12, 15, 10, 1, 0, 0, time.UTC)
+	if m.reloadOnTick(tStale) {
+		t.Fatal("expected unchanged tick")
+	}
+	if m.snap.azure.Status != "stale" || m.redactedSnap.azure.Status != "stale" {
+		t.Fatalf("freshness-boundary azure refresh failed: snap=%+v redacted=%+v", m.snap.azure, m.redactedSnap.azure)
+	}
+
+	// 3. PR view log rediscovery when state.json adds a reference to an existing retry-*.log
+	// without modifying the logs directory mtime.
+	logsDir := c.DataPath("logs")
+	if err := os.MkdirAll(logsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	retryLog := filepath.Join(logsDir, "retry-existing.log")
+	if err := os.WriteFile(retryLog, []byte("retry log line\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m.openPRView(m.snap.prs[0])
+	origLogCount := len(m.prViewLogs)
+	st.PRs[0].Note = "see retry-existing.log"
+	if err := state.Save(c.DataPath("state.json"), st); err != nil {
+		t.Fatal(err)
+	}
+	futureState := time.Now().Add(4 * time.Second)
+	_ = os.Chtimes(c.DataPath("state.json"), futureState, futureState)
+	if !m.reloadOnTick(tStale.Add(2 * time.Second)) {
+		t.Fatal("expected reloadOnTick to detect state.json note update")
+	}
+	if len(m.prViewLogs) <= origLogCount {
+		t.Fatalf("expected PR view logs to rediscover retry-existing.log after note update: got %d, had %d", len(m.prViewLogs), origLogCount)
 	}
 }
 
@@ -1196,5 +1418,41 @@ func Test10WH_GitHeadPureGoWorktreeAndEdgeCases(t *testing.T) {
 	nonGit := t.TempDir()
 	if _, _, ok := lookupGitHeadInDir(nonGit, ""); ok {
 		t.Fatal("non-git temp dir should return ok=false")
+	}
+
+	// 5. Dirty detection fallback in a real temp git repo + traversal guard.
+	if _, _, ok := lookupGitHeadInDir(repoDir, ""); ok {
+		// Ensure path-traversal ref names are rejected.
+		_ = os.WriteFile(filepath.Join(repoDir, ".git", "HEAD"), []byte("ref: ../outside\n"), 0o644)
+		if _, _, badOK := lookupGitHeadInDir(subDir, ""); badOK {
+			t.Fatal("expected traversal ref name to fail")
+		}
+		_ = os.WriteFile(filepath.Join(repoDir, ".git", "HEAD"), []byte("ref: refs\\heads\\main\n"), 0o644)
+		if _, _, badOK := lookupGitHeadInDir(subDir, ""); badOK {
+			t.Fatal("expected backslash ref name to fail")
+		}
+	}
+	if _, err := exec.LookPath("git"); err == nil {
+		realRepo := t.TempDir()
+		runGit := func(args ...string) {
+			cmd := exec.Command("git", append([]string{"-C", realRepo}, args...)...)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v failed: %v (%s)", args, err, out)
+			}
+		}
+		runGit("init", "-b", "main")
+		runGit("config", "user.email", "test@example.com")
+		runGit("config", "user.name", "Test")
+		tracked := filepath.Join(realRepo, "hello.txt")
+		_ = os.WriteFile(tracked, []byte("v1\n"), 0o644)
+		runGit("add", "hello.txt")
+		runGit("commit", "-m", "init")
+		if lookupGitDirtyInDir(realRepo) {
+			t.Fatal("clean repo reported dirty")
+		}
+		_ = os.WriteFile(tracked, []byte("v2\n"), 0o644)
+		if !lookupGitDirtyInDir(realRepo) {
+			t.Fatal("modified tracked file not detected as dirty")
+		}
 	}
 }

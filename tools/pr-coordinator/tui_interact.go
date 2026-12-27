@@ -518,23 +518,40 @@ func (r *tuiPrivacyRedactor) scrubTextWithCursor(s string, cursorRune int) (stri
 		return b.String(), newPos
 	}
 
-	applyLiteral := func(cur string, curPos int, needle, rep string) (string, int) {
-		if needle == "" || !strings.Contains(cur, needle) {
+	applySinglePassLiterals := func(cur string, curPos int, keys []string, m map[string]string) (string, int) {
+		if len(keys) == 0 || cur == "" {
 			return cur, curPos
 		}
+		var byFirst [256][]string
+		for _, k := range keys {
+			if k != "" {
+				byFirst[k[0]] = append(byFirst[k[0]], k)
+			}
+		}
 		var b strings.Builder
-		b.Grow(len(cur))
 		last := 0
 		newPos := curPos
 		posMapped := false
-		for {
-			rel := strings.Index(cur[last:], needle)
-			if rel < 0 {
-				break
+		for i := 0; i < len(cur); {
+			cands := byFirst[cur[i]]
+			matchedKey := ""
+			for _, k := range cands {
+				if strings.HasPrefix(cur[i:], k) {
+					matchedKey = k
+					break
+				}
 			}
-			start := last + rel
-			end := start + len(needle)
+			if matchedKey == "" {
+				i++
+				continue
+			}
+			if last == 0 {
+				b.Grow(len(cur))
+			}
+			start := i
+			end := i + len(matchedKey)
 			b.WriteString(cur[last:start])
+			rep := m[matchedKey]
 			repStart := b.Len()
 			b.WriteString(rep)
 			if !posMapped && curPos <= end {
@@ -546,6 +563,10 @@ func (r *tuiPrivacyRedactor) scrubTextWithCursor(s string, cursorRune int) (stri
 				posMapped = true
 			}
 			last = end
+			i = end
+		}
+		if last == 0 {
+			return cur, curPos
 		}
 		b.WriteString(cur[last:])
 		if !posMapped {
@@ -559,9 +580,7 @@ func (r *tuiPrivacyRedactor) scrubTextWithCursor(s string, cursorRune int) (stri
 	// path, query, and fragment are redacted atomically without leaking query params.
 	if len(r.urlReplacements) > 0 {
 		_ = r.ensureURLReplacer()
-		for _, k := range r.urlKeys {
-			out, byteCur = applyLiteral(out, byteCur, k, r.urlReplacements[k])
-		}
+		out, byteCur = applySinglePassLiterals(out, byteCur, r.urlKeys, r.urlReplacements)
 	}
 	if strings.Contains(out, "github.com/") {
 		out, byteCur = applyRegex(out, byteCur, reGitHubURL, func(m string) string {
@@ -587,12 +606,10 @@ func (r *tuiPrivacyRedactor) scrubTextWithCursor(s string, cursorRune int) (stri
 		})
 	}
 	// Replace any remembered project/repo/host/branch/user/agent identifiers
-	// longest-first so compound strings match cleanly.
+	// longest-first in a single non-recursive pass matching scrubText.
 	if len(r.replacements) > 0 {
 		_ = r.ensureReplacer()
-		for _, k := range r.repKeys {
-			out, byteCur = applyLiteral(out, byteCur, k, r.replacements[k])
-		}
+		out, byteCur = applySinglePassLiterals(out, byteCur, r.repKeys, r.replacements)
 	}
 	if r.level >= 2 && hasHexRun7(out) {
 		out, byteCur = applyRegex(out, byteCur, reHexSHA, func(m string) string {

@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
@@ -481,11 +482,12 @@ func dashboardMainPageWithReadOnly(readOnly bool) (string, error) {
 }
 
 // dashboardRenderMainPageUncached renders the main page directly from disk and
-// reports whether open questions or active agents require minute-bucket expiry.
-func dashboardRenderMainPageUncached(readOnly bool) (page string, hasTimeSensitive bool, hasAzure bool, err error) {
+// reports whether open questions/active agents require minute-bucket expiry
+// and any sub-day Azure budget freshness deadline.
+func dashboardRenderMainPageUncached(readOnly bool) (page string, hasTimeSensitive bool, hasAzure bool, expiresAt time.Time, err error) {
 	d, err := loadDashboardData()
 	if err != nil {
-		return "", false, false, err
+		return "", false, false, time.Time{}, err
 	}
 	for _, q := range d.Questions {
 		if q.Answer == "" && q.Asked != "" {
@@ -511,12 +513,13 @@ func dashboardRenderMainPageUncached(readOnly bool) (page string, hasTimeSensiti
 	}
 	if P.Cfg.AzureBudget.Subscription != "" {
 		hasAzure = true
+		_, expiresAt = azureBudgetStatusWithExpiry(P, app.Clock.Now().UTC())
 	}
 	raw, err := d.page(readOnly)
 	if err != nil {
-		return "", false, false, err
+		return "", false, false, time.Time{}, err
 	}
-	return strings.ReplaceAll(raw, "__REPO_WEB__", P.Web), hasTimeSensitive, hasAzure, nil
+	return strings.ReplaceAll(raw, "__REPO_WEB__", P.Web), hasTimeSensitive, hasAzure, expiresAt, nil
 }
 
 // dashboardPRs is the tracked PRs, in order, with the landing train's

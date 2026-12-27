@@ -2,9 +2,11 @@ package prcoord
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -181,7 +183,8 @@ func resolveGitDirs(startDir string) (gitDir, commonDir string, ok bool) {
 }
 
 func resolveGitRefSHA(gitDir, commonDir, refName string) string {
-	if refName == "" || strings.Contains(refName, "..") || filepath.IsAbs(refName) {
+	if refName == "" || strings.Contains(refName, "..") || strings.ContainsRune(refName, '\\') ||
+		strings.HasPrefix(refName, "/") || filepath.IsAbs(refName) {
 		return ""
 	}
 	rel := filepath.FromSlash(refName)
@@ -205,7 +208,7 @@ func resolveGitRefSHA(gitDir, commonDir, refName string) string {
 			continue
 		}
 		sha, ref, found := strings.Cut(line, " ")
-		if found && ref == refName && isHexSHA(sha) {
+		if found && strings.TrimSpace(ref) == refName && isHexSHA(sha) {
 			return sha
 		}
 	}
@@ -250,6 +253,13 @@ func lookupGitHeadInDir(startDir, expectedRev string) (branch, commit string, ok
 	return branch, short, true
 }
 
+func lookupGitDirtyInDir(dir string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "git", "-C", dir, "status", "--porcelain", "--untracked-files=no").Output()
+	return err == nil && strings.TrimSpace(string(out)) != ""
+}
+
 func defaultLookupSourceGitInfo(expectedRev string) (branch, commit string, dirty bool, ok bool) {
 	_, file, _, callerOK := runtime.Caller(0)
 	if !callerOK || !filepath.IsAbs(file) {
@@ -258,8 +268,12 @@ func defaultLookupSourceGitInfo(expectedRev string) (branch, commit string, dirt
 	if info, err := os.Stat(file); err != nil || info.IsDir() {
 		return "", "", false, false
 	}
-	branch, commit, ok = lookupGitHeadInDir(filepath.Dir(file), expectedRev)
-	return branch, commit, false, ok
+	dir := filepath.Dir(file)
+	branch, commit, ok = lookupGitHeadInDir(dir, expectedRev)
+	if ok && expectedRev == "" && commit != "" {
+		dirty = lookupGitDirtyInDir(dir)
+	}
+	return branch, commit, dirty, ok
 }
 
 func readVCSBuildInfoUncached() vcsBuildInfo {

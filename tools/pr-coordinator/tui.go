@@ -277,6 +277,8 @@ type tuiSnapshot struct {
 	lifecycle           lcSnapshot
 	graph               *Graph
 	azure               azureBudgetValue
+	azureValidUntil     time.Time
+	azureEvalDay        int64
 	azureCreditUSD      float64
 	holdActive          bool
 	yieldActive         bool
@@ -449,10 +451,16 @@ type tuiPRLogFingerprint struct {
 	logsDir   tuiFileStat
 	activeLog tuiFileStat
 	logPath   string
+	prNote    string
+	trainNote string
 }
 
-func tuiStatPRLog(dataDir, activeLogPath string) tuiPRLogFingerprint {
-	fp := tuiPRLogFingerprint{logPath: activeLogPath}
+func tuiStatPRLog(dataDir, activeLogPath, prNote, trainNote string) tuiPRLogFingerprint {
+	fp := tuiPRLogFingerprint{
+		logPath:   activeLogPath,
+		prNote:    prNote,
+		trainNote: trainNote,
+	}
 	if dataDir != "" {
 		fp.logsDir = tuiStatFile(filepath.Join(dataDir, "logs"))
 	}
@@ -485,6 +493,11 @@ type tuiLocalFileCache struct {
 
 	lifecycleStat tuiFileStat
 	lifecycleVal  lcSnapshot
+
+	azureStat      tuiFileStat
+	azureCache     *azureBudgetCache
+	azureErr       error
+	azureHasCached bool
 }
 
 // tuiLoadLocalSnapshot reads all local coordinator datasets for proj without
@@ -739,8 +752,32 @@ func tuiLoadLocalSnapshotWithCache(proj *Project, noConfig bool, now time.Time, 
 	}
 
 	// azure-budget.json (read-only).
-	if proj.Cfg != nil {
-		snap.azure = azureBudgetStatus(proj, now.UTC())
+	if proj.Cfg != nil && proj.Cfg.AzureBudget.Subscription != "" {
+		azPath := azureBudgetPath(proj)
+		var azStat tuiFileStat
+		if cache != nil {
+			azStat = tuiStatFile(azPath)
+		}
+		if cache != nil && cache.azureHasCached && azStat == cache.azureStat {
+			snap.azure, snap.azureValidUntil = azureBudgetStatusFromCache(proj, cache.azureCache, cache.azureErr, now.UTC())
+		} else {
+			var az azureBudgetCache
+			err := state.ReadJSON(azPath, &az)
+			var azPtr *azureBudgetCache
+			if err == nil {
+				azPtr = &az
+			}
+			snap.azure, snap.azureValidUntil = azureBudgetStatusFromCache(proj, azPtr, err, now.UTC())
+			if cache != nil {
+				cache.azureStat = azStat
+				cache.azureCache = azPtr
+				cache.azureErr = err
+				cache.azureHasCached = true
+			}
+		}
+		snap.azureEvalDay = now.UTC().Unix() / 86400
+	} else if proj.Cfg != nil {
+		snap.azure = azureBudgetValue{Status: "disabled"}
 	}
 
 	// Live lock markers (read-only).
@@ -1782,6 +1819,7 @@ type tuiSnapIdentity struct {
 type tuiFilteredEventsCache struct {
 	valid     bool
 	seq       uint64
+	priv      int
 	first     *tuiEventRow
 	srcLen    int
 	filterIdx int
@@ -1791,6 +1829,7 @@ type tuiFilteredEventsCache struct {
 type tuiFilteredPRsCache struct {
 	valid     bool
 	seq       uint64
+	priv      int
 	first     *tuiPRRow
 	srcLen    int
 	filterIdx int
@@ -1801,6 +1840,7 @@ type tuiFilteredPRsCache struct {
 type tuiFilteredIssuesCache struct {
 	valid     bool
 	seq       uint64
+	priv      int
 	first     *tuiIssueRow
 	srcLen    int
 	filterIdx int
@@ -1998,6 +2038,50 @@ func (m *tuiModel) loadLocalInitial(now time.Time) {
 	m.snapSeq++
 }
 
+func tuiUpdateIdleTask(task string, mins int) string {
+	idx := strings.LastIndex(task, "idle ")
+	if idx < 0 {
+		return task
+	}
+	if idx > 0 && (idx < 2 || task[idx-2:idx] != "; ") {
+		return task
+	}
+	rest := task[idx+len("idle "):]
+	if len(rest) < 2 || rest[len(rest)-1] != 'm' {
+		return task
+	}
+	for i := 0; i < len(rest)-1; i++ {
+		if rest[i] < '0' || rest[i] > '9' {
+			return task
+		}
+	}
+	return task[:idx] + "idle " + strconv.Itoa(mins) + "m"
+}
+
+func (m *tuiModel) syncRedactedTimeOnlyFields() {
+	if !m.hasRedacted {
+		return
+	}
+	m.redactedSnap.now = m.snap.now
+	m.redactedSnap.yieldActive = m.snap.yieldActive
+	m.redactedSnap.supHeartbeatAgeMin = m.snap.supHeartbeatAgeMin
+	m.redactedSnap.supHeartbeatStale = m.snap.supHeartbeatStale
+	m.redactedSnap.azure = m.snap.azure
+	m.redactedSnap.azureValidUntil = m.snap.azureValidUntil
+	m.redactedSnap.azureEvalDay = m.snap.azureEvalDay
+	if len(m.redactedSnap.hosts) == len(m.snap.hosts) {
+		for i := range m.snap.hosts {
+			rh := &m.redactedSnap.hosts[i]
+			sh := m.snap.hosts[i]
+			rh.IdleMinutes = sh.IdleMinutes
+			rh.IdleWarn = sh.IdleWarn
+			if sh.Status == "idle" && sh.IdleMinutes >= 0 {
+				rh.Task = tuiUpdateIdleTask(rh.Task, sh.IdleMinutes)
+			}
+		}
+	}
+}
+
 func (m *tuiModel) refreshTimeOnlyFields(now time.Time) {
 	m.snap.now = now
 	if m.hasDataFP && m.lastDataFP.lockYield.exists && m.proj != nil && m.proj.Data != "" {
@@ -2028,15 +2112,35 @@ func (m *tuiModel) refreshTimeOnlyFields(now time.Time) {
 				mins := max(0, int(math.Floor((nowUnix-*ep.Since)/60)))
 				h.IdleMinutes = mins
 				h.IdleWarn = h.IdleAlert && idleWarnMin > 0 && mins >= idleWarnMin
+				h.Task = tuiUpdateIdleTask(h.Task, mins)
 			}
 		}
 	}
-	if m.hasRedacted {
-		m.redactedSnap.now = now
-		m.redactedSnap.yieldActive = m.snap.yieldActive
-		m.redactedSnap.supHeartbeatAgeMin = m.snap.supHeartbeatAgeMin
-		m.redactedSnap.supHeartbeatStale = m.snap.supHeartbeatStale
+	if m.proj != nil && m.proj.Cfg != nil && m.proj.Cfg.AzureBudget.Subscription != "" {
+		nowUTC := now.UTC()
+		day := nowUTC.Unix() / 86400
+		if m.snap.azureEvalDay == 0 || day != m.snap.azureEvalDay ||
+			(!m.snap.azureValidUntil.IsZero() && nowUTC.After(m.snap.azureValidUntil)) {
+			fc := m.ensureFileCache()
+			azPath := azureBudgetPath(m.proj)
+			azStat := tuiStatFile(azPath)
+			if !fc.azureHasCached || azStat != fc.azureStat {
+				var az azureBudgetCache
+				err := state.ReadJSON(azPath, &az)
+				var azPtr *azureBudgetCache
+				if err == nil {
+					azPtr = &az
+				}
+				fc.azureStat = azStat
+				fc.azureCache = azPtr
+				fc.azureErr = err
+				fc.azureHasCached = true
+			}
+			m.snap.azure, m.snap.azureValidUntil = azureBudgetStatusFromCache(m.proj, fc.azureCache, fc.azureErr, nowUTC)
+			m.snap.azureEvalDay = day
+		}
 	}
+	m.syncRedactedTimeOnlyFields()
 }
 
 // reloadOnTick checks file (mtime, size) fingerprints for all coordinator
@@ -2045,16 +2149,28 @@ func (m *tuiModel) refreshTimeOnlyFields(now time.Time) {
 // per-file parsed cache. Returns true if a local reload occurred.
 func (m *tuiModel) reloadOnTick(now time.Time) bool {
 	fp := tuiStatDataset(m.proj)
-	if m.hasDataFP && fp == m.lastDataFP {
-		m.refreshTimeOnlyFields(now)
-		if m.prViewOpen {
-			logFP := tuiStatPRLog(m.snap.dataDir, m.prViewLogPath)
-			if !m.hasPRLogFP || logFP != m.lastPRLogFP {
-				if pr, ok := m.findPR(m.prViewNum); ok {
-					m.reloadPRViewLogs(pr)
-				}
+	refreshPRLogs := func() {
+		if !m.prViewOpen {
+			return
+		}
+		pr, ok := m.findPR(m.prViewNum)
+		var prNote, trainNote string
+		if ok {
+			prNote = pr.Note
+			if pr.Train != nil {
+				trainNote = pr.Train.Note
 			}
 		}
+		logFP := tuiStatPRLog(m.snap.dataDir, m.prViewLogPath, prNote, trainNote)
+		if !m.hasPRLogFP || logFP != m.lastPRLogFP {
+			if ok {
+				m.reloadPRViewLogs(pr)
+			}
+		}
+	}
+	if m.hasDataFP && fp == m.lastDataFP {
+		m.refreshTimeOnlyFields(now)
+		refreshPRLogs()
 		return false
 	}
 	prevIssues := m.snap.issues
@@ -2073,14 +2189,7 @@ func (m *tuiModel) reloadOnTick(now time.Time) bool {
 		m.snap.issuesLoaded = prevLoaded
 		m.snap.issuesViewer = prevViewer
 	}
-	if m.prViewOpen {
-		logFP := tuiStatPRLog(m.snap.dataDir, m.prViewLogPath)
-		if !m.hasPRLogFP || logFP != m.lastPRLogFP {
-			if pr, ok := m.findPR(m.prViewNum); ok {
-				m.reloadPRViewLogs(pr)
-			}
-		}
-	}
+	refreshPRLogs()
 	return true
 }
 
@@ -2116,7 +2225,7 @@ func (m *tuiModel) filteredPRs() []tuiPRRow {
 	sIdx := m.prSortIdx % len(tuiPRSorts)
 	for i := range m.prFilterCache {
 		c := &m.prFilterCache[i]
-		if c.valid && c.seq == m.snapSeq && c.first == first && c.srcLen == srcLen && c.filterIdx == fIdx && c.sortIdx == sIdx {
+		if c.valid && c.seq == m.snapSeq && c.priv == m.privacy && c.first == first && c.srcLen == srcLen && c.filterIdx == fIdx && c.sortIdx == sIdx {
 			return c.rows
 		}
 	}
@@ -2187,6 +2296,7 @@ func (m *tuiModel) filteredPRs() []tuiPRRow {
 	m.prFilterCache[slot] = tuiFilteredPRsCache{
 		valid:     true,
 		seq:       m.snapSeq,
+		priv:      m.privacy,
 		first:     first,
 		srcLen:    srcLen,
 		filterIdx: fIdx,
@@ -2209,7 +2319,7 @@ func (m *tuiModel) filteredIssues() []tuiIssueRow {
 	srcLen := len(m.snap.issues)
 	for i := range m.isFilterCache {
 		c := &m.isFilterCache[i]
-		if c.valid && c.seq == m.snapSeq && c.first == first && c.srcLen == srcLen && c.filterIdx == fIdx {
+		if c.valid && c.seq == m.snapSeq && c.priv == m.privacy && c.first == first && c.srcLen == srcLen && c.filterIdx == fIdx {
 			return c.rows
 		}
 	}
@@ -2244,6 +2354,7 @@ func (m *tuiModel) filteredIssues() []tuiIssueRow {
 	m.isFilterCache[slot] = tuiFilteredIssuesCache{
 		valid:     true,
 		seq:       m.snapSeq,
+		priv:      m.privacy,
 		first:     first,
 		srcLen:    srcLen,
 		filterIdx: fIdx,
@@ -2265,7 +2376,7 @@ func (m *tuiModel) filteredEvents() []tuiEventRow {
 	srcLen := len(m.snap.events)
 	for i := range m.evFilterCache {
 		c := &m.evFilterCache[i]
-		if c.valid && c.seq == m.snapSeq && c.first == first && c.srcLen == srcLen && c.filterIdx == fIdx {
+		if c.valid && c.seq == m.snapSeq && c.priv == m.privacy && c.first == first && c.srcLen == srcLen && c.filterIdx == fIdx {
 			return c.rows
 		}
 	}
@@ -2292,6 +2403,7 @@ func (m *tuiModel) filteredEvents() []tuiEventRow {
 	m.evFilterCache[slot] = tuiFilteredEventsCache{
 		valid:     true,
 		seq:       m.snapSeq,
+		priv:      m.privacy,
 		first:     first,
 		srcLen:    srcLen,
 		filterIdx: fIdx,
@@ -2321,11 +2433,13 @@ func (m *tuiModel) findPR(num int) (tuiPRRow, bool) {
 
 func (m *tuiModel) reloadPRViewLogs(pr tuiPRRow) {
 	var notes []string
+	var trainNote string
 	if pr.Note != "" {
 		notes = append(notes, pr.Note)
 	}
 	if pr.Train != nil && pr.Train.Note != "" {
-		notes = append(notes, pr.Train.Note)
+		trainNote = pr.Train.Note
+		notes = append(notes, trainNote)
 	}
 	m.prViewLogs, m.prViewLogErr = tuiDiscoverPRLogsWithErr(m.snap.dataDir, pr.Number, notes...)
 	m.prViewLogErr = tuiSanitizeText(m.prViewLogErr)
@@ -2333,7 +2447,7 @@ func (m *tuiModel) reloadPRViewLogs(pr tuiPRRow) {
 		m.prViewLogIdx = 0
 		m.prViewLogPath = ""
 		m.prViewTail = nil
-		m.lastPRLogFP = tuiStatPRLog(m.snap.dataDir, "")
+		m.lastPRLogFP = tuiStatPRLog(m.snap.dataDir, "", pr.Note, trainNote)
 		m.hasPRLogFP = true
 		return
 	}
@@ -2358,7 +2472,7 @@ func (m *tuiModel) reloadPRViewLogs(pr tuiPRRow) {
 	}
 	t := tuiReadLogTail(m.prViewLogs[m.prViewLogIdx].Path, tuiDefaultLogMaxBytes, tuiDefaultLogMaxLines)
 	m.prViewTail = &t
-	m.lastPRLogFP = tuiStatPRLog(m.snap.dataDir, m.prViewLogPath)
+	m.lastPRLogFP = tuiStatPRLog(m.snap.dataDir, m.prViewLogPath, pr.Note, trainNote)
 	m.hasPRLogFP = true
 }
 
@@ -2371,7 +2485,14 @@ func (m *tuiModel) cyclePRLog(delta int) {
 	t := tuiReadLogTail(m.prViewLogs[m.prViewLogIdx].Path, tuiDefaultLogMaxBytes, tuiDefaultLogMaxLines)
 	m.prViewTail = &t
 	m.prViewScroll = 0
-	m.lastPRLogFP = tuiStatPRLog(m.snap.dataDir, m.prViewLogPath)
+	var prNote, trainNote string
+	if pr, ok := m.findPR(m.prViewNum); ok {
+		prNote = pr.Note
+		if pr.Train != nil {
+			trainNote = pr.Train.Note
+		}
+	}
+	m.lastPRLogFP = tuiStatPRLog(m.snap.dataDir, m.prViewLogPath, prNote, trainNote)
 	m.hasPRLogFP = true
 }
 
@@ -3850,9 +3971,7 @@ func (m *tuiModel) renderFrame(width, height int, useColor bool) string {
 			m.redactedPriv = m.privacy
 			m.hasRedacted = true
 		} else {
-			m.redactedSnap.now = m.snap.now
-			m.redactedSnap.supHeartbeatAgeMin = m.snap.supHeartbeatAgeMin
-			m.redactedSnap.supHeartbeatStale = m.snap.supHeartbeatStale
+			m.syncRedactedTimeOnlyFields()
 		}
 		m.snap = m.redactedSnap
 		if m.notice != "" {
