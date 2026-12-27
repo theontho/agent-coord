@@ -1,6 +1,80 @@
 package main
 
-import "math"
+import (
+	"math"
+	"reflect"
+	"runtime"
+	"sync"
+	"weak"
+)
+
+type fairshareDecayState struct {
+	mapRef   map[string]float64 // keeps current c.used alive until replaced so mapPtr cannot collide
+	mapPtr   uintptr
+	baseAt   float64            // timestamp of entries not yet overridden in at (e.g. from learned.json)
+	halfLife float64            // half-life used for lazy entries; flushed if config changes
+	at       map[string]float64 // per-project timestamp of c.used[p]
+}
+
+func (s *fairshareDecayState) projAt(project string) float64 {
+	if t, ok := s.at[project]; ok {
+		return t
+	}
+	return s.baseAt
+}
+
+var (
+	fairshareMu     sync.RWMutex
+	fairshareStates = map[weak.Pointer[Coordinator]]*fairshareDecayState{}
+)
+
+func cleanupFairshareState(wp weak.Pointer[Coordinator]) {
+	fairshareMu.Lock()
+	delete(fairshareStates, wp)
+	fairshareMu.Unlock()
+}
+
+// fairshareState returns c's lazy per-project decay metadata, resetting it if
+// c.used was replaced (e.g. by resetLearned). Caller holds c.mu.
+func (c *Coordinator) fairshareState() *fairshareDecayState {
+	if c.used == nil {
+		return nil
+	}
+	wp := weak.Make(c)
+	fairshareMu.RLock()
+	st := fairshareStates[wp]
+	fairshareMu.RUnlock()
+	if st == nil {
+		fairshareMu.Lock()
+		st = fairshareStates[wp]
+		if st == nil {
+			st = &fairshareDecayState{at: map[string]float64{}}
+			fairshareStates[wp] = st
+			runtime.AddCleanup(c, cleanupFairshareState, wp)
+		}
+		fairshareMu.Unlock()
+	}
+	ptr := reflect.ValueOf(c.used).Pointer()
+	if st.mapPtr != ptr || c.usedAt < st.baseAt {
+		st.mapRef = c.used
+		st.mapPtr = ptr
+		st.baseAt = c.usedAt
+		st.halfLife = 0
+		clear(st.at)
+	}
+	return st
+}
+
+// flushFairshareDecay decays every entry in c.used cleanly to c.usedAt.
+func (c *Coordinator) flushFairshareDecay(st *fairshareDecayState, h float64) {
+	for p, u := range c.used {
+		if pAt := st.projAt(p); c.usedAt > pAt {
+			c.used[p] = u * decayed(c.usedAt-pAt, h)
+		}
+	}
+	clear(st.at)
+	st.baseAt = c.usedAt
+}
 
 // Fair share from decayed recent use (#7), after Slurm's classic factor.
 //
@@ -38,7 +112,8 @@ func (c *Coordinator) halfLife() float64 {
 	return DefaultElasticConfig().UsageHalfLife
 }
 
-// foldUsage adds a finished lease's use (an "ended" event) to its project.
+// foldUsage adds a finished lease's use (an "ended" event) to its project in O(1),
+// lazily decaying only the touched project instead of scanning all projects.
 func (c *Coordinator) foldUsage(e map[string]any) {
 	if e["event"] != "ended" || truthy(e["io"]) || c.used == nil {
 		return
@@ -50,25 +125,49 @@ func (c *Coordinator) foldUsage(e map[string]any) {
 	if project == "" || !okRun || !okCores || !okAt || math.IsNaN(run+cores+at) || math.IsInf(run+cores+at, 0) {
 		return
 	}
-	value := usedSince(cores, run, c.halfLife()) // as of its end
+	h := c.halfLife()
+	value := usedSince(cores, run, h) // as of its end
 	if value <= 0 {
 		return
 	}
-	h := c.halfLife()
+	st := c.fairshareState()
+	if st.halfLife != 0 && st.halfLife != h {
+		c.flushFairshareDecay(st, st.halfLife)
+	}
+	st.halfLife = h
+	u, exists := c.used[project]
 	if at >= c.usedAt {
-		for p, u := range c.used {
-			c.used[p] = u * decayed(at-c.usedAt, h)
+		if exists {
+			if pAt := st.projAt(project); at > pAt {
+				u *= decayed(at-pAt, h)
+			}
 		}
 		c.usedAt = at
-		c.used[project] += value
+		c.used[project] = u + value
+		st.at[project] = at
 	} else {
-		c.used[project] += value * decayed(c.usedAt-at, h)
+		if exists {
+			if pAt := st.projAt(project); c.usedAt > pAt {
+				u *= decayed(c.usedAt-pAt, h)
+			}
+		}
+		c.used[project] = u + value*decayed(c.usedAt-at, h)
+		st.at[project] = c.usedAt
 	}
 	c.learnedDirty = true
 }
 
 // usageSaved is the decayed use worth keeping (a tenth of a core-second or more).
 func (c *Coordinator) usageSaved() map[string]float64 {
+	h := c.halfLife()
+	if st := c.fairshareState(); st != nil {
+		flushH := h
+		if st.halfLife != 0 {
+			flushH = st.halfLife
+		}
+		c.flushFairshareDecay(st, flushH)
+		st.halfLife = h
+	}
 	out := map[string]float64{}
 	for p, u := range c.used {
 		if u >= 0.1 {
@@ -83,9 +182,22 @@ func (c *Coordinator) usageSaved() map[string]float64 {
 func (c *Coordinator) projectUsage() map[string]float64 {
 	c.loadSamples()
 	now, h := c.now(), c.halfLife()
+	st := c.fairshareState()
+	if st != nil && st.halfLife != 0 && st.halfLife != h {
+		c.flushFairshareDecay(st, st.halfLife)
+		st.halfLife = h
+	}
 	out := map[string]float64{}
 	for p, u := range c.used {
-		out[p] = u * decayed(now-c.usedAt, h)
+		pAt := c.usedAt
+		if st != nil {
+			pAt = st.projAt(p)
+		}
+		if now >= c.usedAt {
+			out[p] = u * decayed(now-pAt, h)
+		} else {
+			out[p] = u * decayed(c.usedAt-pAt, h)
+		}
 	}
 	for _, x := range c.State.Leases {
 		if x.IO || x.Granted == nil {

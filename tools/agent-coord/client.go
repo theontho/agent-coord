@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -45,16 +46,28 @@ var callFn = call
 // private instance named by AGENT_COORD_RUNTIME_DIR: tests and trials start
 // their own, and one started here would outlive them).
 func call(request map[string]any, socketPath string, retry float64, autostart bool) (map[string]any, error) {
+	return callContext(context.Background(), request, socketPath, retry, autostart)
+}
+
+// callContext is call with cancellation: canceling ctx aborts an in-flight
+// dial, read/write, or retry sleep immediately.
+func callContext(ctx context.Context, request map[string]any, socketPath string, retry float64, autostart bool) (map[string]any, error) {
 	deadline := time.Now().Add(time.Duration(retry * float64(time.Second)))
 	started := false
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		path := socketPath
 		if path == "" {
 			path = SocketPath
 		}
-		reply, err := rawCall(request, path)
+		reply, err := rawCallContext(ctx, request, path)
 		if err == nil {
 			return reply, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
 		if e, ok := err.(*exitError); ok && e.service {
 			return nil, err
@@ -69,10 +82,16 @@ func call(request map[string]any, socketPath string, retry float64, autostart bo
 		} else if !time.Now().Before(deadline) {
 			return nil, err
 		}
+		wait := time.Second
 		if started {
-			time.Sleep(500 * time.Millisecond)
-		} else {
-			time.Sleep(time.Second)
+			wait = 500 * time.Millisecond
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
 		}
 	}
 }
@@ -83,6 +102,13 @@ func request(req map[string]any) (map[string]any, error) {
 }
 
 func rawCall(request map[string]any, socketPath string) (map[string]any, error) {
+	return rawCallContext(context.Background(), request, socketPath)
+}
+
+func rawCallContext(ctx context.Context, request map[string]any, socketPath string) (map[string]any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	unreachable := func(err error) error {
 		return fail("agent-coord: the service isn't reachable (%v). %s", err, startHint())
 	}
@@ -97,6 +123,7 @@ func rawCall(request map[string]any, socketPath string) (map[string]any, error) 
 			request = cp
 		}
 	}
+	dialer := net.Dialer{Timeout: 30 * time.Second}
 	var conn net.Conn
 	var err error
 	if windows {
@@ -121,28 +148,51 @@ func rawCall(request map[string]any, socketPath string) (map[string]any, error) 
 		if perr != nil {
 			return nil, unreachable(perr)
 		}
-		conn, err = net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), 30*time.Second)
+		conn, err = dialer.DialContext(ctx, "tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
 	} else {
-		conn, err = net.DialTimeout("unix", socketPath, 30*time.Second)
+		conn, err = dialer.DialContext(ctx, "unix", socketPath)
 	}
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, unreachable(err)
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
+	if ctx.Done() != nil {
+		stopCancel := context.AfterFunc(ctx, func() {
+			_ = conn.SetDeadline(time.Now())
+			_ = conn.Close()
+		})
+		defer stopCancel()
+	}
+	deadline := time.Now().Add(30 * time.Second)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	_ = conn.SetDeadline(deadline)
 	payload, err := marshal(request)
 	if err != nil {
 		return nil, unreachable(err)
 	}
 	if _, err = conn.Write(append(payload, '\n')); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, unreachable(err)
 	}
 	data, err := bufio.NewReader(conn).ReadBytes('\n')
 	if err != nil && err != io.EOF {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, unreachable(err)
 	}
 	var reply map[string]any
 	if err := json.Unmarshal(data, &reply); err != nil || reply == nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		if err == nil {
 			err = fmt.Errorf("not an object")
 		}

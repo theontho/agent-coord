@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"compress/gzip"
 	"fmt"
 	"io"
@@ -60,8 +61,9 @@ func gzipMonth(path string) error {
 		os.Remove(partial)
 		return err
 	}
+	bw := bufio.NewWriterSize(out, 64*1024)
 	write := func(src io.Reader) error {
-		zw, err := gzip.NewWriterLevel(out, gzip.BestCompression)
+		zw, err := gzip.NewWriterLevel(bw, gzip.DefaultCompression)
 		if err != nil {
 			return err
 		}
@@ -83,11 +85,19 @@ func gzipMonth(path string) error {
 		zr, err := gzip.NewReader(old)
 		if err == nil {
 			err = write(zr)
+			if cerr := zr.Close(); err == nil {
+				err = cerr
+			}
 		}
 		old.Close()
 		if err != nil {
 			return fail(err)
 		}
+	} else if !os.IsNotExist(err) {
+		return fail(err)
+	}
+	if err := bw.Flush(); err != nil {
+		return fail(err)
 	}
 	if err := out.Close(); err != nil {
 		os.Remove(partial)
