@@ -185,21 +185,6 @@ type modelEntry struct {
 
 type modelSlice []modelEntry
 
-func (ms *modelSlice) add(name string, tok int64, cost float64, hasCost bool) {
-	s := *ms
-	for i := range s {
-		if s[i].name == name {
-			s[i].tokens += tok
-			if hasCost {
-				s[i].cost += cost
-				s[i].hasCost = true
-			}
-			return
-		}
-	}
-	*ms = append(s, modelEntry{name: name, tokens: tok, cost: cost, hasCost: hasCost})
-}
-
 const modelCounterMapThreshold = 16
 
 // modelCounter accumulates per-model token and cost totals with zero map

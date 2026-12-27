@@ -1,11 +1,14 @@
 package meter
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"math"
 	"os"
 	"reflect"
 	"regexp"
@@ -58,46 +61,179 @@ var (
 
 var reLeaseIDToken = regexp.MustCompile(`\bL[0-9]+\b`)
 
-type alertHistoryFileStamp struct {
-	path  string
-	size  int64
-	mtime int64
+var alertHistoryNeedle = []byte(`"alert`)
+
+type alertHistoryArchiveEntry struct {
+	size   int64
+	mtime  int64
+	events []TuiAlertItem
+}
+
+type activeAlertHistoryState struct {
+	valid      bool
+	path       string
+	fileInfo   os.FileInfo
+	offset     int64
+	size       int64
+	mtime      int64
+	head64     [64]byte
+	headN      int
+	hasPartial bool
+	events     []TuiAlertItem
 }
 
 var alertHistoryCache struct {
-	mu        sync.Mutex
-	histPath  string
-	stamps    []alertHistoryFileStamp
-	minCutoff float64
-	loaded    bool
-	events    []TuiAlertItem
+	mu       sync.Mutex
+	histPath string
+	loaded   bool
+	archives map[string]alertHistoryArchiveEntry
+	active   activeAlertHistoryState
+	br       *bufio.Reader
 }
 
-func currentHistoryFileStamps(histPath string) []alertHistoryFileStamp {
-	files := historyFiles(histPath)
-	stamps := make([]alertHistoryFileStamp, 0, len(files))
-	for _, f := range files {
-		if fi, err := os.Stat(f); err == nil {
-			stamps = append(stamps, alertHistoryFileStamp{
-				path:  f,
-				size:  fi.Size(),
-				mtime: fi.ModTime().UnixNano(),
-			})
-		}
+func parseAlertHistoryLine(line []byte) (TuiAlertItem, bool) {
+	trimmed := bytes.TrimSpace(line)
+	if len(trimmed) == 0 || !bytes.Contains(trimmed, alertHistoryNeedle) {
+		return TuiAlertItem{}, false
 	}
-	return stamps
+	var e map[string]any
+	if json.Unmarshal(trimmed, &e) != nil || e == nil {
+		return TuiAlertItem{}, false
+	}
+	return alertHistoryItemFromMap(e, "")
 }
 
-func sameHistoryFileStamps(a, b []alertHistoryFileStamp) bool {
-	if len(a) != len(b) {
-		return false
+func parseAlertHistoryReader(br *bufio.Reader, rc io.Reader, dst []TuiAlertItem) (events []TuiAlertItem, completeBytes int64, trailing []TuiAlertItem, hasPartial bool, readErr error) {
+	br.Reset(rc)
+	defer br.Reset(nil)
+	for {
+		line, err := br.ReadBytes('\n')
+		if err == nil {
+			completeBytes += int64(len(line))
+			if item, ok := parseAlertHistoryLine(line); ok {
+				dst = append(dst, item)
+			}
+			continue
+		}
+		if len(line) > 0 {
+			hasPartial = true
+			if item, ok := parseAlertHistoryLine(line); ok {
+				trailing = append(trailing, item)
+			}
+		}
+		if err != io.EOF {
+			readErr = err
+		}
+		break
 	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
+	return dst, completeBytes, trailing, hasPartial, readErr
+}
+
+func ensureAlertHistoryReaderLocked() *bufio.Reader {
+	if alertHistoryCache.br == nil {
+		alertHistoryCache.br = bufio.NewReaderSize(nil, 64*1024)
+	}
+	return alertHistoryCache.br
+}
+
+func loadActiveAlertHistoryLocked(histPath string) ([]TuiAlertItem, []TuiAlertItem) {
+	f, err := os.Open(histPath)
+	if err != nil {
+		alertHistoryCache.active = activeAlertHistoryState{}
+		return nil, nil
+	}
+	defer f.Close()
+
+	fi, err := f.Stat()
+	if err != nil {
+		alertHistoryCache.active = activeAlertHistoryState{}
+		return nil, nil
+	}
+	size := fi.Size()
+	mtime := fi.ModTime().UnixNano()
+
+	var headBuf [64]byte
+	headN := 0
+	if size > 0 {
+		want := 64
+		if size < 64 {
+			want = int(size)
+		}
+		n, rerr := io.ReadFull(f, headBuf[:want])
+		if rerr != nil && rerr != io.EOF && rerr != io.ErrUnexpectedEOF {
+			alertHistoryCache.active = activeAlertHistoryState{}
+			return nil, nil
+		}
+		headN = n
+	}
+
+	act := &alertHistoryCache.active
+	headMatches := act.valid && act.path == histPath && !act.hasPartial &&
+		act.fileInfo != nil && os.SameFile(act.fileInfo, fi) &&
+		headN >= act.headN && bytes.Equal(headBuf[:act.headN], act.head64[:act.headN])
+
+	// Fast path 1: active file unchanged (identity, size, mtime, and head64 all match).
+	if headMatches && size == act.size && mtime == act.mtime {
+		return act.events, nil
+	}
+
+	br := ensureAlertHistoryReaderLocked()
+
+	// Fast path 2: incremental append tail from cached complete-line offset.
+	if headMatches && size > act.offset {
+		if _, err := f.Seek(act.offset, io.SeekStart); err == nil {
+			baseLen := len(act.events)
+			events, deltaComplete, _, hasPartial, readErr := parseAlertHistoryReader(br, f, act.events)
+			if readErr == nil && !hasPartial && act.offset+deltaComplete >= size {
+				act.events = events
+				act.fileInfo = fi
+				act.offset += deltaComplete
+				act.size = act.offset
+				act.mtime = mtime
+				act.head64 = headBuf
+				act.headN = headN
+				act.hasPartial = false
+				return act.events, nil
+			}
+			// Partial trailing line, concurrent shrink, or read error: restore slice length and fall back to full re-read.
+			act.events = act.events[:baseLen]
 		}
 	}
-	return true
+
+	// Fallback: full re-read (first load, truncation, rotation, identity/head64 mismatch,
+	// same-size in-place rewrite, or partial trailing line).
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		alertHistoryCache.active = activeAlertHistoryState{}
+		return nil, nil
+	}
+	events, completeBytes, trailing, hasPartial, readErr := parseAlertHistoryReader(br, f, nil)
+	if readErr != nil {
+		alertHistoryCache.active = activeAlertHistoryState{}
+		return events, trailing
+	}
+	act.valid = !hasPartial
+	act.path = histPath
+	act.fileInfo = fi
+	act.offset = completeBytes
+	act.size = size
+	act.mtime = mtime
+	act.head64 = headBuf
+	act.headN = headN
+	act.hasPartial = hasPartial
+	act.events = events
+	return events, trailing
+}
+
+func appendAlertHistoryCutoff(out []TuiAlertItem, items []TuiAlertItem, cutoff float64, shortLocal string) []TuiAlertItem {
+	for _, ev := range items {
+		if ev.Time >= cutoff {
+			if ev.Host == "" {
+				ev.Host = shortLocal
+			}
+			out = append(out, ev)
+		}
+	}
+	return out
 }
 
 func loadLocalAlertHistoryCached(cutoff float64, shortLocal string) []TuiAlertItem {
@@ -112,36 +248,75 @@ func loadLocalAlertHistoryCached(cutoff float64, shortLocal string) []TuiAlertIt
 		return hist
 	}
 	histPath := HistoryFile
-	stamps := currentHistoryFileStamps(histPath)
+	files := historyFiles(histPath)
+	useMtimeSkip := cutoff > 0 && math.Abs(nowFn()-float64(time.Now().Unix())) < 300
+
 	alertHistoryCache.mu.Lock()
 	defer alertHistoryCache.mu.Unlock()
-	if alertHistoryCache.loaded && alertHistoryCache.histPath == histPath &&
-		sameHistoryFileStamps(alertHistoryCache.stamps, stamps) &&
-		cutoff >= alertHistoryCache.minCutoff {
-		var out []TuiAlertItem
-		for _, ev := range alertHistoryCache.events {
-			if ev.Time >= cutoff {
-				if ev.Host == "" {
-					ev.Host = shortLocal
-				}
-				out = append(out, ev)
-			}
-		}
-		return out
+
+	if !alertHistoryCache.loaded || alertHistoryCache.histPath != histPath {
+		alertHistoryCache.histPath = histPath
+		alertHistoryCache.loaded = true
+		alertHistoryCache.archives = make(map[string]alertHistoryArchiveEntry)
+		alertHistoryCache.active = activeAlertHistoryState{}
 	}
-	var all []TuiAlertItem
-	eachHistoryFiltered(cutoff, "", [][]byte{[]byte(`"alert`)}, func(e map[string]any) {
-		if item, ok := alertHistoryItemFromMap(e, shortLocal); ok {
-			all = append(all, item)
+
+	var out []TuiAlertItem
+	seenArchive := make(map[string]struct{}, len(files))
+	sawActive := false
+
+	for _, name := range files {
+		if name == histPath {
+			sawActive = true
+			events, trailing := loadActiveAlertHistoryLocked(histPath)
+			out = appendAlertHistoryCutoff(out, events, cutoff, shortLocal)
+			if len(trailing) > 0 {
+				out = appendAlertHistoryCutoff(out, trailing, cutoff, shortLocal)
+			}
+			continue
 		}
-	})
-	alertHistoryCache.histPath = histPath
-	alertHistoryCache.stamps = stamps
-	alertHistoryCache.minCutoff = cutoff
-	alertHistoryCache.loaded = true
-	alertHistoryCache.events = all
-	out := make([]TuiAlertItem, len(all))
-	copy(out, all)
+		seenArchive[name] = struct{}{}
+		fi, err := os.Stat(name)
+		if err != nil {
+			delete(alertHistoryCache.archives, name)
+			continue
+		}
+		if useMtimeSkip && float64(fi.ModTime().Unix())+60 < cutoff {
+			continue
+		}
+		size := fi.Size()
+		mtime := fi.ModTime().UnixNano()
+		entry, hit := alertHistoryCache.archives[name]
+		if !hit || entry.size != size || entry.mtime != mtime {
+			rc, err := openHistoryFile(name)
+			if err != nil {
+				delete(alertHistoryCache.archives, name)
+				continue
+			}
+			br := ensureAlertHistoryReaderLocked()
+			events, _, trailing, _, _ := parseAlertHistoryReader(br, rc, nil)
+			_ = rc.Close()
+			if len(trailing) > 0 {
+				events = append(events, trailing...)
+			}
+			entry = alertHistoryArchiveEntry{
+				size:   size,
+				mtime:  mtime,
+				events: events,
+			}
+			alertHistoryCache.archives[name] = entry
+		}
+		out = appendAlertHistoryCutoff(out, entry.events, cutoff, shortLocal)
+	}
+
+	if !sawActive {
+		alertHistoryCache.active = activeAlertHistoryState{}
+	}
+	for k := range alertHistoryCache.archives {
+		if _, ok := seenArchive[k]; !ok {
+			delete(alertHistoryCache.archives, k)
+		}
+	}
 	return out
 }
 
