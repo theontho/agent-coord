@@ -108,6 +108,21 @@ type pendingJob struct {
 
 type lowKey struct{ ID, Resource string }
 
+type memEstCacheEntry struct {
+	ptr  *sizeSample
+	n    int
+	last sizeSample
+	est  sizeEstimate
+}
+
+type cpuEstCacheEntry struct {
+	ptr   *sizeSample
+	n     int
+	last  sizeSample
+	claim float64
+	ok    bool
+}
+
 // Coordinator holds all state, guarded by one lock; saved to the state file
 // on every change.
 type Coordinator struct {
@@ -165,10 +180,13 @@ type Coordinator struct {
 	peaksAt   float64 // when peaks last marked the state for saving
 
 	// Liveness of exit-watched holders (exitwatch.go): pid -> last check.
-	aliveAt  map[int]aliveMark
-	exitGen  atomic.Int64     // bumped by every exit notification
-	seedPeak map[string]bool  // restored leases with no saved memory peak (#41)
-	oomKills map[string]int64 // largest oom_kill count seen per lease
+	aliveAt       map[int]aliveMark
+	exitGen       atomic.Int64 // bumped by fallback/test full exit invalidations
+	exitedMu      sync.Mutex
+	exitedPIDs    map[int]struct{}
+	hasExitedPIDs atomic.Bool
+	seedPeak      map[string]bool  // restored leases with no saved memory peak (#41)
+	oomKills      map[string]int64 // largest oom_kill count seen per lease
 
 	vms          []VM
 	busy         float64 // cores busy host-wide (smoothed)
@@ -176,24 +194,79 @@ type Coordinator struct {
 	memorySample memorySample
 	cpuPSI       *float64
 
-	tel           map[string]*telemetry
-	telGroups     map[string]map[string]bool
-	telFoundAt    map[string]float64
-	gpuAt         float64
-	bedside       BedsideSource
-	bedsideProcAt float64
+	tel                 map[string]*telemetry
+	telGroups           map[string]map[string]bool
+	telFoundAt          map[string]float64
+	gpuAt               float64
+	bedside             BedsideSource
+	bedsideProcAt       float64
+	bedsideProcInFlight atomic.Bool
 
 	pending   []pendingJob
 	jobsMonth string
 
-	samples      map[runKey][]float64 // nil until loaded (learned.go)
-	peakSamples  map[runKey][]sizeSample
-	coresSamples map[runKey][]sizeSample
-	lastRun      map[runKey]float64 // time of each key's newest run
-	learnedFile  string             // the saved summary (learned.json)
-	learnedTo    float64            // newest history event folded in
-	learnedDirty bool
-	learnedAt    time.Time // last saved
+	samples         map[runKey][]float64 // nil until loaded (learned.go)
+	peakSamples     map[runKey][]sizeSample
+	coresSamples    map[runKey][]sizeSample
+	lastRun         map[runKey]float64 // time of each key's newest run
+	learnedFile     string             // the saved summary (learned.json)
+	learnedTo       float64            // newest history event folded in
+	learnedDirty    bool
+	learnedAt       time.Time // last saved
+	learnedWriteMu  sync.Mutex
+	learnedSaving   bool
+	allLabelsMedian float64
+	allLabelsValid  bool
+	allLabelsHas    bool
+	memEstCache     map[runKey]memEstCacheEntry
+	cpuEstCache     map[runKey]cpuEstCacheEntry
+
+	// Read-only RPC fast-path and cached planLine / snapshot state.
+	stateGen          uint64
+	lastAdmitGen      uint64
+	lastAdmitAt       float64
+	lastAdmitBusy     float64
+	lastAdmitHasAvail bool
+	lastAdmitAvail    int64
+	lastAdmitCores    float64
+	lastAdmitMem      int64
+	hasAdmitted       bool
+
+	planCache           map[*Lease]Planned
+	planCacheGen        uint64
+	planCacheSec        int64
+	planCacheBusy       float64
+	planCacheHasAvail   bool
+	planCacheAvail      int64
+	planCacheCores      float64
+	planCacheMem        int64
+	planCacheQueueLen   int
+	planCacheHead       *Lease
+	planCacheLeaseLen   int
+	planCacheFirstLease *Lease
+	planCacheLastLease  *Lease
+
+	roSnap         *leaseSnapshot
+	roSnapGen      uint64
+	roSnapAt       float64
+	roSnapSec      int64
+	roSnapBusy     float64
+	roSnapHasAvail bool
+	roSnapAvail    int64
+	roSnapCores    float64
+	roSnapMem      int64
+	roSnapLeaseLen int
+	roSnapFirst    *Lease
+	roSnapLast     *Lease
+
+	// Async history zstd rotation (coalesce mode).
+	rotMu sync.Mutex
+	rotWG sync.WaitGroup
+
+	// Port allocation cursor & short-TTL externally-busy base cache (ports.go).
+	portCursor    int
+	portPoolCfg   PortConfig
+	busyPortBases map[int]float64
 
 	// Learned sizes and measured disk growth (sizing.go).
 	diskSamples map[runKey]map[string][]sizeSample // disk growth per mount
@@ -540,6 +613,87 @@ func (c *Coordinator) Prime(s Sample) {
 	c.cpuPSI = s.CPUPSI
 	c.pressure = s.Pressure
 	c.busy = s.Busy
+	c.stateGen++
+}
+
+func (c *Coordinator) recordAdmitState() {
+	cores, mem := c.capacity()
+	c.lastAdmitGen = c.stateGen
+	c.lastAdmitAt = c.now()
+	c.lastAdmitBusy = c.busy
+	c.lastAdmitHasAvail = c.available != nil
+	if c.available != nil {
+		c.lastAdmitAvail = *c.available
+	} else {
+		c.lastAdmitAvail = 0
+	}
+	c.lastAdmitCores = cores
+	c.lastAdmitMem = mem
+	c.hasAdmitted = true
+}
+
+func (c *Coordinator) admitStateFresh(now float64) bool {
+	if !c.hasAdmitted || c.stateGen != c.lastAdmitGen || c.busy != c.lastAdmitBusy {
+		return false
+	}
+	if (c.available != nil) != c.lastAdmitHasAvail {
+		return false
+	}
+	if c.available != nil && *c.available != c.lastAdmitAvail {
+		return false
+	}
+	if now != c.lastAdmitAt && !(c.coalesce && math.Floor(now) == math.Floor(c.lastAdmitAt)) {
+		return false
+	}
+	cores, mem := c.capacity()
+	return cores == c.lastAdmitCores && mem == c.lastAdmitMem
+}
+
+// roSnapshot returns a cached leaseSnapshot for read-only ops (poll) when
+// neither state nor measurements nor clock bucket changed.
+func (c *Coordinator) roSnapshot() *leaseSnapshot {
+	now := c.now()
+	sec := int64(math.Floor(now))
+	cores, mem := c.capacity()
+	hasAvail := c.available != nil
+	var avail int64
+	if hasAvail {
+		avail = *c.available
+	}
+	nLeases := len(c.State.Leases)
+	var first, last *Lease
+	if nLeases > 0 {
+		first, last = c.State.Leases[0], c.State.Leases[nLeases-1]
+	}
+	timeOK := now == c.roSnapAt || (c.coalesce && sec == c.roSnapSec)
+	if c.roSnap != nil &&
+		c.roSnapGen == c.stateGen &&
+		timeOK &&
+		c.roSnapBusy == c.busy &&
+		c.roSnapHasAvail == hasAvail &&
+		c.roSnapAvail == avail &&
+		c.roSnapCores == cores &&
+		c.roSnapMem == mem &&
+		c.roSnapLeaseLen == nLeases &&
+		c.roSnapFirst == first &&
+		c.roSnapLast == last {
+		return c.roSnap
+	}
+	ac := newAdmitCache()
+	s := ac.snapshot(c)
+	c.roSnap = s
+	c.roSnapGen = c.stateGen
+	c.roSnapAt = now
+	c.roSnapSec = sec
+	c.roSnapBusy = c.busy
+	c.roSnapHasAvail = hasAvail
+	c.roSnapAvail = avail
+	c.roSnapCores = cores
+	c.roSnapMem = mem
+	c.roSnapLeaseLen = nLeases
+	c.roSnapFirst = first
+	c.roSnapLast = last
+	return s
 }
 
 // -- persistence and housekeeping
@@ -573,22 +727,27 @@ func (c *Coordinator) snapshot() []byte {
 	return serialized
 }
 
-// stage encodes a dirty state for the writer and returns its sequence
-// number, 0 when nothing is new (caller holds c.mu; the service only).
+// stage encodes a dirty state and sidefiles for the writer and returns its
+// sequence number, 0 when nothing is new (caller holds c.mu; the service only).
 func (c *Coordinator) stage() int64 {
 	if c.memoryOnly || !c.dirty {
 		return 0
 	}
 	c.dirty, c.mustFlush = false, false
-	data := c.snapshot()
-	if data == nil {
+	side := c.stageSideFiles()
+	serialized, err := c.encodeState()
+	var data []byte
+	if err == nil && !bytes.Equal(serialized, c.saved) {
+		data = serialized
+		c.saved = data // what was last staged, in the service
+	}
+	if data == nil && side.empty() {
 		return 0
 	}
-	c.saved = data // what was last staged, in the service
-	return c.writer.offer(data)
+	return c.writer.offerBatch(data, side)
 }
 
-// flushState writes a dirty state now (outside c.mu while writing).
+// flushState writes a dirty state and staged sidefiles now (outside c.mu while writing).
 func (c *Coordinator) flushState() {
 	if c.memoryOnly {
 		return
@@ -596,31 +755,54 @@ func (c *Coordinator) flushState() {
 	c.mu.Lock()
 	seq := c.stage()
 	c.mu.Unlock()
-	c.writer.flush(seq, c.writeState)
+	c.writer.flushBatch(seq, c.writeState, c.writeSideBatch)
 }
 
-// stateWriter writes staged states one at a time, newest first: a request
-// that waited while another wrote usually finds its state already written
-// (group commit), and a write never holds the coordinator's lock.
+// stateWriter writes staged states and sidefiles one at a time, newest first:
+// a request that waited while another wrote usually finds its state already
+// written (group commit), and a write never holds the coordinator's lock.
 type stateWriter struct {
-	mu      sync.Mutex // guards pending and staged
-	pending []byte
-	staged  int64
-	wmu     sync.Mutex // held across a write; guards written
-	written int64
+	mu            sync.Mutex // guards pending fields and staged
+	pending       []byte
+	pendingAgents []byte
+	pendingMsgs   []byte
+	pendingAppend [][]byte
+	staged        int64
+	wmu           sync.Mutex // held across a write; guards written
+	written       int64
 }
 
 func (w *stateWriter) offer(data []byte) int64 {
+	return w.offerBatch(data, sideWriteBatch{})
+}
+
+func (w *stateWriter) offerBatch(data []byte, side sideWriteBatch) int64 {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.staged++
-	w.pending = data
+	if data != nil {
+		w.pending = data
+	}
+	if side.agents != nil {
+		w.pendingAgents = side.agents
+	}
+	if side.msgRewrite != nil {
+		w.pendingMsgs = side.msgRewrite
+		w.pendingAppend = nil
+	}
+	if len(side.msgAppends) > 0 {
+		w.pendingAppend = append(w.pendingAppend, side.msgAppends...)
+	}
 	return w.staged
 }
 
 // flush returns once the state staged as seq (or a newer one) is written,
 // or its write failed; seq 0 retries what is staged and unwritten.
 func (w *stateWriter) flush(seq int64, write func([]byte) bool) {
+	w.flushBatch(seq, write, nil)
+}
+
+func (w *stateWriter) flushBatch(seq int64, write func([]byte) bool, writeSide func(sideWriteBatch)) {
 	w.wmu.Lock()
 	defer w.wmu.Unlock()
 	if seq != 0 && w.written >= seq {
@@ -628,8 +810,25 @@ func (w *stateWriter) flush(seq int64, write func([]byte) bool) {
 	}
 	w.mu.Lock()
 	data, staged := w.pending, w.staged
+	side := sideWriteBatch{
+		agents:     w.pendingAgents,
+		msgRewrite: w.pendingMsgs,
+		msgAppends: w.pendingAppend,
+	}
+	w.pendingAgents = nil
+	w.pendingMsgs = nil
+	w.pendingAppend = nil
 	w.mu.Unlock()
-	if staged <= w.written || data == nil {
+	if staged <= w.written && data == nil && side.empty() {
+		return
+	}
+	if writeSide != nil && !side.empty() {
+		writeSide(side)
+	}
+	if data == nil {
+		if staged > w.written {
+			w.written = staged
+		}
 		return
 	}
 	if write(data) {
@@ -771,11 +970,96 @@ func (c *Coordinator) appendHistory(e map[string]any) {
 	}
 	line, err := json.Marshal(e)
 	if err == nil {
-		err = appendRotated(c.historyFile, line)
+		if c.coalesce {
+			err = c.appendRotatedAsync(c.historyFile, line)
+		} else {
+			err = appendRotated(c.historyFile, line)
+		}
 	}
 	if err != nil {
 		c.stderr("agent-coord: history: %v", err)
 	}
+}
+
+// appendRotatedAsync rotates path by renaming under c.mu (microseconds) and
+// zstd-compressing the rotated segment asynchronously off c.mu.
+func (c *Coordinator) appendRotatedAsync(path string, line []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	if st, err := os.Stat(path); err == nil && st.Size() >= HistoryMaxBytes && HistoryKeep > 0 {
+		for n := HistoryKeep; n >= 2; n-- {
+			src, ext := findRotatedSlot(path, n-1)
+			if src == "" {
+				continue
+			}
+			removeOtherRotatedExts(path, n, ext)
+			if err := os.Rename(src, fmt.Sprintf("%s.%d%s", path, n, ext)); err != nil {
+				return err
+			}
+		}
+		removeOtherRotatedExts(path, 1, "")
+		slot1 := path + ".1"
+		if err := os.Rename(path, slot1); err != nil {
+			return err
+		}
+		origMtime := st.ModTime()
+		origInfo, statErr := os.Stat(slot1)
+		if statErr == nil {
+			c.rotWG.Add(1)
+			go func() {
+				defer c.rotWG.Done()
+				c.compressRotatedSlotAsync(path, origMtime, origInfo)
+			}()
+		}
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = f.Write(append(line, '\n'))
+	return err
+}
+
+func (c *Coordinator) compressRotatedSlotAsync(path string, origMtime time.Time, origInfo os.FileInfo) {
+	c.rotMu.Lock()
+	defer c.rotMu.Unlock()
+	// Locate the uncompressed file matching origInfo across slots 1..HistoryKeep.
+	var srcPath string
+	for n := 1; n <= HistoryKeep; n++ {
+		cand := fmt.Sprintf("%s.%d", path, n)
+		if st, err := os.Stat(cand); err == nil && os.SameFile(st, origInfo) {
+			srcPath = cand
+			break
+		}
+	}
+	if srcPath == "" {
+		return
+	}
+	tmpZst := fmt.Sprintf("%s.zst.async.%d.tmp", path, time.Now().UnixNano())
+	if err := compressFileZstd(srcPath, tmpZst); err != nil {
+		_ = os.Remove(tmpZst)
+		return
+	}
+	_ = os.Chtimes(tmpZst, origMtime, origMtime)
+
+	// Re-verify which slot holds origInfo under c.mu before swapping .N -> .N.zst.
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for n := 1; n <= HistoryKeep; n++ {
+		cand := fmt.Sprintf("%s.%d", path, n)
+		if st, err := os.Stat(cand); err == nil && os.SameFile(st, origInfo) {
+			dst := fmt.Sprintf("%s.%d.zst", path, n)
+			if err := os.Rename(tmpZst, dst); err == nil {
+				removeOtherRotatedExts(path, n, ".zst")
+				_ = os.Remove(cand)
+				return
+			}
+			break
+		}
+	}
+	_ = os.Remove(tmpZst)
 }
 
 // appendRotated appends a line to path, rotating it at HistoryMaxBytes and
@@ -1312,11 +1596,43 @@ func (c *Coordinator) peaks(leaseID string) map[string]any {
 	return out
 }
 
+// notePIDExited records that pid exited so only its liveness cache entry is
+// invalidated instead of wiping all watched PIDs. pid <= 0 falls back to a
+// full generation bump.
+func (c *Coordinator) notePIDExited(pid int) {
+	if pid <= 0 {
+		c.exitGen.Add(1)
+		return
+	}
+	c.exitedMu.Lock()
+	if c.exitedPIDs == nil {
+		c.exitedPIDs = map[int]struct{}{}
+	}
+	c.exitedPIDs[pid] = struct{}{}
+	c.hasExitedPIDs.Store(true)
+	c.exitedMu.Unlock()
+}
+
+// drainExitedPIDs removes any exited PIDs from c.aliveAt (caller holds c.mu).
+func (c *Coordinator) drainExitedPIDs() {
+	if !c.hasExitedPIDs.Load() {
+		return
+	}
+	c.exitedMu.Lock()
+	for pid := range c.exitedPIDs {
+		delete(c.aliveAt, pid)
+		delete(c.exitedPIDs, pid)
+	}
+	c.hasExitedPIDs.Store(false)
+	c.exitedMu.Unlock()
+}
+
 // holderAlive says whether pid is still the process recorded as a holder:
 // alive and, when its start time was recorded, started then (a reused PID,
 // even another user's, is not the holder). Older state has no start time
 // and keeps the plain check.
 func (c *Coordinator) holderAlive(pid int, start string) bool {
+	c.drainExitedPIDs()
 	watched, isWatched := c.exitWatched[pid]
 	isWatched = isWatched && watched == start
 	gen := c.exitGen.Load()
@@ -1351,15 +1667,16 @@ func (c *Coordinator) pidStart(pid int) string {
 }
 
 func (c *Coordinator) prune() bool {
+	c.drainExitedPIDs()
 	changed := false
 	now := c.now()
-	for _, key := range []string{"leases", "queue"} {
-		list := &c.State.Leases
-		if key == "queue" {
-			list = &c.State.Queue
+	for _, isLease := range []bool{true, false} {
+		list := &c.State.Queue
+		if isLease {
+			list = &c.State.Leases
 		}
-		live := []*Lease{}
-		for _, x := range *list {
+		var live []*Lease
+		for i, x := range *list {
 			managed := x.RunUnit != ""
 			if managed && x.MissingSince == nil && !c.holderAlive(x.PID, x.PIDStart) {
 				for _, name := range sortedKeys(x.PhaseLocks) {
@@ -1375,28 +1692,40 @@ func (c *Coordinator) prune() bool {
 			if x.MissingSince != nil {
 				missing = *x.MissingSince
 			}
+			keep := false
 			if tracked && now-missing < RestartGrace {
-				live = append(live, x)
+				keep = true
 			} else if !tracked && c.holderAlive(x.PID, x.PIDStart) {
-				live = append(live, x)
+				keep = true
 			} else if !tracked && c.orphan(x, now) {
-				live = append(live, x)
+				keep = true
 				changed = true
-			} else {
-				why := "process exited"
-				if tracked {
-					why = "registration inactive"
-				}
-				if key == "leases" {
-					for _, name := range x.Locks {
-						c.coolSlots(x, name, "holder died")
-					}
-				}
-				c.logEnd(x, key == "leases", map[string]any{"why": why})
 			}
+			if keep {
+				if live != nil {
+					live = append(live, x)
+				}
+				continue
+			}
+			if live == nil {
+				live = make([]*Lease, i, len(*list)-1)
+				copy(live, (*list)[:i])
+			}
+			why := "process exited"
+			if tracked {
+				why = "registration inactive"
+			}
+			if isLease {
+				for _, name := range x.Locks {
+					c.coolSlots(x, name, "holder died")
+				}
+			}
+			c.logEnd(x, isLease, map[string]any{"why": why})
 		}
-		changed = changed || len(live) != len(*list)
-		*list = live
+		if live != nil {
+			*list = live
+			changed = true
+		}
 	}
 	if c.pruneWatchers(now) {
 		changed = true
@@ -1415,18 +1744,21 @@ func (c *Coordinator) prune() bool {
 			}
 		}
 	}
-	if c.pruneCooling(now) {
+	if len(c.State.Cooling) > 0 && c.pruneCooling(now) {
 		changed = true
 	}
-	if c.pruneSlotCooling(now) {
+	if len(c.State.SlotCooling) > 0 && c.pruneSlotCooling(now) {
 		changed = true
 	}
-	if c.pruneSessions(now) {
+	if len(c.State.Sessions) > 0 && c.pruneSessions(now) {
 		changed = true
 	}
 	if now-c.staleAt >= StaleEvery {
 		c.staleAt = now
 		changed = c.forgetStale(now) || changed
+	}
+	if changed {
+		c.stateGen++
 	}
 	return changed
 }
@@ -1499,10 +1831,21 @@ func (c *Coordinator) forgetStale(now float64) bool {
 		c.State.Messages = append([]*Message{}, c.State.Messages[keep:]...)
 		changed = true
 	}
+	for agent, at := range c.nudgedAt {
+		if now-at >= NudgeEvery {
+			delete(c.nudgedAt, agent)
+		}
+	}
+	if c.compactLockGen("") {
+		changed = true
+	}
 	return changed
 }
 
 func (c *Coordinator) pruneWatchers(now float64) bool {
+	if len(c.State.Watchers) == 0 {
+		return false
+	}
 	live := []*Watcher{}
 	changed := false
 	for _, w := range c.State.Watchers {
@@ -1848,17 +2191,19 @@ func (c *Coordinator) Flush() {
 	if c.memoryOnly {
 		return
 	}
+	c.flushLearned()
 	c.mu.Lock()
 	c.side.agentsAt = time.Time{}
-	c.saveLearned(true)
 	if !c.coalesce {
 		c.save()
 		c.mu.Unlock()
+		c.rotWG.Wait()
 		return
 	}
 	c.dirty = true
 	c.mu.Unlock()
 	c.flushState()
+	c.rotWG.Wait()
 }
 
 // encodeState is the core of the state (leases, queue, inbox positions,

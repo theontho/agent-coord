@@ -15,10 +15,11 @@ type pidfdWatcher struct {
 	ep   int
 	stop int         // eventfd: close
 	fds  map[int]int // pid -> pidfd
-	wake func()
+	byFD map[int]int // pidfd -> pid
+	wake func(pid int)
 }
 
-func newExitWatcher(wake func()) exitWatcher {
+func newExitWatcher(wake func(pid int)) exitWatcher {
 	ep, err := unix.EpollCreate1(unix.EPOLL_CLOEXEC)
 	if err != nil {
 		return nil
@@ -34,7 +35,7 @@ func newExitWatcher(wake func()) exitWatcher {
 		unix.Close(stop)
 		return nil
 	}
-	w := &pidfdWatcher{ep: ep, stop: stop, fds: map[int]int{}, wake: wake}
+	w := &pidfdWatcher{ep: ep, stop: stop, fds: map[int]int{}, byFD: map[int]int{}, wake: wake}
 	go w.loop()
 	return w
 }
@@ -49,17 +50,17 @@ func (w *pidfdWatcher) loop() {
 		if err != nil {
 			return
 		}
-		fired := false
 		for _, e := range events[:n] {
-			if int(e.Fd) == w.stop {
+			fd := int(e.Fd)
+			if fd == w.stop {
 				unix.Close(w.ep)
 				unix.Close(w.stop)
 				return
 			}
-			fired = true
-		}
-		if fired {
-			w.wake()
+			w.mu.Lock()
+			pid := w.byFD[fd]
+			w.mu.Unlock()
+			w.wake(pid)
 		}
 	}
 }
@@ -77,9 +78,11 @@ func (w *pidfdWatcher) watch(pid int) error {
 	}
 	w.mu.Lock()
 	if old, ok := w.fds[pid]; ok {
+		delete(w.byFD, old)
 		unix.Close(old)
 	}
 	w.fds[pid] = fd
+	w.byFD[fd] = pid
 	w.mu.Unlock()
 	return nil
 }
@@ -88,6 +91,7 @@ func (w *pidfdWatcher) unwatch(pid int) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if fd, ok := w.fds[pid]; ok {
+		delete(w.byFD, fd)
 		unix.Close(fd) // closing removes it from the epoll set
 		delete(w.fds, pid)
 	}
@@ -96,6 +100,7 @@ func (w *pidfdWatcher) unwatch(pid int) {
 func (w *pidfdWatcher) close() {
 	w.mu.Lock()
 	for pid, fd := range w.fds {
+		delete(w.byFD, fd)
 		unix.Close(fd)
 		delete(w.fds, pid)
 	}

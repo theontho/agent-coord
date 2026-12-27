@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"os"
@@ -20,19 +21,33 @@ func errorReply(format string, args ...any) reply {
 // (reasons, projections, prunes) may wait for the next coalesced flush.
 var readOnlyOps = []string{"poll", "status", "ping", "check", "why", "agents", "usage", "size"}
 
+func isReadOnlyOp(op string) bool {
+	switch op {
+	case "poll", "status", "ping", "check", "why", "agents", "usage", "size":
+		return true
+	}
+	return false
+}
+
 // Handle answers one request. In the service, a request that changed what
 // must survive a crash (a mutating op, or a grant not yet written) replies
 // only once the state is on disk.
 func (c *Coordinator) Handle(req map[string]any) reply {
+	return c.HandleContext(context.Background(), req)
+}
+
+// HandleContext is Handle with a cancellation context for long-poll waits
+// (cancelled immediately when the client disconnects).
+func (c *Coordinator) HandleContext(ctx context.Context, req map[string]any) reply {
 	out, staged := c.handle(req)
 	if wait := numOr(req, "wait", 0); wait > 0 && req["op"] == "poll" && c.coalesce && out["state"] == "waiting" {
-		if c.awaitChange(getStr(req, "id", ""), math.Min(wait, MaxPollWait)) {
+		if c.awaitChangeCtx(ctx, getStr(req, "id", ""), math.Min(wait, MaxPollWait)) {
 			out, staged = c.handle(req)
 		}
 		out["long_poll"] = true // the client need not sleep before it asks again
 	}
 	if staged != 0 {
-		c.writer.flush(staged, c.writeState)
+		c.writer.flushBatch(staged, c.writeState, c.writeSideBatch)
 	}
 	if c.slotsToClean.Load() {
 		c.cleanDiskSlots()
@@ -47,10 +62,20 @@ const MaxPollWait = 20.0
 // awaitChange waits up to seconds for queued request id to start or go
 // away; false when the service is stopping.
 func (c *Coordinator) awaitChange(id string, seconds float64) bool {
+	return c.awaitChangeCtx(context.Background(), id, seconds)
+}
+
+func (c *Coordinator) awaitChangeCtx(ctx context.Context, id string, seconds float64) bool {
+	if ctx.Err() != nil {
+		return false
+	}
 	c.mu.Lock()
 	queued := false
 	for _, x := range c.State.Queue {
-		queued = queued || x.ID == id
+		if x.ID == id {
+			queued = true
+			break
+		}
 	}
 	if !queued {
 		c.mu.Unlock()
@@ -69,6 +94,8 @@ func (c *Coordinator) awaitChange(id string, seconds float64) bool {
 	case <-woken:
 	case <-timer.C:
 	case <-stopping:
+		return false
+	case <-ctx.Done():
 		return false
 	}
 	return true
@@ -109,15 +136,51 @@ func (c *Coordinator) handle(req map[string]any) (out reply, staged int64) {
 			c.seen(agent, cwd)
 		}
 	}
-	handlers := map[string]func(map[string]any, string) reply{
-		"acquire": c.opAcquire, "watch": c.opWatch, "poll": c.opPoll, "phase": c.opPhase,
-		"release": c.opRelease, "demote": c.opDemote, "notice": c.opNotice, "check": c.opCheck, "lock": c.opLock,
-		"unlock": c.opUnlock, "send": c.opSend, "inbox": c.opInbox, "ping": c.opPing,
-		"agents": c.opAgents, "status": c.opStatus, "ports": c.opPorts, "session": c.opSession, "why": c.opWhy,
-		"disk_pool": c.opDiskPool, "usage": c.opUsage, "size": c.opSize,
-	}
-	handler, ok := handlers[op]
-	if !ok {
+	var handler func(map[string]any, string) reply
+	switch op {
+	case "acquire":
+		handler = c.opAcquire
+	case "watch":
+		handler = c.opWatch
+	case "poll":
+		handler = c.opPoll
+	case "phase":
+		handler = c.opPhase
+	case "release":
+		handler = c.opRelease
+	case "demote":
+		handler = c.opDemote
+	case "notice":
+		handler = c.opNotice
+	case "check":
+		handler = c.opCheck
+	case "lock":
+		handler = c.opLock
+	case "unlock":
+		handler = c.opUnlock
+	case "send":
+		handler = c.opSend
+	case "inbox":
+		handler = c.opInbox
+	case "ping":
+		handler = c.opPing
+	case "agents":
+		handler = c.opAgents
+	case "status":
+		handler = c.opStatus
+	case "ports":
+		handler = c.opPorts
+	case "session":
+		handler = c.opSession
+	case "why":
+		handler = c.opWhy
+	case "disk_pool":
+		handler = c.opDiskPool
+	case "usage":
+		handler = c.opUsage
+	case "size":
+		handler = c.opSize
+	default:
 		return errorReply("unknown op %s", quoteText(op)), 0
 	}
 	warning := ""
@@ -127,19 +190,46 @@ func (c *Coordinator) handle(req map[string]any) (out reply, staged int64) {
 			return errorReply("%s", refuse), 0
 		}
 	}
-	if op == "poll" || op == "status" || op == "phase" || op == "lock" || op == "unlock" {
-		// Lock ops act on what still holds: a lapsed TTL or dead holder first.
-		c.prune()
+	pruneChanged := false
+	prePrune := op == "poll" || op == "status" || op == "phase" || op == "lock" || op == "unlock"
+	skipPrune := op == "ping" || op == "agents" || op == "inbox" || op == "size" || op == "why" || op == "usage"
+	if prePrune {
+		// Lock/poll/status ops act on what still holds: a lapsed TTL or dead holder first.
+		pruneChanged = c.prune()
 	}
 	out = handler(req, agent)
 	if _, has := out["warning"]; warning != "" && !has && out["error"] == nil {
 		out["warning"] = warning
 	}
-	c.prune()
-	c.admit()
-	c.save()
-	c.syncExitWatches()
-	readOnly := (contains(readOnlyOps, op) && !(op == "poll" && (truthy(req["scope_ready"]) || truthy(req["job_pid"])))) || isPeekInbox
+	if !prePrune && !skipPrune {
+		pruneChanged = c.prune()
+	}
+	readOnly := (isReadOnlyOp(op) && !(op == "poll" && (truthy(req["scope_ready"]) || truthy(req["job_pid"])))) || isPeekInbox
+	if !readOnly {
+		if out["error"] == nil {
+			c.stateGen++
+		}
+		if c.admit() {
+			c.stateGen++
+		}
+		c.recordAdmitState()
+		c.save()
+		c.syncExitWatches()
+	} else {
+		now := c.now()
+		if pruneChanged || !c.admitStateFresh(now) {
+			if c.admit() {
+				c.stateGen++
+			}
+			c.recordAdmitState()
+			c.save()
+			if pruneChanged {
+				c.syncExitWatches()
+			}
+		} else if c.side.agentsAt.IsZero() {
+			c.save()
+		}
+	}
 	if c.coalesce && (!readOnly || c.mustFlush) {
 		staged = c.stage()
 	}
@@ -374,9 +464,16 @@ func (c *Coordinator) opAcquire(req map[string]any, agent string) reply {
 		return errorReply("%s", bad)
 	} else if wanted > 0 && !running {
 		// Set aside now (a refusal below leaves it to sweepPorts); freed when the lease ends.
+		// findPorts unlocks c.mu while probing TCP binds, so assign lease.ID after it returns.
 		base, err := c.findPorts(wanted)
 		if err != "" {
 			return errorReply("%s", err)
+		}
+		now = c.now()
+		lease.ID = fmt.Sprintf("L%d", c.State.Next)
+		lease.Asked = now
+		if lease.Scope != "" {
+			lease.Scope = scopeFor(lease)
 		}
 		c.State.Ports = append(c.State.Ports, &PortBlock{Base: base, Count: wanted, Agent: agent, Lease: lease.ID,
 			Cwd: lease.Cwd, Since: round(now, 1)})
@@ -555,7 +652,8 @@ func (c *Coordinator) ticket(id string) reply {
 	}
 	for position, x := range c.State.Queue {
 		if x.ID == id {
-			reason := c.queueReason(x)
+			cache := &admitCache{snap: c.roSnapshot()}
+			reason := c.queueReasonCached(x, cache)
 			if position > 0 {
 				reason = fmt.Sprintf("%d request(s) ahead in line; %s", position, reason)
 			}
@@ -563,7 +661,8 @@ func (c *Coordinator) ticket(id string) reply {
 			if x.ExclusiveMemory {
 				out["exclusive_memory"] = true
 			}
-			for k, v := range expectedFields(c.planLine(c.State.Queue[:position+1])[x], c.now()) {
+			plan := c.planLineCached()
+			for k, v := range expectedFields(plan[x], c.now()) {
 				out[k] = v
 			}
 			return out
@@ -573,7 +672,12 @@ func (c *Coordinator) ticket(id string) reply {
 }
 
 func (c *Coordinator) queueReason(x *Lease) string {
-	for _, reason := range []string{c.blocked(x), x.BackfillReason, x.Reason} {
+	return c.queueReasonCached(x, nil)
+}
+
+func (c *Coordinator) queueReasonCached(x *Lease, cache *admitCache) string {
+	_, blocked := c.whyKindCached(x, "", cache)
+	for _, reason := range []string{blocked, x.BackfillReason, x.Reason} {
 		if reason != "" {
 			return reason
 		}
@@ -858,6 +962,9 @@ func (c *Coordinator) opCheck(req map[string]any, agent string) reply {
 		probe.MinCores, probe.MaxCores = probe.Cores, math.Min(high, c.capacityCores())
 		probe.Elastic = truthy(req["resizable"]) && probe.MaxCores > probe.Cores
 	}
+	if probe.DiskSlotSize > 0 || probe.DiskSlotReq != "" {
+		c.reloadDiskPool()
+	}
 	reason := c.blocked(probe)
 	if reason == "" && len(c.State.Queue) > 0 && !c.mayPass(probe) {
 		reason = probe.BackfillReason
@@ -943,6 +1050,9 @@ func (c *Coordinator) opLock(req map[string]any, agent string) reply {
 	if truthy(req["pid"]) {
 		entry.PID = ptr(int(getFloat(req, "pid", 0)))
 		entry.PIDStart = c.pidStart(*entry.PID)
+		if watched, ok := c.exitWatched[*entry.PID]; ok && watched == entry.PIDStart {
+			c.holderAlive(*entry.PID, entry.PIDStart)
+		}
 	}
 	if truthy(req["ttl"]) {
 		entry.Expires = ptr(now + getFloat(req, "ttl", 0))
@@ -1042,25 +1152,45 @@ func (c *Coordinator) opAgents(_ map[string]any, _ string) reply {
 	sort.SliceStable(names, func(i, j int) bool {
 		return c.State.Agents[names[i]].LastSeen > c.State.Agents[names[j]].LastSeen
 	})
-	agents := []map[string]any{}
+	agents := make([]map[string]any, 0, len(names))
 	for _, name := range names {
-		entry := toMap(c.State.Agents[name])
-		entry["name"] = name
-		agents = append(agents, entry)
+		agents = append(agents, agentSeenToMap(name, c.State.Agents[name]))
 	}
 	return reply{"agents": agents}
 }
 
 func (c *Coordinator) opStatus(_ map[string]any, _ string) reply {
 	c.refreshDelegation()
-	c.pruneWatchers(c.now())
-	c.sweepPorts()
-	cores, mem := c.capacity()
-	usedCores, usedMem := c.usage(nil)
 	now := c.now()
-	measured := func(x *Lease, m map[string]any) map[string]any {
+	if c.pruneWatchers(now) {
+		c.stateGen++
+	}
+	if c.sweepPorts() {
+		c.stateGen++
+	}
+	cache := newAdmitCache()
+	snap := cache.snapshot(c)
+	cores, mem := snap.cores, snap.mem
+	usedCores, usedMem := snap.usedCores, snap.usedMem
+	var measuredMem any
+	if room, over, ok := c.memRoomSnap(snap, nil, nil); ok {
+		var used int64
+		for _, x := range c.State.Leases {
+			used += c.memUse[x.ID]
+		}
+		measuredMem = map[string]any{"used": used, "growth": snap.totalMemGrowth,
+			"margin": int64(MemMargin * float64(c.memTotal())),
+			"free":   max(min(room, over), 0), "overcommit": MemOvercommit}
+	}
+	measured := func(i int, x *Lease, m map[string]any) map[string]any {
 		if use, ok := c.memUse[x.ID]; ok {
-			m["mem_used"], m["mem_peak"], m["mem_growth"] = use, c.memPeak[x.ID], c.growth(x, now)
+			var g int64
+			if snap.memRoomReady && i < len(snap.leaseMemGrowth) {
+				g = snap.leaseMemGrowth[i]
+			} else {
+				g = c.growth(x, now)
+			}
+			m["mem_used"], m["mem_peak"], m["mem_growth"] = use, c.memPeak[x.ID], g
 		}
 		if tel := c.tel[x.ID]; tel != nil {
 			if wa, ok := tel.wattsAvg(); ok && (wa > 0 || tel.WattsNow > 0) {
@@ -1121,28 +1251,17 @@ func (c *Coordinator) opStatus(_ map[string]any, _ string) reply {
 		}
 		return m
 	}
-	var measuredMem any
-	if room, over, ok := c.memRoom(nil); ok {
-		var used, growth int64
-		for _, x := range c.State.Leases {
-			used += c.memUse[x.ID]
-			growth += c.growth(x, now)
-		}
-		measuredMem = map[string]any{"used": used, "growth": growth,
-			"margin": int64(MemMargin * float64(c.memTotal())),
-			"free":   max(min(room, over), 0), "overcommit": MemOvercommit}
-	}
-	projectRows, holdingBack := c.projectRows()
-	leases := []map[string]any{}
-	for _, x := range c.State.Leases {
-		end := c.holderEnd(x, now) // before toMap: it may take a correction step
-		m := toMap(x)
+	projectRows, holdingBack := c.projectRowsCached(cache)
+	leases := make([]map[string]any, 0, len(c.State.Leases))
+	for i, x := range c.State.Leases {
+		end, run, source := c.holderEndWithPred(x, now) // before leaseToMap: it may take a correction step
+		m := leaseToMap(x)
 		c.topology.report(m, x)
-		m["project"] = c.project(x)
+		proj := c.project(x)
+		m["project"] = proj
 		if x.Slice != "" {
-			m["slice_weight"] = sliceWeight(c.weight(c.project(x)))
+			m["slice_weight"] = sliceWeight(c.weight(proj))
 		}
-		run, source := c.holderPrediction(x)
 		m["predicted_run"], m["prediction_source"] = round(run, 1), source
 		m["predicted_end"], m["corrections"] = round(end, 1), x.Corrections
 		if names := holdingBack[x.ID]; len(names) > 0 {
@@ -1156,14 +1275,14 @@ func (c *Coordinator) opStatus(_ map[string]any, _ string) reply {
 		if x.MaxCores > 0 && x.Cores < x.MaxCores && (x.ResizeKind == "preempted" || x.ResizeKind == "idle") {
 			m["shrunk"] = true
 		}
-		leases = append(leases, measured(x, m))
+		leases = append(leases, measured(i, x, m))
 	}
-	queue := []map[string]any{}
-	plan := c.planLine(c.State.Queue)
+	queue := make([]map[string]any, 0, len(c.State.Queue))
+	plan := c.planLineCached()
 	for _, x := range c.State.Queue {
-		m := toMap(x)
+		m := leaseToMap(x)
 		m["project"] = c.project(x)
-		m["reason"] = c.queueReason(x)
+		m["reason"] = c.queueReasonCached(x, cache)
 		for k, v := range expectedFields(plan[x], now) {
 			m[k] = v
 		}
@@ -1227,7 +1346,7 @@ func (c *Coordinator) opStatus(_ map[string]any, _ string) reply {
 		"cooling":        c.activeCooling(),
 		"watchers":       c.State.Watchers,
 		"disks":          disks,
-		"unleased_cores": round(c.unleased(), 1),
+		"unleased_cores": round(snap.outside-snap.vmCores, 1),
 		"busy_cores":     round(c.busy, 1),
 		"available":      available,
 		"service":        serviceMemory(),
@@ -1274,6 +1393,10 @@ func (c *Coordinator) opUsage(_ map[string]any, _ string) reply {
 // keep one below its share while elastic leases are involved), and which
 // projects each such fixed lease holds back.
 func (c *Coordinator) projectRows() ([]map[string]any, map[string][]string) {
+	return c.projectRowsCached(nil)
+}
+
+func (c *Coordinator) projectRowsCached(cache *admitCache) ([]map[string]any, map[string][]string) {
 	projects := c.projects()
 	shares := c.shares(projects)
 	usage, factors := c.projectUsage(), c.fairFactors(projects)
@@ -1287,7 +1410,7 @@ func (c *Coordinator) projectRows() ([]map[string]any, map[string][]string) {
 		for _, x := range entry.waiting {
 			waitingCores += x.Cores
 			if involved && !cpuWait {
-				kind, _ := c.why(x)
+				kind, _ := c.whyKindCached(x, "", cache)
 				cpuWait = isCPUWait(kind)
 			}
 		}

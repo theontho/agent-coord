@@ -30,10 +30,10 @@ func (c *Coordinator) admitPass() bool {
 			head.HeadSince = ptr(c.now())
 			changed = true
 		}
-		kind, reason := c.why(head)
+		kind, reason := c.whyKindCached(head, "", cache)
 		if isCPUWait(kind) && c.preempt(head, nil) {
 			cache.invalidate()
-			kind, reason = c.why(head)
+			kind, reason = c.whyKindCached(head, "", cache)
 			changed = true
 		}
 		if kind == "" && c.topUp(head) {
@@ -56,12 +56,20 @@ func (c *Coordinator) admitPass() bool {
 		}
 		if !head.Nudged && c.now()-head.Asked > NudgeAfter {
 			head.Nudged = true
+			now := c.now()
+			if len(c.nudgedAt) > 64 {
+				for agent, last := range c.nudgedAt {
+					if now-last >= NudgeEvery {
+						delete(c.nudgedAt, agent)
+					}
+				}
+			}
 			more := ""
 			if n := len(c.State.Queue) - 1; n > 0 {
 				more = fmt.Sprintf(" %d more wait behind it.", n)
 			}
 			for _, holder := range c.State.Leases {
-				if last, told := c.nudgedAt[holder.Agent]; told && c.now()-last < NudgeEvery {
+				if last, told := c.nudgedAt[holder.Agent]; told && now-last < NudgeEvery {
 					continue // it knows others wait; status shows who
 				}
 				if holder.IO && c.cpuClaim(holder) < holder.Cores/2 {
@@ -70,10 +78,10 @@ func (c *Coordinator) admitPass() bool {
 				if holder.Elastic {
 					continue // told when it is shrunk instead
 				}
-				c.nudgedAt[holder.Agent] = c.now()
+				c.nudgedAt[holder.Agent] = now
 				c.post("agent-coord", holder.Agent, fmt.Sprintf(
 					"%s has waited %.0f min for %s cores/%s (%s); you hold lease %s (%s).%s",
-					head.Agent, (c.now()-head.Asked)/60, g(head.Cores), human(float64(head.Mem)),
+					head.Agent, (now-head.Asked)/60, g(head.Cores), human(float64(head.Mem)),
 					head.Label, holder.ID, holder.Label, more))
 			}
 			changed = true
@@ -286,6 +294,7 @@ func (c *Coordinator) remember(e map[string]any) {
 		for _, key := range learnKeys(agent, label) {
 			c.lastRun[key] = math.Max(c.lastRun[key], at)
 			c.peakSamples[key] = lastN(append(c.peakSamples[key], sample), MemHistoryKeep)
+			delete(c.memEstCache, key)
 		}
 		return
 	}
@@ -294,6 +303,7 @@ func (c *Coordinator) remember(e map[string]any) {
 		return
 	}
 	c.learnedDirty = true
+	c.allLabelsValid = false
 	memSample, hasMem := endedMemSample(e)
 	cpuSample, hasCPU := endedCPUSample(e)
 	disk := endedDiskSamples(e)
@@ -302,9 +312,11 @@ func (c *Coordinator) remember(e map[string]any) {
 		c.samples[key] = lastN(append(c.samples[key], run), RunsKept)
 		if hasMem {
 			c.peakSamples[key] = lastN(append(c.peakSamples[key], memSample), MemHistoryKeep)
+			delete(c.memEstCache, key)
 		}
 		if hasCPU {
 			c.coresSamples[key] = lastN(append(c.coresSamples[key], cpuSample), CPULearnKeep)
+			delete(c.cpuEstCache, key)
 		}
 		for mount, sample := range disk {
 			if c.diskSamples[key] == nil {
@@ -318,6 +330,7 @@ func (c *Coordinator) remember(e map[string]any) {
 		key := projectKey(project) // sizes a label that gave none (autosize.go)
 		c.lastRun[key] = math.Max(c.lastRun[key], at)
 		c.peakSamples[key] = lastN(append(c.peakSamples[key], memSample), MemHistoryKeep)
+		delete(c.memEstCache, key)
 	}
 	// The project's CPU across all its labels: a fallback for labels with
 	// too few runs of their own (most labels are new; see learnedCores).
@@ -326,6 +339,7 @@ func (c *Coordinator) remember(e map[string]any) {
 		key := projectKey(project)
 		c.lastRun[key] = math.Max(c.lastRun[key], at)
 		c.coresSamples[key] = lastN(append(c.coresSamples[key], cpuSample), CPULearnKeep)
+		delete(c.cpuEstCache, key)
 	}
 }
 
@@ -387,6 +401,37 @@ func granted(x *Lease, def float64) float64 {
 //     runs predict better than the whole history);
 //   - "all-labels": the median of every label's kept runs;
 //   - "default": DefaultExpect.
+//
+// allLabelsMedianRun returns the cached median of all Any-keyed learned runs,
+// computing it lazily when invalidated.
+func (c *Coordinator) allLabelsMedianRun() (float64, bool) {
+	if c.allLabelsValid {
+		return c.allLabelsMedian, c.allLabelsHas
+	}
+	total := 0
+	for key, samples := range c.samples {
+		if key.Any {
+			total += len(samples)
+		}
+	}
+	if total == 0 {
+		c.allLabelsMedian, c.allLabelsHas, c.allLabelsValid = 0, false, true
+		return 0, false
+	}
+	runs := make([]float64, 0, total)
+	for key, samples := range c.samples {
+		if key.Any {
+			runs = append(runs, samples...)
+		}
+	}
+	sort.Float64s(runs)
+	n := len(runs)
+	c.allLabelsMedian = (runs[(n-1)/2] + runs[n/2]) / 2
+	c.allLabelsHas = true
+	c.allLabelsValid = true
+	return c.allLabelsMedian, true
+}
+
 func (c *Coordinator) holderPrediction(x *Lease) (float64, string) {
 	if x.ExpectSource == "explicit" {
 		if x.Expect == 0 {
@@ -398,18 +443,10 @@ func (c *Coordinator) holderPrediction(x *Lease) (float64, string) {
 		return recentMean(runs), "history"
 	}
 	// Label-independent fallback, counting each successful run once.
-	runs := []float64{}
-	for key, samples := range c.samples {
-		if key.Any {
-			runs = append(runs, samples...)
-		}
+	if med, ok := c.allLabelsMedianRun(); ok {
+		return med, "all-labels"
 	}
-	if len(runs) == 0 {
-		return DefaultExpect, "default"
-	}
-	sort.Float64s(runs)
-	n := len(runs)
-	return (runs[(n-1)/2] + runs[n/2]) / 2, "all-labels"
+	return DefaultExpect, "default"
 }
 
 func (c *Coordinator) holderExpect(x *Lease) float64 {
@@ -435,17 +472,25 @@ func corrected(n int) float64 {
 	return sum
 }
 
+// holderEndWithPred returns x's projected end together with its predicted run
+// duration and source, avoiding duplicate holderPrediction calls.
+func (c *Coordinator) holderEndWithPred(x *Lease, now float64) (end, run float64, source string) {
+	run, source = c.holderPrediction(x)
+	end = granted(x, now) + run
+	for end+corrected(x.Corrections) <= now && x.Corrections < maxCorrections {
+		x.Corrections++
+	}
+	return end + corrected(x.Corrections), run, source
+}
+
 // holderEnd is when x is projected to end. A holder that outlives its
 // prediction has it raised in steps (correctionStep) rather than being
 // treated as always about to end; the steps taken are kept on the lease
 // (Corrections), only ever rise while it runs, and go with it when it ends.
 // The next run's prediction learns from this one's real run time instead.
 func (c *Coordinator) holderEnd(x *Lease, now float64) float64 {
-	end := granted(x, now) + c.holderExpect(x)
-	for end+corrected(x.Corrections) <= now && x.Corrections < maxCorrections {
-		x.Corrections++
-	}
-	return end + corrected(x.Corrections)
+	end, _, _ := c.holderEndWithPred(x, now)
+	return end
 }
 
 // maxCorrections bounds the steps (they double, so this is never reached).
@@ -457,8 +502,8 @@ func (c *Coordinator) overdue(x *Lease, now float64) bool {
 }
 
 // leaseSnapshot caches per-pass properties of c.State.Leases that remain
-// invariant across projectedFit/projection/overruns calls until a lease is
-// granted or resized.
+// invariant across whyKindCached/projectedFit/projection/overruns calls until
+// a lease is granted or resized.
 type leaseSnapshot struct {
 	now         float64
 	cores       float64
@@ -473,29 +518,64 @@ type leaseSnapshot struct {
 	footprints  map[string]int64
 	outOfBusy   map[string]bool
 
-	leases          []*Lease
-	leaseIdx        map[*Lease]int
-	leaseMemClaim   []int64
-	leaseCPUClaim   []float64
-	leaseReserved   []float64
-	leaseIO         []bool
-	leaseOutOfBusy  []bool
-	leaseFootprint  []int64
-	leaseHeadroom   []float64
-	overdueHolders  []*Lease
-	totalMemClaim   int64
-	totalGrowth     int64
-	totalIOUsed     float64
-	totalReserved   float64
-	totalNotOnceCPU float64
-	totalCPUClaim   float64
-	maxHeadroom     float64
+	leases                 []*Lease
+	leaseIdx               map[*Lease]int
+	leaseMemClaim          []int64
+	leaseCPUClaim          []float64
+	leaseReserved          []float64
+	leaseIO                []bool
+	leaseOutOfBusy         []bool
+	leaseFootprint         []int64
+	leaseHeadroom          []float64
+	overdueHolders         []*Lease
+	totalMemClaim          int64
+	totalGrowth            int64
+	totalIOUsed            float64
+	totalReserved          float64
+	totalNotOnceCPU        float64
+	totalCPUClaim          float64
+	maxHeadroom            float64
+	maxHeadroomKeeper      *Lease
+	exclusiveHolder        *Lease
+	hasExclusiveLockLeases bool
+	hasGuaranteedLease     bool
+	warmingGrowth          int64
+	usedCores              float64
+	usedMem                int64
+	claimed                float64
+
+	// Lazily populated only when small && hasExclusiveLockLeases.
+	idleBorrowReady bool
+	idleBorrowMap   map[string]bool
 
 	// Lazily populated only when !reserved and measuredMem && available != nil.
 	memRoomReady   bool
 	leaseMemUse    []int64
 	leaseMemGrowth []int64
 	totalMemGrowth int64
+}
+
+func (s *leaseSnapshot) idleBorrow(c *Coordinator) map[string]bool {
+	if s.idleBorrowReady {
+		return s.idleBorrowMap
+	}
+	s.idleBorrowReady = true
+	for _, x := range s.leases {
+		if x.IO || x.Headroom != 0 || x.Reserve || len(x.ExclusiveLocks) == 0 {
+			continue
+		}
+		idle := true
+		for _, name := range x.ExclusiveLocks {
+			idle = idle && c.exclusiveIdle(x, name, s.now)
+		}
+		if idle {
+			if s.idleBorrowMap == nil {
+				s.idleBorrowMap = map[string]bool{}
+			}
+			s.idleBorrowMap[x.ID] = true
+		}
+	}
+	return s.idleBorrowMap
 }
 
 type projCacheEntry struct {
@@ -557,19 +637,29 @@ func (ac *admitCache) snapshot(c *Coordinator) *leaseSnapshot {
 	n := len(leases)
 	cores, mem := c.capacity()
 	now := c.now()
-	vmCores := c.vmCores()
-	vmMem := c.vmMem()
-	once := c.outOfBusy()
-	warmingList := c.warming()
-	var warmingSet map[*Lease]bool
-	if len(warmingList) > 0 {
-		warmingSet = make(map[*Lease]bool, len(warmingList))
-		for _, x := range warmingList {
-			warmingSet[x] = true
+	var vmCores float64
+	var vmMem int64
+	if len(c.vms) > 0 {
+		for _, vm := range c.vmsUnleased() {
+			vmCores += vm.Cores
+			vmMem += vm.Mem
 		}
 	}
+	counted := c.countedOnce()
+	warmingOnce := c.warmingOnceWith(counted, now)
+	var once map[string]bool
+	if len(counted) > 0 || len(warmingOnce) > 0 {
+		once = make(map[string]bool, len(counted)+len(warmingOnce))
+		for id := range counted {
+			once[id] = true
+		}
+		for id := range warmingOnce {
+			once[id] = true
+		}
+	}
+	outerOf := c.nesting()
 	var footprints map[string]int64
-	if c.available != nil {
+	if c.available != nil && n > 0 {
 		footprints = c.measuredMemOf(leases)
 	}
 	s := &leaseSnapshot{
@@ -579,8 +669,8 @@ func (ac *admitCache) snapshot(c *Coordinator) *leaseSnapshot {
 		eps:            c.eps(),
 		vmCores:        vmCores,
 		vmMem:          vmMem,
-		outside:        c.unleased() + vmCores,
-		netBusy:        c.netBusy(nil),
+		outside:        c.unleasedWith(counted, outerOf, vmCores) + vmCores,
+		netBusy:        c.netBusyWith(nil, counted, warmingOnce, outerOf, vmCores),
 		available:      c.available,
 		measuredMem:    c.measuredMem,
 		footprints:     footprints,
@@ -607,8 +697,18 @@ func (ac *admitCache) snapshot(c *Coordinator) *leaseSnapshot {
 		s.leaseHeadroom[i] = x.Headroom
 		s.totalMemClaim += mc
 		s.totalCPUClaim += cc
+		if x.Exclusive && s.exclusiveHolder == nil {
+			s.exclusiveHolder = x
+		}
+		if len(x.ExclusiveLocks) > 0 {
+			s.hasExclusiveLockLeases = true
+		}
+		if !x.IO && (len(x.ExclusiveLocks) > 0 || x.Headroom != 0 || x.Exclusive) {
+			s.hasGuaranteedLease = true
+		}
 		if x.Headroom > s.maxHeadroom {
 			s.maxHeadroom = x.Headroom
+			s.maxHeadroomKeeper = x
 		}
 		if x.IO {
 			s.totalIOUsed += cc
@@ -616,8 +716,11 @@ func (ac *admitCache) snapshot(c *Coordinator) *leaseSnapshot {
 		if !oob {
 			s.totalNotOnceCPU += cc
 		}
+		isWarm := isWarming(x, now)
+		if isWarm && c.available != nil {
+			s.warmingGrowth += max(0, mc-c.footprintOf(x.PID))
+		}
 		if !x.IO {
-			isWarm := warmingSet != nil && warmingSet[x]
 			if isWarm {
 				r := c.cpuNeed(x)
 				s.leaseReserved[i] = r
@@ -636,15 +739,18 @@ func (ac *admitCache) snapshot(c *Coordinator) *leaseSnapshot {
 			s.overdueHolders = append(s.overdueHolders, x)
 		}
 	}
+	s.usedCores = math.Max(s.netBusy, s.totalIOUsed) + s.totalReserved
+	s.usedMem = s.totalMemClaim + s.vmMem
+	s.claimed = s.totalCPUClaim + s.outside
 	if ac != nil {
 		ac.snap = s
 	}
 	return s
 }
 
-func (c *Coordinator) memFitsSnap(s *leaseSnapshot, need int64, ending []*Lease, isEnding []bool) bool {
+func (c *Coordinator) memRoomSnap(s *leaseSnapshot, ending []*Lease, isEnding []bool) (int64, int64, bool) {
 	if !s.measuredMem || s.available == nil {
-		return false
+		return 0, 0, false
 	}
 	if !s.memRoomReady {
 		n := len(s.leases)
@@ -682,7 +788,12 @@ func (c *Coordinator) memFitsSnap(s *leaseSnapshot, need int64, ending []*Lease,
 	room := min(*s.available, total) + freed - growth - ReserveMem - int64(MemMargin*float64(total))
 	sizes += s.vmMem
 	over := int64(MemOvercommit*float64(s.mem)) - sizes
-	return need <= min(room, over)
+	return room, over, true
+}
+
+func (c *Coordinator) memFitsSnap(s *leaseSnapshot, need int64, ending []*Lease, isEnding []bool) bool {
+	room, over, ok := c.memRoomSnap(s, ending, isEnding)
+	return ok && need <= min(room, over)
 }
 
 // projectedFit uses admission's measured CPU, full memory claims, and
@@ -990,7 +1101,7 @@ func (c *Coordinator) backfillCached(head *Lease, cache *admitCache) bool {
 	}
 	for _, req := range candidates {
 		req.BackfillReason, req.BackfillHead, req.ShortPass = "", "", false
-		kind, reason := c.whyKind(req, req.ReasonKind)
+		kind, reason := c.whyKindCached(req, req.ReasonKind, cache)
 		// A backfilled request starts at its MIN: shrink others only for that.
 		req.atMin = true
 		if isCPUWait(kind) && c.preempt(req, func() bool { return c.mayPassCached(req, nil) }) {

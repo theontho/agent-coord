@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -41,7 +42,35 @@ type sampleJSON sizeSample
 // a bump or capped sample is an object with its time.
 func (s sizeSample) MarshalJSON() ([]byte, error) {
 	if !s.Bump && !s.Cap {
+		if !math.IsNaN(s.V) && !math.IsInf(s.V, 0) {
+			abs := math.Abs(s.V)
+			if abs == 0 || (abs >= 1e-6 && abs < 1e21) {
+				return strconv.AppendFloat(make([]byte, 0, 24), s.V, 'f', -1, 64), nil
+			}
+		}
 		return json.Marshal(s.V)
+	}
+	if !math.IsNaN(s.V) && !math.IsInf(s.V, 0) && !math.IsNaN(s.T) && !math.IsInf(s.T, 0) {
+		absV, absT := math.Abs(s.V), math.Abs(s.T)
+		vOK := absV == 0 || (absV >= 1e-6 && absV < 1e21)
+		tOK := absT == 0 || (absT >= 1e-6 && absT < 1e21)
+		if vOK && tOK {
+			buf := make([]byte, 0, 64)
+			buf = append(buf, `{"v":`...)
+			buf = strconv.AppendFloat(buf, s.V, 'f', -1, 64)
+			if s.T != 0 {
+				buf = append(buf, `,"t":`...)
+				buf = strconv.AppendFloat(buf, s.T, 'f', -1, 64)
+			}
+			if s.Bump {
+				buf = append(buf, `,"bump":true`...)
+			}
+			if s.Cap {
+				buf = append(buf, `,"cap":true`...)
+			}
+			buf = append(buf, '}')
+			return buf, nil
+		}
 	}
 	return json.Marshal(sampleJSON(s))
 }
@@ -290,9 +319,62 @@ func (c *Coordinator) memHistory(x *Lease) ([]sizeSample, string) {
 	return samples, from
 }
 
+// learnedFromKey is learnedFrom, also returning the runKey whose slice won.
+func learnedFromKey[T any](samples map[runKey][]T, agent, label string, enough int) (runKey, []T, string) {
+	var someKey runKey
+	var some []T
+	from := ""
+	if k := agentKey(agent, label); len(samples[k]) > 0 {
+		list := samples[k]
+		if len(list) >= enough {
+			return k, list, "label"
+		}
+		someKey, some, from = k, list, "label"
+	}
+	if k := anyKey(label); len(samples[k]) > 0 {
+		list := samples[k]
+		if len(list) >= enough {
+			return k, list, "label"
+		}
+		if len(list) > len(some) {
+			someKey, some, from = k, list, "label"
+		}
+	}
+	if kind := labelKind(label); kind != label {
+		if k := anyKey(kind); len(samples[k]) > 0 {
+			list := samples[k]
+			if len(list) >= enough {
+				return k, list, "similar"
+			}
+			if len(list) > len(some) {
+				someKey, some, from = k, list, "similar"
+			}
+		}
+	}
+	return someKey, some, from
+}
+
 // memEstimate is x's label's learned memory estimate.
 func (c *Coordinator) memEstimate(x *Lease) (sizeEstimate, bool) {
-	return estimateSize(c.memSamples(x), PeakSizingMargin)
+	c.loadSamples()
+	key, samples, _ := learnedFromKey(c.peakSamples, x.Agent, x.Label, MemHistoryRuns)
+	n := len(samples)
+	if n == 0 {
+		return sizeEstimate{}, false
+	}
+	firstPtr, last := &samples[0], samples[n-1]
+	if entry, ok := c.memEstCache[key]; ok && entry.ptr == firstPtr && entry.n == n && entry.last == last {
+		return entry.est, true
+	}
+	est, ok := estimateSize(samples, PeakSizingMargin)
+	if !ok {
+		return sizeEstimate{}, false
+	}
+	if c.memEstCache == nil {
+		c.memEstCache = make(map[runKey]memEstCacheEntry, 32)
+	}
+	c.memEstCache[key] = memEstCacheEntry{ptr: firstPtr, n: n, last: last, est: est}
+	return est, true
 }
 
 // diskEstimate is x's label's learned disk growth estimate on mount.

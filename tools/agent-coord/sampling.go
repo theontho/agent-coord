@@ -170,13 +170,19 @@ func (c *Coordinator) wallTime() time.Time {
 
 // sampleBedsideProcs queries bedside Protocol 4 `p <pids>` on a bounded
 // cadence (~8 s) while active leases exist, aggregating per-PID GPU % and VRAM
-// (col 25 gpu_mem) onto each lease's telemetry.
+// (col 25 gpu_mem) onto each lease's telemetry. In daemon mode (resizeAsync or
+// coalesce), the query runs asynchronously single-flight so a hanging bedside
+// peer never stalls Tick().
 func (c *Coordinator) sampleBedsideProcs(mono float64) {
 	if c.bedside == nil || mono-c.bedsideProcAt < BedsideProcSample {
 		return
 	}
 	snap, ok := c.bedside.LiveSnapshot()
 	if !ok || snap.Stale(c.wallTime()) {
+		return
+	}
+	async := c.resizeAsync || c.coalesce
+	if async && !c.bedsideProcInFlight.CompareAndSwap(false, true) {
 		return
 	}
 	type leaseRef struct {
@@ -190,8 +196,12 @@ func (c *Coordinator) sampleBedsideProcs(mono float64) {
 			active = append(active, leaseRef{x.ID, x.PID})
 		}
 	}
+	stopping := c.stopping
 	c.mu.Unlock()
 	if len(active) == 0 {
+		if async {
+			c.bedsideProcInFlight.Store(false)
+		}
 		return
 	}
 	c.bedsideProcAt = mono
@@ -228,67 +238,90 @@ func (c *Coordinator) sampleBedsideProcs(mono float64) {
 		}
 	}
 	if len(pidList) == 0 {
+		if async {
+			c.bedsideProcInFlight.Store(false)
+		}
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	procs, err := c.bedside.QueryProcs(ctx, pidList)
-	cancel()
-	if err != nil || len(procs) == 0 {
-		return
-	}
+	run := func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		if stopping != nil {
+			go func() {
+				select {
+				case <-stopping:
+					cancel()
+				case <-ctx.Done():
+				}
+			}()
+		}
+		procs, err := c.bedside.QueryProcs(ctx, pidList)
+		cancel()
+		if err != nil || len(procs) == 0 {
+			return
+		}
 
-	vramByLease := map[string]int64{}
-	gpuByLease := map[string]float64{}
-	gpuSeen := map[string]bool{}
-	for _, p := range procs {
-		leaseID, ok := pidOwner[p.PID]
-		if !ok {
-			continue
+		vramByLease := map[string]int64{}
+		gpuByLease := map[string]float64{}
+		gpuSeen := map[string]bool{}
+		for _, p := range procs {
+			leaseID, ok := pidOwner[p.PID]
+			if !ok {
+				continue
+			}
+			if p.GPUMemBytes != nil && *p.GPUMemBytes > 0 {
+				vramByLease[leaseID] += *p.GPUMemBytes
+			}
+			if p.GPUPct != nil {
+				gpuByLease[leaseID] += math.Max(0, *p.GPUPct)
+				gpuSeen[leaseID] = true
+			}
 		}
-		if p.GPUMemBytes != nil && *p.GPUMemBytes > 0 {
-			vramByLease[leaseID] += *p.GPUMemBytes
-		}
-		if p.GPUPct != nil {
-			gpuByLease[leaseID] += math.Max(0, *p.GPUPct)
-			gpuSeen[leaseID] = true
-		}
-	}
 
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	live := map[string]bool{}
-	for _, x := range c.State.Leases {
-		live[x.ID] = true
-	}
-	for _, l := range active {
-		if !live[l.id] {
-			continue
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		live := map[string]bool{}
+		for _, x := range c.State.Leases {
+			live[x.ID] = true
 		}
-		vram := vramByLease[l.id]
-		seen := gpuSeen[l.id]
-		if vram == 0 && !seen {
-			continue
-		}
-		tel := c.tel[l.id]
-		if tel == nil {
-			tel = &telemetry{Groups: map[string]map[string]int64{}}
-			c.tel[l.id] = tel
-		}
-		if vram > tel.PeakVRAMBytes {
-			tel.PeakVRAMBytes = vram
-		}
-		if seen {
-			pct := clamp(gpuByLease[l.id], 0, 100)
-			tel.GPUPctNow = pct
-			tel.HasGPUPctNow = true
-			tel.GPUPctSum += pct
-			tel.GPUPctSamples++
-			if pct > tel.GPUPctPeak {
-				tel.GPUPctPeak = pct
+		for _, l := range active {
+			if !live[l.id] {
+				continue
+			}
+			vram := vramByLease[l.id]
+			seen := gpuSeen[l.id]
+			if vram == 0 && !seen {
+				continue
+			}
+			tel := c.tel[l.id]
+			if tel == nil {
+				tel = &telemetry{Groups: map[string]map[string]int64{}}
+				c.tel[l.id] = tel
+			}
+			if vram > tel.PeakVRAMBytes {
+				tel.PeakVRAMBytes = vram
+			}
+			if seen {
+				pct := clamp(gpuByLease[l.id], 0, 100)
+				tel.GPUPctNow = pct
+				tel.HasGPUPctNow = true
+				tel.GPUPctSum += pct
+				tel.GPUPctSamples++
+				if pct > tel.GPUPctPeak {
+					tel.GPUPctPeak = pct
+				}
 			}
 		}
 	}
+
+	if async {
+		go func() {
+			defer c.bedsideProcInFlight.Store(false)
+			run()
+		}()
+		return
+	}
+	run()
 }
 
 // sampleBedsideEnergy apportions host CPU package power and GPU power from
@@ -784,16 +817,20 @@ func (c *Coordinator) Tick() {
 	if c.capExclusive(c.now()) {
 		changed = true
 	}
+	c.stateGen++
 	if c.admit() {
 		changed = true
+		c.stateGen++
 	}
 	c.syncSlices()
 	if c.rebalance() {
 		changed = true
+		c.stateGen++
 	}
 	if c.checkAlerts(every) {
 		changed = true
 	}
+	c.recordAdmitState()
 	if !changed && now-c.peaksAt >= PeakSaveEvery {
 		// The peaks just sampled ride along with the state (#41).
 		changed = len(c.State.Leases) > 0

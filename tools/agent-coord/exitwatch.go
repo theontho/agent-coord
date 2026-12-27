@@ -18,8 +18,8 @@ type exitWatcher interface {
 // each exit until done is closed.
 func (c *Coordinator) watchExits(done <-chan struct{}) {
 	wake := make(chan struct{}, 1)
-	w := newExitWatcher(func() {
-		c.exitGen.Add(1) // no cached liveness survives an exit
+	w := newExitWatcher(func(pid int) {
+		c.notePIDExited(pid)
 		select {
 		case wake <- struct{}{}:
 		default:

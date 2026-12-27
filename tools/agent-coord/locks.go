@@ -22,8 +22,9 @@ import (
 // lock-delay).
 
 const (
-	DefaultLockDelay = 15.0 // seconds; Consul's default
-	MaxLockDelay     = 60.0 // Chubby's bound
+	DefaultLockDelay    = 15.0 // seconds; Consul's default
+	MaxLockDelay        = 60.0 // Chubby's bound
+	LockGenCompactLimit = 64   // compact inactive LockGen entries into GenFloor above this size
 )
 
 // Cooling is a lock freed uncleanly, held back until Until.
@@ -39,7 +40,63 @@ func (c *Coordinator) nextGen(name string) int64 {
 		c.State.LockGen = map[string]int64{}
 	}
 	c.State.LockGen[name] = max(c.State.LockGen[name], c.State.GenFloor) + 1
-	return c.State.LockGen[name]
+	gen := c.State.LockGen[name]
+	if len(c.State.LockGen) > LockGenCompactLimit {
+		c.compactLockGen(name)
+	}
+	return gen
+}
+
+// compactLockGen folds inactive lock names' generations into GenFloor so
+// ephemeral lock names cannot grow State.LockGen without bound while keeping
+// every future generation strictly monotonic.
+func (c *Coordinator) compactLockGen(keepName string) bool {
+	if len(c.State.LockGen) <= LockGenCompactLimit {
+		return false
+	}
+	active := make(map[string]bool, len(c.State.Locks)+len(c.State.LockSlots)+len(c.State.Cooling)+len(c.State.SlotCooling)+8)
+	if keepName != "" {
+		active[keepName] = true
+	}
+	for name := range c.State.Locks {
+		active[name] = true
+	}
+	for name := range c.State.LockSlots {
+		active[name] = true
+	}
+	for name := range c.State.Cooling {
+		active[name] = true
+	}
+	for name := range c.State.SlotCooling {
+		active[name] = true
+	}
+	if c.config != nil {
+		for name := range c.config.Resources {
+			active[name] = true
+		}
+	}
+	for _, x := range c.State.Leases {
+		for _, name := range x.Locks {
+			active[name] = true
+		}
+	}
+	for _, x := range c.State.Queue {
+		for _, name := range x.Locks {
+			active[name] = true
+		}
+	}
+	changed := false
+	for name, gen := range c.State.LockGen {
+		if active[name] {
+			continue
+		}
+		if gen > c.State.GenFloor {
+			c.State.GenFloor = gen
+		}
+		delete(c.State.LockGen, name)
+		changed = true
+	}
+	return changed
 }
 
 // grantLocks gives each lock a granted lease holds a generation.
@@ -227,7 +284,10 @@ func (c *Coordinator) plainLocks(name string) []*Lock {
 
 // plainLockNames is every name with a plain holder, sorted.
 func (c *Coordinator) plainLockNames() []string {
-	names := map[string]bool{}
+	if len(c.State.Locks) == 0 && len(c.State.LockSlots) == 0 {
+		return nil
+	}
+	names := make(map[string]bool, len(c.State.Locks)+len(c.State.LockSlots))
 	for name := range c.State.Locks {
 		names[name] = true
 	}
@@ -466,6 +526,9 @@ func (c *Coordinator) lockSlot(req map[string]any, agent, name string) reply {
 	if hasPID {
 		entry.PID = ptr(pid)
 		entry.PIDStart = c.pidStart(pid)
+		if watched, ok := c.exitWatched[pid]; ok && watched == entry.PIDStart {
+			c.holderAlive(pid, entry.PIDStart)
+		}
 	}
 	if truthy(req["ttl"]) {
 		entry.Expires = ptr(now + getFloat(req, "ttl", 0))

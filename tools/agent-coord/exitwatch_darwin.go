@@ -13,12 +13,12 @@ type kqueueWatcher struct {
 	mu      sync.Mutex
 	kq      int
 	watched map[int]bool
-	wake    func()
+	wake    func(pid int)
 }
 
 const kqueueStop = 1 // EVFILT_USER ident that ends the loop
 
-func newExitWatcher(wake func()) exitWatcher {
+func newExitWatcher(wake func(pid int)) exitWatcher {
 	kq, err := unix.Kqueue()
 	if err != nil {
 		return nil
@@ -45,16 +45,12 @@ func (w *kqueueWatcher) loop() {
 		if err != nil {
 			return
 		}
-		fired := false
 		for _, e := range events[:n] {
 			if e.Filter == unix.EVFILT_USER {
 				unix.Close(w.kq)
 				return
 			}
-			fired = true
-		}
-		if fired {
-			w.wake()
+			w.wake(int(e.Ident))
 		}
 	}
 }
@@ -65,7 +61,7 @@ func (w *kqueueWatcher) watch(pid int) error {
 	ev.Fflags = unix.NOTE_EXIT
 	if _, err := unix.Kevent(w.kq, []unix.Kevent_t{ev}, nil, nil); err != nil {
 		if err == unix.ESRCH { // already gone
-			w.wake()
+			w.wake(pid)
 		}
 		return err
 	}

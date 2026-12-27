@@ -853,7 +853,6 @@ func (c *Coordinator) pickDiskSlot(req *Lease) (*DiskSlot, string) {
 	if req.DiskSlotSize == 0 && req.DiskSlotReq == "" {
 		return nil, ""
 	}
-	c.reloadDiskPool()
 	pool := c.State.DiskPool
 	if pool == nil || len(pool.Slots) == 0 {
 		return nil, "no disk pool configured"

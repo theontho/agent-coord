@@ -27,6 +27,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -409,9 +410,56 @@ func hasIOCost(disk string) bool {
 	return false
 }
 
+const BlockInfoTTL = 30 * time.Second
+
+type blockInfoCacheKey struct {
+	mount, mountInfo, sysBlock, cgroupRoot string
+}
+
+type blockInfoCacheEntry struct {
+	bi *BlockInfo
+	at time.Time
+}
+
+var (
+	blockInfoCacheMu sync.Mutex
+	blockInfoCache   = map[blockInfoCacheKey]blockInfoCacheEntry{}
+)
+
 // blockInfoForMount returns block device and scheduler details for mount, or
-// nil outside Linux (or when mountinfo cannot be read).
+// nil outside Linux (or when mountinfo cannot be read). Results are cached
+// for BlockInfoTTL.
 func blockInfoForMount(mount string) *BlockInfo {
+	key := blockInfoCacheKey{
+		mount:      mount,
+		mountInfo:  mountInfoPath,
+		sysBlock:   sysBlockRoot,
+		cgroupRoot: CgroupRoot,
+	}
+	now := time.Now()
+	blockInfoCacheMu.Lock()
+	if entry, ok := blockInfoCache[key]; ok && now.Sub(entry.at) < BlockInfoTTL {
+		blockInfoCacheMu.Unlock()
+		return entry.bi
+	}
+	blockInfoCacheMu.Unlock()
+
+	bi := computeBlockInfoForMount(mount)
+
+	blockInfoCacheMu.Lock()
+	if len(blockInfoCache) >= 256 {
+		for k, v := range blockInfoCache {
+			if now.Sub(v.at) >= BlockInfoTTL {
+				delete(blockInfoCache, k)
+			}
+		}
+	}
+	blockInfoCache[key] = blockInfoCacheEntry{bi: bi, at: now}
+	blockInfoCacheMu.Unlock()
+	return bi
+}
+
+func computeBlockInfoForMount(mount string) *BlockInfo {
 	data, err := os.ReadFile(mountInfoPath)
 	if err != nil {
 		return nil
