@@ -872,9 +872,20 @@ func Test10WH_ParseISOAndLcInstantEquivalence(t *testing.T) {
 		{"2024-02-29T23:59:59Z", true, false, "2024-02-29T23:59:59Z"}, // leap year
 		{"2024-02-29 23:59", true, true, "2024-02-29 23:59:00"},       // leap year naive
 		{"  2026-11-24T12:34:56Z  ", true, false, "2026-11-24T12:34:56Z"},
-		{"2026-11-24T12:34:56.789Z", true, false, "2026-11-24T12:34:56Z"},
-		// Invalid dates must be rejected cleanly.
+		{"2026-11-24T12:34:56.789Z", true, false, "2026-11-24T12:34:56.789Z"},
+		{"2026-11-24T12:34:56.123456+00:00", true, false, "2026-11-24T12:34:56.123456Z"},
+		{"2026-11-24T14:34:56.5+02:00", true, false, "2026-11-24T12:34:56.5Z"},
+		{"2026-11-24T05:34:56.000000009-07:00", true, false, "2026-11-24T12:34:56.000000009Z"},
+		{"2026-11-24 12:34:56Z", true, false, "2026-11-24T12:34:56Z"},
+		{"2026-11-24 12:34:56.25-07:00", true, false, "2026-11-24T19:34:56.25Z"},
+		{"2026-11-24 12:34:56.5", true, true, "2026-11-24 12:34:56"},
+		// Invalid dates and malformed fractional/offset formats must be rejected cleanly.
 		{"2025-02-29T12:00:00Z", false, false, ""},
+		{"2025-02-29T12:00:00.5Z", false, false, ""},
+		{"2026-11-24T12:34:56.Z", false, false, ""},
+		{"2026-11-24T12:34:56.1234567890Z", true, false, "2026-11-24T12:34:56.123456789Z"},
+		{"2026-11-24T12:34:56+25:00", false, false, ""},
+		{"2026-11-24T12:34:56+00:60", true, false, "2026-11-24T11:34:56Z"},
 		{"2025-02-29 12:00", false, false, ""},
 		{"2025-02-29 12:00:00", false, false, ""},
 		{"2025-02-29T12:00:00+00:00", false, false, ""},
@@ -915,13 +926,13 @@ func Test10WH_ParseISOAndLcInstantEquivalence(t *testing.T) {
 			}
 			wantSec = int(ref.Unix())
 		} else {
-			ref, err := time.Parse(time.RFC3339, tc.wantUTC)
+			ref, err := time.Parse(time.RFC3339Nano, tc.wantUTC)
 			if err != nil {
 				t.Fatal(err)
 			}
 			wantSec = int(ref.Unix())
-			if tm.Unix() != ref.Unix() {
-				t.Errorf("ParseISO(%q) unix=%d, want %d", tc.in, tm.Unix(), ref.Unix())
+			if tm.Unix() != ref.Unix() || tm.Nanosecond() != ref.Nanosecond() {
+				t.Errorf("ParseISO(%q) = %d.%09d, want %d.%09d", tc.in, tm.Unix(), tm.Nanosecond(), ref.Unix(), ref.Nanosecond())
 			}
 		}
 		if gotSec != wantSec {
@@ -1445,7 +1456,7 @@ func Test10WH_GraphCollectOldGitFallbackAndTransportError(t *testing.T) {
 		args := strings.Join(inv.Args, " ")
 		switch {
 		case inv.Has("--version"):
-			inv.Printf("git version 2.34.1\n") // older than 2.38
+			inv.Printf("git version 2.38.1\n") // supports --write-tree --name-only, not --stdin
 			return 0
 		case inv.Has("fetch"):
 			fetchCalls.Add(1)
@@ -1457,7 +1468,8 @@ func Test10WH_GraphCollectOldGitFallbackAndTransportError(t *testing.T) {
 		case inv.Has("merge-tree"):
 			if inv.Has("--stdin") {
 				stdinMergeCalls.Add(1)
-				return 1
+				fmt.Fprint(inv.Stderr, "error: unknown option `stdin'\n")
+				return 129
 			}
 			singleMergeCalls.Add(1)
 			if strings.Contains(args, "refs/coord/graph/1") && strings.Contains(args, "refs/coord/graph/2") {
@@ -1474,9 +1486,136 @@ func Test10WH_GraphCollectOldGitFallbackAndTransportError(t *testing.T) {
 	if fetchCalls.Load() != 1 {
 		t.Fatalf("fetchCalls = %d on transport error, want 1", fetchCalls.Load())
 	}
-	// Git 2.34.1 must NOT use --stdin and must fall back to single-pair merge-tree.
+	// Git 2.38.1 must NOT use --stdin and must fall back to single-pair merge-tree.
 	if stdinMergeCalls.Load() != 0 || singleMergeCalls.Load() == 0 {
-		t.Fatalf("stdin=%d single=%d on Git 2.34.1", stdinMergeCalls.Load(), singleMergeCalls.Load())
+		t.Fatalf("stdin=%d single=%d on Git 2.38.1", stdinMergeCalls.Load(), singleMergeCalls.Load())
+	}
+}
+
+func Test10WH_GraphCollectRejectsPre238Git(t *testing.T) {
+	c := NewFixture(t)
+	if err := os.MkdirAll(c.DataPath("locks"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	c.WriteFile(c.DataPath("triage.jsonl"),
+		`{"n":1,"title":"PR 1","draft":false,"queue":null,"merge":"CLEAN","labels":[]}`+"\n"+
+			`{"n":2,"title":"PR 2","draft":false,"queue":null,"merge":"CLEAN","labels":[]}`+"\n")
+
+	c.Handle("git", func(inv *Invocation) int {
+		switch {
+		case inv.Has("--version"):
+			inv.Printf("git version 2.34.1\n")
+			return 0
+		case inv.Has("diff") && inv.Has("--name-only"):
+			inv.Printf("common.go\n")
+			return 0
+		case inv.Has("merge-tree"):
+			// Reject --write-tree on old Git just as Git 2.34.1 does.
+			if inv.Has("--write-tree") {
+				fmt.Fprint(inv.Stderr, "usage: git merge-tree <base-tree> <branch1> <branch2>\n")
+				return 129
+			}
+			return 0
+		}
+		return 0
+	})
+
+	res := c.Run(Opts{}, "graph")
+	if res.Code == 0 {
+		t.Fatalf("expected graph command to fail on Git 2.34.1 without --write-tree support, got %+v", res)
+	}
+}
+
+func Test10WH_GraphCollectStdinUsesZeroFlag(t *testing.T) {
+	c := NewFixture(t)
+	if err := os.MkdirAll(c.DataPath("locks"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	c.WriteFile(c.DataPath("triage.jsonl"),
+		`{"n":1,"title":"PR 1","draft":false,"queue":null,"merge":"CLEAN","labels":[]}`+"\n"+
+			`{"n":2,"title":"PR 2","draft":false,"queue":null,"merge":"CLEAN","labels":[]}`+"\n")
+
+	var sawZ, sawStdin atomic.Bool
+	c.Handle("git", func(inv *Invocation) int {
+		switch {
+		case inv.Has("--version"):
+			inv.Printf("git version 2.47.1\n")
+			return 0
+		case inv.Has("diff") && inv.Has("--name-only"):
+			inv.Printf("common.go\n")
+			return 0
+		case inv.Has("merge-tree"):
+			if inv.Has("--stdin") {
+				sawStdin.Store(true)
+				if !inv.Has("-z") {
+					fmt.Fprint(inv.Stderr, "missing -z flag\n")
+					return 1
+				}
+				sawZ.Store(true)
+				inv.Printf("0\x00deadbeef\x00common.go\x00\x00")
+				return 0
+			}
+			return 0
+		}
+		return 0
+	})
+
+	c.Command("graph")
+	if !sawStdin.Load() || !sawZ.Load() {
+		t.Fatalf("expected merge-tree -z --stdin on Git 2.47.1: stdin=%v z=%v", sawStdin.Load(), sawZ.Load())
+	}
+	s, err := state.Load(c.DataPath("state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var g Graph
+	if err := json.Unmarshal(s.Graph, &g); err != nil {
+		t.Fatal(err)
+	}
+	if len(g.Conflicts) != 1 || g.Conflicts[0].A != 1 || g.Conflicts[0].B != 2 {
+		t.Fatalf("conflicts = %+v, want [(1,2)]", g.Conflicts)
+	}
+}
+
+func Test10WH_SessionMetricsPrefilterEdgeCases(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	lo := 1795500000.0
+	hi := lo + 86400.0
+	t1 := IsoFormat(time.Unix(int64(lo+10), 0).UTC())
+	t2 := IsoFormat(time.Unix(int64(lo+70), 0).UTC())
+	t3 := IsoFormat(time.Unix(int64(lo+130), 0).UTC())
+
+	// 1. Malformed complete object with untracked "type" MUST return an error.
+	bad := filepath.Join(dir, "malformed_untracked.jsonl")
+	_ = os.WriteFile(bad, []byte(`{"type":"assistant.message_delta","data":BROKEN}`+"\n"), 0o644)
+	if _, err := sessionMetrics([]efficiencyLocalSession{{ID: "s1", Path: bad}}, nil, lo, hi, 60); err == nil {
+		t.Fatal("expected JSON error for malformed complete object")
+	}
+
+	// 2. Escaped "type" value, escaped "type" key, duplicate "type" keys (last-key-wins), and case-variant key.
+	edge := filepath.Join(dir, "escapes_dups.jsonl")
+	content := strings.Join([]string{
+		// Escaped value: tool\u002eexecution_start (nested "data":{"type":"other"} + escaped value)
+		fmt.Sprintf(`{"type":"tool\u002eexecution_start","timestamp":%q,"data":{"toolName":"read_bash","toolCallId":"e1"}}`, t1),
+		// Escaped key: \u0074ype
+		fmt.Sprintf(`{"\u0074ype":"tool.execution_complete","timestamp":%q,"data":{"toolCallId":"e1"}}`, t2),
+		// Duplicate "type" key where last key is tracked -> MUST be counted!
+		fmt.Sprintf(`{"type":"assistant.message_delta","type":"tool.execution_start","timestamp":%q,"data":{"toolName":"read_bash","toolCallId":"e2"}}`, t2),
+		// Case-variant "Type" key -> MUST be counted!
+		fmt.Sprintf(`{"Type":"tool.execution_complete","timestamp":%q,"data":{"toolCallId":"e2"}}`, t3),
+		// Duplicate "type" key where last key is untracked -> MUST be ignored!
+		fmt.Sprintf(`{"type":"tool.execution_start","type":"assistant.message_delta","timestamp":%q,"data":{"toolName":"read_bash","toolCallId":"e3"}}`, t2),
+		fmt.Sprintf(`{"type":"tool.execution_complete","timestamp":%q,"data":{"toolCallId":"e3"}}`, t3),
+	}, "\n") + "\n"
+	_ = os.WriteFile(edge, []byte(content), 0o644)
+	m, err := sessionMetrics([]efficiencyLocalSession{{ID: "s2", Path: edge}}, nil, lo, hi, 60)
+	if err != nil {
+		t.Fatalf("escapes/duplicates failed: %v", err)
+	}
+	// e1 = 60s, e2 = 60s, e3 ignored -> total 120s.
+	if got := *m["polling_hours"]; math.Abs(got-120.0/3600) > 1e-7 {
+		t.Fatalf("polling_hours = %v, want %v", got, 120.0/3600)
 	}
 }
 

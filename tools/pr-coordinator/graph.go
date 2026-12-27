@@ -110,48 +110,75 @@ func graphFetchChunk(ctx context.Context, chunk []int) {
 	graphFetchChunk(ctx, chunk[mid:])
 }
 
-// graphSupportsMergeTreeStdin reports whether the git binary is >= 2.38 (which
-// introduced `git merge-tree --write-tree --no-messages --stdin`).
-func graphSupportsMergeTreeStdin(ctx context.Context) bool {
+// graphMergeTreeMode inspects `git --version` and reports whether
+// `merge-tree --write-tree --name-only --no-messages -z --stdin` is supported
+// (Git >= 2.39). It returns an error if git reports a version older than 2.38,
+// which lacks `--write-tree`. Unparseable/empty version output falls back to
+// single-pair `--write-tree --name-only`.
+func graphMergeTreeMode(ctx context.Context) (useStdin bool, err error) {
 	code, out := graphRun(ctx, []string{"git", "--version"})
 	if code != 0 {
-		return false
+		return false, nil
 	}
-	return gitVersionAtLeast(out, 2, 38)
+	major, minor, ok := parseGitVersion(out)
+	if !ok {
+		return false, nil
+	}
+	if major < 2 || (major == 2 && minor < 38) {
+		return false, fmt.Errorf("git >= 2.38 required for merge-tree --write-tree (got %d.%d)", major, minor)
+	}
+	return major > 2 || (major == 2 && minor >= 39), nil
 }
 
-func gitVersionAtLeast(versionOut string, minMajor, minMinor int) bool {
+func parseGitVersion(versionOut string) (major, minor int, ok bool) {
 	const prefix = "git version "
 	idx := strings.Index(versionOut, prefix)
 	if idx < 0 {
-		return false
+		return 0, 0, false
 	}
 	rest := versionOut[idx+len(prefix):]
 	fields := strings.Fields(rest)
 	if len(fields) == 0 {
-		return false
+		return 0, 0, false
 	}
 	parts := strings.Split(fields[0], ".")
 	if len(parts) < 2 {
-		return false
+		return 0, 0, false
 	}
-	major, err1 := strconv.Atoi(parts[0])
-	minor, err2 := strconv.Atoi(parts[1])
+	var err1, err2 error
+	major, err1 = strconv.Atoi(parts[0])
+	minor, err2 = strconv.Atoi(parts[1])
 	if err1 != nil || err2 != nil {
-		return false
+		return 0, 0, false
 	}
-	return major > minMajor || (major == minMajor && minor >= minMinor)
+	return major, minor, true
 }
 
 type graphPair struct {
 	a, b int
 }
 
-func graphMergeTreeSingle(ctx context.Context, pair graphPair) *GraphConflict {
-	code, out := graphRun(ctx, graphG("merge-tree", "--write-tree", "--name-only",
-		fmt.Sprintf("refs/coord/graph/%d", pair.a), fmt.Sprintf("refs/coord/graph/%d", pair.b)))
+func graphIsUnsupportedFlag(code int, stderr string) bool {
+	if code == 129 {
+		return true
+	}
+	s := strings.ToLower(stderr)
+	return strings.Contains(s, "unknown option") ||
+		strings.Contains(s, "unrecognized") ||
+		strings.Contains(s, "usage:")
+}
+
+func graphMergeTreeSingle(ctx context.Context, pair graphPair) (*GraphConflict, error) {
+	code, out, stderr := graphRunFull(ctx, graphG("merge-tree", "--write-tree", "--name-only",
+		fmt.Sprintf("refs/coord/graph/%d", pair.a), fmt.Sprintf("refs/coord/graph/%d", pair.b)), "")
+	if code == 0 {
+		return nil, nil
+	}
 	if code != 1 {
-		return nil
+		if graphIsUnsupportedFlag(code, stderr) {
+			return nil, fmt.Errorf("git merge-tree --write-tree unsupported (exit %d): %s", code, strings.TrimSpace(stderr))
+		}
+		return nil, nil
 	}
 	paths := []string{}
 	lines := splitLines(out)
@@ -162,11 +189,11 @@ func graphMergeTreeSingle(ctx context.Context, pair graphPair) *GraphConflict {
 			}
 		}
 	}
-	return &GraphConflict{A: pair.a, B: pair.b, Files: paths[:min(6, len(paths))]}
+	return &GraphConflict{A: pair.a, B: pair.b, Files: paths[:min(6, len(paths))]}, nil
 }
 
 // parseMergeTreeStdinOutput parses the NUL-delimited output of
-// `git merge-tree --write-tree --name-only --no-messages --stdin` for shard.
+// `git merge-tree --write-tree --name-only --no-messages -z --stdin` for shard.
 // Returns (conflicts, true) iff every pair produced a well-formed record.
 func parseMergeTreeStdinOutput(out string, shard []graphPair) ([]GraphConflict, bool) {
 	pos := 0
@@ -217,26 +244,30 @@ func parseMergeTreeStdinOutput(out string, shard []graphPair) ([]GraphConflict, 
 	return conflicts, true
 }
 
-func graphMergeTreeShard(ctx context.Context, shard []graphPair) []GraphConflict {
+func graphMergeTreeShard(ctx context.Context, shard []graphPair) ([]GraphConflict, error) {
 	var in strings.Builder
 	in.Grow(len(shard) * 44)
 	for _, pair := range shard {
 		fmt.Fprintf(&in, "refs/coord/graph/%d refs/coord/graph/%d\n", pair.a, pair.b)
 	}
-	code, out, _ := graphRunFull(ctx, graphG("merge-tree", "--write-tree", "--name-only", "--no-messages", "--stdin"), in.String())
+	code, out, _ := graphRunFull(ctx, graphG("merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", "--stdin"), in.String())
 	if code == 0 {
 		if conflicts, ok := parseMergeTreeStdinOutput(out, shard); ok {
-			return conflicts
+			return conflicts, nil
 		}
 	}
 	// Fallback when a ref is missing or git output didn't match --stdin format.
 	var conflicts []GraphConflict
 	for _, pair := range shard {
-		if c := graphMergeTreeSingle(ctx, pair); c != nil {
+		c, err := graphMergeTreeSingle(ctx, pair)
+		if err != nil {
+			return nil, err
+		}
+		if c != nil {
 			conflicts = append(conflicts, *c)
 		}
 	}
-	return conflicts
+	return conflicts, nil
 }
 
 // graphTriage is the part of a triage.jsonl row the graph shows.
@@ -400,34 +431,48 @@ func graphCollect(ctx context.Context) error {
 
 	conflicts := []GraphConflict{}
 	if len(pairs) > 0 {
-		if graphSupportsMergeTreeStdin(ctx) {
+		useStdin, err := graphMergeTreeMode(ctx)
+		if err != nil {
+			return err
+		}
+		if useStdin {
 			numShards := min(graphWorkers(), max(1, (len(pairs)+7)/8))
 			shardResults := make([][]GraphConflict, numShards)
 			shardSize := (len(pairs) + numShards - 1) / numShards
-			_ = parallel(numShards, numShards, func(si int) error {
+			if err := parallel(numShards, numShards, func(si int) error {
 				lo := si * shardSize
 				if lo >= len(pairs) {
 					return nil
 				}
 				hi := min(lo+shardSize, len(pairs))
-				shardResults[si] = graphMergeTreeShard(ctx, pairs[lo:hi])
-				return nil
-			})
+				var merr error
+				shardResults[si], merr = graphMergeTreeShard(ctx, pairs[lo:hi])
+				return merr
+			}); err != nil {
+				return err
+			}
 			for _, list := range shardResults {
 				conflicts = append(conflicts, list...)
 			}
 		} else if len(pairs) <= 2 {
 			for _, pair := range pairs {
-				if c := graphMergeTreeSingle(ctx, pair); c != nil {
+				c, err := graphMergeTreeSingle(ctx, pair)
+				if err != nil {
+					return err
+				}
+				if c != nil {
 					conflicts = append(conflicts, *c)
 				}
 			}
 		} else {
 			singleResults := make([]*GraphConflict, len(pairs))
-			_ = parallel(len(pairs), min(len(pairs), graphWorkers()), func(i int) error {
-				singleResults[i] = graphMergeTreeSingle(ctx, pairs[i])
-				return nil
-			})
+			if err := parallel(len(pairs), min(len(pairs), graphWorkers()), func(i int) error {
+				var merr error
+				singleResults[i], merr = graphMergeTreeSingle(ctx, pairs[i])
+				return merr
+			}); err != nil {
+				return err
+			}
 			for _, c := range singleResults {
 				if c != nil {
 					conflicts = append(conflicts, *c)

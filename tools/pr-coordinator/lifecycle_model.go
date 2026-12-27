@@ -292,7 +292,7 @@ func newLCHistoryIndex(h *lcHistory) *lcHistoryIndex {
 				continue
 			}
 			m := lmCertExitLogRe.FindStringSubmatch(msg)
-			if m == nil {
+			if m == nil || m[1][0] == '0' {
 				continue
 			}
 			at, ok := lcInstant(item.At)
@@ -318,9 +318,9 @@ func newLCHistoryIndex(h *lcHistory) *lcHistoryIndex {
 
 type lcHistoryCacheKey struct {
 	ptr       weak.Pointer[lcHistory]
-	logData   *state.LogEntry
+	logData   uintptr
 	logLen    int
-	certData  *state.Cert
+	certData  uintptr
 	certLen   int
 	firstLog  state.LogEntry
 	lastLog   state.LogEntry
@@ -345,9 +345,9 @@ func getLCHistoryIndex(h *lcHistory) *lcHistoryIndex {
 	}
 	k := lcHistoryCacheKey{
 		ptr:      weak.Make(h),
-		logData:  unsafe.SliceData(h.Log),
+		logData:  uintptr(unsafe.Pointer(unsafe.SliceData(h.Log))),
 		logLen:   len(h.Log),
-		certData: unsafe.SliceData(h.Certs),
+		certData: uintptr(unsafe.Pointer(unsafe.SliceData(h.Certs))),
 		certLen:  len(h.Certs),
 	}
 	if len(h.Log) > 0 {
@@ -361,7 +361,7 @@ func getLCHistoryIndex(h *lcHistory) *lcHistoryIndex {
 	}
 	lcHistoryCacheMu.Lock()
 	for i := range lcHistoryCacheRing {
-		if lcHistoryCacheRing[i].idx != nil && lcHistoryCacheRing[i].key == k {
+		if lcHistoryCacheRing[i].idx != nil && lcHistoryCacheRing[i].key == k && lcHistoryCacheRing[i].key.ptr.Value() == h {
 			idx := lcHistoryCacheRing[i].idx
 			lcHistoryCacheMu.Unlock()
 			return idx

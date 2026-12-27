@@ -318,7 +318,7 @@ func parseOneJUnitCaseFast(b []byte, i int, intern func([]byte) string) (c junit
 		}
 		break
 	}
-	if i == numStart {
+	if i == numStart || b[numStart] == '+' || (b[numStart] == '0' && i-numStart > 1 && b[numStart+1] >= '0' && b[numStart+1] <= '9') {
 		return c, i, false
 	}
 	sec, err := strconv.ParseFloat(string(b[numStart:i]), 64)

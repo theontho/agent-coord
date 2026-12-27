@@ -119,6 +119,19 @@ func parseCertExitCode(rest []byte) (nonZero bool, ok bool) {
 	return nonZero, true
 }
 
+func certHasMarker(line []byte, markerBytes [][]byte, hasReplacementMarker bool) bool {
+	check := line
+	if hasReplacementMarker && !utf8.Valid(line) {
+		check = []byte(strings.ToValidUTF8(string(line), "\uFFFD"))
+	}
+	for _, mb := range markerBytes {
+		if bytes.Contains(check, mb) {
+			return true
+		}
+	}
+	return false
+}
+
 // certificationEvidence counts certification attempts and busy refusals in
 // cert-*.log files ending in [lo, hi), and returns each PR's certified
 // (sha, start, end) spans and the number of legacy undated exits.
@@ -197,13 +210,8 @@ func certificationEvidence(logdir string, lo, hi float64, markers []string) (map
 			case bytes.HasPrefix(line, certExitPrefix):
 				nonZero, ok := parseCertExitCode(line[len(certExitPrefix):])
 				if !ok {
-					if !refused {
-						for _, mb := range markerBytes {
-							if bytes.Contains(line, mb) {
-								refused = true
-								break
-							}
-						}
+					if !refused && len(markerBytes) > 0 && certHasMarker(line, markerBytes, hasReplacementMarker) {
+						refused = true
 					}
 					continue
 				}
@@ -224,15 +232,8 @@ func certificationEvidence(logdir string, lo, hi float64, markers []string) (map
 				}
 				refused, ended, start = false, 0, 0
 			case !refused && len(markerBytes) > 0:
-				check := line
-				if hasReplacementMarker && !utf8.Valid(line) {
-					check = []byte(strings.ToValidUTF8(string(line), "\uFFFD"))
-				}
-				for _, mb := range markerBytes {
-					if bytes.Contains(check, mb) {
-						refused = true
-						break
-					}
+				if certHasMarker(line, markerBytes, hasReplacementMarker) {
+					refused = true
 				}
 			}
 		}
@@ -411,73 +412,119 @@ var sessionEventKinds = map[string]bool{"tool.execution_start": true, "tool.exec
 	"assistant.turn_start": true, "user.message": true, "system.notification": true}
 
 var (
-	evTypeKeyBytes    = []byte(`"type"`)
-	evToolStartBytes  = []byte(`"tool.execution_start"`)
-	evToolEndBytes    = []byte(`"tool.execution_complete"`)
-	evAssistMsgBytes  = []byte(`"assistant.message"`)
-	evAssistTurnBytes = []byte(`"assistant.turn_start"`)
-	evUserMsgBytes    = []byte(`"user.message"`)
-	evSysNotifBytes   = []byte(`"system.notification"`)
+	evTypeWordBytes = []byte("type")
 )
 
-// fastSessionEventMatch checks the top-level "type" value near the start of a
-// JSONL line in O(1) bytes before falling back to a full-line scan. Returns
-// (matched, decided): when decided is true, matched is exact for unescaped
-// "type" values; when false, the caller should decode or fall back.
-func fastSessionEventMatch(line []byte) (matched bool, decided bool) {
-	// Most Copilot events begin with {"type":"<kind>",...} or {"id":...,"type":"<kind>",...}.
-	limit := min(len(line), 256)
-	idx := bytes.Index(line[:limit], evTypeKeyBytes)
-	if idx < 1 {
-		return false, false
-	}
-	// Ensure "type" is at top-level depth 1 (no nested object/array before it).
-	for j := 1; j < idx; j++ {
-		if line[j] == '{' || line[j] == '[' {
-			return false, false
+func skipJSONString(b []byte, i int) int {
+	i++ // skip opening '"'
+	for i < len(b) {
+		if b[i] == '"' {
+			return i + 1
 		}
-	}
-	// Verify "type" is a key followed by ':' and a plain JSON string value.
-	i := idx + len(evTypeKeyBytes)
-	for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
-		i++
-	}
-	if i >= len(line) || line[i] != ':' {
-		return false, false
-	}
-	i++
-	for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
-		i++
-	}
-	if i >= len(line) || line[i] != '"' {
-		return false, false
-	}
-	i++
-	start := i
-	for i < len(line) {
-		c := line[i]
-		if c == '"' {
-			val := line[start:i]
-			return sessionEventKinds[string(val)], true
-		}
-		if c == '\\' {
-			return false, false
+		if b[i] == '\\' {
+			i += 2
+			continue
 		}
 		i++
 	}
-	return false, false
+	return i
 }
 
-func hasSessionEventKind(line []byte) bool {
-	if matched, decided := fastSessionEventMatch(line); decided {
-		return matched
+func skipJSONWS(b []byte, i int) int {
+	for i < len(b) && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r') {
+		i++
 	}
-	return bytes.Contains(line, evToolStartBytes) ||
-		bytes.Contains(line, evToolEndBytes) ||
-		bytes.Contains(line, evAssistMsgBytes) ||
-		bytes.Contains(line, evAssistTurnBytes) ||
-		bytes.Contains(line, evUserMsgBytes) ||
-		bytes.Contains(line, evSysNotifBytes)
+	return i
+}
+
+func skipJSONValue(b []byte, i int) int {
+	n := len(b)
+	if i >= n {
+		return i
+	}
+	switch b[i] {
+	case '"':
+		return skipJSONString(b, i)
+	case '{', '[':
+		depth := 1
+		i++
+		for i < n && depth > 0 {
+			switch b[i] {
+			case '"':
+				i = skipJSONString(b, i)
+				continue
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+			}
+			i++
+		}
+		return i
+	default:
+		for i < n && b[i] != ',' && b[i] != '}' && b[i] != ' ' && b[i] != '\t' && b[i] != '\n' && b[i] != '\r' {
+			i++
+		}
+		return i
+	}
+}
+
+// classifySessionEventLine validates raw as JSON and extracts the final
+// top-level "type" value without heap allocation when possible. When
+// needDecode is true (non-object JSON, escaped or case-variant "type" key,
+// or escaped/non-string "type" value), the caller must decode with encoding/json.
+func classifySessionEventLine(trimmed []byte) (tracked, valid, needDecode bool) {
+	if !json.Valid(trimmed) {
+		return false, false, false
+	}
+	if trimmed[0] != '{' {
+		return false, true, true
+	}
+	n := len(trimmed)
+	i := skipJSONWS(trimmed, 1)
+	var lastType []byte
+	for i < n {
+		if trimmed[i] == '}' {
+			return sessionEventKinds[string(lastType)], true, false
+		}
+		if trimmed[i] == ',' {
+			i = skipJSONWS(trimmed, i+1)
+			continue
+		}
+		if trimmed[i] != '"' {
+			return false, true, true
+		}
+		kStart := i + 1
+		kEnd := skipJSONString(trimmed, i)
+		key := trimmed[kStart : kEnd-1]
+		if bytes.IndexByte(key, '\\') >= 0 {
+			return false, true, true
+		}
+		i = skipJSONWS(trimmed, kEnd)
+		if i >= n || trimmed[i] != ':' {
+			return false, true, true
+		}
+		i = skipJSONWS(trimmed, i+1)
+		if bytes.EqualFold(key, evTypeWordBytes) {
+			if !bytes.Equal(key, evTypeWordBytes) {
+				return false, true, true
+			}
+			if i >= n || trimmed[i] != '"' {
+				return false, true, true
+			}
+			vStart := i + 1
+			vEnd := skipJSONString(trimmed, i)
+			val := trimmed[vStart : vEnd-1]
+			if bytes.IndexByte(val, '\\') >= 0 {
+				return false, true, true
+			}
+			lastType = val
+			i = skipJSONWS(trimmed, vEnd)
+			continue
+		}
+		i = skipJSONWS(trimmed, skipJSONValue(trimmed, i))
+	}
+	return false, true, true
 }
 
 var errStopSessionStream = errors.New("stop session stream")
@@ -583,9 +630,8 @@ func sessionMetrics(sessions []efficiencyLocalSession, supervisors map[string]bo
 			if len(trimmed) == 0 {
 				return nil
 			}
-			// Fast prefilter: skip valid-looking JSON objects that cannot match
-			// any tracked session event kind, without decoding.
-			if trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}' && !hasSessionEventKind(trimmed) {
+			tracked, valid, needDecode := classifySessionEventLine(trimmed)
+			if valid && !needDecode && !tracked {
 				return nil
 			}
 			var e sessionEvent

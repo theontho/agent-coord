@@ -496,32 +496,8 @@ func IsoFormat(t time.Time) string {
 // write ("Z" accepted as UTC). Naive values are returned as UTC with
 // naive=true.
 func ParseISO(s string) (t time.Time, naive bool, ok bool) {
-	// Zero-alloc byte fast paths for standard GitHub and coordinator formats.
-	switch len(s) {
-	case 20:
-		if s[19] == 'Z' {
-			if v, ok := parseISODateTime(s, 'T', true); ok {
-				return v, false, true
-			}
-		}
-	case 25:
-		if s[19:] == "+00:00" || s[19:] == "-00:00" {
-			if v, ok := parseISODateTime(s, 'T', true); ok {
-				return v, false, true
-			}
-		}
-	case 19:
-		if sep := s[10]; sep == ' ' || sep == 'T' {
-			if v, ok := parseISODateTime(s, sep, true); ok {
-				return v, true, true
-			}
-		}
-	case 16:
-		if sep := s[10]; sep == ' ' || sep == 'T' {
-			if v, ok := parseISODateTime(s, sep, false); ok {
-				return v, true, true
-			}
-		}
+	if v, isNaive, parsed := parseISOFast(s); parsed {
+		return v, isNaive, true
 	}
 	s = strings.TrimSpace(s)
 	if strings.HasSuffix(s, "Z") {
@@ -546,12 +522,10 @@ func ParseISO(s string) (t time.Time, naive bool, ok bool) {
 	return time.Time{}, false, false
 }
 
-func parseISODateTime(s string, sep byte, withSec bool) (time.Time, bool) {
-	if s[4] != '-' || s[7] != '-' || s[10] != sep || s[13] != ':' {
-		return time.Time{}, false
-	}
-	if withSec && s[16] != ':' {
-		return time.Time{}, false
+func parseISOFast(s string) (time.Time, bool, bool) {
+	n := len(s)
+	if n < 16 || s[4] != '-' || s[7] != '-' || (s[10] != 'T' && s[10] != ' ') || s[13] != ':' {
+		return time.Time{}, false, false
 	}
 	y, ok1 := parse4Digits(s[0:4])
 	mo, ok2 := parse2Digits(s[5:7])
@@ -559,21 +533,67 @@ func parseISODateTime(s string, sep byte, withSec bool) (time.Time, bool) {
 	h, ok4 := parse2Digits(s[11:13])
 	mi, ok5 := parse2Digits(s[14:16])
 	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59 {
-		return time.Time{}, false
+		return time.Time{}, false, false
 	}
-	sec := 0
-	if withSec {
-		var ok6 bool
-		sec, ok6 = parse2Digits(s[17:19])
-		if !ok6 || sec > 59 {
-			return time.Time{}, false
+	if n == 16 {
+		v := time.Date(y, time.Month(mo), d, h, mi, 0, 0, time.UTC)
+		if int(v.Month()) != mo || v.Day() != d {
+			return time.Time{}, false, false
+		}
+		return v, true, true
+	}
+	if n < 19 || s[16] != ':' {
+		return time.Time{}, false, false
+	}
+	sec, ok6 := parse2Digits(s[17:19])
+	if !ok6 || sec > 59 {
+		return time.Time{}, false, false
+	}
+	pos := 19
+	nsec := 0
+	if pos < n && s[pos] == '.' {
+		pos++
+		fracStart := pos
+		mul := 100_000_000
+		for pos < n && s[pos] >= '0' && s[pos] <= '9' {
+			if mul == 0 {
+				return time.Time{}, false, false
+			}
+			nsec += int(s[pos]-'0') * mul
+			mul /= 10
+			pos++
+		}
+		if pos == fracStart {
+			return time.Time{}, false, false
 		}
 	}
-	v := time.Date(y, time.Month(mo), d, h, mi, sec, 0, time.UTC)
-	if int(v.Month()) != mo || v.Day() != d {
-		return time.Time{}, false
+	naive := false
+	loc := time.UTC
+	switch {
+	case pos == n:
+		naive = true
+	case pos == n-1 && s[pos] == 'Z':
+	case n-pos == 6 && (s[pos] == '+' || s[pos] == '-') && s[pos+3] == ':':
+		oh, okH := parse2Digits(s[pos+1 : pos+3])
+		om, okM := parse2Digits(s[pos+4 : pos+6])
+		if !okH || !okM || oh > 23 || om > 59 {
+			return time.Time{}, false, false
+		}
+		off := (oh*60 + om) * 60
+		if s[pos] == '-' {
+			off = -off
+		}
+		if off != 0 {
+			loc = time.FixedZone("", off)
+		}
+	default:
+		return time.Time{}, false, false
 	}
-	return v, true
+	v := time.Date(y, time.Month(mo), d, h, mi, sec, nsec, loc)
+	if int(v.Month()) != mo || v.Day() != d {
+		return time.Time{}, false, false
+	}
+	return v, naive, true
 }
 
 func parse2Digits(s string) (int, bool) {
