@@ -157,12 +157,40 @@ func onHost(ctx context.Context, host string, argv []string, dir string, o CmdOp
 const remoteJobStart = `d="${TMPDIR:-/tmp}"; find "$d" -maxdepth 1 -name "pr-coord-job-*" -mtime +7 -exec rm -f {} + 2>/dev/null
 g=$(ps -o pgid= -p $$ | tr -d " "); [ "$g" = "$PPID" ] && echo "$g" >"$d/pr-coord-job-$1"; exit 0`
 
+const defaultRemoteJobStopGrace = 5 * time.Second
+
+var remoteJobStopGrace = defaultRemoteJobStopGrace
+
 // remoteJobStop ends a recorded process group: SIGTERM, then SIGKILL after
-// five seconds. It exits 3 when no group was recorded.
+// the configured grace period (five seconds by default). It exits 3 when no
+// group was recorded.
 const remoteJobStop = `f="${TMPDIR:-/tmp}/pr-coord-job-$1"; [ -s "$f" ] || exit 3; read -r g <"$f"; rm -f "$f"
-kill -s TERM -- "-$g" 2>/dev/null; i=0
-while [ $i -lt 25 ] && kill -s 0 -- "-$g" 2>/dev/null; do sleep 0.2; i=$((i+1)); done
+kill -s TERM -- "-$g" 2>/dev/null; i=0; n=${2:-25}; step=${3:-0.2}
+while [ "$i" -lt "$n" ] && kill -s 0 -- "-$g" 2>/dev/null; do sleep "$step"; i=$((i+1)); done
 kill -s KILL -- "-$g" 2>/dev/null; exit 0`
+
+func currentRemoteJobStopGrace() time.Duration {
+	if raw := strings.TrimSpace(app.Getenv("PR_COORD_STOP_GRACE")); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d >= 0 {
+			return d
+		}
+	}
+	return remoteJobStopGrace
+}
+
+func remoteJobStopArgs(id string, grace time.Duration) []string {
+	if grace <= 0 {
+		return []string{"sh", "-c", remoteJobStop, "pr-coord", id, "0", "0"}
+	}
+	step := 200 * time.Millisecond
+	stepStr := "0.2"
+	if grace < step {
+		step = 50 * time.Millisecond
+		stepStr = "0.05"
+	}
+	n := max(1, int((grace+step-1)/step))
+	return []string{"sh", "-c", remoteJobStop, "pr-coord", id, strconv.Itoa(n), stepStr}
+}
 
 // onHostJob is onHost for a long command: when it times out, is cancelled or
 // loses its connection, its process group is ended before onHostJob returns,
@@ -189,7 +217,7 @@ func onHostJob(ctx context.Context, host string, argv []string, dir string, o Cm
 	if err == nil {
 		return code, nil
 	}
-	stop, serr := runCapture(context.WithoutCancel(ctx), append(ssh, ShlexJoin([]string{"sh", "-c", remoteJobStop, "pr-coord", id})), 30*time.Second)
+	stop, serr := runCapture(context.WithoutCancel(ctx), append(ssh, ShlexJoin(remoteJobStopArgs(id, currentRemoteJobStopGrace()))), 30*time.Second)
 	if serr == nil {
 		serr = checkExit(stop)
 	}

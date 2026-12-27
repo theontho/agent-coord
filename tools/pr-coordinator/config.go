@@ -5,12 +5,16 @@ package prcoord
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -241,11 +245,137 @@ func (p *Project) SSH(key string) []string {
 	return sshArgv(host.SSH)
 }
 
+// maxSSHControlPathLen bounds the unexpanded ControlPath so OpenSSH's
+// temporary ".XXXXXXXXXXXXXXXX" suffix stays under macOS's 104-byte sun_path.
+const maxSSHControlPathLen = 84
+
 // sshArgv is the ssh argv prefix for an alias. The keepalives end a
 // connection whose host went away (a sleeping laptop) after about a minute.
+// On POSIX, ControlMaster multiplexing reuses persistent connections across
+// sequential remote commands.
 func sshArgv(alias string) []string {
-	return []string{"ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
-		"-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4", alias}
+	var environ []string
+	if app != nil {
+		environ = app.Environ
+	}
+	controlPath := sshControlPath(runtime.GOOS, alias, sshRuntimeDir(environ), os.Getuid(), ensurePrivateControlDir)
+	return sshArgvWithOptions(runtime.GOOS, alias, controlPath)
+}
+
+func sshRuntimeDir(environ []string) string {
+	if dir, ok := lookupEnv(environ, "XDG_RUNTIME_DIR"); ok && dir != "" && filepath.IsAbs(dir) {
+		return dir
+	}
+	return os.TempDir()
+}
+
+func sshControlPath(goos, alias, baseDir string, uid int, ensureDir func(string) bool) string {
+	if goos == "windows" || alias == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(alias))
+	name := "s-" + hex.EncodeToString(sum[:6])
+	subName := fmt.Sprintf("pcs-%d", uid)
+	candidates := make([]string, 0, 2)
+	if baseDir != "" {
+		candidates = append(candidates, filepath.Join(baseDir, subName))
+	}
+	if baseDir != "/tmp" {
+		candidates = append(candidates, filepath.Join("/tmp", subName))
+	}
+	for _, subDir := range candidates {
+		sock := filepath.Join(subDir, name)
+		if len(sock) > maxSSHControlPathLen {
+			continue
+		}
+		if ensureDir == nil || ensureDir(subDir) {
+			return sock
+		}
+	}
+	return ""
+}
+
+func ensurePrivateControlDir(dir string) bool {
+	info, err := os.Lstat(dir)
+	if err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			return false
+		}
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return false
+		}
+		info, err = os.Lstat(dir)
+		if err != nil {
+			return false
+		}
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() || !dirOwnedByCurrentUser(info) {
+		return false
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		if err := os.Chmod(dir, 0o700); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func sshArgvWithOptions(goos, alias, controlPath string, extraArgs ...string) []string {
+	argv := []string{
+		"ssh",
+		"-o", "BatchMode=yes",
+		"-o", "ConnectTimeout=8",
+		"-o", "ServerAliveInterval=15",
+		"-o", "ServerAliveCountMax=4",
+	}
+	if goos != "windows" && controlPath != "" && !sshHasCustomMultiplexing(extraArgs) {
+		argv = append(argv,
+			"-o", "ControlMaster=auto",
+			"-o", "ControlPersist=60",
+			"-o", "ControlPath="+controlPath,
+		)
+	}
+	argv = append(argv, extraArgs...)
+	if alias != "" {
+		argv = append(argv, alias)
+	}
+	return argv
+}
+
+func sshHasCustomMultiplexing(args []string) bool {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "-M", arg == "-S", arg == "-O":
+			return true
+		case strings.HasPrefix(arg, "-S") && len(arg) > 2:
+			return true
+		case strings.HasPrefix(arg, "-O") && len(arg) > 2:
+			return true
+		case arg == "-o" && i+1 < len(args):
+			if sshOptionSetsMultiplexing(args[i+1]) {
+				return true
+			}
+			i++
+		case strings.HasPrefix(arg, "-o") && len(arg) > 2:
+			if sshOptionSetsMultiplexing(arg[2:]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func sshOptionSetsMultiplexing(opt string) bool {
+	opt = strings.TrimSpace(opt)
+	if i := strings.IndexAny(opt, "= \t"); i >= 0 {
+		opt = opt[:i]
+	}
+	switch strings.ToLower(opt) {
+	case "controlmaster", "controlpath", "controlpersist":
+		return true
+	}
+	return false
 }
 
 // Reachable is true for local hosts and SSH hosts that answer in time.

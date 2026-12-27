@@ -63,6 +63,7 @@ func TestInterruptedRtStopsTheRemoteCommand(t *testing.T) {
 		t.Run(shell, func(t *testing.T) {
 			t.Parallel()
 			c := NewIntegrationFixture(t)
+			c.SetEnv("PR_COORD_STOP_GRACE", "150ms")
 			if err := os.MkdirAll(c.Checkout, 0o755); err != nil {
 				t.Fatal(err)
 			}
@@ -104,6 +105,7 @@ prepare = ["mkdir", "-p", "{remote_worktree}", "src/scratch/rt-checkout"]
 // Long local commands end with their children, on a timeout and when
 // cancelled, even though the child ignores SIGTERM.
 func TestLongLocalCommandsEndWithTheirChildren(t *testing.T) {
+	Patch(t, &groupGrace, 150*time.Millisecond)
 	for _, cancelled := range []bool{false, true} {
 		t.Run(fmt.Sprint("cancelled ", cancelled), func(t *testing.T) {
 			c := NewIntegrationFixture(t)

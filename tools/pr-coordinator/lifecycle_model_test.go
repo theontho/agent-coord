@@ -26,6 +26,7 @@ func readQueueExit(at int, reason string) ghEvent {
 }
 
 func TestQueueExitsAndParallelJobsAreCountedOnce(t *testing.T) {
+	t.Parallel()
 	pr := &ghPR{
 		CreatedAt:  readISO(0),
 		MergedAt:   readISO(70),
@@ -99,6 +100,7 @@ func TestQueueExitsAndParallelJobsAreCountedOnce(t *testing.T) {
 }
 
 func TestCertificationWithoutStartIsNotElapsedRunTime(t *testing.T) {
+	t.Parallel()
 	pr := &ghPR{
 		CreatedAt:  readISO(0),
 		IsDraft:    ptr(true),
