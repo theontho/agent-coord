@@ -237,6 +237,9 @@ func sourceChanges(ctx context.Context, files []string) (map[string]string, erro
 			}
 		}
 	}
+	if len(modules) == 0 {
+		return map[string]string{}, nil
+	}
 	dependencies := map[string][]string{}
 	wanted := map[string]bool{}
 	if len(files) > 0 {
@@ -805,15 +808,16 @@ func (s *orderedSet[T]) add(v T) {
 }
 
 type evReportMeta struct {
-	id      string
-	source  string
-	stage   string
-	lane    string
-	sha     string
-	pr      int
-	at      string
-	laneKey laneKey
-	repID   int
+	id        string
+	source    string
+	stage     string
+	lane      string
+	sha       string
+	pr        int
+	at        string
+	laneKey   laneKey
+	laneKeyID uint32
+	repID     int
 }
 
 func evReportAfter(a, b *evReportMeta) bool {
@@ -834,6 +838,17 @@ type repDur struct {
 	sec   float64
 }
 
+const (
+	sigInfra = iota
+	sigFlaky
+	sigReal
+	sigPersistent
+	sigUnknown
+	sigCount
+)
+
+var signalNames = [sigCount]string{"infra", "flaky", "real", "persistent", "unknown"}
+
 type testAccum struct {
 	file          string
 	name          string
@@ -849,6 +864,7 @@ type testAccum struct {
 	times         []float64
 	passReps      []uint32
 	fails         []failCaseObs
+	signals       [sigCount]int
 }
 
 func (t *testAccum) addLane(idx int) {
@@ -900,14 +916,15 @@ type fileAccum struct {
 // evidenceAccumulator ingests JUnit reports one at a time and keeps only the
 // compact per-test and per-file statistics needed for testEvidence.
 type evidenceAccumulator struct {
-	window      map[string]*orderedSet[int]
-	reports     []evReportMeta
-	reportIDIdx map[string]int
-	lanes       []string
-	laneToIdx   map[string]int
-	files       map[string]*fileAccum
-	fileOrder   []*fileAccum
-	tests       []*testAccum
+	window       map[string]*orderedSet[int]
+	reports      []evReportMeta
+	reportIDIdx  map[string]int
+	lanes        []string
+	laneToIdx    map[string]int
+	laneKeyToIdx map[laneKey]uint32
+	files        map[string]*fileAccum
+	fileOrder    []*fileAccum
+	tests        []*testAccum
 }
 
 func newEvidenceAccumulator(prWindow map[string]*orderedSet[int]) *evidenceAccumulator {
@@ -916,10 +933,11 @@ func newEvidenceAccumulator(prWindow map[string]*orderedSet[int]) *evidenceAccum
 		w = map[string]*orderedSet[int]{}
 	}
 	return &evidenceAccumulator{
-		window:      w,
-		reportIDIdx: map[string]int{},
-		laneToIdx:   map[string]int{},
-		files:       map[string]*fileAccum{},
+		window:       w,
+		reportIDIdx:  map[string]int{},
+		laneToIdx:    map[string]int{},
+		laneKeyToIdx: map[laneKey]uint32{},
+		files:        map[string]*fileAccum{},
 	}
 }
 
@@ -965,17 +983,24 @@ func (ea *evidenceAccumulator) addReport(meta junitReportMeta, cases []junitCase
 		repID = len(ea.reportIDIdx)
 		ea.reportIDIdx[meta.ID] = repID
 	}
+	lk := laneKey{meta.Source, meta.Lane, meta.Stage}
+	lkID, ok := ea.laneKeyToIdx[lk]
+	if !ok {
+		lkID = uint32(len(ea.laneKeyToIdx))
+		ea.laneKeyToIdx[lk] = lkID
+	}
 	repIdx := uint32(len(ea.reports))
 	ea.reports = append(ea.reports, evReportMeta{
-		id:      meta.ID,
-		source:  meta.Source,
-		stage:   meta.Stage,
-		lane:    meta.Lane,
-		sha:     meta.SHA,
-		pr:      meta.PR,
-		at:      meta.At,
-		laneKey: laneKey{meta.Source, meta.Lane, meta.Stage},
-		repID:   repID,
+		id:        meta.ID,
+		source:    meta.Source,
+		stage:     meta.Stage,
+		lane:      meta.Lane,
+		sha:       meta.SHA,
+		pr:        meta.PR,
+		at:        meta.At,
+		laneKey:   lk,
+		laneKeyID: lkID,
+		repID:     repID,
 	})
 	lane := meta.Lane
 	if meta.Stage == "local" {
@@ -1043,80 +1068,68 @@ func (ea *evidenceAccumulator) addReport(meta junitReportMeta, cases []junitCase
 	}
 }
 
-type evPassSHAKey struct {
-	lk  laneKey
-	sha string
+type failLaneSHAKey struct {
+	laneKeyID uint32
+	sha       string
 }
 
-type evPassPRKey struct {
-	lk laneKey
-	pr int
+type failLanePRKey struct {
+	laneKeyID uint32
+	pr        int
 }
 
-type evFailFPKey struct {
-	lk  laneKey
-	sha string
-	fp  string
+type failLaneSHAFPKey struct {
+	laneKeyID   uint32
+	sha         string
+	fingerprint string
 }
 
-type evTop2Pass struct {
+// topTwoPass stores the latest pass report and the latest pass report with a
+// distinct SHA for a (laneKey, pr) pair.
+type topTwoPass struct {
+	top1, top2 uint32
 	has1, has2 bool
-	i1, i2     uint32
-	sha1, sha2 string
 }
 
-func (t *evTop2Pass) add(reports []evReportMeta, repIdx uint32, sha string) {
-	if !t.has1 {
-		t.has1, t.i1, t.sha1 = true, repIdx, sha
-		return
-	}
-	if t.sha1 == sha {
-		if evReportAfter(&reports[repIdx], &reports[t.i1]) {
-			t.i1 = repIdx
-		}
-		return
-	}
-	if evReportAfter(&reports[repIdx], &reports[t.i1]) {
-		t.has2, t.i2, t.sha2 = true, t.i1, t.sha1
-		t.i1, t.sha1 = repIdx, sha
-		return
-	}
-	if !t.has2 || evReportAfter(&reports[repIdx], &reports[t.i2]) {
-		t.has2, t.i2, t.sha2 = true, repIdx, sha
+// failClassifyScratch reuses lookup maps across tests in finish() so failure
+// classification runs in O(P + F) without per-test map allocations.
+type failClassifyScratch struct {
+	maxPassByLaneSHA   map[failLaneSHAKey]uint32
+	topPassByLanePR    map[failLanePRKey]topTwoPass
+	maxFailByLaneSHAFP map[failLaneSHAFPKey]uint32
+	prSeen             map[int]bool
+}
+
+func newFailClassifyScratch() failClassifyScratch {
+	return failClassifyScratch{
+		maxPassByLaneSHA:   map[failLaneSHAKey]uint32{},
+		topPassByLanePR:    map[failLanePRKey]topTwoPass{},
+		maxFailByLaneSHAFP: map[failLaneSHAFPKey]uint32{},
+		prSeen:             map[int]bool{},
 	}
 }
 
-func (t *evTop2Pass) hasLaterOtherSHA(reports []evReportMeta, r *evReportMeta) bool {
-	if t.has1 && t.sha1 != r.sha && evReportAfter(&reports[t.i1], r) {
-		return true
-	}
-	if t.has2 && t.sha2 != r.sha && evReportAfter(&reports[t.i2], r) {
-		return true
-	}
-	return false
-}
-
-func (ea *evidenceAccumulator) classifyFail(ta *testAccum, f failCaseObs) (signal string, fixedPR int) {
+func (ea *evidenceAccumulator) classifyFailDirect(ta *testAccum, f failCaseObs) (sigIdx int, fixedPR int) {
 	if f.infra {
-		return "infra", 0
+		return sigInfra, 0
 	}
 	r := &ea.reports[f.repIdx]
 	canRealPR := r.pr != 0 && (r.stage == "ready" || r.stage == "local") && r.sha != ""
 	hasRealPR := false
 	for _, pIdx := range ta.passReps {
 		l := &ea.reports[pIdx]
-		if l.laneKey != r.laneKey || !evReportAfter(l, r) {
+		if l.laneKeyID != r.laneKeyID || !evReportAfter(l, r) {
 			continue
 		}
 		if r.sha != "" && l.sha == r.sha {
-			return "flaky", 0
+			return sigFlaky, 0
 		}
 		if canRealPR && l.pr == r.pr && l.sha != "" && l.sha != r.sha {
 			hasRealPR = true
 		}
 	}
 	if hasRealPR {
-		return "real", r.pr
+		return sigReal, r.pr
 	}
 	if f.fingerprint != "" && r.sha != "" {
 		for _, lf := range ta.fails {
@@ -1124,79 +1137,157 @@ func (ea *evidenceAccumulator) classifyFail(ta *testAccum, f failCaseObs) (signa
 				continue
 			}
 			l := &ea.reports[lf.repIdx]
-			if l.laneKey == r.laneKey && l.sha == r.sha && evReportAfter(l, r) {
-				return "persistent", 0
+			if l.laneKeyID == r.laneKeyID && l.sha == r.sha && evReportAfter(l, r) {
+				return sigPersistent, 0
 			}
 		}
 	}
-	return "unknown", 0
+	return sigUnknown, 0
 }
 
-// classifyFailsIndexed classifies all failures of ta in O(P + F) by indexing
-// passes and failures once instead of scanning per failure.
-func (ea *evidenceAccumulator) classifyFailsIndexed(ta *testAccum, signals map[string]int, prs *orderedSet[int]) {
-	maxPassSHA := make(map[evPassSHAKey]uint32, min(len(ta.passReps), 64))
-	top2PassPR := make(map[evPassPRKey]evTop2Pass, min(len(ta.passReps), 32))
-	for _, pIdx := range ta.passReps {
-		l := &ea.reports[pIdx]
-		if l.sha == "" {
-			continue
-		}
-		sk := evPassSHAKey{l.laneKey, l.sha}
-		if prev, ok := maxPassSHA[sk]; !ok || evReportAfter(l, &ea.reports[prev]) {
-			maxPassSHA[sk] = pIdx
-		}
-		if l.pr != 0 && (l.stage == "ready" || l.stage == "local") {
-			pk := evPassPRKey{l.laneKey, l.pr}
-			t2 := top2PassPR[pk]
-			t2.add(ea.reports, pIdx, l.sha)
-			top2PassPR[pk] = t2
+func (ea *evidenceAccumulator) classifyTestFails(ta *testAccum, scratch *failClassifyScratch) (signals map[string]int, prIDs []int) {
+	signals = map[string]int{}
+	prIDs = []int{}
+	if len(ta.fails) == 0 {
+		return signals, prIDs
+	}
+
+	if len(scratch.prSeen) > 0 {
+		clear(scratch.prSeen)
+	}
+	addPR := func(pr int) {
+		if pr != 0 && !scratch.prSeen[pr] {
+			scratch.prSeen[pr] = true
+			prIDs = append(prIDs, pr)
 		}
 	}
-	maxFailFP := make(map[evFailFPKey]uint32, min(len(ta.fails), 32))
-	for _, lf := range ta.fails {
-		if lf.infra || lf.fingerprint == "" {
-			continue
+
+	// Fast path for trivial failure/pass counts without map setup overhead.
+	if len(ta.fails) <= 2 && len(ta.passReps) <= 16 {
+		for _, f := range ta.fails {
+			sigIdx, pr := ea.classifyFailDirect(ta, f)
+			ta.signals[sigIdx]++
+			addPR(pr)
 		}
-		l := &ea.reports[lf.repIdx]
-		if l.sha == "" {
-			continue
-		}
-		fk := evFailFPKey{l.laneKey, l.sha, lf.fingerprint}
-		if prev, ok := maxFailFP[fk]; !ok || evReportAfter(l, &ea.reports[prev]) {
-			maxFailFP[fk] = lf.repIdx
-		}
-	}
-	for _, f := range ta.fails {
-		if f.infra {
-			signals["infra"]++
-			continue
-		}
-		r := &ea.reports[f.repIdx]
-		if r.sha != "" {
-			if pIdx, ok := maxPassSHA[evPassSHAKey{r.laneKey, r.sha}]; ok && evReportAfter(&ea.reports[pIdx], r) {
-				signals["flaky"]++
-				continue
+	} else {
+		hasNonInfra := false
+		for _, f := range ta.fails {
+			if !f.infra {
+				hasNonInfra = true
+				break
 			}
-			if r.pr != 0 && (r.stage == "ready" || r.stage == "local") {
-				if t2, ok := top2PassPR[evPassPRKey{r.laneKey, r.pr}]; ok && t2.hasLaterOtherSHA(ea.reports, r) {
-					signals["real"]++
-					prs.add(r.pr)
+		}
+		if !hasNonInfra {
+			ta.signals[sigInfra] = len(ta.fails)
+		} else {
+			if len(scratch.maxPassByLaneSHA) > 0 {
+				clear(scratch.maxPassByLaneSHA)
+			}
+			if len(scratch.topPassByLanePR) > 0 {
+				clear(scratch.topPassByLanePR)
+			}
+			for _, pIdx := range ta.passReps {
+				l := &ea.reports[pIdx]
+				if l.sha == "" {
 					continue
 				}
-			}
-			if f.fingerprint != "" {
-				if fIdx, ok := maxFailFP[evFailFPKey{r.laneKey, r.sha, f.fingerprint}]; ok && evReportAfter(&ea.reports[fIdx], r) {
-					signals["persistent"]++
-					continue
+				shaKey := failLaneSHAKey{l.laneKeyID, l.sha}
+				if prev, ok := scratch.maxPassByLaneSHA[shaKey]; !ok || evReportAfter(l, &ea.reports[prev]) {
+					scratch.maxPassByLaneSHA[shaKey] = pIdx
+				}
+				if l.pr != 0 && (l.stage == "ready" || l.stage == "local") {
+					prKey := failLanePRKey{l.laneKeyID, l.pr}
+					entry := scratch.topPassByLanePR[prKey]
+					if !entry.has1 {
+						entry.has1, entry.top1 = true, pIdx
+					} else {
+						t1 := &ea.reports[entry.top1]
+						if l.sha == t1.sha {
+							if evReportAfter(l, t1) {
+								entry.top1 = pIdx
+							}
+						} else if evReportAfter(l, t1) {
+							entry.has2, entry.top2 = true, entry.top1
+							entry.top1 = pIdx
+						} else if !entry.has2 || evReportAfter(l, &ea.reports[entry.top2]) {
+							entry.has2, entry.top2 = true, pIdx
+						}
+					}
+					scratch.topPassByLanePR[prKey] = entry
 				}
 			}
+
+			failIndexed := false
+			for _, f := range ta.fails {
+				if f.infra {
+					ta.signals[sigInfra]++
+					continue
+				}
+				r := &ea.reports[f.repIdx]
+				if r.sha != "" {
+					if pIdx, ok := scratch.maxPassByLaneSHA[failLaneSHAKey{r.laneKeyID, r.sha}]; ok && evReportAfter(&ea.reports[pIdx], r) {
+						ta.signals[sigFlaky]++
+						continue
+					}
+				}
+				if r.pr != 0 && (r.stage == "ready" || r.stage == "local") && r.sha != "" {
+					if entry, ok := scratch.topPassByLanePR[failLanePRKey{r.laneKeyID, r.pr}]; ok && entry.has1 {
+						t1 := &ea.reports[entry.top1]
+						if (t1.sha != r.sha && evReportAfter(t1, r)) ||
+							(t1.sha == r.sha && entry.has2 && evReportAfter(&ea.reports[entry.top2], r)) {
+							ta.signals[sigReal]++
+							addPR(r.pr)
+							continue
+						}
+					}
+				}
+				if f.fingerprint != "" && r.sha != "" {
+					if !failIndexed {
+						if len(scratch.maxFailByLaneSHAFP) > 0 {
+							clear(scratch.maxFailByLaneSHAFP)
+						}
+						for _, lf := range ta.fails {
+							if lf.infra || lf.fingerprint == "" {
+								continue
+							}
+							lr := &ea.reports[lf.repIdx]
+							if lr.sha == "" {
+								continue
+							}
+							fk := failLaneSHAFPKey{lr.laneKeyID, lr.sha, lf.fingerprint}
+							if prev, ok := scratch.maxFailByLaneSHAFP[fk]; !ok || evReportAfter(lr, &ea.reports[prev]) {
+								scratch.maxFailByLaneSHAFP[fk] = lf.repIdx
+							}
+						}
+						failIndexed = true
+					}
+					if fIdx, ok := scratch.maxFailByLaneSHAFP[failLaneSHAFPKey{r.laneKeyID, r.sha, f.fingerprint}]; ok && evReportAfter(&ea.reports[fIdx], r) {
+						ta.signals[sigPersistent]++
+						continue
+					}
+				}
+				ta.signals[sigUnknown]++
+			}
 		}
-		signals["unknown"]++
 	}
+
+	for i, n := range ta.signals {
+		if n > 0 {
+			signals[signalNames[i]] = n
+		}
+	}
+	if len(prIDs) > 1 {
+		slices.Sort(prIDs)
+	}
+	return signals, prIDs
 }
 
 func (ea *evidenceAccumulator) summarizeTest(ta *testAccum) *testRow {
+	scratch := newFailClassifyScratch()
+	return ea.summarizeTestWithScratch(ta, &scratch)
+}
+
+func (ea *evidenceAccumulator) summarizeTestWithScratch(ta *testAccum, scratch *failClassifyScratch) *testRow {
 	outcomes := map[string]int{}
 	if ta.pass > 0 {
 		outcomes["pass"] = ta.pass
@@ -1216,19 +1307,7 @@ func (ea *evidenceAccumulator) summarizeTest(ta *testAccum) *testRow {
 			lanes[ea.lanes[idx]] = n
 		}
 	}
-	signals := map[string]int{}
-	var prs orderedSet[int]
-	if len(ta.fails) > 1 {
-		ea.classifyFailsIndexed(ta, signals, &prs)
-	} else {
-		for _, f := range ta.fails {
-			sig, pr := ea.classifyFail(ta, f)
-			signals[sig]++
-			if pr != 0 {
-				prs.add(pr)
-			}
-		}
-	}
+	signals, prIDs := ea.classifyTestFails(ta, scratch)
 	overlap := []string{}
 	premerge := 0.0
 	for idx, name := range ea.lanes {
@@ -1240,10 +1319,6 @@ func (ea *evidenceAccumulator) summarizeTest(ta *testAccum) *testRow {
 		}
 	}
 	slices.Sort(overlap)
-	prIDs := []int{}
-	if len(prs.items) > 0 {
-		prIDs = append(prIDs, slices.Sorted(slices.Values(prs.items))...)
-	}
 	secs := round2(sumFloats(ta.times))
 	med := roundTo(medianInPlace(ta.times), 3)
 	// Release per-observation slices once summarized.
@@ -1266,36 +1341,106 @@ func (ea *evidenceAccumulator) summarizeTest(ta *testAccum) *testRow {
 	}
 }
 
-func rollupGroup(items []*testRow, files []*fileAccum) rollup {
-	r := rollup{Tests: len(items), Outcomes: map[string]int{}, Signals: map[string]int{}, Lanes: map[string]int{}}
-	prs := map[int]bool{}
+// rollupScratch holds dense reusable buffers for rollupFiles across finish().
+type rollupScratch struct {
+	laneCounts []int
+	repDurSum  []float64
+	repDurGen  []uint32
+	gen        uint32
+	repDurUsed []int
+	durVals    []float64
+	prs        map[int]bool
+}
+
+func newRollupScratch(numLanes, numReportIDs int) rollupScratch {
+	return rollupScratch{
+		laneCounts: make([]int, numLanes),
+		repDurSum:  make([]float64, numReportIDs),
+		repDurGen:  make([]uint32, numReportIDs),
+		prs:        map[int]bool{},
+	}
+}
+
+func (ea *evidenceAccumulator) rollupFiles(files []*fileAccum, s *rollupScratch) rollup {
+	r := rollup{Outcomes: map[string]int{}, Signals: map[string]int{}, Lanes: map[string]int{}}
+	clear(s.laneCounts)
+	if len(s.prs) > 0 {
+		clear(s.prs)
+	}
+	s.gen++
+	if s.gen == 0 {
+		clear(s.repDurGen)
+		s.gen = 1
+	}
+	gen := s.gen
+	s.repDurUsed = s.repDurUsed[:0]
+
+	pass, fail, skip := 0, 0, 0
+	var sigTotals [sigCount]int
 	premerge := 0.0
-	for _, item := range items {
-		for k, n := range item.Outcomes {
-			r.Outcomes[k] += n
-		}
-		for k, n := range item.Signals {
-			r.Signals[k] += n
-		}
-		for k, n := range item.Lanes {
-			r.Lanes[k] += n
-		}
-		for _, pr := range item.PRIDs {
-			prs[pr] = true
-		}
-		premerge += item.Premerge
-	}
-	durations := map[int]float64{}
+	tests := 0
+
 	for _, fa := range files {
+		tests += len(fa.rows)
+		for i, ta := range fa.testOrder {
+			pass += ta.pass
+			fail += ta.fail
+			skip += ta.skip
+			for k, n := range ta.otherOutcomes {
+				r.Outcomes[k] += n
+			}
+			for si, n := range ta.signals {
+				sigTotals[si] += n
+			}
+			for idx, n := range ta.laneCounts {
+				s.laneCounts[idx] += n
+			}
+			row := fa.rows[i]
+			for _, pr := range row.PRIDs {
+				s.prs[pr] = true
+			}
+			premerge += row.Premerge
+		}
 		for _, d := range fa.repDurs {
-			durations[d.repID] += d.sec
+			if s.repDurGen[d.repID] != gen {
+				s.repDurGen[d.repID] = gen
+				s.repDurSum[d.repID] = d.sec
+				s.repDurUsed = append(s.repDurUsed, d.repID)
+			} else {
+				s.repDurSum[d.repID] += d.sec
+			}
 		}
 	}
-	values := slices.Collect(maps.Values(durations))
-	r.Runs, r.Reports, r.PRs = total(r.Outcomes), len(durations), len(prs)
-	r.Seconds = round2(sumFloats(values))
-	if len(values) > 0 {
-		r.Median = roundTo(medianInPlace(values), 3)
+
+	if pass > 0 {
+		r.Outcomes["pass"] = pass
+	}
+	if fail > 0 {
+		r.Outcomes["fail"] = fail
+	}
+	if skip > 0 {
+		r.Outcomes["skip"] = skip
+	}
+	for si, n := range sigTotals {
+		if n > 0 {
+			r.Signals[signalNames[si]] = n
+		}
+	}
+	for idx, n := range s.laneCounts {
+		if n > 0 {
+			r.Lanes[ea.lanes[idx]] = n
+		}
+	}
+
+	s.durVals = s.durVals[:0]
+	for _, repID := range s.repDurUsed {
+		s.durVals = append(s.durVals, s.repDurSum[repID])
+	}
+	r.Tests = tests
+	r.Runs, r.Reports, r.PRs = total(r.Outcomes), len(s.durVals), len(s.prs)
+	r.Seconds = round2(sumFloats(s.durVals))
+	if len(s.durVals) > 0 {
+		r.Median = roundTo(medianInPlace(s.durVals), 3)
 	}
 	r.Premerge = round2(premerge)
 	return r
@@ -1339,17 +1484,19 @@ func (ea *evidenceAccumulator) finish(ctx context.Context, tp *testsPolicy, from
 
 	type group struct {
 		names []string
-		items map[string][]*testRow
 		files map[string][]*fileAccum
 	}
-	newGroup := func() *group { return &group{items: map[string][]*testRow{}, files: map[string][]*fileAccum{}} }
+	newGroup := func() *group { return &group{files: map[string][]*fileAccum{}} }
 	addFileTo := func(g *group, name string, fa *fileAccum) {
-		if _, ok := g.items[name]; !ok {
+		if _, ok := g.files[name]; !ok {
 			g.names = append(g.names, name)
 		}
-		g.items[name] = append(g.items[name], fa.rows...)
 		g.files[name] = append(g.files[name], fa)
 	}
+
+	failScratch := newFailClassifyScratch()
+	rs := newRollupScratch(len(ea.lanes), len(ea.reportIDIdx))
+	singleFile := make([]*fileAccum, 1)
 
 	byArea, byTier := newGroup(), newGroup()
 	files := make([]fileRow, 0, len(ea.fileOrder))
@@ -1360,14 +1507,15 @@ func (ea *evidenceAccumulator) finish(ctx context.Context, tp *testsPolicy, from
 		tName := tier(fa.name)
 		fa.rows = make([]*testRow, 0, len(fa.testOrder))
 		for _, ta := range fa.testOrder {
-			row := ea.summarizeTest(ta)
+			row := ea.summarizeTestWithScratch(ta, &failScratch)
 			row.Area, row.Changed = area, changed
 			fa.rows = append(fa.rows, row)
 		}
+		singleFile[0] = fa
 		files = append(files, fileRow{
 			Name: fa.name, Area: area, Tier: tName, Changed: changed,
 			Portable: tiers[fa.name].Portable,
-			rollup:   rollupGroup(fa.rows, []*fileAccum{fa}),
+			rollup:   ea.rollupFiles(singleFile, &rs),
 		})
 		all = append(all, fa.rows...)
 		addFileTo(byArea, area, fa)
@@ -1388,7 +1536,7 @@ func (ea *evidenceAccumulator) finish(ctx context.Context, tp *testsPolicy, from
 		}
 		out := make([]groupRow, 0, len(g.names))
 		for _, name := range slices.Sorted(slices.Values(g.names)) {
-			out = append(out, groupRow{Name: name, Files: counts[name], rollup: rollupGroup(g.items[name], g.files[name])})
+			out = append(out, groupRow{Name: name, Files: counts[name], rollup: ea.rollupFiles(g.files[name], &rs)})
 		}
 		return out
 	}
@@ -1397,7 +1545,7 @@ func (ea *evidenceAccumulator) finish(ctx context.Context, tp *testsPolicy, from
 	}
 	return testEvidence{
 		Sources: sources, From: from, To: to,
-		Tests: tests, Files: files, TrackedFiles: len(tracked), Totals: rollupGroup(all, ea.fileOrder),
+		Tests: tests, Files: files, TrackedFiles: len(tracked), Totals: ea.rollupFiles(ea.fileOrder, &rs),
 		Areas: groups(byArea, tp.area), Tiers: groups(byTier, tier),
 	}, nil
 }

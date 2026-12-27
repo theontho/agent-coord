@@ -5,22 +5,166 @@ package prcoord
 // command-line tool (read-only, JSON output).
 
 import (
-	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math/bits"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
+
+const (
+	efficiencyStreamWorkers = 8
+	efficiencyStreamBufSize = 64 * 1024
+)
+
+// indexNewline returns the index of the first '\n' or '\r' in b in a single pass, or -1.
+func indexNewline(b []byte) int {
+	const (
+		loMask = 0x0101010101010101
+		hiMask = 0x8080808080808080
+		lfWord = 0x0a0a0a0a0a0a0a0a
+		crWord = 0x0d0d0d0d0d0d0d0d
+	)
+	i := 0
+	for ; i+8 <= len(b); i += 8 {
+		w := binary.LittleEndian.Uint64(b[i:])
+		xLF := w ^ lfWord
+		xCR := w ^ crWord
+		hit := (((xLF - loMask) &^ xLF) | ((xCR - loMask) &^ xCR)) & hiMask
+		if hit != 0 {
+			return i + bits.TrailingZeros64(hit)>>3
+		}
+	}
+	for ; i < len(b); i++ {
+		if b[i] == '\n' || b[i] == '\r' {
+			return i
+		}
+	}
+	return -1
+}
+
+// universalLineReader streams lines from an io.Reader with universal newlines
+// (\r\n, \r, \n) using a reusable chunk buffer, with no maximum line length.
+type universalLineReader struct {
+	buf   []byte
+	spill []byte
+}
+
+var universalLineReaderPool = sync.Pool{
+	New: func() any {
+		return &universalLineReader{buf: make([]byte, efficiencyStreamBufSize)}
+	},
+}
+
+func getUniversalLineReader() *universalLineReader {
+	r := universalLineReaderPool.Get().(*universalLineReader)
+	r.spill = r.spill[:0]
+	return r
+}
+
+func putUniversalLineReader(r *universalLineReader) {
+	if cap(r.spill) > 4*efficiencyStreamBufSize {
+		r.spill = nil
+	} else {
+		r.spill = r.spill[:0]
+	}
+	universalLineReaderPool.Put(r)
+}
+
+var errStopLineScan = errors.New("stop line scan")
+
+// forEachLineContext reads r and invokes fn(line, complete) for every line,
+// stopping between reads when ctx is cancelled. complete is true when
+// terminated by \n, \r\n, or \r, and false for a final unterminated line at
+// EOF. line is only valid during the callback.
+func (u *universalLineReader) forEachLineContext(ctx context.Context, r io.Reader, fn func(line []byte, complete bool) error) error {
+	u.spill = u.spill[:0]
+	skipLF := false
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		n, err := r.Read(u.buf)
+		if n > 0 {
+			chunk := u.buf[:n]
+			i := 0
+			if skipLF {
+				skipLF = false
+				if chunk[0] == '\n' {
+					i = 1
+				}
+			}
+			for i < len(chunk) {
+				rel := indexNewline(chunk[i:])
+				if rel < 0 {
+					u.spill = append(u.spill, chunk[i:]...)
+					break
+				}
+				end := i + rel
+				var line []byte
+				if len(u.spill) > 0 {
+					u.spill = append(u.spill, chunk[i:end]...)
+					line = u.spill
+				} else {
+					line = chunk[i:end]
+				}
+				term := chunk[end]
+				cbErr := fn(line, true)
+				if cap(u.spill) > 4*efficiencyStreamBufSize {
+					u.spill = nil
+				} else {
+					u.spill = u.spill[:0]
+				}
+				if cbErr != nil {
+					if errors.Is(cbErr, errStopLineScan) {
+						return nil
+					}
+					return cbErr
+				}
+				i = end + 1
+				if term == '\r' {
+					if i < len(chunk) {
+						if chunk[i] == '\n' {
+							i++
+						}
+					} else {
+						skipLF = true
+					}
+				}
+			}
+		}
+		if err != nil {
+			if err == io.EOF {
+				if len(u.spill) > 0 {
+					cbErr := fn(u.spill, false)
+					if cap(u.spill) > 4*efficiencyStreamBufSize {
+						u.spill = nil
+					} else {
+						u.spill = u.spill[:0]
+					}
+					if cbErr != nil && !errors.Is(cbErr, errStopLineScan) {
+						return cbErr
+					}
+				}
+				return nil
+			}
+			return err
+		}
+	}
+}
 
 // jsonLines decodes JSON lines. A final line without a newline that fails
 // to decode is ignored: it may be in the middle of being appended.
@@ -68,41 +212,16 @@ var (
 	certExitPrefix  = []byte("EXIT ")
 )
 
-// scanUniversalLines is a bufio.SplitFunc splitting on \r\n, \n, or \r.
-func scanUniversalLines(data []byte, atEOF bool) (advance int, token []byte, err error) {
-	if atEOF && len(data) == 0 {
-		return 0, nil, nil
+// parseCertExitLine parses an "EXIT <digits>\s*" line, returning (nonzero, ok).
+func parseCertExitLine(line []byte) (nonzero, ok bool) {
+	if !bytes.HasPrefix(line, certExitPrefix) {
+		return false, false
 	}
-	for i := 0; i < len(data); i++ {
-		if data[i] == '\n' {
-			return i + 1, data[:i], nil
-		}
-		if data[i] == '\r' {
-			if i+1 < len(data) {
-				if data[i+1] == '\n' {
-					return i + 2, data[:i], nil
-				}
-				return i + 1, data[:i], nil
-			}
-			if atEOF {
-				return i + 1, data[:i], nil
-			}
-			return 0, nil, nil
-		}
-	}
-	if atEOF {
-		return len(data), data, nil
-	}
-	return 0, nil, nil
-}
-
-// parseCertExitCode matches \A(\d+)\s*\z on the bytes following "EXIT " and
-// reports whether the exit code is non-zero.
-func parseCertExitCode(rest []byte) (nonZero bool, ok bool) {
+	rest := line[len(certExitPrefix):]
 	i := 0
 	for i < len(rest) && rest[i] >= '0' && rest[i] <= '9' {
 		if rest[i] != '0' {
-			nonZero = true
+			nonzero = true
 		}
 		i++
 	}
@@ -116,7 +235,7 @@ func parseCertExitCode(rest []byte) (nonZero bool, ok bool) {
 			return false, false
 		}
 	}
-	return nonZero, true
+	return nonzero, true
 }
 
 func certHasMarker(line []byte, markerBytes [][]byte, hasReplacementMarker bool) bool {
@@ -132,15 +251,146 @@ func certHasMarker(line []byte, markerBytes [][]byte, hasReplacementMarker bool)
 	return false
 }
 
+type certFileJob struct {
+	path string
+	pr   int
+	sha  string
+}
+
+type certFileResult struct {
+	pr       int
+	certs    []efficiencyCert
+	busy     int
+	legacy   int
+	attempts int
+	err      error
+}
+
+func scanCertLogFile(ctx context.Context, reader *universalLineReader, job certFileJob, lo, hi float64, markerBytes [][]byte, hasReplacementMarker bool) certFileResult {
+	res := certFileResult{pr: job.pr}
+	if err := ctx.Err(); err != nil {
+		res.err = err
+		return res
+	}
+	fi, err := os.Stat(job.path)
+	if err != nil {
+		res.err = err
+		return res
+	}
+	mtime := float64(fi.ModTime().UnixNano()) / 1e9
+	if mtime < lo {
+		return res
+	}
+	f, err := os.Open(job.path)
+	if err != nil {
+		res.err = err
+		return res
+	}
+	defer f.Close()
+
+	refused, legacyAt := false, -1.0
+	var undated []bool
+	ended, start := 0.0, 0.0
+	err = reader.forEachLineContext(ctx, f, func(line []byte, _ bool) error {
+		if bytes.HasPrefix(line, certStartPrefix) {
+			rest := string(line[len(certStartPrefix):])
+			if !utf8.ValidString(rest) {
+				rest = strings.ToValidUTF8(rest, "\uFFFD")
+			}
+			fields := strings.Fields(rest)
+			if len(fields) == 0 {
+				return fmt.Errorf("%s: CERT START without a time", job.path)
+			}
+			var perr error
+			if start, perr = parseStamp(fields[0]); perr != nil {
+				return fmt.Errorf("%s: %w", job.path, perr)
+			}
+			if legacyAt < 0 && len(fields) == 2 {
+				if legacyAt, perr = strconv.ParseFloat(fields[1], 64); perr != nil {
+					return fmt.Errorf("%s: %w", job.path, perr)
+				}
+			}
+		} else if bytes.HasPrefix(line, certEndPrefix) {
+			rest := string(line[len(certEndPrefix):])
+			if !utf8.ValidString(rest) {
+				rest = strings.ToValidUTF8(rest, "\uFFFD")
+			}
+			var perr error
+			if ended, perr = parseStamp(strings.TrimSpace(rest)); perr != nil {
+				return fmt.Errorf("%s: %w", job.path, perr)
+			}
+		} else if nonzero, ok := parseCertExitLine(line); ok {
+			refusal := nonzero && refused
+			if ended == 0 {
+				undated = append(undated, refusal)
+			} else if lo <= ended && ended < hi {
+				res.attempts++
+				if refusal {
+					res.busy++
+				} else {
+					s := start
+					if s == 0 {
+						s = ended
+					}
+					res.certs = append(res.certs, efficiencyCert{job.sha, s, ended})
+				}
+			}
+			refused, ended, start = false, 0, 0
+		} else if !refused && len(markerBytes) > 0 && certHasMarker(line, markerBytes, hasReplacementMarker) {
+			refused = true
+		}
+		return nil
+	})
+	if err != nil {
+		res.err = err
+		return res
+	}
+	at := mtime
+	if legacyAt >= 0 {
+		at = legacyAt
+	}
+	if lo <= at && at < hi {
+		res.attempts += len(undated)
+		res.legacy += len(undated)
+		for _, refusal := range undated {
+			if refusal {
+				res.busy++
+			} else {
+				res.certs = append(res.certs, efficiencyCert{job.sha, at, at})
+			}
+		}
+	}
+	return res
+}
+
 // certificationEvidence counts certification attempts and busy refusals in
 // cert-*.log files ending in [lo, hi), and returns each PR's certified
 // (sha, start, end) spans and the number of legacy undated exits.
 func certificationEvidence(logdir string, lo, hi float64, markers []string) (map[int][]efficiencyCert, metricValues, int, error) {
+	return certificationEvidenceContext(context.Background(), logdir, lo, hi, markers)
+}
+
+func certificationEvidenceContext(ctx context.Context, logdir string, lo, hi float64, markers []string) (map[int][]efficiencyCert, metricValues, int, error) {
 	byPR := map[int][]efficiencyCert{}
 	busy, legacy, attempts := 0, 0, 0
+	if err := ctx.Err(); err != nil {
+		return nil, nil, 0, err
+	}
 	paths, err := globPaths(logdir, "cert-*.log")
 	if err != nil {
 		return nil, nil, 0, err
+	}
+	jobs := make([]certFileJob, 0, len(paths))
+	for _, path := range paths {
+		m := certLogRe.FindStringSubmatch(filepath.Base(path))
+		if m == nil {
+			continue
+		}
+		pr, _ := strconv.Atoi(m[1])
+		jobs = append(jobs, certFileJob{path: path, pr: pr, sha: m[2]})
+	}
+	if len(jobs) == 0 {
+		return byPR, metricValues{"cert_busy_refusals": num(0), "cert_attempts": num(0)}, 0, nil
 	}
 	markerBytes := make([][]byte, len(markers))
 	hasReplacementMarker := false
@@ -150,112 +400,55 @@ func certificationEvidence(logdir string, lo, hi float64, markers []string) (map
 			hasReplacementMarker = true
 		}
 	}
-	scanBuf := make([]byte, 64*1024)
-	for _, path := range paths {
-		m := certLogRe.FindStringSubmatch(filepath.Base(path))
-		if m == nil {
-			continue
-		}
-		fi, err := os.Stat(path)
-		if err != nil {
-			return nil, nil, 0, err
-		}
-		mtime := float64(fi.ModTime().UnixNano()) / 1e9
-		if mtime < lo {
-			continue
-		}
-		pr, _ := strconv.Atoi(m[1])
-		f, err := os.Open(path)
-		if err != nil {
-			return nil, nil, 0, err
-		}
-		refused, legacyAt := false, -1.0
-		var undated []bool
-		ended, start := 0.0, 0.0
-		sc := bufio.NewScanner(f)
-		sc.Buffer(scanBuf, 16*1024*1024)
-		sc.Split(scanUniversalLines)
-		for sc.Scan() {
-			line := sc.Bytes()
-			switch {
-			case bytes.HasPrefix(line, certStartPrefix):
-				rest := string(line[len(certStartPrefix):])
-				if !utf8.ValidString(rest) {
-					rest = strings.ToValidUTF8(rest, "\uFFFD")
-				}
-				fields := strings.Fields(rest)
-				if len(fields) == 0 {
-					f.Close()
-					return nil, nil, 0, fmt.Errorf("%s: CERT START without a time", path)
-				}
-				if start, err = parseStamp(fields[0]); err != nil {
-					f.Close()
-					return nil, nil, 0, fmt.Errorf("%s: %w", path, err)
-				}
-				if legacyAt < 0 && len(fields) == 2 {
-					if legacyAt, err = strconv.ParseFloat(fields[1], 64); err != nil {
-						f.Close()
-						return nil, nil, 0, fmt.Errorf("%s: %w", path, err)
+
+	results := make([]certFileResult, len(jobs))
+	if len(jobs) == 1 {
+		reader := getUniversalLineReader()
+		results[0] = scanCertLogFile(ctx, reader, jobs[0], lo, hi, markerBytes, hasReplacementMarker)
+		putUniversalLineReader(reader)
+	} else {
+		workers := min(len(jobs), efficiencyStreamWorkers)
+		var nextIdx atomic.Int64
+		var stop atomic.Bool
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Go(func() {
+				reader := getUniversalLineReader()
+				defer putUniversalLineReader(reader)
+				for {
+					if stop.Load() || ctx.Err() != nil {
+						return
+					}
+					i := int(nextIdx.Add(1) - 1)
+					if i >= len(jobs) {
+						return
+					}
+					results[i] = scanCertLogFile(ctx, reader, jobs[i], lo, hi, markerBytes, hasReplacementMarker)
+					if results[i].err != nil {
+						stop.Store(true)
+						return
 					}
 				}
-			case bytes.HasPrefix(line, certEndPrefix):
-				rest := strings.TrimSpace(string(line[len(certEndPrefix):]))
-				if !utf8.ValidString(rest) {
-					rest = strings.ToValidUTF8(rest, "\uFFFD")
-				}
-				if ended, err = parseStamp(rest); err != nil {
-					f.Close()
-					return nil, nil, 0, fmt.Errorf("%s: %w", path, err)
-				}
-			case bytes.HasPrefix(line, certExitPrefix):
-				nonZero, ok := parseCertExitCode(line[len(certExitPrefix):])
-				if !ok {
-					if !refused && len(markerBytes) > 0 && certHasMarker(line, markerBytes, hasReplacementMarker) {
-						refused = true
-					}
-					continue
-				}
-				refusal := nonZero && refused
-				if ended == 0 {
-					undated = append(undated, refusal)
-				} else if lo <= ended && ended < hi {
-					attempts++
-					if refusal {
-						busy++
-					} else {
-						s := start
-						if s == 0 {
-							s = ended
-						}
-						byPR[pr] = append(byPR[pr], efficiencyCert{m[2], s, ended})
-					}
-				}
-				refused, ended, start = false, 0, 0
-			case !refused && len(markerBytes) > 0:
-				if certHasMarker(line, markerBytes, hasReplacementMarker) {
-					refused = true
-				}
-			}
+			})
 		}
-		scanErr := sc.Err()
-		f.Close()
-		if scanErr != nil {
-			return nil, nil, 0, scanErr
+		wg.Wait()
+	}
+
+	if err := ctx.Err(); err != nil {
+		return nil, nil, 0, err
+	}
+	for i := range results {
+		if results[i].err != nil {
+			return nil, nil, 0, results[i].err
 		}
-		at := mtime
-		if legacyAt >= 0 {
-			at = legacyAt
-		}
-		if lo <= at && at < hi {
-			attempts += len(undated)
-			legacy += len(undated)
-			for _, refusal := range undated {
-				if refusal {
-					busy++
-				} else {
-					byPR[pr] = append(byPR[pr], efficiencyCert{m[2], at, at})
-				}
-			}
+	}
+	for i := range results {
+		r := &results[i]
+		busy += r.busy
+		legacy += r.legacy
+		attempts += r.attempts
+		if len(r.certs) > 0 {
+			byPR[r.pr] = append(byPR[r.pr], r.certs...)
 		}
 	}
 	return byPR, metricValues{"cert_busy_refusals": num(float64(busy)), "cert_attempts": num(float64(attempts))}, legacy, nil
@@ -377,18 +570,40 @@ func pollKind(tool string, args toolArguments) string {
 	return ""
 }
 
+// toolRequestsPresent decodes a JSON array (or null) without copying element
+// payloads, recording only whether it is non-empty.
+type toolRequestsPresent bool
+
+func (t *toolRequestsPresent) UnmarshalJSON(b []byte) error {
+	if bytes.Equal(b, []byte("null")) {
+		*t = false
+		return nil
+	}
+	if len(b) < 2 || b[0] != '[' || b[len(b)-1] != ']' {
+		return errors.New("toolRequests must be an array")
+	}
+	for _, c := range b[1 : len(b)-1] {
+		if c != ' ' && c != '\t' && c != '\r' && c != '\n' {
+			*t = true
+			return nil
+		}
+	}
+	*t = false
+	return nil
+}
+
 // sessionEvent is a line of a Copilot session's events.jsonl.
 type sessionEvent struct {
 	Type      string `json:"type"`
 	Timestamp string `json:"timestamp"`
 	Data      struct {
-		ToolName     string            `json:"toolName"`
-		ToolCallID   string            `json:"toolCallId"`
-		Arguments    *toolArguments    `json:"arguments"`
-		ToolRequests []json.RawMessage `json:"toolRequests"`
-		Kind         json.RawMessage   `json:"kind"` // a string or {"type": ...}
-		Source       *string           `json:"source"`
-		AgentTaskID  string            `json:"agentTaskId"`
+		ToolName     string              `json:"toolName"`
+		ToolCallID   string              `json:"toolCallId"`
+		Arguments    *toolArguments      `json:"arguments"`
+		ToolRequests toolRequestsPresent `json:"toolRequests"`
+		Kind         json.RawMessage     `json:"kind"` // a string or {"type": ...}
+		Source       *string             `json:"source"`
+		AgentTaskID  string              `json:"agentTaskId"`
 	} `json:"data"`
 }
 
@@ -408,11 +623,28 @@ type efficiencyLocalSession struct {
 	ID, Path string
 }
 
-var sessionEventKinds = map[string]bool{"tool.execution_start": true, "tool.execution_complete": true, "assistant.message": true,
-	"assistant.turn_start": true, "user.message": true, "system.notification": true}
-
 var (
-	evTypeWordBytes = []byte("type")
+	sessionEventKinds = map[string]bool{
+		"tool.execution_start":    true,
+		"tool.execution_complete": true,
+		"assistant.message":       true,
+		"assistant.turn_start":    true,
+		"user.message":            true,
+		"system.notification":     true,
+	}
+	evTypeWordBytes       = []byte("type")
+	evTimestampWordBytes  = []byte("timestamp")
+	evDataWordBytes       = []byte("data")
+	evNullBytes           = []byte("null")
+	sessionDataFieldBytes = [][]byte{
+		[]byte("toolName"),
+		[]byte("toolCallId"),
+		[]byte("arguments"),
+		[]byte("toolRequests"),
+		[]byte("kind"),
+		[]byte("source"),
+		[]byte("agentTaskId"),
+	}
 )
 
 func skipJSONString(b []byte, i int) int {
@@ -469,10 +701,52 @@ func skipJSONValue(b []byte, i int) int {
 	}
 }
 
-// classifySessionEventLine validates raw as JSON and extracts the final
-// top-level "type" value without heap allocation when possible. When
-// needDecode is true (non-object JSON, escaped or case-variant "type" key,
-// or escaped/non-string "type" value), the caller must decode with encoding/json.
+func isSessionDataField(key []byte) bool {
+	for _, f := range sessionDataFieldBytes {
+		if bytes.EqualFold(key, f) {
+			return true
+		}
+	}
+	return false
+}
+
+// skipValidatedSessionDataObject walks a syntactically valid JSON object for
+// sessionEvent.Data, returning needDecode=true if any field decoded into
+// sessionEvent.Data is present so encoding/json validates its type.
+func skipValidatedSessionDataObject(b []byte, i int) (next int, needDecode bool) {
+	n := len(b)
+	i = skipJSONWS(b, i+1)
+	for i < n {
+		if b[i] == '}' {
+			return i + 1, false
+		}
+		if b[i] == ',' {
+			i = skipJSONWS(b, i+1)
+			continue
+		}
+		if b[i] != '"' {
+			return 0, true
+		}
+		kStart := i + 1
+		kEnd := skipJSONString(b, i)
+		key := b[kStart : kEnd-1]
+		if bytes.IndexByte(key, '\\') >= 0 || isSessionDataField(key) {
+			return 0, true
+		}
+		i = skipJSONWS(b, kEnd)
+		if i >= n || b[i] != ':' {
+			return 0, true
+		}
+		i = skipJSONWS(b, i+1)
+		i = skipJSONWS(b, skipJSONValue(b, i))
+	}
+	return 0, true
+}
+
+// classifySessionEventLine validates trimmed as JSON, extracts the final
+// top-level "type" value, and checks that top-level "timestamp"/"data" types
+// are compatible with sessionEvent without heap allocation. When needDecode is
+// true, the caller must decode with encoding/json to classify or validate types.
 func classifySessionEventLine(trimmed []byte) (tracked, valid, needDecode bool) {
 	if !json.Valid(trimmed) {
 		return false, false, false
@@ -505,11 +779,9 @@ func classifySessionEventLine(trimmed []byte) (tracked, valid, needDecode bool) 
 			return false, true, true
 		}
 		i = skipJSONWS(trimmed, i+1)
-		if bytes.EqualFold(key, evTypeWordBytes) {
-			if !bytes.Equal(key, evTypeWordBytes) {
-				return false, true, true
-			}
-			if i >= n || trimmed[i] != '"' {
+		switch {
+		case bytes.EqualFold(key, evTypeWordBytes):
+			if !bytes.Equal(key, evTypeWordBytes) || i >= n || trimmed[i] != '"' {
 				return false, true, true
 			}
 			vStart := i + 1
@@ -520,195 +792,263 @@ func classifySessionEventLine(trimmed []byte) (tracked, valid, needDecode bool) 
 			}
 			lastType = val
 			i = skipJSONWS(trimmed, vEnd)
-			continue
+		case bytes.EqualFold(key, evTimestampWordBytes):
+			if i >= n {
+				return false, true, true
+			}
+			if trimmed[i] == '"' {
+				i = skipJSONWS(trimmed, skipJSONString(trimmed, i))
+			} else if bytes.HasPrefix(trimmed[i:], evNullBytes) {
+				i = skipJSONWS(trimmed, i+len(evNullBytes))
+			} else {
+				return false, true, true
+			}
+		case bytes.EqualFold(key, evDataWordBytes):
+			if i >= n {
+				return false, true, true
+			}
+			if trimmed[i] == '{' {
+				next, need := skipValidatedSessionDataObject(trimmed, i)
+				if need {
+					return false, true, true
+				}
+				i = skipJSONWS(trimmed, next)
+			} else if bytes.HasPrefix(trimmed[i:], evNullBytes) {
+				i = skipJSONWS(trimmed, i+len(evNullBytes))
+			} else {
+				return false, true, true
+			}
+		default:
+			i = skipJSONWS(trimmed, skipJSONValue(trimmed, i))
 		}
-		i = skipJSONWS(trimmed, skipJSONValue(trimmed, i))
 	}
 	return false, true, true
 }
 
-var errStopSessionStream = errors.New("stop session stream")
+type sessionCounts struct {
+	blockingQuestion float64
+	pollingTotal     float64
+	pollingReadBash  float64
+	pollingReadAgent float64
+	pollingSleep     float64
+	pollingGhWatch   float64
+	pollingEvents    float64
+	idleHoursOwner   float64
+	idleGapsOwner    float64
+	idleHoursNotif   float64
+	idleGapsNotif    float64
+}
 
-// streamUTF8UniversalLines streams path line-by-line handling \n, \r\n, and
-// bare \r without a per-line size cap, validating UTF-8 on every line.
-func streamUTF8UniversalLines(path string, fn func(line []byte, complete bool) error) error {
-	f, err := os.Open(path)
+func (c *sessionCounts) add(other *sessionCounts) {
+	c.blockingQuestion += other.blockingQuestion
+	c.pollingTotal += other.pollingTotal
+	c.pollingReadBash += other.pollingReadBash
+	c.pollingReadAgent += other.pollingReadAgent
+	c.pollingSleep += other.pollingSleep
+	c.pollingGhWatch += other.pollingGhWatch
+	c.pollingEvents += other.pollingEvents
+	c.idleHoursOwner += other.idleHoursOwner
+	c.idleGapsOwner += other.idleGapsOwner
+	c.idleHoursNotif += other.idleHoursNotif
+	c.idleGapsNotif += other.idleGapsNotif
+}
+
+func scanSessionFile(ctx context.Context, reader *universalLineReader, s efficiencyLocalSession, supervisor bool, lo, hi, idleSeconds float64) (sessionCounts, error) {
+	var counts sessionCounts
+	if err := ctx.Err(); err != nil {
+		return counts, err
+	}
+	f, err := os.Open(s.Path)
 	if err != nil {
-		return err
+		return counts, err
 	}
 	defer f.Close()
-	br := bufio.NewReaderSize(f, 256*1024)
-	var longBuf []byte
-	deliver := func(raw []byte, endedWithLF bool) error {
-		if !utf8.Valid(raw) {
-			return fmt.Errorf("%s: not UTF-8 text", path)
-		}
-		if bytes.IndexByte(raw, '\r') < 0 {
-			return fn(raw, endedWithLF)
-		}
-		for len(raw) > 0 {
-			cr := bytes.IndexByte(raw, '\r')
-			if cr < 0 {
-				return fn(raw, endedWithLF)
-			}
-			// If \r is the last byte and endedWithLF is true, it was \r\n.
-			if cr == len(raw)-1 && endedWithLF {
-				return fn(raw[:cr], true)
-			}
-			if err := fn(raw[:cr], true); err != nil {
-				return err
-			}
-			raw = raw[cr+1:]
-		}
-		return nil
+
+	type call struct {
+		at       float64
+		category string
 	}
-	for {
-		frag, err := br.ReadSlice('\n')
-		if err == nil {
-			var line []byte
-			if len(longBuf) > 0 {
-				longBuf = append(longBuf, frag[:len(frag)-1]...)
-				line = longBuf
-				longBuf = longBuf[:0]
-			} else {
-				line = frag[:len(frag)-1]
-			}
-			if derr := deliver(line, true); derr != nil {
-				if errors.Is(derr, errStopSessionStream) {
-					return nil
-				}
-				return derr
-			}
-			continue
+	active := map[string]call{}
+	final, resumeAt, resumeWho := 0.0, 0.0, ""
+	span := func(start, end float64) float64 { return max(min(end, hi)-max(start, lo), 0) / 3600 }
+	var ev sessionEvent
+
+	err = reader.forEachLineContext(ctx, f, func(line []byte, complete bool) error {
+		if !utf8.Valid(line) {
+			return fmt.Errorf("%s: not UTF-8 text", s.Path)
 		}
-		if err == bufio.ErrBufferFull {
-			longBuf = append(longBuf, frag...)
-			continue
-		}
-		if err == io.EOF {
-			var line []byte
-			if len(longBuf) > 0 {
-				longBuf = append(longBuf, frag...)
-				line = longBuf
-			} else {
-				line = frag
-			}
-			if len(line) > 0 {
-				if derr := deliver(line, false); derr != nil && !errors.Is(derr, errStopSessionStream) {
-					return derr
-				}
-			}
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) == 0 {
 			return nil
 		}
-		return err
-	}
+		tracked, valid, needDecode := classifySessionEventLine(trimmed)
+		if valid && !needDecode && !tracked {
+			return nil
+		}
+		ev = sessionEvent{}
+		if uerr := json.Unmarshal(trimmed, &ev); uerr != nil {
+			if complete {
+				return fmt.Errorf("%s: %w", s.Path, uerr)
+			}
+			return errStopLineScan
+		}
+		if !sessionEventKinds[ev.Type] {
+			return nil
+		}
+		at, perr := parseStamp(ev.Timestamp)
+		if perr != nil {
+			return fmt.Errorf("%s: %w", s.Path, perr)
+		}
+		switch ev.Type {
+		case "tool.execution_start":
+			tool := strings.TrimPrefix(ev.Data.ToolName, "functions.")
+			category := "question"
+			if tool != "ask_user" {
+				var args toolArguments
+				if ev.Data.Arguments != nil {
+					args = *ev.Data.Arguments
+				}
+				category = pollKind(tool, args)
+			}
+			if category != "" {
+				active[ev.Data.ToolCallID] = call{at, category}
+			}
+		case "tool.execution_complete":
+			if c, ok := active[ev.Data.ToolCallID]; ok {
+				delete(active, ev.Data.ToolCallID)
+				d := span(c.at, at)
+				if c.category == "question" {
+					counts.blockingQuestion += d
+				} else if d != 0 {
+					counts.pollingTotal += d
+					switch c.category {
+					case "read_bash":
+						counts.pollingReadBash += d
+					case "read_agent":
+						counts.pollingReadAgent += d
+					case "bash.sleep":
+						counts.pollingSleep += d
+					case "bash.gh_watch":
+						counts.pollingGhWatch += d
+					case "bash.pr_coord_events":
+						counts.pollingEvents += d
+					}
+				}
+			}
+		}
+		if !supervisor {
+			return nil
+		}
+		switch {
+		case ev.Type == "assistant.message" && !bool(ev.Data.ToolRequests):
+			final, resumeWho = at, ""
+		case ev.Type == "system.notification" || ev.Type == "user.message":
+			kind := ev.notificationKind()
+			if ev.Type == "system.notification" && (kind == "instruction_discovered" || kind == "instruction_updated") {
+				return nil
+			}
+			// Agent and scheduled follow-ups are not owner messages.
+			who := "notification"
+			if ev.Type == "user.message" && (ev.Data.Source == nil || *ev.Data.Source == "user") && ev.Data.AgentTaskID == "" {
+				who = "owner"
+			}
+			if final != 0 {
+				resumeAt, resumeWho = at, who
+			}
+		case ev.Type == "assistant.turn_start" && final != 0:
+			if resumeWho != "" && resumeAt-final >= idleSeconds && lo <= resumeAt && resumeAt < hi {
+				if resumeWho == "owner" {
+					counts.idleHoursOwner += (resumeAt - final) / 3600
+					counts.idleGapsOwner++
+				} else {
+					counts.idleHoursNotif += (resumeAt - final) / 3600
+					counts.idleGapsNotif++
+				}
+			}
+			final, resumeWho = 0, ""
+		}
+		return nil
+	})
+	return counts, err
 }
 
 // sessionMetrics measures polling, blocking questions and supervisor idle
 // gaps from Copilot session events.
 func sessionMetrics(sessions []efficiencyLocalSession, supervisors map[string]bool, lo, hi, idleSeconds float64) (metricValues, error) {
-	hours := map[string]float64{"blocking_question_hours": 0, "polling_hours": 0}
-	for _, tool := range []string{"read_bash", "read_agent", "bash.sleep", "bash.gh_watch", "bash.pr_coord_events"} {
-		hours["polling_hours."+tool] = 0
+	return sessionMetricsContext(context.Background(), sessions, supervisors, lo, hi, idleSeconds)
+}
+
+func sessionMetricsContext(ctx context.Context, sessions []efficiencyLocalSession, supervisors map[string]bool, lo, hi, idleSeconds float64) (metricValues, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	if len(supervisors) > 0 {
-		for _, who := range []string{"owner", "notification"} {
-			hours["supervisor_idle_hours_"+who], hours["supervisor_idle_gaps_"+who] = 0, 0
-		}
-	}
-	span := func(start, end float64) float64 { return max(min(end, hi)-max(start, lo), 0) / 3600 }
-	for _, s := range sessions {
-		type call struct {
-			at       float64
-			category string
-		}
-		active := map[string]call{}
-		final, resumeAt, resumeWho := 0.0, 0.0, ""
-		supervisor := supervisors[s.ID]
-		err := streamUTF8UniversalLines(s.Path, func(raw []byte, complete bool) error {
-			trimmed := bytes.TrimSpace(raw)
-			if len(trimmed) == 0 {
-				return nil
-			}
-			tracked, valid, needDecode := classifySessionEventLine(trimmed)
-			if valid && !needDecode && !tracked {
-				return nil
-			}
-			var e sessionEvent
-			if err := json.Unmarshal(trimmed, &e); err != nil {
-				if complete {
-					return fmt.Errorf("%s: %w", s.Path, err)
-				}
-				return errStopSessionStream
-			}
-			if !sessionEventKinds[e.Type] {
-				return nil
-			}
-			at, err := parseStamp(e.Timestamp)
-			if err != nil {
-				return fmt.Errorf("%s: %w", s.Path, err)
-			}
-			switch e.Type {
-			case "tool.execution_start":
-				tool := strings.TrimPrefix(e.Data.ToolName, "functions.")
-				category := "question"
-				if tool != "ask_user" {
-					var args toolArguments
-					if e.Data.Arguments != nil {
-						args = *e.Data.Arguments
-					}
-					category = pollKind(tool, args)
-				}
-				if category != "" {
-					active[e.Data.ToolCallID] = call{at, category}
-				}
-			case "tool.execution_complete":
-				if c, ok := active[e.Data.ToolCallID]; ok {
-					delete(active, e.Data.ToolCallID)
-					d := span(c.at, at)
-					if c.category == "question" {
-						hours["blocking_question_hours"] += d
-					} else if d != 0 {
-						hours["polling_hours"] += d
-						hours["polling_hours."+c.category] += d
-					}
-				}
-			}
-			if !supervisor {
-				return nil
-			}
-			switch {
-			case e.Type == "assistant.message" && len(e.Data.ToolRequests) == 0:
-				final, resumeWho = at, ""
-			case e.Type == "system.notification" || e.Type == "user.message":
-				kind := e.notificationKind()
-				if e.Type == "system.notification" && (kind == "instruction_discovered" || kind == "instruction_updated") {
-					return nil
-				}
-				// Agent and scheduled follow-ups are not owner messages.
-				who := "notification"
-				if e.Type == "user.message" && (e.Data.Source == nil || *e.Data.Source == "user") && e.Data.AgentTaskID == "" {
-					who = "owner"
-				}
-				if final != 0 {
-					resumeAt, resumeWho = at, who
-				}
-			case e.Type == "assistant.turn_start" && final != 0:
-				if resumeWho != "" && resumeAt-final >= idleSeconds && lo <= resumeAt && resumeAt < hi {
-					hours["supervisor_idle_hours_"+resumeWho] += (resumeAt - final) / 3600
-					hours["supervisor_idle_gaps_"+resumeWho]++
-				}
-				final, resumeWho = 0, ""
-			}
-			return nil
-		})
+	var total sessionCounts
+	if len(sessions) == 1 {
+		reader := getUniversalLineReader()
+		c, err := scanSessionFile(ctx, reader, sessions[0], supervisors[sessions[0].ID], lo, hi, idleSeconds)
+		putUniversalLineReader(reader)
 		if err != nil {
 			return nil, err
 		}
+		total = c
+	} else if len(sessions) > 1 {
+		results := make([]sessionCounts, len(sessions))
+		errs := make([]error, len(sessions))
+		workers := min(len(sessions), efficiencyStreamWorkers)
+		var nextIdx atomic.Int64
+		var stop atomic.Bool
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Go(func() {
+				reader := getUniversalLineReader()
+				defer putUniversalLineReader(reader)
+				for {
+					if stop.Load() || ctx.Err() != nil {
+						return
+					}
+					i := int(nextIdx.Add(1) - 1)
+					if i >= len(sessions) {
+						return
+					}
+					s := sessions[i]
+					c, err := scanSessionFile(ctx, reader, s, supervisors[s.ID], lo, hi, idleSeconds)
+					results[i] = c
+					if err != nil {
+						errs[i] = err
+						stop.Store(true)
+						return
+					}
+				}
+			})
+		}
+		wg.Wait()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		for _, err := range errs {
+			if err != nil {
+				return nil, err
+			}
+		}
+		for i := range results {
+			total.add(&results[i])
+		}
 	}
-	metrics := metricValues{}
-	for k, v := range hours {
-		metrics[k] = num(v)
+
+	metrics := metricValues{
+		"blocking_question_hours":            num(total.blockingQuestion),
+		"polling_hours":                      num(total.pollingTotal),
+		"polling_hours.read_bash":            num(total.pollingReadBash),
+		"polling_hours.read_agent":           num(total.pollingReadAgent),
+		"polling_hours.bash.sleep":           num(total.pollingSleep),
+		"polling_hours.bash.gh_watch":        num(total.pollingGhWatch),
+		"polling_hours.bash.pr_coord_events": num(total.pollingEvents),
+	}
+	if len(supervisors) > 0 {
+		metrics["supervisor_idle_hours_owner"] = num(total.idleHoursOwner)
+		metrics["supervisor_idle_gaps_owner"] = num(total.idleGapsOwner)
+		metrics["supervisor_idle_hours_notification"] = num(total.idleHoursNotif)
+		metrics["supervisor_idle_gaps_notification"] = num(total.idleGapsNotif)
 	}
 	return metrics, nil
 }
@@ -783,7 +1123,7 @@ func sessionEvidence(ctx context.Context, project *Project, lo, hi float64, extr
 			}
 		}
 		if len(sessions) > 0 {
-			metrics, err = sessionMetrics(sessions, available, lo, hi, eff.IdleGapMinutes*60)
+			metrics, err = sessionMetricsContext(ctx, sessions, available, lo, hi, eff.IdleGapMinutes*60)
 		}
 	}
 	if ctx.Err() != nil {

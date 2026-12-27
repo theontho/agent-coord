@@ -1886,6 +1886,8 @@ func trainAwaitChecks(ctx context.Context, n int, wt, branch, head string, stack
 	return true, nil
 }
 
+const trainRerunWorkers = 8
+
 // trainRerunCancelled reruns, once per head, the workflow runs whose only
 // failures are cancelled jobs, and reports whether it did.
 func trainRerunCancelled(ctx context.Context, n int, rows []CheckRow, action *Retry) (bool, error) {
@@ -1907,18 +1909,108 @@ func trainRerunCancelled(ctx context.Context, n int, rows []CheckRow, action *Re
 	if previous, err := action.Previous("cancelled"); err != nil || len(previous) > 0 {
 		return false, err
 	}
-	for _, r := range failedRuns {
-		only, err := trainOnlyCancelledRun(ctx, r)
+	if len(failedRuns) == 1 {
+		only, err := trainOnlyCancelledRun(ctx, failedRuns[0])
 		if err != nil || !only {
 			return false, err
+		}
+	} else {
+		type inspectResult struct {
+			ran  bool
+			only bool
+			err  error
+		}
+		results := make([]inspectResult, len(failedRuns))
+		errs := make([]error, len(failedRuns))
+		inspectCtx, cancelInspect := context.WithCancel(ctx)
+		defer cancelInspect()
+
+		jobs := make(chan int, len(failedRuns))
+		for i := range failedRuns {
+			jobs <- i
+		}
+		close(jobs)
+
+		workers := min(len(failedRuns), trainRerunWorkers)
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Go(func() {
+				for i := range jobs {
+					if inspectCtx.Err() != nil {
+						return
+					}
+					only, err := trainOnlyCancelledRun(inspectCtx, failedRuns[i])
+					results[i] = inspectResult{ran: true, only: only, err: err}
+					errs[i] = err
+					if err != nil || !only {
+						cancelInspect()
+					}
+				}
+			})
+		}
+		wg.Wait()
+
+		if ctx.Err() != nil {
+			if err := firstPoolErr(ctx, errs...); err != nil {
+				return false, err
+			}
+			return false, ctx.Err()
+		}
+		if err := firstPoolErr(ctx, errs...); err != nil && !errors.Is(err, context.Canceled) {
+			return false, err
+		}
+		for _, res := range results {
+			if res.ran && res.err == nil && !res.only {
+				return false, nil
+			}
+		}
+		for _, res := range results {
+			if !res.ran || !res.only || res.err != nil {
+				if err := firstPoolErr(ctx, errs...); err != nil {
+					return false, err
+				}
+				return false, errors.New("cancelled run inspection aborted")
+			}
 		}
 	}
 	if _, err := action.Record("cancelled", "Cancelled workflows: "+jsonList(failedRuns)); err != nil {
 		return false, err
 	}
-	for _, r := range failedRuns {
-		if _, _, err := trainSh(ctx, GhArgv("run", "rerun", r, "--failed"), "", 0); err != nil {
+	if len(failedRuns) == 1 {
+		if _, _, err := trainSh(ctx, GhArgv("run", "rerun", failedRuns[0], "--failed"), "", 0); err != nil {
 			return false, err
+		}
+	} else {
+		// action.Record has already marked the batch as retried, so let every
+		// independent rerun finish instead of cancelling siblings on one failure.
+		errs := make([]error, len(failedRuns))
+		jobs := make(chan int, len(failedRuns))
+		for i := range failedRuns {
+			jobs <- i
+		}
+		close(jobs)
+
+		workers := min(len(failedRuns), trainRerunWorkers)
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Go(func() {
+				for i := range jobs {
+					if ctx.Err() != nil {
+						return
+					}
+					if _, _, err := trainSh(ctx, GhArgv("run", "rerun", failedRuns[i], "--failed"), "", 0); err != nil {
+						errs[i] = err
+					}
+				}
+			})
+		}
+		wg.Wait()
+
+		if err := firstPoolErr(ctx, errs...); err != nil {
+			return false, err
+		}
+		if ctx.Err() != nil {
+			return false, ctx.Err()
 		}
 	}
 	return true, trainStatus(ctx, n, "waiting", "reran cancelled jobs; waiting for PR checks")

@@ -15,9 +15,11 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
@@ -216,14 +218,73 @@ var (
 
 // efficiencyInputs gathers one week's metrics and coverage notes.
 func efficiencyInputs(ctx context.Context, project *Project, github *GitHub, lo, hi int, override metricValues, supervisors []string) (metricValues, []string, error) {
-	notes := []string{}
 	logdir := filepath.Join(project.Data, "logs")
 	markers := append(slices.Clone(project.Cfg.Certification.BusyMarkers), "No available certification host", " is held by ")
-	certs, local, legacy, err := efficiencyReportCertification(logdir, float64(lo), float64(hi), markers)
-	if err != nil {
+
+	collectCtx, cancelCollect := context.WithCancel(ctx)
+	defer cancelCollect()
+
+	var (
+		local        metricValues
+		legacy       int
+		haveLogs     bool
+		certErr      error
+		gh           metricValues
+		missingDelta int
+		ghErr        error
+
+		queue      metricValues
+		queueNotes []string
+		queueErr   error
+
+		copilot      metricValues
+		sessionNotes []string
+		sessErr      error
+	)
+
+	var wg sync.WaitGroup
+	// Branch 1: local certification logs -> GitHub collection (depends on certs).
+	wg.Go(func() {
+		var certs map[int][]efficiencyCert
+		if reflect.ValueOf(efficiencyReportCertification).Pointer() == reflect.ValueOf(certificationEvidence).Pointer() {
+			certs, local, legacy, certErr = certificationEvidenceContext(collectCtx, logdir, float64(lo), float64(hi), markers)
+		} else {
+			certs, local, legacy, certErr = efficiencyReportCertification(logdir, float64(lo), float64(hi), markers)
+		}
+		if certErr != nil {
+			cancelCollect()
+			return
+		}
+		haveLogs = Exists(logdir)
+		missing := github.MissingAttempts
+		gh, ghErr = github.Collect(collectCtx, lo, hi, certs)
+		if ghErr != nil {
+			cancelCollect()
+			return
+		}
+		missingDelta = github.MissingAttempts - missing
+	})
+	// Branch 2: lease queue evidence (independent of certification logs and GitHub).
+	wg.Go(func() {
+		queue, queueNotes, queueErr = efficiencyReportLeases(collectCtx, project, float64(lo), float64(hi))
+		if queueErr != nil {
+			cancelCollect()
+		}
+	})
+	// Branch 3: Copilot session evidence (independent of certification logs, GitHub, and leases).
+	wg.Go(func() {
+		copilot, sessionNotes, sessErr = efficiencyReportSessions(collectCtx, project, float64(lo), float64(hi), supervisors)
+		if sessErr != nil {
+			cancelCollect()
+		}
+	})
+	wg.Wait()
+
+	if err := firstPoolErr(ctx, certErr, ghErr, queueErr, sessErr); err != nil {
 		return nil, nil, err
 	}
-	haveLogs := Exists(logdir)
+
+	notes := []string{}
 	if !haveLogs {
 		notes = append(notes, "Certification logs unavailable.")
 		local = metricValues{}
@@ -231,25 +292,12 @@ func efficiencyInputs(ctx context.Context, project *Project, github *GitHub, lo,
 	if legacy != 0 {
 		notes = append(notes, fmt.Sprintf("%d legacy certification exits dated by their file's last pre-upgrade modification time.", legacy))
 	}
-	missing := github.MissingAttempts
-	gh, err := github.Collect(ctx, lo, hi, certs)
-	if err != nil {
-		return nil, nil, err
-	}
 	metrics := maps.Clone(gh)
 	if !haveLogs {
 		metrics["superseded_certifications"] = nil
 	}
-	if github.MissingAttempts > missing {
-		notes = append(notes, fmt.Sprintf("%d earlier Actions attempts were missing; rerun-only passes are a lower bound.", github.MissingAttempts-missing))
-	}
-	queue, queueNotes, err := efficiencyReportLeases(ctx, project, float64(lo), float64(hi))
-	if err != nil {
-		return nil, nil, err
-	}
-	copilot, sessionNotes, err := efficiencyReportSessions(ctx, project, float64(lo), float64(hi), supervisors)
-	if err != nil {
-		return nil, nil, err
+	if missingDelta > 0 {
+		notes = append(notes, fmt.Sprintf("%d earlier Actions attempts were missing; rerun-only passes are a lower bound.", missingDelta))
 	}
 	notes = append(append(notes, queueNotes...), sessionNotes...)
 	if len(override) > 0 {
