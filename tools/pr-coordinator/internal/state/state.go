@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"time"
 )
 
 // State is state.json, the coordinator dashboard's state.
@@ -453,52 +454,13 @@ func WriteJSON(path string, v any) error {
 	return err
 }
 
-// WriteFileAtomic replaces path with data through a synced temporary file
-// in the same directory and a rename, keeping the file's permissions;
-// readers see the old or the new file.
-func WriteFileAtomic(path string, data []byte) error {
+func writeFileAtomic(path string, data []byte, perm os.FileMode, syncFile bool) error {
 	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
 	if err != nil {
 		return err
 	}
 	tmp := f.Name()
 	defer os.Remove(tmp)
-	mode := os.FileMode(0o644)
-	if fi, err := os.Stat(path); err == nil {
-		mode = fi.Mode().Perm()
-	}
-	if err := f.Chmod(mode); err != nil && runtime.GOOS != "windows" {
-		f.Close()
-		return err
-	}
-	if _, err := f.Write(data); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
-}
-
-// WriteFileAtomicNoSync replaces path with data through a temporary file in
-// the same directory and an atomic rename, omitting fsync. Use only for
-// immutable, re-fetchable cache entries where losing a recent write on sudden
-// power loss is harmless and simply causes a re-fetch.
-func WriteFileAtomicNoSync(path string, data []byte, perm os.FileMode) error {
-	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
-	if err != nil {
-		return err
-	}
-	tmp := f.Name()
-	defer os.Remove(tmp)
-	if perm == 0 {
-		perm = 0o644
-	}
 	if err := f.Chmod(perm); err != nil && runtime.GOOS != "windows" {
 		f.Close()
 		return err
@@ -507,8 +469,51 @@ func WriteFileAtomicNoSync(path string, data []byte, perm os.FileMode) error {
 		f.Close()
 		return err
 	}
+	if syncFile {
+		if err := f.Sync(); err != nil {
+			f.Close()
+			return err
+		}
+	}
 	if err := f.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	return renameAtomic(tmp, path)
+}
+
+func renameWithRetry(tmp, path string, renameFn func(string, string) error, isRetryable func(error) bool) error {
+	const maxAttempts = 16
+	delay := time.Millisecond
+	var err error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		err = renameFn(tmp, path)
+		if err == nil || !isRetryable(err) || attempt == maxAttempts-1 {
+			return err
+		}
+		time.Sleep(delay)
+		delay = min(delay*2, 50*time.Millisecond)
+	}
+	return err
+}
+
+// WriteFileAtomic replaces path with data through a synced temporary file
+// in the same directory and a rename, keeping the file's permissions;
+// readers see the old or the new file.
+func WriteFileAtomic(path string, data []byte) error {
+	mode := os.FileMode(0o644)
+	if fi, err := os.Stat(path); err == nil {
+		mode = fi.Mode().Perm()
+	}
+	return writeFileAtomic(path, data, mode, true)
+}
+
+// WriteFileAtomicNoSync replaces path with data through a temporary file in
+// the same directory and an atomic rename, omitting fsync. Use only for
+// immutable, re-fetchable cache entries where losing a recent write on sudden
+// power loss is harmless and simply causes a re-fetch.
+func WriteFileAtomicNoSync(path string, data []byte, perm os.FileMode) error {
+	if perm == 0 {
+		perm = 0o644
+	}
+	return writeFileAtomic(path, data, perm, false)
 }
