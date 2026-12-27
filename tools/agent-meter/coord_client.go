@@ -80,12 +80,21 @@ func callCoord(request map[string]any, socketPath string, retry float64, _ bool)
 		}
 		return rawCallCoord(request, sock)
 	}
-	deadline := time.Now().Add(time.Duration(retry * float64(time.Second)))
-	for {
-		path := socketPath
-		if path == "" {
-			path = SocketPath
+	path := socketPath
+	if path == "" {
+		path = SocketPath
+	}
+	if retry <= 0 {
+		// Fast-fail immediately when no retries are requested and the socket/endpoint file is absent.
+		if _, err := os.Stat(path); err != nil && os.IsNotExist(err) {
+			return nil, fail("agent-coord: the service isn't reachable (%v)", err)
 		}
+		return rawCallCoord(request, path)
+	}
+	deadline := time.Now().Add(time.Duration(retry * float64(time.Second)))
+	backoff := 50 * time.Millisecond
+	const maxBackoff = 200 * time.Millisecond
+	for {
 		reply, err := rawCallCoord(request, path)
 		if err == nil {
 			return reply, nil
@@ -93,14 +102,25 @@ func callCoord(request map[string]any, socketPath string, retry float64, _ bool)
 		if e, ok := err.(*exitError); ok && e.service {
 			return nil, err
 		}
-		if !time.Now().Before(deadline) {
+		rem := time.Until(deadline)
+		if rem <= 0 {
 			return nil, err
 		}
-		time.Sleep(time.Second)
+		sleep := backoff
+		if sleep > rem {
+			sleep = rem
+		}
+		time.Sleep(sleep)
+		if backoff < maxBackoff {
+			backoff *= 2
+			if backoff > maxBackoff {
+				backoff = maxBackoff
+			}
+		}
 	}
 }
 
-func rawCallCoord(request map[string]any, socketPath string) (map[string]any, error) {
+func rawCallCoordBytes(request map[string]any, socketPath string) ([]byte, error) {
 	unreachable := func(err error) error {
 		return fail("agent-coord: the service isn't reachable (%v)", err)
 	}
@@ -154,9 +174,47 @@ func rawCallCoord(request map[string]any, socketPath string) (map[string]any, er
 	if _, err = conn.Write(append(payload, '\n')); err != nil {
 		return nil, unreachable(err)
 	}
-	data, err := bufio.NewReader(conn).ReadBytes('\n')
+	data, err := bufio.NewReaderSize(conn, 64*1024).ReadBytes('\n')
 	if err != nil && err != io.EOF {
 		return nil, unreachable(err)
+	}
+	return data, nil
+}
+
+var coordErrorKey = []byte(`"error"`)
+
+// rawCallCoordInto sends request over IPC and decodes the JSON reply directly
+// into dst without an intermediate map[string]any pass.
+func rawCallCoordInto(request map[string]any, socketPath string, dst any) error {
+	data, err := rawCallCoordBytes(request, socketPath)
+	if err != nil {
+		return err
+	}
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return fail("agent-coord: no answer from the service (not an object)")
+	}
+	if bytes.Contains(trimmed, coordErrorKey) {
+		var errProbe struct {
+			Error any `json:"error"`
+		}
+		if json.Unmarshal(trimmed, &errProbe) == nil && errProbe.Error != nil {
+			return &exitError{msg: fmt.Sprintf("agent-coord: %v", errProbe.Error), code: 1, service: true}
+		}
+	}
+	if dst == nil {
+		return nil
+	}
+	if err := json.Unmarshal(trimmed, dst); err != nil {
+		return fail("agent-coord: no answer from the service (%v)", err)
+	}
+	return nil
+}
+
+func rawCallCoord(request map[string]any, socketPath string) (map[string]any, error) {
+	data, err := rawCallCoordBytes(request, socketPath)
+	if err != nil {
+		return nil, err
 	}
 	var rep map[string]any
 	if err := json.Unmarshal(data, &rep); err != nil || rep == nil {
@@ -254,12 +312,55 @@ func readHistory(since float64, path string) []map[string]any {
 	return events
 }
 
+var (
+	historyTimeKey = []byte(`"time":`)
+)
+
+// extractHistoryLineTime parses the top-level "time" numeric field from a
+// history JSONL line without allocating a map[string]any. If the key appears
+// escaped or multiple times on the line, it returns false so the caller falls
+// back to full JSON unmarshaling.
+func extractHistoryLineTime(line []byte) (float64, bool) {
+	idx := bytes.Index(line, historyTimeKey)
+	if idx < 0 {
+		return 0, false
+	}
+	if idx > 0 && line[idx-1] == '\\' {
+		return 0, false
+	}
+	p := idx + len(historyTimeKey)
+	if bytes.Contains(line[p:], historyTimeKey) {
+		return 0, false
+	}
+	for p < len(line) && (line[p] == ' ' || line[p] == '\t') {
+		p++
+	}
+	start := p
+	for p < len(line) {
+		c := line[p]
+		if (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '+' || c == 'e' || c == 'E' {
+			p++
+			continue
+		}
+		break
+	}
+	if p == start {
+		return 0, false
+	}
+	v, err := strconv.ParseFloat(string(line[start:p]), 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, false
+	}
+	return v, true
+}
+
 func eachHistoryFiltered(since float64, path string, wantAny [][]byte, fn func(map[string]any)) {
 	activePath := path
 	if activePath == "" {
 		activePath = HistoryFile
 	}
 	useMtimeSkip := since > 0 && math.Abs(nowFn()-float64(time.Now().Unix())) < 300
+	scanBuf := make([]byte, 64*1024)
 	for _, name := range historyFiles(path) {
 		if useMtimeSkip && name != activePath {
 			if fi, err := os.Stat(name); err == nil && float64(fi.ModTime().Unix())+60 < since {
@@ -270,31 +371,64 @@ func eachHistoryFiltered(since float64, path string, wantAny [][]byte, fn func(m
 		if err != nil {
 			continue
 		}
-		r := bufio.NewReaderSize(rc, 64*1024)
-		for {
-			line, err := r.ReadBytes('\n')
-			trimmed := bytes.TrimSpace(line)
-			if len(trimmed) > 0 {
-				want := len(wantAny) == 0
-				for _, sub := range wantAny {
-					if bytes.Contains(trimmed, sub) {
-						want = true
-						break
-					}
-				}
-				if want {
-					var e map[string]any
-					if json.Unmarshal(trimmed, &e) == nil && e != nil && numOr(e, "time", 0) >= since {
-						fn(e)
-					}
+		scanner := bufio.NewScanner(rc)
+		scanner.Buffer(scanBuf, 16*1024*1024)
+		for scanner.Scan() {
+			trimmed := bytes.TrimSpace(scanner.Bytes())
+			if len(trimmed) == 0 {
+				continue
+			}
+			want := len(wantAny) == 0
+			for _, sub := range wantAny {
+				if bytes.Contains(trimmed, sub) {
+					want = true
+					break
 				}
 			}
-			if err != nil {
-				break
+			if !want {
+				continue
+			}
+			if since > 0 {
+				if ts, ok := extractHistoryLineTime(trimmed); ok && ts < since {
+					continue
+				}
+			}
+			var e map[string]any
+			if json.Unmarshal(trimmed, &e) == nil && e != nil && numOr(e, "time", 0) >= since {
+				fn(e)
 			}
 		}
 		_ = rc.Close()
 	}
+}
+
+// scanHistoryAlertsAndJobs scans history.jsonl* in a single pass and extracts
+// both alert events ("alert", "alert-cleared") and job lifecycle events
+// ("ended", "waiting") at or after since.
+func scanHistoryAlertsAndJobs(since float64, path string) (alerts []map[string]any, jobEvents []map[string]any) {
+	if !isDefaultReadHistoryFn() {
+		for _, e := range readHistoryFn(since, path) {
+			ev := str(e["event"])
+			if ev == "alert" || ev == "alert-cleared" {
+				alerts = append(alerts, e)
+			}
+			if ev == "ended" || ev == "waiting" {
+				jobEvents = append(jobEvents, e)
+			}
+		}
+		return alerts, jobEvents
+	}
+	want := [][]byte{[]byte(`"alert`), []byte(`"ended"`), []byte(`"waiting"`)}
+	eachHistoryFiltered(since, path, want, func(e map[string]any) {
+		ev := str(e["event"])
+		if ev == "alert" || ev == "alert-cleared" {
+			alerts = append(alerts, e)
+		}
+		if ev == "ended" || ev == "waiting" {
+			jobEvents = append(jobEvents, e)
+		}
+	})
+	return alerts, jobEvents
 }
 
 func readJobs(since float64, dir string) []map[string]any {
@@ -439,12 +573,21 @@ func jobsFromHistory(events []map[string]any) []map[string]any {
 	return records
 }
 
-func loadCoordJobRecords(since float64) []map[string]any {
+func loadCoordJobRecordsFromEvents(since float64, histEvents []map[string]any) []map[string]any {
 	records := readJobsFn(since, "")
-	seen := map[string]bool{}
+	seen := make(map[string]bool, len(records))
 	for _, r := range records {
 		seen[str(r["id"])] = true
 	}
+	for _, r := range jobsFromHistory(histEvents) {
+		if !seen[str(r["id"])] {
+			records = append(records, r)
+		}
+	}
+	return records
+}
+
+func loadCoordJobRecords(since float64) []map[string]any {
 	var histEvents []map[string]any
 	if isDefaultReadHistoryFn() {
 		eachHistoryFiltered(since, "", [][]byte{[]byte(`"ended"`), []byte(`"waiting"`)}, func(e map[string]any) {
@@ -453,10 +596,49 @@ func loadCoordJobRecords(since float64) []map[string]any {
 	} else {
 		histEvents = readHistoryFn(since, "")
 	}
-	for _, r := range jobsFromHistory(histEvents) {
-		if !seen[str(r["id"])] {
-			records = append(records, r)
+	return loadCoordJobRecordsFromEvents(since, histEvents)
+}
+
+func buildCoordJobsPayload(sinceSec float64, top int, records []map[string]any) map[string]any {
+	sort.SliceStable(records, func(i, j int) bool {
+		return numOr(records[i], "t", 0) > numOr(records[j], "t", 0)
+	})
+	shown := records
+	if top > 0 && len(shown) > top {
+		shown = shown[:top]
+	}
+	if shown == nil {
+		shown = []map[string]any{}
+	}
+	windowWh := 0.0
+	windowCostByCur := map[string]float64{}
+	for _, r := range records {
+		if v, ok := num(r["ew"]); ok && v > 0 {
+			windowWh += v
+		}
+		pc := fv(r["power_cost_usd"])
+		if pc <= 0 {
+			pc = fv(r["cost"])
+		}
+		if pc > 0 {
+			cur := firstNonEmpty(strings.TrimSpace(str(r["cur"])), "$")
+			windowCostByCur[cur] += pc
 		}
 	}
-	return records
+	payload := map[string]any{
+		"since_seconds":     sinceSec,
+		"jobs":              shown,
+		"window_jobs_total": len(records),
+	}
+	if windowWh > 0 {
+		payload["window_energy_wh"] = round(windowWh, 3)
+	}
+	if len(windowCostByCur) > 0 {
+		rounded := make(map[string]float64, len(windowCostByCur))
+		for cur, v := range windowCostByCur {
+			rounded[cur] = round(v, 4)
+		}
+		payload["window_power_cost_by_currency"] = rounded
+	}
+	return payload
 }

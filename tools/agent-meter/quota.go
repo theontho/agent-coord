@@ -2379,13 +2379,35 @@ func collectQuotasWithLimits(cfg *ElasticConfig, providerFilter string, refresh,
 	// Pass 2: peer-first cache adoption (non-forced, non-cachedOnly, share_quotas enabled).
 	if canCheckPeers && needPeerCheck {
 		peersChecked = true
-		peerQuotas := collectFleetPeerQuotas(cfg)
+		localIdentResolved := make([]bool, len(targets))
+		localAccts := make([]string, len(targets))
+		localPlans := make([]string, len(targets))
+		getIdent := func(i int) (string, string) {
+			if !localIdentResolved[i] {
+				localAccts[i], localPlans[i] = localQuotaIdentityWithLimits(targets[i], cache.Accounts[targets[i].name], getLocalLimits)
+				localIdentResolved[i] = true
+			}
+			return localAccts[i], localPlans[i]
+		}
+		allSatisfied := func(peers []fleetHostQuotas) bool {
+			for i, t := range targets {
+				if done[i] {
+					continue
+				}
+				la, lp := getIdent(i)
+				if _, ok := selectPeerQuotaForTarget(t, la, lp, peers, quotaHost, ttl, now); !ok {
+					return false
+				}
+			}
+			return true
+		}
+		peerQuotas := collectFleetPeerQuotasStreaming(cfg, allSatisfied)
 		for i, t := range targets {
 			if done[i] {
 				continue
 			}
 			if len(peerQuotas) > 0 {
-				localAcct, localPlan := localQuotaIdentityWithLimits(t, cache.Accounts[t.name], getLocalLimits)
+				localAcct, localPlan := getIdent(i)
 				if adopted, ok := selectPeerQuotaForTarget(t, localAcct, localPlan, peerQuotas, quotaHost, ttl, now); ok {
 					enrichQuotaMetrics(&adopted, now)
 					results[i] = adopted
@@ -2519,15 +2541,24 @@ func cmdQuota(a *Args) error {
 			return cachedLimits
 		}
 	}
+	var statusRep ProviderStatusReport
+	var statusWG sync.WaitGroup
+	if !a.Cached {
+		statusWG.Add(1)
+		go func() {
+			defer restoreTerminalOnPanic()
+			defer statusWG.Done()
+			statusRep = CollectProviderStatus("", nil, a.Refresh, now)
+		}()
+	}
 	rep := collectQuotasWithLimits(cfg, a.Provider, a.Refresh, a.Cached, getLocalLimits, now)
 	if strings.TrimSpace(a.Provider) == "" {
 		rep.Accounts = cfg.Quota.Filter(rep.Accounts)
 	}
-	var statusRep ProviderStatusReport
 	if a.Cached {
 		statusRep = LoadProviderStatusCache("")
 	} else {
-		statusRep = CollectProviderStatus("", nil, a.Refresh, now)
+		statusWG.Wait()
 	}
 	if len(statusRep.Statuses) > 0 {
 		rep.ProviderStatus = statusRep.Statuses

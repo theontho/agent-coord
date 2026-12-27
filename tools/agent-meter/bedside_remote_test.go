@@ -197,16 +197,10 @@ func TestRemoteBedsideSSHTargetValidationAndCmdConstruction(t *testing.T) {
 		}
 	}
 
-	// Verify safe OpenSSH command construction with `--` separator before target.
+	// Verify safe OpenSSH command construction reusing fleetSSHShareArgs with `--` separator before target.
 	cmd := defaultBedsideSSHCmd(context.Background(), "mac@lin-omarchy.taile584c3.ts.net")
-	wantArgs := []string{
-		"ssh",
-		"-o", "BatchMode=yes",
-		"-o", "ConnectTimeout=3",
-		"--",
-		"mac@lin-omarchy.taile584c3.ts.net",
-		bedsideRemoteStdioCmd,
-	}
+	wantArgs := append([]string{"ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3"}, fleetSSHShareArgs()...)
+	wantArgs = append(wantArgs, "--", "mac@lin-omarchy.taile584c3.ts.net", bedsideRemoteStdioCmd)
 	if !reflect.DeepEqual(cmd.Args, wantArgs) {
 		t.Fatalf("ssh args = %#v, want %#v", cmd.Args, wantArgs)
 	}

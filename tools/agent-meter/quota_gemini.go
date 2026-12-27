@@ -31,6 +31,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -167,48 +168,187 @@ func extractGeminiJWTClaims(idToken string) (email, hostedDomain string) {
 var (
 	geminiOAuthClientIDRe     = regexp.MustCompile(`(?:const|let|var)?\s*OAUTH_CLIENT_ID\s*=\s*['"]([\w\-\.]+)['"]`)
 	geminiOAuthClientSecretRe = regexp.MustCompile(`(?:const|let|var)?\s*OAUTH_CLIENT_SECRET\s*=\s*['"]([\w\-]+)['"]`)
+
+	geminiOAuthClientIDLiteral     = []byte("OAUTH_CLIENT_ID")
+	geminiOAuthClientSecretLiteral = []byte("OAUTH_CLIENT_SECRET")
+
+	geminiOAuthCacheMu    sync.RWMutex
+	geminiOAuthFileCache  = map[string]geminiOAuthFileCacheEntry{}
+	geminiOAuthPkgCache   = map[string]geminiOAuthPkgCacheEntry{}
+	geminiOAuthDiscCache  geminiOAuthDiscCacheEntry
+	geminiOAuthCacheLimit = 64
 )
 
-func parseGeminiOAuthClientFromText(text string) (geminiOAuthClientCreds, bool) {
-	m1 := geminiOAuthClientIDRe.FindStringSubmatch(text)
-	if len(m1) < 2 {
+type geminiOAuthFileCacheEntry struct {
+	mtimeNS int64
+	size    int64
+	creds   geminiOAuthClientCreds
+	ok      bool
+}
+
+type geminiOAuthPkgCacheEntry struct {
+	path    string
+	mtimeNS int64
+	size    int64
+	creds   geminiOAuthClientCreds
+}
+
+type geminiOAuthDiscCacheEntry struct {
+	pathEnv     string
+	home        string
+	binPath     string
+	resolvedBin string
+	path        string
+	mtimeNS     int64
+	size        int64
+	creds       geminiOAuthClientCreds
+}
+
+func resetGeminiOAuthClientCache() {
+	geminiOAuthCacheMu.Lock()
+	geminiOAuthFileCache = map[string]geminiOAuthFileCacheEntry{}
+	geminiOAuthPkgCache = map[string]geminiOAuthPkgCacheEntry{}
+	geminiOAuthDiscCache = geminiOAuthDiscCacheEntry{}
+	geminiOAuthCacheMu.Unlock()
+}
+
+func findGeminiOAuthTokenInBytes(data, literal []byte, re *regexp.Regexp) (string, bool) {
+	const (
+		prefixWindow = 32
+		suffixWindow = 256
+	)
+	off := 0
+	for off < len(data) {
+		rel := bytes.Index(data[off:], literal)
+		if rel < 0 {
+			return "", false
+		}
+		idx := off + rel
+		winStart := idx - prefixWindow
+		if winStart < 0 {
+			winStart = 0
+		}
+		winEnd := idx + len(literal) + suffixWindow
+		if winEnd > len(data) {
+			winEnd = len(data)
+		}
+		if m := re.FindSubmatch(data[winStart:winEnd]); len(m) >= 2 {
+			return string(m[1]), true
+		}
+		off = idx + len(literal)
+	}
+	return "", false
+}
+
+func parseGeminiOAuthClientFromBytes(data []byte) (geminiOAuthClientCreds, bool) {
+	cid, ok := findGeminiOAuthTokenInBytes(data, geminiOAuthClientIDLiteral, geminiOAuthClientIDRe)
+	if !ok {
 		return geminiOAuthClientCreds{}, false
 	}
-	m2 := geminiOAuthClientSecretRe.FindStringSubmatch(text)
-	if len(m2) < 2 {
+	csec, ok := findGeminiOAuthTokenInBytes(data, geminiOAuthClientSecretLiteral, geminiOAuthClientSecretRe)
+	if !ok {
 		return geminiOAuthClientCreds{}, false
 	}
-	return geminiOAuthClientCreds{ClientID: m1[1], ClientSecret: m2[1]}, true
+	return geminiOAuthClientCreds{ClientID: cid, ClientSecret: csec}, true
 }
 
 func parseGeminiOAuthClientFromFile(path string) (geminiOAuthClientCreds, bool) {
-	info, err := os.Stat(path)
+	creds, _, _, ok := parseGeminiOAuthClientFromFileStat(path)
+	return creds, ok
+}
+
+func parseGeminiOAuthClientFromFileStat(path string) (geminiOAuthClientCreds, int64, int64, bool) {
+	clean := filepath.Clean(path)
+	info, err := os.Stat(clean)
 	if err != nil || info.IsDir() || info.Size() > 32*1024*1024 {
-		return geminiOAuthClientCreds{}, false
+		geminiOAuthCacheMu.Lock()
+		delete(geminiOAuthFileCache, clean)
+		geminiOAuthCacheMu.Unlock()
+		return geminiOAuthClientCreds{}, 0, 0, false
 	}
-	data, err := os.ReadFile(path)
+	mtimeNS := info.ModTime().UnixNano()
+	size := info.Size()
+
+	geminiOAuthCacheMu.RLock()
+	if ent, hit := geminiOAuthFileCache[clean]; hit && ent.mtimeNS == mtimeNS && ent.size == size {
+		geminiOAuthCacheMu.RUnlock()
+		return ent.creds, mtimeNS, size, ent.ok
+	}
+	geminiOAuthCacheMu.RUnlock()
+
+	data, err := os.ReadFile(clean)
 	if err != nil {
-		return geminiOAuthClientCreds{}, false
+		geminiOAuthCacheMu.Lock()
+		delete(geminiOAuthFileCache, clean)
+		geminiOAuthCacheMu.Unlock()
+		return geminiOAuthClientCreds{}, 0, 0, false
 	}
-	return parseGeminiOAuthClientFromText(string(data))
+	creds, ok := parseGeminiOAuthClientFromBytes(data)
+
+	geminiOAuthCacheMu.Lock()
+	if len(geminiOAuthFileCache) >= geminiOAuthCacheLimit {
+		geminiOAuthFileCache = map[string]geminiOAuthFileCacheEntry{}
+	}
+	geminiOAuthFileCache[clean] = geminiOAuthFileCacheEntry{
+		mtimeNS: mtimeNS,
+		size:    size,
+		creds:   creds,
+		ok:      ok,
+	}
+	geminiOAuthCacheMu.Unlock()
+	return creds, mtimeNS, size, ok
 }
 
 func extractGeminiOAuthClientFromPackageRoot(pkgRoot string) (geminiOAuthClientCreds, bool) {
+	creds, _, _, _, ok := extractGeminiOAuthClientFromPackageRootWithMeta(pkgRoot)
+	return creds, ok
+}
+
+func extractGeminiOAuthClientFromPackageRootWithMeta(pkgRoot string) (geminiOAuthClientCreds, string, int64, int64, bool) {
+	cleanRoot := filepath.Clean(pkgRoot)
+	geminiOAuthCacheMu.RLock()
+	cached, hasCached := geminiOAuthPkgCache[cleanRoot]
+	geminiOAuthCacheMu.RUnlock()
+	if hasCached && cached.path != "" {
+		if info, err := os.Stat(cached.path); err == nil && !info.IsDir() &&
+			info.ModTime().UnixNano() == cached.mtimeNS && info.Size() == cached.size {
+			return cached.creds, cached.path, cached.mtimeNS, cached.size, true
+		}
+		geminiOAuthCacheMu.Lock()
+		delete(geminiOAuthPkgCache, cleanRoot)
+		geminiOAuthCacheMu.Unlock()
+	}
+
+	recordPkgHit := func(p string, mtimeNS, size int64, creds geminiOAuthClientCreds) {
+		geminiOAuthCacheMu.Lock()
+		if len(geminiOAuthPkgCache) >= geminiOAuthCacheLimit {
+			geminiOAuthPkgCache = map[string]geminiOAuthPkgCacheEntry{}
+		}
+		geminiOAuthPkgCache[cleanRoot] = geminiOAuthPkgCacheEntry{
+			path:    filepath.Clean(p),
+			mtimeNS: mtimeNS,
+			size:    size,
+			creds:   creds,
+		}
+		geminiOAuthCacheMu.Unlock()
+	}
+
 	const oauthSub = "dist/src/code_assist/oauth2.js"
 	candidates := []string{
-		filepath.Join(pkgRoot, oauthSub),
-		filepath.Join(pkgRoot, "node_modules", "@google", "gemini-cli-core", oauthSub),
-		filepath.Join(pkgRoot, "..", "gemini-cli-core", oauthSub),
+		filepath.Join(cleanRoot, oauthSub),
+		filepath.Join(cleanRoot, "node_modules", "@google", "gemini-cli-core", oauthSub),
+		filepath.Join(cleanRoot, "..", "gemini-cli-core", oauthSub),
 	}
 	for _, p := range candidates {
-		if creds, ok := parseGeminiOAuthClientFromFile(p); ok {
-			return creds, true
+		if creds, mtimeNS, size, ok := parseGeminiOAuthClientFromFileStat(p); ok {
+			recordPkgHit(p, mtimeNS, size, creds)
+			return creds, filepath.Clean(p), mtimeNS, size, true
 		}
 	}
-	bundleDir := filepath.Join(pkgRoot, "bundle")
+	bundleDir := filepath.Join(cleanRoot, "bundle")
 	entries, err := os.ReadDir(bundleDir)
 	if err != nil {
-		return geminiOAuthClientCreds{}, false
+		return geminiOAuthClientCreds{}, "", 0, 0, false
 	}
 	// Check gemini.js first, then chunk-*.js / other .js files.
 	var jsFiles []string
@@ -219,11 +359,12 @@ func extractGeminiOAuthClientFromPackageRoot(pkgRoot string) (geminiOAuthClientC
 	}
 	sort.Strings(jsFiles)
 	for _, p := range jsFiles {
-		if creds, ok := parseGeminiOAuthClientFromFile(p); ok {
-			return creds, true
+		if creds, mtimeNS, size, ok := parseGeminiOAuthClientFromFileStat(p); ok {
+			recordPkgHit(p, mtimeNS, size, creds)
+			return creds, filepath.Clean(p), mtimeNS, size, true
 		}
 	}
-	return geminiOAuthClientCreds{}, false
+	return geminiOAuthClientCreds{}, "", 0, 0, false
 }
 
 func findGeminiPackageRoot(startPath string) string {
@@ -268,19 +409,58 @@ func discoverGeminiOAuthClientCreds() (geminiOAuthClientCreds, bool) {
 			return creds, true
 		}
 	}
-	if binPath, err := exec.LookPath("gemini"); err == nil {
-		resolved := binPath
+
+	pathEnv := os.Getenv("PATH")
+	h := homeDir()
+	binPath, lookErr := exec.LookPath("gemini")
+	resolvedBin := ""
+	if lookErr == nil {
+		resolvedBin = binPath
 		if r, err := filepath.EvalSymlinks(binPath); err == nil {
-			resolved = r
+			resolvedBin = r
 		}
-		if pkgRoot := findGeminiPackageRoot(resolved); pkgRoot != "" {
-			if creds, ok := extractGeminiOAuthClientFromPackageRoot(pkgRoot); ok {
+	}
+
+	geminiOAuthCacheMu.RLock()
+	dc := geminiOAuthDiscCache
+	geminiOAuthCacheMu.RUnlock()
+	if dc.path != "" && dc.pathEnv == pathEnv && dc.home == h &&
+		dc.binPath == binPath && dc.resolvedBin == resolvedBin {
+		if info, err := os.Stat(dc.path); err == nil && !info.IsDir() &&
+			info.ModTime().UnixNano() == dc.mtimeNS && info.Size() == dc.size {
+			return dc.creds, true
+		}
+		geminiOAuthCacheMu.Lock()
+		if geminiOAuthDiscCache.path == dc.path {
+			geminiOAuthDiscCache = geminiOAuthDiscCacheEntry{}
+		}
+		geminiOAuthCacheMu.Unlock()
+	}
+
+	recordDisc := func(p string, mtimeNS, size int64, creds geminiOAuthClientCreds) {
+		geminiOAuthCacheMu.Lock()
+		geminiOAuthDiscCache = geminiOAuthDiscCacheEntry{
+			pathEnv:     pathEnv,
+			home:        h,
+			binPath:     binPath,
+			resolvedBin: resolvedBin,
+			path:        p,
+			mtimeNS:     mtimeNS,
+			size:        size,
+			creds:       creds,
+		}
+		geminiOAuthCacheMu.Unlock()
+	}
+
+	if lookErr == nil {
+		if pkgRoot := findGeminiPackageRoot(resolvedBin); pkgRoot != "" {
+			if creds, p, mtimeNS, size, ok := extractGeminiOAuthClientFromPackageRootWithMeta(pkgRoot); ok {
+				recordDisc(p, mtimeNS, size, creds)
 				return creds, true
 			}
 		}
 	}
 	// Fallback to common Homebrew / npm global installation roots.
-	h := homeDir()
 	knownRoots := []string{
 		"/opt/homebrew/lib/node_modules/@google/gemini-cli",
 		"/opt/homebrew/opt/gemini-cli/libexec/lib/node_modules/@google/gemini-cli",
@@ -289,7 +469,8 @@ func discoverGeminiOAuthClientCreds() (geminiOAuthClientCreds, bool) {
 		filepath.Join(h, ".npm-global", "lib", "node_modules", "@google", "gemini-cli"),
 	}
 	for _, root := range knownRoots {
-		if creds, ok := extractGeminiOAuthClientFromPackageRoot(root); ok {
+		if creds, p, mtimeNS, size, ok := extractGeminiOAuthClientFromPackageRootWithMeta(root); ok {
+			recordDisc(p, mtimeNS, size, creds)
 			return creds, true
 		}
 	}

@@ -18,10 +18,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
@@ -594,16 +597,24 @@ const maxControlDir = 104 - 1 - 40 - 18
 
 // fleetSSHShareArgs make ssh keep the connection to a peer open for a minute
 // and send the next command over it, so a refresh does not log in again.
+// Falls back to a private per-UID short socket dir under /tmp when StateFile's
+// ssh dir exceeds macOS's 104-byte sun_path budget, and always preserves
+// ServerAliveInterval/ServerAliveCountMax keepalives.
 func fleetSSHShareArgs() []string {
+	keepalive := []string{"-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2"}
+	if windows {
+		return keepalive
+	}
 	dir := filepath.Join(filepath.Dir(StateFile), "ssh")
-	if windows || len(dir) > maxControlDir || strings.ContainsAny(dir, " %\"") {
-		return nil
+	if len(dir) > maxControlDir || strings.ContainsAny(dir, " %\"") || !ensurePrivateSSHControlDir(dir) {
+		fallback := filepath.Join("/tmp", "ac-ssh-"+strconv.Itoa(os.Getuid()))
+		if len(fallback) <= maxControlDir && !strings.ContainsAny(fallback, " %\"") && ensurePrivateSSHControlDir(fallback) {
+			dir = fallback
+		} else {
+			return keepalive
+		}
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil
-	}
-	return []string{"-o", "ControlMaster=auto", "-o", "ControlPersist=60", "-o", "ControlPath=" + dir + "/%C",
-		"-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2"}
+	return append([]string{"-o", "ControlMaster=auto", "-o", "ControlPersist=60", "-o", "ControlPath=" + dir + "/%C"}, keepalive...)
 }
 
 func defaultFleetSSHRun(ctx context.Context, host string, args ...string) ([]byte, error) {
@@ -1228,13 +1239,16 @@ func collectLocalFleetHost(_ context.Context, cfg *ElasticConfig, opts FleetOpti
 	}
 
 	var localSt map[string]any
-	if st, err := callFn(map[string]any{"op": "status"}, "", 2, false); err == nil && st != nil && st["error"] == nil {
+	var localStErr error
+	if st, err := callFn(map[string]any{"op": "status"}, "", 0, false); err == nil && st != nil && st["error"] == nil {
 		localSt = st
 		populateSummaryFromStatus(&res.summary, st)
 		res.leases, res.queue, res.locks = extractHostStatusItems(st, hostLabel)
 		res.summary.LeasesCount = len(res.leases)
 		res.summary.QueueCount = len(res.queue)
 		res.summary.LocksCount = len(res.locks)
+	} else {
+		localStErr = err
 	}
 
 	tr := opts.LocalTracker
@@ -1310,7 +1324,23 @@ func collectLocalFleetHost(_ context.Context, cfg *ElasticConfig, opts FleetOpti
 		res.summary.OrgCredits = accts
 	}
 
-	localMsgs, localInboxErr, localAlerts, localAlertsErr := collectLocalInboxAndAlerts(sinceSec, localSt, now)
+	var localMsgs []TuiInboxMessage
+	var localInboxErr string
+	var localAlerts []TuiAlertItem
+	var localAlertsErr string
+	if localSt == nil && localStErr != nil && strings.Contains(localStErr.Error(), "isn't reachable") {
+		// Daemon is absent/unreachable: skip redundant retry=2 inbox IPC while
+		// still surfacing historical alerts from disk.
+		localInboxErr = localStErr.Error()
+		localAlertsErr = localStErr.Error()
+		cutoff := float64(now) - sinceSec
+		if now <= 0 {
+			cutoff = nowFn() - sinceSec
+		}
+		localAlerts = combineActiveAndHistoryAlerts(nil, loadLocalAlertHistoryCached(cutoff, shortLocal))
+	} else {
+		localMsgs, localInboxErr, localAlerts, localAlertsErr = collectLocalInboxAndAlerts(sinceSec, localSt, now)
+	}
 	res.inboxMessages = localMsgs
 	res.summary.InboxMessages = localMsgs
 	res.summary.InboxErr = localInboxErr
@@ -1497,27 +1527,13 @@ func addCostPtr(dst **float64, src *float64) {
 	**dst += *src
 }
 
-func mergeUniqueHosts(dst []string, src []string) []string {
-	if len(src) == 0 {
-		return dst
+func sortedHostSet(set map[string]struct{}) []string {
+	if len(set) == 0 {
+		return nil
 	}
-	seen := make(map[string]struct{}, len(dst)+len(src))
-	out := make([]string, 0, len(dst)+len(src))
-	for _, h := range dst {
-		if h = shortFleetHost(h); h != "" {
-			if _, ok := seen[h]; !ok {
-				seen[h] = struct{}{}
-				out = append(out, h)
-			}
-		}
-	}
-	for _, h := range src {
-		if h = shortFleetHost(h); h != "" {
-			if _, ok := seen[h]; !ok {
-				seen[h] = struct{}{}
-				out = append(out, h)
-			}
-		}
+	out := make([]string, 0, len(set))
+	for h := range set {
+		out = append(out, h)
 	}
 	sort.Strings(out)
 	return out
@@ -1528,7 +1544,26 @@ func mergeUniqueHosts(dst []string, src []string) []string {
 // When sortByKey is true (e.g. daily sparklines), rows sort chronologically by
 // Key ascending; otherwise rows sort by Total descending, then Key ascending.
 func MergeFleetUsageRows(rowSets [][]UsageRow, sortByKey bool) []UsageRow {
-	merged := map[string]*UsageRow{}
+	type mergedRowAcc struct {
+		row     UsageRow
+		hostSet map[string]struct{}
+	}
+	capHint := 0
+	for _, set := range rowSets {
+		if len(set) > capHint {
+			capHint = len(set)
+		}
+	}
+	merged := make(map[string]*mergedRowAcc, capHint)
+	normCache := map[string]string{}
+	normHost := func(h string) string {
+		if s, ok := normCache[h]; ok {
+			return s
+		}
+		s := shortFleetHost(h)
+		normCache[h] = s
+		return s
+	}
 	for _, set := range rowSets {
 		for _, r := range set {
 			rowTotal := r.Total
@@ -1537,32 +1572,40 @@ func MergeFleetUsageRows(rowSets [][]UsageRow, sortByKey bool) []UsageRow {
 			}
 			acc := merged[r.Key]
 			if acc == nil {
-				acc = &UsageRow{Key: r.Key}
+				acc = &mergedRowAcc{row: UsageRow{Key: r.Key}}
 				merged[r.Key] = acc
 			}
-			acc.Input += r.Input
-			acc.Output += r.Output
-			acc.CacheRead += r.CacheRead
-			acc.CacheWrite += r.CacheWrite
-			acc.Reasoning += r.Reasoning
-			acc.Total += rowTotal
-			acc.Turns += r.Turns
-			addCostPtr(&acc.Cost, r.Cost)
+			acc.row.Input += r.Input
+			acc.row.Output += r.Output
+			acc.row.CacheRead += r.CacheRead
+			acc.row.CacheWrite += r.CacheWrite
+			acc.row.Reasoning += r.Reasoning
+			acc.row.Total += rowTotal
+			acc.row.Turns += r.Turns
+			addCostPtr(&acc.row.Cost, r.Cost)
 			if r.Unpriced || (r.Cost == nil && rowTotal > 0) {
-				acc.Unpriced = true
+				acc.row.Unpriced = true
 			}
 			if len(r.Hosts) > 0 {
-				acc.Hosts = mergeUniqueHosts(acc.Hosts, r.Hosts)
+				if acc.hostSet == nil {
+					acc.hostSet = make(map[string]struct{}, len(r.Hosts))
+				}
+				for _, h := range r.Hosts {
+					if sh := normHost(h); sh != "" {
+						acc.hostSet[sh] = struct{}{}
+					}
+				}
 			}
 		}
 	}
 	out := make([]UsageRow, 0, len(merged))
-	for _, r := range merged {
-		if r.Cost != nil {
-			c := *r.Cost
-			r.TokenCostUSD = &c
+	for _, acc := range merged {
+		if acc.row.Cost != nil {
+			c := *acc.row.Cost
+			acc.row.TokenCostUSD = &c
 		}
-		out = append(out, *r)
+		acc.row.Hosts = sortedHostSet(acc.hostSet)
+		out = append(out, acc.row)
 	}
 	if sortByKey {
 		sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
@@ -1582,12 +1625,74 @@ func MergeFleetUsage(perHost map[string]UsageReport, sinceSec float64, by, agent
 	queryBy := normalizeFleetBy(by)
 	hosts := sortedKeys(perHost)
 
-	rowSets := make([][]UsageRow, 0, len(hosts))
+	type mergedRowAcc struct {
+		row     UsageRow
+		hostSet map[string]struct{}
+	}
+	capHint := len(hosts)
+	if queryBy != "host" {
+		for _, h := range hosts {
+			if n := len(perHost[h].Rows); n > capHint {
+				capHint = n
+			}
+		}
+	}
+	merged := make(map[string]*mergedRowAcc, capHint)
+	totalsHostSet := make(map[string]struct{}, len(hosts))
+	normCache := make(map[string]string, len(hosts))
+	normHost := func(h string) string {
+		if s, ok := normCache[h]; ok {
+			return s
+		}
+		s := shortFleetHost(h)
+		normCache[h] = s
+		return s
+	}
+
 	unpricedModelSet := map[string]bool{}
 	anyTotalsUnpriced := false
+
+	mergeRow := func(r UsageRow, extraHost string) {
+		rowTotal := r.Total
+		if rowTotal == 0 {
+			rowTotal = r.Input + r.Output + r.CacheRead + r.CacheWrite
+		}
+		acc := merged[r.Key]
+		if acc == nil {
+			acc = &mergedRowAcc{row: UsageRow{Key: r.Key}}
+			merged[r.Key] = acc
+		}
+		acc.row.Input += r.Input
+		acc.row.Output += r.Output
+		acc.row.CacheRead += r.CacheRead
+		acc.row.CacheWrite += r.CacheWrite
+		acc.row.Reasoning += r.Reasoning
+		acc.row.Total += rowTotal
+		acc.row.Turns += r.Turns
+		addCostPtr(&acc.row.Cost, r.Cost)
+		if r.Unpriced || (r.Cost == nil && rowTotal > 0) {
+			acc.row.Unpriced = true
+		}
+		if len(r.Hosts) > 0 || extraHost != "" {
+			if acc.hostSet == nil {
+				acc.hostSet = make(map[string]struct{}, 4)
+			}
+			for _, rh := range r.Hosts {
+				if sh := normHost(rh); sh != "" {
+					acc.hostSet[sh] = struct{}{}
+					totalsHostSet[sh] = struct{}{}
+				}
+			}
+			if extraHost != "" {
+				acc.hostSet[extraHost] = struct{}{}
+				totalsHostSet[extraHost] = struct{}{}
+			}
+		}
+	}
+
 	for _, h := range hosts {
 		rep := perHost[h]
-		shortH := shortFleetHost(h)
+		shortH := normHost(h)
 		if queryBy == "host" {
 			t := rep.Totals
 			if t.Total == 0 && t.Turns == 0 {
@@ -1614,18 +1719,13 @@ func MergeFleetUsage(perHost map[string]UsageReport, sinceSec float64, by, agent
 				if t.Key == "" {
 					t.Key = "local"
 				}
-				t.Hosts = []string{t.Key}
-				rowSets = append(rowSets, []UsageRow{t})
+				t.Hosts = nil
+				mergeRow(t, t.Key)
 			}
 		} else {
-			tagged := make([]UsageRow, len(rep.Rows))
-			for i, r := range rep.Rows {
-				if shortH != "" {
-					r.Hosts = mergeUniqueHosts(r.Hosts, []string{shortH})
-				}
-				tagged[i] = r
+			for _, r := range rep.Rows {
+				mergeRow(r, shortH)
 			}
-			rowSets = append(rowSets, tagged)
 		}
 		if rep.Totals.Unpriced {
 			anyTotalsUnpriced = true
@@ -1637,7 +1737,25 @@ func MergeFleetUsage(perHost map[string]UsageReport, sinceSec float64, by, agent
 		}
 	}
 
-	rows := MergeFleetUsageRows(rowSets, queryBy == "day")
+	rows := make([]UsageRow, 0, len(merged))
+	for _, acc := range merged {
+		if acc.row.Cost != nil {
+			c := *acc.row.Cost
+			acc.row.TokenCostUSD = &c
+		}
+		acc.row.Hosts = sortedHostSet(acc.hostSet)
+		rows = append(rows, acc.row)
+	}
+	if queryBy == "day" {
+		sort.Slice(rows, func(i, j int) bool { return rows[i].Key < rows[j].Key })
+	} else {
+		sort.Slice(rows, func(i, j int) bool {
+			if rows[i].Total != rows[j].Total {
+				return rows[i].Total > rows[j].Total
+			}
+			return rows[i].Key < rows[j].Key
+		})
+	}
 	totals := UsageRow{Key: "total", Unpriced: anyTotalsUnpriced}
 	for _, r := range rows {
 		totals.Input += r.Input
@@ -1651,14 +1769,12 @@ func MergeFleetUsage(perHost map[string]UsageReport, sinceSec float64, by, agent
 		if r.Unpriced {
 			totals.Unpriced = true
 		}
-		if len(r.Hosts) > 0 {
-			totals.Hosts = mergeUniqueHosts(totals.Hosts, r.Hosts)
-		}
 	}
 	if totals.Cost != nil {
 		c := *totals.Cost
 		totals.TokenCostUSD = &c
 	}
+	totals.Hosts = sortedHostSet(totalsHostSet)
 
 	unpricedModels := make([]string, 0, len(unpricedModelSet))
 	for m := range unpricedModelSet {
@@ -2529,37 +2645,44 @@ func mergeFleetLinkedReports(reports []LinkedUsageReport, sinceSec float64, agen
 	if fa == "all" {
 		fa = ""
 	}
+	type linkedPRAcc struct {
+		pr       LinkedPR
+		agents   map[string]struct{}
+		sessions map[string]struct{}
+	}
 	var sessions []LinkedSession
-	prMap := map[string]*LinkedPR{}
-	prMeta := map[string]*LinkedPR{}
+	prMap := map[string]*linkedPRAcc{}
+	prMeta := map[string]*linkedPRAcc{}
 	prMixedCur := map[string]bool{}
 
-	mergePRMeta := func(dst *LinkedPR, p LinkedPR) {
-		if dst.Project == "" {
-			dst.Project = p.Project
+	addStrings := func(set *map[string]struct{}, vals []string) {
+		if len(vals) == 0 {
+			return
 		}
-		if dst.Number == 0 {
-			dst.Number = p.Number
+		if *set == nil {
+			*set = make(map[string]struct{}, len(vals))
 		}
-		if dst.Title == "" {
-			dst.Title = p.Title
+		for _, v := range vals {
+			(*set)[v] = struct{}{}
 		}
-		if dst.Stage == "" {
-			dst.Stage = p.Stage
+	}
+
+	mergePRMeta := func(dst *linkedPRAcc, p LinkedPR) {
+		if dst.pr.Project == "" {
+			dst.pr.Project = p.Project
 		}
-		dst.PRCoordCerts += p.PRCoordCerts
-		dst.PRCoordRuns += p.PRCoordRuns
-		agentSeen := map[string]bool{}
-		for _, ag := range dst.Agents {
-			agentSeen[ag] = true
+		if dst.pr.Number == 0 {
+			dst.pr.Number = p.Number
 		}
-		for _, ag := range p.Agents {
-			if !agentSeen[ag] {
-				agentSeen[ag] = true
-				dst.Agents = append(dst.Agents, ag)
-			}
+		if dst.pr.Title == "" {
+			dst.pr.Title = p.Title
 		}
-		sort.Strings(dst.Agents)
+		if dst.pr.Stage == "" {
+			dst.pr.Stage = p.Stage
+		}
+		dst.pr.PRCoordCerts += p.PRCoordCerts
+		dst.pr.PRCoordRuns += p.PRCoordRuns
+		addStrings(&dst.agents, p.Agents)
 	}
 
 	for _, rep := range reports {
@@ -2576,17 +2699,19 @@ func mergeFleetLinkedReports(reports []LinkedUsageReport, sinceSec float64, agen
 				// stores pr-coord worktree names, not coding-agent kinds).
 				meta := prMeta[p.Key]
 				if meta == nil {
-					cp := LinkedPR{
-						Key:          p.Key,
-						Project:      p.Project,
-						Number:       p.Number,
-						Title:        p.Title,
-						Stage:        p.Stage,
-						PRCoordCerts: p.PRCoordCerts,
-						PRCoordRuns:  p.PRCoordRuns,
-						Agents:       append([]string(nil), p.Agents...),
+					meta = &linkedPRAcc{
+						pr: LinkedPR{
+							Key:          p.Key,
+							Project:      p.Project,
+							Number:       p.Number,
+							Title:        p.Title,
+							Stage:        p.Stage,
+							PRCoordCerts: p.PRCoordCerts,
+							PRCoordRuns:  p.PRCoordRuns,
+						},
 					}
-					prMeta[p.Key] = &cp
+					addStrings(&meta.agents, p.Agents)
+					prMeta[p.Key] = meta
 				} else {
 					mergePRMeta(meta, p)
 				}
@@ -2596,54 +2721,47 @@ func mergeFleetLinkedReports(reports []LinkedUsageReport, sinceSec float64, agen
 			if acc == nil {
 				cp := p
 				cp.Usage = cloneTokenUsage(p.Usage)
-				cp.Agents = append([]string(nil), p.Agents...)
-				cp.LinkedSessions = append([]string(nil), p.LinkedSessions...)
-				prMap[p.Key] = &cp
+				cp.Agents = nil
+				cp.LinkedSessions = nil
+				acc = &linkedPRAcc{pr: cp}
+				addStrings(&acc.agents, p.Agents)
+				addStrings(&acc.sessions, p.LinkedSessions)
+				prMap[p.Key] = acc
 				continue
 			}
 			mergePRMeta(acc, p)
-			acc.SessionCount += p.SessionCount
-			acc.SubagentCount += p.SubagentCount
-			acc.Usage.Input += p.Usage.Input
-			acc.Usage.Output += p.Usage.Output
-			acc.Usage.CacheRead += p.Usage.CacheRead
-			acc.Usage.CacheWrite += p.Usage.CacheWrite
-			acc.Usage.Reasoning += p.Usage.Reasoning
-			acc.Usage.Turns += p.Usage.Turns
-			addCostPtr(&acc.Usage.Cost, p.Usage.Cost)
-			acc.CoordJobCount += p.CoordJobCount
-			acc.CoordCoreSec += p.CoordCoreSec
-			acc.CoordOOMs += p.CoordOOMs
+			acc.pr.SessionCount += p.SessionCount
+			acc.pr.SubagentCount += p.SubagentCount
+			acc.pr.Usage.Input += p.Usage.Input
+			acc.pr.Usage.Output += p.Usage.Output
+			acc.pr.Usage.CacheRead += p.Usage.CacheRead
+			acc.pr.Usage.CacheWrite += p.Usage.CacheWrite
+			acc.pr.Usage.Reasoning += p.Usage.Reasoning
+			acc.pr.Usage.Turns += p.Usage.Turns
+			addCostPtr(&acc.pr.Usage.Cost, p.Usage.Cost)
+			acc.pr.CoordJobCount += p.CoordJobCount
+			acc.pr.CoordCoreSec += p.CoordCoreSec
+			acc.pr.CoordOOMs += p.CoordOOMs
 			if p.CoordEnergyWh > 0 {
-				acc.CoordEnergyWh += p.CoordEnergyWh
+				acc.pr.CoordEnergyWh += p.CoordEnergyWh
 			}
 			if p.CoordPowerCost > 0 {
 				pCur := firstNonEmpty(strings.TrimSpace(p.CoordCurrency), "$")
 				if !prMixedCur[p.Key] {
-					if acc.CoordPowerCost == 0 && acc.CoordCurrency == "" {
-						acc.CoordPowerCost = p.CoordPowerCost
-						acc.CoordCurrency = pCur
-					} else if acc.CoordCurrency == pCur {
-						acc.CoordPowerCost += p.CoordPowerCost
+					if acc.pr.CoordPowerCost == 0 && acc.pr.CoordCurrency == "" {
+						acc.pr.CoordPowerCost = p.CoordPowerCost
+						acc.pr.CoordCurrency = pCur
+					} else if acc.pr.CoordCurrency == pCur {
+						acc.pr.CoordPowerCost += p.CoordPowerCost
 					} else {
 						// Mixed currencies across fleet hosts: never sum incompatible currencies.
 						prMixedCur[p.Key] = true
-						acc.CoordPowerCost = 0
-						acc.CoordCurrency = ""
+						acc.pr.CoordPowerCost = 0
+						acc.pr.CoordCurrency = ""
 					}
 				}
 			}
-			sessSeen := map[string]bool{}
-			for _, sid := range acc.LinkedSessions {
-				sessSeen[sid] = true
-			}
-			for _, sid := range p.LinkedSessions {
-				if !sessSeen[sid] {
-					sessSeen[sid] = true
-					acc.LinkedSessions = append(acc.LinkedSessions, sid)
-				}
-			}
-			sort.Strings(acc.LinkedSessions)
+			addStrings(&acc.sessions, p.LinkedSessions)
 		}
 	}
 
@@ -2659,58 +2777,48 @@ func mergeFleetLinkedReports(reports []LinkedUsageReport, sinceSec float64, agen
 				acc := prMap[prKey]
 				if acc == nil {
 					if meta, ok := prMeta[prKey]; ok {
-						cp := *meta
-						cp.Agents = append([]string(nil), meta.Agents...)
-						acc = &cp
+						cp := meta.pr
+						acc = &linkedPRAcc{pr: cp, agents: meta.agents}
 					} else {
-						acc = &LinkedPR{Key: prKey}
+						acc = &linkedPRAcc{pr: LinkedPR{Key: prKey}}
 					}
 					prMap[prKey] = acc
 				}
-				acc.SessionCount++
-				acc.SubagentCount += s.SubagentCount
-				acc.Usage.Input += s.TotalUsage.Input
-				acc.Usage.Output += s.TotalUsage.Output
-				acc.Usage.CacheRead += s.TotalUsage.CacheRead
-				acc.Usage.CacheWrite += s.TotalUsage.CacheWrite
-				acc.Usage.Reasoning += s.TotalUsage.Reasoning
-				acc.Usage.Turns += s.TotalUsage.Turns
-				addCostPtr(&acc.Usage.Cost, s.TotalUsage.Cost)
-				acc.CoordJobCount += s.CoordJobCount
-				acc.CoordCoreSec += s.CoordCoreSec
-				acc.CoordOOMs += s.CoordOOMs
+				acc.pr.SessionCount++
+				acc.pr.SubagentCount += s.SubagentCount
+				acc.pr.Usage.Input += s.TotalUsage.Input
+				acc.pr.Usage.Output += s.TotalUsage.Output
+				acc.pr.Usage.CacheRead += s.TotalUsage.CacheRead
+				acc.pr.Usage.CacheWrite += s.TotalUsage.CacheWrite
+				acc.pr.Usage.Reasoning += s.TotalUsage.Reasoning
+				acc.pr.Usage.Turns += s.TotalUsage.Turns
+				addCostPtr(&acc.pr.Usage.Cost, s.TotalUsage.Cost)
+				acc.pr.CoordJobCount += s.CoordJobCount
+				acc.pr.CoordCoreSec += s.CoordCoreSec
+				acc.pr.CoordOOMs += s.CoordOOMs
 				if s.CoordEnergyWh > 0 {
-					acc.CoordEnergyWh += s.CoordEnergyWh
+					acc.pr.CoordEnergyWh += s.CoordEnergyWh
 				}
 				if s.CoordPowerCost > 0 {
 					sCur := firstNonEmpty(strings.TrimSpace(s.CoordCurrency), "$")
 					if !prMixedCur[prKey] {
-						if acc.CoordPowerCost == 0 && acc.CoordCurrency == "" {
-							acc.CoordPowerCost = s.CoordPowerCost
-							acc.CoordCurrency = sCur
-						} else if acc.CoordCurrency == sCur {
-							acc.CoordPowerCost += s.CoordPowerCost
+						if acc.pr.CoordPowerCost == 0 && acc.pr.CoordCurrency == "" {
+							acc.pr.CoordPowerCost = s.CoordPowerCost
+							acc.pr.CoordCurrency = sCur
+						} else if acc.pr.CoordCurrency == sCur {
+							acc.pr.CoordPowerCost += s.CoordPowerCost
 						} else {
 							prMixedCur[prKey] = true
-							acc.CoordPowerCost = 0
-							acc.CoordCurrency = ""
+							acc.pr.CoordPowerCost = 0
+							acc.pr.CoordCurrency = ""
 						}
 					}
 				}
-				found := false
-				for _, existing := range acc.LinkedSessions {
-					if existing == sid {
-						found = true
-						break
-					}
+				if acc.sessions == nil {
+					acc.sessions = make(map[string]struct{}, 4)
 				}
-				if !found {
-					acc.LinkedSessions = append(acc.LinkedSessions, sid)
-				}
+				acc.sessions[sid] = struct{}{}
 			}
-		}
-		for _, acc := range prMap {
-			sort.Strings(acc.LinkedSessions)
 		}
 	}
 
@@ -2731,8 +2839,10 @@ func mergeFleetLinkedReports(reports []LinkedUsageReport, sinceSec float64, agen
 		sessions = sessions[:maxSessions]
 	}
 	prs := make([]LinkedPR, 0, len(prMap))
-	for _, p := range prMap {
-		prs = append(prs, *p)
+	for _, acc := range prMap {
+		acc.pr.Agents = sortedHostSet(acc.agents)
+		acc.pr.LinkedSessions = sortedHostSet(acc.sessions)
+		prs = append(prs, acc.pr)
 	}
 	sort.SliceStable(prs, func(i, j int) bool {
 		ti, tj := prs[i].Usage.Total(), prs[j].Usage.Total()
@@ -2802,6 +2912,53 @@ func parsePeerQuotasOutput(raw []byte) []AccountQuota {
 	return nil
 }
 
+func isDefaultFleetPeerQuotasFn() bool {
+	return reflect.ValueOf(fleetPeerQuotasFn).Pointer() == reflect.ValueOf(defaultPullFleetPeerQuotas).Pointer()
+}
+
+type peerQuotaStreamResult struct {
+	host string
+	hq   fleetHostQuotas
+	ok   bool
+}
+
+const fleetQuotaHostHeadStartGrace = 150 * time.Millisecond
+
+func pullOnePeerQuota(parentCtx context.Context, host string, timeout time.Duration, earlyCancelled *atomic.Bool) (fleetHostQuotas, bool) {
+	hostCtx, cancel := context.WithTimeout(parentCtx, timeout)
+	defer cancel()
+	usePS := isPowerShellFleetPeer(host)
+	script := fleetPeerQuotaScript
+	if usePS {
+		script = fleetPeerQuotaPowerShellScript
+	}
+	raw, err := fleetSSHRunFn(hostCtx, host, script)
+	if err != nil && len(bytes.TrimSpace(raw)) == 0 && hostCtx.Err() == nil {
+		if !usePS && isPowerShellSyntaxError(err) {
+			setPowerShellFleetPeer(host, true)
+			raw, err = fleetSSHRunFn(hostCtx, host, fleetPeerQuotaPowerShellScript)
+		} else if usePS && isPOSIXSyntaxErrorOnPS(err) {
+			setPowerShellFleetPeer(host, false)
+			raw, err = fleetSSHRunFn(hostCtx, host, fleetPeerQuotaScript)
+		}
+	}
+	if err != nil && len(bytes.TrimSpace(raw)) == 0 {
+		// Record offline failure only for genuine errors or per-host timeouts,
+		// NOT when cancelled early because all targets were already satisfied.
+		if parentCtx.Err() == nil && (earlyCancelled == nil || !earlyCancelled.Load()) {
+			recordFleetOfflineFailure(host, err.Error())
+		}
+		return fleetHostQuotas{}, false
+	}
+	clearFleetOfflineBackoff(host)
+	qs := filterDirectQuotas(parsePeerQuotasOutput(raw))
+	return fleetHostQuotas{
+		host:   host,
+		local:  false,
+		quotas: qs,
+	}, true
+}
+
 func defaultPullFleetPeerQuotas(ctx context.Context, peers []string, timeout time.Duration) []fleetHostQuotas {
 	if len(peers) == 0 {
 		return nil
@@ -2819,35 +2976,8 @@ func defaultPullFleetPeerQuotas(ctx context.Context, peers []string, timeout tim
 		go func(idx int, host string) {
 			defer restoreTerminalOnPanic()
 			defer wg.Done()
-			hostCtx, cancel := context.WithTimeout(ctx, timeout)
-			defer cancel()
-			usePS := isPowerShellFleetPeer(host)
-			script := fleetPeerQuotaScript
-			if usePS {
-				script = fleetPeerQuotaPowerShellScript
-			}
-			raw, err := fleetSSHRunFn(hostCtx, host, script)
-			if err != nil && len(bytes.TrimSpace(raw)) == 0 && hostCtx.Err() == nil {
-				if !usePS && isPowerShellSyntaxError(err) {
-					setPowerShellFleetPeer(host, true)
-					raw, err = fleetSSHRunFn(hostCtx, host, fleetPeerQuotaPowerShellScript)
-				} else if usePS && isPOSIXSyntaxErrorOnPS(err) {
-					setPowerShellFleetPeer(host, false)
-					raw, err = fleetSSHRunFn(hostCtx, host, fleetPeerQuotaScript)
-				}
-			}
-			if err != nil && len(bytes.TrimSpace(raw)) == 0 {
-				if ctx.Err() == nil {
-					recordFleetOfflineFailure(host, err.Error())
-				}
-				return
-			}
-			clearFleetOfflineBackoff(host)
-			qs := filterDirectQuotas(parsePeerQuotasOutput(raw))
-			results[idx] = fleetHostQuotas{
-				host:   host,
-				local:  false,
-				quotas: qs,
+			if hq, ok := pullOnePeerQuota(ctx, host, timeout, nil); ok {
+				results[idx] = hq
 			}
 		}(i, peer)
 	}
@@ -2862,12 +2992,11 @@ func defaultPullFleetPeerQuotas(ctx context.Context, peers []string, timeout tim
 	return out
 }
 
-// collectFleetPeerQuotas returns cached quotas from configured remote fleet
-// peers, preferring warm in-memory FleetCache/peer-cache results before issuing
-// a bounded parallel cached-only SSH pull (zero upstream provider API calls).
-func collectFleetPeerQuotas(cfg *ElasticConfig) []fleetHostQuotas {
+// resolveFleetPeerQuotaTargets splits configured remote peers into warm
+// in-memory cached entries and peers that need an SSH pull.
+func resolveFleetPeerQuotaTargets(cfg *ElasticConfig) (warm []fleetHostQuotas, missing []string, quotaHost string) {
 	specs := DiscoverFleetHostSpecs(cfg, "")
-	quotaHost := fleetQuotaHost(cfg)
+	quotaHost = fleetQuotaHost(cfg)
 
 	localMachines := map[string]bool{}
 	for _, s := range specs {
@@ -2962,12 +3091,10 @@ func collectFleetPeerQuotas(cfg *ElasticConfig) []fleetHostQuotas {
 		}
 	}
 	if len(remotePeers) == 0 {
-		return nil
+		return nil, nil, quotaHost
 	}
 
 	nowWall := fleetPeerMemNowFn()
-	var warm []fleetHostQuotas
-	var missing []string
 	fleetPeerQuotaMemMu.RLock()
 	for _, h := range remotePeers {
 		key := strings.ToLower(h)
@@ -2993,7 +3120,14 @@ func collectFleetPeerQuotas(cfg *ElasticConfig) []fleetHostQuotas {
 		}
 	}
 	fleetPeerQuotaMemMu.RUnlock()
+	return warm, missing, quotaHost
+}
 
+// collectFleetPeerQuotas returns cached quotas from configured remote fleet
+// peers, preferring warm in-memory FleetCache/peer-cache results before issuing
+// a bounded parallel cached-only SSH pull (zero upstream provider API calls).
+func collectFleetPeerQuotas(cfg *ElasticConfig) []fleetHostQuotas {
+	warm, missing, _ := resolveFleetPeerQuotaTargets(cfg)
 	if len(missing) == 0 {
 		return warm
 	}
@@ -3003,6 +3137,101 @@ func collectFleetPeerQuotas(cfg *ElasticConfig) []fleetHostQuotas {
 		warm = append(warm, pulled...)
 	}
 	return warm
+}
+
+// collectFleetPeerQuotasStreaming pulls peer quotas while streaming each peer's
+// response over a channel. As soon as allSatisfied(peers) returns true (after
+// an optional short head-start grace if a configured quota_host is still in
+// flight), remaining peer SSH contexts are cancelled immediately without
+// waiting for hung peers or falsely flagging cancelled peers as offline.
+func collectFleetPeerQuotasStreaming(cfg *ElasticConfig, allSatisfied func(peers []fleetHostQuotas) bool) []fleetHostQuotas {
+	warm, missing, quotaHost := resolveFleetPeerQuotaTargets(cfg)
+	if len(missing) == 0 {
+		return warm
+	}
+	quotaHostPending := false
+	if quotaHost != "" {
+		for _, h := range missing {
+			if fleetHostsMatch(h, quotaHost) {
+				quotaHostPending = true
+				break
+			}
+		}
+	}
+	if len(warm) > 0 && !quotaHostPending && allSatisfied != nil && allSatisfied(warm) {
+		return warm
+	}
+	if !isDefaultFleetPeerQuotasFn() || allSatisfied == nil {
+		pulled := fleetPeerQuotasFn(context.Background(), missing, DefaultPeerQuotaPullTimeout)
+		if len(pulled) > 0 {
+			recordFleetPeerQuotas(pulled)
+			warm = append(warm, pulled...)
+		}
+		return warm
+	}
+
+	pullCtx, pullCancel := context.WithCancel(context.Background())
+	defer pullCancel()
+	var earlyCancelled atomic.Bool
+	ch := make(chan peerQuotaStreamResult, len(missing))
+	for _, peer := range missing {
+		go func(host string) {
+			defer restoreTerminalOnPanic()
+			hq, ok := pullOnePeerQuota(pullCtx, host, DefaultPeerQuotaPullTimeout, &earlyCancelled)
+			ch <- peerQuotaStreamResult{host: host, hq: hq, ok: ok}
+		}(peer)
+	}
+
+	peers := append([]fleetHostQuotas(nil), warm...)
+	var graceTimer *time.Timer
+	var graceC <-chan time.Time
+	defer func() {
+		if graceTimer != nil {
+			graceTimer.Stop()
+		}
+	}()
+
+	satisfied := len(peers) > 0 && allSatisfied(peers)
+	if satisfied && quotaHostPending {
+		graceTimer = time.NewTimer(fleetQuotaHostHeadStartGrace)
+		graceC = graceTimer.C
+	}
+
+	remaining := len(missing)
+	for remaining > 0 {
+		select {
+		case msg := <-ch:
+			remaining--
+			if quotaHostPending && fleetHostsMatch(msg.host, quotaHost) {
+				quotaHostPending = false
+			}
+			if msg.ok && msg.hq.host != "" {
+				recordFleetPeerQuotas([]fleetHostQuotas{msg.hq})
+				peers = append(peers, msg.hq)
+				if !satisfied && allSatisfied(peers) {
+					satisfied = true
+				}
+			}
+			if satisfied {
+				if !quotaHostPending {
+					if remaining > 0 {
+						earlyCancelled.Store(true)
+						pullCancel()
+					}
+					return peers
+				}
+				if graceTimer == nil {
+					graceTimer = time.NewTimer(fleetQuotaHostHeadStartGrace)
+					graceC = graceTimer.C
+				}
+			}
+		case <-graceC:
+			earlyCancelled.Store(true)
+			pullCancel()
+			return peers
+		}
+	}
+	return peers
 }
 
 // ---------------------------------------------------------------- collector
@@ -3364,6 +3593,25 @@ func CollectFleet(ctx context.Context, cfg *ElasticConfig, opts FleetOptions) Fl
 		}(groupChs[gi], machineName, idxs)
 	}
 
+	// Allocate ONE shared straggler grace deadline after ctx.Done() fires so
+	// N slow hosts share one grace window instead of N serial grace waits.
+	var graceOnce sync.Once
+	var graceTimer *time.Timer
+	graceDone := make(chan struct{})
+	startGrace := func() <-chan struct{} {
+		graceOnce.Do(func() {
+			graceTimer = time.AfterFunc(fleetStragglerGrace, func() {
+				close(graceDone)
+			})
+		})
+		return graceDone
+	}
+	defer func() {
+		if graceTimer != nil {
+			graceTimer.Stop()
+		}
+	}()
+
 	for i, ch := range pending {
 		if ch == nil {
 			continue
@@ -3371,18 +3619,40 @@ func CollectFleet(ctx context.Context, cfg *ElasticConfig, opts FleetOptions) Fl
 		select {
 		case results[i] = <-ch:
 			continue
+		default:
+		}
+		select {
+		case results[i] = <-ch:
+			continue
 		case <-ctx.Done():
+		}
+		select {
+		case results[i] = <-ch:
+			continue
+		default:
 		}
 		// Remote probes end with ctx; reading this machine's logs may not.
 		select {
 		case results[i] = <-ch:
-		case <-time.After(fleetStragglerGrace):
-			results[i] = annotateFleetResultSpec(fleetHostResult{
-				summary: FleetHostSummary{Host: specs[i].Target, FetchedAt: now, Error: "timed out"},
-			}, specs[i])
+		case <-startGrace():
+			select {
+			case results[i] = <-ch:
+			default:
+				results[i] = annotateFleetResultSpec(fleetHostResult{
+					summary: FleetHostSummary{Host: specs[i].Target, FetchedAt: now, Error: "timed out"},
+				}, specs[i])
+			}
 		}
 	}
 	for gi, ch := range groupChs {
+		select {
+		case grpRes := <-ch:
+			for idx, r := range grpRes {
+				results[idx] = r
+			}
+			continue
+		default:
+		}
 		select {
 		case grpRes := <-ch:
 			for idx, r := range grpRes {
@@ -3394,11 +3664,26 @@ func CollectFleet(ctx context.Context, cfg *ElasticConfig, opts FleetOptions) Fl
 				for idx, r := range grpRes {
 					results[idx] = r
 				}
-			case <-time.After(fleetStragglerGrace):
-				for _, idx := range machineActiveIdxs[multiBootOrder[gi]] {
-					results[idx] = annotateFleetResultSpec(fleetHostResult{
-						summary: FleetHostSummary{Host: specs[idx].Target, FetchedAt: now, Error: "timed out"},
-					}, specs[idx])
+				continue
+			default:
+			}
+			select {
+			case grpRes := <-ch:
+				for idx, r := range grpRes {
+					results[idx] = r
+				}
+			case <-startGrace():
+				select {
+				case grpRes := <-ch:
+					for idx, r := range grpRes {
+						results[idx] = r
+					}
+				default:
+					for _, idx := range machineActiveIdxs[multiBootOrder[gi]] {
+						results[idx] = annotateFleetResultSpec(fleetHostResult{
+							summary: FleetHostSummary{Host: specs[idx].Target, FetchedAt: now, Error: "timed out"},
+						}, specs[idx])
+					}
 				}
 			}
 		}

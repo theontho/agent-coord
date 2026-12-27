@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -535,27 +536,41 @@ func newStatusURLFetcher() *statusURLFetcher {
 	return &statusURLFetcher{calls: map[string]*statusInFlight{}}
 }
 
-func (f *statusURLFetcher) get(url string) statusFetchResult {
+func (f *statusURLFetcher) get(ctx context.Context, rawURL string) statusFetchResult {
 	f.mu.Lock()
-	if call, ok := f.calls[url]; ok {
+	if call, ok := f.calls[rawURL]; ok {
 		f.mu.Unlock()
-		<-call.done
-		return call.res
+		select {
+		case <-call.done:
+			return call.res
+		case <-ctx.Done():
+			return statusFetchResult{err: ctx.Err()}
+		}
 	}
 	call := &statusInFlight{done: make(chan struct{})}
-	f.calls[url] = call
+	f.calls[rawURL] = call
 	f.mu.Unlock()
 
-	call.res = fetchProviderStatusURL(url)
+	call.res = fetchProviderStatusURL(ctx, rawURL)
 	close(call.done)
 	return call.res
 }
 
-func fetchProviderStatusURL(url string) statusFetchResult {
-	ctx, cancel := context.WithTimeout(context.Background(), providerStatusHTTPTimeout)
-	defer cancel()
+func fetchProviderStatusURL(ctx context.Context, rawURL string) statusFetchResult {
+	if ctx == nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.Background(), providerStatusHTTPTimeout)
+		defer cancel()
+	} else if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, providerStatusHTTPTimeout)
+		defer cancel()
+	}
+	if err := ctx.Err(); err != nil {
+		return statusFetchResult{err: err}
+	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return statusFetchResult{err: err}
 	}
@@ -581,6 +596,14 @@ func fetchProviderStatusURL(url string) statusFetchResult {
 	return statusFetchResult{body: body, statusCode: resp.StatusCode}
 }
 
+func providerStatusURLHost(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(u.Host)
+}
+
 func fetchOneProviderStatus(provider string, fetcher *statusURLFetcher, now int64) ProviderStatus {
 	spec, ok := providerStatusSpecs[provider]
 	if !ok {
@@ -592,11 +615,35 @@ func fetchOneProviderStatus(provider string, fetcher *statusURLFetcher, now int6
 		}
 	}
 
+	// Single shared per-provider deadline across all fallback URLs so one hung
+	// provider never multiplies providerStatusHTTPTimeout by len(spec.urls).
+	provCtx, cancel := context.WithTimeout(context.Background(), providerStatusHTTPTimeout)
+	defer cancel()
+
+	var failedHosts map[string]bool
 	var lastErr error
 	for _, u := range spec.urls {
-		res := fetcher.get(u)
+		if provCtx.Err() != nil {
+			if lastErr == nil {
+				lastErr = provCtx.Err()
+			}
+			break
+		}
+		host := providerStatusURLHost(u)
+		if host != "" && failedHosts[host] {
+			continue
+		}
+		res := fetcher.get(provCtx, u)
 		if res.err != nil {
 			lastErr = res.err
+			// On dial/transport/timeout errors (no HTTP status received), skip
+			// remaining fallback URLs pointing at the same unreachable host.
+			if res.statusCode == 0 && host != "" {
+				if failedHosts == nil {
+					failedHosts = map[string]bool{}
+				}
+				failedHosts[host] = true
+			}
 			continue
 		}
 		var st ProviderStatus

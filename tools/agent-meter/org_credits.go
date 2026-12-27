@@ -27,6 +27,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
@@ -802,9 +803,35 @@ func probeCopilotOrgCredits(name string, cfg *OrgCreditEntryConfig, localSpendUS
 		orgsToProbe = discoveredOrgs[:limit]
 	}
 
-	for _, org := range orgsToProbe {
-		if rawOrgBill, err := runGHAPI(ghHost, "/orgs/"+url.PathEscape(org)+"/settings/billing/usage"); err == nil {
-			gross, net, qty, items, bySKU := parseBilling(rawOrgBill, cutoffTS)
+	type copilotOrgProbeResult struct {
+		billRaw  string
+		billErr  error
+		seatsRaw string
+		seatsErr error
+	}
+	orgResults := make([]copilotOrgProbeResult, len(orgsToProbe))
+
+	var copilotWG sync.WaitGroup
+	for i, org := range orgsToProbe {
+		escOrg := url.PathEscape(org)
+		copilotWG.Add(2)
+		go func(idx int, ep string) {
+			defer restoreTerminalOnPanic()
+			defer copilotWG.Done()
+			orgResults[idx].billRaw, orgResults[idx].billErr = runGHAPI(ghHost, ep)
+		}(i, "/orgs/"+escOrg+"/settings/billing/usage")
+		go func(idx int, ep string) {
+			defer restoreTerminalOnPanic()
+			defer copilotWG.Done()
+			orgResults[idx].seatsRaw, orgResults[idx].seatsErr = runGHAPI(ghHost, ep)
+		}(i, "/orgs/"+escOrg+"/copilot/billing")
+	}
+	copilotWG.Wait()
+
+	for i, org := range orgsToProbe {
+		res := orgResults[i]
+		if res.billErr == nil {
+			gross, net, qty, items, bySKU := parseBilling(res.billRaw, cutoffTS)
 			if items > 0 {
 				gotBilling = true
 				gotLive = true
@@ -830,7 +857,7 @@ func probeCopilotOrgCredits(name string, cfg *OrgCreditEntryConfig, localSpendUS
 			appendOrgNote(&acc, fmt.Sprintf("org %s billing API unavailable (requires admin:org/billing scope)", org))
 		}
 
-		if rawSeats, err := runGHAPI(ghHost, "/orgs/"+url.PathEscape(org)+"/copilot/billing"); err == nil {
+		if res.seatsErr == nil {
 			var cb struct {
 				PlanType              string `json:"plan_type"`
 				SeatManagementSetting string `json:"seat_management_setting"`
@@ -840,7 +867,7 @@ func probeCopilotOrgCredits(name string, cfg *OrgCreditEntryConfig, localSpendUS
 					InactiveThisCycle int `json:"inactive_this_cycle"`
 				} `json:"seat_breakdown"`
 			}
-			if json.Unmarshal([]byte(rawSeats), &cb) == nil && (cb.PlanType != "" || cb.SeatBreakdown != nil) {
+			if json.Unmarshal([]byte(res.seatsRaw), &cb) == nil && (cb.PlanType != "" || cb.SeatBreakdown != nil) {
 				gotLive = true
 				acc.Org = org
 				if acc.Plan == "" && cb.PlanType != "" {
@@ -856,7 +883,7 @@ func probeCopilotOrgCredits(name string, cfg *OrgCreditEntryConfig, localSpendUS
 		}
 	}
 
-	// Check personal user billing usage API as well (graceful on 403/404).
+	// Check personal user billing usage API lazily only when org billing did not succeed (graceful on 403/404).
 	if !gotBilling && acc.Account != "" {
 		if rawUserBill, err := runGHAPI(ghHost, "/users/"+url.PathEscape(acc.Account)+"/settings/billing/usage"); err == nil {
 			gross, net, qty, items, bySKU := parseBilling(rawUserBill, cutoffTS)
@@ -1542,7 +1569,12 @@ func fetchOpenAIAdminCosts(apiKey string, periodDays int, now int64) (usedUSD, l
 	}
 	projectID := strings.TrimSpace(os.Getenv("OPENAI_PROJECT_ID"))
 
-	byModel = map[string]float64{}
+	type openaiCostChunk struct {
+		start int64
+		end   int64
+		days  int
+	}
+	var chunks []openaiCostChunk
 	// OpenAI costs API allows up to 31 daily buckets per query; chunk if periodDays > 31.
 	for chunkStart := startUnix; chunkStart < endUnix; {
 		chunkDays := int((endUnix - chunkStart) / 86400)
@@ -1556,15 +1588,33 @@ func fetchOpenAIAdminCosts(apiKey string, periodDays int, now int64) (usedUSD, l
 		if chunkEnd > endUnix {
 			chunkEnd = endUnix
 		}
+		chunks = append(chunks, openaiCostChunk{start: chunkStart, end: chunkEnd, days: chunkDays})
+		chunkStart = chunkEnd
+	}
 
+	type openaiChunkResult struct {
+		usedUSD   float64
+		last7dUSD float64
+		byModel   map[string]float64
+		err       error
+	}
+	results := make([]openaiChunkResult, len(chunks))
+	var failed atomic.Bool
+
+	fetchChunk := func(ch openaiCostChunk) openaiChunkResult {
+		var res openaiChunkResult
+		res.byModel = map[string]float64{}
 		page := ""
 		seenPages := map[string]bool{}
 		for iter := 0; iter < orgCreditsMaxPages; iter++ {
+			if failed.Load() {
+				return res
+			}
 			q := url.Values{}
-			q.Set("start_time", strconv.FormatInt(chunkStart, 10))
-			q.Set("end_time", strconv.FormatInt(chunkEnd, 10))
+			q.Set("start_time", strconv.FormatInt(ch.start, 10))
+			q.Set("end_time", strconv.FormatInt(ch.end, 10))
 			q.Set("bucket_width", "1d")
-			q.Set("limit", strconv.Itoa(chunkDays))
+			q.Set("limit", strconv.Itoa(ch.days))
 			q.Set("group_by", "line_item")
 			if projectID != "" {
 				q.Set("project_ids", projectID)
@@ -1575,10 +1625,14 @@ func fetchOpenAIAdminCosts(apiKey string, periodDays int, now int64) (usedUSD, l
 			endpoint := "https://api.openai.com/v1/organization/costs?" + q.Encode()
 			code, body, reqErr := orgHTTPGet(orgCreditsProbeTimeout, endpoint, headers)
 			if reqErr != nil {
-				return 0, 0, nil, reqErr
+				res.err = reqErr
+				failed.Store(true)
+				return res
 			}
 			if code != http.StatusOK {
-				return 0, 0, nil, fmt.Errorf("organization/costs HTTP %d", code)
+				res.err = fmt.Errorf("organization/costs HTTP %d", code)
+				failed.Store(true)
+				return res
 			}
 			var resp struct {
 				Data []struct {
@@ -1596,7 +1650,9 @@ func fetchOpenAIAdminCosts(apiKey string, periodDays int, now int64) (usedUSD, l
 				NextPage string `json:"next_page"`
 			}
 			if err := json.Unmarshal(body, &resp); err != nil {
-				return 0, 0, nil, fmt.Errorf("organization/costs decode: %w", err)
+				res.err = fmt.Errorf("organization/costs decode: %w", err)
+				failed.Store(true)
+				return res
 			}
 			for _, b := range resp.Data {
 				for _, r := range b.Results {
@@ -1607,15 +1663,15 @@ func fetchOpenAIAdminCosts(apiKey string, periodDays int, now int64) (usedUSD, l
 					if !ok || val <= 0 {
 						continue
 					}
-					usedUSD += val
+					res.usedUSD += val
 					if b.StartTime >= sevenDayCutoff {
-						last7dUSD += val
+						res.last7dUSD += val
 					}
 					line := strings.TrimSpace(r.LineItem)
 					if line == "" {
 						line = "API"
 					}
-					byModel[line] += val
+					res.byModel[line] += val
 				}
 			}
 			if !resp.HasMore || strings.TrimSpace(resp.NextPage) == "" {
@@ -1628,7 +1684,51 @@ func fetchOpenAIAdminCosts(apiKey string, periodDays int, now int64) (usedUSD, l
 			seenPages[next] = true
 			page = next
 		}
-		chunkStart = chunkEnd
+		return res
+	}
+
+	if len(chunks) <= 1 {
+		for i, ch := range chunks {
+			results[i] = fetchChunk(ch)
+		}
+	} else {
+		const maxWorkers = 6
+		workers := len(chunks)
+		if workers > maxWorkers {
+			workers = maxWorkers
+		}
+		jobs := make(chan int, len(chunks))
+		for i := range chunks {
+			jobs <- i
+		}
+		close(jobs)
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer restoreTerminalOnPanic()
+				defer wg.Done()
+				for idx := range jobs {
+					if failed.Load() {
+						return
+					}
+					results[idx] = fetchChunk(chunks[idx])
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
+	byModel = map[string]float64{}
+	for _, r := range results {
+		if r.err != nil {
+			return 0, 0, nil, r.err
+		}
+		usedUSD += r.usedUSD
+		last7dUSD += r.last7dUSD
+		for k, v := range r.byModel {
+			byModel[k] += v
+		}
 	}
 	roundOrgModelMap(byModel)
 	return round(usedUSD, 2), round(last7dUSD, 2), byModel, nil

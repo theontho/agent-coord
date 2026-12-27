@@ -29,6 +29,9 @@ const (
 	remoteBedsideFinishedTTL = 60 * time.Second
 	// remoteBedsideActiveTTL caches active job/session remote telemetry.
 	remoteBedsideActiveTTL = 5 * time.Second
+	// remoteBedsideInfoTTL caches per-host BedsideInfo (cores, GPU series, pricing)
+	// across repeated remote queries to avoid redundant Protocol 4 Info RTTs.
+	remoteBedsideInfoTTL = 10 * time.Minute
 	// remoteBedsideCacheMaxEntries caps in-memory remote telemetry cache growth.
 	remoteBedsideCacheMaxEntries = 64
 	// remoteBedsideStderrCap bounds captured ssh/bedside stderr bytes per connection.
@@ -53,9 +56,15 @@ var (
 	// remoteBedsideNowFn returns current wall time for cache TTL decisions.
 	remoteBedsideNowFn = time.Now
 
-	remoteBedsideCacheMu sync.Mutex
-	remoteBedsideCache   = map[remoteBedsideCacheKey]remoteBedsideCacheEntry{}
+	remoteBedsideCacheMu   sync.Mutex
+	remoteBedsideCache     = map[remoteBedsideCacheKey]remoteBedsideCacheEntry{}
+	remoteBedsideInfoCache = map[string]remoteBedsideInfoCacheEntry{}
 )
+
+type remoteBedsideInfoCacheEntry struct {
+	info      BedsideInfo
+	fetchedAt time.Time
+}
 
 // validateRemoteBedsideSSHTarget rejects empty targets, leading '-' option
 // injection, whitespace, control characters, and shell metacharacters.
@@ -254,15 +263,9 @@ func resolveRemoteBedsideSSHTarget(host string, knownPeers []string) (string, er
 // ---------------------------------------------------------------- stdio conn over SSH
 
 func defaultBedsideSSHCmd(ctx context.Context, sshTarget string) *exec.Cmd {
-	return exec.CommandContext(
-		ctx,
-		"ssh",
-		"-o", "BatchMode=yes",
-		"-o", "ConnectTimeout=3",
-		"--",
-		sshTarget,
-		bedsideRemoteStdioCmd,
-	)
+	args := append([]string{"-o", "BatchMode=yes", "-o", "ConnectTimeout=3"}, fleetSSHShareArgs()...)
+	args = append(args, "--", sshTarget, bedsideRemoteStdioCmd)
+	return exec.CommandContext(ctx, "ssh", args...)
 }
 
 type bedsideCappedBuffer struct {
@@ -603,22 +606,26 @@ func QueryRemoteBedsideHistoryOnce(ctx context.Context, sshTarget string, start,
 		return nil, BedsideInfo{}, formatRemoteBedsideError(sshTarget, conn, err)
 	}
 
-	// Fetch remote BedsideInfo (cores, GPU power series, currency) on the same stream.
-	var info BedsideInfo
-	if err := writeBedsideFrame(conn, bedsideReqInfo, nil); err != nil {
-		return nil, BedsideInfo{}, formatRemoteBedsideError(sshTarget, conn, err)
-	}
-	ty, payload, err := readBedsideFrame(conn)
-	if err != nil {
-		return nil, BedsideInfo{}, formatRemoteBedsideError(sshTarget, conn, err)
-	}
-	switch ty {
-	case bedsideRespInfo:
-		info = parseBedsideInfo(payload)
-	case bedsideRespErr:
-		// Tolerate daemons that decline Info while still serving Query.
-	default:
-		return nil, BedsideInfo{}, fmt.Errorf("bedside info: unexpected frame %q", ty)
+	// Reuse cached remote BedsideInfo (cores, GPU power series, currency) within
+	// TTL to skip a full Protocol 4 round-trip on repeated queries to the same host.
+	info, infoCached := remoteBedsideInfoCacheGet(sshTarget)
+	if !infoCached {
+		if err := writeBedsideFrame(conn, bedsideReqInfo, nil); err != nil {
+			return nil, BedsideInfo{}, formatRemoteBedsideError(sshTarget, conn, err)
+		}
+		ty, payload, err := readBedsideFrame(conn)
+		if err != nil {
+			return nil, BedsideInfo{}, formatRemoteBedsideError(sshTarget, conn, err)
+		}
+		switch ty {
+		case bedsideRespInfo:
+			info = parseBedsideInfo(payload)
+			remoteBedsideInfoCachePut(sshTarget, info)
+		case bedsideRespErr:
+			// Tolerate daemons that decline Info while still serving Query.
+		default:
+			return nil, BedsideInfo{}, fmt.Errorf("bedside info: unexpected frame %q", ty)
+		}
 	}
 
 	// Include any host-specific GPU power series announced in Info (e.g. a0.pw, p.gpu).
@@ -754,6 +761,66 @@ func remoteBedsideCachePut(host, kind, id string, start, end int64, active bool,
 	}
 }
 
+func cloneBedsideInfo(in BedsideInfo) BedsideInfo {
+	cp := in
+	if len(in.GPUPowerSeries) > 0 {
+		cp.GPUPowerSeries = append([]string(nil), in.GPUPowerSeries...)
+	}
+	if len(in.Raw) > 0 {
+		cp.Raw = make(map[string]string, len(in.Raw))
+		for k, v := range in.Raw {
+			cp.Raw[k] = v
+		}
+	}
+	return cp
+}
+
+func remoteBedsideInfoCacheGet(host string) (BedsideInfo, bool) {
+	key := remoteBedsideCacheHostKey(host)
+	if key == "" {
+		return BedsideInfo{}, false
+	}
+	now := remoteBedsideNowFn()
+	remoteBedsideCacheMu.Lock()
+	defer remoteBedsideCacheMu.Unlock()
+	ent, ok := remoteBedsideInfoCache[key]
+	if !ok {
+		return BedsideInfo{}, false
+	}
+	if now.Sub(ent.fetchedAt) > remoteBedsideInfoTTL {
+		delete(remoteBedsideInfoCache, key)
+		return BedsideInfo{}, false
+	}
+	return cloneBedsideInfo(ent.info), true
+}
+
+func remoteBedsideInfoCachePut(host string, info BedsideInfo) {
+	key := remoteBedsideCacheHostKey(host)
+	if key == "" {
+		return
+	}
+	now := remoteBedsideNowFn()
+	remoteBedsideCacheMu.Lock()
+	defer remoteBedsideCacheMu.Unlock()
+	if remoteBedsideInfoCache == nil {
+		remoteBedsideInfoCache = map[string]remoteBedsideInfoCacheEntry{}
+	}
+	if len(remoteBedsideInfoCache) >= remoteBedsideCacheMaxEntries {
+		for k, v := range remoteBedsideInfoCache {
+			if now.Sub(v.fetchedAt) > remoteBedsideInfoTTL {
+				delete(remoteBedsideInfoCache, k)
+			}
+		}
+		if len(remoteBedsideInfoCache) >= remoteBedsideCacheMaxEntries {
+			remoteBedsideInfoCache = map[string]remoteBedsideInfoCacheEntry{}
+		}
+	}
+	remoteBedsideInfoCache[key] = remoteBedsideInfoCacheEntry{
+		info:      cloneBedsideInfo(info),
+		fetchedAt: now,
+	}
+}
+
 // invalidateRemoteBedsideCache removes cached remote telemetry entries for one
 // (host, kind, id), called on `r` reload in Job View or Session View.
 func invalidateRemoteBedsideCache(host, kind, id string) {
@@ -766,12 +833,16 @@ func invalidateRemoteBedsideCache(host, kind, id string) {
 			delete(remoteBedsideCache, k)
 		}
 	}
+	if normHost != "" {
+		delete(remoteBedsideInfoCache, normHost)
+	}
 }
 
 // clearRemoteBedsideCache wipes all cached remote bedside telemetry entries.
 func clearRemoteBedsideCache() {
 	remoteBedsideCacheMu.Lock()
 	remoteBedsideCache = map[remoteBedsideCacheKey]remoteBedsideCacheEntry{}
+	remoteBedsideInfoCache = map[string]remoteBedsideInfoCacheEntry{}
 	remoteBedsideCacheMu.Unlock()
 }
 
