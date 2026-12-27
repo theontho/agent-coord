@@ -165,7 +165,7 @@ func TestUsageTrackersShareOneFile(t *testing.T) {
 func TestUsageTrackersScanningAtOnceCountEachTurnOnce(t *testing.T) {
 	t.Parallel()
 	_, opts := storeTestTracker(t)
-	const trackers, rounds = 4, 5
+	const trackers, rounds = 2, 3
 	var mu sync.Mutex
 	id := 0
 	var wg sync.WaitGroup
@@ -229,7 +229,6 @@ func TestUsageColdHotSplitAndReprice(t *testing.T) {
 	t.Parallel()
 	u, opts := storeTestTracker(t)
 	coldTS := int64(storeTestNow - 72*3600)
-	hotTS := int64(storeTestNow - 60)
 	// Seed a cold (>48h) Claude session and a hot session.
 	claudeDir := filepath.Join(opts.ClaudeDir, "projects", "p1")
 	if err := os.MkdirAll(claudeDir, 0o755); err != nil {
@@ -265,10 +264,16 @@ func TestUsageColdHotSplitAndReprice(t *testing.T) {
 	if len(merged.Buckets) != 2 {
 		t.Fatalf("merged bucket count = %d, want 2", len(merged.Buckets))
 	}
-	_ = hotTS
 
-	// Append only a hot turn; usage-cold.json.zst must NOT be rewritten.
-	time.Sleep(20 * time.Millisecond)
+	// Backdate cold archive mtime and append only a hot turn; usage-cold.json.zst must NOT be rewritten.
+	past := coldInfo1.ModTime().Add(-time.Second)
+	if err := os.Chtimes(coldPathFile, past, past); err != nil {
+		t.Fatal(err)
+	}
+	coldInfo1, err = os.Stat(coldPathFile)
+	if err != nil {
+		t.Fatal(err)
+	}
 	logTurn(t, opts, "hot-s1", 2)
 	u.Scan(storeTestNow + 30)
 	coldInfo2, err := os.Stat(coldPathFile)

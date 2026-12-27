@@ -481,6 +481,8 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode, syncFile bool) 
 	return renameAtomic(tmp, path)
 }
 
+var renameRetrySleep = time.Sleep
+
 func renameWithRetry(tmp, path string, renameFn func(string, string) error, isRetryable func(error) bool) error {
 	const maxAttempts = 16
 	delay := time.Millisecond
@@ -490,7 +492,7 @@ func renameWithRetry(tmp, path string, renameFn func(string, string) error, isRe
 		if err == nil || !isRetryable(err) || attempt == maxAttempts-1 {
 			return err
 		}
-		time.Sleep(delay)
+		renameRetrySleep(delay)
 		delay = min(delay*2, 50*time.Millisecond)
 	}
 	return err

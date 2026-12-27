@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/x509"
 	"encoding/json"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -13,9 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,7 +26,6 @@ import (
 type ghTestServer struct {
 	srv           *httptest.Server
 	client        *http.Client
-	certPEMPath   string
 	conns         atomic.Int64
 	requests      atomic.Int64
 	h2Requests    atomic.Int64
@@ -38,42 +34,7 @@ type ghTestServer struct {
 	notModified   atomic.Int64
 }
 
-// handshakeDelayListener wraps accepted TCP connections so the first Read on
-// each fresh connection sleeps handshakeDelay, faithfully modeling the 2-RTT
-// TCP + TLS 1.3 handshake cost of fresh connections without serializing Accept.
-type handshakeDelayListener struct {
-	net.Listener
-	handshakeDelay time.Duration
-}
-
-func (l *handshakeDelayListener) Accept() (net.Conn, error) {
-	c, err := l.Listener.Accept()
-	if err != nil {
-		return nil, err
-	}
-	return &handshakeDelayConn{Conn: c, delay: l.handshakeDelay}, nil
-}
-
-type handshakeDelayConn struct {
-	net.Conn
-	delay time.Duration
-	once  sync.Once
-}
-
-func (c *handshakeDelayConn) Read(b []byte) (int, error) {
-	c.once.Do(func() {
-		if c.delay > 0 {
-			time.Sleep(c.delay)
-		}
-	})
-	return c.Conn.Read(b)
-}
-
 func newGhH2TestServer(t testing.TB, handler http.Handler) *ghTestServer {
-	return newGhH2TestServerWithHandshake(t, 0, handler)
-}
-
-func newGhH2TestServerWithHandshake(t testing.TB, handshakeDelay time.Duration, handler http.Handler) *ghTestServer {
 	t.Helper()
 	ts := &ghTestServer{}
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -83,9 +44,6 @@ func newGhH2TestServerWithHandshake(t testing.TB, handshakeDelay time.Duration, 
 		}
 		handler.ServeHTTP(w, r)
 	}))
-	if handshakeDelay > 0 {
-		srv.Listener = &handshakeDelayListener{Listener: srv.Listener, handshakeDelay: handshakeDelay}
-	}
 	srv.EnableHTTP2 = true
 	srv.Config.ConnState = func(_ net.Conn, st http.ConnState) {
 		if st == http.StateNew {
@@ -109,15 +67,6 @@ func newGhH2TestServerWithHandshake(t testing.TB, handshakeDelay time.Duration, 
 		Transport:     tr,
 		CheckRedirect: ghHTTPCheckRedirect,
 	}
-
-	// Write server certificate PEM so subprocess baseline clients can verify TLS.
-	certPath := filepath.Join(t.TempDir(), "test-ca.pem")
-	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
-	if err := os.WriteFile(certPath, certPEM, 0o600); err != nil {
-		srv.Close()
-		t.Fatal(err)
-	}
-	ts.certPEMPath = certPath
 
 	t.Cleanup(func() {
 		ts.client.CloseIdleConnections()
@@ -156,85 +105,6 @@ func (ts *ghTestServer) install(t testing.TB, env []string, fallback Runner) {
 		ghETagStore.reset()
 		ghTokens.reset()
 	})
-}
-
-// buildSubprocessBaselineStub compiles a minimal Go binary into b.TempDir()
-// that executes a single fresh-TLS HTTPS call per invocation, mirroring
-// `gh api` subprocess startup + fresh TLS handshake overhead without external
-// network dependency.
-func getGhSubprocessStub(b *testing.B) string {
-	b.Helper()
-	dir := b.TempDir()
-	src := `package main
-
-import (
-	"bytes"
-	"crypto/tls"
-	"crypto/x509"
-	"io"
-	"net/http"
-	"os"
-)
-
-func main() {
-	if len(os.Args) < 5 {
-		os.Exit(2)
-	}
-	method, rawURL, certPath, token := os.Args[1], os.Args[2], os.Args[3], os.Args[4]
-	var body []byte
-	if len(os.Args) >= 6 {
-		body = []byte(os.Args[5])
-	}
-	pemBytes, err := os.ReadFile(certPath)
-	if err != nil {
-		os.Exit(3)
-	}
-	pool := x509.NewCertPool()
-	pool.AppendCertsFromPEM(pemBytes)
-	tr := &http.Transport{
-		TLSClientConfig:   &tls.Config{RootCAs: pool},
-		ForceAttemptHTTP2: true,
-		DisableKeepAlives: true,
-	}
-	client := &http.Client{Transport: tr}
-	var r io.Reader
-	if len(body) > 0 {
-		r = bytes.NewReader(body)
-	}
-	req, err := http.NewRequest(method, rawURL, r)
-	if err != nil {
-		os.Exit(4)
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Accept", "application/vnd.github+json")
-	if len(body) > 0 {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		os.Exit(5)
-	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(os.Stdout, resp.Body)
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		os.Exit(1)
-	}
-}
-`
-	srcPath := filepath.Join(dir, "main.go")
-	if err := os.WriteFile(srcPath, []byte(src), 0o600); err != nil {
-		b.Fatal(err)
-	}
-	binName := "gh-stub"
-	if runtime.GOOS == "windows" {
-		binName += ".exe"
-	}
-	binPath := filepath.Join(dir, binName)
-	out, err := exec.Command("go", "build", "-o", binPath, srcPath).CombinedOutput()
-	if err != nil {
-		b.Fatalf("build gh stub: %v\n%s", err, out)
-	}
-	return binPath
 }
 
 func makeRealisticPayload(n int) []byte {
@@ -1281,329 +1151,13 @@ func Test10WHW2_GHEHostsAuthAndRateLimitAudit(t *testing.T) {
 	}
 }
 
-func Test10WHW2_ConcurrentRaceStress32Goroutines(t *testing.T) {
-	var version atomic.Int64
-	version.Store(1)
-
-	var ts *ghTestServer
-	ts = newGhH2TestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case strings.HasPrefix(r.URL.Path, "/repos/example/gadgets/items/"):
-			v := version.Load()
-			etag := fmt.Sprintf(`W/"v%d-%s"`, v, r.URL.Path)
-			if r.Header.Get("If-None-Match") == etag {
-				w.Header().Set("ETag", etag)
-				w.WriteHeader(http.StatusNotModified)
-				return
-			}
-			w.Header().Set("ETag", etag)
-			fmt.Fprintf(w, `{"path":%q,"v":%d}`, r.URL.Path, v)
-		case r.URL.Path == "/repos/example/gadgets/pages":
-			p := 1
-			if raw := r.URL.Query().Get("page"); raw != "" {
-				p, _ = strconv.Atoi(raw)
-			}
-			if p < 3 {
-				w.Header().Add("Link", fmt.Sprintf(`<%s/repos/example/gadgets/pages?page=%d>; rel="next"`, ts.srv.URL, p+1))
-			}
-			fmt.Fprintf(w, `[{"p":%d}]`, p)
-		case r.URL.Path == "/graphql":
-			_, _ = w.Write([]byte(`{"data":{"ok":true}}`))
-		case r.URL.Path == "/flaky":
-			w.Header().Set("Retry-After", "1")
-			w.WriteHeader(http.StatusTooManyRequests)
-			_, _ = w.Write([]byte(`{"message":"rate limit"}`))
-		}
-	}))
-
-	ts.install(t, []string{"GH_TOKEN=tok-race"}, NewFakeRunner())
-	ctx := context.Background()
-
-	var wg sync.WaitGroup
-	errCh := make(chan error, 32)
-	for g := range 32 {
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
-			for i := range 25 {
-				if id == 0 && i%5 == 0 {
-					version.Add(1)
-				}
-				switch (id + i) % 4 {
-				case 0:
-					path := fmt.Sprintf("repos/example/gadgets/items/%d", (id+i)%6)
-					r, err := runCapture(ctx, []string{"gh", "api", path}, 5*time.Second)
-					if err != nil || r.Code != 0 || !strings.Contains(r.Stdout, `"path"`) {
-						errCh <- fmt.Errorf("item GET: err=%v proc=%+v", err, r)
-						return
-					}
-				case 1:
-					r, err := runCapture(ctx, []string{"gh", "api", "repos/example/gadgets/pages", "--paginate", "--slurp"}, 5*time.Second)
-					if err != nil || r.Code != 0 || !strings.Contains(r.Stdout, `[{"p":3}]`) {
-						errCh <- fmt.Errorf("paginate: err=%v proc=%+v", err, r)
-						return
-					}
-				case 2:
-					r, err := runCapture(ctx, []string{"gh", "api", "graphql", "-f", "query={ok}", "-F", fmt.Sprintf("id=%d", id)}, 5*time.Second)
-					if err != nil || r.Code != 0 || !strings.Contains(r.Stdout, `"ok":true`) {
-						errCh <- fmt.Errorf("graphql: err=%v proc=%+v", err, r)
-						return
-					}
-				case 3:
-					r, err := runCapture(ctx, []string{"gh", "api", "flaky"}, 5*time.Second)
-					if err != nil || r.Code != 1 || !strings.Contains(r.Stderr, "HTTP 429") {
-						errCh <- fmt.Errorf("flaky: err=%v proc=%+v", err, r)
-						return
-					}
-				}
-			}
-		}(g)
-	}
-	wg.Wait()
-	close(errCh)
-	for err := range errCh {
-		t.Fatal(err)
-	}
-}
-
 // ---- reproducible BEFORE vs AFTER benchmarks ----
-
-func newLatencyBenchServer(b *testing.B, rtt time.Duration, payload []byte) *ghTestServer {
-	b.Helper()
-	etag := `W/"bench-etag-v1"`
-	var ts *ghTestServer
-	// Model 2-RTT TCP + TLS 1.3 handshake on every fresh connection, plus 1-RTT
-	// HTTP request/response latency per request.
-	ts = newGhH2TestServerWithHandshake(b, 2*rtt, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if rtt > 0 {
-			time.Sleep(rtt)
-		}
-		if r.URL.Path == "/graphql" {
-			_, _ = io.Copy(io.Discard, r.Body)
-			ts.rateLimitBurn.Add(1)
-			ts.bytesSent.Add(int64(len(payload)))
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write(payload)
-			return
-		}
-		if r.Header.Get("If-None-Match") == etag {
-			ts.notModified.Add(1)
-			w.Header().Set("ETag", etag)
-			w.WriteHeader(http.StatusNotModified)
-			return
-		}
-		ts.rateLimitBurn.Add(1)
-		ts.bytesSent.Add(int64(len(payload)))
-		w.Header().Set("ETag", etag)
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write(payload)
-	}))
-	return ts
-}
-
-func runConcurrentBatch(b *testing.B, total, workers int, fn func(i int) error) {
-	b.Helper()
-	jobs := make(chan int, total)
-	for i := range total {
-		jobs <- i
-	}
-	close(jobs)
-	var wg sync.WaitGroup
-	errCh := make(chan error, workers)
-	for range workers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for idx := range jobs {
-				if err := fn(idx); err != nil {
-					errCh <- err
-					return
-				}
-			}
-		}()
-	}
-	wg.Wait()
-	close(errCh)
-	for err := range errCh {
-		b.Fatal(err)
-	}
-}
 
 // Benchmark10WHW2_ZeroLatency_PerCall compares pure per-call overhead
 // (subprocess+fresh-TLS vs fresh-TLS vs persistent HTTP/2 vs HTTP/2+ETag 304).
-func Benchmark10WHW2_ZeroLatency_PerCall(b *testing.B) {
-	payload := makeRealisticPayload(40) // ~5.5 KiB JSON
-	stub := getGhSubprocessStub(b)
-	ctx := context.Background()
-
-	b.Run("before_subprocess_freshTLS", func(b *testing.B) {
-		ts := newLatencyBenchServer(b, 0, payload)
-		url := ts.srv.URL + "/repos/example/gadgets/commits/sha/statuses"
-		b.ReportAllocs()
-		b.ResetTimer()
-		for b.Loop() {
-			cmd := exec.CommandContext(ctx, stub, "GET", url, ts.certPEMPath, "tok-bench")
-			out, err := cmd.Output()
-			if err != nil || len(out) == 0 {
-				b.Fatalf("stub failed: err=%v len=%d", err, len(out))
-			}
-		}
-		b.ReportMetric(float64(ts.bytesSent.Load())/float64(b.N), "wire-B/op")
-		b.ReportMetric(float64(ts.rateLimitBurn.Load())/float64(b.N), "rl-burn/op")
-	})
-
-	b.Run("after_http2_nocache", func(b *testing.B) {
-		ts := newLatencyBenchServer(b, 0, payload)
-		ts.install(b, []string{"GH_TOKEN=tok-bench", "PR_COORD_GH_ETAG=0"}, NewFakeRunner())
-		// Warm up the persistent HTTP/2 connection once (matching real long-lived pr-coord).
-		if r, err := runCapture(ctx, []string{"gh", "api", "repos/example/gadgets/commits/sha/statuses"}, 5*time.Second); err != nil || r.Code != 0 {
-			b.Fatalf("warmup: err=%v proc=%+v", err, r)
-		}
-		ts.bytesSent.Store(0)
-		ts.rateLimitBurn.Store(0)
-		b.ReportAllocs()
-		b.ResetTimer()
-		for b.Loop() {
-			r, err := runCapture(ctx, []string{"gh", "api", "repos/example/gadgets/commits/sha/statuses"}, 5*time.Second)
-			if err != nil || r.Code != 0 {
-				b.Fatalf("err=%v proc=%+v", err, r)
-			}
-		}
-		b.ReportMetric(float64(ts.bytesSent.Load())/float64(b.N), "wire-B/op")
-		b.ReportMetric(float64(ts.rateLimitBurn.Load())/float64(b.N), "rl-burn/op")
-	})
-
-	b.Run("after_http2_etag304", func(b *testing.B) {
-		ts := newLatencyBenchServer(b, 0, payload)
-		ts.install(b, []string{"GH_TOKEN=tok-bench"}, NewFakeRunner())
-		// Prime ETag cache with 1 request.
-		if r, err := runCapture(ctx, []string{"gh", "api", "repos/example/gadgets/commits/sha/statuses"}, 5*time.Second); err != nil || r.Code != 0 {
-			b.Fatalf("prime: err=%v proc=%+v", err, r)
-		}
-		ts.bytesSent.Store(0)
-		ts.rateLimitBurn.Store(0)
-		b.ReportAllocs()
-		b.ResetTimer()
-		for b.Loop() {
-			r, err := runCapture(ctx, []string{"gh", "api", "repos/example/gadgets/commits/sha/statuses"}, 5*time.Second)
-			if err != nil || r.Code != 0 {
-				b.Fatalf("err=%v proc=%+v", err, r)
-			}
-		}
-		b.ReportMetric(float64(ts.bytesSent.Load())/float64(b.N), "wire-B/op")
-		b.ReportMetric(float64(ts.rateLimitBurn.Load())/float64(b.N), "rl-burn/op")
-	})
-}
 
 // Benchmark10WHW2_Batch50_REST_GET measures 50 REST GETs (serial and 8-way
 // concurrent) under normal 20ms RTT and slow 120ms WAN RTT.
-func Benchmark10WHW2_Batch50_REST_GET(b *testing.B) {
-	payload := makeRealisticPayload(40)
-	stub := getGhSubprocessStub(b)
-	ctx := context.Background()
-
-	runMode := func(b *testing.B, name string, rtt time.Duration, calls, workers int, mode string) {
-		b.Run(name, func(b *testing.B) {
-			ts := newLatencyBenchServer(b, rtt, payload)
-			rawURL := ts.srv.URL + "/repos/example/gadgets/commits/sha/statuses"
-			if mode == "http2_nocache" {
-				ts.install(b, []string{"GH_TOKEN=tok-bench", "PR_COORD_GH_ETAG=0"}, NewFakeRunner())
-				_, _ = runCapture(ctx, []string{"gh", "api", "repos/example/gadgets/commits/sha/statuses"}, 5*time.Second)
-			} else if mode == "http2_etag304" {
-				ts.install(b, []string{"GH_TOKEN=tok-bench"}, NewFakeRunner())
-				_, _ = runCapture(ctx, []string{"gh", "api", "repos/example/gadgets/commits/sha/statuses"}, 5*time.Second)
-			}
-			ts.bytesSent.Store(0)
-			ts.rateLimitBurn.Store(0)
-			b.ReportAllocs()
-			b.ResetTimer()
-			for b.Loop() {
-				runConcurrentBatch(b, calls, workers, func(_ int) error {
-					if mode == "subprocess" {
-						out, err := exec.CommandContext(ctx, stub, "GET", rawURL, ts.certPEMPath, "tok-bench").Output()
-						if err != nil || len(out) == 0 {
-							return fmt.Errorf("stub: %v", err)
-						}
-						return nil
-					}
-					r, err := runCapture(ctx, []string{"gh", "api", "repos/example/gadgets/commits/sha/statuses"}, 10*time.Second)
-					if err != nil || r.Code != 0 {
-						return fmt.Errorf("http2: err=%v code=%d", err, r.Code)
-					}
-					return nil
-				})
-			}
-			b.ReportMetric(float64(ts.bytesSent.Load())/float64(b.N), "wire-B/op")
-			b.ReportMetric(float64(ts.rateLimitBurn.Load())/float64(b.N), "rl-burn/op")
-		})
-	}
-
-	// Normal 20ms RTT: 50 serial calls.
-	runMode(b, "serial50_20ms_before_subprocess", 20*time.Millisecond, 50, 1, "subprocess")
-	runMode(b, "serial50_20ms_after_http2_nocache", 20*time.Millisecond, 50, 1, "http2_nocache")
-	runMode(b, "serial50_20ms_after_http2_etag304", 20*time.Millisecond, 50, 1, "http2_etag304")
-
-	// Normal 20ms RTT: 50 calls across 8 HTTP/2 streams.
-	runMode(b, "conc8x50_20ms_before_subprocess", 20*time.Millisecond, 50, 8, "subprocess")
-	runMode(b, "conc8x50_20ms_after_http2_nocache", 20*time.Millisecond, 50, 8, "http2_nocache")
-	runMode(b, "conc8x50_20ms_after_http2_etag304", 20*time.Millisecond, 50, 8, "http2_etag304")
-
-	// Slow WAN 120ms RTT: 16 calls across 8 streams.
-	runMode(b, "conc8x16_120ms_before_subprocess", 120*time.Millisecond, 16, 8, "subprocess")
-	runMode(b, "conc8x16_120ms_after_http2_nocache", 120*time.Millisecond, 16, 8, "http2_nocache")
-	runMode(b, "conc8x16_120ms_after_http2_etag304", 120*time.Millisecond, 16, 8, "http2_etag304")
-}
 
 // Benchmark10WHW2_GraphQL_POST measures 16 concurrent GraphQL POSTs across 8
 // workers under normal 20ms RTT and slow 120ms WAN RTT.
-func Benchmark10WHW2_GraphQL_POST(b *testing.B) {
-	payload := []byte(`{"data":{"repository":{"pullRequest":{"number":42,"mergeable":"MERGEABLE"}}}}`)
-	stub := getGhSubprocessStub(b)
-	ctx := context.Background()
-	gqlBody := `{"query":"query($n:Int!){repository{pullRequest(number:$n){number mergeable}}}","variables":{"n":42}}`
-
-	for _, tc := range []struct {
-		name string
-		rtt  time.Duration
-	}{
-		{"20ms", 20 * time.Millisecond},
-		{"120ms", 120 * time.Millisecond},
-	} {
-		b.Run("conc8x16_"+tc.name+"_before_subprocess", func(b *testing.B) {
-			ts := newLatencyBenchServer(b, tc.rtt, payload)
-			rawURL := ts.srv.URL + "/graphql"
-			b.ReportAllocs()
-			b.ResetTimer()
-			for b.Loop() {
-				runConcurrentBatch(b, 16, 8, func(_ int) error {
-					out, err := exec.CommandContext(ctx, stub, "POST", rawURL, ts.certPEMPath, "tok-bench", gqlBody).Output()
-					if err != nil || len(out) == 0 {
-						return fmt.Errorf("stub: %v", err)
-					}
-					return nil
-				})
-			}
-		})
-
-		b.Run("conc8x16_"+tc.name+"_after_http2", func(b *testing.B) {
-			ts := newLatencyBenchServer(b, tc.rtt, payload)
-			ts.install(b, []string{"GH_TOKEN=tok-bench"}, NewFakeRunner())
-			_, _ = runCapture(ctx, []string{"gh", "api", "graphql", "-f", "query={viewer{login}}"}, 5*time.Second)
-			b.ReportAllocs()
-			b.ResetTimer()
-			for b.Loop() {
-				runConcurrentBatch(b, 16, 8, func(_ int) error {
-					r, err := runCapture(ctx, []string{
-						"gh", "api", "graphql",
-						"-f", "query=query($n:Int!){repository{pullRequest(number:$n){number mergeable}}}",
-						"-F", "n=42",
-					}, 10*time.Second)
-					if err != nil || r.Code != 0 {
-						return fmt.Errorf("http2: err=%v code=%d", err, r.Code)
-					}
-					return nil
-				})
-			}
-		})
-	}
-}

@@ -15,6 +15,10 @@ func TestRealHooksShareOneTreeWalk(t *testing.T) {
 		Measure:  func() Sample { return Sample{Available: 64 * GiB} },
 		Capacity: func() (float64, int64) { return 8, 16 * GiB },
 	})
+	t.Cleanup(func() {
+		c.signalWG.Wait()
+		c.Flush()
+	})
 	walks := 0
 	c.walks.walk = func(pid int) []int { walks++; return treePIDs(pid) }
 	pid := os.Getpid()
@@ -54,6 +58,10 @@ func TestInjectedTreeIsNotCached(t *testing.T) {
 		Capacity: func() (float64, int64) { return 8, 16 * GiB },
 		TreePIDs: func(pid int) []int { calls++; return []int{pid} },
 	})
+	t.Cleanup(func() {
+		c.signalWG.Wait()
+		c.Flush()
+	})
 	if c.realTrees {
 		t.Fatal("injected treePIDs marked real")
 	}
@@ -70,6 +78,10 @@ func TestAdmissionReusesRecentFootprints(t *testing.T) {
 	c := newCoordinator(filepath.Join(t.TempDir(), "state.json"), Options{
 		Measure:  func() Sample { return Sample{Available: 64 * GiB} },
 		Capacity: func() (float64, int64) { return 8, 16 * GiB },
+	})
+	t.Cleanup(func() {
+		c.signalWG.Wait()
+		c.Flush()
 	})
 	pid := os.Getpid()
 	if _, ok := c.recentFootprint(pid); ok {
@@ -90,6 +102,10 @@ func TestAdmissionReusesRecentFootprints(t *testing.T) {
 	// Fake footprints (tests) are never cached.
 	f := newCoordinator(filepath.Join(t.TempDir(), "state.json"), Options{
 		Footprint: func(int) int64 { return 1 },
+	})
+	t.Cleanup(func() {
+		f.signalWG.Wait()
+		f.Flush()
 	})
 	f.footprint(pid)
 	if _, ok := f.recentFootprint(pid); ok {

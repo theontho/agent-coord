@@ -270,8 +270,7 @@ func (c *FakeClock) After(d time.Duration) <-chan time.Time {
 
 // ---- shell-like helpers for fakes ----
 
-// shellFake is a Handler for `sh -c SCRIPT` style commands that only need
-// the script text: it calls fn with the script.
+// shellArgs extracts the script argument from `sh -c SCRIPT`.
 func shellArgs(inv *Invocation) string {
 	if len(inv.Args) >= 3 && inv.Args[1] == "-c" {
 		return inv.Args[2]
@@ -279,7 +278,7 @@ func shellArgs(inv *Invocation) string {
 	return ""
 }
 
-// TestFakeRunnerReportsMissingPrograms keeps FileNotFoundError mapping.
+// TestFakeRunnerReportsMissingPrograms verifies missing-program error reporting.
 func TestFakeRunnerReportsMissingPrograms(t *testing.T) {
 	t.Parallel()
 	f := NewFakeRunner()

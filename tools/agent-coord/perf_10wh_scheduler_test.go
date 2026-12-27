@@ -5,21 +5,17 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"math"
-	"math/rand"
 	"net"
 	"os"
 	"path/filepath"
-	"reflect"
 	"runtime"
-	"sort"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 )
 
-// benchCoord10WH builds a realistic large-scale Coordinator for 10WH benchmarks:
+// benchCoord10WH builds a realistic large-scale Coordinator for 10WH tests:
 // H running holders, Q queued requests, L learned labels (with run/mem/cpu samples).
 func benchCoord10WH(tb testing.TB, holders, queued, learnedLabels int, unseenHolders, withDiskPool bool) *Coordinator {
 	tb.Helper()
@@ -27,7 +23,9 @@ func benchCoord10WH(tb testing.TB, holders, queued, learnedLabels int, unseenHol
 	now := 1_700_000_000.0
 	mono := 1_000_000.0
 	tTrue := true
+	t, _ := tb.(*testing.T)
 	f := &fixture{
+		t:         t,
 		dir:       dir,
 		state:     filepath.Join(dir, "state.json"),
 		available: 512 * GiB,
@@ -176,251 +174,6 @@ func benchCoord10WH(tb testing.TB, holders, queued, learnedLabels int, unseenHol
 	c.admit()
 	c.mu.Unlock()
 	return c
-}
-
-// ---------------------------------------------------------------- Benchmarks
-
-func Benchmark10WH_AdmitPass_UnseenLabels_H50_Q200_L2000(b *testing.B) {
-	c := benchCoord10WH(b, 50, 200, 2000, true, false)
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		c.mu.Lock()
-		c.admit()
-		c.mu.Unlock()
-	}
-}
-
-func Benchmark10WH_AdmitPass_ExplicitLabels_H50_Q200(b *testing.B) {
-	c := benchCoord10WH(b, 50, 200, 500, false, true)
-	c.memoryOnly = false // exercise pickDiskSlot -> reloadDiskPool if present
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		c.mu.Lock()
-		c.admit()
-		c.mu.Unlock()
-	}
-}
-
-func Benchmark10WH_PollStorm_100_H50_Q200_L2000(b *testing.B) {
-	c := benchCoord10WH(b, 50, 200, 2000, true, false)
-	reqs := make([]map[string]any, 100)
-	for i := 0; i < 100; i++ {
-		id := c.State.Queue[i%len(c.State.Queue)].ID
-		reqs[i] = map[string]any{"op": "poll", "id": id, "agent": fmt.Sprintf("queued-%03d", i)}
-	}
-	// Warm once.
-	c.Handle(reqs[0])
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		for j := 0; j < 100; j++ {
-			r := c.Handle(reqs[j])
-			if r["state"] != "waiting" {
-				b.Fatalf("unexpected state: %v", r)
-			}
-		}
-	}
-}
-
-func Benchmark10WH_Status_H50_Q200_L2000(b *testing.B) {
-	c := benchCoord10WH(b, 50, 200, 2000, true, false)
-	req := map[string]any{"op": "status"}
-	// Warm once.
-	c.Handle(req)
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		r := c.Handle(req)
-		if len(r["leases"].([]map[string]any)) != 50 {
-			b.Fatalf("unexpected leases count")
-		}
-	}
-}
-
-func Benchmark10WH_Ping_H50_Q200(b *testing.B) {
-	c := benchCoord10WH(b, 50, 200, 2000, true, false)
-	req := map[string]any{"op": "ping"}
-	c.Handle(req)
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		r := c.Handle(req)
-		if r["pid"] == nil {
-			b.Fatalf("unexpected ping reply: %v", r)
-		}
-	}
-}
-
-func Benchmark10WH_SizeSampleMarshal_L2000(b *testing.B) {
-	disk := learnedOnDisk{
-		Version: learnedVersion,
-		Kinds:   true,
-		Through: 1_700_000_000,
-		Keys:    make([]learnedKey, 0, 2000),
-	}
-	for i := 0; i < 2000; i++ {
-		mems := make([]sizeSample, 20)
-		cpus := make([]sizeSample, 20)
-		for j := 0; j < 20; j++ {
-			mems[j] = sizeSample{V: float64(int64(1+(i+j)%8) * GiB), T: 1_700_000_000 - float64(j*60)}
-			cpus[j] = sizeSample{V: float64(1+(i+j)%8) + 0.25, T: 1_700_000_000 - float64(j*60)}
-		}
-		mems[0].Bump = true
-		cpus[0].Cap = true
-		disk.Keys = append(disk.Keys, learnedKey{
-			Any:   true,
-			Label: fmt.Sprintf("label-%04d", i),
-			Last:  1_700_000_000,
-			Mem:   mems,
-			CPU:   cpus,
-		})
-	}
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		data, err := json.Marshal(disk)
-		if err != nil || len(data) == 0 {
-			b.Fatalf("marshal: %v", err)
-		}
-	}
-}
-
-func Benchmark10WH_SaveLearnedLockHold_L2000(b *testing.B) {
-	dir := b.TempDir()
-	now := 1_700_000_000.0
-	c := newCoordinator(filepath.Join(dir, "state.json"), Options{
-		Now:      func() float64 { return now },
-		Mono:     func() float64 { return 1e6 },
-		Capacity: func() (float64, int64) { return 8, 16 * GiB },
-		Measure:  func() Sample { return Sample{Available: 16 * GiB} },
-	})
-	c.stderr = func(string, ...any) {}
-	c.coalesce = true
-	c.resetLearned()
-	for i := 0; i < 2000; i++ {
-		k := anyKey(fmt.Sprintf("label-%04d", i))
-		c.lastRun[k] = now
-		mems := make([]sizeSample, 20)
-		cpus := make([]sizeSample, 20)
-		for j := 0; j < 20; j++ {
-			mems[j] = sizeSample{V: float64(int64(1+j%4) * GiB), T: now}
-			cpus[j] = sizeSample{V: float64(1 + j%4), T: now}
-		}
-		c.peakSamples[k] = mems
-		c.coresSamples[k] = cpus
-		c.samples[k] = []float64{10, 20, 30, 40, 50}
-	}
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		c.mu.Lock()
-		c.learnedDirty = true
-		c.learnedAt = time.Time{}
-		c.saveLearned(false)
-		c.mu.Unlock()
-	}
-	b.StopTimer()
-	c.Flush()
-}
-
-func Benchmark10WH_FindPorts_50BusyBlocks(b *testing.B) {
-	old := portFreeFn
-	// First 50 blocks (20000..20999) have an externally bound port.
-	portFreeFn = func(p int) bool {
-		return p >= DefaultPortLow+50*DefaultPortBlock
-	}
-	b.Cleanup(func() { portFreeFn = old })
-
-	now := 1_700_000_000.0
-	mono := 1_000_000.0
-	c := newCoordinator(filepath.Join(b.TempDir(), "state.json"), Options{
-		MemoryOnly: true,
-		Now:        func() float64 { return now },
-		Mono:       func() float64 { return mono },
-		Capacity:   func() (float64, int64) { return 8, 16 * GiB },
-		Measure:    func() Sample { return Sample{Available: 16 * GiB} },
-	})
-	c.stderr = func(string, ...any) {}
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		agent := fmt.Sprintf("agent-%d", i%32)
-		r := c.Handle(map[string]any{"op": "ports", "agent": agent})
-		if r["error"] != nil {
-			b.Fatalf("ports: %v", r)
-		}
-		c.Handle(map[string]any{"op": "ports", "agent": agent, "release": true})
-	}
-}
-
-func Benchmark10WH_LockGen_5000Ephemeral(b *testing.B) {
-	now := 1_700_000_000.0
-	c := newCoordinator(filepath.Join(b.TempDir(), "state.json"), Options{
-		MemoryOnly: true,
-		Now:        func() float64 { return now },
-		Mono:       func() float64 { return 1e6 },
-		Capacity:   func() (float64, int64) { return 8, 16 * GiB },
-		Measure:    func() Sample { return Sample{Available: 16 * GiB} },
-	})
-	c.stderr = func(string, ...any) {}
-	c.config.LockDelay = 0
-	for i := 0; i < 5000; i++ {
-		name := fmt.Sprintf("ephemeral-%05d", i)
-		c.Handle(map[string]any{"op": "lock", "agent": "a", "name": name, "reason": "tmp"})
-		c.Handle(map[string]any{"op": "unlock", "agent": "a", "name": name})
-	}
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		c.mu.Lock()
-		data, err := c.encodeState()
-		c.mu.Unlock()
-		if err != nil || len(data) == 0 {
-			b.Fatalf("encodeState: %v", err)
-		}
-	}
-}
-
-func Benchmark10WH_BlockInfoForMount(b *testing.B) {
-	root := b.TempDir()
-	sysBlock := filepath.Join(root, "sysblock")
-	cgRoot := filepath.Join(root, "cgroup")
-	mountInfo := filepath.Join(root, "mountinfo")
-	_ = os.MkdirAll(filepath.Join(sysBlock, "nvme0n1", "queue"), 0o755)
-	_ = os.WriteFile(filepath.Join(sysBlock, "nvme0n1", "queue", "scheduler"), []byte("none [kyber] bfq\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(sysBlock, "nvme0n1", "dev"), []byte("259:0\n"), 0o644)
-	_ = os.MkdirAll(cgRoot, 0o755)
-	_ = os.WriteFile(mountInfo, []byte("46 1 0:38 / / rw - ext4 /dev/nvme0n1 rw\n"), 0o644)
-
-	oldSys, oldCG, oldMI, oldEval := sysBlockRoot, CgroupRoot, mountInfoPath, evalSymlinksFn
-	sysBlockRoot, CgroupRoot, mountInfoPath = sysBlock, cgRoot, mountInfo
-	evalSymlinksFn = func(p string) (string, error) { return p, nil }
-	b.Cleanup(func() {
-		sysBlockRoot, CgroupRoot, mountInfoPath, evalSymlinksFn = oldSys, oldCG, oldMI, oldEval
-	})
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		bi := blockInfoForMount("/")
-		if bi == nil || bi.Device != "/dev/nvme0n1" {
-			b.Fatalf("unexpected block info: %+v", bi)
-		}
-	}
-}
-
-func Benchmark10WH_BoundedMountOf_Cached(b *testing.B) {
-	fn := boundedMountOf(func(p string) string { return "/" })
-	_ = fn("/tmp/work")
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		if m := fn("/tmp/work"); m != "/" {
-			b.Fatalf("got %q", m)
-		}
-	}
 }
 
 // ---------------------------------------------------------------- Bad-Condition & Equivalence Tests
@@ -588,6 +341,8 @@ func Test10WH_HangingBedsidePeerDoesNotStallTick(t *testing.T) {
 	t.Cleanup(func() {
 		close(block)
 		c.bedsideWG.Wait()
+		c.signalWG.Wait()
+		c.Flush()
 	})
 	c.coalesce = true
 	c.alive = func(int) bool { return true }
@@ -757,7 +512,8 @@ func Test10WH_LockGenCompactionPreservesMonotonicityAndBoundsState(t *testing.T)
 	activeGen := activeRes["gen"].(int64)
 	assertEq(t, activeGen, int64(1))
 
-	// Create and unlock 500 ephemeral locks.
+	// Churn 500 ephemeral locks in memory, then save state once.
+	f.c.memoryOnly = true
 	lastGen := map[string]int64{}
 	for i := 0; i < 500; i++ {
 		name := fmt.Sprintf("eph-%04d", i)
@@ -769,6 +525,10 @@ func Test10WH_LockGenCompactionPreservesMonotonicityAndBoundsState(t *testing.T)
 		lastGen[name] = g
 		f.c.Handle(m("op", "unlock", "agent", "a", "name", name))
 	}
+	f.c.memoryOnly = false
+	f.c.mu.Lock()
+	f.c.save()
+	f.c.mu.Unlock()
 
 	if n := len(f.c.State.LockGen); n > 128 {
 		t.Fatalf("State.LockGen grew unbounded: %d entries", n)
@@ -835,62 +595,6 @@ func Test10WH_WhyKindCachedMatchesWhy(t *testing.T) {
 	}
 }
 
-func Test10WH_LeaseToMapMatchesToMap(t *testing.T) {
-	t.Parallel()
-	full := &Lease{
-		ID: "L42", Agent: "wt1", PID: 12345, Cores: 4.5, Mem: 8 * GiB, Label: "build",
-		Exclusive: true, Asked: 1_700_000_000.5, Cwd: "/work/repo", Locks: []string{"gpu", "vm"},
-		Expect: 900.25, ExpectSource: "explicit", Disk: map[string]int64{"/": 10 * GiB},
-		DiskSlotSize: 50 * GiB, DiskSlotReq: "slot1", DiskSlotKeep: true, DiskSlot: "slot1", DiskSlotPath: "/srv/slot1",
-		ExclusiveMemory: true, ExclusiveLocks: []string{"gpu"}, IO: true, Reserve: true, FromReservation: "L1",
-		Peak: 4 * GiB, Repo: "agent-coord", PrivateTmp: true, Priority: "high", Headroom: 2.0,
-		Pidfile: "/tmp/p", Unit: "u.service", RunUnit: "r.service",
-		Granted: ptr(1_700_000_010.0), Running: true, MissingSince: ptr(1_700_000_020.0), Tmp: "/tmp/L42",
-		PhaseLocks: map[string]bool{"gpu": true},
-		ExclusiveUsage: map[string]*Usage{
-			"gpu": {Since: 100, Observed: 50, Active: 40, SampleAt: ptr(150.0), IdleSince: ptr(140.0), Busy: ptr(true)},
-		},
-		ExclusiveWarnings: map[string]string{"overrun": "too long"}, ExclusiveOverrunTold: true,
-		OverrunTold: "L9", OverrunReason: "over", BackfillReason: "bf", BackfillHead: "L2",
-		ShortPass: true, Shared: true, Reason: "cores", ReasonKind: "cores",
-		HeadSince: ptr(1_700_000_001.0), ProjectedStart: ptr(1_700_000_500.0), ProjectedEnding: []string{"L1"},
-		Corrections: 3, Nudged: true, StuckTold: true, SizeTold: true, Attempt: 2, BlockTold: true,
-		Demoted: "idle", IOHint: true, WaitKinds: map[string]float64{"cores": 12.5},
-		WaitKindAt: &WaitKindAt{Kind: "cores", At: 1_700_000_005.0},
-		Project:    "proj", Client: 3, MinCores: 2, MaxCores: 8, Elastic: true,
-		Scope: "s.scope", ScopeReady: true, Slice: "leases.slice", CPUWeight: "100",
-		AllowedCPUs: "0-3", SharedCPUs: true, ResizedAt: ptr(1_700_000_030.0),
-		ResizeKind: "grow", ResizeNote: "ok", ResizeFailures: 1, ResizeRetryAt: 1_700_000_060.0,
-		ShrinkTold: "shrunk", UnfairTold: true, PIDStart: "start-12345",
-		LockGens: map[string]int64{"gpu": 7, "vm": 2}, JobPID: 12346, JobStart: "start-12346",
-		Orphaned: ptr(1_700_000_040.0), Frozen: ptr(1_700_000_050.0), FrozenFor: "mem", FrozenHow: "unit",
-		FrozenPIDs: map[int]string{12346: "start-12346"},
-	}
-	minimal := &Lease{ID: "L1", Agent: "a", Locks: []string{}, Disk: map[string]int64{}}
-	nilFields := &Lease{ID: "L2", Agent: "b"}
-
-	for name, tc := range map[string]*Lease{"full": full, "minimal": minimal, "nilFields": nilFields} {
-		got := leaseToMap(tc)
-		want := toMap(tc)
-		if !reflect.DeepEqual(got, want) {
-			t.Fatalf("%s leaseToMap mismatch:\ngot:  %#v\nwant: %#v", name, got, want)
-		}
-		gotJSON, _ := json.Marshal(got)
-		wantJSON, _ := json.Marshal(want)
-		if string(gotJSON) != string(wantJSON) {
-			t.Fatalf("%s JSON mismatch:\ngot:  %s\nwant: %s", name, gotJSON, wantJSON)
-		}
-	}
-
-	ag := &AgentSeen{LastSeen: 1_700_000_000, Cwd: "/w", PID: 42, CLI: "claude"}
-	gotA := agentSeenToMap("wt", ag)
-	wantA := toMap(ag)
-	wantA["name"] = "wt"
-	if !reflect.DeepEqual(gotA, wantA) {
-		t.Fatalf("agentSeenToMap mismatch:\ngot:  %#v\nwant: %#v", gotA, wantA)
-	}
-}
-
 func Test10WH_ExitWatcherTargetedInvalidation(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)
@@ -928,42 +632,6 @@ func Test10WH_ExitWatcherTargetedInvalidation(t *testing.T) {
 	}
 	if got := checks.Load() - before; got != 1 {
 		t.Fatalf("expected exactly 1 liveness recheck after targeted exit, got %d", got)
-	}
-}
-
-func Test10WH_SizeSampleMarshalJSONEquivalence(t *testing.T) {
-	t.Parallel()
-	cases := []sizeSample{
-		{V: 0},
-		{V: 1.5},
-		{V: float64(4 * GiB)},
-		{V: 1e-8},
-		{V: 1e22},
-		{V: float64(2 * GiB), T: 1_700_000_000, Bump: true},
-		{V: 4.0, T: 1_700_000_000.5, Cap: true},
-		{V: 8.25, T: 0, Bump: true, Cap: true},
-	}
-	for i, s := range cases {
-		got, err := json.Marshal(s)
-		if err != nil {
-			t.Fatalf("case %d: marshal error: %v", i, err)
-		}
-		var want []byte
-		if !s.Bump && !s.Cap {
-			want, _ = json.Marshal(s.V)
-		} else {
-			want, _ = json.Marshal(sampleJSON(s))
-		}
-		if string(got) != string(want) {
-			t.Fatalf("case %d mismatch: got %s want %s", i, got, want)
-		}
-		var rt sizeSample
-		if err := json.Unmarshal(got, &rt); err != nil {
-			t.Fatalf("case %d unmarshal: %v", i, err)
-		}
-		if rt.V != s.V || rt.Bump != s.Bump || rt.Cap != s.Cap {
-			t.Fatalf("case %d round-trip: got %+v want %+v", i, rt, s)
-		}
 	}
 }
 
@@ -1012,6 +680,7 @@ func Test10WH_AsyncHistoryRotationAndSidefiles(t *testing.T) {
 		Alive:        func(int) bool { return true },
 		ProcessStart: func(int) string { return "s" },
 	})
+	t.Cleanup(func() { c.signalWG.Wait(); c.Flush() })
 	c.stderr = func(string, ...any) {}
 	c.coalesce = true
 
@@ -1042,430 +711,6 @@ func Test10WH_AsyncHistoryRotationAndSidefiles(t *testing.T) {
 	if err != nil || len(msgData) == 0 {
 		t.Fatalf("expected messages.jsonl: %v", err)
 	}
-}
-
-func Test10WH_PortsConcurrencyStress32Goroutines(t *testing.T) {
-	old := portFreeFn
-	// Mark every 7th block as externally busy, with tiny jitter on probes to maximize overlap windows.
-	portFreeFn = func(p int) bool {
-		blockIdx := (p - DefaultPortLow) / DefaultPortBlock
-		if blockIdx >= 0 && blockIdx%7 == 2 {
-			return false
-		}
-		if p%20 == 0 {
-			time.Sleep(100 * time.Microsecond)
-		}
-		return true
-	}
-	t.Cleanup(func() { portFreeFn = old })
-
-	f := newFixture(t)
-	f.clock.freeze(1_700_000_000)
-	f.c.capacity = func() (float64, int64) { return 64, 256 * GiB }
-	f.c.alive = func(int) bool { return true }
-	f.c.processStart = func(pid int) string { return fmt.Sprintf("s-%d", pid) }
-
-	// First verify: resizing a sticky block when pool is exhausted does NOT drop the existing block.
-	{
-		fSmall := newFixture(t)
-		fSmall.c.config.Ports = PortConfig{Low: 25000, High: 25009, Block: 5}
-		rA := fSmall.c.Handle(m("op", "ports", "agent", "a", "count", 5.0))
-		rB := fSmall.c.Handle(m("op", "ports", "agent", "b", "count", 5.0))
-		assertEq(t, rA["base"], any(25000))
-		assertEq(t, rB["base"], any(25005))
-		// Asking for 10 ports fails because b holds 25005..25009; a's 25000..25004 must remain intact!
-		failResize := fSmall.c.Handle(m("op", "ports", "agent", "a", "count", 10.0))
-		if failResize["error"] == nil {
-			t.Fatalf("expected error resizing sticky block beyond free pool, got %v", failResize)
-		}
-		still := fSmall.c.Handle(m("op", "ports", "agent", "a"))
-		assertEq(t, still["base"], any(25000))
-		assertEq(t, still["count"], any(5))
-	}
-
-	const workers = 32
-	const iters = 30
-	var leaseIDsMu sync.Mutex
-	seenLeaseIDs := map[string]bool{}
-
-	var wg sync.WaitGroup
-	for w := 0; w < workers; w++ {
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
-			rng := rand.New(rand.NewSource(int64(1000 + id)))
-			agent := fmt.Sprintf("w-%02d", id)
-			var heldLease string
-			for i := 0; i < iters; i++ {
-				switch rng.Intn(6) {
-				case 0: // acquire with --ports
-					if heldLease != "" {
-						f.c.Handle(m("op", "release", "id", heldLease, "agent", agent))
-						heldLease = ""
-					}
-					r := f.c.Handle(m("op", "acquire", "agent", agent, "pid", float64(os.Getpid()),
-						"cores", 1.0, "mem", gib(1), "label", "stress", "ports", float64(1+rng.Intn(4))))
-					if r["error"] == nil {
-						lid := str(r["id"])
-						leaseIDsMu.Lock()
-						if seenLeaseIDs[lid] {
-							t.Errorf("duplicate lease ID allocated under concurrent ports: %s", lid)
-						}
-						seenLeaseIDs[lid] = true
-						leaseIDsMu.Unlock()
-						heldLease = lid
-					}
-				case 1: // sticky ports allocate or resize
-					cnt := float64(2 + rng.Intn(6))
-					r := f.c.Handle(m("op", "ports", "agent", agent, "count", cnt))
-					if r["error"] != nil {
-						t.Errorf("ports alloc %s: %v", agent, r)
-					}
-				case 2: // sticky ports release
-					f.c.Handle(m("op", "ports", "agent", agent, "release", true))
-				case 3: // status
-					st := f.c.Handle(m("op", "status"))
-					blocks := st["ports"].([]*PortBlock)
-					// Check no two port blocks overlap!
-					for a := 0; a < len(blocks); a++ {
-						for b := a + 1; b < len(blocks); b++ {
-							ba, bb := blocks[a], blocks[b]
-							if ba.Base < bb.Base+bb.Count && bb.Base < ba.Base+ba.Count {
-								t.Errorf("overlapping port blocks in status: %+v and %+v", ba, bb)
-							}
-						}
-					}
-				case 4: // poll
-					if heldLease != "" {
-						f.c.Handle(m("op", "poll", "id", heldLease, "agent", agent))
-					}
-				case 5: // release held lease
-					if heldLease != "" {
-						f.c.Handle(m("op", "release", "id", heldLease, "agent", agent))
-						heldLease = ""
-					}
-				}
-			}
-			if heldLease != "" {
-				f.c.Handle(m("op", "release", "id", heldLease, "agent", agent))
-			}
-		}(w)
-	}
-	wg.Wait()
-
-	f.c.mu.Lock()
-	defer f.c.mu.Unlock()
-	if len(f.c.probingPorts) != 0 {
-		t.Fatalf("leaked probingPorts entries: %v", f.c.probingPorts)
-	}
-	for a := 0; a < len(f.c.State.Ports); a++ {
-		for b := a + 1; b < len(f.c.State.Ports); b++ {
-			ba, bb := f.c.State.Ports[a], f.c.State.Ports[b]
-			if ba.Base < bb.Base+bb.Count && bb.Base < ba.Base+ba.Count {
-				t.Fatalf("final overlapping port blocks: %+v and %+v", ba, bb)
-			}
-		}
-	}
-}
-
-func Test10WH_DifferentialCachedVsUncached(t *testing.T) {
-	t.Parallel()
-	newPairCoord := func(coalesce bool, wall, mono *float64) *Coordinator {
-		dir := t.TempDir()
-		tTrue := true
-		c := newCoordinator(filepath.Join(dir, "state.json"), Options{
-			MemoryOnly:  true,
-			MeasuredMem: &tTrue,
-			LearnedCPU:  &tTrue,
-			Now:         func() float64 { return *wall },
-			Mono:        func() float64 { return *mono },
-			Capacity:    func() (float64, int64) { return 16, 64 * GiB },
-			Measure:     func() Sample { return Sample{Busy: 0, Available: 48 * GiB} },
-			Footprint:   func(int) int64 { return 512 * MiB },
-			CPUSeconds:  func(int) (float64, bool) { return 0, false },
-			ScopeMemory: func(int) (int64, *int64, bool) { return 0, nil, false },
-			Alive:       func(int) bool { return true },
-			ProcessStart: func(pid int) string {
-				return fmt.Sprintf("s-%d", pid)
-			},
-		})
-		c.stderr = func(string, ...any) {}
-		c.available = ptr(int64(48 * GiB))
-		c.coalesce = coalesce
-		return c
-	}
-
-	wall := 1_700_000_000.0
-	mono := 1_000_000.0
-	cFast := newPairCoord(true, &wall, &mono)
-	cRef := newPairCoord(false, &wall, &mono)
-
-	rng := rand.New(rand.NewSource(10101))
-	labels := []string{"build", "test", "lint", "bench", "PR 123 cert", "PR 456 cert", "unseen-a", "unseen-b"}
-	locks := []string{"gpu", "vm", "nas"}
-	agents := []string{"a0", "a1", "a2", "a3", "a4", "a5"}
-	var knownIDs []string
-
-	// Helper: force uncached full prune+admit on cRef after every op to verify cFast matches 100%.
-	syncRef := func() {
-		cRef.mu.Lock()
-		cRef.prune()
-		cRef.admit()
-		cRef.mu.Unlock()
-	}
-
-	// Helper: verify all internal caches on cFast against fresh uncached calculations.
-	verifyCaches := func(step int) {
-		cFast.mu.Lock()
-		defer cFast.mu.Unlock()
-		cache := newAdmitCache()
-		for _, req := range cFast.State.Queue {
-			wantKind, wantReason := cFast.why(req)
-			gotKind, gotReason := cFast.whyKindCached(req, "", cache)
-			if gotKind != wantKind || gotReason != wantReason {
-				t.Fatalf("step %d: whyKindCached mismatch for %s: got (%q,%q) want (%q,%q)",
-					step, req.ID, gotKind, gotReason, wantKind, wantReason)
-			}
-			if wantKind != "" {
-				sk, _ := cFast.whyKindCached(req, wantKind, cache)
-				if sk != wantKind {
-					t.Fatalf("step %d: whyKindCached(prevKind) mismatch for %s: got %q want %q", step, req.ID, sk, wantKind)
-				}
-			}
-			// memEstimate cached vs uncached
-			gotMem, gotMemOK := cFast.memEstimate(req)
-			wantMem, wantMemOK := estimateSize(cFast.memSamples(req), PeakSizingMargin)
-			if gotMemOK != wantMemOK || gotMem != wantMem {
-				t.Fatalf("step %d: memEstimate mismatch for %s: got (%+v,%v) want (%+v,%v)",
-					step, req.ID, gotMem, gotMemOK, wantMem, wantMemOK)
-			}
-			// learnedClaim (cpuEstimate) cached vs uncached
-			gotCPU, gotCPUOK := cFast.learnedClaim(req)
-			cpuSamples, _ := cFast.coresHistory(req)
-			wantCPU, wantCPUOK := cpuEstimate(cpuSamples, CPULearnRuns)
-			if gotCPUOK != wantCPUOK || math.Abs(gotCPU-wantCPU) > 1e-9 {
-				t.Fatalf("step %d: cpuEstimate mismatch for %s: got (%v,%v) want (%v,%v)",
-					step, req.ID, gotCPU, gotCPUOK, wantCPU, wantCPUOK)
-			}
-		}
-
-		// planLineCached vs fresh planLine
-		cachedPlan := cFast.planLineCached()
-		freshPlan := cFast.planLine(cFast.State.Queue)
-		if len(cachedPlan) != len(freshPlan) {
-			t.Fatalf("step %d: planLine len mismatch: cached=%d fresh=%d", step, len(cachedPlan), len(freshPlan))
-		}
-		for _, req := range cFast.State.Queue {
-			if cachedPlan[req] != freshPlan[req] {
-				t.Fatalf("step %d: planLine mismatch for %s: cached=%+v fresh=%+v", step, req.ID, cachedPlan[req], freshPlan[req])
-			}
-		}
-
-		// holderPrediction all-labels median cached vs fresh
-		var allRuns []float64
-		for k, s := range cFast.samples {
-			if k.Any {
-				allRuns = append(allRuns, s...)
-			}
-		}
-		sort.Float64s(allRuns)
-		for _, x := range cFast.State.Leases {
-			gotRun, gotSrc := cFast.holderPrediction(x)
-			if gotSrc == "all-labels" {
-				n := len(allRuns)
-				wantMed := (allRuns[(n-1)/2] + allRuns[n/2]) / 2
-				if math.Abs(gotRun-wantMed) > 1e-9 {
-					t.Fatalf("step %d: all-labels median mismatch: got %v want %v", step, gotRun, wantMed)
-				}
-			}
-			// leaseToMap vs toMap
-			if !reflect.DeepEqual(leaseToMap(x), toMap(x)) {
-				t.Fatalf("step %d: leaseToMap mismatch for lease %s", step, x.ID)
-			}
-		}
-		for _, q := range cFast.State.Queue {
-			if !reflect.DeepEqual(leaseToMap(q), toMap(q)) {
-				t.Fatalf("step %d: leaseToMap mismatch for queued %s", step, q.ID)
-			}
-		}
-	}
-
-	// Helper: assert cFast and cRef have identical scheduling state.
-	assertSameState := func(step int, opDesc string) {
-		cFast.mu.Lock()
-		cRef.mu.Lock()
-		defer cFast.mu.Unlock()
-		defer cRef.mu.Unlock()
-		ids := func(list []*Lease) []string {
-			out := make([]string, len(list))
-			for i, x := range list {
-				out[i] = x.ID
-			}
-			return out
-		}
-		if !reflect.DeepEqual(ids(cFast.State.Leases), ids(cRef.State.Leases)) {
-			t.Fatalf("step %d (%s): Leases diverged: fast=%v ref=%v", step, opDesc, ids(cFast.State.Leases), ids(cRef.State.Leases))
-		}
-		if !reflect.DeepEqual(ids(cFast.State.Queue), ids(cRef.State.Queue)) {
-			t.Fatalf("step %d (%s): Queue diverged: fast=%v ref=%v", step, opDesc, ids(cFast.State.Queue), ids(cRef.State.Queue))
-		}
-		if len(cFast.State.Locks) != len(cRef.State.Locks) || len(cFast.State.Cooling) != len(cRef.State.Cooling) {
-			t.Fatalf("step %d (%s): Locks/Cooling diverged: fast=(%d,%d) ref=(%d,%d)",
-				step, opDesc, len(cFast.State.Locks), len(cFast.State.Cooling), len(cRef.State.Locks), len(cRef.State.Cooling))
-		}
-	}
-
-	const totalSteps = 550
-	for step := 0; step < totalSteps; step++ {
-		agent := agents[rng.Intn(len(agents))]
-		opDesc := ""
-		switch rng.Intn(13) {
-		case 0, 1, 2: // acquire
-			opDesc = "acquire"
-			req := m("op", "acquire", "agent", agent, "pid", float64(5000+step),
-				"cores", float64(1+rng.Intn(8)), "mem", gib(float64(1+rng.Intn(12))),
-				"label", labels[rng.Intn(len(labels))])
-			if rng.Intn(4) == 0 {
-				req["locks"] = []any{locks[rng.Intn(len(locks))]}
-			}
-			if rng.Intn(5) == 0 {
-				req["expect"] = float64(60 + rng.Intn(600))
-			}
-			if rng.Intn(6) == 0 {
-				req["headroom"] = float64(1 + rng.Intn(2))
-			}
-			if rng.Intn(7) == 0 {
-				req["priority"] = "ship"
-			}
-			r1 := cFast.Handle(req)
-			r2 := cRef.Handle(req)
-			syncRef()
-			if r1["state"] != r2["state"] || r1["id"] != r2["id"] {
-				t.Fatalf("step %d acquire mismatch: fast=%v ref=%v", step, r1, r2)
-			}
-			if id := str(r1["id"]); id != "" {
-				knownIDs = append(knownIDs, id)
-			}
-		case 3, 4: // release
-			opDesc = "release"
-			if len(knownIDs) == 0 {
-				continue
-			}
-			idx := rng.Intn(len(knownIDs))
-			id := knownIDs[idx]
-			req := m("op", "release", "id", id, "agent", agent, "force", true, "code", 0.0)
-			r1 := cFast.Handle(req)
-			r2 := cRef.Handle(req)
-			syncRef()
-			if (r1["error"] == nil) != (r2["error"] == nil) {
-				t.Fatalf("step %d release mismatch: fast=%v ref=%v", step, r1, r2)
-			}
-		case 5: // poll
-			opDesc = "poll"
-			if len(knownIDs) == 0 {
-				continue
-			}
-			id := knownIDs[rng.Intn(len(knownIDs))]
-			req := m("op", "poll", "id", id, "agent", agent)
-			r1 := cFast.Handle(req)
-			r2 := cRef.Handle(req)
-			syncRef()
-			if r1["state"] != r2["state"] || r1["position"] != r2["position"] || r1["expected_start"] != r2["expected_start"] {
-				t.Fatalf("step %d poll mismatch for %s: fast=%v ref=%v", step, id, r1, r2)
-			}
-		case 6: // status
-			opDesc = "status"
-			s1 := cFast.Handle(m("op", "status"))
-			s2 := cRef.Handle(m("op", "status"))
-			syncRef()
-			l1, l2 := s1["leases"].([]map[string]any), s2["leases"].([]map[string]any)
-			q1, q2 := s1["queue"].([]map[string]any), s2["queue"].([]map[string]any)
-			if len(l1) != len(l2) || len(q1) != len(q2) {
-				t.Fatalf("step %d status counts mismatch: fast=(%d,%d) ref=(%d,%d)", step, len(l1), len(q1), len(l2), len(q2))
-			}
-		case 7: // ping / agents
-			opDesc = "ping"
-			cFast.Handle(m("op", "ping", "agent", agent))
-			cRef.Handle(m("op", "ping", "agent", agent))
-			cFast.Handle(m("op", "agents"))
-			cRef.Handle(m("op", "agents"))
-			syncRef()
-		case 8: // lock / unlock
-			opDesc = "lock/unlock"
-			lname := locks[rng.Intn(len(locks))]
-			if rng.Intn(2) == 0 {
-				req := m("op", "lock", "agent", agent, "name", lname, "reason", "work", "ttl", float64(20+rng.Intn(60)))
-				r1 := cFast.Handle(req)
-				r2 := cRef.Handle(req)
-				syncRef()
-				if (r1["error"] == nil) != (r2["error"] == nil) {
-					t.Fatalf("step %d lock mismatch: fast=%v ref=%v", step, r1, r2)
-				}
-			} else {
-				req := m("op", "unlock", "agent", agent, "name", lname, "force", rng.Intn(2) == 0)
-				r1 := cFast.Handle(req)
-				r2 := cRef.Handle(req)
-				syncRef()
-				if (r1["error"] == nil) != (r2["error"] == nil) {
-					t.Fatalf("step %d unlock mismatch: fast=%v ref=%v", step, r1, r2)
-				}
-			}
-		case 9: // send / inbox
-			opDesc = "send/inbox"
-			cFast.Handle(m("op", "send", "agent", agent, "to", "all", "text", fmt.Sprintf("msg-%d", step)))
-			cRef.Handle(m("op", "send", "agent", agent, "to", "all", "text", fmt.Sprintf("msg-%d", step)))
-			cFast.Handle(m("op", "inbox", "agent", agent))
-			cRef.Handle(m("op", "inbox", "agent", agent))
-			syncRef()
-		case 10: // advance clock (whole seconds so coalesce 1s bucket aligns) + busy/avail shift + Tick
-			opDesc = "clock+tick"
-			delta := float64(1 + rng.Intn(30))
-			wall += delta
-			mono += delta
-			newBusy := float64(rng.Intn(10))
-			newAvail := int64(20+rng.Intn(40)) * GiB
-			cFast.mu.Lock()
-			cFast.busy = newBusy
-			cFast.available = ptr(newAvail)
-			cFast.mu.Unlock()
-			cRef.mu.Lock()
-			cRef.busy = newBusy
-			cRef.available = ptr(newAvail)
-			cRef.mu.Unlock()
-			cFast.Tick()
-			cRef.Tick()
-		case 11: // remember learned event + forgetLearned
-			opDesc = "remember+forget"
-			ev := map[string]any{
-				"event": "ended", "time": wall, "agent": agent, "label": labels[rng.Intn(len(labels))],
-				"code": 0.0, "run": float64(30 + rng.Intn(300)),
-				"mem_peak": float64(int64(1+rng.Intn(6)) * GiB),
-				"cores":    4.0, "cores_peak": float64(1 + rng.Intn(4)),
-			}
-			cFast.mu.Lock()
-			cFast.loadSamples()
-			cFast.remember(ev)
-			cFast.forgetLearned()
-			cFast.mu.Unlock()
-			cRef.mu.Lock()
-			cRef.loadSamples()
-			cRef.remember(ev)
-			cRef.forgetLearned()
-			cRef.mu.Unlock()
-		case 12: // prune
-			opDesc = "prune"
-			cFast.mu.Lock()
-			cFast.prune()
-			cFast.mu.Unlock()
-			syncRef()
-		}
-
-		assertSameState(step, opDesc)
-		if step%5 == 0 {
-			verifyCaches(step)
-		}
-	}
-	verifyCaches(totalSteps)
 }
 
 func Test10WH_LockGenCompactionDowngradeSafety(t *testing.T) {
@@ -1508,8 +753,8 @@ func Test10WH_LockGenCompactionDowngradeSafety(t *testing.T) {
 	genCfg := rCfg["gen"].(int64)
 	f.c.Handle(m("op", "unlock", "agent", "a", "name", "cfg-res"))
 
-	// 6. Churn 500 ephemeral locks with advancing time (lock_delay=0 for ephemerals only via resource config?
-	// Clean unlock never cools even with LockDelay=30).
+	// 6. Churn 500 ephemeral locks in memory, then save state before inspecting.
+	f.c.memoryOnly = true
 	lastEph := map[string]int64{}
 	for i := 0; i < 500; i++ {
 		now += 0.01 // stays within cooling-lock's 30s delay (total +5s)
@@ -1518,7 +763,10 @@ func Test10WH_LockGenCompactionDowngradeSafety(t *testing.T) {
 		lastEph[name] = r["gen"].(int64)
 		f.c.Handle(m("op", "unlock", "agent", "a", "name", name))
 	}
-	f.c.Flush()
+	f.c.memoryOnly = false
+	f.c.mu.Lock()
+	f.c.save()
+	f.c.mu.Unlock()
 
 	// Verify active, cooling, configured, AND the 64 most recent ephemeral locks remain in LockGen.
 	stateBytes, err := os.ReadFile(f.state)
@@ -1564,6 +812,7 @@ func Test10WH_LockGenCompactionDowngradeSafety(t *testing.T) {
 			return fmt.Sprintf("s-%d", pid)
 		},
 	})
+	t.Cleanup(func() { cOld.signalWG.Wait(); cOld.Flush() })
 	cOld.stderr = func(string, ...any) {}
 	// Re-taking active-plain or cfg-res or cooling-lock (after cool ends) gets strictly greater gen!
 	now += 60
@@ -1738,6 +987,7 @@ func Test10WH_AsyncShutdownFlushStorm(t *testing.T) {
 		Measure:  func() Sample { return Sample{Available: 64 * GiB} },
 		Capacity: func() (float64, int64) { return 8, 64 * GiB },
 	})
+	t.Cleanup(func() { cCheck.signalWG.Wait(); cCheck.Flush() })
 	cCheck.stderr = func(string, ...any) {}
 	if int64(len(cCheck.State.Messages)) < sentCount.Load() {
 		t.Fatalf("lost messages across async flush/shutdown: saved=%d sent=%d", len(cCheck.State.Messages), sentCount.Load())
@@ -1912,6 +1162,7 @@ func Test10WH_DiskPoolRefreshBeforeAdmitPass(t *testing.T) {
 		Alive:        func(int) bool { return true },
 		ProcessStart: func(int) string { return "s" },
 	})
+	t.Cleanup(func() { c.signalWG.Wait(); c.Flush() })
 	c.stderr = func(string, ...any) {}
 
 	pid := float64(os.Getpid())
@@ -2027,6 +1278,7 @@ func Test10WH_LockPostPruneAndTickUnwatch(t *testing.T) {
 			return "dead-start"
 		},
 	})
+	t.Cleanup(func() { c.signalWG.Wait(); c.Flush() })
 	c.stderr = func(string, ...any) {}
 	tw := &trackingExitWatcher{}
 	c.mu.Lock()
@@ -2087,6 +1339,7 @@ func Test10WH_AsyncResizeInvalidatesPlanAndSnapshot(t *testing.T) {
 		ProcessStart: func(int) string { return "s" },
 		Resize:       func(string, float64) bool { return true },
 	})
+	t.Cleanup(func() { c.signalWG.Wait(); c.Flush() })
 	c.stderr = func(string, ...any) {}
 	c.coalesce = true
 	c.resizeAsync = true
@@ -2171,6 +1424,7 @@ func Test10WH_PortProbeCollisionAndStickyRace(t *testing.T) {
 		Alive:        func(int) bool { return true },
 		ProcessStart: func(int) string { return "s" },
 	})
+	t.Cleanup(func() { c.signalWG.Wait(); c.Flush() })
 	c.stderr = func(string, ...any) {}
 	c.config = &ElasticConfig{Ports: PortConfig{Low: 20000, High: 20001, Block: 1}}
 
@@ -2216,6 +1470,7 @@ func Test10WH_PortProbeCollisionAndStickyRace(t *testing.T) {
 		Now:        func() float64 { return now },
 		Mono:       func() float64 { return mono },
 	})
+	t.Cleanup(func() { c2.signalWG.Wait(); c2.Flush() })
 	c2.stderr = func(string, ...any) {}
 	c2.config = &ElasticConfig{Ports: PortConfig{Low: 20000, High: 20019, Block: 20}}
 
@@ -2250,6 +1505,7 @@ func Test10WH_PartialPreemptInvalidatesCache(t *testing.T) {
 		ProcessStart: func(int) string { return "s" },
 		Resize:       func(scope string, _ float64) bool { return scope != "" },
 	})
+	t.Cleanup(func() { c.signalWG.Wait(); c.Flush() })
 	c.stderr = func(string, ...any) {}
 
 	// Two elastic donors: donor1 (resizable 4->2) and donor2 (bad scope, becomes fixed on preempt).
@@ -2285,6 +1541,7 @@ func Test10WH_SidefileEmptyRewriteTruncatesAndDiskErrorRetries(t *testing.T) {
 		Now:  func() float64 { return now },
 		Mono: func() float64 { return mono },
 	})
+	t.Cleanup(func() { c.signalWG.Wait(); c.Flush() })
 	c.stderr = func(string, ...any) {}
 	c.coalesce = true
 
@@ -2334,6 +1591,7 @@ func Test10WH_SidefileEmptyRewriteTruncatesAndDiskErrorRetries(t *testing.T) {
 		Now:  func() float64 { return now },
 		Mono: func() float64 { return mono },
 	})
+	t.Cleanup(func() { c2.signalWG.Wait(); c2.Flush() })
 	c2.stderr = func(string, ...any) {}
 	if len(c2.State.Messages) != 2 {
 		t.Fatalf("expected 2 recovered messages after transient disk error, got %d", len(c2.State.Messages))

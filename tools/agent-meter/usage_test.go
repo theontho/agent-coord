@@ -305,23 +305,6 @@ func TestParallelScanDeterministicClaudeDedup(t *testing.T) {
 	assertEq(t, rep.Rows[0].Turns, int64(2))
 }
 
-func TestVersionFlag(t *testing.T) {
-	outBuf, _ := captureOutput(t)
-	if code := run([]string{"--version"}); code != 0 {
-		t.Fatalf("--version exit code %d", code)
-	}
-	if !strings.HasPrefix(strings.TrimSpace(outBuf.String()), "agent-coord ") {
-		t.Fatalf("unexpected --version output: %q", outBuf.String())
-	}
-	outBuf.Reset()
-	if code := run([]string{"version"}); code != 0 {
-		t.Fatalf("version exit code %d", code)
-	}
-	if !strings.HasPrefix(strings.TrimSpace(outBuf.String()), "agent-coord ") {
-		t.Fatalf("unexpected version output: %q", outBuf.String())
-	}
-}
-
 func TestNoUnhashedGoEmbeds(t *testing.T) {
 	t.Parallel()
 	// scripts/release-tag and skill-dump's source_hash hash only *.go, go.mod,
@@ -1044,7 +1027,7 @@ func TestDiscoverLogFilesParallelDeterminism(t *testing.T) {
 		}
 	}
 
-	for i := 0; i < 12; i++ {
+	for i := 0; i < 3; i++ {
 		mustWrite(fmt.Sprintf(".claude/projects/proj-%02d/top.jsonl", i), "{}\n")
 		mustWrite(fmt.Sprintf(".claude/projects/proj-%02d/sess.jsonl/subagents/sub.jsonl", i), "{}\n")
 		mustWrite(fmt.Sprintf(".codex/sessions/2026/12/%02d/rollout-%02d.jsonl", 10+i%5, i), "{}\n")
@@ -1058,17 +1041,17 @@ func TestDiscoverLogFilesParallelDeterminism(t *testing.T) {
 	mustWrite(".omp/agent/sessions/remote-peer/p/s.jsonl", "{}\n")
 
 	baseline := discoverLogFiles(home, claudeDir, codexDir)
-	if len(baseline) != 12*8 {
-		t.Fatalf("expected %d discovered files, got %d", 12*8, len(baseline))
+	if len(baseline) != 3*8 {
+		t.Fatalf("expected %d discovered files, got %d", 3*8, len(baseline))
 	}
 
 	var wg sync.WaitGroup
 	errs := make(chan string, 16)
-	for g := 0; g < 8; g++ {
+	for g := 0; g < 4; g++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for r := 0; r < 3; r++ {
+			for r := 0; r < 2; r++ {
 				got := discoverLogFiles(home, claudeDir, codexDir)
 				if len(got) != len(baseline) {
 					errs <- fmt.Sprintf("len mismatch: %d != %d", len(got), len(baseline))

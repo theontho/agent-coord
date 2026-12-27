@@ -1,11 +1,11 @@
 package meter
 
 import (
-	"encoding/json"
 	"math"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -454,8 +454,7 @@ func TestVSCodeCopilotJSONLPatchLogAndIncremental(t *testing.T) {
 }
 
 func jsonInt(v int64) string {
-	b, _ := json.Marshal(v)
-	return string(b)
+	return strconv.FormatInt(v, 10)
 }
 
 func TestVSCodeCopilotJSONToJSONLMigrationTransfer(t *testing.T) {

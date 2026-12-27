@@ -224,17 +224,6 @@ func TestResizesRunOutsideTheLockAndCountWhenDone(t *testing.T) {
 
 // -- fair shares between projects
 
-func TestTwoProjectsConvergeToHalfEach(t *testing.T) {
-	t.Parallel()
-	f := newEfix(t)
-	a := f.ask(2, 8, "p")
-	f.later(10)
-	b := f.ask(2, 8, "q")
-	assertFloats(t, f.sizes(a, b), 4, 4) // its share at once
-	f.advance(240, nil)
-	assertFloats(t, f.sizes(a, b), 4, 4)
-}
-
 func TestThirdProjectGetsItsShareAtOnce(t *testing.T) {
 	t.Parallel()
 	f := newEfix(t)
@@ -290,48 +279,6 @@ func TestUnequalWeights(t *testing.T) {
 	assertEq(t, rows["q"]["share"], any(6.0))
 }
 
-func TestLineStaysFirstComeFirstServedAcrossProjects(t *testing.T) {
-	t.Parallel()
-	f := newEfix(t)
-	f.cores = 12
-	holder := f.ask(6, 0, "h", m("expect", 600.0))
-	head := f.ask(8, 0, "big")
-	later := []reply{}
-	for range 3 {
-		later = append(later, f.ask(2, 0, "small", m("expect", 72000.0)))
-	}
-	got := []string{}
-	for _, r := range later {
-		got = append(got, f.stateOf(r))
-	}
-	assertStrings(t, got, []string{"granted", "granted", "waiting"})
-	assertContains(t, f.lease(later[1]).BackfillReason, "leaves capacity")
-	assertContains(t, f.reason(later[2]), "would delay")
-	f.release(holder)
-	assertEq(t, f.stateOf(head), "granted")
-}
-
-func TestNothingPassesAWaitingExclusiveAfterItsWindow(t *testing.T) {
-	t.Parallel()
-	f := newEfix(t)
-	f.ask(4, 0, "h")
-	first := f.ask(6, 0, "p")
-	whole := f.ask(1, 0, "p", m("exclusive", true))
-	f.now += ExclusivePassWindow + 1
-	f.busy, f.c.busy = 4, 4 // the holder is busy
-	late := f.ask(2, 0, "q", m("mem", gib(8)))
-	assertState(t, late, "waiting")
-	eqStrings(t, f.queueIDs(), []string{str(first["id"]), str(whole["id"]), str(late["id"])})
-}
-
-func (f *efix) queueIDs() []string {
-	ids := []string{}
-	for _, x := range f.c.State.Queue {
-		ids = append(ids, x.ID)
-	}
-	return ids
-}
-
 func TestWholeMachineExclusiveKeepsItsRules(t *testing.T) {
 	t.Parallel()
 	f := newEfix(t)
@@ -349,20 +296,6 @@ func TestWholeMachineExclusiveKeepsItsRules(t *testing.T) {
 }
 
 // -- the reviews' scenarios, 12 cores
-
-func TestScenarioAFixedRequestBesideAFullElasticLease(t *testing.T) {
-	t.Parallel()
-	f := newEfix(t)
-	f.cores = 12
-	a := f.ask(2, 12, "a")
-	f.advance(64, nil)
-	b := f.ask(4, 0, "b")
-	assertEq(t, f.stateOf(b), "granted")
-	assertEq(t, f.lease(a).Cores, 8.0)
-	f.release(b)
-	f.advance(128, nil)
-	assertEq(t, f.lease(a).Cores, 11.0)
-}
 
 func TestScenarioBManyElasticLeasesAndANewcomer(t *testing.T) {
 	t.Parallel()

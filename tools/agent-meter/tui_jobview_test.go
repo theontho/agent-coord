@@ -488,32 +488,3 @@ func TestJobViewRenderFullScreen_AllStatesAndSizes(t *testing.T) {
 		t.Fatalf("expected live header 'running · 2m14s':\n%s", liveOut)
 	}
 }
-
-func TestJobViewPluggableBrailleHook(t *testing.T) {
-	origBraille := jobBrailleRenderFn
-	origRule := jobSectionRuleFn
-	defer func() {
-		jobBrailleRenderFn = origBraille
-		jobSectionRuleFn = origRule
-	}()
-
-	brailleCalls := 0
-	ruleCalls := 0
-	jobBrailleRenderFn = func(values []float64, maxVal float64, width, height int, grad []jobViewGradStop, pal tuiPalette) []string {
-		brailleCalls++
-		out := make([]string, height)
-		for i := range out {
-			out[i] = strings.Repeat("⣿", width)
-		}
-		return out
-	}
-	jobSectionRuleFn = func(left, right string, width int, pal tuiPalette) string {
-		ruleCalls++
-		return jobViewSectionRule(left, right, width, pal)
-	}
-
-	lines := RenderFullScreenJobView(sampleJobForViewTest(false), sampleSeriesForViewTest(), "host", 80, 26, makeTuiPalette(false))
-	if len(lines) != 26 || brailleCalls != 3 || ruleCalls != 3 {
-		t.Fatalf("expected 3 hook calls each (got braille=%d rule=%d, lines=%d)", brailleCalls, ruleCalls, len(lines))
-	}
-}

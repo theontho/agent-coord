@@ -435,32 +435,6 @@ func TestCursorQuotaLiveAndLocalFallback(t *testing.T) {
 	})
 }
 
-func TestCursorLiveLocalReadOnly(t *testing.T) {
-	if os.Getenv("AGENT_COORD_LIVE_CURSOR_TEST") != "1" {
-		t.Skip("set AGENT_COORD_LIVE_CURSOR_TEST=1 to run read-only live probe against local Cursor data")
-	}
-	home := homeDir()
-	now := time.Now().Unix()
-	cutoff := now - 365*86400
-	statePath := filepath.Join(t.TempDir(), "usage.json")
-	tr := newUsageTracker(UsageOptions{StatePath: statePath, HomeDir: home, ConfigDir: filepath.Join(t.TempDir(), "cfg")})
-	tr.mu.Lock()
-	tr.ensureLoaded()
-	tr.scanCursorLocked(cutoff)
-	tr.saveLocked()
-	tr.mu.Unlock()
-
-	rep := tr.Query(365*86400, "agent", "", false, now)
-	dbs := cursorStateDBPaths(home)
-	transcripts := cursorTranscriptFiles(home)
-	stores := cursorChatStoreDBs(home)
-	q := fetchCursorQuota("cursor", nil, now)
-	t.Logf("discovered: stateDBs=%v transcripts=%d chatStores=%d", dbs, len(transcripts), len(stores))
-	t.Logf("usage report: rows=%+v totals=%+v", rep.Rows, rep.Totals)
-	t.Logf("quota probe: status=%s source=%s account=%q plan=%q windows=%d note=%q err=%q",
-		q.Status, q.Source, q.Account, q.Plan, len(q.Windows), q.Note, q.Error)
-}
-
 func TestCursorStateDBAndDashboardReconciliation(t *testing.T) {
 	t.Parallel()
 	now := int64(1797200000)
@@ -472,6 +446,7 @@ func TestCursorStateDBAndDashboardReconciliation(t *testing.T) {
 	tsOlder := now - 7200
 
 	t.Run("both present on initial scan: dashboard authoritative for covered period, DB fills newer period", func(t *testing.T) {
+		t.Parallel()
 		root := t.TempDir()
 		dbPath := filepath.Join(root, "Library", "Application Support", "Cursor", "User", "globalStorage", "state.vscdb")
 		mustCreateSQLiteDB(t, dbPath,
@@ -532,6 +507,7 @@ func TestCursorStateDBAndDashboardReconciliation(t *testing.T) {
 	})
 
 	t.Run("DB scanned first then dashboard cache added later does not double-count", func(t *testing.T) {
+		t.Parallel()
 		root := t.TempDir()
 		dbPath := filepath.Join(root, "Library", "Application Support", "Cursor", "User", "globalStorage", "state.vscdb")
 		mustCreateSQLiteDB(t, dbPath,

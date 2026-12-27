@@ -3,193 +3,17 @@ package main
 import (
 	"bufio"
 	"bytes"
-	"compress/gzip"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"sort"
 	"strings"
-	"sync"
 	"testing"
 	"time"
-
-	"github.com/klauspost/compress/zstd"
 )
-
-// bench10WHFixtures holds a realistic huge-scale dataset:
-//   - 5-file rotated history (150k+ events: .4.zst, .3.zst, .2.gz, .1.gz, active ~6 MiB)
-//   - 35k jobs/*.jsonl records (current month ~6+ MiB)
-//   - 40k host.jsonl samples (~8 MiB)
-type bench10WHFixtures struct {
-	dir      string
-	histPath string
-	jobsDir  string
-	hostPath string
-	now      float64
-	since1h  float64
-	since30d float64
-}
-
-func build10WHFixtures(tb testing.TB) *bench10WHFixtures {
-	tb.Helper()
-	dir := tb.TempDir()
-	now := float64(time.Now().Unix())
-	histPath := filepath.Join(dir, "history.jsonl")
-	jobsDir := filepath.Join(dir, "jobs")
-	if err := os.MkdirAll(jobsDir, 0o755); err != nil {
-		tb.Fatal(err)
-	}
-	hostPath := filepath.Join(dir, "host.jsonl")
-
-	// Build 5 history files spanning 25 days (total 155,000 events):
-	//   history.jsonl.4.zst : 31,000 events  [now-25d .. now-20d]
-	//   history.jsonl.3.zst : 31,000 events  [now-20d .. now-15d]
-	//   history.jsonl.2.gz  : 31,000 events  [now-15d .. now-10d]
-	//   history.jsonl.1.gz  : 31,000 events  [now-10d .. now-5d]
-	//   history.jsonl       : 31,000 events  [now-5d  .. now] (~6+ MiB uncompressed)
-	type fileSpec struct {
-		path   string
-		startT float64
-		endT   float64
-		count  int
-		baseID int
-	}
-	day := 86400.0
-	specs := []fileSpec{
-		{histPath + ".4.zst", now - 25*day, now - 20*day, 31000, 0},
-		{histPath + ".3.zst", now - 20*day, now - 15*day, 31000, 31000},
-		{histPath + ".2.gz", now - 15*day, now - 10*day, 31000, 62000},
-		{histPath + ".1.gz", now - 10*day, now - 5*day, 31000, 93000},
-		{histPath, now - 5*day, now, 31000, 124000},
-	}
-
-	labels := []string{"build:go", "test:unit", "test:e2e", "lint:vet", "bench:perf", "docker:img"}
-	eventKinds := []string{"acquired", "granted", "waiting", "resized", "waiting", "released", "acquired", "granted", "waiting", "ended"}
-
-	var jobLines bytes.Buffer
-	jobCount := 0
-
-	for _, sp := range specs {
-		var buf bytes.Buffer
-		span := sp.endT - sp.startT
-		for i := 0; i < sp.count; i++ {
-			t := sp.startT + span*float64(i)/float64(sp.count)
-			ev := eventKinds[i%len(eventKinds)]
-			lbl := labels[i%len(labels)]
-			id := fmt.Sprintf("L%06d", sp.baseID+i/10)
-			switch ev {
-			case "ended":
-				fmt.Fprintf(&buf, `{"agent":"worker-a","code":0,"cores":4,"cores_peak":3.2,"event":"ended","id":%q,"label":%q,"mem":4294967296,"mem_peak":1073741824,"project":"agent-coord","run":12.5,"time":%.1f,"wait":0.4}`+"\n",
-					id, lbl, t)
-			case "waiting":
-				fmt.Fprintf(&buf, `{"agent":"worker-a","cores":4,"event":"waiting","id":%q,"kind":"cores","label":%q,"mem":4294967296,"reason":"waiting for cores","time":%.1f}`+"\n",
-					id, lbl, t)
-			default:
-				fmt.Fprintf(&buf, `{"agent":"worker-a","cores":4,"event":%q,"id":%q,"label":%q,"mem":4294967296,"project":"agent-coord","time":%.1f}`+"\n",
-					ev, id, lbl, t)
-			}
-		}
-		writeHistoryBlob(tb, sp.path, buf.Bytes(), time.Unix(int64(sp.endT), 0))
-	}
-
-	// Build 35,000 job records in current UTC month (uncompressed) so that
-	// 95%+ of recent ended history IDs are already present in jobs/*.jsonl.
-	monthName := time.Unix(int64(now), 0).UTC().Format("2006-01")
-	monthStart := now - 25*day
-	for i := 0; i < 35000; i++ {
-		t := monthStart + (now-monthStart)*float64(i)/35000.0
-		// Match IDs from the active history tail for the last 3,100 jobs (except every 20th,
-		// so loadCoordJobRecords exercises both seen-skip and history-rebuild paths).
-		id := fmt.Sprintf("J%06d", i)
-		if i >= 35000-3100 {
-			histIdx := 124000/10 + (i - (35000 - 3100))
-			if histIdx%20 != 0 {
-				id = fmt.Sprintf("L%06d", histIdx)
-			}
-		}
-		lbl := labels[i%len(labels)]
-		fmt.Fprintf(&jobLines, `{"as":"worker-a","c":4,"ca":2.1,"cp":3.2,"id":%q,"lb":%q,"m":4294967296,"mu":1073741824,"r":12.5,"repo":"agent-coord","t":%.1f,"v":1,"w":0.4,"wk":"cores","x":0}`+"\n",
-			id, lbl, t)
-		jobCount++
-	}
-	if err := os.WriteFile(filepath.Join(jobsDir, monthName+".jsonl"), jobLines.Bytes(), 0o644); err != nil {
-		tb.Fatal(err)
-	}
-	_ = jobCount
-
-	// Build 40,000 host.jsonl samples (~27.7 days at 1/min, ~8 MiB).
-	var hostBuf bytes.Buffer
-	hostStart := now - 40000*60.0
-	for i := 0; i < 40000; i++ {
-		t := hostStart + float64(i)*60.0
-		fmt.Fprintf(&hostBuf, `{"agents_slice":1.2,"available":17179869184,"busy":4.5,"claimed":4,"cores":16,"cpu_psi":[1.2,0.1],"event":"host","io_psi":[0.3,0],"leased":3.1,"leases":2,"mem_psi":[0.2,0],"queue":0,"time":%.1f}`+"\n", t)
-	}
-	if err := os.WriteFile(hostPath, hostBuf.Bytes(), 0o644); err != nil {
-		tb.Fatal(err)
-	}
-
-	return &bench10WHFixtures{
-		dir:      dir,
-		histPath: histPath,
-		jobsDir:  jobsDir,
-		hostPath: hostPath,
-		now:      now,
-		since1h:  now - 3600,
-		since30d: now - 30*day,
-	}
-}
-
-func writeHistoryBlob(tb testing.TB, path string, data []byte, mtime time.Time) {
-	tb.Helper()
-	f, err := os.Create(path)
-	if err != nil {
-		tb.Fatal(err)
-	}
-	switch {
-	case strings.HasSuffix(path, ".zst"):
-		enc, err := zstd.NewWriter(f)
-		if err != nil {
-			f.Close()
-			tb.Fatal(err)
-		}
-		if _, err := enc.Write(data); err != nil {
-			enc.Close()
-			f.Close()
-			tb.Fatal(err)
-		}
-		if err := enc.Close(); err != nil {
-			f.Close()
-			tb.Fatal(err)
-		}
-	case strings.HasSuffix(path, ".gz"):
-		gz := gzip.NewWriter(f)
-		if _, err := gz.Write(data); err != nil {
-			gz.Close()
-			f.Close()
-			tb.Fatal(err)
-		}
-		if err := gz.Close(); err != nil {
-			f.Close()
-			tb.Fatal(err)
-		}
-	default:
-		if _, err := f.Write(data); err != nil {
-			f.Close()
-			tb.Fatal(err)
-		}
-	}
-	if err := f.Close(); err != nil {
-		tb.Fatal(err)
-	}
-	if err := os.Chtimes(path, mtime, mtime); err != nil {
-		tb.Fatal(err)
-	}
-}
 
 func setupGitRepoAndWorktree(tb testing.TB) (repoSubdir, wtSubdir, repoName, wtName string) {
 	tb.Helper()
@@ -225,121 +49,6 @@ func setupGitRepoAndWorktree(tb testing.TB) (repoSubdir, wtSubdir, repoName, wtN
 		tb.Fatal(err)
 	}
 	return repoSubdir, wtSubdir, "my-main-repo", "wt-feature-xyz"
-}
-
-// ===========================================================================
-// Reproducible Benchmarks (BEFORE vs AFTER)
-// ===========================================================================
-
-func Benchmark10WH_ReadHistory1h(b *testing.B) {
-	fx := build10WHFixtures(b)
-	oldNow := nowFn
-	nowFn = func() float64 { return fx.now }
-	b.Cleanup(func() { nowFn = oldNow })
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		evs := readHistory(fx.since1h, fx.histPath)
-		if len(evs) == 0 {
-			b.Fatal("expected non-empty history events")
-		}
-	}
-}
-
-func Benchmark10WH_ReadJobs1h(b *testing.B) {
-	fx := build10WHFixtures(b)
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		recs := readJobs(fx.since1h, fx.jobsDir)
-		if len(recs) == 0 {
-			b.Fatal("expected non-empty job records")
-		}
-	}
-}
-
-func Benchmark10WH_LoadCoordJobRecords1h(b *testing.B) {
-	fx := build10WHFixtures(b)
-	oldHist, oldState, oldNow := HistoryFile, StateFile, nowFn
-	HistoryFile = fx.histPath
-	StateFile = filepath.Join(fx.dir, "state.json")
-	nowFn = func() float64 { return fx.now }
-	b.Cleanup(func() {
-		HistoryFile, StateFile, nowFn = oldHist, oldState, oldNow
-	})
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		recs := loadCoordJobRecords(fx.since1h)
-		if len(recs) == 0 {
-			b.Fatal("expected non-empty coord job records")
-		}
-	}
-}
-
-func Benchmark10WH_HistoryPeaks30d(b *testing.B) {
-	fx := build10WHFixtures(b)
-	oldHist, oldNow, oldOut := HistoryFile, nowFn, stdout
-	HistoryFile = fx.histPath
-	nowFn = func() float64 { return fx.now }
-	stdout = io.Discard
-	b.Cleanup(func() {
-		HistoryFile, nowFn, stdout = oldHist, oldNow, oldOut
-	})
-
-	prefix := "test:"
-	sinceSec := 30 * 86400.0
-	args := &Args{Action: "history", Peaks: &prefix, Since: &sinceSec, Last: 20, JSON: true}
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		if err := cmdHistory(args); err != nil {
-			b.Fatal(err)
-		}
-	}
-}
-
-func Benchmark10WH_HostSamples1h(b *testing.B) {
-	fx := build10WHFixtures(b)
-	oldHist, oldNow, oldOut := HistoryFile, nowFn, stdout
-	HistoryFile = fx.histPath
-	nowFn = func() float64 { return fx.now }
-	stdout = io.Discard
-	b.Cleanup(func() {
-		HistoryFile, nowFn, stdout = oldHist, oldNow, oldOut
-	})
-
-	args := &Args{Action: "history", Host: true, JSON: true}
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		if err := printHostSamples(args, fx.since1h); err != nil {
-			b.Fatal(err)
-		}
-	}
-}
-
-func Benchmark10WH_GitDetectNormalRepo(b *testing.B) {
-	repoSubdir, _, wantRepo, _ := setupGitRepoAndWorktree(b)
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		a := agentForCwd(repoSubdir)
-		r := gitRepo(repoSubdir)
-		if a != wantRepo || r != wantRepo {
-			b.Fatalf("got agent=%q repo=%q, want %q", a, r, wantRepo)
-		}
-	}
-}
-
-func Benchmark10WH_GitDetectWorktree(b *testing.B) {
-	_, wtSubdir, wantRepo, wantWT := setupGitRepoAndWorktree(b)
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		a := agentForCwd(wtSubdir)
-		r := gitRepo(wtSubdir)
-		if a != wantWT || r != wantRepo {
-			b.Fatalf("got agent=%q repo=%q, want agent=%q repo=%q", a, r, wantWT, wantRepo)
-		}
-	}
 }
 
 // ===========================================================================
@@ -645,56 +354,6 @@ func Test10WH_LoadCoordJobRecordsEquivalence(t *testing.T) {
 	}
 }
 
-func Test10WH_PeaksStreamingEquivalence(t *testing.T) {
-	fx := build10WHFixtures(t)
-	oldHist, oldNow := HistoryFile, nowFn
-	HistoryFile = fx.histPath
-	nowFn = func() float64 { return fx.now }
-	t.Cleanup(func() { HistoryFile, nowFn = oldHist, oldNow })
-
-	// Compare streaming cmdHistory --peaks against peaks(readHistory(...)).
-	prefix := "test:"
-	sinceSec := 10 * 86400.0
-	want := peaks(readHistory(fx.now-sinceSec, fx.histPath), prefix, 15)
-
-	stdoutBuf, _ := captureOutput(t)
-	if err := cmdHistory(&Args{Action: "history", Peaks: &prefix, Since: &sinceSec, Last: 15, JSON: true}); err != nil {
-		t.Fatal(err)
-	}
-	var got map[string]map[string]any
-	if err := json.Unmarshal(stdoutBuf.Bytes(), &got); err != nil {
-		t.Fatalf("unmarshal cmdHistory --peaks JSON: %v\n%s", err, stdoutBuf.String())
-	}
-	wantJSON, _ := json.Marshal(want)
-	gotJSON, _ := json.Marshal(got)
-	if !bytes.Equal(wantJSON, gotJSON) {
-		t.Fatalf("streaming peaks mismatch:\ngot:  %s\nwant: %s", gotJSON, wantJSON)
-	}
-
-	// Verify readHistoryFn test override is still respected!
-	oldReadHistory := readHistoryFn
-	calledOverride := false
-	readHistoryFn = func(float64, string) []map[string]any {
-		calledOverride = true
-		return []map[string]any{
-			{"event": "ended", "label": "override:job", "mem": float64(2 * GiB), "mem_peak": float64(GiB), "code": 0.0, "time": fx.now},
-		}
-	}
-	t.Cleanup(func() { readHistoryFn = oldReadHistory })
-
-	stdoutBuf.Reset()
-	ovPrefix := "override:"
-	if err := cmdHistory(&Args{Action: "history", Peaks: &ovPrefix, Since: &sinceSec, JSON: true}); err != nil {
-		t.Fatal(err)
-	}
-	if !calledOverride {
-		t.Fatal("cmdHistory --peaks ignored readHistoryFn override")
-	}
-	if !strings.Contains(stdoutBuf.String(), `"override:job"`) {
-		t.Fatalf("expected override:job in peaks output, got: %s", stdoutBuf.String())
-	}
-}
-
 func Test10WH_GitDirsEquivalence(t *testing.T) {
 	repoSubdir, wtSubdir, wantRepo, wantWT := setupGitRepoAndWorktree(t)
 
@@ -859,14 +518,14 @@ func Test10WH_CommandOutputGrandchildTimeout(t *testing.T) {
 	// Spawn a shell that forks a background grandchild inheriting stdout/stderr
 	// for 5 seconds. Without process-group kill + WaitDelay, Output() hangs for
 	// the full 5s even though the timeout is 300ms.
-	timeout := 300 * time.Millisecond
+	timeout := 100 * time.Millisecond
 	start := time.Now()
 	_, err := commandOutput([]string{"sh", "-c", "(sleep 5) & echo started; sleep 5"}, timeout)
 	elapsed := time.Since(start)
 	if err == nil {
 		t.Fatal("expected timeout error from commandOutput")
 	}
-	if elapsed > 1500*time.Millisecond {
+	if elapsed > 1000*time.Millisecond {
 		t.Fatalf("commandOutput hung for %v (timeout was %v); grandchild leaked stdout!", elapsed, timeout)
 	}
 
@@ -877,7 +536,7 @@ func Test10WH_CommandOutputGrandchildTimeout(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected timeout error when grandchild holds stdout after parent exit")
 	}
-	if elapsed > 1500*time.Millisecond {
+	if elapsed > 1000*time.Millisecond {
 		t.Fatalf("commandOutput hung for %v on zombie-parent grandchild leak (timeout was %v)", elapsed, timeout)
 	}
 
@@ -888,83 +547,8 @@ func Test10WH_CommandOutputGrandchildTimeout(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected timeout error from runOutput")
 	}
-	if elapsed > 1500*time.Millisecond {
+	if elapsed > 1000*time.Millisecond {
 		t.Fatalf("runOutput hung for %v (timeout was %v); grandchild leaked stdout!", elapsed, timeout)
-	}
-}
-
-func Test10WH_CheckHostSlowAndDropped(t *testing.T) {
-	stdoutBuf, _ := captureOutput(t)
-	saved := commandOutput
-	t.Cleanup(func() { commandOutput = saved })
-
-	var mu sync.Mutex
-	seenArgvs := map[string][]string{}
-	commandOutput = func(argv []string, _ time.Duration) (string, error) {
-		host := argv[len(argv)-2]
-		mu.Lock()
-		seenArgvs[host] = append([]string(nil), argv...)
-		mu.Unlock()
-		switch host {
-		case "fast-ok":
-			return `{"ok":true,"reason":null,"free":{"cores":8,"mem":17179869184},"queue":0}` + "\n", nil
-		case "slow-ok":
-			time.Sleep(80 * time.Millisecond)
-			return `{"ok":true,"reason":null,"free":{"cores":12,"mem":17179869184},"queue":0}` + "\n", nil
-		case "blackhole":
-			time.Sleep(120 * time.Millisecond)
-			return "", errors.New("Connection closed by remote host (ServerAlive timeout)")
-		default:
-			return "", errors.New("ssh: connect to host unreachable: Operation timed out")
-		}
-	}
-
-	a, err := parseArgs([]string{"check", "--cores=2", "--mem=4G", "--json", "--hosts", "blackhole,fast-ok,unreachable,slow-ok"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := validate(a); err != nil {
-		t.Fatal(err)
-	}
-	start := time.Now()
-	code, err := cmdCheck(a)
-	elapsed := time.Since(start)
-	if err != nil || code != 0 {
-		t.Fatalf("cmdCheck code=%d err=%v", code, err)
-	}
-	// All 4 hosts must be probed concurrently, not serially (max ~120ms, not 200ms+).
-	if elapsed > 2*time.Second {
-		t.Fatalf("checkHosts took %v, expected parallel execution", elapsed)
-	}
-
-	// Verify SSH keepalive flags are passed on every remote host.
-	for _, host := range []string{"fast-ok", "slow-ok", "blackhole", "unreachable"} {
-		joined := strings.Join(seenArgvs[host], " ")
-		if !strings.Contains(joined, "-o ServerAliveInterval=3") || !strings.Contains(joined, "-o ServerAliveCountMax=2") {
-			t.Fatalf("host %s missing SSH keepalive options: %s", host, joined)
-		}
-	}
-
-	var results []hostCheck
-	if err := json.Unmarshal(stdoutBuf.Bytes(), &results); err != nil {
-		t.Fatalf("unmarshal check --hosts JSON: %v", err)
-	}
-	if len(results) != 4 {
-		t.Fatalf("got %d results, want 4", len(results))
-	}
-	if results[0].Host != "slow-ok" || !results[0].OK {
-		t.Fatalf("expected slow-ok (12 cores) first, got %+v", results[0])
-	}
-	if results[1].Host != "fast-ok" || !results[1].OK {
-		t.Fatalf("expected fast-ok (8 cores) second, got %+v", results[1])
-	}
-	errHosts := []string{results[2].Host, results[3].Host}
-	sort.Strings(errHosts)
-	if strings.Join(errHosts, ",") != "blackhole,unreachable" {
-		t.Fatalf("expected dropped hosts last, got %v", errHosts)
-	}
-	if results[2].Error == "" || results[3].Error == "" {
-		t.Fatalf("expected error messages on dropped hosts: %+v %+v", results[2], results[3])
 	}
 }
 

@@ -13,7 +13,6 @@ import (
 
 func makeRichTestSession(baseTS int64, numSubs, numJobs int) LinkedSession {
 	ownCost := 148.50
-	subTotCost := 0.0
 	var subTotUsage TokenUsage
 	subs := make([]LinkedSubagent, 0, numSubs)
 	for i := 0; i < numSubs; i++ {
@@ -28,7 +27,6 @@ func makeRichTestSession(baseTS int64, numSubs, numJobs int) LinkedSession {
 			Cost:       &c,
 		}
 		subTotUsage.Add(u)
-		subTotCost += c
 		sStart := baseTS + int64(i*180)
 		sEnd := sStart + 900
 		subs = append(subs, LinkedSubagent{
@@ -82,7 +80,6 @@ func makeRichTestSession(baseTS int64, numSubs, numJobs int) LinkedSession {
 	}
 	tot := cloneTokenUsage(own)
 	tot.Add(subTotUsage)
-	_ = subTotCost
 
 	return LinkedSession{
 		Kind:          "claude",

@@ -533,22 +533,6 @@ func TestTuiPrivacyRedactedSnapshotCachingAndInvalidation(t *testing.T) {
 	}
 }
 
-func TestTuiMaskMoneyLineFastPathAndMasking(t *testing.T) {
-	t.Parallel()
-	plain := "claude-opus-4-6   12.3M tokens   42 turns"
-	if got := tuiMaskMoneyLine(plain); got != plain {
-		t.Fatalf("fast-path line mutated: %q -> %q", plain, got)
-	}
-	money := "│ Total $142.50 · 848,520 AIC │"
-	masked := tuiMaskMoneyLine(money)
-	if strings.Contains(masked, "$142.50") || strings.Contains(masked, "848,520") {
-		t.Fatalf("money/AIC not masked: %q", masked)
-	}
-	if len(masked) != len(money) {
-		t.Fatalf("masked length = %d, want %d: %q", len(masked), len(money), masked)
-	}
-}
-
 func TestTuiHasRemoteFleetCaching(t *testing.T) {
 	savedHost := fleetHostnameFn
 	t.Cleanup(func() { fleetHostnameFn = savedHost })

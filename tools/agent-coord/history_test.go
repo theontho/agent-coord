@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -89,21 +90,11 @@ func TestReservedLeasesAndGrouping(t *testing.T) {
 		for _, row := range summarizeJobs(records, by) {
 			names = append(names, row["group"].(string))
 		}
-		sortStrings(names)
+		slices.Sort(names)
 		return strings.Join(names, ",")
 	}
 	if groups("as") != "a,b" || groups("repo") != "q,r" {
 		t.Fatalf("grouping: %s %s", groups("as"), groups("repo"))
-	}
-}
-
-func sortStrings(s []string) {
-	for i := range s {
-		for j := i + 1; j < len(s); j++ {
-			if s[j] < s[i] {
-				s[i], s[j] = s[j], s[i]
-			}
-		}
 	}
 }
 

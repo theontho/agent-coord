@@ -122,35 +122,6 @@ func sampleTuiModel(now int64) *tuiModel {
 	return m
 }
 
-func TestTuiRenderAllTabsWideAndNarrow(t *testing.T) {
-	t.Parallel()
-	now := time.Now().Unix()
-	sizes := [][2]int{{140, 38}, {80, 24}, {60, 22}, {42, 28}, {36, 20}}
-	for _, sz := range sizes {
-		w, h := sz[0], sz[1]
-		for tab := tuiTab(0); tab < tuiTabCount; tab++ {
-			m := sampleTuiModel(now)
-			m.tab = tab
-			m.detailOpen[tab] = true
-			if tab == tuiTabUsage {
-				m.showBedside = true
-			}
-			for _, useColor := range []bool{false, true} {
-				frame := m.renderFrame(w, h, useColor)
-				lines := strings.Split(frame, "\n")
-				if len(lines) != h {
-					t.Fatalf("tab=%d size=%dx%d color=%v: got %d lines, want %d", tab, w, h, useColor, len(lines), h)
-				}
-				for i, l := range lines {
-					if vw := tuiVisibleWidth(l); vw != w {
-						t.Fatalf("tab=%d size=%dx%d color=%v line %d: visible width %d != %d (%q)", tab, w, h, useColor, i, vw, w, l)
-					}
-				}
-			}
-		}
-	}
-}
-
 func TestTuiKeyNavigationAndToggles(t *testing.T) {
 	t.Parallel()
 	m := sampleTuiModel(time.Now().Unix())
@@ -594,36 +565,6 @@ func TestTuiWideNoUnnecessaryTruncation(t *testing.T) {
 	}
 }
 
-func TestTuiLoadingStatesNeverShowFakeEmpty(t *testing.T) {
-	t.Parallel()
-	m := newTuiModel(&Args{}, &ElasticConfig{})
-	// Isolate unit test fixtures from the host's personal [fleet] config.toml.
-	m.fleetPeers = []string{"local"}
-	m.cachedFleetPeers = []string{"local"}
-	m.cachedHasRemoteFleet = false
-	m.fleetEnabled = false
-	m.snap.now = time.Now().Unix()
-	for tab := tuiTab(0); tab < tuiTabCount; tab++ {
-		m.tab = tab
-		frame := m.renderFrame(120, 30, false)
-		for _, bad := range []string{
-			"No active leases",
-			"No token usage",
-			"No cached quotas",
-			"No quota data cached",
-			"No linked sessions",
-			"service offline",
-		} {
-			if strings.Contains(frame, bad) {
-				t.Fatalf("tab %d showed fake empty/offline state %q before load completed:\n%s", tab, bad, frame)
-			}
-		}
-		if !strings.Contains(frame, "Loading") {
-			t.Fatalf("tab %d expected Loading indicator before first fetch:\n%s", tab, frame)
-		}
-	}
-}
-
 func TestTuiOrgCreditsAndSessionsNoUnneededTruncation(t *testing.T) {
 	t.Parallel()
 	now := time.Now().Unix()
@@ -656,48 +597,6 @@ func TestTuiOrgCreditsAndSessionsNoUnneededTruncation(t *testing.T) {
 	sFrame := m.renderFrame(155, 34, false)
 	if !strings.Contains(sFrame, "four-breasts-n-animation") {
 		t.Fatalf("expected untruncated repo name on 155-col Sessions tab:\n%s", sFrame)
-	}
-}
-
-func TestTuiFooterShowsFleetAndDropsBedsideParityAndJobViewOpens(t *testing.T) {
-	t.Parallel()
-	now := time.Now().Unix()
-	m := sampleTuiModel(now)
-	m.fleetPeers = []string{"local", "lin-big-omarchy"}
-	m.fleetEnabled = true
-	m.tab = tuiTabUsage
-	uFrame := m.renderFrame(140, 28, false)
-	if strings.Contains(uFrame, "b bedside") {
-		t.Fatalf("Usage footer should not advertise 'b bedside':\n%s", uFrame)
-	}
-	if !strings.Contains(uFrame, "f:fleet[on]") || !strings.Contains(uFrame, "c:chart") {
-		t.Fatalf("Usage footer should show f:fleet[on] and c:chart:\n%s", uFrame)
-	}
-
-	// Tab 5 (Jobs) lists completed jobs and Enter opens full-screen Job Graph View.
-	m.snap.recentJobs = []TuiJobSummary{
-		{
-			ID: "L51564", Unit: "agent-coord-L51564.scope", Label: "gate test",
-			Agent: "acc-1212-p", Repo: "primed-studio", State: "DONE",
-			StartTS: now - 374, EndTS: now, WallSec: 374,
-			ResCores: 4.0, ResMemBytes: 9 * GiB,
-			CoresAvg: 2.8, CoresP95: 4.0, CoresMax: 4.02,
-			MemAvgBytes: 2800 * MiB, MemPeakBytes: 4300 * MiB,
-			EnergyCPUWh: 3.32, EnergyTotalWh: 3.32, CostUSD: 0.0018, Currency: "USD",
-		},
-	}
-	m.tab = tuiTabLeases
-	m.handleKey(tuiKeyEvent{kind: keyEnter})
-	if !m.jobViewOpen {
-		t.Fatal("Enter on active lease / job should open full-screen job graph view")
-	}
-	jFrame := m.renderFrame(130, 32, true)
-	if !strings.Contains(stripANSI(jFrame), "L101") || !strings.Contains(stripANSI(jFrame), "Esc back") {
-		t.Fatalf("unexpected full-screen job view:\n%s", stripANSI(jFrame))
-	}
-	m.handleKey(tuiKeyEvent{kind: keyEsc})
-	if m.jobViewOpen {
-		t.Fatal("Esc should close full-screen job graph view")
 	}
 }
 

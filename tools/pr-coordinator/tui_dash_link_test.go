@@ -225,7 +225,7 @@ func TestTuiDashLinkOverviewGeometryAndOSC8(t *testing.T) {
 		for _, color := range []bool{true, false} {
 			frame := m.renderFrame(sz[0], sz[1], color)
 			label := fmt.Sprintf("overview-dash/%dx%d/color=%v", sz[0], sz[1], color)
-			assertPRCoordFrameGeometry(t, frame, sz[0], sz[1], label)
+			assertFrameGeometry(t, label, frame, sz[0], sz[1])
 
 			plain := stripANSI(frame)
 			if !strings.Contains(plain, "http://127.0.0.1:8787") {
@@ -301,7 +301,7 @@ func TestTuiDashLinkPrivacyRedaction(t *testing.T) {
 				for _, sz := range [][2]int{{140, 36}, {44, 24}} {
 					frame := m.renderFrame(sz[0], sz[1], true)
 					label := fmt.Sprintf("%s/privacy=%d/%dx%d", tc.name, level, sz[0], sz[1])
-					assertPRCoordFrameGeometry(t, frame, sz[0], sz[1], label)
+					assertFrameGeometry(t, label, frame, sz[0], sz[1])
 
 					if strings.Contains(frame, "\x1b]8;;") {
 						t.Errorf("%s: OSC 8 hyperlink must be disabled when privacy=%d", label, level)
@@ -579,7 +579,7 @@ func TestTuiDashLinkCopilotReviewRegressions(t *testing.T) {
 	m.handleKey(tuiKeyEvent{kind: keyChar, ch: 'o'})
 
 	frame := m.renderFrame(140, 36, true)
-	assertPRCoordFrameGeometry(t, frame, 140, 36, "privacy1-url-path")
+	assertFrameGeometry(t, "privacy1-url-path", frame, 140, 36)
 	for _, secret := range []string{"coord-box", "tail9876", author, branch} {
 		if strings.Contains(frame, secret) {
 			t.Errorf("privacy=1 leaked %q from dashboard URL path:\n%s", secret, stripANSI(frame))

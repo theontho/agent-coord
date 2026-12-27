@@ -56,6 +56,8 @@ type daemonCreditsReply struct {
 
 // daemonSingleflight deduplicates concurrent in-flight daemon probes sharing
 // the same logical key so N simultaneous clients trigger 1 upstream probe.
+var daemonSingleflightJoinHook func(key string)
+
 type daemonSingleflight struct {
 	mu    sync.Mutex
 	calls map[string]*daemonFlightCall
@@ -73,6 +75,9 @@ func (g *daemonSingleflight) Do(key string, fn func() any) any {
 	}
 	if c, ok := g.calls[key]; ok {
 		g.mu.Unlock()
+		if hook := daemonSingleflightJoinHook; hook != nil {
+			hook(key)
+		}
 		<-c.done
 		return c.val
 	}

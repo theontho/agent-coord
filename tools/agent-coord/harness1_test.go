@@ -19,10 +19,6 @@ func (f *fixture) ageLease(x *Lease, seconds float64, key string) {
 	}
 }
 
-func (f *fixture) ageKey(r reply, seconds float64, key string) {
-	f.ageLease(f.lease(r), seconds, key)
-}
-
 // logEnded records an ended event for a partial lease.
 func (f *fixture) logEnded(x *Lease, extra map[string]any) {
 	f.c.log("ended", x, extra)

@@ -5,7 +5,6 @@ package main
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -427,55 +426,6 @@ func TestSchedulingConfigKeys(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertEq(t, loadConfig(path).ReservationDepth, 1.0)
-}
-
-// benchLine is a coordinator with holders running (3 cores each on 64) and
-// queued requests waiting behind a blocked head, half of which could pass
-// it if the rules allowed.
-func benchLine(b *testing.B, holders, queued int, depth float64) *Coordinator {
-	b.Helper()
-	dir := b.TempDir()
-	f := &fixture{dir: dir, state: filepath.Join(dir, "state.json"), available: 64 * GiB, clock: &clock{}}
-	f.c = f.make(Options{})
-	f.c.config.ReservationDepth = depth
-	f.clock.freeze(100000)
-	f.c.capacity = func() (float64, int64) { return 64, 256 * GiB }
-	for i := 0; i < holders; i++ {
-		f.ask(3, m("agent", "h", "label", "hold job", "expect", float64(600+60*i)))
-	}
-	f.setBusy(float64(3 * holders))
-	f.clock.advance(120)
-	f.ask(64, m("agent", "head", "label", "head job"))
-	for i := 1; i < queued; i++ {
-		f.ask(float64(4+i%2*4), m("agent", "q", "label", "queued job", "expect", 3600.0))
-	}
-	return f.c
-}
-
-// BenchmarkAdmitPass is one admission pass (go test -bench AdmitPass -run X).
-func BenchmarkAdmitPass(b *testing.B) {
-	for _, depth := range []float64{1, 8} {
-		for _, queued := range []int{10, 50, 200} {
-			b.Run(fmt.Sprintf("holders=20/queued=%d/depth=%g", queued, depth), func(b *testing.B) {
-				c := benchLine(b, 20, queued, depth)
-				b.ResetTimer()
-				for i := 0; i < b.N; i++ {
-					c.mu.Lock()
-					c.admit()
-					c.mu.Unlock()
-				}
-			})
-		}
-	}
-}
-
-// BenchmarkPlanLine is the expected starts of a whole line (status).
-func BenchmarkPlanLine(b *testing.B) {
-	c := benchLine(b, 20, 200, 1)
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		c.planLine(c.State.Queue)
-	}
 }
 
 func TestAdmitCacheMatchesUncachedProjectedFitAndInvalidatesOnGrant(t *testing.T) {

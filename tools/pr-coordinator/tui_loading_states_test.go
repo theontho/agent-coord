@@ -9,20 +9,6 @@ import (
 	"time"
 )
 
-func assertPRCoordFrameGeometry(t *testing.T, frame string, w, h int, label string) {
-	t.Helper()
-	lines := strings.Split(frame, "\n")
-	if len(lines) != h {
-		t.Fatalf("%s (%dx%d): got %d lines, want %d\n%s", label, w, h, len(lines), h, stripANSI(frame))
-	}
-	for i, ln := range lines {
-		vis := tuiVisibleWidth(ln)
-		if vis != w {
-			t.Fatalf("%s (%dx%d): line %d has visible width %d, want %d: %q", label, w, h, i+1, vis, w, stripANSI(ln))
-		}
-	}
-}
-
 func TestPRCoordTuiColdFrame0AllTabs(t *testing.T) {
 	_, proj := buildRichTuiFixture(t)
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
@@ -69,7 +55,7 @@ func TestPRCoordTuiColdFrame0AllTabs(t *testing.T) {
 			for _, color := range []bool{true, false} {
 				label := fmt.Sprintf("cold/%s/color=%v", tc.name, color)
 				frame := m.renderFrame(sz[0], sz[1], color)
-				assertPRCoordFrameGeometry(t, frame, sz[0], sz[1], label)
+				assertFrameGeometry(t, label, frame, sz[0], sz[1])
 				plain := stripANSI(frame)
 				if !strings.Contains(strings.ToLower(plain), "loading") {
 					t.Errorf("%s (%dx%d): expected Loading text, got:\n%s", label, sz[0], sz[1], plain)
@@ -168,7 +154,7 @@ dashboard = true
 		m.tab = tc.tab
 		for _, sz := range [][2]int{{150, 42}, {150, 22}, {44, 24}} {
 			frame := m.renderFrame(sz[0], sz[1], false)
-			assertPRCoordFrameGeometry(t, frame, sz[0], sz[1], fmt.Sprintf("corrupt-tab-%d", tc.tab))
+			assertFrameGeometry(t, fmt.Sprintf("corrupt-tab-%d", tc.tab), frame, sz[0], sz[1])
 			plain := stripANSI(frame)
 			if sz[0] == 150 && !strings.Contains(strings.ToLower(plain), "error") {
 				t.Errorf("corrupt tab=%d (%dx%d): expected visible error indicator:\n%s", tc.tab, sz[0], sz[1], plain)
@@ -306,7 +292,7 @@ worktree_root = %s
 		m.tab = tc.tab
 		for _, sz := range [][2]int{{150, 42}, {44, 24}} {
 			frame := m.renderFrame(sz[0], sz[1], false)
-			assertPRCoordFrameGeometry(t, frame, sz[0], sz[1], fmt.Sprintf("clean-empty-tab-%d", tc.tab))
+			assertFrameGeometry(t, fmt.Sprintf("clean-empty-tab-%d", tc.tab), frame, sz[0], sz[1])
 			plain := stripANSI(frame)
 			if sz[0] == 150 && !strings.Contains(plain, tc.want) {
 				t.Errorf("clean-empty tab=%d: expected %q, got:\n%s", tc.tab, tc.want, plain)

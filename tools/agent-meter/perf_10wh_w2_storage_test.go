@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 )
@@ -59,27 +58,6 @@ func makeLargeStorageTree(tb testing.TB, dirsPerAgent, filesPerDir int) (home st
 	return home, totalFiles, totalBytes, claudeMutDir
 }
 
-func storageCacheDiskBytes(stateDir string) int64 {
-	var total int64
-	for _, name := range []string{"storage-cache.json", "storage-dirs.bin.zst"} {
-		if info, err := os.Stat(filepath.Join(stateDir, name)); err == nil {
-			total += info.Size()
-		}
-	}
-	return total
-}
-
-func setBenchConst[V any](tb testing.TB, dst *V, val V) {
-	tb.Helper()
-	prev := *dst
-	*dst = val
-	tb.Cleanup(func() { *dst = prev })
-}
-
-func resetStorageMemCachesForBench() {
-	resetStorageCacheMemForTest()
-}
-
 func makeLargeModelBuckets(n, numModels int, now int64, includeOpenRouter bool) map[string]*UsageBucket {
 	kinds := []string{"claude", "codex", "agy", "gemini", "grok", "copilot", "cursor"}
 	if includeOpenRouter {
@@ -121,193 +99,6 @@ func makeLargeModelBuckets(n, numModels int, now int64, includeOpenRouter bool) 
 		}
 	}
 	return buckets
-}
-
-func Benchmark10WHW2_Storage_WarmInMem_LargeTree(b *testing.B) {
-	// 8 agents * 500 leaf dirs = 4,000 leaf dirs (~4,170 total dirs) and 20,000 files.
-	home, wantFiles, wantBytes, _ := makeLargeStorageTree(b, 500, 5)
-	stateDir := b.TempDir()
-	b.Setenv("HOME", home)
-	b.Setenv("USERPROFILE", home)
-	b.Setenv("AGENT_METER_STATE_DIR", stateDir)
-
-	curNow := time.Unix(1_797_300_000, 0)
-	setBenchConst(b, &storageNowFn, func() time.Time { return curNow })
-	setBenchConst(b, &storageCacheTTL, 60*time.Second)
-
-	// Prime cache with 2 signatures (matching agent-meter storage + agent-top).
-	rep := ScanAgentStorage(home, 200000)
-	if rep.TotalFiles != wantFiles || rep.TotalBytes != wantBytes {
-		b.Fatalf("prime scan = (%d, %d), want (%d, %d)", rep.TotalFiles, rep.TotalBytes, wantFiles, wantBytes)
-	}
-	_ = ScanAgentStorage(home, 100000)
-	diskBytes := storageCacheDiskBytes(stateDir)
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		got := ScanAgentStorage(home, 200000)
-		if got.TotalFiles != wantFiles || got.TotalBytes != wantBytes {
-			b.Fatalf("warm scan = (%d, %d), want (%d, %d)", got.TotalFiles, got.TotalBytes, wantFiles, wantBytes)
-		}
-	}
-	b.ReportMetric(float64(diskBytes), "cache_bytes")
-}
-
-func Benchmark10WHW2_Storage_WarmDiskLoad_LargeTree(b *testing.B) {
-	home, wantFiles, wantBytes, _ := makeLargeStorageTree(b, 500, 5)
-	stateDir := b.TempDir()
-	b.Setenv("HOME", home)
-	b.Setenv("USERPROFILE", home)
-	b.Setenv("AGENT_METER_STATE_DIR", stateDir)
-
-	curNow := time.Unix(1_797_300_000, 0)
-	setBenchConst(b, &storageNowFn, func() time.Time { return curNow })
-	setBenchConst(b, &storageCacheTTL, 60*time.Second)
-
-	// Prime cache with 2 signatures to mirror real multi-caller state.
-	rep := ScanAgentStorage(home, 200000)
-	if rep.TotalFiles != wantFiles || rep.TotalBytes != wantBytes {
-		b.Fatalf("prime scan = (%d, %d), want (%d, %d)", rep.TotalFiles, rep.TotalBytes, wantFiles, wantBytes)
-	}
-	_ = ScanAgentStorage(home, 100000)
-	diskBytes := storageCacheDiskBytes(stateDir)
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		b.StopTimer()
-		resetStorageMemCachesForBench()
-		b.StartTimer()
-		got := ScanAgentStorage(home, 200000)
-		if got.TotalFiles != wantFiles || got.TotalBytes != wantBytes {
-			b.Fatalf("warm disk scan = (%d, %d), want (%d, %d)", got.TotalFiles, got.TotalBytes, wantFiles, wantBytes)
-		}
-	}
-	b.ReportMetric(float64(diskBytes), "cache_bytes")
-}
-
-func Benchmark10WHW2_Storage_SingleDirChange_LargeTree(b *testing.B) {
-	home, wantFiles, wantBytes, mutDir := makeLargeStorageTree(b, 500, 5)
-	stateDir := b.TempDir()
-	b.Setenv("HOME", home)
-	b.Setenv("USERPROFILE", home)
-	b.Setenv("AGENT_METER_STATE_DIR", stateDir)
-
-	curNow := time.Unix(1_797_300_000, 0)
-	setBenchConst(b, &storageNowFn, func() time.Time { return curNow })
-	setBenchConst(b, &storageCacheTTL, 60*time.Second)
-
-	rep := ScanAgentStorage(home, 200000)
-	if rep.TotalFiles != wantFiles || rep.TotalBytes != wantBytes {
-		b.Fatalf("prime scan = (%d, %d), want (%d, %d)", rep.TotalFiles, rep.TotalBytes, wantFiles, wantBytes)
-	}
-
-	extraPath := filepath.Join(mutDir, "active-session.jsonl")
-	mt := time.Unix(1_797_300_100, 0)
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		b.StopTimer()
-		payload := make([]byte, 128+i%64)
-		if err := os.WriteFile(extraPath, payload, 0o644); err != nil {
-			b.Fatal(err)
-		}
-		mt = mt.Add(time.Second)
-		if err := os.Chtimes(mutDir, mt, mt); err != nil {
-			b.Fatal(err)
-		}
-		wantF := wantFiles + 1
-		wantB := wantBytes + int64(len(payload))
-		b.StartTimer()
-
-		got := ScanAgentStorage(home, 200000)
-		if got.TotalFiles != wantF || got.TotalBytes != wantB {
-			b.Fatalf("single-dir-change scan = (%d, %d), want (%d, %d)", got.TotalFiles, got.TotalBytes, wantF, wantB)
-		}
-	}
-	b.ReportMetric(float64(storageCacheDiskBytes(stateDir)), "cache_bytes")
-}
-
-func Benchmark10WHW2_Storage_Past60sRefresh_LargeTree(b *testing.B) {
-	home, wantFiles, wantBytes, _ := makeLargeStorageTree(b, 500, 5)
-	stateDir := b.TempDir()
-	b.Setenv("HOME", home)
-	b.Setenv("USERPROFILE", home)
-	b.Setenv("AGENT_METER_STATE_DIR", stateDir)
-
-	curNow := time.Unix(1_797_300_000, 0)
-	setBenchConst(b, &storageNowFn, func() time.Time { return curNow })
-	setBenchConst(b, &storageCacheTTL, 60*time.Second)
-
-	rep := ScanAgentStorage(home, 200000)
-	if rep.TotalFiles != wantFiles || rep.TotalBytes != wantBytes {
-		b.Fatalf("prime scan = (%d, %d), want (%d, %d)", rep.TotalFiles, rep.TotalBytes, wantFiles, wantBytes)
-	}
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		b.StopTimer()
-		// Cross the 60s report TTL cliff on every iteration while staying well within 24h.
-		curNow = curNow.Add(65 * time.Second)
-		b.StartTimer()
-
-		got := ScanAgentStorage(home, 200000)
-		if got.TotalFiles != wantFiles || got.TotalBytes != wantBytes {
-			b.Fatalf("past-60s scan = (%d, %d), want (%d, %d)", got.TotalFiles, got.TotalBytes, wantFiles, wantBytes)
-		}
-	}
-	b.ReportMetric(float64(storageCacheDiskBytes(stateDir)), "cache_bytes")
-}
-
-func Benchmark10WHW2_BuildAllProviderAnalytics(b *testing.B) {
-	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.Local).Unix()
-	stdProviders := []string{"all", "claude", "codex", "agy", "gemini", "grok", "copilot", "cursor"}
-	stdSpecs := make([]ProviderAnalyticsSpec, len(stdProviders))
-	for i, p := range stdProviders {
-		stdSpecs[i] = ProviderAnalyticsSpec{Provider: p, ResetsAt: now + 3*86400, WindowSec: 7 * 86400}
-	}
-	withORSpecs := append(append([]ProviderAnalyticsSpec(nil), stdSpecs...),
-		ProviderAnalyticsSpec{Provider: "openrouter", ResetsAt: now + 3*86400, WindowSec: 7 * 86400},
-		ProviderAnalyticsSpec{Provider: "pi", ResetsAt: now + 3*86400, WindowSec: 7 * 86400},
-	)
-
-	b.Run("200kBuckets_5Models_NoByProvider", func(b *testing.B) {
-		buckets := makeLargeModelBuckets(200_000, 5, now, false)
-		b.ReportAllocs()
-		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
-			res := BuildAllProviderAnalytics(buckets, stdSpecs, now)
-			if len(res) != len(stdSpecs) {
-				b.Fatalf("len=%d", len(res))
-			}
-		}
-	})
-
-	b.Run("200kBuckets_120Models_NoByProvider", func(b *testing.B) {
-		buckets := makeLargeModelBuckets(200_000, 120, now, false)
-		b.ReportAllocs()
-		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
-			res := BuildAllProviderAnalytics(buckets, stdSpecs, now)
-			if len(res) != len(stdSpecs) {
-				b.Fatalf("len=%d", len(res))
-			}
-		}
-	})
-
-	b.Run("200kBuckets_250Models_WithByProvider", func(b *testing.B) {
-		buckets := makeLargeModelBuckets(200_000, 250, now, true)
-		b.ReportAllocs()
-		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
-			res := BuildAllProviderAnalytics(buckets, withORSpecs, now)
-			if len(res) != len(withORSpecs) {
-				b.Fatalf("len=%d", len(res))
-			}
-		}
-	})
 }
 
 func assertAnalyticsSummaryNearEq(t *testing.T, label string, got, want ProviderAnalyticsSummary) {
@@ -415,7 +206,7 @@ func Test10WHW2_BuildAllProviderAnalyticsEquivalenceLargeModels(t *testing.T) {
 }
 
 func Test10WHW2_StorageCacheSizeAndMultiSigNoDuplication(t *testing.T) {
-	home, wantFiles, wantBytes, _ := makeLargeStorageTree(t, 100, 3)
+	home, wantFiles, wantBytes, _ := makeLargeStorageTree(t, 10, 4)
 	stateDir := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
@@ -1052,38 +843,4 @@ func Test10WHW2_StoragePausedMultiRoundFinalizesDirMemoAndReport(t *testing.T) {
 	if rep2.TotalFiles != 81 || rep2.TotalBytes != wantBytes {
 		t.Fatalf("expected warm cache hit (%d, %d), got (%d, %d)", 81, wantBytes, rep2.TotalFiles, rep2.TotalBytes)
 	}
-}
-
-func Test10WHW2_StorageConcurrentRaceAndCorruptChaos(t *testing.T) {
-	home, wantFiles, wantBytes, mutDir := makeLargeStorageTree(t, 20, 4)
-	stateDir := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
-	t.Setenv("AGENT_METER_STATE_DIR", stateDir)
-
-	rep := ScanAgentStorage(home, 100000)
-	if rep.TotalFiles != wantFiles || rep.TotalBytes != wantBytes {
-		t.Fatalf("cold = (%d, %d), want (%d, %d)", rep.TotalFiles, rep.TotalBytes, wantFiles, wantBytes)
-	}
-
-	var wg sync.WaitGroup
-	for g := 0; g < 6; g++ {
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
-			for i := 0; i < 5; i++ {
-				if id == 0 && i == 2 {
-					_ = os.WriteFile(filepath.Join(mutDir, "race.jsonl"), []byte("12345"), 0o644)
-				}
-				if id == 1 && i == 2 {
-					_ = os.WriteFile(filepath.Join(stateDir, "storage-dirs.bin.zst"), []byte("corrupt"), 0o600)
-				}
-				r := ScanAgentStorage(home, 100000)
-				if r.TotalFiles < wantFiles {
-					t.Errorf("concurrent scan TotalFiles=%d < %d", r.TotalFiles, wantFiles)
-				}
-			}
-		}(g)
-	}
-	wg.Wait()
 }

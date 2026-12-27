@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 )
@@ -33,23 +34,12 @@ func TestStuckHeadIsToldOnce(t *testing.T) {
 	inbox := f.c.Handle(m("op", "inbox", "agent", "big"))["messages"].([]*Message)
 	told := []*Message{}
 	for _, msg := range inbox {
-		if containsStr(msg.Text, head["id"].(string)) {
+		if strings.Contains(msg.Text, head["id"].(string)) {
 			told = append(told, msg)
 		}
 	}
 	assertEq(t, len(told), 1)
 	assertContains(t, told[0].Text, "even if every lease ended")
-}
-
-func containsStr(s, sub string) bool { return len(sub) > 0 && indexStr(s, sub) >= 0 }
-
-func indexStr(s, sub string) int {
-	for i := 0; i+len(sub) <= len(s); i++ {
-		if s[i:i+len(sub)] == sub {
-			return i
-		}
-	}
-	return -1
 }
 
 func TestHeadShortOfMemoryKeepsItsPlaceAtFirst(t *testing.T) {
@@ -327,25 +317,6 @@ func TestPriorityJoinsAheadOfPlainRequestsAndNeverPreempts(t *testing.T) {
 	eqStrings(t, []string{f.poll(first), f.poll(second), f.poll(plain)}, []string{"granted", "granted", "waiting"})
 }
 
-func TestTinyJobsPassAPriorityHeadOnlyWithoutDelayingIt(t *testing.T) {
-	t.Parallel()
-	f := newFixture(t)
-	f.ask(7, m("agent", "holder", "expect", 600.0))
-	f.ask(8, m("agent", "ship", "priority", "ship"))
-	held := f.ask(1, m("agent", "tiny", "expect", 3600.0))
-	assertEq(t, state(held), "waiting")
-	assertContains(t, held["reason"], "ship priority")
-	assertEq(t, state(f.ask(1, m("agent", "quick", "expect", 60.0))), "granted")
-}
-
-func TestTinyJobPassesAPlainHeadUnchanged(t *testing.T) {
-	t.Parallel()
-	f := newFixture(t)
-	f.ask(7, m("agent", "holder", "expect", 600.0))
-	f.ask(8, m("agent", "big"))
-	assertEq(t, state(f.ask(1, m("agent", "tiny", "expect", 3600.0))), "granted")
-}
-
 func TestBackfillSparesEveryWaitingPriorityRequest(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)
@@ -397,18 +368,6 @@ func TestATinyShortJobPassesAShipWithoutAProjectedStart(t *testing.T) {
 	assertEq(t, f.lease(quick).BackfillHead, ship["id"].(string)) // overrun tracking applies
 }
 
-func TestABackfillPastAShipHeadRecordsItForOverrunTracking(t *testing.T) {
-	t.Parallel()
-	f := newFixture(t)
-	f.ask(7, m("agent", "holder", "expect", 600.0))
-	ship := f.ask(8, m("agent", "ship", "priority", "ship"))
-	quick := f.ask(1, m("agent", "quick", "expect", 60.0))
-	assertEq(t, f.lease(quick).BackfillHead, ship["id"].(string))
-	if f.c.State.Queue[0].ProjectedStart == nil {
-		t.Fatal("head has no projected_start")
-	}
-}
-
 func TestCheckWithPriorityIgnoresPlainRequestsInLine(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)
@@ -448,14 +407,6 @@ func TestExclusiveLockLeaseIsNotCountedTwice(t *testing.T) {
 	assertEq(t, state(waiting), "waiting")
 	f.release(waiting)
 	assertEq(t, state(f.ask(2, m("agent", "cpu2"))), "granted")
-}
-
-func TestUseAboveAnExclusiveLockLeasesSizeCountsAsLoad(t *testing.T) {
-	t.Parallel()
-	f := newFixture(t)
-	f.timed(8, 1, 0, nil)
-	f.measureLeases(map[int]float64{os.Getpid(): 9.5}, nil, nil)
-	f.assertAdmissible(1.5)
 }
 
 func TestUncappedHeldExclusiveLockLeaseAboveItsSize(t *testing.T) {

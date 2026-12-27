@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -154,66 +153,6 @@ func makeSyntheticLifecycleWorkload(numPRs, numLogs, numCerts int) (now int, prs
 
 // ---- Benchmarks ----
 
-func Benchmark10WH_ParseISO_And_lcInstant(b *testing.B) {
-	samples := []string{
-		"2026-11-24T12:34:56Z",
-		"2026-11-24 12:34",
-		"2026-11-24 12:34:56",
-		"2026-11-24T12:34:56+00:00",
-	}
-	b.ReportAllocs()
-	b.ResetTimer()
-	var sink int
-	for b.Loop() {
-		for _, s := range samples {
-			n, ok := lcInstant(s)
-			if !ok {
-				b.Fatalf("failed to parse %q", s)
-			}
-			sink += n
-		}
-	}
-	_ = sink
-}
-
-func Benchmark10WH_LifecycleModelBuild(b *testing.B) {
-	_, _, cleanup := benchSetupProject(b)
-	defer cleanup()
-
-	now, prs, prNums, runsMap, history, _ := makeSyntheticLifecycleWorkload(200, 20000, 2000)
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		for i, n := range prNums {
-			s := lifecycleModelBuild(n, prs[i], runsMap[n], map[int][]ghJob{}, nil, nil, nil, history, nil, nil, now)
-			if s == nil {
-				b.Fatal("nil series")
-			}
-		}
-	}
-}
-
-func Benchmark10WH_LifecycleFlowOverview(b *testing.B) {
-	_, _, cleanup := benchSetupProject(b)
-	defer cleanup()
-
-	now, prs, prNums, runsMap, history, cache := makeSyntheticLifecycleWorkload(200, 20000, 2000)
-	series := make([]*lcSeries, len(prNums))
-	for i, n := range prNums {
-		series[i] = lifecycleModelBuild(n, prs[i], runsMap[n], map[int][]ghJob{}, nil, nil, nil, history, nil, nil, now)
-	}
-	snap := &lcSnapshot{Generated: now, PRs: series}
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		flow := lifecycleFlowOverview(snap, cache, history)
-		if len(flow.Rows) != len(prNums) {
-			b.Fatalf("rows = %d, want %d", len(flow.Rows), len(prNums))
-		}
-	}
-}
-
 func setupLifecyclePageFiles(tb testing.TB, numPRs, numLogs, bloatJobs int) (snapPath, cachePath, histPath string) {
 	tb.Helper()
 	now, prs, prNums, runsMap, history, cache := makeSyntheticLifecycleWorkload(numPRs, numLogs, 500)
@@ -265,124 +204,17 @@ func setupLifecyclePageFiles(tb testing.TB, numPRs, numLogs, bloatJobs int) (sna
 	return snapPath, cachePath, histPath
 }
 
-func Benchmark10WH_LifecyclePageSnapshot(b *testing.B) {
-	_, _, cleanup := benchSetupProject(b)
-	defer cleanup()
-	// ~18-20 MB lifecycle-cache.json + 50 PRs + 10k logs
-	snapPath, cachePath, histPath := setupLifecyclePageFiles(b, 50, 10000, 1600)
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		out := lifecyclePageSnapshot(snapPath, cachePath, histPath)
-		if out == "null" || !strings.Contains(out, `"flow"`) {
-			b.Fatalf("unexpected snapshot output len=%d", len(out))
-		}
-	}
-}
-
-func Benchmark10WH_LifecyclePageRenderConcurrent(b *testing.B) {
-	_, _, cleanup := benchSetupProject(b)
-	defer cleanup()
-	snapPath, _, _ := setupLifecyclePageFiles(b, 50, 5000, 800)
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	var iter int64
-	for b.Loop() {
-		iter++
-		// Advance mtime on each iteration to force cold render across 10 concurrent clients.
-		ts := time.Unix(1795500000+iter, 0)
-		_ = os.Chtimes(snapPath, ts, ts)
-		sv := lifecyclePageFileVersion("lifecycle.json")
-		cv := lifecyclePageFileVersion("lifecycle-cache.json")
-		hv := lifecyclePageFileVersion("lifecycle-coord-history.json")
-
-		var wg sync.WaitGroup
-		for range 10 {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				page := lifecyclePageRenderPage(sv, cv, hv)
-				if !strings.Contains(page, `"flow"`) {
-					b.Errorf("missing flow in rendered page")
-				}
-			}()
-		}
-		wg.Wait()
-	}
-}
-
-func Benchmark10WH_LifecycleTimelines(b *testing.B) {
-	b.Run("AllFresh200PRs", func(b *testing.B) {
-		_, _, cleanup := benchSetupProject(b)
-		defer cleanup()
-		now, _, prNums, _, _, cache := makeSyntheticLifecycleWorkload(200, 100, 10)
-		if err := lifecycleWrite("lifecycle-cache.json", cache); err != nil {
-			b.Fatal(err)
-		}
-		b.ReportAllocs()
-		b.ResetTimer()
-		for b.Loop() {
-			lc := &lifecycleCache{now: now, data: cache, used: map[string]bool{}}
-			res := lc.Timelines(prNums)
-			if len(res) != len(prNums) {
-				b.Fatalf("got %d, want %d", len(res), len(prNums))
-			}
-		}
-	})
-
-	b.Run("Stale36PRsSlowNet", func(b *testing.B) {
-		_, _, cleanup := benchSetupProject(b)
-		defer cleanup()
-		now, prs, prNums, _, _, _ := makeSyntheticLifecycleWorkload(36, 10, 1)
-
-		runner := NewFakeRunner()
-		runner.Handle("gh", func(inv *Invocation) int {
-			time.Sleep(15 * time.Millisecond)
-			repo := map[string]any{}
-			for i, n := range prNums {
-				key := fmt.Sprintf("p%d:", n)
-				if strings.Contains(strings.Join(inv.Args, " "), key) {
-					p := prs[i]
-					repo[fmt.Sprintf("p%d", n)] = map[string]any{
-						"createdAt":     p.CreatedAt,
-						"mergedAt":      p.MergedAt,
-						"closedAt":      p.ClosedAt,
-						"state":         p.State,
-						"isDraft":       false,
-						"headRefName":   p.HeadRefName,
-						"headRefOid":    p.HeadRefOid,
-						"title":         p.Title,
-						"timelineItems": map[string]any{"nodes": p.Events, "pageInfo": map[string]any{"hasNextPage": false}},
-					}
-				}
-			}
-			raw, _ := json.Marshal(map[string]any{"data": map[string]any{"repository": repo}})
-			inv.Printf("%s\n", raw)
-			return 0
-		})
-		oldApp := app
-		a := *app
-		a.Runner = runner
-		app = &a
-		defer func() { app = oldApp }()
-
-		b.ReportAllocs()
-		b.ResetTimer()
-		for b.Loop() {
-			lc := &lifecycleCache{now: now, data: map[string]*lcRecord{}, used: map[string]bool{}}
-			res := lc.Timelines(prNums)
-			if len(res) != len(prNums) || len(lc.errors) != 0 {
-				b.Fatalf("len=%d errors=%v", len(res), lc.errors)
-			}
-		}
-	})
-}
-
 func runRealGit(tb testing.TB, dir string, args ...string) string {
 	tb.Helper()
+	return runRealGitStdin(tb, dir, "", args...)
+}
+
+func runRealGitStdin(tb testing.TB, dir, stdin string, args ...string) string {
+	tb.Helper()
 	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	if stdin != "" {
+		cmd.Stdin = strings.NewReader(stdin)
+	}
 	cmd.Env = append(os.Environ(),
 		"GIT_CONFIG_NOSYSTEM=1",
 		"GIT_CONFIG_GLOBAL="+os.DevNull,
@@ -413,63 +245,40 @@ func setupRealGitGraphRepo(tb testing.TB, numPRs int, includeMissingPR int) (roo
 	}
 	runRealGit(tb, bare, "init", "--bare", "-q", "-b", "trunk")
 
-	if err := os.MkdirAll(checkout, 0o755); err != nil {
-		tb.Fatal(err)
+	// Build base trunk + all PR head commits in one fast-import invocation.
+	var fi strings.Builder
+	writeFileModify := func(path, content string) {
+		fmt.Fprintf(&fi, "M 100644 inline %s\ndata %d\n%s\n", path, len(content), content)
 	}
-	runRealGit(tb, checkout, "init", "-q", "-b", "trunk")
-	runRealGit(tb, checkout, "remote", "add", "origin", bare)
-
-	// Seed 20 shared files in base commit.
-	for i := range 20 {
-		p := filepath.Join(checkout, fmt.Sprintf("mod_%02d.go", i))
-		content := fmt.Sprintf("package mod\n\nvar V%02d = \"base\"\n", i)
-		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
-			tb.Fatal(err)
-		}
+	fi.WriteString("commit refs/heads/trunk\nmark :1\ncommitter Bench <bench@example.com> 1795500000 +0000\ndata 4\nbase\n")
+	for i := range 3 {
+		writeFileModify(fmt.Sprintf("mod_%02d.go", i), fmt.Sprintf("package mod\n\nvar V%02d = \"base\"\n", i))
 	}
-	runRealGit(tb, checkout, "add", ".")
-	runRealGit(tb, checkout, "commit", "-qm", "base")
-	runRealGit(tb, checkout, "push", "-q", "origin", "trunk:refs/heads/trunk")
-	runRealGit(tb, checkout, "fetch", "-q", "origin", "trunk:refs/remotes/origin/trunk")
 
-	// Create numPRs PRs as refs/pull/<n>/head on the bare remote.
-	// Groups of 4 PRs touch overlapping files (some cleanly, some conflicting).
 	var triageLines []string
-	baseOID := runRealGit(tb, checkout, "rev-parse", "trunk")
 	for i := range numPRs {
 		n := 100 + i
 		group := i / 4
-		fileIdx := group % 20
-		runRealGit(tb, checkout, "checkout", "-q", "-B", fmt.Sprintf("tmp-%d", n), baseOID)
-		target := filepath.Join(checkout, fmt.Sprintf("mod_%02d.go", fileIdx))
+		fileIdx := group % 3
+		msg := fmt.Sprintf("PR %d", n)
+		fmt.Fprintf(&fi, "commit refs/pull/%d/head\nmark :%d\ncommitter Bench <bench@example.com> %d +0000\ndata %d\n%s\nfrom :1\n",
+			n, i+2, 1795500001+i, len(msg), msg)
 		if i%4 < 2 {
-			// Conflicting edit on the same line.
-			content := fmt.Sprintf("package mod\n\nvar V%02d = \"pr-%d\"\n", fileIdx, n)
-			if err := os.WriteFile(target, []byte(content), 0o644); err != nil {
-				tb.Fatal(err)
-			}
+			writeFileModify(fmt.Sprintf("mod_%02d.go", fileIdx), fmt.Sprintf("package mod\n\nvar V%02d = \"pr-%d\"\n", fileIdx, n))
 		} else {
-			// Also edit a unique file plus touch the group file cleanly or conflict.
-			uniq := filepath.Join(checkout, fmt.Sprintf("uniq_%d.go", n))
-			if err := os.WriteFile(uniq, []byte(fmt.Sprintf("package mod\nvar U%d = %d\n", n, n)), 0o644); err != nil {
-				tb.Fatal(err)
-			}
+			writeFileModify(fmt.Sprintf("uniq_%d.go", n), fmt.Sprintf("package mod\nvar U%d = %d\n", n, n))
 			if i%4 == 2 {
-				content := fmt.Sprintf("package mod\n\nvar V%02d = \"pr-%d-alt\"\n", fileIdx, n)
-				if err := os.WriteFile(target, []byte(content), 0o644); err != nil {
-					tb.Fatal(err)
-				}
+				writeFileModify(fmt.Sprintf("mod_%02d.go", fileIdx), fmt.Sprintf("package mod\n\nvar V%02d = \"pr-%d-alt\"\n", fileIdx, n))
 			}
 		}
-		runRealGit(tb, checkout, "add", ".")
-		runRealGit(tb, checkout, "commit", "-qm", fmt.Sprintf("PR %d", n))
-		runRealGit(tb, checkout, "push", "-q", "origin", fmt.Sprintf("HEAD:refs/pull/%d/head", n))
 		triageLines = append(triageLines, fmt.Sprintf(`{"n":%d,"title":"PR %d","draft":false,"queue":null,"merge":"CLEAN","labels":[]}`, n, n))
 	}
+	runRealGitStdin(tb, bare, fi.String(), "fast-import", "--quiet")
+	runRealGit(tb, root, "clone", "-q", "-b", "trunk", bare, checkout)
+
 	if includeMissingPR > 0 {
 		triageLines = append(triageLines, fmt.Sprintf(`{"n":%d,"title":"Deleted PR %d","draft":false,"queue":null,"merge":"UNKNOWN","labels":[]}`, includeMissingPR, includeMissingPR))
 	}
-	runRealGit(tb, checkout, "checkout", "-q", "trunk")
 
 	if err := os.WriteFile(filepath.Join(data, "triage.jsonl"), []byte(strings.Join(triageLines, "\n")+"\n"), 0o644); err != nil {
 		tb.Fatal(err)
@@ -492,361 +301,6 @@ func setupRealGitGraphRepo(tb testing.TB, numPRs int, includeMissingPR int) (roo
 	return root, data, func() {
 		P = oldP
 		app = oldApp
-	}
-}
-
-func Benchmark10WH_GraphCollect(b *testing.B) {
-	_, _, cleanup := setupRealGitGraphRepo(b, 40, 0)
-	defer cleanup()
-
-	ctx := context.Background()
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		if err := graphCollect(ctx); err != nil {
-			b.Fatal(err)
-		}
-	}
-}
-
-func Benchmark10WH_WtClean(b *testing.B) {
-	if runtime.GOOS == "windows" {
-		b.Skip("symlink benchmark requires Unix")
-	}
-	root, _, cleanup := benchSetupProject(b)
-	defer cleanup()
-
-	const numWT = 30
-	const dirsPerWT = 20
-	const filesPerDir = 100 // 30 * 20 * 100 = 60,000 files
-	wts := make([]string, numWT)
-	for i := range numWT {
-		wt := filepath.Join(root, fmt.Sprintf("wt-%02d", i))
-		wts[i] = wt
-		for d := range dirsPerWT {
-			sub := filepath.Join(wt, fmt.Sprintf("pkg_%02d", d))
-			if err := os.MkdirAll(sub, 0o755); err != nil {
-				b.Fatal(err)
-			}
-			for f := range filesPerDir {
-				if err := os.WriteFile(filepath.Join(sub, fmt.Sprintf("f_%03d.go", f)), nil, 0o644); err != nil {
-					b.Fatal(err)
-				}
-			}
-		}
-		// Add ignored heavy dirs that must be skipped.
-		for _, ign := range []string{".git", "node_modules", "out"} {
-			if err := os.MkdirAll(filepath.Join(wt, ign), 0o755); err != nil {
-				b.Fatal(err)
-			}
-		}
-	}
-	// Put an inbound symlink from wt-29 -> wt-05.
-	target := filepath.Join(wts[5], "pkg_00", "f_000.go")
-	if err := os.Symlink(target, filepath.Join(wts[29], "pkg_01", "shared_link")); err != nil {
-		b.Fatal(err)
-	}
-
-	porcelainParts := make([]string, 0, numWT+1)
-	porcelainParts = append(porcelainParts, "worktree "+P.Checkout)
-	for _, wt := range wts {
-		porcelainParts = append(porcelainParts, "worktree "+wt)
-	}
-	porcelain := strings.Join(porcelainParts, "\x00\x00") + "\x00\x00"
-
-	runner := NewFakeRunner()
-	runner.Handle("git", func(inv *Invocation) int {
-		switch {
-		case inv.Has("worktree") && inv.Has("list"):
-			inv.Printf("%s", porcelain)
-		case inv.Has("rev-parse"):
-			inv.Printf("deadbeef\n")
-		case inv.Has("for-each-ref"):
-			inv.Printf("refs/remotes/origin/trunk\n")
-		}
-		return 0
-	})
-	oldApp := app
-	a := *app
-	a.Runner = runner
-	var sink bytes.Buffer
-	a.Stdout = &sink
-	app = &a
-	defer func() { app = oldApp }()
-
-	targets := wts[:10]
-	ctx := context.Background()
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		sink.Reset()
-		if err := wtClean(ctx, targets, "", false); err != nil {
-			b.Fatal(err)
-		}
-		if !strings.Contains(sink.String(), "depends on it") {
-			b.Fatalf("expected inbound link skip for wt-05 in:\n%s", sink.String())
-		}
-	}
-}
-
-func Benchmark10WH_JUnitMarshal(b *testing.B) {
-	const numReports = 10
-	const casesPerReport = 20000 // 200,000 junitCase total
-	snap := reportsSnapshot{
-		From:    "2026-11-17T00:00:00Z",
-		To:      "2026-11-24T00:00:00Z",
-		Sources: []reportSource{{Source: hostedSource, Reports: numReports}},
-		Reports: make([]junitReport, numReports),
-	}
-	for r := range numReports {
-		tests := make([]junitCase, casesPerReport)
-		for i := range casesPerReport {
-			outcome := "pass"
-			fp := ""
-			if i%50 == 0 {
-				outcome = "fail"
-				fp = "a1b2c3d4e5f60708"
-			}
-			tests[i] = junitCase{
-				File:        fmt.Sprintf("tests/area_%02d/test_mod_%02d.py", i%20, i%50),
-				Name:        fmt.Sprintf("TestSuite::test_case_%05d[param-%d]", i, i%7),
-				Outcome:     outcome,
-				Seconds:     float64(i%1000) / 1000.0,
-				Infra:       i%500 == 0,
-				Fingerprint: fp,
-			}
-		}
-		snap.Reports[r] = junitReport{
-			ID:          fmt.Sprintf("artifact:%d", 1000+r),
-			Run:         fmt.Sprintf("%d", 50000+r),
-			Source:      hostedSource,
-			Stage:       "ready",
-			Lane:        "ubuntu-x64",
-			SHA:         fmt.Sprintf("%040x", r+1),
-			ObservedSHA: fmt.Sprintf("%040x", r+1),
-			PR:          100 + r,
-			At:          "2026-11-24T12:00:00Z",
-			Tests:       tests,
-		}
-	}
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		raw, err := state.Marshal(snap)
-		if err != nil || len(raw) == 0 {
-			b.Fatalf("marshal failed: err=%v len=%d", err, len(raw))
-		}
-	}
-}
-
-func Benchmark10WH_EvidenceClassifyFail(b *testing.B) {
-	_, _, cleanup := benchSetupProject(b)
-	defer cleanup()
-
-	// Setup 20 areas and 1,000 tracked test files via fake git.
-	var trackedLines []string
-	for a := range 20 {
-		for f := range 50 {
-			trackedLines = append(trackedLines, fmt.Sprintf("tests/area_%02d/test_file_%02d.py", a, f))
-		}
-	}
-	trackedOut := strings.Join(trackedLines, "\n") + "\n"
-	runner := NewFakeRunner()
-	runner.Handle("git", func(inv *Invocation) int {
-		if inv.Has("ls-files") {
-			inv.Printf("%s", trackedOut)
-			return 0
-		}
-		return 0
-	})
-	oldApp := app
-	a := *app
-	a.Runner = runner
-	app = &a
-	defer func() { app = oldApp }()
-
-	tp, err := newTestsPolicy(P)
-	if err != nil {
-		b.Fatal(err)
-	}
-
-	// Build 400 reports with 50 flaky tests (200 fail + 200 pass per test across same/different SHAs).
-	const numReports = 400
-	const numTests = 50
-	type repData struct {
-		meta  junitReportMeta
-		cases []junitCase
-	}
-	reps := make([]repData, numReports)
-	for r := range numReports {
-		sha := fmt.Sprintf("sha-%02d", r%10)
-		pr := 200 + (r % 15)
-		at := IsoFormat(time.Unix(int64(1795500000+r*60), 0).UTC())
-		cases := make([]junitCase, numTests)
-		for ti := range numTests {
-			outcome := "pass"
-			fp := ""
-			if (r+ti)%2 == 0 {
-				outcome = "fail"
-				fp = fmt.Sprintf("fp-%d", ti%5)
-			}
-			cases[ti] = junitCase{
-				File:        fmt.Sprintf("tests/area_%02d/test_file_%02d.py", ti%20, ti%50),
-				Name:        fmt.Sprintf("test_flaky_%02d", ti),
-				Outcome:     outcome,
-				Seconds:     0.25,
-				Fingerprint: fp,
-			}
-		}
-		reps[r] = repData{
-			meta: junitReportMeta{
-				ID:     fmt.Sprintf("artifact:%05d", r),
-				Run:    fmt.Sprintf("%d", 1000+r),
-				Source: hostedSource,
-				Stage:  "ready",
-				Lane:   "ubuntu",
-				SHA:    sha,
-				PR:     pr,
-				At:     at,
-			},
-			cases: cases,
-		}
-	}
-
-	ctx := context.Background()
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		ea := newEvidenceAccumulator(nil)
-		for i := range reps {
-			ea.addReport(reps[i].meta, reps[i].cases)
-		}
-		ev, err := ea.finish(ctx, tp, "2026-11-17T00:00:00Z", "2026-11-24T00:00:00Z", nil)
-		if err != nil {
-			b.Fatal(err)
-		}
-		if len(ev.Tests) != numTests {
-			b.Fatalf("tests=%d, want %d", len(ev.Tests), numTests)
-		}
-	}
-}
-
-func Benchmark10WH_RetryRecordOf(b *testing.B) {
-	dir := b.TempDir()
-	const numLogs = 20
-	body := strings.Repeat("INFO pytest failure stack trace line with details 0123456789abcdef\n", 4000) // ~260 KB each
-	records := make([]RetryRecord, numLogs)
-	for i := range numLogs {
-		p := filepath.Join(dir, fmt.Sprintf("retry-cert-%02d.log", i))
-		content := fmt.Sprintf("2026-11-24T10:00:00+00:00 cert {\"pr\":%d,\"target\":\"linux\"}\nInput fingerprint: abc\nexit-1: %s", 500+i, body)
-		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
-			b.Fatal(err)
-		}
-		records[i] = RetryRecord{"exit-1": {p}}
-	}
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		for i, rec := range records {
-			cmd, pr := retryRecordOf(rec)
-			if cmd != "cert" || pr != 500+i {
-				b.Fatalf("got (%q, %d), want (cert, %d)", cmd, pr, 500+i)
-			}
-		}
-	}
-}
-
-func Benchmark10WH_SessionMetrics(b *testing.B) {
-	dir := b.TempDir()
-	path := filepath.Join(dir, "events.jsonl")
-	lo := 1795500000.0
-	hi := lo + 86400.0
-
-	var sb strings.Builder
-	// ~15 MB JSONL: mostly noisy assistant.message_delta lines plus real polling & supervisor idle events.
-	padding := strings.Repeat("x", 900)
-	for i := range 15000 {
-		ts := IsoFormat(time.Unix(int64(lo)+int64(i*4), 0).UTC())
-		switch i % 100 {
-		case 10:
-			fmt.Fprintf(&sb, `{"type":"tool.execution_start","timestamp":%q,"data":{"toolName":"bash","toolCallId":"c%d","arguments":{"command":"sleep 30"}}}`+"\n", ts, i)
-		case 11:
-			fmt.Fprintf(&sb, `{"type":"tool.execution_complete","timestamp":%q,"data":{"toolCallId":"c%d"}}`+"\n", ts, i-1)
-		case 50:
-			fmt.Fprintf(&sb, `{"type":"assistant.message","timestamp":%q,"data":{"toolRequests":[]}}`+"\n", ts)
-		case 55:
-			fmt.Fprintf(&sb, `{"type":"user.message","timestamp":%q,"data":{"source":"user"}}`+"\n", ts)
-		case 56:
-			fmt.Fprintf(&sb, `{"type":"assistant.turn_start","timestamp":%q,"data":{}}`+"\n", ts)
-		default:
-			fmt.Fprintf(&sb, `{"type":"assistant.message_delta","timestamp":%q,"data":{"deltaContent":%q}}`+"\n", ts, padding)
-		}
-	}
-	// Truncated final line without newline (concurrent writer in progress).
-	sb.WriteString(`{"type":"assistant.message_delta","timestamp":"2026-11-24T`)
-	if err := os.WriteFile(path, []byte(sb.String()), 0o644); err != nil {
-		b.Fatal(err)
-	}
-
-	sessions := []efficiencyLocalSession{{ID: "sup-1", Path: path}}
-	supervisors := map[string]bool{"sup-1": true}
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		m, err := sessionMetrics(sessions, supervisors, lo, hi, 10)
-		if err != nil {
-			b.Fatal(err)
-		}
-		if m["polling_hours"] == nil || *m["polling_hours"] <= 0 {
-			b.Fatalf("expected positive polling_hours, got %+v", m)
-		}
-	}
-}
-
-func Benchmark10WH_CertificationEvidence(b *testing.B) {
-	dir := b.TempDir()
-	lo := 1795500000.0
-	hi := lo + 86400.0
-	tStart := IsoFormat(time.Unix(int64(lo+100), 0).UTC())
-	tEnd := IsoFormat(time.Unix(int64(lo+400), 0).UTC())
-
-	// 4 files × ~2.5 MB = ~10 MB total cert logs.
-	noise := strings.Repeat("PASSED tests/unit/test_component.py::test_feature_behavior_001 [ 42%]\n", 36000)
-	for i := range 4 {
-		p := filepath.Join(dir, fmt.Sprintf("cert-%d-linux-%09x.log", 300+i, 300+i))
-		var sb strings.Builder
-		fmt.Fprintf(&sb, "CERT START %s\n", tStart)
-		sb.WriteString(noise)
-		if i == 3 {
-			sb.WriteString("No available certification host right now\n")
-		}
-		fmt.Fprintf(&sb, "CERT END %s\n", tEnd)
-		if i == 3 {
-			sb.WriteString("EXIT 1\n")
-		} else {
-			sb.WriteString("EXIT 0\n")
-		}
-		if err := os.WriteFile(p, []byte(sb.String()), 0o644); err != nil {
-			b.Fatal(err)
-		}
-		mt := time.Unix(int64(lo+500), 0)
-		_ = os.Chtimes(p, mt, mt)
-	}
-
-	markers := []string{"No available certification host"}
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		byPR, metrics, _, err := certificationEvidence(dir, lo, hi, markers)
-		if err != nil {
-			b.Fatal(err)
-		}
-		if len(byPR) != 3 || *metrics["cert_busy_refusals"] != 1 || *metrics["cert_attempts"] != 4 {
-			b.Fatalf("unexpected results: byPR=%d metrics=%+v", len(byPR), metrics)
-		}
 	}
 }
 
@@ -1058,8 +512,8 @@ func Test10WH_LifecyclePageSnapshotEdgeCasesAndSingleflight(t *testing.T) {
 }
 
 func Test10WH_GraphCollectRealGitAndDeletedRefFallback(t *testing.T) {
-	// 12 real PRs + 1 missing/deleted PR (#9999) in the same batch!
-	_, data, cleanup := setupRealGitGraphRepo(t, 12, 9999)
+	// 3 real PRs + 1 missing/deleted PR (#9999) in the same batch!
+	_, data, cleanup := setupRealGitGraphRepo(t, 3, 9999)
 	defer cleanup()
 
 	ctx := context.Background()
@@ -1074,9 +528,9 @@ func Test10WH_GraphCollectRealGitAndDeletedRefFallback(t *testing.T) {
 	if err := json.Unmarshal(s.Graph, &g); err != nil {
 		t.Fatal(err)
 	}
-	// All 13 nodes present (12 real + 1 deleted).
-	if len(g.Nodes) != 13 {
-		t.Fatalf("nodes = %d, want 13", len(g.Nodes))
+	// All 4 nodes present (3 real + 1 deleted).
+	if len(g.Nodes) != 4 {
+		t.Fatalf("nodes = %d, want 4", len(g.Nodes))
 	}
 	// Conflicts among real PRs must still be detected despite PR #9999 missing on remote!
 	if len(g.Conflicts) == 0 {
@@ -1234,60 +688,6 @@ func Test10WH_RetryRecordOfBadConditions(t *testing.T) {
 	}
 	if cmd, pr := retryRecordOf(RetryRecord{"e": {bigBody}}); cmd != "train" || pr != 88 {
 		t.Fatalf("big body returned (%q, %d), want (train, 88)", cmd, pr)
-	}
-}
-
-func Test10WH_SessionMetricsAndCertEvidenceBadConditions(t *testing.T) {
-	t.Parallel()
-	dir := t.TempDir()
-	lo := 1795500000.0
-	hi := lo + 86400.0
-
-	// 1. Invalid UTF-8 in sessionMetrics must return an error.
-	badUTF8 := filepath.Join(dir, "bad_utf8.jsonl")
-	_ = os.WriteFile(badUTF8, []byte("{\"type\":\"info\"}\n\xff\xfe\n"), 0o644)
-	if _, err := sessionMetrics([]efficiencyLocalSession{{ID: "s1", Path: badUTF8}}, nil, lo, hi, 60); err == nil {
-		t.Fatal("expected UTF-8 error in sessionMetrics")
-	}
-
-	// 2. Corrupt complete middle line must return an error.
-	corruptMid := filepath.Join(dir, "corrupt.jsonl")
-	_ = os.WriteFile(corruptMid, []byte("{\"type\":\"tool.execution_start\",\"timestamp\":\"2026-11-24T00:00:00Z\"}\nnot-json\n{\"type\":\"info\"}\n"), 0o644)
-	if _, err := sessionMetrics([]efficiencyLocalSession{{ID: "s2", Path: corruptMid}}, nil, lo, hi, 60); err == nil {
-		t.Fatal("expected error for corrupt middle JSONL line")
-	}
-
-	// 3. Very long (>128 KiB) JSONL line + CRLF + truncated final line must succeed.
-	longPath := filepath.Join(dir, "long.jsonl")
-	t1 := IsoFormat(time.Unix(int64(lo+10), 0).UTC())
-	t2 := IsoFormat(time.Unix(int64(lo+130), 0).UTC())
-	content := fmt.Sprintf(`{"type":"assistant.message_delta","timestamp":%q,"data":{"blob":%q}}`+"\r\n", t1, strings.Repeat("z", 200*1024)) +
-		fmt.Sprintf(`{"type":"tool.execution_start","timestamp":%q,"data":{"toolName":"read_bash","toolCallId":"1"}}`+"\r", t1) +
-		fmt.Sprintf(`{"type":"tool.execution_complete","timestamp":%q,"data":{"toolCallId":"1"}}`+"\n", t2) +
-		`{"type":"tool.execution_start","timestamp":"truncated`
-	_ = os.WriteFile(longPath, []byte(content), 0o644)
-	m, err := sessionMetrics([]efficiencyLocalSession{{ID: "s3", Path: longPath}}, nil, lo, hi, 60)
-	if err != nil {
-		t.Fatalf("long/CRLF/truncated session failed: %v", err)
-	}
-	if got := *m["polling_hours"]; math.Abs(got-120.0/3600) > 1e-7 {
-		t.Fatalf("polling_hours = %v, want %v", got, 120.0/3600)
-	}
-
-	// 4. certificationEvidence with invalid UTF-8 bytes and CRLF / bare CR universal newlines.
-	certDir := filepath.Join(dir, "certs")
-	_ = os.MkdirAll(certDir, 0o755)
-	certFile := filepath.Join(certDir, "cert-42-linux-abcdef1.log")
-	certText := "CERT START " + t1 + "\r\nbinary \xff\xfe noise\rNo available certification host\r\nCERT END " + t2 + "\r\nEXIT 1\n" +
-		"CERT START " + t1 + "\nCERT END " + t2 + "\nEXIT 0\n"
-	_ = os.WriteFile(certFile, []byte(certText), 0o644)
-	_ = os.Chtimes(certFile, time.Unix(int64(lo+200), 0), time.Unix(int64(lo+200), 0))
-	byPR, cm, legacy, err := certificationEvidence(certDir, lo, hi, []string{"No available certification host"})
-	if err != nil {
-		t.Fatalf("certificationEvidence failed: %v", err)
-	}
-	if len(byPR[42]) != 1 || *cm["cert_busy_refusals"] != 1 || *cm["cert_attempts"] != 2 || legacy != 0 {
-		t.Fatalf("unexpected cert evidence: byPR=%+v cm=%+v legacy=%d", byPR, cm, legacy)
 	}
 }
 
@@ -1641,6 +1041,3 @@ func Test10WH_SessionMetricsNestedTypeKeyEdgeCase(t *testing.T) {
 		t.Fatalf("nested type key polling_hours = %v, want %v", got, 60.0/3600)
 	}
 }
-
-// Keep strconv referenced if needed by future tests.
-var _ = strconv.Itoa

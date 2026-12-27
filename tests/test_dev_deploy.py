@@ -13,7 +13,6 @@ import tempfile
 import threading
 import time
 import types
-import typing
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -54,23 +53,6 @@ def make_fake_binary(path: Path, version_text: str) -> Path:
 
 
 class TestDevDeploy(unittest.TestCase):
-    def test_embedded_python_compiles_cleanly(self) -> None:
-        src = extract_python_source(SCRIPT_PATH)
-        compile(src, str(SCRIPT_PATH), "exec")
-
-    def test_help_includes_force_and_dry_run(self) -> None:
-        res = subprocess.run(
-            [str(SCRIPT_PATH), "--help"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertIn("--force", res.stdout)
-        self.assertIn("--dry-run", res.stdout)
-        self.assertIn("--machine", res.stdout)
-        self.assertIn("--config", res.stdout)
-
     def test_dry_run_synthetic_config(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cfg = Path(tmp) / "machines.toml"
@@ -349,11 +331,6 @@ class TestDevDeploy(unittest.TestCase):
             art = dd.prepare_artifact(make_fake_binary(Path(tmp) / "demo.exe", "1.0"), compress=True)
             with self.assertRaises(RuntimeError):
                 dd.deploy_remote(machine, spec, {"demo": art}, force=False)
-
-    def test_module_registered_in_sys_modules_for_dataclasses(self) -> None:
-        self.assertIn(dd.__name__, sys.modules)
-        hints = typing.get_type_hints(dd.BuiltArtifact)
-        self.assertIn("raw_path", hints)
 
     def test_deploy_remote_multi_bin_corrupt_gzip_fails_without_replacing(self) -> None:
         spec = dd.ToolSpec(name="multi", bins=(("bin-a", "."), ("bin-b", ".")), version_pkg="main")

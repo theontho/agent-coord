@@ -480,6 +480,10 @@ func startTestService(t *testing.T) string {
 		t.Skip("Unix socket service test")
 	}
 	probe := newCoordinator(filepath.Join(t.TempDir(), "state.json"), Options{})
+	t.Cleanup(func() {
+		probe.signalWG.Wait()
+		probe.Flush()
+	})
 	if probe.Handle(map[string]any{"op": "ping"})["pid"] == nil {
 		t.Skip("coordinator not implemented yet (stub)")
 	}

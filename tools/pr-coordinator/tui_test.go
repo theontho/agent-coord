@@ -902,40 +902,35 @@ func TestTuiCLIWiringAutoDiscoveryAndReadOnly(t *testing.T) {
 
 func TestTuiReviewFindingsFixes(t *testing.T) {
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	c, proj := buildRichTuiFixture(t)
 
-	t.Run("UnknownActivityProbeNotIdle", func(t *testing.T) {
-		c, proj := buildRichTuiFixture(t)
-		st, err := state.Load(c.DataPath("state.json"))
-		if err != nil {
-			t.Fatal(err)
+	t.Run("HelpRendersOverFullScreenPRView", func(t *testing.T) {
+		m := newTuiModel(proj, false, []string{proj.Name}, tuiFlags{tab: "prs"})
+		m.snap = tuiLoadLocalSnapshot(proj, false, now)
+		m.openPRView(m.snap.prs[0])
+
+		m.handleKey(tuiKeyEvent{kind: keyChar, ch: '?'})
+		if !m.showHelp || !m.prViewOpen {
+			t.Fatalf("expected showHelp=true and prViewOpen=true, got %v/%v", m.showHelp, m.prViewOpen)
 		}
-		unknownAct := false
-		st.Certs = nil
-		st.Hosts["win-node-02"] = &state.Host{
-			Reachable:     true,
-			ActivityKnown: &unknownAct,
-			Summary:       "agent-coord unreachable; fallback probe only",
+		helpFrame := stripANSI(m.renderFrame(100, 28, false))
+		assertFrameGeometry(t, "help over prview", helpFrame, 100, 28)
+		if !strings.Contains(helpFrame, "pr-coord TUI Help") {
+			t.Fatalf("expected Help overlay over PR view, got:\n%s", helpFrame)
 		}
-		if err := state.Save(c.DataPath("state.json"), st); err != nil {
-			t.Fatal(err)
+
+		// Esc closes Help and returns straight back to the PR view.
+		m.handleKey(tuiKeyEvent{kind: keyEsc})
+		if m.showHelp || !m.prViewOpen {
+			t.Fatalf("Esc from Help should return to PR view: showHelp=%v prViewOpen=%v", m.showHelp, m.prViewOpen)
 		}
-		snap := tuiLoadLocalSnapshot(proj, false, now)
-		found := false
-		for _, h := range snap.hosts {
-			if h.Key == "win-node-02" {
-				found = true
-				if h.Status != "unknown" {
-					t.Fatalf("win-node-02 with ActivityKnown=false got status %q, want unknown", h.Status)
-				}
-			}
-		}
-		if !found {
-			t.Fatal("win-node-02 missing from hosts")
+		prFrame := stripANSI(m.renderFrame(100, 28, false))
+		if !strings.Contains(prFrame, "Certification & Checks") {
+			t.Fatalf("expected PR view after closing Help, got:\n%s", prFrame)
 		}
 	})
 
 	t.Run("PreserveSelectedLogPathAcrossRediscovery", func(t *testing.T) {
-		_, proj := buildRichTuiFixture(t)
 		m := newTuiModel(proj, false, []string{proj.Name}, tuiFlags{tab: "prs"})
 		m.snap = tuiLoadLocalSnapshot(proj, false, now)
 		m.openPRView(m.snap.prs[0])
@@ -965,8 +960,39 @@ func TestTuiReviewFindingsFixes(t *testing.T) {
 		}
 	})
 
+	t.Run("RedactBaseBranchAndPreserveSHAMatchAtPrivacy2", func(t *testing.T) {
+		cfgText := strings.Replace(c.ReadFile(c.Config), `base_branch = "main"`, `base_branch = "release/customer-secret"`, 1)
+		c.WriteConfig(cfgText)
+		proj2, err := NewProject(c.Project, ProjectOpts{ConfigFile: c.Config, DataDir: c.Data, Required: true, ReadConfig: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := newTuiModel(proj2, false, []string{proj2.Name}, tuiFlags{tab: "overview"})
+		m.snap = tuiLoadLocalSnapshot(proj2, false, now)
+
+		for _, lvl := range []int{1, 2} {
+			m.privacy = lvl
+			m.tab = tuiTabOverview
+			ov := stripANSI(m.renderFrame(120, 36, false))
+			if strings.Contains(ov, "release/customer-secret") {
+				t.Fatalf("privacy=%d leaked base_branch in Overview:\n%s", lvl, ov)
+			}
+		}
+
+		// At privacy=2, PR #101 (head deadbeef123456, cert SHA deadbeef1) must still show '✓', not '≠'.
+		m.privacy = 2
+		m.tab = tuiTabPRs
+		m.openPRView(m.snap.prs[0])
+		pv := stripANSI(m.renderFrame(120, 36, false))
+		if strings.Contains(pv, "deadbeef1") {
+			t.Fatalf("privacy=2 leaked cert SHA:\n%s", pv)
+		}
+		if !strings.Contains(pv, "linux-unit") || !strings.Contains(pv, "✓") || strings.Contains(pv, "≠") {
+			t.Fatalf("privacy=2 broke cert SHA match indicator (expected ✓, no ≠):\n%s", pv)
+		}
+	})
+
 	t.Run("SanitizeUntrustedDisplayText", func(t *testing.T) {
-		c, proj := buildRichTuiFixture(t)
 		st, err := state.Load(c.DataPath("state.json"))
 		if err != nil {
 			t.Fatal(err)
@@ -997,6 +1023,36 @@ func TestTuiReviewFindingsFixes(t *testing.T) {
 		}
 	})
 
+	t.Run("UnknownActivityProbeNotIdle", func(t *testing.T) {
+		st, err := state.Load(c.DataPath("state.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		unknownAct := false
+		st.Certs = nil
+		st.Hosts["win-node-02"] = &state.Host{
+			Reachable:     true,
+			ActivityKnown: &unknownAct,
+			Summary:       "agent-coord unreachable; fallback probe only",
+		}
+		if err := state.Save(c.DataPath("state.json"), st); err != nil {
+			t.Fatal(err)
+		}
+		snap := tuiLoadLocalSnapshot(proj, false, now)
+		found := false
+		for _, h := range snap.hosts {
+			if h.Key == "win-node-02" {
+				found = true
+				if h.Status != "unknown" {
+					t.Fatalf("win-node-02 with ActivityKnown=false got status %q, want unknown", h.Status)
+				}
+			}
+		}
+		if !found {
+			t.Fatal("win-node-02 missing from hosts")
+		}
+	})
+
 	t.Run("TerminalCellWidthsCJKAndEmoji", func(t *testing.T) {
 		cjk := "日本語テスト" // 6 wide runes = 12 terminal cells
 		if got := tuiStringWidth(cjk); got != 12 {
@@ -1024,33 +1080,6 @@ func TestTuiReviewFindingsFixes(t *testing.T) {
 			if got := tuiVisibleWidth(l); got != 44 {
 				t.Fatalf("tuiBox line %d cell width = %d, want 44: %q", i, got, stripANSI(l))
 			}
-		}
-	})
-
-	t.Run("HelpRendersOverFullScreenPRView", func(t *testing.T) {
-		_, proj := buildRichTuiFixture(t)
-		m := newTuiModel(proj, false, []string{proj.Name}, tuiFlags{tab: "prs"})
-		m.snap = tuiLoadLocalSnapshot(proj, false, now)
-		m.openPRView(m.snap.prs[0])
-
-		m.handleKey(tuiKeyEvent{kind: keyChar, ch: '?'})
-		if !m.showHelp || !m.prViewOpen {
-			t.Fatalf("expected showHelp=true and prViewOpen=true, got %v/%v", m.showHelp, m.prViewOpen)
-		}
-		helpFrame := stripANSI(m.renderFrame(100, 28, false))
-		assertFrameGeometry(t, "help over prview", helpFrame, 100, 28)
-		if !strings.Contains(helpFrame, "pr-coord TUI Help") {
-			t.Fatalf("expected Help overlay over PR view, got:\n%s", helpFrame)
-		}
-
-		// Esc closes Help and returns straight back to the PR view.
-		m.handleKey(tuiKeyEvent{kind: keyEsc})
-		if m.showHelp || !m.prViewOpen {
-			t.Fatalf("Esc from Help should return to PR view: showHelp=%v prViewOpen=%v", m.showHelp, m.prViewOpen)
-		}
-		prFrame := stripANSI(m.renderFrame(100, 28, false))
-		if !strings.Contains(prFrame, "Certification & Checks") {
-			t.Fatalf("expected PR view after closing Help, got:\n%s", prFrame)
 		}
 	})
 
@@ -1103,39 +1132,6 @@ func TestTuiReviewFindingsFixes(t *testing.T) {
 		evs, rest = tuiDecodeKeysStream(rest, true)
 		if len(evs) != 1 || evs[0].kind != keyEsc || len(rest) != 0 {
 			t.Fatalf("expected keyEsc on flush=true, got evs=%+v rest=%q", evs, rest)
-		}
-	})
-
-	t.Run("RedactBaseBranchAndPreserveSHAMatchAtPrivacy2", func(t *testing.T) {
-		c, _ := buildRichTuiFixture(t)
-		cfgText := strings.Replace(c.ReadFile(c.Config), `base_branch = "main"`, `base_branch = "release/customer-secret"`, 1)
-		c.WriteConfig(cfgText)
-		proj, err := NewProject(c.Project, ProjectOpts{ConfigFile: c.Config, DataDir: c.Data, Required: true, ReadConfig: true})
-		if err != nil {
-			t.Fatal(err)
-		}
-		m := newTuiModel(proj, false, []string{proj.Name}, tuiFlags{tab: "overview"})
-		m.snap = tuiLoadLocalSnapshot(proj, false, now)
-
-		for _, lvl := range []int{1, 2} {
-			m.privacy = lvl
-			m.tab = tuiTabOverview
-			ov := stripANSI(m.renderFrame(120, 36, false))
-			if strings.Contains(ov, "release/customer-secret") {
-				t.Fatalf("privacy=%d leaked base_branch in Overview:\n%s", lvl, ov)
-			}
-		}
-
-		// At privacy=2, PR #101 (head deadbeef123456, cert SHA deadbeef1) must still show '✓', not '≠'.
-		m.privacy = 2
-		m.tab = tuiTabPRs
-		m.openPRView(m.snap.prs[0])
-		pv := stripANSI(m.renderFrame(120, 36, false))
-		if strings.Contains(pv, "deadbeef1") {
-			t.Fatalf("privacy=2 leaked cert SHA:\n%s", pv)
-		}
-		if !strings.Contains(pv, "linux-unit") || !strings.Contains(pv, "✓") || strings.Contains(pv, "≠") {
-			t.Fatalf("privacy=2 broke cert SHA match indicator (expected ✓, no ≠):\n%s", pv)
 		}
 	})
 }

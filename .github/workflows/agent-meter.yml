@@ -8,6 +8,7 @@ on:
     paths: ["tools/agent-meter/**", "scripts/build-release", "scripts/release-tag", ".github/workflows/agent-meter.yml"]
   pull_request:
     paths: ["tools/agent-meter/**", "scripts/build-release", "scripts/release-tag", ".github/workflows/agent-meter.yml"]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -31,7 +32,6 @@ jobs:
         id: go
         with:
           go-version: stable
-          check-latest: true
           cache-dependency-path: tools/agent-meter/go.sum
       - name: Cache staticcheck
         id: cache-tools
@@ -50,7 +50,6 @@ jobs:
         run: '"$HOME/go/bin/staticcheck" ./...'
 
   release-build:
-    needs: lint
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -59,17 +58,15 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: stable
-          check-latest: true
           cache-dependency-path: tools/agent-meter/go.sum
       - working-directory: .
         run: scripts/build-release agent-meter "$RUNNER_TEMP/dist"
 
   go:
-    needs: lint
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest", "macos-latest", "windows-latest"]' || '["ubuntu-latest"]') }}
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest", "windows-latest"]' || (github.event_name == 'workflow_dispatch' && '["ubuntu-latest", "macos-latest", "windows-latest"]' || '["ubuntu-latest"]')) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
@@ -80,10 +77,16 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: stable
-          check-latest: true
           cache-dependency-path: tools/agent-meter/go.sum
       - name: go vet
         run: go vet ./...
+      - name: Cross-compile tests (darwin/arm64)
+        if: runner.os == 'Linux'
+        run: |
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go vet ./...
+          for pkg in $(go list ./...); do
+            CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go test -c -o /dev/null "$pkg"
+          done
       - name: go test
         timeout-minutes: 10
         run: |

@@ -6,7 +6,7 @@ name: Rerun jobs that never got a runner
 
 on:
   workflow_run:
-    workflows: [agent-coord, pr-coordinator, Release tools]
+    workflows: [agent-coord, agent-meter, pr-coordinator, Release tools]
     types: [completed]
 
 permissions:

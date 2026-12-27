@@ -60,6 +60,10 @@ func TestProfileOpWritesACPUProfileAndCountsRequests(t *testing.T) {
 		Measure:  func() Sample { return Sample{Available: 64 * GiB} },
 		Capacity: func() (float64, int64) { return 8, 16 * GiB },
 	})
+	t.Cleanup(func() {
+		c.signalWG.Wait()
+		c.Flush()
+	})
 	var r map[string]any
 	finished := make(chan struct{})
 	go func() {
@@ -104,6 +108,10 @@ func TestHandleConnRejectsOversizedRequest(t *testing.T) {
 	c := newCoordinator(filepath.Join(t.TempDir(), "state.json"), Options{
 		Measure:  func() Sample { return Sample{Available: 64 * GiB} },
 		Capacity: func() (float64, int64) { return 8, 16 * GiB },
+	})
+	t.Cleanup(func() {
+		c.signalWG.Wait()
+		c.Flush()
 	})
 	setConst(t, &maxIPCRequestBytes, int64(256))
 

@@ -16,18 +16,6 @@ import (
 	"time"
 )
 
-// landingCreateGit makes the remote, checkout and feature branch.
-func landingCreateGit(c *Fixture, name, branch string) (string, string) {
-	c.T.Helper()
-	return c.CreateGit(name, branch)
-}
-
-// landingGit runs git in the checkout.
-func landingGit(c *Fixture, args ...string) string {
-	c.T.Helper()
-	return c.Git(c.Checkout, args...)
-}
-
 // landingFakeReview is a gh answering only the review query, with PR #7
 // at head, in the merge queue when queued.
 func landingFakeReview(c *Fixture, head string, queued bool) {
@@ -61,10 +49,10 @@ func landingRefresh(c *Fixture) refreshResult {
 
 func Test47FinishDraftHandsCapacityWaitToTrainAndLaterAdmits(t *testing.T) {
 	c := NewIntegrationFixture(t)
-	_, head := landingCreateGit(c, "", "")
-	landingGit(c, "switch", "trunk")
+	_, head := c.CreateGit("", "")
+	c.Git(c.Checkout, "switch", "trunk")
 	cert := filepath.Join(c.Root, "wt-cert7")
-	landingGit(c, "worktree", "add", cert, "feature")
+	c.Git(c.Checkout, "worktree", "add", cert, "feature")
 	capacity := landingDraftConfig(c, "", "", false)
 	ready := landingFakeDraft(c, head, landingDraftOpts{Statuses: landingStatuses(
 		"local-ci/generic", "success",
@@ -96,7 +84,7 @@ func Test47FinishDraftHandsCapacityWaitToTrainAndLaterAdmits(t *testing.T) {
 		t.Fatalf("worktree %v", waiting.Worktree)
 	}
 	// The dashboard lists the waiting entry as held by the landing train.
-	page, _ := readDashboard(c, "page")
+	page := readDashboard(c, "page")
 	for _, want := range []string{"Waiting for readiness admission (1)", "landing train", esc(waiting.Note)} {
 		if !strings.Contains(page, want) {
 			t.Errorf("dashboard lacks %q", want)
@@ -131,17 +119,17 @@ func Test47FinishDraftHandsCapacityWaitToTrainAndLaterAdmits(t *testing.T) {
 
 func Test1632MergeableBehindOnlyRefreshesForGeneratedOverlap(t *testing.T) {
 	c := NewIntegrationFixture(t)
-	landingCreateGit(c, "", "")
-	common := landingGit(c, "rev-parse", "HEAD^")
-	landingGit(c, "switch", "-c", "clean-base", common)
+	c.CreateGit("", "")
+	common := c.Git(c.Checkout, "rev-parse", "HEAD^")
+	c.Git(c.Checkout, "switch", "-c", "clean-base", common)
 	c.WriteFile(filepath.Join(c.Checkout, "separate.txt"), "unrelated")
-	landingGit(c, "add", "separate.txt")
-	landingGit(c, "commit", "-m", "unrelated main advancement")
-	cleanBase := landingGit(c, "rev-parse", "HEAD")
+	c.Git(c.Checkout, "add", "separate.txt")
+	c.Git(c.Checkout, "commit", "-m", "unrelated main advancement")
+	cleanBase := c.Git(c.Checkout, "rev-parse", "HEAD")
 	c.WriteFile(filepath.Join(c.Checkout, "generated.txt"), "changed on branch")
-	landingGit(c, "commit", "-am", "identical generated change on base")
-	overlapBase := landingGit(c, "rev-parse", "HEAD")
-	feature := landingGit(c, "rev-parse", "feature")
+	c.Git(c.Checkout, "commit", "-am", "identical generated change on base")
+	overlapBase := c.Git(c.Checkout, "rev-parse", "HEAD")
+	feature := c.Git(c.Checkout, "rev-parse", "feature")
 	landingInProcess(c)
 	for _, tc := range []struct {
 		base    string
@@ -162,12 +150,12 @@ func Test1632MergeableBehindOnlyRefreshesForGeneratedOverlap(t *testing.T) {
 
 func TestTrainNeverPushesEnqueuedHeadOrDiscardsUnpushedMerge(t *testing.T) {
 	c := NewIntegrationFixture(t)
-	remote, head := landingCreateGit(c, "", "")
+	remote, head := c.CreateGit("", "")
 	landingFakeReview(c, head, true)
 	if got := landingRefresh(c); got != refreshQueued {
 		t.Fatalf("refresh %v", got)
 	}
-	merged := landingGit(c, "rev-parse", "HEAD")
+	merged := c.Git(c.Checkout, "rev-parse", "HEAD")
 	if merged == head || c.Git(c.Root, "--git-dir", remote, "rev-parse", "feature") != head {
 		t.Fatal("queued head was pushed or not merged locally")
 	}
@@ -185,7 +173,7 @@ func TestTrainNeverPushesEnqueuedHeadOrDiscardsUnpushedMerge(t *testing.T) {
 
 func TestBusyRemoteQuickGateFallsBackWithoutSynchronizing(t *testing.T) {
 	c := NewIntegrationFixture(t)
-	remote, head := landingCreateGit(c, "", "")
+	remote, head := c.CreateGit("", "")
 	landingFakeReview(c, head, false)
 	ran := filepath.Join(c.Root, "local-quick-gate")
 	reached := filepath.Join(c.Root, "remote-admission-checked")
@@ -236,7 +224,7 @@ prepare = ["must-not-run"]
 
 func TestSourceConflictAbortsAndRoutesToCoordinator(t *testing.T) {
 	c := NewIntegrationFixture(t)
-	remote, head := landingCreateGit(c, "source.txt", "")
+	remote, head := c.CreateGit("source.txt", "")
 	if got := landingRefresh(c); got != refreshStopped {
 		t.Fatalf("refresh %v", got)
 	}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestUnknownKeysAndEmptySpellingsSurviveARoundTrip(t *testing.T) {
@@ -204,7 +205,10 @@ func TestFastPathMarshalMatchesPlainEncoding(t *testing.T) {
 }
 
 func TestRenameWithRetry(t *testing.T) {
-	t.Parallel()
+	origSleep := renameRetrySleep
+	renameRetrySleep = func(time.Duration) {}
+	t.Cleanup(func() { renameRetrySleep = origSleep })
+
 	transientErr := errors.New("sharing violation")
 	permanentErr := errors.New("no such file")
 	isTransient := func(err error) bool { return errors.Is(err, transientErr) }
