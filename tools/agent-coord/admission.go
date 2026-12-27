@@ -9,11 +9,14 @@ import (
 
 // vmsUnleased are measured VMs not already counted by a lease (a hold on the VM).
 func (c *Coordinator) vmsUnleased() []VM {
-	held := map[int]bool{}
+	if len(c.vms) == 0 {
+		return nil
+	}
+	held := make(map[int]bool, len(c.State.Leases))
 	for _, x := range c.State.Leases {
 		held[x.PID] = true
 	}
-	out := []VM{}
+	var out []VM
 	for _, vm := range c.vms {
 		if !held[vm.PID] {
 			out = append(out, vm)
@@ -292,17 +295,23 @@ func (c *Coordinator) memFits(need int64, ending []*Lease) bool {
 	return ok && need <= min(room, over)
 }
 
-func (c *Coordinator) reservedCPU(leases []*Lease) float64 {
-	warming := map[*Lease]bool{}
-	for _, x := range c.warming() {
-		warming[x] = true
+func isWarming(x *Lease, now float64) bool {
+	granted := now
+	if x.Granted != nil {
+		granted = *x.Granted
 	}
+	return !x.Running && now-granted < Warmup
+}
+
+func (c *Coordinator) reservedCPU(leases []*Lease) float64 {
+	now := c.now()
 	sum := 0.0
 	for _, x := range leases {
-		if x.IO || !(warming[x] || len(x.ExclusiveLocks) > 0 || x.Reserve || x.Elastic) {
+		warming := isWarming(x, now)
+		if x.IO || !(warming || len(x.ExclusiveLocks) > 0 || x.Reserve || x.Elastic) {
 			continue
 		}
-		if warming[x] {
+		if warming {
 			sum += c.cpuNeed(x)
 		} else {
 			sum += x.Cores
@@ -316,13 +325,19 @@ func (c *Coordinator) reservedCPU(leases []*Lease) float64 {
 // pid) to the outermost such lease: its measurement includes the inner
 // one's use.
 func (c *Coordinator) nesting() map[string]string {
-	measured := []*Lease{}
+	if len(c.ownCores) < 2 {
+		return nil
+	}
+	var measured []*Lease
 	for _, x := range c.State.Leases {
 		if _, ok := c.ownCores[x.ID]; ok {
 			measured = append(measured, x)
 		}
 	}
-	outerOf := map[string]string{}
+	if len(measured) < 2 {
+		return nil
+	}
+	var outerOf map[string]string
 	for i, x := range measured {
 		for j, outer := range measured {
 			if outer == x {
@@ -331,6 +346,9 @@ func (c *Coordinator) nesting() map[string]string {
 			tree, ok := c.trees[outer.ID]
 			inside := (ok && tree[x.PID]) || (!ok && x.PID == outer.PID)
 			if inside && (x.PID != outer.PID || j < i) {
+				if outerOf == nil {
+					outerOf = map[string]string{}
+				}
 				outerOf[x.ID] = outer.ID
 				break
 			}
@@ -355,9 +373,12 @@ func (c *Coordinator) nesting() map[string]string {
 // exclusive on a lock (timing runs), reserved, or elastic (at their grant).
 // Their own measured use comes out of the measured load.
 func (c *Coordinator) countedOnce() map[string]bool {
-	out := map[string]bool{}
+	var out map[string]bool
 	for _, x := range c.State.Leases {
 		if !x.IO && (len(x.ExclusiveLocks) > 0 || x.Reserve || x.Elastic) {
+			if out == nil {
+				out = map[string]bool{}
+			}
 			out[x.ID] = true
 		}
 	}
@@ -382,15 +403,20 @@ func (c *Coordinator) onceCap(x *Lease) float64 {
 func (c *Coordinator) netBusy(released map[string]bool) float64 {
 	once := c.countedOnce()
 	warming := c.warmingOnce()
-	for id := range released {
-		delete(once, id)
-		delete(warming, id)
+	if len(released) > 0 && (len(once) > 0 || len(warming) > 0) {
+		for id := range released {
+			delete(once, id)
+			delete(warming, id)
+		}
 	}
 	outerOf := c.nesting()
-	inside := map[string]float64{} // counted-once leases nested in each outermost tree
-	if len(outerOf) > 0 {
+	var inside map[string]float64 // counted-once leases nested in each outermost tree
+	if len(outerOf) > 0 && len(once) > 0 {
 		for _, x := range c.State.Leases {
 			if root, nested := outerOf[x.ID]; nested && once[x.ID] {
+				if inside == nil {
+					inside = map[string]float64{}
+				}
 				inside[root] += c.onceCap(x)
 			}
 		}
@@ -434,13 +460,17 @@ func (c *Coordinator) netBusy(released map[string]bool) float64 {
 // warmingOnce are warming CPU leases whose own measured use comes out of
 // the busy figure (WarmupOnce), since they count at their claim meanwhile.
 func (c *Coordinator) warmingOnce() map[string]bool {
-	out := map[string]bool{}
 	if !c.warmupOnce {
-		return out
+		return nil
 	}
+	var out map[string]bool
 	once := c.countedOnce()
-	for _, x := range c.warming() {
-		if !x.IO && !once[x.ID] {
+	now := c.now()
+	for _, x := range c.State.Leases {
+		if !x.IO && !once[x.ID] && isWarming(x, now) {
+			if out == nil {
+				out = map[string]bool{}
+			}
 			out[x.ID] = true
 		}
 	}
@@ -451,6 +481,9 @@ func (c *Coordinator) warmingOnce() map[string]bool {
 func (c *Coordinator) outOfBusy() map[string]bool {
 	out := c.countedOnce()
 	for id := range c.warmingOnce() {
+		if out == nil {
+			out = map[string]bool{}
+		}
 		out[id] = true
 	}
 	return out
@@ -460,13 +493,9 @@ func (c *Coordinator) outOfBusy() map[string]bool {
 // speed, so not yet fully in the measurement.
 func (c *Coordinator) warming() []*Lease {
 	now := c.now()
-	out := []*Lease{}
+	var out []*Lease
 	for _, x := range c.State.Leases {
-		granted := now
-		if x.Granted != nil {
-			granted = *x.Granted
-		}
-		if !x.Running && now-granted < Warmup {
+		if isWarming(x, now) {
 			out = append(out, x)
 		}
 	}
@@ -481,16 +510,27 @@ func (c *Coordinator) warming() []*Lease {
 func (c *Coordinator) usage(borrow map[string]bool) (float64, int64) {
 	leases := c.State.Leases
 	ioUsed := 0.0
-	rest := []*Lease{}
 	var mem int64
-	for _, x := range leases {
-		if x.IO {
-			ioUsed += c.cpuClaim(x)
+	var rest []*Lease
+	if len(borrow) == 0 {
+		rest = leases
+		for _, x := range leases {
+			if x.IO {
+				ioUsed += c.cpuClaim(x)
+			}
+			mem += c.memClaim(x)
 		}
-		if !borrow[x.ID] {
-			rest = append(rest, x)
+	} else {
+		rest = make([]*Lease, 0, len(leases))
+		for _, x := range leases {
+			if x.IO {
+				ioUsed += c.cpuClaim(x)
+			}
+			if !borrow[x.ID] {
+				rest = append(rest, x)
+			}
+			mem += c.memClaim(x)
 		}
-		mem += c.memClaim(x)
 	}
 	cores := math.Max(c.netBusy(borrow), ioUsed) + c.reservedCPU(rest)
 	return cores, mem + c.vmMem()
@@ -643,6 +683,12 @@ func (c *Coordinator) tooBig(req *Lease) string {
 // kind is a stable category (exclusive, lock:NAME, disk, cores, mem,
 // available, headroom, too-big) for the history.
 func (c *Coordinator) why(req *Lease) (string, string) {
+	return c.whyKind(req, "")
+}
+
+// whyKind is why(req), skipping reason formatting when the result matches
+// non-empty prevKind.
+func (c *Coordinator) whyKind(req *Lease, prevKind string) (string, string) {
 	leases := c.State.Leases
 	now := c.now()
 	small := req.Cores <= SmallCores && req.Mem <= SmallMem && !req.Exclusive &&
@@ -651,12 +697,18 @@ func (c *Coordinator) why(req *Lease) (string, string) {
 	for _, holder := range leases {
 		if holder.Exclusive {
 			if holder.ExclusiveMemory || !small || !c.exclusiveIdle(holder, "machine", now) {
+				if prevKind == "exclusive" {
+					return "exclusive", ""
+				}
 				return "exclusive", fmt.Sprintf("%s holds an exclusive lease (%s)", holder.Agent, holder.Label)
 			}
 			break
 		}
 	}
 	if req.Exclusive && len(leases) > 0 {
+		if prevKind == "exclusive" {
+			return "exclusive", ""
+		}
 		return "exclusive", fmt.Sprintf("%d other lease(s) must end first", len(leases))
 	}
 	if req.ExclusiveMemory {
@@ -669,15 +721,23 @@ func (c *Coordinator) why(req *Lease) (string, string) {
 			return "lock:" + name, busy
 		}
 	}
-	for _, mount := range sortedKeys(req.Disk) {
-		read := c.diskFree(mount)
-		free := read - c.reservedDisk(mount) - DiskMargin
-		if read <= 0 && req.Disk[mount] > 0 {
-			return "disk", fmt.Sprintf("free space on %s cannot be read (is the mount responding?)", mount)
-		}
-		if req.Disk[mount] > free {
-			return "disk", fmt.Sprintf("%s of disk free on %s after reservations and a %s margin",
-				human(float64(max(free, 0))), mount, human(float64(DiskMargin)))
+	if len(req.Disk) > 0 {
+		for _, mount := range sortedKeys(req.Disk) {
+			read := c.diskFree(mount)
+			free := read - c.reservedDisk(mount) - DiskMargin
+			if read <= 0 && req.Disk[mount] > 0 {
+				if prevKind == "disk" {
+					return "disk", ""
+				}
+				return "disk", fmt.Sprintf("free space on %s cannot be read (is the mount responding?)", mount)
+			}
+			if req.Disk[mount] > free {
+				if prevKind == "disk" {
+					return "disk", ""
+				}
+				return "disk", fmt.Sprintf("%s of disk free on %s after reservations and a %s margin",
+					human(float64(max(free, 0))), mount, human(float64(DiskMargin)))
+			}
 		}
 	}
 	if req.DiskSlotSize > 0 || req.DiskSlotReq != "" {
@@ -692,7 +752,7 @@ func (c *Coordinator) why(req *Lease) (string, string) {
 		return kind, reason
 	}
 	cores, mem := c.capacity()
-	borrow := map[string]bool{}
+	var borrow map[string]bool
 	if small {
 		for _, x := range leases {
 			if x.IO || x.Headroom != 0 || x.Reserve || len(x.ExclusiveLocks) == 0 {
@@ -703,6 +763,9 @@ func (c *Coordinator) why(req *Lease) (string, string) {
 				idle = idle && c.exclusiveIdle(x, name, now)
 			}
 			if idle {
+				if borrow == nil {
+					borrow = map[string]bool{}
+				}
 				borrow[x.ID] = true
 			}
 		}
@@ -717,6 +780,9 @@ func (c *Coordinator) why(req *Lease) (string, string) {
 			return "cores", reason
 		}
 	} else if !req.IO && usedCores+c.cpuNeed(req) > c.cpuLimit(req)+c.eps() {
+		if prevKind == "cores" {
+			return "cores", ""
+		}
 		return "cores", fmt.Sprintf("%.1f of %s cores free", math.Max(cores-usedCores, 0), g(cores)) + c.fixedHint(req)
 	}
 	// Memory: by reservation (every lease at its size, as always), or by
@@ -724,21 +790,29 @@ func (c *Coordinator) why(req *Lease) (string, string) {
 	kind, reason := "", ""
 	need := c.memClaim(req)
 	if usedMem+need > mem {
-		kind, reason = "mem", fmt.Sprintf("%s of %s free; need %d MiB more reservation space",
-			human(float64(max(mem-usedMem, 0))), human(float64(mem)), (usedMem+need-mem+MiB-1)/MiB)
+		kind = "mem"
+		if prevKind != kind {
+			reason = fmt.Sprintf("%s of %s free; need %d MiB more reservation space",
+				human(float64(max(mem-usedMem, 0))), human(float64(mem)), (usedMem+need-mem+MiB-1)/MiB)
+		}
 	} else if c.available != nil {
 		live := c.liveMemory(req)
 		if need > live.room() {
-			kind, reason = "available", live.detail(need)
+			kind = "available"
+			if prevKind != kind {
+				reason = live.detail(need)
+			}
 		}
 	}
 	if kind != "" && req.ExclusiveMemory {
 		return kind, reason
 	}
 	if kind != "" && !c.memFits(need, nil) {
-		if room, over, ok := c.memRoom(nil); ok {
-			reason = fmt.Sprintf("%s by reservation; %s by measured use (after growth allowances and a safety margin)",
-				reason, human(float64(max(min(room, over), 0))))
+		if prevKind != kind {
+			if room, over, ok := c.memRoom(nil); ok {
+				reason = fmt.Sprintf("%s by reservation; %s by measured use (after growth allowances and a safety margin)",
+					reason, human(float64(max(min(room, over), 0))))
+			}
 		}
 		return kind, reason
 	}
@@ -751,6 +825,9 @@ func (c *Coordinator) why(req *Lease) (string, string) {
 	if need := keeper.Headroom; need != 0 {
 		claimed := c.claimed()
 		if claimed+reqCores+need > cores+c.eps() {
+			if prevKind == "headroom" {
+				return "headroom", ""
+			}
 			whose := "this request"
 			if keeper != req {
 				whose = fmt.Sprintf("%s's lease %s (%s)", keeper.Agent, keeper.ID, keeper.Label)

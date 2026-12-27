@@ -1,7 +1,6 @@
 package main
 
 import (
-	"container/heap"
 	"fmt"
 	"math"
 )
@@ -41,18 +40,7 @@ type planJob struct {
 	source    string
 }
 
-type endHeap []*planJob
-
-func (h endHeap) Len() int           { return len(h) }
-func (h endHeap) Less(i, j int) bool { return h[i].end < h[j].end }
-func (h endHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
-func (h *endHeap) Push(x any)        { *h = append(*h, x.(*planJob)) }
-func (h *endHeap) Pop() any {
-	old := *h
-	x := old[len(old)-1]
-	*h = old[:len(old)-1]
-	return x
-}
+type endHeap []planJob
 
 // planner is the capacity in use over time, swept forward.
 type planner struct {
@@ -70,7 +58,7 @@ type planner struct {
 	disk             map[string]int64
 	headrooms        map[float64]int
 	lockedForever    map[string]int // slots of plain locks with no expiry, outside any lease
-	jobs             endHeap
+	jobs             []planJob
 	lastSource       string
 	hostBlocked      bool // a measurement still holds the line, with no predictable start
 	window           float64
@@ -79,48 +67,95 @@ type planner struct {
 }
 
 func (c *Coordinator) newPlanner() *planner {
+	return c.newPlannerWithCap(0)
+}
+
+func (c *Coordinator) newPlannerWithCap(queueLen int) *planner {
 	now := c.now()
 	cores, mem := c.capacity()
 	p := &planner{c: c, now: now, at: now, cores: cores, mem: mem,
 		outsideCores: c.unleased() + c.vmCores(), outsideMem: c.vmMem(),
-		locks: map[string]int{}, disk: map[string]int64{}, headrooms: map[float64]int{},
-		lockedForever: map[string]int{}, lastSource: "now", window: c.planWindow(),
-		diskFreeByMount: map[string]int64{}, diskFreeMeasured: map[string]bool{}}
+		jobs:       make([]planJob, 0, len(c.State.Leases)+queueLen),
+		lastSource: "now", window: c.planWindow()}
 	for _, x := range c.State.Leases {
 		end := c.bucket(c.holderEnd(x, now))
 		_, source := c.holderPrediction(x)
 		if x.Corrections > 0 {
 			source = "corrected"
 		}
-		p.add(&planJob{end: end, cores: c.cpuClaim(x), mem: c.memClaim(x), headroom: x.Headroom,
+		p.add(planJob{end: end, cores: c.cpuClaim(x), mem: c.memClaim(x), headroom: x.Headroom,
 			exclusive: x.Exclusive, lease: true, locks: c.slotNames(x), disk: x.Disk, source: source})
 	}
-	cooling := map[string]bool{}
-	for name := range c.State.Cooling {
-		cooling[name] = true
-	}
-	for name := range c.State.SlotCooling {
-		cooling[name] = true
-	}
-	for _, name := range sortedKeys(cooling) {
-		// A lock (slot) cooling after an unclean loss frees when its delay ends.
-		for _, cool := range c.coolings(name) {
-			p.add(&planJob{end: cool.Until, locks: []string{name}, source: "lock-cooling"})
+	if len(c.State.Cooling) > 0 || len(c.State.SlotCooling) > 0 {
+		cooling := make(map[string]bool, len(c.State.Cooling)+len(c.State.SlotCooling))
+		for name := range c.State.Cooling {
+			cooling[name] = true
+		}
+		for name := range c.State.SlotCooling {
+			cooling[name] = true
+		}
+		for _, name := range sortedKeys(cooling) {
+			// A lock (slot) cooling after an unclean loss frees when its delay ends.
+			for _, cool := range c.coolings(name) {
+				p.add(planJob{end: cool.Until, locks: []string{name}, source: "lock-cooling"})
+			}
 		}
 	}
 	for _, name := range c.plainLockNames() {
 		for _, lock := range c.plainLocks(name) {
 			if lock.Expires == nil {
+				if p.lockedForever == nil {
+					p.lockedForever = map[string]int{}
+				}
 				p.lockedForever[name]++
 				continue
 			}
-			p.add(&planJob{end: math.Max(*lock.Expires, now), locks: []string{name}, source: "lock-expiry"})
+			p.add(planJob{end: math.Max(*lock.Expires, now), locks: []string{name}, source: "lock-expiry"})
 		}
 	}
 	return p
 }
 
-func (p *planner) add(j *planJob) {
+func (p *planner) pushJob(j planJob) {
+	p.jobs = append(p.jobs, j)
+	i := len(p.jobs) - 1
+	for i > 0 {
+		parent := (i - 1) / 2
+		if p.jobs[parent].end <= p.jobs[i].end {
+			break
+		}
+		p.jobs[parent], p.jobs[i] = p.jobs[i], p.jobs[parent]
+		i = parent
+	}
+}
+
+func (p *planner) popJob() planJob {
+	top := p.jobs[0]
+	last := len(p.jobs) - 1
+	p.jobs[0] = p.jobs[last]
+	p.jobs[last] = planJob{}
+	p.jobs = p.jobs[:last]
+	n := len(p.jobs)
+	i := 0
+	for {
+		left := 2*i + 1
+		if left >= n {
+			break
+		}
+		small := left
+		if right := left + 1; right < n && p.jobs[right].end < p.jobs[left].end {
+			small = right
+		}
+		if p.jobs[i].end <= p.jobs[small].end {
+			break
+		}
+		p.jobs[i], p.jobs[small] = p.jobs[small], p.jobs[i]
+		i = small
+	}
+	return top
+}
+
+func (p *planner) add(j planJob) {
 	if j.lease {
 		p.leases++
 	}
@@ -129,16 +164,29 @@ func (p *planner) add(j *planJob) {
 	if j.exclusive {
 		p.exclusive++
 	}
-	for _, name := range j.locks {
-		p.locks[name]++
+	if len(j.locks) > 0 {
+		if p.locks == nil {
+			p.locks = map[string]int{}
+		}
+		for _, name := range j.locks {
+			p.locks[name]++
+		}
 	}
-	for mount, size := range j.disk {
-		p.disk[mount] += size
+	if len(j.disk) > 0 {
+		if p.disk == nil {
+			p.disk = map[string]int64{}
+		}
+		for mount, size := range j.disk {
+			p.disk[mount] += size
+		}
 	}
 	if j.headroom != 0 {
+		if p.headrooms == nil {
+			p.headrooms = map[float64]int{}
+		}
 		p.headrooms[j.headroom]++
 	}
-	heap.Push(&p.jobs, j)
+	p.pushJob(j)
 }
 
 // advance ends the earliest job(s), moving the clock to their end; false
@@ -149,7 +197,7 @@ func (p *planner) advance() bool {
 	}
 	first := p.jobs[0].end
 	for len(p.jobs) > 0 && p.jobs[0].end <= first {
-		j := heap.Pop(&p.jobs).(*planJob)
+		j := p.popJob()
 		if j.lease {
 			p.leases--
 		}
@@ -189,6 +237,10 @@ func (p *planner) diskFree(mount string) int64 {
 	if !p.diskFreeMeasured[mount] {
 		// Free space now plus what running leases have reserved on it: the
 		// reservations are counted as the jobs in the plan.
+		if p.diskFreeByMount == nil {
+			p.diskFreeByMount = map[string]int64{}
+			p.diskFreeMeasured = map[string]bool{}
+		}
 		p.diskFreeByMount[mount] = p.c.diskFree(mount) + p.c.reservedDisk(mount)
 		p.diskFreeMeasured[mount] = true
 	}
@@ -282,15 +334,15 @@ func (p *planner) place(req *Lease, pinned *float64) Planned {
 	}
 	start = p.at
 	expect := expectOf(req)
-	p.add(&planJob{end: p.c.bucket(start + expect), cores: p.c.cpuNeed(req), mem: p.c.memClaim(req), headroom: req.Headroom,
+	p.add(planJob{end: p.c.bucket(start + expect), cores: p.c.cpuNeed(req), mem: p.c.memClaim(req), headroom: req.Headroom,
 		exclusive: req.Exclusive, lease: true, locks: p.c.slotNames(req), disk: req.Disk, source: req.ExpectSource})
 	return Planned{Start: start, Known: true, Source: source}
 }
 
 // planLine is the expected start of every request in queue, in line order.
 func (c *Coordinator) planLine(queue []*Lease) map[*Lease]Planned {
-	p := c.newPlanner()
-	out := map[*Lease]Planned{}
+	p := c.newPlannerWithCap(len(queue))
+	out := make(map[*Lease]Planned, len(queue))
 	for i, req := range queue {
 		var pinned *float64
 		if i == 0 && len(c.State.Queue) > 0 && req == c.State.Queue[0] {

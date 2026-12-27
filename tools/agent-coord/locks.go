@@ -541,7 +541,10 @@ func (c *Coordinator) unlockSlot(req map[string]any, agent, name string, gen int
 // slotNames is x's locks, each name once per slot it takes (the plan's
 // count of slots in use).
 func (c *Coordinator) slotNames(x *Lease) []string {
-	out := []string{}
+	if len(x.Locks) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(x.Locks))
 	for _, name := range x.Locks {
 		for range min(c.unitsOf(x, name), MaxResourceCount) {
 			out = append(out, name)
