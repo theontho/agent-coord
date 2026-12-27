@@ -20,6 +20,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"sort"
@@ -860,6 +861,173 @@ func certHostStates(ctx context.Context, slots []string) iter.Seq2[string, strin
 	}
 }
 
+const remoteCertProbeWorkers = 8
+
+type certHostProberCtxKey struct{}
+
+func withCertHostProber(ctx context.Context, prober *certHostProber) context.Context {
+	return context.WithValue(ctx, certHostProberCtxKey{}, prober)
+}
+
+func certHostProberFromContext(ctx context.Context) *certHostProber {
+	prober, _ := ctx.Value(certHostProberCtxKey{}).(*certHostProber)
+	return prober
+}
+
+func isDefaultRemoteTryAdmit() bool {
+	return reflect.ValueOf(remoteTryAdmitCertHost).Pointer() == reflect.ValueOf(remoteTryAdmitCertHostImpl).Pointer()
+}
+
+type certHostProbeEntry struct {
+	key          string
+	agentCoord   bool
+	workerNames  map[string]bool
+	initialState string
+	needsRemote  bool
+	started      bool
+	state        string
+	done         chan struct{}
+}
+
+// certHostProber deduplicates host reservation and SSH reachability probes
+// across targets and layers while letting callers consume results in priority
+// order without waiting for unused lower-priority probes.
+type certHostProber struct {
+	probeCtx   context.Context
+	cancel     context.CancelFunc
+	controller coordStatus
+	threshold  float64
+	sem        chan struct{}
+	wg         sync.WaitGroup
+
+	mu      sync.Mutex
+	entries map[string]*certHostProbeEntry
+}
+
+func newCertHostProber(ctx context.Context) *certHostProber {
+	probeCtx, cancel := context.WithCancel(ctx)
+	return &certHostProber{
+		probeCtx:   probeCtx,
+		cancel:     cancel,
+		controller: readCoordStatus(ctx, ""),
+		threshold:  P.Cfg.Certification.LongHoldSeconds,
+		sem:        make(chan struct{}, remoteCertProbeWorkers),
+		entries:    map[string]*certHostProbeEntry{},
+	}
+}
+
+func (p *certHostProber) Close() {
+	p.cancel()
+	p.wg.Wait()
+}
+
+func (p *certHostProber) newEntryLocked(key string) *certHostProbeEntry {
+	spec, _ := P.Host(key)
+	alias := spec.SSH
+	names := map[string]bool{key: true}
+	if alias != "" {
+		names[alias] = true
+	}
+	st := certReservation(p.controller, names, alias == "", p.threshold)
+	entry := &certHostProbeEntry{
+		key:          key,
+		agentCoord:   spec.AgentCoord,
+		initialState: st,
+		done:         make(chan struct{}),
+	}
+	if st != "reserved" && alias != "" {
+		entry.needsRemote = true
+		if spec.AgentCoord {
+			workerNames := maps.Clone(names)
+			if lock := spec.CertWorkerLock; lock != "" {
+				workerNames[lock] = true
+			}
+			entry.workerNames = workerNames
+		}
+	} else {
+		entry.state = st
+		entry.started = true
+		close(entry.done)
+	}
+	p.entries[key] = entry
+	return entry
+}
+
+func (p *certHostProber) NeedsRemote(key string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	entry, ok := p.entries[key]
+	if !ok {
+		entry = p.newEntryLocked(key)
+	}
+	return entry.needsRemote
+}
+
+func (p *certHostProber) Warmup(hosts []string) {
+	var toProbe []*certHostProbeEntry
+	p.mu.Lock()
+	for _, key := range hosts {
+		entry, ok := p.entries[key]
+		if !ok {
+			entry = p.newEntryLocked(key)
+		}
+		if entry.needsRemote && !entry.started {
+			entry.started = true
+			toProbe = append(toProbe, entry)
+		}
+	}
+	p.mu.Unlock()
+
+	for _, entry := range toProbe {
+		p.wg.Go(func() {
+			defer close(entry.done)
+			select {
+			case p.sem <- struct{}{}:
+				defer func() { <-p.sem }()
+			case <-p.probeCtx.Done():
+				entry.state = "offline"
+				return
+			}
+			st := entry.initialState
+			if p.probeCtx.Err() != nil {
+				st = "offline"
+			} else if entry.agentCoord {
+				remoteStatus, reachable := readRemoteCoordStatus(p.probeCtx, entry.key)
+				if !reachable {
+					st = "offline"
+				} else {
+					remoteState := certReservation(remoteStatus, entry.workerNames, true, p.threshold)
+					if remoteState == "reserved" || st == "" {
+						st = remoteState
+					}
+				}
+			} else if !hostReachable(p.probeCtx, entry.key) {
+				st = "offline"
+			}
+			entry.state = st
+		})
+	}
+}
+
+func (p *certHostProber) State(ctx context.Context, key string) (string, bool) {
+	p.mu.Lock()
+	entry, ok := p.entries[key]
+	needWarm := !ok || (entry.needsRemote && !entry.started)
+	p.mu.Unlock()
+	if needWarm {
+		p.Warmup([]string{key})
+		p.mu.Lock()
+		entry = p.entries[key]
+		p.mu.Unlock()
+	}
+	select {
+	case <-entry.done:
+		return entry.state, true
+	case <-ctx.Done():
+		return "", false
+	}
+}
+
 // hostRetry is a host's retry limit for one certification.
 type hostRetry struct {
 	host  string
@@ -1575,48 +1743,219 @@ func remoteCheckCertPlanImpl(ctx context.Context, pr int, sha, base string, forc
 // that admits target now, holding it on stack; it returns the admitted
 // host ("" for none) and the busy hosts.
 func remoteTryAdmitCertHostImpl(ctx context.Context, pr int, target, sha, base string, hosts []string, stack *lockStack) (string, []string, error) {
-	var busy []string
-	for host, state := range certHostStates(ctx, hosts) {
-		if state == "offline" || state == "reserved" {
-			continue
+	unique := make([]string, 0, len(hosts))
+	seen := make(map[string]bool, len(hosts))
+	for _, h := range hosts {
+		if !seen[h] {
+			seen[h] = true
+			unique = append(unique, h)
 		}
-		if state == "busy" {
-			busy = append(busy, host)
-			continue
+	}
+	if len(unique) == 0 || ctx.Err() != nil {
+		return "", nil, nil
+	}
+	prober := certHostProberFromContext(ctx)
+	if prober == nil {
+		prober = newCertHostProber(ctx)
+		defer prober.Close()
+	}
+
+	tryBatch := func(batch []string) (string, []string, error) {
+		type cand struct {
+			host      string
+			slot      *lockStack
+			busyOnly  bool
+			admitted  bool
+			offline   bool
+			evaluated bool
 		}
-		values, err := newCertValues(P.Checkout, pr, target, sha, base, host)
-		if err != nil {
-			return "", nil, err
+		cands := make([]cand, len(batch))
+		for i, h := range batch {
+			cands[i].host = h
 		}
-		spec, _ := P.Host(host)
-		slot := &lockStack{}
-		acquired := false
-		for n := range spec.Slots {
-			ok, err := slot.TryLock(fmt.Sprintf("cert-host-%s-%d.lock", host, n))
-			if err != nil {
-				slot.Close()
-				return "", nil, err
+
+		candCtxs := make([]context.Context, len(batch))
+		candCancels := make([]context.CancelFunc, len(batch))
+		for i := range batch {
+			candCtxs[i], candCancels[i] = context.WithCancel(ctx)
+		}
+		defer func() {
+			for _, cancel := range candCancels {
+				cancel()
 			}
-			if ok {
-				acquired = true
+		}()
+
+		var mu sync.Mutex
+		bestWinner := len(batch)
+		var firstErr error
+		cancelAll := func() {
+			for _, cancel := range candCancels {
+				cancel()
+			}
+		}
+
+		evalCand := func(i int) {
+			mu.Lock()
+			skip := i >= bestWinner || firstErr != nil
+			mu.Unlock()
+			if skip || candCtxs[i].Err() != nil {
+				return
+			}
+			host := batch[i]
+			state, ok := prober.State(candCtxs[i], host)
+			if !ok {
+				return
+			}
+			if state == "offline" || state == "reserved" {
+				mu.Lock()
+				cands[i].offline = true
+				cands[i].evaluated = true
+				mu.Unlock()
+				return
+			}
+			if state == "busy" {
+				mu.Lock()
+				cands[i].busyOnly = true
+				cands[i].evaluated = true
+				mu.Unlock()
+				return
+			}
+			values, err := newCertValues(P.Checkout, pr, target, sha, base, host)
+			if err != nil {
+				mu.Lock()
+				if firstErr == nil {
+					firstErr = err
+					cancelAll()
+				}
+				mu.Unlock()
+				return
+			}
+			spec, _ := P.Host(host)
+			slot := &lockStack{}
+			acquired := false
+			for n := range spec.Slots {
+				ok, lerr := slot.TryLock(fmt.Sprintf("cert-host-%s-%d.lock", host, n))
+				if lerr != nil {
+					slot.Close()
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = lerr
+						cancelAll()
+					}
+					mu.Unlock()
+					return
+				}
+				if ok {
+					acquired = true
+					break
+				}
+			}
+			if !acquired {
+				slot.Close()
+				mu.Lock()
+				cands[i].busyOnly = true
+				cands[i].evaluated = true
+				mu.Unlock()
+				return
+			}
+			admitted, offline := true, false
+			if len(certHostCommand(host, "admission", values)) > 0 {
+				admitted, offline = certCapacity(candCtxs[i], host, values, nil)
+			}
+			mu.Lock()
+			cands[i].slot = slot
+			cands[i].admitted = admitted
+			cands[i].offline = offline
+			cands[i].evaluated = true
+			if admitted && i < bestWinner {
+				bestWinner = i
+				for q := i + 1; q < len(batch); q++ {
+					candCancels[q]()
+				}
+			}
+			mu.Unlock()
+		}
+
+		if len(batch) == 1 {
+			evalCand(0)
+		} else {
+			workers := min(len(batch), remoteCertProbeWorkers)
+			jobs := make(chan int, len(batch))
+			for i := range batch {
+				jobs <- i
+			}
+			close(jobs)
+			var wg sync.WaitGroup
+			for range workers {
+				wg.Go(func() {
+					for i := range jobs {
+						evalCand(i)
+					}
+				})
+			}
+			wg.Wait()
+		}
+
+		if firstErr != nil {
+			for i := range cands {
+				if cands[i].slot != nil {
+					cands[i].slot.Close()
+				}
+			}
+			return "", nil, firstErr
+		}
+
+		winnerIdx := -1
+		for i := range cands {
+			if cands[i].admitted {
+				winnerIdx = i
 				break
 			}
 		}
-		admitted, offline := false, false
-		if acquired {
-			admitted, offline = certCapacity(ctx, host, values, nil)
-		}
-		if !admitted {
-			slot.Close()
-			if !offline {
-				busy = append(busy, host)
+		if winnerIdx >= 0 {
+			for i := range cands {
+				if i != winnerIdx && cands[i].slot != nil {
+					cands[i].slot.Close()
+				}
 			}
-			continue
+			stack.Push(cands[winnerIdx].slot.Close)
+			return cands[winnerIdx].host, nil, nil
 		}
-		stack.Push(slot.Close)
-		return host, nil, nil
+
+		var busy []string
+		for i := range cands {
+			if cands[i].slot != nil {
+				cands[i].slot.Close()
+			}
+			if ctx.Err() == nil && cands[i].evaluated && (cands[i].busyOnly || !cands[i].offline) {
+				busy = append(busy, cands[i].host)
+			}
+		}
+		return "", busy, nil
 	}
-	return "", busy, nil
+
+	split := 0
+	for split < len(unique) && !prober.NeedsRemote(unique[split]) {
+		split++
+	}
+	var allBusy []string
+	if split > 0 {
+		host, busy, err := tryBatch(unique[:split])
+		if err != nil || host != "" {
+			return host, nil, err
+		}
+		allBusy = append(allBusy, busy...)
+	}
+	if split < len(unique) && ctx.Err() == nil {
+		rem := unique[split:]
+		prober.Warmup(rem)
+		host, busy, err := tryBatch(rem)
+		if err != nil || host != "" {
+			return host, nil, err
+		}
+		allBusy = append(allBusy, busy...)
+	}
+	return "", allBusy, nil
 }
 
 // stopSignal tells routed layers waiting for a host to give up.
@@ -1697,15 +2036,30 @@ func remoteAdmitCertHost(ctx context.Context, pr int, layer string, targets []la
 				}
 			}
 			first = false
+			probeCtx := ctx
+			var prober *certHostProber
+			if len(targets) > 1 && isDefaultRemoteTryAdmit() {
+				prober = newCertHostProber(ctx)
+				probeCtx = withCertHostProber(ctx, prober)
+			}
 			for _, t := range targets {
 				if stopped() || (retrying && expired()) {
+					if prober != nil {
+						prober.Close()
+					}
 					return "", "", false, nil
 				}
-				host, busy, err := remoteTryAdmitCertHost(ctx, pr, t.target, sha, base, t.hosts, stack)
+				host, busy, err := remoteTryAdmitCertHost(probeCtx, pr, t.target, sha, base, t.hosts, stack)
 				if err != nil {
+					if prober != nil {
+						prober.Close()
+					}
 					return "", "", false, err
 				}
 				if host != "" {
+					if prober != nil {
+						prober.Close()
+					}
 					return t.target, host, true, nil
 				}
 				for _, candidate := range busy {
@@ -1713,6 +2067,9 @@ func remoteAdmitCertHost(ctx context.Context, pr int, layer string, targets []la
 						busyHosts = append(busyHosts, candidate)
 					}
 				}
+			}
+			if prober != nil {
+				prober.Close()
 			}
 		}
 		if len(busyHosts) == 0 {
@@ -1890,15 +2247,24 @@ func remoteCertifyRoute(ctx context.Context, pr int, row prHead, requested []str
 			it.stack.Close()
 		}
 	}
+	probeCtx := ctx
+	var prober *certHostProber
+	if len(routables) > 0 && isDefaultRemoteTryAdmit() {
+		prober = newCertHostProber(ctx)
+		probeCtx = withCertHostProber(ctx, prober)
+	}
 	for _, r := range routables {
 		layerStack := &lockStack{}
 		admittedTarget, admittedHost := "", ""
 		var busyHosts []string
 		for _, t := range r.targets {
-			host, busy, err := remoteTryAdmitCertHost(ctx, pr, t.target, sha, base, t.hosts, layerStack)
+			host, busy, err := remoteTryAdmitCertHost(probeCtx, pr, t.target, sha, base, t.hosts, layerStack)
 			if err != nil {
 				layerStack.Close()
 				releaseInitial()
+				if prober != nil {
+					prober.Close()
+				}
 				return 1, err
 			}
 			if host != "" {
@@ -1921,6 +2287,9 @@ func remoteCertifyRoute(ctx context.Context, pr int, row prHead, requested []str
 			layerStack.Close()
 			hosted[r.layer] = true
 		}
+	}
+	if prober != nil {
+		prober.Close()
 	}
 
 	if len(initial) > 0 || len(waiting) > 0 {
@@ -2013,6 +2382,7 @@ func (r *layerRunner) worktree() (string, error) {
 	defer release()
 	wt, err := prepareWorktree(r.ctx, r.pr, r.row.HeadRefOid, r.row.HeadRefName, "cert")
 	if err != nil {
+		r.stop.Set()
 		return "", err
 	}
 	r.wt = wt
