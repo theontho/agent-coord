@@ -6,11 +6,14 @@ import gzip
 import io
 import os
 import shlex
+import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 import types
+import typing
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -29,8 +32,10 @@ def extract_python_source(script_path: Path) -> str:
 
 
 def load_dev_deploy_module() -> types.ModuleType:
-    mod = types.ModuleType("dev_deploy_mod")
+    mod_name = "dev_deploy_mod"
+    mod = types.ModuleType(mod_name)
     mod.__file__ = str(SCRIPT_PATH)
+    sys.modules[mod_name] = mod
     src = extract_python_source(SCRIPT_PATH)
     exec(compile(src, str(SCRIPT_PATH), "exec"), mod.__dict__)
     return mod
@@ -344,6 +349,231 @@ class TestDevDeploy(unittest.TestCase):
             art = dd.prepare_artifact(make_fake_binary(Path(tmp) / "demo.exe", "1.0"), compress=True)
             with self.assertRaises(RuntimeError):
                 dd.deploy_remote(machine, spec, {"demo": art}, force=False)
+
+    def test_module_registered_in_sys_modules_for_dataclasses(self) -> None:
+        self.assertIn(dd.__name__, sys.modules)
+        hints = typing.get_type_hints(dd.BuiltArtifact)
+        self.assertIn("raw_path", hints)
+
+    def test_deploy_remote_multi_bin_corrupt_gzip_fails_without_replacing(self) -> None:
+        spec = dd.ToolSpec(name="multi", bins=(("bin-a", "."), ("bin-b", ".")), version_pkg="main")
+        machine = dd.Machine(
+            name="ex-multi",
+            host="deploy@example.invalid",
+            goos="linux",
+            goarch="amd64",
+            bin_dir="~/.local/bin",
+            restart="none",
+            service="",
+        )
+        script = dd.build_remote_script(machine, spec, {"bin-a": "a" * 64, "bin-b": "b" * 64}, force=False)
+        self.assertNotIn("gzip -dc | tar", script)
+        self.assertIn('gzip -dc > "$tmp_dir/payload.tar"', script)
+        self.assertIn('tar -xf "$tmp_dir/payload.tar" -C "$tmp_dir"', script)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            remote_home = tmp_path / "remote-home"
+            bin_dir = remote_home / ".local" / "bin"
+            bin_dir.mkdir(parents=True)
+            existing_a = make_fake_binary(bin_dir / "bin-a", "bin-a orig")
+            existing_b = make_fake_binary(bin_dir / "bin-b", "bin-b orig")
+            orig_a_bytes = existing_a.read_bytes()
+            orig_b_bytes = existing_b.read_bytes()
+
+            new_a = dd.prepare_artifact(make_fake_binary(tmp_path / "bin-a", "bin-a new"), compress=True)
+            new_b = dd.prepare_artifact(make_fake_binary(tmp_path / "bin-b", "bin-b new"), compress=True)
+            valid_tgz = dd.build_tar_gz_bytes([("bin-a", new_a), ("bin-b", new_b)])
+            # Corrupt the gzip CRC/ISIZE trailer after a complete tar stream.
+            corrupt_tgz = valid_tgz[:-4] + bytes([valid_tgz[-4] ^ 0xFF]) + valid_tgz[-3:]
+
+            real_popen = subprocess.Popen
+
+            def fake_popen(cmd: list[str], **kwargs: object) -> subprocess.Popen[bytes]:
+                env = os.environ.copy()
+                env["HOME"] = str(remote_home)
+                return real_popen(["/bin/sh", "-c", cmd[-1]], env=env, **kwargs)  # type: ignore[arg-type]
+
+            with (
+                mock.patch.object(dd.subprocess, "Popen", side_effect=fake_popen),
+                mock.patch.object(dd, "build_tar_gz_bytes", return_value=corrupt_tgz),
+            ):
+                with self.assertRaises(RuntimeError):
+                    dd.deploy_remote(machine, spec, {"bin-a": new_a, "bin-b": new_b}, force=False)
+
+            self.assertEqual(existing_a.read_bytes(), orig_a_bytes)
+            self.assertEqual(existing_b.read_bytes(), orig_b_bytes)
+            leftover = [p.name for p in bin_dir.iterdir() if p.name.startswith(".dev-deploy.")]
+            self.assertEqual(leftover, [])
+
+    def test_git_meta_reproducible_clean_dirty_and_source_date_epoch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            git_env = {
+                **os.environ,
+                "GIT_AUTHOR_NAME": "Test User",
+                "GIT_AUTHOR_EMAIL": "test@example.invalid",
+                "GIT_COMMITTER_NAME": "Test User",
+                "GIT_COMMITTER_EMAIL": "test@example.invalid",
+                "GIT_AUTHOR_DATE": "2026-01-02T03:04:05Z",
+                "GIT_COMMITTER_DATE": "2026-01-02T03:04:05Z",
+            }
+            git_env.pop("SOURCE_DATE_EPOCH", None)
+
+            def run_git(*args: str) -> None:
+                subprocess.run(["git", "-C", str(repo), *args], env=git_env, check=True, capture_output=True)
+
+            run_git("init", "-b", "main")
+            src = repo / "hello.txt"
+            src.write_text("v1\n", encoding="utf-8")
+            run_git("add", "hello.txt")
+            run_git("commit", "-m", "init")
+
+            with mock.patch.dict(os.environ, git_env, clear=True):
+                m1 = dd.git_meta(repo)
+                m2 = dd.git_meta(repo)
+            self.assertEqual(m1, m2)
+            self.assertEqual(m1.branch, "main")
+            self.assertFalse(m1.commit.endswith("-dirty"))
+            self.assertIn("2026-01-02T03:04:05", m1.build_time)
+
+            # Dirty tree derives deterministic timestamp from modified/untracked files.
+            src.write_text("v2\n", encoding="utf-8")
+            os.utime(src, (1700000123, 1700000123))
+            with mock.patch.dict(os.environ, git_env, clear=True):
+                d1 = dd.git_meta(repo)
+                d2 = dd.git_meta(repo)
+            self.assertEqual(d1, d2)
+            self.assertTrue(d1.commit.endswith("-dirty"))
+            self.assertEqual(d1.build_time, "2023-11-14T22:15:23Z")
+
+            # SOURCE_DATE_EPOCH overrides build_time deterministically.
+            sde_env = {**git_env, "SOURCE_DATE_EPOCH": "1700000000"}
+            with mock.patch.dict(os.environ, sde_env, clear=True):
+                s1 = dd.git_meta(repo)
+            self.assertEqual(s1.build_time, "2023-11-14T22:13:20Z")
+
+    def test_repeated_builds_of_identical_sources_skip_upload(self) -> None:
+        if shutil.which("go") is None:
+            self.skipTest("go toolchain not installed")
+
+        go_env_out = subprocess.check_output(["go", "env", "GOOS", "GOARCH"], text=True).split()
+        host_goos, host_goarch = go_env_out[0], go_env_out[1]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = tmp_path / "repo"
+            pkg_dir = repo / "tools" / "demo"
+            pkg_dir.mkdir(parents=True)
+            (pkg_dir / "go.mod").write_text("module example.invalid/demo\n\ngo 1.21\n", encoding="utf-8")
+            (pkg_dir / "main.go").write_text(
+                'package main\n'
+                'import "fmt"\n'
+                'var (buildDev, buildBranch, buildCommit, buildTime string)\n'
+                'func main() { fmt.Printf("demo %s %s\\n", buildCommit, buildTime) }\n',
+                encoding="utf-8",
+            )
+            git_env = {
+                **os.environ,
+                "GIT_AUTHOR_NAME": "Test User",
+                "GIT_AUTHOR_EMAIL": "test@example.invalid",
+                "GIT_COMMITTER_NAME": "Test User",
+                "GIT_COMMITTER_EMAIL": "test@example.invalid",
+                "GIT_AUTHOR_DATE": "2026-01-02T03:04:05Z",
+                "GIT_COMMITTER_DATE": "2026-01-02T03:04:05Z",
+            }
+            git_env.pop("SOURCE_DATE_EPOCH", None)
+            subprocess.run(["git", "-C", str(repo), "init", "-b", "main"], env=git_env, check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "add", "."], env=git_env, check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], env=git_env, check=True, capture_output=True)
+
+            spec = dd.ToolSpec(name="demo", bins=(("demo", "."),), version_pkg="main")
+            out1_dir = tmp_path / "build1"
+            out2_dir = tmp_path / "build2"
+            out1_dir.mkdir()
+            out2_dir.mkdir()
+
+            with mock.patch.dict(os.environ, git_env, clear=True):
+                meta1 = dd.git_meta(repo)
+                art1 = dd.build_one_target(
+                    repo,
+                    spec,
+                    host_goos,
+                    host_goarch,
+                    "demo",
+                    ".",
+                    dd.build_ldflags(spec, meta1),
+                    out1_dir,
+                    compress=True,
+                )
+                meta2 = dd.git_meta(repo)
+                art2 = dd.build_one_target(
+                    repo,
+                    spec,
+                    host_goos,
+                    host_goarch,
+                    "demo",
+                    ".",
+                    dd.build_ldflags(spec, meta2),
+                    out2_dir,
+                    compress=True,
+                )
+
+            self.assertEqual(meta1, meta2)
+            self.assertEqual(art1.sha256, art2.sha256)
+
+            remote_home = tmp_path / "remote-home"
+            remote_home.mkdir()
+            machine = dd.Machine(
+                name="ex-repro",
+                host="deploy@example.invalid",
+                goos=host_goos,
+                goarch=host_goarch,
+                bin_dir="~/.local/bin",
+                restart="none",
+                service="",
+            )
+
+            uploaded_bytes: list[int] = []
+            real_popen = subprocess.Popen
+
+            def fake_popen(cmd: list[str], **kwargs: object) -> subprocess.Popen[bytes]:
+                env = os.environ.copy()
+                env["HOME"] = str(remote_home)
+                proc = real_popen(["/bin/sh", "-c", cmd[-1]], env=env, **kwargs)  # type: ignore[arg-type]
+                orig_stdin = proc.stdin
+                written = [0]
+                closed = [False]
+
+                class CountingWriter:
+                    def write(self, data: bytes) -> int:
+                        written[0] += len(data)
+                        assert orig_stdin is not None
+                        return orig_stdin.write(data)
+
+                    def flush(self) -> None:
+                        assert orig_stdin is not None
+                        if not closed[0]:
+                            orig_stdin.flush()
+
+                    def close(self) -> None:
+                        assert orig_stdin is not None
+                        if not closed[0]:
+                            closed[0] = True
+                            orig_stdin.close()
+                            uploaded_bytes.append(written[0])
+
+                proc.stdin = CountingWriter()  # type: ignore[assignment]
+                return proc
+
+            with mock.patch.object(dd.subprocess, "Popen", side_effect=fake_popen):
+                res1 = dd.deploy_remote(machine, spec, {"demo": art1}, force=False)
+                res2 = dd.deploy_remote(machine, spec, {"demo": art2}, force=False)
+
+            self.assertEqual(uploaded_bytes, [art1.gz_size, 0])
+            self.assertTrue(any("installed ~/.local/bin/demo" in line for line in res1))
+            self.assertTrue(any("skipped ~/.local/bin/demo (sha256 match)" in line for line in res2))
 
 
 if __name__ == "__main__":

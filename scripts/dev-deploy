@@ -168,6 +168,30 @@ def load_machines(config_path: Path, tool: str, only: list[str]) -> list[Machine
     return selected
 
 
+def _dirty_tree_max_mtime(root: Path, status_z: bytes) -> int | None:
+    """Return max integer mtime (seconds) across dirty/untracked paths in git status -z output."""
+    tokens = status_z.split(b"\0")
+    i = 0
+    max_mtime: int | None = None
+    while i < len(tokens):
+        entry = tokens[i]
+        i += 1
+        if len(entry) < 4:
+            continue
+        xy = entry[:2]
+        rel_path = os.fsdecode(entry[3:])
+        if xy[0:1] in (b"R", b"C") or xy[1:2] in (b"R", b"C"):
+            i += 1  # skip original path token for renames/copies
+        try:
+            st = (root / rel_path).lstat()
+        except OSError:
+            continue
+        mtime_sec = int(st.st_mtime)
+        if max_mtime is None or mtime_sec > max_mtime:
+            max_mtime = mtime_sec
+    return max_mtime
+
+
 def git_meta(root: Path) -> GitBuildMeta:
     def run_git(*args: str) -> str:
         res = subprocess.run(
@@ -182,9 +206,32 @@ def git_meta(root: Path) -> GitBuildMeta:
     if branch == "HEAD":
         branch = ""
     commit = run_git("rev-parse", "--short=12", "HEAD")
-    if commit and run_git("status", "--porcelain"):
+
+    status_res = subprocess.run(
+        ["git", "-C", str(root), "status", "--porcelain", "-z", "-uall"],
+        capture_output=True,
+        check=False,
+    )
+    status_z = status_res.stdout if status_res.returncode == 0 else b""
+    dirty = bool(status_z)
+    if commit and dirty:
         commit += "-dirty"
-    build_time = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    if sde := os.environ.get("SOURCE_DATE_EPOCH", "").strip():
+        try:
+            epoch = int(sde)
+        except ValueError as exc:
+            raise SystemExit(f"error: invalid SOURCE_DATE_EPOCH={sde!r}") from exc
+        build_time = datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    elif dirty:
+        max_mtime = _dirty_tree_max_mtime(root, status_z)
+        if max_mtime is not None:
+            build_time = datetime.fromtimestamp(max_mtime, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        else:
+            build_time = run_git("log", "-1", "--format=%cI") or "1970-01-01T00:00:00Z"
+    else:
+        build_time = run_git("log", "-1", "--format=%cI") or "1970-01-01T00:00:00Z"
+
     return GitBuildMeta(branch=branch, commit=commit, build_time=build_time)
 
 
@@ -410,7 +457,9 @@ def build_remote_script(
                 "trap 'rm -rf \"$tmp_dir\"' EXIT",
                 'rm -rf "$tmp_dir"',
                 'mkdir -p "$tmp_dir"',
-                'gzip -dc | tar -xf - -C "$tmp_dir"',
+                'gzip -dc > "$tmp_dir/payload.tar"',
+                'tar -xf "$tmp_dir/payload.tar" -C "$tmp_dir"',
+                'rm -f "$tmp_dir/payload.tar"',
                 f"for b in {q_all}; do",
                 '  if [ -f "$tmp_dir/$b" ]; then',
                 '    chmod 0755 "$tmp_dir/$b"',
