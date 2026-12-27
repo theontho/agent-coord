@@ -792,6 +792,12 @@ func (c *winCaps) Peak() int64 {
 	return c.peak
 }
 
+// configureCommandTimeout bounds stdout/stderr pipe wait after context
+// cancellation so lingering descendants cannot hang Output indefinitely.
+func configureCommandTimeout(cmd *exec.Cmd) {
+	cmd.WaitDelay = 250 * time.Millisecond
+}
+
 func (c *winCaps) Close() {
 	c.once.Do(func() {
 		close(c.done)

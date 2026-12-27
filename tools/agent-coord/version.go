@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime"
 	"runtime/debug"
@@ -37,17 +38,23 @@ type vcsBuildInfo struct {
 }
 
 var (
-	vcsBuildOnce       sync.Once
-	vcsBuildCached     vcsBuildInfo
-	lookupVCSBuildInfo = func() vcsBuildInfo {
-		vcsBuildOnce.Do(func() {
-			vcsBuildCached = readVCSBuildInfoUncached()
-		})
-		return vcsBuildCached
-	}
+	vcsBuildOnce        sync.Once
+	vcsBuildCached      vcsBuildInfo
+	lookupVCSBuildInfo  = defaultLookupVCSBuildInfo
 	lookupSourceGitInfo = defaultLookupSourceGitInfo
 	lookupExeModTime    = defaultLookupExeModTime
 )
+
+func defaultLookupVCSBuildInfo() vcsBuildInfo {
+	vcsBuildOnce.Do(func() {
+		vcsBuildCached = readVCSBuildInfoUncached()
+	})
+	return vcsBuildCached
+}
+
+func isDefaultLookupVCSBuildInfo() bool {
+	return reflect.ValueOf(lookupVCSBuildInfo).Pointer() == reflect.ValueOf(defaultLookupVCSBuildInfo).Pointer()
+}
 
 func defaultLookupExeModTime() string {
 	exe, err := os.Executable()
@@ -104,7 +111,9 @@ func defaultLookupSourceGitInfo(expectedRev string) (branch, commit string, dirt
 	return branch, commit, dirty, true
 }
 
-func readVCSBuildInfoUncached() vcsBuildInfo {
+// readBuildInfoVCS extracts commit/dirty/time stamped into the binary by the
+// Go toolchain without spawning git subprocesses.
+func readBuildInfoVCS() vcsBuildInfo {
 	var info vcsBuildInfo
 	if bi, ok := debug.ReadBuildInfo(); ok {
 		for _, s := range bi.Settings {
@@ -134,6 +143,11 @@ func readVCSBuildInfoUncached() vcsBuildInfo {
 			}
 		}
 	}
+	return info
+}
+
+func readVCSBuildInfoUncached() vcsBuildInfo {
+	info := readBuildInfoVCS()
 	if branch, commit, dirty, ok := lookupSourceGitInfo(info.commit); ok {
 		if info.branch == "" && branch != "" {
 			info.branch = branch
@@ -449,9 +463,20 @@ func versionString() string {
 	commit := strings.TrimSpace(buildCommit)
 	dirty := false
 	if commit == "" {
-		vcs := readVCSBuildInfo()
-		commit = vcs.commit
-		dirty = vcs.dirty
+		// versionString only needs commit+dirty (never branch): if Go stamped
+		// vcs.revision into debug.ReadBuildInfo, avoid spawning git via
+		// lookupSourceGitInfo.
+		if isDefaultLookupVCSBuildInfo() {
+			if bi := readBuildInfoVCS(); bi.commit != "" {
+				commit = bi.commit
+				dirty = bi.dirty
+			}
+		}
+		if commit == "" {
+			vcs := readVCSBuildInfo()
+			commit = vcs.commit
+			dirty = vcs.dirty
+		}
 	}
 	if tag == "" {
 		if v := lookupModuleVersion(); isModuleRelease(v) {
