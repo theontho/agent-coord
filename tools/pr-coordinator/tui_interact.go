@@ -1,7 +1,6 @@
 package prcoord
 
 import (
-	"fmt"
 	"net"
 	"net/url"
 	"regexp"
@@ -173,7 +172,11 @@ type tuiPrivacyRedactor struct {
 	replacements    map[string]string
 	urlReplacements map[string]string
 	repKeys         []string
+	replacer        *strings.Replacer
 	repDirty        bool
+	urlKeys         []string
+	urlReplacer     *strings.Replacer
+	urlDirty        bool
 }
 
 func newTuiPrivacyRedactor(level int) *tuiPrivacyRedactor {
@@ -196,6 +199,27 @@ func (r *tuiPrivacyRedactor) remember(raw, alias string) {
 	}
 }
 
+// aliasNoRemember assigns a deterministic kind-N alias without registering raw
+// in r.replacements (used for high-cardinality ephemeral IDs such as per-event
+// IDs or values already matched directly by dedicated regexes).
+func (r *tuiPrivacyRedactor) aliasNoRemember(kind, raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "-" || raw == "unknown" || raw == "local" {
+		return raw
+	}
+	m := r.maps[kind]
+	if m == nil {
+		m = make(map[string]string)
+		r.maps[kind] = m
+	}
+	if v, ok := m[raw]; ok {
+		return v
+	}
+	v := kind + "-" + strconv.Itoa(len(m)+1)
+	m[raw] = v
+	return v
+}
+
 func (r *tuiPrivacyRedactor) alias(kind, raw string) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" || raw == "-" || raw == "unknown" || raw == "local" {
@@ -209,7 +233,7 @@ func (r *tuiPrivacyRedactor) alias(kind, raw string) string {
 	if v, ok := m[raw]; ok {
 		return v
 	}
-	v := fmt.Sprintf("%s-%d", kind, len(m)+1)
+	v := kind + "-" + strconv.Itoa(len(m)+1)
 	m[raw] = v
 	r.remember(raw, v)
 	return v
@@ -302,7 +326,7 @@ func (r *tuiPrivacyRedactor) sha(s string) string {
 	if r.level < 2 {
 		return s
 	}
-	return r.alias("sha", s)
+	return r.aliasNoRemember("sha", s)
 }
 
 func (r *tuiPrivacyRedactor) label(lab, machinePrefix string) string {
@@ -326,8 +350,117 @@ var (
 	reHexSHA    = regexp.MustCompile(`\b[0-9a-f]{7,40}\b`)
 )
 
+func hasHomePathTrigger(s string) bool {
+	return strings.Contains(s, "/Users/") || strings.Contains(s, "/home/") || strings.Contains(s, `\Users\`)
+}
+
+func hasHexRun7(s string) bool {
+	run := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') {
+			run++
+			if run >= 7 {
+				return true
+			}
+		} else {
+			run = 0
+		}
+	}
+	return false
+}
+
+func (r *tuiPrivacyRedactor) ensureReplacer() *strings.Replacer {
+	if !r.repDirty && r.replacer != nil {
+		return r.replacer
+	}
+	keys := make([]string, 0, len(r.replacements))
+	for k := range r.replacements {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if len(keys[i]) != len(keys[j]) {
+			return len(keys[i]) > len(keys[j])
+		}
+		return keys[i] < keys[j]
+	})
+	pairs := make([]string, 0, len(keys)*2)
+	for _, k := range keys {
+		pairs = append(pairs, k, r.replacements[k])
+	}
+	r.repKeys = keys
+	r.replacer = strings.NewReplacer(pairs...)
+	r.repDirty = false
+	return r.replacer
+}
+
+func (r *tuiPrivacyRedactor) ensureURLReplacer() *strings.Replacer {
+	if !r.urlDirty && r.urlReplacer != nil {
+		return r.urlReplacer
+	}
+	keys := make([]string, 0, len(r.urlReplacements))
+	for k := range r.urlReplacements {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if len(keys[i]) != len(keys[j]) {
+			return len(keys[i]) > len(keys[j])
+		}
+		return keys[i] < keys[j]
+	})
+	pairs := make([]string, 0, len(keys)*2)
+	for _, k := range keys {
+		pairs = append(pairs, k, r.urlReplacements[k])
+	}
+	r.urlKeys = keys
+	r.urlReplacer = strings.NewReplacer(pairs...)
+	r.urlDirty = false
+	return r.urlReplacer
+}
+
 func (r *tuiPrivacyRedactor) scrubText(s string) string {
-	out, _ := r.scrubTextWithCursor(s, 0)
+	if s == "" || r == nil || r.level <= 0 {
+		return s
+	}
+	out := s
+	// Replace full remembered URLs before host/path regexes so scheme, host,
+	// path, query, and fragment are redacted atomically without leaking query params.
+	if len(r.urlReplacements) > 0 {
+		out = r.ensureURLReplacer().Replace(out)
+	}
+	if strings.Contains(out, "github.com/") {
+		out = reGitHubURL.ReplaceAllStringFunc(out, func(m string) string {
+			if _, after, ok := strings.Cut(m, "github.com/"); ok {
+				return "https://github.com/" + r.repo(after)
+			}
+			return m
+		})
+	}
+	if strings.IndexByte(out, '@') >= 0 {
+		out = reEmail.ReplaceAllStringFunc(out, func(m string) string {
+			return r.aliasNoRemember("user", m) + "@example"
+		})
+	}
+	if hasHomePathTrigger(out) {
+		out = reHomePath.ReplaceAllStringFunc(out, func(m string) string {
+			return "~/" + r.aliasNoRemember("path", m)
+		})
+	}
+	if strings.IndexByte(out, '.') >= 0 {
+		out = rePrivHost.ReplaceAllStringFunc(out, func(m string) string {
+			return r.aliasNoRemember("host", m)
+		})
+	}
+	// Replace any remembered project/repo/host/branch/user/agent identifiers
+	// longest-first in a single pass via cached strings.Replacer.
+	if len(r.replacements) > 0 {
+		out = r.ensureReplacer().Replace(out)
+	}
+	if r.level >= 2 && hasHexRun7(out) {
+		out = reHexSHA.ReplaceAllStringFunc(out, func(m string) string {
+			return r.aliasNoRemember("sha", m)
+		})
+	}
 	return out
 }
 
@@ -385,23 +518,40 @@ func (r *tuiPrivacyRedactor) scrubTextWithCursor(s string, cursorRune int) (stri
 		return b.String(), newPos
 	}
 
-	applyLiteral := func(cur string, curPos int, needle, rep string) (string, int) {
-		if needle == "" || !strings.Contains(cur, needle) {
+	applySinglePassLiterals := func(cur string, curPos int, keys []string, m map[string]string) (string, int) {
+		if len(keys) == 0 || cur == "" {
 			return cur, curPos
 		}
+		var byFirst [256][]string
+		for _, k := range keys {
+			if k != "" {
+				byFirst[k[0]] = append(byFirst[k[0]], k)
+			}
+		}
 		var b strings.Builder
-		b.Grow(len(cur))
 		last := 0
 		newPos := curPos
 		posMapped := false
-		for {
-			rel := strings.Index(cur[last:], needle)
-			if rel < 0 {
-				break
+		for i := 0; i < len(cur); {
+			cands := byFirst[cur[i]]
+			matchedKey := ""
+			for _, k := range cands {
+				if strings.HasPrefix(cur[i:], k) {
+					matchedKey = k
+					break
+				}
 			}
-			start := last + rel
-			end := start + len(needle)
+			if matchedKey == "" {
+				i++
+				continue
+			}
+			if last == 0 {
+				b.Grow(len(cur))
+			}
+			start := i
+			end := i + len(matchedKey)
 			b.WriteString(cur[last:start])
+			rep := m[matchedKey]
 			repStart := b.Len()
 			b.WriteString(rep)
 			if !posMapped && curPos <= end {
@@ -413,6 +563,10 @@ func (r *tuiPrivacyRedactor) scrubTextWithCursor(s string, cursorRune int) (stri
 				posMapped = true
 			}
 			last = end
+			i = end
+		}
+		if last == 0 {
+			return cur, curPos
 		}
 		b.WriteString(cur[last:])
 		if !posMapped {
@@ -425,59 +579,41 @@ func (r *tuiPrivacyRedactor) scrubTextWithCursor(s string, cursorRune int) (stri
 	// Replace full remembered URLs before host/path regexes so scheme, host,
 	// path, query, and fragment are redacted atomically without leaking query params.
 	if len(r.urlReplacements) > 0 {
-		urlKeys := make([]string, 0, len(r.urlReplacements))
-		for k := range r.urlReplacements {
-			urlKeys = append(urlKeys, k)
-		}
-		sort.Slice(urlKeys, func(i, j int) bool {
-			if len(urlKeys[i]) != len(urlKeys[j]) {
-				return len(urlKeys[i]) > len(urlKeys[j])
+		_ = r.ensureURLReplacer()
+		out, byteCur = applySinglePassLiterals(out, byteCur, r.urlKeys, r.urlReplacements)
+	}
+	if strings.Contains(out, "github.com/") {
+		out, byteCur = applyRegex(out, byteCur, reGitHubURL, func(m string) string {
+			if _, after, ok := strings.Cut(m, "github.com/"); ok {
+				return "https://github.com/" + r.repo(after)
 			}
-			return urlKeys[i] < urlKeys[j]
+			return m
 		})
-		for _, k := range urlKeys {
-			out, byteCur = applyLiteral(out, byteCur, k, r.urlReplacements[k])
-		}
 	}
-	out, byteCur = applyRegex(out, byteCur, reGitHubURL, func(m string) string {
-		sub := reGitHubURL.FindStringSubmatch(m)
-		if len(sub) == 3 {
-			return "https://github.com/" + r.repo(sub[1]+"/"+sub[2])
-		}
-		return m
-	})
-	out, byteCur = applyRegex(out, byteCur, reEmail, func(m string) string {
-		return r.alias("user", m) + "@example"
-	})
-	out, byteCur = applyRegex(out, byteCur, reHomePath, func(m string) string {
-		return "~/" + r.alias("path", m)
-	})
-	out, byteCur = applyRegex(out, byteCur, rePrivHost, func(m string) string {
-		return r.alias("host", m)
-	})
+	if strings.IndexByte(out, '@') >= 0 {
+		out, byteCur = applyRegex(out, byteCur, reEmail, func(m string) string {
+			return r.aliasNoRemember("user", m) + "@example"
+		})
+	}
+	if hasHomePathTrigger(out) {
+		out, byteCur = applyRegex(out, byteCur, reHomePath, func(m string) string {
+			return "~/" + r.aliasNoRemember("path", m)
+		})
+	}
+	if strings.IndexByte(out, '.') >= 0 {
+		out, byteCur = applyRegex(out, byteCur, rePrivHost, func(m string) string {
+			return r.aliasNoRemember("host", m)
+		})
+	}
 	// Replace any remembered project/repo/host/branch/user/agent identifiers
-	// longest-first so compound strings match cleanly.
+	// longest-first in a single non-recursive pass matching scrubText.
 	if len(r.replacements) > 0 {
-		if r.repDirty {
-			r.repKeys = make([]string, 0, len(r.replacements))
-			for k := range r.replacements {
-				r.repKeys = append(r.repKeys, k)
-			}
-			sort.Slice(r.repKeys, func(i, j int) bool {
-				if len(r.repKeys[i]) != len(r.repKeys[j]) {
-					return len(r.repKeys[i]) > len(r.repKeys[j])
-				}
-				return r.repKeys[i] < r.repKeys[j]
-			})
-			r.repDirty = false
-		}
-		for _, k := range r.repKeys {
-			out, byteCur = applyLiteral(out, byteCur, k, r.replacements[k])
-		}
+		_ = r.ensureReplacer()
+		out, byteCur = applySinglePassLiterals(out, byteCur, r.repKeys, r.replacements)
 	}
-	if r.level >= 2 {
+	if r.level >= 2 && hasHexRun7(out) {
 		out, byteCur = applyRegex(out, byteCur, reHexSHA, func(m string) string {
-			return r.alias("sha", m)
+			return r.aliasNoRemember("sha", m)
 		})
 	}
 	if byteCur < 0 {
@@ -535,6 +671,7 @@ func (r *tuiPrivacyRedactor) redactDashURL(raw string) string {
 	redacted := u.String()
 	if raw != redacted {
 		r.urlReplacements[raw] = redacted
+		r.urlDirty = true
 	}
 	return redacted
 }
@@ -571,11 +708,34 @@ func tuiRedactSnapshot(snap tuiSnapshot, level int) (tuiSnapshot, *tuiPrivacyRed
 	// regardless of field iteration order.
 	for _, h := range snap.hosts {
 		r.registerHostAliases(h.Key, h.Display, h.SSH)
+		if h.Probe != nil {
+			for _, l := range h.Probe.Leases {
+				if l.Unit != "" {
+					r.alias("unit", l.Unit)
+				}
+				if level >= 2 && l.ID != "" {
+					r.alias("lease", l.ID)
+				}
+			}
+			for _, lk := range h.Probe.Locks {
+				r.alias("lock", lk)
+			}
+		}
 	}
 	for _, p := range snap.prs {
 		r.user(p.Author)
 		r.branch(p.Branch)
 		r.host(p.Machine)
+		if p.Train != nil && p.Train.Worktree != "" {
+			r.alias("path", p.Train.Worktree)
+		}
+		if level >= 2 {
+			for _, c := range p.Conflicts {
+				for _, f := range c.Files {
+					r.alias("file", f)
+				}
+			}
+		}
 	}
 	for _, is := range snap.issues {
 		r.user(is.Author)
@@ -893,6 +1053,9 @@ func tuiRedactSnapshot(snap tuiSnapshot, level int) (tuiSnapshot, *tuiPrivacyRed
 
 	// Redact unified events list.
 	if len(snap.events) > 0 {
+		if level >= 2 && r.maps["ev"] == nil {
+			r.maps["ev"] = make(map[string]string, len(snap.events))
+		}
 		evs := make([]tuiEventRow, len(snap.events))
 		for i, ev := range snap.events {
 			ev.Agent = r.agent(ev.Agent)
@@ -903,7 +1066,7 @@ func tuiRedactSnapshot(snap tuiSnapshot, level int) (tuiSnapshot, *tuiPrivacyRed
 			ev.Answer = r.redactFreeText(ev.Answer)
 			ev.URL = r.scrubText(ev.URL)
 			if level >= 2 && ev.ID != "" && (ev.Kind == "event") {
-				ev.ID = r.alias("ev", ev.ID)
+				ev.ID = r.aliasNoRemember("ev", ev.ID)
 			} else if ev.ID != "" {
 				ev.ID = r.scrubText(ev.ID)
 			}
@@ -951,6 +1114,9 @@ func (r *tuiPrivacyRedactor) redactLogTail(t tuiLogTail) tuiLogTail {
 // privacy level 2 while preserving exact visible width so box borders and
 // table columns never shift.
 func tuiMaskMoneyLine(line string) string {
+	if strings.IndexByte(line, '$') < 0 {
+		return line
+	}
 	return reDollarAmt.ReplaceAllStringFunc(line, func(m string) string {
 		n := len(m)
 		switch {

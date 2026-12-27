@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
@@ -97,9 +98,14 @@ func dashboardGraphSvg(g *Graph) string {
 	for i := range g.Nodes {
 		nodes[g.Nodes[i].N] = &g.Nodes[i]
 	}
-	conflicted, waiting := map[int]bool{}, map[int]bool{}
+	conflicted, waiting := make(map[int]bool, len(nodes)), make(map[int]bool, len(g.Waits))
+	degByNode := make(map[int]int, len(nodes))
 	for _, c := range g.Conflicts {
 		conflicted[c.A], conflicted[c.B] = true, true
+		degByNode[c.A]++
+		if c.B != c.A {
+			degByNode[c.B]++
+		}
 	}
 	for _, w := range g.Waits {
 		waiting[w.From] = true
@@ -173,12 +179,7 @@ func dashboardGraphSvg(g *Graph) string {
 		if slices.Contains(v.Labels, P.Cfg.Labels.Priority) {
 			stroke = "#ff9800"
 		}
-		deg := 0
-		for _, c := range g.Conflicts {
-			if c.A == n || c.B == n {
-				deg++
-			}
-		}
+		deg := degByNode[n]
 		degText := ""
 		if deg != 0 {
 			degText = " · " + strconv.Itoa(deg) + " ✕"
@@ -212,22 +213,25 @@ func dashboardGraphSvg(g *Graph) string {
 
 // dashboardConflictMatrix tables which PRs conflict, with the files.
 func dashboardConflictMatrix(g *Graph, nodes map[int]*GraphNode, conflicted map[int]bool, numbers []int) string {
-	var ns []int
+	ns := make([]int, 0, len(conflicted))
 	for _, n := range numbers {
 		if conflicted[n] {
 			ns = append(ns, n)
 		}
 	}
 	pair := func(a, b int) [2]int { return [2]int{min(a, b), max(a, b)} }
-	files := map[[2]int][]string{}
+	files := make(map[[2]int][]string, len(g.Conflicts))
 	for _, c := range g.Conflicts {
 		files[pair(c.A, c.B)] = c.Files
 	}
 	var m strings.Builder
+	m.Grow(256 + len(ns)*len(ns)*10 + len(g.Conflicts)*96)
 	m.WriteString("<details style='margin-top:8px'><summary><b>Conflict matrix</b> (hover a cell for files)</summary>" +
 		"<table style='width:auto;font-size:12px'><tr><th></th>")
 	for _, n := range ns {
-		fmt.Fprintf(&m, "<th>#%d</th>", n)
+		m.WriteString("<th>#")
+		m.WriteString(strconv.Itoa(n))
+		m.WriteString("</th>")
 	}
 	m.WriteString("</tr>")
 	for _, r := range ns {
@@ -235,14 +239,21 @@ func dashboardConflictMatrix(g *Graph, nodes map[int]*GraphNode, conflicted map[
 		if v := nodes[r]; v != nil {
 			title = v.Title
 		}
-		fmt.Fprintf(&m, "<tr><th title='%s'>#%d</th>", esc(title), r)
+		m.WriteString("<tr><th title='")
+		m.WriteString(esc(title))
+		m.WriteString("'>#")
+		m.WriteString(strconv.Itoa(r))
+		m.WriteString("</th>")
 		for _, c := range ns {
 			switch f := files[pair(r, c)]; {
 			case r == c:
 				m.WriteString("<td style='background:#2a2a2a'></td>")
 			case len(f) > 0:
-				fmt.Fprintf(&m, "<td title='%s' style='background:#b71c1c;text-align:center'>%d</td>",
-					esc(strings.Join(f, "\n")), len(f))
+				m.WriteString("<td title='")
+				m.WriteString(esc(strings.Join(f, "\n")))
+				m.WriteString("' style='background:#b71c1c;text-align:center'>")
+				m.WriteString(strconv.Itoa(len(f)))
+				m.WriteString("</td>")
 			default:
 				m.WriteString("<td></td>")
 			}
@@ -460,31 +471,80 @@ func dashboardMainPage() (string, error) {
 	return dashboardMainPageWithReadOnly(true)
 }
 
-// dashboardMainPageWithReadOnly renders the main page from the data files.
+// dashboardMainPageWithReadOnly renders the main page from the data files,
+// using the (mtime, size) response cache when inputs are unchanged.
 func dashboardMainPageWithReadOnly(readOnly bool) (string, error) {
-	d, err := loadDashboardData()
+	entry, err := dashboardGetMainPageEntry(readOnly)
 	if err != nil {
 		return "", err
 	}
-	page, err := d.page(readOnly)
-	return strings.ReplaceAll(page, "__REPO_WEB__", P.Web), err
+	return entry.body, nil
+}
+
+// dashboardRenderMainPageUncached renders the main page directly from disk and
+// reports whether open questions/active agents require minute-bucket expiry
+// and any sub-day Azure budget freshness deadline.
+func dashboardRenderMainPageUncached(readOnly bool) (page string, hasTimeSensitive bool, hasAzure bool, expiresAt time.Time, err error) {
+	d, err := loadDashboardData()
+	if err != nil {
+		return "", false, false, time.Time{}, err
+	}
+	for _, q := range d.Questions {
+		if q.Answer == "" && q.Asked != "" {
+			hasTimeSensitive = true
+			break
+		}
+	}
+	if !hasTimeSensitive && P.Cfg.Dashboard.ShowAgentQuestions {
+		for _, q := range d.AgentQuestions {
+			if q.Answer == "" && q.Asked != "" {
+				hasTimeSensitive = true
+				break
+			}
+		}
+	}
+	if !hasTimeSensitive && d.State != nil {
+		for _, a := range d.State.Agents {
+			if a.Status == "working" || a.Status == "waiting" {
+				hasTimeSensitive = true
+				break
+			}
+		}
+	}
+	if P.Cfg.AzureBudget.Subscription != "" {
+		hasAzure = true
+		_, expiresAt = azureBudgetStatusWithExpiry(P, app.Clock.Now().UTC())
+	}
+	raw, err := d.page(readOnly)
+	if err != nil {
+		return "", false, false, time.Time{}, err
+	}
+	return strings.ReplaceAll(raw, "__REPO_WEB__", P.Web), hasTimeSensitive, hasAzure, expiresAt, nil
 }
 
 // dashboardPRs is the tracked PRs, in order, with the landing train's
 // PRs waiting for readiness capacity.
 func (d *dashboardData) dashboardPRs() []state.PR {
 	prs := slices.Clone(d.State.PRs)
+	idxByPR := make(map[int]int, len(prs))
+	for i, pr := range prs {
+		if _, exists := idxByPR[pr.Number]; !exists {
+			idxByPR[pr.Number] = i
+		}
+	}
 	for _, row := range d.Train {
 		if row.Stage != "waiting-capacity" {
 			continue
 		}
-		i := slices.IndexFunc(prs, func(pr state.PR) bool { return pr.Number == row.PR })
-		if i < 0 {
+		i, ok := idxByPR[row.PR]
+		if !ok {
 			pr := state.PR{Number: row.PR}
 			if t := d.Triage[row.PR]; t != nil {
 				pr.Title = t.Title
 			}
-			prs, i = append(prs, pr), len(prs)
+			i = len(prs)
+			prs = append(prs, pr)
+			idxByPR[row.PR] = i
 		}
 		if !isDone(prs[i].Stage) {
 			prs[i].Stage, prs[i].Note, prs[i].Machine = row.Stage, row.Note, "landing train"

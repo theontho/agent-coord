@@ -293,26 +293,29 @@ func recordFailure(ctx context.Context, r *Retry, prefix string, err error) erro
 // lockWait takes DATA/locks/NAME, waiting for another holder unless ctx
 // ends first.
 func lockWait(ctx context.Context, name string) (func(), error) {
-	type taken struct {
-		release func()
-		err     error
-	}
-	path := filepath.Join(P.Data, "locks", name) // the goroutine may outlive this invocation
-	done := make(chan taken, 1)
-	go func() {
-		release, err := lockFile(path, true)
-		done <- taken{release, err}
-	}()
-	select {
-	case t := <-done:
-		return t.release, t.err
-	case <-ctx.Done():
-		go func() {
-			if t := <-done; t.err == nil {
-				t.release()
-			}
-		}()
-		return nil, ctx.Err()
+	path := filepath.Join(P.Data, "locks", name)
+	delay := 5 * time.Millisecond
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		release, err := lockFile(path, false)
+		if err == nil {
+			return release, nil
+		}
+		if !errors.Is(err, errLockHeld) {
+			return nil, err
+		}
+		t := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return nil, ctx.Err()
+		case <-t.C:
+		}
+		if delay < 50*time.Millisecond {
+			delay = min(50*time.Millisecond, delay*2)
+		}
 	}
 }
 

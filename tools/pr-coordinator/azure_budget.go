@@ -164,40 +164,66 @@ func azureBudgetRefresh(ctx context.Context, project *Project, now time.Time) er
 
 // azureBudgetStatus is the advisory from the cached snapshot at now.
 func azureBudgetStatus(project *Project, now time.Time) azureBudgetValue {
+	val, _ := azureBudgetStatusWithExpiry(project, now)
+	return val
+}
+
+func azureBudgetStatusWithExpiry(project *Project, now time.Time) (azureBudgetValue, time.Time) {
+	if project == nil || project.Cfg == nil || project.Cfg.AzureBudget.Subscription == "" {
+		return azureBudgetValue{Status: "disabled"}, time.Time{}
+	}
+	var s azureBudgetCache
+	err := state.ReadJSON(azureBudgetPath(project), &s)
+	return azureBudgetStatusFromCache(project, &s, err, now)
+}
+
+// azureBudgetStatusFromCache computes the advisory from an already-read
+// azure-budget cache struct and returns any sub-day expiry boundary (after
+// which now.After(validUntil) requires re-evaluation).
+func azureBudgetStatusFromCache(project *Project, s *azureBudgetCache, readErr error, now time.Time) (azureBudgetValue, time.Time) {
+	if project == nil || project.Cfg == nil {
+		return azureBudgetValue{Status: "disabled"}, time.Time{}
+	}
 	a := project.Cfg.AzureBudget
 	if a.Subscription == "" {
-		return azureBudgetValue{Status: "disabled"}
+		return azureBudgetValue{Status: "disabled"}, time.Time{}
 	}
 	subscription, err := a.SubscriptionID()
 	if err != nil {
-		return azureBudgetValue{Status: "unavailable"}
+		return azureBudgetValue{Status: "unavailable"}, time.Time{}
 	}
-	var s azureBudgetCache
-	if err := state.ReadJSON(azureBudgetPath(project), &s); err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return azureBudgetValue{Status: "missing"}
+	if readErr != nil {
+		if errors.Is(readErr, fs.ErrNotExist) {
+			return azureBudgetValue{Status: "missing"}, time.Time{}
 		}
-		return azureBudgetValue{Status: "unavailable"}
+		return azureBudgetValue{Status: "unavailable"}, time.Time{}
 	}
-	if s.Subscription != subscription || s.MonthlyCreditUSD != a.MonthlyCreditUSD {
-		return azureBudgetValue{Status: "missing"}
+	if s == nil || s.Subscription != subscription || s.MonthlyCreditUSD != a.MonthlyCreditUSD {
+		return azureBudgetValue{Status: "missing"}, time.Time{}
 	}
 	fetched, naive, ok := ParseISO(s.FetchedAt)
 	reset, err := azureDate(s.ResetDate)
 	if !ok || naive || err != nil {
-		return azureBudgetValue{Status: "unavailable"}
+		return azureBudgetValue{Status: "unavailable"}, time.Time{}
 	}
 	days := int(reset.Sub(utcDay(now)).Hours() / 24)
 	if s.RemainingUSD == nil || *s.RemainingUSD < 0 || *s.RemainingUSD > a.MonthlyCreditUSD {
-		return azureBudgetValue{Status: "missing"}
+		return azureBudgetValue{Status: "missing"}, time.Time{}
 	}
-	if age := now.Sub(fetched); age < 0 || age > 24*time.Hour || days <= 0 {
-		return azureBudgetValue{Status: "stale"}
+	age := now.Sub(fetched)
+	if age < 0 {
+		if days > 0 {
+			return azureBudgetValue{Status: "stale"}, fetched.Add(-time.Nanosecond)
+		}
+		return azureBudgetValue{Status: "stale"}, time.Time{}
+	}
+	if age > 24*time.Hour || days <= 0 {
+		return azureBudgetValue{Status: "stale"}, time.Time{}
 	}
 	return azureBudgetValue{
 		Status: "estimated", RemainingUSD: s.RemainingUSD, ResetDate: s.ResetDate, DaysToReset: days,
 		FetchedAt: s.FetchedAt, UseItScore: *s.RemainingUSD / float64(days) / a.ExpectedBurnUSDPerDay,
-	}
+	}, fetched.Add(24 * time.Hour)
 }
 
 // summary is the advisory as one line.

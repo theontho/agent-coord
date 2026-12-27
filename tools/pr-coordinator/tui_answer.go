@@ -239,19 +239,7 @@ func tuiSaveQuestionAnswer(projectName, dataDir string, isAgent bool, qid, answe
 }
 
 func (m *tuiModel) reloadLocalPreservingIssues(now time.Time) {
-	prevIssues := m.snap.issues
-	prevSource := m.snap.issuesSource
-	prevErr := m.snap.issuesErr
-	prevLoaded := m.snap.issuesLoaded
-	prevViewer := m.snap.issuesViewer
-	m.snap = tuiLoadLocalSnapshot(m.proj, m.noConfig, now)
-	if prevLoaded || prevSource == "loading" || prevSource == "github" || prevSource == "error" {
-		m.snap.issues = prevIssues
-		m.snap.issuesSource = prevSource
-		m.snap.issuesErr = prevErr
-		m.snap.issuesLoaded = prevLoaded
-		m.snap.issuesViewer = prevViewer
-	}
+	m.forceReloadLocal(now, true)
 	if m.tab == tuiTabEvents {
 		m.clampCursor(tuiTabEvents, len(m.filteredEvents()))
 	}

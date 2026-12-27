@@ -1,11 +1,14 @@
 package prcoord
 
 import (
+	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime"
 	"runtime/debug"
@@ -36,74 +39,31 @@ type vcsBuildInfo struct {
 }
 
 var (
-	vcsBuildOnce       sync.Once
-	vcsBuildCached     vcsBuildInfo
-	lookupVCSBuildInfo = func() vcsBuildInfo {
-		vcsBuildOnce.Do(func() {
-			vcsBuildCached = readVCSBuildInfoUncached()
-		})
-		return vcsBuildCached
-	}
-	lookupSourceGitInfo = defaultLookupSourceGitInfo
-	lookupExeModTime    = defaultLookupExeModTime
+	vcsBuildOnce             sync.Once
+	vcsBuildCached           vcsBuildInfo
+	vcsEmbeddedOnce          sync.Once
+	vcsEmbeddedCached        vcsBuildInfo
+	lookupVCSBuildInfo       = defaultLookupVCSBuildInfo
+	defaultLookupVCSBuildPtr = reflect.ValueOf(defaultLookupVCSBuildInfo).Pointer()
+	lookupSourceGitInfo      = defaultLookupSourceGitInfo
+	lookupExeModTime         = defaultLookupExeModTime
 )
 
-func defaultLookupExeModTime() string {
-	exe, err := os.Executable()
-	if err != nil || exe == "" {
-		return ""
-	}
-	fi, err := os.Stat(exe)
-	if err != nil {
-		return ""
-	}
-	return fi.ModTime().UTC().Format(time.RFC3339)
+func defaultLookupVCSBuildInfo() vcsBuildInfo {
+	vcsBuildOnce.Do(func() {
+		vcsBuildCached = readVCSBuildInfoUncached()
+	})
+	return vcsBuildCached
 }
 
-func defaultLookupSourceGitInfo(expectedRev string) (branch, commit string, dirty bool, ok bool) {
-	_, file, _, callerOK := runtime.Caller(0)
-	if !callerOK || !filepath.IsAbs(file) {
-		return "", "", false, false
-	}
-	if info, err := os.Stat(file); err != nil || info.IsDir() {
-		return "", "", false, false
-	}
-	dir := filepath.Dir(file)
-	runGit := func(args ...string) (string, bool) {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
-		out, err := cmd.Output()
-		if err != nil {
-			return "", false
-		}
-		return strings.TrimSpace(string(out)), true
-	}
-	if expectedRev != "" {
-		head, headOK := runGit("rev-parse", "HEAD")
-		if !headOK || !strings.HasPrefix(strings.ToLower(head), strings.ToLower(expectedRev)) {
-			return "", "", false, false
-		}
-		if b, bOK := runGit("rev-parse", "--abbrev-ref", "HEAD"); bOK && b != "" && b != "HEAD" {
-			branch = b
-		}
-		return branch, "", false, branch != ""
-	}
-	sha, shaOK := runGit("rev-parse", "--short=12", "HEAD")
-	if !shaOK || sha == "" {
-		return "", "", false, false
-	}
-	commit = sha
-	if b, bOK := runGit("rev-parse", "--abbrev-ref", "HEAD"); bOK && b != "" && b != "HEAD" {
-		branch = b
-	}
-	if st, stOK := runGit("status", "--porcelain", "--untracked-files=no"); stOK && st != "" {
-		dirty = true
-	}
-	return branch, commit, dirty, true
+func readEmbeddedVCSBuildInfo() vcsBuildInfo {
+	vcsEmbeddedOnce.Do(func() {
+		vcsEmbeddedCached = readEmbeddedVCSBuildInfoUncached()
+	})
+	return vcsEmbeddedCached
 }
 
-func readVCSBuildInfoUncached() vcsBuildInfo {
+func readEmbeddedVCSBuildInfoUncached() vcsBuildInfo {
 	var info vcsBuildInfo
 	if bi, ok := debug.ReadBuildInfo(); ok {
 		for _, s := range bi.Settings {
@@ -133,6 +93,191 @@ func readVCSBuildInfoUncached() vcsBuildInfo {
 			}
 		}
 	}
+	return info
+}
+
+func defaultLookupExeModTime() string {
+	exe, err := os.Executable()
+	if err != nil || exe == "" {
+		return ""
+	}
+	fi, err := os.Stat(exe)
+	if err != nil {
+		return ""
+	}
+	return fi.ModTime().UTC().Format(time.RFC3339)
+}
+
+func isHexSHA(s string) bool {
+	if len(s) < 7 || len(s) > 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func readTrimmedSmallFile(path string, maxBytes int64) (string, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", false
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, maxBytes))
+	if err != nil {
+		return "", false
+	}
+	return strings.TrimSpace(string(raw)), true
+}
+
+func resolveGitDirs(startDir string) (gitDir, commonDir string, ok bool) {
+	cur := filepath.Clean(startDir)
+	for {
+		dotGit := filepath.Join(cur, ".git")
+		fi, err := os.Stat(dotGit)
+		if err == nil {
+			if fi.IsDir() {
+				return dotGit, dotGit, true
+			}
+			// Linked worktree / submodule: `.git` is a text file with `gitdir: <path>`.
+			content, readOK := readTrimmedSmallFile(dotGit, 8192)
+			if !readOK {
+				return "", "", false
+			}
+			firstLine, _, _ := strings.Cut(content, "\n")
+			firstLine = strings.TrimSpace(firstLine)
+			if len(firstLine) < len("gitdir:") || !strings.EqualFold(firstLine[:len("gitdir:")], "gitdir:") {
+				return "", "", false
+			}
+			target := strings.TrimSpace(firstLine[len("gitdir:"):])
+			if target == "" {
+				return "", "", false
+			}
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(cur, target)
+			}
+			gitDir = filepath.Clean(target)
+			commonDir = gitDir
+			if cd, cdOK := readTrimmedSmallFile(filepath.Join(gitDir, "commondir"), 8192); cdOK && cd != "" {
+				cdLine, _, _ := strings.Cut(cd, "\n")
+				cdLine = strings.TrimSpace(cdLine)
+				if cdLine != "" {
+					if !filepath.IsAbs(cdLine) {
+						cdLine = filepath.Join(gitDir, cdLine)
+					}
+					commonDir = filepath.Clean(cdLine)
+				}
+			}
+			return gitDir, commonDir, true
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", "", false
+		}
+		cur = parent
+	}
+}
+
+func resolveGitRefSHA(gitDir, commonDir, refName string) string {
+	if refName == "" || strings.Contains(refName, "..") || strings.ContainsRune(refName, '\\') ||
+		strings.HasPrefix(refName, "/") || filepath.IsAbs(refName) {
+		return ""
+	}
+	rel := filepath.FromSlash(refName)
+	if sha, ok := readTrimmedSmallFile(filepath.Join(gitDir, rel), 256); ok && isHexSHA(sha) {
+		return sha
+	}
+	if commonDir != gitDir {
+		if sha, ok := readTrimmedSmallFile(filepath.Join(commonDir, rel), 256); ok && isHexSHA(sha) {
+			return sha
+		}
+	}
+	f, err := os.Open(filepath.Join(commonDir, "packed-refs"))
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || line[0] == '#' || line[0] == '^' {
+			continue
+		}
+		sha, ref, found := strings.Cut(line, " ")
+		if found && strings.TrimSpace(ref) == refName && isHexSHA(sha) {
+			return sha
+		}
+	}
+	return ""
+}
+
+// lookupGitHeadInDir resolves the current branch and commit SHA directly from
+// .git/HEAD (supporting both standard repos and linked worktrees with a .git
+// `gitdir:` file) without spawning any git subprocesses.
+func lookupGitHeadInDir(startDir, expectedRev string) (branch, commit string, ok bool) {
+	gitDir, commonDir, found := resolveGitDirs(startDir)
+	if !found {
+		return "", "", false
+	}
+	head, headOK := readTrimmedSmallFile(filepath.Join(gitDir, "HEAD"), 4096)
+	if !headOK || head == "" {
+		return "", "", false
+	}
+	var headSHA string
+	if len(head) > 4 && strings.EqualFold(head[:4], "ref:") {
+		refName := strings.TrimSpace(head[4:])
+		if strings.HasPrefix(refName, "refs/heads/") {
+			branch = strings.TrimPrefix(refName, "refs/heads/")
+		}
+		headSHA = resolveGitRefSHA(gitDir, commonDir, refName)
+	} else if isHexSHA(head) {
+		headSHA = head
+	}
+	if headSHA == "" {
+		return "", "", false
+	}
+	if expectedRev != "" {
+		if !strings.HasPrefix(strings.ToLower(headSHA), strings.ToLower(expectedRev)) {
+			return "", "", false
+		}
+		return branch, "", branch != ""
+	}
+	short := strings.ToLower(headSHA)
+	if len(short) > 12 {
+		short = short[:12]
+	}
+	return branch, short, true
+}
+
+func lookupGitDirtyInDir(dir string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "git", "-C", dir, "status", "--porcelain", "--untracked-files=no").Output()
+	return err == nil && strings.TrimSpace(string(out)) != ""
+}
+
+func defaultLookupSourceGitInfo(expectedRev string) (branch, commit string, dirty bool, ok bool) {
+	_, file, _, callerOK := runtime.Caller(0)
+	if !callerOK || !filepath.IsAbs(file) {
+		return "", "", false, false
+	}
+	if info, err := os.Stat(file); err != nil || info.IsDir() {
+		return "", "", false, false
+	}
+	dir := filepath.Dir(file)
+	branch, commit, ok = lookupGitHeadInDir(dir, expectedRev)
+	if ok && expectedRev == "" && commit != "" {
+		dirty = lookupGitDirtyInDir(dir)
+	}
+	return branch, commit, dirty, ok
+}
+
+func readVCSBuildInfoUncached() vcsBuildInfo {
+	info := readEmbeddedVCSBuildInfoUncached()
 	if branch, commit, dirty, ok := lookupSourceGitInfo(info.commit); ok {
 		if info.branch == "" && branch != "" {
 			info.branch = branch
@@ -494,9 +639,20 @@ func versionString() string {
 	commit := strings.TrimSpace(buildCommit)
 	dirty := false
 	if commit == "" {
-		vcs := readVCSBuildInfo()
-		commit = vcs.commit
-		dirty = vcs.dirty
+		// Use embedded debug.ReadBuildInfo() directly when available without
+		// looking up git branch info (which versionString never displays).
+		if reflect.ValueOf(lookupVCSBuildInfo).Pointer() == defaultLookupVCSBuildPtr {
+			emb := readEmbeddedVCSBuildInfo()
+			if emb.commit != "" {
+				commit = emb.commit
+				dirty = emb.dirty
+			}
+		}
+		if commit == "" {
+			vcs := readVCSBuildInfo()
+			commit = vcs.commit
+			dirty = vcs.dirty
+		}
 	}
 	if tag == "" {
 		if v := lookupModuleVersion(); isModuleRelease(v) {
