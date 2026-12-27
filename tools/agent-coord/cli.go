@@ -2376,28 +2376,16 @@ func truncateRunes(s string, n int) string {
 
 func loadCoordJobRecords(since float64) []map[string]any {
 	records := readJobsFn(since, "")
-	seen := map[string]bool{}
+	seen := make(map[string]bool, len(records))
 	for _, r := range records {
 		seen[str(r["id"])] = true
 	}
 	// Leases that ended before job telemetry: rebuilt from the history.
-	var histEvents []map[string]any
 	if isDefaultReadHistoryFn() {
-		var skipSeen func([]byte) bool
-		if len(seen) > 0 {
-			skipSeen = func(line []byte) bool {
-				if rawID, ok := extractJSONString(line, idKeyJSON); ok && seen[string(rawID)] {
-					return false
-				}
-				return true
-			}
-		}
-		eachHistoryFilteredOpts(since, "", [][]byte{[]byte(`"ended"`), []byte(`"waiting"`)}, skipSeen, func(e map[string]any) {
-			histEvents = append(histEvents, e)
-		})
-	} else {
-		histEvents = readHistoryFn(since, "")
+		records = append(records, loadMissingHistoryJobs(since, "", seen)...)
+		return records
 	}
+	histEvents := readHistoryFn(since, "")
 	for _, r := range jobsFromHistory(histEvents) {
 		if !seen[str(r["id"])] {
 			records = append(records, r)

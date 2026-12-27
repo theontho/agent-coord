@@ -28,7 +28,11 @@ func (c *Coordinator) admit() bool {
 func (c *Coordinator) admitPass() bool {
 	for _, x := range c.State.Queue {
 		if x.DiskSlotSize > 0 || x.DiskSlotReq != "" {
-			c.reloadDiskPool()
+			if c.State.DiskPool == nil {
+				c.reloadDiskPoolForce()
+			} else {
+				c.reloadDiskPool()
+			}
 			break
 		}
 	}
