@@ -107,93 +107,111 @@ cache_bin_dir() {
   printf '%s/%s-sc-%s-al-%s\n' "$cache_root" "$go_ver" "$STATICCHECK_VERSION" "$ACTIONLINT_VERSION"
 }
 
-staticcheck_mode="gorun"
+abs_path() {
+  local p=$1 dir base abs_dir
+  dir=$(dirname -- "$p")
+  base=$(basename -- "$p")
+  abs_dir=$(cd -- "$dir" >/dev/null 2>&1 && pwd) || return 1
+  if [[ $abs_dir == "/" ]]; then
+    printf '/%s\n' "$base"
+  else
+    printf '%s/%s\n' "$abs_dir" "$base"
+  fi
+}
+
+host_go_exe() {
+  local host_os host_arch
+  host_os=$(go env GOHOSTOS 2>/dev/null || true)
+  host_arch=$(go env GOHOSTARCH 2>/dev/null || true)
+  GOOS="$host_os" GOARCH="$host_arch" go env GOEXE 2>/dev/null || true
+}
+
+build_cached_tool() {
+  local name=$1 pkg=$2 version=$3
+  local host_os host_arch go_exe bin_name cache_dir install_dir abs_dir build_log
+  host_os=$(go env GOHOSTOS 2>/dev/null || true)
+  host_arch=$(go env GOHOSTARCH 2>/dev/null || true)
+  go_exe=$(GOOS="$host_os" GOARCH="$host_arch" go env GOEXE 2>/dev/null || true)
+  bin_name="${name}${go_exe}"
+  cache_dir=$(cache_bin_dir)
+
+  if [[ -x "$cache_dir/$bin_name" && ! -d "$cache_dir/$bin_name" ]]; then
+    abs_path "$cache_dir/$bin_name"
+    return 0
+  fi
+
+  build_log="$tmp_dir/build-${name}.log"
+  for install_dir in "$cache_dir" "$tmp_dir/bin"; do
+    mkdir -p "$install_dir" 2>/dev/null || continue
+    abs_dir=$(cd -- "$install_dir" >/dev/null 2>&1 && pwd) || continue
+    if GOOS="$host_os" GOARCH="$host_arch" GOBIN="$abs_dir" \
+      go install "${pkg}@${version}" >"$build_log" 2>&1 &&
+      [[ -x "$abs_dir/$bin_name" && ! -d "$abs_dir/$bin_name" ]]; then
+      abs_path "$abs_dir/$bin_name"
+      return 0
+    fi
+  done
+
+  printf 'failed to build %s@%s:\n' "$pkg" "$version" >&2
+  if [[ -s $build_log ]]; then
+    cat "$build_log" >&2
+  fi
+  return 1
+}
+
 staticcheck_bin=""
 
 resolve_staticcheck() {
-  local cand ver gobin_dir cache_dir
+  local cand ver gobin_dir go_exe
 
   if [[ -n ${STATICCHECK_BIN:-} ]]; then
-    if [[ -x $STATICCHECK_BIN ]]; then
-      staticcheck_mode="bin"
-      staticcheck_bin="$STATICCHECK_BIN"
+    if [[ -x $STATICCHECK_BIN && ! -d $STATICCHECK_BIN ]]; then
+      staticcheck_bin=$(abs_path "$STATICCHECK_BIN")
       return 0
     fi
     printf 'STATICCHECK_BIN is not executable: %s\n' "$STATICCHECK_BIN" >&2
     return 1
   fi
 
+  go_exe=$(host_go_exe)
   gobin_dir=$(go_bin_dir)
-  for cand in "$(command -v staticcheck 2>/dev/null || true)" "${gobin_dir:+$gobin_dir/staticcheck}"; do
-    [[ -n $cand && -x $cand ]] || continue
+  for cand in "$(command -v staticcheck 2>/dev/null || true)" "${gobin_dir:+$gobin_dir/staticcheck$go_exe}"; do
+    [[ -n $cand && -x $cand && ! -d $cand ]] || continue
     ver=$("$cand" -version 2>/dev/null || true)
     # Require a modern Go-compatible release (e.g. 0.8.x+) rather than stale older binaries.
     if [[ $ver == *"(0.8."* || $ver == *"(0.9."* || $ver == *"2026."* || $ver == *"2027."* ]]; then
-      staticcheck_mode="bin"
-      staticcheck_bin="$cand"
+      staticcheck_bin=$(abs_path "$cand")
       return 0
     fi
   done
 
-  cache_dir=$(cache_bin_dir)
-  if [[ -x "$cache_dir/staticcheck" ]]; then
-    staticcheck_mode="bin"
-    staticcheck_bin="$cache_dir/staticcheck"
-    return 0
-  fi
-
-  mkdir -p "$cache_dir"
-  if GOOS='' GOARCH='' GOBIN="$cache_dir" go install "honnef.co/go/tools/cmd/staticcheck@${STATICCHECK_VERSION}" >/dev/null 2>&1 &&
-    [[ -x "$cache_dir/staticcheck" ]]; then
-    staticcheck_mode="bin"
-    staticcheck_bin="$cache_dir/staticcheck"
-    return 0
-  fi
-
-  staticcheck_mode="gorun"
+  staticcheck_bin=$(build_cached_tool staticcheck "honnef.co/go/tools/cmd/staticcheck" "$STATICCHECK_VERSION")
 }
 
-actionlint_mode="gorun"
 actionlint_bin=""
 
 resolve_actionlint() {
-  local cand gobin_dir cache_dir
+  local cand gobin_dir go_exe
 
   if [[ -n ${ACTIONLINT_BIN:-} ]]; then
-    if [[ -x $ACTIONLINT_BIN ]]; then
-      actionlint_mode="bin"
-      actionlint_bin="$ACTIONLINT_BIN"
+    if [[ -x $ACTIONLINT_BIN && ! -d $ACTIONLINT_BIN ]]; then
+      actionlint_bin=$(abs_path "$ACTIONLINT_BIN")
       return 0
     fi
     printf 'ACTIONLINT_BIN is not executable: %s\n' "$ACTIONLINT_BIN" >&2
     return 1
   fi
 
+  go_exe=$(host_go_exe)
   gobin_dir=$(go_bin_dir)
-  for cand in "$(command -v actionlint 2>/dev/null || true)" "${gobin_dir:+$gobin_dir/actionlint}"; do
-    if [[ -n $cand && -x $cand ]]; then
-      actionlint_mode="bin"
-      actionlint_bin="$cand"
+  for cand in "$(command -v actionlint 2>/dev/null || true)" "${gobin_dir:+$gobin_dir/actionlint$go_exe}"; do
+    if [[ -n $cand && -x $cand && ! -d $cand ]]; then
+      actionlint_bin=$(abs_path "$cand")
       return 0
     fi
   done
 
-  cache_dir=$(cache_bin_dir)
-  if [[ -x "$cache_dir/actionlint" ]]; then
-    actionlint_mode="bin"
-    actionlint_bin="$cache_dir/actionlint"
-    return 0
-  fi
-
-  mkdir -p "$cache_dir"
-  if GOOS='' GOARCH='' GOBIN="$cache_dir" go install "github.com/rhysd/actionlint/cmd/actionlint@${ACTIONLINT_VERSION}" >/dev/null 2>&1 &&
-    [[ -x "$cache_dir/actionlint" ]]; then
-    actionlint_mode="bin"
-    actionlint_bin="$cache_dir/actionlint"
-    return 0
-  fi
-
-  actionlint_mode="gorun"
+  actionlint_bin=$(build_cached_tool actionlint "github.com/rhysd/actionlint/cmd/actionlint" "$ACTIONLINT_VERSION")
 }
 
 is_shell_script() {
@@ -233,11 +251,7 @@ check_vet_integration() {
 check_staticcheck() {
   local mod=$1
   cd "$root/tools/$mod" || return 1
-  if [[ $staticcheck_mode == "bin" ]]; then
-    GOOS=linux "$staticcheck_bin" ./...
-  else
-    go run "honnef.co/go/tools/cmd/staticcheck@${STATICCHECK_VERSION}" ./...
-  fi
+  GOOS=linux "$staticcheck_bin" ./...
 }
 
 check_shellcheck() {
@@ -266,11 +280,7 @@ check_actionlint() {
   if (( ${#workflows[@]} == 0 )); then
     return 0
   fi
-  if [[ $actionlint_mode == "bin" ]]; then
-    "$actionlint_bin" "${workflows[@]}"
-  else
-    go run "github.com/rhysd/actionlint/cmd/actionlint@${ACTIONLINT_VERSION}" "${workflows[@]}"
-  fi
+  "$actionlint_bin" "${workflows[@]}"
 }
 
 now_secs() {
@@ -292,18 +302,18 @@ elapsed_str() {
 
 start_time=$(now_secs)
 
+tmp_dir=$(cd -- "$(mktemp -d)" && pwd)
+cleanup() {
+  rm -rf "${tmp_dir:?}"
+}
+trap cleanup EXIT
+
 if (( want_go )); then
   resolve_staticcheck
 fi
 if (( want_scripts )); then
   resolve_actionlint
 fi
-
-tmp_dir=$(mktemp -d)
-cleanup() {
-  rm -rf "${tmp_dir:?}"
-}
-trap cleanup EXIT
 
 job_names=()
 job_logs=()
