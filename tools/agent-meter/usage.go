@@ -64,12 +64,27 @@ type TrackedFile struct {
 
 // OpenCodeState tracks incremental query state for one opencode.db file.
 type OpenCodeState struct {
-	CursorMS  int64            `json:"cursor_ms"`
-	DBSize    int64            `json:"db_size"`
-	DBMtime   int64            `json:"db_mtime"`
-	WALSize   int64            `json:"wal_size"`
-	WALMtime  int64            `json:"wal_mtime"`
-	RecentIDs map[string]int64 `json:"recent_ids,omitempty"` // msgID -> completed_ms
+	CursorMS      int64            `json:"cursor_ms"`
+	DBSize        int64            `json:"db_size"`
+	DBMtime       int64            `json:"db_mtime"`
+	WALSize       int64            `json:"wal_size"`
+	WALMtime      int64            `json:"wal_mtime"`
+	SchemaVersion int64            `json:"schema_version,omitempty"`
+	RecentIDs     map[string]int64 `json:"recent_ids,omitempty"` // msgID -> completed_ms
+}
+
+// PendingOpenRouterCost tracks a DSH OpenRouter generation emitted with an
+// estimated cost while its exact generation receipt lookup is still pending.
+type PendingOpenRouterCost struct {
+	GenID          string       `json:"gen_id"`
+	TS             int64        `json:"ts"`
+	FilePath       string       `json:"file_path,omitempty"`
+	BucketKey      string       `json:"bucket_key"`
+	Provider       string       `json:"provider"`
+	Model          string       `json:"model"`
+	RequestedModel string       `json:"requested_model,omitempty"`
+	Part           EstimatePart `json:"part"`
+	EstCost        *float64     `json:"est_cost,omitempty"`
 }
 
 // UsageBucket is one 15-minute UTC aggregate row.
@@ -84,16 +99,17 @@ type UsageBucket struct {
 
 // UsageState is persisted to <stateDir>/usage.json.
 type UsageState struct {
-	Version          int                       `json:"version"`
-	ProviderBackfill int                       `json:"provider_backfill,omitempty"`
-	ColdCutoff       int64                     `json:"cold_cutoff,omitempty"`
-	ColdMinTS        int64                     `json:"cold_min_ts,omitempty"`
-	Files            map[string]*TrackedFile   `json:"files"`
-	Seen             SeenResponses             `json:"seen"`
-	OpenCode         map[string]*OpenCodeState `json:"opencode,omitempty"`
-	Buckets          map[string]*UsageBucket   `json:"buckets"`
-	Limits           map[string]*LocalLimit    `json:"limits,omitempty"`
-	Prices           string                    `json:"prices,omitempty"` // id of the table the estimates were made with
+	Version           int                               `json:"version"`
+	ProviderBackfill  int                               `json:"provider_backfill,omitempty"`
+	ColdCutoff        int64                             `json:"cold_cutoff,omitempty"`
+	ColdMinTS         int64                             `json:"cold_min_ts,omitempty"`
+	Files             map[string]*TrackedFile           `json:"files"`
+	Seen              SeenResponses                     `json:"seen"`
+	OpenCode          map[string]*OpenCodeState         `json:"opencode,omitempty"`
+	Buckets           map[string]*UsageBucket           `json:"buckets"`
+	Limits            map[string]*LocalLimit            `json:"limits,omitempty"`
+	PendingOpenRouter map[string]*PendingOpenRouterCost `json:"pending_openrouter,omitempty"`
+	Prices            string                            `json:"prices,omitempty"` // id of the table the estimates were made with
 }
 
 // UsageRow is one grouped summary row returned by UsageTracker.Query.
@@ -175,6 +191,7 @@ type UsageTracker struct {
 	hotBuckets      map[string]*UsageBucket // buckets with TS >= coldCutoff when coldCutoff > 0
 	coldRollup      coldRollupCache
 	skipColdLoad    bool // internal guard for hot-only callers invoking external methods (e.g. sessions)
+	isStage         bool // true for per-surface staging trackers in Scan()
 	readOnly        bool // usage.json can't be read and must not be replaced
 	lastScan        int64
 	lastRollupAt    int64
@@ -1617,12 +1634,27 @@ func (u *UsageTracker) newSurfaceStageLocked(
 			hermesSchemas[k] = v
 		}
 	}
+	if fileKinds != nil && fileKinds(dshKind) && len(u.state.PendingOpenRouter) > 0 {
+		st.PendingOpenRouter = make(map[string]*PendingOpenRouterCost, len(u.state.PendingOpenRouter))
+		for k, p := range u.state.PendingOpenRouter {
+			if p == nil {
+				continue
+			}
+			cp := *p
+			if p.EstCost != nil {
+				c := *p.EstCost
+				cp.EstCost = &c
+			}
+			st.PendingOpenRouter[k] = &cp
+		}
+	}
 	return surfaceStage{
 		tracker: &UsageTracker{
 			opts:          u.opts,
 			prices:        u.prices,
 			state:         st,
 			loaded:        true,
+			isStage:       true,
 			schemas:       map[string]*openCodeSchema{},
 			hermesSchemas: hermesSchemas,
 		},
@@ -1658,6 +1690,16 @@ func (u *UsageTracker) mergeSurfaceStageLocked(stage surfaceStage) {
 	}
 	for k, oc := range tr.state.OpenCode {
 		u.state.OpenCode[k] = oc
+	}
+	if len(tr.state.PendingOpenRouter) > 0 {
+		if u.state.PendingOpenRouter == nil {
+			u.state.PendingOpenRouter = make(map[string]*PendingOpenRouterCost, len(tr.state.PendingOpenRouter))
+		}
+		for k, p := range tr.state.PendingOpenRouter {
+			if p != nil {
+				u.state.PendingOpenRouter[k] = p
+			}
+		}
 	}
 	if !u.coldLoaded && u.coldFileInfo != nil && len(tr.state.Buckets) > 0 {
 		needCold := u.coldCutoff == 0
@@ -1945,7 +1987,7 @@ func (u *UsageTracker) Scan(now int64) {
 	hasCursor = surfaces.cursor
 	hasExtra = surfaces.extra
 	hasDesktop = surfaces.desktop
-	hasDSH = surfaces.dsh
+	hasDSH = surfaces.dsh || len(u.state.PendingOpenRouter) > 0
 	if hasVSCode {
 		stageVSCode = u.newSurfaceStageLocked(func(k string) bool { return k == "vscode-copilot" }, "", false, false)
 	}
@@ -2060,6 +2102,8 @@ func (u *UsageTracker) Scan(now int64) {
 	u.applyAgyMetadataLocked(agyMeta)
 	// Re-apply price catalog if stageDSH just calibrated empirical OpenRouter rates.
 	u.refreshPricesLocked()
+	// Reconcile any OpenRouter generation receipts that completed before/during this scan.
+	u.reconcilePendingOpenRouterLocked(cutoff, now)
 	if needProviderBackfill {
 		u.applyProviderBackfillLocked(backfill)
 		u.state.ProviderBackfill = usageProviderBackfillVersion

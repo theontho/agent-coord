@@ -1202,7 +1202,10 @@ func AssociateSessionJobsToSubagents(sess LinkedSession) TuiSubagentJobMap {
 
 	if len(timed) > 1 {
 		sort.Slice(timed, func(i, j int) bool {
-			return subs[timed[i]].sLo < subs[timed[j]].sLo
+			if subs[timed[i]].sLo != subs[timed[j]].sLo {
+				return subs[timed[i]].sLo < subs[timed[j]].sLo
+			}
+			return timed[i] < timed[j]
 		})
 	}
 	maxHiPrefix := make([]int64, len(timed))

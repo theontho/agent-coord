@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"os"
 	"os/exec"
@@ -11,6 +12,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -83,14 +85,20 @@ func Benchmark10WHW2_OpenRouterSlow300ms(b *testing.B) {
 	oldOR := openRouterModelsCatalogURL
 	oldCatHTTP := priceCatalogHTTPDo
 	doneCh := make(chan struct{})
+	var closeOnce sync.Once
+	stopAndWait := func() {
+		closeOnce.Do(func() { close(doneCh) })
+		waitAllOpenRouterGenRefreshes()
+	}
 	b.Cleanup(func() {
-		close(doneCh)
+		stopAndWait()
 		openRouterGenerationURL = oldGenURL
 		quotaOpenRouterHTTPDo = oldHTTP
 		modelsDevCatalogURL = oldMD
 		openRouterModelsCatalogURL = oldOR
 		priceCatalogHTTPDo = oldCatHTTP
 	})
+	defer stopAndWait()
 
 	openRouterGenerationURL = "https://openrouter.example/api/v1/generation"
 	modelsDevCatalogURL = "https://models-dev.example/api.json"
@@ -169,14 +177,20 @@ func Benchmark10WHW2_OpenRouterHTTP500Repeated(b *testing.B) {
 	oldOR := openRouterModelsCatalogURL
 	oldCatHTTP := priceCatalogHTTPDo
 	doneCh := make(chan struct{})
+	var closeOnce sync.Once
+	stopAndWait := func() {
+		closeOnce.Do(func() { close(doneCh) })
+		waitAllOpenRouterGenRefreshes()
+	}
 	b.Cleanup(func() {
-		close(doneCh)
+		stopAndWait()
 		openRouterGenerationURL = oldGenURL
 		quotaOpenRouterHTTPDo = oldHTTP
 		modelsDevCatalogURL = oldMD
 		openRouterModelsCatalogURL = oldOR
 		priceCatalogHTTPDo = oldCatHTTP
 	})
+	defer stopAndWait()
 
 	openRouterGenerationURL = "https://openrouter.example/api/v1/generation"
 	modelsDevCatalogURL = "https://models-dev.example/api.json"
@@ -1766,4 +1780,276 @@ func Test10WHW2_LinkAlgorithmsExactEquivalence(t *testing.T) {
 
 func reflectDeepEqual(a, b any) bool {
 	return reflect.DeepEqual(a, b)
+}
+
+func Test10WHW2_OpenRouterPendingReconciliationQueueAndHalfOpen(t *testing.T) {
+	oldGenURL := openRouterGenerationURL
+	oldHTTP := quotaOpenRouterHTTPDo
+	oldMD := modelsDevCatalogURL
+	oldOR := openRouterModelsCatalogURL
+	oldCatHTTP := priceCatalogHTTPDo
+	oldWait := openRouterGenInlineWait
+	t.Cleanup(func() {
+		waitAllOpenRouterGenRefreshes()
+		openRouterGenerationURL = oldGenURL
+		quotaOpenRouterHTTPDo = oldHTTP
+		modelsDevCatalogURL = oldMD
+		openRouterModelsCatalogURL = oldOR
+		priceCatalogHTTPDo = oldCatHTTP
+		openRouterGenInlineWait = oldWait
+	})
+
+	openRouterGenerationURL = "https://openrouter.example/api/v1/generation"
+	modelsDevCatalogURL = "https://models-dev.example/api.json"
+	openRouterModelsCatalogURL = "https://openrouter.example/api/v1/models"
+	priceCatalogHTTPDo = func(req *http.Request) (int, []byte, error) {
+		return http.StatusServiceUnavailable, nil, nil
+	}
+	t.Setenv("OPENROUTER_API_KEY", "sk-or-test-key")
+	t.Setenv("DSH_HOME", "")
+
+	now := int64(1797780000)
+
+	t.Run("delayed receipt reconciles bucket and file sum without recounting tokens", func(t *testing.T) {
+		gate := make(chan struct{})
+		var calls atomic.Int64
+		quotaOpenRouterHTTPDo = func(req *http.Request) (int, []byte, error) {
+			calls.Add(1)
+			id := req.URL.Query().Get("id")
+			if id == "gen-delay-1" {
+				<-gate
+			}
+			body := fmt.Sprintf(`{"data":{"id":%q,"model":"deepseek/deepseek-v4.1-flash-1214","provider_name":"Cohere","native_tokens_prompt":10000,"native_tokens_completion":500,"total_cost":0.42,"upstream_inference_prompt_cost":0.30,"upstream_inference_completions_cost":0.12}}`, id)
+			return http.StatusOK, []byte(body), nil
+		}
+
+		home := t.TempDir()
+		tsMS := (now - 120) * 1000
+		logPath := filepath.Join(home, ".dsh", "sessions", "decen", "s-delay", "session.jsonl")
+		lines := []string{
+			dshHeaderLine("s-delay", "/tmp/decen", tsMS, false, "", "", 0),
+			dshReqHeaderLine(1, tsMS+5, "openrouter-deepseek", "deepseek/deepseek-v4.1-flash-1214"),
+			makeBenchDSHMsgWithGenID(2, tsMS, 1, 1, 10000, 500, 1000, "gen-delay-1"),
+		}
+		writeDSHPlainFile(t, logPath, lines, time.Unix(now-60, 0))
+		statePath := filepath.Join(home, "state", "usage.json")
+		catPath := filepath.Join(home, "state", "prices_catalog.json")
+		_ = writePriceCatalogCache(catPath, &PriceCatalogCache{Version: priceCatalogVersion, FetchedAt: now, AttemptAt: now})
+
+		openRouterGenInlineWait = 15 * time.Millisecond
+		tr := newUsageTracker(UsageOptions{
+			HomeDir:              home,
+			ConfigDir:            filepath.Join(home, "cfg"),
+			StatePath:            statePath,
+			CatalogPath:          catPath,
+			AllowNetPriceRefresh: true,
+		})
+		// Scan 1 exceeds 15ms grace: emits with estimate and commits offset.
+		tr.Scan(now)
+		rep1 := tr.Query(86400, "agent", "dsh", false, now)
+		assertEq(t, rep1.Totals.Input, int64(10000))
+		assertEq(t, rep1.Totals.Output, int64(500))
+		assertEq(t, rep1.Totals.CacheRead, int64(1000))
+		if rep1.Totals.Cost == nil || math.Abs(*rep1.Totals.Cost-0.42) < 1e-6 {
+			t.Fatalf("expected estimated cost before receipt, got %v", rep1.Totals.Cost)
+		}
+
+		// Append gen-delay-2 while gen-delay-1 is still active -> must queue, not drop!
+		lines = append(lines, makeBenchDSHMsgWithGenID(3, tsMS+1000, 2, 1, 2000, 100, 0, "gen-delay-2"))
+		writeDSHPlainFile(t, logPath, lines, time.Unix(now-30, 0))
+		tr.Scan(now + 10)
+
+		// Unblock gen-delay-1 and wait for both gen-delay-1 and queued gen-delay-2 to finish.
+		close(gate)
+		waitOpenRouterGenRefresh(openRouterGenCachePathForState(statePath))
+
+		// Scan 3 with NO file changes on disk must reconcile both exact $0.42 receipts!
+		tr.Scan(now + 20)
+		rep3 := tr.Query(86400, "agent", "dsh", false, now+20)
+		assertEq(t, rep3.Totals.Input, int64(12000))
+		assertEq(t, rep3.Totals.Output, int64(600))
+		assertEq(t, rep3.Totals.CacheRead, int64(1000))
+		if rep3.Totals.Cost == nil || math.Abs(*rep3.Totals.Cost-0.84) > 1e-6 {
+			t.Fatalf("reconciled cost = %v, want 0.84", rep3.Totals.Cost)
+		}
+		tr.mu.Lock()
+		tf := tr.state.Files[logPath]
+		pendingLen := len(tr.state.PendingOpenRouter)
+		tr.mu.Unlock()
+		assertEq(t, pendingLen, 0)
+		if tf == nil || tf.Ctx.Sum.Cost == nil || math.Abs(*tf.Ctx.Sum.Cost-0.84) > 1e-6 {
+			t.Fatalf("TrackedFile.Ctx.Sum.Cost = %v, want 0.84", tf.Ctx.Sum.Cost)
+		}
+		assertEq(t, tf.Ctx.Sum.Input, int64(12000))
+	})
+
+	t.Run("half-open probes one request and clears circuit on recovery", func(t *testing.T) {
+		var failMode atomic.Bool
+		failMode.Store(true)
+		var calls atomic.Int64
+		quotaOpenRouterHTTPDo = func(req *http.Request) (int, []byte, error) {
+			calls.Add(1)
+			if failMode.Load() {
+				return http.StatusInternalServerError, []byte(`{"error":"down"}`), nil
+			}
+			id := req.URL.Query().Get("id")
+			return http.StatusOK, []byte(fmt.Sprintf(`{"data":{"id":%q,"model":"gpt-5","native_tokens_prompt":100,"native_tokens_completion":10,"total_cost":0.01}}`, id)), nil
+		}
+		cache := &OpenRouterGenCache{
+			Version:      openRouterGenCacheVersion,
+			Entries:      map[string]OpenRouterGenCost{},
+			CircuitUntil: now + openRouterGenNegTTLTransient,
+		}
+		reqs := make([]openRouterGenReq, 10)
+		for i := range reqs {
+			reqs[i] = openRouterGenReq{id: fmt.Sprintf("gen-ho-%02d", i)}
+		}
+		// Still failing at half-open cooldown -> only 1 probe call before re-tripping.
+		callsBefore := calls.Load()
+		got := resolveOpenRouterGenerations(cache, reqs, 10, now+openRouterGenNegTTLTransient+1)
+		assertEq(t, got, 0)
+		assertEq(t, calls.Load()-callsBefore, int64(1))
+		assertEq(t, cache.CircuitUntil, now+2*openRouterGenNegTTLTransient+1)
+
+		// Recover at next cooldown -> probe succeeds, clears CircuitUntil, and resolves remaining IDs.
+		failMode.Store(false)
+		got2 := resolveOpenRouterGenerations(cache, reqs, 10, now+2*openRouterGenNegTTLTransient+2)
+		assertEq(t, got2, 10)
+		assertEq(t, cache.CircuitUntil, int64(0))
+	})
+}
+
+func Test10WHW2_ParserNullsEscapesTrailingGarbageAndHermes(t *testing.T) {
+	// 1. Gemini/Amp null array entries preserve length & Ctx.Seq positions, and match json.Unmarshal.
+	gemWithNulls := []byte(`{"sessionId":"s1","summary":"utf8 日本語 🚀","directories":[null,"/a"],"messages":[null,{"id":"m1","type":"gemini","model":"gemini-2.5-pro","tokens":{"input":100,"output":20},"toolCalls":[null,{"status":"success"}]}]}`)
+	var wantGem geminiLegacySession
+	if err := json.Unmarshal(gemWithNulls, &wantGem); err != nil {
+		t.Fatal(err)
+	}
+	gotGem, ok := parseGeminiLegacySessionFast(gemWithNulls)
+	if !ok || !reflectDeepEqual(gotGem, wantGem) {
+		t.Fatalf("Gemini null/utf8 mismatch: ok=%v got=%+v want=%+v", ok, gotGem, wantGem)
+	}
+
+	ampWithNulls := []byte(`{"id":"T-nulls","title":"utf8 café 日本語","env":{"initial":{"trees":[null,{"uri":"/t1"}]}},"usageLedger":{"events":[null,{"id":"e1","tokens":{"input":50,"output":10}}]},"messages":[null,{"role":"assistant","messageId":"m1","usage":{"inputTokens":50,"outputTokens":10}}]}`)
+	var wantAmp ampThread
+	if err := json.Unmarshal(ampWithNulls, &wantAmp); err != nil {
+		t.Fatal(err)
+	}
+	gotAmp, ok := parseAmpThreadFast(ampWithNulls)
+	if !ok || !reflectDeepEqual(gotAmp, wantAmp) {
+		t.Fatalf("Amp null/utf8 mismatch: ok=%v got=%#v want=%#v", ok, gotAmp, wantAmp)
+	}
+
+	// 2. Reject invalid escapes (\q), control chars, and trailing garbage in skipped & parsed fields.
+	badJSONs := [][]byte{
+		[]byte(`{"sessionId":"s1","content":"bad\qescape","messages":[{"id":"m1","type":"gemini","tokens":{"input":10}}]}`),
+		[]byte(`{"sessionId":"s1","messages":[]} trailing`),
+		[]byte(`{"sessionId":"s1","content":"raw` + "\x01" + `ctrl","messages":[]}`),
+		[]byte(`{"id":"T-1","extra":"bad\u12zz","messages":[{"role":"assistant","usage":{"inputTokens":10}}]}`),
+		[]byte(`{"id":"T-1","messages":[123]}`),
+	}
+	for i, bad := range badJSONs {
+		if _, ok := parseGeminiLegacySessionFast(bad); ok {
+			t.Fatalf("badJSONs[%d] unexpectedly accepted by parseGeminiLegacySessionFast", i)
+		}
+		if _, ok := parseAmpThreadFast(bad); ok {
+			t.Fatalf("badJSONs[%d] unexpectedly accepted by parseAmpThreadFast", i)
+		}
+		if _, _, _, _, _, ok := parseOpenCodeDataJSON(bad, false, 0, "", nil); ok {
+			t.Fatalf("badJSONs[%d] unexpectedly accepted by parseOpenCodeDataJSON", i)
+		}
+	}
+
+	// 3. Agy escaped conversationId and multiple occurrences in one line.
+	var actx ParseCtx
+	var aout ParseOut
+	actx.Session = "parent"
+	parseAgyLine([]byte(`{"source":"TOOL","tool":"invoke_subagent","conversationId":"","ok":"x","nested":{"conversationId":"child\"escaped","conversation_id":"child-2"}}`), &actx, defaultPriceTable(), &aout)
+	if !contains(actx.ChildSessions, `child"escaped`) || !contains(actx.ChildSessions, "child-2") {
+		t.Fatalf("expected escaped and second ChildSessions, got %+v", actx.ChildSessions)
+	}
+
+	// 4. OpenCode untyped schema with escaped role ("assist\u0061nt") must NOT be dropped.
+	bin := findSQLite3()
+	if bin == "" {
+		return
+	}
+	now := int64(1797780000)
+	cutoff := now - 30*86400
+	ocDB := filepath.Join(t.TempDir(), "opencode.db")
+	ocSQL := fmt.Sprintf(`
+CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, title TEXT);
+CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL);
+INSERT INTO session VALUES ('s1', '/src/repo-oc', 'Title');
+INSERT INTO message VALUES ('m-esc', 's1', %d, %d, '{"role":"assist\u0061nt","modelID":"gpt-5","providerID":"openai","time":{"completed":%d},"tokens":{"input":333,"output":44}}');
+INSERT INTO message VALUES ('m-badq', 's1', %d, %d, '{"role":"assistant","note":"bad\q","time":{"completed":%d},"tokens":{"input":999,"output":99}}');
+`, (now-60)*1000, (now-60)*1000, (now-60)*1000, (now-60)*1000, (now-60)*1000, (now-60)*1000)
+	cmd := exec.Command(bin, ocDB)
+	cmd.Stdin = strings.NewReader(ocSQL)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("sqlite3 init ocDB failed: %v: %s", err, out)
+	}
+	ocRes := executeOpenCodeScanJob(openCodeScanJob{stat: statOpenCodeDBs([]string{ocDB})[0]}, cutoff, defaultPriceTable())
+	assertEq(t, len(ocRes.buckets), 1)
+	assertEq(t, ocRes.buckets[0].usage.Input, int64(333))
+	assertEq(t, ocRes.buckets[0].usage.Output, int64(44))
+
+	// 5. Hermes legacy schema (started_at only) retains cutoff & tracks schema_version across additive migrations.
+	hRoot := t.TempDir()
+	hDB := filepath.Join(hRoot, ".hermes", "state.db")
+	if err := os.MkdirAll(filepath.Dir(hDB), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HERMES_HOME", filepath.Dir(hDB))
+	legacySQL := fmt.Sprintf(`
+CREATE TABLE sessions (
+	id TEXT PRIMARY KEY,
+	model TEXT,
+	started_at REAL NOT NULL,
+	input_tokens INTEGER DEFAULT 0,
+	output_tokens INTEGER DEFAULT 0
+);
+INSERT INTO sessions VALUES ('h-old-live', 'gpt-5', %d, 100, 10);
+INSERT INTO sessions VALUES ('h-newer', 'gpt-5', %d, 200, 20);
+`, now-1000, now-10)
+	cmd = exec.Command(bin, hDB)
+	cmd.Stdin = strings.NewReader(legacySQL)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("sqlite3 init hDB failed: %v: %s", err, out)
+	}
+	tr := newUsageTracker(UsageOptions{StatePath: filepath.Join(hRoot, "usage.json"), HomeDir: hRoot})
+	tr.mu.Lock()
+	tr.ensureLoaded()
+	tr.scanOneHermesDBLocked(hDB, cutoff)
+	tr.mu.Unlock()
+	repH1 := tr.Query(30*86400, "agent", "hermes", false, now)
+	assertEq(t, repH1.Totals.Input, int64(300))
+
+	// Update older live session AND perform an additive migration (add cache_read_tokens + session_model_usage)!
+	migSQL := `
+ALTER TABLE sessions ADD COLUMN cache_read_tokens INTEGER DEFAULT 0;
+UPDATE sessions SET input_tokens = 250, cache_read_tokens = 500 WHERE id = 'h-old-live';
+CREATE TABLE session_model_usage (
+	session_id TEXT NOT NULL,
+	model TEXT NOT NULL,
+	input_tokens INTEGER NOT NULL DEFAULT 0,
+	output_tokens INTEGER NOT NULL DEFAULT 0,
+	cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY (session_id, model)
+);
+INSERT INTO session_model_usage VALUES ('h-newer', 'gpt-5', 200, 20, 75);
+`
+	cmd = exec.Command(bin, hDB)
+	cmd.Stdin = strings.NewReader(migSQL)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("sqlite3 migrate hDB failed: %v: %s", err, out)
+	}
+	_ = os.Chtimes(hDB, time.Unix(now+5, 0), time.Unix(now+5, 0))
+	tr.mu.Lock()
+	tr.scanOneHermesDBLocked(hDB, cutoff)
+	tr.mu.Unlock()
+	repH2 := tr.Query(30*86400, "agent", "hermes", false, now+5)
+	assertEq(t, repH2.Totals.Input, int64(450))
+	assertEq(t, repH2.Totals.CacheRead, int64(575))
 }

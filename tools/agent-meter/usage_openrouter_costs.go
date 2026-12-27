@@ -81,6 +81,9 @@ func openRouterGenCircuitOpen(c *OpenRouterGenCache, now int64) bool {
 	if now <= 0 {
 		now = time.Now().Unix()
 	}
+	if c.CircuitUntil-now > openRouterGenNegTTLTransient {
+		c.CircuitUntil = now + openRouterGenNegTTLTransient
+	}
 	return c.CircuitUntil > now
 }
 
@@ -261,6 +264,8 @@ func resolveOpenRouterGenerationsWithStats(cache *OpenRouterGenCache, reqs []ope
 	if cache.Failures == nil {
 		cache.Failures = map[string]OpenRouterGenFailure{}
 	}
+	halfOpen := cache.CircuitUntil > 0 && cache.CircuitUntil <= now
+
 	var todo []openRouterGenReq
 	seen := map[string]bool{}
 	for _, r := range reqs {
@@ -298,6 +303,56 @@ func resolveOpenRouterGenerationsWithStats(cache *OpenRouterGenCache, reqs []ope
 		changed        bool
 		wg             sync.WaitGroup
 	)
+
+	// Half-open recovery after circuit cooldown: probe one non-404 request
+	// sequentially before unleashing parallel workers.
+	if halfOpen {
+		for len(todo) > 0 {
+			item := todo[0]
+			todo = todo[1:]
+			rec, code, perr := fetchOpenRouterGenerationCost(ctx, token, item.id)
+			if perr != nil {
+				if code == http.StatusNotFound || code == http.StatusGone {
+					cache.Failures[item.id] = OpenRouterGenFailure{
+						Code:      code,
+						ExpiresAt: now + openRouterGenNegTTLNotFound,
+					}
+					changed = true
+					continue
+				}
+				if code == http.StatusTooManyRequests || code == http.StatusUnauthorized || code == http.StatusForbidden || code == 0 || code >= 500 {
+					cache.CircuitUntil = now + openRouterGenNegTTLTransient
+					if code != http.StatusTooManyRequests && code != http.StatusUnauthorized && code != http.StatusForbidden {
+						cache.Failures[item.id] = OpenRouterGenFailure{
+							Code:      code,
+							ExpiresAt: now + openRouterGenNegTTLTransient,
+						}
+					}
+					return 0, true
+				}
+				cache.Failures[item.id] = OpenRouterGenFailure{
+					Code:      code,
+					ExpiresAt: now + openRouterGenNegTTLTransient,
+				}
+				changed = true
+				continue
+			}
+			rec.FetchedAt = now
+			if item.requestedModel != "" && normModelKey(item.requestedModel) != normModelKey(rec.Model) {
+				rec.RequestedModel = item.requestedModel
+			}
+			cache.Entries[item.id] = rec
+			delete(cache.Failures, item.id)
+			cache.CircuitUntil = 0
+			resolved++
+			changed = true
+			break
+		}
+		if len(todo) == 0 {
+			return resolved, changed
+		}
+	}
+
 	workers := min(openRouterGenWorkers, len(todo))
 	wg.Add(workers)
 	for w := 0; w < workers; w++ {
@@ -372,6 +427,7 @@ func resolveOpenRouterGenerationsWithStats(cache *OpenRouterGenCache, reqs []ope
 				mu.Lock()
 				cache.Entries[item.id] = rec
 				delete(cache.Failures, item.id)
+				cache.CircuitUntil = 0
 				resolved++
 				changed = true
 				mu.Unlock()
@@ -388,13 +444,46 @@ type openRouterGenAsyncJob struct {
 	updatedCatalog bool
 }
 
+type openRouterGenRefreshEntry struct {
+	job     *openRouterGenAsyncJob
+	pending []openRouterGenReq
+	now     int64
+	catPath string
+}
+
+const openRouterGenPendingQueueCap = openRouterGenMaxPerScan * 8
+
 var (
 	openRouterGenRefreshMu     sync.Mutex
-	openRouterGenRefreshActive = map[string]*openRouterGenAsyncJob{}
+	openRouterGenRefreshActive = map[string]*openRouterGenRefreshEntry{}
 )
 
+func mergeOpenRouterPendingReqs(dst, incoming []openRouterGenReq) []openRouterGenReq {
+	if len(incoming) == 0 {
+		return dst
+	}
+	seen := make(map[string]bool, len(dst)+len(incoming))
+	for _, r := range dst {
+		seen[r.id] = true
+	}
+	for _, r := range incoming {
+		id := strings.TrimSpace(r.id)
+		if !strings.HasPrefix(id, "gen-") || seen[id] {
+			continue
+		}
+		seen[id] = true
+		dst = append(dst, openRouterGenReq{id: id, requestedModel: strings.TrimSpace(r.requestedModel)})
+		if len(dst) >= openRouterGenPendingQueueCap {
+			break
+		}
+	}
+	return dst
+}
+
 // startOpenRouterGenResolveAsync deduplicates and launches OpenRouter
-// generation cost lookups off Scan()'s synchronous critical path.
+// generation cost lookups off Scan()'s synchronous critical path. If a refresh
+// is already running for genCachePath, new IDs are merged into its pending
+// queue so they are processed automatically instead of being discarded.
 // Callers may briefly wait on job.done (up to openRouterGenInlineWait) or
 // immediately proceed using cached receipts + observed/catalog rates.
 func startOpenRouterGenResolveAsync(genCachePath, catalogPath string, reqs []openRouterGenReq, now int64) (*openRouterGenAsyncJob, bool) {
@@ -406,39 +495,83 @@ func startOpenRouterGenResolveAsync(genCachePath, catalogPath string, reqs []ope
 		key = "<memory>"
 	}
 	openRouterGenRefreshMu.Lock()
-	if _, active := openRouterGenRefreshActive[key]; active {
+	if existing, active := openRouterGenRefreshActive[key]; active {
+		existing.pending = mergeOpenRouterPendingReqs(existing.pending, reqs)
+		if now > existing.now {
+			existing.now = now
+		}
+		if existing.catPath == "" && catalogPath != "" {
+			existing.catPath = catalogPath
+		}
 		openRouterGenRefreshMu.Unlock()
 		return nil, false
 	}
 	job := &openRouterGenAsyncJob{done: make(chan struct{})}
-	openRouterGenRefreshActive[key] = job
+	entry := &openRouterGenRefreshEntry{
+		job:     job,
+		now:     now,
+		catPath: catalogPath,
+	}
+	openRouterGenRefreshActive[key] = entry
 	openRouterGenRefreshMu.Unlock()
 
-	reqsCopy := append([]openRouterGenReq(nil), reqs...)
+	curBatch := append([]openRouterGenReq(nil), reqs...)
+	curJob := job
+	curNow := now
+	curCatPath := catalogPath
 	go func() {
 		defer restoreTerminalOnPanic()
-		defer func() {
-			openRouterGenRefreshMu.Lock()
-			delete(openRouterGenRefreshActive, key)
-			openRouterGenRefreshMu.Unlock()
-			close(job.done)
-		}()
-		bgCache := readOpenRouterGenCache(genCachePath)
-		resolved, changed := resolveOpenRouterGenerationsWithStats(bgCache, reqsCopy, openRouterGenMaxPerScan, now)
-		if changed && genCachePath != "" {
-			_ = writeOpenRouterGenCache(genCachePath, bgCache, now)
-		}
-		if resolved > 0 {
-			entries := make(map[string]OpenRouterGenCost, len(reqsCopy))
-			for _, r := range reqsCopy {
-				if rec, ok := bgCache.Entries[r.id]; ok {
-					entries[r.id] = rec
+		for {
+			bgCache := readOpenRouterGenCache(genCachePath)
+			resolved, changed := resolveOpenRouterGenerationsWithStats(bgCache, curBatch, openRouterGenMaxPerScan, curNow)
+			if changed && genCachePath != "" {
+				_ = writeOpenRouterGenCache(genCachePath, bgCache, curNow)
+			}
+			if resolved > 0 {
+				entries := make(map[string]OpenRouterGenCost, len(curBatch))
+				for _, r := range curBatch {
+					if rec, ok := bgCache.Entries[r.id]; ok {
+						entries[r.id] = rec
+					}
+				}
+				curJob.newEntries = entries
+				if observed := deriveOpenRouterObservedRates(bgCache, curNow); len(observed) > 0 && curCatPath != "" {
+					curJob.updatedCatalog = updateCatalogObservedRates(curCatPath, observed)
 				}
 			}
-			job.newEntries = entries
-			if observed := deriveOpenRouterObservedRates(bgCache, now); len(observed) > 0 && catalogPath != "" {
-				job.updatedCatalog = updateCatalogObservedRates(catalogPath, observed)
+
+			openRouterGenRefreshMu.Lock()
+			nextNow := max(curNow, entry.now)
+			var nextBatch []openRouterGenReq
+			if len(entry.pending) > 0 && !openRouterGenCircuitOpen(bgCache, nextNow) {
+				for _, r := range entry.pending {
+					if !openRouterGenIsSuppressed(bgCache, r.id, nextNow) {
+						nextBatch = append(nextBatch, r)
+					}
+				}
+				entry.pending = nil
 			}
+			if len(nextBatch) > 0 {
+				if len(nextBatch) > openRouterGenMaxPerScan {
+					entry.pending = append([]openRouterGenReq(nil), nextBatch[openRouterGenMaxPerScan:]...)
+					nextBatch = nextBatch[:openRouterGenMaxPerScan]
+				}
+				nextJob := &openRouterGenAsyncJob{done: make(chan struct{})}
+				entry.job = nextJob
+				if entry.catPath != "" {
+					curCatPath = entry.catPath
+				}
+				openRouterGenRefreshMu.Unlock()
+				close(curJob.done)
+				curJob = nextJob
+				curBatch = nextBatch
+				curNow = nextNow
+				continue
+			}
+			delete(openRouterGenRefreshActive, key)
+			openRouterGenRefreshMu.Unlock()
+			close(curJob.done)
+			return
 		}
 	}()
 	return job, true
@@ -449,11 +582,36 @@ func waitOpenRouterGenRefresh(genCachePath string) {
 	if key == "" {
 		key = "<memory>"
 	}
-	openRouterGenRefreshMu.Lock()
-	job := openRouterGenRefreshActive[key]
-	openRouterGenRefreshMu.Unlock()
-	if job != nil {
+	for {
+		openRouterGenRefreshMu.Lock()
+		var job *openRouterGenAsyncJob
+		if entry := openRouterGenRefreshActive[key]; entry != nil {
+			job = entry.job
+		}
+		openRouterGenRefreshMu.Unlock()
+		if job == nil {
+			return
+		}
 		<-job.done
+	}
+}
+
+func waitAllOpenRouterGenRefreshes() {
+	for {
+		openRouterGenRefreshMu.Lock()
+		var jobs []*openRouterGenAsyncJob
+		for _, entry := range openRouterGenRefreshActive {
+			if entry != nil && entry.job != nil {
+				jobs = append(jobs, entry.job)
+			}
+		}
+		openRouterGenRefreshMu.Unlock()
+		if len(jobs) == 0 {
+			return
+		}
+		for _, job := range jobs {
+			<-job.done
+		}
 	}
 }
 

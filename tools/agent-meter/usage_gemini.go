@@ -439,87 +439,134 @@ func parseGeminiLegacySessionFast(data []byte) (geminiLegacySession, bool) {
 			s.skipWS()
 			if s.i < len(s.b) && s.b[s.i] == '[' {
 				doc.Directories = make([]string, 0)
-			}
-			s.scanJSONArray(1, func(ds *jsonFilterScanner) bool {
-				doc.Directories = append(doc.Directories, readOptJSONString(ds))
+				s.scanJSONArray(1, func(ds *jsonFilterScanner) bool {
+					doc.Directories = append(doc.Directories, readOptJSONString(ds))
+					return true
+				})
 				return true
-			})
+			}
+			if s.i+4 <= len(s.b) && bytes.HasPrefix(s.b[s.i:], []byte("null")) {
+				s.i += 4
+				return true
+			}
+			s.failed = true
 			return true
 		case "messages":
 			s.skipWS()
 			if s.i < len(s.b) && s.b[s.i] == '[' {
 				doc.Messages = make([]geminiLegacyMessage, 0)
-			}
-			s.scanJSONArray(1, func(ms *jsonFilterScanner) bool {
-				var m geminiLegacyMessage
-				if ms.scanSubObject(2, func(mk []byte, ks *jsonFilterScanner) bool {
-					switch string(mk) {
-					case "id":
-						m.ID = readOptJSONString(ks)
+				s.scanJSONArray(1, func(ms *jsonFilterScanner) bool {
+					ms.skipWS()
+					if ms.i+4 <= len(ms.b) && bytes.HasPrefix(ms.b[ms.i:], []byte("null")) {
+						ms.i += 4
+						doc.Messages = append(doc.Messages, geminiLegacyMessage{})
 						return true
-					case "timestamp":
-						m.Timestamp = readOptJSONString(ks)
-						return true
-					case "type":
-						m.Type = readOptJSONString(ks)
-						return true
-					case "model":
-						m.Model = readOptJSONString(ks)
-						return true
-					case "tokens":
-						var tok geminiLegacyTokens
-						if ks.scanSubObject(3, func(tk []byte, tks *jsonFilterScanner) bool {
-							switch string(tk) {
-							case "input":
-								tok.Input = tks.readInt64()
-								return true
-							case "output":
-								tok.Output = tks.readInt64()
-								return true
-							case "cached":
-								tok.Cached = tks.readInt64()
-								return true
-							case "thoughts":
-								tok.Thoughts = tks.readInt64()
-								return true
-							case "tool":
-								tok.Tool = tks.readInt64()
-								return true
-							case "total":
-								tok.Total = tks.readInt64()
+					}
+					if ms.i >= len(ms.b) || ms.b[ms.i] != '{' {
+						ms.failed = true
+						return false
+					}
+					var m geminiLegacyMessage
+					if ms.scanSubObject(2, func(mk []byte, ks *jsonFilterScanner) bool {
+						switch string(mk) {
+						case "id":
+							m.ID = readOptJSONString(ks)
+							return true
+						case "timestamp":
+							m.Timestamp = readOptJSONString(ks)
+							return true
+						case "type":
+							m.Type = readOptJSONString(ks)
+							return true
+						case "model":
+							m.Model = readOptJSONString(ks)
+							return true
+						case "tokens":
+							ks.skipWS()
+							if ks.i+4 <= len(ks.b) && bytes.HasPrefix(ks.b[ks.i:], []byte("null")) {
+								ks.i += 4
 								return true
 							}
-							return false
-						}) {
-							m.Tokens = &tok
-						}
-						return true
-					case "toolCalls":
-						ks.skipWS()
-						if ks.i < len(ks.b) && ks.b[ks.i] == '[' {
-							m.ToolCalls = make([]geminiLegacyToolCall, 0)
-						}
-						ks.scanJSONArray(3, func(tcs *jsonFilterScanner) bool {
-							var tc geminiLegacyToolCall
-							if tcs.scanSubObject(4, func(tck []byte, tcS *jsonFilterScanner) bool {
-								if bytes.Equal(tck, []byte("status")) {
-									tc.Status = readOptJSONString(tcS)
+							if ks.i >= len(ks.b) || ks.b[ks.i] != '{' {
+								ks.failed = true
+								return false
+							}
+							var tok geminiLegacyTokens
+							if ks.scanSubObject(3, func(tk []byte, tks *jsonFilterScanner) bool {
+								switch string(tk) {
+								case "input":
+									tok.Input = tks.readInt64()
+									return true
+								case "output":
+									tok.Output = tks.readInt64()
+									return true
+								case "cached":
+									tok.Cached = tks.readInt64()
+									return true
+								case "thoughts":
+									tok.Thoughts = tks.readInt64()
+									return true
+								case "tool":
+									tok.Tool = tks.readInt64()
+									return true
+								case "total":
+									tok.Total = tks.readInt64()
 									return true
 								}
 								return false
 							}) {
-								m.ToolCalls = append(m.ToolCalls, tc)
+								m.Tokens = &tok
 							}
 							return true
-						})
-						return true
+						case "toolCalls":
+							ks.skipWS()
+							if ks.i < len(ks.b) && ks.b[ks.i] == '[' {
+								m.ToolCalls = make([]geminiLegacyToolCall, 0)
+								ks.scanJSONArray(3, func(tcs *jsonFilterScanner) bool {
+									tcs.skipWS()
+									if tcs.i+4 <= len(tcs.b) && bytes.HasPrefix(tcs.b[tcs.i:], []byte("null")) {
+										tcs.i += 4
+										m.ToolCalls = append(m.ToolCalls, geminiLegacyToolCall{})
+										return true
+									}
+									if tcs.i >= len(tcs.b) || tcs.b[tcs.i] != '{' {
+										tcs.failed = true
+										return false
+									}
+									var tc geminiLegacyToolCall
+									if tcs.scanSubObject(4, func(tck []byte, tcS *jsonFilterScanner) bool {
+										if bytes.Equal(tck, []byte("status")) {
+											tc.Status = readOptJSONString(tcS)
+											return true
+										}
+										return false
+									}) {
+										m.ToolCalls = append(m.ToolCalls, tc)
+									}
+									return true
+								})
+								return true
+							}
+							if ks.i+4 <= len(ks.b) && bytes.HasPrefix(ks.b[ks.i:], []byte("null")) {
+								ks.i += 4
+								return true
+							}
+							ks.failed = true
+							return true
+						}
+						return false
+					}) {
+						doc.Messages = append(doc.Messages, m)
 					}
-					return false
-				}) {
-					doc.Messages = append(doc.Messages, m)
-				}
+					return true
+				})
 				return true
-			})
+			}
+			if s.i+4 <= len(s.b) && bytes.HasPrefix(s.b[s.i:], []byte("null")) {
+				s.i += 4
+				return true
+			}
+			s.failed = true
 			return true
 		}
 		return false

@@ -1437,15 +1437,34 @@ func extractAgySubagentIDs(line []byte, ctx *ParseCtx) {
 				continue
 			}
 			start := abs + len(field)
-			end := bytes.IndexByte(line[start:], '"')
-			if end <= 0 || end > 128 {
+			if start >= len(line) {
 				break
 			}
-			cid := string(line[start : start+end])
-			if cid != "" && cid != ctx.Session && !contains(ctx.ChildSessions, cid) {
+			end := bytes.IndexByte(line[start:], '"')
+			if end < 0 {
+				break
+			}
+			var cid string
+			if bytes.IndexByte(line[start:start+end], '\\') >= 0 {
+				js := jsonFilterScanner{b: line, i: start - 1}
+				decoded, ok := js.decodeString()
+				if !ok {
+					idx = start
+					continue
+				}
+				cid = decoded
+				idx = js.i
+			} else {
+				if end == 0 || end > 128 {
+					idx = start + end + 1
+					continue
+				}
+				cid = string(line[start : start+end])
+				idx = start + end + 1
+			}
+			if cid != "" && len(cid) <= 128 && cid != ctx.Session && !contains(ctx.ChildSessions, cid) {
 				ctx.ChildSessions = append(ctx.ChildSessions, cid)
 			}
-			idx = start + end + 1
 		}
 	}
 }
@@ -1987,7 +2006,6 @@ func parseGrokUsageJSON(data []byte, ctx *ParseCtx, out *ParseOut) {
 
 const (
 	openCodeLookbackMS = 5 * 60 * 1000
-	openCodeBatch      = 4000
 	asciiUS            = byte(0x1f)
 	asciiRS            = byte(0x1e)
 )
@@ -2218,53 +2236,6 @@ func probeOpenCodeSchema(rows [][]string) *openCodeSchema {
 const openCodeProbeSQL = "SELECT m.name, p.name FROM sqlite_master m JOIN pragma_table_info(m.name) p " +
 	"WHERE m.type = 'table' AND m.name IN ('session_message','session_v2','message','session');"
 
-func buildOpenCodeQuerySQL(s *openCodeSchema, loMS int64) string {
-	clean := func(expr string) string {
-		return fmt.Sprintf("replace(replace(%s,char(30),' '),char(31),' ')", expr)
-	}
-	x := func(p string) string { return fmt.Sprintf("json_extract(m.d,'$.%s')", p) }
-	join, dirExpr, titleExpr := "", "NULL", "NULL"
-	if s.sesTable != "" {
-		join = fmt.Sprintf(`LEFT JOIN "%s" s ON s.id = m.session_id`, s.sesTable)
-		if s.hasDir {
-			dirExpr = "s.directory"
-		}
-		if s.hasTitle {
-			titleExpr = clean("s.title")
-		}
-	}
-	typCond, roleCond := "", fmt.Sprintf("AND %s = 'assistant'", x("role"))
-	if s.typed {
-		typCond, roleCond = "AND type = 'assistant'", ""
-	}
-	createdLo := loMS - 24*3600*1000
-	updatedLo := loMS - 60*1000
-	if loMS <= 0 {
-		createdLo = 0
-		updatedLo = 0
-	}
-	return fmt.Sprintf(
-		`WITH m AS (SELECT id, session_id, CASE WHEN json_valid(data) THEN data ELSE '{}' END AS d FROM "%s" `+
-			`WHERE time_created >= %d AND time_updated >= %d %s) `+
-			`SELECT 'M', m.id, m.session_id, %s, %s, CAST(%s AS INTEGER), %s, %s, %s, %s, %s, %s, %s, %s FROM m %s `+
-			`WHERE %s >= %d %s ORDER BY 6, 2 LIMIT %d;`,
-		s.msgTable, createdLo, updatedLo, typCond,
-		clean(fmt.Sprintf("coalesce(%s, %s)", x("path.cwd"), dirExpr)),
-		titleExpr,
-		x("time.completed"),
-		clean(fmt.Sprintf("coalesce(%s, %s)", x("model.id"), x("modelID"))),
-		x("tokens.input"),
-		x("tokens.output"),
-		x("tokens.reasoning"),
-		x("tokens.cache.read"),
-		x("tokens.cache.write"),
-		x("cost"),
-		clean(fmt.Sprintf("coalesce(CASE WHEN json_type(m.d,'$.model')='object' THEN json_extract(m.d,'$.model.providerID') END, %s)", x("providerID"))),
-		join,
-		x("time.completed"), loMS, roleCond, openCodeBatch,
-	)
-}
-
 // buildOpenCodeStreamSQL builds a single streaming query that avoids SQLite's
 // per-row json_extract/json_valid calls, ORDER BY, and 4000-row LIMIT paging.
 // Row JSON payloads are parsed once in Go via scanJSONObject.
@@ -2282,7 +2253,7 @@ func buildOpenCodeStreamSQL(s *openCodeSchema, loMS int64) string {
 			titleExpr = clean("s.title")
 		}
 	}
-	roleCond := `AND instr(m.data, '"assistant"') > 0`
+	roleCond := ""
 	if s.typed {
 		roleCond = `AND m.type = 'assistant'`
 	}
