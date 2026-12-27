@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -8,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // Except for cleanup of a Windows child created but never resumed (using
@@ -88,7 +90,7 @@ func checkSignal(pid int, start string) error {
 	if pid == self {
 		return refuse(pid, "this process")
 	}
-	if isAncestor(pid, self) {
+	if isSelfAncestor(pid, self) {
 		return refuse(pid, "an ancestor of this process")
 	}
 	fact, ok := procFacts(pid)
@@ -115,19 +117,108 @@ func safeSignal(pid int, start string, sig os.Signal) error {
 	return rawSignal(pid, sig)
 }
 
+// parseStatPPID extracts the state byte and parent PID from a Linux
+// /proc/PID/stat buffer without splitting into strings.Fields.
+func parseStatPPID(data []byte) (ppid int, state byte, ok bool) {
+	i := bytes.LastIndexByte(data, ')')
+	if i < 0 {
+		return 0, 0, false
+	}
+	b := data[i+1:]
+	j := 0
+	for j < len(b) && (b[j] == ' ' || b[j] == '\t') {
+		j++
+	}
+	if j >= len(b) {
+		return 0, 0, false
+	}
+	state = b[j]
+	for j < len(b) && b[j] != ' ' && b[j] != '\t' && b[j] != '\n' && b[j] != '\r' {
+		j++
+	}
+	for j < len(b) && (b[j] == ' ' || b[j] == '\t') {
+		j++
+	}
+	if j >= len(b) || b[j] < '0' || b[j] > '9' {
+		return 0, 0, false
+	}
+	for j < len(b) && b[j] >= '0' && b[j] <= '9' {
+		ppid = ppid*10 + int(b[j]-'0')
+		j++
+	}
+	if j < len(b) && b[j] != ' ' && b[j] != '\t' && b[j] != '\n' && b[j] != '\r' {
+		return 0, 0, false
+	}
+	return ppid, state, true
+}
+
+const selfAncestorTTL = 500 * time.Millisecond
+
+var selfAncestors struct {
+	mu   sync.Mutex
+	pid  int
+	ppid int
+	at   time.Time
+	set  map[int]bool
+}
+
+// isSelfAncestor reports whether pid is an ancestor of self, caching self's
+// ancestor set for selfAncestorTTL and invalidating immediately if ppid
+// changes. Target PID facts are still read fresh on every checkSignal call.
+func isSelfAncestor(pid, self int) bool {
+	ppid := os.Getppid()
+	if pid == ppid {
+		return true
+	}
+	now := time.Now()
+	selfAncestors.mu.Lock()
+	valid := selfAncestors.set != nil &&
+		selfAncestors.pid == self &&
+		selfAncestors.ppid == ppid &&
+		now.Sub(selfAncestors.at) < selfAncestorTTL
+	set := selfAncestors.set
+	selfAncestors.mu.Unlock()
+	if !valid {
+		built := map[int]bool{}
+		if ppid > 1 {
+			built[ppid] = true
+		}
+		seen := map[int]bool{self: true}
+		for p := ppid; p > 1 && !seen[p]; {
+			seen[p] = true
+			parent, ok := procParent(p)
+			if !ok {
+				break
+			}
+			if parent > 1 {
+				built[parent] = true
+			}
+			p = parent
+		}
+		selfAncestors.mu.Lock()
+		selfAncestors.pid = self
+		selfAncestors.ppid = ppid
+		selfAncestors.at = now
+		selfAncestors.set = built
+		selfAncestors.mu.Unlock()
+		set = built
+	}
+	return set[pid]
+}
+
 // isAncestor: pid is a parent, grandparent ... of from.
 func isAncestor(pid, from int) bool {
 	seen := map[int]bool{}
 	for p := from; p > 1 && !seen[p]; {
 		seen[p] = true
-		f, ok := procFacts(p)
+		parent, ok := procParent(p)
 		if !ok {
 			return false
 		}
-		if f.ppid == pid {
+		if parent == pid {
 			return true
 		}
-		p = f.ppid
+		p = parent
 	}
 	return false
 }

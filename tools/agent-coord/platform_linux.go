@@ -175,10 +175,54 @@ func statusKB(data []byte, key string) int64 {
 	return v
 }
 
-func treePIDs(pid int) []int {
+const linuxTableWalkThreshold = 64
+
+func parsePositivePID(s string) (int, bool) {
+	if len(s) == 0 {
+		return 0, false
+	}
+	n := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		n = n*10 + int(c-'0')
+	}
+	return n, n > 0
+}
+
+func appendChildrenPIDs(dst []int, data []byte) []int {
+	i := 0
+	for i < len(data) {
+		for i < len(data) && (data[i] == ' ' || data[i] == '\t' || data[i] == '\n' || data[i] == '\r') {
+			i++
+		}
+		if i >= len(data) {
+			break
+		}
+		n := 0
+		valid := true
+		for i < len(data) && data[i] != ' ' && data[i] != '\t' && data[i] != '\n' && data[i] != '\r' {
+			if data[i] < '0' || data[i] > '9' {
+				valid = false
+			} else {
+				n = n*10 + int(data[i]-'0')
+			}
+			i++
+		}
+		if valid && n > 0 {
+			dst = append(dst, n)
+		}
+	}
+	return dst
+}
+
+func treePIDsBudget(pid, budget int) ([]int, int, bool) {
 	seen := map[int]bool{}
 	stack := []int{pid}
 	out := []int{}
+	reads := 0
 	for len(stack) > 0 {
 		cur := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
@@ -187,22 +231,141 @@ func treePIDs(pid int) []int {
 		}
 		seen[cur] = true
 		out = append(out, cur)
-		tasks, err := os.ReadDir(procPath(cur, "task"))
+		taskDir := procPath(cur, "task")
+		tasks, err := os.ReadDir(taskDir)
 		if err != nil {
 			continue // exited, or no children file: counts as what was read so far
 		}
 		for _, task := range tasks {
-			data, err := os.ReadFile(filepath.Join(procPath(cur, "task"), task.Name(), "children"))
+			if budget >= 0 && reads >= budget {
+				return nil, reads + 1, true
+			}
+			reads++
+			data, err := os.ReadFile(filepath.Join(taskDir, task.Name(), "children"))
 			if err != nil {
 				break
 			}
-			for _, f := range strings.Fields(string(data)) {
-				if child, err := strconv.Atoi(f); err == nil {
-					stack = append(stack, child)
-				}
-			}
+			stack = appendChildrenPIDs(stack, data)
 		}
 	}
+	return out, reads, false
+}
+
+func readProcStatPPID(path string, buf []byte) (int, bool) {
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return 0, false
+	}
+	var n int
+	for {
+		n, err = unix.Read(fd, buf)
+		if err != syscall.EINTR {
+			break
+		}
+	}
+	_ = unix.Close(fd)
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	data := buf[:n]
+	if n == len(buf) {
+		var rerr error
+		data, rerr = os.ReadFile(path)
+		if rerr != nil {
+			return 0, false
+		}
+	}
+	ppid, _, ok := parseStatPPID(data)
+	return ppid, ok
+}
+
+func linuxChildrenTable() map[int][]int {
+	entries, err := os.ReadDir(procRoot)
+	if err != nil {
+		return nil
+	}
+	children := make(map[int][]int, len(entries)/4)
+	var buf [1024]byte
+	for _, e := range entries {
+		pid, ok := parsePositivePID(e.Name())
+		if !ok {
+			continue
+		}
+		if ppid, ok := readProcStatPPID(filepath.Join(procRoot, e.Name(), "stat"), buf[:]); ok && pid != ppid {
+			children[ppid] = append(children[ppid], pid)
+		}
+	}
+	return children
+}
+
+func walkFromChildren(pid int, children map[int][]int) []int {
+	out := []int{pid}
+	seen := map[int]bool{pid: true}
+	stack := append([]int(nil), children[pid]...)
+	for len(stack) > 0 {
+		cur := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if seen[cur] {
+			continue
+		}
+		seen[cur] = true
+		out = append(out, cur)
+		stack = append(stack, children[cur]...)
+	}
+	return out
+}
+
+// tableWalk uses per-thread /proc/<pid>/task/<tid>/children while thread
+// reads stay within linuxTableWalkThreshold in a WalkReuse window, and falls
+// back to a single-pass /proc/*/stat ppid->children table shared across the
+// window once multi-threaded trees exceed it.
+func tableWalk() func(pid int) []int {
+	var mu sync.Mutex
+	var at time.Time
+	var threadReads int
+	var children map[int][]int
+	return func(pid int) []int {
+		now := time.Now()
+		mu.Lock()
+		if at.IsZero() || now.Sub(at).Seconds() >= WalkReuse {
+			at = now
+			threadReads = 0
+			children = nil
+		}
+		window := at
+		if children != nil {
+			tbl := children
+			mu.Unlock()
+			return walkFromChildren(pid, tbl)
+		}
+		budget := linuxTableWalkThreshold - threadReads
+		mu.Unlock()
+
+		out, reads, exceeded := treePIDsBudget(pid, budget)
+		if !exceeded {
+			mu.Lock()
+			if at.Equal(window) {
+				threadReads += reads
+			}
+			mu.Unlock()
+			return out
+		}
+		tbl := linuxChildrenTable()
+		if len(tbl) == 0 {
+			// Fake /proc without stat files: finish with per-thread walk.
+			return treePIDs(pid)
+		}
+		mu.Lock()
+		if at.Equal(window) {
+			children = tbl
+		}
+		mu.Unlock()
+		return walkFromChildren(pid, tbl)
+	}
+}
+
+func treePIDs(pid int) []int {
+	out, _, _ := treePIDsBudget(pid, -1)
 	return out
 }
 

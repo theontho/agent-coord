@@ -159,8 +159,13 @@ func serveContext(ctx context.Context, socketPath, stateFile string, opts Option
 	}
 	coordinator.Prime(measureNow())
 	sweepLeaseFiles(filepath.Join(filepath.Dir(socketPath), "leases"))
+	var resizerWG sync.WaitGroup
 	if opts.ResizeAsync {
-		go coordinator.runResizer(ctx.Done())
+		resizerWG.Add(1)
+		go func() {
+			defer resizerWG.Done()
+			coordinator.runResizer(ctx.Done())
+		}()
 	}
 	coordinator.watchExits(ctx.Done())
 	// From here on, writes are coalesced: the flusher writes what nobody
@@ -251,6 +256,7 @@ func serveContext(ctx context.Context, socketPath, stateFile string, opts Option
 		}(conn)
 	}
 	wg.Wait()
+	resizerWG.Wait()
 	coordinator.thawAll()
 	coordinator.FinishJobs() // records of leases that just ended
 	coordinator.Flush()
