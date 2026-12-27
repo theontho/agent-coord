@@ -717,8 +717,8 @@ func BuildDailySeriesFromRollups(rollups []UsageRollup, agentFilter string, days
 	startDate := points[0].Date
 	endDate := points[len(points)-1].Date
 
-	dayModels := make([]modelSlice, len(points))
-	var modelsAll modelSlice
+	dayModels := make([]modelCounter, len(points))
+	var modelsAll modelCounter
 	projects := map[string]projAccum{}
 	var winTokens int64
 	var winCost float64
@@ -774,7 +774,7 @@ func BuildDailySeriesFromRollups(rollups []UsageRollup, agentFilter string, days
 	}
 
 	for i := range points {
-		if len(dayModels[i]) > 0 {
+		if dayModels[i].len() > 0 {
 			m, mt, mc := dayModels[i].pickTop()
 			points[i].TopModel = m
 			points[i].TopModelTokens = mt

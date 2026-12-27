@@ -405,6 +405,8 @@ type tuiModel struct {
 	redactedSnap            tuiSnapshot
 	redactedRedactor        *tuiPrivacyRedactor
 	snapRedacted            bool
+	mergedStatusCache       [2]tuiMergedStatusCache
+	powerSummaryCache       [2]tuiPowerSummaryCache
 	cleanedKey              tuiCleanKey
 	interactive             bool
 	hostSpecsCache          tuiFleetHostSpecsCache
@@ -494,6 +496,10 @@ func (m *tuiModel) bumpSnapGen() {
 	m.quotaGen++
 	m.otherGen++
 	m.redactedCacheOK = false
+	m.mergedStatusCache[0].ok = false
+	m.mergedStatusCache[1].ok = false
+	m.powerSummaryCache[0].ok = false
+	m.powerSummaryCache[1].ok = false
 	m.usageDetailCache.ok = false
 }
 
@@ -501,6 +507,10 @@ func (m *tuiModel) bumpStatusGen() {
 	m.snapGen++
 	m.statusGen++
 	m.nonLinkedSnapGen++
+	m.mergedStatusCache[0].ok = false
+	m.mergedStatusCache[1].ok = false
+	m.powerSummaryCache[0].ok = false
+	m.powerSummaryCache[1].ok = false
 }
 
 func (m *tuiModel) bumpInboxGen() {
@@ -1017,31 +1027,113 @@ func (m *tuiModel) fleetMergeStatusItems(localItems, fleetItems []map[string]any
 	return out
 }
 
-func (m *tuiModel) activeLeases() []map[string]any {
-	local := tuiMapSlice(m.snap.status, "leases")
-	var fl []map[string]any
+type tuiMergedStatusKey struct {
+	snapGen         uint64
+	fleetEnabled    bool
+	snapRedacted    bool
+	privacy         int
+	incLocal        bool
+	host            string
+	fleet           *FleetSnapshot
+	hasStatus       bool
+	numLocalLeases  int
+	firstLocalLease *any
+	numLocalQueue   int
+	firstLocalQueue *any
+	numLocalLocks   int
+	numFleetLeases  int
+	firstFleetLease *map[string]any
+	numFleetQueue   int
+	numFleetLocks   int
+}
+
+type tuiMergedStatusCache struct {
+	ok     bool
+	key    tuiMergedStatusKey
+	leases []map[string]any
+	queue  []map[string]any
+	locks  []map[string]any
+}
+
+func tuiStatusSliceMeta(m map[string]any, key string) (int, *any) {
+	if m == nil {
+		return 0, nil
+	}
+	if raw, ok := m[key].([]any); ok && len(raw) > 0 {
+		return len(raw), &raw[0]
+	}
+	return 0, nil
+}
+
+func tuiStatusLocksLen(m map[string]any) int {
+	if m == nil {
+		return 0
+	}
+	if lm, ok := m["locks"].(map[string]any); ok {
+		return len(lm)
+	}
+	n, _ := tuiStatusSliceMeta(m, "locks")
+	return n
+}
+
+func (m *tuiModel) ensureMergedStatus() *tuiMergedStatusCache {
+	nLL, pLL := tuiStatusSliceMeta(m.snap.status, "leases")
+	nLQ, pLQ := tuiStatusSliceMeta(m.snap.status, "queue")
+	key := tuiMergedStatusKey{
+		snapGen:         m.snapGen,
+		fleetEnabled:    m.fleetEnabled,
+		snapRedacted:    m.snapRedacted,
+		privacy:         m.privacy,
+		incLocal:        !m.fleetEnabled || m.fleetIncludesLocal(),
+		host:            m.snap.host,
+		fleet:           m.snap.fleet,
+		hasStatus:       m.snap.status != nil,
+		numLocalLeases:  nLL,
+		firstLocalLease: pLL,
+		numLocalQueue:   nLQ,
+		firstLocalQueue: pLQ,
+		numLocalLocks:   tuiStatusLocksLen(m.snap.status),
+	}
+	if m.snap.fleet != nil {
+		key.numFleetLeases = len(m.snap.fleet.Leases)
+		if len(m.snap.fleet.Leases) > 0 {
+			key.firstFleetLease = &m.snap.fleet.Leases[0]
+		}
+		key.numFleetQueue = len(m.snap.fleet.Queue)
+		key.numFleetLocks = len(m.snap.fleet.Locks)
+	}
+	slot := 0
+	if m.snapRedacted {
+		slot = 1
+	}
+	c := &m.mergedStatusCache[slot]
+	if c.ok && c.key == key {
+		return c
+	}
+	var fl, fq, fk []map[string]any
 	if m.snap.fleet != nil {
 		fl = m.snap.fleet.Leases
+		fq = m.snap.fleet.Queue
+		fk = m.snap.fleet.Locks
 	}
-	return m.fleetMergeStatusItems(local, fl)
+	c.leases = m.fleetMergeStatusItems(tuiMapSlice(m.snap.status, "leases"), fl)
+	c.queue = m.fleetMergeStatusItems(tuiMapSlice(m.snap.status, "queue"), fq)
+	c.locks = m.fleetMergeStatusItems(tuiLocks(m.snap.status), fk)
+	c.key = key
+	c.ok = true
+	return c
+}
+
+func (m *tuiModel) activeLeases() []map[string]any {
+	return m.ensureMergedStatus().leases
 }
 
 func (m *tuiModel) activeQueue() []map[string]any {
-	local := tuiMapSlice(m.snap.status, "queue")
-	var fq []map[string]any
-	if m.snap.fleet != nil {
-		fq = m.snap.fleet.Queue
-	}
-	return m.fleetMergeStatusItems(local, fq)
+	return m.ensureMergedStatus().queue
 }
 
 func (m *tuiModel) activeLocks() []map[string]any {
-	local := tuiLocks(m.snap.status)
-	var fk []map[string]any
-	if m.snap.fleet != nil {
-		fk = m.snap.fleet.Locks
-	}
-	return m.fleetMergeStatusItems(local, fk)
+	return m.ensureMergedStatus().locks
 }
 
 func (m *tuiModel) activeRecentJobs() []TuiJobSummary {
@@ -3276,12 +3368,25 @@ func tuiDecodeKeysStream(buf []byte, flush bool) ([]tuiKeyEvent, []byte) {
 	return out, nil
 }
 
-func tuiIsBatchableNav(ev tuiKeyEvent) bool {
+func tuiIsTabSwitchKey(ev tuiKeyEvent) bool {
 	switch ev.kind {
-	case keyUp, keyDown, keyPgUp, keyPgDn, keyCtrlU, keyCtrlD:
+	case keyLeft, keyRight, keyTab, keyBacktab:
 		return true
 	case keyChar:
-		return ev.ch == 'j' || ev.ch == 'k' || ev.ch == 'J' || ev.ch == 'K'
+		return ev.ch == 'h' || ev.ch == 'l'
+	}
+	return false
+}
+
+func tuiIsBatchableNav(ev tuiKeyEvent) bool {
+	switch ev.kind {
+	case keyUp, keyDown, keyLeft, keyRight, keyPgUp, keyPgDn, keyCtrlU, keyCtrlD, keyTab, keyBacktab:
+		return true
+	case keyChar:
+		switch ev.ch {
+		case 'j', 'k', 'J', 'K', 'h', 'l', '[', ']', ',', '.':
+			return true
+		}
 	case keyMouse:
 		_, isWheel := tuiMouseWheelDir(ev.mouseBtn)
 		return isWheel
@@ -3289,14 +3394,114 @@ func tuiIsBatchableNav(ev tuiKeyEvent) bool {
 	return false
 }
 
+// tuiIsPaceableBurstEvent reports whether ev is a high-frequency continuous
+// hover/drag motion or mouse-wheel scroll event eligible for 60 FPS (16ms)
+// frame pacing during back-to-back bursts.
+func tuiIsPaceableBurstEvent(ev tuiKeyEvent) bool {
+	if tuiIsPureMouseMotion(ev) {
+		return true
+	}
+	if ev.kind == keyMouse {
+		_, isWheel := tuiMouseWheelDir(ev.mouseBtn)
+		return isWheel
+	}
+	return false
+}
+
+const tuiFramePaceInterval = 16 * time.Millisecond
+
+// tuiFramePacer coalesces continuous hover/scroll/resize bursts to ~60 FPS
+// (16ms) while preserving 0ms latency for idle single inputs.
+type tuiFramePacer struct {
+	interval     time.Duration
+	lastDrawAt   time.Time
+	pendingDraw  bool
+	pendingReset bool
+	timer        *time.Timer
+	timerC       <-chan time.Time
+}
+
+func newTuiFramePacer(interval time.Duration) *tuiFramePacer {
+	if interval <= 0 {
+		interval = tuiFramePaceInterval
+	}
+	return &tuiFramePacer{interval: interval}
+}
+
+func (p *tuiFramePacer) stopTimer() {
+	if p.timer != nil {
+		if !p.timer.Stop() {
+			select {
+			case <-p.timer.C:
+			default:
+			}
+		}
+	}
+	p.timerC = nil
+}
+
+func (p *tuiFramePacer) Stop() {
+	p.stopTimer()
+	p.pendingDraw = false
+	p.pendingReset = false
+}
+
+func (p *tuiFramePacer) Channel() <-chan time.Time {
+	return p.timerC
+}
+
+func (p *tuiFramePacer) MarkDrawn(now time.Time) {
+	p.lastDrawAt = now
+	p.stopTimer()
+	p.pendingDraw = false
+	p.pendingReset = false
+}
+
+func (p *tuiFramePacer) RequestDraw(now time.Time, resetFlusher bool) (drawNow bool, needReset bool) {
+	if resetFlusher {
+		p.pendingReset = true
+	}
+	if p.lastDrawAt.IsZero() || now.Sub(p.lastDrawAt) >= p.interval {
+		needReset = p.pendingReset
+		p.MarkDrawn(now)
+		return true, needReset
+	}
+	p.pendingDraw = true
+	if p.timerC == nil {
+		rem := p.interval - now.Sub(p.lastDrawAt)
+		if rem < time.Millisecond {
+			rem = time.Millisecond
+		} else if rem > p.interval {
+			rem = p.interval
+		}
+		if p.timer == nil {
+			p.timer = time.NewTimer(rem)
+		} else {
+			p.timer.Reset(rem)
+		}
+		p.timerC = p.timer.C
+	}
+	return false, false
+}
+
+func (p *tuiFramePacer) OnTimer(now time.Time) (shouldDraw bool, needReset bool) {
+	p.timerC = nil
+	if !p.pendingDraw {
+		return false, false
+	}
+	needReset = p.pendingReset
+	p.MarkDrawn(now)
+	return true, needReset
+}
+
 // tuiCoalesceKeyBatch drains any immediately queued redundant mouse motion or
-// repeatable cursor/wheel navigation events from keyCh before rendering the
-// next frame. Non-batchable events (clicks, releases, Enter, Esc, tabs, quit)
-// are never dropped: they are either appended when pairing a release to a drag
-// or returned in pending to be processed immediately next.
+// repeatable cursor/scrub/tab/wheel navigation events from keyCh before
+// rendering the next frame. Non-batchable events (clicks, releases, Enter, Esc,
+// quit, actions) are never dropped: they are either appended when pairing a
+// release to a drag or returned in pending to be processed immediately next.
 func tuiCoalesceKeyBatch(first tuiKeyEvent, keyCh <-chan tuiKeyEvent) ([]tuiKeyEvent, *tuiKeyEvent) {
 	batch := []tuiKeyEvent{first}
-	const maxDrain = 64
+	const maxDrain = 4096
 	for drained := 0; drained < maxDrain; drained++ {
 		select {
 		case next, ok := <-keyCh:
@@ -3312,7 +3517,10 @@ func tuiCoalesceKeyBatch(first tuiKeyEvent, keyCh <-chan tuiKeyEvent) ([]tuiKeyE
 				batch = append(batch, next)
 				continue
 			}
-			if tuiIsBatchableNav(next) && tuiIsBatchableNav(last) {
+			// Keep tab switches separate from viewport/cursor navigation so the
+			// destination layout (viewBodyH/viewTotalLines) is rebuilt before
+			// subsequent paging/scroll keys run.
+			if tuiIsBatchableNav(next) && tuiIsBatchableNav(last) && tuiIsTabSwitchKey(next) == tuiIsTabSwitchKey(last) {
 				batch = append(batch, next)
 				continue
 			}
@@ -3325,37 +3533,49 @@ func tuiCoalesceKeyBatch(first tuiKeyEvent, keyCh <-chan tuiKeyEvent) ([]tuiKeyE
 	return batch, nil
 }
 
-// tuiDispatchKeyBatch coalesces and applies a batch of queued key/mouse events,
-// carrying deferredDirty forward whenever a dirty pure-motion batch defers its
-// paint for an already-queued non-batchable event (so a subsequent no-op pending
-// event never drops the prior hover redraw).
-func tuiDispatchKeyBatch(m *tuiModel, first tuiKeyEvent, keyCh <-chan tuiKeyEvent, deferredDirty *bool) (shouldDraw, requery, refresh, forceQ bool, nextPending *tuiKeyEvent) {
+// tuiDispatchKeyBatchPaced coalesces and applies a batch of queued key/mouse
+// events, additionally reporting whether the batch consists solely of paceable
+// continuous hover/scroll events.
+func tuiDispatchKeyBatchPaced(m *tuiModel, first tuiKeyEvent, keyCh <-chan tuiKeyEvent, deferredDirty *bool) (shouldDraw, paceable, requery, refresh, forceQ bool, nextPending *tuiKeyEvent) {
 	batch, nextPending := tuiCoalesceKeyBatch(first, keyCh)
 	anyDirty := false
 	if deferredDirty != nil && *deferredDirty {
 		anyDirty = true
 		*deferredDirty = false
 	}
+	allPaceable := len(batch) > 0
 	for _, ev := range batch {
+		if !tuiIsPaceableBurstEvent(ev) {
+			allPaceable = false
+		}
 		d, req, ref, fq := m.handleKeyDirty(ev)
 		anyDirty = anyDirty || d
 		requery = requery || req
 		refresh = refresh || ref
 		forceQ = forceQ || fq
 		if m.quit {
-			return false, requery, refresh, forceQ, nextPending
+			return false, false, requery, refresh, forceQ, nextPending
 		}
 	}
 	if !anyDirty && !requery && !refresh && !forceQ {
-		return false, false, false, false, nextPending
+		return false, false, false, false, false, nextPending
 	}
 	if nextPending != nil && len(batch) == 1 && tuiIsPureMouseMotion(batch[0]) && !requery && !refresh && !forceQ {
 		if deferredDirty != nil {
 			*deferredDirty = true
 		}
-		return false, false, false, false, nextPending
+		return false, false, false, false, false, nextPending
 	}
-	return true, requery, refresh, forceQ, nextPending
+	return true, allPaceable && !requery && !refresh && !forceQ, requery, refresh, forceQ, nextPending
+}
+
+// tuiDispatchKeyBatch coalesces and applies a batch of queued key/mouse events,
+// carrying deferredDirty forward whenever a dirty pure-motion batch defers its
+// paint for an already-queued non-batchable event (so a subsequent no-op pending
+// event never drops the prior hover redraw).
+func tuiDispatchKeyBatch(m *tuiModel, first tuiKeyEvent, keyCh <-chan tuiKeyEvent, deferredDirty *bool) (shouldDraw, requery, refresh, forceQ bool, nextPending *tuiKeyEvent) {
+	shouldDraw, _, requery, refresh, forceQ, nextPending = tuiDispatchKeyBatchPaced(m, first, keyCh, deferredDirty)
+	return shouldDraw, requery, refresh, forceQ, nextPending
 }
 
 // tuiFrameFlusher emits minimal line-diff terminal updates wrapped in DEC Mode
@@ -5667,7 +5887,60 @@ func bedsideLiveWattsFromStatus(status map[string]any) (float64, bool) {
 // without leaking local electricity pricing onto remote peers, without
 // colliding host-local lease IDs across fleet hosts, and without summing mixed
 // currencies into a single ambiguous figure.
+type tuiPowerSummaryKey struct {
+	statusKey     tuiMergedStatusKey
+	hostFilter    string
+	sinceLabel    string
+	loadedJobs    bool
+	jobsSince     string
+	jobsFleet     bool
+	jobsPower     *TuiPowerTotals
+	numRecentJobs int
+	firstJob      *TuiJobSummary
+	bedsidePrice  float64
+	bedsideCur    string
+	hasBedside    bool
+}
+
+type tuiPowerSummaryCache struct {
+	ok           bool
+	key          tuiPowerSummaryKey
+	totalWh      float64
+	costText     string
+	hasPowerCost bool
+}
+
 func (m *tuiModel) recentJobsPowerSummary() (totalWh float64, costText string, hasPowerCost bool) {
+	ms := m.ensureMergedStatus()
+	recentJobs := m.visibleRecentJobs()
+	var firstJob *TuiJobSummary
+	if len(recentJobs) > 0 {
+		firstJob = &recentJobs[0]
+	}
+	bPrice, bCur, hasB := bedsidePricingFromStatus(m.snap.status)
+	key := tuiPowerSummaryKey{
+		statusKey:     ms.key,
+		hostFilter:    m.hostFilter,
+		sinceLabel:    m.sinceLabel(),
+		loadedJobs:    m.snap.loadedJobs,
+		jobsSince:     m.snap.jobsSince,
+		jobsFleet:     m.snap.jobsFleet,
+		jobsPower:     m.snap.jobsPower,
+		numRecentJobs: len(recentJobs),
+		firstJob:      firstJob,
+		bedsidePrice:  bPrice,
+		bedsideCur:    bCur,
+		hasBedside:    hasB,
+	}
+	slot := 0
+	if m.snapRedacted {
+		slot = 1
+	}
+	pcache := &m.powerSummaryCache[slot]
+	if pcache.ok && pcache.key == key {
+		return pcache.totalWh, pcache.costText, pcache.hasPowerCost
+	}
+
 	var localUnpricedWh float64
 	var byCurrency map[string]float64
 	var seenJobKeys map[string]bool
@@ -5682,7 +5955,7 @@ func (m *tuiModel) recentJobsPowerSummary() (totalWh float64, costText string, h
 		byCurrency = src.ByCurrency
 		seenJobKeys = src.SeenJobKeys
 	} else {
-		tot := summarizeJobsPowerTotals(m.visibleRecentJobs(), m.snap.host)
+		tot := summarizeJobsPowerTotals(recentJobs, m.snap.host)
 		totalWh = tot.TotalWh
 		localUnpricedWh = tot.LocalUnpricedWh
 		byCurrency = tot.ByCurrency
@@ -5704,7 +5977,7 @@ func (m *tuiModel) recentJobsPowerSummary() (totalWh float64, costText string, h
 		byCurrency[cur] += amt
 	}
 
-	for _, l := range m.activeLeases() {
+	for _, l := range ms.leases {
 		id := str(l["id"])
 		lHost := str(l["host"])
 		if k := normalizeJobSeenKey(lHost, id, m.snap.host); k != "" && seenJobKeys[k] {
@@ -5733,11 +6006,22 @@ func (m *tuiModel) recentJobsPowerSummary() (totalWh float64, costText string, h
 		}
 	}
 	if len(byCurrency) == 0 {
+		pcache.key = key
+		pcache.totalWh = totalWh
+		pcache.costText = ""
+		pcache.hasPowerCost = false
+		pcache.ok = true
 		return totalWh, "", false
 	}
 	if len(byCurrency) == 1 {
 		for cur, amt := range byCurrency {
-			return totalWh, formatEnergyCost(amt, cur), true
+			costText = formatEnergyCost(amt, cur)
+			pcache.key = key
+			pcache.totalWh = totalWh
+			pcache.costText = costText
+			pcache.hasPowerCost = true
+			pcache.ok = true
+			return totalWh, costText, true
 		}
 	}
 	curs := make([]string, 0, len(byCurrency))
@@ -5749,7 +6033,13 @@ func (m *tuiModel) recentJobsPowerSummary() (totalWh float64, costText string, h
 	for _, cur := range curs {
 		parts = append(parts, formatEnergyCost(byCurrency[cur], cur))
 	}
-	return totalWh, strings.Join(parts, " + "), true
+	costText = strings.Join(parts, " + ")
+	pcache.key = key
+	pcache.totalWh = totalWh
+	pcache.costText = costText
+	pcache.hasPowerCost = true
+	pcache.ok = true
+	return totalWh, costText, true
 }
 
 func (m *tuiModel) formatOverviewPowerLine(compact bool, pal tuiPalette) string {
@@ -6507,33 +6797,44 @@ func (m *tuiModel) buildActiveActivityLines(innerW, maxRows int, pal tuiPalette)
 	var rows []string
 	leases := m.activeLeases()
 	fleetLive := m.activeFleetLive()
-	recentJobs := m.visibleRecentJobs()
+	var recentJobs []TuiJobSummary
+	if m.fleetEnabled {
+		recentJobs = m.visibleRecentJobs()
+	}
 	defHost := m.displayLocalHost()
 
 	hostW := 0
 	if m.fleetEnabled {
+		hasHeader := (len(leases) > 0 || len(fleetLive) > 0 || len(recentJobs) > 0) && maxRows >= 2
 		if compact {
 			hostW = 6
 		} else {
 			hostW = 10
-			for _, l := range leases {
-				if ln := utf8.RuneCountInString(shortFleetHost(firstNonEmpty(str(l["host"]), defHost))); ln > hostW {
-					hostW = ln
-				}
+			rem := maxRows
+			if hasHeader {
+				rem--
 			}
-			for _, s := range fleetLive {
-				if ln := utf8.RuneCountInString(shortFleetHost(firstNonEmpty(s.Host, defHost))); ln > hostW {
+			for i := 0; i < len(leases) && rem > 0 && hostW < 14; i++ {
+				if ln := utf8.RuneCountInString(shortFleetHost(firstNonEmpty(str(leases[i]["host"]), defHost))); ln > hostW {
 					hostW = ln
 				}
+				rem--
 			}
-			for _, j := range recentJobs {
-				if ln := utf8.RuneCountInString(shortFleetHost(firstNonEmpty(j.Host, defHost))); ln > hostW {
+			for i := 0; i < len(fleetLive) && rem > 0 && hostW < 14; i++ {
+				if ln := utf8.RuneCountInString(shortFleetHost(firstNonEmpty(fleetLive[i].Host, defHost))); ln > hostW {
 					hostW = ln
 				}
+				rem--
+			}
+			for i := 0; i < len(recentJobs) && rem > 0 && hostW < 14; i++ {
+				if ln := utf8.RuneCountInString(shortFleetHost(firstNonEmpty(recentJobs[i].Host, defHost))); ln > hostW {
+					hostW = ln
+				}
+				rem--
 			}
 			hostW = min(hostW, 14)
 		}
-		if (len(leases) > 0 || len(fleetLive) > 0 || len(recentJobs) > 0) && maxRows >= 2 {
+		if hasHeader {
 			if compact {
 				rows = append(rows, fmt.Sprintf(" %s%-*s %-3s %s%s", pal.bold, hostW, "HOST", "ST", "ACTIVITY", pal.reset))
 			} else {
@@ -9588,19 +9889,24 @@ func (m *tuiModel) renderLeasesBlocks(width, height int, pal tuiPalette) []tuiVB
 		m     map[string]any
 		job   *TuiJobSummary
 	}
-	var all []lRow
-	for _, l := range leases {
-		all = append(all, lRow{state: "HELD", host: shortFleetHost(firstNonEmpty(str(l["host"]), defHost)), m: l})
-	}
-	for _, w := range waiting {
-		all = append(all, lRow{state: "WAIT", host: shortFleetHost(firstNonEmpty(str(w["host"]), defHost)), m: w})
-	}
-	for i := range recent {
-		j := recent[i]
-		all = append(all, lRow{state: j.State, host: shortFleetHost(firstNonEmpty(j.Host, defHost)), job: &j})
+	nLeases := len(leases)
+	nWaiting := len(waiting)
+	totalRows := nLeases + nWaiting + len(recent)
+	rowAt := func(i int) lRow {
+		if i < nLeases {
+			l := leases[i]
+			return lRow{state: "HELD", host: shortFleetHost(firstNonEmpty(str(l["host"]), defHost)), m: l}
+		}
+		i -= nLeases
+		if i < nWaiting {
+			w := waiting[i]
+			return lRow{state: "WAIT", host: shortFleetHost(firstNonEmpty(str(w["host"]), defHost)), m: w}
+		}
+		j := &recent[i-nWaiting]
+		return lRow{state: j.State, host: shortFleetHost(firstNonEmpty(j.Host, defHost)), job: j}
 	}
 
-	showDetail := m.detailOpen[tuiTabLeases] && len(all) > 0
+	showDetail := m.detailOpen[tuiTabLeases] && totalRows > 0
 	showLocks := len(locks) > 0
 
 	// Size the jobs table generously while leaving clean room for stacked Details & Locks.
@@ -9612,8 +9918,8 @@ func (m *tuiModel) renderLeasesBlocks(width, height int, pal tuiPalette) []tuiVB
 		sibH += min(6, len(locks)+2)
 	}
 	maxVisRows := max(4, height-sibH-3)
-	if !showDetail && !showLocks && len(all) > 0 && len(all) <= max(10, maxVisRows) {
-		maxVisRows = len(all)
+	if !showDetail && !showLocks && totalRows > 0 && totalRows <= max(10, maxVisRows) {
+		maxVisRows = totalRows
 	}
 
 	var rows []string
@@ -9621,7 +9927,7 @@ func (m *tuiModel) renderLeasesBlocks(width, height int, pal tuiPalette) []tuiVB
 	jobsBannerRows := 0
 	jobsErr := m.effectiveJobsErr()
 	var rightNote string
-	if len(all) == 0 {
+	if totalRows == 0 {
 		if (statusPending || jobsPending) && jobsErr == "" {
 			rightNote = "loading..."
 			if m.fleetEnabled && !m.snap.loadedFleet {
@@ -9670,13 +9976,13 @@ func (m *tuiModel) renderLeasesBlocks(width, height int, pal tuiPalette) []tuiVB
 			jobsBannerRows = 1
 		}
 		visRows := max(1, maxVisRows)
-		m.clampScroll(tuiTabLeases, len(all), visRows)
+		m.clampScroll(tuiTabLeases, totalRows, visRows)
 		start := m.scroll[tuiTabLeases]
-		end := min(len(all), start+visRows)
+		end := min(totalRows, start+visRows)
 		listStartIdx = start
 		listCount = end - start
-		if end-start < len(all) {
-			if pr := tuiPageRange(start, end, len(all)); pr != "" {
+		if end-start < totalRows {
+			if pr := tuiPageRange(start, end, totalRows); pr != "" {
 				rightNote = pr + " · " + rightNote
 			}
 		}
@@ -9693,7 +9999,7 @@ func (m *tuiModel) renderLeasesBlocks(width, height int, pal tuiPalette) []tuiVB
 				rows = append(rows, fmt.Sprintf(" %s%-4s %-6s %4s %5s %s%s", pal.bold, "ST", "ID", "CPU", "MEM", "LABEL", pal.reset))
 			}
 			for i := start; i < end; i++ {
-				item := all[i]
+				item := rowAt(i)
 				var id, label, memStr string
 				var cores float64
 				stClr := pal.green
@@ -9741,16 +10047,16 @@ func (m *tuiModel) renderLeasesBlocks(width, height int, pal tuiPalette) []tuiVB
 			hostW := 0
 			if m.fleetEnabled {
 				hostW = 8
-				for i := start; i < end; i++ {
-					if l := utf8.RuneCountInString(all[i].host); l > hostW {
+				maxHostW := 14
+				if medium {
+					maxHostW = 10
+				}
+				for i := start; i < end && hostW < maxHostW; i++ {
+					if l := utf8.RuneCountInString(rowAt(i).host); l > hostW {
 						hostW = l
 					}
 				}
-				if medium {
-					hostW = min(hostW, 10)
-				} else {
-					hostW = min(hostW, 14)
-				}
+				hostW = min(hostW, maxHostW)
 			}
 			showEnergy := !medium || !m.fleetEnabled
 			showPwrCost := showEnergy && !medium
@@ -9786,7 +10092,7 @@ func (m *tuiModel) renderLeasesBlocks(width, height int, pal tuiPalette) []tuiVB
 			}
 			lblW := max(8, innerW-fixedCols)
 			for i := start; i < end; i++ {
-				item := all[i]
+				item := rowAt(i)
 				var id, agent, proj, label, memStr, wallStr, energyStr, pwrCostStr string
 				var cores float64
 				stClr := pal.green
@@ -9899,11 +10205,11 @@ func (m *tuiModel) renderLeasesBlocks(width, height int, pal tuiPalette) []tuiVB
 		listRowOff:   2 + jobsBannerRows,
 		listStartIdx: listStartIdx,
 		listCount:    listCount,
-		listTotal:    len(all),
+		listTotal:    totalRows,
 	})
 
 	if showDetail {
-		item := all[min(m.cursor[tuiTabLeases], len(all)-1)]
+		item := rowAt(min(m.cursor[tuiTabLeases], totalRows-1))
 		var dLines []string
 		dTitle := "Lease Details"
 		hostPart := ""
@@ -10445,7 +10751,7 @@ func cmdTUI(a *Args) error {
 		}
 	}()
 
-	keyCh := make(chan tuiKeyEvent, 256)
+	keyCh := make(chan tuiKeyEvent, 1024)
 	go func() {
 		defer restoreTerminalOnPanic()
 		defer close(keyCh)
@@ -10916,14 +11222,28 @@ func cmdTUI(a *Args) error {
 	m.interactive = true
 	useColor := !a.NoColor && os.Getenv("NO_COLOR") == ""
 	flusher := &tuiFrameFlusher{}
+	pacer := newTuiFramePacer(tuiFramePaceInterval)
+	defer pacer.Stop()
 	draw := func() {
+		if pacer.pendingReset {
+			flusher.Reset()
+		}
 		w, h := tuiTermSize(os.Stdout)
 		frame := m.renderFrame(w, h, useColor)
 		if payload := flusher.FormatFlush(frame, w, h); payload != "" {
 			term.write(payload)
 		}
+		pacer.MarkDrawn(time.Now())
 		if m.detailOpen[tuiTabQuotas] && m.quotaHistNeedsFetch {
 			startQuotaHistoryFetch()
+		}
+	}
+	paceDraw := func(resetFlusher bool) {
+		if ok, needReset := pacer.RequestDraw(time.Now(), resetFlusher); ok {
+			if needReset {
+				flusher.Reset()
+			}
+			draw()
 		}
 	}
 	draw()
@@ -10931,7 +11251,7 @@ func cmdTUI(a *Args) error {
 	var pendingEv *tuiKeyEvent
 	var deferredDirty bool
 	processKeyEvent := func(first tuiKeyEvent) {
-		shouldDraw, requery, refresh, forceQ, nextPending := tuiDispatchKeyBatch(m, first, keyCh, &deferredDirty)
+		shouldDraw, paceable, requery, refresh, forceQ, nextPending := tuiDispatchKeyBatchPaced(m, first, keyCh, &deferredDirty)
 		pendingEv = nextPending
 		if m.quit {
 			return
@@ -11022,7 +11342,11 @@ func cmdTUI(a *Args) error {
 			startQuotaHistoryFetch()
 		}
 		if shouldDraw {
-			draw()
+			if paceable {
+				paceDraw(false)
+			} else {
+				draw()
+			}
 		}
 	}
 
@@ -11038,8 +11362,22 @@ func cmdTUI(a *Args) error {
 		case <-sigCh:
 			m.quit = true
 		case <-resizeCh:
-			flusher.Reset()
-			draw()
+			for {
+				select {
+				case <-resizeCh:
+				default:
+					goto drainedResize
+				}
+			}
+		drainedResize:
+			paceDraw(true)
+		case <-pacer.Channel():
+			if ok, needReset := pacer.OnTimer(time.Now()); ok {
+				if needReset {
+					flusher.Reset()
+				}
+				draw()
+			}
 		case ev, ok := <-keyCh:
 			if !ok {
 				m.quit = true
