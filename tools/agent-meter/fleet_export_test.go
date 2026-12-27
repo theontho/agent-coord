@@ -207,13 +207,16 @@ func TestFleetExportMatchesCollector(t *testing.T) {
 
 func TestFleetSSHSharesOneConnection(t *testing.T) {
 	args := strings.Join(fleetSSHArgs("h", "x"), " ")
-	for _, want := range []string{"ControlMaster=auto", "ControlPersist=60"} {
-		if !strings.Contains(args, want) && len(filepath.Dir(StateFile)+"/ssh") <= maxControlDir {
+	for _, want := range []string{"ControlMaster=auto", "ControlPersist=60", "ServerAliveInterval=5", "ServerAliveCountMax=2"} {
+		if !strings.Contains(args, want) {
 			t.Errorf("ssh args %q lack %s", args, want)
 		}
 	}
 	setConst(t, &StateFile, "/nonexistent/"+strings.Repeat("d", 100)+"/state.json")
-	if args := fleetSSHShareArgs(); args != nil {
-		t.Errorf("socket path too long, but args = %q", args)
+	fallbackArgs := strings.Join(fleetSSHShareArgs(), " ")
+	for _, want := range []string{"ControlMaster=auto", "ControlPersist=60", "ServerAliveInterval=5", "ServerAliveCountMax=2", "ControlPath=/tmp/ac-ssh-"} {
+		if !strings.Contains(fallbackArgs, want) {
+			t.Errorf("long StateFile fallback ssh args %q lack %s", fallbackArgs, want)
+		}
 	}
 }
