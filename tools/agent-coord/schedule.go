@@ -1117,16 +1117,54 @@ func (c *Coordinator) backfillCached(head *Lease, cache *admitCache) bool {
 		// same rules, so the head is protected as before.
 		sort.SliceStable(candidates, func(i, j int) bool { return expectOf(candidates[i]) < expectOf(candidates[j]) })
 	}
+	var warnProjects map[string]*projectUse
+	var warnShares map[string]float64
+	warnReady := false
+	hasFixedOverShare := false
+	invalidatePass := func() {
+		cache.invalidate()
+		warnReady = false
+	}
+	checkWarnUnfair := func(req *Lease) {
+		if req.UnfairTold || !c.elasticInvolved(req) {
+			return
+		}
+		if !warnReady {
+			warnProjects = c.projects()
+			warnShares = c.shares(warnProjects)
+			hasFixedOverShare = false
+			for _, x := range c.State.Leases {
+				if !x.Elastic && !x.IO {
+					p := c.project(x)
+					if warnProjects[p].held > warnShares[p]+1e-9 {
+						hasFixedOverShare = true
+						break
+					}
+				}
+			}
+			warnReady = true
+		}
+		if hasFixedOverShare {
+			c.warnedUnfair(req, warnProjects, warnShares)
+		}
+	}
 	for _, req := range candidates {
 		req.BackfillReason, req.BackfillHead, req.ShortPass = "", "", false
 		kind, reason := c.whyKindCached(req, req.ReasonKind, cache)
 		// A backfilled request starts at its MIN: shrink others only for that.
 		req.atMin = true
 		genBefore := c.stateGen
-		preempted := isCPUWait(kind) && c.preempt(req, func() bool { return c.mayPassCached(req, nil) })
+		preempted := false
+		if isCPUWait(kind) {
+			if c.mayPassBlockedWithoutCPU(req, cache) {
+				checkWarnUnfair(req)
+			} else if c.preempt(req, func(pc *admitCache) bool { return c.mayPassCached(req, pc) }) {
+				preempted = true
+			}
+		}
 		req.atMin = false
 		if c.stateGen != genBefore {
-			cache.invalidate()
+			invalidatePass()
 			started = true
 		}
 		if preempted {
@@ -1135,7 +1173,7 @@ func (c *Coordinator) backfillCached(head *Lease, cache *admitCache) bool {
 		if kind == "" && c.mayPassCached(req, cache) {
 			c.State.Queue = remove(c.State.Queue, req)
 			c.grant(req, 0)
-			cache.invalidate()
+			invalidatePass()
 			started = true
 			continue
 		}
@@ -1154,6 +1192,95 @@ func (c *Coordinator) backfillCached(head *Lease, cache *admitCache) bool {
 		}
 	}
 	return started
+}
+
+// mayPassBlockedWithoutCPU reports whether mayPassCached(req, cache) is
+// guaranteed to fail for a non-CPU reason that shrinking elastic leases
+// cannot resolve (exclusive ordering/window, lock ordering, lock-owning head,
+// stuck-head ordering, or expired pass window).
+func (c *Coordinator) mayPassBlockedWithoutCPU(req *Lease, cache *admitCache) bool {
+	if c.hooks.mayPass != nil {
+		return false
+	}
+	queue := c.State.Queue
+	var ahead []*Lease
+	if i := indexOf(queue, req); i >= 0 {
+		ahead = queue[:i]
+	} else if req.Priority != "" {
+		ahead = queue[:c.priorityIndex()]
+	} else {
+		ahead = queue
+	}
+	if len(ahead) == 0 {
+		return false
+	}
+	if req.Exclusive {
+		for _, x := range ahead {
+			if !cache.isStuck(c, x) {
+				return true
+			}
+		}
+		return false
+	}
+	if len(req.Locks) > 0 {
+		ordered := c.lockOrderNamesCached(req, ahead, cache)
+		if len(ordered) > 0 {
+			for _, x := range ahead {
+				if !cache.isStuck(c, x) && intersects(ordered, x.Locks) {
+					return true
+				}
+			}
+		}
+	}
+	skippedStuck := false
+	for _, x := range ahead {
+		if cache.isStuck(c, x) {
+			skippedStuck = true
+			break
+		}
+	}
+	if skippedStuck {
+		rest := make([]*Lease, 0, len(ahead))
+		for _, x := range ahead {
+			if !cache.isStuck(c, x) {
+				rest = append(rest, x)
+			}
+		}
+		ahead = rest
+	}
+	if len(ahead) == 0 {
+		return false
+	}
+	now := c.now()
+	reqCores := c.cpuClaim(req)
+	small := reqCores <= SmallCores && req.Mem <= SmallMem && len(req.Disk) == 0
+	for _, x := range ahead {
+		if x.Exclusive && !(small && now-x.Asked < ExclusivePassWindow && !intersects(req.Locks, x.Locks)) {
+			return true
+		}
+	}
+	head := ahead[0]
+	if head.Exclusive {
+		return false
+	}
+	if len(head.Locks) > 0 {
+		return len(c.lockWait(head)) == 0
+	}
+	tiny := reqCores <= BackfillCores && req.Mem <= BackfillMem && len(req.Disk) == 0
+	if skippedStuck {
+		return !tiny
+	}
+	headSince := now
+	if head.HeadSince != nil {
+		headSince = *head.HeadSince
+	}
+	if tiny && now-headSince < TinyPassWindows*BackfillPassWindow {
+		return false
+	}
+	if now-headSince < TinyPassWindows*BackfillPassWindow && c.shortPassEligible(req) {
+		return false
+	}
+	return now-headSince >= BackfillPassWindow && !req.IO && !tiny
 }
 
 // mayPass says whether req (which fits now) may start ahead of the requests

@@ -221,6 +221,9 @@ func chooseAgent() (procInfo, error) {
 // adoptTree is root and its descendants that share root's cgroup: those in
 // a lease scope or a service of their own stay where they are.
 func adoptTree(root procInfo, group string) []int {
+	if pids, ok := adoptTreeFromCgroupProcs(root, group); ok {
+		return pids
+	}
 	entries, _ := os.ReadDir(agentProcRoot)
 	children := map[int][]int{}
 	for _, e := range entries {
@@ -248,6 +251,71 @@ func adoptTree(root procInfo, group string) []int {
 	}
 	sort.Ints(pids[1:])
 	return pids
+}
+
+// adoptTreeFromCgroupProcs reads <CgroupRoot>/<group>/cgroup.procs so only
+// processes in root's cgroup are statted, avoiding a full /proc scan. Falls
+// back (ok=false) when cgroup.procs is unavailable or does not list root.
+func adoptTreeFromCgroupProcs(root procInfo, group string) ([]int, bool) {
+	if group == "" {
+		return nil, false
+	}
+	path := filepath.Join(CgroupRoot, filepath.FromSlash(strings.TrimLeft(group, "/")), "cgroup.procs")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, false
+	}
+	inGroup := map[int]bool{}
+	for _, f := range strings.Fields(string(data)) {
+		if pid, err := strconv.Atoi(f); err == nil && pid > 0 {
+			inGroup[pid] = true
+		}
+	}
+	if !inGroup[root.pid] {
+		return nil, false
+	}
+	children := make(map[int][]int, len(inGroup))
+	var outsideParents []int
+	for pid := range inGroup {
+		p, ok := readProcInfo(pid)
+		if !ok {
+			continue
+		}
+		children[p.ppid] = append(children[p.ppid], pid)
+		if pid != root.pid && p.ppid > 1 && !inGroup[p.ppid] {
+			outsideParents = append(outsideParents, p.ppid)
+		}
+	}
+	if len(outsideParents) > 0 {
+		visitedAnc := make(map[int]bool, len(outsideParents))
+		for _, start := range outsideParents {
+			for cur := start; cur > 1 && !inGroup[cur] && !visitedAnc[cur]; {
+				visitedAnc[cur] = true
+				anc, ok := readProcInfo(cur)
+				if !ok {
+					break
+				}
+				children[anc.ppid] = append(children[anc.ppid], cur)
+				cur = anc.ppid
+			}
+		}
+	}
+	pids := []int{root.pid}
+	seen := map[int]bool{root.pid: true}
+	for queue := []int{root.pid}; len(queue) > 0; queue = queue[1:] {
+		for _, child := range children[queue[0]] {
+			if seen[child] {
+				continue
+			}
+			seen[child] = true
+			queue = append(queue, child)
+			if inGroup[child] && procCgroupPath(child) == group {
+				pids = append(pids, child)
+			}
+		}
+	}
+	sort.Ints(pids[1:])
+	return pids, true
 }
 
 // adoptSupport is why there is no agents.slice to check or move into here,

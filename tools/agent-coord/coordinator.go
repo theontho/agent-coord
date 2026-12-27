@@ -368,6 +368,10 @@ type Coordinator struct {
 	thawFailed  map[string]int // lease ID -> failed attempts to resume it
 	press       pressureState
 	pen         penaltyState
+	unitWG      sync.WaitGroup
+	signalWG    sync.WaitGroup
+	signalSeq   map[string]uint64
+	signalQueue map[string]*signalLeaseQueue
 
 	// Reading and saving the state (staterecover.go): set when this start
 	// could not read it, why the last write failed, and when the last good

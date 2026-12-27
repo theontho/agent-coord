@@ -18,6 +18,7 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"sync"
 )
 
 // -- projects and fair shares
@@ -252,14 +253,18 @@ func (c *Coordinator) settled(x *Lease, now float64) bool {
 	return now-since >= c.config.ResizeInterval
 }
 
+// resizableAt is resizable(x) using a caller-supplied timestamp.
+func (c *Coordinator) resizableAt(x *Lease, now float64) bool {
+	_, pending := c.resizes[x.ID]
+	return x.Elastic && !pending && (x.ScopeReady || now-granted(x, now) >= ScopeReadyAfter) &&
+		now >= x.ResizeRetryAt
+}
+
 // resizable says whether elastic lease x may be resized now: its client
 // reported its scope exists (or ScopeReadyAfter passed), no resize of it is
 // under way, and no failed one is waiting for its retry.
 func (c *Coordinator) resizable(x *Lease) bool {
-	now := c.now()
-	_, pending := c.resizes[x.ID]
-	return x.Elastic && !pending && (x.ScopeReady || now-granted(x, now) >= ScopeReadyAfter) &&
-		now >= x.ResizeRetryAt
+	return c.resizableAt(x, c.now())
 }
 
 // grantedRoom is cores not granted to anyone: capacity less every lease's
@@ -289,6 +294,195 @@ func (c *Coordinator) target(req *Lease) float64 {
 	return math.Max(low, math.Min(high, math.Floor(room+StepSlack)))
 }
 
+// whySnap caches lease-list properties across repeated reason-less admission
+// probes (whyKindOnlySnap) while c.State.Leases and lease sizes do not change.
+type whySnap struct {
+	now                float64
+	cores              float64
+	mem                int64
+	eps                float64
+	exclusiveHolder    *Lease
+	hasBorrowCandidate bool
+	hasGuaranteedLease bool
+	maxHeadroom        float64
+	warmingGrowth      int64
+
+	usageDone   bool
+	usedCores   float64
+	usedMem     int64
+	memRoomDone bool
+	memRoomOK   bool
+	memRoomMin  int64
+	claimedDone bool
+	claimed     float64
+}
+
+func (c *Coordinator) newWhySnap() *whySnap {
+	now := c.now()
+	cores, mem := c.capacity()
+	ws := &whySnap{now: now, cores: cores, mem: mem}
+	avail := c.available != nil
+	for _, x := range c.State.Leases {
+		if ws.exclusiveHolder == nil && x.Exclusive {
+			ws.exclusiveHolder = x
+		}
+		if x.Elastic {
+			ws.eps = CPUEps
+		}
+		if !x.IO && (len(x.ExclusiveLocks) > 0 || x.Headroom != 0 || x.Exclusive) {
+			ws.hasGuaranteedLease = true
+		}
+		if !x.IO && x.Headroom == 0 && !x.Reserve && len(x.ExclusiveLocks) > 0 {
+			ws.hasBorrowCandidate = true
+		}
+		if x.Headroom > ws.maxHeadroom {
+			ws.maxHeadroom = x.Headroom
+		}
+		if avail && isWarming(x, now) {
+			ws.warmingGrowth += max(0, c.memClaim(x)-c.footprintOf(x.PID))
+		}
+	}
+	return ws
+}
+
+func (ws *whySnap) ensureUsage(c *Coordinator) {
+	if !ws.usageDone {
+		ws.usedCores, ws.usedMem = c.usage(nil)
+		ws.usageDone = true
+	}
+}
+
+// whyKindOnly returns the same wait kind as why(req) without formatting any
+// reason or fixedHint strings.
+func (c *Coordinator) whyKindOnly(req *Lease) string {
+	return c.whyKindOnlySnap(req, c.newWhySnap())
+}
+
+// whyKindOnlySnap is whyKindOnly using a reusable snapshot of c.State.Leases.
+func (c *Coordinator) whyKindOnlySnap(req *Lease, ws *whySnap) string {
+	leases := c.State.Leases
+	now := ws.now
+	small := req.Cores <= SmallCores && req.Mem <= SmallMem && !req.Exclusive &&
+		len(req.Locks) == 0 && req.Headroom == 0 && len(req.Disk) == 0 &&
+		req.DiskSlotSize == 0 && req.DiskSlotReq == ""
+	if holder := ws.exclusiveHolder; holder != nil {
+		if holder.ExclusiveMemory || !small || !c.exclusiveIdle(holder, "machine", now) {
+			return "exclusive"
+		}
+	}
+	if req.Exclusive && len(leases) > 0 {
+		return "exclusive"
+	}
+	if req.ExclusiveMemory {
+		if reason := c.measurementBusy(); reason != "" {
+			return "exclusive"
+		}
+	}
+	for _, name := range req.Locks {
+		if busy := c.lockShort(name, req.ID, c.unitsOf(req, name)); busy != "" {
+			return "lock:" + name
+		}
+	}
+	if len(req.Disk) > 0 {
+		for _, mount := range sortedKeys(req.Disk) {
+			read := c.diskFree(mount)
+			free := read - c.reservedDisk(mount) - DiskMargin
+			if (read <= 0 && req.Disk[mount] > 0) || req.Disk[mount] > free {
+				return "disk"
+			}
+		}
+	}
+	if req.DiskSlotSize > 0 || req.DiskSlotReq != "" {
+		if slot, _ := c.pickDiskSlot(req); slot == nil {
+			return "disk-slot"
+		}
+	}
+	cores, mem := ws.cores, ws.mem
+	reqCores := c.cpuClaim(req)
+	if math.Max(req.Cores, reqCores+req.Headroom) > cores || req.Mem > mem {
+		return "too-big"
+	}
+	if kind := c.pressureHoldKind(req); kind != "" {
+		return kind
+	}
+	var usedCores float64
+	var usedMem int64
+	var borrow map[string]bool
+	if small && ws.hasBorrowCandidate {
+		for _, x := range leases {
+			if x.IO || x.Headroom != 0 || x.Reserve || len(x.ExclusiveLocks) == 0 {
+				continue
+			}
+			idle := true
+			for _, name := range x.ExclusiveLocks {
+				idle = idle && c.exclusiveIdle(x, name, now)
+			}
+			if idle {
+				if borrow == nil {
+					borrow = map[string]bool{}
+				}
+				borrow[x.ID] = true
+			}
+		}
+	}
+	if borrow != nil {
+		usedCores, usedMem = c.usage(borrow)
+	} else {
+		ws.ensureUsage(c)
+		usedCores, usedMem = ws.usedCores, ws.usedMem
+	}
+	if req.Shared && !c.guaranteed() {
+		if reason := c.shareHold(req, usedCores); reason != "" {
+			return "cores"
+		}
+	} else if !req.IO {
+		limit := cores
+		if c.cpuOvercommit > 1 && c.cpuPSI != nil && *c.cpuPSI <= CPUPSILimit &&
+			!req.Exclusive && len(req.ExclusiveLocks) == 0 && req.Headroom == 0 && !req.Reserve &&
+			!ws.hasGuaranteedLease {
+			limit = cores * c.cpuOvercommit
+		}
+		if usedCores+c.cpuNeed(req) > limit+ws.eps {
+			return "cores"
+		}
+	}
+	kind := ""
+	need := c.memClaim(req)
+	if usedMem+need > mem {
+		kind = "mem"
+	} else if c.available != nil {
+		live := c.hostMemory(req)
+		live.growth = ws.warmingGrowth
+		if need > live.room() {
+			kind = "available"
+		}
+	}
+	if kind != "" && req.ExclusiveMemory {
+		return kind
+	}
+	if kind != "" {
+		if !ws.memRoomDone {
+			room, over, ok := c.memRoom(nil)
+			ws.memRoomOK = ok
+			ws.memRoomMin = min(room, over)
+			ws.memRoomDone = true
+		}
+		if !ws.memRoomOK || need > ws.memRoomMin {
+			return kind
+		}
+	}
+	if needHeadroom := math.Max(ws.maxHeadroom, req.Headroom); needHeadroom != 0 {
+		if !ws.claimedDone {
+			ws.claimed = c.claimed()
+			ws.claimedDone = true
+		}
+		if ws.claimed+reqCores+needHeadroom > cores+ws.eps {
+			return "headroom"
+		}
+	}
+	return ""
+}
+
 // grantSize is the cores a MIN:MAX request starts with, at least MIN: up to
 // its target, the largest size a fixed request would be admitted at now
 // (measured use, CPU overcommit under low pressure), leaving what requests
@@ -302,21 +496,22 @@ func (c *Coordinator) grantSize(req *Lease) float64 {
 	if high <= low || !req.Elastic {
 		return low
 	}
+	ws := c.newWhySnap()
 	waiting, waitingNeed := 0.0, 0.0
 	for _, x := range c.State.Queue {
 		if x == req {
 			continue
 		}
-		if kind, _ := c.why(x); kind == "" || isCPUWait(kind) {
+		if kind := c.whyKindOnlySnap(x, ws); kind == "" || isCPUWait(kind) {
 			waiting += c.cpuClaim(x)
 			waitingNeed += c.cpuNeed(x)
 		}
 	}
 	room := c.grantedRoom() - waiting
 	spare := room // beyond the fair share: cores really free, no overcommit
-	if cores, _ := c.capacity(); c.cpuLimit(req) > cores {
-		used, _ := c.usage(nil)
-		free := cores + c.eps() - used - waitingNeed
+	if cores := ws.cores; c.cpuLimit(req) > cores {
+		ws.ensureUsage(c)
+		free := cores + ws.eps - ws.usedCores - waitingNeed
 		room = math.Max(room, free+c.cpuLimit(req)-cores)
 		spare = math.Max(spare, free)
 	}
@@ -327,9 +522,23 @@ func (c *Coordinator) grantSize(req *Lease) float64 {
 		target = math.Max(target, math.Min(high, math.Floor(spare-c.config.GrowMargin+StepSlack)))
 	}
 	limit := math.Min(target, room)
-	for size := math.Floor(limit + StepSlack); size > math.Floor(low); size-- {
-		if size > low && c.fitsAtSize(req, size) {
-			return size
+	loInt := int64(math.Floor(low)) + 1
+	hiInt := int64(math.Floor(limit + StepSlack))
+	if hiInt >= loInt {
+		if c.fitsAtSizeSnap(req, float64(hiInt), ws) {
+			return float64(hiInt)
+		}
+		if hiInt > loInt && c.fitsAtSizeSnap(req, float64(loInt), ws) {
+			l, r := loInt, hiInt-1
+			for l < r {
+				mid := l + (r-l+1)/2
+				if c.fitsAtSizeSnap(req, float64(mid), ws) {
+					l = mid
+				} else {
+					r = mid - 1
+				}
+			}
+			return float64(l)
 		}
 	}
 	return low
@@ -349,10 +558,16 @@ func (c *Coordinator) otherProjectWaits(req *Lease) bool {
 
 // fitsAtSize says whether req could start now at size cores (ignoring the line).
 func (c *Coordinator) fitsAtSize(req *Lease, size float64) bool {
+	return c.fitsAtSizeSnap(req, size, nil)
+}
+
+func (c *Coordinator) fitsAtSizeSnap(req *Lease, size float64, ws *whySnap) bool {
 	probe := *req
 	probe.Cores = size
-	kind, _ := c.why(&probe)
-	return kind == ""
+	if ws != nil {
+		return c.whyKindOnlySnap(&probe, ws) == ""
+	}
+	return c.whyKindOnly(&probe) == ""
 }
 
 // -- preemption
@@ -377,13 +592,12 @@ type shrink struct {
 //   - Never below MIN; fixed, IO and timing leases never shrink. Nothing
 //     changes unless req then fits. A donor whose scope cannot be resized
 //     becomes fixed and the plan is made again without it.
-func (c *Coordinator) preempt(req *Lease, allowed func() bool) bool {
+func (c *Coordinator) preempt(req *Lease, allowed func(*admitCache) bool) bool {
 	if !c.elasticInvolved(req) {
 		return false // nothing to shrink, nobody to tell
 	}
 	fits := func() bool {
-		kind, _ := c.why(req)
-		return kind == "" && (allowed == nil || allowed())
+		return c.whyKindOnly(req) == "" && (allowed == nil || allowed(nil))
 	}
 	if len(c.resizes) > 0 {
 		// Shrinks already under way: if they will make room, wait for them.
@@ -419,8 +633,7 @@ func (c *Coordinator) preempt(req *Lease, allowed func() bool) bool {
 			break
 		}
 	}
-	kind, _ := c.why(req)
-	return kind == ""
+	return c.whyKindOnly(req) == ""
 }
 
 // withPendingApplied runs fn (planning) with leases whose shrink is under
@@ -444,7 +657,7 @@ func (c *Coordinator) withPendingApplied(fn func()) {
 // plan is the shrinks preempt applies, or ok=false if they would not let req
 // start even at its MIN or fixed size, or if allowed() (its place in line,
 // judged with the shrinks in place) says no.
-func (c *Coordinator) plan(req *Lease, allowed func() bool) ([]shrink, bool) {
+func (c *Coordinator) plan(req *Lease, allowed func(*admitCache) bool) ([]shrink, bool) {
 	mine := c.project(req)
 	projects := c.projects()
 	shares := c.shares(projects)
@@ -455,26 +668,160 @@ func (c *Coordinator) plan(req *Lease, allowed func() bool) ([]shrink, bool) {
 	}
 	low := req.Cores
 	target := c.target(req)
+	now := c.now()
 	donors := []*Lease{}
 	for _, x := range c.State.Leases {
-		if c.resizable(x) {
+		if c.resizableAt(x, now) {
 			donors = append(donors, x)
 		}
 	}
-	before := map[*Lease]float64{}
+	before := make(map[*Lease]float64, len(donors))
+	donorProj := make(map[*Lease]string, len(donors))
 	for _, x := range donors {
 		before[x] = x.Cores
+		donorProj[x] = c.project(x)
 	}
 	defer func() {
 		for x, cores := range before {
 			x.Cores = cores
 		}
 	}()
-	fits := func(size float64) bool {
-		return c.fitsAtSize(req, size) && (allowed == nil || allowed())
+
+	var ws *whySnap
+	var planCache *admitCache
+	invalidate := func() {
+		ws = nil
+		planCache.invalidate()
 	}
+	fitsSize := func(size float64) bool {
+		if ws == nil {
+			ws = c.newWhySnap()
+		}
+		return c.fitsAtSizeSnap(req, size, ws)
+	}
+	checkAllowed := func() bool {
+		if allowed == nil {
+			return true
+		}
+		if planCache == nil {
+			planCache = newAdmitCache()
+		}
+		return allowed(planCache)
+	}
+	fits := func(size float64) bool {
+		return fitsSize(size) && checkAllowed()
+	}
+
+	// Fast-fail 1: if req cannot even fit at low when every eligible donor is
+	// shrunk to its MinCores, no core-by-core shrink sequence can satisfy it.
+	if len(donors) > 0 && !fitsSize(low) {
+		minOwnHeld := held[mine]
+		for _, x := range donors {
+			if donorProj[x] == mine && x.Cores > x.MinCores {
+				minOwnHeld -= x.Cores - x.MinCores
+			}
+		}
+		canOthers := timing(req) || minOwnHeld+low <= entitled+1e-9
+		for _, x := range donors {
+			if donorProj[x] == mine || canOthers {
+				if x.MinCores < x.Cores {
+					x.Cores = x.MinCores
+				}
+			}
+		}
+		canFitLow := c.fitsAtSize(req, low)
+		for _, x := range donors {
+			x.Cores = before[x]
+		}
+		if !canFitLow {
+			c.warnedUnfair(req, projects, shares)
+			return nil, false
+		}
+	}
+
+	// canMaxShrinkBailout checks whether shrinking all remaining eligible
+	// donors to min still leaves allowed() false under strictly monotonic
+	// conditions (no hooks, no priority/depth probes, no overdue holders or
+	// overruns, unchanged head projection, unchanged unleased load).
+	checkedMaxAllowed := false
+	maxShrinkStillDisallowed := func() bool {
+		if checkedMaxAllowed || allowed == nil || c.hooks.mayPass != nil || c.config.ReservationDepth >= 2 {
+			return false
+		}
+		checkedMaxAllowed = true
+		var head *Lease
+		if len(c.State.Queue) > 0 {
+			head = c.State.Queue[0]
+			for _, q := range c.State.Queue {
+				if q == req {
+					break
+				}
+				if q.Priority != "" && !q.Exclusive {
+					return false
+				}
+			}
+		}
+		if planCache == nil {
+			planCache = newAdmitCache()
+		}
+		sBefore := planCache.snapshot(c)
+		if len(sBefore.overdueHolders) > 0 {
+			return false
+		}
+		if head != nil {
+			for _, x := range c.State.Leases {
+				if x.BackfillHead == head.ID && c.leaseEnd(x) <= now {
+					return false
+				}
+			}
+		}
+		minOwnHeld := held[mine]
+		for _, x := range donors {
+			if donorProj[x] == mine && x.Cores > x.MinCores {
+				minOwnHeld -= x.Cores - x.MinCores
+			}
+		}
+		canOthers := timing(req) || minOwnHeld+low <= entitled+1e-9
+		savedCur := make([]float64, len(donors))
+		anyShrunk := false
+		for i, x := range donors {
+			savedCur[i] = x.Cores
+			if (donorProj[x] == mine || canOthers) && x.MinCores < x.Cores {
+				x.Cores = x.MinCores
+				anyShrunk = true
+			}
+		}
+		if !anyShrunk {
+			return true
+		}
+		var savedProjStart *float64
+		var savedProjEnding []string
+		if head != nil {
+			savedProjStart = head.ProjectedStart
+			savedProjEnding = head.ProjectedEnding
+		}
+		savedReason, savedHead, savedShort := req.BackfillReason, req.BackfillHead, req.ShortPass
+		planCache.invalidate()
+		maxOK := allowed(planCache)
+		sMax := planCache.snapshot(c)
+		headProjUnchanged := head == nil ||
+			(savedProjStart == nil && head.ProjectedStart == nil) ||
+			(savedProjStart != nil && head.ProjectedStart != nil && *savedProjStart == *head.ProjectedStart)
+		// Always restore state before deciding.
+		for i, x := range donors {
+			x.Cores = savedCur[i]
+		}
+		if head != nil {
+			head.ProjectedStart = savedProjStart
+			head.ProjectedEnding = savedProjEnding
+		}
+		req.BackfillReason, req.BackfillHead, req.ShortPass = savedReason, savedHead, savedShort
+		planCache.invalidate()
+		return !maxOK && headProjUnchanged && sMax.outside <= sBefore.outside+1e-9
+	}
+
 	surplus := func(x *Lease) float64 { return x.Cores - x.MinCores }
-	over := func(x *Lease) float64 { p := c.project(x); return held[p] - shares[p] }
+	over := func(x *Lease) float64 { p := donorProj[x]; return held[p] - shares[p] }
 	factor := c.fairFactors(projects)
 	// Equally far over their shares: the project that used more lately
 	// (lower fair-share factor) gives first, then the larger surplus.
@@ -482,18 +829,30 @@ func (c *Coordinator) plan(req *Lease, allowed func() bool) ([]shrink, bool) {
 		if over(y) != over(x) {
 			return over(y) > over(x)
 		}
-		if fy, fx := factor[c.project(y)], factor[c.project(x)]; fy != fx {
+		if fy, fx := factor[donorProj[y]], factor[donorProj[x]]; fy != fx {
 			return fy < fx
 		}
 		return surplus(y) > surplus(x)
 	}
-	for !fits(target) {
+	for {
+		targetFitsSize := fitsSize(target)
+		if targetFitsSize {
+			if checkAllowed() {
+				break
+			}
+			// fitsSize(target) is already true, yet allowed() said no: test once
+			// whether even shrinking all remaining eligible donors to min helps.
+			if maxShrinkStillDisallowed() {
+				c.warnedUnfair(req, projects, shares)
+				return nil, false
+			}
+		}
 		var others, own []*Lease
 		for _, x := range donors {
 			if surplus(x) <= 1e-9 {
 				continue
 			}
-			if c.project(x) != mine {
+			if donorProj[x] != mine {
 				others = append(others, x)
 			} else {
 				own = append(own, x)
@@ -509,7 +868,7 @@ func (c *Coordinator) plan(req *Lease, allowed func() bool) ([]shrink, bool) {
 					x = y
 				}
 			}
-		case len(own) > 0 && !fits(low):
+		case len(own) > 0 && (target == low || !fits(low)):
 			for _, y := range own {
 				if x == nil || surplus(y) > surplus(x) {
 					x = y
@@ -524,7 +883,8 @@ func (c *Coordinator) plan(req *Lease, allowed func() bool) ([]shrink, bool) {
 		}
 		step := math.Min(1, surplus(x))
 		x.Cores -= step
-		held[c.project(x)] -= step
+		held[donorProj[x]] -= step
+		invalidate()
 	}
 	if !fits(low) {
 		c.warnedUnfair(req, projects, shares)
@@ -563,8 +923,12 @@ func (c *Coordinator) topUp(req *Lease) bool {
 // cpuWaiters says whether a request waits for CPU (cores or headroom), or
 // fits but waits its turn behind one.
 func (c *Coordinator) cpuWaiters() bool {
+	if len(c.State.Queue) == 0 {
+		return false
+	}
+	ws := c.newWhySnap()
 	for _, x := range c.State.Queue {
-		if kind, _ := c.why(x); kind == "" || isCPUWait(kind) {
+		if kind := c.whyKindOnlySnap(x, ws); kind == "" || isCPUWait(kind) {
 			return true
 		}
 	}
@@ -574,6 +938,22 @@ func (c *Coordinator) cpuWaiters() bool {
 // -- evening out, idle shrink and growth (every tick)
 
 type idleMark struct{ since, peak float64 }
+
+type evenDonor struct {
+	lease  *Lease
+	proj   string
+	factor float64
+	spare  float64
+	taken  float64
+	active bool
+}
+
+type evenOrder struct {
+	lease  *Lease
+	proj   string
+	ratio  float64
+	factor float64
+}
 
 // evenOut moves cores toward fair shares between running elastic leases: a
 // busy lease of a project under its share takes, a core at a time, from
@@ -587,63 +967,104 @@ func (c *Coordinator) evenOut(elastic []*Lease, warming map[*Lease]bool, now flo
 		return false
 	}
 	shares := c.shares(projects)
-	held := map[string]float64{}
+	held := make(map[string]float64, len(projects))
 	for p, e := range projects {
 		held[p] = e.held
 	}
 	factor := c.fairFactors(projects)
-	order := append([]*Lease{}, elastic...)
-	sort.SliceStable(order, func(i, j int) bool {
-		pi, pj := c.project(order[i]), c.project(order[j])
-		if held[pi]/c.weight(pi) != held[pj]/c.weight(pj) {
-			return held[pi]/c.weight(pi) < held[pj]/c.weight(pj)
+	order := make([]evenOrder, len(elastic))
+	donors := make([]evenDonor, 0, len(elastic))
+	for i, d := range elastic {
+		p := c.project(d)
+		f := factor[p]
+		order[i] = evenOrder{lease: d, proj: p, ratio: held[p] / c.weight(p), factor: f}
+		if spare := d.Cores - d.MinCores; spare >= 1-1e-9 && c.resizableAt(d, now) && c.settled(d, now) {
+			donors = append(donors, evenDonor{
+				lease:  d,
+				proj:   p,
+				factor: f,
+				spare:  spare,
+				active: true,
+			})
 		}
-		return factor[pi] > factor[pj] // the one that used less lately first
+	}
+	if len(donors) == 0 {
+		return false
+	}
+	sort.SliceStable(order, func(i, j int) bool {
+		if order[i].ratio != order[j].ratio {
+			return order[i].ratio < order[j].ratio
+		}
+		return order[i].factor > order[j].factor // the one that used less lately first
 	})
 	changed := false
-	for _, x := range order {
-		mine := c.project(x)
+	for _, item := range order {
+		x, mine := item.lease, item.proj
 		own, measured := c.rawCores[x.ID]
-		if !c.resizable(x) || warming[x] || !measured || own < c.config.GrowDemand*x.Cores ||
+		if !c.resizableAt(x, now) || warming[x] || !measured || own < c.config.GrowDemand*x.Cores ||
 			x.Cores >= x.MaxCores || !c.settled(x, now) {
 			continue
 		}
 		want := math.Floor(math.Min(x.MaxCores-x.Cores, shares[mine]-held[mine]) + 1e-9)
-		taken := map[*Lease]float64{}
+		if want < 1 {
+			continue
+		}
 		total := 0.0
 		for total < want {
-			var y *Lease
-			spare := func(d *Lease) float64 { return d.Cores - taken[d] - d.MinCores }
-			over := func(d *Lease) float64 { p := c.project(d); return held[p] - shares[p] }
-			for _, d := range elastic {
-				if c.project(d) == mine || !c.resizable(d) || spare(d) < 1-1e-9 || over(d) < 1-1e-9 || !c.settled(d, now) {
+			best := -1
+			var bestOver, bestFactor, bestSpare float64
+			for i := range donors {
+				d := &donors[i]
+				if !d.active || d.proj == mine {
 					continue
 				}
-				if y == nil || over(d) > over(y) || (over(d) == over(y) && (factor[c.project(d)] < factor[c.project(y)] ||
-					(factor[c.project(d)] == factor[c.project(y)] && spare(d) > spare(y)))) {
-					y = d
+				remSpare := d.spare - d.taken
+				if remSpare < 1-1e-9 {
+					continue
+				}
+				overD := held[d.proj] - shares[d.proj]
+				if overD < 1-1e-9 {
+					continue
+				}
+				if best < 0 || overD > bestOver ||
+					(overD == bestOver && (d.factor < bestFactor || (d.factor == bestFactor && remSpare > bestSpare))) {
+					best = i
+					bestOver = overD
+					bestFactor = d.factor
+					bestSpare = remSpare
 				}
 			}
-			if y == nil {
+			if best < 0 {
 				break
 			}
-			taken[y]++
+			donors[best].taken++
 			total++
-			held[c.project(y)]--
+			held[donors[best].proj]--
+		}
+		if total == 0 {
+			continue
 		}
 		gain := 0.0
-		for _, y := range elastic {
-			n, ok := taken[y]
-			if !ok {
+		anyDeactivated := false
+		for i := range donors {
+			n := donors[i].taken
+			if n == 0 {
 				continue
 			}
+			donors[i].taken = 0
+			y := donors[i].lease
 			switch c.resizeLease(y, y.Cores-n, "preempted", fmt.Sprintf("rebalanced: fair share for project %s (lease %s)", mine, x.ID)) {
 			case resizeDone:
 				gain += n
 			case resizeFailed:
-				held[c.project(y)] += n
+				held[donors[i].proj] += n
 			}
 			changed = true
+			donors[i].spare = y.Cores - y.MinCores
+			donors[i].active = donors[i].spare >= 1-1e-9 && c.resizableAt(y, now) && c.settled(y, now)
+			if !donors[i].active {
+				anyDeactivated = true
+			}
 		}
 		// A shrink still under way (worker) frees its cores later; the taker
 		// then gets them through growth, up to its share.
@@ -652,6 +1073,28 @@ func (c *Coordinator) evenOut(elastic []*Lease, warming map[*Lease]bool, now flo
 				held[mine] += gain
 			}
 			changed = true
+			for i := range donors {
+				if donors[i].lease == x {
+					donors[i].spare = x.Cores - x.MinCores
+					donors[i].active = donors[i].spare >= 1-1e-9 && c.resizableAt(x, now) && c.settled(x, now)
+					if !donors[i].active {
+						anyDeactivated = true
+					}
+					break
+				}
+			}
+		}
+		if anyDeactivated {
+			kept := donors[:0]
+			for _, d := range donors {
+				if d.active {
+					kept = append(kept, d)
+				}
+			}
+			donors = kept
+			if len(donors) == 0 {
+				break
+			}
 		}
 	}
 	return changed
@@ -878,35 +1321,24 @@ func (c *Coordinator) nextResizeJob() (resizeJob, bool) {
 		return resizeJob{}, false
 	}
 	job := c.resizeJobs[0]
+	c.resizeJobs[0] = resizeJob{}
 	c.resizeJobs = c.resizeJobs[1:]
+	if len(c.resizeJobs) == 0 {
+		c.resizeJobs = nil
+	}
 	return job, true
 }
 
-// runResizeJob runs one queued resize. A failure (a panic anywhere in it)
-// is logged, and only this job's own pending entry is dropped, so the lease
-// may be resized (or fixed) again; the worker goes on with the next.
-func (c *Coordinator) runResizeJob(job resizeJob) {
-	defer func() {
-		if r := recover(); r != nil {
-			c.stderr("agent-coord: resize job %s failed: %v", job.id, r)
-			c.mu.Lock()
-			if c.resizes[job.id] == job.entry {
-				delete(c.resizes, job.id)
-			}
-			c.mu.Unlock()
-		}
-	}()
-	c.resizeJob(job)
+type resizeOutcome struct {
+	job resizeJob
+	ok  bool
 }
 
-// resizeJob is one queued resize: the systemctl call without the lock, then
-// its result applied (and the line re-admitted) with it. Only the pending
-// entry this job was queued with is taken; a newer one stays.
-func (c *Coordinator) resizeJob(job resizeJob) {
-	ok := c.callResize(job.scope, job.cores)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	defer c.save()
+const resizeWorkers = 8
+
+// applyResizeOutcomeLocked applies one completed resize under c.mu.Lock().
+// Only the pending entry this job was queued with is taken; a newer one stays.
+func (c *Coordinator) applyResizeOutcomeLocked(job resizeJob, ok bool) {
 	var pending *resizeEntry
 	if c.resizes[job.id] == job.entry {
 		pending = job.entry
@@ -923,6 +1355,31 @@ func (c *Coordinator) resizeJob(job resizeJob) {
 			c.resized(x, pending.cores, pending.kind, pending.note, ok)
 		}
 	}
+}
+
+// applyResizeOutcomes applies a batch of completed resize outcomes under a
+// single lock acquisition and coalesces prune()+admit()+save(). A panic
+// anywhere is logged and any remaining pending entries in the batch are
+// cleared so the pool keeps running.
+func (c *Coordinator) applyResizeOutcomes(outcomes []resizeOutcome) {
+	defer func() {
+		if r := recover(); r != nil {
+			c.stderr("agent-coord: resize apply failed: %v", r)
+			c.mu.Lock()
+			for _, o := range outcomes {
+				if c.resizes[o.job.id] == o.job.entry {
+					delete(c.resizes, o.job.id)
+				}
+			}
+			c.mu.Unlock()
+		}
+	}()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	defer c.save()
+	for _, o := range outcomes {
+		c.applyResizeOutcomeLocked(o.job, o.ok)
+	}
 	if c.prune() {
 		c.stateGen++
 	}
@@ -932,21 +1389,106 @@ func (c *Coordinator) resizeJob(job resizeJob) {
 	c.recordAdmitState()
 }
 
-// runResizer is the service's resize worker: queued resize calls run one at
-// a time, outside the lock, until done is closed.
+// resizeJob is one queued resize: the systemctl call without the lock, then
+// its result applied (and the line re-admitted) with it. Only the pending
+// entry this job was queued with is taken; a newer one stays.
+func (c *Coordinator) resizeJob(job resizeJob) {
+	ok := c.callResize(job.scope, job.cores)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	defer c.save()
+	c.applyResizeOutcomeLocked(job, ok)
+	if c.prune() {
+		c.stateGen++
+	}
+	if c.admit() {
+		c.stateGen++
+	}
+	c.recordAdmitState()
+}
+
+// runResizer is the service's resize worker pool: queued resize calls run
+// outside the lock across up to resizeWorkers goroutines (c.resizes[id]
+// guarantees at most one in-flight resize per lease), coalescing
+// prune()+admit()+save() across ready completions until done is closed.
 func (c *Coordinator) runResizer(done <-chan struct{}) {
-	for {
-		select {
-		case <-done:
-			return
-		case <-c.resizeWake:
+	work := make(chan resizeJob)
+	results := make(chan resizeOutcome, resizeWorkers)
+	var wg sync.WaitGroup
+	for range resizeWorkers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for job := range work {
+				results <- resizeOutcome{job: job, ok: c.callResize(job.scope, job.cores)}
+			}
+		}()
+	}
+
+	inFlight := 0
+	drain := func(first *resizeOutcome) {
+		var batch []resizeOutcome
+		if first != nil {
+			batch = make([]resizeOutcome, 1, resizeWorkers)
+			batch[0] = *first
+			inFlight--
 		}
 		for {
+			select {
+			case r := <-results:
+				batch = append(batch, r)
+				inFlight--
+			default:
+				if len(batch) > 0 {
+					c.applyResizeOutcomes(batch)
+				}
+				return
+			}
+		}
+	}
+	finish := func() {
+		close(work)
+		wg.Wait()
+		drain(nil)
+	}
+	dispatch := func() bool {
+		for inFlight < resizeWorkers {
+			select {
+			case <-done:
+				return false
+			default:
+			}
 			job, ok := c.nextResizeJob()
 			if !ok {
-				break
+				return true
 			}
-			c.runResizeJob(job)
+			work <- job
+			inFlight++
+		}
+		return true
+	}
+
+	for {
+		if !dispatch() {
+			finish()
+			return
+		}
+		if inFlight == 0 {
+			select {
+			case <-done:
+				finish()
+				return
+			case <-c.resizeWake:
+			}
+			continue
+		}
+		select {
+		case <-done:
+			finish()
+			return
+		case r := <-results:
+			drain(&r)
+		case <-c.resizeWake:
 		}
 	}
 }

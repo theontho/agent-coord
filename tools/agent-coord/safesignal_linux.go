@@ -51,6 +51,22 @@ func procFacts(pid int) (procFact, bool) {
 	return procFact{ppid: ppid, uid: uid, identity: fields[19]}, true
 }
 
+// procParent reads only /proc/PID/stat (never /proc/PID/status) for ancestor walks.
+func procParent(pid int) (int, bool) {
+	if pid <= 0 {
+		return 0, false
+	}
+	data, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	if err != nil {
+		return 0, false
+	}
+	ppid, state, ok := parseStatPPID(data)
+	if !ok || state == 'Z' || state == 'X' {
+		return 0, false
+	}
+	return ppid, true
+}
+
 func ownUID() string { return strconv.Itoa(os.Getuid()) }
 
 func rawSignal(pid int, sig os.Signal) error {

@@ -52,16 +52,16 @@ func (c *Coordinator) predictedShort(x *Lease) bool {
 	return expect <= ShortRun
 }
 
-// shortPass says whether req may pass a waiting head for being short. A
-// passer that outruns ShortRun keeps its share taken, and its label passes
-// no more until it ends (its run then teaches the label's real length).
-func (c *Coordinator) shortPass(req *Lease) bool {
+// shortPassEligible checks the size-independent parts of shortPass: config,
+// prediction, no overrunning same-kind short-pass lease, and memory ceiling.
+// Only the core-count ceiling can change when running elastic leases shrink.
+func (c *Coordinator) shortPassEligible(req *Lease) bool {
 	if c.config.ShortPass == 0 || len(req.Disk) > 0 || req.Reserve || timing(req) || !c.predictedShort(req) {
 		return false
 	}
 	now := c.now()
-	capCores, capMem := c.capacity()
-	cores, mem := c.cpuNeed(req), c.memClaim(req)
+	_, capMem := c.capacity()
+	mem := c.memClaim(req)
 	for _, x := range c.State.Leases {
 		if !x.ShortPass {
 			continue
@@ -69,13 +69,29 @@ func (c *Coordinator) shortPass(req *Lease) bool {
 		if now-granted(x, now) > ShortRun && labelKind(x.Label) == labelKind(req.Label) {
 			return false
 		}
-		cores += c.cpuNeed(x)
 		mem += c.memClaim(x)
 	}
-	if !req.Shared && cores > ShortPassCores*capCores+1e-9 {
+	return mem <= int64(ShortPassMem*float64(capMem))
+}
+
+// shortPass says whether req may pass a waiting head for being short. A
+// passer that outruns ShortRun keeps its share taken, and its label passes
+// no more until it ends (its run then teaches the label's real length).
+func (c *Coordinator) shortPass(req *Lease) bool {
+	if !c.shortPassEligible(req) {
 		return false
 	}
-	return mem <= int64(ShortPassMem*float64(capMem))
+	if req.Shared {
+		return true
+	}
+	capCores, _ := c.capacity()
+	cores := c.cpuNeed(req)
+	for _, x := range c.State.Leases {
+		if x.ShortPass {
+			cores += c.cpuNeed(x)
+		}
+	}
+	return cores <= ShortPassCores*capCores+1e-9
 }
 
 // shareable says whether x may run on a weight alone: in a scope the service

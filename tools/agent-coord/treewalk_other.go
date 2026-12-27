@@ -1,6 +1,6 @@
-//go:build !darwin
+//go:build !darwin && !linux
 
 package main
 
-// tableWalk is treePIDs: only macOS reads the whole process table for a tree.
+// tableWalk is treePIDs on platforms that do not cache a process table.
 func tableWalk() func(pid int) []int { return treePIDs }

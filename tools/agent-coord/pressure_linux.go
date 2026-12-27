@@ -74,6 +74,16 @@ var scopeOwners struct {
 	names map[string]string // scope -> owner (looked up once per CLI)
 }
 
+// cgroupCPUUsageUsec reads only usage_usec from a cgroup v2 group's cpu.stat,
+// avoiding the extra memory, io and pressure reads of cgroupStats.
+func cgroupCPUUsageUsec(group string) (int64, bool) {
+	data, err := os.ReadFile(filepath.Join(cgroupPath(group), "cpu.stat"))
+	if err != nil {
+		return 0, false
+	}
+	return parseCPUStatUsageUsec(data)
+}
+
 // agentScopeUsage measures the agent CLI scopes for penalties: the CLI's
 // own and its tool commands' resident memory, and the scope's CPU time.
 func agentScopeUsage() []AgentScopeUse {
@@ -95,8 +105,8 @@ func agentScopeUsage() []AgentScopeUse {
 				use.ToolMem += proc.rss
 			}
 		}
-		if stats := cgroupStats("/" + filepath.ToSlash(rel)); stats != nil {
-			use.CPU = float64(stats["usage_usec"]) / 1e6
+		if usec, ok := cgroupCPUUsageUsec("/" + filepath.ToSlash(rel)); ok {
+			use.CPU = float64(usec) / 1e6
 		}
 		live[name] = true
 		scopeOwners.Lock()
@@ -136,8 +146,8 @@ func sliceCPUSeconds() map[string]float64 {
 		if err != nil {
 			continue
 		}
-		if stats := cgroupStats("/" + filepath.ToSlash(rel)); stats["usage_usec"] > 0 {
-			out[slice] = float64(stats["usage_usec"]) / 1e6
+		if usec, ok := cgroupCPUUsageUsec("/" + filepath.ToSlash(rel)); ok && usec > 0 {
+			out[slice] = float64(usec) / 1e6
 		}
 	}
 	return out

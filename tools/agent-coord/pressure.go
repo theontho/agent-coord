@@ -31,6 +31,7 @@ package main
 // Linux requires PSI.
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -230,6 +231,69 @@ func tinyRequest(req *Lease) bool {
 		len(req.ExclusiveLocks) == 0 && req.Headroom == 0 && !req.Reserve
 }
 
+// parseCPUStatUsageUsec extracts usage_usec from a cgroup v2 cpu.stat file
+// without splitting the whole file into lines/fields.
+func parseCPUStatUsageUsec(data []byte) (int64, bool) {
+	const prefix = "usage_usec "
+	for len(data) > 0 {
+		line := data
+		if nl := bytes.IndexByte(data, '\n'); nl >= 0 {
+			line = data[:nl]
+			data = data[nl+1:]
+		} else {
+			data = nil
+		}
+		if len(line) > len(prefix) && string(line[:len(prefix)]) == prefix {
+			rest := line[len(prefix):]
+			for len(rest) > 0 && (rest[len(rest)-1] == '\r' || rest[len(rest)-1] == ' ' || rest[len(rest)-1] == '\t') {
+				rest = rest[:len(rest)-1]
+			}
+			if len(rest) == 0 {
+				return 0, false
+			}
+			var v int64
+			for _, b := range rest {
+				if b < '0' || b > '9' {
+					return 0, false
+				}
+				v = v*10 + int64(b-'0')
+			}
+			return v, true
+		}
+	}
+	return 0, false
+}
+
+// pressureHoldKind is pressureHold(req) returning only the wait kind without
+// formatting reason strings.
+func (c *Coordinator) pressureHoldKind(req *Lease) string {
+	if req.ExclusiveMemory {
+		if kind, _ := c.measurementHold(); kind != "" {
+			return kind
+		}
+	}
+	if !c.pressureOn() {
+		return ""
+	}
+	p := c.config.Pressure
+	tiny := tinyRequest(req)
+	if io := c.ioPSI(); io.Full10 > p.HoldIO && (!tiny || req.IO) {
+		return "io-pressure"
+	}
+	if mem := c.memPSI(); mem.Some10 > p.HoldMemory && !tiny {
+		return "mem-pressure"
+	}
+	if tiny {
+		return ""
+	}
+	for _, x := range c.State.Leases {
+		if x.Frozen != nil {
+			return x.FrozenFor + "-pressure"
+		}
+	}
+	return ""
+}
+
 // pressureHold is (kind, reason) req waits for pressure, or "" kind.
 func (c *Coordinator) pressureHold(req *Lease) (string, string) {
 	if req.ExclusiveMemory {
@@ -409,18 +473,60 @@ func (c *Coordinator) freezeLease(x *Lease, resource, reason string) {
 	now := c.now()
 	x.Frozen, x.FrozenFor = ptr(now), resource
 	if target == "signal" {
+		if c.signalSeq == nil {
+			c.signalSeq = map[string]uint64{}
+		}
+		c.signalSeq[x.ID]++
+		seq := c.signalSeq[x.ID]
 		x.FrozenPIDs = map[int]string{}
-		for _, pid := range c.treePIDs(x.PID) {
-			if pid != x.PID && pid > 1 {
-				if start := c.processStart(pid); start != "" {
-					x.FrozenPIDs[pid] = start
-				}
-			}
-		}
-		for _, pid := range sortedKeys(x.FrozenPIDs) {
-			c.signalProcess(pid, x.FrozenPIDs[pid], sigStop, "")
-		}
 		x.FrozenHow = "signal"
+		id := x.ID
+		rootPID := x.PID
+		treePIDsFn := c.treePIDs
+		procStartFn := c.processStart
+		signalFn := c.signalProcess
+		stopSig := sigStop
+		contSig := sigCont
+		async := c.resizeAsync
+		var stopped map[int]string
+		c.enqueueSignal(id, signalStep{
+			run: func() {
+				pids := map[int]string{}
+				for _, pid := range treePIDsFn(rootPID) {
+					if pid != rootPID && pid > 1 {
+						if start := procStartFn(pid); start != "" {
+							pids[pid] = start
+						}
+					}
+				}
+				for _, pid := range sortedKeys(pids) {
+					signalFn(pid, pids[pid], stopSig, "")
+				}
+				stopped = pids
+			},
+			onLock: func() func() {
+				y := c.heldLease(id)
+				if y != nil && y.Frozen != nil && y.FrozenHow == "signal" && c.signalSeq[id] == seq {
+					y.FrozenPIDs = stopped
+					if async {
+						c.save()
+					}
+					return nil
+				}
+				// Lease ended, was thawed, or a newer freeze superseded this one while
+				// SIGSTOP ran off-lock: resume any processes we just stopped before the
+				// next serialized signal operation for this lease runs.
+				if len(stopped) == 0 {
+					return nil
+				}
+				pids := stopped
+				return func() {
+					for _, pid := range sortedKeys(pids) {
+						signalFn(pid, pids[pid], contSig, "")
+					}
+				}
+			},
+		})
 	} else {
 		x.FrozenHow = "unit " + target
 		id := x.ID
@@ -466,10 +572,32 @@ func (c *Coordinator) thaw(x *Lease, reason string) {
 	}
 	unit, isUnit := strings.CutPrefix(how, "unit ")
 	if !isUnit || c.freeze == nil {
-		for _, pid := range sortedKeys(pids) {
-			c.signalProcess(pid, pids[pid], sigCont, "")
+		if c.signalSeq == nil {
+			c.signalSeq = map[string]uint64{}
 		}
-		resumed()
+		c.signalSeq[x.ID]++
+		if !tell {
+			resumed()
+		}
+		signalFn := c.signalProcess
+		contSig := sigCont
+		async := c.resizeAsync
+		c.enqueueSignal(x.ID, signalStep{
+			run: func() {
+				for _, pid := range sortedKeys(pids) {
+					signalFn(pid, pids[pid], contSig, "")
+				}
+			},
+			onLock: func() func() {
+				if tell {
+					resumed()
+					if async {
+						c.save()
+					}
+				}
+				return nil
+			},
+		})
 		return
 	}
 	if !tell {
@@ -498,14 +626,101 @@ func (c *Coordinator) thaw(x *Lease, reason string) {
 // to do it later. One that fails stays recorded as paused for the next start.
 func (c *Coordinator) thawAll() {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	async := c.resizeAsync
-	c.resizeAsync = false // wait for each
-	defer func() { c.resizeAsync = async }()
 	for _, x := range c.State.Leases {
 		if x.Frozen != nil {
 			c.thaw(x, "the service is stopping")
 			c.dirty = true
+		}
+	}
+	c.mu.Unlock()
+	c.unitWG.Wait()
+	c.signalWG.Wait()
+}
+
+type signalStep struct {
+	run    func()
+	onLock func() (cleanup func())
+}
+
+type signalLeaseQueue struct {
+	running bool
+	ops     []signalStep
+}
+
+// enqueueSignal serializes signal operations and their completion bookkeeping
+// per lease ID while keeping signal calls outside c.mu.
+func (c *Coordinator) enqueueSignal(id string, step signalStep) {
+	if !c.resizeAsync {
+		if step.run != nil {
+			step.run()
+		}
+		if step.onLock != nil {
+			if cleanup := step.onLock(); cleanup != nil {
+				cleanup()
+			}
+		}
+		return
+	}
+	if c.signalQueue == nil {
+		c.signalQueue = map[string]*signalLeaseQueue{}
+	}
+	q := c.signalQueue[id]
+	if q == nil {
+		q = &signalLeaseQueue{}
+		c.signalQueue[id] = q
+	}
+	q.ops = append(q.ops, step)
+	if q.running {
+		return
+	}
+	q.running = true
+	c.signalWG.Add(1)
+	go c.runSignalQueue(id, q)
+}
+
+func (c *Coordinator) runSignalQueue(id string, q *signalLeaseQueue) {
+	defer c.signalWG.Done()
+	for {
+		c.mu.Lock()
+		if len(q.ops) == 0 {
+			q.running = false
+			delete(c.signalQueue, id)
+			if c.heldLease(id) == nil {
+				delete(c.signalSeq, id)
+			}
+			c.mu.Unlock()
+			return
+		}
+		step := q.ops[0]
+		q.ops[0] = signalStep{}
+		q.ops = q.ops[1:]
+		c.mu.Unlock()
+
+		var cleanup func()
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					c.stderr("agent-coord: signal op %s failed: %v", id, r)
+				}
+			}()
+			if step.run != nil {
+				step.run()
+			}
+			if step.onLock != nil {
+				c.mu.Lock()
+				defer c.mu.Unlock()
+				cleanup = step.onLock()
+			}
+		}()
+		if cleanup != nil {
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						c.stderr("agent-coord: signal cleanup %s failed: %v", id, r)
+					}
+				}()
+				cleanup()
+			}()
 		}
 	}
 }
@@ -517,7 +732,9 @@ func (c *Coordinator) unitOp(call func() bool, done func(ok bool)) {
 		done(call())
 		return
 	}
+	c.unitWG.Add(1)
 	go func() {
+		defer c.unitWG.Done()
 		ok := call()
 		c.mu.Lock()
 		defer c.mu.Unlock()

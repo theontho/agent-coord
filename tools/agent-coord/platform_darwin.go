@@ -488,32 +488,51 @@ func (c *darwinCaps) signal(sig syscall.Signal) {
 	}
 }
 
+// Hooks replaced in tests.
+var (
+	darwinProcessTable = processTable
+	darwinRusage       = rusage
+)
+
 func (c *darwinCaps) collect() map[any]ProcSample {
-	table := processTable()
-	children := childrenMap(table)
-	var roots []procKey
+	table := darwinProcessTable()
+	found := make(map[procKey]bool, len(c.procs)+1)
+	stack := make([]int, 0, len(c.procs)+1)
+	push := func(pid int, start int64) {
+		key := procKey{pid, start}
+		if !found[key] {
+			found[key] = true
+			stack = append(stack, pid)
+		}
+	}
 	if k, ok := table[c.root]; ok && c.root > 1 {
-		roots = append(roots, procKey{c.root, k.start})
+		push(c.root, k.start)
 	}
 	for key := range c.procs {
 		if k, ok := table[key.pid]; ok && k.start == key.start {
-			roots = append(roots, key)
+			push(key.pid, key.start)
 		}
 	}
-	found := map[procKey]bool{}
-	for _, top := range roots {
-		found[top] = true
-		for _, pid := range descendantsOf(top.pid, children) {
-			found[procKey{pid, table[pid].start}] = true
+	if len(stack) > 0 {
+		children := childrenMap(table)
+		for len(stack) > 0 {
+			cur := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			for _, child := range children[cur] {
+				if k, ok := table[child]; ok {
+					push(child, k.start)
+				}
+			}
 		}
 	}
-	sample := map[any]ProcSample{}
-	procs := map[procKey]bool{}
+	self := os.Getpid()
+	sample := make(map[any]ProcSample, len(found))
+	procs := make(map[procKey]bool, len(found))
 	for key := range found {
-		if key.pid <= 1 || key.pid == os.Getpid() || table[key.pid].zombie {
+		if key.pid <= 1 || key.pid == self || table[key.pid].zombie {
 			continue
 		}
-		info, ok := rusage(key.pid)
+		info, ok := darwinRusage(key.pid)
 		if !ok {
 			continue // exited since the listing
 		}
