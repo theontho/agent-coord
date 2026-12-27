@@ -27,8 +27,16 @@
   to every configured machine with `scripts/dev-deploy agent-coord` for fast
   live testing (see `machines.example.toml`).
 - **Compute-efficient local workflow**: do not wrap routine `go test`,
-  `go vet`, or `go build` runs in `agent-coord run` leases when unneeded (reserve
+  `go vet`, `go build`, thin Docker CLI calls (`docker ps`, `docker inspect`,
+  `docker logs`), or light wrapper commands in `agent-coord run` leases (reserve
   leases for heavy/long jobs); iterate with targeted `go test -run <Pattern> .`
   before running the full `go test ./...` suite; and prefer
   `agent-quota --cached` when a cached quota snapshot suffices instead of
   triggering live network probes.
+- **Fast pre-push checks and batched GitHub queries**: run
+  `./scripts/check-fast [agent-coord|agent-meter|pr-coordinator|scripts|all]`
+  before pushing to execute `gofmt -l`, cross-OS `go vet` (`darwin`, `linux`,
+  `windows`), `staticcheck`, `actionlint`, and `shellcheck -S warning` in
+  parallel with cached tool binaries; and batch GitHub lookups into
+  `gh api graphql` queries instead of issuing sequential per-PR or per-issue
+  `gh` CLI calls.
