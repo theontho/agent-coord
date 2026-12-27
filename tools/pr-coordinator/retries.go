@@ -8,6 +8,8 @@ package prcoord
 // PR's. Failures to reach GitHub or a host are not recorded at all.
 
 import (
+	"bufio"
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/sha256"
@@ -15,6 +17,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"maps"
 	"os"
@@ -181,21 +184,50 @@ func unavailable(err error) bool {
 // command and the inputs the record is named by.
 var retryLogRe = regexp.MustCompile(`\A\S+ (\S+) (\{.*\})\n`)
 
+const retryFirstLineMax = 1 << 20 // 1 MiB safety bound for unusually long first lines
+
+// retryParseLogHeader reads only the first line (including '\n') of path and
+// extracts its command and PR number without reading the rest of the log.
+func retryParseLogHeader(path string) (command string, pr int, ok bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", 0, false
+	}
+	defer f.Close()
+	var scratch [4096]byte
+	n, err := f.Read(scratch[:])
+	if n == 0 && err != nil {
+		return "", 0, false
+	}
+	var line []byte
+	if idx := bytes.IndexByte(scratch[:n], '\n'); idx >= 0 {
+		line = scratch[:idx+1]
+	} else if err != nil {
+		line = scratch[:n]
+	} else {
+		out := make([]byte, n, n*2)
+		copy(out, scratch[:n])
+		r := bufio.NewReaderSize(io.LimitReader(f, int64(retryFirstLineMax-n)), 8192)
+		rest, _ := r.ReadBytes('\n')
+		line = append(out, rest...)
+	}
+	m := retryLogRe.FindSubmatch(line)
+	var inputs struct {
+		PR int `json:"pr"`
+	}
+	if m != nil && json.Unmarshal(m[2], &inputs) == nil {
+		return string(m[1]), inputs.PR, true
+	}
+	return "", 0, false
+}
+
 // retryRecordOf reads the command and PR a record is about from its logs
 // (0 when they do not say: rt records have no PR).
 func retryRecordOf(record RetryRecord) (command string, pr int) {
 	for _, logs := range record {
 		for _, log := range logs {
-			text, err := os.ReadFile(log)
-			if err != nil {
-				continue
-			}
-			m := retryLogRe.FindSubmatch(text)
-			var inputs struct {
-				PR int `json:"pr"`
-			}
-			if m != nil && json.Unmarshal(m[2], &inputs) == nil {
-				return string(m[1]), inputs.PR
+			if cmd, n, ok := retryParseLogHeader(log); ok {
+				return cmd, n
 			}
 		}
 	}

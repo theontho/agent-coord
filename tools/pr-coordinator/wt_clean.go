@@ -10,7 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"sort"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -129,46 +129,115 @@ func wtCleanCopy2(src, dst string, fi os.FileInfo) error {
 	return os.Chtimes(dst, fi.ModTime(), fi.ModTime())
 }
 
-// wtCleanGlob lists dir's entries, sorted, hidden names included.
-func wtCleanGlob(dir string) []string {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
+var wtCleanIgnoreDirs = map[string]bool{
+	".git": true, ".venv": true, "node_modules": true, ".pixi": true, "out": true, "target": true,
+}
+
+type wtSymlink struct {
+	path   string
+	target string
+}
+
+// wtScanWorktreeSymlinks collects symlinks up to 3 levels deep under each
+// LinkScanRoot of wt in deterministic sorted order, using DirEntry.Type() so
+// regular files require zero stat/lstat syscalls.
+func wtScanWorktreeSymlinks(wt string) []wtSymlink {
+	var links []wtSymlink
+	for _, relative := range P.Cfg.Cleanup.LinkScanRoots {
+		start := filepath.Join(wt, relative)
+		entries, err := os.ReadDir(start)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if wtCleanIgnoreDirs[e.Name()] {
+				continue
+			}
+			entryPath := filepath.Join(start, e.Name())
+			typ := e.Type()
+			if typ&fs.ModeSymlink != 0 {
+				links = append(links, wtSymlink{path: entryPath, target: Resolve(entryPath)})
+				continue
+			}
+			if !typ.IsDir() {
+				continue
+			}
+			children, err := os.ReadDir(entryPath)
+			if err != nil {
+				continue
+			}
+			var subdirs []string
+			for _, child := range children {
+				childPath := filepath.Join(entryPath, child.Name())
+				ctyp := child.Type()
+				if ctyp&fs.ModeSymlink != 0 {
+					links = append(links, wtSymlink{path: childPath, target: Resolve(childPath)})
+					if IsDir(childPath) {
+						subdirs = append(subdirs, childPath)
+					}
+				} else if ctyp.IsDir() {
+					subdirs = append(subdirs, childPath)
+				}
+			}
+			for _, sub := range subdirs {
+				grandchildren, err := os.ReadDir(sub)
+				if err != nil {
+					continue
+				}
+				for _, gc := range grandchildren {
+					if gc.Type()&fs.ModeSymlink != 0 {
+						gcPath := filepath.Join(sub, gc.Name())
+						links = append(links, wtSymlink{path: gcPath, target: Resolve(gcPath)})
+					}
+				}
+			}
+		}
+	}
+	return links
+}
+
+type wtSymlinkIndex struct {
+	owners []string
+	links  [][]wtSymlink
+}
+
+func newWTSymlinkIndex(entries []wtCleanEntry) *wtSymlinkIndex {
+	idx := &wtSymlinkIndex{
+		owners: make([]string, len(entries)),
+		links:  make([][]wtSymlink, len(entries)),
+	}
+	for i, e := range entries {
+		idx.owners[i] = e.path
+	}
+	workers := max(1, min(runtime.GOMAXPROCS(0), 8))
+	_ = parallel(len(entries), min(len(entries), workers), func(i int) error {
+		idx.links[i] = wtScanWorktreeSymlinks(idx.owners[i])
 		return nil
+	})
+	return idx
+}
+
+func (idx *wtSymlinkIndex) inboundLink(worktree string, removed map[string]bool) string {
+	for i, owner := range idx.owners {
+		if owner == worktree || removed[owner] {
+			continue
+		}
+		for _, link := range idx.links[i] {
+			if isRelativeTo(link.target, worktree) {
+				return link.path
+			}
+		}
 	}
-	out := make([]string, 0, len(entries))
-	for _, e := range entries {
-		out = append(out, filepath.Join(dir, e.Name()))
-	}
-	sort.Strings(out)
-	return out
+	return ""
 }
 
 // wtCleanInboundLink returns a symlink in another worktree that points into
 // worktree, or "".
 func wtCleanInboundLink(worktree string, others []string) string {
-	ignore := map[string]bool{".git": true, ".venv": true, "node_modules": true, ".pixi": true, "out": true, "target": true}
 	for _, other := range others {
-		for _, relative := range P.Cfg.Cleanup.LinkScanRoots {
-			start := filepath.Join(other, relative)
-			for _, entry := range wtCleanGlob(start) {
-				if ignore[filepath.Base(entry)] {
-					continue
-				}
-				candidates := []string{entry}
-				if IsDir(entry) && !IsSymlink(entry) {
-					children := wtCleanGlob(entry)
-					candidates = append(candidates, children...)
-					for _, child := range children {
-						if IsDir(child) {
-							candidates = append(candidates, wtCleanGlob(child)...)
-						}
-					}
-				}
-				for _, path := range candidates {
-					if IsSymlink(path) && isRelativeTo(Resolve(path), worktree) {
-						return path
-					}
-				}
+		for _, link := range wtScanWorktreeSymlinks(other) {
+			if isRelativeTo(link.target, worktree) {
+				return link.path
 			}
 		}
 	}
@@ -221,6 +290,8 @@ func wtClean(ctx context.Context, paths []string, from string, apply bool) error
 			active[Resolve(row.Worktree)] = true
 		}
 	}
+	var symlinkIdx *wtSymlinkIndex
+	removed := map[string]bool{}
 	for _, path := range paths {
 		worktree := resolvePath(path)
 		if worktree == P.Checkout || !registered[worktree] || active[worktree] ||
@@ -248,13 +319,10 @@ func wtClean(ctx context.Context, paths []string, from string, apply bool) error
 			fmt.Fprintf(app.Stdout, "SKIP %s: local head not reachable from a remote-tracking ref\n", worktree)
 			continue
 		}
-		var others []string
-		for _, e := range entries {
-			if e.path != worktree {
-				others = append(others, e.path)
-			}
+		if symlinkIdx == nil {
+			symlinkIdx = newWTSymlinkIndex(entries)
 		}
-		if link := wtCleanInboundLink(worktree, others); link != "" {
+		if link := symlinkIdx.inboundLink(worktree, removed); link != "" {
 			fmt.Fprintf(app.Stdout, "SKIP %s: %s depends on it; relocate the shared input first\n", worktree, link)
 			continue
 		}
@@ -268,6 +336,7 @@ func wtClean(ctx context.Context, paths []string, from string, apply bool) error
 		if _, err := wtCleanGit(ctx, P.Checkout, "worktree", "remove", worktree); err != nil {
 			return err
 		}
+		removed[worktree] = true
 		fmt.Fprintf(app.Stdout, "Removed %s\n", worktree)
 	}
 	return nil

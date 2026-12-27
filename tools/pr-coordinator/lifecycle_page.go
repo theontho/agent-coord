@@ -3,8 +3,10 @@ package prcoord
 // Self-contained dark dashboard extension for the lifecycle snapshot.
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,47 +15,86 @@ import (
 	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
 
-// lifecyclePageVersion is file_version's (path, st_mtime_ns) pair.
+// lifecyclePageVersion is file_version's (path, st_mtime_ns, st_size) tuple.
 type lifecyclePageVersion struct {
 	Path  string
 	Mtime int64
+	Size  int64
 }
 
 func lifecyclePageFileVersion(name string) lifecyclePageVersion {
 	path := filepath.Join(P.Data, name)
 	fi, err := os.Stat(path)
 	if err != nil {
-		return lifecyclePageVersion{path, 0}
+		return lifecyclePageVersion{path, 0, -1}
 	}
-	return lifecyclePageVersion{path, fi.ModTime().UnixNano()}
+	return lifecyclePageVersion{path, fi.ModTime().UnixNano(), fi.Size()}
+}
+
+type lifecyclePageCacheKey struct {
+	vers [3]lifecyclePageVersion
+	repo string
+}
+
+type lifecyclePageInflightCall struct {
+	done chan struct{}
+	val  string
 }
 
 var (
 	lifecyclePageMu       sync.Mutex
-	lifecyclePageCacheKey *[3]lifecyclePageVersion
+	lifecyclePageCached   *lifecyclePageCacheKey
 	lifecyclePageCacheVal string
-	lifecyclePageCacheRep string
+	lifecyclePageInflight = map[lifecyclePageCacheKey]*lifecyclePageInflightCall{}
 )
 
-// lifecyclePageTemplate is TEMPLATE.
-func lifecyclePageTemplate() string {
+// lifecyclePageTemplate is TEMPLATE, assembled once.
+var lifecyclePageTemplate = sync.OnceValue(func() string {
 	html := strings.ReplaceAll(lifecyclePageHTML, "__FLOW_CSS__", lifecycleFlowViewCSS)
 	html = strings.ReplaceAll(html, "__FLOW_MARKUP__", lifecycleFlowViewMarkup)
 	return strings.ReplaceAll(html, "__FLOW_JS__", lifecycleFlowViewJS)
-}
+})
 
-// lifecyclePageRenderPage is render_page (lru_cache(maxsize=1) on its
-// arguments).
+// lifecyclePageRenderPage renders the page with single-entry caching and
+// singleflight deduplication so concurrent /lifecycle requests compute outside
+// the global mutex.
 func lifecyclePageRenderPage(snapshot, cache, history lifecyclePageVersion) string {
-	key := [3]lifecyclePageVersion{snapshot, cache, history}
-	lifecyclePageMu.Lock()
-	defer lifecyclePageMu.Unlock()
-	if lifecyclePageCacheKey != nil && *lifecyclePageCacheKey == key && lifecyclePageCacheRep == P.Repo {
-		return lifecyclePageCacheVal
+	repo := P.Repo
+	key := lifecyclePageCacheKey{
+		vers: [3]lifecyclePageVersion{snapshot, cache, history},
+		repo: repo,
 	}
+	lifecyclePageMu.Lock()
+	if lifecyclePageCached != nil && *lifecyclePageCached == key {
+		val := lifecyclePageCacheVal
+		lifecyclePageMu.Unlock()
+		return val
+	}
+	if call, ok := lifecyclePageInflight[key]; ok {
+		lifecyclePageMu.Unlock()
+		<-call.done
+		return call.val
+	}
+	call := &lifecyclePageInflightCall{done: make(chan struct{})}
+	lifecyclePageInflight[key] = call
+	lifecyclePageMu.Unlock()
+
+	var page string
+	defer func() {
+		lifecyclePageMu.Lock()
+		if page != "" {
+			k := key
+			lifecyclePageCached = &k
+			lifecyclePageCacheVal = page
+		}
+		delete(lifecyclePageInflight, key)
+		call.val = page
+		close(call.done)
+		lifecyclePageMu.Unlock()
+	}()
+
 	snap := strings.ReplaceAll(lifecyclePageSnapshot(snapshot.Path, cache.Path, history.Path), "<", "\\u003c")
-	page := strings.Replace(strings.ReplaceAll(lifecyclePageTemplate(), "__REPO_PATH__", strings.ToLower(P.Repo)), "__SNAPSHOT__", snap, 1)
-	lifecyclePageCacheKey, lifecyclePageCacheVal, lifecyclePageCacheRep = &key, page, P.Repo
+	page = strings.Replace(strings.ReplaceAll(lifecyclePageTemplate(), "__REPO_PATH__", strings.ToLower(repo)), "__SNAPSHOT__", snap, 1)
 	return page
 }
 
@@ -61,35 +102,589 @@ func lifecyclePageRenderPage(snapshot, cache, history lifecyclePageVersion) stri
 // flow overview added; "null" when there is no readable snapshot.
 func lifecyclePageSnapshot(snapshotPath, cachePath, historyPath string) string {
 	data, err := os.ReadFile(snapshotPath)
-	if err != nil || !json.Valid(data) {
-		return "null"
-	}
-	var fields map[string]json.RawMessage
-	if json.Unmarshal(data, &fields) != nil || len(fields) == 0 {
-		// Not an object, or an empty one: shown as it is, without a flow.
-		var b bytes.Buffer
-		_ = json.Compact(&b, data)
-		return b.String()
-	}
-	var snapshot lcSnapshot
-	var cache map[string]*lcRecord
-	var history lcHistory
-	if json.Unmarshal(data, &snapshot) == nil {
-		if raw, err := os.ReadFile(cachePath); err == nil {
-			_ = json.Unmarshal(raw, &cache)
-		}
-		if raw, err := os.ReadFile(historyPath); err == nil {
-			_ = json.Unmarshal(raw, &history)
-		}
-		if flow, err := state.Marshal(lifecycleFlowOverview(&snapshot, cache, &history)); err == nil {
-			fields["flow"] = flow
-		}
-	}
-	out, err := state.Marshal(fields)
 	if err != nil {
 		return "null"
 	}
-	return string(out)
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
+		return "null"
+	}
+	if trimmed[0] != '{' {
+		var b bytes.Buffer
+		if json.Compact(&b, trimmed) != nil {
+			return "null"
+		}
+		return b.String()
+	}
+	var snapshot lcSnapshot
+	if json.Unmarshal(trimmed, &snapshot) != nil {
+		// Either invalid JSON or a JSON object whose shape does not match lcSnapshot.
+		var b bytes.Buffer
+		if json.Compact(&b, trimmed) != nil {
+			return "null"
+		}
+		return b.String()
+	}
+	if isEmptyJSONObject(trimmed) {
+		return "{}"
+	}
+	wantPRs := make(map[int]bool, len(snapshot.PRs))
+	for _, pr := range snapshot.PRs {
+		wantPRs[pr.Number] = true
+	}
+	cache := loadLifecycleFlowCache(cachePath, wantPRs)
+	var history lcHistory
+	if raw, err := os.ReadFile(historyPath); err == nil {
+		_ = json.Unmarshal(raw, &history)
+	}
+	flow, err := state.Marshal(lifecycleFlowOverview(&snapshot, cache, &history))
+	if err != nil {
+		var b bytes.Buffer
+		if json.Compact(&b, trimmed) != nil {
+			return "null"
+		}
+		return b.String()
+	}
+	if hasTopLevelJSONKey(trimmed, "flow") {
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(trimmed, &fields) != nil {
+			return "null"
+		}
+		fields["flow"] = flow
+		out, err := state.Marshal(fields)
+		if err != nil {
+			return "null"
+		}
+		return string(out)
+	}
+	if !bytes.ContainsAny(trimmed, "\n\r\t") && len(trimmed) >= 2 && trimmed[len(trimmed)-1] == '}' {
+		out := make([]byte, 0, len(trimmed)+len(flow)+9)
+		out = append(out, trimmed[:len(trimmed)-1]...)
+		out = append(out, `,"flow":`...)
+		out = append(out, flow...)
+		out = append(out, '}')
+		return string(out)
+	}
+	var b bytes.Buffer
+	b.Grow(len(trimmed) + len(flow) + 16)
+	if json.Compact(&b, trimmed) != nil {
+		return "null"
+	}
+	raw := b.Bytes()
+	if len(raw) < 2 || raw[len(raw)-1] != '}' {
+		return "null"
+	}
+	b.Truncate(len(raw) - 1)
+	b.WriteString(`,"flow":`)
+	b.Write(flow)
+	b.WriteByte('}')
+	return b.String()
+}
+
+func isEmptyJSONObject(b []byte) bool {
+	if len(b) < 2 || b[0] != '{' {
+		return false
+	}
+	i := 1
+	for i < len(b) && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r') {
+		i++
+	}
+	return i < len(b) && b[i] == '}'
+}
+
+func hasTopLevelJSONKey(b []byte, want string) bool {
+	i, n := 0, len(b)
+	for i < n && b[i] != '{' {
+		i++
+	}
+	if i >= n {
+		return false
+	}
+	i++
+	for i < n {
+		for i < n && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r' || b[i] == ',') {
+			i++
+		}
+		if i >= n || b[i] == '}' {
+			return false
+		}
+		if b[i] != '"' {
+			return false
+		}
+		start := i
+		i++
+		escaped := false
+		for i < n && b[i] != '"' {
+			if b[i] == '\\' {
+				escaped = true
+				i += 2
+				continue
+			}
+			i++
+		}
+		if i >= n {
+			return false
+		}
+		end := i + 1
+		i = end
+		if !escaped {
+			if string(b[start+1:end-1]) == want {
+				return true
+			}
+		} else {
+			var k string
+			if json.Unmarshal(b[start:end], &k) == nil && k == want {
+				return true
+			}
+		}
+		for i < n && b[i] != ':' {
+			i++
+		}
+		if i >= n {
+			return false
+		}
+		i++
+		for i < n && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r') {
+			i++
+		}
+		if i >= n {
+			return false
+		}
+		switch b[i] {
+		case '"':
+			i++
+			for i < n && b[i] != '"' {
+				if b[i] == '\\' {
+					i += 2
+					continue
+				}
+				i++
+			}
+			if i < n {
+				i++
+			}
+		case '{', '[':
+			depth := 1
+			i++
+			for i < n && depth > 0 {
+				switch b[i] {
+				case '"':
+					i++
+					for i < n && b[i] != '"' {
+						if b[i] == '\\' {
+							i += 2
+							continue
+						}
+						i++
+					}
+				case '{', '[':
+					depth++
+				case '}', ']':
+					depth--
+				}
+				i++
+			}
+		default:
+			for i < n && b[i] != ',' && b[i] != '}' && b[i] != ' ' && b[i] != '\t' && b[i] != '\n' && b[i] != '\r' {
+				i++
+			}
+		}
+	}
+	return false
+}
+
+// jsonStreamScanner streams a top-level JSON object from a bufio.Reader,
+// skipping unwanted values with zero heap allocations.
+type jsonStreamScanner struct {
+	br  *bufio.Reader
+	buf []byte
+	pos int
+}
+
+func (s *jsonStreamScanner) refill() error {
+	if s.pos > 0 {
+		_, _ = s.br.Discard(s.pos)
+		s.pos = 0
+		s.buf = nil
+	}
+	n := s.br.Buffered()
+	if n == 0 {
+		if _, err := s.br.Peek(1); err != nil {
+			return err
+		}
+		n = s.br.Buffered()
+	}
+	b, err := s.br.Peek(n)
+	if len(b) == 0 {
+		return err
+	}
+	s.buf = b
+	s.pos = 0
+	return nil
+}
+
+func (s *jsonStreamScanner) nextByte() (byte, error) {
+	if s.pos >= len(s.buf) {
+		if err := s.refill(); err != nil {
+			return 0, err
+		}
+	}
+	b := s.buf[s.pos]
+	s.pos++
+	return b, nil
+}
+
+func (s *jsonStreamScanner) skipWS() (byte, error) {
+	for {
+		for s.pos < len(s.buf) {
+			b := s.buf[s.pos]
+			if b != ' ' && b != '\t' && b != '\n' && b != '\r' {
+				return b, nil
+			}
+			s.pos++
+		}
+		if err := s.refill(); err != nil {
+			return 0, err
+		}
+	}
+}
+
+func (s *jsonStreamScanner) readString(dst []byte) ([]byte, bool, error) {
+	b, err := s.nextByte()
+	if err != nil {
+		return dst, false, err
+	}
+	if b != '"' {
+		return dst, false, io.ErrUnexpectedEOF
+	}
+	dst = dst[:0]
+	escaped := false
+	for {
+		start := s.pos
+		for s.pos < len(s.buf) {
+			c := s.buf[s.pos]
+			if c == '"' {
+				dst = append(dst, s.buf[start:s.pos]...)
+				s.pos++
+				return dst, escaped, nil
+			}
+			if c == '\\' {
+				escaped = true
+				dst = append(dst, s.buf[start:s.pos]...)
+				s.pos++
+				dst = append(dst, '\\')
+				esc, err := s.nextByte()
+				if err != nil {
+					return dst, escaped, err
+				}
+				dst = append(dst, esc)
+				start = s.pos
+				continue
+			}
+			s.pos++
+		}
+		dst = append(dst, s.buf[start:s.pos]...)
+		if err := s.refill(); err != nil {
+			return dst, escaped, err
+		}
+	}
+}
+
+func (s *jsonStreamScanner) skipStringBody() error {
+	for {
+		rem := s.buf[s.pos:]
+		if q := bytes.IndexByte(rem, '"'); q >= 0 {
+			// A quote is unescaped iff preceded by an even number of backslashes
+			// (any trailing odd backslash from the previous buffer was consumed on refill).
+			bs := 0
+			for i := q - 1; i >= 0 && rem[i] == '\\'; i-- {
+				bs++
+			}
+			s.pos += q + 1
+			if bs%2 == 0 {
+				return nil
+			}
+			continue
+		}
+		// No quote in remainder of buffer; check if buffer ends with an odd run of backslashes
+		// that escapes the first byte of the next buffer.
+		bs := 0
+		for i := len(rem) - 1; i >= 0 && rem[i] == '\\'; i-- {
+			bs++
+		}
+		s.pos = len(s.buf)
+		if err := s.refill(); err != nil {
+			return err
+		}
+		if bs%2 == 1 {
+			// Skip the escaped first byte of the next buffer.
+			s.pos++
+		}
+	}
+}
+
+func (s *jsonStreamScanner) skipValue() error {
+	b, err := s.skipWS()
+	if err != nil {
+		return err
+	}
+	s.pos++
+	switch b {
+	case '"':
+		return s.skipStringBody()
+	case '{', '[':
+		depth := 1
+		for depth > 0 {
+			for s.pos < len(s.buf) {
+				c := s.buf[s.pos]
+				s.pos++
+				switch c {
+				case '"':
+					if err := s.skipStringBody(); err != nil {
+						return err
+					}
+				case '{', '[':
+					depth++
+				case '}', ']':
+					depth--
+					if depth == 0 {
+						return nil
+					}
+				}
+			}
+			if depth > 0 {
+				if err := s.refill(); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	default:
+		for {
+			for s.pos < len(s.buf) {
+				c := s.buf[s.pos]
+				if c == ',' || c == '}' || c == ']' || c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+					return nil
+				}
+				s.pos++
+			}
+			if err := s.refill(); err != nil {
+				if err == io.EOF {
+					return nil
+				}
+				return err
+			}
+		}
+	}
+}
+
+func (s *jsonStreamScanner) readValue(dst []byte) ([]byte, error) {
+	b, err := s.skipWS()
+	if err != nil {
+		return dst, err
+	}
+	s.pos++
+	dst = append(dst[:0], b)
+	switch b {
+	case '"':
+		return s.appendStringBody(dst)
+	case '{', '[':
+		depth := 1
+		for depth > 0 {
+			start := s.pos
+			for s.pos < len(s.buf) {
+				c := s.buf[s.pos]
+				s.pos++
+				switch c {
+				case '"':
+					dst = append(dst, s.buf[start:s.pos]...)
+					var err error
+					dst, err = s.appendStringBody(dst)
+					if err != nil {
+						return dst, err
+					}
+					start = s.pos
+				case '{', '[':
+					depth++
+				case '}', ']':
+					depth--
+					if depth == 0 {
+						dst = append(dst, s.buf[start:s.pos]...)
+						return dst, nil
+					}
+				}
+			}
+			dst = append(dst, s.buf[start:s.pos]...)
+			if depth > 0 {
+				if err := s.refill(); err != nil {
+					return dst, err
+				}
+			}
+		}
+		return dst, nil
+	default:
+		for {
+			start := s.pos
+			for s.pos < len(s.buf) {
+				c := s.buf[s.pos]
+				if c == ',' || c == '}' || c == ']' || c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+					dst = append(dst, s.buf[start:s.pos]...)
+					return dst, nil
+				}
+				s.pos++
+			}
+			dst = append(dst, s.buf[start:s.pos]...)
+			if err := s.refill(); err != nil {
+				if err == io.EOF {
+					return dst, nil
+				}
+				return dst, err
+			}
+		}
+	}
+}
+
+func (s *jsonStreamScanner) appendStringBody(dst []byte) ([]byte, error) {
+	for {
+		start := s.pos
+		for s.pos < len(s.buf) {
+			c := s.buf[s.pos]
+			s.pos++
+			if c == '"' {
+				return append(dst, s.buf[start:s.pos]...), nil
+			}
+			if c == '\\' {
+				dst = append(dst, s.buf[start:s.pos]...)
+				esc, err := s.nextByte()
+				if err != nil {
+					return dst, err
+				}
+				dst = append(dst, esc)
+				start = s.pos
+			}
+		}
+		dst = append(dst, s.buf[start:s.pos]...)
+		if err := s.refill(); err != nil {
+			return dst, err
+		}
+	}
+}
+
+func wantLifecycleCacheKey(key []byte, wantPRs map[int]bool) bool {
+	if len(key) < 4 {
+		return false
+	}
+	var rest []byte
+	switch {
+	case key[0] == 'p' && key[1] == 'r' && key[2] == ':':
+		rest = key[3:]
+		n, ok := parseDecimalBytes(rest)
+		return ok && wantPRs[n]
+	case len(key) > 8 && string(key[:7]) == "branch:":
+		rest = key[7:]
+		colon := bytes.IndexByte(rest, ':')
+		if colon <= 0 {
+			return false
+		}
+		n, ok := parseDecimalBytes(rest[:colon])
+		return ok && wantPRs[n]
+	}
+	return false
+}
+
+func parseDecimalBytes(b []byte) (int, bool) {
+	if len(b) == 0 || len(b) > 10 {
+		return 0, false
+	}
+	n := 0
+	for _, c := range b {
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		n = n*10 + int(c-'0')
+	}
+	return n, true
+}
+
+// loadLifecycleFlowCache streams lifecycle-cache.json and decodes only the
+// pr:N and branch:N:* entries needed by lifecycleFlowOverview, skipping all
+// jobs:/checks:/statuses:/merge_groups entries without allocating.
+func loadLifecycleFlowCache(cachePath string, wantPRs map[int]bool) map[string]*lcRecord {
+	if len(wantPRs) == 0 || cachePath == "" {
+		return nil
+	}
+	f, err := os.Open(cachePath)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	sc := &jsonStreamScanner{br: bufio.NewReaderSize(f, 256*1024)}
+	b, err := sc.skipWS()
+	if err != nil || b != '{' {
+		return nil
+	}
+	sc.pos++
+	out := make(map[string]*lcRecord, len(wantPRs)*2)
+	keyBuf := make([]byte, 0, 128)
+	valBuf := make([]byte, 0, 4096)
+	for {
+		b, err := sc.skipWS()
+		if err != nil || b == '}' {
+			break
+		}
+		if b == ',' {
+			sc.pos++
+			b, err = sc.skipWS()
+			if err != nil || b == '}' {
+				break
+			}
+		}
+		if b != '"' {
+			break
+		}
+		var escaped bool
+		keyBuf, escaped, err = sc.readString(keyBuf)
+		if err != nil {
+			break
+		}
+		b, err = sc.skipWS()
+		if err != nil || b != ':' {
+			break
+		}
+		sc.pos++
+		var decodedKey string
+		wanted := false
+		if !escaped {
+			wanted = wantLifecycleCacheKey(keyBuf, wantPRs)
+		} else {
+			quoted := make([]byte, 0, len(keyBuf)+2)
+			quoted = append(quoted, '"')
+			quoted = append(quoted, keyBuf...)
+			quoted = append(quoted, '"')
+			if json.Unmarshal(quoted, &decodedKey) == nil {
+				wanted = wantLifecycleCacheKey([]byte(decodedKey), wantPRs)
+			}
+		}
+		if !wanted {
+			if err := sc.skipValue(); err != nil {
+				break
+			}
+			continue
+		}
+		valBuf, err = sc.readValue(valBuf)
+		if err != nil {
+			break
+		}
+		var rec lcRecord
+		if json.Unmarshal(valBuf, &rec) == nil {
+			k := decodedKey
+			if !escaped {
+				k = string(keyBuf)
+			}
+			out[k] = &rec
+		}
+	}
+	return out
 }
 
 // lifecyclePagePage renders the lifecycle page.

@@ -496,25 +496,8 @@ func IsoFormat(t time.Time) string {
 // write ("Z" accepted as UTC). Naive values are returned as UTC with
 // naive=true.
 func ParseISO(s string) (t time.Time, naive bool, ok bool) {
-	// Fast path for the standard GitHub Actions RFC3339 UTC timestamp:
-	// "YYYY-MM-DDTHH:MM:SSZ" (20 bytes, no whitespace or fractional seconds).
-	if len(s) == 20 && s[4] == '-' && s[7] == '-' && s[10] == 'T' && s[13] == ':' && s[16] == ':' && s[19] == 'Z' {
-		if y, ok1 := parse4Digits(s[0:4]); ok1 {
-			if mo, ok2 := parse2Digits(s[5:7]); ok2 && mo >= 1 && mo <= 12 {
-				if d, ok3 := parse2Digits(s[8:10]); ok3 && d >= 1 && d <= 31 {
-					if h, ok4 := parse2Digits(s[11:13]); ok4 && h <= 23 {
-						if mi, ok5 := parse2Digits(s[14:16]); ok5 && mi <= 59 {
-							if sec, ok6 := parse2Digits(s[17:19]); ok6 && sec <= 59 {
-								v := time.Date(y, time.Month(mo), d, h, mi, sec, 0, time.UTC)
-								if int(v.Month()) == mo && v.Day() == d {
-									return v, false, true
-								}
-							}
-						}
-					}
-				}
-			}
-		}
+	if v, isNaive, parsed := parseISOFast(s); parsed {
+		return v, isNaive, true
 	}
 	s = strings.TrimSpace(s)
 	if strings.HasSuffix(s, "Z") {
@@ -537,6 +520,80 @@ func ParseISO(s string) (t time.Time, naive bool, ok bool) {
 		}
 	}
 	return time.Time{}, false, false
+}
+
+func parseISOFast(s string) (time.Time, bool, bool) {
+	n := len(s)
+	if n < 16 || s[4] != '-' || s[7] != '-' || (s[10] != 'T' && s[10] != ' ') || s[13] != ':' {
+		return time.Time{}, false, false
+	}
+	y, ok1 := parse4Digits(s[0:4])
+	mo, ok2 := parse2Digits(s[5:7])
+	d, ok3 := parse2Digits(s[8:10])
+	h, ok4 := parse2Digits(s[11:13])
+	mi, ok5 := parse2Digits(s[14:16])
+	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59 {
+		return time.Time{}, false, false
+	}
+	if n == 16 {
+		v := time.Date(y, time.Month(mo), d, h, mi, 0, 0, time.UTC)
+		if int(v.Month()) != mo || v.Day() != d {
+			return time.Time{}, false, false
+		}
+		return v, true, true
+	}
+	if n < 19 || s[16] != ':' {
+		return time.Time{}, false, false
+	}
+	sec, ok6 := parse2Digits(s[17:19])
+	if !ok6 || sec > 59 {
+		return time.Time{}, false, false
+	}
+	pos := 19
+	nsec := 0
+	if pos < n && s[pos] == '.' {
+		pos++
+		fracStart := pos
+		mul := 100_000_000
+		for pos < n && s[pos] >= '0' && s[pos] <= '9' {
+			if mul == 0 {
+				return time.Time{}, false, false
+			}
+			nsec += int(s[pos]-'0') * mul
+			mul /= 10
+			pos++
+		}
+		if pos == fracStart {
+			return time.Time{}, false, false
+		}
+	}
+	naive := false
+	loc := time.UTC
+	switch {
+	case pos == n:
+		naive = true
+	case pos == n-1 && s[pos] == 'Z':
+	case n-pos == 6 && (s[pos] == '+' || s[pos] == '-') && s[pos+3] == ':':
+		oh, okH := parse2Digits(s[pos+1 : pos+3])
+		om, okM := parse2Digits(s[pos+4 : pos+6])
+		if !okH || !okM || oh > 23 || om > 59 {
+			return time.Time{}, false, false
+		}
+		off := (oh*60 + om) * 60
+		if s[pos] == '-' {
+			off = -off
+		}
+		if off != 0 {
+			loc = time.FixedZone("", off)
+		}
+	default:
+		return time.Time{}, false, false
+	}
+	v := time.Date(y, time.Month(mo), d, h, mi, sec, nsec, loc)
+	if int(v.Month()) != mo || v.Day() != d {
+		return time.Time{}, false, false
+	}
+	return v, naive, true
 }
 
 func parse2Digits(s string) (int, bool) {

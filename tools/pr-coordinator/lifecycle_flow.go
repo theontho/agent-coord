@@ -9,8 +9,6 @@ import (
 	"slices"
 	"sort"
 	"strings"
-
-	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
 
 var (
@@ -336,6 +334,7 @@ func lcCachedValue(cache map[string]*lcRecord, key string, v any) {
 }
 
 func lifecycleFlowOverview(snapshot *lcSnapshot, cache map[string]*lcRecord, history *lcHistory) *lcFlow {
+	histIdx := getLCHistoryIndex(history)
 	rows := []lcFlowRow{}
 	samples := map[string][]int{}
 	loops := map[string]int{}
@@ -431,23 +430,17 @@ func lifecycleFlowOverview(snapshot *lcSnapshot, cache map[string]*lcRecord, his
 			loops[k] += v
 		}
 		conflict := false
-		seen := map[state.LogEntry]bool{}
-		for _, item := range history.Log {
-			at, ok := lcInstant(item.At)
-			key := state.LogEntry{At: item.At, Text: item.Text}
-			if seen[key] || !ok || !(first <= at && at <= end) {
+		for _, note := range histIdx.trainNotesByPR[n] {
+			if !(first <= note.at && note.at <= end) {
 				continue
 			}
-			seen[key] = true
-			if note := item.Text; strings.HasPrefix(note, fmt.Sprintf("train #%d:", n)) {
-				if strings.Contains(note, "needs an agent to resolve") && strings.Contains(note, "conflict") {
-					if !conflict {
-						loops["conflicts"]++
-					}
-					conflict = true
-				} else {
-					conflict = false
+			if note.isConflict {
+				if !conflict {
+					loops["conflicts"]++
 				}
+				conflict = true
+			} else {
+				conflict = false
 			}
 		}
 	}

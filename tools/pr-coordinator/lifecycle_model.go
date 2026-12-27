@@ -11,6 +11,11 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"unsafe"
+	"weak"
+
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
 
 const (
@@ -183,22 +188,200 @@ type lmTransition struct {
 	stage, note string
 }
 
-func lifecycleModelCoordinator(number int, history *lcHistory, train *lcTrainRow, holder, merged *int, finish int, add lmAddFunc) {
-	var transitions []lmTransition
-	trainRe := regexp.MustCompile(fmt.Sprintf(`^train #%d: (\w+): (.*)`, number))
-	for _, item := range history.Log {
-		at, ok := lcInstant(item.At)
-		if !ok {
+var (
+	lmTrainLogRe    = regexp.MustCompile(`^train #(\d+): (\w+): (.*)`)
+	lmCertExitLogRe = regexp.MustCompile(`^PR #(\d+): ([\w-]+) cert exit (\d+) on ([a-f0-9]+)`)
+)
+
+type lcCertExit struct {
+	at     int
+	target string
+	code   string
+	short  string
+}
+
+type lcIndexedCert struct {
+	at   int
+	ok   bool
+	cert state.Cert
+}
+
+type lcTrainNote struct {
+	at         int
+	isConflict bool
+}
+
+// lcHistoryIndex pre-indexes history.Log and history.Certs by PR number once in O(L + C).
+type lcHistoryIndex struct {
+	transitionsByPR map[int][]lmTransition
+	certExitsByPR   map[int][]lcCertExit
+	certsByPR       map[int][]lcIndexedCert
+	trainNotesByPR  map[int][]lcTrainNote
+}
+
+var emptyLCHistoryIndex = &lcHistoryIndex{}
+
+// parseLeadingPR parses a positive decimal PR number at the start of s (matching
+// fmt.Sprintf("%d", n)) and returns it along with the remainder of s.
+func parseLeadingPR(s string) (pr int, rest string, ok bool) {
+	if len(s) == 0 || s[0] < '1' || s[0] > '9' {
+		return 0, "", false
+	}
+	i := 0
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		pr = pr*10 + int(s[i]-'0')
+		i++
+		if i > 10 {
+			return 0, "", false
+		}
+	}
+	return pr, s[i:], true
+}
+
+func newLCHistoryIndex(h *lcHistory) *lcHistoryIndex {
+	if h == nil || (len(h.Log) == 0 && len(h.Certs) == 0) {
+		return emptyLCHistoryIndex
+	}
+	idx := &lcHistoryIndex{
+		transitionsByPR: map[int][]lmTransition{},
+		certExitsByPR:   map[int][]lcCertExit{},
+		certsByPR:       map[int][]lcIndexedCert{},
+		trainNotesByPR:  map[int][]lcTrainNote{},
+	}
+	var seenTrain map[state.LogEntry]bool
+	for _, item := range h.Log {
+		msg := item.Text
+		switch {
+		case strings.HasPrefix(msg, "train #"):
+			pr, rest, okPR := parseLeadingPR(msg[len("train #"):])
+			if !okPR || !strings.HasPrefix(rest, ":") {
+				continue
+			}
+			at, ok := lcInstant(item.At)
+			if !ok {
+				continue
+			}
+			if seenTrain == nil {
+				seenTrain = map[state.LogEntry]bool{}
+			}
+			key := state.LogEntry{At: item.At, Text: msg}
+			if !seenTrain[key] {
+				seenTrain[key] = true
+				isConflict := strings.Contains(msg, "needs an agent to resolve") && strings.Contains(msg, "conflict")
+				idx.trainNotesByPR[pr] = append(idx.trainNotesByPR[pr], lcTrainNote{at: at, isConflict: isConflict})
+			}
+			if m := lmTrainLogRe.FindStringSubmatch(msg); m != nil {
+				idx.transitionsByPR[pr] = append(idx.transitionsByPR[pr], lmTransition{at: at, stage: m[2], note: m[3]})
+			}
+		case strings.HasPrefix(msg, "lane: #"):
+			pr, rest, okPR := parseLeadingPR(msg[len("lane: #"):])
+			if !okPR {
+				continue
+			}
+			if strings.HasPrefix(rest, " waiting") {
+				if at, ok := lcInstant(item.At); ok {
+					idx.transitionsByPR[pr] = append(idx.transitionsByPR[pr], lmTransition{at, "waiting", "Waiting for a conflict-free lane slot"})
+				}
+			} else if strings.HasPrefix(rest, " merges cleanly") {
+				if at, ok := lcInstant(item.At); ok {
+					idx.transitionsByPR[pr] = append(idx.transitionsByPR[pr], lmTransition{at, "granted", "Lane slot granted"})
+				}
+			}
+		case strings.HasPrefix(msg, "PR #"):
+			if !strings.Contains(msg, " cert exit ") {
+				continue
+			}
+			m := lmCertExitLogRe.FindStringSubmatch(msg)
+			if m == nil || m[1][0] == '0' {
+				continue
+			}
+			at, ok := lcInstant(item.At)
+			if !ok {
+				continue
+			}
+			pr, err := strconv.Atoi(m[1])
+			if err != nil {
+				continue
+			}
+			idx.certExitsByPR[pr] = append(idx.certExitsByPR[pr], lcCertExit{at: at, target: m[2], code: m[3], short: m[4]})
+		}
+	}
+	for _, cert := range h.Certs {
+		if cert.SHA == "" {
 			continue
 		}
-		msg := item.Text
-		if m := trainRe.FindStringSubmatch(msg); m != nil {
-			transitions = append(transitions, lmTransition{at, m[1], m[2]})
-		} else if strings.HasPrefix(msg, fmt.Sprintf("lane: #%d waiting", number)) {
-			transitions = append(transitions, lmTransition{at, "waiting", "Waiting for a conflict-free lane slot"})
-		} else if strings.HasPrefix(msg, fmt.Sprintf("lane: #%d merges cleanly", number)) {
-			transitions = append(transitions, lmTransition{at, "granted", "Lane slot granted"})
+		at, ok := lcInstant(cert.At)
+		idx.certsByPR[cert.PR] = append(idx.certsByPR[cert.PR], lcIndexedCert{at: at, ok: ok, cert: cert})
+	}
+	return idx
+}
+
+type lcHistoryCacheKey struct {
+	ptr       weak.Pointer[lcHistory]
+	logData   uintptr
+	logLen    int
+	certData  uintptr
+	certLen   int
+	firstLog  state.LogEntry
+	lastLog   state.LogEntry
+	firstCert string
+	lastCert  string
+}
+
+type lcHistoryCacheEntry struct {
+	key lcHistoryCacheKey
+	idx *lcHistoryIndex
+}
+
+var (
+	lcHistoryCacheMu   sync.Mutex
+	lcHistoryCacheRing [4]lcHistoryCacheEntry
+	lcHistoryCacheNext int
+)
+
+func getLCHistoryIndex(h *lcHistory) *lcHistoryIndex {
+	if h == nil || (len(h.Log) == 0 && len(h.Certs) == 0) {
+		return emptyLCHistoryIndex
+	}
+	k := lcHistoryCacheKey{
+		ptr:      weak.Make(h),
+		logData:  uintptr(unsafe.Pointer(unsafe.SliceData(h.Log))),
+		logLen:   len(h.Log),
+		certData: uintptr(unsafe.Pointer(unsafe.SliceData(h.Certs))),
+		certLen:  len(h.Certs),
+	}
+	if len(h.Log) > 0 {
+		k.firstLog = h.Log[0]
+		k.lastLog = h.Log[len(h.Log)-1]
+	}
+	if len(h.Certs) > 0 {
+		k.firstCert = h.Certs[0].At + "\x00" + h.Certs[0].SHA + "\x00" + h.Certs[0].Status
+		last := h.Certs[len(h.Certs)-1]
+		k.lastCert = last.At + "\x00" + last.SHA + "\x00" + last.Status
+	}
+	lcHistoryCacheMu.Lock()
+	for i := range lcHistoryCacheRing {
+		if lcHistoryCacheRing[i].idx != nil && lcHistoryCacheRing[i].key == k && lcHistoryCacheRing[i].key.ptr.Value() == h {
+			idx := lcHistoryCacheRing[i].idx
+			lcHistoryCacheMu.Unlock()
+			return idx
 		}
+	}
+	lcHistoryCacheMu.Unlock()
+
+	idx := newLCHistoryIndex(h)
+
+	lcHistoryCacheMu.Lock()
+	lcHistoryCacheRing[lcHistoryCacheNext] = lcHistoryCacheEntry{key: k, idx: idx}
+	lcHistoryCacheNext = (lcHistoryCacheNext + 1) % len(lcHistoryCacheRing)
+	lcHistoryCacheMu.Unlock()
+	return idx
+}
+
+func lifecycleModelCoordinator(number int, idx *lcHistoryIndex, train *lcTrainRow, holder, merged *int, finish int, add lmAddFunc) {
+	var transitions []lmTransition
+	if src := idx.transitionsByPR[number]; len(src) > 0 {
+		transitions = append(transitions, src...)
 	}
 	if train != nil {
 		if at, ok := lcInstant(train.At); ok {
@@ -282,7 +465,14 @@ func lmShaFor(shas []string, short string) string {
 	return short
 }
 
-func lifecycleModelCertifications(number int, history *lcHistory, statuses map[string][]ghStatus, head string, merged *int,
+var lmCertTargetNames = map[string]string{
+	"macos":       "macos-arm64",
+	"windows":     "windows-x64",
+	"linux":       "linux-x64",
+	"local-linux": "linux-x64",
+}
+
+func lifecycleModelCertifications(number int, idx *lcHistoryIndex, statuses map[string][]ghStatus, head string, merged *int,
 	latest func(string, int) *int, add lmAddFunc, waste lmWasteFunc) {
 	type key struct{ sha, layer string }
 	var order []key
@@ -306,18 +496,17 @@ func lifecycleModelCertifications(number int, history *lcHistory, statuses map[s
 				url: entry.TargetURL, source: "GitHub commit status"})
 		}
 	}
-	names := map[string]string{"macos": "macos-arm64", "windows": "windows-x64", "linux": "linux-x64", "local-linux": "linux-x64"}
 	nameOf := func(target string) string {
-		if n, ok := names[target]; ok {
+		if n, ok := lmCertTargetNames[target]; ok {
 			return n
 		}
 		return target
 	}
-	for _, cert := range history.Certs {
-		at, ok := lcInstant(cert.At)
-		if cert.PR != number || cert.SHA == "" || !ok {
+	for _, entry := range idx.certsByPR[number] {
+		if !entry.ok {
 			continue
 		}
+		cert := entry.cert
 		sha := lmShaFor(shas, cert.SHA)
 		layer := nameOf(cert.Target)
 		if l, ok := P.Cfg.Certification.Layers[cert.Target]; ok {
@@ -327,34 +516,24 @@ func lifecycleModelCertifications(number int, history *lcHistory, statuses map[s
 			layer = cmp.Or(P.HostSpec(cert.Host).Platform, nameOf(cert.Target))
 		}
 		k := key{sha, layer}
-		groups[k] = append(group(k), lmMilestone{at: at, state: cert.Status,
+		groups[k] = append(group(k), lmMilestone{at: entry.at, state: cert.Status,
 			source: "Coordinator certification record"})
 	}
-	exitRe := regexp.MustCompile(fmt.Sprintf(`^PR #%d: ([\w-]+) cert exit (\d+) on ([a-f0-9]+)`, number))
-	for _, item := range history.Log {
-		m := exitRe.FindStringSubmatch(item.Text)
-		if m == nil {
-			continue
-		}
-		target, code, short := m[1], m[2], m[3]
-		at, ok := lcInstant(item.At)
-		if !ok {
-			continue
-		}
-		k := key{lmShaFor(shas, short), nameOf(target)}
+	for _, ex := range idx.certExitsByPR[number] {
+		k := key{lmShaFor(shas, ex.short), nameOf(ex.target)}
 		found := false
 		for _, old := range group(k) {
-			if abs(at-old.at) < 120 && old.state != "running" && old.state != "pending" && old.state != "queued" {
+			if abs(ex.at-old.at) < 120 && old.state != "running" && old.state != "pending" && old.state != "queued" {
 				found = true
 				break
 			}
 		}
 		if !found {
-			state := "failure"
-			if code == "0" {
-				state = "success"
+			st := "failure"
+			if ex.code == "0" {
+				st = "success"
 			}
-			groups[k] = append(groups[k], lmMilestone{at: at, state: state, source: "Coordinator certification exit"})
+			groups[k] = append(groups[k], lmMilestone{at: ex.at, state: st, source: "Coordinator certification exit"})
 		}
 	}
 	web := lifecycleModelWeb()
@@ -477,6 +656,11 @@ type lmMovement struct {
 // and holder are nil when absent.
 func lifecycleModelBuild(number int, pr *ghPR, runs []ghRun, jobLists map[int][]ghJob, checks map[string][]ghCheck,
 	statuses map[string][]ghStatus, groups []ghRun, history *lcHistory, train *lcTrainRow, holder *int, now int) *lcSeries {
+	return lifecycleModelBuildIndexed(number, pr, runs, jobLists, checks, statuses, groups, getLCHistoryIndex(history), train, holder, now)
+}
+
+func lifecycleModelBuildIndexed(number int, pr *ghPR, runs []ghRun, jobLists map[int][]ghJob, checks map[string][]ghCheck,
+	statuses map[string][]ghStatus, groups []ghRun, histIdx *lcHistoryIndex, train *lcTrainRow, holder *int, now int) *lcSeries {
 	link := fmt.Sprintf("%s/pull/%d", lifecycleModelWeb(), number)
 	created, _ := lcInstant(pr.CreatedAt)
 	var byTime []lmTimed
@@ -557,8 +741,8 @@ func lifecycleModelBuild(number int, pr *ghPR, runs []ghRun, jobLists map[int][]
 	readyOrder, readyBySha := lifecycleModelReadyRuns(runs, ready, first, finish)
 	lifecycleModelQueueRuns(queue, groups, jobLists, finish, now, add, waste)
 	lifecycleModelHostedRuns(pr.HeadRefOid, readyOrder, readyBySha, jobLists, checks, finish, now, add, waste)
-	lifecycleModelCoordinator(number, history, train, holder, merged, finish, add)
-	lifecycleModelCertifications(number, history, statuses, pr.HeadRefOid, merged, latest, add, waste)
+	lifecycleModelCoordinator(number, histIdx, train, holder, merged, finish, add)
+	lifecycleModelCertifications(number, histIdx, statuses, pr.HeadRefOid, merged, latest, add, waste)
 	var covered []lmRange
 	for _, seg := range segments {
 		covered = append(covered, lmRange{seg.Start, timeOr(seg.End, finish)})

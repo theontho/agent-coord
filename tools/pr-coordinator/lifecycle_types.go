@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
-	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -136,15 +135,19 @@ type ghStatus struct {
 // lcInstant parses a GitHub or coordinator timestamp to epoch seconds
 // (naive times are local).
 func lcInstant(s string) (int, bool) {
-	t, naive, ok := ParseISO(strings.ReplaceAll(s, "Z", "+00:00"))
+	t, naive, ok := ParseISO(s)
 	if !ok {
 		return 0, false
 	}
 	if naive {
 		t = time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), time.Local)
 	}
-	// int(timestamp()) truncates toward zero.
-	return int(math.Trunc(float64(t.UnixNano()) / 1e9)), true
+	// Truncate toward zero (matching Python int(datetime.timestamp())).
+	sec := t.Unix()
+	if sec < 0 && t.Nanosecond() != 0 {
+		sec++
+	}
+	return int(sec), true
 }
 
 // lcTime is the epoch seconds of an optional timestamp; nil when it is

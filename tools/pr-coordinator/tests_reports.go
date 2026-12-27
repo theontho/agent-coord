@@ -30,6 +30,7 @@ import (
 	"sync"
 	"time"
 	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/config"
 	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
@@ -68,8 +69,139 @@ type junitCase struct {
 	Fingerprint string
 }
 
+const junitJSONHex = "0123456789abcdef"
+
+// appendJSONStringNoHTML appends s as a JSON string matching encoding/json
+// with SetEscapeHTML(false) byte-for-byte across Go versions.
+func appendJSONStringNoHTML(dst []byte, s string) []byte {
+	origLen := len(dst)
+	dst = append(dst, '"')
+	start := 0
+	for i := 0; i < len(s); {
+		if b := s[i]; b < utf8.RuneSelf {
+			if b >= 0x20 && b != '"' && b != '\\' {
+				i++
+				continue
+			}
+			if b == '\b' || b == '\f' {
+				// Delegate rare control chars whose escape spelling varies across Go releases.
+				if raw, err := state.Marshal(s); err == nil {
+					return append(dst[:origLen], raw...)
+				}
+			}
+			if start < i {
+				dst = append(dst, s[start:i]...)
+			}
+			switch b {
+			case '"', '\\':
+				dst = append(dst, '\\', b)
+			case '\n':
+				dst = append(dst, '\\', 'n')
+			case '\r':
+				dst = append(dst, '\\', 'r')
+			case '\t':
+				dst = append(dst, '\\', 't')
+			default:
+				dst = append(dst, '\\', 'u', '0', '0', junitJSONHex[b>>4], junitJSONHex[b&0x0f])
+			}
+			i++
+			start = i
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			if raw, err := state.Marshal(s); err == nil {
+				return append(dst[:origLen], raw...)
+			}
+		}
+		if r == '\u2028' || r == '\u2029' {
+			if start < i {
+				dst = append(dst, s[start:i]...)
+			}
+			dst = append(dst, `\u202`...)
+			dst = append(dst, junitJSONHex[r&0x0f])
+			i += size
+			start = i
+			continue
+		}
+		i += size
+	}
+	if start < len(s) {
+		dst = append(dst, s[start:]...)
+	}
+	return append(dst, '"')
+}
+
+func appendJSONFloat64(dst []byte, f float64) ([]byte, error) {
+	if math.IsInf(f, 0) || math.IsNaN(f) {
+		return dst, &json.UnsupportedValueError{Str: strconv.FormatFloat(f, 'g', -1, 64)}
+	}
+	abs := math.Abs(f)
+	fmtByte := byte('f')
+	if abs != 0 && (abs < 1e-6 || abs >= 1e21) {
+		fmtByte = 'e'
+	}
+	dst = strconv.AppendFloat(dst, f, fmtByte, -1, 64)
+	if fmtByte == 'e' {
+		n := len(dst)
+		if n >= 4 && dst[n-4] == 'e' && dst[n-3] == '-' && dst[n-2] == '0' {
+			dst[n-2] = dst[n-1]
+			dst = dst[:n-1]
+		}
+	}
+	return dst, nil
+}
+
+func appendJUnitCase(dst []byte, c junitCase) ([]byte, error) {
+	dst = append(dst, '[')
+	dst = appendJSONStringNoHTML(dst, c.File)
+	dst = append(dst, ',')
+	dst = appendJSONStringNoHTML(dst, c.Name)
+	dst = append(dst, ',')
+	dst = appendJSONStringNoHTML(dst, c.Outcome)
+	dst = append(dst, ',')
+	var err error
+	dst, err = appendJSONFloat64(dst, c.Seconds)
+	if err != nil {
+		return nil, err
+	}
+	if c.Infra {
+		dst = append(dst, ",true,"...)
+	} else {
+		dst = append(dst, ",false,"...)
+	}
+	dst = appendJSONStringNoHTML(dst, c.Fingerprint)
+	return append(dst, ']'), nil
+}
+
+func appendJUnitCases(dst []byte, cases []junitCase) ([]byte, error) {
+	if cases == nil {
+		return append(dst, "null"...), nil
+	}
+	dst = append(dst, '[')
+	var err error
+	for i := range cases {
+		if i > 0 {
+			dst = append(dst, ',')
+		}
+		dst, err = appendJUnitCase(dst, cases[i])
+		if err != nil {
+			return nil, err
+		}
+	}
+	return append(dst, ']'), nil
+}
+
+type junitCaseSlice []junitCase
+
+func (s junitCaseSlice) MarshalJSON() ([]byte, error) {
+	buf := make([]byte, 0, len(s)*96+2)
+	return appendJUnitCases(buf, s)
+}
+
 func (c junitCase) MarshalJSON() ([]byte, error) {
-	return state.Marshal([]any{c.File, c.Name, c.Outcome, c.Seconds, c.Infra, c.Fingerprint})
+	buf := make([]byte, 0, len(c.File)+len(c.Name)+len(c.Outcome)+len(c.Fingerprint)+32)
+	return appendJUnitCase(buf, c)
 }
 
 func (c *junitCase) UnmarshalJSON(b []byte) error {
@@ -186,7 +318,7 @@ func parseOneJUnitCaseFast(b []byte, i int, intern func([]byte) string) (c junit
 		}
 		break
 	}
-	if i == numStart {
+	if i == numStart || b[numStart] == '+' || (b[numStart] == '0' && i-numStart > 1 && b[numStart+1] >= '0' && b[numStart+1] <= '9') {
 		return c, i, false
 	}
 	sec, err := strconv.ParseFloat(string(b[numStart:i]), 64)
@@ -454,6 +586,41 @@ type junitReport struct {
 	Tests       []junitCase `json:"tests"`
 }
 
+func appendJUnitReport(dst []byte, r *junitReport) ([]byte, error) {
+	dst = append(dst, `{"id":`...)
+	dst = appendJSONStringNoHTML(dst, r.ID)
+	dst = append(dst, `,"run":`...)
+	dst = appendJSONStringNoHTML(dst, r.Run)
+	dst = append(dst, `,"source":`...)
+	dst = appendJSONStringNoHTML(dst, r.Source)
+	dst = append(dst, `,"stage":`...)
+	dst = appendJSONStringNoHTML(dst, r.Stage)
+	dst = append(dst, `,"lane":`...)
+	dst = appendJSONStringNoHTML(dst, r.Lane)
+	dst = append(dst, `,"sha":`...)
+	dst = appendJSONStringNoHTML(dst, r.SHA)
+	dst = append(dst, `,"observed_sha":`...)
+	dst = appendJSONStringNoHTML(dst, r.ObservedSHA)
+	if r.PR != 0 {
+		dst = append(dst, `,"pr":`...)
+		dst = strconv.AppendInt(dst, int64(r.PR), 10)
+	}
+	dst = append(dst, `,"at":`...)
+	dst = appendJSONStringNoHTML(dst, r.At)
+	dst = append(dst, `,"tests":`...)
+	var err error
+	dst, err = appendJUnitCases(dst, r.Tests)
+	if err != nil {
+		return nil, err
+	}
+	return append(dst, '}'), nil
+}
+
+func (r junitReport) MarshalJSON() ([]byte, error) {
+	buf := make([]byte, 0, len(r.Tests)*96+256)
+	return appendJUnitReport(buf, &r)
+}
+
 // certLayer is a certification layer outcome read from a host's logs. In
 // JSON it is the array [at, name, seconds or null, state].
 type certLayer struct {
@@ -522,6 +689,48 @@ type reportsSnapshot struct {
 	To      string         `json:"to"`
 	Sources []reportSource `json:"sources"`
 	Reports []junitReport  `json:"reports"`
+}
+
+func (s reportsSnapshot) MarshalJSON() ([]byte, error) {
+	totalCases := 0
+	for i := range s.Reports {
+		totalCases += len(s.Reports[i].Tests)
+	}
+	sourcesRaw, err := state.Marshal(s.Sources)
+	if err != nil {
+		return nil, err
+	}
+	buf := make([]byte, 0, totalCases*96+len(s.Reports)*256+len(sourcesRaw)+128)
+	buf = append(buf, `{"from":`...)
+	buf = appendJSONStringNoHTML(buf, s.From)
+	buf = append(buf, `,"to":`...)
+	buf = appendJSONStringNoHTML(buf, s.To)
+	buf = append(buf, `,"sources":`...)
+	buf = append(buf, sourcesRaw...)
+	buf = append(buf, `,"reports":`...)
+	if s.Reports == nil {
+		buf = append(buf, "null"...)
+	} else {
+		buf = append(buf, '[')
+		for i := range s.Reports {
+			if i > 0 {
+				buf = append(buf, ',')
+			}
+			buf, err = appendJUnitReport(buf, &s.Reports[i])
+			if err != nil {
+				return nil, err
+			}
+		}
+		buf = append(buf, ']')
+	}
+	return append(buf, '}'), nil
+}
+
+func saveRawJSON(path string, raw []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	return state.WriteFileAtomic(path, raw)
 }
 
 // readReports reads the reports snapshot (empty when there is none).
@@ -780,7 +989,11 @@ func (tp *testsPolicy) hostedReports(ctx context.Context, run *actionsRun) ([]ju
 			if tests, err = tp.downloadCases(ctx, a.ID); err != nil {
 				return nil, err
 			}
-			if err := saveCompactJSON(path, tests); err != nil {
+			raw, err := junitCaseSlice(tests).MarshalJSON()
+			if err != nil {
+				return nil, fmt.Errorf("%s: %w", path, err)
+			}
+			if err := saveRawJSON(path, raw); err != nil {
 				return nil, err
 			}
 		}
@@ -1119,7 +1332,11 @@ func refreshReports(ctx context.Context, localOnly bool) error {
 		}
 		snapshot.Sources = append(snapshot.Sources, reportSource{Source: hostedSource, Reports: count, Selected: selected, Errors: &errs})
 	}
-	if err := saveCompactJSON(testsReportsPath(), snapshot); err != nil {
+	rawSnapshot, err := snapshot.MarshalJSON()
+	if err != nil {
+		return fmt.Errorf("%s: %w", testsReportsPath(), err)
+	}
+	if err := saveRawJSON(testsReportsPath(), rawSnapshot); err != nil {
 		return err
 	}
 	fmt.Fprintf(app.Stdout, "%d usable reports; %d hosted errors\n", len(snapshot.Reports), errs)
