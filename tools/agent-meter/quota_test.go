@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1049,12 +1050,11 @@ func TestQuotaLazyLocalLimits(t *testing.T) {
 	now := int64(1797295000)
 	setConst(t, &nowFn, func() float64 { return float64(now) })
 
-	// Seed fresh provider status cache so cmdQuota makes zero HTTP calls.
-	saveProviderStatusCache(statusPath, ProviderStatusReport{
-		FetchedAt: now,
-		Statuses: map[string]ProviderStatus{
-			"claude": {Provider: "claude", Indicator: "none", Description: "Operational", FetchedAt: now},
-		},
+	// Disable default status providers and stub HTTP so quota-only unit tests
+	// (including --refresh) never make live external HTTP requests.
+	setConst(t, &DefaultStatusProviders, nil)
+	setConst(t, &providerStatusHTTPDo, func(req *http.Request) (*http.Response, error) {
+		return nil, errors.New("unexpected provider status HTTP request in unit test: " + req.URL.String())
 	})
 
 	var mu sync.Mutex
