@@ -599,6 +599,7 @@ func TestCommandMemoryGuardSparesLeaseRunners(t *testing.T) {
 func TestJobRecordCarriesCgroupCountersAndWindowPeak(t *testing.T) {
 	t.Parallel()
 	f := newJfix(t)
+	f.clock.freeze(100000)
 	r := f.ask(2, m("mem", gib(4), "label", "build", "repo", "proj"))
 	f.groups[os.Getpid()] = map[string]bool{"/u/agent-coord-L1-1.scope": true}
 	f.stats["/u/agent-coord-L1-1.scope"] = counters(0)
@@ -665,6 +666,7 @@ func TestJobCountersOfACollectedScopeAreKept(t *testing.T) {
 func TestJobHoldFallsBackToTreeCPUTime(t *testing.T) {
 	t.Parallel()
 	f := newJfix(t)
+	f.clock.freeze(100000)
 	cpu := map[int]float64{os.Getpid(): 100}
 	f.c.cpuSeconds = func(pid int) (float64, bool) { v, ok := cpu[pid]; return v, ok }
 	r := f.ask(2, m("running", true))
