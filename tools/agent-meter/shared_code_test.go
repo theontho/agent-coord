@@ -84,8 +84,8 @@ func TestCodeSharedWithPRCoordinatorIsTheSame(t *testing.T) {
 // agent-meter and agent-coord are separate modules that share the TOML config
 // parser and Unix socket staleness probe. Keep both copies identical so fixes
 // in one module never drift from the other.
-var sharedAgentCoordFuncs = strings.Fields(`parseTOML tomlArrayClosed stripTOMLComment
-	hasUnterminatedTOMLString tomlKeys tomlTable tomlValue tomlInlineTable tomlArray
+var sharedAgentCoordFuncs = strings.Fields(`parseTOML tomlArrayScan stripTOMLComment
+	tomlKeys tomlTable tomlValue tomlInlineTable tomlArray
 	isStaleUnixSocketErr`)
 
 func TestCodeSharedWithAgentCoordIsTheSame(t *testing.T) {

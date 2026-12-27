@@ -374,6 +374,58 @@ func Test10WHW3_ServerShutdownLatency(t *testing.T) {
 	}
 }
 
+func Test10WHW3_ServerShutdownFlushesState(t *testing.T) {
+	dir := shortSocketDir(t)
+	sock := filepath.Join(dir, "c.sock")
+	state := filepath.Join(dir, "state.json")
+	ctx, cancel := context.WithCancel(context.Background())
+	ready := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- serveContext(ctx, sock, state, Options{
+			ResizeAsync: true,
+			Capacity:    func() (float64, int64) { return 8, 16 * GiB },
+			Out:         &bytes.Buffer{},
+		}, ready)
+	}()
+	select {
+	case <-ready:
+	case err := <-done:
+		t.Fatalf("serveContext exited before ready: %v", err)
+	case <-time.After(5 * time.Second):
+		cancel()
+		t.Fatal("serveContext did not become ready in 5s")
+	}
+	// Mutate state over IPC (lock + send) then immediately cancel during measureCtx.
+	if _, err := rawCall(map[string]any{
+		"op": "send", "agent": "shut-tester", "to": "all", "text": "persist-me",
+	}, sock); err != nil {
+		cancel()
+		<-done
+		t.Fatal(err)
+	}
+	time.Sleep(25 * time.Millisecond)
+	start := time.Now()
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(start); elapsed > 250*time.Millisecond {
+		t.Fatalf("serveContext shutdown stalled for %v (want < 250ms)", elapsed)
+	}
+	// Verify state + sidefiles were flushed cleanly to disk before exit.
+	c2 := newCoordinator(state, Options{
+		Capacity: func() (float64, int64) { return 8, 16 * GiB },
+		Measure:  func() Sample { return Sample{Available: 16 * GiB} },
+	})
+	if len(c2.State.Messages) != 1 || c2.State.Messages[0].Text != "persist-me" {
+		t.Fatalf("expected flushed message after shutdown, got %+v", c2.State.Messages)
+	}
+	if _, ok := c2.State.Agents["shut-tester"]; !ok {
+		t.Fatalf("expected flushed agent shut-tester in state, got %+v", c2.State.Agents)
+	}
+}
+
 func Test10WHW3_MeasureCtxCancelLatency(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -659,6 +711,18 @@ func Test10WHW3_SamplePeaksEquivalence(t *testing.T) {
 				99: {99: true},
 			},
 		},
+		{
+			name: "inconsistent cached tree walk parent smaller than child",
+			leases: []*Lease{
+				{ID: "L1", PID: 10, Mem: 10 * GiB},
+				{ID: "L2", PID: 20, Mem: 5 * GiB},
+			},
+			raw: map[int]int64{10: 1000, 20: 600},
+			trees: map[int]map[int]bool{
+				10: {10: true, 20: true},
+				20: {20: true, 21: true, 22: true},
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -939,6 +1003,19 @@ func Test10WHW3_LastLeaseNumberEdgeCases(t *testing.T) {
 			t.Fatal(err)
 		}
 		assertEq(t, lastLeaseNumber(p), 789)
+	})
+	t.Run("high ID before final 64KiB with trailing older ended lease", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "history.jsonl")
+		var buf bytes.Buffer
+		buf.WriteString(`{"event":"started","id":"L5000","agent":"a"}` + "\n")
+		for i := range 1000 {
+			fmt.Fprintf(&buf, `{"event":"watch_ended","id":"W%d","detail":"%s"}`+"\n", i, strings.Repeat("x", 60))
+		}
+		buf.WriteString(`{"event":"ended","id":"L12","agent":"a"}` + "\n")
+		if err := os.WriteFile(p, buf.Bytes(), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		assertEq(t, lastLeaseNumber(p), 5000)
 	})
 }
 

@@ -396,7 +396,7 @@ func (c *Coordinator) suggestions(req *Lease, rules []Rule, capacityOK bool) []s
 // may borrow idle --exclusive-lock leases) regimes in O(1).
 func (c *Coordinator) suggestElasticCores(req *Lease) float64 {
 	hi := math.Ceil(req.Cores) - 1
-	if hi < 1 {
+	if !(hi >= 1) {
 		return 0
 	}
 	if req.IO {

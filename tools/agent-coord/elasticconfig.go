@@ -499,24 +499,6 @@ func stripTOMLComment(line string) string {
 	return line
 }
 
-func hasUnterminatedTOMLString(line string) bool {
-	var quote rune
-	escaped := false
-	for _, r := range line {
-		switch {
-		case escaped:
-			escaped = false
-		case quote == '"' && r == '\\':
-			escaped = true
-		case quote != 0 && r == quote:
-			quote = 0
-		case quote == 0 && (r == '"' || r == '\''):
-			quote = r
-		}
-	}
-	return quote != 0
-}
-
 var bareKey = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 
 func tomlKeys(text string) ([]string, error) {

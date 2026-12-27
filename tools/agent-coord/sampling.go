@@ -546,6 +546,33 @@ func (c *Coordinator) leaseMemory(pid int) leaseMemory {
 	return leaseMemory{max(use, scopeUse), peak}
 }
 
+func samplePeaksOwnFallback(pidList []int, memory map[int]leaseMemory, trees map[int]map[int]bool) map[int]int64 {
+	own := make(map[int]int64, len(pidList))
+	for _, pid := range pidList {
+		inner := []int{}
+		for _, q := range pidList {
+			if q != pid && trees[pid][q] {
+				inner = append(inner, q)
+			}
+		}
+		var sub int64
+		for _, q := range inner {
+			top := true
+			for _, r := range inner {
+				if r != q && trees[r][q] {
+					top = false
+					break
+				}
+			}
+			if top {
+				sub += memory[q].Use
+			}
+		}
+		own[pid] = max(0, memory[pid].Use-sub)
+	}
+	return own
+}
+
 // samplePeaks records each lease's memory use (beside the available
 // sample), its peaks and when its peak last rose by a ramp step, and its peak
 // CPU use.
@@ -579,6 +606,9 @@ func (c *Coordinator) samplePeaks(wall, mono float64, cpu map[string]float64,
 		// Sort leased PIDs by tree size ascending so every nested lease is
 		// processed before any enclosing ancestor. Each enclosing parent
 		// subtracts only the unclaimed outermost nested trees inside it.
+		// If independently cached tree walks produce an out-of-order or cyclic
+		// snapshot (a leased descendant appears in tree before being processed),
+		// fall back to direct outermost-child subtraction.
 		slices.SortFunc(pidList, func(a, b int) int {
 			la, lb := len(trees[a]), len(trees[b])
 			if la != lb {
@@ -587,28 +617,47 @@ func (c *Coordinator) samplePeaks(wall, mono float64, cpu map[string]float64,
 			return a - b
 		})
 		roots := make(map[int]bool, len(pidList))
+		seen := make(map[int]bool, len(pidList))
+		consistent := true
 		for _, pid := range pidList {
 			tree := trees[pid]
 			var sub int64
-			if len(roots) > 0 && len(tree) > 0 && !(len(tree) == 1 && tree[pid]) {
-				if len(roots) <= len(tree) {
-					for q := range roots {
-						if tree[q] {
-							sub += memory[q].Use
-							delete(roots, q)
-						}
-					}
-				} else {
+			if len(tree) > 1 || (len(tree) == 1 && !tree[pid]) {
+				if len(tree) < len(first) {
 					for member := range tree {
+						if member == pid {
+							continue
+						}
 						if roots[member] {
 							sub += memory[member].Use
 							delete(roots, member)
+						} else if first[member] != nil && !seen[member] {
+							consistent = false
+							break
+						}
+					}
+				} else {
+					for _, q := range pidList {
+						if q == pid || !tree[q] {
+							continue
+						}
+						if roots[q] {
+							sub += memory[q].Use
+							delete(roots, q)
+						} else if !seen[q] {
+							consistent = false
+							break
 						}
 					}
 				}
 			}
+			if !consistent {
+				own = samplePeaksOwnFallback(pidList, memory, trees)
+				break
+			}
 			own[pid] = max(0, memory[pid].Use-sub)
 			roots[pid] = true
+			seen[pid] = true
 		}
 	}
 	use := make(map[string]int64, len(leases))
