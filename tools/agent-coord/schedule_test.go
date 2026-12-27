@@ -3,6 +3,7 @@ package main
 // Run-time predictions for holders (#3) and expected starts (#5).
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -576,4 +577,33 @@ func TestWhyKindMatchesWhy(t *testing.T) {
 	if sameKind != "cores" || sameReason != "" {
 		t.Fatalf("whyKind on matching prevKind: got (%q, %q), want (\"cores\", \"\")", sameKind, sameReason)
 	}
+}
+
+func TestStatusVMsEmptyIsJSONArray(t *testing.T) {
+	assertVMsJSON := func(label string, status reply) {
+		t.Helper()
+		raw, err := json.Marshal(status)
+		if err != nil {
+			t.Fatalf("%s: marshal status: %v", label, err)
+		}
+		var got struct {
+			VMs json.RawMessage `json:"vms"`
+		}
+		if err := json.Unmarshal(raw, &got); err != nil {
+			t.Fatalf("%s: unmarshal status: %v", label, err)
+		}
+		if string(got.VMs) != "[]" {
+			t.Fatalf("%s: status vms JSON = %s, want []", label, got.VMs)
+		}
+	}
+
+	f := newFixture(t)
+	assertVMsJSON("no VMs", f.c.Handle(m("op", "status")))
+
+	f.vms = []VM{{PID: os.Getpid(), Name: "vm", Cores: 2, Mem: GiB}}
+	f.c.Tick()
+	held := f.c.Handle(m("op", "acquire", "agent", "vm", "pid", float64(os.Getpid()),
+		"cores", 2.0, "mem", gib(1), "label", "vm", "running", true))
+	assertEq(t, held["state"], any("granted"))
+	assertVMsJSON("all VMs leased", f.c.Handle(m("op", "status")))
 }

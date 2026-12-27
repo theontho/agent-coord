@@ -10,13 +10,13 @@ import (
 // vmsUnleased are measured VMs not already counted by a lease (a hold on the VM).
 func (c *Coordinator) vmsUnleased() []VM {
 	if len(c.vms) == 0 {
-		return nil
+		return []VM{}
 	}
 	held := make(map[int]bool, len(c.State.Leases))
 	for _, x := range c.State.Leases {
 		held[x.PID] = true
 	}
-	var out []VM
+	out := []VM{}
 	for _, vm := range c.vms {
 		if !held[vm.PID] {
 			out = append(out, vm)

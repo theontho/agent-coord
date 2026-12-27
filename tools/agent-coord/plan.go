@@ -40,8 +40,6 @@ type planJob struct {
 	source    string
 }
 
-type endHeap []planJob
-
 // planner is the capacity in use over time, swept forward.
 type planner struct {
 	c                *Coordinator
@@ -64,10 +62,6 @@ type planner struct {
 	window           float64
 	diskFreeByMount  map[string]int64
 	diskFreeMeasured map[string]bool
-}
-
-func (c *Coordinator) newPlanner() *planner {
-	return c.newPlannerWithCap(0)
 }
 
 func (c *Coordinator) newPlannerWithCap(queueLen int) *planner {
