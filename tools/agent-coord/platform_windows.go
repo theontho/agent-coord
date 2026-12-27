@@ -5,6 +5,7 @@ package main
 // The same measurements from the Win32 API instead of /proc.
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -101,7 +102,17 @@ func memoryStatus() memoryStatusEx {
 	return status
 }
 
-func memTotal() int64 { return int64(memoryStatus().TotalPhys) }
+var (
+	memTotalOnce sync.Once
+	memTotalVal  int64
+)
+
+func memTotal() int64 {
+	memTotalOnce.Do(func() {
+		memTotalVal = int64(memoryStatus().TotalPhys)
+	})
+	return memTotalVal
+}
 
 // AvailPhys already includes the standby lists. Adding cache would count
 // those pages twice. AvailPageFile is a separate ceiling on new commits.
@@ -290,6 +301,13 @@ func hostBusy() (float64, float64) {
 // measureVMs finds running QEMU guests and WSL2/Hyper-V worker processes
 // (vmmem).
 func measureVMs(sample float64) []VM {
+	return measureVMsCtx(context.Background(), sample)
+}
+
+func measureVMsCtx(ctx context.Context, sample float64) []VM {
+	if ctx.Err() != nil {
+		return nil
+	}
 	var guests []VM
 	for _, p := range processes() {
 		name := strings.ToLower(p.exe)
@@ -313,7 +331,9 @@ func measureVMs(sample float64) []VM {
 			before[i] = &v
 		}
 	}
-	time.Sleep(time.Duration(sample * float64(time.Second)))
+	if !sleepCtx(ctx, time.Duration(sample*float64(time.Second))) {
+		return nil
+	}
 	out := []VM{}
 	for i := range guests {
 		if after, ok := cpuSeconds(guests[i].PID, false); ok && before[i] != nil {

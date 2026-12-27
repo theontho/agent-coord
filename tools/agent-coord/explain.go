@@ -379,20 +379,78 @@ func (c *Coordinator) suggestions(req *Lease, rules []Rule, capacityOK bool) []s
 		}
 	}
 	if failed["cores"] && req.MaxCores == 0 && !timing(req) && !req.Reserve {
-		probe := *req
-		for n := math.Ceil(req.Cores) - 1; n >= 1; n-- {
-			probe.Cores = n
-			if c.coresRule(&probe).OK {
-				out = append(out, fmt.Sprintf("--cores %s:%s would start with %s cores now and may grow (elastic; Linux with systemd)",
-					g(n), g(req.Cores), g(n)))
-				break
-			}
+		if n := c.suggestElasticCores(req); n >= 1 {
+			out = append(out, fmt.Sprintf("--cores %s:%s would start with %s cores now and may grow (elastic; Linux with systemd)",
+				g(n), g(req.Cores), g(n)))
 		}
 	}
 	if !capacityOK || failed["line"] {
 		out = append(out, "agent-coord check --hosts H1,H2,local with the same size finds a machine that could start it sooner")
 	}
 	return out
+}
+
+// suggestElasticCores returns the largest integer core count n in
+// [1, ceil(req.Cores)-1] that passes coresRule, or 0 if none fits.
+// Evaluates the non-small (n > SmallCores) and small (n <= SmallCores, which
+// may borrow idle --exclusive-lock leases) regimes in O(1).
+func (c *Coordinator) suggestElasticCores(req *Lease) float64 {
+	hi := math.Ceil(req.Cores) - 1
+	if !(hi >= 1) {
+		return 0
+	}
+	if req.IO {
+		return hi
+	}
+	limit := c.cpuLimit(req)
+	eps := c.eps()
+	learned, hasLearned := c.learnedCores(req)
+	bestFit := func(lo, top, used float64) float64 {
+		if top < lo {
+			return 0
+		}
+		fits := func(n float64) bool {
+			need := n
+			if hasLearned && learned < need {
+				need = learned
+			}
+			return used+need <= limit+eps
+		}
+		if fits(top) {
+			return top
+		}
+		cand := math.Floor(limit + eps - used)
+		if cand > top {
+			cand = top
+		}
+		// Check cand+1, cand, cand-1 to absorb any 1-ULP difference between
+		// (limit+eps)-used and used+n <= limit+eps.
+		for _, n := range [3]float64{cand + 1, cand, cand - 1} {
+			if n >= lo && n <= top && fits(n) {
+				return n
+			}
+		}
+		return 0
+	}
+
+	smallCap := math.Floor(SmallCores)
+	largeLo := math.Max(1, smallCap+1)
+	if hi >= largeLo {
+		usedLarge, _ := c.usage(nil)
+		if n := bestFit(largeLo, hi, usedLarge); n >= 1 {
+			return n
+		}
+	}
+	smallHi := math.Min(hi, smallCap)
+	if smallHi >= 1 {
+		probe := *req
+		probe.Cores = smallHi
+		usedSmall, _ := c.usage(c.borrowable(&probe))
+		if n := bestFit(1, smallHi, usedSmall); n >= 1 {
+			return n
+		}
+	}
+	return 0
 }
 
 // opWhy explains why a waiting request has not started.

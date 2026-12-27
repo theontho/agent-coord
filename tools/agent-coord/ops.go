@@ -1211,9 +1211,6 @@ func (c *Coordinator) opAgents(_ map[string]any, _ string) reply {
 func (c *Coordinator) opStatus(_ map[string]any, _ string) reply {
 	c.refreshDelegation()
 	now := c.now()
-	if c.pruneWatchers(now) {
-		c.stateGen++
-	}
 	if c.sweepPorts() {
 		c.stateGen++
 	}

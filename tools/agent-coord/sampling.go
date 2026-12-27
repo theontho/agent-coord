@@ -546,26 +546,11 @@ func (c *Coordinator) leaseMemory(pid int) leaseMemory {
 	return leaseMemory{max(use, scopeUse), peak}
 }
 
-// samplePeaks records each lease's memory use (beside the available
-// sample), its peaks and when its peak last rose by a ramp step, and its peak
-// CPU use.
-func (c *Coordinator) samplePeaks(wall, mono float64, cpu map[string]float64,
-	memory map[int]leaseMemory, trees map[int]map[int]bool) {
-	leases := c.State.Leases
-	pids := map[int]bool{}
-	for _, x := range leases {
-		pids[x.PID] = true
-	}
-	raw := map[int]int64{}
-	for pid := range pids {
-		raw[pid] = memory[pid].Use
-	}
-	own := map[int]int64{}
-	for pid := range pids {
-		// A lease started inside another's tree is measured on its own: take
-		// the outermost such trees out of the outer lease's use.
+func samplePeaksOwnFallback(pidList []int, memory map[int]leaseMemory, trees map[int]map[int]bool) map[int]int64 {
+	own := make(map[int]int64, len(pidList))
+	for _, pid := range pidList {
 		inner := []int{}
-		for q := range pids {
+		for _, q := range pidList {
 			if q != pid && trees[pid][q] {
 				inner = append(inner, q)
 			}
@@ -580,30 +565,115 @@ func (c *Coordinator) samplePeaks(wall, mono float64, cpu map[string]float64,
 				}
 			}
 			if top {
-				sub += raw[q]
+				sub += memory[q].Use
 			}
 		}
-		own[pid] = max(0, raw[pid]-sub)
+		own[pid] = max(0, memory[pid].Use-sub)
 	}
-	use := map[string]int64{}
-	sharing := map[int][]*Lease{}
-	order := []int{}
+	return own
+}
+
+// samplePeaks records each lease's memory use (beside the available
+// sample), its peaks and when its peak last rose by a ramp step, and its peak
+// CPU use.
+func (c *Coordinator) samplePeaks(wall, mono float64, cpu map[string]float64,
+	memory map[int]leaseMemory, trees map[int]map[int]bool) {
+	leases := c.State.Leases
+	first := make(map[int]*Lease, len(leases))
+	var shared map[int][]*Lease
+	pidList := make([]int, 0, len(leases))
 	for _, x := range leases {
-		if _, ok := sharing[x.PID]; !ok {
-			order = append(order, x.PID)
-		}
-		sharing[x.PID] = append(sharing[x.PID], x)
-	}
-	for _, pid := range order {
-		group := sharing[pid]
-		budget := own[pid] // leases on one process count its use once
-		for i, x := range group {
-			take := budget
-			if i != len(group)-1 {
-				take = min(x.Mem, budget)
+		if prev, ok := first[x.PID]; !ok {
+			first[x.PID] = x
+			pidList = append(pidList, x.PID)
+		} else {
+			if shared == nil {
+				shared = map[int][]*Lease{}
 			}
-			use[x.ID] = take
-			budget -= take
+			if _, has := shared[x.PID]; !has {
+				shared[x.PID] = []*Lease{prev, x}
+			} else {
+				shared[x.PID] = append(shared[x.PID], x)
+			}
+		}
+	}
+	own := make(map[int]int64, len(pidList))
+	if len(pidList) <= 1 || len(trees) == 0 {
+		for _, pid := range pidList {
+			own[pid] = max(0, memory[pid].Use)
+		}
+	} else {
+		// Sort leased PIDs by tree size ascending so every nested lease is
+		// processed before any enclosing ancestor. Each enclosing parent
+		// subtracts only the unclaimed outermost nested trees inside it.
+		// If independently cached tree walks produce an out-of-order or cyclic
+		// snapshot (a leased descendant appears in tree before being processed),
+		// fall back to direct outermost-child subtraction.
+		slices.SortFunc(pidList, func(a, b int) int {
+			la, lb := len(trees[a]), len(trees[b])
+			if la != lb {
+				return la - lb
+			}
+			return a - b
+		})
+		roots := make(map[int]bool, len(pidList))
+		seen := make(map[int]bool, len(pidList))
+		consistent := true
+		for _, pid := range pidList {
+			tree := trees[pid]
+			var sub int64
+			if len(tree) > 1 || (len(tree) == 1 && !tree[pid]) {
+				if len(tree) < len(first) {
+					for member := range tree {
+						if member == pid {
+							continue
+						}
+						if roots[member] {
+							sub += memory[member].Use
+							delete(roots, member)
+						} else if first[member] != nil && !seen[member] {
+							consistent = false
+							break
+						}
+					}
+				} else {
+					for _, q := range pidList {
+						if q == pid || !tree[q] {
+							continue
+						}
+						if roots[q] {
+							sub += memory[q].Use
+							delete(roots, q)
+						} else if !seen[q] {
+							consistent = false
+							break
+						}
+					}
+				}
+			}
+			if !consistent {
+				own = samplePeaksOwnFallback(pidList, memory, trees)
+				break
+			}
+			own[pid] = max(0, memory[pid].Use-sub)
+			roots[pid] = true
+			seen[pid] = true
+		}
+	}
+	use := make(map[string]int64, len(leases))
+	for _, pid := range pidList {
+		if group := shared[pid]; len(group) > 0 {
+			budget := own[pid] // leases on one process count its use once
+			for i, x := range group {
+				take := budget
+				if i != len(group)-1 {
+					take = min(x.Mem, budget)
+				}
+				use[x.ID] = take
+				budget -= take
+			}
+		} else {
+			use[first[pid].ID] = own[pid]
 		}
 	}
 	for id := range c.memUse {
@@ -687,6 +757,11 @@ func (c *Coordinator) samplePeaks(wall, mono float64, cpu map[string]float64,
 // Tick measures the host and every lease, then admits what fits.
 func (c *Coordinator) Tick() {
 	sample := c.measure()
+	select {
+	case <-c.stopping:
+		return
+	default:
+	}
 	stamp := c.mono()
 	c.refreshTracking(stamp)
 	sampleExclusive := stamp-c.exclusiveSampleAt >= ExclusiveSample
@@ -773,7 +848,10 @@ func (c *Coordinator) Tick() {
 		c.sampleBedsideEnergy(now)
 		c.sampleGPU(now)
 	}
-	slices := c.sliceCPU()
+	var slices map[string]float64
+	if c.hostSampleDue(now) {
+		slices = c.sliceCPU()
+	}
 	look := now-c.outsideAt >= OutsideEvery || now < c.outsideAt
 	var outside []outsideAgent
 	if look {

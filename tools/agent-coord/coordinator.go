@@ -349,6 +349,9 @@ type Coordinator struct {
 	delegation     func() DelegationInfo
 	blockInfo      func(mount string) *BlockInfo
 	delegated      DelegationInfo
+	delegatedAt    float64
+	delegatedReady bool
+	delegatedFn    uintptr
 	topology       cpuTopology
 	emptySlot      func(path string) error
 	diskPoolLoaded bool
@@ -453,6 +456,9 @@ func newCoordinator(stateFile string, o Options) *Coordinator {
 	}
 	if c.blockInfo == nil {
 		c.blockInfo = blockInfoForMount
+	}
+	if c.mono == nil {
+		c.mono = monoClock
 	}
 	c.emptySlot = emptyDirContents
 	c.refreshDelegation()
@@ -1913,7 +1919,7 @@ func (c *Coordinator) pruneWatchers(now float64) bool {
 	live := []*Watcher{}
 	changed := false
 	for _, w := range c.State.Watchers {
-		if c.processStart(w.PID) != w.Start {
+		if !c.holderAlive(w.PID, w.Start) {
 			if w.KillAfter == nil {
 				c.logWatcher("watch_ended", w, map[string]any{"why": "process exited"})
 			}
@@ -1930,7 +1936,7 @@ func (c *Coordinator) pruneWatchers(now float64) bool {
 			continue
 		}
 		var why string
-		if c.processStart(w.OwnerPID) != w.OwnerStart {
+		if !c.holderAlive(w.OwnerPID, w.OwnerStart) {
 			why = "owner exited"
 		} else if now >= w.Expires {
 			why = "expired"

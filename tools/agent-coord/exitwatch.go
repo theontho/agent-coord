@@ -78,6 +78,14 @@ func (c *Coordinator) syncExitWatches() {
 			}
 		}
 	}
+	for _, w := range c.State.Watchers {
+		if w.PID > 1 {
+			want[w.PID] = w.Start
+		}
+		if w.OwnerPID > 1 {
+			want[w.OwnerPID] = w.OwnerStart
+		}
+	}
 	for pid, start := range c.exitWatched {
 		if s, ok := want[pid]; !ok || s != start {
 			c.exits.unwatch(pid)

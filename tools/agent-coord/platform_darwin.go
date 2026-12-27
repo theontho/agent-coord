@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"encoding/binary"
 	"os"
 	"path/filepath"
@@ -18,15 +19,16 @@ import (
 
 // libSystem functions, bound without cgo.
 var (
-	libOnce          sync.Once
-	libOK            bool
-	procPidRusage    func(pid int32, flavor int32, buffer unsafe.Pointer) int32
-	machTimebaseInfo func(info unsafe.Pointer) int32
-	machHostSelf     func() uint32
-	hostStatistics   func(host uint32, flavor int32, info unsafe.Pointer, count unsafe.Pointer) int32
-	hostStatistics64 func(host uint32, flavor int32, info unsafe.Pointer, count unsafe.Pointer) int32
-	hostPort         uint32
-	timebase         = 1.0 // nanoseconds per mach absolute time unit
+	libOnce           sync.Once
+	libOK             bool
+	procPidRusage     func(pid int32, flavor int32, buffer unsafe.Pointer) int32
+	procListChildPids func(ppid int32, buffer unsafe.Pointer, buffersize int32) int32
+	machTimebaseInfo  func(info unsafe.Pointer) int32
+	machHostSelf      func() uint32
+	hostStatistics    func(host uint32, flavor int32, info unsafe.Pointer, count unsafe.Pointer) int32
+	hostStatistics64  func(host uint32, flavor int32, info unsafe.Pointer, count unsafe.Pointer) int32
+	hostPort          uint32
+	timebase          = 1.0 // nanoseconds per mach absolute time unit
 )
 
 func loadLibSystem() bool {
@@ -45,6 +47,10 @@ func loadLibSystem() bool {
 		purego.RegisterLibFunc(&machHostSelf, lib, "mach_host_self")
 		purego.RegisterLibFunc(&hostStatistics, lib, "host_statistics")
 		purego.RegisterLibFunc(&hostStatistics64, lib, "host_statistics64")
+		func() {
+			defer func() { _ = recover() }()
+			purego.RegisterLibFunc(&procListChildPids, lib, "proc_listchildpids")
+		}()
 		var info struct{ numer, denom uint32 }
 		if machTimebaseInfo(unsafe.Pointer(&info)) == 0 && info.denom != 0 {
 			timebase = float64(info.numer) / float64(info.denom)
@@ -172,17 +178,78 @@ func descendantsOf(pid int, children map[int][]int) []int {
 	return out
 }
 
+// fastTreeMaxPIDs is the maximum tree size walked via proc_listchildpids
+// before falling back to a single kern.proc.all sysctl snapshot.
+const fastTreeMaxPIDs = 12
+
+// fastTreePIDs walks a small process tree rooted at pid using
+// proc_listchildpids without fetching the full host process table. Returns
+// (nil, false) on error, unavailable symbol, or if the tree exceeds
+// fastTreeMaxPIDs so the caller falls back to kern.proc.all.
+func fastTreePIDs(pid int) ([]int, bool) {
+	if pid <= 1 || !loadLibSystem() || procListChildPids == nil {
+		return nil, false
+	}
+	var buf [fastTreeMaxPIDs + 4]int32
+	bufBytes := int32(len(buf) * 4)
+	out := make([]int, 1, fastTreeMaxPIDs)
+	out[0] = pid
+	for i := 0; i < len(out); i++ {
+		cur := out[i]
+		n := procListChildPids(int32(cur), unsafe.Pointer(&buf[0]), bufBytes)
+		if n < 0 || int(n) >= len(buf) {
+			return nil, false
+		}
+		for _, child32 := range buf[:n] {
+			child := int(child32)
+			if child <= 0 || child == cur {
+				continue
+			}
+			dup := false
+			for _, seen := range out {
+				if seen == child {
+					dup = true
+					break
+				}
+			}
+			if dup {
+				continue
+			}
+			if len(out) >= fastTreeMaxPIDs {
+				return nil, false
+			}
+			out = append(out, child)
+		}
+	}
+	return out, true
+}
+
 func treePIDs(pid int) []int {
+	if pids, ok := fastTreePIDs(pid); ok {
+		return pids
+	}
 	return append([]int{pid}, descendantsOf(pid, childrenMap(processTable()))...)
 }
 
 // tableWalk walks many trees over one reading of the process table, at most
-// WalkReuse old, instead of reading it again for each (walkCache).
+// WalkReuse old, instead of reading it again for each (walkCache). Small trees
+// use proc_listchildpids directly unless a recent process-table snapshot is
+// already warm.
 func tableWalk() func(pid int) []int {
 	var mu sync.Mutex
 	var at time.Time
 	var children map[int][]int
 	return func(pid int) []int {
+		mu.Lock()
+		if children != nil && time.Since(at).Seconds() < WalkReuse {
+			table := children // never changed once read
+			mu.Unlock()
+			return append([]int{pid}, descendantsOf(pid, table)...)
+		}
+		mu.Unlock()
+		if pids, ok := fastTreePIDs(pid); ok {
+			return pids
+		}
 		mu.Lock()
 		if children == nil || time.Since(at).Seconds() >= WalkReuse {
 			children, at = childrenMap(processTable()), time.Now()
@@ -227,10 +294,11 @@ func cpuPressure() *float64                            { return nil }
 func leaseCgroupsPIDs(pids []int, managed bool) map[string]bool {
 	return map[string]bool{}
 }
-func cgroupStats(group string) map[string]int64 { return nil }
-func newCommandGuard() CommandGuard             { return nil }
-func measureVMs(sample float64) []VM            { return nil } // host-wide samples already count unleased VM load
-func diskFreeStatfs(st *unix.Statfs_t) int64    { return int64(st.Bavail) * int64(st.Bsize) }
+func cgroupStats(group string) map[string]int64            { return nil }
+func newCommandGuard() CommandGuard                        { return nil }
+func measureVMs(sample float64) []VM                       { return nil } // host-wide samples already count unleased VM load
+func measureVMsCtx(_ context.Context, sample float64) []VM { return measureVMs(sample) }
+func diskFreeStatfs(st *unix.Statfs_t) int64               { return int64(st.Bavail) * int64(st.Bsize) }
 func diskFree(mount string) int64 {
 	var st unix.Statfs_t
 	if unix.Statfs(mount, &st) != nil {
@@ -254,12 +322,20 @@ func hostBusy() (float64, float64) {
 	return (total - float64(ticks[2])) / 100, total / 100
 }
 
+var (
+	memTotalOnce sync.Once
+	memTotalVal  int64
+)
+
 func memTotal() int64 {
-	v, err := unix.SysctlUint64("hw.memsize")
-	if err != nil {
-		panic("no hw.memsize")
-	}
-	return int64(v)
+	memTotalOnce.Do(func() {
+		v, err := unix.SysctlUint64("hw.memsize")
+		if err != nil {
+			panic("no hw.memsize")
+		}
+		memTotalVal = int64(v)
+	})
+	return memTotalVal
 }
 
 // vmStatistics64 matches struct vm_statistics64 rev1 (mach/vm_statistics.h,

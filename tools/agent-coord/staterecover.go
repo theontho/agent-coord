@@ -1,13 +1,16 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -200,30 +203,176 @@ func (c *Coordinator) stateAlerts(raise func(*Alert, string), still func(kind, s
 	}
 }
 
+// lastLeaseTailBytes is the tail chunk scanned first by lastLeaseNumber on
+// uncompressed history logs before falling back to a full scan.
+const lastLeaseTailBytes = 64 << 10
+
+var (
+	idFieldToken   = []byte(`"id"`)
+	jsonUnicodeEsc = []byte(`\u`)
+)
+
+func hasLeaseIDAbove(line []byte, top int) bool {
+	for i := 0; i+3 < len(line); i++ {
+		if line[i] != '"' || line[i+1] != 'L' {
+			continue
+		}
+		j := i + 2
+		if line[j] < '0' || line[j] > '9' {
+			continue
+		}
+		val := 0
+		overflow := false
+		for j < len(line) && line[j] >= '0' && line[j] <= '9' {
+			d := int(line[j] - '0')
+			if val > (math.MaxInt-d)/10 {
+				overflow = true
+				break
+			}
+			val = val*10 + d
+			j++
+		}
+		if overflow {
+			return true
+		}
+		if j < len(line) && line[j] == '"' && val > top {
+			return true
+		}
+	}
+	return false
+}
+
+func leaseNumberAbove(line []byte, top int) int {
+	if len(line) == 0 || !bytes.Contains(line, idFieldToken) {
+		return 0
+	}
+	if !bytes.Contains(line, jsonUnicodeEsc) && !hasLeaseIDAbove(line, top) {
+		return 0
+	}
+	var e struct {
+		ID string `json:"id"`
+	}
+	if json.Unmarshal(line, &e) == nil && leaseIDPattern.MatchString(e.ID) {
+		if n, err := strconv.Atoi(e.ID[1:]); err == nil {
+			return n
+		}
+	}
+	return 0
+}
+
+func maxLeaseNumberInLines(buf []byte, top int) int {
+	end := len(buf)
+	for end > 0 {
+		start := bytes.LastIndexByte(buf[:end], '\n') + 1
+		if n := leaseNumberAbove(buf[start:end], top); n > top {
+			top = n
+		}
+		if start == 0 {
+			break
+		}
+		end = start - 1
+	}
+	return top
+}
+
+func readLineSlice(br *bufio.Reader, scratch *[]byte) ([]byte, error) {
+	frag, err := br.ReadSlice('\n')
+	if err != bufio.ErrBufferFull {
+		return frag, err
+	}
+	*scratch = append((*scratch)[:0], frag...)
+	for err == bufio.ErrBufferFull {
+		frag, err = br.ReadSlice('\n')
+		*scratch = append(*scratch, frag...)
+	}
+	return *scratch, err
+}
+
+func scanLeaseNumbersReader(r io.Reader, top int) int {
+	br := bufio.NewReaderSize(r, 64<<10)
+	var scratch []byte
+	for {
+		line, err := readLineSlice(br, &scratch)
+		if len(line) > 0 {
+			if n := leaseNumberAbove(line, top); n > top {
+				top = n
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+	return top
+}
+
 // lastLeaseNumber is the largest lease number in the newest history file.
 func lastLeaseNumber(path string) int {
 	top := 0
 	files := historyFiles(path)
 	for _, name := range lastN(files, 1) {
+		if !strings.HasSuffix(name, ".zst") && !strings.HasSuffix(name, ".zstd") && !strings.HasSuffix(name, ".gz") {
+			if n, done := lastLeaseNumberUncompressed(name, top); done {
+				top = max(top, n)
+				continue
+			}
+		}
 		rc, err := openHistoryFile(name)
 		if err != nil {
 			continue
 		}
-		data, err := io.ReadAll(rc)
+		top = scanLeaseNumbersReader(rc, top)
 		rc.Close()
-		if err != nil {
-			continue
-		}
-		for _, line := range bytes.Split(data, []byte("\n")) {
-			var e struct {
-				ID string `json:"id"`
-			}
-			if json.Unmarshal(line, &e) == nil && leaseIDPattern.MatchString(e.ID) {
-				if n, err := strconv.Atoi(e.ID[1:]); err == nil {
-					top = max(top, n)
-				}
-			}
-		}
 	}
 	return top
+}
+
+// lastLeaseNumberUncompressed scans the tail 64 KiB first to seed the high-water
+// mark, then streams any remaining prefix [0, tailStart) so every byte of the
+// file is examined without allocating per-line slices or unmarshaling lines
+// whose lease IDs cannot exceed the tail high-water mark.
+func lastLeaseNumberUncompressed(name string, top int) (int, bool) {
+	f, err := os.Open(name)
+	if err != nil {
+		return 0, false
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() {
+		return 0, false
+	}
+	size := st.Size()
+	if size == 0 {
+		return top, true
+	}
+	full := size <= lastLeaseTailBytes
+	readLen := size
+	tailOffset := int64(0)
+	if !full {
+		readLen = lastLeaseTailBytes
+		tailOffset = size - readLen
+		if _, err := f.Seek(tailOffset, io.SeekStart); err != nil {
+			return 0, false
+		}
+	}
+	buf := make([]byte, readLen)
+	n, err := io.ReadFull(f, buf)
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		return 0, false
+	}
+	buf = buf[:n]
+	if full {
+		return maxLeaseNumberInLines(buf, top), true
+	}
+	tailStart := size
+	if nl := bytes.IndexByte(buf, '\n'); nl >= 0 {
+		tailStart = tailOffset + int64(nl) + 1
+		top = maxLeaseNumberInLines(buf[nl+1:], top)
+	}
+	if tailStart > 0 {
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return 0, false
+		}
+		top = scanLeaseNumbersReader(io.LimitReader(f, tailStart), top)
+	}
+	return top, true
 }

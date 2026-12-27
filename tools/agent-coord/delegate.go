@@ -22,6 +22,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"sort"
@@ -499,14 +500,36 @@ func computeBlockInfoForMount(mount string) *BlockInfo {
 
 // ---------------------------------------------------------------- coordinator integration
 
-// refreshDelegation re-reads the user manager's delegated cgroup controllers.
+// DelegationTTL is how long refreshDelegation reuses cached delegation and
+// CPU topology probes before re-reading cgroup/sysfs files.
+const DelegationTTL = 5.0
+
+// refreshDelegation re-reads the user manager's delegated cgroup controllers
+// (cached for DelegationTTL seconds unless the delegation hook changed or
+// CPU topology scores were incomplete during hotplug).
 func (c *Coordinator) refreshDelegation() {
 	if c.delegation == nil {
 		c.delegated = DelegationInfo{}
+		c.delegatedReady = false
+		c.delegatedFn = 0
+		return
+	}
+	fnPtr := reflect.ValueOf(c.delegation).Pointer()
+	var now float64
+	if c.mono != nil {
+		now = c.mono()
+	}
+	if c.delegatedReady && c.delegatedFn == fnPtr && !c.topology.incomplete &&
+		c.mono != nil && now-c.delegatedAt < DelegationTTL && now >= c.delegatedAt {
 		return
 	}
 	c.delegated = c.delegation()
 	c.topology = readCPUTopology(c.topology, c.delegated.CPUs)
+	c.delegatedFn = fnPtr
+	if c.mono != nil {
+		c.delegatedAt = now
+		c.delegatedReady = true
+	}
 }
 
 // isTimingPinTarget says whether x is a timing run that shares the host with

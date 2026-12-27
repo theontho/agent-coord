@@ -880,12 +880,10 @@ func saveFleetHostAttr(path string, spec FleetHostSpec, attrName, valExpr string
 				// existing array lines and any other top-level keys above it).
 				arrEnd := topLevelHostsArrayIdx
 				if _, vText, ok := strings.Cut(stripTOMLComment(lines[topLevelHostsArrayIdx]), "="); ok {
-					var buf strings.Builder
-					buf.WriteString(strings.TrimSpace(vText))
-					for !tomlArrayClosed(buf.String()) && arrEnd+1 < len(lines) {
+					depth, closed, _ := tomlArrayScan(strings.TrimSpace(vText), 0)
+					for !closed && arrEnd+1 < len(lines) {
 						arrEnd++
-						buf.WriteByte(' ')
-						buf.WriteString(strings.TrimSpace(stripTOMLComment(lines[arrEnd])))
+						depth, closed, _ = tomlArrayScan(strings.TrimSpace(stripTOMLComment(lines[arrEnd])), depth)
 					}
 				}
 				// Find where the top-level preamble ends (first [section] header).

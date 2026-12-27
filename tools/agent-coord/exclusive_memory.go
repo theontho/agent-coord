@@ -40,7 +40,8 @@ func (c *Coordinator) validateExclusiveMemory(req map[string]any) string {
 	}
 	switch goos {
 	case "linux":
-		if (!truthy(req["scoped"]) && !truthy(req["run_unit"])) || !contains(c.delegation().Controllers, "memory") {
+		c.refreshDelegation()
+		if (!truthy(req["scoped"]) && !truthy(req["run_unit"])) || !contains(c.delegated.Controllers, "memory") {
 			return "--exclusive-memory needs a systemd user scope or managed unit with the cgroup v2 memory controller"
 		}
 	case "windows":
