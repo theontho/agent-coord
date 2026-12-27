@@ -380,14 +380,9 @@ func (u *UsageTracker) saveLocked() {
 
 // ---------------------------------------------------------------- discovery
 
-type logPattern struct {
-	kind string
-	glob string
-}
-
-func (u *UsageTracker) logPatterns() []logPattern {
+func (u *UsageTracker) resolveClaudeCodexDirs() (claudeDir, codexDir string) {
 	h := u.opts.HomeDir
-	claudeDir := u.opts.ClaudeDir
+	claudeDir = u.opts.ClaudeDir
 	if claudeDir == "" {
 		if v := strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR")); v != "" {
 			claudeDir = expandUser(v)
@@ -395,7 +390,7 @@ func (u *UsageTracker) logPatterns() []logPattern {
 			claudeDir = filepath.Join(h, ".claude")
 		}
 	}
-	codexDir := u.opts.CodexDir
+	codexDir = u.opts.CodexDir
 	if codexDir == "" {
 		if v := strings.TrimSpace(os.Getenv("CODEX_HOME")); v != "" {
 			codexDir = expandUser(v)
@@ -403,31 +398,7 @@ func (u *UsageTracker) logPatterns() []logPattern {
 			codexDir = filepath.Join(h, ".codex")
 		}
 	}
-	patterns := []logPattern{
-		{"claude", filepath.Join(claudeDir, "projects", "*", "*.jsonl")},
-		{"claude", filepath.Join(claudeDir, "projects", "*", "*", "subagents", "*.jsonl")},
-		{"claude", filepath.Join(h, ".config", "claude", "projects", "*", "*.jsonl")},
-		{"claude", filepath.Join(h, ".config", "claude", "projects", "*", "*", "subagents", "*.jsonl")},
-		{"codex", filepath.Join(codexDir, "sessions", "*", "*", "*", "rollout-*.jsonl")},
-		{"pi", filepath.Join(h, ".pi", "agent", "sessions", "*", "*.jsonl")},
-		{"pi", filepath.Join(h, ".omp", "agent", "sessions", "*", "*.jsonl")},
-		{"pi", filepath.Join(h, ".omp", "agent", "sessions", "*", "*", "*.jsonl")},
-		{"copilot", filepath.Join(h, ".copilot", "session-state", "*", "events.jsonl")},
-		{"agy", filepath.Join(h, ".gemini", "antigravity-cli", "brain", "*", ".system_generated", "logs", "transcript_full.jsonl")},
-		{"grok", filepath.Join(h, ".grok", "sessions", "*", "*", "events.jsonl")},
-	}
-	return patterns
-}
-
-// isRemoteOmpMirror reports whether path sits under ~/.omp/agent/sessions/remote-<host>/,
-// which mirrors another host's sessions and would double-count them if read locally.
-func isRemoteOmpMirror(ompSessionsDir, path string) bool {
-	rel, err := filepath.Rel(ompSessionsDir, path)
-	if err != nil || strings.HasPrefix(rel, "..") {
-		return false
-	}
-	first, _, _ := strings.Cut(filepath.ToSlash(rel), "/")
-	return strings.HasPrefix(first, "remote-")
+	return claudeDir, codexDir
 }
 
 func (u *UsageTracker) openCodeDBs() []string {
@@ -439,18 +410,17 @@ func (u *UsageTracker) openCodeDBs() []string {
 			dir = filepath.Join(u.opts.HomeDir, ".local", "share", "opencode")
 		}
 	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
 	var dbs []string
-	seen := map[string]bool{}
-	for _, pat := range []string{"opencode.db", "opencode-*.db"} {
-		matches, _ := filepath.Glob(filepath.Join(dir, pat))
-		for _, p := range matches {
-			if !seen[p] {
-				seen[p] = true
-				dbs = append(dbs, p)
-			}
+	for _, e := range entries {
+		name := e.Name()
+		if name == "opencode.db" || (strings.HasPrefix(name, "opencode-") && strings.HasSuffix(name, ".db")) {
+			dbs = append(dbs, filepath.Join(dir, name))
 		}
 	}
-	sort.Strings(dbs)
 	return dbs
 }
 
@@ -472,11 +442,19 @@ func bucketKey(ts int64, kind, model, repo string) string {
 }
 
 func bucketKeyWithProvider(ts int64, kind, provider, model, repo string) string {
-	base := strconv.FormatInt(ts, 10) + "|" + kind + "|"
+	var stack [160]byte
+	b := strconv.AppendInt(stack[:0], ts, 10)
+	b = append(b, '|')
+	b = append(b, kind...)
+	b = append(b, '|')
 	if provider != "" {
-		base += provider + "|"
+		b = append(b, provider...)
+		b = append(b, '|')
 	}
-	return base + model + "|" + repo
+	b = append(b, model...)
+	b = append(b, '|')
+	b = append(b, repo...)
+	return string(b)
 }
 
 func (u *UsageTracker) addBucketLocked(ts int64, kind, model, repo string, us TokenUsage) {
@@ -484,8 +462,12 @@ func (u *UsageTracker) addBucketLocked(ts int64, kind, model, repo string, us To
 }
 
 func (u *UsageTracker) addBucketWithProviderLocked(ts int64, kind, provider, model, repo string, us TokenUsage) {
+	_ = u.addBucketOwnedLocked(ts, kind, provider, model, repo, us, false)
+}
+
+func (u *UsageTracker) addBucketOwnedLocked(ts int64, kind, provider, model, repo string, us TokenUsage, takeEst bool) *UsageBucket {
 	if ts <= 0 {
-		return
+		return nil
 	}
 	bts := ts - (ts % usageBucketSec)
 	if model == "" {
@@ -501,11 +483,12 @@ func (u *UsageTracker) addBucketWithProviderLocked(ts int64, kind, provider, mod
 		b = &UsageBucket{TS: bts, Kind: kind, Provider: provider, Model: model, Repo: repo}
 		u.state.Buckets[key] = b
 	}
-	b.Usage.Add(us)
+	b.Usage.addOwned(us, takeEst)
 	u.dirty = true
 	if u.coldCutoff > 0 && bts < u.coldCutoff {
 		u.coldDirty = true
 	}
+	return b
 }
 
 func (u *UsageTracker) recordLimitLocked(lim LocalLimit) {
@@ -698,39 +681,245 @@ type discoveredLogFile struct {
 	auxMtime      int64
 }
 
-func discoverLogFiles(homeDir string, patterns []logPattern) []discoveredLogFile {
-	ompSessions := filepath.Join(homeDir, ".omp", "agent", "sessions")
+func isDirEntryDirFollow(parent string, e os.DirEntry) bool {
+	if e.IsDir() {
+		return true
+	}
+	if e.Type()&os.ModeSymlink != 0 || e.Type() == 0 {
+		info, err := os.Stat(filepath.Join(parent, e.Name()))
+		return err == nil && info.IsDir()
+	}
+	return false
+}
+
+func statDirEntryFollow(parent string, e os.DirEntry) (size, mtimeNS, mtimeUnix int64, ok bool) {
+	if e.IsDir() {
+		return 0, 0, 0, false
+	}
+	typ := e.Type()
+	var info os.FileInfo
+	var err error
+	if typ&os.ModeSymlink == 0 && typ != 0 {
+		if !typ.IsRegular() {
+			return 0, 0, 0, false
+		}
+		info, err = e.Info()
+	} else {
+		info, err = os.Stat(filepath.Join(parent, e.Name()))
+	}
+	if err != nil || info.IsDir() {
+		return 0, 0, 0, false
+	}
+	mt := info.ModTime()
+	return info.Size(), mt.UnixNano(), mt.Unix(), true
+}
+
+func discoverLogFiles(homeDir, claudeDir, codexDir string) []discoveredLogFile {
 	seenFiles := map[string]bool{}
 	var out []discoveredLogFile
-	for _, pat := range patterns {
-		matches, _ := filepath.Glob(pat.glob)
-		for _, path := range matches {
-			if seenFiles[path] || isRemoteOmpMirror(ompSessions, path) {
+	addFile := func(kind, path string, size, mtimeNS, mtimeUnix int64) {
+		if seenFiles[path] {
+			return
+		}
+		seenFiles[path] = true
+		d := discoveredLogFile{
+			kind:      kind,
+			path:      path,
+			size:      size,
+			mtimeNS:   mtimeNS,
+			mtimeUnix: mtimeUnix,
+		}
+		if kind == "grok" {
+			gp := filepath.Join(filepath.Dir(path), "usage.json")
+			if ainfo, err := os.Stat(gp); err == nil {
+				d.grokUsagePath = gp
+				d.auxSize = ainfo.Size()
+				d.auxMtime = ainfo.ModTime().UnixNano()
+			}
+		}
+		out = append(out, d)
+	}
+	addStatPath := func(kind, path string) {
+		info, err := os.Stat(path)
+		if err != nil || info.IsDir() {
+			return
+		}
+		mt := info.ModTime()
+		addFile(kind, path, info.Size(), mt.UnixNano(), mt.Unix())
+	}
+	scanJSONLDir := func(kind, dir string) {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return
+		}
+		for _, e := range entries {
+			if !strings.HasSuffix(e.Name(), ".jsonl") {
 				continue
 			}
-			seenFiles[path] = true
-			info, err := os.Stat(path)
-			if err != nil || info.IsDir() {
-				continue
+			if sz, mns, mu, ok := statDirEntryFollow(dir, e); ok {
+				addFile(kind, filepath.Join(dir, e.Name()), sz, mns, mu)
 			}
-			d := discoveredLogFile{
-				kind:      pat.kind,
-				path:      path,
-				size:      info.Size(),
-				mtimeNS:   info.ModTime().UnixNano(),
-				mtimeUnix: info.ModTime().Unix(),
-			}
-			if pat.kind == "grok" {
-				gp := filepath.Join(filepath.Dir(path), "usage.json")
-				if ainfo, err := os.Stat(gp); err == nil {
-					d.grokUsagePath = gp
-					d.auxSize = ainfo.Size()
-					d.auxMtime = ainfo.ModTime().UnixNano()
-				}
-			}
-			out = append(out, d)
 		}
 	}
+
+	// 1. Claude: <claudeDir>/projects/*/*.jsonl and */*/subagents/*.jsonl (+ ~/.config/claude)
+	claudeRoots := []string{filepath.Join(claudeDir, "projects")}
+	if cfgProj := filepath.Join(homeDir, ".config", "claude", "projects"); filepath.Clean(cfgProj) != filepath.Clean(claudeRoots[0]) {
+		claudeRoots = append(claudeRoots, cfgProj)
+	}
+	for _, projRoot := range claudeRoots {
+		projs, err := os.ReadDir(projRoot)
+		if err != nil {
+			continue
+		}
+		var subagentDirs []string
+		for _, p := range projs {
+			if !isDirEntryDirFollow(projRoot, p) {
+				continue
+			}
+			projDir := filepath.Join(projRoot, p.Name())
+			entries, err := os.ReadDir(projDir)
+			if err != nil {
+				continue
+			}
+			for _, e := range entries {
+				name := e.Name()
+				if strings.HasSuffix(name, ".jsonl") {
+					if sz, mns, mu, ok := statDirEntryFollow(projDir, e); ok {
+						addFile("claude", filepath.Join(projDir, name), sz, mns, mu)
+						continue
+					}
+				}
+				if isDirEntryDirFollow(projDir, e) {
+					subagentDirs = append(subagentDirs, filepath.Join(projDir, name, "subagents"))
+				}
+			}
+		}
+		for _, subDir := range subagentDirs {
+			scanJSONLDir("claude", subDir)
+		}
+	}
+
+	// 2. Codex: <codexDir>/sessions/*/*/*/rollout-*.jsonl
+	codexSess := filepath.Join(codexDir, "sessions")
+	if years, err := os.ReadDir(codexSess); err == nil {
+		for _, y := range years {
+			if !isDirEntryDirFollow(codexSess, y) {
+				continue
+			}
+			yDir := filepath.Join(codexSess, y.Name())
+			months, err := os.ReadDir(yDir)
+			if err != nil {
+				continue
+			}
+			for _, m := range months {
+				if !isDirEntryDirFollow(yDir, m) {
+					continue
+				}
+				mDir := filepath.Join(yDir, m.Name())
+				days, err := os.ReadDir(mDir)
+				if err != nil {
+					continue
+				}
+				for _, d := range days {
+					if !isDirEntryDirFollow(mDir, d) {
+						continue
+					}
+					dDir := filepath.Join(mDir, d.Name())
+					files, err := os.ReadDir(dDir)
+					if err != nil {
+						continue
+					}
+					for _, f := range files {
+						name := f.Name()
+						if strings.HasPrefix(name, "rollout-") && strings.HasSuffix(name, ".jsonl") {
+							if sz, mns, mu, ok := statDirEntryFollow(dDir, f); ok {
+								addFile("codex", filepath.Join(dDir, name), sz, mns, mu)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// 3. Pi: ~/.pi/agent/sessions/*/*.jsonl
+	piSess := filepath.Join(homeDir, ".pi", "agent", "sessions")
+	if dirs, err := os.ReadDir(piSess); err == nil {
+		for _, d := range dirs {
+			if isDirEntryDirFollow(piSess, d) {
+				scanJSONLDir("pi", filepath.Join(piSess, d.Name()))
+			}
+		}
+	}
+
+	// 4. OMP: ~/.omp/agent/sessions/*/*.jsonl and */*/*.jsonl (skipping remote-<host>/)
+	ompSess := filepath.Join(homeDir, ".omp", "agent", "sessions")
+	if dirs, err := os.ReadDir(ompSess); err == nil {
+		for _, d1 := range dirs {
+			if strings.HasPrefix(d1.Name(), "remote-") || !isDirEntryDirFollow(ompSess, d1) {
+				continue
+			}
+			dir1 := filepath.Join(ompSess, d1.Name())
+			entries, err := os.ReadDir(dir1)
+			if err != nil {
+				continue
+			}
+			for _, e := range entries {
+				name := e.Name()
+				if strings.HasSuffix(name, ".jsonl") {
+					if sz, mns, mu, ok := statDirEntryFollow(dir1, e); ok {
+						addFile("pi", filepath.Join(dir1, name), sz, mns, mu)
+						continue
+					}
+				}
+				if isDirEntryDirFollow(dir1, e) {
+					scanJSONLDir("pi", filepath.Join(dir1, name))
+				}
+			}
+		}
+	}
+
+	// 5. Copilot: ~/.copilot/session-state/*/events.jsonl
+	copRoot := filepath.Join(homeDir, ".copilot", "session-state")
+	if dirs, err := os.ReadDir(copRoot); err == nil {
+		for _, d := range dirs {
+			if isDirEntryDirFollow(copRoot, d) {
+				addStatPath("copilot", filepath.Join(copRoot, d.Name(), "events.jsonl"))
+			}
+		}
+	}
+
+	// 6. Agy: ~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript_full.jsonl
+	agyRoot := filepath.Join(homeDir, ".gemini", "antigravity-cli", "brain")
+	if dirs, err := os.ReadDir(agyRoot); err == nil {
+		for _, d := range dirs {
+			if isDirEntryDirFollow(agyRoot, d) {
+				addStatPath("agy", filepath.Join(agyRoot, d.Name(), ".system_generated", "logs", "transcript_full.jsonl"))
+			}
+		}
+	}
+
+	// 7. Grok: ~/.grok/sessions/*/*/events.jsonl
+	grokRoot := filepath.Join(homeDir, ".grok", "sessions")
+	if d1s, err := os.ReadDir(grokRoot); err == nil {
+		for _, d1 := range d1s {
+			if !isDirEntryDirFollow(grokRoot, d1) {
+				continue
+			}
+			p1 := filepath.Join(grokRoot, d1.Name())
+			d2s, err := os.ReadDir(p1)
+			if err != nil {
+				continue
+			}
+			for _, d2 := range d2s {
+				if isDirEntryDirFollow(p1, d2) {
+					addStatPath("grok", filepath.Join(p1, d2.Name(), "events.jsonl"))
+				}
+			}
+		}
+	}
+
 	return out
 }
 
@@ -1021,6 +1210,73 @@ func (u *UsageTracker) applyProviderBackfillLocked(data providerBackfillData) {
 	}
 }
 
+type surfacePresence struct {
+	vscode  bool
+	gemini  bool
+	cursor  bool
+	extra   bool
+	desktop bool
+	dsh     bool
+}
+
+func dirOrFileExists(p string) bool {
+	_, err := os.Stat(p)
+	return err == nil
+}
+
+func (u *UsageTracker) probeSurfacePresence(home string) surfacePresence {
+	var out surfacePresence
+
+	var xdgConfig, appData string
+	if realHome := homeDir(); home == "" || filepath.Clean(home) == filepath.Clean(realHome) {
+		xdgConfig = os.Getenv("XDG_CONFIG_HOME")
+		appData = os.Getenv("APPDATA")
+	}
+	for _, udir := range vscodeUserDirs(runtime.GOOS, home, xdgConfig, appData) {
+		if dirOrFileExists(udir) {
+			out.vscode = true
+			break
+		}
+	}
+
+	out.gemini = dirOrFileExists(filepath.Join(geminiDir(home), "tmp"))
+
+	out.cursor = dirOrFileExists(filepath.Join(home, ".cursor")) ||
+		dirOrFileExists(cursorTokscaleCacheDir(home)) ||
+		len(cursorStateDBPaths(home)) > 0
+
+	if dirOrFileExists(filepath.Join(home, ".grok", "agent-host", "sessions")) ||
+		dirOrFileExists(filepath.Join(home, ".grok", "agent-host-daemon", "sessions")) {
+		out.extra = true
+	} else {
+		for _, dir := range u.ampDataDirs() {
+			if dirOrFileExists(filepath.Join(dir, "threads")) {
+				out.extra = true
+				break
+			}
+		}
+		if !out.extra {
+			if v := strings.TrimSpace(os.Getenv("HERMES_HOME")); v != "" {
+				for _, part := range filepath.SplitList(v) {
+					if p := strings.TrimSpace(part); p != "" && dirOrFileExists(expandUser(p)) {
+						out.extra = true
+						break
+					}
+				}
+			} else if dirOrFileExists(filepath.Join(home, ".hermes")) {
+				out.extra = true
+			}
+		}
+	}
+
+	out.desktop = len(desktopClaudeDataDirs(home)) > 0 ||
+		dirOrFileExists(filepath.Join(home, ".gemini", "antigravity", "brain")) ||
+		dirOrFileExists(filepath.Join(home, ".gemini", "antigravity-ide", "brain"))
+
+	out.dsh = dirOrFileExists(filepath.Join(u.dshHome(), "sessions"))
+	return out
+}
+
 type surfaceStage struct {
 	tracker       *UsageTracker
 	origFileKeys  map[string]struct{}
@@ -1100,7 +1356,7 @@ func (u *UsageTracker) mergeSurfaceStageLocked(stage surfaceStage) {
 			continue
 		}
 		if existing := u.state.Buckets[k]; existing != nil {
-			existing.Usage.Add(b.Usage)
+			existing.Usage.addOwned(b.Usage, true)
 		} else {
 			u.state.Buckets[k] = b
 		}
@@ -1155,7 +1411,7 @@ func (u *UsageTracker) Scan(now int64) {
 	homeDir := u.opts.HomeDir
 	retention := u.opts.Retention
 	prices := u.prices
-	patterns := u.logPatterns()
+	claudeDir, codexDir := u.resolveClaudeCodexDirs()
 	ocDBPaths := u.openCodeDBs()
 	prevMetaCached := u.agyMetaCached
 	prevMetaKey := u.agyMetaKey
@@ -1165,7 +1421,8 @@ func (u *UsageTracker) Scan(now int64) {
 	cutoff := now - int64(retention)*86400
 
 	// Phase 0b (outside u.mu): Load agy metadata only when history.jsonl or
-	// conversation_summaries.db(+wal) changed, and discover log files + OpenCode DBs.
+	// conversation_summaries.db(+wal) changed, discover log files + OpenCode DBs,
+	// and probe which optional surface directories exist on disk.
 	curMetaKey := statAgyMetaKey(homeDir)
 	agyMeta := prevMetaData
 	agyMetaUpdated := false
@@ -1173,8 +1430,9 @@ func (u *UsageTracker) Scan(now int64) {
 		agyMeta = loadAgyMetadata(homeDir)
 		agyMetaUpdated = true
 	}
-	discovered := discoverLogFiles(homeDir, patterns)
+	discovered := discoverLogFiles(homeDir, claudeDir, codexDir)
 	ocStats := statOpenCodeDBs(ocDBPaths)
+	surfaces := u.probeSurfacePresence(homeDir)
 
 	// Phase 1 (brief lock): Prepare changed file tasks and OpenCode scan jobs.
 	u.mu.Lock()
@@ -1329,12 +1587,34 @@ func (u *UsageTracker) Scan(now int64) {
 		}
 	}
 
-	stageVSCode := u.newSurfaceStageLocked(func(k string) bool { return k == "vscode-copilot" }, "", false, false)
-	stageGemini := u.newSurfaceStageLocked(func(k string) bool { return k == "gemini" }, "", true, false)
-	stageCursor := u.newSurfaceStageLocked(func(k string) bool { return k == "cursor" || k == "cursor-agent" }, "cursor", true, false)
-	stageExtra := u.newSurfaceStageLocked(func(k string) bool { return k == "grok" || k == "amp" || k == "hermes" }, "hermes:", false, false)
-	stageDesktop := u.newSurfaceStageLocked(func(k string) bool { return k == "claude" || k == "agy" }, "", true, true)
-	stageDSH := u.newSurfaceStageLocked(func(k string) bool { return k == dshKind }, "", false, false)
+	var (
+		hasVSCode, hasGemini, hasCursor, hasExtra, hasDesktop, hasDSH             bool
+		stageVSCode, stageGemini, stageCursor, stageExtra, stageDesktop, stageDSH surfaceStage
+	)
+	hasVSCode = surfaces.vscode
+	hasGemini = surfaces.gemini
+	hasCursor = surfaces.cursor
+	hasExtra = surfaces.extra
+	hasDesktop = surfaces.desktop
+	hasDSH = surfaces.dsh
+	if hasVSCode {
+		stageVSCode = u.newSurfaceStageLocked(func(k string) bool { return k == "vscode-copilot" }, "", false, false)
+	}
+	if hasGemini {
+		stageGemini = u.newSurfaceStageLocked(func(k string) bool { return k == "gemini" }, "", true, false)
+	}
+	if hasCursor {
+		stageCursor = u.newSurfaceStageLocked(func(k string) bool { return k == "cursor" || k == "cursor-agent" }, "cursor", true, false)
+	}
+	if hasExtra {
+		stageExtra = u.newSurfaceStageLocked(func(k string) bool { return k == "grok" || k == "amp" || k == "hermes" }, "hermes:", false, false)
+	}
+	if hasDesktop {
+		stageDesktop = u.newSurfaceStageLocked(func(k string) bool { return k == "claude" || k == "agy" }, "", true, true)
+	}
+	if hasDSH {
+		stageDSH = u.newSurfaceStageLocked(func(k string) bool { return k == dshKind }, "", false, false)
+	}
 	u.mu.Unlock()
 
 	// Phase 2b (outside u.mu): Run disjoint surface scanners in parallel.
@@ -1342,29 +1622,44 @@ func (u *UsageTracker) Scan(now int64) {
 	// goroutine so sqlite3RunFn is never invoked concurrently across goroutines,
 	// while file-only surfaces (VS Code, Gemini, Desktop, DSH) run in parallel.
 	var swg sync.WaitGroup
-	swg.Add(4)
-	go func() {
-		defer restoreTerminalOnPanic()
-		defer swg.Done()
-		stageVSCode.tracker.scanVSCodeCopilotLocked(cutoff)
-	}()
-	go func() {
-		defer restoreTerminalOnPanic()
-		defer swg.Done()
-		stageGemini.tracker.scanGeminiCLILocked(cutoff)
-	}()
-	go func() {
-		defer restoreTerminalOnPanic()
-		defer swg.Done()
-		stageDesktop.tracker.scanDesktopAppsLocked(cutoff)
-	}()
-	go func() {
-		defer restoreTerminalOnPanic()
-		defer swg.Done()
-		stageDSH.tracker.scanDSHLocked(cutoff, now)
-	}()
-	stageCursor.tracker.scanCursorLocked(cutoff)
-	stageExtra.tracker.scanExtraAgentsLocked(cutoff)
+	if hasVSCode {
+		swg.Add(1)
+		go func() {
+			defer restoreTerminalOnPanic()
+			defer swg.Done()
+			stageVSCode.tracker.scanVSCodeCopilotLocked(cutoff)
+		}()
+	}
+	if hasGemini {
+		swg.Add(1)
+		go func() {
+			defer restoreTerminalOnPanic()
+			defer swg.Done()
+			stageGemini.tracker.scanGeminiCLILocked(cutoff)
+		}()
+	}
+	if hasDesktop {
+		swg.Add(1)
+		go func() {
+			defer restoreTerminalOnPanic()
+			defer swg.Done()
+			stageDesktop.tracker.scanDesktopAppsLocked(cutoff)
+		}()
+	}
+	if hasDSH {
+		swg.Add(1)
+		go func() {
+			defer restoreTerminalOnPanic()
+			defer swg.Done()
+			stageDSH.tracker.scanDSHLocked(cutoff, now)
+		}()
+	}
+	if hasCursor {
+		stageCursor.tracker.scanCursorLocked(cutoff)
+	}
+	if hasExtra {
+		stageExtra.tracker.scanExtraAgentsLocked(cutoff)
+	}
 	swg.Wait()
 
 	var backfill providerBackfillData
@@ -1393,12 +1688,24 @@ func (u *UsageTracker) Scan(now int64) {
 	var saveRollup UsageRollup
 	wantSaveRollup := false
 	u.mu.Lock()
-	u.mergeSurfaceStageLocked(stageVSCode)
-	u.mergeSurfaceStageLocked(stageGemini)
-	u.mergeSurfaceStageLocked(stageCursor)
-	u.mergeSurfaceStageLocked(stageExtra)
-	u.mergeSurfaceStageLocked(stageDesktop)
-	u.mergeSurfaceStageLocked(stageDSH)
+	if hasVSCode {
+		u.mergeSurfaceStageLocked(stageVSCode)
+	}
+	if hasGemini {
+		u.mergeSurfaceStageLocked(stageGemini)
+	}
+	if hasCursor {
+		u.mergeSurfaceStageLocked(stageCursor)
+	}
+	if hasExtra {
+		u.mergeSurfaceStageLocked(stageExtra)
+	}
+	if hasDesktop {
+		u.mergeSurfaceStageLocked(stageDesktop)
+	}
+	if hasDSH {
+		u.mergeSurfaceStageLocked(stageDSH)
+	}
 
 	u.applyAgyMetadataLocked(agyMeta)
 	// Re-apply price catalog if stageDSH just calibrated empirical OpenRouter rates.
@@ -1774,12 +2081,23 @@ func (u *UsageTracker) applyFileScanResultLocked(res fileScanResult, cutoff int6
 	u.dirty = true
 
 	repo := repoLabel(tf.Ctx.Cwd)
+	sumOwned := res.out.sumOwned
+	var (
+		lastBTS    int64
+		lastEvProv string
+		lastModel  string
+		lastBucket *UsageBucket
+	)
 	for _, ev := range res.out.Events {
 		if ev.DedupeKey != "" {
 			if !u.state.Seen.First(ev.DedupeKey, ev.TS) {
 				continue
 			}
-			tf.Ctx.Sum.Add(ev.Usage)
+			if !sumOwned {
+				tf.Ctx.Sum = cloneTokenUsageWithEst(tf.Ctx.Sum)
+				sumOwned = true
+			}
+			tf.Ctx.Sum.addOwned(ev.Usage, false)
 			updateSpan(&tf.Ctx, ev.TS)
 		}
 		ts := ev.TS
@@ -1787,7 +2105,23 @@ func (u *UsageTracker) applyFileScanResultLocked(res fileScanResult, cutoff int6
 			ts = task.mtimeUnix
 		}
 		if ts >= cutoff {
-			u.addBucketWithProviderLocked(ts, task.kind, ev.Provider, ev.Model, repo, ev.Usage)
+			bts := ts - (ts % usageBucketSec)
+			model := ev.Model
+			if model == "" {
+				model = "unknown"
+			}
+			if lastBucket != nil && bts == lastBTS && ev.Provider == lastEvProv && model == lastModel {
+				lastBucket.Usage.addOwned(ev.Usage, true)
+				u.dirty = true
+				if u.coldCutoff > 0 && bts < u.coldCutoff {
+					u.coldDirty = true
+				}
+			} else {
+				lastBucket = u.addBucketOwnedLocked(ts, task.kind, ev.Provider, model, repo, ev.Usage, true)
+				lastBTS = bts
+				lastEvProv = ev.Provider
+				lastModel = model
+			}
 		}
 	}
 	for _, lim := range res.out.Limits {

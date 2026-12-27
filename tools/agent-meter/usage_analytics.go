@@ -1786,6 +1786,21 @@ func claimWalkBudget(rem *atomic.Int64, want int64) int64 {
 	}
 }
 
+func statWalkEntrySize(dirFD int, e os.DirEntry) (int64, bool) {
+	sz, isReg, ok := statWalkEntry(dirFD, e)
+	if !ok {
+		info, err := e.Info()
+		if err != nil || !info.Mode().IsRegular() {
+			return 0, false
+		}
+		return info.Size(), true
+	}
+	if !isReg {
+		return 0, false
+	}
+	return sz, true
+}
+
 // runRound walks up to budget additional regular files for st using parallel
 // non-following os.ReadDir workers bounded by sem.
 func (st *dirWalkState) runRound(budget int64, sem chan struct{}) int64 {
@@ -1840,6 +1855,7 @@ func (st *dirWalkState) runRound(budget int64, sem chan struct{}) int64 {
 	var walkDir func(startDir string)
 	walkDir = func(startDir string) {
 		stack := []string{startDir}
+		var subdirs []string
 		for len(stack) > 0 {
 			n := len(stack) - 1
 			dir := stack[n]
@@ -1858,11 +1874,13 @@ func (st *dirWalkState) runRound(budget int64, sem chan struct{}) int64 {
 				continue
 			}
 			entries, err := f.ReadDir(-1)
-			_ = f.Close()
 			if err != nil && len(entries) == 0 {
+				_ = f.Close()
 				continue
 			}
-			var subdirs []string
+			dirFD := int(f.Fd())
+			subdirs = subdirs[:0]
+			var earlyPending []string
 			// Fast path: when budget covers all entries in this directory, stat
 			// regular files inline without allocating an intermediate regEntries slice.
 			preClaim := int(claimWalkBudget(&st.budget, int64(len(entries))))
@@ -1880,13 +1898,13 @@ func (st *dirWalkState) runRound(budget int64, sem chan struct{}) int64 {
 						continue
 					}
 					if typ.IsRegular() || typ == 0 {
-						info, ierr := e.Info()
-						if ierr != nil || !info.Mode().IsRegular() {
+						sz, ok := statWalkEntrySize(dirFD, e)
+						if !ok {
 							refund++
 							continue
 						}
 						locFiles++
-						locBytes += info.Size()
+						locBytes += sz
 					} else {
 						refund++
 					}
@@ -1922,13 +1940,13 @@ func (st *dirWalkState) runRound(budget int64, sem chan struct{}) int64 {
 					claimed := int(claimWalkBudget(&st.budget, int64(len(regEntries))))
 					var locBytes, locFiles, refund int64
 					for _, e := range regEntries[:claimed] {
-						info, ierr := e.Info()
-						if ierr != nil || !info.Mode().IsRegular() {
+						sz, ok := statWalkEntrySize(dirFD, e)
+						if !ok {
 							refund++
 							continue
 						}
 						locFiles++
-						locBytes += info.Size()
+						locBytes += sz
 					}
 					if refund > 0 {
 						st.budget.Add(refund)
@@ -1938,18 +1956,21 @@ func (st *dirWalkState) runRound(budget int64, sem chan struct{}) int64 {
 						st.bytes.Add(locBytes)
 					}
 					if claimed < len(regEntries) {
-						left := make([]string, 0, len(regEntries)-claimed)
+						earlyPending = make([]string, 0, len(regEntries)-claimed)
 						for _, e := range regEntries[claimed:] {
-							left = append(left, filepath.Join(dir, e.Name()))
+							earlyPending = append(earlyPending, filepath.Join(dir, e.Name()))
 						}
-						st.mu.Lock()
-						st.pendingFiles = append(st.pendingFiles, left...)
-						st.pendingDirs = append(st.pendingDirs, subdirs...)
-						st.pendingDirs = append(st.pendingDirs, stack...)
-						st.mu.Unlock()
-						return
 					}
 				}
+			}
+			_ = f.Close()
+			if len(earlyPending) > 0 {
+				st.mu.Lock()
+				st.pendingFiles = append(st.pendingFiles, earlyPending...)
+				st.pendingDirs = append(st.pendingDirs, subdirs...)
+				st.pendingDirs = append(st.pendingDirs, stack...)
+				st.mu.Unlock()
+				return
 			}
 
 			if len(subdirs) == 0 {

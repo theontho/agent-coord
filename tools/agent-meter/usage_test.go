@@ -737,3 +737,101 @@ func TestParseAgyLineLastIDsBoundedAndDedup(t *testing.T) {
 	assertEq(t, len(out.Events), totalUnique)
 	assertEq(t, len(ctx.LastIDs), agyMaxLastIDs)
 }
+
+func TestDiscoverLogFilesJSONLDirsAndClaudeParentFirstOrder(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	claudeDir := filepath.Join(home, ".claude")
+	codexDir := filepath.Join(home, ".codex")
+	now := int64(1797200000)
+	tsISO := "2026-12-13T21:00:00Z"
+
+	mustWrite := func(rel, body string) string {
+		p := filepath.Join(home, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	// 1. Claude: "session" sorts lexicographically before "session.jsonl", and
+	// "a-proj" sorts before "z-proj". All top-level *.jsonl files for the Claude
+	// root must be discovered before any */subagents/*.jsonl file.
+	subAgentPath := mustWrite(".claude/projects/a-proj/session/subagents/agent.jsonl",
+		`{"type":"assistant","sessionId":"sub-1","cwd":"/src/app","timestamp":"`+tsISO+`","requestId":"r-shared","message":{"id":"m-shared","model":"claude-opus-5-5","stop_reason":"end_turn","usage":{"input_tokens":9000,"output_tokens":500}}}`+"\n"+
+			`{"type":"assistant","sessionId":"sub-1","cwd":"/src/app","timestamp":"`+tsISO+`","requestId":"r-sub","message":{"id":"m-sub","model":"claude-opus-5-5","stop_reason":"end_turn","usage":{"input_tokens":100,"output_tokens":50}}}`+"\n")
+	parentPath := mustWrite(".claude/projects/a-proj/session.jsonl",
+		`{"type":"assistant","sessionId":"parent-1","cwd":"/src/app","timestamp":"`+tsISO+`","requestId":"r-shared","message":{"id":"m-shared","model":"claude-opus-5-5","stop_reason":"end_turn","usage":{"input_tokens":1000,"output_tokens":200}}}`+"\n")
+	otherTopPath := mustWrite(".claude/projects/z-proj/top.jsonl",
+		`{"type":"assistant","sessionId":"top-z","cwd":"/src/app","timestamp":"`+tsISO+`","requestId":"r-top","message":{"id":"m-top","model":"claude-opus-5-5","stop_reason":"end_turn","usage":{"input_tokens":50,"output_tokens":10}}}`+"\n")
+
+	// 2. Claude directory whose own name ends in ".jsonl" must still traverse subagents/.
+	claudeJSONLDirAgent := mustWrite(".claude/projects/a-proj/dir-named.jsonl/subagents/agent2.jsonl",
+		`{"type":"assistant","sessionId":"sub-2","cwd":"/src/app","timestamp":"`+tsISO+`","requestId":"r-dir","message":{"id":"m-dir","model":"claude-opus-5-5","stop_reason":"end_turn","usage":{"input_tokens":300,"output_tokens":40}}}`+"\n")
+
+	// 3. OMP second-level directory whose name ends in ".jsonl" must reach scanJSONLDir.
+	ompJSONLDirSession := mustWrite(".omp/agent/sessions/local/group.jsonl/session.jsonl",
+		`{"type":"session","id":"omp-1","cwd":"/src/omp"}`+"\n"+
+			`{"type":"message","timestamp":"`+tsISO+`","message":{"role":"assistant","model":"claude-sonnet-5-5","stopReason":"stop","usage":{"input":400,"output":60,"cost":{"total":0.01}}}}`+"\n")
+
+	discovered := discoverLogFiles(home, claudeDir, codexDir)
+	indexOf := make(map[string]int, len(discovered))
+	kindOf := make(map[string]string, len(discovered))
+	for i, d := range discovered {
+		indexOf[d.path] = i
+		kindOf[d.path] = d.kind
+	}
+
+	for _, want := range []struct {
+		path string
+		kind string
+	}{
+		{parentPath, "claude"},
+		{otherTopPath, "claude"},
+		{subAgentPath, "claude"},
+		{claudeJSONLDirAgent, "claude"},
+		{ompJSONLDirSession, "pi"},
+	} {
+		if gotKind, ok := kindOf[want.path]; !ok || gotKind != want.kind {
+			t.Fatalf("discovered[%q] = (%q, %v), want (%q, true); all=%+v", want.path, gotKind, ok, want.kind, discovered)
+		}
+	}
+
+	if indexOf[parentPath] >= indexOf[subAgentPath] {
+		t.Fatalf("expected parent %q (idx %d) before subagent %q (idx %d)", parentPath, indexOf[parentPath], subAgentPath, indexOf[subAgentPath])
+	}
+	if indexOf[otherTopPath] >= indexOf[subAgentPath] {
+		t.Fatalf("expected top-level %q (idx %d) in later project dir before subagent %q (idx %d)", otherTopPath, indexOf[otherTopPath], subAgentPath, indexOf[subAgentPath])
+	}
+	if indexOf[otherTopPath] >= indexOf[claudeJSONLDirAgent] {
+		t.Fatalf("expected top-level %q (idx %d) before .jsonl-dir subagent %q (idx %d)", otherTopPath, indexOf[otherTopPath], claudeJSONLDirAgent, indexOf[claudeJSONLDirAgent])
+	}
+
+	// End-to-end scan confirms parent-first response deduplication and inclusion
+	// of .jsonl-named subdirectories in both Claude and OMP.
+	tr := newUsageTracker(UsageOptions{
+		StatePath:   filepath.Join(home, "state", "usage.json"),
+		HomeDir:     home,
+		ClaudeDir:   claudeDir,
+		CodexDir:    codexDir,
+		OpenCodeDir: filepath.Join(home, "no-opencode"),
+	})
+	tr.Scan(now)
+
+	rep := tr.Query(7*86400, "agent", "", true, now)
+	byKey := map[string]UsageRow{}
+	for _, r := range rep.Rows {
+		byKey[r.Key] = r
+	}
+	// Claude: parent (1000+200) + sub-only (100+50) + z-proj top (50+10) + dir-named.jsonl subagent (300+40).
+	// Shared response m-shared/r-shared must be attributed to parent (1000/200), not subagent (9000/500).
+	assertEq(t, byKey["claude"].Input, int64(1450))
+	assertEq(t, byKey["claude"].Output, int64(300))
+	// OMP (recorded under "pi"): group.jsonl/session.jsonl (400+60).
+	assertEq(t, byKey["pi"].Input, int64(400))
+	assertEq(t, byKey["pi"].Output, int64(60))
+}

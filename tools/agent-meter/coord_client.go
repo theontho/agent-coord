@@ -74,7 +74,11 @@ func callCoord(request map[string]any, socketPath string, retry float64, _ bool)
 		if windows {
 			return nil, fail("agent-meter: daemon socket unavailable on Windows")
 		}
-		return rawCallCoord(request, meterSocketPath())
+		sock := meterSocketPath()
+		if _, err := os.Stat(sock); err != nil {
+			return nil, fail("agent-meter: the service isn't reachable (%v)", err)
+		}
+		return rawCallCoord(request, sock)
 	}
 	deadline := time.Now().Add(time.Duration(retry * float64(time.Second)))
 	for {

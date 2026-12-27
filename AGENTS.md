@@ -26,3 +26,9 @@
   `machines.toml` exists at the repository root, build and deploy dev binaries
   to every configured machine with `scripts/dev-deploy agent-coord` for fast
   live testing (see `machines.example.toml`).
+- **Compute-efficient local workflow**: do not wrap routine `go test`,
+  `go vet`, or `go build` runs in `agent-coord run` leases when unneeded (reserve
+  leases for heavy/long jobs); iterate with targeted `go test -run <Pattern> .`
+  before running the full `go test ./...` suite; and prefer
+  `agent-quota --cached` when a cached quota snapshot suffices instead of
+  triggering live network probes.
