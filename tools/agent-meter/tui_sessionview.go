@@ -437,6 +437,7 @@ type sessionBucketProbe struct {
 
 type sessionTrackerFingerprint struct {
 	statePtr    *UsageState
+	stateRev    uint64
 	lastScan    int64
 	dirty       bool
 	fileCount   int
@@ -479,6 +480,7 @@ func sessionTrackedFileBounds(tf *TrackedFile) (firstTS, lastTS int64) {
 func makeSessionTrackerFingerprint(tr *UsageTracker) sessionTrackerFingerprint {
 	fp := sessionTrackerFingerprint{
 		statePtr: tr.state,
+		stateRev: tr.stateRev,
 		lastScan: tr.lastScan,
 		dirty:    tr.dirty,
 	}
@@ -1197,6 +1199,7 @@ func buildSessionTimeSeriesInternal(ctx context.Context, tr *UsageTracker, sess 
 					return out, false
 				}
 				out.SSHTarget = sshTarget
+				callerCtx := ctx
 				if ctx == nil {
 					var cancel context.CancelFunc
 					ctx, cancel = context.WithTimeout(context.Background(), remoteBedsideFetchTimeout)
@@ -1208,7 +1211,9 @@ func buildSessionTimeSeriesInternal(ctx context.Context, tr *UsageTracker, sess 
 				}
 				hist, remoteInfo, err = remoteBedsideHistoryQueryFn(ctx, sshTarget, startTS, endTS+1, step, metrics)
 				if err != nil {
-					remoteBedsideErrCachePut(sess.Host, "session", sshTarget, err)
+					if callerCtx == nil || callerCtx.Err() == nil {
+						remoteBedsideErrCachePut(sess.Host, "session", sshTarget, err)
+					}
 					out.HostErr = err.Error()
 					return out, false
 				}

@@ -541,6 +541,35 @@ func Test10WHW3_RedactJobAssocRowsEquivalenceAndIsolation(t *testing.T) {
 	if rows[0].Session.Session != origFirstSessID || rows[1].Subagent.Session != origFirstSubID {
 		t.Fatalf("input rows mutated: sess=%q sub=%q", rows[0].Session.Session, rows[1].Subagent.Session)
 	}
+
+	// Nil vs non-nil empty slice equivalence (Subagents, CoordJobs, LinkedPRs).
+	nilSess := LinkedSession{
+		Host: "mac-work", Kind: "claude", Session: "empty-shape-sess",
+		Repo: "agent-coord", FirstTS: baseTS, LastTS: baseTS + 60,
+	}
+	emptySliceSess := nilSess
+	emptySliceSess.Subagents = []LinkedSubagent{}
+	emptySliceSess.CoordJobs = []LinkedCoordJob{}
+	emptySliceSess.LinkedPRs = []string{}
+	shapeRows := []TuiJobAssocRow{
+		{Session: nilSess, MatchKind: "direct"},
+		{Session: emptySliceSess, MatchKind: "direct"},
+		{Session: emptySliceSess, MatchKind: "overlap"},
+		{Session: nilSess, MatchKind: "overlap"},
+	}
+	for _, level := range []int{1, 2} {
+		gotShape := redactJobAssocRows(shapeRows, newTuiPrivacyRedactor(level))
+		refShape := referenceRedactJobAssocRows(shapeRows, newTuiPrivacyRedactor(level))
+		if !reflect.DeepEqual(gotShape, refShape) {
+			t.Fatalf("privacy=%d nil vs empty slice shape mismatch:\ngot:  %+v\nwant: %+v", level, gotShape, refShape)
+		}
+		if gotShape[0].Session.Subagents != nil || gotShape[0].Session.CoordJobs != nil || gotShape[0].Session.LinkedPRs != nil {
+			t.Fatalf("privacy=%d row 0 lost nil slice shape", level)
+		}
+		if gotShape[1].Session.Subagents == nil || gotShape[1].Session.CoordJobs == nil || gotShape[1].Session.LinkedPRs == nil {
+			t.Fatalf("privacy=%d row 1 lost non-nil empty slice shape", level)
+		}
+	}
 }
 
 func Test10WHW3_BuildSessionTimeSeries_EdgeWindowsCorruptAndMutations(t *testing.T) {
@@ -935,6 +964,59 @@ func Test10WHW3_RemoteBedside_NegativeCacheBackoffRecoveryAndBadConditions(t *te
 		}(g)
 	}
 	wg.Wait()
+
+	// 8. Expired caller deadline or context.DeadlineExceeded must NEVER poison the negative cache
+	// (including when formatRemoteBedsideError discards context.DeadlineExceeded identity).
+	clearRemoteBedsideCache()
+	calls.Store(0)
+	var returnFormattedTimeout atomic.Bool
+	remoteBedsideHistoryQueryFn = func(ctx context.Context, sshTarget string, start, _ int64, step uint32, _ []string) (*BedsideHistory, BedsideInfo, error) {
+		calls.Add(1)
+		if ctx.Err() != nil {
+			if returnFormattedTimeout.Load() {
+				// Simulate formatRemoteBedsideError turning DeadlineExceeded into a plain error.
+				return nil, BedsideInfo{}, fmt.Errorf("remote bedside timeout (%s)", sshTarget)
+			}
+			return nil, BedsideInfo{}, ctx.Err()
+		}
+		if mode.Load() == 1 {
+			return nil, BedsideInfo{}, context.DeadlineExceeded
+		}
+		return &BedsideHistory{
+			Start: start, Step: max(uint32(1), step), NB: 2, Tier: "1s",
+			Series: []BedsideHistorySeries{
+				{Name: "cpu", Scale: 10, Buckets: []BedsideHistoryBucket{{Valid: true, Avg: 40}, {Valid: true, Avg: 50}}},
+			},
+		}, BedsideInfo{Host: sshTarget, Cores: 8}, nil
+	}
+
+	// 8a. Direct context.DeadlineExceeded error is not cached (Job + Session).
+	mode.Store(1)
+	_ = FetchJobTimeSeriesWithPeers(context.Background(), job, 80, 0, 0, peers)
+	_ = BuildSessionTimeSeriesWithPeers(context.Background(), nil, sess, 80, 0, 0, peers)
+	mode.Store(2)
+	jHealthy := FetchJobTimeSeriesWithPeers(context.Background(), job, 80, 0, 0, peers)
+	sHealthy := BuildSessionTimeSeriesWithPeers(context.Background(), nil, sess, 80, 0, 0, peers)
+	if jHealthy.Err != "" || !near(jHealthy.CPUMax, 4.0) || sHealthy.HostErr != "" || !sHealthy.HasHostTelemetry {
+		t.Fatalf("direct DeadlineExceeded poisoned cache: job=%+v sess=%+v", jHealthy, sHealthy)
+	}
+
+	// 8b. Expired caller deadline with formatRemoteBedsideError-style error is not cached (Job + Session).
+	clearRemoteBedsideCache()
+	returnFormattedTimeout.Store(true)
+	expiredCtx, cancelExpired := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancelExpired()
+	jExp := FetchJobTimeSeriesWithPeers(expiredCtx, job, 80, 0, 0, peers)
+	sExp := BuildSessionTimeSeriesWithPeers(expiredCtx, nil, sess, 80, 0, 0, peers)
+	if jExp.Err == "" || sExp.HostErr == "" {
+		t.Fatalf("expected timeout error on expired ctx: job=%+v sess=%+v", jExp, sExp)
+	}
+	mode.Store(2)
+	jFresh := FetchJobTimeSeriesWithPeers(context.Background(), job, 80, 0, 0, peers)
+	sFresh := BuildSessionTimeSeriesWithPeers(context.Background(), nil, sess, 80, 0, 0, peers)
+	if jFresh.Err != "" || !near(jFresh.CPUMax, 4.0) || sFresh.HostErr != "" || !sFresh.HasHostTelemetry {
+		t.Fatalf("expired caller deadline poisoned cache: job=%+v sess=%+v", jFresh, sFresh)
+	}
 }
 
 func Test10WHW3_BuildSessionTimeSeries_InPlaceDriftAndBinEquivalence(t *testing.T) {
@@ -1049,6 +1131,53 @@ func Test10WHW3_BuildSessionTimeSeries_InPlaceDriftAndBinEquivalence(t *testing.
 	sessionTrackerIndexMu.Unlock()
 	if cachedCount > sessionTrackerIndexMaxCached {
 		t.Fatalf("side-index cache exceeded cap: %d > %d", cachedCount, sessionTrackerIndexMaxCached)
+	}
+
+	// 4. Tracker stateRev invalidates index when an unsampled bucket or file enters the window
+	// via UsageTracker mutations (even if len(Files) or sampled probes don't catch it).
+	trMut := make10WHW3LargeTracker(baseTS, 120, 400, "agent-coord", "claude", true)
+	unscaledSess := LinkedSession{
+		Kind: "claude", Session: "unscaled-sess", Repo: "agent-coord",
+		FirstTS: baseTS, LastTS: baseTS + 7200,
+	}
+	sUnscaledBefore := BuildSessionTimeSeries(context.Background(), trMut, unscaledSess, 96, 8, 16*GiB)
+	if sUnscaledBefore.Source != "usage-buckets" {
+		t.Fatalf("expected usage-buckets on warm tracker, got %q", sUnscaledBefore.Source)
+	}
+	trMut.mu.Lock()
+	trMut.addBucketLocked(baseTS+900, "claude", "claude-opus-4-6", "agent-coord", TokenUsage{Input: 900_000, Turns: 1})
+	trMut.mu.Unlock()
+	sUnscaledAfter := BuildSessionTimeSeries(context.Background(), trMut, unscaledSess, 96, 8, 16*GiB)
+	if sUnscaledAfter.TotalTokens <= sUnscaledBefore.TotalTokens {
+		t.Fatalf("expected addBucketLocked to invalidate index: before=%d after=%d",
+			sUnscaledBefore.TotalTokens, sUnscaledAfter.TotalTokens)
+	}
+	// Update an existing file into the session window via applyFileScanResultLocked (map length unchanged).
+	var replacePath string
+	trMut.mu.Lock()
+	for p, tf := range trMut.state.Files {
+		if tf != nil && tf.Kind == "claude" && tf.Ctx.LastTS < baseTS-86400 {
+			replacePath = p
+			break
+		}
+	}
+	if replacePath == "" {
+		trMut.mu.Unlock()
+		t.Fatal("expected an older claude tracked file in fixture")
+	}
+	trMut.applyFileScanResultLocked(fileScanResult{
+		task: fileScanTask{kind: "claude", path: replacePath, size: 123, mtimeNS: (baseTS + 1200) * 1e9, mtimeUnix: baseTS + 1200},
+		ctx: ParseCtx{
+			Session: "moved-sibling-sess",
+			Cwd:     "/Users/alice/src/agent-coord",
+			FirstTS: baseTS + 300,
+			LastTS:  baseTS + 1200,
+		},
+	}, baseTS-365*86400)
+	trMut.mu.Unlock()
+	sSiblingMoved := BuildSessionTimeSeries(context.Background(), trMut, unscaledSess, 96, 8, 16*GiB)
+	if sSiblingMoved.Source != "session-tree" {
+		t.Fatalf("expected index invalidation when file moved into window via applyFileScanResultLocked, got %q", sSiblingMoved.Source)
 	}
 }
 

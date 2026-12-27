@@ -798,6 +798,7 @@ func (u *UsageTracker) scanGeminiJSONLLocked(
 	tf.MtimeNS = info.ModTime().UnixNano()
 	tf.Ctx = ctx
 	u.dirty = true
+	u.bumpStateRevLocked()
 
 	repo := repoLabel(ctx.Cwd)
 	for _, ev := range events {
@@ -1063,4 +1064,5 @@ func (u *UsageTracker) scanGeminiLegacyJSONLocked(
 	tf.MtimeNS = info.ModTime().UnixNano()
 	tf.Ctx = ctx
 	u.dirty = true
+	u.bumpStateRevLocked()
 }

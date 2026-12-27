@@ -1357,6 +1357,7 @@ func (u *UsageTracker) scanVSCodeCopilotJSONLIncrementalLocked(
 	tf.Offset = consumed
 	tf.MtimeNS = mtimeNS
 	u.dirty = true
+	u.bumpStateRevLocked()
 }
 
 func (u *UsageTracker) scanVSCodeCopilotFileLocked(path string, cutoff int64, wsCache map[string]string) {
@@ -1479,4 +1480,5 @@ func (u *UsageTracker) scanVSCodeCopilotFileLocked(path string, cutoff int64, ws
 	tf.Offset = size
 	tf.MtimeNS = mtimeNS
 	u.dirty = true
+	u.bumpStateRevLocked()
 }

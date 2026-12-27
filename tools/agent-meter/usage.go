@@ -178,6 +178,7 @@ type UsageTracker struct {
 	catalogInfo          os.FileInfo // prices_catalog.json as last read
 	pricesID             string
 	state                *UsageState
+	stateRev             uint64 // monotonic revision bumped on every state/Files/Buckets mutation under mu
 	loaded               bool
 	dirty                bool
 	fileInfo             os.FileInfo // usage.json as last read or written; nil if missing
@@ -206,6 +207,10 @@ type UsageTracker struct {
 	planUsageHistCache   []planUsageHistCacheEntry // stat-cache for Claude Desktop plan-usage-history.json
 	planUsageHistBase    []planUsageHistCacheEntry // read-only view for COW surface staging
 	planUsageHistUpdated bool
+}
+
+func (u *UsageTracker) bumpStateRevLocked() {
+	u.stateRev++
 }
 
 func newUsageTracker(opts UsageOptions) *UsageTracker {
@@ -593,6 +598,7 @@ func (u *UsageTracker) addBucketOwnedLocked(ts int64, kind, provider, model, rep
 	}
 	b.Usage.addOwned(us, takeEst)
 	u.dirty = true
+	u.bumpStateRevLocked()
 	if u.coldCutoff > 0 && bts < u.coldCutoff {
 		u.coldDirty = true
 		u.coldRollup.valid = false
@@ -1501,11 +1507,13 @@ func (u *UsageTracker) applyProviderBackfillLocked(data providerBackfillData) {
 	for path, p := range data.piCtxProvider {
 		if tf := u.state.Files[path]; tf != nil && tf.Ctx.Provider == "" && p != "" {
 			tf.Ctx.Provider = p
+			u.bumpStateRevLocked()
 		}
 	}
 	if len(data.reparsed) == 0 {
 		return
 	}
+	u.bumpStateRevLocked()
 	if u.coldCutoff > 0 {
 		u.coldDirty = true
 	}
@@ -1849,6 +1857,9 @@ func (u *UsageTracker) mergeSurfaceStageLocked(stage surfaceStage) {
 	}
 	if tr.dirty {
 		u.dirty = true
+	}
+	if len(stage.origFileKeys) > 0 || len(tr.state.Files) > 0 || len(tr.state.Buckets) > 0 || tr.dirty {
+		u.bumpStateRevLocked()
 	}
 }
 
@@ -2228,6 +2239,7 @@ func (u *UsageTracker) Scan(now int64) {
 			}
 			delete(u.state.Buckets, k)
 			u.dirty = true
+			u.bumpStateRevLocked()
 			continue
 		}
 		if b.Usage.Cost == nil && b.Usage.Total() > 0 {
@@ -2240,6 +2252,7 @@ func (u *UsageTracker) Scan(now int64) {
 		if tf == nil {
 			delete(u.state.Files, path)
 			u.dirty = true
+			u.bumpStateRevLocked()
 			continue
 		}
 		if strings.HasPrefix(path, "hermes:") {
@@ -2253,6 +2266,7 @@ func (u *UsageTracker) Scan(now int64) {
 			if _, serr := os.Stat(path); errors.Is(serr, fs.ErrNotExist) {
 				delete(u.state.Files, path)
 				u.dirty = true
+				u.bumpStateRevLocked()
 			}
 		}
 	}
@@ -2573,15 +2587,18 @@ func (u *UsageTracker) applyAgyMetadataLocked(meta map[string]agyMetaEntry) {
 		if e.Cwd != "" && (tf.Ctx.Cwd == "" || strings.Contains(filepath.ToSlash(tf.Ctx.Cwd), "/antigravity-cli/worktrees/")) && tf.Ctx.Cwd != e.Cwd {
 			tf.Ctx.Cwd = e.Cwd
 			u.dirty = true
+			u.bumpStateRevLocked()
 		}
 		if e.Title != "" && tf.Ctx.Title == "" {
 			tf.Ctx.Title = e.Title
 			u.dirty = true
+			u.bumpStateRevLocked()
 		}
 		if e.Parent != "" && tf.Ctx.ParentSession == "" {
 			tf.Ctx.ParentSession = e.Parent
 			tf.Ctx.Sub = true
 			u.dirty = true
+			u.bumpStateRevLocked()
 		}
 	}
 }
@@ -2649,6 +2666,7 @@ func (u *UsageTracker) applyFileScanResultLocked(res fileScanResult, cutoff int6
 		tf.AuxMtime = task.auxMtime
 	}
 	u.dirty = true
+	u.bumpStateRevLocked()
 
 	repo := repoLabel(tf.Ctx.Cwd)
 	sumOwned := res.out.sumOwned

@@ -801,9 +801,10 @@ func remoteBedsideErrCacheGet(host, kind string) (sshTarget string, err error, o
 
 // remoteBedsideErrCachePut records a host-level failure for remoteBedsideErrorTTL
 // so repeated lookups against an offline peer fail fast without re-dialing SSH.
-// Caller-side cancellations (context.Canceled) are never cached as host failures.
+// Caller-side cancellations and deadlines (context.Canceled, context.DeadlineExceeded)
+// are never cached as host failures.
 func remoteBedsideErrCachePut(host, kind, sshTarget string, err error) {
-	if err == nil || errors.Is(err, context.Canceled) {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return
 	}
 	normHost := remoteBedsideCacheHostKey(host)
@@ -932,7 +933,7 @@ func clearRemoteBedsideCache() {
 	remoteBedsideCacheMu.Lock()
 	remoteBedsideCache = map[remoteBedsideCacheKey]remoteBedsideCacheEntry{}
 	remoteBedsideInfoCache = map[string]remoteBedsideInfoCacheEntry{}
-	remoteBedsideErrCache  = map[remoteBedsideErrCacheKey]remoteBedsideErrEntry{}
+	remoteBedsideErrCache = map[remoteBedsideErrCacheKey]remoteBedsideErrEntry{}
 	remoteBedsideCacheMu.Unlock()
 }
 

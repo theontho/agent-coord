@@ -1555,6 +1555,7 @@ func fetchJobTimeSeriesInternal(ctx context.Context, job TuiJobSummary, targetCo
 				return out, false
 			}
 			out.SSHTarget = sshTarget
+			callerCtx := ctx
 			if ctx == nil {
 				ctx = context.Background()
 			}
@@ -1565,7 +1566,9 @@ func fetchJobTimeSeriesInternal(ctx context.Context, job TuiJobSummary, targetCo
 			}
 			hist, remoteInfo, err = remoteBedsideHistoryQueryFn(ctx, sshTarget, startTS, endTS+1, step, metrics)
 			if err != nil {
-				remoteBedsideErrCachePut(job.Host, "job", sshTarget, err)
+				if callerCtx == nil || callerCtx.Err() == nil {
+					remoteBedsideErrCachePut(job.Host, "job", sshTarget, err)
+				}
 				out.Err = err.Error()
 				return out, false
 			}
@@ -1876,10 +1879,10 @@ type jobAssocSessionKey struct {
 	subagentsLen   int
 	subagentsPtr   *LinkedSubagent
 	coordJobCount  int
-	coordCoreSec   float64
+	coordCoreSec   uint64
 	coordOOMs      int
-	coordEnergyWh  float64
-	coordPowerCost float64
+	coordEnergyWh  uint64
+	coordPowerCost uint64
 	coordCurrency  string
 	coordJobsLen   int
 	coordJobsPtr   *LinkedCoordJob
@@ -1888,6 +1891,18 @@ type jobAssocSessionKey struct {
 }
 
 func makeJobAssocSessionKey(s LinkedSession) jobAssocSessionKey {
+	subagentsLen := -1
+	if s.Subagents != nil {
+		subagentsLen = len(s.Subagents)
+	}
+	coordJobsLen := -1
+	if s.CoordJobs != nil {
+		coordJobsLen = len(s.CoordJobs)
+	}
+	linkedPRsLen := -1
+	if s.LinkedPRs != nil {
+		linkedPRsLen = len(s.LinkedPRs)
+	}
 	k := jobAssocSessionKey{
 		host:           s.Host,
 		kind:           s.Kind,
@@ -1903,15 +1918,15 @@ func makeJobAssocSessionKey(s LinkedSession) jobAssocSessionKey {
 		subagentCount:  s.SubagentCount,
 		subagentUsage:  s.SubagentUsage,
 		totalUsage:     s.TotalUsage,
-		subagentsLen:   len(s.Subagents),
+		subagentsLen:   subagentsLen,
 		coordJobCount:  s.CoordJobCount,
-		coordCoreSec:   s.CoordCoreSec,
+		coordCoreSec:   math.Float64bits(s.CoordCoreSec),
 		coordOOMs:      s.CoordOOMs,
-		coordEnergyWh:  s.CoordEnergyWh,
-		coordPowerCost: s.CoordPowerCost,
+		coordEnergyWh:  math.Float64bits(s.CoordEnergyWh),
+		coordPowerCost: math.Float64bits(s.CoordPowerCost),
 		coordCurrency:  s.CoordCurrency,
-		coordJobsLen:   len(s.CoordJobs),
-		linkedPRsLen:   len(s.LinkedPRs),
+		coordJobsLen:   coordJobsLen,
+		linkedPRsLen:   linkedPRsLen,
 	}
 	if len(s.Subagents) > 0 {
 		k.subagentsPtr = &s.Subagents[0]

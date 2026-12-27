@@ -231,6 +231,7 @@ func (u *UsageTracker) transferGrokSessionWithIndexLocked(eventsPath string, idx
 		(*idxPtr)[oldTF.Ctx.Session] = eventsPath
 	}
 	u.dirty = true
+	u.bumpStateRevLocked()
 }
 
 func clampExtraTok(v int64) int64 {
@@ -446,6 +447,7 @@ func (u *UsageTracker) scanOneGrokDesktopFileLocked(usagePath string, cutoff int
 	tf.AuxSize = metaSize
 	tf.AuxMtime = metaMtime
 	u.dirty = true
+	u.bumpStateRevLocked()
 
 	repo := repoLabel(tf.Ctx.Cwd)
 	for _, ev := range out.Events {
@@ -1095,6 +1097,7 @@ func (u *UsageTracker) scanOneAmpThreadLocked(path string, cutoff int64) {
 	tf.Size = size
 	tf.MtimeNS = mtimeNS
 	u.dirty = true
+	u.bumpStateRevLocked()
 
 	repo := repoLabel(tf.Ctx.Cwd)
 	for _, ev := range out.Events {
@@ -1899,6 +1902,7 @@ func (u *UsageTracker) scanOneHermesDBLocked(dbPath string, cutoff int64) {
 		if tf == nil {
 			tf = &TrackedFile{Kind: "hermes"}
 			u.state.Files[fileKey] = tf
+			u.bumpStateRevLocked()
 		}
 		setNonEmpty(&tf.Ctx.Session, r.SessionID)
 		setNonEmpty(&tf.Ctx.Model, r.Model)
@@ -1950,15 +1954,18 @@ func (u *UsageTracker) scanOneHermesDBLocked(dbPath string, cutoff int64) {
 			}
 			tf.Ctx.Sum.Add(delta)
 			u.dirty = true
+			u.bumpStateRevLocked()
 		} else if hasRecCost && tf.Ctx.Sum.Cost == nil {
 			// Record $0.00 included/actual cost on initial observation without
 			// emitting a zero-token bucket.
 			tf.Ctx.Sum.Cost = optCost(recCost, true)
 			u.dirty = true
+			u.bumpStateRevLocked()
 		}
 		if r.Calls > tf.Ctx.Seq {
 			tf.Ctx.Seq = r.Calls
 			u.dirty = true
+			u.bumpStateRevLocked()
 		}
 	}
 
