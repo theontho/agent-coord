@@ -5,11 +5,13 @@ package main
 // one-time report that the command runs in its scope.
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strconv"
 	"time"
@@ -90,9 +92,53 @@ func sweepLeaseFiles(dir string) int {
 	return removed
 }
 
-// pollFn is one poll of the service for the follower (short retries: it
-// polls again soon anyway); replaceable in tests.
-var pollFn = func(req map[string]any) (map[string]any, error) { return callFn(req, "", 10, false) }
+// pollFn is one poll of the service for the follower (no retry: it polls
+// again on its interval); replaceable in tests.
+var pollFn = defaultPollFn
+
+func defaultPollFn(req map[string]any) (map[string]any, error) {
+	return callFn(req, "", 0, false)
+}
+
+var (
+	defaultPollFnPtr = reflect.ValueOf(defaultPollFn).Pointer()
+	defaultCallFnPtr = reflect.ValueOf(call).Pointer()
+)
+
+// followPollTimeout bounds each informational poll so a stalled daemon cannot
+// wedge the follower loop even while the child is still running.
+const followPollTimeout = 5 * time.Second
+
+func pollContext(ctx context.Context, req map[string]any) (map[string]any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if reflect.ValueOf(pollFn).Pointer() != defaultPollFnPtr {
+		return pollFn(req)
+	}
+	if reflect.ValueOf(callFn).Pointer() != defaultCallFnPtr {
+		return callFn(req, "", 0, false)
+	}
+	pollCtx, cancel := context.WithTimeout(ctx, followPollTimeout)
+	defer cancel()
+	return callContext(pollCtx, req, "", 0, false)
+}
+
+func stopContext(stop <-chan struct{}) (context.Context, func()) {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-stop:
+			cancel()
+		case <-done:
+		}
+	}()
+	return ctx, func() {
+		close(done)
+		cancel()
+	}
+}
 
 // followGrant, while the command runs (until stop is closed), learns grant
 // changes on the normal poll (the service has already capped the scope),
@@ -101,13 +147,25 @@ var pollFn = func(req map[string]any) (map[string]any, error) { return callFn(re
 // lease, and errors never end the loop.
 func followGrant(leaseID string, pid int, path string, info leaseInfo, notify bool, stop <-chan struct{},
 	interval time.Duration, signal func(pid int) error) {
+	ctx, cleanup := stopContext(stop)
+	defer cleanup()
+	followGrantContext(ctx, leaseID, pid, path, info, notify, interval, signal)
+}
+
+func followGrantContext(ctx context.Context, leaseID string, pid int, path string, info leaseInfo, notify bool,
+	interval time.Duration, signal func(pid int) error) {
 	for {
+		timer := time.NewTimer(interval)
 		select {
-		case <-stop:
+		case <-ctx.Done():
+			timer.Stop()
 			return
-		case <-time.After(interval):
+		case <-timer.C:
 		}
-		reply, err := pollFn(map[string]any{"op": "poll", "id": leaseID})
+		reply, err := pollContext(ctx, map[string]any{"op": "poll", "id": leaseID})
+		if ctx.Err() != nil {
+			return
+		}
 		if err != nil || reply["state"] != "granted" {
 			continue
 		}
@@ -116,10 +174,8 @@ func followGrant(leaseID string, pid int, path string, info leaseInfo, notify bo
 			continue
 		}
 		info.Granted, info.Reason, info.Time = cores, str(reply["reason"]), round(nowFn(), 1)
-		select {
-		case <-stop:
+		if ctx.Err() != nil {
 			return // the command has ended: its lease file is being removed
-		default:
 		}
 		if err := writeLeaseFile(path, info); err != nil {
 			errln("agent-coord: %s: lease file: %v", leaseID, err)
@@ -138,17 +194,28 @@ var scopeExistsFn = scopeExists
 // scope (so it may resize it); it waits up to ScopeReadyAfter for
 // systemd-run to set it up.
 func reportScopeReady(leaseID string, pid int, scope string, stop <-chan struct{}) {
+	ctx, cleanup := stopContext(stop)
+	defer cleanup()
+	reportScopeReadyContext(ctx, leaseID, pid, scope)
+}
+
+func reportScopeReadyContext(ctx context.Context, leaseID string, pid int, scope string) {
 	deadline := time.Now().Add(time.Duration(ScopeReadyAfter * float64(time.Second)))
 	for time.Now().Before(deadline) {
-		if scopeExistsFn(pid, scope) {
-			// A failure is harmless: the service tries after ScopeReadyAfter.
-			_, _ = pollFn(map[string]any{"op": "poll", "id": leaseID, "pid": getpid(), "scope_ready": true})
+		if ctx.Err() != nil {
 			return
 		}
-		select {
-		case <-stop:
+		if scopeExistsFn(pid, scope) {
+			// A failure is harmless: the service tries after ScopeReadyAfter.
+			_, _ = pollContext(ctx, map[string]any{"op": "poll", "id": leaseID, "pid": getpid(), "scope_ready": true})
 			return
-		case <-time.After(200 * time.Millisecond):
+		}
+		timer := time.NewTimer(200 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
 		}
 	}
 }

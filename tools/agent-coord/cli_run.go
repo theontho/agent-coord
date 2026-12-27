@@ -477,6 +477,8 @@ func runLeased(a *Args, command []string, retry map[string]any, outcome *runOutc
 		}()
 	}
 	stopFollowing := make(chan struct{})
+	followCtx, cancelFollow := context.WithCancel(context.Background())
+	defer cancelFollow()
 	var oom *oomWatch
 	if goos == "linux" && !opts.NoScope && opts.Unit != "" && hasScopesFn() {
 		oom = watchOOMFn(job.Pid(), opts.Unit+".scope", stopFollowing)
@@ -486,7 +488,7 @@ func runLeased(a *Args, command []string, retry map[string]any, outcome *runOutc
 		following.Add(2)
 		go func() {
 			defer following.Done()
-			reportScopeReady(leaseID, job.Pid(), opts.Unit+".scope", stopFollowing)
+			reportScopeReadyContext(followCtx, leaseID, job.Pid(), opts.Unit+".scope")
 		}()
 		go func() {
 			defer following.Done()
@@ -494,7 +496,7 @@ func runLeased(a *Args, command []string, retry map[string]any, outcome *runOutc
 			if notifySignal == nil {
 				signal = nil
 			}
-			followGrant(leaseID, job.Pid(), leaseFile, info, a.NotifySignal, stopFollowing,
+			followGrantContext(followCtx, leaseID, job.Pid(), leaseFile, info, a.NotifySignal,
 				time.Duration(Poll*float64(time.Second)), signal)
 		}()
 	}
@@ -504,6 +506,7 @@ func runLeased(a *Args, command []string, retry map[string]any, outcome *runOutc
 			end["cpu_s"] = round(secs, 2)
 		}
 	}
+	cancelFollow()
 	close(stopFollowing)
 	following.Wait()
 	oomKills, oomPeak := oom.result()

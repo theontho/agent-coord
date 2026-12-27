@@ -3,7 +3,10 @@ package main
 import (
 	"fmt"
 	"math"
+	"runtime"
 	"slices"
+	"sync"
+	"weak"
 )
 
 // Alerts (#20): stalls the service can see from what it already measures,
@@ -52,20 +55,70 @@ const (
 // stallMark is a lease's tree CPU seconds when it last showed activity.
 type stallMark struct{ At, Secs float64 }
 
+type alertKey struct {
+	kind, subject string
+}
+
+// alertTracker records alert occurrences suppressed while len(State.Alerts) >= MaxAlerts
+// so an active storm never evicts live alerts and re-fires them on every tick.
+type alertTracker struct {
+	suppressed map[alertKey]struct{}
+}
+
+var (
+	alertTrackerMu sync.RWMutex
+	alertTrackers  = map[weak.Pointer[Coordinator]]*alertTracker{}
+)
+
+func cleanupAlertTracker(wp weak.Pointer[Coordinator]) {
+	alertTrackerMu.Lock()
+	delete(alertTrackers, wp)
+	alertTrackerMu.Unlock()
+}
+
+func (c *Coordinator) alertTracker(create bool) *alertTracker {
+	wp := weak.Make(c)
+	alertTrackerMu.RLock()
+	st := alertTrackers[wp]
+	alertTrackerMu.RUnlock()
+	if st != nil || !create {
+		return st
+	}
+	alertTrackerMu.Lock()
+	st = alertTrackers[wp]
+	if st == nil {
+		st = &alertTracker{suppressed: map[alertKey]struct{}{}}
+		alertTrackers[wp] = st
+		runtime.AddCleanup(c, cleanupAlertTracker, wp)
+	}
+	alertTrackerMu.Unlock()
+	return st
+}
+
 func (c *Coordinator) findAlert(kind, subject string) int {
 	return slices.IndexFunc(c.State.Alerts, func(a *Alert) bool { return a.Kind == kind && a.Subject == subject })
 }
 
 // raiseAlert records an alert unless one of its kind and subject is active.
+// Once MaxAlerts active alerts are tracked, additional occurrences are
+// suppressed until their condition resolves rather than evicting live alerts
+// in a ring buffer (which would cause an infinite re-fire cascade each tick).
 func (c *Coordinator) raiseAlert(a *Alert, tell string) bool {
 	if c.findAlert(a.Kind, a.Subject) >= 0 {
 		return false
 	}
+	key := alertKey{a.Kind, a.Subject}
+	if st := c.alertTracker(false); st != nil {
+		if _, ok := st.suppressed[key]; ok {
+			return false
+		}
+	}
+	if len(c.State.Alerts) >= MaxAlerts {
+		c.alertTracker(true).suppressed[key] = struct{}{}
+		return false
+	}
 	a.Raised = c.now()
 	c.State.Alerts = append(c.State.Alerts, a)
-	if n := len(c.State.Alerts); n > MaxAlerts {
-		c.State.Alerts = append([]*Alert{}, c.State.Alerts[n-MaxAlerts:]...)
-	}
 	e := map[string]any{"time": round(a.Raised, 1), "event": "alert", "kind": a.Kind, "subject": a.Subject,
 		"detail": a.Detail, "since": round(a.Since, 1)}
 	if a.Agent != "" {
@@ -82,6 +135,9 @@ func (c *Coordinator) raiseAlert(a *Alert, tell string) bool {
 }
 
 func (c *Coordinator) clearAlert(kind, subject, why string) bool {
+	if st := c.alertTracker(false); st != nil {
+		delete(st.suppressed, alertKey{kind, subject})
+	}
 	i := c.findAlert(kind, subject)
 	if i < 0 {
 		return false
@@ -105,26 +161,42 @@ func (c *Coordinator) clearAlert(kind, subject, why string) bool {
 func (c *Coordinator) checkAlerts(cpu map[string]float64) bool {
 	now := c.now()
 	changed := false
-	active := map[[2]string]bool{}
+	byKey := make(map[alertKey]*Alert, len(c.State.Alerts))
+	for _, a := range c.State.Alerts {
+		byKey[alertKey{a.Kind, a.Subject}] = a
+	}
+	st := c.alertTracker(false)
+	active := make(map[alertKey]bool, len(byKey))
 	raise := func(a *Alert, tell string) {
-		active[[2]string{a.Kind, a.Subject}] = true
+		key := alertKey{a.Kind, a.Subject}
+		active[key] = true
 		if c.raiseAlert(a, tell) {
+			byKey[key] = a
 			changed = true
+		} else if st == nil {
+			st = c.alertTracker(false)
 		}
 	}
-	// still marks an active alert as still due, without composing it again.
+	// still marks an active or cap-suppressed alert as still due, without composing it again.
 	still := func(kind, subject string) bool {
-		if c.findAlert(kind, subject) < 0 {
-			return false
+		key := alertKey{kind, subject}
+		if _, ok := byKey[key]; ok {
+			active[key] = true
+			return true
 		}
-		active[[2]string{kind, subject}] = true
-		return true
+		if st != nil {
+			if _, ok := st.suppressed[key]; ok {
+				active[key] = true
+				return true
+			}
+		}
+		return false
 	}
 	// since is when an active alert's condition began (a restarted service
 	// carries on from its state), else now.
 	since := func(kind, subject string) float64 {
-		if i := c.findAlert(kind, subject); i >= 0 {
-			return c.State.Alerts[i].Since
+		if a, ok := byKey[alertKey{kind, subject}]; ok {
+			return a.Since
 		}
 		return now
 	}
@@ -194,15 +266,36 @@ func (c *Coordinator) checkAlerts(cpu map[string]float64) bool {
 			changed = true
 		}
 	}
-	for _, a := range append([]*Alert{}, c.State.Alerts...) {
+	var toClear []*Alert
+	for _, a := range c.State.Alerts {
 		if a.Kind == alertFailing {
 			if _, failing := c.State.Failures[a.Subject]; !failing {
-				changed = c.clearAlert(a.Kind, a.Subject, "no failure in the last day") || changed
+				toClear = append(toClear, a)
 			}
 			continue
 		}
-		if !active[[2]string{a.Kind, a.Subject}] {
-			changed = c.clearAlert(a.Kind, a.Subject, "condition ended") || changed
+		if !active[alertKey{a.Kind, a.Subject}] {
+			toClear = append(toClear, a)
+		}
+	}
+	for _, a := range toClear {
+		why := "condition ended"
+		if a.Kind == alertFailing {
+			why = "no failure in the last day"
+		}
+		changed = c.clearAlert(a.Kind, a.Subject, why) || changed
+	}
+	if st != nil {
+		for key := range st.suppressed {
+			if key.kind == alertFailing {
+				if _, failing := c.State.Failures[key.subject]; !failing {
+					delete(st.suppressed, key)
+				}
+				continue
+			}
+			if !active[key] {
+				delete(st.suppressed, key)
+			}
 		}
 	}
 	return changed

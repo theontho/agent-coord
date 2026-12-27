@@ -1,11 +1,10 @@
 package main
 
 import (
+	"container/heap"
 	"fmt"
 	"math"
-	"os"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strings"
 )
@@ -55,11 +54,33 @@ type replayJob struct {
 
 	pid     int
 	id      string
+	seq     uint64 // FIFO tie-breaker for simultaneous arrivals
 	started float64
 	left    float64 // run time still needed
 	cpu     float64 // CPU seconds so far
 	wait    float64
 	took    float64
+}
+
+// arrivalHeap orders known arrivals by earliest asked time, breaking ties FIFO.
+type arrivalHeap []*replayJob
+
+func (h arrivalHeap) Len() int { return len(h) }
+func (h arrivalHeap) Less(i, j int) bool {
+	if h[i].asked != h[j].asked {
+		return h[i].asked < h[j].asked
+	}
+	return h[i].seq < h[j].seq
+}
+func (h arrivalHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
+func (h *arrivalHeap) Push(x any)   { *h = append(*h, x.(*replayJob)) }
+func (h *arrivalHeap) Pop() any {
+	old := *h
+	n := len(old)
+	j := old[n-1]
+	old[n-1] = nil
+	*h = old[:n-1]
+	return j
 }
 
 // replayJobs are the jobs in a history that ran, in order of arrival;
@@ -174,7 +195,7 @@ func replay(jobs []*replayJob, policy func(*Coordinator), cores float64, mem int
 		TreePIDs: func(pid int) []int { return []int{pid} }, LeaseCgroups: func(int, bool) map[string]bool { return nil },
 		GPUSample: func() (float64, bool) { return 0, false }, DiskFree: func(string) int64 { return 1 << 50 },
 		HistoryFile: filepath.Join(dir, "history.jsonl"), JobsDir: filepath.Join(dir, "jobs"), TmpRoot: filepath.Join(dir, "tmp"),
-		JobTelemetry: &off, Now: func() float64 { return now }, Mono: func() float64 { return now },
+		JobTelemetry: &off, MemoryOnly: true, Now: func() float64 { return now }, Mono: func() float64 { return now },
 	})
 	c.stderr = func(string, ...any) {}
 	c.alive = func(int) bool { return true }
@@ -194,11 +215,13 @@ func replay(jobs []*replayJob, policy func(*Coordinator), cores float64, mem int
 		}
 	}
 	refused, pids := 0, 1_000_000
-	arrivals := []*replayJob{} // known arrivals, soonest first
+	var arrivalSeq uint64
+	arrivals := make(arrivalHeap, 0, len(jobs)) // known arrivals, soonest first (FIFO ties)
 	arrive := func(j *replayJob, at float64) {
 		j.asked = at
-		i := sort.Search(len(arrivals), func(i int) bool { return arrivals[i].asked > at })
-		arrivals = slices.Insert(arrivals, i, j)
+		arrivalSeq++
+		j.seq = arrivalSeq
+		heap.Push(&arrivals, j)
 	}
 	ended := func(j *replayJob) {
 		for _, n := range j.next {
@@ -207,9 +230,12 @@ func replay(jobs []*replayJob, policy func(*Coordinator), cores float64, mem int
 	}
 	for _, j := range jobs {
 		if j.after == nil {
-			arrive(j, j.asked)
+			arrivalSeq++
+			j.seq = arrivalSeq
+			arrivals = append(arrivals, j)
 		}
 	}
+	heap.Init(&arrivals)
 	for len(arrivals) > 0 || len(running) > 0 || len(waiting) > 0 {
 		load := outside(now)
 		for _, j := range running {
@@ -243,8 +269,7 @@ func replay(jobs []*replayJob, policy func(*Coordinator), cores float64, mem int
 			}
 		}
 		for len(arrivals) > 0 && arrivals[0].asked <= now {
-			j := arrivals[0]
-			arrivals = arrivals[1:]
+			j := heap.Pop(&arrivals).(*replayJob)
 			pids++
 			j.pid, j.left, j.cpu = pids, j.run, 0
 			req := map[string]any{"pid": float64(j.pid)}
@@ -310,15 +335,29 @@ func cmdReplay(a *Args) error {
 	}
 	since := 0.0
 	path := expandUser(a.File)
-	events := readHistory(0, path)
-	if a.Since != nil && len(events) > 0 {
-		since = fv(events[len(events)-1]["time"]) - *a.Since
-	}
-	kept := events[:0]
-	for _, e := range events {
-		if fv(e["time"]) >= since {
-			kept = append(kept, e)
+	wantEnded := [][]byte{[]byte(`"ended"`)}
+	var kept []map[string]any
+	if a.Since != nil {
+		if newest, ok := newestHistoryTime(path); ok {
+			since = newest - *a.Since
+			eachHistoryFiltered(since, path, wantEnded, func(e map[string]any) {
+				kept = append(kept, e)
+			})
+		} else {
+			events := readHistory(0, path)
+			if len(events) > 0 {
+				since = fv(events[len(events)-1]["time"]) - *a.Since
+				for _, e := range events {
+					if fv(e["time"]) >= since {
+						kept = append(kept, e)
+					}
+				}
+			}
 		}
+	} else {
+		eachHistoryFiltered(0, path, wantEnded, func(e map[string]any) {
+			kept = append(kept, e)
+		})
 	}
 	jobs := replayJobs(kept, readHistory(0, filepath.Join(filepath.Dir(path), "jobs.jsonl")))
 	if len(jobs) == 0 {
@@ -331,13 +370,8 @@ func cmdReplay(a *Args) error {
 	if a.Mem != nil {
 		mem = *a.Mem
 	}
-	dir, err := os.MkdirTemp("", "agent-coord-replay-")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(dir)
 	never := replay(jobs, policy, cores, mem,
-		outsideLoad(readHistory(since, filepath.Join(filepath.Dir(path), "host.jsonl")), a.Outside), dir)
+		outsideLoad(readHistory(since, filepath.Join(filepath.Dir(path), "host.jsonl")), a.Outside), "")
 
 	var recorded, replayed []map[string]any
 	for _, j := range jobs {

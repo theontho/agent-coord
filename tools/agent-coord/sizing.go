@@ -1,9 +1,11 @@
 package main
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -123,19 +125,31 @@ type sizeEstimate struct {
 // weightedQuantile is the q quantile of samples weighted 0.5^(age/halfLife),
 // age counted in samples from the newest (0).
 func weightedQuantile(samples []sizeSample, q, halfLife float64) float64 {
-	type item struct{ v, w float64 }
-	items := make([]item, len(samples))
-	total := 0.0
-	for i, s := range samples {
-		w := math.Pow(0.5, float64(len(samples)-1-i)/halfLife)
-		items[i] = item{s.V, w}
-		total += w
+	if len(samples) == 0 {
+		return 0
 	}
-	sort.SliceStable(items, func(i, j int) bool { return items[i].v < items[j].v })
+	type item struct{ v, w float64 }
+	var stack [64]item
+	var items []item
+	if len(samples) <= len(stack) {
+		items = stack[:len(samples)]
+	} else {
+		items = make([]item, len(samples))
+	}
+	decay := math.Pow(0.5, 1/halfLife)
+	w := 1.0
+	total := 0.0
+	for i := len(samples) - 1; i >= 0; i-- {
+		items[i] = item{samples[i].V, w}
+		total += w
+		w *= decay
+	}
+	slices.SortStableFunc(items, func(a, b item) int { return cmp.Compare(a.v, b.v) })
+	threshold := q*total - 1e-9
 	cum := 0.0
 	for _, it := range items {
 		cum += it.w
-		if cum >= q*total-1e-9 {
+		if cum >= threshold {
 			return it.v
 		}
 	}
