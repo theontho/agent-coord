@@ -76,7 +76,8 @@ type agentProbe struct {
 }
 
 // collectHostsAgents asks the reachable hosts that should run agents. A host
-// that does not answer is left out.
+// that does not answer is left out. Each unique host is probed at most once
+// (bounded parallel pool of 16), even when multiple agents share a dead host.
 func collectHostsAgents(hosts map[string]*state.Host) *agentProbe {
 	probe := &agentProbe{at: collectHostsTime(), names: map[string]map[string]bool{}}
 	s, err := loadState()
@@ -103,6 +104,12 @@ func collectHostsAgents(hosts map[string]*state.Host) *agentProbe {
 		targets = append(targets, target{key: key, windows: spec.Windows})
 	}
 	if len(targets) == 0 {
+		return probe
+	}
+	if len(targets) == 1 {
+		if names := agentProbeHost(targets[0].key, targets[0].windows); names != nil {
+			probe.names[targets[0].key] = names
+		}
 		return probe
 	}
 	results := make([]map[string]bool, len(targets))

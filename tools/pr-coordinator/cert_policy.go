@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
@@ -69,13 +70,26 @@ func loadDraftMarker(pr int) draftMarker {
 	return m
 }
 
-// certPolicyFullmatch reports whether pattern matches all of text.
-func certPolicyFullmatch(pattern, text string) (bool, error) {
-	re, err := regexp.Compile(`\A(?:` + pattern + `)\z`)
-	if err != nil {
-		return false, fmt.Errorf("drafts.reviewer_pattern: %w", err)
+var (
+	certPolicyReMu    sync.Mutex
+	certPolicyReCache = map[string]*regexp.Regexp{}
+)
+
+func certPolicyCompile(pattern string) (*regexp.Regexp, error) {
+	certPolicyReMu.Lock()
+	re, ok := certPolicyReCache[pattern]
+	certPolicyReMu.Unlock()
+	if ok {
+		return re, nil
 	}
-	return re.MatchString(text), nil
+	compiled, err := regexp.Compile(`\A(?:` + pattern + `)\z`)
+	if err != nil {
+		return nil, fmt.Errorf("drafts.reviewer_pattern: %w", err)
+	}
+	certPolicyReMu.Lock()
+	certPolicyReCache[pattern] = compiled
+	certPolicyReMu.Unlock()
+	return compiled, nil
 }
 
 // prReview is a pull request review from the REST API.
@@ -96,8 +110,19 @@ func certPolicyReviewState(ctx context.Context, pr int, head string, row *PullRe
 	}
 	pattern := P.Cfg.Drafts.ReviewerPattern
 	var pages [][]prReview
-	if err := ghJSON(ctx, &pages, "api", fmt.Sprintf("repos/%s/pulls/%d/reviews", P.Repo, pr), "--paginate", "--slurp"); err != nil {
+	if err := ghJSON(ctx, &pages, "api", fmt.Sprintf("repos/%s/pulls/%d/reviews?per_page=100", P.Repo, pr), "--paginate", "--slurp"); err != nil {
 		return 0, err
+	}
+	var reviewerRe *regexp.Regexp
+	matchReviewer := func(text string) (bool, error) {
+		if reviewerRe == nil {
+			var err error
+			reviewerRe, err = certPolicyCompile(pattern)
+			if err != nil {
+				return false, err
+			}
+		}
+		return reviewerRe.MatchString(text), nil
 	}
 	var exact []prReview
 	for _, page := range pages {
@@ -116,7 +141,7 @@ func certPolicyReviewState(ctx context.Context, pr int, head string, row *PullRe
 			r.User == nil || r.User.Type != "Bot" {
 			continue
 		}
-		ok, err := certPolicyFullmatch(pattern, r.User.Login)
+		ok, err := matchReviewer(r.User.Login)
 		if err != nil {
 			return 0, err
 		}
@@ -142,7 +167,7 @@ func certPolicyReviewState(ctx context.Context, pr int, head string, row *PullRe
 			if n.RequestedReviewer != nil {
 				login = n.RequestedReviewer.Login
 			}
-			ok, err := certPolicyFullmatch(pattern, login)
+			ok, err := matchReviewer(login)
 			if err != nil {
 				return 0, err
 			}
@@ -198,24 +223,65 @@ func (s CertStatuses) String() string {
 }
 
 // certPolicyStatuses returns each certification context's latest state on
-// the commit.
+// the commit. It queries GitHub's combined status endpoint (which returns only
+// the latest state per context) and also accepts legacy raw status arrays.
 func certPolicyStatuses(ctx context.Context, head string) (CertStatuses, error) {
-	var pages [][]struct {
+	type statusRow struct {
 		Context string `json:"context"`
 		State   string `json:"state"`
 	}
-	if err := ghJSON(ctx, &pages, "api", fmt.Sprintf("repos/%s/commits/%s/statuses", P.Repo, head), "--paginate", "--slurp"); err != nil {
+	type combinedPage struct {
+		Statuses []statusRow `json:"statuses"`
+		Context  string      `json:"context"`
+		State    string      `json:"state"`
+	}
+	var raw json.RawMessage
+	if err := ghJSON(ctx, &raw, "api", fmt.Sprintf("repos/%s/commits/%s/status?per_page=100", P.Repo, head), "--paginate", "--slurp"); err != nil {
 		return nil, err
 	}
+	prefix := P.Cfg.Certification.StatusPrefix
 	var latest CertStatuses
-	for _, page := range pages {
-		for _, row := range page {
-			if strings.HasPrefix(row.Context, P.Cfg.Certification.StatusPrefix) && !latest.Has(row.Context) {
-				latest = append(latest, CertStatus{row.Context, row.State})
+	seen := map[string]struct{}{}
+	addRow := func(row statusRow) {
+		if !strings.HasPrefix(row.Context, prefix) {
+			return
+		}
+		if _, ok := seen[row.Context]; ok {
+			return
+		}
+		seen[row.Context] = struct{}{}
+		latest = append(latest, CertStatus(row))
+	}
+	var combinedPages []combinedPage
+	if err := json.Unmarshal(raw, &combinedPages); err == nil {
+		for _, page := range combinedPages {
+			if page.Statuses == nil && page.Context != "" {
+				addRow(statusRow{Context: page.Context, State: page.State})
+				continue
+			}
+			for _, row := range page.Statuses {
+				addRow(row)
 			}
 		}
+		return latest, nil
 	}
-	return latest, nil
+	var legacyPages [][]statusRow
+	if err := json.Unmarshal(raw, &legacyPages); err == nil {
+		for _, page := range legacyPages {
+			for _, row := range page {
+				addRow(row)
+			}
+		}
+		return latest, nil
+	}
+	var single combinedPage
+	if err := json.Unmarshal(raw, &single); err == nil {
+		for _, row := range single.Statuses {
+			addRow(row)
+		}
+		return latest, nil
+	}
+	return nil, fmt.Errorf("gh api: unexpected commit status response")
 }
 
 func certPolicyRouted() bool {

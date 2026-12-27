@@ -133,7 +133,7 @@ func (d *certDraft) handle(inv *Invocation) int {
 		f, _ := os.OpenFile(d.requests, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 		fmt.Fprintln(f, d.head)
 		f.Close()
-	case strings.HasSuffix(second, "/reviews"):
+	case strings.HasSuffix(second, "/reviews") || strings.Contains(second, "/reviews?"):
 		count := 1
 		if data, err := os.ReadFile(d.queries); err == nil {
 			n, _ := strconv.Atoi(string(data))
@@ -141,7 +141,9 @@ func (d *certDraft) handle(inv *Invocation) int {
 		}
 		os.WriteFile(d.queries, []byte(strconv.Itoa(count)), 0o644)
 		inv.Printf(`[[{"commit_id": %q, "state": "COMMENTED", "user": {"login": "copilot-pull-request-reviewer[bot]", "type": "Bot"}}]]`+"\n", d.reviewHead)
-	case strings.HasSuffix(second, "/statuses"):
+	case strings.HasSuffix(second, "/status") || strings.Contains(second, "/status?"):
+		inv.Printf(`[{"statuses": []}]` + "\n")
+	case strings.HasSuffix(second, "/statuses") || strings.Contains(second, "/statuses?"):
 		inv.Printf("[[]]\n")
 	case strings.Contains(second, "/actions/workflows/"):
 		inv.Printf(`{"workflow_runs": [{"head_sha": %q, "head_branch": %q, "head_repository": {"full_name": "example/gadgets"}, "pull_requests": [], "display_title": "PR area / ready_for_review / ready"}]}`+"\n",

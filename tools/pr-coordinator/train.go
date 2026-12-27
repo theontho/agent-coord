@@ -689,6 +689,19 @@ func trainSettledHead(ctx context.Context, n int, expected string, attempts int,
 	return head, nil
 }
 
+func splitNul(s string) []string {
+	if s == "" {
+		return nil
+	}
+	var out []string
+	for _, p := range strings.Split(s, "\x00") {
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 func trainAllGenerated(paths []string) bool {
 	for _, p := range paths {
 		if !P.GeneratedFull(p) {
@@ -791,11 +804,11 @@ func trainRefresh(ctx context.Context, n int, wt, branch string, active func() b
 		return 0, err
 	}
 	if code != 0 {
-		_, conflicted, err := sh(0, "git", "diff", "--name-only", "--diff-filter=U")
+		_, conflicted, err := sh(0, "git", "diff", "--name-only", "-z", "--diff-filter=U")
 		if err != nil {
 			return 0, err
 		}
-		files := splitLines(conflicted)
+		files := splitNul(conflicted)
 		if len(files) == 0 {
 			return 0, errors.New("git merge failed: " + runeSuffix(out, 500))
 		}
@@ -805,46 +818,85 @@ func trainRefresh(ctx context.Context, n int, wt, branch string, active func() b
 			}
 			return ask(fmt.Sprintf("#%d: merging main conflicts in source files %s; needs an agent to resolve.", n, jsonList(files)))
 		}
-		for _, f := range files {
-			// Take main's side. If main deleted the file (modify/delete), delete it too; never resurrect it.
-			onMain, _, err := sh(0, "git", "cat-file", "-e", P.BaseRef()+":"+f)
+		// Partition conflicted files into those present on base vs deleted on base
+		// via chunked ls-tree instead of spawning git cat-file per file.
+		inBase := make(map[string]bool, len(files))
+		for chunk := range slices.Chunk(files, 250) {
+			lsArgs := append([]string{"git", "--literal-pathspecs", "ls-tree", "--name-only", "-z", P.BaseRef(), "--"}, chunk...)
+			lsCode, lsOut, err := sh(0, lsArgs...)
 			if err != nil {
 				return 0, err
 			}
-			steps := [][]string{{"rm", "-q", "--", f}}
-			if onMain == 0 {
-				steps = [][]string{{"checkout", "--theirs", "--", f}, {"add", "--", f}}
+			if lsCode != 0 {
+				return 0, fmt.Errorf("git ls-tree failed: %s", runeSuffix(lsOut, 500))
 			}
-			for _, step := range steps {
-				if _, err := trainGitStep(ctx, wt, step...); err != nil {
-					return 0, err
-				}
+			for _, f := range splitNul(lsOut) {
+				inBase[f] = true
+			}
+		}
+		var onMain, deleted []string
+		for _, f := range files {
+			if inBase[f] {
+				onMain = append(onMain, f)
+			} else {
+				deleted = append(deleted, f)
+			}
+		}
+		// Take main's side. If main deleted the file (modify/delete), delete it too; never resurrect it.
+		for chunk := range slices.Chunk(deleted, 250) {
+			if _, err := trainGitStep(ctx, wt, append([]string{"--literal-pathspecs", "rm", "-q", "--"}, chunk...)...); err != nil {
+				return 0, err
+			}
+		}
+		for chunk := range slices.Chunk(onMain, 250) {
+			if _, err := trainGitStep(ctx, wt, append([]string{"--literal-pathspecs", "checkout", "--theirs", "--"}, chunk...)...); err != nil {
+				return 0, err
+			}
+			if _, err := trainGitStep(ctx, wt, append([]string{"--literal-pathspecs", "add", "--"}, chunk...)...); err != nil {
+				return 0, err
 			}
 		}
 		if _, err := trainGitStep(ctx, wt, "-c", "core.editor=true", "commit", "--no-edit", "-q"); err != nil {
 			return 0, err
 		}
 	}
-	_, gone, err := sh(0, "git", "diff", "--name-only", "--diff-filter=A", P.BaseRef(), "HEAD")
+	_, gone, err := sh(0, "git", "diff", "--name-only", "-z", "--diff-filter=A", P.BaseRef(), "HEAD")
 	if err != nil {
 		return 0, err
 	}
+	var genFiles []string
+	for _, f := range splitNul(gone) {
+		if P.GeneratedFull(f) {
+			genFiles = append(genFiles, f)
+		}
+	}
 	var stale []string
-	for _, f := range splitLines(gone) {
-		if !P.GeneratedFull(f) {
-			continue
+	if len(genFiles) > 0 {
+		deletedInBase := make(map[string]bool, len(genFiles))
+		for chunk := range slices.Chunk(genFiles, 250) {
+			logArgs := append([]string{"git", "--literal-pathspecs", "log", "-m", "--no-renames", "--diff-filter=D", "--name-only", "--format=", "-z", P.BaseRef(), "--"}, chunk...)
+			logCode, logOut, err := sh(0, logArgs...)
+			if err != nil {
+				return 0, err
+			}
+			if logCode != 0 {
+				return 0, fmt.Errorf("git log failed: %s", runeSuffix(logOut, 500))
+			}
+			for _, f := range splitNul(logOut) {
+				deletedInBase[f] = true
+			}
 		}
-		_, h, err := sh(0, "git", "log", "-1", "--format=%h", P.BaseRef(), "--", f)
-		if err != nil {
-			return 0, err
-		}
-		if strings.TrimSpace(h) != "" {
-			stale = append(stale, f)
+		for _, f := range genFiles {
+			if deletedInBase[f] {
+				stale = append(stale, f)
+			}
 		}
 	}
 	if len(stale) > 0 { // generated file main deleted but this PR still carries: remove it
-		if _, err := trainGitStep(ctx, wt, append([]string{"rm", "-q", "--"}, stale...)...); err != nil {
-			return 0, err
+		for chunk := range slices.Chunk(stale, 250) {
+			if _, err := trainGitStep(ctx, wt, append([]string{"--literal-pathspecs", "rm", "-q", "--"}, chunk...)...); err != nil {
+				return 0, err
+			}
 		}
 		if _, err := trainGitStep(ctx, wt, "commit", "-q", "-m", "Drop generated files that main no longer tracks"); err != nil {
 			return 0, err

@@ -212,7 +212,7 @@ func landingFakeDraft(c *Fixture, head string, o landingDraftOpts) string {
 			f, _ := os.OpenFile(requests, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 			f.WriteString(head + "\n")
 			f.Close()
-		case len(args) > 1 && strings.HasSuffix(args[1], "/reviews"):
+		case len(args) > 1 && (strings.HasSuffix(args[1], "/reviews") || strings.Contains(args[1], "/reviews?")):
 			count := 1
 			if b, err := os.ReadFile(queries); err == nil {
 				fmt.Sscan(string(b), &count)
@@ -225,7 +225,9 @@ func landingFakeDraft(c *Fixture, head string, o landingDraftOpts) string {
 					` "user": {"login": "copilot-pull-request-reviewer[bot]", "type": "Bot"}}]`
 			}
 			inv.Printf("[%s]\n", page)
-		case len(args) > 1 && strings.HasSuffix(args[1], "/statuses"):
+		case len(args) > 1 && (strings.HasSuffix(args[1], "/status") || strings.Contains(args[1], "/status?")):
+			inv.Printf(`[{"statuses": %s}]`+"\n", mustJSON(t, statuses))
+		case len(args) > 1 && (strings.HasSuffix(args[1], "/statuses") || strings.Contains(args[1], "/statuses?")):
 			inv.Printf("[%s]\n", mustJSON(t, statuses))
 		case len(args) > 1 && strings.Contains(args[1], "/actions/workflows/"):
 			inv.Printf(`{"workflow_runs": [{"head_sha": %s, "head_branch": %s,`+
