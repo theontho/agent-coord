@@ -10,7 +10,7 @@ name: Release tools
 on:
   push:
     branches: [main]
-    paths: ["tools/**", "scripts/**", ".github/workflows/release.yml"]
+    paths: ["tools/**", "scripts/build-release", "scripts/release-tag", ".github/workflows/release.yml"]
   workflow_dispatch:
 
 permissions:
