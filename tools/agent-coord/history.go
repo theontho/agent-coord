@@ -113,6 +113,14 @@ func openHistoryFile(name string) (io.ReadCloser, error) {
 	}
 }
 
+// readHistoryNoMtime returns the events at or after since without filesystem
+// mtime pruning, for replaying copied or clock-skewed history files.
+func readHistoryNoMtime(since float64, path string) []map[string]any {
+	var events []map[string]any
+	eachHistoryFilteredWithMtime(since, path, nil, nil, false, func(e map[string]any) { events = append(events, e) })
+	return events
+}
+
 // readHistory returns the events at or after since, oldest first.
 func readHistory(since float64, path string) []map[string]any {
 	var events []map[string]any
@@ -525,11 +533,19 @@ func eachHistoryFiltered(since float64, path string, wantAny [][]byte, fn func(m
 // predicate run on each trimmed JSON line prior to json.Unmarshal (returning
 // false skips the line).
 func eachHistoryFilteredOpts(since float64, path string, wantAny [][]byte, rawFilter func([]byte) bool, fn func(map[string]any)) {
+	eachHistoryFilteredWithMtime(since, path, wantAny, rawFilter, true, fn)
+}
+
+func eachHistoryFilteredNoMtime(since float64, path string, wantAny [][]byte, fn func(map[string]any)) {
+	eachHistoryFilteredWithMtime(since, path, wantAny, nil, false, fn)
+}
+
+func eachHistoryFilteredWithMtime(since float64, path string, wantAny [][]byte, rawFilter func([]byte) bool, allowMtimeSkip bool, fn func(map[string]any)) {
 	activePath := path
 	if activePath == "" {
 		activePath = HistoryFile
 	}
-	useMtimeSkip := since > 0 && math.Abs(nowFn()-float64(time.Now().Unix())) < 300
+	useMtimeSkip := allowMtimeSkip && since > 0 && math.Abs(nowFn()-float64(time.Now().Unix())) < 300
 	var scanBuf []byte
 	for _, name := range historyFiles(path) {
 		if useMtimeSkip && name != activePath {

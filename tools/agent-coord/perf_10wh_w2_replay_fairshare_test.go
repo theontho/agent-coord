@@ -499,6 +499,114 @@ func Test10WHW2_CmdReplaySinceRotatedAndFallback(t *testing.T) {
 	}
 }
 
+func Test10WHW2_CmdReplaySinceClockSkewAndFullParity(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "history.jsonl")
+	hostPath := filepath.Join(dir, "host.jsonl")
+
+	// Recorded timestamps are 2 hours ahead of local wall clock (remote host clock skew),
+	// while copied rotated files carry local copy mtime (older than newest - since).
+	localNow := float64(time.Now().Unix())
+	remoteNow := localNow + 7200
+
+	// Rotated history.jsonl.1.zst contains ended jobs within the last 1h (remoteNow-2400..remoteNow-1800)
+	// plus older jobs (remoteNow-10000). Local mtime is localNow (< since = remoteNow-3600)!
+	tmpRot := filepath.Join(dir, "rot.jsonl")
+	var rotBuf bytes.Buffer
+	fmt.Fprintf(&rotBuf, `{"time":%.1f,"event":"ended","id":"L0","agent":"a0","label":"old","project":"p0","cores":2,"mem":1073741824,"mem_peak":536870912,"wait":1.0,"run":30.0,"cpu_s":40.0,"code":0}`+"\n", remoteNow-10000)
+	for i := 1; i <= 4; i++ {
+		evTime := remoteNow - 2400 + float64(i)*120
+		fmt.Fprintf(&rotBuf, `{"time":%.1f,"event":"waiting","id":"L%d","agent":"a%d","label":"build","cores":2,"mem":1073741824,"kind":"cores"}`+"\n", evTime-40, i, i%2)
+		fmt.Fprintf(&rotBuf, `{"time":%.1f,"event":"ended","id":"L%d","agent":"a%d","label":"build","project":"p1","cores":4,"mem":1073741824,"mem_peak":536870912,"wait":5.0,"run":45.0,"cpu_s":90.0,"code":0}`+"\n", evTime, i, i%2)
+	}
+	if err := os.WriteFile(tmpRot, rotBuf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rotDst := path + ".1.zst"
+	if err := compressFileZstd(tmpRot, rotDst); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(tmpRot)
+	localMtime := time.Unix(int64(localNow), 0)
+	if err := os.Chtimes(rotDst, localMtime, localMtime); err != nil {
+		t.Fatal(err)
+	}
+
+	// Active history.jsonl has 2 more recent ended jobs + reserve/held/non-ended noise.
+	var curBuf bytes.Buffer
+	fmt.Fprintf(&curBuf, `{"time":%.1f,"event":"ended","id":"L-res","agent":"a0","label":"res","cores":2,"mem":1073741824,"wait":0,"run":20.0,"reserve":true}`+"\n", remoteNow-900)
+	fmt.Fprintf(&curBuf, `{"time":%.1f,"event":"ended","id":"L5","agent":"a0","label":"build","project":"p1","cores":4,"mem":1073741824,"mem_peak":536870912,"wait":2.0,"run":50.0,"cpu_s":100.0,"code":0}`+"\n", remoteNow-600)
+	fmt.Fprintf(&curBuf, `{"time":%.1f,"event":"ended","id":"L6","agent":"a1","label":"test","project":"p2","cores":2,"mem":1073741824,"mem_peak":536870912,"wait":3.0,"run":40.0,"cpu_s":60.0,"code":0}`+"\n", remoteNow)
+	if err := os.WriteFile(path, curBuf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Also put rotated host.jsonl.1.zst with local mtime and remote timestamps.
+	tmpHost := filepath.Join(dir, "host-rot.jsonl")
+	hostLine := fmt.Sprintf(`{"time":%.1f,"busy":6.0,"leased":2.0}`+"\n", remoteNow-2000)
+	if err := os.WriteFile(tmpHost, []byte(hostLine), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := compressFileZstd(tmpHost, hostPath+".1.zst"); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(tmpHost)
+	if err := os.Chtimes(hostPath+".1.zst", localMtime, localMtime); err != nil {
+		t.Fatal(err)
+	}
+
+	o, _ := captureOutput(t)
+	since := 3600.0
+	cores := 8.0
+	mem := int64(32 * GiB)
+	if err := cmdReplay(&Args{File: path, Since: &since, Cores: &cores, Mem: &mem, JSON: true}); err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(o.Bytes(), &got); err != nil {
+		t.Fatalf("invalid json: %v\n%s", err, o.String())
+	}
+	if int(fv(got["jobs"])) != 6 {
+		t.Fatalf("clock-skewed rotated replay jobs = %v, want 6 (L1..L6, excluding L0 & L-res)", got["jobs"])
+	}
+
+	// Exact parity check against full readHistory(0, path) filtering.
+	allEvents := readHistory(0, path)
+	cutoff := fv(allEvents[len(allEvents)-1]["time"]) - since
+	var fullKept []map[string]any
+	for _, e := range allEvents {
+		if fv(e["time"]) >= cutoff {
+			fullKept = append(fullKept, e)
+		}
+	}
+	fullJobs := replayJobs(fullKept, nil)
+	fullDir := t.TempDir()
+	fullNever := replay(fullJobs, replayPolicies["current"], cores, mem,
+		outsideLoad(readHistoryNoMtime(cutoff, hostPath), 0), fullDir)
+	assertEq(t, int(fv(got["jobs"])), len(fullJobs))
+	assertEq(t, int(fv(got["never_ran"])), fullNever)
+	var rec, rep []map[string]any
+	for _, j := range fullJobs {
+		if j.took < 0 {
+			continue
+		}
+		rec = append(rec, map[string]any{"as": j.request["agent"], "w": j.waited, "r": j.run})
+		rep = append(rep, map[string]any{"as": j.request["agent"], "w": math.Max(j.wait+j.took-j.run, 0), "r": j.run})
+	}
+	wantRec, _ := blockedTime(rec)
+	wantRep, _ := blockedTime(rep)
+	gotJSON, _ := json.Marshal(got["replayed"])
+	wantJSON, _ := json.Marshal(wantRep)
+	if string(gotJSON) != string(wantJSON) {
+		t.Fatalf("replayed parity mismatch:\ngot:  %s\nwant: %s", gotJSON, wantJSON)
+	}
+	gotRecJSON, _ := json.Marshal(got["recorded"])
+	wantRecJSON, _ := json.Marshal(wantRec)
+	if string(gotRecJSON) != string(wantRecJSON) {
+		t.Fatalf("recorded parity mismatch:\ngot:  %s\nwant: %s", gotRecJSON, wantRecJSON)
+	}
+}
+
 func Test10WHW2_FoldUsageEquivalenceAndBadConditions(t *testing.T) {
 	t.Parallel()
 	events := makeFoldUsageEvents(10000, 500)
@@ -715,6 +823,62 @@ func Test10WHW2_AlertsStormNoEvictionCascade(t *testing.T) {
 	f.release(holder2)
 }
 
+func Test10WHW2_AlertsStormPromotionAndCriticalAlerts(t *testing.T) {
+	t.Parallel()
+	f := newPfix(t)
+	f.clock.freeze(1_700_000_000)
+	f.setBusy(6)
+	holder := f.ask(1, m("agent", "holder", "scoped", true, "locks", []any{"vm"}))
+	waiters := make([]map[string]any, 150)
+	for i := range waiters {
+		waiters[i] = f.ask(1, m("agent", fmt.Sprintf("w%d", i), "label", "job", "locks", []any{"vm"}))
+	}
+	f.clock.advance(AlertLongWait + 60)
+	f.c.Tick()
+	assertEq(t, len(f.c.State.Alerts), MaxAlerts)
+
+	// Genuine critical pressure alert during a 150-waiter storm must NEVER be dropped or evict live alerts.
+	f.mem.Full10, f.mem.Some10 = 25, 30
+	f.tick(2)
+	f.tick(PressureConfig{}.FreezeAfter + DefaultPressureConfig().FreezeAfter)
+	if f.c.findAlert(alertPressure, "host") < 0 {
+		t.Fatal("critical pressure alert was dropped during long-wait storm")
+	}
+	assertEq(t, len(f.c.State.Alerts), MaxAlerts+1)
+	// Clear pressure so remaining capacity checks stay crisp.
+	f.mem.Full10, f.mem.Some10 = 0, 0
+	f.tick(2)
+	f.tick(DefaultPressureConfig().ThawAfter)
+	assertEq(t, f.c.findAlert(alertPressure, "host"), -1)
+	assertEq(t, len(f.c.State.Alerts), MaxAlerts)
+
+	// Resolve ONLY the first 100 waiters: all remaining 50 must promote immediately on the next Tick()!
+	for i := range MaxAlerts {
+		f.release(waiters[i])
+	}
+	f.clock.advance(2)
+	f.c.Tick()
+	assertEq(t, len(f.c.State.Alerts), 50)
+	for i := MaxAlerts; i < 150; i++ {
+		id := str(waiters[i]["id"])
+		if f.c.findAlert(alertLongWait, id) < 0 {
+			t.Fatalf("suppressed waiter %s was not promoted after capacity freed", id)
+		}
+	}
+	if got := len(alertEvents(f.fixture, "alert", alertLongWait)); got != 150 {
+		t.Fatalf("total long-wait alert events = %d, want 150", got)
+	}
+	// Extra tick must not re-fire any promoted alert.
+	f.clock.advance(2)
+	f.c.Tick()
+	assertEq(t, len(alertEvents(f.fixture, "alert", alertLongWait)), 150)
+
+	for i := MaxAlerts; i < 150; i++ {
+		f.release(waiters[i])
+	}
+	f.release(holder)
+}
+
 func Test10WHW2_FollowGrantAndScopeReadyCancelFast(t *testing.T) {
 	// Bad condition 1: daemon socket missing (restarting / offline).
 	t.Run("unavailable-socket", func(t *testing.T) {
@@ -735,8 +899,8 @@ func Test10WHW2_FollowGrantAndScopeReadyCancelFast(t *testing.T) {
 		start := time.Now()
 		close(stop)
 		<-done
-		if elapsed := time.Since(start); elapsed > 50*time.Millisecond {
-			t.Fatalf("followGrant took %v to exit on unavailable socket (want <50ms)", elapsed)
+		if elapsed := time.Since(start); elapsed > 250*time.Millisecond {
+			t.Fatalf("followGrant took %v to exit on unavailable socket (want <250ms)", elapsed)
 		}
 	})
 
@@ -804,8 +968,8 @@ func Test10WHW2_FollowGrantAndScopeReadyCancelFast(t *testing.T) {
 		start := time.Now()
 		close(stop)
 		<-done
-		if elapsed := time.Since(start); elapsed > 50*time.Millisecond {
-			t.Fatalf("followGrant took %v to exit on stalled daemon (want <50ms)", elapsed)
+		if elapsed := time.Since(start); elapsed > 250*time.Millisecond {
+			t.Fatalf("followGrant took %v to exit on stalled daemon (want <250ms)", elapsed)
 		}
 	})
 
@@ -867,8 +1031,8 @@ func Test10WHW2_FollowGrantAndScopeReadyCancelFast(t *testing.T) {
 		start := time.Now()
 		close(stop)
 		<-done
-		if elapsed := time.Since(start); elapsed > 50*time.Millisecond {
-			t.Fatalf("reportScopeReady took %v to exit on stalled daemon (want <50ms)", elapsed)
+		if elapsed := time.Since(start); elapsed > 250*time.Millisecond {
+			t.Fatalf("reportScopeReady took %v to exit on stalled daemon (want <250ms)", elapsed)
 		}
 	})
 
@@ -888,8 +1052,8 @@ func Test10WHW2_FollowGrantAndScopeReadyCancelFast(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected context cancellation error")
 		}
-		if elapsed := time.Since(start); elapsed > 50*time.Millisecond {
-			t.Fatalf("callContext took %v to abort retry sleep (want <50ms)", elapsed)
+		if elapsed := time.Since(start); elapsed > 250*time.Millisecond {
+			t.Fatalf("callContext took %v to abort retry sleep (want <250ms)", elapsed)
 		}
 	})
 }

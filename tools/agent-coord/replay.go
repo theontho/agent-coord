@@ -340,11 +340,11 @@ func cmdReplay(a *Args) error {
 	if a.Since != nil {
 		if newest, ok := newestHistoryTime(path); ok {
 			since = newest - *a.Since
-			eachHistoryFiltered(since, path, wantEnded, func(e map[string]any) {
+			eachHistoryFilteredNoMtime(since, path, wantEnded, func(e map[string]any) {
 				kept = append(kept, e)
 			})
 		} else {
-			events := readHistory(0, path)
+			events := readHistoryNoMtime(0, path)
 			if len(events) > 0 {
 				since = fv(events[len(events)-1]["time"]) - *a.Since
 				for _, e := range events {
@@ -355,11 +355,11 @@ func cmdReplay(a *Args) error {
 			}
 		}
 	} else {
-		eachHistoryFiltered(0, path, wantEnded, func(e map[string]any) {
+		eachHistoryFilteredNoMtime(0, path, wantEnded, func(e map[string]any) {
 			kept = append(kept, e)
 		})
 	}
-	jobs := replayJobs(kept, readHistory(0, filepath.Join(filepath.Dir(path), "jobs.jsonl")))
+	jobs := replayJobs(kept, readHistoryNoMtime(0, filepath.Join(filepath.Dir(path), "jobs.jsonl")))
 	if len(jobs) == 0 {
 		return fail("agent-coord replay: no finished jobs in %s", a.File)
 	}
@@ -371,7 +371,7 @@ func cmdReplay(a *Args) error {
 		mem = *a.Mem
 	}
 	never := replay(jobs, policy, cores, mem,
-		outsideLoad(readHistory(since, filepath.Join(filepath.Dir(path), "host.jsonl")), a.Outside), "")
+		outsideLoad(readHistoryNoMtime(since, filepath.Join(filepath.Dir(path), "host.jsonl")), a.Outside), "")
 
 	var recorded, replayed []map[string]any
 	for _, j := range jobs {

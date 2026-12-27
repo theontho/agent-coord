@@ -93,6 +93,8 @@ func gzipMonth(path string) error {
 		if err != nil {
 			return fail(err)
 		}
+	} else if !os.IsNotExist(err) {
+		return fail(err)
 	}
 	if err := bw.Flush(); err != nil {
 		return fail(err)

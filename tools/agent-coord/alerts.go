@@ -5,6 +5,7 @@ import (
 	"math"
 	"runtime"
 	"slices"
+	"sort"
 	"sync"
 	"weak"
 )
@@ -59,10 +60,26 @@ type alertKey struct {
 	kind, subject string
 }
 
+type suppressedAlert struct {
+	alert *Alert
+	tell  string
+}
+
 // alertTracker records alert occurrences suppressed while len(State.Alerts) >= MaxAlerts
 // so an active storm never evicts live alerts and re-fires them on every tick.
 type alertTracker struct {
-	suppressed map[alertKey]struct{}
+	suppressed map[alertKey]suppressedAlert
+}
+
+// isCriticalAlert identifies host-health, pressure, disk, and state-integrity
+// alerts that must never be dropped even when noisy per-lease alerts fill MaxAlerts.
+func isCriticalAlert(kind string) bool {
+	switch kind {
+	case alertPressure, alertThawFailed, alertDiskLow, alertStateUnsaved, alertStateLost:
+		return true
+	default:
+		return false
+	}
 }
 
 var (
@@ -87,7 +104,7 @@ func (c *Coordinator) alertTracker(create bool) *alertTracker {
 	alertTrackerMu.Lock()
 	st = alertTrackers[wp]
 	if st == nil {
-		st = &alertTracker{suppressed: map[alertKey]struct{}{}}
+		st = &alertTracker{suppressed: map[alertKey]suppressedAlert{}}
 		alertTrackers[wp] = st
 		runtime.AddCleanup(c, cleanupAlertTracker, wp)
 	}
@@ -110,11 +127,14 @@ func (c *Coordinator) raiseAlert(a *Alert, tell string) bool {
 	key := alertKey{a.Kind, a.Subject}
 	if st := c.alertTracker(false); st != nil {
 		if _, ok := st.suppressed[key]; ok {
-			return false
+			if !isCriticalAlert(a.Kind) && len(c.State.Alerts) >= MaxAlerts {
+				return false
+			}
+			delete(st.suppressed, key)
 		}
 	}
-	if len(c.State.Alerts) >= MaxAlerts {
-		c.alertTracker(true).suppressed[key] = struct{}{}
+	if !isCriticalAlert(a.Kind) && len(c.State.Alerts) >= MaxAlerts {
+		c.alertTracker(true).suppressed[key] = suppressedAlert{alert: a, tell: tell}
 		return false
 	}
 	a.Raised = c.now()
@@ -186,6 +206,10 @@ func (c *Coordinator) checkAlerts(cpu map[string]float64) bool {
 		}
 		if st != nil {
 			if _, ok := st.suppressed[key]; ok {
+				if len(c.State.Alerts) < MaxAlerts || isCriticalAlert(kind) {
+					delete(st.suppressed, key)
+					return false
+				}
 				active[key] = true
 				return true
 			}
@@ -295,6 +319,32 @@ func (c *Coordinator) checkAlerts(cpu map[string]float64) bool {
 			}
 			if !active[key] {
 				delete(st.suppressed, key)
+			}
+		}
+		if len(st.suppressed) > 0 && len(c.State.Alerts) < MaxAlerts {
+			keys := make([]alertKey, 0, len(st.suppressed))
+			for key := range st.suppressed {
+				keys = append(keys, key)
+			}
+			sort.Slice(keys, func(i, j int) bool {
+				si, sj := st.suppressed[keys[i]].alert.Since, st.suppressed[keys[j]].alert.Since
+				if si != sj {
+					return si < sj
+				}
+				if keys[i].kind != keys[j].kind {
+					return keys[i].kind < keys[j].kind
+				}
+				return keys[i].subject < keys[j].subject
+			})
+			for _, key := range keys {
+				if len(c.State.Alerts) >= MaxAlerts {
+					break
+				}
+				sup := st.suppressed[key]
+				delete(st.suppressed, key)
+				if c.raiseAlert(sup.alert, sup.tell) {
+					changed = true
+				}
 			}
 		}
 	}
