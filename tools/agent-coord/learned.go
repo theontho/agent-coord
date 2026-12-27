@@ -85,6 +85,9 @@ func (c *Coordinator) loadSamples() {
 		return
 	}
 	c.resetLearned()
+	if c.memoryOnly {
+		return
+	}
 	if c.loadLearned() {
 		c.forgetLearned()
 		return
@@ -200,7 +203,7 @@ func (c *Coordinator) forgetLearned() {
 // saveLearned writes learned.json if it changed, at most every
 // LearnedSaveEvery unless now is set.
 func (c *Coordinator) saveLearned(now bool) {
-	if c.samples == nil || !c.learnedDirty || (!now && time.Since(c.learnedAt) < LearnedSaveEvery) {
+	if c.memoryOnly || c.samples == nil || !c.learnedDirty || (!now && time.Since(c.learnedAt) < LearnedSaveEvery) {
 		return
 	}
 	c.forgetLearned()

@@ -71,7 +71,7 @@ func defaultLookupSourceGitInfo(expectedRev string) (branch, commit string, dirt
 	}
 	dir := filepath.Dir(file)
 	runGit := func(args ...string) (string, bool) {
-		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
 		out, err := cmd.Output()

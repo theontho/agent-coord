@@ -20,7 +20,7 @@
 #
 # Needs a systemd user session (systemctl --user works, XDG_RUNTIME_DIR/bus
 # exists), go, jq and at least 3 CPUs (so the lease starts above its MIN).
-# Usage: tools/agent-coord/e2e_elastic.sh   (about 75 s: 60 s warmup + idle)
+# Usage: tools/agent-coord/e2e_elastic.sh   (about 17 s: 2 s warmup + idle)
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -44,10 +44,11 @@ export AGENT_COORD_AS=e2e
 export AGENT_COORD_PRESSURE_DIR=$work/pressure
 mkdir -p "$AGENT_COORD_STATE_DIR" "$AGENT_COORD_RUNTIME_DIR" "$AGENT_COORD_PRESSURE_DIR"
 # Short idle shrink: an idle lease is offered down after 5 s idle (once its
-# 60 s warmup is over), at most every 5 s. Pressure pauses after 2 s.
+# 2 s warmup is over), at most every 5 s. Pressure pauses after 2 s.
 cat >"$AGENT_COORD_CONFIG" <<'EOF'
 idle_after = 5
 resize_interval = 5
+resize_warmup = 2
 pressure_freeze_after = 2
 pressure_thaw_after = 2
 EOF
@@ -184,7 +185,7 @@ high=$(systemctl --user show -p MemoryHigh --value "$scope")
 [[ $high == 483183819 ]] || die "MemoryHigh is $high, want 483183819 (90% of 512M)"
 log "scope cgroup $cgroup: memory.oom.group 1, memory.high 90% of --mem"
 
-log "waiting for the idle shrink to 1 core (warmup 60 s + idle 5 s)"
+log "waiting for the idle shrink to 1 core (warmup 2 s + idle 5 s)"
 shrunk() { [[ $(quota) == 1s && $(lease_cores) == 1 ]]; }
 wait_for "$timeout_s" "the idle shrink" shrunk
 log "scope CPUQuota is now 1 core; lease file says 1"

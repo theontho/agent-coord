@@ -173,6 +173,7 @@ func TestRunPortsExportsTheBlock(t *testing.T) {
 }
 
 func TestPortsCLI(t *testing.T) {
+	t.Parallel()
 	dir := startTestService(t)
 	o, errs, code := cliProcess(t, dir, "--as", "w1", "ports", "--count", "3")
 	base, err := strconv.Atoi(strings.TrimSpace(o))
@@ -195,6 +196,7 @@ func TestPortsCLI(t *testing.T) {
 }
 
 func TestServiceRunWithPortsAndJobserver(t *testing.T) {
+	t.Parallel()
 	dir := startTestService(t)
 	if !spawnWorks() || !jobserverSupported {
 		t.Skip("needs a real spawnLimited and a jobserver")

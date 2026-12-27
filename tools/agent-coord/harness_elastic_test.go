@@ -6,7 +6,6 @@ package main
 
 import (
 	"math"
-	"os/exec"
 	"path/filepath"
 	"testing"
 )
@@ -28,6 +27,7 @@ type efix struct {
 	checkGrants bool
 	resized     []resizeCall
 	failing     map[string]bool // scopes whose resize fails
+	nextPID     int
 	c           *Coordinator
 }
 
@@ -47,6 +47,8 @@ func newEfix(t *testing.T) *efix {
 		TreePIDs:     func(pid int) []int { return []int{pid} },
 		ScopeMemory:  func(int) (int64, *int64, bool) { return 0, nil, false },
 		GPUSample:    func() (float64, bool) { return 0, false },
+		Alive:        func(int) bool { return true },
+		ProcessStart: func(pid int) string { return "efix-" + itoa(pid) },
 		JobTelemetry: ptr(false),
 		Resize:       f.resize,
 		Now:          func() float64 { return f.now },
@@ -62,19 +64,10 @@ func (f *efix) resize(scope string, cores float64) bool {
 	return !f.failing[scope]
 }
 
-// pid is a real, live process of our own to hold a lease (only ever probed
-// for liveness).
+// pid returns a synthetic live PID for tests that only probe liveness via hooks.
 func (f *efix) pid() int {
-	f.t.Helper()
-	cmd := exec.Command("sleep", "300")
-	if err := cmd.Start(); err != nil {
-		f.t.Fatal(err)
-	}
-	f.t.Cleanup(func() {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-	})
-	return cmd.Process.Pid
+	f.nextPID++
+	return 100000 + f.nextPID
 }
 
 // ask requests cores (MIN:high when high > 0) as project (agent: the

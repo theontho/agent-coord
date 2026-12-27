@@ -302,6 +302,8 @@ func TestDiskPoolLeaseWaitCleanKeepRestartAndStatus(t *testing.T) {
 	restarted := newCoordinator(filepath.Join(f.dir, "state.json"), Options{
 		HistoryFile:  filepath.Join(f.dir, "history.jsonl"),
 		Capacity:     func() (float64, int64) { return 8, 64 * GiB },
+		Alive:        f.c.alive,
+		ProcessStart: f.c.processStart,
 		JobTelemetry: ptr(false),
 		Now:          func() float64 { return f.now },
 		Mono:         func() float64 { return f.mono },

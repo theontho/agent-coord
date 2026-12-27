@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -46,16 +47,47 @@ func TestServeSpeaksOneJSONLinePerConnection(t *testing.T) {
 }
 
 func TestProfileOpWritesACPUProfileAndCountsRequests(t *testing.T) {
+	setConst(t, &profileMinSeconds, 0.05)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseHook := func() { releaseOnce.Do(func() { close(release) }) }
+	setConst(t, &profileStartedHook, func() {
+		close(started)
+		<-release
+	})
 	c := newCoordinator(filepath.Join(t.TempDir(), "state.json"), Options{
 		Measure:  func() Sample { return Sample{Available: 64 * GiB} },
 		Capacity: func() (float64, int64) { return 8, 16 * GiB },
 	})
-	done := make(chan map[string]any)
-	go func() { done <- answer([]byte(`{"op":"profile","seconds":1}`), c, "", func() {}) }()
-	time.Sleep(200 * time.Millisecond)
+	var r map[string]any
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		r = answer([]byte(`{"op":"profile","seconds":0.05}`), c, "", func() {})
+	}()
+	defer func() {
+		releaseHook()
+		select {
+		case <-finished:
+		case <-time.After(3 * time.Second):
+		}
+	}()
+	select {
+	case <-started:
+	case <-finished:
+		t.Fatalf("profile exited before starting: %v", r)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for profile to start")
+	}
 	answer([]byte(`{"op":"ping","agent":"a"}`), c, "", func() {})
 	answer([]byte(`{"op":"ping","agent":"a"}`), c, "", func() {})
-	r := <-done
+	releaseHook()
+	select {
+	case <-finished:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for profile to finish")
+	}
 	info, err := os.Stat(str(r["path"]))
 	if err != nil || info.Size() == 0 {
 		t.Fatalf("profile %v: %v", r, err)
@@ -117,58 +149,100 @@ func TestServeContextDrainsInFlightAndUnblocksIdleOnShutdown(t *testing.T) {
 	if windows {
 		t.Skip("Unix socket")
 	}
+	setConst(t, &profileMinSeconds, 0.05)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseHook := func() { releaseOnce.Do(func() { close(release) }) }
+	setConst(t, &profileStartedHook, func() {
+		close(started)
+		<-release
+	})
 	dir := shortTempDir(t)
 	sock := filepath.Join(dir, "sock")
 	ctx, cancel := context.WithCancel(context.Background())
-	ready, done := make(chan struct{}), make(chan error, 1)
+	ready, done, exited := make(chan struct{}), make(chan error, 1), make(chan struct{})
 	captureOutput(t)
 	go func() {
+		defer close(exited)
 		done <- serveContext(ctx, sock, filepath.Join(dir, "state.json"), Options{
 			Measure: func() Sample { return Sample{Available: 64 * GiB} },
 		}, ready)
 	}()
-	<-ready
+	defer func() {
+		releaseHook()
+		cancel()
+		select {
+		case <-exited:
+		case <-time.After(3 * time.Second):
+		}
+	}()
+	select {
+	case <-ready:
+	case err := <-done:
+		t.Fatalf("serveContext exited before ready: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for server ready")
+	}
 
 	// 1. Open an idle half-open connection that never sends '\n'.
 	idleConn, err := net.Dial("unix", sock)
 	if err != nil {
-		cancel()
-		<-done
 		t.Fatalf("dial idle: %v", err)
 	}
 	defer idleConn.Close()
-	// Give the accept loop a moment to register idleConn.
-	time.Sleep(30 * time.Millisecond)
+	// Ensure the accept loop has accepted and registered idleConn before proceeding.
+	if _, err := rawCall(map[string]any{"op": "ping"}, sock); err != nil {
+		t.Fatalf("ping after idle dial: %v", err)
+	}
 
-	// 2. Start a valid in-flight request (profile 1s runs inside handleConn outside c.mu)
+	// 2. Start a valid in-flight request (profile runs inside handleConn outside c.mu)
 	//    and cancel ctx while it is executing. serveContext must wait for it to reply
 	//    before returning, while immediately unblocking idleConn.
 	inflightConn, err := net.Dial("unix", sock)
 	if err != nil {
-		cancel()
-		<-done
 		t.Fatalf("dial inflight: %v", err)
 	}
 	defer inflightConn.Close()
-	if _, err := inflightConn.Write([]byte(`{"op":"profile","seconds":1}` + "\n")); err != nil {
-		cancel()
-		<-done
+	type readResult struct {
+		line string
+		err  error
+	}
+	replyCh := make(chan readResult, 1)
+	go func() {
+		line, err := bufio.NewReader(inflightConn).ReadString('\n')
+		replyCh <- readResult{line, err}
+	}()
+	if _, err := inflightConn.Write([]byte(`{"op":"profile","seconds":0.05}` + "\n")); err != nil {
 		t.Fatalf("write inflight: %v", err)
 	}
-	time.Sleep(150 * time.Millisecond)
+	select {
+	case <-started:
+	case r := <-replyCh:
+		t.Fatalf("profile failed before starting: err=%v line=%q", r.err, r.line)
+	case err := <-done:
+		t.Fatalf("serveContext exited before profile started: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for profile to start")
+	}
 
 	cancel()
 	// Server must NOT exit while the in-flight profile request is still running.
 	select {
 	case err := <-done:
 		t.Fatalf("serveContext exited before in-flight request finished (err=%v)", err)
-	case <-time.After(150 * time.Millisecond):
+	case <-time.After(40 * time.Millisecond):
 	}
+	releaseHook()
 
 	// In-flight request finishes and receives its reply cleanly.
-	reply, err := bufio.NewReader(inflightConn).ReadString('\n')
-	if err != nil || !strings.Contains(reply, `"path":`) {
-		t.Fatalf("in-flight reply: err=%v line=%q", err, reply)
+	select {
+	case r := <-replyCh:
+		if r.err != nil || !strings.Contains(r.line, `"path":`) {
+			t.Fatalf("in-flight reply: err=%v line=%q", r.err, r.line)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for in-flight reply")
 	}
 
 	// Now serveContext must drain and exit promptly (NOT wait 5 minutes on idleConn).
@@ -179,6 +253,74 @@ func TestServeContextDrainsInFlightAndUnblocksIdleOnShutdown(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("serveContext hung waiting for idle connection on shutdown")
+	}
+}
+
+func TestServeContextMemoryOnlyWritesNoFiles(t *testing.T) {
+	sockDir := shortTempDir(t)
+	stateDir := t.TempDir()
+	sock := filepath.Join(sockDir, "sock")
+	ctx, cancel := context.WithCancel(context.Background())
+	ready, done, exited := make(chan struct{}), make(chan error, 1), make(chan struct{})
+	captureOutput(t)
+	go func() {
+		defer close(exited)
+		done <- serveContext(ctx, sock, filepath.Join(stateDir, "state.json"), Options{
+			Measure:    func() Sample { return Sample{Available: 64 * GiB} },
+			Capacity:   func() (float64, int64) { return 8, 16 * GiB },
+			MemoryOnly: true,
+		}, ready)
+	}()
+	defer func() {
+		cancel()
+		select {
+		case <-exited:
+		case <-time.After(3 * time.Second):
+		}
+	}()
+	select {
+	case <-ready:
+	case err := <-done:
+		t.Fatalf("serveContext exited before ready: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for server ready")
+	}
+
+	got, err := rawCall(map[string]any{
+		"op": "acquire", "agent": "a", "label": "build", "cores": 1.0, "mem": float64(GiB), "pid": os.Getpid(),
+	}, sock)
+	if err != nil || got["state"] != "granted" {
+		t.Fatalf("acquire: err=%v reply=%v", err, got)
+	}
+	if _, err := rawCall(map[string]any{"op": "send", "agent": "a", "to": "b", "text": "hi"}, sock); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	if _, err := rawCall(map[string]any{
+		"op": "release", "agent": "a", "id": got["id"], "pid": os.Getpid(),
+	}, sock); err != nil {
+		t.Fatalf("release: %v", err)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("serveContext returned error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for MemoryOnly server shutdown")
+	}
+
+	entries, err := os.ReadDir(stateDir)
+	if err != nil {
+		t.Fatalf("ReadDir(%s): %v", stateDir, err)
+	}
+	if len(entries) != 0 {
+		names := make([]string, 0, len(entries))
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Fatalf("MemoryOnly server wrote files on shutdown: %v", names)
 	}
 }
 

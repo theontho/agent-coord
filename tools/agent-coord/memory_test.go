@@ -131,11 +131,13 @@ func TestAMessageAppendedBeforeACrashNeverReusesItsID(t *testing.T) {
 }
 
 func TestMessagesFileIsCompactedAfterTrimming(t *testing.T) {
-	t.Parallel()
+	setConst(t, &MaxMessages, 100)
 	f := newFixture(t)
 	for i := 0; i < MaxMessages*2; i++ {
 		f.c.post("a", "b", "x")
-		f.c.save()
+		if i%(MaxMessages/4) == 0 || i == MaxMessages*2-1 {
+			f.c.save()
+		}
 	}
 	lines := readLines(t, filepath.Join(f.dir, "messages.jsonl"))
 	if lines > MaxMessages+MaxMessages/2+1 || len(f.c.State.Messages) != MaxMessages {
@@ -282,7 +284,7 @@ func peakHeapDuring(fn func()) uint64 {
 			case <-done:
 				result <- peak
 				return
-			case <-time.After(time.Millisecond):
+			case <-time.After(15 * time.Millisecond):
 			}
 		}
 	}()

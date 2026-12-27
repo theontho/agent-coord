@@ -40,6 +40,9 @@ func (c *Coordinator) sidePath(name string) string {
 
 // loadSideFiles adds agents.json and messages.jsonl to the loaded state.
 func (c *Coordinator) loadSideFiles() {
+	if c.memoryOnly {
+		return
+	}
 	s := c.State
 	if data, err := os.ReadFile(c.sidePath("agents.json")); err == nil {
 		var agents map[string]*AgentSeen
@@ -94,7 +97,7 @@ func (c *Coordinator) loadSideFiles() {
 
 // appendMessage adds a posted message to messages.jsonl.
 func (c *Coordinator) appendMessage(m *Message) {
-	if c.side.msgRewrite {
+	if c.memoryOnly || c.side.msgRewrite {
 		return // the next save writes them all
 	}
 	line, err := json.Marshal(m)
@@ -124,6 +127,9 @@ func (c *Coordinator) appendMessage(m *Message) {
 // at most every AgentsSaveEvery) and rewrites messages.jsonl once trimming
 // left it long.
 func (c *Coordinator) saveSideFiles() {
+	if c.memoryOnly {
+		return
+	}
 	e := &c.side
 	if e.agents == nil || time.Since(e.agentsAt) >= AgentsSaveEvery {
 		if data, err := json.Marshal(c.State.Agents); err == nil {

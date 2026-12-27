@@ -149,6 +149,7 @@ type Coordinator struct {
 	warmupOnce    bool
 	jobTelemetry  bool
 	watchers      bool // watcher registration (Linux)
+	memoryOnly    bool // skip disk state/history persistence (for tests)
 
 	State *State
 	saved []byte
@@ -321,7 +322,7 @@ func newCoordinator(stateFile string, o Options) *Coordinator {
 		commandGuard: o.CommandGuard, leaseCgroups: o.LeaseCgroups, cgroupStats: o.CgroupStats,
 		gpuStats: o.GPUStats, diskFree: o.DiskFree, now: o.Now, mono: o.Mono,
 		measuredMem: MeasuredMem, learnedCPU: LearnedCPU, cpuOvercommit: CPUOvercommit,
-		warmupOnce: WarmupOnce, jobTelemetry: JobTelemetry, watchers: linux,
+		warmupOnce: WarmupOnce, jobTelemetry: JobTelemetry, watchers: linux, memoryOnly: o.MemoryOnly,
 		alive: alive, processStart: processStart, signalProcess: signalProcess,
 		unitPID: unitPID, readPidfile: readPidfile, mountOf: mountOf, privateTmp: privateTmp,
 		loadAverage: loadAverage,
@@ -342,6 +343,12 @@ func newCoordinator(stateFile string, o Options) *Coordinator {
 		rawCores: map[string]float64{}, sizeAvg: map[string]float64{}, idle: map[string]idleMark{},
 		resize: o.Resize, resizeAsync: o.ResizeAsync, resizes: map[string]*resizeEntry{},
 		resizeWake: make(chan struct{}, 1),
+	}
+	if o.Alive != nil {
+		c.alive = o.Alive
+	}
+	if o.ProcessStart != nil {
+		c.processStart = o.ProcessStart
 	}
 	c.setProperty, c.sliceSet, c.sliceFailed = o.SetProperty, map[string]string{}, map[string]float64{}
 	c.delegation, c.blockInfo = o.Delegation, o.BlockInfo
@@ -472,6 +479,10 @@ func newCoordinator(stateFile string, o Options) *Coordinator {
 	}
 	c.prune()
 	c.sweepPorts()
+	if c.memoryOnly {
+		c.resetLearned()
+		return c
+	}
 	c.reloadDiskPool()
 	if c.recovered != nil {
 		c.keepSlotsAfterRecovery()
@@ -536,6 +547,9 @@ func (c *Coordinator) Prime(s Sample) {
 // save writes the state if it changed (caller holds c.mu); in the service
 // it only marks the state dirty.
 func (c *Coordinator) save() {
+	if c.memoryOnly {
+		return
+	}
 	if c.coalesce {
 		c.dirty = true
 		return
@@ -548,6 +562,9 @@ func (c *Coordinator) save() {
 // snapshot saves the side files and returns the encoded state, or nil when
 // it is what was last encoded (caller holds c.mu).
 func (c *Coordinator) snapshot() []byte {
+	if c.memoryOnly {
+		return nil
+	}
 	c.saveSideFiles()
 	serialized, err := c.encodeState()
 	if err != nil || bytes.Equal(serialized, c.saved) {
@@ -559,7 +576,7 @@ func (c *Coordinator) snapshot() []byte {
 // stage encodes a dirty state for the writer and returns its sequence
 // number, 0 when nothing is new (caller holds c.mu; the service only).
 func (c *Coordinator) stage() int64 {
-	if !c.dirty {
+	if c.memoryOnly || !c.dirty {
 		return 0
 	}
 	c.dirty, c.mustFlush = false, false
@@ -573,6 +590,9 @@ func (c *Coordinator) stage() int64 {
 
 // flushState writes a dirty state now (outside c.mu while writing).
 func (c *Coordinator) flushState() {
+	if c.memoryOnly {
+		return
+	}
 	c.mu.Lock()
 	seq := c.stage()
 	c.mu.Unlock()
@@ -625,6 +645,9 @@ func (w *stateWriter) flush(seq int64, write func([]byte) bool) {
 // writeState replaces the state file with data (a temp file, then rename).
 // A failure is kept for an alert (stateAlerts) until a write succeeds.
 func (c *Coordinator) writeState(data []byte) bool {
+	if c.memoryOnly {
+		return false
+	}
 	err := c.replaceState(data)
 	if err != nil {
 		c.stderr("agent-coord: state: %v", err)
@@ -743,6 +766,9 @@ func (c *Coordinator) logWatcher(event string, w *Watcher, extra map[string]any)
 }
 
 func (c *Coordinator) appendHistory(e map[string]any) {
+	if c.memoryOnly {
+		return
+	}
 	line, err := json.Marshal(e)
 	if err == nil {
 		err = appendRotated(c.historyFile, line)
@@ -960,6 +986,9 @@ func (c *Coordinator) logEnd(x *Lease, held bool, extra map[string]any) map[stri
 // endTmp queues the job's record and its private temp directory (moved aside
 // at once, so nothing new lands in it) for FinishJobs.
 func (c *Coordinator) endTmp(leaseID string, rec map[string]any) {
+	if c.memoryOnly {
+		return
+	}
 	path := ""
 	if _, keep := c.State.KeepTmp[leaseID]; !keep && leaseIDPattern.MatchString(leaseID) {
 		candidate := filepath.Join(c.tmpRoot, leaseID)
@@ -1030,6 +1059,9 @@ func (c *Coordinator) FinishJobs() {
 // end); on the first write of a new month, gzips the earlier months' files
 // and drops those older than JobsKeepMonths. Never fails a request.
 func (c *Coordinator) appendJob(rec map[string]any) {
+	if c.memoryOnly {
+		return
+	}
 	t, _ := num(rec["t"])
 	month := time.Unix(int64(t), 0).UTC().Format("2006-01")
 	err := func() error {
@@ -1813,6 +1845,9 @@ func (c *Coordinator) recentFootprint(pid int) (int64, bool) {
 // Flush saves everything still pending (the state, including agents' last
 // seen times, and what was learned); the service calls it on the way out.
 func (c *Coordinator) Flush() {
+	if c.memoryOnly {
+		return
+	}
 	c.mu.Lock()
 	c.side.agentsAt = time.Time{}
 	c.saveLearned(true)

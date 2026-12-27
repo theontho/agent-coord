@@ -86,7 +86,7 @@ func newFakeProc(t *testing.T, tool, refuse string) *fakeProc {
 	oldRoot, oldCg, oldRun, oldLook, oldSettle, oldReg, oldPid :=
 		agentProcRoot, CgroupRoot, RuntimeDir, agentLookPath, agentSettle, agentRegister, getpid
 	agentProcRoot, CgroupRoot, RuntimeDir = f.root, cg, filepath.Join(dir, "ac")
-	agentSettle = 200 * time.Millisecond
+	agentSettle = 30 * time.Millisecond
 	getpid = func() int { return 401 }
 	agentLookPath = func(name string) (string, error) {
 		path := filepath.Join(f.bin, name)

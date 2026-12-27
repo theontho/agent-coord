@@ -64,7 +64,7 @@ func TestJobserverTokensGrowShrinkAndCleanup(t *testing.T) {
 	if !jobserverSupported {
 		t.Skip("no jobserver on this platform")
 	}
-	setConst(t, &jobserverPoll, jobserverPoll/10)
+	setConst(t, &jobserverPoll, jobserverPoll/20)
 	tmp := t.TempDir()
 	js, err := startJobserver(tmp, 4)
 	if err != nil {
@@ -89,9 +89,9 @@ func TestJobserverTokensGrowShrinkAndCleanup(t *testing.T) {
 	if _, err := client.Write([]byte("+++++")); err != nil {
 		t.Fatal(err)
 	}
-	deadline := 200
+	deadline := 1000
 	for js.state().owed > 0 && deadline > 0 {
-		sleepFn(0.01)
+		sleepFn(0.002)
 		deadline--
 	}
 	if s := js.state(); s.owed != 0 || s.circulating != 1 {
@@ -110,7 +110,7 @@ func TestJobserverFollowsTheLeaseFile(t *testing.T) {
 	if !jobserverSupported {
 		t.Skip("no jobserver on this platform")
 	}
-	setConst(t, &jobserverPoll, jobserverPoll/10)
+	setConst(t, &jobserverPoll, jobserverPoll/20)
 	js, err := startJobserver("", 2)
 	if err != nil {
 		t.Fatal(err)
@@ -121,8 +121,8 @@ func TestJobserverFollowsTheLeaseFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	js.Follow(file)
-	for i := 0; i < 200 && js.state().circulating != 4; i++ {
-		sleepFn(0.01)
+	for i := 0; i < 1000 && js.state().circulating != 4; i++ {
+		sleepFn(0.002)
 	}
 	if s := js.state(); s.circulating != 4 {
 		t.Fatalf("followed to %+v, want 4 tokens", s)
@@ -186,7 +186,7 @@ func TestRealMakeSharesTheLeaseCores(t *testing.T) {
 all: top sub1 sub2
 top: $(JOBS)
 $(JOBS):
-	@mkdir run/$@.$$$$ && ls run | wc -l >> max.log && sleep 0.1 && rmdir run/$@.$$$$
+	@mkdir run/$@.$$$$ && ls run | wc -l >> max.log && sleep 0.05 && rmdir run/$@.$$$$
 sub1 sub2:
 	@$(MAKE) --no-print-directory top
 .PHONY: all top sub1 sub2 $(JOBS)

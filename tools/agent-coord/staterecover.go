@@ -56,6 +56,9 @@ func decodeState(data []byte) (*State, error) {
 // loadState reads the state file into c.State, or recovers.
 func (c *Coordinator) loadState() {
 	c.State = newState()
+	if c.memoryOnly {
+		return
+	}
 	data, err := os.ReadFile(c.stateFile)
 	if os.IsNotExist(err) {
 		return

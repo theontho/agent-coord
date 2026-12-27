@@ -680,8 +680,10 @@ func (c *Coordinator) rebalance() bool {
 	}
 	changed := false
 	warming := map[*Lease]bool{}
-	for _, x := range c.warming() {
-		warming[x] = true
+	for _, x := range c.State.Leases {
+		if !x.Running && now-granted(x, now) < cfg.ResizeWarmup {
+			warming[x] = true
+		}
 	}
 	for _, x := range elastic {
 		own, measured := c.rawCores[x.ID]

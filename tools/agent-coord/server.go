@@ -72,22 +72,28 @@ func serveContext(ctx context.Context, socketPath, stateFile string, opts Option
 	if err := os.MkdirAll(filepath.Dir(socketPath), 0o700); err != nil {
 		return fail("agent-coord: %v", err)
 	}
+	out := opts.Out
+	if out == nil {
+		out = stdout
+	}
 	var releaseInstance func()
 	if windows {
 		var ok bool
 		if releaseInstance, ok = claimInstance(socketPath); !ok {
-			fmt.Fprintf(stdout, "agent-coord: already serving %s\n", socketPath)
+			fmt.Fprintf(out, "agent-coord: already serving %s\n", socketPath)
 			return nil
 		}
 		defer releaseInstance()
 	} else {
 		// Before touching the socket: a second service must not take it over,
 		// even if started with a different state directory.
-		release, ok := claimState(stateFile, StateLockWait)
-		if !ok {
-			return fail("agent-coord: another service is using %s", filepath.Dir(stateFile))
+		if !opts.MemoryOnly {
+			release, ok := claimState(stateFile, StateLockWait)
+			if !ok {
+				return fail("agent-coord: another service is using %s", filepath.Dir(stateFile))
+			}
+			defer release()
 		}
-		defer release()
 		if probe, err := net.DialTimeout("unix", socketPath, 500*time.Millisecond); err == nil {
 			_ = probe.Close()
 			return fail("agent-coord: another service is already listening on %s", socketPath)
@@ -224,7 +230,7 @@ func serveContext(ctx context.Context, socketPath, stateFile string, opts Option
 		}
 		readingMu.Unlock()
 	}()
-	fmt.Fprintf(stdout, "agent-coord: serving on %s\n", socketPath)
+	fmt.Fprintf(out, "agent-coord: serving on %s\n", socketPath)
 	if ready != nil {
 		close(ready)
 	}
@@ -249,7 +255,7 @@ func serveContext(ctx context.Context, socketPath, stateFile string, opts Option
 	coordinator.FinishJobs() // records of leases that just ended
 	coordinator.Flush()
 	if windows {
-		fmt.Fprintln(stdout, "agent-coord: stopped")
+		fmt.Fprintln(out, "agent-coord: stopped")
 	}
 	return nil
 }
@@ -363,6 +369,12 @@ func (o *opCounter) snapshot() map[string]int64 {
 	return out
 }
 
+// profileMinSeconds is the minimum CPU profile duration (var so tests can shorten it).
+var profileMinSeconds = 1.0
+
+// profileStartedHook, when non-nil, is called right after pprof.StartCPUProfile succeeds.
+var profileStartedHook func()
+
 // profile writes a CPU profile of the next "seconds" (1-300, default 30) to
 // the state directory and returns its path with the requests by op that
 // arrived meanwhile; with "kind":"heap", a heap profile (after a GC) at once
@@ -385,7 +397,7 @@ func profile(c *Coordinator, req map[string]any) map[string]any {
 	if v, ok := req["seconds"].(float64); ok {
 		seconds = v
 	}
-	if seconds < 1 || seconds > 300 {
+	if seconds < profileMinSeconds || seconds > 300 {
 		return map[string]any{"error": "seconds must be 1-300"}
 	}
 	path := filepath.Join(filepath.Dir(c.stateFile), fmt.Sprintf("cpu-%d.pprof", time.Now().Unix()))
@@ -399,6 +411,9 @@ func profile(c *Coordinator, req map[string]any) map[string]any {
 		return map[string]any{"error": err.Error()}
 	}
 	before, writes := requests.snapshot(), stateWrites.Load()
+	if profileStartedHook != nil {
+		profileStartedHook()
+	}
 	time.Sleep(time.Duration(seconds * float64(time.Second)))
 	pprof.StopCPUProfile()
 	after := requests.snapshot()
