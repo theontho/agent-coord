@@ -9,14 +9,19 @@ exec python3 - "$@" <<'EOF'
 from __future__ import annotations
 
 import argparse
+import gzip
+import hashlib
+import io
 import os
 import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
+import threading
 import tomllib
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -51,6 +56,17 @@ class GitBuildMeta:
     branch: str
     commit: str
     build_time: str
+
+
+@dataclass(frozen=True)
+class BuiltArtifact:
+    """Compiled binary plus its SHA-256 digest and optional gzip -1 archive."""
+
+    raw_path: Path
+    gz_path: Path | None
+    sha256: str
+    raw_size: int
+    gz_size: int
 
 
 def repo_root() -> Path:
@@ -152,6 +168,30 @@ def load_machines(config_path: Path, tool: str, only: list[str]) -> list[Machine
     return selected
 
 
+def _dirty_tree_max_mtime(root: Path, status_z: bytes) -> int | None:
+    """Return max integer mtime (seconds) across dirty/untracked paths in git status -z output."""
+    tokens = status_z.split(b"\0")
+    i = 0
+    max_mtime: int | None = None
+    while i < len(tokens):
+        entry = tokens[i]
+        i += 1
+        if len(entry) < 4:
+            continue
+        xy = entry[:2]
+        rel_path = os.fsdecode(entry[3:])
+        if xy[0:1] in (b"R", b"C") or xy[1:2] in (b"R", b"C"):
+            i += 1  # skip original path token for renames/copies
+        try:
+            st = (root / rel_path).lstat()
+        except OSError:
+            continue
+        mtime_sec = int(st.st_mtime)
+        if max_mtime is None or mtime_sec > max_mtime:
+            max_mtime = mtime_sec
+    return max_mtime
+
+
 def git_meta(root: Path) -> GitBuildMeta:
     def run_git(*args: str) -> str:
         res = subprocess.run(
@@ -166,21 +206,38 @@ def git_meta(root: Path) -> GitBuildMeta:
     if branch == "HEAD":
         branch = ""
     commit = run_git("rev-parse", "--short=12", "HEAD")
-    if commit and run_git("status", "--porcelain"):
+
+    status_res = subprocess.run(
+        ["git", "-C", str(root), "status", "--porcelain", "-z", "-uall"],
+        capture_output=True,
+        check=False,
+    )
+    status_z = status_res.stdout if status_res.returncode == 0 else b""
+    dirty = bool(status_z)
+    if commit and dirty:
         commit += "-dirty"
-    build_time = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    if sde := os.environ.get("SOURCE_DATE_EPOCH", "").strip():
+        try:
+            epoch = int(sde)
+        except ValueError as exc:
+            raise SystemExit(f"error: invalid SOURCE_DATE_EPOCH={sde!r}") from exc
+        build_time = datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    elif dirty:
+        max_mtime = _dirty_tree_max_mtime(root, status_z)
+        if max_mtime is not None:
+            build_time = datetime.fromtimestamp(max_mtime, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        else:
+            build_time = run_git("log", "-1", "--format=%cI") or "1970-01-01T00:00:00Z"
+    else:
+        build_time = run_git("log", "-1", "--format=%cI") or "1970-01-01T00:00:00Z"
+
     return GitBuildMeta(branch=branch, commit=commit, build_time=build_time)
 
 
-def build_targets(
-    root: Path,
-    spec: ToolSpec,
-    targets: set[tuple[str, str]],
-    meta: GitBuildMeta,
-    out_dir: Path,
-) -> dict[tuple[str, str, str], Path]:
-    """Cross-compile each needed (bin, os, arch) once into out_dir."""
-    ldflags = " ".join(
+def build_ldflags(spec: ToolSpec, meta: GitBuildMeta) -> str:
+    """Return Go -ldflags string stamping dev build metadata."""
+    return " ".join(
         [
             "-s",
             "-w",
@@ -190,64 +247,67 @@ def build_targets(
             f"-X {spec.version_pkg}.buildTime={meta.build_time}",
         ]
     )
-    jobs = [
-        (goos, goarch, bin_name, pkg)
-        for goos, goarch in sorted(targets)
-        for bin_name, pkg in spec.bins
-    ]
-    if not jobs:
-        return {}
 
-    for goos, goarch, bin_name, _ in jobs:
-        print(f"building {bin_name} ({goos}/{goarch}) commit={meta.commit or 'unknown'}...")
 
-    def build_one(job: tuple[str, str, str, str]) -> Path:
-        goos, goarch, bin_name, pkg = job
-        ext = ".exe" if goos == "windows" else ""
-        out_path = out_dir / f"{bin_name}-{goos}-{goarch}{ext}"
-        pkg_dir = root / "tools" / spec.name / pkg
-        env = os.environ.copy()
-        env["CGO_ENABLED"] = "0"
-        env["GOOS"] = goos
-        env["GOARCH"] = goarch
-        res = subprocess.run(
-            ["go", "build", "-trimpath", "-ldflags", ldflags, "-o", str(out_path), "."],
-            cwd=pkg_dir,
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if res.returncode != 0:
-            detail = res.stderr.strip() or res.stdout.strip() or f"exit {res.returncode}"
-            raise RuntimeError(f"build failed for {bin_name} ({goos}/{goarch}): {detail}")
-        return out_path
+def prepare_artifact(raw_path: Path, compress: bool) -> BuiltArtifact:
+    """Hash raw_path (SHA-256) and optionally write a gzip -1 compressed copy."""
+    digest = hashlib.sha256()
+    raw_size = 0
+    gz_path = raw_path.with_name(raw_path.name + ".gz") if compress else None
+    if gz_path is not None:
+        with raw_path.open("rb") as src_fh, gz_path.open("wb") as raw_gz_fh:
+            with gzip.GzipFile(fileobj=raw_gz_fh, mode="wb", compresslevel=1, mtime=0) as gz_fh:
+                while chunk := src_fh.read(65536):
+                    digest.update(chunk)
+                    gz_fh.write(chunk)
+                    raw_size += len(chunk)
+        gz_size = gz_path.stat().st_size
+    else:
+        with raw_path.open("rb") as src_fh:
+            while chunk := src_fh.read(65536):
+                digest.update(chunk)
+                raw_size += len(chunk)
+        gz_size = 0
+    return BuiltArtifact(
+        raw_path=raw_path,
+        gz_path=gz_path,
+        sha256=digest.hexdigest(),
+        raw_size=raw_size,
+        gz_size=gz_size,
+    )
 
-    max_workers = min(len(jobs), max(2, (os.cpu_count() or 2) // 2))
-    results: dict[tuple[str, str, str], Path] = {}
-    errors: dict[tuple[str, str, str], str] = {}
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        futs = {pool.submit(build_one, job): job for job in jobs}
-        for fut in as_completed(futs):
-            goos, goarch, bin_name, _ = futs[fut]
-            key = (bin_name, goos, goarch)
-            try:
-                results[key] = fut.result()
-            except Exception as exc:
-                errors[key] = str(exc)
 
-    if errors:
-        ordered_errors = [
-            errors[(bin_name, goos, goarch)]
-            for goos, goarch, bin_name, _ in jobs
-            if (bin_name, goos, goarch) in errors
-        ]
-        raise RuntimeError("\n".join(ordered_errors))
-
-    return {
-        (bin_name, goos, goarch): results[(bin_name, goos, goarch)]
-        for goos, goarch, bin_name, _ in jobs
-    }
+def build_one_target(
+    root: Path,
+    spec: ToolSpec,
+    goos: str,
+    goarch: str,
+    bin_name: str,
+    pkg: str,
+    ldflags: str,
+    out_dir: Path,
+    compress: bool,
+) -> BuiltArtifact:
+    """Cross-compile one (bin, os, arch) binary and prepare its upload artifact."""
+    ext = ".exe" if goos == "windows" else ""
+    out_path = out_dir / f"{bin_name}-{goos}-{goarch}{ext}"
+    pkg_dir = root / "tools" / spec.name / pkg
+    env = os.environ.copy()
+    env["CGO_ENABLED"] = "0"
+    env["GOOS"] = goos
+    env["GOARCH"] = goarch
+    res = subprocess.run(
+        ["go", "build", "-trimpath", "-ldflags", ldflags, "-o", str(out_path), "."],
+        cwd=pkg_dir,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        detail = res.stderr.strip() or res.stdout.strip() or f"exit {res.returncode}"
+        raise RuntimeError(f"build failed for {bin_name} ({goos}/{goarch}): {detail}")
+    return prepare_artifact(out_path, compress=compress)
 
 
 def remote_dir_expr(bin_dir: str) -> str:
@@ -258,40 +318,60 @@ def remote_dir_expr(bin_dir: str) -> str:
     return shlex.quote(bin_dir)
 
 
+def file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        while chunk := fh.read(65536):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def format_size(num_bytes: int) -> str:
+    return f"{num_bytes / 1_000_000:.2f} MB"
+
+
 def deploy_local(
     machine: Machine,
     spec: ToolSpec,
-    built: dict[tuple[str, str, str], Path],
+    artifacts: dict[str, BuiltArtifact],
+    force: bool = False,
 ) -> list[str]:
+    """Atomically install built binaries locally, skipping unchanged files unless force=True."""
     lines: list[str] = []
     dest_dir = Path(os.path.expanduser(machine.bin_dir))
     dest_dir.mkdir(parents=True, exist_ok=True)
     ext = ".exe" if machine.goos == "windows" else ""
+    updated = False
 
     for bin_name, _ in spec.bins:
-        src = built[(bin_name, machine.goos, machine.goarch)]
+        art = artifacts[bin_name]
         dst = dest_dir / f"{bin_name}{ext}"
+        if not force and dst.is_file() and file_sha256(dst) == art.sha256:
+            lines.append(f"  skipped {dst} (sha256 match)")
+            continue
         tmp = dest_dir / f"{bin_name}.dev.{os.getpid()}.tmp"
         try:
-            shutil.copyfile(src, tmp)
+            shutil.copyfile(art.raw_path, tmp)
             os.chmod(tmp, 0o755)
             os.replace(tmp, dst)
         except Exception:
             tmp.unlink(missing_ok=True)
             raise
+        updated = True
         lines.append(f"  installed {dst}")
 
-    if machine.restart == "launchd" and machine.service:
-        target = f"gui/{os.getuid()}/{machine.service}"
-        res = subprocess.run(["launchctl", "kickstart", "-k", target], capture_output=True, text=True, check=False)
-        if res.returncode != 0:
-            raise RuntimeError(f"launchctl kickstart -k {target} failed: {res.stderr.strip() or res.stdout.strip()}")
-        lines.append(f"  restarted {target}")
-    elif machine.restart == "systemd" and machine.service:
-        res = subprocess.run(["systemctl", "--user", "restart", machine.service], capture_output=True, text=True, check=False)
-        if res.returncode != 0:
-            raise RuntimeError(f"systemctl --user restart {machine.service} failed: {res.stderr.strip() or res.stdout.strip()}")
-        lines.append(f"  restarted {machine.service}")
+    if updated:
+        if machine.restart == "launchd" and machine.service:
+            target = f"gui/{os.getuid()}/{machine.service}"
+            res = subprocess.run(["launchctl", "kickstart", "-k", target], capture_output=True, text=True, check=False)
+            if res.returncode != 0:
+                raise RuntimeError(f"launchctl kickstart -k {target} failed: {res.stderr.strip() or res.stdout.strip()}")
+            lines.append(f"  restarted {target}")
+        elif machine.restart == "systemd" and machine.service:
+            res = subprocess.run(["systemctl", "--user", "restart", machine.service], capture_output=True, text=True, check=False)
+            if res.returncode != 0:
+                raise RuntimeError(f"systemctl --user restart {machine.service} failed: {res.stderr.strip() or res.stdout.strip()}")
+            lines.append(f"  restarted {machine.service}")
 
     for bin_name, _ in spec.bins:
         dst = dest_dir / f"{bin_name}{ext}"
@@ -304,92 +384,373 @@ def deploy_local(
     return lines
 
 
+def build_remote_script(
+    machine: Machine,
+    spec: ToolSpec,
+    expected_shas: dict[str, str],
+    force: bool = False,
+) -> str:
+    """Build a single-session POSIX shell script for sha256 check, gzip -1 install, restart, and --version."""
+    dir_expr = remote_dir_expr(machine.bin_dir)
+    bin_names = [bin_name for bin_name, _ in spec.bins]
+    cmds: list[str] = [
+        "set -eu",
+        f"dir={dir_expr}",
+        'mkdir -p "$dir"',
+    ]
+
+    if not force:
+        cmds.extend(
+            [
+                "file_sha256() {",
+                "  if command -v sha256sum >/dev/null 2>&1; then",
+                "    sha256sum \"$1\" | awk '{print $1}'",
+                "  elif command -v shasum >/dev/null 2>&1; then",
+                "    shasum -a 256 \"$1\" | awk '{print $1}'",
+                "  elif command -v openssl >/dev/null 2>&1; then",
+                "    openssl dgst -sha256 -r \"$1\" | awk '{print $1}'",
+                "  else",
+                "    return 1",
+                "  fi",
+                "}",
+                "need_upload=0",
+            ]
+        )
+        for bin_name in bin_names:
+            q_name = shlex.quote(bin_name)
+            q_sha = shlex.quote(expected_shas[bin_name])
+            cmds.extend(
+                [
+                    f'target="$dir"/{q_name}',
+                    'cur_sha=""',
+                    'if [ -f "$target" ]; then',
+                    '  cur_sha=$(file_sha256 "$target" 2>/dev/null || true)',
+                    "fi",
+                    f'if [ "$cur_sha" = {q_sha} ]; then',
+                    f"  printf 'DEV_DEPLOY_SKIP %s\\n' {q_name}",
+                    "else",
+                    f"  printf 'DEV_DEPLOY_NEED %s\\n' {q_name}",
+                    "  need_upload=1",
+                    "fi",
+                ]
+            )
+        cmds.append("printf 'DEV_DEPLOY_READY\\n'")
+
+    upload_cmds: list[str] = []
+    if len(bin_names) == 1:
+        q_name = shlex.quote(bin_names[0])
+        upload_cmds.extend(
+            [
+                f'tmp="$dir"/{q_name}.dev.$$.tmp',
+                "trap 'rm -f \"$tmp\"' EXIT",
+                'gzip -dc > "$tmp"',
+                'chmod 0755 "$tmp"',
+                f'mv -f "$tmp" "$dir"/{q_name}',
+                "trap - EXIT",
+            ]
+        )
+    else:
+        q_all = " ".join(shlex.quote(b) for b in bin_names)
+        upload_cmds.extend(
+            [
+                'tmp_dir="$dir"/.dev-deploy.$$.tmp',
+                "trap 'rm -rf \"$tmp_dir\"' EXIT",
+                'rm -rf "$tmp_dir"',
+                'mkdir -p "$tmp_dir"',
+                'gzip -dc > "$tmp_dir/payload.tar"',
+                'tar -xf "$tmp_dir/payload.tar" -C "$tmp_dir"',
+                'rm -f "$tmp_dir/payload.tar"',
+                f"for b in {q_all}; do",
+                '  if [ -f "$tmp_dir/$b" ]; then',
+                '    chmod 0755 "$tmp_dir/$b"',
+                '    mv -f "$tmp_dir/$b" "$dir/$b"',
+                "  fi",
+                "done",
+                'rm -rf "$tmp_dir"',
+                "trap - EXIT",
+            ]
+        )
+
+    if machine.restart == "systemd" and machine.service:
+        q_svc = shlex.quote(machine.service)
+        upload_cmds.append(f"systemctl --user restart {q_svc}")
+        upload_cmds.append(f"printf 'DEV_DEPLOY_RESTARTED %s\\n' {q_svc}")
+    elif machine.restart == "launchd" and machine.service:
+        q_svc = shlex.quote(machine.service)
+        upload_cmds.append(f'launchctl kickstart -k "gui/$(id -u)/"{q_svc}')
+        upload_cmds.append(f"printf 'DEV_DEPLOY_RESTARTED %s\\n' {q_svc}")
+
+    if force:
+        cmds.extend(upload_cmds)
+    else:
+        cmds.append('if [ "$need_upload" -eq 1 ]; then')
+        cmds.extend(f"  {line}" for line in upload_cmds)
+        cmds.append("fi")
+
+    cmds.append("printf 'DEV_DEPLOY_VER_START\\n'")
+    for bin_name in bin_names:
+        cmds.append(f'"$dir"/{shlex.quote(bin_name)} --version')
+    return "\n".join(cmds)
+
+
+def build_tar_gz_bytes(artifacts: list[tuple[str, BuiltArtifact]]) -> bytes:
+    """Pack multiple built binaries into a gzip -1 tar stream."""
+    buf = io.BytesIO()
+    with gzip.GzipFile(fileobj=buf, mode="wb", compresslevel=1, mtime=0) as gz_fh:
+        with tarfile.open(fileobj=gz_fh, mode="w", format=tarfile.USTAR_FORMAT) as tf:
+            for bin_name, art in artifacts:
+                info = tarfile.TarInfo(name=bin_name)
+                info.size = art.raw_size
+                info.mode = 0o755
+                with art.raw_path.open("rb") as fh:
+                    tf.addfile(info, fh)
+    return buf.getvalue()
+
+
+def stream_payload_to_stdin(
+    stdin: io.BufferedWriter,
+    needed_bins: list[str],
+    artifacts: dict[str, BuiltArtifact],
+) -> None:
+    """Stream gzip -1 payload for needed_bins into stdin and close it cleanly."""
+    try:
+        if len(artifacts) == 1 and len(needed_bins) == 1:
+            art = artifacts[needed_bins[0]]
+            if art.gz_path is not None:
+                with art.gz_path.open("rb") as fh:
+                    while chunk := fh.read(65536):
+                        stdin.write(chunk)
+            else:
+                with art.raw_path.open("rb") as fh:
+                    stdin.write(gzip.compress(fh.read(), compresslevel=1, mtime=0))
+        else:
+            payload = build_tar_gz_bytes([(b, artifacts[b]) for b in needed_bins])
+            stdin.write(payload)
+        stdin.flush()
+    except BrokenPipeError:
+        pass
+    finally:
+        try:
+            stdin.close()
+        except BrokenPipeError:
+            pass
+
+
 def deploy_remote(
     machine: Machine,
     spec: ToolSpec,
-    built: dict[tuple[str, str, str], Path],
+    artifacts: dict[str, BuiltArtifact],
+    force: bool = False,
 ) -> list[str]:
+    """Deploy all binaries for spec to machine over a single SSH session."""
     if machine.goos == "windows":
         raise RuntimeError(f"{machine.name}: remote Windows deployment is not supported over POSIX SSH")
 
-    lines: list[str] = []
-    dir_expr = remote_dir_expr(machine.bin_dir)
+    bin_names = [bin_name for bin_name, _ in spec.bins]
+    expected_shas = {b: artifacts[b].sha256 for b in bin_names}
+    remote_cmd = build_remote_script(machine, spec, expected_shas, force=force)
 
-    for bin_name, _ in spec.bins:
-        src = built[(bin_name, machine.goos, machine.goarch)]
-        q_name = shlex.quote(bin_name)
-        cmds = [
-            f"set -eu",
-            f"dir={dir_expr}",
-            'mkdir -p "$dir"',
-            f'tmp="$dir"/{q_name}.dev.$$.tmp',
-            'trap \'rm -f "$tmp"\' EXIT',
-            'cat > "$tmp"',
-            'chmod 0755 "$tmp"',
-            f'mv -f "$tmp" "$dir"/{q_name}',
-            "trap - EXIT",
-        ]
-        remote_cmd = "\n".join(cmds)
-        with src.open("rb") as fh:
-            res = subprocess.run(
-                [
-                    "ssh",
-                    "-o",
-                    "BatchMode=yes",
-                    "-o",
-                    "ConnectTimeout=10",
-                    machine.host,
-                    f"sh -c {shlex.quote(remote_cmd)}",
-                ],
-                stdin=fh,
-                capture_output=True,
-                check=False,
-            )
-        if res.returncode != 0:
-            err = res.stderr.decode("utf-8", errors="replace").strip()
-            raise RuntimeError(f"ssh upload of {bin_name} failed: {err}")
-        lines.append(f"  installed {machine.bin_dir}/{bin_name}")
-
-    post_cmds = ["set -eu", f"dir={dir_expr}"]
-    if machine.restart == "systemd" and machine.service:
-        post_cmds.append(f"systemctl --user restart {shlex.quote(machine.service)}")
-        lines.append(f"  restarted {machine.service}")
-    elif machine.restart == "launchd" and machine.service:
-        post_cmds.append(f'launchctl kickstart -k "gui/$(id -u)/{machine.service}"')
-        lines.append(f"  restarted {machine.service}")
-
-    for bin_name, _ in spec.bins:
-        post_cmds.append(f'"$dir"/{shlex.quote(bin_name)} --version')
-
-    res = subprocess.run(
+    with subprocess.Popen(
         [
             "ssh",
+            "-T",
             "-o",
             "BatchMode=yes",
             "-o",
             "ConnectTimeout=10",
             machine.host,
-            f"sh -c {shlex.quote(chr(10).join(post_cmds))}",
+            f"sh -c {shlex.quote(remote_cmd)}",
         ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if res.returncode != 0:
-        raise RuntimeError(f"remote post-install failed: {res.stderr.strip() or res.stdout.strip()}")
-    for vline in res.stdout.strip().splitlines():
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    ) as proc:
+        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+
+        stderr_chunks: list[bytes] = []
+
+        def drain_stderr() -> None:
+            assert proc.stderr is not None
+            while chunk := proc.stderr.read(8192):
+                stderr_chunks.append(chunk)
+
+        err_thread = threading.Thread(target=drain_stderr, daemon=True)
+        err_thread.start()
+
+        skipped: set[str] = set()
+        needed: list[str] = []
+        pre_ver_lines: list[str] = []
+        ver_lines: list[str] = []
+        in_ver = False
+
+        if force:
+            needed = list(bin_names)
+            stream_payload_to_stdin(proc.stdin, needed, artifacts)
+        else:
+            ready = False
+            while raw_line := proc.stdout.readline():
+                text = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+                if text.startswith("DEV_DEPLOY_SKIP "):
+                    skipped.add(text[len("DEV_DEPLOY_SKIP ") :])
+                elif text.startswith("DEV_DEPLOY_NEED "):
+                    needed.append(text[len("DEV_DEPLOY_NEED ") :])
+                elif text == "DEV_DEPLOY_READY":
+                    ready = True
+                    break
+                else:
+                    pre_ver_lines.append(text)
+            if not ready:
+                try:
+                    proc.stdin.close()
+                except BrokenPipeError:
+                    pass
+                rest_out = proc.stdout.read().decode("utf-8", errors="replace")
+                proc.wait()
+                err_thread.join()
+                err_text = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
+                out_text = "\n".join(pre_ver_lines + ([rest_out] if rest_out else [])).strip()
+                raise RuntimeError(f"remote deploy failed: {err_text or out_text or f'exit {proc.returncode}'}")
+            if needed:
+                stream_payload_to_stdin(proc.stdin, needed, artifacts)
+            else:
+                try:
+                    proc.stdin.close()
+                except BrokenPipeError:
+                    pass
+
+        while raw_line := proc.stdout.readline():
+            text = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+            if text == "DEV_DEPLOY_VER_START":
+                in_ver = True
+            elif in_ver:
+                if text:
+                    ver_lines.append(text)
+            else:
+                pre_ver_lines.append(text)
+
+        proc.wait()
+        err_thread.join()
+        err_text = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
+        if proc.returncode != 0:
+            out_text = "\n".join(pre_ver_lines + ver_lines).strip()
+            raise RuntimeError(f"remote deploy failed: {err_text or out_text or f'exit {proc.returncode}'}")
+
+    lines: list[str] = []
+    for bin_name in bin_names:
+        art = artifacts[bin_name]
+        if bin_name in skipped:
+            lines.append(f"  skipped {machine.bin_dir}/{bin_name} (sha256 match)")
+        else:
+            lines.append(
+                f"  installed {machine.bin_dir}/{bin_name} ({format_size(art.gz_size)} gzip-1, raw {format_size(art.raw_size)})"
+            )
+    for line in pre_ver_lines:
+        if line.startswith("DEV_DEPLOY_RESTARTED "):
+            svc = line[len("DEV_DEPLOY_RESTARTED ") :]
+            lines.append(f"  restarted {svc}")
+    for vline in ver_lines:
         lines.append(f"  version: {vline}")
     return lines
 
 
+def pipeline_build_and_deploy(
+    root: Path,
+    spec: ToolSpec,
+    machines: list[Machine],
+    meta: GitBuildMeta,
+    out_dir: Path,
+    force: bool = False,
+) -> tuple[dict[str, list[str]], dict[str, str]]:
+    """Build each target in parallel and immediately deploy to matching machines as builds finish."""
+    targets = sorted({(m.goos, m.goarch) for m in machines})
+    remote_targets = {(m.goos, m.goarch) for m in machines if m.host != "local"}
+    machines_by_target: dict[tuple[str, str], list[Machine]] = {t: [] for t in targets}
+    for m in machines:
+        machines_by_target[(m.goos, m.goarch)].append(m)
+
+    ldflags = build_ldflags(spec, meta)
+    jobs = [
+        (goos, goarch, bin_name, pkg)
+        for goos, goarch in targets
+        for bin_name, pkg in spec.bins
+    ]
+    for goos, goarch, bin_name, _ in jobs:
+        print(f"building {bin_name} ({goos}/{goarch}) commit={meta.commit or 'unknown'}...", flush=True)
+
+    results: dict[str, list[str]] = {}
+    errors: dict[str, str] = {}
+    target_built: dict[tuple[str, str], dict[str, BuiltArtifact]] = {t: {} for t in targets}
+    target_errors: dict[tuple[str, str], list[str]] = {t: [] for t in targets}
+    target_done: dict[tuple[str, str], int] = {t: 0 for t in targets}
+
+    def deploy_one(m: Machine, artifacts: dict[str, BuiltArtifact]) -> list[str]:
+        if m.host == "local":
+            return deploy_local(m, spec, artifacts, force=force)
+        return deploy_remote(m, spec, artifacts, force=force)
+
+    build_workers = min(len(jobs), max(2, (os.cpu_count() or 2) // 2))
+    with ThreadPoolExecutor(max_workers=build_workers) as build_pool, ThreadPoolExecutor(
+        max_workers=len(machines)
+    ) as deploy_pool:
+        build_futs: dict[Future[BuiltArtifact], tuple[str, str, str, str]] = {
+            build_pool.submit(
+                build_one_target,
+                root,
+                spec,
+                goos,
+                goarch,
+                bin_name,
+                pkg,
+                ldflags,
+                out_dir,
+                (goos, goarch) in remote_targets,
+            ): (goos, goarch, bin_name, pkg)
+            for goos, goarch, bin_name, pkg in jobs
+        }
+        deploy_futs: dict[Future[list[str]], Machine] = {}
+
+        for fut in as_completed(build_futs):
+            goos, goarch, bin_name, _ = build_futs[fut]
+            t = (goos, goarch)
+            try:
+                target_built[t][bin_name] = fut.result()
+            except Exception as exc:
+                target_errors[t].append(str(exc))
+            target_done[t] += 1
+            if target_done[t] == len(spec.bins):
+                if target_errors[t]:
+                    err_msg = "\n".join(target_errors[t])
+                    for m in machines_by_target[t]:
+                        errors[m.name] = err_msg
+                else:
+                    artifacts = target_built[t]
+                    for m in machines_by_target[t]:
+                        deploy_futs[deploy_pool.submit(deploy_one, m, artifacts)] = m
+
+        for fut in as_completed(deploy_futs):
+            m = deploy_futs[fut]
+            try:
+                results[m.name] = fut.result()
+            except Exception as exc:
+                errors[m.name] = str(exc)
+
+    return results, errors
+
+
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Cross-compile and atomically deploy dev builds to machines in machines.toml."
+        prog="dev-deploy",
+        description="Cross-compile and atomically deploy dev builds to machines in machines.toml.",
     )
     parser.add_argument("tool", nargs="?", default="agent-coord", help="Tool under tools/ (default: agent-coord)")
     parser.add_argument("--config", default="", help="Path to machines.toml (default: <repo>/machines.toml)")
     parser.add_argument("--machine", action="append", default=[], help="Deploy only to named machine(s)")
     parser.add_argument("--dry-run", action="store_true", help="Print build/deploy plan without building or uploading")
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Upload binary and restart service even if remote SHA-256 already matches",
+    )
     return parser.parse_args(argv)
 
 
@@ -400,42 +761,32 @@ def main(argv: list[str] | None = None) -> int:
     spec = load_tool_spec(root, args.tool)
     machines = load_machines(config_path, args.tool, args.machine)
     meta = git_meta(root)
-    targets = {(m.goos, m.goarch) for m in machines}
 
     if args.dry_run:
-        print(f"tool={spec.name} bins={[b for b, _ in spec.bins]} commit={meta.commit} branch={meta.branch}")
+        print(
+            f"tool={spec.name} bins={[b for b, _ in spec.bins]} commit={meta.commit} branch={meta.branch} force={args.force}"
+        )
         for m in machines:
-            print(f"  {m.name}: host={m.host} target={m.goos}/{m.goarch} bin_dir={m.bin_dir} restart={m.restart} service={m.service or '-'}")
+            print(
+                f"  {m.name}: host={m.host} target={m.goos}/{m.goarch} bin_dir={m.bin_dir} restart={m.restart} service={m.service or '-'}"
+            )
         return 0
 
     with tempfile.TemporaryDirectory(prefix="dev-deploy-") as tmp_str:
-        try:
-            built = build_targets(root, spec, targets, meta, Path(tmp_str))
-        except RuntimeError as exc:
-            print(f"ERROR: {exc}", file=sys.stderr)
-            return 1
-        failed = False
-        results: dict[str, list[str]] = {}
-        errors: dict[str, str] = {}
-
-        def run_one(m: Machine) -> list[str]:
-            if m.host == "local":
-                return deploy_local(m, spec, built)
-            return deploy_remote(m, spec, built)
-
-        with ThreadPoolExecutor(max_workers=len(machines)) as pool:
-            futs = {pool.submit(run_one, m): m for m in machines}
-            for fut in as_completed(futs):
-                m = futs[fut]
-                try:
-                    results[m.name] = fut.result()
-                except Exception as exc:
-                    errors[m.name] = str(exc)
-                    failed = True
+        results, errors = pipeline_build_and_deploy(
+            root,
+            spec,
+            machines,
+            meta,
+            Path(tmp_str),
+            force=args.force,
+        )
+        failed = bool(errors)
 
         for m in machines:
             print(f"[{m.name}] ({m.host}, {m.goos}/{m.goarch})")
             if m.name in errors:
+                sys.stdout.flush()
                 print(f"  ERROR: {errors[m.name]}", file=sys.stderr)
             else:
                 for line in results[m.name]:
