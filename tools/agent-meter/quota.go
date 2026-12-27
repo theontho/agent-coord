@@ -148,7 +148,8 @@ type AccountQuota struct {
 
 // QuotaCache is persisted at <stateDir>/quota-cache.json.
 type QuotaCache struct {
-	Accounts map[string]*AccountQuota `json:"accounts"`
+	Accounts      map[string]*AccountQuota `json:"accounts"`
+	PeerCheckedAt map[string]int64         `json:"peer_checked_at,omitempty"`
 }
 
 // QuotaReport is returned by "agent-coord quota --json".
@@ -255,6 +256,10 @@ var (
 	claudeOAuthProfileEndpoint           = "https://api.anthropic.com/api/oauth/profile"
 	quotaCachePath                       = func() string { return filepath.Join(filepath.Dir(StateFile), "quota-cache.json") }
 	quotaStdin                 io.Reader = os.Stdin
+	quotaLoadLocalLimits                 = func() map[string]LocalLimit {
+		tr := newUsageTracker(UsageOptions{})
+		return tr.LocalLimits()
+	}
 )
 
 // ---------------------------------------------------------------- config loading
@@ -359,7 +364,10 @@ func loadQuotaConfig(config *ElasticConfig, path string, raw any) {
 // ---------------------------------------------------------------- cache
 
 func loadQuotaCache(path string) *QuotaCache {
-	c := &QuotaCache{Accounts: map[string]*AccountQuota{}}
+	c := &QuotaCache{
+		Accounts:      map[string]*AccountQuota{},
+		PeerCheckedAt: map[string]int64{},
+	}
 	if path == "" {
 		return c
 	}
@@ -369,6 +377,9 @@ func loadQuotaCache(path string) *QuotaCache {
 	}
 	var loaded QuotaCache
 	if json.Unmarshal(data, &loaded) == nil && loaded.Accounts != nil {
+		if loaded.PeerCheckedAt == nil {
+			loaded.PeerCheckedAt = map[string]int64{}
+		}
 		return &loaded
 	}
 	return c
@@ -1030,10 +1041,28 @@ func codexAuthAccount(codexHome string) string {
 	return strings.TrimSpace(firstNonEmpty(doc.Tokens.AccountID, doc.AccountID))
 }
 
+func staticLocalLimits(limits map[string]LocalLimit) func() map[string]LocalLimit {
+	if limits == nil {
+		return nil
+	}
+	return func() map[string]LocalLimit { return limits }
+}
+
+func resolveLocalLimits(fn func() map[string]LocalLimit) map[string]LocalLimit {
+	if fn == nil {
+		return nil
+	}
+	return fn()
+}
+
 // fetchCodexQuota queries Codex live rate limits via app-server RPC (and direct
 // ChatGPT wham/usage OAuth API when available for extra model pools and reserve
 // credits), falling back to the latest local ~/.codex/sessions rate_limits.
 func fetchCodexQuota(name string, cfg *QuotaAccountConfig, localLimits map[string]LocalLimit, now int64) AccountQuota {
+	return fetchCodexQuotaWithLimits(name, cfg, staticLocalLimits(localLimits), now)
+}
+
+func fetchCodexQuotaWithLimits(name string, cfg *QuotaAccountConfig, getLocalLimits func() map[string]LocalLimit, now int64) AccountQuota {
 	q := AccountQuota{Name: name, Provider: "codex", Source: "live", FetchedAt: now}
 	codexHome := ""
 	if cfg != nil {
@@ -1064,7 +1093,7 @@ func fetchCodexQuota(name string, cfg *QuotaAccountConfig, localLimits map[strin
 	}
 	// Fallback to local log limits parsed from ~/.codex/sessions.
 	var fallback []LocalLimit
-	for _, lim := range localLimits {
+	for _, lim := range resolveLocalLimits(getLocalLimits) {
 		if lim.Provider == "codex" {
 			fallback = append(fallback, lim)
 		}
@@ -1195,6 +1224,10 @@ func parseCodexRPCResponse(raw []byte, q *AccountQuota) bool {
 // fetchCopilotQuota queries "gh api /copilot_internal/user", falling back to
 // latest local quotaSnapshots from Copilot CLI session logs.
 func fetchCopilotQuota(name string, cfg *QuotaAccountConfig, localLimits map[string]LocalLimit, now int64) AccountQuota {
+	return fetchCopilotQuotaWithLimits(name, cfg, staticLocalLimits(localLimits), now)
+}
+
+func fetchCopilotQuotaWithLimits(name string, cfg *QuotaAccountConfig, getLocalLimits func() map[string]LocalLimit, now int64) AccountQuota {
 	q := AccountQuota{Name: name, Provider: "copilot", Source: "live", FetchedAt: now}
 	args := []string{"api", "/copilot_internal/user"}
 	if cfg != nil && cfg.GHHost != "" {
@@ -1208,7 +1241,7 @@ func fetchCopilotQuota(name string, cfg *QuotaAccountConfig, localLimits map[str
 		}
 	}
 	var fallback []LocalLimit
-	for _, lim := range localLimits {
+	for _, lim := range resolveLocalLimits(getLocalLimits) {
 		if lim.Provider == "copilot" {
 			fallback = append(fallback, lim)
 		}
@@ -2097,6 +2130,10 @@ func ghHostUser(ghHost string) string {
 // previous cache, and local session log limits — zero network or subprocess calls)
 // to determine this host's local account/plan identity for peer-cache matching.
 func localQuotaIdentity(tgt quotaTarget, prev *AccountQuota, localLimits map[string]LocalLimit) (account, plan string) {
+	return localQuotaIdentityWithLimits(tgt, prev, staticLocalLimits(localLimits))
+}
+
+func localQuotaIdentityWithLimits(tgt quotaTarget, prev *AccountQuota, getLocalLimits func() map[string]LocalLimit) (account, plan string) {
 	switch tgt.provider {
 	case "codex":
 		codexHome := ""
@@ -2104,6 +2141,7 @@ func localQuotaIdentity(tgt quotaTarget, prev *AccountQuota, localLimits map[str
 			codexHome = tgt.cfg.CodexHome
 		}
 		account = codexAuthAccount(codexHome)
+		localLimits := resolveLocalLimits(getLocalLimits)
 		for _, k := range sortedKeys(localLimits) {
 			lim := localLimits[k]
 			if lim.Provider == "codex" && strings.TrimSpace(lim.Plan) != "" {
@@ -2271,6 +2309,10 @@ func selectPeerQuotaForTarget(tgt quotaTarget, localAcct, localPlan string, peer
 // caches are checked first (zero upstream API calls) and adopted when they
 // match this host's local identity, avoiding redundant provider probes.
 func collectQuotas(cfg *ElasticConfig, providerFilter string, refresh, cachedOnly bool, localLimits map[string]LocalLimit, now int64) QuotaReport {
+	return collectQuotasWithLimits(cfg, providerFilter, refresh, cachedOnly, staticLocalLimits(localLimits), now)
+}
+
+func collectQuotasWithLimits(cfg *ElasticConfig, providerFilter string, refresh, cachedOnly bool, getLocalLimits func() map[string]LocalLimit, now int64) QuotaReport {
 	ttl := int64(DefaultQuotaCacheTTL)
 	if cfg != nil && cfg.Quota.CacheTTL > 0 {
 		ttl = int64(cfg.Quota.CacheTTL)
@@ -2292,18 +2334,30 @@ func collectQuotas(cfg *ElasticConfig, providerFilter string, refresh, cachedOnl
 		return cp
 	}
 
+	shareQuotas := !refresh && !cachedOnly && fleetShareQuotasEnabled(cfg)
+	quotaHost := ""
+	isDesignatedPrimary := false
+	if shareQuotas {
+		quotaHost = fleetQuotaHost(cfg)
+		isDesignatedPrimary = quotaHost != "" && isLocalFleetTarget(quotaHost)
+	}
+	canCheckPeers := shareQuotas && !isDesignatedPrimary
+
 	// Pass 1: serve from local cache when valid.
 	needPeerCheck := false
 	for i, t := range targets {
 		if !refresh {
 			if prev := cache.Accounts[t.name]; prev != nil && (cachedOnly || now-prev.FetchedAt < ttl) {
-				if cachedOnly || fleetQuotaQuality(*prev) == 3 {
+				checkedAt := cache.PeerCheckedAt[t.name]
+				peerCooledDown := checkedAt > 0 && checkedAt <= now && now-checkedAt < ttl
+				if cachedOnly || !canCheckPeers || fleetQuotaQuality(*prev) == 3 || peerCooledDown {
 					results[i] = cachedCopy(prev)
 					done[i] = true
 					continue
 				}
-				// Fresh but unhealthy (wins==0): allow a healthy peer upgrade
-				// if available, otherwise return cached entry without re-probing.
+				// Fresh but unhealthy (wins==0) and not yet peer-checked in this TTL:
+				// allow one healthy peer upgrade check, otherwise negative-cache and
+				// return cached entry without re-probing.
 				canFallbackToCached[i] = true
 				needPeerCheck = true
 				continue
@@ -2317,35 +2371,42 @@ func collectQuotas(cfg *ElasticConfig, providerFilter string, refresh, cachedOnl
 			done[i] = true
 			continue
 		}
-		if !refresh {
+		if canCheckPeers {
 			needPeerCheck = true
 		}
 	}
 
 	var mu sync.Mutex
 	cacheChanged := false
+	peersChecked := false
 
 	// Pass 2: peer-first cache adoption (non-forced, non-cachedOnly, share_quotas enabled).
-	if !refresh && !cachedOnly && needPeerCheck && fleetShareQuotasEnabled(cfg) {
-		quotaHost := fleetQuotaHost(cfg)
-		isDesignatedPrimary := quotaHost != "" && isLocalFleetTarget(quotaHost)
-		if !isDesignatedPrimary {
-			peerQuotas := collectFleetPeerQuotas(cfg)
+	if canCheckPeers && needPeerCheck {
+		peersChecked = true
+		peerQuotas := collectFleetPeerQuotas(cfg)
+		for i, t := range targets {
+			if done[i] {
+				continue
+			}
 			if len(peerQuotas) > 0 {
-				for i, t := range targets {
-					if done[i] {
-						continue
-					}
-					localAcct, localPlan := localQuotaIdentity(t, cache.Accounts[t.name], localLimits)
-					if adopted, ok := selectPeerQuotaForTarget(t, localAcct, localPlan, peerQuotas, quotaHost, ttl, now); ok {
-						enrichQuotaMetrics(&adopted, now)
-						results[i] = adopted
-						done[i] = true
-						cp := cloneAccountQuota(adopted)
-						cache.Accounts[t.name] = &cp
-						cacheChanged = true
-					}
+				localAcct, localPlan := localQuotaIdentityWithLimits(t, cache.Accounts[t.name], getLocalLimits)
+				if adopted, ok := selectPeerQuotaForTarget(t, localAcct, localPlan, peerQuotas, quotaHost, ttl, now); ok {
+					enrichQuotaMetrics(&adopted, now)
+					results[i] = adopted
+					done[i] = true
+					cp := cloneAccountQuota(adopted)
+					cache.Accounts[t.name] = &cp
+					delete(cache.PeerCheckedAt, t.name)
+					cacheChanged = true
+					continue
 				}
+			}
+			if canFallbackToCached[i] {
+				if cache.PeerCheckedAt == nil {
+					cache.PeerCheckedAt = map[string]int64{}
+				}
+				cache.PeerCheckedAt[t.name] = now
+				cacheChanged = true
 			}
 		}
 	}
@@ -2377,9 +2438,9 @@ func collectQuotas(cfg *ElasticConfig, providerFilter string, refresh, cachedOnl
 			case "grok":
 				q = fetchGrokQuota(tgt.name, tgt.cfg, now)
 			case "codex":
-				q = fetchCodexQuota(tgt.name, tgt.cfg, localLimits, now)
+				q = fetchCodexQuotaWithLimits(tgt.name, tgt.cfg, getLocalLimits, now)
 			case "copilot":
-				q = fetchCopilotQuota(tgt.name, tgt.cfg, localLimits, now)
+				q = fetchCopilotQuotaWithLimits(tgt.name, tgt.cfg, getLocalLimits, now)
 			case "claude":
 				q = fetchClaudeQuota(tgt.name, tgt.cfg, now)
 			case "gemini":
@@ -2397,6 +2458,14 @@ func collectQuotas(cfg *ElasticConfig, providerFilter string, refresh, cachedOnl
 			mu.Lock()
 			cp := cloneAccountQuota(q)
 			cache.Accounts[tgt.name] = &cp
+			if fleetQuotaQuality(cp) == 3 {
+				delete(cache.PeerCheckedAt, tgt.name)
+			} else if peersChecked || refresh {
+				if cache.PeerCheckedAt == nil {
+					cache.PeerCheckedAt = map[string]int64{}
+				}
+				cache.PeerCheckedAt[tgt.name] = now
+			}
 			cacheChanged = true
 			mu.Unlock()
 		}(i, t)
@@ -2441,13 +2510,20 @@ func cmdQuota(a *Args) error {
 	}
 	cfg := loadConfig(ConfigFile)
 	now := int64(nowFn())
-	var localLimits map[string]LocalLimit
+	var limitsOnce sync.Once
+	var cachedLimits map[string]LocalLimit
+	var getLocalLimits func() map[string]LocalLimit
 	if !a.Cached {
-		// Load any already-parsed local limits (e.g. Codex/Copilot) without blocking on a full scan.
-		tr := newUsageTracker(UsageOptions{})
-		localLimits = tr.LocalLimits()
+		// Lazily load already-parsed local limits (e.g. Codex/Copilot) only if
+		// a provider actually falls back to local usage tracking or codex peer matching.
+		getLocalLimits = func() map[string]LocalLimit {
+			limitsOnce.Do(func() {
+				cachedLimits = quotaLoadLocalLimits()
+			})
+			return cachedLimits
+		}
 	}
-	rep := collectQuotas(cfg, a.Provider, a.Refresh, a.Cached, localLimits, now)
+	rep := collectQuotasWithLimits(cfg, a.Provider, a.Refresh, a.Cached, getLocalLimits, now)
 	if strings.TrimSpace(a.Provider) == "" {
 		rep.Accounts = cfg.Quota.Filter(rep.Accounts)
 	}
