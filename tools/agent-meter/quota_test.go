@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -903,4 +904,250 @@ func TestQuotaPeerFirstAdoption(t *testing.T) {
 	assertEq(t, peerPullCalls, 1)
 	assertEq(t, localProbes["agy"], 1)
 	assertEq(t, repNoBoomerang.Accounts[0].Source, "live")
+}
+
+func TestQuotaFreshUnavailableSkipsPeerFanout(t *testing.T) {
+	resetFleetHostnameCache()
+	resetFleetConfigHostsCache()
+	resetFleetPeerQuotaMemCache()
+	resetFleetOfflineBackoff()
+	t.Cleanup(func() {
+		resetFleetHostnameCache()
+		resetFleetConfigHostsCache()
+		resetFleetPeerQuotaMemCache()
+		resetFleetOfflineBackoff()
+	})
+
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("USERPROFILE", dir)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(dir, ".config"))
+	t.Setenv("AGENT_COORD_CONFIG", "")
+	t.Setenv("AGENT_COORD_FLEET_HOSTS", "")
+	t.Setenv("CLAUDE_CODE_OAUTH_TOKEN", "")
+
+	cachePath := filepath.Join(dir, "quota-cache.json")
+	setConst(t, &quotaCachePath, func() string { return cachePath })
+	setConst(t, &fleetHostnameFn, func() (string, error) { return "lin-omarchy", nil })
+
+	now := int64(1797290000)
+	setConst(t, &nowFn, func() float64 { return float64(now) })
+
+	var mu sync.Mutex
+	localProbes := 0
+	peerPulls := 0
+	setConst(t, &quotaRunCmd, func(_ time.Duration, _ []string, name string, _ ...string) (string, error) {
+		if name == "claude" {
+			mu.Lock()
+			localProbes++
+			mu.Unlock()
+			// Logged in without OAuth/statusline -> 0 windows (Status "info").
+			return `{"loggedIn":true,"email":"claude@example.com","planTier":"free"}`, nil
+		}
+		return "", errors.New("unexpected cmd: " + name)
+	})
+	setConst(t, &fleetPeerQuotasFn, func(_ context.Context, _ []string, _ time.Duration) []fleetHostQuotas {
+		mu.Lock()
+		peerPulls++
+		mu.Unlock()
+		return nil // peer unreachable / missing healthy entry
+	})
+
+	cfg := DefaultElasticConfig()
+	cfg.Fleet.Hosts = []string{"mahyar-pro-14"}
+
+	// 1. Cold start checks peers once, falls back to local probe (returns 0-window "info"),
+	// and negative-caches peer check timestamp.
+	rep1 := collectQuotas(cfg, "claude", false, false, nil, now)
+	assertEq(t, peerPulls, 1)
+	assertEq(t, localProbes, 1)
+	assertEq(t, len(rep1.Accounts[0].Windows), 0)
+	assertEq(t, rep1.Accounts[0].Status, "info")
+
+	// 2. Subsequent warm calls within TTL skip peer SSH fan-out and local probes completely.
+	peerPulls, localProbes = 0, 0
+	resetFleetPeerQuotaMemCache()
+	rep2 := collectQuotas(cfg, "claude", false, false, nil, now+60)
+	assertEq(t, peerPulls, 0)
+	assertEq(t, localProbes, 0)
+	assertEq(t, rep2.Accounts[0].Source, "cached")
+	assertEq(t, rep2.Accounts[0].Status, "info")
+
+	// 3. Explicit --refresh probes locally (no peer pull) and keeps negative cache fresh
+	// so the very next ordinary call within TTL also skips peer SSH fan-out.
+	peerPulls, localProbes = 0, 0
+	repRefresh := collectQuotas(cfg, "claude", true, false, nil, now+90)
+	assertEq(t, peerPulls, 0)
+	assertEq(t, localProbes, 1)
+	assertEq(t, repRefresh.Accounts[0].Status, "info")
+
+	peerPulls, localProbes = 0, 0
+	resetFleetPeerQuotaMemCache()
+	repAfterRefresh := collectQuotas(cfg, "claude", false, false, nil, now+120)
+	assertEq(t, peerPulls, 0)
+	assertEq(t, localProbes, 0)
+	assertEq(t, repAfterRefresh.Accounts[0].Source, "cached")
+
+	// 4. Legacy unavailable cache entry (PeerCheckedAt == 0) checks peers at most once
+	// when peer returns nothing, then skips peer SSH fan-out for the rest of the TTL.
+	saveQuotaCache(cachePath, &QuotaCache{Accounts: map[string]*AccountQuota{
+		"claude": {Name: "claude", Provider: "claude", Status: "unavailable", Source: "live", FetchedAt: now + 100, Error: "HTTP 429"},
+	}})
+	peerPulls, localProbes = 0, 0
+	resetFleetPeerQuotaMemCache()
+	repLegacy1 := collectQuotas(cfg, "claude", false, false, nil, now+130)
+	assertEq(t, peerPulls, 1)
+	assertEq(t, localProbes, 0)
+	assertEq(t, repLegacy1.Accounts[0].Status, "unavailable")
+
+	peerPulls, localProbes = 0, 0
+	resetFleetPeerQuotaMemCache()
+	repLegacy2 := collectQuotas(cfg, "claude", false, false, nil, now+160)
+	assertEq(t, peerPulls, 0)
+	assertEq(t, localProbes, 0)
+	assertEq(t, repLegacy2.Accounts[0].Status, "unavailable")
+
+	// 5. Once TTL expires, peer check and local probe run again.
+	peerPulls, localProbes = 0, 0
+	resetFleetPeerQuotaMemCache()
+	expiredAt := now + 100 + DefaultQuotaCacheTTL + 5
+	repExpired := collectQuotas(cfg, "claude", false, false, nil, expiredAt)
+	assertEq(t, peerPulls, 1)
+	assertEq(t, localProbes, 1)
+	assertEq(t, repExpired.Accounts[0].Status, "info")
+}
+
+func TestQuotaLazyLocalLimits(t *testing.T) {
+	resetFleetHostnameCache()
+	resetFleetConfigHostsCache()
+	resetFleetPeerQuotaMemCache()
+	t.Cleanup(func() {
+		resetFleetHostnameCache()
+		resetFleetConfigHostsCache()
+		resetFleetPeerQuotaMemCache()
+	})
+
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("USERPROFILE", dir)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(dir, ".config"))
+	t.Setenv("AGENT_COORD_CONFIG", "")
+	t.Setenv("AGENT_COORD_FLEET_HOSTS", "")
+	t.Setenv("CODEX_HOME", filepath.Join(dir, ".codex"))
+	t.Setenv("CLAUDE_CODE_OAUTH_TOKEN", "")
+
+	cfgPath := filepath.Join(dir, "config.toml")
+	if err := os.WriteFile(cfgPath, []byte("[fleet]\nshare_quotas = false\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	setConst(t, &ConfigFile, cfgPath)
+
+	cachePath := filepath.Join(dir, "quota-cache.json")
+	setConst(t, &quotaCachePath, func() string { return cachePath })
+	statusPath := filepath.Join(dir, "provider-status.json")
+	setConst(t, &providerStatusCachePath, func() string { return statusPath })
+
+	now := int64(1797295000)
+	setConst(t, &nowFn, func() float64 { return float64(now) })
+
+	// Disable default status providers and stub HTTP so quota-only unit tests
+	// (including --refresh) never make live external HTTP requests.
+	setConst(t, &DefaultStatusProviders, nil)
+	setConst(t, &providerStatusHTTPDo, func(req *http.Request) (*http.Response, error) {
+		return nil, errors.New("unexpected provider status HTTP request in unit test: " + req.URL.String())
+	})
+
+	var mu sync.Mutex
+	localLimitsCalls := 0
+	setConst(t, &quotaLoadLocalLimits, func() map[string]LocalLimit {
+		mu.Lock()
+		localLimitsCalls++
+		mu.Unlock()
+		return map[string]LocalLimit{
+			"codex|5h":                     {Provider: "codex", Plan: "prolite", Name: "5h", UsedPct: 10, RemPct: 90, ResetsAt: now + 3600},
+			"copilot|premium_interactions": {Provider: "copilot", Name: "premium_interactions", UsedPct: 25, RemPct: 75, ResetsAt: now + 7200},
+		}
+	})
+
+	// Populate fresh cache for all default providers (including 0-window claude).
+	freshAccounts := map[string]*AccountQuota{
+		"agy":         {Name: "agy", Provider: "agy", Status: "ok", Source: "live", FetchedAt: now - 10, Windows: []QuotaWindow{{Name: "5h", Remaining: 80}}},
+		"claude":      {Name: "claude", Provider: "claude", Status: "info", Source: "live", FetchedAt: now - 10},
+		"codex":       {Name: "codex", Provider: "codex", Status: "ok", Source: "live", FetchedAt: now - 10, Windows: []QuotaWindow{{Name: "5h", Remaining: 90}}},
+		"grok":        {Name: "grok", Provider: "grok", Status: "ok", Source: "live", FetchedAt: now - 10, Windows: []QuotaWindow{{Name: "weekly", Remaining: 70}}},
+		"copilot":     {Name: "copilot", Provider: "copilot", Status: "unlimited", Source: "live", FetchedAt: now - 10, Windows: []QuotaWindow{{Name: "chat", Unlimited: true}}},
+		"opencode-go": {Name: "opencode-go", Provider: "opencode-go", Status: "ok", Source: "live", FetchedAt: now - 10, Windows: []QuotaWindow{{Name: "5h", Remaining: 85}}},
+	}
+	saveQuotaCache(cachePath, &QuotaCache{
+		Accounts:      freshAccounts,
+		PeerCheckedAt: map[string]int64{"claude": now - 10},
+	})
+
+	// 1. Warm cache-hit "quota --json" must NOT invoke LocalLimits/usage scan.
+	outBuf, errBuf := captureOutput(t)
+	if code := run([]string{"quota", "--json"}); code != 0 {
+		t.Fatalf("quota --json failed: %d (%s)", code, errBuf.String())
+	}
+	assertEq(t, localLimitsCalls, 0)
+	var cachedRep QuotaReport
+	if err := json.Unmarshal(outBuf.Bytes(), &cachedRep); err != nil {
+		t.Fatalf("unmarshal cache-hit report: %v", err)
+	}
+	assertEq(t, len(cachedRep.Accounts), len(DefaultQuotaProviders))
+
+	// 2. "--cached --json" must NOT invoke LocalLimits.
+	outBuf.Reset()
+	if code := run([]string{"quota", "--cached", "--json"}); code != 0 {
+		t.Fatalf("quota --cached --json failed: %d (%s)", code, errBuf.String())
+	}
+	assertEq(t, localLimitsCalls, 0)
+
+	// 3. "--refresh --provider claude --json" (no codex/copilot) must NOT invoke LocalLimits.
+	setConst(t, &quotaRunCmd, func(_ time.Duration, _ []string, name string, _ ...string) (string, error) {
+		switch name {
+		case "claude":
+			return `{"loggedIn":true,"email":"claude@example.com","planTier":"free"}`, nil
+		case "gh":
+			return `{"login":"octocat","copilot_plan":"enterprise","quota_snapshots":{"chat":{"percent_remaining":100,"unlimited":true}}}`, nil
+		default:
+			return "", errors.New("unexpected cmd: " + name)
+		}
+	})
+	outBuf.Reset()
+	if code := run([]string{"quota", "--refresh", "--provider", "claude", "--json"}); code != 0 {
+		t.Fatalf("quota --refresh --provider claude failed: %d (%s)", code, errBuf.String())
+	}
+	assertEq(t, localLimitsCalls, 0)
+
+	// 4. "--refresh --provider codex,copilot --json" when live probes succeed must NOT invoke LocalLimits.
+	setConst(t, &quotaCodexRPC, func(string) ([]byte, error) {
+		return []byte(`{"id":2,"result":{"accountId":"acct-1","rateLimitsByLimitId":{"codex":{"limitId":"codex","planType":"pro","primary":{"usedPercent":15,"windowDurationMins":300,"resetsAt":1797300000}}}}}`), nil
+	})
+	outBuf.Reset()
+	if code := run([]string{"quota", "--refresh", "--provider", "codex,copilot", "--json"}); code != 0 {
+		t.Fatalf("quota --refresh --provider codex,copilot failed: %d (%s)", code, errBuf.String())
+	}
+	assertEq(t, localLimitsCalls, 0)
+
+	// 5. "--refresh --provider codex,copilot --json" when live probes fail falls back to LocalLimits
+	// and loads it exactly once across concurrent provider goroutines.
+	setConst(t, &quotaCodexRPC, func(string) ([]byte, error) { return nil, errors.New("rpc down") })
+	setConst(t, &quotaCodexOAuthAPI, func(string, string) ([]byte, error) { return nil, errors.New("oauth down") })
+	setConst(t, &quotaRunCmd, func(_ time.Duration, _ []string, name string, _ ...string) (string, error) {
+		return "", errors.New(name + " offline")
+	})
+	outBuf.Reset()
+	if code := run([]string{"quota", "--refresh", "--provider", "codex,copilot", "--json"}); code != 0 {
+		t.Fatalf("quota --refresh fallback failed: %d (%s)", code, errBuf.String())
+	}
+	assertEq(t, localLimitsCalls, 1)
+
+	var fallbackRep QuotaReport
+	if err := json.Unmarshal(outBuf.Bytes(), &fallbackRep); err != nil {
+		t.Fatalf("unmarshal fallback report: %v", err)
+	}
+	assertEq(t, len(fallbackRep.Accounts), 2)
+	for _, a := range fallbackRep.Accounts {
+		assertEq(t, a.Source, "local-log")
+	}
 }
