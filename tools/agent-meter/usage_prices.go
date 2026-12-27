@@ -924,6 +924,7 @@ func (u *UsageTracker) refreshPricesLocked() {
 	}
 	u.state.Prices = u.pricesID
 	u.dirty = true
+	u.bumpStateRevLocked()
 	if u.coldCutoff > 0 {
 		u.coldDirty = true
 		u.coldRollup.valid = false

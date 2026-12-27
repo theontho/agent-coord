@@ -204,6 +204,7 @@ func (u *UsageTracker) transferDSHGenerationWithIndexLocked(newPath string, idxP
 		(*idxPtr)[newDir] = newPath
 	}
 	u.dirty = true
+	u.bumpStateRevLocked()
 }
 
 func dshProviderFromBaseURL(rawURL string) string {
@@ -1481,6 +1482,7 @@ func (u *UsageTracker) reconcilePendingOpenRouterWithCacheLocked(genCache *OpenR
 		}
 		delete(u.state.PendingOpenRouter, id)
 		u.dirty = true
+		u.bumpStateRevLocked()
 	}
 	if len(u.state.PendingOpenRouter) == 0 {
 		u.state.PendingOpenRouter = nil
@@ -1746,6 +1748,7 @@ func (u *UsageTracker) scanDSHLocked(cutoff, now int64) {
 		tf.Size = p.size
 		tf.MtimeNS = p.mtimeNS
 		u.dirty = true
+		u.bumpStateRevLocked()
 
 		var unresolvedByEvent map[int]dshPendingSlotRecord
 		if len(unresolved) > 0 {

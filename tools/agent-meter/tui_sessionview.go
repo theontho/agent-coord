@@ -1,11 +1,14 @@
 package meter
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 )
@@ -273,7 +276,8 @@ func sessionTimeBounds(sess LinkedSession) (startTS, endTS int64) {
 			endTS = hi
 		}
 	}
-	for _, sub := range sess.Subagents {
+	for i := range sess.Subagents {
+		sub := &sess.Subagents[i]
 		lo, hi := sub.FirstTS, sub.LastTS
 		if lo == 0 {
 			lo = hi
@@ -283,7 +287,8 @@ func sessionTimeBounds(sess LinkedSession) (startTS, endTS int64) {
 		}
 		consider(lo, hi)
 	}
-	for _, jb := range sess.CoordJobs {
+	for i := range sess.CoordJobs {
+		jb := sess.CoordJobs[i]
 		if jb.EndedAt > 0 {
 			jLo, jHi := sessionJobBounds(jb, jb.EndedAt)
 			consider(jLo, jHi)
@@ -389,6 +394,413 @@ func JobSummaryFromLinkedCoordJob(j LinkedCoordJob, recentJobs []TuiJobSummary) 
 	}
 }
 
+// ---------------------------------------------------------------- lazy UsageTracker time-window index
+
+const (
+	sessionTrackerIndexMinEntries = 64
+	sessionTrackerIndexMaxCached  = 8
+	sessionTrackerIndexMaxSamples = 8
+	sessionTrackerLongSpanSec     = 7 * 86400
+)
+
+type sessionTrackerBucketAgg struct {
+	tokens  int64
+	cost    float64
+	hasCost bool
+}
+
+type sessionIndexedRootFile struct {
+	firstTS int64
+	lastTS  int64
+	path    string
+	tf      *TrackedFile
+}
+
+type sessionIndexedBucket struct {
+	ts int64
+	b  *UsageBucket
+}
+
+type sessionFileProbe struct {
+	path    string
+	tf      *TrackedFile
+	firstTS int64
+	lastTS  int64
+	mtimeNS int64
+}
+
+type sessionBucketProbe struct {
+	key string
+	b   *UsageBucket
+	ts  int64
+}
+
+type sessionTrackerFingerprint struct {
+	statePtr    *UsageState
+	stateRev    uint64
+	lastScan    int64
+	dirty       bool
+	fileCount   int
+	bucketCount int
+	fileModNS   int64
+	fileSize    int64
+	coldModNS   int64
+	coldSize    int64
+}
+
+type sessionTrackerIndex struct {
+	fp              sessionTrackerFingerprint
+	fileProbes      []sessionFileProbe
+	bucketProbes    []sessionBucketProbe
+	normalFiles     []sessionIndexedRootFile
+	normalMaxLastTS []int64
+	longSpanFiles   []sessionIndexedRootFile
+	buckets         []sessionIndexedBucket
+	lastUsedSeq     uint64
+}
+
+var (
+	sessionTrackerIndexMu  sync.Mutex
+	sessionTrackerIndexes  = map[*UsageTracker]*sessionTrackerIndex{}
+	sessionTrackerIndexSeq uint64
+)
+
+func sessionTrackedFileBounds(tf *TrackedFile) (firstTS, lastTS int64) {
+	lastTS = tf.Ctx.LastTS
+	if lastTS == 0 {
+		lastTS = tf.MtimeNS / 1e9
+	}
+	firstTS = tf.Ctx.FirstTS
+	if firstTS == 0 {
+		firstTS = lastTS
+	}
+	return firstTS, lastTS
+}
+
+func makeSessionTrackerFingerprint(tr *UsageTracker) sessionTrackerFingerprint {
+	fp := sessionTrackerFingerprint{
+		statePtr: tr.state,
+		stateRev: tr.stateRev,
+		lastScan: tr.lastScan,
+		dirty:    tr.dirty,
+	}
+	if tr.state != nil {
+		fp.fileCount = len(tr.state.Files)
+		fp.bucketCount = len(tr.state.Buckets)
+	}
+	if tr.fileInfo != nil {
+		fp.fileModNS = tr.fileInfo.ModTime().UnixNano()
+		fp.fileSize = tr.fileInfo.Size()
+	}
+	if tr.coldFileInfo != nil {
+		fp.coldModNS = tr.coldFileInfo.ModTime().UnixNano()
+		fp.coldSize = tr.coldFileInfo.Size()
+	}
+	return fp
+}
+
+func (idx *sessionTrackerIndex) validFor(tr *UsageTracker, fp sessionTrackerFingerprint) bool {
+	if idx == nil || idx.fp != fp || tr.state == nil {
+		return false
+	}
+	for _, p := range idx.fileProbes {
+		cur, ok := tr.state.Files[p.path]
+		if !ok || cur != p.tf {
+			return false
+		}
+		if cur != nil && (cur.Ctx.FirstTS != p.firstTS || cur.Ctx.LastTS != p.lastTS || cur.MtimeNS != p.mtimeNS) {
+			return false
+		}
+	}
+	for _, p := range idx.bucketProbes {
+		cur, ok := tr.state.Buckets[p.key]
+		if !ok || cur != p.b {
+			return false
+		}
+		if cur != nil && cur.TS != p.ts {
+			return false
+		}
+	}
+	return true
+}
+
+func buildSessionTrackerIndex(tr *UsageTracker, fp sessionTrackerFingerprint) *sessionTrackerIndex {
+	idx := &sessionTrackerIndex{fp: fp}
+	if tr.state == nil {
+		return idx
+	}
+
+	// Index root tracked files (skipping nil/subagent files) and capture sample probes.
+	if n := len(tr.state.Files); n > 0 {
+		idx.normalFiles = make([]sessionIndexedRootFile, 0, n)
+		probeStep := max(1, n/sessionTrackerIndexMaxSamples)
+		seen := 0
+		for path, tf := range tr.state.Files {
+			if len(idx.fileProbes) < sessionTrackerIndexMaxSamples && seen%probeStep == 0 {
+				var fFirst, fLast, mtime int64
+				if tf != nil {
+					fFirst = tf.Ctx.FirstTS
+					fLast = tf.Ctx.LastTS
+					mtime = tf.MtimeNS
+				}
+				idx.fileProbes = append(idx.fileProbes, sessionFileProbe{
+					path: path, tf: tf, firstTS: fFirst, lastTS: fLast, mtimeNS: mtime,
+				})
+			}
+			seen++
+			if tf == nil || tf.Ctx.Sub || tf.Ctx.ParentSession != "" {
+				continue
+			}
+			fFirst, fLast := sessionTrackedFileBounds(tf)
+			ent := sessionIndexedRootFile{firstTS: fFirst, lastTS: fLast, path: path, tf: tf}
+			if fLast-fFirst > sessionTrackerLongSpanSec {
+				idx.longSpanFiles = append(idx.longSpanFiles, ent)
+			} else {
+				idx.normalFiles = append(idx.normalFiles, ent)
+			}
+		}
+		slices.SortFunc(idx.normalFiles, func(a, b sessionIndexedRootFile) int {
+			return cmp.Compare(a.firstTS, b.firstTS)
+		})
+		if len(idx.normalFiles) > 0 {
+			idx.normalMaxLastTS = make([]int64, len(idx.normalFiles))
+			maxLast := idx.normalFiles[0].lastTS
+			for i, f := range idx.normalFiles {
+				if f.lastTS > maxLast {
+					maxLast = f.lastTS
+				}
+				idx.normalMaxLastTS[i] = maxLast
+			}
+		}
+	}
+
+	// Index non-nil usage buckets sorted by TS ascending and capture sample probes.
+	if n := len(tr.state.Buckets); n > 0 {
+		idx.buckets = make([]sessionIndexedBucket, 0, n)
+		probeStep := max(1, n/sessionTrackerIndexMaxSamples)
+		seen := 0
+		for k, b := range tr.state.Buckets {
+			if len(idx.bucketProbes) < sessionTrackerIndexMaxSamples && seen%probeStep == 0 {
+				var ts int64
+				if b != nil {
+					ts = b.TS
+				}
+				idx.bucketProbes = append(idx.bucketProbes, sessionBucketProbe{key: k, b: b, ts: ts})
+			}
+			seen++
+			if b == nil {
+				continue
+			}
+			idx.buckets = append(idx.buckets, sessionIndexedBucket{ts: b.TS, b: b})
+		}
+		slices.SortFunc(idx.buckets, func(a, b sessionIndexedBucket) int {
+			return cmp.Compare(a.ts, b.ts)
+		})
+	}
+	return idx
+}
+
+func getOrBuildSessionTrackerIndex(tr *UsageTracker) *sessionTrackerIndex {
+	if tr == nil || tr.state == nil {
+		return nil
+	}
+	if len(tr.state.Files) < sessionTrackerIndexMinEntries && len(tr.state.Buckets) < sessionTrackerIndexMinEntries {
+		return nil
+	}
+	fp := makeSessionTrackerFingerprint(tr)
+
+	sessionTrackerIndexMu.Lock()
+	cached := sessionTrackerIndexes[tr]
+	if cached != nil && cached.validFor(tr, fp) {
+		sessionTrackerIndexSeq++
+		cached.lastUsedSeq = sessionTrackerIndexSeq
+		sessionTrackerIndexMu.Unlock()
+		return cached
+	}
+	sessionTrackerIndexMu.Unlock()
+
+	built := buildSessionTrackerIndex(tr, fp)
+
+	sessionTrackerIndexMu.Lock()
+	if len(sessionTrackerIndexes) >= sessionTrackerIndexMaxCached {
+		var oldestKey *UsageTracker
+		var oldestSeq uint64
+		hasOldest := false
+		for k, v := range sessionTrackerIndexes {
+			if !hasOldest || v.lastUsedSeq < oldestSeq {
+				oldestKey = k
+				oldestSeq = v.lastUsedSeq
+				hasOldest = true
+			}
+		}
+		if hasOldest && oldestKey != tr {
+			delete(sessionTrackerIndexes, oldestKey)
+		}
+	}
+	sessionTrackerIndexSeq++
+	built.lastUsedSeq = sessionTrackerIndexSeq
+	sessionTrackerIndexes[tr] = built
+	sessionTrackerIndexMu.Unlock()
+	return built
+}
+
+func invalidateSessionTrackerIndex(tr *UsageTracker) {
+	sessionTrackerIndexMu.Lock()
+	delete(sessionTrackerIndexes, tr)
+	sessionTrackerIndexMu.Unlock()
+}
+
+func sessionRootFileMatchesSibling(path string, tf *TrackedFile, kindNorm, repoNorm, sessID string) bool {
+	if kindNorm != "" && !strings.EqualFold(tf.Kind, kindNorm) {
+		return false
+	}
+	if repoNorm != "" && repoNorm != "unknown" && repoLabel(tf.Ctx.Cwd) != repoNorm {
+		return false
+	}
+	sid := tf.Ctx.Session
+	if sid == "" {
+		sid = strings.TrimSuffix(path, ".jsonl")
+	}
+	return sid != sessID
+}
+
+func querySessionTrackerDirect(tr *UsageTracker, sessID, kindNorm, repoNorm string, startTS, endTS int64) (hasOverlappingSibling bool, matchedBuckets map[int64]*sessionTrackerBucketAgg) {
+	if sessID != "" {
+		for path, tf := range tr.state.Files {
+			if tf == nil || tf.Ctx.Sub || tf.Ctx.ParentSession != "" {
+				continue
+			}
+			// Check cheap integer timestamp bounds BEFORE strings.EqualFold / repoLabel.
+			fFirst, fLast := sessionTrackedFileBounds(tf)
+			if fLast < startTS || fFirst > endTS {
+				continue
+			}
+			if sessionRootFileMatchesSibling(path, tf, kindNorm, repoNorm, sessID) {
+				hasOverlappingSibling = true
+				break
+			}
+		}
+	}
+
+	if !hasOverlappingSibling {
+		for _, b := range tr.state.Buckets {
+			if b == nil {
+				continue
+			}
+			// Check cheap integer timestamp window BEFORE string matching.
+			if b.TS+usageBucketSec <= startTS || (b.TS >= endTS && !(startTS == endTS && b.TS <= endTS)) {
+				continue
+			}
+			if kindNorm != "" && !strings.EqualFold(b.Kind, kindNorm) {
+				continue
+			}
+			if repoNorm != "" && repoNorm != "unknown" && b.Repo != repoNorm {
+				continue
+			}
+			if matchedBuckets == nil {
+				matchedBuckets = make(map[int64]*sessionTrackerBucketAgg)
+			}
+			ag := matchedBuckets[b.TS]
+			if ag == nil {
+				ag = &sessionTrackerBucketAgg{}
+				matchedBuckets[b.TS] = ag
+			}
+			ag.tokens += b.Usage.Total()
+			if b.Usage.Cost != nil {
+				ag.cost += sessionFiniteNonNeg(*b.Usage.Cost)
+				ag.hasCost = true
+			}
+		}
+	}
+	return hasOverlappingSibling, matchedBuckets
+}
+
+func querySessionTrackerIndexed(tr *UsageTracker, idx *sessionTrackerIndex, sessID, kindNorm, repoNorm string, startTS, endTS int64) (hasOverlappingSibling bool, matchedBuckets map[int64]*sessionTrackerBucketAgg, drifted bool) {
+	if sessID != "" {
+		for _, f := range idx.longSpanFiles {
+			if f.tf == nil || f.tf.Ctx.Sub || f.tf.Ctx.ParentSession != "" {
+				return false, nil, true
+			}
+			liveFirst, liveLast := sessionTrackedFileBounds(f.tf)
+			if liveFirst != f.firstTS || liveLast != f.lastTS {
+				return false, nil, true
+			}
+			if f.lastTS < startTS || f.firstTS > endTS {
+				continue
+			}
+			if sessionRootFileMatchesSibling(f.path, f.tf, kindNorm, repoNorm, sessID) {
+				hasOverlappingSibling = true
+				break
+			}
+		}
+		if !hasOverlappingSibling && len(idx.normalFiles) > 0 {
+			hi := sort.Search(len(idx.normalFiles), func(i int) bool {
+				return idx.normalFiles[i].firstTS > endTS
+			})
+			for i := hi - 1; i >= 0; i-- {
+				if idx.normalMaxLastTS[i] < startTS {
+					break
+				}
+				f := idx.normalFiles[i]
+				if f.lastTS < startTS {
+					continue
+				}
+				if f.tf == nil || f.tf.Ctx.Sub || f.tf.Ctx.ParentSession != "" {
+					return false, nil, true
+				}
+				liveFirst, liveLast := sessionTrackedFileBounds(f.tf)
+				if liveFirst != f.firstTS || liveLast != f.lastTS {
+					return false, nil, true
+				}
+				if sessionRootFileMatchesSibling(f.path, f.tf, kindNorm, repoNorm, sessID) {
+					hasOverlappingSibling = true
+					break
+				}
+			}
+		}
+	}
+
+	if !hasOverlappingSibling && len(idx.buckets) > 0 {
+		lo := sort.Search(len(idx.buckets), func(i int) bool {
+			return idx.buckets[i].ts+usageBucketSec > startTS
+		})
+		for i := lo; i < len(idx.buckets); i++ {
+			ent := idx.buckets[i]
+			if startTS == endTS {
+				if ent.ts > endTS {
+					break
+				}
+			} else if ent.ts >= endTS {
+				break
+			}
+			b := ent.b
+			if b == nil || b.TS != ent.ts {
+				return false, nil, true
+			}
+			if kindNorm != "" && !strings.EqualFold(b.Kind, kindNorm) {
+				continue
+			}
+			if repoNorm != "" && repoNorm != "unknown" && b.Repo != repoNorm {
+				continue
+			}
+			if matchedBuckets == nil {
+				matchedBuckets = make(map[int64]*sessionTrackerBucketAgg)
+			}
+			ag := matchedBuckets[b.TS]
+			if ag == nil {
+				ag = &sessionTrackerBucketAgg{}
+				matchedBuckets[b.TS] = ag
+			}
+			ag.tokens += b.Usage.Total()
+			if b.Usage.Cost != nil {
+				ag.cost += sessionFiniteNonNeg(*b.Usage.Cost)
+				ag.hasCost = true
+			}
+		}
+	}
+	return hasOverlappingSibling, matchedBuckets, false
+}
+
 // BuildSessionTimeSeries computes bucketed Tokens/min and Spend ($/h & $/bucket)
 // across [sess.FirstTS, sess.LastTS], overlays linked CoordJobs onto timeline
 // columns, and optionally queries correlated bedside host CPU/Mem/Power.
@@ -453,12 +865,7 @@ func buildSessionTimeSeriesInternal(ctx context.Context, tr *UsageTracker, sess 
 	// unless this session is from a remote host or another root session in the
 	// same (kind, repo) overlaps [startTS, endTS]
 	// (since UsageBuckets aggregate by kind+model+repo without session IDs).
-	type bucketAgg struct {
-		tokens  int64
-		cost    float64
-		hasCost bool
-	}
-	var matchedBuckets map[int64]*bucketAgg
+	var matchedBuckets map[int64]*sessionTrackerBucketAgg
 	hasOverlappingSibling := false
 	if tr != nil && !isRemote {
 		tr.mu.Lock()
@@ -466,68 +873,15 @@ func buildSessionTimeSeriesInternal(ctx context.Context, tr *UsageTracker, sess 
 		kindNorm := strings.ToLower(strings.TrimSpace(sess.Kind))
 		repoNorm := strings.TrimSpace(sess.Repo)
 
-		// Detect overlapping sibling root sessions in the same (kind, repo).
-		if sess.Session != "" {
-			for path, tf := range tr.state.Files {
-				if tf == nil || tf.Ctx.Sub || tf.Ctx.ParentSession != "" {
-					continue
-				}
-				if kindNorm != "" && !strings.EqualFold(tf.Kind, kindNorm) {
-					continue
-				}
-				if repoNorm != "" && repoNorm != "unknown" && repoLabel(tf.Ctx.Cwd) != repoNorm {
-					continue
-				}
-				sid := tf.Ctx.Session
-				if sid == "" {
-					sid = strings.TrimSuffix(path, ".jsonl")
-				}
-				if sid == sess.Session {
-					continue
-				}
-				fLast := tf.Ctx.LastTS
-				if fLast == 0 {
-					fLast = tf.MtimeNS / 1e9
-				}
-				fFirst := tf.Ctx.FirstTS
-				if fFirst == 0 {
-					fFirst = fLast
-				}
-				if fLast >= startTS && fFirst <= endTS {
-					hasOverlappingSibling = true
-					break
-				}
+		if idx := getOrBuildSessionTrackerIndex(tr); idx != nil {
+			var drifted bool
+			hasOverlappingSibling, matchedBuckets, drifted = querySessionTrackerIndexed(tr, idx, sess.Session, kindNorm, repoNorm, startTS, endTS)
+			if drifted {
+				invalidateSessionTrackerIndex(tr)
+				hasOverlappingSibling, matchedBuckets = querySessionTrackerDirect(tr, sess.Session, kindNorm, repoNorm, startTS, endTS)
 			}
-		}
-
-		if !hasOverlappingSibling {
-			for _, b := range tr.state.Buckets {
-				if b == nil {
-					continue
-				}
-				if kindNorm != "" && !strings.EqualFold(b.Kind, kindNorm) {
-					continue
-				}
-				if repoNorm != "" && repoNorm != "unknown" && b.Repo != repoNorm {
-					continue
-				}
-				if b.TS+usageBucketSec <= startTS || b.TS >= endTS && !(startTS == endTS && b.TS <= endTS) {
-					continue
-				}
-				if matchedBuckets == nil {
-					matchedBuckets = make(map[int64]*bucketAgg)
-				}
-				ag := matchedBuckets[b.TS]
-				if ag == nil {
-					ag = &bucketAgg{}
-					matchedBuckets[b.TS] = ag
-				}
-				ag.tokens += b.Usage.Total()
-				if b.Usage.Cost != nil {
-					ag.cost += sessionFiniteNonNeg(*b.Usage.Cost)
-					ag.hasCost = true
-				}
-			}
+		} else {
+			hasOverlappingSibling, matchedBuckets = querySessionTrackerDirect(tr, sess.Session, kindNorm, repoNorm, startTS, endTS)
 		}
 		tr.mu.Unlock()
 	}
@@ -587,7 +941,16 @@ func buildSessionTimeSeriesInternal(ctx context.Context, tr *UsageTracker, sess 
 				}
 				continue
 			}
-			for i := 0; i < numBins; i++ {
+			invBinWidth := 1.0 / binWidthSec
+			iLo := int(math.Floor((bLo-float64(startTS))*invBinWidth)) - 1
+			if iLo < 0 {
+				iLo = 0
+			}
+			iHi := int(math.Ceil((bHi-float64(startTS))*invBinWidth)) + 1
+			if iHi >= numBins {
+				iHi = numBins - 1
+			}
+			for i := iLo; i <= iHi; i++ {
 				lo := float64(startTS) + float64(i)*binWidthSec
 				hi := lo + binWidthSec
 				ov := math.Min(bHi, hi) - math.Max(bLo, lo)
@@ -664,6 +1027,8 @@ func buildSessionTimeSeriesInternal(ctx context.Context, tr *UsageTracker, sess 
 		costBins := make([]float64, numBins)
 		anyCost := out.HasCost
 
+		invBinWidth := 1.0 / binWidthSec
+		fStartTS := float64(startTS)
 		distribute := func(lo, hi int64, tokens int64, cost *float64) {
 			if tokens <= 0 && (cost == nil || *cost <= 0) {
 				return
@@ -693,18 +1058,50 @@ func buildSessionTimeSeriesInternal(ctx context.Context, tr *UsageTracker, sess 
 				costBins[idx] += cVal
 				return
 			}
-			// Distribute proportionally across overlapping uniform bins.
-			dur := float64(hi - lo)
-			for i := 0; i < numBins; i++ {
-				bLo := float64(startTS) + float64(i)*binWidthSec
+			// Distribute proportionally across overlapping uniform bins (clamped to [iLo, iHi]).
+			invDur := 1.0 / float64(hi-lo)
+			fLo := float64(lo)
+			fHi := float64(hi)
+			iLo := int(float64(lo-startTS) * invBinWidth)
+			if iLo < 0 {
+				iLo = 0
+			} else if iLo >= numBins {
+				iLo = numBins - 1
+			}
+			if iLo > 0 && fStartTS+float64(iLo)*binWidthSec > fLo {
+				iLo--
+			}
+			iHi := int(float64(hi-startTS) * invBinWidth)
+			if iHi >= numBins {
+				iHi = numBins - 1
+			} else if iHi < iLo {
+				iHi = iLo
+			}
+			if iHi+1 < numBins && fStartTS+float64(iHi+1)*binWidthSec < fHi {
+				iHi++
+			}
+			tokF := float64(tokens)
+			hasCVal := cVal > 0
+			for i := iLo; i <= iHi; i++ {
+				bLo := fStartTS + float64(i)*binWidthSec
 				bHi := bLo + binWidthSec
-				ov := math.Min(float64(hi), bHi) - math.Max(float64(lo), bLo)
+				loM := fLo
+				if bLo > loM {
+					loM = bLo
+				}
+				hiM := fHi
+				if bHi < hiM {
+					hiM = bHi
+				}
+				ov := hiM - loM
 				if ov <= 0 {
 					continue
 				}
-				w := ov / dur
-				tokBins[i] += float64(tokens) * w
-				costBins[i] += cVal * w
+				w := ov * invDur
+				tokBins[i] += tokF * w
+				if hasCVal {
+					costBins[i] += cVal * w
+				}
 			}
 		}
 
@@ -715,7 +1112,8 @@ func buildSessionTimeSeriesInternal(ctx context.Context, tr *UsageTracker, sess 
 			ownCost = sess.TotalUsage.Cost
 		}
 		distribute(sess.FirstTS, sess.LastTS, ownTok, ownCost)
-		for _, sub := range sess.Subagents {
+		for i := range sess.Subagents {
+			sub := &sess.Subagents[i]
 			distribute(sub.FirstTS, sub.LastTS, sub.Usage.Total(), sub.Usage.Cost)
 		}
 
@@ -790,12 +1188,18 @@ func buildSessionTimeSeriesInternal(ctx context.Context, tr *UsageTracker, sess 
 				remoteInfo = cachedInfo
 				out.SSHTarget = cachedTarget
 			} else {
+				if cachedTarget, cachedErr, ok := remoteBedsideErrCacheGet(sess.Host, "session"); ok {
+					out.SSHTarget = cachedTarget
+					out.HostErr = cachedErr.Error()
+					return out, false
+				}
 				sshTarget, rerr := resolveRemoteBedsideSSHTarget(sess.Host, knownPeers)
 				if rerr != nil {
 					out.HostErr = rerr.Error()
 					return out, false
 				}
 				out.SSHTarget = sshTarget
+				callerCtx := ctx
 				if ctx == nil {
 					var cancel context.CancelFunc
 					ctx, cancel = context.WithTimeout(context.Background(), remoteBedsideFetchTimeout)
@@ -807,6 +1211,9 @@ func buildSessionTimeSeriesInternal(ctx context.Context, tr *UsageTracker, sess 
 				}
 				hist, remoteInfo, err = remoteBedsideHistoryQueryFn(ctx, sshTarget, startTS, endTS+1, step, metrics)
 				if err != nil {
+					if callerCtx == nil || callerCtx.Err() == nil {
+						remoteBedsideErrCachePut(sess.Host, "session", sshTarget, err)
+					}
 					out.HostErr = err.Error()
 					return out, false
 				}
@@ -1569,53 +1976,70 @@ type sessionCachedPanel struct {
 	grid     *tuiBrailleGrid
 }
 
+type sessionBaseTreeCacheKey struct {
+	data       sessionDataKey
+	filterMode string
+	sortMode   string
+}
+
 type sessionTreeCacheKey struct {
-	data           sessionDataKey
-	filterMode     string
-	sortMode       string
+	baseTreeVer    uint64
 	collapsedIsNil bool
 	collapsedGen   uint64
 	collapsedLen   int
 }
 
-type sessionRedactedCacheKey struct {
-	treeVer       uint64
-	series        sessionSeriesKey
-	host          string
-	privacy       int
-	redactor      *tuiPrivacyRedactor
-	expandedSubID string
+type sessionBaseRedactedCacheKey struct {
+	data     sessionDataKey
+	series   sessionSeriesKey
+	host     string
+	privacy  int
+	redactor *tuiPrivacyRedactor
+}
+
+type sessionRedactedTreeCacheKey struct {
+	baseRedactedVer uint64
+	baseTreeVer     uint64
+	collapsedIsNil  bool
+	collapsedGen    uint64
+	collapsedLen    int
+}
+
+type sessionRedactedExpandedCacheKey struct {
+	baseRedactedVer uint64
+	expandedSubID   string
 }
 
 type sessionHeaderCacheKey struct {
-	redactedVer uint64
-	width       int
-	palColor    bool
-	privacy     int
+	baseRedactedVer uint64
+	width           int
+	palColor        bool
+	privacy         int
 }
 
 type sessionTelCacheKey struct {
-	redactedVer  uint64
-	displayHost  string
-	isRemote     bool
-	width        int
-	maxH         int
-	palColor     bool
-	metric       string
-	hostExpanded bool
-	showInspect  bool
-	privacy      int
+	baseRedactedVer uint64
+	displayHost     string
+	isRemote        bool
+	width           int
+	maxH            int
+	palColor        bool
+	metric          string
+	hostExpanded    bool
+	showInspect     bool
+	privacy         int
 }
 
 type sessionTreePanelCacheKey struct {
-	redactedVer uint64
-	width       int
-	treeH       int
-	palColor    bool
-	privacy     int
-	cursor      int
-	scroll      int
-	expandedID  string
+	redactedTreeVer uint64
+	baseRedactedVer uint64
+	width           int
+	treeH           int
+	palColor        bool
+	privacy         int
+	cursor          int
+	scroll          int
+	expandedID      string
 }
 
 type tuiSessionViewCache struct {
@@ -1625,7 +2049,16 @@ type tuiSessionViewCache struct {
 	assoc         TuiSubagentJobMap
 	autoCollapsed map[string]bool
 
-	// Sub-cache A2: sorted tree items (unredacted).
+	// Sub-cache A2a: sorted base tree nodes & per-node sorted children (independent of CollapsedSubs).
+	baseTreeOK        bool
+	baseTreeKey       sessionBaseTreeCacheKey
+	baseFlat          []TuiSessionTreeItem // used for jobs/oom filters
+	baseTopNodes      []TuiSessionTreeItem // used for all/subagents filters
+	baseChildrenByIdx [][]TuiSessionTreeItem
+	baseMaxSubTok     int64
+	baseTreeVer       uint64
+
+	// Sub-cache A2b: materialized unredacted tree items (fast linear pass on Space).
 	treeOK        bool
 	treeKey       sessionTreeCacheKey
 	collapsedSnap map[string]bool
@@ -1633,23 +2066,44 @@ type tuiSessionViewCache struct {
 	maxSubTok     int64
 	treeVer       uint64
 
-	// Sub-cache A3: privacy-redacted copies (pass-through when privacy==0).
-	redactedOK        bool
-	redactedKey       sessionRedactedCacheKey
+	// Sub-cache A3a: privacy-redacted session, series, and host (independent of tree fold & ExpandedSubID).
+	baseRedactedOK    bool
+	baseRedactedKey   sessionBaseRedactedCacheKey
+	baseRedactor      *tuiPrivacyRedactor
+	origSubToRedacted map[string]string
+	hasUnlabeledJob   bool
 	rHost             string
 	rSess             LinkedSession
 	rSeries           *TuiSessionSeries
-	rTreeItems        []TuiSessionTreeItem
+	baseRedactedVer   uint64
+
+	// Sub-cache A3b: privacy-redacted base tree & materialized tree items (independent of ExpandedSubID).
+	rBaseTreeOK              bool
+	rBaseTreeBaseRedactedVer uint64
+	rBaseTreeBaseVer         uint64
+	rBaseFlat                []TuiSessionTreeItem
+	rBaseTopNodes            []TuiSessionTreeItem
+	rBaseChildrenByIdx       [][]TuiSessionTreeItem
+
+	rTreeOK            bool
+	rTreeKey           sessionRedactedTreeCacheKey
+	rTreeCollapsedSnap map[string]bool
+	rTreeItems         []TuiSessionTreeItem
+	redactedTreeVer    uint64
+
+	// Sub-cache A3c: privacy-redacted expanded inline card target & child jobs (only rebuilt on Enter).
+	rExpandedOK       bool
+	rExpandedKey      sessionRedactedExpandedCacheKey
 	rExpandedID       string
 	rExpandedChildren []LinkedCoordJob
-	redactedVer       uint64
 
-	// Sub-cache B0: pre-fitted header lines.
+	// Sub-cache B0: pre-fitted header lines (keyed on baseRedactedVer; unaffected by Enter/Space).
 	headerOK    bool
 	headerKey   sessionHeaderCacheKey
 	headerLines []string
 
-	// Sub-cache B1: pre-computed telemetry Braille grids, job span track, and O(1) span lookup.
+	// Sub-cache B1: pre-computed telemetry Braille grids, job span track, and O(1) span lookup
+	// (keyed on baseRedactedVer; unaffected by Enter/Space unless maxH changes).
 	telOK            bool
 	telKey           sessionTelCacheKey
 	telVer           uint64
@@ -1700,6 +2154,14 @@ func mapsEqualBool(a, b map[string]bool) bool {
 	return true
 }
 
+func cloneBoolMap(m map[string]bool) map[string]bool {
+	cp := make(map[string]bool, len(m))
+	for k, v := range m {
+		cp[k] = v
+	}
+	return cp
+}
+
 func (c *tuiSessionViewCache) getAssoc(sess LinkedSession) (TuiSubagentJobMap, map[string]bool) {
 	dk := makeSessionDataKey(sess)
 	if c.assocOK && c.assocKey == dk {
@@ -1723,13 +2185,10 @@ func (c *tuiSessionViewCache) getAssoc(sess LinkedSession) (TuiSubagentJobMap, m
 	return assoc, autoCol
 }
 
-func (c *tuiSessionViewCache) getTree(sess LinkedSession, st *TuiSessionViewState) ([]TuiSessionTreeItem, int64, TuiSubagentJobMap, uint64) {
-	assoc, autoCol := c.getAssoc(sess)
-	filterMode := "all"
-	sortMode := "cost"
-	var effCollapsed map[string]bool
-	var collapsedGen uint64
-	collapsedIsNil := true
+func (c *tuiSessionViewCache) resolveCollapseParams(st *TuiSessionViewState, autoCol map[string]bool) (filterMode, sortMode string, effCollapsed map[string]bool, collapsedIsNil bool, collapsedGen uint64) {
+	filterMode = "all"
+	sortMode = "cost"
+	collapsedIsNil = true
 	if st != nil {
 		filterMode = normalizeSessionFilterMode(st.FilterMode)
 		sortMode = normalizeSessionSortMode(st.SortMode)
@@ -1743,11 +2202,149 @@ func (c *tuiSessionViewCache) getTree(sess LinkedSession, st *TuiSessionViewStat
 	} else {
 		effCollapsed = autoCol
 	}
+	return filterMode, sortMode, effCollapsed, collapsedIsNil, collapsedGen
+}
+
+func (c *tuiSessionViewCache) getBaseTree(sess LinkedSession, assoc TuiSubagentJobMap, filterMode, sortMode string) uint64 {
+	bKey := sessionBaseTreeCacheKey{
+		data:       c.assocKey,
+		filterMode: filterMode,
+		sortMode:   sortMode,
+	}
+	if c.baseTreeOK && c.baseTreeKey == bKey {
+		return c.baseTreeVer
+	}
+
+	c.baseFlat = nil
+	c.baseTopNodes = nil
+	c.baseChildrenByIdx = nil
+	maxSubTok := int64(1)
+
+	switch filterMode {
+	case "jobs", "oom":
+		items := make([]TuiSessionTreeItem, 0, len(sess.CoordJobs))
+		for i, jb := range sess.CoordJobs {
+			state := sessionJobState(jb)
+			if filterMode == "oom" && state == "DONE" {
+				continue
+			}
+			owner := assoc.JobOwner[linkedCoordJobKey(jb, i)]
+			items = append(items, sessionViewMakeJobItem(jb, sess.LastTS, 0, owner))
+		}
+		sortSessionTreeItems(items, sortMode)
+		if len(items) > 0 {
+			items[len(items)-1].IsLastSibling = true
+		}
+		c.baseFlat = items
+	case "subagents":
+		topNodes := make([]TuiSessionTreeItem, 0, len(sess.Subagents))
+		for _, sub := range sess.Subagents {
+			cJobs := assoc.BySubagent[sub.Session]
+			it := sessionViewMakeSubagentItem(sub, len(cJobs), false)
+			if it.Tokens > maxSubTok {
+				maxSubTok = it.Tokens
+			}
+			topNodes = append(topNodes, it)
+		}
+		sortSessionTreeItems(topNodes, sortMode)
+		if len(topNodes) > 0 {
+			topNodes[len(topNodes)-1].IsLastSibling = true
+		}
+		c.baseTopNodes = topNodes
+	default: // "all"
+		topNodes := make([]TuiSessionTreeItem, 0, len(sess.Subagents)+len(assoc.RootJobs))
+		for _, sub := range sess.Subagents {
+			cJobs := assoc.BySubagent[sub.Session]
+			it := sessionViewMakeSubagentItem(sub, len(cJobs), false)
+			if it.Tokens > maxSubTok {
+				maxSubTok = it.Tokens
+			}
+			topNodes = append(topNodes, it)
+		}
+		for _, jb := range assoc.RootJobs {
+			topNodes = append(topNodes, sessionViewMakeJobItem(jb, sess.LastTS, 0, ""))
+		}
+		sortSessionTreeItems(topNodes, sortMode)
+		childrenByIdx := make([][]TuiSessionTreeItem, len(topNodes))
+		for i := range topNodes {
+			isLastTop := i == len(topNodes)-1
+			topNodes[i].Depth = 0
+			topNodes[i].IsLastSibling = isLastTop
+			if topNodes[i].Kind == sessionTreeKindSubagent && topNodes[i].ChildJobCount > 0 {
+				rawChildren := assoc.BySubagent[topNodes[i].ID]
+				children := make([]TuiSessionTreeItem, 0, len(rawChildren))
+				for _, jb := range rawChildren {
+					children = append(children, sessionViewMakeJobItem(jb, sess.LastTS, 1, topNodes[i].ID))
+				}
+				sortSessionTreeItems(children, sortMode)
+				for j := range children {
+					children[j].IsLastSibling = j == len(children)-1
+					children[j].ParentIsLast = isLastTop
+				}
+				childrenByIdx[i] = children
+			}
+		}
+		c.baseTopNodes = topNodes
+		c.baseChildrenByIdx = childrenByIdx
+	}
+
+	c.baseTreeOK = true
+	c.baseTreeKey = bKey
+	c.baseMaxSubTok = maxSubTok
+	c.baseTreeVer++
+	return c.baseTreeVer
+}
+
+func (c *tuiSessionViewCache) materializeTree(filterMode string, effCollapsed map[string]bool) []TuiSessionTreeItem {
+	switch filterMode {
+	case "jobs", "oom":
+		return c.baseFlat
+	case "subagents":
+		items := make([]TuiSessionTreeItem, len(c.baseTopNodes))
+		for i := range c.baseTopNodes {
+			it := c.baseTopNodes[i]
+			if it.ChildJobCount > 0 {
+				it.Collapsed = effCollapsed != nil && effCollapsed[it.ID]
+			}
+			items[i] = it
+		}
+		return items
+	default: // "all"
+		totalLen := len(c.baseTopNodes)
+		for i := range c.baseTopNodes {
+			if c.baseTopNodes[i].Kind == sessionTreeKindSubagent && c.baseTopNodes[i].ChildJobCount > 0 {
+				if effCollapsed == nil || !effCollapsed[c.baseTopNodes[i].ID] {
+					if i < len(c.baseChildrenByIdx) {
+						totalLen += len(c.baseChildrenByIdx[i])
+					}
+				}
+			}
+		}
+		items := make([]TuiSessionTreeItem, 0, totalLen)
+		for i := range c.baseTopNodes {
+			node := c.baseTopNodes[i]
+			if node.Kind == sessionTreeKindSubagent && node.ChildJobCount > 0 {
+				isCol := effCollapsed != nil && effCollapsed[node.ID]
+				node.Collapsed = isCol
+				items = append(items, node)
+				if !isCol && i < len(c.baseChildrenByIdx) && len(c.baseChildrenByIdx[i]) > 0 {
+					items = append(items, c.baseChildrenByIdx[i]...)
+				}
+			} else {
+				items = append(items, node)
+			}
+		}
+		return items
+	}
+}
+
+func (c *tuiSessionViewCache) getTree(sess LinkedSession, st *TuiSessionViewState) ([]TuiSessionTreeItem, int64, TuiSubagentJobMap, uint64) {
+	assoc, autoCol := c.getAssoc(sess)
+	filterMode, sortMode, effCollapsed, collapsedIsNil, collapsedGen := c.resolveCollapseParams(st, autoCol)
+	baseTreeVer := c.getBaseTree(sess, assoc, filterMode, sortMode)
 
 	key := sessionTreeCacheKey{
-		data:           c.assocKey,
-		filterMode:     filterMode,
-		sortMode:       sortMode,
+		baseTreeVer:    baseTreeVer,
 		collapsedIsNil: collapsedIsNil,
 		collapsedGen:   collapsedGen,
 		collapsedLen:   len(effCollapsed),
@@ -1758,97 +2355,232 @@ func (c *tuiSessionViewCache) getTree(sess LinkedSession, st *TuiSessionViewStat
 		}
 	}
 
-	items := buildSessionTreeItemsWithAssoc(sess, assoc, filterMode, sortMode, effCollapsed)
-	maxSubTok := int64(1)
-	for _, it := range items {
-		if it.Kind == sessionTreeKindSubagent && it.Tokens > maxSubTok {
-			maxSubTok = it.Tokens
-		}
-	}
+	items := c.materializeTree(filterMode, effCollapsed)
 	var snap map[string]bool
 	if !collapsedIsNil && collapsedGen == 0 {
-		snap = make(map[string]bool, len(effCollapsed))
-		for k, v := range effCollapsed {
-			snap[k] = v
-		}
+		snap = cloneBoolMap(effCollapsed)
 	}
 	c.treeOK = true
 	c.treeKey = key
 	c.collapsedSnap = snap
 	c.treeItems = items
-	c.maxSubTok = maxSubTok
+	c.maxSubTok = c.baseMaxSubTok
 	c.treeVer++
-	return items, maxSubTok, assoc, c.treeVer
+	return items, c.maxSubTok, assoc, c.treeVer
 }
 
-func (c *tuiSessionViewCache) getRedacted(sess LinkedSession, series *TuiSessionSeries, host string, st *TuiSessionViewState) (rHost string, rSess LinkedSession, rSeries *TuiSessionSeries, rItems []TuiSessionTreeItem, maxSubTok int64, rExpandedID string, rExpandedChildren []LinkedCoordJob, redactedVer uint64) {
-	items, maxTok, assoc, treeVer := c.getTree(sess, st)
-	expandedID := ""
+func (c *tuiSessionViewCache) getBaseRedacted(sess LinkedSession, series *TuiSessionSeries, host string, st *TuiSessionViewState) (rHost string, rSess LinkedSession, rSeries *TuiSessionSeries, baseRedactedVer uint64) {
+	_, _ = c.getAssoc(sess)
 	privacy := 0
 	var redactor *tuiPrivacyRedactor
 	if st != nil {
-		expandedID = st.ExpandedSubID
 		privacy = st.Privacy
 		redactor = st.redactor
 	}
-	rKey := sessionRedactedCacheKey{
-		treeVer:       treeVer,
-		series:        makeSessionSeriesKey(series),
-		host:          host,
-		privacy:       privacy,
-		redactor:      redactor,
-		expandedSubID: expandedID,
+	bKey := sessionBaseRedactedCacheKey{
+		data:     c.assocKey,
+		series:   makeSessionSeriesKey(series),
+		host:     host,
+		privacy:  privacy,
+		redactor: redactor,
 	}
-	if c.redactedOK && c.redactedKey == rKey {
-		return c.rHost, c.rSess, c.rSeries, c.rTreeItems, maxTok, c.rExpandedID, c.rExpandedChildren, c.redactedVer
+	if c.baseRedactedOK && c.baseRedactedKey == bKey {
+		return c.rHost, c.rSess, c.rSeries, c.baseRedactedVer
 	}
 
-	var expandedChildJobs []LinkedCoordJob
-	if expandedID != "" {
-		expandedChildJobs = assoc.BySubagent[expandedID]
-	}
 	outHost := host
 	outSess := sess
 	outSeries := series
-	outItems := items
-	outExpandedID := expandedID
-	outExpandedChildren := expandedChildJobs
+	var usedRedactor *tuiPrivacyRedactor
+	var origSubMap map[string]string
+	hasUnlabeled := false
 
 	if privacy > 0 {
 		r := redactor
 		if r == nil {
 			r = newTuiPrivacyRedactor(privacy)
 		}
+		usedRedactor = r
 		if outHost != "" {
 			outHost = r.host(outHost)
 		}
 		origSess := outSess
 		outSess = RedactLinkedSession(outSess, r)
 		outSeries = redactSessionSeries(outSeries, r)
-		outItems = redactSessionTreeItems(outItems, r)
-		if len(outExpandedChildren) > 0 {
-			outExpandedChildren = redactLinkedCoordJobs(outExpandedChildren, r)
-		}
-		if outExpandedID != "" {
+		if len(origSess.Subagents) > 0 {
+			origSubMap = make(map[string]string, len(origSess.Subagents))
 			for i, origSub := range origSess.Subagents {
-				if origSub.Session == outExpandedID && i < len(outSess.Subagents) {
-					outExpandedID = outSess.Subagents[i].Session
-					break
+				if i < len(outSess.Subagents) {
+					if _, exists := origSubMap[origSub.Session]; !exists {
+						origSubMap[origSub.Session] = outSess.Subagents[i].Session
+					}
+				}
+			}
+		}
+		for i := range origSess.CoordJobs {
+			if origSess.CoordJobs[i].Label == "" && origSess.CoordJobs[i].ID != "" {
+				hasUnlabeled = true
+				break
+			}
+		}
+	}
+
+	c.baseRedactedOK = true
+	c.baseRedactedKey = bKey
+	c.baseRedactor = usedRedactor
+	c.origSubToRedacted = origSubMap
+	c.hasUnlabeledJob = hasUnlabeled
+	c.rHost = outHost
+	c.rSess = outSess
+	c.rSeries = outSeries
+	c.baseRedactedVer++
+	return outHost, outSess, outSeries, c.baseRedactedVer
+}
+
+func (c *tuiSessionViewCache) getRedactedTree(sess LinkedSession, st *TuiSessionViewState, baseRedactedVer uint64) ([]TuiSessionTreeItem, int64, uint64) {
+	assoc, autoCol := c.getAssoc(sess)
+	filterMode, sortMode, effCollapsed, collapsedIsNil, collapsedGen := c.resolveCollapseParams(st, autoCol)
+	baseTreeVer := c.getBaseTree(sess, assoc, filterMode, sortMode)
+
+	rKey := sessionRedactedTreeCacheKey{
+		baseRedactedVer: baseRedactedVer,
+		baseTreeVer:     baseTreeVer,
+		collapsedIsNil:  collapsedIsNil,
+		collapsedGen:    collapsedGen,
+		collapsedLen:    len(effCollapsed),
+	}
+	if c.rTreeOK && c.rTreeKey == rKey {
+		if collapsedIsNil || (collapsedGen > 0) || mapsEqualBool(c.rTreeCollapsedSnap, effCollapsed) {
+			return c.rTreeItems, c.baseMaxSubTok, c.redactedTreeVer
+		}
+	}
+
+	privacy := 0
+	if st != nil {
+		privacy = st.Privacy
+	}
+
+	var outItems []TuiSessionTreeItem
+	if privacy <= 0 {
+		outItems, _, _, _ = c.getTree(sess, st)
+	} else if c.hasUnlabeledJob {
+		// Preserve exact alias assignment order when jobs have empty labels.
+		items, _, _, _ := c.getTree(sess, st)
+		outItems = redactSessionTreeItems(items, c.baseRedactor)
+	} else {
+		// All job labels are already registered in c.baseRedactor via RedactLinkedSession,
+		// so top nodes & per-subagent children can be redacted once and reused across Space toggles.
+		if !c.rBaseTreeOK || c.rBaseTreeBaseRedactedVer != baseRedactedVer || c.rBaseTreeBaseVer != baseTreeVer {
+			c.rBaseTreeOK = true
+			c.rBaseTreeBaseRedactedVer = baseRedactedVer
+			c.rBaseTreeBaseVer = baseTreeVer
+			c.rBaseFlat = nil
+			c.rBaseTopNodes = nil
+			c.rBaseChildrenByIdx = nil
+			switch filterMode {
+			case "jobs", "oom":
+				c.rBaseFlat = redactSessionTreeItems(c.baseFlat, c.baseRedactor)
+			case "subagents":
+				c.rBaseTopNodes = redactSessionTreeItems(c.baseTopNodes, c.baseRedactor)
+			default: // "all"
+				c.rBaseTopNodes = redactSessionTreeItems(c.baseTopNodes, c.baseRedactor)
+				c.rBaseChildrenByIdx = make([][]TuiSessionTreeItem, len(c.baseTopNodes))
+			}
+		}
+		switch filterMode {
+		case "jobs", "oom":
+			outItems = c.rBaseFlat
+		case "subagents":
+			outItems = make([]TuiSessionTreeItem, len(c.rBaseTopNodes))
+			for i := range c.rBaseTopNodes {
+				it := c.rBaseTopNodes[i]
+				if it.ChildJobCount > 0 {
+					it.Collapsed = effCollapsed != nil && effCollapsed[c.baseTopNodes[i].ID]
+				}
+				outItems[i] = it
+			}
+		default: // "all"
+			totalLen := len(c.rBaseTopNodes)
+			for i := range c.rBaseTopNodes {
+				if c.rBaseTopNodes[i].Kind == sessionTreeKindSubagent && c.rBaseTopNodes[i].ChildJobCount > 0 {
+					if effCollapsed == nil || !effCollapsed[c.baseTopNodes[i].ID] {
+						if i < len(c.baseChildrenByIdx) {
+							totalLen += len(c.baseChildrenByIdx[i])
+						}
+					}
+				}
+			}
+			outItems = make([]TuiSessionTreeItem, 0, totalLen)
+			for i := range c.rBaseTopNodes {
+				node := c.rBaseTopNodes[i]
+				if node.Kind == sessionTreeKindSubagent && node.ChildJobCount > 0 {
+					isCol := effCollapsed != nil && effCollapsed[c.baseTopNodes[i].ID]
+					node.Collapsed = isCol
+					outItems = append(outItems, node)
+					if !isCol && i < len(c.baseChildrenByIdx) && len(c.baseChildrenByIdx[i]) > 0 {
+						rChildren := c.rBaseChildrenByIdx[i]
+						if rChildren == nil {
+							rChildren = redactSessionTreeItems(c.baseChildrenByIdx[i], c.baseRedactor)
+							c.rBaseChildrenByIdx[i] = rChildren
+						}
+						outItems = append(outItems, rChildren...)
+					}
+				} else {
+					outItems = append(outItems, node)
 				}
 			}
 		}
 	}
 
-	c.redactedOK = true
-	c.redactedKey = rKey
-	c.rHost = outHost
-	c.rSess = outSess
-	c.rSeries = outSeries
+	var snap map[string]bool
+	if !collapsedIsNil && collapsedGen == 0 {
+		snap = cloneBoolMap(effCollapsed)
+	}
+	c.rTreeOK = true
+	c.rTreeKey = rKey
+	c.rTreeCollapsedSnap = snap
 	c.rTreeItems = outItems
+	c.redactedTreeVer++
+	return outItems, c.baseMaxSubTok, c.redactedTreeVer
+}
+
+func (c *tuiSessionViewCache) getRedactedExpanded(sess LinkedSession, st *TuiSessionViewState, baseRedactedVer uint64) (string, []LinkedCoordJob) {
+	expandedID := ""
+	privacy := 0
+	if st != nil {
+		expandedID = st.ExpandedSubID
+		privacy = st.Privacy
+	}
+	eKey := sessionRedactedExpandedCacheKey{
+		baseRedactedVer: baseRedactedVer,
+		expandedSubID:   expandedID,
+	}
+	if c.rExpandedOK && c.rExpandedKey == eKey {
+		return c.rExpandedID, c.rExpandedChildren
+	}
+
+	outExpandedID := expandedID
+	var outChildren []LinkedCoordJob
+	if expandedID != "" {
+		assoc, _ := c.getAssoc(sess)
+		rawChildren := assoc.BySubagent[expandedID]
+		if privacy > 0 && c.baseRedactor != nil {
+			if mapped, ok := c.origSubToRedacted[expandedID]; ok {
+				outExpandedID = mapped
+			}
+			if len(rawChildren) > 0 {
+				outChildren = redactLinkedCoordJobs(rawChildren, c.baseRedactor)
+			}
+		} else {
+			outChildren = rawChildren
+		}
+	}
+
+	c.rExpandedOK = true
+	c.rExpandedKey = eKey
 	c.rExpandedID = outExpandedID
-	c.rExpandedChildren = outExpandedChildren
-	c.redactedVer++
-	return outHost, outSess, outSeries, outItems, maxTok, outExpandedID, outExpandedChildren, c.redactedVer
+	c.rExpandedChildren = outChildren
+	return outExpandedID, outChildren
 }
 
 func sessionFitFinalizeLine(line string, width, privacy int) string {
@@ -1858,12 +2590,12 @@ func sessionFitFinalizeLine(line string, width, privacy int) string {
 	return tuiFit(line, width)
 }
 
-func (c *tuiSessionViewCache) getHeader(sess LinkedSession, series *TuiSessionSeries, host string, width, privacy int, pal tuiPalette, redactedVer uint64) []string {
+func (c *tuiSessionViewCache) getHeader(sess LinkedSession, series *TuiSessionSeries, host string, width, privacy int, pal tuiPalette, baseRedactedVer uint64) []string {
 	hk := sessionHeaderCacheKey{
-		redactedVer: redactedVer,
-		width:       width,
-		palColor:    pal.color,
-		privacy:     privacy,
+		baseRedactedVer: baseRedactedVer,
+		width:           width,
+		palColor:        pal.color,
+		privacy:         privacy,
 	}
 	if c.headerOK && c.headerKey == hk {
 		return c.headerLines
@@ -1879,7 +2611,7 @@ func (c *tuiSessionViewCache) getHeader(sess LinkedSession, series *TuiSessionSe
 	return fitted
 }
 
-func (c *tuiSessionViewCache) renderTelemetry(sess LinkedSession, series *TuiSessionSeries, displayHost string, isRemote bool, width, maxH int, st *TuiSessionViewState, pal tuiPalette, redactedVer uint64) ([]string, int, int) {
+func (c *tuiSessionViewCache) renderTelemetry(sess LinkedSession, series *TuiSessionSeries, displayHost string, isRemote bool, width, maxH int, st *TuiSessionViewState, pal tuiPalette, baseRedactedVer uint64) ([]string, int, int) {
 	if maxH < 2 {
 		return nil, -1, -1
 	}
@@ -1892,16 +2624,16 @@ func (c *tuiSessionViewCache) renderTelemetry(sess LinkedSession, series *TuiSes
 	showInspect := (cursorCol >= 0 && maxH >= 4) || (!compact && hasJobs && maxH >= 10)
 
 	tk := sessionTelCacheKey{
-		redactedVer:  redactedVer,
-		displayHost:  displayHost,
-		isRemote:     isRemote,
-		width:        width,
-		maxH:         maxH,
-		palColor:     pal.color,
-		metric:       st.Metric,
-		hostExpanded: st.HostExpanded,
-		showInspect:  showInspect,
-		privacy:      st.Privacy,
+		baseRedactedVer: baseRedactedVer,
+		displayHost:     displayHost,
+		isRemote:        isRemote,
+		width:           width,
+		maxH:            maxH,
+		palColor:        pal.color,
+		metric:          st.Metric,
+		hostExpanded:    st.HostExpanded,
+		showInspect:     showInspect,
+		privacy:         st.Privacy,
 	}
 	if !c.telOK || c.telKey != tk {
 		c.rebuildTelemetryCache(sess, series, displayHost, isRemote, width, maxH, st, pal, tk)
@@ -2283,16 +3015,17 @@ func (c *tuiSessionViewCache) rebuildTelemetryCache(sess LinkedSession, series *
 	}
 }
 
-func (c *tuiSessionViewCache) renderTreePanel(sess LinkedSession, items []TuiSessionTreeItem, expandedChildJobs []LinkedCoordJob, maxSubTok int64, width, treeH int, st *TuiSessionViewState, expandedID string, pal tuiPalette, redactedVer uint64) ([]string, int, int, []int, int) {
+func (c *tuiSessionViewCache) renderTreePanel(sess LinkedSession, items []TuiSessionTreeItem, expandedChildJobs []LinkedCoordJob, maxSubTok int64, width, treeH int, st *TuiSessionViewState, expandedID string, pal tuiPalette, redactedTreeVer, baseRedactedVer uint64) ([]string, int, int, []int, int) {
 	pk := sessionTreePanelCacheKey{
-		redactedVer: redactedVer,
-		width:       width,
-		treeH:       treeH,
-		palColor:    pal.color,
-		privacy:     st.Privacy,
-		cursor:      st.Cursor,
-		scroll:      st.Scroll,
-		expandedID:  expandedID,
+		redactedTreeVer: redactedTreeVer,
+		baseRedactedVer: baseRedactedVer,
+		width:           width,
+		treeH:           treeH,
+		palColor:        pal.color,
+		privacy:         st.Privacy,
+		cursor:          st.Cursor,
+		scroll:          st.Scroll,
+		expandedID:      expandedID,
 	}
 	if c.treePanelOK && c.treePanelKey == pk {
 		st.Cursor = c.treePanelCursor
@@ -2346,7 +3079,9 @@ func RenderFullScreenSessionView(sess LinkedSession, series *TuiSessionSeries, h
 	// Only sess.Host marks a remote fleet session; the host arg is the local display label.
 	isRemote := sess.Host != "" && !isLocalFleetTarget(sess.Host)
 
-	rHost, rSess, rSeries, treeItems, maxSubTok, expandedID, expandedChildJobs, redactedVer := cache.getRedacted(sess, series, host, &st)
+	rHost, rSess, rSeries, baseRedactedVer := cache.getBaseRedacted(sess, series, host, &st)
+	treeItems, maxSubTok, redactedTreeVer := cache.getRedactedTree(sess, &st, baseRedactedVer)
+	expandedID, expandedChildJobs := cache.getRedactedExpanded(sess, &st, baseRedactedVer)
 	displayHost := firstNonEmpty(rSess.Host, rHost)
 
 	if layout != nil {
@@ -2371,7 +3106,7 @@ func RenderFullScreenSessionView(sess LinkedSession, series *TuiSessionSeries, h
 		return lines
 	}
 
-	header := cache.getHeader(rSess, rSeries, rHost, width, st.Privacy, pal, redactedVer)
+	header := cache.getHeader(rSess, rSeries, rHost, width, st.Privacy, pal, baseRedactedVer)
 	if height <= len(header) {
 		out := make([]string, height)
 		copy(out, header[:height])
@@ -2409,7 +3144,7 @@ func RenderFullScreenSessionView(sess LinkedSession, series *TuiSessionSeries, h
 	// Render the Braille Telemetry band into telemetryMaxH rows.
 	telemetryMaxH := max(0, remH-treeMinH)
 	if telemetryMaxH >= 2 {
-		tLines, gTopRel, gBotRel := cache.renderTelemetry(rSess, rSeries, displayHost, isRemote, width, telemetryMaxH, &st, pal, redactedVer)
+		tLines, gTopRel, gBotRel := cache.renderTelemetry(rSess, rSeries, displayHost, isRemote, width, telemetryMaxH, &st, pal, baseRedactedVer)
 		baseRow := len(lines)
 		lines = append(lines, tLines...)
 		if layout != nil && gTopRel >= 0 && gBotRel >= gTopRel {
@@ -2424,7 +3159,7 @@ func RenderFullScreenSessionView(sess LinkedSession, series *TuiSessionSeries, h
 	treeH := height - len(lines)
 	if treeH >= 3 {
 		treeBaseRow := len(lines)
-		treeLines, startIdx, visCount, rowMap, firstItemRel := cache.renderTreePanel(rSess, treeItems, expandedChildJobs, maxSubTok, width, treeH, &st, expandedID, pal, redactedVer)
+		treeLines, startIdx, visCount, rowMap, firstItemRel := cache.renderTreePanel(rSess, treeItems, expandedChildJobs, maxSubTok, width, treeH, &st, expandedID, pal, redactedTreeVer, baseRedactedVer)
 		lines = append(lines, treeLines...)
 		if layout != nil {
 			layout.TreeStartRow = treeBaseRow + firstItemRel

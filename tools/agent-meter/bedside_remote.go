@@ -32,6 +32,9 @@ const (
 	// remoteBedsideInfoTTL caches per-host BedsideInfo (cores, GPU series, pricing)
 	// across repeated remote queries to avoid redundant Protocol 4 Info RTTs.
 	remoteBedsideInfoTTL = 10 * time.Minute
+	// remoteBedsideErrorTTL backs off repeated lookups against an offline/unreachable
+	// remote peer (cleared immediately by invalidateRemoteBedsideCache / `r` reload).
+	remoteBedsideErrorTTL = 30 * time.Second
 	// remoteBedsideCacheMaxEntries caps in-memory remote telemetry cache growth.
 	remoteBedsideCacheMaxEntries = 64
 	// remoteBedsideStderrCap bounds captured ssh/bedside stderr bytes per connection.
@@ -59,6 +62,7 @@ var (
 	remoteBedsideCacheMu   sync.Mutex
 	remoteBedsideCache     = map[remoteBedsideCacheKey]remoteBedsideCacheEntry{}
 	remoteBedsideInfoCache = map[string]remoteBedsideInfoCacheEntry{}
+	remoteBedsideErrCache  = map[remoteBedsideErrCacheKey]remoteBedsideErrEntry{}
 )
 
 type remoteBedsideInfoCacheEntry struct {
@@ -684,6 +688,17 @@ type remoteBedsideCacheEntry struct {
 	ttl       time.Duration
 }
 
+type remoteBedsideErrCacheKey struct {
+	host string
+	kind string // "job" or "session"
+}
+
+type remoteBedsideErrEntry struct {
+	err       error
+	sshTarget string
+	expiresAt time.Time
+}
+
 func makeRemoteBedsideCacheKey(host, kind, id string, start, end int64, active bool) remoteBedsideCacheKey {
 	normHost := remoteBedsideCacheHostKey(host)
 	keyEnd := end
@@ -759,6 +774,75 @@ func remoteBedsideCachePut(host, kind, id string, start, end int64, active bool,
 		fetchedAt: now,
 		ttl:       ttl,
 	}
+	delete(remoteBedsideErrCache, remoteBedsideErrCacheKey{host: key.host, kind: key.kind})
+}
+
+// remoteBedsideErrCacheGet returns a cached negative error for an offline or
+// unreachable peer if still within remoteBedsideErrorTTL.
+func remoteBedsideErrCacheGet(host, kind string) (sshTarget string, err error, ok bool) {
+	normHost := remoteBedsideCacheHostKey(host)
+	if normHost == "" {
+		return "", nil, false
+	}
+	key := remoteBedsideErrCacheKey{host: normHost, kind: kind}
+	now := remoteBedsideNowFn()
+	remoteBedsideCacheMu.Lock()
+	defer remoteBedsideCacheMu.Unlock()
+	ent, found := remoteBedsideErrCache[key]
+	if !found {
+		return "", nil, false
+	}
+	if !now.Before(ent.expiresAt) {
+		delete(remoteBedsideErrCache, key)
+		return "", nil, false
+	}
+	return ent.sshTarget, ent.err, true
+}
+
+// remoteBedsideErrCachePut records a host-level failure for remoteBedsideErrorTTL
+// so repeated lookups against an offline peer fail fast without re-dialing SSH.
+// Caller-side cancellations and deadlines (context.Canceled, context.DeadlineExceeded)
+// are never cached as host failures.
+func remoteBedsideErrCachePut(host, kind, sshTarget string, err error) {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return
+	}
+	normHost := remoteBedsideCacheHostKey(host)
+	if normHost == "" {
+		return
+	}
+	now := remoteBedsideNowFn()
+	key := remoteBedsideErrCacheKey{host: normHost, kind: kind}
+
+	remoteBedsideCacheMu.Lock()
+	defer remoteBedsideCacheMu.Unlock()
+	if remoteBedsideErrCache == nil {
+		remoteBedsideErrCache = map[remoteBedsideErrCacheKey]remoteBedsideErrEntry{}
+	}
+	if len(remoteBedsideErrCache) >= remoteBedsideCacheMaxEntries {
+		var oldestKey remoteBedsideErrCacheKey
+		var oldestExp time.Time
+		hasOldest := false
+		for k, v := range remoteBedsideErrCache {
+			if !now.Before(v.expiresAt) {
+				delete(remoteBedsideErrCache, k)
+				continue
+			}
+			if !hasOldest || v.expiresAt.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = v.expiresAt
+				hasOldest = true
+			}
+		}
+		if len(remoteBedsideErrCache) >= remoteBedsideCacheMaxEntries && hasOldest {
+			delete(remoteBedsideErrCache, oldestKey)
+		}
+	}
+	remoteBedsideErrCache[key] = remoteBedsideErrEntry{
+		err:       err,
+		sshTarget: sshTarget,
+		expiresAt: now.Add(remoteBedsideErrorTTL),
+	}
 }
 
 func cloneBedsideInfo(in BedsideInfo) BedsideInfo {
@@ -822,7 +906,8 @@ func remoteBedsideInfoCachePut(host string, info BedsideInfo) {
 }
 
 // invalidateRemoteBedsideCache removes cached remote telemetry entries for one
-// (host, kind, id), called on `r` reload in Job View or Session View.
+// (host, kind, id), called on `r` reload in Job View or Session View, and clears
+// any negative error backoff for that host so explicit reloads retry immediately.
 func invalidateRemoteBedsideCache(host, kind, id string) {
 	normHost := remoteBedsideCacheHostKey(host)
 	normID := strings.TrimSpace(id)
@@ -836,6 +921,11 @@ func invalidateRemoteBedsideCache(host, kind, id string) {
 	if normHost != "" {
 		delete(remoteBedsideInfoCache, normHost)
 	}
+	for ek := range remoteBedsideErrCache {
+		if (kind == "" || ek.kind == kind) && (normHost == "" || ek.host == normHost) {
+			delete(remoteBedsideErrCache, ek)
+		}
+	}
 }
 
 // clearRemoteBedsideCache wipes all cached remote bedside telemetry entries.
@@ -843,6 +933,7 @@ func clearRemoteBedsideCache() {
 	remoteBedsideCacheMu.Lock()
 	remoteBedsideCache = map[remoteBedsideCacheKey]remoteBedsideCacheEntry{}
 	remoteBedsideInfoCache = map[string]remoteBedsideInfoCacheEntry{}
+	remoteBedsideErrCache = map[remoteBedsideErrCacheKey]remoteBedsideErrEntry{}
 	remoteBedsideCacheMu.Unlock()
 }
 

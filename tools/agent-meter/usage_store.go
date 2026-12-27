@@ -1270,6 +1270,7 @@ func (u *UsageTracker) ensureHotLoaded() {
 	u.readOnly = !writable
 	u.coldRollup.valid = false
 	u.rebuildHotBucketIndexLocked()
+	u.bumpStateRevLocked()
 	if normalized {
 		u.dirty = true
 		if u.coldCutoff > 0 {
@@ -1334,6 +1335,7 @@ func (u *UsageTracker) ensureColdLoadedLocked() {
 	}
 	u.coldLoaded = true
 	u.rebuildHotBucketIndexLocked()
+	u.bumpStateRevLocked()
 }
 
 func (u *UsageTracker) ensureLoaded() {
@@ -1388,6 +1390,7 @@ func (u *UsageTracker) syncWithFile() {
 		u.dirty = normalized
 		u.coldDirty = normalized && u.coldCutoff > 0
 		u.rebuildHotBucketIndexLocked()
+		u.bumpStateRevLocked()
 	} else if writable {
 		u.coldLoaded = true
 		u.dirty = true // save the state in memory in place of the unreadable file
@@ -1395,6 +1398,7 @@ func (u *UsageTracker) syncWithFile() {
 			u.coldDirty = true
 		}
 		u.rebuildHotBucketIndexLocked()
+		u.bumpStateRevLocked()
 	}
 }
 

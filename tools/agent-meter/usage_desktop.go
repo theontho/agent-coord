@@ -440,6 +440,7 @@ func (u *UsageTracker) transferAgyConversationWithIndexLocked(newPath string, id
 		(*idxPtr)[convID] = newPath
 	}
 	u.dirty = true
+	u.bumpStateRevLocked()
 }
 
 // discoverAgyDesktopFilesWithBase finds Antigravity Desktop and Antigravity IDE
