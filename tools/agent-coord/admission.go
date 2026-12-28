@@ -164,6 +164,35 @@ func (c *Coordinator) memClaim(x *Lease) int64 {
 	return x.Mem
 }
 
+// learnedMem is the label's learned memory ceiling when it should govern
+// admission instead of a high explicit --mem, or false when the lease must
+// count at its memClaim (history off, too few runs, --io, --reserve,
+// --exclusive-memory, explicit --peak, or a running lease that already
+// exceeded its label's history).
+func (c *Coordinator) learnedMem(x *Lease) (int64, bool) {
+	if !c.measuredMem || !MemHistory || x.IO || x.Reserve || x.ExclusiveMemory || x.Peak > 0 || x.Label == "" {
+		return 0, false
+	}
+	expected, ok := c.labelCeiling(x)
+	if !ok || expected <= 0 {
+		return 0, false
+	}
+	if x.Granted != nil && max(c.memPeak[x.ID], c.memUse[x.ID]) > expected {
+		return 0, false
+	}
+	return expected, true
+}
+
+// memNeed is the memory a lease is admitted and counted at: its memClaim, or
+// its label's learned ceiling when that is smaller.
+func (c *Coordinator) memNeed(x *Lease) int64 {
+	claim := c.memClaim(x)
+	if learned, ok := c.learnedMem(x); ok {
+		return min(claim, learned)
+	}
+	return claim
+}
+
 func withMargin(peak int64) int64 {
 	return int64(math.Ceil(float64(peak) * (1 + PeakSizingMargin)))
 }
@@ -218,6 +247,9 @@ func sumValues[K comparable](m map[K]int64) int64 {
 // -- measured memory admission
 
 func (c *Coordinator) memTotal() int64 {
+	if !c.customCapacity {
+		return memTotal()
+	}
 	_, mem := c.capacity()
 	return mem + ReserveMem
 }
@@ -237,6 +269,11 @@ func (c *Coordinator) growth(x *Lease, now float64) int64 {
 	peak := min(max(c.memPeak[x.ID], use), size)
 	left := size - peak
 	_, sampled := c.memUse[x.ID]
+	if !sampled && !x.ExclusiveMemory {
+		if expected, ok := c.labelCeiling(x); ok && expected < size {
+			return min(expected, size)
+		}
+	}
 	if sampled {
 		if expected, ok := c.labelCeiling(x); ok && peak <= expected {
 			// Runs of this label peaked below expected: once sampled, count
@@ -259,6 +296,20 @@ func (c *Coordinator) growth(x *Lease, now float64) int64 {
 		share = max(min(left, MemGrowthFloor), int64(MemGrowth*float64(left)))
 	}
 	return (peak - use) + share
+}
+
+// memDiscount is how much of x's hard cap (beyond current use) is left
+// unreserved by its growth allowance.
+func (c *Coordinator) memDiscount(x *Lease, g int64) int64 {
+	size := c.memClaim(x)
+	use := min(c.memUse[x.ID], size)
+	return max(0, size-use-g)
+}
+
+// memMargin bounds the extra safety margin for measured memory admission by
+// the total unreserved discount across running leases (zero on an idle host).
+func (c *Coordinator) memMargin(total, discount int64) int64 {
+	return min(int64(MemMargin*float64(total)), discount)
 }
 
 // labelCeiling is the lease's label's learned memory estimate (sizing.go;
@@ -287,6 +338,10 @@ func (c *Coordinator) labelCeiling(x *Lease) (int64, bool) {
 // overcommit room: what MemOvercommit times the lease capacity leaves beside
 // the remaining leases' sizes and unleased VMs.
 func (c *Coordinator) memRoom(ending []*Lease) (int64, int64, bool) {
+	return c.memRoomFor(0, ending)
+}
+
+func (c *Coordinator) memRoomFor(extraDiscount int64, ending []*Lease) (int64, int64, bool) {
 	if !c.measuredMem || c.available == nil {
 		return 0, 0, false
 	}
@@ -298,23 +353,26 @@ func (c *Coordinator) memRoom(ending []*Lease) (int64, int64, bool) {
 		gone[x] = true
 		freed += min(c.memUse[x.ID], c.memClaim(x))
 	}
-	var growth, sizes int64
+	var growth, sizes, discount int64
 	for _, x := range c.State.Leases {
 		if gone[x] {
 			continue
 		}
-		growth += c.growth(x, now)
-		sizes += c.memClaim(x)
+		g := c.growth(x, now)
+		growth += g
+		discount += c.memDiscount(x, g)
+		sizes += c.memNeed(x)
 	}
-	room := min(*c.available, total) + freed - growth - ReserveMem - int64(MemMargin*float64(total))
+	room := min(*c.available, total) + freed - growth - c.baseReserve() - c.memMargin(total, discount+extraDiscount)
 	sizes += c.vmMem()
 	_, capMem := c.capacity()
 	return room, int64(MemOvercommit*float64(capMem)) - sizes, true
 }
 
-// memFits says whether need (new leases at their full size) fits by measured use.
-func (c *Coordinator) memFits(need int64, ending []*Lease) bool {
-	room, over, ok := c.memRoom(ending)
+// memFitsFor says whether need fits by measured use, crediting extraDiscount
+// back into the unreserved safety margin.
+func (c *Coordinator) memFitsFor(need, extraDiscount int64, ending []*Lease) bool {
+	room, over, ok := c.memRoomFor(extraDiscount, ending)
 	return ok && need <= min(room, over)
 }
 
@@ -787,7 +845,7 @@ func (c *Coordinator) whyKindCached(req *Lease, prevKind string, cache *admitCac
 	if s != nil {
 		now = s.now
 	}
-	small := req.Cores <= SmallCores && req.Mem <= SmallMem && !req.Exclusive &&
+	small := c.cpuNeed(req) <= SmallCores && c.memNeed(req) <= SmallMem && !req.Exclusive &&
 		len(req.Locks) == 0 && req.Headroom == 0 && len(req.Disk) == 0 &&
 		req.DiskSlotSize == 0 && req.DiskSlotReq == ""
 	var exHolder *Lease
@@ -923,12 +981,13 @@ func (c *Coordinator) whyKindCached(req *Lease, prevKind string, cache *admitCac
 	// Memory: by reservation (every lease at its size, as always), or by
 	// measured use (see memRoom) when that does not fit.
 	kind, reason := "", ""
-	need := c.memClaim(req)
-	if usedMem+need > mem {
+	claim := c.memClaim(req)
+	need := c.memNeed(req)
+	if usedMem+claim > mem {
 		kind = "mem"
 		if prevKind != kind {
 			reason = fmt.Sprintf("%s of %s free; need %d MiB more reservation space",
-				human(float64(max(mem-usedMem, 0))), human(float64(mem)), (usedMem+need-mem+MiB-1)/MiB)
+				human(float64(max(mem-usedMem, 0))), human(float64(mem)), (usedMem+claim-mem+MiB-1)/MiB)
 		}
 	} else if c.available != nil {
 		var live liveMemory
@@ -938,10 +997,10 @@ func (c *Coordinator) whyKindCached(req *Lease, prevKind string, cache *admitCac
 		} else {
 			live = c.liveMemory(req)
 		}
-		if need > live.room() {
+		if claim > live.room() {
 			kind = "available"
 			if prevKind != kind {
-				reason = live.detail(need)
+				reason = live.detail(claim)
 			}
 		}
 	}
@@ -949,12 +1008,13 @@ func (c *Coordinator) whyKindCached(req *Lease, prevKind string, cache *admitCac
 		return kind, reason
 	}
 	if kind != "" {
+		extraDiscount := max(0, claim-need)
 		var room, over int64
 		var ok bool
 		if s != nil {
-			room, over, ok = c.memRoomSnap(s, nil, nil)
+			room, over, ok = c.memRoomSnap(s, extraDiscount, nil, nil)
 		} else {
-			room, over, ok = c.memRoom(nil)
+			room, over, ok = c.memRoomFor(extraDiscount, nil)
 		}
 		if !(ok && need <= min(room, over)) {
 			if prevKind != kind && ok {
@@ -1047,12 +1107,16 @@ func (c *Coordinator) stuck(req *Lease) bool {
 	if c.now()-req.Asked < StuckAfter {
 		return false
 	}
-	need := c.memClaim(req)
-	if need <= *c.available-ReserveMem {
+	need := c.memNeed(req)
+	if !c.measuredMem {
+		need = c.memClaim(req)
+	}
+	reserve := c.baseReserve()
+	if need <= *c.available-reserve {
 		return false // fits now: anything holding it up is not memory
 	}
 	freed := sumValues(c.measuredMemOf(c.State.Leases))
-	return need > *c.available+freed-ReserveMem
+	return need > *c.available+freed-reserve
 }
 
 // blocked is why req can't start now, ignoring the line, or "".

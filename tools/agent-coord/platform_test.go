@@ -279,16 +279,25 @@ func TestSystemdLimits(t *testing.T) {
 		o       limitOptions
 		want    string
 	}{
-		{262, limitOptions{scope: true}, "-p CPUQuota=1% -p MemoryMax=1073741824 -p MemoryHigh=966367638 -p MemorySwapMax=0 -p OOMPolicy=kill"},
-		{252, limitOptions{scope: true, idle: true}, "-p CPUQuota=1% -p MemoryMax=1073741824 -p MemoryHigh=966367638 -p MemorySwapMax=0 -p CPUWeight=idle"},
-		{249, limitOptions{scope: true, idle: true}, "-p CPUQuota=1% -p MemoryMax=1073741824 -p MemoryHigh=966367638 -p MemorySwapMax=0 -p CPUWeight=1"},
-		{249, limitOptions{}, "-p CPUQuota=1% -p MemoryMax=1073741824 -p MemoryHigh=966367638 -p MemorySwapMax=0 -p OOMPolicy=kill"},
-		{0, limitOptions{scope: true}, "-p CPUQuota=1% -p MemoryMax=1073741824 -p MemoryHigh=966367638 -p MemorySwapMax=0"},
+		{262, limitOptions{scope: true}, "-p CPUQuota=1% -p MemoryMax=1073741824 -p MemorySwapMax=0 -p OOMPolicy=kill"},
+		{252, limitOptions{scope: true, idle: true}, "-p CPUQuota=1% -p MemoryMax=1073741824 -p MemorySwapMax=0 -p CPUWeight=idle"},
+		{249, limitOptions{scope: true, idle: true}, "-p CPUQuota=1% -p MemoryMax=1073741824 -p MemorySwapMax=0 -p CPUWeight=1"},
+		{249, limitOptions{}, "-p CPUQuota=1% -p MemoryMax=1073741824 -p MemorySwapMax=0 -p OOMPolicy=kill"},
+		{0, limitOptions{scope: true}, "-p CPUQuota=1% -p MemoryMax=1073741824 -p MemorySwapMax=0"},
+		{262, limitOptions{scope: true, exclusiveMemory: true}, "-p CPUQuota=1% -p MemoryMax=1073741824 -p MemoryHigh=966367638 -p MemorySwapMax=0 -p OOMPolicy=kill"},
 	} {
 		setConst(t, &systemdVersionFn, func() int { return c.version })
 		if got := strings.Join(systemdLimits(0.001, GiB, c.o), " "); got != c.want {
 			t.Errorf("v%d %+v: %s", c.version, c.o, got)
 		}
+	}
+	setConst(t, &ConfigFile, filepath.Join(t.TempDir(), "config.toml"))
+	if err := os.WriteFile(ConfigFile, []byte("memory_high = 0.9\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	setConst(t, &systemdVersionFn, func() int { return 262 })
+	if got := strings.Join(systemdLimits(0.001, GiB, limitOptions{scope: true}), " "); got != "-p CPUQuota=1% -p MemoryMax=1073741824 -p MemoryHigh=966367638 -p MemorySwapMax=0 -p OOMPolicy=kill" {
+		t.Errorf("configured memory_high = 0.9: %s", got)
 	}
 	if parseSystemdVersion("systemd 255 (255.4-1ubuntu8)\n+PAM ...") != 255 || parseSystemdVersion("nope") != 0 {
 		t.Error("parseSystemdVersion")

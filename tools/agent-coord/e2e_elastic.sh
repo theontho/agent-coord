@@ -13,7 +13,7 @@
 #     the job's COMPUTE_LEASE_FILE both change to 1 core,
 #   - history records a `resized` event,
 #   - the scope sits in leases.slice/leases-PROJECT.slice with memory.oom.group
-#     1 and memory.high at 90% of --mem,
+#     1, memory.max at --mem, and memory.high unset by default,
 #   - sustained memory pressure (fake PSI files) freezes the scope
 #     (FreezerState frozen, cgroup.events frozen 1, a `frozen` event), and
 #     calm thaws it again.
@@ -182,8 +182,10 @@ cgroup=$(systemctl --user show -p ControlGroup --value "$scope")
 dir=/sys/fs/cgroup$cgroup
 [[ $(cat "$dir/memory.oom.group") == 1 ]] || die "memory.oom.group is $(cat "$dir/memory.oom.group"), want 1"
 high=$(systemctl --user show -p MemoryHigh --value "$scope")
-[[ $high == 483183819 ]] || die "MemoryHigh is $high, want 483183819 (90% of 512M)"
-log "scope cgroup $cgroup: memory.oom.group 1, memory.high 90% of --mem"
+[[ $high == infinity ]] || die "MemoryHigh is $high, want infinity (default memory_high = 0)"
+max_mem=$(systemctl --user show -p MemoryMax --value "$scope")
+[[ $max_mem == 536870912 ]] || die "MemoryMax is $max_mem, want 536870912 (512M)"
+log "scope cgroup $cgroup: memory.oom.group 1, MemoryMax 512M, MemoryHigh infinity"
 
 log "waiting for the idle shrink to 1 core (warmup 2 s + idle 5 s)"
 shrunk() { [[ $(quota) == 1s && $(lease_cores) == 1 ]]; }

@@ -395,6 +395,7 @@ func (c *Coordinator) opAcquire(req map[string]any, agent string) reply {
 		lease.Priority = valueText(req["priority"])
 	}
 	lease.Headroom = headroom
+	lease.ShareCapable = truthy(req["share_capable"])
 	lease.Shared = c.shareable(lease)
 	if isInt(req["attempt"]) && !running {
 		v, _ := num(req["attempt"])
@@ -684,8 +685,16 @@ func (c *Coordinator) ticket(id string) reply {
 		if x.AllowedCPUs != "" {
 			out["allowed_cpus"] = x.AllowedCPUs
 		}
-		if x.Shared && !c.guaranteed() {
-			out["cpu_share"] = shareWeight(x.Cores) // a weight in place of the quota
+		if x.Shared {
+			if !c.guaranteed() {
+				out["cpu_share"] = shareWeight(x.Cores) // a weight in place of the quota
+				out["cpu_burst"] = true
+			} else {
+				x.InitialQuota = true
+				out["cpu_burst"] = false
+			}
+		} else if !x.IO {
+			out["cpu_burst"] = false
 		}
 		if x.DiskSlot != "" {
 			out["disk_slot"] = x.DiskSlot
@@ -1219,13 +1228,13 @@ func (c *Coordinator) opStatus(_ map[string]any, _ string) reply {
 	cores, mem := snap.cores, snap.mem
 	usedCores, usedMem := snap.usedCores, snap.usedMem
 	var measuredMem any
-	if room, over, ok := c.memRoomSnap(snap, nil, nil); ok {
+	if room, over, ok := c.memRoomSnap(snap, 0, nil, nil); ok {
 		var used int64
 		for _, x := range c.State.Leases {
 			used += c.memUse[x.ID]
 		}
 		measuredMem = map[string]any{"used": used, "growth": snap.totalMemGrowth,
-			"margin": int64(MemMargin * float64(c.memTotal())),
+			"margin": c.memMargin(c.memTotal(), snap.totalMemDiscount),
 			"free":   max(min(room, over), 0), "overcommit": MemOvercommit}
 	}
 	measured := func(i int, x *Lease, m map[string]any) map[string]any {
@@ -1315,8 +1324,13 @@ func (c *Coordinator) opStatus(_ map[string]any, _ string) reply {
 		}
 		if x.IO {
 			m["measured_cores"], m["claimed_mem"] = round(c.cpuClaim(x), 2), c.memClaim(x)
-		} else if raw, ok := c.rawCores[x.ID]; ok {
-			m["measured_cores"] = round(raw, 2)
+		} else {
+			if raw, ok := c.rawCores[x.ID]; ok {
+				m["measured_cores"] = round(raw, 2)
+			}
+			if need := c.memNeed(x); need != x.Mem {
+				m["claimed_mem"] = need
+			}
 		}
 		if x.MaxCores > 0 && x.Cores < x.MaxCores && (x.ResizeKind == "preempted" || x.ResizeKind == "idle") {
 			m["shrunk"] = true
@@ -1377,7 +1391,7 @@ func (c *Coordinator) opStatus(_ map[string]any, _ string) reply {
 	}
 	out := reply{
 		"capacity": map[string]any{
-			"cores": cores, "mem": mem, "reserve": ReserveMem,
+			"cores": cores, "mem": mem, "reserve": c.baseReserve(),
 			"fast_cores": c.topology.counts.fast, "total_cores": c.topology.counts.total,
 		},
 		"free":           map[string]any{"cores": cores - usedCores, "mem": mem - usedMem},

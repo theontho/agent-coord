@@ -61,8 +61,9 @@ type Lease struct {
 
 	BackfillReason  string             `json:"backfill_reason,omitempty"`
 	BackfillHead    string             `json:"backfill_head,omitempty"`
-	ShortPass       bool               `json:"short_pass,omitempty"` // passed the head for being short (sharing.go)
-	Shared          bool               `json:"shared,omitempty"`     // a CPU weight, no quota (sharing.go)
+	ShortPass       bool               `json:"short_pass,omitempty"`    // passed the head for being short (sharing.go)
+	Shared          bool               `json:"shared,omitempty"`        // a CPU weight, no quota (sharing.go)
+	ShareCapable    bool               `json:"share_capable,omitempty"` // host enforces work-conserving burst (macOS)
 	Reason          string             `json:"reason,omitempty"`
 	ReasonKind      string             `json:"reason_kind,omitempty"`
 	HeadSince       *float64           `json:"head_since,omitempty"`
@@ -88,10 +89,11 @@ type Lease struct {
 	Elastic        bool     `json:"elastic,omitempty"` // resizable: runs in a scope the service names
 	Scope          string   `json:"scope,omitempty"`
 	ScopeReady     bool     `json:"scope_ready,omitempty"`
-	Slice          string   `json:"slice,omitempty"`        // its project's slice (Linux scopes)
-	CPUWeight      string   `json:"cpu_weight,omitempty"`   // its scope's: 100, or idle (run --idle)
-	AllowedCPUs    string   `json:"allowed_cpus,omitempty"` // cpuset pin when cpuset is delegated (Linux)
-	SharedCPUs     bool     `json:"shared_cpus,omitempty"`  // timing lease temporarily sharing the last CPU
+	Slice          string   `json:"slice,omitempty"`         // its project's slice (Linux scopes)
+	CPUWeight      string   `json:"cpu_weight,omitempty"`    // its scope's: 100, or idle (run --idle)
+	AllowedCPUs    string   `json:"allowed_cpus,omitempty"`  // cpuset pin when cpuset is delegated (Linux)
+	SharedCPUs     bool     `json:"shared_cpus,omitempty"`   // timing lease temporarily sharing the last CPU
+	InitialQuota   bool     `json:"initial_quota,omitempty"` // shared lease spawned with initial CPUQuota under guarantee barrier
 	ResizedAt      *float64 `json:"resized_at,omitempty"`
 	ResizeKind     string   `json:"resize_kind,omitempty"`
 	ResizeNote     string   `json:"resize_note,omitempty"`

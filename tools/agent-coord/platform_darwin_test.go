@@ -70,6 +70,7 @@ func TestDarwinCapsStopsAChildTreeOverItsMemory(t *testing.T) {
 func TestDarwinCapsThrottlesASpinningTreeTowardItsCores(t *testing.T) {
 	setConst(t, &capsCPUWindow, 0.5)
 	setConst(t, &darwinCapsPeriod, 0.1)
+	setConst(t, &DarwinCPUHardCap, true)
 	proc := selfCommand("spinners")
 	if err := proc.Start(); err != nil {
 		t.Fatal(err)

@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -258,6 +259,8 @@ func runLeased(a *Args, command []string, retry map[string]any, outcome *runOutc
 	req["resizable"] = a.MaxCores != nil && !inSystemd && hasScopesFn()
 	// A command in a scope of its own goes in its project's slice (Linux).
 	req["scoped"] = goos == "linux" && !inSystemd && hasScopesFn()
+	// macOS uses nice 19 and work-conserving darwinCaps when idle.
+	req["share_capable"] = goos == "darwin"
 	req["idle"] = a.Idle
 	for k, v := range retry {
 		req[k] = v
@@ -464,10 +467,19 @@ func runLeased(a *Args, command []string, retry map[string]any, outcome *runOutc
 		defer closer()
 	}
 	job, running = started, true
+	var allowBurst atomic.Bool
+	if v, ok := granted["cpu_burst"].(bool); ok {
+		allowBurst.Store(v)
+	} else {
+		allowBurst.Store(!truthy(granted["reserve"]) && !truthy(granted["exclusive_locks"]) && numOr(granted, "headroom", 0) == 0)
+	}
 	if (darwin && DarwinCaps) || windows {
 		// macOS: sampled caps; Windows: the job object's memory warnings
 		// and CPU rate switching (nil for a command without a job).
 		caps = startCaps(job.Pid(), cores, a.mem(), capsNotice(a, leaseID))
+		if g, ok := caps.(interface{ setBurstAllowed(*atomic.Bool) }); ok {
+			g.setBurstAllowed(&allowBurst)
+		}
 	}
 	mu.Unlock()
 	if pid := job.Pid(); pid > 1 && a.ManagedUnit == "" && !windows { // Windows ends the job with its client
@@ -484,6 +496,27 @@ func runLeased(a *Args, command []string, retry map[string]any, outcome *runOutc
 		oom = watchOOMFn(job.Pid(), opts.Unit+".scope", stopFollowing)
 	}
 	var following sync.WaitGroup
+	if goos == "darwin" && caps != nil && !DarwinCPUHardCap && !a.IO {
+		following.Add(1)
+		go func() {
+			defer following.Done()
+			ticker := time.NewTicker(time.Duration(math.Max(Poll, 0.25) * float64(time.Second)))
+			defer ticker.Stop()
+			for {
+				select {
+				case <-followCtx.Done():
+					return
+				case <-ticker.C:
+					rep, err := callFn(map[string]any{"op": "poll", "id": leaseID}, "", 0, false)
+					if err == nil {
+						if b, ok := rep["cpu_burst"].(bool); ok {
+							allowBurst.Store(b)
+						}
+					}
+				}
+			}
+		}()
+	}
 	if elastic {
 		following.Add(2)
 		go func() {

@@ -60,17 +60,24 @@ PID and start time:
 
 - **Memory**: the kernel's footprint (Activity Monitor's Memory, which includes
   compressed and swapped memory), summed over the tree. Past `--mem` it warns
-  once; sustained excess between `--mem` and the kill threshold accrues
-  time-integrated badness and enters decaying penalty tiers (P1/P2/P3: 80%,
-  50%, 30% duty cycle for 30 s, 60 s, 120 s via `SIGSTOP`/`SIGCONT`, decaying
-  after 5 minutes calm) so the tree is throttled before it is killed. Past
-  `--mem` times `AGENT_COORD_DARWIN_MEM_KILL` (default 1.2) it sends TERM, then
-  KILL to survivors after 5 seconds, and the lease ends with `why: memory-cap`.
+  once; between `--mem` and `--mem` times `AGENT_COORD_DARWIN_MEM_KILL`
+  (default 1.2) sustained excess normally enters decaying penalty tiers
+  (P1/P2/P3: 80%, 50%, 30% duty cycle for 30 s, 60 s, 120 s via
+  `SIGSTOP`/`SIGCONT`, decaying after 5 minutes calm). When the host has spare
+  RAM (> reserve + 2 GiB + excess), work-conserving bursting allows usage up to
+  `--mem` times `AGENT_COORD_DARWIN_MEM_HARD_KILL` (default 2.0) without
+  `SIGSTOP` penalty throttling or early termination; past the hard stop (or when
+  host spare RAM tightens) it sends TERM, then KILL to survivors after 5
+  seconds, and the lease ends with `why: memory-cap`. Set
+  `AGENT_COORD_DARWIN_MEM_HARDCAP=1` to restore strict 1.2x stops.
 - **CPU**: once the tree averages more than `--cores` times
-  `AGENT_COORD_DARWIN_CPU_SLACK` (default 1.25) over 10 seconds, it stops
-  and continues the tree on a one-second duty cycle sized to bring it back to
-  `--cores`, and stops throttling when demand falls to the lease's size.
-  A lease of every core is never throttled. The job also runs at nice 19.
+  `AGENT_COORD_DARWIN_CPU_SLACK` (default 1.25) over 10 seconds while host CPU
+  utilization is >= 80%, it stops and continues the tree on a one-second duty
+  cycle sized to bring it back to `--cores`, and unthrottles immediately when
+  host spare CPU returns (< 80% busy) or demand falls to the lease's size. Set
+  `AGENT_COORD_DARWIN_CPU_HARDCAP=1` to disable idle bursting and enforce
+  unconditional duty-cycle caps. A lease of every core is never throttled. The
+  job also runs at nice 19.
 
 Warnings, stops and throttling go to stderr and the agent's inbox. These are
 sampled caps, not kernel limits: a fast allocation can overshoot between
@@ -286,11 +293,13 @@ user@UID.service
   against 16 background CPU threads, 8 concurrent probes in `agents.slice` took
   1,645 ms idle, 2,161 ms (+31%) at equal weight (100 vs 100), and 1,690 ms
   (+2.7%) with `leases.slice` at `CPUWeight=20`.
-- **Memory.** A lease has `MemoryHigh` at 90% of `--mem`, so the kernel
-  reclaims and throttles it before `MemoryMax` (`--mem`) is reached, and no
-  swap (verified on `lin-omarchy`: a ballooning lease with `MemoryHigh=36M`
-  and `MemoryMax=48M` logged `memory.events high=596` at 39 MiB and `high=1004`
-  at 43 MiB before OOM kill at exit 137, while a sibling agent scope kept its
+- **Memory.** Ordinary leases leave `MemoryHigh` unset by default (`memory_high = 0`)
+  so the kernel does not prematurely reclaim/thrash below `MemoryMax` (`--mem`);
+  `--exclusive-memory` scopes still set `MemoryHigh` at 90% of `--mem` (and
+  `memory_high = 0.9` re-enables it for ordinary scopes; historical verification
+  on `lin-omarchy` showed a ballooning lease with `MemoryHigh=36M` and
+  `MemoryMax=48M` logged `memory.events high=596` at 39 MiB and `high=1004` at
+  43 MiB before OOM kill at exit 137, while a sibling agent scope kept its
   35 MiB working set resident with `pgscan=0`, `pgsteal=0`). At `MemoryMax` the kernel kills the whole scope at once
   (`memory.oom.group`, set through `OOMPolicy=kill`, or by `run` itself on
   scopes before systemd 253), rather than one compiler or linker of a
@@ -426,27 +435,27 @@ Neither pins jobs. macOS QoS can hint at the right cores. Windows lets the
 scheduler choose among all core types (see [Windows](#windows)). If the OS
 exposes no physical topology, the counts fall back to logical CPUs.
 
-### Sharing CPU by weight (`share_cpu`, off by default)
+### Sharing CPU by weight (`share_cpu`, on by default)
 
-With `share_cpu = true`, a `run` that was promised nothing about its cores
-(not `--exclusive`, `--exclusive-lock`, `--headroom`, `--reserve`, `--io` or
-MIN:MAX) gets `CPUWeight` 100 x `--cores` instead of a `CPUQuota`. Alone it may
-use idle cores; in a crowd each gets CPU in proportion to what it asked for.
+With `share_cpu = true` (default), a `run` that was promised nothing about its
+cores (not `--exclusive`, `--exclusive-lock`, `--headroom`, `--reserve`, `--io`
+or MIN:MAX) gets `CPUWeight` 100 x `--cores` instead of a `CPUQuota` on Linux,
+or work-conserving `darwinCaps` (`nice 19`) on macOS. Alone it may use idle
+cores; in a crowd each gets CPU in proportion to what it asked for, and shared
+runs record their true uncapped CPU peaks for learning.
 Its CPU admission becomes a gate that holds only jobs not known to be short
-(label history within 2 minutes), and for 2 minutes at most: memory, disk,
-locks and the line work as before. While a lease with guaranteed cores runs,
-the others get their quota back. Detached runs keep their quota.
+(label history within 2 minutes, even if `--expect` was padded), and for
+2 minutes at most (`ShareMaxHold`): memory, disk, locks and the line work as
+before. When an active `--reserve` or unpinned timing lease runs, other shared
+leases get their `CPUQuota` back (`AllowedCPUs`-isolated timing runs leave
+sibling shared leases unthrottled). Detached runs keep their quota.
 
-Try it on a host's own history first: `agent-coord replay
-~/.local/state/agent-coord/history.jsonl --policy shared`, next to `--policy
-current`. Replaying a week of two Linux hosts, it left the delay about the same
-on a 12-core host and cut it by a third on a crowded 8-core one; a tighter gate
-(0.7 of the cores) made both worse.
+Compare against fixed quotas on a host's history with `agent-coord replay
+~/.local/state/agent-coord/history.jsonl --policy fixed` next to `--policy
+current`.
 
-`memory_high` (default 0.9) is the share of `--mem` at which a lease is
-throttled and reclaimed; 0 leaves only the hard limit. The kernel's
-documentation advises `memory.high` only where something watches the cgroup, so
-compare kills and stalled jobs with it off on one host before changing others.
+`memory_high` (default 0) is the share of `--mem` at which an ordinary lease is
+throttled and reclaimed; `--exclusive-memory` scopes still default to 0.9.
 
 ## Pressure: holding and pausing leases (Linux)
 
@@ -836,13 +845,16 @@ command and `--max-wait` so a busy host does not hold up the line indefinitely.
 
 ## How admission works
 
-- Capacity is all cores, and RAM minus 4 GiB kept for the desktop and the agents
-  themselves (`AGENT_COORD_RESERVE_MEM` in the service overrides that fixed
-  amount). The capacity and available-memory checks are separate limits,
-  not two deductions from the same number. `check --explain` shows the
-  live reserve, warming growth and shortfall in MiB.
+- Capacity is all cores, and RAM minus the kept-back reserve (4 GiB on hosts
+  with > 18 GiB RAM, scaling down to `total / 8` with a 1 GiB floor on
+  `<= 18 GiB` hosts; `reserve_mem_mib` in `config.toml` or
+  `AGENT_COORD_RESERVE_MEM` in the service overrides that default). The capacity
+  and available-memory checks are separate limits, not two deductions from the
+  same number. `check --explain` shows the live reserve, warming growth and
+  shortfall in MiB.
 - **CPU is admitted on measured use**: host-wide busy cores (smoothed over ~10 s),
-  plus each non-IO lease started in the last minute at its full size while it ramps up.
+  plus each non-IO lease started in the last 30 s (`Warmup`) at its full size
+  while it ramps up.
   `--exclusive-lock` leases, and elastic leases at their grant, count once:
   their own measured use, up to their size (smoothed like the busy figure,
   from zero, so a shrink leaves it as the busy figure does; counted once per
@@ -917,21 +929,25 @@ command and `--max-wait` so a busy host does not hold up the line indefinitely.
     Set it to 1 to turn it off. Backfill projections keep the plain capacity.
 - **Memory is admitted on reservations, or on measured use when they are
   full.** A request starts if either rule lets it:
-  - *By reservation* (as always): every lease at its requested size (or its
-    measured tree footprint if larger for `--io`), plus running QEMU guests
-    (resident + swapped) that no lease holds, fits the lease capacity, and the
-    request's memory is *actually available* now (MemAvailable minus the 4 GB),
-    so nothing is admitted into swap.
-  - *By measured use*: memory actually available (at most RAM), less the 4 GB
-    reserve, less a margin of 10% of RAM, less a **growth allowance** for every
-    running lease, covers the request at its full size; and all leases' sizes
-    together (plus unleased VMs) stay within 1.5 times the lease capacity.
+  - *By reservation* (Tier 1, zero overcommit): every lease at its claimed size
+    (`memClaim`, or its measured tree footprint if larger for `--io`), plus
+    running QEMU guests (resident + swapped) that no lease holds, fits the lease
+    capacity, and the request's claimed memory is *actually available* now
+    (MemAvailable minus the reserve), so nothing is admitted into swap.
+  - *By measured use* (Tier 2): when Tier 1 does not fit, admission uses the
+    request's learned `memNeed` (`min(memClaim, labelCeiling)`) against memory
+    actually available (at most RAM), less the reserve, less a margin of up to
+    10% of RAM (bounded by the total unreserved `--mem` discount across running
+    leases plus the incoming request, so the margin is 0 on an idle host), less
+    a **growth allowance** for every running lease; and all leases' `memNeed`
+    sizes together (plus unleased VMs) stay within 1.5 times the lease
+    capacity.
     A lease's allowance is what it may still take beyond its use at the last
     sample: back up to its peak so far in full, then, of the rest of its size,
-    all of it while the lease is young (under 10 minutes), unsampled, or still
-    ramping up (its peak rose by 5% of its size, at least 256 MB, in the last
-    10 minutes), and otherwise half of it but at least 1 GB. Never more than
-    its size less its use: the hard cap stops it there.
+    all of it while the lease is young (under 3 minutes, `MemRamp`), unsampled,
+    or still ramping up (its peak rose by 5% of its size, at least 256 MB, in
+    the last 3 minutes), and otherwise half of it but at least 1 GB. Never more
+    than its size less its use: the hard cap stops it there.
     **Label history:** once a lease has been sampled, if its label has at
     least 3 memory samples (this agent's, else any agent's), or a recent run
     was killed for memory, it is expected to grow to at most the label's
@@ -985,7 +1001,7 @@ command and `--max-wait` so a busy host does not hold up the line indefinitely.
   guarantee (every lease at its cap fits the lease capacity), and a machine
   is only ever overcommitted (sizes above the capacity) after an admission by
   measured use, so while it is, the bound above holds. What it does not
-  cover: a lease that has held steady for 10 minutes and then grows by more
+  cover: a lease that has held steady for 3 minutes and then grows by more
   than its allowance (a late phase that needs much more memory), all at once
   across leases, eats into the margin first, then the reserve, and past that
   the kernel reclaims, swaps, and on Linux systemd-oomd may kill the
@@ -1435,10 +1451,11 @@ idle_after = 120         # 0..86400 s ...
 idle_target_use = 0.7    # (0..1]: ... down to ceil(peak / this)
 grow_demand = 0.75       # (0..1]: grow while using at least this share of the grant
 grow_margin = 1          # 0..64 cores kept free beyond a project's share when growing
-share_cpu = false        # true: weights instead of quotas (see "Sharing CPU by weight", Linux)
-memory_high = 0.9        # 0..1: share of --mem where a lease is throttled (0 or 1: never; Linux)
+share_cpu = true         # true: weights instead of quotas for non-guaranteed runs
+memory_high = 0          # 0..1: share of --mem where an ordinary lease is reclaimed (0: never; Linux)
+# reserve_mem_mib = 4096 # 512..16384; omit for 4 GiB default (or total/8 on <=18 GiB hosts)
 # exclusive_memory_reserve_mib = 2048  # 512..4096; omit for 10% of RAM clamped to 1.5..4 GiB; --exclusive-memory only
-short_pass = false       # true: jobs whose label always ends within 2 min may pass a waiting head
+short_pass = true        # true: jobs whose label ends within 2 min may pass a waiting head
 lease_cpu_weight = 20    # 1..10000: CPUWeight of leases.slice (Linux); agent CLIs have 100
 agents_memory_low = 0.20 # 0..0.50: fraction of RAM protected on agents.slice via MemoryLow (0 disables)
 lease_io_weight = 20     # 1..10000: IOWeight of leases.slice when io is delegated (Linux)
