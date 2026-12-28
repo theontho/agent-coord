@@ -125,7 +125,8 @@ read -r before after xpid _ <<<"$(head -n1 <<<"$adopted")"
 for group in $(tail -n +2 <<<"$adopted"); do
   [[ $group == */agents.slice/agent-adopted-$xpid.scope ]] || die "adopted tree has a process in $group, not agents.slice/agent-adopted-$xpid.scope"
 done
-"$bin" agents | grep -q "e2e-adopt .*(adopted, pid $xpid)" || die "agents does not list e2e-adopt with pid $xpid: $("$bin" agents)"
+agents_out=$("$bin" agents)
+grep -q "e2e-adopt .*(adopted, pid $xpid)" <<<"$agents_out" || die "agents does not list e2e-adopt with pid $xpid: $agents_out"
 sleep 300 &
 sleeper=$!
 "$bin" agent --adopt --pid "$sleeper" --name sleeper >&2

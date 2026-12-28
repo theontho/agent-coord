@@ -36,8 +36,20 @@ jobs:
             tool=$(basename "$(dirname "$conf")")
             grep -q '^RELEASE_BINS=' "$conf" || continue
             tag=$(scripts/release-tag "$tool")
-            if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-              echo "$tag is already released"
+            if existing=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' 2>/dev/null); then
+              missing=()
+              while IFS= read -r want; do
+                [[ -n $want ]] || continue
+                if ! grep -Fxq "$want" <<<"$existing"; then
+                  missing+=("$want")
+                fi
+              done < <(scripts/build-release --list-assets "$tool")
+              if (( ${#missing[@]} == 0 )); then
+                echo "$tag is already released"
+              else
+                echo "$tag is missing assets: ${missing[*]}"
+                tools+=("$tool")
+              fi
             else
               echo "$tag needs a release"
               tools+=("$tool")
@@ -151,8 +163,35 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "$TAG is published" # this is a rerun
+          set -euo pipefail
+          if existing=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' 2>/dev/null); then
+            missing=()
+            for f in dist/*; do
+              base=$(basename "$f")
+              [[ $base != SHA256SUMS ]] || continue
+              if ! grep -Fxq "$base" <<<"$existing"; then
+                missing+=("$f")
+              fi
+            done
+            if (( ${#missing[@]} == 0 )); then
+              echo "$TAG is published" # this is a rerun
+              exit 0
+            fi
+            merged="$RUNNER_TEMP/merged-sums"
+            mkdir -p "$merged"
+            if grep -Fxq "SHA256SUMS" <<<"$existing"; then
+              gh release download "$TAG" --repo "$GITHUB_REPOSITORY" -p SHA256SUMS -O "$merged/existing.sums"
+            else
+              : >"$merged/existing.sums"
+            fi
+            cp "$merged/existing.sums" "$merged/SHA256SUMS"
+            for f in "${missing[@]}"; do
+              base=$(basename "$f")
+              awk -v a="$base" '$2 == a' dist/SHA256SUMS >>"$merged/SHA256SUMS"
+            done
+            LC_ALL=C sort -u -k2,2 "$merged/SHA256SUMS" -o "$merged/SHA256SUMS"
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "${missing[@]}" "$merged/SHA256SUMS"
+            echo "backfilled ${#missing[@]} missing asset(s) on $TAG"
             exit 0
           fi
           gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag \

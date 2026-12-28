@@ -9,7 +9,6 @@ import (
 	"math"
 	"math/rand/v2"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -820,7 +819,7 @@ func TestJobPrivateTmpIsMadeAtGrantAndRemovedAtRelease(t *testing.T) {
 func TestJobPrivateTmpGoesWhenTheRunnerDies(t *testing.T) {
 	t.Parallel()
 	f := newJfix(t)
-	cmd := exec.Command("sleep", "60")
+	cmd := selfCommand("sleep")
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}

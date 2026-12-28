@@ -36,7 +36,7 @@ func (f *fixture) sampleIO(usage map[int]float64) {
 // sleeper starts a process that sleeps until killed.
 func sleeper(t *testing.T) *exec.Cmd {
 	t.Helper()
-	cmd := exec.Command("sleep", "30")
+	cmd := selfCommand("sleep")
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}

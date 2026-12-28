@@ -243,7 +243,8 @@ pack_arch() {
   local pkg=$out/${bin_name}-${arch_version}-${pkgrel}-${arch}.pkg.tar.zst
   (
     cd "$meta"
-    if tar --version 2>/dev/null | grep -qi 'gnu tar'; then
+    tar_ver=$(tar --version 2>/dev/null || true)
+    if grep -qi 'gnu tar' <<<"$tar_ver"; then
       tar --format ustar --owner=root:0 --group=root:0 \
         -cf - "${extras[@]}" usr
     else

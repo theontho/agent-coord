@@ -6,6 +6,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -151,3 +153,27 @@ func (j *jobserver) state() jobserverAccount {
 }
 
 const jobserverSupported = true
+
+// leaseFileCores is line 1 of a lease file: the cores to use now.
+func leaseFileCores(path string) (float64, bool) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0, false
+	}
+	line, _, _ := strings.Cut(string(data), "\n")
+	cores, err := strconv.ParseFloat(strings.TrimSpace(line), 64)
+	return cores, err == nil && cores > 0
+}
+
+// jobserverDir is where the FIFO goes: inside the private TMPDIR when there
+// is one (the service removes it with the lease, even if this client is
+// killed), else a new directory in the usual temp directory.
+func jobserverDir(privateTmp string) (string, error) {
+	if privateTmp != "" {
+		dir := privateTmp + string(os.PathSeparator) + JobserverDirName
+		if err := os.Mkdir(dir, 0o700); err == nil {
+			return dir, nil
+		}
+	}
+	return os.MkdirTemp("", "agent-coord-jobserver-")
+}

@@ -16,6 +16,11 @@ import (
 func TestMain(m *testing.M) {
 	cliTestMain()
 	switch os.Getenv("AGENT_COORD_TEST_CHILD") {
+	case "true":
+		os.Exit(0)
+	case "sleep":
+		time.Sleep(60 * time.Second)
+		os.Exit(0)
 	case "alloc": // hold 64 MiB until stdin closes
 		b := make([]byte, 64*MiB)
 		for i := 0; i < len(b); i += 4096 {
@@ -84,6 +89,8 @@ func TestMain(m *testing.M) {
 	home := filepath.Join(runtime, "home")
 	for name, value := range map[string]string{
 		"HOME": home, "USERPROFILE": home,
+		"APPDATA":             filepath.Join(home, "AppData", "Roaming"),
+		"LOCALAPPDATA":        filepath.Join(home, "AppData", "Local"),
 		"XDG_CONFIG_HOME":     filepath.Join(runtime, "config"),
 		"XDG_STATE_HOME":      filepath.Join(home, ".local", "state"),
 		"XDG_DATA_HOME":       filepath.Join(home, ".local", "share"),

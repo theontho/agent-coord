@@ -66,7 +66,13 @@ rpi4-hermes = { ssh = "mac@rpi4-hermes.ts.net", disconnected = true }
 
 func TestSaveFleetHostDisconnectedLossless(t *testing.T) {
 	resetFleetConfigHostsCache()
+	resetFleetHostnameCache()
 	defer resetFleetConfigHostsCache()
+	defer resetFleetHostnameCache()
+
+	origHostFn := fleetHostnameFn
+	fleetHostnameFn = func() (string, error) { return "mac-mini-m6", nil }
+	defer func() { fleetHostnameFn = origHostFn }()
 
 	orig := `# fleet comment
 [fleet]

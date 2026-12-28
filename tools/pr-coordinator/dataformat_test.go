@@ -88,6 +88,7 @@ func TestMigrateDataRewritesPythonEraFilesOnce(t *testing.T) {
 		original[name] = c.ReadFile(c.DataPath(name))
 	}
 	triage := c.ReadFile(c.DataPath("triage.jsonl"))
+	notesBefore := c.ReadFile(c.DataPath("notes.txt"))
 
 	out := c.Command("migrate-data").Stdout
 	if !strings.Contains(out, "format 0 -> 1: rewrite Python-era JSON files with encoding/json\n") ||
@@ -115,7 +116,7 @@ func TestMigrateDataRewritesPythonEraFilesOnce(t *testing.T) {
 	if got := c.ReadFile(c.DataPath("triage.jsonl")); got != wantTriage {
 		t.Fatalf("triage.jsonl was %q, now %q", triage, got)
 	}
-	if c.ReadFile(c.DataPath("notes.txt")) != "not JSON; left alone\n" {
+	if c.ReadFile(c.DataPath("notes.txt")) != notesBefore {
 		t.Fatal("a non-JSON file changed")
 	}
 

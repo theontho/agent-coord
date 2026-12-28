@@ -1,18 +1,41 @@
 #!/usr/bin/env bash
-# build-release TOOL OUT [TAG COMMIT]: cross-compile the tool's RELEASE_BINS
-# for every platform into OUT, as released. The release workflow publishes the
-# result; pull requests run it to see that every platform still compiles.
+# build-release [--list-assets] TOOL [OUT [TAG COMMIT]]: cross-compile the
+# tool's RELEASE_BINS for every platform into OUT, as released. With
+# --list-assets, print the expected asset filenames (plus SHA256SUMS) without
+# building. The release workflow publishes the result; pull requests run it
+# to see that every platform still compiles.
 set -euo pipefail
-tool=${1:?usage: scripts/build-release TOOL OUT [TAG COMMIT]}
-out=${2:?usage: scripts/build-release TOOL OUT [TAG COMMIT]}
-tag=${3:-} commit=${4:-}
+TARGETS=(linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64)
+list_only=0
+if [[ ${1:-} == --list-assets ]]; then
+  list_only=1
+  shift
+fi
+tool=${1:?usage: scripts/build-release [--list-assets] TOOL [OUT [TAG COMMIT]]}
 root=$(cd "$(dirname "$0")/.." && pwd)
-mkdir -p "$out"
-out=$(cd "$out" && pwd)
 # shellcheck source=/dev/null
 RELEASE_BINS=$(. "$root/tools/$tool/tool.conf" && echo "$RELEASE_BINS")
 # shellcheck source=/dev/null
 VERSION_PKG=$(. "$root/tools/$tool/tool.conf" && printf '%s\n' "${VERSION_PKG:-main}")
+
+if (( list_only )); then
+  for pair in $RELEASE_BINS; do
+    name=${pair%%=*}
+    for target in "${TARGETS[@]}"; do
+      os=${target%/*} arch=${target#*/}
+      asset=$name-$os-$arch
+      [[ $os != windows ]] || asset+=.exe
+      printf '%s\n' "$asset"
+    done
+  done
+  printf 'SHA256SUMS\n'
+  exit 0
+fi
+
+out=${2:?usage: scripts/build-release TOOL OUT [TAG COMMIT]}
+tag=${3:-} commit=${4:-}
+mkdir -p "$out"
+out=$(cd "$out" && pwd)
 
 if [[ -z ${BUILD_JOBS:-} ]]; then
   if command -v nproc >/dev/null 2>&1; then
@@ -54,7 +77,7 @@ wait_oldest() {
 for pair in $RELEASE_BINS; do
   name=${pair%%=*} pkg=${pair#*=}
   [[ $pair == *=* ]] || pkg=.
-  for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
+  for target in "${TARGETS[@]}"; do
     if (( ${#pids[@]} >= BUILD_JOBS )); then
       wait_oldest
     fi

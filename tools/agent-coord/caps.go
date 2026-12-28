@@ -6,7 +6,6 @@ import (
 	"os"
 	"runtime"
 	"strings"
-	"sync"
 )
 
 // Tunables of LeaseCaps (variables so tests can shorten them).
@@ -252,10 +251,7 @@ func (c *LeaseCaps) Step(t float64, sample map[any]ProcSample) []CapAction {
 // running 28 agent sessions a 3 s probe under `taskpolicy -b` took a median
 // 668 s (worst 5,186 s) at load 500 (#26). The duty cycle of LeaseCaps gives
 // a bounded share instead, and nice and the utility clamp only demote.
-var (
-	DarwinQoS        = os.Getenv("AGENT_COORD_DARWIN_QOS")
-	darwinQoSWarning sync.Once
-)
+var DarwinQoS = os.Getenv("AGENT_COORD_DARWIN_QOS")
 
 // darwinQoSClamps are the clamps AGENT_COORD_DARWIN_QOS may name.
 var darwinQoSClamps = map[string]bool{"utility": true}

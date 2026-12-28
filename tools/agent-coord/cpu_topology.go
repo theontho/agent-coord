@@ -13,11 +13,13 @@ type coreCounts struct{ fast, total int }
 // physical core only once, even when both threads are in the mask.
 type cpuCore struct{ id, class int }
 type cpuTopology struct {
-	counts       coreCounts
-	online, cpus []int
-	cores        map[int]cpuCore
-	hybrid       bool
-	incomplete   bool // retry after hotplug if sysfs scores are not ready yet
+	counts coreCounts
+	//lint:ignore U1000 used on linux
+	online     []int
+	cpus       []int
+	cores      map[int]cpuCore
+	hybrid     bool
+	incomplete bool // retry after hotplug if sysfs scores are not ready yet
 }
 
 func uniformTopology() cpuTopology {

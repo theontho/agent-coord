@@ -131,3 +131,15 @@ func TestJobMemoryLimitIsReported(t *testing.T) {
 	defer cleanup()
 	waitNotice(t, notices, "reached its --mem")
 }
+
+func TestWindowsLiveMemoryAndTopology(t *testing.T) {
+	avail, total := memAvailable(), memTotal()
+	if total <= 0 || avail <= 0 || avail > total {
+		t.Fatalf("live memAvailable=%d memTotal=%d", avail, total)
+	}
+	topo := platformCPUTopology(cpuTopology{}, nil)
+	if topo.counts.total <= 0 || topo.counts.fast <= 0 || topo.counts.fast > topo.counts.total {
+		t.Fatalf("live windows topology=%+v", topo.counts)
+	}
+	_ = measureVMs(0)
+}

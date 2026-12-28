@@ -564,8 +564,7 @@ func TestStorageScanner(t *testing.T) {
 
 func TestScanAgentStorageDeduplicatesOverlappingRoots(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
+	isolateHome(t, home)
 
 	codexRoot := filepath.Join(home, ".codex")
 	codexWork := filepath.Join(codexRoot, "work")
@@ -722,8 +721,7 @@ func TestBuildAllProviderAnalyticsMatchesSingleProvider(t *testing.T) {
 func TestScanAgentStorageCacheHitMtimeInvalidationAndExpiry(t *testing.T) {
 	home := t.TempDir()
 	stateDir := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
+	isolateHome(t, home)
 	t.Setenv("AGENT_METER_STATE_DIR", stateDir)
 
 	curNow := time.Unix(1_797_200_000, 0)
@@ -851,8 +849,7 @@ func TestScanAgentStorageCacheHitMtimeInvalidationAndExpiry(t *testing.T) {
 func TestScanAgentStorageDoesNotCacheReportWhenContributingDirsTrimmed(t *testing.T) {
 	home := t.TempDir()
 	stateDir := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
+	isolateHome(t, home)
 	t.Setenv("AGENT_METER_STATE_DIR", stateDir)
 
 	curNow := time.Unix(1_797_200_000, 0)
@@ -945,8 +942,7 @@ func TestScanAgentStorageDoesNotCacheReportWhenContributingDirsTrimmed(t *testin
 func TestScanAgentStorageDifferentMaxWalkFilesDoesNotValidateStaleFullReport(t *testing.T) {
 	home := t.TempDir()
 	stateDir := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
+	isolateHome(t, home)
 	t.Setenv("AGENT_METER_STATE_DIR", stateDir)
 
 	curNow := time.Unix(1_797_200_000, 0)
@@ -996,8 +992,7 @@ func TestScanAgentStorageDifferentMaxWalkFilesDoesNotValidateStaleFullReport(t *
 func TestScanAgentStorageCorruptCacheAndConcurrentRace(t *testing.T) {
 	home := t.TempDir()
 	stateDir := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
+	isolateHome(t, home)
 	t.Setenv("AGENT_METER_STATE_DIR", stateDir)
 
 	writeSizedFile(t, filepath.Join(home, ".claude", "projects", "p1", "s1.jsonl"), 1200)

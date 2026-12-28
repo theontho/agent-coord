@@ -236,10 +236,10 @@ check_gofmt() {
 }
 
 check_vet() {
-  local mod=$1 goos=$2
-  shift 2
+  local mod=$1 goos=$2 goarch=$3
+  shift 3
   cd "$root/tools/$mod" || return 1
-  GOOS="$goos" go vet "$@" ./...
+  CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go vet "$@" ./...
 }
 
 check_vet_integration() {
@@ -249,9 +249,9 @@ check_vet_integration() {
 }
 
 check_staticcheck() {
-  local mod=$1
+  local mod=$1 goos=$2
   cd "$root/tools/$mod" || return 1
-  GOOS=linux "$staticcheck_bin" ./...
+  GOOS="$goos" "$staticcheck_bin" ./...
 }
 
 check_shellcheck() {
@@ -335,13 +335,18 @@ run_job() {
 queue_go_module() {
   local mod=$1
   run_job "$mod gofmt" check_gofmt "$mod"
-  run_job "$mod go vet darwin" check_vet "$mod" darwin
-  run_job "$mod go vet linux" check_vet "$mod" linux
-  run_job "$mod go vet windows" check_vet "$mod" windows
+  run_job "$mod go vet darwin/arm64" check_vet "$mod" darwin arm64
+  run_job "$mod go vet darwin/amd64" check_vet "$mod" darwin amd64
+  run_job "$mod go vet linux/amd64" check_vet "$mod" linux amd64
+  run_job "$mod go vet linux/arm64" check_vet "$mod" linux arm64
+  run_job "$mod go vet windows/amd64" check_vet "$mod" windows amd64
+  run_job "$mod go vet windows/arm64" check_vet "$mod" windows arm64
   if [[ $mod == "pr-coordinator" ]]; then
     run_job "$mod go vet integration" check_vet_integration "$mod"
   fi
-  run_job "$mod staticcheck" check_staticcheck "$mod"
+  run_job "$mod staticcheck linux" check_staticcheck "$mod" linux
+  run_job "$mod staticcheck darwin" check_staticcheck "$mod" darwin
+  run_job "$mod staticcheck windows" check_staticcheck "$mod" windows
 }
 
 (( want_agent_coord )) && queue_go_module agent-coord

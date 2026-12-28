@@ -4,6 +4,7 @@ Documentation=file://{{SKILL_DUMP_HOME}}/tools/agent-meter
 
 [Timer]
 OnBootSec=2m
+OnActiveSec=2m
 OnUnitActiveSec=15m
 Persistent=true
 

@@ -552,6 +552,43 @@ class TestDevDeploy(unittest.TestCase):
             self.assertTrue(any("installed ~/.local/bin/demo" in line for line in res1))
             self.assertTrue(any("skipped ~/.local/bin/demo (sha256 match)" in line for line in res2))
 
+    def test_release_aliases_loaded_and_linked(self) -> None:
+        spec = dd.load_tool_spec(REPO_ROOT, "agent-meter")
+        self.assertEqual(spec.bins, (("agent-meter", "cmd/agent-meter"),))
+        self.assertEqual(spec.aliases, (("agent-quota", "agent-meter"), ("agent-top", "agent-meter")))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            dest = tmp_path / "bin"
+            raw = make_fake_binary(tmp_path / "agent-meter", "agent-meter dev")
+            art = dd.prepare_artifact(raw, compress=False)
+            machine = dd.Machine(
+                name="local-mac",
+                host="local",
+                goos="darwin",
+                goarch="arm64",
+                bin_dir=str(dest),
+                restart="none",
+                service="",
+            )
+            lines = dd.deploy_local(machine, spec, {"agent-meter": art}, force=False)
+            self.assertTrue(any("aliased" in line and "agent-quota" in line for line in lines))
+            self.assertEqual(os.readlink(dest / "agent-quota"), "agent-meter")
+            self.assertEqual(os.readlink(dest / "agent-top"), "agent-meter")
+
+            remote_m = dd.Machine(
+                name="ex-linux",
+                host="deploy@example.invalid",
+                goos="linux",
+                goarch="arm64",
+                bin_dir="~/.local/bin",
+                restart="none",
+                service="",
+            )
+            script = dd.build_remote_script(remote_m, spec, {"agent-meter": art.sha256}, force=False)
+            self.assertIn('ln -sfn agent-meter "$dir"/agent-quota', script)
+            self.assertIn('ln -sfn agent-meter "$dir"/agent-top', script)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,7 +4,6 @@ package main
 
 import (
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"sort"
@@ -284,7 +283,7 @@ func TestDetachedUnitRecoversSameLeaseAfterWrapperExit(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)
 	unit := "test-driver.service"
-	proc := exec.Command("true")
+	proc := selfCommand("true")
 	if err := proc.Start(); err != nil {
 		t.Fatal(err)
 	}

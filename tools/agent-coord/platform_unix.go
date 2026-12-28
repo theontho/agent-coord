@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"regexp"
 	"strconv"
+	"sync"
 	"syscall"
 	"time"
 
@@ -163,6 +164,8 @@ func configureCommandTimeout(cmd *exec.Cmd) {
 	}
 	cmd.WaitDelay = 250 * time.Millisecond
 }
+
+var darwinQoSWarning sync.Once
 
 func lowPriority(cmd []string) []string {
 	if darwin {

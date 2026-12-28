@@ -17,11 +17,6 @@ const (
 	OutsideEvery = 120.0
 )
 
-// agentCLIs are the process names of agent CLIs. Those that run under an
-// interpreter's name (node, python) are not recognized.
-var agentCLIs = map[string]bool{"claude": true, "codex": true, "gemini": true, "copilot": true,
-	"opencode": true, "aider": true, "cursor-agent": true, "goose": true, "amp": true, "crush": true, "dsh": true}
-
 type outsideAgent struct {
 	PID  int
 	Name string

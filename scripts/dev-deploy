@@ -34,6 +34,7 @@ class ToolSpec:
     name: str
     bins: tuple[tuple[str, str], ...]
     version_pkg: str
+    aliases: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -84,7 +85,7 @@ def load_tool_spec(root: Path, tool: str) -> ToolSpec:
         [
             "bash",
             "-c",
-            'set -euo pipefail; . "$1"; printf "%s\\n%s\\n" "${RELEASE_BINS:-}" "${VERSION_PKG:-main}"',
+            'set -euo pipefail; . "$1"; printf "%s\\n%s\\n%s\\n" "${RELEASE_BINS:-}" "${VERSION_PKG:-main}" "${RELEASE_ALIASES:-}"',
             "_",
             str(conf),
         ],
@@ -93,6 +94,7 @@ def load_tool_spec(root: Path, tool: str) -> ToolSpec:
     lines = out.splitlines()
     raw_bins = lines[0] if len(lines) > 0 else ""
     version_pkg = (lines[1] if len(lines) > 1 else "").strip() or "main"
+    raw_aliases = lines[2] if len(lines) > 2 else ""
 
     bins: list[tuple[str, str]] = []
     for pair in raw_bins.split():
@@ -104,7 +106,13 @@ def load_tool_spec(root: Path, tool: str) -> ToolSpec:
             bins.append((bname, pkg or "."))
     if not bins:
         raise SystemExit(f"error: no RELEASE_BINS declared in {conf}")
-    return ToolSpec(name=tool, bins=tuple(bins), version_pkg=version_pkg)
+    aliases: list[tuple[str, str]] = []
+    for pair in raw_aliases.split():
+        if "=" in pair:
+            alias_name, target_bin = pair.split("=", 1)
+            if alias_name and target_bin:
+                aliases.append((alias_name, target_bin))
+    return ToolSpec(name=tool, bins=tuple(bins), version_pkg=version_pkg, aliases=tuple(aliases))
 
 
 def default_service_for(tool: str, restart: str) -> str:
@@ -360,6 +368,34 @@ def deploy_local(
         updated = True
         lines.append(f"  installed {dst}")
 
+    for alias_name, target_bin in spec.aliases:
+        alias_dst = dest_dir / f"{alias_name}{ext}"
+        target_name = f"{target_bin}{ext}"
+        if machine.goos == "windows":
+            target_path = dest_dir / target_name
+            if updated or not alias_dst.is_file() or file_sha256(alias_dst) != file_sha256(target_path):
+                tmp = dest_dir / f"{alias_name}.dev.{os.getpid()}.tmp"
+                try:
+                    try:
+                        os.link(target_path, tmp)
+                    except OSError:
+                        shutil.copyfile(target_path, tmp)
+                    os.replace(tmp, alias_dst)
+                except Exception:
+                    tmp.unlink(missing_ok=True)
+                    raise
+                lines.append(f"  aliased {alias_dst} -> {target_name}")
+        else:
+            if not (alias_dst.is_symlink() and os.readlink(alias_dst) == target_name):
+                tmp = dest_dir / f"{alias_name}.dev.{os.getpid()}.tmp"
+                try:
+                    os.symlink(target_name, tmp)
+                    os.replace(tmp, alias_dst)
+                except Exception:
+                    tmp.unlink(missing_ok=True)
+                    raise
+                lines.append(f"  aliased {alias_dst} -> {target_name}")
+
     if updated:
         if machine.restart == "launchd" and machine.service:
             target = f"gui/{os.getuid()}/{machine.service}"
@@ -486,6 +522,11 @@ def build_remote_script(
         cmds.append('if [ "$need_upload" -eq 1 ]; then')
         cmds.extend(f"  {line}" for line in upload_cmds)
         cmds.append("fi")
+
+    for alias_name, target_bin in spec.aliases:
+        q_alias = shlex.quote(alias_name)
+        q_target = shlex.quote(target_bin)
+        cmds.append(f'ln -sfn {q_target} "$dir"/{q_alias}')
 
     cmds.append("printf 'DEV_DEPLOY_VER_START\\n'")
     for bin_name in bin_names:

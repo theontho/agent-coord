@@ -153,6 +153,11 @@ func sliceCPUSeconds() map[string]float64 {
 	return out
 }
 
+// agentCLIs are the process names of agent CLIs. Those that run under an
+// interpreter's name (node, python) are not recognized.
+var agentCLIs = map[string]bool{"claude": true, "codex": true, "gemini": true, "copilot": true,
+	"opencode": true, "aider": true, "cursor-agent": true, "goose": true, "amp": true, "crush": true, "dsh": true}
+
 // agentsOutside are this user's agent CLIs outside agents.slice.
 func agentsOutside() []outsideAgent {
 	if userManagerCgroup() == "" {

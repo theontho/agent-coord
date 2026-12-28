@@ -1,0 +1,3 @@
+# Keep LF line endings across platforms so gofmt, shell scripts, and
+# byte-exact test fixtures work identically on Windows checkouts.
+* text=auto eol=lf

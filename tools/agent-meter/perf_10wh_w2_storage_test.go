@@ -208,8 +208,7 @@ func Test10WHW2_BuildAllProviderAnalyticsEquivalenceLargeModels(t *testing.T) {
 func Test10WHW2_StorageCacheSizeAndMultiSigNoDuplication(t *testing.T) {
 	home, wantFiles, wantBytes, _ := makeLargeStorageTree(t, 10, 4)
 	stateDir := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
+	isolateHome(t, home)
 	t.Setenv("AGENT_METER_STATE_DIR", stateDir)
 
 	curNow := time.Unix(1_797_300_000, 0)
@@ -255,8 +254,7 @@ func Test10WHW2_StorageCacheSizeAndMultiSigNoDuplication(t *testing.T) {
 func Test10WHW2_StorageSingleDirChangeSkipsUnchangedAgentsAndUpdatesBytes(t *testing.T) {
 	home, wantFiles, wantBytes, claudeMutDir := makeLargeStorageTree(t, 25, 4)
 	stateDir := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
+	isolateHome(t, home)
 	t.Setenv("AGENT_METER_STATE_DIR", stateDir)
 
 	curNow := time.Unix(1_797_300_000, 0)
@@ -382,8 +380,7 @@ func Test10WHW2_StorageSingleDirChangeSkipsUnchangedAgentsAndUpdatesBytes(t *tes
 func Test10WHW2_StoragePast60sRefreshesFileBytesAndReuses24hTopology(t *testing.T) {
 	home, wantFiles, wantBytes, claudeMutDir := makeLargeStorageTree(t, 15, 3)
 	stateDir := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
+	isolateHome(t, home)
 	t.Setenv("AGENT_METER_STATE_DIR", stateDir)
 
 	curNow := time.Unix(1_797_300_000, 0)
@@ -505,8 +502,7 @@ func Test10WHW2_StoragePast60sRefreshesFileBytesAndReuses24hTopology(t *testing.
 func Test10WHW2_StorageCacheDisabledWhenTTLZero(t *testing.T) {
 	home, wantFiles, wantBytes, claudeMutDir := makeLargeStorageTree(t, 5, 2)
 	stateDir := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
+	isolateHome(t, home)
 	t.Setenv("AGENT_METER_STATE_DIR", stateDir)
 
 	setConst(t, &storageCacheTTL, 0)
@@ -546,8 +542,7 @@ func Test10WHW2_StorageCacheDisabledWhenTTLZero(t *testing.T) {
 func Test10WHW2_StorageCorruptAndTruncatedCacheFiles(t *testing.T) {
 	home, wantFiles, wantBytes, _ := makeLargeStorageTree(t, 10, 3)
 	stateDir := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
+	isolateHome(t, home)
 	t.Setenv("AGENT_METER_STATE_DIR", stateDir)
 
 	curNow := time.Unix(1_797_300_000, 0)
@@ -738,8 +733,7 @@ func Test10WHW2_StorageMaxWalkFilesBudgetDeterminism(t *testing.T) {
 	// 8 agents * 4 dirs * 5 files = 160 files (20 per agent).
 	home, wantFiles, wantBytes, claudeMutDir := makeLargeStorageTree(t, 4, 5)
 	stateDir := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
+	isolateHome(t, home)
 	t.Setenv("AGENT_METER_STATE_DIR", stateDir)
 
 	curNow := time.Unix(1_797_300_000, 0)
@@ -787,8 +781,7 @@ func Test10WHW2_StorageMaxWalkFilesBudgetDeterminism(t *testing.T) {
 func Test10WHW2_StoragePausedMultiRoundFinalizesDirMemoAndReport(t *testing.T) {
 	home := t.TempDir()
 	stateDir := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
+	isolateHome(t, home)
 	t.Setenv("AGENT_METER_STATE_DIR", stateDir)
 
 	curNow := time.Unix(1_797_300_000, 0)
