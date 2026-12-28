@@ -59,6 +59,19 @@ func wtCleanRegistered(ctx context.Context) ([]wtCleanEntry, error) {
 	return out, nil
 }
 
+// Prune generated trees before walking: small text fixtures are not run evidence.
+func wtCleanGeneratedDir(name string) bool {
+	switch name {
+	case "tmp", "basetemp", "test-fixtures", "fake_30x", "ci-installer",
+		"node_modules", ".pixi", ".venv", "venv", ".git", "__pycache__",
+		".cache", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".hypothesis",
+		"gocache", "go-modules", "bld":
+		return true
+	}
+	return strings.HasPrefix(name, "tmp-") || strings.HasPrefix(name, "pytest-") ||
+		strings.HasPrefix(name, "popen-gw") || strings.HasSuffix(name, "-tmp")
+}
+
 var wtCleanSuffixes = map[string]bool{".log": true, ".md": true, ".json": true, ".txt": true, ".xml": true}
 
 // wtCleanSuffix is PurePath.suffix.
@@ -78,6 +91,9 @@ func wtCleanArchive(worktree string) error {
 	var files []string
 	filepath.WalkDir(output, func(path string, d fs.DirEntry, err error) error {
 		if err == nil && path != output {
+			if d.IsDir() && wtCleanGeneratedDir(d.Name()) {
+				return filepath.SkipDir
+			}
 			files = append(files, path)
 		}
 		return nil
