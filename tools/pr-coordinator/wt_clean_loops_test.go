@@ -39,6 +39,25 @@ func TestWorktreeCleanSkipsUnsafeAndArchivesOnApply(t *testing.T) {
 	c.WriteFile(filepath.Join(outDir, "sub", "report.json"), `{"pass":true}`)
 	c.WriteFile(filepath.Join(outDir, "binary.bin"), "ignored extension")
 	c.WriteFile(filepath.Join(outDir, "huge.log"), strings.Repeat("x", 1_000_005))
+	generated := []string{
+		"certify/head/linux-x64/tmp-5", "test-fixtures", "fake_30x", "ci-installer",
+		"nested/node_modules", "nested/.pixi", "nested/.cache", "nested/__pycache__",
+		"batch/full-fast-tmp", "pytest-server", "popen-gw0", "tmp", "conda/bld",
+		"basetemp", "nested/.venv", "venv", ".git", ".pytest_cache", ".mypy_cache",
+		".ruff_cache", ".hypothesis", "gocache", "go-modules",
+	}
+	for _, dir := range generated {
+		c.WriteFile(filepath.Join(outDir, dir, "nested", "fixture.json"), `{"generated":true}`)
+	}
+	c.WriteFile(filepath.Join(outDir, "certify", "head", "linux-x64", "run.log"), "passed\n")
+	c.WriteFile(filepath.Join(outDir, "certify", "head", "linux-x64", "tests-5.xml"), "<testsuite/>\n")
+	retained := []string{
+		"776/report.json", "installlab/results/ablation/summary.txt",
+		"tmp-summary.log", "pytest-results.xml",
+	}
+	for _, name := range retained {
+		c.WriteFile(filepath.Join(outDir, name), "evidence\n")
+	}
 
 	// Create an inbound symlink from wtSibling into wtLinked (on Unix where symlinks work without elevation).
 	hasSymlink := false
@@ -131,6 +150,21 @@ func TestWorktreeCleanSkipsUnsafeAndArchivesOnApply(t *testing.T) {
 	}
 	if got := c.ReadFile(filepath.Join(archDir, "sub", "report.json")); got != `{"pass":true}` {
 		t.Fatalf("archived report.json = %q", got)
+	}
+	for _, dir := range generated {
+		if Exists(filepath.Join(archDir, dir)) {
+			t.Fatalf("generated directory archived: %s", dir)
+		}
+	}
+	for name, want := range map[string]string{"run.log": "passed\n", "tests-5.xml": "<testsuite/>\n"} {
+		if got := c.ReadFile(filepath.Join(archDir, "certify", "head", "linux-x64", name)); got != want {
+			t.Fatalf("certification evidence %s = %q, want %q", name, got, want)
+		}
+	}
+	for _, name := range retained {
+		if got := c.ReadFile(filepath.Join(archDir, name)); got != "evidence\n" {
+			t.Fatalf("archived %s = %q", name, got)
+		}
 	}
 	if Exists(filepath.Join(archDir, "binary.bin")) || Exists(filepath.Join(archDir, "huge.log")) {
 		t.Fatal("ignored/oversized files should not be archived")
