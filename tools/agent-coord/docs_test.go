@@ -62,6 +62,24 @@ func TestReleaseTagHashIsWhatSkillDumpExpects(t *testing.T) {
 	assertEq(t, strings.TrimSpace(string(got)), "t-ef2e71a8cebb93a2")
 }
 
+func TestBuildReleaseTargetsIncludeWindowsARM64(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "scripts", "build-release"))
+	if err != nil {
+		t.Skip("not in the repository: ", err)
+	}
+	script := string(raw)
+	for _, target := range []string{
+		"linux/amd64",
+		"linux/arm64",
+		"darwin/amd64",
+		"darwin/arm64",
+		"windows/amd64",
+		"windows/arm64",
+	} {
+		assertContains(t, script, target)
+	}
+}
+
 func TestClientsNoticeAServiceOfAnotherVersion(t *testing.T) {
 	f := newFixture(t)
 	assertEq(t, f.c.Handle(m("op", "ping"))["protocol"], any(ProtocolVersion))
