@@ -362,7 +362,7 @@ func (c *Coordinator) whyKindOnly(req *Lease) string {
 func (c *Coordinator) whyKindOnlySnap(req *Lease, ws *whySnap) string {
 	leases := c.State.Leases
 	now := ws.now
-	small := req.Cores <= SmallCores && req.Mem <= SmallMem && !req.Exclusive &&
+	small := c.cpuNeed(req) <= SmallCores && c.memNeed(req) <= SmallMem && !req.Exclusive &&
 		len(req.Locks) == 0 && req.Headroom == 0 && len(req.Disk) == 0 &&
 		req.DiskSlotSize == 0 && req.DiskSlotReq == ""
 	if holder := ws.exclusiveHolder; holder != nil {
@@ -447,13 +447,14 @@ func (c *Coordinator) whyKindOnlySnap(req *Lease, ws *whySnap) string {
 		}
 	}
 	kind := ""
-	need := c.memClaim(req)
-	if usedMem+need > mem {
+	claim := c.memClaim(req)
+	need := c.memNeed(req)
+	if usedMem+claim > mem {
 		kind = "mem"
 	} else if c.available != nil {
 		live := c.hostMemory(req)
 		live.growth = ws.warmingGrowth
-		if need > live.room() {
+		if claim > live.room() {
 			kind = "available"
 		}
 	}
@@ -461,13 +462,22 @@ func (c *Coordinator) whyKindOnlySnap(req *Lease, ws *whySnap) string {
 		return kind
 	}
 	if kind != "" {
-		if !ws.memRoomDone {
-			room, over, ok := c.memRoom(nil)
-			ws.memRoomOK = ok
-			ws.memRoomMin = min(room, over)
-			ws.memRoomDone = true
+		extraDiscount := max(0, claim-need)
+		var roomOK bool
+		var roomMin int64
+		if extraDiscount == 0 {
+			if !ws.memRoomDone {
+				room, over, ok := c.memRoomFor(0, nil)
+				ws.memRoomOK = ok
+				ws.memRoomMin = min(room, over)
+				ws.memRoomDone = true
+			}
+			roomOK, roomMin = ws.memRoomOK, ws.memRoomMin
+		} else {
+			room, over, ok := c.memRoomFor(extraDiscount, nil)
+			roomOK, roomMin = ok, min(room, over)
 		}
-		if !ws.memRoomOK || need > ws.memRoomMin {
+		if !roomOK || need > roomMin {
 			return kind
 		}
 	}

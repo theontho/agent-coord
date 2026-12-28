@@ -286,13 +286,14 @@ func (c *Coordinator) leavesRoom(req, head *Lease, waitingFor map[string]bool) b
 	if usedCores-freedCores+c.cpuNeed(req)+c.cpuNeed(head) > cores+c.eps() {
 		return false
 	}
-	need := req.Mem + head.Mem
-	reserved := usedMem-freedMem+need <= mem
+	claim := c.memClaim(req) + c.memClaim(head)
+	need := c.memNeed(req) + c.memNeed(head)
+	reserved := usedMem-freedMem+claim <= mem
 	if reserved && c.available != nil {
 		freedAvailable := sumValues(c.measuredMemOf(ending))
-		reserved = need <= *c.available+freedAvailable-ReserveMem
+		reserved = claim <= *c.available+freedAvailable-c.baseReserve()
 	}
-	if !reserved && !c.memFits(need, ending) {
+	if !reserved && !c.memFitsFor(need, max(0, claim-need), ending) {
 		return false
 	}
 	return !(head.Headroom != 0 && c.claimed()-freedCores+needCores+head.Headroom > cores+c.eps())
@@ -353,7 +354,7 @@ func (c *Coordinator) remember(e map[string]any) {
 	// The project's CPU across all its labels: a fallback for labels with
 	// too few runs of their own (most labels are new; see learnedCores).
 	if project != "" && project != "default" && hasCPU &&
-		!truthy(e["elastic"]) && run >= CPULearnMinRun {
+		!truthy(e["elastic"]) {
 		key := projectKey(project)
 		c.lastRun[key] = math.Max(c.lastRun[key], at)
 		c.coresSamples[key] = lastN(append(c.coresSamples[key], cpuSample), CPULearnKeep)
@@ -571,10 +572,14 @@ type leaseSnapshot struct {
 	idleBorrowMap   map[string]bool
 
 	// Lazily populated only when !reserved and measuredMem && available != nil.
-	memRoomReady   bool
-	leaseMemUse    []int64
-	leaseMemGrowth []int64
-	totalMemGrowth int64
+	memRoomReady     bool
+	leaseMemUse      []int64
+	leaseMemNeed     []int64
+	leaseMemGrowth   []int64
+	leaseMemDiscount []int64
+	totalMemNeed     int64
+	totalMemGrowth   int64
+	totalMemDiscount int64
 }
 
 func (s *leaseSnapshot) idleBorrow(c *Coordinator) map[string]bool {
@@ -755,7 +760,7 @@ func (ac *admitCache) snapshot(c *Coordinator) *leaseSnapshot {
 		if footprints != nil {
 			fp := footprints[x.ID]
 			s.leaseFootprint[i] = fp
-			s.totalGrowth += mc - fp
+			s.totalGrowth += max(0, mc-fp)
 		}
 		if c.overdue(x, now) {
 			s.overdueHolders = append(s.overdueHolders, x)
@@ -770,26 +775,35 @@ func (ac *admitCache) snapshot(c *Coordinator) *leaseSnapshot {
 	return s
 }
 
-func (c *Coordinator) memRoomSnap(s *leaseSnapshot, ending []*Lease, isEnding []bool) (int64, int64, bool) {
+func (c *Coordinator) memRoomSnap(s *leaseSnapshot, extraDiscount int64, ending []*Lease, isEnding []bool) (int64, int64, bool) {
 	if !s.measuredMem || s.available == nil {
 		return 0, 0, false
 	}
 	if !s.memRoomReady {
 		n := len(s.leases)
 		s.leaseMemUse = make([]int64, n)
+		s.leaseMemNeed = make([]int64, n)
 		s.leaseMemGrowth = make([]int64, n)
+		s.leaseMemDiscount = make([]int64, n)
 		for i, x := range s.leases {
-			s.leaseMemUse[i] = min(c.memUse[x.ID], s.leaseMemClaim[i])
+			s.leaseMemUse[i] = min(c.memUse[x.ID], c.memClaim(x))
+			mn := c.memNeed(x)
+			s.leaseMemNeed[i] = mn
 			g := c.growth(x, s.now)
+			d := c.memDiscount(x, g)
 			s.leaseMemGrowth[i] = g
+			s.leaseMemDiscount[i] = d
+			s.totalMemNeed += mn
 			s.totalMemGrowth += g
+			s.totalMemDiscount += d
 		}
 		s.memRoomReady = true
 	}
-	var freed, growth, sizes int64
+	var freed, growth, sizes, discount int64
 	if len(ending) == 0 {
 		growth = s.totalMemGrowth
-		sizes = s.totalMemClaim
+		sizes = s.totalMemNeed
+		discount = s.totalMemDiscount
 	} else {
 		for _, x := range ending {
 			if idx, ok := s.leaseIdx[x]; ok {
@@ -803,18 +817,19 @@ func (c *Coordinator) memRoomSnap(s *leaseSnapshot, ending []*Lease, isEnding []
 				continue
 			}
 			growth += s.leaseMemGrowth[i]
-			sizes += s.leaseMemClaim[i]
+			sizes += s.leaseMemNeed[i]
+			discount += s.leaseMemDiscount[i]
 		}
 	}
-	total := s.mem + ReserveMem
-	room := min(*s.available, total) + freed - growth - ReserveMem - int64(MemMargin*float64(total))
+	total := c.memTotal()
+	room := min(*s.available, total) + freed - growth - c.baseReserve() - c.memMargin(total, discount+extraDiscount)
 	sizes += s.vmMem
 	over := int64(MemOvercommit*float64(s.mem)) - sizes
 	return room, over, true
 }
 
-func (c *Coordinator) memFitsSnap(s *leaseSnapshot, need int64, ending []*Lease, isEnding []bool) bool {
-	room, over, ok := c.memRoomSnap(s, ending, isEnding)
+func (c *Coordinator) memFitsSnap(s *leaseSnapshot, need, extraDiscount int64, ending []*Lease, isEnding []bool) bool {
+	room, over, ok := c.memRoomSnap(s, extraDiscount, ending, isEnding)
 	return ok && need <= min(room, over)
 }
 
@@ -844,11 +859,11 @@ func (c *Coordinator) projectedFitCached(head *Lease, ending []*Lease, req *Leas
 		}
 	}
 
-	need := head.Mem
+	need := c.memNeed(head)
 	headMemClaim := c.memClaim(head)
 	claims := headMemClaim
 	if req != nil {
-		need += req.Mem
+		need += c.memNeed(req)
 		claims += c.memClaim(req)
 	}
 
@@ -879,7 +894,7 @@ func (c *Coordinator) projectedFitCached(head *Lease, ending []*Lease, req *Leas
 			mc := s.leaseMemClaim[i]
 			remMemClaims += mc
 			if s.available != nil {
-				remGrowth += mc - s.leaseFootprint[i]
+				remGrowth += max(0, mc-s.leaseFootprint[i])
 			}
 			cc := s.leaseCPUClaim[i]
 			if s.leaseIO[i] {
@@ -897,11 +912,12 @@ func (c *Coordinator) projectedFitCached(head *Lease, ending []*Lease, req *Leas
 	}
 	claims += remMemClaims
 
+	newClaims := claims - remMemClaims
 	reserved := claims+s.vmMem <= s.mem
 	if reserved && s.available != nil {
-		reserved = need <= *s.available+freed-remGrowth-ReserveMem
+		reserved = newClaims <= *s.available+freed-remGrowth-c.baseReserve()
 	}
-	if !reserved && !c.memFitsSnap(s, need, ending, isEnding) {
+	if !reserved && !c.memFitsSnap(s, need, max(0, newClaims-need), ending, isEnding) {
 		return false
 	}
 
@@ -1048,6 +1064,20 @@ func expectOf(x *Lease) float64 {
 	return x.Expect
 }
 
+// backfillExpect returns the runtime prediction for backfill ordering and
+// window checks. When a label has at least ShortPassRuns real runs whose
+// estimate is under half of a padded explicit --expect, backfill uses the
+// learned runtime rather than trusting the padded flag.
+func (c *Coordinator) backfillExpect(x *Lease) float64 {
+	exp := expectOf(x)
+	if x.Label != "" && len(c.runs(x.Agent, x.Label)) >= ShortPassRuns {
+		if learned, _ := c.estimate(x.Agent, x.Label); learned > 0 && x.ExpectSource == "explicit" && exp > 2*learned {
+			return learned
+		}
+	}
+	return exp
+}
+
 func (c *Coordinator) easyCached(req, head *Lease, cache *admitCache) (bool, string) {
 	if len(c.overrunsCached(head, cache)) > 0 {
 		return false, "backfill held: overrun delays " + head.ID
@@ -1093,7 +1123,7 @@ func (c *Coordinator) easyCached(req, head *Lease, cache *admitCache) (bool, str
 			}
 		}
 	}
-	if now+expectOf(req) <= *start {
+	if now+c.backfillExpect(req) <= *start {
 		return true, "backfilled: expected end before " + head.ID + " projected start"
 	}
 	if c.projectedFitCached(head, ending, req, cache) {
@@ -1119,7 +1149,7 @@ func (c *Coordinator) backfillCached(head *Lease, cache *admitCache) bool {
 	if c.config.BackfillShortestFirst != 0 {
 		// SJBF: shorter predicted runs first; each still has to pass the
 		// same rules, so the head is protected as before.
-		sort.SliceStable(candidates, func(i, j int) bool { return expectOf(candidates[i]) < expectOf(candidates[j]) })
+		sort.SliceStable(candidates, func(i, j int) bool { return c.backfillExpect(candidates[i]) < c.backfillExpect(candidates[j]) })
 	}
 	var warnProjects map[string]*projectUse
 	var warnShares map[string]float64
@@ -1303,6 +1333,64 @@ func (c *Coordinator) mayPassBlockedWithoutCPU(req *Lease, cache *admitCache) bo
 //   - With short_pass, a request whose label's runs are short passes like a tiny one, within
 //     a share of the machine (shortPass).
 //   - A stuck request (see stuck) doesn't count as being ahead.
+//
+// lockFreeAt returns a conservative lower bound on when all locks in
+// waitingFor become available for head, or false if any holder's release time
+// is unknown (cooling, phase lock, standalone lock without TTL, or overdue).
+func (c *Coordinator) lockFreeAt(head *Lease, waitingFor map[string]bool, now float64) (float64, bool) {
+	type releaseEvent struct {
+		at    float64
+		units int
+	}
+	earliest := 0.0
+	for _, name := range sortedKeys(waitingFor) {
+		if len(c.coolings(name)) > 0 {
+			return 0, false
+		}
+		holds := c.lockHolds(name, head.ID)
+		used := 0
+		var releases []releaseEvent
+		for _, h := range holds {
+			used += h.units
+			switch {
+			case h.lock != nil:
+				if h.lock.Expires == nil || *h.lock.Expires <= now {
+					return 0, false
+				}
+				releases = append(releases, releaseEvent{at: *h.lock.Expires, units: h.units})
+			case h.lease != nil:
+				if _, phase := h.lease.PhaseLocks[name]; phase || c.overdue(h.lease, now) {
+					return 0, false
+				}
+				releases = append(releases, releaseEvent{at: c.bucket(c.holderEnd(h.lease, now)), units: h.units})
+			default:
+				return 0, false
+			}
+		}
+		needSlots := c.unitsOf(head, name) - (c.lockCount(name) - used)
+		if needSlots <= 0 {
+			return 0, false
+		}
+		sort.SliceStable(releases, func(i, j int) bool { return releases[i].at < releases[j].at })
+		freed := 0
+		lockAt := 0.0
+		for _, r := range releases {
+			freed += r.units
+			if freed >= needSlots {
+				lockAt = r.at
+				break
+			}
+		}
+		if freed < needSlots || lockAt <= now {
+			return 0, false
+		}
+		if lockAt > earliest {
+			earliest = lockAt
+		}
+	}
+	return earliest, earliest > now
+}
+
 func (c *Coordinator) mayPass(req *Lease) bool {
 	return c.mayPassCached(req, nil)
 }
@@ -1371,12 +1459,42 @@ func (c *Coordinator) mayPassCached(req *Lease, cache *admitCache) bool {
 		return true
 	}
 	now := c.now()
-	reqCores := c.cpuClaim(req)
-	small := reqCores <= SmallCores && req.Mem <= SmallMem && len(req.Disk) == 0
+	reqNeed, reqMem := c.cpuNeed(req), c.memNeed(req)
+	small := reqNeed <= SmallCores && reqMem <= SmallMem && len(req.Disk) == 0
 	for _, x := range ahead {
-		if x.Exclusive && !(small && now-x.Asked < ExclusivePassWindow && !intersects(req.Locks, x.Locks)) {
+		if !x.Exclusive {
+			continue
+		}
+		if now-x.Asked >= ExclusivePassWindow || intersects(req.Locks, x.Locks) || len(req.Disk) > 0 {
 			return hold("exclusive pass window or size limit")
 		}
+		if small {
+			continue
+		}
+		// Non-small requests may still pass a draining plain --exclusive head
+		// (never --exclusive-memory) if no draining holder has exceeded its
+		// prediction and the request finishes before earlier holders drain.
+		if !x.ExclusiveMemory && len(c.State.Leases) > 0 && len(c.overrunsCached(x, cache)) == 0 {
+			drainAt := 0.0
+			anyOverdue := false
+			window := c.planWindow()
+			for _, l := range c.State.Leases {
+				if c.overdue(l, now) {
+					anyOverdue = true
+					break
+				}
+				if l.BackfillHead == x.ID {
+					continue // earlier passers must not extend x's drain deadline
+				}
+				if at := c.bucket(c.holderEnd(l, now)); at > drainAt {
+					drainAt = at
+				}
+			}
+			if !anyOverdue && drainAt > now && drainAt <= now+window && now+c.backfillExpect(req) <= drainAt {
+				continue
+			}
+		}
+		return hold("exclusive pass window or size limit")
 	}
 	if req.Priority == "" {
 		if allowed, reason := c.sparesPriorityCached(req, ahead, cache); !allowed {
@@ -1389,11 +1507,16 @@ func (c *Coordinator) mayPassCached(req *Lease, cache *admitCache) bool {
 	}
 	if len(head.Locks) > 0 {
 		if waitingFor := c.lockWait(head); len(waitingFor) > 0 {
+			if len(req.Disk) == 0 && !intersects(req.Locks, head.Locks) {
+				if freeAt, ok := c.lockFreeAt(head, waitingFor, now); ok && freeAt <= now+c.planWindow() && now+c.backfillExpect(req) <= freeAt {
+					return true
+				}
+			}
 			return c.leavesRoom(req, head, waitingFor) || hold("lock-wait head capacity reservation")
 		}
 		return hold("lock-owning head waits for capacity")
 	}
-	tiny := reqCores <= BackfillCores && req.Mem <= BackfillMem && len(req.Disk) == 0
+	tiny := reqNeed <= BackfillCores && reqMem <= BackfillMem && len(req.Disk) == 0
 	if skippedStuck {
 		return tiny || hold("ordering behind a stuck head")
 	}
@@ -1495,7 +1618,7 @@ func (c *Coordinator) prefixProbe(prefix []*Lease) *Lease {
 	for _, x := range prefix {
 		ids = append(ids, x.ID)
 		group.Cores += c.cpuClaim(x)
-		group.Mem += x.Mem
+		group.Mem += c.memClaim(x)
 		group.Headroom = math.Max(group.Headroom, x.Headroom)
 		group.Locks = append(group.Locks, x.Locks...)
 	}

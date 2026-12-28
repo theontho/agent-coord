@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -135,20 +136,21 @@ type Coordinator struct {
 
 	stateFile, historyFile, jobsDir, tmpRoot string
 
-	measure      func() Sample
-	capacity     func() (float64, int64)
-	footprint    func(pid int) int64
-	cpuSeconds   func(pid int) (float64, bool)
-	treePIDs     func(pid int) []int
-	scopeMemory  func(pid int) (int64, *int64, bool)
-	gpuSample    func() (float64, bool)
-	commandGuard CommandGuard
-	leaseCgroups func(pid int, managed bool) map[string]bool
-	cgroupStats  func(group string) map[string]int64
-	gpuStats     func() (float64, int64, bool)
-	diskFree     func(mount string) int64
-	walks        *walkCache // shares one tree walk per lease per tick (real hooks only)
-	realTrees    bool       // treePIDs is the platform's: Tick may use walks for it
+	measure        func() Sample
+	capacity       func() (float64, int64)
+	customCapacity bool
+	footprint      func(pid int) int64
+	cpuSeconds     func(pid int) (float64, bool)
+	treePIDs       func(pid int) []int
+	scopeMemory    func(pid int) (int64, *int64, bool)
+	gpuSample      func() (float64, bool)
+	commandGuard   CommandGuard
+	leaseCgroups   func(pid int, managed bool) map[string]bool
+	cgroupStats    func(group string) map[string]int64
+	gpuStats       func() (float64, int64, bool)
+	diskFree       func(mount string) int64
+	walks          *walkCache // shares one tree walk per lease per tick (real hooks only)
+	realTrees      bool       // treePIDs is the platform's: Tick may use walks for it
 
 	// Process hooks (tests replace them).
 	alive         func(pid int) bool
@@ -345,6 +347,7 @@ type Coordinator struct {
 	setProperty    func(unit, assignment string) bool
 	sliceSet       map[string]string  // unit+"\x00"+prop -> the assignment last set
 	sliceFailed    map[string]float64 // unit+"\x00"+prop -> when setting it last failed
+	sliceFailCount map[string]int     // unit+"\x00"+prop -> consecutive failures
 	sliceBusy      bool
 	delegation     func() DelegationInfo
 	blockInfo      func(mount string) *BlockInfo
@@ -449,7 +452,7 @@ func newCoordinator(stateFile string, o Options) *Coordinator {
 	if o.ProcessStart != nil {
 		c.processStart = o.ProcessStart
 	}
-	c.setProperty, c.sliceSet, c.sliceFailed = o.SetProperty, map[string]string{}, map[string]float64{}
+	c.setProperty, c.sliceSet, c.sliceFailed, c.sliceFailCount = o.SetProperty, map[string]string{}, map[string]float64{}, map[string]int{}
 	c.delegation, c.blockInfo = o.Delegation, o.BlockInfo
 	if c.delegation == nil {
 		c.delegation = func() DelegationInfo { return readDelegation(delegateCgroup()) }
@@ -506,7 +509,12 @@ func newCoordinator(stateFile string, o Options) *Coordinator {
 		c.measure = func() Sample { return measure(1.0) }
 	}
 	if c.capacity == nil {
-		c.capacity = capacity
+		c.capacity = func() (float64, int64) {
+			total := memTotal()
+			return float64(runtime.NumCPU()), max(0, total-c.reserveFor(total))
+		}
+	} else {
+		c.customCapacity = true
 	}
 	// One tick reads each lease's tree for CPU, memory, its run scopes and
 	// nested leases: walk it once and share the walk (a walk reads every
@@ -1562,13 +1570,28 @@ func (c *Coordinator) jobRecord(x *Lease, now, wait, run float64, extra map[stri
 		if len(pressure) > 0 {
 			rec["ps"] = pressure
 		}
-	} else if tel.CPU != nil {
-		rec["src"] = "tree"
+	} else {
+		var cpuUsed float64
+		hasCPU := false
+		if tel.CPU != nil {
+			cpuUsed, hasCPU = math.Max(0, *tel.CPU), true
+			rec["src"] = "tree"
+		}
+		if s, ok := num(extra["cpu_s"]); ok && s >= 0 {
+			if !hasCPU || s > cpuUsed {
+				cpuUsed, hasCPU = s, true
+				rec["src"] = "rusage"
+			}
+		}
+		if hasCPU {
+			tel.CPU = ptr(cpuUsed)
+		}
 	}
 	if tel.CPU != nil && run > 0 {
-		rec["ca"] = round(*tel.CPU/run, 2)
+		cpuUsed := math.Max(0, *tel.CPU)
+		rec["ca"] = round(cpuUsed/run, 2)
 		if _, ok := rec["cu"]; !ok {
-			rec["cu"] = round(*tel.CPU, 1)
+			rec["cu"] = round(cpuUsed, 1)
 		}
 	}
 	if tel.Peak != 0 {

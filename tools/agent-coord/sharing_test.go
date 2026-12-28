@@ -56,9 +56,11 @@ func TestSharedCPUHoldsOnlyLongJobsAndBriefly(t *testing.T) {
 		return m(append([]any{"agent", agent, "label", label, "scoped", true}, extra...)...)
 	}
 	f.setBusy(7)
+	assertEq(t, f.c.config.ShareCPU, 1) // shared CPU enabled by default
+	f.c.config.ShareCPU = 0
 	plain := f.ask(4, scoped("a", "before"))
 	assertEq(t, f.poll(plain), "waiting")
-	assertEq(t, f.lease(plain).Shared, false) // off by default
+	assertEq(t, f.lease(plain).Shared, false)
 	f.release(plain)
 
 	f.c.config.ShareCPU = 1
@@ -77,6 +79,9 @@ func TestSharedCPUHoldsOnlyLongJobsAndBriefly(t *testing.T) {
 
 func TestSharedLeasesGetTheirQuotaBackDuringTimingRuns(t *testing.T) {
 	f := newFixture(t)
+	noDel := func() DelegationInfo { return DelegationInfo{} }
+	f.c.delegation = noDel
+	f.c.refreshDelegation()
 	f.clock.freeze(1e6)
 	f.c.born = 1e6
 	f.c.config.ShareCPU = 1
@@ -101,7 +106,7 @@ func TestSharedLeasesGetTheirQuotaBackDuringTimingRuns(t *testing.T) {
 	// A quota left from before the service restarted goes too, once.
 	f.clock.advance(1)
 	f.c.save()
-	f.c = f.make(Options{})
+	f.c = f.make(Options{Delegation: noDel})
 	f.c.config.ShareCPU = 1
 	f.c.setProperty = func(unit, assignment string) bool { calls = append(calls, unit+" "+assignment); return true }
 	calls = nil

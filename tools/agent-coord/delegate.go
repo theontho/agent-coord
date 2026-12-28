@@ -582,7 +582,7 @@ func (c *Coordinator) assignCPUPins() map[string]string {
 	}
 	var timingLeases []*Lease
 	for _, x := range c.State.Leases {
-		if isTimingPinTarget(x) && leaseUnit(x) != "" {
+		if x.MissingSince == nil && isTimingPinTarget(x) && leaseUnit(x) != "" {
 			timingLeases = append(timingLeases, x)
 		}
 	}
@@ -590,7 +590,7 @@ func (c *Coordinator) assignCPUPins() map[string]string {
 		for _, x := range c.State.Leases {
 			if x.AllowedCPUs != "" {
 				x.AllowedCPUs, x.SharedCPUs = "", false
-				if u := leaseUnit(x); u != "" {
+				if u := leaseUnit(x); u != "" && x.MissingSince == nil {
 					out[u] = "AllowedCPUs="
 				}
 			}
@@ -629,7 +629,7 @@ func (c *Coordinator) assignCPUPins() map[string]string {
 	otherSpec := formatCPUSet(c.topology.freeCPUs(used))
 	for _, x := range c.State.Leases {
 		u := leaseUnit(x)
-		if u == "" {
+		if u == "" || x.MissingSince != nil {
 			continue
 		}
 		if isTimingPinTarget(x) && x.AllowedCPUs != "" {

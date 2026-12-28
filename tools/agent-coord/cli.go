@@ -43,10 +43,12 @@ QUOTA
                   [--detach --unit NAME] [--shared-tmp] [--tmpfs SIZE] [--disk-slot SIZE|slotN [--keep]] [--core-dumps] [--jobserver] [--ports N] [--idle]
                   [--notify-on-fail AGENT|all] [--notify-signal] [--oom-retry[=N]] [--project NAME] -- CMD ...
       Wait in line until N cores and SIZE of RAM are free, then run CMD capped
-      at them (systemd scope: CPUQuota, MemoryMax; exceeding MemoryMax kills
-      CMD) at nice 19 and idle IO priority. On macOS the client samples CMD's
-      tree each second: it throttles sustained CPU over N (stop/continue duty
-      cycle) and stops CMD past 1.2x SIZE; AGENT_COORD_DARWIN_QOS=utility adds
+      at them (systemd scope: CPUWeight / CPUQuota, MemoryMax; exceeding
+      MemoryMax kills CMD) at nice 19 and idle IO priority. On macOS the
+      client samples CMD's tree each second: it throttles sustained CPU over N
+      and stops CMD past 1.2x SIZE when the host is busy (allowing work-conserving
+      bursts when idle, hard-stopped past 2x SIZE; AGENT_COORD_DARWIN_QOS=utility
+      adds a utility QoS clamp, never background priority). On Windows CMD runs in
       a utility QoS clamp (never background priority). On Windows CMD runs in
       a job object (weight-based CPU sharing, a hard cap of N while another
       timing run holds cores, memory warning at 90% of SIZE, idle priority;
@@ -66,10 +68,10 @@ QUOTA
       AGENT (or all) a message when CMD fails or is killed. CMD also sees
       COMPUTE_LEASE_MEM (MiB), e.g. for Bazel's --local_resources.
       On Linux the scope sits in leases.slice/leases-PROJECT.slice (CPU
-      shared by weight: agent CLIs first, then projects by weight) with
-      MemoryHigh at 90% of SIZE; past SIZE the kernel kills the whole job
-      (exit 137, why: oom). --idle: CPU only when the project's other leases
-      leave some (CPUWeight=idle).
+      shared by weight by default: agent CLIs first, then projects by weight)
+      with no MemoryHigh throttle by default on ordinary leases; past SIZE the
+      kernel kills the whole job (exit 137, why: oom). --idle: CPU only when
+      the project's other leases leave some (CPUWeight=idle).
       --oom-retry[=N] (for --detach; CMD must be safe to re-run): after CMD is
       killed for memory, run it again (once, or up to N times) at the larger
       of 1.5x --mem and the label's raised estimate; never after other
@@ -2160,10 +2162,14 @@ func cmdHistory(a *Args) error {
 				peak = humanV(v)
 			}
 			var suggest []string
+			_, capMem := capacity()
 			if v, ok := p["suggest_mem"]; ok {
-				mem := "--mem " + humanV(v)
-				if f := fv(p["confidence_factor"]); f > 1 {
-					mem += fmt.Sprintf(" (x%.2f for few runs)", f)
+				sm := capSuggestMem(int64(fv(v)), int64(fv(p["mem_peak_max"])), capMem)
+				mem := "--mem " + human(float64(sm))
+				if sm == int64(fv(v)) {
+					if f := fv(p["confidence_factor"]); f > 1 {
+						mem += fmt.Sprintf(" (x%.2f for few runs)", f)
+					}
 				}
 				suggest = append(suggest, mem)
 			}
@@ -2618,6 +2624,7 @@ func cmdReport(a *Args) error {
 	out("%s", headerLine)
 	out("%-28s %5s %7s %6s %7s  %20s  %18s %4s %9s %4s  SUGGEST", strings.ToUpper(a.By), "JOBS", "WAIT_H",
 		"AVG_W", "AVG_RUN", "CORES req/avg/p90pk", "MEM_G req/p95/max", "OOM", "SIG", "EFF")
+	_, capMem := capacity()
 	for _, row := range rows {
 		cores := fmt.Sprintf("%.1f/%s/%s", fv(row["cores_req_avg"]), numFmt(row["cores_used_avg"], "%.1f"),
 			numFmt(row["cores_peak_p90"], "%.1f"))
@@ -2636,7 +2643,13 @@ func cmdReport(a *Args) error {
 			suggest = append(suggest, "--cores "+gv(v))
 		}
 		if v, ok := row["suggest_mem"]; ok {
-			suggest = append(suggest, "--mem "+g(roundUp(fv(v)/float64(GiB), 0.5))+"G")
+			raw := int64(fv(v))
+			sm := capSuggestMem(raw, int64(fv(row["mem_peak_max"])), capMem)
+			if sm < raw {
+				suggest = append(suggest, "--mem "+human(float64(sm)))
+			} else {
+				suggest = append(suggest, "--mem "+g(roundUp(float64(sm)/float64(GiB), 0.5))+"G")
+			}
 		}
 		if wh := fv(row["energy_wh_total"]); wh > 0 {
 			eTag := fmt.Sprintf("%.2fWh", wh)
@@ -2942,6 +2955,13 @@ func printBedsideJobsCompare(ds *BedsideJobsDataset, rows []BedsideJobCompareRow
 	}
 }
 
+func capSuggestMem(suggest, peak, capMem int64) int64 {
+	if capMem > 0 && suggest > capMem && peak <= capMem {
+		return capMem
+	}
+	return suggest
+}
+
 // mostUnused prints the n groups that reserved the most memory they never
 // used (GiB-hours of requested minus sampled peak, over run time).
 func mostUnused(rows []map[string]any, n int) {
@@ -2957,12 +2977,14 @@ func mostUnused(rows []map[string]any, n int) {
 	sort.SliceStable(wasted, func(i, j int) bool {
 		return fv(wasted[i]["mem_unused_gib_h"]) > fv(wasted[j]["mem_unused_gib_h"])
 	})
+	_, capMem := capacity()
 	out("")
 	out("MOST MEMORY RESERVED BUT UNUSED (GiB-hours of --mem above the sampled peak)")
 	for _, row := range wasted[:min(n, len(wasted))] {
 		suggest := ""
 		if v, ok := row["suggest_mem"]; ok {
-			suggest = "  suggest --mem " + humanV(v)
+			sm := capSuggestMem(int64(fv(v)), int64(fv(row["mem_peak_max"])), capMem)
+			suggest = "  suggest --mem " + human(float64(sm))
 		}
 		out("  %8.1f GiB-h  %3.0f%% unused  %-28s%s", fv(row["mem_unused_gib_h"]), 100*fv(row["mem_unused_frac"]),
 			truncateRunes(str(row["group"]), 28), suggest)

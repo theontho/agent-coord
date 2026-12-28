@@ -121,8 +121,9 @@ type limitOptions struct {
 }
 
 // systemdLimits are a lease unit's properties: its CPU and memory caps
-// (MemoryHigh at 90% of --mem, memory_high in the config, reclaims and
-// throttles before MemoryMax kills), no swap, the whole unit killed together on OOM (OOMPolicy=kill:
+// (MemoryHigh is off by default — memory_high = 0 — and only set when
+// configured or at 90% of --mem for --exclusive-memory so ordinary jobs do not
+// thrash in reclaim before MemoryMax), no swap, the whole unit killed together on OOM (OOMPolicy=kill:
 // memory.oom.group; on scopes from systemd 253, else the run client writes
 // memory.oom.group itself), --idle's CPUWeight, and AllowedCPUs when pinned.
 func systemdLimits(cores float64, mem int64, o limitOptions) []string {
@@ -213,7 +214,7 @@ func (c *Coordinator) syncSlices() {
 			}
 		}
 	}
-	for _, p := range append(c.ioSliceProps(), c.shareQuotas()...) {
+	for _, p := range c.ioSliceProps() {
 		add(p)
 	}
 	for unit, assignment := range c.assignCPUPins() {
@@ -231,52 +232,74 @@ func (c *Coordinator) syncSlices() {
 		if !strings.HasSuffix(unit, ".slice") && !liveUnits[unit] {
 			delete(c.sliceSet, key)
 			delete(c.sliceFailed, key)
+			delete(c.sliceFailCount, key)
 		}
 	}
 
 	now := c.now()
-	var todo []string
-	for _, key := range sortedKeys(want) {
-		p := want[key]
-		if c.sliceSet[key] != p.assignment && now-c.sliceFailed[key] >= SliceRetry {
-			todo = append(todo, key)
-		}
-	}
-	if len(todo) == 0 {
-		return
-	}
-	apply := func() map[string]bool {
-		ok := map[string]bool{}
-		for _, key := range todo {
-			p := want[key]
-			ok[key] = c.setProperty(p.unit, p.assignment)
-		}
-		return ok
-	}
-	record := func(ok map[string]bool) {
-		for key, done := range ok {
-			p := want[key]
-			if done {
-				c.sliceSet[key] = p.assignment
-				delete(c.sliceFailed, key)
-			} else {
-				c.sliceFailed[key] = now
-				c.stderr("agent-coord: could not set %s %s", p.unit, p.assignment)
+	applyProps := func(props map[string]sliceProp) {
+		var todo []string
+		for _, key := range sortedKeys(props) {
+			p := props[key]
+			if c.sliceSet[key] != p.assignment && now-c.sliceFailed[key] >= SliceRetry {
+				todo = append(todo, key)
 			}
 		}
+		if len(todo) == 0 {
+			return
+		}
+		apply := func() map[string]bool {
+			ok := map[string]bool{}
+			for _, key := range todo {
+				p := props[key]
+				ok[key] = c.setProperty(p.unit, p.assignment)
+			}
+			return ok
+		}
+		record := func(ok map[string]bool) {
+			for key, done := range ok {
+				p := props[key]
+				if done {
+					c.sliceSet[key] = p.assignment
+					delete(c.sliceFailed, key)
+					delete(c.sliceFailCount, key)
+				} else {
+					c.sliceFailed[key] = now
+					c.sliceFailCount[key]++
+					if strings.HasSuffix(p.unit, ".slice") || c.sliceFailCount[key] >= 2 {
+						c.stderr("agent-coord: could not set %s %s", p.unit, p.assignment)
+					}
+				}
+			}
+		}
+		if !c.resizeAsync {
+			record(apply())
+			return
+		}
+		c.sliceBusy = true
+		go func() {
+			ok := apply()
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			c.sliceBusy = false
+			record(ok)
+		}()
 	}
+
 	if !c.resizeAsync {
-		record(apply())
+		// Apply AllowedCPUs pins first so shareQuotas sees verified isolation in this tick.
+		applyProps(want)
+		quotas := map[string]sliceProp{}
+		for _, p := range c.shareQuotas() {
+			quotas[p.unit+"\x00"+p.prop] = p
+		}
+		applyProps(quotas)
 		return
 	}
-	c.sliceBusy = true
-	go func() {
-		ok := apply()
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		c.sliceBusy = false
-		record(ok)
-	}()
+	for _, p := range c.shareQuotas() {
+		add(p)
+	}
+	applyProps(want)
 }
 
 func init() {

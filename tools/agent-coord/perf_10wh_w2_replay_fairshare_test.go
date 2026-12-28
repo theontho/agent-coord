@@ -45,7 +45,7 @@ func Test10WHW2_ReplayMemoryOnlyAndFIFOTies(t *testing.T) {
 	}
 	jobs := replayJobs(events, nil)
 	dir := t.TempDir()
-	never := replay(jobs, replayPolicies["current"], 8, 16*GiB, func(float64) float64 { return 0 }, dir)
+	never := replay(jobs, replayPolicies["fixed"], 8, 16*GiB, func(float64) float64 { return 0 }, dir)
 	assertEq(t, never, 1)
 	assertEq(t, jobs[0].wait, 0.0)
 	if jobs[1].wait < 95 || jobs[1].wait > 140 {

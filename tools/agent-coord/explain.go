@@ -216,16 +216,21 @@ func (c *Coordinator) coresRule(req *Lease) Rule {
 func (c *Coordinator) memoryRule(req *Lease) Rule {
 	_, mem := c.capacity()
 	_, usedMem := c.usage(c.borrowable(req))
-	need := c.memClaim(req)
-	reserved := usedMem+need <= mem
-	detail := fmt.Sprintf("need %s: %s free by reservation", human(float64(need)), human(float64(max(mem-usedMem, 0))))
+	claim := c.memClaim(req)
+	need := c.memNeed(req)
+	reserved := usedMem+claim <= mem
+	detail := fmt.Sprintf("need %s", human(float64(claim)))
+	if need < claim {
+		detail = fmt.Sprintf("need %s (learned from the label; --mem %s)", human(float64(need)), human(float64(req.Mem)))
+	}
+	detail += fmt.Sprintf(": %s free by reservation", human(float64(max(mem-usedMem, 0))))
 	if c.available != nil {
 		live := c.liveMemory(req)
-		detail += ", " + live.detail(need)
-		reserved = reserved && need <= live.room()
+		detail += ", " + live.detail(claim)
+		reserved = reserved && claim <= live.room()
 	}
 	if !req.ExclusiveMemory {
-		if room, over, ok := c.memRoom(nil); ok {
+		if room, over, ok := c.memRoomFor(max(0, claim-need), nil); ok {
 			detail += fmt.Sprintf(", %s by measured use", human(float64(max(min(room, over), 0))))
 			reserved = reserved || need <= min(room, over)
 		}

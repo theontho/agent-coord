@@ -122,7 +122,8 @@ func gpuStats() (float64, int64, bool) {
 }
 
 func capacity() (float64, int64) {
-	return float64(runtime.NumCPU()), memTotal() - ReserveMem
+	total := memTotal()
+	return float64(runtime.NumCPU()), max(0, total-configuredReserveMem(total, loadConfig(ConfigFile)))
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) bool {

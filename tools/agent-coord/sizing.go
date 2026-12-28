@@ -287,6 +287,9 @@ func endedCPUSample(e map[string]any) (sizeSample, bool) {
 	} else if !hasPeak {
 		return sizeSample{}, false
 	}
+	if truthy(e["shared"]) {
+		return sizeSample{V: peak, T: at}, true
+	}
 	if peak >= CPUCapped*cores {
 		return sizeSample{V: cores, T: at, Cap: true}, true
 	}
