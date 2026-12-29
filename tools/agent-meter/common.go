@@ -23,7 +23,6 @@ const (
 
 	windows = runtime.GOOS == "windows"
 	darwin  = runtime.GOOS == "darwin"
-	linux   = runtime.GOOS == "linux"
 )
 
 var (
@@ -107,38 +106,29 @@ func meterStateDir() string {
 	return filepath.Dir(StateFile)
 }
 
-func meterSocketPath() string {
-	if v := os.Getenv("AGENT_METER_SOCK"); v != "" {
+func toolSocketPath(envPrefix, dirName string) string {
+	if v := os.Getenv(envPrefix + "_SOCK"); v != "" {
 		return v
 	}
-	if v := os.Getenv("AGENT_METER_RUNTIME_DIR"); v != "" {
+	if v := os.Getenv(envPrefix + "_RUNTIME_DIR"); v != "" {
 		return filepath.Join(v, "sock")
 	}
 	if darwin {
-		return filepath.Join(homeDir(), ".agent-meter", "sock")
+		return filepath.Join(homeDir(), "."+dirName, "sock")
 	}
 	base := os.Getenv("XDG_RUNTIME_DIR")
 	if base == "" {
-		base = filepath.Join(stateHome(), "agent-meter")
+		base = filepath.Join(stateHome(), dirName)
 	}
-	return filepath.Join(base, "agent-meter", "sock")
+	return filepath.Join(base, dirName, "sock")
+}
+
+func meterSocketPath() string {
+	return toolSocketPath("AGENT_METER", "agent-meter")
 }
 
 func quotaSocketPath() string {
-	if v := os.Getenv("AGENT_QUOTA_SOCK"); v != "" {
-		return v
-	}
-	if v := os.Getenv("AGENT_QUOTA_RUNTIME_DIR"); v != "" {
-		return filepath.Join(v, "sock")
-	}
-	if darwin {
-		return filepath.Join(homeDir(), ".agent-quota", "sock")
-	}
-	base := os.Getenv("XDG_RUNTIME_DIR")
-	if base == "" {
-		base = filepath.Join(stateHome(), "agent-quota")
-	}
-	return filepath.Join(base, "agent-quota", "sock")
+	return toolSocketPath("AGENT_QUOTA", "agent-quota")
 }
 
 func configFileFor(tool string) string {
@@ -612,14 +602,14 @@ func parseTOML(text string) (map[string]any, error) {
 	return root, nil
 }
 
-// tomlArrayScan advances bracket nesting depth across a single line s (outside
-// quoted strings). closed is true if depth reaches 0 at any ']' in s;
-// unterminated is true if s ends inside a quoted string.
-func tomlArrayScan(s string, depth int) (int, bool, bool) {
+// tomlScan calls visit with the index and value of each rune of s that lies
+// outside quoted strings (quote characters themselves are skipped), stopping as
+// soon as visit returns false. A nil visit scans the whole string. It reports
+// whether a full scan ended inside an unterminated string.
+func tomlScan(s string, visit func(i int, r rune) bool) bool {
 	var quote rune
 	escaped := false
-	closed := false
-	for _, r := range s {
+	for i, r := range s {
 		switch {
 		case escaped:
 			escaped = false
@@ -629,59 +619,56 @@ func tomlArrayScan(s string, depth int) (int, bool, bool) {
 			quote = 0
 		case quote == 0 && (r == '"' || r == '\''):
 			quote = r
-		case quote == 0 && r == '[':
+		case quote == 0 && visit != nil && !visit(i, r):
+			return false
+		}
+	}
+	return quote != 0
+}
+
+// tomlArrayScan advances bracket nesting depth across a single line s (outside
+// quoted strings). closed is true if depth reaches 0 at any ']' in s;
+// unterminated is true if s ends inside a quoted string.
+func tomlArrayScan(s string, depth int) (int, bool, bool) {
+	closed := false
+	unterminated := tomlScan(s, func(_ int, r rune) bool {
+		switch r {
+		case '[':
 			depth++
-		case quote == 0 && r == ']':
+		case ']':
 			depth--
 			if depth == 0 && !closed {
 				closed = true
 			}
 		}
-	}
-	return depth, closed, quote != 0
+		return true
+	})
+	return depth, closed, unterminated
 }
 
 func stripTOMLComment(line string) string {
-	var quote rune
-	escaped := false
-	for i, r := range line {
-		switch {
-		case escaped:
-			escaped = false
-		case quote == '"' && r == '\\':
-			escaped = true
-		case quote != 0 && r == quote:
-			quote = 0
-		case quote == 0 && (r == '"' || r == '\''):
-			quote = r
-		case quote == 0 && r == '#':
-			return line[:i]
+	end := len(line)
+	tomlScan(line, func(i int, r rune) bool {
+		if r == '#' {
+			end = i
+			return false
 		}
-	}
-	return line
+		return true
+	})
+	return line[:end]
 }
 
 func tomlKeys(text string) ([]string, error) {
 	var rawParts []string
-	var quote rune
-	escaped := false
 	start := 0
-	for i, r := range text {
-		switch {
-		case escaped:
-			escaped = false
-		case quote == '"' && r == '\\':
-			escaped = true
-		case quote != 0 && r == quote:
-			quote = 0
-		case quote == 0 && (r == '"' || r == '\''):
-			quote = r
-		case quote == 0 && r == '.':
+	open := tomlScan(text, func(i int, r rune) bool {
+		if r == '.' {
 			rawParts = append(rawParts, text[start:i])
 			start = i + 1
 		}
-	}
-	if quote != 0 {
+		return true
+	})
+	if open {
 		return nil, fmt.Errorf("unterminated quoted key %q", text)
 	}
 	rawParts = append(rawParts, text[start:])
@@ -696,7 +683,7 @@ func tomlKeys(text string) ([]string, error) {
 				return nil, fmt.Errorf("invalid key %q", part)
 			}
 			part = s
-		case len(part) >= 2 && part[0] == '\'' && part[len(part)-1] == '\'':
+		case len(part) >= 2 && part[0] == '\'' && part[len(part)-1] == '\'' && !strings.ContainsRune(part[1:len(part)-1], '\''):
 			part = part[1 : len(part)-1]
 		case !bareKey.MatchString(part):
 			return nil, fmt.Errorf("invalid key %q", part)
@@ -733,7 +720,7 @@ func tomlValue(text string) (any, error) {
 		return true, nil
 	case text == "false":
 		return false, nil
-	case len(text) >= 2 && text[0] == '\'' && text[len(text)-1] == '\'':
+	case len(text) >= 2 && text[0] == '\'' && text[len(text)-1] == '\'' && !strings.ContainsRune(text[1:len(text)-1], '\''):
 		return text[1 : len(text)-1], nil
 	case len(text) >= 2 && text[0] == '"' && text[len(text)-1] == '"':
 		s, err := strconv.Unquote(text)
@@ -756,8 +743,6 @@ func tomlInlineTable(text string) (map[string]any, error) {
 	if strings.TrimSpace(text) == "" {
 		return out, nil
 	}
-	var quote rune
-	escaped := false
 	bracketDepth := 0
 	braceDepth := 0
 	start := 0
@@ -770,25 +755,13 @@ func tomlInlineTable(text string) (map[string]any, error) {
 			return fmt.Errorf("empty inline table entry")
 		}
 		eqIdx := -1
-		var q rune
-		esc := false
-		for i, r := range part {
-			switch {
-			case esc:
-				esc = false
-			case q == '"' && r == '\\':
-				esc = true
-			case q != 0 && r == q:
-				q = 0
-			case q == 0 && (r == '"' || r == '\''):
-				q = r
-			case q == 0 && r == '=':
+		tomlScan(part, func(i int, r rune) bool {
+			if r == '=' {
 				eqIdx = i
+				return false
 			}
-			if eqIdx >= 0 {
-				break
-			}
-		}
+			return true
+		})
 		if eqIdx < 0 {
 			return fmt.Errorf("expected key = value in inline table")
 		}
@@ -811,32 +784,29 @@ func tomlInlineTable(text string) (map[string]any, error) {
 		tbl[key] = val
 		return nil
 	}
-	for i, r := range text {
+	var err error
+	open := tomlScan(text, func(i int, r rune) bool {
 		switch {
-		case escaped:
-			escaped = false
-		case quote == '"' && r == '\\':
-			escaped = true
-		case quote != 0 && r == quote:
-			quote = 0
-		case quote == 0 && (r == '"' || r == '\''):
-			quote = r
-		case quote == 0 && r == '[':
+		case r == '[':
 			bracketDepth++
-		case quote == 0 && r == ']':
+		case r == ']':
 			bracketDepth--
-		case quote == 0 && r == '{':
+		case r == '{':
 			braceDepth++
-		case quote == 0 && r == '}':
+		case r == '}':
 			braceDepth--
-		case quote == 0 && bracketDepth == 0 && braceDepth == 0 && r == ',':
-			if err := add(text[start:i], false); err != nil {
-				return nil, err
+		case bracketDepth == 0 && braceDepth == 0 && r == ',':
+			if err = add(text[start:i], false); err != nil {
+				return false
 			}
 			start = i + 1
 		}
+		return true
+	})
+	if err != nil {
+		return nil, err
 	}
-	if quote != 0 {
+	if open {
 		return nil, fmt.Errorf("unterminated string in inline table")
 	}
 	if bracketDepth != 0 || braceDepth != 0 {
@@ -848,9 +818,10 @@ func tomlInlineTable(text string) (map[string]any, error) {
 	return out, nil
 }
 
+// tomlArray reads a one-line array's items (numbers, booleans, strings, inline
+// tables; a trailing comma is allowed).
 func tomlArray(text string) (any, error) {
 	items := []any{}
-	var quote rune
 	braceDepth := 0
 	start := 0
 	add := func(part string, last bool) error {
@@ -871,29 +842,25 @@ func tomlArray(text string) (any, error) {
 		items = append(items, v)
 		return nil
 	}
-	escaped := false
-	for i, r := range text {
+	var err error
+	open := tomlScan(text, func(i int, r rune) bool {
 		switch {
-		case escaped:
-			escaped = false
-		case quote == '"' && r == '\\':
-			escaped = true
-		case quote != 0 && r == quote:
-			quote = 0
-		case quote == 0 && (r == '"' || r == '\''):
-			quote = r
-		case quote == 0 && r == '{':
+		case r == '{':
 			braceDepth++
-		case quote == 0 && r == '}':
+		case r == '}':
 			braceDepth--
-		case quote == 0 && braceDepth == 0 && r == ',':
-			if err := add(text[start:i], false); err != nil {
-				return nil, err
+		case braceDepth == 0 && r == ',':
+			if err = add(text[start:i], false); err != nil {
+				return false
 			}
 			start = i + 1
 		}
+		return true
+	})
+	if err != nil {
+		return nil, err
 	}
-	if quote != 0 {
+	if open {
 		return nil, fmt.Errorf("unterminated string in array")
 	}
 	if braceDepth != 0 {

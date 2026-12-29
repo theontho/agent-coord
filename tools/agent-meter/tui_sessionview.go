@@ -216,8 +216,6 @@ func normalizeSessionFilterMode(mode string) string {
 		return "subagents"
 	case "jobs":
 		return "jobs"
-	case "oom":
-		return "oom"
 	default:
 		return "all"
 	}
@@ -812,21 +810,21 @@ func BuildSessionTimeSeries(ctx context.Context, tr *UsageTracker, sess LinkedSe
 // SSH peers for resolving remote host names to encrypted `bedside connect --stdio`
 // targets over OpenSSH.
 func BuildSessionTimeSeriesWithPeers(ctx context.Context, tr *UsageTracker, sess LinkedSession, width int, hostCores float64, hostMem int64, knownPeers []string) TuiSessionSeries {
-	s, _ := buildSessionTimeSeriesInternal(ctx, tr, sess, width, hostCores, hostMem, knownPeers, false)
+	_ = hostMem
+	s, _ := buildSessionTimeSeriesInternal(ctx, tr, sess, width, hostCores, knownPeers, false)
 	return s
 }
 
 // tryCachedRemoteSessionTimeSeries serves a remote session's telemetry strictly
 // from the in-memory cache with a single lookup and is guaranteed never to dial SSH.
-func tryCachedRemoteSessionTimeSeries(sess LinkedSession, width int, hostCores float64, hostMem int64) (TuiSessionSeries, bool) {
+func tryCachedRemoteSessionTimeSeries(sess LinkedSession, width int, hostCores float64) (TuiSessionSeries, bool) {
 	if sess.Host == "" || isLocalFleetTarget(sess.Host) {
 		return TuiSessionSeries{}, false
 	}
-	return buildSessionTimeSeriesInternal(context.Background(), nil, sess, width, hostCores, hostMem, nil, true)
+	return buildSessionTimeSeriesInternal(context.Background(), nil, sess, width, hostCores, nil, true)
 }
 
-func buildSessionTimeSeriesInternal(ctx context.Context, tr *UsageTracker, sess LinkedSession, width int, hostCores float64, hostMem int64, knownPeers []string, cacheOnly bool) (TuiSessionSeries, bool) {
-	_ = hostMem // reserved for future memory-ceiling scaling
+func buildSessionTimeSeriesInternal(ctx context.Context, tr *UsageTracker, sess LinkedSession, width int, hostCores float64, knownPeers []string, cacheOnly bool) (TuiSessionSeries, bool) {
 	if width <= 0 {
 		width = 80
 	}
@@ -1474,15 +1472,10 @@ func sessionViewEffectiveCollapsed(sess LinkedSession, st *TuiSessionViewState) 
 }
 
 // BuildSessionTreeItems builds the complete, unlimited hierarchical explorer
-// list of EVERY subagent and EVERY linked coord job in sess (all branches
-// expanded), filtered by filterMode ("all" / "subagents" / "jobs") and sorted
-// by sortMode ("cost" / "tokens" / "recent").
-func BuildSessionTreeItems(sess LinkedSession, filterMode string, sortMode string) []TuiSessionTreeItem {
-	return BuildSessionTreeItemsWithCollapse(sess, filterMode, sortMode, nil)
-}
-
 // BuildSessionTreeItemsWithCollapse builds the collapsible hierarchical tree
-// of root-session CoordJobs, Subagents, and nested Subagent CoordJobs.
+// of root-session CoordJobs, Subagents, and nested Subagent CoordJobs,
+// filtered by filterMode ("all" / "subagents" / "jobs") and sorted by
+// sortMode ("cost" / "tokens" / "recent").
 func BuildSessionTreeItemsWithCollapse(sess LinkedSession, filterMode string, sortMode string, collapsed map[string]bool) []TuiSessionTreeItem {
 	assoc := AssociateSessionJobsToSubagents(sess)
 	return buildSessionTreeItemsWithAssoc(sess, assoc, filterMode, sortMode, collapsed)
@@ -1507,14 +1500,10 @@ func buildSessionTreeItemsWithAssoc(sess LinkedSession, assoc TuiSubagentJobMap,
 		return items
 	}
 
-	// Jobs-only or OOM-only flat list (never hides jobs behind collapsed subagents).
-	if filter == "jobs" || filter == "oom" {
+	// Jobs-only flat list (never hides jobs behind collapsed subagents).
+	if filter == "jobs" {
 		items := make([]TuiSessionTreeItem, 0, len(sess.CoordJobs))
 		for i, jb := range sess.CoordJobs {
-			state := sessionJobState(jb)
-			if filter == "oom" && state == "DONE" {
-				continue
-			}
 			owner := assoc.JobOwner[linkedCoordJobKey(jb, i)]
 			items = append(items, sessionViewMakeJobItem(jb, sess.LastTS, 0, owner))
 		}
@@ -4634,28 +4623,32 @@ func (m *tuiModel) refreshActiveSessionFromSnap() {
 	}
 }
 
+func redactLinkedCoordJob(jb LinkedCoordJob, r *tuiPrivacyRedactor) LinkedCoordJob {
+	if jb.ExitCode != nil {
+		c := *jb.ExitCode
+		jb.ExitCode = &c
+	}
+	if jb.Host != "" {
+		jb.Host = r.host(jb.Host)
+	}
+	jb.Agent = r.agentName(jb.Agent)
+	jb.Repo = r.repo(jb.Repo)
+	if jb.Label != "" {
+		jb.Label = r.alias("job", jb.Label)
+	}
+	if r.level >= 2 && jb.ID != "" {
+		jb.ID = strings.ToUpper(r.alias("j", jb.ID))
+	}
+	return jb
+}
+
 func redactLinkedCoordJobs(jobs []LinkedCoordJob, r *tuiPrivacyRedactor) []LinkedCoordJob {
 	if r == nil || r.level <= 0 || len(jobs) == 0 {
 		return jobs
 	}
 	out := make([]LinkedCoordJob, len(jobs))
 	for i, jb := range jobs {
-		if jb.ExitCode != nil {
-			c := *jb.ExitCode
-			jb.ExitCode = &c
-		}
-		if jb.Host != "" {
-			jb.Host = r.host(jb.Host)
-		}
-		jb.Agent = r.agentName(jb.Agent)
-		jb.Repo = r.repo(jb.Repo)
-		if jb.Label != "" {
-			jb.Label = r.alias("job", jb.Label)
-		}
-		if r.level >= 2 && jb.ID != "" {
-			jb.ID = strings.ToUpper(r.alias("j", jb.ID))
-		}
-		out[i] = jb
+		out[i] = redactLinkedCoordJob(jb, r)
 	}
 	return out
 }
@@ -4696,15 +4689,7 @@ func redactSessionTreeItems(items []TuiSessionTreeItem, r *tuiPrivacyRedactor) [
 				it.ID = strings.ToUpper(r.alias("j", it.ID))
 			}
 			if it.CoordJob != nil {
-				jb := *it.CoordJob
-				jb.Agent = r.agentName(jb.Agent)
-				jb.Repo = r.repo(jb.Repo)
-				if jb.Label != "" {
-					jb.Label = r.alias("job", jb.Label)
-				}
-				if r.level >= 2 && jb.ID != "" {
-					jb.ID = strings.ToUpper(r.alias("j", jb.ID))
-				}
+				jb := redactLinkedCoordJob(*it.CoordJob, r)
 				it.CoordJob = &jb
 			}
 		}

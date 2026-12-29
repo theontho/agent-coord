@@ -1205,10 +1205,7 @@ func parseAmpThread(thread *ampThread, fallbackTS int64, ctx *ParseCtx, prices *
 				if contains(ctx.LastIDs, eid) {
 					continue
 				}
-				ctx.LastIDs = append(ctx.LastIDs, eid)
-				if len(ctx.LastIDs) > 32 {
-					ctx.LastIDs = ctx.LastIDs[len(ctx.LastIDs)-32:]
-				}
+				ctx.LastIDs = appendLastID(ctx.LastIDs, eid, 32)
 			}
 
 			var cacheW, cacheR int64
@@ -1246,10 +1243,7 @@ func parseAmpThread(thread *ampThread, fallbackTS int64, ctx *ParseCtx, prices *
 			if contains(ctx.LastIDs, mid) {
 				continue
 			}
-			ctx.LastIDs = append(ctx.LastIDs, mid)
-			if len(ctx.LastIDs) > 32 {
-				ctx.LastIDs = ctx.LastIDs[len(ctx.LastIDs)-32:]
-			}
+			ctx.LastIDs = appendLastID(ctx.LastIDs, mid, 32)
 		}
 		model := firstNonEmpty(strings.TrimSpace(msg.Usage.Model), strings.TrimSpace(msg.Model))
 		us := buildAmpTokenUsage(

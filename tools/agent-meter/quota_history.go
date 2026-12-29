@@ -245,23 +245,42 @@ func acquireQuotaHistoryFileLock(path string) (func(), error) {
 	lockPath := path + ".lock"
 	deadline := time.Now().Add(2 * time.Second)
 	for {
-		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-		if err == nil {
-			_, _ = fmt.Fprintf(f, "%d %d\n", os.Getpid(), time.Now().Unix())
-			_ = f.Close()
-			return func() { _ = os.Remove(lockPath) }, nil
-		}
-		if !os.IsExist(err) {
+		f, err := os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE, 0o600)
+		if err != nil {
 			return nil, err
 		}
-		if info, statErr := os.Stat(lockPath); statErr == nil && time.Since(info.ModTime()) > 30*time.Second {
-			_ = os.Remove(lockPath)
+		held, lockErr := tryLockFile(f)
+		if lockErr != nil {
+			_ = f.Close()
+			if !held {
+				return nil, lockErr
+			}
+			if time.Now().After(deadline) {
+				return nil, fmt.Errorf("timeout acquiring quota history lock %s", lockPath)
+			}
+			time.Sleep(5 * time.Millisecond)
 			continue
 		}
-		if time.Now().After(deadline) {
-			return nil, fmt.Errorf("timeout acquiring quota history lock %s", lockPath)
+		if !windows {
+			fi1, err1 := f.Stat()
+			fi2, err2 := os.Stat(lockPath)
+			if err1 != nil || err2 != nil || !os.SameFile(fi1, fi2) {
+				_ = f.Close()
+				if time.Now().After(deadline) {
+					return nil, fmt.Errorf("timeout acquiring quota history lock %s", lockPath)
+				}
+				continue
+			}
 		}
-		time.Sleep(5 * time.Millisecond)
+		return func() {
+			if !windows {
+				_ = os.Remove(lockPath)
+				_ = f.Close()
+				return
+			}
+			_ = f.Close()
+			_ = os.Remove(lockPath)
+		}, nil
 	}
 }
 

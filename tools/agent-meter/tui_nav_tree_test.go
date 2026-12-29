@@ -248,7 +248,7 @@ func TestSessionTree_HierarchicalConnectorsFoldAndExpandAll(t *testing.T) {
 	}
 
 	// Default expanded (2 nested jobs <= 20): sub-worker-1 -> [L202, L201], sub-worker-2, L203 (root).
-	items := BuildSessionTreeItems(sess, "all", "cost")
+	items := BuildSessionTreeItemsWithCollapse(sess, "all", "cost", nil)
 	if len(items) != 5 {
 		t.Fatalf("expected 5 tree items (2 subs + 2 nested jobs + 1 root job), got %d: %+v", len(items), items)
 	}

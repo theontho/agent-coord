@@ -208,7 +208,7 @@ func TestPrivacyAlertDetailHidesLocksAndHolders(t *testing.T) {
 		status: map[string]any{"locks": map[string]any{"studio-vm": map[string]any{"agent": "worktree-a", "reason": "x"}}},
 		alerts: []TuiAlertItem{{Kind: "long-wait", Subject: "L3", Detail: "waiting 12 min: studio-vm is held by worktree-a; my-studio-vm is free"}},
 	}
-	red, _ := tuiRedactSnapshot(snap, 1, "agent")
+	red, _ := tuiRedactSnapshotWithPeers(snap, 1, "agent", nil)
 	if got := red.alerts[0].Detail; got != "waiting 12 min: lock-1 is held by agent-1; my-studio-vm is free" {
 		t.Fatalf("detail = %q", got)
 	}

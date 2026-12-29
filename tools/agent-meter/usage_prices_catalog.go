@@ -14,7 +14,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"math"
 	"net/http"
 	"os"
@@ -71,13 +70,7 @@ type PriceCatalogCache struct {
 }
 
 func defaultPriceCatalogHTTPDo(req *http.Request) (int, []byte, error) {
-	resp, err := authHTTPClient.Do(req)
-	if err != nil {
-		return 0, nil, err
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, priceCatalogMaxBytes))
-	return resp.StatusCode, body, err
+	return authHTTPDoLimit(req, priceCatalogMaxBytes)
 }
 
 func readPriceCatalogCache(path string) (*PriceCatalogCache, bool) {

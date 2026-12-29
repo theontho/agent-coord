@@ -418,15 +418,15 @@ func Test10WHW3_RemoteBedside_NegativeCacheBackoffRecoveryAndBadConditions(t *te
 		ID: "L501", Host: "offline-peer", State: "DONE",
 		StartTS: curTime.Unix() - 300, EndTS: curTime.Unix() - 60, WallSec: 240,
 	}
-	_ = FetchJobTimeSeriesWithPeers(context.Background(), job, 80, 0, 0, peers)
-	_ = FetchJobTimeSeriesWithPeers(context.Background(), job, 80, 0, 0, peers)
+	_ = FetchJobTimeSeriesWithPeers(context.Background(), job, 80, 0, peers)
+	_ = FetchJobTimeSeriesWithPeers(context.Background(), job, 80, 0, peers)
 	if calls.Load() != 2 {
 		t.Fatalf("context.Canceled must not be cached; want 2 dials, got %d", calls.Load())
 	}
 
 	// 2. Real offline failure caches for 30s across different jobs on the same peer.
 	mode.Store(0)
-	ser1 := FetchJobTimeSeriesWithPeers(context.Background(), job, 80, 0, 0, peers)
+	ser1 := FetchJobTimeSeriesWithPeers(context.Background(), job, 80, 0, peers)
 	if !ser1.Loaded || !strings.Contains(ser1.Err, "connection refused") || ser1.SSHTarget != "mac@offline-peer.ts.net" {
 		t.Fatalf("unexpected initial offline job series: %+v", ser1)
 	}
@@ -436,7 +436,7 @@ func Test10WHW3_RemoteBedside_NegativeCacheBackoffRecoveryAndBadConditions(t *te
 	for i := 0; i < 15; i++ {
 		otherJob := job
 		otherJob.ID = fmt.Sprintf("L5%02d", i+2)
-		ser := FetchJobTimeSeriesWithPeers(context.Background(), otherJob, 80, 0, 0, peers)
+		ser := FetchJobTimeSeriesWithPeers(context.Background(), otherJob, 80, 0, peers)
 		if !ser.Loaded || !strings.Contains(ser.Err, "connection refused") || ser.SSHTarget != "mac@offline-peer.ts.net" {
 			t.Fatalf("negative cache hit %d returned unexpected series: %+v", i, ser)
 		}
@@ -468,7 +468,7 @@ func Test10WHW3_RemoteBedside_NegativeCacheBackoffRecoveryAndBadConditions(t *te
 	// 4. invalidateRemoteBedsideCache (e.g. pressing `r`) immediately clears backoff and allows recovery.
 	mode.Store(2)
 	invalidateRemoteBedsideCache("offline-peer", "job", job.ID)
-	recovered := FetchJobTimeSeriesWithPeers(context.Background(), job, 80, 0, 0, peers)
+	recovered := FetchJobTimeSeriesWithPeers(context.Background(), job, 80, 0, peers)
 	if !recovered.Loaded || recovered.Err != "" || !near(recovered.CPUMax, 4.0) {
 		t.Fatalf("expected immediate recovery after invalidateRemoteBedsideCache, got %+v", recovered)
 	}
@@ -497,12 +497,12 @@ func Test10WHW3_RemoteBedside_NegativeCacheBackoffRecoveryAndBadConditions(t *te
 	jobIP2 := job
 	jobIP2.Host = "100.64.0.2"
 	jobIP2.ID = "LIP2"
-	_ = FetchJobTimeSeriesWithPeers(context.Background(), jobIP2, 80, 0, 0, peers)
+	_ = FetchJobTimeSeriesWithPeers(context.Background(), jobIP2, 80, 0, peers)
 	mode.Store(2)
 	jobIP3 := job
 	jobIP3.Host = "100.64.0.3"
 	jobIP3.ID = "LIP3"
-	serIP3 := FetchJobTimeSeriesWithPeers(context.Background(), jobIP3, 80, 0, 0, peers)
+	serIP3 := FetchJobTimeSeriesWithPeers(context.Background(), jobIP3, 80, 0, peers)
 	if !serIP3.Loaded || serIP3.Err != "" || !near(serIP3.CPUMax, 4.0) {
 		t.Fatalf("100.64.0.2 negative cache must not affect 100.64.0.3: %+v", serIP3)
 	}
@@ -518,7 +518,7 @@ func Test10WHW3_RemoteBedside_NegativeCacheBackoffRecoveryAndBadConditions(t *te
 			for k := 0; k < 25; k++ {
 				j := job
 				j.ID = fmt.Sprintf("LRACE-%d-%d", id, k)
-				got := FetchJobTimeSeriesWithPeers(context.Background(), j, 80, 0, 0, peers)
+				got := FetchJobTimeSeriesWithPeers(context.Background(), j, 80, 0, peers)
 				if !got.Loaded || got.Err == "" {
 					t.Errorf("concurrent offline lookup missing error: %+v", got)
 					return
@@ -558,10 +558,10 @@ func Test10WHW3_RemoteBedside_NegativeCacheBackoffRecoveryAndBadConditions(t *te
 
 	// 8a. Direct context.DeadlineExceeded error is not cached (Job + Session).
 	mode.Store(1)
-	_ = FetchJobTimeSeriesWithPeers(context.Background(), job, 80, 0, 0, peers)
+	_ = FetchJobTimeSeriesWithPeers(context.Background(), job, 80, 0, peers)
 	_ = BuildSessionTimeSeriesWithPeers(context.Background(), nil, sess, 80, 0, 0, peers)
 	mode.Store(2)
-	jHealthy := FetchJobTimeSeriesWithPeers(context.Background(), job, 80, 0, 0, peers)
+	jHealthy := FetchJobTimeSeriesWithPeers(context.Background(), job, 80, 0, peers)
 	sHealthy := BuildSessionTimeSeriesWithPeers(context.Background(), nil, sess, 80, 0, 0, peers)
 	if jHealthy.Err != "" || !near(jHealthy.CPUMax, 4.0) || sHealthy.HostErr != "" || !sHealthy.HasHostTelemetry {
 		t.Fatalf("direct DeadlineExceeded poisoned cache: job=%+v sess=%+v", jHealthy, sHealthy)
@@ -572,13 +572,13 @@ func Test10WHW3_RemoteBedside_NegativeCacheBackoffRecoveryAndBadConditions(t *te
 	returnFormattedTimeout.Store(true)
 	expiredCtx, cancelExpired := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 	defer cancelExpired()
-	jExp := FetchJobTimeSeriesWithPeers(expiredCtx, job, 80, 0, 0, peers)
+	jExp := FetchJobTimeSeriesWithPeers(expiredCtx, job, 80, 0, peers)
 	sExp := BuildSessionTimeSeriesWithPeers(expiredCtx, nil, sess, 80, 0, 0, peers)
 	if jExp.Err == "" || sExp.HostErr == "" {
 		t.Fatalf("expected timeout error on expired ctx: job=%+v sess=%+v", jExp, sExp)
 	}
 	mode.Store(2)
-	jFresh := FetchJobTimeSeriesWithPeers(context.Background(), job, 80, 0, 0, peers)
+	jFresh := FetchJobTimeSeriesWithPeers(context.Background(), job, 80, 0, peers)
 	sFresh := BuildSessionTimeSeriesWithPeers(context.Background(), nil, sess, 80, 0, 0, peers)
 	if jFresh.Err != "" || !near(jFresh.CPUMax, 4.0) || sFresh.HostErr != "" || !sFresh.HasHostTelemetry {
 		t.Fatalf("expired caller deadline poisoned cache: job=%+v sess=%+v", jFresh, sFresh)

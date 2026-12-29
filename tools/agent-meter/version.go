@@ -624,23 +624,6 @@ func formatDevBarSpec(spec string, now time.Time, loc *time.Location, maxWidth i
 	return s
 }
 
-// devBuildBarTextAt returns the formatted dev-bar label for the given reference
-// time, timezone, and optional max display width (0 for unbounded), or "" for
-// release builds.
-func devBuildBarTextAt(now time.Time, loc *time.Location, maxWidth int) string {
-	info, ok := currentDevBuildInfo()
-	if !ok {
-		return ""
-	}
-	return formatDevBuildBar(info, now, loc, maxWidth)
-}
-
-// devBuildBarText returns the label shown inside the TUI's top yellow dev bar
-// in local time with build age, or "" for release builds.
-func devBuildBarText() string {
-	return devBuildBarTextAt(time.Now(), time.Local, 0)
-}
-
 func versionString() string {
 	tag := strings.TrimSpace(buildTag)
 	commit := strings.TrimSpace(buildCommit)

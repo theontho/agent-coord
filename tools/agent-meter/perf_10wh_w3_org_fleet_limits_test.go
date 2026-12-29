@@ -627,7 +627,7 @@ func Test10WHW3_LimitsCLI_ServeSocketAndFallbacks(t *testing.T) {
 	// 1. Daemon hook via callFn serves limits when !a.Local.
 	t.Run("CallFnHook", func(t *testing.T) {
 		var called atomic.Int32
-		setConst(t, &callFn, func(req map[string]any, sock string, _ float64, _ bool) (map[string]any, error) {
+		setConst(t, &callFn, func(req map[string]any, sock string, _ float64) (map[string]any, error) {
 			called.Add(1)
 			assertEq(t, str(req["op"]), "limits")
 			return map[string]any{
@@ -652,7 +652,7 @@ func Test10WHW3_LimitsCLI_ServeSocketAndFallbacks(t *testing.T) {
 	// 2. --local bypasses daemon hook and reads local usage.json.
 	t.Run("LocalFlagBypassesDaemon", func(t *testing.T) {
 		var called atomic.Int32
-		setConst(t, &callFn, func(map[string]any, string, float64, bool) (map[string]any, error) {
+		setConst(t, &callFn, func(map[string]any, string, float64) (map[string]any, error) {
 			called.Add(1)
 			return nil, errors.New("should not be called")
 		})
@@ -683,7 +683,7 @@ func Test10WHW3_LimitsCLI_ServeSocketAndFallbacks(t *testing.T) {
 		{"MismatchedVersion", map[string]any{"service": "agent-meter", "version": "0.0.0-stale", "limits": map[string]LocalLimit{"codex|5h": {Plan: "stale"}}}, nil},
 	} {
 		t.Run("Fallback_"+tc.name, func(t *testing.T) {
-			setConst(t, &callFn, func(map[string]any, string, float64, bool) (map[string]any, error) {
+			setConst(t, &callFn, func(map[string]any, string, float64) (map[string]any, error) {
 				return tc.resp, tc.err
 			})
 			outBuf, errBuf := captureOutput(t)
@@ -701,7 +701,7 @@ func Test10WHW3_LimitsCLI_ServeSocketAndFallbacks(t *testing.T) {
 	// 3b. --refresh bypasses cached daemon socket just like usage --refresh.
 	t.Run("RefreshFlagBypassesDaemon", func(t *testing.T) {
 		var called atomic.Int32
-		setConst(t, &callFn, func(map[string]any, string, float64, bool) (map[string]any, error) {
+		setConst(t, &callFn, func(map[string]any, string, float64) (map[string]any, error) {
 			called.Add(1)
 			return nil, errors.New("should not be called")
 		})
@@ -719,7 +719,7 @@ func Test10WHW3_LimitsCLI_ServeSocketAndFallbacks(t *testing.T) {
 
 	// 4. Empty limits from daemon formats identically to local empty limits `{}`.
 	t.Run("DaemonEmptyLimits", func(t *testing.T) {
-		setConst(t, &callFn, func(map[string]any, string, float64, bool) (map[string]any, error) {
+		setConst(t, &callFn, func(map[string]any, string, float64) (map[string]any, error) {
 			return map[string]any{"limits": map[string]LocalLimit{}}, nil
 		})
 		outBuf, _ := captureOutput(t)

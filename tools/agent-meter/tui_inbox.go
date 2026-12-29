@@ -447,12 +447,6 @@ func parseInboxReply(rep map[string]any, hostLabel string) []TuiInboxMessage {
 	return msgs
 }
 
-// parseFleetInboxJSON parses the "inbox" section of a fleet remote payload.
-func parseFleetInboxJSON(raw json.RawMessage, host string) []TuiInboxMessage {
-	msgs, _ := parseFleetInboxJSONWithErr(raw, host)
-	return msgs
-}
-
 // parseFleetInboxJSONWithErr parses the "inbox" section of a fleet remote
 // payload and reports a non-empty error string when the section was missing,
 // null (e.g. legacy peer or failed command), or returned a coordinator error.
@@ -597,13 +591,6 @@ func combineActiveAndHistoryAlerts(active []TuiAlertItem, history []TuiAlertItem
 	return out
 }
 
-// parseFleetAlertsJSON parses the "alerts" section (JSON array or NDJSON) plus
-// active alerts from payload.Status for one fleet host.
-func parseFleetAlertsJSON(raw json.RawMessage, status map[string]any, host string) []TuiAlertItem {
-	als, _ := parseFleetAlertsJSONWithErr(raw, status, host)
-	return als
-}
-
 // parseFleetAlertsJSONWithErr parses the "alerts" section plus active alerts
 // from payload.Status, returning an error string when alert history (or both
 // status and alert history) could not be collected on the remote host.
@@ -661,7 +648,7 @@ func collectLocalInboxAndAlerts(sinceSec float64, status map[string]any, now int
 		"peek":     true,
 		"everyone": true,
 		"all":      true,
-	}, "", 0, false)
+	}, "", 0)
 	if err != nil {
 		inboxErr = err.Error()
 	} else {
@@ -673,7 +660,7 @@ func collectLocalInboxAndAlerts(sinceSec float64, status map[string]any, now int
 	if status == nil {
 		if inboxErr != "" {
 			alertsErr = inboxErr
-		} else if st, serr := callFn(map[string]any{"op": "status"}, "", 0, false); serr != nil {
+		} else if st, serr := callFn(map[string]any{"op": "status"}, "", 0); serr != nil {
 			alertsErr = serr.Error()
 		} else if st != nil {
 			active = extractActiveAlertsFromStatus(st, shortLocal)
@@ -703,7 +690,7 @@ func defaultTuiSendInbox(sender, to, text string) error {
 		"cwd":   cwd(),
 		"to":    to,
 		"text":  text,
-	}, "", 2, false)
+	}, "", 2)
 	return err
 }
 
@@ -719,11 +706,16 @@ func defaultTuiSendInboxToHost(targetHost, sender, to, text string) error {
 	if sender == "" {
 		sender = defaultAgent()
 	}
-	script := fmt.Sprintf(`PATH="$HOME/.local/bin:$PATH"; agent-coord --as %s send --to %s -- %s`,
+	posixScript := fmt.Sprintf(`PATH="$HOME/.local/bin:$PATH"; agent-coord --as %s send --to %s -- %s`,
 		sshQuote(sender), sshQuote(to), sshQuote(text))
+	psScript := encodePowerShellCommand(psRunCommandScript(
+		[]string{"agent-coord"},
+		[]string{"--as", sender, "send", "--to", to, "--", text},
+		"agent-coord not found",
+	))
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
-	_, err := fleetSSHRunFn(ctx, targetHost, script)
+	_, err := runFleetPeerScript(ctx, targetHost, posixScript, psScript)
 	return err
 }
 
@@ -1789,7 +1781,7 @@ func (m *tuiModel) renderInboxBlocks(width, height int, pal tuiPalette) []tuiVBl
 			for i := 0; i < maxAlerts; i++ {
 				al := alerts[i]
 				tmStr := localTime(al.Time, "01-02 15:04")
-				if age := m.formatInboxAge(al.Time); age != "" && age != "-" && timeW >= 11 {
+				if age := m.formatInboxAge(al.Time); age != "" && age != "-" {
 					tmStr = truncateRunes(localTime(al.Time, "15:04")+" "+age, timeW)
 				}
 				stLbl, stClr := "RAISED", pal.yellow

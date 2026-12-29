@@ -19,7 +19,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -38,7 +37,7 @@ const (
 var (
 	openCodeGoKeyEndpoint   = openCodeGoKeyUsageEndpoint
 	openCodeGoOAuthEndpoint = openCodeGoOAuthUsageEndpoint
-	quotaOpenCodeGoHTTPDo   = defaultOpenCodeGoHTTPDo
+	quotaOpenCodeGoHTTPDo   = authHTTPDo256K
 )
 
 // openCodeGoCredential is one local OpenCode Go credential candidate. Token is
@@ -50,16 +49,6 @@ type openCodeGoCredential struct {
 	ExpiresAtMS int64
 	Account     string
 	Origin      string // env name, credential-db, or auth-file
-}
-
-func defaultOpenCodeGoHTTPDo(req *http.Request) (int, []byte, error) {
-	resp, err := authHTTPClient.Do(req)
-	if err != nil {
-		return 0, nil, err
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
-	return resp.StatusCode, body, err
 }
 
 // openCodeGoDataDir resolves the OpenCode data directory (which holds
@@ -215,53 +204,29 @@ func parseOpenCodeGoCredentialValue(raw []byte) (openCodeGoCredential, bool) {
 }
 
 func readOpenCodeGoDBCredential(dataDir, integrationID string) (openCodeGoCredential, bool) {
-	sql := "SELECT value FROM credential WHERE integration_id = '" + integrationID +
-		"' AND COALESCE(active, 1) != 0 ORDER BY COALESCE(active, 1) DESC, time_updated DESC LIMIT 1;"
+	var out openCodeGoCredential
+	var matched bool
 	for _, dbPath := range openCodeGoDBPaths(dataDir) {
 		info, err := os.Stat(dbPath)
 		if err != nil || info.IsDir() {
 			continue
 		}
-		raw, err := runCursorSQLite(dbPath, sql)
-		if err != nil {
-			continue
-		}
-		for _, row := range splitSQLiteASCII(raw) {
-			if len(row) < 1 {
-				continue
-			}
-			val := strings.TrimSpace(row[0])
-			if val == "" {
-				continue
-			}
-			if cred, ok := parseOpenCodeGoCredentialValue([]byte(val)); ok {
+		if queryOpenCodeCredentialDB(dbPath, integrationID, func(val []byte) bool {
+			if cred, ok := parseOpenCodeGoCredentialValue(val); ok {
 				cred.Origin = "credential-db"
-				return cred, true
+				out, matched = cred, true
+				return true
 			}
+			return false
+		}) && matched {
+			return out, true
 		}
 	}
 	return openCodeGoCredential{}, false
 }
 
 func readOpenCodeGoAuthFileCredential(dataDir, integrationID string) (openCodeGoCredential, bool) {
-	data, err := os.ReadFile(filepath.Join(dataDir, "auth.json"))
-	if err != nil {
-		return openCodeGoCredential{}, false
-	}
-	var entries map[string]json.RawMessage
-	if json.Unmarshal(data, &entries) != nil {
-		return openCodeGoCredential{}, false
-	}
-	raw, ok := entries[integrationID]
-	if !ok {
-		// Legacy keys may carry a trailing slash.
-		for k, v := range entries {
-			if strings.TrimRight(k, "/") == integrationID {
-				raw, ok = v, true
-				break
-			}
-		}
-	}
+	raw, ok := readOpenCodeAuthJSONEntry(filepath.Join(dataDir, "auth.json"), integrationID, false)
 	if !ok {
 		return openCodeGoCredential{}, false
 	}

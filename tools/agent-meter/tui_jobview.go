@@ -84,57 +84,24 @@ type TuiJobSeries struct {
 	EndTS       int64
 }
 
-// jobViewRGB is an sRGB color triplet used by the pluggable Braille graph
-// gradient renderer.
-type jobViewRGB [3]uint8
-
-// jobViewGradStop is one vertical color stop (At in [0, 1], bottom -> top).
-type jobViewGradStop struct {
-	At    float64
-	Color jobViewRGB
-}
+// jobViewRGB / jobViewGradStop removed: use tui_braille.go's tuiGrad directly.
 
 var (
 	// jobViewHistoryQueryFn is injectable for deterministic unit tests.
 	jobViewHistoryQueryFn = QueryBedsideHistoryOnce
 
 	// jobBrailleRenderFn renders a 2x4 Braille vertical-gradient area graph.
-	// Parent wiring may swap this to tui_braille.go's RenderBrailleGraph.
-	jobBrailleRenderFn = jobViewRenderBrailleGraph
+	jobBrailleRenderFn = func(values []float64, maxVal float64, width, height int, grad tuiGrad, pal tuiPalette) []string {
+		return RenderBrailleGraph(values, maxVal, width, height, grad, pal.color)
+	}
 
 	// jobSectionRuleFn renders a bedside-style horizontal section divider:
 	//   ── left ───────── right ──
-	// Parent wiring may swap this to tui_braille.go's tuiSectionRule.
-	jobSectionRuleFn = jobViewSectionRule
-
-	// jobNiceTopFn rounds a raw maximum up to a clean axis ceiling.
-	// Parent wiring may swap this to tui_braille.go's tuiNiceTop.
-	jobNiceTopFn = jobViewNiceTop
-
-	// Bedside-inspired vertical gradients (bottom -> top).
-	jobViewGradCPU = []jobViewGradStop{
-		{0.0, jobViewRGB{80, 227, 164}},  // mint
-		{0.55, jobViewRGB{246, 196, 83}}, // gold
-		{1.0, jobViewRGB{255, 107, 107}}, // coral
-	}
-	jobViewGradMem = []jobViewGradStop{
-		{0.0, jobViewRGB{244, 143, 177}}, // rose
-		{1.0, jobViewRGB{255, 64, 129}},  // hot-pink
-	}
-	jobViewGradPower = []jobViewGradStop{
-		{0.0, jobViewRGB{100, 181, 246}}, // blue
-		{1.0, jobViewRGB{179, 136, 255}}, // lavender
-	}
-	jobViewGradGPU = []jobViewGradStop{
-		{0.0, jobViewRGB{38, 198, 218}}, // teal
-		{1.0, jobViewRGB{171, 71, 188}}, // violet
+	jobSectionRuleFn = func(left, right string, width int, pal tuiPalette) string {
+		return tuiSectionRule(left, right, width, pal.color)
 	}
 )
 
-// LoadRecentJobsForTUI loads completed jobs from agent-coord's job/history
-// store over the last sinceSec seconds, optionally enriches them read-only
-// with bedside's monthly jobs/*.jsonl files (silently ignoring missing dirs),
-// sorts newest-first by EndTS, and caps the result at limit (if limit > 0).
 // TuiPowerTotals holds untruncated window-wide job electricity totals computed
 // before capping recentJobs for display (50 local / 100 fleet).
 type TuiPowerTotals struct {
@@ -1079,11 +1046,6 @@ func jobViewSummaryFromBedside(b *BedsideJobRecord) TuiJobSummary {
 	return s
 }
 
-func LoadRecentJobsForTUI(sinceSec float64, limit int, bedsideDir string, now int64) []TuiJobSummary {
-	jobs, _ := LoadRecentJobsForTUIWithTotals(sinceSec, limit, bedsideDir, now)
-	return jobs
-}
-
 func LoadRecentJobsForTUIWithTotals(sinceSec float64, limit int, bedsideDir string, now int64) ([]TuiJobSummary, TuiPowerTotals) {
 	if now <= 0 {
 		now = int64(nowFn())
@@ -1473,30 +1435,29 @@ func JobSummaryFromActiveLease(lease map[string]any, now int64) TuiJobSummary {
 
 // FetchJobTimeSeries queries bedside Protocol 4 history over [job.StartTS, job.EndTS+1]
 // and decodes CPU, memory, power, and optional GPU series for full-screen graphing.
-func FetchJobTimeSeries(ctx context.Context, job TuiJobSummary, targetCols int, hostCores float64, hostMemBytes int64) TuiJobSeries {
-	return FetchJobTimeSeriesWithPeers(ctx, job, targetCols, hostCores, hostMemBytes, nil)
+func FetchJobTimeSeries(ctx context.Context, job TuiJobSummary, targetCols int, hostCores float64) TuiJobSeries {
+	return FetchJobTimeSeriesWithPeers(ctx, job, targetCols, hostCores, nil)
 }
 
 // FetchJobTimeSeriesWithPeers queries local or remote (encrypted+authenticated
 // `ssh ... bedside connect --stdio`) bedside Protocol 4 history over
 // [job.StartTS, job.EndTS+1], using knownPeers for short-host -> SSH target
 // resolution and an in-memory TTL cache for instant round-trip navigation.
-func FetchJobTimeSeriesWithPeers(ctx context.Context, job TuiJobSummary, targetCols int, hostCores float64, hostMemBytes int64, knownPeers []string) TuiJobSeries {
-	s, _ := fetchJobTimeSeriesInternal(ctx, job, targetCols, hostCores, hostMemBytes, knownPeers, false)
+func FetchJobTimeSeriesWithPeers(ctx context.Context, job TuiJobSummary, targetCols int, hostCores float64, knownPeers []string) TuiJobSeries {
+	s, _ := fetchJobTimeSeriesInternal(ctx, job, targetCols, hostCores, knownPeers, false)
 	return s
 }
 
 // tryCachedRemoteJobTimeSeries serves a remote job's telemetry strictly from
 // the in-memory cache with a single lookup and is guaranteed never to dial SSH.
-func tryCachedRemoteJobTimeSeries(job TuiJobSummary, targetCols int, hostCores float64, hostMemBytes int64) (TuiJobSeries, bool) {
+func tryCachedRemoteJobTimeSeries(job TuiJobSummary, targetCols int, hostCores float64) (TuiJobSeries, bool) {
 	if job.Host == "" || isLocalFleetTarget(job.Host) {
 		return TuiJobSeries{}, false
 	}
-	return fetchJobTimeSeriesInternal(context.Background(), job, targetCols, hostCores, hostMemBytes, nil, true)
+	return fetchJobTimeSeriesInternal(context.Background(), job, targetCols, hostCores, nil, true)
 }
 
-func fetchJobTimeSeriesInternal(ctx context.Context, job TuiJobSummary, targetCols int, hostCores float64, hostMemBytes int64, knownPeers []string, cacheOnly bool) (TuiJobSeries, bool) {
-	_ = hostMemBytes // reserved for future host-memory ceiling normalization
+func fetchJobTimeSeriesInternal(ctx context.Context, job TuiJobSummary, targetCols int, hostCores float64, knownPeers []string, cacheOnly bool) (TuiJobSeries, bool) {
 	out := TuiJobSeries{
 		JobID:  job.ID,
 		Host:   shortFleetHost(job.Host),
@@ -2510,7 +2471,7 @@ func (c *tuiJobViewCache) rebuildMidCache(job TuiJobSummary, series *TuiJobSerie
 	if series.Err == "" {
 		if len(series.CPUCores) > 0 {
 			if series.CPUIsPct {
-				top := jobNiceTopFn(math.Max(series.CPUMax, 1))
+				top := tuiNiceTop(math.Max(series.CPUMax, 1))
 				if series.CPUMax <= 100 && top > 100 {
 					top = 100
 				}
@@ -2519,12 +2480,11 @@ func (c *tuiJobViewCache) rebuildMidCache(job TuiJobSummary, series *TuiJobSerie
 					right:   fmt.Sprintf("max %.1f%% · top %s%%", series.CPUMax, jobViewFmtAxisNum(top)),
 					values:  series.CPUCores,
 					top:     top,
-					grad:    jobViewGradCPU,
 					tuiGrad: tuiGradCPU,
 				})
 			} else {
 				rawMax := math.Max(series.CPUMax, job.ResCores)
-				top := jobNiceTopFn(math.Max(rawMax, 0.5))
+				top := tuiNiceTop(math.Max(rawMax, 0.5))
 				right := fmt.Sprintf("max %.2f · top %s", series.CPUMax, jobViewFmtAxisNum(top))
 				if job.ResCores > 0 {
 					right = fmt.Sprintf("max %.2f · reserved %.1f · top %s", series.CPUMax, job.ResCores, jobViewFmtAxisNum(top))
@@ -2534,7 +2494,6 @@ func (c *tuiJobViewCache) rebuildMidCache(job TuiJobSummary, series *TuiJobSerie
 					right:   right,
 					values:  series.CPUCores,
 					top:     top,
-					grad:    jobViewGradCPU,
 					tuiGrad: tuiGradCPU,
 				})
 			}
@@ -2546,12 +2505,11 @@ func (c *tuiJobViewCache) rebuildMidCache(job TuiJobSummary, series *TuiJobSerie
 				right:   fmt.Sprintf("peak %s · top %s", jobViewFmtBytesFloat(series.MemMaxBytes), jobViewFmtBytesFloat(topBytes)),
 				values:  series.MemBytes,
 				top:     topBytes,
-				grad:    jobViewGradMem,
 				tuiGrad: tuiGradMem,
 			})
 		}
 		if len(series.PowerW) > 0 {
-			topW := jobNiceTopFn(math.Max(series.PowerMaxW, 1))
+			topW := tuiNiceTop(math.Max(series.PowerMaxW, 1))
 			right := fmt.Sprintf("max %.1fW · top %s", series.PowerMaxW, jobViewFmtAxisNum(topW))
 			if job.EnergyTotalWh > 0 {
 				right = fmt.Sprintf("max %.1fW · %.2fWh · top %s", series.PowerMaxW, job.EnergyTotalWh, jobViewFmtAxisNum(topW))
@@ -2561,12 +2519,11 @@ func (c *tuiJobViewCache) rebuildMidCache(job TuiJobSummary, series *TuiJobSerie
 				right:   right,
 				values:  series.PowerW,
 				top:     topW,
-				grad:    jobViewGradPower,
 				tuiGrad: tuiGradPower,
 			})
 		}
 		if len(series.GPUPct) > 0 && (len(series.PowerW) == 0 || midH >= 16) {
-			topG := jobNiceTopFn(math.Max(series.GPUMaxPct, 1))
+			topG := tuiNiceTop(math.Max(series.GPUMaxPct, 1))
 			if series.GPUMaxPct <= 100 && topG > 100 {
 				topG = 100
 			}
@@ -2575,7 +2532,6 @@ func (c *tuiJobViewCache) rebuildMidCache(job TuiJobSummary, series *TuiJobSerie
 				right:   fmt.Sprintf("max %.1f%% · top %s%%", series.GPUMaxPct, jobViewFmtAxisNum(topG)),
 				values:  series.GPUPct,
 				top:     topG,
-				grad:    jobViewGradGPU,
 				tuiGrad: tuiGradGPU,
 			})
 		}
@@ -2621,7 +2577,7 @@ func (c *tuiJobViewCache) rebuildMidCache(job TuiJobSummary, series *TuiJobSerie
 			c.midGraphTopRel = rowCount
 		}
 		grid := buildBrailleGrid(sp.values, sp.top, width, gH, sp.tuiGrad, pal.color)
-		rawIdle := jobBrailleRenderFn(sp.values, sp.top, width, gH, sp.grad, pal)
+		rawIdle := jobBrailleRenderFn(sp.values, sp.top, width, gH, sp.tuiGrad, pal)
 		idleFitted := make([]string, gH)
 		blank := strings.Repeat(" ", width)
 		for r := 0; r < gH; r++ {
@@ -2937,7 +2893,6 @@ type jobViewGraphSpec struct {
 	right   string
 	values  []float64
 	top     float64
-	grad    []jobViewGradStop
 	tuiGrad tuiGrad
 }
 
@@ -3727,237 +3682,6 @@ func jobViewRenderFooter(job TuiJobSummary, width, maxLines int, pal tuiPalette)
 	return out
 }
 
-// ---------------------------------------------------------------- Braille fallback & formatting helpers
-
-// jobViewRenderBrailleGraph is a self-contained 2x4 Braille vertical-gradient
-// area graph renderer used by default until wired to tui_braille.go.
-func jobViewRenderBrailleGraph(values []float64, maxVal float64, width, height int, grad []jobViewGradStop, pal tuiPalette) []string {
-	if height <= 0 {
-		return nil
-	}
-	if width <= 0 {
-		return make([]string, height)
-	}
-	if maxVal <= 0 {
-		for _, v := range values {
-			if v > maxVal {
-				maxVal = v
-			}
-		}
-		if maxVal <= 0 {
-			maxVal = 1
-		}
-	}
-
-	subCols := width * 2
-	subRows := height * 4
-	sampled := jobViewResampleSeries(values, subCols)
-
-	// Braille dot bits indexed by [subCol 0..1][subRowFromTop 0..3].
-	dotBits := [2][4]rune{
-		{0x01, 0x02, 0x04, 0x40},
-		{0x08, 0x10, 0x20, 0x80},
-	}
-
-	// Precompute filled sub-row count (0..subRows) for each horizontal sub-column.
-	filled := make([]int, subCols)
-	for x, v := range sampled {
-		if v <= 0 || math.IsNaN(v) || math.IsInf(v, 0) {
-			continue
-		}
-		frac := v / maxVal
-		if frac > 1 {
-			frac = 1
-		}
-		h := int(math.Round(frac * float64(subRows)))
-		if h == 0 {
-			h = 1 // keep non-zero activity visible on the baseline
-		}
-		if h > subRows {
-			h = subRows
-		}
-		filled[x] = h
-	}
-
-	lines := make([]string, height)
-	for row := 0; row < height; row++ {
-		var b strings.Builder
-		b.Grow(width * 4)
-		rowColor := ""
-		if pal.color && len(grad) > 0 {
-			// t=0 at bottom row, t=1 at top row.
-			t := 1.0
-			if height > 1 {
-				t = 1.0 - float64(row)/float64(height-1)
-			}
-			rgb := jobViewSampleGrad(grad, t)
-			rowColor = fmt.Sprintf("\x1b[38;2;%d;%d;%dm", rgb[0], rgb[1], rgb[2])
-			b.WriteString(rowColor)
-		}
-		for col := 0; col < width; col++ {
-			var mask rune
-			for dx := 0; dx < 2; dx++ {
-				fh := filled[col*2+dx]
-				if fh <= 0 {
-					continue
-				}
-				for dy := 0; dy < 4; dy++ {
-					// Sub-row index counted upward from the bottom of the graph.
-					globalSubFromTop := row*4 + dy
-					subFromBottom := subRows - 1 - globalSubFromTop
-					if subFromBottom < fh {
-						mask |= dotBits[dx][dy]
-					}
-				}
-			}
-			if mask == 0 {
-				b.WriteByte(' ')
-			} else {
-				b.WriteRune(0x2800 + mask)
-			}
-		}
-		if rowColor != "" {
-			b.WriteString(pal.reset)
-		}
-		lines[row] = b.String()
-	}
-	return lines
-}
-
-// jobViewResampleSeries resamples values into n horizontal sub-columns:
-// max-pooling when downsampling (preserving peaks) and linear interpolation
-// when upsampling (keeping short windows smooth).
-func jobViewResampleSeries(values []float64, n int) []float64 {
-	if n <= 0 {
-		return nil
-	}
-	out := make([]float64, n)
-	m := len(values)
-	if m == 0 {
-		return out
-	}
-	if m == 1 {
-		for i := range out {
-			out[i] = values[0]
-		}
-		return out
-	}
-	if m >= n {
-		// Downsample by max over each bucket slice so spikes are never lost.
-		for i := 0; i < n; i++ {
-			lo := i * m / n
-			hi := (i + 1) * m / n
-			if hi <= lo {
-				hi = lo + 1
-			}
-			if hi > m {
-				hi = m
-			}
-			best := values[lo]
-			for j := lo + 1; j < hi; j++ {
-				if values[j] > best {
-					best = values[j]
-				}
-			}
-			out[i] = best
-		}
-		return out
-	}
-	// Upsample linearly across [0, m-1].
-	for i := 0; i < n; i++ {
-		pos := float64(i) * float64(m-1) / float64(n-1)
-		lo := int(math.Floor(pos))
-		hi := min(m-1, lo+1)
-		frac := pos - float64(lo)
-		out[i] = values[lo]*(1-frac) + values[hi]*frac
-	}
-	return out
-}
-
-func jobViewSampleGrad(stops []jobViewGradStop, t float64) jobViewRGB {
-	if len(stops) == 0 {
-		return jobViewRGB{200, 200, 200}
-	}
-	if t <= stops[0].At || len(stops) == 1 {
-		return stops[0].Color
-	}
-	last := stops[len(stops)-1]
-	if t >= last.At {
-		return last.Color
-	}
-	for i := 0; i+1 < len(stops); i++ {
-		a, b := stops[i], stops[i+1]
-		if t >= a.At && t <= b.At {
-			span := b.At - a.At
-			if span <= 0 {
-				return b.Color
-			}
-			u := (t - a.At) / span
-			return jobViewRGB{
-				uint8(math.Round(float64(a.Color[0])*(1-u) + float64(b.Color[0])*u)),
-				uint8(math.Round(float64(a.Color[1])*(1-u) + float64(b.Color[1])*u)),
-				uint8(math.Round(float64(a.Color[2])*(1-u) + float64(b.Color[2])*u)),
-			}
-		}
-	}
-	return last.Color
-}
-
-// jobViewSectionRule renders a crisp bedside-style section header:
-//
-//	── cpu cores ───────── max 4.02 · reserved 4.0 · top 5 ──
-func jobViewSectionRule(left, right string, width int, pal tuiPalette) string {
-	if width <= 0 {
-		return ""
-	}
-	if width < 8 {
-		return tuiFit(left, width)
-	}
-	leftClip := truncateRunes(left, max(2, width-6))
-	leftPart := pal.dim + "── " + pal.reset + pal.bold + leftClip + pal.reset + " "
-	leftW := 3 + utf8.RuneCountInString(leftClip) + 1
-
-	rightPart := ""
-	rightW := 0
-	if right != "" {
-		// Reserve at least 1 middle dash + " ──" (3) after right.
-		maxRight := width - leftW - 5
-		if maxRight >= 3 {
-			rClip := truncateRunes(right, maxRight)
-			rightPart = " " + pal.dim + rClip + " ──" + pal.reset
-			rightW = 1 + utf8.RuneCountInString(rClip) + 3
-		}
-	}
-	if rightPart == "" {
-		dashes := max(0, width-leftW)
-		return tuiFit(leftPart+pal.dim+strings.Repeat("─", dashes)+pal.reset, width)
-	}
-	dashes := max(1, width-leftW-rightW)
-	return tuiFit(leftPart+pal.dim+strings.Repeat("─", dashes)+pal.reset+rightPart, width)
-}
-
-// jobViewNiceTop rounds v up to a clean 1-2-5 axis ceiling (e.g. 4.02 -> 5, 56.3 -> 100).
-func jobViewNiceTop(v float64) float64 {
-	if v <= 0 || math.IsNaN(v) || math.IsInf(v, 0) {
-		return 1
-	}
-	exp := math.Floor(math.Log10(v))
-	pow := math.Pow(10, exp)
-	norm := v / pow
-	var mult float64
-	switch {
-	case norm <= 1.0:
-		mult = 1
-	case norm <= 2.0:
-		mult = 2
-	case norm <= 5.0:
-		mult = 5
-	default:
-		mult = 10
-	}
-	return mult * pow
-}
-
 // jobViewNiceTopBytes rounds a byte peak up cleanly in GiB or MiB units with
 // modest headroom (e.g. 4.3G -> 5.0G).
 func jobViewNiceTopBytes(peakBytes float64) float64 {
@@ -3966,13 +3690,13 @@ func jobViewNiceTopBytes(peakBytes float64) float64 {
 	}
 	if peakBytes >= float64(GiB) {
 		gib := peakBytes / float64(GiB)
-		return jobNiceTopFn(gib) * float64(GiB)
+		return tuiNiceTop(gib) * float64(GiB)
 	}
 	if peakBytes >= float64(MiB) {
 		mib := peakBytes / float64(MiB)
-		return jobNiceTopFn(mib) * float64(MiB)
+		return tuiNiceTop(mib) * float64(MiB)
 	}
-	return jobNiceTopFn(peakBytes)
+	return tuiNiceTop(peakBytes)
 }
 
 func jobViewAmberColor(pal tuiPalette) string {

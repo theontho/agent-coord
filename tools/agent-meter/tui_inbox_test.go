@@ -3,13 +3,16 @@ package meter
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf16"
 )
 
 func buildInboxTestModel(now int64, fleetOn bool) *tuiModel {
@@ -281,14 +284,14 @@ func TestTuiInboxFleetModeAndRemoteScriptParsing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseFleetRemotePayload: %v", err)
 	}
-	msgs := parseFleetInboxJSON(p.Inbox, "mac@lin-box-a.ts.net")
-	if len(msgs) != 1 || msgs[0].Host != "lin-box-a" || msgs[0].Read {
-		t.Fatalf("unexpected parsed fleet inbox: %+v", msgs)
+	msgs, msgsErr := parseFleetInboxJSONWithErr(p.Inbox, "mac@lin-box-a.ts.net")
+	if msgsErr != "" || len(msgs) != 1 || msgs[0].Host != "lin-box-a" || msgs[0].Read {
+		t.Fatalf("unexpected parsed fleet inbox (err=%q): %+v", msgsErr, msgs)
 	}
-	als := parseFleetAlertsJSON(p.Alerts, p.Status, "mac@lin-box-a.ts.net")
+	als, alsErr := parseFleetAlertsJSONWithErr(p.Alerts, p.Status, "mac@lin-box-a.ts.net")
 	// Active L9 deduplicates against matching raised history entry -> 2 alerts total (1 active + 1 cleared).
-	if len(als) != 2 || !als[0].Active || als[0].Host != "lin-box-a" || als[1].Event != "alert-cleared" {
-		t.Fatalf("unexpected parsed fleet alerts: %+v", als)
+	if alsErr != "" || len(als) != 2 || !als[0].Active || als[0].Host != "lin-box-a" || als[1].Event != "alert-cleared" {
+		t.Fatalf("unexpected parsed fleet alerts (err=%q): %+v", alsErr, als)
 	}
 
 	// Legacy peer with null inbox/alerts parses cleanly with zero error.
@@ -296,7 +299,7 @@ func TestTuiInboxFleetModeAndRemoteScriptParsing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("legacy payload failed: %v", err)
 	}
-	if len(parseFleetInboxJSON(legacy.Inbox, "old-host")) != 0 {
+	if legacyMsgs, _ := parseFleetInboxJSONWithErr(legacy.Inbox, "old-host"); len(legacyMsgs) != 0 {
 		t.Fatal("expected 0 messages for legacy null inbox")
 	}
 
@@ -542,7 +545,7 @@ func TestTuiInboxTriStateLoadingErrorEmptyAndPrivacyGeometry(t *testing.T) {
 		callFn = savedCall
 		stdout = savedStdout
 	})
-	callFn = func(req map[string]any, _ string, _ float64, _ bool) (map[string]any, error) {
+	callFn = func(req map[string]any, _ string, _ float64) (map[string]any, error) {
 		return map[string]any{"capacity": map[string]any{"cores": 8.0, "mem": float64(16 * GiB)}, "free": map[string]any{"cores": 8.0, "mem": float64(16 * GiB)}}, nil
 	}
 	tuiFetchInboxFn = func(_ float64, _ map[string]any, ts int64) ([]TuiInboxMessage, string, []TuiAlertItem, string) {
@@ -690,7 +693,7 @@ func TestTuiInboxVerifierReviewRegressions(t *testing.T) {
 		readHistoryFn = savedHist
 	})
 	readHistoryFn = func(float64, string) []map[string]any { return nil }
-	callFn = func(req map[string]any, _ string, _ float64, _ bool) (map[string]any, error) {
+	callFn = func(req map[string]any, _ string, _ float64) (map[string]any, error) {
 		return nil, errors.New("daemon unreachable")
 	}
 	_, ierr, _, aerr := collectLocalInboxAndAlerts(7*86400, nil, now)
@@ -698,7 +701,7 @@ func TestTuiInboxVerifierReviewRegressions(t *testing.T) {
 		t.Fatalf("expected daemon error in both inboxErr (%q) and alertsErr (%q)", ierr, aerr)
 	}
 	// Also when inbox peek succeeds but fallback status fails.
-	callFn = func(req map[string]any, _ string, _ float64, _ bool) (map[string]any, error) {
+	callFn = func(req map[string]any, _ string, _ float64) (map[string]any, error) {
 		if req["op"] == "inbox" {
 			return map[string]any{"messages": []any{}, "read": map[string]any{}}, nil
 		}
@@ -874,4 +877,195 @@ func TestTuiInboxCopilotReviewRegressions(t *testing.T) {
 	if strings.Contains(priv2Frame, "L401") {
 		t.Fatalf("privacy 2 leaked lease ID L401 in message body or alert detail:\n%s", priv2Frame)
 	}
+}
+
+func assertNoRawCurlyQuotes(t *testing.T, label, s string) {
+	t.Helper()
+	for _, r := range []rune{'\u2018', '\u2019', '\u201A', '\u201B'} {
+		if strings.ContainsRune(s, r) {
+			t.Fatalf("%s leaked raw Unicode curly quote %U: %s", label, r, s)
+		}
+	}
+}
+
+func assertUTF8Base64Payload(t *testing.T, label, script, payload string) {
+	t.Helper()
+	wantB64 := base64.StdEncoding.EncodeToString([]byte(payload))
+	if !strings.Contains(script, wantB64) {
+		t.Fatalf("%s missing UTF-8 base64 payload %q (%s): %s", label, payload, wantB64, script)
+	}
+}
+
+func decodeTestPowerShellEncodedCommand(t *testing.T, cmd string) string {
+	t.Helper()
+	for _, r := range cmd {
+		if r < 0x20 || r > 0x7e {
+			t.Fatalf("outer SSH command contained non-ASCII char %U: %s", r, cmd)
+		}
+	}
+	const prefix = "powershell -NoProfile -NonInteractive -EncodedCommand "
+	if !strings.HasPrefix(cmd, prefix) {
+		t.Fatalf("expected %q prefix, got: %s", prefix, cmd)
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(cmd, prefix))
+	if err != nil {
+		t.Fatalf("invalid base64 in -EncodedCommand: %v", err)
+	}
+	if len(raw)%2 != 0 {
+		t.Fatalf("expected even UTF-16LE byte length, got %d", len(raw))
+	}
+	units := make([]uint16, len(raw)/2)
+	for i := range units {
+		units[i] = uint16(raw[2*i]) | uint16(raw[2*i+1])<<8
+	}
+	decoded := string(utf16.Decode(units))
+	assertNoRawCurlyQuotes(t, "decoded PowerShell script", decoded)
+	return decoded
+}
+
+func TestDefaultTuiSendInboxToHostPowerShellFallback(t *testing.T) {
+	savedSSH := fleetSSHRunFn
+	t.Cleanup(func() {
+		fleetSSHRunFn = savedSSH
+		resetPowerShellFleetPeers()
+	})
+	resetPowerShellFleetPeers()
+
+	var seen []string
+	fleetSSHRunFn = func(ctx context.Context, target string, args ...string) ([]byte, error) {
+		script := strings.Join(args, " ")
+		seen = append(seen, script)
+		if strings.HasPrefix(script, "PATH=") {
+			return nil, errors.New("At line:1 char:1 The term 'PATH=' is not recognized as the name of a cmdlet")
+		}
+		return []byte("sent\n"), nil
+	}
+
+	if err := defaultTuiSendInboxToHost("win-minipc", "mac", "worker-1", "hi 'there'"); err != nil {
+		t.Fatalf("expected PowerShell fallback to succeed, got: %v", err)
+	}
+	if len(seen) != 2 {
+		t.Fatalf("expected POSIX attempt + PowerShell retry, got %d calls: %v", len(seen), seen)
+	}
+	if !strings.HasPrefix(seen[0], "PATH=") {
+		t.Fatalf("expected initial POSIX attempt, got: %s", seen[0])
+	}
+	decoded := decodeTestPowerShellEncodedCommand(t, seen[1])
+	if !strings.Contains(decoded, psQuote("hi 'there'")) {
+		t.Fatalf("expected PowerShell-quoted payload in decoded command, got: %s", decoded)
+	}
+
+	// Second send to cached PowerShell peer should go directly to PowerShell.
+	seen = nil
+	if err := defaultTuiSendInboxToHost("win-minipc", "mac", "worker-1", "second"); err != nil {
+		t.Fatalf("second send failed: %v", err)
+	}
+	if len(seen) != 1 {
+		t.Fatalf("expected direct PowerShell send for cached peer, got %d calls: %v", len(seen), seen)
+	}
+	decoded2 := decodeTestPowerShellEncodedCommand(t, seen[0])
+	if !strings.Contains(decoded2, psQuote("second")) {
+		t.Fatalf("expected PowerShell-quoted payload in cached peer command, got: %s", decoded2)
+	}
+}
+
+func TestPowerShellQuotingAndNativeArgPassingRegressions(t *testing.T) {
+	savedSSH := fleetSSHRunFn
+	t.Cleanup(func() {
+		fleetSSHRunFn = savedSSH
+		resetPowerShellFleetPeers()
+	})
+	resetPowerShellFleetPeers()
+	setPowerShellFleetPeer("win-minipc", true)
+
+	// 1. Unicode curly single quotes (\u2018, \u2019, \u201A, \u201B) must never
+	// appear raw inside single-quoted PowerShell literals, and must round-trip
+	// faithfully from Base64 UTF-8.
+	for _, r := range []rune{'\u2018', '\u2019', '\u201A', '\u201B'} {
+		payload := fmt.Sprintf("breakout %c; Write-Output pwned; %c", r, r)
+		quoted := psQuote(payload)
+		assertNoRawCurlyQuotes(t, fmt.Sprintf("psQuote(%q)", payload), quoted)
+		const b64Prefix = "([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('"
+		if !strings.HasPrefix(quoted, b64Prefix) {
+			t.Fatalf("expected Base64 UTF-8 PowerShell expression for %U, got: %s", r, quoted)
+		}
+		b64 := strings.TrimSuffix(strings.TrimPrefix(quoted, b64Prefix), "')))")
+		gotBytes, err := base64.StdEncoding.DecodeString(b64)
+		if err != nil {
+			t.Fatalf("psQuote produced invalid base64 %q: %v", b64, err)
+		}
+		if string(gotBytes) != payload {
+			t.Fatalf("psQuote base64 round-trip = %q, want %q", string(gotBytes), payload)
+		}
+	}
+
+	// 2. ASCII ', ", $, and empty strings are quoted cleanly without interpolation.
+	assertEq(t, psQuote(""), "''")
+	assertEq(t, psQuote("a'b"), "'a''b'")
+	assertEq(t, psQuote(`say "hi" $env:USERNAME`), `'say "hi" $env:USERNAME'`)
+
+	var sentCmds []string
+	fleetSSHRunFn = func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		sentCmds = append(sentCmds, strings.Join(args, " "))
+		return nil, nil
+	}
+
+	curlyMsg := "don\u2019t \u2018break\u201A \u201Bquotes\u2019; say \"hi\" $HOME 'ok' \\"
+	if err := defaultTuiSendInboxToHost("win-minipc", "mac", "", curlyMsg); err != nil {
+		t.Fatalf("defaultTuiSendInboxToHost curly/empty send failed: %v", err)
+	}
+	if len(sentCmds) != 1 {
+		t.Fatalf("expected 1 SSH call, got %d", len(sentCmds))
+	}
+	decoded := decodeTestPowerShellEncodedCommand(t, sentCmds[0])
+	if !strings.Contains(decoded, `'--to', '', '--'`) {
+		t.Fatalf("expected explicit empty recipient argument, got: %s", decoded)
+	}
+	assertUTF8Base64Payload(t, "decoded send script", decoded, curlyMsg)
+
+	// 3. buildFleetRemotePowerShellScript protects agentFilter from curly quotes via UTF-8 Base64.
+	fleetFilter := "bot\u2019;calc \"x\" $HOME"
+	fleetPS := buildFleetRemotePowerShellScript(7*86400, "agent", fleetFilter, false)
+	assertNoRawCurlyQuotes(t, "buildFleetRemotePowerShellScript", fleetPS)
+	assertUTF8Base64Payload(t, "buildFleetRemotePowerShellScript", fleetPS, fleetFilter)
+
+	// 4. Real pwsh parser verification: evaluate psQuote(payload) via Write-Output and verify verbatim output.
+	t.Run("pwsh parses psQuote verbatim", func(t *testing.T) {
+		pwsh, err := exec.LookPath("pwsh")
+		if err != nil {
+			t.Skipf("pwsh not installed: %v", err)
+		}
+		cases := []struct {
+			name    string
+			payload string
+		}{
+			{name: "empty", payload: ""},
+			{name: "ascii single quote", payload: "a'b"},
+			{name: "ascii double quote and env var", payload: `say "hi" $env:USERNAME`},
+			{name: "backslash", payload: `\path\to\dir\`},
+			{name: "semicolon injection", payload: "; calc"},
+			{name: "single quote breakout", payload: `'; Write-Output pwned; '`},
+			{name: "left single curly quote U+2018", payload: "breakout \u2018; Write-Output pwned; \u2018"},
+			{name: "right single curly quote U+2019", payload: "breakout \u2019; Write-Output pwned; \u2019"},
+			{name: "low-9 single curly quote U+201A", payload: "breakout \u201A; Write-Output pwned; \u201A"},
+			{name: "high-reversed-9 curly quote U+201B", payload: "breakout \u201B; Write-Output pwned; \u201B"},
+			{name: "combined special chars", payload: "don\u2019t \u2018break\u201A \u201Bquotes\u2019; say \"hi\" $env:USERNAME 'ok' \\; calc"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				script := fmt.Sprintf("Write-Output -InputObject (%s)", psQuote(tc.payload))
+				cmd := exec.CommandContext(ctx, pwsh, "-NoProfile", "-NonInteractive", "-Command", script)
+				out, err := cmd.CombinedOutput()
+				if err != nil {
+					t.Fatalf("pwsh failed for %q: %v\noutput: %s", tc.payload, err, out)
+				}
+				got := strings.TrimSuffix(strings.TrimSuffix(string(out), "\n"), "\r")
+				if got != tc.payload {
+					t.Fatalf("pwsh output = %q, want %q", got, tc.payload)
+				}
+			})
+		}
+	})
 }

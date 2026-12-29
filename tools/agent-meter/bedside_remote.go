@@ -329,7 +329,6 @@ type bedsideStdioConn struct {
 	stopCtx       func() bool
 
 	waitDone  chan struct{}
-	waitErr   error
 	closeOnce sync.Once
 }
 
@@ -387,10 +386,7 @@ func dialBedsideSSH(ctx context.Context, sshTarget string) (bedsideConn, error) 
 
 	go func() {
 		defer restoreTerminalOnPanic()
-		werr := cmd.Wait()
-		c.mu.Lock()
-		c.waitErr = werr
-		c.mu.Unlock()
+		_ = cmd.Wait()
 		close(c.waitDone)
 	}()
 

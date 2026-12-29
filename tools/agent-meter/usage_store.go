@@ -989,13 +989,6 @@ func readUsageColdState(coldPath string) (*usageColdState, os.FileInfo, error) {
 	return cold, info, nil
 }
 
-// readUsageState reads path (merging cold compressed buckets if present). A
-// missing file gives an empty state and nil info.
-func readUsageState(path string) (*UsageState, os.FileInfo, error) {
-	st, info, _, err := readUsageStateNormalized(path)
-	return st, info, err
-}
-
 func readUsageHotState(path string) (*UsageState, os.FileInfo, error) {
 	info, err := os.Stat(path)
 	if errors.Is(err, fs.ErrNotExist) {

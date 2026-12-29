@@ -59,7 +59,6 @@ type Args struct {
 	Peek     bool
 	Everyone bool
 	All      bool
-	Active   bool
 
 	// daemon
 	Socket string
@@ -227,7 +226,6 @@ func optionsFor(action string) []option {
 			flagOpt("--peek", func(a *Args) *bool { return &a.Peek }),
 			flagOpt("--everyone", func(a *Args) *bool { return &a.Everyone }),
 			flagOpt("--all", func(a *Args) *bool { return &a.All }),
-			flagOpt("--active", func(a *Args) *bool { return &a.Active }),
 			flagOpt("--json", func(a *Args) *bool { return &a.JSON }))
 	case "serve", "daemon":
 		opts = append(opts,
@@ -332,7 +330,7 @@ func dispatch(a *Args) error {
 				}
 			}
 			if canCall {
-				if r, err := callFn(map[string]any{"op": "limits"}, sock, 0, false); err == nil && r != nil && r["error"] == nil {
+				if r, err := callFn(map[string]any{"op": "limits"}, sock, 0); err == nil && r != nil && r["error"] == nil {
 					svc := str(r["service"])
 					ver := str(r["version"])
 					if (svc == "" || svc == "agent-meter") && (ver == "" || ver == versionString()) {
@@ -386,7 +384,7 @@ func dispatch(a *Args) error {
 	case "tui", "top":
 		return cmdTUI(a)
 	case "status":
-		r, err := callFn(map[string]any{"op": "status"}, "", 0, false)
+		r, err := callFn(map[string]any{"op": "status"}, "", 0)
 		if err != nil {
 			return err
 		}
@@ -395,7 +393,7 @@ func dispatch(a *Args) error {
 	case "inbox":
 		r, err := callFn(map[string]any{
 			"op": "inbox", "agent": a.Agent, "peek": a.Peek, "everyone": a.Everyone, "all": a.All,
-		}, "", 0, false)
+		}, "", 0)
 		if err != nil {
 			return err
 		}
@@ -619,6 +617,22 @@ func RunByProgName(prog string, argv []string) int {
 	}
 }
 
+func runToolServe(tool string, argv []string, serve func(*Args) error) (int, bool) {
+	if len(argv) == 0 || (argv[0] != "serve" && argv[0] != "daemon") {
+		return 0, false
+	}
+	a, err := parseArgs(argv)
+	if err != nil {
+		errln("%s: %v", tool, err)
+		return 1, true
+	}
+	if err := serve(a); err != nil {
+		errln("%s: %v", tool, err)
+		return 1, true
+	}
+	return 0, true
+}
+
 // RunMeter is the entrypoint for the `agent-meter` binary.
 func RunMeter(argv []string) int {
 	activeTool = "agent-meter"
@@ -634,17 +648,8 @@ func RunMeter(argv []string) int {
 	if len(argv) == 0 || strings.HasPrefix(argv[0], "-") {
 		argv = append([]string{"usage"}, argv...)
 	}
-	if argv[0] == "serve" || argv[0] == "daemon" {
-		a, err := parseArgs(argv)
-		if err != nil {
-			errln("agent-meter: %v", err)
-			return 1
-		}
-		if err := serveMeter(a); err != nil {
-			errln("agent-meter: %v", err)
-			return 1
-		}
-		return 0
+	if code, handled := runToolServe("agent-meter", argv, serveMeter); handled {
+		return code
 	}
 	return run(argv)
 }
@@ -667,17 +672,8 @@ func RunQuota(argv []string) int {
 	if argv[0] == "status" {
 		argv[0] = "quota"
 	}
-	if argv[0] == "serve" || argv[0] == "daemon" {
-		a, err := parseArgs(argv)
-		if err != nil {
-			errln("agent-quota: %v", err)
-			return 1
-		}
-		if err := serveQuota(a); err != nil {
-			errln("agent-quota: %v", err)
-			return 1
-		}
-		return 0
+	if code, handled := runToolServe("agent-quota", argv, serveQuota); handled {
+		return code
 	}
 	return run(argv)
 }

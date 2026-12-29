@@ -1394,13 +1394,9 @@ func (r *tuiPrivacyRedactor) redactFleet(fs FleetSnapshot, orig *tuiSnapshot, ou
 	return &fs
 }
 
-// tuiRedactSnapshot returns a redacted shallow/display copy of snap at the
-// requested privacy level (1 = names/hosts/repos/emails, 2 = also costs/IDs).
+// tuiRedactSnapshotWithPeers returns a redacted shallow/display copy of snap at
+// the requested privacy level (1 = names/hosts/repos/emails, 2 = also costs/IDs).
 // The live snapshot stored on tuiModel is never mutated.
-func tuiRedactSnapshot(snap tuiSnapshot, level int, usageBy string) (tuiSnapshot, *tuiPrivacyRedactor) {
-	return tuiRedactSnapshotWithPeers(snap, level, usageBy, nil)
-}
-
 func tuiRedactSnapshotWithPeers(snap tuiSnapshot, level int, usageBy string, extraPeers []string) (tuiSnapshot, *tuiPrivacyRedactor) {
 	if level <= 0 {
 		return snap, nil

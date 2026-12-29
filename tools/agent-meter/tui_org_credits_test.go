@@ -517,7 +517,7 @@ func TestTuiTabOrder_Quotas3Sessions4(t *testing.T) {
 	setConst(t, &ConfigFile, filepath.Join(root, "config.toml"))
 	savedCall := callFn
 	defer func() { callFn = savedCall }()
-	callFn = func(req map[string]any, _ string, _ float64, _ bool) (map[string]any, error) {
+	callFn = func(req map[string]any, _ string, _ float64) (map[string]any, error) {
 		return map[string]any{
 			"capacity": map[string]any{"cores": 8.0, "mem": float64(32 * GiB)},
 			"free":     map[string]any{"cores": 6.0, "mem": float64(24 * GiB)},

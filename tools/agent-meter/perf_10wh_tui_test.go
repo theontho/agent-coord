@@ -629,7 +629,7 @@ func Test10WH_CollectLocalInboxOfflineNoRetrySleep(t *testing.T) {
 
 	// 1. Verify retry == 0 is passed to callFn (never sleeping 2s on retry=2).
 	var seenRetries []float64
-	callFn = func(req map[string]any, sock string, retry float64, quiet bool) (map[string]any, error) {
+	callFn = func(req map[string]any, sock string, retry float64) (map[string]any, error) {
 		seenRetries = append(seenRetries, retry)
 		return nil, fmt.Errorf("connect: no such file")
 	}

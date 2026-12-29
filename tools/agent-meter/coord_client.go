@@ -67,7 +67,7 @@ const (
 // callFn calls the local agent-coord daemon; replaceable in tests.
 var callFn = callCoord
 
-func callCoord(request map[string]any, socketPath string, retry float64, _ bool) (map[string]any, error) {
+func callCoord(request map[string]any, socketPath string, retry float64) (map[string]any, error) {
 	if str(request["op"]) == "usage" && socketPath == "" {
 		// Route usage queries to agent-meter's own socket with fast fallback when
 		// the optional meter daemon is not running.

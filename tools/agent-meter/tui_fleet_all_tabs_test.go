@@ -806,7 +806,7 @@ func TestFleetSessionAndJobDeepDiveHostCorrelationAndRemoteFallback(t *testing.T
 	}
 
 	// 3. Remote job FetchJobTimeSeries skips local bedside and queries remote bedside via SSH.
-	jSeries := FetchJobTimeSeries(context.Background(), remoteJob, 100, 12, 64*GiB)
+	jSeries := FetchJobTimeSeries(context.Background(), remoteJob, 100, 12)
 	if bedsideCalled {
 		t.Fatal("FetchJobTimeSeries must not query local bedside for a remote host job")
 	}

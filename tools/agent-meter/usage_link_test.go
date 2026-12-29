@@ -184,3 +184,30 @@ func TestLinkedSessionsSubagentsCoordJobsAndPRCoord(t *testing.T) {
 	assertEq(t, pr.PRCoordCerts, 1)
 	assertEq(t, pr.PRCoordRuns, 1)
 }
+
+func TestReadBedsideDatasetClearsApproxWhenJournalFinalizes(t *testing.T) {
+	bdir := t.TempDir()
+	state := strings.Join([]string{
+		"bedside-agents 3",
+		"G\t1",
+		`B	1797198300	claude	"claude-opus-5-5"	"/Users/mac/src/demo"	100	50	0	0	0	0.01	1	1	1	1`,
+	}, "\n") + "\n"
+	journal := strings.Join([]string{
+		"bedside-agents 3",
+		"G\t1",
+		`B	1797198300	claude	"claude-opus-5-5"	"/Users/mac/src/demo"	100	50	0	0	0	0.01	1	1	1	0`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(bdir, "state"), []byte(state), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bdir, "journal"), []byte(journal), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ds, err := readBedsideDataset(bdir)
+	if err != nil {
+		t.Fatalf("readBedsideDataset: %v", err)
+	}
+	if ds.ApproxBuckets != 0 {
+		t.Fatalf("ApproxBuckets = %d, want 0 after journal finalized approx state row", ds.ApproxBuckets)
+	}
+}

@@ -16,7 +16,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"net/http"
 	"net/url"
@@ -160,13 +159,7 @@ var (
 		return string(out), err
 	}
 	orgCreditsHTTPDo = func(req *http.Request) (int, []byte, error) {
-		resp, err := authHTTPClient.Do(req)
-		if err != nil {
-			return 0, nil, err
-		}
-		defer resp.Body.Close()
-		body, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
-		return resp.StatusCode, body, err
+		return authHTTPDoLimit(req, 2*1024*1024)
 	}
 	orgCreditsCachePath = func() string {
 		return filepath.Join(filepath.Dir(StateFile), "org_credits_cache.json")
@@ -1444,13 +1437,6 @@ func parseClaudeOAuthCreditsJSON(raw []byte, acc *OrgCreditAccount, now int64) b
 		return false
 	}
 
-	minorToMajor := func(minor float64, exp int) float64 {
-		if exp <= 0 {
-			exp = 2
-		}
-		return round(minor/math.Pow10(exp), 2)
-	}
-
 	found := false
 
 	for _, cand := range []any{doc.PlanExpiresAt, doc.PlanEndingAt, doc.PlanEndingBefore} {
@@ -2537,34 +2523,30 @@ func CachedOrgCreditsSummaryWithConfig(cachePath, configPath string) *OrgCreditR
 
 // ---------------------------------------------------------------- CLI & TUI formatting
 
-func formatOrgDateOrCountdown(ts, now int64) string {
+func formatOrgExpiry(ts, now, maxCountdownDays int64, guardZeroNow bool) string {
 	if ts <= 0 {
 		return "-"
 	}
 	dateStr := time.Unix(ts, 0).UTC().Format("2006-01-02")
+	if guardZeroNow && now <= 0 {
+		return dateStr
+	}
 	diff := ts - now
 	if diff <= 0 {
 		return dateStr + " (expired)"
 	}
-	days := diff / 86400
-	if days <= 14 {
-		return fmt.Sprintf("%s (%s)", dateStr, formatResetIn(ts, now))
+	if maxCountdownDays > 0 && diff/86400 > maxCountdownDays {
+		return dateStr
 	}
-	return dateStr
+	return fmt.Sprintf("%s (%s)", dateStr, formatResetIn(ts, now))
+}
+
+func formatOrgDateOrCountdown(ts, now int64) string {
+	return formatOrgExpiry(ts, now, 14, false)
 }
 
 func formatOrgExpiryWithCountdown(ts, now int64) string {
-	if ts <= 0 {
-		return "-"
-	}
-	dateStr := time.Unix(ts, 0).UTC().Format("2006-01-02")
-	if now <= 0 {
-		return dateStr
-	}
-	if ts <= now {
-		return dateStr + " (expired)"
-	}
-	return fmt.Sprintf("%s (%s)", dateStr, formatResetIn(ts, now))
+	return formatOrgExpiry(ts, now, 0, true)
 }
 
 func formatOrgUSD(v float64) string {
@@ -2807,19 +2789,6 @@ func orgCreditsHeaderRows(innerW int) int {
 	return 1
 }
 
-// BuildOrgCreditsTUILines builds styled body lines for TUI Quotas/Overview
-// boxes (compatible with tuiBox and tuiPalette in tui.go).
-func BuildOrgCreditsTUILines(rep OrgCreditReport, innerW int, pal tuiPalette, now int64) []string {
-	return BuildOrgCreditsTUILinesSelected(rep, innerW, pal, now, -1)
-}
-
-// BuildOrgCreditsTUILinesSelected builds styled body lines for TUI Quotas/Overview
-// boxes and highlights row selectedIdx (0-based into rep.Accounts) using
-// tuiSelectRow when selectedIdx >= 0.
-func BuildOrgCreditsTUILinesSelected(rep OrgCreditReport, innerW int, pal tuiPalette, now int64, selectedIdx int) []string {
-	return BuildOrgCreditsTUILinesWithHost(rep, innerW, pal, now, selectedIdx, false, "")
-}
-
 // BuildOrgCreditsTUILinesWithHost builds styled body lines for TUI Quotas/Overview
 // boxes, optionally including a HOST column in Fleet mode.
 func BuildOrgCreditsTUILinesWithHost(rep OrgCreditReport, innerW int, pal tuiPalette, now int64, selectedIdx int, showHost bool, defaultHost string) []string {
@@ -2992,52 +2961,8 @@ func BuildOrgCreditsTUILinesWithHost(rep OrgCreditReport, innerW int, pal tuiPal
 }
 
 // FormatOrgCreditsDetailLines returns human-readable key/value lines for the
-// TUI detail drawer when an org credit account is selected.
-func FormatOrgCreditsDetailLines(a OrgCreditAccount, now int64) []string {
-	var lines []string
-	lines = append(lines, fmt.Sprintf(" Account: %s  Provider: %s  Status: %s  Source: %s",
-		a.Name, a.Provider, a.Status, a.Source))
-	if a.Org != "" || a.Account != "" || a.Plan != "" {
-		lines = append(lines, fmt.Sprintf(" Org: %s  Identity: %s  Plan: %s",
-			firstNonEmpty(a.Org, "-"), firstNonEmpty(a.Account, "-"), firstNonEmpty(a.Plan, "-")))
-	}
-	if a.GrantUSD > 0 || a.UsedUSD > 0 || a.RemainingUSD > 0 || a.CreditsUsed > 0 || a.CreditsLimit > 0 || a.CreditsRemaining > 0 {
-		lines = append(lines, fmt.Sprintf(" Grant/Limit: %s  Used: %s  Remaining: %s",
-			formatOrgLimitCell(a), formatOrgUsedCell(a), formatOrgRemCell(a)))
-	}
-	if a.OverageEnabled || a.OverageUsedUSD > 0 || a.OverageLimitUSD > 0 {
-		if a.OverageLimitUSD > 0 || a.OverageUsedUSD > 0 {
-			lines = append(lines, fmt.Sprintf(" Overage: enabled=%v  used=%s  limit=%s",
-				a.OverageEnabled, formatOrgUSD(a.OverageUsedUSD), formatOrgUSD(a.OverageLimitUSD)))
-		} else if a.CreditsLimit > 0 {
-			lines = append(lines, fmt.Sprintf(" Overage: enabled=%v  used=%s  limit=%s",
-				a.OverageEnabled, formatOrgUsedCell(a), formatOrgLimitCell(a)))
-		} else {
-			lines = append(lines, fmt.Sprintf(" Overage: enabled=%v", a.OverageEnabled))
-		}
-	}
-	if a.PlanExpiresAt > 0 || a.CreditExpiresAt > 0 {
-		lines = append(lines, fmt.Sprintf(" Plan expires: %s  Credit expires: %s",
-			formatOrgDateOrCountdown(a.PlanExpiresAt, now), formatOrgDateOrCountdown(a.CreditExpiresAt, now)))
-	}
-	if a.ResetCreditsAvail > 0 {
-		lines = append(lines, fmt.Sprintf(" Reset credits: %d available (next expiry: %s)",
-			a.ResetCreditsAvail, formatOrgDateOrCountdown(a.ResetCreditsExpiry, now)))
-	}
-	if top := formatOrgTopModels(a.ByModel, 6); top != "" {
-		lines = append(lines, " By model: "+top)
-	}
-	if a.Error != "" {
-		lines = append(lines, " Error: "+a.Error)
-	}
-	if a.Note != "" {
-		lines = append(lines, " Note: "+a.Note)
-	}
-	return lines
-}
-
-// cmdCredits implements "agent-coord credits [--provider LIST] [--days N]
-// [--refresh] [--cached] [--json]". Ready to be wired in cli.go.
+// cmdCredits implements "agent-meter credits [--provider LIST] [--days N]
+// [--refresh] [--cached] [--json]".
 func cmdCredits(a *Args) error {
 	now := int64(nowFn())
 	periodDays := 0

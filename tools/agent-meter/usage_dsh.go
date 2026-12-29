@@ -1064,6 +1064,61 @@ type dshParsedLog struct {
 	emitLimit int
 }
 
+func reduceDSHEventToSlots(ev dshFastEvent, counted bool, customProviders map[string]string, ctx *ParseCtx, curProvider, curModel *string, turnOpen *bool, slots *[]dshAttemptSlot, lastKey *dshSlotKey) {
+	switch ev.kind {
+	case "session/title":
+		setNonEmpty(&ctx.Title, ev.title)
+	case "subagent/descriptor":
+		if ctx.Title == "" {
+			setNonEmpty(&ctx.Title, ev.label)
+		}
+	case "model/selection", "request/header":
+		if ev.provider != "" {
+			*curProvider = ev.provider
+		}
+		if ev.model != "" {
+			*curModel = ev.model
+		}
+	case "turn/start":
+		*turnOpen = true
+		updateSpan(ctx, ev.ts)
+	case "turn/end":
+		*turnOpen = false
+		lastKey.valid = false
+		updateSpan(ctx, ev.ts)
+	case "step/end":
+		lastKey.valid = false
+	case "llm/retry-started":
+		if lastKey.valid && lastKey.turn == ev.turn && lastKey.step == ev.step {
+			lastKey.valid = false
+		}
+	case "assistant/message", "assistant/attempt":
+		if !ev.hasUsage {
+			return
+		}
+		normProv := normalizeDSHProvider(*curProvider, customProviders)
+		var genID string
+		if ev.kind == "assistant/message" && normProv == "openrouter" {
+			genID = ev.genID
+		}
+		slot := dshAttemptSlot{
+			counted:  counted,
+			ts:       ev.ts,
+			provider: normProv,
+			model:    *curModel,
+			genID:    genID,
+			usage:    ev.usage,
+			settled:  ev.kind == "assistant/message",
+		}
+		if lastKey.valid && lastKey.turn == ev.turn && lastKey.step == ev.step && len(*slots) > 0 {
+			(*slots)[len(*slots)-1] = slot
+		} else {
+			*slots = append(*slots, slot)
+		}
+		*lastKey = dshSlotKey{turn: ev.turn, step: ev.step, valid: true}
+	}
+}
+
 func parseDSHLogSlots(lines [][]byte, path string, customProviders map[string]string, mtimeUnix, now int64, ctx *ParseCtx) (dshParsedLog, bool) {
 	if len(lines) == 0 {
 		return dshParsedLog{}, false
@@ -1111,58 +1166,7 @@ func parseDSHLogSlots(lines [][]byte, path string, customProviders map[string]st
 	turnOpen := false
 
 	for i, ev := range events {
-		switch ev.kind {
-		case "session/title":
-			setNonEmpty(&ctx.Title, ev.title)
-		case "subagent/descriptor":
-			if ctx.Title == "" {
-				setNonEmpty(&ctx.Title, ev.label)
-			}
-		case "model/selection", "request/header":
-			if ev.provider != "" {
-				curProvider = ev.provider
-			}
-			if ev.model != "" {
-				curModel = ev.model
-			}
-		case "turn/start":
-			turnOpen = true
-			updateSpan(ctx, ev.ts)
-		case "turn/end":
-			turnOpen = false
-			lastKey.valid = false
-			updateSpan(ctx, ev.ts)
-		case "step/end":
-			lastKey.valid = false
-		case "llm/retry-started":
-			if lastKey.valid && lastKey.turn == ev.turn && lastKey.step == ev.step {
-				lastKey.valid = false
-			}
-		case "assistant/message", "assistant/attempt":
-			if !ev.hasUsage {
-				continue
-			}
-			normProv := normalizeDSHProvider(curProvider, customProviders)
-			var genID string
-			if ev.kind == "assistant/message" && normProv == "openrouter" {
-				genID = ev.genID
-			}
-			slot := dshAttemptSlot{
-				counted:  i >= startIdx,
-				ts:       ev.ts,
-				provider: normProv,
-				model:    curModel,
-				genID:    genID,
-				usage:    ev.usage,
-				settled:  ev.kind == "assistant/message",
-			}
-			if lastKey.valid && lastKey.turn == ev.turn && lastKey.step == ev.step && len(slots) > 0 {
-				slots[len(slots)-1] = slot
-			} else {
-				slots = append(slots, slot)
-			}
-			lastKey = dshSlotKey{turn: ev.turn, step: ev.step, valid: true}
-		}
+		reduceDSHEventToSlots(ev, i >= startIdx, customProviders, ctx, &curProvider, &curModel, &turnOpen, &slots, &lastKey)
 	}
 
 	ctx.TurnOpen = turnOpen
@@ -1179,16 +1183,15 @@ func parseDSHLogSlots(lines [][]byte, path string, customProviders map[string]st
 }
 
 type pendingDSHFile struct {
-	path        string
-	size        int64
-	mtimeNS     int64
-	mtimeUnix   int64
-	nextOffset  int64
-	skipSlots   int
-	tf          *TrackedFile
-	ctx         ParseCtx
-	parsed      dshParsedLog
-	incremental bool
+	path       string
+	size       int64
+	mtimeNS    int64
+	mtimeUnix  int64
+	nextOffset int64
+	skipSlots  int
+	tf         *TrackedFile
+	ctx        ParseCtx
+	parsed     dshParsedLog
 }
 
 func applyDSHHeaderLine(line []byte, path string, ctx *ParseCtx) bool {
@@ -1256,63 +1259,14 @@ func parseDSHFramesIncremental(frames []dshRawFrame, startOffset int64, path str
 				continue
 			}
 
-			switch ev.kind {
-			case "session/end-seed":
+			if ev.kind == "session/end-seed" {
 				if ev.inherited {
 					slots = slots[:0]
 					lastKey.valid = false
 					ctx.DSHSeedDone = true
 				}
-			case "session/title":
-				setNonEmpty(&ctx.Title, ev.title)
-			case "subagent/descriptor":
-				if ctx.Title == "" {
-					setNonEmpty(&ctx.Title, ev.label)
-				}
-			case "model/selection", "request/header":
-				if ev.provider != "" {
-					curProv = ev.provider
-				}
-				if ev.model != "" {
-					curModel = ev.model
-				}
-			case "turn/start":
-				turnOpen = true
-				updateSpan(ctx, ev.ts)
-			case "turn/end":
-				turnOpen = false
-				lastKey.valid = false
-				updateSpan(ctx, ev.ts)
-			case "step/end":
-				lastKey.valid = false
-			case "llm/retry-started":
-				if lastKey.valid && lastKey.turn == ev.turn && lastKey.step == ev.step {
-					lastKey.valid = false
-				}
-			case "assistant/message", "assistant/attempt":
-				if !ev.hasUsage {
-					continue
-				}
-				normProv := normalizeDSHProvider(curProv, customProviders)
-				var genID string
-				if ev.kind == "assistant/message" && normProv == "openrouter" {
-					genID = ev.genID
-				}
-				slot := dshAttemptSlot{
-					counted:  true,
-					ts:       ev.ts,
-					provider: normProv,
-					model:    curModel,
-					genID:    genID,
-					usage:    ev.usage,
-					settled:  ev.kind == "assistant/message",
-				}
-				if lastKey.valid && lastKey.turn == ev.turn && lastKey.step == ev.step && len(slots) > 0 {
-					slots[len(slots)-1] = slot
-				} else {
-					slots = append(slots, slot)
-				}
-				lastKey = dshSlotKey{turn: ev.turn, step: ev.step, valid: true}
+			} else {
+				reduceDSHEventToSlots(ev, true, customProviders, ctx, &curProv, &curModel, &turnOpen, &slots, &lastKey)
 			}
 		}
 		if !headerDone {
@@ -1342,17 +1296,18 @@ func parseDSHFramesIncremental(frames []dshRawFrame, startOffset int64, path str
 	}
 
 	// If the trailing frame ended with an unsettled attempt within the quiet
-	// window (or an unfinished line), emit any already-settled slots up to
-	// len(slots)-1 while holding offset at safeOffset and recording how many
-	// slots past safeOffset were already emitted in DSHSafeSkip.
+	// window (or a pending seed boundary / unfinished line), hold offset at
+	// safeOffset and record how many slots past safeOffset were already emitted.
 	emitLimit := len(slots)
+	waitingSeed := ctx.DSHSeeded && !ctx.DSHSeedDone && now-mtimeUnix < dshUnsettledQuietSec
 	trailingUnsettled := hasTrailingUnsettled()
-	if trailingUnsettled {
-		emitLimit = len(slots) - 1
-	} else if frTrailingPending(frames) {
+	trailingPending := frTrailingPending(frames)
+	if waitingSeed || trailingPending {
 		emitLimit = safeSlotCount
+	} else if trailingUnsettled {
+		emitLimit = len(slots) - 1
 	}
-	if trailingUnsettled || frTrailingPending(frames) {
+	if waitingSeed || trailingUnsettled || trailingPending {
 		extraEmitted := max(0, emitLimit-safeSlotCount)
 		safeCtx.DSHSafeSkip = int64(extraEmitted)
 		safeCtx.DSHIncremental = true
@@ -1637,16 +1592,15 @@ func (u *UsageTracker) scanDSHLocked(cutoff, now int64) {
 			skipSlots = parsed.emitLimit
 		}
 		pending = append(pending, pendingDSHFile{
-			path:        path,
-			size:        size,
-			mtimeNS:     mtimeNS,
-			mtimeUnix:   mtimeUnix,
-			nextOffset:  nextOff,
-			skipSlots:   skipSlots,
-			tf:          tf,
-			ctx:         nextCtx,
-			parsed:      parsed,
-			incremental: true,
+			path:       path,
+			size:       size,
+			mtimeNS:    mtimeNS,
+			mtimeUnix:  mtimeUnix,
+			nextOffset: nextOff,
+			skipSlots:  skipSlots,
+			tf:         tf,
+			ctx:        nextCtx,
+			parsed:     parsed,
 		})
 	}
 	if len(pending) == 0 && len(u.state.PendingOpenRouter) == 0 {

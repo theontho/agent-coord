@@ -366,7 +366,7 @@ func TestRemoteBedsideJobAndSessionTelemetryEndToEnd(t *testing.T) {
 		EnergyTotalWh: 12.5,
 	}
 	// Pass hostCores=0 to prove remote BedsideInfo.Cores (16) is used automatically!
-	jSer := FetchJobTimeSeriesWithPeers(context.Background(), remoteJob, 100, 0, 0, peers)
+	jSer := FetchJobTimeSeriesWithPeers(context.Background(), remoteJob, 100, 0, peers)
 	if !jSer.Loaded || jSer.Err != "" {
 		t.Fatalf("expected clean remote job series, got %+v", jSer)
 	}
@@ -595,12 +595,12 @@ func TestRemoteBedsideCacheHitTTLsAndReloadBypass(t *testing.T) {
 		ID: "L100", Host: "lin-omarchy", State: "DONE", Active: false,
 		StartTS: curTime.Unix() - 900, EndTS: curTime.Unix() - 600, WallSec: 300,
 	}
-	_ = FetchJobTimeSeries(context.Background(), finJob, 100, 0, 0)
+	_ = FetchJobTimeSeries(context.Background(), finJob, 100, 0)
 	if calls.Load() != 1 {
 		t.Fatalf("expected 1 remote fetch, got %d", calls.Load())
 	}
 	curTime = curTime.Add(30 * time.Second)
-	_ = FetchJobTimeSeries(context.Background(), finJob, 100, 0, 0)
+	_ = FetchJobTimeSeries(context.Background(), finJob, 100, 0)
 	if calls.Load() != 1 {
 		t.Fatalf("expected cache hit within 60s TTL, got %d calls", calls.Load())
 	}
@@ -614,14 +614,14 @@ func TestRemoteBedsideCacheHitTTLsAndReloadBypass(t *testing.T) {
 	if !m.jobViewNeedsFetch || m.jobViewSeries != nil {
 		t.Fatalf("expected r to clear series and set needsFetch")
 	}
-	_ = FetchJobTimeSeries(context.Background(), finJob, 100, 0, 0)
+	_ = FetchJobTimeSeries(context.Background(), finJob, 100, 0)
 	if calls.Load() != 2 {
 		t.Fatalf("expected cache bypass after r reload (2 calls), got %d", calls.Load())
 	}
 
 	// Expiry after 61s triggers fresh fetch.
 	curTime = curTime.Add(61 * time.Second)
-	_ = FetchJobTimeSeries(context.Background(), finJob, 100, 0, 0)
+	_ = FetchJobTimeSeries(context.Background(), finJob, 100, 0)
 	if calls.Load() != 3 {
 		t.Fatalf("expected cache expiry after 61s (3 calls), got %d", calls.Load())
 	}
@@ -631,19 +631,19 @@ func TestRemoteBedsideCacheHitTTLsAndReloadBypass(t *testing.T) {
 		ID: "L200", Host: "lin-omarchy", State: "HELD", Active: true,
 		StartTS: curTime.Unix() - 30, EndTS: curTime.Unix(), WallSec: 30,
 	}
-	_ = FetchJobTimeSeries(context.Background(), actJob, 100, 0, 0)
+	_ = FetchJobTimeSeries(context.Background(), actJob, 100, 0)
 	if calls.Load() != 4 {
 		t.Fatalf("expected 4 calls, got %d", calls.Load())
 	}
 	curTime = curTime.Add(2 * time.Second)
 	actJob.EndTS = curTime.Unix()
-	_ = FetchJobTimeSeries(context.Background(), actJob, 100, 0, 0)
+	_ = FetchJobTimeSeries(context.Background(), actJob, 100, 0)
 	if calls.Load() != 4 {
 		t.Fatalf("expected active job cache hit within 5s despite EndTS drift, got %d calls", calls.Load())
 	}
 	curTime = curTime.Add(6 * time.Second)
 	actJob.EndTS = curTime.Unix()
-	_ = FetchJobTimeSeries(context.Background(), actJob, 100, 0, 0)
+	_ = FetchJobTimeSeries(context.Background(), actJob, 100, 0)
 	if calls.Load() != 5 {
 		t.Fatalf("expected active job cache expiry after 6s (5 calls), got %d", calls.Load())
 	}
@@ -817,10 +817,10 @@ func TestRemoteBedsideCachedFastPathNeverDials(t *testing.T) {
 	}
 
 	// 1. Cold cache misses cleanly with zero dials.
-	if _, hit := tryCachedRemoteJobTimeSeries(job, 100, 0, 0); hit {
+	if _, hit := tryCachedRemoteJobTimeSeries(job, 100, 0); hit {
 		t.Fatal("expected cold job cache miss")
 	}
-	if _, hit := tryCachedRemoteSessionTimeSeries(sess, 100, 0, 0); hit {
+	if _, hit := tryCachedRemoteSessionTimeSeries(sess, 100, 0); hit {
 		t.Fatal("expected cold session cache miss")
 	}
 
@@ -835,21 +835,21 @@ func TestRemoteBedsideCachedFastPathNeverDials(t *testing.T) {
 	remoteBedsideCachePut(job.Host, "job", job.ID, job.StartTS, job.EndTS, false, hist, info, "mac@lin-omarchy.ts.net")
 	remoteBedsideCachePut(sess.Host, "session", sess.Session, sess.FirstTS, sess.LastTS, true, hist, info, "mac@lin-omarchy.ts.net")
 
-	jSer, hit := tryCachedRemoteJobTimeSeries(job, 100, 0, 0)
+	jSer, hit := tryCachedRemoteJobTimeSeries(job, 100, 0)
 	if !hit || !jSer.Loaded || jSer.Err != "" || !near(jSer.CPUMax, 8.0) || jSer.SSHTarget != "mac@lin-omarchy.ts.net" {
 		t.Fatalf("unexpected cached job series: hit=%v %+v", hit, jSer)
 	}
-	sSer, hit := tryCachedRemoteSessionTimeSeries(sess, 100, 0, 0)
+	sSer, hit := tryCachedRemoteSessionTimeSeries(sess, 100, 0)
 	if !hit || !sSer.Loaded || !sSer.HasHostTelemetry || !near(sSer.HostCPUMax, 8.0) || sSer.SSHTarget != "mac@lin-omarchy.ts.net" {
 		t.Fatalf("unexpected cached session series: hit=%v %+v", hit, sSer)
 	}
 
 	// 3. Expired cache misses cleanly without dialing.
 	curTime = curTime.Add(61 * time.Second)
-	if _, hit := tryCachedRemoteJobTimeSeries(job, 100, 0, 0); hit {
+	if _, hit := tryCachedRemoteJobTimeSeries(job, 100, 0); hit {
 		t.Fatal("expected expired job cache miss")
 	}
-	if _, hit := tryCachedRemoteSessionTimeSeries(sess, 100, 0, 0); hit {
+	if _, hit := tryCachedRemoteSessionTimeSeries(sess, 100, 0); hit {
 		t.Fatal("expected expired session cache miss")
 	}
 }

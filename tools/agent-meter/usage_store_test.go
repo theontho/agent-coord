@@ -46,7 +46,7 @@ func totalTurns(u *UsageTracker) int64 {
 
 func savedTurns(t *testing.T, opts UsageOptions) int64 {
 	t.Helper()
-	st, _, err := readUsageState(opts.StatePath)
+	st, _, _, err := readUsageStateNormalized(opts.StatePath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -257,7 +257,7 @@ func TestUsageColdHotSplitAndReprice(t *testing.T) {
 	if len(hotOnly.Buckets) != 1 {
 		t.Fatalf("hot bucket count = %d, want 1", len(hotOnly.Buckets))
 	}
-	merged, _, err := readUsageState(opts.StatePath)
+	merged, _, _, err := readUsageStateNormalized(opts.StatePath)
 	if err != nil {
 		t.Fatal(err)
 	}

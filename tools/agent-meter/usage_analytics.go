@@ -698,16 +698,8 @@ func FormatDailyInspectLine(p DailyPoint, pinned bool, width int, pal tuiPalette
 // peak/mid/zero labels and start/end date labels, degrading gracefully to a
 // 1-row sparkline on narrow (<24 cols) or short (height<=1) screens.
 func RenderDailyBarChart(points []DailyPoint, byCost bool, width, height int, pal tuiPalette) []string {
-	lines, _, _ := RenderDailyBarChartWithCursor(points, byCost, width, height, -1, pal)
+	lines, _, _ := RenderDailyBarChartWithCursorCol(points, byCost, width, height, -1, -1, pal)
 	return lines
-}
-
-// RenderDailyBarChartWithCursor renders RenderDailyBarChart with an optional
-// highlighted day cursor (selectedIdx in [0, len(points))), returning the
-// rendered lines along with the Y-axis prefix width and plot width in columns
-// for exact mouse hover/click hit-testing.
-func RenderDailyBarChartWithCursor(points []DailyPoint, byCost bool, width, height, selectedIdx int, pal tuiPalette) ([]string, int, int) {
-	return RenderDailyBarChartWithCursorCol(points, byCost, width, height, selectedIdx, -1, pal)
 }
 
 type dailyTrendCacheKey struct {
@@ -787,6 +779,34 @@ func (c *tuiDailyTrendCache) matchesSeries(points []DailyPoint, rawVals []float6
 	return true
 }
 
+func dailyChartYAxisLayout(rawMax float64, byCost bool, width, plotH int) (peakLbl, midLbl, zeroLbl string, yLabelW, prefixW, plotW int) {
+	peakLbl = formatAxisValue(rawMax, byCost)
+	if plotH >= 3 && rawMax > 0 {
+		midLbl = formatAxisValue(rawMax/2.0, byCost)
+		if midLbl == peakLbl {
+			midLbl = ""
+		}
+	}
+	zeroLbl = formatAxisValue(0, byCost)
+	yLabelW = max(3, max(utf8.RuneCountInString(peakLbl), max(utf8.RuneCountInString(midLbl), utf8.RuneCountInString(zeroLbl))))
+	prefixW = yLabelW + 3 // "<label> │ "
+	plotW = width - prefixW
+	return peakLbl, midLbl, zeroLbl, yLabelW, prefixW, plotW
+}
+
+func dailyChartYPrefix(rowFromBottom, plotH int, rawMax float64, peakLbl, midLbl, zeroLbl string, yLabelW int, bdr, reset string) string {
+	lbl := ""
+	switch {
+	case rowFromBottom == plotH-1 && rawMax > 0:
+		lbl = peakLbl
+	case rowFromBottom == 0:
+		lbl = zeroLbl
+	case plotH >= 3 && rowFromBottom == plotH/2 && midLbl != "":
+		lbl = midLbl
+	}
+	return fmt.Sprintf("%s%*s │%s ", bdr, yLabelW, lbl, reset)
+}
+
 func (c *tuiDailyTrendCache) Render(points []DailyPoint, byCost bool, width, height, selectedIdx, hoverCol int, pal tuiPalette) ([]string, int, int) {
 	if c == nil || !pal.color || height < 3 || width < 24 || len(points) == 0 {
 		return RenderDailyBarChartWithCursorCol(points, byCost, width, height, selectedIdx, hoverCol, pal)
@@ -794,18 +814,7 @@ func (c *tuiDailyTrendCache) Render(points []DailyPoint, byCost bool, width, hei
 	k, rawVals, rawMax := makeDailyTrendCacheKey(points, byCost, width, height, pal.color)
 	if !c.ok || c.key != k || !c.matchesSeries(points, rawVals) {
 		plotH := height - 1
-		peakLbl := formatAxisValue(rawMax, byCost)
-		midLbl := ""
-		if plotH >= 3 && rawMax > 0 {
-			midLbl = formatAxisValue(rawMax/2.0, byCost)
-			if midLbl == peakLbl {
-				midLbl = ""
-			}
-		}
-		zeroLbl := formatAxisValue(0, byCost)
-		yLabelW := max(3, max(utf8.RuneCountInString(peakLbl), max(utf8.RuneCountInString(midLbl), utf8.RuneCountInString(zeroLbl))))
-		prefixW := yLabelW + 3
-		plotW := width - prefixW
+		peakLbl, midLbl, zeroLbl, yLabelW, prefixW, plotW := dailyChartYAxisLayout(rawMax, byCost, width, plotH)
 		if plotW < 8 {
 			c.ok = false
 			return RenderDailyBarChartWithCursorCol(points, byCost, width, height, selectedIdx, hoverCol, pal)
@@ -814,20 +823,9 @@ func (c *tuiDailyTrendCache) Render(points []DailyPoint, byCost bool, width, hei
 		if bdr == "" {
 			bdr = pal.dim
 		}
-		midRow := plotH / 2
 		yPrefixes := make([]string, plotH)
 		for i := 0; i < plotH; i++ {
-			r := plotH - 1 - i
-			lbl := ""
-			switch {
-			case r == plotH-1 && rawMax > 0:
-				lbl = peakLbl
-			case r == 0:
-				lbl = zeroLbl
-			case plotH >= 3 && r == midRow && midLbl != "":
-				lbl = midLbl
-			}
-			yPrefixes[i] = fmt.Sprintf("%s%*s │%s ", bdr, yLabelW, lbl, pal.reset)
+			yPrefixes[i] = dailyChartYPrefix(plotH-1-i, plotH, rawMax, peakLbl, midLbl, zeroLbl, yLabelW, bdr, pal.reset)
 		}
 		datesSnap := make([]string, len(points))
 		for i, p := range points {
@@ -915,19 +913,7 @@ func RenderDailyBarChartWithCursorCol(points []DailyPoint, byCost bool, width, h
 		}
 	}
 
-	peakLbl := formatAxisValue(rawMax, byCost)
-	midLbl := ""
-	if plotH >= 3 && rawMax > 0 {
-		midLbl = formatAxisValue(rawMax/2.0, byCost)
-		if midLbl == peakLbl {
-			midLbl = ""
-		}
-	}
-	zeroLbl := formatAxisValue(0, byCost)
-
-	yLabelW := max(3, max(utf8.RuneCountInString(peakLbl), max(utf8.RuneCountInString(midLbl), utf8.RuneCountInString(zeroLbl))))
-	prefixW := yLabelW + 3 // "<label> │ "
-	plotW := width - prefixW
+	peakLbl, midLbl, zeroLbl, yLabelW, prefixW, plotW := dailyChartYAxisLayout(rawMax, byCost, width, plotH)
 	if plotW < 8 {
 		spark := RenderSparkline(points, byCost, width)
 		if pal.color {
@@ -954,17 +940,7 @@ func RenderDailyBarChartWithCursorCol(points []DailyPoint, byCost bool, width, h
 			bdr = pal.dim
 		}
 		for i := 0; i < plotH; i++ {
-			r := plotH - 1 - i
-			lbl := ""
-			switch {
-			case r == plotH-1 && rawMax > 0:
-				lbl = peakLbl
-			case r == 0:
-				lbl = zeroLbl
-			case plotH >= 3 && r == midRow && midLbl != "":
-				lbl = midLbl
-			}
-			line := fmt.Sprintf("%s%*s │%s %s", bdr, yLabelW, lbl, pal.reset, brailleRows[i])
+			line := dailyChartYPrefix(plotH-1-i, plotH, rawMax, peakLbl, midLbl, zeroLbl, yLabelW, bdr, pal.reset) + brailleRows[i]
 			lines = append(lines, tuiFit(line, width))
 		}
 		lines = append(lines, tuiFit(buildDateAxisLineWithCursor(points, prefixW, plotW, selCol, pal), width))

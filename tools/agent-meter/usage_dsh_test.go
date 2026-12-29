@@ -654,7 +654,7 @@ func TestDSHIncrementalFrameOffsetTailing(t *testing.T) {
 	assertEq(t, rep.Totals.Total, int64(1100))
 	assertEq(t, rep.Totals.Turns, int64(1))
 
-	st, _, err := readUsageState(statePath)
+	st, _, _, err := readUsageStateNormalized(statePath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -675,7 +675,7 @@ func TestDSHIncrementalFrameOffsetTailing(t *testing.T) {
 	tr.Scan(now + 1)
 	rep = tr.Query(86400, "agent", "", false, now+1)
 	assertEq(t, rep.Totals.Total, int64(1100))
-	st, _, _ = readUsageState(statePath)
+	st, _, _, _ = readUsageStateNormalized(statePath)
 	assertEq(t, st.Files[zstPath].Offset, int64(len(frame1)))
 
 	// Complete frame 2 (unsettled attempt within quiet window): held back until settled.
@@ -687,7 +687,7 @@ func TestDSHIncrementalFrameOffsetTailing(t *testing.T) {
 	tr.Scan(now + 2)
 	rep = tr.Query(86400, "agent", "", false, now+2)
 	assertEq(t, rep.Totals.Total, int64(1100))
-	st, _, _ = readUsageState(statePath)
+	st, _, _, _ = readUsageStateNormalized(statePath)
 	assertEq(t, st.Files[zstPath].Offset, int64(len(frame1)))
 
 	// Append frame 3 with settled assistant/message for turn=2, step=1 -> settles & commits!
@@ -704,7 +704,7 @@ func TestDSHIncrementalFrameOffsetTailing(t *testing.T) {
 	assertEq(t, rep.Totals.Total, int64(3300))
 	assertEq(t, rep.Totals.Turns, int64(2))
 
-	st, _, _ = readUsageState(statePath)
+	st, _, _, _ = readUsageStateNormalized(statePath)
 	assertEq(t, st.Files[zstPath].Offset, int64(len(withFrame3)))
 	assertEq(t, st.Files[zstPath].Ctx.Seq, int64(2))
 
@@ -761,4 +761,57 @@ func TestDSHIncrementalFrameOffsetTailing(t *testing.T) {
 	// Existing 330 + new 770 = 1100 (slot 0 NOT double counted!)
 	assertEq(t, legRep.Totals.Total, int64(1100))
 	assertEq(t, legRep.Totals.Turns, int64(2))
+}
+
+func TestDSHPendingSeededSessionHoldsOffsetUntilEndSeed(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("DSH_HOME", home)
+	now := int64(1797512000)
+	tsMS := (now - 10) * 1000
+	logPath := filepath.Join(home, "sessions", "proj", "seeded-pending", "session.jsonl.zstd")
+	if err := os.MkdirAll(filepath.Dir(logPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Newly seeded log within quiet window without session/end-seed and without
+	// a trailing unsettled attempt must NOT emit seed turns or advance Offset.
+	f1 := encodeDSHZstdFrames(t, [][]string{{
+		dshHeaderLine("seeded-pending", "/Users/mac/src/demo", tsMS, true, "subagent", "parent-1", 1),
+		dshReqHeaderLine(1, tsMS+100, "openrouter", "gpt-6.2-sol"),
+		dshMsgLine(2, tsMS+200, 1, 1, 9000, 900, 0, 0, 0),
+	}})
+	if err := os.WriteFile(logPath, f1, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(logPath, time.Unix(now-2, 0), time.Unix(now-2, 0))
+
+	statePath := filepath.Join(t.TempDir(), "usage.json")
+	tr := newUsageTracker(UsageOptions{HomeDir: t.TempDir(), StatePath: statePath})
+	tr.Scan(now)
+	rep1 := tr.Query(86400, "agent", "", false, now)
+	assertEq(t, rep1.Totals.Total, int64(0))
+	if tf := tr.state.Files[logPath]; tf != nil && tf.Offset != 0 {
+		t.Fatalf("expected Offset held at 0 while waiting for session/end-seed, got %d", tf.Offset)
+	}
+
+	// 2. Append session/end-seed (inherited: true) + a real post-seed turn:
+	// only the post-seed turn should be counted.
+	endSeed, _ := json.Marshal(map[string]any{
+		"type": "session/end-seed",
+		"time": tsMS + 300,
+		"data": map[string]any{"inherited": true},
+	})
+	f2 := encodeDSHZstdFrames(t, [][]string{{
+		string(endSeed),
+		dshMsgLine(2, tsMS+400, 2, 1, 400, 50, 0, 0, 0),
+	}})
+	if err := os.WriteFile(logPath, append(append([]byte(nil), f1...), f2...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(logPath, time.Unix(now, 0), time.Unix(now, 0))
+
+	tr.Scan(now + 1)
+	rep2 := tr.Query(86400, "agent", "", false, now+1)
+	assertEq(t, rep2.Totals.Total, int64(450))
+	assertEq(t, rep2.Totals.Turns, int64(1))
 }
