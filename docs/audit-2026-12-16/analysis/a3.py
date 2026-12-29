@@ -23,7 +23,6 @@ for h,(C,M) in HOSTS.items():
     for d in J:
         e=d['t'];s=e-d.get('r',0);w0=s-d.get('w',0)
         cpu=(d.get('cu',0)+d.get('cs',0))
-        hold=d.get('hold') or d.get('rs')
         if d.get('r',0)>0:
             add(used,s,e,cpu/d['r']); add(res,s,e,d['c']); add(mres,s,e,d['m']/G); add(mpk,s,e,d.get('mu',0)/G); add(run,s,e,1)
         if d.get('w',0)>5:

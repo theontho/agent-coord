@@ -1,6 +1,6 @@
 import sys;sys.path.insert(0,'.')
 from load import *
-import re,statistics as st,bisect,json
+import re,statistics as st,json
 def q(v,p):
     v=sorted(v); return v[min(len(v)-1,int(p*len(v)))] if v else float('nan')
 for h,(C,M) in HOSTS.items():
