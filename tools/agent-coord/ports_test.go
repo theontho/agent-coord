@@ -138,9 +138,7 @@ func TestPortFreeSeesAListener(t *testing.T) {
 }
 
 func TestRunPortsExportsTheBlock(t *testing.T) {
-	calls := 0
 	fake := func(req map[string]any) map[string]any {
-		calls++
 		if req["op"] == "acquire" {
 			if req["ports"] != 1 {
 				t.Errorf("acquire %v", req)

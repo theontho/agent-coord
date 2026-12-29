@@ -52,3 +52,29 @@ func TestOutsideLoadIsTheHoursMean(t *testing.T) {
 	assertEq(t, load(7500), 2.0)
 	assertEq(t, load(20000), 3.0)
 }
+
+func TestReplayStuckQueueMarksFollowUpsUnrun(t *testing.T) {
+	j1 := &replayJob{
+		asked: 1000, run: 60, used: 1, mem: GiB,
+		request: m("op", "acquire", "agent", "a", "label", "step1", "cores", 4.0, "mem", gib(1), "locks", []any{"missing-lock"}),
+	}
+	j2 := &replayJob{
+		asked: 1070, run: 30, used: 1, mem: GiB, after: j1, gap: 10,
+		request: m("op", "acquire", "agent", "a", "label", "step2", "cores", 1.0, "mem", gib(1)),
+	}
+	j3 := &replayJob{
+		asked: 1110, run: 20, used: 1, mem: GiB, after: j2, gap: 10,
+		request: m("op", "acquire", "agent", "a", "label", "step3", "cores", 1.0, "mem", gib(1)),
+	}
+	j1.next = []*replayJob{j2}
+	j2.next = []*replayJob{j3}
+
+	never := replay([]*replayJob{j1, j2, j3}, func(c *Coordinator) {
+		c.State.Locks["missing-lock"] = &Lock{Agent: "other", Reason: "stuck", Since: 900}
+	}, 8, 16*GiB, func(float64) float64 { return 0 }, t.TempDir())
+
+	assertEq(t, never, 3)
+	assertEq(t, j1.took, -1.0)
+	assertEq(t, j2.took, -1.0)
+	assertEq(t, j3.took, -1.0)
+}

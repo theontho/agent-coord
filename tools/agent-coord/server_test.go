@@ -120,7 +120,7 @@ func TestHandleConnRejectsOversizedRequest(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		handleConn(server, c, "", func() {})
+		handleConnWithHooks(server, c, "", func() {}, nil, nil)
 	}()
 	go func() {
 		_, _ = client.Write([]byte(`{"op":"ping","pad":"` + strings.Repeat("a", 512)))
@@ -140,7 +140,7 @@ func TestHandleConnRejectsOversizedRequest(t *testing.T) {
 	done2 := make(chan struct{})
 	go func() {
 		defer close(done2)
-		handleConn(server2, c, "", func() {})
+		handleConnWithHooks(server2, c, "", func() {}, nil, nil)
 	}()
 	go func() {
 		_, _ = client2.Write([]byte(`{"op":"ping"}` + "\n"))

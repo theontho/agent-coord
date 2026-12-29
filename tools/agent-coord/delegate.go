@@ -227,7 +227,7 @@ func formatCPUSet(cpus []int) string {
 // ---------------------------------------------------------------- block scheduler detection
 
 type mountEntry struct {
-	point, fsType, source string
+	point, fsType, source, superOpts, root string
 }
 
 func parseMountInfo(data string) []mountEntry {
@@ -242,10 +242,16 @@ func parseMountInfo(data string) []mountEntry {
 		if len(lf) < 5 || len(rf) < 2 {
 			continue
 		}
+		opts := ""
+		if len(rf) >= 3 {
+			opts = rf[2]
+		}
 		out = append(out, mountEntry{
-			point:  strings.ReplaceAll(lf[4], `\040`, " "),
-			fsType: rf[0],
-			source: rf[1],
+			point:     strings.ReplaceAll(lf[4], `\040`, " "),
+			fsType:    rf[0],
+			source:    rf[1],
+			superOpts: opts,
+			root:      lf[3],
 		})
 	}
 	return out
@@ -257,14 +263,15 @@ func mountEntryFor(mount string, entries []mountEntry) (mountEntry, bool) {
 	clean := filepath.Clean(mount)
 	var best mountEntry
 	bestLen := -1
+	sep := string(filepath.Separator)
 	for _, e := range entries {
 		p := filepath.Clean(e.point)
 		if p == clean {
 			return e, true
 		}
 		prefix := p
-		if prefix != "/" {
-			prefix += "/"
+		if !strings.HasSuffix(prefix, sep) {
+			prefix += sep
 		}
 		if strings.HasPrefix(clean, prefix) && len(p) > bestLen {
 			best = e
@@ -784,12 +791,7 @@ func delegateSetup(dryRun bool) (int, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return 0, fail("agent-coord delegate setup: mkdir %s: %v", filepath.Dir(path), err)
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, []byte(DelegateDropInBody), 0o644); err != nil {
-		return 0, fail("agent-coord delegate setup: write %s: %v", path, err)
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
+	if err := atomicWriteFile(path, []byte(DelegateDropInBody), 0o644); err != nil {
 		return 0, fail("agent-coord delegate setup: install %s: %v", path, err)
 	}
 	if _, err := delegateRun("systemctl", "daemon-reload"); err != nil {

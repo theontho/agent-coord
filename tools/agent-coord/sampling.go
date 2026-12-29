@@ -676,46 +676,14 @@ func (c *Coordinator) samplePeaks(wall, mono float64, cpu map[string]float64,
 			use[first[pid].ID] = own[pid]
 		}
 	}
-	for id := range c.memUse {
-		if _, ok := use[id]; !ok {
-			delete(c.memUse, id)
-		}
-	}
-	for id := range c.memPeak {
-		if _, ok := use[id]; !ok {
-			delete(c.memPeak, id)
-		}
-	}
-	for id := range c.memStep {
-		if _, ok := use[id]; !ok {
-			delete(c.memStep, id)
-		}
-	}
-	for id := range c.scopePeak {
-		if _, ok := use[id]; !ok {
-			delete(c.scopePeak, id)
-		}
-	}
-	for id := range c.coresPeak {
-		if _, ok := use[id]; !ok {
-			delete(c.coresPeak, id)
-		}
-	}
-	for id := range c.peakOwn {
-		if _, ok := use[id]; !ok {
-			delete(c.peakOwn, id)
-		}
-	}
-	for id := range c.oomKills {
-		if _, ok := use[id]; !ok {
-			delete(c.oomKills, id)
-		}
-	}
-	for id := range c.seedPeak {
-		if _, ok := use[id]; !ok {
-			delete(c.seedPeak, id)
-		}
-	}
+	keepKeys(c.memUse, use)
+	keepKeys(c.memPeak, use)
+	keepKeys(c.memStep, use)
+	keepKeys(c.scopePeak, use)
+	keepKeys(c.coresPeak, use)
+	keepKeys(c.peakOwn, use)
+	keepKeys(c.oomKills, use)
+	keepKeys(c.seedPeak, use)
 	for _, x := range leases {
 		c.memUse[x.ID] = use[x.ID]
 		peak := max(c.memPeak[x.ID], use[x.ID])
@@ -922,5 +890,14 @@ func (c *Coordinator) Tick() {
 	if changed {
 		c.peaksAt = now
 		c.save()
+	}
+}
+
+// keepKeys deletes from m every key that is not in keep.
+func keepKeys[V, W any](m map[string]V, keep map[string]W) {
+	for id := range m {
+		if _, ok := keep[id]; !ok {
+			delete(m, id)
+		}
 	}
 }

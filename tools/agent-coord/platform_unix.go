@@ -176,3 +176,31 @@ func lowPriority(cmd []string) []string {
 	}
 	return append([]string{"nice", "-n", "19", "ionice", "-c", "3"}, cmd...)
 }
+
+func treeFootprint(pid int) int64 { return footprintPIDs(treePIDs(pid)) }
+
+// footprintPIDs is the memory (resident plus swapped / footprint) of pids (a walked tree).
+func footprintPIDs(pids []int) int64 {
+	var total int64
+	for _, p := range pids {
+		total += footprint(p)
+	}
+	return total
+}
+
+// treeCPUSeconds is the CPU time of the live process tree.
+func treeCPUSeconds(pid int) (float64, bool) { return cpuSecondsPIDs(treePIDs(pid)) }
+
+// cpuSecondsPIDs is treeCPUSeconds of a walked tree (root first).
+func cpuSecondsPIDs(pids []int) (float64, bool) {
+	root, ok := cpuSeconds(pids[0], true)
+	if !ok {
+		return 0, false
+	}
+	for _, child := range pids[1:] {
+		if v, ok := cpuSeconds(child, true); ok {
+			root += v
+		}
+	}
+	return root, true
+}

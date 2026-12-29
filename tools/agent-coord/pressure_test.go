@@ -4,7 +4,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestParsePSI(t *testing.T) {
@@ -353,4 +355,85 @@ func TestAStoppingServiceResumesPausedLeases(t *testing.T) {
 	f.c.thawAll()
 	assertEq(t, f.lease(r).Frozen == nil, true)
 	assertEq(t, f.froze[len(f.froze)-1], "thaw "+scopeFor(f.lease(r)))
+}
+
+func TestPressureAsyncThawHoldsAndSerializesPerUnit(t *testing.T) {
+	f := newFixture(t)
+	f.clock.freeze(1000)
+	f.c.prevAt.Store(time.Now().UnixNano())
+	f.c.resizeAsync = true
+	f.c.pressure = &HostPressure{Memory: &PSI{Some10: 50}}
+	scope := "agent-coord-L1-100.scope"
+	x := &Lease{
+		ID: "L1", Agent: "a", Label: "work", Cores: 2, Mem: GiB,
+		Granted: ptr(900.0), Slice: "leases.slice", Scope: scope, PID: 100,
+	}
+	f.c.State.Leases = append(f.c.State.Leases, x)
+
+	freezeEntered := make(chan struct{})
+	freezeRelease := make(chan struct{})
+	thawEntered := make(chan struct{})
+	thawRelease := make(chan struct{})
+	var mu sync.Mutex
+	var order []string
+
+	f.c.freeze = func(unit string, freeze bool) bool {
+		mu.Lock()
+		if freeze {
+			order = append(order, "freeze-start")
+			mu.Unlock()
+			close(freezeEntered)
+			<-freezeRelease
+			mu.Lock()
+			order = append(order, "freeze-end")
+			mu.Unlock()
+			return true
+		}
+		order = append(order, "thaw-start")
+		mu.Unlock()
+		close(thawEntered)
+		<-thawRelease
+		mu.Lock()
+		order = append(order, "thaw-end")
+		mu.Unlock()
+		return true
+	}
+
+	f.c.mu.Lock()
+	f.c.freezeLease(x, "mem", "high mem")
+	f.c.mu.Unlock()
+	<-freezeEntered
+
+	// Queue thaw while freeze is still running.
+	f.c.mu.Lock()
+	f.c.thaw(x, "pressure fell")
+	// While freeze/thaw are in flight, x.Frozen must remain set so pressureHold still blocks large requests.
+	assertEq(t, x.Frozen != nil, true)
+	kind, _ := f.c.pressureHold(&Lease{Agent: "b", Cores: 4, Mem: 4 * GiB})
+	assertEq(t, kind, "mem-pressure")
+	f.c.mu.Unlock()
+
+	select {
+	case <-thawEntered:
+		t.Fatal("thaw started concurrently before freeze finished")
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	close(freezeRelease)
+	<-thawEntered
+	// While thaw is running, x.Frozen is still set.
+	f.c.mu.Lock()
+	assertEq(t, x.Frozen != nil, true)
+	f.c.mu.Unlock()
+
+	close(thawRelease)
+	f.c.unitWG.Wait()
+
+	f.c.mu.Lock()
+	assertEq(t, x.Frozen == nil, true)
+	f.c.mu.Unlock()
+
+	mu.Lock()
+	defer mu.Unlock()
+	assertStrings(t, order, []string{"freeze-start", "freeze-end", "thaw-start", "thaw-end"})
 }

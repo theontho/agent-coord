@@ -1168,13 +1168,6 @@ func (c *Coordinator) rebalance() bool {
 	// Both what is measured free and what is not granted to anyone, so
 	// grants never add up to more than the machine.
 	spare := math.Min(cores-used, c.grantedRoom())
-	need := 0.0
-	for _, x := range c.State.Leases {
-		need = math.Max(need, x.Headroom)
-	}
-	if need > 0 {
-		spare = math.Min(spare, cores-c.claimed()-need)
-	}
 	projects := c.projects()
 	shares := c.shares(projects)
 	order := append([]*Lease{}, elastic...)
@@ -1360,7 +1353,11 @@ func (c *Coordinator) applyResizeOutcomeLocked(job resizeJob, ok bool) {
 				continue
 			}
 			if pending.kind == "undo" && !ok { // a growth, counted already: take it back
-				c.applySize(x, pending.cores, "retry", "growth could not be applied")
+				x.Cores = pending.cores
+				x.ResizeKind, x.ResizeNote = "retry", "growth could not be applied"
+				delete(c.idle, x.ID)
+				c.resized(x, job.cores, pending.kind, pending.note, false)
+				continue
 			}
 			c.resized(x, pending.cores, pending.kind, pending.note, ok)
 		}

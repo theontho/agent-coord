@@ -685,3 +685,14 @@ func TestDetachedUnitsRunTheStableLauncher(t *testing.T) {
 		t.Fatalf("got %s, want the binary itself", got)
 	}
 }
+
+func TestHelpTextPortsAndServeSeparation(t *testing.T) {
+	if !strings.Contains(helpText, "For ports that stay put across runs use\n                agent-coord ports.") {
+		t.Fatal("--ports N description in helpText is broken")
+	}
+	svcIdx := strings.Index(helpText, "SERVICE (Windows;")
+	serveIdx := strings.Index(helpText, "agent-coord serve")
+	if svcIdx < 0 || serveIdx < svcIdx {
+		t.Fatalf("agent-coord serve should appear under SERVICE section (svcIdx=%d serveIdx=%d)", svcIdx, serveIdx)
+	}
+}

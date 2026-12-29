@@ -282,10 +282,6 @@ func isStaleUnixSocketErr(err error) bool {
 	return os.IsNotExist(err) || errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ECONNREFUSED)
 }
 
-func handleConn(conn net.Conn, coordinator *Coordinator, token string, shutdown func()) {
-	handleConnWithHooks(conn, coordinator, token, shutdown, nil, nil)
-}
-
 func handleConnWithHooks(
 	conn net.Conn,
 	coordinator *Coordinator,
@@ -468,35 +464,7 @@ func writeEndpoint(path string, data map[string]any) error {
 	if err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
-	if err != nil {
-		return err
-	}
-	tmp := f.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmp)
-		}
-	}()
-	if _, err := f.Write(payload); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if !windows {
-		if err := f.Chmod(0o600); err != nil {
-			_ = f.Close()
-			return err
-		}
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
+	return atomicWriteFile(path, payload, 0o600)
 }
 
 // removeEndpoint removes the endpoint file if it still names this process.

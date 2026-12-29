@@ -309,7 +309,7 @@ func (c *Coordinator) applyPenalty(owner string, p *Penalty, scopes []AgentScope
 			_, assignments, _ = strings.Cut(want, " ")
 		}
 		scope := s.Scope
-		c.unitOp(func() bool {
+		c.unitOp(scope, func() bool {
 			ok := true
 			for _, a := range strings.Fields(assignments) {
 				ok = c.setProperty(scope, a) && ok

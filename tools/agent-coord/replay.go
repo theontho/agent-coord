@@ -292,10 +292,22 @@ func replay(jobs []*replayJob, policy func(*Coordinator), cores float64, mem int
 		// A queue that cannot move without anything running never will.
 		if len(running) == 0 && len(waiting) > 0 && len(arrivals) == 0 {
 			if now-c.State.Queue[0].Asked > 86400 {
-				for _, j := range waiting {
+				never := refused
+				var markUnrun func(j *replayJob)
+				markUnrun = func(j *replayJob) {
+					if j.took < 0 {
+						return
+					}
 					j.took = -1
+					never++
+					for _, n := range j.next {
+						markUnrun(n)
+					}
 				}
-				return refused + len(waiting) // and what follows them
+				for _, j := range waiting {
+					markUnrun(j)
+				}
+				return never
 			}
 		}
 	}

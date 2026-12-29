@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"runtime"
 	"testing"
 	"time"
@@ -110,4 +111,33 @@ func TestKilledHolderIsReleasedAtOnce(t *testing.T) {
 		t.Fatalf("released after %v", took)
 	}
 	t.Logf("released %v after SIGKILL", time.Since(killed))
+}
+
+func TestRefreshTrackingCoolsPhaseLocksOnPIDChange(t *testing.T) {
+	f := newFixture(t)
+	f.clock.freeze(1000)
+	pidFile := filepath.Join(f.dir, "worker.pid")
+	if err := os.WriteFile(pidFile, []byte("111\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	alive := map[int]bool{111: true, 333: true}
+	f.c.alive = func(pid int) bool { return alive[pid] }
+	h := f.c.Handle(m("op", "acquire", "running", true, "agent", "a", "label", "worker", "cores", 1.0, "mem", gib(1), "pid", 111, "pidfile", pidFile))
+	id := str(h["id"])
+	ph := f.c.Handle(m("op", "phase", "id", id, "agent", "a", "name", "gpu"))
+	assertEq(t, ph["locked"], "gpu")
+
+	// Holder dies and restarts with a new PID.
+	delete(alive, 111)
+	alive[222] = true
+	if err := os.WriteFile(pidFile, []byte("222\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.c.refreshTracking(1005)
+
+	// Another requester must wait out lock_delay after the unclean PID change.
+	q := f.c.Handle(m("op", "acquire", "agent", "b", "label", "next", "cores", 1.0, "mem", gib(1), "locks", []any{"gpu"}, "pid", 333))
+	assertState(t, q, "waiting")
+	kind, _ := f.c.why(f.lease(q))
+	assertEq(t, kind, "lock:gpu")
 }

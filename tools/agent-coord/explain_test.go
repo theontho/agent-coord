@@ -223,3 +223,49 @@ func TestWhyShowsACoolingLock(t *testing.T) {
 	assertEq(t, w["expected_start"], 100000+DefaultLockDelay)
 	assertEq(t, w["expected_source"], "lock-cooling")
 }
+
+func TestExplainSmallMatchesWhyForDiskSlotAndLearnedNeed(t *testing.T) {
+	f := newFixture(t)
+	f.clock.freeze(1000)
+	f.c.hooks.exclusiveIdle = func(*Lease, string, float64) (bool, bool) { return true, true }
+	f.ask(4, m("agent", "ex", "label", "solo", "exclusive", true))
+
+	// Disk-slot request with small cores/mem must be blocked by exclusiveRule, matching why().
+	diskSlotReq := &Lease{Agent: "b", Cores: 1, Mem: GiB, DiskSlotSize: 10 * GiB}
+	whyKind, _ := f.c.why(diskSlotReq)
+	assertEq(t, whyKind, "exclusive")
+	assertEq(t, f.c.exclusiveRule(diskSlotReq).OK, false)
+
+	// Learned small request (large raw --cores/--mem, small learned need) passes idle exclusive.
+	old := &Lease{ID: "Lold", Agent: "c", Label: "tiny-learned", Cores: 4, Mem: 12 * GiB}
+	for range CPULearnRuns {
+		f.logEnded(old, m("run", 120.0, "code", 0, "cores_peak", 0.5, "mem_peak", gib(1)/2))
+	}
+	f.c.samples = nil
+	learnedReq := &Lease{Agent: "c", Label: "tiny-learned", Cores: 4, Mem: 12 * GiB}
+	whyKind, _ = f.c.why(learnedReq)
+	assertEq(t, whyKind, "")
+	assertEq(t, f.c.exclusiveRule(learnedReq).OK, true)
+}
+
+func TestExplainCoresRuleMatchesShareHold(t *testing.T) {
+	f := newFixture(t)
+	f.clock.freeze(1000)
+	f.c.config.ShareCPU = 1
+
+	// Busy host above ShareGate * cores: Shared request is held by shareHold.
+	f.setBusy(7.5)
+	req := &Lease{Agent: "a", Cores: 4, Mem: GiB, Shared: true, Asked: 1000}
+	whyKind, whyReason := f.c.why(req)
+	assertEq(t, whyKind, "cores")
+	rule := f.c.coresRule(req)
+	assertEq(t, rule.OK, false)
+	assertEq(t, rule.Detail, whyReason)
+
+	// Host well below ShareGate: Shared request asking for more than remaining limit still passes shareHold.
+	f.setBusy(4.0)
+	reqLarge := &Lease{Agent: "a", Cores: 6, Mem: GiB, Shared: true, Asked: 1000}
+	whyKind, _ = f.c.why(reqLarge)
+	assertEq(t, whyKind, "")
+	assertEq(t, f.c.coresRule(reqLarge).OK, true)
+}

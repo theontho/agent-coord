@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -467,4 +468,48 @@ func TestCLIJobsOverlayViaProtocol4(t *testing.T) {
 	if !strings.Contains(o.String(), "job L77") || !strings.Contains(o.String(), "cpu") || !strings.Contains(o.String(), "tier 1m") {
 		t.Fatalf("overlay output unexpected:\n%s", o.String())
 	}
+}
+
+func TestBedsideSubscribeCloseRace(t *testing.T) {
+	dialStarted := make(chan struct{}, 1)
+	var closed atomic.Bool
+
+	client := newBedsideClientWithConfig("sock", func(ctx context.Context, addr string) (bedsideConn, error) {
+		select {
+		case dialStarted <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		c1, c2 := net.Pipe()
+		_ = c2.Close()
+		return &closeTrackConn{Conn: c1, closed: &closed}, nil
+	}, time.Millisecond, 5*time.Millisecond)
+
+	<-dialStarted
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- client.Close()
+	}()
+
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close returned %v", err)
+		}
+	case <-time.After(1500 * time.Millisecond):
+		t.Fatal("Close timed out waiting for subscribeOnce")
+	}
+	if !closed.Load() {
+		t.Fatal("dialed connection was not closed after Close cancelled context")
+	}
+}
+
+type closeTrackConn struct {
+	net.Conn
+	closed *atomic.Bool
+}
+
+func (c *closeTrackConn) Close() error {
+	c.closed.Store(true)
+	return c.Conn.Close()
 }
