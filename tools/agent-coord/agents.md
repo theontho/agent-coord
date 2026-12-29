@@ -8,7 +8,8 @@ Ordinary tests, lint, builds, browser runs and dev servers need **no lease**. Le
 - **Timing runs:** `--exclusive-lock gpu --headroom N` rather than whole-machine `--exclusive` (under an hour only). Unattended runs: `run --detach --unit NAME --notify-on-fail AGENT|all`.
 - **Ports:** `PORT=$(agent-coord ports)` gives this worktree its own sticky block of ports (`run --ports N` one per lease), so dev servers in different worktrees don't collide on 3000.
 - **Own what can't be shared** (a VM, the GPU, the NAS link) with `agent-coord lock NAME --reason "…"` until `unlock NAME`; reserve big outputs with `--disk PATH:SIZE`.
-- **Messages:** read `agent-coord inbox` when you start and when a lease waits long; `agent-coord send --to AGENT|all "…"` for things that affect others. Your name is your worktree folder's name (`--as NAME` to change it).
+- **Messages:** read `agent-coord inbox` when you start and when a lease waits long; `agent-coord [--as NAME] send --to AGENT|all "…"` for things that affect others. Your name is your worktree folder's name (`--as NAME` before the subcommand to change it, e.g. `agent-coord --as NAME run ...`).
+- **Completed jobs:** `agent-coord jobs [--since 7d] [--by label|as|repo] [--json]` (use `--by as` for agent identity; `history` is raw lease events).
 - **Agent CLIs on Linux:** start them (in wrappers, aliases, panes) as `agent-coord agent -- CLI ARGS...` so they run in `agents.slice` under the shared RAM ceiling.
 - **At session start on Linux:** `agent-coord agent --status || agent-coord agent --adopt` moves your own CLI into `agents.slice` if it was started outside it (harmless elsewhere).
 - **If a command is stopped** (Linux RAM ceilings), check the inbox. If the service is down, start it (`systemctl --user start agent-coord`, `launchctl kickstart "gui/$(id -u)/com.theontho.agent-coord"`, or `agent-coord service start` on Windows); don't work around it.
