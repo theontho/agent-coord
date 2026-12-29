@@ -342,8 +342,10 @@ SERVICE (Windows; on Linux use systemctl --user ... agent-coord)
       the CLI starts the service on demand.
 
 Lease anything using more than 2 cores or 2 GB for more than a few minutes.
-Running QEMU guests and other unleased load are measured and counted. --as NAME sets who you are
-(default: $AGENT_COORD_AS, else your git worktree's folder name). Sizes: 512M, 8G.
+Running QEMU guests and other unleased load are measured and counted. Put
+--as NAME before the subcommand (agent-coord --as NAME SUBCOMMAND ...)
+to set who you are (default: $AGENT_COORD_AS, else your git worktree's folder
+name). Sizes: 512M, 8G.
 `
 
 // Hooks replaced in tests.

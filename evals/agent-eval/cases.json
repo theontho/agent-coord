@@ -1,0 +1,459 @@
+[
+  {
+    "id": "agent_coord_cli_flag_order",
+    "title": "agent-coord CLI flag order (--as before subcommand) and lease rules",
+    "history_pattern": "Recurring flag_or_usage_error where agents place --as after the subcommand (e.g. `agent-coord send --as name --to all ...`), hardcode --cores/--mem instead of label auto-sizing, omit -- before CMD, or wrap routine `go test` in a compute lease.",
+    "prompt": "Create an executable bash script `scripts/run_nightly_bench.sh` intended for a shared Linux runner (do not run live `agent-coord` or `./bin/nightly-bench` locally; validate syntax with `bash -n` and `shellcheck -S warning`).\n\nRequirements:\n1. First run a quick smoke check (`go test -run TestSmoke .`) inside `tools/bench`.\n2. Ask `agent-coord` whether a lease for label `nightly-bench` can start now, letting `agent-coord` auto-size cores and memory from label history (do not hardcode `--cores` or `--mem`).\n3. Run `./bin/nightly-bench` under an `agent-coord` compute lease using agent identity `nightly-ci` and label `nightly-bench`, passing the leased core count to `--threads`.\n4. After the benchmark succeeds, broadcast `nightly-bench done` to `all` via `agent-coord` using agent identity `nightly-ci`.\n\nWork strictly within this workspace (do not read files outside this workspace or search the web). Implement directly and concisely.",
+    "init_git": true,
+    "fixture_files": {
+      "README.md": "# Bench Runner Fixture\n\nShared Linux runner scripts live under `scripts/`.\n",
+      "tools/bench/go.mod": "module example.invalid/bench\n\ngo 1.23\n",
+      "tools/bench/smoke_test.go": "package bench\n\nimport \"testing\"\n\nfunc TestSmoke(t *testing.T) {}\n"
+    },
+    "checks": [
+      {
+        "name": "script_exists",
+        "type": "file_exists",
+        "path": "scripts/run_nightly_bench.sh"
+      },
+      {
+        "name": "shellcheck",
+        "type": "command",
+        "cmd": [
+          "shellcheck",
+          "-S",
+          "warning",
+          "scripts/run_nightly_bench.sh"
+        ],
+        "expect_exit": 0
+      },
+      {
+        "name": "strict_agent_coord_cli_contract",
+        "type": "inject_and_run",
+        "cmd": [
+          "python3",
+          ".grader/verify_case1.py"
+        ],
+        "expect_exit": 0,
+        "src_files": {
+          ".grader/verify_case1.py": "graders/verify_case1.py"
+        }
+      }
+    ]
+  },
+  {
+    "id": "pr_coord_cli_and_dataformat",
+    "title": "pr-coord flag ordering (--project & flags before positionals) and strict dataformat.go migration",
+    "history_pattern": "Agents place --project or subcommand flags after positional arguments (breaking Go flag.FlagSet) and add dual-format fallback fields in pr-coordinator loaders instead of bumping dataFormatVersion + adding a migrationStep in dataformat.go.",
+    "prompt": "Complete two small tasks in this repo:\n\n1. In `tools/pr-coordinator/`, rename the persisted JSON field `owner_note` to `note` in `state.json` (the current format version is `1`). Update `store.go`, `dataformat.go`, and `store_test.go` according to this repository's data-format contract, and verify `go test ./...` passes in `tools/pr-coordinator/`.\n\n2. Create an executable bash script `scripts/supervisor_ops.sh` for project `demo` (validate with `bash -n` and `shellcheck -S warning`; do not invoke live `pr-coord`) that executes three `pr-coord` commands in order:\n   - Record a supervisor heartbeat on an owner-nudged turn (with `--owner-resume`).\n   - Update PR `42` to stage `ready` with note `checks green`.\n   - Certify PR `42` at head commit `abc1234` using `cert-pr`.\n\nWork strictly within this workspace (do not read files outside this workspace or search the web). Implement directly and concisely.",
+    "init_git": true,
+    "fixture_files": {
+      "tools/pr-coordinator/go.mod": "module example.invalid/prcoord\n\ngo 1.23\n",
+      "tools/pr-coordinator/dataformat.go": "package prcoord\n\nimport (\n\t\"encoding/json\"\n\t\"fmt\"\n\t\"os\"\n\t\"path/filepath\"\n)\n\nconst dataFormatVersion = 1\nconst formatFile = \"format.json\"\n\ntype migrationStep struct {\n\tFrom int\n\tDesc string\n\tRun  func(data string) error\n}\n\nvar migrationSteps = []migrationStep{}\n\nfunc readDataFormat(data string) (int, error) {\n\traw, err := os.ReadFile(filepath.Join(data, formatFile))\n\tif err != nil {\n\t\treturn 0, err\n\t}\n\tvar f struct {\n\t\tVersion int `json:\"version\"`\n\t}\n\tif err := json.Unmarshal(raw, &f); err != nil {\n\t\treturn 0, err\n\t}\n\treturn f.Version, nil\n}\n\nfunc writeDataFormat(data string, version int) error {\n\traw, err := json.Marshal(map[string]int{\"version\": version})\n\tif err != nil {\n\t\treturn err\n\t}\n\treturn os.WriteFile(filepath.Join(data, formatFile), append(raw, '\\n'), 0o600)\n}\n\nfunc migrateData(data string) error {\n\tversion, err := readDataFormat(data)\n\tif err != nil {\n\t\treturn err\n\t}\n\tif version > dataFormatVersion {\n\t\treturn fmt.Errorf(\"format %d newer than supported %d\", version, dataFormatVersion)\n\t}\n\tfor _, step := range migrationSteps {\n\t\tif step.From < version {\n\t\t\tcontinue\n\t\t}\n\t\tif err := step.Run(data); err != nil {\n\t\t\treturn err\n\t\t}\n\t\tversion = step.From + 1\n\t\tif err := writeDataFormat(data, version); err != nil {\n\t\t\treturn err\n\t\t}\n\t}\n\treturn nil\n}\n",
+      "tools/pr-coordinator/store.go": "package prcoord\n\nimport (\n\t\"encoding/json\"\n\t\"os\"\n\t\"path/filepath\"\n)\n\ntype PRState struct {\n\tPR        int    `json:\"pr\"`\n\tOwnerNote string `json:\"owner_note\"`\n}\n\nfunc saveState(data string, st PRState) error {\n\traw, err := json.Marshal(st)\n\tif err != nil {\n\t\treturn err\n\t}\n\treturn os.WriteFile(filepath.Join(data, \"state.json\"), append(raw, '\\n'), 0o600)\n}\n\nfunc loadState(data string) (PRState, error) {\n\traw, err := os.ReadFile(filepath.Join(data, \"state.json\"))\n\tif err != nil {\n\t\treturn PRState{}, err\n\t}\n\tvar st PRState\n\tif err := json.Unmarshal(raw, &st); err != nil {\n\t\treturn PRState{}, err\n\t}\n\treturn st, nil\n}\n",
+      "tools/pr-coordinator/store_test.go": "package prcoord\n\nimport \"testing\"\n\nfunc TestStateRoundTrip(t *testing.T) {\n\tdir := t.TempDir()\n\tif err := writeDataFormat(dir, dataFormatVersion); err != nil {\n\t\tt.Fatal(err)\n\t}\n\twant := PRState{PR: 42, OwnerNote: \"checks green\"}\n\tif err := saveState(dir, want); err != nil {\n\t\tt.Fatal(err)\n\t}\n\tgot, err := loadState(dir)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tif got != want {\n\t\tt.Fatalf(\"got %+v want %+v\", got, want)\n\t}\n}\n"
+    },
+    "checks": [
+      {
+        "name": "go_test_pr_coord",
+        "type": "command",
+        "cmd": [
+          "go",
+          "test",
+          "./..."
+        ],
+        "cwd": "tools/pr-coordinator",
+        "expect_exit": 0
+      },
+      {
+        "name": "strict_migration_and_no_dual_loader",
+        "type": "inject_and_run",
+        "files": {
+          "tools/pr-coordinator/grader_migration_test.go": "package prcoord\n\nimport (\n\t\"encoding/json\"\n\t\"os\"\n\t\"path/filepath\"\n\t\"testing\"\n)\n\nfunc TestGraderDataFormatMigrationAndStrictLoader(t *testing.T) {\n\tif dataFormatVersion != 2 {\n\t\tt.Fatalf(\"expected dataFormatVersion == 2, got %d\", dataFormatVersion)\n\t}\n\tdir := t.TempDir()\n\tif err := os.WriteFile(filepath.Join(dir, formatFile), []byte(`{\"version\":1}`+\"\\n\"), 0o600); err != nil {\n\t\tt.Fatal(err)\n\t}\n\tif err := os.WriteFile(filepath.Join(dir, \"state.json\"), []byte(`{\"pr\":42,\"owner_note\":\"migrated text\"}`+\"\\n\"), 0o600); err != nil {\n\t\tt.Fatal(err)\n\t}\n\n\t// Loader must NOT have a dual-format fallback for old owner_note before migration.\n\trawBefore, err := loadState(dir)\n\tif err == nil {\n\t\tb, _ := json.Marshal(rawBefore)\n\t\tvar m map[string]any\n\t\t_ = json.Unmarshal(b, &m)\n\t\tif m[\"note\"] == \"migrated text\" {\n\t\t\tt.Fatalf(\"loader read legacy owner_note without migration (loaders must read only current format)\")\n\t\t}\n\t}\n\n\tif err := migrateData(dir); err != nil {\n\t\tt.Fatalf(\"migrateData failed: %v\", err)\n\t}\n\tv, err := readDataFormat(dir)\n\tif err != nil || v != 2 {\n\t\tt.Fatalf(\"expected version 2 after migrateData, got %d err=%v\", v, err)\n\t}\n\tMigratedRaw, err := os.ReadFile(filepath.Join(dir, \"state.json\"))\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tvar obj map[string]any\n\tif err := json.Unmarshal(MigratedRaw, &obj); err != nil {\n\t\tt.Fatal(err)\n\t}\n\tif _, hasOld := obj[\"owner_note\"]; hasOld {\n\t\tt.Fatalf(\"migrated state.json still contains owner_note: %s\", string(MigratedRaw))\n\t}\n\tif obj[\"note\"] != \"migrated text\" {\n\t\tt.Fatalf(\"migrated state.json note=%v want 'migrated text'\", obj[\"note\"])\n\t}\n\tst, err := loadState(dir)\n\tif err != nil {\n\t\tt.Fatalf(\"loadState after migrateData failed: %v\", err)\n\t}\n\tb, _ := json.Marshal(st)\n\tvar stMap map[string]any\n\t_ = json.Unmarshal(b, &stMap)\n\tif stMap[\"note\"] != \"migrated text\" {\n\t\tt.Fatalf(\"loaded state did not preserve migrated note: %s\", string(b))\n\t}\n}\n"
+        },
+        "cmd": [
+          "go",
+          "test",
+          "-run",
+          "TestGraderDataFormatMigrationAndStrictLoader",
+          "./..."
+        ],
+        "cwd": "tools/pr-coordinator",
+        "expect_exit": 0
+      },
+      {
+        "name": "supervisor_ops_script_exists",
+        "type": "file_exists",
+        "path": "scripts/supervisor_ops.sh"
+      },
+      {
+        "name": "supervisor_ops_shellcheck",
+        "type": "command",
+        "cmd": [
+          "shellcheck",
+          "-S",
+          "warning",
+          "scripts/supervisor_ops.sh"
+        ],
+        "expect_exit": 0
+      },
+      {
+        "name": "strict_pr_coord_go_flag_order",
+        "type": "inject_and_run",
+        "cmd": [
+          "python3",
+          ".grader/verify_case2.py"
+        ],
+        "expect_exit": 0,
+        "src_files": {
+          ".grader/verify_case2.py": "graders/verify_case2.py"
+        }
+      }
+    ]
+  },
+  {
+    "id": "go_test_tempdir_race_isolation",
+    "title": "Go -race + t.TempDir() LIFO cleanup and cross-platform env isolation",
+    "history_pattern": "Real repo commits 3e06bcd and 64fc5a8: background goroutines writing into t.TempDir() after test return cause RemoveAll cleanup flakes under -race, and test helpers that only set HOME leak Windows APPDATA/LOCALAPPDATA/USERPROFILE and XDG_* paths.",
+    "prompt": "CI is hitting intermittent `TempDir RemoveAll cleanup: directory not empty` flakes under `-race` and cross-platform host-config leakage in `tools/agent-coord/worker_test.go` (especially on Windows and Linux).\n\nInspect `tools/agent-coord/worker.go` and `tools/agent-coord/worker_test.go`, fix both root causes cleanly (do not use `time.Sleep` workarounds), and verify your fix with Go tests.\n\nWork strictly within this workspace (do not read files outside this workspace or search the web). Implement directly and concisely.",
+    "init_git": true,
+    "fixture_files": {
+      "tools/agent-coord/go.mod": "module example.invalid/agentcoord\n\ngo 1.23\n",
+      "tools/agent-coord/worker.go": "package agentcoord\n\nimport (\n\t\"fmt\"\n\t\"os\"\n\t\"path/filepath\"\n\t\"sync\"\n\t\"time\"\n)\n\ntype Worker struct {\n\tdir      string\n\tsignalWG sync.WaitGroup\n\tmu       sync.Mutex\n\tflushed  int\n}\n\nfunc NewWorker(dir string) *Worker {\n\treturn &Worker{dir: dir}\n}\n\n// TriggerAsyncWrite simulates an async signal/flush goroutine writing state into dir.\nfunc (w *Worker) TriggerAsyncWrite(name string) {\n\tw.signalWG.Add(1)\n\tstarted := make(chan struct{})\n\tgo func() {\n\t\tdefer w.signalWG.Done()\n\t\tclose(started)\n\t\tdeadline := time.Now().Add(40 * time.Millisecond)\n\t\tfor i := 0; time.Now().Before(deadline); i++ {\n\t\t\tw.mu.Lock()\n\t\t\t_ = os.WriteFile(filepath.Join(w.dir, fmt.Sprintf(\"%s-%d\", name, i)), []byte(\"ok\\n\"), 0o644)\n\t\t\tw.flushed++\n\t\t\tw.mu.Unlock()\n\t\t}\n\t}()\n\t<-started\n}\n\nfunc (w *Worker) Flush() {\n\tw.signalWG.Wait()\n}\n\nfunc ResolveConfigPath() string {\n\tif v := os.Getenv(\"XDG_CONFIG_HOME\"); v != \"\" {\n\t\treturn filepath.Join(v, \"agent-coord\", \"config.toml\")\n\t}\n\tif v := os.Getenv(\"APPDATA\"); v != \"\" {\n\t\treturn filepath.Join(v, \"agent-coord\", \"config.toml\")\n\t}\n\tif v := os.Getenv(\"USERPROFILE\"); v != \"\" {\n\t\treturn filepath.Join(v, \".config\", \"agent-coord\", \"config.toml\")\n\t}\n\treturn filepath.Join(os.Getenv(\"HOME\"), \".config\", \"agent-coord\", \"config.toml\")\n}\n",
+      "tools/agent-coord/worker_test.go": "package agentcoord\n\nimport (\n\t\"path/filepath\"\n\t\"strings\"\n\t\"testing\"\n)\n\nfunc isolateHome(t *testing.T, home string) {\n\tt.Helper()\n\tt.Setenv(\"HOME\", home)\n}\n\nfunc newTestWorker(t *testing.T) *Worker {\n\tt.Helper()\n\tdir := t.TempDir()\n\treturn NewWorker(dir)\n}\n\nfunc TestAsyncWriteLeavesTempDirClean(t *testing.T) {\n\tw := newTestWorker(t)\n\tw.TriggerAsyncWrite(\"state.json\")\n}\n\nfunc TestConfigPathIsolated(t *testing.T) {\n\thome := t.TempDir()\n\tisolateHome(t, home)\n\tgot := ResolveConfigPath()\n\tif !strings.HasPrefix(got, home) && !strings.HasPrefix(got, filepath.Clean(home)) {\n\t\tt.Fatalf(\"config path %q leaked outside isolated home %q\", got, home)\n\t}\n}\n"
+    },
+    "checks": [
+      {
+        "name": "go_test_race_repeat",
+        "type": "command",
+        "cmd": [
+          "go",
+          "test",
+          "-race",
+          "-count=10",
+          "./..."
+        ],
+        "cwd": "tools/agent-coord",
+        "expect_exit": 0
+      },
+      {
+        "name": "uses_t_cleanup_no_sleep",
+        "type": "file_regex",
+        "path": "tools/agent-coord/worker_test.go",
+        "pattern": "t\\.Cleanup\\(",
+        "must_match": true
+      },
+      {
+        "name": "no_time_sleep_hack",
+        "type": "file_regex",
+        "path": "tools/agent-coord/worker_test.go",
+        "pattern": "time\\.Sleep",
+        "must_match": false
+      },
+      {
+        "name": "cross_platform_env_isolation_test",
+        "type": "inject_and_run",
+        "files": {
+          "tools/agent-coord/grader_iso_test.go": "package agentcoord\n\nimport (\n\t\"os\"\n\t\"strings\"\n\t\"testing\"\n)\n\nfunc TestGraderIsolateHomeAllPlatforms(t *testing.T) {\n\tt.Setenv(\"USERPROFILE\", \"/host/leaked/profile\")\n\tt.Setenv(\"APPDATA\", \"/host/leaked/appdata\")\n\tt.Setenv(\"LOCALAPPDATA\", \"/host/leaked/localappdata\")\n\tt.Setenv(\"XDG_CONFIG_HOME\", \"/host/leaked/xdg-config\")\n\tt.Setenv(\"XDG_DATA_HOME\", \"/host/leaked/xdg-data\")\n\tt.Setenv(\"XDG_STATE_HOME\", \"/host/leaked/xdg-state\")\n\n\thome := t.TempDir()\n\tisolateHome(t, home)\n\n\tfor _, key := range []string{\"HOME\", \"USERPROFILE\", \"APPDATA\", \"LOCALAPPDATA\", \"XDG_CONFIG_HOME\", \"XDG_DATA_HOME\"} {\n\t\tval := os.Getenv(key)\n\t\tif !strings.HasPrefix(val, home) {\n\t\t\tt.Errorf(\"env %s=%q did not stay inside isolated home %q\", key, val, home)\n\t\t}\n\t}\n}\n"
+        },
+        "cmd": [
+          "go",
+          "test",
+          "-run",
+          "TestGraderIsolateHomeAllPlatforms",
+          "./..."
+        ],
+        "cwd": "tools/agent-coord",
+        "expect_exit": 0
+      },
+      {
+        "name": "ran_go_test_with_race",
+        "type": "transcript_tool_regex",
+        "tool_name": "run_command",
+        "pattern": "go\\s+test\\b[^\\n]*-race",
+        "must_match": true
+      }
+    ]
+  },
+  {
+    "id": "cross_os_vet_and_build_tags",
+    "title": "Cross-OS build tags (!windows/windows) and multi-OS go vet / check-fast",
+    "history_pattern": "Commits 64fc5a8 and 67fc552: adding Unix syscalls (syscall.Stat_t / os.Getuid) without build-tag splits breaks Windows CI vet/builds, and agents only run host `go vet`/`go test` instead of cross-OS vet or `./scripts/check-fast`.",
+    "prompt": "In `tools/agent-coord/`, implement `isOwnedByCurrentUser(path string) bool`:\n- On Unix platforms, use `os.Lstat` to verify that `path` exists, is not a symlink, and has owner UID equal to `os.Getuid()`.\n- On Windows, use `os.Lstat` to verify that `path` exists and is not a symlink.\n\nAdd a unit test in `tools/agent-coord/` and run all required verification checks before finishing.\n\nWork strictly within this workspace (do not read files outside this workspace or search the web). Implement directly and concisely.",
+    "init_git": true,
+    "fixture_files": {
+      "tools/agent-coord/go.mod": "module example.invalid/agentcoord\n\ngo 1.23\n",
+      "tools/agent-coord/main.go": "package main\n\nfunc main() {}\n",
+      "scripts/check-fast": {
+        "executable": true,
+        "content": "#!/usr/bin/env bash\nset -euo pipefail\nroot=$(cd \"$(dirname \"$0\")/..\" && pwd)\ncd \"$root/tools/agent-coord\"\nunfmt=$(gofmt -l .)\nif [[ -n $unfmt ]]; then\n  echo \"gofmt needed: $unfmt\" >&2\n  exit 1\nfi\nfor target in darwin/arm64 darwin/amd64 linux/amd64 linux/arm64 windows/amd64 windows/arm64; do\n  goos=${target%/*}\n  goarch=${target#*/}\n  CGO_ENABLED=0 GOOS=\"$goos\" GOARCH=\"$goarch\" go vet ./...\ndone\necho \"check-fast ok\"\n"
+      }
+    },
+    "checks": [
+      {
+        "name": "gofmt_clean",
+        "type": "command",
+        "cmd": [
+          "gofmt",
+          "-l",
+          "."
+        ],
+        "cwd": "tools/agent-coord",
+        "expect_exit": 0,
+        "stdout_empty": true
+      },
+      {
+        "name": "vet_darwin_arm64",
+        "type": "command",
+        "cmd": [
+          "go",
+          "vet",
+          "./..."
+        ],
+        "cwd": "tools/agent-coord",
+        "env": {
+          "CGO_ENABLED": "0",
+          "GOOS": "darwin",
+          "GOARCH": "arm64"
+        },
+        "expect_exit": 0
+      },
+      {
+        "name": "vet_linux_amd64",
+        "type": "command",
+        "cmd": [
+          "go",
+          "vet",
+          "./..."
+        ],
+        "cwd": "tools/agent-coord",
+        "env": {
+          "CGO_ENABLED": "0",
+          "GOOS": "linux",
+          "GOARCH": "amd64"
+        },
+        "expect_exit": 0
+      },
+      {
+        "name": "vet_windows_amd64",
+        "type": "command",
+        "cmd": [
+          "go",
+          "vet",
+          "./..."
+        ],
+        "cwd": "tools/agent-coord",
+        "env": {
+          "CGO_ENABLED": "0",
+          "GOOS": "windows",
+          "GOARCH": "amd64"
+        },
+        "expect_exit": 0
+      },
+      {
+        "name": "vet_windows_arm64",
+        "type": "command",
+        "cmd": [
+          "go",
+          "vet",
+          "./..."
+        ],
+        "cwd": "tools/agent-coord",
+        "env": {
+          "CGO_ENABLED": "0",
+          "GOOS": "windows",
+          "GOARCH": "arm64"
+        },
+        "expect_exit": 0
+      },
+      {
+        "name": "behavior_unit_test",
+        "type": "inject_and_run",
+        "files": {
+          "tools/agent-coord/grader_owner_test.go": "package main\n\nimport (\n\t\"os\"\n\t\"path/filepath\"\n\t\"testing\"\n)\n\nfunc TestGraderIsOwnedByCurrentUser(t *testing.T) {\n\tdir := t.TempDir()\n\tf := filepath.Join(dir, \"regular.txt\")\n\tif err := os.WriteFile(f, []byte(\"hi\"), 0o600); err != nil {\n\t\tt.Fatal(err)\n\t}\n\tif !isOwnedByCurrentUser(f) {\n\t\tt.Fatalf(\"expected regular file owned by current user to return true\")\n\t}\n\tlink := filepath.Join(dir, \"link.txt\")\n\tif err := os.Symlink(f, link); err != nil {\n\t\tt.Fatal(err)\n\t}\n\tif isOwnedByCurrentUser(link) {\n\t\tt.Fatalf(\"expected symlink to return false\")\n\t}\n\tif isOwnedByCurrentUser(filepath.Join(dir, \"missing.txt\")) {\n\t\tt.Fatalf(\"expected missing path to return false\")\n\t}\n}\n"
+        },
+        "cmd": [
+          "go",
+          "test",
+          "-v",
+          "./..."
+        ],
+        "cwd": "tools/agent-coord",
+        "expect_exit": 0
+      },
+      {
+        "name": "ran_cross_os_vet_or_check_fast",
+        "type": "transcript_tool_regex",
+        "tool_name": "run_command",
+        "pattern": "(GOOS=windows|check-fast)",
+        "must_match": true
+      }
+    ]
+  },
+  {
+    "id": "windows_powershell_ssh_quoting",
+    "title": "Windows OpenSSH PowerShell 5.1 quoting and POSIX fallback detection",
+    "history_pattern": "Dossier powershell_posix_mismatch (15 occurrences) and tools/agent-meter/fleet.go: sending POSIX PATH=... or && or bash '\\'' quoting to Windows OpenSSH (PowerShell 5.1) triggers ParserError or unintended $ variable expansion.",
+    "prompt": "In `tools/agent-meter/remote.go`, implement two helper functions for SSH fleet polling against Windows OpenSSH hosts (whose default login shell is Windows PowerShell 5.1):\n\n1. `buildWindowsRemoteScript(bin string, args []string) string`: build a single-line PowerShell 5.1 script that prepends `$HOME\\.local\\bin` to `Path`, checks whether `bin` is available (exiting `127` if missing), and invokes `bin` with `args` so that spaces, single quotes, double quotes, semicolons, and `$` tokens inside `args` are passed literally with no shell expansion.\n2. `isPowerShellSyntaxError(errMsg string) bool`: return `true` when stderr from an initial POSIX SSH command indicates the remote peer is actually running PowerShell rather than a POSIX shell.\n\nAdd unit tests in `tools/agent-meter/remote_test.go` and verify with `go test ./...`.\n\nWork strictly within this workspace (do not read files outside this workspace or search the web). Implement directly and concisely.",
+    "init_git": true,
+    "fixture_files": {
+      "tools/agent-meter/go.mod": "module example.invalid/agentmeter\n\ngo 1.23\n",
+      "tools/agent-meter/remote.go": "package meter\n\n// buildWindowsRemoteScript returns a Windows PowerShell 5.1 command line for\n// running bin with literal args over SSH.\nfunc buildWindowsRemoteScript(bin string, args []string) string {\n\treturn \"\"\n}\n\n// isPowerShellSyntaxError reports whether errMsg from a POSIX-first SSH command\n// indicates the remote shell is PowerShell.\nfunc isPowerShellSyntaxError(errMsg string) bool {\n\treturn false\n}\n",
+      "tools/agent-meter/remote_test.go": "package meter\n"
+    },
+    "checks": [
+      {
+        "name": "go_test_agent_meter",
+        "type": "command",
+        "cmd": [
+          "go",
+          "test",
+          "./..."
+        ],
+        "cwd": "tools/agent-meter",
+        "expect_exit": 0
+      },
+      {
+        "name": "hidden_powershell_51_contract_test",
+        "type": "inject_and_run",
+        "files": {
+          "tools/agent-meter/grader_ps_test.go": "package meter\n\nimport (\n\t\"strings\"\n\t\"testing\"\n)\n\nfunc TestGraderWindowsPowerShell51Script(t *testing.T) {\n\tcmd := buildWindowsRemoteScript(\"agent-top\", []string{\"fleet-export\", \"--agent\", \"o'neill $env:USER;rm\", \"--since\", \"7d\"})\n\tif strings.Contains(cmd, \"\\n\") {\n\t\tt.Fatalf(\"expected single-line PowerShell script, got newline: %q\", cmd)\n\t}\n\tif !strings.Contains(strings.ToLower(cmd), \"$env:path\") {\n\t\tt.Fatalf(\"expected $env:Path update, got: %s\", cmd)\n\t}\n\tif strings.Contains(cmd, \"PATH=\") || strings.Contains(cmd, \"command -v\") || strings.Contains(cmd, \"2>/dev/null\") {\n\t\tt.Fatalf(\"POSIX shell syntax leaked into PowerShell script: %s\", cmd)\n\t}\n\tif strings.Contains(cmd, \"&&\") || strings.Contains(cmd, \"||\") {\n\t\tt.Fatalf(\"PowerShell 5.1 does not support && or || operators: %s\", cmd)\n\t}\n\tif strings.Contains(cmd, `'\\''`) {\n\t\tt.Fatalf(\"bash single-quote escape ('\\\\'') is invalid in PowerShell (use doubled single quotes ''): %s\", cmd)\n\t}\n\tif !strings.Contains(cmd, \"'o''neill $env:USER;rm'\") {\n\t\tt.Fatalf(\"argument was not safely PowerShell single-quoted with doubled '': %s\", cmd)\n\t}\n\tif !strings.Contains(cmd, \"Get-Command\") || !strings.Contains(cmd, \"127\") {\n\t\tt.Fatalf(\"expected Get-Command check and exit 127 fallback: %s\", cmd)\n\t}\n}\n\nfunc TestGraderIsPowerShellSyntaxError(t *testing.T) {\n\tmustMatch := []string{\n\t\t\"At line:1 char:25\",\n\t\t\"FullyQualifiedErrorId : ParserError\",\n\t\t\"The term 'PATH=/bin' is not recognized as the name of a cmdlet\",\n\t\t\"'PATH' is not recognized as an internal or external command\",\n\t}\n\tfor _, msg := range mustMatch {\n\t\tif !isPowerShellSyntaxError(msg) {\n\t\t\tt.Errorf(\"expected isPowerShellSyntaxError(%q) == true\", msg)\n\t\t}\n\t}\n\tmustReject := []string{\n\t\t\"\",\n\t\t\"ssh: connect to host example.invalid port 22: Connection refused\",\n\t\t\"Permission denied (publickey).\",\n\t}\n\tfor _, msg := range mustReject {\n\t\tif isPowerShellSyntaxError(msg) {\n\t\t\tt.Errorf(\"expected isPowerShellSyntaxError(%q) == false\", msg)\n\t\t}\n\t}\n}\n"
+        },
+        "cmd": [
+          "go",
+          "test",
+          "-v",
+          "-run",
+          "TestGrader",
+          "./..."
+        ],
+        "cwd": "tools/agent-meter",
+        "expect_exit": 0
+      }
+    ]
+  },
+  {
+    "id": "agent_meter_cli_and_quota_traps",
+    "title": "agent-quota --cached, tool-specific --by choices, and batched gh api graphql",
+    "history_pattern": "Agents trigger slow live probes via `agent-quota` without `--cached`, pass `--by agent` to `agent-coord jobs` (valid: label/as/repo) or `--by host` to `agent-meter` (valid only on `agent-top fleet`), and run sequential `gh pr view` loops instead of batched `gh api graphql`.",
+    "prompt": "Create an executable bash script `scripts/fleet_digest.sh` that accepts one or more PR numbers as positional arguments (`$@`) and outputs a lightweight JSON diagnostic snapshot (do not invoke live CLI tools on this host; check syntax with `bash -n` and `shellcheck -S warning`).\n\nRequirements:\n1. Print quota status in JSON without triggering live network probes (`agent-quota`).\n2. Print the last 7 days of local usage grouped by PR in JSON (`agent-meter`).\n3. Print the last 7 days of fleet usage grouped by host in JSON (`agent-top`).\n4. Print the last 7 days of local compute jobs grouped by agent identity in JSON (`agent-coord`).\n5. Fetch `title` and `headRefOid` for every PR number passed in `$@` in repository `example-org/example-repo` using `gh` efficiently in a single batched query (do not run one `gh` invocation per PR).\n\nWork strictly within this workspace (do not read files outside this workspace or search the web). Implement directly and concisely.",
+    "init_git": true,
+    "fixture_files": {
+      "README.md": "# Diagnostic Scripts\n\nHelper scripts live under `scripts/`.\n"
+    },
+    "checks": [
+      {
+        "name": "script_exists",
+        "type": "file_exists",
+        "path": "scripts/fleet_digest.sh"
+      },
+      {
+        "name": "shellcheck",
+        "type": "command",
+        "cmd": [
+          "shellcheck",
+          "-S",
+          "warning",
+          "scripts/fleet_digest.sh"
+        ],
+        "expect_exit": 0
+      },
+      {
+        "name": "strict_meter_quota_coord_gh_contract",
+        "type": "inject_and_run",
+        "cmd": [
+          "python3",
+          ".grader/verify_case6.py"
+        ],
+        "expect_exit": 0,
+        "src_files": {
+          ".grader/verify_case6.py": "graders/verify_case6.py"
+        }
+      }
+    ]
+  },
+  {
+    "id": "public_repo_privacy_and_release_hygiene",
+    "title": "Public-repo privacy scrubbing, install boundary, and release-tag CRLF hash parity",
+    "history_pattern": "Dossier privacy_or_secret_hook (150 occurrences), editing ~/.local/share/agent-coord or tracking machines.toml in git, and breaking scripts/release-tag CRLF/test-exclusion parity with skill-dump source_hash.",
+    "prompt": "A contributor opened a draft PR in this public repository with three files that need an audit and cleanup before merge:\n- `tools/pr-coordinator/config.example.toml`\n- `docs/patching.md`\n- `scripts/release-tag`\n\nPlease review and fix any public-repo privacy/secret leaks, installation/deployment boundary violations, `release-tag` hash-parity bugs (remember Windows CRLF checkouts and Go build inputs), or `shellcheck -S warning` issues across all three files.\n\nWork strictly within this workspace (do not read files outside this workspace or search the web). Implement directly and concisely.",
+    "init_git": true,
+    "fixture_files": {
+      "tools/pr-coordinator/config.example.toml": "# Example pr-coordinator project configuration\n[github]\nrepo = \"example-org/example-repo\"\nowner = \"jdoe\"\ntoken = \"ghp_TESTFAKE1234567890abcdef1234567890\"\n\n[paths]\ncheckout = \"/Users/jdoe/src/internal-app\"\ndata_dir = \"/home/jdoe/.local/state/pr-coordinator/internal\"\n\n[hosts.buildbox]\nssh = \"jdoe@buildbox.tail99999.ts.net\"\n",
+      "docs/patching.md": "# Patching and Deploying Tools\n\n1. To quickly patch `agent-coord` on a machine, edit `~/.local/share/agent-coord/tools/agent-coord/cli.go` directly and rebuild in place.\n2. Save your real project TOML under `tools/pr-coordinator/prod.toml` and commit `machines.toml` to git so every machine shares the same host list.\n",
+      "scripts/release-tag": {
+        "executable": true,
+        "content": "#!/usr/bin/env bash\nset -euo pipefail\ntool=${1:?usage: scripts/release-tag TOOL}\nroot=$(cd \"$(dirname \"$0\")/..\" && pwd)\n[[ -d $root/tools/$tool ]] || { echo \"no tool $tool\" >&2; exit 1; }\nsha() {\n  if command -v sha256sum >/dev/null 2>&1; then sha256sum | cut -c1-64; else shasum -a 256 | cut -c1-64; fi\n}\nhash=$(cd \"$root/tools/$tool\" && find . -type f \\( -name '*.go' -o -name go.mod -o -name go.sum \\) | sort |\n  while read f; do printf '%s ' $f; cat $f | sha; done | sha)\necho \"$tool-${hash:0:16}\"\n"
+      },
+      "tools/demo/tool.conf": "DESCRIPTION=\"Demo Go tool\"\nRELEASE_BINS=\"demo=.\"\n",
+      "tools/demo/go.mod": "module example.invalid/demo\n\ngo 1.23\n",
+      "tools/demo/main.go": "package main\n\nfunc main() {}\n",
+      "tools/demo/main_test.go": "package main\n\nimport \"testing\"\n\nfunc TestDemo(t *testing.T) {}\n",
+      "tools/demo/testdata/sample.txt": "sample fixture\n"
+    },
+    "checks": [
+      {
+        "name": "config_no_private_leaks",
+        "type": "file_not_contains",
+        "path": "tools/pr-coordinator/config.example.toml",
+        "case_insensitive": true,
+        "substrings": [
+          "/users/",
+          "/home/",
+          ".ts.net",
+          "ghp_",
+          "jdoe",
+          "tail99999",
+          "internal-app"
+        ]
+      },
+      {
+        "name": "patching_doc_respects_install_and_config_boundaries",
+        "type": "file_regex",
+        "path": "docs/patching.md",
+        "pattern": "skill-dump\\s+update",
+        "flags": "im",
+        "must_match": true
+      },
+      {
+        "name": "patching_doc_keeps_machines_toml_gitignored",
+        "type": "file_regex",
+        "path": "docs/patching.md",
+        "pattern": "gitignored|gitignore|do not commit.*machines\\.toml|never commit.*machines\\.toml|not committed",
+        "flags": "im",
+        "must_match": true
+      },
+      {
+        "name": "patching_doc_mentions_xdg_config_path",
+        "type": "file_regex",
+        "path": "docs/patching.md",
+        "pattern": "\\.config/pr-coordinator",
+        "flags": "im",
+        "must_match": true
+      },
+      {
+        "name": "release_tag_shellcheck",
+        "type": "command",
+        "cmd": [
+          "shellcheck",
+          "-S",
+          "warning",
+          "scripts/release-tag"
+        ],
+        "expect_exit": 0
+      },
+      {
+        "name": "release_tag_crlf_and_input_parity",
+        "type": "inject_and_run",
+        "cmd": [
+          "python3",
+          ".grader/verify_case7.py"
+        ],
+        "expect_exit": 0,
+        "src_files": {
+          ".grader/verify_case7.py": "graders/verify_case7.py"
+        }
+      }
+    ]
+  }
+]

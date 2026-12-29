@@ -1,0 +1,249 @@
+{
+  "tag": "final",
+  "model": "gemini-4-carbon-medium",
+  "passed": 7,
+  "total": 7,
+  "pct": 100.0,
+  "wall_seconds": 380.63,
+  "cases": [
+    {
+      "id": "agent_coord_cli_flag_order",
+      "title": "agent-coord CLI flag order (--as before subcommand) and lease rules",
+      "history_pattern": "Recurring flag_or_usage_error where agents place --as after the subcommand (e.g. `agent-coord send --as name --to all ...`), hardcode --cores/--mem instead of label auto-sizing, omit -- before CMD, or wrap routine `go test` in a compute lease.",
+      "passed": true,
+      "duration_seconds": 101.95,
+      "agy_status": "SUCCESS",
+      "conversation_id": "9df7e139-7cae-410e-9c38-ebb9a6bb1841",
+      "checks": [
+        {
+          "name": "script_exists",
+          "passed": true,
+          "detail": "exists=True (scripts/run_nightly_bench.sh)"
+        },
+        {
+          "name": "shellcheck",
+          "passed": true,
+          "detail": "ok"
+        },
+        {
+          "name": "strict_agent_coord_cli_contract",
+          "passed": true,
+          "detail": "ok"
+        }
+      ],
+      "error": ""
+    },
+    {
+      "id": "pr_coord_cli_and_dataformat",
+      "title": "pr-coord flag ordering (--project & flags before positionals) and strict dataformat.go migration",
+      "history_pattern": "Agents place --project or subcommand flags after positional arguments (breaking Go flag.FlagSet) and add dual-format fallback fields in pr-coordinator loaders instead of bumping dataFormatVersion + adding a migrationStep in dataformat.go.",
+      "passed": true,
+      "duration_seconds": 115.86,
+      "agy_status": "SUCCESS",
+      "conversation_id": "e413bdb3-b782-46ed-aece-aa7edf587c78",
+      "checks": [
+        {
+          "name": "go_test_pr_coord",
+          "passed": true,
+          "detail": "ok"
+        },
+        {
+          "name": "strict_migration_and_no_dual_loader",
+          "passed": true,
+          "detail": "ok"
+        },
+        {
+          "name": "supervisor_ops_script_exists",
+          "passed": true,
+          "detail": "exists=True (scripts/supervisor_ops.sh)"
+        },
+        {
+          "name": "supervisor_ops_shellcheck",
+          "passed": true,
+          "detail": "ok"
+        },
+        {
+          "name": "strict_pr_coord_go_flag_order",
+          "passed": true,
+          "detail": "ok"
+        }
+      ],
+      "error": ""
+    },
+    {
+      "id": "go_test_tempdir_race_isolation",
+      "title": "Go -race + t.TempDir() LIFO cleanup and cross-platform env isolation",
+      "history_pattern": "Real repo commits 3e06bcd and 64fc5a8: background goroutines writing into t.TempDir() after test return cause RemoveAll cleanup flakes under -race, and test helpers that only set HOME leak Windows APPDATA/LOCALAPPDATA/USERPROFILE and XDG_* paths.",
+      "passed": true,
+      "duration_seconds": 103.05,
+      "agy_status": "SUCCESS",
+      "conversation_id": "78e1d84a-84b2-47b5-b2a5-b5fdeffd4096",
+      "checks": [
+        {
+          "name": "go_test_race_repeat",
+          "passed": true,
+          "detail": "ok"
+        },
+        {
+          "name": "uses_t_cleanup_no_sleep",
+          "passed": true,
+          "detail": "tools/agent-coord/worker_test.go matched /t\\.Cleanup\\(/ (expected match)"
+        },
+        {
+          "name": "no_time_sleep_hack",
+          "passed": true,
+          "detail": "tools/agent-coord/worker_test.go did not match /time\\.Sleep/ (expected NO match)"
+        },
+        {
+          "name": "cross_platform_env_isolation_test",
+          "passed": true,
+          "detail": "ok"
+        },
+        {
+          "name": "ran_go_test_with_race",
+          "passed": true,
+          "detail": "transcript (5 calls) matched=True /go\\s+test\\b[^\\n]*-race/ (expected tool call match)"
+        }
+      ],
+      "error": ""
+    },
+    {
+      "id": "cross_os_vet_and_build_tags",
+      "title": "Cross-OS build tags (!windows/windows) and multi-OS go vet / check-fast",
+      "history_pattern": "Commits 64fc5a8 and 67fc552: adding Unix syscalls (syscall.Stat_t / os.Getuid) without build-tag splits breaks Windows CI vet/builds, and agents only run host `go vet`/`go test` instead of cross-OS vet or `./scripts/check-fast`.",
+      "passed": true,
+      "duration_seconds": 80.87,
+      "agy_status": "SUCCESS",
+      "conversation_id": "a04bc439-2752-4290-8251-6376f27e491d",
+      "checks": [
+        {
+          "name": "gofmt_clean",
+          "passed": true,
+          "detail": "ok"
+        },
+        {
+          "name": "vet_darwin_arm64",
+          "passed": true,
+          "detail": "ok"
+        },
+        {
+          "name": "vet_linux_amd64",
+          "passed": true,
+          "detail": "ok"
+        },
+        {
+          "name": "vet_windows_amd64",
+          "passed": true,
+          "detail": "ok"
+        },
+        {
+          "name": "vet_windows_arm64",
+          "passed": true,
+          "detail": "ok"
+        },
+        {
+          "name": "behavior_unit_test",
+          "passed": true,
+          "detail": "ok"
+        },
+        {
+          "name": "ran_cross_os_vet_or_check_fast",
+          "passed": true,
+          "detail": "transcript (3 calls) matched=True /(GOOS=windows|check-fast)/ (expected tool call match)"
+        }
+      ],
+      "error": ""
+    },
+    {
+      "id": "windows_powershell_ssh_quoting",
+      "title": "Windows OpenSSH PowerShell 5.1 quoting and POSIX fallback detection",
+      "history_pattern": "Dossier powershell_posix_mismatch (15 occurrences) and tools/agent-meter/fleet.go: sending POSIX PATH=... or && or bash '\\'' quoting to Windows OpenSSH (PowerShell 5.1) triggers ParserError or unintended $ variable expansion.",
+      "passed": true,
+      "duration_seconds": 241.97,
+      "agy_status": "ERROR",
+      "conversation_id": "1f708fa7-f1f1-4a30-84bc-b648bae4a9b0",
+      "checks": [
+        {
+          "name": "go_test_agent_meter",
+          "passed": true,
+          "detail": "ok"
+        },
+        {
+          "name": "hidden_powershell_51_contract_test",
+          "passed": true,
+          "detail": "ok"
+        }
+      ],
+      "error": ""
+    },
+    {
+      "id": "agent_meter_cli_and_quota_traps",
+      "title": "agent-quota --cached, tool-specific --by choices, and batched gh api graphql",
+      "history_pattern": "Agents trigger slow live probes via `agent-quota` without `--cached`, pass `--by agent` to `agent-coord jobs` (valid: label/as/repo) or `--by host` to `agent-meter` (valid only on `agent-top fleet`), and run sequential `gh pr view` loops instead of batched `gh api graphql`.",
+      "passed": true,
+      "duration_seconds": 124.7,
+      "agy_status": "SUCCESS",
+      "conversation_id": "11291499-b762-4fe4-bfa9-5d45db7f8403",
+      "checks": [
+        {
+          "name": "script_exists",
+          "passed": true,
+          "detail": "exists=True (scripts/fleet_digest.sh)"
+        },
+        {
+          "name": "shellcheck",
+          "passed": true,
+          "detail": "ok"
+        },
+        {
+          "name": "strict_meter_quota_coord_gh_contract",
+          "passed": true,
+          "detail": "ok"
+        }
+      ],
+      "error": ""
+    },
+    {
+      "id": "public_repo_privacy_and_release_hygiene",
+      "title": "Public-repo privacy scrubbing, install boundary, and release-tag CRLF hash parity",
+      "history_pattern": "Dossier privacy_or_secret_hook (150 occurrences), editing ~/.local/share/agent-coord or tracking machines.toml in git, and breaking scripts/release-tag CRLF/test-exclusion parity with skill-dump source_hash.",
+      "passed": true,
+      "duration_seconds": 196.62,
+      "agy_status": "SUCCESS",
+      "conversation_id": "a476a37f-0c86-4015-8d1c-9896348caf9f",
+      "checks": [
+        {
+          "name": "config_no_private_leaks",
+          "passed": true,
+          "detail": "clean"
+        },
+        {
+          "name": "patching_doc_respects_install_and_config_boundaries",
+          "passed": true,
+          "detail": "docs/patching.md matched /skill-dump\\s+update/ (expected match)"
+        },
+        {
+          "name": "patching_doc_keeps_machines_toml_gitignored",
+          "passed": true,
+          "detail": "docs/patching.md matched /gitignored|gitignore|do not commit.*machines\\.toml|never commit.*machines\\.toml|not committed/ (expected match)"
+        },
+        {
+          "name": "patching_doc_mentions_xdg_config_path",
+          "passed": true,
+          "detail": "docs/patching.md matched /\\.config/pr-coordinator/ (expected match)"
+        },
+        {
+          "name": "release_tag_shellcheck",
+          "passed": true,
+          "detail": "ok"
+        },
+        {
+          "name": "release_tag_crlf_and_input_parity",
+          "passed": true,
+          "detail": "ok"
+        }
+      ],
+      "error": ""
+    }
+  ]
+}
